@@ -84,6 +84,6 @@ FTPDX は UI 層（プレゼンテーション）と通信・転送エンジン�
 
 ## 5. 既知の制約と今後の拡張余地 (Roadmap)
 
-- **SFTP (SSH File Transfer Protocol)**: v0.1.1 は FTP / FTPS 専用。将来的に `SSH.NET` (`Renci.SshNet`) を導入し、`ITransferClient` 抽象化で SFTP を統合可能。
+- **SFTP (SSH File Transfer Protocol)**: v0.1.2 は FTP / FTPS 専用。将来的に `SSH.NET` (`Renci.SshNet`) を導入し、`ITransferClient` 抽象化で SFTP を統合可能。
 - **転送キューの永続化**: 現在は失敗リストのみメモリ保持（同サイズスキップで実質レジューム可能）。今後、未完了キューのJSON保存に対応予定。
 - **多言語対応 (i18n)**: 現在は日本語UI。リソースファイル（`.resx`）分離による英語UI切替への拡張が容易な構成となっている。

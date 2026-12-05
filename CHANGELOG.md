@@ -2,6 +2,18 @@
 
 All notable changes to **FTPDX** will be documented in this file.
 
+## [v0.1.2] - 2026-12-06
+
+### Added
+- **OS環境自動判別＋`.NET 8 SDK` 自動インストール (`build.bat` / `build_standalone.bat`)**:
+  - 実行中 Windows のアーキテクチャ（`x64` / `arm64` / `x86`、WOW64 対応）を自動判別し、適合するターゲット（`win-x64` / `win-arm64` / `win-x86`）でビルドを実行。
+  - `.NET 8 SDK` 未導入時は `winget` で自動インストールし、利用不可環境では Microsoft 公式 `dotnet-install.ps1` へ自動フォールバック（`DOTNET_ROOT` およびユーザー `PATH` も自動登録）。
+- **`push_to_github.bat` の既存リポジトリ自動同期対応**:
+  - ZIP を新規フォルダへ展開した場合でも、GitHub の既存 `main` 履歴をベースに自動差分コミット・プッシュできるよう改善。
+
+### Fixed
+- **バッチファイルの括弧パースエラーを完全解消**: `build.bat` / `build_standalone.bat` / `push_to_github.bat` をすべて安全な `goto` ラベル制御に統一し、Git / .NET の標準インストールパス自動検出を追加。
+
 ## [v0.1.1] - 2026-12-05
 
 ### Fixed
