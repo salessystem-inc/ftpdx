@@ -1,7 +1,7 @@
 # FTPDX システム全体仕様書
 
 - **プロダクト名**: FTPDX
-- **バージョン**: v0.1.3
+- **バージョン**: v0.1.4
 - **作成者**: salessystem-inc
 - **リポジトリ**: https://github.com/salessystem-inc/ftpdx
 - **対象OS**: Windows 10 / Windows 11 (x64)
@@ -100,10 +100,11 @@ ftpdx/
 
 | フィールド名 | 型 | 既定値 | 説明 |
 |---|---|---|---|
-| `ThemeName` | string | `"Dark"` | `"Dark"` または `"Light"` |
-| `WindowWidth` | int | `1240` | 終了時の通常ウィンドウ幅 |
-| `WindowHeight` | int | `780` | 終了時の通常ウィンドウ高さ |
+| `ThemeName` | string | `"Light"` | `"Light"`（既定）または `"Dark"` |
+| `WindowWidth` | int | `1280` | 終了時の通常ウィンドウ幅 |
+| `WindowHeight` | int | `800` | 終了時の通常ウィンドウ高さ |
 | `LastLocalDir` | string | `""` | 最終表示ローカルパス（空・不在時はデスクトップ配下 `FTPDX_Downloads`） |
+| `EnableFolderFilter` | bool | `true` | 特定フォルダ抽出モードのON/OFF |
 | `LastFilterFolders` | string | `"data"` | 最終入力の抽出フォルダ名 |
 | `DefaultWorkers` | int | `5` | 最終設定の並列数 |
 | `SkipSameSize` | bool | `true` | 同サイズスキップ設定 |

@@ -25,6 +25,7 @@ public class FtpBookmark
     public string EncryptedPassword { get; set; } = "";
     public EncryptionOption Encryption { get; set; } = EncryptionOption.Auto;
     public bool AllowInvalidCert { get; set; } = true;
+    public bool EnableFolderFilter { get; set; } = true;
     public string FilterFolder { get; set; } = "data";
     public int Workers { get; set; } = 5;
     public string LocalDir { get; set; } = "";

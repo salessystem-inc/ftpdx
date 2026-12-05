@@ -7,10 +7,14 @@ namespace FTPDX;
 
 public class AppSettings
 {
-    public string ThemeName { get; set; } = "Dark";
-    public int WindowWidth { get; set; } = 1240;
-    public int WindowHeight { get; set; } = 780;
+    public const int CurrentSettingsVersion = 2;
+
+    public int SettingsVersion { get; set; } = CurrentSettingsVersion;
+    public string ThemeName { get; set; } = "Light";
+    public int WindowWidth { get; set; } = 1280;
+    public int WindowHeight { get; set; } = 800;
     public string LastLocalDir { get; set; } = "";
+    public bool EnableFolderFilter { get; set; } = true;
     public string LastFilterFolders { get; set; } = "data";
     public int DefaultWorkers { get; set; } = 5;
     public bool SkipSameSize { get; set; } = true;
@@ -31,7 +35,15 @@ public static class AppSettingsManager
         {
             if (!File.Exists(FilePath)) return new AppSettings();
             string json = File.ReadAllText(FilePath, Encoding.UTF8);
-            return JsonSerializer.Deserialize<AppSettings>(json) ?? new AppSettings();
+            var loaded = JsonSerializer.Deserialize<AppSettings>(json) ?? new AppSettings();
+
+            // v0.1.3以前（Dark既定）からの移行時は既定テーマをLightに更新
+            if (loaded.SettingsVersion < AppSettings.CurrentSettingsVersion)
+            {
+                loaded.ThemeName = "Light";
+                loaded.SettingsVersion = AppSettings.CurrentSettingsVersion;
+            }
+            return loaded;
         }
         catch
         {
@@ -43,6 +55,7 @@ public static class AppSettingsManager
     {
         try
         {
+            settings.SettingsVersion = AppSettings.CurrentSettingsVersion;
             string? dir = Path.GetDirectoryName(FilePath);
             if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
 

@@ -15,21 +15,24 @@ namespace FTPDX;
 
 public class MainForm : Form
 {
-    private const string AppVersion = "v0.1.3";
+    private const string AppVersion = "v0.1.4";
 
     private readonly FtpTransferEngine _engine = new();
     private CancellationTokenSource? _transferCts;
-    private UiTheme _theme = ThemeManager.Dark;
+    private UiTheme _theme = ThemeManager.Light;
     private AppSettings _settings = new();
+    private readonly ImageList _fileIcons;
 
     private string _currentLocalPath = "";
     private string _currentRemotePath = "/";
+    private string _connectedHostLabel = "";
     private FtpListItem[] _cachedRemoteItems = Array.Empty<FtpListItem>();
     private List<FtpBookmark> _bookmarks = new();
     private List<FailedTransferItem> _failedItems = new();
     private bool _isTransferring;
     private volatile bool _isScanning;
     private bool _suppressEncryptionPortHint;
+    private bool _suppressCheckSummary;
     private int _remoteLoadSeq;
 
     private readonly FileListSorter _localSorter = new();
@@ -43,75 +46,88 @@ public class MainForm : Form
     private long _progBytes;
     private string _scanCurrentDir = "";
 
-    // 1段目: ヘッダー＆ブックマークバー
-    private readonly Label _lblBrand = new() { Text = $"FTPDX {AppVersion}", AutoSize = true, Font = new Font("Yu Gothic UI", 11f, FontStyle.Bold) };
-    private readonly ComboBox _cmbBookmarks = new() { DropDownStyle = ComboBoxStyle.DropDown, Width = 200 };
-    private readonly Button _btnSaveBookmark = new() { Text = "保存", Width = 58, Height = 26 };
-    private readonly Button _btnDeleteBookmark = new() { Text = "削除", Width = 58, Height = 26 };
-    private readonly Label _lblConnBadge = new() { Text = "● 未接続", AutoSize = true, Font = new Font("Yu Gothic UI", 9.5f, FontStyle.Bold) };
-    private readonly Button _btnTheme = new() { Text = "☀ Light", Width = 78, Height = 26 };
+    // メニューバー
+    private readonly MenuStrip _menuStrip = new();
+    private ToolStripMenuItem _miThemeToggle = null!;
 
-    // 2段目: 接続バー
-    private readonly TextBox _txtHost = new() { PlaceholderText = "ホスト名 (例: ftp.example.com)", Width = 175 };
-    private readonly NumericUpDown _numPort = new() { Minimum = 1, Maximum = 65535, Value = 21, Width = 58 };
-    private readonly TextBox _txtUser = new() { PlaceholderText = "ユーザー名", Width = 108 };
-    private readonly TextBox _txtPass = new() { PlaceholderText = "パスワード", UseSystemPasswordChar = true, Width = 108 };
-    private readonly Button _btnTogglePass = new() { Text = "👁", Width = 30, Height = 25 };
-    private readonly ComboBox _cmbEncryption = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 112 };
-    private readonly CheckBox _chkAllowInvalidCert = new() { Text = "自己証明書許可", AutoSize = true, Checked = true };
-    private readonly Button _btnConnect = new() { Text = "接続", Width = 68, Height = 26, Font = new Font("Yu Gothic UI", 9f, FontStyle.Bold) };
-    private readonly Button _btnDisconnect = new() { Text = "切断", Width = 58, Height = 26, Enabled = false };
+    // 1段目: 接続・ブックマークバー
+    private readonly ComboBox _cmbBookmarks = new() { DropDownStyle = ComboBoxStyle.DropDown, Width = 185, Anchor = AnchorStyles.Left };
+    private readonly Button _btnSaveBookmark;
+    private readonly Button _btnDeleteBookmark;
+    private readonly TextBox _txtHost = new() { PlaceholderText = "ftp.example.com", Width = 195, Anchor = AnchorStyles.Left };
+    private readonly NumericUpDown _numPort = new() { Minimum = 1, Maximum = 65535, Value = 21, Width = 72, Anchor = AnchorStyles.Left };
+    private readonly TextBox _txtUser = new() { PlaceholderText = "ユーザー名", Width = 115, Anchor = AnchorStyles.Left };
+    private readonly TextBox _txtPass = new() { PlaceholderText = "パスワード", UseSystemPasswordChar = true, Width = 115, Anchor = AnchorStyles.Left };
+    private readonly Button _btnTogglePass;
+    private readonly ComboBox _cmbEncryption = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 152, Anchor = AnchorStyles.Left };
+    private readonly CheckBox _chkAllowInvalidCert = new() { Text = "自己証明書許可", AutoSize = true, Checked = true, Anchor = AnchorStyles.Left };
+    private readonly Button _btnConnect;
+    private readonly Button _btnDisconnect;
+    private readonly Button _btnTheme;
+    private readonly Label _lblConnBadge = new() { Text = "● 未接続", AutoSize = true, Anchor = AnchorStyles.Left };
 
-    // 3段目: 転送コントロールバー
-    private readonly TextBox _txtFilterFolder = new() { Text = "data", Width = 148, PlaceholderText = "例: data (カンマ複数可)" };
-    private readonly NumericUpDown _numWorkers = new() { Minimum = 1, Maximum = 16, Value = 5, Width = 52 };
-    private readonly CheckBox _chkSkipSameSize = new() { Text = "同サイズをスキップ", AutoSize = true, Checked = true };
-    private readonly Button _btnDownload = new() { Text = "⬇ 選択をDL (抽出)", Width = 152, Height = 28, Font = new Font("Yu Gothic UI", 9f, FontStyle.Bold) };
-    private readonly Button _btnUpload = new() { Text = "⬆ 選択をUP", Width = 112, Height = 28, Font = new Font("Yu Gothic UI", 9f, FontStyle.Bold) };
-    private readonly Button _btnCancel = new() { Text = "■ 中断", Width = 76, Height = 28, Enabled = false };
+    // 2段目: FFFTPライク転送・抽出コントロールバー
+    private readonly Button _btnUpload;
+    private readonly Button _btnDownload;
+    private readonly Button _btnCancel;
+    private readonly CheckBox _chkEnableFilter = new() { Text = "特定フォルダのみ抽出:", AutoSize = true, Checked = true, Anchor = AnchorStyles.Left };
+    private readonly TextBox _txtFilterFolder = new() { Text = "data", Width = 145, PlaceholderText = "例: data, images", Anchor = AnchorStyles.Left };
+    private readonly NumericUpDown _numWorkers = new() { Minimum = 1, Maximum = 16, Value = 5, Width = 64, Anchor = AnchorStyles.Left };
+    private readonly CheckBox _chkSkipSameSize = new() { Text = "同サイズをスキップ", AutoSize = true, Checked = true, Anchor = AnchorStyles.Left };
 
     // 左ペイン（ローカル）
-    private readonly TextBox _txtLocalPath = new() { Dock = DockStyle.Fill };
-    private readonly Button _btnLocalUp = new() { Text = "↑", Width = 32, Height = 26 };
-    private readonly Button _btnLocalBrowse = new() { Text = "参照", Width = 50, Height = 26 };
-    private readonly Button _btnLocalRefresh = new() { Text = "↻", Width = 32, Height = 26 };
-    private readonly Button _btnLocalSelectAll = new() { Text = "全選択", Width = 58, Height = 26 };
+    private readonly Label _lblLocalTitle = new() { Text = "ローカル (PC)", AutoSize = true, Anchor = AnchorStyles.Left };
+    private readonly TextBox _txtLocalPath = new() { Anchor = AnchorStyles.Left | AnchorStyles.Right };
+    private readonly Button _btnLocalUp;
+    private readonly Button _btnLocalBrowse;
+    private readonly Button _btnLocalRefresh;
+    private readonly Button _btnLocalSelectAll;
+    private readonly Label _lblLocalSummary = new() { Text = "フォルダ: 0 / ファイル: 0", AutoSize = true, Margin = new Padding(4, 3, 4, 3) };
     private readonly BufferedListView _lvLocal = new()
     {
         View = View.Details,
         CheckBoxes = true,
         FullRowSelect = true,
+        HideSelection = false,
         Dock = DockStyle.Fill,
         BorderStyle = BorderStyle.FixedSingle
     };
 
     // 右ペイン（リモート）
-    private readonly TextBox _txtRemotePath = new() { Text = "/", Dock = DockStyle.Fill };
-    private readonly TextBox _txtRemoteSearch = new() { PlaceholderText = "絞り込み...", Width = 125 };
-    private readonly Button _btnRemoteUp = new() { Text = "↑", Width = 32, Height = 26 };
-    private readonly Button _btnRemoteRefresh = new() { Text = "↻", Width = 32, Height = 26 };
-    private readonly Button _btnRemoteNewDir = new() { Text = "+フォルダ", Width = 74, Height = 26 };
-    private readonly Button _btnRemoteSelectAll = new() { Text = "全選択", Width = 58, Height = 26 };
+    private readonly Label _lblRemoteTitle = new() { Text = "ホスト (リモート)", AutoSize = true, Anchor = AnchorStyles.Left };
+    private readonly TextBox _txtRemotePath = new() { Text = "/", Anchor = AnchorStyles.Left | AnchorStyles.Right };
+    private readonly TextBox _txtRemoteSearch = new() { PlaceholderText = "表示絞り込み...", Width = 140, Anchor = AnchorStyles.Left };
+    private readonly Button _btnRemoteUp;
+    private readonly Button _btnRemoteRefresh;
+    private readonly Button _btnRemoteNewDir;
+    private readonly Button _btnRemoteSelectAll;
+    private readonly Label _lblRemoteSummary = new() { Text = "未接続", AutoSize = true, Margin = new Padding(4, 3, 4, 3) };
     private readonly BufferedListView _lvRemote = new()
     {
         View = View.Details,
         CheckBoxes = true,
         FullRowSelect = true,
+        HideSelection = false,
         Dock = DockStyle.Fill,
         AllowDrop = true,
         BorderStyle = BorderStyle.FixedSingle
     };
 
-    // 下部（進捗＋タブ：ログ / 失敗リスト）
-    private readonly ProgressBar _progressBar = new() { Dock = DockStyle.Top, Height = 10, Style = ProgressBarStyle.Continuous };
-    private readonly Label _lblStatus = new() { Text = "準備完了 — サーバーへ接続してください", Dock = DockStyle.Top, Height = 26, Padding = new Padding(8, 5, 8, 0) };
-    private readonly TabControl _bottomTabs = new() { Dock = DockStyle.Fill };
+    // 下部（進捗＋タブ：ログ / 失敗リスト＋ステータスバー）
+    private readonly ProgressBar _progressBar = new() { Dock = DockStyle.Top, Height = 12, Style = ProgressBarStyle.Continuous };
+    private readonly Label _lblStatus = new() { Text = "準備完了 — サーバーへ接続してください（左: ローカル / 右: ホスト）", AutoSize = true, Margin = new Padding(6, 4, 6, 4) };
+    private readonly TabControl _bottomTabs = new() { Dock = DockStyle.Fill, Padding = new Point(14, 6) };
     private readonly TabPage _tabLog = new("転送ログ");
     private readonly TabPage _tabFailed = new("失敗リスト (0)");
-    private readonly TextBox _txtLog = new() { Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical, Dock = DockStyle.Fill, Font = new Font("Consolas", 9), BorderStyle = BorderStyle.None };
+    private readonly TextBox _txtLog = new() { Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical, Dock = DockStyle.Fill, Font = new Font("Consolas", 9f), BorderStyle = BorderStyle.None };
     private readonly BufferedListView _lvFailed = new() { View = View.Details, FullRowSelect = true, Dock = DockStyle.Fill, BorderStyle = BorderStyle.None };
-    private readonly Button _btnRetryFailed = new() { Text = "失敗ファイルを一括再試行", Width = 185, Height = 26, Enabled = false };
-    private readonly Button _btnClearLog = new() { Text = "ログ消去", Width = 78, Height = 24 };
+    private readonly Button _btnRetryFailed;
+    private readonly Button _btnClearLog;
+
+    private readonly StatusStrip _statusStrip = new() { SizingGrip = true };
+    private readonly ToolStripStatusLabel _sslConn = new("未接続") { Spring = false };
+    private readonly ToolStripStatusLabel _sslHost = new("") { Spring = true, TextAlign = ContentAlignment.MiddleLeft };
+    private readonly ToolStripStatusLabel _sslHint = new("F5: 更新 | BackSpace: 親フォルダ | Delete: 削除 | D&D: 即アップロード") { Spring = false };
 
     private SplitContainer _paneSplit = null!;
     private SplitContainer _mainSplit = null!;
@@ -119,122 +135,210 @@ public class MainForm : Form
 
     private readonly List<Panel> _themedPanels = new();
     private readonly List<Panel> _themedSubPanels = new();
+    private readonly List<Panel> _themedBannerPanels = new();
     private readonly List<Label> _themedLabels = new();
+    private readonly List<Label> _themedPrimaryLabels = new();
     private readonly List<CheckBox> _themedChecks = new();
     private readonly List<Button> _neutralButtons = new();
 
     public MainForm()
     {
+        AutoScaleMode = AutoScaleMode.Dpi;
+        Font = new Font("Meiryo UI", 9f);
+
         _settings = AppSettingsManager.Load();
-        _theme = _settings.ThemeName == "Light" ? ThemeManager.Light : ThemeManager.Dark;
+        _theme = _settings.ThemeName == "Dark" ? ThemeManager.Dark : ThemeManager.Light;
+        _fileIcons = ThemeManager.CreateFileIcons();
+
+        // DPI・フォントに完全追従する AutoSize ボタン群を初期化（文字切れを構造的に防止）
+        _btnSaveBookmark = CreateButton("保存");
+        _btnDeleteBookmark = CreateButton("削除");
+        _btnTogglePass = CreateButton("表示");
+        _btnConnect = CreateButton("接続", bold: true);
+        _btnDisconnect = CreateButton("切断");
+        _btnDisconnect.Enabled = false;
+        _btnTheme = CreateButton("ダーク表示");
+
+        _btnUpload = CreateButton("↑ アップロード (左→右)", bold: true, padH: 12);
+        _btnDownload = CreateButton("↓ 抽出ダウンロード (右→左)", bold: true, padH: 12);
+        _btnCancel = CreateButton("■ 中断", bold: true, padH: 10);
+        _btnCancel.Enabled = false;
+
+        _btnLocalUp = CreateButton("↑ 上へ", padH: 7);
+        _btnLocalBrowse = CreateButton("参照...", padH: 7);
+        _btnLocalRefresh = CreateButton("↻ 更新", padH: 7);
+        _btnLocalSelectAll = CreateButton("全選択", padH: 7);
+
+        _btnRemoteUp = CreateButton("↑ 上へ", padH: 7);
+        _btnRemoteRefresh = CreateButton("↻ 更新", padH: 7);
+        _btnRemoteNewDir = CreateButton("+ フォルダ", padH: 7);
+        _btnRemoteSelectAll = CreateButton("全選択", padH: 7);
+
+        _btnRetryFailed = CreateButton("失敗ファイルを一括再試行", bold: true, padH: 10);
+        _btnRetryFailed.Enabled = false;
+        _btnClearLog = CreateButton("ログ消去", padH: 8);
+
+        _lblConnBadge.Font = new Font(Font, FontStyle.Bold);
+        _lblLocalTitle.Font = new Font(Font, FontStyle.Bold);
+        _lblRemoteTitle.Font = new Font(Font, FontStyle.Bold);
 
         string defaultDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Desktop), "FTPDX_Downloads");
         _currentLocalPath = !string.IsNullOrWhiteSpace(_settings.LastLocalDir) && Directory.Exists(_settings.LastLocalDir)
             ? _settings.LastLocalDir
             : defaultDir;
-        try { Directory.CreateDirectory(_currentLocalPath); } catch { _currentLocalPath = Environment.GetFolderPath(Environment.SpecialFolder.Desktop); }
+        try { Directory.CreateDirectory(_currentLocalPath); }
+        catch { _currentLocalPath = Environment.GetFolderPath(Environment.SpecialFolder.Desktop); }
 
         Text = $"FTPDX {AppVersion} — 軽量・高耐久 並列FTP/FTPSクライアント";
-        Size = new Size(Math.Clamp(_settings.WindowWidth, 980, 2400), Math.Clamp(_settings.WindowHeight, 640, 1400));
-        MinimumSize = new Size(980, 640);
-        Font = new Font("Yu Gothic UI", 9.5f);
+        Size = new Size(Math.Clamp(_settings.WindowWidth, 1020, 2400), Math.Clamp(_settings.WindowHeight, 660, 1400));
+        MinimumSize = new Size(1000, 650);
         KeyPreview = true;
 
         _cmbEncryption.Items.AddRange(new object[] { "自動 (推奨)", "FTP (平文)", "FTPS (Explicit)", "FTPS (Implicit)" });
         _cmbEncryption.SelectedIndex = 0;
 
+        _chkEnableFilter.Checked = _settings.EnableFolderFilter;
         _txtFilterFolder.Text = _settings.LastFilterFolders;
         _numWorkers.Value = Math.Clamp(_settings.DefaultWorkers, 1, 16);
         _chkSkipSameSize.Checked = _settings.SkipSameSize;
 
+        _lvLocal.SmallImageList = _fileIcons;
+        _lvRemote.SmallImageList = _fileIcons;
+
+        BuildMenuBar();
         BuildLayout();
         BuildContextMenus();
         SetupToolTips();
         BindEvents();
+        UpdateFilterUiState();
         LoadBookmarks();
         LoadLocalDirectory(_currentLocalPath);
         ApplyTheme(_theme);
         _uiTimer.Start();
     }
 
+    private Button CreateButton(string text, bool bold = false, int padH = 9)
+    {
+        var btn = new Button
+        {
+            Text = text,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            Padding = new Padding(padH, 3, padH, 3),
+            Margin = new Padding(3, 2, 3, 2),
+            Anchor = AnchorStyles.Left
+        };
+        if (bold) btn.Font = new Font(Font, FontStyle.Bold);
+        return btn;
+    }
+
     private Label CreateLabel(string text, Padding? margin = null)
     {
-        var lbl = new Label { Text = text, AutoSize = true, Margin = margin ?? new Padding(4, 6, 2, 0) };
+        var lbl = new Label
+        {
+            Text = text,
+            AutoSize = true,
+            Anchor = AnchorStyles.Left,
+            Margin = margin ?? new Padding(6, 4, 2, 4)
+        };
         _themedLabels.Add(lbl);
         return lbl;
+    }
+
+    private Panel CreateSeparator()
+    {
+        var sep = new Panel
+        {
+            Width = 1,
+            Height = 22,
+            Margin = new Padding(8, 2, 8, 2),
+            Anchor = AnchorStyles.Left
+        };
+        _themedSubPanels.Add(sep);
+        return sep;
+    }
+
+    private void BuildMenuBar()
+    {
+        var mConn = new ToolStripMenuItem("接続(&C)");
+        mConn.DropDownItems.Add("サーバーへ接続", null, async (_, _) => await ConnectAsync());
+        mConn.DropDownItems.Add("切断", null, async (_, _) => await DisconnectAsync());
+        mConn.DropDownItems.Add(new ToolStripSeparator());
+        mConn.DropDownItems.Add("現在の設定をブックマーク保存", null, (_, _) => SaveCurrentBookmark());
+        mConn.DropDownItems.Add("選択中のブックマークを削除", null, (_, _) => DeleteSelectedBookmark());
+        mConn.DropDownItems.Add(new ToolStripSeparator());
+        mConn.DropDownItems.Add("終了(&X)", null, (_, _) => Close());
+
+        var mCmd = new ToolStripMenuItem("コマンド(&M)");
+        mCmd.DropDownItems.Add("アップロード (左→右)", null, async (_, _) => await StartUploadFromLocalPaneAsync());
+        mCmd.DropDownItems.Add("ダウンロード (右→左)", null, async (_, _) => await StartDownloadAsync());
+        mCmd.DropDownItems.Add("転送を中断", null, (_, _) => CancelTransfer());
+        mCmd.DropDownItems.Add(new ToolStripSeparator());
+        mCmd.DropDownItems.Add("失敗ファイルを一括再試行", null, async (_, _) => await RetryFailedAsync());
+        mCmd.DropDownItems.Add("リモートに新規フォルダ作成", null, async (_, _) => await CreateRemoteDirectoryPromptAsync());
+
+        var mView = new ToolStripMenuItem("表示(&V)");
+        mView.DropDownItems.Add("すべて最新に更新 (F5)", null, async (_, _) =>
+        {
+            LoadLocalDirectory(_currentLocalPath);
+            if (_engine.IsConfigured) await LoadRemoteDirectoryAsync(_currentRemotePath);
+        });
+        mView.DropDownItems.Add("ローカルフォルダをエクスプローラーで開く", null, (_, _) => OpenLocalInExplorer());
+        mView.DropDownItems.Add(new ToolStripSeparator());
+        _miThemeToggle = new ToolStripMenuItem("ダークモードに切替", null, (_, _) => ToggleTheme());
+        mView.DropDownItems.Add(_miThemeToggle);
+        mView.DropDownItems.Add("転送ログを消去", null, (_, _) => _txtLog.Clear());
+
+        var mHelp = new ToolStripMenuItem("ヘルプ(&H)");
+        mHelp.DropDownItems.Add("ショートカット・基本操作ガイド", null, (_, _) => ShowQuickHelp());
+        mHelp.DropDownItems.Add($"バージョン情報 (FTPDX {AppVersion})", null, (_, _) =>
+        {
+            MessageBox.Show(
+                this,
+                $"FTPDX {AppVersion}\n軽量・高耐久 並列FTP/FTPSクライアント\n\nAuthor: salessystem-inc\nRepository: https://github.com/salessystem-inc/ftpdx\nLicense: MIT License",
+                "FTPDX バージョン情報",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Information);
+        });
+
+        _menuStrip.Items.AddRange(new ToolStripItem[] { mConn, mCmd, mView, mHelp });
+        MainMenuStrip = _menuStrip;
     }
 
     private void BuildLayout()
     {
         SuspendLayout();
-        // 1段目: ブランド・ブックマーク・接続ステータス・テーマ切替
-        var headerBar = new TableLayoutPanel
+
+        // 1段目: ブックマーク＆接続設定バー（高DPI・狭幅でも自動折り返しで一切見切れない）
+        var bookmarkBar = new FlowLayoutPanel
         {
             Dock = DockStyle.Top,
             AutoSize = true,
             AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            ColumnCount = 2,
-            Padding = new Padding(8, 5, 8, 4)
-        };
-        headerBar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        headerBar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        _themedPanels.Add(headerBar);
-
-        var headerLeft = new FlowLayoutPanel
-        {
-            Dock = DockStyle.Fill,
-            AutoSize = true,
-            AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            WrapContents = true,
-            Margin = Padding.Empty
-        };
-        _themedPanels.Add(headerLeft);
-        _lblBrand.Margin = new Padding(0, 3, 14, 0);
-        headerLeft.Controls.AddRange(new Control[]
-        {
-            _lblBrand,
-            CreateLabel("ブックマーク:"), _cmbBookmarks, _btnSaveBookmark, _btnDeleteBookmark
-        });
-
-        var headerRight = new FlowLayoutPanel
-        {
-            Dock = DockStyle.Fill,
-            AutoSize = true,
-            AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            WrapContents = false,
-            Margin = Padding.Empty
-        };
-        _themedPanels.Add(headerRight);
-        _lblConnBadge.Margin = new Padding(6, 5, 10, 0);
-        headerRight.Controls.AddRange(new Control[] { _lblConnBadge, _btnTheme });
-
-        headerBar.Controls.Add(headerLeft, 0, 0);
-        headerBar.Controls.Add(headerRight, 1, 0);
-
-        // 2段目: サーバー接続設定バー（高DPI・狭幅画面では自動で折り返し見切れ防止）
-        var connBar = new FlowLayoutPanel
-        {
-            Dock = DockStyle.Top,
-            AutoSize = true,
-            AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            Padding = new Padding(8, 4, 8, 4),
+            Padding = new Padding(8, 5, 8, 4),
             WrapContents = true
         };
-        _themedSubPanels.Add(connBar);
-        _chkAllowInvalidCert.Margin = new Padding(6, 5, 6, 0);
-        _themedChecks.Add(_chkAllowInvalidCert);
-        connBar.Controls.AddRange(new Control[]
+        _themedPanels.Add(bookmarkBar);
+        bookmarkBar.Controls.AddRange(new Control[]
         {
-            CreateLabel("Host:", new Padding(0, 5, 2, 0)), _txtHost,
-            CreateLabel("Port:", new Padding(6, 5, 2, 0)), _numPort,
-            CreateLabel("User:", new Padding(6, 5, 2, 0)), _txtUser,
-            CreateLabel("Pass:", new Padding(6, 5, 2, 0)), _txtPass, _btnTogglePass,
-            CreateLabel("暗号化:", new Padding(6, 5, 2, 0)), _cmbEncryption,
+            CreateLabel("ブックマーク:", new Padding(0, 4, 4, 4)),
+            _cmbBookmarks, _btnSaveBookmark, _btnDeleteBookmark,
+            CreateSeparator(),
+            CreateLabel("Host:", new Padding(2, 4, 2, 4)), _txtHost,
+            CreateLabel("Port:"), _numPort,
+            CreateLabel("User:"), _txtUser,
+            CreateLabel("Pass:"), _txtPass, _btnTogglePass,
+            CreateLabel("暗号化:"), _cmbEncryption,
             _chkAllowInvalidCert,
-            _btnConnect, _btnDisconnect
+            _btnConnect, _btnDisconnect,
+            _lblConnBadge,
+            _btnTheme
         });
+        _chkAllowInvalidCert.Margin = new Padding(6, 4, 6, 4);
+        _lblConnBadge.Margin = new Padding(10, 4, 8, 4);
+        _themedChecks.Add(_chkAllowInvalidCert);
 
-        // 3段目: 転送オプション・実行バー
+        // 2段目: FFFTPライク転送・抽出バー
         var actionBar = new FlowLayoutPanel
         {
             Dock = DockStyle.Top,
@@ -243,97 +347,175 @@ public class MainForm : Form
             Padding = new Padding(8, 5, 8, 5),
             WrapContents = true
         };
-        _themedPanels.Add(actionBar);
-        _chkSkipSameSize.Margin = new Padding(8, 6, 10, 0);
+        _themedSubPanels.Add(actionBar);
+        _chkEnableFilter.Margin = new Padding(4, 4, 4, 4);
+        _chkSkipSameSize.Margin = new Padding(8, 4, 4, 4);
+        _themedChecks.Add(_chkEnableFilter);
         _themedChecks.Add(_chkSkipSameSize);
         actionBar.Controls.AddRange(new Control[]
         {
-            CreateLabel("抽出フォルダ名 (空欄=全DL):", new Padding(0, 6, 2, 0)), _txtFilterFolder,
-            CreateLabel("並列数:", new Padding(10, 6, 2, 0)), _numWorkers,
-            _chkSkipSameSize,
-            _btnDownload, _btnUpload, _btnCancel
+            _btnUpload, _btnDownload, _btnCancel,
+            CreateSeparator(),
+            _chkEnableFilter, _txtFilterFolder,
+            CreateLabel("並列数:", new Padding(10, 4, 2, 4)), _numWorkers,
+            _chkSkipSameSize
         });
 
-        // 左ペイン: ローカルファイル一覧
+        // 左ペイン: ローカル (PC)
         var localPane = new Panel { Dock = DockStyle.Fill, Padding = new Padding(6, 4, 3, 4) };
         _themedPanels.Add(localPane);
-        var localHeader = new TableLayoutPanel
+
+        var localBanner = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            Padding = new Padding(6, 4, 6, 4),
+            WrapContents = true
+        };
+        _themedBannerPanels.Add(localBanner);
+        _themedPrimaryLabels.Add(_lblLocalTitle);
+        localBanner.Controls.AddRange(new Control[]
+        {
+            _lblLocalTitle,
+            CreateLabel("— 送信元 / 保存先", new Padding(4, 2, 0, 2))
+        });
+
+        var localToolbar = new TableLayoutPanel
+        {
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            ColumnCount = 5,
+            RowCount = 1,
+            Padding = new Padding(0, 4, 0, 4)
+        };
+        localToolbar.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        localToolbar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        localToolbar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        localToolbar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        localToolbar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        localToolbar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        localToolbar.Controls.Add(_txtLocalPath, 0, 0);
+        localToolbar.Controls.Add(_btnLocalUp, 1, 0);
+        localToolbar.Controls.Add(_btnLocalBrowse, 2, 0);
+        localToolbar.Controls.Add(_btnLocalRefresh, 3, 0);
+        localToolbar.Controls.Add(_btnLocalSelectAll, 4, 0);
+
+        var localFooter = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Bottom,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            Padding = new Padding(4, 2, 4, 2)
+        };
+        _themedSubPanels.Add(localFooter);
+        _themedLabels.Add(_lblLocalSummary);
+        localFooter.Controls.Add(_lblLocalSummary);
+
+        _lvLocal.Columns.Add("名前", 260);
+        _lvLocal.Columns.Add("サイズ", 95, HorizontalAlignment.Right);
+        _lvLocal.Columns.Add("更新日時", 140);
+        _lvLocal.Columns.Add("種類", 76);
+
+        localPane.Controls.Add(_lvLocal);
+        localPane.Controls.Add(localFooter);
+        localPane.Controls.Add(localToolbar);
+        localPane.Controls.Add(localBanner);
+
+        // 右ペイン: ホスト (リモート)
+        var remotePane = new Panel { Dock = DockStyle.Fill, Padding = new Padding(3, 4, 6, 4) };
+        _themedPanels.Add(remotePane);
+
+        var remoteBanner = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            Padding = new Padding(6, 4, 6, 4),
+            WrapContents = true
+        };
+        _themedBannerPanels.Add(remoteBanner);
+        _themedPrimaryLabels.Add(_lblRemoteTitle);
+        remoteBanner.Controls.AddRange(new Control[]
+        {
+            _lblRemoteTitle,
+            CreateLabel("— チェックまたは選択してDL / D&Dで即UP", new Padding(4, 2, 0, 2))
+        });
+
+        var remoteToolbar = new TableLayoutPanel
         {
             Dock = DockStyle.Top,
             AutoSize = true,
             AutoSizeMode = AutoSizeMode.GrowAndShrink,
             ColumnCount = 6,
-            Padding = new Padding(0, 0, 0, 3)
+            RowCount = 1,
+            Padding = new Padding(0, 4, 0, 4)
         };
-        localHeader.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        localHeader.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        localHeader.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        localHeader.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        localHeader.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        localHeader.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        localHeader.Controls.Add(CreateLabel("ローカル:", new Padding(0, 5, 4, 0)), 0, 0);
-        localHeader.Controls.Add(_txtLocalPath, 1, 0);
-        localHeader.Controls.Add(_btnLocalUp, 2, 0);
-        localHeader.Controls.Add(_btnLocalBrowse, 3, 0);
-        localHeader.Controls.Add(_btnLocalRefresh, 4, 0);
-        localHeader.Controls.Add(_btnLocalSelectAll, 5, 0);
+        remoteToolbar.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        remoteToolbar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        remoteToolbar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        remoteToolbar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        remoteToolbar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        remoteToolbar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        remoteToolbar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        remoteToolbar.Controls.Add(_txtRemotePath, 0, 0);
+        remoteToolbar.Controls.Add(_txtRemoteSearch, 1, 0);
+        remoteToolbar.Controls.Add(_btnRemoteUp, 2, 0);
+        remoteToolbar.Controls.Add(_btnRemoteRefresh, 3, 0);
+        remoteToolbar.Controls.Add(_btnRemoteNewDir, 4, 0);
+        remoteToolbar.Controls.Add(_btnRemoteSelectAll, 5, 0);
 
-        _lvLocal.Columns.Add("名前 (チェックでUP対象)", 250);
-        _lvLocal.Columns.Add("種類", 72);
-        _lvLocal.Columns.Add("サイズ", 92);
-        _lvLocal.Columns.Add("更新日時", 128);
-        localPane.Controls.Add(_lvLocal);
-        localPane.Controls.Add(localHeader);
-
-        // 右ペイン: リモートファイル一覧
-        var remotePane = new Panel { Dock = DockStyle.Fill, Padding = new Padding(3, 4, 6, 4) };
-        _themedPanels.Add(remotePane);
-        var remoteHeader = new TableLayoutPanel
+        var remoteFooter = new FlowLayoutPanel
         {
-            Dock = DockStyle.Top,
+            Dock = DockStyle.Bottom,
             AutoSize = true,
             AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            ColumnCount = 7,
-            Padding = new Padding(0, 0, 0, 3)
+            Padding = new Padding(4, 2, 4, 2)
         };
-        remoteHeader.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        remoteHeader.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        remoteHeader.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        remoteHeader.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        remoteHeader.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        remoteHeader.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        remoteHeader.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        remoteHeader.Controls.Add(CreateLabel("リモート:", new Padding(0, 5, 4, 0)), 0, 0);
-        remoteHeader.Controls.Add(_txtRemotePath, 1, 0);
-        remoteHeader.Controls.Add(_txtRemoteSearch, 2, 0);
-        remoteHeader.Controls.Add(_btnRemoteUp, 3, 0);
-        remoteHeader.Controls.Add(_btnRemoteRefresh, 4, 0);
-        remoteHeader.Controls.Add(_btnRemoteNewDir, 5, 0);
-        remoteHeader.Controls.Add(_btnRemoteSelectAll, 6, 0);
+        _themedSubPanels.Add(remoteFooter);
+        _themedLabels.Add(_lblRemoteSummary);
+        remoteFooter.Controls.Add(_lblRemoteSummary);
 
-        _lvRemote.Columns.Add("名前 (チェックでDL対象 / D&DでUP)", 270);
-        _lvRemote.Columns.Add("種類", 72);
-        _lvRemote.Columns.Add("サイズ", 92);
-        _lvRemote.Columns.Add("更新日時", 128);
+        _lvRemote.Columns.Add("名前", 260);
+        _lvRemote.Columns.Add("サイズ", 95, HorizontalAlignment.Right);
+        _lvRemote.Columns.Add("更新日時", 140);
+        _lvRemote.Columns.Add("種類", 76);
+
         remotePane.Controls.Add(_lvRemote);
-        remotePane.Controls.Add(remoteHeader);
+        remotePane.Controls.Add(remoteFooter);
+        remotePane.Controls.Add(remoteToolbar);
+        remotePane.Controls.Add(remoteBanner);
 
         _paneSplit = new SplitContainer
         {
             Dock = DockStyle.Fill,
-            Orientation = Orientation.Vertical
+            Orientation = Orientation.Vertical,
+            SplitterWidth = 5
         };
         _paneSplit.Panel1.Controls.Add(localPane);
         _paneSplit.Panel2.Controls.Add(remotePane);
 
-        // 下部: 進捗バー＋ログ／失敗リストタブ
+        // 下部: 進捗バー＋ステータス行（AutoSizeで絶対に見切れない）＋ログ／失敗リストタブ
+        var statusRow = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            Padding = new Padding(4, 3, 4, 3),
+            WrapContents = true
+        };
+        _themedPanels.Add(statusRow);
+        _themedPrimaryLabels.Add(_lblStatus);
+        statusRow.Controls.Add(_lblStatus);
+
         var logToolbar = new FlowLayoutPanel
         {
             Dock = DockStyle.Top,
             AutoSize = true,
             AutoSizeMode = AutoSizeMode.GrowAndShrink,
             FlowDirection = FlowDirection.RightToLeft,
-            Padding = new Padding(4, 2, 4, 2)
+            Padding = new Padding(6, 4, 6, 4)
         };
         _themedSubPanels.Add(logToolbar);
         logToolbar.Controls.Add(_btnClearLog);
@@ -345,14 +527,14 @@ public class MainForm : Form
             Dock = DockStyle.Top,
             AutoSize = true,
             AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            Padding = new Padding(4, 3, 4, 3)
+            Padding = new Padding(6, 4, 6, 4)
         };
         _themedSubPanels.Add(failToolbar);
         failToolbar.Controls.Add(_btnRetryFailed);
-        _lvFailed.Columns.Add("方向", 58);
-        _lvFailed.Columns.Add("リモートパス", 420);
-        _lvFailed.Columns.Add("エラー内容", 420);
-        _lvFailed.Columns.Add("時刻", 85);
+        _lvFailed.Columns.Add("方向", 60);
+        _lvFailed.Columns.Add("リモートパス", 440);
+        _lvFailed.Columns.Add("エラー内容", 440);
+        _lvFailed.Columns.Add("時刻", 90);
         _tabFailed.Controls.Add(_lvFailed);
         _tabFailed.Controls.Add(failToolbar);
 
@@ -362,21 +544,26 @@ public class MainForm : Form
         var bottomContainer = new Panel { Dock = DockStyle.Fill };
         _themedPanels.Add(bottomContainer);
         bottomContainer.Controls.Add(_bottomTabs);
-        bottomContainer.Controls.Add(_lblStatus);
+        bottomContainer.Controls.Add(statusRow);
         bottomContainer.Controls.Add(_progressBar);
 
         _mainSplit = new SplitContainer
         {
             Dock = DockStyle.Fill,
-            Orientation = Orientation.Horizontal
+            Orientation = Orientation.Horizontal,
+            SplitterWidth = 5
         };
         _mainSplit.Panel1.Controls.Add(_paneSplit);
         _mainSplit.Panel2.Controls.Add(bottomContainer);
 
+        _statusStrip.Items.AddRange(new ToolStripItem[] { _sslConn, _sslHost, _sslHint });
+
+        // Dock優先順: 最後に追加したTopコントロールほど最上部に配置される
         Controls.Add(_mainSplit);
         Controls.Add(actionBar);
-        Controls.Add(connBar);
-        Controls.Add(headerBar);
+        Controls.Add(bookmarkBar);
+        Controls.Add(_menuStrip);
+        Controls.Add(_statusStrip);
 
         _neutralButtons.AddRange(new[]
         {
@@ -418,21 +605,16 @@ public class MainForm : Form
 
     private void BuildContextMenus()
     {
-        // ローカル右クリックメニュー
         var localMenu = new ContextMenuStrip();
-        localMenu.Items.Add("チェック項目をアップロード", null, async (_, _) => await StartUploadFromLocalPaneAsync());
-        localMenu.Items.Add("エクスプローラーで開く", null, (_, _) =>
-        {
-            try { Process.Start(new ProcessStartInfo("explorer.exe", $"\"{_currentLocalPath}\"") { UseShellExecute = true }); } catch { }
-        });
+        localMenu.Items.Add("選択/チェック項目をアップロード (左→右)", null, async (_, _) => await StartUploadFromLocalPaneAsync());
+        localMenu.Items.Add("エクスプローラーで開く", null, (_, _) => OpenLocalInExplorer());
         localMenu.Items.Add("新規ローカルフォルダ作成", null, (_, _) => CreateLocalDirectoryPrompt());
         localMenu.Items.Add(new ToolStripSeparator());
         localMenu.Items.Add("最新に更新 (F5)", null, (_, _) => LoadLocalDirectory(_currentLocalPath));
         _lvLocal.ContextMenuStrip = localMenu;
 
-        // リモート右クリックメニュー
         var remoteMenu = new ContextMenuStrip();
-        remoteMenu.Items.Add("チェック項目をダウンロード", null, async (_, _) => await StartDownloadAsync());
+        remoteMenu.Items.Add("選択/チェック項目をダウンロード (右→左)", null, async (_, _) => await StartDownloadAsync());
         remoteMenu.Items.Add("新規リモートフォルダ作成", null, async (_, _) => await CreateRemoteDirectoryPromptAsync());
         remoteMenu.Items.Add("名前の変更", null, async (_, _) => await RenameSelectedRemoteItemAsync());
         remoteMenu.Items.Add("削除... (Delete)", null, async (_, _) => await DeleteSelectedRemoteItemAsync());
@@ -450,7 +632,8 @@ public class MainForm : Form
 
     private void SetupToolTips()
     {
-        _toolTip.SetToolTip(_txtFilterFolder, "特定フォルダ名のみ一括DLします。カンマ区切りで複数指定可（例: data, images）。空欄なら全フォルダ対象。");
+        _toolTip.SetToolTip(_chkEnableFilter, "ON: 指定した名前のフォルダ（例: data）配下だけを複数フォルダから一括抽出DLします。\nOFF: FFFTP同様に選択したファイル・フォルダをそのまま全件DLします。");
+        _toolTip.SetToolTip(_txtFilterFolder, "抽出対象フォルダ名。カンマ区切りで複数指定可（例: data, images）。");
         _toolTip.SetToolTip(_numWorkers, "同時接続ワーカー数（推奨: 4〜6）。サーバー制限に応じて調整してください。");
         _toolTip.SetToolTip(_chkSkipSameSize, "ローカルに同名かつ同サイズのファイルが既にある場合はダウンロードをスキップします（レジューム対応）。");
         _toolTip.SetToolTip(_btnTogglePass, "パスワードの表示／非表示を切替");
@@ -458,17 +641,47 @@ public class MainForm : Form
         _toolTip.SetToolTip(_cmbEncryption, "通常は「自動 (推奨)」で問題ありません。Implicit FTPS 選択時は標準ポート 990 を自動提案します。");
     }
 
+    private void ToggleTheme()
+    {
+        ApplyTheme(_theme.Name == "Dark" ? ThemeManager.Light : ThemeManager.Dark);
+    }
+
     private void ApplyTheme(UiTheme t)
     {
         _theme = t;
         BackColor = t.BgWindow;
         ForeColor = t.TextPrimary;
-        _lblBrand.ForeColor = t.AccentPrimary;
+
+        var menuRenderer = new ToolStripProfessionalRenderer(new ThemedColorTable(t));
+        _menuStrip.Renderer = menuRenderer;
+        _menuStrip.BackColor = t.BgPanel;
+        _menuStrip.ForeColor = t.TextPrimary;
+        ApplyMenuItemColors(_menuStrip.Items, t.TextPrimary);
+
+        if (_lvLocal.ContextMenuStrip != null)
+        {
+            _lvLocal.ContextMenuStrip.Renderer = menuRenderer;
+            _lvLocal.ContextMenuStrip.BackColor = t.BgPanel;
+            _lvLocal.ContextMenuStrip.ForeColor = t.TextPrimary;
+            ApplyMenuItemColors(_lvLocal.ContextMenuStrip.Items, t.TextPrimary);
+        }
+        if (_lvRemote.ContextMenuStrip != null)
+        {
+            _lvRemote.ContextMenuStrip.Renderer = menuRenderer;
+            _lvRemote.ContextMenuStrip.BackColor = t.BgPanel;
+            _lvRemote.ContextMenuStrip.ForeColor = t.TextPrimary;
+            ApplyMenuItemColors(_lvRemote.ContextMenuStrip.Items, t.TextPrimary);
+        }
+
+        _statusStrip.BackColor = t.BgSubPanel;
+        _statusStrip.ForeColor = t.TextSecondary;
 
         foreach (var p in _themedPanels) p.BackColor = t.BgPanel;
         foreach (var p in _themedSubPanels) p.BackColor = t.BgSubPanel;
+        foreach (var p in _themedBannerPanels) p.BackColor = t.BgPaneBanner;
         foreach (var l in _themedLabels) l.ForeColor = t.TextSecondary;
-        foreach (var c in _themedChecks) c.ForeColor = t.TextSecondary;
+        foreach (var l in _themedPrimaryLabels) l.ForeColor = t.TextPrimary;
+        foreach (var c in _themedChecks) c.ForeColor = t.TextPrimary;
 
         _tabLog.BackColor = t.BgPanel;
         _tabLog.ForeColor = t.TextPrimary;
@@ -489,7 +702,6 @@ public class MainForm : Form
 
         _txtLog.BackColor = t.BgList;
         _txtLog.ForeColor = t.TextPrimary;
-        _lblStatus.ForeColor = t.TextPrimary;
 
         foreach (var btn in _neutralButtons) ThemeManager.StyleButton(btn, t);
         ThemeManager.StyleButton(_btnConnect, t, t.AccentPrimary);
@@ -498,8 +710,32 @@ public class MainForm : Form
         ThemeManager.StyleButton(_btnCancel, t, t.AccentDanger);
         ThemeManager.StyleButton(_btnRetryFailed, t, t.AccentPrimary);
 
-        _btnTheme.Text = t.Name == "Dark" ? "☀ Light" : "🌙 Dark";
+        bool isDark = t.Name == "Dark";
+        _btnTheme.Text = isDark ? "ライト表示" : "ダーク表示";
+        _miThemeToggle.Text = isDark ? "ライトモードに切替" : "ダークモードに切替";
         UpdateConnectionBadge(_engine.IsConnected ? "Connected" : "Disconnected");
+    }
+
+    private static void ApplyMenuItemColors(ToolStripItemCollection items, Color foreColor)
+    {
+        foreach (ToolStripItem item in items)
+        {
+            item.ForeColor = foreColor;
+            if (item is ToolStripMenuItem mi && mi.DropDownItems.Count > 0)
+            {
+                ApplyMenuItemColors(mi.DropDownItems, foreColor);
+            }
+        }
+    }
+
+    private void UpdateFilterUiState()
+    {
+        bool enabled = _chkEnableFilter.Checked;
+        _txtFilterFolder.Enabled = enabled;
+        string filterLabel = _txtFilterFolder.Text.Trim();
+        _btnDownload.Text = enabled && !string.IsNullOrEmpty(filterLabel)
+            ? $"↓ 抽出DL [{filterLabel}] (右→左)"
+            : "↓ ダウンロード (右→左)";
     }
 
     private void UpdateConnectionBadge(string state)
@@ -516,16 +752,21 @@ public class MainForm : Form
                 _lblConnBadge.Text = "● 接続中 (Keep-Alive)";
                 _lblConnBadge.ForeColor = _theme.AccentSuccess;
                 _btnDisconnect.Enabled = !_isTransferring;
+                _sslConn.Text = "接続中 (Keep-Alive)";
+                _sslHost.Text = string.IsNullOrEmpty(_connectedHostLabel) ? "" : $"ホスト: {_connectedHostLabel}";
                 break;
             case "Connecting":
             case "Reconnecting":
                 _lblConnBadge.Text = "● 接続/再接続中...";
                 _lblConnBadge.ForeColor = _theme.AccentWarning;
+                _sslConn.Text = "接続/再接続中...";
                 break;
             default:
                 _lblConnBadge.Text = "● 未接続";
                 _lblConnBadge.ForeColor = _theme.TextSecondary;
                 _btnDisconnect.Enabled = false;
+                _sslConn.Text = "未接続";
+                _sslHost.Text = "";
                 break;
         }
     }
@@ -534,8 +775,8 @@ public class MainForm : Form
     {
         Shown += (_, _) =>
         {
-            ConfigureSplitContainerSafe(_mainSplit, 180, 130, 0.62);
-            ConfigureSplitContainerSafe(_paneSplit, 220, 220, 0.50);
+            ConfigureSplitContainerSafe(_mainSplit, 180, 150, 0.64);
+            ConfigureSplitContainerSafe(_paneSplit, 240, 240, 0.50);
         };
 
         // キーボードショートカット (F5: 更新 / BackSpace: 親フォルダ / Delete: リモート削除)
@@ -545,13 +786,9 @@ public class MainForm : Form
             {
                 e.Handled = true;
                 if (_lvRemote.Focused && _engine.IsConfigured)
-                {
                     await LoadRemoteDirectoryAsync(_currentRemotePath);
-                }
                 else if (_lvLocal.Focused)
-                {
                     LoadLocalDirectory(_currentLocalPath);
-                }
                 else
                 {
                     LoadLocalDirectory(_currentLocalPath);
@@ -580,15 +817,21 @@ public class MainForm : Form
 
         _engine.ConnectionStateChanged += UpdateConnectionBadge;
 
-        _btnTheme.Click += (_, _) => ApplyTheme(_theme.Name == "Dark" ? ThemeManager.Light : ThemeManager.Dark);
-        _btnTogglePass.Click += (_, _) => _txtPass.UseSystemPasswordChar = !_txtPass.UseSystemPasswordChar;
+        _btnTheme.Click += (_, _) => ToggleTheme();
+        _btnTogglePass.Click += (_, _) =>
+        {
+            _txtPass.UseSystemPasswordChar = !_txtPass.UseSystemPasswordChar;
+            _btnTogglePass.Text = _txtPass.UseSystemPasswordChar ? "表示" : "隠す";
+        };
         _cmbBookmarks.SelectedIndexChanged += (_, _) => ApplySelectedBookmark();
         _btnSaveBookmark.Click += (_, _) => SaveCurrentBookmark();
         _btnDeleteBookmark.Click += (_, _) => DeleteSelectedBookmark();
         _btnConnect.Click += async (_, _) => await ConnectAsync();
         _btnDisconnect.Click += async (_, _) => await DisconnectAsync();
 
-        // Implicit FTPS 選択時の標準ポート (990 <-> 21) 自動切り替え補助
+        _chkEnableFilter.CheckedChanged += (_, _) => UpdateFilterUiState();
+        _txtFilterFolder.TextChanged += (_, _) => UpdateFilterUiState();
+
         _cmbEncryption.SelectedIndexChanged += (_, _) =>
         {
             if (_suppressEncryptionPortHint) return;
@@ -599,7 +842,6 @@ public class MainForm : Form
                 _numPort.Value = 21;
         };
 
-        // Enterキーで接続（Host/User/Pass欄）
         KeyEventHandler connectOnEnter = async (_, e) =>
         {
             if (e.KeyCode == Keys.Enter && _btnConnect.Enabled)
@@ -620,7 +862,11 @@ public class MainForm : Form
         };
         _btnLocalUp.Click += (_, _) => NavigateLocalUp();
         _btnLocalRefresh.Click += (_, _) => LoadLocalDirectory(_currentLocalPath);
-        _btnLocalSelectAll.Click += (_, _) => ToggleSelectAll(_lvLocal);
+        _btnLocalSelectAll.Click += (_, _) =>
+        {
+            ToggleSelectAll(_lvLocal);
+            UpdateLocalSummary();
+        };
         _txtLocalPath.KeyDown += (_, e) =>
         {
             if (e.KeyCode == Keys.Enter)
@@ -641,8 +887,24 @@ public class MainForm : Form
         _lvLocal.DoubleClick += (_, _) =>
         {
             if (_lvLocal.SelectedItems.Count == 0) return;
-            if (_lvLocal.SelectedItems[0].Tag is string path && Directory.Exists(path))
+            var tag = _lvLocal.SelectedItems[0].Tag;
+            if (ReferenceEquals(tag, ParentDirectorySentinel.Instance))
+            {
+                NavigateLocalUp();
+            }
+            else if (tag is string path && Directory.Exists(path))
+            {
                 LoadLocalDirectory(path);
+            }
+        };
+        _lvLocal.ItemChecked += (_, e) =>
+        {
+            if (ReferenceEquals(e.Item.Tag, ParentDirectorySentinel.Instance) && e.Item.Checked)
+            {
+                e.Item.Checked = false;
+                return;
+            }
+            if (!_suppressCheckSummary) UpdateLocalSummary();
         };
         _lvLocal.ColumnClick += (_, e) => SortListView(_lvLocal, _localSorter, e.Column);
 
@@ -650,7 +912,11 @@ public class MainForm : Form
         _btnRemoteUp.Click += async (_, _) => await NavigateRemoteUpAsync();
         _btnRemoteRefresh.Click += async (_, _) => await LoadRemoteDirectoryAsync(_currentRemotePath);
         _btnRemoteNewDir.Click += async (_, _) => await CreateRemoteDirectoryPromptAsync();
-        _btnRemoteSelectAll.Click += (_, _) => ToggleSelectAll(_lvRemote);
+        _btnRemoteSelectAll.Click += (_, _) =>
+        {
+            ToggleSelectAll(_lvRemote);
+            UpdateRemoteSummary();
+        };
         _txtRemotePath.KeyDown += async (_, e) =>
         {
             if (e.KeyCode == Keys.Enter)
@@ -671,20 +937,31 @@ public class MainForm : Form
         _lvRemote.DoubleClick += async (_, _) =>
         {
             if (_lvRemote.SelectedItems.Count == 0) return;
-            if (_lvRemote.SelectedItems[0].Tag is FtpListItem item && item.Type == FtpObjectType.Directory)
+            var tag = _lvRemote.SelectedItems[0].Tag;
+            if (ReferenceEquals(tag, ParentDirectorySentinel.Instance))
+            {
+                await NavigateRemoteUpAsync();
+            }
+            else if (tag is FtpListItem item && item.Type == FtpObjectType.Directory)
+            {
                 await LoadRemoteDirectoryAsync(item.FullName);
+            }
+        };
+        _lvRemote.ItemChecked += (_, e) =>
+        {
+            if (ReferenceEquals(e.Item.Tag, ParentDirectorySentinel.Instance) && e.Item.Checked)
+            {
+                e.Item.Checked = false;
+                return;
+            }
+            if (!_suppressCheckSummary) UpdateRemoteSummary();
         };
         _lvRemote.ColumnClick += (_, e) => SortListView(_lvRemote, _remoteSorter, e.Column);
 
         // 転送操作
         _btnDownload.Click += async (_, _) => await StartDownloadAsync();
         _btnUpload.Click += async (_, _) => await StartUploadFromLocalPaneAsync();
-        _btnCancel.Click += (_, _) =>
-        {
-            _btnCancel.Enabled = false;
-            _lblStatus.Text = "中断処理中... 進行中の通信を安全に停止しています";
-            _transferCts?.Cancel();
-        };
+        _btnCancel.Click += (_, _) => CancelTransfer();
         _btnRetryFailed.Click += async (_, _) => await RetryFailedAsync();
         _btnClearLog.Click += (_, _) => _txtLog.Clear();
 
@@ -731,7 +1008,45 @@ public class MainForm : Form
                 Task.Run(async () => await _engine.DisposeAsync()).Wait(1500);
             }
             catch { }
+            _fileIcons.Dispose();
         };
+    }
+
+    private void CancelTransfer()
+    {
+        if (!_isTransferring) return;
+        _btnCancel.Enabled = false;
+        _lblStatus.Text = "中断処理中... 進行中の通信を安全に停止しています";
+        _transferCts?.Cancel();
+    }
+
+    private void OpenLocalInExplorer()
+    {
+        try
+        {
+            Process.Start(new ProcessStartInfo("explorer.exe", $"\"{_currentLocalPath}\"") { UseShellExecute = true });
+        }
+        catch { }
+    }
+
+    private void ShowQuickHelp()
+    {
+        MessageBox.Show(
+            this,
+            "【基本操作（FFFTPライク）】\n" +
+            "・左ペインが「ローカル(PC)」、右ペインが「ホスト(リモート)」です。\n" +
+            "・フォルダのダブルクリックで中へ移動、一番上の「..」ダブルクリックで親フォルダへ戻ります。\n" +
+            "・項目にチェック（または行選択）をして「アップロード(左→右)」「ダウンロード(右→左)」を押します。\n" +
+            "・エクスプローラーから右ペインへのドラッグ＆ドロップでも即座に並列アップロードできます。\n\n" +
+            "【特定フォルダ一括抽出（FTPDXの強み）】\n" +
+            "・「特定フォルダのみ抽出」をONにしてフォルダ名（例: data / カンマ区切り複数可）を指定すると、\n" +
+            "  複数選択したリモートフォルダ配下から該当フォルダだけを一括ダウンロードします。\n" +
+            "・通常の全件ダウンロードをしたい場合はチェックをOFFにしてください。\n\n" +
+            "【ショートカット】\n" +
+            "・F5 : 一覧更新 / BackSpace : 親フォルダ / Delete : リモート削除 / Esc : 絞り込みクリア",
+            "FTPDX 操作ガイド",
+            MessageBoxButtons.OK,
+            MessageBoxIcon.Information);
     }
 
     private void NavigateLocalUp()
@@ -757,18 +1072,31 @@ public class MainForm : Form
             _settings.WindowHeight = Height;
         }
         _settings.LastLocalDir = _currentLocalPath;
+        _settings.EnableFolderFilter = _chkEnableFilter.Checked;
         _settings.LastFilterFolders = _txtFilterFolder.Text.Trim();
         _settings.DefaultWorkers = (int)_numWorkers.Value;
         _settings.SkipSameSize = _chkSkipSameSize.Checked;
         AppSettingsManager.Save(_settings);
     }
 
-    private static void ToggleSelectAll(ListView lv)
+    private void ToggleSelectAll(ListView lv)
     {
-        bool anyUnchecked = lv.Items.Cast<ListViewItem>().Any(i => !i.Checked);
+        var selectable = lv.Items.Cast<ListViewItem>()
+            .Where(i => !ReferenceEquals(i.Tag, ParentDirectorySentinel.Instance))
+            .ToList();
+        bool anyUnchecked = selectable.Any(i => !i.Checked);
+
+        _suppressCheckSummary = true;
         lv.BeginUpdate();
-        foreach (ListViewItem item in lv.Items) item.Checked = anyUnchecked;
-        lv.EndUpdate();
+        try
+        {
+            foreach (var item in selectable) item.Checked = anyUnchecked;
+        }
+        finally
+        {
+            lv.EndUpdate();
+            _suppressCheckSummary = false;
+        }
     }
 
     private static void SortListView(ListView lv, FileListSorter sorter, int column)
@@ -784,6 +1112,50 @@ public class MainForm : Form
         lv.Sort();
     }
 
+    private void UpdateLocalSummary()
+    {
+        int dirs = 0, files = 0, checkedCount = 0;
+        foreach (ListViewItem item in _lvLocal.Items)
+        {
+            if (ReferenceEquals(item.Tag, ParentDirectorySentinel.Instance)) continue;
+            if (item.SubItems.Count > 3 && item.SubItems[3].Text == "フォルダ") dirs++;
+            else files++;
+            if (item.Checked) checkedCount++;
+        }
+        _lblLocalSummary.Text = checkedCount > 0
+            ? $"フォルダ: {dirs:N0} / ファイル: {files:N0}  (チェック: {checkedCount:N0})"
+            : $"フォルダ: {dirs:N0} / ファイル: {files:N0}";
+    }
+
+    private void UpdateRemoteSummary()
+    {
+        if (!_engine.IsConfigured)
+        {
+            _lblRemoteSummary.Text = "未接続";
+            return;
+        }
+        int dirs = 0, files = 0, checkedCount = 0;
+        foreach (ListViewItem item in _lvRemote.Items)
+        {
+            if (ReferenceEquals(item.Tag, ParentDirectorySentinel.Instance)) continue;
+            if (item.SubItems.Count > 3 && item.SubItems[3].Text == "フォルダ") dirs++;
+            else files++;
+            if (item.Checked) checkedCount++;
+        }
+        _lblRemoteSummary.Text = checkedCount > 0
+            ? $"フォルダ: {dirs:N0} / ファイル: {files:N0}  (チェック: {checkedCount:N0})"
+            : $"フォルダ: {dirs:N0} / ファイル: {files:N0}";
+    }
+
+    private static ListViewItem CreateParentListItem()
+    {
+        var lvi = new ListViewItem("..", 0) { Tag = ParentDirectorySentinel.Instance };
+        lvi.SubItems.Add(new ListViewItem.ListViewSubItem(lvi, "") { Tag = 0L });
+        lvi.SubItems.Add(new ListViewItem.ListViewSubItem(lvi, "") { Tag = DateTime.MinValue });
+        lvi.SubItems.Add("親フォルダ");
+        return lvi;
+    }
+
     private void LoadLocalDirectory(string path)
     {
         try
@@ -795,30 +1167,43 @@ public class MainForm : Form
             var di = new DirectoryInfo(path);
             var listItems = new List<ListViewItem>();
 
+            if (di.Parent != null)
+            {
+                listItems.Add(CreateParentListItem());
+            }
+
             foreach (var dir in di.GetDirectories())
             {
-                var lvi = new ListViewItem($"📁 {dir.Name}") { Tag = dir.FullName };
-                lvi.SubItems.Add("フォルダ");
+                var lvi = new ListViewItem(dir.Name, 1) { Tag = dir.FullName };
                 lvi.SubItems.Add(new ListViewItem.ListViewSubItem(lvi, "") { Tag = 0L });
                 lvi.SubItems.Add(new ListViewItem.ListViewSubItem(lvi, dir.LastWriteTime.ToString("yyyy-MM-dd HH:mm")) { Tag = dir.LastWriteTime });
+                lvi.SubItems.Add("フォルダ");
                 listItems.Add(lvi);
             }
             foreach (var file in di.GetFiles())
             {
-                var lvi = new ListViewItem(file.Name) { Tag = file.FullName };
-                lvi.SubItems.Add("ファイル");
+                var lvi = new ListViewItem(file.Name, 2) { Tag = file.FullName };
                 lvi.SubItems.Add(new ListViewItem.ListViewSubItem(lvi, FormatBytes(file.Length)) { Tag = file.Length });
                 lvi.SubItems.Add(new ListViewItem.ListViewSubItem(lvi, file.LastWriteTime.ToString("yyyy-MM-dd HH:mm")) { Tag = file.LastWriteTime });
+                lvi.SubItems.Add("ファイル");
                 listItems.Add(lvi);
             }
 
-            // O(N log N) の高速一括描画（ソーターを一時解除して AddRange）
+            _suppressCheckSummary = true;
             _lvLocal.BeginUpdate();
-            _lvLocal.ListViewItemSorter = null;
-            _lvLocal.Items.Clear();
-            if (listItems.Count > 0) _lvLocal.Items.AddRange(listItems.ToArray());
-            _lvLocal.ListViewItemSorter = _localSorter;
-            _lvLocal.EndUpdate();
+            try
+            {
+                _lvLocal.ListViewItemSorter = null;
+                _lvLocal.Items.Clear();
+                if (listItems.Count > 0) _lvLocal.Items.AddRange(listItems.ToArray());
+                _lvLocal.ListViewItemSorter = _localSorter;
+            }
+            finally
+            {
+                _lvLocal.EndUpdate();
+                _suppressCheckSummary = false;
+            }
+            UpdateLocalSummary();
         }
         catch (Exception ex)
         {
@@ -842,12 +1227,14 @@ public class MainForm : Form
             _btnConnect.Enabled = false;
             var enc = (EncryptionOption)Math.Clamp(_cmbEncryption.SelectedIndex, 0, 3);
             var info = new FtpConnectionInfo(host, (int)_numPort.Value, _txtUser.Text.Trim(), _txtPass.Text, enc, _chkAllowInvalidCert.Checked);
+            _connectedHostLabel = $"{info.Host}:{info.Port}";
             await _engine.ConnectAsync(info, EnqueueLog, CancellationToken.None);
             string initPath = string.IsNullOrWhiteSpace(_txtRemotePath.Text) ? "/" : _txtRemotePath.Text.Trim();
             await LoadRemoteDirectoryAsync(initPath);
         }
         catch (Exception ex)
         {
+            _connectedHostLabel = "";
             EnqueueLog($"[接続エラー] {ex.Message}");
             MessageBox.Show(this, $"接続できませんでした:\n{ex.Message}", "FTPDX - 接続エラー", MessageBoxButtons.OK, MessageBoxIcon.Error);
         }
@@ -860,9 +1247,11 @@ public class MainForm : Form
     private async Task DisconnectAsync()
     {
         if (_isTransferring) return;
+        _connectedHostLabel = "";
         await _engine.DisconnectAsync();
         _cachedRemoteItems = Array.Empty<FtpListItem>();
         _lvRemote.Items.Clear();
+        UpdateRemoteSummary();
         EnqueueLog("サーバーから切断しました");
     }
 
@@ -874,7 +1263,6 @@ public class MainForm : Form
         {
             string target = FtpTransferEngine.NormalizeRemotePath(path);
             var items = await _engine.ListDirectoryAsync(target, CancellationToken.None);
-            // 古い非同期応答で最新表示を上書きしない
             if (seq != Volatile.Read(ref _remoteLoadSeq)) return;
 
             _cachedRemoteItems = items;
@@ -899,23 +1287,36 @@ public class MainForm : Form
             .Where(x => string.IsNullOrEmpty(keyword) || x.Name.Contains(keyword, StringComparison.OrdinalIgnoreCase));
 
         var listItems = new List<ListViewItem>();
+        if (_currentRemotePath != "/")
+        {
+            listItems.Add(CreateParentListItem());
+        }
+
         foreach (var item in filtered)
         {
             bool isDir = item.Type == FtpObjectType.Directory;
-            var lvi = new ListViewItem(isDir ? $"📁 {item.Name}" : item.Name) { Tag = item };
-            lvi.SubItems.Add(isDir ? "フォルダ" : "ファイル");
+            var lvi = new ListViewItem(item.Name, isDir ? 1 : 2) { Tag = item };
             lvi.SubItems.Add(new ListViewItem.ListViewSubItem(lvi, isDir ? "" : FormatBytes(item.Size)) { Tag = isDir ? 0L : item.Size });
             lvi.SubItems.Add(new ListViewItem.ListViewSubItem(lvi, item.Modified.ToString("yyyy-MM-dd HH:mm")) { Tag = item.Modified });
+            lvi.SubItems.Add(isDir ? "フォルダ" : "ファイル");
             listItems.Add(lvi);
         }
 
-        // O(N log N) の高速一括描画
+        _suppressCheckSummary = true;
         _lvRemote.BeginUpdate();
-        _lvRemote.ListViewItemSorter = null;
-        _lvRemote.Items.Clear();
-        if (listItems.Count > 0) _lvRemote.Items.AddRange(listItems.ToArray());
-        _lvRemote.ListViewItemSorter = _remoteSorter;
-        _lvRemote.EndUpdate();
+        try
+        {
+            _lvRemote.ListViewItemSorter = null;
+            _lvRemote.Items.Clear();
+            if (listItems.Count > 0) _lvRemote.Items.AddRange(listItems.ToArray());
+            _lvRemote.ListViewItemSorter = _remoteSorter;
+        }
+        finally
+        {
+            _lvRemote.EndUpdate();
+            _suppressCheckSummary = false;
+        }
+        UpdateRemoteSummary();
     }
 
     private async Task StartDownloadAsync()
@@ -931,13 +1332,38 @@ public class MainForm : Form
             return;
         }
 
-        var targets = _lvRemote.CheckedItems.Cast<ListViewItem>()
-            .Select(x => (FtpListItem)x.Tag!)
+        // チェック項目を優先し、未チェック時は選択（ハイライト）項目を対象にする（FFFTPライク操作）
+        var pickedItems = _lvRemote.CheckedItems.Cast<ListViewItem>()
+            .Select(x => x.Tag)
+            .OfType<FtpListItem>()
+            .ToList();
+
+        if (pickedItems.Count == 0)
+        {
+            pickedItems = _lvRemote.SelectedItems.Cast<ListViewItem>()
+                .Select(x => x.Tag)
+                .OfType<FtpListItem>()
+                .ToList();
+        }
+
+        var targets = pickedItems
             .Select(item => new RemoteSelectionTarget(item.FullName, item.Name, item.Type == FtpObjectType.Directory, item.Size))
             .ToList();
 
+        string activeFilter = _chkEnableFilter.Checked ? _txtFilterFolder.Text.Trim() : "";
+
         if (targets.Count == 0)
         {
+            if (string.IsNullOrEmpty(activeFilter))
+            {
+                var dr = MessageBox.Show(
+                    this,
+                    $"項目が選択されていません。\n現在表示中のリモートフォルダ「{_currentRemotePath}」配下をすべてダウンロードしますか？",
+                    "FTPDX - ダウンロード確認",
+                    MessageBoxButtons.YesNo,
+                    MessageBoxIcon.Question);
+                if (dr != DialogResult.Yes) return;
+            }
             string curName = _currentRemotePath == "/" ? "" : _currentRemotePath.Split('/').Last();
             targets.Add(new RemoteSelectionTarget(_currentRemotePath, curName, true, 0));
         }
@@ -949,7 +1375,7 @@ public class MainForm : Form
         {
             var res = await _engine.DownloadFilteredAsync(
                 targets,
-                _txtFilterFolder.Text,
+                activeFilter,
                 _currentLocalPath,
                 (int)_numWorkers.Value,
                 _chkSkipSameSize.Checked,
@@ -988,10 +1414,23 @@ public class MainForm : Form
             return;
         }
 
-        var paths = _lvLocal.CheckedItems.Cast<ListViewItem>().Select(i => (string)i.Tag!).ToArray();
+        // チェック項目を優先し、未チェック時は選択（ハイライト）項目を対象にする（FFFTPライク操作）
+        var paths = _lvLocal.CheckedItems.Cast<ListViewItem>()
+            .Select(i => i.Tag)
+            .OfType<string>()
+            .ToArray();
+
         if (paths.Length == 0)
         {
-            MessageBox.Show(this, "左側（ローカル）でアップロードしたいファイルまたはフォルダにチェックを入れてください。", "FTPDX", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            paths = _lvLocal.SelectedItems.Cast<ListViewItem>()
+                .Select(i => i.Tag)
+                .OfType<string>()
+                .ToArray();
+        }
+
+        if (paths.Length == 0)
+        {
+            MessageBox.Show(this, "左側（ローカル）でアップロードしたいファイルまたはフォルダを選択（またはチェック）してください。", "FTPDX", MessageBoxButtons.OK, MessageBoxIcon.Information);
             return;
         }
         await ExecuteUploadAsync(paths);
@@ -1100,8 +1539,8 @@ public class MainForm : Form
         int total = res.Completed + res.Skipped + res.Failed;
         if (total == 0)
         {
-            _progressBar.Maximum = 1;
             _progressBar.Value = 0;
+            _progressBar.Maximum = 1;
             string msg = $"{label}完了: 対象ファイルは 0 件でした (所要時間: {elapsed})";
             EnqueueLog($"=== {msg} ===");
             _lblStatus.Text = msg;
@@ -1219,23 +1658,74 @@ public class MainForm : Form
         using var form = new Form
         {
             Text = title,
-            Width = 430,
-            Height = 172,
+            AutoScaleMode = AutoScaleMode.Dpi,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            MinimumSize = new Size(420, 0),
             FormBorderStyle = FormBorderStyle.FixedDialog,
             StartPosition = FormStartPosition.CenterParent,
             MaximizeBox = false,
             MinimizeBox = false,
             BackColor = _theme.BgPanel,
             ForeColor = _theme.TextPrimary,
-            Font = Font
+            Font = Font,
+            Padding = new Padding(14)
         };
-        var lbl = new Label { Left = 14, Top = 14, Width = 386, Height = 38, Text = prompt, ForeColor = _theme.TextPrimary };
-        var txt = new TextBox { Left = 14, Top = 56, Width = 386, Text = defaultValue, BackColor = _theme.BgInput, ForeColor = _theme.TextPrimary };
-        var ok = new Button { Text = "OK", Left = 236, Width = 78, Height = 28, Top = 92, DialogResult = DialogResult.OK };
-        var cancel = new Button { Text = "キャンセル", Left = 322, Width = 78, Height = 28, Top = 92, DialogResult = DialogResult.Cancel };
+
+        var root = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            ColumnCount = 1,
+            RowCount = 3
+        };
+        root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+
+        var lbl = new Label
+        {
+            Text = prompt,
+            AutoSize = true,
+            MaximumSize = new Size(390, 0),
+            ForeColor = _theme.TextPrimary,
+            Margin = new Padding(0, 0, 0, 8)
+        };
+        var txt = new TextBox
+        {
+            Text = defaultValue,
+            Width = 390,
+            Anchor = AnchorStyles.Left | AnchorStyles.Right,
+            BackColor = _theme.BgInput,
+            ForeColor = _theme.TextPrimary,
+            Margin = new Padding(0, 0, 0, 12)
+        };
+
+        var btnPanel = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            FlowDirection = FlowDirection.RightToLeft,
+            Margin = Padding.Empty
+        };
+        var ok = CreateButton("OK", bold: true, padH: 14);
+        ok.DialogResult = DialogResult.OK;
+        var cancel = CreateButton("キャンセル", padH: 12);
+        cancel.DialogResult = DialogResult.Cancel;
         ThemeManager.StyleButton(ok, _theme, _theme.AccentPrimary);
         ThemeManager.StyleButton(cancel, _theme);
-        form.Controls.AddRange(new Control[] { lbl, txt, ok, cancel });
+
+        btnPanel.Controls.Add(cancel);
+        btnPanel.Controls.Add(ok);
+
+        root.Controls.Add(lbl, 0, 0);
+        root.Controls.Add(txt, 0, 1);
+        root.Controls.Add(btnPanel, 0, 2);
+
+        form.Controls.Add(root);
         form.AcceptButton = ok;
         form.CancelButton = cancel;
         return form.ShowDialog(this) == DialogResult.OK ? txt.Text : null;
@@ -1411,11 +1901,13 @@ public class MainForm : Form
             _txtUser.Text = b.User;
             _txtPass.Text = b.Password;
             _chkAllowInvalidCert.Checked = b.AllowInvalidCert;
+            _chkEnableFilter.Checked = b.EnableFolderFilter;
             _txtFilterFolder.Text = b.FilterFolder;
             _numWorkers.Value = Math.Clamp(b.Workers, (int)_numWorkers.Minimum, (int)_numWorkers.Maximum);
             if (!string.IsNullOrWhiteSpace(b.LocalDir) && Directory.Exists(b.LocalDir))
                 LoadLocalDirectory(b.LocalDir);
             _txtRemotePath.Text = string.IsNullOrWhiteSpace(b.InitialRemoteDir) ? "/" : b.InitialRemoteDir;
+            UpdateFilterUiState();
         }
         finally
         {
@@ -1442,6 +1934,7 @@ public class MainForm : Form
         target.Password = _txtPass.Text;
         target.Encryption = (EncryptionOption)Math.Clamp(_cmbEncryption.SelectedIndex, 0, 3);
         target.AllowInvalidCert = _chkAllowInvalidCert.Checked;
+        target.EnableFolderFilter = _chkEnableFilter.Checked;
         target.FilterFolder = _txtFilterFolder.Text.Trim();
         target.Workers = (int)_numWorkers.Value;
         target.LocalDir = _currentLocalPath;

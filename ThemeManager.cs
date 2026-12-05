@@ -1,15 +1,23 @@
 using System;
 using System.Collections;
 using System.Drawing;
+using System.Drawing.Drawing2D;
 using System.Windows.Forms;
 
 namespace FTPDX;
+
+public sealed class ParentDirectorySentinel
+{
+    public static readonly ParentDirectorySentinel Instance = new();
+    private ParentDirectorySentinel() { }
+}
 
 public record UiTheme(
     string Name,
     Color BgWindow,
     Color BgPanel,
     Color BgSubPanel,
+    Color BgPaneBanner,
     Color BgInput,
     Color BgList,
     Color TextPrimary,
@@ -25,11 +33,31 @@ public record UiTheme(
 
 public static class ThemeManager
 {
+    public static readonly UiTheme Light = new(
+        Name: "Light",
+        BgWindow: Color.FromArgb(240, 244, 249),
+        BgPanel: Color.FromArgb(255, 255, 255),
+        BgSubPanel: Color.FromArgb(246, 248, 252),
+        BgPaneBanner: Color.FromArgb(232, 240, 252),
+        BgInput: Color.FromArgb(255, 255, 255),
+        BgList: Color.FromArgb(255, 255, 255),
+        TextPrimary: Color.FromArgb(22, 30, 46),
+        TextSecondary: Color.FromArgb(88, 102, 124),
+        AccentPrimary: Color.FromArgb(37, 99, 235),
+        AccentSuccess: Color.FromArgb(22, 163, 74),
+        AccentDanger: Color.FromArgb(220, 38, 38),
+        AccentWarning: Color.FromArgb(217, 119, 6),
+        BorderColor: Color.FromArgb(203, 213, 225),
+        ButtonBg: Color.FromArgb(244, 247, 251),
+        ButtonHover: Color.FromArgb(226, 234, 245)
+    );
+
     public static readonly UiTheme Dark = new(
         Name: "Dark",
         BgWindow: Color.FromArgb(20, 22, 28),
         BgPanel: Color.FromArgb(29, 32, 41),
         BgSubPanel: Color.FromArgb(35, 39, 49),
+        BgPaneBanner: Color.FromArgb(38, 45, 62),
         BgInput: Color.FromArgb(43, 47, 59),
         BgList: Color.FromArgb(25, 28, 35),
         TextPrimary: Color.FromArgb(236, 240, 246),
@@ -43,35 +71,20 @@ public static class ThemeManager
         ButtonHover: Color.FromArgb(63, 71, 89)
     );
 
-    public static readonly UiTheme Light = new(
-        Name: "Light",
-        BgWindow: Color.FromArgb(241, 245, 249),
-        BgPanel: Color.FromArgb(255, 255, 255),
-        BgSubPanel: Color.FromArgb(248, 250, 252),
-        BgInput: Color.FromArgb(255, 255, 255),
-        BgList: Color.FromArgb(255, 255, 255),
-        TextPrimary: Color.FromArgb(15, 23, 42),
-        TextSecondary: Color.FromArgb(100, 116, 139),
-        AccentPrimary: Color.FromArgb(37, 99, 235),
-        AccentSuccess: Color.FromArgb(22, 163, 74),
-        AccentDanger: Color.FromArgb(220, 38, 38),
-        AccentWarning: Color.FromArgb(217, 119, 6),
-        BorderColor: Color.FromArgb(203, 213, 225),
-        ButtonBg: Color.FromArgb(241, 245, 249),
-        ButtonHover: Color.FromArgb(226, 232, 240)
-    );
-
     public static void StyleButton(Button btn, UiTheme theme, Color? accent = null)
     {
         btn.FlatStyle = FlatStyle.Flat;
         btn.FlatAppearance.BorderSize = 1;
+        btn.UseVisualStyleBackColor = false;
         btn.Cursor = Cursors.Hand;
+        btn.TextAlign = ContentAlignment.MiddleCenter;
+
         if (accent.HasValue)
         {
             btn.BackColor = accent.Value;
             btn.ForeColor = Color.White;
             btn.FlatAppearance.BorderColor = accent.Value;
-            btn.FlatAppearance.MouseOverBackColor = ControlPaint.Light(accent.Value, 0.12f);
+            btn.FlatAppearance.MouseOverBackColor = ControlPaint.Light(accent.Value, 0.14f);
         }
         else
         {
@@ -80,6 +93,75 @@ public static class ThemeManager
             btn.FlatAppearance.BorderColor = theme.BorderColor;
             btn.FlatAppearance.MouseOverBackColor = theme.ButtonHover;
         }
+    }
+
+    /// <summary>
+    /// 外部画像ファイル不要で FFFTP 風の16x16アイコン（0:親フォルダ, 1:フォルダ, 2:ファイル）を生成
+    /// </summary>
+    public static ImageList CreateFileIcons()
+    {
+        var list = new ImageList
+        {
+            ImageSize = new Size(16, 16),
+            ColorDepth = ColorDepth.Depth32Bit
+        };
+        list.Images.Add("up", DrawUpFolderIcon());
+        list.Images.Add("folder", DrawFolderIcon());
+        list.Images.Add("file", DrawFileIcon());
+        return list;
+    }
+
+    private static Bitmap DrawFolderIcon()
+    {
+        var bmp = new Bitmap(16, 16);
+        using var g = Graphics.FromImage(bmp);
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.Clear(Color.Transparent);
+
+        using var tabBrush = new SolidBrush(Color.FromArgb(228, 174, 48));
+        using var bodyBrush = new SolidBrush(Color.FromArgb(248, 206, 84));
+        using var borderPen = new Pen(Color.FromArgb(184, 134, 24), 1f);
+
+        g.FillRectangle(tabBrush, 1, 3, 6, 3);
+        g.FillRectangle(bodyBrush, 1, 5, 13, 9);
+        g.DrawRectangle(borderPen, 1, 5, 13, 9);
+        g.DrawLine(borderPen, 1, 3, 7, 3);
+        g.DrawLine(borderPen, 1, 3, 1, 5);
+        g.DrawLine(borderPen, 7, 3, 8, 5);
+        return bmp;
+    }
+
+    private static Bitmap DrawUpFolderIcon()
+    {
+        var bmp = DrawFolderIcon();
+        using var g = Graphics.FromImage(bmp);
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        using var arrowPen = new Pen(Color.FromArgb(30, 96, 210), 2f) { StartCap = LineCap.Round, EndCap = LineCap.Round };
+        g.DrawLine(arrowPen, 8, 12, 8, 7);
+        g.DrawLine(arrowPen, 5, 9, 8, 6);
+        g.DrawLine(arrowPen, 11, 9, 8, 6);
+        return bmp;
+    }
+
+    private static Bitmap DrawFileIcon()
+    {
+        var bmp = new Bitmap(16, 16);
+        using var g = Graphics.FromImage(bmp);
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.Clear(Color.Transparent);
+
+        var body = new Point[] { new(3, 1), new(10, 1), new(13, 4), new(13, 14), new(3, 14) };
+        using var fill = new SolidBrush(Color.FromArgb(250, 252, 255));
+        using var corner = new SolidBrush(Color.FromArgb(209, 220, 236));
+        using var pen = new Pen(Color.FromArgb(120, 138, 164), 1f);
+        using var linePen = new Pen(Color.FromArgb(180, 194, 214), 1f);
+
+        g.FillPolygon(fill, body);
+        g.FillPolygon(corner, new Point[] { new(10, 1), new(13, 4), new(10, 4) });
+        g.DrawPolygon(pen, body);
+        g.DrawLine(linePen, 5, 7, 11, 7);
+        g.DrawLine(linePen, 5, 10, 11, 10);
+        return bmp;
     }
 }
 
@@ -96,7 +178,9 @@ public class BufferedListView : ListView
 }
 
 /// <summary>
-/// ListView 列ソート用コンパレータ（フォルダ優先・サイズ数値順・日時順・名前タイブレーク対応）
+/// ListView 列ソート用コンパレータ
+/// 列構成: 0=名前, 1=サイズ, 2=更新日時, 3=種類
+/// 常に「..」を最上位、続いてフォルダを上位に維持
 /// </summary>
 public class FileListSorter : IComparer
 {
@@ -107,23 +191,25 @@ public class FileListSorter : IComparer
     {
         if (x is not ListViewItem lx || y is not ListViewItem ly) return 0;
 
-        bool xIsDir = lx.SubItems.Count > 1 && lx.SubItems[1].Text == "フォルダ";
-        bool yIsDir = ly.SubItems.Count > 1 && ly.SubItems[1].Text == "フォルダ";
+        bool xIsParent = ReferenceEquals(lx.Tag, ParentDirectorySentinel.Instance);
+        bool yIsParent = ReferenceEquals(ly.Tag, ParentDirectorySentinel.Instance);
+        if (xIsParent != yIsParent) return xIsParent ? -1 : 1;
 
-        // 常にフォルダを上位に表示
+        bool xIsDir = lx.SubItems.Count > 3 && lx.SubItems[3].Text == "フォルダ";
+        bool yIsDir = ly.SubItems.Count > 3 && ly.SubItems[3].Text == "フォルダ";
         if (xIsDir != yIsDir) return xIsDir ? -1 : 1;
 
         int result;
-        if (SortColumn == 2)
+        if (SortColumn == 1)
         {
-            long sx = lx.SubItems.Count > 2 && lx.SubItems[2].Tag is long a ? a : 0;
-            long sy = ly.SubItems.Count > 2 && ly.SubItems[2].Tag is long b ? b : 0;
+            long sx = lx.SubItems.Count > 1 && lx.SubItems[1].Tag is long a ? a : 0;
+            long sy = ly.SubItems.Count > 1 && ly.SubItems[1].Tag is long b ? b : 0;
             result = sx.CompareTo(sy);
         }
-        else if (SortColumn == 3)
+        else if (SortColumn == 2)
         {
-            DateTime dx = lx.SubItems.Count > 3 && lx.SubItems[3].Tag is DateTime a ? a : DateTime.MinValue;
-            DateTime dy = ly.SubItems.Count > 3 && ly.SubItems[3].Tag is DateTime b ? b : DateTime.MinValue;
+            DateTime dx = lx.SubItems.Count > 2 && lx.SubItems[2].Tag is DateTime a ? a : DateTime.MinValue;
+            DateTime dy = ly.SubItems.Count > 2 && ly.SubItems[2].Tag is DateTime b ? b : DateTime.MinValue;
             result = dx.CompareTo(dy);
         }
         else
@@ -133,7 +219,6 @@ public class FileListSorter : IComparer
             result = StringComparer.OrdinalIgnoreCase.Compare(tx, ty);
         }
 
-        // 同値の場合は名前昇順で安定化
         if (result == 0 && SortColumn != 0)
         {
             result = StringComparer.OrdinalIgnoreCase.Compare(lx.Text, ly.Text);
@@ -141,4 +226,29 @@ public class FileListSorter : IComparer
 
         return Order == SortOrder.Descending ? -result : result;
     }
+}
+
+/// <summary>
+/// MenuStrip / ContextMenuStrip / StatusStrip にライト・ダーク配色を適用するカラーテーブル
+/// </summary>
+public class ThemedColorTable : ProfessionalColorTable
+{
+    private readonly UiTheme _t;
+    public ThemedColorTable(UiTheme theme) => _t = theme;
+
+    public override Color MenuStripGradientBegin => _t.BgPanel;
+    public override Color MenuStripGradientEnd => _t.BgPanel;
+    public override Color ToolStripDropDownBackground => _t.BgPanel;
+    public override Color ImageMarginGradientBegin => _t.BgSubPanel;
+    public override Color ImageMarginGradientMiddle => _t.BgSubPanel;
+    public override Color ImageMarginGradientEnd => _t.BgSubPanel;
+    public override Color MenuBorder => _t.BorderColor;
+    public override Color MenuItemBorder => _t.AccentPrimary;
+    public override Color MenuItemSelected => _t.ButtonHover;
+    public override Color MenuItemSelectedGradientBegin => _t.ButtonHover;
+    public override Color MenuItemSelectedGradientEnd => _t.ButtonHover;
+    public override Color MenuItemPressedGradientBegin => _t.BgSubPanel;
+    public override Color MenuItemPressedGradientEnd => _t.BgSubPanel;
+    public override Color SeparatorDark => _t.BorderColor;
+    public override Color SeparatorLight => _t.BgPanel;
 }

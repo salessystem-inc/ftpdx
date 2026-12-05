@@ -34,18 +34,18 @@
    - ブックマーク（`bookmarks.json`）および設定（`settings.json`）は `%AppData%\FTPDX\` に保存されるため、リポジトリ内には生成されません。
    - `.gitignore` に `bin/`, `obj/`, `dist/`, `dist-standalone/`, `push_to_github.bat` が含まれていることを確認してください。
 2. **ワンクリック公開・バージョン更新（`push_to_github.bat`）または手動コマンド**:
-   - 新規公開・既存リポジトリのバージョン更新（例: `v0.1.2` → `v0.1.3`）のどちらでも、展開フォルダ内の `push_to_github.bat` をダブルクリックするだけで自動反映されます（新規展開フォルダでも GitHub の既存 `main` 履歴をベースに自動差分同期します）。
+   - 新規公開・既存リポジトリのバージョン更新（例: `v0.1.3` → `v0.1.4`）のどちらでも、展開フォルダ内の `push_to_github.bat` をダブルクリックするだけで自動反映されます（新規展開フォルダでも GitHub の既存 `main` 履歴をベースに自動差分同期します）。
    - 手動で更新する場合（既存のローカルリポジトリフォルダへ上書き展開後）:
    ```bat
    cd ftpdx
    git add -A
-   git commit -m "Release FTPDX v0.1.3"
+   git commit -m "Release FTPDX v0.1.4"
    git push origin main
-   git tag -a v0.1.3 -m "FTPDX v0.1.3"
-   git push origin v0.1.3
+   git tag -a v0.1.4 -m "FTPDX v0.1.4"
+   git push origin v0.1.4
    ```
 3. **GitHub Actions 自動リリース**:
-   - タグ `v0.1.3` をプッシュすると `.github/workflows/build-and-release.yml` が自動実行され、`FTPDX-win-x64-light.zip` と `FTPDX-win-x64-standalone.zip` が `https://github.com/salessystem-inc/ftpdx/releases` に自動公開されます。
+   - タグ `v0.1.4` をプッシュすると `.github/workflows/build-and-release.yml` が自動実行され、`FTPDX-win-x64-light.zip` と `FTPDX-win-x64-standalone.zip` が `https://github.com/salessystem-inc/ftpdx/releases` に自動公開されます。
 4. **ライセンス表記**:
    - 本プロジェクトおよび使用ライブラリ（`FluentFTP` 等）はすべて MIT License 互換です。`LICENSE` ファイルをそのまま同梱してください。
 
