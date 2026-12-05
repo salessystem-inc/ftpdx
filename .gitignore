@@ -1,0 +1,12 @@
+bin/
+obj/
+dist/
+dist-standalone/
+.vs/
+*.user
+*.suo
+*.tmp
+*.ftpdxtmp
+bookmarks.json
+settings.json
+push_to_github.bat
