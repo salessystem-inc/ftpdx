@@ -9,7 +9,7 @@
 **軽量・落ちない・切れない** を追求した Windows 向け並列 FTP / FTPS クライアント（C# / .NET 8 WinForms）。  
 A lightweight, resilient, multi-connection parallel FTP/FTPS client for Windows built with C# (.NET 8 WinForms).
 
-- **Version**: `v0.1.2`
+- **Version**: `v0.1.3`
 - **Author**: [`salessystem-inc`](https://github.com/salessystem-inc)
 - **Repository**: https://github.com/salessystem-inc/ftpdx
 - **License**: MIT License
@@ -43,7 +43,7 @@ A lightweight, resilient, multi-connection parallel FTP/FTPS client for Windows 
 3. `dist\FTPDX.exe` を起動します。
 
 ### GitHub Actions 自動リリース
-`v*` 形式のタグ（例: `v0.1.2`）をプッシュすると、`.github/workflows/build-and-release.yml` が自動実行され、Windows 64bit 用の軽量版・完全単体版 ZIP が [Releases](https://github.com/salessystem-inc/ftpdx/releases) ページに自動公開されます。
+`v*` 形式のタグ（例: `v0.1.3`）をプッシュすると、`.github/workflows/build-and-release.yml` が自動実行され、Windows 64bit 用の軽量版・完全単体版 ZIP が [Releases](https://github.com/salessystem-inc/ftpdx/releases) ページに自動公開されます。
 
 ---
 

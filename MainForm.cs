@@ -15,7 +15,7 @@ namespace FTPDX;
 
 public class MainForm : Form
 {
-    private const string AppVersion = "v0.1.2";
+    private const string AppVersion = "v0.1.3";
 
     private readonly FtpTransferEngine _engine = new();
     private CancellationTokenSource? _transferCts;
@@ -166,6 +166,7 @@ public class MainForm : Form
 
     private void BuildLayout()
     {
+        SuspendLayout();
         // 1段目: ブランド・ブックマーク・接続ステータス・テーマ切替
         var headerBar = new TableLayoutPanel
         {
@@ -320,9 +321,7 @@ public class MainForm : Form
         _paneSplit = new SplitContainer
         {
             Dock = DockStyle.Fill,
-            Orientation = Orientation.Vertical,
-            Panel1MinSize = 260,
-            Panel2MinSize = 260
+            Orientation = Orientation.Vertical
         };
         _paneSplit.Panel1.Controls.Add(localPane);
         _paneSplit.Panel2.Controls.Add(remotePane);
@@ -369,9 +368,7 @@ public class MainForm : Form
         _mainSplit = new SplitContainer
         {
             Dock = DockStyle.Fill,
-            Orientation = Orientation.Horizontal,
-            Panel1MinSize = 200,
-            Panel2MinSize = 140
+            Orientation = Orientation.Horizontal
         };
         _mainSplit.Panel1.Controls.Add(_paneSplit);
         _mainSplit.Panel2.Controls.Add(bottomContainer);
@@ -387,6 +384,36 @@ public class MainForm : Form
             _btnLocalUp, _btnLocalBrowse, _btnLocalRefresh, _btnLocalSelectAll,
             _btnRemoteUp, _btnRemoteRefresh, _btnRemoteNewDir, _btnRemoteSelectAll, _btnClearLog
         });
+
+        ResumeLayout(performLayout: true);
+    }
+
+    private static void ConfigureSplitContainerSafe(SplitContainer sc, int desiredPanel1Min, int desiredPanel2Min, double ratio)
+    {
+        try
+        {
+            int total = sc.Orientation == Orientation.Vertical ? sc.Width : sc.Height;
+            int sw = sc.SplitterWidth;
+            if (total <= sw + 40) return;
+
+            int maxAllowedMin = Math.Max(25, (total - sw) / 3);
+            int p1Min = Math.Min(desiredPanel1Min, maxAllowedMin);
+            int p2Min = Math.Min(desiredPanel2Min, maxAllowedMin);
+
+            sc.Panel1MinSize = 0;
+            sc.Panel2MinSize = 0;
+
+            int minDist = p1Min;
+            int maxDist = total - sw - p2Min;
+            if (maxDist >= minDist)
+            {
+                int target = (int)(total * ratio);
+                sc.SplitterDistance = Math.Clamp(target, minDist, maxDist);
+                sc.Panel1MinSize = p1Min;
+                sc.Panel2MinSize = p2Min;
+            }
+        }
+        catch { }
     }
 
     private void BuildContextMenus()
@@ -396,7 +423,7 @@ public class MainForm : Form
         localMenu.Items.Add("チェック項目をアップロード", null, async (_, _) => await StartUploadFromLocalPaneAsync());
         localMenu.Items.Add("エクスプローラーで開く", null, (_, _) =>
         {
-            try { Process.Start("explorer.exe", _currentLocalPath); } catch { }
+            try { Process.Start(new ProcessStartInfo("explorer.exe", $"\"{_currentLocalPath}\"") { UseShellExecute = true }); } catch { }
         });
         localMenu.Items.Add("新規ローカルフォルダ作成", null, (_, _) => CreateLocalDirectoryPrompt());
         localMenu.Items.Add(new ToolStripSeparator());
@@ -505,14 +532,10 @@ public class MainForm : Form
 
     private void BindEvents()
     {
-        Load += (_, _) =>
+        Shown += (_, _) =>
         {
-            try
-            {
-                _paneSplit.SplitterDistance = Math.Max(300, ClientSize.Width / 2);
-                _mainSplit.SplitterDistance = Math.Max(260, (int)(ClientSize.Height * 0.62));
-            }
-            catch { }
+            ConfigureSplitContainerSafe(_mainSplit, 180, 130, 0.62);
+            ConfigureSplitContainerSafe(_paneSplit, 220, 220, 0.50);
         };
 
         // キーボードショートカット (F5: 更新 / BackSpace: 親フォルダ / Delete: リモート削除)
@@ -1258,6 +1281,8 @@ public class MainForm : Form
             Volatile.Write(ref _progFailed, 0);
             Volatile.Write(ref _progTotal, 0);
             Interlocked.Exchange(ref _progBytes, 0);
+            _progressBar.Value = 0;
+            _progressBar.Maximum = 100;
         }
 
         if (scanning)
@@ -1329,8 +1354,9 @@ public class MainForm : Form
             long bytes = Interlocked.Read(ref _progBytes);
             int processed = Math.Min(done + skip + fail, total);
 
+            if (_progressBar.Value > total) _progressBar.Value = 0;
             _progressBar.Maximum = total;
-            _progressBar.Value = processed;
+            _progressBar.Value = Math.Clamp(processed, _progressBar.Minimum, total);
 
             double sec = Math.Max(0.1, _transferWatch.Elapsed.TotalSeconds);
             string speed = _transferWatch.IsRunning ? $" | 速度: {FormatBytes((long)(bytes / sec))}/s" : "";

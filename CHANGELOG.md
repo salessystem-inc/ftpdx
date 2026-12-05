@@ -2,6 +2,13 @@
 
 All notable changes to **FTPDX** will be documented in this file.
 
+## [v0.1.3] - 2026-12-06
+
+### Fixed
+- **起動時の `SplitContainer` 致命的エラー（`SplitterDistance` 例外）を修正**: `MainForm` コンストラクタ内で親コンテナ配置前（初期サイズ 150×100）に `Panel1MinSize` / `Panel2MinSize` を設定していたため起動直後にクラッシュする不具合を解消。フォーム表示確定後（`Shown`）に実サイズへクランプして安全に適用する `ConfigureSplitContainerSafe` 方式へ変更。
+- **連続転送時の `ProgressBar` 境界エラー対策**: 転送開始時の進捗バーリセットと `Maximum` 更新前のクランプ処理を追加。
+- **スペースを含むローカルフォルダの「エクスプローラーで開く」対応**: 引数をクォートし `UseShellExecute = true` で起動するよう修正。
+
 ## [v0.1.2] - 2026-12-06
 
 ### Added
