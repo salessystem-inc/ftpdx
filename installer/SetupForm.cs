@@ -100,7 +100,7 @@ internal static class SetupVisuals
 
     public static Bitmap CreateBrandEmblem(bool uninstallMode, int size = 48)
     {
-        int dim = Math.Clamp(size, 24, 96);
+        int dim = Math.Clamp(size, 24, 144);
         var bmp = new Bitmap(dim, dim);
         using var g = Graphics.FromImage(bmp);
         g.SmoothingMode = SmoothingMode.AntiAlias;
@@ -134,7 +134,6 @@ internal static class SetupVisuals
 
         if (!uninstallMode)
         {
-            // 双方向並列転送（FTPDX シンボル）
             g.DrawLine(pen, 13, 18, 35, 18);
             g.DrawLine(pen, 29, 12.5f, 35, 18);
             g.DrawLine(pen, 29, 23.5f, 35, 18);
@@ -145,7 +144,6 @@ internal static class SetupVisuals
         }
         else
         {
-            // クリーンアンインストールシンボル
             g.DrawLine(pen, 15, 16, 33, 16);
             g.DrawLine(pen, 20, 12.5f, 28, 12.5f);
             g.DrawRectangle(pen, 17, 16, 14, 18);
@@ -250,7 +248,7 @@ internal static class SetupVisuals
 
     public static Bitmap CreateCompleteIcon(Color accent, int size = 56)
     {
-        int dim = Math.Clamp(size, 32, 96);
+        int dim = Math.Clamp(size, 32, 144);
         var bmp = new Bitmap(dim, dim);
         using var g = Graphics.FromImage(bmp);
         g.SmoothingMode = SmoothingMode.AntiAlias;
@@ -317,7 +315,7 @@ internal static class SetupVisuals
     }
 }
 
-internal sealed class PillLabel : Label
+internal sealed class PillLabel : Control
 {
     public Color PillBackColor { get; set; } = Color.FromArgb(219, 234, 254);
     public Color PillForeColor { get; set; } = Color.FromArgb(37, 99, 235);
@@ -326,8 +324,49 @@ internal sealed class PillLabel : Label
     {
         AutoSize = true;
         BackColor = Color.Transparent;
-        Padding = new Padding(8, 2, 8, 2);
-        SetStyle(ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw | ControlStyles.UserPaint, true);
+        Padding = new Padding(10, 3, 10, 3);
+        SetStyle(
+            ControlStyles.AllPaintingInWmPaint |
+            ControlStyles.OptimizedDoubleBuffer |
+            ControlStyles.ResizeRedraw |
+            ControlStyles.SupportsTransparentBackColor |
+            ControlStyles.UserPaint,
+            true);
+    }
+
+    public override Size GetPreferredSize(Size proposedSize)
+    {
+        string text = string.IsNullOrEmpty(Text) ? " " : Text;
+        Size textSize = TextRenderer.MeasureText(
+            text,
+            Font,
+            new Size(int.MaxValue, int.MaxValue),
+            TextFormatFlags.SingleLine | TextFormatFlags.NoPadding);
+        int extraW = Math.Max(4, (int)Math.Round(4.0 * DeviceDpi / 96.0));
+        return new Size(
+            textSize.Width + Padding.Horizontal + extraW,
+            textSize.Height + Padding.Vertical);
+    }
+
+    protected override void OnTextChanged(EventArgs e)
+    {
+        base.OnTextChanged(e);
+        if (AutoSize) Size = GetPreferredSize(Size.Empty);
+        Invalidate();
+    }
+
+    protected override void OnFontChanged(EventArgs e)
+    {
+        base.OnFontChanged(e);
+        if (AutoSize) Size = GetPreferredSize(Size.Empty);
+        Invalidate();
+    }
+
+    protected override void OnPaddingChanged(EventArgs e)
+    {
+        base.OnPaddingChanged(e);
+        if (AutoSize) Size = GetPreferredSize(Size.Empty);
+        Invalidate();
     }
 
     protected override void OnPaint(PaintEventArgs e)
@@ -348,7 +387,7 @@ internal sealed class PillLabel : Label
             Font,
             ClientRectangle,
             PillForeColor,
-            TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+            TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding);
     }
 }
 
@@ -508,39 +547,59 @@ internal sealed class StepIndicatorBar : Control
             ControlStyles.ResizeRedraw |
             ControlStyles.UserPaint,
             true);
-        Height = 42;
+        Height = 44;
     }
 
     protected override void OnPaint(PaintEventArgs e)
     {
         if (Width <= 10 || Height <= 10) return;
 
+        float scale = Math.Max(1f, DeviceDpi / 96f);
         var g = e.Graphics;
         g.SmoothingMode = SmoothingMode.AntiAlias;
         g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
         g.Clear(Theme.BgSubPanel);
 
-        using var bottomPen = new Pen(Theme.BorderSubtle, 1f);
+        using var bottomPen = new Pen(Theme.BorderSubtle, Math.Max(1f, scale * 0.75f));
         g.DrawLine(bottomPen, 0, Height - 1, Width, Height - 1);
 
         int count = Math.Max(1, StepLabels.Length);
-        int padX = 22;
-        float usableW = Math.Max(100f, Width - padX * 2f);
-        float stepSpan = usableW / count;
+        float padX = 24f * scale;
+        float circleD = 22f * scale;
+        float gapCircleText = 8f * scale;
+        float gapLine = 14f * scale;
         float cy = Height / 2f;
 
         using var boldFont = new Font(Font, FontStyle.Bold);
         using var numFont = new Font(Font.FontFamily, 8.2f, FontStyle.Bold);
 
+        var textWidths = new float[count];
+        float totalContentW = 0f;
+        for (int i = 0; i < count; i++)
+        {
+            var f = i == ActiveStep ? boldFont : Font;
+            var sz = TextRenderer.MeasureText(
+                g,
+                StepLabels[i],
+                f,
+                new Size(int.MaxValue, Height),
+                TextFormatFlags.SingleLine | TextFormatFlags.NoPadding);
+            textWidths[i] = sz.Width;
+            totalContentW += circleD + gapCircleText + textWidths[i];
+        }
+
+        float usableW = Math.Max(100f, Width - padX * 2f);
+        float connectorSpace = count > 1
+            ? Math.Max(20f * scale, (usableW - totalContentW) / (count - 1))
+            : 0f;
+
+        float curX = padX;
         for (int i = 0; i < count; i++)
         {
             bool isDone = i < ActiveStep;
             bool isCurrent = i == ActiveStep;
 
-            float xStart = padX + i * stepSpan;
-            float circleD = 20f;
-            var circleRect = new RectangleF(xStart + 2f, cy - circleD / 2f, circleD, circleD);
-
+            var circleRect = new RectangleF(curX, cy - circleD / 2f, circleD, circleD);
             Color circleFill = isDone
                 ? Theme.AccentSuccess
                 : (isCurrent ? AccentColor : Theme.BgCard);
@@ -550,7 +609,7 @@ internal sealed class StepIndicatorBar : Control
 
             using (var b = new SolidBrush(circleFill))
                 g.FillEllipse(b, circleRect);
-            using (var p = new Pen(circleBorder, 1.3f))
+            using (var p = new Pen(circleBorder, Math.Max(1.2f, 1.3f * scale)))
                 g.DrawEllipse(p, circleRect);
 
             string badgeText = isDone ? "✓" : (i + 1).ToString();
@@ -561,11 +620,10 @@ internal sealed class StepIndicatorBar : Control
                 numFont,
                 Rectangle.Round(circleRect),
                 numColor,
-                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding);
 
-            int textX = (int)(circleRect.Right + 8f);
-            int textW = (int)Math.Max(40f, stepSpan - circleD - 34f);
-            var labelRect = new Rectangle(textX, 0, textW, Height);
+            float textX = circleRect.Right + gapCircleText;
+            var labelRect = new Rectangle((int)Math.Round(textX), 0, (int)Math.Ceiling(textWidths[i] + 4f * scale), Height);
             Color lblColor = isCurrent ? Theme.TextPrimary : (isDone ? Theme.TextSecondary : Theme.TextMuted);
             TextRenderer.DrawText(
                 g,
@@ -573,21 +631,26 @@ internal sealed class StepIndicatorBar : Control
                 isCurrent ? boldFont : Font,
                 labelRect,
                 lblColor,
-                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding);
 
+            float stepEnd = textX + textWidths[i];
             if (i < count - 1)
             {
-                float lineX1 = xStart + stepSpan - 22f;
-                float lineX2 = xStart + stepSpan - 4f;
-                if (lineX2 > lineX1)
+                float lineX1 = stepEnd + gapLine;
+                float nextStart = stepEnd + connectorSpace;
+                float lineX2 = nextStart - gapLine;
+                if (lineX2 > lineX1 + 4f * scale)
                 {
-                    using var connPen = new Pen(isDone ? Theme.AccentSuccess : Theme.BorderColor, 1.6f)
+                    using var connPen = new Pen(
+                        isDone ? Theme.AccentSuccess : Theme.BorderColor,
+                        Math.Max(1.5f, 1.6f * scale))
                     {
                         StartCap = LineCap.Round,
                         EndCap = LineCap.Round
                     };
                     g.DrawLine(connPen, lineX1, cy, lineX2, cy);
                 }
+                curX = nextStart;
             }
         }
     }
@@ -603,6 +666,7 @@ public class SetupForm : Form
     private bool _isJapanese;
     private bool _isDarkTheme;
     private bool _isBusy;
+    private bool _hasInitialSized;
     private SetupStage _stage = SetupStage.Configure;
     private string _completedInstallDir = "";
     private UninstallOutcome? _uninstallOutcome;
@@ -610,6 +674,9 @@ public class SetupForm : Form
 
     private SetupTheme Theme => _isDarkTheme ? SetupVisuals.Dark : SetupVisuals.Light;
     private Color ActiveAccent => _uninstallMode ? Theme.AccentDanger : Theme.AccentPrimary;
+    private double DpiScale => Math.Max(1.0, DeviceDpi / 96.0);
+    private int S(int logicalPx) => (int)Math.Round(logicalPx * DpiScale);
+    private Padding SPad(int l, int t, int r, int b) => new(S(l), S(t), S(r), S(b));
 
     private Font? _titleFont;
     private Font? _sectionFont;
@@ -626,32 +693,33 @@ public class SetupForm : Form
 
     // Header & chrome
     private readonly Panel _headerPanel = new() { Dock = DockStyle.Top, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink };
-    private readonly PictureBox _picEmblem = new() { Size = new Size(48, 48), SizeMode = PictureBoxSizeMode.Zoom, BackColor = Color.Transparent };
+    private TableLayoutPanel _headerGrid = null!;
+    private readonly PictureBox _picEmblem = new() { SizeMode = PictureBoxSizeMode.Zoom, BackColor = Color.Transparent };
     private readonly Label _lblTitle = new() { AutoSize = true, BackColor = Color.Transparent };
     private readonly PillLabel _lblVersionBadge = new();
     private readonly PillLabel _lblModeBadge = new();
     private readonly Label _lblSubtitle = new() { AutoSize = true, BackColor = Color.Transparent };
-    private readonly Button _btnThemeLight = new() { Size = new Size(32, 28) };
-    private readonly Button _btnThemeDark = new() { Size = new Size(32, 28) };
-    private readonly Button _btnLang = new() { Height = 28, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink };
-    private readonly StepIndicatorBar _stepBar = new() { Dock = DockStyle.Top, Height = 42 };
+    private readonly Button _btnThemeLight = new();
+    private readonly Button _btnThemeDark = new();
+    private readonly Button _btnLang = new() { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink };
+    private readonly StepIndicatorBar _stepBar = new() { Dock = DockStyle.Top };
 
-    private readonly Panel _contentHost = new() { Dock = DockStyle.Fill, Padding = new Padding(20, 14, 20, 10) };
-    private readonly Panel _footerPanel = new() { Dock = DockStyle.Bottom, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Padding = new Padding(20, 12, 20, 12) };
+    private readonly Panel _contentHost = new() { Dock = DockStyle.Fill, AutoScroll = true };
+    private readonly Panel _footerPanel = new() { Dock = DockStyle.Bottom, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink };
     private readonly Label _lblFooterHint = new() { AutoSize = true, BackColor = Color.Transparent };
-    private readonly Button _btnSecondary = new() { Height = 36, MinimumSize = new Size(104, 36), AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink };
-    private readonly Button _btnPrimary = new() { Height = 36, MinimumSize = new Size(152, 36), AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink };
+    private readonly Button _btnSecondary = new() { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink };
+    private readonly Button _btnPrimary = new() { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink };
 
     // Stage 1: Configure (Install)
-    private readonly TableLayoutPanel _pageConfigureInstall = new() { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 3, Margin = Padding.Empty, Padding = Padding.Empty };
-    private readonly RoundedCardPanel _cardDir = new() { Dock = DockStyle.Fill, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Margin = new Padding(0, 0, 0, 12) };
+    private readonly TableLayoutPanel _pageConfigureInstall = new() { Dock = DockStyle.Top, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, ColumnCount = 1, RowCount = 3, Margin = Padding.Empty, Padding = Padding.Empty };
+    private readonly RoundedCardPanel _cardDir = new() { Dock = DockStyle.Fill, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink };
     private readonly Label _lblDirCaption = new() { AutoSize = true, BackColor = Color.Transparent };
     private readonly TextBox _txtInstallDir = new() { BorderStyle = BorderStyle.FixedSingle, Dock = DockStyle.Fill };
-    private readonly Button _btnBrowse = new() { Height = 28, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink };
-    private readonly Button _btnResetDir = new() { Height = 28, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink };
+    private readonly Button _btnBrowse = new() { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink };
+    private readonly Button _btnResetDir = new() { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink };
     private readonly Label _lblDirStatus = new() { AutoSize = true, BackColor = Color.Transparent };
 
-    private readonly RoundedCardPanel _cardOptions = new() { Dock = DockStyle.Fill, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Margin = new Padding(0, 0, 0, 8) };
+    private readonly RoundedCardPanel _cardOptions = new() { Dock = DockStyle.Fill, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink };
     private readonly Label _lblOptionsCaption = new() { AutoSize = true, BackColor = Color.Transparent };
     private readonly CheckBox _chkDesktop = new() { AutoSize = true, Checked = true, BackColor = Color.Transparent };
     private readonly Label _lblDesktopHint = new() { AutoSize = true, BackColor = Color.Transparent };
@@ -664,14 +732,14 @@ public class SetupForm : Form
     private readonly Label _lblPortableNote = new() { AutoSize = true, BackColor = Color.Transparent };
 
     // Stage 1: Configure (Uninstall)
-    private readonly TableLayoutPanel _pageConfigureUninstall = new() { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 3, Margin = Padding.Empty, Padding = Padding.Empty };
-    private readonly RoundedCardPanel _cardUninstallTarget = new() { Dock = DockStyle.Fill, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Margin = new Padding(0, 0, 0, 12) };
+    private readonly TableLayoutPanel _pageConfigureUninstall = new() { Dock = DockStyle.Top, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, ColumnCount = 1, RowCount = 2, Margin = Padding.Empty, Padding = Padding.Empty };
+    private readonly RoundedCardPanel _cardUninstallTarget = new() { Dock = DockStyle.Fill, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink };
     private readonly Label _lblUninstallCaption = new() { AutoSize = true, BackColor = Color.Transparent };
     private readonly Label _lblUninstallDesc = new() { AutoSize = true, BackColor = Color.Transparent };
-    private readonly Panel _pnlUninstallDirBox = new() { Dock = DockStyle.Fill, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Padding = new Padding(10, 7, 10, 7) };
+    private readonly Panel _pnlUninstallDirBox = new() { Dock = DockStyle.Fill, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink };
     private readonly Label _lblUninstallDir = new() { AutoSize = true, BackColor = Color.Transparent };
 
-    private readonly RoundedCardPanel _cardUninstallData = new() { Dock = DockStyle.Fill, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Margin = Padding.Empty };
+    private readonly RoundedCardPanel _cardUninstallData = new() { Dock = DockStyle.Fill, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink };
     private readonly Label _lblUninstallDataCaption = new() { AutoSize = true, BackColor = Color.Transparent };
     private readonly CheckBox _chkRemoveUserData = new() { AutoSize = true, Checked = false, BackColor = Color.Transparent };
     private readonly Label _lblRemoveUserDataHint = new() { AutoSize = true, BackColor = Color.Transparent };
@@ -682,7 +750,7 @@ public class SetupForm : Form
     private readonly RoundedCardPanel _cardProgress = new() { Dock = DockStyle.Fill };
     private readonly Label _lblProgressHeading = new() { AutoSize = true, BackColor = Color.Transparent };
     private readonly Label _lblProgressPercent = new() { AutoSize = true, BackColor = Color.Transparent };
-    private readonly SmoothProgressBar _progressBar = new() { Dock = DockStyle.Fill, Height = 14 };
+    private readonly SmoothProgressBar _progressBar = new() { Dock = DockStyle.Fill };
     private readonly Label _lblProgressDetail = new() { AutoSize = true, BackColor = Color.Transparent };
     private readonly TextBox _txtLog = new()
     {
@@ -697,16 +765,17 @@ public class SetupForm : Form
     // Stage 3: Completed
     private readonly Panel _pageCompleted = new() { Dock = DockStyle.Fill, Padding = Padding.Empty };
     private readonly RoundedCardPanel _cardCompleted = new() { Dock = DockStyle.Fill };
-    private readonly PictureBox _picComplete = new() { Size = new Size(56, 56), SizeMode = PictureBoxSizeMode.Zoom, BackColor = Color.Transparent };
+    private readonly PictureBox _picComplete = new() { SizeMode = PictureBoxSizeMode.Zoom, BackColor = Color.Transparent };
     private readonly Label _lblCompleteTitle = new() { AutoSize = true, BackColor = Color.Transparent };
     private readonly Label _lblCompleteBody = new() { AutoSize = true, BackColor = Color.Transparent };
     private readonly Label _lblCompletePathCaption = new() { AutoSize = true, BackColor = Color.Transparent };
-    private readonly Panel _pnlCompletePathBox = new() { Dock = DockStyle.Fill, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Padding = new Padding(10, 8, 10, 8) };
+    private readonly Panel _pnlCompletePathBox = new() { Dock = DockStyle.Fill, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink };
     private readonly Label _lblCompletePath = new() { AutoSize = true, BackColor = Color.Transparent };
-    private readonly Button _btnOpenFolder = new() { Height = 32, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink };
+    private readonly Button _btnOpenFolder = new() { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink };
     private readonly CheckBox _chkFinishLaunch = new() { AutoSize = true, Checked = true, BackColor = Color.Transparent };
 
-    private readonly List<Control> _optionRows = new();
+    private readonly List<TableLayoutPanel> _optionRows = new();
+    private readonly List<Label> _optionHintLabels = new();
 
     public SetupForm(bool uninstallMode, bool isJapanese)
     {
@@ -716,12 +785,13 @@ public class SetupForm : Form
         _hasPayload = InstallerEngine.HasEmbeddedPayload();
         _estimatedRequiredBytes = InstallerEngine.GetEstimatedRequiredBytes();
 
-        AutoScaleMode = AutoScaleMode.Dpi;
+        // Explicit DPI-aware metrics via DeviceDpi (prevents 96-DPI pixel clipping on 150%/200%+ displays)
+        AutoScaleMode = AutoScaleMode.None;
         Font = new Font("Meiryo UI", 9.5f);
-        FormBorderStyle = FormBorderStyle.FixedDialog;
+        FormBorderStyle = FormBorderStyle.Sizable;
         MaximizeBox = false;
+        MinimizeBox = true;
         StartPosition = FormStartPosition.CenterScreen;
-        ClientSize = new Size(660, 595);
 
         _titleFont = new Font(Font.FontFamily, 14f, FontStyle.Bold);
         _sectionFont = new Font(Font.FontFamily, 10f, FontStyle.Bold);
@@ -742,6 +812,7 @@ public class SetupForm : Form
         }
 
         BuildUi();
+        ApplyDpiMetrics();
         BindEvents();
         ApplyTheme();
         ApplyLocalization();
@@ -754,11 +825,22 @@ public class SetupForm : Form
         SetupVisuals.ApplyDarkTitleBar(Handle, _isDarkTheme);
     }
 
+    protected override void OnShown(EventArgs e)
+    {
+        base.OnShown(e);
+        if (!_hasInitialSized)
+        {
+            _hasInitialSized = true;
+            ApplyDpiMetrics();
+            FitWindowToContent(centerOnScreen: true);
+        }
+    }
+
     private void BuildUi()
     {
         SuspendLayout();
 
-        // 1. Header Banner (Gradient + Brand Emblem + Badges + Theme/Lang Switcher)
+        // 1. Header Banner
         _headerPanel.Paint += (_, e) =>
         {
             if (_headerPanel.Width <= 0 || _headerPanel.Height <= 0) return;
@@ -769,11 +851,11 @@ public class SetupForm : Form
                 Theme.BgHeaderEnd,
                 0f);
             g.FillRectangle(brush, _headerPanel.ClientRectangle);
-            using var pen = new Pen(Theme.BorderSubtle, 1f);
+            using var pen = new Pen(Theme.BorderSubtle, Math.Max(1f, (float)DpiScale * 0.75f));
             g.DrawLine(pen, 0, _headerPanel.Height - 1, _headerPanel.Width, _headerPanel.Height - 1);
         };
 
-        var headerGrid = new TableLayoutPanel
+        _headerGrid = new TableLayoutPanel
         {
             Dock = DockStyle.Fill,
             AutoSize = true,
@@ -781,40 +863,32 @@ public class SetupForm : Form
             BackColor = Color.Transparent,
             ColumnCount = 3,
             RowCount = 2,
-            Padding = new Padding(20, 14, 18, 14),
             Margin = Padding.Empty
         };
-        headerGrid.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        headerGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        headerGrid.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        headerGrid.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        headerGrid.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-
-        _picEmblem.Margin = new Padding(0, 2, 14, 2);
+        _headerGrid.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        _headerGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        _headerGrid.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        _headerGrid.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        _headerGrid.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
         var titleFlow = new FlowLayoutPanel
         {
             AutoSize = true,
             AutoSizeMode = AutoSizeMode.GrowAndShrink,
             FlowDirection = FlowDirection.LeftToRight,
-            WrapContents = false,
+            WrapContents = true,
             BackColor = Color.Transparent,
-            Margin = new Padding(0, 0, 8, 2),
+            Margin = Padding.Empty,
             Padding = Padding.Empty
         };
         _lblTitle.Font = _titleFont;
-        _lblTitle.Margin = new Padding(0, 0, 8, 0);
         _lblVersionBadge.Font = _smallFont;
-        _lblVersionBadge.Margin = new Padding(0, 4, 6, 0);
         _lblModeBadge.Font = _smallFont;
-        _lblModeBadge.Margin = new Padding(0, 4, 0, 0);
         titleFlow.Controls.Add(_lblTitle);
         titleFlow.Controls.Add(_lblVersionBadge);
         titleFlow.Controls.Add(_lblModeBadge);
 
         _lblSubtitle.Font = _smallFont;
-        _lblSubtitle.MaximumSize = new Size(400, 0);
-        _lblSubtitle.Margin = new Padding(2, 2, 8, 0);
 
         var rightControls = new FlowLayoutPanel
         {
@@ -824,26 +898,21 @@ public class SetupForm : Form
             WrapContents = false,
             BackColor = Color.Transparent,
             Anchor = AnchorStyles.Top | AnchorStyles.Right,
-            Margin = new Padding(4, 2, 0, 0),
             Padding = Padding.Empty
         };
-        _btnThemeLight.Margin = new Padding(0, 0, 4, 0);
-        _btnThemeDark.Margin = new Padding(0, 0, 8, 0);
-        _btnLang.Margin = Padding.Empty;
-        _btnLang.Padding = new Padding(8, 0, 8, 0);
         _btnLang.TextImageRelation = TextImageRelation.ImageBeforeText;
         _btnLang.ImageAlign = ContentAlignment.MiddleLeft;
         rightControls.Controls.Add(_btnThemeLight);
         rightControls.Controls.Add(_btnThemeDark);
         rightControls.Controls.Add(_btnLang);
 
-        headerGrid.Controls.Add(_picEmblem, 0, 0);
-        headerGrid.SetRowSpan(_picEmblem, 2);
-        headerGrid.Controls.Add(titleFlow, 1, 0);
-        headerGrid.Controls.Add(_lblSubtitle, 1, 1);
-        headerGrid.Controls.Add(rightControls, 2, 0);
-        headerGrid.SetRowSpan(rightControls, 2);
-        _headerPanel.Controls.Add(headerGrid);
+        _headerGrid.Controls.Add(_picEmblem, 0, 0);
+        _headerGrid.SetRowSpan(_picEmblem, 2);
+        _headerGrid.Controls.Add(titleFlow, 1, 0);
+        _headerGrid.Controls.Add(_lblSubtitle, 1, 1);
+        _headerGrid.Controls.Add(rightControls, 2, 0);
+        _headerGrid.SetRowSpan(rightControls, 2);
+        _headerPanel.Controls.Add(_headerGrid);
 
         // 2. Pages
         BuildConfigureInstallPage();
@@ -859,7 +928,7 @@ public class SetupForm : Form
         // 3. Footer
         _footerPanel.Paint += (_, e) =>
         {
-            using var pen = new Pen(Theme.BorderSubtle, 1f);
+            using var pen = new Pen(Theme.BorderSubtle, Math.Max(1f, (float)DpiScale * 0.75f));
             e.Graphics.DrawLine(pen, 0, 0, _footerPanel.Width, 0);
         };
 
@@ -880,7 +949,6 @@ public class SetupForm : Form
 
         _lblFooterHint.Font = _smallFont;
         _lblFooterHint.Anchor = AnchorStyles.Left;
-        _lblFooterHint.Margin = new Padding(0, 0, 12, 0);
 
         var footerButtons = new FlowLayoutPanel
         {
@@ -893,10 +961,6 @@ public class SetupForm : Form
             Margin = Padding.Empty,
             Padding = Padding.Empty
         };
-        _btnPrimary.Margin = new Padding(10, 0, 0, 0);
-        _btnPrimary.Padding = new Padding(16, 0, 16, 0);
-        _btnSecondary.Margin = Padding.Empty;
-        _btnSecondary.Padding = new Padding(14, 0, 14, 0);
         footerButtons.Controls.Add(_btnPrimary);
         footerButtons.Controls.Add(_btnSecondary);
 
@@ -920,7 +984,7 @@ public class SetupForm : Form
         _pageConfigureInstall.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         _pageConfigureInstall.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         _pageConfigureInstall.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        _pageConfigureInstall.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        _pageConfigureInstall.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
         // Card 1: Installation Folder
         var dirCardGrid = new TableLayoutPanel
@@ -940,7 +1004,6 @@ public class SetupForm : Form
         dirCardGrid.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
         _lblDirCaption.Font = _sectionFont;
-        _lblDirCaption.Margin = new Padding(0, 0, 0, 8);
 
         var dirInputRow = new TableLayoutPanel
         {
@@ -950,7 +1013,6 @@ public class SetupForm : Form
             BackColor = Color.Transparent,
             ColumnCount = 3,
             RowCount = 1,
-            Margin = new Padding(0, 0, 0, 8),
             Padding = Padding.Empty
         };
         dirInputRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
@@ -959,19 +1021,13 @@ public class SetupForm : Form
         dirInputRow.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
         _txtInstallDir.Font = _monoFont;
-        _txtInstallDir.Margin = new Padding(0, 2, 8, 2);
-        _btnBrowse.Margin = new Padding(0, 0, 6, 0);
-        _btnBrowse.Padding = new Padding(10, 0, 10, 0);
-        _btnResetDir.Margin = Padding.Empty;
-        _btnResetDir.Padding = new Padding(10, 0, 10, 0);
+        _txtInstallDir.Anchor = AnchorStyles.Left | AnchorStyles.Right;
 
         dirInputRow.Controls.Add(_txtInstallDir, 0, 0);
         dirInputRow.Controls.Add(_btnBrowse, 1, 0);
         dirInputRow.Controls.Add(_btnResetDir, 2, 0);
 
         _lblDirStatus.Font = _smallFont;
-        _lblDirStatus.MaximumSize = new Size(580, 0);
-        _lblDirStatus.Margin = Padding.Empty;
 
         dirCardGrid.Controls.Add(_lblDirCaption, 0, 0);
         dirCardGrid.Controls.Add(dirInputRow, 0, 1);
@@ -994,7 +1050,6 @@ public class SetupForm : Form
         for (int r = 0; r < 5; r++) optCardGrid.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
         _lblOptionsCaption.Font = _sectionFont;
-        _lblOptionsCaption.Margin = new Padding(0, 0, 0, 6);
 
         optCardGrid.Controls.Add(_lblOptionsCaption, 0, 0);
         optCardGrid.Controls.Add(CreateOptionRow(_chkDesktop, _lblDesktopHint), 0, 1);
@@ -1003,10 +1058,7 @@ public class SetupForm : Form
         optCardGrid.Controls.Add(CreateOptionRow(_chkLaunchAfter, _lblLaunchHint), 0, 4);
         _cardOptions.Controls.Add(optCardGrid);
 
-        // Portable note
         _lblPortableNote.Font = _smallFont;
-        _lblPortableNote.MaximumSize = new Size(610, 0);
-        _lblPortableNote.Margin = new Padding(4, 2, 4, 0);
 
         _pageConfigureInstall.Controls.Add(_cardDir, 0, 0);
         _pageConfigureInstall.Controls.Add(_cardOptions, 0, 1);
@@ -1022,8 +1074,6 @@ public class SetupForm : Form
             AutoSizeMode = AutoSizeMode.GrowAndShrink,
             ColumnCount = 1,
             RowCount = 2,
-            Padding = new Padding(8, 5, 8, 5),
-            Margin = new Padding(0, 1, 0, 1),
             Cursor = Cursors.Hand
         };
         row.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
@@ -1031,12 +1081,9 @@ public class SetupForm : Form
         row.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
         chk.Font = _boldFont;
-        chk.Margin = new Padding(0, 0, 0, 1);
         chk.Cursor = Cursors.Hand;
 
         hint.Font = _smallFont;
-        hint.Margin = new Padding(20, 0, 0, 0);
-        hint.MaximumSize = new Size(540, 0);
         hint.Cursor = Cursors.Hand;
 
         void ToggleCheck()
@@ -1058,6 +1105,7 @@ public class SetupForm : Form
         row.Controls.Add(chk, 0, 0);
         row.Controls.Add(hint, 0, 1);
         _optionRows.Add(row);
+        _optionHintLabels.Add(hint);
         return row;
     }
 
@@ -1066,9 +1114,7 @@ public class SetupForm : Form
         _pageConfigureUninstall.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         _pageConfigureUninstall.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         _pageConfigureUninstall.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        _pageConfigureUninstall.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
 
-        // Card 1: Target Folder
         var targetGrid = new TableLayoutPanel
         {
             Dock = DockStyle.Fill,
@@ -1084,12 +1130,7 @@ public class SetupForm : Form
         for (int r = 0; r < 3; r++) targetGrid.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
         _lblUninstallCaption.Font = _sectionFont;
-        _lblUninstallCaption.Margin = new Padding(0, 0, 0, 6);
-        _lblUninstallDesc.MaximumSize = new Size(580, 0);
-        _lblUninstallDesc.Margin = new Padding(0, 0, 0, 8);
-
         _lblUninstallDir.Font = _monoFont;
-        _lblUninstallDir.MaximumSize = new Size(560, 0);
         _pnlUninstallDirBox.Controls.Add(_lblUninstallDir);
         _pnlUninstallDirBox.Margin = Padding.Empty;
 
@@ -1098,7 +1139,6 @@ public class SetupForm : Form
         targetGrid.Controls.Add(_pnlUninstallDirBox, 0, 2);
         _cardUninstallTarget.Controls.Add(targetGrid);
 
-        // Card 2: User Data
         var dataGrid = new TableLayoutPanel
         {
             Dock = DockStyle.Fill,
@@ -1114,19 +1154,10 @@ public class SetupForm : Form
         for (int r = 0; r < 4; r++) dataGrid.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
         _lblUninstallDataCaption.Font = _sectionFont;
-        _lblUninstallDataCaption.Margin = new Padding(0, 0, 0, 8);
-
         _chkRemoveUserData.Font = _boldFont;
-        _chkRemoveUserData.Margin = new Padding(2, 0, 0, 3);
         _chkRemoveUserData.Cursor = Cursors.Hand;
-
         _lblRemoveUserDataHint.Font = _smallFont;
-        _lblRemoveUserDataHint.Margin = new Padding(22, 0, 0, 12);
-        _lblRemoveUserDataHint.MaximumSize = new Size(555, 0);
-
         _lblUninstallSafeNote.Font = _smallFont;
-        _lblUninstallSafeNote.Margin = new Padding(2, 0, 0, 0);
-        _lblUninstallSafeNote.MaximumSize = new Size(575, 0);
 
         dataGrid.Controls.Add(_lblUninstallDataCaption, 0, 0);
         dataGrid.Controls.Add(_chkRemoveUserData, 0, 1);
@@ -1163,7 +1194,6 @@ public class SetupForm : Form
             BackColor = Color.Transparent,
             ColumnCount = 2,
             RowCount = 1,
-            Margin = new Padding(0, 0, 0, 10),
             Padding = Padding.Empty
         };
         topRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
@@ -1176,12 +1206,7 @@ public class SetupForm : Form
         topRow.Controls.Add(_lblProgressHeading, 0, 0);
         topRow.Controls.Add(_lblProgressPercent, 1, 0);
 
-        _progressBar.Margin = new Padding(0, 0, 0, 10);
-
         _lblProgressDetail.Font = _smallFont;
-        _lblProgressDetail.MaximumSize = new Size(580, 0);
-        _lblProgressDetail.Margin = new Padding(0, 0, 0, 10);
-
         _txtLog.Font = _monoFont;
         _txtLog.Margin = Padding.Empty;
 
@@ -1202,14 +1227,12 @@ public class SetupForm : Form
             BackColor = Color.Transparent,
             ColumnCount = 1,
             RowCount = 6,
-            Margin = Padding.Empty,
-            Padding = new Padding(6, 8, 6, 6)
+            Margin = Padding.Empty
         };
         grid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         for (int r = 0; r < 5; r++) grid.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         grid.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
 
-        // Hero row
         var heroRow = new TableLayoutPanel
         {
             Dock = DockStyle.Fill,
@@ -1218,7 +1241,6 @@ public class SetupForm : Form
             BackColor = Color.Transparent,
             ColumnCount = 2,
             RowCount = 2,
-            Margin = new Padding(0, 0, 0, 18),
             Padding = Padding.Empty
         };
         heroRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
@@ -1226,11 +1248,7 @@ public class SetupForm : Form
         heroRow.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         heroRow.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
-        _picComplete.Margin = new Padding(0, 0, 16, 0);
         _lblCompleteTitle.Font = _titleFont;
-        _lblCompleteTitle.Margin = new Padding(0, 2, 0, 6);
-        _lblCompleteBody.MaximumSize = new Size(490, 0);
-        _lblCompleteBody.Margin = Padding.Empty;
 
         heroRow.Controls.Add(_picComplete, 0, 0);
         heroRow.SetRowSpan(_picComplete, 2);
@@ -1238,18 +1256,10 @@ public class SetupForm : Form
         heroRow.Controls.Add(_lblCompleteBody, 1, 1);
 
         _lblCompletePathCaption.Font = _boldFont;
-        _lblCompletePathCaption.Margin = new Padding(0, 0, 0, 6);
-
         _lblCompletePath.Font = _monoFont;
-        _lblCompletePath.MaximumSize = new Size(555, 0);
         _pnlCompletePathBox.Controls.Add(_lblCompletePath);
-        _pnlCompletePathBox.Margin = new Padding(0, 0, 0, 14);
-
-        _btnOpenFolder.Padding = new Padding(12, 0, 12, 0);
-        _btnOpenFolder.Margin = new Padding(0, 0, 0, 16);
 
         _chkFinishLaunch.Font = _boldFont;
-        _chkFinishLaunch.Margin = new Padding(2, 0, 0, 0);
         _chkFinishLaunch.Cursor = Cursors.Hand;
 
         grid.Controls.Add(heroRow, 0, 0);
@@ -1262,14 +1272,220 @@ public class SetupForm : Form
         _pageCompleted.Controls.Add(_cardCompleted);
     }
 
+    /// <summary>
+    /// 現在のモニター DPI（100%〜250%+）に合わせて全サイズ・余白・最小幅・角丸半径を再計算する。
+    /// </summary>
+    private void ApplyDpiMetrics()
+    {
+        SuspendLayout();
+
+        // Header metrics
+        _headerGrid.Padding = SPad(20, 14, 18, 14);
+        _picEmblem.Size = new Size(S(48), S(48));
+        _picEmblem.Margin = SPad(0, 2, 14, 2);
+        _lblTitle.Margin = SPad(0, 0, 10, 0);
+        _lblVersionBadge.Padding = SPad(9, 2, 9, 2);
+        _lblVersionBadge.Margin = SPad(0, 4, 6, 0);
+        _lblModeBadge.Padding = SPad(10, 2, 10, 2);
+        _lblModeBadge.Margin = SPad(0, 4, 0, 0);
+        _lblSubtitle.Margin = SPad(2, 4, 8, 0);
+
+        _btnThemeLight.Size = new Size(S(34), S(30));
+        _btnThemeLight.Margin = SPad(0, 0, 4, 0);
+        _btnThemeDark.Size = new Size(S(34), S(30));
+        _btnThemeDark.Margin = SPad(0, 0, 8, 0);
+        _btnLang.Padding = SPad(9, 3, 9, 3);
+        _btnLang.MinimumSize = new Size(0, S(30));
+        _btnLang.Margin = Padding.Empty;
+
+        // Step bar & containers
+        _stepBar.Height = S(44);
+        _contentHost.Padding = SPad(20, 14, 20, 10);
+        _footerPanel.Padding = SPad(20, 12, 20, 12);
+
+        // Footer buttons (AutoSize + DPI-scaled padding/min height)
+        _lblFooterHint.Margin = SPad(0, 0, 12, 0);
+        _btnPrimary.Padding = SPad(18, 6, 18, 6);
+        _btnPrimary.MinimumSize = new Size(S(148), S(36));
+        _btnPrimary.Margin = SPad(10, 0, 0, 0);
+        _btnSecondary.Padding = SPad(14, 6, 14, 6);
+        _btnSecondary.MinimumSize = new Size(S(100), S(36));
+        _btnSecondary.Margin = Padding.Empty;
+
+        // Cards
+        foreach (var card in new[] { _cardDir, _cardOptions, _cardUninstallTarget, _cardUninstallData, _cardProgress, _cardCompleted })
+        {
+            card.Padding = SPad(18, 14, 18, 14);
+            card.CornerRadius = S(10);
+        }
+        _cardDir.Margin = SPad(0, 0, 0, 12);
+        _cardOptions.Margin = SPad(0, 0, 0, 8);
+        _cardUninstallTarget.Margin = SPad(0, 0, 0, 12);
+        _cardUninstallData.Margin = Padding.Empty;
+
+        // Install configure controls
+        _lblDirCaption.Margin = SPad(0, 0, 0, 8);
+        _txtInstallDir.Margin = SPad(0, 3, 8, 3);
+        _btnBrowse.Padding = SPad(10, 4, 10, 4);
+        _btnBrowse.MinimumSize = new Size(0, S(30));
+        _btnBrowse.Margin = SPad(0, 0, 6, 0);
+        _btnResetDir.Padding = SPad(10, 4, 10, 4);
+        _btnResetDir.MinimumSize = new Size(0, S(30));
+        _btnResetDir.Margin = Padding.Empty;
+        _lblDirStatus.Margin = SPad(0, 6, 0, 0);
+
+        _lblOptionsCaption.Margin = SPad(0, 0, 0, 6);
+        foreach (var row in _optionRows)
+        {
+            row.Padding = SPad(8, 5, 8, 5);
+            row.Margin = SPad(0, 1, 0, 1);
+        }
+        foreach (var hint in _optionHintLabels)
+        {
+            hint.Margin = SPad(22, 1, 0, 0);
+        }
+        _lblPortableNote.Margin = SPad(4, 2, 4, 0);
+
+        // Uninstall configure controls
+        _lblUninstallCaption.Margin = SPad(0, 0, 0, 6);
+        _lblUninstallDesc.Margin = SPad(0, 0, 0, 8);
+        _pnlUninstallDirBox.Padding = SPad(10, 8, 10, 8);
+        _lblUninstallDataCaption.Margin = SPad(0, 0, 0, 8);
+        _chkRemoveUserData.Margin = SPad(2, 0, 0, 3);
+        _lblRemoveUserDataHint.Margin = SPad(22, 0, 0, 12);
+        _lblUninstallSafeNote.Margin = SPad(2, 0, 0, 0);
+
+        // Running controls
+        _progressBar.Height = S(14);
+        _progressBar.Margin = SPad(0, 8, 0, 10);
+        _lblProgressDetail.Margin = SPad(0, 0, 0, 10);
+
+        // Completed controls
+        _picComplete.Size = new Size(S(56), S(56));
+        _picComplete.Margin = SPad(0, 0, 16, 0);
+        _lblCompleteTitle.Margin = SPad(0, 2, 0, 6);
+        _lblCompletePathCaption.Margin = SPad(0, 16, 0, 6);
+        _pnlCompletePathBox.Padding = SPad(10, 8, 10, 8);
+        _pnlCompletePathBox.Margin = SPad(0, 0, 0, 14);
+        _btnOpenFolder.Padding = SPad(12, 5, 12, 5);
+        _btnOpenFolder.MinimumSize = new Size(0, S(34));
+        _btnOpenFolder.Margin = SPad(0, 0, 0, 14);
+        _chkFinishLaunch.Margin = SPad(2, 0, 0, 0);
+
+        // Update minimum window size based on DPI (clamped safely to screen)
+        var wa = Screen.FromControl(this).WorkingArea;
+        int targetW = Math.Min(S(740), wa.Width - 40);
+        int minW = Math.Min(S(640), wa.Width - 40);
+        int minH = Math.Min(S(520), wa.Height - 40);
+        MinimumSize = new Size(minW, minH);
+        if (ClientSize.Width < targetW)
+        {
+            ClientSize = new Size(targetW, Math.Max(ClientSize.Height, Math.Min(S(620), wa.Height - 60)));
+        }
+
+        UpdateWrapWidths();
+        ResumeLayout(performLayout: true);
+    }
+
+    /// <summary>
+    /// 現在のウィンドウ幅に合わせて全折り返しラベルの MaximumSize を動的に更新する。
+    /// </summary>
+    private void UpdateWrapWidths()
+    {
+        int cw = Math.Max(S(500), ClientSize.Width);
+        int headerSubW = Math.Max(S(260), cw - S(280));
+        int cardInnerW = Math.Max(S(380), cw - S(84));
+        int indentedW = Math.Max(S(340), cardInnerW - S(28));
+        int completeBodyW = Math.Max(S(300), cardInnerW - S(84));
+        int footerHintW = Math.Max(S(200), cw - S(320));
+
+        _lblSubtitle.MaximumSize = new Size(headerSubW, 0);
+        _lblDirStatus.MaximumSize = new Size(cardInnerW, 0);
+        foreach (var hint in _optionHintLabels)
+        {
+            hint.MaximumSize = new Size(indentedW, 0);
+        }
+        _lblPortableNote.MaximumSize = new Size(cw - S(52), 0);
+
+        _lblUninstallDesc.MaximumSize = new Size(cardInnerW, 0);
+        _lblUninstallDir.MaximumSize = new Size(cardInnerW - S(24), 0);
+        _lblRemoveUserDataHint.MaximumSize = new Size(indentedW, 0);
+        _lblUninstallSafeNote.MaximumSize = new Size(cardInnerW, 0);
+
+        _lblProgressDetail.MaximumSize = new Size(cardInnerW, 0);
+        _lblCompleteBody.MaximumSize = new Size(completeBodyW, 0);
+        _lblCompletePath.MaximumSize = new Size(cardInnerW - S(24), 0);
+        _lblFooterHint.MaximumSize = new Size(footerHintW, 0);
+    }
+
+    /// <summary>
+    /// 現在の表示内容が一切見切れず快適に収まるウィンドウサイズへ自動調整する。
+    /// </summary>
+    private void FitWindowToContent(bool centerOnScreen = false)
+    {
+        var wa = Screen.FromControl(this).WorkingArea;
+        int desiredClientW = Math.Min(S(740), wa.Width - 48);
+
+        if (ClientSize.Width < desiredClientW)
+        {
+            ClientSize = new Size(desiredClientW, ClientSize.Height);
+        }
+
+        UpdateWrapWidths();
+        PerformLayout();
+
+        int contentNeededH;
+        if (_stage == SetupStage.Configure)
+        {
+            Control activePage = _uninstallMode ? _pageConfigureUninstall : _pageConfigureInstall;
+            var pref = activePage.GetPreferredSize(new Size(Math.Max(S(460), ClientSize.Width - _contentHost.Padding.Horizontal), 0));
+            contentNeededH = pref.Height + _contentHost.Padding.Vertical + S(12);
+        }
+        else
+        {
+            contentNeededH = S(390);
+        }
+
+        int chromeH = _headerPanel.Height + _stepBar.Height + _footerPanel.Height;
+        int desiredClientH = Math.Max(S(540), chromeH + contentNeededH);
+
+        int nonClientH = Height - ClientSize.Height;
+        int maxClientH = Math.Max(S(440), wa.Height - nonClientH - 40);
+        int finalClientH = Math.Min(desiredClientH, maxClientH);
+
+        if (ClientSize.Width != desiredClientW || ClientSize.Height < finalClientH)
+        {
+            ClientSize = new Size(Math.Max(ClientSize.Width, desiredClientW), Math.Max(ClientSize.Height, finalClientH));
+            UpdateWrapWidths();
+            PerformLayout();
+        }
+
+        if (centerOnScreen)
+        {
+            int x = wa.Left + Math.Max(0, (wa.Width - Width) / 2);
+            int y = wa.Top + Math.Max(0, (wa.Height - Height) / 2);
+            Location = new Point(x, y);
+        }
+    }
+
     private void BindEvents()
     {
+        Resize += (_, _) => UpdateWrapWidths();
+
+        DpiChanged += (_, _) =>
+        {
+            ApplyDpiMetrics();
+            ApplyTheme();
+            FitWindowToContent(centerOnScreen: false);
+        };
+
         _btnThemeLight.Click += (_, _) => { _isDarkTheme = false; ApplyTheme(); };
         _btnThemeDark.Click += (_, _) => { _isDarkTheme = true; ApplyTheme(); };
         _btnLang.Click += (_, _) =>
         {
             _isJapanese = !_isJapanese;
             ApplyLocalization();
+            FitWindowToContent(centerOnScreen: false);
         };
 
         _txtInstallDir.TextChanged += (_, _) => RefreshDirectoryStatus();
@@ -1512,25 +1728,29 @@ public class SetupForm : Form
         _progressBar.FillEndColor = ControlPaint.Light(ActiveAccent, 0.25f);
         _progressBar.Invalidate();
 
-        // Vector icons matching MainForm ThemeManager style
+        // DPI-scaled crisp vector icons
+        int icon16 = Math.Clamp(S(16), 16, 40);
+        int emblemPx = Math.Clamp(S(48), 48, 128);
+        int completePx = Math.Clamp(S(56), 56, 128);
+
         _emblemBitmap?.Dispose();
-        _emblemBitmap = SetupVisuals.CreateBrandEmblem(_uninstallMode, 48);
+        _emblemBitmap = SetupVisuals.CreateBrandEmblem(_uninstallMode, emblemPx);
         _picEmblem.Image = _emblemBitmap;
 
         _completeBitmap?.Dispose();
-        _completeBitmap = SetupVisuals.CreateCompleteIcon(t.AccentSuccess, 56);
+        _completeBitmap = SetupVisuals.CreateCompleteIcon(t.AccentSuccess, completePx);
         _picComplete.Image = _completeBitmap;
 
         _sunBitmap?.Dispose();
-        _sunBitmap = SetupVisuals.CreateSunIcon(t.IsDark, !t.IsDark, 16);
+        _sunBitmap = SetupVisuals.CreateSunIcon(t.IsDark, !t.IsDark, icon16);
         _btnThemeLight.Image = _sunBitmap;
 
         _moonBitmap?.Dispose();
-        _moonBitmap = SetupVisuals.CreateMoonIcon(t.IsDark, t.IsDark, 16);
+        _moonBitmap = SetupVisuals.CreateMoonIcon(t.IsDark, t.IsDark, icon16);
         _btnThemeDark.Image = _moonBitmap;
 
         _globeBitmap?.Dispose();
-        _globeBitmap = SetupVisuals.CreateGlobeIcon(t.IsDark, 16);
+        _globeBitmap = SetupVisuals.CreateGlobeIcon(t.IsDark, icon16);
         _btnLang.Image = _globeBitmap;
 
         StyleButton(_btnThemeLight, isActivePill: !t.IsDark);

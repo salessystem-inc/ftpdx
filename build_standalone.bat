@@ -3,7 +3,7 @@ chcp 65001 > nul
 cd /d "%~dp0"
 
 echo ==============================================================
-echo   FTPDX v0.6.4 Standalone Build [Portable + Setup EXE]
+echo   FTPDX v0.6.5 Standalone Build [Portable + Setup EXE]
 echo ==============================================================
 echo.
 
@@ -101,11 +101,11 @@ if exist "installer\bin" rmdir /s /q "installer\bin"
 dotnet publish installer\FTPDX.Setup.csproj -c Release -r %RID% -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:EnableCompressionInSingleFile=true --self-contained true -o ./dist-installer-standalone
 if errorlevel 1 goto :build_failed
 
-if exist "dist-installer-standalone\FTPDX_Setup_v0.6.4_standalone.exe" del /f /q "dist-installer-standalone\FTPDX_Setup_v0.6.4_standalone.exe"
+if exist "dist-installer-standalone\FTPDX_Setup_v0.6.5_standalone.exe" del /f /q "dist-installer-standalone\FTPDX_Setup_v0.6.5_standalone.exe"
 if not exist "dist-installer-standalone\FTPDX_Setup.exe" goto :build_failed
-move /y "dist-installer-standalone\FTPDX_Setup.exe" "dist-installer-standalone\FTPDX_Setup_v0.6.4_standalone.exe" >nul
+move /y "dist-installer-standalone\FTPDX_Setup.exe" "dist-installer-standalone\FTPDX_Setup_v0.6.5_standalone.exe" >nul
 if errorlevel 1 goto :build_failed
-if not exist "dist-installer-standalone\FTPDX_Setup_v0.6.4_standalone.exe" goto :build_failed
+if not exist "dist-installer-standalone\FTPDX_Setup_v0.6.5_standalone.exe" goto :build_failed
 if exist "installer\_stage" rmdir /s /q "installer\_stage"
 if exist "installer\payload.zip" del /f /q "installer\payload.zip"
 
@@ -113,7 +113,7 @@ echo.
 echo ==============================================================
 echo   ビルド完了！ [%RID%]
 echo   1. ポータブル版 (インストール不要): dist-standalone\FTPDX.exe
-echo   2. インストーラー版 (セットアップ): dist-installer-standalone\FTPDX_Setup_v0.6.4_standalone.exe
+echo   2. インストーラー版 (セットアップ): dist-installer-standalone\FTPDX_Setup_v0.6.5_standalone.exe
 echo   ※ 両方とも .NET 未導入の Windows PC でそのまま起動できます。
 echo ==============================================================
 pause

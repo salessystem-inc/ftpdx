@@ -6,6 +6,15 @@
 
 All notable changes to **FTPDX** are documented in this file.
 
+## [v0.6.5] - 2026-12-07
+
+### Fixed
+- **Fixed installer window clipping on High-DPI displays (150%–200%+ scaling) (`installer/SetupForm.cs`)**:
+  - Introduced explicit `DeviceDpi`-based scaling (`ApplyDpiMetrics`, `FitWindowToContent`, and live `DpiChanged` handling) so window dimensions, card paddings, button minimum heights, and vector icons scale cleanly at any Windows display scale.
+  - Upgraded `PillLabel` to measure exact text width via `TextRenderer.MeasureText`, fixing right-edge truncation on badges such as `新規インストール` / `Fresh Install`.
+  - Updated `StepIndicatorBar` to scale badge circles and connectors dynamically based on DPI and measured label widths.
+  - Computed wrap `MaximumSize` dynamically from current client width, preventing clipped footer buttons and hidden option rows, while making the dialog resizable with working-area clamping and `AutoScroll` fallback for compact screens.
+
 ## [v0.6.4] - 2026-12-06
 
 ### Improved
