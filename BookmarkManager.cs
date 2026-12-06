@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -31,6 +31,8 @@ public class FtpBookmark
     public int Workers { get; set; } = 5;
     public string LocalDir { get; set; } = "";
     public string InitialRemoteDir { get; set; } = "/";
+    public bool? EnableUploadBackup { get; set; } = null;
+    public string UploadBackupDir { get; set; } = "";
 
     [JsonIgnore]
     public string Password

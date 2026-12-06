@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -15,7 +15,7 @@ namespace FTPDX;
 
 public class MainForm : Form
 {
-    private const string AppVersion = "v0.6.6";
+    private const string AppVersion = "v0.7.2";
 
     private readonly FtpTransferEngine _engine = new();
     private CancellationTokenSource? _transferCts;
@@ -34,9 +34,14 @@ public class MainForm : Form
     private bool _isConnecting;
     private volatile bool _isScanning;
     private volatile bool _isPreviewScanning;
+    private volatile bool _isBackingUp;
+    private volatile bool _isProgressDisplayActive;
+    private int _backupChecked, _backupSaved, _backupTotal;
+    private string _backupCurrentPath = "";
     private bool _suppressEncryptionPortHint;
     private bool _suppressCheckSummary;
     private bool _suppressBookmarkEvents;
+    private bool _suppressBackupEvents;
     private int _remoteLoadSeq;
 
     private readonly FileListSorter _localSorter = new();
@@ -71,6 +76,9 @@ public class MainForm : Form
     private ToolStripMenuItem _miCmdRetry = null!;
     private ToolStripMenuItem _miCmdMkdir = null!;
     private ToolStripMenuItem _miCmdConfirmOverwrite = null!;
+    private ToolStripMenuItem _miCmdUploadBackup = null!;
+    private ToolStripMenuItem _miCmdSelectBackupDir = null!;
+    private ToolStripMenuItem _miCmdOpenBackupDir = null!;
 
     private ToolStripMenuItem _miView = null!;
     private ToolStripMenuItem _miViewRefreshAll = null!;
@@ -131,6 +139,10 @@ public class MainForm : Form
     private readonly NumericUpDown _numWorkers = new() { Minimum = 1, Maximum = 16, Value = 5, Width = 64, Anchor = AnchorStyles.Left };
     private readonly CheckBox _chkSkipSameSize = new() { AutoSize = true, Checked = true, Anchor = AnchorStyles.Left };
     private readonly Button _btnPreview;
+    private readonly CheckBox _chkUploadBackup = new() { AutoSize = true, Checked = false, Anchor = AnchorStyles.Left };
+    private readonly TextBox _txtUploadBackupDir = new() { Text = "", Width = 190, Anchor = AnchorStyles.Left };
+    private readonly Button _btnUploadBackupBrowse;
+    private readonly Button _btnUploadBackupOpen;
 
     // 左ペイン（ローカル）
     private readonly Label _lblLocalTitle = new() { AutoSize = true, Anchor = AnchorStyles.Left };
@@ -246,6 +258,8 @@ public class MainForm : Form
         _btnCancel.Enabled = false;
         _btnPreview = CreateButton(T("action.preview"), bold: true, padH: 10);
         _btnPreview.Enabled = false;
+        _btnUploadBackupBrowse = CreateButton(T("action.backup_browse"), padH: 7);
+        _btnUploadBackupOpen = CreateButton(T("action.backup_open"), padH: 7);
 
         _btnLocalUp = CreateButton(T("pane.up"), padH: 7);
         _btnLocalBrowse = CreateButton(T("pane.browse"), padH: 7);
@@ -280,6 +294,8 @@ public class MainForm : Form
         _txtFilterFolder.Text = _settings.LastFilterFolders;
         _numWorkers.Value = Math.Clamp(_settings.DefaultWorkers, 1, 16);
         _chkSkipSameSize.Checked = _settings.SkipSameSize;
+        _chkUploadBackup.Checked = _settings.EnableUploadBackup;
+        _txtUploadBackupDir.Text = _settings.UploadBackupDir;
 
         _lvLocal.SmallImageList = _fileIcons;
         _lvRemote.SmallImageList = _fileIcons;
@@ -379,13 +395,28 @@ public class MainForm : Form
             AppSettingsManager.Save(_settings);
         };
 
+        _miCmdUploadBackup = new ToolStripMenuItem
+        {
+            CheckOnClick = false,
+            Checked = _settings.EnableUploadBackup
+        };
+        _miCmdUploadBackup.Click += (_, _) =>
+        {
+            _chkUploadBackup.Checked = !_chkUploadBackup.Checked;
+        };
+        _miCmdSelectBackupDir = new ToolStripMenuItem("", null, (_, _) => BrowseUploadBackupDirectory());
+        _miCmdOpenBackupDir = new ToolStripMenuItem("", null, (_, _) => OpenUploadBackupDirectory());
+
         _miCmd.DropDownItems.AddRange(new ToolStripItem[]
         {
             _miCmdUpload, _miCmdDownload, _miCmdPreview, _miCmdCancel,
             new ToolStripSeparator(),
             _miCmdRetry, _miCmdMkdir,
             new ToolStripSeparator(),
-            _miCmdConfirmOverwrite
+            _miCmdConfirmOverwrite,
+            _miCmdUploadBackup,
+            _miCmdSelectBackupDir,
+            _miCmdOpenBackupDir
         });
 
         _miView = new ToolStripMenuItem();
@@ -699,8 +730,10 @@ public class MainForm : Form
         _themedSubPanels.Add(actionBar);
         _chkEnableFilter.Margin = new Padding(4, 4, 4, 4);
         _chkSkipSameSize.Margin = new Padding(8, 4, 4, 4);
+        _chkUploadBackup.Margin = new Padding(4, 4, 4, 4);
         _themedChecks.Add(_chkEnableFilter);
         _themedChecks.Add(_chkSkipSameSize);
+        _themedChecks.Add(_chkUploadBackup);
         _lblWorkers = CreateLabel("", new Padding(10, 4, 2, 4));
         actionBar.Controls.AddRange(new Control[]
         {
@@ -708,7 +741,9 @@ public class MainForm : Form
             CreateSeparator(),
             _chkEnableFilter, _txtFilterFolder,
             _lblWorkers, _numWorkers,
-            _chkSkipSameSize, _btnPreview
+            _chkSkipSameSize, _btnPreview,
+            CreateSeparator(),
+            _chkUploadBackup, _txtUploadBackupDir, _btnUploadBackupBrowse, _btnUploadBackupOpen
         });
 
         // 左ペイン: ローカル (PC)
@@ -912,7 +947,7 @@ public class MainForm : Form
         _neutralButtons.AddRange(new[]
         {
             _btnSaveBookmark, _btnDeleteBookmark, _btnImportIni, _btnExportIni, _btnTogglePass, _btnDisconnect,
-            _btnPreview,
+            _btnPreview, _btnUploadBackupBrowse, _btnUploadBackupOpen,
             _btnLocalUp, _btnLocalBrowse, _btnLocalRefresh, _btnLocalSelectAll,
             _btnRemoteUp, _btnRemoteRefresh, _btnRemoteNewDir, _btnRemoteSelectAll, _btnClearLog
         });
@@ -985,6 +1020,10 @@ public class MainForm : Form
         _miCmdMkdir.Text = T("menu.cmd.mkdir");
         _miCmdConfirmOverwrite.Text = T("menu.cmd.confirm_overwrite");
         _miCmdConfirmOverwrite.Checked = !_settings.AlwaysOverwriteOnUpload;
+        _miCmdUploadBackup.Text = T("menu.cmd.upload_backup");
+        _miCmdUploadBackup.Checked = _chkUploadBackup.Checked;
+        _miCmdSelectBackupDir.Text = T("menu.cmd.select_backup_dir");
+        _miCmdOpenBackupDir.Text = T("menu.cmd.open_backup_dir");
 
         _miView.Text = T("menu.view");
         _miViewRefreshAll.Text = T("menu.view.refresh_all");
@@ -1051,7 +1090,12 @@ public class MainForm : Form
         _lblWorkers.Text = T("action.workers");
         _chkSkipSameSize.Text = T("action.skip_same_size");
         _btnPreview.Text = T("action.preview");
+        _chkUploadBackup.Text = T("action.backup_check");
+        _txtUploadBackupDir.PlaceholderText = T("action.backup_ph");
+        _btnUploadBackupBrowse.Text = T("action.backup_browse");
+        _btnUploadBackupOpen.Text = T("action.backup_open");
         UpdateFilterUiState();
+        UpdateUploadBackupUiState();
 
         // 左右ペイン
         _lblLocalTitle.Text = T("pane.local_title");
@@ -1115,6 +1159,10 @@ public class MainForm : Form
         _toolTip.SetToolTip(_numWorkers, T("tip.workers"));
         _toolTip.SetToolTip(_chkSkipSameSize, T("tip.skip_same"));
         _toolTip.SetToolTip(_btnPreview, T("tip.preview"));
+        _toolTip.SetToolTip(_chkUploadBackup, T("tip.backup_check"));
+        _toolTip.SetToolTip(_txtUploadBackupDir, T("tip.backup_dir"));
+        _toolTip.SetToolTip(_btnUploadBackupBrowse, T("tip.backup_browse"));
+        _toolTip.SetToolTip(_btnUploadBackupOpen, T("tip.backup_open"));
         _toolTip.SetToolTip(_btnUpload, T("tip.upload_btn"));
         _toolTip.SetToolTip(_btnDownload, T("tip.download_btn"));
         _toolTip.SetToolTip(_btnTogglePass, T("tip.toggle_pass"));
@@ -1263,7 +1311,7 @@ public class MainForm : Form
         _tabFailed.BackColor = t.BgPanel;
         _tabFailed.ForeColor = t.TextPrimary;
 
-        foreach (Control c in new Control[] { _txtBookmarkSearch, _cmbBookmarks, _txtHost, _numPort, _txtUser, _txtPass, _cmbEncryption, _txtFilterFolder, _numWorkers, _txtLocalPath, _txtRemotePath, _txtRemoteSearch })
+        foreach (Control c in new Control[] { _txtBookmarkSearch, _cmbBookmarks, _txtHost, _numPort, _txtUser, _txtPass, _cmbEncryption, _txtFilterFolder, _numWorkers, _txtUploadBackupDir, _txtLocalPath, _txtRemotePath, _txtRemoteSearch })
         {
             c.BackColor = t.BgInput;
             c.ForeColor = t.TextPrimary;
@@ -1312,6 +1360,145 @@ public class MainForm : Form
         _btnDownload.Text = enabled && !string.IsNullOrEmpty(filterLabel)
             ? T("action.download_filtered", filterLabel)
             : T("action.download");
+    }
+
+    private void UpdateUploadBackupUiState()
+    {
+        bool enabled = _chkUploadBackup.Checked;
+        bool busy = _isTransferring || _isConnecting;
+        _txtUploadBackupDir.Enabled = enabled && !busy;
+        _btnUploadBackupBrowse.Enabled = !busy;
+        string dir = _txtUploadBackupDir.Text.Trim();
+        bool hasDir = !string.IsNullOrWhiteSpace(dir);
+        _btnUploadBackupOpen.Enabled = hasDir;
+        if (_miCmdUploadBackup != null) _miCmdUploadBackup.Checked = enabled;
+        if (_miCmdOpenBackupDir != null) _miCmdOpenBackupDir.Enabled = hasDir;
+        ThemeManager.StyleButton(_btnUploadBackupBrowse, _theme);
+        ThemeManager.StyleButton(_btnUploadBackupOpen, _theme);
+    }
+
+    private string GetCurrentBackupSiteLabel()
+    {
+        if (_cmbBookmarks.SelectedItem is FtpBookmark bm && !string.IsNullOrWhiteSpace(bm.Name))
+        {
+            return bm.Name.Trim();
+        }
+        string host = _txtHost.Text.Trim();
+        return string.IsNullOrWhiteSpace(host) ? "site" : host;
+    }
+
+    private bool BrowseUploadBackupDirectory()
+    {
+        string current = _txtUploadBackupDir.Text.Trim();
+        string initial = Directory.Exists(current)
+            ? current
+            : (Directory.Exists(_currentLocalPath)
+                ? _currentLocalPath
+                : Environment.GetFolderPath(Environment.SpecialFolder.Desktop));
+
+        using var dlg = new FolderBrowserDialog
+        {
+            Description = T("backup.browse_desc"),
+            SelectedPath = initial
+        };
+        if (dlg.ShowDialog(this) == DialogResult.OK && !string.IsNullOrWhiteSpace(dlg.SelectedPath))
+        {
+            _txtUploadBackupDir.Text = dlg.SelectedPath;
+            _settings.UploadBackupDir = dlg.SelectedPath;
+            AppSettingsManager.Save(_settings);
+            UpdateUploadBackupUiState();
+            return true;
+        }
+        return false;
+    }
+
+    private void OpenUploadBackupDirectory()
+    {
+        string dir = _txtUploadBackupDir.Text.Trim();
+        if (string.IsNullOrWhiteSpace(dir)) return;
+        try
+        {
+            string full = Path.GetFullPath(dir);
+            if (!Directory.Exists(full)) Directory.CreateDirectory(full);
+            OpenFolderInExplorerSafe(full);
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, T("backup.dir_invalid", ex.Message), "FTPDX", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+    }
+
+    /// <summary>
+    /// アップロード前バックアップが有効な場合、保存先の妥当性と空き容量を事前検証して設定を生成する。
+    /// 検証NGまたはキャンセル時は false を返し、アップロードを安全に開始させない。
+    /// </summary>
+    private bool TryPrepareUploadBackupConfig(out UploadBackupConfig? backupConfig)
+    {
+        backupConfig = null;
+        if (!_chkUploadBackup.Checked)
+        {
+            return true;
+        }
+
+        string rawDir = _txtUploadBackupDir.Text.Trim();
+        if (string.IsNullOrWhiteSpace(rawDir))
+        {
+            var dr = MessageBox.Show(
+                this,
+                T("backup.dir_required"),
+                "FTPDX",
+                MessageBoxButtons.OKCancel,
+                MessageBoxIcon.Warning);
+            if (dr != DialogResult.OK || !BrowseUploadBackupDirectory())
+            {
+                return false;
+            }
+            rawDir = _txtUploadBackupDir.Text.Trim();
+            if (string.IsNullOrWhiteSpace(rawDir)) return false;
+        }
+
+        try
+        {
+            if (rawDir.Contains('"') || rawDir.Any(char.IsControl))
+            {
+                throw new InvalidOperationException("Disallowed characters in path.");
+            }
+            string full = Path.GetFullPath(rawDir);
+            if (File.Exists(full))
+            {
+                throw new IOException($"File already exists at path: {full}");
+            }
+
+            // ローカル／マップドドライブのみ空き容量をチェック（UNCネットワーク共有パス \\server\share も安全に許可）
+            string? driveRoot = Path.GetPathRoot(full);
+            if (!string.IsNullOrWhiteSpace(driveRoot) &&
+                driveRoot.Length >= 2 &&
+                char.IsLetter(driveRoot[0]) &&
+                driveRoot[1] == ':')
+            {
+                var di = new DriveInfo(driveRoot);
+                if (di.IsReady && di.AvailableFreeSpace < 20L * 1024 * 1024)
+                {
+                    MessageBox.Show(this, T("backup.low_space", FormatBytes(di.AvailableFreeSpace)), "FTPDX", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    return false;
+                }
+            }
+
+            _settings.EnableUploadBackup = true;
+            _settings.UploadBackupDir = full;
+            AppSettingsManager.Save(_settings);
+
+            backupConfig = new UploadBackupConfig(
+                RootDirectory: full,
+                SiteLabel: GetCurrentBackupSiteLabel(),
+                AbortOnBackupFailure: true);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, T("backup.dir_invalid", ex.Message), "FTPDX", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return false;
+        }
     }
 
     private void UpdateConnectionBadge(string state)
@@ -1419,6 +1606,10 @@ public class MainForm : Form
         if (_ctxLocalUpload != null) _ctxLocalUpload.Enabled = canUpload;
         if (_ctxRemoteDownload != null) _ctxRemoteDownload.Enabled = canDownload;
 
+        _chkUploadBackup.Enabled = !busy;
+        if (_miCmdUploadBackup != null) _miCmdUploadBackup.Enabled = !busy;
+        if (_miCmdSelectBackupDir != null) _miCmdSelectBackupDir.Enabled = !busy;
+        UpdateUploadBackupUiState();
         RefreshActionButtonStyles();
     }
 
@@ -1547,6 +1738,24 @@ public class MainForm : Form
 
         _chkEnableFilter.CheckedChanged += (_, _) => UpdateFilterUiState();
         _txtFilterFolder.TextChanged += (_, _) => UpdateFilterUiState();
+        _chkUploadBackup.CheckedChanged += (_, _) =>
+        {
+            if (_suppressBackupEvents) return;
+            _settings.EnableUploadBackup = _chkUploadBackup.Checked;
+            if (_chkUploadBackup.Checked && string.IsNullOrWhiteSpace(_txtUploadBackupDir.Text))
+            {
+                BrowseUploadBackupDirectory();
+            }
+            UpdateUploadBackupUiState();
+            AppSettingsManager.Save(_settings);
+        };
+        _txtUploadBackupDir.TextChanged += (_, _) =>
+        {
+            _settings.UploadBackupDir = _txtUploadBackupDir.Text.Trim();
+            UpdateUploadBackupUiState();
+        };
+        _btnUploadBackupBrowse.Click += (_, _) => BrowseUploadBackupDirectory();
+        _btnUploadBackupOpen.Click += (_, _) => OpenUploadBackupDirectory();
 
         _cmbEncryption.SelectedIndexChanged += (_, _) =>
         {
@@ -1916,6 +2125,8 @@ public class MainForm : Form
         _settings.LastFilterFolders = _txtFilterFolder.Text.Trim();
         _settings.DefaultWorkers = (int)_numWorkers.Value;
         _settings.SkipSameSize = _chkSkipSameSize.Checked;
+        _settings.EnableUploadBackup = _chkUploadBackup.Checked;
+        _settings.UploadBackupDir = _txtUploadBackupDir.Text.Trim();
         AppSettingsManager.Save(_settings);
     }
 
@@ -2231,9 +2442,15 @@ public class MainForm : Form
             sb.AppendLine(T("msg.upload_confirm_more", names.Count - 8));
         }
 
+        string backupStatus = _chkUploadBackup.Checked
+            ? (!string.IsNullOrWhiteSpace(_txtUploadBackupDir.Text)
+                ? T("backup.confirm_on", FtpTransferEngine.BuildBackupPreviewFolder(_txtUploadBackupDir.Text.Trim(), GetCurrentBackupSiteLabel()))
+                : T("backup.confirm_unset"))
+            : T("backup.confirm_off");
+
         var dr = MessageBox.Show(
             this,
-            T("msg.upload_confirm_body", _currentRemotePath, localPaths.Length, sb.ToString().TrimEnd()),
+            T("msg.upload_confirm_body", _currentRemotePath, localPaths.Length, sb.ToString().TrimEnd(), backupStatus),
             T("msg.upload_confirm_title"),
             MessageBoxButtons.OKCancel,
             MessageBoxIcon.Question,
@@ -2554,6 +2771,11 @@ public class MainForm : Form
     {
         if (_isTransferring || !_engine.IsConfigured || jobs.Count == 0) return;
 
+        if (!TryPrepareUploadBackupConfig(out var backupConfig))
+        {
+            return;
+        }
+
         // プレビュー経由でもアップロード前は必ず確認ダイアログを表示
         if (!ConfirmUpload(localPaths))
         {
@@ -2572,7 +2794,9 @@ public class MainForm : Form
                 CreateUploadOverwritePolicy(),
                 EnqueueLog,
                 UpdateProgressCounters,
-                _transferCts.Token);
+                _transferCts.Token,
+                backupConfig,
+                UpdateBackupCounters);
 
             FinishTransfer(T("msg.label_upload"), res);
             await LoadRemoteDirectoryAsync(_currentRemotePath);
@@ -2647,8 +2871,15 @@ public class MainForm : Form
             ? ""
             : T("preview.filter_line", preview.FilterSummary);
         int toDownloadCount = Math.Max(0, preview.TotalFiles - preview.SkipCount);
+        string uploadBackupLine = preview.IsUpload
+            ? (_chkUploadBackup.Checked
+                ? (!string.IsNullOrWhiteSpace(_txtUploadBackupDir.Text)
+                    ? T("backup.preview_on", FtpTransferEngine.BuildBackupPreviewFolder(_txtUploadBackupDir.Text.Trim(), GetCurrentBackupSiteLabel()))
+                    : T("backup.preview_unset"))
+                : T("backup.preview_off"))
+            : "";
         string summaryText = preview.IsUpload
-            ? T("preview.summary_upload", preview.DestinationRoot, preview.TopEntries.Count, preview.TotalFiles, FormatBytes(preview.TotalBytes))
+            ? T("preview.summary_upload", preview.DestinationRoot, preview.TopEntries.Count, preview.TotalFiles, FormatBytes(preview.TotalBytes)) + uploadBackupLine
             : T("preview.summary_download", preview.DestinationRoot, filterLine, preview.TopEntries.Count, preview.TotalFiles, toDownloadCount, preview.SkipCount, FormatBytes(preview.TotalBytes));
 
         var summaryPanel = new FlowLayoutPanel
@@ -2936,6 +3167,11 @@ public class MainForm : Form
             return;
         }
 
+        if (!TryPrepareUploadBackupConfig(out var backupConfig))
+        {
+            return;
+        }
+
         // アップロードはクリティカルな操作のため、実行前に必ず確認ダイアログを表示
         if (!ConfirmUpload(localPaths))
         {
@@ -2954,7 +3190,9 @@ public class MainForm : Form
                 CreateUploadOverwritePolicy(),
                 EnqueueLog,
                 UpdateProgressCounters,
-                _transferCts.Token);
+                _transferCts.Token,
+                backupConfig,
+                UpdateBackupCounters);
 
             FinishTransfer(T("msg.label_upload"), res);
             await LoadRemoteDirectoryAsync(_currentRemotePath);
@@ -2978,6 +3216,13 @@ public class MainForm : Form
         if (_isTransferring || !_engine.IsConfigured || _failedItems.Count == 0) return;
 
         var jobs = _failedItems.Select(f => f.Job).ToList();
+        bool hasUpload = jobs.Any(j => j.IsUpload);
+        UploadBackupConfig? backupConfig = null;
+        if (hasUpload && !TryPrepareUploadBackupConfig(out backupConfig))
+        {
+            return;
+        }
+
         SetTransferUiState(true, scanning: false);
         _transferCts = new CancellationTokenSource();
         _transferWatch.Restart();
@@ -2987,10 +3232,12 @@ public class MainForm : Form
                 jobs,
                 (int)_numWorkers.Value,
                 _chkSkipSameSize.Checked,
-                jobs.Any(j => j.IsUpload) ? CreateUploadOverwritePolicy() : null,
+                hasUpload ? CreateUploadOverwritePolicy() : null,
                 EnqueueLog,
                 UpdateProgressCounters,
-                _transferCts.Token);
+                _transferCts.Token,
+                backupConfig,
+                UpdateBackupCounters);
 
             FinishTransfer(T("msg.label_retry"), res);
             LoadLocalDirectory(_currentLocalPath);
@@ -3012,8 +3259,35 @@ public class MainForm : Form
 
     private void FinishTransfer(string label, TransferResult res)
     {
-        UpdateFailedList(res.Failures);
+        // モーダル通知や終了後のディレクトリ再読込中に 100ms タイマーが最終ステータスを上書きしないよう即時停止
+        _isScanning = false;
+        _isBackingUp = false;
+        _isProgressDisplayActive = false;
+        _transferWatch.Stop();
         string elapsed = FormatElapsed(_transferWatch.Elapsed);
+
+        if (res.BackupSummary is { AbortedUpload: true, WasCanceled: false } abortedBackup)
+        {
+            // アップロード未実行のまま安全中断された場合は既存の失敗一覧を消去せず保持する
+            _progressBar.Style = ProgressBarStyle.Continuous;
+            _progressBar.Value = 0;
+            _progressBar.Maximum = 1;
+            string abortMsg = T("backup.aborted_status");
+            EnqueueLog($"=== {abortMsg} ===");
+            _lblStatus.Text = abortMsg;
+            MessageBox.Show(
+                this,
+                T("backup.aborted_body", abortedBackup.AbortReason ?? "Unknown error"),
+                T("backup.aborted_title"),
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Error);
+            return;
+        }
+
+        if (!(res.WasCanceled && res.BackupSummary is { AbortedUpload: true }))
+        {
+            UpdateFailedList(res.Failures);
+        }
 
         if (res.WasCanceled)
         {
@@ -3043,6 +3317,10 @@ public class MainForm : Form
         }
 
         string doneMsg = T("msg.transfer_done", label, res.Completed, res.Skipped, res.Failed, elapsed);
+        if (res.BackupSummary is { Enabled: true, BackedUpCount: > 0 } bsum)
+        {
+            doneMsg += T("backup.done_suffix", bsum.BackedUpCount);
+        }
         EnqueueLog($"=== {doneMsg} ===");
         _lblStatus.Text = doneMsg;
     }
@@ -3279,6 +3557,12 @@ public class MainForm : Form
         _isTransferring = running;
         _isScanning = scanning;
         _isPreviewScanning = running && scanning && previewScanning;
+        _isBackingUp = false;
+        _isProgressDisplayActive = running;
+        Volatile.Write(ref _backupChecked, 0);
+        Volatile.Write(ref _backupSaved, 0);
+        Volatile.Write(ref _backupTotal, 0);
+        Volatile.Write(ref _backupCurrentPath, "");
 
         if (running)
         {
@@ -3312,9 +3596,20 @@ public class MainForm : Form
         Volatile.Write(ref _scanCurrentDir, currentDir);
     }
 
+    private void UpdateBackupCounters(int checkedCount, int savedCount, int totalCount, string currentPath)
+    {
+        _isScanning = false;
+        _isBackingUp = true;
+        Volatile.Write(ref _backupChecked, checkedCount);
+        Volatile.Write(ref _backupSaved, savedCount);
+        Volatile.Write(ref _backupTotal, totalCount);
+        Volatile.Write(ref _backupCurrentPath, currentPath ?? "");
+    }
+
     private void UpdateProgressCounters(int completed, int skipped, int failed, int total, long bytes)
     {
         _isScanning = false;
+        _isBackingUp = false;
         Volatile.Write(ref _progCompleted, completed);
         Volatile.Write(ref _progSkipped, skipped);
         Volatile.Write(ref _progFailed, failed);
@@ -3352,7 +3647,23 @@ public class MainForm : Form
             _progressBar.Style = ProgressBarStyle.Continuous;
         }
 
-        if (!_isTransferring) return;
+        if (!_isTransferring || !_isProgressDisplayActive) return;
+
+        if (_isBackingUp)
+        {
+            int bTotal = Volatile.Read(ref _backupTotal);
+            int bChecked = Volatile.Read(ref _backupChecked);
+            int bSaved = Volatile.Read(ref _backupSaved);
+            string bPath = Volatile.Read(ref _backupCurrentPath);
+            if (bTotal > 0)
+            {
+                if (_progressBar.Value > bTotal) _progressBar.Value = 0;
+                _progressBar.Maximum = bTotal;
+                _progressBar.Value = Math.Clamp(bChecked, _progressBar.Minimum, bTotal);
+            }
+            _lblStatus.Text = T("status.backing_up", bChecked, bTotal, bSaved, bPath);
+            return;
+        }
 
         int total = Volatile.Read(ref _progTotal);
         if (total > 0)
@@ -3619,7 +3930,24 @@ public class MainForm : Form
                 }
             }
             _txtRemotePath.Text = string.IsNullOrWhiteSpace(b.InitialRemoteDir) ? "/" : b.InitialRemoteDir;
+            _suppressBackupEvents = true;
+            try
+            {
+                if (!string.IsNullOrWhiteSpace(b.UploadBackupDir))
+                {
+                    _txtUploadBackupDir.Text = b.UploadBackupDir;
+                }
+                if (b.EnableUploadBackup.HasValue)
+                {
+                    _chkUploadBackup.Checked = b.EnableUploadBackup.Value;
+                }
+            }
+            finally
+            {
+                _suppressBackupEvents = false;
+            }
             UpdateFilterUiState();
+            UpdateUploadBackupUiState();
         }
         finally
         {
@@ -3650,7 +3978,9 @@ public class MainForm : Form
             Workers = (int)_numWorkers.Value,
             LocalDir = _currentLocalPath,
             InitialRemoteDir = FtpTransferEngine.NormalizeRemotePath(
-                string.IsNullOrWhiteSpace(_txtRemotePath.Text) ? _currentRemotePath : _txtRemotePath.Text)
+                string.IsNullOrWhiteSpace(_txtRemotePath.Text) ? _currentRemotePath : _txtRemotePath.Text),
+            EnableUploadBackup = _chkUploadBackup.Checked,
+            UploadBackupDir = _txtUploadBackupDir.Text.Trim()
         };
         updatedItem.Password = _txtPass.Text;
 

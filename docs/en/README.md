@@ -2,14 +2,14 @@
   <a href="../README.md">日本語</a> | <b>English</b>
 </p>
 
-# FTPDX Documentation Index (v0.6.6)
+# FTPDX Documentation Index (v0.7.2)
 
 Welcome to the FTPDX technical documentation. Every document supports one-click switching between **English** and **日本語** via the switcher at the top right.
 
 | No. | Document | Summary | 日本語 |
 |---|---|---|---|
 | 01 | [System Specification](./01_SYSTEM_SPECIFICATION.md) | Background, tech stack, directory structure, config schemas, security model | [システム全体仕様書](../01_SYSTEM_SPECIFICATION.md) |
-| 02 | [Functional Specification](./02_FUNCTIONAL_SPECIFICATION.md) | Keep-Alive, selective folder extraction, parallel engine & retry, UI/UX, FFFTP INI migration, localization | [機能詳細仕様書](../02_FUNCTIONAL_SPECIFICATION.md) |
+| 02 | [Functional Specification](./02_FUNCTIONAL_SPECIFICATION.md) | Keep-Alive, selective folder extraction, parallel engine & retry, pre-upload auto-backup, UI/UX, installer, FFFTP INI migration, localization | [機能詳細仕様書](../02_FUNCTIONAL_SPECIFICATION.md) |
 | 03 | [Architecture & Design](./03_DESIGN_AND_ARCHITECTURE.md) | 3-layer architecture, class responsibilities, threading, synchronization, exception handling, roadmap | [内部設計・アーキテクチャ仕様書](../03_DESIGN_AND_ARCHITECTURE.md) |
 | 04 | [Build & Release Guide](./04_BUILD_AND_RELEASE_GUIDE.md) | Auto .NET SDK build scripts, GitHub publishing & CI/CD releases, troubleshooting | [ビルド・配布・運用ガイド](../04_BUILD_AND_RELEASE_GUIDE.md) |
 

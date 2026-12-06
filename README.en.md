@@ -12,7 +12,7 @@
 
 A **lightweight, crash-proof, always-connected** multi-connection parallel FTP / FTPS client for Windows built with C# (.NET 8 WinForms).
 
-- **Version**: `v0.6.6`
+- **Version**: `v0.7.2`
 - **Author**: [`salessystem-inc`](https://github.com/salessystem-inc)
 - **Repository**: https://github.com/salessystem-inc/ftpdx
 - **License**: MIT License
@@ -27,12 +27,13 @@ A **lightweight, crash-proof, always-connected** multi-connection parallel FTP /
 | **Always-On Keep-Alive & Auto-Reconnect** | 30-second periodic `NOOP` heartbeat plus forced reconnect on TCP half-open drops so long idle sessions stay alive. |
 | **Selective Folder Extraction Download** | Off and empty by default for general-purpose use. When enabled, separate multiple folder names with `/` or other invalid filename characters (e.g. `data/images`) to extract matching subfolders while preserving hierarchy. |
 | **Resilient Retry & Safe Persistence** | Exponential backoff with jitter, global dynamic throttling on FTP `421`, atomic `.ftpdxtmp` downloads, same-size resume skip, and a Failed tab with one-click batch retry. |
+| **Automatic Pre-Upload Remote Backup** | Specify a local backup root once to automatically download existing server files in parallel before overwriting (`BackupRoot\Site\YYYYMMDD_HHMMSS\remote-path`). Aborts safely if backup fails or disk space is low; supports per-bookmark settings. |
 | **Mistake-Proof FFFTP-Style 2-Pane UI** | Exclusive check gating (Local=Upload only / Remote=Download only), top-level **Transfer Preview**, FFFTP-style **Upload Overwrite Confirmation** (with 'Overwrite without asking in the future'), rename overwrite protection, download collision disambiguation, and Sun/Moon theme buttons. |
 | **Multi-Language & Custom JSON Packs** | Switch between Japanese and English via the top-right Globe menu, or add any new language simply by uploading a JSON file (or dropping it into `lang/`). |
 | **Encrypted Bookmarks & Prefix Search** | Passwords encrypted via Windows DPAPI (`ProtectedData`). Instant prefix search (`Ctrl+B`) with live filtering and autocomplete for large host lists. |
 | **FFFTP-Compatible INI Migration** | Import hosts directly from FFFTP's INI export (`ffftp.ini`) and export bookmarks back to FFFTP-compatible INI format. |
 | **Full FTPS & Security Hardening** | Enforces TLS 1.2 / 1.3; supports Auto, Plain FTP, Explicit / Implicit FTPS (port 990 hint). Includes path-traversal, CRLF injection, and symlink/reparse-point defenses. |
-| **Installer & Portable Dual Editions** | Builds both a native Windows Setup EXE (Desktop/Start Menu shortcuts, Launch at Windows Startup, Windows Apps & Features uninstaller) and a no-install Portable EXE. |
+| **Installer & Portable Dual Editions** | Builds both a unified-design High-DPI Windows Setup EXE (Light/Dark + JA/EN toggle, 3-step card UI, Desktop/Start Menu shortcuts, Launch at Windows Startup, safe uninstaller) and a no-install Portable EXE. |
 
 ---
 
@@ -47,11 +48,11 @@ A **lightweight, crash-proof, always-connected** multi-connection parallel FTP /
 2. Double-click `build.bat` (or `build_installer.bat`) — or `build_standalone.bat` for self-contained builds with .NET 8 bundled.
    - Automatically detects your Windows architecture (`x64` / `arm64` / `x86`), installs `.NET 8 SDK` if missing, and builds **both the Portable EXE and the Windows Setup Installer EXE**.
 3. Choose either edition:
-   - **Installer Edition**: Run `dist-installer\FTPDX_Setup_v0.6.6.exe` (or `dist-installer-standalone\FTPDX_Setup_v0.6.6_standalone.exe`) to choose Desktop/Start Menu shortcuts and Windows startup auto-launch.
+   - **Installer Edition**: Run `dist-installer\FTPDX_Setup_v0.7.2.exe` (or `dist-installer-standalone\FTPDX_Setup_v0.7.2_standalone.exe`) to choose Desktop/Start Menu shortcuts and Windows startup auto-launch.
    - **Portable Edition (No Install)**: Run `dist\FTPDX.exe` (or `dist-standalone\FTPDX.exe`) directly.
 
 ### GitHub Actions Automated Releases
-Pushing any `v*` tag (e.g. `v0.6.6`) triggers `.github/workflows/build-and-release.yml` to automatically publish all 4 Windows x64 assets on [Releases](https://github.com/salessystem-inc/ftpdx/releases): Portable ZIP (lightweight & standalone) and Setup Installer EXE (lightweight & standalone).
+Pushing any `v*` tag (e.g. `v0.7.2`) triggers `.github/workflows/build-and-release.yml` to automatically publish all 4 Windows x64 assets on [Releases](https://github.com/salessystem-inc/ftpdx/releases): Portable ZIP (lightweight & standalone) and Setup Installer EXE (lightweight & standalone).
 
 ---
 

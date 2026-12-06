@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.IO;
 using System.Text;
 using System.Text.Json;
@@ -20,6 +20,8 @@ public class AppSettings
     public int DefaultWorkers { get; set; } = 5;
     public bool SkipSameSize { get; set; } = true;
     public bool AlwaysOverwriteOnUpload { get; set; } = false;
+    public bool EnableUploadBackup { get; set; } = false;
+    public string UploadBackupDir { get; set; } = "";
 }
 
 public static class AppSettingsManager
@@ -64,6 +66,10 @@ public static class AppSettingsManager
             if (loaded.LastFilterFolders == null)
             {
                 loaded.LastFilterFolders = "";
+            }
+            if (loaded.UploadBackupDir == null)
+            {
+                loaded.UploadBackupDir = "";
             }
             return loaded;
         }

@@ -6,6 +6,41 @@
 
 All notable changes to **FTPDX** are documented in this file.
 
+## [v0.7.2] - 2026-12-07
+
+### Fixed
+- **Fixed status bar & progress bar clobbering during `FinishTransfer` modal dialogs (`MainForm.cs`)**:
+  - Added `_isProgressDisplayActive` guard so the 100ms UI timer cannot overwrite the final abort/completion status back to in-progress backup/transfer text while an alert dialog or post-upload refresh is active.
+- **Preserved Failed Transfers list if Pre-Upload Backup aborts during Retry (`MainForm.cs`)**:
+  - When retrying failed uploads and pre-upload backup aborts before any upload starts, the existing Failed tab items are preserved instead of being cleared so users can retry again after resolving the issue.
+- **Fixed `ArgumentException` when using UNC network shares (`\\server\share\...`) as backup root (`FtpTransferEngine.cs`, `MainForm.cs`)**:
+  - Scoped `DriveInfo` free-space checks strictly to drive-letter roots (`C:\`, etc.) so NAS / UNC backup paths work cleanly.
+- **Avoided premature backup folder creation before upload confirmation (`MainForm.cs`)**:
+  - Deferred `Directory.CreateDirectory` until backup execution actually starts so canceling the upload confirmation prompt leaves no stray folders behind.
+- **Prevented concurrent `File.Move` collisions in parallel pre-upload backup (`FtpTransferEngine.cs`)**:
+  - Deduplicates upload targets and pre-resolves collision-free destination paths via `EnsureUniqueLocalPath` before enqueuing into backup workers.
+- **Fixed installer mode badge flipping when toggling language/theme on the Completion screen (`installer/SetupForm.cs`)**:
+  - Scoped `RefreshDirectoryStatus` strictly to the Configure stage.
+
+## [v0.7.1] - 2026-12-07
+
+### Fixed & Improved
+- **Hardened pre-upload backup edge cases, UI/INI parity, and full documentation sync (`FtpTransferEngine.cs`, `MainForm.cs`, `FfftpIniMigrator.cs`, `LocalizationManager.cs`, `lang/*.json`)**:
+  - **Same-Second Snapshot Collision Guard**: Automatically appends milliseconds/sequence (`yyyyMMdd_HHmmss_fff`) when consecutive uploads occur within the same second so backup snapshots never merge.
+  - **Incomplete Verification Abort Guard**: Safely aborts upload if backup workers exit before verifying every target file (`checked < total`).
+  - **Accurate Unset Backup Status in Preview & Confirm Dialogs**: Fixed an issue where enabling Pre-Upload Backup without choosing a folder yet displayed as `OFF` in transfer preview/confirmation; now accurately displays `ON (folder not set yet)`.
+  - **Theme Consistency & INI Migration Parity**: Registered backup Browse/Open buttons in `_neutralButtons`, and added `FTPDX_EnableUploadBackup` / `FTPDX_UploadBackupDir` support in `FfftpIniMigrator` for lossless cross-PC bookmark migration.
+  - **Full README, In-App Help & Docs Sync**: Updated in-app `help.body` (JA/EN), `README.md`, `README.en.md`, `README.txt`, `README.en.txt`, and all Japanese/English documents under `docs/` with the v0.6.4–v0.7.1 High-DPI installer, pre-upload auto-backup workflows, and updated `settings.json` / `bookmarks.json` schemas.
+
+## [v0.7.0] - 2026-12-07
+
+### Added
+- **Automatic Pre-Upload Remote Backup (`FtpTransferEngine.cs`, `MainForm.cs`, `AppSettings.cs`, `BookmarkManager.cs`, `LocalizationManager.cs`, `lang/*.json`)**:
+  - **Fast Parallel Backup of Overwritten Files Only**: When **Pre-Upload Backup** is enabled with a local destination folder, FTPDX checks the server before every upload (direct upload, preview-confirmed upload, or upload retry) and automatically downloads only existing remote files in parallel before overwriting them. Brand-new files are skipped without creating empty snapshot folders.
+  - **Collision-Free Versioned Snapshot Layout**: Automatically organizes backups under `{BackupRoot}\{BookmarkOrHost}\{yyyyMMdd_HHmmss}\{RemoteRelativePath}` using `BuildSafeLocalPath` and atomic `.ftpdxtmp` writes so you can roll back cleanly at any time.
+  - **Strict Fail-Safe Protection**: Validates backup folder availability and free disk space (>= 20 MB) beforehand; if any backup download fails or is canceled, the upload is safely aborted before any file on the server is overwritten.
+  - **Persistent & Per-Bookmark Settings + Full UI Integration**: Added checkbox, folder path input, Browse, and Open controls to the action bar and **Command** menu, persisted in `settings.json` and optionally per bookmark. Displays active backup destination in both the upload confirmation dialog and transfer preview, plus live backup progress in the status bar.
+
 ## [v0.6.6] - 2026-12-07
 
 ### Fixed

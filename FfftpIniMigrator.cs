@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
@@ -31,7 +31,7 @@ public record IniImportResult(
 public static class FfftpIniMigrator
 {
     public const string DefaultMasterPassword = "DefaultPassword";
-    private const string GeneratorVersion = "0.6.6";
+    private const string GeneratorVersion = "0.7.2";
     private const long MaxIniFileBytes = 10 * 1024 * 1024; // 10MB
 
     private static readonly Regex HostSectionRegex = new(
@@ -182,6 +182,10 @@ public static class FfftpIniMigrator
             bool enableFilter = ParseBoolFlexible(GetVal(kv, "FTPDX_EnableFolderFilter"), false);
             string filterFolder = kv.TryGetValue("FTPDX_FilterFolder", out string? ff) ? ff.Trim() : "";
             int workers = Math.Clamp(ParseIntFlexible(GetVal(kv, "FTPDX_Workers"), 5), 1, 16);
+            bool? enableUploadBackup = kv.TryGetValue("FTPDX_EnableUploadBackup", out string? eub) && !string.IsNullOrWhiteSpace(eub)
+                ? ParseBoolFlexible(eub, false)
+                : null;
+            string uploadBackupDir = kv.TryGetValue("FTPDX_UploadBackupDir", out string? ubd) ? ubd.Trim() : "";
 
             var bm = new FtpBookmark
             {
@@ -195,7 +199,9 @@ public static class FfftpIniMigrator
                 FilterFolder = filterFolder,
                 Workers = workers,
                 LocalDir = localDir,
-                InitialRemoteDir = FtpTransferEngine.NormalizeRemotePath(remoteDir)
+                InitialRemoteDir = FtpTransferEngine.NormalizeRemotePath(remoteDir),
+                EnableUploadBackup = enableUploadBackup,
+                UploadBackupDir = uploadBackupDir
             };
             // Password プロパティ経由で Windows DPAPI 暗号化して保持
             bm.Password = plainPassword;
@@ -287,6 +293,14 @@ public static class FfftpIniMigrator
             sb.AppendLine($"FTPDX_EnableFolderFilter={(b.EnableFolderFilter ? 1 : 0)}");
             sb.AppendLine($"FTPDX_FilterFolder={SanitizeIniValue(b.FilterFolder)}");
             sb.AppendLine($"FTPDX_Workers={Math.Clamp(b.Workers, 1, 16)}");
+            if (b.EnableUploadBackup.HasValue)
+            {
+                sb.AppendLine($"FTPDX_EnableUploadBackup={(b.EnableUploadBackup.Value ? 1 : 0)}");
+            }
+            if (!string.IsNullOrWhiteSpace(b.UploadBackupDir))
+            {
+                sb.AppendLine($"FTPDX_UploadBackupDir={SanitizeIniValue(b.UploadBackupDir)}");
+            }
             sb.AppendLine();
         }
 

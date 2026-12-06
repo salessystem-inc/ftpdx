@@ -42,11 +42,11 @@ FTPDX は UI 層、通信・転送エンジン層、永続化・ローカライ�
 |---|---|---|
 | `Program` | `Program.cs` | エンコーディング登録、グローバル未処理例外捕捉、`error.log` 1MBローテーション＆認証情報マスキング |
 | `MainForm` | `MainForm.cs` | 画面構築、ライブ言語・テーマ切替、ショートカット・再入制御、100msバッチUI更新 |
-| `FtpTransferEngine` | `FtpTransferEngine.cs` | FTP/FTPS接続・プロファイルキャッシュ、Keep-Alive、再帰抽出（`/` 等複数区切り）、最上位階層ベース転送プレビュー、並列DL/UP、リトライ |
+| `FtpTransferEngine` | `FtpTransferEngine.cs` | FTP/FTPS接続・プロファイルキャッシュ、Keep-Alive、再帰抽出（`/` 等複数区切り）、最上位階層ベース転送プレビュー、アップロード前自動並列バックアップ（フェイルセーフ中断付）、並列DL/UP、リトライ |
 | `BookmarkManager` / `FtpBookmark` | `BookmarkManager.cs` | ブックマークのJSONアトミック読み書き、DPAPI暗号化・復号、優先度付き前方一致検索 |
 | `FfftpIniMigrator` | `FfftpIniMigrator.cs` | FFFTP/FTPDX 互換 INI のパース・書出、文字コード自動判別、0C/0A パスワード復号・暗号化 |
 | `LocalizationManager` | `LocalizationManager.cs` | 多言語辞書管理（組込 `ja`/`en`＋外部 `lang/*.json`）、言語ファイル検証・インポート・テンプレート出力 |
-| `AppSettingsManager` / `AppSettings` | `AppSettings.cs` | テーマ・言語・ウィンドウサイズ等のアトミック保存・復元 |
+| `AppSettingsManager` / `AppSettings` | `AppSettings.cs` | テーマ・言語・ウィンドウサイズ・アップロード前バックアップ設定等のアトミック保存・復元 |
 | `StartupManager` | `StartupManager.cs` | Windows 起動時自動起動（`HKCU\...\Run`）の読み書き |
 | `InstallerEngine` / `SetupForm` | `installer/*.cs` | 内蔵 ZIP 展開（Zip Slip/Zip Bomb防御）、STA-COM `.lnk` 生成、自動起動・アプリ一覧登録、環境変数PowerShell方式の安全アンインストール |
 | `ThemeManager` / `UiTheme` / `ThemedColorTable` | `ThemeManager.cs` | ライト／ダークテーマ定義、太陽/月/地球・ファイルアイコン生成、メニュー配色 |
@@ -65,6 +65,6 @@ FTPDX は UI 層、通信・転送エンジン層、永続化・ローカライ�
 
 ## 4. 今後の拡張余地 (Roadmap)
 
-- **SFTP (SSH File Transfer Protocol)**: v0.6.6 は FTP / FTPS 専用。将来的に `SSH.NET` を導入し共通インターフェースで統合可能。
+- **SFTP (SSH File Transfer Protocol)**: v0.7.2 は FTP / FTPS 専用。将来的に `SSH.NET` を導入し共通インターフェースで統合可能。
 - **転送キューの永続化**: 未完了キューの JSON 保存による電源断後レジューム。
 - **コミュニティ言語パック拡充**: `lang/` 配下への多言語 JSON 拡充。

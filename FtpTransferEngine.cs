@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
@@ -26,13 +26,32 @@ public record TransferJob(string RemotePath, string LocalPath, long Size, bool I
 
 public record FailedTransferItem(TransferJob Job, string ErrorMessage, DateTime FailedAt);
 
+public record UploadBackupConfig(
+    string RootDirectory,
+    string SiteLabel,
+    bool AbortOnBackupFailure = true);
+
+public record UploadBackupSummary(
+    bool Enabled,
+    string SnapshotDirectory,
+    int CheckedCount,
+    int BackedUpCount,
+    int NewFileCount,
+    int FailedCount,
+    long TotalBytes,
+    bool WasCanceled,
+    bool AuthFailed,
+    bool AbortedUpload,
+    string? AbortReason);
+
 public record TransferResult(
     int Completed,
     int Skipped,
     int Failed,
     bool WasCanceled,
     bool AuthFailed,
-    List<FailedTransferItem> Failures);
+    List<FailedTransferItem> Failures,
+    UploadBackupSummary? BackupSummary = null);
 
 public record PreviewTopEntry(
     string TopName,
@@ -920,7 +939,9 @@ public class FtpTransferEngine : IAsyncDisposable
         UploadOverwritePolicy? overwritePolicy,
         Action<string> log,
         Action<int, int, int, int, long> onProgress,
-        CancellationToken ct)
+        CancellationToken ct,
+        UploadBackupConfig? backupConfig = null,
+        Action<int, int, int, string>? onBackupProgress = null)
     {
         if (_connInfo == null) throw new InvalidOperationException("サーバーに接続してください。");
 
@@ -1001,8 +1022,24 @@ public class FtpTransferEngine : IAsyncDisposable
             }
         }
 
+        UploadBackupSummary? backupSummary = null;
+        if (backupConfig != null && uniqueJobs.Count > 0)
+        {
+            backupSummary = await BackupExistingRemoteFilesBeforeUploadAsync(
+                uniqueJobs, maxConcurrency, backupConfig, log, onBackupProgress, ct);
+            if (backupSummary.WasCanceled)
+            {
+                return new TransferResult(0, 0, 0, WasCanceled: true, AuthFailed: false, new List<FailedTransferItem>(), backupSummary);
+            }
+            if (backupSummary.AbortedUpload)
+            {
+                return new TransferResult(0, 0, 0, WasCanceled: false, AuthFailed: backupSummary.AuthFailed, new List<FailedTransferItem>(), backupSummary);
+            }
+        }
+
         log($"アップロード開始: {uniqueJobs.Count:N0} ファイル -> {remoteBaseDir}");
-        return await ExecuteJobsAsync(uniqueJobs, maxConcurrency, skipSameSize: false, overwritePolicy, log, onProgress, ct);
+        var uploadRes = await ExecuteJobsAsync(uniqueJobs, maxConcurrency, skipSameSize: false, overwritePolicy, log, onProgress, ct);
+        return uploadRes with { BackupSummary = backupSummary };
     }
 
     public async Task<TransferResult> ExecutePreparedJobsAsync(
@@ -1012,11 +1049,33 @@ public class FtpTransferEngine : IAsyncDisposable
         UploadOverwritePolicy? overwritePolicy,
         Action<string> log,
         Action<int, int, int, int, long> onProgress,
-        CancellationToken ct)
+        CancellationToken ct,
+        UploadBackupConfig? backupConfig = null,
+        Action<int, int, int, string>? onBackupProgress = null)
     {
         var list = preparedJobs.ToList();
+        UploadBackupSummary? backupSummary = null;
+        if (backupConfig != null)
+        {
+            var uploadJobs = list.Where(j => j.IsUpload).ToList();
+            if (uploadJobs.Count > 0)
+            {
+                backupSummary = await BackupExistingRemoteFilesBeforeUploadAsync(
+                    uploadJobs, maxConcurrency, backupConfig, log, onBackupProgress, ct);
+                if (backupSummary.WasCanceled)
+                {
+                    return new TransferResult(0, 0, 0, WasCanceled: true, AuthFailed: false, new List<FailedTransferItem>(), backupSummary);
+                }
+                if (backupSummary.AbortedUpload)
+                {
+                    return new TransferResult(0, 0, 0, WasCanceled: false, AuthFailed: backupSummary.AuthFailed, new List<FailedTransferItem>(), backupSummary);
+                }
+            }
+        }
+
         log($"プレビュー済みジョブの転送を開始: {list.Count:N0} ファイル");
-        return await ExecuteJobsAsync(list, maxConcurrency, skipSameSize, overwritePolicy, log, onProgress, ct);
+        var res = await ExecuteJobsAsync(list, maxConcurrency, skipSameSize, overwritePolicy, log, onProgress, ct);
+        return res with { BackupSummary = backupSummary };
     }
 
     public async Task<TransferResult> RetryJobsAsync(
@@ -1026,11 +1085,353 @@ public class FtpTransferEngine : IAsyncDisposable
         UploadOverwritePolicy? overwritePolicy,
         Action<string> log,
         Action<int, int, int, int, long> onProgress,
-        CancellationToken ct)
+        CancellationToken ct,
+        UploadBackupConfig? backupConfig = null,
+        Action<int, int, int, string>? onBackupProgress = null)
     {
         var list = jobsToRetry.ToList();
+        UploadBackupSummary? backupSummary = null;
+        if (backupConfig != null)
+        {
+            var uploadJobs = list.Where(j => j.IsUpload).ToList();
+            if (uploadJobs.Count > 0)
+            {
+                backupSummary = await BackupExistingRemoteFilesBeforeUploadAsync(
+                    uploadJobs, maxConcurrency, backupConfig, log, onBackupProgress, ct);
+                if (backupSummary.WasCanceled)
+                {
+                    return new TransferResult(0, 0, 0, WasCanceled: true, AuthFailed: false, new List<FailedTransferItem>(), backupSummary);
+                }
+                if (backupSummary.AbortedUpload)
+                {
+                    return new TransferResult(0, 0, 0, WasCanceled: false, AuthFailed: backupSummary.AuthFailed, new List<FailedTransferItem>(), backupSummary);
+                }
+            }
+        }
+
         log($"失敗ファイルの再試行を開始: {list.Count:N0} ファイル");
-        return await ExecuteJobsAsync(list, maxConcurrency, skipSameSize, overwritePolicy, log, onProgress, ct);
+        var res = await ExecuteJobsAsync(list, maxConcurrency, skipSameSize, overwritePolicy, log, onProgress, ct);
+        return res with { BackupSummary = backupSummary };
+    }
+
+    /// <summary>
+    /// アップロード直前にサーバー上の既存ファイルだけを並列ダウンロードで安全退避する。
+    /// ・新規ファイル（サーバー未存在）は退避スキップ（高速＆空フォルダ抑止）
+    /// ・保存先: {RootDirectory}\{SiteLabel}\{yyyyMMdd_HHmmss}\{RemoteRelativePath}
+    /// ・退避失敗や容量不足時は上書きアップロードへ進まず安全中断する
+    /// </summary>
+    private async Task<UploadBackupSummary> BackupExistingRemoteFilesBeforeUploadAsync(
+        List<TransferJob> uploadJobs,
+        int maxConcurrency,
+        UploadBackupConfig config,
+        Action<string> log,
+        Action<int, int, int, string>? onBackupProgress,
+        CancellationToken ct)
+    {
+        var connInfoSnapshot = _connInfo ?? throw new InvalidOperationException("サーバーに接続してください。");
+        var profileSnapshot = _negotiatedProfile;
+        int total = uploadJobs.Count;
+
+        if (string.IsNullOrWhiteSpace(config.RootDirectory))
+        {
+            const string reason = "バックアップ先フォルダが指定されていません。";
+            log($"[バックアップ失敗・安全中断] {reason}");
+            return new UploadBackupSummary(true, "", 0, 0, 0, 0, 0, false, false, true, reason);
+        }
+
+        string trimmedRoot = config.RootDirectory.Trim();
+        if (trimmedRoot.Contains('"') || trimmedRoot.Any(char.IsControl))
+        {
+            const string reason = "バックアップ先パスに使用できない文字（引用符や制御文字）が含まれています。";
+            log($"[バックアップ失敗・安全中断] {reason}");
+            return new UploadBackupSummary(true, "", 0, 0, 0, 0, 0, false, false, true, reason);
+        }
+
+        string fullRoot;
+        try
+        {
+            fullRoot = Path.GetFullPath(trimmedRoot);
+            if (File.Exists(fullRoot))
+            {
+                throw new IOException($"バックアップ先に同名のファイルが存在します: {fullRoot}");
+            }
+            Directory.CreateDirectory(fullRoot);
+
+            // ローカル／マップドドライブの空き容量チェック（最低 20MB 確保・UNC共有パス \\server\share はスキップ）
+            string? driveRoot = Path.GetPathRoot(fullRoot);
+            if (!string.IsNullOrWhiteSpace(driveRoot) &&
+                driveRoot.Length >= 2 &&
+                char.IsLetter(driveRoot[0]) &&
+                driveRoot[1] == ':')
+            {
+                var di = new DriveInfo(driveRoot);
+                if (di.IsReady && di.AvailableFreeSpace < 20L * 1024 * 1024)
+                {
+                    throw new IOException($"バックアップ先ドライブの空き容量が不足しています (空き: {di.AvailableFreeSpace / (1024 * 1024)} MB)");
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            log($"[バックアップ失敗・安全中断] {ex.Message}");
+            return new UploadBackupSummary(true, "", 0, 0, 0, 0, 0, false, false, true, ex.Message);
+        }
+
+        string rawSite = string.IsNullOrWhiteSpace(config.SiteLabel) ? connInfoSnapshot.Host : config.SiteLabel.Trim();
+        string safeSite = SanitizeWindowsSegment(rawSite, Path.GetInvalidFileNameChars());
+        string timestamp = DateTime.Now.ToString("yyyyMMdd_HHmmss");
+        string snapshotDir = Path.GetFullPath(Path.Combine(fullRoot, safeSite, timestamp));
+        if (Directory.Exists(snapshotDir))
+        {
+            // 同一秒内の連続アップロードでも既存スナップショットへ混在しないようミリ秒／連番で分離
+            string baseStamp = DateTime.Now.ToString("yyyyMMdd_HHmmss_fff");
+            snapshotDir = Path.GetFullPath(Path.Combine(fullRoot, safeSite, baseStamp));
+            int seq = 2;
+            while (Directory.Exists(snapshotDir))
+            {
+                snapshotDir = Path.GetFullPath(Path.Combine(fullRoot, safeSite, $"{baseStamp}_{seq++}"));
+            }
+        }
+        string rootWithSep = fullRoot.EndsWith(Path.DirectorySeparatorChar) ? fullRoot : fullRoot + Path.DirectorySeparatorChar;
+        if (!snapshotDir.StartsWith(rootWithSep, StringComparison.OrdinalIgnoreCase))
+        {
+            const string reason = "安全でないバックアップ先パスが検出されました。";
+            log($"[バックアップ失敗・安全中断] {reason}");
+            return new UploadBackupSummary(true, "", 0, 0, 0, 0, 0, false, false, true, reason);
+        }
+
+        // 並列ワーカー間の重複・Windows大文字小文字衝突による File.Move 競合を防ぐため、事前に一意な退避先パスを確定
+        var preparedBackupTargets = new List<(string RemotePath, string DestPath)>(uploadJobs.Count);
+        var seenRemote = new HashSet<string>(StringComparer.Ordinal);
+        var usedBackupPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            foreach (var job in uploadJobs)
+            {
+                if (!seenRemote.Add(job.RemotePath)) continue;
+                string safeDest = BuildSafeLocalPath(snapshotDir, job.RemotePath);
+                string uniqueDest = EnsureUniqueLocalPath(safeDest, usedBackupPaths, log, job.RemotePath);
+                preparedBackupTargets.Add((job.RemotePath, uniqueDest));
+            }
+        }
+        catch (Exception ex)
+        {
+            log($"[バックアップ失敗・安全中断] {ex.Message}");
+            return new UploadBackupSummary(true, "", 0, 0, 0, 0, 0, false, false, true, ex.Message);
+        }
+
+        total = preparedBackupTargets.Count;
+        log($"[バックアップ開始] 上書き対象 {total:N0} 件を確認・退避中 -> {snapshotDir}");
+        onBackupProgress?.Invoke(0, 0, total, "");
+
+        var channel = Channel.CreateUnbounded<(string RemotePath, string DestPath)>(new UnboundedChannelOptions { SingleWriter = true });
+        foreach (var target in preparedBackupTargets) channel.Writer.TryWrite(target);
+        channel.Writer.Complete();
+
+        int checkedCount = 0;
+        int backedUpCount = 0;
+        int newFileCount = 0;
+        int failedCount = 0;
+        long totalBytes = 0;
+        int activeWorkers = 0;
+        int authFailedFlag = 0;
+        string? firstFailureReason = null;
+
+        int workerCount = Math.Min(Math.Clamp(maxConcurrency, 1, 16), total);
+        using var backupCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+
+        var workers = Enumerable.Range(0, workerCount).Select(workerIdx => Task.Run(async () =>
+        {
+            AsyncFtpClient? workerClient = null;
+            try
+            {
+                if (workerIdx > 0) await Task.Delay(workerIdx * 80, backupCts.Token);
+
+                workerClient = await ConnectWorkerWithRetryAsync(connInfoSnapshot, profileSnapshot, workerIdx, log, backupCts.Token);
+                if (workerClient == null)
+                {
+                    log($"[警告] バックアップ用ワーカー#{workerIdx + 1} の初期接続に失敗しました");
+                    return;
+                }
+
+                Interlocked.Increment(ref activeWorkers);
+
+                await foreach (var target in channel.Reader.ReadAllAsync(backupCts.Token))
+                {
+                    await WaitIfGloballyThrottledAsync(backupCts.Token);
+
+                    bool didBackup = false;
+                    long backedBytes = 0;
+
+                    var (success, lastErr, isAuthFatal) = await ExecuteWithRetryAsync(
+                        async token =>
+                        {
+                            didBackup = false;
+                            backedBytes = 0;
+                            if (!workerClient.IsConnected)
+                            {
+                                await ConnectClientAsync(workerClient, connInfoSnapshot, profileSnapshot, token);
+                            }
+
+                            bool remoteExists = await workerClient.FileExists(target.RemotePath, token);
+                            if (!remoteExists)
+                            {
+                                return;
+                            }
+
+                            string destPath = target.DestPath;
+                            if (Directory.Exists(destPath))
+                            {
+                                throw new IOException($"バックアップ先に同名のフォルダが存在します: {destPath}");
+                            }
+
+                            string? parentDir = Path.GetDirectoryName(destPath);
+                            if (!string.IsNullOrEmpty(parentDir))
+                            {
+                                if (File.Exists(parentDir))
+                                {
+                                    throw new IOException($"バックアップ先フォルダと同名のファイルが存在します: {parentDir}");
+                                }
+                                Directory.CreateDirectory(parentDir);
+                            }
+
+                            string tmpPath = $"{destPath}.{Guid.NewGuid():N}.ftpdxtmp";
+                            try
+                            {
+                                var status = await workerClient.DownloadFile(
+                                    tmpPath,
+                                    target.RemotePath,
+                                    FtpLocalExists.Overwrite,
+                                    FtpVerify.None,
+                                    null,
+                                    token);
+
+                                if (status != FtpStatus.Success)
+                                {
+                                    throw new IOException($"バックアップ退避ダウンロードに失敗しました ({status}): {target.RemotePath}");
+                                }
+
+                                File.Move(tmpPath, destPath, overwrite: true);
+                                try { backedBytes = new FileInfo(destPath).Length; } catch { }
+                                didBackup = true;
+                            }
+                            catch
+                            {
+                                TryDeleteFile(tmpPath);
+                                throw;
+                            }
+                        },
+                        async token =>
+                        {
+                            try { await workerClient.DisposeAsync(); } catch { }
+                            workerClient = CreateClient(connInfoSnapshot);
+                            await ConnectClientAsync(workerClient, connInfoSnapshot, profileSnapshot, token);
+                        },
+                        $"[Backup] {target.RemotePath}",
+                        log,
+                        backupCts.Token);
+
+                    if (success)
+                    {
+                        Interlocked.Increment(ref checkedCount);
+                        if (didBackup)
+                        {
+                            Interlocked.Increment(ref backedUpCount);
+                            Interlocked.Add(ref totalBytes, backedBytes);
+                        }
+                        else
+                        {
+                            Interlocked.Increment(ref newFileCount);
+                        }
+                        onBackupProgress?.Invoke(
+                            Volatile.Read(ref checkedCount),
+                            Volatile.Read(ref backedUpCount),
+                            total,
+                            target.RemotePath);
+                    }
+                    else
+                    {
+                        Interlocked.Increment(ref failedCount);
+                        Interlocked.CompareExchange(ref firstFailureReason, $"{target.RemotePath}: {lastErr ?? "不明なエラー"}", null);
+                        if (isAuthFatal)
+                        {
+                            Interlocked.Exchange(ref authFailedFlag, 1);
+                        }
+                        if (config.AbortOnBackupFailure || isAuthFatal)
+                        {
+                            backupCts.Cancel();
+                            break;
+                        }
+                    }
+                }
+            }
+            catch (OperationCanceledException) { }
+            finally
+            {
+                if (workerClient != null)
+                {
+                    try { await workerClient.DisposeAsync(); } catch { }
+                }
+            }
+        }, CancellationToken.None)).ToArray();
+
+        await Task.WhenAll(workers);
+
+        bool wasCanceled = ct.IsCancellationRequested;
+        bool authFailed = Volatile.Read(ref authFailedFlag) != 0;
+        int finalChecked = Volatile.Read(ref checkedCount);
+        int finalBacked = Volatile.Read(ref backedUpCount);
+        int finalNew = Volatile.Read(ref newFileCount);
+        int finalFailed = Volatile.Read(ref failedCount);
+        long finalBytes = Interlocked.Read(ref totalBytes);
+
+        if (wasCanceled)
+        {
+            log($"[バックアップ中断] ユーザーによりキャンセルされました (退避済み: {finalBacked:N0} 件)");
+            return new UploadBackupSummary(
+                true, finalBacked > 0 ? snapshotDir : "", finalChecked, finalBacked, finalNew, finalFailed, finalBytes,
+                WasCanceled: true, AuthFailed: false, AbortedUpload: true, AbortReason: "キャンセルされました");
+        }
+
+        if (authFailed)
+        {
+            const string reason = "530: 認証エラーのためバックアップおよびアップロードを中止しました";
+            log($"[バックアップ失敗・安全中断] {reason}");
+            return new UploadBackupSummary(
+                true, finalBacked > 0 ? snapshotDir : "", finalChecked, finalBacked, finalNew, Math.Max(1, finalFailed), finalBytes,
+                WasCanceled: false, AuthFailed: true, AbortedUpload: true, AbortReason: reason);
+        }
+
+        if (Volatile.Read(ref activeWorkers) == 0)
+        {
+            const string reason = "バックアップ用のサーバー接続を確立できなかったためアップロードを中止しました";
+            log($"[バックアップ失敗・安全中断] {reason}");
+            return new UploadBackupSummary(
+                true, "", finalChecked, finalBacked, finalNew, total, finalBytes,
+                WasCanceled: false, AuthFailed: false, AbortedUpload: true, AbortReason: reason);
+        }
+
+        if ((finalFailed > 0 || finalChecked < total) && config.AbortOnBackupFailure)
+        {
+            string reason = firstFailureReason ?? $"全対象ファイルの事前確認が完了しませんでした ({finalChecked:N0}/{total:N0})";
+            log($"[バックアップ失敗・安全中断] 上書き保護のためアップロードを中止しました ({reason})");
+            return new UploadBackupSummary(
+                true, finalBacked > 0 ? snapshotDir : "", finalChecked, finalBacked, finalNew, Math.Max(finalFailed, total - finalChecked), finalBytes,
+                WasCanceled: false, AuthFailed: false, AbortedUpload: true, AbortReason: reason);
+        }
+
+        if (finalBacked == 0)
+        {
+            log($"[バックアップ完了] サーバー上に既存ファイルはありませんでした (新規 {finalNew:N0} 件のため退避フォルダ作成なし)");
+            return new UploadBackupSummary(
+                true, "", finalChecked, 0, finalNew, 0, 0,
+                WasCanceled: false, AuthFailed: false, AbortedUpload: false, AbortReason: null);
+        }
+
+        log($"[バックアップ完了] {finalBacked:N0} ファイル ({finalBytes:N0} bytes) を退避しました -> {snapshotDir}");
+        return new UploadBackupSummary(
+            true, snapshotDir, finalChecked, finalBacked, finalNew, 0, finalBytes,
+            WasCanceled: false, AuthFailed: false, AbortedUpload: false, AbortReason: null);
     }
 
     private async Task<TransferResult> ExecuteJobsAsync(
@@ -1599,6 +2000,15 @@ public class FtpTransferEngine : IAsyncDisposable
             throw new InvalidOperationException($"安全でない保存先パスをブロックしました: {remoteFullPath}");
         }
         return fullCandidate;
+    }
+
+    public static string BuildBackupPreviewFolder(string rootDir, string siteLabel)
+    {
+        if (string.IsNullOrWhiteSpace(rootDir)) return "";
+        string safeSite = SanitizeWindowsSegment(
+            string.IsNullOrWhiteSpace(siteLabel) ? "site" : siteLabel.Trim(),
+            Path.GetInvalidFileNameChars());
+        return Path.Combine(rootDir.Trim(), safeSite, "YYYYMMDD_HHMMSS");
     }
 
     private static string SanitizeWindowsSegment(string segment, char[] invalidChars)

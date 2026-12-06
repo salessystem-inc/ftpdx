@@ -5,7 +5,7 @@
 # FTPDX システム全体仕様書
 
 - **プロダクト名**: FTPDX
-- **バージョン**: v0.6.6
+- **バージョン**: v0.7.2
 - **作成者**: salessystem-inc
 - **リポジトリ**: https://github.com/salessystem-inc/ftpdx
 - **対象OS**: Windows 10 / Windows 11 (x64 / ARM64 / x86)
@@ -37,7 +37,7 @@
 | 多言語アーキテクチャ | 組込 `ja` / `en` + 外部 JSON 言語パック (`lang\*.json` / `%AppData%\FTPDX\lang\*.json`) |
 | ビルド方式 | `.bat` 1回実行による OS自動判別・.NET 8 SDK自動導入・単一 `.exe` 生成 |
 | CI/CD 自動配布 | GitHub Actions (`windows-latest`) による自動ビルド・タグリリース |
-| 配布形態 | ポータブル版（`dist\FTPDX.exe` / `dist-standalone\FTPDX.exe`）および Windows インストーラー版（`dist-installer\FTPDX_Setup_v0.6.6.exe` / `dist-installer-standalone\FTPDX_Setup_v0.6.6_standalone.exe`） |
+| 配布形態 | ポータブル版（`dist\FTPDX.exe` / `dist-standalone\FTPDX.exe`）および Windows インストーラー版（`dist-installer\FTPDX_Setup_v0.7.2.exe` / `dist-installer-standalone\FTPDX_Setup_v0.7.2_standalone.exe`） |
 
 ---
 
@@ -116,6 +116,8 @@ ftpdx/
 | `Workers` | int | 並列ワーカー数（1〜16、既定: 5） |
 | `LocalDir` | string | ローカル初期パス |
 | `InitialRemoteDir` | string | リモート初期パス（既定: `"/"`） |
+| `EnableUploadBackup` | bool? | ブックマーク個別のアップロード前自動バックアップON/OFF（未設定時は `null` で全体設定を継承） |
+| `UploadBackupDir` | string | ブックマーク個別のアップロード前バックアップ保存先ルートフォルダ（既定: `""`） |
 
 ### 4.2 アプリケーション設定ファイル (`%AppData%\FTPDX\settings.json`)
 
@@ -132,6 +134,8 @@ ftpdx/
 | `DefaultWorkers` | int | `5` | 最終設定の並列数 |
 | `SkipSameSize` | bool | `true` | 同サイズスキップ設定 |
 | `AlwaysOverwriteOnUpload` | bool | `false` | アップロード時の上書き確認を省略するか（既定: `false`＝毎回確認） |
+| `EnableUploadBackup` | bool | `false` | アップロード前のサーバー既存ファイル自動バックアップON/OFF |
+| `UploadBackupDir` | string | `""` | アップロード前自動バックアップのローカル保存先ルートフォルダ |
 
 ### 4.3 外部言語パック (`lang\*.json` / `%AppData%\FTPDX\lang\*.json`)
 ```json
@@ -139,7 +143,7 @@ ftpdx/
   "code": "ko",
   "name": "한국어",
   "author": "Contributor Name",
-  "version": "0.6.6",
+  "version": "0.7.2",
   "strings": {
     "menu.conn": "연결(&C)"
   }

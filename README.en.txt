@@ -1,5 +1,5 @@
 ================================================================================
-  FTPDX v0.6.6 - User Manual (English)
+  FTPDX v0.7.2 - User Manual (English)
   Japanese Manual: README.txt
   Lightweight, Resilient Parallel FTP/FTPS Client for Windows
 ================================================================================
@@ -13,6 +13,8 @@ connections.
 Key Highlights:
   - Parallel worker pool (1-16 connections) reusing connections for fast transfers
   - 30-second Keep-Alive (NOOP) + automatic reconnect on dropped/half-open sockets
+  - Automatic Pre-Upload Remote Backup (downloads existing server files in
+    parallel before overwriting; aborts upload safely if backup fails)
   - Exclusive check gating (Local = Upload only / Remote = Download only) +
     top-level Transfer Preview + mandatory Upload confirmation dialog
   - Selective folder extraction download (off/empty by default; separate
@@ -41,12 +43,12 @@ Build Steps (Builds BOTH Portable EXE and Setup Installer EXE):
        and installs the matching SDK before building.
   3. Both editions are generated:
      - Portable Edition (No Install): dist\FTPDX.exe
-     - Installer Edition (Setup)    : dist-installer\FTPDX_Setup_v0.6.6.exe
+     - Installer Edition (Setup)    : dist-installer\FTPDX_Setup_v0.7.2.exe
 
   * For self-contained builds that run on PCs without .NET installed, run
     "build_standalone.bat" to produce:
      - Standalone Portable : dist-standalone\FTPDX.exe
-     - Standalone Installer: dist-installer-standalone\FTPDX_Setup_v0.6.6_standalone.exe
+     - Standalone Installer: dist-installer-standalone\FTPDX_Setup_v0.7.2_standalone.exe
 
 Installer Options & Safe Uninstall:
   - Running the Setup EXE lets you choose install folder (default:
@@ -94,6 +96,15 @@ Installer Options & Safe Uninstall:
       re-enable anytime under Commands -> Confirm Before Overwriting on Upload.
   - Method B: Drag & drop files or folders from Explorer onto the right pane
     and confirm OK on the upload confirmation dialog.
+
+  [Pre-Upload Auto-Backup]
+  - Check "Pre-Upload Backup" in the toolbar (or under Commands) and pick a
+    local backup root folder (persisted globally and optionally per bookmark).
+  - Before every upload, existing files on the server are downloaded in parallel
+    to <BackupRoot>\<SiteOrHost>\<yyyyMMdd_HHmmss>\<remote-path>. Brand-new
+    files are skipped without creating empty snapshot folders.
+  - If backup fails or disk free space is below 20 MB, the upload is aborted
+    safely before any remote file is overwritten.
 
 4. Theme & Multi-Language Switching
 --------------------------------------------------------------------------------

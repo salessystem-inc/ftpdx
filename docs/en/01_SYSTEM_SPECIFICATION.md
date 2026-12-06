@@ -5,7 +5,7 @@
 # FTPDX System Specification
 
 - **Product**: FTPDX
-- **Version**: v0.6.6
+- **Version**: v0.7.2
 - **Author**: salessystem-inc
 - **Repository**: https://github.com/salessystem-inc/ftpdx
 - **Target OS**: Windows 10 / Windows 11 (x64 / ARM64 / x86)
@@ -37,7 +37,7 @@ Traditional Windows FTP clients (such as FFFTP) frequently encounter operational
 | Localization | Built-in `ja` / `en` + external JSON language packs (`lang\*.json`, `%AppData%\FTPDX\lang\*.json`) |
 | Build Pipeline | Single-click `.bat` with auto OS arch detection, auto `.NET 8 SDK` installation, and single-file `.exe` publish |
 | CI/CD | GitHub Actions (`windows-latest`) automated build & tagged release packaging |
-| Distribution | Portable EXE (`dist\FTPDX.exe`, `dist-standalone\FTPDX.exe`) and native Windows Setup Installer EXE (`dist-installer\FTPDX_Setup_v0.6.6.exe`, `dist-installer-standalone\FTPDX_Setup_v0.6.6_standalone.exe`) |
+| Distribution | Portable EXE (`dist\FTPDX.exe`, `dist-standalone\FTPDX.exe`) and native Windows Setup Installer EXE (`dist-installer\FTPDX_Setup_v0.7.2.exe`, `dist-installer-standalone\FTPDX_Setup_v0.7.2_standalone.exe`) |
 
 ---
 
@@ -115,6 +115,8 @@ All user settings, encrypted bookmarks, and imported language packs are stored a
 | `Workers` | int | Concurrent transfer workers (1–16, default: 5) |
 | `LocalDir` | string | Initial local directory |
 | `InitialRemoteDir` | string | Initial remote directory (default: `"/"`) |
+| `EnableUploadBackup` | bool? | Optional per-bookmark pre-upload backup override (`null` inherits global setting) |
+| `UploadBackupDir` | string | Optional per-bookmark local backup root folder (default: `""`) |
 
 ### 4.2 Application Settings (`%AppData%\FTPDX\settings.json`)
 
@@ -130,6 +132,8 @@ All user settings, encrypted bookmarks, and imported language packs are stored a
 | `DefaultWorkers` | int | `5` | Default parallel worker count |
 | `SkipSameSize` | bool | `true` | Skip same-size files on download |
 | `AlwaysOverwriteOnUpload` | bool | `false` | Skip per-file overwrite prompts during upload (default: `false` = ask) |
+| `EnableUploadBackup` | bool | `false` | Enable automatic pre-upload backup of existing remote files |
+| `UploadBackupDir` | string | `""` | Local root directory for pre-upload remote backups |
 
 ### 4.3 Custom Language Packs (`lang\*.json` / `%AppData%\FTPDX\lang\*.json`)
 ```json
@@ -137,7 +141,7 @@ All user settings, encrypted bookmarks, and imported language packs are stored a
   "code": "fr",
   "name": "Français",
   "author": "Contributor Name",
-  "version": "0.6.6",
+  "version": "0.7.2",
   "strings": {
     "menu.conn": "&Connexion"
   }

@@ -1883,7 +1883,7 @@ public class SetupForm : Form
 
     private void RefreshDirectoryStatus()
     {
-        if (_uninstallMode) return;
+        if (_uninstallMode || _stage != SetupStage.Configure) return;
 
         string raw = _txtInstallDir.Text.Trim();
         bool isUpgrade = InstallerEngine.IsExistingInstallPresent(raw);

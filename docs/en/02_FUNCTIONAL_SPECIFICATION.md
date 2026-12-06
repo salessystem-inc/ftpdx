@@ -98,7 +98,7 @@
   - Create Start Menu shortcuts (FTPDX + Uninstaller).
   - Launch FTPDX automatically when Windows starts (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run\FTPDX`).
   - Launch FTPDX after installation completes.
-- **Unified Rich Setup UI (v0.6.4)**: Matches the main app `ThemeManager` Light/Dark palette with Sun/Moon theme toggle (including Windows 10/11 dark title bar) and Globe JA/EN switcher, 3-step indicator (`Configure` → `Install` → `Complete`), live path & free-space validation, upgrade detection, custom smooth progress bar with live log, and a dedicated completion screen with **Open Installation Folder**.
+- **Unified Rich High-DPI Setup UI (v0.6.4–v0.6.6)**: Matches the main app `ThemeManager` Light/Dark palette with Sun/Moon theme toggle (including Windows 10/11 dark title bar) and Globe JA/EN switcher, 3-step indicator (`Configure` → `Install` → `Complete`), live path & free-space validation, upgrade detection, custom smooth progress bar with live log, and a dedicated completion screen with **Open Installation Folder**. Explicit `DeviceDpi` scaling and dynamic content fitting prevent clipping at 100%–250%+ display scales.
 - **Windows Apps & Features Integration & Safe Uninstaller**:
   - Registers under `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\FTPDX` supporting both GUI (`--uninstall`) and silent (`--uninstall --quiet`) removal.
   - Removes only tracked installed files via `install_manifest.txt` and invokes a fixed PowerShell cleanup script via environment variables (`FTPDX_CLEANUP_EXE`, `FTPDX_CLEANUP_DIR`) right before exit to remove the uninstaller and empty install directory (zero temp `.cmd` files, immune to shell injection). User bookmarks/settings (`%AppData%\FTPDX`) are preserved by default and checked for reparse points before deletion.
@@ -106,3 +106,10 @@
 ### 6.2 Portable Edition Retained & In-App Startup Toggle
 - `build.bat` and `build_standalone.bat` continue to produce standalone/portable EXEs (`dist\FTPDX.exe` / `dist-standalone\FTPDX.exe`) alongside the Setup EXEs.
 - Users can toggle Windows startup anytime directly inside FTPDX via `View → Launch automatically when Windows starts` (`StartupManager.cs`).
+
+## 7. Automatic Pre-Upload Remote Backup (v0.7.0)
+
+- **Scope**: Before any upload (direct, preview-confirmed, or retry), FTPDX checks the server in parallel (up to 16 workers) and downloads only existing remote files that would be overwritten. Brand-new files are skipped without creating empty snapshot folders.
+- **Snapshot Layout**: `{BackupRoot}\{BookmarkOrHost}\{yyyyMMdd_HHmmss}\{RemoteRelativePath}` (automatically disambiguated with milliseconds/sequence on same-second consecutive uploads), protected by `BuildSafeLocalPath` traversal guards and atomic `.ftpdxtmp` writes for safe rollback.
+- **Fail-Safe Guard**: Validates destination path and drive free space (>= 20 MB) beforehand. If any backup download fails or is canceled, the upload is safely aborted before any file on the server is overwritten.
+- **Persistence, Bookmarks & INI Migration**: Saved globally in `settings.json` (`EnableUploadBackup`, `UploadBackupDir`) with optional per-bookmark overrides and `FTPDX_EnableUploadBackup` / `FTPDX_UploadBackupDir` INI export/import support, and displayed clearly in both the upload confirmation dialog and transfer preview.
