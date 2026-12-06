@@ -322,9 +322,6 @@ internal sealed class PillLabel : Control
 
     public PillLabel()
     {
-        AutoSize = true;
-        BackColor = Color.Transparent;
-        Padding = new Padding(10, 3, 10, 3);
         SetStyle(
             ControlStyles.AllPaintingInWmPaint |
             ControlStyles.OptimizedDoubleBuffer |
@@ -332,6 +329,9 @@ internal sealed class PillLabel : Control
             ControlStyles.SupportsTransparentBackColor |
             ControlStyles.UserPaint,
             true);
+        AutoSize = true;
+        BackColor = Color.Transparent;
+        Padding = new Padding(10, 3, 10, 3);
     }
 
     public override Size GetPreferredSize(Size proposedSize)
@@ -1373,7 +1373,7 @@ public class SetupForm : Form
         _chkFinishLaunch.Margin = SPad(2, 0, 0, 0);
 
         // Update minimum window size based on DPI (clamped safely to screen)
-        var wa = Screen.FromControl(this).WorkingArea;
+        var wa = (Screen.FromControl(this) ?? Screen.PrimaryScreen)?.WorkingArea ?? new Rectangle(0, 0, 1280, 720);
         int targetW = Math.Min(S(740), wa.Width - 40);
         int minW = Math.Min(S(640), wa.Width - 40);
         int minH = Math.Min(S(520), wa.Height - 40);
@@ -1423,7 +1423,7 @@ public class SetupForm : Form
     /// </summary>
     private void FitWindowToContent(bool centerOnScreen = false)
     {
-        var wa = Screen.FromControl(this).WorkingArea;
+        var wa = (Screen.FromControl(this) ?? Screen.PrimaryScreen)?.WorkingArea ?? new Rectangle(0, 0, 1280, 720);
         int desiredClientW = Math.Min(S(740), wa.Width - 48);
 
         if (ClientSize.Width < desiredClientW)

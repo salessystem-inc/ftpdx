@@ -6,6 +6,13 @@
 
 **FTPDX** のバージョン別変更履歴です。
 
+## [v0.6.6] - 2026-12-07
+
+### Fixed
+- **`FTPDX_Setup_v0.6.5.exe` が起動直後に無言終了する致命的不具合を修正 (`installer/SetupForm.cs` / `installer/Program.cs`)**:
+  - `PillLabel`（`Control` 継承）のコンストラクタ内で `SetStyle(ControlStyles.SupportsTransparentBackColor, true)` より先に `BackColor = Color.Transparent` を設定していたため、`ArgumentException` が発生しフォーム生成前にクラッシュしていた問題を修正。
+  - `installer/Program.cs` の `Application.Run(new SetupForm(...))` を `try/catch` で保護し、万一初期化例外が発生した場合も無言終了せずエラーダイアログを表示するよう改善。
+
 ## [v0.6.5] - 2026-12-07
 
 ### Fixed

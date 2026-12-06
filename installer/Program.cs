@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Globalization;
 using System.Linq;
 using System.Windows.Forms;
@@ -54,6 +54,20 @@ internal static class Program
         };
 
         ApplicationConfiguration.Initialize();
-        Application.Run(new SetupForm(uninstallMode, isJapanese));
+        try
+        {
+            Application.Run(new SetupForm(uninstallMode, isJapanese));
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(
+                isJapanese
+                    ? $"セットアップの起動中にエラーが発生しました:\n{ex.Message}"
+                    : $"Failed to start setup:\n{ex.Message}",
+                "FTPDX Setup",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Error);
+            Environment.ExitCode = 1;
+        }
     }
 }

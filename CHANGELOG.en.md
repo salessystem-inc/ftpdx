@@ -6,6 +6,13 @@
 
 All notable changes to **FTPDX** are documented in this file.
 
+## [v0.6.6] - 2026-12-07
+
+### Fixed
+- **Fixed silent startup crash in `FTPDX_Setup_v0.6.5.exe` (`installer/SetupForm.cs`, `installer/Program.cs`)**:
+  - Fixed `PillLabel` constructor calling `BackColor = Color.Transparent` before `SetStyle(ControlStyles.SupportsTransparentBackColor, true)`, which threw `ArgumentException` during field initialization before the message loop started.
+  - Wrapped `Application.Run(new SetupForm(...))` in `installer/Program.cs` with `try/catch` so startup exceptions always surface a clear error dialog instead of exiting silently.
+
 ## [v0.6.5] - 2026-12-07
 
 ### Fixed
