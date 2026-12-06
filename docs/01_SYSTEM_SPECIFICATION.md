@@ -1,7 +1,7 @@
 # FTPDX システム全体仕様書
 
 - **プロダクト名**: FTPDX
-- **バージョン**: v0.1.4
+- **バージョン**: v0.2.0
 - **作成者**: salessystem-inc
 - **リポジトリ**: https://github.com/salessystem-inc/ftpdx
 - **対象OS**: Windows 10 / Windows 11 (x64)

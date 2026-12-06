@@ -15,7 +15,7 @@ namespace FTPDX;
 
 public class MainForm : Form
 {
-    private const string AppVersion = "v0.1.4";
+    private const string AppVersion = "v0.2.0";
 
     private readonly FtpTransferEngine _engine = new();
     private CancellationTokenSource? _transferCts;
@@ -77,7 +77,7 @@ public class MainForm : Form
 
     // 左ペイン（ローカル）
     private readonly Label _lblLocalTitle = new() { Text = "ローカル (PC)", AutoSize = true, Anchor = AnchorStyles.Left };
-    private readonly TextBox _txtLocalPath = new() { Anchor = AnchorStyles.Left | AnchorStyles.Right };
+    private readonly TextBox _txtLocalPath = new() { Anchor = AnchorStyles.Left | AnchorStyles.Right, AllowDrop = true };
     private readonly Button _btnLocalUp;
     private readonly Button _btnLocalBrowse;
     private readonly Button _btnLocalRefresh;
@@ -90,6 +90,7 @@ public class MainForm : Form
         FullRowSelect = true,
         HideSelection = false,
         Dock = DockStyle.Fill,
+        AllowDrop = true,
         BorderStyle = BorderStyle.FixedSingle
     };
 
@@ -127,8 +128,9 @@ public class MainForm : Form
     private readonly StatusStrip _statusStrip = new() { SizingGrip = true };
     private readonly ToolStripStatusLabel _sslConn = new("未接続") { Spring = false };
     private readonly ToolStripStatusLabel _sslHost = new("") { Spring = true, TextAlign = ContentAlignment.MiddleLeft };
-    private readonly ToolStripStatusLabel _sslHint = new("F5: 更新 | BackSpace: 親フォルダ | Delete: 削除 | D&D: 即アップロード") { Spring = false };
+    private readonly ToolStripStatusLabel _sslHint = new("F5: 更新 | BackSpace: 親フォルダ | Delete: 削除 | 左D&D: フォルダ指定 | 右D&D: 即UP") { Spring = false };
 
+    private Panel _localPane = null!;
     private SplitContainer _paneSplit = null!;
     private SplitContainer _mainSplit = null!;
     private readonly ToolTip _toolTip = new();
@@ -362,7 +364,8 @@ public class MainForm : Form
         });
 
         // 左ペイン: ローカル (PC)
-        var localPane = new Panel { Dock = DockStyle.Fill, Padding = new Padding(6, 4, 3, 4) };
+        var localPane = new Panel { Dock = DockStyle.Fill, Padding = new Padding(6, 4, 3, 4), AllowDrop = true };
+        _localPane = localPane;
         _themedPanels.Add(localPane);
 
         var localBanner = new FlowLayoutPanel
@@ -378,7 +381,7 @@ public class MainForm : Form
         localBanner.Controls.AddRange(new Control[]
         {
             _lblLocalTitle,
-            CreateLabel("— 送信元 / 保存先", new Padding(4, 2, 0, 2))
+            CreateLabel("— 送信元 / 保存先 (フォルダD&Dで指定可)", new Padding(4, 2, 0, 2))
         });
 
         var localToolbar = new TableLayoutPanel
@@ -639,6 +642,8 @@ public class MainForm : Form
         _toolTip.SetToolTip(_btnTogglePass, "パスワードの表示／非表示を切替");
         _toolTip.SetToolTip(_btnSaveBookmark, "現在の接続・抽出設定をブックマークへ保存（パスワードはWindows DPAPIで暗号化）");
         _toolTip.SetToolTip(_cmbEncryption, "通常は「自動 (推奨)」で問題ありません。Implicit FTPS 選択時は標準ポート 990 を自動提案します。");
+        _toolTip.SetToolTip(_txtLocalPath, "ローカルフォルダのパスです。エクスプローラーからフォルダをドラッグ＆ドロップして指定することもできます。");
+        _toolTip.SetToolTip(_lvLocal, "ローカルファイル一覧です。エクスプローラーからフォルダをドラッグ＆ドロップすると、そのフォルダがダウンロード先・アップロード元になります。");
     }
 
     private void ToggleTheme()
@@ -965,6 +970,9 @@ public class MainForm : Form
         _btnRetryFailed.Click += async (_, _) => await RetryFailedAsync();
         _btnClearLog.Click += (_, _) => _txtLog.Clear();
 
+        // 左ペイン全体へのD&D（エクスプローラーからフォルダ指定・ファイル親フォルダ指定）
+        AttachLocalFolderDropTargetRecursive(_localPane);
+
         // リモート一覧へのD&Dアップロード
         _lvRemote.DragEnter += (_, e) =>
         {
@@ -1037,7 +1045,8 @@ public class MainForm : Form
             "・左ペインが「ローカル(PC)」、右ペインが「ホスト(リモート)」です。\n" +
             "・フォルダのダブルクリックで中へ移動、一番上の「..」ダブルクリックで親フォルダへ戻ります。\n" +
             "・項目にチェック（または行選択）をして「アップロード(左→右)」「ダウンロード(右→左)」を押します。\n" +
-            "・エクスプローラーから右ペインへのドラッグ＆ドロップでも即座に並列アップロードできます。\n\n" +
+            "・エクスプローラーから左ペインへフォルダをドラッグ＆ドロップすると、そのフォルダがダウンロード先／アップロード元になります。\n" +
+            "・エクスプローラーから右ペインへのドラッグ＆ドロップで、即座に並列アップロードできます。\n\n" +
             "【特定フォルダ一括抽出（FTPDXの強み）】\n" +
             "・「特定フォルダのみ抽出」をONにしてフォルダ名（例: data / カンマ区切り複数可）を指定すると、\n" +
             "  複数選択したリモートフォルダ配下から該当フォルダだけを一括ダウンロードします。\n" +
@@ -1047,6 +1056,104 @@ public class MainForm : Form
             "FTPDX 操作ガイド",
             MessageBoxButtons.OK,
             MessageBoxIcon.Information);
+    }
+
+    private void AttachLocalFolderDropTargetRecursive(Control root)
+    {
+        root.AllowDrop = true;
+        root.DragEnter += HandleLocalFolderDragEnter;
+        root.DragDrop += HandleLocalFolderDragDrop;
+        foreach (Control child in root.Controls)
+        {
+            AttachLocalFolderDropTargetRecursive(child);
+        }
+    }
+
+    private static void HandleLocalFolderDragEnter(object? sender, DragEventArgs e)
+    {
+        if (e.Data?.GetDataPresent(DataFormats.FileDrop) == true)
+        {
+            e.Effect = (e.AllowedEffect & DragDropEffects.Link) != 0
+                ? DragDropEffects.Link
+                : DragDropEffects.Copy;
+        }
+        else
+        {
+            e.Effect = DragDropEffects.None;
+        }
+    }
+
+    private void HandleLocalFolderDragDrop(object? sender, DragEventArgs e)
+    {
+        try
+        {
+            if (e.Data?.GetData(DataFormats.FileDrop) is not string[] paths || paths.Length == 0)
+                return;
+
+            // フォルダが含まれていれば最初のフォルダを直接指定
+            string? targetDir = paths.FirstOrDefault(Directory.Exists);
+            HashSet<string>? filesToHighlight = null;
+
+            // ファイルのみがドロップされた場合は、その親フォルダを開いて該当ファイルを選択状態にする
+            if (targetDir == null)
+            {
+                string? firstFile = paths.FirstOrDefault(File.Exists);
+                if (firstFile == null) return;
+
+                targetDir = Path.GetDirectoryName(firstFile);
+                if (string.IsNullOrWhiteSpace(targetDir) || !Directory.Exists(targetDir)) return;
+
+                filesToHighlight = paths
+                    .Where(File.Exists)
+                    .Where(p => string.Equals(Path.GetDirectoryName(p), targetDir, StringComparison.OrdinalIgnoreCase))
+                    .Select(Path.GetFullPath)
+                    .ToHashSet(StringComparer.OrdinalIgnoreCase);
+            }
+
+            string normalizedDir = Path.GetFullPath(targetDir);
+            LoadLocalDirectory(normalizedDir);
+
+            if (filesToHighlight != null && filesToHighlight.Count > 0)
+            {
+                ListViewItem? firstMatched = null;
+                _suppressCheckSummary = true;
+                _lvLocal.BeginUpdate();
+                try
+                {
+                    foreach (ListViewItem item in _lvLocal.Items)
+                    {
+                        if (item.Tag is string itemPath && filesToHighlight.Contains(Path.GetFullPath(itemPath)))
+                        {
+                            item.Selected = true;
+                            item.Checked = true;
+                            firstMatched ??= item;
+                        }
+                    }
+                }
+                finally
+                {
+                    _lvLocal.EndUpdate();
+                    _suppressCheckSummary = false;
+                }
+                firstMatched?.EnsureVisible();
+                UpdateLocalSummary();
+                EnqueueLog($"ローカルフォルダを指定しました (D&D・{filesToHighlight.Count}件選択): {normalizedDir}");
+            }
+            else
+            {
+                EnqueueLog($"ローカルフォルダを指定しました (D&D): {normalizedDir}");
+            }
+
+            if (!_isTransferring)
+            {
+                _lblStatus.Text = $"ローカルフォルダを指定しました (DL先 / UP元): {normalizedDir}";
+            }
+            _lvLocal.Focus();
+        }
+        catch (Exception ex)
+        {
+            EnqueueLog($"[ローカルD&Dエラー] {ex.Message}");
+        }
     }
 
     private void NavigateLocalUp()
