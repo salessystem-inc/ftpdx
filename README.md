@@ -12,7 +12,7 @@
 
 **軽量・落ちない・切れない** を追求した Windows 向け並列 FTP / FTPS クライアント（C# / .NET 8 WinForms）。
 
-- **Version**: `v0.6.1`
+- **Version**: `v0.6.2`
 - **Author**: [`salessystem-inc`](https://github.com/salessystem-inc)
 - **Repository**: https://github.com/salessystem-inc/ftpdx
 - **License**: MIT License
@@ -31,7 +31,7 @@
 | **多言語対応＆外部JSON追加** | 上部メニューの **地球アイコン** から日本語／English を即時切替。JSON言語ファイルのアップロードまたは `lang/` 配置で他言語を簡単に追加可能。 |
 | **暗号化ブックマーク＆前方一致検索** | Windows DPAPI (`ProtectedData`) でパスワードを暗号化保存。大量のブックマークも前方一致検索（`Ctrl+B`）＆自動サジェストで即座に呼び出し可能。 |
 | **FFFTP互換 INI 移行** | FFFTP の INI 設定ファイル（`ffftp.ini`）からのインポートおよび FFFTP 互換 INI へのエクスポートに対応。 |
-| **FTPS 対応** | 自動判別 (`Auto`)・平文 FTP・Explicit FTPS・Implicit FTPS（ポート990補助付き）に対応。 |
+| **FTPS 対応＆高セキュリティ** | TLS 1.2 / 1.3 強制、自動判別 (`Auto`)・平文 FTP・Explicit / Implicit FTPS（ポート990補助付き）対応。パストラバーサル・CRLFインジェクション・リパースポイント防御搭載。 |
 | **インストーラー版＆ポータブル版の両対応** | Windows セットアップ EXE（デスクトップ／スタートメニューショートカット、Windows 起動時自動起動、アプリ一覧からのアンインストール対応）と、インストール不要のポータブル版 EXE を同時に生成。 |
 
 ---
@@ -47,11 +47,11 @@
 2. `build.bat`（または `build_installer.bat`）をダブルクリックします（`.NET` 未導入の別PC向け完全単体版は `build_standalone.bat`）。
    - 実行OSのアーキテクチャ（`x64` / `arm64` / `x86`）を自動判別し、.NET 8 SDK が未導入なら自動でインストールしたうえで、**ポータブル版 EXE とインストールセットアップ EXE の両方**を自動生成します。
 3. 用途に合わせてどちらかを起動します:
-   - **インストールして使う場合**: `dist-installer\FTPDX_Setup_v0.6.1.exe`（`build_standalone.bat` 時は `dist-installer-standalone\FTPDX_Setup_v0.6.1_standalone.exe`）を実行し、デスクトップショートカットや Windows 起動時自動起動のチェックを選んでインストールします。
+   - **インストールして使う場合**: `dist-installer\FTPDX_Setup_v0.6.2.exe`（`build_standalone.bat` 時は `dist-installer-standalone\FTPDX_Setup_v0.6.2_standalone.exe`）を実行し、デスクトップショートカットや Windows 起動時自動起動のチェックを選んでインストールします。
    - **インストールせずに使う場合（ポータブル）**: `dist\FTPDX.exe`（または `dist-standalone\FTPDX.exe`）をそのまま起動します。
 
 ### GitHub Actions 自動リリース
-`v*` 形式のタグ（例: `v0.6.1`）をプッシュすると、`.github/workflows/build-and-release.yml` が自動実行され、Windows 64bit 用の**ポータブル版 ZIP（軽量／完全単体）**と**インストーラー版セットアップ EXE（軽量／完全単体）**の全4種が [Releases](https://github.com/salessystem-inc/ftpdx/releases) ページに自動公開されます。
+`v*` 形式のタグ（例: `v0.6.2`）をプッシュすると、`.github/workflows/build-and-release.yml` が自動実行され、Windows 64bit 用の**ポータブル版 ZIP（軽量／完全単体）**と**インストーラー版セットアップ EXE（軽量／完全単体）**の全4種が [Releases](https://github.com/salessystem-inc/ftpdx/releases) ページに自動公開されます。
 
 ---
 

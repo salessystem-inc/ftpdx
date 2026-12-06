@@ -48,6 +48,8 @@ public record LanguageImportResult(
 /// </summary>
 public static class LocalizationManager
 {
+    private const long MaxLanguageFileBytes = 2 * 1024 * 1024; // 2MB
+    private const int MaxLanguageKeys = 2000;
     private static readonly Regex ValidCodeRegex = new(@"^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$", RegexOptions.Compiled);
     private static readonly HashSet<string> ReservedDeviceNames = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -299,7 +301,7 @@ public static class LocalizationManager
         ["lang.export_failed"] = "言語テンプレートの出力に失敗しました:\n{0}",
         ["lang.reloaded_log"] = "言語リストを再読込しました（利用可能: {0} 言語）",
         ["help.title"] = "FTPDX 操作ガイド",
-        ["help.body"] = "【基本操作（FFFTPライク＆誤操作・消失防止）】\n・左ペインが「ローカル(PC)」、右ペインが「ホスト(リモート)」です。\n・フォルダのダブルクリックで中へ移動、一番上の「..」ダブルクリックで親フォルダへ戻ります。\n・左（ローカル）にチェックを入れると「アップロード」ボタンのみ有効、右（リモート）にチェックを入れると「ダウンロード」ボタンのみ有効になります。\n・「プレビュー」ボタンで、最上位階層ベースでどのフォルダ・ファイルが転送されるか事前確認できます。\n・アップロード実行時は開始確認に加えて、リモートに同名ファイルが存在すると上書き確認ダイアログが表示されます（FFFTP互換）。\n・「今後確認なしで上書きする」にチェックすると以降の確認を省略でき、メニュー「コマンド → アップロード時に上書き確認する」からいつでも再有効化できます。\n・ダウンロードは確認なしで即時開始し、Windows大文字小文字重複時は自動連番で消失を防止します。\n・エクスプローラーから左ペインへフォルダをドラッグ＆ドロップすると保存先／送信元を指定でき、右ペインへドロップすると確認後に並列アップロードできます。\n\n【特定フォルダ一括抽出（FTPDXの強み）】\n・「特定フォルダのみ抽出」をONにしてフォルダ名を入力すると、チェックしたリモートフォルダ配下から該当フォルダだけを一括ダウンロードします。\n・/（半角スラッシュ）などファイル名に使えない文字で区切って複数指定できます（例: data/images/logs）。\n\n【テーマ・多言語切替】\n・上部メニュー右側の 太陽／月 アイコンでライトモード・ダークモードをワンクリック切替できます。\n・地球アイコンの言語メニューから日本語・英語の切替や、新しい言語ファイル(JSON)の追加が可能です。\n\n【FFFTP からの設定移行 (INI インポート / エクスポート)】\n・FFFTP の「接続 → 設定 → 設定をファイルに保存(INI)」で出力したファイルを「INI読込」で取り込めます。\n・「INI出力」で現在のブックマークを FFFTP 互換の INI ファイルとして別PCへ移行できます。\n\n【ブックマーク前方一致検索】\n・ブックマーク左の検索欄に先頭文字を入力するとプルダウン候補を前方一致で即座に絞り込めます。\n\n【ショートカット】\n・Ctrl+B : ブックマーク検索 / F5 : 一覧更新 / BackSpace : 親フォルダ / Delete : リモート削除 / Esc : 絞り込みクリア",
+        ["help.body"] = "【基本操作（FFFTPライク＆誤操作・消失防止）】\n・左ペインが「ローカル(PC)」、右ペインが「ホスト(リモート)」です。\n・フォルダのダブルクリックで中へ移動、一番上の「..」ダブルクリックで親フォルダへ戻ります。\n・左（ローカル）にチェックを入れると「アップロード」ボタンのみ有効、右（リモート）にチェックを入れると「ダウンロード」ボタンのみ有効になります。\n・「プレビュー」ボタンで、最上位階層ベースでどのフォルダ・ファイルが転送されるか事前確認できます。\n・アップロード実行時は開始確認に加えて、リモートに同名ファイルが存在すると上書き確認ダイアログが表示されます（FFFTP互換）。\n・「今後確認なしで上書きする」にチェックすると以降の確認を省略でき、メニュー「コマンド → アップロード時に上書き確認する」からいつでも再有効化できます。\n・ダウンロードは確認なしで即時開始し、Windows大文字小文字重複時は自動連番で消失を防止します。\n・エクスプローラーから左ペインへフォルダをドラッグ＆ドロップすると保存先／送信元を指定でき、右ペインへドロップすると確認後に並列アップロードできます。\n\n【特定フォルダ一括抽出（FTPDXの強み）】\n・「特定フォルダのみ抽出」をONにしてフォルダ名を入力すると、チェックしたリモートフォルダ配下から該当フォルダだけを一括ダウンロードします。\n・/（半角スラッシュ）などファイル名に使えない文字で区切って複数指定できます（例: data/images/logs）。\n\n【テーマ・多言語切替】\n・上部メニュー右側の 太陽／月 アイコンでライトモード・ダークモードをワンクリック切替できます。\n・地球アイコンの言語メニューから日本語・英語の切替や、新しい言語ファイル(JSON)の追加が可能です。\n・メニュー「表示 → Windows 起動時に自動起動する」から自動起動の ON/OFF もいつでも切り替えられます。\n\n【FFFTP からの設定移行 (INI インポート / エクスポート)】\n・FFFTP の「接続 → 設定 → 設定をファイルに保存(INI)」で出力したファイルを「INI読込」で取り込めます。\n・「INI出力」で現在のブックマークを FFFTP 互換の INI ファイルとして別PCへ移行できます。\n\n【ブックマーク前方一致検索】\n・ブックマーク左の検索欄に先頭文字を入力するとプルダウン候補を前方一致で即座に絞り込めます。\n\n【ショートカット】\n・Ctrl+B : ブックマーク検索 / F5 : 一覧更新 / BackSpace : 親フォルダ / Delete : リモート削除 / Esc : 絞り込みクリア",
         ["menu.cmd.preview"] = "転送プレビュー",
         ["action.preview"] = "プレビュー",
         ["tip.preview"] = "チェックしたフォルダ・ファイルがどのようにアップロード／ダウンロードされるか、最上位階層ベースで事前確認します。",
@@ -584,7 +586,7 @@ public static class LocalizationManager
         ["lang.export_failed"] = "Failed to export language template:\n{0}",
         ["lang.reloaded_log"] = "Reloaded language list ({0} language(s) available)",
         ["help.title"] = "FTPDX Quick Guide",
-        ["help.body"] = "[Basic Usage (FFFTP-like & Data-Loss Prevention)]\n• Left pane = Local (PC), Right pane = Host (Remote).\n• Double-click folders to navigate; double-click '..' at the top to go up.\n• Checking items in Local enables ONLY Upload; checking items in Remote enables ONLY Download.\n• Click 'Preview' to inspect top-level folders and files before transferring.\n• Upload asks for start confirmation AND displays an FFFTP-style overwrite confirmation dialog whenever a remote file already exists.\n• Check 'Overwrite without asking in the future' to skip future overwrite prompts (re-enable anytime under Commands → Confirm Before Overwriting on Upload).\n• Download starts immediately without confirmation and automatically disambiguates Windows case-collision filenames to prevent data loss.\n• Drag & drop a folder from Explorer onto the left pane to set your local folder, or onto the right pane to upload after confirmation.\n\n[Selective Folder Extraction]\n• Enable 'Extract folders only' and enter target folder names separated by '/' or other invalid filename characters (e.g. data/images/logs) to bulk-download only matching subfolders.\n\n[Theme & Multi-Language]\n• Click the Sun / Moon icons in the top-right menu bar to switch between Light and Dark modes.\n• Click the Globe language menu to switch between Japanese, English, or add custom JSON language files.\n\n[FFFTP INI Migration]\n• Use 'Import INI' to migrate hosts from FFFTP (ffftp.ini), or 'Export INI' to move settings to another PC.\n\n[Shortcuts]\n• Ctrl+B: Search Bookmarks | F5: Refresh | BackSpace: Parent Folder | Delete: Delete Remote | Esc: Clear Filter",
+        ["help.body"] = "[Basic Usage (FFFTP-like & Data-Loss Prevention)]\n• Left pane = Local (PC), Right pane = Host (Remote).\n• Double-click folders to navigate; double-click '..' at the top to go up.\n• Checking items in Local enables ONLY Upload; checking items in Remote enables ONLY Download.\n• Click 'Preview' to inspect top-level folders and files before transferring.\n• Upload asks for start confirmation AND displays an FFFTP-style overwrite confirmation dialog whenever a remote file already exists.\n• Check 'Overwrite without asking in the future' to skip future overwrite prompts (re-enable anytime under Commands → Confirm Before Overwriting on Upload).\n• Download starts immediately without confirmation and automatically disambiguates Windows case-collision filenames to prevent data loss.\n• Drag & drop a folder from Explorer onto the left pane to set your local folder, or onto the right pane to upload after confirmation.\n\n[Selective Folder Extraction]\n• Enable 'Extract folders only' and enter target folder names separated by '/' or other invalid filename characters (e.g. data/images/logs) to bulk-download only matching subfolders.\n\n[Theme & Multi-Language]\n• Click the Sun / Moon icons in the top-right menu bar to switch between Light and Dark modes.\n• Click the Globe language menu to switch between Japanese, English, or add custom JSON language files.\n• Toggle Windows auto-start anytime under View → Launch automatically when Windows starts.\n\n[FFFTP INI Migration]\n• Use 'Import INI' to migrate hosts from FFFTP (ffftp.ini), or 'Export INI' to move settings to another PC.\n\n[Shortcuts]\n• Ctrl+B: Search Bookmarks | F5: Refresh | BackSpace: Parent Folder | Delete: Delete Remote | Esc: Clear Filter",
         ["menu.cmd.preview"] = "Preview Transfer",
         ["action.preview"] = "Preview",
         ["tip.preview"] = "Preview which folders and files will be uploaded or downloaded (grouped by top-level items) before transferring.",
@@ -767,10 +769,19 @@ public static class LocalizationManager
     private static LanguageFileModel? ParseLanguageFile(string filePath)
     {
         using var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+        if (fs.Length > MaxLanguageFileBytes)
+        {
+            throw new InvalidDataException($"Language file exceeds maximum allowed size ({MaxLanguageFileBytes / (1024 * 1024)} MB).");
+        }
         using var sr = new StreamReader(fs, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
         string json = sr.ReadToEnd();
         if (string.IsNullOrWhiteSpace(json)) return null;
-        return JsonSerializer.Deserialize<LanguageFileModel>(json, JsonOptions);
+        var model = JsonSerializer.Deserialize<LanguageFileModel>(json, JsonOptions);
+        if (model?.Strings != null && model.Strings.Count > MaxLanguageKeys)
+        {
+            throw new InvalidDataException($"Language file contains too many keys (max: {MaxLanguageKeys}).");
+        }
+        return model;
     }
 
     public static bool SetLanguage(string? code)
@@ -839,7 +850,15 @@ public static class LocalizationManager
         }
 
         Directory.CreateDirectory(UserLangDirectory);
-        string destPath = Path.Combine(UserLangDirectory, $"{code}.json");
+        string fullUserLangRoot = Path.GetFullPath(UserLangDirectory);
+        string rootWithSep = fullUserLangRoot.EndsWith(Path.DirectorySeparatorChar)
+            ? fullUserLangRoot
+            : fullUserLangRoot + Path.DirectorySeparatorChar;
+        string destPath = Path.GetFullPath(Path.Combine(fullUserLangRoot, $"{code}.json"));
+        if (!destPath.StartsWith(rootWithSep, StringComparison.OrdinalIgnoreCase))
+        {
+            throw new InvalidDataException("Invalid destination path for language file.");
+        }
         string tmpPath = $"{destPath}.{Guid.NewGuid():N}.ftpdxtmp";
         try
         {
@@ -874,7 +893,7 @@ public static class LocalizationManager
             Code = "xx-XX",
             Name = "Your Language Name",
             Author = "Your Name",
-            Version = "0.6.1",
+            Version = "0.6.2",
             Strings = new Dictionary<string, string>(baseDict, StringComparer.Ordinal)
         };
 

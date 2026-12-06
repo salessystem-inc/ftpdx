@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Linq;
 using Microsoft.Win32;
 
 namespace FTPDX;
@@ -42,7 +43,12 @@ public static class StartupManager
             {
                 throw new FileNotFoundException("Could not resolve current FTPDX executable path.");
             }
-            key.SetValue(ValueName, $"\"{exePath}\"", RegistryValueKind.String);
+            string fullExe = Path.GetFullPath(exePath);
+            if (fullExe.Contains('"') || fullExe.Any(char.IsControl))
+            {
+                throw new InvalidOperationException("Executable path contains unsafe characters.");
+            }
+            key.SetValue(ValueName, $"\"{fullExe}\"", RegistryValueKind.String);
         }
         else
         {

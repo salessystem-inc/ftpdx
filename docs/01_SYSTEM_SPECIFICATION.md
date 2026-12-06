@@ -5,7 +5,7 @@
 # FTPDX システム全体仕様書
 
 - **プロダクト名**: FTPDX
-- **バージョン**: v0.6.1
+- **バージョン**: v0.6.2
 - **作成者**: salessystem-inc
 - **リポジトリ**: https://github.com/salessystem-inc/ftpdx
 - **対象OS**: Windows 10 / Windows 11 (x64 / ARM64 / x86)
@@ -37,7 +37,7 @@
 | 多言語アーキテクチャ | 組込 `ja` / `en` + 外部 JSON 言語パック (`lang\*.json` / `%AppData%\FTPDX\lang\*.json`) |
 | ビルド方式 | `.bat` 1回実行による OS自動判別・.NET 8 SDK自動導入・単一 `.exe` 生成 |
 | CI/CD 自動配布 | GitHub Actions (`windows-latest`) による自動ビルド・タグリリース |
-| 配布形態 | ポータブル版（`dist\FTPDX.exe` / `dist-standalone\FTPDX.exe`）および Windows インストーラー版（`dist-installer\FTPDX_Setup_v0.6.1.exe` / `dist-installer-standalone\FTPDX_Setup_v0.6.1_standalone.exe`） |
+| 配布形態 | ポータブル版（`dist\FTPDX.exe` / `dist-standalone\FTPDX.exe`）および Windows インストーラー版（`dist-installer\FTPDX_Setup_v0.6.2.exe` / `dist-installer-standalone\FTPDX_Setup_v0.6.2_standalone.exe`） |
 
 ---
 
@@ -139,7 +139,7 @@ ftpdx/
   "code": "ko",
   "name": "한국어",
   "author": "Contributor Name",
-  "version": "0.6.1",
+  "version": "0.6.2",
   "strings": {
     "menu.conn": "연결(&C)"
   }
@@ -153,5 +153,6 @@ ftpdx/
 1. **認証情報の保護**: パスワードは平文保存せず、`ProtectedData.Protect(bytes, Entropy, DataProtectionScope.CurrentUser)` を用いて暗号化する。
 2. **追加エントロピーと互換性**: アプリ固有エントロピー `FTPDX.Bookmark.v0.1.0` を維持し、バージョンアップ後も既存ブックマークをそのまま復号可能。
 3. **別環境コピー時の挙動**: `bookmarks.json` を別PCや別Windowsユーザーへコピーしても復号できず、例外で落とさずに安全に空文字を返す。
-4. **パストラバーサル・Windows予約名防御**: ダウンロード時のローカルパス構築で `.` / `..` 除去、禁止文字の `_` 置換、末尾ドット・空白除去、Windows 予約デバイス名（`CON`, `NUL` 等）の安全化を実施。
-5. **暗号化通信 (FTPS)**: 自動判別（`Auto`）、Explicit FTPS、Implicit FTPS、および平文FTPに対応。
+4. **パストラバーサル・Windows予約名・リパースポイント防御**: ダウンロード時のローカルパス構築で `.` / `..` 除去、禁止文字置換、Windows 予約デバイス名安全化に加え、`Path.GetFullPath` によるベースフォルダ内厳密包含検証を実施。アップロード走査時は `FileAttributes.ReparsePoint` をスキップしてシンボリックリンク／ジャンクション経由の意図外送信を防止。
+5. **暗号化通信 (FTPS / TLS 1.2+ 強制)**: `SslProtocols.Tls12 | SslProtocols.Tls13` を強制して SSL3/TLS 1.0/1.1 ダウングレードを遮断し、平文FTP・自己証明書許可時にはログへ警告を出力。
+6. **コマンド・CRLF インジェクション＆DoS 防御**: ホスト名・ユーザー名・リモートパスの制御文字（CR/LF/NUL）拒否・除去、`explorer.exe` / `powershell.exe` の絶対パス＋`ArgumentList`／環境変数経由実行、外部 INI (10MB) / 言語 JSON (2MB・2,000キー) / インストーラー ZIP (500件・500MB) の上限検査、および `error.log` 認証情報マスキング＆1MBローテーションを実装。

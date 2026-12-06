@@ -13,6 +13,7 @@
   - **FTP (平文)**: `FtpEncryptionMode.None` で接続。
   - **FTPS (Explicit)**: `FtpEncryptionMode.Explicit`（AUTH TLS）で接続。
   - **FTPS (Implicit)**: `FtpEncryptionMode.Implicit`（選択時にポート 21 なら 990 を自動提案）。
+- **TLS 1.2 / 1.3 強制＆セキュリティ警告**: FTPS 接続およびキャッシュ済みプロファイル再接続時は `SslProtocols.Tls12 | SslProtocols.Tls13` を強制し、SSL3 / TLS 1.0 / 1.1 へのダウングレードを遮断。平文 FTP や自己証明書許可での接続時はログへ警告を出力。
 
 ### 1.2 Keep-Alive（無通信切断防止）
 - 接続成功時に `PeriodicTimer` で **30秒間隔** の `NOOP` 送信タスクを起動。
@@ -102,7 +103,7 @@
 - **日英切替対応**: OS 言語を自動判別し、セットアップ画面右上ボタンで日本語／English を即時切替可能。
 - **Windows アプリ一覧登録と安全なアンインストール**:
   - `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\FTPDX` へ登録し、Windows の「設定 → アプリ → インストールされているアプリ」およびスタートメニューからアンインストール可能（`--uninstall` / `--uninstall --quiet` 対応）。
-  - アンインストール時は `install_manifest.txt` に基づきインストールしたファイルのみを安全に削除し、`rmdir`（`/s` なし）で空フォルダのみ除去。ユーザー設定・ブックマーク（`%AppData%\FTPDX`）は既定で保護され、チェックを入れた場合のみ削除。
+  - アンインストール時は `install_manifest.txt` に基づきインストールしたファイルのみを安全に削除し、プロセス終了直前に環境変数（`FTPDX_CLEANUP_EXE`, `FTPDX_CLEANUP_DIR`）経由の固定 PowerShell スクリプトで自身と空フォルダのみを安全除去（一時 `.cmd` 不使用・コマンドインジェクション防止）。ユーザー設定・ブックマーク（`%AppData%\FTPDX`）は既定で保護され、チェックを入れた場合のみリパースポイント判定のうえ削除。
 
 ### 6.2 ポータブル版継続＆アプリ内自動起動切替
 - `build.bat` / `build_standalone.bat` は従来のインストール不要ポータブル版 EXE（`dist\FTPDX.exe` / `dist-standalone\FTPDX.exe`）も同時に生成。

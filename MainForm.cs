@@ -15,7 +15,7 @@ namespace FTPDX;
 
 public class MainForm : Form
 {
-    private const string AppVersion = "v0.6.1";
+    private const string AppVersion = "v0.6.2";
 
     private readonly FtpTransferEngine _engine = new();
     private CancellationTokenSource? _transferCts;
@@ -619,12 +619,32 @@ public class MainForm : Form
         }
     }
 
+    private static void OpenFolderInExplorerSafe(string folderPath)
+    {
+        try
+        {
+            if (string.IsNullOrWhiteSpace(folderPath) || !Directory.Exists(folderPath)) return;
+            string fullDir = Path.GetFullPath(folderPath);
+            string explorerExe = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe");
+            if (!File.Exists(explorerExe)) explorerExe = "explorer.exe";
+
+            var psi = new ProcessStartInfo
+            {
+                FileName = explorerExe,
+                UseShellExecute = false
+            };
+            psi.ArgumentList.Add(fullDir);
+            Process.Start(psi);
+        }
+        catch { }
+    }
+
     private void OpenLanguageFolderInExplorer()
     {
         try
         {
             Directory.CreateDirectory(LocalizationManager.UserLangDirectory);
-            Process.Start(new ProcessStartInfo("explorer.exe", $"\"{LocalizationManager.UserLangDirectory}\"") { UseShellExecute = true });
+            OpenFolderInExplorerSafe(LocalizationManager.UserLangDirectory);
         }
         catch { }
     }
@@ -1753,11 +1773,7 @@ public class MainForm : Form
 
     private void OpenLocalInExplorer()
     {
-        try
-        {
-            Process.Start(new ProcessStartInfo("explorer.exe", $"\"{_currentLocalPath}\"") { UseShellExecute = true });
-        }
-        catch { }
+        OpenFolderInExplorerSafe(_currentLocalPath);
     }
 
     private void ShowQuickHelp()
@@ -3042,7 +3058,7 @@ public class MainForm : Form
             MessageBox.Show(this, T("msg.name_invalid_dots"), "FTPDX", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             return;
         }
-        if (trimmed.Contains('/') || trimmed.Contains('\\'))
+        if (trimmed.Contains('/') || trimmed.Contains('\\') || trimmed.Any(char.IsControl))
         {
             MessageBox.Show(this, T("msg.name_invalid_slash"), "FTPDX", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             return;
@@ -3069,7 +3085,7 @@ public class MainForm : Form
             MessageBox.Show(this, T("msg.name_invalid_dots"), "FTPDX", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             return;
         }
-        if (trimmed.Contains('/') || trimmed.Contains('\\'))
+        if (trimmed.Contains('/') || trimmed.Contains('\\') || trimmed.Any(char.IsControl))
         {
             MessageBox.Show(this, T("msg.name_invalid_slash"), "FTPDX", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             return;
@@ -3100,7 +3116,7 @@ public class MainForm : Form
             MessageBox.Show(this, T("msg.name_invalid_dots"), "FTPDX", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             return;
         }
-        if (trimmed.Contains('/') || trimmed.Contains('\\'))
+        if (trimmed.Contains('/') || trimmed.Contains('\\') || trimmed.Any(char.IsControl))
         {
             MessageBox.Show(this, T("msg.name_invalid_slash"), "FTPDX", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             return;

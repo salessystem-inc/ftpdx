@@ -28,7 +28,9 @@ public record UninstallOutcome(
 public static class InstallerEngine
 {
     public const string AppName = "FTPDX";
-    public const string AppVersion = "0.6.1";
+    public const string AppVersion = "0.6.2";
+    private const int MaxPayloadEntries = 500;
+    private const long MaxPayloadUncompressedBytes = 500L * 1024 * 1024; // 500MB
     public const string Publisher = "salessystem-inc";
     public const string RepoUrl = "https://github.com/salessystem-inc/ftpdx";
     public const string PayloadResourceName = "FTPDX.Setup.payload.zip";
@@ -109,10 +111,18 @@ public static class InstallerEngine
                 : "Please specify an installation folder.");
         }
 
+        string trimmedRaw = rawDir.Trim();
+        if (trimmedRaw.Contains('"') || trimmedRaw.Any(char.IsControl))
+        {
+            throw new InvalidOperationException(isJapanese
+                ? "インストール先パスに使用できない文字（引用符や制御文字）が含まれています。"
+                : "Installation path contains disallowed characters (quotes or control characters).");
+        }
+
         string full;
         try
         {
-            full = Path.GetFullPath(rawDir.Trim()).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            full = Path.GetFullPath(trimmedRaw).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
         }
         catch (Exception ex)
         {
@@ -139,6 +149,31 @@ public static class InstallerEngine
             throw new InvalidOperationException(isJapanese
                 ? "Windows システムフォルダ配下にはインストールできません。別のフォルダを指定してください。"
                 : "Cannot install inside the Windows system directory. Please choose another folder.");
+        }
+
+        // 共有・システム直下フォルダへの誤展開を防止（専用サブフォルダを強制）
+        string[] blockedExactDirs =
+        {
+            Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+            Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86),
+            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs"),
+            Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+            Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory),
+            Path.GetTempPath()
+        };
+
+        foreach (string blocked in blockedExactDirs)
+        {
+            if (string.IsNullOrWhiteSpace(blocked)) continue;
+            string normBlocked = Path.GetFullPath(blocked).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            if (string.Equals(full, normBlocked, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new InvalidOperationException(isJapanese
+                    ? $"このフォルダ直下にはインストールできません。専用サブフォルダ（例: {Path.Combine(normBlocked, AppName)}）を指定してください。"
+                    : $"Cannot install directly into this shared folder. Please use a dedicated subfolder (e.g. {Path.Combine(normBlocked, AppName)}).");
+            }
         }
 
         return full;
@@ -240,6 +275,10 @@ public static class InstallerEngine
         using (var archive = new ZipArchive(payloadStream, ZipArchiveMode.Read))
         {
             var entries = archive.Entries.Where(e => !string.IsNullOrEmpty(e.Name)).ToList();
+            if (entries.Count > MaxPayloadEntries)
+            {
+                throw new InvalidDataException($"Payload archive exceeds maximum entry count ({MaxPayloadEntries}).");
+            }
             int count = Math.Max(1, entries.Count);
             string fullRootWithSep = installDir.EndsWith(Path.DirectorySeparatorChar)
                 ? installDir
@@ -272,7 +311,11 @@ public static class InstallerEngine
                     throw;
                 }
 
-                totalBytes += entry.Length;
+                totalBytes += Math.Max(0, entry.Length);
+                if (totalBytes > MaxPayloadUncompressedBytes)
+                {
+                    throw new InvalidDataException($"Payload archive exceeds maximum uncompressed size ({MaxPayloadUncompressedBytes / (1024 * 1024)} MB).");
+                }
                 installedFiles.Add(relPath);
                 int pct = 25 + (int)(45.0 * (i + 1) / count);
                 reportProgress(pct, opt.IsJapanese ? $"展開中: {entry.FullName}" : $"Extracting: {entry.FullName}");
@@ -467,11 +510,17 @@ public static class InstallerEngine
 
         TryDeleteEmptyDirectory(Path.Combine(fullInstallDir, "lang"));
 
-        // ユーザーが明示的にチェックした場合のみ %AppData%\FTPDX を削除
+        // ユーザーが明示的にチェックした場合のみ %AppData%\FTPDX を削除（リパースポイントすり替え時はリンク先を保護）
         if (removeUserData && Directory.Exists(UserDataDir))
         {
             statusCallback(isJapanese ? "ユーザー設定・ブックマークを削除中..." : "Removing user settings and bookmarks...");
-            try { Directory.Delete(UserDataDir, recursive: true); } catch { }
+            try
+            {
+                var attrs = File.GetAttributes(UserDataDir);
+                bool isReparse = (attrs & FileAttributes.ReparsePoint) != 0;
+                Directory.Delete(UserDataDir, recursive: !isReparse);
+            }
+            catch { }
         }
 
         // Windows アプリ一覧の登録を削除
@@ -497,39 +546,53 @@ public static class InstallerEngine
     }
 
     /// <summary>
-    /// プロセス終了直前に呼び出し、TEMP 作業フォルダからアンインストーラー自身と空フォルダをリトライ付きで安全削除する。
-    /// （rmdir に /s を付けないため、万一ユーザーが置いた別ファイルがあっても絶対に削除しない）
+    /// プロセス終了直前に呼び出し、環境変数経由の固定 PowerShell スクリプトで自身と空フォルダを安全削除する。
+    /// ・一時 .cmd ファイルを生成しない（%TEMP% TOCTOU 根絶）
+    /// ・パス文字列をコマンドラインへ結合しない（&amp; | ^ ! ) 等のコマンドインジェクション完全防止）
+    /// ・空フォルダのみ削除（他ファイルは絶対に削除しない）
     /// </summary>
     public static void ScheduleSelfCleanupAfterExit(string uninstallerExe, string installDir)
     {
         try
         {
             string tempDir = Path.GetTempPath();
-            string scriptPath = Path.Combine(tempDir, $"ftpdx_cleanup_{Guid.NewGuid():N}.cmd");
-            string safeExe = uninstallerExe.Replace("%", "%%");
-            string safeDir = installDir.Replace("%", "%%");
+            string psExe = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.System),
+                "WindowsPowerShell",
+                "v1.0",
+                "powershell.exe");
+            if (!File.Exists(psExe)) psExe = "powershell.exe";
 
-            var sb = new StringBuilder();
-            sb.AppendLine("@echo off");
-            sb.AppendLine("chcp 65001 > nul");
-            sb.AppendLine("for /l %%i in (1,1,15) do (");
-            sb.AppendLine($"  del /f /q \"{safeExe}\" > nul 2>&1");
-            sb.AppendLine($"  if not exist \"{safeExe}\" goto :done");
-            sb.AppendLine("  ping 127.0.0.1 -n 2 > nul");
-            sb.AppendLine(")");
-            sb.AppendLine(":done");
-            sb.AppendLine($"rmdir \"{safeDir}\" > nul 2>&1");
-            sb.AppendLine("del /f /q \"%~f0\" > nul 2>&1");
+            const string fixedCleanupScript =
+                "$e=$env:FTPDX_CLEANUP_EXE; $d=$env:FTPDX_CLEANUP_DIR; " +
+                "for($i=0; $i -lt 20; $i++){ " +
+                "  if($e -and (Test-Path -LiteralPath $e)){ Remove-Item -LiteralPath $e -Force -ErrorAction SilentlyContinue } " +
+                "  if(-not $e -or -not (Test-Path -LiteralPath $e)){ break } " +
+                "  Start-Sleep -Milliseconds 500 " +
+                "} " +
+                "if($d -and (Test-Path -LiteralPath $d)){ " +
+                "  $items = Get-ChildItem -LiteralPath $d -Force -ErrorAction SilentlyContinue; " +
+                "  if(-not $items){ Remove-Item -LiteralPath $d -Force -ErrorAction SilentlyContinue } " +
+                "}";
 
-            File.WriteAllText(scriptPath, sb.ToString(), new UTF8Encoding(false));
-
-            Process.Start(new ProcessStartInfo("cmd.exe", $"/c \"{scriptPath}\"")
+            var psi = new ProcessStartInfo
             {
+                FileName = psExe,
                 WorkingDirectory = tempDir,
                 CreateNoWindow = true,
                 UseShellExecute = false,
                 WindowStyle = ProcessWindowStyle.Hidden
-            });
+            };
+            psi.ArgumentList.Add("-NoProfile");
+            psi.ArgumentList.Add("-NonInteractive");
+            psi.ArgumentList.Add("-WindowStyle");
+            psi.ArgumentList.Add("Hidden");
+            psi.ArgumentList.Add("-Command");
+            psi.ArgumentList.Add(fixedCleanupScript);
+            psi.Environment["FTPDX_CLEANUP_EXE"] = Path.GetFullPath(uninstallerExe);
+            psi.Environment["FTPDX_CLEANUP_DIR"] = Path.GetFullPath(installDir);
+
+            Process.Start(psi);
         }
         catch { }
     }

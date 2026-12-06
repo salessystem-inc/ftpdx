@@ -3,6 +3,7 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Security.Authentication;
 using System.Threading;
 using System.Threading.Channels;
 using System.Threading.Tasks;
@@ -135,14 +136,26 @@ public class FtpTransferEngine : IAsyncDisposable
 
     public event Action<string>? ConnectionStateChanged;
 
+    private static void ValidateConnectionInfo(FtpConnectionInfo info)
+    {
+        if (string.IsNullOrWhiteSpace(info.Host) || info.Host.Any(c => c is '\r' or '\n' or '\0' || char.IsControl(c)))
+            throw new ArgumentException("ホスト名に無効な制御文字が含まれています。", nameof(info));
+        if (info.User.Any(c => c is '\r' or '\n' or '\0'))
+            throw new ArgumentException("ユーザー名に無効な改行または制御文字が含まれています。", nameof(info));
+        if (info.Port < 1 || info.Port > 65535)
+            throw new ArgumentOutOfRangeException(nameof(info), "ポート番号は 1〜65535 の範囲で指定してください。");
+    }
+
     private static AsyncFtpClient CreateClient(FtpConnectionInfo info)
     {
+        ValidateConnectionInfo(info);
         var client = new AsyncFtpClient(info.Host, info.User, info.Password, info.Port);
         client.Config.ConnectTimeout = 10000;
         client.Config.ReadTimeout = 30000;
         client.Config.DataConnectionConnectTimeout = 10000;
         client.Config.DataConnectionReadTimeout = 30000;
         client.Config.RetryAttempts = 0; // 自前の指数バックオフ＋ジッター制御を使用
+        client.Config.SslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13; // SSL3 / TLS 1.0 / 1.1 ダウングレード防止
         client.Config.ValidateAnyCertificate = info.AllowInvalidCert;
         client.Config.EncryptionMode = info.Encryption switch
         {
@@ -166,6 +179,7 @@ public class FtpTransferEngine : IAsyncDisposable
             {
                 client.LoadProfile(cachedProfile);
                 client.Config.RetryAttempts = 0;
+                client.Config.SslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13;
                 client.Config.ValidateAnyCertificate = info.AllowInvalidCert;
                 await client.Connect(ct);
                 return cachedProfile;
@@ -204,6 +218,14 @@ public class FtpTransferEngine : IAsyncDisposable
             _negotiatedProfile = await ConnectClientAsync(_browseClient, info, null, ct);
             ConnectionStateChanged?.Invoke("Connected");
             log($"接続成功: {info.Host}:{info.Port} ({_browseClient.Config.EncryptionMode})");
+            if (_browseClient.Config.EncryptionMode == FtpEncryptionMode.None)
+            {
+                log("[セキュリティ注意] 平文 FTP (非暗号化) で接続されています。機密データの転送には FTPS を推奨します。");
+            }
+            else if (info.AllowInvalidCert)
+            {
+                log("[セキュリティ注意] 自己署名/未検証TLS証明書の許可が有効です。信頼できるサーバーでのみ使用してください。");
+            }
         }
         catch
         {
@@ -406,7 +428,8 @@ public class FtpTransferEngine : IAsyncDisposable
             var enumOpts = new EnumerationOptions
             {
                 RecurseSubdirectories = true,
-                IgnoreInaccessible = true
+                IgnoreInaccessible = true,
+                AttributesToSkip = FileAttributes.ReparsePoint // シンボリックリンク/ジャンクション経由の意図外送信・循環を防止
             };
 
             try
@@ -906,7 +929,8 @@ public class FtpTransferEngine : IAsyncDisposable
         var enumOpts = new EnumerationOptions
         {
             RecurseSubdirectories = true,
-            IgnoreInaccessible = true
+            IgnoreInaccessible = true,
+            AttributesToSkip = FileAttributes.ReparsePoint // シンボリックリンク/ジャンクション経由の意図外送信・循環を防止
         };
 
         try
@@ -1488,7 +1512,10 @@ public class FtpTransferEngine : IAsyncDisposable
     public static string NormalizeRemotePath(string path)
     {
         if (string.IsNullOrWhiteSpace(path)) return "/";
-        string normalized = path.Trim().Replace('\\', '/');
+        // FTP CRLF コマンドインジェクション防止のため CR / LF / NUL を除去
+        string cleaned = path.Replace("\r", "").Replace("\n", "").Replace("\0", "").Trim();
+        if (cleaned.Length == 0) return "/";
+        string normalized = cleaned.Replace('\\', '/');
         if (!normalized.StartsWith('/')) normalized = "/" + normalized;
         while (normalized.Length > 1 && normalized.EndsWith('/'))
             normalized = normalized[..^1];
@@ -1544,8 +1571,16 @@ public class FtpTransferEngine : IAsyncDisposable
 
     private static string BuildSafeLocalPath(string localBaseDir, string remoteFullPath)
     {
+        string fullBase = Path.GetFullPath(localBaseDir);
+        string baseWithSep = fullBase.EndsWith(Path.DirectorySeparatorChar)
+            ? fullBase
+            : fullBase + Path.DirectorySeparatorChar;
+
         var invalidChars = Path.GetInvalidFileNameChars();
         var segments = remoteFullPath
+            .Replace("\r", "")
+            .Replace("\n", "")
+            .Replace("\0", "")
             .Replace('\\', '/')
             .Split('/', StringSplitOptions.RemoveEmptyEntries)
             .Where(s => s is not ("." or ".."))
@@ -1553,8 +1588,17 @@ public class FtpTransferEngine : IAsyncDisposable
             .Where(s => s.Length > 0)
             .ToArray();
 
-        if (segments.Length == 0) return Path.Combine(localBaseDir, "unnamed_file");
-        return Path.Combine(new[] { localBaseDir }.Concat(segments).ToArray());
+        string candidate = segments.Length == 0
+            ? Path.Combine(fullBase, "unnamed_file")
+            : Path.Combine(new[] { fullBase }.Concat(segments).ToArray());
+
+        string fullCandidate = Path.GetFullPath(candidate);
+        // パストラバーサル最終防衛線: 必ず保存先ベースディレクトリ配下に収まることを検証
+        if (!fullCandidate.StartsWith(baseWithSep, StringComparison.OrdinalIgnoreCase))
+        {
+            throw new InvalidOperationException($"安全でない保存先パスをブロックしました: {remoteFullPath}");
+        }
+        return fullCandidate;
     }
 
     private static string SanitizeWindowsSegment(string segment, char[] invalidChars)

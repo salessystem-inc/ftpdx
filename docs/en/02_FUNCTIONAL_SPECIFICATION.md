@@ -13,6 +13,7 @@
   - **FTP (Plain)**: `FtpEncryptionMode.None`.
   - **FTPS (Explicit)**: `FtpEncryptionMode.Explicit` (`AUTH TLS`).
   - **FTPS (Implicit)**: `FtpEncryptionMode.Implicit` (auto-suggests port `990` when currently `21`).
+- **TLS 1.2 / 1.3 Enforcement & Warnings**: Forces `SslProtocols.Tls12 | SslProtocols.Tls13` on initial and cached-profile reconnects (blocking SSL3/TLS 1.0/1.1 downgrade) and logs explicit warnings for plain FTP or unverified certificates.
 
 ### 1.2 Keep-Alive Heartbeat
 - Runs a background `PeriodicTimer` every **30 seconds** sending `NOOP` while idle (`_browseLock.WaitAsync(0)` avoids interfering with active user commands).
@@ -100,7 +101,7 @@
 - **Bilingual Setup UI**: Auto-detects Windows locale with a live Japanese/English toggle button.
 - **Windows Apps & Features Integration & Safe Uninstaller**:
   - Registers under `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\FTPDX` supporting both GUI (`--uninstall`) and silent (`--uninstall --quiet`) removal.
-  - Removes only tracked installed files via `install_manifest.txt` and removes the install directory only if empty (`rmdir` without `/s`). User bookmarks/settings (`%AppData%\FTPDX`) are preserved by default unless explicitly checked.
+  - Removes only tracked installed files via `install_manifest.txt` and invokes a fixed PowerShell cleanup script via environment variables (`FTPDX_CLEANUP_EXE`, `FTPDX_CLEANUP_DIR`) right before exit to remove the uninstaller and empty install directory (zero temp `.cmd` files, immune to shell injection). User bookmarks/settings (`%AppData%\FTPDX`) are preserved by default and checked for reparse points before deletion.
 
 ### 6.2 Portable Edition Retained & In-App Startup Toggle
 - `build.bat` and `build_standalone.bat` continue to produce standalone/portable EXEs (`dist\FTPDX.exe` / `dist-standalone\FTPDX.exe`) alongside the Setup EXEs.

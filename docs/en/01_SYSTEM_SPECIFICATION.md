@@ -5,7 +5,7 @@
 # FTPDX System Specification
 
 - **Product**: FTPDX
-- **Version**: v0.6.1
+- **Version**: v0.6.2
 - **Author**: salessystem-inc
 - **Repository**: https://github.com/salessystem-inc/ftpdx
 - **Target OS**: Windows 10 / Windows 11 (x64 / ARM64 / x86)
@@ -37,7 +37,7 @@ Traditional Windows FTP clients (such as FFFTP) frequently encounter operational
 | Localization | Built-in `ja` / `en` + external JSON language packs (`lang\*.json`, `%AppData%\FTPDX\lang\*.json`) |
 | Build Pipeline | Single-click `.bat` with auto OS arch detection, auto `.NET 8 SDK` installation, and single-file `.exe` publish |
 | CI/CD | GitHub Actions (`windows-latest`) automated build & tagged release packaging |
-| Distribution | Portable EXE (`dist\FTPDX.exe`, `dist-standalone\FTPDX.exe`) and native Windows Setup Installer EXE (`dist-installer\FTPDX_Setup_v0.6.1.exe`, `dist-installer-standalone\FTPDX_Setup_v0.6.1_standalone.exe`) |
+| Distribution | Portable EXE (`dist\FTPDX.exe`, `dist-standalone\FTPDX.exe`) and native Windows Setup Installer EXE (`dist-installer\FTPDX_Setup_v0.6.2.exe`, `dist-installer-standalone\FTPDX_Setup_v0.6.2_standalone.exe`) |
 
 ---
 
@@ -137,7 +137,7 @@ All user settings, encrypted bookmarks, and imported language packs are stored a
   "code": "fr",
   "name": "Français",
   "author": "Contributor Name",
-  "version": "0.6.1",
+  "version": "0.6.2",
   "strings": {
     "menu.conn": "&Connexion"
   }
@@ -151,5 +151,6 @@ All user settings, encrypted bookmarks, and imported language packs are stored a
 1. **DPAPI Credential Protection**: Passwords are encrypted with `ProtectedData.Protect(..., DataProtectionScope.CurrentUser)` and never persisted in plaintext.
 2. **Backward-Compatible Entropy**: Application-specific entropy (`FTPDX.Bookmark.v0.1.0`) is preserved across releases so existing bookmarks remain decryptable after upgrades.
 3. **Cross-Machine Isolation**: Copying `bookmarks.json` to another machine or Windows user fails decryption safely and returns an empty string without crashing.
-4. **Path Traversal & Reserved Device Defense**: Downloaded paths strip `.`/`..` segments, sanitize invalid Windows characters to `_`, strip trailing dots/spaces, and prefix Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1..9`, `LPT1..9`).
-5. **TLS/FTPS Support**: Supports Auto negotiation, Explicit FTPS, Implicit FTPS, and Plain FTP.
+4. **Path Traversal, Reserved Device & Symlink Defense**: Downloaded paths enforce `Path.GetFullPath` base-directory containment in addition to `.`/`..` stripping and Windows reserved device sanitization. Upload scans skip `FileAttributes.ReparsePoint` to prevent unintended exfiltration or loops through symlinks/junctions.
+5. **TLS 1.2/1.3 Enforcement**: Forces `SslProtocols.Tls12 | SslProtocols.Tls13` (blocking SSL3/TLS 1.0/1.1 downgrade) and logs explicit security warnings for plain FTP or unverified certificates.
+6. **Injection, DoS & CI/CD Hardening**: Blocks CRLF/control characters in hosts, users, and paths; launches `explorer.exe` and `powershell.exe` via absolute system paths with `ArgumentList` and environment variables (zero shell injection / zero `%TEMP%` `.cmd` TOCTOU); enforces size/entry caps on INI (10MB), language JSON (2MB / 2,000 keys), and setup ZIP (500 entries / 500MB); masks credentials in rotating 1MB `error.log`; and separates GitHub Actions `build` (`contents: read`) from tag-only `release` (`contents: write`).

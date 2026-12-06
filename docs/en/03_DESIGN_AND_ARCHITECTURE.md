@@ -40,7 +40,7 @@ FTPDX separates concerns into three clean layers: UI (Presentation), Transfer En
 
 | Class / Record | File | Responsibilities |
 |---|---|---|
-| `Program` | `Program.cs` | Legacy codepage registration, global unhandled exception hooks, app startup |
+| `Program` | `Program.cs` | Legacy codepage registration, global unhandled exception hooks, 1MB rotating `error.log` with credential masking |
 | `MainForm` | `MainForm.cs` | Layout, live theme/language switching, shortcuts, re-entrancy guards, 100ms UI updates |
 | `FtpTransferEngine` | `FtpTransferEngine.cs` | FTP/FTPS sessions, profile caching, Keep-Alive, multi-delimiter recursive extraction, top-level transfer preview, parallel pool, retries |
 | `BookmarkManager` / `FtpBookmark` | `BookmarkManager.cs` | Atomic JSON persistence, DPAPI encryption/decryption, tiered prefix filtering |
@@ -48,7 +48,7 @@ FTPDX separates concerns into three clean layers: UI (Presentation), Transfer En
 | `LocalizationManager` | `LocalizationManager.cs` | Built-in `ja`/`en` dictionaries, external `lang/*.json` loading, validation, import & template export |
 | `AppSettingsManager` / `AppSettings` | `AppSettings.cs` | Atomic persistence for theme, language, window size, and filter defaults |
 | `StartupManager` | `StartupManager.cs` | Manages Windows login startup registration (`HKCU\...\Run`) |
-| `InstallerEngine` / `SetupForm` | `installer/*.cs` | Embedded payload extraction, reflection-COM `.lnk` creation, startup/uninstall registry setup, safe uninstallation |
+| `InstallerEngine` / `SetupForm` | `installer/*.cs` | Embedded payload extraction (Zip Slip / Zip Bomb guards), STA-COM `.lnk` creation, startup/uninstall registry setup, injection-free PowerShell self-cleanup |
 | `ThemeManager` / `UiTheme` / `ThemedColorTable` | `ThemeManager.cs` | Light/Dark palettes, GDI+ Sun/Moon/Globe & file icons, menu styling |
 | `BufferedListView` / `FileListSorter` | `ThemeManager.cs` | Double-buffered `ListView` and language-independent column sorting |
 
@@ -65,6 +65,6 @@ FTPDX separates concerns into three clean layers: UI (Presentation), Transfer En
 
 ## 4. Roadmap
 
-- **SFTP (SSH File Transfer Protocol)**: v0.6.1 targets FTP / FTPS; SFTP can be added via `SSH.NET` behind a unified transfer interface.
+- **SFTP (SSH File Transfer Protocol)**: v0.6.2 targets FTP / FTPS; SFTP can be added via `SSH.NET` behind a unified transfer interface.
 - **Persistent Transfer Queue**: Save pending jobs to JSON for cross-restart resumption.
 - **Community Language Packs**: Expand built-in/community JSON packs under `lang/`.

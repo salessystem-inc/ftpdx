@@ -6,6 +6,27 @@
 
 **FTPDX** のバージョン別変更履歴です。
 
+## [v0.6.2] - 2026-12-06
+
+### Security
+- **【高】アンインストーラーのコマンドインジェクション＆`%TEMP%` TOCTOU リスクを根絶 (`installer/InstallerEngine.cs`)**:
+  - 一時 `.cmd` ファイル生成および `cmd.exe` 呼び出しを廃止し、絶対パス指定の `System32\WindowsPowerShell\v1.0\powershell.exe` へ環境変数（`FTPDX_CLEANUP_EXE`, `FTPDX_CLEANUP_DIR`）＋固定スクリプト＋`ArgumentList` で渡す方式へ刷新。パスに `& | ^ ! ) ;` 等が含まれていてもコマンドインジェクション不可能に。
+- **【高】FTPS 通信の TLS 1.2 / 1.3 強制＆セキュリティ警告を追加 (`FtpTransferEngine.cs`)**:
+  - `SslProtocols.Tls12 | SslProtocols.Tls13` を接続およびプロファイル復元時に強制し、脆弱な SSL3 / TLS 1.0 / 1.1 ダウングレードを遮断。平文 FTP 接続や自己署名証明書許可時は接続ログへ警告を明示。
+- **【高】ローカルシンボリックリンク／ジャンクション追従による意図外アップロードを防止 (`FtpTransferEngine.cs`)**:
+  - アップロード走査・プレビュー時の `EnumerationOptions` へ `AttributesToSkip = FileAttributes.ReparsePoint` を設定し、リンク経由でのフォルダ外ファイル送信や循環ループを防止。
+- **【高】FTP CRLF コマンドインジェクション防御＆パストラバーサル多層防御 (`FtpTransferEngine.cs` / `MainForm.cs`)**:
+  - `Host`・`User`・全リモートパスおよびフォルダ作成／リネーム入力で制御文字（`\r`, `\n`, `\0` 等）を拒否・除去。
+  - `BuildSafeLocalPath` に `Path.GetFullPath` ベースの最終包含アサート検証を追加。
+- **【高】インストーラーの誤配置防止・Zip Bomb 防御・リパースポイント保護 (`installer/InstallerEngine.cs`)**:
+  - `ValidateInstallDirectory` で引用符・制御文字に加え、`Program Files`・`UserProfile`・`Desktop`・`AppData`・`TEMP` 等の共有フォルダ直下への直接インストールを拒否。
+  - `payload.zip` のエントリ数上限（500件）・総展開サイズ上限（500MB）を追加。アンインストール時の `%AppData%\FTPDX` 削除前にリパースポイント判定を行い、リンク先への誤削除を防止。
+- **【中】外部ファイル DoS 対策・プロセス起動安全化・エラーログ保護・CI 最小権限化**:
+  - INI ファイル上限（10MB）、言語 JSON 上限（2MB・2,000キー・保存先パス包含検証）を追加（`FfftpIniMigrator.cs` / `LocalizationManager.cs`）。
+  - `explorer.exe` を絶対パス＋`UseShellExecute = false`＋`ArgumentList` 起動へ変更し、`StartupManager` 書き込み前の実行パス検証を追加（`MainForm.cs` / `StartupManager.cs`）。
+  - `error.log` の 1MB 自動ローテーションおよび `PASS` / `password` 文字列の自動マスキングを追加（`Program.cs`）。
+  - GitHub Actions を `build`（`contents: read`）とタグ専用 `release`（`contents: write`）へ分離し、最小権限の原則に準拠（`.github/workflows/build-and-release.yml`）。`build*.bat` での一時 `dotnet-install.ps1` 自動削除も追加。
+
 ## [v0.6.1] - 2026-12-06
 
 ### Fixed

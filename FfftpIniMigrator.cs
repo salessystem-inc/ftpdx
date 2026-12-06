@@ -31,7 +31,8 @@ public record IniImportResult(
 public static class FfftpIniMigrator
 {
     public const string DefaultMasterPassword = "DefaultPassword";
-    private const string GeneratorVersion = "0.6.1";
+    private const string GeneratorVersion = "0.6.2";
+    private const long MaxIniFileBytes = 10 * 1024 * 1024; // 10MB
 
     private static readonly Regex HostSectionRegex = new(
         @"^(?:(?:FFFTP\\)?(?:Options\\)?)?(?:Host|Set)(\d+)$",
@@ -313,6 +314,10 @@ public static class FfftpIniMigrator
     private static byte[] ReadAllBytesShared(string filePath)
     {
         using var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+        if (fs.Length > MaxIniFileBytes)
+        {
+            throw new InvalidDataException($"INI file exceeds maximum allowed size ({MaxIniFileBytes / (1024 * 1024)} MB).");
+        }
         using var ms = new MemoryStream();
         fs.CopyTo(ms);
         return ms.ToArray();

@@ -3,7 +3,7 @@ chcp 65001 > nul
 cd /d "%~dp0"
 
 echo ==============================================================
-echo   FTPDX v0.6.1 Standalone Build [Portable + Setup EXE]
+echo   FTPDX v0.6.2 Standalone Build [Portable + Setup EXE]
 echo ==============================================================
 echo.
 
@@ -58,7 +58,7 @@ if not errorlevel 1 goto :dotnet_ready
 echo.
 echo [自動導入 2/2] Microsoft公式インストーラーで .NET 8 SDK [%DOTNET_ARCH%] を導入中...
 echo               インストール先: %USER_DOTNET_DIR%
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Stop'; [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; $dir=Join-Path $env:LocalAppData 'Microsoft\dotnet'; $script=Join-Path $env:TEMP 'dotnet-install.ps1'; Invoke-WebRequest -UseBasicParsing -Uri 'https://dot.net/v1/dotnet-install.ps1' -OutFile $script; & $script -Channel 8.0 -Architecture '%DOTNET_ARCH%' -InstallDir $dir; [Environment]::SetEnvironmentVariable('DOTNET_ROOT',$dir,'User'); $up=[Environment]::GetEnvironmentVariable('Path','User'); if (-not $up) { $up='' }; $parts=$up -split ';'; if ($parts -notcontains $dir) { [Environment]::SetEnvironmentVariable('Path',($dir + ';' + $up).TrimEnd(';'),'User') }"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Stop'; [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; $dir=Join-Path $env:LocalAppData 'Microsoft\dotnet'; $script=Join-Path $env:TEMP 'dotnet-install.ps1'; try { Invoke-WebRequest -UseBasicParsing -Uri 'https://dot.net/v1/dotnet-install.ps1' -OutFile $script; & $script -Channel 8.0 -Architecture '%DOTNET_ARCH%' -InstallDir $dir } finally { Remove-Item -LiteralPath $script -Force -ErrorAction SilentlyContinue }; [Environment]::SetEnvironmentVariable('DOTNET_ROOT',$dir,'User'); $up=[Environment]::GetEnvironmentVariable('Path','User'); if (-not $up) { $up='' }; $parts=$up -split ';'; if ($parts -notcontains $dir) { [Environment]::SetEnvironmentVariable('Path',($dir + ';' + $up).TrimEnd(';'),'User') }"
 if errorlevel 1 goto :install_failed
 
 set "DOTNET_ROOT=%USER_DOTNET_DIR%"
@@ -100,11 +100,11 @@ if exist "installer\obj" rmdir /s /q "installer\obj"
 dotnet publish installer\FTPDX.Setup.csproj -c Release -r %RID% --no-incremental -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:EnableCompressionInSingleFile=true --self-contained true -o ./dist-installer-standalone
 if errorlevel 1 goto :build_failed
 
-if exist "dist-installer-standalone\FTPDX_Setup_v0.6.1_standalone.exe" del /f /q "dist-installer-standalone\FTPDX_Setup_v0.6.1_standalone.exe"
+if exist "dist-installer-standalone\FTPDX_Setup_v0.6.2_standalone.exe" del /f /q "dist-installer-standalone\FTPDX_Setup_v0.6.2_standalone.exe"
 if not exist "dist-installer-standalone\FTPDX_Setup.exe" goto :build_failed
-move /y "dist-installer-standalone\FTPDX_Setup.exe" "dist-installer-standalone\FTPDX_Setup_v0.6.1_standalone.exe" >nul
+move /y "dist-installer-standalone\FTPDX_Setup.exe" "dist-installer-standalone\FTPDX_Setup_v0.6.2_standalone.exe" >nul
 if errorlevel 1 goto :build_failed
-if not exist "dist-installer-standalone\FTPDX_Setup_v0.6.1_standalone.exe" goto :build_failed
+if not exist "dist-installer-standalone\FTPDX_Setup_v0.6.2_standalone.exe" goto :build_failed
 if exist "installer\_stage" rmdir /s /q "installer\_stage"
 if exist "installer\payload.zip" del /f /q "installer\payload.zip"
 
@@ -112,7 +112,7 @@ echo.
 echo ==============================================================
 echo   ビルド完了！ [%RID%]
 echo   1. ポータブル版 (インストール不要): dist-standalone\FTPDX.exe
-echo   2. インストーラー版 (セットアップ): dist-installer-standalone\FTPDX_Setup_v0.6.1_standalone.exe
+echo   2. インストーラー版 (セットアップ): dist-installer-standalone\FTPDX_Setup_v0.6.2_standalone.exe
 echo   ※ 両方とも .NET 未導入の Windows PC でそのまま起動できます。
 echo ==============================================================
 pause

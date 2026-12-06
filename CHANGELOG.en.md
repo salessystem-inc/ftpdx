@@ -6,6 +6,26 @@
 
 All notable changes to **FTPDX** are documented in this file.
 
+## [v0.6.2] - 2026-12-06
+
+### Security
+- **Eliminated uninstaller shell injection & `%TEMP%` TOCTOU (`installer/InstallerEngine.cs`)**:
+  - Removed temporary `.cmd` script generation and `cmd.exe` execution. Now invokes absolute-path `System32\WindowsPowerShell\v1.0\powershell.exe` using `ArgumentList` with a fixed script and paths passed strictly via environment variables (`FTPDX_CLEANUP_EXE`, `FTPDX_CLEANUP_DIR`), making metacharacter injection (`&`, `|`, `^`, `!`, `)`, `;`) impossible.
+- **Enforced TLS 1.2 / 1.3 & added connection security warnings (`FtpTransferEngine.cs`)**:
+  - Forces `SslProtocols.Tls12 | SslProtocols.Tls13` on both initial connections and cached profile reconnects to prevent SSL3/TLS 1.0/1.1 downgrades, and logs explicit warnings for plain FTP or unverified certificate modes.
+- **Blocked unintended uploads via local symlinks/junctions (`FtpTransferEngine.cs`)**:
+  - Added `AttributesToSkip = FileAttributes.ReparsePoint` to upload enumeration and preview scans to prevent escaping outside the chosen folder or hitting circular junctions.
+- **Added FTP CRLF command-injection & defense-in-depth path traversal guards (`FtpTransferEngine.cs` / `MainForm.cs`)**:
+  - Rejects/strips `\r`, `\n`, `\0`, and control characters in hostnames, usernames, remote paths, and mkdir/rename inputs, and enforces final `Path.GetFullPath` base-directory containment inside `BuildSafeLocalPath`.
+- **Hardened installer target validation, Zip Bomb limits & reparse safety (`installer/InstallerEngine.cs`)**:
+  - Blocked quotes, control chars, and direct installation into shared root directories (`Program Files`, `UserProfile`, `Desktop`, `AppData`, `TEMP`, etc.).
+  - Enforced payload caps (max 500 entries, max 500 MB uncompressed) and checked `FileAttributes.ReparsePoint` before deleting `%AppData%\FTPDX` on uninstall.
+- **Hardened external parsers, process launches, error logs & GitHub Actions**:
+  - Added file size / key count limits to INI import (10 MB) and language JSON import (2 MB / 2,000 keys + containment check).
+  - Switched `explorer.exe` launches to full system path + `UseShellExecute = false` + `ArgumentList` and validated `StartupManager` registry paths.
+  - Added 1 MB rotation and credential masking (`PASS` / `password`) to `%AppData%\FTPDX\error.log`.
+  - Split GitHub Actions into least-privilege `build` (`contents: read`) and tag-only `release` (`contents: write`), plus `dotnet-install.ps1` temp cleanup in `build*.bat`.
+
 ## [v0.6.1] - 2026-12-06
 
 ### Fixed
