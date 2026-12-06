@@ -100,7 +100,7 @@
   - スタートメニューショートカット作成（本体＋アンインストーラー、ON/OFF）。
   - Windows 起動時の自動起動登録（`HKCU\Software\Microsoft\Windows\CurrentVersion\Run\FTPDX`、ON/OFF）。
   - インストール完了後の自動起動（ON/OFF）。
-- **日英切替対応**: OS 言語を自動判別し、セットアップ画面右上ボタンで日本語／English を即時切替可能。
+- **本体統一リッチUI（v0.6.4）**: `ThemeManager` と同一の Light／Dark 配色＋太陽／三日月テーマ切替（ダークタイトルバー対応）＋地球アイコン日英切替、3ステップバー（設定→実行→完了）、リアルタイム空き容量・既存環境チェック、角丸プログレスバー＆ライブ処理ログ、専用完了画面（フォルダを開く／即起動）を搭載。
 - **Windows アプリ一覧登録と安全なアンインストール**:
   - `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\FTPDX` へ登録し、Windows の「設定 → アプリ → インストールされているアプリ」およびスタートメニューからアンインストール可能（`--uninstall` / `--uninstall --quiet` 対応）。
   - アンインストール時は `install_manifest.txt` に基づきインストールしたファイルのみを安全に削除し、プロセス終了直前に環境変数（`FTPDX_CLEANUP_EXE`, `FTPDX_CLEANUP_DIR`）経由の固定 PowerShell スクリプトで自身と空フォルダのみを安全除去（一時 `.cmd` 不使用・コマンドインジェクション防止）。ユーザー設定・ブックマーク（`%AppData%\FTPDX`）は既定で保護され、チェックを入れた場合のみリパースポイント判定のうえ削除。

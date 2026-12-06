@@ -98,7 +98,7 @@
   - Create Start Menu shortcuts (FTPDX + Uninstaller).
   - Launch FTPDX automatically when Windows starts (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run\FTPDX`).
   - Launch FTPDX after installation completes.
-- **Bilingual Setup UI**: Auto-detects Windows locale with a live Japanese/English toggle button.
+- **Unified Rich Setup UI (v0.6.4)**: Matches the main app `ThemeManager` Light/Dark palette with Sun/Moon theme toggle (including Windows 10/11 dark title bar) and Globe JA/EN switcher, 3-step indicator (`Configure` → `Install` → `Complete`), live path & free-space validation, upgrade detection, custom smooth progress bar with live log, and a dedicated completion screen with **Open Installation Folder**.
 - **Windows Apps & Features Integration & Safe Uninstaller**:
   - Registers under `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\FTPDX` supporting both GUI (`--uninstall`) and silent (`--uninstall --quiet`) removal.
   - Removes only tracked installed files via `install_manifest.txt` and invokes a fixed PowerShell cleanup script via environment variables (`FTPDX_CLEANUP_EXE`, `FTPDX_CLEANUP_DIR`) right before exit to remove the uninstaller and empty install directory (zero temp `.cmd` files, immune to shell injection). User bookmarks/settings (`%AppData%\FTPDX`) are preserved by default and checked for reparse points before deletion.

@@ -1,87 +1,736 @@
-using System;
+﻿using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Drawing.Text;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 
 namespace FTPDX.Setup;
 
+internal record SetupTheme(
+    bool IsDark,
+    Color BgWindow,
+    Color BgCard,
+    Color BgSubPanel,
+    Color BgHeaderStart,
+    Color BgHeaderEnd,
+    Color BgInput,
+    Color BgBadge,
+    Color TextPrimary,
+    Color TextSecondary,
+    Color TextMuted,
+    Color AccentPrimary,
+    Color AccentSuccess,
+    Color AccentDanger,
+    Color AccentWarning,
+    Color BorderColor,
+    Color BorderSubtle,
+    Color ButtonBg,
+    Color ButtonHover,
+    Color RowHover
+);
+
+internal static class SetupVisuals
+{
+    public static readonly SetupTheme Light = new(
+        IsDark: false,
+        BgWindow: Color.FromArgb(240, 244, 249),
+        BgCard: Color.FromArgb(255, 255, 255),
+        BgSubPanel: Color.FromArgb(246, 248, 252),
+        BgHeaderStart: Color.FromArgb(232, 240, 252),
+        BgHeaderEnd: Color.FromArgb(245, 248, 255),
+        BgInput: Color.FromArgb(255, 255, 255),
+        BgBadge: Color.FromArgb(219, 234, 254),
+        TextPrimary: Color.FromArgb(22, 30, 46),
+        TextSecondary: Color.FromArgb(88, 102, 124),
+        TextMuted: Color.FromArgb(124, 138, 160),
+        AccentPrimary: Color.FromArgb(37, 99, 235),
+        AccentSuccess: Color.FromArgb(22, 163, 74),
+        AccentDanger: Color.FromArgb(220, 38, 38),
+        AccentWarning: Color.FromArgb(217, 119, 6),
+        BorderColor: Color.FromArgb(203, 213, 225),
+        BorderSubtle: Color.FromArgb(226, 232, 240),
+        ButtonBg: Color.FromArgb(244, 247, 251),
+        ButtonHover: Color.FromArgb(226, 234, 245),
+        RowHover: Color.FromArgb(242, 247, 255)
+    );
+
+    public static readonly SetupTheme Dark = new(
+        IsDark: true,
+        BgWindow: Color.FromArgb(20, 22, 28),
+        BgCard: Color.FromArgb(29, 32, 41),
+        BgSubPanel: Color.FromArgb(35, 39, 49),
+        BgHeaderStart: Color.FromArgb(30, 38, 56),
+        BgHeaderEnd: Color.FromArgb(24, 28, 38),
+        BgInput: Color.FromArgb(43, 47, 59),
+        BgBadge: Color.FromArgb(37, 54, 86),
+        TextPrimary: Color.FromArgb(236, 240, 246),
+        TextSecondary: Color.FromArgb(156, 166, 182),
+        TextMuted: Color.FromArgb(120, 130, 148),
+        AccentPrimary: Color.FromArgb(59, 130, 246),
+        AccentSuccess: Color.FromArgb(34, 197, 94),
+        AccentDanger: Color.FromArgb(239, 68, 68),
+        AccentWarning: Color.FromArgb(245, 158, 11),
+        BorderColor: Color.FromArgb(56, 62, 77),
+        BorderSubtle: Color.FromArgb(46, 52, 66),
+        ButtonBg: Color.FromArgb(48, 54, 68),
+        ButtonHover: Color.FromArgb(63, 71, 89),
+        RowHover: Color.FromArgb(37, 43, 56)
+    );
+
+    public static GraphicsPath CreateRoundedRect(RectangleF bounds, float radius)
+    {
+        float w = Math.Max(2f, bounds.Width);
+        float h = Math.Max(2f, bounds.Height);
+        float r = Math.Max(1f, Math.Min(radius, Math.Min(w, h) / 2f));
+        float d = r * 2f;
+
+        var path = new GraphicsPath();
+        path.AddArc(bounds.X, bounds.Y, d, d, 180, 90);
+        path.AddArc(bounds.X + w - d, bounds.Y, d, d, 270, 90);
+        path.AddArc(bounds.X + w - d, bounds.Y + h - d, d, d, 0, 90);
+        path.AddArc(bounds.X, bounds.Y + h - d, d, d, 90, 90);
+        path.CloseFigure();
+        return path;
+    }
+
+    public static Bitmap CreateBrandEmblem(bool uninstallMode, int size = 48)
+    {
+        int dim = Math.Clamp(size, 24, 96);
+        var bmp = new Bitmap(dim, dim);
+        using var g = Graphics.FromImage(bmp);
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+        g.Clear(Color.Transparent);
+        g.ScaleTransform(dim / 48f, dim / 48f);
+
+        Color c1 = uninstallMode ? Color.FromArgb(239, 68, 68) : Color.FromArgb(37, 99, 235);
+        Color c2 = uninstallMode ? Color.FromArgb(185, 28, 28) : Color.FromArgb(29, 78, 216);
+
+        var rect = new RectangleF(2, 2, 44, 44);
+        using var bgPath = CreateRoundedRect(rect, 12);
+        using var bgBrush = new LinearGradientBrush(rect, c1, c2, 135f);
+        g.FillPath(bgBrush, bgPath);
+
+        var glossRect = new RectangleF(3, 3, 42, 20);
+        using var glossPath = CreateRoundedRect(glossRect, 11);
+        using var glossBrush = new LinearGradientBrush(
+            glossRect,
+            Color.FromArgb(52, 255, 255, 255),
+            Color.FromArgb(0, 255, 255, 255),
+            90f);
+        g.FillPath(glossBrush, glossPath);
+
+        using var pen = new Pen(Color.White, 2.8f)
+        {
+            StartCap = LineCap.Round,
+            EndCap = LineCap.Round,
+            LineJoin = LineJoin.Round
+        };
+
+        if (!uninstallMode)
+        {
+            // 双方向並列転送（FTPDX シンボル）
+            g.DrawLine(pen, 13, 18, 35, 18);
+            g.DrawLine(pen, 29, 12.5f, 35, 18);
+            g.DrawLine(pen, 29, 23.5f, 35, 18);
+
+            g.DrawLine(pen, 35, 30, 13, 30);
+            g.DrawLine(pen, 19, 24.5f, 13, 30);
+            g.DrawLine(pen, 19, 35.5f, 13, 30);
+        }
+        else
+        {
+            // クリーンアンインストールシンボル
+            g.DrawLine(pen, 15, 16, 33, 16);
+            g.DrawLine(pen, 20, 12.5f, 28, 12.5f);
+            g.DrawRectangle(pen, 17, 16, 14, 18);
+            using var innerPen = new Pen(Color.FromArgb(235, 255, 255, 255), 2.1f)
+            {
+                StartCap = LineCap.Round,
+                EndCap = LineCap.Round
+            };
+            g.DrawLine(innerPen, 21.5f, 20.5f, 21.5f, 29.5f);
+            g.DrawLine(innerPen, 26.5f, 20.5f, 26.5f, 29.5f);
+        }
+
+        return bmp;
+    }
+
+    public static Bitmap CreateSunIcon(bool isDarkTheme, bool isActive, int size = 16)
+    {
+        int dim = Math.Clamp(size, 16, 48);
+        var bmp = new Bitmap(dim, dim);
+        using var g = Graphics.FromImage(bmp);
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+        g.Clear(Color.Transparent);
+        if (dim != 16) g.ScaleTransform(dim / 16f, dim / 16f);
+
+        Color sunColor = isActive
+            ? Color.FromArgb(234, 148, 12)
+            : (isDarkTheme ? Color.FromArgb(172, 182, 198) : Color.FromArgb(135, 148, 168));
+        Color coreColor = isActive ? Color.FromArgb(250, 192, 36) : sunColor;
+
+        using var rayPen = new Pen(sunColor, 1.5f) { StartCap = LineCap.Round, EndCap = LineCap.Round };
+        using var coreBrush = new SolidBrush(coreColor);
+        using var corePen = new Pen(sunColor, 1.1f);
+
+        float cx = 7.5f, cy = 7.5f;
+        for (int i = 0; i < 8; i++)
+        {
+            double rad = i * Math.PI / 4.0;
+            g.DrawLine(
+                rayPen,
+                cx + (float)(Math.Cos(rad) * 4.7),
+                cy + (float)(Math.Sin(rad) * 4.7),
+                cx + (float)(Math.Cos(rad) * 6.8),
+                cy + (float)(Math.Sin(rad) * 6.8));
+        }
+        g.FillEllipse(coreBrush, cx - 3.1f, cy - 3.1f, 6.2f, 6.2f);
+        g.DrawEllipse(corePen, cx - 3.1f, cy - 3.1f, 6.2f, 6.2f);
+        return bmp;
+    }
+
+    public static Bitmap CreateMoonIcon(bool isDarkTheme, bool isActive, int size = 16)
+    {
+        int dim = Math.Clamp(size, 16, 48);
+        var bmp = new Bitmap(dim, dim);
+        using var g = Graphics.FromImage(bmp);
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+        g.Clear(Color.Transparent);
+        if (dim != 16) g.ScaleTransform(dim / 16f, dim / 16f);
+
+        Color moonColor = isActive
+            ? Color.FromArgb(147, 197, 253)
+            : (isDarkTheme ? Color.FromArgb(172, 182, 198) : Color.FromArgb(75, 92, 122));
+
+        using var brush = new SolidBrush(moonColor);
+        g.FillEllipse(brush, 2.2f, 2.0f, 11.4f, 11.4f);
+
+        g.CompositingMode = CompositingMode.SourceCopy;
+        using var erase = new SolidBrush(Color.Transparent);
+        g.FillEllipse(erase, 6.0f, 0.8f, 9.6f, 9.6f);
+
+        g.CompositingMode = CompositingMode.SourceOver;
+        if (isActive)
+        {
+            using var starBrush = new SolidBrush(Color.FromArgb(250, 204, 21));
+            g.FillEllipse(starBrush, 11.0f, 3.0f, 2.4f, 2.4f);
+        }
+        return bmp;
+    }
+
+    public static Bitmap CreateGlobeIcon(bool isDarkTheme, int size = 16)
+    {
+        int dim = Math.Clamp(size, 16, 48);
+        var bmp = new Bitmap(dim, dim);
+        using var g = Graphics.FromImage(bmp);
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+        g.Clear(Color.Transparent);
+        if (dim != 16) g.ScaleTransform(dim / 16f, dim / 16f);
+
+        Color stroke = isDarkTheme ? Color.FromArgb(147, 197, 253) : Color.FromArgb(37, 99, 235);
+        using var pen = new Pen(stroke, 1.25f);
+        using var thinPen = new Pen(stroke, 1.0f);
+
+        g.DrawEllipse(pen, 2f, 2f, 11.5f, 11.5f);
+        g.DrawEllipse(thinPen, 5.0f, 2f, 5.5f, 11.5f);
+        g.DrawLine(thinPen, 2.2f, 7.75f, 13.3f, 7.75f);
+        g.DrawArc(thinPen, 3.2f, 3.4f, 9.1f, 3.0f, 15, 150);
+        g.DrawArc(thinPen, 3.2f, 9.1f, 9.1f, 3.0f, 195, 150);
+        return bmp;
+    }
+
+    public static Bitmap CreateCompleteIcon(Color accent, int size = 56)
+    {
+        int dim = Math.Clamp(size, 32, 96);
+        var bmp = new Bitmap(dim, dim);
+        using var g = Graphics.FromImage(bmp);
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+        g.Clear(Color.Transparent);
+        g.ScaleTransform(dim / 56f, dim / 56f);
+
+        using var haloBrush = new SolidBrush(Color.FromArgb(34, accent));
+        g.FillEllipse(haloBrush, 2, 2, 52, 52);
+
+        using var circleBrush = new SolidBrush(accent);
+        g.FillEllipse(circleBrush, 9, 9, 38, 38);
+
+        using var checkPen = new Pen(Color.White, 3.6f)
+        {
+            StartCap = LineCap.Round,
+            EndCap = LineCap.Round,
+            LineJoin = LineJoin.Round
+        };
+        g.DrawLines(checkPen, new[]
+        {
+            new PointF(19.5f, 28.5f),
+            new PointF(25.5f, 34.5f),
+            new PointF(37.0f, 22.0f)
+        });
+        return bmp;
+    }
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool DestroyIcon(IntPtr hIcon);
+
+    [DllImport("dwmapi.dll", PreserveSig = true)]
+    private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
+
+    public static Icon CreateWindowIcon(bool uninstallMode)
+    {
+        using var bmp = CreateBrandEmblem(uninstallMode, 32);
+        IntPtr hIcon = bmp.GetHicon();
+        try
+        {
+            using var temp = Icon.FromHandle(hIcon);
+            return (Icon)temp.Clone();
+        }
+        finally
+        {
+            DestroyIcon(hIcon);
+        }
+    }
+
+    public static void ApplyDarkTitleBar(IntPtr hwnd, bool useDark)
+    {
+        if (hwnd == IntPtr.Zero) return;
+        try
+        {
+            int val = useDark ? 1 : 0;
+            const int DwmwaUseImmersiveDarkMode = 20;
+            const int DwmwaUseImmersiveDarkModeBefore20H1 = 19;
+            if (DwmSetWindowAttribute(hwnd, DwmwaUseImmersiveDarkMode, ref val, sizeof(int)) != 0)
+            {
+                DwmSetWindowAttribute(hwnd, DwmwaUseImmersiveDarkModeBefore20H1, ref val, sizeof(int));
+            }
+        }
+        catch { }
+    }
+}
+
+internal sealed class PillLabel : Label
+{
+    public Color PillBackColor { get; set; } = Color.FromArgb(219, 234, 254);
+    public Color PillForeColor { get; set; } = Color.FromArgb(37, 99, 235);
+
+    public PillLabel()
+    {
+        AutoSize = true;
+        BackColor = Color.Transparent;
+        Padding = new Padding(8, 2, 8, 2);
+        SetStyle(ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw | ControlStyles.UserPaint, true);
+    }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        if (Width <= 2 || Height <= 2) return;
+        var g = e.Graphics;
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
+
+        var rect = new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f);
+        using var path = SetupVisuals.CreateRoundedRect(rect, Height / 2f);
+        using var fill = new SolidBrush(PillBackColor);
+        g.FillPath(fill, path);
+
+        TextRenderer.DrawText(
+            g,
+            Text,
+            Font,
+            ClientRectangle,
+            PillForeColor,
+            TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+    }
+}
+
+internal sealed class RoundedCardPanel : Panel
+{
+    public Color CardBackColor { get; set; } = Color.White;
+    public Color CardBorderColor { get; set; } = Color.FromArgb(203, 213, 225);
+    public int CornerRadius { get; set; } = 10;
+
+    public RoundedCardPanel()
+    {
+        DoubleBuffered = true;
+        SetStyle(
+            ControlStyles.AllPaintingInWmPaint |
+            ControlStyles.OptimizedDoubleBuffer |
+            ControlStyles.ResizeRedraw |
+            ControlStyles.UserPaint,
+            true);
+        Padding = new Padding(16, 13, 16, 13);
+    }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        base.OnPaint(e);
+        if (Width <= 2 || Height <= 2) return;
+
+        var g = e.Graphics;
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+
+        var rect = new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f);
+        using var path = SetupVisuals.CreateRoundedRect(rect, CornerRadius);
+        using var fill = new SolidBrush(CardBackColor);
+        using var border = new Pen(CardBorderColor, 1f);
+        g.FillPath(fill, path);
+        g.DrawPath(border, path);
+    }
+}
+
+internal sealed class SmoothProgressBar : Control
+{
+    private int _value;
+    private bool _indeterminate;
+    private float _marqueeOffset;
+    private readonly System.Windows.Forms.Timer _animTimer;
+
+    public Color TrackColor { get; set; } = Color.FromArgb(226, 232, 240);
+    public Color FillStartColor { get; set; } = Color.FromArgb(37, 99, 235);
+    public Color FillEndColor { get; set; } = Color.FromArgb(59, 130, 246);
+
+    public int Value
+    {
+        get => _value;
+        set
+        {
+            int clamped = Math.Clamp(value, 0, 100);
+            if (_value != clamped)
+            {
+                _value = clamped;
+                Invalidate();
+            }
+        }
+    }
+
+    public bool Indeterminate
+    {
+        get => _indeterminate;
+        set
+        {
+            if (_indeterminate == value) return;
+            _indeterminate = value;
+            if (_indeterminate) _animTimer.Start();
+            else _animTimer.Stop();
+            Invalidate();
+        }
+    }
+
+    public SmoothProgressBar()
+    {
+        DoubleBuffered = true;
+        SetStyle(
+            ControlStyles.AllPaintingInWmPaint |
+            ControlStyles.OptimizedDoubleBuffer |
+            ControlStyles.ResizeRedraw |
+            ControlStyles.UserPaint,
+            true);
+        Height = 14;
+        _animTimer = new System.Windows.Forms.Timer { Interval = 24 };
+        _animTimer.Tick += (_, _) =>
+        {
+            _marqueeOffset += 0.035f;
+            if (_marqueeOffset > 1.35f) _marqueeOffset = -0.35f;
+            Invalidate();
+        };
+    }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        if (Width <= 4 || Height <= 4) return;
+
+        var g = e.Graphics;
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.Clear(Parent?.BackColor ?? Color.White);
+
+        var trackRect = new RectangleF(0.5f, 1.5f, Width - 1.5f, Height - 3f);
+        float radius = trackRect.Height / 2f;
+
+        using var trackPath = SetupVisuals.CreateRoundedRect(trackRect, radius);
+        using var trackBrush = new SolidBrush(TrackColor);
+        g.FillPath(trackBrush, trackPath);
+
+        if (_indeterminate)
+        {
+            g.SetClip(trackPath);
+            float segW = Math.Max(12f, trackRect.Width * 0.34f);
+            float segX = _marqueeOffset * trackRect.Width;
+            var segRect = new RectangleF(segX, trackRect.Y, segW, trackRect.Height);
+            using var segPath = SetupVisuals.CreateRoundedRect(segRect, radius);
+            using var segBrush = new LinearGradientBrush(segRect, FillStartColor, FillEndColor, 0f);
+            g.FillPath(segBrush, segPath);
+            g.ResetClip();
+        }
+        else if (_value > 0)
+        {
+            float fillW = trackRect.Width * (_value / 100f);
+            if (fillW >= 2f)
+            {
+                g.SetClip(trackPath);
+                var fillRect = new RectangleF(trackRect.X, trackRect.Y, Math.Max(trackRect.Height, fillW), trackRect.Height);
+                using var fillPath = SetupVisuals.CreateRoundedRect(fillRect, radius);
+                using var fillBrush = new LinearGradientBrush(fillRect, FillStartColor, FillEndColor, 0f);
+                g.FillPath(fillBrush, fillPath);
+                g.ResetClip();
+            }
+        }
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing) _animTimer.Dispose();
+        base.Dispose(disposing);
+    }
+}
+
+internal sealed class StepIndicatorBar : Control
+{
+    public string[] StepLabels { get; set; } = { "設定", "インストール", "完了" };
+    public int ActiveStep { get; set; }
+    public SetupTheme Theme { get; set; } = SetupVisuals.Light;
+    public Color AccentColor { get; set; } = SetupVisuals.Light.AccentPrimary;
+
+    public StepIndicatorBar()
+    {
+        DoubleBuffered = true;
+        SetStyle(
+            ControlStyles.AllPaintingInWmPaint |
+            ControlStyles.OptimizedDoubleBuffer |
+            ControlStyles.ResizeRedraw |
+            ControlStyles.UserPaint,
+            true);
+        Height = 42;
+    }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        if (Width <= 10 || Height <= 10) return;
+
+        var g = e.Graphics;
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
+        g.Clear(Theme.BgSubPanel);
+
+        using var bottomPen = new Pen(Theme.BorderSubtle, 1f);
+        g.DrawLine(bottomPen, 0, Height - 1, Width, Height - 1);
+
+        int count = Math.Max(1, StepLabels.Length);
+        int padX = 22;
+        float usableW = Math.Max(100f, Width - padX * 2f);
+        float stepSpan = usableW / count;
+        float cy = Height / 2f;
+
+        using var boldFont = new Font(Font, FontStyle.Bold);
+        using var numFont = new Font(Font.FontFamily, 8.2f, FontStyle.Bold);
+
+        for (int i = 0; i < count; i++)
+        {
+            bool isDone = i < ActiveStep;
+            bool isCurrent = i == ActiveStep;
+
+            float xStart = padX + i * stepSpan;
+            float circleD = 20f;
+            var circleRect = new RectangleF(xStart + 2f, cy - circleD / 2f, circleD, circleD);
+
+            Color circleFill = isDone
+                ? Theme.AccentSuccess
+                : (isCurrent ? AccentColor : Theme.BgCard);
+            Color circleBorder = isDone
+                ? Theme.AccentSuccess
+                : (isCurrent ? AccentColor : Theme.BorderColor);
+
+            using (var b = new SolidBrush(circleFill))
+                g.FillEllipse(b, circleRect);
+            using (var p = new Pen(circleBorder, 1.3f))
+                g.DrawEllipse(p, circleRect);
+
+            string badgeText = isDone ? "✓" : (i + 1).ToString();
+            Color numColor = (isDone || isCurrent) ? Color.White : Theme.TextMuted;
+            TextRenderer.DrawText(
+                g,
+                badgeText,
+                numFont,
+                Rectangle.Round(circleRect),
+                numColor,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+
+            int textX = (int)(circleRect.Right + 8f);
+            int textW = (int)Math.Max(40f, stepSpan - circleD - 34f);
+            var labelRect = new Rectangle(textX, 0, textW, Height);
+            Color lblColor = isCurrent ? Theme.TextPrimary : (isDone ? Theme.TextSecondary : Theme.TextMuted);
+            TextRenderer.DrawText(
+                g,
+                StepLabels[i],
+                isCurrent ? boldFont : Font,
+                labelRect,
+                lblColor,
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
+
+            if (i < count - 1)
+            {
+                float lineX1 = xStart + stepSpan - 22f;
+                float lineX2 = xStart + stepSpan - 4f;
+                if (lineX2 > lineX1)
+                {
+                    using var connPen = new Pen(isDone ? Theme.AccentSuccess : Theme.BorderColor, 1.6f)
+                    {
+                        StartCap = LineCap.Round,
+                        EndCap = LineCap.Round
+                    };
+                    g.DrawLine(connPen, lineX1, cy, lineX2, cy);
+                }
+            }
+        }
+    }
+}
+
 public class SetupForm : Form
 {
+    private enum SetupStage { Configure, Running, Completed }
+
     private readonly bool _uninstallMode;
-    private bool _isJapanese;
-    private bool _isBusy;
     private readonly bool _hasPayload;
+    private readonly long _estimatedRequiredBytes;
+    private bool _isJapanese;
+    private bool _isDarkTheme;
+    private bool _isBusy;
+    private SetupStage _stage = SetupStage.Configure;
+    private string _completedInstallDir = "";
+    private UninstallOutcome? _uninstallOutcome;
+    private bool _launchOnFinish;
+
+    private SetupTheme Theme => _isDarkTheme ? SetupVisuals.Dark : SetupVisuals.Light;
+    private Color ActiveAccent => _uninstallMode ? Theme.AccentDanger : Theme.AccentPrimary;
+
     private Font? _titleFont;
+    private Font? _sectionFont;
     private Font? _boldFont;
+    private Font? _smallFont;
     private Font? _monoFont;
+    private Bitmap? _emblemBitmap;
+    private Bitmap? _completeBitmap;
+    private Bitmap? _sunBitmap;
+    private Bitmap? _moonBitmap;
+    private Bitmap? _globeBitmap;
+    private Icon? _windowIcon;
+    private readonly ToolTip _toolTip = new() { AutoPopDelay = 5000, InitialDelay = 300, ReshowDelay = 100 };
 
-    private readonly Color _bgPanel = Color.White;
-    private readonly Color _bgBanner = Color.FromArgb(232, 240, 252);
-    private readonly Color _bgSub = Color.FromArgb(246, 248, 252);
-    private readonly Color _textPrimary = Color.FromArgb(22, 30, 46);
-    private readonly Color _textSecondary = Color.FromArgb(88, 102, 124);
-    private readonly Color _accentPrimary = Color.FromArgb(37, 99, 235);
-    private readonly Color _accentDanger = Color.FromArgb(220, 38, 38);
-    private readonly Color _borderColor = Color.FromArgb(203, 213, 225);
+    // Header & chrome
+    private readonly Panel _headerPanel = new() { Dock = DockStyle.Top, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink };
+    private readonly PictureBox _picEmblem = new() { Size = new Size(48, 48), SizeMode = PictureBoxSizeMode.Zoom, BackColor = Color.Transparent };
+    private readonly Label _lblTitle = new() { AutoSize = true, BackColor = Color.Transparent };
+    private readonly PillLabel _lblVersionBadge = new();
+    private readonly PillLabel _lblModeBadge = new();
+    private readonly Label _lblSubtitle = new() { AutoSize = true, BackColor = Color.Transparent };
+    private readonly Button _btnThemeLight = new() { Size = new Size(32, 28) };
+    private readonly Button _btnThemeDark = new() { Size = new Size(32, 28) };
+    private readonly Button _btnLang = new() { Height = 28, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink };
+    private readonly StepIndicatorBar _stepBar = new() { Dock = DockStyle.Top, Height = 42 };
 
-    private readonly Label _lblTitle = new() { AutoSize = true };
-    private readonly Label _lblSubtitle = new() { AutoSize = true };
-    private readonly Button _btnLang = new() { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink };
+    private readonly Panel _contentHost = new() { Dock = DockStyle.Fill, Padding = new Padding(20, 14, 20, 10) };
+    private readonly Panel _footerPanel = new() { Dock = DockStyle.Bottom, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Padding = new Padding(20, 12, 20, 12) };
+    private readonly Label _lblFooterHint = new() { AutoSize = true, BackColor = Color.Transparent };
+    private readonly Button _btnSecondary = new() { Height = 36, MinimumSize = new Size(104, 36), AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink };
+    private readonly Button _btnPrimary = new() { Height = 36, MinimumSize = new Size(152, 36), AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink };
 
-    // Install controls
-    private readonly Label _lblDirCaption = new() { AutoSize = true };
-    private readonly TextBox _txtInstallDir = new() { Anchor = AnchorStyles.Left | AnchorStyles.Right };
-    private readonly Button _btnBrowse = new() { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink };
-    private readonly Label _lblOptionsCaption = new() { AutoSize = true };
-    private readonly CheckBox _chkDesktop = new() { AutoSize = true, Checked = true };
-    private readonly CheckBox _chkStartMenu = new() { AutoSize = true, Checked = true };
-    private readonly CheckBox _chkStartup = new() { AutoSize = true, Checked = false };
-    private readonly CheckBox _chkLaunchAfter = new() { AutoSize = true, Checked = true };
-    private readonly Label _lblPortableNote = new() { AutoSize = true };
+    // Stage 1: Configure (Install)
+    private readonly TableLayoutPanel _pageConfigureInstall = new() { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 3, Margin = Padding.Empty, Padding = Padding.Empty };
+    private readonly RoundedCardPanel _cardDir = new() { Dock = DockStyle.Fill, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Margin = new Padding(0, 0, 0, 12) };
+    private readonly Label _lblDirCaption = new() { AutoSize = true, BackColor = Color.Transparent };
+    private readonly TextBox _txtInstallDir = new() { BorderStyle = BorderStyle.FixedSingle, Dock = DockStyle.Fill };
+    private readonly Button _btnBrowse = new() { Height = 28, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink };
+    private readonly Button _btnResetDir = new() { Height = 28, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink };
+    private readonly Label _lblDirStatus = new() { AutoSize = true, BackColor = Color.Transparent };
 
-    // Uninstall controls
-    private readonly Label _lblUninstallDesc = new() { AutoSize = true };
-    private readonly Label _lblUninstallDir = new() { AutoSize = true };
-    private readonly CheckBox _chkRemoveUserData = new() { AutoSize = true, Checked = false };
+    private readonly RoundedCardPanel _cardOptions = new() { Dock = DockStyle.Fill, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Margin = new Padding(0, 0, 0, 8) };
+    private readonly Label _lblOptionsCaption = new() { AutoSize = true, BackColor = Color.Transparent };
+    private readonly CheckBox _chkDesktop = new() { AutoSize = true, Checked = true, BackColor = Color.Transparent };
+    private readonly Label _lblDesktopHint = new() { AutoSize = true, BackColor = Color.Transparent };
+    private readonly CheckBox _chkStartMenu = new() { AutoSize = true, Checked = true, BackColor = Color.Transparent };
+    private readonly Label _lblStartMenuHint = new() { AutoSize = true, BackColor = Color.Transparent };
+    private readonly CheckBox _chkStartup = new() { AutoSize = true, Checked = false, BackColor = Color.Transparent };
+    private readonly Label _lblStartupHint = new() { AutoSize = true, BackColor = Color.Transparent };
+    private readonly CheckBox _chkLaunchAfter = new() { AutoSize = true, Checked = true, BackColor = Color.Transparent };
+    private readonly Label _lblLaunchHint = new() { AutoSize = true, BackColor = Color.Transparent };
+    private readonly Label _lblPortableNote = new() { AutoSize = true, BackColor = Color.Transparent };
 
-    // Common progress & footer
-    private readonly ProgressBar _progress = new() { Dock = DockStyle.Top, Height = 14, Minimum = 0, Maximum = 100 };
-    private readonly Label _lblStatus = new() { AutoSize = true };
-    private readonly Button _btnAction = new() { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink };
-    private readonly Button _btnClose = new() { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink };
+    // Stage 1: Configure (Uninstall)
+    private readonly TableLayoutPanel _pageConfigureUninstall = new() { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 3, Margin = Padding.Empty, Padding = Padding.Empty };
+    private readonly RoundedCardPanel _cardUninstallTarget = new() { Dock = DockStyle.Fill, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Margin = new Padding(0, 0, 0, 12) };
+    private readonly Label _lblUninstallCaption = new() { AutoSize = true, BackColor = Color.Transparent };
+    private readonly Label _lblUninstallDesc = new() { AutoSize = true, BackColor = Color.Transparent };
+    private readonly Panel _pnlUninstallDirBox = new() { Dock = DockStyle.Fill, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Padding = new Padding(10, 7, 10, 7) };
+    private readonly Label _lblUninstallDir = new() { AutoSize = true, BackColor = Color.Transparent };
+
+    private readonly RoundedCardPanel _cardUninstallData = new() { Dock = DockStyle.Fill, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Margin = Padding.Empty };
+    private readonly Label _lblUninstallDataCaption = new() { AutoSize = true, BackColor = Color.Transparent };
+    private readonly CheckBox _chkRemoveUserData = new() { AutoSize = true, Checked = false, BackColor = Color.Transparent };
+    private readonly Label _lblRemoveUserDataHint = new() { AutoSize = true, BackColor = Color.Transparent };
+    private readonly Label _lblUninstallSafeNote = new() { AutoSize = true, BackColor = Color.Transparent };
+
+    // Stage 2: Running
+    private readonly Panel _pageRunning = new() { Dock = DockStyle.Fill, Padding = Padding.Empty };
+    private readonly RoundedCardPanel _cardProgress = new() { Dock = DockStyle.Fill };
+    private readonly Label _lblProgressHeading = new() { AutoSize = true, BackColor = Color.Transparent };
+    private readonly Label _lblProgressPercent = new() { AutoSize = true, BackColor = Color.Transparent };
+    private readonly SmoothProgressBar _progressBar = new() { Dock = DockStyle.Fill, Height = 14 };
+    private readonly Label _lblProgressDetail = new() { AutoSize = true, BackColor = Color.Transparent };
+    private readonly TextBox _txtLog = new()
+    {
+        Dock = DockStyle.Fill,
+        Multiline = true,
+        ReadOnly = true,
+        ScrollBars = ScrollBars.Vertical,
+        BorderStyle = BorderStyle.FixedSingle,
+        WordWrap = false
+    };
+
+    // Stage 3: Completed
+    private readonly Panel _pageCompleted = new() { Dock = DockStyle.Fill, Padding = Padding.Empty };
+    private readonly RoundedCardPanel _cardCompleted = new() { Dock = DockStyle.Fill };
+    private readonly PictureBox _picComplete = new() { Size = new Size(56, 56), SizeMode = PictureBoxSizeMode.Zoom, BackColor = Color.Transparent };
+    private readonly Label _lblCompleteTitle = new() { AutoSize = true, BackColor = Color.Transparent };
+    private readonly Label _lblCompleteBody = new() { AutoSize = true, BackColor = Color.Transparent };
+    private readonly Label _lblCompletePathCaption = new() { AutoSize = true, BackColor = Color.Transparent };
+    private readonly Panel _pnlCompletePathBox = new() { Dock = DockStyle.Fill, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Padding = new Padding(10, 8, 10, 8) };
+    private readonly Label _lblCompletePath = new() { AutoSize = true, BackColor = Color.Transparent };
+    private readonly Button _btnOpenFolder = new() { Height = 32, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink };
+    private readonly CheckBox _chkFinishLaunch = new() { AutoSize = true, Checked = true, BackColor = Color.Transparent };
+
+    private readonly List<Control> _optionRows = new();
 
     public SetupForm(bool uninstallMode, bool isJapanese)
     {
         _uninstallMode = uninstallMode;
         _isJapanese = isJapanese;
+        _isDarkTheme = InstallerEngine.ReadPreferredDarkTheme();
+        _hasPayload = InstallerEngine.HasEmbeddedPayload();
+        _estimatedRequiredBytes = InstallerEngine.GetEstimatedRequiredBytes();
 
         AutoScaleMode = AutoScaleMode.Dpi;
         Font = new Font("Meiryo UI", 9.5f);
-        BackColor = _bgPanel;
-        ForeColor = _textPrimary;
         FormBorderStyle = FormBorderStyle.FixedDialog;
         MaximizeBox = false;
         StartPosition = FormStartPosition.CenterScreen;
-        MinimumSize = new Size(560, 0);
-        AutoSize = true;
-        AutoSizeMode = AutoSizeMode.GrowAndShrink;
+        ClientSize = new Size(660, 595);
 
-        _hasPayload = InstallerEngine.HasEmbeddedPayload();
-        _titleFont = new Font(Font.FontFamily, 13f, FontStyle.Bold);
+        _titleFont = new Font(Font.FontFamily, 14f, FontStyle.Bold);
+        _sectionFont = new Font(Font.FontFamily, 10f, FontStyle.Bold);
         _boldFont = new Font(Font, FontStyle.Bold);
-        _monoFont = new Font("Consolas", 9.5f);
+        _smallFont = new Font(Font.FontFamily, 8.5f);
+        _monoFont = new Font("Consolas", 9.2f);
 
-        _lblTitle.Font = _titleFont;
-        _lblTitle.ForeColor = _textPrimary;
-        _lblSubtitle.ForeColor = _textSecondary;
-        _lblDirCaption.Font = _boldFont;
-        _lblOptionsCaption.Font = _boldFont;
-        _lblUninstallDir.Font = _monoFont;
-        _lblUninstallDir.ForeColor = _textSecondary;
-        _lblPortableNote.ForeColor = _textSecondary;
-        _lblStatus.ForeColor = _textSecondary;
+        _windowIcon = SetupVisuals.CreateWindowIcon(_uninstallMode);
+        Icon = _windowIcon;
 
         _txtInstallDir.Text = InstallerEngine.ResolveExistingInstallDir();
         if (string.IsNullOrWhiteSpace(_txtInstallDir.Text))
@@ -94,209 +743,537 @@ public class SetupForm : Form
 
         BuildUi();
         BindEvents();
+        ApplyTheme();
         ApplyLocalization();
+        SwitchStage(SetupStage.Configure);
     }
 
-    private void StyleFlatButton(Button btn, Color? accent = null)
+    protected override void OnHandleCreated(EventArgs e)
     {
-        btn.FlatStyle = FlatStyle.Flat;
-        btn.FlatAppearance.BorderSize = 1;
-        btn.UseVisualStyleBackColor = false;
-        btn.Cursor = Cursors.Hand;
-        btn.Padding = new Padding(12, 4, 12, 4);
-        btn.Margin = new Padding(4, 2, 4, 2);
-
-        if (!btn.Enabled)
-        {
-            btn.Cursor = Cursors.Default;
-            btn.BackColor = Color.FromArgb(224, 230, 238);
-            btn.ForeColor = Color.FromArgb(142, 152, 168);
-            btn.FlatAppearance.BorderColor = Color.FromArgb(204, 212, 224);
-            btn.FlatAppearance.MouseOverBackColor = btn.BackColor;
-            if (accent.HasValue && _boldFont != null) btn.Font = _boldFont;
-            return;
-        }
-
-        if (accent.HasValue)
-        {
-            btn.BackColor = accent.Value;
-            btn.ForeColor = Color.White;
-            btn.FlatAppearance.BorderColor = accent.Value;
-            btn.FlatAppearance.MouseOverBackColor = ControlPaint.Light(accent.Value, 0.14f);
-            if (_boldFont != null) btn.Font = _boldFont;
-        }
-        else
-        {
-            btn.BackColor = _bgSub;
-            btn.ForeColor = _textPrimary;
-            btn.FlatAppearance.BorderColor = _borderColor;
-            btn.FlatAppearance.MouseOverBackColor = Color.FromArgb(226, 234, 245);
-        }
+        base.OnHandleCreated(e);
+        SetupVisuals.ApplyDarkTitleBar(Handle, _isDarkTheme);
     }
 
     private void BuildUi()
     {
         SuspendLayout();
 
-        var root = new TableLayoutPanel
+        // 1. Header Banner (Gradient + Brand Emblem + Badges + Theme/Lang Switcher)
+        _headerPanel.Paint += (_, e) =>
+        {
+            if (_headerPanel.Width <= 0 || _headerPanel.Height <= 0) return;
+            var g = e.Graphics;
+            using var brush = new LinearGradientBrush(
+                _headerPanel.ClientRectangle,
+                Theme.BgHeaderStart,
+                Theme.BgHeaderEnd,
+                0f);
+            g.FillRectangle(brush, _headerPanel.ClientRectangle);
+            using var pen = new Pen(Theme.BorderSubtle, 1f);
+            g.DrawLine(pen, 0, _headerPanel.Height - 1, _headerPanel.Width, _headerPanel.Height - 1);
+        };
+
+        var headerGrid = new TableLayoutPanel
         {
             Dock = DockStyle.Fill,
             AutoSize = true,
             AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            BackColor = Color.Transparent,
+            ColumnCount = 3,
+            RowCount = 2,
+            Padding = new Padding(20, 14, 18, 14),
+            Margin = Padding.Empty
+        };
+        headerGrid.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        headerGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        headerGrid.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        headerGrid.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        headerGrid.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+
+        _picEmblem.Margin = new Padding(0, 2, 14, 2);
+
+        var titleFlow = new FlowLayoutPanel
+        {
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            FlowDirection = FlowDirection.LeftToRight,
+            WrapContents = false,
+            BackColor = Color.Transparent,
+            Margin = new Padding(0, 0, 8, 2),
+            Padding = Padding.Empty
+        };
+        _lblTitle.Font = _titleFont;
+        _lblTitle.Margin = new Padding(0, 0, 8, 0);
+        _lblVersionBadge.Font = _smallFont;
+        _lblVersionBadge.Margin = new Padding(0, 4, 6, 0);
+        _lblModeBadge.Font = _smallFont;
+        _lblModeBadge.Margin = new Padding(0, 4, 0, 0);
+        titleFlow.Controls.Add(_lblTitle);
+        titleFlow.Controls.Add(_lblVersionBadge);
+        titleFlow.Controls.Add(_lblModeBadge);
+
+        _lblSubtitle.Font = _smallFont;
+        _lblSubtitle.MaximumSize = new Size(400, 0);
+        _lblSubtitle.Margin = new Padding(2, 2, 8, 0);
+
+        var rightControls = new FlowLayoutPanel
+        {
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            FlowDirection = FlowDirection.LeftToRight,
+            WrapContents = false,
+            BackColor = Color.Transparent,
+            Anchor = AnchorStyles.Top | AnchorStyles.Right,
+            Margin = new Padding(4, 2, 0, 0),
+            Padding = Padding.Empty
+        };
+        _btnThemeLight.Margin = new Padding(0, 0, 4, 0);
+        _btnThemeDark.Margin = new Padding(0, 0, 8, 0);
+        _btnLang.Margin = Padding.Empty;
+        _btnLang.Padding = new Padding(8, 0, 8, 0);
+        _btnLang.TextImageRelation = TextImageRelation.ImageBeforeText;
+        _btnLang.ImageAlign = ContentAlignment.MiddleLeft;
+        rightControls.Controls.Add(_btnThemeLight);
+        rightControls.Controls.Add(_btnThemeDark);
+        rightControls.Controls.Add(_btnLang);
+
+        headerGrid.Controls.Add(_picEmblem, 0, 0);
+        headerGrid.SetRowSpan(_picEmblem, 2);
+        headerGrid.Controls.Add(titleFlow, 1, 0);
+        headerGrid.Controls.Add(_lblSubtitle, 1, 1);
+        headerGrid.Controls.Add(rightControls, 2, 0);
+        headerGrid.SetRowSpan(rightControls, 2);
+        _headerPanel.Controls.Add(headerGrid);
+
+        // 2. Pages
+        BuildConfigureInstallPage();
+        BuildConfigureUninstallPage();
+        BuildRunningPage();
+        BuildCompletedPage();
+
+        _contentHost.Controls.Add(_pageConfigureInstall);
+        _contentHost.Controls.Add(_pageConfigureUninstall);
+        _contentHost.Controls.Add(_pageRunning);
+        _contentHost.Controls.Add(_pageCompleted);
+
+        // 3. Footer
+        _footerPanel.Paint += (_, e) =>
+        {
+            using var pen = new Pen(Theme.BorderSubtle, 1f);
+            e.Graphics.DrawLine(pen, 0, 0, _footerPanel.Width, 0);
+        };
+
+        var footerGrid = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            BackColor = Color.Transparent,
+            ColumnCount = 2,
+            RowCount = 1,
+            Margin = Padding.Empty,
+            Padding = Padding.Empty
+        };
+        footerGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        footerGrid.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        footerGrid.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+
+        _lblFooterHint.Font = _smallFont;
+        _lblFooterHint.Anchor = AnchorStyles.Left;
+        _lblFooterHint.Margin = new Padding(0, 0, 12, 0);
+
+        var footerButtons = new FlowLayoutPanel
+        {
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            FlowDirection = FlowDirection.RightToLeft,
+            WrapContents = false,
+            BackColor = Color.Transparent,
+            Anchor = AnchorStyles.Right,
+            Margin = Padding.Empty,
+            Padding = Padding.Empty
+        };
+        _btnPrimary.Margin = new Padding(10, 0, 0, 0);
+        _btnPrimary.Padding = new Padding(16, 0, 16, 0);
+        _btnSecondary.Margin = Padding.Empty;
+        _btnSecondary.Padding = new Padding(14, 0, 14, 0);
+        footerButtons.Controls.Add(_btnPrimary);
+        footerButtons.Controls.Add(_btnSecondary);
+
+        footerGrid.Controls.Add(_lblFooterHint, 0, 0);
+        footerGrid.Controls.Add(footerButtons, 1, 0);
+        _footerPanel.Controls.Add(footerGrid);
+
+        // Root docking order
+        Controls.Add(_contentHost);
+        Controls.Add(_stepBar);
+        Controls.Add(_headerPanel);
+        Controls.Add(_footerPanel);
+
+        AcceptButton = _btnPrimary;
+        CancelButton = _btnSecondary;
+        ResumeLayout(performLayout: true);
+    }
+
+    private void BuildConfigureInstallPage()
+    {
+        _pageConfigureInstall.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        _pageConfigureInstall.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        _pageConfigureInstall.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        _pageConfigureInstall.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+
+        // Card 1: Installation Folder
+        var dirCardGrid = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            BackColor = Color.Transparent,
+            ColumnCount = 1,
+            RowCount = 3,
+            Margin = Padding.Empty,
+            Padding = Padding.Empty
+        };
+        dirCardGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        dirCardGrid.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        dirCardGrid.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        dirCardGrid.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+
+        _lblDirCaption.Font = _sectionFont;
+        _lblDirCaption.Margin = new Padding(0, 0, 0, 8);
+
+        var dirInputRow = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            BackColor = Color.Transparent,
+            ColumnCount = 3,
+            RowCount = 1,
+            Margin = new Padding(0, 0, 0, 8),
+            Padding = Padding.Empty
+        };
+        dirInputRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        dirInputRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        dirInputRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        dirInputRow.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+
+        _txtInstallDir.Font = _monoFont;
+        _txtInstallDir.Margin = new Padding(0, 2, 8, 2);
+        _btnBrowse.Margin = new Padding(0, 0, 6, 0);
+        _btnBrowse.Padding = new Padding(10, 0, 10, 0);
+        _btnResetDir.Margin = Padding.Empty;
+        _btnResetDir.Padding = new Padding(10, 0, 10, 0);
+
+        dirInputRow.Controls.Add(_txtInstallDir, 0, 0);
+        dirInputRow.Controls.Add(_btnBrowse, 1, 0);
+        dirInputRow.Controls.Add(_btnResetDir, 2, 0);
+
+        _lblDirStatus.Font = _smallFont;
+        _lblDirStatus.MaximumSize = new Size(580, 0);
+        _lblDirStatus.Margin = Padding.Empty;
+
+        dirCardGrid.Controls.Add(_lblDirCaption, 0, 0);
+        dirCardGrid.Controls.Add(dirInputRow, 0, 1);
+        dirCardGrid.Controls.Add(_lblDirStatus, 0, 2);
+        _cardDir.Controls.Add(dirCardGrid);
+
+        // Card 2: Setup Options
+        var optCardGrid = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            BackColor = Color.Transparent,
+            ColumnCount = 1,
+            RowCount = 5,
+            Margin = Padding.Empty,
+            Padding = Padding.Empty
+        };
+        optCardGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        for (int r = 0; r < 5; r++) optCardGrid.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+
+        _lblOptionsCaption.Font = _sectionFont;
+        _lblOptionsCaption.Margin = new Padding(0, 0, 0, 6);
+
+        optCardGrid.Controls.Add(_lblOptionsCaption, 0, 0);
+        optCardGrid.Controls.Add(CreateOptionRow(_chkDesktop, _lblDesktopHint), 0, 1);
+        optCardGrid.Controls.Add(CreateOptionRow(_chkStartMenu, _lblStartMenuHint), 0, 2);
+        optCardGrid.Controls.Add(CreateOptionRow(_chkStartup, _lblStartupHint), 0, 3);
+        optCardGrid.Controls.Add(CreateOptionRow(_chkLaunchAfter, _lblLaunchHint), 0, 4);
+        _cardOptions.Controls.Add(optCardGrid);
+
+        // Portable note
+        _lblPortableNote.Font = _smallFont;
+        _lblPortableNote.MaximumSize = new Size(610, 0);
+        _lblPortableNote.Margin = new Padding(4, 2, 4, 0);
+
+        _pageConfigureInstall.Controls.Add(_cardDir, 0, 0);
+        _pageConfigureInstall.Controls.Add(_cardOptions, 0, 1);
+        _pageConfigureInstall.Controls.Add(_lblPortableNote, 0, 2);
+    }
+
+    private TableLayoutPanel CreateOptionRow(CheckBox chk, Label hint)
+    {
+        var row = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            ColumnCount = 1,
+            RowCount = 2,
+            Padding = new Padding(8, 5, 8, 5),
+            Margin = new Padding(0, 1, 0, 1),
+            Cursor = Cursors.Hand
+        };
+        row.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        row.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        row.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+
+        chk.Font = _boldFont;
+        chk.Margin = new Padding(0, 0, 0, 1);
+        chk.Cursor = Cursors.Hand;
+
+        hint.Font = _smallFont;
+        hint.Margin = new Padding(20, 0, 0, 0);
+        hint.MaximumSize = new Size(540, 0);
+        hint.Cursor = Cursors.Hand;
+
+        void ToggleCheck()
+        {
+            if (!_isBusy && chk.Enabled) chk.Checked = !chk.Checked;
+        }
+        row.Click += (_, _) => ToggleCheck();
+        hint.Click += (_, _) => ToggleCheck();
+
+        void EnterHover(object? s, EventArgs e) => row.BackColor = Theme.RowHover;
+        void LeaveHover(object? s, EventArgs e) => row.BackColor = Theme.BgCard;
+        row.MouseEnter += EnterHover;
+        row.MouseLeave += LeaveHover;
+        chk.MouseEnter += EnterHover;
+        chk.MouseLeave += LeaveHover;
+        hint.MouseEnter += EnterHover;
+        hint.MouseLeave += LeaveHover;
+
+        row.Controls.Add(chk, 0, 0);
+        row.Controls.Add(hint, 0, 1);
+        _optionRows.Add(row);
+        return row;
+    }
+
+    private void BuildConfigureUninstallPage()
+    {
+        _pageConfigureUninstall.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        _pageConfigureUninstall.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        _pageConfigureUninstall.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        _pageConfigureUninstall.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+
+        // Card 1: Target Folder
+        var targetGrid = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            BackColor = Color.Transparent,
+            ColumnCount = 1,
+            RowCount = 3,
+            Margin = Padding.Empty,
+            Padding = Padding.Empty
+        };
+        targetGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        for (int r = 0; r < 3; r++) targetGrid.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+
+        _lblUninstallCaption.Font = _sectionFont;
+        _lblUninstallCaption.Margin = new Padding(0, 0, 0, 6);
+        _lblUninstallDesc.MaximumSize = new Size(580, 0);
+        _lblUninstallDesc.Margin = new Padding(0, 0, 0, 8);
+
+        _lblUninstallDir.Font = _monoFont;
+        _lblUninstallDir.MaximumSize = new Size(560, 0);
+        _pnlUninstallDirBox.Controls.Add(_lblUninstallDir);
+        _pnlUninstallDirBox.Margin = Padding.Empty;
+
+        targetGrid.Controls.Add(_lblUninstallCaption, 0, 0);
+        targetGrid.Controls.Add(_lblUninstallDesc, 0, 1);
+        targetGrid.Controls.Add(_pnlUninstallDirBox, 0, 2);
+        _cardUninstallTarget.Controls.Add(targetGrid);
+
+        // Card 2: User Data
+        var dataGrid = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            BackColor = Color.Transparent,
             ColumnCount = 1,
             RowCount = 4,
             Margin = Padding.Empty,
             Padding = Padding.Empty
         };
-        root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        for (int i = 0; i < 4; i++) root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        dataGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        for (int r = 0; r < 4; r++) dataGrid.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
-        // 1. Header Banner
-        var banner = new TableLayoutPanel
+        _lblUninstallDataCaption.Font = _sectionFont;
+        _lblUninstallDataCaption.Margin = new Padding(0, 0, 0, 8);
+
+        _chkRemoveUserData.Font = _boldFont;
+        _chkRemoveUserData.Margin = new Padding(2, 0, 0, 3);
+        _chkRemoveUserData.Cursor = Cursors.Hand;
+
+        _lblRemoveUserDataHint.Font = _smallFont;
+        _lblRemoveUserDataHint.Margin = new Padding(22, 0, 0, 12);
+        _lblRemoveUserDataHint.MaximumSize = new Size(555, 0);
+
+        _lblUninstallSafeNote.Font = _smallFont;
+        _lblUninstallSafeNote.Margin = new Padding(2, 0, 0, 0);
+        _lblUninstallSafeNote.MaximumSize = new Size(575, 0);
+
+        dataGrid.Controls.Add(_lblUninstallDataCaption, 0, 0);
+        dataGrid.Controls.Add(_chkRemoveUserData, 0, 1);
+        dataGrid.Controls.Add(_lblRemoveUserDataHint, 0, 2);
+        dataGrid.Controls.Add(_lblUninstallSafeNote, 0, 3);
+        _cardUninstallData.Controls.Add(dataGrid);
+
+        _pageConfigureUninstall.Controls.Add(_cardUninstallTarget, 0, 0);
+        _pageConfigureUninstall.Controls.Add(_cardUninstallData, 0, 1);
+    }
+
+    private void BuildRunningPage()
+    {
+        var grid = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            BackColor = Color.Transparent,
+            ColumnCount = 1,
+            RowCount = 4,
+            Margin = Padding.Empty,
+            Padding = Padding.Empty
+        };
+        grid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        grid.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        grid.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        grid.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        grid.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+
+        var topRow = new TableLayoutPanel
         {
             Dock = DockStyle.Fill,
             AutoSize = true,
             AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            BackColor = _bgBanner,
+            BackColor = Color.Transparent,
+            ColumnCount = 2,
+            RowCount = 1,
+            Margin = new Padding(0, 0, 0, 10),
+            Padding = Padding.Empty
+        };
+        topRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        topRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        topRow.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+
+        _lblProgressHeading.Font = _sectionFont;
+        _lblProgressPercent.Font = _sectionFont;
+        _lblProgressPercent.Anchor = AnchorStyles.Right;
+        topRow.Controls.Add(_lblProgressHeading, 0, 0);
+        topRow.Controls.Add(_lblProgressPercent, 1, 0);
+
+        _progressBar.Margin = new Padding(0, 0, 0, 10);
+
+        _lblProgressDetail.Font = _smallFont;
+        _lblProgressDetail.MaximumSize = new Size(580, 0);
+        _lblProgressDetail.Margin = new Padding(0, 0, 0, 10);
+
+        _txtLog.Font = _monoFont;
+        _txtLog.Margin = Padding.Empty;
+
+        grid.Controls.Add(topRow, 0, 0);
+        grid.Controls.Add(_progressBar, 0, 1);
+        grid.Controls.Add(_lblProgressDetail, 0, 2);
+        grid.Controls.Add(_txtLog, 0, 3);
+
+        _cardProgress.Controls.Add(grid);
+        _pageRunning.Controls.Add(_cardProgress);
+    }
+
+    private void BuildCompletedPage()
+    {
+        var grid = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            BackColor = Color.Transparent,
+            ColumnCount = 1,
+            RowCount = 6,
+            Margin = Padding.Empty,
+            Padding = new Padding(6, 8, 6, 6)
+        };
+        grid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        for (int r = 0; r < 5; r++) grid.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        grid.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+
+        // Hero row
+        var heroRow = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            BackColor = Color.Transparent,
             ColumnCount = 2,
             RowCount = 2,
-            Padding = new Padding(16, 14, 16, 12),
-            Margin = Padding.Empty
+            Margin = new Padding(0, 0, 0, 18),
+            Padding = Padding.Empty
         };
-        banner.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        banner.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        banner.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        banner.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        heroRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        heroRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        heroRow.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        heroRow.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
-        StyleFlatButton(_btnLang);
-        _btnLang.Padding = new Padding(8, 2, 8, 2);
-        _btnLang.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+        _picComplete.Margin = new Padding(0, 0, 16, 0);
+        _lblCompleteTitle.Font = _titleFont;
+        _lblCompleteTitle.Margin = new Padding(0, 2, 0, 6);
+        _lblCompleteBody.MaximumSize = new Size(490, 0);
+        _lblCompleteBody.Margin = Padding.Empty;
 
-        _lblSubtitle.MaximumSize = new Size(440, 0);
-        _lblSubtitle.Margin = new Padding(0, 4, 0, 0);
+        heroRow.Controls.Add(_picComplete, 0, 0);
+        heroRow.SetRowSpan(_picComplete, 2);
+        heroRow.Controls.Add(_lblCompleteTitle, 1, 0);
+        heroRow.Controls.Add(_lblCompleteBody, 1, 1);
 
-        banner.Controls.Add(_lblTitle, 0, 0);
-        banner.Controls.Add(_btnLang, 1, 0);
-        banner.Controls.Add(_lblSubtitle, 0, 1);
-        banner.SetColumnSpan(_lblSubtitle, 2);
+        _lblCompletePathCaption.Font = _boldFont;
+        _lblCompletePathCaption.Margin = new Padding(0, 0, 0, 6);
 
-        // 2. Body Panel
-        var body = new TableLayoutPanel
-        {
-            Dock = DockStyle.Fill,
-            AutoSize = true,
-            AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            ColumnCount = 1,
-            Padding = new Padding(18, 14, 18, 10),
-            Margin = Padding.Empty
-        };
-        body.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        _lblCompletePath.Font = _monoFont;
+        _lblCompletePath.MaximumSize = new Size(555, 0);
+        _pnlCompletePathBox.Controls.Add(_lblCompletePath);
+        _pnlCompletePathBox.Margin = new Padding(0, 0, 0, 14);
 
-        if (!_uninstallMode)
-        {
-            body.RowCount = 8;
-            for (int r = 0; r < 8; r++) body.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        _btnOpenFolder.Padding = new Padding(12, 0, 12, 0);
+        _btnOpenFolder.Margin = new Padding(0, 0, 0, 16);
 
-            var dirRow = new TableLayoutPanel
-            {
-                Dock = DockStyle.Fill,
-                AutoSize = true,
-                AutoSizeMode = AutoSizeMode.GrowAndShrink,
-                ColumnCount = 2,
-                RowCount = 1,
-                Margin = new Padding(0, 4, 0, 12)
-            };
-            dirRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-            dirRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-            dirRow.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            _txtInstallDir.Width = 410;
-            _txtInstallDir.Margin = new Padding(0, 3, 6, 3);
-            StyleFlatButton(_btnBrowse);
-            _btnBrowse.Padding = new Padding(10, 2, 10, 2);
-            dirRow.Controls.Add(_txtInstallDir, 0, 0);
-            dirRow.Controls.Add(_btnBrowse, 1, 0);
+        _chkFinishLaunch.Font = _boldFont;
+        _chkFinishLaunch.Margin = new Padding(2, 0, 0, 0);
+        _chkFinishLaunch.Cursor = Cursors.Hand;
 
-            _lblOptionsCaption.Margin = new Padding(0, 2, 0, 6);
-            _chkDesktop.Margin = new Padding(6, 3, 0, 3);
-            _chkStartMenu.Margin = new Padding(6, 3, 0, 3);
-            _chkStartup.Margin = new Padding(6, 3, 0, 3);
-            _chkLaunchAfter.Margin = new Padding(6, 3, 0, 8);
-            _lblPortableNote.MaximumSize = new Size(510, 0);
-            _lblPortableNote.Margin = new Padding(0, 4, 0, 2);
+        grid.Controls.Add(heroRow, 0, 0);
+        grid.Controls.Add(_lblCompletePathCaption, 0, 1);
+        grid.Controls.Add(_pnlCompletePathBox, 0, 2);
+        grid.Controls.Add(_btnOpenFolder, 0, 3);
+        grid.Controls.Add(_chkFinishLaunch, 0, 4);
 
-            body.Controls.Add(_lblDirCaption, 0, 0);
-            body.Controls.Add(dirRow, 0, 1);
-            body.Controls.Add(_lblOptionsCaption, 0, 2);
-            body.Controls.Add(_chkDesktop, 0, 3);
-            body.Controls.Add(_chkStartMenu, 0, 4);
-            body.Controls.Add(_chkStartup, 0, 5);
-            body.Controls.Add(_chkLaunchAfter, 0, 6);
-            body.Controls.Add(_lblPortableNote, 0, 7);
-        }
-        else
-        {
-            body.RowCount = 3;
-            for (int r = 0; r < 3; r++) body.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-
-            _lblUninstallDesc.MaximumSize = new Size(510, 0);
-            _lblUninstallDesc.Margin = new Padding(0, 0, 0, 10);
-            _lblUninstallDir.MaximumSize = new Size(510, 0);
-            _lblUninstallDir.Margin = new Padding(0, 0, 0, 14);
-            _chkRemoveUserData.Margin = new Padding(4, 4, 0, 6);
-
-            body.Controls.Add(_lblUninstallDesc, 0, 0);
-            body.Controls.Add(_lblUninstallDir, 0, 1);
-            body.Controls.Add(_chkRemoveUserData, 0, 2);
-        }
-
-        // 3. Progress area
-        var progPanel = new Panel
-        {
-            Dock = DockStyle.Fill,
-            AutoSize = true,
-            AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            Padding = new Padding(18, 4, 18, 8)
-        };
-        _lblStatus.Dock = DockStyle.Top;
-        _lblStatus.Padding = new Padding(0, 5, 0, 0);
-        progPanel.Controls.Add(_lblStatus);
-        progPanel.Controls.Add(_progress);
-
-        // 4. Footer buttons
-        var footer = new FlowLayoutPanel
-        {
-            Dock = DockStyle.Fill,
-            AutoSize = true,
-            AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            FlowDirection = FlowDirection.RightToLeft,
-            BackColor = _bgSub,
-            Padding = new Padding(16, 10, 16, 10),
-            Margin = Padding.Empty
-        };
-        StyleFlatButton(_btnAction, _uninstallMode ? _accentDanger : _accentPrimary);
-        StyleFlatButton(_btnClose);
-        footer.Controls.Add(_btnClose);
-        footer.Controls.Add(_btnAction);
-
-        root.Controls.Add(banner, 0, 0);
-        root.Controls.Add(body, 0, 1);
-        root.Controls.Add(progPanel, 0, 2);
-        root.Controls.Add(footer, 0, 3);
-
-        Controls.Add(root);
-        AcceptButton = _btnAction;
-        CancelButton = _btnClose;
-
-        ResumeLayout(performLayout: true);
+        _cardCompleted.Controls.Add(grid);
+        _pageCompleted.Controls.Add(_cardCompleted);
     }
 
     private void BindEvents()
     {
+        _btnThemeLight.Click += (_, _) => { _isDarkTheme = false; ApplyTheme(); };
+        _btnThemeDark.Click += (_, _) => { _isDarkTheme = true; ApplyTheme(); };
         _btnLang.Click += (_, _) =>
         {
             _isJapanese = !_isJapanese;
             ApplyLocalization();
         };
+
+        _txtInstallDir.TextChanged += (_, _) => RefreshDirectoryStatus();
+        _btnResetDir.Click += (_, _) => _txtInstallDir.Text = InstallerEngine.DefaultInstallDir;
 
         _btnBrowse.Click += (_, _) =>
         {
@@ -311,9 +1288,35 @@ public class SetupForm : Form
             }
         };
 
-        _btnClose.Click += (_, _) => Close();
-        _btnAction.Click += async (_, _) =>
+        _btnOpenFolder.Click += (_, _) =>
         {
+            if (Directory.Exists(_completedInstallDir))
+            {
+                try
+                {
+                    string explorer = Path.Combine(
+                        Environment.GetFolderPath(Environment.SpecialFolder.Windows),
+                        "explorer.exe");
+                    var psi = new ProcessStartInfo(File.Exists(explorer) ? explorer : "explorer.exe")
+                    {
+                        UseShellExecute = false
+                    };
+                    psi.ArgumentList.Add(_completedInstallDir);
+                    Process.Start(psi);
+                }
+                catch { }
+            }
+        };
+
+        _btnSecondary.Click += (_, _) => Close();
+        _btnPrimary.Click += async (_, _) =>
+        {
+            if (_stage == SetupStage.Completed)
+            {
+                _launchOnFinish = !_uninstallMode && _chkFinishLaunch.Checked;
+                Close();
+                return;
+            }
             if (_uninstallMode) await RunUninstallAsync();
             else await RunInstallAsync();
         };
@@ -325,106 +1328,430 @@ public class SetupForm : Form
 
         FormClosed += (_, _) =>
         {
+            if (!_uninstallMode && _launchOnFinish && !string.IsNullOrWhiteSpace(_completedInstallDir))
+            {
+                string exePath = Path.Combine(_completedInstallDir, "FTPDX.exe");
+                if (File.Exists(exePath))
+                {
+                    try
+                    {
+                        Process.Start(new ProcessStartInfo(exePath)
+                        {
+                            WorkingDirectory = _completedInstallDir,
+                            UseShellExecute = true
+                        });
+                    }
+                    catch { }
+                }
+            }
+
+            // 完了画面を閉じた直後（プロセス終了直前）にアンインストーラー自身と空フォルダの遅延削除を開始
+            if (_uninstallMode && _uninstallOutcome is { NeedsDeferredSelfCleanup: true } outcome)
+            {
+                InstallerEngine.ScheduleSelfCleanupAfterExit(outcome.UninstallerExePath, outcome.InstallDirectory);
+            }
+
+            _toolTip.Dispose();
             _titleFont?.Dispose();
+            _sectionFont?.Dispose();
             _boldFont?.Dispose();
+            _smallFont?.Dispose();
             _monoFont?.Dispose();
+            _emblemBitmap?.Dispose();
+            _completeBitmap?.Dispose();
+            _sunBitmap?.Dispose();
+            _moonBitmap?.Dispose();
+            _globeBitmap?.Dispose();
+            _windowIcon?.Dispose();
         };
+    }
+
+    private void SwitchStage(SetupStage stage)
+    {
+        _stage = stage;
+        _stepBar.ActiveStep = stage switch
+        {
+            SetupStage.Configure => 0,
+            SetupStage.Running => 1,
+            _ => 2
+        };
+        _stepBar.Invalidate();
+
+        _pageConfigureInstall.Visible = stage == SetupStage.Configure && !_uninstallMode;
+        _pageConfigureUninstall.Visible = stage == SetupStage.Configure && _uninstallMode;
+        _pageRunning.Visible = stage == SetupStage.Running;
+        _pageCompleted.Visible = stage == SetupStage.Completed;
+
+        _btnSecondary.Visible = stage != SetupStage.Completed;
+        UpdateFooterAndButtons();
+    }
+
+    private void StyleButton(Button btn, Color? accent = null, bool isActivePill = false)
+    {
+        btn.FlatStyle = FlatStyle.Flat;
+        btn.FlatAppearance.BorderSize = 1;
+        btn.UseVisualStyleBackColor = false;
+        btn.TextAlign = ContentAlignment.MiddleCenter;
+
+        if (!btn.Enabled)
+        {
+            btn.Cursor = Cursors.Default;
+            btn.BackColor = Theme.IsDark ? Color.FromArgb(40, 44, 54) : Color.FromArgb(224, 230, 238);
+            btn.ForeColor = Theme.IsDark ? Color.FromArgb(105, 114, 130) : Color.FromArgb(142, 152, 168);
+            btn.FlatAppearance.BorderColor = Theme.IsDark ? Color.FromArgb(52, 57, 70) : Color.FromArgb(204, 212, 224);
+            btn.FlatAppearance.MouseOverBackColor = btn.BackColor;
+            return;
+        }
+
+        btn.Cursor = Cursors.Hand;
+        if (accent.HasValue)
+        {
+            btn.BackColor = accent.Value;
+            btn.ForeColor = Color.White;
+            btn.FlatAppearance.BorderColor = accent.Value;
+            btn.FlatAppearance.MouseOverBackColor = ControlPaint.Light(accent.Value, 0.14f);
+            if (_boldFont != null) btn.Font = _boldFont;
+        }
+        else if (isActivePill)
+        {
+            btn.BackColor = Theme.BgBadge;
+            btn.ForeColor = Theme.AccentPrimary;
+            btn.FlatAppearance.BorderColor = Theme.AccentPrimary;
+            btn.FlatAppearance.MouseOverBackColor = Theme.ButtonHover;
+        }
+        else
+        {
+            btn.BackColor = Theme.ButtonBg;
+            btn.ForeColor = Theme.TextPrimary;
+            btn.FlatAppearance.BorderColor = Theme.BorderColor;
+            btn.FlatAppearance.MouseOverBackColor = Theme.ButtonHover;
+        }
+    }
+
+    private void ApplyTheme()
+    {
+        var t = Theme;
+        BackColor = t.BgWindow;
+        ForeColor = t.TextPrimary;
+        if (IsHandleCreated)
+        {
+            SetupVisuals.ApplyDarkTitleBar(Handle, t.IsDark);
+        }
+
+        _headerPanel.Invalidate();
+        _footerPanel.BackColor = t.BgSubPanel;
+        _footerPanel.Invalidate();
+        _contentHost.BackColor = t.BgWindow;
+        _pageConfigureInstall.BackColor = t.BgWindow;
+        _pageConfigureUninstall.BackColor = t.BgWindow;
+        _pageRunning.BackColor = t.BgWindow;
+        _pageCompleted.BackColor = t.BgWindow;
+
+        _stepBar.Theme = t;
+        _stepBar.AccentColor = ActiveAccent;
+        _stepBar.Invalidate();
+
+        foreach (var card in new[] { _cardDir, _cardOptions, _cardUninstallTarget, _cardUninstallData, _cardProgress, _cardCompleted })
+        {
+            card.CardBackColor = t.BgCard;
+            card.CardBorderColor = t.BorderColor;
+            card.BackColor = t.BgWindow;
+            card.Invalidate();
+        }
+
+        foreach (var row in _optionRows) row.BackColor = t.BgCard;
+
+        _lblTitle.ForeColor = t.TextPrimary;
+        _lblSubtitle.ForeColor = t.TextSecondary;
+
+        _lblVersionBadge.PillBackColor = t.BgBadge;
+        _lblVersionBadge.PillForeColor = t.AccentPrimary;
+        _lblVersionBadge.Invalidate();
+
+        _lblModeBadge.PillBackColor = _uninstallMode
+            ? (t.IsDark ? Color.FromArgb(72, 32, 36) : Color.FromArgb(254, 226, 226))
+            : (t.IsDark ? Color.FromArgb(26, 56, 42) : Color.FromArgb(220, 252, 231));
+        _lblModeBadge.PillForeColor = _uninstallMode ? t.AccentDanger : t.AccentSuccess;
+        _lblModeBadge.Invalidate();
+
+        _lblDirCaption.ForeColor = t.TextPrimary;
+        _lblOptionsCaption.ForeColor = t.TextPrimary;
+        _lblUninstallCaption.ForeColor = t.TextPrimary;
+        _lblUninstallDataCaption.ForeColor = t.TextPrimary;
+        _lblProgressHeading.ForeColor = t.TextPrimary;
+        _lblProgressPercent.ForeColor = ActiveAccent;
+        _lblCompleteTitle.ForeColor = t.TextPrimary;
+        _lblCompletePathCaption.ForeColor = t.TextPrimary;
+
+        _txtInstallDir.BackColor = t.BgInput;
+        _txtInstallDir.ForeColor = t.TextPrimary;
+        _txtLog.BackColor = t.BgSubPanel;
+        _txtLog.ForeColor = t.TextSecondary;
+
+        foreach (var chk in new[] { _chkDesktop, _chkStartMenu, _chkStartup, _chkLaunchAfter, _chkRemoveUserData, _chkFinishLaunch })
+        {
+            chk.ForeColor = t.TextPrimary;
+        }
+        foreach (var lbl in new[]
+        {
+            _lblDesktopHint, _lblStartMenuHint, _lblStartupHint, _lblLaunchHint,
+            _lblPortableNote, _lblUninstallDesc, _lblRemoveUserDataHint, _lblUninstallSafeNote,
+            _lblProgressDetail, _lblCompleteBody, _lblFooterHint
+        })
+        {
+            lbl.ForeColor = t.TextSecondary;
+        }
+
+        _pnlUninstallDirBox.BackColor = t.BgSubPanel;
+        _lblUninstallDir.ForeColor = t.TextPrimary;
+        _pnlCompletePathBox.BackColor = t.BgSubPanel;
+        _lblCompletePath.ForeColor = t.TextPrimary;
+
+        _progressBar.TrackColor = t.BorderSubtle;
+        _progressBar.FillStartColor = ActiveAccent;
+        _progressBar.FillEndColor = ControlPaint.Light(ActiveAccent, 0.25f);
+        _progressBar.Invalidate();
+
+        // Vector icons matching MainForm ThemeManager style
+        _emblemBitmap?.Dispose();
+        _emblemBitmap = SetupVisuals.CreateBrandEmblem(_uninstallMode, 48);
+        _picEmblem.Image = _emblemBitmap;
+
+        _completeBitmap?.Dispose();
+        _completeBitmap = SetupVisuals.CreateCompleteIcon(t.AccentSuccess, 56);
+        _picComplete.Image = _completeBitmap;
+
+        _sunBitmap?.Dispose();
+        _sunBitmap = SetupVisuals.CreateSunIcon(t.IsDark, !t.IsDark, 16);
+        _btnThemeLight.Image = _sunBitmap;
+
+        _moonBitmap?.Dispose();
+        _moonBitmap = SetupVisuals.CreateMoonIcon(t.IsDark, t.IsDark, 16);
+        _btnThemeDark.Image = _moonBitmap;
+
+        _globeBitmap?.Dispose();
+        _globeBitmap = SetupVisuals.CreateGlobeIcon(t.IsDark, 16);
+        _btnLang.Image = _globeBitmap;
+
+        StyleButton(_btnThemeLight, isActivePill: !t.IsDark);
+        StyleButton(_btnThemeDark, isActivePill: t.IsDark);
+        StyleButton(_btnLang);
+        StyleButton(_btnBrowse);
+        StyleButton(_btnResetDir);
+        StyleButton(_btnOpenFolder);
+        UpdateFooterAndButtons();
+        RefreshDirectoryStatus();
+    }
+
+    private void UpdateFooterAndButtons()
+    {
+        if (_stage == SetupStage.Completed)
+        {
+            StyleButton(_btnPrimary, Theme.AccentSuccess);
+            StyleButton(_btnSecondary);
+            return;
+        }
+
+        StyleButton(_btnPrimary, ActiveAccent);
+        StyleButton(_btnSecondary);
     }
 
     private void ApplyLocalization()
     {
-        _btnLang.Text = _isJapanese ? "English" : "日本語";
+        _btnLang.Text = _isJapanese ? "EN" : "日本語";
+        _lblVersionBadge.Text = $"v{InstallerEngine.AppVersion}";
+        _lblTitle.Text = "FTPDX";
+
+        _toolTip.SetToolTip(_btnThemeLight, _isJapanese ? "ライトテーマ" : "Light Theme");
+        _toolTip.SetToolTip(_btnThemeDark, _isJapanese ? "ダークテーマ" : "Dark Theme");
+        _toolTip.SetToolTip(_btnLang, _isJapanese ? "English に切替" : "Switch to Japanese");
+        _toolTip.SetToolTip(_btnResetDir, _isJapanese ? "既定のインストール先へ戻す" : "Reset to default installation folder");
+
+        _stepBar.StepLabels = _isJapanese
+            ? new[] { "設定", _uninstallMode ? "アンインストール" : "インストール", "完了" }
+            : new[] { "Configure", _uninstallMode ? "Uninstall" : "Install", "Complete" };
+        _stepBar.Invalidate();
 
         if (!_uninstallMode)
         {
-            Text = _isJapanese
-                ? $"FTPDX v{InstallerEngine.AppVersion} セットアップ"
-                : $"FTPDX v{InstallerEngine.AppVersion} Setup";
-            _lblTitle.Text = _isJapanese
-                ? $"FTPDX v{InstallerEngine.AppVersion} インストール"
-                : $"Install FTPDX v{InstallerEngine.AppVersion}";
+            Text = _isJapanese ? $"FTPDX v{InstallerEngine.AppVersion} セットアップ" : $"FTPDX v{InstallerEngine.AppVersion} Setup";
             _lblSubtitle.Text = _isJapanese
-                ? "軽量・高耐久 並列FTP/FTPSクライアントを Windows へインストールします（管理者権限不要）。"
-                : "Install the lightweight, resilient parallel FTP/FTPS client for the current Windows user (no admin rights required).";
-            _lblDirCaption.Text = _isJapanese ? "インストール先フォルダ:" : "Installation Folder:";
+                ? "軽量・高耐久 並列 FTP/FTPS クライアントを Windows へセットアップします（管理者権限不要）。"
+                : "Install the lightweight, resilient parallel FTP/FTPS client for the current user (no admin required).";
+
+            _lblDirCaption.Text = _isJapanese ? "インストール先フォルダ" : "Installation Folder";
             _btnBrowse.Text = _isJapanese ? "参照..." : "Browse...";
-            _lblOptionsCaption.Text = _isJapanese ? "インストールオプション:" : "Installation Options:";
-            _chkDesktop.Text = _isJapanese ? "デスクトップにショートカットを作成する" : "Create a desktop shortcut";
-            _chkStartMenu.Text = _isJapanese ? "スタートメニューにショートカットを作成する" : "Create Start Menu shortcuts";
-            _chkStartup.Text = _isJapanese ? "Windows 起動時に FTPDX を自動起動する" : "Launch FTPDX automatically when Windows starts";
-            _chkLaunchAfter.Text = _isJapanese ? "インストール完了後に FTPDX を起動する" : "Launch FTPDX after installation";
+            _btnResetDir.Text = _isJapanese ? "既定" : "Default";
+
+            _lblOptionsCaption.Text = _isJapanese ? "セットアップオプション" : "Setup Options";
+            _chkDesktop.Text = _isJapanese ? "デスクトップにショートカットを作成" : "Create Desktop shortcut";
+            _lblDesktopHint.Text = _isJapanese ? "デスクトップからワンクリックで FTPDX を起動できます" : "Launch FTPDX with one click from your Desktop";
+            _chkStartMenu.Text = _isJapanese ? "スタートメニューへ登録" : "Add Start Menu shortcuts";
+            _lblStartMenuHint.Text = _isJapanese ? "アプリ本体とアンインストーラーをスタートメニューに追加します" : "Adds FTPDX and its uninstaller to the Start Menu";
+            _chkStartup.Text = _isJapanese ? "Windows 起動時に自動起動" : "Run FTPDX automatically at Windows startup";
+            _lblStartupHint.Text = _isJapanese ? "PC ログイン時に自動で立ち上げ（後から設定変更可能）" : "Starts automatically on sign-in (can be toggled anytime in app)";
+            _chkLaunchAfter.Text = _isJapanese ? "インストール完了後に FTPDX を起動" : "Launch FTPDX after installation";
+            _lblLaunchHint.Text = _isJapanese ? "完了画面の「完了」をクリックした直後にアプリを開きます" : "Opens FTPDX immediately when you click Finish";
             _lblPortableNote.Text = _isJapanese
-                ? "※ インストールせずに利用したい場合は、同梱のポータブル版 FTPDX.exe をそのまま起動できます。"
-                : "* Prefer not to install? You can run the standalone/portable FTPDX.exe directly without setup.";
-            _btnAction.Text = _isJapanese ? "インストール開始" : "Install";
-            _btnClose.Text = _isJapanese ? "キャンセル" : "Cancel";
-            if (!_hasPayload)
-            {
-                _btnAction.Enabled = false;
-                StyleFlatButton(_btnAction, _accentPrimary);
-                _lblStatus.Text = _isJapanese
-                    ? "[エラー] 内蔵ペイロード未同梱です。build.bat / build_installer.bat でビルドしてください。"
-                    : "[Error] Embedded payload missing. Build using build.bat or build_installer.bat.";
-            }
-            else if (!_isBusy)
-            {
-                _lblStatus.Text = _isJapanese ? "準備完了" : "Ready to install";
-            }
+                ? "※ インストール不要で使いたい場合は、同梱のポータブル版 FTPDX.exe をそのまま実行できます。"
+                : "* Prefer zero installation? You can also run the portable FTPDX.exe directly.";
+
+            _lblProgressHeading.Text = _isJapanese ? "FTPDX をインストールしています..." : "Installing FTPDX...";
+            _lblCompleteTitle.Text = _isJapanese ? "インストールが完了しました" : "Installation Complete";
+            _lblCompleteBody.Text = _isJapanese
+                ? $"FTPDX v{InstallerEngine.AppVersion} のセットアップが正常に完了しました。\nWindows の「アプリと機能」からいつでも安全にアンインストールできます。"
+                : $"FTPDX v{InstallerEngine.AppVersion} has been installed successfully.\nYou can cleanly uninstall it anytime from Windows Apps & Features.";
+            _lblCompletePathCaption.Text = _isJapanese ? "インストール先:" : "Installed Location:";
+            _btnOpenFolder.Text = _isJapanese ? "インストールフォルダを開く" : "Open Installation Folder";
+            _chkFinishLaunch.Text = _isJapanese ? "今すぐ FTPDX を起動する" : "Launch FTPDX now";
+
+            _btnSecondary.Text = _isJapanese ? "キャンセル" : "Cancel";
+            _btnPrimary.Text = _stage == SetupStage.Completed
+                ? (_isJapanese ? "完了" : "Finish")
+                : (_isJapanese ? "インストール開始" : "Install Now");
+            _lblFooterHint.Text = _isJapanese
+                ? "管理者権限不要・ユーザー領域へ安全に配置"
+                : "Per-user install • No administrator rights required";
         }
         else
         {
             string targetDir = InstallerEngine.ResolveExistingInstallDir();
-            Text = _isJapanese
-                ? $"FTPDX v{InstallerEngine.AppVersion} アンインストール"
-                : $"Uninstall FTPDX v{InstallerEngine.AppVersion}";
-            _lblTitle.Text = _isJapanese ? "FTPDX のアンインストール" : "Uninstall FTPDX";
+            Text = _isJapanese ? $"FTPDX v{InstallerEngine.AppVersion} アンインストール" : $"Uninstall FTPDX v{InstallerEngine.AppVersion}";
+            _lblModeBadge.Text = _isJapanese ? "アンインストール" : "Uninstall";
             _lblSubtitle.Text = _isJapanese
-                ? "インストール済みの FTPDX 本体、ショートカット、自動起動設定を削除します。"
-                : "Remove FTPDX application files, shortcuts, and Windows startup entry.";
+                ? "インストール済みの FTPDX 本体、ショートカット、自動起動設定をクリーンに削除します。"
+                : "Cleanly remove FTPDX binaries, shortcuts, and Windows startup registration.";
+
+            _lblUninstallCaption.Text = _isJapanese ? "削除対象フォルダ" : "Target Installation Folder";
             _lblUninstallDesc.Text = _isJapanese
-                ? "以下のフォルダから FTPDX をアンインストールします:"
-                : "FTPDX will be uninstalled from the following folder:";
+                ? "以下のフォルダから FTPDX のプログラムファイルを削除します:"
+                : "FTPDX application files will be removed from the folder below:";
             _lblUninstallDir.Text = targetDir;
+
+            _lblUninstallDataCaption.Text = _isJapanese ? "ユーザーデータの扱い" : "User Data & Settings";
             _chkRemoveUserData.Text = _isJapanese
                 ? "保存済みブックマーク・設定データ (%AppData%\\FTPDX) も削除する"
                 : "Also delete saved bookmarks and settings (%AppData%\\FTPDX)";
-            _btnAction.Text = _isJapanese ? "アンインストール実行" : "Uninstall";
-            _btnClose.Text = _isJapanese ? "キャンセル" : "Cancel";
-            if (!_isBusy) _lblStatus.Text = _isJapanese ? "確認後「アンインストール実行」を押してください" : "Click Uninstall to proceed";
+            _lblRemoveUserDataHint.Text = _isJapanese
+                ? "チェックを外したままにすると、再インストール時にブックマークと設定をそのまま引き継げます。"
+                : "Leave unchecked to preserve your bookmarks and preferences for future reinstallation.";
+            _lblUninstallSafeNote.Text = _isJapanese
+                ? "※ インストール記録にある FTPDX 関連ファイルのみを削除し、無関係なファイルは一切削除しません。"
+                : "* Only tracked FTPDX files are removed; unrelated user files are never touched.";
+
+            _lblProgressHeading.Text = _isJapanese ? "FTPDX をアンインストールしています..." : "Uninstalling FTPDX...";
+            _lblCompleteTitle.Text = _isJapanese ? "アンインストールが完了しました" : "Uninstallation Complete";
+            _lblCompleteBody.Text = _isJapanese
+                ? "FTPDX のプログラムファイル・ショートカット・登録情報の削除が完了しました。\nご利用ありがとうございました。"
+                : "FTPDX files, shortcuts, and Windows registrations have been removed.\nThank you for using FTPDX.";
+            _lblCompletePathCaption.Text = _isJapanese ? "削除対象フォルダ:" : "Removed From:";
+            _btnOpenFolder.Visible = false;
+            _chkFinishLaunch.Visible = false;
+
+            _btnSecondary.Text = _isJapanese ? "キャンセル" : "Cancel";
+            _btnPrimary.Text = _stage == SetupStage.Completed
+                ? (_isJapanese ? "閉じる" : "Close")
+                : (_isJapanese ? "アンインストール実行" : "Uninstall");
+            _lblFooterHint.Text = _isJapanese
+                ? "完了後、残存アンインストーラーは自動でクリーンアップされます"
+                : "Self-cleanup runs automatically after closing";
         }
+
+        RefreshDirectoryStatus();
         PerformLayout();
+    }
+
+    private void RefreshDirectoryStatus()
+    {
+        if (_uninstallMode) return;
+
+        string raw = _txtInstallDir.Text.Trim();
+        bool isUpgrade = InstallerEngine.IsExistingInstallPresent(raw);
+        _lblModeBadge.Text = isUpgrade
+            ? (_isJapanese ? "上書きアップデート" : "Upgrade")
+            : (_isJapanese ? "新規インストール" : "Fresh Install");
+        _lblModeBadge.Invalidate();
+
+        if (!_hasPayload)
+        {
+            _lblDirStatus.ForeColor = Theme.AccentDanger;
+            _lblDirStatus.Text = _isJapanese
+                ? "⚠ 内蔵ペイロード未同梱です。build.bat または build_installer.bat からビルドしてください。"
+                : "⚠ Embedded payload missing. Please build via build.bat or build_installer.bat.";
+            _btnPrimary.Enabled = false;
+            UpdateFooterAndButtons();
+            return;
+        }
+
+        try
+        {
+            string validated = InstallerEngine.ValidateInstallDirectory(raw, _isJapanese);
+            long? freeBytes = InstallerEngine.TryGetDriveFreeBytes(validated);
+            string reqText = _estimatedRequiredBytes > 0 ? InstallerEngine.FormatBytes(_estimatedRequiredBytes) : "—";
+            string freeText = freeBytes.HasValue ? InstallerEngine.FormatBytes(freeBytes.Value) : "—";
+            bool enoughSpace = !freeBytes.HasValue || freeBytes.Value > _estimatedRequiredBytes + 10L * 1024 * 1024;
+
+            if (!enoughSpace)
+            {
+                _lblDirStatus.ForeColor = Theme.AccentDanger;
+                _lblDirStatus.Text = _isJapanese
+                    ? $"⚠ 空き容量が不足しています（必要: 約 {reqText} / 空き: {freeText}）"
+                    : $"⚠ Insufficient disk space (Required: ~{reqText} / Free: {freeText})";
+                _btnPrimary.Enabled = false;
+            }
+            else
+            {
+                _lblDirStatus.ForeColor = isUpgrade ? Theme.AccentPrimary : Theme.AccentSuccess;
+                _lblDirStatus.Text = _isJapanese
+                    ? (isUpgrade
+                        ? $"✓ 既存の FTPDX を検出しました（設定・ブックマークを保持して更新 / 必要: 約 {reqText}・空き: {freeText}）"
+                        : $"✓ インストール可能なパスです（必要容量: 約 {reqText} / ドライブ空き容量: {freeText}）")
+                    : (isUpgrade
+                        ? $"✓ Existing FTPDX detected (settings preserved • Required: ~{reqText} • Free: {freeText})"
+                        : $"✓ Ready to install (Required: ~{reqText} • Drive Free: {freeText})");
+                _btnPrimary.Enabled = !_isBusy;
+            }
+        }
+        catch (Exception ex)
+        {
+            _lblDirStatus.ForeColor = Theme.AccentDanger;
+            _lblDirStatus.Text = $"⚠ {ex.Message}";
+            _btnPrimary.Enabled = false;
+        }
+
+        UpdateFooterAndButtons();
+    }
+
+    private void AppendLog(string message)
+    {
+        if (string.IsNullOrWhiteSpace(message)) return;
+        _txtLog.AppendText($"[{DateTime.Now:HH:mm:ss}] {message}{Environment.NewLine}");
     }
 
     private void SetBusy(bool busy)
     {
         _isBusy = busy;
-        _btnAction.Enabled = !busy;
-        _btnClose.Enabled = !busy;
+        _btnPrimary.Enabled = !busy;
+        _btnSecondary.Enabled = !busy;
         _btnLang.Enabled = !busy;
-        _txtInstallDir.Enabled = !busy;
-        _btnBrowse.Enabled = !busy;
-        _chkDesktop.Enabled = !busy;
-        _chkStartMenu.Enabled = !busy;
-        _chkStartup.Enabled = !busy;
-        _chkLaunchAfter.Enabled = !busy;
-        _chkRemoveUserData.Enabled = !busy;
-        StyleFlatButton(_btnAction, _uninstallMode ? _accentDanger : _accentPrimary);
-        StyleFlatButton(_btnClose);
-        StyleFlatButton(_btnBrowse);
-        StyleFlatButton(_btnLang);
+        _btnThemeLight.Enabled = !busy;
+        _btnThemeDark.Enabled = !busy;
+        StyleButton(_btnThemeLight, isActivePill: !_isDarkTheme);
+        StyleButton(_btnThemeDark, isActivePill: _isDarkTheme);
+        StyleButton(_btnLang);
+        UpdateFooterAndButtons();
     }
 
     private async Task RunInstallAsync()
     {
         string rawDir = _txtInstallDir.Text.Trim();
-        if (string.IsNullOrWhiteSpace(rawDir))
+        try
         {
-            MessageBox.Show(
-                this,
-                _isJapanese ? "インストール先フォルダを指定してください。" : "Please specify an installation folder.",
-                Text,
-                MessageBoxButtons.OK,
-                MessageBoxIcon.Warning);
+            InstallerEngine.ValidateInstallDirectory(rawDir, _isJapanese);
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, ex.Message, Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
             return;
         }
 
@@ -436,8 +1763,14 @@ public class SetupForm : Form
             LaunchAfterInstall: _chkLaunchAfter.Checked,
             IsJapanese: _isJapanese);
 
+        _txtLog.Clear();
+        _progressBar.Indeterminate = false;
+        _progressBar.Value = 0;
+        _lblProgressPercent.Text = "0%";
+        _lblProgressDetail.Text = _isJapanese ? "準備中..." : "Preparing...";
+        SwitchStage(SetupStage.Running);
         SetBusy(true);
-        _progress.Value = 0;
+        AppendLog(_isJapanese ? $"インストール先: {rawDir}" : $"Target directory: {rawDir}");
 
         try
         {
@@ -448,53 +1781,41 @@ public class SetupForm : Form
                     {
                         BeginInvoke(() =>
                         {
-                            _progress.Value = Math.Clamp(pct, 0, 100);
-                            _lblStatus.Text = msg;
+                            int clamped = Math.Clamp(pct, 0, 100);
+                            _progressBar.Value = clamped;
+                            _lblProgressPercent.Text = $"{clamped}%";
+                            _lblProgressDetail.Text = msg;
+                            AppendLog(msg);
                         });
                     }
                     catch { }
                 }));
 
-            _progress.Value = 100;
-            MessageBox.Show(
-                this,
-                _isJapanese
-                    ? $"FTPDX v{InstallerEngine.AppVersion} のインストールが完了しました。\n\nインストール先:\n{installedDir}"
-                    : $"FTPDX v{InstallerEngine.AppVersion} has been installed successfully.\n\nInstalled to:\n{installedDir}",
-                Text,
-                MessageBoxButtons.OK,
-                MessageBoxIcon.Information);
-
-            if (options.LaunchAfterInstall)
-            {
-                string exePath = Path.Combine(installedDir, "FTPDX.exe");
-                if (File.Exists(exePath))
-                {
-                    try
-                    {
-                        Process.Start(new ProcessStartInfo(exePath)
-                        {
-                            WorkingDirectory = installedDir,
-                            UseShellExecute = true
-                        });
-                    }
-                    catch { }
-                }
-            }
+            _completedInstallDir = installedDir;
+            _progressBar.Value = 100;
+            _lblProgressPercent.Text = "100%";
+            _lblCompletePath.Text = installedDir;
+            _chkFinishLaunch.Checked = options.LaunchAfterInstall;
+            _chkFinishLaunch.Visible = true;
+            _btnOpenFolder.Visible = true;
 
             SetBusy(false);
-            Close();
+            SwitchStage(SetupStage.Completed);
+            ApplyLocalization();
         }
         catch (Exception ex)
         {
+            AppendLog($"[ERROR] {ex.Message}");
+            _lblProgressDetail.Text = _isJapanese ? $"エラー: {ex.Message}" : $"Error: {ex.Message}";
             SetBusy(false);
-            _lblStatus.Text = _isJapanese ? $"エラー: {ex.Message}" : $"Error: {ex.Message}";
             MessageBox.Show(
                 this,
                 _isJapanese ? $"インストールに失敗しました:\n{ex.Message}" : $"Installation failed:\n{ex.Message}",
                 Text,
                 MessageBoxButtons.OK,
                 MessageBoxIcon.Error);
+            SwitchStage(SetupStage.Configure);
+            RefreshDirectoryStatus();
         }
     }
 
@@ -516,46 +1837,53 @@ public class SetupForm : Form
         if (dr != DialogResult.Yes) return;
 
         bool removeData = _chkRemoveUserData.Checked;
+        _txtLog.Clear();
+        _progressBar.Indeterminate = true;
+        _lblProgressPercent.Text = "";
+        _lblProgressDetail.Text = _isJapanese ? "アンインストールを開始しています..." : "Starting uninstallation...";
+        SwitchStage(SetupStage.Running);
         SetBusy(true);
-        _progress.Style = ProgressBarStyle.Marquee;
+        AppendLog(_isJapanese ? $"対象フォルダ: {targetDir}" : $"Target directory: {targetDir}");
 
         try
         {
             var outcome = await Task.Run(() =>
                 InstallerEngine.Uninstall(targetDir, removeData, _isJapanese, status =>
                 {
-                    try { BeginInvoke(() => _lblStatus.Text = status); } catch { }
+                    try
+                    {
+                        BeginInvoke(() =>
+                        {
+                            _lblProgressDetail.Text = status;
+                            AppendLog(status);
+                        });
+                    }
+                    catch { }
                 }));
 
-            _progress.Style = ProgressBarStyle.Continuous;
-            _progress.Value = 100;
-            MessageBox.Show(
-                this,
-                _isJapanese ? "FTPDX のアンインストールが完了しました。" : "FTPDX has been uninstalled successfully.",
-                Text,
-                MessageBoxButtons.OK,
-                MessageBoxIcon.Information);
-
-            // 完了ダイアログを閉じた直後（プロセス終了直前）にアンインストーラー自身と空フォルダの遅延削除を開始
-            if (outcome.NeedsDeferredSelfCleanup)
-            {
-                InstallerEngine.ScheduleSelfCleanupAfterExit(outcome.UninstallerExePath, outcome.InstallDirectory);
-            }
+            _uninstallOutcome = outcome;
+            _progressBar.Indeterminate = false;
+            _progressBar.Value = 100;
+            _lblProgressPercent.Text = "100%";
+            _lblCompletePath.Text = outcome.InstallDirectory;
 
             SetBusy(false);
-            Close();
+            SwitchStage(SetupStage.Completed);
+            ApplyLocalization();
         }
         catch (Exception ex)
         {
-            _progress.Style = ProgressBarStyle.Continuous;
+            _progressBar.Indeterminate = false;
+            AppendLog($"[ERROR] {ex.Message}");
+            _lblProgressDetail.Text = _isJapanese ? $"エラー: {ex.Message}" : $"Error: {ex.Message}";
             SetBusy(false);
-            _lblStatus.Text = _isJapanese ? $"エラー: {ex.Message}" : $"Error: {ex.Message}";
             MessageBox.Show(
                 this,
                 _isJapanese ? $"アンインストールに失敗しました:\n{ex.Message}" : $"Uninstallation failed:\n{ex.Message}",
                 Text,
                 MessageBoxButtons.OK,
                 MessageBoxIcon.Error);
+            SwitchStage(SetupStage.Configure);
         }
     }
 }

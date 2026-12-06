@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
@@ -7,6 +7,7 @@ using System.Linq;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.Json;
 using System.Threading;
 using Microsoft.Win32;
 
@@ -28,7 +29,7 @@ public record UninstallOutcome(
 public static class InstallerEngine
 {
     public const string AppName = "FTPDX";
-    public const string AppVersion = "0.6.3";
+    public const string AppVersion = "0.6.4";
     private const int MaxPayloadEntries = 500;
     private const long MaxPayloadUncompressedBytes = 500L * 1024 * 1024; // 500MB
     public const string Publisher = "salessystem-inc";
@@ -59,6 +60,98 @@ public static class InstallerEngine
     {
         return Assembly.GetExecutingAssembly().GetManifestResourceInfo(PayloadResourceName) != null;
     }
+
+    public static long GetEstimatedRequiredBytes()
+    {
+        long total = 0;
+        try
+        {
+            using Stream? payloadStream = Assembly.GetExecutingAssembly().GetManifestResourceStream(PayloadResourceName);
+            if (payloadStream != null)
+            {
+                using var archive = new ZipArchive(payloadStream, ZipArchiveMode.Read);
+                foreach (var entry in archive.Entries)
+                {
+                    if (!string.IsNullOrEmpty(entry.Name))
+                    {
+                        total += Math.Max(0, entry.Length);
+                    }
+                }
+            }
+        }
+        catch { }
+
+        try
+        {
+            string? selfPath = Environment.ProcessPath;
+            if (!string.IsNullOrWhiteSpace(selfPath) && File.Exists(selfPath))
+            {
+                total += new FileInfo(selfPath).Length;
+            }
+        }
+        catch { }
+
+        return total;
+    }
+
+    public static bool IsExistingInstallPresent(string installDir)
+    {
+        try
+        {
+            if (string.IsNullOrWhiteSpace(installDir)) return false;
+            string full = Path.GetFullPath(installDir.Trim());
+            return File.Exists(Path.Combine(full, "FTPDX.exe"));
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    public static long? TryGetDriveFreeBytes(string path)
+    {
+        try
+        {
+            if (string.IsNullOrWhiteSpace(path)) return null;
+            string? root = Path.GetPathRoot(Path.GetFullPath(path.Trim()));
+            if (string.IsNullOrWhiteSpace(root)) return null;
+            var drive = new DriveInfo(root);
+            return drive.IsReady ? drive.AvailableFreeSpace : null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    public static string FormatBytes(long bytes)
+    {
+        if (bytes < 1024) return $"{bytes} B";
+        double kb = bytes / 1024.0;
+        if (kb < 1024) return $"{kb:0.0} KB";
+        double mb = kb / 1024.0;
+        if (mb < 1024) return $"{mb:0.1} MB";
+        double gb = mb / 1024.0;
+        return $"{gb:0.2} GB";
+    }
+
+    public static bool ReadPreferredDarkTheme()
+    {
+        try
+        {
+            string settingsPath = Path.Combine(UserDataDir, "settings.json");
+            if (!File.Exists(settingsPath)) return false;
+            using var fs = new FileStream(settingsPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            using var doc = JsonDocument.Parse(fs);
+            if (doc.RootElement.TryGetProperty("ThemeName", out var prop) && prop.ValueKind == JsonValueKind.String)
+            {
+                return string.Equals(prop.GetString(), "Dark", StringComparison.OrdinalIgnoreCase);
+            }
+        }
+        catch { }
+        return false;
+    }
+
 
     public static bool IsStartupRegistered()
     {

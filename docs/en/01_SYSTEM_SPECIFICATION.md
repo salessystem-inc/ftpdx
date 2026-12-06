@@ -5,7 +5,7 @@
 # FTPDX System Specification
 
 - **Product**: FTPDX
-- **Version**: v0.6.3
+- **Version**: v0.6.4
 - **Author**: salessystem-inc
 - **Repository**: https://github.com/salessystem-inc/ftpdx
 - **Target OS**: Windows 10 / Windows 11 (x64 / ARM64 / x86)
@@ -37,7 +37,7 @@ Traditional Windows FTP clients (such as FFFTP) frequently encounter operational
 | Localization | Built-in `ja` / `en` + external JSON language packs (`lang\*.json`, `%AppData%\FTPDX\lang\*.json`) |
 | Build Pipeline | Single-click `.bat` with auto OS arch detection, auto `.NET 8 SDK` installation, and single-file `.exe` publish |
 | CI/CD | GitHub Actions (`windows-latest`) automated build & tagged release packaging |
-| Distribution | Portable EXE (`dist\FTPDX.exe`, `dist-standalone\FTPDX.exe`) and native Windows Setup Installer EXE (`dist-installer\FTPDX_Setup_v0.6.3.exe`, `dist-installer-standalone\FTPDX_Setup_v0.6.3_standalone.exe`) |
+| Distribution | Portable EXE (`dist\FTPDX.exe`, `dist-standalone\FTPDX.exe`) and native Windows Setup Installer EXE (`dist-installer\FTPDX_Setup_v0.6.4.exe`, `dist-installer-standalone\FTPDX_Setup_v0.6.4_standalone.exe`) |
 
 ---
 
@@ -71,7 +71,7 @@ ftpdx/
 │   ├── FTPDX.Setup.csproj                # Native .NET 8 Windows Setup & Uninstaller project
 │   ├── Program.cs                        # Installer entry point (--uninstall / --quiet flags)
 │   ├── InstallerEngine.cs                # Extraction, shortcuts, startup, registry & safe uninstall
-│   └── SetupForm.cs                      # Bilingual (JA/EN) DPI-safe Setup & Uninstall GUI
+│   └── SetupForm.cs                      # Unified-design (Light/Dark, JA/EN, 3-step card UI) DPI-safe Setup & Uninstall GUI
 ├── FTPDX.csproj                          # Main app project file, NuGet refs, lang bundling
 ├── StartupManager.cs                     # Windows login auto-start (HKCU Run) helper
 ├── build.bat                             # Standard build (Portable EXE + Setup EXE)
@@ -137,7 +137,7 @@ All user settings, encrypted bookmarks, and imported language packs are stored a
   "code": "fr",
   "name": "Français",
   "author": "Contributor Name",
-  "version": "0.6.3",
+  "version": "0.6.4",
   "strings": {
     "menu.conn": "&Connexion"
   }

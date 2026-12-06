@@ -6,6 +6,16 @@
 
 All notable changes to **FTPDX** are documented in this file.
 
+## [v0.6.4] - 2026-12-06
+
+### Improved
+- **Complete UI/UX overhaul of the Windows Installer & Uninstaller with unified FTPDX design language (`installer/SetupForm.cs`, `installer/InstallerEngine.cs`)**:
+  - **Unified Color System & Light/Dark Theme Switching**: Adopts the exact `ThemeManager` Light/Dark color palettes from the main FTPDX app, automatically reads `%AppData%\FTPDX\settings.json` for theme preference, and provides vector Sun/Moon theme buttons (with native Windows 10/11 dark title bar support via DWM) alongside a Globe language toggle button (`EN` / `日本語`).
+  - **Gradient Hero Header & 3-Step Progress Bar**: Adds a GDI+ vector FTPDX brand emblem, rounded version & mode pills (`Fresh Install` / `Upgrade` / `Uninstall`), and a custom 3-step indicator (`Configure` → `Install / Uninstall` → `Complete`).
+  - **Card-Based DPI-Safe Layout & Live Preflight Checks**: Rebuilt with `TableLayoutPanel`-based rounded cards for **Installation Folder** (real-time path safety validation, existing installation detection, estimated required size vs. drive free space, and Reset to Default button) and **Setup Options** (descriptive hints with full-row hover highlight and click toggling) to prevent clipping or overlap at any DPI or language.
+  - **Smooth Custom Progress Bar, Live Log & Dedicated Completion Screen**: Replaces the legacy progress bar and popup completion dialog with a rounded gradient progress bar (with smooth indeterminate animation during uninstall), live timestamped log view, and a dedicated completion card featuring a green checkmark badge, installed location box, **Open Installation Folder** button, and launch checkbox.
+  - Preserves all v0.6.2 security hardening including injection-free deferred self-cleanup, Zip Bomb/Zip Slip guards, and safe path validation.
+
 ## [v0.6.3] - 2026-12-06
 
 ### Fixed

@@ -1,5 +1,5 @@
 ================================================================================
-  FTPDX v0.6.3 - 使い方マニュアル（日本語）
+  FTPDX v0.6.4 - 使い方マニュアル（日本語）
   English Manual: README.en.txt
   軽量・落ちない・切れない Windows向け並列FTP/FTPSクライアント
 ================================================================================
@@ -36,15 +36,15 @@ FTPDX は、大量ファイルの送受信時に重くなりやすい従来のFT
         winget または Microsoft公式インストーラーで自動導入してからビルドを行います。
   3. 完了後、以下の2種類が両方生成されます:
      ・ポータブル版（インストール不要）: dist\FTPDX.exe
-     ・インストーラー版（セットアップ）: dist-installer\FTPDX_Setup_v0.6.3.exe
+     ・インストーラー版（セットアップ）: dist-installer\FTPDX_Setup_v0.6.4.exe
 
   ※ .NETランタイムが入っていない別のWindows PCでもそのまま動かしたい場合は、
      「build_standalone.bat」を実行すると以下の完全単体版2種類が生成されます:
      ・完全単体ポータブル版  : dist-standalone\FTPDX.exe
-     ・完全単体インストーラー: dist-installer-standalone\FTPDX_Setup_v0.6.3_standalone.exe
+     ・完全単体インストーラー: dist-installer-standalone\FTPDX_Setup_v0.6.4_standalone.exe
 
 【インストール版のセットアップ・アンインストール】
-  ・FTPDX_Setup_v0.6.3.exe を実行すると、以下のオプションをチェックボックスで選択できます（管理者権限不要）:
+  ・FTPDX_Setup_v0.6.4.exe を実行すると、以下のオプションをチェックボックスで選択できます（管理者権限不要）:
     - インストール先フォルダ（既定: %LocalAppData%\Programs\FTPDX）
     - デスクトップにショートカットを作成する
     - スタートメニューにショートカットを作成する
