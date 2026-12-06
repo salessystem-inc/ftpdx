@@ -15,7 +15,7 @@ namespace FTPDX;
 
 public class MainForm : Form
 {
-    private const string AppVersion = "v0.2.0";
+    private const string AppVersion = "v0.3.1";
 
     private readonly FtpTransferEngine _engine = new();
     private CancellationTokenSource? _transferCts;
@@ -54,6 +54,8 @@ public class MainForm : Form
     private readonly ComboBox _cmbBookmarks = new() { DropDownStyle = ComboBoxStyle.DropDown, Width = 185, Anchor = AnchorStyles.Left };
     private readonly Button _btnSaveBookmark;
     private readonly Button _btnDeleteBookmark;
+    private readonly Button _btnImportIni;
+    private readonly Button _btnExportIni;
     private readonly TextBox _txtHost = new() { PlaceholderText = "ftp.example.com", Width = 195, Anchor = AnchorStyles.Left };
     private readonly NumericUpDown _numPort = new() { Minimum = 1, Maximum = 65535, Value = 21, Width = 72, Anchor = AnchorStyles.Left };
     private readonly TextBox _txtUser = new() { PlaceholderText = "ユーザー名", Width = 115, Anchor = AnchorStyles.Left };
@@ -155,6 +157,8 @@ public class MainForm : Form
         // DPI・フォントに完全追従する AutoSize ボタン群を初期化（文字切れを構造的に防止）
         _btnSaveBookmark = CreateButton("保存");
         _btnDeleteBookmark = CreateButton("削除");
+        _btnImportIni = CreateButton("INI読込", padH: 8);
+        _btnExportIni = CreateButton("INI出力", padH: 8);
         _btnTogglePass = CreateButton("表示");
         _btnConnect = CreateButton("接続", bold: true);
         _btnDisconnect = CreateButton("切断");
@@ -269,6 +273,11 @@ public class MainForm : Form
         mConn.DropDownItems.Add("現在の設定をブックマーク保存", null, (_, _) => SaveCurrentBookmark());
         mConn.DropDownItems.Add("選択中のブックマークを削除", null, (_, _) => DeleteSelectedBookmark());
         mConn.DropDownItems.Add(new ToolStripSeparator());
+        var mMigrate = new ToolStripMenuItem("設定の移行 (FFFTP互換 INI)");
+        mMigrate.DropDownItems.Add("INIファイルからインポート (FFFTP / FTPDX)...", null, (_, _) => ImportFromIniWorkflow());
+        mMigrate.DropDownItems.Add("INIファイルへエクスポート (FFFTP互換)...", null, (_, _) => ExportToIniWorkflow());
+        mConn.DropDownItems.Add(mMigrate);
+        mConn.DropDownItems.Add(new ToolStripSeparator());
         mConn.DropDownItems.Add("終了(&X)", null, (_, _) => Close());
 
         var mCmd = new ToolStripMenuItem("コマンド(&M)");
@@ -324,7 +333,7 @@ public class MainForm : Form
         bookmarkBar.Controls.AddRange(new Control[]
         {
             CreateLabel("ブックマーク:", new Padding(0, 4, 4, 4)),
-            _cmbBookmarks, _btnSaveBookmark, _btnDeleteBookmark,
+            _cmbBookmarks, _btnSaveBookmark, _btnDeleteBookmark, _btnImportIni, _btnExportIni,
             CreateSeparator(),
             CreateLabel("Host:", new Padding(2, 4, 2, 4)), _txtHost,
             CreateLabel("Port:"), _numPort,
@@ -570,7 +579,7 @@ public class MainForm : Form
 
         _neutralButtons.AddRange(new[]
         {
-            _btnSaveBookmark, _btnDeleteBookmark, _btnTheme, _btnTogglePass, _btnDisconnect,
+            _btnSaveBookmark, _btnDeleteBookmark, _btnImportIni, _btnExportIni, _btnTheme, _btnTogglePass, _btnDisconnect,
             _btnLocalUp, _btnLocalBrowse, _btnLocalRefresh, _btnLocalSelectAll,
             _btnRemoteUp, _btnRemoteRefresh, _btnRemoteNewDir, _btnRemoteSelectAll, _btnClearLog
         });
@@ -641,6 +650,8 @@ public class MainForm : Form
         _toolTip.SetToolTip(_chkSkipSameSize, "ローカルに同名かつ同サイズのファイルが既にある場合はダウンロードをスキップします（レジューム対応）。");
         _toolTip.SetToolTip(_btnTogglePass, "パスワードの表示／非表示を切替");
         _toolTip.SetToolTip(_btnSaveBookmark, "現在の接続・抽出設定をブックマークへ保存（パスワードはWindows DPAPIで暗号化）");
+        _toolTip.SetToolTip(_btnImportIni, "FFFTP（設定をファイルに保存）または FTPDX の INI ファイルからホスト設定を一括移行します。");
+        _toolTip.SetToolTip(_btnExportIni, "現在のブックマーク一覧を FFFTP 互換の INI ファイルとして保存します（別PCやFFFTPへの移行用）。");
         _toolTip.SetToolTip(_cmbEncryption, "通常は「自動 (推奨)」で問題ありません。Implicit FTPS 選択時は標準ポート 990 を自動提案します。");
         _toolTip.SetToolTip(_txtLocalPath, "ローカルフォルダのパスです。エクスプローラーからフォルダをドラッグ＆ドロップして指定することもできます。");
         _toolTip.SetToolTip(_lvLocal, "ローカルファイル一覧です。エクスプローラーからフォルダをドラッグ＆ドロップすると、そのフォルダがダウンロード先・アップロード元になります。");
@@ -831,6 +842,8 @@ public class MainForm : Form
         _cmbBookmarks.SelectedIndexChanged += (_, _) => ApplySelectedBookmark();
         _btnSaveBookmark.Click += (_, _) => SaveCurrentBookmark();
         _btnDeleteBookmark.Click += (_, _) => DeleteSelectedBookmark();
+        _btnImportIni.Click += (_, _) => ImportFromIniWorkflow();
+        _btnExportIni.Click += (_, _) => ExportToIniWorkflow();
         _btnConnect.Click += async (_, _) => await ConnectAsync();
         _btnDisconnect.Click += async (_, _) => await DisconnectAsync();
 
@@ -1051,6 +1064,9 @@ public class MainForm : Form
             "・「特定フォルダのみ抽出」をONにしてフォルダ名（例: data / カンマ区切り複数可）を指定すると、\n" +
             "  複数選択したリモートフォルダ配下から該当フォルダだけを一括ダウンロードします。\n" +
             "・通常の全件ダウンロードをしたい場合はチェックをOFFにしてください。\n\n" +
+            "【FFFTP からの設定移行 (INI インポート / エクスポート)】\n" +
+            "・FFFTP の「接続 → 設定 → 設定をファイルに保存(INI)」で出力したファイルを「INI読込」で取り込めます。\n" +
+            "・「INI出力」で現在のブックマークを FFFTP 互換の INI ファイルとして別PCへ移行できます。\n\n" +
             "【ショートカット】\n" +
             "・F5 : 一覧更新 / BackSpace : 親フォルダ / Delete : リモート削除 / Esc : 絞り込みクリア",
             "FTPDX 操作ガイド",
@@ -1867,6 +1883,7 @@ public class MainForm : Form
         _btnDownload.Enabled = !running;
         _btnUpload.Enabled = !running;
         _btnConnect.Enabled = !running;
+        _btnImportIni.Enabled = !running;
         _btnDisconnect.Enabled = !running && _engine.IsConnected;
         _btnRetryFailed.Enabled = !running && _failedItems.Count > 0;
         _btnCancel.Enabled = running;
@@ -2079,5 +2096,457 @@ public class MainForm : Form
         {
             MessageBox.Show(this, $"ブックマークの削除保存に失敗しました:\n{ex.Message}", "FTPDX - 削除エラー", MessageBoxButtons.OK, MessageBoxIcon.Error);
         }
+    }
+
+    // --- FFFTP互換 INI インポート / エクスポート（設定移行） ---
+    private void ImportFromIniWorkflow()
+    {
+        if (_isTransferring)
+        {
+            MessageBox.Show(this, "転送中は設定インポートを実行できません。完了または中断後に実行してください。", "FTPDX", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+
+        using var ofd = new OpenFileDialog
+        {
+            Title = "インポートする FFFTP / FTPDX 設定ファイル (INI) を選択",
+            Filter = "INI 設定ファイル (*.ini)|*.ini|すべてのファイル (*.*)|*.*",
+            CheckFileExists = true
+        };
+        if (ofd.ShowDialog(this) != DialogResult.OK) return;
+
+        IniPreviewSummary preview;
+        try
+        {
+            preview = FfftpIniMigrator.InspectIniFile(ofd.FileName);
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, $"INI ファイルの解析に失敗しました:\n{ex.Message}", "FTPDX - インポートエラー", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            return;
+        }
+
+        if (preview.HostCount == 0)
+        {
+            MessageBox.Show(
+                this,
+                "インポート可能なホスト設定が見つかりませんでした。\nFFFTP の「接続 → 設定 → 設定をファイルに保存」で作成した INI ファイルを選択してください。",
+                "FTPDX - インポート",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Warning);
+            return;
+        }
+
+        var opt = ShowIniImportOptionsDialog(Path.GetFileName(ofd.FileName), preview);
+        if (opt == null) return;
+
+        try
+        {
+            string? masterPass = opt.Value.MasterPassword;
+            var res = FfftpIniMigrator.ImportFromIni(ofd.FileName, masterPass, opt.Value.IncludeGroupPrefix);
+
+            // 復号できなかった暗号化パスワードがある場合、任意でマスターパスワード再入力（最大3回、スキップ可）
+            int retryAttempt = 0;
+            while (res.PasswordUndecryptedCount > 0 && retryAttempt < 3)
+            {
+                string prompt = string.IsNullOrEmpty(masterPass)
+                    ? $"{res.PasswordUndecryptedCount} 件のパスワードが標準鍵で復号できませんでした。\nFFFTP でカスタムのマスターパスワードを設定している場合は入力してください（スキップでパスワード未設定のまま続行）。"
+                    : $"入力されたマスターパスワードでは {res.PasswordUndecryptedCount} 件のパスワードを復号できませんでした。\n正しいマスターパスワードを再入力してください（スキップで続行）。";
+
+                string? retryMaster = ShowPasswordInputDialog("FFFTP マスターパスワードの入力", prompt);
+                if (string.IsNullOrEmpty(retryMaster))
+                {
+                    break;
+                }
+
+                masterPass = retryMaster;
+                res = FfftpIniMigrator.ImportFromIni(ofd.FileName, masterPass, opt.Value.IncludeGroupPrefix);
+                retryAttempt++;
+            }
+
+            int added = 0;
+            int updated = 0;
+
+            if (opt.Value.ReplaceAll)
+            {
+                _bookmarks = new List<FtpBookmark>(res.Bookmarks);
+                added = res.Bookmarks.Count;
+            }
+            else
+            {
+                foreach (var incoming in res.Bookmarks)
+                {
+                    int existingIdx = _bookmarks.FindIndex(b => b.Name.Equals(incoming.Name, StringComparison.OrdinalIgnoreCase));
+                    if (existingIdx >= 0)
+                    {
+                        _bookmarks[existingIdx] = incoming;
+                        updated++;
+                    }
+                    else
+                    {
+                        _bookmarks.Add(incoming);
+                        added++;
+                    }
+                }
+            }
+
+            BookmarkManager.Save(_bookmarks);
+            string? selectName = res.Bookmarks.FirstOrDefault()?.Name;
+            RefreshBookmarkCombo(selectName);
+
+            var msg = new StringBuilder();
+            msg.AppendLine("INI ファイルからの設定移行が完了しました（パスワードは Windows DPAPI で再暗号化保存済み）。");
+            msg.AppendLine();
+            msg.AppendLine($"・文字コード: {res.DetectedEncodingName}");
+            msg.AppendLine(opt.Value.ReplaceAll
+                ? $"・取り込み件数 (全置換): {added:N0} 件"
+                : $"・新規追加: {added:N0} 件 / 同名上書き: {updated:N0} 件");
+            if (res.GroupSkippedCount > 0)
+                msg.AppendLine($"・グループ見出し除外: {res.GroupSkippedCount:N0} 件");
+            if (res.PasswordDecryptedCount > 0)
+                msg.AppendLine($"・暗号化パスワード復号成功: {res.PasswordDecryptedCount:N0} 件");
+            if (res.PasswordUndecryptedCount > 0)
+            {
+                msg.AppendLine();
+                msg.AppendLine($"[注意] {res.PasswordUndecryptedCount:N0} 件はパスワードを復号できませんでした（接続前に再入力してください）:");
+                foreach (var n in res.UndecryptedHostNames.Take(5))
+                    msg.AppendLine($"  - {n}");
+                if (res.UndecryptedHostNames.Count > 5)
+                    msg.AppendLine($"  ...ほか {res.UndecryptedHostNames.Count - 5} 件");
+            }
+
+            EnqueueLog($"INIインポート完了: {Path.GetFileName(ofd.FileName)} (追加:{added}, 上書き:{updated}, 復号:{res.PasswordDecryptedCount}, 未復号:{res.PasswordUndecryptedCount})");
+            MessageBox.Show(this, msg.ToString(), "FTPDX - INI インポート完了", MessageBoxButtons.OK, MessageBoxIcon.Information);
+        }
+        catch (Exception ex)
+        {
+            EnqueueLog($"[INIインポートエラー] {ex.Message}");
+            MessageBox.Show(this, $"インポート中にエラーが発生しました:\n{ex.Message}", "FTPDX - インポートエラー", MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
+    }
+
+    private void ExportToIniWorkflow()
+    {
+        if (_bookmarks.Count == 0)
+        {
+            MessageBox.Show(this, "エクスポートするブックマークが登録されていません。\n先に接続設定を「保存」してから実行してください。", "FTPDX - INI エクスポート", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+
+        var opt = ShowIniExportOptionsDialog(_bookmarks.Count);
+        if (opt == null) return;
+
+        using var sfd = new SaveFileDialog
+        {
+            Title = "FFFTP 互換 INI ファイルとして保存",
+            Filter = "INI 設定ファイル (*.ini)|*.ini|すべてのファイル (*.*)|*.*",
+            FileName = "ffftp.ini",
+            OverwritePrompt = true
+        };
+        if (sfd.ShowDialog(this) != DialogResult.OK) return;
+
+        try
+        {
+            FfftpIniMigrator.ExportToIni(sfd.FileName, _bookmarks, opt.Value.IncludePasswords, opt.Value.MasterPassword);
+            EnqueueLog($"INIエクスポート完了 ({_bookmarks.Count:N0} 件): {sfd.FileName}");
+            MessageBox.Show(
+                this,
+                $"ブックマーク {_bookmarks.Count:N0} 件を FFFTP 互換 INI ファイルへ保存しました。\n\n保存先:\n{sfd.FileName}\n\n" +
+                (opt.Value.IncludePasswords
+                    ? "※パスワードは AES-256-CBC (0C形式) で暗号化して出力しています。"
+                    : "※パスワードは除外して出力しました。"),
+                "FTPDX - INI エクスポート完了",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Information);
+        }
+        catch (Exception ex)
+        {
+            EnqueueLog($"[INIエクスポートエラー] {ex.Message}");
+            MessageBox.Show(this, $"エクスポート中にエラーが発生しました:\n{ex.Message}", "FTPDX - エクスポートエラー", MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
+    }
+
+    private (bool ReplaceAll, bool IncludeGroupPrefix, string MasterPassword)? ShowIniImportOptionsDialog(
+        string fileName,
+        IniPreviewSummary preview)
+    {
+        using var form = new Form
+        {
+            Text = "INI ファイルからインポート (FFFTP / FTPDX)",
+            AutoScaleMode = AutoScaleMode.Dpi,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            MinimumSize = new Size(470, 0),
+            FormBorderStyle = FormBorderStyle.FixedDialog,
+            StartPosition = FormStartPosition.CenterParent,
+            MaximizeBox = false,
+            MinimizeBox = false,
+            BackColor = _theme.BgPanel,
+            ForeColor = _theme.TextPrimary,
+            Font = Font,
+            Padding = new Padding(14)
+        };
+
+        var root = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            ColumnCount = 1,
+            RowCount = 7
+        };
+        root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        for (int r = 0; r < 7; r++) root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+
+        var lblSummary = new Label
+        {
+            Text = $"ファイル: {fileName}\n検出ホスト: {preview.HostCount:N0} 件 / グループ見出し: {preview.GroupCount:N0} 件 / 暗号化PW: {preview.EncryptedPasswordCount:N0} 件\n文字コード: {preview.DetectedEncodingName}",
+            AutoSize = true,
+            MaximumSize = new Size(440, 0),
+            ForeColor = _theme.TextPrimary,
+            Margin = new Padding(0, 0, 0, 10)
+        };
+
+        var rbMerge = new RadioButton
+        {
+            Text = "既存ブックマークへ追加・同名上書き（推奨）",
+            AutoSize = true,
+            Checked = true,
+            ForeColor = _theme.TextPrimary,
+            Margin = new Padding(0, 2, 0, 2)
+        };
+        var rbReplace = new RadioButton
+        {
+            Text = "既存ブックマークをすべて置き換える",
+            AutoSize = true,
+            ForeColor = _theme.TextPrimary,
+            Margin = new Padding(0, 2, 0, 8)
+        };
+        var chkGroup = new CheckBox
+        {
+            Text = "FFFTP のグループ名をブックマーク名に含める（例: グループ / ホスト名）",
+            AutoSize = true,
+            Checked = true,
+            ForeColor = _theme.TextPrimary,
+            Margin = new Padding(0, 0, 0, 10)
+        };
+        var lblMaster = new Label
+        {
+            Text = "マスターパスワード（未設定・標準のままの場合は空欄でOK）:",
+            AutoSize = true,
+            ForeColor = _theme.TextSecondary,
+            Margin = new Padding(0, 0, 0, 4)
+        };
+        var txtMaster = new TextBox
+        {
+            UseSystemPasswordChar = true,
+            Width = 430,
+            Anchor = AnchorStyles.Left | AnchorStyles.Right,
+            BackColor = _theme.BgInput,
+            ForeColor = _theme.TextPrimary,
+            Margin = new Padding(0, 0, 0, 12)
+        };
+
+        var btnPanel = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            FlowDirection = FlowDirection.RightToLeft,
+            Margin = Padding.Empty
+        };
+        var ok = CreateButton("インポート実行", bold: true, padH: 12);
+        ok.DialogResult = DialogResult.OK;
+        var cancel = CreateButton("キャンセル", padH: 12);
+        cancel.DialogResult = DialogResult.Cancel;
+        ThemeManager.StyleButton(ok, _theme, _theme.AccentPrimary);
+        ThemeManager.StyleButton(cancel, _theme);
+        btnPanel.Controls.Add(cancel);
+        btnPanel.Controls.Add(ok);
+
+        root.Controls.Add(lblSummary, 0, 0);
+        root.Controls.Add(rbMerge, 0, 1);
+        root.Controls.Add(rbReplace, 0, 2);
+        root.Controls.Add(chkGroup, 0, 3);
+        root.Controls.Add(lblMaster, 0, 4);
+        root.Controls.Add(txtMaster, 0, 5);
+        root.Controls.Add(btnPanel, 0, 6);
+
+        form.Controls.Add(root);
+        form.AcceptButton = ok;
+        form.CancelButton = cancel;
+
+        if (form.ShowDialog(this) != DialogResult.OK) return null;
+        return (rbReplace.Checked, chkGroup.Checked, txtMaster.Text);
+    }
+
+    private (bool IncludePasswords, string MasterPassword)? ShowIniExportOptionsDialog(int count)
+    {
+        using var form = new Form
+        {
+            Text = "INI ファイルへエクスポート (FFFTP 互換)",
+            AutoScaleMode = AutoScaleMode.Dpi,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            MinimumSize = new Size(460, 0),
+            FormBorderStyle = FormBorderStyle.FixedDialog,
+            StartPosition = FormStartPosition.CenterParent,
+            MaximizeBox = false,
+            MinimizeBox = false,
+            BackColor = _theme.BgPanel,
+            ForeColor = _theme.TextPrimary,
+            Font = Font,
+            Padding = new Padding(14)
+        };
+
+        var root = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            ColumnCount = 1,
+            RowCount = 5
+        };
+        root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        for (int r = 0; r < 5; r++) root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+
+        var lblInfo = new Label
+        {
+            Text = $"現在のブックマーク {count:N0} 件を FFFTP 互換 INI 形式で保存します。\nFTPDX の抽出フォルダ設定や並列数も拡張キーとして併記されます。",
+            AutoSize = true,
+            MaximumSize = new Size(430, 0),
+            ForeColor = _theme.TextPrimary,
+            Margin = new Padding(0, 0, 0, 10)
+        };
+        var chkPass = new CheckBox
+        {
+            Text = "パスワードを暗号化 (AES-256-CBC / 0C形式) して含める",
+            AutoSize = true,
+            Checked = true,
+            ForeColor = _theme.TextPrimary,
+            Margin = new Padding(0, 0, 0, 8)
+        };
+        var lblMaster = new Label
+        {
+            Text = "暗号化用マスターパスワード（空欄時は標準鍵 DefaultPassword を使用）:",
+            AutoSize = true,
+            ForeColor = _theme.TextSecondary,
+            Margin = new Padding(0, 0, 0, 4)
+        };
+        var txtMaster = new TextBox
+        {
+            UseSystemPasswordChar = true,
+            Width = 420,
+            Anchor = AnchorStyles.Left | AnchorStyles.Right,
+            BackColor = _theme.BgInput,
+            ForeColor = _theme.TextPrimary,
+            Margin = new Padding(0, 0, 0, 12)
+        };
+        chkPass.CheckedChanged += (_, _) => txtMaster.Enabled = chkPass.Checked;
+
+        var btnPanel = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            FlowDirection = FlowDirection.RightToLeft,
+            Margin = Padding.Empty
+        };
+        var ok = CreateButton("保存先を選択...", bold: true, padH: 12);
+        ok.DialogResult = DialogResult.OK;
+        var cancel = CreateButton("キャンセル", padH: 12);
+        cancel.DialogResult = DialogResult.Cancel;
+        ThemeManager.StyleButton(ok, _theme, _theme.AccentPrimary);
+        ThemeManager.StyleButton(cancel, _theme);
+        btnPanel.Controls.Add(cancel);
+        btnPanel.Controls.Add(ok);
+
+        root.Controls.Add(lblInfo, 0, 0);
+        root.Controls.Add(chkPass, 0, 1);
+        root.Controls.Add(lblMaster, 0, 2);
+        root.Controls.Add(txtMaster, 0, 3);
+        root.Controls.Add(btnPanel, 0, 4);
+
+        form.Controls.Add(root);
+        form.AcceptButton = ok;
+        form.CancelButton = cancel;
+
+        if (form.ShowDialog(this) != DialogResult.OK) return null;
+        return (chkPass.Checked, txtMaster.Text);
+    }
+
+    private string? ShowPasswordInputDialog(string title, string prompt)
+    {
+        using var form = new Form
+        {
+            Text = title,
+            AutoScaleMode = AutoScaleMode.Dpi,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            MinimumSize = new Size(440, 0),
+            FormBorderStyle = FormBorderStyle.FixedDialog,
+            StartPosition = FormStartPosition.CenterParent,
+            MaximizeBox = false,
+            MinimizeBox = false,
+            BackColor = _theme.BgPanel,
+            ForeColor = _theme.TextPrimary,
+            Font = Font,
+            Padding = new Padding(14)
+        };
+
+        var root = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            ColumnCount = 1,
+            RowCount = 3
+        };
+        root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        for (int r = 0; r < 3; r++) root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+
+        var lbl = new Label
+        {
+            Text = prompt,
+            AutoSize = true,
+            MaximumSize = new Size(410, 0),
+            ForeColor = _theme.TextPrimary,
+            Margin = new Padding(0, 0, 0, 8)
+        };
+        var txt = new TextBox
+        {
+            UseSystemPasswordChar = true,
+            Width = 410,
+            Anchor = AnchorStyles.Left | AnchorStyles.Right,
+            BackColor = _theme.BgInput,
+            ForeColor = _theme.TextPrimary,
+            Margin = new Padding(0, 0, 0, 12)
+        };
+
+        var btnPanel = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            FlowDirection = FlowDirection.RightToLeft,
+            Margin = Padding.Empty
+        };
+        var ok = CreateButton("OK", bold: true, padH: 14);
+        ok.DialogResult = DialogResult.OK;
+        var cancel = CreateButton("スキップ", padH: 12);
+        cancel.DialogResult = DialogResult.Cancel;
+        ThemeManager.StyleButton(ok, _theme, _theme.AccentPrimary);
+        ThemeManager.StyleButton(cancel, _theme);
+        btnPanel.Controls.Add(cancel);
+        btnPanel.Controls.Add(ok);
+
+        root.Controls.Add(lbl, 0, 0);
+        root.Controls.Add(txt, 0, 1);
+        root.Controls.Add(btnPanel, 0, 2);
+
+        form.Controls.Add(root);
+        form.AcceptButton = ok;
+        form.CancelButton = cancel;
+        return form.ShowDialog(this) == DialogResult.OK ? txt.Text : null;
     }
 }

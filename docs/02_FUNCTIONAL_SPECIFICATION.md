@@ -90,3 +90,30 @@
 - **ショートカット**: `F5`（更新）、`BackSpace`（親フォルダへ移動）、`Delete`（選択リモート項目削除）、`Esc`（検索クリア）。
 - **O(N log N) 一括描画**: 一覧更新時は `ListViewItemSorter` を一時解除して `AddRange` で一括投入後に再適用することで、数万ファイルでもUIフリーズを防ぐ。
 - **100ms間引き更新**: ログは `ConcurrentQueue<string>`、進捗カウンタは `Volatile` / `Interlocked` を介して100ms周期でバッチ反映する。
+
+---
+
+## 5. FFFTP互換 INI 設定移行機能（インポート／エクスポート）
+
+### 5.1 対応フォーマットと文字コード
+- FFFTP の「接続 → 設定 → 設定をファイルに保存（INI）」で出力される設定ファイル、および実行フォルダ直下の `ffftp.ini` に対応。
+- 文字コードは BOM（UTF-8 / UTF-16 LE / UTF-16 BE）および BOM なし UTF-8 厳密検証 → Shift_JIS (CP932) 自動フォールバックで判別。
+- ホストセクションは `[FFFTP\Options\Host0]` を標準とし、`[Options\Host0]`・`[Host0]`・`[Set0]` の表記揺れもインデックス順に解析。
+
+### 5.2 キーマッピングとグループ処理
+| FFFTP INI キー | FTPDX 項目 | 備考 |
+|---|---|---|
+| `HostName` | `Name` | 空欄時は `HostAdrs` を使用。グループ配下は `グループ名 / ホスト名` 付与可 |
+| `HostAdrs` | `Host` | 空欄または `Level & 0x80 != 0`（グループ見出し）はスキップ |
+| `UserName` | `User` | ユーザー名 |
+| `PassWord` / `Password` | `Password` (DPAPI) | `0C` (AES-256-CBC・UTF-8/UTF-16LE) / `0A` / 平文を厳密判別して復号後、Windows DPAPI で再暗号化保存 |
+| `Port` | `Port` | 10進数・`0x` 16進数両対応（既定 21） |
+| `LocalDir` / `LocalInitDir` | `LocalDir` | ローカル初期パス（UNC パス保護） |
+| `RemoteDir` / `RemoteInitDir` | `InitialRemoteDir` | リモート初期パス（既定 `/`） |
+| `UseNoEncryption` / `UseFTPES` / `UseFTPIS` | `Encryption` | FTPDX 独自キー `FTPDX_Encryption` があれば優先 |
+| `FTPDX_*` 拡張キー | 抽出フォルダ・並列数・証明書許可 | FTPDX 間の完全移行用（FFFTP では安全に無視される） |
+
+### 5.3 パスワード暗号化・復号と安全な運用
+- **インポート**: 標準マスターパスワード（`DefaultPassword`）で自動復号を試行し、未復号がある場合はカスタムマスターパスワード入力ダイアログ（最大3回再試行・スキップ可）を表示。同一 INI 内の同名ホストは自動連番（`ホスト名 (2)`）で欠損を防止し、FFFTP 起動中でロック中の INI も共有読み取り（`FileShare.ReadWrite`）で読み込む。
+- **マージ方式**: 「既存ブックマークへ追加・同名上書き」または「全置換」を選択可能。
+- **エクスポート**: UTF-8 (BOM付) の `[FFFTP\Options\HostN]` 形式でアトミック保存。パスワードは AES-256-CBC（`0C{HexIV}:{HexCipher}`、任意マスターパスワード対応）で暗号化出力するか、共有用に除外して出力するかを選択可能。

@@ -1,7 +1,7 @@
 # FTPDX システム全体仕様書
 
 - **プロダクト名**: FTPDX
-- **バージョン**: v0.2.0
+- **バージョン**: v0.3.1
 - **作成者**: salessystem-inc
 - **リポジトリ**: https://github.com/salessystem-inc/ftpdx
 - **対象OS**: Windows 10 / Windows 11 (x64)
@@ -57,6 +57,7 @@ ftpdx/
 ├── Program.cs                          # エントリポイント・グローバル例外ハンドラ・文字コード初期化
 ├── AppSettings.cs                      # UI設定の永続化管理（アトミック保存）
 ├── BookmarkManager.cs                  # DPAPI暗号化ブックマーク管理（アトミック保存）
+├── FfftpIniMigrator.cs                 # FFFTP互換INIインポート・エクスポート（設定移行）
 ├── ThemeManager.cs                     # テーマ定義・ダブルバッファリングListView・ソーター
 ├── FtpTransferEngine.cs                # 通信・Keep-Alive・探索・並列転送・リトライの中核エンジン
 ├── MainForm.cs                         # モダン2ペインGUIおよびイベント制御

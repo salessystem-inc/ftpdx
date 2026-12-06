@@ -9,7 +9,7 @@
 **軽量・落ちない・切れない** を追求した Windows 向け並列 FTP / FTPS クライアント（C# / .NET 8 WinForms）。  
 A lightweight, resilient, multi-connection parallel FTP/FTPS client for Windows built with C# (.NET 8 WinForms).
 
-- **Version**: `v0.2.0`
+- **Version**: `v0.3.1`
 - **Author**: [`salessystem-inc`](https://github.com/salessystem-inc)
 - **Repository**: https://github.com/salessystem-inc/ftpdx
 - **License**: MIT License
@@ -26,6 +26,7 @@ A lightweight, resilient, multi-connection parallel FTP/FTPS client for Windows 
 | **高耐久リトライ＆安全保存** | 指数バックオフ＋ジッター、`421` 動的スロットリング、専用 `.ftpdxtmp` アトミック保存、同サイズ差分スキップ、失敗ファイル一括再試行。 |
 | **モダン2ペインUI** | ライトモード既定（ダーク切替可）、FFFTPライクなメニュー＋2ペインUI、高DPI文字切れ防止設計、O(N log N) 一括描画、列ソート、リアルタイム絞り込み、左ペインへのフォルダD&D指定、右ペインへのD&D即アップロード、キーボード操作（F5/BackSpace/Delete）。 |
 | **暗号化ブックマーク** | Windows DPAPI (`ProtectedData`) でパスワードを暗号化し `%AppData%\FTPDX\bookmarks.json` にアトミック保存。 |
+| **FFFTP互換 INI 移行** | FFFTP の INI 設定ファイル（`ffftp.ini`）からのインポートおよび FFFTP 互換 INI へのエクスポートに対応。 |
 | **FTPS 対応** | 自動判別 (`Auto`)・平文 FTP・Explicit FTPS・Implicit FTPS（ポート990補助付き）に対応。 |
 
 ---
@@ -43,7 +44,7 @@ A lightweight, resilient, multi-connection parallel FTP/FTPS client for Windows 
 3. `dist\FTPDX.exe` を起動します。
 
 ### GitHub Actions 自動リリース
-`v*` 形式のタグ（例: `v0.2.0`）をプッシュすると、`.github/workflows/build-and-release.yml` が自動実行され、Windows 64bit 用の軽量版・完全単体版 ZIP が [Releases](https://github.com/salessystem-inc/ftpdx/releases) ページに自動公開されます。
+`v*` 形式のタグ（例: `v0.3.1`）をプッシュすると、`.github/workflows/build-and-release.yml` が自動実行され、Windows 64bit 用の軽量版・完全単体版 ZIP が [Releases](https://github.com/salessystem-inc/ftpdx/releases) ページに自動公開されます。
 
 ---
 

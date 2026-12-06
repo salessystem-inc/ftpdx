@@ -2,6 +2,38 @@
 
 All notable changes to **FTPDX** will be documented in this file.
 
+## [v0.3.1] - 2026-12-06
+
+### Fixed
+- **【致命的】`MainForm.cs` の文字列リテラル生改行（CS1010 ビルドエラー）9箇所を修正**: INI インポート／エクスポートのメッセージおよびダイアログ文言に混入していた生改行をすべて正しい `\n` エスケープへ修正。
+- **平文パスワードの誤検知を修正 (`FfftpIniMigrator.cs`)**: `0A` / `0B` / `0C` で始まる平文パスワード（例: `0Apple...`）を暗号化文字列と誤認していた問題を解消し、プレフィックス＋本体フォーマット長・Hex/Base64 妥当性で厳密判定するよう修正。
+- **UNC パスの破損を修正 (`FfftpIniMigrator.cs`)**: `UnquoteIniValue` の過剰なバックスラッシュ置換を撤廃し、`\\server\share` 形式のローカルパスが壊れないように修正。
+- **カスタムマスターパスワード誤入力時の再試行に対応 (`MainForm.cs`)**: 未復号パスワードが残る場合、スキップまたは復号完了まで最大3回再入力できるよう改善。
+- **INI 内同名ホストの上書き欠損を防止 (`FfftpIniMigrator.cs`)**: 同一 INI 内に同名ホストが複数ある場合に自動で連番（`ホスト名 (2)`）を付与して全件保護。
+
+### Improved
+- **FFFTP 実環境との互換性をさらに強化**:
+  - キー名エイリアス（`PassWord`/`Password`, `LocalDir`/`LocalInitDir`, `RemoteDir`/`RemoteInitDir`, `HostAdrs`/`HostAddress`/`Host`, `HostName`/`Name`, `UserName`/`User`）に対応。
+  - 復号検証で UTF-8 に加え Unicode版 FFFTP の UTF-16LE 平文にも対応し、`Zeros` パディングの誤復号防止チェックを追加。
+  - `FileShare.ReadWrite` で INI を読み込むようにし、FFFTP 起動中でも設定ファイルを取得可能に。
+  - INI エクスポート失敗時の `.ftpdxtmp` 一時ファイル自動削除、転送中の `INI読込` ボタン無効化、および各 INI ダイアログへの `RowStyle(AutoSize)` 明示指定を追加。
+
+## [v0.3.0] - 2026-12-06
+
+### Added
+- **FFFTP 互換 INI ファイルによる設定移行（インポート／エクスポート）機能を追加**:
+  - 新規クラス `FfftpIniMigrator.cs` を実装し、FFFTP の「接続 → 設定 → 設定をファイルに保存 (INI)」および `ffftp.ini` の読み込み・書き出しに対応。
+  - **INI インポート (`INI読込` ボタン / メニュー「接続 → 設定の移行」)**:
+    - UTF-8 (BOM有無) / UTF-16 / Shift_JIS (CP932) の自動判別に対応。
+    - `[FFFTP\Options\Host0]` 形式および各種ホストセクションを解析し、`HostName` / `HostAdrs` / `UserName` / `Password` / `Port` / `LocalDir` / `RemoteDir` / `UseNoEncryption` / `UseFTPES` / `UseFTPIS` を自動マッピング。
+    - FFFTP のグループ階層（`Level` ビットフラグ）を認識し、グループ見出しを安全に除外しつつ `グループ名 / ホスト名` 形式での取り込みに対応。
+    - パスワードは `0C`（AES-256-CBC）/ `0A` / 平文の自動復号に対応し、カスタムマスターパスワード入力ダイアログによる再復号もサポート。取り込み後は Windows DPAPI で再暗号化保存。
+    - 「既存ブックマークへ追加・同名上書き」と「全置換」を選択可能。
+  - **INI エクスポート (`INI出力` ボタン / メニュー「接続 → 設定の移行」)**:
+    - 現在のブックマークを FFFTP 互換 INI（`[FFFTP\Options\HostN]`）として出力。
+    - パスワードの AES-256-CBC（`0C` 形式・任意マスターパスワード対応）暗号化出力、または安全共有用のパスワード除外出力を選択可能。
+    - FTPDX 独自設定（抽出フォルダ・並列数・自己証明書許可）も互換拡張キー（`FTPDX_*`）として併記し、FTPDX 間の完全復元と FFFTP 互換を両立。
+
 ## [v0.2.0] - 2026-12-06
 
 ### Added
