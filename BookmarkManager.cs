@@ -74,6 +74,10 @@ public static class BookmarkManager
             {
                 acquired = true;
             }
+            if (!acquired)
+            {
+                throw new TimeoutException("ブックマークの排他ロックを10秒以内に取得できませんでした。別ウィンドウの保存完了後に再試行してください。");
+            }
             return action();
         }
         finally

@@ -29,7 +29,7 @@ public record UninstallOutcome(
 public static class InstallerEngine
 {
     public const string AppName = "FTPDX";
-    public const string AppVersion = "0.7.3";
+    public const string AppVersion = "0.7.4";
     private const int MaxPayloadEntries = 500;
     private const long MaxPayloadUncompressedBytes = 500L * 1024 * 1024; // 500MB
     public const string Publisher = "salessystem-inc";
@@ -94,18 +94,83 @@ public static class InstallerEngine
         return total;
     }
 
-    public static bool IsExistingInstallPresent(string installDir)
+    public static bool IsOfficialFtpdxInstallDir(string installDir)
     {
         try
         {
             if (string.IsNullOrWhiteSpace(installDir)) return false;
-            string full = Path.GetFullPath(installDir.Trim());
-            return File.Exists(Path.Combine(full, "FTPDX.exe"));
+            string full = Path.GetFullPath(installDir.Trim()).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            if (!Directory.Exists(full)) return false;
+
+            if (File.Exists(Path.Combine(full, "install_manifest.txt")) && File.Exists(Path.Combine(full, "FTPDX.exe")))
+            {
+                return true;
+            }
+
+            try
+            {
+                using var key = Registry.CurrentUser.OpenSubKey(UninstallKeyPath, writable: false);
+                if (key?.GetValue("InstallLocation") is string regLoc && !string.IsNullOrWhiteSpace(regLoc))
+                {
+                    string normReg = Path.GetFullPath(regLoc.Trim()).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                    if (string.Equals(full, normReg, StringComparison.OrdinalIgnoreCase) &&
+                        File.Exists(Path.Combine(full, "FTPDX.exe")))
+                    {
+                        return true;
+                    }
+                }
+            }
+            catch { }
+
+            return false;
         }
         catch
         {
             return false;
         }
+    }
+
+    public static bool IsExistingInstallPresent(string installDir) => IsOfficialFtpdxInstallDir(installDir);
+
+    public static bool HasIncompleteTransaction(string installDir, out string details)
+    {
+        details = "";
+        try
+        {
+            if (string.IsNullOrWhiteSpace(installDir)) return false;
+            string full = Path.GetFullPath(installDir.Trim());
+            if (!Directory.Exists(full)) return false;
+            string txMarker = Path.Combine(full, "._ftpdx_tx.json");
+            var rollbackDirs = Directory.GetDirectories(full, "._ftpdx_rollback_*");
+            if (File.Exists(txMarker) || rollbackDirs.Length > 0)
+            {
+                details = rollbackDirs.Length > 0 ? rollbackDirs[0] : txMarker;
+                return true;
+            }
+        }
+        catch { }
+        return false;
+    }
+
+    /// <summary>
+    /// P2-17: インストール先が空フォルダまたは正式な FTPDX インストール先であることを検証する。
+    /// 無関係な既存ファイルを含むフォルダへの上書き事故を防止する。
+    /// </summary>
+    public static void ValidateTargetDirectoryForInstall(string installDir, bool isJapanese)
+    {
+        string full = ValidateInstallDirectory(installDir, isJapanese);
+        ValidateNoReparsePointInHierarchy(full, full, isJapanese);
+
+        if (!Directory.Exists(full)) return;
+
+        bool hasAnyEntry = Directory.EnumerateFileSystemEntries(full).Any();
+        if (!hasAnyEntry) return;
+
+        if (IsOfficialFtpdxInstallDir(full)) return;
+
+        throw new InvalidOperationException(isJapanese
+            ? $"指定されたフォルダには FTPDX 以外の既存ファイルが存在します。データ保護のため、空のフォルダまたは専用のサブフォルダ（例: {Path.Combine(full, AppName)}）を指定してください。"
+            : $"The selected folder contains existing non-FTPDX files. To prevent overwriting unrelated files, please choose an empty folder or dedicated subfolder (e.g. {Path.Combine(full, AppName)}).");
     }
 
     public static long? TryGetDriveFreeBytes(string path)
@@ -342,6 +407,7 @@ public static class InstallerEngine
     public static string Install(InstallOptions opt, Action<int, string> reportProgress)
     {
         string installDir = ValidateInstallDirectory(opt.InstallDirectory, opt.IsJapanese);
+        ValidateTargetDirectoryForInstall(installDir, opt.IsJapanese);
 
         if (IsAppRunningInDirectory(installDir))
         {
@@ -429,6 +495,11 @@ public static class InstallerEngine
             }
 
             Directory.CreateDirectory(rollbackDir);
+            string txMarkerPath = Path.Combine(installDir, "._ftpdx_tx.json");
+            File.WriteAllText(
+                txMarkerPath,
+                JsonSerializer.Serialize(new { startedAtUtc = DateTime.UtcNow.ToString("O"), version = AppVersion, rollbackDir }),
+                new UTF8Encoding(false));
             reportProgress(60, opt.IsJapanese ? "プログラムファイルを反映中..." : "Committing application files...");
 
             for (int i = 0; i < installedFiles.Count; i++)
@@ -499,12 +570,20 @@ public static class InstallerEngine
             }
             File.Move(tmpManifest, manifestPath, overwrite: true);
 
+            TryDeleteFile(Path.Combine(installDir, "._ftpdx_tx.json"));
             TryDeleteDirectoryRecursive(stageDir);
             TryDeleteDirectoryRecursive(rollbackDir);
         }
-        catch
+        catch (Exception installEx)
         {
-            foreach (string created in newlyCreatedFiles) TryDeleteFile(created);
+            var rollbackErrors = new List<string>();
+            foreach (string created in newlyCreatedFiles)
+            {
+                if (!TryDeleteFileChecked(created, out string? delErr) && !string.IsNullOrEmpty(delErr))
+                {
+                    rollbackErrors.Add($"Cleanup failed: {delErr}");
+                }
+            }
             for (int i = backedUpOriginals.Count - 1; i >= 0; i--)
             {
                 var (destPath, backupPath) = backedUpOriginals[i];
@@ -517,9 +596,25 @@ public static class InstallerEngine
                         File.Move(backupPath, destPath, overwrite: true);
                     }
                 }
-                catch { }
+                catch (Exception rbEx)
+                {
+                    rollbackErrors.Add($"{Path.GetFileName(destPath)}: {rbEx.Message}");
+                }
             }
+
             TryDeleteDirectoryRecursive(stageDir);
+
+            // P1-06: 1件でも復元に失敗した場合、ロールバックフォルダを絶対に削除せず場所と復旧手順を通知する
+            if (rollbackErrors.Count > 0)
+            {
+                string rbDetail = string.Join(Environment.NewLine, rollbackErrors.Take(6));
+                throw new IOException(opt.IsJapanese
+                    ? $"インストールに失敗し、旧バージョンの一部復元にも失敗しました。旧ファイルは削除せず以下に保持されています:\n{rollbackDir}\n\n原因: {installEx.Message}\n復元失敗項目:\n{rbDetail}"
+                    : $"Installation failed and partial rollback failed. Original files were preserved at:\n{rollbackDir}\n\nCause: {installEx.Message}\nRollback errors:\n{rbDetail}",
+                    installEx);
+            }
+
+            TryDeleteFile(Path.Combine(installDir, "._ftpdx_tx.json"));
             TryDeleteDirectoryRecursive(rollbackDir);
             if (!installDirExisted) TryDeleteEmptyDirectory(installDir);
             throw;
@@ -635,7 +730,7 @@ public static class InstallerEngine
             "README.txt",
             "README.en.txt",
             "LICENSE",
-            "install_manifest.txt",
+            "THIRD_PARTY_NOTICES.md",
             Path.Combine("lang", "ja.json"),
             Path.Combine("lang", "en.json"),
             Path.Combine("lang", "README.txt")
@@ -648,8 +743,13 @@ public static class InstallerEngine
             {
                 foreach (string line in File.ReadAllLines(manifestPath, Encoding.UTF8))
                 {
-                    if (!string.IsNullOrWhiteSpace(line))
-                        filesToDelete.Add(line.Trim());
+                    string trimmed = line.Trim();
+                    if (!string.IsNullOrWhiteSpace(trimmed) &&
+                        !trimmed.Equals("install_manifest.txt", StringComparison.OrdinalIgnoreCase) &&
+                        !trimmed.Equals("FTPDX_Uninstaller.exe", StringComparison.OrdinalIgnoreCase))
+                    {
+                        filesToDelete.Add(trimmed);
+                    }
                 }
             }
             catch { }
@@ -690,14 +790,30 @@ public static class InstallerEngine
             statusCallback(isJapanese ? "ユーザー設定・ブックマークを削除中..." : "Removing user settings and bookmarks...");
             try
             {
-                var attrs = File.GetAttributes(UserDataDir);
-                bool isReparse = (attrs & FileAttributes.ReparsePoint) != 0;
-                Directory.Delete(UserDataDir, recursive: !isReparse);
+                ValidateNoReparsePointInHierarchy(UserDataDir, UserDataDir, isJapanese);
+                Directory.Delete(UserDataDir, recursive: true);
             }
             catch (Exception ex)
             {
                 failedDeletes.Add($"%AppData%\FTPDX: {ex.Message}");
             }
+        }
+
+        // P2-15: 主要ファイルの削除に失敗した場合は、install_manifest.txt・FTPDX_Uninstaller.exe・Windowsアプリ一覧登録をすべて維持して再実行可能にする
+        if (failedDeletes.Count > 0)
+        {
+            string details = string.Join(Environment.NewLine, failedDeletes.Take(6));
+            throw new IOException(isJapanese
+                ? $"一部のファイルを削除できなかったためアンインストールを完了できませんでした（アンインストーラーとアプリ一覧の登録は維持されています）:\n{details}"
+                : $"Uninstallation incomplete because some files could not be deleted (uninstaller and Windows Apps & Features entry preserved):\n{details}");
+        }
+
+        // 全主要ファイルの削除完了を確認した後に、マニフェスト・外部からのアンインストーラー・アプリ一覧登録を順番に削除
+        if (File.Exists(manifestPath) && !TryDeleteFileChecked(manifestPath, out string? mErr) && !string.IsNullOrEmpty(mErr))
+        {
+            throw new IOException(isJapanese
+                ? $"インストール記録ファイル(install_manifest.txt)を削除できませんでした: {mErr}"
+                : $"Could not remove install_manifest.txt: {mErr}");
         }
 
         string uninstallerExe = Path.Combine(fullInstallDir, "FTPDX_Uninstaller.exe");
@@ -709,16 +825,10 @@ public static class InstallerEngine
         {
             if (!TryDeleteFileChecked(uninstallerExe, out string? uErr) && !string.IsNullOrEmpty(uErr))
             {
-                failedDeletes.Add(uErr);
+                throw new IOException(isJapanese
+                    ? $"アンインストーラーを削除できませんでした（アプリ一覧の登録は維持されています）: {uErr}"
+                    : $"Could not remove FTPDX_Uninstaller.exe (Apps & Features entry preserved): {uErr}");
             }
-        }
-
-        if (failedDeletes.Count > 0)
-        {
-            string details = string.Join(Environment.NewLine, failedDeletes.Take(6));
-            throw new IOException(isJapanese
-                ? $"一部のファイルを削除できなかったためアンインストールを完了できませんでした（アプリ一覧の登録は維持されています）:\n{details}"
-                : $"Uninstallation incomplete because some files could not be deleted (Windows Apps & Features entry preserved):\n{details}");
         }
 
         Registry.CurrentUser.DeleteSubKeyTree(UninstallKeyPath, throwOnMissingSubKey: false);
@@ -934,23 +1044,33 @@ public static class InstallerEngine
             throw new InvalidDataException($"Path escapes root directory: {targetPath}");
         }
 
-        if (Directory.Exists(fullRoot) && (File.GetAttributes(fullRoot) & FileAttributes.ReparsePoint) != 0)
+        // P1-05: 指定ルートより上の親階層も含め、ドライブルート／UNC共有ルートから対象パスまで全階層を検証する
+        string? fsRoot = Path.GetPathRoot(fullTarget);
+        if (string.IsNullOrWhiteSpace(fsRoot))
         {
-            throw new IOException(isJapanese
-                ? $"シンボリックリンク／ジャンクション配下への操作をブロックしました: {fullRoot}"
-                : $"Blocked operation through symbolic link/junction: {fullRoot}");
+            throw new IOException($"Cannot resolve filesystem root for: {fullTarget}");
         }
 
-        string rel = Path.GetRelativePath(fullRoot, fullTarget);
-        if (rel == "." || string.IsNullOrEmpty(rel)) return;
-
-        string current = fullRoot;
-        foreach (string seg in rel.Split(new[] { Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar }, StringSplitOptions.RemoveEmptyEntries))
+        string current = fsRoot.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        string remainder = fullTarget[fsRoot.Length..];
+        foreach (string seg in remainder.Split(new[] { Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar }, StringSplitOptions.RemoveEmptyEntries))
         {
-            current = Path.Combine(current, seg);
+            current = current.EndsWith(':') ? $"{current}{Path.DirectorySeparatorChar}{seg}" : Path.Combine(current, seg);
             if (Directory.Exists(current) || File.Exists(current))
             {
-                if ((File.GetAttributes(current) & FileAttributes.ReparsePoint) != 0)
+                FileAttributes attrs;
+                try
+                {
+                    attrs = File.GetAttributes(current);
+                }
+                catch (Exception ex)
+                {
+                    throw new IOException(isJapanese
+                        ? $"パスの属性を確認できないため操作を中止しました: {current} ({ex.Message})"
+                        : $"Cannot verify path attributes; operation blocked: {current} ({ex.Message})", ex);
+                }
+
+                if ((attrs & FileAttributes.ReparsePoint) != 0)
                 {
                     throw new IOException(isJapanese
                         ? $"シンボリックリンク／ジャンクション経由のファイル操作をブロックしました: {current}"

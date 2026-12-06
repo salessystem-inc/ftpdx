@@ -15,7 +15,7 @@ namespace FTPDX;
 
 public class MainForm : Form
 {
-    private const string AppVersion = "v0.7.3";
+    private const string AppVersion = "v0.7.4";
 
     private readonly FtpTransferEngine _engine = new();
     private CancellationTokenSource? _transferCts;
@@ -27,7 +27,7 @@ public class MainForm : Form
     private string _currentRemotePath = "/";
     private string _connectedHostLabel = "";
     private string _connectedBookmarkName = "";
-    private readonly Dictionary<string, List<FailedTransferItem>> _failedItemsBySite = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, List<FailedTransferItem>> _failedItemsBySite = new(StringComparer.Ordinal);
     private string _lastConnectionState = "Disconnected";
     private FtpListItem[] _cachedRemoteItems = Array.Empty<FtpListItem>();
     private List<FtpBookmark> _bookmarks = new();
@@ -1610,7 +1610,7 @@ public class MainForm : Form
         _btnImportIni.Enabled = !busy && !configured;
         _btnDisconnect.Enabled = !busy && (connected || configured);
         bool hasMatchingFailed = configured && _failedItems.Count > 0 &&
-            _failedItems.All(f => string.IsNullOrEmpty(f.SiteKey) || string.Equals(f.SiteKey, _engine.ActiveSiteKey, StringComparison.OrdinalIgnoreCase));
+            _failedItems.All(f => !string.IsNullOrEmpty(f.SiteKey) && string.Equals(f.SiteKey, _engine.ActiveSiteKey, StringComparison.Ordinal));
         _btnRetryFailed.Enabled = !busy && hasMatchingFailed;
         _btnCancel.Enabled = _isTransferring;
 
@@ -1884,7 +1884,7 @@ public class MainForm : Form
             if (e.KeyCode == Keys.Enter)
             {
                 e.SuppressKeyPress = true;
-                await LoadRemoteDirectoryAsync(_txtRemotePath.Text.Trim());
+                await LoadRemoteDirectoryAsync(_txtRemotePath.Text, fromUserInput: true);
             }
         };
         _txtRemoteSearch.TextChanged += (_, _) => RenderRemoteList();
@@ -2333,7 +2333,7 @@ public class MainForm : Form
             RenderFailedList(siteFailures);
 
             string initPath = string.IsNullOrWhiteSpace(_txtRemotePath.Text) ? "/" : _txtRemotePath.Text.Trim();
-            await LoadRemoteDirectoryAsync(initPath);
+            await LoadRemoteDirectoryAsync(initPath, fromUserInput: true);
         }
         catch (Exception ex)
         {
@@ -2368,13 +2368,16 @@ public class MainForm : Form
         EnqueueLog("Disconnected from server.");
     }
 
-    private async Task LoadRemoteDirectoryAsync(string path)
+    private async Task LoadRemoteDirectoryAsync(string path, bool fromUserInput = false)
     {
         if (!_engine.IsConfigured) return;
         int seq = Interlocked.Increment(ref _remoteLoadSeq);
         try
         {
-            string target = FtpTransferEngine.NormalizeRemotePath(path);
+            // P2-12: サーバーから取得した正確なパス(ダブルクリック等)は Trim/バックスラッシュ変換せずそのまま検証
+            string target = fromUserInput
+                ? FtpTransferEngine.NormalizeRemotePath(path)
+                : FtpTransferEngine.ValidateExactRemotePath(path);
             var items = await _engine.ListDirectoryAsync(target, CancellationToken.None);
             if (seq != Volatile.Read(ref _remoteLoadSeq)) return;
 
@@ -2521,7 +2524,7 @@ public class MainForm : Form
             TransferPreviewResult? preview = null;
             try
             {
-                preview = await FtpTransferEngine.BuildUploadPreviewAsync(localPaths, _currentRemotePath, UpdateScanCounters, _transferCts.Token);
+                preview = await FtpTransferEngine.BuildUploadPreviewAsync(localPaths, _currentRemotePath, UpdateScanCounters, _transferCts.Token, _engine.ActiveConnectionInfo, _engine.ActiveSessionId);
             }
             catch (Exception ex)
             {
@@ -2546,7 +2549,7 @@ public class MainForm : Form
             bool runNow = ShowTransferPreviewDialog(preview, canRunNow: _engine.IsConfigured && preview.TotalFiles > 0);
             if (runNow)
             {
-                await ExecutePreparedUploadAsync(localPaths, preview.Jobs);
+                await ExecutePreparedUploadAsync(localPaths, preview.Jobs, preview.ScanErrors);
             }
             return;
         }
@@ -2597,7 +2600,7 @@ public class MainForm : Form
             bool runNow = ShowTransferPreviewDialog(preview, canRunNow: preview.TotalFiles > 0);
             if (runNow)
             {
-                await ExecutePreparedDownloadAsync(preview.Jobs);
+                await ExecutePreparedDownloadAsync(preview.Jobs, preview.ScanErrors);
             }
             return;
         }
@@ -2811,7 +2814,7 @@ public class MainForm : Form
         return decision;
     }
 
-    private async Task ExecutePreparedUploadAsync(string[] localPaths, List<TransferJob> jobs)
+    private async Task ExecutePreparedUploadAsync(string[] localPaths, List<TransferJob> jobs, List<FailedTransferItem>? priorScanErrors = null)
     {
         if (_isTransferring || !_engine.IsConfigured || jobs.Count == 0) return;
 
@@ -2842,7 +2845,8 @@ public class MainForm : Form
                 backupConfig,
                 UpdateBackupCounters,
                 localBaseRootDir: _currentLocalPath,
-                remoteBaseForManifest: _currentRemotePath);
+                remoteBaseForManifest: _currentRemotePath,
+                priorScanErrors: priorScanErrors);
 
             FinishTransfer(T("msg.label_upload"), res);
             await LoadRemoteDirectoryAsync(_currentRemotePath);
@@ -2861,7 +2865,7 @@ public class MainForm : Form
         }
     }
 
-    private async Task ExecutePreparedDownloadAsync(List<TransferJob> jobs)
+    private async Task ExecutePreparedDownloadAsync(List<TransferJob> jobs, List<FailedTransferItem>? priorScanErrors = null)
     {
         if (_isTransferring || !_engine.IsConfigured || jobs.Count == 0) return;
 
@@ -2878,7 +2882,8 @@ public class MainForm : Form
                 EnqueueLog,
                 UpdateProgressCounters,
                 _transferCts.Token,
-                localBaseRootDir: _currentLocalPath);
+                localBaseRootDir: _currentLocalPath,
+                priorScanErrors: priorScanErrors);
 
             FinishTransfer(T("msg.label_download"), res);
             LoadLocalDirectory(_currentLocalPath);
@@ -3270,16 +3275,16 @@ public class MainForm : Form
     {
         if (_isTransferring || !_engine.IsConfigured || _failedItems.Count == 0) return;
 
-        // P1-01: 別サーバーへの誤再送を構造的に禁止（接続先サイトの一致を必須検証）
+        // P1-01: 別サーバー・別アカウント（大文字小文字区別）・別接続方式への誤再送を構造的に禁止（空SiteKeyも拒否）
         string currentSiteKey = _engine.ActiveSiteKey;
         var mismatched = _failedItems
-            .Where(f => !string.IsNullOrEmpty(f.SiteKey) &&
-                        !string.Equals(f.SiteKey, currentSiteKey, StringComparison.OrdinalIgnoreCase))
+            .Where(f => string.IsNullOrWhiteSpace(f.SiteKey) ||
+                        !string.Equals(f.SiteKey, currentSiteKey, StringComparison.Ordinal))
             .ToList();
         if (mismatched.Count > 0)
         {
             string origSite = string.IsNullOrWhiteSpace(mismatched[0].Host)
-                ? mismatched[0].SiteKey
+                ? (string.IsNullOrWhiteSpace(mismatched[0].SiteKey) ? "(unknown)" : mismatched[0].SiteKey)
                 : $"{mismatched[0].User}@{mismatched[0].Host}:{mismatched[0].Port}";
             MessageBox.Show(
                 this,
@@ -3290,21 +3295,22 @@ public class MainForm : Form
             return;
         }
 
-        var jobs = _failedItems.Select(f => f.Job).ToList();
-        bool hasUpload = jobs.Any(j => j.IsUpload);
+        var retrySnapshot = new List<FailedTransferItem>(_failedItems);
+        bool hasUpload = retrySnapshot.Any(f => f.Job.IsUpload);
+        bool hasDirScan = retrySnapshot.Any(f => f.Job.Kind == TransferJobKind.DirectoryScan);
         UploadBackupConfig? backupConfig = null;
         if (hasUpload && !TryPrepareUploadBackupConfig(out backupConfig))
         {
             return;
         }
 
-        SetTransferUiState(true, scanning: false);
+        SetTransferUiState(true, scanning: hasDirScan);
         _transferCts = new CancellationTokenSource();
         _transferWatch.Restart();
         try
         {
-            var res = await _engine.RetryJobsAsync(
-                jobs,
+            var res = await _engine.RetryFailedItemsAsync(
+                retrySnapshot,
                 (int)_numWorkers.Value,
                 _chkSkipSameSize.Checked,
                 hasUpload ? CreateUploadOverwritePolicy() : null,
@@ -3313,6 +3319,7 @@ public class MainForm : Form
                 _transferCts.Token,
                 backupConfig,
                 UpdateBackupCounters,
+                UpdateScanCounters,
                 localBaseRootDir: _currentLocalPath,
                 remoteBaseForManifest: _currentRemotePath);
 
@@ -3363,12 +3370,20 @@ public class MainForm : Form
 
         if (!(res.WasCanceled && res.BackupSummary is { AbortedUpload: true }))
         {
-            UpdateFailedList(res.Failures);
+            // P2-11: キャンセル時の未実行・中断ジョブも失敗／未完了リストへ保持し、次回「再試行」で残りだけ再開可能にする
+            var combinedRetryable = new List<FailedTransferItem>(res.Failures);
+            if (res.CanceledItems is { Count: > 0 })
+            {
+                combinedRetryable.AddRange(res.CanceledItems);
+            }
+            UpdateFailedList(combinedRetryable);
         }
 
         if (res.WasCanceled)
         {
-            string msg = T("msg.transfer_canceled", label, res.Completed, res.Skipped, res.Failed, elapsed);
+            string msg = res.CanceledCount > 0
+                ? T("msg.transfer_canceled_remaining", label, res.Completed, res.Skipped, res.Failed, res.CanceledCount, elapsed)
+                : T("msg.transfer_canceled", label, res.Completed, res.Skipped, res.Failed, elapsed);
             EnqueueLog($"=== {msg} ===");
             _lblStatus.Text = msg;
             return;
@@ -3628,7 +3643,8 @@ public class MainForm : Form
         _failedItems = failures;
         var items = failures.Select(f =>
         {
-            var lvi = new ListViewItem(f.Job.IsUpload ? "UP" : "DL");
+            string dirTag = (f.Job.IsUpload ? "UP" : "DL") + (f.Job.Kind == TransferJobKind.DirectoryScan ? "-DIR" : "");
+            var lvi = new ListViewItem(dirTag);
             lvi.SubItems.Add(f.Job.RemotePath);
             lvi.SubItems.Add(LogSanitizer.Sanitize(f.ErrorMessage));
             lvi.SubItems.Add(f.FailedAt.ToString("HH:mm:ss"));

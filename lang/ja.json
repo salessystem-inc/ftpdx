@@ -2,7 +2,7 @@
   "code": "ja",
   "name": "日本語",
   "author": "salessystem-inc",
-  "version": "0.7.3",
+  "version": "0.7.4",
   "strings": {
     "app.title": "FTPDX {0} — 軽量・高耐久 並列FTP/FTPSクライアント",
     "app.about_title": "FTPDX バージョン情報",
@@ -314,6 +314,7 @@
     "msg.retry_site_mismatch": "失敗ジョブの元の接続先 ({0}) と現在の接続先 ({1}) が異なるため、別サーバーへの誤転送を防ぐ目的で再試行をブロックしました。\n元のサーバーへ再接続してから再試行してください。",
     "preview.scan_errors": "\n⚠ 探索エラー / 除外項目: {0:N0} 件（詳細はログをご確認ください）",
     "ini.dlg_export_weak_compat": "FFFTP 既定固定鍵互換モードを使用する（非推奨・鍵が公開値のため機密環境では非推奨）",
-    "ini.dlg_export_master_required": "パスワードを含めて INI 出力する場合は、任意のマスターパスワードを入力してください。\n（FFFTP 既定固定鍵で出力する必要がある場合のみ互換モードにチェックを入れてください）"
+    "ini.dlg_export_master_required": "パスワードを含めて INI 出力する場合は、任意のマスターパスワードを入力してください。\n（FFFTP 既定固定鍵で出力する必要がある場合のみ互換モードにチェックを入れてください）",
+    "msg.transfer_canceled_remaining": "{0}中断: 成功 {1:N0} / スキップ {2:N0} / 失敗 {3:N0} / 未完了(再試行可) {4:N0} (経過 {5})"
   }
 }

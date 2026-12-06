@@ -1906,6 +1906,7 @@ public class SetupForm : Form
         try
         {
             string validated = InstallerEngine.ValidateInstallDirectory(raw, _isJapanese);
+            InstallerEngine.ValidateTargetDirectoryForInstall(validated, _isJapanese);
             long? freeBytes = InstallerEngine.TryGetDriveFreeBytes(validated);
             string reqText = _estimatedRequiredBytes > 0 ? InstallerEngine.FormatBytes(_estimatedRequiredBytes) : "—";
             string freeText = freeBytes.HasValue ? InstallerEngine.FormatBytes(freeBytes.Value) : "—";
@@ -1967,7 +1968,20 @@ public class SetupForm : Form
         string rawDir = _txtInstallDir.Text.Trim();
         try
         {
-            InstallerEngine.ValidateInstallDirectory(rawDir, _isJapanese);
+            InstallerEngine.ValidateTargetDirectoryForInstall(rawDir, _isJapanese);
+            if (InstallerEngine.HasIncompleteTransaction(rawDir, out string txDetail))
+            {
+                var txDr = MessageBox.Show(
+                    this,
+                    _isJapanese
+                        ? $"前回の未完了インストール痕跡が検出されました:\n{txDetail}\n\n続行して修復インストールを実行しますか？"
+                        : $"An incomplete previous installation transaction was detected:\n{txDetail}\n\nContinue with repair installation?",
+                    Text,
+                    MessageBoxButtons.YesNo,
+                    MessageBoxIcon.Warning,
+                    MessageBoxDefaultButton.Button2);
+                if (txDr != DialogResult.Yes) return;
+            }
         }
         catch (Exception ex)
         {

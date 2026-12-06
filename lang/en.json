@@ -2,7 +2,7 @@
   "code": "en",
   "name": "English",
   "author": "salessystem-inc",
-  "version": "0.7.3",
+  "version": "0.7.4",
   "strings": {
     "app.title": "FTPDX {0} — Lightweight Resilient Parallel FTP/FTPS Client",
     "app.about_title": "About FTPDX",
@@ -314,6 +314,7 @@
     "msg.retry_site_mismatch": "Blocked retry to prevent cross-server misdelivery: the failed jobs belong to ({0}), but you are currently connected to ({1}).\nReconnect to the original server before retrying.",
     "preview.scan_errors": "\n⚠ Scan errors / excluded items: {0:N0} (see Transfer Log for details)",
     "ini.dlg_export_weak_compat": "Use FFFTP default fixed-key compatibility mode (not recommended for sensitive hosts)",
-    "ini.dlg_export_master_required": "Please enter a custom master password when exporting passwords.\n(Only check compatibility mode if you explicitly need FFFTP's well-known default key.)"
+    "ini.dlg_export_master_required": "Please enter a custom master password when exporting passwords.\n(Only check compatibility mode if you explicitly need FFFTP's well-known default key.)",
+    "msg.transfer_canceled_remaining": "{0} canceled: OK {1:N0} / Skipped {2:N0} / Failed {3:N0} / Unfinished(Retryable) {4:N0} ({5})"
   }
 }

@@ -223,6 +223,7 @@ public static class LocalizationManager
         ["msg.label_upload"] = "アップロード",
         ["msg.label_retry"] = "再試行",
         ["msg.transfer_canceled"] = "{0}を中断しました (完了: {1:N0}, スキップ: {2:N0}, 失敗: {3:N0} / 経過: {4})",
+        ["msg.transfer_canceled_remaining"] = "{0}中断: 成功 {1:N0} / スキップ {2:N0} / 失敗 {3:N0} / 未完了(再試行可) {4:N0} (経過 {5})",
         ["msg.transfer_auth_stopped"] = "{0}を停止しました: 認証エラー(530) (失敗: {1:N0})",
         ["msg.transfer_zero"] = "{0}完了: 対象ファイルは 0 件でした (所要時間: {1})",
         ["msg.transfer_done"] = "{0}完了: 成功 {1:N0} / スキップ {2:N0} / 失敗 {3:N0} (所要時間: {4})",
@@ -538,6 +539,7 @@ public static class LocalizationManager
         ["msg.label_upload"] = "Upload",
         ["msg.label_retry"] = "Retry",
         ["msg.transfer_canceled"] = "{0} canceled (Done: {1:N0}, Skipped: {2:N0}, Failed: {3:N0} / Elapsed: {4})",
+        ["msg.transfer_canceled_remaining"] = "{0} canceled: OK {1:N0} / Skipped {2:N0} / Failed {3:N0} / Unfinished(Retryable) {4:N0} ({5})",
         ["msg.transfer_auth_stopped"] = "{0} stopped: Authentication error (530) (Failed: {1:N0})",
         ["msg.transfer_zero"] = "{0} finished: 0 matching files found (Elapsed: {1})",
         ["msg.transfer_done"] = "{0} complete: Success {1:N0} / Skipped {2:N0} / Failed {3:N0} (Elapsed: {4})",
@@ -953,7 +955,7 @@ public static class LocalizationManager
             Code = "xx-XX",
             Name = "Your Language Name",
             Author = "Your Name",
-            Version = "0.7.3",
+            Version = "0.7.4",
             Strings = new Dictionary<string, string>(baseDict, StringComparer.Ordinal)
         };
 

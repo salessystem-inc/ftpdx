@@ -3,7 +3,7 @@ chcp 65001 > nul
 cd /d "%~dp0"
 
 echo ==============================================================
-echo   FTPDX v0.7.3 Installer + Portable Build Script
+echo   FTPDX v0.7.4 Installer + Portable Build Script
 echo ==============================================================
 echo.
 
@@ -88,6 +88,8 @@ copy /y "README.en.txt" "installer\_stage\README.en.txt" >nul
 if errorlevel 1 goto :payload_failed
 copy /y "LICENSE" "installer\_stage\LICENSE" >nul
 if errorlevel 1 goto :payload_failed
+copy /y "THIRD_PARTY_NOTICES.md" "installer\_stage\THIRD_PARTY_NOTICES.md" >nul
+if errorlevel 1 goto :payload_failed
 xcopy /e /i /y /q "lang" "installer\_stage\lang" >nul
 if errorlevel 1 goto :payload_failed
 powershell -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Stop'; Add-Type -AssemblyName System.IO.Compression.FileSystem; $src=(Get-Item -LiteralPath 'installer\_stage').FullName; $dst=Join-Path (Get-Item -LiteralPath 'installer').FullName 'payload.zip'; if (Test-Path -LiteralPath $dst) { Remove-Item -LiteralPath $dst -Force }; [System.IO.Compression.ZipFile]::CreateFromDirectory($src, $dst, [System.IO.Compression.CompressionLevel]::Optimal, $false)"
@@ -101,11 +103,11 @@ if exist "installer\bin" rmdir /s /q "installer\bin"
 dotnet publish installer\FTPDX.Setup.csproj -c Release -r %RID% -p:PublishSingleFile=true --self-contained false -o ./dist-installer
 if errorlevel 1 goto :build_failed
 
-if exist "dist-installer\FTPDX_Setup_v0.7.3.exe" del /f /q "dist-installer\FTPDX_Setup_v0.7.3.exe"
+if exist "dist-installer\FTPDX_Setup_v0.7.4.exe" del /f /q "dist-installer\FTPDX_Setup_v0.7.4.exe"
 if not exist "dist-installer\FTPDX_Setup.exe" goto :build_failed
-move /y "dist-installer\FTPDX_Setup.exe" "dist-installer\FTPDX_Setup_v0.7.3.exe" >nul
+move /y "dist-installer\FTPDX_Setup.exe" "dist-installer\FTPDX_Setup_v0.7.4.exe" >nul
 if errorlevel 1 goto :build_failed
-if not exist "dist-installer\FTPDX_Setup_v0.7.3.exe" goto :build_failed
+if not exist "dist-installer\FTPDX_Setup_v0.7.4.exe" goto :build_failed
 if exist "installer\_stage" rmdir /s /q "installer\_stage"
 if exist "installer\payload.zip" del /f /q "installer\payload.zip"
 
@@ -113,7 +115,7 @@ echo.
 echo ==============================================================
 echo   ビルド完了！ [%RID%]
 echo   1. ポータブル版 (インストール不要): dist\FTPDX.exe
-echo   2. インストーラー版 (セットアップ): dist-installer\FTPDX_Setup_v0.7.3.exe
+echo   2. インストーラー版 (セットアップ): dist-installer\FTPDX_Setup_v0.7.4.exe
 echo   ※ .NET ランタイム未導入の別PCへ配布する場合は build_standalone.bat を実行してください。
 echo ==============================================================
 pause

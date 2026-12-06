@@ -6,6 +6,36 @@
 
 **FTPDX** のバージョン別変更履歴です。
 
+## [v0.7.4] - 2026-12-07
+
+### Security & Critical Fixes (P1: 6件全件修正)
+- **【P1-01】大文字・小文字の異なる FTP アカウントおよび接続方式違いへの誤再送を完全防止 (`FtpTransferEngine.cs` / `MainForm.cs`)**:
+  - `BuildSiteKey` でホスト名のみ小文字正規化し、FTP ユーザー名（`Ordinal` 厳密区別）と接続方式（`EncryptionOption`）を含めるよう修正。`_failedItemsBySite` も `StringComparer.Ordinal` へ変更し、空 `SiteKey` を禁止したうえで UI・エンジン双方で一致を必須検証。
+- **【P1-02】安全アップロード切替失敗時の既存ファイル消失を防止する永続復旧ジャーナル＆再接続ロールバック (`FtpTransferEngine.cs`)**:
+  - `%AppData%\FTPDX\recovery_journal.json` に一時ファイル・退避ファイル・状態（`TempPendingCleanup` / `OldStagedPending` / `OldStagedConfirmed` / `Swapped` / `RollbackPending`）を永続記録。切替や応答消失で通信断が起きても別接続を再確立してロールバック・検証し、即時復旧不能時は次回接続時に `RecoverPendingJournalEntriesAsync` で自動復元・一時ファイル回収を実行。
+- **【P1-03】ファイル存在確認不能時の上書き保護突破を解消 (`FtpTransferEngine.cs`)**:
+  - `CheckRemoteFileExistsThreeStateAsync` で 550 応答や `SIZE` 非対応を安易に `NotFound` と判定しないよう修正。最も近い既存の親ディレクトリ一覧を取得して対象不在を確定できた場合のみ `NotFound` とし、権限不足や一覧取得不能時はすべて `Unknown`（安全停止）へ厳格化。
+- **【P1-04】バックアップ実ファイルと管理情報（`manifest.json` / `transfer_result.json`）の保存領域を完全分離 (`FtpTransferEngine.cs`)**:
+  - 実ファイル保存先を `{snapshotDir}\files\...` に分離し、サーバールートに `manifest.json` 等が存在しても上書き衝突しない構造へ刷新。さらにマニフェスト更新の排他ロック（`ManifestSyncRoot`）と衝突管理セット（`UsedBackupLocalPaths`）の共有により、並列再退避時の上書き競合を解消。
+- **【P1-05】ドライブルート／UNC 共有ルートからの全親階層リパースポイント検証＆フェイルクローズ化 (`FtpTransferEngine.cs` / `installer/InstallerEngine.cs`)**:
+  - 指定ルートより上の親階層も含めて全階層を検証する `ValidateNoReparsePointFromRoot` を導入し、属性取得不能時も安全扱い（`false`）せず例外で安全停止するよう強化。
+- **【P1-06】インストール失敗時のロールバック失敗で旧ファイルを削除しないよう修正 (`installer/InstallerEngine.cs` / `installer/SetupForm.cs`)**:
+  - ファイル単位で復元成否を記録し、1件でも復元に失敗した場合はロールバックフォルダ（`._ftpdx_rollback_*`）を削除せず場所と原因をユーザーへ通知。さらに未完了トランザクションマーカー（`._ftpdx_tx.json`）でプロセス強制終了後の次回起動時検知を追加。
+
+### Fixed & Improved (P2: 11件全件修正 + P3改善)
+- **【P2-07】上書き直前のリモート変更検知を「一時ファイル転送完了後・本ファイル置換直前」へ移動 (`FtpTransferEngine.cs`)**: 大容量アップロード中の外部更新も検知し、メタデータ取得不能時も再退避を実行。
+- **【P2-08】バックアップ整合性検証＆マニフェスト保存の必須化 (`FtpTransferEngine.cs`)**: 退避サイズ検証・厳密 SHA-256 計算・マニフェスト保存失敗時の安全中断・`GetListing` フォールバック付き一時ファイルサイズ検証を実装。
+- **【P2-09】フォルダ探索失敗とファイル転送失敗を `TransferJobKind`（`FileTransfer` / `DirectoryScan`）で分離 (`FtpTransferEngine.cs` / `MainForm.cs`)**: `RetryFailedItemsAsync` で `DirectoryScan` 失敗をフォルダ再探索から正しく再実行し、アップロード探索失敗時も正確なリモートパスを記録。
+- **【P2-10】明示的ディレクトリ走査によるアクセス拒否・探索エラーの完全集計＆プレビュー引き継ぎ (`FtpTransferEngine.cs` / `MainForm.cs`)**: `IgnoreInaccessible = true` を廃止し全フォルダを明示列挙してエラー集計。プレビュー時の `ScanErrors` も実行後の最終結果へ引き継ぐよう修正。
+- **【P2-11】キャンセル時の未実行・中断ジョブを再試行可能に (`FtpTransferEngine.cs` / `MainForm.cs`)**: `TransferResult.CanceledItems` を返却し、キャンセル後も成功済みを除いた残り未完了ジョブだけをワンクリックで再開可能に。
+- **【P2-12】サーバー取得リモートパスの無改変検証 (`FtpTransferEngine.cs` / `MainForm.cs`)**: `ValidateExactRemotePath` からバックスラッシュ置換を撤廃し、`LoadRemoteDirectoryAsync` もユーザー手入力時のみ正規化するよう分離。
+- **【P2-13】`BookmarkManager` の Mutex 取得タイムアウト時にロックなしで保存していた不具合を修正 (`BookmarkManager.cs`)**: 取得失敗時は `TimeoutException` を送出しデータ競合を防止。
+- **【P2-14】ローカルフォルダ移動後の失敗ジョブ再試行が可能に (`FtpTransferEngine.cs`)**: 各 `TransferJob` に作成時の `LocalBaseDir` を保持し、再試行時の安全パス検証に元ルートを使用。
+- **【P2-15】アンインストール失敗時に `install_manifest.txt` と `FTPDX_Uninstaller.exe` が先に消える不具合を修正 (`installer/InstallerEngine.cs`)**: 全主要ファイルの削除完了確認後にのみマニフェスト・アンインストーラー・アプリ一覧登録を削除するよう順序を厳格化。
+- **【P2-16】アップロード途中切断時のリモート一時ファイル（`.ftpdxtmp`）を即時削除＆切断時は次回接続時に自動回収 (`FtpTransferEngine.cs`)**。
+- **【P2-17】無関係な既存ファイルを含むフォルダへの誤インストール上書きを禁止 (`installer/InstallerEngine.cs` / `installer/SetupForm.cs`)**: 空フォルダまたは正式な FTPDX インストール先のみ許可。
+- **【P3 改善】同期進捗コールバック（`SyncProgress<T>`）による転送完了後バイト二重計上競合の解消、および `THIRD_PARTY_NOTICES.md` の著作権・MIT全文整備＆各 `build*.bat` / GitHub Actions 配布物への同梱対応**。
+
 ## [v0.7.3] - 2026-12-07
 
 ### Security & Critical Fixes (P1: 6件一括修正)

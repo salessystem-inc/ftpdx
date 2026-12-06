@@ -6,6 +6,36 @@
 
 All notable changes to **FTPDX** are documented in this file.
 
+## [v0.7.4] - 2026-12-07
+
+### Security & Critical Fixes (All 6 P1 Findings)
+- **[P1-01] Eliminated cross-account retry between case-variant FTP usernames & encryption modes (`FtpTransferEngine.cs`, `MainForm.cs`)**:
+  - Updated `BuildSiteKey` to lowercase only hostnames while preserving exact case-sensitive usernames (`Ordinal`) and `EncryptionOption`, switched `_failedItemsBySite` to `StringComparer.Ordinal`, rejected empty `SiteKey`s, and enforced strict matching in both UI and engine (`RetryFailedItemsAsync`).
+- **[P1-02] Persistent recovery journal & reconnect-backed rollback for atomic uploads (`FtpTransferEngine.cs`)**:
+  - Added `%AppData%\FTPDX\recovery_journal.json` tracking temp/staged-old states, reconnect-backed rollback when swap fails on dropped sockets, and automatic startup/connect recovery (`RecoverPendingJournalEntriesAsync`).
+- **[P1-03] Fail-closed 3-state remote existence verification (`FtpTransferEngine.cs`)**:
+  - Stopped treating FTP `550` or unsupported `SIZE` as `NotFound`; `NotFound` is now returned only when listing the nearest existing ancestor directory confirms absence, returning `Unknown` otherwise.
+- **[P1-04] Isolated backup files under `files/` & serialized manifest updates (`FtpTransferEngine.cs`)**:
+  - Stored actual backed-up files under `{snapshotDir}\files\...` so root-level `manifest.json` / `transfer_result.json` on the server can never collide with metadata; added `ManifestSyncRoot` locking and shared `UsedBackupLocalPaths` reuse during re-backup.
+- **[P1-05] Full ancestor-to-root ReparsePoint verification & fail-closed attribute checks (`FtpTransferEngine.cs`, `installer/InstallerEngine.cs`)**:
+  - Walked every existing segment from drive/UNC root down to the target path (`ValidateNoReparsePointFromRoot`), failing closed if attributes cannot be read.
+- **[P1-06] Preserved rollback folder on partial rollback failure (`installer/InstallerEngine.cs`, `installer/SetupForm.cs`)**:
+  - Tracked per-file rollback results and preserved `._ftpdx_rollback_*` whenever any file fails to restore, surfacing exact recovery details; added incomplete transaction detection (`._ftpdx_tx.json`).
+
+### Fixed & Improved (All 11 P2 Findings + P3 Enhancements)
+- **[P2-07]** Moved pre-overwrite remote change verification to execute **after** temp file upload and **immediately before** commit swap, treating unavailable metadata as changed.
+- **[P2-08]** Enforced backup file size validation, strict SHA-256 hashing, mandatory manifest persistence (aborts upload on write failure), and `GetListing` fallback size checks for uploaded temp files.
+- **[P2-09]** Separated `TransferJobKind.DirectoryScan` from `FileTransfer` so retrying failed directory scans re-scans the directory properly.
+- **[P2-10]** Replaced `IgnoreInaccessible = true` with explicit per-directory enumeration to record every access-denied folder/file, and propagated preview `ScanErrors` into final `TransferResult`.
+- **[P2-11]** Returned `CanceledItems` on transfer cancellation so users can resume only unfinished/canceled jobs via Retry, and displayed remaining count in status.
+- **[P2-12]** Removed backslash replacement from `ValidateExactRemotePath` and restricted `NormalizeRemotePath` solely to user-typed path bar / initial paths.
+- **[P2-13]** Fixed `BookmarkManager` executing saves when `Mutex.WaitOne` timed out; now throws `TimeoutException` safely.
+- **[P2-14]** Stored original `LocalBaseDir` per `TransferJob` so retrying failed downloads works even after navigating the Local pane elsewhere.
+- **[P2-15]** Deferred deleting `install_manifest.txt`, `FTPDX_Uninstaller.exe`, and registry entries until all core files succeed during uninstall.
+- **[P2-16]** Registered `.ftpdxtmp` for immediate cleanup before upload starts, with reconnect cleanup and journal-backed deferred recovery on drops.
+- **[P2-17]** Restricted installs to empty directories or verified existing FTPDX installations to prevent overwriting unrelated files.
+- **[P3]** Replaced `Progress<FtpProgress>` with synchronous `SyncProgress<T>` to eliminate post-completion byte double-counting, expanded `THIRD_PARTY_NOTICES.md` with full MIT notices, and bundled it into all portable ZIPs and Setup EXEs.
+
 ## [v0.7.3] - 2026-12-07
 
 ### Security & Critical Fixes (All 6 P1 Findings)

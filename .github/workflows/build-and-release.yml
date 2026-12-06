@@ -50,6 +50,7 @@ jobs:
           Copy-Item ./README.txt ./stage-light/
           Copy-Item ./README.en.txt ./stage-light/
           Copy-Item ./LICENSE ./stage-light/
+          Copy-Item ./THIRD_PARTY_NOTICES.md ./stage-light/
           Copy-Item ./lang ./stage-light/lang -Recurse -Force
           $lightZip = Join-Path (Resolve-Path ./release-assets).Path 'FTPDX-win-x64-light.zip'
           if (Test-Path -LiteralPath $lightZip) { Remove-Item -LiteralPath $lightZip -Force }
@@ -68,6 +69,7 @@ jobs:
           Copy-Item ./README.txt ./stage-standalone/
           Copy-Item ./README.en.txt ./stage-standalone/
           Copy-Item ./LICENSE ./stage-standalone/
+          Copy-Item ./THIRD_PARTY_NOTICES.md ./stage-standalone/
           Copy-Item ./lang ./stage-standalone/lang -Recurse -Force
           $standaloneZip = Join-Path (Resolve-Path ./release-assets).Path 'FTPDX-win-x64-standalone.zip'
           if (Test-Path -LiteralPath $standaloneZip) { Remove-Item -LiteralPath $standaloneZip -Force }
