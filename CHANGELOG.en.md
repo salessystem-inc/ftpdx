@@ -6,6 +6,44 @@
 
 All notable changes to **FTPDX** are documented in this file.
 
+## [v0.6.1] - 2026-12-06
+
+### Fixed
+- **Fixed stale `installer\obj` cache causing outdated or missing `payload.zip` embedding (`build.bat`, `build_installer.bat`, `build_standalone.bat`, GitHub Actions)**:
+  - Cleans `installer\obj` and passes `--no-incremental` right before publishing `FTPDX.Setup.csproj`, guaranteeing the freshly generated `payload.zip` is always embedded.
+  - Replaced `Compress-Archive` wildcard path handling with `[System.IO.Compression.ZipFile]::CreateFromDirectory` so repository paths containing `[` or `]` never break packaging, and added strict error/output checks.
+- **Fixed uninstaller self-cleanup running before the completion dialog closed and holding directory locks (`installer/InstallerEngine.cs`, `installer/SetupForm.cs`, `installer/Program.cs`)**:
+  - Deferred `ScheduleSelfCleanupAfterExit` until right before process exit (after the user dismisses the completion dialog), set `WorkingDirectory` to `%TEMP%`, and added a retry loop to remove `FTPDX_Uninstaller.exe` and the empty install folder reliably.
+- **Fixed COM STA threading for `WScript.Shell` shortcut creation (`installer/InstallerEngine.cs`)**:
+  - Added `CreateShortcutSafeSta` to marshal `WScript.Shell` COM calls onto a dedicated STA thread whenever invoked from `Task.Run` (MTA).
+- **Hardened install path validation, locked-EXE detection & shortcut hygiene (`installer/InstallerEngine.cs`)**:
+  - Added `ValidateInstallDirectory` to block drive roots (e.g. `C:\`) and Windows system directories.
+  - Added a `FileShare.None` lock check on existing `FTPDX.exe` to catch running elevated processes reliably before extraction or removal.
+  - Cleaned opposite-language Start Menu uninstall shortcuts on reinstall and preserved existing tracked shortcut paths.
+
+### Improved
+- **Smaller standalone builds (`build_standalone.bat`, GitHub Actions)**: Enabled `-p:EnableCompressionInSingleFile=true` on self-contained publishes to cut standalone EXE & Setup EXE sizes roughly in half.
+- **Setup GUI & in-app startup sync (`installer/Program.cs`, `installer/SetupForm.cs`, `MainForm.cs`)**: Added global exception handling in Setup, disabled gray-out button styling while busy, `PerformLayout()` on language toggle, startup payload validation, proper `Font` disposal, and live `DropDownOpening` sync for the `View` startup checkmark.
+
+## [v0.6.0] - 2026-12-06
+
+### Added
+- **Native Windows Setup Installer & Uninstaller (`installer/FTPDX.Setup.csproj`)**:
+  - Pure .NET 8 WinForms Setup EXE requiring zero third-party installer tools, featuring bilingual Japanese/English UI (auto-detected with live switcher) and high-DPI support.
+  - Configurable setup checkboxes:
+    - Custom installation folder (default `%LocalAppData%\Programs\FTPDX`, no admin rights required)
+    - Create Desktop shortcut
+    - Create Start Menu shortcuts (FTPDX + Uninstaller)
+    - **Launch FTPDX automatically when Windows starts** (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run\FTPDX`)
+    - Launch FTPDX after installation
+  - Registers in Windows **Settings → Apps → Installed apps** with a safe uninstaller (`--uninstall` / `--uninstall --quiet`) that removes only manifest-tracked files and preserves `%AppData%\FTPDX` bookmarks/settings by default.
+- **Dual Portable + Installer Builds (`build.bat` / `build_installer.bat` / `build_standalone.bat` / GitHub Actions)**:
+  - `build.bat` (and `build_installer.bat`) generates BOTH the existing no-install portable EXE (`dist\FTPDX.exe`) and the Setup Installer EXE (`dist-installer\FTPDX_Setup_v0.6.0.exe`).
+  - `build_standalone.bat` generates BOTH self-contained portable and self-contained Setup EXEs for PCs without .NET installed.
+  - GitHub Actions publishes all 4 release assets automatically on tag push.
+- **In-App Windows Startup Toggle (`StartupManager.cs` / `MainForm.cs`)**:
+  - Added `View → Launch automatically when Windows starts` so users can toggle startup anytime after installing or when using the portable edition.
+
 ## [v0.5.3] - 2026-12-06
 
 ### Fixed

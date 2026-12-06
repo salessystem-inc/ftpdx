@@ -16,15 +16,17 @@
 
 ## 2. ビルド手順
 
-### 2.1 通常ビルド（推奨・軽量EXE）
-`build.bat` をダブルクリックします。
-- 出力先: `dist\FTPDX.exe`（および `dist\lang\*.json`）
+### 2.1 標準ビルド（ポータブルEXE＋インストーラーセットアップEXE 同時生成）
+`build.bat`（または `build_installer.bat`）をダブルクリックします。
+- ポータブル版（インストール不要）: `dist\FTPDX.exe`（および `dist\lang\*.json`）
+- インストーラー版（セットアップ）: `dist-installer\FTPDX_Setup_v0.6.1.exe`
 - 実行要件: 実行PCに `.NET 8 Desktop Runtime` が必要
 
-### 2.2 完全スタンドアロンビルド（配布用）
+### 2.2 完全スタンドアロンビルド（.NET未導入PC配布用・両方同時生成）
 `build_standalone.bat` をダブルクリックします。
-- 出力先: `dist-standalone\FTPDX.exe`（および `dist-standalone\lang\*.json`）
-- 実行要件: 追加ランタイム不要（Windows 10/11 であればそのまま起動可能）
+- 完全単体ポータブル版（インストール不要）: `dist-standalone\FTPDX.exe`
+- 完全単体インストーラー版（セットアップ）: `dist-installer-standalone\FTPDX_Setup_v0.6.1_standalone.exe`
+- 実行要件: 追加ランタイム不要（Windows 10/11 であればそのまま起動・インストール可能）
 
 ---
 
@@ -36,18 +38,18 @@
    - ブックマーク（`bookmarks.json`）および設定（`settings.json`）は `%AppData%\FTPDX\` に保存されるため、リポジトリ内には生成されません。
    - `.gitignore` に `bin/`, `obj/`, `dist/`, `dist-standalone/`, `push_to_github.bat` が含まれていることを確認してください。
 2. **ワンクリック公開・更新（`push_to_github.bat`）または手動コマンド**:
-   - 新規公開・既存リポジトリの更新（例: `v0.5.2` → `v0.5.3`）のどちらでも、展開フォルダ内の `push_to_github.bat` をダブルクリックするだけで自動反映されます。
+   - 新規公開・既存リポジトリの更新（例: `v0.6.0` → `v0.6.1`）のどちらでも、展開フォルダ内の `push_to_github.bat` をダブルクリックするだけで自動反映されます。
    - 手動で更新する場合:
    ```bat
    cd ftpdx
    git add -A
-   git commit -m "Release FTPDX v0.5.3"
+   git commit -m "Release FTPDX v0.6.1"
    git push origin main
-   git tag -a v0.5.3 -m "FTPDX v0.5.3"
-   git push origin v0.5.3
+   git tag -a v0.6.1 -m "FTPDX v0.6.1"
+   git push origin v0.6.1
    ```
 3. **GitHub Actions 自動リリース**:
-   - タグ `v0.5.3` をプッシュすると `.github/workflows/build-and-release.yml` が自動実行され、`FTPDX-win-x64-light.zip` と `FTPDX-win-x64-standalone.zip`（`README.txt`・`README.en.txt`・`lang/` 同梱）が `https://github.com/salessystem-inc/ftpdx/releases` に自動公開されます。
+   - タグ `v0.6.1` をプッシュすると `.github/workflows/build-and-release.yml` が自動実行され、ポータブル版 ZIP 2種（`FTPDX-win-x64-light.zip` / `FTPDX-win-x64-standalone.zip`）およびインストーラー版セットアップ EXE 2種（`FTPDX-Setup-win-x64-light.exe` / `FTPDX-Setup-win-x64-standalone.exe`）の計4アセットが `https://github.com/salessystem-inc/ftpdx/releases` に自動公開されます。
 
 ---
 

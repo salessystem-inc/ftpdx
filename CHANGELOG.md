@@ -6,6 +6,44 @@
 
 **FTPDX** のバージョン別変更履歴です。
 
+## [v0.6.1] - 2026-12-06
+
+### Fixed
+- **【致命的】ビルド時の `installer\obj` キャッシュ残留による `payload.zip` 未更新・不整合を修正 (`build.bat` / `build_installer.bat` / `build_standalone.bat` / GitHub Actions)**:
+  - セットアップ EXE ビルド直前に `installer\obj` をクリアし `--no-incremental` を付与することで、最新の `payload.zip` が常に確実に埋め込まれるよう修正。
+  - パスに `[` `]` を含むフォルダでも失敗しない `[System.IO.Compression.ZipFile]::CreateFromDirectory` 方式へ変更し、`xcopy` や生成 EXE 存在チェックを追加。
+- **【致命的】アンインストール完了画面表示中に遅延削除が先走り `FTPDX_Uninstaller.exe` とフォルダが残る不具合を修正 (`installer/InstallerEngine.cs` / `installer/SetupForm.cs` / `installer/Program.cs`)**:
+  - 遅延削除の起動を完了メッセージ表示後（プロセス終了直前）へ変更し、作業フォルダを `%TEMP%` に設定したリトライ付きスクリプトで自身と空フォルダを確実に掃除するよう修正。
+- **【重要】`WScript.Shell` COM ショートカット作成の STA スレッド安全性を修正 (`installer/InstallerEngine.cs`)**:
+  - `Task.Run`（MTA スレッド）から呼ばれた場合でも専用 STA スレッドで `CreateShortcut` を実行する `CreateShortcutSafeSta` を実装し、環境依存の COM 例外を解消。
+- **【重要】インストール先検証・昇格プロセスロック検知・ショートカット整理を強化 (`installer/InstallerEngine.cs`)**:
+  - ドライブ直下（`C:\` 等）や Windows システムフォルダ配下への誤インストールをブロックする `ValidateInstallDirectory` を追加。
+  - 既存 `FTPDX.exe` に対する `FileShare.None` ロック検査を追加し、権限昇格中の実行プロセスも確実に検知。
+  - 言語切替再インストール時に日英アンインストールショートカットが重複残留しないよう整理し、既存ショートカットの追跡情報を保持。
+
+### Improved
+- **完全単体 EXE の容量を大幅削減 (`build_standalone.bat` / GitHub Actions)**: `-p:EnableCompressionInSingleFile=true` を有効化し、スタンドアロン版ポータブル＆セットアップ EXE のサイズを約半分へ圧縮。
+- **セットアップ GUI・メニュー同期の改善 (`installer/Program.cs` / `installer/SetupForm.cs` / `MainForm.cs`)**: セットアップの未処理例外ハンドラ追加、処理中ボタンのグレーアウト表示、言語切替時の `PerformLayout()`、内蔵ペイロード事前検査、カスタムフォントの `Dispose`、および本体「表示」メニュー展開時の自動起動チェックマーク即時同期を追加。
+
+## [v0.6.0] - 2026-12-06
+
+### Added
+- **Windows インストーラー版セットアップ EXE の追加 (`installer/FTPDX.Setup.csproj`)**:
+  - 外部ツール（Inno Setup 等）不要、`.NET 8 SDK` のみでビルドできるネイティブ Windows セットアップ＆アンインストーラーを新規実装（日本語／English 自動判別＆ワンクリック切替対応、高DPI対応）。
+  - インストール時のチェックオプションを搭載:
+    - インストール先フォルダの指定（既定 `%LocalAppData%\Programs\FTPDX`、管理者権限不要）
+    - デスクトップショートカットの作成
+    - スタートメニューショートカット（本体＋アンインストーラー）の作成
+    - **Windows 起動時の自動起動**（`HKCU\Software\Microsoft\Windows\CurrentVersion\Run\FTPDX`）
+    - インストール完了後の FTPDX 起動
+  - Windows の「設定 → アプリ → インストールされているアプリ」へ正規登録し、安全なアンインストーラー（追跡マニフェストに基づく本体ファイルのみ削除・ユーザー設定／ブックマークの既定保護・空フォルダのみ除去）を搭載。
+- **ポータブル版（インストール不要）とインストーラー版の同時ビルド対応 (`build.bat` / `build_installer.bat` / `build_standalone.bat` / GitHub Actions)**:
+  - `build.bat`（および `build_installer.bat`）で従来のポータブル版 `dist\FTPDX.exe` とセットアップ版 `dist-installer\FTPDX_Setup_v0.6.0.exe` の両方を自動生成。
+  - `build_standalone.bat` で .NET 未導入PC向けの完全単体ポータブル版と完全単体セットアップ版の両方を自動生成。
+  - GitHub Actions リリースでもポータブル版 ZIP 2種＋セットアップ EXE 2種の計4アセットを自動公開。
+- **アプリ本体のメニューに Windows 自動起動切替を追加 (`StartupManager.cs` / `MainForm.cs`)**:
+  - メニュー「`表示 → Windows 起動時に自動起動する`」からインストール後やポータブル利用時でもワンクリックで自動起動の ON/OFF を変更可能。
+
 ## [v0.5.3] - 2026-12-06
 
 ### Fixed

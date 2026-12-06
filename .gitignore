@@ -2,6 +2,10 @@ bin/
 obj/
 dist/
 dist-standalone/
+dist-installer/
+dist-installer-standalone/
+installer/_stage/
+installer/payload.zip
 .vs/
 *.user
 *.suo

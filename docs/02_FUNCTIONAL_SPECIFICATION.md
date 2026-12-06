@@ -86,3 +86,24 @@
 - **キーマッピング**: `[FFFTP\Options\HostN]` をはじめ複数表記に対応し、`HostName`/`HostAdrs`/`UserName`/`PassWord`/`Port`/`LocalDir`/`RemoteDir`/暗号化フラグおよび `FTPDX_*` 拡張キーをマッピング。
 - **グループ＆重複保護**: `Level` ビットフラグからグループ階層を復元し、同一 INI 内の同名ホストは自動連番（`ホスト名 (2)`）で欠損防止。
 - **パスワード暗号化・復号**: `0C`（AES-256-CBC・UTF-8/UTF-16LE）・`0A`・平文を厳密判別して復号（カスタムマスターパスワード最大3回再入力対応）し、取り込み後は Windows DPAPI で再暗号化保存。エクスポート時は `0C` 暗号化出力またはパスワード除外出力を選択可能。
+
+---
+
+## 6. Windows インストーラー版＆ポータブル版両対応機能
+
+### 6.1 ネイティブ Windows セットアップ (`installer/FTPDX.Setup.csproj`)
+- **外部ツール不要**: `.NET 8 SDK` のみで内蔵ペイロード（`FTPDX.exe`・`lang\`・`README.txt`・`README.en.txt`・`LICENSE`）を内包した単一セットアップ EXE を生成。
+- **インストールオプション（GUIチェックボックス）**:
+  - インストール先フォルダ指定（既定 `%LocalAppData%\Programs\FTPDX`、管理者権限不要。汎用フォルダ選択時は自動で `\FTPDX` を付与して分離）。
+  - デスクトップショートカット作成（ON/OFF）。
+  - スタートメニューショートカット作成（本体＋アンインストーラー、ON/OFF）。
+  - Windows 起動時の自動起動登録（`HKCU\Software\Microsoft\Windows\CurrentVersion\Run\FTPDX`、ON/OFF）。
+  - インストール完了後の自動起動（ON/OFF）。
+- **日英切替対応**: OS 言語を自動判別し、セットアップ画面右上ボタンで日本語／English を即時切替可能。
+- **Windows アプリ一覧登録と安全なアンインストール**:
+  - `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\FTPDX` へ登録し、Windows の「設定 → アプリ → インストールされているアプリ」およびスタートメニューからアンインストール可能（`--uninstall` / `--uninstall --quiet` 対応）。
+  - アンインストール時は `install_manifest.txt` に基づきインストールしたファイルのみを安全に削除し、`rmdir`（`/s` なし）で空フォルダのみ除去。ユーザー設定・ブックマーク（`%AppData%\FTPDX`）は既定で保護され、チェックを入れた場合のみ削除。
+
+### 6.2 ポータブル版継続＆アプリ内自動起動切替
+- `build.bat` / `build_standalone.bat` は従来のインストール不要ポータブル版 EXE（`dist\FTPDX.exe` / `dist-standalone\FTPDX.exe`）も同時に生成。
+- FTPDX 本体のメニュー「`表示 → Windows 起動時に自動起動する`」（`StartupManager.cs`）から、インストール後も（ポータブル版でも）ワンクリックで自動起動の ON/OFF を切り替え可能。

@@ -2,7 +2,7 @@
   "code": "en",
   "name": "English",
   "author": "salessystem-inc",
-  "version": "0.5.3",
+  "version": "0.6.1",
   "strings": {
     "app.title": "FTPDX {0} — Lightweight Resilient Parallel FTP/FTPS Client",
     "app.about_title": "About FTPDX",
@@ -282,6 +282,8 @@
     "overwrite.btn_skip_all": "Skip All",
     "overwrite.btn_cancel": "Cancel Transfer",
     "msg.name_invalid_dots": "'.' and '..' cannot be used as file or folder names.",
-    "msg.rename_exists": "Cannot rename because a file or folder with the same name already exists (blocked to prevent accidental overwrite):\n{0}"
+    "msg.rename_exists": "Cannot rename because a file or folder with the same name already exists (blocked to prevent accidental overwrite):\n{0}",
+    "menu.view.run_at_startup": "Launch automatically when Windows starts",
+    "msg.startup_err": "Failed to update Windows startup setting:\n{0}"
   }
 }

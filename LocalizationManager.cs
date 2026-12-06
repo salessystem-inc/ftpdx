@@ -350,6 +350,8 @@ public static class LocalizationManager
         ["overwrite.btn_cancel"] = "転送中止",
         ["msg.name_invalid_dots"] = "「.」や「..」はファイル名・フォルダ名として使用できません。",
         ["msg.rename_exists"] = "同名のファイルまたはフォルダが既に存在するため、上書き消失を防ぐ目的で名前変更を中止しました:\n{0}",
+        ["menu.view.run_at_startup"] = "Windows 起動時に自動起動する",
+        ["msg.startup_err"] = "Windows 自動起動設定の更新に失敗しました:\n{0}",
     };
 
     private static readonly Dictionary<string, string> BuiltInEn = new(StringComparer.Ordinal)
@@ -633,6 +635,8 @@ public static class LocalizationManager
         ["overwrite.btn_cancel"] = "Cancel Transfer",
         ["msg.name_invalid_dots"] = "'.' and '..' cannot be used as file or folder names.",
         ["msg.rename_exists"] = "Cannot rename because a file or folder with the same name already exists (blocked to prevent accidental overwrite):\n{0}",
+        ["menu.view.run_at_startup"] = "Launch automatically when Windows starts",
+        ["msg.startup_err"] = "Failed to update Windows startup setting:\n{0}",
     };
 
     private static readonly object SyncLock = new();
@@ -870,7 +874,7 @@ public static class LocalizationManager
             Code = "xx-XX",
             Name = "Your Language Name",
             Author = "Your Name",
-            Version = "0.5.3",
+            Version = "0.6.1",
             Strings = new Dictionary<string, string>(baseDict, StringComparer.Ordinal)
         };
 

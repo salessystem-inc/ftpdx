@@ -84,3 +84,24 @@
 - **Formats & Encodings**: Reads FFFTP `ffftp.ini` / exported INI files with automatic encoding detection (UTF-8 with/without BOM, UTF-16, Shift_JIS/CP932) using `FileShare.ReadWrite` even while FFFTP is open.
 - **Mapping & Deduplication**: Parses `[FFFTP\Options\HostN]` and variants, maps all standard keys plus `FTPDX_*` extension keys, reconstructs FFFTP group hierarchies from `Level`, and auto-suffixes duplicate host names (`Host (2)`).
 - **Password Cryptography**: Strictly identifies and decrypts `0C` (AES-256-CBC, UTF-8/UTF-16LE), `0A`, and plaintext passwords (with up to 3 custom master password retry prompts), re-encrypting imported credentials with Windows DPAPI. Export supports `0C` AES-256-CBC encryption or password-excluded output.
+
+---
+
+## 6. Windows Installer & Portable Dual Distribution
+
+### 6.1 Native Windows Setup (`installer/FTPDX.Setup.csproj`)
+- **Zero External Installer Tools**: Built purely with `.NET 8 SDK`, embedding `payload.zip` (`FTPDX.exe`, `lang\`, `README.txt`, `README.en.txt`, `LICENSE`) directly into a single Setup EXE.
+- **Interactive Installation Checkboxes**:
+  - Custom installation directory (default `%LocalAppData%\Programs\FTPDX`, no admin privileges required; auto-appends `\FTPDX` when choosing a generic parent folder).
+  - Create Desktop shortcut.
+  - Create Start Menu shortcuts (FTPDX + Uninstaller).
+  - Launch FTPDX automatically when Windows starts (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run\FTPDX`).
+  - Launch FTPDX after installation completes.
+- **Bilingual Setup UI**: Auto-detects Windows locale with a live Japanese/English toggle button.
+- **Windows Apps & Features Integration & Safe Uninstaller**:
+  - Registers under `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\FTPDX` supporting both GUI (`--uninstall`) and silent (`--uninstall --quiet`) removal.
+  - Removes only tracked installed files via `install_manifest.txt` and removes the install directory only if empty (`rmdir` without `/s`). User bookmarks/settings (`%AppData%\FTPDX`) are preserved by default unless explicitly checked.
+
+### 6.2 Portable Edition Retained & In-App Startup Toggle
+- `build.bat` and `build_standalone.bat` continue to produce standalone/portable EXEs (`dist\FTPDX.exe` / `dist-standalone\FTPDX.exe`) alongside the Setup EXEs.
+- Users can toggle Windows startup anytime directly inside FTPDX via `View → Launch automatically when Windows starts` (`StartupManager.cs`).

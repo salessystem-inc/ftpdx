@@ -15,7 +15,7 @@ namespace FTPDX;
 
 public class MainForm : Form
 {
-    private const string AppVersion = "v0.5.3";
+    private const string AppVersion = "v0.6.1";
 
     private readonly FtpTransferEngine _engine = new();
     private CancellationTokenSource? _transferCts;
@@ -77,6 +77,7 @@ public class MainForm : Form
     private ToolStripMenuItem _miViewOpenExplorer = null!;
     private ToolStripMenuItem _miViewThemeLight = null!;
     private ToolStripMenuItem _miViewThemeDark = null!;
+    private ToolStripMenuItem _miViewRunAtStartup = null!;
     private ToolStripMenuItem _miViewClearLog = null!;
 
     private ToolStripMenuItem _miHelp = null!;
@@ -396,6 +397,24 @@ public class MainForm : Form
         _miViewOpenExplorer = new ToolStripMenuItem("", null, (_, _) => OpenLocalInExplorer());
         _miViewThemeLight = new ToolStripMenuItem("", null, (_, _) => SwitchTheme(ThemeManager.Light));
         _miViewThemeDark = new ToolStripMenuItem("", null, (_, _) => SwitchTheme(ThemeManager.Dark));
+        _miViewRunAtStartup = new ToolStripMenuItem
+        {
+            CheckOnClick = false,
+            Checked = StartupManager.IsStartupEnabled()
+        };
+        _miViewRunAtStartup.Click += (_, _) =>
+        {
+            bool next = !StartupManager.IsStartupEnabled();
+            try
+            {
+                StartupManager.SetStartupEnabled(next);
+                _miViewRunAtStartup.Checked = StartupManager.IsStartupEnabled();
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, T("msg.startup_err", ex.Message), T("app.err_title"), MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+        };
         _miViewClearLog = new ToolStripMenuItem("", null, (_, _) => _txtLog.Clear());
 
         _miView.DropDownItems.AddRange(new ToolStripItem[]
@@ -404,8 +423,11 @@ public class MainForm : Form
             new ToolStripSeparator(),
             _miViewThemeLight, _miViewThemeDark,
             new ToolStripSeparator(),
+            _miViewRunAtStartup,
+            new ToolStripSeparator(),
             _miViewClearLog
         });
+        _miView.DropDownOpening += (_, _) => _miViewRunAtStartup.Checked = StartupManager.IsStartupEnabled();
 
         _miHelp = new ToolStripMenuItem();
         _miHelpGuide = new ToolStripMenuItem("", null, (_, _) => ShowQuickHelp());
@@ -949,6 +971,8 @@ public class MainForm : Form
         _miViewOpenExplorer.Text = T("menu.view.open_explorer");
         _miViewThemeLight.Text = T("menu.view.theme_light");
         _miViewThemeDark.Text = T("menu.view.theme_dark");
+        _miViewRunAtStartup.Text = T("menu.view.run_at_startup");
+        _miViewRunAtStartup.Checked = StartupManager.IsStartupEnabled();
         _miViewClearLog.Text = T("menu.view.clear_log");
 
         _miHelp.Text = T("menu.help");

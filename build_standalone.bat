@@ -2,9 +2,9 @@
 chcp 65001 > nul
 cd /d "%~dp0"
 
-echo ==================================================
-echo   FTPDX v0.5.3 Standalone Build [.NET 8 Auto-Setup]
-echo ==================================================
+echo ==============================================================
+echo   FTPDX v0.6.1 Standalone Build [Portable + Setup EXE]
+echo ==============================================================
 echo.
 
 REM --- 1. 実行OSのアーキテクチャを自動判別 (WOW64対応) ---
@@ -68,13 +68,53 @@ if errorlevel 1 goto :install_failed
 
 :dotnet_ready
 echo [確認完了] .NET 8 SDK を検出しました。
-echo [1/2] 完全スタンドアロン単一EXEをビルド中（初回は数分かかります）...
-dotnet publish FTPDX.csproj -c Release -r %RID% -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true --self-contained true -o ./dist-standalone
+echo.
+echo [1/3] ポータブル版単一EXE (インストール不要) をビルド中...
+dotnet publish FTPDX.csproj -c Release -r %RID% -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:EnableCompressionInSingleFile=true --self-contained true -o ./dist-standalone
 if errorlevel 1 goto :build_failed
+if not exist "dist-standalone\FTPDX.exe" goto :build_failed
 
 echo.
-echo [2/2] ビルド完了: dist-standalone\FTPDX.exe [%RID%]
-echo ※ このEXEは .NET 未導入の別PC（同一アーキテクチャ）でもそのまま起動できます。
+echo [2/3] セットアップ内蔵パッケージ (installer\payload.zip) を生成中...
+if exist "installer\_stage" rmdir /s /q "installer\_stage"
+if exist "installer\payload.zip" del /f /q "installer\payload.zip"
+mkdir "installer\_stage"
+mkdir "installer\_stage\lang"
+copy /y "dist-standalone\FTPDX.exe" "installer\_stage\FTPDX.exe" >nul
+if errorlevel 1 goto :payload_failed
+copy /y "README.txt" "installer\_stage\README.txt" >nul
+if errorlevel 1 goto :payload_failed
+copy /y "README.en.txt" "installer\_stage\README.en.txt" >nul
+if errorlevel 1 goto :payload_failed
+copy /y "LICENSE" "installer\_stage\LICENSE" >nul
+if errorlevel 1 goto :payload_failed
+xcopy /e /i /y /q "lang" "installer\_stage\lang" >nul
+if errorlevel 1 goto :payload_failed
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Stop'; Add-Type -AssemblyName System.IO.Compression.FileSystem; $src=(Get-Item -LiteralPath 'installer\_stage').FullName; $dst=Join-Path (Get-Item -LiteralPath 'installer').FullName 'payload.zip'; if (Test-Path -LiteralPath $dst) { Remove-Item -LiteralPath $dst -Force }; [System.IO.Compression.ZipFile]::CreateFromDirectory($src, $dst, [System.IO.Compression.CompressionLevel]::Optimal, $false)"
+if errorlevel 1 goto :payload_failed
+if not exist "installer\payload.zip" goto :payload_failed
+
+echo.
+echo [3/3] インストールセットアップEXE をビルド中...
+if exist "installer\obj" rmdir /s /q "installer\obj"
+dotnet publish installer\FTPDX.Setup.csproj -c Release -r %RID% --no-incremental -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:EnableCompressionInSingleFile=true --self-contained true -o ./dist-installer-standalone
+if errorlevel 1 goto :build_failed
+
+if exist "dist-installer-standalone\FTPDX_Setup_v0.6.1_standalone.exe" del /f /q "dist-installer-standalone\FTPDX_Setup_v0.6.1_standalone.exe"
+if not exist "dist-installer-standalone\FTPDX_Setup.exe" goto :build_failed
+move /y "dist-installer-standalone\FTPDX_Setup.exe" "dist-installer-standalone\FTPDX_Setup_v0.6.1_standalone.exe" >nul
+if errorlevel 1 goto :build_failed
+if not exist "dist-installer-standalone\FTPDX_Setup_v0.6.1_standalone.exe" goto :build_failed
+if exist "installer\_stage" rmdir /s /q "installer\_stage"
+if exist "installer\payload.zip" del /f /q "installer\payload.zip"
+
+echo.
+echo ==============================================================
+echo   ビルド完了！ [%RID%]
+echo   1. ポータブル版 (インストール不要): dist-standalone\FTPDX.exe
+echo   2. インストーラー版 (セットアップ): dist-installer-standalone\FTPDX_Setup_v0.6.1_standalone.exe
+echo   ※ 両方とも .NET 未導入の Windows PC でそのまま起動できます。
+echo ==============================================================
 pause
 exit /b 0
 
@@ -93,7 +133,17 @@ echo https://dotnet.microsoft.com/download/dotnet/8.0
 pause
 exit /b 1
 
+:payload_failed
+if exist "installer\_stage" rmdir /s /q "installer\_stage"
+if exist "installer\payload.zip" del /f /q "installer\payload.zip"
+echo.
+echo [エラー] セットアップ内蔵パッケージ (payload.zip) の作成に失敗しました。
+pause
+exit /b 1
+
 :build_failed
+if exist "installer\_stage" rmdir /s /q "installer\_stage"
+if exist "installer\payload.zip" del /f /q "installer\payload.zip"
 echo.
 echo [エラー] ビルドに失敗しました。エラー内容を確認してください。
 pause

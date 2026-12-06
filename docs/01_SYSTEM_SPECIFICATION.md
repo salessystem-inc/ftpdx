@@ -5,7 +5,7 @@
 # FTPDX システム全体仕様書
 
 - **プロダクト名**: FTPDX
-- **バージョン**: v0.5.3
+- **バージョン**: v0.6.1
 - **作成者**: salessystem-inc
 - **リポジトリ**: https://github.com/salessystem-inc/ftpdx
 - **対象OS**: Windows 10 / Windows 11 (x64 / ARM64 / x86)
@@ -37,7 +37,7 @@
 | 多言語アーキテクチャ | 組込 `ja` / `en` + 外部 JSON 言語パック (`lang\*.json` / `%AppData%\FTPDX\lang\*.json`) |
 | ビルド方式 | `.bat` 1回実行による OS自動判別・.NET 8 SDK自動導入・単一 `.exe` 生成 |
 | CI/CD 自動配布 | GitHub Actions (`windows-latest`) による自動ビルド・タグリリース |
-| 配布形態 | フレームワーク依存単一EXE (`dist\FTPDX.exe`) / 完全単体EXE (`dist-standalone\FTPDX.exe`) |
+| 配布形態 | ポータブル版（`dist\FTPDX.exe` / `dist-standalone\FTPDX.exe`）および Windows インストーラー版（`dist-installer\FTPDX_Setup_v0.6.1.exe` / `dist-installer-standalone\FTPDX_Setup_v0.6.1_standalone.exe`） |
 
 ---
 
@@ -67,9 +67,16 @@ ftpdx/
 │   ├── ja.json                           # 日本語言語パック
 │   ├── en.json                           # 英語言語パック
 │   └── README.txt                        # 言語パック追加ガイド
-├── FTPDX.csproj                          # プロジェクト定義・NuGet依存関係・lang同梱設定
-├── build.bat                             # 標準ビルドスクリプト（OS自動判別＆.NET自動導入）
-├── build_standalone.bat                  # スタンドアロンビルドスクリプト（.NET同梱EXE生成）
+├── installer/
+│   ├── FTPDX.Setup.csproj                # Windows セットアップ＆アンインストーラープロジェクト
+│   ├── Program.cs                        # セットアップエントリポイント（--uninstall / --quiet 対応）
+│   ├── InstallerEngine.cs                # 展開・ショートカット・自動起動・アプリ登録・安全削除エンジン
+│   └── SetupForm.cs                      # 日英切替対応のセットアップ／アンインストールGUI
+├── FTPDX.csproj                          # 本体プロジェクト定義・NuGet依存関係・lang同梱設定
+├── StartupManager.cs                     # Windows起動時自動起動（HKCU Run）管理
+├── build.bat                             # 標準ビルド（ポータブルEXE＋セットアップEXE同時生成）
+├── build_installer.bat                   # インストーラー＆ポータブル生成スクリプト
+├── build_standalone.bat                  # 完全単体ビルド（.NET同梱ポータブル＋セットアップEXE生成）
 ├── Program.cs                            # エントリポイント・グローバル例外ハンドラ・文字コード初期化
 ├── AppSettings.cs                        # UI設定（テーマ・言語等）の永続化管理
 ├── BookmarkManager.cs                    # DPAPI暗号化ブックマーク管理＆前方一致検索
@@ -132,7 +139,7 @@ ftpdx/
   "code": "ko",
   "name": "한국어",
   "author": "Contributor Name",
-  "version": "0.5.3",
+  "version": "0.6.1",
   "strings": {
     "menu.conn": "연결(&C)"
   }

@@ -5,7 +5,7 @@
 # FTPDX System Specification
 
 - **Product**: FTPDX
-- **Version**: v0.5.3
+- **Version**: v0.6.1
 - **Author**: salessystem-inc
 - **Repository**: https://github.com/salessystem-inc/ftpdx
 - **Target OS**: Windows 10 / Windows 11 (x64 / ARM64 / x86)
@@ -37,7 +37,7 @@ Traditional Windows FTP clients (such as FFFTP) frequently encounter operational
 | Localization | Built-in `ja` / `en` + external JSON language packs (`lang\*.json`, `%AppData%\FTPDX\lang\*.json`) |
 | Build Pipeline | Single-click `.bat` with auto OS arch detection, auto `.NET 8 SDK` installation, and single-file `.exe` publish |
 | CI/CD | GitHub Actions (`windows-latest`) automated build & tagged release packaging |
-| Distribution | Framework-dependent single EXE (`dist\FTPDX.exe`) / Self-contained EXE (`dist-standalone\FTPDX.exe`) |
+| Distribution | Portable EXE (`dist\FTPDX.exe`, `dist-standalone\FTPDX.exe`) and native Windows Setup Installer EXE (`dist-installer\FTPDX_Setup_v0.6.1.exe`, `dist-installer-standalone\FTPDX_Setup_v0.6.1_standalone.exe`) |
 
 ---
 
@@ -67,9 +67,16 @@ ftpdx/
 │   ├── ja.json                           # Japanese language pack
 │   ├── en.json                           # English language pack
 │   └── README.txt                        # Language pack creation guide
-├── FTPDX.csproj                          # Project file, NuGet references, lang bundling
-├── build.bat                             # Standard build script (auto arch + auto .NET 8 SDK)
-├── build_standalone.bat                  # Standalone build script (self-contained .NET 8 EXE)
+├── installer/
+│   ├── FTPDX.Setup.csproj                # Native .NET 8 Windows Setup & Uninstaller project
+│   ├── Program.cs                        # Installer entry point (--uninstall / --quiet flags)
+│   ├── InstallerEngine.cs                # Extraction, shortcuts, startup, registry & safe uninstall
+│   └── SetupForm.cs                      # Bilingual (JA/EN) DPI-safe Setup & Uninstall GUI
+├── FTPDX.csproj                          # Main app project file, NuGet refs, lang bundling
+├── StartupManager.cs                     # Windows login auto-start (HKCU Run) helper
+├── build.bat                             # Standard build (Portable EXE + Setup EXE)
+├── build_installer.bat                   # Dedicated Installer + Portable build script
+├── build_standalone.bat                  # Self-contained build (Standalone Portable + Setup EXE)
 ├── Program.cs                            # Entry point, global exception hooks, codepages init
 ├── AppSettings.cs                        # Atomic persistence for theme, language, and UI prefs
 ├── BookmarkManager.cs                    # DPAPI-encrypted bookmarks + prefix search
@@ -130,7 +137,7 @@ All user settings, encrypted bookmarks, and imported language packs are stored a
   "code": "fr",
   "name": "Français",
   "author": "Contributor Name",
-  "version": "0.5.3",
+  "version": "0.6.1",
   "strings": {
     "menu.conn": "&Connexion"
   }

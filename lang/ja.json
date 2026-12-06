@@ -2,7 +2,7 @@
   "code": "ja",
   "name": "日本語",
   "author": "salessystem-inc",
-  "version": "0.5.3",
+  "version": "0.6.1",
   "strings": {
     "app.title": "FTPDX {0} — 軽量・高耐久 並列FTP/FTPSクライアント",
     "app.about_title": "FTPDX バージョン情報",
@@ -282,6 +282,8 @@
     "overwrite.btn_skip_all": "すべてスキップ",
     "overwrite.btn_cancel": "転送中止",
     "msg.name_invalid_dots": "「.」や「..」はファイル名・フォルダ名として使用できません。",
-    "msg.rename_exists": "同名のファイルまたはフォルダが既に存在するため、上書き消失を防ぐ目的で名前変更を中止しました:\n{0}"
+    "msg.rename_exists": "同名のファイルまたはフォルダが既に存在するため、上書き消失を防ぐ目的で名前変更を中止しました:\n{0}",
+    "menu.view.run_at_startup": "Windows 起動時に自動起動する",
+    "msg.startup_err": "Windows 自動起動設定の更新に失敗しました:\n{0}"
   }
 }

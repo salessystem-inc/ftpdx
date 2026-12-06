@@ -12,7 +12,7 @@
 
 A **lightweight, crash-proof, always-connected** multi-connection parallel FTP / FTPS client for Windows built with C# (.NET 8 WinForms).
 
-- **Version**: `v0.5.3`
+- **Version**: `v0.6.1`
 - **Author**: [`salessystem-inc`](https://github.com/salessystem-inc)
 - **Repository**: https://github.com/salessystem-inc/ftpdx
 - **License**: MIT License
@@ -32,6 +32,7 @@ A **lightweight, crash-proof, always-connected** multi-connection parallel FTP /
 | **Encrypted Bookmarks & Prefix Search** | Passwords encrypted via Windows DPAPI (`ProtectedData`). Instant prefix search (`Ctrl+B`) with live filtering and autocomplete for large host lists. |
 | **FFFTP-Compatible INI Migration** | Import hosts directly from FFFTP's INI export (`ffftp.ini`) and export bookmarks back to FFFTP-compatible INI format. |
 | **Full FTPS Support** | Supports Auto negotiation, Plain FTP, Explicit FTPS, and Implicit FTPS (with automatic port 990 hint). |
+| **Installer & Portable Dual Editions** | Builds both a native Windows Setup EXE (Desktop/Start Menu shortcuts, Launch at Windows Startup, Windows Apps & Features uninstaller) and a no-install Portable EXE. |
 
 ---
 
@@ -43,12 +44,14 @@ A **lightweight, crash-proof, always-connected** multi-connection parallel FTP /
    git clone https://github.com/salessystem-inc/ftpdx.git
    cd ftpdx
    ```
-2. Double-click `build.bat` (or `build_standalone.bat` for a self-contained EXE with .NET 8 bundled).
-   - Automatically detects your Windows architecture (`x64` / `arm64` / `x86`) and installs the matching .NET 8 SDK automatically if missing.
-3. Launch `dist\FTPDX.exe`.
+2. Double-click `build.bat` (or `build_installer.bat`) — or `build_standalone.bat` for self-contained builds with .NET 8 bundled.
+   - Automatically detects your Windows architecture (`x64` / `arm64` / `x86`), installs `.NET 8 SDK` if missing, and builds **both the Portable EXE and the Windows Setup Installer EXE**.
+3. Choose either edition:
+   - **Installer Edition**: Run `dist-installer\FTPDX_Setup_v0.6.1.exe` (or `dist-installer-standalone\FTPDX_Setup_v0.6.1_standalone.exe`) to choose Desktop/Start Menu shortcuts and Windows startup auto-launch.
+   - **Portable Edition (No Install)**: Run `dist\FTPDX.exe` (or `dist-standalone\FTPDX.exe`) directly.
 
 ### GitHub Actions Automated Releases
-Pushing any `v*` tag (e.g. `v0.5.3`) triggers `.github/workflows/build-and-release.yml` to automatically build and publish both lightweight and standalone Windows x64 ZIP archives (including `README.txt`, `README.en.txt`, and `lang/`) on the [Releases](https://github.com/salessystem-inc/ftpdx/releases) page.
+Pushing any `v*` tag (e.g. `v0.6.1`) triggers `.github/workflows/build-and-release.yml` to automatically publish all 4 Windows x64 assets on [Releases](https://github.com/salessystem-inc/ftpdx/releases): Portable ZIP (lightweight & standalone) and Setup Installer EXE (lightweight & standalone).
 
 ---
 
