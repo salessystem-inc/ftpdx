@@ -6,6 +6,14 @@
 
 **FTPDX** のバージョン別変更履歴です。
 
+## [v0.6.3] - 2026-12-06
+
+### Fixed
+- **セットアップ EXE ビルド時の `MSB1001: 不明なスイッチ --no-incremental` エラーを修正 (`build.bat` / `build_installer.bat` / `build_standalone.bat` / `.github/workflows/build-and-release.yml`)**:
+  - `dotnet publish` が非対応の `--no-incremental` スイッチを削除し、ビルド直前に `installer\obj` と `installer\bin` の両方をクリーン削除することで、常に最新の `payload.zip` を確実に埋め込んでビルドできるよう修正。
+- **`build_installer.bat` の `echo` 行の未エスケープ `&` による `'Portable' is not recognized` エラーを修正**:
+  - タイトル表示の `&` を `+` へ変更し、全 `.bat` ファイルの `echo` 行に未エスケープのシェル特殊文字がないことを自動検証。
+
 ## [v0.6.2] - 2026-12-06
 
 ### Security

@@ -3,7 +3,7 @@ chcp 65001 > nul
 cd /d "%~dp0"
 
 echo ==============================================================
-echo   FTPDX v0.6.2 Installer & Portable Build Script
+echo   FTPDX v0.6.3 Installer + Portable Build Script
 echo ==============================================================
 echo.
 
@@ -97,14 +97,15 @@ if not exist "installer\payload.zip" goto :payload_failed
 echo.
 echo [3/3] インストールセットアップEXE をビルド中...
 if exist "installer\obj" rmdir /s /q "installer\obj"
-dotnet publish installer\FTPDX.Setup.csproj -c Release -r %RID% --no-incremental -p:PublishSingleFile=true --self-contained false -o ./dist-installer
+if exist "installer\bin" rmdir /s /q "installer\bin"
+dotnet publish installer\FTPDX.Setup.csproj -c Release -r %RID% -p:PublishSingleFile=true --self-contained false -o ./dist-installer
 if errorlevel 1 goto :build_failed
 
-if exist "dist-installer\FTPDX_Setup_v0.6.2.exe" del /f /q "dist-installer\FTPDX_Setup_v0.6.2.exe"
+if exist "dist-installer\FTPDX_Setup_v0.6.3.exe" del /f /q "dist-installer\FTPDX_Setup_v0.6.3.exe"
 if not exist "dist-installer\FTPDX_Setup.exe" goto :build_failed
-move /y "dist-installer\FTPDX_Setup.exe" "dist-installer\FTPDX_Setup_v0.6.2.exe" >nul
+move /y "dist-installer\FTPDX_Setup.exe" "dist-installer\FTPDX_Setup_v0.6.3.exe" >nul
 if errorlevel 1 goto :build_failed
-if not exist "dist-installer\FTPDX_Setup_v0.6.2.exe" goto :build_failed
+if not exist "dist-installer\FTPDX_Setup_v0.6.3.exe" goto :build_failed
 if exist "installer\_stage" rmdir /s /q "installer\_stage"
 if exist "installer\payload.zip" del /f /q "installer\payload.zip"
 
@@ -112,7 +113,7 @@ echo.
 echo ==============================================================
 echo   ビルド完了！ [%RID%]
 echo   1. ポータブル版 (インストール不要): dist\FTPDX.exe
-echo   2. インストーラー版 (セットアップ): dist-installer\FTPDX_Setup_v0.6.2.exe
+echo   2. インストーラー版 (セットアップ): dist-installer\FTPDX_Setup_v0.6.3.exe
 echo   ※ .NET ランタイム未導入の別PCへ配布する場合は build_standalone.bat を実行してください。
 echo ==============================================================
 pause

@@ -6,6 +6,14 @@
 
 All notable changes to **FTPDX** are documented in this file.
 
+## [v0.6.3] - 2026-12-06
+
+### Fixed
+- **Fixed `MSB1001: Unknown switch --no-incremental` when building Setup EXEs (`build.bat`, `build_installer.bat`, `build_standalone.bat`, `.github/workflows/build-and-release.yml`)**:
+  - Removed the unsupported `--no-incremental` flag from `dotnet publish` and cleaned both `installer\obj` and `installer\bin` beforehand so the freshly generated `payload.zip` is always embedded cleanly.
+- **Fixed `'Portable' is not recognized` error in `build_installer.bat`**:
+  - Replaced the unescaped `&` in the header `echo` line with `+` and validated all `.bat` `echo` lines against unescaped shell metacharacters.
+
 ## [v0.6.2] - 2026-12-06
 
 ### Security
