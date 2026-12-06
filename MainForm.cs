@@ -15,7 +15,7 @@ namespace FTPDX;
 
 public class MainForm : Form
 {
-    private const string AppVersion = "v0.5.2";
+    private const string AppVersion = "v0.5.3";
 
     private readonly FtpTransferEngine _engine = new();
     private CancellationTokenSource? _transferCts;
@@ -289,7 +289,6 @@ public class MainForm : Form
         BindEvents();
         LoadBookmarks();
         ApplyLanguage(initialLoad: true);
-        LoadLocalDirectory(_currentLocalPath);
         ApplyTheme(_theme);
         _uiTimer.Start();
     }
@@ -1104,9 +1103,9 @@ public class MainForm : Form
         lv.BeginUpdate();
         try
         {
-            foreach (ListViewItem item in lv.Items)
+            foreach (ListViewItem? item in lv.Items)
             {
-                if (item.SubItems.Count <= 3) continue;
+                if (item == null || item.SubItems.Count <= 3) continue;
                 if (ReferenceEquals(item.Tag, ParentDirectorySentinel.Instance))
                     item.SubItems[3].Text = parentTxt;
                 else if (item.ImageIndex == 1 || item.SubItems[3].Tag is true)
@@ -1149,8 +1148,13 @@ public class MainForm : Form
         catch { }
     }
 
-    private static void ReplaceToolStripImage(ToolStripItem item, Image newImage)
+    private static void ReplaceToolStripImage(ToolStripItem? item, Image newImage)
     {
+        if (item == null)
+        {
+            newImage.Dispose();
+            return;
+        }
         var old = item.Image;
         item.Image = newImage;
         old?.Dispose();
@@ -1302,26 +1306,28 @@ public class MainForm : Form
         SyncActionMenuStates();
     }
 
-    private static int CountCheckedSelectable(ListView lv)
+    private static int CountCheckedSelectable(ListView? lv)
     {
+        if (lv == null || lv.IsDisposed) return 0;
         int count = 0;
-        foreach (ListViewItem item in lv.CheckedItems)
+        foreach (ListViewItem? item in lv.Items)
         {
-            if (!ReferenceEquals(item.Tag, ParentDirectorySentinel.Instance)) count++;
+            if (item != null && item.Checked && !ReferenceEquals(item.Tag, ParentDirectorySentinel.Instance))
+                count++;
         }
         return count;
     }
 
-    private void ClearAllChecks(ListView lv)
+    private void ClearAllChecks(ListView? lv)
     {
-        if (lv.CheckedItems.Count == 0) return;
+        if (lv == null || lv.IsDisposed || CountCheckedSelectable(lv) == 0) return;
         _suppressCheckSummary = true;
         lv.BeginUpdate();
         try
         {
-            foreach (ListViewItem item in lv.Items)
+            foreach (ListViewItem? item in lv.Items)
             {
-                if (item.Checked) item.Checked = false;
+                if (item != null && item.Checked) item.Checked = false;
             }
         }
         finally
@@ -1386,6 +1392,11 @@ public class MainForm : Form
 
     private void BindEvents()
     {
+        Load += (_, _) =>
+        {
+            LoadLocalDirectory(_currentLocalPath);
+        };
+
         Shown += (_, _) =>
         {
             ConfigureSplitContainerSafe(_mainSplit, 180, 150, 0.64);
@@ -1562,13 +1573,14 @@ public class MainForm : Form
         };
         _lvLocal.ItemChecked += (_, e) =>
         {
+            if (e?.Item == null) return;
             if (ReferenceEquals(e.Item.Tag, ParentDirectorySentinel.Instance) && e.Item.Checked)
             {
                 e.Item.Checked = false;
                 return;
             }
             if (_suppressCheckSummary) return;
-            if (e.Item.Checked && _lvRemote.CheckedItems.Count > 0)
+            if (e.Item.Checked && CountCheckedSelectable(_lvRemote) > 0)
             {
                 ClearAllChecks(_lvRemote);
                 UpdateRemoteSummary();
@@ -1621,13 +1633,14 @@ public class MainForm : Form
         };
         _lvRemote.ItemChecked += (_, e) =>
         {
+            if (e?.Item == null) return;
             if (ReferenceEquals(e.Item.Tag, ParentDirectorySentinel.Instance) && e.Item.Checked)
             {
                 e.Item.Checked = false;
                 return;
             }
             if (_suppressCheckSummary) return;
-            if (e.Item.Checked && _lvLocal.CheckedItems.Count > 0)
+            if (e.Item.Checked && CountCheckedSelectable(_lvLocal) > 0)
             {
                 ClearAllChecks(_lvLocal);
                 UpdateLocalSummary();
@@ -1902,9 +1915,9 @@ public class MainForm : Form
     private void UpdateLocalSummary()
     {
         int dirs = 0, files = 0, checkedCount = 0;
-        foreach (ListViewItem item in _lvLocal.Items)
+        foreach (ListViewItem? item in _lvLocal.Items)
         {
-            if (ReferenceEquals(item.Tag, ParentDirectorySentinel.Instance)) continue;
+            if (item == null || ReferenceEquals(item.Tag, ParentDirectorySentinel.Instance)) continue;
             bool isDir = item.ImageIndex == 1 || (item.SubItems.Count > 3 && item.SubItems[3].Tag is true);
             if (isDir) dirs++;
             else files++;
@@ -1923,9 +1936,9 @@ public class MainForm : Form
             return;
         }
         int dirs = 0, files = 0, checkedCount = 0;
-        foreach (ListViewItem item in _lvRemote.Items)
+        foreach (ListViewItem? item in _lvRemote.Items)
         {
-            if (ReferenceEquals(item.Tag, ParentDirectorySentinel.Instance)) continue;
+            if (item == null || ReferenceEquals(item.Tag, ParentDirectorySentinel.Instance)) continue;
             bool isDir = item.ImageIndex == 1 || (item.SubItems.Count > 3 && item.SubItems[3].Tag is true);
             if (isDir) dirs++;
             else files++;
@@ -2134,19 +2147,28 @@ public class MainForm : Form
 
     private List<RemoteSelectionTarget> GetCheckedRemoteTargets()
     {
-        return _lvRemote.CheckedItems.Cast<ListViewItem>()
-            .Select(x => x.Tag)
-            .OfType<FtpListItem>()
-            .Select(item => new RemoteSelectionTarget(item.FullName, item.Name, item.Type == FtpObjectType.Directory, item.Size))
-            .ToList();
+        var result = new List<RemoteSelectionTarget>();
+        foreach (ListViewItem? lvi in _lvRemote.Items)
+        {
+            if (lvi != null && lvi.Checked && lvi.Tag is FtpListItem item)
+            {
+                result.Add(new RemoteSelectionTarget(item.FullName, item.Name, item.Type == FtpObjectType.Directory, item.Size));
+            }
+        }
+        return result;
     }
 
     private string[] GetCheckedLocalPaths()
     {
-        return _lvLocal.CheckedItems.Cast<ListViewItem>()
-            .Select(i => i.Tag)
-            .OfType<string>()
-            .ToArray();
+        var result = new List<string>();
+        foreach (ListViewItem? lvi in _lvLocal.Items)
+        {
+            if (lvi != null && lvi.Checked && lvi.Tag is string path)
+            {
+                result.Add(path);
+            }
+        }
+        return result.ToArray();
     }
 
     private bool ConfirmUpload(string[] localPaths)

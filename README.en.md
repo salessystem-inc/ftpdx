@@ -12,7 +12,7 @@
 
 A **lightweight, crash-proof, always-connected** multi-connection parallel FTP / FTPS client for Windows built with C# (.NET 8 WinForms).
 
-- **Version**: `v0.5.2`
+- **Version**: `v0.5.3`
 - **Author**: [`salessystem-inc`](https://github.com/salessystem-inc)
 - **Repository**: https://github.com/salessystem-inc/ftpdx
 - **License**: MIT License
@@ -48,7 +48,7 @@ A **lightweight, crash-proof, always-connected** multi-connection parallel FTP /
 3. Launch `dist\FTPDX.exe`.
 
 ### GitHub Actions Automated Releases
-Pushing any `v*` tag (e.g. `v0.5.2`) triggers `.github/workflows/build-and-release.yml` to automatically build and publish both lightweight and standalone Windows x64 ZIP archives (including `README.txt`, `README.en.txt`, and `lang/`) on the [Releases](https://github.com/salessystem-inc/ftpdx/releases) page.
+Pushing any `v*` tag (e.g. `v0.5.3`) triggers `.github/workflows/build-and-release.yml` to automatically build and publish both lightweight and standalone Windows x64 ZIP archives (including `README.txt`, `README.en.txt`, and `lang/`) on the [Releases](https://github.com/salessystem-inc/ftpdx/releases) page.
 
 ---
 

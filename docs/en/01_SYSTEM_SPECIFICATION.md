@@ -5,7 +5,7 @@
 # FTPDX System Specification
 
 - **Product**: FTPDX
-- **Version**: v0.5.2
+- **Version**: v0.5.3
 - **Author**: salessystem-inc
 - **Repository**: https://github.com/salessystem-inc/ftpdx
 - **Target OS**: Windows 10 / Windows 11 (x64 / ARM64 / x86)
@@ -130,7 +130,7 @@ All user settings, encrypted bookmarks, and imported language packs are stored a
   "code": "fr",
   "name": "Français",
   "author": "Contributor Name",
-  "version": "0.5.2",
+  "version": "0.5.3",
   "strings": {
     "menu.conn": "&Connexion"
   }

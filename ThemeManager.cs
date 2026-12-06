@@ -276,6 +276,7 @@ public class BufferedListView : ListView
 {
     private const int WM_LBUTTONDBLCLK = 0x0203;
     private bool _suppressNextItemCheck;
+    private bool _inHandleCreation;
 
     public BufferedListView()
     {
@@ -284,18 +285,35 @@ public class BufferedListView : ListView
     }
 
     /// <summary>
+    /// ハンドル生成中の LVS_EX_CHECKBOXES 初期化に伴う LVN_ITEMCHANGED 通知で
+    /// Items[index] / e.Item が未登録(null)になり NullReferenceException が発生するのを防止する。
+    /// </summary>
+    protected override void OnHandleCreated(EventArgs e)
+    {
+        _inHandleCreation = true;
+        try
+        {
+            base.OnHandleCreated(e);
+        }
+        finally
+        {
+            _inHandleCreation = false;
+        }
+    }
+
+    /// <summary>
     /// CheckBoxes=true の ListView で行ダブルクリック時にチェック状態が意図せず反転する
     /// Win32 標準挙動を抑止する（チェックボックス自体のクリックは通常通り動作）。
     /// </summary>
     protected override void WndProc(ref Message m)
     {
-        if (m.Msg == WM_LBUTTONDBLCLK && CheckBoxes)
+        if (m.Msg == WM_LBUTTONDBLCLK && CheckBoxes && IsHandleCreated)
         {
             int lParam = unchecked((int)m.LParam.ToInt64());
             int x = (short)(lParam & 0xFFFF);
             int y = (short)((lParam >> 16) & 0xFFFF);
             var hit = HitTest(x, y);
-            if (hit.Location != ListViewHitTestLocations.StateImage)
+            if (hit != null && hit.Location != ListViewHitTestLocations.StateImage)
             {
                 _suppressNextItemCheck = true;
                 try
@@ -314,19 +332,37 @@ public class BufferedListView : ListView
 
     protected override void OnItemCheck(ItemCheckEventArgs ice)
     {
+        if (_inHandleCreation)
+        {
+            return;
+        }
         if (_suppressNextItemCheck)
         {
             ice.NewValue = ice.CurrentValue;
             return;
         }
-        if (ice.Index >= 0 && ice.Index < Items.Count &&
-            ReferenceEquals(Items[ice.Index].Tag, ParentDirectorySentinel.Instance) &&
-            ice.NewValue == CheckState.Checked)
+        if (IsHandleCreated && ice.Index >= 0 && ice.Index < Items.Count)
         {
-            ice.NewValue = CheckState.Unchecked;
-            return;
+            ListViewItem? item = null;
+            try { item = Items[ice.Index]; } catch { }
+            if (item != null &&
+                ReferenceEquals(item.Tag, ParentDirectorySentinel.Instance) &&
+                ice.NewValue == CheckState.Checked)
+            {
+                ice.NewValue = CheckState.Unchecked;
+                return;
+            }
         }
         base.OnItemCheck(ice);
+    }
+
+    protected override void OnItemChecked(ItemCheckedEventArgs e)
+    {
+        if (_inHandleCreation || e?.Item == null)
+        {
+            return;
+        }
+        base.OnItemChecked(e);
     }
 }
 

@@ -6,6 +6,17 @@
 
 **FTPDX** のバージョン別変更履歴です。
 
+## [v0.5.3] - 2026-12-06
+
+### Fixed
+- **【致命的】起動直後の `NullReferenceException`（`Object reference not set to an instance of an object.`）を修正 (`ThemeManager.cs` / `MainForm.cs`)**:
+  - `CheckBoxes = true` の `ListView` へハンドル生成前にアイテムを追加していたため、`Application.Run` 時の `OnHandleCreated` 中に Win32 の `LVN_ITEMCHANGED` 通知が発火し、未登録状態の `Items[index]`・`e.Item`・`CheckedItems` 参照で `NullReferenceException` が発生する不具合を解消。
+  - `BufferedListView` で `OnHandleCreated` 中の `OnItemCheck` / `OnItemChecked` を安全に抑止・null ガードし、初回 `LoadLocalDirectory` の実行タイミングをハンドル生成完了後の `Load` イベントへ移動。
+  - すべての `ListView.CheckedItems` 参照を null 安全な `Items` 走査へ置換し、`BookmarkManager` の JSON 読み込み時 null フィールド正規化も追加。
+
+### Improved
+- **診断ログ出力を追加 (`Program.cs`)**: 万一未処理例外が発生した場合に `%AppData%\FTPDX\error.log` へ完全なスタックトレースを自動記録するように改善。
+
 ## [v0.5.2] - 2026-12-06
 
 ### Added

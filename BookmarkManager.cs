@@ -39,7 +39,7 @@ public class FtpBookmark
         set => EncryptedPassword = BookmarkManager.Protect(value);
     }
 
-    public override string ToString() => string.IsNullOrWhiteSpace(Name) ? Host : Name;
+    public override string ToString() => string.IsNullOrWhiteSpace(Name) ? (Host ?? "") : Name;
 }
 
 public static class BookmarkManager
@@ -94,7 +94,20 @@ public static class BookmarkManager
             if (string.IsNullOrWhiteSpace(json)) return false;
             var parsed = JsonSerializer.Deserialize<List<FtpBookmark>>(json);
             if (parsed == null) return false;
-            result = parsed;
+            var cleaned = new List<FtpBookmark>(parsed.Count);
+            foreach (var b in parsed)
+            {
+                if (b == null) continue;
+                b.Name ??= "";
+                b.Host ??= "";
+                b.User ??= "";
+                b.EncryptedPassword ??= "";
+                b.FilterFolder ??= "";
+                b.LocalDir ??= "";
+                b.InitialRemoteDir = string.IsNullOrWhiteSpace(b.InitialRemoteDir) ? "/" : b.InitialRemoteDir;
+                cleaned.Add(b);
+            }
+            result = cleaned;
             return true;
         }
         catch

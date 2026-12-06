@@ -1,5 +1,5 @@
 ================================================================================
-  FTPDX v0.5.2 - User Manual (English)
+  FTPDX v0.5.3 - User Manual (English)
   Japanese Manual: README.txt
   Lightweight, Resilient Parallel FTP/FTPS Client for Windows
 ================================================================================

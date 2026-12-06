@@ -35,18 +35,18 @@ Target Repository: `https://github.com/salessystem-inc/ftpdx`
    - `bookmarks.json` and `settings.json` live under `%AppData%\FTPDX\`, never inside the repo.
    - Verify `.gitignore` excludes `bin/`, `obj/`, `dist/`, `dist-standalone/`, and `push_to_github.bat`.
 2. **One-Click Publish / Update (`push_to_github.bat`) or Manual Git Commands**:
-   - Double-clicking `push_to_github.bat` automatically syncs onto existing remote `main` history, commits changes, pushes `main`, and pushes tag `v0.5.2`.
+   - Double-clicking `push_to_github.bat` automatically syncs onto existing remote `main` history, commits changes, pushes `main`, and pushes tag `v0.5.3`.
    - Manual update:
    ```bat
    cd ftpdx
    git add -A
-   git commit -m "Release FTPDX v0.5.2"
+   git commit -m "Release FTPDX v0.5.3"
    git push origin main
-   git tag -a v0.5.2 -m "FTPDX v0.5.2"
-   git push origin v0.5.2
+   git tag -a v0.5.3 -m "FTPDX v0.5.3"
+   git push origin v0.5.3
    ```
 3. **GitHub Actions Automated Releases**:
-   - Pushing tag `v0.5.2` triggers `.github/workflows/build-and-release.yml`, automatically publishing `FTPDX-win-x64-light.zip` and `FTPDX-win-x64-standalone.zip` (bundled with `README.txt`, `README.en.txt`, `LICENSE`, and `lang/`) to `https://github.com/salessystem-inc/ftpdx/releases`.
+   - Pushing tag `v0.5.3` triggers `.github/workflows/build-and-release.yml`, automatically publishing `FTPDX-win-x64-light.zip` and `FTPDX-win-x64-standalone.zip` (bundled with `README.txt`, `README.en.txt`, `LICENSE`, and `lang/`) to `https://github.com/salessystem-inc/ftpdx/releases`.
 
 ---
 

@@ -6,6 +6,16 @@
 
 All notable changes to **FTPDX** are documented in this file.
 
+## [v0.5.3] - 2026-12-06
+
+### Fixed
+- **Fixed startup `NullReferenceException` (`Object reference not set to an instance of an object.`) (`ThemeManager.cs` / `MainForm.cs`)**:
+  - Pre-populating a `CheckBoxes = true` `ListView` before Win32 handle creation caused `LVN_ITEMCHANGED` notifications during `OnHandleCreated` to fire `OnItemCheck` / `ItemChecked` while managed item lookup tables were still initializing.
+  - Guarded `BufferedListView.OnHandleCreated`, `OnItemCheck`, and `OnItemChecked` against handle-creation events and null items, moved initial `LoadLocalDirectory` to the `Form.Load` event (after handle creation), replaced all `CheckedItems` lookups with null-safe `Items` scans, and sanitized nullable string properties on `BookmarkManager` JSON load.
+
+### Improved
+- **Crash Diagnostic Logging (`Program.cs`)**: Writes full exception stack traces to `%AppData%\FTPDX\error.log` whenever an unhandled exception is caught.
+
 ## [v0.5.2] - 2026-12-06
 
 ### Added
