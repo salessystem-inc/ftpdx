@@ -11,6 +11,7 @@ public class AppSettings
 
     public int SettingsVersion { get; set; } = CurrentSettingsVersion;
     public string ThemeName { get; set; } = "Light";
+    public string LanguageCode { get; set; } = "ja";
     public int WindowWidth { get; set; } = 1280;
     public int WindowHeight { get; set; } = 800;
     public string LastLocalDir { get; set; } = "";
@@ -42,6 +43,10 @@ public static class AppSettingsManager
             {
                 loaded.ThemeName = "Light";
                 loaded.SettingsVersion = AppSettings.CurrentSettingsVersion;
+            }
+            if (string.IsNullOrWhiteSpace(loaded.LanguageCode))
+            {
+                loaded.LanguageCode = "ja";
             }
             return loaded;
         }

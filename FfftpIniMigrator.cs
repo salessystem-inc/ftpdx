@@ -31,7 +31,7 @@ public record IniImportResult(
 public static class FfftpIniMigrator
 {
     public const string DefaultMasterPassword = "DefaultPassword";
-    private const string GeneratorVersion = "0.3.1";
+    private const string GeneratorVersion = "0.4.1";
 
     private static readonly Regex HostSectionRegex = new(
         @"^(?:(?:FFFTP\\)?(?:Options\\)?)?(?:Host|Set)(\d+)$",

@@ -17,8 +17,8 @@ internal static class Program
         Application.ThreadException += (_, e) =>
         {
             MessageBox.Show(
-                $"予期せぬエラーを捕捉しました（アプリは継続します）:\n{e.Exception.Message}",
-                "FTPDX - エラー",
+                LocalizationManager.T("app.err_unhandled", e.Exception.Message),
+                LocalizationManager.T("app.err_title"),
                 MessageBoxButtons.OK,
                 MessageBoxIcon.Warning);
         };
@@ -28,8 +28,8 @@ internal static class Program
             if (e.ExceptionObject is Exception ex)
             {
                 MessageBox.Show(
-                    $"致命的エラーが発生しました:\n{ex.Message}",
-                    "FTPDX - エラー",
+                    LocalizationManager.T("app.err_fatal", ex.Message),
+                    LocalizationManager.T("app.err_title"),
                     MessageBoxButtons.OK,
                     MessageBoxIcon.Error);
             }

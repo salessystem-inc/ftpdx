@@ -1,10 +1,14 @@
+<p align="right">
+  <b>日本語</b> | <a href="./en/01_SYSTEM_SPECIFICATION.md">English</a> | <a href="./README.md">目次</a>
+</p>
+
 # FTPDX システム全体仕様書
 
 - **プロダクト名**: FTPDX
-- **バージョン**: v0.3.1
+- **バージョン**: v0.4.1
 - **作成者**: salessystem-inc
 - **リポジトリ**: https://github.com/salessystem-inc/ftpdx
-- **対象OS**: Windows 10 / Windows 11 (x64)
+- **対象OS**: Windows 10 / Windows 11 (x64 / ARM64 / x86)
 - **ライセンス**: MIT License
 
 ---
@@ -17,7 +21,7 @@
 2. サーバー側のアイドルタイムアウトによる頻繁な切断と手動再接続の手間。
 3. 複数ディレクトリ配下に散在する特定フォルダ（例: 各プロジェクト配下の `data` フォルダのみ）を一括抽出ダウンロードする機能の欠如。
 
-**FTPDX** はこれらを根本解決し、「シンプル・軽量・落ちない・切れない・速い」を両立するオープンソース Windows アプリケーションとして設計されている。
+**FTPDX** はこれらを根本解決し、「シンプル・軽量・落ちない・切れない・速い・多言語対応」を両立するオープンソース Windows アプリケーションとして設計されている。
 
 ---
 
@@ -28,9 +32,10 @@
 | 開発言語 | C# 12 (.NET 8) |
 | フレームワーク | .NET 8 Windows Desktop (`net8.0-windows`, WinForms) |
 | FTP/FTPS 通信ライブラリ | FluentFTP 52.0.0 |
-| パスワード暗号化 | `System.Security.Cryptography.ProtectedData` 8.0.0 (Windows DPAPI) |
+| パスワード暗号化 | `System.Security.Cryptography.ProtectedData` 8.0.0 (Windows DPAPI) / FFFTP互換 AES-256-CBC (0C) |
 | 文字コードサポート | UTF-8 + `System.Text.Encoding.CodePages` 8.0.0 (Shift_JIS 等レガシー対応) |
-| ビルド方式 | `.bat` ファイル1回実行による単一 `.exe` 生成 (`dotnet publish`) |
+| 多言語アーキテクチャ | 組込 `ja` / `en` + 外部 JSON 言語パック (`lang\*.json` / `%AppData%\FTPDX\lang\*.json`) |
+| ビルド方式 | `.bat` 1回実行による OS自動判別・.NET 8 SDK自動導入・単一 `.exe` 生成 |
 | CI/CD 自動配布 | GitHub Actions (`windows-latest`) による自動ビルド・タグリリース |
 | 配布形態 | フレームワーク依存単一EXE (`dist\FTPDX.exe`) / 完全単体EXE (`dist-standalone\FTPDX.exe`) |
 
@@ -42,44 +47,53 @@
 ftpdx/
 ├── .github/
 │   ├── ISSUE_TEMPLATE/
-│   │   ├── bug_report.md               # バグ報告テンプレート
-│   │   └── feature_request.md          # 機能提案テンプレート
+│   │   ├── bug_report.md                 # バグ報告テンプレート
+│   │   └── feature_request.md            # 機能提案テンプレート
 │   └── workflows/
-│       └── build-and-release.yml       # GitHub Actions 自動ビルド＆リリース定義
+│       └── build-and-release.yml         # GitHub Actions 自動ビルド＆リリース定義
 ├── docs/
-│   ├── 01_SYSTEM_SPECIFICATION.md      # 本書（システム全体仕様書）
-│   ├── 02_FUNCTIONAL_SPECIFICATION.md  # 機能詳細仕様書
-│   ├── 03_DESIGN_AND_ARCHITECTURE.md   # 内部設計・アーキテクチャ仕様書
-│   └── 04_BUILD_AND_RELEASE_GUIDE.md   # ビルド・配布・運用ガイド
-├── FTPDX.csproj                        # プロジェクト定義・NuGetパッケージ依存関係
-├── build.bat                           # 標準ビルドスクリプト（軽量単一EXE生成）
-├── build_standalone.bat                # スタンドアロンビルドスクリプト（.NET同梱EXE生成）
-├── Program.cs                          # エントリポイント・グローバル例外ハンドラ・文字コード初期化
-├── AppSettings.cs                      # UI設定の永続化管理（アトミック保存）
-├── BookmarkManager.cs                  # DPAPI暗号化ブックマーク管理（アトミック保存）
-├── FfftpIniMigrator.cs                 # FFFTP互換INIインポート・エクスポート（設定移行）
-├── ThemeManager.cs                     # テーマ定義・ダブルバッファリングListView・ソーター
-├── FtpTransferEngine.cs                # 通信・Keep-Alive・探索・並列転送・リトライの中核エンジン
-├── MainForm.cs                         # モダン2ペインGUIおよびイベント制御
-├── README.txt                          # エンドユーザー向け使い方マニュアル
-├── README.md                           # GitHub公開用リポジトリ概要
-├── CHANGELOG.md                        # バージョン別変更履歴
-├── CONTRIBUTING.md                     # コントリビューションガイド
-├── LICENSE                             # MIT License
-├── .gitignore                          # Git除外定義
-└── .gitattributes                      # 改行コード制御定義
+│   ├── README.md                         # ドキュメント目次（日本語）
+│   ├── 01_SYSTEM_SPECIFICATION.md        # システム全体仕様書（日本語）
+│   ├── 02_FUNCTIONAL_SPECIFICATION.md    # 機能詳細仕様書（日本語）
+│   ├── 03_DESIGN_AND_ARCHITECTURE.md     # 内部設計・アーキテクチャ仕様書（日本語）
+│   ├── 04_BUILD_AND_RELEASE_GUIDE.md     # ビルド・配布・運用ガイド（日本語）
+│   └── en/
+│       ├── README.md                     # Documentation Index (English)
+│       ├── 01_SYSTEM_SPECIFICATION.md    # System Specification (English)
+│       ├── 02_FUNCTIONAL_SPECIFICATION.md# Functional Specification (English)
+│       ├── 03_DESIGN_AND_ARCHITECTURE.md # Architecture & Design (English)
+│       └── 04_BUILD_AND_RELEASE_GUIDE.md # Build & Release Guide (English)
+├── lang/
+│   ├── ja.json                           # 日本語言語パック
+│   ├── en.json                           # 英語言語パック
+│   └── README.txt                        # 言語パック追加ガイド
+├── FTPDX.csproj                          # プロジェクト定義・NuGet依存関係・lang同梱設定
+├── build.bat                             # 標準ビルドスクリプト（OS自動判別＆.NET自動導入）
+├── build_standalone.bat                  # スタンドアロンビルドスクリプト（.NET同梱EXE生成）
+├── Program.cs                            # エントリポイント・グローバル例外ハンドラ・文字コード初期化
+├── AppSettings.cs                        # UI設定（テーマ・言語等）の永続化管理
+├── BookmarkManager.cs                    # DPAPI暗号化ブックマーク管理＆前方一致検索
+├── FfftpIniMigrator.cs                   # FFFTP互換INIインポート・エクスポート（設定移行）
+├── LocalizationManager.cs                # 多言語管理・外部JSON言語ファイル動的読込／インポート
+├── ThemeManager.cs                       # ライト／ダーク配色・太陽/月/地球アイコン・ソーター
+├── FtpTransferEngine.cs                  # 通信・Keep-Alive・探索・並列転送・リトライの中核エンジン
+├── MainForm.cs                           # FFFTPライク2ペインGUIおよびイベント制御
+├── README.txt / README.en.txt            # エンドユーザー向け使い方マニュアル（日/英）
+├── README.md / README.en.md              # GitHub公開用リポジトリ概要（日/英）
+├── CHANGELOG.md / CHANGELOG.en.md        # バージョン別変更履歴（日/英）
+├── CONTRIBUTING.md / CONTRIBUTING.en.md  # コントリビューションガイド（日/英）
+├── LICENSE                               # MIT License
+├── .gitignore                            # Git除外定義
+└── .gitattributes                        # 改行コード制御定義
 ```
 
 ---
 
 ## 4. 外部設定ファイル仕様
 
-設定および認証情報は、リポジトリ誤コミット防止とUAC権限エラー回避のため、すべてユーザーの `AppData\Roaming` 配下に一時ファイル経由のアトミック書き込みで保存される。
+設定・認証情報・ユーザー追加言語パックは、リポジトリ誤コミット防止とUAC権限エラー回避のため、`%AppData%\FTPDX\` 配下にアトミック書き込みで保存される。
 
-### 4.1 ブックマークファイル
-- **パス**: `%AppData%\FTPDX\bookmarks.json`
-- **文字コード**: UTF-8
-- **スキーマ**（JSON配列）:
+### 4.1 ブックマークファイル (`%AppData%\FTPDX\bookmarks.json`)
 
 | フィールド名 | 型 | 説明 |
 |---|---|---|
@@ -90,32 +104,46 @@ ftpdx/
 | `EncryptedPassword` | string | Windows DPAPIで暗号化されたパスワードのBase64文字列 |
 | `Encryption` | int | `0`: Auto, `1`: PlainFtp, `2`: ExplicitFtps, `3`: ImplicitFtps |
 | `AllowInvalidCert` | bool | 自己署名証明書等の証明書検証エラーを許容するか（既定: `true`） |
+| `EnableFolderFilter` | bool | 特定フォルダ抽出モードのON/OFF（既定: `true`） |
 | `FilterFolder` | string | 抽出対象フォルダ名（カンマ区切り複数指定可、既定: `"data"`） |
 | `Workers` | int | 並列ワーカー数（1〜16、既定: 5） |
 | `LocalDir` | string | ローカル初期パス |
 | `InitialRemoteDir` | string | リモート初期パス（既定: `"/"`） |
 
-### 4.2 アプリケーション設定ファイル
-- **パス**: `%AppData%\FTPDX\settings.json`
-- **保存タイミング**: ウィンドウ終了時（`FormClosing`）
+### 4.2 アプリケーション設定ファイル (`%AppData%\FTPDX\settings.json`)
 
 | フィールド名 | 型 | 既定値 | 説明 |
 |---|---|---|---|
+| `SettingsVersion` | int | `2` | 設定マイグレーション用バージョン |
 | `ThemeName` | string | `"Light"` | `"Light"`（既定）または `"Dark"` |
+| `LanguageCode` | string | `"ja"` | 選択中の言語コード（`"ja"`, `"en"`, または外部JSONの `code`） |
 | `WindowWidth` | int | `1280` | 終了時の通常ウィンドウ幅 |
 | `WindowHeight` | int | `800` | 終了時の通常ウィンドウ高さ |
-| `LastLocalDir` | string | `""` | 最終表示ローカルパス（空・不在時はデスクトップ配下 `FTPDX_Downloads`） |
+| `LastLocalDir` | string | `""` | 最終表示ローカルパス |
 | `EnableFolderFilter` | bool | `true` | 特定フォルダ抽出モードのON/OFF |
 | `LastFilterFolders` | string | `"data"` | 最終入力の抽出フォルダ名 |
 | `DefaultWorkers` | int | `5` | 最終設定の並列数 |
 | `SkipSameSize` | bool | `true` | 同サイズスキップ設定 |
+
+### 4.3 外部言語パック (`lang\*.json` / `%AppData%\FTPDX\lang\*.json`)
+```json
+{
+  "code": "ko",
+  "name": "한국어",
+  "author": "Contributor Name",
+  "version": "0.4.1",
+  "strings": {
+    "menu.conn": "연결(&C)"
+  }
+}
+```
 
 ---
 
 ## 5. セキュリティ仕様
 
 1. **認証情報の保護**: パスワードは平文保存せず、`ProtectedData.Protect(bytes, Entropy, DataProtectionScope.CurrentUser)` を用いて暗号化する。
-2. **追加エントロピーと互換性**: アプリ固有エントロピー `FTPDX.Bookmark.v0.1.0` を付与し、他アプリからの不用意な復号を抑止するとともに、バージョンアップ後も既存ブックマークをそのまま復号可能としている。
+2. **追加エントロピーと互換性**: アプリ固有エントロピー `FTPDX.Bookmark.v0.1.0` を維持し、バージョンアップ後も既存ブックマークをそのまま復号可能。
 3. **別環境コピー時の挙動**: `bookmarks.json` を別PCや別Windowsユーザーへコピーしても復号できず、例外で落とさずに安全に空文字を返す。
-4. **パストラバーサル・Windows予約名防御**: ダウンロード時のローカルパス構築（`BuildSafeLocalPath` / `SanitizeWindowsSegment`）にて `.` / `..` セグメント除去、禁止文字の `_` 置換、末尾ドット・空白除去、Windows 予約デバイス名（`CON`, `PRN`, `AUX`, `NUL`, `COM1..9`, `LPT1..9`）の `_` プレフィックス付与を実施する。
+4. **パストラバーサル・Windows予約名防御**: ダウンロード時のローカルパス構築で `.` / `..` 除去、禁止文字の `_` 置換、末尾ドット・空白除去、Windows 予約デバイス名（`CON`, `NUL` 等）の安全化を実施。
 5. **暗号化通信 (FTPS)**: 自動判別（`Auto`）、Explicit FTPS、Implicit FTPS、および平文FTPに対応。

@@ -1,0 +1,103 @@
+================================================================================
+  FTPDX v0.4.1 - User Manual (English)
+  Japanese Manual: README.txt
+  Lightweight, Resilient Parallel FTP/FTPS Client for Windows
+================================================================================
+
+1. About FTPDX
+--------------------------------------------------------------------------------
+FTPDX is a lightweight, high-speed, Windows-native FTP/FTPS client designed to
+handle tens of thousands of files smoothly without freezing or dropping idle
+connections.
+
+Key Highlights:
+  - Parallel worker pool (1-16 connections) reusing connections for fast transfers
+  - 30-second Keep-Alive (NOOP) + automatic reconnect on dropped/half-open sockets
+  - Selective folder extraction download (e.g. download only 'data' subfolders
+    across multiple selected remote folders)
+  - Atomic downloads via .ftpdxtmp + same-size resume skip
+  - Error-code aware exponential backoff, HTTP/FTP 421 dynamic throttling, and
+    one-click retry of failed files
+  - Windows DPAPI encrypted bookmarks + instant prefix search (Ctrl+B)
+  - FFFTP-compatible INI import / export for effortless host migration
+  - Sun / Moon icon buttons in the top menu bar for Light / Dark theme switching
+  - Globe language menu for instant Japanese / English switching + custom JSON
+    language pack upload
+
+2. Requirements & Building from Source
+--------------------------------------------------------------------------------
+  - Windows 10 / 11 (x64 / ARM64 / x86 auto-detected)
+  - .NET 8 SDK (automatically installed by build.bat if not already present)
+
+Build Steps:
+  1. Extract this archive to any folder.
+  2. Double-click "build.bat".
+     * If .NET 8 SDK is missing, build.bat detects your OS architecture and
+       automatically installs the matching SDK via winget or Microsoft's
+       official installer before publishing.
+  3. Launch "dist\FTPDX.exe".
+
+  * For a self-contained EXE that runs on PCs without .NET installed, run
+    "build_standalone.bat" to generate "dist-standalone\FTPDX.exe".
+
+3. Basic Usage
+--------------------------------------------------------------------------------
+[Step 1: Connect]
+  1. Enter Host, Port (21 by default, 990 auto-suggested for Implicit FTPS),
+     User, Pass, and Encryption mode ("Auto (Recommended)" works for most hosts).
+  2. Click "Connect" (or press Enter).
+
+[Step 2: Bookmarks, Prefix Search & FFFTP INI Migration]
+  1. Enter a name in the Bookmark box and click "Save" (passwords are encrypted
+     using Windows DPAPI under %AppData%\FTPDX\bookmarks.json).
+  2. Use the prefix search box (Ctrl+B) next to the dropdown to filter large
+     bookmark lists instantly (Enter: apply, Down Arrow: open list, Esc: clear).
+  3. Click "Import INI" to migrate hosts from FFFTP's ffftp.ini, or "Export INI"
+     to save your bookmarks in FFFTP-compatible INI format.
+
+[Step 3: Selective Folder Extraction Download]
+  1. Set your local destination folder in the left pane (you can drag & drop
+     any folder directly from Windows Explorer onto the left pane).
+  2. Check one or more remote folders in the right pane.
+  3. Enable "Extract folders only" and enter target folder name(s) such as
+     "data" or "data, images" (uncheck for standard full download).
+  4. Set Workers (4-6 recommended) and click "Download (Host->Local)".
+
+[Step 4: Upload]
+  - Method A: Check or select files/folders in the left pane, open the target
+    remote folder in the right pane, and click "Upload (Local->Host)".
+  - Method B: Drag & drop files or folders from Explorer directly onto the
+    right pane for immediate parallel upload.
+
+4. Theme & Multi-Language Switching
+--------------------------------------------------------------------------------
+  - Light / Dark Theme:
+    Click the Sun icon (Light Mode) or Moon icon (Dark Mode) on the top-right
+    of the menu bar.
+  - Language Switching & Adding New Languages:
+    1. Click the Globe icon menu on the top-right of the menu bar.
+    2. Select "日本語 (ja)" or "English (en)" to switch immediately without
+       restarting.
+    3. To add a new language:
+       - Click "Export Language Template (JSON)...", edit "code", "name", and
+         "strings", then upload it via "Add Language File (JSON)...".
+       - Or place your <code>.json file into <FTPDX.exe folder>\lang\ or
+         %AppData%\FTPDX\lang\ and click "Reload Language List".
+
+5. Keyboard Shortcuts
+--------------------------------------------------------------------------------
+  - Ctrl+B    : Focus bookmark prefix search
+  - F5        : Refresh file lists
+  - BackSpace : Navigate to parent folder (when a file list is focused)
+  - Delete    : Prompt to delete selected remote item
+  - Esc       : Clear search/filter input
+  - Enter     : Connect (in host/user/pass) or navigate (in path bar)
+
+6. Author, Repository & License
+--------------------------------------------------------------------------------
+  Author     : salessystem-inc
+  Repository : https://github.com/salessystem-inc/ftpdx
+  Docs       : docs/en/README.md (English) / docs/README.md (Japanese)
+  License    : MIT License (see LICENSE)
+  Copyright (c) 2026 salessystem-inc
+================================================================================

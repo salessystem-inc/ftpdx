@@ -1,0 +1,72 @@
+<p align="right">
+  <a href="../02_FUNCTIONAL_SPECIFICATION.md">日本語</a> | <b>English</b> | <a href="./README.md">Index</a>
+</p>
+
+# FTPDX Functional Specification
+
+## 1. Connection, Keep-Alive & Auto-Reconnect
+
+### 1.1 Connection Modes & Profile Caching
+- Maintains a dedicated browse session (`_browseClient`) for interactive operations (directory listing, mkdir, rename, delete).
+- Encryption modes selectable from the UI:
+  - **Auto (Recommended)**: Uses FluentFTP `AutoConnect`. The negotiated `FtpProfile` is cached and reused across parallel transfer workers and reconnects to minimize handshake overhead.
+  - **FTP (Plain)**: `FtpEncryptionMode.None`.
+  - **FTPS (Explicit)**: `FtpEncryptionMode.Explicit` (`AUTH TLS`).
+  - **FTPS (Implicit)**: `FtpEncryptionMode.Implicit` (auto-suggests port `990` when currently `21`).
+
+### 1.2 Keep-Alive Heartbeat
+- Runs a background `PeriodicTimer` every **30 seconds** sending `NOOP` while idle (`_browseLock.WaitAsync(0)` avoids interfering with active user commands).
+- On `NOOP` failure or socket error (TCP half-open drop), disposes the stale client and immediately attempts forced reconnection.
+
+### 1.3 Transparent Operation Auto-Reconnect
+- `ListDirectoryAsync`, `CreateDirectoryAsync`, `RenameAsync`, and `DeleteItemAsync` share `ExecuteBrowseWithAutoReconnectAsync`, automatically forcing a fresh connection and retrying once on transient drops.
+
+---
+
+## 2. Selective Folder Extraction & Recursive Scan
+
+- **Target Roots**: Prioritizes checked items in the remote pane; if none are checked, uses highlighted/selected items (FFFTP-compatible). If nothing is selected, defaults to the current remote directory when folder extraction is enabled, or asks confirmation when disabled.
+- **Folder Filter**: Toggled via the "Extract folders only" checkbox. Supports comma/semicolon-separated folder names (case-insensitive).
+- **Resilience & Cycle Protection**: Runs on a dedicated scan client with up to 2 forced-reconnect retries on transient drops (`550` skipped immediately). Ignores symlinks, tracks visited paths (`visitedDirs`), caps recursion at depth 64, and deduplicates overlapping parent/child selections.
+
+---
+
+## 3. Parallel Transfer Engine & Fault Tolerance
+
+- **Channel Worker Pool**: Feeds `Channel<TransferJob>` into `Math.Min(workers, jobCount)` concurrent workers (1–16) reusing persistent connections, staggered by `workerIdx * 80ms` to avoid simultaneous login bursts.
+- **Status-Code-Aware Retry Policy (up to 4 retries per file)**:
+  - `530` (Auth failure): Immediately halts all workers and records remaining jobs in the failed list.
+  - `550` (Not found / Permission denied): Skips immediately without retrying and logs to the failed list.
+  - `421` (Too many connections): Activates shared cross-worker throttling and waits $3000 \times 2^{\text{attempt}} + \text{Jitter}(150\text{–}650\text{ms})$ before reconnecting.
+  - Other transient / socket errors: Reconnects and waits $1000 \times 2^{\text{attempt}} + \text{Jitter}(150\text{–}650\text{ms})$.
+- **Atomic Persistence & Accurate Speed**: Verifies `FtpStatus` strictly, writes downloads to `<dest>.<GUID>.ftpdxtmp`, atomically replaces via `File.Move(..., overwrite: true)`, and deletes temp files on error/cancel. Same-size skipped files are counted separately as `Skipped` so reported throughput reflects actual transferred bytes.
+- **Failed Transfers Tab**: Retains failed items across normal completion, cancellation, and auth stops for one-click batch retry.
+
+---
+
+## 4. UI/UX, Themes & Multi-Language System
+
+### 4.1 Top Menu Bar (Sun/Moon Theme Buttons & Globe Language Menu)
+- Left side: `Connection`, `Commands`, `View`, `Help` menus.
+- Right side (right-aligned):
+  - **Globe Language Dropdown**: Live switching between `日本語 (ja)`, `English (en)`, and any custom JSON language packs, plus **Add Language File (JSON)...**, **Export Language Template (JSON)...**, **Open Languages Folder**, and **Reload Language List**.
+  - **Sun Icon (Light Mode)** & **Moon Icon (Dark Mode)**: Custom 16×16 GDI+ icon buttons with active highlight and check state for one-click theme switching.
+
+### 4.2 Custom JSON Language Pack System
+- Loads built-in `ja` and `en`, then overlays `<exe_dir>\lang\*.json` followed by `%AppData%\FTPDX\lang\*.json`.
+- Uploading a JSON file via **Add Language File (JSON)...** validates the structure, saves atomically to `%AppData%\FTPDX\lang\<code>.json`, and switches the entire UI live without restarting.
+- Missing translation keys gracefully fall back in order: `Current Language` → `English (en)` → `Japanese (ja)` → `Key`.
+
+### 4.3 2-Pane Operations, Bookmark Prefix Search & Shortcuts
+- **Bookmark Prefix Search (`Ctrl+B`)**: Priority filtering (Display name prefix → FFFTP group child name prefix → Host address prefix) with live match counter, `Enter` apply, `Down Arrow` open dropdown, `Esc` clear, combo autocomplete, and dynamic dropdown width.
+- **Left Pane (Local)**: Drag & drop folders anywhere on the left pane from Explorer to set local directory (dropping files opens parent folder and selects them), direct path input, `..` parent item, language-independent sorting, and context menu.
+- **Right Pane (Remote)**: Direct path input, live filter box, drag & drop instant parallel upload, `..` parent item, and context menu (mkdir, rename, delete, copy path).
+- **High-DPI & Performance**: `AutoScaleMode.Dpi`, `AutoSize` buttons preventing text clipping, $O(N \log N)$ batch `ListView` updates, and 100ms throttled log/progress UI updates.
+
+---
+
+## 5. FFFTP-Compatible INI Migration (Import / Export)
+
+- **Formats & Encodings**: Reads FFFTP `ffftp.ini` / exported INI files with automatic encoding detection (UTF-8 with/without BOM, UTF-16, Shift_JIS/CP932) using `FileShare.ReadWrite` even while FFFTP is open.
+- **Mapping & Deduplication**: Parses `[FFFTP\Options\HostN]` and variants, maps all standard keys plus `FTPDX_*` extension keys, reconstructs FFFTP group hierarchies from `Level`, and auto-suffixes duplicate host names (`Host (2)`).
+- **Password Cryptography**: Strictly identifies and decrypts `0C` (AES-256-CBC, UTF-8/UTF-16LE), `0A`, and plaintext passwords (with up to 3 custom master password retry prompts), re-encrypting imported credentials with Windows DPAPI. Export supports `0C` AES-256-CBC encryption or password-excluded output.

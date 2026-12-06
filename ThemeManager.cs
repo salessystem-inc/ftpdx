@@ -95,9 +95,6 @@ public static class ThemeManager
         }
     }
 
-    /// <summary>
-    /// 外部画像ファイル不要で FFFTP 風の16x16アイコン（0:親フォルダ, 1:フォルダ, 2:ファイル）を生成
-    /// </summary>
     public static ImageList CreateFileIcons()
     {
         var list = new ImageList
@@ -109,6 +106,105 @@ public static class ThemeManager
         list.Images.Add("folder", DrawFolderIcon());
         list.Images.Add("file", DrawFileIcon());
         return list;
+    }
+
+    /// <summary>
+    /// 上部メニューバー用の高DPI対応 太陽アイコン（ライトモード切替）
+    /// </summary>
+    public static Bitmap CreateSunIcon(bool isDarkTheme, bool isActive, int size = 16)
+    {
+        int dim = Math.Clamp(size, 16, 48);
+        var bmp = new Bitmap(dim, dim);
+        using var g = Graphics.FromImage(bmp);
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+        g.Clear(Color.Transparent);
+        if (dim != 16) g.ScaleTransform(dim / 16f, dim / 16f);
+
+        Color sunColor = isActive
+            ? Color.FromArgb(234, 148, 12)
+            : (isDarkTheme ? Color.FromArgb(172, 182, 198) : Color.FromArgb(135, 148, 168));
+        Color coreColor = isActive
+            ? Color.FromArgb(250, 192, 36)
+            : sunColor;
+
+        using var rayPen = new Pen(sunColor, 1.5f) { StartCap = LineCap.Round, EndCap = LineCap.Round };
+        using var coreBrush = new SolidBrush(coreColor);
+        using var corePen = new Pen(sunColor, 1.1f);
+
+        float cx = 7.5f, cy = 7.5f;
+        for (int i = 0; i < 8; i++)
+        {
+            double rad = i * Math.PI / 4.0;
+            float x1 = cx + (float)(Math.Cos(rad) * 4.7);
+            float y1 = cy + (float)(Math.Sin(rad) * 4.7);
+            float x2 = cx + (float)(Math.Cos(rad) * 6.8);
+            float y2 = cy + (float)(Math.Sin(rad) * 6.8);
+            g.DrawLine(rayPen, x1, y1, x2, y2);
+        }
+
+        g.FillEllipse(coreBrush, cx - 3.1f, cy - 3.1f, 6.2f, 6.2f);
+        g.DrawEllipse(corePen, cx - 3.1f, cy - 3.1f, 6.2f, 6.2f);
+        return bmp;
+    }
+
+    /// <summary>
+    /// 上部メニューバー用の高DPI対応 三日月アイコン（ダークモード切替）
+    /// </summary>
+    public static Bitmap CreateMoonIcon(bool isDarkTheme, bool isActive, int size = 16)
+    {
+        int dim = Math.Clamp(size, 16, 48);
+        var bmp = new Bitmap(dim, dim);
+        using var g = Graphics.FromImage(bmp);
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+        g.Clear(Color.Transparent);
+        if (dim != 16) g.ScaleTransform(dim / 16f, dim / 16f);
+
+        Color moonColor = isActive
+            ? Color.FromArgb(147, 197, 253)
+            : (isDarkTheme ? Color.FromArgb(172, 182, 198) : Color.FromArgb(75, 92, 122));
+
+        using var brush = new SolidBrush(moonColor);
+        g.FillEllipse(brush, 2.2f, 2.0f, 11.4f, 11.4f);
+
+        g.CompositingMode = CompositingMode.SourceCopy;
+        using var erase = new SolidBrush(Color.Transparent);
+        g.FillEllipse(erase, 6.0f, 0.8f, 9.6f, 9.6f);
+
+        g.CompositingMode = CompositingMode.SourceOver;
+        if (isActive)
+        {
+            using var starBrush = new SolidBrush(Color.FromArgb(250, 204, 21));
+            g.FillEllipse(starBrush, 11.0f, 3.0f, 2.4f, 2.4f);
+        }
+
+        return bmp;
+    }
+
+    /// <summary>
+    /// 上部メニューバー用の高DPI対応 地球アイコン（言語切替）
+    /// </summary>
+    public static Bitmap CreateGlobeIcon(bool isDarkTheme, int size = 16)
+    {
+        int dim = Math.Clamp(size, 16, 48);
+        var bmp = new Bitmap(dim, dim);
+        using var g = Graphics.FromImage(bmp);
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+        g.Clear(Color.Transparent);
+        if (dim != 16) g.ScaleTransform(dim / 16f, dim / 16f);
+
+        Color stroke = isDarkTheme ? Color.FromArgb(147, 197, 253) : Color.FromArgb(37, 99, 235);
+        using var pen = new Pen(stroke, 1.25f);
+        using var thinPen = new Pen(stroke, 1.0f);
+
+        g.DrawEllipse(pen, 2f, 2f, 11.5f, 11.5f);
+        g.DrawEllipse(thinPen, 5.0f, 2f, 5.5f, 11.5f);
+        g.DrawLine(thinPen, 2.2f, 7.75f, 13.3f, 7.75f);
+        g.DrawArc(thinPen, 3.2f, 3.4f, 9.1f, 3.0f, 15, 150);
+        g.DrawArc(thinPen, 3.2f, 9.1f, 9.1f, 3.0f, 195, 150);
+        return bmp;
     }
 
     private static Bitmap DrawFolderIcon()
@@ -165,9 +261,6 @@ public static class ThemeManager
     }
 }
 
-/// <summary>
-/// 大量ファイル描画時のチラつきと遅延を抑えるダブルバッファリング対応 ListView
-/// </summary>
 public class BufferedListView : ListView
 {
     public BufferedListView()
@@ -178,9 +271,8 @@ public class BufferedListView : ListView
 }
 
 /// <summary>
-/// ListView 列ソート用コンパレータ
+/// ListView 列ソート用コンパレータ（言語非依存）
 /// 列構成: 0=名前, 1=サイズ, 2=更新日時, 3=種類
-/// 常に「..」を最上位、続いてフォルダを上位に維持
 /// </summary>
 public class FileListSorter : IComparer
 {
@@ -195,8 +287,8 @@ public class FileListSorter : IComparer
         bool yIsParent = ReferenceEquals(ly.Tag, ParentDirectorySentinel.Instance);
         if (xIsParent != yIsParent) return xIsParent ? -1 : 1;
 
-        bool xIsDir = lx.SubItems.Count > 3 && lx.SubItems[3].Text == "フォルダ";
-        bool yIsDir = ly.SubItems.Count > 3 && ly.SubItems[3].Text == "フォルダ";
+        bool xIsDir = lx.ImageIndex == 1 || (lx.SubItems.Count > 3 && lx.SubItems[3].Tag is true);
+        bool yIsDir = ly.ImageIndex == 1 || (ly.SubItems.Count > 3 && ly.SubItems[3].Tag is true);
         if (xIsDir != yIsDir) return xIsDir ? -1 : 1;
 
         int result;
@@ -228,9 +320,6 @@ public class FileListSorter : IComparer
     }
 }
 
-/// <summary>
-/// MenuStrip / ContextMenuStrip / StatusStrip にライト・ダーク配色を適用するカラーテーブル
-/// </summary>
 public class ThemedColorTable : ProfessionalColorTable
 {
     private readonly UiTheme _t;
@@ -249,6 +338,25 @@ public class ThemedColorTable : ProfessionalColorTable
     public override Color MenuItemSelectedGradientEnd => _t.ButtonHover;
     public override Color MenuItemPressedGradientBegin => _t.BgSubPanel;
     public override Color MenuItemPressedGradientEnd => _t.BgSubPanel;
+    public override Color ButtonSelectedBorder => _t.AccentPrimary;
+    public override Color ButtonSelectedHighlight => _t.ButtonHover;
+    public override Color ButtonSelectedGradientBegin => _t.ButtonHover;
+    public override Color ButtonSelectedGradientMiddle => _t.ButtonHover;
+    public override Color ButtonSelectedGradientEnd => _t.ButtonHover;
+    public override Color ButtonCheckedHighlight => _t.BgPaneBanner;
+    public override Color ButtonCheckedHighlightBorder => _t.AccentPrimary;
+    public override Color ButtonCheckedGradientBegin => _t.BgPaneBanner;
+    public override Color ButtonCheckedGradientMiddle => _t.BgPaneBanner;
+    public override Color ButtonCheckedGradientEnd => _t.BgPaneBanner;
+    public override Color ButtonPressedGradientBegin => _t.BgSubPanel;
+    public override Color ButtonPressedGradientMiddle => _t.BgSubPanel;
+    public override Color ButtonPressedGradientEnd => _t.BgSubPanel;
+    public override Color CheckBackground => _t.BgPaneBanner;
+    public override Color CheckSelectedBackground => _t.ButtonHover;
+    public override Color CheckPressedBackground => _t.BgSubPanel;
+    public override Color StatusStripGradientBegin => _t.BgSubPanel;
+    public override Color StatusStripGradientEnd => _t.BgSubPanel;
+    public override Color ToolStripBorder => _t.BorderColor;
     public override Color SeparatorDark => _t.BorderColor;
     public override Color SeparatorLight => _t.BgPanel;
 }

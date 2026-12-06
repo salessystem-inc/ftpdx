@@ -41,13 +41,17 @@ jobs:
           New-Item -ItemType Directory -Force -Path ./stage-light | Out-Null
           Copy-Item ./dist/FTPDX.exe ./stage-light/
           Copy-Item ./README.txt ./stage-light/
+          Copy-Item ./README.en.txt ./stage-light/
           Copy-Item ./LICENSE ./stage-light/
+          Copy-Item ./lang ./stage-light/lang -Recurse -Force
           Compress-Archive -Path ./stage-light/* -DestinationPath ./release-assets/FTPDX-win-x64-light.zip -Force
 
           New-Item -ItemType Directory -Force -Path ./stage-standalone | Out-Null
           Copy-Item ./dist-standalone/FTPDX.exe ./stage-standalone/
           Copy-Item ./README.txt ./stage-standalone/
+          Copy-Item ./README.en.txt ./stage-standalone/
           Copy-Item ./LICENSE ./stage-standalone/
+          Copy-Item ./lang ./stage-standalone/lang -Recurse -Force
           Compress-Archive -Path ./stage-standalone/* -DestinationPath ./release-assets/FTPDX-win-x64-standalone.zip -Force
 
       - name: Upload Build Artifacts

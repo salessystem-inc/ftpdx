@@ -1,0 +1,807 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Text;
+using System.Text.Encodings.Web;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using System.Text.RegularExpressions;
+
+namespace FTPDX;
+
+public class LanguageFileModel
+{
+    [JsonPropertyName("code")]
+    public string Code { get; set; } = "";
+
+    [JsonPropertyName("name")]
+    public string Name { get; set; } = "";
+
+    [JsonPropertyName("author")]
+    public string Author { get; set; } = "";
+
+    [JsonPropertyName("version")]
+    public string Version { get; set; } = "";
+
+    [JsonPropertyName("strings")]
+    public Dictionary<string, string>? Strings { get; set; }
+}
+
+public record LanguagePackInfo(
+    string Code,
+    string DisplayName,
+    string Author,
+    bool IsBuiltIn,
+    string? FilePath,
+    int TranslatedKeyCount);
+
+public record LanguageImportResult(
+    LanguagePackInfo Pack,
+    int TotalKeyCount,
+    string SavedPath);
+
+/// <summary>
+/// 多言語ローカライズ管理クラス。
+/// 組込の日本語(ja)・英語(en)に加え、実行フォルダ直下の lang\*.json および
+/// %AppData%\FTPDX\lang\*.json を自動検出して任意の言語を動的追加可能。
+/// </summary>
+public static class LocalizationManager
+{
+    private static readonly Regex ValidCodeRegex = new(@"^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$", RegexOptions.Compiled);
+    private static readonly HashSet<string> ReservedDeviceNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "CON", "PRN", "AUX", "NUL",
+        "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+        "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"
+    };
+    private static readonly JsonSerializerOptions JsonOptions = new()
+    {
+        WriteIndented = true,
+        ReadCommentHandling = JsonCommentHandling.Skip,
+        AllowTrailingCommas = true,
+        Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping
+    };
+
+    public static readonly string AppLangDirectory = Path.Combine(AppContext.BaseDirectory, "lang");
+    public static readonly string UserLangDirectory = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+        "FTPDX",
+        "lang");
+
+    private static readonly Dictionary<string, string> BuiltInJa = new(StringComparer.Ordinal)
+    {
+        ["app.title"] = "FTPDX {0} — 軽量・高耐久 並列FTP/FTPSクライアント",
+        ["app.about_title"] = "FTPDX バージョン情報",
+        ["app.about_body"] = "FTPDX {0}\n軽量・高耐久 並列FTP/FTPSクライアント\n\nAuthor: salessystem-inc\nRepository: https://github.com/salessystem-inc/ftpdx\nLicense: MIT License",
+        ["app.err_title"] = "FTPDX - エラー",
+        ["app.err_unhandled"] = "予期せぬエラーを捕捉しました（アプリは継続します）:\n{0}",
+        ["app.err_fatal"] = "致命的エラーが発生しました:\n{0}",
+        ["menu.conn"] = "接続(&C)",
+        ["menu.conn.connect"] = "サーバーへ接続",
+        ["menu.conn.disconnect"] = "切断",
+        ["menu.conn.search_bm"] = "ブックマークを前方一致検索 (Ctrl+B)",
+        ["menu.conn.save_bm"] = "現在の設定をブックマーク保存",
+        ["menu.conn.del_bm"] = "選択中のブックマークを削除",
+        ["menu.conn.migrate"] = "設定の移行 (FFFTP互換 INI)",
+        ["menu.conn.import_ini"] = "INIファイルからインポート (FFFTP / FTPDX)...",
+        ["menu.conn.export_ini"] = "INIファイルへエクスポート (FFFTP互換)...",
+        ["menu.conn.exit"] = "終了(&X)",
+        ["menu.cmd"] = "コマンド(&M)",
+        ["menu.cmd.upload"] = "アップロード (左→右)",
+        ["menu.cmd.download"] = "ダウンロード (右→左)",
+        ["menu.cmd.cancel"] = "転送を中断",
+        ["menu.cmd.retry"] = "失敗ファイルを一括再試行",
+        ["menu.cmd.mkdir"] = "リモートに新規フォルダ作成",
+        ["menu.view"] = "表示(&V)",
+        ["menu.view.refresh_all"] = "すべて最新に更新 (F5)",
+        ["menu.view.open_explorer"] = "ローカルフォルダをエクスプローラーで開く",
+        ["menu.view.theme_light"] = "ライトモード",
+        ["menu.view.theme_dark"] = "ダークモード",
+        ["menu.view.clear_log"] = "転送ログを消去",
+        ["menu.help"] = "ヘルプ(&H)",
+        ["menu.help.guide"] = "ショートカット・基本操作ガイド",
+        ["menu.help.about"] = "バージョン情報 (FTPDX {0})",
+        ["theme.light_tip"] = "ライトモードに切替（太陽）",
+        ["theme.dark_tip"] = "ダークモードに切替（月）",
+        ["lang.menu_tip"] = "表示言語の切替・言語ファイル(JSON)の追加",
+        ["lang.add_file"] = "言語ファイルを追加 (JSON)...",
+        ["lang.export_template"] = "言語テンプレートを出力 (JSON)...",
+        ["lang.open_folder"] = "言語フォルダを開く",
+        ["lang.reload"] = "言語リストを再読込",
+        ["bar.bookmark"] = "ブックマーク:",
+        ["bar.bookmark_search_ph"] = "前方一致検索 (Ctrl+B)",
+        ["bar.save"] = "保存",
+        ["bar.delete"] = "削除",
+        ["bar.import_ini"] = "INI読込",
+        ["bar.export_ini"] = "INI出力",
+        ["bar.host"] = "Host:",
+        ["bar.host_ph"] = "ftp.example.com",
+        ["bar.port"] = "Port:",
+        ["bar.user"] = "User:",
+        ["bar.user_ph"] = "ユーザー名",
+        ["bar.pass"] = "Pass:",
+        ["bar.pass_ph"] = "パスワード",
+        ["bar.pass_show"] = "表示",
+        ["bar.pass_hide"] = "隠す",
+        ["bar.encryption"] = "暗号化:",
+        ["bar.enc_auto"] = "自動 (推奨)",
+        ["bar.enc_plain"] = "FTP (平文)",
+        ["bar.enc_ftpes"] = "FTPS (Explicit)",
+        ["bar.enc_ftpis"] = "FTPS (Implicit)",
+        ["bar.allow_cert"] = "自己証明書許可",
+        ["bar.connect"] = "接続",
+        ["bar.disconnect"] = "切断",
+        ["conn.disconnected"] = "● 未接続",
+        ["conn.connecting"] = "● 接続/再接続中...",
+        ["conn.connected"] = "● 接続中 (Keep-Alive)",
+        ["conn.ssl_disconnected"] = "未接続",
+        ["conn.ssl_connecting"] = "接続/再接続中...",
+        ["conn.ssl_connected"] = "接続中 (Keep-Alive)",
+        ["conn.ssl_host"] = "ホスト: {0}",
+        ["action.upload"] = "↑ アップロード (左→右)",
+        ["action.download"] = "↓ ダウンロード (右→左)",
+        ["action.download_filtered"] = "↓ 抽出DL [{0}] (右→左)",
+        ["action.cancel"] = "■ 中断",
+        ["action.filter_check"] = "特定フォルダのみ抽出:",
+        ["action.filter_ph"] = "例: data, images",
+        ["action.workers"] = "並列数:",
+        ["action.skip_same_size"] = "同サイズをスキップ",
+        ["pane.local_title"] = "ローカル (PC)",
+        ["pane.local_sub"] = "— 送信元 / 保存先 (フォルダD&Dで指定可)",
+        ["pane.remote_title"] = "ホスト (リモート)",
+        ["pane.remote_sub"] = "— チェックまたは選択してDL / D&Dで即UP",
+        ["pane.up"] = "↑ 上へ",
+        ["pane.browse"] = "参照...",
+        ["pane.refresh"] = "↻ 更新",
+        ["pane.select_all"] = "全選択",
+        ["pane.new_folder"] = "+ フォルダ",
+        ["pane.remote_search_ph"] = "表示絞り込み...",
+        ["col.name"] = "名前",
+        ["col.size"] = "サイズ",
+        ["col.modified"] = "更新日時",
+        ["col.type"] = "種類",
+        ["type.parent"] = "親フォルダ",
+        ["type.folder"] = "フォルダ",
+        ["type.file"] = "ファイル",
+        ["summary.count"] = "フォルダ: {0:N0} / ファイル: {1:N0}",
+        ["summary.count_checked"] = "フォルダ: {0:N0} / ファイル: {1:N0}  (チェック: {2:N0})",
+        ["summary.not_connected"] = "未接続",
+        ["bm.count"] = "({0:N0}件)",
+        ["bm.count_filtered"] = "({0:N0}/{1:N0}件)",
+        ["status.ready"] = "準備完了 — サーバーへ接続してください（左: ローカル / 右: ホスト）",
+        ["status.canceling"] = "中断処理中... 進行中の通信を安全に停止しています",
+        ["status.scanning"] = "リモートフォルダをスキャン中... 検出済み: {0:N0} ファイル | 探索位置: {1}",
+        ["status.progress"] = "進捗: {0:N0} / {1:N0}  (成功: {2:N0}, スキップ: {3:N0}, 失敗: {4:N0}) | 転送量: {5}{6}",
+        ["status.speed"] = " | 速度: {0}/s",
+        ["status.local_dnd"] = "ローカルフォルダを指定しました (DL先 / UP元): {0}",
+        ["status.hint"] = "Ctrl+B: ブックマーク検索 | F5: 更新 | BackSpace: 親フォルダ | Delete: 削除 | 左D&D: フォルダ指定 | 右D&D: 即UP",
+        ["tab.log"] = "転送ログ",
+        ["tab.failed"] = "失敗リスト ({0})",
+        ["btn.clear_log"] = "ログ消去",
+        ["btn.retry_failed"] = "失敗ファイルを一括再試行",
+        ["col.fail_dir"] = "方向",
+        ["col.fail_path"] = "リモートパス",
+        ["col.fail_err"] = "エラー内容",
+        ["col.fail_time"] = "時刻",
+        ["ctx.local.upload"] = "選択/チェック項目をアップロード (左→右)",
+        ["ctx.local.explorer"] = "エクスプローラーで開く",
+        ["ctx.local.mkdir"] = "新規ローカルフォルダ作成",
+        ["ctx.refresh"] = "最新に更新 (F5)",
+        ["ctx.remote.download"] = "選択/チェック項目をダウンロード (右→左)",
+        ["ctx.remote.mkdir"] = "新規リモートフォルダ作成",
+        ["ctx.remote.rename"] = "名前の変更",
+        ["ctx.remote.delete"] = "削除... (Delete)",
+        ["ctx.remote.copy_path"] = "リモートパスをコピー",
+        ["tip.filter_check"] = "ON: 指定した名前のフォルダ（例: data）配下だけを複数フォルダから一括抽出DLします。\nOFF: FFFTP同様に選択したファイル・フォルダをそのまま全件DLします。",
+        ["tip.filter_text"] = "抽出対象フォルダ名。カンマ区切りで複数指定可（例: data, images）。",
+        ["tip.workers"] = "同時接続ワーカー数（推奨: 4〜6）。サーバー制限に応じて調整してください。",
+        ["tip.skip_same"] = "ローカルに同名かつ同サイズのファイルが既にある場合はダウンロードをスキップします（レジューム対応）。",
+        ["tip.toggle_pass"] = "パスワードの表示／非表示を切替",
+        ["tip.bm_search"] = "ブックマーク名またはホスト名を前方一致で絞り込みます。Enterで先頭候補を選択、↓キーでプルダウン展開、Escで解除（Ctrl+Bでフォーカス）。",
+        ["tip.bm_combo"] = "接続先ブックマークを選択します。直接入力でも前方一致サジェストが動作します。",
+        ["tip.bm_save"] = "現在の接続・抽出設定をブックマークへ保存（パスワードはWindows DPAPIで暗号化）",
+        ["tip.import_ini"] = "FFFTP（設定をファイルに保存）または FTPDX の INI ファイルからホスト設定を一括移行します。",
+        ["tip.export_ini"] = "現在のブックマーク一覧を FFFTP 互換の INI ファイルとして保存します（別PCやFFFTPへの移行用）。",
+        ["tip.encryption"] = "通常は「自動 (推奨)」で問題ありません。Implicit FTPS 選択時は標準ポート 990 を自動提案します。",
+        ["tip.local_path"] = "ローカルフォルダのパスです。エクスプローラーからフォルダをドラッグ＆ドロップして指定することもできます。",
+        ["tip.local_list"] = "ローカルファイル一覧です。エクスプローラーからフォルダをドラッグ＆ドロップすると、そのフォルダがダウンロード先・アップロード元になります。",
+        ["common.ok"] = "OK",
+        ["common.cancel"] = "キャンセル",
+        ["common.skip"] = "スキップ",
+        ["msg.close_confirm_title"] = "FTPDX - 終了確認",
+        ["msg.close_confirm"] = "現在ファイル転送中です。中断してアプリを終了しますか？",
+        ["msg.host_required"] = "ホスト名を入力してください。",
+        ["msg.connect_err_title"] = "FTPDX - 接続エラー",
+        ["msg.connect_err"] = "接続できませんでした:\n{0}",
+        ["msg.transfer_busy"] = "現在別の転送が実行中です。完了または中断後に実行してください。",
+        ["msg.connect_first"] = "先にサーバーへ接続してください。",
+        ["msg.dl_all_confirm_title"] = "FTPDX - ダウンロード確認",
+        ["msg.dl_all_confirm"] = "項目が選択されていません。\n現在表示中のリモートフォルダ「{0}」配下をすべてダウンロードしますか？",
+        ["msg.upload_select_first"] = "左側（ローカル）でアップロードしたいファイルまたはフォルダを選択（またはチェック）してください。",
+        ["msg.label_download"] = "ダウンロード",
+        ["msg.label_upload"] = "アップロード",
+        ["msg.label_retry"] = "再試行",
+        ["msg.transfer_canceled"] = "{0}を中断しました (完了: {1:N0}, スキップ: {2:N0}, 失敗: {3:N0} / 経過: {4})",
+        ["msg.transfer_auth_stopped"] = "{0}を停止しました: 認証エラー(530) (失敗: {1:N0})",
+        ["msg.transfer_zero"] = "{0}完了: 対象ファイルは 0 件でした (所要時間: {1})",
+        ["msg.transfer_done"] = "{0}完了: 成功 {1:N0} / スキップ {2:N0} / 失敗 {3:N0} (所要時間: {4})",
+        ["msg.transfer_err"] = "転送エラー: {0}",
+        ["msg.upload_err"] = "アップロードエラー: {0}",
+        ["msg.retry_err"] = "再試行エラー: {0}",
+        ["msg.mkdir_local_title"] = "新規ローカルフォルダ",
+        ["msg.mkdir_local_prompt"] = "作成するフォルダ名を入力してください:",
+        ["msg.mkdir_remote_title"] = "新規リモートフォルダ",
+        ["msg.mkdir_remote_prompt"] = "作成先: {0}\nフォルダ名を入力してください:",
+        ["msg.name_invalid_slash"] = "名前にスラッシュまたはバックスラッシュは使用できません。",
+        ["msg.mkdir_failed"] = "フォルダ作成に失敗しました:\n{0}",
+        ["msg.rename_title"] = "名前の変更",
+        ["msg.rename_prompt"] = "新しい名前を入力してください:",
+        ["msg.rename_failed"] = "名前変更に失敗しました:\n{0}",
+        ["msg.delete_confirm_title"] = "FTPDX - 削除確認",
+        ["msg.delete_confirm_dir"] = "サーバー上のフォルダ（中身を含む）を削除しますか？\n\n{0}\n\n※この操作は取り消せません。",
+        ["msg.delete_confirm_file"] = "サーバー上のファイルを削除しますか？\n\n{0}\n\n※この操作は取り消せません。",
+        ["msg.delete_failed"] = "削除に失敗しました:\n{0}",
+        ["bm.save_err_title"] = "FTPDX - 保存エラー",
+        ["bm.save_failed"] = "ブックマークの保存に失敗しました:\n{0}",
+        ["bm.del_confirm_title"] = "FTPDX - 削除確認",
+        ["bm.del_confirm"] = "ブックマーク「{0}」を削除しますか？",
+        ["bm.del_err_title"] = "FTPDX - 削除エラー",
+        ["bm.del_failed"] = "ブックマークの削除保存に失敗しました:\n{0}",
+        ["ini.busy"] = "転送中は設定インポートを実行できません。完了または中断後に実行してください。",
+        ["ini.open_title"] = "インポートする FFFTP / FTPDX 設定ファイル (INI) を選択",
+        ["ini.file_filter"] = "INI 設定ファイル (*.ini)|*.ini|すべてのファイル (*.*)|*.*",
+        ["ini.err_title"] = "FTPDX - インポートエラー",
+        ["ini.parse_failed"] = "INI ファイルの解析に失敗しました:\n{0}",
+        ["ini.no_hosts_title"] = "FTPDX - インポート",
+        ["ini.no_hosts"] = "インポート可能なホスト設定が見つかりませんでした。\nFFFTP の「接続 → 設定 → 設定をファイルに保存」で作成した INI ファイルを選択してください。",
+        ["ini.master_title"] = "FFFTP マスターパスワードの入力",
+        ["ini.master_prompt_first"] = "{0} 件のパスワードが標準鍵で復号できませんでした。\nFFFTP でカスタムのマスターパスワードを設定している場合は入力してください（スキップでパスワード未設定のまま続行）。",
+        ["ini.master_prompt_retry"] = "入力されたマスターパスワードでは {0} 件のパスワードを復号できませんでした。\n正しいマスターパスワードを再入力してください（スキップで続行）。",
+        ["ini.import_done_title"] = "FTPDX - INI インポート完了",
+        ["ini.import_done_header"] = "INI ファイルからの設定移行が完了しました（パスワードは Windows DPAPI で再暗号化保存済み）。",
+        ["ini.import_done_enc"] = "・文字コード: {0}",
+        ["ini.import_done_replace"] = "・取り込み件数 (全置換): {0:N0} 件",
+        ["ini.import_done_merge"] = "・新規追加: {0:N0} 件 / 同名上書き: {1:N0} 件",
+        ["ini.import_done_groups"] = "・グループ見出し除外: {0:N0} 件",
+        ["ini.import_done_decrypted"] = "・暗号化パスワード復号成功: {0:N0} 件",
+        ["ini.import_done_undecrypted"] = "[注意] {0:N0} 件はパスワードを復号できませんでした（接続前に再入力してください）:",
+        ["ini.import_done_more"] = "  ...ほか {0:N0} 件",
+        ["ini.import_failed"] = "インポート中にエラーが発生しました:\n{0}",
+        ["ini.export_empty_title"] = "FTPDX - INI エクスポート",
+        ["ini.export_empty"] = "エクスポートするブックマークが登録されていません。\n先に接続設定を「保存」してから実行してください。",
+        ["ini.save_title"] = "FFFTP 互換 INI ファイルとして保存",
+        ["ini.export_done_title"] = "FTPDX - INI エクスポート完了",
+        ["ini.export_done_body"] = "ブックマーク {0:N0} 件を FFFTP 互換 INI ファイルへ保存しました。\n\n保存先:\n{1}\n\n{2}",
+        ["ini.export_note_enc"] = "※パスワードは AES-256-CBC (0C形式) で暗号化して出力しています。",
+        ["ini.export_note_no_pass"] = "※パスワードは除外して出力しました。",
+        ["ini.export_err_title"] = "FTPDX - エクスポートエラー",
+        ["ini.export_failed"] = "エクスポート中にエラーが発生しました:\n{0}",
+        ["ini.dlg_import_title"] = "INI ファイルからインポート (FFFTP / FTPDX)",
+        ["ini.dlg_import_summary"] = "ファイル: {0}\n検出ホスト: {1:N0} 件 / グループ見出し: {2:N0} 件 / 暗号化PW: {3:N0} 件\n文字コード: {4}",
+        ["ini.dlg_import_merge"] = "既存ブックマークへ追加・同名上書き（推奨）",
+        ["ini.dlg_import_replace"] = "既存ブックマークをすべて置き換える",
+        ["ini.dlg_import_group"] = "FFFTP のグループ名をブックマーク名に含める（例: グループ / ホスト名）",
+        ["ini.dlg_import_master"] = "マスターパスワード（未設定・標準のままの場合は空欄でOK）:",
+        ["ini.dlg_import_ok"] = "インポート実行",
+        ["ini.dlg_export_title"] = "INI ファイルへエクスポート (FFFTP 互換)",
+        ["ini.dlg_export_info"] = "現在のブックマーク {0:N0} 件を FFFTP 互換 INI 形式で保存します。\nFTPDX の抽出フォルダ設定や並列数も拡張キーとして併記されます。",
+        ["ini.dlg_export_pass"] = "パスワードを暗号化 (AES-256-CBC / 0C形式) して含める",
+        ["ini.dlg_export_master"] = "暗号化用マスターパスワード（空欄時は標準鍵 DefaultPassword を使用）:",
+        ["ini.dlg_export_ok"] = "保存先を選択...",
+        ["lang.add_title"] = "追加する言語ファイル (JSON) を選択",
+        ["lang.file_filter"] = "言語ファイル (*.json)|*.json|すべてのファイル (*.*)|*.*",
+        ["lang.added_title"] = "FTPDX - 言語追加完了",
+        ["lang.added_body"] = "言語ファイルを追加し、表示言語を切り替えました。\n\n・言語名: {0} ({1})\n・翻訳キー数: {2:N0} / {3:N0}\n・保存先: {4}",
+        ["lang.add_failed_title"] = "FTPDX - 言語追加エラー",
+        ["lang.add_failed"] = "言語ファイルの読み込みに失敗しました:\n{0}",
+        ["lang.export_title"] = "言語テンプレート (JSON) の保存先を選択",
+        ["lang.exported_title"] = "FTPDX - テンプレート出力完了",
+        ["lang.exported_body"] = "言語テンプレートを出力しました。\n\n保存先:\n{0}\n\n\"code\" と \"name\" および \"strings\" 内の値を翻訳し、上部メニューの「言語ファイルを追加 (JSON)...」から取り込むだけで新しい言語を追加できます。",
+        ["lang.export_failed"] = "言語テンプレートの出力に失敗しました:\n{0}",
+        ["lang.reloaded_log"] = "言語リストを再読込しました（利用可能: {0} 言語）",
+        ["help.title"] = "FTPDX 操作ガイド",
+        ["help.body"] = "【基本操作（FFFTPライク）】\n・左ペインが「ローカル(PC)」、右ペインが「ホスト(リモート)」です。\n・フォルダのダブルクリックで中へ移動、一番上の「..」ダブルクリックで親フォルダへ戻ります。\n・項目にチェック（または行選択）をして「アップロード(左→右)」「ダウンロード(右→左)」を押します。\n・エクスプローラーから左ペインへフォルダをドラッグ＆ドロップすると、そのフォルダがダウンロード先／アップロード元になります。\n・エクスプローラーから右ペインへのドラッグ＆ドロップで、即座に並列アップロードできます。\n\n【特定フォルダ一括抽出（FTPDXの強み）】\n・「特定フォルダのみ抽出」をONにしてフォルダ名（例: data / カンマ区切り複数可）を指定すると、\n  複数選択したリモートフォルダ配下から該当フォルダだけを一括ダウンロードします。\n・通常の全件ダウンロードをしたい場合はチェックをOFFにしてください。\n\n【テーマ・多言語切替】\n・上部メニュー右側の 太陽／月 アイコンでライトモード・ダークモードをワンクリック切替できます。\n・地球アイコンの言語メニューから日本語・英語の切替や、新しい言語ファイル(JSON)の追加が可能です。\n\n【FFFTP からの設定移行 (INI インポート / エクスポート)】\n・FFFTP の「接続 → 設定 → 設定をファイルに保存(INI)」で出力したファイルを「INI読込」で取り込めます。\n・「INI出力」で現在のブックマークを FFFTP 互換の INI ファイルとして別PCへ移行できます。\n\n【ブックマーク前方一致検索】\n・ブックマーク左の検索欄に先頭文字を入力するとプルダウン候補を前方一致で即座に絞り込めます。\n・Enter で先頭候補を即適用、↓ キーで絞り込み済みプルダウンを展開、Esc で検索解除できます。\n\n【ショートカット】\n・Ctrl+B : ブックマーク検索 / F5 : 一覧更新 / BackSpace : 親フォルダ / Delete : リモート削除 / Esc : 絞り込みクリア",
+    };
+
+    private static readonly Dictionary<string, string> BuiltInEn = new(StringComparer.Ordinal)
+    {
+        ["app.title"] = "FTPDX {0} — Lightweight Resilient Parallel FTP/FTPS Client",
+        ["app.about_title"] = "About FTPDX",
+        ["app.about_body"] = "FTPDX {0}\nLightweight, high-speed, resilient parallel FTP/FTPS client for Windows\n\nAuthor: salessystem-inc\nRepository: https://github.com/salessystem-inc/ftpdx\nLicense: MIT License",
+        ["app.err_title"] = "FTPDX - Error",
+        ["app.err_unhandled"] = "An unexpected error was caught (the application will continue):\n{0}",
+        ["app.err_fatal"] = "A fatal error occurred:\n{0}",
+        ["menu.conn"] = "&Connection",
+        ["menu.conn.connect"] = "Connect to Server",
+        ["menu.conn.disconnect"] = "Disconnect",
+        ["menu.conn.search_bm"] = "Prefix-Search Bookmarks (Ctrl+B)",
+        ["menu.conn.save_bm"] = "Save Current Settings as Bookmark",
+        ["menu.conn.del_bm"] = "Delete Selected Bookmark",
+        ["menu.conn.migrate"] = "Migrate Settings (FFFTP INI)",
+        ["menu.conn.import_ini"] = "Import from INI File (FFFTP / FTPDX)...",
+        ["menu.conn.export_ini"] = "Export to INI File (FFFTP Compatible)...",
+        ["menu.conn.exit"] = "E&xit",
+        ["menu.cmd"] = "&Commands",
+        ["menu.cmd.upload"] = "Upload (Local -> Host)",
+        ["menu.cmd.download"] = "Download (Host -> Local)",
+        ["menu.cmd.cancel"] = "Cancel Transfer",
+        ["menu.cmd.retry"] = "Retry All Failed Files",
+        ["menu.cmd.mkdir"] = "Create New Remote Folder",
+        ["menu.view"] = "&View",
+        ["menu.view.refresh_all"] = "Refresh All (F5)",
+        ["menu.view.open_explorer"] = "Open Local Folder in Explorer",
+        ["menu.view.theme_light"] = "Light Mode",
+        ["menu.view.theme_dark"] = "Dark Mode",
+        ["menu.view.clear_log"] = "Clear Transfer Log",
+        ["menu.help"] = "&Help",
+        ["menu.help.guide"] = "Quick Guide & Shortcuts",
+        ["menu.help.about"] = "About FTPDX ({0})",
+        ["theme.light_tip"] = "Switch to Light Mode (Sun)",
+        ["theme.dark_tip"] = "Switch to Dark Mode (Moon)",
+        ["lang.menu_tip"] = "Switch display language or add a custom language JSON file",
+        ["lang.add_file"] = "Add Language File (JSON)...",
+        ["lang.export_template"] = "Export Language Template (JSON)...",
+        ["lang.open_folder"] = "Open Languages Folder",
+        ["lang.reload"] = "Reload Language List",
+        ["bar.bookmark"] = "Bookmark:",
+        ["bar.bookmark_search_ph"] = "Prefix search (Ctrl+B)",
+        ["bar.save"] = "Save",
+        ["bar.delete"] = "Delete",
+        ["bar.import_ini"] = "Import INI",
+        ["bar.export_ini"] = "Export INI",
+        ["bar.host"] = "Host:",
+        ["bar.host_ph"] = "ftp.example.com",
+        ["bar.port"] = "Port:",
+        ["bar.user"] = "User:",
+        ["bar.user_ph"] = "Username",
+        ["bar.pass"] = "Pass:",
+        ["bar.pass_ph"] = "Password",
+        ["bar.pass_show"] = "Show",
+        ["bar.pass_hide"] = "Hide",
+        ["bar.encryption"] = "Encryption:",
+        ["bar.enc_auto"] = "Auto (Recommended)",
+        ["bar.enc_plain"] = "FTP (Plain)",
+        ["bar.enc_ftpes"] = "FTPS (Explicit)",
+        ["bar.enc_ftpis"] = "FTPS (Implicit)",
+        ["bar.allow_cert"] = "Allow Self-Signed Cert",
+        ["bar.connect"] = "Connect",
+        ["bar.disconnect"] = "Disconnect",
+        ["conn.disconnected"] = "● Disconnected",
+        ["conn.connecting"] = "● Connecting / Reconnecting...",
+        ["conn.connected"] = "● Connected (Keep-Alive)",
+        ["conn.ssl_disconnected"] = "Disconnected",
+        ["conn.ssl_connecting"] = "Connecting / Reconnecting...",
+        ["conn.ssl_connected"] = "Connected (Keep-Alive)",
+        ["conn.ssl_host"] = "Host: {0}",
+        ["action.upload"] = "↑ Upload (Local→Host)",
+        ["action.download"] = "↓ Download (Host→Local)",
+        ["action.download_filtered"] = "↓ Extract DL [{0}] (Host→Local)",
+        ["action.cancel"] = "■ Cancel",
+        ["action.filter_check"] = "Extract folders only:",
+        ["action.filter_ph"] = "e.g. data, images",
+        ["action.workers"] = "Workers:",
+        ["action.skip_same_size"] = "Skip same-size files",
+        ["pane.local_title"] = "Local (PC)",
+        ["pane.local_sub"] = "— Source / Destination (Drop folder from Explorer)",
+        ["pane.remote_title"] = "Host (Remote)",
+        ["pane.remote_sub"] = "— Check or select to DL / Drop files here to UP",
+        ["pane.up"] = "↑ Up",
+        ["pane.browse"] = "Browse...",
+        ["pane.refresh"] = "↻ Refresh",
+        ["pane.select_all"] = "Select All",
+        ["pane.new_folder"] = "+ Folder",
+        ["pane.remote_search_ph"] = "Filter list...",
+        ["col.name"] = "Name",
+        ["col.size"] = "Size",
+        ["col.modified"] = "Modified",
+        ["col.type"] = "Type",
+        ["type.parent"] = "Parent",
+        ["type.folder"] = "Folder",
+        ["type.file"] = "File",
+        ["summary.count"] = "Folders: {0:N0} / Files: {1:N0}",
+        ["summary.count_checked"] = "Folders: {0:N0} / Files: {1:N0}  (Checked: {2:N0})",
+        ["summary.not_connected"] = "Disconnected",
+        ["bm.count"] = "({0:N0})",
+        ["bm.count_filtered"] = "({0:N0}/{1:N0})",
+        ["status.ready"] = "Ready — Connect to a server (Left: Local / Right: Host)",
+        ["status.canceling"] = "Canceling... Safely stopping active transfers",
+        ["status.scanning"] = "Scanning remote folders... Found: {0:N0} files | Path: {1}",
+        ["status.progress"] = "Progress: {0:N0} / {1:N0}  (Done: {2:N0}, Skipped: {3:N0}, Failed: {4:N0}) | Transferred: {5}{6}",
+        ["status.speed"] = " | Speed: {0}/s",
+        ["status.local_dnd"] = "Local folder set (DL target / UP source): {0}",
+        ["status.hint"] = "Ctrl+B: Search Bookmarks | F5: Refresh | BackSpace: Up | Delete: Delete | Left D&D: Set Folder | Right D&D: Upload",
+        ["tab.log"] = "Transfer Log",
+        ["tab.failed"] = "Failed ({0})",
+        ["btn.clear_log"] = "Clear Log",
+        ["btn.retry_failed"] = "Retry All Failed Files",
+        ["col.fail_dir"] = "Dir",
+        ["col.fail_path"] = "Remote Path",
+        ["col.fail_err"] = "Error",
+        ["col.fail_time"] = "Time",
+        ["ctx.local.upload"] = "Upload Selected / Checked Items (Local→Host)",
+        ["ctx.local.explorer"] = "Open in Explorer",
+        ["ctx.local.mkdir"] = "Create New Local Folder",
+        ["ctx.refresh"] = "Refresh (F5)",
+        ["ctx.remote.download"] = "Download Selected / Checked Items (Host→Local)",
+        ["ctx.remote.mkdir"] = "Create New Remote Folder",
+        ["ctx.remote.rename"] = "Rename",
+        ["ctx.remote.delete"] = "Delete... (Delete)",
+        ["ctx.remote.copy_path"] = "Copy Remote Path",
+        ["tip.filter_check"] = "ON: Recursively extract and download only files under matching folder names (e.g. data).\nOFF: Download all selected files and folders just like FFFTP.",
+        ["tip.filter_text"] = "Target folder names to extract (comma-separated, e.g. data, images).",
+        ["tip.workers"] = "Number of concurrent transfer workers (recommended: 4–6).",
+        ["tip.skip_same"] = "Skip downloading if a local file with the same name and size already exists (resume support).",
+        ["tip.toggle_pass"] = "Show or hide password",
+        ["tip.bm_search"] = "Filter bookmarks by prefix (name or host). Press Enter to apply top match, Down Arrow to open list, Esc to clear (Ctrl+B).",
+        ["tip.bm_combo"] = "Select a saved bookmark. Supports typing prefix suggestions directly.",
+        ["tip.bm_save"] = "Save current connection and filter settings as a bookmark (password encrypted via Windows DPAPI).",
+        ["tip.import_ini"] = "Import host settings from an FFFTP or FTPDX INI file.",
+        ["tip.export_ini"] = "Export current bookmarks to an FFFTP-compatible INI file for backup or migration.",
+        ["tip.encryption"] = "Auto is recommended. Selecting Implicit FTPS automatically suggests port 990.",
+        ["tip.local_path"] = "Current local folder path. You can also drag and drop a folder from Explorer.",
+        ["tip.local_list"] = "Local file list. Drag and drop any folder from Explorer to set it as your download destination / upload source.",
+        ["common.ok"] = "OK",
+        ["common.cancel"] = "Cancel",
+        ["common.skip"] = "Skip",
+        ["msg.close_confirm_title"] = "FTPDX - Confirm Exit",
+        ["msg.close_confirm"] = "A file transfer is currently in progress. Cancel transfer and exit?",
+        ["msg.host_required"] = "Please enter a hostname.",
+        ["msg.connect_err_title"] = "FTPDX - Connection Error",
+        ["msg.connect_err"] = "Could not connect to the server:\n{0}",
+        ["msg.transfer_busy"] = "Another transfer is currently running. Please wait until it finishes or cancel it.",
+        ["msg.connect_first"] = "Please connect to a server first.",
+        ["msg.dl_all_confirm_title"] = "FTPDX - Confirm Download",
+        ["msg.dl_all_confirm"] = "No items are selected.\nDownload everything under the current remote folder '{0}'?",
+        ["msg.upload_select_first"] = "Please select or check files/folders in the left (Local) pane to upload.",
+        ["msg.label_download"] = "Download",
+        ["msg.label_upload"] = "Upload",
+        ["msg.label_retry"] = "Retry",
+        ["msg.transfer_canceled"] = "{0} canceled (Done: {1:N0}, Skipped: {2:N0}, Failed: {3:N0} / Elapsed: {4})",
+        ["msg.transfer_auth_stopped"] = "{0} stopped: Authentication error (530) (Failed: {1:N0})",
+        ["msg.transfer_zero"] = "{0} finished: 0 matching files found (Elapsed: {1})",
+        ["msg.transfer_done"] = "{0} complete: Success {1:N0} / Skipped {2:N0} / Failed {3:N0} (Elapsed: {4})",
+        ["msg.transfer_err"] = "Transfer error: {0}",
+        ["msg.upload_err"] = "Upload error: {0}",
+        ["msg.retry_err"] = "Retry error: {0}",
+        ["msg.mkdir_local_title"] = "New Local Folder",
+        ["msg.mkdir_local_prompt"] = "Enter a name for the new folder:",
+        ["msg.mkdir_remote_title"] = "New Remote Folder",
+        ["msg.mkdir_remote_prompt"] = "Parent: {0}\nEnter a name for the new folder:",
+        ["msg.name_invalid_slash"] = "Folder or file names cannot contain '/' or '\\'.",
+        ["msg.mkdir_failed"] = "Failed to create folder:\n{0}",
+        ["msg.rename_title"] = "Rename",
+        ["msg.rename_prompt"] = "Enter the new name:",
+        ["msg.rename_failed"] = "Failed to rename item:\n{0}",
+        ["msg.delete_confirm_title"] = "FTPDX - Confirm Delete",
+        ["msg.delete_confirm_dir"] = "Delete this remote folder and ALL of its contents?\n\n{0}\n\n* This action cannot be undone.",
+        ["msg.delete_confirm_file"] = "Delete this remote file?\n\n{0}\n\n* This action cannot be undone.",
+        ["msg.delete_failed"] = "Failed to delete item:\n{0}",
+        ["bm.save_err_title"] = "FTPDX - Save Error",
+        ["bm.save_failed"] = "Failed to save bookmark:\n{0}",
+        ["bm.del_confirm_title"] = "FTPDX - Confirm Delete",
+        ["bm.del_confirm"] = "Delete bookmark '{0}'?",
+        ["bm.del_err_title"] = "FTPDX - Delete Error",
+        ["bm.del_failed"] = "Failed to save bookmark deletion:\n{0}",
+        ["ini.busy"] = "Cannot import settings while a transfer is in progress.",
+        ["ini.open_title"] = "Select FFFTP / FTPDX Settings File (INI) to Import",
+        ["ini.file_filter"] = "INI Settings (*.ini)|*.ini|All Files (*.*)|*.*",
+        ["ini.err_title"] = "FTPDX - Import Error",
+        ["ini.parse_failed"] = "Failed to parse INI file:\n{0}",
+        ["ini.no_hosts_title"] = "FTPDX - Import",
+        ["ini.no_hosts"] = "No importable host entries were found.\nPlease select an INI file saved from FFFTP (Connection -> Settings -> Save settings to file).",
+        ["ini.master_title"] = "Enter FFFTP Master Password",
+        ["ini.master_prompt_first"] = "{0} password(s) could not be decrypted with the default key.\nIf FFFTP uses a custom master password, enter it below (or click Skip to continue without those passwords).",
+        ["ini.master_prompt_retry"] = "{0} password(s) still could not be decrypted with the entered master password.\nPlease re-enter the correct master password (or click Skip).",
+        ["ini.import_done_title"] = "FTPDX - INI Import Complete",
+        ["ini.import_done_header"] = "Settings imported successfully (passwords re-encrypted with Windows DPAPI).",
+        ["ini.import_done_enc"] = "• Encoding: {0}",
+        ["ini.import_done_replace"] = "• Imported (Replaced All): {0:N0}",
+        ["ini.import_done_merge"] = "• Added: {0:N0} / Updated: {1:N0}",
+        ["ini.import_done_groups"] = "• Group headers skipped: {0:N0}",
+        ["ini.import_done_decrypted"] = "• Encrypted passwords decrypted: {0:N0}",
+        ["ini.import_done_undecrypted"] = "[Note] {0:N0} password(s) could not be decrypted (please re-enter before connecting):",
+        ["ini.import_done_more"] = "  ...and {0:N0} more",
+        ["ini.import_failed"] = "An error occurred during import:\n{0}",
+        ["ini.export_empty_title"] = "FTPDX - INI Export",
+        ["ini.export_empty"] = "No bookmarks available to export.\nPlease save at least one bookmark first.",
+        ["ini.save_title"] = "Save as FFFTP-Compatible INI File",
+        ["ini.export_done_title"] = "FTPDX - INI Export Complete",
+        ["ini.export_done_body"] = "Exported {0:N0} bookmark(s) to an FFFTP-compatible INI file.\n\nSaved to:\n{1}\n\n{2}",
+        ["ini.export_note_enc"] = "* Passwords are encrypted using AES-256-CBC (0C format).",
+        ["ini.export_note_no_pass"] = "* Passwords were excluded from the exported file.",
+        ["ini.export_err_title"] = "FTPDX - Export Error",
+        ["ini.export_failed"] = "An error occurred during export:\n{0}",
+        ["ini.dlg_import_title"] = "Import from INI File (FFFTP / FTPDX)",
+        ["ini.dlg_import_summary"] = "File: {0}\nHosts found: {1:N0} / Groups: {2:N0} / Encrypted PWs: {3:N0}\nEncoding: {4}",
+        ["ini.dlg_import_merge"] = "Merge into existing bookmarks (overwrite same name) [Recommended]",
+        ["ini.dlg_import_replace"] = "Replace all existing bookmarks",
+        ["ini.dlg_import_group"] = "Include FFFTP group path in bookmark name (e.g. Group / Host)",
+        ["ini.dlg_import_master"] = "Master password (leave blank if default / not set):",
+        ["ini.dlg_import_ok"] = "Import",
+        ["ini.dlg_export_title"] = "Export to INI File (FFFTP Compatible)",
+        ["ini.dlg_export_info"] = "Export {0:N0} bookmark(s) in FFFTP-compatible INI format.\nFTPDX-specific options (folder filter, workers) are preserved as extension keys.",
+        ["ini.dlg_export_pass"] = "Include encrypted passwords (AES-256-CBC / 0C format)",
+        ["ini.dlg_export_master"] = "Master password for encryption (leave blank to use default key):",
+        ["ini.dlg_export_ok"] = "Choose Destination...",
+        ["lang.add_title"] = "Select Language File (JSON) to Add",
+        ["lang.file_filter"] = "Language Files (*.json)|*.json|All Files (*.*)|*.*",
+        ["lang.added_title"] = "FTPDX - Language Added",
+        ["lang.added_body"] = "Language file added and activated.\n\n• Language: {0} ({1})\n• Translated keys: {2:N0} / {3:N0}\n• Saved to: {4}",
+        ["lang.add_failed_title"] = "FTPDX - Language Import Error",
+        ["lang.add_failed"] = "Failed to load language file:\n{0}",
+        ["lang.export_title"] = "Save Language Template (JSON)",
+        ["lang.exported_title"] = "FTPDX - Template Exported",
+        ["lang.exported_body"] = "Language template exported.\n\nSaved to:\n{0}\n\nTranslate \"code\", \"name\", and the entries under \"strings\", then upload it via the top menu 'Add Language File (JSON)...' to add any new language instantly.",
+        ["lang.export_failed"] = "Failed to export language template:\n{0}",
+        ["lang.reloaded_log"] = "Reloaded language list ({0} language(s) available)",
+        ["help.title"] = "FTPDX Quick Guide",
+        ["help.body"] = "[Basic Usage (FFFTP-like)]\n• Left pane = Local (PC), Right pane = Host (Remote).\n• Double-click folders to navigate; double-click '..' at the top to go up.\n• Check or select items and click 'Upload (Local→Host)' or 'Download (Host→Local)'.\n• Drag & drop a folder from Explorer onto the left pane to set your local folder.\n• Drag & drop files/folders from Explorer onto the right pane to upload immediately.\n\n[Selective Folder Extraction]\n• Enable 'Extract folders only' and enter folder names (e.g. data, images) to bulk-download only matching subfolders across multiple selected remote directories.\n• Uncheck it for standard full downloads.\n\n[Theme & Multi-Language]\n• Click the Sun / Moon icons in the top-right menu bar to switch between Light and Dark modes.\n• Click the Globe language menu to switch between Japanese, English, or add custom JSON language files.\n\n[FFFTP INI Migration]\n• Use 'Import INI' to migrate hosts from FFFTP (ffftp.ini), or 'Export INI' to move settings to another PC.\n\n[Shortcuts]\n• Ctrl+B: Search Bookmarks | F5: Refresh | BackSpace: Parent Folder | Delete: Delete Remote | Esc: Clear Filter",
+    };
+
+    private static readonly object SyncLock = new();
+    private static volatile Dictionary<string, LanguagePackEntry> _packs = new(StringComparer.OrdinalIgnoreCase);
+    private static volatile string _currentCode = "ja";
+
+    public static string CurrentCode => _currentCode;
+
+    public static string CurrentDisplayName
+    {
+        get
+        {
+            var snapshot = _packs;
+            var code = _currentCode;
+            return snapshot.TryGetValue(code, out var p) ? p.Info.DisplayName : code;
+        }
+    }
+
+    public static int TotalKeyCount => BuiltInJa.Count;
+
+    static LocalizationManager()
+    {
+        ReloadLanguages();
+    }
+
+    public static IReadOnlyList<LanguagePackInfo> GetAvailableLanguages()
+    {
+        var snapshot = _packs;
+        return snapshot.Values
+            .Select(v => v.Info)
+            .OrderBy(p => p.Code.Equals("ja", StringComparison.OrdinalIgnoreCase) ? 0 :
+                          p.Code.Equals("en", StringComparison.OrdinalIgnoreCase) ? 1 : 2)
+            .ThenBy(p => p.DisplayName, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+    }
+
+    /// <summary>
+    /// 組込言語＋外部 lang フォルダ（アプリ直下 → ユーザーAppDataの順で上書き）をスレッドセーフに再読込する。
+    /// </summary>
+    public static void ReloadLanguages()
+    {
+        lock (SyncLock)
+        {
+            var nextPacks = new Dictionary<string, LanguagePackEntry>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["ja"] = new LanguagePackEntry(
+                    new LanguagePackInfo("ja", "日本語", "salessystem-inc", true, null, BuiltInJa.Count),
+                    new Dictionary<string, string>(BuiltInJa, StringComparer.Ordinal)),
+                ["en"] = new LanguagePackEntry(
+                    new LanguagePackInfo("en", "English", "salessystem-inc", true, null, BuiltInEn.Count),
+                    new Dictionary<string, string>(BuiltInEn, StringComparer.Ordinal))
+            };
+
+            LoadDirectoryInternal(nextPacks, AppLangDirectory);
+            LoadDirectoryInternal(nextPacks, UserLangDirectory);
+
+            _packs = nextPacks;
+            if (!nextPacks.ContainsKey(_currentCode))
+            {
+                _currentCode = "ja";
+            }
+        }
+    }
+
+    private static void LoadDirectoryInternal(Dictionary<string, LanguagePackEntry> targetPacks, string dirPath)
+    {
+        try
+        {
+            if (!Directory.Exists(dirPath)) return;
+            foreach (string file in Directory.EnumerateFiles(dirPath, "*.json", SearchOption.TopDirectoryOnly))
+            {
+                TryLoadLanguageFileInternal(targetPacks, file);
+            }
+        }
+        catch
+        {
+            // 外部フォルダ読込失敗時も組込言語で安全動作
+        }
+    }
+
+    private static void TryLoadLanguageFileInternal(Dictionary<string, LanguagePackEntry> targetPacks, string filePath)
+    {
+        try
+        {
+            var model = ParseLanguageFile(filePath);
+            if (model == null || model.Strings == null || model.Strings.Count == 0) return;
+
+            string code = NormalizeCode(model.Code, Path.GetFileNameWithoutExtension(filePath));
+            if (string.IsNullOrEmpty(code)) return;
+
+            string name = string.IsNullOrWhiteSpace(model.Name) ? code : model.Name.Trim();
+            string author = model.Author?.Trim() ?? "";
+
+            Dictionary<string, string> merged;
+            bool isBuiltIn = false;
+            if (targetPacks.TryGetValue(code, out var existing))
+            {
+                merged = new Dictionary<string, string>(existing.Strings, StringComparer.Ordinal);
+                isBuiltIn = existing.Info.IsBuiltIn;
+            }
+            else
+            {
+                merged = new Dictionary<string, string>(StringComparer.Ordinal);
+            }
+
+            int validEntries = 0;
+            foreach (var kv in model.Strings)
+            {
+                if (!string.IsNullOrWhiteSpace(kv.Key) && kv.Value != null)
+                {
+                    merged[kv.Key.Trim()] = kv.Value;
+                    validEntries++;
+                }
+            }
+            if (validEntries == 0) return;
+
+            int matchedKnownKeys = merged.Keys.Count(k => BuiltInJa.ContainsKey(k));
+            targetPacks[code] = new LanguagePackEntry(
+                new LanguagePackInfo(code, name, author, isBuiltIn, filePath, matchedKnownKeys),
+                merged);
+        }
+        catch
+        {
+            // 個別の壊れたJSONファイルでアプリ起動を妨げない
+        }
+    }
+
+    private static LanguageFileModel? ParseLanguageFile(string filePath)
+    {
+        using var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+        using var sr = new StreamReader(fs, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
+        string json = sr.ReadToEnd();
+        if (string.IsNullOrWhiteSpace(json)) return null;
+        return JsonSerializer.Deserialize<LanguageFileModel>(json, JsonOptions);
+    }
+
+    public static bool SetLanguage(string? code)
+    {
+        if (string.IsNullOrWhiteSpace(code)) return false;
+        string trimmed = code.Trim();
+        var snapshot = _packs;
+        if (snapshot.TryGetValue(trimmed, out var pack))
+        {
+            _currentCode = pack.Info.Code;
+            return true;
+        }
+        return false;
+    }
+
+    public static string T(string key)
+    {
+        var snapshot = _packs;
+        var code = _currentCode;
+        if (snapshot.TryGetValue(code, out var cur) && cur.Strings.TryGetValue(key, out var val))
+            return val;
+        if (BuiltInEn.TryGetValue(key, out var enVal))
+            return enVal;
+        if (BuiltInJa.TryGetValue(key, out var jaVal))
+            return jaVal;
+        return key;
+    }
+
+    public static string T(string key, params object[] args)
+    {
+        string fmt = T(key);
+        if (args == null || args.Length == 0) return fmt;
+        try
+        {
+            return string.Format(fmt, args);
+        }
+        catch
+        {
+            return fmt;
+        }
+    }
+
+    /// <summary>
+    /// 外部の JSON 言語ファイルを検証して %AppData%\FTPDX\lang\ へ取り込み、即時利用可能にする。
+    /// </summary>
+    public static LanguageImportResult ImportLanguageFile(string sourcePath)
+    {
+        var model = ParseLanguageFile(sourcePath)
+            ?? throw new InvalidDataException("Invalid JSON language file.");
+
+        if (model.Strings == null || model.Strings.Count == 0)
+        {
+            throw new InvalidDataException("The \"strings\" object must contain at least one key.");
+        }
+
+        string code = NormalizeCode(model.Code, Path.GetFileNameWithoutExtension(sourcePath));
+        if (string.IsNullOrEmpty(code))
+        {
+            throw new InvalidDataException("Invalid language \"code\". Use letters, numbers, '-' or '_' (e.g. ko, zh-CN, fr).");
+        }
+
+        model.Code = code;
+        if (string.IsNullOrWhiteSpace(model.Name))
+        {
+            model.Name = code;
+        }
+
+        Directory.CreateDirectory(UserLangDirectory);
+        string destPath = Path.Combine(UserLangDirectory, $"{code}.json");
+        string tmpPath = $"{destPath}.{Guid.NewGuid():N}.ftpdxtmp";
+        try
+        {
+            string normalizedJson = JsonSerializer.Serialize(model, JsonOptions);
+            File.WriteAllText(tmpPath, normalizedJson, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+            File.Move(tmpPath, destPath, overwrite: true);
+        }
+        catch
+        {
+            try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
+            throw;
+        }
+
+        ReloadLanguages();
+        SetLanguage(code);
+        var snapshot = _packs;
+        var pack = snapshot[_currentCode].Info;
+        return new LanguageImportResult(pack, TotalKeyCount, destPath);
+    }
+
+    /// <summary>
+    /// 翻訳用のベース JSON テンプレートを出力する（既定は英語ベース）。
+    /// </summary>
+    public static void ExportTemplate(string destPath, string baseCode = "en")
+    {
+        var baseDict = baseCode.Equals("ja", StringComparison.OrdinalIgnoreCase)
+            ? BuiltInJa
+            : BuiltInEn;
+
+        var template = new LanguageFileModel
+        {
+            Code = "xx-XX",
+            Name = "Your Language Name",
+            Author = "Your Name",
+            Version = "0.4.1",
+            Strings = new Dictionary<string, string>(baseDict, StringComparer.Ordinal)
+        };
+
+        string? dir = Path.GetDirectoryName(destPath);
+        if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+
+        string tmpPath = $"{destPath}.{Guid.NewGuid():N}.ftpdxtmp";
+        try
+        {
+            string json = JsonSerializer.Serialize(template, JsonOptions);
+            File.WriteAllText(tmpPath, json, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+            File.Move(tmpPath, destPath, overwrite: true);
+        }
+        catch
+        {
+            try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
+            throw;
+        }
+    }
+
+    private static string NormalizeCode(string? rawCode, string fallbackFileName)
+    {
+        string candidate = string.IsNullOrWhiteSpace(rawCode) ? fallbackFileName : rawCode.Trim();
+        if (!ValidCodeRegex.IsMatch(candidate)) return "";
+        if (ReservedDeviceNames.Contains(candidate)) return "";
+        return candidate;
+    }
+
+    private sealed record LanguagePackEntry(LanguagePackInfo Info, Dictionary<string, string> Strings);
+}

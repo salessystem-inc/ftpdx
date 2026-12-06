@@ -1,0 +1,147 @@
+<p align="right">
+  <a href="../01_SYSTEM_SPECIFICATION.md">日本語</a> | <b>English</b> | <a href="./README.md">Index</a>
+</p>
+
+# FTPDX System Specification
+
+- **Product**: FTPDX
+- **Version**: v0.4.1
+- **Author**: salessystem-inc
+- **Repository**: https://github.com/salessystem-inc/ftpdx
+- **Target OS**: Windows 10 / Windows 11 (x64 / ARM64 / x86)
+- **License**: MIT License
+
+---
+
+## 1. Background & Objectives
+
+Traditional Windows FTP clients (such as FFFTP) frequently encounter operational bottlenecks when transferring tens of thousands of files or maintaining long-running sessions:
+
+1. Severe UI slowdown or freezing caused by per-file synchronous operations and unthrottled UI repaints.
+2. Frequent idle disconnects from FTP servers requiring manual reconnection or application restart.
+3. Lack of built-in selective bulk extraction (e.g., downloading only `data` subfolders across many remote project directories).
+
+**FTPDX** solves these challenges from first principles as a lightweight, crash-proof, always-connected, multi-language open-source Windows application.
+
+---
+
+## 2. System Requirements & Tech Stack
+
+| Category | Specification |
+|---|---|
+| Language | C# 12 (.NET 8) |
+| UI Framework | .NET 8 Windows Desktop (`net8.0-windows`, WinForms) |
+| FTP/FTPS Engine | FluentFTP 52.0.0 |
+| Credential Encryption | `System.Security.Cryptography.ProtectedData` 8.0.0 (Windows DPAPI) / FFFTP-compatible AES-256-CBC (0C) |
+| Character Encodings | UTF-8 + `System.Text.Encoding.CodePages` 8.0.0 (Shift_JIS / CP932 support) |
+| Localization | Built-in `ja` / `en` + external JSON language packs (`lang\*.json`, `%AppData%\FTPDX\lang\*.json`) |
+| Build Pipeline | Single-click `.bat` with auto OS arch detection, auto `.NET 8 SDK` installation, and single-file `.exe` publish |
+| CI/CD | GitHub Actions (`windows-latest`) automated build & tagged release packaging |
+| Distribution | Framework-dependent single EXE (`dist\FTPDX.exe`) / Self-contained EXE (`dist-standalone\FTPDX.exe`) |
+
+---
+
+## 3. Repository & Directory Structure
+
+```text
+ftpdx/
+├── .github/
+│   ├── ISSUE_TEMPLATE/
+│   │   ├── bug_report.md                 # Bug report template
+│   │   └── feature_request.md            # Feature request template
+│   └── workflows/
+│       └── build-and-release.yml         # GitHub Actions CI/CD workflow
+├── docs/
+│   ├── README.md                         # Documentation Index (Japanese)
+│   ├── 01_SYSTEM_SPECIFICATION.md        # System Specification (Japanese)
+│   ├── 02_FUNCTIONAL_SPECIFICATION.md    # Functional Specification (Japanese)
+│   ├── 03_DESIGN_AND_ARCHITECTURE.md     # Architecture & Design (Japanese)
+│   ├── 04_BUILD_AND_RELEASE_GUIDE.md     # Build & Release Guide (Japanese)
+│   └── en/
+│       ├── README.md                     # Documentation Index (English)
+│       ├── 01_SYSTEM_SPECIFICATION.md    # This document
+│       ├── 02_FUNCTIONAL_SPECIFICATION.md# Functional Specification (English)
+│       ├── 03_DESIGN_AND_ARCHITECTURE.md # Architecture & Design (English)
+│       └── 04_BUILD_AND_RELEASE_GUIDE.md # Build & Release Guide (English)
+├── lang/
+│   ├── ja.json                           # Japanese language pack
+│   ├── en.json                           # English language pack
+│   └── README.txt                        # Language pack creation guide
+├── FTPDX.csproj                          # Project file, NuGet references, lang bundling
+├── build.bat                             # Standard build script (auto arch + auto .NET 8 SDK)
+├── build_standalone.bat                  # Standalone build script (self-contained .NET 8 EXE)
+├── Program.cs                            # Entry point, global exception hooks, codepages init
+├── AppSettings.cs                        # Atomic persistence for theme, language, and UI prefs
+├── BookmarkManager.cs                    # DPAPI-encrypted bookmarks + prefix search
+├── FfftpIniMigrator.cs                   # FFFTP-compatible INI import/export migrator
+├── LocalizationManager.cs                # Built-in & external JSON localization engine
+├── ThemeManager.cs                       # Light/Dark themes, Sun/Moon/Globe icons, sorter
+├── FtpTransferEngine.cs                  # Keep-Alive, recursive scan, parallel transfer, retry
+├── MainForm.cs                           # FFFTP-like 2-pane UI and event orchestration
+├── README.md / README.en.md              # GitHub homepages (JA / EN)
+├── README.txt / README.en.txt            # End-user manuals (JA / EN)
+├── CHANGELOG.md / CHANGELOG.en.md        # Changelogs (JA / EN)
+├── CONTRIBUTING.md / CONTRIBUTING.en.md  # Contributing guides (JA / EN)
+├── LICENSE                               # MIT License
+├── .gitignore / .gitattributes           # Git exclusions & line-ending rules
+```
+
+---
+
+## 4. Configuration & Data Schemas
+
+All user settings, encrypted bookmarks, and imported language packs are stored atomically under `%AppData%\FTPDX\` to prevent accidental repository commits and avoid UAC permission issues.
+
+### 4.1 Bookmarks (`%AppData%\FTPDX\bookmarks.json`)
+
+| Field | Type | Description |
+|---|---|---|
+| `Name` | string | Bookmark display name (case-insensitive unique key) |
+| `Host` | string | FTP server hostname or IP address |
+| `Port` | int | Port number (1–65535, default: 21) |
+| `User` | string | Username |
+| `EncryptedPassword` | string | Base64-encoded Windows DPAPI ciphertext |
+| `Encryption` | int | `0`: Auto, `1`: PlainFtp, `2`: ExplicitFtps, `3`: ImplicitFtps |
+| `AllowInvalidCert` | bool | Allow self-signed or unverified TLS certificates (default: `true`) |
+| `EnableFolderFilter` | bool | Toggle selective folder extraction (default: `true`) |
+| `FilterFolder` | string | Comma-separated folder names to extract (default: `"data"`) |
+| `Workers` | int | Concurrent transfer workers (1–16, default: 5) |
+| `LocalDir` | string | Initial local directory |
+| `InitialRemoteDir` | string | Initial remote directory (default: `"/"`) |
+
+### 4.2 Application Settings (`%AppData%\FTPDX\settings.json`)
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `SettingsVersion` | int | `2` | Internal schema migration version |
+| `ThemeName` | string | `"Light"` | `"Light"` (default) or `"Dark"` |
+| `LanguageCode` | string | `"ja"` | Active language code (`"ja"`, `"en"`, or custom JSON `code`) |
+| `WindowWidth` / `WindowHeight` | int | `1280` / `800` | Last saved normal window dimensions |
+| `LastLocalDir` | string | `""` | Last visited local path |
+| `EnableFolderFilter` | bool | `true` | Selective folder extraction enabled flag |
+| `LastFilterFolders` | string | `"data"` | Last folder filter string |
+| `DefaultWorkers` | int | `5` | Default parallel worker count |
+| `SkipSameSize` | bool | `true` | Skip same-size files on download |
+
+### 4.3 Custom Language Packs (`lang\*.json` / `%AppData%\FTPDX\lang\*.json`)
+```json
+{
+  "code": "fr",
+  "name": "Français",
+  "author": "Contributor Name",
+  "version": "0.4.1",
+  "strings": {
+    "menu.conn": "&Connexion"
+  }
+}
+```
+
+---
+
+## 5. Security Model
+
+1. **DPAPI Credential Protection**: Passwords are encrypted with `ProtectedData.Protect(..., DataProtectionScope.CurrentUser)` and never persisted in plaintext.
+2. **Backward-Compatible Entropy**: Application-specific entropy (`FTPDX.Bookmark.v0.1.0`) is preserved across releases so existing bookmarks remain decryptable after upgrades.
+3. **Cross-Machine Isolation**: Copying `bookmarks.json` to another machine or Windows user fails decryption safely and returns an empty string without crashing.
+4. **Path Traversal & Reserved Device Defense**: Downloaded paths strip `.`/`..` segments, sanitize invalid Windows characters to `_`, strip trailing dots/spaces, and prefix Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1..9`, `LPT1..9`).
+5. **TLS/FTPS Support**: Supports Auto negotiation, Explicit FTPS, Implicit FTPS, and Plain FTP.

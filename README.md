@@ -1,3 +1,7 @@
+<p align="right">
+  <b>日本語</b> | <a href="./README.en.md">English</a>
+</p>
+
 # FTPDX
 
 [![Build and Release](https://github.com/salessystem-inc/ftpdx/actions/workflows/build-and-release.yml/badge.svg)](https://github.com/salessystem-inc/ftpdx/actions/workflows/build-and-release.yml)
@@ -6,17 +10,16 @@
 [![.NET 8](https://img.shields.io/badge/.NET-8.0-512BD4)](https://dotnet.microsoft.com/download/dotnet/8.0)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20x64-0078D6)]()
 
-**軽量・落ちない・切れない** を追求した Windows 向け並列 FTP / FTPS クライアント（C# / .NET 8 WinForms）。  
-A lightweight, resilient, multi-connection parallel FTP/FTPS client for Windows built with C# (.NET 8 WinForms).
+**軽量・落ちない・切れない** を追求した Windows 向け並列 FTP / FTPS クライアント（C# / .NET 8 WinForms）。
 
-- **Version**: `v0.3.1`
+- **Version**: `v0.4.1`
 - **Author**: [`salessystem-inc`](https://github.com/salessystem-inc)
 - **Repository**: https://github.com/salessystem-inc/ftpdx
 - **License**: MIT License
 
 ---
 
-## 主な機能 / Key Features
+## 主な機能
 
 | 機能 | 概要 |
 |---|---|
@@ -24,14 +27,15 @@ A lightweight, resilient, multi-connection parallel FTP/FTPS client for Windows 
 | **切れない接続 (Keep-Alive)** | 30秒ごとの `NOOP` 送信に加え、TCPハーフオープン切断検知時の自動強制再接続を搭載。 |
 | **特定フォルダ一括抽出DL** | 複数選択したリモートフォルダ配下から指定名（例: `data`、カンマ区切りで複数可）だけを構造維持のまま一括取得。探索リトライ＆循環保護付き。 |
 | **高耐久リトライ＆安全保存** | 指数バックオフ＋ジッター、`421` 動的スロットリング、専用 `.ftpdxtmp` アトミック保存、同サイズ差分スキップ、失敗ファイル一括再試行。 |
-| **モダン2ペインUI** | ライトモード既定（ダーク切替可）、FFFTPライクなメニュー＋2ペインUI、高DPI文字切れ防止設計、O(N log N) 一括描画、列ソート、リアルタイム絞り込み、左ペインへのフォルダD&D指定、右ペインへのD&D即アップロード、キーボード操作（F5/BackSpace/Delete）。 |
-| **暗号化ブックマーク** | Windows DPAPI (`ProtectedData`) でパスワードを暗号化し `%AppData%\FTPDX\bookmarks.json` にアトミック保存。 |
+| **FFFTPライクな2ペインUI** | 上部メニューの **太陽／月アイコン** でライト／ダークを直感切替。高DPI文字切れ防止、左ペインへのフォルダD&D指定、右ペインへのD&D即アップロード、キーボード操作（`Ctrl+B`/`F5`/`BackSpace`/`Delete`）。 |
+| **多言語対応＆外部JSON追加** | 上部メニューの **地球アイコン** から日本語／English を即時切替。JSON言語ファイルのアップロードまたは `lang/` 配置で他言語を簡単に追加可能。 |
+| **暗号化ブックマーク＆前方一致検索** | Windows DPAPI (`ProtectedData`) でパスワードを暗号化保存。大量のブックマークも前方一致検索（`Ctrl+B`）＆自動サジェストで即座に呼び出し可能。 |
 | **FFFTP互換 INI 移行** | FFFTP の INI 設定ファイル（`ffftp.ini`）からのインポートおよび FFFTP 互換 INI へのエクスポートに対応。 |
 | **FTPS 対応** | 自動判別 (`Auto`)・平文 FTP・Explicit FTPS・Implicit FTPS（ポート990補助付き）に対応。 |
 
 ---
 
-## クイックスタート / Quick Start
+## クイックスタート
 
 ### ソースからビルドする場合（.NET 8 SDK 自動導入対応）
 1. リポジトリを取得します:
@@ -44,18 +48,23 @@ A lightweight, resilient, multi-connection parallel FTP/FTPS client for Windows 
 3. `dist\FTPDX.exe` を起動します。
 
 ### GitHub Actions 自動リリース
-`v*` 形式のタグ（例: `v0.3.1`）をプッシュすると、`.github/workflows/build-and-release.yml` が自動実行され、Windows 64bit 用の軽量版・完全単体版 ZIP が [Releases](https://github.com/salessystem-inc/ftpdx/releases) ページに自動公開されます。
+`v*` 形式のタグ（例: `v0.4.1`）をプッシュすると、`.github/workflows/build-and-release.yml` が自動実行され、Windows 64bit 用の軽量版・完全単体版 ZIP（`README.txt` / `README.en.txt` / `lang/` 同梱）が [Releases](https://github.com/salessystem-inc/ftpdx/releases) ページに自動公開されます。
 
 ---
 
-## ドキュメント / Documentation
+## ドキュメント（日本語 / English 切替対応）
 
-- 使い方マニュアル: [`README.txt`](./README.txt)
-- 変更履歴: [`CHANGELOG.md`](./CHANGELOG.md)
-- システム全体仕様書: [`docs/01_SYSTEM_SPECIFICATION.md`](./docs/01_SYSTEM_SPECIFICATION.md)
-- 機能詳細仕様書: [`docs/02_FUNCTIONAL_SPECIFICATION.md`](./docs/02_FUNCTIONAL_SPECIFICATION.md)
-- 内部設計・アーキテクチャ仕様書: [`docs/03_DESIGN_AND_ARCHITECTURE.md`](./docs/03_DESIGN_AND_ARCHITECTURE.md)
-- ビルド・配布・運用ガイド: [`docs/04_BUILD_AND_RELEASE_GUIDE.md`](./docs/04_BUILD_AND_RELEASE_GUIDE.md)
+| ドキュメント | 日本語 | English |
+|---|---|---|
+| **ドキュメント目次** | [`docs/README.md`](./docs/README.md) | [`docs/en/README.md`](./docs/en/README.md) |
+| **使い方マニュアル (テキスト版)** | [`README.txt`](./README.txt) | [`README.en.txt`](./README.en.txt) |
+| **変更履歴 (Changelog)** | [`CHANGELOG.md`](./CHANGELOG.md) | [`CHANGELOG.en.md`](./CHANGELOG.en.md) |
+| **コントリビューションガイド** | [`CONTRIBUTING.md`](./CONTRIBUTING.md) | [`CONTRIBUTING.en.md`](./CONTRIBUTING.en.md) |
+| **システム全体仕様書** | [`docs/01_SYSTEM_SPECIFICATION.md`](./docs/01_SYSTEM_SPECIFICATION.md) | [`docs/en/01_SYSTEM_SPECIFICATION.md`](./docs/en/01_SYSTEM_SPECIFICATION.md) |
+| **機能詳細仕様書** | [`docs/02_FUNCTIONAL_SPECIFICATION.md`](./docs/02_FUNCTIONAL_SPECIFICATION.md) | [`docs/en/02_FUNCTIONAL_SPECIFICATION.md`](./docs/en/02_FUNCTIONAL_SPECIFICATION.md) |
+| **内部設計・アーキテクチャ仕様書** | [`docs/03_DESIGN_AND_ARCHITECTURE.md`](./docs/03_DESIGN_AND_ARCHITECTURE.md) | [`docs/en/03_DESIGN_AND_ARCHITECTURE.md`](./docs/en/03_DESIGN_AND_ARCHITECTURE.md) |
+| **ビルド・配布・運用ガイド** | [`docs/04_BUILD_AND_RELEASE_GUIDE.md`](./docs/04_BUILD_AND_RELEASE_GUIDE.md) | [`docs/en/04_BUILD_AND_RELEASE_GUIDE.md`](./docs/en/04_BUILD_AND_RELEASE_GUIDE.md) |
+| **言語ファイル追加ガイド** | [`lang/README.txt`](./lang/README.txt) | [`lang/README.txt`](./lang/README.txt) |
 
 ---
 

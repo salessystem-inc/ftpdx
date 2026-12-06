@@ -531,8 +531,15 @@ public class FtpTransferEngine : IAsyncDisposable
                 ct.ThrowIfCancellationRequested();
                 if (File.Exists(path))
                 {
-                    var fi = new FileInfo(path);
-                    jobs.Add(new TransferJob($"{cleanRemoteBase}/{fi.Name}", path, fi.Length, true));
+                    try
+                    {
+                        var fi = new FileInfo(path);
+                        jobs.Add(new TransferJob($"{cleanRemoteBase}/{fi.Name}", path, fi.Length, true));
+                    }
+                    catch (Exception ex) when (ex is UnauthorizedAccessException or IOException)
+                    {
+                        log($"[警告] 読み取り不可のためスキップ: {path} ({ex.Message})");
+                    }
                 }
                 else if (Directory.Exists(path))
                 {
@@ -542,12 +549,26 @@ public class FtpTransferEngine : IAsyncDisposable
                         ? cleanRemoteBase
                         : $"{cleanRemoteBase}/{dirName}";
 
-                    foreach (var file in Directory.EnumerateFiles(path, "*", enumOpts))
+                    try
                     {
-                        ct.ThrowIfCancellationRequested();
-                        var fi = new FileInfo(file);
-                        string rel = Path.GetRelativePath(path, file).Replace('\\', '/');
-                        jobs.Add(new TransferJob($"{remoteDirPrefix}/{rel}", file, fi.Length, true));
+                        foreach (var file in Directory.EnumerateFiles(path, "*", enumOpts))
+                        {
+                            ct.ThrowIfCancellationRequested();
+                            try
+                            {
+                                var fi = new FileInfo(file);
+                                string rel = Path.GetRelativePath(path, file).Replace('\\', '/');
+                                jobs.Add(new TransferJob($"{remoteDirPrefix}/{rel}", file, fi.Length, true));
+                            }
+                            catch (Exception ex) when (ex is UnauthorizedAccessException or IOException)
+                            {
+                                log($"[警告] 読み取り不可のためスキップ: {file} ({ex.Message})");
+                            }
+                        }
+                    }
+                    catch (Exception ex) when (ex is UnauthorizedAccessException or IOException)
+                    {
+                        log($"[警告] フォルダ走査スキップ: {path} ({ex.Message})");
                     }
                 }
             }
@@ -597,8 +618,13 @@ public class FtpTransferEngine : IAsyncDisposable
             return new TransferResult(0, 0, 0, WasCanceled: false, AuthFailed: false, new List<FailedTransferItem>());
         }
 
+        if (ct.IsCancellationRequested)
+        {
+            return new TransferResult(0, 0, 0, WasCanceled: true, AuthFailed: false, new List<FailedTransferItem>());
+        }
+
         var channel = Channel.CreateUnbounded<TransferJob>(new UnboundedChannelOptions { SingleWriter = true });
-        foreach (var job in jobs) await channel.Writer.WriteAsync(job, ct);
+        foreach (var job in jobs) channel.Writer.TryWrite(job);
         channel.Writer.Complete();
 
         int completed = 0;
@@ -634,6 +660,7 @@ public class FtpTransferEngine : IAsyncDisposable
                     await WaitIfGloballyThrottledAsync(authErrorCts.Token);
 
                     bool wasSkipped = false;
+                    long actualBytes = Math.Max(0, job.Size);
                     var (success, lastErr, isAuthFatal) = await ExecuteWithRetryAsync(
                         async token =>
                         {
@@ -698,6 +725,10 @@ public class FtpTransferEngine : IAsyncDisposable
                                     }
 
                                     File.Move(tmpPath, job.LocalPath, overwrite: true);
+                                    if (job.Size < 0)
+                                    {
+                                        try { actualBytes = new FileInfo(job.LocalPath).Length; } catch { }
+                                    }
                                 }
                                 catch
                                 {
@@ -725,7 +756,7 @@ public class FtpTransferEngine : IAsyncDisposable
                         else
                         {
                             Interlocked.Increment(ref completed);
-                            Interlocked.Add(ref totalBytes, Math.Max(0, job.Size));
+                            Interlocked.Add(ref totalBytes, actualBytes);
                         }
                     }
                     else
@@ -963,8 +994,9 @@ public class FtpTransferEngine : IAsyncDisposable
         string sanitized = new string(chars).TrimEnd(' ', '.');
         if (string.IsNullOrEmpty(sanitized)) sanitized = "_";
 
-        // Windows 予約デバイス名 (CON, PRN, AUX, NUL, COM1..9, LPT1..9) を安全化
-        string baseName = Path.GetFileNameWithoutExtension(sanitized);
+        // Windows 予約デバイス名 (CON, PRN, AUX, NUL, COM1..9, LPT1..9) を安全化（CON.tar.gz 等の複数ドットにも対応）
+        int firstDot = sanitized.IndexOf('.');
+        string baseName = firstDot >= 0 ? sanitized[..firstDot] : sanitized;
         if (WindowsReservedNames.Contains(baseName))
         {
             sanitized = "_" + sanitized;

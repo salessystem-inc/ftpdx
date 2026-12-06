@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -100,5 +101,62 @@ public static class BookmarkManager
             // 別PC・別Windowsユーザー環境へJSONが持ち出された場合は安全に空文字を返す
             return "";
         }
+    }
+
+    /// <summary>
+    /// ブックマーク一覧を前方一致で高速絞り込みする。
+    /// 優先度: (1) 表示名の前方一致 -> (2) FFFTPグループ配下ホスト名の前方一致 -> (3) ホストアドレスの前方一致
+    /// </summary>
+    public static List<FtpBookmark> FilterByPrefix(IEnumerable<FtpBookmark> bookmarks, string? prefix)
+    {
+        var all = bookmarks as IList<FtpBookmark> ?? bookmarks.ToList();
+        string q = (prefix ?? "").Trim();
+        if (q.Length == 0) return new List<FtpBookmark>(all);
+
+        var tier1 = new List<FtpBookmark>();
+        var tier2 = new List<FtpBookmark>();
+        var tier3 = new List<FtpBookmark>();
+
+        foreach (var b in all)
+        {
+            string display = b.ToString();
+            if (display.StartsWith(q, StringComparison.OrdinalIgnoreCase))
+            {
+                tier1.Add(b);
+                continue;
+            }
+
+            // FFFTPグループ付き名称（例: "顧客A / 本番サーバー"）の各セグメント先頭も前方一致対象
+            int sepIdx = display.IndexOf(" / ", StringComparison.Ordinal);
+            if (sepIdx >= 0)
+            {
+                bool segmentMatched = false;
+                var parts = display.Split(new[] { " / " }, StringSplitOptions.RemoveEmptyEntries);
+                for (int i = 1; i < parts.Length; i++)
+                {
+                    if (parts[i].TrimStart().StartsWith(q, StringComparison.OrdinalIgnoreCase))
+                    {
+                        segmentMatched = true;
+                        break;
+                    }
+                }
+                if (segmentMatched)
+                {
+                    tier2.Add(b);
+                    continue;
+                }
+            }
+
+            if (!string.IsNullOrEmpty(b.Host) && b.Host.StartsWith(q, StringComparison.OrdinalIgnoreCase))
+            {
+                tier3.Add(b);
+            }
+        }
+
+        var result = new List<FtpBookmark>(tier1.Count + tier2.Count + tier3.Count);
+        result.AddRange(tier1);
+        result.AddRange(tier2);
+        result.AddRange(tier3);
+        return result;
     }
 }
