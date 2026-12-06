@@ -42,7 +42,7 @@ FTPDX は UI 層、通信・転送エンジン層、永続化・ローカライ�
 |---|---|---|
 | `Program` | `Program.cs` | エンコーディング登録、グローバル未処理例外捕捉、アプリ起動 |
 | `MainForm` | `MainForm.cs` | 画面構築、ライブ言語・テーマ切替、ショートカット・再入制御、100msバッチUI更新 |
-| `FtpTransferEngine` | `FtpTransferEngine.cs` | FTP/FTPS接続・プロファイルキャッシュ、Keep-Alive、再帰抽出、並列DL/UP、リトライ |
+| `FtpTransferEngine` | `FtpTransferEngine.cs` | FTP/FTPS接続・プロファイルキャッシュ、Keep-Alive、再帰抽出（`/` 等複数区切り）、最上位階層ベース転送プレビュー、並列DL/UP、リトライ |
 | `BookmarkManager` / `FtpBookmark` | `BookmarkManager.cs` | ブックマークのJSONアトミック読み書き、DPAPI暗号化・復号、優先度付き前方一致検索 |
 | `FfftpIniMigrator` | `FfftpIniMigrator.cs` | FFFTP/FTPDX 互換 INI のパース・書出、文字コード自動判別、0C/0A パスワード復号・暗号化 |
 | `LocalizationManager` | `LocalizationManager.cs` | 多言語辞書管理（組込 `ja`/`en`＋外部 `lang/*.json`）、言語ファイル検証・インポート・テンプレート出力 |
@@ -63,6 +63,6 @@ FTPDX は UI 層、通信・転送エンジン層、永続化・ローカライ�
 
 ## 4. 今後の拡張余地 (Roadmap)
 
-- **SFTP (SSH File Transfer Protocol)**: v0.4.1 は FTP / FTPS 専用。将来的に `SSH.NET` を導入し共通インターフェースで統合可能。
+- **SFTP (SSH File Transfer Protocol)**: v0.5.2 は FTP / FTPS 専用。将来的に `SSH.NET` を導入し共通インターフェースで統合可能。
 - **転送キューの永続化**: 未完了キューの JSON 保存による電源断後レジューム。
 - **コミュニティ言語パック拡充**: `lang/` 配下への多言語 JSON 拡充。

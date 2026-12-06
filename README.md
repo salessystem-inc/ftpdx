@@ -12,7 +12,7 @@
 
 **軽量・落ちない・切れない** を追求した Windows 向け並列 FTP / FTPS クライアント（C# / .NET 8 WinForms）。
 
-- **Version**: `v0.4.1`
+- **Version**: `v0.5.2`
 - **Author**: [`salessystem-inc`](https://github.com/salessystem-inc)
 - **Repository**: https://github.com/salessystem-inc/ftpdx
 - **License**: MIT License
@@ -25,9 +25,9 @@
 |---|---|
 | **高速並列ワーカープール** | 1〜16並列で接続と認証プロファイルを使い回すチャネル型ワーカープール。大量ファイル転送時のオーバーヘッドを最小化。 |
 | **切れない接続 (Keep-Alive)** | 30秒ごとの `NOOP` 送信に加え、TCPハーフオープン切断検知時の自動強制再接続を搭載。 |
-| **特定フォルダ一括抽出DL** | 複数選択したリモートフォルダ配下から指定名（例: `data`、カンマ区切りで複数可）だけを構造維持のまま一括取得。探索リトライ＆循環保護付き。 |
+| **特定フォルダ一括抽出DL** | 既定は全件転送の汎用設計。抽出ON時は `/`（半角スラッシュ）などファイル名に使えない記号で複数フォルダを指定可能（例: `data/images`）。探索リトライ＆循環保護付き。 |
 | **高耐久リトライ＆安全保存** | 指数バックオフ＋ジッター、`421` 動的スロットリング、専用 `.ftpdxtmp` アトミック保存、同サイズ差分スキップ、失敗ファイル一括再試行。 |
-| **FFFTPライクな2ペインUI** | 上部メニューの **太陽／月アイコン** でライト／ダークを直感切替。高DPI文字切れ防止、左ペインへのフォルダD&D指定、右ペインへのD&D即アップロード、キーボード操作（`Ctrl+B`/`F5`/`BackSpace`/`Delete`）。 |
+| **誤操作防止＆FFFTPライクUI** | 左チェックでUPのみ有効・右チェックでDLのみ有効の排他制御、最上位階層ベースの **転送プレビュー**、FFFTP互換の **アップロード上書き確認（「今後確認なしで上書きする」対応）**、リモート改名上書き防止・DL衝突回避、太陽／月アイコンテーマ切替。 |
 | **多言語対応＆外部JSON追加** | 上部メニューの **地球アイコン** から日本語／English を即時切替。JSON言語ファイルのアップロードまたは `lang/` 配置で他言語を簡単に追加可能。 |
 | **暗号化ブックマーク＆前方一致検索** | Windows DPAPI (`ProtectedData`) でパスワードを暗号化保存。大量のブックマークも前方一致検索（`Ctrl+B`）＆自動サジェストで即座に呼び出し可能。 |
 | **FFFTP互換 INI 移行** | FFFTP の INI 設定ファイル（`ffftp.ini`）からのインポートおよび FFFTP 互換 INI へのエクスポートに対応。 |
@@ -48,7 +48,7 @@
 3. `dist\FTPDX.exe` を起動します。
 
 ### GitHub Actions 自動リリース
-`v*` 形式のタグ（例: `v0.4.1`）をプッシュすると、`.github/workflows/build-and-release.yml` が自動実行され、Windows 64bit 用の軽量版・完全単体版 ZIP（`README.txt` / `README.en.txt` / `lang/` 同梱）が [Releases](https://github.com/salessystem-inc/ftpdx/releases) ページに自動公開されます。
+`v*` 形式のタグ（例: `v0.5.2`）をプッシュすると、`.github/workflows/build-and-release.yml` が自動実行され、Windows 64bit 用の軽量版・完全単体版 ZIP（`README.txt` / `README.en.txt` / `lang/` 同梱）が [Releases](https://github.com/salessystem-inc/ftpdx/releases) ページに自動公開されます。
 
 ---
 

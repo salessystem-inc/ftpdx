@@ -7,7 +7,7 @@ namespace FTPDX;
 
 public class AppSettings
 {
-    public const int CurrentSettingsVersion = 2;
+    public const int CurrentSettingsVersion = 3;
 
     public int SettingsVersion { get; set; } = CurrentSettingsVersion;
     public string ThemeName { get; set; } = "Light";
@@ -15,10 +15,11 @@ public class AppSettings
     public int WindowWidth { get; set; } = 1280;
     public int WindowHeight { get; set; } = 800;
     public string LastLocalDir { get; set; } = "";
-    public bool EnableFolderFilter { get; set; } = true;
-    public string LastFilterFolders { get; set; } = "data";
+    public bool EnableFolderFilter { get; set; } = false;
+    public string LastFilterFolders { get; set; } = "";
     public int DefaultWorkers { get; set; } = 5;
     public bool SkipSameSize { get; set; } = true;
+    public bool AlwaysOverwriteOnUpload { get; set; } = false;
 }
 
 public static class AppSettingsManager
@@ -35,18 +36,34 @@ public static class AppSettingsManager
         try
         {
             if (!File.Exists(FilePath)) return new AppSettings();
-            string json = File.ReadAllText(FilePath, Encoding.UTF8);
+            string json = ReadAllTextShared(FilePath);
             var loaded = JsonSerializer.Deserialize<AppSettings>(json) ?? new AppSettings();
 
             // v0.1.3以前（Dark既定）からの移行時は既定テーマをLightに更新
-            if (loaded.SettingsVersion < AppSettings.CurrentSettingsVersion)
+            if (loaded.SettingsVersion < 2)
             {
                 loaded.ThemeName = "Light";
+            }
+
+            // v0.4.x以前（抽出ON＋"data"既定）から移行時は、未変更の既定値ならOFF・空欄へ移行
+            if (loaded.SettingsVersion < 3)
+            {
+                if (loaded.EnableFolderFilter &&
+                    string.Equals(loaded.LastFilterFolders?.Trim(), "data", StringComparison.OrdinalIgnoreCase))
+                {
+                    loaded.EnableFolderFilter = false;
+                    loaded.LastFilterFolders = "";
+                }
                 loaded.SettingsVersion = AppSettings.CurrentSettingsVersion;
             }
+
             if (string.IsNullOrWhiteSpace(loaded.LanguageCode))
             {
                 loaded.LanguageCode = "ja";
+            }
+            if (loaded.LastFilterFolders == null)
+            {
+                loaded.LastFilterFolders = "";
             }
             return loaded;
         }
@@ -58,6 +75,7 @@ public static class AppSettingsManager
 
     public static void Save(AppSettings settings)
     {
+        string tmpPath = $"{FilePath}.{Guid.NewGuid():N}.tmp";
         try
         {
             settings.SettingsVersion = AppSettings.CurrentSettingsVersion;
@@ -65,13 +83,20 @@ public static class AppSettingsManager
             if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
 
             string json = JsonSerializer.Serialize(settings, JsonOptions);
-            string tmpPath = FilePath + ".tmp";
             File.WriteAllText(tmpPath, json, Encoding.UTF8);
             File.Move(tmpPath, FilePath, overwrite: true);
         }
         catch
         {
+            try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
             // 設定保存失敗でアプリ終了を妨げない
         }
+    }
+
+    private static string ReadAllTextShared(string path)
+    {
+        using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+        using var sr = new StreamReader(fs, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
+        return sr.ReadToEnd();
     }
 }

@@ -26,8 +26,8 @@ public class FtpBookmark
     public string EncryptedPassword { get; set; } = "";
     public EncryptionOption Encryption { get; set; } = EncryptionOption.Auto;
     public bool AllowInvalidCert { get; set; } = true;
-    public bool EnableFolderFilter { get; set; } = true;
-    public string FilterFolder { get; set; } = "data";
+    public bool EnableFolderFilter { get; set; } = false;
+    public string FilterFolder { get; set; } = "";
     public int Workers { get; set; } = 5;
     public string LocalDir { get; set; } = "";
     public string InitialRemoteDir { get; set; } = "/";
@@ -52,19 +52,54 @@ public static class BookmarkManager
         "FTPDX",
         "bookmarks.json");
 
+    public static readonly string BackupFilePath = FilePath + ".bak";
+
     private static readonly JsonSerializerOptions JsonOptions = new() { WriteIndented = true };
 
     public static List<FtpBookmark> Load()
     {
+        if (TryLoadFile(FilePath, out var primary))
+        {
+            return primary;
+        }
+
+        // メインファイルが破損していた場合は原本を退避し、ロールバック用 .bak から復旧を試みる
+        if (File.Exists(FilePath))
+        {
+            try
+            {
+                string corruptPath = $"{FilePath}.corrupt.{DateTime.Now:yyyyMMddHHmmss}";
+                File.Copy(FilePath, corruptPath, overwrite: true);
+            }
+            catch { }
+        }
+
+        if (TryLoadFile(BackupFilePath, out var backup))
+        {
+            return backup;
+        }
+
+        return new List<FtpBookmark>();
+    }
+
+    private static bool TryLoadFile(string path, out List<FtpBookmark> result)
+    {
+        result = new List<FtpBookmark>();
         try
         {
-            if (!File.Exists(FilePath)) return new List<FtpBookmark>();
-            string json = File.ReadAllText(FilePath, Encoding.UTF8);
-            return JsonSerializer.Deserialize<List<FtpBookmark>>(json) ?? new List<FtpBookmark>();
+            if (!File.Exists(path)) return false;
+            using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            using var sr = new StreamReader(fs, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
+            string json = sr.ReadToEnd();
+            if (string.IsNullOrWhiteSpace(json)) return false;
+            var parsed = JsonSerializer.Deserialize<List<FtpBookmark>>(json);
+            if (parsed == null) return false;
+            result = parsed;
+            return true;
         }
         catch
         {
-            return new List<FtpBookmark>();
+            return false;
         }
     }
 
@@ -73,10 +108,32 @@ public static class BookmarkManager
         string? dir = Path.GetDirectoryName(FilePath);
         if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
 
+        // 既存ファイルがある場合は上書き前に .bak へ退避して消失を防止
+        if (File.Exists(FilePath))
+        {
+            try
+            {
+                var fi = new FileInfo(FilePath);
+                if (fi.Length > 2)
+                {
+                    File.Copy(FilePath, BackupFilePath, overwrite: true);
+                }
+            }
+            catch { }
+        }
+
         string json = JsonSerializer.Serialize(bookmarks, JsonOptions);
-        string tmpPath = FilePath + ".tmp";
-        File.WriteAllText(tmpPath, json, Encoding.UTF8);
-        File.Move(tmpPath, FilePath, overwrite: true);
+        string tmpPath = $"{FilePath}.{Guid.NewGuid():N}.tmp";
+        try
+        {
+            File.WriteAllText(tmpPath, json, Encoding.UTF8);
+            File.Move(tmpPath, FilePath, overwrite: true);
+        }
+        catch
+        {
+            try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
+            throw;
+        }
     }
 
     public static string Protect(string plainText)

@@ -3,7 +3,7 @@ chcp 65001 > nul
 cd /d "%~dp0"
 
 echo ==================================================
-echo   FTPDX v0.4.1 Standalone Build [.NET 8 Auto-Setup]
+echo   FTPDX v0.5.2 Standalone Build [.NET 8 Auto-Setup]
 echo ==================================================
 echo.
 

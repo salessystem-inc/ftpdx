@@ -25,8 +25,8 @@
 
 ## 2. Selective Folder Extraction & Recursive Scan
 
-- **Target Roots**: Prioritizes checked items in the remote pane; if none are checked, uses highlighted/selected items (FFFTP-compatible). If nothing is selected, defaults to the current remote directory when folder extraction is enabled, or asks confirmation when disabled.
-- **Folder Filter**: Toggled via the "Extract folders only" checkbox. Supports comma/semicolon-separated folder names (case-insensitive).
+- **Target Roots**: Uses checked items in the remote pane (mutually exclusive with local checks; checking remote items enables Download only while graying out Upload).
+- **Folder Filter (Off & Empty by Default)**: Toggled via the "Extract folders only" checkbox (unchecked and empty by default for general-purpose use). Multiple folder names can be separated by `/` or any invalid Windows filename character (`/`, `\`, `|`, `:`, `*`, `?`, `<`, `>`) as well as `,`, `;`, `、` (e.g. `data/images/logs`, case-insensitive).
 - **Resilience & Cycle Protection**: Runs on a dedicated scan client with up to 2 forced-reconnect retries on transient drops (`550` skipped immediately). Ignores symlinks, tracks visited paths (`visitedDirs`), caps recursion at depth 64, and deduplicates overlapping parent/child selections.
 
 ---
@@ -61,6 +61,20 @@
 - **Bookmark Prefix Search (`Ctrl+B`)**: Priority filtering (Display name prefix → FFFTP group child name prefix → Host address prefix) with live match counter, `Enter` apply, `Down Arrow` open dropdown, `Esc` clear, combo autocomplete, and dynamic dropdown width.
 - **Left Pane (Local)**: Drag & drop folders anywhere on the left pane from Explorer to set local directory (dropping files opens parent folder and selects them), direct path input, `..` parent item, language-independent sorting, and context menu.
 - **Right Pane (Remote)**: Direct path input, live filter box, drag & drop instant parallel upload, `..` parent item, and context menu (mkdir, rename, delete, copy path).
+- **Exclusive Direction Gating & Upload Confirmation**:
+  - Checking items in the left (Local) pane automatically clears Remote checks and enables **Upload only** (Download is grayed out).
+  - Checking items in the right (Remote) pane automatically clears Local checks and enables **Download only** (Upload is grayed out).
+  - **Upload Confirmation & FFFTP-Style Per-File Overwrite Confirmation**:
+    - All upload entry points prompt for start confirmation (default: Cancel). Downloads start immediately without confirmation.
+    - When uploading a file that already exists on the remote server, parallel workers serialize on a lock and show an **Upload Overwrite Confirmation** dialog comparing local vs remote file size and modified timestamp (`Overwrite`, `Skip`, `Skip All`, `Cancel Transfer`).
+    - Checking **`Overwrite without asking in the future`** persists `AlwaysOverwriteOnUpload = true` to `settings.json` so subsequent uploads overwrite without prompting (re-enable anytime under `Commands → Confirm Before Overwriting on Upload`).
+  - **Data-Loss Prevention Guards**:
+    - Download path collision resolver automatically disambiguates Windows case-insensitive / sanitized filename collisions (`name (2).ext`) so distinct remote files never overwrite each other.
+    - Remote `Rename` checks target existence first to prevent silent overwrites on POSIX FTP servers.
+    - All destructive confirmation dialogs default to `No`, and `BookmarkManager` maintains a rolling `.bak` backup plus corrupt-file preservation.
+- **Transfer Preview ("Preview" Button Next to Skip Same-Size)**:
+  - Inspects upload or download targets before transferring, grouped by top-level checked folders/files (showing name, matched filter folders, type, file count, expected skip count, total size, and destination path).
+  - Includes a detailed File List tab (up to 2,000 rows) and allows starting the transfer directly from the preview dialog (downloads reuse already-scanned jobs without rescanning).
 - **High-DPI & Performance**: `AutoScaleMode.Dpi`, `AutoSize` buttons preventing text clipping, $O(N \log N)$ batch `ListView` updates, and 100ms throttled log/progress UI updates.
 
 ---

@@ -31,7 +31,7 @@ public record IniImportResult(
 public static class FfftpIniMigrator
 {
     public const string DefaultMasterPassword = "DefaultPassword";
-    private const string GeneratorVersion = "0.4.1";
+    private const string GeneratorVersion = "0.5.2";
 
     private static readonly Regex HostSectionRegex = new(
         @"^(?:(?:FFFTP\\)?(?:Options\\)?)?(?:Host|Set)(\d+)$",
@@ -178,8 +178,8 @@ public static class FfftpIniMigrator
             EncryptionOption encryption = ResolveEncryption(kv);
 
             bool allowInvalidCert = ParseBoolFlexible(GetVal(kv, "FTPDX_AllowInvalidCert"), true);
-            bool enableFilter = ParseBoolFlexible(GetVal(kv, "FTPDX_EnableFolderFilter"), true);
-            string filterFolder = kv.TryGetValue("FTPDX_FilterFolder", out string? ff) ? ff.Trim() : "data";
+            bool enableFilter = ParseBoolFlexible(GetVal(kv, "FTPDX_EnableFolderFilter"), false);
+            string filterFolder = kv.TryGetValue("FTPDX_FilterFolder", out string? ff) ? ff.Trim() : "";
             int workers = Math.Clamp(ParseIntFlexible(GetVal(kv, "FTPDX_Workers"), 5), 1, 16);
 
             var bm = new FtpBookmark

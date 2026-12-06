@@ -5,7 +5,7 @@
 # FTPDX System Specification
 
 - **Product**: FTPDX
-- **Version**: v0.4.1
+- **Version**: v0.5.2
 - **Author**: salessystem-inc
 - **Repository**: https://github.com/salessystem-inc/ftpdx
 - **Target OS**: Windows 10 / Windows 11 (x64 / ARM64 / x86)
@@ -103,8 +103,8 @@ All user settings, encrypted bookmarks, and imported language packs are stored a
 | `EncryptedPassword` | string | Base64-encoded Windows DPAPI ciphertext |
 | `Encryption` | int | `0`: Auto, `1`: PlainFtp, `2`: ExplicitFtps, `3`: ImplicitFtps |
 | `AllowInvalidCert` | bool | Allow self-signed or unverified TLS certificates (default: `true`) |
-| `EnableFolderFilter` | bool | Toggle selective folder extraction (default: `true`) |
-| `FilterFolder` | string | Comma-separated folder names to extract (default: `"data"`) |
+| `EnableFolderFilter` | bool | Toggle selective folder extraction (default: `false`) |
+| `FilterFolder` | string | Folder names separated by `/` or invalid filename chars (default: `""`) |
 | `Workers` | int | Concurrent transfer workers (1–16, default: 5) |
 | `LocalDir` | string | Initial local directory |
 | `InitialRemoteDir` | string | Initial remote directory (default: `"/"`) |
@@ -113,15 +113,16 @@ All user settings, encrypted bookmarks, and imported language packs are stored a
 
 | Field | Type | Default | Description |
 |---|---|---|---|
-| `SettingsVersion` | int | `2` | Internal schema migration version |
+| `SettingsVersion` | int | `3` | Internal schema migration version |
 | `ThemeName` | string | `"Light"` | `"Light"` (default) or `"Dark"` |
 | `LanguageCode` | string | `"ja"` | Active language code (`"ja"`, `"en"`, or custom JSON `code`) |
 | `WindowWidth` / `WindowHeight` | int | `1280` / `800` | Last saved normal window dimensions |
 | `LastLocalDir` | string | `""` | Last visited local path |
-| `EnableFolderFilter` | bool | `true` | Selective folder extraction enabled flag |
-| `LastFilterFolders` | string | `"data"` | Last folder filter string |
+| `EnableFolderFilter` | bool | `false` | Selective folder extraction enabled flag |
+| `LastFilterFolders` | string | `""` | Last folder filter string |
 | `DefaultWorkers` | int | `5` | Default parallel worker count |
 | `SkipSameSize` | bool | `true` | Skip same-size files on download |
+| `AlwaysOverwriteOnUpload` | bool | `false` | Skip per-file overwrite prompts during upload (default: `false` = ask) |
 
 ### 4.3 Custom Language Packs (`lang\*.json` / `%AppData%\FTPDX\lang\*.json`)
 ```json
@@ -129,7 +130,7 @@ All user settings, encrypted bookmarks, and imported language packs are stored a
   "code": "fr",
   "name": "Français",
   "author": "Contributor Name",
-  "version": "0.4.1",
+  "version": "0.5.2",
   "strings": {
     "menu.conn": "&Connexion"
   }

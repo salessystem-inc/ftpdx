@@ -33,6 +33,63 @@ public record TransferResult(
     bool AuthFailed,
     List<FailedTransferItem> Failures);
 
+public record PreviewTopEntry(
+    string TopName,
+    bool IsDirectory,
+    int FileCount,
+    int SkipCount,
+    long TotalBytes,
+    string SourcePath,
+    string DestPath,
+    List<string> MatchedFilterFolders);
+
+public record TransferPreviewResult(
+    bool IsUpload,
+    string DestinationRoot,
+    string FilterSummary,
+    List<PreviewTopEntry> TopEntries,
+    List<TransferJob> Jobs,
+    int TotalFiles,
+    int SkipCount,
+    long TotalBytes,
+    bool WasCanceled);
+
+public enum UploadOverwriteDecision
+{
+    OverwriteOnce,
+    OverwriteAlways,
+    SkipOnce,
+    SkipAll,
+    CancelTransfer
+}
+
+public record UploadOverwritePromptInfo(
+    string RemotePath,
+    string LocalPath,
+    long LocalSize,
+    DateTime LocalModified,
+    long RemoteSize,
+    DateTime RemoteModified);
+
+public sealed class UploadOverwritePolicy
+{
+    private volatile bool _alwaysOverwrite;
+
+    public bool AlwaysOverwrite
+    {
+        get => _alwaysOverwrite;
+        set => _alwaysOverwrite = value;
+    }
+
+    public Func<UploadOverwritePromptInfo, Task<UploadOverwriteDecision>>? ConfirmOverwriteAsync { get; init; }
+    public Action? OnAlwaysOverwriteEnabled { get; init; }
+
+    public UploadOverwritePolicy(bool alwaysOverwrite)
+    {
+        _alwaysOverwrite = alwaysOverwrite;
+    }
+}
+
 public class FtpTransferEngine : IAsyncDisposable
 {
     private static readonly HashSet<string> WindowsReservedNames = new(StringComparer.OrdinalIgnoreCase)
@@ -43,6 +100,24 @@ public class FtpTransferEngine : IAsyncDisposable
     };
 
     private const int MaxScanDepth = 64;
+
+    /// <summary>
+    /// 特定フォルダ抽出の区切り文字（ファイル名に使用できない / \ | : * ? &lt; &gt; および , ; 、 に対応）
+    /// </summary>
+    public static readonly char[] FilterFolderDelimiters =
+        { '/', '\\', '|', ':', '*', '?', '<', '>', ',', ';', '、' };
+
+    public static HashSet<string> ParseFilterFolderNames(string? rawInput)
+    {
+        if (string.IsNullOrWhiteSpace(rawInput))
+            return new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        return rawInput
+            .Split(FilterFolderDelimiters, StringSplitOptions.RemoveEmptyEntries)
+            .Select(s => s.Trim())
+            .Where(s => s.Length > 0)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+    }
 
     private FtpConnectionInfo? _connInfo;
     private FtpProfile? _negotiatedProfile;
@@ -279,6 +354,17 @@ public class FtpTransferEngine : IAsyncDisposable
             c => c.CreateDirectory(normalized, ct), ct);
     }
 
+    public Task<bool> RemoteItemExistsAsync(string remotePath, CancellationToken ct)
+    {
+        string norm = NormalizeRemotePath(remotePath);
+        return ExecuteBrowseWithAutoReconnectAsync(async c =>
+        {
+            if (await c.FileExists(norm, ct)) return true;
+            if (await c.DirectoryExists(norm, ct)) return true;
+            return false;
+        }, ct);
+    }
+
     public Task RenameAsync(string oldRemotePath, string newRemotePath, CancellationToken ct)
     {
         string oldNorm = NormalizeRemotePath(oldRemotePath);
@@ -302,8 +388,305 @@ public class FtpTransferEngine : IAsyncDisposable
     }
 
     /// <summary>
+    /// アップロード対象のプレビューを最上位階層ベースで構築する（実際の転送は行わない）。
+    /// </summary>
+    public static Task<TransferPreviewResult> BuildUploadPreviewAsync(
+        IEnumerable<string> localPaths,
+        string remoteBaseDir,
+        Action<int, string>? onScanProgress,
+        CancellationToken ct)
+    {
+        var pathList = localPaths.ToList();
+        return Task.Run(() =>
+        {
+            var topEntries = new List<PreviewTopEntry>();
+            var allJobs = new List<TransferJob>();
+            var seenRemote = new HashSet<string>(StringComparer.Ordinal);
+            string cleanRemoteBase = NormalizeRemotePath(remoteBaseDir).TrimEnd('/');
+            var enumOpts = new EnumerationOptions
+            {
+                RecurseSubdirectories = true,
+                IgnoreInaccessible = true
+            };
+
+            try
+            {
+                foreach (var path in pathList)
+                {
+                    ct.ThrowIfCancellationRequested();
+
+                    if (File.Exists(path))
+                    {
+                        try
+                        {
+                            var fi = new FileInfo(path);
+                            string remoteDest = $"{cleanRemoteBase}/{fi.Name}";
+                            if (seenRemote.Add(remoteDest))
+                            {
+                                allJobs.Add(new TransferJob(remoteDest, path, fi.Length, true));
+                                onScanProgress?.Invoke(allJobs.Count, path);
+                                topEntries.Add(new PreviewTopEntry(
+                                    TopName: fi.Name,
+                                    IsDirectory: false,
+                                    FileCount: 1,
+                                    SkipCount: 0,
+                                    TotalBytes: Math.Max(0, fi.Length),
+                                    SourcePath: path,
+                                    DestPath: remoteDest,
+                                    MatchedFilterFolders: new List<string>()));
+                            }
+                        }
+                        catch (Exception ex) when (ex is UnauthorizedAccessException or IOException) { }
+                    }
+                    else if (Directory.Exists(path))
+                    {
+                        string trimmed = path.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                        string dirName = Path.GetFileName(trimmed);
+                        string displayName = string.IsNullOrWhiteSpace(dirName) ? trimmed : dirName;
+                        string remoteDirPrefix = string.IsNullOrWhiteSpace(dirName)
+                            ? cleanRemoteBase
+                            : $"{cleanRemoteBase}/{dirName}";
+
+                        int dirFileCount = 0;
+                        long dirBytes = 0;
+
+                        onScanProgress?.Invoke(allJobs.Count, path);
+                        try
+                        {
+                            foreach (var file in Directory.EnumerateFiles(path, "*", enumOpts))
+                            {
+                                ct.ThrowIfCancellationRequested();
+                                try
+                                {
+                                    var fi = new FileInfo(file);
+                                    string rel = Path.GetRelativePath(path, file).Replace('\\', '/');
+                                    string remoteDest = $"{remoteDirPrefix}/{rel}";
+                                    if (seenRemote.Add(remoteDest))
+                                    {
+                                        allJobs.Add(new TransferJob(remoteDest, file, fi.Length, true));
+                                        dirFileCount++;
+                                        dirBytes += Math.Max(0, fi.Length);
+                                        if (allJobs.Count % 50 == 0)
+                                        {
+                                            onScanProgress?.Invoke(allJobs.Count, Path.GetDirectoryName(file) ?? path);
+                                        }
+                                    }
+                                }
+                                catch (Exception ex) when (ex is UnauthorizedAccessException or IOException) { }
+                            }
+                        }
+                        catch (Exception ex) when (ex is UnauthorizedAccessException or IOException) { }
+
+                        topEntries.Add(new PreviewTopEntry(
+                            TopName: displayName,
+                            IsDirectory: true,
+                            FileCount: dirFileCount,
+                            SkipCount: 0,
+                            TotalBytes: dirBytes,
+                            SourcePath: path,
+                            DestPath: string.IsNullOrEmpty(remoteDirPrefix) ? "/" : remoteDirPrefix,
+                            MatchedFilterFolders: new List<string>()));
+                    }
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                return new TransferPreviewResult(true, NormalizeRemotePath(remoteBaseDir), "", topEntries, allJobs, allJobs.Count, 0, allJobs.Sum(j => Math.Max(0, j.Size)), WasCanceled: true);
+            }
+
+            long totalBytes = allJobs.Sum(j => Math.Max(0, j.Size));
+            return new TransferPreviewResult(
+                IsUpload: true,
+                DestinationRoot: NormalizeRemotePath(remoteBaseDir),
+                FilterSummary: "",
+                TopEntries: topEntries,
+                Jobs: allJobs,
+                TotalFiles: allJobs.Count,
+                SkipCount: 0,
+                TotalBytes: totalBytes,
+                WasCanceled: false);
+        }, ct);
+    }
+
+    /// <summary>
+    /// ダウンロード対象のプレビューを最上位階層ベースでスキャン・集計する（実際のダウンロードは行わない）。
+    /// </summary>
+    public async Task<TransferPreviewResult> BuildDownloadPreviewAsync(
+        IEnumerable<RemoteSelectionTarget> selectedTargets,
+        string targetFolderNamesInput,
+        string localBaseDir,
+        bool skipSameSize,
+        Action<string> log,
+        Action<int, string> onScanProgress,
+        CancellationToken ct)
+    {
+        var connSnapshot = _connInfo ?? throw new InvalidOperationException("サーバーに接続してください。");
+        var profileSnapshot = _negotiatedProfile;
+
+        var filterSet = ParseFilterFolderNames(targetFolderNamesInput);
+        bool filterEnabled = filterSet.Count > 0;
+        string filterSummary = filterEnabled ? string.Join(" / ", filterSet) : "";
+
+        var topEntries = new List<PreviewTopEntry>();
+        var allJobs = new List<TransferJob>();
+        var globalSeenRemote = new HashSet<string>(StringComparer.Ordinal);
+        var usedLocalPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        int totalSkip = 0;
+
+        log(filterEnabled
+            ? $"プレビュー探索開始: 対象フォルダ名 [{filterSummary}] 配下をスキャン中..."
+            : "プレビュー探索開始: 選択対象のファイルをスキャン中...");
+
+        AsyncFtpClient? scanClient = null;
+        try
+        {
+            scanClient = CreateClient(connSnapshot);
+            profileSnapshot = await ConnectClientAsync(scanClient, connSnapshot, profileSnapshot, ct);
+
+            foreach (var target in selectedTargets)
+            {
+                ct.ThrowIfCancellationRequested();
+
+                string targetNorm = NormalizeRemotePath(target.FullName);
+                string targetLocalDest = BuildSafeLocalPath(localBaseDir, targetNorm);
+
+                if (!target.IsDirectory)
+                {
+                    if (!filterEnabled)
+                    {
+                        if (globalSeenRemote.Add(targetNorm))
+                        {
+                            string uniqueLocal = EnsureUniqueLocalPath(targetLocalDest, usedLocalPaths, log, targetNorm);
+                            var job = new TransferJob(targetNorm, uniqueLocal, target.Size, false);
+                            allJobs.Add(job);
+                            bool willSkip = IsSameSizeLocalFile(job, skipSameSize);
+                            if (willSkip) totalSkip++;
+
+                            topEntries.Add(new PreviewTopEntry(
+                                TopName: target.Name,
+                                IsDirectory: false,
+                                FileCount: 1,
+                                SkipCount: willSkip ? 1 : 0,
+                                TotalBytes: Math.Max(0, target.Size),
+                                SourcePath: targetNorm,
+                                DestPath: targetLocalDest,
+                                MatchedFilterFolders: new List<string>()));
+                            onScanProgress(allJobs.Count, targetNorm);
+                        }
+                    }
+                    else
+                    {
+                        topEntries.Add(new PreviewTopEntry(
+                            TopName: target.Name,
+                            IsDirectory: false,
+                            FileCount: 0,
+                            SkipCount: 0,
+                            TotalBytes: 0,
+                            SourcePath: targetNorm,
+                            DestPath: targetLocalDest,
+                            MatchedFilterFolders: new List<string>()));
+                    }
+                    continue;
+                }
+
+                var targetJobs = new List<TransferJob>();
+                var visitedDirs = new HashSet<string>(StringComparer.Ordinal);
+                var matchedDirs = new List<string>();
+                bool startsInsideTarget = !filterEnabled || filterSet.Contains(target.Name);
+
+                scanClient = await ScanRecursiveAsync(
+                    scanClient,
+                    connSnapshot,
+                    profileSnapshot,
+                    targetNorm,
+                    filterEnabled,
+                    filterSet,
+                    startsInsideTarget,
+                    0,
+                    visitedDirs,
+                    localBaseDir,
+                    targetJobs,
+                    matchedDirs,
+                    log,
+                    (foundInTarget, curDir) => onScanProgress(allJobs.Count + foundInTarget, curDir),
+                    ct);
+
+                if (filterEnabled && startsInsideTarget && targetJobs.Count > 0)
+                {
+                    matchedDirs.Insert(0, target.Name);
+                }
+
+                int addedForTarget = 0;
+                int skippedForTarget = 0;
+                long bytesForTarget = 0;
+                foreach (var j in targetJobs)
+                {
+                    if (!globalSeenRemote.Add(j.RemotePath)) continue;
+                    string uniqueLocal = EnsureUniqueLocalPath(j.LocalPath, usedLocalPaths, log, j.RemotePath);
+                    var resolvedJob = uniqueLocal == j.LocalPath ? j : j with { LocalPath = uniqueLocal };
+                    allJobs.Add(resolvedJob);
+                    addedForTarget++;
+                    bytesForTarget += Math.Max(0, resolvedJob.Size);
+                    if (IsSameSizeLocalFile(resolvedJob, skipSameSize))
+                    {
+                        skippedForTarget++;
+                        totalSkip++;
+                    }
+                }
+
+                topEntries.Add(new PreviewTopEntry(
+                    TopName: string.IsNullOrWhiteSpace(target.Name) ? targetNorm : target.Name,
+                    IsDirectory: true,
+                    FileCount: addedForTarget,
+                    SkipCount: skippedForTarget,
+                    TotalBytes: bytesForTarget,
+                    SourcePath: targetNorm,
+                    DestPath: targetLocalDest,
+                    MatchedFilterFolders: matchedDirs.Distinct(StringComparer.OrdinalIgnoreCase).ToList()));
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            return new TransferPreviewResult(false, localBaseDir, filterSummary, topEntries, allJobs, allJobs.Count, totalSkip, allJobs.Sum(j => Math.Max(0, j.Size)), WasCanceled: true);
+        }
+        finally
+        {
+            if (scanClient != null)
+            {
+                try { await scanClient.DisposeAsync(); } catch { }
+            }
+        }
+
+        long totalBytes = allJobs.Sum(j => Math.Max(0, j.Size));
+        log($"プレビュー探索完了: 対象 {allJobs.Count:N0} ファイル (スキップ予定: {totalSkip:N0})");
+        return new TransferPreviewResult(
+            IsUpload: false,
+            DestinationRoot: localBaseDir,
+            FilterSummary: filterSummary,
+            TopEntries: topEntries,
+            Jobs: allJobs,
+            TotalFiles: allJobs.Count,
+            SkipCount: totalSkip,
+            TotalBytes: totalBytes,
+            WasCanceled: false);
+    }
+
+    public static bool IsSameSizeLocalFile(TransferJob job, bool skipSameSize)
+    {
+        if (!skipSameSize || job.IsUpload || job.Size < 0) return false;
+        try
+        {
+            return File.Exists(job.LocalPath) && new FileInfo(job.LocalPath).Length == job.Size;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
     /// 複数選択されたリモート対象（フォルダ・ファイル混在可）から、
-    /// 指定フォルダ名（カンマ区切り複数指定可・空欄で全対象）配下を一括並列ダウンロードする。
+    /// 指定フォルダ名（/ 等で複数指定可・空欄で全対象）配下を一括並列ダウンロードする。
     /// </summary>
     public async Task<TransferResult> DownloadFilteredAsync(
         IEnumerable<RemoteSelectionTarget> selectedTargets,
@@ -319,18 +702,13 @@ public class FtpTransferEngine : IAsyncDisposable
         var connSnapshot = _connInfo ?? throw new InvalidOperationException("サーバーに接続してください。");
         var profileSnapshot = _negotiatedProfile;
 
-        var filterSet = targetFolderNamesCsv
-            .Split(new[] { ',', ';', '、' }, StringSplitOptions.RemoveEmptyEntries)
-            .Select(s => s.Trim())
-            .Where(s => s.Length > 0)
-            .ToHashSet(StringComparer.OrdinalIgnoreCase);
-
+        var filterSet = ParseFilterFolderNames(targetFolderNamesCsv);
         bool filterEnabled = filterSet.Count > 0;
         var jobs = new List<TransferJob>();
         var visitedDirs = new HashSet<string>(StringComparer.Ordinal);
 
         log(filterEnabled
-            ? $"探索開始: 対象フォルダ名 [{string.Join(", ", filterSet)}] 配下をスキャン中..."
+            ? $"探索開始: 対象フォルダ名 [{string.Join(" / ", filterSet)}] 配下をスキャン中..."
             : "探索開始: 選択対象の全ファイルをスキャン中...");
 
         AsyncFtpClient? scanClient = null;
@@ -369,6 +747,7 @@ public class FtpTransferEngine : IAsyncDisposable
                     visitedDirs,
                     localBaseDir,
                     jobs,
+                    matchedFilterDirs: null,
                     log,
                     onScanProgress,
                     ct);
@@ -386,14 +765,11 @@ public class FtpTransferEngine : IAsyncDisposable
             }
         }
 
-        // 重複パスを除外（親子フォルダが両方選択された場合の保護）
-        var uniqueJobs = jobs
-            .GroupBy(j => j.RemotePath, StringComparer.Ordinal)
-            .Select(g => g.First())
-            .ToList();
+        // 重複リモートパス除外 + Windows大文字小文字/禁止文字サニタイズ衝突による無断上書き消失を防止
+        var uniqueJobs = DeduplicateAndResolveDownloadCollisions(jobs, log);
 
         log($"探索完了: ダウンロード対象 {uniqueJobs.Count:N0} ファイル");
-        return await ExecuteJobsAsync(uniqueJobs, maxConcurrency, skipSameSize, log, onProgress, ct);
+        return await ExecuteJobsAsync(uniqueJobs, maxConcurrency, skipSameSize, overwritePolicy: null, log, onProgress, ct);
     }
 
     private static async Task<AsyncFtpClient> ScanRecursiveAsync(
@@ -408,6 +784,7 @@ public class FtpTransferEngine : IAsyncDisposable
         HashSet<string> visitedDirs,
         string localBaseDir,
         List<TransferJob> jobs,
+        List<string>? matchedFilterDirs,
         Action<string> log,
         Action<int, string> onScanProgress,
         CancellationToken ct)
@@ -474,7 +851,9 @@ public class FtpTransferEngine : IAsyncDisposable
             if (item.Type == FtpObjectType.Directory)
             {
                 string nextPath = NormalizeRemotePath(item.FullName);
-                bool isMatch = insideTargetFolder || !filterEnabled || filterSet.Contains(item.Name);
+                bool directHit = filterEnabled && !insideTargetFolder && filterSet.Contains(item.Name);
+                bool isMatch = insideTargetFolder || !filterEnabled || directHit;
+                int beforeCount = jobs.Count;
                 client = await ScanRecursiveAsync(
                     client,
                     connInfo,
@@ -487,9 +866,14 @@ public class FtpTransferEngine : IAsyncDisposable
                     visitedDirs,
                     localBaseDir,
                     jobs,
+                    matchedFilterDirs,
                     log,
                     onScanProgress,
                     ct);
+                if (directHit && jobs.Count > beforeCount)
+                {
+                    matchedFilterDirs?.Add(item.Name);
+                }
             }
             else if (item.Type == FtpObjectType.File)
             {
@@ -510,6 +894,7 @@ public class FtpTransferEngine : IAsyncDisposable
         IEnumerable<string> localPaths,
         string remoteBaseDir,
         int maxConcurrency,
+        UploadOverwritePolicy? overwritePolicy,
         Action<string> log,
         Action<int, int, int, int, long> onProgress,
         CancellationToken ct)
@@ -578,32 +963,57 @@ public class FtpTransferEngine : IAsyncDisposable
             return new TransferResult(0, 0, 0, WasCanceled: true, AuthFailed: false, new List<FailedTransferItem>());
         }
 
-        var uniqueJobs = jobs
-            .GroupBy(j => j.RemotePath, StringComparer.Ordinal)
-            .Select(g => g.First())
-            .ToList();
+        var uniqueJobs = new List<TransferJob>(jobs.Count);
+        var seenRemote = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var j in jobs)
+        {
+            if (seenRemote.Add(j.RemotePath))
+            {
+                uniqueJobs.Add(j);
+            }
+            else
+            {
+                log($"[警告] 同一リモートパスへの重複アップロードをスキップしました: {j.LocalPath} -> {j.RemotePath}");
+            }
+        }
 
         log($"アップロード開始: {uniqueJobs.Count:N0} ファイル -> {remoteBaseDir}");
-        return await ExecuteJobsAsync(uniqueJobs, maxConcurrency, skipSameSize: false, log, onProgress, ct);
+        return await ExecuteJobsAsync(uniqueJobs, maxConcurrency, skipSameSize: false, overwritePolicy, log, onProgress, ct);
+    }
+
+    public async Task<TransferResult> ExecutePreparedJobsAsync(
+        IEnumerable<TransferJob> preparedJobs,
+        int maxConcurrency,
+        bool skipSameSize,
+        UploadOverwritePolicy? overwritePolicy,
+        Action<string> log,
+        Action<int, int, int, int, long> onProgress,
+        CancellationToken ct)
+    {
+        var list = preparedJobs.ToList();
+        log($"プレビュー済みジョブの転送を開始: {list.Count:N0} ファイル");
+        return await ExecuteJobsAsync(list, maxConcurrency, skipSameSize, overwritePolicy, log, onProgress, ct);
     }
 
     public async Task<TransferResult> RetryJobsAsync(
         IEnumerable<TransferJob> jobsToRetry,
         int maxConcurrency,
         bool skipSameSize,
+        UploadOverwritePolicy? overwritePolicy,
         Action<string> log,
         Action<int, int, int, int, long> onProgress,
         CancellationToken ct)
     {
         var list = jobsToRetry.ToList();
         log($"失敗ファイルの再試行を開始: {list.Count:N0} ファイル");
-        return await ExecuteJobsAsync(list, maxConcurrency, skipSameSize, log, onProgress, ct);
+        return await ExecuteJobsAsync(list, maxConcurrency, skipSameSize, overwritePolicy, log, onProgress, ct);
     }
 
     private async Task<TransferResult> ExecuteJobsAsync(
         List<TransferJob> jobs,
         int maxConcurrency,
         bool skipSameSize,
+        UploadOverwritePolicy? overwritePolicy,
         Action<string> log,
         Action<int, int, int, int, long> onProgress,
         CancellationToken ct)
@@ -633,9 +1043,12 @@ public class FtpTransferEngine : IAsyncDisposable
         long totalBytes = 0;
         int activeWorkers = 0;
         int authFailedFlag = 0;
+        int skipAllUploadExistingFlag = 0;
+        int userPromptCanceledFlag = 0;
         var failures = new ConcurrentBag<FailedTransferItem>();
         int workerCount = Math.Min(Math.Clamp(maxConcurrency, 1, 16), total);
 
+        using var overwritePromptLock = new SemaphoreSlim(1, 1);
         using var authErrorCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
 
         var workers = Enumerable.Range(0, workerCount).Select(workerIdx => Task.Run(async () =>
@@ -660,6 +1073,7 @@ public class FtpTransferEngine : IAsyncDisposable
                     await WaitIfGloballyThrottledAsync(authErrorCts.Token);
 
                     bool wasSkipped = false;
+                    bool uploadOverwriteApproved = false;
                     long actualBytes = Math.Max(0, job.Size);
                     var (success, lastErr, isAuthFatal) = await ExecuteWithRetryAsync(
                         async token =>
@@ -672,6 +1086,101 @@ public class FtpTransferEngine : IAsyncDisposable
 
                             if (job.IsUpload)
                             {
+                                // 送信元ファイルが消失していた場合、リモート側へ0バイト上書きを起こさないよう即座に中止
+                                if (!File.Exists(job.LocalPath))
+                                {
+                                    throw new FileNotFoundException($"送信元ローカルファイルが見つかりません: {job.LocalPath}", job.LocalPath);
+                                }
+
+                                // FFFTP互換: 上書き確認が有効な場合、既存ファイルがあれば確認ダイアログで判定（並列ワーカー間で直列化）
+                                if (!uploadOverwriteApproved &&
+                                    overwritePolicy != null &&
+                                    !overwritePolicy.AlwaysOverwrite &&
+                                    overwritePolicy.ConfirmOverwriteAsync != null)
+                                {
+                                    bool remoteExists = await workerClient.FileExists(job.RemotePath, token);
+                                    if (!remoteExists)
+                                    {
+                                        uploadOverwriteApproved = true;
+                                    }
+                                    else
+                                    {
+                                        if (Volatile.Read(ref skipAllUploadExistingFlag) != 0)
+                                        {
+                                            wasSkipped = true;
+                                            uploadOverwriteApproved = true;
+                                            log($"[上書きスキップ] {job.RemotePath}");
+                                            return;
+                                        }
+
+                                        long remoteSize = -1;
+                                        DateTime remoteMod = DateTime.MinValue;
+                                        try { remoteSize = await workerClient.GetFileSize(job.RemotePath, -1, token); } catch { }
+                                        try { remoteMod = await workerClient.GetModifiedTime(job.RemotePath, token); } catch { }
+
+                                        var localInfo = new FileInfo(job.LocalPath);
+                                        var promptInfo = new UploadOverwritePromptInfo(
+                                            RemotePath: job.RemotePath,
+                                            LocalPath: job.LocalPath,
+                                            LocalSize: localInfo.Length,
+                                            LocalModified: localInfo.LastWriteTime,
+                                            RemoteSize: remoteSize,
+                                            RemoteModified: remoteMod);
+
+                                        await overwritePromptLock.WaitAsync(token);
+                                        try
+                                        {
+                                            token.ThrowIfCancellationRequested();
+
+                                            if (overwritePolicy.AlwaysOverwrite)
+                                            {
+                                                uploadOverwriteApproved = true;
+                                            }
+                                            else if (Volatile.Read(ref skipAllUploadExistingFlag) != 0)
+                                            {
+                                                wasSkipped = true;
+                                                uploadOverwriteApproved = true;
+                                                log($"[上書きスキップ] {job.RemotePath}");
+                                                return;
+                                            }
+                                            else
+                                            {
+                                                var decision = await overwritePolicy.ConfirmOverwriteAsync(promptInfo);
+                                                switch (decision)
+                                                {
+                                                    case UploadOverwriteDecision.OverwriteAlways:
+                                                        overwritePolicy.AlwaysOverwrite = true;
+                                                        overwritePolicy.OnAlwaysOverwriteEnabled?.Invoke();
+                                                        uploadOverwriteApproved = true;
+                                                        break;
+                                                    case UploadOverwriteDecision.OverwriteOnce:
+                                                        uploadOverwriteApproved = true;
+                                                        break;
+                                                    case UploadOverwriteDecision.SkipAll:
+                                                        Volatile.Write(ref skipAllUploadExistingFlag, 1);
+                                                        wasSkipped = true;
+                                                        uploadOverwriteApproved = true;
+                                                        log($"[上書きスキップ(以降すべて)] {job.RemotePath}");
+                                                        return;
+                                                    case UploadOverwriteDecision.SkipOnce:
+                                                        wasSkipped = true;
+                                                        uploadOverwriteApproved = true;
+                                                        log($"[上書きスキップ] {job.RemotePath}");
+                                                        return;
+                                                    default:
+                                                        Volatile.Write(ref userPromptCanceledFlag, 1);
+                                                        authErrorCts.Cancel();
+                                                        throw new OperationCanceledException(token);
+                                                }
+                                            }
+                                        }
+                                        finally
+                                        {
+                                            overwritePromptLock.Release();
+                                        }
+                                    }
+                                }
+
                                 var status = await workerClient.UploadFile(
                                     job.LocalPath,
                                     job.RemotePath,
@@ -692,8 +1201,20 @@ public class FtpTransferEngine : IAsyncDisposable
                             }
                             else
                             {
+                                if (Directory.Exists(job.LocalPath))
+                                {
+                                    throw new IOException($"ローカルに同名のフォルダが存在するため保存できません: {job.LocalPath}");
+                                }
+
                                 string? parentDir = Path.GetDirectoryName(job.LocalPath);
-                                if (!string.IsNullOrEmpty(parentDir)) Directory.CreateDirectory(parentDir);
+                                if (!string.IsNullOrEmpty(parentDir))
+                                {
+                                    if (File.Exists(parentDir))
+                                    {
+                                        throw new IOException($"保存先フォルダと同名のファイルがローカルに存在します: {parentDir}");
+                                    }
+                                    Directory.CreateDirectory(parentDir);
+                                }
 
                                 if (skipSameSize && job.Size >= 0 && File.Exists(job.LocalPath) && new FileInfo(job.LocalPath).Length == job.Size)
                                 {
@@ -795,9 +1316,10 @@ public class FtpTransferEngine : IAsyncDisposable
         await Task.WhenAll(workers);
 
         bool authFailed = Volatile.Read(ref authFailedFlag) != 0;
+        bool wasCanceled = ct.IsCancellationRequested || Volatile.Read(ref userPromptCanceledFlag) != 0;
 
         // 全ワーカーが初期接続に失敗した場合、または 530 認証停止時は未処理分をエラー記録
-        if (!ct.IsCancellationRequested && (Volatile.Read(ref activeWorkers) == 0 || authFailed))
+        if (!wasCanceled && (Volatile.Read(ref activeWorkers) == 0 || authFailed))
         {
             string reason = authFailed
                 ? "530: 認証エラーのため転送中止"
@@ -815,7 +1337,7 @@ public class FtpTransferEngine : IAsyncDisposable
             Completed: Volatile.Read(ref completed),
             Skipped: Volatile.Read(ref skipped),
             Failed: Volatile.Read(ref failed),
-            WasCanceled: ct.IsCancellationRequested,
+            WasCanceled: wasCanceled,
             AuthFailed: authFailed,
             Failures: failures.ToList());
     }
@@ -913,6 +1435,12 @@ public class FtpTransferEngine : IAsyncDisposable
                     return (false, lastError, true);
                 }
 
+                if (ex is FileNotFoundException)
+                {
+                    log($"[失敗・送信元不在] {targetName}: {lastError}");
+                    return (false, lastError, false);
+                }
+
                 if (code == "550")
                 {
                     log($"[スキップ 550] {targetName}: {ftpEx!.Message}");
@@ -965,6 +1493,53 @@ public class FtpTransferEngine : IAsyncDisposable
         while (normalized.Length > 1 && normalized.EndsWith('/'))
             normalized = normalized[..^1];
         return normalized;
+    }
+
+    private static List<TransferJob> DeduplicateAndResolveDownloadCollisions(List<TransferJob> jobs, Action<string>? log)
+    {
+        var seenRemote = new HashSet<string>(StringComparer.Ordinal);
+        var usedLocal = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var resolved = new List<TransferJob>(jobs.Count);
+
+        foreach (var j in jobs)
+        {
+            if (!seenRemote.Add(j.RemotePath)) continue;
+            string safeLocal = EnsureUniqueLocalPath(j.LocalPath, usedLocal, log, j.RemotePath);
+            resolved.Add(safeLocal == j.LocalPath ? j : j with { LocalPath = safeLocal });
+        }
+
+        return resolved;
+    }
+
+    /// <summary>
+    /// Linux等の大文字小文字区別サーバーで異なるリモートファイルが同一のWindowsローカルパスへ
+    /// マッピングされた場合、無断上書きによるデータ消失を防ぐため連番を付与する。
+    /// </summary>
+    private static string EnsureUniqueLocalPath(
+        string candidateLocalPath,
+        HashSet<string> usedLocalPaths,
+        Action<string>? log,
+        string remotePath)
+    {
+        if (usedLocalPaths.Add(candidateLocalPath))
+        {
+            return candidateLocalPath;
+        }
+
+        string dir = Path.GetDirectoryName(candidateLocalPath) ?? "";
+        string stem = Path.GetFileNameWithoutExtension(candidateLocalPath);
+        string ext = Path.GetExtension(candidateLocalPath);
+        int suffix = 2;
+
+        while (true)
+        {
+            string next = Path.Combine(dir, $"{stem} ({suffix++}){ext}");
+            if (usedLocalPaths.Add(next))
+            {
+                log?.Invoke($"[衝突回避] Windowsファイル名重複のため別名保存します: {remotePath} -> {Path.GetFileName(next)}");
+                return next;
+            }
+        }
     }
 
     private static string BuildSafeLocalPath(string localBaseDir, string remoteFullPath)

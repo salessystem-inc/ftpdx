@@ -12,7 +12,7 @@
 
 A **lightweight, crash-proof, always-connected** multi-connection parallel FTP / FTPS client for Windows built with C# (.NET 8 WinForms).
 
-- **Version**: `v0.4.1`
+- **Version**: `v0.5.2`
 - **Author**: [`salessystem-inc`](https://github.com/salessystem-inc)
 - **Repository**: https://github.com/salessystem-inc/ftpdx
 - **License**: MIT License
@@ -25,9 +25,9 @@ A **lightweight, crash-proof, always-connected** multi-connection parallel FTP /
 |---|---|
 | **High-Speed Parallel Worker Pool** | Channel-based worker pool (1–16 concurrent connections) reusing connections and negotiated FTPS profiles to minimize overhead across tens of thousands of files. |
 | **Always-On Keep-Alive & Auto-Reconnect** | 30-second periodic `NOOP` heartbeat plus forced reconnect on TCP half-open drops so long idle sessions stay alive. |
-| **Selective Folder Extraction Download** | Recursively scan multiple selected remote directories and bulk-download only matching subfolder names (e.g. `data`, comma-separated multiple names supported) while preserving directory hierarchy. Includes scan retry and cycle protection. |
+| **Selective Folder Extraction Download** | Off and empty by default for general-purpose use. When enabled, separate multiple folder names with `/` or other invalid filename characters (e.g. `data/images`) to extract matching subfolders while preserving hierarchy. |
 | **Resilient Retry & Safe Persistence** | Exponential backoff with jitter, global dynamic throttling on FTP `421`, atomic `.ftpdxtmp` downloads, same-size resume skip, and a Failed tab with one-click batch retry. |
-| **Intuitive FFFTP-Style 2-Pane UI** | Sun / Moon icon buttons in the top menu bar for instant Light / Dark theme switching, DPI-safe zero-clipping layout, Explorer folder drag & drop onto the left pane, instant D&D upload onto the right pane, and keyboard shortcuts (`Ctrl+B`, `F5`, `BackSpace`, `Delete`). |
+| **Mistake-Proof FFFTP-Style 2-Pane UI** | Exclusive check gating (Local=Upload only / Remote=Download only), top-level **Transfer Preview**, FFFTP-style **Upload Overwrite Confirmation** (with 'Overwrite without asking in the future'), rename overwrite protection, download collision disambiguation, and Sun/Moon theme buttons. |
 | **Multi-Language & Custom JSON Packs** | Switch between Japanese and English via the top-right Globe menu, or add any new language simply by uploading a JSON file (or dropping it into `lang/`). |
 | **Encrypted Bookmarks & Prefix Search** | Passwords encrypted via Windows DPAPI (`ProtectedData`). Instant prefix search (`Ctrl+B`) with live filtering and autocomplete for large host lists. |
 | **FFFTP-Compatible INI Migration** | Import hosts directly from FFFTP's INI export (`ffftp.ini`) and export bookmarks back to FFFTP-compatible INI format. |
@@ -48,7 +48,7 @@ A **lightweight, crash-proof, always-connected** multi-connection parallel FTP /
 3. Launch `dist\FTPDX.exe`.
 
 ### GitHub Actions Automated Releases
-Pushing any `v*` tag (e.g. `v0.4.1`) triggers `.github/workflows/build-and-release.yml` to automatically build and publish both lightweight and standalone Windows x64 ZIP archives (including `README.txt`, `README.en.txt`, and `lang/`) on the [Releases](https://github.com/salessystem-inc/ftpdx/releases) page.
+Pushing any `v*` tag (e.g. `v0.5.2`) triggers `.github/workflows/build-and-release.yml` to automatically build and publish both lightweight and standalone Windows x64 ZIP archives (including `README.txt`, `README.en.txt`, and `lang/`) on the [Releases](https://github.com/salessystem-inc/ftpdx/releases) page.
 
 ---
 

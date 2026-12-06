@@ -76,9 +76,20 @@ public static class ThemeManager
         btn.FlatStyle = FlatStyle.Flat;
         btn.FlatAppearance.BorderSize = 1;
         btn.UseVisualStyleBackColor = false;
-        btn.Cursor = Cursors.Hand;
         btn.TextAlign = ContentAlignment.MiddleCenter;
 
+        if (!btn.Enabled)
+        {
+            bool isDark = theme.Name == "Dark";
+            btn.Cursor = Cursors.Default;
+            btn.BackColor = isDark ? Color.FromArgb(40, 44, 54) : Color.FromArgb(224, 230, 238);
+            btn.ForeColor = isDark ? Color.FromArgb(105, 114, 130) : Color.FromArgb(142, 152, 168);
+            btn.FlatAppearance.BorderColor = isDark ? Color.FromArgb(52, 57, 70) : Color.FromArgb(204, 212, 224);
+            btn.FlatAppearance.MouseOverBackColor = btn.BackColor;
+            return;
+        }
+
+        btn.Cursor = Cursors.Hand;
         if (accent.HasValue)
         {
             btn.BackColor = accent.Value;
@@ -263,10 +274,99 @@ public static class ThemeManager
 
 public class BufferedListView : ListView
 {
+    private const int WM_LBUTTONDBLCLK = 0x0203;
+    private bool _suppressNextItemCheck;
+
     public BufferedListView()
     {
         DoubleBuffered = true;
         SetStyle(ControlStyles.OptimizedDoubleBuffer | ControlStyles.AllPaintingInWmPaint, true);
+    }
+
+    /// <summary>
+    /// CheckBoxes=true の ListView で行ダブルクリック時にチェック状態が意図せず反転する
+    /// Win32 標準挙動を抑止する（チェックボックス自体のクリックは通常通り動作）。
+    /// </summary>
+    protected override void WndProc(ref Message m)
+    {
+        if (m.Msg == WM_LBUTTONDBLCLK && CheckBoxes)
+        {
+            int lParam = unchecked((int)m.LParam.ToInt64());
+            int x = (short)(lParam & 0xFFFF);
+            int y = (short)((lParam >> 16) & 0xFFFF);
+            var hit = HitTest(x, y);
+            if (hit.Location != ListViewHitTestLocations.StateImage)
+            {
+                _suppressNextItemCheck = true;
+                try
+                {
+                    base.WndProc(ref m);
+                }
+                finally
+                {
+                    _suppressNextItemCheck = false;
+                }
+                return;
+            }
+        }
+        base.WndProc(ref m);
+    }
+
+    protected override void OnItemCheck(ItemCheckEventArgs ice)
+    {
+        if (_suppressNextItemCheck)
+        {
+            ice.NewValue = ice.CurrentValue;
+            return;
+        }
+        if (ice.Index >= 0 && ice.Index < Items.Count &&
+            ReferenceEquals(Items[ice.Index].Tag, ParentDirectorySentinel.Instance) &&
+            ice.NewValue == CheckState.Checked)
+        {
+            ice.NewValue = CheckState.Unchecked;
+            return;
+        }
+        base.OnItemCheck(ice);
+    }
+}
+
+/// <summary>
+/// プレビュー一覧などの汎用ソートコンパレータ（Tag に long/int があれば数値比較）
+/// </summary>
+public class GenericListViewSorter : IComparer
+{
+    public int SortColumn { get; set; } = 0;
+    public SortOrder Order { get; set; } = SortOrder.Ascending;
+
+    public int Compare(object? x, object? y)
+    {
+        if (x is not ListViewItem lx || y is not ListViewItem ly) return 0;
+
+        int result;
+        object? txTag = SortColumn < lx.SubItems.Count ? lx.SubItems[SortColumn].Tag : null;
+        object? tyTag = SortColumn < ly.SubItems.Count ? ly.SubItems[SortColumn].Tag : null;
+
+        if (txTag is long la && tyTag is long lb)
+        {
+            result = la.CompareTo(lb);
+        }
+        else if (txTag is int ia && tyTag is int ib)
+        {
+            result = ia.CompareTo(ib);
+        }
+        else
+        {
+            string sx = SortColumn < lx.SubItems.Count ? lx.SubItems[SortColumn].Text : "";
+            string sy = SortColumn < ly.SubItems.Count ? ly.SubItems[SortColumn].Text : "";
+            result = StringComparer.OrdinalIgnoreCase.Compare(sx, sy);
+        }
+
+        if (result == 0 && SortColumn != 0)
+        {
+            result = StringComparer.OrdinalIgnoreCase.Compare(lx.Text, ly.Text);
+        }
+
+        return Order == SortOrder.Descending ? -result : result;
     }
 }
 

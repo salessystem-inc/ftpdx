@@ -1,5 +1,5 @@
 ================================================================================
-  FTPDX v0.4.1 - User Manual (English)
+  FTPDX v0.5.2 - User Manual (English)
   Japanese Manual: README.txt
   Lightweight, Resilient Parallel FTP/FTPS Client for Windows
 ================================================================================
@@ -13,8 +13,10 @@ connections.
 Key Highlights:
   - Parallel worker pool (1-16 connections) reusing connections for fast transfers
   - 30-second Keep-Alive (NOOP) + automatic reconnect on dropped/half-open sockets
-  - Selective folder extraction download (e.g. download only 'data' subfolders
-    across multiple selected remote folders)
+  - Exclusive check gating (Local = Upload only / Remote = Download only) +
+    top-level Transfer Preview + mandatory Upload confirmation dialog
+  - Selective folder extraction download (off/empty by default; separate
+    multiple folder names with '/' e.g. data/images)
   - Atomic downloads via .ftpdxtmp + same-size resume skip
   - Error-code aware exponential backoff, HTTP/FTP 421 dynamic throttling, and
     one-click retry of failed files
@@ -55,19 +57,29 @@ Build Steps:
   3. Click "Import INI" to migrate hosts from FFFTP's ffftp.ini, or "Export INI"
      to save your bookmarks in FFFTP-compatible INI format.
 
-[Step 3: Selective Folder Extraction Download]
+[Step 3: Download / Selective Folder Extraction Download]
   1. Set your local destination folder in the left pane (you can drag & drop
      any folder directly from Windows Explorer onto the left pane).
-  2. Check one or more remote folders in the right pane.
-  3. Enable "Extract folders only" and enter target folder name(s) such as
-     "data" or "data, images" (uncheck for standard full download).
-  4. Set Workers (4-6 recommended) and click "Download (Host->Local)".
+  2. Check one or more remote items in the right pane.
+     * Checking Remote items enables ONLY Download (Upload is grayed out).
+  3. To extract specific subfolders only, check "Extract folders only" and
+     enter folder names separated by '/' or other invalid filename characters
+     (e.g. "data/images/logs"). Off and empty by default for full downloads.
+  4. Click "Preview" next to "Skip same-size files" to inspect top-level
+     folders, file counts, skip counts, sizes, and destinations beforehand.
+  5. Click "Download (Host->Local)" to start immediately without confirmation.
 
 [Step 4: Upload]
-  - Method A: Check or select files/folders in the left pane, open the target
-    remote folder in the right pane, and click "Upload (Local->Host)".
-  - Method B: Drag & drop files or folders from Explorer directly onto the
-    right pane for immediate parallel upload.
+  - Method A: Check items in the left pane (Upload becomes enabled while
+    Download is grayed out), optionally click "Preview", then click
+    "Upload (Local->Host)" and confirm OK on the confirmation prompt.
+    * If a file with the same name already exists on the remote server, an
+      FFFTP-style overwrite dialog appears comparing local vs remote size and
+      modified time (Overwrite / Skip / Skip All / Cancel Transfer).
+    * Check "Overwrite without asking in the future" to skip future prompts;
+      re-enable anytime under Commands -> Confirm Before Overwriting on Upload.
+  - Method B: Drag & drop files or folders from Explorer onto the right pane
+    and confirm OK on the upload confirmation dialog.
 
 4. Theme & Multi-Language Switching
 --------------------------------------------------------------------------------

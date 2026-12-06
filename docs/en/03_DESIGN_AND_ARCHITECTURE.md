@@ -42,7 +42,7 @@ FTPDX separates concerns into three clean layers: UI (Presentation), Transfer En
 |---|---|---|
 | `Program` | `Program.cs` | Legacy codepage registration, global unhandled exception hooks, app startup |
 | `MainForm` | `MainForm.cs` | Layout, live theme/language switching, shortcuts, re-entrancy guards, 100ms UI updates |
-| `FtpTransferEngine` | `FtpTransferEngine.cs` | FTP/FTPS sessions, profile caching, Keep-Alive, recursive extraction, parallel pool, retries |
+| `FtpTransferEngine` | `FtpTransferEngine.cs` | FTP/FTPS sessions, profile caching, Keep-Alive, multi-delimiter recursive extraction, top-level transfer preview, parallel pool, retries |
 | `BookmarkManager` / `FtpBookmark` | `BookmarkManager.cs` | Atomic JSON persistence, DPAPI encryption/decryption, tiered prefix filtering |
 | `FfftpIniMigrator` | `FfftpIniMigrator.cs` | FFFTP/FTPDX INI parsing/writing, encoding auto-detection, 0C/0A password crypto |
 | `LocalizationManager` | `LocalizationManager.cs` | Built-in `ja`/`en` dictionaries, external `lang/*.json` loading, validation, import & template export |
@@ -63,6 +63,6 @@ FTPDX separates concerns into three clean layers: UI (Presentation), Transfer En
 
 ## 4. Roadmap
 
-- **SFTP (SSH File Transfer Protocol)**: v0.4.1 targets FTP / FTPS; SFTP can be added via `SSH.NET` behind a unified transfer interface.
+- **SFTP (SSH File Transfer Protocol)**: v0.5.2 targets FTP / FTPS; SFTP can be added via `SSH.NET` behind a unified transfer interface.
 - **Persistent Transfer Queue**: Save pending jobs to JSON for cross-restart resumption.
 - **Community Language Packs**: Expand built-in/community JSON packs under `lang/`.

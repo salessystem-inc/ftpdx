@@ -5,7 +5,7 @@
 # FTPDX システム全体仕様書
 
 - **プロダクト名**: FTPDX
-- **バージョン**: v0.4.1
+- **バージョン**: v0.5.2
 - **作成者**: salessystem-inc
 - **リポジトリ**: https://github.com/salessystem-inc/ftpdx
 - **対象OS**: Windows 10 / Windows 11 (x64 / ARM64 / x86)
@@ -104,8 +104,8 @@ ftpdx/
 | `EncryptedPassword` | string | Windows DPAPIで暗号化されたパスワードのBase64文字列 |
 | `Encryption` | int | `0`: Auto, `1`: PlainFtp, `2`: ExplicitFtps, `3`: ImplicitFtps |
 | `AllowInvalidCert` | bool | 自己署名証明書等の証明書検証エラーを許容するか（既定: `true`） |
-| `EnableFolderFilter` | bool | 特定フォルダ抽出モードのON/OFF（既定: `true`） |
-| `FilterFolder` | string | 抽出対象フォルダ名（カンマ区切り複数指定可、既定: `"data"`） |
+| `EnableFolderFilter` | bool | 特定フォルダ抽出モードのON/OFF（既定: `false`） |
+| `FilterFolder` | string | 抽出対象フォルダ名（`/` 等ファイル名禁止文字で複数指定可、既定: `""`） |
 | `Workers` | int | 並列ワーカー数（1〜16、既定: 5） |
 | `LocalDir` | string | ローカル初期パス |
 | `InitialRemoteDir` | string | リモート初期パス（既定: `"/"`） |
@@ -114,16 +114,17 @@ ftpdx/
 
 | フィールド名 | 型 | 既定値 | 説明 |
 |---|---|---|---|
-| `SettingsVersion` | int | `2` | 設定マイグレーション用バージョン |
+| `SettingsVersion` | int | `3` | 設定マイグレーション用バージョン |
 | `ThemeName` | string | `"Light"` | `"Light"`（既定）または `"Dark"` |
 | `LanguageCode` | string | `"ja"` | 選択中の言語コード（`"ja"`, `"en"`, または外部JSONの `code`） |
 | `WindowWidth` | int | `1280` | 終了時の通常ウィンドウ幅 |
 | `WindowHeight` | int | `800` | 終了時の通常ウィンドウ高さ |
 | `LastLocalDir` | string | `""` | 最終表示ローカルパス |
-| `EnableFolderFilter` | bool | `true` | 特定フォルダ抽出モードのON/OFF |
-| `LastFilterFolders` | string | `"data"` | 最終入力の抽出フォルダ名 |
+| `EnableFolderFilter` | bool | `false` | 特定フォルダ抽出モードのON/OFF |
+| `LastFilterFolders` | string | `""` | 最終入力の抽出フォルダ名 |
 | `DefaultWorkers` | int | `5` | 最終設定の並列数 |
 | `SkipSameSize` | bool | `true` | 同サイズスキップ設定 |
+| `AlwaysOverwriteOnUpload` | bool | `false` | アップロード時の上書き確認を省略するか（既定: `false`＝毎回確認） |
 
 ### 4.3 外部言語パック (`lang\*.json` / `%AppData%\FTPDX\lang\*.json`)
 ```json
@@ -131,7 +132,7 @@ ftpdx/
   "code": "ko",
   "name": "한국어",
   "author": "Contributor Name",
-  "version": "0.4.1",
+  "version": "0.5.2",
   "strings": {
     "menu.conn": "연결(&C)"
   }

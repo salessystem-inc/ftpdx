@@ -6,6 +6,54 @@
 
 All notable changes to **FTPDX** are documented in this file.
 
+## [v0.5.2] - 2026-12-06
+
+### Added
+- **FFFTP-Style Per-File Upload Overwrite Confirmation (`FtpTransferEngine.cs` / `MainForm.cs` / `AppSettings.cs`)**:
+  - When uploading a file that already exists on the remote FTP server, displays a confirmation dialog comparing local vs remote size and modified timestamp (`Overwrite`, `Skip`, `Skip All`, `Cancel Transfer`).
+  - Includes an **"Overwrite without asking in the future"** checkbox persisted to `settings.json` (`AlwaysOverwriteOnUpload`), and a toggleable menu item (`Commands → Confirm Before Overwriting on Upload`) to re-enable prompts anytime.
+  - Serializes prompts across parallel workers via `SemaphoreSlim` so multiple workers never pop duplicate dialogs and immediately honor "Overwrite without asking", "Skip All", or "Cancel Transfer".
+
+### Fixed (Critical Data-Loss & Unintended Overwrite Prevention)
+- **Prevented silent file loss from Windows case/sanitization collisions on download (`FtpTransferEngine.cs`)**:
+  - Automatically detects distinct remote files mapping to the same case-insensitive Windows local path (e.g. `README.txt` and `readme.txt` on Linux servers) and disambiguates them (`name (2).ext`) consistently in both Preview and Download.
+- **Prevented silent remote file overwrite during `Rename` (`MainForm.cs` / `FtpTransferEngine.cs`)**:
+  - Checks target existence via `RemoteItemExistsAsync` before renaming on POSIX FTP servers, blocking accidental overwrites; also blocks `.` and `..` names in mkdir/rename.
+- **Guarded missing local upload sources & local file/directory conflicts (`FtpTransferEngine.cs`)**:
+  - Verifies local file existence before upload, detects local file/directory collisions before download move, and logs warnings when multi-path uploads share a duplicate remote target.
+- **Hardened destructive confirmation defaults (`MainForm.cs`)**:
+  - Set `MessageBoxDefaultButton.Button2` (`No`) on remote delete, bookmark delete, and in-progress transfer exit prompts to prevent accidental Enter confirmation.
+- **Protected bookmark data with rolling `.bak` backups & corrupt-file recovery (`BookmarkManager.cs` / `AppSettings.cs`)**:
+  - Copies `bookmarks.json` to `.bak` before saving, preserves corrupted JSON as `.corrupt.<timestamp>`, automatically recovers from `.bak`, and uses unique GUID temp files for atomic saves.
+
+## [v0.5.1] - 2026-12-06
+
+### Fixed
+- **Fixed WinForms `ListView` double-click accidentally toggling checkboxes (`ThemeManager.cs`)**: Intercepted `WM_LBUTTONDBLCLK` in `BufferedListView.WndProc` so double-clicking a folder or file label opens/navigates cleanly without toggling its checkbox or unexpectedly clearing checks in the opposite pane. Also blocked `..` parent item checking directly in `OnItemCheck`.
+- **Fixed Windows Explorer freezing during right-pane D&D upload confirmation (`MainForm.cs`)**: Deferred `ExecuteUploadAsync` via `BeginInvoke` inside `_lvRemote.DragDrop` so the OLE drop operation returns immediately to Explorer before the modal confirmation prompt opens.
+- **Added live scan progress to Upload Preview & eliminated redundant rescans (`FtpTransferEngine.cs` / `MainForm.cs`)**: Wired `onScanProgress` into `BuildUploadPreviewAsync` and reused pre-scanned jobs via `ExecutePreparedUploadAsync` (while still enforcing the mandatory upload confirmation dialog).
+- **Accurate matched filter folder badges in Download Preview (`FtpTransferEngine.cs`)**: Only shows matched filter subfolder names when at least one file was actually found inside them.
+- **Hardened connection re-entrancy & UI edge cases (`MainForm.cs`)**: Added `_isConnecting` guard, truncated long folder filter labels on the Download button (>20 chars with `…`), fixed drive-root display (e.g. `D:\`) in upload confirmation, and immediately grayed out Cancel upon click.
+
+### Improved
+- **Enhanced Transfer Preview dialog (`MainForm.cs` / `ThemeManager.cs`)**: Added dynamic summary text wrapping on window resize and column-click sorting (numeric & text via `GenericListViewSorter`) on both Top-Level Summary and File List tabs.
+
+## [v0.5.0] - 2026-12-06
+
+### Added
+- **Exclusive Local / Remote Check Gating for Transfer Buttons**:
+  - Checking items in the Local (left) pane automatically clears Remote checks and enables **Upload only** (Download is visually grayed out).
+  - Checking items in the Remote (right) pane automatically clears Local checks and enables **Download only** (Upload is visually grayed out).
+- **Top-Level Transfer Preview Feature**:
+  - Added a **Preview** button right next to "Skip same-size files" (also accessible under the Commands menu).
+  - Previews upload or download targets grouped by top-level folders/files (name, matched filter subfolders, type, file count, skip count, total size, destination path) plus a detailed File List tab (first 2,000 files), with direct transfer launch (downloads reuse scanned jobs without rescanning).
+- **Mandatory Upload Confirmation Dialog**:
+  - Prompts "Are you sure you want to upload the selected folders and files?" (defaulting to Cancel) before any upload (button, menu, context menu, drag & drop, or preview launch). Downloads proceed immediately without confirmation.
+
+### Changed
+- **General-Purpose Defaults for Folder Extraction**: "Extract folders only" now defaults to unchecked with an empty folder name field (includes `AppSettings` v3 migration for default v0.4.x profiles, plus updated `FtpBookmark` and INI import defaults).
+- **Slash & Invalid-Character Multi-Folder Delimiters**: Multiple folder names in "Extract folders only" can now be separated by `/` or any invalid Windows filename character (`/`, `\`, `|`, `:`, `*`, `?`, `<`, `>`) as well as `,`, `;`, `、` (e.g. `data/images/logs`).
+
 ## [v0.4.1] - 2026-12-06
 
 ### Fixed
