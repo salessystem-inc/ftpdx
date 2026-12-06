@@ -6,6 +6,36 @@
 
 All notable changes to **FTPDX** are documented in this file.
 
+## [v0.7.3] - 2026-12-07
+
+### Security & Critical Fixes (All 6 P1 Findings)
+- **[P1-01] Blocked cross-server retry of failed transfers (`FtpTransferEngine.cs`, `MainForm.cs`)**:
+  - Attached `SiteKey`, `Host`, `Port`, `User`, and `SessionId` to `FailedTransferItem`, scoped failed lists per site (`_failedItemsBySite`), cleared visible failures on disconnect, and strictly enforced site matching before retrying.
+- **[P1-02] Prevented bookmark/host mismatch while connected (`MainForm.cs`, `FtpTransferEngine.cs`)**:
+  - Locked connection inputs and bookmark switching while connected or transferring, displayed the actual connected target (`user@host:port`) in upload, preview, rename, and delete dialogs, and anchored backup site labels to the actual connected server.
+- **[P1-03] Atomic safe upload to prevent remote file corruption on drops (`FtpTransferEngine.cs`)**:
+  - Implemented `UploadFileAtomicSafeAsync`: uploads to `.ftpdxtmp`, verifies size, renames into place, and falls back to `.ftpdxold` staging with automatic rollback on servers that reject direct overwrite-renames.
+- **[P1-04] Enabled TLS certificate verification by default (`MainForm.cs`, `BookmarkManager.cs`, `FtpTransferEngine.cs`, `FfftpIniMigrator.cs`)**:
+  - Changed default `AllowInvalidCert` from `true` to `false` for new connections, bookmarks, and INI imports while preserving existing saved bookmarks.
+- **[P1-05] Defended against junction/symlink out-of-root writes across all paths (`FtpTransferEngine.cs`, `installer/InstallerEngine.cs`)**:
+  - Added `ValidateNoReparsePointInPathHierarchy` across downloads, pre-upload backups, and installer/uninstaller file operations.
+- **[P1-06] Eliminated weak default-key password exports (`MainForm.cs`, `FfftpIniMigrator.cs`)**:
+  - Defaulted INI export to excluding passwords; including passwords now requires a custom master password or explicit opt-in to FFFTP fixed-key compatibility mode.
+
+### Fixed & Improved (All 13 P2 + 4 P3 Findings)
+- **[P2-07 / P2-08]** Added backup `manifest.json` (original remote paths, relative backup paths, SHA-256, rename flags) + `transfer_result.json`, and pre-overwrite change detection with automatic re-backup.
+- **[P2-09]** Added 3-state remote existence checks (`Exists` / `NotFound` / `Unknown`) so indeterminate server responses fail safely instead of treating existing files as new.
+- **[P2-10]** Tracked and surfaced directory scan failures (550, access denied, max depth, timeouts) in final failure counts and the Failed Transfers list.
+- **[P2-11]** Blocked directly selected symlink/junction roots and re-verified `ReparsePoint` right before upload.
+- **[P2-12]** Added unified `JobLifecycleState` tracking so canceled or auth-stopped transfers never lose in-flight or pending jobs.
+- **[P2-13]** Separated user input normalization (`NormalizeRemotePath`) from exact server path validation (`ValidateExactRemotePath`), preserving trailing spaces while rejecting control characters (`CR`/`LF`/`NUL`) with exceptions.
+- **[P2-14]** Locked established Explicit/Implicit FTPS encryption modes per session to block plaintext downgrade on reconnects or workers.
+- **[P2-15]** Updated `FluentFTP` to `52.1.0` (socket-timeout crash fix, improved existence checks, improved reconnect stability).
+- **[P2-16]** Moved local upload enumeration off the UI thread (`Task.Run`) with live scan progress and cancellation support.
+- **[P2-17]** Added cross-process `Mutex` locking, reload-and-merge atomic operations (`UpsertAtomic` / `DeleteAtomic` / `ImportAtomic`), and valid-JSON-only `.bak` rotation in `BookmarkManager`.
+- **[P2-18 / P2-19]** Upgraded `InstallerEngine` to transactional staging with full rollback on install failure, strict manifest write checks, and verified deletion tracking that preserves Windows Apps & Features registration if core files remain locked.
+- **[P3-20 / 21 / 22 / 25]** Forced final progress bar sync on completion, wired `IProgress<FtpProgress>` for real-time large-file throughput/progress, unified secret masking via `LogSanitizer`, and added `THIRD_PARTY_NOTICES.md`.
+
 ## [v0.7.2] - 2026-12-07
 
 ### Fixed

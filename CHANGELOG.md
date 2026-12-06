@@ -6,6 +6,39 @@
 
 **FTPDX** のバージョン別変更履歴です。
 
+## [v0.7.3] - 2026-12-07
+
+### Security & Critical Fixes (P1: 6件一括修正)
+- **【P1-01】別サーバーへの失敗ファイル誤再送を完全遮断 (`FtpTransferEngine.cs` / `MainForm.cs`)**:
+  - `FailedTransferItem` へ `SiteKey` / `Host` / `Port` / `User` / `SessionId` を記録し、失敗リストをサイト別（`_failedItemsBySite`）に管理。切断時は表示リストをクリアし、別サーバー接続中に元の接続先と異なる失敗ジョブの再試行を構造的にブロック。
+- **【P1-02】接続中のブックマーク／接続先変更による取り違え誤転送を防止 (`MainForm.cs` / `FtpTransferEngine.cs`)**:
+  - 接続中・転送中は接続設定入力欄およびブックマーク切替をロックし、アップロード確認・転送プレビュー・リモート改名・削除確認ダイアログへ**実際の接続先（`user@host:port`）**を明示。バックアップ先サイト名も実際の接続先から決定するよう統一。
+- **【P1-03】アップロード通信断による既存ファイル破損を防止するアトミック安全アップロード (`FtpTransferEngine.cs`)**:
+  - `UploadFileAtomicSafeAsync` を実装し、一時ファイル（`.<name>.<id>.ftpdxtmp`）へ送信→サイズ整合検証→`Rename` で本ファイルへ切替（直接置換不可サーバーでは `.ftpdxold` 退避＋切替失敗時の自動ロールバック付き）する方式へ刷新。
+- **【P1-04】TLS 証明書検証をデフォルト有効化 (`MainForm.cs` / `BookmarkManager.cs` / `FtpTransferEngine.cs` / `FfftpIniMigrator.cs`)**:
+  - 新規接続・新規ブックマーク・INI インポート時の `AllowInvalidCert` 既定値を `false`（証明書検証 ON）へ変更（既存保存ブックマークの設定は破壊せず維持）。
+- **【P1-05】ジャンクション／シンボリックリンク経由の範囲外書き込みを全経路で防御 (`FtpTransferEngine.cs` / `installer/InstallerEngine.cs`)**:
+  - ダウンロード・事前バックアップ・インストーラー／アンインストーラーの全ファイル操作で親階層の `ReparsePoint` を検証する `ValidateNoReparsePointInPathHierarchy` を導入。
+- **【P1-06】INI エクスポート時の固定鍵によるパスワード出力リスクを解消 (`MainForm.cs` / `FfftpIniMigrator.cs`)**:
+  - INI 出力の既定を「パスワードを含めない」に変更。パスワードを含める場合は任意のマスターパスワード入力を必須化し、FFFTP 既定固定鍵は明示的同意チェック付きの互換モードへ分離。
+
+### Fixed & Improved (P2: 13件 + P3: 4件)
+- **【P2-07 / P2-08】バックアップの復元マニフェスト出力＆上書き直前の変更検知・再退避 (`FtpTransferEngine.cs`)**:
+  - スナップショットごとに `manifest.json`（元リモートパス・相対退避パス・サイズ・SHA-256・Windows変換有無）および `transfer_result.json` を自動出力。さらに上書き直前にリモート変更有無を再検証し、変更・新規作成を検知した場合は自動再退避を実行。
+- **【P2-09】3状態ファイル存在確認 (`RemoteFileExistence`: `Exists` / `NotFound` / `Unknown`)**: サーバー異常・権限エラー等で確認不能な場合に新規ファイルと誤認せず安全停止。
+- **【P2-10】探索失敗（550・アクセス拒否・最大階層超過・タイムアウト）を最終エラー件数＆失敗一覧へ正確に反映**。
+- **【P2-11】直接選択したルートファイル／フォルダおよびアップロード直前にも `ReparsePoint` 検査を追加**。
+- **【P2-12】全ジョブのライフサイクル状態を一元管理 (`JobLifecycleState`)**: キャンセル・認証停止時にもワーカー内中断ジョブや未着手ジョブの消失をゼロ化。
+- **【P2-13】正確なリモートパス検証 (`ValidateExactRemotePath`)**: ユーザー入力正規化とサーバー取得パス検証を分離し、末尾空白を含む Linux ファイル名等を改変せず、制御文字（CR/LF/NUL）は黙って除去せず例外拒否。
+- **【P2-14】FTPS 再接続・ワーカー接続時の暗号化モード固定**: 確立済み Explicit/Implicit FTPS セッションからの平文ダウングレードを完全遮断。
+- **【P2-15】`FluentFTP` を `52.1.0` へ更新**（ソケットタイムアウトクラッシュ修正・存在確認改善・自動再接続改善を取り込み）。
+- **【P2-16】通常アップロードのローカルファイル列挙をバックグラウンドスレッド（`Task.Run`）へ移行**し、大量ファイル／NAS 走査時の UI フリーズを解消。
+- **【P2-17】複数起動時のブックマーク消失を防止 (`BookmarkManager.cs`)**: プロセス間 `Mutex`（`Local\FTPDX.Bookmarks.Lock`）・保存直前リロード差分マージ（`UpsertAtomic` / `DeleteAtomic` / `ImportAtomic`）・正常 JSON 時のみ `.bak` 更新を実装。
+- **【P2-18 / P2-19】インストーラーのステージング＋ロールバック＆アンインストール失敗検知 (`installer/InstallerEngine.cs`)**:
+  - ステージング展開→検証→既存ファイル退避→切替→失敗時旧バージョン復元を実装し、`install_manifest.txt` 書き込み失敗もエラー扱い化。
+  - アンインストール時の削除失敗を集計し、主要ファイルの削除に失敗した場合は Windows アプリ一覧の登録を維持してエラーを通知。
+- **【P3-20 / 21 / 22 / 25】完了時プログレスバー確定反映、`IProgress<FtpProgress>` による大容量転送中のリアルタイム進捗・速度更新、共通 `LogSanitizer` による UI ログ＆エラーログの機密マスキング統一、`THIRD_PARTY_NOTICES.md` 追加**。
+
 ## [v0.7.2] - 2026-12-07
 
 ### Fixed

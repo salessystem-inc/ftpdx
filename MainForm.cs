@@ -15,7 +15,7 @@ namespace FTPDX;
 
 public class MainForm : Form
 {
-    private const string AppVersion = "v0.7.2";
+    private const string AppVersion = "v0.7.3";
 
     private readonly FtpTransferEngine _engine = new();
     private CancellationTokenSource? _transferCts;
@@ -26,6 +26,8 @@ public class MainForm : Form
     private string _currentLocalPath = "";
     private string _currentRemotePath = "/";
     private string _connectedHostLabel = "";
+    private string _connectedBookmarkName = "";
+    private readonly Dictionary<string, List<FailedTransferItem>> _failedItemsBySite = new(StringComparer.OrdinalIgnoreCase);
     private string _lastConnectionState = "Disconnected";
     private FtpListItem[] _cachedRemoteItems = Array.Empty<FtpListItem>();
     private List<FtpBookmark> _bookmarks = new();
@@ -124,7 +126,7 @@ public class MainForm : Form
     private readonly Button _btnTogglePass;
     private Label _lblEncryption = null!;
     private readonly ComboBox _cmbEncryption = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 158, Anchor = AnchorStyles.Left };
-    private readonly CheckBox _chkAllowInvalidCert = new() { AutoSize = true, Checked = true, Anchor = AnchorStyles.Left };
+    private readonly CheckBox _chkAllowInvalidCert = new() { AutoSize = true, Checked = false, Anchor = AnchorStyles.Left };
     private readonly Button _btnConnect;
     private readonly Button _btnDisconnect;
     private readonly Label _lblConnBadge = new() { AutoSize = true, Anchor = AnchorStyles.Left };
@@ -1379,6 +1381,12 @@ public class MainForm : Form
 
     private string GetCurrentBackupSiteLabel()
     {
+        if (_engine.IsConfigured)
+        {
+            if (!string.IsNullOrWhiteSpace(_connectedBookmarkName)) return _connectedBookmarkName;
+            string activeHost = _engine.ActiveConnectionInfo?.Host ?? "";
+            if (!string.IsNullOrWhiteSpace(activeHost)) return activeHost;
+        }
         if (_cmbBookmarks.SelectedItem is FtpBookmark bm && !string.IsNullOrWhiteSpace(bm.Name))
         {
             return bm.Name.Trim();
@@ -1587,20 +1595,33 @@ public class MainForm : Form
         _btnUpload.Enabled = canUpload;
         _btnDownload.Enabled = canDownload;
         _btnPreview.Enabled = canPreview;
-        _btnConnect.Enabled = !busy;
-        _btnImportIni.Enabled = !busy;
-        _btnDisconnect.Enabled = !busy && connected;
-        _btnRetryFailed.Enabled = !busy && configured && _failedItems.Count > 0;
+        // P1-02: 接続中・転送中は接続先取り違えを防ぐため、接続先設定とブックマーク切替をロック（切断後に変更可能）
+        bool canEditConnection = !busy && !configured;
+        _txtBookmarkSearch.Enabled = canEditConnection;
+        _cmbBookmarks.Enabled = canEditConnection;
+        _txtHost.Enabled = canEditConnection;
+        _numPort.Enabled = canEditConnection;
+        _txtUser.Enabled = canEditConnection;
+        _txtPass.Enabled = canEditConnection;
+        _cmbEncryption.Enabled = canEditConnection;
+        _chkAllowInvalidCert.Enabled = canEditConnection;
+
+        _btnConnect.Enabled = !busy && !configured;
+        _btnImportIni.Enabled = !busy && !configured;
+        _btnDisconnect.Enabled = !busy && (connected || configured);
+        bool hasMatchingFailed = configured && _failedItems.Count > 0 &&
+            _failedItems.All(f => string.IsNullOrEmpty(f.SiteKey) || string.Equals(f.SiteKey, _engine.ActiveSiteKey, StringComparison.OrdinalIgnoreCase));
+        _btnRetryFailed.Enabled = !busy && hasMatchingFailed;
         _btnCancel.Enabled = _isTransferring;
 
-        _miConnConnect.Enabled = !busy;
-        _miConnDisconnect.Enabled = !busy && connected;
-        _miConnImportIni.Enabled = !busy;
+        _miConnConnect.Enabled = !busy && !configured;
+        _miConnDisconnect.Enabled = !busy && (connected || configured);
+        _miConnImportIni.Enabled = !busy && !configured;
         _miCmdUpload.Enabled = canUpload;
         _miCmdDownload.Enabled = canDownload;
         _miCmdPreview.Enabled = canPreview;
         _miCmdCancel.Enabled = _isTransferring;
-        _miCmdRetry.Enabled = !busy && configured && _failedItems.Count > 0;
+        _miCmdRetry.Enabled = !busy && hasMatchingFailed;
         _miCmdMkdir.Enabled = !busy && configured;
 
         if (_ctxLocalUpload != null) _ctxLocalUpload.Enabled = canUpload;
@@ -2298,14 +2319,30 @@ public class MainForm : Form
         {
             var enc = (EncryptionOption)Math.Clamp(_cmbEncryption.SelectedIndex, 0, 3);
             var info = new FtpConnectionInfo(host, (int)_numPort.Value, _txtUser.Text.Trim(), _txtPass.Text, enc, _chkAllowInvalidCert.Checked);
-            _connectedHostLabel = $"{info.Host}:{info.Port}";
+            _connectedHostLabel = string.IsNullOrWhiteSpace(info.User) ? $"{info.Host}:{info.Port}" : $"{info.User}@{info.Host}:{info.Port}";
+            _connectedBookmarkName = _cmbBookmarks.SelectedItem is FtpBookmark activeBm && !string.IsNullOrWhiteSpace(activeBm.Name)
+                ? activeBm.Name.Trim()
+                : info.Host;
             await _engine.ConnectAsync(info, EnqueueLog, CancellationToken.None);
+
+            // P1-01: 接続先サイト固有の失敗リストを復元（別サーバーの失敗ジョブを混在させない）
+            string siteKey = _engine.ActiveSiteKey;
+            var siteFailures = _failedItemsBySite.TryGetValue(siteKey, out var savedList)
+                ? new List<FailedTransferItem>(savedList)
+                : new List<FailedTransferItem>();
+            RenderFailedList(siteFailures);
+
             string initPath = string.IsNullOrWhiteSpace(_txtRemotePath.Text) ? "/" : _txtRemotePath.Text.Trim();
             await LoadRemoteDirectoryAsync(initPath);
         }
         catch (Exception ex)
         {
             _connectedHostLabel = "";
+            _connectedBookmarkName = "";
+            _cachedRemoteItems = Array.Empty<FtpListItem>();
+            _lvRemote.Items.Clear();
+            UpdateRemoteSummary();
+            RenderFailedList(new List<FailedTransferItem>());
             EnqueueLog($"[Connection Error] {ex.Message}");
             MessageBox.Show(this, T("msg.connect_err", ex.Message), T("msg.connect_err_title"), MessageBoxButtons.OK, MessageBoxIcon.Error);
         }
@@ -2320,10 +2357,13 @@ public class MainForm : Form
     {
         if (_isTransferring) return;
         _connectedHostLabel = "";
+        _connectedBookmarkName = "";
         await _engine.DisconnectAsync();
         _cachedRemoteItems = Array.Empty<FtpListItem>();
         _lvRemote.Items.Clear();
         UpdateRemoteSummary();
+        // P1-01: 切断時は表示中の失敗リストをクリア（サイト別履歴は _failedItemsBySite に保持）
+        RenderFailedList(new List<FailedTransferItem>());
         SyncActionMenuStates();
         EnqueueLog("Disconnected from server.");
     }
@@ -2448,9 +2488,13 @@ public class MainForm : Form
                 : T("backup.confirm_unset"))
             : T("backup.confirm_off");
 
+        string actualTarget = string.IsNullOrWhiteSpace(_engine.ActiveConnectionDisplay)
+            ? _connectedHostLabel
+            : _engine.ActiveConnectionDisplay;
+
         var dr = MessageBox.Show(
             this,
-            T("msg.upload_confirm_body", _currentRemotePath, localPaths.Length, sb.ToString().TrimEnd(), backupStatus),
+            T("msg.upload_confirm_body", $"{actualTarget}  {_currentRemotePath}", localPaths.Length, sb.ToString().TrimEnd(), backupStatus),
             T("msg.upload_confirm_title"),
             MessageBoxButtons.OKCancel,
             MessageBoxIcon.Question,
@@ -2796,7 +2840,9 @@ public class MainForm : Form
                 UpdateProgressCounters,
                 _transferCts.Token,
                 backupConfig,
-                UpdateBackupCounters);
+                UpdateBackupCounters,
+                localBaseRootDir: _currentLocalPath,
+                remoteBaseForManifest: _currentRemotePath);
 
             FinishTransfer(T("msg.label_upload"), res);
             await LoadRemoteDirectoryAsync(_currentRemotePath);
@@ -2831,7 +2877,8 @@ public class MainForm : Form
                 overwritePolicy: null,
                 EnqueueLog,
                 UpdateProgressCounters,
-                _transferCts.Token);
+                _transferCts.Token,
+                localBaseRootDir: _currentLocalPath);
 
             FinishTransfer(T("msg.label_download"), res);
             LoadLocalDirectory(_currentLocalPath);
@@ -2878,9 +2925,15 @@ public class MainForm : Form
                     : T("backup.preview_unset"))
                 : T("backup.preview_off"))
             : "";
+        string connSuffix = !string.IsNullOrWhiteSpace(_engine.ActiveConnectionDisplay)
+            ? $" ({_engine.ActiveConnectionDisplay})"
+            : "";
+        string scanWarnLine = preview.ScanErrorCount > 0
+            ? T("preview.scan_errors", preview.ScanErrorCount)
+            : "";
         string summaryText = preview.IsUpload
-            ? T("preview.summary_upload", preview.DestinationRoot, preview.TopEntries.Count, preview.TotalFiles, FormatBytes(preview.TotalBytes)) + uploadBackupLine
-            : T("preview.summary_download", preview.DestinationRoot, filterLine, preview.TopEntries.Count, preview.TotalFiles, toDownloadCount, preview.SkipCount, FormatBytes(preview.TotalBytes));
+            ? T("preview.summary_upload", preview.DestinationRoot + connSuffix, preview.TopEntries.Count, preview.TotalFiles, FormatBytes(preview.TotalBytes)) + uploadBackupLine + scanWarnLine
+            : T("preview.summary_download", preview.DestinationRoot + connSuffix, filterLine, preview.TopEntries.Count, preview.TotalFiles, toDownloadCount, preview.SkipCount, FormatBytes(preview.TotalBytes)) + scanWarnLine;
 
         var summaryPanel = new FlowLayoutPanel
         {
@@ -3178,7 +3231,8 @@ public class MainForm : Form
             return;
         }
 
-        SetTransferUiState(true, scanning: false);
+        // P2-16: ローカル列挙をバックグラウンドで実行するためスキャン状態から開始
+        SetTransferUiState(true, scanning: true);
         _transferCts = new CancellationTokenSource();
         _transferWatch.Restart();
         try
@@ -3192,7 +3246,8 @@ public class MainForm : Form
                 UpdateProgressCounters,
                 _transferCts.Token,
                 backupConfig,
-                UpdateBackupCounters);
+                UpdateBackupCounters,
+                UpdateScanCounters);
 
             FinishTransfer(T("msg.label_upload"), res);
             await LoadRemoteDirectoryAsync(_currentRemotePath);
@@ -3214,6 +3269,26 @@ public class MainForm : Form
     private async Task RetryFailedAsync()
     {
         if (_isTransferring || !_engine.IsConfigured || _failedItems.Count == 0) return;
+
+        // P1-01: 別サーバーへの誤再送を構造的に禁止（接続先サイトの一致を必須検証）
+        string currentSiteKey = _engine.ActiveSiteKey;
+        var mismatched = _failedItems
+            .Where(f => !string.IsNullOrEmpty(f.SiteKey) &&
+                        !string.Equals(f.SiteKey, currentSiteKey, StringComparison.OrdinalIgnoreCase))
+            .ToList();
+        if (mismatched.Count > 0)
+        {
+            string origSite = string.IsNullOrWhiteSpace(mismatched[0].Host)
+                ? mismatched[0].SiteKey
+                : $"{mismatched[0].User}@{mismatched[0].Host}:{mismatched[0].Port}";
+            MessageBox.Show(
+                this,
+                T("msg.retry_site_mismatch", origSite, _engine.ActiveConnectionDisplay),
+                "FTPDX",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Warning);
+            return;
+        }
 
         var jobs = _failedItems.Select(f => f.Job).ToList();
         bool hasUpload = jobs.Any(j => j.IsUpload);
@@ -3237,7 +3312,9 @@ public class MainForm : Form
                 UpdateProgressCounters,
                 _transferCts.Token,
                 backupConfig,
-                UpdateBackupCounters);
+                UpdateBackupCounters,
+                localBaseRootDir: _currentLocalPath,
+                remoteBaseForManifest: _currentRemotePath);
 
             FinishTransfer(T("msg.label_retry"), res);
             LoadLocalDirectory(_currentLocalPath);
@@ -3316,6 +3393,11 @@ public class MainForm : Form
             return;
         }
 
+        // P3-20: 完了時のプログレスバー最終値を強制確定（100ms間引きによる途中止まりを防止）
+        _progressBar.Style = ProgressBarStyle.Continuous;
+        _progressBar.Maximum = Math.Max(1, total);
+        _progressBar.Value = Math.Clamp(total, _progressBar.Minimum, _progressBar.Maximum);
+
         string doneMsg = T("msg.transfer_done", label, res.Completed, res.Skipped, res.Failed, elapsed);
         if (res.BackupSummary is { Enabled: true, BackedUpCount: > 0 } bsum)
         {
@@ -3386,7 +3468,7 @@ public class MainForm : Form
         if (!_engine.IsConfigured || _isTransferring || _lvRemote.SelectedItems.Count == 0) return;
         if (_lvRemote.SelectedItems[0].Tag is not FtpListItem item) return;
 
-        string? newName = ShowInputDialog(T("msg.rename_title"), T("msg.rename_prompt"), item.Name);
+        string? newName = ShowInputDialog(T("msg.rename_title"), $"{T("msg.rename_prompt")}\n[{_engine.ActiveConnectionDisplay}]", item.Name);
         if (string.IsNullOrWhiteSpace(newName) || newName.Trim() == item.Name) return;
         string trimmed = newName.Trim();
         if (trimmed is "." or "..")
@@ -3433,7 +3515,7 @@ public class MainForm : Form
         bool isDir = item.Type == FtpObjectType.Directory;
         var dr = MessageBox.Show(
             this,
-            isDir ? T("msg.delete_confirm_dir", item.FullName) : T("msg.delete_confirm_file", item.FullName),
+            (isDir ? T("msg.delete_confirm_dir", item.FullName) : T("msg.delete_confirm_file", item.FullName)) + $"\n\n[{_engine.ActiveConnectionDisplay}]",
             T("msg.delete_confirm_title"),
             MessageBoxButtons.YesNo,
             MessageBoxIcon.Warning,
@@ -3532,12 +3614,23 @@ public class MainForm : Form
     // --- 進捗・状態更新 ---
     private void UpdateFailedList(List<FailedTransferItem> failures)
     {
+        string siteKey = _engine.ActiveSiteKey;
+        if (!string.IsNullOrEmpty(siteKey))
+        {
+            if (failures.Count > 0) _failedItemsBySite[siteKey] = new List<FailedTransferItem>(failures);
+            else _failedItemsBySite.Remove(siteKey);
+        }
+        RenderFailedList(failures);
+    }
+
+    private void RenderFailedList(List<FailedTransferItem> failures)
+    {
         _failedItems = failures;
         var items = failures.Select(f =>
         {
             var lvi = new ListViewItem(f.Job.IsUpload ? "UP" : "DL");
             lvi.SubItems.Add(f.Job.RemotePath);
-            lvi.SubItems.Add(f.ErrorMessage);
+            lvi.SubItems.Add(LogSanitizer.Sanitize(f.ErrorMessage));
             lvi.SubItems.Add(f.FailedAt.ToString("HH:mm:ss"));
             return lvi;
         }).ToArray();
@@ -3548,7 +3641,6 @@ public class MainForm : Form
         _lvFailed.EndUpdate();
 
         _tabFailed.Text = T("tab.failed", failures.Count);
-        _btnRetryFailed.Enabled = !_isTransferring && failures.Count > 0;
         SyncActionMenuStates();
     }
 
@@ -3588,7 +3680,7 @@ public class MainForm : Form
         SyncActionMenuStates();
     }
 
-    private void EnqueueLog(string message) => _logQueue.Enqueue($"[{DateTime.Now:HH:mm:ss}] {message}");
+    private void EnqueueLog(string message) => _logQueue.Enqueue($"[{DateTime.Now:HH:mm:ss}] {LogSanitizer.Sanitize(message)}");
 
     private void UpdateScanCounters(int foundCount, string currentDir)
     {
@@ -3905,6 +3997,7 @@ public class MainForm : Form
 
     private void ApplySelectedBookmark()
     {
+        if (_isTransferring || _engine.IsConfigured) return;
         if (_cmbBookmarks.SelectedItem is not FtpBookmark b) return;
         _suppressEncryptionPortHint = true;
         try
@@ -3984,17 +4077,11 @@ public class MainForm : Form
         };
         updatedItem.Password = _txtPass.Text;
 
-        var nextBookmarks = new List<FtpBookmark>(_bookmarks);
-        int existingIdx = nextBookmarks.FindIndex(b => b.Name.Equals(name, StringComparison.OrdinalIgnoreCase));
-        if (existingIdx >= 0) nextBookmarks[existingIdx] = updatedItem;
-        else nextBookmarks.Add(updatedItem);
-
         try
         {
-            BookmarkManager.Save(nextBookmarks);
-            _bookmarks = nextBookmarks;
+            _bookmarks = BookmarkManager.UpsertAtomic(updatedItem);
             RefreshBookmarkCombo(name);
-            EnqueueLog($"Bookmark saved (DPAPI): {name}");
+            EnqueueLog($"Bookmark saved (DPAPI, atomic merge): {name}");
         }
         catch (Exception ex)
         {
@@ -4008,15 +4095,12 @@ public class MainForm : Form
         if (MessageBox.Show(this, T("bm.del_confirm", b.Name), T("bm.del_confirm_title"), MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes)
             return;
 
-        var nextBookmarks = new List<FtpBookmark>(_bookmarks);
-        nextBookmarks.Remove(b);
         try
         {
-            BookmarkManager.Save(nextBookmarks);
-            _bookmarks = nextBookmarks;
+            _bookmarks = BookmarkManager.DeleteAtomic(b.Name);
             _cmbBookmarks.Text = "";
             RefreshBookmarkCombo();
-            EnqueueLog($"Bookmark deleted: {b.Name}");
+            EnqueueLog($"Bookmark deleted (atomic merge): {b.Name}");
         }
         catch (Exception ex)
         {
@@ -4081,36 +4165,8 @@ public class MainForm : Form
                 retryAttempt++;
             }
 
-            int added = 0;
-            int updated = 0;
-
-            List<FtpBookmark> nextBookmarks;
-            if (opt.Value.ReplaceAll)
-            {
-                nextBookmarks = new List<FtpBookmark>(res.Bookmarks);
-                added = res.Bookmarks.Count;
-            }
-            else
-            {
-                nextBookmarks = new List<FtpBookmark>(_bookmarks);
-                foreach (var incoming in res.Bookmarks)
-                {
-                    int existingIdx = nextBookmarks.FindIndex(b => b.Name.Equals(incoming.Name, StringComparison.OrdinalIgnoreCase));
-                    if (existingIdx >= 0)
-                    {
-                        nextBookmarks[existingIdx] = incoming;
-                        updated++;
-                    }
-                    else
-                    {
-                        nextBookmarks.Add(incoming);
-                        added++;
-                    }
-                }
-            }
-
-            BookmarkManager.Save(nextBookmarks);
-            _bookmarks = nextBookmarks;
+            var (savedBookmarks, added, updated) = BookmarkManager.ImportAtomic(res.Bookmarks, opt.Value.ReplaceAll);
+            _bookmarks = savedBookmarks;
             string? selectName = res.Bookmarks.FirstOrDefault()?.Name;
             RefreshBookmarkCombo(selectName);
 
@@ -4167,7 +4223,7 @@ public class MainForm : Form
 
         try
         {
-            FfftpIniMigrator.ExportToIni(sfd.FileName, _bookmarks, opt.Value.IncludePasswords, opt.Value.MasterPassword);
+            FfftpIniMigrator.ExportToIni(sfd.FileName, _bookmarks, opt.Value.IncludePasswords, opt.Value.MasterPassword, opt.Value.AllowDefaultWeakKey);
             EnqueueLog($"INI export complete ({_bookmarks.Count:N0}): {sfd.FileName}");
             MessageBox.Show(
                 this,
@@ -4297,7 +4353,7 @@ public class MainForm : Form
         return (rbReplace.Checked, chkGroup.Checked, txtMaster.Text);
     }
 
-    private (bool IncludePasswords, string MasterPassword)? ShowIniExportOptionsDialog(int count)
+    private (bool IncludePasswords, string MasterPassword, bool AllowDefaultWeakKey)? ShowIniExportOptionsDialog(int count)
     {
         using var form = new Form
         {
@@ -4305,7 +4361,7 @@ public class MainForm : Form
             AutoScaleMode = AutoScaleMode.Dpi,
             AutoSize = true,
             AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            MinimumSize = new Size(460, 0),
+            MinimumSize = new Size(490, 0),
             FormBorderStyle = FormBorderStyle.FixedDialog,
             StartPosition = FormStartPosition.CenterParent,
             MaximizeBox = false,
@@ -4322,24 +4378,25 @@ public class MainForm : Form
             AutoSize = true,
             AutoSizeMode = AutoSizeMode.GrowAndShrink,
             ColumnCount = 1,
-            RowCount = 5
+            RowCount = 6
         };
         root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        for (int r = 0; r < 5; r++) root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        for (int r = 0; r < 6; r++) root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
         var lblInfo = new Label
         {
             Text = T("ini.dlg_export_info", count),
             AutoSize = true,
-            MaximumSize = new Size(430, 0),
+            MaximumSize = new Size(460, 0),
             ForeColor = _theme.TextPrimary,
             Margin = new Padding(0, 0, 0, 10)
         };
+        // P1-06: 既定ではパスワードを含めず出力（安全側デフォルト）
         var chkPass = new CheckBox
         {
             Text = T("ini.dlg_export_pass"),
             AutoSize = true,
-            Checked = true,
+            Checked = false,
             ForeColor = _theme.TextPrimary,
             Margin = new Padding(0, 0, 0, 8)
         };
@@ -4347,19 +4404,40 @@ public class MainForm : Form
         {
             Text = T("ini.dlg_export_master"),
             AutoSize = true,
+            MaximumSize = new Size(460, 0),
             ForeColor = _theme.TextSecondary,
             Margin = new Padding(0, 0, 0, 4)
         };
         var txtMaster = new TextBox
         {
             UseSystemPasswordChar = true,
-            Width = 420,
+            Enabled = false,
+            Width = 450,
             Anchor = AnchorStyles.Left | AnchorStyles.Right,
             BackColor = _theme.BgInput,
             ForeColor = _theme.TextPrimary,
+            Margin = new Padding(0, 0, 0, 8)
+        };
+        var chkCompatWeak = new CheckBox
+        {
+            Text = T("ini.dlg_export_weak_compat"),
+            AutoSize = true,
+            Checked = false,
+            Enabled = false,
+            ForeColor = _theme.AccentWarning,
             Margin = new Padding(0, 0, 0, 12)
         };
-        chkPass.CheckedChanged += (_, _) => txtMaster.Enabled = chkPass.Checked;
+        void SyncExportPassInputs()
+        {
+            txtMaster.Enabled = chkPass.Checked;
+            chkCompatWeak.Enabled = chkPass.Checked && string.IsNullOrEmpty(txtMaster.Text);
+            if (!chkPass.Checked || !string.IsNullOrEmpty(txtMaster.Text))
+            {
+                chkCompatWeak.Checked = false;
+            }
+        }
+        chkPass.CheckedChanged += (_, _) => SyncExportPassInputs();
+        txtMaster.TextChanged += (_, _) => SyncExportPassInputs();
 
         var btnPanel = new FlowLayoutPanel
         {
@@ -4370,7 +4448,17 @@ public class MainForm : Form
             Margin = Padding.Empty
         };
         var ok = CreateButton(T("ini.dlg_export_ok"), bold: true, padH: 12);
-        ok.DialogResult = DialogResult.OK;
+        ok.Click += (_, _) =>
+        {
+            if (chkPass.Checked && string.IsNullOrEmpty(txtMaster.Text) && !chkCompatWeak.Checked)
+            {
+                MessageBox.Show(form, T("ini.dlg_export_master_required"), T("ini.dlg_export_title"), MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                txtMaster.Focus();
+                return;
+            }
+            form.DialogResult = DialogResult.OK;
+            form.Close();
+        };
         var cancel = CreateButton(T("common.cancel"), padH: 12);
         cancel.DialogResult = DialogResult.Cancel;
         ThemeManager.StyleButton(ok, _theme, _theme.AccentPrimary);
@@ -4382,14 +4470,15 @@ public class MainForm : Form
         root.Controls.Add(chkPass, 0, 1);
         root.Controls.Add(lblMaster, 0, 2);
         root.Controls.Add(txtMaster, 0, 3);
-        root.Controls.Add(btnPanel, 0, 4);
+        root.Controls.Add(chkCompatWeak, 0, 4);
+        root.Controls.Add(btnPanel, 0, 5);
 
         form.Controls.Add(root);
         form.AcceptButton = ok;
         form.CancelButton = cancel;
 
         if (form.ShowDialog(this) != DialogResult.OK) return null;
-        return (chkPass.Checked, txtMaster.Text);
+        return (chkPass.Checked, txtMaster.Text, chkCompatWeak.Checked);
     }
 
     private string? ShowPasswordInputDialog(string title, string prompt)

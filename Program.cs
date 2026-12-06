@@ -7,18 +7,24 @@ using System.Windows.Forms;
 
 namespace FTPDX;
 
-internal static class Program
+public static class LogSanitizer
 {
-    private const long MaxErrorLogBytes = 1024 * 1024; // 1MB
     private static readonly Regex SecretMaskRegex = new(
-        @"(?i)(\bPASS\s+|\bpassword\s*[:=]\s*|\bpwd\s*[:=]\s*)([^\r\n\s;&]+)",
+        @"(?i)(\bPASS\s+|\bpassword\s*[:=]\s*|\bpwd\s*[:=]\s*|\bPassWord\s*=\s*|://[^:\s/]+:)([^\r\n\s;&@]+)",
         RegexOptions.Compiled);
 
-    private static string SanitizeLogText(string text)
+    public static string Sanitize(string? text)
     {
         if (string.IsNullOrEmpty(text)) return "";
         return SecretMaskRegex.Replace(text, "$1***");
     }
+}
+
+internal static class Program
+{
+    private const long MaxErrorLogBytes = 1024 * 1024; // 1MB
+
+    private static string SanitizeLogText(string text) => LogSanitizer.Sanitize(text);
 
     private static void LogExceptionToFile(string kind, Exception ex)
     {

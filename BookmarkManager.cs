@@ -6,6 +6,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Threading;
 
 namespace FTPDX;
 
@@ -25,7 +26,7 @@ public class FtpBookmark
     public string User { get; set; } = "";
     public string EncryptedPassword { get; set; } = "";
     public EncryptionOption Encryption { get; set; } = EncryptionOption.Auto;
-    public bool AllowInvalidCert { get; set; } = true;
+    public bool AllowInvalidCert { get; set; } = false;
     public bool EnableFolderFilter { get; set; } = false;
     public string FilterFolder { get; set; } = "";
     public int Workers { get; set; } = 5;
@@ -55,17 +56,47 @@ public static class BookmarkManager
         "bookmarks.json");
 
     public static readonly string BackupFilePath = FilePath + ".bak";
+    private const string CrossProcessMutexName = @"Local\FTPDX.Bookmarks.Lock";
 
     private static readonly JsonSerializerOptions JsonOptions = new() { WriteIndented = true };
 
+    private static T ExecuteWithLock<T>(Func<T> action)
+    {
+        using var mutex = new Mutex(false, CrossProcessMutexName);
+        bool acquired = false;
+        try
+        {
+            try
+            {
+                acquired = mutex.WaitOne(TimeSpan.FromSeconds(10));
+            }
+            catch (AbandonedMutexException)
+            {
+                acquired = true;
+            }
+            return action();
+        }
+        finally
+        {
+            if (acquired)
+            {
+                try { mutex.ReleaseMutex(); } catch { }
+            }
+        }
+    }
+
     public static List<FtpBookmark> Load()
+    {
+        return ExecuteWithLock(LoadUnlocked);
+    }
+
+    private static List<FtpBookmark> LoadUnlocked()
     {
         if (TryLoadFile(FilePath, out var primary))
         {
             return primary;
         }
 
-        // メインファイルが破損していた場合は原本を退避し、ロールバック用 .bak から復旧を試みる
         if (File.Exists(FilePath))
         {
             try
@@ -120,19 +151,88 @@ public static class BookmarkManager
 
     public static void Save(List<FtpBookmark> bookmarks)
     {
+        ExecuteWithLock(() =>
+        {
+            SaveUnlocked(bookmarks);
+            return true;
+        });
+    }
+
+    /// <summary>
+    /// 複数プロセス同時起動時でも別ウィンドウの変更を消さないよう、プロセス間ロック下で再読込・差分マージ保存する。
+    /// </summary>
+    public static List<FtpBookmark> UpsertAtomic(FtpBookmark updatedItem)
+    {
+        return ExecuteWithLock(() =>
+        {
+            var latest = LoadUnlocked();
+            int idx = latest.FindIndex(b => b.Name.Equals(updatedItem.Name, StringComparison.OrdinalIgnoreCase));
+            if (idx >= 0) latest[idx] = updatedItem;
+            else latest.Add(updatedItem);
+            SaveUnlocked(latest);
+            return latest;
+        });
+    }
+
+    public static List<FtpBookmark> DeleteAtomic(string bookmarkName)
+    {
+        return ExecuteWithLock(() =>
+        {
+            var latest = LoadUnlocked();
+            latest.RemoveAll(b => b.Name.Equals(bookmarkName, StringComparison.OrdinalIgnoreCase));
+            SaveUnlocked(latest);
+            return latest;
+        });
+    }
+
+    public static (List<FtpBookmark> Saved, int Added, int Updated) ImportAtomic(
+        IReadOnlyList<FtpBookmark> incoming,
+        bool replaceAll)
+    {
+        return ExecuteWithLock(() =>
+        {
+            int added = 0;
+            int updated = 0;
+            List<FtpBookmark> next;
+            if (replaceAll)
+            {
+                next = new List<FtpBookmark>(incoming);
+                added = incoming.Count;
+            }
+            else
+            {
+                next = LoadUnlocked();
+                foreach (var item in incoming)
+                {
+                    int idx = next.FindIndex(b => b.Name.Equals(item.Name, StringComparison.OrdinalIgnoreCase));
+                    if (idx >= 0)
+                    {
+                        next[idx] = item;
+                        updated++;
+                    }
+                    else
+                    {
+                        next.Add(item);
+                        added++;
+                    }
+                }
+            }
+            SaveUnlocked(next);
+            return (next, added, updated);
+        });
+    }
+
+    private static void SaveUnlocked(List<FtpBookmark> bookmarks)
+    {
         string? dir = Path.GetDirectoryName(FilePath);
         if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
 
-        // 既存ファイルがある場合は上書き前に .bak へ退避して消失を防止
-        if (File.Exists(FilePath))
+        // 既存ファイルが正常なJSONとして解析できる場合のみ .bak へ退避（破損ファイルで正常な .bak を上書きしない）
+        if (File.Exists(FilePath) && TryLoadFile(FilePath, out _))
         {
             try
             {
-                var fi = new FileInfo(FilePath);
-                if (fi.Length > 2)
-                {
-                    File.Copy(FilePath, BackupFilePath, overwrite: true);
-                }
+                File.Copy(FilePath, BackupFilePath, overwrite: true);
             }
             catch { }
         }

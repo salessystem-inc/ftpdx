@@ -40,7 +40,7 @@
   - `550` (Not found / Permission denied): Skips immediately without retrying and logs to the failed list.
   - `421` (Too many connections): Activates shared cross-worker throttling and waits $3000 \times 2^{\text{attempt}} + \text{Jitter}(150\text{–}650\text{ms})$ before reconnecting.
   - Other transient / socket errors: Reconnects and waits $1000 \times 2^{\text{attempt}} + \text{Jitter}(150\text{–}650\text{ms})$.
-- **Atomic Persistence & Accurate Speed**: Verifies `FtpStatus` strictly, writes downloads to `<dest>.<GUID>.ftpdxtmp`, atomically replaces via `File.Move(..., overwrite: true)`, and deletes temp files on error/cancel. Same-size skipped files are counted separately as `Skipped` so reported throughput reflects actual transferred bytes.
+- **Atomic Persistence & Accurate Speed**: Verifies `FtpStatus` strictly, uses temporary `.ftpdxtmp` files for both downloads and uploads (uploads verify transferred size, switch via rename, and roll back automatically on swap failure), and deletes temp files on error/cancel. Same-size skipped files are counted separately as `Skipped` so reported throughput reflects actual transferred bytes.
 - **Failed Transfers Tab**: Retains failed items across normal completion, cancellation, and auth stops for one-click batch retry.
 
 ---

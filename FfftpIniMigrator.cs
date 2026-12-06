@@ -31,7 +31,7 @@ public record IniImportResult(
 public static class FfftpIniMigrator
 {
     public const string DefaultMasterPassword = "DefaultPassword";
-    private const string GeneratorVersion = "0.7.2";
+    private const string GeneratorVersion = "0.7.3";
     private const long MaxIniFileBytes = 10 * 1024 * 1024; // 10MB
 
     private static readonly Regex HostSectionRegex = new(
@@ -178,7 +178,7 @@ public static class FfftpIniMigrator
 
             EncryptionOption encryption = ResolveEncryption(kv);
 
-            bool allowInvalidCert = ParseBoolFlexible(GetVal(kv, "FTPDX_AllowInvalidCert"), true);
+            bool allowInvalidCert = ParseBoolFlexible(GetVal(kv, "FTPDX_AllowInvalidCert"), false);
             bool enableFilter = ParseBoolFlexible(GetVal(kv, "FTPDX_EnableFolderFilter"), false);
             string filterFolder = kv.TryGetValue("FTPDX_FilterFolder", out string? ff) ? ff.Trim() : "";
             int workers = Math.Clamp(ParseIntFlexible(GetVal(kv, "FTPDX_Workers"), 5), 1, 16);
@@ -226,9 +226,16 @@ public static class FfftpIniMigrator
     public static void ExportToIni(
         string filePath,
         IReadOnlyList<FtpBookmark> bookmarks,
-        bool includePasswords = true,
-        string? masterPassword = null)
+        bool includePasswords = false,
+        string? masterPassword = null,
+        bool allowDefaultWeakMasterPassword = false)
     {
+        if (includePasswords && string.IsNullOrEmpty(masterPassword) && !allowDefaultWeakMasterPassword)
+        {
+            throw new InvalidOperationException(
+                "パスワードを含めて INI 出力する場合は、任意のマスターパスワードを設定するか、明示的に FFFTP 既定鍵互換モードを選択してください。");
+        }
+
         string effectiveMaster = string.IsNullOrEmpty(masterPassword)
             ? DefaultMasterPassword
             : masterPassword;

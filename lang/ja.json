@@ -2,7 +2,7 @@
   "code": "ja",
   "name": "日本語",
   "author": "salessystem-inc",
-  "version": "0.7.2",
+  "version": "0.7.3",
   "strings": {
     "app.title": "FTPDX {0} — 軽量・高耐久 並列FTP/FTPSクライアント",
     "app.about_title": "FTPDX バージョン情報",
@@ -218,7 +218,7 @@
     "ini.dlg_export_title": "INI ファイルへエクスポート (FFFTP 互換)",
     "ini.dlg_export_info": "現在のブックマーク {0:N0} 件を FFFTP 互換 INI 形式で保存します。\nFTPDX の抽出フォルダ設定や並列数も拡張キーとして併記されます。",
     "ini.dlg_export_pass": "パスワードを暗号化 (AES-256-CBC / 0C形式) して含める",
-    "ini.dlg_export_master": "暗号化用マスターパスワード（空欄時は標準鍵 DefaultPassword を使用）:",
+    "ini.dlg_export_master": "暗号化マスターパスワード（パスワード出力時は任意の鍵を設定してください）:",
     "ini.dlg_export_ok": "保存先を選択...",
     "lang.add_title": "追加する言語ファイル (JSON) を選択",
     "lang.file_filter": "言語ファイル (*.json)|*.json|すべてのファイル (*.*)|*.*",
@@ -310,6 +310,10 @@
     "backup.done_suffix": " / 事前退避: {0:N0}件",
     "status.backing_up": "事前バックアップ中: {0:N0}/{1:N0} 件確認 (退避済み {2:N0} 件) {3}",
     "backup.confirm_unset": "事前自動バックアップ: ON（保存先未指定・実行前に選択します）",
-    "backup.preview_unset": "\n事前自動バックアップ: ON（保存先未指定・実行前に選択）"
+    "backup.preview_unset": "\n事前自動バックアップ: ON（保存先未指定・実行前に選択）",
+    "msg.retry_site_mismatch": "失敗ジョブの元の接続先 ({0}) と現在の接続先 ({1}) が異なるため、別サーバーへの誤転送を防ぐ目的で再試行をブロックしました。\n元のサーバーへ再接続してから再試行してください。",
+    "preview.scan_errors": "\n⚠ 探索エラー / 除外項目: {0:N0} 件（詳細はログをご確認ください）",
+    "ini.dlg_export_weak_compat": "FFFTP 既定固定鍵互換モードを使用する（非推奨・鍵が公開値のため機密環境では非推奨）",
+    "ini.dlg_export_master_required": "パスワードを含めて INI 出力する場合は、任意のマスターパスワードを入力してください。\n（FFFTP 既定固定鍵で出力する必要がある場合のみ互換モードにチェックを入れてください）"
   }
 }

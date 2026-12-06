@@ -5,7 +5,7 @@
 # FTPDX システム全体仕様書
 
 - **プロダクト名**: FTPDX
-- **バージョン**: v0.7.2
+- **バージョン**: v0.7.3
 - **作成者**: salessystem-inc
 - **リポジトリ**: https://github.com/salessystem-inc/ftpdx
 - **対象OS**: Windows 10 / Windows 11 (x64 / ARM64 / x86)
@@ -31,13 +31,13 @@
 |---|---|
 | 開発言語 | C# 12 (.NET 8) |
 | フレームワーク | .NET 8 Windows Desktop (`net8.0-windows`, WinForms) |
-| FTP/FTPS 通信ライブラリ | FluentFTP 52.0.0 |
+| FTP/FTPS 通信ライブラリ | FluentFTP 52.1.0 |
 | パスワード暗号化 | `System.Security.Cryptography.ProtectedData` 8.0.0 (Windows DPAPI) / FFFTP互換 AES-256-CBC (0C) |
 | 文字コードサポート | UTF-8 + `System.Text.Encoding.CodePages` 8.0.0 (Shift_JIS 等レガシー対応) |
 | 多言語アーキテクチャ | 組込 `ja` / `en` + 外部 JSON 言語パック (`lang\*.json` / `%AppData%\FTPDX\lang\*.json`) |
 | ビルド方式 | `.bat` 1回実行による OS自動判別・.NET 8 SDK自動導入・単一 `.exe` 生成 |
 | CI/CD 自動配布 | GitHub Actions (`windows-latest`) による自動ビルド・タグリリース |
-| 配布形態 | ポータブル版（`dist\FTPDX.exe` / `dist-standalone\FTPDX.exe`）および Windows インストーラー版（`dist-installer\FTPDX_Setup_v0.7.2.exe` / `dist-installer-standalone\FTPDX_Setup_v0.7.2_standalone.exe`） |
+| 配布形態 | ポータブル版（`dist\FTPDX.exe` / `dist-standalone\FTPDX.exe`）および Windows インストーラー版（`dist-installer\FTPDX_Setup_v0.7.3.exe` / `dist-installer-standalone\FTPDX_Setup_v0.7.3_standalone.exe`） |
 
 ---
 
@@ -90,6 +90,7 @@ ftpdx/
 ├── CHANGELOG.md / CHANGELOG.en.md        # バージョン別変更履歴（日/英）
 ├── CONTRIBUTING.md / CONTRIBUTING.en.md  # コントリビューションガイド（日/英）
 ├── LICENSE                               # MIT License
+├── THIRD_PARTY_NOTICES.md                # サードパーティ OSS ライセンス一覧
 ├── .gitignore                            # Git除外定義
 └── .gitattributes                        # 改行コード制御定義
 ```
@@ -110,7 +111,7 @@ ftpdx/
 | `User` | string | ログインユーザー名 |
 | `EncryptedPassword` | string | Windows DPAPIで暗号化されたパスワードのBase64文字列 |
 | `Encryption` | int | `0`: Auto, `1`: PlainFtp, `2`: ExplicitFtps, `3`: ImplicitFtps |
-| `AllowInvalidCert` | bool | 自己署名証明書等の証明書検証エラーを許容するか（既定: `true`） |
+| `AllowInvalidCert` | bool | 自己署名証明書等の証明書検証エラーを許容するか（既定: `false`＝TLS証明書検証ON） |
 | `EnableFolderFilter` | bool | 特定フォルダ抽出モードのON/OFF（既定: `false`） |
 | `FilterFolder` | string | 抽出対象フォルダ名（`/` 等ファイル名禁止文字で複数指定可、既定: `""`） |
 | `Workers` | int | 並列ワーカー数（1〜16、既定: 5） |
@@ -143,7 +144,7 @@ ftpdx/
   "code": "ko",
   "name": "한국어",
   "author": "Contributor Name",
-  "version": "0.7.2",
+  "version": "0.7.3",
   "strings": {
     "menu.conn": "연결(&C)"
   }

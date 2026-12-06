@@ -5,7 +5,7 @@
 # FTPDX System Specification
 
 - **Product**: FTPDX
-- **Version**: v0.7.2
+- **Version**: v0.7.3
 - **Author**: salessystem-inc
 - **Repository**: https://github.com/salessystem-inc/ftpdx
 - **Target OS**: Windows 10 / Windows 11 (x64 / ARM64 / x86)
@@ -31,13 +31,13 @@ Traditional Windows FTP clients (such as FFFTP) frequently encounter operational
 |---|---|
 | Language | C# 12 (.NET 8) |
 | UI Framework | .NET 8 Windows Desktop (`net8.0-windows`, WinForms) |
-| FTP/FTPS Engine | FluentFTP 52.0.0 |
+| FTP/FTPS Engine | FluentFTP 52.1.0 |
 | Credential Encryption | `System.Security.Cryptography.ProtectedData` 8.0.0 (Windows DPAPI) / FFFTP-compatible AES-256-CBC (0C) |
 | Character Encodings | UTF-8 + `System.Text.Encoding.CodePages` 8.0.0 (Shift_JIS / CP932 support) |
 | Localization | Built-in `ja` / `en` + external JSON language packs (`lang\*.json`, `%AppData%\FTPDX\lang\*.json`) |
 | Build Pipeline | Single-click `.bat` with auto OS arch detection, auto `.NET 8 SDK` installation, and single-file `.exe` publish |
 | CI/CD | GitHub Actions (`windows-latest`) automated build & tagged release packaging |
-| Distribution | Portable EXE (`dist\FTPDX.exe`, `dist-standalone\FTPDX.exe`) and native Windows Setup Installer EXE (`dist-installer\FTPDX_Setup_v0.7.2.exe`, `dist-installer-standalone\FTPDX_Setup_v0.7.2_standalone.exe`) |
+| Distribution | Portable EXE (`dist\FTPDX.exe`, `dist-standalone\FTPDX.exe`) and native Windows Setup Installer EXE (`dist-installer\FTPDX_Setup_v0.7.3.exe`, `dist-installer-standalone\FTPDX_Setup_v0.7.3_standalone.exe`) |
 
 ---
 
@@ -90,6 +90,7 @@ ftpdx/
 ├── CHANGELOG.md / CHANGELOG.en.md        # Changelogs (JA / EN)
 ├── CONTRIBUTING.md / CONTRIBUTING.en.md  # Contributing guides (JA / EN)
 ├── LICENSE                               # MIT License
+├── THIRD_PARTY_NOTICES.md                # Third-party open-source notices
 ├── .gitignore / .gitattributes           # Git exclusions & line-ending rules
 ```
 
@@ -109,7 +110,7 @@ All user settings, encrypted bookmarks, and imported language packs are stored a
 | `User` | string | Username |
 | `EncryptedPassword` | string | Base64-encoded Windows DPAPI ciphertext |
 | `Encryption` | int | `0`: Auto, `1`: PlainFtp, `2`: ExplicitFtps, `3`: ImplicitFtps |
-| `AllowInvalidCert` | bool | Allow self-signed or unverified TLS certificates (default: `true`) |
+| `AllowInvalidCert` | bool | Allow self-signed or unverified TLS certificates (default: `false` = TLS certificate validation ON) |
 | `EnableFolderFilter` | bool | Toggle selective folder extraction (default: `false`) |
 | `FilterFolder` | string | Folder names separated by `/` or invalid filename chars (default: `""`) |
 | `Workers` | int | Concurrent transfer workers (1–16, default: 5) |
@@ -141,7 +142,7 @@ All user settings, encrypted bookmarks, and imported language packs are stored a
   "code": "fr",
   "name": "Français",
   "author": "Contributor Name",
-  "version": "0.7.2",
+  "version": "0.7.3",
   "strings": {
     "menu.conn": "&Connexion"
   }
