@@ -6,6 +6,34 @@
 
 All notable changes to **FTPDX** are documented in this file.
 
+## [v0.7.5] - 2026-12-07
+
+### Security & Critical Fixes (All 6 P1 Findings + Build Fix)
+- **[P1-01] Strict pre-operation journal persistence with `.bak` backup & corrupt detection (`FtpTransferEngine.cs`)**:
+  - Removed silent `catch { }` in `UploadRecoveryJournal`. Persists `TempUploadPending` **before** uploading any temp file and aborts remote operations if journal write fails. Maintains `.bak` of valid journal JSON and distinguishes corrupt/unreadable journals from empty ones.
+- **[P1-02] Prevented premature journal deletion when recovery is unconfirmed (`FtpTransferEngine.cs`)**:
+  - `RecoverPendingJournalEntriesAsync` now removes entries **only** when main file state, temp file absence, and old-staged file resolution are all deterministically verified. Retains entries on `Unknown`, dual-existence (`ManualReviewRequired`), or failed post-swap `.ftpdxold` cleanup (`OldCleanupPending`).
+- **[P1-03] Excluded ambiguous/recovery-pending outcomes from auto-retry & blocked unsafe path ops (`FtpTransferEngine.cs`)**:
+  - Added `SafeUploadOutcome`, `NonRetryableTransferException`, and 3-state `OldStageConfirmation` so `RecoveryRequired` and `CommitStateUnknown` are never auto-retried, and blocked concurrent upload/rename/delete on paths with unresolved journal entries.
+- **[P1-04] Cross-process Mutex & live-owner protection for recovery journal (`FtpTransferEngine.cs`)**:
+  - Replaced process-local lock with `Local\FTPDX.RecoveryJournal.Lock` `Mutex` and recorded `OwnerProcessId`, `OwnerProcessStartUtcTicks`, `OwnerInstanceId`, and `OwnerSessionId` so another FTPDX instance never interferes with active transfers.
+- **[P1-05] Transactional manifest commit preventing retry bypass (`FtpTransferEngine.cs`)**:
+  - Updated `WriteBackupManifestStrict` to commit in-memory `Snapshots` **only after** `manifest.json` is atomically saved, throwing `NonRetryableTransferException` on failure so auto-retry cannot bypass manifest persistence.
+- **[P1-06] Collision-free multi-instance backup folders (`FtpTransferEngine.cs`)**:
+  - Named backup snapshots `{yyyyMMdd_HHmmss}_{8-char-GUID}` so simultaneous uploads from multiple FTPDX processes never share a directory.
+- **[Build Fix]** Added missing `using System.Text;` and `using System.Diagnostics;` to `FtpTransferEngine.cs`.
+
+### Fixed & Improved (All 9 P2 Findings)
+- **[P2-07]** Separated existing-overwrite user approval from initial `NotFound` and re-verified overwrite consent right before commit swap if a file was created during upload.
+- **[P2-08]** Forced re-backup whenever **either** file size or modified timestamp is missing or differs by any amount.
+- **[P2-09]** Hardened parent-directory absence checks with `FtpListOption.AllFiles`, case-insensitive collision guards (`Unknown`), and hidden-dotfile visibility checks.
+- **[P2-10]** Preserved `InsideTargetFolder` on `TransferJob` so retrying failed filtered-download scans never drops matched subfolder contents.
+- **[P2-11]** Preserved unfinished `CanceledItems` when canceling during local scan, remote scan, pre-upload backup, or retry re-scan.
+- **[P2-12]** Checked incomplete installer transactions (`._ftpdx_tx.json`) before normal folder validation and added automatic recovery (`RecoverIncompleteTransactionUnlocked`) using incrementally persisted transaction records.
+- **[P2-13]** Added cross-process `Local\FTPDX.Setup.Lock` `Mutex` across installer and uninstaller operations.
+- **[P2-14]** Replaced `File.Exists`/`Directory.Exists` guards with direct `File.GetAttributes` calls (failing closed on access-denied/broken links) in both `FtpTransferEngine` and `InstallerEngine`.
+- **[P2-15]** Rejected any negative uploaded temp file size (`uploadedSize < 0`, including `-1`) instead of committing swap.
+
 ## [v0.7.4] - 2026-12-07
 
 ### Security & Critical Fixes (All 6 P1 Findings)

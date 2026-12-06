@@ -6,6 +6,34 @@
 
 **FTPDX** のバージョン別変更履歴です。
 
+## [v0.7.5] - 2026-12-07
+
+### Security & Critical Fixes (P1: 6件全件修正 + ビルド修正)
+- **【P1-01】復旧ジャーナルの厳格永続化＆リモート操作前の事前記録 (`FtpTransferEngine.cs`)**:
+  - `UploadRecoveryJournal` の保存／読込失敗の握りつぶし（`catch { }`）を完全撤廃。一時ファイル送信**前**に `TempUploadPending` を永続記録し、保存失敗時はリモート操作を一切開始しない設計へ刷新。さらに正常ジャーナルの `.bak` 世代バックアップと破損ファイル `.corrupt` 退避・復旧を実装し、破損／読込不能を空扱いしないよう厳格化。
+- **【P1-02】復旧未完了状態でのジャーナル誤削除を根絶 (`FtpTransferEngine.cs`)**:
+  - `RecoverPendingJournalEntriesAsync` で、本ファイル確定・一時ファイル不在確定・退避ファイル処理確定のすべてが検証できた場合のみジャーナルを削除するよう修正。`Unknown` 状態や本ファイル＋退避ファイル併存状態（`ManualReviewRequired`）・切替後の旧ファイル削除失敗（`OldCleanupPending`）時は必ずジャーナルを保持。
+- **【P1-03】結果不明・復旧保留時の自動再試行禁止＆対象パス操作ブロック (`FtpTransferEngine.cs`)**:
+  - `SafeUploadOutcome`（`Completed` / `RetryableFailure` / `RecoveryRequired` / `CommitStateUnknown`）と `NonRetryableTransferException` を導入し、ロールバック失敗や退避状態不明（3状態 `OldStageConfirmation`）を `ExecuteWithRetryAsync` の自動再試行対象から完全除外。さらに未解決リカバリが残るパスへの再アップロード・リネーム・削除をブロック。
+- **【P1-04】複数起動時の復旧ジャーナル排他制御＆他プロセス実行中ジョブ保護 (`FtpTransferEngine.cs`)**:
+  - プロセス間 `Mutex`（`Local\FTPDX.RecoveryJournal.Lock`）へ刷新し、各エントリへ `OwnerProcessId` / `OwnerProcessStartUtcTicks` / `OwnerInstanceId` / `OwnerSessionId` を記録。生存中の別 FTPDX プロセスが実行中のジョブには自動復旧が一切干渉せず、同一サイト・同一パスへの同時上書きも原子的にブロック。
+- **【P1-05】マニフェスト保存失敗後の再試行による安全確認突破を根絶 (`FtpTransferEngine.cs`)**:
+  - `WriteBackupManifestStrict` で `manifest.json` の永続保存に成功した後にのみメモリ上の `Snapshots` を確定するトランザクション方式へ修正し、マニフェスト保存失敗時は `NonRetryableTransferException` で自動再試行も禁止。
+- **【P1-06】複数起動時のバックアップ保存先衝突を完全防止 (`FtpTransferEngine.cs`)**:
+  - スナップショットフォルダ名を `{yyyyMMdd_HHmmss}_{8桁GUID}` に変更し、同一秒に複数ウィンドウから同時バックアップしても保存先とマニフェストが一切衝突しないよう修正。
+- **【ビルド修正】`FtpTransferEngine.cs` の `using System.Text;` / `using System.Diagnostics;` 不足を修正**。
+
+### Fixed & Improved (P2: 9件全件修正)
+- **【P2-07】転送中に新規作成されたファイルへの無確認上書きを防止 (`FtpTransferEngine.cs`)**: 初回不存在を既存上書き承認（`approvedForExistingOverwrite`）と分離し、一時ファイル転送完了後・本ファイル切替直前に存在を再確認して新規出現時は上書き確認を実施。
+- **【P2-08】メタデータ一部欠落時（サイズまたは更新日時のいずれかが取得不能）および1秒未満含む任意の差異でも安全側に再退避 (`FtpTransferEngine.cs`)**。
+- **【P2-09】親ディレクトリ一覧による不存在判定を厳格化 (`FtpTransferEngine.cs`)**: `FtpListOption.AllFiles` を併用し、大文字小文字差異衝突や隠しドットファイル未返却時は `Unknown`（安全側）を返すよう強化。
+- **【P2-10】フォルダ条件付きダウンロードの再探索漏れを修正 (`FtpTransferEngine.cs`)**: `TransferJob` に `InsideTargetFolder` を保持し、再試行時に元のフィルタ内部状態を正しく復元。
+- **【P2-11】ローカル探索中・リモート探索中・バックアップ中・再探索中のキャンセルでも未実行ジョブを `CanceledItems` として保持し再試行可能に (`FtpTransferEngine.cs` / `MainForm.cs`)**。
+- **【P2-12】インストール中の強制終了後に修復可能に (`installer/InstallerEngine.cs` / `installer/SetupForm.cs`)**: `HasIncompleteTransaction` チェックを通常のインストール先検証より前に実行し、`._ftpdx_tx.json` に退避／新規ファイル一覧を逐次永続保存して自動修復（`RecoverIncompleteTransactionUnlocked`）を実施。
+- **【P2-13】インストーラー／アンインストーラーの同時実行を共通プロセス間 `Mutex`（`Local\FTPDX.Setup.Lock`）で排他制御 (`installer/InstallerEngine.cs`)**。
+- **【P2-14】リパースポイント検査で `File.Exists`/`Directory.Exists` による属性取得スキップを撤廃し、`File.GetAttributes` 直接呼び出しでフェイルクローズ化 (`FtpTransferEngine.cs` / `installer/InstallerEngine.cs`)**。
+- **【P2-15】一時ファイルのサイズ取得結果が負の値（`-1` を含むすべて）の場合は確認不能として本ファイル切替を中止 (`FtpTransferEngine.cs`)**。
+
 ## [v0.7.4] - 2026-12-07
 
 ### Security & Critical Fixes (P1: 6件全件修正)

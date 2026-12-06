@@ -1968,20 +1968,20 @@ public class SetupForm : Form
         string rawDir = _txtInstallDir.Text.Trim();
         try
         {
-            InstallerEngine.ValidateTargetDirectoryForInstall(rawDir, _isJapanese);
             if (InstallerEngine.HasIncompleteTransaction(rawDir, out string txDetail))
             {
                 var txDr = MessageBox.Show(
                     this,
                     _isJapanese
-                        ? $"前回の未完了インストール痕跡が検出されました:\n{txDetail}\n\n続行して修復インストールを実行しますか？"
-                        : $"An incomplete previous installation transaction was detected:\n{txDetail}\n\nContinue with repair installation?",
+                        ? $"前回の未完了インストール痕跡が検出されました:\n{txDetail}\n\n続行して自動修復のうえインストールを実行しますか？"
+                        : $"An incomplete previous installation transaction was detected:\n{txDetail}\n\nContinue to automatically recover and install?",
                     Text,
                     MessageBoxButtons.YesNo,
                     MessageBoxIcon.Warning,
                     MessageBoxDefaultButton.Button2);
                 if (txDr != DialogResult.Yes) return;
             }
+            InstallerEngine.ValidateTargetDirectoryForInstall(rawDir, _isJapanese);
         }
         catch (Exception ex)
         {

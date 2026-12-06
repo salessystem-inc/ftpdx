@@ -31,7 +31,7 @@ public record IniImportResult(
 public static class FfftpIniMigrator
 {
     public const string DefaultMasterPassword = "DefaultPassword";
-    private const string GeneratorVersion = "0.7.4";
+    private const string GeneratorVersion = "0.7.5";
     private const long MaxIniFileBytes = 10 * 1024 * 1024; // 10MB
 
     private static readonly Regex HostSectionRegex = new(

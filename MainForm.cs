@@ -15,7 +15,7 @@ namespace FTPDX;
 
 public class MainForm : Form
 {
-    private const string AppVersion = "v0.7.4";
+    private const string AppVersion = "v0.7.5";
 
     private readonly FtpTransferEngine _engine = new();
     private CancellationTokenSource? _transferCts;
@@ -3368,14 +3368,14 @@ public class MainForm : Form
             return;
         }
 
-        if (!(res.WasCanceled && res.BackupSummary is { AbortedUpload: true }))
+        // P2-11: 探索中・バックアップ中・実転送中のいずれでキャンセルしても、未完了ジョブ(CanceledItems)があれば確実に再試行リストへ反映する
+        var combinedRetryable = new List<FailedTransferItem>(res.Failures);
+        if (res.CanceledItems is { Count: > 0 })
         {
-            // P2-11: キャンセル時の未実行・中断ジョブも失敗／未完了リストへ保持し、次回「再試行」で残りだけ再開可能にする
-            var combinedRetryable = new List<FailedTransferItem>(res.Failures);
-            if (res.CanceledItems is { Count: > 0 })
-            {
-                combinedRetryable.AddRange(res.CanceledItems);
-            }
+            combinedRetryable.AddRange(res.CanceledItems);
+        }
+        if (!(res.WasCanceled && res.BackupSummary is { AbortedUpload: true } && combinedRetryable.Count == 0))
+        {
             UpdateFailedList(combinedRetryable);
         }
 
