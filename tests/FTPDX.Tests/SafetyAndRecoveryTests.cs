@@ -107,6 +107,7 @@ public sealed class SafetyAndRecoveryTests : IDisposable
         DownloadPathOwnershipMap.LockTimeoutOverride = null;
         DownloadPathOwnershipMap.CompactThresholdOverride = null;
         DownloadPathOwnershipMap.InvalidateInMemoryCache();
+        LocalPathCanonicalizer.OverrideForTest = null;
         InstallerEngine.UserDataDirOverride = null;
         InstallerEngine.WindowsIntegrationOverride = null;
         InstallerEngine.QuarantineRootOverride = null;
@@ -2197,7 +2198,9 @@ public sealed class SafetyAndRecoveryTests : IDisposable
             K = DownloadPathOwnershipMap.NormalizeLocalKey(f2),
             S = $"{resKey}|/f2.csv",
             C = true,
-            P = ""
+            P = "",
+            G = 1,
+            Seq = 2
         }) + "\n";
         File.AppendAllText(DownloadPathOwnershipMap.WalFilePath, extLine, new UTF8Encoding(false));
 
@@ -2208,6 +2211,394 @@ public sealed class SafetyAndRecoveryTests : IDisposable
         // Corrupt WAL line -> MUST fail closed!
         File.AppendAllText(DownloadPathOwnershipMap.WalFilePath, "{ broken wal line !!!\n", new UTF8Encoding(false));
         Assert.Throws<NonRetryableTransferException>(() => DownloadPathOwnershipMap.TryGetConfirmedOwnerStrict(f2));
+    }
+
+    [Fact]
+    public void DownloadOwnershipWal_GenerationSidecar_DetectsMissingWal_LegacyDowngrade_WrongGen_SeqGap_MissingNewline_AndInterruptedCompaction()
+    {
+        string dlRoot = Path.Combine(_tempRoot, "dl_wal_gen_strict");
+        Directory.CreateDirectory(dlRoot);
+        const string resKey = "ftp.example.com|21|u";
+
+        string f1 = Path.Combine(dlRoot, "f1.csv");
+        File.WriteAllText(f1, "1", new UTF8Encoding(false));
+        DownloadPathOwnershipMap.RecordOwner(f1, $"{resKey}|/f1.csv");
+        Assert.True(File.Exists(DownloadPathOwnershipMap.GenFilePath));
+        Assert.True(File.Exists(DownloadPathOwnershipMap.WalFilePath));
+
+        // 1) Missing WAL while sidecar expects WAL -> MUST fail closed
+        string savedWal = File.ReadAllText(DownloadPathOwnershipMap.WalFilePath, Encoding.UTF8);
+        File.Delete(DownloadPathOwnershipMap.WalFilePath);
+        DownloadPathOwnershipMap.InvalidateInMemoryCache();
+        Assert.Throws<NonRetryableTransferException>(() => DownloadPathOwnershipMap.LoadSnapshotStrict());
+
+        // 2) Truncated WAL missing trailing newline -> MUST fail closed
+        File.WriteAllText(DownloadPathOwnershipMap.WalFilePath, savedWal.TrimEnd('\r', '\n'), new UTF8Encoding(false));
+        DownloadPathOwnershipMap.InvalidateInMemoryCache();
+        Assert.Throws<NonRetryableTransferException>(() => DownloadPathOwnershipMap.LoadSnapshotStrict());
+
+        // 3) Wrong generation in WAL -> MUST fail closed
+        string wrongGenLine = JsonSerializer.Serialize(new DownloadOwnershipWalRecord
+        {
+            Op = "S", K = DownloadPathOwnershipMap.NormalizeLocalKey(f1), S = $"{resKey}|/f1.csv", C = true, G = 99, Seq = 1
+        }) + "\n";
+        File.WriteAllText(DownloadPathOwnershipMap.WalFilePath, wrongGenLine, new UTF8Encoding(false));
+        DownloadPathOwnershipMap.InvalidateInMemoryCache();
+        Assert.Throws<NonRetryableTransferException>(() => DownloadPathOwnershipMap.LoadSnapshotStrict());
+
+        // 4) Sequence gap in WAL -> MUST fail closed
+        string gapSeqLine = JsonSerializer.Serialize(new DownloadOwnershipWalRecord
+        {
+            Op = "S", K = DownloadPathOwnershipMap.NormalizeLocalKey(f1), S = $"{resKey}|/f1.csv", C = true, G = 1, Seq = 5
+        }) + "\n";
+        File.WriteAllText(DownloadPathOwnershipMap.WalFilePath, gapSeqLine, new UTF8Encoding(false));
+        DownloadPathOwnershipMap.InvalidateInMemoryCache();
+        Assert.Throws<NonRetryableTransferException>(() => DownloadPathOwnershipMap.LoadSnapshotStrict());
+
+        // Restore valid WAL and compact to Generation 2 (SchemaVersion = 2)
+        File.WriteAllText(DownloadPathOwnershipMap.WalFilePath, savedWal, new UTF8Encoding(false));
+        DownloadPathOwnershipMap.InvalidateInMemoryCache();
+        DownloadPathOwnershipMap.CompactNowStrict();
+        Assert.False(File.Exists(DownloadPathOwnershipMap.WalFilePath));
+        using (var baseDoc = JsonDocument.Parse(File.ReadAllText(DownloadPathOwnershipMap.MapFilePath, Encoding.UTF8)))
+        {
+            Assert.Equal(2, baseDoc.RootElement.GetProperty("SchemaVersion").GetInt32());
+            Assert.Equal(2L, baseDoc.RootElement.GetProperty("Generation").GetInt64());
+        }
+
+        // 5) Interrupted compaction: base JSON at Gen 2, old Gen 1 WAL still on disk -> recovers cleanly!
+        File.WriteAllText(DownloadPathOwnershipMap.WalFilePath, savedWal, new UTF8Encoding(false));
+        DownloadPathOwnershipMap.InvalidateInMemoryCache();
+        var recovered = DownloadPathOwnershipMap.LoadSnapshotStrict();
+        Assert.Single(recovered);
+        Assert.False(File.Exists(DownloadPathOwnershipMap.WalFilePath));
+
+        // 6) Old version overwrote base JSON with legacy flat format while .gen sidecar is at Generation 2 -> MUST fail closed!
+        File.WriteAllText(DownloadPathOwnershipMap.MapFilePath, """{"C:\\a.csv":{"SourceKey":"h|21|u|/a.csv","Confirmed":true}}""", new UTF8Encoding(false));
+        DownloadPathOwnershipMap.InvalidateInMemoryCache();
+        Assert.Throws<NonRetryableTransferException>(() => DownloadPathOwnershipMap.LoadSnapshotStrict());
+    }
+
+    [Fact]
+    public void DownloadOwnership_PastOwnershipWithDeletedLocalFile_NeverOverwritesNewlyCreatedExternalFile()
+    {
+        string dlRoot = Path.Combine(_tempRoot, "dl_past_owner_deleted");
+        Directory.CreateDirectory(dlRoot);
+        const string resKey = "ftp.example.com|21|u";
+        string dest = Path.Combine(dlRoot, "report.csv");
+
+        string tmp1 = FtpTransferEngine.BuildIndependentLocalTempPath(dest);
+        File.WriteAllText(tmp1, "OLD_FTP_DATA", new UTF8Encoding(false));
+        string saved1 = DownloadPathOwnershipMap.CommitDownloadedFileAtomically(
+            dlRoot, dest, "/report.csv", resKey, false,
+            (resolved, allowOverwrite) => File.Move(tmp1, resolved, overwrite: allowOverwrite),
+            candidateExistedBeforeDownload: false);
+        Assert.Equal(dest, saved1, StringComparer.OrdinalIgnoreCase);
+
+        File.Delete(dest);
+        Assert.False(File.Exists(dest));
+        bool existedAtStart = File.Exists(dest);
+        Assert.False(existedAtStart);
+
+        File.WriteAllText(dest, "NEW_EXTERNAL_APP_DATA", new UTF8Encoding(false));
+
+        string tmp2 = FtpTransferEngine.BuildIndependentLocalTempPath(dest);
+        File.WriteAllText(tmp2, "SECOND_FTP_DATA", new UTF8Encoding(false));
+        bool observedAllowOverwrite = true;
+        string saved2 = DownloadPathOwnershipMap.CommitDownloadedFileAtomically(
+            dlRoot, dest, "/report.csv", resKey, false,
+            (resolved, allowOverwrite) =>
+            {
+                observedAllowOverwrite = allowOverwrite;
+                File.Move(tmp2, resolved, overwrite: allowOverwrite);
+            },
+            candidateExistedBeforeDownload: existedAtStart);
+
+        Assert.False(observedAllowOverwrite);
+        Assert.NotEqual(dest, saved2, StringComparer.OrdinalIgnoreCase);
+        Assert.Equal("NEW_EXTERNAL_APP_DATA", File.ReadAllText(dest, Encoding.UTF8));
+        Assert.Equal("SECOND_FTP_DATA", File.ReadAllText(saved2, Encoding.UTF8));
+    }
+
+    [Fact]
+    public void DownloadRetry_SameSizeSkip_NeverSkipsFileAppearingAfterFirstAttempt()
+    {
+        string dlRoot = Path.Combine(_tempRoot, "dl_retry_skip_guard");
+        Directory.CreateDirectory(dlRoot);
+        const string resKey = "ftp.example.com|21|u";
+        string dest = Path.Combine(dlRoot, "same.csv");
+
+        bool existedAtFirstAttempt = File.Exists(dest);
+        Assert.False(existedAtFirstAttempt);
+
+        File.WriteAllText(dest, "1234567890", new UTF8Encoding(false));
+        var job = new TransferJob("/same.csv", dest, 10, IsUpload: false, TransferJobKind.FileTransfer, dlRoot);
+
+        Assert.False(FtpTransferEngine.ShouldSkipSameSizeDownloadLiveVerified(
+            job, skipSameSize: true, resKey, batchSnapshot: null, candidateExistedBeforeDownload: existedAtFirstAttempt));
+
+        Assert.True(FtpTransferEngine.ShouldSkipSameSizeDownloadLiveVerified(
+            job, skipSameSize: true, resKey, batchSnapshot: null, candidateExistedBeforeDownload: true));
+    }
+
+    [Fact]
+    public async Task SafeUpload_DirectRenameFallbackToStagedSwap_RerunsBeforeCommitAndUpdatesOriginalSize()
+    {
+        var journal = new UploadJournalEntry { OriginalSize = 100 };
+        int beforeCommitCalls = 0;
+        int stageCalls = 0;
+
+        await FtpTransferEngine.ExecuteDirectToStagedFallbackGuardAsync(
+            journal,
+            tryDirectRenameAsync: _ => Task.FromResult(false),
+            beforeCommitSwapAsync: _ =>
+            {
+                beforeCommitCalls++;
+                return Task.CompletedTask;
+            },
+            getLiveRemoteSizeAsync: _ => Task.FromResult(250L),
+            stageOldAndSwapAsync: _ =>
+            {
+                stageCalls++;
+                return Task.CompletedTask;
+            },
+            CancellationToken.None);
+
+        Assert.Equal(2, beforeCommitCalls);
+        Assert.Equal(1, stageCalls);
+        Assert.Equal(250L, journal.OriginalSize);
+
+        var journal2 = new UploadJournalEntry { OriginalSize = -1 };
+        int calls2 = 0;
+        int stageCalls2 = 0;
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            FtpTransferEngine.ExecuteDirectToStagedFallbackGuardAsync(
+                journal2,
+                tryDirectRenameAsync: _ => Task.FromResult(false),
+                beforeCommitSwapAsync: _ =>
+                {
+                    calls2++;
+                    if (calls2 == 2) throw new InvalidOperationException("User skipped newly created file");
+                    return Task.CompletedTask;
+                },
+                getLiveRemoteSizeAsync: _ => Task.FromResult(500L),
+                stageOldAndSwapAsync: _ => { stageCalls2++; return Task.CompletedTask; },
+                CancellationToken.None));
+        Assert.Equal(2, calls2);
+        Assert.Equal(0, stageCalls2);
+    }
+
+    [Fact]
+    public void Download_BlocksOverwritingFtpdxOwnSafetyManagementFiles()
+    {
+        string mapDir = DownloadPathOwnershipMap.MapDirectoryOverride!;
+        Directory.CreateDirectory(mapDir);
+        string jDir = UploadRecoveryJournal.JournalDirectoryOverride!;
+        Directory.CreateDirectory(jDir);
+
+        string walTarget = Path.Combine(mapDir, "download_path_map.wal");
+        string mapTarget = Path.Combine(mapDir, "download_path_map.json");
+        string genTarget = Path.Combine(mapDir, "download_path_map.gen");
+        string recTarget = Path.Combine(jDir, "recovery_journal.json");
+
+        Assert.True(DownloadPathOwnershipMap.IsProtectedFtpdxSafetyFilePath(walTarget));
+        Assert.True(DownloadPathOwnershipMap.IsProtectedFtpdxSafetyFilePath(mapTarget));
+        Assert.True(DownloadPathOwnershipMap.IsProtectedFtpdxSafetyFilePath(genTarget));
+        Assert.True(DownloadPathOwnershipMap.IsProtectedFtpdxSafetyFilePath(recTarget));
+
+        string normalDir = Path.Combine(_tempRoot, "normal_downloads");
+        Directory.CreateDirectory(normalDir);
+        Assert.False(DownloadPathOwnershipMap.IsProtectedFtpdxSafetyFilePath(Path.Combine(normalDir, "download_path_map.wal")));
+
+        Assert.Throws<NonRetryableTransferException>(() =>
+            DownloadPathOwnershipMap.CommitDownloadedFileAtomically(
+                mapDir, walTarget, "/download_path_map.wal", "ftp.example.com|21|u", false,
+                (p, ow) => { }, candidateExistedBeforeDownload: true));
+
+        Assert.Throws<NonRetryableTransferException>(() =>
+            DownloadPathOwnershipMap.CommitDownloadedFileAtomically(
+                jDir, recTarget, "/recovery_journal.json", "ftp.example.com|21|u", false,
+                (p, ow) => { }, candidateExistedBeforeDownload: true));
+    }
+
+    [Fact]
+    public void DownloadOwnership_MappedDriveAndUncPath_ShareSameCanonicalOwnershipKey()
+    {
+        string simUncRoot = Path.Combine(_tempRoot, "sim_nas_share");
+        string simDriveAliasRoot = Path.Combine(_tempRoot, "sim_z_drive");
+        Directory.CreateDirectory(simUncRoot);
+        Directory.CreateDirectory(simDriveAliasRoot);
+
+        LocalPathCanonicalizer.OverrideForTest = p =>
+            p.StartsWith(simDriveAliasRoot, StringComparison.OrdinalIgnoreCase)
+                ? simUncRoot + p[simDriveAliasRoot.Length..]
+                : p;
+
+        string fileViaZ = Path.Combine(simDriveAliasRoot, "report.csv");
+        string fileViaUnc = Path.Combine(simUncRoot, "report.csv");
+
+        Assert.Equal(
+            DownloadPathOwnershipMap.NormalizeLocalKey(fileViaZ),
+            DownloadPathOwnershipMap.NormalizeLocalKey(fileViaUnc),
+            StringComparer.OrdinalIgnoreCase);
+
+        string tmpA = FtpTransferEngine.BuildIndependentLocalTempPath(fileViaUnc);
+        File.WriteAllText(tmpA, "SERVER_A_NAS", new UTF8Encoding(false));
+        DownloadPathOwnershipMap.CommitDownloadedFileAtomically(
+            simDriveAliasRoot, fileViaZ, "/report.csv", "serverA|21|u", false,
+            (resolved, allowOverwrite) =>
+            {
+                string physical = resolved.Replace(simDriveAliasRoot, simUncRoot, StringComparison.OrdinalIgnoreCase);
+                File.Move(tmpA, physical, overwrite: allowOverwrite);
+            },
+            candidateExistedBeforeDownload: false);
+
+        string tmpB = FtpTransferEngine.BuildIndependentLocalTempPath(fileViaUnc);
+        File.WriteAllText(tmpB, "SERVER_B_NAS", new UTF8Encoding(false));
+        bool allowOverwriteB = true;
+        string savedB = DownloadPathOwnershipMap.CommitDownloadedFileAtomically(
+            simUncRoot, fileViaUnc, "/report.csv", "serverB|21|u", false,
+            (resolved, allowOverwrite) =>
+            {
+                allowOverwriteB = allowOverwrite;
+                File.Move(tmpB, resolved, overwrite: allowOverwrite);
+            },
+            candidateExistedBeforeDownload: true);
+
+        Assert.False(allowOverwriteB);
+        Assert.NotEqual(fileViaUnc, savedB, StringComparer.OrdinalIgnoreCase);
+        Assert.Equal("SERVER_A_NAS", File.ReadAllText(fileViaUnc, Encoding.UTF8));
+        Assert.Equal("SERVER_B_NAS", File.ReadAllText(savedB, Encoding.UTF8));
+    }
+
+    [Fact]
+    public void LongFilenames_230Chars_IndependentTempAndBoundedSuffixesStayWithin255Limit()
+    {
+        string longStem = new string('a', 226);
+        string longFileName = longStem + ".csv";
+        Assert.Equal(230, longFileName.Length);
+
+        string dlRoot = Path.Combine(_tempRoot, "dl_long_names");
+        Directory.CreateDirectory(dlRoot);
+        string targetPath = Path.Combine(dlRoot, longFileName);
+
+        string localTmp = FtpTransferEngine.BuildIndependentLocalTempPath(targetPath);
+        Assert.True(Path.GetFileName(localTmp).Length <= 64);
+
+        string remoteTmp = FtpTransferEngine.BuildIndependentRemoteTempPath("/public_html", ".ftpdxtmp");
+        string remoteOld = FtpTransferEngine.BuildIndependentRemoteTempPath("/public_html", ".ftpdxold");
+        string remoteCur = FtpTransferEngine.BuildIndependentRemoteTempPath("/public_html", ".ftpdxcur");
+        Assert.True(Path.GetFileName(remoteTmp).Length <= 64);
+        Assert.True(Path.GetFileName(remoteOld).Length <= 64);
+        Assert.True(Path.GetFileName(remoteCur).Length <= 64);
+
+        string hashedAlt = FtpTransferEngine.BuildBoundedFileNameWithSuffix(longFileName, "_12345678_99");
+        Assert.True(hashedAlt.Length <= 240);
+        Assert.EndsWith("_12345678_99.csv", hashedAlt, StringComparison.Ordinal);
+
+        string rebackupName = FtpTransferEngine.BuildBoundedFileNameWithSuffix(longFileName, ".before_overwrite_123456_789");
+        Assert.True(rebackupName.Length <= 240);
+        Assert.EndsWith(".before_overwrite_123456_789.csv", rebackupName, StringComparison.Ordinal);
+
+        string recoveryExportName = FtpTransferEngine.BuildBoundedFileNameWithPrefix(longFileName, "HIST_1_");
+        Assert.True(recoveryExportName.Length <= 240);
+        Assert.StartsWith("HIST_1_", recoveryExportName, StringComparison.Ordinal);
+        Assert.EndsWith(".csv", recoveryExportName, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Installer_UninstallWithRemoveUserData_PreservesWalAndGenWithoutRecursiveWipe()
+    {
+        string installDir = Path.Combine(_tempRoot, "ftpdx_preserve_wal_gen");
+        Directory.CreateDirectory(installDir);
+        File.WriteAllText(Path.Combine(installDir, "FTPDX.exe"), "BIN");
+        File.WriteAllText(Path.Combine(installDir, "install_manifest.txt"), "FTPDX.exe");
+
+        string userDir = InstallerEngine.UserDataDir;
+        Directory.CreateDirectory(userDir);
+        string settingsPath = Path.Combine(userDir, "settings.json");
+        string mapPath = Path.Combine(userDir, "download_path_map.json");
+        string walPath = Path.Combine(userDir, "download_path_map.wal");
+        string genPath = Path.Combine(userDir, "download_path_map.gen");
+        File.WriteAllText(settingsPath, "{}", new UTF8Encoding(false));
+        File.WriteAllText(mapPath, """{"SchemaVersion":2,"Generation":2,"BaseSeq":1,"Entries":{}}""", new UTF8Encoding(false));
+        File.WriteAllText(walPath, """{"Op":"S","K":"C:\\a","S":"h|21|u|/a","C":true,"P":"","G":2,"Seq":2}""" + "\n", new UTF8Encoding(false));
+        File.WriteAllText(genPath, "2|1|1\n", new UTF8Encoding(false));
+
+        var outcome = InstallerEngine.Uninstall(installDir, removeUserData: true, isJapanese: false, _ => { });
+
+        Assert.True(outcome.PreservedRecoveryJournal);
+        Assert.False(File.Exists(settingsPath));
+        Assert.True(File.Exists(mapPath));
+        Assert.True(File.Exists(walPath));
+        Assert.True(File.Exists(genPath));
+    }
+
+    [Fact]
+    public void Installer_LockedFixedUninstaller_PreservesRecoveryMetadataAndRecoversOnceUnlocked()
+    {
+        string installDir = Path.Combine(_tempRoot, "ftpdx_locked_uninst_p206");
+        Directory.CreateDirectory(installDir);
+        string fixedUninst = Path.Combine(installDir, "FTPDX_Uninstaller.exe");
+        byte[] binBytes = Encoding.UTF8.GetBytes("UNINSTALLER_LOCKED_TEST");
+        File.WriteAllBytes(fixedUninst, binBytes);
+        string sha = Convert.ToHexString(SHA256.HashData(binBytes)).ToLowerInvariant();
+        string id = Guid.NewGuid().ToString("N");
+        string metaPath = Path.Combine(installDir, $"._ftpdx_del_{id}.json");
+        File.WriteAllText(metaPath, JsonSerializer.Serialize(new DeferredCleanupArtifactMeta
+        {
+            SchemaVersion = 1,
+            TargetInstallDir = installDir,
+            StagedExeName = $"._ftpdx_del_{id}.exe",
+            Sha256 = sha,
+            CreatedAtUtc = DateTime.UtcNow.ToString("O")
+        }), new UTF8Encoding(false));
+
+        using (var lockStream = new FileStream(fixedUninst, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            if (OperatingSystem.IsWindows())
+            {
+                InstallerEngine.CleanupVerifiedOrphanedTxTempFilesUnlocked(installDir, isJapanese: false);
+                Assert.True(File.Exists(fixedUninst));
+                Assert.True(File.Exists(metaPath));
+            }
+        }
+
+        InstallerEngine.ValidateTargetDirectoryForInstall(installDir, isJapanese: false);
+        InstallerEngine.CleanupVerifiedOrphanedTxTempFilesUnlocked(installDir, isJapanese: false);
+        Assert.False(File.Exists(fixedUninst));
+        Assert.False(File.Exists(metaPath));
+        InstallerEngine.ValidateTargetDirectoryForInstall(installDir, isJapanese: false, allowValidatedIncompleteTx: false);
+    }
+
+    [Fact]
+    public void ManualRetry_RequireNonOverwriteOnRetry_PreservesNonOverwriteProtectionEvenIfFileExists()
+    {
+        string dlRoot = Path.Combine(_tempRoot, "dl_manual_retry_flag");
+        Directory.CreateDirectory(dlRoot);
+        string dest = Path.Combine(dlRoot, "conflict.csv");
+        File.WriteAllText(dest, "EXTERNAL_CREATED", new UTF8Encoding(false));
+
+        var job = new TransferJob("/conflict.csv", dest, 16, IsUpload: false, TransferJobKind.FileTransfer, dlRoot, RequireNonOverwriteOnRetry: true);
+        bool existedAtFirstAttempt = !job.IsUpload && !job.RequireNonOverwriteOnRetry && File.Exists(job.LocalPath);
+        Assert.False(existedAtFirstAttempt);
+
+        Assert.False(FtpTransferEngine.ShouldSkipSameSizeDownloadLiveVerified(job, skipSameSize: true, "h|21|u", null, existedAtFirstAttempt));
+
+        string tmp = FtpTransferEngine.BuildIndependentLocalTempPath(dest);
+        File.WriteAllText(tmp, "RETRY_FTP_RESULT", new UTF8Encoding(false));
+        string finalPath = DownloadPathOwnershipMap.CommitDownloadedFileAtomically(
+            dlRoot, dest, "/conflict.csv", "h|21|u", false,
+            (resolved, allowOverwrite) =>
+            {
+                Assert.False(allowOverwrite);
+                File.Move(tmp, resolved, overwrite: allowOverwrite);
+            },
+            candidateExistedBeforeDownload: existedAtFirstAttempt);
+
+        Assert.NotEqual(dest, finalPath, StringComparer.OrdinalIgnoreCase);
+        Assert.Equal("EXTERNAL_CREATED", File.ReadAllText(dest, Encoding.UTF8));
+        Assert.Equal("RETRY_FTP_RESULT", File.ReadAllText(finalPath, Encoding.UTF8));
     }
 }
 

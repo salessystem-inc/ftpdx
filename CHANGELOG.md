@@ -1,3 +1,29 @@
+## [v0.7.16] - 2026-12-07
+
+### Security & Critical Fixes (P1: 5件全件修正)
+- **【P1-01 / P2-08】所有権ストレージの世代管理・WAL厳格検証・旧版混在検知を導入 (`FtpTransferEngine.cs`)**:
+  - `download_path_map.json` を `SchemaVersion = 2` 封筒形式（`Generation` / `BaseSeq` / `Entries`）へ昇格し、世代サイドカー `download_path_map.gen`（`Generation|BaseSeq|HasWal`）と WAL レコードの `G`（世代）・`Seq`（厳密連続番号）・末尾改行（`
+`）チェック・`FileOptions.WriteThrough` + `Flush(flushToDisk: true)` を導入。
+  - WAL 消失、末尾改行欠落（途中切断）、別世代 WAL、連番欠落、旧バージョンによるベース JSON 書き戻し／世代巻き戻しをすべて検知してフェイルクローズ停止（`.corrupt` 保全）。一方、コンパクションで新世代ベース JSON が確定した直後に旧世代 WAL 削除前で中断したケースは安全に自動清掃して復旧。
+  - ※v0.7.16 以降の所有権形式と v0.7.14 以前の旧ポータブル版の混在利用は非推奨（旧版側も `SchemaVersion` 数値によりフェイルクローズし、WAL 無視によるサイレント上書きを防止）。v0.7.12〜v0.7.15 からの初回アップグレードは自動移行対応。
+- **【P1-02】過去の所有権記録による新規作成外部ファイルの上書きを根絶 (`FtpTransferEngine.cs`)**:
+  - `CommitDownloadedFileAtomically` および `ResolveDownloadLocalPathWithOwnershipMap` で、`candidateExistedBeforeDownload == false` の場合は過去の所有権が一致していてもディスク上に出現したファイルを衝突として保護し、`allowOverwrite = false` を強制（代替パスへ切り替わった場合も同様）。
+  - さらに `TransferJob.RequireNonOverwriteOnRetry` を追加し、初回不存在のまま失敗したダウンロードをユーザーが手動再試行する場合も非上書き安全条件を引き継ぐよう修正。
+- **【P1-03】安全アップロードで直接リネームから旧ファイル退避方式へ切替時の上書き確認・再バックアップ漏れを修正 (`FtpTransferEngine.cs`)**:
+  - `UploadFileAtomicSafeAsync` で直接リネームが拒否され旧ファイル退避方式（`OldStagedPending`）へ移行する境界でも、`beforeCommitSwapAsync`（上書き確認・変更検知に伴う再バックアップ）を再実行し、実際に退避するリモートファイルの最新サイズを `journal.OriginalSize` へ常に更新するよう修正（`ExecuteDirectToStagedFallbackGuardAsync` で共通検証）。
+- **【P1-04】通常ダウンロードによる FTPDX 自身の安全管理ファイル上書きを禁止 (`FtpTransferEngine.cs`)**:
+  - `DownloadPathOwnershipMap.IsProtectedFtpdxSafetyFilePath` / `ValidateNotProtectedFtpdxSafetyFilePath` を追加し、`%AppData%\FTPDX` 等に保存される `download_path_map.*`・`recovery_journal.*` への書き込みを通常ダウンロード・所有権確定・復旧エクスポートの全経路で `NonRetryableTransferException` により遮断。
+- **【P1-05】NAS のネットワークドライブ割当（`Z:\`）と UNC パス（`\\NAS\share\`）・Windows 8.3 短縮パスの表記揺れによる所有権保護突破を防止 (`FtpTransferEngine.cs`)**:
+  - `LocalPathCanonicalizer` を導入し、Windows 上でネットワークドライブを `WNetGetConnectionW` により UNC 実体パスへ正規化、8.3 短縮パスを `GetLongPathNameW` で展開した統一キーで所有権を照合・逆引き。
+
+### Fixed & Improved (P2: 6件全件修正 + xUnit 統合回帰テスト 74件へ拡充)
+- **【P2-06】固定名アンインストーラー排他ロック時に復旧メタデータを削除しないよう修正 (`installer/InstallerEngine.cs`)**: `CheckDeferredCleanupMetaMatchFileSha256` を 3 状態（`Matched` / `Mismatched` / `Unreadable`）化し、ロック等でハッシュ確認不能な `Unreadable` 時は対応する `._ftpdx_del_*.json` を削除せず確実に保持。
+- **【P2-07】自動再試行時の同一サイズ誤スキップを防止 (`FtpTransferEngine.cs`)**: `ShouldSkipSameSizeDownloadLiveVerified` に `candidateExistedBeforeDownload` を渡し、初回不存在だった保存先へ再試行中に出現した外部ファイルを誤スキップしないよう統一。
+- **【P2-09】230 文字以上の長い正常ファイル名での転送失敗を解消 (`FtpTransferEngine.cs`)**: `BuildIndependentLocalTempPath`・`BuildIndependentRemoteTempPath` により通常アップロード／ダウンロード／バックアップ／再バックアップ／復旧退避・エクスポートの全一時ファイル名を元ファイル名から完全独立化（固定 49 文字以下）。さらに `BuildBoundedFileNameWithSuffix` / `BuildBoundedFileNameWithPrefix` でハッシュ・連番・再バックアップ日時付与後も 240 文字以内に収まるよう統一。
+- **【P2-10】失敗ジョブ再試行時のローカルフォルダ再探索をバックグラウンド実行化 (`FtpTransferEngine.cs`)**: `RetryFailedItemsAsync` の `EnumerateLocalDirectoryExplicit` を `await Task.Run(..., ct)` へ移し、NAS 等の大量フォルダ再探索中も UI 応答性とキャンセル操作を維持。
+- **【P2-11】アンインストール時のユーザーデータ削除と WAL 更新の競合を根絶 (`installer/InstallerEngine.cs`)**: `UninstallCore` で復旧ジャーナル Mutex と所有権マップ Mutex の両方を固定順序で取得し、`Directory.Delete(UserDataDir, recursive: true)` を完全廃止。非保護ファイルのみ個別削除したうえで空フォルダ時のみ `TryDeleteEmptyDirectory` を実行。
+- **【自動回帰テスト拡充】`tests/FTPDX.Tests/SafetyAndRecoveryTests.cs` を 64件 → 74件へ拡充**。
+
 ## [v0.7.15] - 2026-12-07
 
 ### Security & Critical Fixes (P1: 2件全件修正)

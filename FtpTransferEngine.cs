@@ -3,6 +3,7 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Security.Authentication;
 using System.Threading;
 using System.Diagnostics;
@@ -41,7 +42,8 @@ public record TransferJob(
     string LocalBaseDir = "",
     string FilterFoldersCsv = "",
     bool InsideTargetFolder = false,
-    bool IsCollisionAlias = false);
+    bool IsCollisionAlias = false,
+    bool RequireNonOverwriteOnRetry = false);
 
 public record FailedTransferItem(
     TransferJob Job,
@@ -229,11 +231,127 @@ public enum RemoteDirectoryExistence
 /// ・変換後ハッシュ名と通常ファイル名の一致、親フォルダの大文字小文字違い、複数プロセス同時保存による
 ///   別バッチ間の上書きおよび同一サイズ誤スキップを防止する。
 /// </summary>
+/// <summary>
+/// P1-05: ネットワークドライブ(Z:\ 等)→UNC 実体パス(\\server\share\...)および Windows 8.3 短縮パスを
+/// 可能な範囲で正規化し、同一実体への別表記による所有権保護突破を防ぐヘルパー。
+/// </summary>
+internal static class LocalPathCanonicalizer
+{
+    private const int NoError = 0;
+
+    [DllImport("mpr.dll", CharSet = CharSet.Unicode)]
+    private static extern int WNetGetConnection(string localName, StringBuilder remoteName, ref int length);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern int GetLongPathName(string lpszShortPath, StringBuilder lpszLongPath, int cchBuffer);
+
+    internal static Func<string, string>? OverrideForTest { get; set; }
+
+    public static string CanonicalizeForOwnershipKey(string localPath)
+    {
+        string full = Path.TrimEndingDirectorySeparator(Path.GetFullPath(localPath));
+        if (OverrideForTest != null)
+        {
+            return Path.TrimEndingDirectorySeparator(OverrideForTest(full));
+        }
+
+        if (OperatingSystem.IsWindows())
+        {
+            full = ExpandWindowsShortPathIfApplicable(full);
+            full = ResolveMappedNetworkDriveToUnc(full);
+        }
+
+        return Path.TrimEndingDirectorySeparator(full);
+    }
+
+    private static string ResolveMappedNetworkDriveToUnc(string path)
+    {
+        try
+        {
+            if (path.Length < 2 || !char.IsLetter(path[0]) || path[1] != ':') return path;
+            string driveName = path[..2];
+            var di = new DriveInfo(driveName);
+            if (di.DriveType != DriveType.Network) return path;
+
+            int capacity = 512;
+            var sb = new StringBuilder(capacity);
+            int res = WNetGetConnection(driveName, sb, ref capacity);
+            if (res == 234 && capacity > 0) // ERROR_MORE_DATA
+            {
+                sb = new StringBuilder(capacity);
+                res = WNetGetConnection(driveName, sb, ref capacity);
+            }
+            if (res == NoError && sb.Length > 0)
+            {
+                string uncRoot = sb.ToString().TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                string rest = path.Length > 2 ? path[2..] : "";
+                return string.IsNullOrEmpty(rest) ? uncRoot : uncRoot + rest;
+            }
+        }
+        catch { }
+        return path;
+    }
+
+    private static string ExpandWindowsShortPathIfApplicable(string path)
+    {
+        try
+        {
+            if (!path.Contains('~')) return path;
+
+            // 最長の既存親プレフィックスまで遡って GetLongPathNameW を適用し、未作成末尾セグメントを再結合する
+            string probe = path;
+            var tailSegments = new Stack<string>();
+            while (!string.IsNullOrEmpty(probe) && !File.Exists(probe) && !Directory.Exists(probe))
+            {
+                string? parent = Path.GetDirectoryName(probe);
+                if (string.IsNullOrEmpty(parent) || string.Equals(parent, probe, StringComparison.OrdinalIgnoreCase))
+                {
+                    return path;
+                }
+                tailSegments.Push(Path.GetFileName(probe));
+                probe = parent;
+            }
+
+            if (string.IsNullOrEmpty(probe)) return path;
+
+            int cap = Math.Max(512, probe.Length + 256);
+            var sb = new StringBuilder(cap);
+            int len = GetLongPathName(probe, sb, cap);
+            if (len > cap)
+            {
+                sb = new StringBuilder(len + 1);
+                len = GetLongPathName(probe, sb, sb.Capacity);
+            }
+            if (len <= 0) return path;
+
+            string expanded = sb.ToString();
+            while (tailSegments.Count > 0)
+            {
+                expanded = Path.Combine(expanded, tailSegments.Pop());
+            }
+            return expanded;
+        }
+        catch
+        {
+            return path;
+        }
+    }
+}
+
 internal sealed class DownloadOwnershipEntry
 {
     public string SourceKey { get; set; } = "";
     public bool Confirmed { get; set; } = false;
     public string PreviousSourceKey { get; set; } = "";
+}
+
+internal sealed class DownloadOwnershipBaseDocument
+{
+    public const int CurrentSchemaVersion = 2;
+    public int SchemaVersion { get; set; } = CurrentSchemaVersion;
+    public long Generation { get; set; } = 1;
+    public long BaseSeq { get; set; } = 0;
+    public Dictionary<string, DownloadOwnershipEntry> Entries { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 }
 
 internal sealed class DownloadOwnershipWalRecord
@@ -243,6 +361,8 @@ internal sealed class DownloadOwnershipWalRecord
     public string S { get; set; } = "";
     public bool C { get; set; } = false;
     public string P { get; set; } = "";
+    public long G { get; set; } = 0;
+    public long Seq { get; set; } = 0;
 }
 
 internal sealed class DownloadOwnershipIndex
@@ -339,13 +459,12 @@ internal sealed class DownloadOwnershipIndex
 }
 
 /// <summary>
-/// P1-01 / P1-02 / P2-03 / P2-05 / P2-06:
-/// プロセス間 Mutex 保護下の永続所有権マップ（Append-Only WAL ＋ 定期コンパクション方式）。
-/// ・破損・読込不能・保存失敗・Mutex取得失敗時はフェイルクローズで停止
+/// P1-01 / P1-02 / P1-04 / P1-05 / P2-08:
+/// プロセス間 Mutex 保護下の世代管理付き Append-Only WAL 永続所有権マップ。
+/// ・SchemaVersion=2 封筒形式＋download_path_map.gen サイドカー＋WAL 世代(G)・連番(Seq)・末尾改行厳格検証
+/// ・旧ポータブル版(v0.7.14以前)によるベースJSONの巻き戻り／WAL無視を検知してフェイルクローズ停止
+/// ・全永続書込で Flush(flushToDisk: true) を実行し、電源断時の未フラッシュ破損リスクを低減
 /// ・所有権エントリの自動削除は完全廃止（NAS切断・権限不足による保護情報消失を防止）
-/// ・v0.7.12 旧文字列形式は Confirmed=false（未検証）として移行
-/// ・ファイルごとの予約(Confirmed=false)→配置→確定(Confirmed=true)を O(1) WAL 追記で行い、
-///   大量転送時の全件 JSON シリアライズ過負荷を解消しつつ 2 相トランザクション安全性を完全維持
 /// </summary>
 internal static class DownloadPathOwnershipMap
 {
@@ -364,7 +483,14 @@ internal static class DownloadPathOwnershipMap
     private static bool _cachedWalExists;
     private static long _cachedWalLength;
     private static long _cachedWalWriteTicks;
+    private static bool _cachedGenExists;
+    private static long _cachedGenLength;
+    private static long _cachedGenWriteTicks;
     private static int _cachedWalLineCount;
+    private static long _cachedGeneration = 1;
+    private static long _cachedBaseSeq = 0;
+    private static long _cachedCurrentSeq = 0;
+    private static bool _cachedHasWalMarker = false;
     private static DownloadOwnershipIndex? _cachedIndex;
 
     private static string? _mapDirectoryOverride;
@@ -404,26 +530,91 @@ internal static class DownloadPathOwnershipMap
         _cachedWalExists = false;
         _cachedWalLength = 0;
         _cachedWalWriteTicks = 0;
+        _cachedGenExists = false;
+        _cachedGenLength = 0;
+        _cachedGenWriteTicks = 0;
         _cachedWalLineCount = 0;
+        _cachedGeneration = 1;
+        _cachedBaseSeq = 0;
+        _cachedCurrentSeq = 0;
+        _cachedHasWalMarker = false;
     }
 
-    private static string BaseDirPath => string.IsNullOrWhiteSpace(_mapDirectoryOverride)
+    internal static string BaseDirPath => string.IsNullOrWhiteSpace(_mapDirectoryOverride)
         ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "FTPDX")
         : _mapDirectoryOverride!;
 
     internal static string MapFilePath => Path.Combine(BaseDirPath, "download_path_map.json");
     internal static string WalFilePath => Path.Combine(BaseDirPath, "download_path_map.wal");
+    internal static string GenFilePath => Path.Combine(BaseDirPath, "download_path_map.gen");
 
     internal static string GetMutexName() => string.IsNullOrWhiteSpace(_mapDirectoryOverride)
         ? CrossProcessMutexName
         : $"Local\\FTPDX.DownloadOwnership.{Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(_mapDirectoryOverride!))).ToLowerInvariant()[..12]}";
 
-    // P2-05: ドライブルート(C:\ 等)を壊さない正規化
+    // P1-05 / P2-05: ネットワークドライブ→UNC・8.3短縮パス・ドライブルートを統一正規化
     internal static string NormalizeLocalKey(string localPath)
-        => Path.TrimEndingDirectorySeparator(Path.GetFullPath(localPath));
+        => LocalPathCanonicalizer.CanonicalizeForOwnershipKey(localPath);
 
     public static string BuildSourceKey(string resourceKey, string remoteFullPath)
         => $"{resourceKey}|{remoteFullPath}";
+
+    /// <summary>
+    /// P1-04: 通常ダウンロードが FTPDX 自身の安全管理ファイル（所有権マップ・WAL・世代ファイル・復旧ジャーナル）を
+    /// 上書き・破壊しないよう検証する。
+    /// </summary>
+    internal static bool IsProtectedFtpdxSafetyFilePath(string localPath)
+    {
+        if (string.IsNullOrWhiteSpace(localPath)) return false;
+        try
+        {
+            string normTarget = NormalizeLocalKey(localPath);
+            string leaf = Path.GetFileName(normTarget);
+            if (string.IsNullOrEmpty(leaf)) return false;
+
+            bool isProtectedName =
+                leaf.Equals("download_path_map.json", StringComparison.OrdinalIgnoreCase) ||
+                leaf.Equals("download_path_map.wal", StringComparison.OrdinalIgnoreCase) ||
+                leaf.Equals("download_path_map.gen", StringComparison.OrdinalIgnoreCase) ||
+                leaf.StartsWith("download_path_map.", StringComparison.OrdinalIgnoreCase) ||
+                leaf.Equals("recovery_journal.json", StringComparison.OrdinalIgnoreCase) ||
+                leaf.Equals("recovery_journal.json.bak", StringComparison.OrdinalIgnoreCase) ||
+                leaf.Equals("recovery_journal.gen", StringComparison.OrdinalIgnoreCase) ||
+                leaf.StartsWith("recovery_journal.", StringComparison.OrdinalIgnoreCase);
+
+            if (!isProtectedName) return false;
+
+            string? rawParent = Path.GetDirectoryName(normTarget);
+            if (string.IsNullOrEmpty(rawParent)) return false;
+            string normParent = NormalizeLocalKey(rawParent);
+
+            var protectedDirs = new List<string>
+            {
+                NormalizeLocalKey(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "FTPDX")),
+                NormalizeLocalKey(BaseDirPath)
+            };
+            if (!string.IsNullOrWhiteSpace(UploadRecoveryJournal.JournalDirectoryOverride))
+            {
+                protectedDirs.Add(NormalizeLocalKey(UploadRecoveryJournal.JournalDirectoryOverride!));
+            }
+
+            return protectedDirs.Any(d => string.Equals(normParent, d, StringComparison.OrdinalIgnoreCase));
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    internal static void ValidateNotProtectedFtpdxSafetyFilePath(string localPath)
+    {
+        if (IsProtectedFtpdxSafetyFilePath(localPath))
+        {
+            throw new NonRetryableTransferException(
+                SafeUploadOutcome.RecoveryRequired,
+                $"FTPDX 自身の安全管理ファイル({localPath})を通常ダウンロードで上書き・変更することはできません。別の保存先フォルダを指定してください。");
+        }
+    }
 
     private static bool PathExistsOrThrowIfInaccessible(string path)
     {
@@ -459,6 +650,85 @@ internal static class DownloadPathOwnershipMap
         return (true, fi.Length, fi.LastWriteTimeUtc.Ticks);
     }
 
+    private static void WriteTextAtomicWithFlushStrict(string targetPath, string content)
+    {
+        string? dir = Path.GetDirectoryName(targetPath);
+        if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+        string tmp = Path.Combine(dir ?? ".", $"._ftpdx_map_{Guid.NewGuid():N}.ftpdxtmp");
+        try
+        {
+            byte[] bytes = new UTF8Encoding(false).GetBytes(content);
+            using (var fs = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None, 4096, FileOptions.WriteThrough))
+            {
+                fs.Write(bytes, 0, bytes.Length);
+                fs.Flush(flushToDisk: true);
+            }
+            File.Move(tmp, targetPath, overwrite: true);
+        }
+        catch
+        {
+            try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+            throw;
+        }
+    }
+
+    private static (bool Exists, long Generation, long BaseSeq, bool HasWal) ReadGenSidecarStrictUnlocked()
+    {
+        string genPath = GenFilePath;
+        if (!PathExistsOrThrowIfInaccessible(genPath))
+        {
+            return (false, 0, 0, false);
+        }
+        try
+        {
+            string raw = File.ReadAllText(genPath, Encoding.UTF8).Trim();
+            string[] parts = raw.Split('|');
+            if (parts.Length != 3 ||
+                !long.TryParse(parts[0], out long g) || g < 1 ||
+                !long.TryParse(parts[1], out long bSeq) || bSeq < 0 ||
+                (parts[2] != "0" && parts[2] != "1"))
+            {
+                throw new InvalidDataException($"Invalid sidecar content: '{raw}'");
+            }
+            return (true, g, bSeq, parts[2] == "1");
+        }
+        catch (NonRetryableTransferException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            string corruptGen = $"{genPath}.corrupt.{DateTime.Now:yyyyMMddHHmmss}";
+            try { File.Copy(genPath, corruptGen, overwrite: true); } catch { }
+            throw new NonRetryableTransferException(
+                SafeUploadOutcome.RecoveryRequired,
+                $"ダウンロード所有権世代ファイル({genPath})が破損しているため安全停止しました: {ex.Message}",
+                ex);
+        }
+    }
+
+    private static void WriteGenSidecarStrictUnlocked(long generation, long baseSeq, bool hasWal)
+    {
+        string genPath = GenFilePath;
+        try
+        {
+            WriteTextAtomicWithFlushStrict(genPath, $"{generation}|{baseSeq}|{(hasWal ? "1" : "0")}\n");
+            var st = StatFileStrict(genPath);
+            _cachedGenExists = st.Exists;
+            _cachedGenLength = st.Length;
+            _cachedGenWriteTicks = st.WriteTicks;
+            _cachedHasWalMarker = hasWal;
+        }
+        catch (Exception ex)
+        {
+            InvalidateInMemoryCache();
+            throw new NonRetryableTransferException(
+                SafeUploadOutcome.RecoveryRequired,
+                $"ダウンロード所有権世代ファイル({genPath})の保存に失敗しました: {ex.Message}",
+                ex);
+        }
+    }
+
     private static T ExecuteWithLockStrict<T>(Func<T> action)
     {
         string mutexName = GetMutexName();
@@ -483,8 +753,66 @@ internal static class DownloadPathOwnershipMap
         }
     }
 
-    private static void ApplyWalChunkStrict(DownloadOwnershipIndex index, string walText, string walPath, ref int lineCount)
+    private static void ParseEntriesObjectStrict(JsonElement entriesObj, Dictionary<string, DownloadOwnershipEntry> target)
     {
+        foreach (var prop in entriesObj.EnumerateObject())
+        {
+            if (prop.Value.ValueKind == JsonValueKind.String)
+            {
+                string val = prop.Value.GetString() ?? "";
+                if (string.IsNullOrWhiteSpace(val))
+                {
+                    throw new InvalidDataException($"Empty legacy ownership value for '{prop.Name}'.");
+                }
+                target[prop.Name] = new DownloadOwnershipEntry
+                {
+                    SourceKey = val,
+                    Confirmed = false
+                };
+            }
+            else if (prop.Value.ValueKind == JsonValueKind.Object)
+            {
+                if (!prop.Value.TryGetProperty("Confirmed", out var confProp) ||
+                    confProp.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+                {
+                    throw new InvalidDataException($"Missing or invalid 'Confirmed' field for '{prop.Name}'.");
+                }
+                var entry = JsonSerializer.Deserialize<DownloadOwnershipEntry>(prop.Value.GetRawText(), JsonOpts);
+                if (entry == null || string.IsNullOrWhiteSpace(entry.SourceKey))
+                {
+                    throw new InvalidDataException($"Invalid ownership entry for '{prop.Name}'.");
+                }
+                entry.Confirmed = confProp.GetBoolean();
+                target[prop.Name] = entry;
+            }
+            else
+            {
+                throw new InvalidDataException($"Unexpected JSON value kind for '{prop.Name}'.");
+            }
+        }
+    }
+
+    /// <summary>
+    /// P2-08: WAL の末尾改行・世代(G)・厳密連続番号(Seq)を検証しながら適用する。
+    /// 末尾改行が欠落した途中書込 WAL や、別世代／欠番 WAL は必ず例外で拒否する。
+    /// </summary>
+    private static void ApplyWalBytesStrict(
+        DownloadOwnershipIndex index,
+        byte[] walBytes,
+        string walPath,
+        long expectedGen,
+        ref long currentSeq,
+        ref int lineCount)
+    {
+        if (walBytes.Length == 0) return;
+
+        // P2-08: 末尾が LF('\n') で終端していない WAL は途中切断書込として拒否（次追記での JSON 連結破損を防止）
+        if (walBytes[^1] != (byte)'\n')
+        {
+            throw new InvalidDataException($"WAL file '{walPath}' is truncated (missing trailing newline).");
+        }
+
+        string walText = Encoding.UTF8.GetString(walBytes);
         using var sr = new StringReader(walText);
         string? line;
         while ((line = sr.ReadLine()) != null)
@@ -495,6 +823,16 @@ internal static class DownloadPathOwnershipMap
             {
                 throw new InvalidDataException($"Invalid WAL record in '{walPath}'.");
             }
+            if (rec.G != expectedGen)
+            {
+                throw new InvalidDataException($"WAL generation mismatch in '{walPath}' (expected {expectedGen}, got {rec.G}).");
+            }
+            long expectedSeq = currentSeq + 1;
+            if (rec.Seq != expectedSeq)
+            {
+                throw new InvalidDataException($"WAL sequence gap/mismatch in '{walPath}' (expected {expectedSeq}, got {rec.Seq}).");
+            }
+
             if (rec.Op == "D")
             {
                 index.RemoveEntry(rec.K);
@@ -512,7 +850,35 @@ internal static class DownloadPathOwnershipMap
                     PreviousSourceKey = rec.P ?? ""
                 });
             }
+            currentSeq = rec.Seq;
             lineCount++;
+        }
+    }
+
+    private static bool IsAlreadyCompactedPreviousGenerationWal(byte[] walBytes, long baseGen, long baseSeq)
+    {
+        if (walBytes.Length == 0 || baseGen <= 1 || walBytes[^1] != (byte)'\n') return false;
+        try
+        {
+            string text = Encoding.UTF8.GetString(walBytes);
+            using var sr = new StringReader(text);
+            string? line;
+            bool anyRecord = false;
+            while ((line = sr.ReadLine()) != null)
+            {
+                if (string.IsNullOrWhiteSpace(line)) continue;
+                var rec = JsonSerializer.Deserialize<DownloadOwnershipWalRecord>(line, JsonOpts);
+                if (rec == null || rec.G != baseGen - 1 || rec.Seq <= 0 || rec.Seq > baseSeq)
+                {
+                    return false;
+                }
+                anyRecord = true;
+            }
+            return anyRecord;
+        }
+        catch
+        {
+            return false;
         }
     }
 
@@ -521,9 +887,17 @@ internal static class DownloadPathOwnershipMap
         Interlocked.Increment(ref _diskLoadCount);
         string p = MapFilePath;
         string wal = WalFilePath;
+        string genPath = GenFilePath;
 
+        var sidecar = ReadGenSidecarStrictUnlocked();
         var baseStat = StatFileStrict(p);
+        var walStat = StatFileStrict(wal);
+        var genStat = StatFileStrict(genPath);
+
         var entries = new Dictionary<string, DownloadOwnershipEntry>(StringComparer.OrdinalIgnoreCase);
+        long baseGen = 1;
+        long baseSeq = 0;
+        bool isSchema2Base = false;
 
         if (baseStat.Exists)
         {
@@ -541,40 +915,32 @@ internal static class DownloadPathOwnershipMap
                     throw new InvalidDataException("Download ownership map root is not a JSON object.");
                 }
 
-                foreach (var prop in jdoc.RootElement.EnumerateObject())
+                if (jdoc.RootElement.TryGetProperty("SchemaVersion", out var verProp))
                 {
-                    if (prop.Value.ValueKind == JsonValueKind.String)
+                    if (verProp.ValueKind != JsonValueKind.Number || verProp.GetInt32() != DownloadOwnershipBaseDocument.CurrentSchemaVersion)
                     {
-                        string val = prop.Value.GetString() ?? "";
-                        if (string.IsNullOrWhiteSpace(val))
-                        {
-                            throw new InvalidDataException($"Empty legacy ownership value for '{prop.Name}'.");
-                        }
-                        entries[prop.Name] = new DownloadOwnershipEntry
-                        {
-                            SourceKey = val,
-                            Confirmed = false
-                        };
+                        throw new InvalidDataException($"Unsupported ownership map SchemaVersion: {verProp}");
                     }
-                    else if (prop.Value.ValueKind == JsonValueKind.Object)
+                    if (!jdoc.RootElement.TryGetProperty("Generation", out var genProp) || genProp.ValueKind != JsonValueKind.Number || genProp.GetInt64() < 1 ||
+                        !jdoc.RootElement.TryGetProperty("BaseSeq", out var seqProp) || seqProp.ValueKind != JsonValueKind.Number || seqProp.GetInt64() < 0 ||
+                        !jdoc.RootElement.TryGetProperty("Entries", out var entriesProp) || entriesProp.ValueKind != JsonValueKind.Object)
                     {
-                        if (!prop.Value.TryGetProperty("Confirmed", out var confProp) ||
-                            confProp.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
-                        {
-                            throw new InvalidDataException($"Missing or invalid 'Confirmed' field for '{prop.Name}'.");
-                        }
-                        var entry = JsonSerializer.Deserialize<DownloadOwnershipEntry>(prop.Value.GetRawText(), JsonOpts);
-                        if (entry == null || string.IsNullOrWhiteSpace(entry.SourceKey))
-                        {
-                            throw new InvalidDataException($"Invalid ownership entry for '{prop.Name}'.");
-                        }
-                        entry.Confirmed = confProp.GetBoolean();
-                        entries[prop.Name] = entry;
+                        throw new InvalidDataException("SchemaVersion=2 ownership map is missing required Generation/BaseSeq/Entries.");
                     }
-                    else
+                    baseGen = genProp.GetInt64();
+                    baseSeq = seqProp.GetInt64();
+                    isSchema2Base = true;
+                    ParseEntriesObjectStrict(entriesProp, entries);
+                }
+                else
+                {
+                    // P1-01: サイドカー世代が既に存在する環境で旧版フラットJSONへ書き戻された場合は旧版混在／巻き戻りとして拒否
+                    if (sidecar.Exists && (sidecar.Generation > 1 || sidecar.BaseSeq > 0))
                     {
-                        throw new InvalidDataException($"Unexpected JSON value kind for '{prop.Name}'.");
+                        throw new InvalidDataException(
+                            $"旧形式の所有権マップが検出されましたが、世代サイドカーは第{sidecar.Generation}世代を記録しています（旧バージョンの混在起動による整合性崩れを検知）。");
                     }
+                    ParseEntriesObjectStrict(jdoc.RootElement, entries);
                 }
             }
             catch (NonRetryableTransferException)
@@ -588,21 +954,61 @@ internal static class DownloadPathOwnershipMap
                 try { File.Copy(p, corruptCopy, overwrite: true); } catch { }
                 throw new NonRetryableTransferException(
                     SafeUploadOutcome.RecoveryRequired,
-                    $"ダウンロード所有権マップ({p})が破損または読み取り不能のため、既存ファイル誤上書きを防ぐ目的で安全停止しました。\n退避先: {corruptCopy}\n原因: {ex.Message}",
+                    $"ダウンロード所有権マップ({p})が破損または旧バージョン混在による不整合を検知したため安全停止しました。\n退避先: {corruptCopy}\n原因: {ex.Message}",
                     ex);
             }
         }
+        else if (sidecar.Exists && (sidecar.Generation > 1 || sidecar.BaseSeq > 0))
+        {
+            // 第2世代以降なのにベースJSONが消失している場合はフェイルクローズ
+            InvalidateInMemoryCache();
+            throw new NonRetryableTransferException(
+                SafeUploadOutcome.RecoveryRequired,
+                $"ダウンロード所有権マップ({p})が消失しています（世代サイドカーは第{sidecar.Generation}世代を記録）。既存ファイル保護のため停止しました。");
+        }
+
+        // P1-01 / P2-08: ベースJSONの世代巻き戻り検知
+        if (sidecar.Exists && baseGen < sidecar.Generation)
+        {
+            InvalidateInMemoryCache();
+            throw new NonRetryableTransferException(
+                SafeUploadOutcome.RecoveryRequired,
+                $"ダウンロード所有権マップの世代巻き戻りを検知しました (ベース第{baseGen}世代 < サイドカー第{sidecar.Generation}世代)。");
+        }
+
+        // P2-08: サイドカーが「現在世代にWAL必須」と記録しているのに WAL が消失している場合はフェイルクローズ
+        if (sidecar.Exists && sidecar.Generation == baseGen && sidecar.HasWal && (!walStat.Exists || walStat.Length == 0))
+        {
+            InvalidateInMemoryCache();
+            throw new NonRetryableTransferException(
+                SafeUploadOutcome.RecoveryRequired,
+                $"ダウンロード所有権WAL({wal})が欠落または0バイトのため、最新所有権を復元できず安全停止しました（世代={baseGen}）。");
+        }
 
         var index = DownloadOwnershipIndex.BuildFrom(entries);
-        var walStat = StatFileStrict(wal);
+        long currentSeq = baseSeq;
         int walLines = 0;
 
         if (walStat.Exists && walStat.Length > 0)
         {
             try
             {
-                string walText = File.ReadAllText(wal, Encoding.UTF8);
-                ApplyWalChunkStrict(index, walText, wal, ref walLines);
+                byte[] walBytes = File.ReadAllBytes(wal);
+                if (isSchema2Base && IsAlreadyCompactedPreviousGenerationWal(walBytes, baseGen, baseSeq))
+                {
+                    // P2-08: コンパクションでベースJSON(baseGen)は置換済みだが旧世代WAL(baseGen-1)削除前に強制終了したケース -> 安全清掃
+                    try { File.Delete(wal); } catch { }
+                    walStat = StatFileStrict(wal);
+                    if (sidecar.Exists && sidecar.Generation < baseGen)
+                    {
+                        WriteGenSidecarStrictUnlocked(baseGen, baseSeq, hasWal: false);
+                        genStat = StatFileStrict(genPath);
+                    }
+                }
+                else
+                {
+                    ApplyWalBytesStrict(index, walBytes, wal, baseGen, ref currentSeq, ref walLines);
+                }
             }
             catch (NonRetryableTransferException)
             {
@@ -615,7 +1021,7 @@ internal static class DownloadPathOwnershipMap
                 try { File.Copy(wal, corruptWal, overwrite: true); } catch { }
                 throw new NonRetryableTransferException(
                     SafeUploadOutcome.RecoveryRequired,
-                    $"ダウンロード所有権WAL({wal})が破損または読み取り不能のため安全停止しました。\n退避先: {corruptWal}\n原因: {ex.Message}",
+                    $"ダウンロード所有権WAL({wal})が破損・途中切断または別世代のため安全停止しました。\n退避先: {corruptWal}\n原因: {ex.Message}",
                     ex);
             }
         }
@@ -627,7 +1033,14 @@ internal static class DownloadPathOwnershipMap
         _cachedWalExists = walStat.Exists;
         _cachedWalLength = walStat.Length;
         _cachedWalWriteTicks = walStat.WriteTicks;
+        _cachedGenExists = genStat.Exists;
+        _cachedGenLength = genStat.Length;
+        _cachedGenWriteTicks = genStat.WriteTicks;
         _cachedWalLineCount = walLines;
+        _cachedGeneration = baseGen;
+        _cachedBaseSeq = baseSeq;
+        _cachedCurrentSeq = currentSeq;
+        _cachedHasWalMarker = sidecar.Exists && sidecar.Generation == baseGen && sidecar.HasWal;
         _cachedIndex = index;
 
         return index;
@@ -637,8 +1050,10 @@ internal static class DownloadPathOwnershipMap
     {
         string p = MapFilePath;
         string wal = WalFilePath;
+        string genPath = GenFilePath;
         var baseStat = StatFileStrict(p);
         var walStat = StatFileStrict(wal);
+        var genStat = StatFileStrict(genPath);
 
         bool sameBase = _cachedIndex != null &&
                         string.Equals(_cachedMapPath, p, StringComparison.OrdinalIgnoreCase) &&
@@ -646,7 +1061,11 @@ internal static class DownloadPathOwnershipMap
                         _cachedBaseLength == baseStat.Length &&
                         _cachedBaseWriteTicks == baseStat.WriteTicks;
 
-        if (sameBase)
+        bool sameGen = _cachedGenExists == genStat.Exists &&
+                       _cachedGenLength == genStat.Length &&
+                       _cachedGenWriteTicks == genStat.WriteTicks;
+
+        if (sameBase && sameGen)
         {
             bool sameWal = _cachedWalExists == walStat.Exists &&
                            _cachedWalLength == walStat.Length &&
@@ -656,6 +1075,7 @@ internal static class DownloadPathOwnershipMap
                 return _cachedIndex!;
             }
 
+            // 他プロセスが同世代 WAL へ追記した場合: 増分バイトのみ厳格検証しつつ O(delta) 同期
             if (walStat.Exists && walStat.Length > _cachedWalLength)
             {
                 try
@@ -673,8 +1093,11 @@ internal static class DownloadPathOwnershipMap
                             if (r == 0) break;
                             totalRead += r;
                         }
-                        string deltaText = Encoding.UTF8.GetString(buf, 0, totalRead);
-                        ApplyWalChunkStrict(_cachedIndex!, deltaText, wal, ref _cachedWalLineCount);
+                        if (totalRead != deltaBytesLen)
+                        {
+                            throw new IOException("Short read while syncing WAL delta.");
+                        }
+                        ApplyWalBytesStrict(_cachedIndex!, buf, wal, _cachedGeneration, ref _cachedCurrentSeq, ref _cachedWalLineCount);
                     }
                     _cachedWalExists = true;
                     _cachedWalLength = walStat.Length;
@@ -707,15 +1130,18 @@ internal static class DownloadPathOwnershipMap
         string? dir = Path.GetDirectoryName(wal);
         if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
 
+        rec.G = _cachedGeneration;
+        rec.Seq = _cachedCurrentSeq + 1;
+
         string line = JsonSerializer.Serialize(rec, JsonOpts) + "\n";
         byte[] bytes = new UTF8Encoding(false).GetBytes(line);
 
         try
         {
-            using (var fs = new FileStream(wal, FileMode.Append, FileAccess.Write, FileShare.Read))
+            using (var fs = new FileStream(wal, FileMode.Append, FileAccess.Write, FileShare.Read, 4096, FileOptions.WriteThrough))
             {
                 fs.Write(bytes, 0, bytes.Length);
-                fs.Flush();
+                fs.Flush(flushToDisk: true);
             }
             Interlocked.Increment(ref _walAppendCount);
 
@@ -733,11 +1159,22 @@ internal static class DownloadPathOwnershipMap
                 });
             }
 
+            _cachedCurrentSeq = rec.Seq;
             var walStat = StatFileStrict(wal);
             _cachedWalExists = walStat.Exists;
             _cachedWalLength = walStat.Length;
             _cachedWalWriteTicks = walStat.WriteTicks;
             _cachedWalLineCount++;
+
+            // 世代の初回 WAL 追記時にのみ .gen サイドカーへ HasWal=1 を記録（O(1) で WAL 消失検知を有効化）
+            if (!_cachedHasWalMarker)
+            {
+                WriteGenSidecarStrictUnlocked(_cachedGeneration, _cachedBaseSeq, hasWal: true);
+            }
+        }
+        catch (NonRetryableTransferException)
+        {
+            throw;
         }
         catch (Exception ex)
         {
@@ -756,19 +1193,24 @@ internal static class DownloadPathOwnershipMap
 
         string p = MapFilePath;
         string wal = WalFilePath;
-        string? dir = Path.GetDirectoryName(p);
-        if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+        long nextGen = _cachedGeneration + 1;
+        long nextBaseSeq = _cachedCurrentSeq;
 
-        string tmp = $"{p}.{Guid.NewGuid():N}.ftpdxtmp";
+        var doc = new DownloadOwnershipBaseDocument
+        {
+            SchemaVersion = DownloadOwnershipBaseDocument.CurrentSchemaVersion,
+            Generation = nextGen,
+            BaseSeq = nextBaseSeq,
+            Entries = index.Entries
+        };
+
         try
         {
-            File.WriteAllText(tmp, JsonSerializer.Serialize(index.Entries, JsonOpts), new UTF8Encoding(false));
-            File.Move(tmp, p, overwrite: true);
+            WriteTextAtomicWithFlushStrict(p, JsonSerializer.Serialize(doc, JsonOpts));
             Interlocked.Increment(ref _fullBaseSaveCount);
         }
         catch (Exception ex)
         {
-            try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
             InvalidateInMemoryCache();
             throw new NonRetryableTransferException(
                 SafeUploadOutcome.RecoveryRequired,
@@ -776,6 +1218,8 @@ internal static class DownloadPathOwnershipMap
                 ex);
         }
 
+        // ベースJSON(nextGen)置換完了後に世代サイドカーを更新し、旧世代WALを清掃
+        WriteGenSidecarStrictUnlocked(nextGen, nextBaseSeq, hasWal: false);
         try { if (File.Exists(wal)) File.Delete(wal); } catch { }
 
         var baseStat = StatFileStrict(p);
@@ -787,7 +1231,20 @@ internal static class DownloadPathOwnershipMap
         _cachedWalExists = walStat.Exists;
         _cachedWalLength = walStat.Length;
         _cachedWalWriteTicks = walStat.WriteTicks;
+        _cachedGeneration = nextGen;
+        _cachedBaseSeq = nextBaseSeq;
+        _cachedCurrentSeq = nextBaseSeq;
         _cachedWalLineCount = walStat.Exists ? _cachedWalLineCount : 0;
+    }
+
+    public static void CompactNowStrict()
+    {
+        ExecuteWithLockStrict(() =>
+        {
+            var index = EnsureSyncedIndexUnlocked();
+            CompactIfNeededUnlocked(index, force: true);
+            return true;
+        });
     }
 
     public static DownloadOwnershipIndex LoadSnapshotIndexStrict()
@@ -843,6 +1300,13 @@ internal static class DownloadPathOwnershipMap
         });
     }
 
+    /// <summary>
+    /// P1-01 / P1-02 / P1-04 / P1-05 / P2-08:
+    /// ・FTPDX 自身の安全管理ファイルへの書き込みを最優先で拒否
+    /// ・candidateExistedBeforeDownload == false の場合、過去の所有権が一致していても
+    ///   転送開始後に新規出現したファイルへの上書きは絶対に許可しない (allowOverwrite = false)
+    /// ・最終保存先が当初候補から代替パスへ変わった場合も allowOverwrite = false を強制
+    /// </summary>
     public static string CommitDownloadedFileAtomically(
         string localBaseDir,
         string candidateLocalPath,
@@ -852,6 +1316,7 @@ internal static class DownloadPathOwnershipMap
         Action<string, bool> moveFileToFinalDest,
         bool candidateExistedBeforeDownload = true)
     {
+        ValidateNotProtectedFtpdxSafetyFilePath(candidateLocalPath);
         string expectedSourceKey = BuildSourceKey(resourceKey, remoteFullPath);
         return ExecuteWithLockStrict(() =>
         {
@@ -864,7 +1329,10 @@ internal static class DownloadPathOwnershipMap
                 wasTransformed,
                 index,
                 candidateExistedBeforeDownload);
+            ValidateNotProtectedFtpdxSafetyFilePath(resolved);
+
             string normKey = NormalizeLocalKey(resolved);
+            string normCandidate = NormalizeLocalKey(candidateLocalPath);
 
             bool hadPrevious = index.Entries.TryGetValue(normKey, out var previousEntry);
             var previousCopy = hadPrevious && previousEntry != null
@@ -878,11 +1346,13 @@ internal static class DownloadPathOwnershipMap
 
             bool sameOwnerOverwrite = previousCopy != null &&
                                       string.Equals(previousCopy.SourceKey, expectedSourceKey, StringComparison.Ordinal);
-            bool sameOriginalPreexistingTarget = !wasTransformed &&
-                                                 candidateExistedBeforeDownload &&
-                                                 string.Equals(normKey, NormalizeLocalKey(candidateLocalPath), StringComparison.OrdinalIgnoreCase);
+            bool sameResolvedAsCandidate = string.Equals(normKey, normCandidate, StringComparison.OrdinalIgnoreCase);
 
-            bool allowOverwrite = sameOwnerOverwrite || sameOriginalPreexistingTarget;
+            // P1-02: 転送開始時に不存在だった保存先や、衝突回避で別パスへ切り替わった保存先へは、
+            // 過去の所有権記録があっても上書きを許可しない (overwrite: false)
+            bool allowOverwrite = candidateExistedBeforeDownload &&
+                                  sameResolvedAsCandidate &&
+                                  (sameOwnerOverwrite || !wasTransformed);
 
             string prevSource = previousCopy != null
                 ? (previousCopy.Confirmed ? previousCopy.SourceKey : previousCopy.PreviousSourceKey)
@@ -2091,7 +2561,7 @@ public class FtpTransferEngine : IAsyncDisposable
                 error = r.Error
             }).ToList()
         };
-        string tmpManifest = $"{manifestPath}.{Guid.NewGuid():N}.ftpdxtmp";
+        string tmpManifest = BuildIndependentLocalTempPath(manifestPath);
         try
         {
             File.WriteAllText(tmpManifest, JsonSerializer.Serialize(manifestObj, new JsonSerializerOptions { WriteIndented = true }), new UTF8Encoding(false));
@@ -2145,10 +2615,12 @@ public class FtpTransferEngine : IAsyncDisposable
             {
                 string exact = ValidateExactRemotePath(cand.RemotePath);
                 string safeKind = SanitizeWindowsSegment(cand.Kind, invalidChars);
-                string localPath = EnsureUniqueLocalPath(Path.Combine(outDir, $"{safeKind}_{safeBaseName}"), usedLocal, null, exact);
+                string boundedCandidateName = BuildBoundedFileNameWithPrefix(safeBaseName, $"{safeKind}_");
+                string localPath = EnsureUniqueLocalPath(Path.Combine(outDir, boundedCandidateName), usedLocal, null, exact);
+                DownloadPathOwnershipMap.ValidateNotProtectedFtpdxSafetyFilePath(localPath);
                 ValidateNoReparsePointInPathHierarchy(outDir, localPath);
 
-                string tmpLocal = $"{localPath}.{Guid.NewGuid():N}.ftpdxtmp";
+                string tmpLocal = BuildIndependentLocalTempPath(localPath);
                 bool movedToFinal = false;
                 try
                 {
@@ -2393,9 +2865,8 @@ public class FtpTransferEngine : IAsyncDisposable
             {
                 int lastSlash = entry.RemotePath.LastIndexOf('/');
                 string remoteDir = lastSlash > 0 ? entry.RemotePath[..lastSlash] : "/";
-                string fileName = lastSlash >= 0 ? entry.RemotePath[(lastSlash + 1)..] : entry.RemotePath;
                 string dirPrefix = remoteDir == "/" ? "" : remoteDir;
-                stagedCurrentMain = $"{dirPrefix}/.{fileName}.{Guid.NewGuid().ToString("N")[..8]}.ftpdxcur";
+                stagedCurrentMain = BuildIndependentRemoteTempPath(dirPrefix, ".ftpdxcur");
 
                 // P1-01: 既存の StagedCurrentMainRemotePath が復元元自身であっても必ず StagedCurrentMainHistory へ保全する
                 UploadRecoveryJournal.PreserveCurrentStagedBeforeOverwrite(entry, stagedCurrentMain);
@@ -3289,8 +3760,14 @@ public class FtpTransferEngine : IAsyncDisposable
         TransferJob job,
         bool skipSameSize,
         string resourceKey,
-        IReadOnlyDictionary<string, DownloadOwnershipEntry>? batchSnapshot)
+        IReadOnlyDictionary<string, DownloadOwnershipEntry>? batchSnapshot,
+        bool candidateExistedBeforeDownload = true)
     {
+        // P2-07: 初回転送開始時に不存在だった保存先へ再試行中に外部出現したファイルは絶対にスキップしない
+        if (!candidateExistedBeforeDownload)
+        {
+            return false;
+        }
         if (!IsSameSizeLocalFile(job, skipSameSize, resourceKey, batchSnapshot))
         {
             return false;
@@ -3917,27 +4394,34 @@ public class FtpTransferEngine : IAsyncDisposable
                     ct.ThrowIfCancellationRequested();
                     if (di.Job.IsUpload)
                     {
-                        if (!Directory.Exists(di.Job.LocalPath))
+                        // P2-10: ローカルフォルダの再探索をバックグラウンドスレッドへ逃がし、UI 応答性とキャンセル操作を維持
+                        string localDirPath = di.Job.LocalPath;
+                        string remoteDirPrefix = ValidateExactRemotePath(di.Job.RemotePath).TrimEnd('/');
+                        await Task.Run(() =>
                         {
-                            scanErrors.Add(di with { ErrorMessage = $"再探索対象のローカルフォルダが見つかりません: {di.Job.LocalPath}", FailedAt = DateTime.Now });
-                            continue;
-                        }
-                        int cnt = 0;
-                        long bytes = 0;
-                        EnumerateLocalDirectoryExplicit(
-                            di.Job.LocalPath,
-                            ValidateExactRemotePath(di.Job.RemotePath).TrimEnd('/'),
-                            activeSiteKey,
-                            connInfoSnapshot,
-                            _activeSessionId,
-                            seenUploadRemote,
-                            expandedJobs,
-                            scanErrors,
-                            log,
-                            onScanProgress,
-                            ct,
-                            ref cnt,
-                            ref bytes);
+                            ct.ThrowIfCancellationRequested();
+                            if (!Directory.Exists(localDirPath))
+                            {
+                                scanErrors.Add(di with { ErrorMessage = $"再探索対象のローカルフォルダが見つかりません: {localDirPath}", FailedAt = DateTime.Now });
+                                return;
+                            }
+                            int cnt = 0;
+                            long bytes = 0;
+                            EnumerateLocalDirectoryExplicit(
+                                localDirPath,
+                                remoteDirPrefix,
+                                activeSiteKey,
+                                connInfoSnapshot,
+                                _activeSessionId,
+                                seenUploadRemote,
+                                expandedJobs,
+                                scanErrors,
+                                log,
+                                onScanProgress,
+                                ct,
+                                ref cnt,
+                                ref bytes);
+                        }, ct);
                     }
                     else
                     {
@@ -4344,7 +4828,7 @@ public class FtpTransferEngine : IAsyncDisposable
             };
 
             string json = JsonSerializer.Serialize(payload, new JsonSerializerOptions { WriteIndented = true });
-            string tmpPath = $"{manifestPath}.{Guid.NewGuid():N}.ftpdxtmp";
+            string tmpPath = BuildIndependentLocalTempPath(manifestPath);
             try
             {
                 File.WriteAllText(tmpPath, json, new UTF8Encoding(false));
@@ -4395,7 +4879,7 @@ public class FtpTransferEngine : IAsyncDisposable
                     authFailed = result.AuthFailed
                 };
                 string json = JsonSerializer.Serialize(payload, new JsonSerializerOptions { WriteIndented = true });
-                string tmpPath = $"{resultPath}.{Guid.NewGuid():N}.ftpdxtmp";
+                string tmpPath = BuildIndependentLocalTempPath(resultPath);
                 File.WriteAllText(tmpPath, json, new UTF8Encoding(false));
                 File.Move(tmpPath, resultPath, overwrite: true);
             }
@@ -4608,7 +5092,7 @@ public class FtpTransferEngine : IAsyncDisposable
                                 ValidateNoReparsePointInPathHierarchy(fullRoot, parentDir);
                             }
 
-                            string tmpPath = $"{destPath}.{Guid.NewGuid():N}.ftpdxtmp";
+                            string tmpPath = BuildIndependentLocalTempPath(destPath);
                             try
                             {
                                 var status = await workerClient.DownloadFile(
@@ -4835,6 +5319,44 @@ public class FtpTransferEngine : IAsyncDisposable
     /// ・一時ファイル送信＆サイズ確認の直後に beforeCommitSwapAsync（上書き直前の変更検知＆再退避）を実行
     /// ・切替失敗時は通信断でも別接続を再確立してロールバックを実行し、失敗時は復旧ジャーナルへ保持
     /// </summary>
+    /// <summary>
+    /// P1-03: 直接リネーム拒否から旧ファイル退避方式へ切り替える際の上書き確認・再バックアップ再実行と
+    /// 退避対象サイズ更新ロジック（本番と自動テストの共通検証用）。
+    /// </summary>
+    internal static async Task<bool> ExecuteDirectToStagedFallbackGuardAsync(
+        UploadJournalEntry journal,
+        Func<CancellationToken, Task<bool>> tryDirectRenameAsync,
+        Func<CancellationToken, Task>? beforeCommitSwapAsync,
+        Func<CancellationToken, Task<long>> getLiveRemoteSizeAsync,
+        Func<CancellationToken, Task> stageOldAndSwapAsync,
+        CancellationToken ct)
+    {
+        if (beforeCommitSwapAsync != null)
+        {
+            await beforeCommitSwapAsync(ct);
+        }
+
+        if (await tryDirectRenameAsync(ct))
+        {
+            return true;
+        }
+
+        // 方式切替境界で必ず再検証・再バックアップを実行
+        if (beforeCommitSwapAsync != null)
+        {
+            await beforeCommitSwapAsync(ct);
+        }
+
+        long liveOrigSize = await getLiveRemoteSizeAsync(ct);
+        if (liveOrigSize >= 0 && liveOrigSize != journal.OriginalSize)
+        {
+            journal.OriginalSize = liveOrigSize;
+        }
+
+        await stageOldAndSwapAsync(ct);
+        return true;
+    }
+
     private static async Task<SafeUploadOutcome> UploadFileAtomicSafeAsync(
         AsyncFtpClient client,
         FtpConnectionInfo connInfo,
@@ -4851,11 +5373,10 @@ public class FtpTransferEngine : IAsyncDisposable
     {
         int lastSlash = remotePath.LastIndexOf('/');
         string remoteDir = lastSlash > 0 ? remotePath[..lastSlash] : "/";
-        string fileName = lastSlash >= 0 ? remotePath[(lastSlash + 1)..] : remotePath;
         string dirPrefix = remoteDir == "/" ? "" : remoteDir;
-        string suffix = Guid.NewGuid().ToString("N")[..10];
-        string tempRemote = $"{dirPrefix}/.{fileName}.{suffix}.ftpdxtmp";
-        string oldRemote = $"{dirPrefix}/.{fileName}.{suffix}.ftpdxold";
+        // P2-09: 230文字以上の長い正常ファイル名でもファイル名上限(255文字)を超えないよう元ファイル名から独立した一時／退避名を使用
+        string tempRemote = BuildIndependentRemoteTempPath(dirPrefix, ".ftpdxtmp");
+        string oldRemote = BuildIndependentRemoteTempPath(dirPrefix, ".ftpdxold");
 
         string siteKey = BuildSiteKey(connInfo.Host, connInfo.Port, connInfo.User, connInfo.Encryption);
         string resourceKey = BuildResourceKey(connInfo.Host, connInfo.Port, connInfo.User);
@@ -4988,6 +5509,25 @@ public class FtpTransferEngine : IAsyncDisposable
             }
 
             // 2) 直接置換不可サーバー向け: 状態遷移を逐次永続記録しながら 既存→.ftpdxold 退避 → 新ファイル切替
+            // P1-03: 直接リネーム試行から旧ファイル退避方式へ移行する境界でも、
+            // 上書き確認・変更検知に伴う再バックアップ(beforeCommitSwapAsync)と元ファイルサイズ取得を必ず再実行する
+            if (!client.IsConnected)
+            {
+                await ConnectClientAsync(client, connInfo, cachedProfile, ct, lockedEnc);
+            }
+            if (beforeCommitSwapAsync != null)
+            {
+                try
+                {
+                    await beforeCommitSwapAsync(client, ct);
+                }
+                catch (Exception preEx) when (preEx is OperationCanceledException or UploadSkippedByUserException)
+                {
+                    explicitUserAbort = true;
+                    throw;
+                }
+            }
+
             journal.State = UploadJournalState.OldStagedPending;
             UploadRecoveryJournal.UpsertStrict(journal);
 
@@ -5005,15 +5545,12 @@ public class FtpTransferEngine : IAsyncDisposable
                 }
                 if (existsNow == RemoteFileExistence.Exists)
                 {
-                    // 直前の元サイズを再確認してジャーナルへ記録
-                    if (journal.OriginalSize < 0)
+                    // P1-03: 実際に退避する直前の最新サイズを常に更新してジャーナルへ永続記録する
+                    long curOrig = await TryGetVerifiedRemoteFileSizeAsync(client, remotePath, ct);
+                    if (curOrig >= 0 && curOrig != journal.OriginalSize)
                     {
-                        long curOrig = await TryGetVerifiedRemoteFileSizeAsync(client, remotePath, ct);
-                        if (curOrig >= 0)
-                        {
-                            journal.OriginalSize = curOrig;
-                            UploadRecoveryJournal.UpsertStrict(journal);
-                        }
+                        journal.OriginalSize = curOrig;
+                        UploadRecoveryJournal.UpsertStrict(journal);
                     }
 
                     try
@@ -5537,10 +6074,8 @@ public class FtpTransferEngine : IAsyncDisposable
             var usedSet = backupSummary.UsedBackupLocalPaths ?? new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             string baseDest = BuildSafeLocalPath(filesDir, remotePath);
             string dir = Path.GetDirectoryName(baseDest) ?? filesDir;
-            string stem = Path.GetFileNameWithoutExtension(baseDest);
-            string ext = Path.GetExtension(baseDest);
             string candidate = snap.RemoteExisted
-                ? Path.Combine(dir, $"{stem}.before_overwrite_{DateTime.Now:HHmmss_fff}{ext}")
+                ? Path.Combine(dir, BuildBoundedFileNameWithSuffix(Path.GetFileName(baseDest), $".before_overwrite_{DateTime.Now:HHmmss_fff}"))
                 : baseDest;
             rebackupDest = EnsureUniqueLocalPath(candidate, usedSet, log, remotePath);
         }
@@ -5553,7 +6088,7 @@ public class FtpTransferEngine : IAsyncDisposable
             ValidateNoReparsePointInPathHierarchy(backupSummary.SnapshotDirectory, rebackupDir);
         }
 
-        string tmpPath = $"{rebackupDest}.{Guid.NewGuid():N}.ftpdxtmp";
+        string tmpPath = BuildIndependentLocalTempPath(rebackupDest);
         try
         {
             var st = await client.DownloadFile(tmpPath, remotePath, FtpLocalExists.Overwrite, FtpVerify.None, null, ct);
@@ -5803,7 +6338,8 @@ public class FtpTransferEngine : IAsyncDisposable
 
                     // P1-01: 転送開始時の保存先存在状態を自動再試行の外側で 1 回だけ確定し、
                     // 通信切断後の自動再試行で外部新規作成ファイルに対する上書き保護が解除されないようにする
-                    bool existedAtFirstAttempt = !job.IsUpload && File.Exists(job.LocalPath);
+                    // P1-01 / P1-02: 手動再試行時(RequireNonOverwriteOnRetry=true)も初回不存在時の安全条件を維持
+                    bool existedAtFirstAttempt = !job.IsUpload && !job.RequireNonOverwriteOnRetry && File.Exists(job.LocalPath);
 
                     var (success, lastErr, isAuthFatal) = await ExecuteWithRetryAsync(
                         async token =>
@@ -5916,14 +6452,15 @@ public class FtpTransferEngine : IAsyncDisposable
                                         ValidateNoReparsePointInPathHierarchy(rootToCheck, parentDir);
                                     }
 
+                                    DownloadPathOwnershipMap.ValidateNotProtectedFtpdxSafetyFilePath(job.LocalPath);
                                     string dlResourceKey = BuildResourceKey(connInfoSnapshot.Host, connInfoSnapshot.Port, connInfoSnapshot.User);
-                                    if (ShouldSkipSameSizeDownloadLiveVerified(job, skipSameSize, dlResourceKey, batchDownloadOwnershipSnapshot))
+                                    if (ShouldSkipSameSizeDownloadLiveVerified(job, skipSameSize, dlResourceKey, batchDownloadOwnershipSnapshot, existedAtFirstAttempt))
                                     {
                                         wasSkipped = true;
                                         return;
                                     }
 
-                                    string tmpPath = $"{job.LocalPath}.{Guid.NewGuid():N}.ftpdxtmp";
+                                    string tmpPath = BuildIndependentLocalTempPath(job.LocalPath);
                                     try
                                     {
                                         var status = await workerClient.DownloadFile(
@@ -6015,8 +6552,12 @@ public class FtpTransferEngine : IAsyncDisposable
                         if (prevRep > 0) Interlocked.Add(ref totalBytes, -prevRep);
                         jobStates[jobIndex] = JobLifecycleState.Failed;
                         Interlocked.Increment(ref failed);
+                        // P1-02: 初回不存在だったダウンロードが失敗した場合は、手動再試行でも非上書き安全条件を引き継ぐ
+                        var failedJobToRecord = (!job.IsUpload && !existedAtFirstAttempt && !job.RequireNonOverwriteOnRetry)
+                            ? job with { RequireNonOverwriteOnRetry = true }
+                            : job;
                         failures.Add(new FailedTransferItem(
-                            job,
+                            failedJobToRecord,
                             lastErr ?? "不明なエラー",
                             DateTime.Now,
                             siteKey,
@@ -6464,7 +7005,7 @@ public class FtpTransferEngine : IAsyncDisposable
                     !string.Equals(actualDirOnDisk, expectedDirName, StringComparison.Ordinal))
                 {
                     string dirHash = ComputeShortDeterministicHash(remoteDirPrefix);
-                    nextDir = Path.Combine(currentDir, $"{expectedDirName}_{dirHash}");
+                    nextDir = Path.Combine(currentDir, BuildBoundedFileNameWithSuffix(expectedDirName, $"_{dirHash}"));
                 }
             }
             currentDir = nextDir;
@@ -6472,45 +7013,63 @@ public class FtpTransferEngine : IAsyncDisposable
 
         string expectedFileName = segs[^1];
         string resolvedCandidate = Path.Combine(currentDir, expectedFileName);
+        DownloadPathOwnershipMap.ValidateNotProtectedFtpdxSafetyFilePath(resolvedCandidate);
         var ownershipMap = ownershipIndex?.Entries;
 
-        // P2-03 / P2-05: 逆引き辞書を用いて O(1) で同一リモートファイルの確定済み既存保存先を再利用
-        if (ownershipIndex != null && !string.IsNullOrWhiteSpace(expectedSourceKey))
+        // P1-05 / P2-03 / P2-05: 逆引き辞書を用いて O(1) で同一リモートファイルの確定済み既存保存先を再利用
+        // (ネットワークドライブ Z:\ と UNC \\NAS\share\ の両表記でも正規化キー比較で一致)
+        if (candidateExistedBeforeDownload && ownershipIndex != null && !string.IsNullOrWhiteSpace(expectedSourceKey))
         {
             var prevPaths = ownershipIndex.GetConfirmedPathsForSource(expectedSourceKey);
             if (prevPaths != null)
             {
-                string curDirWithSep = EnsureTrailingDirectorySeparator(currentDir);
+                string canonicalCurDir = DownloadPathOwnershipMap.NormalizeLocalKey(currentDir);
                 foreach (string prevPath in prevPaths)
                 {
-                    if (!prevPath.StartsWith(curDirWithSep, StringComparison.OrdinalIgnoreCase)) continue;
                     string? rawParent = Path.GetDirectoryName(prevPath);
-                    string? parentOfMapped = string.IsNullOrEmpty(rawParent) ? null : NormalizeDirectoryPathPreservingRoot(rawParent);
-                    if (string.Equals(parentOfMapped, currentDir, StringComparison.OrdinalIgnoreCase) &&
-                        File.Exists(prevPath))
+                    if (string.IsNullOrEmpty(rawParent)) continue;
+                    string canonicalParent = DownloadPathOwnershipMap.NormalizeLocalKey(rawParent);
+                    if (string.Equals(canonicalParent, canonicalCurDir, StringComparison.OrdinalIgnoreCase))
                     {
-                        return prevPath;
+                        string localProjected = Path.Combine(currentDir, Path.GetFileName(prevPath));
+                        if (File.Exists(localProjected) || File.Exists(prevPath))
+                        {
+                            DownloadPathOwnershipMap.ValidateNotProtectedFtpdxSafetyFilePath(localProjected);
+                            return localProjected;
+                        }
                     }
                 }
             }
         }
 
-        bool HasConflictAt(string pathToTest, bool isTransformedCandidate, bool allowPreexistingUntracked)
+        bool HasConflictAt(string pathToTest, bool isTransformedCandidate, bool allowPreexistingAtStart)
         {
+            if (DownloadPathOwnershipMap.IsProtectedFtpdxSafetyFilePath(pathToTest))
+            {
+                return true;
+            }
+
+            bool existsOnDisk = File.Exists(pathToTest);
             string normKey = DownloadPathOwnershipMap.NormalizeLocalKey(pathToTest);
             if (ownershipMap != null && ownershipMap.TryGetValue(normKey, out var entry))
             {
                 if (string.Equals(entry.SourceKey, expectedSourceKey, StringComparison.Ordinal))
                 {
-                    return false; // 完全に同じリモートファイル自身の保存先 -> 再ダウンロード再利用許可
+                    // P1-02: 過去の所有権が一致していても、今回の転送開始時に不存在だった保存先に
+                    // 外部アプリが新規ファイルを作成した場合は衝突として保護する
+                    if (!allowPreexistingAtStart && existsOnDisk)
+                    {
+                        return true;
+                    }
+                    return false;
                 }
                 return true; // 別のリモートファイルが所有または予約中 -> 衝突!
             }
 
-            if (!File.Exists(pathToTest)) return false;
+            if (!existsOnDisk) return false;
 
             // P2-07: 転送開始時点に存在しなかった保存先へ外部アプリが新規作成した未登録ファイルは衝突として保護
-            if (!allowPreexistingUntracked) return true;
+            if (!allowPreexistingAtStart) return true;
 
             // 変換・ハッシュ付与された代替名なら無関係な既存ファイルへの上書きを禁止
             if (isTransformedCandidate) return true;
@@ -6533,26 +7092,24 @@ public class FtpTransferEngine : IAsyncDisposable
             return false;
         }
 
-        if (!HasConflictAt(resolvedCandidate, wasTransformed, allowPreexistingUntracked: candidateExistedBeforeDownload))
+        if (!HasConflictAt(resolvedCandidate, wasTransformed, allowPreexistingAtStart: candidateExistedBeforeDownload))
         {
             return resolvedCandidate;
         }
 
-        // 衝突を検知した場合: 決定論的ハッシュ＋必要に応じて連番を付与し、所有権一致または未使用の安全なパスを探索
-        string stem = Path.GetFileNameWithoutExtension(expectedFileName);
-        string ext = Path.GetExtension(expectedFileName);
+        // 衝突を検知した場合: 255文字制限を超えない安全な長さでハッシュ・連番付き代替名を探索
         string pathHash = ComputeShortDeterministicHash(expectedSourceKey);
 
-        string firstAlt = Path.Combine(currentDir, $"{stem}_{pathHash}{ext}");
-        if (!HasConflictAt(firstAlt, isTransformedCandidate: true, allowPreexistingUntracked: false))
+        string firstAlt = Path.Combine(currentDir, BuildBoundedFileNameWithSuffix(expectedFileName, $"_{pathHash}"));
+        if (!HasConflictAt(firstAlt, isTransformedCandidate: true, allowPreexistingAtStart: false))
         {
             return firstAlt;
         }
 
         for (int n = 2; n < 10000; n++)
         {
-            string nextAlt = Path.Combine(currentDir, $"{stem}_{pathHash}_{n}{ext}");
-            if (!HasConflictAt(nextAlt, isTransformedCandidate: true, allowPreexistingUntracked: false))
+            string nextAlt = Path.Combine(currentDir, BuildBoundedFileNameWithSuffix(expectedFileName, $"_{pathHash}_{n}"));
+            if (!HasConflictAt(nextAlt, isTransformedCandidate: true, allowPreexistingAtStart: false))
             {
                 return nextAlt;
             }
@@ -6644,14 +7201,14 @@ public class FtpTransferEngine : IAsyncDisposable
 
         wasAliased = true;
         string dir = Path.GetDirectoryName(candidateLocalPath) ?? "";
-        string stem = Path.GetFileNameWithoutExtension(candidateLocalPath);
-        string ext = Path.GetExtension(candidateLocalPath);
+        string leafName = Path.GetFileName(candidateLocalPath);
         string deterministicHash = ComputeShortDeterministicHash(!string.IsNullOrWhiteSpace(expectedSourceKey) ? expectedSourceKey : remotePath);
         var ownershipMap = ownershipIndex?.Entries;
 
         bool IsSafeUnusedAlternative(string altPath)
         {
             if (usedLocalPaths.Contains(altPath)) return false;
+            if (DownloadPathOwnershipMap.IsProtectedFtpdxSafetyFilePath(altPath)) return false;
 
             string normAlt = DownloadPathOwnershipMap.NormalizeLocalKey(altPath);
             if (ownershipMap != null && ownershipMap.TryGetValue(normAlt, out var existingEntry))
@@ -6663,7 +7220,7 @@ public class FtpTransferEngine : IAsyncDisposable
             return !File.Exists(altPath);
         }
 
-        string hashedCandidate = Path.Combine(dir, $"{stem}_{deterministicHash}{ext}");
+        string hashedCandidate = Path.Combine(dir, BuildBoundedFileNameWithSuffix(leafName, $"_{deterministicHash}"));
         if (IsSafeUnusedAlternative(hashedCandidate) && usedLocalPaths.Add(hashedCandidate))
         {
             log?.Invoke($"[衝突回避] Windowsファイル名重複のため別名保存します: {remotePath} -> {Path.GetFileName(hashedCandidate)}");
@@ -6672,7 +7229,7 @@ public class FtpTransferEngine : IAsyncDisposable
 
         for (int suffix = 2; suffix < 10000; suffix++)
         {
-            string next = Path.Combine(dir, $"{stem}_{deterministicHash}_{suffix}{ext}");
+            string next = Path.Combine(dir, BuildBoundedFileNameWithSuffix(leafName, $"_{deterministicHash}_{suffix}"));
             if (IsSafeUnusedAlternative(next) && usedLocalPaths.Add(next))
             {
                 log?.Invoke($"[衝突回避] Windowsファイル名重複のため別名保存します: {remotePath} -> {Path.GetFileName(next)}");
@@ -6726,6 +7283,73 @@ public class FtpTransferEngine : IAsyncDisposable
         return fullCandidate;
     }
 
+    /// <summary>
+    /// P2-09: 元ファイル名長に依存しない固定長(49文字以下)のローカル一時ファイルパスを生成する。
+    /// </summary>
+    internal static string BuildIndependentLocalTempPath(string targetPath, string suffix = ".ftpdxtmp")
+    {
+        string dir = Path.GetDirectoryName(targetPath) ?? ".";
+        return Path.Combine(dir, $"._ftpdx_{Guid.NewGuid():N}{suffix}");
+    }
+
+    /// <summary>
+    /// P2-09: 元ファイル名長に依存しない固定長(49文字以下)のリモート一時／退避パスを生成する。
+    /// </summary>
+    internal static string BuildIndependentRemoteTempPath(string remoteDirPrefix, string suffix)
+        => $"{remoteDirPrefix}/._ftpdx_{Guid.NewGuid():N}{suffix}";
+
+    /// <summary>
+    /// P2-09: ハッシュ・連番・再バックアップ日時などの接尾辞を付与した最終ファイル名が
+    /// ファイルシステム上限(255文字)を超えないよう安全に切り詰めて生成する。
+    /// </summary>
+    internal static string BuildBoundedFileNameWithSuffix(string baseFileName, string suffixTag, int maxFileNameChars = 240)
+    {
+        string safeBase = string.IsNullOrEmpty(baseFileName) ? "file" : baseFileName;
+        string ext = Path.GetExtension(safeBase);
+        string stem;
+        if (!string.IsNullOrEmpty(ext) && ext.Length <= 32 && safeBase.Length > ext.Length)
+        {
+            stem = safeBase[..^ext.Length];
+        }
+        else
+        {
+            ext = "";
+            stem = safeBase;
+        }
+
+        int maxStem = Math.Max(1, maxFileNameChars - suffixTag.Length - ext.Length);
+        if (stem.Length > maxStem)
+        {
+            stem = stem[..maxStem].TrimEnd(' ', '.');
+            if (string.IsNullOrEmpty(stem)) stem = "_";
+        }
+        return $"{stem}{suffixTag}{ext}";
+    }
+
+    internal static string BuildBoundedFileNameWithPrefix(string baseFileName, string prefixTag, int maxFileNameChars = 240)
+    {
+        string safeBase = string.IsNullOrEmpty(baseFileName) ? "file" : baseFileName;
+        string ext = Path.GetExtension(safeBase);
+        string stem;
+        if (!string.IsNullOrEmpty(ext) && ext.Length <= 32 && safeBase.Length > ext.Length)
+        {
+            stem = safeBase[..^ext.Length];
+        }
+        else
+        {
+            ext = "";
+            stem = safeBase;
+        }
+
+        int maxStem = Math.Max(1, maxFileNameChars - prefixTag.Length - ext.Length);
+        if (stem.Length > maxStem)
+        {
+            stem = stem[..maxStem].TrimEnd(' ', '.');
+            if (string.IsNullOrEmpty(stem)) stem = "_";
+        }
+        return $"{prefixTag}{stem}{ext}";
+    }
+
     private static string SanitizeWindowsSegmentWithHash(string rawSegment, char[] invalidChars, bool preserveExtension)
     {
         string sanitized = SanitizeWindowsSegment(rawSegment, invalidChars);
@@ -6737,14 +7361,12 @@ public class FtpTransferEngine : IAsyncDisposable
         string hash = ComputeShortDeterministicHash(rawSegment);
         if (preserveExtension)
         {
-            string ext = Path.GetExtension(sanitized);
-            string stem = Path.GetFileNameWithoutExtension(sanitized);
-            if (!string.IsNullOrEmpty(ext) && ext.Length <= 16)
-            {
-                return $"{stem}_{hash}{ext}";
-            }
+            return BuildBoundedFileNameWithSuffix(sanitized, $"_{hash}");
         }
-        return $"{sanitized}_{hash}";
+        int maxStem = Math.Max(1, 240 - (hash.Length + 1));
+        string trimmed = sanitized.Length > maxStem ? sanitized[..maxStem].TrimEnd(' ', '.') : sanitized;
+        if (string.IsNullOrEmpty(trimmed)) trimmed = "_";
+        return $"{trimmed}_{hash}";
     }
 
     /// <summary>

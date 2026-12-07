@@ -403,7 +403,7 @@ public static class InstallerEngine
         }
     }
     public const string AppName = "FTPDX";
-    public const string AppVersion = "0.7.15";
+    public const string AppVersion = "0.7.16";
     private const int MaxPayloadEntries = 500;
     private const long MaxPayloadUncompressedBytes = 500L * 1024 * 1024; // 500MB
     public const string Publisher = "salessystem-inc";
@@ -423,6 +423,7 @@ public static class InstallerEngine
         : UserDataDirOverride!;
 
     private const string SharedRecoveryJournalMutexName = @"Local\FTPDX.RecoveryJournal.Lock";
+    private const string SharedDownloadOwnershipMutexName = @"Local\FTPDX.DownloadOwnership.Lock";
 
     private static T ExecuteWithRecoveryJournalLock<T>(Func<T> action)
     {
@@ -465,12 +466,46 @@ public static class InstallerEngine
                fileName.StartsWith("recovery_journal.json.corrupt.", StringComparison.OrdinalIgnoreCase);
     }
 
+    private static T ExecuteWithDownloadOwnershipLock<T>(Func<T> action)
+    {
+        string mutexName = string.IsNullOrWhiteSpace(UserDataDirOverride)
+            ? SharedDownloadOwnershipMutexName
+            : $"Local\\FTPDX.DownloadOwnership.{Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(UserDataDirOverride!))).ToLowerInvariant()[..12]}";
+
+        using var mutex = new Mutex(false, mutexName);
+        bool acquired = false;
+        try
+        {
+            try
+            {
+                acquired = mutex.WaitOne(TimeSpan.FromSeconds(10));
+            }
+            catch (AbandonedMutexException)
+            {
+                acquired = true;
+            }
+            if (!acquired)
+            {
+                throw new TimeoutException("ダウンロード所有権マップの排他ロックを10秒以内に取得できませんでした。実行中の FTPDX を終了してから再試行してください。");
+            }
+            return action();
+        }
+        finally
+        {
+            if (acquired)
+            {
+                try { mutex.ReleaseMutex(); } catch { }
+            }
+        }
+    }
+
     private static bool IsDownloadOwnershipProtectedFileName(string fileName)
     {
         return fileName.Equals("download_path_map.json", StringComparison.OrdinalIgnoreCase) ||
                fileName.Equals("download_path_map.wal", StringComparison.OrdinalIgnoreCase) ||
-               fileName.StartsWith("download_path_map.json.corrupt.", StringComparison.OrdinalIgnoreCase) ||
-               fileName.StartsWith("download_path_map.wal.corrupt.", StringComparison.OrdinalIgnoreCase);
+               fileName.Equals("download_path_map.gen", StringComparison.OrdinalIgnoreCase) ||
+               fileName.StartsWith("download_path_map.", StringComparison.OrdinalIgnoreCase) ||
+               fileName.StartsWith("._ftpdx_map_", StringComparison.OrdinalIgnoreCase);
     }
 
     private static bool IsProtectedSafetyDataFileName(string fileName)
@@ -1054,37 +1089,59 @@ public static class InstallerEngine
         ValidateNoReparsePointInHierarchy(full, full, isJapanese);
     }
 
-    private static bool DoesDeferredCleanupMetaMatchFileSha256(string installDir, string metaFile, string targetExePath, bool isJapanese)
+    private enum DeferredMetaMatchState
+    {
+        Matched,
+        Mismatched,
+        Unreadable
+    }
+
+    private static DeferredMetaMatchState CheckDeferredCleanupMetaMatchFileSha256(string installDir, string metaFile, string targetExePath, bool isJapanese)
     {
         try
         {
-            if (!File.Exists(metaFile) || !File.Exists(targetExePath)) return false;
+            if (!File.Exists(metaFile) || !File.Exists(targetExePath)) return DeferredMetaMatchState.Mismatched;
             string fullInstall = Path.TrimEndingDirectorySeparator(Path.GetFullPath(installDir.Trim()));
             ValidateNoReparsePointInHierarchy(fullInstall, metaFile, isJapanese);
             ValidateNoReparsePointInHierarchy(fullInstall, targetExePath, isJapanese);
             var m = JsonSerializer.Deserialize<DeferredCleanupArtifactMeta>(File.ReadAllText(metaFile, Encoding.UTF8));
             if (m == null || m.SchemaVersion != 1 || string.IsNullOrWhiteSpace(m.Sha256) || m.Sha256.Length != 64)
             {
-                return false;
+                return DeferredMetaMatchState.Mismatched;
             }
             string normT = string.IsNullOrWhiteSpace(m.TargetInstallDir)
                 ? ""
                 : Path.TrimEndingDirectorySeparator(Path.GetFullPath(m.TargetInstallDir.Trim()));
-            if (!string.Equals(normT, fullInstall, StringComparison.OrdinalIgnoreCase)) return false;
+            if (!string.Equals(normT, fullInstall, StringComparison.OrdinalIgnoreCase)) return DeferredMetaMatchState.Mismatched;
 
-            string actualSha = ComputeFileSha256(targetExePath);
-            return string.Equals(m.Sha256, actualSha, StringComparison.OrdinalIgnoreCase);
+            string actualSha;
+            try
+            {
+                actualSha = ComputeFileSha256(targetExePath);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // P2-06: 排他ロック等でハッシュ計算できない場合は Mismatched ではなく Unreadable としてメタデータを保護
+                return DeferredMetaMatchState.Unreadable;
+            }
+
+            return string.Equals(m.Sha256, actualSha, StringComparison.OrdinalIgnoreCase)
+                ? DeferredMetaMatchState.Matched
+                : DeferredMetaMatchState.Mismatched;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return DeferredMetaMatchState.Unreadable;
         }
         catch
         {
-            return false;
+            return DeferredMetaMatchState.Mismatched;
         }
     }
 
     /// <summary>
-    /// P2-04: 検証済みの孤立一時ファイル・退避アンインストーラー・メタデータを安全な順序で清掃する。
-    /// ・固定名 FTPDX_Uninstaller.exe とその復旧メタデータ(._ftpdx_del_&lt;id&gt;.json)は一体の復旧対象として扱い、
-    ///   必ず EXE の削除完了を確認した後にのみ対応するメタデータを削除する（EXE 削除失敗時はメタデータを保持）。
+    /// P2-04 / P2-06: 検証済みの孤立一時ファイル・退避アンインストーラー・メタデータを安全な順序で清掃する。
+    /// ・固定名 FTPDX_Uninstaller.exe がロック等でハッシュ確認不能(Unreadable)な場合もメタデータを絶対に削除しない。
     /// </summary>
     internal static void CleanupVerifiedOrphanedTxTempFilesUnlocked(string installDir, bool isJapanese)
     {
@@ -1112,15 +1169,23 @@ public static class InstallerEngine
             string stagedExeFile = Path.Combine(installDir, Path.GetFileNameWithoutExtension(f) + ".exe");
             if (File.Exists(stagedExeFile)) continue; // 一意名 EXE がまだ残存中ならメタデータを絶対に削除しない
 
-            if (File.Exists(fixedUninstaller) && DoesDeferredCleanupMetaMatchFileSha256(installDir, f, fixedUninstaller, isJapanese))
+            if (File.Exists(fixedUninstaller))
             {
-                // P2-04: 固定名 FTPDX_Uninstaller.exe を先に削除し、確実に消えた場合のみ対応メタデータを削除する
-                TryDeleteFile(fixedUninstaller);
-                if (!File.Exists(fixedUninstaller))
+                var match = CheckDeferredCleanupMetaMatchFileSha256(installDir, f, fixedUninstaller, isJapanese);
+                if (match == DeferredMetaMatchState.Unreadable)
                 {
-                    TryDeleteFile(f);
+                    // P2-06: ロック中の固定名 EXE に対応する復旧メタデータを絶対に削除せず保持する
+                    continue;
                 }
-                continue;
+                if (match == DeferredMetaMatchState.Matched)
+                {
+                    TryDeleteFile(fixedUninstaller);
+                    if (!File.Exists(fixedUninstaller))
+                    {
+                        TryDeleteFile(f);
+                    }
+                    continue;
+                }
             }
 
             if (IsVerifiedDeferredCleanupArtifact(installDir, f, isJapanese))
@@ -2610,9 +2675,11 @@ public static class InstallerEngine
             statusCallback(isJapanese ? "ユーザー設定・ブックマークを削除中（復旧ジャーナル保護確認）..." : "Removing user settings and bookmarks (checking recovery journal)...");
             try
             {
-                // P1-02 / P1-03: 復旧ジャーナルと共通のプロセス間 Mutex 下で検査・削除を行い、
-                // 復旧ジャーナル関連ファイル (recovery_journal.*) は破損・空・未解決を問わず常に保護する
-                ExecuteWithRecoveryJournalLock(() =>
+                // P1-02 / P1-03 / P2-11:
+                // ・復旧ジャーナル Mutex と所有権マップ Mutex の両方を固定順序で取得
+                // ・ディレクトリ全体の再帰削除(Directory.Delete(..., true))を廃止し、保護対象外ファイルのみを個別削除したうえで
+                //   空フォルダになった場合のみ TryDeleteEmptyDirectory(UserDataDir) を実行する（新規生成された WAL 等を絶対破壊しない）
+                ExecuteWithRecoveryJournalLock(() => ExecuteWithDownloadOwnershipLock(() =>
                 {
                     if (IsAnyFtpdxProcessRunning())
                     {
@@ -2625,8 +2692,6 @@ public static class InstallerEngine
                     var recCheck = CheckPendingRecoveryJournalUnlocked(isJapanese);
                     bool anyProtectedSafetyArtifact = HasAnyProtectedSafetyDataFiles(UserDataDir);
 
-                    // P2-04: 復旧ジャーナルに加えてダウンロード所有権マップ(download_path_map.json*)も
-                    // 外部フォルダの実ファイル上書き防止に必須の安全データとして常時保護する
                     if (recCheck.HasUnresolvedOrUnreadableJournal || anyProtectedSafetyArtifact)
                     {
                         preservedRecoveryJournal = true;
@@ -2635,29 +2700,32 @@ public static class InstallerEngine
                             : (isJapanese
                                 ? "安全のため復旧ジャーナルおよびダウンロード所有権保護データは削除せず %AppData%\\FTPDX 配下に保持されました。"
                                 : "Recovery journal and download ownership protection files were preserved safely under %AppData%\\FTPDX.");
+                    }
 
-                        foreach (string f in Directory.GetFiles(UserDataDir))
-                        {
-                            string leaf = Path.GetFileName(f);
-                            if (IsProtectedSafetyDataFileName(leaf)) continue;
-                            ValidateNoReparsePointInHierarchy(UserDataDir, f, isJapanese);
-                            if (!TryDeleteFileChecked(f, out string? err) && !string.IsNullOrEmpty(err))
-                            {
-                                failedDeletes.Add(err);
-                            }
-                        }
-                        foreach (string sub in Directory.GetDirectories(UserDataDir))
-                        {
-                            ValidateNoReparsePointInHierarchy(UserDataDir, sub, isJapanese);
-                            TryDeleteDirectoryRecursive(sub);
-                        }
-                    }
-                    else
+                    foreach (string f in Directory.GetFiles(UserDataDir))
                     {
-                        Directory.Delete(UserDataDir, recursive: true);
+                        string leaf = Path.GetFileName(f);
+                        if (IsProtectedSafetyDataFileName(leaf))
+                        {
+                            preservedRecoveryJournal = true;
+                            continue;
+                        }
+                        ValidateNoReparsePointInHierarchy(UserDataDir, f, isJapanese);
+                        if (!TryDeleteFileChecked(f, out string? err) && !string.IsNullOrEmpty(err))
+                        {
+                            failedDeletes.Add(err);
+                        }
                     }
+                    foreach (string sub in Directory.GetDirectories(UserDataDir))
+                    {
+                        ValidateNoReparsePointInHierarchy(UserDataDir, sub, isJapanese);
+                        TryDeleteDirectoryRecursive(sub);
+                    }
+
+                    // 保護ファイルが 1 件も残っておらず完全に空になった場合のみフォルダ自体を削除
+                    TryDeleteEmptyDirectory(UserDataDir);
                     return true;
-                });
+                }));
             }
             catch (Exception ex)
             {

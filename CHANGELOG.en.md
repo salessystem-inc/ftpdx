@@ -1,3 +1,28 @@
+## [v0.7.16] - 2026-12-07
+
+### Security & Critical Fixes (All 5 P1 Findings)
+- **[P1-01 / P2-08] Added generation tracking, strict WAL integrity validation, and old-version conflict detection (`FtpTransferEngine.cs`)**:
+  - Upgraded `download_path_map.json` to `SchemaVersion = 2` (`Generation`, `BaseSeq`, `Entries`), paired with `download_path_map.gen` (`Generation|BaseSeq|HasWal`), WAL per-record generation (`G`) and strict monotonic sequence (`Seq`), trailing `
+` truncation checks, and `FileOptions.WriteThrough` + `Flush(flushToDisk: true)`.
+  - Fails closed with `.corrupt` backup on missing WAL, truncated/non-newline WAL, wrong-generation WAL, sequence gaps, or legacy downgrade overwrites; cleanly finishes interrupted compaction when an already-compacted previous-generation WAL remains on disk.
+- **[P1-02] Stopped historical ownership records from overwriting newly created external files (`FtpTransferEngine.cs`)**:
+  - When `candidateExistedBeforeDownload == false` (or when resolved to an alternative path), `CommitDownloadedFileAtomically` and `ResolveDownloadLocalPathWithOwnershipMap` treat any newly appeared file as a conflict and enforce `overwrite: false`, even if a past ownership record matches.
+  - Added `TransferJob.RequireNonOverwriteOnRetry` so manual retries from the failed-items list preserve non-overwrite safety.
+- **[P1-03] Re-ran overwrite confirmation / re-backup and refreshed `OriginalSize` when falling back from direct rename to staged-old swap (`FtpTransferEngine.cs`)**:
+  - Re-invoked `beforeCommitSwapAsync` and unconditionally updated `journal.OriginalSize` from live remote size before renaming `remotePath -> oldRemote` in `UploadFileAtomicSafeAsync`.
+- **[P1-04] Blocked normal downloads and recovery exports from overwriting FTPDX's own safety management files (`FtpTransferEngine.cs`)**:
+  - Added `DownloadPathOwnershipMap.IsProtectedFtpdxSafetyFilePath` / `ValidateNotProtectedFtpdxSafetyFilePath` guarding `download_path_map.*` and `recovery_journal.*` inside `%AppData%\FTPDX` and test override directories.
+- **[P1-05] Canonicalized mapped network drives (`Z:\`) to UNC paths (`\\NAS\share\`) and expanded Windows 8.3 short paths (`FtpTransferEngine.cs`)**:
+  - Added `LocalPathCanonicalizer` using Win32 `WNetGetConnectionW` and `GetLongPathNameW` so mapped drives and UNC paths share identical ownership keys.
+
+### Fixed & Improved (All 6 P2 Findings + 74 xUnit Integration & Regression Tests)
+- **[P2-06]** Converted `CheckDeferredCleanupMetaMatchFileSha256` to 3-state (`Matched` / `Mismatched` / `Unreadable`) so an exclusively locked `FTPDX_Uninstaller.exe` never causes its `._ftpdx_del_*.json` metadata to be deleted (`installer/InstallerEngine.cs`).
+- **[P2-07]** Passed `candidateExistedBeforeDownload` into `ShouldSkipSameSizeDownloadLiveVerified` so files appearing during download retries are never falsely skipped (`FtpTransferEngine.cs`).
+- **[P2-09]** Decoupled all local/remote temp filenames from original filenames (`BuildIndependentLocalTempPath`, `BuildIndependentRemoteTempPath`) and bounded all suffixed/prefixed filenames to `<= 240` chars (`BuildBoundedFileNameWithSuffix`, `BuildBoundedFileNameWithPrefix`) across upload, download, backup, re-backup, and recovery export (`FtpTransferEngine.cs`).
+- **[P2-10]** Offloaded local folder re-enumeration in `RetryFailedItemsAsync` onto `Task.Run` to keep the UI responsive and cancelable (`FtpTransferEngine.cs`).
+- **[P2-11]** Acquired both RecoveryJournal and DownloadOwnership Mutexes in fixed order during `UninstallCore`, abolished `Directory.Delete(UserDataDir, recursive: true)`, and used `TryDeleteEmptyDirectory` after deleting only non-protected items (`installer/InstallerEngine.cs`).
+- **[Tests]** Expanded `tests/FTPDX.Tests/SafetyAndRecoveryTests.cs` from 64 to 74 tests covering all 11 findings using real `File.Move(..., overwrite: allowOverwrite)`.
+
 ## [v0.7.15] - 2026-12-07
 
 ### Security & Critical Fixes (All 2 P1 Findings)
