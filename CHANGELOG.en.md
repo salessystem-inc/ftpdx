@@ -1,3 +1,21 @@
+## [v0.7.15] - 2026-12-07
+
+### Security & Critical Fixes (All 2 P1 Findings)
+- **[P1-01] Preserved newly-created file overwrite protection across automatic download retries (`FtpTransferEngine.cs`)**:
+  - Moved `existedAtFirstAttempt = !job.IsUpload && File.Exists(job.LocalPath)` outside `ExecuteWithRetryAsync` in `ExecuteJobsAsync` so transient FTP retries never relax overwrite protection.
+  - Wrapped `File.Move(..., overwrite: false)` destination-conflict `IOException` inside `CommitDownloadedFileAtomically` as `NonRetryableTransferException` so destination races are never retried as transient network errors.
+- **[P1-02] Prevented batch-collision aliases from overwriting or falsely skipping unrelated existing files (`FtpTransferEngine.cs`)**:
+  - Added `IsCollisionAlias` to `TransferJob` (default `false`) and `IsJobAliasOrTransformedPath`.
+  - Upgraded `EnsureUniqueLocalPath` to check `DownloadOwnershipIndex` and on-disk `File.Exists` for every generated alias, preventing selection of paths occupied by untracked files.
+  - Enforced `!wasTransformed` in `CommitDownloadedFileAtomically` and blocked untracked same-size skips for transformed/aliased paths in `IsSameSizeLocalFile`.
+
+### Fixed & Improved (All 4 P2 Findings + 64 xUnit Integration & Regression Tests)
+- **[P2-03]** Added 2-stage `ShouldSkipSameSizeDownloadLiveVerified` so batch snapshots accelerate non-skipping files while skip candidates re-verify live ownership under Mutex, eliminating stale-snapshot false skips across concurrent FTPDX processes (`FtpTransferEngine.cs`).
+- **[P2-04]** Updated `CleanupVerifiedOrphanedTxTempFilesUnlocked` to handle `FTPDX_Uninstaller.exe` and its SHA-256-matched `._ftpdx_del_<id>.json` atomically—removing the EXE first and only deleting metadata once the EXE is confirmed gone (`installer/InstallerEngine.cs`).
+- **[P2-05]** Added `NormalizeDirectoryPathPreservingRoot` (`Path.TrimEndingDirectorySeparator`) and `EnsureTrailingDirectorySeparator` across ownership normalization, relative-path containment, and reparse-point checks so Windows drive roots (`C:\`, `D:\`) and UNC share roots (`\server\share\`) are preserved safely (`FtpTransferEngine.cs`).
+- **[P2-06]** Replaced per-file full-JSON reads/writes in `DownloadPathOwnershipMap` with an O(1) append-only WAL (`download_path_map.wal`) + Mutex-validated incremental in-memory cache + atomic periodic compaction (every 2,000 WAL lines), preserving 2-phase commit safety, cross-process delta sync, and zero auto-eviction; also added `download_path_map.wal*` to uninstall protection (`FtpTransferEngine.cs`, `installer/InstallerEngine.cs`).
+- **[Tests]** Expanded `tests/FTPDX.Tests/SafetyAndRecoveryTests.cs` from 57 to 64 tests, including end-to-end retry, batch-alias collision, live 2-stage skip, full `Validate -> Cleanup -> Recover -> Revalidate` install sequence, drive/UNC root paths, 20,000-entry O(1) WAL performance/compaction, and WAL cross-process delta sync / corruption tests.
+
 ## [v0.7.14] - 2026-12-07
 
 ### Security & Critical Fixes (All 2 P1 Findings)

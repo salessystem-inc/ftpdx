@@ -1,3 +1,21 @@
+## [v0.7.15] - 2026-12-07
+
+### Security & Critical Fixes (P1: 2件全件修正)
+- **【P1-01】自動再試行によって新規作成ファイルの上書き防止が解除される不具合を修正 (`FtpTransferEngine.cs`)**:
+  - `ExecuteJobsAsync` における初回保存先存在確認（`existedAtFirstAttempt = !job.IsUpload && File.Exists(job.LocalPath)`）を `ExecuteWithRetryAsync` の外側へ移動し、通信切断後の自動再試行でも初回の不存在状態を確実に維持。
+  - さらに `CommitDownloadedFileAtomically` で `!allowOverwrite` の `File.Move` が外部プロセス競合による保存先衝突で失敗した場合は `NonRetryableTransferException` へ変換し、一時的な FTP 通信障害としての自動再試行を確実に停止。
+- **【P1-02】同一バッチ内の衝突回避名が無関係な既存ファイルを上書き・誤スキップする不具合を根絶 (`FtpTransferEngine.cs`)**:
+  - `TransferJob` に `IsCollisionAlias` フラグ（後方互換の既定値 `false`）と `IsJobAliasOrTransformedPath` を追加。
+  - `EnsureUniqueLocalPath` でも使用済みパス一覧だけでなく `DownloadOwnershipIndex` とディスク上の既存ファイル有無を照合し、所有権未登録の既存ファイルへ衝突する代替名を絶対に採用しないよう修正。
+  - 最終確定（`CommitDownloadedFileAtomically`）では変換名・衝突回避別名（`wasTransformed == true`）に対する未登録ファイル上書きを禁止（`!wasTransformed`）し、`IsSameSizeLocalFile` でも変換名・別名に対する未登録ファイルの誤スキップを禁止。
+
+### Fixed & Improved (P2: 4件全件修正 + xUnit 統合回帰テスト 64件へ拡充)
+- **【P2-03】古い所有権スナップショットによる同一サイズ誤スキップを根絶 (`FtpTransferEngine.cs`)**: `ShouldSkipSameSizeDownloadLiveVerified` による 2 段階判定を導入。バッチ開始時スナップショットで高速に非スキップを除外しつつ、スキップ候補のみ最新所有権をプロセス間 Mutex 下で再検証してからスキップ確定。
+- **【P2-04】アンインストーラー固定名 EXE と復旧メタデータの清掃順序を修正 (`installer/InstallerEngine.cs`)**: `CleanupVerifiedOrphanedTxTempFilesUnlocked` で `FTPDX_Uninstaller.exe` と SHA-256 一致する `._ftpdx_del_<id>.json` を一体管理し、必ず EXE の削除完了を確認した後にのみメタデータを削除（ロック等で EXE が消えない場合はメタデータを保持）。
+- **【P2-05】Windows ドライブルート（`C:\`, `D:\`）・UNC 共有ルート（`\server\share\`）のパス正規化を修正 (`FtpTransferEngine.cs`)**: `NormalizeDirectoryPathPreservingRoot`（`Path.TrimEndingDirectorySeparator`）および `EnsureTrailingDirectorySeparator` を導入し、`DownloadPathOwnershipMap.NormalizeLocalKey`・`ResolveDownloadLocalPathWithOwnershipMap`・`ValidateNoReparsePointFromRoot`・`ValidateNoReparsePointInPathHierarchy`・`BuildSafeLocalPath`・`IsPathUnderDirectory` でルート末尾区切り文字を破壊しないよう統一。
+- **【P2-06】大量転送時の所有権マップ全件 JSON 保存ボトルネックを Append-Only WAL 方式で解消 (`FtpTransferEngine.cs` / `installer/InstallerEngine.cs`)**: `download_path_map.wal` への O(1) 追記（予約・ロールバック・確定）＋ Mutex 下 stat 検証付きインクリメンタルキャッシュ＋定期アトミックコンパクション（2,000 行ごと）を導入。2 相トランザクション安全性・他プロセス増分同期・自動削除廃止を 100% 維持したまま、ファイルごとの全件 JSON 読込・全件保存を完全排除。アンインストール保護対象にも `download_path_map.wal*` を追加。
+- **【自動回帰テスト拡充】`tests/FTPDX.Tests/SafetyAndRecoveryTests.cs` を 57件 → 64件へ拡充**（`ExecuteWithRetryAsync` を通した再試行時上書き防止＆競合非リトライ、バッチ内衝突回避名と既存未登録ファイルの保護、他プロセス更新後の 2 段階ライブスキップ検証、`Validate -> Cleanup -> Recover -> Revalidate` 一連のインストール復旧シーケンス、ドライブルート／UNC ルート正規化、20,000 件ベース上での 200 ファイル O(1) WAL コミット＆コンパクション、他プロセス WAL 増分同期＆破損 WAL フェイルクローズを追加）。
+
 ## [v0.7.14] - 2026-12-07
 
 ### Security & Critical Fixes (P1: 2件全件修正)

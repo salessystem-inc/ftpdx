@@ -403,7 +403,7 @@ public static class InstallerEngine
         }
     }
     public const string AppName = "FTPDX";
-    public const string AppVersion = "0.7.14";
+    public const string AppVersion = "0.7.15";
     private const int MaxPayloadEntries = 500;
     private const long MaxPayloadUncompressedBytes = 500L * 1024 * 1024; // 500MB
     public const string Publisher = "salessystem-inc";
@@ -468,7 +468,9 @@ public static class InstallerEngine
     private static bool IsDownloadOwnershipProtectedFileName(string fileName)
     {
         return fileName.Equals("download_path_map.json", StringComparison.OrdinalIgnoreCase) ||
-               fileName.StartsWith("download_path_map.json.corrupt.", StringComparison.OrdinalIgnoreCase);
+               fileName.Equals("download_path_map.wal", StringComparison.OrdinalIgnoreCase) ||
+               fileName.StartsWith("download_path_map.json.corrupt.", StringComparison.OrdinalIgnoreCase) ||
+               fileName.StartsWith("download_path_map.wal.corrupt.", StringComparison.OrdinalIgnoreCase);
     }
 
     private static bool IsProtectedSafetyDataFileName(string fileName)
@@ -1052,7 +1054,39 @@ public static class InstallerEngine
         ValidateNoReparsePointInHierarchy(full, full, isJapanese);
     }
 
-    private static void CleanupVerifiedOrphanedTxTempFilesUnlocked(string installDir, bool isJapanese)
+    private static bool DoesDeferredCleanupMetaMatchFileSha256(string installDir, string metaFile, string targetExePath, bool isJapanese)
+    {
+        try
+        {
+            if (!File.Exists(metaFile) || !File.Exists(targetExePath)) return false;
+            string fullInstall = Path.TrimEndingDirectorySeparator(Path.GetFullPath(installDir.Trim()));
+            ValidateNoReparsePointInHierarchy(fullInstall, metaFile, isJapanese);
+            ValidateNoReparsePointInHierarchy(fullInstall, targetExePath, isJapanese);
+            var m = JsonSerializer.Deserialize<DeferredCleanupArtifactMeta>(File.ReadAllText(metaFile, Encoding.UTF8));
+            if (m == null || m.SchemaVersion != 1 || string.IsNullOrWhiteSpace(m.Sha256) || m.Sha256.Length != 64)
+            {
+                return false;
+            }
+            string normT = string.IsNullOrWhiteSpace(m.TargetInstallDir)
+                ? ""
+                : Path.TrimEndingDirectorySeparator(Path.GetFullPath(m.TargetInstallDir.Trim()));
+            if (!string.Equals(normT, fullInstall, StringComparison.OrdinalIgnoreCase)) return false;
+
+            string actualSha = ComputeFileSha256(targetExePath);
+            return string.Equals(m.Sha256, actualSha, StringComparison.OrdinalIgnoreCase);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// P2-04: 検証済みの孤立一時ファイル・退避アンインストーラー・メタデータを安全な順序で清掃する。
+    /// ・固定名 FTPDX_Uninstaller.exe とその復旧メタデータ(._ftpdx_del_&lt;id&gt;.json)は一体の復旧対象として扱い、
+    ///   必ず EXE の削除完了を確認した後にのみ対応するメタデータを削除する（EXE 削除失敗時はメタデータを保持）。
+    /// </summary>
+    internal static void CleanupVerifiedOrphanedTxTempFilesUnlocked(string installDir, bool isJapanese)
     {
         if (!Directory.Exists(installDir)) return;
         foreach (string f in Directory.GetFiles(installDir, "._ftpdx_tx.json.*.tmp"))
@@ -1071,10 +1105,25 @@ public static class InstallerEngine
                 if (!File.Exists(f)) TryDeleteFile(metaFile);
             }
         }
+
+        string fixedUninstaller = Path.Combine(installDir, "FTPDX_Uninstaller.exe");
         foreach (string f in Directory.GetFiles(installDir, "._ftpdx_del_*.json"))
         {
-            string exeFile = Path.Combine(installDir, Path.GetFileNameWithoutExtension(f) + ".exe");
-            if (!File.Exists(exeFile) && IsVerifiedDeferredCleanupArtifact(installDir, f, isJapanese))
+            string stagedExeFile = Path.Combine(installDir, Path.GetFileNameWithoutExtension(f) + ".exe");
+            if (File.Exists(stagedExeFile)) continue; // 一意名 EXE がまだ残存中ならメタデータを絶対に削除しない
+
+            if (File.Exists(fixedUninstaller) && DoesDeferredCleanupMetaMatchFileSha256(installDir, f, fixedUninstaller, isJapanese))
+            {
+                // P2-04: 固定名 FTPDX_Uninstaller.exe を先に削除し、確実に消えた場合のみ対応メタデータを削除する
+                TryDeleteFile(fixedUninstaller);
+                if (!File.Exists(fixedUninstaller))
+                {
+                    TryDeleteFile(f);
+                }
+                continue;
+            }
+
+            if (IsVerifiedDeferredCleanupArtifact(installDir, f, isJapanese))
             {
                 TryDeleteFile(f);
             }
