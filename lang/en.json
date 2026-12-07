@@ -2,7 +2,7 @@
   "code": "en",
   "name": "English",
   "author": "salessystem-inc",
-  "version": "0.7.7",
+  "version": "0.7.8",
   "strings": {
     "app.title": "FTPDX {0} — Lightweight Resilient Parallel FTP/FTPS Client",
     "app.about_title": "About FTPDX",
@@ -337,6 +337,11 @@
     "common.close": "Close",
     "recovery.inspect_hint": "* Click 'Inspect Server Status' first to verify live server state before choosing a recovery action.",
     "recovery.btn_restore_temp": "Restore From Temp (.ftpdxtmp)",
-    "recovery.confirm_restore_temp": "Restore the size-verified temporary file ({0}) as ({1})?"
+    "recovery.confirm_restore_temp": "Restore the size-verified temporary file ({0}) as ({1})?",
+    "recovery.btn_download_cand": "Save Candidates Locally...",
+    "recovery.btn_restore_cur": "Restore Staged Current (.ftpdxcur)",
+    "recovery.confirm_restore_cur": "Restore staged current file ({0}) back to ({1})?",
+    "recovery.download_dir_desc": "Select local folder to save recovery candidate files for inspection",
+    "recovery.download_done": "Saved {0:N0} recovery candidate file(s) locally for inspection:\n{1}"
   }
 }

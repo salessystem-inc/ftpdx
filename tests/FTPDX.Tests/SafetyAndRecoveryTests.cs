@@ -4,6 +4,7 @@ using System.IO;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using FTPDX;
 using FTPDX.Setup;
 using Xunit;
@@ -19,11 +20,13 @@ public sealed class SafetyAndRecoveryTests : IDisposable
         _tempRoot = Path.Combine(Path.GetTempPath(), $"ftpdx_test_{Guid.NewGuid():N}");
         Directory.CreateDirectory(_tempRoot);
         UploadRecoveryJournal.JournalDirectoryOverride = Path.Combine(_tempRoot, "journal");
+        InstallerEngine.UserDataDirOverride = Path.Combine(_tempRoot, "userdata");
     }
 
     public void Dispose()
     {
         UploadRecoveryJournal.JournalDirectoryOverride = null;
+        InstallerEngine.UserDataDirOverride = null;
         try { if (Directory.Exists(_tempRoot)) Directory.Delete(_tempRoot, recursive: true); } catch { }
     }
 
@@ -71,7 +74,7 @@ public sealed class SafetyAndRecoveryTests : IDisposable
     }
 
     [Fact]
-    public void RemotePathsConflict_BlocksParentDirAndAllPathAliases()
+    public void RemotePathsConflict_BlocksParentDirAliasesAndStagedCurrentHistory()
     {
         var entry = new UploadJournalEntry
         {
@@ -81,23 +84,118 @@ public sealed class SafetyAndRecoveryTests : IDisposable
             TempRemotePath = "/public_html/app/.config.php.abc.ftpdxtmp",
             OldRemotePath = "/public_html/app/.config.php.abc.ftpdxold",
             StagedCurrentMainRemotePath = "/public_html/app/.config.php.def.ftpdxcur",
+            StagedCurrentMainHistory = new() { "/public_html/app/.config.php.prev.ftpdxcur" },
             State = UploadJournalState.RollbackPending
         };
 
-        // Parent & ancestor directories
         Assert.True(UploadRecoveryJournal.EntryBlocksOperation(entry, "/public_html/app", opIsDir: true));
         Assert.True(UploadRecoveryJournal.EntryBlocksOperation(entry, "/public_html", opIsDir: true));
-        // Direct access to old / temp / staged-current
         Assert.True(UploadRecoveryJournal.EntryBlocksOperation(entry, entry.OldRemotePath, opIsDir: false));
         Assert.True(UploadRecoveryJournal.EntryBlocksOperation(entry, entry.TempRemotePath, opIsDir: false));
         Assert.True(UploadRecoveryJournal.EntryBlocksOperation(entry, entry.StagedCurrentMainRemotePath, opIsDir: false));
-        // P1-05: Remote path alias bypass attempts
+        Assert.True(UploadRecoveryJournal.EntryBlocksOperation(entry, "/public_html/app/.config.php.prev.ftpdxcur", opIsDir: false));
         Assert.True(UploadRecoveryJournal.EntryBlocksOperation(entry, "/public_html/app/./config.php", opIsDir: false));
         Assert.True(UploadRecoveryJournal.EntryBlocksOperation(entry, "/public_html/other/../app/config.php", opIsDir: false));
         Assert.True(UploadRecoveryJournal.EntryBlocksOperation(entry, "/public_html//app///config.php", opIsDir: false));
         Assert.True(UploadRecoveryJournal.EntryBlocksOperation(entry, "/PUBLIC_HTML/APP/CONFIG.PHP", opIsDir: false));
-        // Unrelated sibling directory is not blocked
         Assert.False(UploadRecoveryJournal.EntryBlocksOperation(entry, "/public_html/app2", opIsDir: true));
+    }
+
+    [Fact]
+    public void Journal_MigratesAuthenticV076Schema2WithExactSha256_ToSchema3()
+    {
+        // P1-01: Authentic v0.7.6 SchemaVersion=2 JSON (without StagedCurrentMainRemotePath) & its real v0.7.6 hash
+        string jDir = UploadRecoveryJournal.JournalDirectoryOverride!;
+        Directory.CreateDirectory(jDir);
+
+        var v076Entries = new List<UploadJournalEntryV2_076>
+        {
+            new()
+            {
+                Id = "v076-entry-1",
+                ResourceKey = "example.com|21|user",
+                SiteKey = "example.com|21|user|2",
+                Host = "example.com",
+                Port = 21,
+                User = "user",
+                RemotePath = "/index.php",
+                OldRemotePath = "/.index.php.aaa.ftpdxold",
+                TempRemotePath = "/.index.php.aaa.ftpdxtmp",
+                OriginalSize = 512,
+                ExpectedNewSize = 1024,
+                State = UploadJournalState.ManualReviewRequired,
+                UpdatedAtUtc = "2026-12-07T01:00:00Z",
+                Note = "saved by v0.7.6"
+            }
+        };
+        string authenticV076Hash = UploadRecoveryJournal.ComputeEntriesSha256(v076Entries);
+        var opts = new JsonSerializerOptions { WriteIndented = true, Converters = { new JsonStringEnumConverter() } };
+        string v076DocJson = JsonSerializer.Serialize(new
+        {
+            SchemaVersion = 2,
+            Generation = 5L,
+            UpdatedAtUtc = "2026-12-07T01:00:00Z",
+            EntriesSha256 = authenticV076Hash,
+            Entries = v076Entries
+        }, opts);
+
+        File.WriteAllText(UploadRecoveryJournal.JournalPath, v076DocJson, new UTF8Encoding(false));
+        File.WriteAllText(UploadRecoveryJournal.GenerationSidecarPath, "5", new UTF8Encoding(false));
+
+        // Must load cleanly and migrate to SchemaVersion=3 (Generation 6) without treating as corrupt!
+        var loaded = UploadRecoveryJournal.LoadForResourceStrict("example.com|21|user");
+        Assert.Single(loaded);
+        Assert.Equal("v076-entry-1", loaded[0].Id);
+        Assert.Equal(UploadJournalState.ManualReviewRequired, loaded[0].State);
+        Assert.Equal(1024, loaded[0].ExpectedNewSize);
+
+        using var migratedDoc = JsonDocument.Parse(File.ReadAllText(UploadRecoveryJournal.JournalPath, Encoding.UTF8));
+        Assert.Equal(3, migratedDoc.RootElement.GetProperty("SchemaVersion").GetInt32());
+        Assert.Equal(6L, migratedDoc.RootElement.GetProperty("Generation").GetInt64());
+    }
+
+    [Fact]
+    public void Journal_MigratesAuthenticV077Schema2WithExactSha256_ToSchema3()
+    {
+        // P1-01: Authentic v0.7.7 SchemaVersion=2 JSON (with StagedCurrentMainRemotePath) & its real v0.7.7 hash
+        string jDir = UploadRecoveryJournal.JournalDirectoryOverride!;
+        Directory.CreateDirectory(jDir);
+
+        var v077Entries = new List<UploadJournalEntryV2_077>
+        {
+            new()
+            {
+                Id = "v077-entry-1",
+                ResourceKey = "example.com|21|user",
+                SiteKey = "example.com|21|user|2",
+                Host = "example.com",
+                Port = 21,
+                User = "user",
+                RemotePath = "/app.php",
+                OldRemotePath = "/.app.php.old.ftpdxold",
+                StagedCurrentMainRemotePath = "/.app.php.cur.ftpdxcur",
+                ExpectedNewSize = 2048,
+                State = UploadJournalState.ManualRestoreStaging
+            }
+        };
+        string authenticV077Hash = UploadRecoveryJournal.ComputeEntriesSha256(v077Entries);
+        var opts = new JsonSerializerOptions { WriteIndented = true, Converters = { new JsonStringEnumConverter() } };
+        string v077DocJson = JsonSerializer.Serialize(new
+        {
+            SchemaVersion = 2,
+            Generation = 3L,
+            UpdatedAtUtc = "2026-12-07T02:00:00Z",
+            EntriesSha256 = authenticV077Hash,
+            Entries = v077Entries
+        }, opts);
+
+        File.WriteAllText(UploadRecoveryJournal.JournalPath, v077DocJson, new UTF8Encoding(false));
+        File.WriteAllText(UploadRecoveryJournal.GenerationSidecarPath, "3", new UTF8Encoding(false));
+
+        var loaded = UploadRecoveryJournal.LoadForResourceStrict("example.com|21|user");
+        Assert.Single(loaded);
+        Assert.Equal("/.app.php.cur.ftpdxcur", loaded[0].StagedCurrentMainRemotePath);
+        Assert.Equal(UploadJournalState.ManualRestoreStaging, loaded[0].State);
     }
 
     [Fact]
@@ -105,7 +203,6 @@ public sealed class SafetyAndRecoveryTests : IDisposable
     {
         string jDir = UploadRecoveryJournal.JournalDirectoryOverride!;
         Directory.CreateDirectory(jDir);
-        string jPath = UploadRecoveryJournal.JournalPath;
 
         string legacyJson = """
         [
@@ -133,7 +230,7 @@ public sealed class SafetyAndRecoveryTests : IDisposable
           }
         ]
         """;
-        File.WriteAllText(jPath, legacyJson, new UTF8Encoding(false));
+        File.WriteAllText(UploadRecoveryJournal.JournalPath, legacyJson, new UTF8Encoding(false));
 
         var loaded = UploadRecoveryJournal.LoadForResourceStrict("example.com|21|user");
         Assert.Equal(2, loaded.Count);
@@ -142,15 +239,28 @@ public sealed class SafetyAndRecoveryTests : IDisposable
     }
 
     [Fact]
-    public void Journal_RejectsMissingSha256_InvalidState_AndCorruptGenerationSidecar()
+    public void Journal_BlocksLegacyUnversionedArray_WhenGenerationSidecarAlreadyExists()
+    {
+        // P2-09: When generation sidecar exists (e.g. gen=10), dropping an old array JSON must NOT bypass generation check!
+        string jDir = UploadRecoveryJournal.JournalDirectoryOverride!;
+        Directory.CreateDirectory(jDir);
+        File.WriteAllText(UploadRecoveryJournal.GenerationSidecarPath, "10", new UTF8Encoding(false));
+        File.WriteAllText(UploadRecoveryJournal.JournalPath, "[]", new UTF8Encoding(false));
+
+        Assert.Throws<NonRetryableTransferException>(() =>
+            UploadRecoveryJournal.LoadForResourceStrict("example.com|21|user"));
+    }
+
+    [Fact]
+    public void Journal_RejectsMissingSha256_InvalidNumericAndStringState_AndCorruptGenerationSidecar()
     {
         string jDir = UploadRecoveryJournal.JournalDirectoryOverride!;
         Directory.CreateDirectory(jDir);
 
-        // P2-08: Missing EntriesSha256 must be rejected
+        // 1. Missing EntriesSha256
         string missingHashJson = """
         {
-          "SchemaVersion": 2,
+          "SchemaVersion": 3,
           "Generation": 1,
           "UpdatedAtUtc": "2026-12-07T00:00:00Z",
           "EntriesSha256": "",
@@ -161,7 +271,35 @@ public sealed class SafetyAndRecoveryTests : IDisposable
         Assert.Throws<NonRetryableTransferException>(() =>
             UploadRecoveryJournal.LoadForResourceStrict("example.com|21|user"));
 
-        // P2-08: Corrupt generation sidecar must throw instead of silently returning null
+        // 2. Undefined numeric State (999) inside SchemaVersion 3
+        string invalidNumStateJson = """
+        {
+          "SchemaVersion": 3,
+          "Generation": 1,
+          "UpdatedAtUtc": "2026-12-07T00:00:00Z",
+          "EntriesSha256": "deadbeef",
+          "Entries": [{ "Id": "bad", "RemotePath": "/x", "State": 999 }]
+        }
+        """;
+        File.WriteAllText(UploadRecoveryJournal.JournalPath, invalidNumStateJson, new UTF8Encoding(false));
+        Assert.Throws<NonRetryableTransferException>(() =>
+            UploadRecoveryJournal.LoadForResourceStrict("example.com|21|user"));
+
+        // 3. Unknown string State inside SchemaVersion 3
+        string invalidStrStateJson = """
+        {
+          "SchemaVersion": 3,
+          "Generation": 1,
+          "UpdatedAtUtc": "2026-12-07T00:00:00Z",
+          "EntriesSha256": "deadbeef",
+          "Entries": [{ "Id": "bad2", "RemotePath": "/x", "State": "BogusUnknownState" }]
+        }
+        """;
+        File.WriteAllText(UploadRecoveryJournal.JournalPath, invalidStrStateJson, new UTF8Encoding(false));
+        Assert.Throws<NonRetryableTransferException>(() =>
+            UploadRecoveryJournal.LoadForResourceStrict("example.com|21|user"));
+
+        // 4. Corrupt generation sidecar
         Directory.Delete(jDir, recursive: true);
         Directory.CreateDirectory(jDir);
         var e1 = new UploadJournalEntry
@@ -220,13 +358,12 @@ public sealed class SafetyAndRecoveryTests : IDisposable
     }
 
     [Fact]
-    public void Installer_RejectsEmptyAllowList_InvalidSchema_AndDisallowedPathsInMarker()
+    public void Installer_RejectsEmptyAllowList_InvalidSchema_MissingBackupSha256_AndDisallowedPaths()
     {
         string dir = Path.Combine(_tempRoot, "bad_tx");
         Directory.CreateDirectory(dir);
         string txPath = Path.Combine(dir, "._ftpdx_tx.json");
 
-        // P1-04: Empty AllowedInstalledRelativePaths on Installing state must be rejected
         var emptyAllow = new InstallTransactionRecord
         {
             SchemaVersion = 2,
@@ -239,7 +376,6 @@ public sealed class SafetyAndRecoveryTests : IDisposable
         File.WriteAllText(txPath, JsonSerializer.Serialize(emptyAllow), new UTF8Encoding(false));
         Assert.False(InstallerEngine.TryReadValidatedTransaction(dir, out _, out _));
 
-        // P1-04: Unknown SchemaVersion=99 must be rejected
         var badVer = new InstallTransactionRecord
         {
             SchemaVersion = 99,
@@ -251,7 +387,6 @@ public sealed class SafetyAndRecoveryTests : IDisposable
         File.WriteAllText(txPath, JsonSerializer.Serialize(badVer), new UTF8Encoding(false));
         Assert.False(InstallerEngine.TryReadValidatedTransaction(dir, out _, out _));
 
-        // P1-04: Non-FTPDX arbitrary file in AllowedInstalledRelativePaths must be rejected
         var badPath = new InstallTransactionRecord
         {
             SchemaVersion = 2,
@@ -262,6 +397,41 @@ public sealed class SafetyAndRecoveryTests : IDisposable
         };
         File.WriteAllText(txPath, JsonSerializer.Serialize(badPath), new UTF8Encoding(false));
         Assert.False(InstallerEngine.TryReadValidatedTransaction(dir, out _, out _));
+
+        // P2-08: SchemaVersion 2 non-legacy Installing marker missing BackedUpFileMetadata SHA-256 must be rejected
+        var missingMeta = new InstallTransactionRecord
+        {
+            SchemaVersion = 2,
+            TransactionId = "abc123456789",
+            State = InstallTransactionState.Installing,
+            TargetInstallDir = dir,
+            RollbackDir = Path.Combine(dir, "._ftpdx_rollback_abc123456789"),
+            AllowedInstalledRelativePaths = new() { "FTPDX.exe" },
+            BackedUpRelativePaths = new() { "FTPDX.exe" },
+            BackedUpFileMetadata = new()
+        };
+        File.WriteAllText(txPath, JsonSerializer.Serialize(missingMeta), new UTF8Encoding(false));
+        Assert.False(InstallerEngine.TryReadValidatedTransaction(dir, out _, out _));
+    }
+
+    [Fact]
+    public void Installer_OrphanedInitialTxTmpFile_IsRecognizedAsRecoverable_WhileUnrelatedFileBlocked()
+    {
+        // P2-10: Interrupted write of ._ftpdx_tx.json.<32hex>.tmp in fresh folder must allow reinstall
+        string dir = Path.Combine(_tempRoot, "ftpdx_orphan_tmp");
+        Directory.CreateDirectory(dir);
+        string orphanTmp = Path.Combine(dir, $"._ftpdx_tx.json.{Guid.NewGuid():N}.tmp");
+        File.WriteAllText(orphanTmp, "{\n  \"SchemaVersion\": 2,\n  \"TransactionId\": \"abc", new UTF8Encoding(false));
+
+        Assert.True(InstallerEngine.IsVerifiedOrphanedTxTempFile(dir, orphanTmp, isJapanese: false));
+        InstallerEngine.ValidateTargetDirectoryForInstall(dir, isJapanese: false);
+
+        // Adding a fake unrelated .tmp without FTPDX signature must still be rejected
+        string unrelatedTmp = Path.Combine(dir, $"._ftpdx_tx.json.{Guid.NewGuid():N}.tmp");
+        File.WriteAllText(unrelatedTmp, "unrelated user text", new UTF8Encoding(false));
+        Assert.False(InstallerEngine.IsVerifiedOrphanedTxTempFile(dir, unrelatedTmp, isJapanese: false));
+        Assert.Throws<InvalidOperationException>(() =>
+            InstallerEngine.ValidateTargetDirectoryForInstall(dir, isJapanese: false));
     }
 
     [Fact]
@@ -285,7 +455,6 @@ public sealed class SafetyAndRecoveryTests : IDisposable
         };
         File.WriteAllText(Path.Combine(installDir, "._ftpdx_tx.json"), JsonSerializer.Serialize(tx), new UTF8Encoding(false));
 
-        // P2-09: Preparing marker validates, cleans stageDir, and leaves empty directory ready for reinstall
         Assert.True(InstallerEngine.TryReadValidatedTransaction(installDir, out _, out _));
         InstallerEngine.RecoverIncompleteTransactionUnlocked(installDir, isJapanese: false, null);
         Assert.False(Directory.Exists(stageDir));
@@ -317,7 +486,6 @@ public sealed class SafetyAndRecoveryTests : IDisposable
         };
         File.WriteAllText(Path.Combine(installDir, "._ftpdx_tx.json"), JsonSerializer.Serialize(tx), new UTF8Encoding(false));
 
-        // P2-10: Rollback removes ja.json AND empty lang\ directory so ValidateTargetDirectoryForInstall passes!
         InstallerEngine.RecoverIncompleteTransactionUnlocked(installDir, isJapanese: false, null);
         Assert.False(Directory.Exists(Path.Combine(installDir, "lang")));
         InstallerEngine.ValidateTargetDirectoryForInstall(installDir, isJapanese: false, allowValidatedIncompleteTx: false);
@@ -332,7 +500,6 @@ public sealed class SafetyAndRecoveryTests : IDisposable
         string rbDir = Path.Combine(installDir, $"._ftpdx_rollback_{txId}");
         Directory.CreateDirectory(rbDir);
 
-        // Target file has DIFFERENT content than original backed-up hash, and rollback source is missing!
         File.WriteAllText(Path.Combine(installDir, "FTPDX.exe"), "CORRUPTED_OR_NEW");
         string origHash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes("ORIGINAL_OLD_EXE"))).ToLowerInvariant();
 
@@ -353,7 +520,6 @@ public sealed class SafetyAndRecoveryTests : IDisposable
         string markerPath = Path.Combine(installDir, "._ftpdx_tx.json");
         File.WriteAllText(markerPath, JsonSerializer.Serialize(tx), new UTF8Encoding(false));
 
-        // P1-03: Must NOT silently skip missing backup or delete marker/rollbackDir
         Assert.Throws<IOException>(() =>
             InstallerEngine.RecoverIncompleteTransactionUnlocked(installDir, isJapanese: false, null));
         Assert.True(File.Exists(markerPath));
@@ -361,15 +527,14 @@ public sealed class SafetyAndRecoveryTests : IDisposable
     }
 
     [Fact]
-    public void Installer_LegacyV075TransactionMarker_MigratesAndRecoversSafely()
+    public void Installer_LegacyV075Marker_SurvivesRollbackFailureAndReRecovery()
     {
-        string installDir = Path.Combine(_tempRoot, "ftpdx_legacy075");
+        // P2-07: Legacy v0.7.5 marker -> saved as RollbackFailed -> must remain readable & recoverable on retry!
+        string installDir = Path.Combine(_tempRoot, "ftpdx_legacy075_retry");
         Directory.CreateDirectory(installDir);
-        string rbDir = Path.Combine(installDir, "._ftpdx_rollback_old075");
+        string rbDir = Path.Combine(installDir, "._ftpdx_rollback_a1b2c3d4");
         Directory.CreateDirectory(rbDir);
-        File.WriteAllText(Path.Combine(rbDir, "FTPDX.exe"), "OLD_075_BINARY");
 
-        // v0.7.5 format (no SchemaVersion, no TransactionId, no AllowedInstalledRelativePaths)
         string legacyTxJson = JsonSerializer.Serialize(new
         {
             StartedAtUtc = "2026-12-07T00:00:00Z",
@@ -381,9 +546,16 @@ public sealed class SafetyAndRecoveryTests : IDisposable
         });
         File.WriteAllText(Path.Combine(installDir, "._ftpdx_tx.json"), legacyTxJson, new UTF8Encoding(false));
 
-        // P2-11: Legacy marker is safely recognized and restores OLD_075_BINARY
-        Assert.True(InstallerEngine.TryReadValidatedTransaction(installDir, out var migrated, out _));
-        Assert.NotNull(migrated);
+        // First recovery fails because FTPDX.exe is temporarily missing in rbDir -> writes RollbackFailed in SchemaVersion 2
+        Assert.Throws<IOException>(() =>
+            InstallerEngine.RecoverIncompleteTransactionUnlocked(installDir, isJapanese: false, null));
+
+        // Now restore backup file and retry recovery: must still pass TryReadValidatedTransaction and restore cleanly!
+        File.WriteAllText(Path.Combine(rbDir, "FTPDX.exe"), "OLD_075_BINARY");
+        Assert.True(InstallerEngine.TryReadValidatedTransaction(installDir, out var reloaded, out _));
+        Assert.NotNull(reloaded);
+        Assert.True(reloaded!.IsLegacyMigrated);
+
         InstallerEngine.RecoverIncompleteTransactionUnlocked(installDir, isJapanese: false, null);
         Assert.Equal("OLD_075_BINARY", File.ReadAllText(Path.Combine(installDir, "FTPDX.exe")));
         Assert.False(File.Exists(Path.Combine(installDir, "._ftpdx_tx.json")));
@@ -422,5 +594,78 @@ public sealed class SafetyAndRecoveryTests : IDisposable
         Assert.Equal("NEW_VERSION", File.ReadAllText(Path.Combine(installDir, "FTPDX.exe")));
         Assert.False(Directory.Exists(rbDir));
         Assert.False(File.Exists(Path.Combine(installDir, "._ftpdx_tx.json")));
+    }
+
+    [Fact]
+    public void Installer_CheckPendingRecoveryJournal_DetectsUnresolvedAndCorruptJournals()
+    {
+        // P1-04: Must detect unresolved entries AND unreadable journals so uninstall protects them
+        string userDir = InstallerEngine.UserDataDir;
+        Directory.CreateDirectory(userDir);
+        string jPath = Path.Combine(userDir, "recovery_journal.json");
+
+        // Unresolved journal entry
+        File.WriteAllText(jPath, """
+        {
+          "SchemaVersion": 3,
+          "Generation": 2,
+          "EntriesSha256": "abc",
+          "Entries": [
+            { "Id": "r1", "Host": "prod.example.com", "State": "ManualReviewRequired" }
+          ]
+        }
+        """, new UTF8Encoding(false));
+
+        var check1 = InstallerEngine.CheckPendingRecoveryJournal(isJapanese: false);
+        Assert.True(check1.HasUnresolvedOrUnreadableJournal);
+        Assert.Equal(1, check1.PendingCount);
+        Assert.Contains("prod.example.com", check1.AffectedHosts);
+
+        // Corrupt journal must ALSO be protected
+        File.WriteAllText(jPath, "{ broken json", new UTF8Encoding(false));
+        var check2 = InstallerEngine.CheckPendingRecoveryJournal(isJapanese: false);
+        Assert.True(check2.HasUnresolvedOrUnreadableJournal);
+    }
+
+    [Fact]
+    public void Installer_Uninstall_RecoversIncompleteTransactionAndProtectsRecoveryJournal()
+    {
+        // P1-04 & P2-11: Uninstall recovers incomplete tx before removing files AND preserves unresolved recovery journal!
+        string installDir = Path.Combine(_tempRoot, "ftpdx_uninstall_test");
+        Directory.CreateDirectory(installDir);
+        string txId = "uninst123456";
+        string stageDir = Path.Combine(installDir, $"._ftpdx_stage_{txId}");
+        Directory.CreateDirectory(stageDir);
+        File.WriteAllText(Path.Combine(installDir, "FTPDX.exe"), "BIN");
+        File.WriteAllText(Path.Combine(installDir, "install_manifest.txt"), "FTPDX.exe");
+
+        var tx = new InstallTransactionRecord
+        {
+            SchemaVersion = 2,
+            TransactionId = txId,
+            State = InstallTransactionState.Preparing,
+            TargetInstallDir = installDir,
+            StageDir = stageDir,
+            RollbackDir = Path.Combine(installDir, $"._ftpdx_rollback_{txId}")
+        };
+        File.WriteAllText(Path.Combine(installDir, "._ftpdx_tx.json"), JsonSerializer.Serialize(tx), new UTF8Encoding(false));
+
+        string userDir = InstallerEngine.UserDataDir;
+        Directory.CreateDirectory(userDir);
+        File.WriteAllText(Path.Combine(userDir, "settings.json"), "{}");
+        string journalPath = Path.Combine(userDir, "recovery_journal.json");
+        File.WriteAllText(journalPath, """{"SchemaVersion":3,"Generation":1,"Entries":[{"Id":"keep1","Host":"srv.example.com","State":"RollbackPending"}]}""", new UTF8Encoding(false));
+
+        var outcome = InstallerEngine.Uninstall(installDir, removeUserData: true, isJapanese: false, _ => { });
+
+        // Incomplete transaction cleaned up AND app uninstalled
+        Assert.False(File.Exists(Path.Combine(installDir, "._ftpdx_tx.json")));
+        Assert.False(Directory.Exists(stageDir));
+        Assert.False(File.Exists(Path.Combine(installDir, "FTPDX.exe")));
+
+        // Normal settings deleted, BUT unresolved recovery journal preserved!
+        Assert.True(outcome.PreservedRecoveryJournal);
+        Assert.False(File.Exists(Path.Combine(userDir, "settings.json")));
+        Assert.True(File.Exists(journalPath));
     }
 }

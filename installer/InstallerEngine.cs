@@ -23,10 +23,18 @@ public record InstallOptions(
     bool LaunchAfterInstall,
     bool IsJapanese);
 
+public record RecoveryJournalCheckResult(
+    bool HasUnresolvedOrUnreadableJournal,
+    int PendingCount,
+    List<string> AffectedHosts,
+    string WarningMessage);
+
 public record UninstallOutcome(
     bool NeedsDeferredSelfCleanup,
     string UninstallerExePath,
-    string InstallDirectory);
+    string InstallDirectory,
+    bool PreservedRecoveryJournal = false,
+    string PreservedRecoveryInfo = "");
 
 [JsonConverter(typeof(JsonStringEnumConverter))]
 public enum InstallTransactionState
@@ -52,6 +60,7 @@ public sealed class InstallTransactionRecord
 
     public int SchemaVersion { get; set; } = CurrentSchemaVersion;
     public string TransactionId { get; set; } = "";
+    public bool IsLegacyMigrated { get; set; }
     public InstallTransactionState State { get; set; } = InstallTransactionState.Preparing;
     public string TargetInstallDir { get; set; } = "";
     public string StartedAtUtc { get; set; } = "";
@@ -106,7 +115,7 @@ public static class InstallerEngine
         }
     }
     public const string AppName = "FTPDX";
-    public const string AppVersion = "0.7.7";
+    public const string AppVersion = "0.7.8";
     private const int MaxPayloadEntries = 500;
     private const long MaxPayloadUncompressedBytes = 500L * 1024 * 1024; // 500MB
     public const string Publisher = "salessystem-inc";
@@ -121,9 +130,174 @@ public static class InstallerEngine
         "Programs",
         AppName);
 
-    public static string UserDataDir => Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
-        AppName);
+    internal static string? UserDataDirOverride { get; set; }
+
+    public static string UserDataDir => string.IsNullOrWhiteSpace(UserDataDirOverride)
+        ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), AppName)
+        : UserDataDirOverride!;
+
+    private static bool IsRecoveryJournalProtectedFileName(string fileName)
+    {
+        return fileName.Equals("recovery_journal.json", StringComparison.OrdinalIgnoreCase) ||
+               fileName.Equals("recovery_journal.json.bak", StringComparison.OrdinalIgnoreCase) ||
+               fileName.Equals("recovery_journal.gen", StringComparison.OrdinalIgnoreCase) ||
+               fileName.StartsWith("recovery_journal.json.corrupt.", StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// P1-04: アンインストール前に %AppData%\FTPDX 配下の復旧ジャーナルを検査し、
+    /// 未解決エントリまたは破損・読取不能ジャーナルが存在する場合は保護対象として報告する。
+    /// </summary>
+    public static RecoveryJournalCheckResult CheckPendingRecoveryJournal(bool isJapanese)
+    {
+        var hosts = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            string dir = UserDataDir;
+            if (!Directory.Exists(dir))
+            {
+                return new RecoveryJournalCheckResult(false, 0, new List<string>(), "");
+            }
+
+            string jPath = Path.Combine(dir, "recovery_journal.json");
+            string bakPath = jPath + ".bak";
+            string genPath = Path.Combine(dir, "recovery_journal.gen");
+            bool hasCorrupt = Directory.EnumerateFiles(dir, "recovery_journal.json.corrupt.*").Any();
+
+            bool primaryExists = File.Exists(jPath);
+            if (!primaryExists)
+            {
+                if (File.Exists(bakPath) || File.Exists(genPath) || hasCorrupt)
+                {
+                    string warn = isJapanese
+                        ? "復旧ジャーナルの関連ファイル(.bak/.gen/.corrupt)が検出されたため、データ保護のため削除対象から除外します。"
+                        : "Recovery journal artifacts (.bak/.gen/.corrupt) were detected and will be preserved for safety.";
+                    return new RecoveryJournalCheckResult(true, 1, new List<string>(), warn);
+                }
+                return new RecoveryJournalCheckResult(false, 0, new List<string>(), "");
+            }
+
+            string json = File.ReadAllText(jPath, Encoding.UTF8);
+            using var doc = JsonDocument.Parse(json);
+            JsonElement entriesElem;
+            if (doc.RootElement.ValueKind == JsonValueKind.Array)
+            {
+                entriesElem = doc.RootElement;
+            }
+            else if (doc.RootElement.ValueKind == JsonValueKind.Object &&
+                     doc.RootElement.TryGetProperty("Entries", out var ep) &&
+                     ep.ValueKind == JsonValueKind.Array)
+            {
+                entriesElem = ep;
+            }
+            else
+            {
+                string warn = isJapanese
+                    ? "復旧ジャーナル(recovery_journal.json)の形式を確認できないため削除対象から除外して保護します。"
+                    : "Recovery journal (recovery_journal.json) could not be validated and will be preserved for safety.";
+                return new RecoveryJournalCheckResult(true, 1, new List<string>(), warn);
+            }
+
+            int pending = 0;
+            foreach (var elem in entriesElem.EnumerateArray())
+            {
+                if (elem.ValueKind != JsonValueKind.Object) continue;
+                if (elem.TryGetProperty("State", out var stProp) &&
+                    stProp.ValueKind == JsonValueKind.String &&
+                    string.Equals(stProp.GetString(), "PathOperationLock", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+                pending++;
+                if (elem.TryGetProperty("Host", out var hp) && hp.ValueKind == JsonValueKind.String)
+                {
+                    string? h = hp.GetString();
+                    if (!string.IsNullOrWhiteSpace(h)) hosts.Add(h);
+                }
+            }
+
+            if (pending > 0 || hasCorrupt)
+            {
+                string hostSummary = hosts.Count > 0 ? string.Join(", ", hosts.Take(5)) : (isJapanese ? "(不明)" : "(unknown)");
+                string warn = isJapanese
+                    ? $"未解決のサーバー復旧ジャーナルが {pending} 件あります（対象: {hostSummary}）。データ消失を防ぐため、ユーザーデータ削除を選択しても復旧ジャーナルファイルは自動保護されます。"
+                    : $"{pending} unresolved server recovery journal entries exist (hosts: {hostSummary}). Recovery journal files are automatically preserved even if user data deletion is checked.";
+                return new RecoveryJournalCheckResult(true, Math.Max(pending, 1), hosts.ToList(), warn);
+            }
+
+            return new RecoveryJournalCheckResult(false, 0, new List<string>(), "");
+        }
+        catch (Exception ex)
+        {
+            string warn = isJapanese
+                ? $"復旧ジャーナルの読み取りに失敗したため安全のため削除せず保護します: {ex.Message}"
+                : $"Could not read recovery journal; preserving it for safety: {ex.Message}";
+            return new RecoveryJournalCheckResult(true, 1, new List<string>(), warn);
+        }
+    }
+
+    /// <summary>
+    /// P2-10: 初回 ._ftpdx_tx.json 書込途中の強制終了で残留した FTPDX 固有の一時ファイルかを厳密判定する。
+    /// ファイル名（._ftpdx_tx.json.&lt;32桁Hex&gt;.tmp）・非リパースポイント・サイズ上限・FTPDX JSON 署名を確認する。
+    /// </summary>
+    public static bool IsVerifiedOrphanedTxTempFile(string installDir, string filePath, bool isJapanese)
+    {
+        try
+        {
+            string leaf = Path.GetFileName(filePath);
+            const string prefix = "._ftpdx_tx.json.";
+            const string suffix = ".tmp";
+            if (!leaf.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) ||
+                !leaf.EndsWith(suffix, StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+            string mid = leaf[prefix.Length..^suffix.Length];
+            if (mid.Length != 32 || !mid.All(c => Uri.IsHexDigit(c))) return false;
+
+            ValidateNoReparsePointInHierarchy(installDir, filePath, isJapanese);
+            var fi = new FileInfo(filePath);
+            if (!fi.Exists || fi.Length > 128 * 1024) return false;
+            if (fi.Length == 0) return true; // 作成直後の強制終了
+
+            string content = File.ReadAllText(filePath, Encoding.UTF8).TrimStart();
+            if (content.Length == 0) return true;
+            if (!content.StartsWith('{')) return false;
+
+            // 完全JSONまたは書込途中JSONのFTPDX署名確認
+            if (content.Contains(""SchemaVersion"", StringComparison.Ordinal) ||
+                content.Contains(""TransactionId"", StringComparison.Ordinal) ||
+                content.Contains(""TargetInstallDir"", StringComparison.Ordinal))
+            {
+                return true;
+            }
+            // 極短の途中書込（先頭20文字程度）
+            const string expectedHead = "{
+  "SchemaVersion"";
+            const string expectedHeadCrlf = "{
+  "SchemaVersion"";
+            const string expectedHeadMin = "{"SchemaVersion"";
+            return expectedHead.StartsWith(content, StringComparison.Ordinal) ||
+                   expectedHeadCrlf.StartsWith(content, StringComparison.Ordinal) ||
+                   expectedHeadMin.StartsWith(content, StringComparison.Ordinal);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static void CleanupVerifiedOrphanedTxTempFilesUnlocked(string installDir, bool isJapanese)
+    {
+        if (!Directory.Exists(installDir)) return;
+        foreach (string f in Directory.GetFiles(installDir, "._ftpdx_tx.json.*.tmp"))
+        {
+            if (IsVerifiedOrphanedTxTempFile(installDir, f, isJapanese))
+            {
+                TryDeleteFile(f);
+            }
+        }
+    }
 
     public static string StartMenuFolderPath => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.Programs),
@@ -355,10 +529,11 @@ public static class InstallerEngine
                 return false;
             }
 
-            // SchemaVersion 2 では TransactionId がフォルダ名に厳密紐付けされていることを検証（SchemaVersion 1 は prefix 検証）
+            // P2-07: 通常 SchemaVersion 2 は TransactionId 完全一致、旧版移行レコード(IsLegacyMigrated)および SchemaVersion 1 は直下プレフィックス検証
+            bool requireExactTxFolder = schemaVer >= 2 && !parsed.IsLegacyMigrated;
             if (!string.IsNullOrWhiteSpace(parsed.RollbackDir))
             {
-                bool rbValid = schemaVer >= 2
+                bool rbValid = requireExactTxFolder
                     ? IsDirectChildExactName(full, parsed.RollbackDir, $"._ftpdx_rollback_{parsed.TransactionId}")
                     : IsDirectChildMatchingPrefix(full, parsed.RollbackDir, "._ftpdx_rollback_");
                 if (!rbValid)
@@ -370,7 +545,7 @@ public static class InstallerEngine
 
             if (!string.IsNullOrWhiteSpace(parsed.StageDir))
             {
-                bool stValid = schemaVer >= 2
+                bool stValid = requireExactTxFolder
                     ? IsDirectChildExactName(full, parsed.StageDir, $"._ftpdx_stage_{parsed.TransactionId}")
                     : IsDirectChildMatchingPrefix(full, parsed.StageDir, "._ftpdx_stage_");
                 if (!stValid)
@@ -415,12 +590,24 @@ public static class InstallerEngine
 
             var allowedSet = new HashSet<string>(parsed.AllowedInstalledRelativePaths, StringComparer.OrdinalIgnoreCase);
             var backSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            bool requireBackupHashMeta = schemaVer >= 2 && !parsed.IsLegacyMigrated &&
+                parsed.State is InstallTransactionState.Installing or InstallTransactionState.RollbackFailed;
             foreach (string b in parsed.BackedUpRelativePaths)
             {
                 if (!IsAllowedFtpdxDistributionRelativePath(b) || !allowedSet.Contains(b))
                 {
                     validationError = $"BackedUpRelativePaths contains unallowed entry: {b}";
                     return false;
+                }
+                // P2-08: 現行 SchemaVersion 2 の非移行レコードでは、すべての退避対象にサイズ・SHA-256 メタデータを必須とする
+                if (requireBackupHashMeta)
+                {
+                    if (!parsed.BackedUpFileMetadata.TryGetValue(b, out var meta) ||
+                        meta == null || meta.Size < 0 || string.IsNullOrWhiteSpace(meta.Sha256))
+                    {
+                        validationError = $"BackedUpFileMetadata (Size/Sha256) is missing for: {b}";
+                        return false;
+                    }
                 }
                 backSet.Add(b);
             }
@@ -533,10 +720,22 @@ public static class InstallerEngine
             return false;
         }
 
+        string derivedTxId = "legacy075";
+        string rbLeaf = string.IsNullOrWhiteSpace(rbDir) ? "" : Path.GetFileName(rbDir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+        if (rbLeaf.StartsWith("._ftpdx_rollback_", StringComparison.OrdinalIgnoreCase))
+        {
+            string suffix = rbLeaf["._ftpdx_rollback_".Length..];
+            if (!string.IsNullOrWhiteSpace(suffix) && suffix.All(char.IsLetterOrDigit))
+            {
+                derivedTxId = suffix;
+            }
+        }
+
         migrated = new InstallTransactionRecord
         {
             SchemaVersion = InstallTransactionRecord.CurrentSchemaVersion,
-            TransactionId = "legacy075",
+            TransactionId = derivedTxId,
+            IsLegacyMigrated = true,
             State = allowed.Count == 0 ? InstallTransactionState.Preparing : InstallTransactionState.Installing,
             TargetInstallDir = fullInstallDir,
             StageDir = stDir,
@@ -640,13 +839,20 @@ public static class InstallerEngine
                     srcExists = File.Exists(src);
                 }
 
+                bool hasValidSha = hasMeta && meta!.Size >= 0 && !string.IsNullOrWhiteSpace(meta.Sha256);
+                if (!tx.IsLegacyMigrated && tx.SchemaVersion >= 2 && !hasValidSha)
+                {
+                    rollbackErrors.Add($"{relBack}: missing mandatory SHA-256 rollback metadata");
+                    continue;
+                }
+
                 if (srcExists)
                 {
-                    if (hasMeta && !string.IsNullOrEmpty(meta!.Sha256))
+                    if (hasValidSha)
                     {
                         long srcSz = new FileInfo(src).Length;
                         string srcSha = ComputeFileSha256(src);
-                        if (srcSz != meta.Size || !string.Equals(srcSha, meta.Sha256, StringComparison.OrdinalIgnoreCase))
+                        if (srcSz != meta!.Size || !string.Equals(srcSha, meta.Sha256, StringComparison.OrdinalIgnoreCase))
                         {
                             rollbackErrors.Add($"{relBack}: backup file integrity mismatch");
                             continue;
@@ -662,10 +868,10 @@ public static class InstallerEngine
                         rollbackErrors.Add($"{relBack}: destination missing after restore move");
                         continue;
                     }
-                    if (hasMeta && !string.IsNullOrEmpty(meta!.Sha256))
+                    if (hasValidSha)
                     {
                         string dstSha = ComputeFileSha256(dst);
-                        if (!string.Equals(dstSha, meta.Sha256, StringComparison.OrdinalIgnoreCase))
+                        if (!string.Equals(dstSha, meta!.Sha256, StringComparison.OrdinalIgnoreCase))
                         {
                             rollbackErrors.Add($"{relBack}: restored file hash verification failed");
                         }
@@ -673,21 +879,22 @@ public static class InstallerEngine
                 }
                 else
                 {
-                    // P1-03: 退避ファイルが存在しない場合も盲目スキップしない！
-                    // 復元先に元ファイルが存在し、かつメタデータ(サイズ・SHA-256)が一致して「既に復元済み／退避前」と確定できた場合のみ正常扱い
                     if (!File.Exists(dst))
                     {
                         rollbackErrors.Add($"{relBack}: both rollback backup and target file are missing");
                         continue;
                     }
-                    if (hasMeta && !string.IsNullOrEmpty(meta!.Sha256))
+                    // P2-08: メタデータ(SHA-256)がない場合は、復元先のファイルが元の旧ファイルであることを証明できないため安全側で失敗扱いとする
+                    if (!hasValidSha)
                     {
-                        long dstSz = new FileInfo(dst).Length;
-                        string dstSha = ComputeFileSha256(dst);
-                        if (dstSz != meta.Size || !string.Equals(dstSha, meta.Sha256, StringComparison.OrdinalIgnoreCase))
-                        {
-                            rollbackErrors.Add($"{relBack}: rollback backup missing and target file does not match original backup hash");
-                        }
+                        rollbackErrors.Add($"{relBack}: rollback backup is missing and no SHA-256 metadata exists to verify target file");
+                        continue;
+                    }
+                    long dstSz = new FileInfo(dst).Length;
+                    string dstSha = ComputeFileSha256(dst);
+                    if (dstSz != meta!.Size || !string.Equals(dstSha, meta.Sha256, StringComparison.OrdinalIgnoreCase))
+                    {
+                        rollbackErrors.Add($"{relBack}: rollback backup missing and target file does not match original backup hash");
                     }
                 }
             }
@@ -953,8 +1160,14 @@ public static class InstallerEngine
             return;
         }
 
-        bool hasAnyEntry = Directory.EnumerateFileSystemEntries(full).Any();
-        if (!hasAnyEntry) return;
+        var existingEntries = Directory.EnumerateFileSystemEntries(full).ToList();
+        if (existingEntries.Count == 0) return;
+
+        // P2-10: 初回 ._ftpdx_tx.json 書込途中の強制終了で FTPDX 自身の .tmp だけが残存している場合は修復可能な空フォルダとして許可
+        if (existingEntries.All(e => File.Exists(e) && IsVerifiedOrphanedTxTempFile(full, e, isJapanese)))
+        {
+            return;
+        }
 
         if (IsOfficialFtpdxInstallDir(full)) return;
 
@@ -1216,7 +1429,8 @@ public static class InstallerEngine
         Directory.CreateDirectory(installDir);
         ValidateNoReparsePointInHierarchy(installDir, installDir, opt.IsJapanese);
 
-        // P1-08 / P1-09: 前回の未完了トランザクションがあれば修復（または後処理清掃）し、その後に通常のインストール先検証を再実行
+        // P2-10 / P1-08 / P1-09: 初回書込中断の孤立一時ファイルを清掃し、未完了トランザクションがあれば修復後に再検証
+        CleanupVerifiedOrphanedTxTempFilesUnlocked(installDir, opt.IsJapanese);
         RecoverIncompleteTransactionUnlocked(installDir, opt.IsJapanese, reportProgress);
         ValidateTargetDirectoryForInstall(installDir, opt.IsJapanese, allowValidatedIncompleteTx: false);
 
@@ -1474,6 +1688,18 @@ public static class InstallerEngine
                 : "FTPDX is currently running. Please close FTPDX before uninstalling.");
         }
 
+        // P2-11: アンインストール前に未完了インストールを検査し、必ず安全に修復・完結させてから削除へ進む
+        if (Directory.Exists(fullInstallDir))
+        {
+            ValidateNoReparsePointInHierarchy(fullInstallDir, fullInstallDir, isJapanese);
+            CleanupVerifiedOrphanedTxTempFilesUnlocked(fullInstallDir, isJapanese);
+            if (File.Exists(Path.Combine(fullInstallDir, "._ftpdx_tx.json")))
+            {
+                statusCallback(isJapanese ? "未完了のインストール記録を修復中..." : "Recovering incomplete installation transaction...");
+                RecoverIncompleteTransactionUnlocked(fullInstallDir, isJapanese, (_, msg) => statusCallback(msg));
+            }
+        }
+
         string trackedDesktopLnk = DesktopShortcutPath;
         string trackedStartMenuDir = StartMenuFolderPath;
         try
@@ -1562,13 +1788,44 @@ public static class InstallerEngine
 
         TryDeleteEmptyDirectory(Path.Combine(fullInstallDir, "lang"));
 
+        bool preservedRecoveryJournal = false;
+        string preservedRecoveryInfo = "";
+
         if (removeUserData && Directory.Exists(UserDataDir))
         {
-            statusCallback(isJapanese ? "ユーザー設定・ブックマークを削除中..." : "Removing user settings and bookmarks...");
+            statusCallback(isJapanese ? "ユーザー設定・ブックマークを削除中（復旧ジャーナル保護確認）..." : "Removing user settings and bookmarks (checking recovery journal)...");
             try
             {
                 ValidateNoReparsePointInHierarchy(UserDataDir, UserDataDir, isJapanese);
-                Directory.Delete(UserDataDir, recursive: true);
+                var recCheck = CheckPendingRecoveryJournal(isJapanese);
+
+                // P1-04: 未解決または検証不能な復旧ジャーナルがある場合は、通常の設定・ブックマークのみを削除し
+                // recovery_journal.json / .bak / .gen / .corrupt.* は絶対に削除せず保護する
+                if (recCheck.HasUnresolvedOrUnreadableJournal)
+                {
+                    preservedRecoveryJournal = true;
+                    preservedRecoveryInfo = recCheck.WarningMessage;
+
+                    foreach (string f in Directory.GetFiles(UserDataDir))
+                    {
+                        string leaf = Path.GetFileName(f);
+                        if (IsRecoveryJournalProtectedFileName(leaf)) continue;
+                        ValidateNoReparsePointInHierarchy(UserDataDir, f, isJapanese);
+                        if (!TryDeleteFileChecked(f, out string? err) && !string.IsNullOrEmpty(err))
+                        {
+                            failedDeletes.Add(err);
+                        }
+                    }
+                    foreach (string sub in Directory.GetDirectories(UserDataDir))
+                    {
+                        ValidateNoReparsePointInHierarchy(UserDataDir, sub, isJapanese);
+                        TryDeleteDirectoryRecursive(sub);
+                    }
+                }
+                else
+                {
+                    Directory.Delete(UserDataDir, recursive: true);
+                }
             }
             catch (Exception ex)
             {
@@ -1613,10 +1870,10 @@ public static class InstallerEngine
         if (!runningFromInstalledUninstaller)
         {
             TryDeleteEmptyDirectory(fullInstallDir);
-            return new UninstallOutcome(false, uninstallerExe, fullInstallDir);
+            return new UninstallOutcome(false, uninstallerExe, fullInstallDir, preservedRecoveryJournal, preservedRecoveryInfo);
         }
 
-        return new UninstallOutcome(true, uninstallerExe, fullInstallDir);
+        return new UninstallOutcome(true, uninstallerExe, fullInstallDir, preservedRecoveryJournal, preservedRecoveryInfo);
     }
 
     /// <summary>

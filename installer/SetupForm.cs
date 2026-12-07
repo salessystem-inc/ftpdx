@@ -2056,13 +2056,20 @@ public class SetupForm : Form
     private async Task RunUninstallAsync()
     {
         string targetDir = InstallerEngine.ResolveExistingInstallDir();
+        var recCheck = InstallerEngine.CheckPendingRecoveryJournal(_isJapanese);
+        string recWarningLine = recCheck.HasUnresolvedOrUnreadableJournal
+            ? $"\n\n⚠ {recCheck.WarningMessage}"
+            : "";
+
         var dr = MessageBox.Show(
             this,
             _isJapanese
                 ? $"FTPDX をアンインストールしますか？\n\n対象フォルダ:\n{targetDir}" +
-                  (_chkRemoveUserData.Checked ? "\n\n※保存済みブックマーク・設定データも削除されます。" : "\n\n※保存済みブックマーク・設定データは保持されます。")
+                  (_chkRemoveUserData.Checked ? "\n\n※保存済みブックマーク・設定データも削除されます（未解決の復旧ジャーナルは自動保護されます）。" : "\n\n※保存済みブックマーク・設定データは保持されます。") +
+                  recWarningLine
                 : $"Uninstall FTPDX from the folder below?\n\n{targetDir}" +
-                  (_chkRemoveUserData.Checked ? "\n\n* Saved bookmarks and settings will ALSO be deleted." : "\n\n* Saved bookmarks and settings will be preserved."),
+                  (_chkRemoveUserData.Checked ? "\n\n* Saved bookmarks and settings will ALSO be deleted (unresolved recovery journals are preserved automatically)." : "\n\n* Saved bookmarks and settings will be preserved.") +
+                  recWarningLine,
             Text,
             MessageBoxButtons.YesNo,
             MessageBoxIcon.Warning,

@@ -82,7 +82,37 @@ public enum UploadJournalState
     ManualRestoreStaging = 13
 }
 
-public sealed class UploadJournalEntry
+/// <summary>
+/// P1-01: v0.7.6 SchemaVersion=2 専用の固定 DTO（当時の正確なプロパティ定義・順序で SHA-256 を検証するため）。
+/// </summary>
+internal sealed class UploadJournalEntryV2_076
+{
+    public string Id { get; set; } = "";
+    public string ResourceKey { get; set; } = "";
+    public string SiteKey { get; set; } = "";
+    public string Host { get; set; } = "";
+    public int Port { get; set; }
+    public string User { get; set; } = "";
+    public string RemotePath { get; set; } = "";
+    public string SecondaryRemotePath { get; set; } = "";
+    public bool RemotePathIsDirectory { get; set; }
+    public string TempRemotePath { get; set; } = "";
+    public string OldRemotePath { get; set; } = "";
+    public long OriginalSize { get; set; } = -1;
+    public long ExpectedNewSize { get; set; } = -1;
+    public UploadJournalState State { get; set; }
+    public string OwnerInstanceId { get; set; } = "";
+    public int OwnerProcessId { get; set; }
+    public long OwnerProcessStartUtcTicks { get; set; }
+    public string OwnerSessionId { get; set; } = "";
+    public string UpdatedAtUtc { get; set; } = "";
+    public string Note { get; set; } = "";
+}
+
+/// <summary>
+/// P1-01: v0.7.7 SchemaVersion=2 専用の固定 DTO（StagedCurrentMainRemotePath 追加版の SHA-256 検証用）。
+/// </summary>
+internal sealed class UploadJournalEntryV2_077
 {
     public string Id { get; set; } = "";
     public string ResourceKey { get; set; } = "";
@@ -107,9 +137,39 @@ public sealed class UploadJournalEntry
     public string Note { get; set; } = "";
 }
 
+/// <summary>
+/// 現行 SchemaVersion=3 (v0.7.8+) の復旧ジャーナルエントリ。
+/// 今後プロパティを追加する際は必ず CurrentSchemaVersion を上げ、旧バージョンの固定 DTO を残すこと。
+/// </summary>
+public sealed class UploadJournalEntry
+{
+    public string Id { get; set; } = "";
+    public string ResourceKey { get; set; } = "";
+    public string SiteKey { get; set; } = "";
+    public string Host { get; set; } = "";
+    public int Port { get; set; }
+    public string User { get; set; } = "";
+    public string RemotePath { get; set; } = "";
+    public string SecondaryRemotePath { get; set; } = "";
+    public bool RemotePathIsDirectory { get; set; }
+    public string TempRemotePath { get; set; } = "";
+    public string OldRemotePath { get; set; } = "";
+    public string StagedCurrentMainRemotePath { get; set; } = "";
+    public List<string> StagedCurrentMainHistory { get; set; } = new();
+    public long OriginalSize { get; set; } = -1;
+    public long ExpectedNewSize { get; set; } = -1;
+    public UploadJournalState State { get; set; }
+    public string OwnerInstanceId { get; set; } = "";
+    public int OwnerProcessId { get; set; }
+    public long OwnerProcessStartUtcTicks { get; set; }
+    public string OwnerSessionId { get; set; } = "";
+    public string UpdatedAtUtc { get; set; } = "";
+    public string Note { get; set; } = "";
+}
+
 public sealed class UploadJournalDocument
 {
-    public const int CurrentSchemaVersion = 2;
+    public const int CurrentSchemaVersion = 3;
 
     public int SchemaVersion { get; set; } = CurrentSchemaVersion;
     public long Generation { get; set; }
@@ -118,11 +178,20 @@ public sealed class UploadJournalDocument
     public List<UploadJournalEntry> Entries { get; set; } = new();
 }
 
+internal enum JournalParseKind
+{
+    Invalid,
+    CurrentSchema,
+    OlderVersionedSchema,
+    LegacyUnversionedArray
+}
+
 /// <summary>
 /// 独立クラス化された永続復旧ジャーナル。
-/// ・P1-05: 排他比較用パス正規化（., .., 重複//, 大文字小文字を保守的に正規化）で別表記による保護突破を根絶
-/// ・P2-08: SchemaVersion=2 では SHA-256 必須・Generation>=1 必須・定義済み State 必須・破損サイドカー即拒否
-/// ・プロセス間 Mutex + 3状態プロセス生存確認(Live/Dead/Unknown) + 原子的所有権取得
+/// ・P1-01: SchemaVersion=3 へ更新し、v0.7.6 / v0.7.7 (SchemaVersion=2) の実ハッシュを専用固定DTOで検証して無損失移行
+/// ・P1-02: StagedCurrentMainHistory により手動復旧再実行時の既存 .ftpdxcur 情報消失を防止
+/// ・P2-09: 世代サイドカー存在環境での未バージョン旧配列JSONの自動移行（世代巻き戻り）を厳格禁止
+/// ・P1-05: 排他比較用パス正規化（., .., 重複//, 大文字小文字の保守的比較）で別表記による保護突破を根絶
 /// </summary>
 internal static class UploadRecoveryJournal
 {
@@ -261,12 +330,6 @@ internal static class UploadRecoveryJournal
         return entry.SiteKey;
     }
 
-    /// <summary>
-    /// P1-05: 排他・復旧保護判定専用の保守的パス正規化（実際のFTP送信コマンドには使用せず比較専用）。
-    /// ・重複スラッシュ (//)、カレント (.)、親参照 (..) をスタック解決し、
-    ///   ファイル名末尾の正当な空白は保持したまま大文字小文字を保守的に同一視(OrdinalIgnoreCase)で比較する。
-    /// ・これにより /app/./config.php, /other/../app/config.php, /app//config.php, /APP/CONFIG.PHP による保護突破を完全防御する。
-    /// </summary>
     public static string CanonicalizeRemotePathForLockComparison(string rawPath)
     {
         string exact = FtpTransferEngine.ValidateExactRemotePath(rawPath);
@@ -292,7 +355,6 @@ internal static class UploadRecoveryJournal
         string a = CanonicalizeRemotePathForLockComparison(opPath);
         string b = CanonicalizeRemotePathForLockComparison(protectedPath);
 
-        // 保守的に大文字・小文字を区別せず比較（Windows/IIS/ケース非区別FS上の別表記保護突破を防止）
         if (string.Equals(a, b, StringComparison.OrdinalIgnoreCase)) return true;
 
         if (opIsDir)
@@ -320,6 +382,17 @@ internal static class UploadRecoveryJournal
             RemotePathsConflict(opPath, opIsDir, entry.OldRemotePath)) return true;
         if (!string.IsNullOrWhiteSpace(entry.StagedCurrentMainRemotePath) &&
             RemotePathsConflict(opPath, opIsDir, entry.StagedCurrentMainRemotePath)) return true;
+
+        if (entry.StagedCurrentMainHistory != null)
+        {
+            foreach (string histPath in entry.StagedCurrentMainHistory)
+            {
+                if (!string.IsNullOrWhiteSpace(histPath) && RemotePathsConflict(opPath, opIsDir, histPath))
+                {
+                    return true;
+                }
+            }
+        }
 
         if (entry.RemotePathIsDirectory && RemotePathsConflict(entry.RemotePath, true, opPath)) return true;
         return false;
@@ -472,6 +545,7 @@ internal static class UploadRecoveryJournal
             var doc = LoadDocumentStrictUnlocked();
             string resKey = ResolveEntryResourceKey(entry);
             entry.ResourceKey = resKey;
+            entry.StagedCurrentMainHistory ??= new List<string>();
 
             var conflict = doc.Entries.FirstOrDefault(e =>
                 string.Equals(ResolveEntryResourceKey(e), resKey, StringComparison.Ordinal) &&
@@ -508,6 +582,7 @@ internal static class UploadRecoveryJournal
         {
             var doc = LoadDocumentStrictUnlocked();
             entry.ResourceKey = ResolveEntryResourceKey(entry);
+            entry.StagedCurrentMainHistory ??= new List<string>();
             entry.UpdatedAtUtc = DateTime.UtcNow.ToString("O");
             int idx = doc.Entries.FindIndex(x => string.Equals(x.Id, entry.Id, StringComparison.Ordinal));
             if (idx >= 0) doc.Entries[idx] = entry;
@@ -529,7 +604,7 @@ internal static class UploadRecoveryJournal
         });
     }
 
-    private static string ComputeEntriesSha256(List<UploadJournalEntry> entries)
+    internal static string ComputeEntriesSha256<T>(List<T> entries)
     {
         string canonical = JsonSerializer.Serialize(entries, JsonOpts);
         return ComputeSha256Hex(canonical);
@@ -541,9 +616,6 @@ internal static class UploadRecoveryJournal
         return Convert.ToHexString(hash).ToLowerInvariant();
     }
 
-    /// <summary>
-    /// P2-08: 世代番号サイドカーの「未作成(null)」と「破損・不正値(例外)」を厳密に区別する。
-    /// </summary>
     private static long? ReadGenerationSidecarStrict()
     {
         if (!PathExistsOrThrowIfInaccessible(GenerationSidecarPath))
@@ -591,61 +663,178 @@ internal static class UploadRecoveryJournal
         }
     }
 
-    private static bool TryParseJournalFile(string path, out UploadJournalDocument doc, out bool migratedFromLegacy)
+    private static UploadJournalEntry ConvertV2_076ToCurrent(UploadJournalEntryV2_076 old) => new()
+    {
+        Id = old.Id,
+        ResourceKey = old.ResourceKey,
+        SiteKey = old.SiteKey,
+        Host = old.Host,
+        Port = old.Port,
+        User = old.User,
+        RemotePath = old.RemotePath,
+        SecondaryRemotePath = old.SecondaryRemotePath,
+        RemotePathIsDirectory = old.RemotePathIsDirectory,
+        TempRemotePath = old.TempRemotePath,
+        OldRemotePath = old.OldRemotePath,
+        StagedCurrentMainRemotePath = "",
+        StagedCurrentMainHistory = new List<string>(),
+        OriginalSize = old.OriginalSize,
+        ExpectedNewSize = old.ExpectedNewSize,
+        State = old.State,
+        OwnerInstanceId = old.OwnerInstanceId,
+        OwnerProcessId = old.OwnerProcessId,
+        OwnerProcessStartUtcTicks = old.OwnerProcessStartUtcTicks,
+        OwnerSessionId = old.OwnerSessionId,
+        UpdatedAtUtc = old.UpdatedAtUtc,
+        Note = old.Note
+    };
+
+    private static UploadJournalEntry ConvertV2_077ToCurrent(UploadJournalEntryV2_077 old) => new()
+    {
+        Id = old.Id,
+        ResourceKey = old.ResourceKey,
+        SiteKey = old.SiteKey,
+        Host = old.Host,
+        Port = old.Port,
+        User = old.User,
+        RemotePath = old.RemotePath,
+        SecondaryRemotePath = old.SecondaryRemotePath,
+        RemotePathIsDirectory = old.RemotePathIsDirectory,
+        TempRemotePath = old.TempRemotePath,
+        OldRemotePath = old.OldRemotePath,
+        StagedCurrentMainRemotePath = old.StagedCurrentMainRemotePath ?? "",
+        StagedCurrentMainHistory = new List<string>(),
+        OriginalSize = old.OriginalSize,
+        ExpectedNewSize = old.ExpectedNewSize,
+        State = old.State,
+        OwnerInstanceId = old.OwnerInstanceId,
+        OwnerProcessId = old.OwnerProcessId,
+        OwnerProcessStartUtcTicks = old.OwnerProcessStartUtcTicks,
+        OwnerSessionId = old.OwnerSessionId,
+        UpdatedAtUtc = old.UpdatedAtUtc,
+        Note = old.Note
+    };
+
+    private static JournalParseKind TryParseJournalFile(string path, out UploadJournalDocument doc)
     {
         doc = new UploadJournalDocument();
-        migratedFromLegacy = false;
         try
         {
             using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
             using var sr = new StreamReader(fs, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
             string json = sr.ReadToEnd();
-            if (string.IsNullOrWhiteSpace(json)) return false;
+            if (string.IsNullOrWhiteSpace(json)) return JournalParseKind.Invalid;
 
             using var jdoc = JsonDocument.Parse(json);
             var root = jdoc.RootElement;
 
-            // P2-08: SchemaVersion 2 は SchemaVersion・Generation(>=1)・EntriesSha256(非空一致)・定義済み State すべて必須
             if (root.ValueKind == JsonValueKind.Object && root.TryGetProperty("SchemaVersion", out var verProp))
             {
-                if (verProp.ValueKind != JsonValueKind.Number || verProp.GetInt32() != UploadJournalDocument.CurrentSchemaVersion)
-                {
-                    return false;
-                }
-                var parsed = JsonSerializer.Deserialize<UploadJournalDocument>(json, JsonOpts);
-                if (parsed == null || parsed.Entries == null) return false;
-                if (parsed.Generation < 1) return false;
-                if (string.IsNullOrWhiteSpace(parsed.EntriesSha256)) return false;
+                if (verProp.ValueKind != JsonValueKind.Number) return JournalParseKind.Invalid;
+                int schemaVer = verProp.GetInt32();
 
-                foreach (var e in parsed.Entries)
+                if (!root.TryGetProperty("Generation", out var genProp) || genProp.ValueKind != JsonValueKind.Number)
+                    return JournalParseKind.Invalid;
+                long gen = genProp.GetInt64();
+                if (gen < 1) return JournalParseKind.Invalid;
+
+                if (!root.TryGetProperty("EntriesSha256", out var hashProp) || hashProp.ValueKind != JsonValueKind.String)
+                    return JournalParseKind.Invalid;
+                string storedHash = hashProp.GetString() ?? "";
+                if (string.IsNullOrWhiteSpace(storedHash)) return JournalParseKind.Invalid;
+
+                if (!root.TryGetProperty("Entries", out var entriesElem) || entriesElem.ValueKind != JsonValueKind.Array)
+                    return JournalParseKind.Invalid;
+
+                string entriesRaw = entriesElem.GetRawText();
+
+                // SchemaVersion 3 (現行 v0.7.8+)
+                if (schemaVer == UploadJournalDocument.CurrentSchemaVersion)
                 {
-                    if (e == null || !Enum.IsDefined(typeof(UploadJournalState), e.State))
+                    var parsedEntries = JsonSerializer.Deserialize<List<UploadJournalEntry>>(entriesRaw, JsonOpts);
+                    if (parsedEntries == null) return JournalParseKind.Invalid;
+
+                    foreach (var e in parsedEntries)
                     {
-                        return false;
+                        if (e == null || !Enum.IsDefined(typeof(UploadJournalState), e.State))
+                            return JournalParseKind.Invalid;
+                        e.StagedCurrentMainHistory ??= new List<string>();
                     }
+
+                    string expectedHash = ComputeEntriesSha256(parsedEntries);
+                    if (!string.Equals(storedHash, expectedHash, StringComparison.OrdinalIgnoreCase))
+                        return JournalParseKind.Invalid;
+
+                    foreach (var e in parsedEntries) e.ResourceKey = ResolveEntryResourceKey(e);
+                    doc = new UploadJournalDocument
+                    {
+                        SchemaVersion = UploadJournalDocument.CurrentSchemaVersion,
+                        Generation = gen,
+                        UpdatedAtUtc = root.TryGetProperty("UpdatedAtUtc", out var up) && up.ValueKind == JsonValueKind.String ? (up.GetString() ?? "") : "",
+                        EntriesSha256 = storedHash,
+                        Entries = parsedEntries
+                    };
+                    return JournalParseKind.CurrentSchema;
                 }
 
-                string expectedHash = ComputeEntriesSha256(parsed.Entries);
-                if (!string.Equals(parsed.EntriesSha256, expectedHash, StringComparison.OrdinalIgnoreCase))
+                // P1-01: SchemaVersion 2 (v0.7.6 および v0.7.7) の正確な旧モデル別 SHA-256 検証＆無損失移行
+                if (schemaVer == 2)
                 {
-                    return false;
+                    // まず v0.7.6 固定モデルで検証
+                    var v2_076 = JsonSerializer.Deserialize<List<UploadJournalEntryV2_076>>(entriesRaw, JsonOpts);
+                    if (v2_076 != null && v2_076.All(e => e != null && Enum.IsDefined(typeof(UploadJournalState), e.State)))
+                    {
+                        string h076 = ComputeEntriesSha256(v2_076);
+                        if (string.Equals(storedHash, h076, StringComparison.OrdinalIgnoreCase))
+                        {
+                            var migrated = v2_076.Select(ConvertV2_076ToCurrent).ToList();
+                            foreach (var e in migrated) e.ResourceKey = ResolveEntryResourceKey(e);
+                            doc = new UploadJournalDocument
+                            {
+                                SchemaVersion = UploadJournalDocument.CurrentSchemaVersion,
+                                Generation = gen,
+                                UpdatedAtUtc = DateTime.UtcNow.ToString("O"),
+                                EntriesSha256 = ComputeEntriesSha256(migrated),
+                                Entries = migrated
+                            };
+                            return JournalParseKind.OlderVersionedSchema;
+                        }
+                    }
+
+                    // 次に v0.7.7 固定モデルで検証
+                    var v2_077 = JsonSerializer.Deserialize<List<UploadJournalEntryV2_077>>(entriesRaw, JsonOpts);
+                    if (v2_077 != null && v2_077.All(e => e != null && Enum.IsDefined(typeof(UploadJournalState), e.State)))
+                    {
+                        string h077 = ComputeEntriesSha256(v2_077);
+                        if (string.Equals(storedHash, h077, StringComparison.OrdinalIgnoreCase))
+                        {
+                            var migrated = v2_077.Select(ConvertV2_077ToCurrent).ToList();
+                            foreach (var e in migrated) e.ResourceKey = ResolveEntryResourceKey(e);
+                            doc = new UploadJournalDocument
+                            {
+                                SchemaVersion = UploadJournalDocument.CurrentSchemaVersion,
+                                Generation = gen,
+                                UpdatedAtUtc = DateTime.UtcNow.ToString("O"),
+                                EntriesSha256 = ComputeEntriesSha256(migrated),
+                                Entries = migrated
+                            };
+                            return JournalParseKind.OlderVersionedSchema;
+                        }
+                    }
+
+                    return JournalParseKind.Invalid;
                 }
 
-                foreach (var e in parsed.Entries)
-                {
-                    e.ResourceKey = ResolveEntryResourceKey(e);
-                }
-                doc = parsed;
-                return true;
+                return JournalParseKind.Invalid;
             }
 
-            // レガシー配列形式（v0.7.4 / v0.7.5）の安全な識別・移行
+            // レガシー未バージョン配列形式（v0.7.4 / v0.7.5）
             if (root.ValueKind == JsonValueKind.Array)
             {
                 var migrated = new List<UploadJournalEntry>();
                 foreach (var elem in root.EnumerateArray())
                 {
-                    if (elem.ValueKind != JsonValueKind.Object) return false;
+                    if (elem.ValueKind != JsonValueKind.Object) return JournalParseKind.Invalid;
 
                     bool hasOwnerFields =
                         (elem.TryGetProperty("OwnerProcessId", out var opid) && opid.ValueKind == JsonValueKind.Number && opid.GetInt32() > 0) ||
@@ -653,8 +842,9 @@ internal static class UploadRecoveryJournal
                     bool stateIsNumeric = elem.TryGetProperty("State", out var stProp) && stProp.ValueKind == JsonValueKind.Number;
 
                     var entry = JsonSerializer.Deserialize<UploadJournalEntry>(elem.GetRawText(), JsonOpts);
-                    if (entry == null) return false;
+                    if (entry == null) return JournalParseKind.Invalid;
                     entry.ResourceKey = ResolveEntryResourceKey(entry);
+                    entry.StagedCurrentMainHistory ??= new List<string>();
 
                     if (hasOwnerFields && stateIsNumeric)
                     {
@@ -677,15 +867,14 @@ internal static class UploadRecoveryJournal
                     EntriesSha256 = ComputeEntriesSha256(migrated),
                     Entries = migrated
                 };
-                migratedFromLegacy = true;
-                return true;
+                return JournalParseKind.LegacyUnversionedArray;
             }
 
-            return false;
+            return JournalParseKind.Invalid;
         }
         catch
         {
-            return false;
+            return JournalParseKind.Invalid;
         }
     }
 
@@ -706,34 +895,52 @@ internal static class UploadRecoveryJournal
             return new UploadJournalDocument { Generation = 0 };
         }
 
-        if (TryParseJournalFile(JournalPath, out var primaryDoc, out bool migrated))
+        var parseKind = TryParseJournalFile(JournalPath, out var primaryDoc);
+        if (parseKind == JournalParseKind.CurrentSchema)
         {
-            if (!migrated)
+            if (expectedMinGen.HasValue)
             {
-                if (expectedMinGen.HasValue)
+                if (primaryDoc.Generation < expectedMinGen.Value)
                 {
-                    if (primaryDoc.Generation < expectedMinGen.Value)
-                    {
-                        throw new NonRetryableTransferException(
-                            SafeUploadOutcome.RecoveryRequired,
-                            $"復旧ジャーナルの世代番号({primaryDoc.Generation})が最新記録({expectedMinGen.Value})より古いため、不整合を検知して安全停止しました。");
-                    }
-                    // ジャーナル本体更新直後に強制終了してサイドカーが1世代遅れた場合は前方同期
-                    if (primaryDoc.Generation > expectedMinGen.Value)
-                    {
-                        WriteGenerationSidecarAtomic(primaryDoc.Generation);
-                    }
+                    throw new NonRetryableTransferException(
+                        SafeUploadOutcome.RecoveryRequired,
+                        $"復旧ジャーナルの世代番号({primaryDoc.Generation})が最新記録({expectedMinGen.Value})より古いため、不整合を検知して安全停止しました。");
                 }
-                else
+                if (primaryDoc.Generation > expectedMinGen.Value)
                 {
-                    // 初回保存直後の強制終了でサイドカー未作成の場合のみ本体世代へ同期
                     WriteGenerationSidecarAtomic(primaryDoc.Generation);
                 }
             }
             else
             {
-                SaveDocumentStrictUnlocked(primaryDoc);
+                WriteGenerationSidecarAtomic(primaryDoc.Generation);
             }
+            return primaryDoc;
+        }
+
+        if (parseKind == JournalParseKind.OlderVersionedSchema)
+        {
+            // SchemaVersion 2 (v0.7.6 / v0.7.7) でも世代逆行チェックを必ず実施してから SchemaVersion 3 へ移行保存
+            if (expectedMinGen.HasValue && primaryDoc.Generation < expectedMinGen.Value)
+            {
+                throw new NonRetryableTransferException(
+                    SafeUploadOutcome.RecoveryRequired,
+                    $"旧スキーマ復旧ジャーナルの世代番号({primaryDoc.Generation})が最新記録({expectedMinGen.Value})より古いため、巻き戻りを検知して安全停止しました。");
+            }
+            SaveDocumentStrictUnlocked(primaryDoc);
+            return primaryDoc;
+        }
+
+        if (parseKind == JournalParseKind.LegacyUnversionedArray)
+        {
+            // P2-09: 既に新形式の世代サイドカーが存在する環境では、世代番号を持たない旧配列JSONへの巻き戻り移行を厳格禁止する
+            if (expectedMinGen.HasValue)
+            {
+                throw new NonRetryableTransferException(
+                    SafeUploadOutcome.RecoveryRequired,
+                    $"最新世代記録(Generation={expectedMinGen.Value})が存在する環境で世代番号のない旧形式ジャーナルが検出されました。古いバックアップへの巻き戻りを防ぐため安全停止しました。");
+            }
+            SaveDocumentStrictUnlocked(primaryDoc);
             return primaryDoc;
         }
 
@@ -750,7 +957,7 @@ internal static class UploadRecoveryJournal
         string dir = EffectiveDirectory;
         if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
 
-        if (PathExistsOrThrowIfInaccessible(JournalPath) && TryParseJournalFile(JournalPath, out _, out _))
+        if (PathExistsOrThrowIfInaccessible(JournalPath) && TryParseJournalFile(JournalPath, out _) != JournalParseKind.Invalid)
         {
             File.Copy(JournalPath, BackupJournalPath, overwrite: true);
         }

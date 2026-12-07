@@ -368,6 +368,11 @@ public static class LocalizationManager
         ["recovery.inspect_hint"] = "※ 誤操作防止のため、まず「サーバー状態を確認」を押して最新状態を確認してください。",
         ["recovery.btn_restore_temp"] = "一時ファイル(.ftpdxtmp)から復元",
         ["recovery.confirm_restore_temp"] = "サイズ整合が確認された一時ファイル ({0}) を本ファイル ({1}) として復元しますか？",
+        ["recovery.btn_download_cand"] = "候補をローカル保存...",
+        ["recovery.btn_restore_cur"] = "退避カレント(.ftpdxcur)から復元",
+        ["recovery.confirm_restore_cur"] = "退避済みカレントファイル ({0}) を本ファイル ({1}) へ復元しますか？",
+        ["recovery.download_dir_desc"] = "復旧候補ファイル（内容確認用）の保存先フォルダを選択してください",
+        ["recovery.download_done"] = "確認用の復旧候補ファイル {0:N0} 件をローカルへ保存しました:\n{1}",
         ["action.backup_check"] = "アップロード前バックアップ",
         ["action.backup_ph"] = "バックアップ保存先フォルダを指定...",
         ["action.backup_browse"] = "参照...",
@@ -706,6 +711,11 @@ public static class LocalizationManager
         ["recovery.inspect_hint"] = "* Click 'Inspect Server Status' first to verify live server state before choosing a recovery action.",
         ["recovery.btn_restore_temp"] = "Restore From Temp (.ftpdxtmp)",
         ["recovery.confirm_restore_temp"] = "Restore the size-verified temporary file ({0}) as ({1})?",
+        ["recovery.btn_download_cand"] = "Save Candidates Locally...",
+        ["recovery.btn_restore_cur"] = "Restore Staged Current (.ftpdxcur)",
+        ["recovery.confirm_restore_cur"] = "Restore staged current file ({0}) back to ({1})?",
+        ["recovery.download_dir_desc"] = "Select local folder to save recovery candidate files for inspection",
+        ["recovery.download_done"] = "Saved {0:N0} recovery candidate file(s) locally for inspection:\n{1}",
         ["action.backup_check"] = "Pre-Upload Backup",
         ["action.backup_ph"] = "Select local backup root folder...",
         ["action.backup_browse"] = "Browse...",
@@ -999,7 +1009,7 @@ public static class LocalizationManager
             Code = "xx-XX",
             Name = "Your Language Name",
             Author = "Your Name",
-            Version = "0.7.7",
+            Version = "0.7.8",
             Strings = new Dictionary<string, string>(baseDict, StringComparer.Ordinal)
         };
 

@@ -6,6 +6,28 @@
 
 **FTPDX** のバージョン別変更履歴です。
 
+## [v0.7.8] - 2026-12-07
+
+### Security & Critical Fixes (P1: 4件全件修正)
+- **【P1-01】v0.7.6 / v0.7.7 の正常な復旧ジャーナルを破損扱いしてしまうハッシュ互換性不具合を解消 (`UploadRecoveryJournal.cs`)**:
+  - `UploadJournalDocument.CurrentSchemaVersion` を `3` へ更新。v0.7.6 専用固定 DTO（`UploadJournalEntryV2_076`）と v0.7.7 専用固定 DTO（`UploadJournalEntryV2_077`）を用意し、SchemaVersion 2 の `EntriesSha256` を当時の正確なシリアライズ形式で検証してから SchemaVersion 3 へ無損失移行するよう修正。
+- **【P1-02】手動復旧の再実行による既存 `.ftpdxcur` 退避ファイル情報の消失を防止 (`UploadRecoveryJournal.cs` / `FtpTransferEngine.cs`)**:
+  - `StagedCurrentMainHistory` を追加し、排他保護判定（`EntryBlocksOperation`）へ組み込み。`ResolveRecoveryRestoreOldAsync` の開始前に既存の `.ftpdxcur` がサーバー上に残存していないか厳密確認し、残存時は新しい退避名で上書きせず履歴保全のうえ安全停止。
+- **【P1-03】自動復旧で本ファイルの存在を確認せずに一時ファイルを削除してしまう不具合を修正 (`FtpTransferEngine.cs`)**:
+  - `RecoverPendingJournalEntriesAsync` で `oldEx == NotFound` や `OldRemotePath` 空の場合でも必ず本ファイルの存在（`mainCheck`）を確認。本ファイル・旧ファイルがともに不在で一時ファイルのみが残存している場合は、不完全な途中ファイルと証明できる場合を除き削除せず `ManualReviewRequired` として保護。
+- **【P1-04】アンインストール時のユーザーデータ削除で未解決の復旧ジャーナルが消える不具合を修正 (`installer/InstallerEngine.cs` / `installer/SetupForm.cs`)**:
+  - `CheckPendingRecoveryJournal` を追加し、アンインストール確認画面で未解決件数・対象サーバーを警告表示。ユーザーデータ削除が選択されても、未解決または読取不能な `recovery_journal.json` / `.bak` / `.gen` / `.corrupt.*` は削除対象から完全除外して保護。
+
+### Fixed & Improved (P2: 7件全件修正 + xUnit 回帰テスト 21件へ拡充)
+- **【P2-05】一時ファイルの期待サイズ不明（`ExpectedNewSize < 0`）での本ファイル昇格復元を禁止 (`FtpTransferEngine.cs` / `MainForm.cs`)**: 期待サイズ記録済みかつ実サイズ一致の場合のみ復元ボタンを有効化し、内容確認用の「候補をローカル保存...」（`DownloadRecoveryCandidateToLocalAsync`）を追加。
+- **【P2-06】4種類目の復旧候補 `.ftpdxcur` のライブ状態表示＆手動復元機能を追加 (`FtpTransferEngine.cs` / `MainForm.cs` / `LocalizationManager.cs` / `lang/*.json`)**: `RecoveryRemoteStatus` へ `.ftpdxcur` の存在・サイズ・更新日時・過去履歴を追加し、「退避カレント(.ftpdxcur)から復元」（`ResolveRecoveryRestoreFromStagedCurrentAsync`）と全4候補の完了検証を実装。
+- **【P2-07】旧 v0.7.4 / v0.7.5 インストーラー記録の移行後に再復旧できなくなる不具合を修正 (`installer/InstallerEngine.cs`)**: `IsLegacyMigrated` フラグと旧フォルダ名からの `TransactionId` 導出を導入し、`RollbackFailed` 保存後の再実行でもフォルダ名不一致にならないよう修正。
+- **【P2-08】現行 SchemaVersion 2 インストーラー記録で全 `BackedUpRelativePaths` の SHA-256 メタデータを必須化 (`installer/InstallerEngine.cs`)**: メタデータ欠落時は読み込み・ロールバックともにフェイルクローズで拒否。
+- **【P2-09】新形式の世代サイドカー（`recovery_journal.gen`）が存在する環境での旧配列JSON自動移行を禁止 (`UploadRecoveryJournal.cs`)**: 古いバックアップ配列への巻き戻りによる世代逆行検証突破を遮断。
+- **【P2-10】初回トランザクション記録書込途中の強制終了で残留した `._ftpdx_tx.json.<32桁Hex>.tmp` を署名検証のうえ安全回収 (`installer/InstallerEngine.cs`)**。
+- **【P2-11】アンインストール開始前に未完了インストールトランザクションを検査・修復するよう修正 (`installer/InstallerEngine.cs`)**: 未完了マーカーや退避フォルダが残ったまま本体だけ消える不整合を防止。
+- **【自動回帰テスト拡充】`tests/FTPDX.Tests/SafetyAndRecoveryTests.cs` を 15件 → 21件へ拡充**（v0.7.6 / v0.7.7 実ハッシュ互換移行、不正数値／文字列 `State` 拒否、世代サイドカー存在時の旧配列拒否、旧 v0.7.5 マーカーの `RollbackFailed` 再復旧、SHA-256 欠落拒否、孤立 `.tmp` 認識、アンインストール時の未完了修復＆復旧ジャーナル保護を網羅）。
+
 ## [v0.7.7] - 2026-12-07
 
 ### Security & Critical Fixes (P1: 5件全件修正)

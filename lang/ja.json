@@ -2,7 +2,7 @@
   "code": "ja",
   "name": "日本語",
   "author": "salessystem-inc",
-  "version": "0.7.7",
+  "version": "0.7.8",
   "strings": {
     "app.title": "FTPDX {0} — 軽量・高耐久 並列FTP/FTPSクライアント",
     "app.about_title": "FTPDX バージョン情報",
@@ -337,6 +337,11 @@
     "common.close": "閉じる",
     "recovery.inspect_hint": "※ 誤操作防止のため、まず「サーバー状態を確認」を押して最新状態を確認してください。",
     "recovery.btn_restore_temp": "一時ファイル(.ftpdxtmp)から復元",
-    "recovery.confirm_restore_temp": "サイズ整合が確認された一時ファイル ({0}) を本ファイル ({1}) として復元しますか？"
+    "recovery.confirm_restore_temp": "サイズ整合が確認された一時ファイル ({0}) を本ファイル ({1}) として復元しますか？",
+    "recovery.btn_download_cand": "候補をローカル保存...",
+    "recovery.btn_restore_cur": "退避カレント(.ftpdxcur)から復元",
+    "recovery.confirm_restore_cur": "退避済みカレントファイル ({0}) を本ファイル ({1}) へ復元しますか？",
+    "recovery.download_dir_desc": "復旧候補ファイル（内容確認用）の保存先フォルダを選択してください",
+    "recovery.download_done": "確認用の復旧候補ファイル {0:N0} 件をローカルへ保存しました:\n{1}"
   }
 }

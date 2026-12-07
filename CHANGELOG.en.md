@@ -6,6 +6,28 @@
 
 All notable changes to **FTPDX** are documented in this file.
 
+## [v0.7.8] - 2026-12-07
+
+### Security & Critical Fixes (All 4 P1 Findings)
+- **[P1-01] Fixed v0.7.6 / v0.7.7 recovery journal hash incompatibility (`UploadRecoveryJournal.cs`)**:
+  - Bumped `UploadJournalDocument.CurrentSchemaVersion` to `3` and added immutable legacy DTOs (`UploadJournalEntryV2_076` and `UploadJournalEntryV2_077`) to verify authentic SchemaVersion 2 SHA-256 hashes before migrating cleanly to SchemaVersion 3.
+- **[P1-02] Prevented losing existing `.ftpdxcur` staged-file records on manual restore retry (`UploadRecoveryJournal.cs`, `FtpTransferEngine.cs`)**:
+  - Added `StagedCurrentMainHistory` protected by `EntryBlocksOperation`; `ResolveRecoveryRestoreOldAsync` now checks for any existing `.ftpdxcur` on the server before staging a new one, preserving it in history and halting safely rather than overwriting the reference.
+- **[P1-03] Prevented auto-recovery from deleting sole remaining complete `.ftpdxtmp` files (`FtpTransferEngine.cs`)**:
+  - Always verifies main file existence before temp cleanup; when both main and `.ftpdxold` are absent and a complete (or size-unverified) `.ftpdxtmp` remains, preserves it under `ManualReviewRequired` instead of auto-deleting.
+- **[P1-04] Protected unresolved/unreadable recovery journals during uninstallation (`installer/InstallerEngine.cs`, `installer/SetupForm.cs`)**:
+  - Added `CheckPendingRecoveryJournal` warning before uninstall and excluded `recovery_journal.json`, `.bak`, `.gen`, and `.corrupt.*` from user-data deletion whenever unresolved or unreadable entries exist.
+
+### Fixed & Improved (All 7 P2 Findings + 21 xUnit Regression Tests)
+- **[P2-05]** Required `ExpectedNewSize >= 0` and exact size match for `ResolveRecoveryRestoreFromTempAsync`, and added **Save Candidates Locally...** (`DownloadRecoveryCandidateToLocalAsync`) for safe offline inspection.
+- **[P2-06]** Added full 4th-file (`.ftpdxcur`) inspection to `RecoveryRemoteStatus`, added **Restore Staged Current (.ftpdxcur)** (`ResolveRecoveryRestoreFromStagedCurrentAsync`), and enforced `.ftpdxcur` resolution across all manual actions.
+- **[P2-07]** Fixed legacy v0.7.4/v0.7.5 installer marker re-recovery after `RollbackFailed` by persisting `IsLegacyMigrated` and deriving `TransactionId` from the original rollback folder suffix.
+- **[P2-08]** Made `BackedUpFileMetadata` (Size + SHA-256) mandatory for all `BackedUpRelativePaths` in SchemaVersion 2 non-legacy installer records and failed closed in `ExecuteVerifiedRollback` whenever missing.
+- **[P2-09]** Blocked unversioned legacy array journal auto-migration when `recovery_journal.gen` already exists, closing generation-rollback bypasses.
+- **[P2-10]** Added signature-verified recognition and safe cleanup (`IsVerifiedOrphanedTxTempFile`) for orphaned initial `._ftpdx_tx.json.<32hex>.tmp` files after mid-write crashes.
+- **[P2-11]** Added pre-uninstall incomplete transaction recovery in `UninstallCore` so residual installer transactions and rollback directories are cleanly resolved before removing binaries.
+- **[Tests]** Expanded `tests/FTPDX.Tests/SafetyAndRecoveryTests.cs` from 15 to 21 regression tests covering authentic v0.7.6/v0.7.7 hash migration, invalid numeric & string states, sidecar-blocked legacy array rollback, legacy installer `RollbackFailed` re-recovery, missing SHA-256 rejection, orphaned `.tmp` recovery, and uninstall recovery-journal protection.
+
 ## [v0.7.7] - 2026-12-07
 
 ### Security & Critical Fixes (All 5 P1 Findings)
