@@ -2605,7 +2605,7 @@ public class MainForm : Form
                 FormBorderStyle = FormBorderStyle.Sizable,
                 MaximizeBox = false,
                 MinimizeBox = false,
-                BackColor = _theme.BgForm,
+                BackColor = _theme.BgWindow,
                 ForeColor = _theme.TextPrimary,
                 Font = Font
             };
@@ -2639,7 +2639,7 @@ public class MainForm : Form
                 FlowDirection = FlowDirection.RightToLeft,
                 Height = 46,
                 Padding = new Padding(10, 8, 12, 8),
-                BackColor = _theme.BgForm
+                BackColor = _theme.BgWindow
             };
             var btnNo = CreateButton(T("common.cancel"), padH: 14);
             var btnYes = CreateButton(T("common.ok"), bold: true, padH: 14);

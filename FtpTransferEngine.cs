@@ -8638,7 +8638,8 @@ public class FtpTransferEngine : IAsyncDisposable
         CancellationToken ct)
     {
         if (!backupSummary.Enabled) return null;
-        var snap = (backupSummary.Snapshots != null && backupSummary.Snapshots.TryGetValue(remotePath, out var foundSnap))
+        var snapshots = backupSummary.Snapshots ?? new ConcurrentDictionary<string, BackupFileSnapshot>(StringComparer.Ordinal);
+        var snap = snapshots.TryGetValue(remotePath, out var foundSnap)
             ? foundSnap
             : new BackupFileSnapshot(remotePath, RemoteExisted: false, -1, DateTime.MinValue, "", "", "", false);
 
@@ -8745,7 +8746,7 @@ public class FtpTransferEngine : IAsyncDisposable
                 connInfo,
                 connInfo.Host,
                 remoteBaseDir,
-                backupSummary.Snapshots,
+                snapshots,
                 syncRoot,
                 pendingCommitEntry: candidateSnap);
             log($"[変更検知・再退避] 上書き直前にサーバー側変更を検知し再退避しました: {remotePath} -> {relPath}");
