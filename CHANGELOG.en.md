@@ -1,3 +1,20 @@
+## [v0.7.21] - 2026-12-07
+
+### Security & Critical Fixes (All 3 P1 Findings)
+- **[P1-01] Stopped stale-WAL cleanup from rolling back sidecar `LatestSeq` when current-generation WAL is required (`FtpTransferEngine.cs`)**:
+  - In `LoadBaseAndWalFullUnlocked`, when `sidecar.Exists && sidecar.Generation == baseGen && (sidecar.LatestSeq > baseSeq || sidecar.HasWal)`, previous-generation WALs are never treated as compacted cleanup artifacts and `.gen` is never overwritten, preserving failure detection across subsequent restarts.
+- **[P1-02] Prevented regular file uploads from staging or replacing existing remote directories (`FtpTransferEngine.cs`, `MainForm.cs`)**:
+  - Added `RemoteFileExistence.DirectoryConflict` and strict object-type classification across MLST (`GetObjectInfo`), `SIZE`, `DirectoryExists`, and `LIST` (`ClassifyFtpObjectTypeForFile`, `ClassifyRemoteListingEntriesForFile`).
+  - Enforced `DirectoryConflict` blocking across `ConfirmOverwriteIfExistsAsync` (even with `AlwaysOverwrite = true` and backup disabled), `BackupExistingRemoteFilesBeforeUploadAsync`, `VerifyOrRebackupBeforeOverwriteAsync`, and `ExecuteSafeUploadCoreAsync` (before both direct rename and staged-old fallback).
+- **[P1-03] Prevented ambiguous `SchemaVersion = 2` legacy migration states from dropping untracked-file protection (`FtpTransferEngine.cs`)**:
+  - Stopped marking `SchemaVersion = 2` maps with existing `.gen` sidecars as `initializationPending`; when recovering a `SchemaVersion = 2` base-only state with missing `.gen` and WAL, enforced `StrictUntrackedExistingProtection = true`.
+
+### Fixed & Improved (All 3 P2 Findings + GitHub Actions CI Fix + 112 xUnit Regression Tests)
+- **[P2-04 / GitHub Actions CI Fix]** Separated read-only verified cache lookups from mutation blocking when `_cachedStaleWalBlocksAppend == true` in `EnsureSyncedIndexUnlocked` so locked stale WALs never break warm-cache ownership reads while still blocking writes and disk generation advances (`FtpTransferEngine.cs`).
+- **[P2-05]** Changed pre-rename persisted state for `mainEx == RemoteFileExistence.NotFound` in `ResolveRecoveryRestoreCandidateCoreAsync` from `ManualRestoreStaging` to `ManualReviewRequired`, preventing auto-recovery from either deleting remaining candidates or erroneously restoring a historical `StagedCurrentMainRemotePath` (`FtpTransferEngine.cs`).
+- **[P2-06]** Added chained SHA-256 (`PrevH` / `H`) to `DownloadOwnershipWalRecord` plus O(1) `IncrementalHash` prefix verification during external WAL delta sync to detect any modification or substitution of previously read WAL records (`FtpTransferEngine.cs`).
+- **[Tests]** Expanded `tests/FTPDX.Tests/SafetyAndRecoveryTests.cs` from 106 to 112 tests covering all 6 findings.
+
 ## [v0.7.20] - 2026-12-07
 
 ### Security & Critical Fixes (All 2 P1 Findings)

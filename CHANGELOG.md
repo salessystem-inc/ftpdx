@@ -1,3 +1,20 @@
+## [v0.7.21] - 2026-12-07
+
+### Security & Critical Fixes (P1: 3件全件修正)
+- **【P1-01】旧 WAL 清掃処理が最新の世代サイドカー（`LatestSeq`）を巻き戻す不具合を修正 (`FtpTransferEngine.cs`)**:
+  - `LoadBaseAndWalFullUnlocked` で `sidecar.Exists && sidecar.Generation == baseGen && (sidecar.LatestSeq > baseSeq || sidecar.HasWal)`（現世代 WAL が必須の状態）の場合は、前世代 WAL をコンパクション済み清掃対象として扱わず、`.gen` の巻き戻しも WAL 削除も一切行わずフェイルクローズ停止するよう修正。異常検知後も管理情報が保持され、次回起動時も確実に欠落を検知。
+- **【P1-02】通常ファイルアップロード先に同名のリモートディレクトリが存在する場合の誤退避・置換を根絶 (`FtpTransferEngine.cs` / `MainForm.cs`)**:
+  - `RemoteFileExistence` に `DirectoryConflict` を追加し、`CheckRemoteFileExistsThreeStateAsync` で MLST（`GetObjectInfo`）・SIZE・`DirectoryExists`・LIST（`ClassifyFtpObjectTypeForFile` / `ClassifyRemoteListingEntriesForFile`）の全経路で通常ファイル・ディレクトリ・シンボリックリンクを厳格判別。
+  - `ConfirmOverwriteIfExistsAsync`（上書き常時許可・バックアップ無効時含む）、`BackupExistingRemoteFilesBeforeUploadAsync`、`VerifyOrRebackupBeforeOverwriteAsync`、`ExecuteSafeUploadCoreAsync`（直接リネーム前および旧ファイル退避方式切替前）の全経路で `DirectoryConflict` 検知時に即座に `NonRetryableTransferException` で安全停止し、ディレクトリのリネーム・置換を一切行わないよう徹底。
+- **【P1-03】`SchemaVersion = 2`（v0.7.18/v0.7.19）移行時に完了済み旧移行の欠落を未完了と誤認しないよう修正 (`FtpTransferEngine.cs`)**:
+  - `.gen` が存在する場合は `MigratedLegacy*Sha256` 残存だけで `initializationPending = true` にしないよう修正。`.gen` と WAL がともに欠落し「移行中断」と「完了後消失」を判別不能な `SchemaVersion = 2` ベースのみ状態では、条件付き復旧として `StrictUntrackedExistingProtection = true` を強制有効化して所有権不明の既存ファイルを保護。
+
+### Fixed & Improved (P2: 3件全件修正 ＋ GitHub Actions テスト失敗解消 ＋ xUnit 回帰テスト 112件へ拡充)
+- **【P2-04 / GitHub Actions CI 修正】旧 WAL の排他ロック中に確認済み所有権キャッシュを安全に読み取れるよう修正 (`FtpTransferEngine.cs`)**: `EnsureSyncedIndexUnlocked` で `_cachedStaleWalBlocksAppend == true` かつベース・サイドカー・旧 WAL いずれも無変更の場合、読取専用（`forMutation == false`）では確認済みの現世代キャッシュを利用（NAS 復帰時はディスク世代を変えずメモリ保護のみ）し、書込・世代変更（`forMutation == true`）のみ旧 WAL 削除完了まで禁止するよう分離。これにより GitHub Actions で失敗していた `DownloadOwnership_StaleWalLockedDuringNasReconnect_BlocksGenerationAdvanceAndResumesCleanlyAfterUnlock` を解消。
+- **【P2-05】本ファイル不存在時の手動復元中断で過去の退避候補（`.ftpdxcur`）が意図せず自動復元されないよう修正 (`FtpTransferEngine.cs`)**: `ResolveRecoveryRestoreCandidateCoreAsync` で `mainEx == RemoteFileExistence.NotFound` の場合、リネーム前に保存する状態を `ManualRestoreStaging` から `ManualReviewRequired` へ変更。他候補の自動削除防止を維持しつつ、過去の `StagedCurrentMainRemotePath` の誤自動復元を根絶。
+- **【P2-06】WAL 増分同期時に既読レコード部分の改ざん・バックアップ置換を検知 (`FtpTransferEngine.cs`)**: `DownloadOwnershipWalRecord` に連鎖 SHA-256（`PrevH` / `H`）を追加し、さらに `IncrementalHash`（`_cachedWalPrefixHasher`）で既読範囲 `[0 .. offset)` の SHA-256 を O(1) 維持。他プロセスによる増分同期時は既読プレフィックスの一致と連鎖ハッシュの双方を検証し、既存部分の改変・置換を確実にフェイルクローズ検知。
+- **【自動回帰テスト拡充】`tests/FTPDX.Tests/SafetyAndRecoveryTests.cs` を 106件 → 112件へ拡充**。
+
 ## [v0.7.20] - 2026-12-07
 
 ### Security & Critical Fixes (P1: 2件全件修正)

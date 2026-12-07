@@ -15,7 +15,7 @@ namespace FTPDX;
 
 public class MainForm : Form
 {
-    private const string AppVersion = "v0.7.20";
+    private const string AppVersion = "v0.7.21";
 
     private readonly FtpTransferEngine _engine = new();
     private CancellationTokenSource? _transferCts;
@@ -3698,7 +3698,7 @@ public class MainForm : Form
             var selCand = GetSelectedCandidate();
 
             bool anyExists = st != null && st.Candidates.Any(c => c.Existence == RemoteFileExistence.Exists);
-            bool anyUnknown = st != null && st.Candidates.Any(c => c.Existence == RemoteFileExistence.Unknown);
+            bool anyUnknown = st != null && st.Candidates.Any(c => c.Existence is RemoteFileExistence.Unknown or RemoteFileExistence.DirectoryConflict);
 
             bool canRestoreSelected = false;
             if (!dialogBusy && st != null && selCand != null &&
