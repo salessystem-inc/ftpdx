@@ -93,6 +93,7 @@ public sealed class SafetyAndRecoveryTests : IDisposable
         _tempRoot = Path.Combine(Path.GetTempPath(), $"ftpdx_test_{Guid.NewGuid():N}");
         Directory.CreateDirectory(_tempRoot);
         UploadRecoveryJournal.JournalDirectoryOverride = Path.Combine(_tempRoot, "journal");
+        DownloadPathOwnershipMap.MapDirectoryOverride = Path.Combine(_tempRoot, "dlmap");
         InstallerEngine.UserDataDirOverride = Path.Combine(_tempRoot, "userdata");
         _fakeWin = new FakeWindowsIntegrationService(_tempRoot);
         InstallerEngine.WindowsIntegrationOverride = _fakeWin;
@@ -102,6 +103,7 @@ public sealed class SafetyAndRecoveryTests : IDisposable
     public void Dispose()
     {
         UploadRecoveryJournal.JournalDirectoryOverride = null;
+        DownloadPathOwnershipMap.MapDirectoryOverride = null;
         InstallerEngine.UserDataDirOverride = null;
         InstallerEngine.WindowsIntegrationOverride = null;
         InstallerEngine.QuarantineRootOverride = null;
@@ -1023,15 +1025,15 @@ public sealed class SafetyAndRecoveryTests : IDisposable
         string p1Again = FtpTransferEngine.BuildSafeLocalPath(dlRoot, "/data:a.csv");
         string normal = FtpTransferEngine.BuildSafeLocalPath(dlRoot, "/sub/index.php");
 
-        Assert.False(string.Equals(p1, p2, StringComparison.OrdinalIgnoreCase));
+        Assert.NotEqual(p1, p2, StringComparer.OrdinalIgnoreCase);
         Assert.Equal(p1, p1Again);
-        Assert.True(p1.EndsWith(".csv", StringComparison.OrdinalIgnoreCase));
-        Assert.True(p2.EndsWith(".csv", StringComparison.OrdinalIgnoreCase));
+        Assert.EndsWith(".csv", p1, StringComparison.OrdinalIgnoreCase);
+        Assert.EndsWith(".csv", p2, StringComparison.OrdinalIgnoreCase);
         Assert.Equal(Path.Combine(dlRoot, "sub", "index.php"), normal);
 
         string existingLower = Path.Combine(dlRoot, "config.php");
         File.WriteAllText(existingLower, "lower", Encoding.UTF8);
-        string sameCase = FtpTransferEngine.ResolveDownloadLocalPathForDisk(existingLower, "/config.php");
+        string sameCase = FtpTransferEngine.ResolveDownloadLocalPathForDisk(dlRoot, existingLower, "/config.php", "example.com|21|u", wasTransformed: false);
         Assert.Equal(existingLower, sameCase);
     }
 
@@ -1118,17 +1120,21 @@ public sealed class SafetyAndRecoveryTests : IDisposable
         string uninst = Path.Combine(installDir, "FTPDX_Uninstaller.exe");
         File.WriteAllText(uninst, "OLD_UNINSTALLER");
 
-        string staged = InstallerEngine.StageUninstallerForDeferredDelete(uninst, installDir);
+        bool stagedOk = InstallerEngine.TryStageUninstallerForDeferredDelete(uninst, installDir, out string? staged);
+        Assert.True(stagedOk);
+        Assert.NotNull(staged);
         Assert.NotEqual(uninst, staged);
-        Assert.True(InstallerEngine.MatchesDeferredCleanupExeName(staged));
+        Assert.True(InstallerEngine.MatchesDeferredCleanupExeName(staged!));
+        Assert.True(InstallerEngine.IsVerifiedDeferredCleanupArtifact(installDir, staged!, isJapanese: false));
         Assert.False(File.Exists(uninst));
-        Assert.True(File.Exists(staged));
+        Assert.True(File.Exists(staged!));
 
         InstallerEngine.ValidateTargetDirectoryForInstall(installDir, isJapanese: false);
 
         string psScript = InstallerEngine.BuildDeferredCleanupPowerShellScript();
         Assert.Contains("System.Threading.Mutex", psScript);
         Assert.Contains("FTPDX_SETUP_MUTEX", psScript);
+        Assert.Contains("FTPDX_CLEANUP_META", psScript);
     }
 
     [Fact]
@@ -1161,6 +1167,160 @@ public sealed class SafetyAndRecoveryTests : IDisposable
         Assert.True(File.Exists(userNote));
         Assert.True(File.Exists(userBackup));
         Assert.True(File.Exists(outsideFile));
+    }
+
+    [Fact]
+    public void DownloadOwnership_SeparatesHashedSanitizedFileFromLiteralSameNameFile_AndParentDirCaseMismatch()
+    {
+        // P1-01: Batch 1 downloads /data:a.csv -> data_a_<hash>.csv; Batch 2 downloads literal /data_a_<hash>.csv -> MUST NOT overwrite!
+        string dlRoot = Path.Combine(_tempRoot, "dl_ownership_cross_batch");
+        Directory.CreateDirectory(dlRoot);
+        const string resKey = "ftp.example.com|21|alice";
+
+        string sanitizedPath = FtpTransferEngine.BuildSafeLocalPath(dlRoot, "/data:a.csv", out bool transformed1);
+        Assert.True(transformed1);
+        string resolved1 = DownloadPathOwnershipMap.ClaimOrResolveUniqueDestForCommit(dlRoot, sanitizedPath, "/data:a.csv", resKey, transformed1);
+        File.WriteAllText(resolved1, "FROM_COLON_FILE", Encoding.UTF8);
+
+        string literalRemoteName = "/" + Path.GetFileName(resolved1);
+        string literalCandidate = FtpTransferEngine.BuildSafeLocalPath(dlRoot, literalRemoteName, out bool transformed2);
+        Assert.False(transformed2);
+        Assert.Equal(resolved1, literalCandidate, StringComparer.OrdinalIgnoreCase);
+
+        // Ownership map detects conflict and steers literal file to a distinct non-overwriting path
+        string resolved2 = FtpTransferEngine.ResolveDownloadLocalPathForDisk(dlRoot, literalCandidate, literalRemoteName, resKey, transformed2);
+        Assert.NotEqual(resolved1, resolved2, StringComparer.OrdinalIgnoreCase);
+
+        // Same remote file (/data:a.csv) re-downloaded maps back to resolved1 cleanly
+        string resolved1Again = FtpTransferEngine.ResolveDownloadLocalPathForDisk(dlRoot, sanitizedPath, "/data:a.csv", resKey, transformed1);
+        Assert.Equal(resolved1, resolved1Again, StringComparer.OrdinalIgnoreCase);
+
+        // Parent directory case mismatch (/app/config.php vs /App/config.php on case-insensitive FS)
+        string lowerDir = Path.Combine(dlRoot, "app");
+        Directory.CreateDirectory(lowerDir);
+        string lowerFile = Path.Combine(lowerDir, "config.php");
+        File.WriteAllText(lowerFile, "LOWER_APP", Encoding.UTF8);
+        DownloadPathOwnershipMap.RecordOwner(lowerFile, DownloadPathOwnershipMap.BuildSourceKey(resKey, "/app/config.php"));
+
+        string upperCand = FtpTransferEngine.BuildSafeLocalPath(dlRoot, "/App/config.php", out bool tUpper);
+        string resolvedUpper = FtpTransferEngine.ResolveDownloadLocalPathForDisk(dlRoot, upperCand, "/App/config.php", resKey, tUpper);
+        if (OperatingSystem.IsWindows())
+        {
+            Assert.NotEqual(lowerFile, resolvedUpper, StringComparer.OrdinalIgnoreCase);
+        }
+    }
+
+    [Fact]
+    public void IsSameSizeLocalFile_DoesNotSkipWhenOwnedByDifferentRemoteFile()
+    {
+        // P1-01: skipSameSize must NOT skip when an existing same-size local file belongs to a different remote file
+        string dlRoot = Path.Combine(_tempRoot, "dl_skip_owner");
+        Directory.CreateDirectory(dlRoot);
+        const string resKey = "ftp.example.com|21|alice";
+
+        string localFile = Path.Combine(dlRoot, "report.csv");
+        File.WriteAllText(localFile, "1234567890", Encoding.UTF8);
+        DownloadPathOwnershipMap.RecordOwner(localFile, DownloadPathOwnershipMap.BuildSourceKey(resKey, "/old/report.csv"));
+
+        var sameRemoteJob = new TransferJob("/old/report.csv", localFile, 10, IsUpload: false);
+        var diffRemoteJob = new TransferJob("/new/report.csv", localFile, 10, IsUpload: false);
+
+        Assert.True(FtpTransferEngine.IsSameSizeLocalFile(sameRemoteJob, skipSameSize: true, resKey));
+        Assert.False(FtpTransferEngine.IsSameSizeLocalFile(diffRemoteJob, skipSameSize: true, resKey));
+    }
+
+    [Fact]
+    public void CandidateMetadataValidation_DetectsNotFoundToExistsTransition()
+    {
+        // P2-05: Main file that was NotFound during inspection appearing before restore MUST be rejected
+        var expNotFound = new FtpTransferEngine.ExpectedCandidateMetadata("/index.php", -1, DateTime.MinValue, RemoteFileExistence.NotFound);
+
+        Assert.Null(FtpTransferEngine.ValidateCandidateMetadataMatch(expNotFound, RemoteFileExistence.NotFound, -1, DateTime.MinValue));
+        Assert.NotNull(FtpTransferEngine.ValidateCandidateMetadataMatch(expNotFound, RemoteFileExistence.Exists, 128, DateTime.UtcNow));
+        Assert.NotNull(FtpTransferEngine.ValidateCandidateMetadataMatch(expNotFound, RemoteFileExistence.Unknown, -1, DateTime.MinValue));
+    }
+
+    [Fact]
+    public async Task BuildUploadPreviewAsync_RecordsScanErrorForMissingLocalFile()
+    {
+        // P2-06: Local file disappearing before scan must be recorded in ScanErrors instead of silently dropped
+        string existingFile = Path.Combine(_tempRoot, "present.txt");
+        string missingFile = Path.Combine(_tempRoot, "vanished_before_scan.txt");
+        File.WriteAllText(existingFile, "hello", Encoding.UTF8);
+
+        var preview = await FtpTransferEngine.BuildUploadPreviewAsync(
+            new[] { existingFile, missingFile },
+            "/public_html",
+            onScanProgress: null,
+            CancellationToken.None);
+
+        Assert.Equal(1, preview.TotalFiles);
+        Assert.Equal(1, preview.ScanErrorCount);
+        Assert.NotNull(preview.ScanErrors);
+        Assert.Single(preview.ScanErrors!);
+        Assert.Equal(missingFile, preview.ScanErrors![0].Job.LocalPath);
+    }
+
+    [Fact]
+    public async Task SafeMutation_CreateDirectoryRejectsFileConflict_AndDistinguishesDirectoryFromFile()
+    {
+        // P2-08: Network drop during CreateDirectory when a regular file exists at the same path -> FileConflict throws IOException!
+        await Assert.ThrowsAsync<IOException>(() =>
+            FtpSafeMutationExecutor.ExecuteCreateDirectoryWithVerificationAsync(
+                "/public_html/assets",
+                createOnceAsync: _ => throw new IOException("Connection dropped"),
+                reconnectForVerifyAsync: _ => Task.CompletedTask,
+                checkDirExistsStrictlyAsync: (_, _) => Task.FromResult(RemoteDirectoryExistence.FileConflict),
+                isProtocolRejection: _ => false,
+                CancellationToken.None));
+
+        // When post-drop verification confirms DirectoryExists -> succeeds
+        bool ok = await FtpSafeMutationExecutor.ExecuteCreateDirectoryWithVerificationAsync(
+            "/public_html/assets",
+            createOnceAsync: _ => throw new IOException("Connection dropped"),
+            reconnectForVerifyAsync: _ => Task.CompletedTask,
+            checkDirExistsStrictlyAsync: (_, _) => Task.FromResult(RemoteDirectoryExistence.DirectoryExists),
+            isProtocolRejection: _ => false,
+            CancellationToken.None);
+        Assert.True(ok);
+
+        // When CreateDirectory returns false due to FileConflict -> throws IOException
+        await Assert.ThrowsAsync<IOException>(() =>
+            FtpSafeMutationExecutor.ExecuteCreateDirectoryWithVerificationAsync(
+                "/public_html/assets",
+                createOnceAsync: _ => Task.FromResult(false),
+                reconnectForVerifyAsync: _ => Task.CompletedTask,
+                checkDirExistsStrictlyAsync: (_, _) => Task.FromResult(RemoteDirectoryExistence.FileConflict),
+                isProtocolRejection: _ => false,
+                CancellationToken.None));
+    }
+
+    [Fact]
+    public void Installer_DeferredUninstallerStaging_ReturnsFalseOnFailureAndNeverFallsBackToFixedExe()
+    {
+        // P2-04: When staging fails (e.g. missing file or locked), TryStage returns false and stagedExePath is null (NEVER fixed FTPDX_Uninstaller.exe)
+        string installDir = Path.Combine(_tempRoot, "ftpdx_stage_fail");
+        Directory.CreateDirectory(installDir);
+        string missingExe = Path.Combine(installDir, "FTPDX_Uninstaller.exe");
+
+        bool ok = InstallerEngine.TryStageUninstallerForDeferredDelete(missingExe, installDir, out string? staged);
+        Assert.False(ok);
+        Assert.Null(staged);
+        Assert.False(InstallerEngine.MatchesDeferredCleanupExeName(missingExe));
+    }
+
+    [Fact]
+    public void Installer_UnverifiedDeferredCleanupExeWithoutMetadata_IsRejected()
+    {
+        // P2-04: Stray ._ftpdx_del_<32hex>.exe without valid SHA-256 .json metadata MUST NOT be treated as verified FTPDX artifact
+        string installDir = Path.Combine(_tempRoot, "ftpdx_stray_del_exe");
+        Directory.CreateDirectory(installDir);
+        string strayExe = Path.Combine(installDir, $"._ftpdx_del_{Guid.NewGuid():N}.exe");
+        File.WriteAllText(strayExe, "UNRELATED_EXECUTABLE", Encoding.UTF8);
+
+        Assert.False(InstallerEngine.IsVerifiedDeferredCleanupArtifact(installDir, strayExe, isJapanese: false));
+        Assert.Throws<InvalidOperationException>(() =>
+            InstallerEngine.ValidateTargetDirectoryForInstall(installDir, isJapanese: false));
     }
 }
 

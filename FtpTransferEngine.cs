@@ -213,6 +213,146 @@ internal sealed class DisposableConnectionHolder<T> : IAsyncDisposable where T :
 /// P1-01 / P1-02: 変更系 FTP 操作（削除・改名・フォルダ作成）を無条件再実行せず、
 /// 通信異常時は再接続のうえ実状態を3状態検証して安全に成否／結果不明を判定する共通ヘルパー。
 /// </summary>
+public enum RemoteDirectoryExistence
+{
+    DirectoryExists,
+    FileConflict,
+    NotFound,
+    Unknown
+}
+
+/// <summary>
+/// P1-01: ダウンロード済みローカルパスと元のリモートパス（ResourceKey|RemotePath）の対応を
+/// プロセス間 Mutex 保護下で永続管理するマップ。
+/// ・変換後ハッシュ名と通常ファイル名の一致、親フォルダの大文字小文字違い、複数プロセス同時保存による
+///   別バッチ間の上書きおよび同一サイズ誤スキップを防止する。
+/// </summary>
+internal static class DownloadPathOwnershipMap
+{
+    private const string CrossProcessMutexName = @"Local\FTPDX.DownloadOwnership.Lock";
+    private const int MaxEntries = 20000;
+    private static readonly JsonSerializerOptions JsonOpts = new() { WriteIndented = false };
+
+    internal static string? MapDirectoryOverride { get; set; }
+
+    private static string MapFilePath => Path.Combine(
+        string.IsNullOrWhiteSpace(MapDirectoryOverride)
+            ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "FTPDX")
+            : MapDirectoryOverride!,
+        "download_path_map.json");
+
+    private static string NormalizeLocalKey(string localPath)
+        => Path.GetFullPath(localPath).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+
+    public static string BuildSourceKey(string resourceKey, string remoteFullPath)
+        => $"{resourceKey}|{remoteFullPath}";
+
+    private static T ExecuteWithLock<T>(Func<T> action)
+    {
+        string mutexName = string.IsNullOrWhiteSpace(MapDirectoryOverride)
+            ? CrossProcessMutexName
+            : $"Local\\FTPDX.DownloadOwnership.{Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(MapDirectoryOverride!))).ToLowerInvariant()[..12]}";
+
+        using var mutex = new Mutex(false, mutexName);
+        bool acquired = false;
+        try
+        {
+            try { acquired = mutex.WaitOne(TimeSpan.FromSeconds(5)); }
+            catch (AbandonedMutexException) { acquired = true; }
+            if (!acquired) return default!;
+            return action();
+        }
+        finally
+        {
+            if (acquired) { try { mutex.ReleaseMutex(); } catch { } }
+        }
+    }
+
+    private static Dictionary<string, string> LoadUnlocked()
+    {
+        try
+        {
+            string p = MapFilePath;
+            if (!File.Exists(p)) return new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            string json = File.ReadAllText(p, Encoding.UTF8);
+            var parsed = JsonSerializer.Deserialize<Dictionary<string, string>>(json);
+            return parsed != null
+                ? new Dictionary<string, string>(parsed, StringComparer.OrdinalIgnoreCase)
+                : new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        }
+        catch
+        {
+            return new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        }
+    }
+
+    private static void SaveUnlocked(Dictionary<string, string> map)
+    {
+        try
+        {
+            string p = MapFilePath;
+            string? dir = Path.GetDirectoryName(p);
+            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+            if (map.Count > MaxEntries)
+            {
+                // 古いエントリを単純間引きして肥大化を防止
+                int excess = map.Count - MaxEntries;
+                foreach (string k in map.Keys.Take(excess).ToList()) map.Remove(k);
+            }
+            string tmp = $"{p}.{Guid.NewGuid():N}.ftpdxtmp";
+            File.WriteAllText(tmp, JsonSerializer.Serialize(map, JsonOpts), new UTF8Encoding(false));
+            File.Move(tmp, p, overwrite: true);
+        }
+        catch { }
+    }
+
+    public static string? TryGetOwner(string localPath)
+    {
+        if (string.IsNullOrWhiteSpace(localPath)) return null;
+        return ExecuteWithLock(() =>
+        {
+            var map = LoadUnlocked();
+            string key = NormalizeLocalKey(localPath);
+            return map.TryGetValue(key, out string? owner) ? owner : null;
+        });
+    }
+
+    public static void RecordOwner(string localPath, string sourceKey)
+    {
+        if (string.IsNullOrWhiteSpace(localPath) || string.IsNullOrWhiteSpace(sourceKey)) return;
+        ExecuteWithLock(() =>
+        {
+            var map = LoadUnlocked();
+            map[NormalizeLocalKey(localPath)] = sourceKey;
+            SaveUnlocked(map);
+            return true;
+        });
+    }
+
+    /// <summary>
+    /// ダウンロード確定直前に、複数プロセス競合を含めた最終保存先パスを原子的に確保・記録する。
+    /// </summary>
+    public static string ClaimOrResolveUniqueDestForCommit(
+        string localBaseDir,
+        string candidateLocalPath,
+        string remoteFullPath,
+        string resourceKey,
+        bool wasTransformed)
+    {
+        string expectedSourceKey = BuildSourceKey(resourceKey, remoteFullPath);
+        string? claimed = ExecuteWithLock(() =>
+        {
+            var map = LoadUnlocked();
+            string resolved = FtpTransferEngine.ResolveDownloadLocalPathWithOwnershipMap(
+                localBaseDir, candidateLocalPath, remoteFullPath, expectedSourceKey, wasTransformed, map);
+            map[NormalizeLocalKey(resolved)] = expectedSourceKey;
+            SaveUnlocked(map);
+            return resolved;
+        });
+        return string.IsNullOrWhiteSpace(claimed) ? candidateLocalPath : claimed;
+    }
+}
+
 internal static class FtpSafeMutationExecutor
 {
     public static async Task ExecuteDeleteOnceWithVerificationAsync(
@@ -318,13 +458,27 @@ internal static class FtpSafeMutationExecutor
         string remotePath,
         Func<CancellationToken, Task<bool>> createOnceAsync,
         Func<CancellationToken, Task> reconnectForVerifyAsync,
-        Func<string, CancellationToken, Task<RemoteFileExistence>> checkDirExistsThreeStateAsync,
+        Func<string, CancellationToken, Task<RemoteDirectoryExistence>> checkDirExistsStrictlyAsync,
         Func<Exception, bool> isProtocolRejection,
         CancellationToken ct)
     {
         try
         {
-            return await createOnceAsync(ct);
+            bool created = await createOnceAsync(ct);
+            if (!created)
+            {
+                // false 返却時も本当に既存フォルダなのか、同名通常ファイル衝突なのかを確認する
+                var state = await checkDirExistsStrictlyAsync(remotePath, ct);
+                if (state == RemoteDirectoryExistence.FileConflict)
+                {
+                    throw new IOException($"同名の通常ファイルが既に存在するためフォルダを作成できません: {remotePath}");
+                }
+                if (state != RemoteDirectoryExistence.DirectoryExists)
+                {
+                    throw new IOException($"フォルダを作成できませんでした（確認結果: {state}）: {remotePath}");
+                }
+            }
+            return created;
         }
         catch (OperationCanceledException)
         {
@@ -336,17 +490,23 @@ internal static class FtpSafeMutationExecutor
         }
         catch (Exception netEx)
         {
-            RemoteFileExistence dirAfter = RemoteFileExistence.Unknown;
+            RemoteDirectoryExistence dirAfter = RemoteDirectoryExistence.Unknown;
             try
             {
                 await reconnectForVerifyAsync(ct);
-                dirAfter = await checkDirExistsThreeStateAsync(remotePath, ct);
+                dirAfter = await checkDirExistsStrictlyAsync(remotePath, ct);
             }
             catch { }
 
-            if (dirAfter == RemoteFileExistence.Exists)
+            if (dirAfter == RemoteDirectoryExistence.DirectoryExists)
             {
                 return true;
+            }
+            if (dirAfter == RemoteDirectoryExistence.FileConflict)
+            {
+                throw new IOException(
+                    $"同名の通常ファイルが存在するためフォルダを作成できませんでした: {remotePath} ({netEx.Message})",
+                    netEx);
             }
 
             throw new IOException(
@@ -1081,7 +1241,7 @@ public class FtpTransferEngine : IAsyncDisposable
                 exact,
                 token => _browseClient!.CreateDirectory(exact, token),
                 reconnect,
-                (p, token) => CheckRemoteItemExistsThreeStateAsync(_browseClient!, p, token),
+                (p, token) => CheckRemoteDirectoryExistsStrictlyAsync(_browseClient!, p, token),
                 IsFtpProtocolRejection,
                 ct),
             ct);
@@ -1199,7 +1359,8 @@ public class FtpTransferEngine : IAsyncDisposable
     public record ExpectedCandidateMetadata(
         string RemotePath,
         long Size,
-        DateTime ModifiedUtc);
+        DateTime ModifiedUtc,
+        RemoteFileExistence ExpectedExistence = RemoteFileExistence.Exists);
 
     public record RecoveryExportFileRecord(
         string Kind,
@@ -1223,6 +1384,15 @@ public class FtpTransferEngine : IAsyncDisposable
         if (liveExistence == RemoteFileExistence.Unknown)
         {
             return $"対象ファイル ({expected.RemotePath}) の最新状態を確認できないため中止しました。";
+        }
+        if (expected.ExpectedExistence == RemoteFileExistence.Unknown)
+        {
+            return $"対象ファイル ({expected.RemotePath}) の事前確認状態が未確定のため中止しました。再度「サーバー状態を確認」を実行してください。";
+        }
+        if (expected.ExpectedExistence == RemoteFileExistence.NotFound)
+        {
+            if (liveExistence == RemoteFileExistence.NotFound) return null;
+            return $"確認時には存在しなかったファイル ({expected.RemotePath}) がサーバー上に新規出現しました。再度「サーバー状態を確認」を実行してください。";
         }
         if (liveExistence == RemoteFileExistence.NotFound)
         {
@@ -2184,6 +2354,16 @@ public class FtpTransferEngine : IAsyncDisposable
                             DestPath: string.IsNullOrEmpty(remoteDirPrefix) ? "/" : remoteDirPrefix,
                             MatchedFilterFolders: new List<string>()));
                     }
+                    else
+                    {
+                        // P2-06: 探索開始前に移動・削除されたローカル対象を無報告で除外せず探索エラーとして記録
+                        string leafName = Path.GetFileName(path.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+                        string remPath = string.IsNullOrWhiteSpace(leafName) ? cleanRemoteBase : $"{cleanRemoteBase}/{leafName}";
+                        scanErrors.Add(new FailedTransferItem(
+                            new TransferJob(remPath, path, 0, true, TransferJobKind.FileTransfer, Path.GetDirectoryName(path) ?? ""),
+                            $"送信元のローカルファイルまたはフォルダが見つかりません（探索開始前に移動・削除された可能性があります）: {path}",
+                            DateTime.Now, siteKey, activeConn?.Host ?? "", activeConn?.Port ?? 0, activeConn?.User ?? "", activeSessionId));
+                    }
                 }
             }
             catch (OperationCanceledException)
@@ -2250,8 +2430,9 @@ public class FtpTransferEngine : IAsyncDisposable
             {
                 ct.ThrowIfCancellationRequested();
 
+                string resourceKey = BuildResourceKey(connSnapshot.Host, connSnapshot.Port, connSnapshot.User);
                 string targetNorm = ValidateExactRemotePath(target.FullName);
-                string targetLocalDest = BuildSafeLocalPath(localBaseDir, targetNorm);
+                string targetLocalDest = BuildSafeLocalPath(localBaseDir, targetNorm, out bool targetWasTransformed);
 
                 if (!target.IsDirectory)
                 {
@@ -2259,13 +2440,14 @@ public class FtpTransferEngine : IAsyncDisposable
                     {
                         if (globalSeenRemote.Add(targetNorm))
                         {
-                            string diskSafe = ResolveDownloadLocalPathForDisk(targetLocalDest, targetNorm);
+                            string diskSafe = ResolveDownloadLocalPathForDisk(localBaseDir, targetLocalDest, targetNorm, resourceKey, targetWasTransformed);
                             string uniqueLocal = EnsureUniqueLocalPath(diskSafe, usedLocalPaths, log, targetNorm);
                             var job = new TransferJob(targetNorm, uniqueLocal, target.Size, false, TransferJobKind.FileTransfer, localBaseDir, targetFolderNamesInput);
                             allJobs.Add(job);
-                            bool willSkip = IsSameSizeLocalFile(job, skipSameSize);
+                            bool willSkip = IsSameSizeLocalFile(job, skipSameSize, resourceKey);
                             if (willSkip) totalSkip++;
 
+                            // P2-07: プレビュー表示の保存先は衝突解決後の実保存先(uniqueLocal)と完全一致させる
                             topEntries.Add(new PreviewTopEntry(
                                 TopName: target.Name,
                                 IsDirectory: false,
@@ -2273,7 +2455,7 @@ public class FtpTransferEngine : IAsyncDisposable
                                 SkipCount: willSkip ? 1 : 0,
                                 TotalBytes: Math.Max(0, target.Size),
                                 SourcePath: targetNorm,
-                                DestPath: targetLocalDest,
+                                DestPath: uniqueLocal,
                                 MatchedFilterFolders: new List<string>()));
                             onScanProgress(allJobs.Count, targetNorm);
                         }
@@ -2335,7 +2517,7 @@ public class FtpTransferEngine : IAsyncDisposable
                     allJobs.Add(resolvedJob);
                     addedForTarget++;
                     bytesForTarget += Math.Max(0, resolvedJob.Size);
-                    if (IsSameSizeLocalFile(resolvedJob, skipSameSize))
+                    if (IsSameSizeLocalFile(resolvedJob, skipSameSize, resourceKey))
                     {
                         skippedForTarget++;
                         totalSkip++;
@@ -2374,12 +2556,28 @@ public class FtpTransferEngine : IAsyncDisposable
             ScanErrors: scanErrors);
     }
 
-    public static bool IsSameSizeLocalFile(TransferJob job, bool skipSameSize)
+    /// <summary>
+    /// P1-01: 同一サイズスキップは、既存ローカルファイルが別のリモートファイル由来でないことを確認できた場合のみ許可する。
+    /// </summary>
+    public static bool IsSameSizeLocalFile(TransferJob job, bool skipSameSize, string? resourceKey = null)
     {
         if (!skipSameSize || job.IsUpload || job.Size < 0) return false;
         try
         {
-            return File.Exists(job.LocalPath) && new FileInfo(job.LocalPath).Length == job.Size;
+            if (!File.Exists(job.LocalPath)) return false;
+            if (new FileInfo(job.LocalPath).Length != job.Size) return false;
+
+            string? recordedOwner = DownloadPathOwnershipMap.TryGetOwner(job.LocalPath);
+            if (!string.IsNullOrEmpty(recordedOwner))
+            {
+                if (string.IsNullOrWhiteSpace(resourceKey)) return false;
+                string expectedOwner = DownloadPathOwnershipMap.BuildSourceKey(resourceKey, job.RemotePath);
+                if (!string.Equals(recordedOwner, expectedOwner, StringComparison.Ordinal))
+                {
+                    return false;
+                }
+            }
+            return true;
         }
         catch
         {
@@ -2416,84 +2614,91 @@ public class FtpTransferEngine : IAsyncDisposable
             ? $"探索開始: 対象フォルダ名 [{string.Join(" / ", filterSet)}] 配下をスキャン中..."
             : "探索開始: 選択対象の全ファイルをスキャン中...");
 
-        await using var scanHolder = new DisposableConnectionHolder<AsyncFtpClient>();
-        try
+        string resourceKey = BuildResourceKey(connSnapshot.Host, connSnapshot.Port, connSnapshot.User);
+
+        // P2-03: 探索用 FTP 接続のライフタイムを探索ブロックだけに限定し、ダウンロード開始前に確実に解放する
+        await using (var scanHolder = new DisposableConnectionHolder<AsyncFtpClient>())
         {
-            var initialClient = CreateClient(connSnapshot);
-            scanHolder.Current = initialClient;
-            profileSnapshot = await ConnectClientAsync(initialClient, connSnapshot, profileSnapshot, ct, lockedEnc);
-
-            for (int ti = 0; ti < targetList.Count; ti++)
+            try
             {
-                processedTargetIdx = ti;
-                var target = targetList[ti];
-                ct.ThrowIfCancellationRequested();
+                var initialClient = CreateClient(connSnapshot);
+                scanHolder.Current = initialClient;
+                profileSnapshot = await ConnectClientAsync(initialClient, connSnapshot, profileSnapshot, ct, lockedEnc);
 
-                if (!target.IsDirectory)
+                for (int ti = 0; ti < targetList.Count; ti++)
                 {
-                    if (!filterEnabled)
+                    processedTargetIdx = ti;
+                    var target = targetList[ti];
+                    ct.ThrowIfCancellationRequested();
+
+                    if (!target.IsDirectory)
                     {
-                        string remoteExact = ValidateExactRemotePath(target.FullName);
-                        string localPath = ResolveDownloadLocalPathForDisk(BuildSafeLocalPath(localBaseDir, remoteExact), remoteExact);
-                        jobs.Add(new TransferJob(remoteExact, localPath, target.Size, false, TransferJobKind.FileTransfer, localBaseDir, targetFolderNamesCsv, InsideTargetFolder: true));
-                        onScanProgress(jobs.Count, remoteExact);
+                        if (!filterEnabled)
+                        {
+                            string remoteExact = ValidateExactRemotePath(target.FullName);
+                            string baseLocal = BuildSafeLocalPath(localBaseDir, remoteExact, out bool transformed);
+                            string localPath = ResolveDownloadLocalPathForDisk(localBaseDir, baseLocal, remoteExact, resourceKey, transformed);
+                            jobs.Add(new TransferJob(remoteExact, localPath, target.Size, false, TransferJobKind.FileTransfer, localBaseDir, targetFolderNamesCsv, InsideTargetFolder: true));
+                            onScanProgress(jobs.Count, remoteExact);
+                        }
+                        continue;
                     }
-                    continue;
-                }
 
-                bool startsInsideTarget = !filterEnabled || filterSet.Contains(target.Name);
-                await ScanRecursiveAsync(
-                    scanHolder,
-                    connSnapshot,
-                    profileSnapshot,
-                    lockedEnc,
-                    sessionId,
-                    ValidateExactRemotePath(target.FullName),
-                    filterEnabled,
-                    filterSet,
-                    targetFolderNamesCsv,
-                    startsInsideTarget,
-                    0,
-                    visitedDirs,
-                    localBaseDir,
-                    jobs,
-                    scanErrors,
-                    matchedFilterDirs: null,
-                    log,
-                    onScanProgress,
-                    ct);
+                    bool startsInsideTarget = !filterEnabled || filterSet.Contains(target.Name);
+                    await ScanRecursiveAsync(
+                        scanHolder,
+                        connSnapshot,
+                        profileSnapshot,
+                        lockedEnc,
+                        sessionId,
+                        ValidateExactRemotePath(target.FullName),
+                        filterEnabled,
+                        filterSet,
+                        targetFolderNamesCsv,
+                        startsInsideTarget,
+                        0,
+                        visitedDirs,
+                        localBaseDir,
+                        jobs,
+                        scanErrors,
+                        matchedFilterDirs: null,
+                        log,
+                        onScanProgress,
+                        ct);
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                var canceled = new List<FailedTransferItem>();
+                foreach (var j in DeduplicateAndResolveDownloadCollisions(jobs, null, resourceKey))
+                {
+                    canceled.Add(new FailedTransferItem(j, "探索キャンセルにより未実行", DateTime.Now, siteKey, connSnapshot.Host, connSnapshot.Port, connSnapshot.User, sessionId, IsCanceledIncomplete: true));
+                }
+                for (int ti = processedTargetIdx; ti < targetList.Count; ti++)
+                {
+                    var t = targetList[ti];
+                    string remExact = ValidateExactRemotePath(t.FullName);
+                    if (t.IsDirectory)
+                    {
+                        bool inside = !filterEnabled || filterSet.Contains(t.Name);
+                        canceled.Add(new FailedTransferItem(
+                            new TransferJob(remExact, localBaseDir, 0, false, TransferJobKind.DirectoryScan, localBaseDir, targetFolderNamesCsv, InsideTargetFolder: inside),
+                            "リモート探索キャンセルにより未完了", DateTime.Now, siteKey, connSnapshot.Host, connSnapshot.Port, connSnapshot.User, sessionId, IsCanceledIncomplete: true));
+                    }
+                    else if (!filterEnabled && !jobs.Any(x => string.Equals(x.RemotePath, remExact, StringComparison.Ordinal)))
+                    {
+                        string baseLocal = BuildSafeLocalPath(localBaseDir, remExact, out bool transformed);
+                        string resolvedLocal = ResolveDownloadLocalPathForDisk(localBaseDir, baseLocal, remExact, resourceKey, transformed);
+                        canceled.Add(new FailedTransferItem(
+                            new TransferJob(remExact, resolvedLocal, t.Size, false, TransferJobKind.FileTransfer, localBaseDir, targetFolderNamesCsv, InsideTargetFolder: true),
+                            "探索キャンセルにより未実行", DateTime.Now, siteKey, connSnapshot.Host, connSnapshot.Port, connSnapshot.User, sessionId, IsCanceledIncomplete: true));
+                    }
+                }
+                return new TransferResult(0, 0, scanErrors.Count, WasCanceled: true, AuthFailed: false, scanErrors, CanceledCount: canceled.Count, ScanErrorCount: scanErrors.Count, CanceledItems: canceled);
             }
         }
-        catch (OperationCanceledException)
-        {
-            // P2-11: リモート探索中のキャンセルでも未探索ターゲット＋発見済みジョブを再開用として保持
-            var canceled = new List<FailedTransferItem>();
-            foreach (var j in DeduplicateAndResolveDownloadCollisions(jobs, null))
-            {
-                canceled.Add(new FailedTransferItem(j, "探索キャンセルにより未実行", DateTime.Now, siteKey, connSnapshot.Host, connSnapshot.Port, connSnapshot.User, sessionId, IsCanceledIncomplete: true));
-            }
-            for (int ti = processedTargetIdx; ti < targetList.Count; ti++)
-            {
-                var t = targetList[ti];
-                string remExact = ValidateExactRemotePath(t.FullName);
-                if (t.IsDirectory)
-                {
-                    bool inside = !filterEnabled || filterSet.Contains(t.Name);
-                    canceled.Add(new FailedTransferItem(
-                        new TransferJob(remExact, localBaseDir, 0, false, TransferJobKind.DirectoryScan, localBaseDir, targetFolderNamesCsv, InsideTargetFolder: inside),
-                        "リモート探索キャンセルにより未完了", DateTime.Now, siteKey, connSnapshot.Host, connSnapshot.Port, connSnapshot.User, sessionId, IsCanceledIncomplete: true));
-                }
-                else if (!filterEnabled && !jobs.Any(x => string.Equals(x.RemotePath, remExact, StringComparison.Ordinal)))
-                {
-                    canceled.Add(new FailedTransferItem(
-                        new TransferJob(remExact, BuildSafeLocalPath(localBaseDir, remExact), t.Size, false, TransferJobKind.FileTransfer, localBaseDir, targetFolderNamesCsv, InsideTargetFolder: true),
-                        "探索キャンセルにより未実行", DateTime.Now, siteKey, connSnapshot.Host, connSnapshot.Port, connSnapshot.User, sessionId, IsCanceledIncomplete: true));
-                }
-            }
-            return new TransferResult(0, 0, scanErrors.Count, WasCanceled: true, AuthFailed: false, scanErrors, CanceledCount: canceled.Count, ScanErrorCount: scanErrors.Count, CanceledItems: canceled);
-        }
 
-        var uniqueJobs = DeduplicateAndResolveDownloadCollisions(jobs, log);
+        var uniqueJobs = DeduplicateAndResolveDownloadCollisions(jobs, log, resourceKey);
 
         log($"探索完了: ダウンロード対象 {uniqueJobs.Count:N0} ファイル (探索エラー: {scanErrors.Count:N0} 件)");
         var dlRes = await ExecuteJobsAsync(uniqueJobs, maxConcurrency, skipSameSize, overwritePolicy: null, log, onProgress, ct, localBaseRootDir: localBaseDir);
@@ -2645,7 +2850,9 @@ public class FtpTransferEngine : IAsyncDisposable
                 if (!filterEnabled || insideTargetFolder)
                 {
                     string remoteExact = ValidateExactRemotePath(item.FullName);
-                    string localPath = ResolveDownloadLocalPathForDisk(BuildSafeLocalPath(localBaseDir, remoteExact), remoteExact);
+                    string resKey = BuildResourceKey(connInfo.Host, connInfo.Port, connInfo.User);
+                    string baseLocal = BuildSafeLocalPath(localBaseDir, remoteExact, out bool transformed);
+                    string localPath = ResolveDownloadLocalPathForDisk(localBaseDir, baseLocal, remoteExact, resKey, transformed);
                     jobs.Add(new TransferJob(remoteExact, localPath, item.Size, false, TransferJobKind.FileTransfer, localBaseDir, filterFoldersCsv));
                     if (jobs.Count % 50 == 0) onScanProgress(jobs.Count, currentPath);
                 }
@@ -2737,6 +2944,17 @@ public class FtpTransferEngine : IAsyncDisposable
                             path, remoteDirPrefix, siteKey, connInfoSnapshot, sessionId,
                             seenRemote, jobs, errors, log, onScanProgress, ct,
                             ref dirFileCount, ref dirBytes);
+                    }
+                    else
+                    {
+                        // P2-06: 探索開始前に消失したローカルファイルを無報告で無視せず探索エラーへ記録
+                        string leafName = Path.GetFileName(path.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+                        string remPath = string.IsNullOrWhiteSpace(leafName) ? cleanRemoteBase : $"{cleanRemoteBase}/{leafName}";
+                        string msg = $"送信元のローカルファイルまたはフォルダが見つかりません（探索開始前に移動・削除された可能性があります）: {path}";
+                        log($"[探索エラー] {msg}");
+                        errors.Add(new FailedTransferItem(
+                            new TransferJob(remPath, path, 0, true, TransferJobKind.FileTransfer, Path.GetDirectoryName(path) ?? ""),
+                            msg, DateTime.Now, siteKey, connInfoSnapshot.Host, connInfoSnapshot.Port, connInfoSnapshot.User, sessionId));
                     }
                 }
             }
@@ -3016,7 +3234,7 @@ public class FtpTransferEngine : IAsyncDisposable
         }
 
         // ダウンロードジョブの衝突解決（アップロードジョブはそのまま保持）
-        var dlJobs = DeduplicateAndResolveDownloadCollisions(expandedJobs.Where(j => !j.IsUpload).ToList(), log);
+        var dlJobs = DeduplicateAndResolveDownloadCollisions(expandedJobs.Where(j => !j.IsUpload).ToList(), log, BuildResourceKey(connInfoSnapshot.Host, connInfoSnapshot.Port, connInfoSnapshot.User));
         var upJobs = expandedJobs.Where(j => j.IsUpload).ToList();
         var finalJobs = new List<TransferJob>(upJobs.Count + dlJobs.Count);
         finalJobs.AddRange(upJobs);
@@ -3108,6 +3326,64 @@ public class FtpTransferEngine : IAsyncDisposable
         }
 
         return await CheckRemoteFileExistsThreeStateAsync(client, remotePath, ct, isManagedInternalTempFile);
+    }
+
+    /// <summary>
+    /// P2-08: フォルダ作成結果確認専用の厳密存在確認。
+    /// 通常ファイルが存在する場合は FileConflict を返し、フォルダ作成成功と誤認しない。
+    /// </summary>
+    private static async Task<RemoteDirectoryExistence> CheckRemoteDirectoryExistsStrictlyAsync(
+        AsyncFtpClient client,
+        string remotePath,
+        CancellationToken ct)
+    {
+        try
+        {
+            if (await client.DirectoryExists(remotePath, ct))
+            {
+                return RemoteDirectoryExistence.DirectoryExists;
+            }
+        }
+        catch (OperationCanceledException) { throw; }
+        catch { return RemoteDirectoryExistence.Unknown; }
+
+        try
+        {
+            if (await client.FileExists(remotePath, ct))
+            {
+                return RemoteDirectoryExistence.FileConflict;
+            }
+        }
+        catch (OperationCanceledException) { throw; }
+        catch { return RemoteDirectoryExistence.Unknown; }
+
+        int lastSlash = remotePath.LastIndexOf('/');
+        string parentDir = lastSlash > 0 ? remotePath[..lastSlash] : "/";
+        string childName = lastSlash >= 0 ? remotePath[(lastSlash + 1)..] : remotePath;
+        if (string.IsNullOrEmpty(childName)) return RemoteDirectoryExistence.DirectoryExists;
+
+        try
+        {
+            var listing = await client.GetListing(parentDir, FtpListOption.Auto | FtpListOption.AllFiles, ct);
+            var realEntries = listing.Where(x => x.Name is not ("." or "..")).ToArray();
+            var exact = realEntries.FirstOrDefault(x => string.Equals(x.Name, childName, StringComparison.Ordinal));
+            if (exact != null)
+            {
+                return exact.Type == FtpObjectType.Directory
+                    ? RemoteDirectoryExistence.DirectoryExists
+                    : RemoteDirectoryExistence.FileConflict;
+            }
+            if (realEntries.Any(x => string.Equals(x.Name, childName, StringComparison.OrdinalIgnoreCase)))
+            {
+                return RemoteDirectoryExistence.Unknown;
+            }
+            return RemoteDirectoryExistence.NotFound;
+        }
+        catch (OperationCanceledException) { throw; }
+        catch
+        {
+            return RemoteDirectoryExistence.Unknown;
+        }
     }
 
     private static async Task<RemoteFileExistence> CheckRemoteFileExistsThreeStateAsync(
@@ -4867,7 +5143,8 @@ public class FtpTransferEngine : IAsyncDisposable
                                         ValidateNoReparsePointInPathHierarchy(rootToCheck, parentDir);
                                     }
 
-                                    if (skipSameSize && job.Size >= 0 && File.Exists(job.LocalPath) && new FileInfo(job.LocalPath).Length == job.Size)
+                                    string dlResourceKey = BuildResourceKey(connInfoSnapshot.Host, connInfoSnapshot.Port, connInfoSnapshot.User);
+                                    if (IsSameSizeLocalFile(job, skipSameSize, dlResourceKey))
                                     {
                                         wasSkipped = true;
                                         return;
@@ -4895,9 +5172,19 @@ public class FtpTransferEngine : IAsyncDisposable
                                             throw new IOException($"ダウンロード結果が異常です ({status})");
                                         }
 
-                                        ValidateNoReparsePointInPathHierarchy(rootToCheck, job.LocalPath);
-                                        File.Move(tmpPath, job.LocalPath, overwrite: true);
-                                        try { actualBytes = new FileInfo(job.LocalPath).Length; } catch { }
+                                        // P1-01: 複数プロセス同時保存・別バッチ衝突を防ぐため、確定直前に所有権マップで最終保存先を検証・登録する
+                                        _ = BuildSafeLocalPath(rootToCheck, job.RemotePath, out bool wasTransformed);
+                                        string finalLocalPath = DownloadPathOwnershipMap.ClaimOrResolveUniqueDestForCommit(
+                                            rootToCheck, job.LocalPath, job.RemotePath, dlResourceKey, wasTransformed);
+                                        string? finalParent = Path.GetDirectoryName(finalLocalPath);
+                                        if (!string.IsNullOrEmpty(finalParent))
+                                        {
+                                            Directory.CreateDirectory(finalParent);
+                                            ValidateNoReparsePointInPathHierarchy(rootToCheck, finalParent);
+                                        }
+                                        ValidateNoReparsePointInPathHierarchy(rootToCheck, finalLocalPath);
+                                        File.Move(tmpPath, finalLocalPath, overwrite: true);
+                                        try { actualBytes = new FileInfo(finalLocalPath).Length; } catch { }
                                     }
                                     catch
                                     {
@@ -5312,40 +5599,162 @@ public class FtpTransferEngine : IAsyncDisposable
         return Convert.ToHexString(hash).ToLowerInvariant()[..8];
     }
 
-    internal static string ResolveDownloadLocalPathForDisk(string candidateLocalPath, string remoteFullPath)
+    /// <summary>
+    /// P1-01: 親ディレクトリの大文字・小文字違い（/App/config.php vs /app/config.php）、
+    /// ファイル名の大文字・小文字違い、および所有権マップ上の別リモートファイル衝突
+    /// （例: data:a.csv -> data_a_1b1330a5.csv と通常ファイル data_a_1b1330a5.csv の衝突）をすべて検出し、
+    /// 衝突しない決定論的な保存先パスへ安全に分離する。
+    /// </summary>
+    internal static string ResolveDownloadLocalPathWithOwnershipMap(
+        string localBaseDir,
+        string candidateLocalPath,
+        string remoteFullPath,
+        string expectedSourceKey,
+        bool wasTransformed,
+        IReadOnlyDictionary<string, string>? ownershipMap)
     {
         try
         {
-            if (string.IsNullOrWhiteSpace(candidateLocalPath) || !File.Exists(candidateLocalPath))
+            if (string.IsNullOrWhiteSpace(candidateLocalPath)) return candidateLocalPath;
+
+            string fullBase = Path.GetFullPath(localBaseDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            string fullCand = Path.GetFullPath(candidateLocalPath);
+            string relPath = Path.GetRelativePath(fullBase, fullCand);
+            if (string.IsNullOrEmpty(relPath) || relPath == "." || relPath.StartsWith(".."))
             {
-                return candidateLocalPath;
+                return fullCand;
             }
 
-            string? dir = Path.GetDirectoryName(candidateLocalPath);
-            string expectedFileName = Path.GetFileName(candidateLocalPath);
-            if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir))
+            string[] segs = relPath.Split(new[] { Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar }, StringSplitOptions.RemoveEmptyEntries);
+            if (segs.Length == 0) return fullCand;
+
+            // 1. 親ディレクトリ階層の大文字・小文字衝突を検査（/App vs /app 等）
+            string currentDir = fullBase;
+            string remoteDirPrefix = "";
+            for (int i = 0; i < segs.Length - 1; i++)
             {
-                return candidateLocalPath;
+                string expectedDirName = segs[i];
+                remoteDirPrefix += "/" + expectedDirName;
+                string nextDir = Path.Combine(currentDir, expectedDirName);
+
+                if (Directory.Exists(currentDir) && Directory.Exists(nextDir))
+                {
+                    string? actualDirOnDisk = Directory.EnumerateDirectories(currentDir, expectedDirName)
+                        .Select(Path.GetFileName)
+                        .FirstOrDefault(n => string.Equals(n, expectedDirName, StringComparison.OrdinalIgnoreCase));
+
+                    if (!string.IsNullOrEmpty(actualDirOnDisk) &&
+                        !string.Equals(actualDirOnDisk, expectedDirName, StringComparison.Ordinal))
+                    {
+                        string dirHash = ComputeShortDeterministicHash(remoteDirPrefix);
+                        nextDir = Path.Combine(currentDir, $"{expectedDirName}_{dirHash}");
+                    }
+                }
+                currentDir = nextDir;
             }
 
-            string? actualOnDisk = Directory.EnumerateFiles(dir, expectedFileName)
-                .Select(Path.GetFileName)
-                .FirstOrDefault(n => string.Equals(n, expectedFileName, StringComparison.OrdinalIgnoreCase));
+            string expectedFileName = segs[^1];
+            string resolvedCandidate = Path.Combine(currentDir, expectedFileName);
 
-            if (!string.IsNullOrEmpty(actualOnDisk) &&
-                !string.Equals(actualOnDisk, expectedFileName, StringComparison.Ordinal))
+            bool HasConflictAt(string pathToTest, bool isTransformedCandidate)
             {
-                string stem = Path.GetFileNameWithoutExtension(expectedFileName);
-                string ext = Path.GetExtension(expectedFileName);
-                string hash = ComputeShortDeterministicHash(remoteFullPath);
-                return Path.Combine(dir, $"{stem}_{hash}{ext}");
+                string normKey = Path.GetFullPath(pathToTest).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                if (ownershipMap != null && ownershipMap.TryGetValue(normKey, out string? recordedOwner))
+                {
+                    if (string.Equals(recordedOwner, expectedSourceKey, StringComparison.Ordinal))
+                    {
+                        return false; // 完全に同じリモートファイル自身の保存先 -> 再ダウンロード上書き許可
+                    }
+                    return true; // 別のリモートファイルが所有している -> 衝突!
+                }
+
+                if (!File.Exists(pathToTest)) return false;
+
+                // 所有権未登録だがディスク上に実ファイルが存在する場合:
+                // (a) 変換・ハッシュ付与された代替名なら無関係な既存ファイルへの上書きを禁止
+                if (isTransformedCandidate) return true;
+
+                // (b) 大文字・小文字のみ異なる別ファイルなら衝突
+                string? pDir = Path.GetDirectoryName(pathToTest);
+                string fName = Path.GetFileName(pathToTest);
+                if (!string.IsNullOrEmpty(pDir) && Directory.Exists(pDir))
+                {
+                    string? actualOnDisk = Directory.EnumerateFiles(pDir, fName)
+                        .Select(Path.GetFileName)
+                        .FirstOrDefault(n => string.Equals(n, fName, StringComparison.OrdinalIgnoreCase));
+                    if (!string.IsNullOrEmpty(actualOnDisk) &&
+                        !string.Equals(actualOnDisk, fName, StringComparison.Ordinal))
+                    {
+                        return true;
+                    }
+                }
+
+                return false;
+            }
+
+            if (!HasConflictAt(resolvedCandidate, wasTransformed))
+            {
+                return resolvedCandidate;
+            }
+
+            // 衝突を検知した場合: 決定論的ハッシュ＋必要に応じて連番を付与し、所有権一致または未使用の安全なパスを探索
+            string stem = Path.GetFileNameWithoutExtension(expectedFileName);
+            string ext = Path.GetExtension(expectedFileName);
+            string pathHash = ComputeShortDeterministicHash(expectedSourceKey);
+
+            string firstAlt = Path.Combine(currentDir, $"{stem}_{pathHash}{ext}");
+            if (!HasConflictAt(firstAlt, isTransformedCandidate: true))
+            {
+                return firstAlt;
+            }
+
+            for (int n = 2; n < 10000; n++)
+            {
+                string nextAlt = Path.Combine(currentDir, $"{stem}_{pathHash}_{n}{ext}");
+                if (!HasConflictAt(nextAlt, isTransformedCandidate: true))
+                {
+                    return nextAlt;
+                }
             }
         }
         catch { }
         return candidateLocalPath;
     }
 
-    private static List<TransferJob> DeduplicateAndResolveDownloadCollisions(List<TransferJob> jobs, Action<string>? log)
+    internal static string ResolveDownloadLocalPathForDisk(
+        string localBaseDir,
+        string candidateLocalPath,
+        string remoteFullPath,
+        string resourceKey = "",
+        bool wasTransformed = false)
+    {
+        string expectedSourceKey = DownloadPathOwnershipMap.BuildSourceKey(resourceKey, remoteFullPath);
+        string? existingOwner = DownloadPathOwnershipMap.TryGetOwner(candidateLocalPath);
+        Dictionary<string, string>? singleMap = null;
+        if (!string.IsNullOrEmpty(existingOwner))
+        {
+            string normKey = Path.GetFullPath(candidateLocalPath).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            singleMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { [normKey] = existingOwner };
+        }
+        string firstPass = ResolveDownloadLocalPathWithOwnershipMap(
+            localBaseDir, candidateLocalPath, remoteFullPath, expectedSourceKey, wasTransformed, singleMap);
+
+        // 代替パスへ切り替わった場合は、その代替パス自体の所有権も再確認する
+        if (!string.Equals(firstPass, candidateLocalPath, StringComparison.OrdinalIgnoreCase))
+        {
+            string? altOwner = DownloadPathOwnershipMap.TryGetOwner(firstPass);
+            if (!string.IsNullOrEmpty(altOwner) && !string.Equals(altOwner, expectedSourceKey, StringComparison.Ordinal))
+            {
+                singleMap ??= new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                singleMap[Path.GetFullPath(firstPass).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)] = altOwner;
+                return ResolveDownloadLocalPathWithOwnershipMap(
+                    localBaseDir, candidateLocalPath, remoteFullPath, expectedSourceKey, wasTransformed, singleMap);
+            }
+        }
+        return firstPass;
+    }
+
+    private static List<TransferJob> DeduplicateAndResolveDownloadCollisions(List<TransferJob> jobs, Action<string>? log, string resourceKey = "")
     {
         var seenRemote = new HashSet<string>(StringComparer.Ordinal);
         var usedLocal = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -5354,7 +5763,11 @@ public class FtpTransferEngine : IAsyncDisposable
         foreach (var j in jobs)
         {
             if (!seenRemote.Add(j.RemotePath)) continue;
-            string diskSafe = ResolveDownloadLocalPathForDisk(j.LocalPath, j.RemotePath);
+            string baseDir = !string.IsNullOrWhiteSpace(j.LocalBaseDir)
+                ? j.LocalBaseDir
+                : (Path.GetDirectoryName(j.LocalPath) ?? "");
+            _ = BuildSafeLocalPath(baseDir, j.RemotePath, out bool wasTransformed);
+            string diskSafe = ResolveDownloadLocalPathForDisk(baseDir, j.LocalPath, j.RemotePath, resourceKey, wasTransformed);
             string safeLocal = EnsureUniqueLocalPath(diskSafe, usedLocal, log, j.RemotePath);
             resolved.Add(safeLocal == j.LocalPath ? j : j with { LocalPath = safeLocal });
         }
@@ -5398,7 +5811,11 @@ public class FtpTransferEngine : IAsyncDisposable
     }
 
     internal static string BuildSafeLocalPath(string localBaseDir, string remoteFullPath)
+        => BuildSafeLocalPath(localBaseDir, remoteFullPath, out _);
+
+    internal static string BuildSafeLocalPath(string localBaseDir, string remoteFullPath, out bool wasTransformed)
     {
+        wasTransformed = false;
         string fullBase = Path.GetFullPath(localBaseDir);
         string baseWithSep = fullBase.EndsWith(Path.DirectorySeparatorChar)
             ? fullBase
@@ -5419,6 +5836,10 @@ public class FtpTransferEngine : IAsyncDisposable
             string rawSeg = rawSegments[i];
             bool isFileSegment = i == rawSegments.Length - 1;
             string safeSeg = SanitizeWindowsSegmentWithHash(rawSeg, invalidChars, isFileSegment);
+            if (!string.Equals(safeSeg, rawSeg, StringComparison.Ordinal))
+            {
+                wasTransformed = true;
+            }
             if (safeSeg.Length > 0) safeSegments.Add(safeSeg);
         }
 

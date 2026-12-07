@@ -6,6 +6,27 @@
 
 **FTPDX** のバージョン別変更履歴です。
 
+## [v0.7.12] - 2026-12-07
+
+### Build Fix (GitHub Actions CI)
+- **【CI ビルド修正】`installer/InstallerEngine.cs` の `error CS0103`（`RunKeyPath` / `UninstallKeyPath` 未定義）を修正**: `RealWindowsIntegrationService` 内へ定数定義を復元し、`InstallerEngine` 側の不要な重複定数を削除。
+- **【CI 警告修正】`tests/FTPDX.Tests/SafetyAndRecoveryTests.cs` の `warning xUnit2009` を解消**（`Assert.EndsWith` へ修正）。
+
+### Security & Critical Fixes (P1: 1件修正)
+- **【P1-01】別バッチ間のハッシュ付きファイル名衝突・親フォルダ大小文字衝突・同一サイズ誤スキップを根絶 (`FtpTransferEngine.cs`)**:
+  - プロセス間 Mutex 保護付きの所有権マップ `DownloadPathOwnershipMap`（`%AppData%\FTPDX\download_path_map.json`）を導入し、ダウンロード済みローカルパスと元の `ResourceKey|RemotePath` の対応を永続管理。
+  - `ResolveDownloadLocalPathWithOwnershipMap` で親ディレクトリ階層の大小文字衝突（`/App/config.php` vs `/app/config.php`）および変換後ハッシュ名と通常ファイル名の一致（`data:a.csv` → `data_a_<hash>.csv` vs 実際の `data_a_<hash>.csv`）を検出し、衝突しない保存先へ自動分離。ダウンロード確定直前にも原子的に所有権を確保し、`IsSameSizeLocalFile` でも別リモートファイル由来の誤スキップを防止。
+
+### Fixed & Improved (P2: 7件全件修正 + xUnit 回帰テスト 43件へ拡充)
+- **【P2-02】ドラッグ＆ドロップおよび全転送入口でリモート表示有効性（`IsRemoteViewBoundToActiveSession`）とセッション一致を厳格検証 (`MainForm.cs` / `LocalizationManager.cs` / `lang/*.json`)**: `LoadRemoteDirectoryAsync` 開始時点で `_remoteListValid` を即時無効化し、D&D・`ExecuteUploadAsync`・`StartDownloadAsync` すべてで未取得／不一致セッションからの転送を遮断。
+- **【P2-03】探索専用 FTP 接続のライフタイムを探索フェーズのみに限定 (`FtpTransferEngine.cs`)**: `DownloadFilteredAsync` の `await using (var scanHolder = ...)` を探索ブロックへ限定し、ダウンロード開始前に接続を確実に解放。
+- **【P2-04】アンインストーラー退避失敗時に固定パスへフォールバックしない設計＆署名メタデータ検証を導入 (`installer/InstallerEngine.cs` / `installer/SetupForm.cs`)**: `TryStageUninstallerForDeferredDelete` は改名失敗時に `false` を返して遅延削除を行わず警告案内し、成功時は SHA-256 署名付き `.json` メタデータを併用して所有物と確認できた `._ftpdx_del_<32桁Hex>.exe` のみ操作許可。
+- **【P2-05】復旧画面で不存在（`NotFound`）だった本ファイルの確認後新規出現を検知 (`FtpTransferEngine.cs` / `MainForm.cs`)**: `ExpectedCandidateMetadata` へ `ExpectedExistence` を追加し、`NotFound -> Exists` の状態変化を操作前に確実に遮断。
+- **【P2-06】探索開始前に移動・削除されたローカルファイルを無報告で除外しないよう修正 (`FtpTransferEngine.cs`)**: `UploadPathsAsync` と `BuildUploadPreviewAsync` 双方の `else` 分岐で `FailedTransferItem` として探索エラーを記録。
+- **【P2-07】ダウンロードプレビューの表示保存先（`DestPath`）を衝突解決後の実保存先（`uniqueLocal`）と一致 (`FtpTransferEngine.cs`)**。
+- **【P2-08】フォルダ作成の結果確認で通常ファイルをフォルダと誤認しない厳密判定（`RemoteDirectoryExistence` / `CheckRemoteDirectoryExistsStrictlyAsync`）を導入 (`FtpTransferEngine.cs` / `MainForm.cs`)**: 通常ファイル衝突を `FileConflict` としてエラー報告し、UI でも `CreateDirectoryAsync` の戻り値を確認してログ出力。
+- **【自動回帰テスト拡充】`tests/FTPDX.Tests/SafetyAndRecoveryTests.cs` を 36件 → 43件へ拡充**。
+
 ## [v0.7.11] - 2026-12-07
 
 ### Build Fix (GitHub Actions CI)

@@ -388,6 +388,7 @@ public static class LocalizationManager
         ["recovery.confirm_keep_all_unlock"] = "サーバー上のすべての既存ファイル（本ファイル・退避ファイル・過去履歴・一時ファイル）を一切削除せずそのまま保持して、({0}) の保護ロックのみ解除しますか？",
         ["recovery.busy_close_blocked"] = "復旧処理を実行中です。安全のため完了するまで画面を閉じられません。",
         ["msg.session_changed_abort"] = "接続先またはセッションが変更されたため、誤操作防止のため処理を中止しました。",
+        ["msg.remote_dir_unavailable"] = "現在のリモートフォルダ一覧が未取得または無効なため転送を実行できません。再読み込み後に再試行してください。",
         ["action.backup_check"] = "アップロード前バックアップ",
         ["action.backup_ph"] = "バックアップ保存先フォルダを指定...",
         ["action.backup_browse"] = "参照...",
@@ -746,6 +747,7 @@ public static class LocalizationManager
         ["recovery.confirm_keep_all_unlock"] = "Unlock ({0}) WITHOUT deleting any file on the server (keeps main, staged originals, history, and temp files intact)?",
         ["recovery.busy_close_blocked"] = "A recovery operation is currently running. Please wait until it completes before closing.",
         ["msg.session_changed_abort"] = "Connection or session changed; operation aborted for safety.",
+        ["msg.remote_dir_unavailable"] = "Remote directory listing is unavailable or invalid. Please reload the remote directory before transferring.",
         ["action.backup_check"] = "Pre-Upload Backup",
         ["action.backup_ph"] = "Select local backup root folder...",
         ["action.backup_browse"] = "Browse...",
@@ -1039,7 +1041,7 @@ public static class LocalizationManager
             Code = "xx-XX",
             Name = "Your Language Name",
             Author = "Your Name",
-            Version = "0.7.11",
+            Version = "0.7.12",
             Strings = new Dictionary<string, string>(baseDict, StringComparer.Ordinal)
         };
 

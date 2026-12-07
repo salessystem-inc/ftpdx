@@ -34,7 +34,17 @@ public record UninstallOutcome(
     string UninstallerExePath,
     string InstallDirectory,
     bool PreservedRecoveryJournal = false,
-    string PreservedRecoveryInfo = "");
+    string PreservedRecoveryInfo = "",
+    string DeferredCleanupWarning = "");
+
+internal sealed class DeferredCleanupArtifactMeta
+{
+    public int SchemaVersion { get; set; } = 1;
+    public string TargetInstallDir { get; set; } = "";
+    public string StagedExeName { get; set; } = "";
+    public string Sha256 { get; set; } = "";
+    public string CreatedAtUtc { get; set; } = "";
+}
 
 [JsonConverter(typeof(JsonStringEnumConverter))]
 public enum InstallTransactionState
@@ -108,6 +118,9 @@ public interface IWindowsIntegrationService
 
 internal sealed class RealWindowsIntegrationService : IWindowsIntegrationService
 {
+    private const string RunKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
+    private const string UninstallKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\FTPDX";
+
     public string StartMenuFolderPath => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.Programs),
         InstallerEngine.AppName);
@@ -390,15 +403,12 @@ public static class InstallerEngine
         }
     }
     public const string AppName = "FTPDX";
-    public const string AppVersion = "0.7.11";
+    public const string AppVersion = "0.7.12";
     private const int MaxPayloadEntries = 500;
     private const long MaxPayloadUncompressedBytes = 500L * 1024 * 1024; // 500MB
     public const string Publisher = "salessystem-inc";
     public const string RepoUrl = "https://github.com/salessystem-inc/ftpdx";
     public const string PayloadResourceName = "FTPDX.Setup.payload.zip";
-
-    private const string RunKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
-    private const string UninstallKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\FTPDX";
 
     public static string DefaultInstallDir => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
@@ -705,25 +715,127 @@ public static class InstallerEngine
         return mid.Length == 32 && mid.All(c => Uri.IsHexDigit(c));
     }
 
-    internal static string StageUninstallerForDeferredDelete(string uninstallerExe, string fullInstallDir)
+    internal static bool MatchesDeferredCleanupMetaName(string filePath)
+    {
+        string leaf = Path.GetFileName(filePath);
+        const string prefix = "._ftpdx_del_";
+        const string suffix = ".json";
+        if (!leaf.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) ||
+            !leaf.EndsWith(suffix, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+        string mid = leaf[prefix.Length..^suffix.Length];
+        return mid.Length == 32 && mid.All(c => Uri.IsHexDigit(c));
+    }
+
+    /// <summary>
+    /// P2-04: 退避済み遅延削除ファイル (._ftpdx_del_&lt;32hex&gt;.exe / .json) が
+    /// FTPDX 自身が生成した正当な所有物かを、メタデータ JSON の TargetInstallDir・StagedExeName・SHA-256 で検証する。
+    /// ファイル名一致だけで無関係なファイルを自動削除しない。
+    /// </summary>
+    internal static bool IsVerifiedDeferredCleanupArtifact(string installDir, string filePath, bool isJapanese)
     {
         try
         {
-            if (File.Exists(uninstallerExe))
+            if (string.IsNullOrWhiteSpace(installDir) || string.IsNullOrWhiteSpace(filePath)) return false;
+            bool isExe = MatchesDeferredCleanupExeName(filePath);
+            bool isMeta = MatchesDeferredCleanupMetaName(filePath);
+            if (!isExe && !isMeta) return false;
+
+            string fullInstall = Path.GetFullPath(installDir.Trim()).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            string fullPath = Path.GetFullPath(filePath);
+            string? parent = Path.GetDirectoryName(fullPath)?.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            if (!string.Equals(parent, fullInstall, StringComparison.OrdinalIgnoreCase)) return false;
+
+            ValidateNoReparsePointInHierarchy(fullInstall, fullPath, isJapanese);
+
+            string baseName = Path.GetFileNameWithoutExtension(fullPath);
+            string exePath = Path.Combine(fullInstall, baseName + ".exe");
+            string metaPath = Path.Combine(fullInstall, baseName + ".json");
+            if (!File.Exists(metaPath)) return false;
+
+            ValidateNoReparsePointInHierarchy(fullInstall, metaPath, isJapanese);
+            var meta = JsonSerializer.Deserialize<DeferredCleanupArtifactMeta>(File.ReadAllText(metaPath, Encoding.UTF8));
+            if (meta == null || meta.SchemaVersion != 1) return false;
+
+            string normTarget = string.IsNullOrWhiteSpace(meta.TargetInstallDir)
+                ? ""
+                : Path.GetFullPath(meta.TargetInstallDir.Trim()).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            if (!string.Equals(normTarget, fullInstall, StringComparison.OrdinalIgnoreCase)) return false;
+            if (!string.Equals(meta.StagedExeName, baseName + ".exe", StringComparison.OrdinalIgnoreCase)) return false;
+            if (string.IsNullOrWhiteSpace(meta.Sha256) || meta.Sha256.Length != 64) return false;
+
+            if (File.Exists(exePath))
             {
-                string stagedUnique = Path.Combine(fullInstallDir, $"._ftpdx_del_{Guid.NewGuid():N}.exe");
-                File.Move(uninstallerExe, stagedUnique, overwrite: false);
-                return stagedUnique;
+                ValidateNoReparsePointInHierarchy(fullInstall, exePath, isJapanese);
+                string actualSha = ComputeFileSha256(exePath);
+                if (!string.Equals(actualSha, meta.Sha256, StringComparison.OrdinalIgnoreCase)) return false;
             }
+            else if (isExe)
+            {
+                return false;
+            }
+
+            return true;
         }
-        catch { }
-        return uninstallerExe;
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// P2-04: 実行中アンインストーラーを一意退避名 (._ftpdx_del_&lt;32hex&gt;.exe) へ改名し、
+    /// SHA-256 署名付き所有メタデータ (._ftpdx_del_&lt;32hex&gt;.json) を同時に作成する。
+    /// 退避に失敗した場合は絶対に固定名 FTPDX_Uninstaller.exe を返さず false を返す。
+    /// </summary>
+    internal static bool TryStageUninstallerForDeferredDelete(string uninstallerExe, string fullInstallDir, out string? stagedExePath)
+    {
+        stagedExePath = null;
+        string? candidateExe = null;
+        string? candidateMeta = null;
+        try
+        {
+            if (string.IsNullOrWhiteSpace(uninstallerExe) || !File.Exists(uninstallerExe)) return false;
+            string fullInstall = Path.GetFullPath(fullInstallDir.Trim()).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            string id = Guid.NewGuid().ToString("N");
+            candidateExe = Path.Combine(fullInstall, $"._ftpdx_del_{id}.exe");
+            candidateMeta = Path.Combine(fullInstall, $"._ftpdx_del_{id}.json");
+
+            string sha = ComputeFileSha256(uninstallerExe);
+            File.Move(uninstallerExe, candidateExe, overwrite: false);
+
+            var meta = new DeferredCleanupArtifactMeta
+            {
+                SchemaVersion = 1,
+                TargetInstallDir = fullInstall,
+                StagedExeName = Path.GetFileName(candidateExe),
+                Sha256 = sha,
+                CreatedAtUtc = DateTime.UtcNow.ToString("O")
+            };
+            File.WriteAllText(candidateMeta, JsonSerializer.Serialize(meta, new JsonSerializerOptions { WriteIndented = true }), new UTF8Encoding(false));
+
+            stagedExePath = candidateExe;
+            return true;
+        }
+        catch
+        {
+            // メタデータ書込のみ失敗した場合は可能なら元へ戻す
+            if (!string.IsNullOrWhiteSpace(candidateMeta)) TryDeleteFile(candidateMeta);
+            if (!string.IsNullOrWhiteSpace(candidateExe) && File.Exists(candidateExe) && !File.Exists(uninstallerExe))
+            {
+                try { File.Move(candidateExe, uninstallerExe, overwrite: false); } catch { }
+            }
+            stagedExePath = null;
+            return false;
+        }
     }
 
     internal static string BuildDeferredCleanupPowerShellScript()
     {
         return
-            "$e=$env:FTPDX_CLEANUP_EXE; $d=$env:FTPDX_CLEANUP_DIR; $mName=$env:FTPDX_SETUP_MUTEX; " +
+            "$e=$env:FTPDX_CLEANUP_EXE; $m=$env:FTPDX_CLEANUP_META; $d=$env:FTPDX_CLEANUP_DIR; $mName=$env:FTPDX_SETUP_MUTEX; " +
             "for($i=0; $i -lt 24; $i++){ " +
             "  $mtx=$null; $acq=$false; " +
             "  try { " +
@@ -731,6 +843,7 @@ public static class InstallerEngine
             "    if($acq){ " +
             "      if($e -and (Test-Path -LiteralPath $e)){ Remove-Item -LiteralPath $e -Force -ErrorAction SilentlyContinue } " +
             "      $done = (-not $e -or -not (Test-Path -LiteralPath $e)); " +
+            "      if($done -and $m -and (Test-Path -LiteralPath $m)){ Remove-Item -LiteralPath $m -Force -ErrorAction SilentlyContinue } " +
             "      if($done -and $d -and (Test-Path -LiteralPath $d)){ " +
             "        $items = Get-ChildItem -LiteralPath $d -Force -ErrorAction SilentlyContinue; " +
             "        if(-not $items){ Remove-Item -LiteralPath $d -Force -ErrorAction SilentlyContinue } " +
@@ -856,7 +969,17 @@ public static class InstallerEngine
         }
         foreach (string f in Directory.GetFiles(installDir, "._ftpdx_del_*.exe"))
         {
-            if (MatchesDeferredCleanupExeName(f))
+            if (IsVerifiedDeferredCleanupArtifact(installDir, f, isJapanese))
+            {
+                string metaFile = Path.Combine(installDir, Path.GetFileNameWithoutExtension(f) + ".json");
+                TryDeleteFile(f);
+                if (!File.Exists(f)) TryDeleteFile(metaFile);
+            }
+        }
+        foreach (string f in Directory.GetFiles(installDir, "._ftpdx_del_*.json"))
+        {
+            string exeFile = Path.Combine(installDir, Path.GetFileNameWithoutExtension(f) + ".exe");
+            if (!File.Exists(exeFile) && IsVerifiedDeferredCleanupArtifact(installDir, f, isJapanese))
             {
                 TryDeleteFile(f);
             }
@@ -1733,8 +1856,8 @@ public static class InstallerEngine
         var existingEntries = Directory.EnumerateFileSystemEntries(full).ToList();
         if (existingEntries.Count == 0) return;
 
-        // P2-10 / P2-11: 検証済み孤立 .tmp や直前アンインストールの退避済み削除待ち ._ftpdx_del_<32hex>.exe のみが残存する空フォルダは許可
-        if (existingEntries.All(e => File.Exists(e) && (IsVerifiedOrphanedTxTempFile(full, e, isJapanese) || MatchesDeferredCleanupExeName(e))))
+        // P2-10 / P2-04: 検証済み孤立 .tmp や所有署名検証済みの削除待ち ._ftpdx_del_<32hex>.exe/.json のみが残存する空フォルダは許可
+        if (existingEntries.All(e => File.Exists(e) && (IsVerifiedOrphanedTxTempFile(full, e, isJapanese) || IsVerifiedDeferredCleanupArtifact(full, e, isJapanese))))
         {
             return;
         }
@@ -2436,9 +2559,17 @@ public static class InstallerEngine
             return new UninstallOutcome(false, uninstallerExe, fullInstallDir, preservedRecoveryJournal, preservedRecoveryInfo);
         }
 
-        // P2-11: 実行中アンインストーラーを一意退避名へ改名し、直後の再インストールで新しい FTPDX_Uninstaller.exe を誤削除しないよう分離
-        string deferredCleanupTarget = StageUninstallerForDeferredDelete(uninstallerExe, fullInstallDir);
-        return new UninstallOutcome(true, deferredCleanupTarget, fullInstallDir, preservedRecoveryJournal, preservedRecoveryInfo);
+        // P2-04: 一意退避名への改名に成功した場合のみ遅延削除を予約し、失敗時は固定名 FTPDX_Uninstaller.exe を遅延削除せず案内する
+        if (TryStageUninstallerForDeferredDelete(uninstallerExe, fullInstallDir, out string? stagedCleanupTarget) &&
+            !string.IsNullOrWhiteSpace(stagedCleanupTarget))
+        {
+            return new UninstallOutcome(true, stagedCleanupTarget, fullInstallDir, preservedRecoveryJournal, preservedRecoveryInfo);
+        }
+
+        string manualWarning = isJapanese
+            ? $"アンインストーラー本体 ({uninstallerExe}) の自動退避に失敗したため、安全のため遅延削除を中止しました。画面を閉じた後に手動で削除してください。"
+            : $"Could not stage the uninstaller ({uninstallerExe}) safely for deferred cleanup. To prevent interfering with reinstalls, please delete it manually after closing this window.";
+        return new UninstallOutcome(false, uninstallerExe, fullInstallDir, preservedRecoveryJournal, preservedRecoveryInfo, manualWarning);
     }
 
     /// <summary>
@@ -2449,6 +2580,12 @@ public static class InstallerEngine
     /// </summary>
     public static void ScheduleSelfCleanupAfterExit(string uninstallerExe, string installDir)
     {
+        // P2-04: 一意退避名 (._ftpdx_del_<32hex>.exe) 以外の固定パスに対する遅延削除は安全のため絶対に起動しない
+        if (string.IsNullOrWhiteSpace(uninstallerExe) || !MatchesDeferredCleanupExeName(uninstallerExe))
+        {
+            return;
+        }
+
         try
         {
             string tempDir = Path.GetTempPath();
@@ -2475,7 +2612,10 @@ public static class InstallerEngine
             psi.ArgumentList.Add("Hidden");
             psi.ArgumentList.Add("-Command");
             psi.ArgumentList.Add(fixedCleanupScript);
-            psi.Environment["FTPDX_CLEANUP_EXE"] = Path.GetFullPath(uninstallerExe);
+            string fullStagedExe = Path.GetFullPath(uninstallerExe);
+            string fullStagedMeta = Path.Combine(Path.GetDirectoryName(fullStagedExe) ?? "", Path.GetFileNameWithoutExtension(fullStagedExe) + ".json");
+            psi.Environment["FTPDX_CLEANUP_EXE"] = fullStagedExe;
+            psi.Environment["FTPDX_CLEANUP_META"] = fullStagedMeta;
             psi.Environment["FTPDX_CLEANUP_DIR"] = Path.GetFullPath(installDir);
             psi.Environment["FTPDX_SETUP_MUTEX"] = SetupProcessMutexName;
 

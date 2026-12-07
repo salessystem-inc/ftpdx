@@ -6,6 +6,27 @@
 
 All notable changes to **FTPDX** are documented in this file.
 
+## [v0.7.12] - 2026-12-07
+
+### Build Fix (GitHub Actions CI)
+- **[CI Build Fix]** Fixed `error CS0103` (`RunKeyPath` / `UninstallKeyPath` missing in `RealWindowsIntegrationService`) in `installer/InstallerEngine.cs` and removed unused duplicate constants from `InstallerEngine`.
+- **[CI Warning Fix]** Fixed `warning xUnit2009` in `tests/FTPDX.Tests/SafetyAndRecoveryTests.cs` by using `Assert.EndsWith`.
+
+### Security & Critical Fixes (All 1 P1 Finding)
+- **[P1-01] Eliminated cross-batch hashed-filename collisions, parent-directory case collisions, and false same-size skips (`FtpTransferEngine.cs`)**:
+  - Added cross-process Mutex-protected `DownloadPathOwnershipMap` (`%AppData%\FTPDX\download_path_map.json`) mapping saved local paths to exact `ResourceKey|RemotePath` owners.
+  - Upgraded `ResolveDownloadLocalPathWithOwnershipMap` to check every parent directory segment for on-disk case mismatches (`/App/config.php` vs `/app/config.php`), detect literal-vs-sanitized filename collisions (`data:a.csv` -> `data_a_<hash>.csv` vs literal `data_a_<hash>.csv`), claim ownership atomically before commit, and guard `IsSameSizeLocalFile` against skipping files owned by a different remote path.
+
+### Fixed & Improved (All 7 P2 Findings + 43 xUnit Regression Tests)
+- **[P2-02]** Enforced `IsRemoteViewBoundToActiveSession()` and session/path matching in `_lvRemote.DragEnter`, `_lvRemote.DragDrop`, `ExecuteUploadAsync`, and `StartDownloadAsync`, and invalidated `_remoteListValid` immediately at the start of `LoadRemoteDirectoryAsync` (`MainForm.cs`, `LocalizationManager.cs`, `lang/*.json`).
+- **[P2-03]** Scoped `await using (var scanHolder = ...)` in `DownloadFilteredAsync` strictly to the scanning block so the dedicated scan FTP connection is released before parallel download workers start (`FtpTransferEngine.cs`).
+- **[P2-04]** Replaced `StageUninstallerForDeferredDelete` with `TryStageUninstallerForDeferredDelete` returning `bool` (never falling back to fixed `FTPDX_Uninstaller.exe`), paired staged `.exe` with SHA-256 verified `.json` metadata (`IsVerifiedDeferredCleanupArtifact`), guarded `ScheduleSelfCleanupAfterExit`, and surfaced `DeferredCleanupWarning` in `SetupForm.cs`.
+- **[P2-05]** Added `ExpectedExistence` to `ExpectedCandidateMetadata` and included `NotFound` candidates in `BuildExpectedMetadataForPaths` so a main file appearing after inspection (`NotFound -> Exists`) aborts safely (`FtpTransferEngine.cs`, `MainForm.cs`).
+- **[P2-06]** Recorded disappeared local source files/folders as scan errors (`FailedTransferItem`) in both `UploadPathsAsync` and `BuildUploadPreviewAsync` instead of silently dropping them (`FtpTransferEngine.cs`).
+- **[P2-07]** Updated `BuildDownloadPreviewAsync` single-file preview `DestPath` to display the resolved `uniqueLocal` destination (`FtpTransferEngine.cs`).
+- **[P2-08]** Added `RemoteDirectoryExistence` (`DirectoryExists`, `FileConflict`, `NotFound`, `Unknown`) and `CheckRemoteDirectoryExistsStrictlyAsync` so `CreateDirectoryAsync` never mistakes a conflicting regular file for a created directory, and checked its return value in `MainForm.cs`.
+- **[Tests]** Expanded `tests/FTPDX.Tests/SafetyAndRecoveryTests.cs` from 36 to 43 tests covering all v0.7.12 fixes.
+
 ## [v0.7.11] - 2026-12-07
 
 ### Build Fix (GitHub Actions CI)

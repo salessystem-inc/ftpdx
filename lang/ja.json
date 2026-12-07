@@ -2,7 +2,7 @@
   "code": "ja",
   "name": "日本語",
   "author": "salessystem-inc",
-  "version": "0.7.11",
+  "version": "0.7.12",
   "strings": {
     "app.title": "FTPDX {0} — 軽量・高耐久 並列FTP/FTPSクライアント",
     "app.about_title": "FTPDX バージョン情報",
@@ -357,6 +357,7 @@
     "recovery.confirm_keep_main_list": "現在の本ファイル ({0}) を採用し、以下の承認済み補助ファイルのみをサーバーから削除してロック解除しますか？\n\n{1}",
     "recovery.confirm_keep_all_unlock": "サーバー上のすべての既存ファイル（本ファイル・退避ファイル・過去履歴・一時ファイル）を一切削除せずそのまま保持して、({0}) の保護ロックのみ解除しますか？",
     "recovery.busy_close_blocked": "復旧処理を実行中です。安全のため完了するまで画面を閉じられません。",
-    "msg.session_changed_abort": "接続先またはセッションが変更されたため、誤操作防止のため処理を中止しました。"
+    "msg.session_changed_abort": "接続先またはセッションが変更されたため、誤操作防止のため処理を中止しました。",
+    "msg.remote_dir_unavailable": "現在のリモートフォルダ一覧が未取得または無効なため転送を実行できません。再読み込み後に再試行してください。"
   }
 }

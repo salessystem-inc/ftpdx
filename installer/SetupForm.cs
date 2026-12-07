@@ -2135,6 +2135,12 @@ public class SetupForm : Form
             _lblProgressPercent.Text = "100%";
             _lblCompletePath.Text = outcome.InstallDirectory;
 
+            if (!string.IsNullOrWhiteSpace(outcome.DeferredCleanupWarning))
+            {
+                AppendLog($"[WARNING] {outcome.DeferredCleanupWarning}");
+                MessageBox.Show(this, outcome.DeferredCleanupWarning, Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+
             SetBusy(false);
             SwitchStage(SetupStage.Completed);
             ApplyLocalization();
