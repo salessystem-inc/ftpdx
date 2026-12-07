@@ -403,7 +403,7 @@ public static class InstallerEngine
         }
     }
     public const string AppName = "FTPDX";
-    public const string AppVersion = "0.7.25";
+    public const string AppVersion = "0.7.26";
     private const int MaxPayloadEntries = 500;
     private const long MaxPayloadUncompressedBytes = 500L * 1024 * 1024; // 500MB
     public const string Publisher = "salessystem-inc";
@@ -1237,6 +1237,14 @@ public static class InstallerEngine
                     if (!File.Exists(fixedUninstaller))
                     {
                         TryDeleteFile(f);
+                        // P2-07: アンインストール途中（署名メタ作成後・マニフェスト削除前）に強制終了したケースでは
+                        // FTPDX.exe 削除済みのため、残留した install_manifest.txt も安全に清掃して再インストールを可能にする
+                        string appExe = Path.Combine(installDir, "FTPDX.exe");
+                        string leftoverManifest = Path.Combine(installDir, "install_manifest.txt");
+                        if (!File.Exists(appExe) && File.Exists(leftoverManifest))
+                        {
+                            TryDeleteFile(leftoverManifest);
+                        }
                     }
                     continue;
                 }
@@ -1305,6 +1313,18 @@ public static class InstallerEngine
                 return true;
             }
 
+            // P2-05 / P2-07: アンインストール途中で FTPDX.exe 削除・退避メタデータ作成後、install_manifest.txt 削除前に強制終了したフォルダ。
+            // 退避メタデータのハッシュ一致に加え、install_manifest.txt が FTPDX の構成ファイルであることを照合して認定する。
+            string manifestPath = Path.Combine(full, "install_manifest.txt");
+            string uninstPath = Path.Combine(full, "FTPDX_Uninstaller.exe");
+            if (File.Exists(manifestPath) &&
+                File.Exists(uninstPath) &&
+                IsVerifiedDeferredCleanupArtifact(full, uninstPath, isJapanese: false) &&
+                ManifestMentionsFtpdxExecutable(manifestPath))
+            {
+                return true;
+            }
+
             // P2-12: 強制終了等で FTPDX.exe がロールバックフォルダへ移動途中の未完了トランザクションも正式インストール先として認識
             if (HasIncompleteTransaction(full, out _))
             {
@@ -1326,6 +1346,23 @@ public static class InstallerEngine
             catch { }
 
             return false;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static bool ManifestMentionsFtpdxExecutable(string manifestPath)
+    {
+        try
+        {
+            var lines = File.ReadAllLines(manifestPath, Encoding.UTF8)
+                .Select(l => l.Trim())
+                .Where(l => !string.IsNullOrWhiteSpace(l));
+            return lines.Any(l =>
+                l.Equals("FTPDX.exe", StringComparison.OrdinalIgnoreCase) ||
+                l.Equals("FTPDX_Uninstaller.exe", StringComparison.OrdinalIgnoreCase));
         }
         catch
         {

@@ -2,7 +2,7 @@
   "code": "ja",
   "name": "日本語",
   "author": "salessystem-inc",
-  "version": "0.7.25",
+  "version": "0.7.26",
   "strings": {
     "app.title": "FTPDX {0} — 軽量・高耐久 並列FTP/FTPSクライアント",
     "app.about_title": "FTPDX バージョン情報",
@@ -365,6 +365,9 @@
     "msg.confirm_unknown_targets_title": "種別未確認だった送信対象の最終確認",
     "msg.confirm_unknown_targets_body": "選択時点で種類を確認できなかった {0} 件の対象が、送信開始時点で以下の実体として検出されました。\n意図しないフォルダ全体送信を防ぐため、送信範囲を確認のうえ続行しますか？\n\n{1}",
     "msg.unknown_target_dir_item": "[フォルダ] {0}（配下 {1:N0} ファイル / 合計 {2}）",
-    "msg.unknown_target_file_item": "[ファイル] {0}（{1}）"
+    "msg.unknown_target_file_item": "[ファイル] {0}（{1}）",
+    "msg.unknown_target_scan_err_suffix": "[探索エラー {0:N0} 件]",
+    "msg.confirm_unknown_targets_summary": "対象合計: {0:N0} 件 / 確定送信ファイル: {1:N0} 件 / 合計サイズ: {2}",
+    "msg.confirm_unknown_targets_scan_err_warn": "※ 探索エラーが {0:N0} 件発生しています（アクセス拒否等で未探索の項目があるため、表示件数は確定済みの範囲のみです）。"
   }
 }

@@ -15,7 +15,7 @@ namespace FTPDX;
 
 public class MainForm : Form
 {
-    private const string AppVersion = "v0.7.25";
+    private const string AppVersion = "v0.7.26";
 
     private readonly FtpTransferEngine _engine = new();
     private CancellationTokenSource? _transferCts;
@@ -2569,27 +2569,94 @@ public class MainForm : Form
 
         bool AskOnUi()
         {
+            // P2-03: 11件以上の対象も省略せず全件スクロール確認でき、探索エラー件数も明示する専用ダイアログを使用
             var sb = new StringBuilder();
-            foreach (var item in resolvedTargets.Take(10))
+            int totalFiles = 0;
+            long totalBytes = 0;
+            int totalScanErrors = 0;
+            foreach (var item in resolvedTargets)
             {
+                totalFiles += item.FileCount;
+                totalBytes += item.TotalBytes;
+                totalScanErrors += item.ScanErrorCount;
                 string detail = item.IsDirectory
                     ? T("msg.unknown_target_dir_item", item.LocalPath, item.FileCount, FormatBytes(item.TotalBytes))
                     : T("msg.unknown_target_file_item", item.LocalPath, FormatBytes(item.TotalBytes));
-                sb.AppendLine($"  - {detail}");
-            }
-            if (resolvedTargets.Count > 10)
-            {
-                sb.AppendLine(T("msg.upload_confirm_more", resolvedTargets.Count - 10));
+                if (item.ScanErrorCount > 0)
+                {
+                    detail += " " + T("msg.unknown_target_scan_err_suffix", item.ScanErrorCount);
+                }
+                sb.AppendLine($"- {detail}");
             }
 
-            var dr = MessageBox.Show(
-                this,
-                T("msg.confirm_unknown_targets_body", resolvedTargets.Count, sb.ToString().TrimEnd()),
-                T("msg.confirm_unknown_targets_title"),
-                MessageBoxButtons.YesNo,
-                MessageBoxIcon.Warning,
-                MessageBoxDefaultButton.Button2);
-            return dr == DialogResult.Yes;
+            string summaryLine = T("msg.confirm_unknown_targets_summary", resolvedTargets.Count, totalFiles, FormatBytes(totalBytes));
+            if (totalScanErrors > 0)
+            {
+                summaryLine += Environment.NewLine + T("msg.confirm_unknown_targets_scan_err_warn", totalScanErrors);
+            }
+
+            using var dlg = new Form
+            {
+                Text = T("msg.confirm_unknown_targets_title"),
+                Width = 760,
+                Height = 460,
+                MinimumSize = new Size(560, 320),
+                StartPosition = FormStartPosition.CenterParent,
+                FormBorderStyle = FormBorderStyle.Sizable,
+                MaximizeBox = false,
+                MinimizeBox = false,
+                BackColor = _theme.BgForm,
+                ForeColor = _theme.TextPrimary,
+                Font = Font
+            };
+
+            var lblHeader = new Label
+            {
+                Dock = DockStyle.Top,
+                AutoSize = true,
+                MaximumSize = new Size(710, 0),
+                Padding = new Padding(12, 12, 12, 8),
+                Text = T("msg.confirm_unknown_targets_body", resolvedTargets.Count, summaryLine),
+                ForeColor = _theme.TextPrimary
+            };
+
+            var txtList = new TextBox
+            {
+                Dock = DockStyle.Fill,
+                Multiline = true,
+                ReadOnly = true,
+                ScrollBars = ScrollBars.Both,
+                WordWrap = false,
+                BackColor = _theme.BgSubPanel,
+                ForeColor = _theme.TextPrimary,
+                Font = new Font("Consolas", 9.5f),
+                Text = sb.ToString()
+            };
+
+            var btnPanel = new FlowLayoutPanel
+            {
+                Dock = DockStyle.Bottom,
+                FlowDirection = FlowDirection.RightToLeft,
+                Height = 46,
+                Padding = new Padding(10, 8, 12, 8),
+                BackColor = _theme.BgForm
+            };
+            var btnNo = CreateButton(T("common.cancel"), padH: 14);
+            var btnYes = CreateButton(T("common.ok"), bold: true, padH: 14);
+            btnNo.DialogResult = DialogResult.Cancel;
+            btnYes.DialogResult = DialogResult.OK;
+            ThemeManager.StyleButton(btnNo, _theme);
+            ThemeManager.StyleButton(btnYes, _theme, _theme.AccentWarning);
+            btnPanel.Controls.Add(btnNo);
+            btnPanel.Controls.Add(btnYes);
+
+            dlg.Controls.Add(txtList);
+            dlg.Controls.Add(lblHeader);
+            dlg.Controls.Add(btnPanel);
+            dlg.CancelButton = btnNo;
+            dlg.AcceptButton = btnNo; // 安全側を既定ボタンにする
+
+            return dlg.ShowDialog(this) == DialogResult.OK;
         }
 
         if (InvokeRequired)

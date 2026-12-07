@@ -1,3 +1,25 @@
+## [v0.7.26] - 2026-12-08
+
+### Security & Critical Fixes (P1: 2件全件修正)
+- **【P1-01】バックアップ確認時の不存在（`NotFound`）判定を最新状態として正しく反映し、消失後の新規出現ファイルへの無確認上書きを根絶 (`FtpTransferEngine.cs`)**:
+  - `VerifyOrRebackupBeforeOverwriteAsync` の戻り値を `RemoteFileExistence?` へ変更（バックアップ有効時の `NotFound` とバックアップ無効時の `null` を分離）。
+  - `ConfirmOverwriteIfExistsAsync` で `NotFound` 検知時に個別上書き承認（`approvedForExistingOverwrite`）を即座に無効化するよう修正し、承認確認とバックアップ確認を共通コア `EvaluateBeforeCommitSwapCoreAsync` へ集約。
+  - 承認後にバックアップ確認で `NotFound` を検出した場合は古い `Exists` を引き継がず個別承認を解除して `NotFound` を返し、最終確認までに別ファイルが出現した場合は確実に再承認＋再バックアップを実行。
+- **【P1-02】`MAIN -> OLD` 退避完了後、`TEMP -> MAIN` の最終リネーム直前にも `MAIN` が引き続き `NotFound` であることを確認 (`FtpTransferEngine.cs`)**:
+  - `ExecuteSafeUploadCoreAsync` で退避成功後に `CheckMainExistsAsync` を実行し、`MAIN` が `Exists`（新規出現ファイル）・`DirectoryConflict`・`Unknown` のいずれかであれば最終リネームも強制ロールバックも行わず、`MAIN`・`OLD`・`TEMP` の全候補を `ManualReviewRequired` で安全保護。
+
+### Fixed & Improved (P2: 5件全件修正 ＋ GitHub Actions CI 修正 ＋ xUnit 回帰テスト 241 ケースへ拡充)
+- **【P2-03 / P2-04】種類不明（`IsTypeUnknown` / `MissingLocalPath`）だった送信対象の承認前集計をバックグラウンド化＋確定ジョブ固定＋全件スクロール承認ダイアログ化 (`FtpTransferEngine.cs` / `MainForm.cs` / `LocalizationManager.cs` / `lang/*.json`)**:
+  - `ResolveAndConfirmUnknownLocalTargetsCoreAsync` を `Task.Run`＋共通 `EnumerateLocalDirectoryExplicit` で実行し、UI フリーズを解消するとともに `OperationCanceledException` を握りつぶさず呼び出し元へ伝播（キャンセル時は承認画面を表示せず未実行対象を保持）。
+  - 承認後に再探索せず「承認画面に表示した件数・サイズと完全一致する確定済み `TransferJob` 一覧」をそのまま送信に使用し、承認後に追加された未確認ファイルの混入を根絶。
+  - `MainForm.ConfirmResolvedUnknownTargetsAsync` を `Take(10)` 省略の `MessageBox` から全件スクロール確認可能な専用ダイアログへ刷新し、部分探索エラー件数も明示。
+- **【P2-05 / CI 修正】アンインストール中断復旧の整合性確認とテスト条件を修正 (`installer/InstallerEngine.cs` / `tests/FTPDX.Tests/SafetyAndRecoveryTests.cs`)**:
+  - `IsOfficialFtpdxInstallDir` で「`install_manifest.txt`（FTPDX 実行ファイル記載を `ManifestMentionsFtpdxExecutable` で照合）＋ SHA-256 検証済み `FTPDX_Uninstaller.exe`（`._ftpdx_del_*.json` 一致）」を認定し、`CleanupVerifiedOrphanedTxTempFilesUnlocked` でも `FTPDX.exe` 不在時の残留 `install_manifest.txt` を安全清掃。Windows 登録あり／なし双方の 6 ケースを検証。
+- **【P2-06】復旧候補エクスポート時に通常ファイル確認失敗（`-2`）を単なるサイズ不明（`-1`）と区別して拒否 (`FtpTransferEngine.cs`)**: `ValidateExportCandidateKindBeforeDownload` / `ValidateExportCandidateAfterDownload` を導入し、ダウンロード前後のいずれかで `-2` を検出した場合は正常保存とせず失敗記録へ隔離。
+- **【P2-07】上書き直前にバックアップ実ファイルの存在・読み取り可否・サイズ一致を再確認 (`FtpTransferEngine.cs`)**: `IsExistingLocalBackupFileIntact` を導入し、初回バックアップ後にローカル実ファイルが削除・移動・破損・NAS 切断等で確認不能になっていた場合は再バックアップ（または失敗時の安全停止）を実行。
+- **【CI / 自動復旧＆警告解消】`RecoverSinglePendingUploadCoreAsync` の `Swapped / OldCleanupPending` で `MAIN`・`OLD` 双方が不在の場合に `ManualReviewRequired` へ遷移するよう修正し、`SafetyAndRecoveryTests.cs` の CS8604 警告 4 件も解消**。
+- **【自動回帰テスト拡充】`tests/FTPDX.Tests/SafetyAndRecoveryTests.cs` を `[Fact]` 138 件 ＋ `[Theory]` 9 メソッド（計 241 実行ケース）へ拡充**。
+
 ## [v0.7.25] - 2026-12-08
 
 ### Security & Critical Fixes (P1: 3件全件修正)

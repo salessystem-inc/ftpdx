@@ -3068,7 +3068,7 @@ public sealed class SafetyAndRecoveryTests : IDisposable
             },
             VerifyDirectSwapOutcomeAsync = (_, _, _) => Task.FromResult((ConfirmedSuccess: false, ConfirmedTempStillExists: true)),
             EnsureConnectedAsync = _ => Task.CompletedTask,
-            CheckMainExistsAsync = (_, _) => Task.FromResult(RemoteFileExistence.Exists),
+            CheckMainExistsAsync = (_, _) => Task.FromResult(renameCalls >= 2 ? RemoteFileExistence.NotFound : RemoteFileExistence.Exists),
             GetVerifiedRemoteSizeAsync = (_, _) => { observedRollbackOrLiveSize = 250L; return Task.FromResult(250L); },
             ConfirmOldStagedAsync = (_, _) => Task.FromResult(OldStageConfirmation.ConfirmedStaged),
             DeleteOldAndVerifyGoneAsync = (_, _) => { oldDeleted = true; return Task.FromResult(true); },
@@ -3388,7 +3388,7 @@ public sealed class SafetyAndRecoveryTests : IDisposable
             VerifyDirectSwapOutcomeAsync = (_, _, _) =>
                 Task.FromResult(renameCount == 1 ? (false, true) : (false, false)),
             EnsureConnectedAsync = _ => Task.CompletedTask,
-            CheckMainExistsAsync = (_, _) => Task.FromResult(RemoteFileExistence.Exists),
+            CheckMainExistsAsync = (_, _) => Task.FromResult(renameCount >= 2 ? RemoteFileExistence.NotFound : RemoteFileExistence.Exists),
             GetVerifiedRemoteSizeAsync = (_, _) => Task.FromResult(50L),
             ConfirmOldStagedAsync = (_, _) => Task.FromResult(OldStageConfirmation.ConfirmedStaged),
             DeleteOldAndVerifyGoneAsync = (_, _) => Task.FromResult(false),
@@ -5436,8 +5436,9 @@ public sealed class SafetyAndRecoveryTests : IDisposable
             CancellationToken.None);
 
         Assert.Empty(preview1.Jobs);
-        Assert.Single(preview1.ScanErrors);
-        Assert.Equal(TransferJobKind.FileTransfer, preview1.ScanErrors[0].Job.Kind);
+        Assert.NotNull(preview1.ScanErrors);
+        Assert.Single(preview1.ScanErrors!);
+        Assert.Equal(TransferJobKind.FileTransfer, preview1.ScanErrors![0].Job.Kind);
 
         // Case 2: User selected a FILE ("vanished_file"), it disappears before scan -> recorded as FileTransfer (NOT MissingLocalPath!).
         //         Then it reappears as a DIRECTORY before retry -> PartitionRetryItems MUST NOT promote to DirectoryScan!
@@ -5449,12 +5450,13 @@ public sealed class SafetyAndRecoveryTests : IDisposable
             CancellationToken.None);
 
         Assert.Empty(preview2.Jobs);
-        Assert.Single(preview2.ScanErrors);
-        Assert.Equal(TransferJobKind.FileTransfer, preview2.ScanErrors[0].Job.Kind);
+        Assert.NotNull(preview2.ScanErrors);
+        Assert.Single(preview2.ScanErrors!);
+        Assert.Equal(TransferJobKind.FileTransfer, preview2.ScanErrors![0].Job.Kind);
 
         Directory.CreateDirectory(vanishedFilePath);
         File.WriteAllText(Path.Combine(vanishedFilePath, "secret.csv"), "DATA", new UTF8Encoding(false));
-        var (retryFiles, retryDirs) = FtpTransferEngine.PartitionRetryItems(preview2.ScanErrors);
+        var (retryFiles, retryDirs) = FtpTransferEngine.PartitionRetryItems(preview2.ScanErrors!);
         Assert.Empty(retryDirs);
         Assert.Single(retryFiles);
         Assert.Equal(TransferJobKind.FileTransfer, retryFiles[0].Job.Kind);
@@ -5469,8 +5471,9 @@ public sealed class SafetyAndRecoveryTests : IDisposable
             CancellationToken.None);
 
         Assert.Empty(preview3.Jobs);
-        Assert.Single(preview3.ScanErrors);
-        Assert.Equal(TransferJobKind.DirectoryScan, preview3.ScanErrors[0].Job.Kind);
+        Assert.NotNull(preview3.ScanErrors);
+        Assert.Single(preview3.ScanErrors!);
+        Assert.Equal(TransferJobKind.DirectoryScan, preview3.ScanErrors![0].Job.Kind);
 
         // Case 4: User selected a FOLDER ("vanished_dir"), disappears before scan -> recorded as DirectoryScan;
         //         once restored as folder, PartitionRetryItems keeps it in DirScanItems!
@@ -5482,11 +5485,12 @@ public sealed class SafetyAndRecoveryTests : IDisposable
             CancellationToken.None);
 
         Assert.Empty(preview4.Jobs);
-        Assert.Single(preview4.ScanErrors);
-        Assert.Equal(TransferJobKind.DirectoryScan, preview4.ScanErrors[0].Job.Kind);
+        Assert.NotNull(preview4.ScanErrors);
+        Assert.Single(preview4.ScanErrors!);
+        Assert.Equal(TransferJobKind.DirectoryScan, preview4.ScanErrors![0].Job.Kind);
 
         Directory.CreateDirectory(vanishedDirPath);
-        var (retryFiles4, retryDirs4) = FtpTransferEngine.PartitionRetryItems(preview4.ScanErrors);
+        var (retryFiles4, retryDirs4) = FtpTransferEngine.PartitionRetryItems(preview4.ScanErrors!);
         Assert.Empty(retryFiles4);
         Assert.Single(retryDirs4);
         Assert.Equal(TransferJobKind.DirectoryScan, retryDirs4[0].Job.Kind);
@@ -5969,7 +5973,7 @@ public sealed class SafetyAndRecoveryTests : IDisposable
                 if (mutationMode == "size_mismatch" && tempSizeCheckCalls >= 4) return Task.FromResult(999L);
                 return Task.FromResult(11L);
             },
-            CheckMainExistsAsync = (_, _) => Task.FromResult(RemoteFileExistence.Exists),
+            CheckMainExistsAsync = (_, _) => Task.FromResult(renameCalls >= 2 ? RemoteFileExistence.NotFound : RemoteFileExistence.Exists),
             CheckTempExistsAsync = (_, _) =>
             {
                 tempTypeCheckCalls++;
@@ -6019,15 +6023,16 @@ public sealed class SafetyAndRecoveryTests : IDisposable
         var inputs = new List<(string LocalPath, string RemotePath)> { (unknownDir, "/public_html/p206_unknown_became_dir") };
 
         // 1) No approval callback -> deferred!
-        var (appNull, defNull) = await FtpTransferEngine.ResolveAndConfirmUnknownLocalTargetsCoreAsync(
+        var (appNull, errNull, defNull) = await FtpTransferEngine.ResolveAndConfirmUnknownLocalTargetsCoreAsync(
             inputs, confirmUnknownTargetsAsync: null, "k", null, "s1", CancellationToken.None);
         Assert.Empty(appNull);
+        Assert.Empty(errNull);
         Assert.Single(defNull);
         Assert.Equal(TransferJobKind.MissingLocalPath, defNull[0].Job.Kind);
 
         // 2) User rejects -> deferred, and prompt received exact file count (2) & bytes (15)!
         ResolvedUnknownLocalTargetInfo? observedPrompt = null;
-        var (appDeny, defDeny) = await FtpTransferEngine.ResolveAndConfirmUnknownLocalTargetsCoreAsync(
+        var (appDeny, errDeny, defDeny) = await FtpTransferEngine.ResolveAndConfirmUnknownLocalTargetsCoreAsync(
             inputs,
             items => { observedPrompt = items.Single(); return Task.FromResult(false); },
             "k", null, "s1", CancellationToken.None);
@@ -6036,33 +6041,53 @@ public sealed class SafetyAndRecoveryTests : IDisposable
         Assert.Equal(2, observedPrompt.FileCount);
         Assert.Equal(15L, observedPrompt.TotalBytes);
         Assert.Empty(appDeny);
+        Assert.Empty(errDeny);
         Assert.Single(defDeny);
 
-        // 3) User explicitly approves -> approved with IsDirectory=true, IsTypeUnknown=false!
-        var (appOk, defOk) = await FtpTransferEngine.ResolveAndConfirmUnknownLocalTargetsCoreAsync(
-            inputs, _ => Task.FromResult(true), "k", null, "s1", CancellationToken.None);
+        // 3) User explicitly approves -> returns EXACT 2 pre-scanned TransferJobs; adding a 3rd file during prompt MUST NOT sneak in!
+        var (appOk, errOk, defOk) = await FtpTransferEngine.ResolveAndConfirmUnknownLocalTargetsCoreAsync(
+            inputs,
+            _ =>
+            {
+                // Simulate external app creating a secret file while approval dialog is open!
+                File.WriteAllText(Path.Combine(unknownDir, "sneaky_added_during_prompt.txt"), "UNAPPROVED", new UTF8Encoding(false));
+                return Task.FromResult(true);
+            },
+            "k", null, "s1", CancellationToken.None);
         Assert.Empty(defOk);
-        Assert.Single(appOk);
-        Assert.True(appOk[0].IsDirectory);
-        Assert.False(appOk[0].IsTypeUnknown);
+        Assert.Empty(errOk);
+        Assert.Equal(2, appOk.Count);
+        Assert.DoesNotContain(appOk, j => j.LocalPath.EndsWith("sneaky_added_during_prompt.txt", StringComparison.OrdinalIgnoreCase));
     }
 
     [Theory]
-    [InlineData("after_deferred_meta")]
-    [InlineData("after_manifest_delete")]
-    [InlineData("after_registry_delete")]
-    public void Installer_UninstallCrashBetweenDeferredMetaManifestAndRegistry_AllowsSafeCleanupAndReinstall(string crashStep)
+    [InlineData("after_deferred_meta", true)]
+    [InlineData("after_manifest_delete", true)]
+    [InlineData("after_registry_delete", true)]
+    [InlineData("after_deferred_meta", false)]
+    [InlineData("after_manifest_delete", false)]
+    [InlineData("after_registry_delete", false)]
+    public void Installer_UninstallCrashBetweenDeferredMetaManifestAndRegistry_AllowsSafeCleanupAndReinstall(string crashStep, bool withRegistryEntry)
     {
-        // P2-07: Uninstall running from installed FTPDX_Uninstaller.exe crashes at EACH critical step
-        // (after signed deferred meta write, after manifest delete, after registry delete, BEFORE EXE move)!
-        string installDir = Path.Combine(_tempRoot, $"p207_uninst_crash_{crashStep}");
+        // P2-05 / P2-07: Test BOTH realistic Windows-registered installs AND registry-absent installs crashing at EACH critical step!
+        string installDir = Path.Combine(_tempRoot, $"p207_uninst_crash_{crashStep}_{withRegistryEntry}");
         Directory.CreateDirectory(installDir);
         string appExe = Path.Combine(installDir, "FTPDX.exe");
         string uninstExe = Path.Combine(installDir, "FTPDX_Uninstaller.exe");
         string manifest = Path.Combine(installDir, "install_manifest.txt");
         File.WriteAllText(appExe, "APP_BINARY", new UTF8Encoding(false));
-        File.WriteAllText(uninstExe, "UNINSTALLER_BINARY_V0725", new UTF8Encoding(false));
+        File.WriteAllText(uninstExe, "UNINSTALLER_BINARY_V0726", new UTF8Encoding(false));
         File.WriteAllText(manifest, "FTPDX.exe\nFTPDX_Uninstaller.exe\n", new UTF8Encoding(false));
+
+        if (withRegistryEntry)
+        {
+            _fakeWin.UninstallRegistry["InstallLocation"] = installDir;
+            _fakeWin.UninstallRegistry["UninstallString"] = $"\"{uninstExe}\" --uninstall";
+        }
+        else
+        {
+            _fakeWin.UninstallRegistry.Clear();
+        }
 
         InstallerEngine.ProcessPathOverrideForTest = uninstExe;
         InstallerEngine.UninstallStepHookForTest = step =>
@@ -6083,17 +6108,267 @@ public sealed class SafetyAndRecoveryTests : IDisposable
         // Reinstall target validation MUST succeed cleanly without blocking the user!
         InstallerEngine.ValidateTargetDirectoryForInstall(installDir, isJapanese: false);
 
-        // Verified cleanup removes both signed FTPDX_Uninstaller.exe and its metadata JSON!
+        // Verified cleanup removes signed FTPDX_Uninstaller.exe, its metadata JSON, and any leftover manifest (when FTPDX.exe is already absent)!
         InstallerEngine.CleanupVerifiedOrphanedTxTempFilesUnlocked(installDir, isJapanese: false);
         Assert.False(File.Exists(uninstExe));
+        Assert.False(File.Exists(manifest));
         Assert.Empty(Directory.GetFiles(installDir, "._ftpdx_del_*.json"));
+        // Post-cleanup validation (matching InstallCore) MUST also pass cleanly!
+        InstallerEngine.ValidateTargetDirectoryForInstall(installDir, isJapanese: false, allowValidatedIncompleteTx: false);
 
         // Negative security check: an UNSIGNED fixed-name FTPDX_Uninstaller.exe MUST STILL be rejected!
-        string rogueDir = Path.Combine(_tempRoot, $"p207_rogue_{crashStep}");
+        string rogueDir = Path.Combine(_tempRoot, $"p207_rogue_{crashStep}_{withRegistryEntry}");
         Directory.CreateDirectory(rogueDir);
         File.WriteAllText(Path.Combine(rogueDir, "FTPDX_Uninstaller.exe"), "UNTRUSTED_EXE", new UTF8Encoding(false));
         Assert.Throws<InvalidOperationException>(() =>
             InstallerEngine.ValidateTargetDirectoryForInstall(rogueDir, isJapanese: false));
+    }
+
+    [Fact]
+    public async Task BeforeCommitSwapCore_BackupSeesNotFoundAfterApproval_InvalidatesApprovalAndTriggersReApprovalOnNewFile()
+    {
+        // P1-01:
+        // 1) User approves file A (approved=true, observed=Exists), then file A is deleted before backup check (backupObserved=NotFound)!
+        //    EvaluateBeforeCommitSwapCoreAsync MUST invalidate individual approval AND return NotFound (NOT stale Exists!).
+        // 2) Then file B appears before final CheckMainExistsAsync -> RunPreSwapApprovalAndVerifyMainAsync sees NotFound->Exists,
+        //    re-runs BeforeCommitSwap, prompts the user AGAIN (since approval was invalidated!), and backs up file B!
+        string upRoot = Path.Combine(_tempRoot, "p101_backup_notfound_reappear");
+        Directory.CreateDirectory(upRoot);
+        string localSrc = Path.Combine(upRoot, "report.php");
+        File.WriteAllText(localSrc, "NEW_FILE_C", new UTF8Encoding(false));
+        var conn = new FtpConnectionInfo("ftp.example.com", 21, "u", "p");
+
+        bool individualApproved = true; // User previously approved File A
+        int promptCount = 0;
+        int backupCalls = 0;
+        int passIndex = 0;
+
+        Task<RemoteFileExistence> RunIntegratedBeforeCommit(CancellationToken ct) =>
+            FtpTransferEngine.EvaluateBeforeCommitSwapCoreAsync(
+                _ =>
+                {
+                    if (passIndex == 0)
+                    {
+                        // Pass 1: File A was still visible during ConfirmOverwrite (using previous approval)
+                        return Task.FromResult((true, RemoteFileExistence.Exists));
+                    }
+                    // Pass 2: File B appeared; because individualApproved was invalidated to false, user MUST be prompted!
+                    Assert.False(individualApproved);
+                    promptCount++;
+                    individualApproved = true;
+                    return Task.FromResult((true, RemoteFileExistence.Exists));
+                },
+                _ =>
+                {
+                    backupCalls++;
+                    if (passIndex == 0)
+                    {
+                        // File A vanished before backup check!
+                        passIndex = 1;
+                        return Task.FromResult<RemoteFileExistence?>(RemoteFileExistence.NotFound);
+                    }
+                    // Pass 2: File B is backed up!
+                    return Task.FromResult<RemoteFileExistence?>(RemoteFileExistence.Exists);
+                },
+                () => individualApproved = false,
+                () => false,
+                ct);
+
+        int renameCalls = 0;
+        var ops = new FtpTransferEngine.SafeUploadRemoteOps
+        {
+            GetInitialOriginalSizeAsync = (_, _) => Task.FromResult(50L),
+            UploadTempAsync = (_, _, _) => Task.FromResult(FtpStatus.Success),
+            VerifyUploadedTempSizeAsync = (_, _, _) => Task.FromResult(10L),
+            ConfirmBeforeSwapWithExistenceAsync = RunIntegratedBeforeCommit,
+            // After pass 1 returns NotFound, File B has already appeared when CheckMainExistsAsync runs!
+            CheckMainExistsAsync = (_, _) => Task.FromResult(RemoteFileExistence.Exists),
+            CheckTempExistsAsync = (_, _) => Task.FromResult(RemoteFileExistence.Exists),
+            RenameAsync = (_, _, _) => { renameCalls++; return Task.CompletedTask; },
+            VerifyDirectSwapOutcomeAsync = (_, _, _) => Task.FromResult((false, true)),
+            EnsureConnectedAsync = _ => Task.CompletedTask,
+            GetVerifiedRemoteSizeAsync = (_, _) => Task.FromResult(50L),
+            ConfirmOldStagedAsync = (_, _) => Task.FromResult(OldStageConfirmation.ConfirmedNotStaged),
+            DeleteOldAndVerifyGoneAsync = (_, _) => Task.FromResult(true),
+            TryRollbackOldAsync = (_, _, _) => Task.FromResult(RollbackOutcome.Restored),
+            IsMainConfirmedPresentAsync = _ => Task.FromResult(true),
+            TryDeleteTempWithReconnectAsync = _ => Task.FromResult(true)
+        };
+
+        var outcome = await FtpTransferEngine.ExecuteSafeUploadCoreAsync(
+            conn, "sess_p101_backup_nf", localSrc, "/report.php", 10, ops, null, _ => { }, CancellationToken.None);
+
+        Assert.Equal(SafeUploadOutcome.Completed, outcome);
+        Assert.Equal(1, promptCount); // User WAS re-prompted for File B!
+        Assert.Equal(2, backupCalls); // File B WAS backed up on pass 2!
+        Assert.Equal(1, renameCalls);
+    }
+
+    [Theory]
+    [InlineData(RemoteFileExistence.Exists)]
+    [InlineData(RemoteFileExistence.DirectoryConflict)]
+    [InlineData(RemoteFileExistence.Unknown)]
+    public async Task SafeUploadCore_MainBecomesNonNotFoundAfterStagingToOld_ProtectsAllCandidatesWithoutOverwriteOrRollback(
+        RemoteFileExistence unexpectedMainState)
+    {
+        // P1-02: Direct rename fails -> MAIN -> OLD succeeds ->
+        // BEFORE final TEMP -> MAIN rename, MAIN becomes Exists (new File B) / DirectoryConflict / Unknown!
+        // MUST NOT execute final TEMP -> MAIN rename, MUST NOT rollback OLD over MAIN, MUST protect all candidates in ManualReviewRequired!
+        string upRoot = Path.Combine(_tempRoot, $"p102_post_stage_main_{unexpectedMainState}");
+        Directory.CreateDirectory(upRoot);
+        string localSrc = Path.Combine(upRoot, "index.php");
+        File.WriteAllText(localSrc, "NEW_CONTENT", new UTF8Encoding(false));
+        var conn = new FtpConnectionInfo("ftp.example.com", 21, "u", "p");
+        string resKey = FtpTransferEngine.BuildResourceKey(conn.Host, conn.Port, conn.User);
+
+        int renameCalls = 0;
+        int rollbackCalls = 0;
+        int tempDeletes = 0;
+
+        var ops = new FtpTransferEngine.SafeUploadRemoteOps
+        {
+            GetInitialOriginalSizeAsync = (_, _) => Task.FromResult(50L),
+            UploadTempAsync = (_, _, _) => Task.FromResult(FtpStatus.Success),
+            VerifyUploadedTempSizeAsync = (_, _, _) => Task.FromResult(11L),
+            CheckMainExistsAsync = (_, _) =>
+                Task.FromResult(renameCalls >= 2 ? unexpectedMainState : RemoteFileExistence.Exists),
+            CheckTempExistsAsync = (_, _) => Task.FromResult(RemoteFileExistence.Exists),
+            RenameAsync = (_, _, _) =>
+            {
+                renameCalls++;
+                if (renameCalls == 1) throw new IOException("550 Direct overwrite rejected");
+                if (renameCalls == 2) return Task.CompletedTask; // MAIN -> OLD succeeds
+                throw new InvalidOperationException("Final TEMP -> MAIN rename MUST NOT execute when MAIN is not NotFound!");
+            },
+            VerifyDirectSwapOutcomeAsync = (_, _, _) => Task.FromResult((false, true)),
+            EnsureConnectedAsync = _ => Task.CompletedTask,
+            GetVerifiedRemoteSizeAsync = (_, _) => Task.FromResult(50L),
+            ConfirmOldStagedAsync = (_, _) => Task.FromResult(OldStageConfirmation.ConfirmedStaged),
+            DeleteOldAndVerifyGoneAsync = (_, _) => Task.FromResult(true),
+            TryRollbackOldAsync = (_, _, _) => { rollbackCalls++; return Task.FromResult(RollbackOutcome.Restored); },
+            IsMainConfirmedPresentAsync = _ => Task.FromResult(true),
+            TryDeleteTempWithReconnectAsync = _ => { tempDeletes++; return Task.FromResult(true); }
+        };
+
+        var ex = await Assert.ThrowsAsync<NonRetryableTransferException>(() =>
+            FtpTransferEngine.ExecuteSafeUploadCoreAsync(
+                conn, $"sess_p102_{unexpectedMainState}", localSrc, "/index.php", 11, ops, null, _ => { }, CancellationToken.None));
+
+        Assert.Equal(SafeUploadOutcome.CommitStateUnknown, ex.Outcome);
+        Assert.Equal(2, renameCalls); // 1: direct fail, 2: MAIN->OLD; final TEMP->MAIN NEVER ran!
+        Assert.Equal(0, rollbackCalls); // NEVER force-rolled back OLD over new MAIN!
+        Assert.Equal(0, tempDeletes); // TEMP preserved!
+        var saved = UploadRecoveryJournal.LoadForResourceStrict(resKey);
+        Assert.Single(saved);
+        Assert.Equal(UploadJournalState.ManualReviewRequired, saved[0].State);
+    }
+
+    [Fact]
+    public async Task UnknownLocalTargets_CancellationDuringScanThrowsWithoutPrompt_And12TargetsAllReportedToApproval()
+    {
+        // P2-03 & P2-04:
+        // 1) Pre-canceled CancellationToken MUST throw OperationCanceledException without ever calling confirmUnknownTargetsAsync!
+        string rootDir = Path.Combine(_tempRoot, "p203_p204_many_unknowns");
+        Directory.CreateDirectory(rootDir);
+        var inputs = new List<(string LocalPath, string RemotePath)>();
+        for (int i = 1; i <= 12; i++)
+        {
+            string f = Path.Combine(rootDir, $"item_{i:00}.txt");
+            File.WriteAllText(f, $"DATA_{i:00}", new UTF8Encoding(false));
+            inputs.Add((f, $"/public_html/item_{i:00}.txt"));
+        }
+
+        using var cts = new CancellationTokenSource();
+        cts.Cancel();
+        bool promptCalledOnCancel = false;
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            FtpTransferEngine.ResolveAndConfirmUnknownLocalTargetsCoreAsync(
+                inputs,
+                _ => { promptCalledOnCancel = true; return Task.FromResult(true); },
+                "k", null, "s1", cts.Token));
+        Assert.False(promptCalledOnCancel);
+
+        // 2) All 12 targets (including #11 and #12!) are passed to confirmUnknownTargetsAsync without truncation!
+        IReadOnlyList<ResolvedUnknownLocalTargetInfo>? receivedList = null;
+        var (approvedJobs, approvedErrors, deferred) = await FtpTransferEngine.ResolveAndConfirmUnknownLocalTargetsCoreAsync(
+            inputs,
+            list => { receivedList = list; return Task.FromResult(true); },
+            "k", null, "s1", CancellationToken.None);
+
+        Assert.NotNull(receivedList);
+        Assert.Equal(12, receivedList!.Count);
+        Assert.Equal(12, approvedJobs.Count);
+        Assert.Empty(approvedErrors);
+        Assert.Empty(deferred);
+    }
+
+    [Fact]
+    public void RecoveryExportValidation_RejectsMinusTwoRegularFileCheckFailureBeforeAndAfterDownload()
+    {
+        // P2-06: -2 (regular-file verification failed) MUST throw IOException both before and after download;
+        // -1 (verified regular file, size unavailable) is distinguished and yields ServerSizeUnavailable_LocalSha256Only!
+        Assert.Throws<IOException>(() =>
+            FtpTransferEngine.ValidateExportCandidateKindBeforeDownload(-2, "/site/link.php"));
+        FtpTransferEngine.ValidateExportCandidateKindBeforeDownload(-1, "/site/nosize.php");
+        FtpTransferEngine.ValidateExportCandidateKindBeforeDownload(128, "/site/ok.php");
+
+        Assert.Throws<IOException>(() =>
+            FtpTransferEngine.ValidateExportCandidateAfterDownload(-2, 128, 128, DateTime.MinValue, DateTime.MinValue, "/site/link.php"));
+        Assert.Throws<IOException>(() =>
+            FtpTransferEngine.ValidateExportCandidateAfterDownload(128, -2, 128, DateTime.MinValue, DateTime.MinValue, "/site/link.php"));
+
+        Assert.Equal(
+            "ServerSizeUnavailable_LocalSha256Only",
+            FtpTransferEngine.ValidateExportCandidateAfterDownload(-1, -1, 128, DateTime.MinValue, DateTime.MinValue, "/site/nosize.php"));
+        Assert.Equal(
+            "RemoteSizeVerified",
+            FtpTransferEngine.ValidateExportCandidateAfterDownload(128, 128, 128, DateTime.MinValue, DateTime.MinValue, "/site/ok.php"));
+    }
+
+    [Fact]
+    public void LocalBackupIntegrityCheck_DetectsDeletedMovedTruncatedOrInaccessibleBackupFile()
+    {
+        // P2-07: IsExistingLocalBackupFileIntact detects missing, truncated/corrupted, or empty backup paths!
+        string bkDir = Path.Combine(_tempRoot, "p207_backup_intact");
+        Directory.CreateDirectory(bkDir);
+        string bkFile = Path.Combine(bkDir, "index.php");
+        File.WriteAllText(bkFile, "1234567890", new UTF8Encoding(false));
+
+        var validSnap = new BackupFileSnapshot(
+            "/index.php", RemoteExisted: true, RemoteSize: 10, RemoteModifiedUtc: DateTime.UtcNow,
+            BackupLocalPath: bkFile, RelativeBackupPath: "index.php", Sha256: new string('a', 64), RenamedForWindows: false);
+        Assert.True(FtpTransferEngine.IsExistingLocalBackupFileIntact(validSnap));
+
+        // 1) Size changed / truncated locally -> false (triggers re-backup!)
+        File.WriteAllText(bkFile, "SHORT", new UTF8Encoding(false));
+        Assert.False(FtpTransferEngine.IsExistingLocalBackupFileIntact(validSnap));
+
+        // 2) Backup file deleted / moved externally -> false!
+        File.Delete(bkFile);
+        Assert.False(FtpTransferEngine.IsExistingLocalBackupFileIntact(validSnap));
+
+        // 3) Empty BackupLocalPath when RemoteExisted=true -> false!
+        Assert.False(FtpTransferEngine.IsExistingLocalBackupFileIntact(validSnap with { BackupLocalPath = "" }));
+
+        // 4) RemoteExisted=false -> true (no prior backup file expected)
+        Assert.True(FtpTransferEngine.IsExistingLocalBackupFileIntact(validSnap with { RemoteExisted = false, BackupLocalPath = "" }));
+    }
+
+    [Fact]
+    public void Installer_ManifestWithoutFtpdxExecutable_IsNotAcceptedAsOfficialInstallDirEvenWithDeferredMeta()
+    {
+        // P2-05 security check: unrelated install_manifest.txt that does NOT list FTPDX.exe / FTPDX_Uninstaller.exe
+        // MUST NOT pass IsOfficialFtpdxInstallDir!
+        string dir = Path.Combine(_tempRoot, "p205_bogus_manifest");
+        Directory.CreateDirectory(dir);
+        string uninstExe = Path.Combine(dir, "FTPDX_Uninstaller.exe");
+        File.WriteAllText(uninstExe, "BIN", new UTF8Encoding(false));
+        Assert.True(InstallerEngine.TryPrepareDeferredCleanupMetadata(uninstExe, dir, out _, out _));
+        File.WriteAllText(Path.Combine(dir, "install_manifest.txt"), "unrelated_app.exe\nreadme.txt\n", new UTF8Encoding(false));
+
+        Assert.False(InstallerEngine.IsOfficialFtpdxInstallDir(dir));
+        Assert.Throws<InvalidOperationException>(() =>
+            InstallerEngine.ValidateTargetDirectoryForInstall(dir, isJapanese: false));
     }
 }
 

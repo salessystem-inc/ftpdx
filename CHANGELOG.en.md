@@ -1,3 +1,19 @@
+## [v0.7.26] - 2026-12-08
+
+### Security & Critical Fixes (All 2 P1 Findings)
+- **[P1-01] Propagated backup-check `NotFound` accurately and invalidated individual overwrite approval on disappearance (`FtpTransferEngine.cs`)**:
+  - Changed `VerifyOrRebackupBeforeOverwriteAsync` to return `RemoteFileExistence?` (`null` when backup disabled), cleared `approvedForExistingOverwrite` whenever `NotFound` is observed, and unified approval + backup verification in `EvaluateBeforeCommitSwapCoreAsync` so a newly appearing file after disappearance always triggers fresh approval and re-backup.
+- **[P1-02] Verified `MAIN` remains `NotFound` after `MAIN -> OLD` staging and immediately before final `TEMP -> MAIN` rename (`FtpTransferEngine.cs`)**:
+  - When `MAIN` unexpectedly becomes `Exists`, `DirectoryConflict`, or `Unknown` after staging, `ExecuteSafeUploadCoreAsync` blocks both final rename and forced rollback, preserving `MAIN`, `OLD`, and `TEMP` safely in `ManualReviewRequired`.
+
+### Fixed & Improved (All 5 P2 Findings + GitHub Actions CI Fixes + 241 xUnit Test Cases)
+- **[P2-03 / P2-04]** Moved `ResolveAndConfirmUnknownLocalTargetsCoreAsync` onto background `Task.Run` using `EnumerateLocalDirectoryExplicit`, stopped swallowing `OperationCanceledException`, froze the exact approved `TransferJob` list without re-scanning after approval, and replaced the 10-item truncated `MessageBox` in `MainForm.cs` with a scrollable dialog displaying all targets and scan error counts.
+- **[P2-05 / CI Fix]** Verified `install_manifest.txt` consistency (`ManifestMentionsFtpdxExecutable`) alongside SHA-256-verified deferred cleanup metadata in `IsOfficialFtpdxInstallDir` / `CleanupVerifiedOrphanedTxTempFilesUnlocked`, and tested both Windows-registered and unregistered uninstall crash scenarios (`installer/InstallerEngine.cs`).
+- **[P2-06]** Distinguished `-2` (regular-file verification failure) from `-1` (size unavailable) before and after downloading recovery candidates (`ValidateExportCandidateKindBeforeDownload` / `ValidateExportCandidateAfterDownload`) (`FtpTransferEngine.cs`).
+- **[P2-07]** Verified local backup file existence, readability, and size (`IsExistingLocalBackupFileIntact`) right before overwrite in `VerifyOrRebackupBeforeOverwriteAsync`, triggering re-backup or safe abort if the local backup vanished or became inaccessible (`FtpTransferEngine.cs`).
+- **[CI / Auto-Recovery & Warnings]** Fixed `RecoverSinglePendingUploadCoreAsync` to transition `Swapped` / `OldCleanupPending` with both `MAIN` and `OLD` `NotFound` to `ManualReviewRequired`, and eliminated all 4 CS8604 nullable warnings in `SafetyAndRecoveryTests.cs`.
+- **[Tests]** Expanded `tests/FTPDX.Tests/SafetyAndRecoveryTests.cs` to 138 `[Fact]` + 9 `[Theory]` methods (241 test cases).
+
 ## [v0.7.25] - 2026-12-08
 
 ### Security & Critical Fixes (All 3 P1 Findings)

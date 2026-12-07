@@ -323,6 +323,9 @@ public static class LocalizationManager
         ["msg.confirm_unknown_targets_body"] = "選択時点で種類を確認できなかった {0} 件の対象が、送信開始時点で以下の実体として検出されました。\n意図しないフォルダ全体送信を防ぐため、送信範囲を確認のうえ続行しますか？\n\n{1}",
         ["msg.unknown_target_dir_item"] = "[フォルダ] {0}（配下 {1:N0} ファイル / 合計 {2}）",
         ["msg.unknown_target_file_item"] = "[ファイル] {0}（{1}）",
+        ["msg.unknown_target_scan_err_suffix"] = "[探索エラー {0:N0} 件]",
+        ["msg.confirm_unknown_targets_summary"] = "対象合計: {0:N0} 件 / 確定送信ファイル: {1:N0} 件 / 合計サイズ: {2}",
+        ["msg.confirm_unknown_targets_scan_err_warn"] = "※ 探索エラーが {0:N0} 件発生しています（アクセス拒否等で未探索の項目があるため、表示件数は確定済みの範囲のみです）。",
         ["preview.title_upload"] = "FTPDX - アップロード プレビュー",
         ["preview.title_download"] = "FTPDX - ダウンロード プレビュー",
         ["preview.summary_upload"] = "方向: アップロード (ローカル → リモート)\n送信先リモート: {0}\n上位対象: {1:N0} 件 / 総ファイル数: {2:N0} 件 / 合計サイズ: {3}",
@@ -689,6 +692,9 @@ public static class LocalizationManager
         ["msg.confirm_unknown_targets_body"] = "{0} target(s) whose type could not be verified when selected were resolved as follows.\nTo prevent unintended folder-wide uploads, review the scope before continuing:\n\n{1}",
         ["msg.unknown_target_dir_item"] = "[Folder] {0} ({1:N0} files / {2} total)",
         ["msg.unknown_target_file_item"] = "[File] {0} ({1})",
+        ["msg.unknown_target_scan_err_suffix"] = "[{0:N0} scan error(s)]",
+        ["msg.confirm_unknown_targets_summary"] = "Targets: {0:N0} / Confirmed files to upload: {1:N0} / Total size: {2}",
+        ["msg.confirm_unknown_targets_scan_err_warn"] = "Note: {0:N0} scan error(s) occurred (counts reflect only confirmed accessible items).",
         ["preview.title_upload"] = "FTPDX - Upload Preview",
         ["preview.title_download"] = "FTPDX - Download Preview",
         ["preview.summary_upload"] = "Direction: Upload (Local → Remote)\nDestination Remote: {0}\nTop-level items: {1:N0} / Total files: {2:N0} / Total size: {3}",
@@ -1055,7 +1061,7 @@ public static class LocalizationManager
             Code = "xx-XX",
             Name = "Your Language Name",
             Author = "Your Name",
-            Version = "0.7.25",
+            Version = "0.7.26",
             Strings = new Dictionary<string, string>(baseDict, StringComparer.Ordinal)
         };
 
