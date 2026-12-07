@@ -110,6 +110,7 @@ public sealed class SafetyAndRecoveryTests : IDisposable
         DownloadPathOwnershipMap.CompactThresholdOverride = null;
         DownloadPathOwnershipMap.InvalidateInMemoryCache();
         LocalPathCanonicalizer.OverrideForTest = null;
+        DownloadPathOwnershipMap.LegacyBackupCopyOverrideForTest = null;
         InstallerEngine.UserDataDirOverride = null;
         InstallerEngine.WindowsIntegrationOverride = null;
         InstallerEngine.QuarantineRootOverride = null;
@@ -2867,11 +2868,11 @@ public sealed class SafetyAndRecoveryTests : IDisposable
         var conn = new FtpConnectionInfo("ftp.example.com", 21, "u", "p");
 
         // Case 1: User cancellation while job[0] is InProgress and job[1..2] are Pending
-        var statesCancel = new[]
+        var statesCancel = new ConcurrentDictionary<int, FtpTransferEngine.JobLifecycleState>
         {
-            FtpTransferEngine.JobLifecycleState.InProgress,
-            FtpTransferEngine.JobLifecycleState.Pending,
-            FtpTransferEngine.JobLifecycleState.Pending
+            [0] = FtpTransferEngine.JobLifecycleState.InProgress,
+            [1] = FtpTransferEngine.JobLifecycleState.Pending,
+            [2] = FtpTransferEngine.JobLifecycleState.Pending
         };
         var canceledItems = new List<FailedTransferItem>();
         var failuresCancel = new ConcurrentBag<FailedTransferItem>();
@@ -2885,11 +2886,11 @@ public sealed class SafetyAndRecoveryTests : IDisposable
         Assert.False(canceledItems[2].Job.RequireNonOverwriteOnRetry);
 
         // Case 2: Auth-fatal interruption on another worker
-        var statesAuth = new[]
+        var statesAuth = new ConcurrentDictionary<int, FtpTransferEngine.JobLifecycleState>
         {
-            FtpTransferEngine.JobLifecycleState.Pending,
-            FtpTransferEngine.JobLifecycleState.InProgress,
-            FtpTransferEngine.JobLifecycleState.Completed
+            [0] = FtpTransferEngine.JobLifecycleState.Pending,
+            [1] = FtpTransferEngine.JobLifecycleState.InProgress,
+            [2] = FtpTransferEngine.JobLifecycleState.Completed
         };
         var canceledAuth = new List<FailedTransferItem>();
         var failuresAuth = new ConcurrentBag<FailedTransferItem>();
@@ -2926,7 +2927,7 @@ public sealed class SafetyAndRecoveryTests : IDisposable
             EnsureConnectedAsync = _ => Task.CompletedTask,
             CheckMainExistsAsync = (_, _) => Task.FromResult(RemoteFileExistence.Exists),
             GetVerifiedRemoteSizeAsync = (_, _) => Task.FromResult(50L),
-            ConfirmOldStagedAsync = (_, _) => Task.FromResult(OldStageConfirmation.NotStaged),
+            ConfirmOldStagedAsync = (_, _) => Task.FromResult(OldStageConfirmation.ConfirmedNotStaged),
             DeleteOldAndVerifyGoneAsync = (_, _) => Task.FromResult(true),
             TryRollbackOldAsync = (_, _, _) => Task.FromResult(RollbackOutcome.Restored),
             IsMainConfirmedPresentAsync = _ => Task.FromResult(true),
@@ -3077,6 +3078,323 @@ public sealed class SafetyAndRecoveryTests : IDisposable
         Assert.Equal(250L, observedRollbackOrLiveSize);
         Assert.True(oldDeleted);
         Assert.Empty(UploadRecoveryJournal.LoadForResourceStrict(resKey));
+    }
+
+    [Fact]
+    public void DownloadOwnership_MigratesAuthenticV0716PreCompaction_NoBaseJsonAnd3FieldGen()
+    {
+        // P1-02: Authentic v0.7.16 fresh install before compaction: NO base JSON, 3-field .gen "1|0|1", G=1 Seq=1..2 WAL!
+        string mapDir = DownloadPathOwnershipMap.MapDirectoryOverride!;
+        Directory.CreateDirectory(mapDir);
+        string dlRoot = Path.Combine(_tempRoot, "dl_v0716_pre_nobase");
+        Directory.CreateDirectory(dlRoot);
+        string f1 = Path.Combine(dlRoot, "a.csv");
+
+        string walFixture =
+            JsonSerializer.Serialize(new DownloadOwnershipWalRecord { Op = "S", K = f1, S = "srv|21|u|/a.csv", C = false, P = "", G = 1, Seq = 1 }) + "\n" +
+            JsonSerializer.Serialize(new DownloadOwnershipWalRecord { Op = "S", K = f1, S = "srv|21|u|/a.csv", C = true, P = "", G = 1, Seq = 2 }) + "\n";
+        File.WriteAllText(DownloadPathOwnershipMap.WalFilePath, walFixture, new UTF8Encoding(false));
+        File.WriteAllText(DownloadPathOwnershipMap.GenFilePath, "1|0|1\n", new UTF8Encoding(false));
+        DownloadPathOwnershipMap.InvalidateInMemoryCache();
+
+        var migrated = DownloadPathOwnershipMap.LoadSnapshotStrict();
+        Assert.Single(migrated);
+        Assert.Equal("srv|21|u|/a.csv", DownloadPathOwnershipMap.TryGetConfirmedOwnerStrict(f1));
+        Assert.True(File.Exists(DownloadPathOwnershipMap.MapFilePath));
+        Assert.False(File.Exists(DownloadPathOwnershipMap.WalFilePath));
+        Assert.Equal("2|2|2|0", File.ReadAllText(DownloadPathOwnershipMap.GenFilePath, Encoding.UTF8).Trim());
+    }
+
+    [Fact]
+    public void DownloadOwnership_MigratesAuthenticV0716PreCompaction_LegacyFlatBaseAnd3FieldGen()
+    {
+        // P1-02: Authentic v0.7.16 upgraded from v0.7.14 before compaction: flat base JSON + G=1 WAL + 3-field .gen "1|0|1"
+        string mapDir = DownloadPathOwnershipMap.MapDirectoryOverride!;
+        Directory.CreateDirectory(mapDir);
+        string dlRoot = Path.Combine(_tempRoot, "dl_v0716_pre_flatbase");
+        Directory.CreateDirectory(dlRoot);
+        string fBase = Path.Combine(dlRoot, "old.csv");
+        string fWal = Path.Combine(dlRoot, "added.csv");
+
+        string flatBase = JsonSerializer.Serialize(new Dictionary<string, object>
+        {
+            [fBase] = new { SourceKey = "srv|21|u|/old.csv", Confirmed = true, PreviousSourceKey = "" }
+        });
+        string walFixture =
+            JsonSerializer.Serialize(new DownloadOwnershipWalRecord { Op = "S", K = fWal, S = "srv|21|u|/added.csv", C = true, P = "", G = 1, Seq = 1 }) + "\n";
+        File.WriteAllText(DownloadPathOwnershipMap.MapFilePath, flatBase, new UTF8Encoding(false));
+        File.WriteAllText(DownloadPathOwnershipMap.WalFilePath, walFixture, new UTF8Encoding(false));
+        File.WriteAllText(DownloadPathOwnershipMap.GenFilePath, "1|0|1\n", new UTF8Encoding(false));
+        DownloadPathOwnershipMap.InvalidateInMemoryCache();
+
+        var migrated = DownloadPathOwnershipMap.LoadSnapshotStrict();
+        Assert.Equal(2, migrated.Count);
+        Assert.Equal("srv|21|u|/old.csv", DownloadPathOwnershipMap.TryGetConfirmedOwnerStrict(fBase));
+        Assert.Equal("srv|21|u|/added.csv", DownloadPathOwnershipMap.TryGetConfirmedOwnerStrict(fWal));
+        Assert.True(File.Exists(DownloadPathOwnershipMap.MapFilePath + ".legacy.bak"));
+        Assert.True(File.Exists(DownloadPathOwnershipMap.WalFilePath + ".legacy.bak"));
+    }
+
+    [Fact]
+    public void DownloadOwnership_LegacyWalDeleteOnUncKey_DoesNotDeleteConfirmedZDriveOwnershipBeforeCanonicalization()
+    {
+        // P1-03: Exact review scenario:
+        // Base has Z:\report.csv (Confirmed=true). Legacy WAL reserves \\NAS\share\report.csv and then DELETES it (Op="D").
+        // Because legacy WAL is applied with RAW keys BEFORE canonicalization, Z:\report.csv MUST survive and canonicalize to \\NAS\share\report.csv!
+        string simUnc = Path.Combine(_tempRoot, "p103_unc");
+        string simZ = Path.Combine(_tempRoot, "p103_z");
+        Directory.CreateDirectory(simUnc);
+        Directory.CreateDirectory(simZ);
+
+        LocalPathCanonicalizer.OverrideForTest = p =>
+            p.StartsWith(simZ, StringComparison.OrdinalIgnoreCase)
+                ? simUnc + p[simZ.Length..]
+                : p;
+
+        string mapDir = DownloadPathOwnershipMap.MapDirectoryOverride!;
+        Directory.CreateDirectory(mapDir);
+
+        string pathZ = Path.Combine(simZ, "report.csv");
+        string pathUnc = Path.Combine(simUnc, "report.csv");
+
+        string baseJson = JsonSerializer.Serialize(new Dictionary<string, object>
+        {
+            [pathZ] = new { SourceKey = "srv|21|u|/report.csv", Confirmed = true, PreviousSourceKey = "" }
+        });
+        string walJson =
+            JsonSerializer.Serialize(new { Op = "S", K = pathUnc, S = "srv|21|u|/report.csv", C = false, P = "" }) + "\n" +
+            JsonSerializer.Serialize(new { Op = "D", K = pathUnc, S = "", C = false, P = "" }) + "\n";
+
+        File.WriteAllText(DownloadPathOwnershipMap.MapFilePath, baseJson, new UTF8Encoding(false));
+        File.WriteAllText(DownloadPathOwnershipMap.WalFilePath, walJson, new UTF8Encoding(false));
+        DownloadPathOwnershipMap.InvalidateInMemoryCache();
+
+        var migrated = DownloadPathOwnershipMap.LoadSnapshotStrict();
+        Assert.Single(migrated);
+        Assert.Equal("srv|21|u|/report.csv", DownloadPathOwnershipMap.TryGetConfirmedOwnerStrict(pathUnc));
+        Assert.Equal("srv|21|u|/report.csv", DownloadPathOwnershipMap.TryGetConfirmedOwnerStrict(pathZ));
+    }
+
+    [Fact]
+    public void DownloadOwnership_Schema2LegacyNasKeys_AreCanonicalizedAfterHashVerify_AndWhenNasComesBackOnline()
+    {
+        // P1-04: SchemaVersion=2 base JSON (from v0.7.16 compacted OR migrated while NAS was offline) containing Z:\report.csv ->
+        // Once NAS is online, LoadSnapshotStrict verifies SHA-256 first, then canonicalizes Z:\ -> \\NAS\share\, bumps generation & saves new SHA-256!
+        string simUnc = Path.Combine(_tempRoot, "p104_unc");
+        string simZ = Path.Combine(_tempRoot, "p104_z");
+        Directory.CreateDirectory(simUnc);
+        Directory.CreateDirectory(simZ);
+
+        string mapDir = DownloadPathOwnershipMap.MapDirectoryOverride!;
+        Directory.CreateDirectory(mapDir);
+
+        string pathZ = Path.Combine(simZ, "report.csv");
+        string pathUnc = Path.Combine(simUnc, "report.csv");
+
+        // Phase 1: Simulate NAS offline (identity canonicalizer) -> saved in SchemaVersion=2 with raw Z:\ key
+        LocalPathCanonicalizer.OverrideForTest = p => p;
+        DownloadPathOwnershipMap.RecordOwner(pathZ, "srv|21|u|/report.csv");
+        DownloadPathOwnershipMap.CompactNowStrict();
+        Assert.True(DownloadPathOwnershipMap.LoadSnapshotStrict().ContainsKey(pathZ));
+
+        // Phase 2: NAS comes back online (Z:\ now maps to \\NAS\share\)
+        LocalPathCanonicalizer.OverrideForTest = p =>
+            p.StartsWith(simZ, StringComparison.OrdinalIgnoreCase)
+                ? simUnc + p[simZ.Length..]
+                : p;
+        DownloadPathOwnershipMap.InvalidateInMemoryCache();
+
+        var reloaded = DownloadPathOwnershipMap.LoadSnapshotStrict();
+        Assert.Single(reloaded);
+        Assert.True(reloaded.ContainsKey(pathUnc));
+        Assert.Equal("srv|21|u|/report.csv", DownloadPathOwnershipMap.TryGetConfirmedOwnerStrict(pathUnc));
+        Assert.Equal("srv|21|u|/report.csv", DownloadPathOwnershipMap.TryGetConfirmedOwnerStrict(pathZ));
+    }
+
+    [Fact]
+    public void DownloadOwnership_LegacyMigrationBackupFailure_AbortsWithoutModifyingOriginalFiles()
+    {
+        // P2-05: If .legacy.bak backup creation fails, migration MUST abort and leave original files intact!
+        string mapDir = DownloadPathOwnershipMap.MapDirectoryOverride!;
+        Directory.CreateDirectory(mapDir);
+        string dlRoot = Path.Combine(_tempRoot, "p205_bak_fail");
+        Directory.CreateDirectory(dlRoot);
+        string f1 = Path.Combine(dlRoot, "a.csv");
+
+        string origBase = JsonSerializer.Serialize(new Dictionary<string, object>
+        {
+            [f1] = new { SourceKey = "srv|21|u|/a.csv", Confirmed = true, PreviousSourceKey = "" }
+        });
+        File.WriteAllText(DownloadPathOwnershipMap.MapFilePath, origBase, new UTF8Encoding(false));
+        DownloadPathOwnershipMap.InvalidateInMemoryCache();
+        DownloadPathOwnershipMap.LegacyBackupCopyOverrideForTest = (_, _) => throw new IOException("Simulated disk full during backup");
+
+        Assert.Throws<NonRetryableTransferException>(() => DownloadPathOwnershipMap.LoadSnapshotStrict());
+        // Original base JSON untouched, no .gen created
+        Assert.Equal(origBase, File.ReadAllText(DownloadPathOwnershipMap.MapFilePath, Encoding.UTF8));
+        Assert.False(File.Exists(DownloadPathOwnershipMap.GenFilePath));
+    }
+
+    [Fact]
+    public void DownloadOwnership_LegacyMigrationCrashBeforeGenOrBeforeWalDelete_ResumesCleanly()
+    {
+        // P2-05: Simulate crash AFTER writing SchemaVersion=2 base JSON (with MigratedLegacyWalSha256)
+        // and BEFORE writing .gen sidecar / deleting old v0.7.15 WAL -> next startup MUST recover cleanly!
+        string mapDir = DownloadPathOwnershipMap.MapDirectoryOverride!;
+        Directory.CreateDirectory(mapDir);
+        string dlRoot = Path.Combine(_tempRoot, "p205_crash_resume");
+        Directory.CreateDirectory(dlRoot);
+        string f1 = Path.Combine(dlRoot, "a.csv");
+
+        string oldWal = JsonSerializer.Serialize(new { Op = "S", K = f1, S = "srv|21|u|/a.csv", C = true, P = "" }) + "\n";
+        byte[] oldWalBytes = new UTF8Encoding(false).GetBytes(oldWal);
+        string walSha = Convert.ToHexString(SHA256.HashData(oldWalBytes)).ToLowerInvariant();
+
+        var entries = new Dictionary<string, DownloadOwnershipEntry>(StringComparer.OrdinalIgnoreCase)
+        {
+            [DownloadPathOwnershipMap.NormalizeLocalKey(f1)] = new DownloadOwnershipEntry { SourceKey = "srv|21|u|/a.csv", Confirmed = true }
+        };
+        var doc = new DownloadOwnershipBaseDocument
+        {
+            SchemaVersion = 2,
+            Generation = 1,
+            BaseSeq = 0,
+            EntriesSha256 = DownloadPathOwnershipMap.ComputeEntriesSha256(entries),
+            MigratedLegacyWalSha256 = walSha,
+            Entries = entries
+        };
+
+        // Case A: Crash after base JSON write, BEFORE .gen write and BEFORE old WAL delete
+        File.WriteAllText(DownloadPathOwnershipMap.MapFilePath, JsonSerializer.Serialize(doc), new UTF8Encoding(false));
+        File.WriteAllBytes(DownloadPathOwnershipMap.WalFilePath, oldWalBytes);
+        DownloadPathOwnershipMap.InvalidateInMemoryCache();
+
+        var resumedA = DownloadPathOwnershipMap.LoadSnapshotStrict();
+        Assert.Single(resumedA);
+        Assert.True(File.Exists(DownloadPathOwnershipMap.GenFilePath));
+        Assert.False(File.Exists(DownloadPathOwnershipMap.WalFilePath));
+
+        // Case B: Crash after .gen write, BEFORE old WAL delete
+        File.WriteAllBytes(DownloadPathOwnershipMap.WalFilePath, oldWalBytes);
+        DownloadPathOwnershipMap.InvalidateInMemoryCache();
+        var resumedB = DownloadPathOwnershipMap.LoadSnapshotStrict();
+        Assert.Single(resumedB);
+        Assert.False(File.Exists(DownloadPathOwnershipMap.WalFilePath));
+    }
+
+    [Fact]
+    public void DownloadOwnership_MissingGenSidecarWithPopulatedSchema2Base_FailsClosedAgainstRollback()
+    {
+        // P2-06: Base-only restore (SchemaVersion=2 base JSON with entries, NO .gen sidecar, NO matching migration WAL) -> MUST FAIL CLOSED!
+        string dlRoot = Path.Combine(_tempRoot, "p206_missing_gen");
+        Directory.CreateDirectory(dlRoot);
+        string f1 = Path.Combine(dlRoot, "a.csv");
+        File.WriteAllText(f1, "A", new UTF8Encoding(false));
+
+        DownloadPathOwnershipMap.RecordOwner(f1, "srv|21|u|/a.csv");
+        DownloadPathOwnershipMap.CompactNowStrict();
+        Assert.True(File.Exists(DownloadPathOwnershipMap.GenFilePath));
+
+        // Delete .gen sidecar (simulating restoring only download_path_map.json from an older backup)
+        File.Delete(DownloadPathOwnershipMap.GenFilePath);
+        DownloadPathOwnershipMap.InvalidateInMemoryCache();
+
+        Assert.Throws<NonRetryableTransferException>(() => DownloadPathOwnershipMap.LoadSnapshotStrict());
+    }
+
+    [Fact]
+    public async Task ManualRecovery_CloseWhenAllGone_UnlocksOnlyWhenEveryCandidateIsNotFound()
+    {
+        // P2-07: Production ResolveRecoveryCloseWhenAllGoneCoreAsync:
+        // 1) Refuses if any candidate is Exists
+        // 2) Refuses if any candidate is Unknown
+        // 3) Removes journal lock when main AND all auxiliary candidates are confirmed NotFound
+        const string resKey = "ftp.example.com|21|u";
+        var entry = new UploadJournalEntry
+        {
+            Id = "p207-empty-recovery",
+            ResourceKey = resKey,
+            SiteKey = "ftp.example.com|21|u|2",
+            Host = "ftp.example.com",
+            Port = 21,
+            User = "u",
+            RemotePath = "/newfile.php",
+            TempRemotePath = "/._ftpdx_temp.ftpdxtmp",
+            OldRemotePath = "/._ftpdx_old.ftpdxold",
+            State = UploadJournalState.ManualReviewRequired
+        };
+        UploadRecoveryJournal.RegisterNewStrict(entry);
+        UploadRecoveryJournal.ReleaseClaimStrict(entry.Id);
+
+        // 1) Temp still Exists -> throws IOException, lock preserved
+        await Assert.ThrowsAsync<IOException>(() =>
+            FtpTransferEngine.ResolveRecoveryCloseWhenAllGoneCoreAsync(
+                entry.Id, "sess1", resKey,
+                (p, _, _) => Task.FromResult(p == entry.TempRemotePath ? RemoteFileExistence.Exists : RemoteFileExistence.NotFound),
+                _ => { }, CancellationToken.None));
+        Assert.Single(UploadRecoveryJournal.LoadForResourceStrict(resKey));
+
+        // 2) Main is Unknown -> throws IOException, lock preserved
+        await Assert.ThrowsAsync<IOException>(() =>
+            FtpTransferEngine.ResolveRecoveryCloseWhenAllGoneCoreAsync(
+                entry.Id, "sess1", resKey,
+                (p, _, _) => Task.FromResult(p == entry.RemotePath ? RemoteFileExistence.Unknown : RemoteFileExistence.NotFound),
+                _ => { }, CancellationToken.None));
+        Assert.Single(UploadRecoveryJournal.LoadForResourceStrict(resKey));
+
+        // 3) Main and ALL auxiliaries confirmed NotFound -> unlocks cleanly!
+        await FtpTransferEngine.ResolveRecoveryCloseWhenAllGoneCoreAsync(
+            entry.Id, "sess1", resKey,
+            (_, _, _) => Task.FromResult(RemoteFileExistence.NotFound),
+            _ => { }, CancellationToken.None);
+        Assert.Empty(UploadRecoveryJournal.LoadForResourceStrict(resKey));
+    }
+
+    [Fact]
+    public async Task SafeUploadCore_RollbackOutcomeUnknown_TransitionsToManualReviewRequiredAndThrowsCommitStateUnknown()
+    {
+        // Regression test for RollbackOutcome.Unknown (CS0117 fix) on real ExecuteSafeUploadCoreAsync!
+        string upRoot = Path.Combine(_tempRoot, "up_rb_unknown");
+        Directory.CreateDirectory(upRoot);
+        string localSrc = Path.Combine(upRoot, "cfg.php");
+        File.WriteAllText(localSrc, "NEW_CFG", new UTF8Encoding(false));
+        var conn = new FtpConnectionInfo("ftp.example.com", 21, "u", "p");
+        string resKey = FtpTransferEngine.BuildResourceKey(conn.Host, conn.Port, conn.User);
+
+        int renameCount = 0;
+        var ops = new FtpTransferEngine.SafeUploadRemoteOps
+        {
+            GetInitialOriginalSizeAsync = (_, _) => Task.FromResult(50L),
+            UploadTempAsync = (_, _, _) => Task.FromResult(FtpStatus.Success),
+            VerifyUploadedTempSizeAsync = (_, _, _) => Task.FromResult(7L),
+            RenameAsync = (_, _, _) =>
+            {
+                renameCount++;
+                if (renameCount == 1) throw new IOException("550 Direct rename rejected");
+                if (renameCount == 2) return Task.CompletedTask; // main -> old succeeds
+                throw new IOException("Connection dropped during temp -> main");
+            },
+            VerifyDirectSwapOutcomeAsync = (_, _, _) =>
+                Task.FromResult(renameCount == 1 ? (false, true) : (false, false)),
+            EnsureConnectedAsync = _ => Task.CompletedTask,
+            CheckMainExistsAsync = (_, _) => Task.FromResult(RemoteFileExistence.Exists),
+            GetVerifiedRemoteSizeAsync = (_, _) => Task.FromResult(50L),
+            ConfirmOldStagedAsync = (_, _) => Task.FromResult(OldStageConfirmation.ConfirmedStaged),
+            DeleteOldAndVerifyGoneAsync = (_, _) => Task.FromResult(false),
+            TryRollbackOldAsync = (_, _, _) => Task.FromResult(RollbackOutcome.Unknown),
+            IsMainConfirmedPresentAsync = _ => Task.FromResult(false),
+            TryDeleteTempWithReconnectAsync = _ => Task.FromResult(false)
+        };
+
+        var ex = await Assert.ThrowsAsync<NonRetryableTransferException>(() =>
+            FtpTransferEngine.ExecuteSafeUploadCoreAsync(
+                conn, "sess_rb", localSrc, "/cfg.php", 7, ops,
+                beforeCommitSwapAsync: null, _ => { }, CancellationToken.None));
+
+        Assert.Equal(SafeUploadOutcome.CommitStateUnknown, ex.Outcome);
+        var saved = UploadRecoveryJournal.LoadForResourceStrict(resKey);
+        Assert.Single(saved);
+        Assert.Equal(UploadJournalState.ManualReviewRequired, saved[0].State);
     }
 }
 

@@ -15,7 +15,7 @@ namespace FTPDX;
 
 public class MainForm : Form
 {
-    private const string AppVersion = "v0.7.17";
+    private const string AppVersion = "v0.7.18";
 
     private readonly FtpTransferEngine _engine = new();
     private CancellationTokenSource? _transferCts;
@@ -3672,12 +3672,13 @@ public class MainForm : Form
         var btnDeleteSelected = CreateButton(T("recovery.btn_delete_selected"), padH: 10);
         var btnKeepMain = CreateButton(T("recovery.btn_keep_main"), bold: true, padH: 10);
         var btnKeepAllUnlock = CreateButton(T("recovery.btn_keep_all_unlock"), padH: 10);
+        var btnFinishEmptyRecovery = CreateButton(T("recovery.btn_close_all_gone"), padH: 10);
         var btnClose = CreateButton(T("common.close"), padH: 12);
         btnClose.Click += (_, _) => form.Close();
 
         btnBar.Controls.AddRange(new Control[]
         {
-            btnInspect, btnDownloadCand, btnRestoreSelected, btnDeleteSelected, btnKeepMain, btnKeepAllUnlock, btnClose
+            btnInspect, btnDownloadCand, btnRestoreSelected, btnDeleteSelected, btnKeepMain, btnKeepAllUnlock, btnFinishEmptyRecovery, btnClose
         });
 
         FtpTransferEngine.RecoveryRemoteStatus? currentLiveStatus = null;
@@ -3728,6 +3729,11 @@ public class MainForm : Form
                 !anyUnknown;
             btnKeepAllUnlock.Enabled = !dialogBusy && st != null &&
                 st.MainExistence == RemoteFileExistence.Exists;
+            // P2-07: 本ファイルおよび全補助候補がすべて確実に NotFound（Exists/Unknown ゼロ）の場合のみロック解除を許可
+            btnFinishEmptyRecovery.Enabled = !dialogBusy && st != null &&
+                st.MainExistence == RemoteFileExistence.NotFound &&
+                !anyExists &&
+                !anyUnknown;
             btnClose.Enabled = !dialogBusy;
 
             ThemeManager.StyleButton(btnInspect, _theme);
@@ -3736,6 +3742,7 @@ public class MainForm : Form
             ThemeManager.StyleButton(btnDeleteSelected, _theme, _theme.AccentDanger);
             ThemeManager.StyleButton(btnKeepMain, _theme, _theme.AccentPrimary);
             ThemeManager.StyleButton(btnKeepAllUnlock, _theme, _theme.AccentSuccess);
+            ThemeManager.StyleButton(btnFinishEmptyRecovery, _theme, _theme.AccentSuccess);
             ThemeManager.StyleButton(btnClose, _theme);
         }
 
@@ -4034,6 +4041,37 @@ public class MainForm : Form
             try
             {
                 await _engine.ResolveRecoveryKeepAllUnlockAsync(e.Id, EnqueueLog, CancellationToken.None, expectedUpdated, expectedMeta);
+                if (!form.IsDisposed) ReloadList();
+                await LoadRemoteDirectoryAsync(_currentRemotePath);
+            }
+            catch (Exception ex)
+            {
+                InvalidateAndRefreshAfterRecoveryFailure();
+                MessageBox.Show(form, ex.Message, T("recovery.title"), MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+            finally
+            {
+                SetDialogBusy(false);
+            }
+        };
+
+        btnFinishEmptyRecovery.Click += async (_, _) =>
+        {
+            var e = GetSelectedEntry();
+            if (e == null) return;
+            if (MessageBox.Show(
+                form,
+                T("recovery.confirm_close_all_gone", e.RemotePath),
+                T("recovery.title"),
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Question,
+                MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
+
+            string? expectedUpdated = currentLiveStatus?.Entry.UpdatedAtUtc ?? e.UpdatedAtUtc;
+            SetDialogBusy(true);
+            try
+            {
+                await _engine.ResolveRecoveryCloseWhenAllGoneAsync(e.Id, EnqueueLog, CancellationToken.None, expectedUpdated);
                 if (!form.IsDisposed) ReloadList();
                 await LoadRemoteDirectoryAsync(_currentRemotePath);
             }

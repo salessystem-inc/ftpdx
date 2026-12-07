@@ -5,8 +5,9 @@
 # FTPDX System Specification
 
 - **Product**: FTPDX
-- **Version**: v0.7.17
+- **Version**: v0.7.18
 - **Author**: salessystem-inc
+- **Official Website**: https://ftpdx.jp/
 - **Repository**: https://github.com/salessystem-inc/ftpdx
 - **Target OS**: Windows 10 / Windows 11 (x64 / ARM64 / x86)
 - **License**: MIT License
@@ -37,7 +38,7 @@ Traditional Windows FTP clients (such as FFFTP) frequently encounter operational
 | Localization | Built-in `ja` / `en` + external JSON language packs (`lang\*.json`, `%AppData%\FTPDX\lang\*.json`) |
 | Build Pipeline | Single-click `.bat` with auto OS arch detection, auto `.NET 8 SDK` installation, and single-file `.exe` publish |
 | CI/CD | GitHub Actions (`windows-latest`) automated build & tagged release packaging |
-| Distribution | Portable EXE (`dist\FTPDX.exe`, `dist-standalone\FTPDX.exe`) and native Windows Setup Installer EXE (`dist-installer\FTPDX_Setup_v0.7.17.exe`, `dist-installer-standalone\FTPDX_Setup_v0.7.17_standalone.exe`) |
+| Distribution | Portable EXE (`dist\FTPDX.exe`, `dist-standalone\FTPDX.exe`) and native Windows Setup Installer EXE (`dist-installer\FTPDX_Setup_v0.7.18.exe`, `dist-installer-standalone\FTPDX_Setup_v0.7.18_standalone.exe`) |
 
 ---
 
@@ -144,7 +145,7 @@ All user settings, encrypted bookmarks, and imported language packs are stored a
   "code": "fr",
   "name": "Français",
   "author": "Contributor Name",
-  "version": "0.7.17",
+  "version": "0.7.18",
   "strings": {
     "menu.conn": "&Connexion"
   }

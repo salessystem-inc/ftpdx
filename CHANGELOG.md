@@ -1,3 +1,21 @@
+## [v0.7.18] - 2026-12-07
+
+### Build Fixes (P0 / GitHub Actions CI: 2件全件修正)
+- **【P0-01 / CS1503】`CollectUnfinishedJobsWithSafetyFlags` の引数型不一致を修正 (`FtpTransferEngine.cs` / `tests/FTPDX.Tests/SafetyAndRecoveryTests.cs`)**: 第2引数を `JobLifecycleState[]` から `IDictionary<int, JobLifecycleState>` へ変更し、本番の `ConcurrentDictionary<int, JobLifecycleState>` と一致。テスト側も本番と同じ `ConcurrentDictionary` を使用するよう統一。あわせて `ExecuteJobsAsync` の早期キャンセル分岐でも `RequireNonOverwriteOnRetry` を保持。
+- **【CI / CS0117】未定義列挙値参照を修正 (`FtpTransferEngine.cs` / `tests/FTPDX.Tests/SafetyAndRecoveryTests.cs`)**: `RollbackOutcome.Ambiguous` を正しい `RollbackOutcome.Unknown` へ、`OldStageConfirmation.NotStaged` を `OldStageConfirmation.ConfirmedNotStaged` へ修正。
+
+### Security & Critical Fixes (P1: 3件全件修正)
+- **【P1-02】v0.7.16 の初回コンパクション前所有権データ（ベース JSON なし＋3項目 `.gen`＋世代付き WAL／旧フラット JSON＋3項目 `.gen`＋世代付き WAL）を安全に移行できるよう修正 (`FtpTransferEngine.cs`)**。
+- **【P1-03】旧形式 WAL の削除レコード（`Op == "D"`）による別表記所有権の誤消失を根絶 (`FtpTransferEngine.cs`)**: 旧ベース JSON 読込と旧 WAL 全レコード適用を元のキーのまま完了させてから、残存エントリを一括で正規化（`CanonicalizeEntriesSafely`）する順序へ統一。
+- **【P1-04】`SchemaVersion = 2` の旧 NAS 所有権キーもハッシュ検証・WAL 適用後に自動正規化移行 (`FtpTransferEngine.cs`)**: v0.7.16 でコンパクション済みの `Z:\...` キーやオフライン移行後にオンライン復帰した NAS キーを安全に UNC 実体キーへ正規化し、異なる所有者衝突時は `__CONFLICT__|...`（`Confirmed = false`）として保護しつつ新世代＋新 `EntriesSha256` で保存。
+
+### Fixed & Improved (P2: 3件全件修正 ＋ 公式サイトリンク追加 ＋ xUnit 回帰テスト 93件へ拡充)
+- **【P2-05】旧版所有権移行の途中強制終了・バックアップ失敗への耐性を確立 (`FtpTransferEngine.cs`)**: `CreateLegacyBackupStrict` で `.legacy.bak` 作成失敗時は即座に移行を安全中止。さらに `DownloadOwnershipBaseDocument.MigratedLegacyWalSha256` を記録し、新ベース保存後〜`.gen` 保存前／旧 WAL 削除前のどのタイミングで強制終了しても次回起動時に暗号学的 SHA-256 照合で安全再開可能に。
+- **【P2-06】`SchemaVersion = 2` ベース JSON 存在時の世代サイドカー（`.gen`）消失を検知してフェイルクローズ停止 (`FtpTransferEngine.cs`)**: ベース JSON のみ旧バックアップから復元された巻き戻り状態を許容せず安全停止（移行中断・空初回作成の正当な途中状態のみ再開許可）。
+- **【P2-07】手動復旧で本ファイルおよび全補助候補が存在しない場合に承認付きでロック解除できる機能を追加 (`FtpTransferEngine.cs` / `MainForm.cs` / `LocalizationManager.cs` / `lang/*.json`)**: `ResolveRecoveryCloseWhenAllGoneAsync` と「復旧対象なし・ロック解除」ボタンを追加。本ファイルおよび全補助候補がすべて確実に `NotFound` の場合のみユーザー承認でロック解除し、`Exists` / `Unknown` が 1 件でもあれば解除を拒否。
+- **【公式サイトリンク追加】公式サイト `https://ftpdx.jp/` を GitHub 公開ドキュメント・メタデータ・アプリ情報へ追加**（`README.md` / `README.en.md` / `README.txt` / `README.en.txt` / `docs/01_SYSTEM_SPECIFICATION.md` / `docs/en/01_SYSTEM_SPECIFICATION.md` / `docs/README.md` / `docs/en/README.md` / `FTPDX.csproj` / `installer/InstallerEngine.cs` / `LocalizationManager.cs` / `lang/*.json`）。
+- **【自動回帰テスト拡充】`tests/FTPDX.Tests/SafetyAndRecoveryTests.cs` を 84件 → 93件へ拡充**。
+
 ## [v0.7.17] - 2026-12-07
 
 ### Security & Critical Fixes (P1: 5件全件修正)

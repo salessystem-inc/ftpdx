@@ -2,11 +2,11 @@
   "code": "ja",
   "name": "日本語",
   "author": "salessystem-inc",
-  "version": "0.7.17",
+  "version": "0.7.18",
   "strings": {
     "app.title": "FTPDX {0} — 軽量・高耐久 並列FTP/FTPSクライアント",
     "app.about_title": "FTPDX バージョン情報",
-    "app.about_body": "FTPDX {0}\n軽量・高耐久 並列FTP/FTPSクライアント\n\nAuthor: salessystem-inc\nRepository: https://github.com/salessystem-inc/ftpdx\nLicense: MIT License",
+    "app.about_body": "FTPDX {0}\n軽量・高耐久 並列FTP/FTPSクライアント\n\nAuthor: salessystem-inc\nWebsite: https://ftpdx.jp/\nRepository: https://github.com/salessystem-inc/ftpdx\nLicense: MIT License",
     "app.err_title": "FTPDX - エラー",
     "app.err_unhandled": "予期せぬエラーを捕捉しました（アプリは継続します）:\n{0}",
     "app.err_fatal": "致命的エラーが発生しました:\n{0}",
@@ -358,6 +358,8 @@
     "recovery.confirm_keep_all_unlock": "サーバー上のすべての既存ファイル（本ファイル・退避ファイル・過去履歴・一時ファイル）を一切削除せずそのまま保持して、({0}) の保護ロックのみ解除しますか？",
     "recovery.busy_close_blocked": "復旧処理を実行中です。安全のため完了するまで画面を閉じられません。",
     "msg.session_changed_abort": "接続先またはセッションが変更されたため、誤操作防止のため処理を中止しました。",
-    "msg.remote_dir_unavailable": "現在のリモートフォルダ一覧が未取得または無効なため転送を実行できません。再読み込み後に再試行してください。"
+    "msg.remote_dir_unavailable": "現在のリモートフォルダ一覧が未取得または無効なため転送を実行できません。再読み込み後に再試行してください。",
+    "recovery.btn_close_all_gone": "復旧対象なし・ロック解除",
+    "recovery.confirm_close_all_gone": "サーバー上に本ファイルおよびすべての復旧候補ファイルが存在しないことを確認済みです。\n({0}) の復旧を終了してロックを解除し、再転送を許可しますか？"
   }
 }

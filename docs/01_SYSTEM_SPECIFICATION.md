@@ -5,8 +5,9 @@
 # FTPDX システム全体仕様書
 
 - **プロダクト名**: FTPDX
-- **バージョン**: v0.7.17
+- **バージョン**: v0.7.18
 - **作成者**: salessystem-inc
+- **公式サイト**: https://ftpdx.jp/
 - **リポジトリ**: https://github.com/salessystem-inc/ftpdx
 - **対象OS**: Windows 10 / Windows 11 (x64 / ARM64 / x86)
 - **ライセンス**: MIT License
@@ -37,7 +38,7 @@
 | 多言語アーキテクチャ | 組込 `ja` / `en` + 外部 JSON 言語パック (`lang\*.json` / `%AppData%\FTPDX\lang\*.json`) |
 | ビルド方式 | `.bat` 1回実行による OS自動判別・.NET 8 SDK自動導入・単一 `.exe` 生成 |
 | CI/CD 自動配布 | GitHub Actions (`windows-latest`) による自動ビルド・タグリリース |
-| 配布形態 | ポータブル版（`dist\FTPDX.exe` / `dist-standalone\FTPDX.exe`）および Windows インストーラー版（`dist-installer\FTPDX_Setup_v0.7.17.exe` / `dist-installer-standalone\FTPDX_Setup_v0.7.17_standalone.exe`） |
+| 配布形態 | ポータブル版（`dist\FTPDX.exe` / `dist-standalone\FTPDX.exe`）および Windows インストーラー版（`dist-installer\FTPDX_Setup_v0.7.18.exe` / `dist-installer-standalone\FTPDX_Setup_v0.7.18_standalone.exe`） |
 
 ---
 
@@ -146,7 +147,7 @@ ftpdx/
   "code": "ko",
   "name": "한국어",
   "author": "Contributor Name",
-  "version": "0.7.17",
+  "version": "0.7.18",
   "strings": {
     "menu.conn": "연결(&C)"
   }

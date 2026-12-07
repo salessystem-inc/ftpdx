@@ -9,11 +9,13 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![.NET 8](https://img.shields.io/badge/.NET-8.0-512BD4)](https://dotnet.microsoft.com/download/dotnet/8.0)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20x64-0078D6)]()
+[![Website](https://img.shields.io/badge/Website-ftpdx.jp-10B981)](https://ftpdx.jp/)
 
 **軽量・落ちない・切れない** を追求した Windows 向け並列 FTP / FTPS クライアント（C# / .NET 8 WinForms）。
 
-- **Version**: `v0.7.17`
+- **Version**: `v0.7.18`
 - **Author**: [`salessystem-inc`](https://github.com/salessystem-inc)
+- **公式サイト (Official Website)**: https://ftpdx.jp/
 - **Repository**: https://github.com/salessystem-inc/ftpdx
 - **License**: MIT License
 
@@ -48,11 +50,11 @@
 2. `build.bat`（または `build_installer.bat`）をダブルクリックします（`.NET` 未導入の別PC向け完全単体版は `build_standalone.bat`）。
    - 実行OSのアーキテクチャ（`x64` / `arm64` / `x86`）を自動判別し、.NET 8 SDK が未導入なら自動でインストールしたうえで、**ポータブル版 EXE とインストールセットアップ EXE の両方**を自動生成します。
 3. 用途に合わせてどちらかを起動します:
-   - **インストールして使う場合**: `dist-installer\FTPDX_Setup_v0.7.17.exe`（`build_standalone.bat` 時は `dist-installer-standalone\FTPDX_Setup_v0.7.17_standalone.exe`）を実行し、デスクトップショートカットや Windows 起動時自動起動のチェックを選んでインストールします。
+   - **インストールして使う場合**: `dist-installer\FTPDX_Setup_v0.7.18.exe`（`build_standalone.bat` 時は `dist-installer-standalone\FTPDX_Setup_v0.7.18_standalone.exe`）を実行し、デスクトップショートカットや Windows 起動時自動起動のチェックを選んでインストールします。
    - **インストールせずに使う場合（ポータブル）**: `dist\FTPDX.exe`（または `dist-standalone\FTPDX.exe`）をそのまま起動します。
 
 ### GitHub Actions 自動リリース
-`v*` 形式のタグ（例: `v0.7.17`）をプッシュすると、`.github/workflows/build-and-release.yml` が自動実行され、Windows 64bit 用の**ポータブル版 ZIP（軽量／完全単体）**と**インストーラー版セットアップ EXE（軽量／完全単体）**の全4種が [Releases](https://github.com/salessystem-inc/ftpdx/releases) ページに自動公開されます。
+`v*` 形式のタグ（例: `v0.7.18`）をプッシュすると、`.github/workflows/build-and-release.yml` が自動実行され、Windows 64bit 用の**ポータブル版 ZIP（軽量／完全単体）**と**インストーラー版セットアップ EXE（軽量／完全単体）**の全4種が [Releases](https://github.com/salessystem-inc/ftpdx/releases) ページに自動公開されます。
 
 ---
 

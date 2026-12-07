@@ -188,7 +188,7 @@ internal sealed class RealWindowsIntegrationService : IWindowsIntegrationService
         key.SetValue("DisplayName", InstallerEngine.AppName, RegistryValueKind.String);
         key.SetValue("DisplayVersion", InstallerEngine.AppVersion, RegistryValueKind.String);
         key.SetValue("Publisher", InstallerEngine.Publisher, RegistryValueKind.String);
-        key.SetValue("URLInfoAbout", InstallerEngine.RepoUrl, RegistryValueKind.String);
+        key.SetValue("URLInfoAbout", InstallerEngine.WebsiteUrl, RegistryValueKind.String);
         key.SetValue("InstallLocation", installDir, RegistryValueKind.String);
         key.SetValue("DisplayIcon", $"{installedExe},0", RegistryValueKind.String);
         key.SetValue("UninstallString", $"\"{uninstallerPath}\" --uninstall", RegistryValueKind.String);
@@ -403,10 +403,11 @@ public static class InstallerEngine
         }
     }
     public const string AppName = "FTPDX";
-    public const string AppVersion = "0.7.17";
+    public const string AppVersion = "0.7.18";
     private const int MaxPayloadEntries = 500;
     private const long MaxPayloadUncompressedBytes = 500L * 1024 * 1024; // 500MB
     public const string Publisher = "salessystem-inc";
+    public const string WebsiteUrl = "https://ftpdx.jp/";
     public const string RepoUrl = "https://github.com/salessystem-inc/ftpdx";
     public const string PayloadResourceName = "FTPDX.Setup.payload.zip";
 

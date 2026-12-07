@@ -2,7 +2,7 @@
   <b>日本語</b> | <a href="./en/README.md">English</a>
 </p>
 
-# FTPDX ドキュメント一覧 (v0.7.17)
+# FTPDX ドキュメント一覧 (v0.7.18)
 
 FTPDX の仕様書・設計書・運用ガイドの目次です。すべてのドキュメントはページ右上のリンクから **日本語 / English** を切り替えられます。
 
@@ -16,3 +16,5 @@ FTPDX の仕様書・設計書・運用ガイドの目次です。すべての�
 - リポジトリトップ: [`README.md`](../README.md) | [`README.en.md`](../README.en.md)
 - 変更履歴: [`CHANGELOG.md`](../CHANGELOG.md) | [`CHANGELOG.en.md`](../CHANGELOG.en.md)
 - 言語パックガイド: [`lang/README.txt`](../lang/README.txt)
+
+- **公式サイト**: https://ftpdx.jp/

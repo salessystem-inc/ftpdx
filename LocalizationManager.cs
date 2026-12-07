@@ -75,7 +75,7 @@ public static class LocalizationManager
     {
         ["app.title"] = "FTPDX {0} — 軽量・高耐久 並列FTP/FTPSクライアント",
         ["app.about_title"] = "FTPDX バージョン情報",
-        ["app.about_body"] = "FTPDX {0}\n軽量・高耐久 並列FTP/FTPSクライアント\n\nAuthor: salessystem-inc\nRepository: https://github.com/salessystem-inc/ftpdx\nLicense: MIT License",
+        ["app.about_body"] = "FTPDX {0}\n軽量・高耐久 並列FTP/FTPSクライアント\n\nAuthor: salessystem-inc\nWebsite: https://ftpdx.jp/\nRepository: https://github.com/salessystem-inc/ftpdx\nLicense: MIT License",
         ["app.err_title"] = "FTPDX - エラー",
         ["app.err_unhandled"] = "予期せぬエラーを捕捉しました（アプリは継続します）:\n{0}",
         ["app.err_fatal"] = "致命的エラーが発生しました:\n{0}",
@@ -386,6 +386,8 @@ public static class LocalizationManager
         ["recovery.confirm_delete_selected"] = "選択された補助候補ファイル [{0}] ({1}) のみをサーバーから削除しますか？\n※本ファイルや他の候補ファイルは削除されません。",
         ["recovery.confirm_keep_main_list"] = "現在の本ファイル ({0}) を採用し、以下の承認済み補助ファイルのみをサーバーから削除してロック解除しますか？\n\n{1}",
         ["recovery.confirm_keep_all_unlock"] = "サーバー上のすべての既存ファイル（本ファイル・退避ファイル・過去履歴・一時ファイル）を一切削除せずそのまま保持して、({0}) の保護ロックのみ解除しますか？",
+        ["recovery.btn_close_all_gone"] = "復旧対象なし・ロック解除",
+        ["recovery.confirm_close_all_gone"] = "サーバー上に本ファイルおよびすべての復旧候補ファイルが存在しないことを確認済みです。\n({0}) の復旧を終了してロックを解除し、再転送を許可しますか？",
         ["recovery.busy_close_blocked"] = "復旧処理を実行中です。安全のため完了するまで画面を閉じられません。",
         ["msg.session_changed_abort"] = "接続先またはセッションが変更されたため、誤操作防止のため処理を中止しました。",
         ["msg.remote_dir_unavailable"] = "現在のリモートフォルダ一覧が未取得または無効なため転送を実行できません。再読み込み後に再試行してください。",
@@ -434,7 +436,7 @@ public static class LocalizationManager
     {
         ["app.title"] = "FTPDX {0} — Lightweight Resilient Parallel FTP/FTPS Client",
         ["app.about_title"] = "About FTPDX",
-        ["app.about_body"] = "FTPDX {0}\nLightweight, high-speed, resilient parallel FTP/FTPS client for Windows\n\nAuthor: salessystem-inc\nRepository: https://github.com/salessystem-inc/ftpdx\nLicense: MIT License",
+        ["app.about_body"] = "FTPDX {0}\nLightweight, high-speed, resilient parallel FTP/FTPS client for Windows\n\nAuthor: salessystem-inc\nWebsite: https://ftpdx.jp/\nRepository: https://github.com/salessystem-inc/ftpdx\nLicense: MIT License",
         ["app.err_title"] = "FTPDX - Error",
         ["app.err_unhandled"] = "An unexpected error was caught (the application will continue):\n{0}",
         ["app.err_fatal"] = "A fatal error occurred:\n{0}",
@@ -745,6 +747,8 @@ public static class LocalizationManager
         ["recovery.confirm_delete_selected"] = "Delete ONLY the selected auxiliary candidate [{0}] ({1}) from the server?\n* Main file and other candidates will not be deleted.",
         ["recovery.confirm_keep_main_list"] = "Keep current main file ({0}) and delete ONLY the listed auxiliary files below from the server?\n\n{1}",
         ["recovery.confirm_keep_all_unlock"] = "Unlock ({0}) WITHOUT deleting any file on the server (keeps main, staged originals, history, and temp files intact)?",
+        ["recovery.btn_close_all_gone"] = "Finish Recovery & Unlock (None Left)",
+        ["recovery.confirm_close_all_gone"] = "Confirmed that neither the main file nor any recovery candidate exists on the server.\nFinish recovery and unlock ({0}) so you can re-upload?",
         ["recovery.busy_close_blocked"] = "A recovery operation is currently running. Please wait until it completes before closing.",
         ["msg.session_changed_abort"] = "Connection or session changed; operation aborted for safety.",
         ["msg.remote_dir_unavailable"] = "Remote directory listing is unavailable or invalid. Please reload the remote directory before transferring.",
@@ -1041,7 +1045,7 @@ public static class LocalizationManager
             Code = "xx-XX",
             Name = "Your Language Name",
             Author = "Your Name",
-            Version = "0.7.17",
+            Version = "0.7.18",
             Strings = new Dictionary<string, string>(baseDict, StringComparer.Ordinal)
         };
 

@@ -1,3 +1,21 @@
+## [v0.7.18] - 2026-12-07
+
+### Build Fixes (P0 / GitHub Actions CI: All 2 Errors Fixed)
+- **[P0-01 / CS1503]** Changed `CollectUnfinishedJobsWithSafetyFlags` parameter 2 from `JobLifecycleState[]` to `IDictionary<int, JobLifecycleState>` to match `ConcurrentDictionary<int, JobLifecycleState>` in `ExecuteJobsAsync`, updated tests to use `ConcurrentDictionary`, and preserved `RequireNonOverwriteOnRetry` on pre-canceled batches (`FtpTransferEngine.cs`, `tests/FTPDX.Tests/SafetyAndRecoveryTests.cs`).
+- **[CI / CS0117]** Fixed undefined enum members `RollbackOutcome.Ambiguous` -> `RollbackOutcome.Unknown` and `OldStageConfirmation.NotStaged` -> `OldStageConfirmation.ConfirmedNotStaged`.
+
+### Security & Critical Fixes (All 3 P1 Findings)
+- **[P1-02]** Added migration support for authentic pre-compaction v0.7.16 ownership states (3-field `.gen` `1|0|1` with G=1 WAL, with or without a legacy flat base JSON) (`FtpTransferEngine.cs`).
+- **[P1-03]** Reordered legacy migration to load base JSON and replay all legacy WAL records using raw keys first, and canonicalize keys only on the final post-WAL state (`CanonicalizeEntriesSafely`), eliminating cross-alias deletion loss (`FtpTransferEngine.cs`).
+- **[P1-04]** Added post-verification canonicalization for `SchemaVersion = 2` entries (e.g., compacted v0.7.16 `Z:\` keys or offline NAS keys once back online), persisting a new generation with updated `EntriesSha256` and conflict protection (`FtpTransferEngine.cs`).
+
+### Fixed & Improved (All 3 P2 Findings + Official Website Link + 93 xUnit Regression Tests)
+- **[P2-05]** Made `.legacy.bak` backup creation fail-closed (`CreateLegacyBackupStrict`) and stored `MigratedLegacyWalSha256` in `DownloadOwnershipBaseDocument` so crashes at any point during legacy migration resume cleanly (`FtpTransferEngine.cs`).
+- **[P2-06]** Failed closed when `download_path_map.gen` is missing alongside a populated `SchemaVersion = 2` base JSON, preventing silent rollback from base-only restores (`FtpTransferEngine.cs`).
+- **[P2-07]** Added `ResolveRecoveryCloseWhenAllGoneAsync` and the "Finish Recovery & Unlock (None Left)" action in `MainForm.cs` so users can explicitly unlock recovery once main and all auxiliary candidates are confirmed `NotFound` (while still blocking if any candidate is `Exists` or `Unknown`).
+- **[Official Website]** Added `https://ftpdx.jp/` across GitHub READMEs, docs, `FTPDX.csproj`, `installer/InstallerEngine.cs`, and app About dialogs.
+- **[Tests]** Expanded `tests/FTPDX.Tests/SafetyAndRecoveryTests.cs` from 84 to 93 tests covering every v0.7.18 fix.
+
 ## [v0.7.17] - 2026-12-07
 
 ### Security & Critical Fixes (All 5 P1 Findings)

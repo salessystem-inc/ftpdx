@@ -2,11 +2,11 @@
   "code": "en",
   "name": "English",
   "author": "salessystem-inc",
-  "version": "0.7.17",
+  "version": "0.7.18",
   "strings": {
     "app.title": "FTPDX {0} — Lightweight Resilient Parallel FTP/FTPS Client",
     "app.about_title": "About FTPDX",
-    "app.about_body": "FTPDX {0}\nLightweight, high-speed, resilient parallel FTP/FTPS client for Windows\n\nAuthor: salessystem-inc\nRepository: https://github.com/salessystem-inc/ftpdx\nLicense: MIT License",
+    "app.about_body": "FTPDX {0}\nLightweight, high-speed, resilient parallel FTP/FTPS client for Windows\n\nAuthor: salessystem-inc\nWebsite: https://ftpdx.jp/\nRepository: https://github.com/salessystem-inc/ftpdx\nLicense: MIT License",
     "app.err_title": "FTPDX - Error",
     "app.err_unhandled": "An unexpected error was caught (the application will continue):\n{0}",
     "app.err_fatal": "A fatal error occurred:\n{0}",
@@ -358,6 +358,8 @@
     "recovery.confirm_keep_all_unlock": "Unlock ({0}) WITHOUT deleting any file on the server (keeps main, staged originals, history, and temp files intact)?",
     "recovery.busy_close_blocked": "A recovery operation is currently running. Please wait until it completes before closing.",
     "msg.session_changed_abort": "Connection or session changed; operation aborted for safety.",
-    "msg.remote_dir_unavailable": "Remote directory listing is unavailable or invalid. Please reload the remote directory before transferring."
+    "msg.remote_dir_unavailable": "Remote directory listing is unavailable or invalid. Please reload the remote directory before transferring.",
+    "recovery.btn_close_all_gone": "Finish Recovery & Unlock (None Left)",
+    "recovery.confirm_close_all_gone": "Confirmed that neither the main file nor any recovery candidate exists on the server.\nFinish recovery and unlock ({0}) so you can re-upload?"
   }
 }
