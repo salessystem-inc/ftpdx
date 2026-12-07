@@ -15,7 +15,7 @@ namespace FTPDX;
 
 public class MainForm : Form
 {
-    private const string AppVersion = "v0.7.5";
+    private const string AppVersion = "v0.7.6";
 
     private readonly FtpTransferEngine _engine = new();
     private CancellationTokenSource? _transferCts;
@@ -81,6 +81,7 @@ public class MainForm : Form
     private ToolStripMenuItem _miCmdUploadBackup = null!;
     private ToolStripMenuItem _miCmdSelectBackupDir = null!;
     private ToolStripMenuItem _miCmdOpenBackupDir = null!;
+    private ToolStripMenuItem _miCmdPendingRecovery = null!;
 
     private ToolStripMenuItem _miView = null!;
     private ToolStripMenuItem _miViewRefreshAll = null!;
@@ -408,6 +409,7 @@ public class MainForm : Form
         };
         _miCmdSelectBackupDir = new ToolStripMenuItem("", null, (_, _) => BrowseUploadBackupDirectory());
         _miCmdOpenBackupDir = new ToolStripMenuItem("", null, (_, _) => OpenUploadBackupDirectory());
+        _miCmdPendingRecovery = new ToolStripMenuItem("", null, async (_, _) => await ShowPendingRecoveryDialogAsync());
 
         _miCmd.DropDownItems.AddRange(new ToolStripItem[]
         {
@@ -418,7 +420,9 @@ public class MainForm : Form
             _miCmdConfirmOverwrite,
             _miCmdUploadBackup,
             _miCmdSelectBackupDir,
-            _miCmdOpenBackupDir
+            _miCmdOpenBackupDir,
+            new ToolStripSeparator(),
+            _miCmdPendingRecovery
         });
 
         _miView = new ToolStripMenuItem();
@@ -1026,6 +1030,7 @@ public class MainForm : Form
         _miCmdUploadBackup.Checked = _chkUploadBackup.Checked;
         _miCmdSelectBackupDir.Text = T("menu.cmd.select_backup_dir");
         _miCmdOpenBackupDir.Text = T("menu.cmd.open_backup_dir");
+        _miCmdPendingRecovery.Text = T("menu.cmd.pending_recovery");
 
         _miView.Text = T("menu.view");
         _miViewRefreshAll.Text = T("menu.view.refresh_all");
@@ -1623,6 +1628,7 @@ public class MainForm : Form
         _miCmdCancel.Enabled = _isTransferring;
         _miCmdRetry.Enabled = !busy && hasMatchingFailed;
         _miCmdMkdir.Enabled = !busy && configured;
+        if (_miCmdPendingRecovery != null) _miCmdPendingRecovery.Enabled = !busy && configured;
 
         if (_ctxLocalUpload != null) _ctxLocalUpload.Enabled = canUpload;
         if (_ctxRemoteDownload != null) _ctxRemoteDownload.Enabled = canDownload;
@@ -2334,6 +2340,30 @@ public class MainForm : Form
 
             string initPath = string.IsNullOrWhiteSpace(_txtRemotePath.Text) ? "/" : _txtRemotePath.Text.Trim();
             await LoadRemoteDirectoryAsync(initPath, fromUserInput: true);
+
+            // P2-12: 接続先サーバーに手動確認待ち・未解決の復旧ジャーナルが残っていればユーザーへ案内
+            try
+            {
+                var remainingRecovery = _engine.GetPendingRecoveryEntries();
+                if (remainingRecovery.Count > 0)
+                {
+                    var drRec = MessageBox.Show(
+                        this,
+                        T("recovery.connect_prompt", remainingRecovery.Count, _engine.ActiveConnectionDisplay),
+                        T("recovery.title"),
+                        MessageBoxButtons.YesNo,
+                        MessageBoxIcon.Warning,
+                        MessageBoxDefaultButton.Button1);
+                    if (drRec == DialogResult.Yes)
+                    {
+                        await ShowPendingRecoveryDialogAsync();
+                    }
+                }
+            }
+            catch (Exception recEx)
+            {
+                EnqueueLog($"[Recovery Check Error] {recEx.Message}");
+            }
         }
         catch (Exception ex)
         {
@@ -3422,6 +3452,259 @@ public class MainForm : Form
         _lblStatus.Text = doneMsg;
     }
 
+    // --- P2-12: 復旧保留の確認・解決ダイアログ（ManualReviewRequired / CommitStateUnknown 等を安全にGUI解決） ---
+    private async Task ShowPendingRecoveryDialogAsync()
+    {
+        if (!_engine.IsConfigured || _isTransferring) return;
+
+        List<UploadJournalEntry> entries;
+        try
+        {
+            entries = _engine.GetPendingRecoveryEntries();
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, T("recovery.load_err", ex.Message), T("recovery.title"), MessageBoxButtons.OK, MessageBoxIcon.Error);
+            return;
+        }
+
+        if (entries.Count == 0)
+        {
+            MessageBox.Show(this, T("recovery.none"), T("recovery.title"), MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+
+        using var form = new Form
+        {
+            Text = $"{T("recovery.title")} - {_engine.ActiveConnectionDisplay}",
+            AutoScaleMode = AutoScaleMode.Dpi,
+            Size = new Size(860, 520),
+            MinimumSize = new Size(720, 420),
+            StartPosition = FormStartPosition.CenterParent,
+            BackColor = _theme.BgPanel,
+            ForeColor = _theme.TextPrimary,
+            Font = Font,
+            Padding = new Padding(12)
+        };
+
+        var lblDesc = new Label
+        {
+            Text = T("recovery.desc"),
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            MaximumSize = new Size(820, 0),
+            ForeColor = _theme.TextSecondary,
+            Padding = new Padding(0, 0, 0, 8)
+        };
+
+        var lv = new BufferedListView
+        {
+            View = View.Details,
+            FullRowSelect = true,
+            MultiSelect = false,
+            HideSelection = false,
+            Dock = DockStyle.Fill,
+            BackColor = _theme.BgList,
+            ForeColor = _theme.TextPrimary,
+            BorderStyle = BorderStyle.FixedSingle
+        };
+        lv.Columns.Add(T("recovery.col_path"), 240);
+        lv.Columns.Add(T("recovery.col_state"), 140);
+        lv.Columns.Add(T("recovery.col_old"), 180);
+        lv.Columns.Add(T("recovery.col_updated"), 130);
+        lv.Columns.Add(T("recovery.col_note"), 220);
+
+        var txtDetail = new TextBox
+        {
+            Dock = DockStyle.Bottom,
+            Multiline = true,
+            ReadOnly = true,
+            Height = 110,
+            ScrollBars = ScrollBars.Vertical,
+            BackColor = _theme.BgSubPanel,
+            ForeColor = _theme.TextPrimary,
+            BorderStyle = BorderStyle.FixedSingle,
+            Font = new Font("Consolas", 9f)
+        };
+
+        var btnBar = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Bottom,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            FlowDirection = FlowDirection.LeftToRight,
+            WrapContents = true,
+            Padding = new Padding(0, 8, 0, 0)
+        };
+
+        var btnInspect = CreateButton(T("recovery.btn_inspect"), padH: 10);
+        var btnRestoreOld = CreateButton(T("recovery.btn_restore_old"), bold: true, padH: 10);
+        var btnKeepMain = CreateButton(T("recovery.btn_keep_main"), bold: true, padH: 10);
+        var btnKeepBoth = CreateButton(T("recovery.btn_keep_both"), padH: 10);
+        var btnClose = CreateButton(T("common.close"), padH: 12);
+        btnClose.Click += (_, _) => form.Close();
+
+        ThemeManager.StyleButton(btnInspect, _theme);
+        ThemeManager.StyleButton(btnRestoreOld, _theme, _theme.AccentWarning);
+        ThemeManager.StyleButton(btnKeepMain, _theme, _theme.AccentPrimary);
+        ThemeManager.StyleButton(btnKeepBoth, _theme);
+        ThemeManager.StyleButton(btnClose, _theme);
+
+        btnBar.Controls.AddRange(new Control[] { btnInspect, btnRestoreOld, btnKeepMain, btnKeepBoth, btnClose });
+
+        void ReloadList()
+        {
+            lv.Items.Clear();
+            var latest = _engine.GetPendingRecoveryEntries();
+            foreach (var e in latest)
+            {
+                var lvi = new ListViewItem(e.RemotePath) { Tag = e };
+                lvi.SubItems.Add(e.State.ToString());
+                lvi.SubItems.Add(e.OldRemotePath);
+                lvi.SubItems.Add(e.UpdatedAtUtc);
+                lvi.SubItems.Add(e.Note);
+                lv.Items.Add(lvi);
+            }
+            if (lv.Items.Count > 0) lv.Items[0].Selected = true;
+            bool hasSel = lv.SelectedItems.Count > 0;
+            btnInspect.Enabled = hasSel;
+            btnRestoreOld.Enabled = hasSel;
+            btnKeepMain.Enabled = hasSel;
+            btnKeepBoth.Enabled = hasSel;
+        }
+
+        UploadJournalEntry? GetSelectedEntry() => lv.SelectedItems.Count > 0 ? lv.SelectedItems[0].Tag as UploadJournalEntry : null;
+
+        void SetDialogBusy(bool busy)
+        {
+            btnInspect.Enabled = !busy && lv.SelectedItems.Count > 0;
+            btnRestoreOld.Enabled = !busy && lv.SelectedItems.Count > 0;
+            btnKeepMain.Enabled = !busy && lv.SelectedItems.Count > 0;
+            btnKeepBoth.Enabled = !busy && lv.SelectedItems.Count > 0;
+            btnClose.Enabled = !busy;
+            form.Cursor = busy ? Cursors.WaitCursor : Cursors.Default;
+        }
+
+        lv.SelectedIndexChanged += (_, _) =>
+        {
+            var e = GetSelectedEntry();
+            bool hasSel = e != null;
+            btnInspect.Enabled = hasSel;
+            btnRestoreOld.Enabled = hasSel && !string.IsNullOrEmpty(e?.OldRemotePath);
+            btnKeepMain.Enabled = hasSel;
+            btnKeepBoth.Enabled = hasSel;
+            if (e != null)
+            {
+                txtDetail.Text = $"RemotePath : {e.RemotePath}{Environment.NewLine}" +
+                                 $"OldRemote  : {e.OldRemotePath}{Environment.NewLine}" +
+                                 $"TempRemote : {e.TempRemotePath}{Environment.NewLine}" +
+                                 $"State      : {e.State}  (OrigSize={e.OriginalSize}, ExpectedNewSize={e.ExpectedNewSize}){Environment.NewLine}" +
+                                 $"Note       : {e.Note}";
+            }
+        };
+
+        btnInspect.Click += async (_, _) =>
+        {
+            var e = GetSelectedEntry();
+            if (e == null) return;
+            SetDialogBusy(true);
+            try
+            {
+                var st = await _engine.InspectRecoveryEntryAsync(e, CancellationToken.None);
+                txtDetail.Text =
+                    $"[Live Server Status]{Environment.NewLine}" +
+                    $"Main ({e.RemotePath}): {st.MainExistence} | Size={st.MainSize} | ModUtc={(st.MainModifiedUtc > DateTime.MinValue ? st.MainModifiedUtc.ToString("O") : "-")}{Environment.NewLine}" +
+                    $"Old  ({e.OldRemotePath}): {st.OldExistence} | Size={st.OldSize} | ModUtc={(st.OldModifiedUtc > DateTime.MinValue ? st.OldModifiedUtc.ToString("O") : "-")}{Environment.NewLine}" +
+                    $"Temp ({e.TempRemotePath}): {st.TempExistence} | Size={st.TempSize}";
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(form, ex.Message, T("recovery.title"), MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+            finally
+            {
+                SetDialogBusy(false);
+            }
+        };
+
+        btnRestoreOld.Click += async (_, _) =>
+        {
+            var e = GetSelectedEntry();
+            if (e == null) return;
+            if (MessageBox.Show(form, T("recovery.confirm_restore_old", e.OldRemotePath, e.RemotePath), T("recovery.title"),
+                MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
+            SetDialogBusy(true);
+            try
+            {
+                await _engine.ResolveRecoveryRestoreOldAsync(e.Id, EnqueueLog, CancellationToken.None);
+                ReloadList();
+                await LoadRemoteDirectoryAsync(_currentRemotePath);
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(form, ex.Message, T("recovery.title"), MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+            finally
+            {
+                SetDialogBusy(false);
+            }
+        };
+
+        btnKeepMain.Click += async (_, _) =>
+        {
+            var e = GetSelectedEntry();
+            if (e == null) return;
+            if (MessageBox.Show(form, T("recovery.confirm_keep_main", e.RemotePath, e.OldRemotePath), T("recovery.title"),
+                MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
+            SetDialogBusy(true);
+            try
+            {
+                await _engine.ResolveRecoveryKeepMainAsync(e.Id, EnqueueLog, CancellationToken.None);
+                ReloadList();
+                await LoadRemoteDirectoryAsync(_currentRemotePath);
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(form, ex.Message, T("recovery.title"), MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+            finally
+            {
+                SetDialogBusy(false);
+            }
+        };
+
+        btnKeepBoth.Click += async (_, _) =>
+        {
+            var e = GetSelectedEntry();
+            if (e == null) return;
+            if (MessageBox.Show(form, T("recovery.confirm_keep_both", e.RemotePath), T("recovery.title"),
+                MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
+            SetDialogBusy(true);
+            try
+            {
+                await _engine.ResolveRecoveryKeepBothUnlockAsync(e.Id, EnqueueLog, CancellationToken.None);
+                ReloadList();
+                await LoadRemoteDirectoryAsync(_currentRemotePath);
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(form, ex.Message, T("recovery.title"), MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+            finally
+            {
+                SetDialogBusy(false);
+            }
+        };
+
+        form.Controls.Add(lv);
+        form.Controls.Add(txtDetail);
+        form.Controls.Add(btnBar);
+        form.Controls.Add(lblDesc);
+        ReloadList();
+        form.ShowDialog(this);
+        await Task.CompletedTask;
+    }
+
     // --- フォルダ作成・リネーム・削除 ---
     private void CreateLocalDirectoryPrompt()
     {
@@ -3512,7 +3795,7 @@ public class MainForm : Form
                 return;
             }
 
-            await _engine.RenameAsync(item.FullName, destPath, CancellationToken.None);
+            await _engine.RenameAsync(item.FullName, destPath, CancellationToken.None, isDirectory: item.Type == FtpObjectType.Directory);
             EnqueueLog($"Renamed: {item.FullName} -> {destPath}");
             await LoadRemoteDirectoryAsync(_currentRemotePath);
         }

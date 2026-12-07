@@ -6,6 +6,38 @@
 
 All notable changes to **FTPDX** are documented in this file.
 
+## [v0.7.6] - 2026-12-07
+
+### Build Fix (P0: 1 Finding)
+- **[P0-01] Fixed CS0103 compile error in `UploadRecoveryJournal` calling private `FtpTransferEngine.TryDeleteFile` (`UploadRecoveryJournal.cs`)**:
+  - Extracted recovery journal into its own clean module `UploadRecoveryJournal.cs` with dedicated `TryDeleteLocalTempFile`.
+
+### Security & Critical Fixes (All 8 P1 Findings)
+- **[P1-02] Restored v0.7.4 numeric enum compatibility & versioned journal schema (`UploadRecoveryJournal.cs`)**:
+  - Fixed `UploadJournalState` numeric values `0..6` to match v0.7.4 exactly, serialized enums as strings inside `UploadJournalDocument` (`SchemaVersion = 2`, `Generation`, `EntriesSha256`), auto-migrated v0.7.4 legacy arrays, and safely isolated ambiguous v0.7.5 numeric entries as `ManualReviewRequired`.
+- **[P1-03] Distinguished direct-rename response loss from explicit rejection (`FtpTransferEngine.cs`)**:
+  - Persists `DirectSwapPending` + `ExpectedNewSize` before direct rename, separated journal removal from the rename `try` block, and verifies temp/main existence and size (`VerifyDirectSwapOutcomeAsync`) before falling back to `.ftpdxold` staging or halting as `CommitStateUnknown`.
+- **[P1-04] Implemented 3-state rollback verification (`RollbackOutcome`: `Restored` / `Failed` / `Unknown`) (`FtpTransferEngine.cs`)**:
+  - Never treats `main == Exists` alone as restored; renames only when `old == Exists && main == NotFound`, verifies `main == Exists && old == NotFound` and original size match afterward, and preserves `OldRemotePath` on `Unknown` (`ManualReviewRequired`).
+- **[P1-05] Prevented silent rollback to stale `.bak` journal on primary corruption (`UploadRecoveryJournal.cs`)**:
+  - Added generation sidecar (`recovery_journal.gen`), `EntriesSha256` verification, and direct `File.GetAttributes` checks; fails closed and preserves `.corrupt` rather than silently loading an older generation.
+- **[P1-06] Prevented concurrent multi-process recovery of the same job (`UploadRecoveryJournal.cs`, `FtpTransferEngine.cs`)**:
+  - Added 3-state owner liveness (`Live` / `Dead` / `Unknown`) and atomic Mutex-protected `TryClaimForRecoveryStrict` / `ReleaseClaimStrict`.
+- **[P1-07] Blocked parent directory delete/rename & direct temp/old file tampering on protected paths (`UploadRecoveryJournal.cs`, `FtpTransferEngine.cs`)**:
+  - Unified `EntryBlocksOperation` across `RemotePath`, `TempRemotePath`, `OldRemotePath`, ancestor directories, and rename targets, with cross-process `PathOperationLock` in `RenameAsync` and `DeleteItemAsync`.
+- **[P1-08] Eliminated accidental post-commit rollback in installer (`installer/InstallerEngine.cs`)**:
+  - Added `InstallTransactionState` (`Preparing` → `Installing` → `Committed` → `Registering` → `CleanupPending` → `Completed` / `RollbackFailed`); residual rollback directories after `Committed` trigger cleanup only, never rollback.
+- **[P1-09] Hardened incomplete-transaction validation & added post-recovery directory re-validation (`installer/InstallerEngine.cs`)**:
+  - Requires a valid `._ftpdx_tx.json` with matching `TargetInstallDir` and verified direct-child stage/rollback paths; re-runs `ValidateTargetDirectoryForInstall` after recovery completes.
+
+### Fixed & Improved (All 6 P2 Findings + Automated xUnit Suite)
+- **[P2-10 / P2-11]** Upgraded 3-state existence checks with `MLST` / `MLSD` capability awareness and separate handling for FTPDX-managed `.ftpdxtmp`/`.ftpdxold` files so cleanup never stalls in `Unknown`.
+- **[P2-12]** Added **Pending Recovery Manager** GUI (`Commands → Pending Recovery Manager...`) with live remote inspection, Restore Original, Keep Current Main, and Keep Both & Unlock actions, plus automatic prompt on connect.
+- **[P2-13]** Fixed local scan cancel prefix bug (`C:\data` vs `C:\database\config.php`) using `IsPathUnderDirectory`.
+- **[P2-14]** Separated retry-verification `SiteKey` from encryption-independent remote-lock `ResourceKey`.
+- **[P2-15]** Brought Windows Apps & Features registration inside transaction state (`Registering`) and treated optional shortcut errors as non-fatal warnings.
+- **[Automated Tests]** Added xUnit regression test suite (`tests/FTPDX.Tests/`) and wired `dotnet test` into `.github/workflows/build-and-release.yml`.
+
 ## [v0.7.5] - 2026-12-07
 
 ### Security & Critical Fixes (All 6 P1 Findings + Build Fix)

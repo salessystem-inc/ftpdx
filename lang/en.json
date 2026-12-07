@@ -2,7 +2,7 @@
   "code": "en",
   "name": "English",
   "author": "salessystem-inc",
-  "version": "0.7.5",
+  "version": "0.7.6",
   "strings": {
     "app.title": "FTPDX {0} — Lightweight Resilient Parallel FTP/FTPS Client",
     "app.about_title": "About FTPDX",
@@ -315,6 +315,25 @@
     "preview.scan_errors": "\n⚠ Scan errors / excluded items: {0:N0} (see Transfer Log for details)",
     "ini.dlg_export_weak_compat": "Use FFFTP default fixed-key compatibility mode (not recommended for sensitive hosts)",
     "ini.dlg_export_master_required": "Please enter a custom master password when exporting passwords.\n(Only check compatibility mode if you explicitly need FFFTP's well-known default key.)",
-    "msg.transfer_canceled_remaining": "{0} canceled: OK {1:N0} / Skipped {2:N0} / Failed {3:N0} / Unfinished(Retryable) {4:N0} ({5})"
+    "msg.transfer_canceled_remaining": "{0} canceled: OK {1:N0} / Skipped {2:N0} / Failed {3:N0} / Unfinished(Retryable) {4:N0} ({5})",
+    "menu.cmd.pending_recovery": "Pending Recovery Manager...",
+    "recovery.title": "Pending Recovery Manager (Safe Upload Protection)",
+    "recovery.desc": "Remote files currently protected due to an interrupted upload or ambiguous server response. Click 'Inspect Server Status' to compare sizes/timestamps and resolve safely.",
+    "recovery.none": "There are no pending recovery entries for the currently connected server.",
+    "recovery.load_err": "Failed to load recovery journal:\n{0}",
+    "recovery.connect_prompt": "{0:N0} unresolved or manual-review recovery entries were found for ({1}).\nOpen the Pending Recovery Manager now?",
+    "recovery.col_path": "Target Remote Path",
+    "recovery.col_state": "State",
+    "recovery.col_old": "Staged Original (.ftpdxold)",
+    "recovery.col_updated": "Updated (UTC)",
+    "recovery.col_note": "Notes",
+    "recovery.btn_inspect": "Inspect Server Status",
+    "recovery.btn_restore_old": "Restore Original (.ftpdxold)",
+    "recovery.btn_keep_main": "Keep Current Main (Delete Old)",
+    "recovery.btn_keep_both": "Keep Both & Unlock",
+    "recovery.confirm_restore_old": "Restore staged original ({0}) back to ({1})?\nIf a current main file exists, it will be replaced.",
+    "recovery.confirm_keep_main": "Keep the current main file ({0}) and permanently delete the staged original ({1})?",
+    "recovery.confirm_keep_both": "Keep both files on the server and clear the recovery protection lock for ({0})?",
+    "common.close": "Close"
   }
 }

@@ -5,7 +5,7 @@
 # FTPDX システム全体仕様書
 
 - **プロダクト名**: FTPDX
-- **バージョン**: v0.7.5
+- **バージョン**: v0.7.6
 - **作成者**: salessystem-inc
 - **リポジトリ**: https://github.com/salessystem-inc/ftpdx
 - **対象OS**: Windows 10 / Windows 11 (x64 / ARM64 / x86)
@@ -37,7 +37,7 @@
 | 多言語アーキテクチャ | 組込 `ja` / `en` + 外部 JSON 言語パック (`lang\*.json` / `%AppData%\FTPDX\lang\*.json`) |
 | ビルド方式 | `.bat` 1回実行による OS自動判別・.NET 8 SDK自動導入・単一 `.exe` 生成 |
 | CI/CD 自動配布 | GitHub Actions (`windows-latest`) による自動ビルド・タグリリース |
-| 配布形態 | ポータブル版（`dist\FTPDX.exe` / `dist-standalone\FTPDX.exe`）および Windows インストーラー版（`dist-installer\FTPDX_Setup_v0.7.5.exe` / `dist-installer-standalone\FTPDX_Setup_v0.7.5_standalone.exe`） |
+| 配布形態 | ポータブル版（`dist\FTPDX.exe` / `dist-standalone\FTPDX.exe`）および Windows インストーラー版（`dist-installer\FTPDX_Setup_v0.7.6.exe` / `dist-installer-standalone\FTPDX_Setup_v0.7.6_standalone.exe`） |
 
 ---
 
@@ -83,7 +83,9 @@ ftpdx/
 ├── FfftpIniMigrator.cs                   # FFFTP互換INIインポート・エクスポート（設定移行）
 ├── LocalizationManager.cs                # 多言語管理・外部JSON言語ファイル動的読込／インポート
 ├── ThemeManager.cs                       # ライト／ダーク配色・太陽/月/地球アイコン・ソーター
+├── UploadRecoveryJournal.cs              # 永続復旧ジャーナル（世代・SHA-256・Mutex・リソース排他）
 ├── FtpTransferEngine.cs                  # 通信・Keep-Alive・探索・並列転送・リトライの中核エンジン
+├── tests/FTPDX.Tests/                    # xUnit 自動回帰テストプロジェクト
 ├── MainForm.cs                           # FFFTPライク2ペインGUIおよびイベント制御
 ├── README.txt / README.en.txt            # エンドユーザー向け使い方マニュアル（日/英）
 ├── README.md / README.en.md              # GitHub公開用リポジトリ概要（日/英）
@@ -144,7 +146,7 @@ ftpdx/
   "code": "ko",
   "name": "한국어",
   "author": "Contributor Name",
-  "version": "0.7.5",
+  "version": "0.7.6",
   "strings": {
     "menu.conn": "연결(&C)"
   }

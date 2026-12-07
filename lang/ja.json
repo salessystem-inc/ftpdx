@@ -2,7 +2,7 @@
   "code": "ja",
   "name": "日本語",
   "author": "salessystem-inc",
-  "version": "0.7.5",
+  "version": "0.7.6",
   "strings": {
     "app.title": "FTPDX {0} — 軽量・高耐久 並列FTP/FTPSクライアント",
     "app.about_title": "FTPDX バージョン情報",
@@ -315,6 +315,25 @@
     "preview.scan_errors": "\n⚠ 探索エラー / 除外項目: {0:N0} 件（詳細はログをご確認ください）",
     "ini.dlg_export_weak_compat": "FFFTP 既定固定鍵互換モードを使用する（非推奨・鍵が公開値のため機密環境では非推奨）",
     "ini.dlg_export_master_required": "パスワードを含めて INI 出力する場合は、任意のマスターパスワードを入力してください。\n（FFFTP 既定固定鍵で出力する必要がある場合のみ互換モードにチェックを入れてください）",
-    "msg.transfer_canceled_remaining": "{0}中断: 成功 {1:N0} / スキップ {2:N0} / 失敗 {3:N0} / 未完了(再試行可) {4:N0} (経過 {5})"
+    "msg.transfer_canceled_remaining": "{0}中断: 成功 {1:N0} / スキップ {2:N0} / 失敗 {3:N0} / 未完了(再試行可) {4:N0} (経過 {5})",
+    "menu.cmd.pending_recovery": "復旧保留の確認・解決...",
+    "recovery.title": "復旧保留の確認・解決 (安全アップロード保護)",
+    "recovery.desc": "通信断や曖昧な応答により保護ロック中のリモートファイル一覧です。「サーバー状態を確認」で最新サイズ・日時を比較し、適切な解決方法を選択してください。",
+    "recovery.none": "現在接続中のサーバーに未解決の復旧保留はありません。",
+    "recovery.load_err": "復旧ジャーナルの読み込みに失敗しました:\n{0}",
+    "recovery.connect_prompt": "接続先サーバー ({1}) に未解決または手動確認待ちの復旧保留が {0:N0} 件あります。\n今すぐ「復旧保留の確認・解決」画面を開きますか？",
+    "recovery.col_path": "対象リモートパス",
+    "recovery.col_state": "保護状態",
+    "recovery.col_old": "退避ファイル (.ftpdxold)",
+    "recovery.col_updated": "更新日時 (UTC)",
+    "recovery.col_note": "詳細メモ",
+    "recovery.btn_inspect": "サーバー状態を確認",
+    "recovery.btn_restore_old": "旧ファイル(.ftpdxold)へ復元",
+    "recovery.btn_keep_main": "現在の本ファイルを採用(退避削除)",
+    "recovery.btn_keep_both": "両方保持してロック解除",
+    "recovery.confirm_restore_old": "退避ファイル ({0}) を本ファイル ({1}) へ復元しますか？\n現在の本ファイルがある場合は上書き置換されます。",
+    "recovery.confirm_keep_main": "現在の本ファイル ({0}) を採用し、旧退避ファイル ({1}) を削除してロック解除しますか？",
+    "recovery.confirm_keep_both": "本ファイルと退避ファイルの両方をサーバー上に保持したまま、({0}) の保護ロックを解除しますか？",
+    "common.close": "閉じる"
   }
 }

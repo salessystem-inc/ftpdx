@@ -5,7 +5,7 @@
 # FTPDX System Specification
 
 - **Product**: FTPDX
-- **Version**: v0.7.5
+- **Version**: v0.7.6
 - **Author**: salessystem-inc
 - **Repository**: https://github.com/salessystem-inc/ftpdx
 - **Target OS**: Windows 10 / Windows 11 (x64 / ARM64 / x86)
@@ -37,7 +37,7 @@ Traditional Windows FTP clients (such as FFFTP) frequently encounter operational
 | Localization | Built-in `ja` / `en` + external JSON language packs (`lang\*.json`, `%AppData%\FTPDX\lang\*.json`) |
 | Build Pipeline | Single-click `.bat` with auto OS arch detection, auto `.NET 8 SDK` installation, and single-file `.exe` publish |
 | CI/CD | GitHub Actions (`windows-latest`) automated build & tagged release packaging |
-| Distribution | Portable EXE (`dist\FTPDX.exe`, `dist-standalone\FTPDX.exe`) and native Windows Setup Installer EXE (`dist-installer\FTPDX_Setup_v0.7.5.exe`, `dist-installer-standalone\FTPDX_Setup_v0.7.5_standalone.exe`) |
+| Distribution | Portable EXE (`dist\FTPDX.exe`, `dist-standalone\FTPDX.exe`) and native Windows Setup Installer EXE (`dist-installer\FTPDX_Setup_v0.7.6.exe`, `dist-installer-standalone\FTPDX_Setup_v0.7.6_standalone.exe`) |
 
 ---
 
@@ -83,7 +83,9 @@ ftpdx/
 ├── FfftpIniMigrator.cs                   # FFFTP-compatible INI import/export migrator
 ├── LocalizationManager.cs                # Built-in & external JSON localization engine
 ├── ThemeManager.cs                       # Light/Dark themes, Sun/Moon/Globe icons, sorter
+├── UploadRecoveryJournal.cs              # Persistent recovery journal (schema/gen/SHA-256/Mutex/resource locks)
 ├── FtpTransferEngine.cs                  # Keep-Alive, recursive scan, parallel transfer, retry
+├── tests/FTPDX.Tests/                    # Automated xUnit regression test suite
 ├── MainForm.cs                           # FFFTP-like 2-pane UI and event orchestration
 ├── README.md / README.en.md              # GitHub homepages (JA / EN)
 ├── README.txt / README.en.txt            # End-user manuals (JA / EN)
@@ -142,7 +144,7 @@ All user settings, encrypted bookmarks, and imported language packs are stored a
   "code": "fr",
   "name": "Français",
   "author": "Contributor Name",
-  "version": "0.7.5",
+  "version": "0.7.6",
   "strings": {
     "menu.conn": "&Connexion"
   }

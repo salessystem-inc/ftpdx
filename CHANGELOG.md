@@ -6,6 +6,38 @@
 
 **FTPDX** のバージョン別変更履歴です。
 
+## [v0.7.6] - 2026-12-07
+
+### Build Fix (P0: 1件)
+- **【P0-01】`UploadRecoveryJournal` から別クラス `FtpTransferEngine` の private メソッド `TryDeleteFile` を呼んでいたコンパイルエラー(CS0103)を修正 (`UploadRecoveryJournal.cs` 独立分離)**:
+  - 復旧ジャーナル一式を独立ファイル `UploadRecoveryJournal.cs` へ分離し、専用の一時ファイル削除メソッド `TryDeleteLocalTempFile` を実装。
+
+### Security & Critical Fixes (P1: 8件全件修正)
+- **【P1-02】v0.7.4 / v0.7.5 復旧ジャーナルとのバージョン互換性を完全修正 (`UploadRecoveryJournal.cs`)**:
+  - `UploadJournalState` の既存値（`0..6`）を v0.7.4 と完全同一に固定し、新規状態は `7` 以降へ配置。さらに `JsonStringEnumConverter`＋`UploadJournalDocument`（`SchemaVersion = 2`・`Generation`・`EntriesSha256`）へ刷新。旧 v0.7.4 配列は自動移行し、数値シフトの恐れがある v0.7.5 旧レコードは誤復元・誤削除を防ぐため自動で `ManualReviewRequired` へ保護。
+- **【P1-03】直接リネーム成功後の応答消失とリネーム拒否を厳密分離 (`FtpTransferEngine.cs`)**:
+  - 直接リネーム実行前に `DirectSwapPending`＋`ExpectedNewSize` を永続記録し、ジャーナル削除をリネーム `try` ブロック外へ分離。例外時は `VerifyDirectSwapOutcomeAsync` で一時ファイル残存・本ファイル存在・サイズ一致を確認し、一時ファイル残存が確定した場合のみ退避方式へ移行、結果不明なら `CommitStateUnknown` で自動再試行を停止。
+- **【P1-04】3状態ロールバック（`RollbackOutcome`: `Restored` / `Failed` / `Unknown`）を実装 (`FtpTransferEngine.cs`)**:
+  - 本ファイルの存在だけで復元成功と判定する不具合を解消。`oldEx == Exists && mainEx == NotFound` のみ安全リネームを実行し、実行後に `main == Exists && old == NotFound` および元サイズ一致を確認できた場合のみ `Restored` と判定。`Unknown` 時は `OldRemotePath` を消去せず `ManualReviewRequired` として保持。
+- **【P1-05】古い `.bak` ジャーナルへの無条件復元による最新復旧情報の消失を防止 (`UploadRecoveryJournal.cs`)**:
+  - 世代サイドカー（`recovery_journal.gen`）と `EntriesSha256` 完全性検証および `File.GetAttributes` 直接確認を導入。メインジャーナルの破損・欠落・世代逆行時は古い `.bak` を無条件採用せず `.corrupt` 退避のうえ安全停止。
+- **【P1-06】複数プロセスによる同一ジョブの同時復旧を防止 (`UploadRecoveryJournal.cs` / `FtpTransferEngine.cs`)**:
+  - 3状態プロセス生存判定（`Live` / `Dead` / `Unknown`）と、Mutex 内での原子的所有権取得（`TryClaimForRecoveryStrict`）および終了時解放（`ReleaseClaimStrict`）を実装。
+- **【P1-07】親フォルダの削除・改名および一時／退避ファイル直接操作による復旧保護突破を完全防御 (`UploadRecoveryJournal.cs` / `FtpTransferEngine.cs`)**:
+  - `RemotePath`・`TempRemotePath`・`OldRemotePath`・親ディレクトリ・改名先競合を一括検証する `EntryBlocksOperation` を実装し、`RenameAsync` / `DeleteItemAsync` でも共通のプロセス間操作ロック（`PathOperationLock`）を取得。
+- **【P1-08】インストール正常完了後の次回起動時誤ロールバックを根絶 (`installer/InstallerEngine.cs`)**:
+  - `InstallTransactionState`（`Preparing` → `Installing` → `Committed` → `Registering` → `CleanupPending` → `Completed` / `RollbackFailed`）を導入。`Committed` 以降に残存した一時フォルダは絶対にロールバックせず清掃のみ再実行。
+- **【P1-09】未完了インストール判定の厳格化＆復旧後の再検証 (`installer/InstallerEngine.cs`)**:
+  - 単に `._ftpdx_stage_*` があるだけでは正式な未完了トランザクションと認めず、`._ftpdx_tx.json` の `TransactionId`・`TargetInstallDir`・直下パス安全性・許可ファイル一覧を厳格検証。復旧完了後に通常のインストール先検証を再実行。
+
+### Fixed & Improved (P2: 6件全件修正 + xUnit 自動回帰テスト導入)
+- **【P2-10 / P2-11】`MLST` / `MLSD` 対応＆管理一時ファイル判定分離による 3 状態存在確認の改善 (`FtpTransferEngine.cs`)**: FTPDX 自身の `.ftpdxtmp` / `.ftpdxold` 回収確認がドットファイル不在で永久 `Unknown` になる不具合を解消しつつ、ユーザー対象ドットファイルの保護を維持。
+- **【P2-12】「復旧保留の確認・解決」GUI（`コマンド → 復旧保留の確認・解決...`）を新設 (`MainForm.cs` / `FtpTransferEngine.cs` / `LocalizationManager.cs` / `lang/*.json`)**: 接続時の未解決通知に加え、サーバー実状態のライブ比較・旧ファイル復元・本ファイル採用・両方保持してロック解除を GUI から安全に実行可能。
+- **【P2-13】ローカル探索キャンセル時の前方一致バグ（`C:\data` vs `C:\database\x`）を `IsPathUnderDirectory` で修正 (`FtpTransferEngine.cs`)**。
+- **【P2-14】誤再送防止用 `SiteKey` とリモート排他・復旧用 `ResourceKey`（接続方式非依存）を分離 (`FtpTransferEngine.cs` / `UploadRecoveryJournal.cs`)**。
+- **【P2-15】Windows アプリ一覧登録をトランザクション管理（`Registering` 状態）へ統合し、任意ショートカット作成失敗は警告扱いとして登録不整合を防止 (`installer/InstallerEngine.cs`)**。
+- **【自動テスト追加】xUnit 回帰テストプロジェクト `tests/FTPDX.Tests/` を新設し、GitHub Actions（`.github/workflows/build-and-release.yml`）のビルド前自動テストへ組み込み**。
+
 ## [v0.7.5] - 2026-12-07
 
 ### Security & Critical Fixes (P1: 6件全件修正 + ビルド修正)
