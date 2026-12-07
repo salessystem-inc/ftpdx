@@ -390,7 +390,7 @@ public static class InstallerEngine
         }
     }
     public const string AppName = "FTPDX";
-    public const string AppVersion = "0.7.9";
+    public const string AppVersion = "0.7.10";
     private const int MaxPayloadEntries = 500;
     private const long MaxPayloadUncompressedBytes = 500L * 1024 * 1024; // 500MB
     public const string Publisher = "salessystem-inc";
@@ -406,6 +406,7 @@ public static class InstallerEngine
         AppName);
 
     internal static string? UserDataDirOverride { get; set; }
+    internal static string? QuarantineRootOverride { get; set; }
 
     public static string UserDataDir => string.IsNullOrWhiteSpace(UserDataDirOverride)
         ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), AppName)
@@ -688,6 +689,105 @@ public static class InstallerEngine
         {
             return false;
         }
+    }
+
+    private static bool MatchesOrphanedTxTempFileName(string filePath)
+    {
+        string leaf = Path.GetFileName(filePath);
+        const string prefix = "._ftpdx_tx.json.";
+        const string suffix = ".tmp";
+        if (!leaf.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) ||
+            !leaf.EndsWith(suffix, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+        string mid = leaf[prefix.Length..^suffix.Length];
+        return mid.Length == 32 && mid.All(c => Uri.IsHexDigit(c));
+    }
+
+    /// <summary>
+    /// P2-05: 初回トランザクション記録の書込途中で強制終了した際に残留し得る
+    /// 0バイト・部分書込の未検証一時ファイル(._ftpdx_tx.json.&lt;32桁Hex&gt;.tmp)を検出する。
+    /// フォルダ内に他の無関係ファイルが混在しない場合のみ、ユーザー承認付きの安全退避候補として返す。
+    /// </summary>
+    public static List<string> FindUnverifiedOrphanedTxTempFiles(string installDir, bool isJapanese)
+    {
+        var result = new List<string>();
+        try
+        {
+            if (string.IsNullOrWhiteSpace(installDir)) return result;
+            string full = Path.GetFullPath(installDir.Trim());
+            if (!Directory.Exists(full)) return result;
+            if (File.Exists(Path.Combine(full, "._ftpdx_tx.json"))) return result;
+
+            ValidateNoReparsePointInHierarchy(full, full, isJapanese);
+            var entries = Directory.EnumerateFileSystemEntries(full).ToList();
+            if (entries.Count == 0) return result;
+
+            // 他の無関係ファイルやサブフォルダがある場合は対象外（誤って汎用フォルダを許可しない）
+            if (!entries.All(e => File.Exists(e) && MatchesOrphanedTxTempFileName(e)))
+            {
+                return result;
+            }
+
+            foreach (string f in entries)
+            {
+                if (!IsVerifiedOrphanedTxTempFile(full, f, isJapanese))
+                {
+                    result.Add(f);
+                }
+            }
+        }
+        catch { }
+        return result;
+    }
+
+    /// <summary>
+    /// P2-05: ユーザーの明示的な承認のもと、未検証の孤立一時ファイルを削除せず専用の退避フォルダへ安全移動する。
+    /// </summary>
+    public static string QuarantineUnverifiedTxTempFiles(string installDir, IReadOnlyList<string> filePaths, bool isJapanese)
+    {
+        return ExecuteWithSetupLock(isJapanese, () =>
+        {
+            string fullInstall = ValidateInstallDirectory(installDir, isJapanese);
+            ValidateNoReparsePointInHierarchy(fullInstall, fullInstall, isJapanese);
+            string fullRootWithSep = fullInstall.EndsWith(Path.DirectorySeparatorChar)
+                ? fullInstall
+                : fullInstall + Path.DirectorySeparatorChar;
+
+            string quarantineBase = string.IsNullOrWhiteSpace(QuarantineRootOverride)
+                ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "FTPDX_Setup_Quarantine")
+                : QuarantineRootOverride!;
+            string quarantineDir = Path.GetFullPath(Path.Combine(quarantineBase, $"{DateTime.Now:yyyyMMdd_HHmmss}_{Guid.NewGuid().ToString("N")[..8]}"));
+            ValidateNoReparsePointFromRootCheck(quarantineDir, isJapanese);
+            Directory.CreateDirectory(quarantineDir);
+
+            foreach (string rawPath in filePaths)
+            {
+                string fullSrc = Path.GetFullPath(rawPath);
+                if (!fullSrc.StartsWith(fullRootWithSep, StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new InvalidDataException($"Path escapes install directory: {rawPath}");
+                }
+                if (!MatchesOrphanedTxTempFileName(fullSrc))
+                {
+                    throw new InvalidDataException($"Only orphaned transaction temporary files can be quarantined: {Path.GetFileName(fullSrc)}");
+                }
+                ValidateNoReparsePointInHierarchy(fullInstall, fullSrc, isJapanese);
+                if (!File.Exists(fullSrc)) continue;
+
+                string dest = Path.Combine(quarantineDir, Path.GetFileName(fullSrc));
+                File.Move(fullSrc, dest, overwrite: false);
+            }
+
+            return quarantineDir;
+        });
+    }
+
+    private static void ValidateNoReparsePointFromRootCheck(string targetDir, bool isJapanese)
+    {
+        string full = Path.GetFullPath(targetDir);
+        ValidateNoReparsePointInHierarchy(full, full, isJapanese);
     }
 
     private static void CleanupVerifiedOrphanedTxTempFilesUnlocked(string installDir, bool isJapanese)
@@ -1329,7 +1429,8 @@ public static class InstallerEngine
         string installDir,
         InstallTransactionRecord tx,
         string txMarkerPath,
-        Action<int, string>? reportProgress)
+        Action<int, string>? reportProgress,
+        bool throwIfCleanupIncomplete = false)
     {
         string installedExe = Path.Combine(installDir, "FTPDX.exe");
         string uninstallerPath = Path.Combine(installDir, "FTPDX_Uninstaller.exe");
@@ -1431,6 +1532,16 @@ public static class InstallerEngine
                 throw new IOException($"Could not remove transaction marker: {mErr}");
             }
         }
+        else if (throwIfCleanupIncomplete)
+        {
+            // P2-08: 再開復旧時に一時・退避フォルダが清掃できない場合は、新トランザクションによるマーカー上書きを防止するため必ず例外送出
+            var remaining = new List<string>();
+            if (!stageGone) remaining.Add(tx.StageDir);
+            if (!rbGone) remaining.Add(tx.RollbackDir);
+            throw new IOException(tx.IsJapanese
+                ? $"前回のインストール後処理フォルダを清掃できないため次の処理へ進めません（CleanupPending 記録を保持しました）: {string.Join(", ", remaining)}"
+                : $"Cannot proceed because previous installation cleanup folders could not be removed (CleanupPending marker preserved): {string.Join(", ", remaining)}");
+        }
 
         return shortcutWarnings;
     }
@@ -1458,7 +1569,7 @@ public static class InstallerEngine
         if (tx.State is InstallTransactionState.Committed or InstallTransactionState.Registering)
         {
             reportProgress?.Invoke(12, isJapanese ? "前回の未完了 Windows 登録処理を再開中..." : "Resuming incomplete Windows registration from previous installation...");
-            ExecuteWindowsRegistrationAndCleanup(installDir, tx, txMarker, reportProgress);
+            ExecuteWindowsRegistrationAndCleanup(installDir, tx, txMarker, reportProgress, throwIfCleanupIncomplete: true);
             return;
         }
 
@@ -1782,9 +1893,15 @@ public static class InstallerEngine
         Directory.CreateDirectory(installDir);
         ValidateNoReparsePointInHierarchy(installDir, installDir, opt.IsJapanese);
 
-        // P2-10 / P1-08 / P1-09: 初回書込中断の孤立一時ファイルを清掃し、未完了トランザクションがあれば修復後に再検証
+        // P2-08 / P2-10 / P1-08 / P1-09: 孤立一時ファイルを清掃し、未完了トランザクションが完全に終了したことを確認してから次処理へ進む
         CleanupVerifiedOrphanedTxTempFilesUnlocked(installDir, opt.IsJapanese);
         RecoverIncompleteTransactionUnlocked(installDir, opt.IsJapanese, reportProgress);
+        if (File.Exists(Path.Combine(installDir, "._ftpdx_tx.json")))
+        {
+            throw new IOException(opt.IsJapanese
+                ? "前回のインストール後処理が未完了のまま残っているため、新しいインストールを開始できません。"
+                : "Cannot start a new installation while the previous transaction marker (._ftpdx_tx.json) is still pending.");
+        }
         ValidateTargetDirectoryForInstall(installDir, opt.IsJapanese, allowValidatedIncompleteTx: false);
 
         using Stream? payloadStream = Assembly.GetExecutingAssembly().GetManifestResourceStream(PayloadResourceName);
@@ -2058,6 +2175,12 @@ public static class InstallerEngine
             {
                 statusCallback(isJapanese ? "未完了のインストール記録を修復中..." : "Recovering incomplete installation transaction...");
                 RecoverIncompleteTransactionUnlocked(fullInstallDir, isJapanese, (_, msg) => statusCallback(msg));
+                if (File.Exists(Path.Combine(fullInstallDir, "._ftpdx_tx.json")))
+                {
+                    throw new IOException(isJapanese
+                        ? "未完了インストール記録の完了処理が終わらなかったためアンインストールを中止しました。"
+                        : "Aborted uninstall because the incomplete installation transaction marker could not be finalized.");
+                }
             }
         }
 

@@ -6,6 +6,29 @@
 
 **FTPDX** のバージョン別変更履歴です。
 
+## [v0.7.10] - 2026-12-07
+
+### Security & Critical Fixes (P1: 2件全件修正)
+- **【P1-01】退避カレント(`.ftpdxcur`)自身を復元元にした際の管理情報消失を根絶 (`UploadRecoveryJournal.cs` / `FtpTransferEngine.cs`)**:
+  - `UploadRecoveryJournal.PreserveCurrentStagedBeforeOverwrite` を追加し、復元前に現在の本ファイルを新しい `.ftpdxcur` へ退避する際、既存の `StagedCurrentMainRemotePath` が復元元自身であっても必ず `StagedCurrentMainHistory` へ永続保全するよう修正。復元元の参照はリモート切替完了・不在確認後まで絶対に削除されず、SchemaVersion 3 互換性も完全維持。
+- **【P1-02】手動復元成功後に元の本ファイルを自動削除せず安全保持する仕様へ統一 (`FtpTransferEngine.cs` / `LocalizationManager.cs` / `lang/*.json`)**:
+  - `ResolveRecoveryRestoreCandidateAsync` で復元成功後に退避した元の本ファイル(`.ftpdxcur`)を自動削除する処理を撤廃し、確認ダイアログの説明どおり復旧候補一覧へ保持する動作へ統一（不要な場合はユーザーが既存の個別削除または「本ファイル採用」から明示的に削除可能）。
+
+### Fixed & Improved (P2: 6件全件修正 + xUnit 回帰テスト 27件へ拡充)
+- **【P2-03】復旧処理実行中のダイアログ終了(`×` / `Alt+F4`)・メイン画面操作競合を完全防止 (`MainForm.cs`)**:
+  - 復旧ダイアログへ `FormClosing` キャンセル制御と `ControlBox` 無効化を追加し、メイン画面側にも `_isRecoveryOperationRunning` を導入して転送・接続・切断・アプリ終了との排他を統一。
+- **【P2-04】手動復旧実行直前の所属・最新状態・リソース一致を原子的に検証 (`UploadRecoveryJournal.cs` / `FtpTransferEngine.cs` / `MainForm.cs`)**:
+  - `TryClaimForManualResolutionStrict` へ `expectedResourceKey`・`expectedUpdatedAtUtc`・`requiredAuxiliaryCandidates` 検証を統合し、別プロセス変更後の古い画面情報や所属外パスの操作を拒否。
+- **【P2-05】初回インストール記録書込中断時の 0 バイト・部分書込 `.tmp` からの安全な再インストール復旧を追加 (`installer/InstallerEngine.cs` / `installer/SetupForm.cs`)**:
+  - `FindUnverifiedOrphanedTxTempFiles` と `QuarantineUnverifiedTxTempFiles` を新設し、確認不能な一時ファイルを無断削除せずユーザー承認のもと専用退避フォルダへ安全移動してから再インストール可能に。
+- **【P2-06】復旧候補ローカル保存マニフェストの実ファイル整合＆逐次更新 (`FtpTransferEngine.cs`)**:
+  - `DownloadRecoveryCandidatesToLocalAsync` で実際に保存されたファイルの `actualSize`・`sha256` を計測し、1件保存／失敗ごとに `recovery_export_manifest.json`（`completedAll`・`savedCount`・`failedCount`・`error`）をアトミック更新。
+- **【P2-07】一時ファイル転送成功後のサイズ検証失敗時など完全性確認前の異常終了で一時ファイルを誤削除しないよう修正 (`FtpTransferEngine.cs`)**:
+  - `tempUploadTransferReturnedSuccess` と `tempConfirmedIncomplete` およびローカル送信元残存確認（`IsLocalSourceStillIntact`）を導入し、不完全と確定した場合以外は本ファイル不在時に一時ファイルを `ManualReviewRequired` として保護。
+- **【P2-08】インストール後処理(`CleanupPending`)が未完了のまま次トランザクションへ進む経路を遮断 (`installer/InstallerEngine.cs`)**:
+  - `ExecuteWindowsRegistrationAndCleanup(..., throwIfCleanupIncomplete: true)` および `InstallCore` / `UninstallCore` の `._ftpdx_tx.json` 残存ガードにより、前回後処理が完全終了するまで新規トランザクション開始を禁止。
+- **【自動回帰テスト拡充】`tests/FTPDX.Tests/SafetyAndRecoveryTests.cs` を 22件 → 27件へ拡充**。
+
 ## [v0.7.9] - 2026-12-07
 
 ### Build Fix (P0: 1件)

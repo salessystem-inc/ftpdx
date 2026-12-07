@@ -480,17 +480,100 @@ internal static class UploadRecoveryJournal
         return ok;
     }
 
-    public static bool TryClaimForManualResolutionStrict(string entryId, string sessionId, out UploadJournalEntry? claimed)
+    /// <summary>
+    /// P2-04: 指定された候補パスが最新ジャーナルエントリの正当な補助候補に所属するかを検証する。
+    /// </summary>
+    public static bool IsAuxiliaryCandidateOfEntry(UploadJournalEntry entry, string candidateRemotePath)
+    {
+        if (string.IsNullOrWhiteSpace(candidateRemotePath)) return false;
+        if (string.Equals(candidateRemotePath, entry.RemotePath, StringComparison.Ordinal)) return false;
+
+        if (!string.IsNullOrWhiteSpace(entry.OldRemotePath) &&
+            string.Equals(entry.OldRemotePath, candidateRemotePath, StringComparison.Ordinal)) return true;
+        if (!string.IsNullOrWhiteSpace(entry.TempRemotePath) &&
+            string.Equals(entry.TempRemotePath, candidateRemotePath, StringComparison.Ordinal)) return true;
+        if (!string.IsNullOrWhiteSpace(entry.StagedCurrentMainRemotePath) &&
+            string.Equals(entry.StagedCurrentMainRemotePath, candidateRemotePath, StringComparison.Ordinal)) return true;
+        if (entry.StagedCurrentMainHistory != null &&
+            entry.StagedCurrentMainHistory.Any(h => !string.IsNullOrWhiteSpace(h) &&
+                string.Equals(h, candidateRemotePath, StringComparison.Ordinal))) return true;
+
+        return false;
+    }
+
+    /// <summary>
+    /// P1-01: 退避カレント(.ftpdxcur)の新しい退避先を設定する前に、既存の StagedCurrentMainRemotePath を
+    /// （たとえそれが復元元自身であっても）必ず StagedCurrentMainHistory へ保全し、中断時の管理情報消失を構造的に防止する。
+    /// </summary>
+    public static void PreserveCurrentStagedBeforeOverwrite(UploadJournalEntry entry, string newStagedCurrentPath)
+    {
+        entry.StagedCurrentMainHistory ??= new List<string>();
+        if (!string.IsNullOrWhiteSpace(entry.StagedCurrentMainRemotePath) &&
+            !string.Equals(entry.StagedCurrentMainRemotePath, newStagedCurrentPath, StringComparison.Ordinal) &&
+            !entry.StagedCurrentMainHistory.Contains(entry.StagedCurrentMainRemotePath, StringComparer.Ordinal))
+        {
+            entry.StagedCurrentMainHistory.Add(entry.StagedCurrentMainRemotePath);
+        }
+        entry.StagedCurrentMainRemotePath = newStagedCurrentPath;
+    }
+
+    /// <summary>
+    /// P2-04: 所有権取得と同時に、最新ジャーナルのリソース一致・画面取得時点からの未変更(expectedUpdatedAtUtc)・
+    /// 操作対象候補の最新所属を原子的に検証する。
+    /// </summary>
+    public static bool TryClaimForManualResolutionStrict(
+        string entryId,
+        string sessionId,
+        out UploadJournalEntry? claimed,
+        out string rejectReason,
+        string? expectedResourceKey = null,
+        string? expectedUpdatedAtUtc = null,
+        IReadOnlyList<string>? requiredAuxiliaryCandidates = null)
     {
         UploadJournalEntry? result = null;
+        string reason = "";
         bool ok = ExecuteWithLock(() =>
         {
             var doc = LoadDocumentStrictUnlocked();
             int idx = doc.Entries.FindIndex(x => string.Equals(x.Id, entryId, StringComparison.Ordinal));
-            if (idx < 0) return false;
+            if (idx < 0)
+            {
+                reason = "対象の復旧エントリは既に解決または削除されています。一覧を再読み込みしてください。";
+                return false;
+            }
 
             var entry = doc.Entries[idx];
-            if (GetOwnerLiveness(entry) != OwnerLivenessState.Dead) return false;
+            if (GetOwnerLiveness(entry) != OwnerLivenessState.Dead)
+            {
+                reason = "対象エントリは別プロセスにより処理中です。完了後に再確認してください。";
+                return false;
+            }
+
+            if (!string.IsNullOrWhiteSpace(expectedResourceKey) &&
+                !string.Equals(ResolveEntryResourceKey(entry), expectedResourceKey, StringComparison.Ordinal))
+            {
+                reason = "接続先サーバーが復旧エントリの対象サーバーと一致しません。";
+                return false;
+            }
+
+            if (!string.IsNullOrWhiteSpace(expectedUpdatedAtUtc) &&
+                !string.Equals(entry.UpdatedAtUtc, expectedUpdatedAtUtc, StringComparison.Ordinal))
+            {
+                reason = "サーバーまたは復旧状態が別プロセスにより変更されました。再度「サーバー状態を確認」を実行してください。";
+                return false;
+            }
+
+            if (requiredAuxiliaryCandidates != null)
+            {
+                foreach (string candPath in requiredAuxiliaryCandidates)
+                {
+                    if (!IsAuxiliaryCandidateOfEntry(entry, candPath))
+                    {
+                        reason = $"指定された候補ファイル ({candPath}) は最新ジャーナルの復旧候補に存在しません。再度「サーバー状態を確認」を実行してください。";
+                        return false;
+                    }
+                }
+            }
 
             entry.OwnerInstanceId = CurrentInstanceId;
             entry.OwnerProcessId = CurrentProcessId;
@@ -504,6 +587,7 @@ internal static class UploadRecoveryJournal
             return true;
         });
         claimed = result;
+        rejectReason = reason;
         return ok;
     }
 

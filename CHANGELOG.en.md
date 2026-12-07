@@ -6,6 +6,23 @@
 
 All notable changes to **FTPDX** are documented in this file.
 
+## [v0.7.10] - 2026-12-07
+
+### Security & Critical Fixes (All 2 P1 Findings)
+- **[P1-01] Preserved restore-source metadata when restoring a staged current `.ftpdxcur` file (`UploadRecoveryJournal.cs`, `FtpTransferEngine.cs`)**:
+  - Added `UploadRecoveryJournal.PreserveCurrentStagedBeforeOverwrite` so any existing `StagedCurrentMainRemotePath`—even when selected as the restore source—is persisted into `StagedCurrentMainHistory` before staging the new `.ftpdxcur`, keeping SchemaVersion 3 fully compatible and ensuring no reference is lost on disconnect or failure.
+- **[P1-02] Stopped auto-deleting the displaced main file after manual restore (`FtpTransferEngine.cs`, `LocalizationManager.cs`, `lang/*.json`)**:
+  - Removed post-restore auto-deletion of `stagedCurrentMain` in `ResolveRecoveryRestoreCandidateAsync`; the previous main file is preserved as a `.ftpdxcur` candidate matching the confirmation prompt, and can be deleted explicitly via single-candidate delete or Keep Main.
+
+### Fixed & Improved (All 6 P2 Findings + 27 xUnit Regression Tests)
+- **[P2-03]** Blocked closing the Recovery Manager dialog (`×` / `Alt+F4`) and locked MainForm connect/disconnect/transfer/exit via `_isRecoveryOperationRunning` while a recovery action is executing.
+- **[P2-04]** Enforced atomic verification of `expectedResourceKey`, `expectedUpdatedAtUtc`, and auxiliary candidate membership inside `TryClaimForManualResolutionStrict` across all manual recovery actions.
+- **[P2-05]** Added user-approved quarantine (`FindUnverifiedOrphanedTxTempFiles` + `QuarantineUnverifiedTxTempFiles`) so 0-byte or partial initial `._ftpdx_tx.json.<32hex>.tmp` crash artifacts are safely moved outside the install directory without deletion, enabling clean reinstallation.
+- **[P2-06]** Updated `DownloadRecoveryCandidatesToLocalAsync` to compute real saved file sizes and SHA-256 hashes and incrementally update `recovery_export_manifest.json` (`completedAll`, `savedCount`, `failedCount`, per-file errors) after each candidate.
+- **[P2-07]** Prevented deleting `.ftpdxtmp` in `UploadFileAtomicSafeAsync`'s `finally` block when upload succeeded (`tempUploadTransferReturnedSuccess`) but size verification failed, or when local source integrity and main file existence cannot be verified.
+- **[P2-08]** Added `throwIfCleanupIncomplete: true` in `ExecuteWindowsRegistrationAndCleanup` during recovery plus explicit `._ftpdx_tx.json` guards in `InstallCore` and `UninstallCore` so a new transaction can never overwrite an unfinished `CleanupPending` marker.
+- **[Tests]** Expanded `tests/FTPDX.Tests/SafetyAndRecoveryTests.cs` from 22 to 27 regression tests covering all v0.7.10 fixes.
+
 ## [v0.7.9] - 2026-12-07
 
 ### Build Fix (P0: 1 Finding)

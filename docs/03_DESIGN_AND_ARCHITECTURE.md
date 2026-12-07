@@ -65,6 +65,6 @@ FTPDX は UI 層、通信・転送エンジン層、永続化・ローカライ�
 
 ## 4. 今後の拡張余地 (Roadmap)
 
-- **SFTP (SSH File Transfer Protocol)**: v0.7.9 は FTP / FTPS 専用。将来的に `SSH.NET` を導入し共通インターフェースで統合可能。
+- **SFTP (SSH File Transfer Protocol)**: v0.7.10 は FTP / FTPS 専用。将来的に `SSH.NET` を導入し共通インターフェースで統合可能。
 - **転送キューの永続化**: 未完了キューの JSON 保存による電源断後レジューム。
 - **コミュニティ言語パック拡充**: `lang/` 配下への多言語 JSON 拡充。

@@ -2,7 +2,7 @@
   "code": "en",
   "name": "English",
   "author": "salessystem-inc",
-  "version": "0.7.9",
+  "version": "0.7.10",
   "strings": {
     "app.title": "FTPDX {0} — Lightweight Resilient Parallel FTP/FTPS Client",
     "app.about_title": "About FTPDX",
@@ -352,9 +352,10 @@
     "recovery.btn_restore_selected": "Restore Selected Candidate",
     "recovery.btn_delete_selected": "Delete Selected Auxiliary File",
     "recovery.btn_keep_all_unlock": "Keep All Files & Unlock",
-    "recovery.confirm_restore_selected": "Safely restore selected candidate [{0}] ({1}) to ({2})?\n* Other remaining candidate files will NOT be auto-deleted.",
+    "recovery.confirm_restore_selected": "Safely restore selected candidate [{0}] ({1}) to ({2})?\n* Any existing main file will be safely preserved as a .ftpdxcur candidate, and no other candidates will be auto-deleted.",
     "recovery.confirm_delete_selected": "Delete ONLY the selected auxiliary candidate [{0}] ({1}) from the server?\n* Main file and other candidates will not be deleted.",
     "recovery.confirm_keep_main_list": "Keep current main file ({0}) and delete ONLY the listed auxiliary files below from the server?\n\n{1}",
-    "recovery.confirm_keep_all_unlock": "Unlock ({0}) WITHOUT deleting any file on the server (keeps main, staged originals, history, and temp files intact)?"
+    "recovery.confirm_keep_all_unlock": "Unlock ({0}) WITHOUT deleting any file on the server (keeps main, staged originals, history, and temp files intact)?",
+    "recovery.busy_close_blocked": "A recovery operation is currently running. Please wait until it completes before closing."
   }
 }

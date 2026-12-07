@@ -1968,6 +1968,33 @@ public class SetupForm : Form
         string rawDir = _txtInstallDir.Text.Trim();
         try
         {
+            // P2-05: 初回トランザクション書込中断の不完全な .tmp ファイルのみが残留している場合、
+            // 勝手に削除せずユーザー承認を得て専用退避フォルダへ安全移動してからインストールを続行できるようにする
+            var unverifiedTmps = InstallerEngine.FindUnverifiedOrphanedTxTempFiles(rawDir, _isJapanese);
+            if (unverifiedTmps.Count > 0)
+            {
+                string fileList = string.Join(Environment.NewLine, unverifiedTmps.Select(f => $"  - {Path.GetFileName(f)}"));
+                var qDr = MessageBox.Show(
+                    this,
+                    _isJapanese
+                        ? $"前回の初回インストール中断時に残った可能性がある未検証の一時ファイルが見つかりました:\n\n{fileList}\n\nこれらのファイルを削除せず別の退避フォルダへ安全移動してからインストールを続行しますか？"
+                        : $"Unverified temporary file(s) from a potentially interrupted initial installation were found:\n\n{fileList}\n\nMove them safely to a quarantine folder (without deleting) and continue installing?",
+                    Text,
+                    MessageBoxButtons.YesNo,
+                    MessageBoxIcon.Warning,
+                    MessageBoxDefaultButton.Button2);
+                if (qDr != DialogResult.Yes) return;
+                string quarantinedTo = InstallerEngine.QuarantineUnverifiedTxTempFiles(rawDir, unverifiedTmps, _isJapanese);
+                MessageBox.Show(
+                    this,
+                    _isJapanese
+                        ? $"一時ファイルを安全退避しました:\n{quarantinedTo}"
+                        : $"Temporary file(s) were safely quarantined to:\n{quarantinedTo}",
+                    Text,
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Information);
+            }
+
             if (InstallerEngine.HasIncompleteTransaction(rawDir, out string txDetail))
             {
                 var txDr = MessageBox.Show(

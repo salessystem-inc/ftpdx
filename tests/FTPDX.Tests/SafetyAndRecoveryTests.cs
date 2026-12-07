@@ -84,6 +84,7 @@ public sealed class SafetyAndRecoveryTests : IDisposable
         InstallerEngine.UserDataDirOverride = Path.Combine(_tempRoot, "userdata");
         _fakeWin = new FakeWindowsIntegrationService(_tempRoot);
         InstallerEngine.WindowsIntegrationOverride = _fakeWin;
+        InstallerEngine.QuarantineRootOverride = Path.Combine(_tempRoot, "quarantine");
     }
 
     public void Dispose()
@@ -91,6 +92,7 @@ public sealed class SafetyAndRecoveryTests : IDisposable
         UploadRecoveryJournal.JournalDirectoryOverride = null;
         InstallerEngine.UserDataDirOverride = null;
         InstallerEngine.WindowsIntegrationOverride = null;
+        InstallerEngine.QuarantineRootOverride = null;
         try { if (Directory.Exists(_tempRoot)) Directory.Delete(_tempRoot, recursive: true); } catch { }
     }
 
@@ -758,4 +760,173 @@ public sealed class SafetyAndRecoveryTests : IDisposable
         Assert.True(File.Exists(journalPath));
         Assert.True(File.Exists(bakPath));
     }
+
+    [Fact]
+    public void Journal_PreserveCurrentStagedBeforeOverwrite_NeverDropsRestoreSourceWhenRestoringStagedCurrent()
+    {
+        var entry = new UploadJournalEntry
+        {
+            Id = "p101-test",
+            ResourceKey = "example.com|21|user",
+            RemotePath = "/index.php",
+            StagedCurrentMainRemotePath = "/.index.php.A.ftpdxcur",
+            State = UploadJournalState.ManualReviewRequired
+        };
+
+        UploadRecoveryJournal.PreserveCurrentStagedBeforeOverwrite(entry, "/.index.php.B.ftpdxcur");
+
+        Assert.Equal("/.index.php.B.ftpdxcur", entry.StagedCurrentMainRemotePath);
+        Assert.Contains("/.index.php.A.ftpdxcur", entry.StagedCurrentMainHistory);
+        Assert.True(UploadRecoveryJournal.EntryBlocksOperation(entry, "/.index.php.A.ftpdxcur", opIsDir: false));
+        Assert.True(UploadRecoveryJournal.EntryBlocksOperation(entry, "/.index.php.B.ftpdxcur", opIsDir: false));
+    }
+
+    [Fact]
+    public void Journal_ManualResolutionClaim_RejectsStaleUpdatedAt_WrongResource_AndNonMemberCandidate()
+    {
+        var e = new UploadJournalEntry
+        {
+            Id = "p204-entry",
+            ResourceKey = "srv1.example.com|21|alice",
+            SiteKey = "srv1.example.com|21|alice|2",
+            Host = "srv1.example.com",
+            Port = 21,
+            User = "alice",
+            RemotePath = "/app.php",
+            OldRemotePath = "/.app.php.old.ftpdxold",
+            State = UploadJournalState.ManualReviewRequired
+        };
+        UploadRecoveryJournal.RegisterNewStrict(e);
+        UploadRecoveryJournal.ReleaseClaimStrict(e.Id);
+
+        var latest = UploadRecoveryJournal.LoadForResourceStrict("srv1.example.com|21|alice")[0];
+
+        bool okWrongRes = UploadRecoveryJournal.TryClaimForManualResolutionStrict(
+            e.Id, "sess2", out _, out _,
+            expectedResourceKey: "other.example.com|21|alice",
+            expectedUpdatedAtUtc: latest.UpdatedAtUtc,
+            requiredAuxiliaryCandidates: new[] { "/.app.php.old.ftpdxold" });
+        Assert.False(okWrongRes);
+
+        bool okStale = UploadRecoveryJournal.TryClaimForManualResolutionStrict(
+            e.Id, "sess2", out _, out _,
+            expectedResourceKey: "srv1.example.com|21|alice",
+            expectedUpdatedAtUtc: "2020-01-01T00:00:00.0000000Z",
+            requiredAuxiliaryCandidates: new[] { "/.app.php.old.ftpdxold" });
+        Assert.False(okStale);
+
+        bool okNonMember = UploadRecoveryJournal.TryClaimForManualResolutionStrict(
+            e.Id, "sess2", out _, out _,
+            expectedResourceKey: "srv1.example.com|21|alice",
+            expectedUpdatedAtUtc: latest.UpdatedAtUtc,
+            requiredAuxiliaryCandidates: new[] { "/unrelated.php" });
+        Assert.False(okNonMember);
+
+        bool okValid = UploadRecoveryJournal.TryClaimForManualResolutionStrict(
+            e.Id, "sess2", out var claimed, out _,
+            expectedResourceKey: "srv1.example.com|21|alice",
+            expectedUpdatedAtUtc: latest.UpdatedAtUtc,
+            requiredAuxiliaryCandidates: new[] { "/.app.php.old.ftpdxold" });
+        Assert.True(okValid);
+        Assert.NotNull(claimed);
+        UploadRecoveryJournal.ReleaseClaimStrict(e.Id);
+    }
+
+    [Fact]
+    public void ExportManifest_RecordsActualFileSizeSha256_AndPartialFailureStatus()
+    {
+        string outDir = Path.Combine(_tempRoot, "export_manifest_test");
+        Directory.CreateDirectory(outDir);
+        string savedFile = Path.Combine(outDir, "MAIN_index.php");
+        byte[] payload = Encoding.UTF8.GetBytes("<?php echo 'actual content'; ?>");
+        File.WriteAllBytes(savedFile, payload);
+        string expectedSha = Convert.ToHexString(SHA256.HashData(payload)).ToLowerInvariant();
+
+        var records = new List<FtpTransferEngine.RecoveryExportFileRecord>
+        {
+            new("MAIN", "/index.php", "MAIN_index.php", "Saved", payload.Length, expectedSha, 10, "", ""),
+            new("OLD", "/.index.php.old", "", "Failed", -1, "", 20, "", "Connection dropped")
+        };
+
+        FtpTransferEngine.WriteRecoveryExportManifestAtomic(
+            outDir, "e1", "example.com", 21, "user", "/index.php", completedAll: false, records);
+
+        string manifestPath = Path.Combine(outDir, "recovery_export_manifest.json");
+        Assert.True(File.Exists(manifestPath));
+        using var doc = JsonDocument.Parse(File.ReadAllText(manifestPath, Encoding.UTF8));
+        Assert.False(doc.RootElement.GetProperty("completedAll").GetBoolean());
+        Assert.Equal(1, doc.RootElement.GetProperty("savedCount").GetInt32());
+        Assert.Equal(1, doc.RootElement.GetProperty("failedCount").GetInt32());
+        var first = doc.RootElement.GetProperty("files")[0];
+        Assert.Equal(payload.Length, first.GetProperty("actualSize").GetInt64());
+        Assert.Equal(expectedSha, first.GetProperty("sha256").GetString());
+    }
+
+    [Fact]
+    public void Installer_ZeroByteAndPartialInitialTxTmp_CanBeSafelyQuarantinedToAllowReinstall()
+    {
+        string installDir = Path.Combine(_tempRoot, "ftpdx_quarantine_reinstall");
+        Directory.CreateDirectory(installDir);
+        string zeroTmp = Path.Combine(installDir, $"._ftpdx_tx.json.{Guid.NewGuid():N}.tmp");
+        string partialTmp = Path.Combine(installDir, $"._ftpdx_tx.json.{Guid.NewGuid():N}.tmp");
+        File.WriteAllText(zeroTmp, "", new UTF8Encoding(false));
+        File.WriteAllText(partialTmp, "{\"SchemaVersion\": 2, \"Trans", new UTF8Encoding(false));
+
+        Assert.Throws<InvalidOperationException>(() =>
+            InstallerEngine.ValidateTargetDirectoryForInstall(installDir, isJapanese: false));
+
+        var found = InstallerEngine.FindUnverifiedOrphanedTxTempFiles(installDir, isJapanese: false);
+        Assert.Equal(2, found.Count);
+
+        string qDir = InstallerEngine.QuarantineUnverifiedTxTempFiles(installDir, found, isJapanese: false);
+        Assert.True(Directory.Exists(qDir));
+        Assert.True(File.Exists(Path.Combine(qDir, Path.GetFileName(zeroTmp))));
+        Assert.Equal("{\"SchemaVersion\": 2, \"Trans", File.ReadAllText(Path.Combine(qDir, Path.GetFileName(partialTmp)), Encoding.UTF8));
+
+        InstallerEngine.ValidateTargetDirectoryForInstall(installDir, isJapanese: false);
+    }
+
+    [Fact]
+    public void Installer_CommittedRecovery_ThrowsWhenCleanupFails_PreservingCleanupPendingMarker()
+    {
+        string installDir = Path.Combine(_tempRoot, "ftpdx_cleanup_locked");
+        Directory.CreateDirectory(installDir);
+        string txId = "lock12345678";
+        string rbDir = Path.Combine(installDir, $"._ftpdx_rollback_{txId}");
+        Directory.CreateDirectory(rbDir);
+        string lockedFile = Path.Combine(rbDir, "FTPDX.exe");
+        File.WriteAllText(lockedFile, "LOCKED_OLD");
+        File.WriteAllText(Path.Combine(installDir, "FTPDX.exe"), "NEW_EXE");
+        File.WriteAllText(Path.Combine(installDir, "install_manifest.txt"), "FTPDX.exe");
+
+        var tx = new InstallTransactionRecord
+        {
+            SchemaVersion = 2,
+            TransactionId = txId,
+            State = InstallTransactionState.Committed,
+            TargetInstallDir = installDir,
+            RollbackDir = rbDir,
+            CreateDesktopShortcut = false,
+            CreateStartMenuShortcut = false,
+            RunAtWindowsStartup = false,
+            IsJapanese = false,
+            AllowedInstalledRelativePaths = new() { "FTPDX.exe", "install_manifest.txt" },
+            BackedUpRelativePaths = new() { "FTPDX.exe" }
+        };
+        string markerPath = Path.Combine(installDir, "._ftpdx_tx.json");
+        File.WriteAllText(markerPath, JsonSerializer.Serialize(tx), new UTF8Encoding(false));
+
+        using (var lockStream = new FileStream(lockedFile, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            if (OperatingSystem.IsWindows())
+            {
+                Assert.Throws<IOException>(() =>
+                    InstallerEngine.RecoverIncompleteTransactionUnlocked(installDir, isJapanese: false, null));
+                Assert.True(File.Exists(markerPath));
+                Assert.True(InstallerEngine.TryReadValidatedTransaction(installDir, out var persisted, out _));
+                Assert.Equal(InstallTransactionState.CleanupPending, persisted!.State);
+            }
+        }
+    }
 }
+

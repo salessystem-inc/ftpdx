@@ -12,7 +12,7 @@
 
 A **lightweight, crash-proof, always-connected** multi-connection parallel FTP / FTPS client for Windows built with C# (.NET 8 WinForms).
 
-- **Version**: `v0.7.9`
+- **Version**: `v0.7.10`
 - **Author**: [`salessystem-inc`](https://github.com/salessystem-inc)
 - **Repository**: https://github.com/salessystem-inc/ftpdx
 - **License**: MIT License
@@ -48,11 +48,11 @@ A **lightweight, crash-proof, always-connected** multi-connection parallel FTP /
 2. Double-click `build.bat` (or `build_installer.bat`) — or `build_standalone.bat` for self-contained builds with .NET 8 bundled.
    - Automatically detects your Windows architecture (`x64` / `arm64` / `x86`), installs `.NET 8 SDK` if missing, and builds **both the Portable EXE and the Windows Setup Installer EXE**.
 3. Choose either edition:
-   - **Installer Edition**: Run `dist-installer\FTPDX_Setup_v0.7.9.exe` (or `dist-installer-standalone\FTPDX_Setup_v0.7.9_standalone.exe`) to choose Desktop/Start Menu shortcuts and Windows startup auto-launch.
+   - **Installer Edition**: Run `dist-installer\FTPDX_Setup_v0.7.10.exe` (or `dist-installer-standalone\FTPDX_Setup_v0.7.10_standalone.exe`) to choose Desktop/Start Menu shortcuts and Windows startup auto-launch.
    - **Portable Edition (No Install)**: Run `dist\FTPDX.exe` (or `dist-standalone\FTPDX.exe`) directly.
 
 ### GitHub Actions Automated Releases
-Pushing any `v*` tag (e.g. `v0.7.9`) triggers `.github/workflows/build-and-release.yml` to automatically publish all 4 Windows x64 assets on [Releases](https://github.com/salessystem-inc/ftpdx/releases): Portable ZIP (lightweight & standalone) and Setup Installer EXE (lightweight & standalone).
+Pushing any `v*` tag (e.g. `v0.7.10`) triggers `.github/workflows/build-and-release.yml` to automatically publish all 4 Windows x64 assets on [Releases](https://github.com/salessystem-inc/ftpdx/releases): Portable ZIP (lightweight & standalone) and Setup Installer EXE (lightweight & standalone).
 
 ---
 

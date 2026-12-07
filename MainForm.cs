@@ -15,7 +15,7 @@ namespace FTPDX;
 
 public class MainForm : Form
 {
-    private const string AppVersion = "v0.7.9";
+    private const string AppVersion = "v0.7.10";
 
     private readonly FtpTransferEngine _engine = new();
     private CancellationTokenSource? _transferCts;
@@ -33,6 +33,7 @@ public class MainForm : Form
     private List<FtpBookmark> _bookmarks = new();
     private List<FailedTransferItem> _failedItems = new();
     private bool _isTransferring;
+    private bool _isRecoveryOperationRunning;
     private bool _isConnecting;
     private volatile bool _isScanning;
     private volatile bool _isPreviewScanning;
@@ -1372,7 +1373,7 @@ public class MainForm : Form
     private void UpdateUploadBackupUiState()
     {
         bool enabled = _chkUploadBackup.Checked;
-        bool busy = _isTransferring || _isConnecting;
+        bool busy = _isTransferring || _isConnecting || _isRecoveryOperationRunning;
         _txtUploadBackupDir.Enabled = enabled && !busy;
         _btnUploadBackupBrowse.Enabled = !busy;
         string dir = _txtUploadBackupDir.Text.Trim();
@@ -1588,7 +1589,7 @@ public class MainForm : Form
         int localChecked = CountCheckedSelectable(_lvLocal);
         int remoteChecked = CountCheckedSelectable(_lvRemote);
 
-        bool busy = _isTransferring || _isConnecting;
+        bool busy = _isTransferring || _isConnecting || _isRecoveryOperationRunning;
 
         // ローカルチェック時はアップロードのみ有効、リモートチェック時はダウンロードのみ有効
         bool canUpload = !busy && configured && localChecked > 0 && remoteChecked == 0;
@@ -1951,7 +1952,7 @@ public class MainForm : Form
         };
         _lvRemote.DragDrop += (_, e) =>
         {
-            if (_isTransferring || _isConnecting) return;
+            if (_isTransferring || _isConnecting || _isRecoveryOperationRunning) return;
             if (e.Data?.GetData(DataFormats.FileDrop) is string[] paths && paths.Length > 0)
             {
                 // OLE DragDrop ハンドラを即時返却してエクスプローラーのブロックを防いでから確認ダイアログを表示
@@ -1964,6 +1965,13 @@ public class MainForm : Form
 
         FormClosing += (_, e) =>
         {
+            // P2-03: 復旧操作の実行中はアプリ終了をブロックし、途中破棄・競合を防止
+            if (_isRecoveryOperationRunning)
+            {
+                MessageBox.Show(this, T("recovery.busy_close_blocked"), "FTPDX", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                e.Cancel = true;
+                return;
+            }
             if (_isTransferring)
             {
                 var dr = MessageBox.Show(
@@ -2310,7 +2318,7 @@ public class MainForm : Form
 
     private async Task ConnectAsync()
     {
-        if (_isTransferring || _isConnecting) return;
+        if (_isTransferring || _isConnecting || _isRecoveryOperationRunning) return;
 
         string host = _txtHost.Text.Trim();
         if (string.IsNullOrEmpty(host))
@@ -2385,7 +2393,7 @@ public class MainForm : Form
 
     private async Task DisconnectAsync()
     {
-        if (_isTransferring) return;
+        if (_isTransferring || _isRecoveryOperationRunning) return;
         _connectedHostLabel = "";
         _connectedBookmarkName = "";
         await _engine.DisconnectAsync();
@@ -3455,7 +3463,7 @@ public class MainForm : Form
     // --- P1-04 / P2-06 / P2-07 / P2-12: 候補ファイル単位の復旧保留確認・解決ダイアログ ---
     private async Task ShowPendingRecoveryDialogAsync()
     {
-        if (!_engine.IsConfigured || _isTransferring) return;
+        if (!_engine.IsConfigured || _isTransferring || _isRecoveryOperationRunning) return;
 
         List<UploadJournalEntry> entries;
         try
@@ -3637,9 +3645,23 @@ public class MainForm : Form
             ThemeManager.StyleButton(btnClose, _theme);
         }
 
+        // P2-03: 復旧操作の実行中はウィンドウ右上の「×」や Alt+F4 による強制クローズを確実に禁止する
+        form.FormClosing += (_, ev) =>
+        {
+            if (dialogBusy)
+            {
+                ev.Cancel = true;
+                MessageBox.Show(form, T("recovery.busy_close_blocked"), T("recovery.title"), MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+        };
+
         void SetDialogBusy(bool busy)
         {
             dialogBusy = busy;
+            _isRecoveryOperationRunning = busy;
+            if (!IsDisposed) SyncActionMenuStates();
+            if (form.IsDisposed) return;
+            form.ControlBox = !busy;
             form.Cursor = busy ? Cursors.WaitCursor : Cursors.Default;
             SyncRecoveryActionButtons();
         }
@@ -3772,11 +3794,12 @@ public class MainForm : Form
                 MessageBoxIcon.Warning,
                 MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
 
+            string? expectedUpdated = currentLiveStatus?.Entry.UpdatedAtUtc ?? e.UpdatedAtUtc;
             SetDialogBusy(true);
             try
             {
-                await _engine.ResolveRecoveryRestoreCandidateAsync(e.Id, cand.Kind, cand.RemotePath, EnqueueLog, CancellationToken.None);
-                ReloadList();
+                await _engine.ResolveRecoveryRestoreCandidateAsync(e.Id, cand.Kind, cand.RemotePath, EnqueueLog, CancellationToken.None, expectedUpdated);
+                if (!form.IsDisposed) ReloadList();
                 await LoadRemoteDirectoryAsync(_currentRemotePath);
             }
             catch (Exception ex)
@@ -3802,11 +3825,12 @@ public class MainForm : Form
                 MessageBoxIcon.Warning,
                 MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
 
+            string? expectedUpdated = currentLiveStatus?.Entry.UpdatedAtUtc ?? e.UpdatedAtUtc;
             SetDialogBusy(true);
             try
             {
-                await _engine.ResolveRecoveryDeleteSingleCandidateAsync(e.Id, cand.RemotePath, EnqueueLog, CancellationToken.None);
-                ReloadList();
+                await _engine.ResolveRecoveryDeleteSingleCandidateAsync(e.Id, cand.RemotePath, EnqueueLog, CancellationToken.None, expectedUpdated);
+                if (!form.IsDisposed) ReloadList();
                 await LoadRemoteDirectoryAsync(_currentRemotePath);
             }
             catch (Exception ex)
@@ -3841,11 +3865,12 @@ public class MainForm : Form
                 MessageBoxIcon.Warning,
                 MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
 
+            string? expectedUpdated = currentLiveStatus?.Entry.UpdatedAtUtc ?? e.UpdatedAtUtc;
             SetDialogBusy(true);
             try
             {
-                await _engine.ResolveRecoveryKeepMainAsync(e.Id, auxToDelete, EnqueueLog, CancellationToken.None);
-                ReloadList();
+                await _engine.ResolveRecoveryKeepMainAsync(e.Id, auxToDelete, EnqueueLog, CancellationToken.None, expectedUpdated);
+                if (!form.IsDisposed) ReloadList();
                 await LoadRemoteDirectoryAsync(_currentRemotePath);
             }
             catch (Exception ex)
@@ -3870,11 +3895,12 @@ public class MainForm : Form
                 MessageBoxIcon.Question,
                 MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
 
+            string? expectedUpdated = currentLiveStatus?.Entry.UpdatedAtUtc ?? e.UpdatedAtUtc;
             SetDialogBusy(true);
             try
             {
-                await _engine.ResolveRecoveryKeepAllUnlockAsync(e.Id, EnqueueLog, CancellationToken.None);
-                ReloadList();
+                await _engine.ResolveRecoveryKeepAllUnlockAsync(e.Id, EnqueueLog, CancellationToken.None, expectedUpdated);
+                if (!form.IsDisposed) ReloadList();
                 await LoadRemoteDirectoryAsync(_currentRemotePath);
             }
             catch (Exception ex)
