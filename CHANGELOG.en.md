@@ -1,10 +1,19 @@
-<p align="right">
-  <a href="./CHANGELOG.md">日本語</a> | <b>English</b>
-</p>
+## [v0.7.13] - 2026-12-07
 
-# Changelog
+### Security & Critical Fixes (All 2 P1 Findings)
+- **[P1-01] Hardened `DownloadPathOwnershipMap` fail-closed error handling & eliminated destructive 20,000-entry eviction (`FtpTransferEngine.cs`)**:
+  - Removed silent empty-map / swallow-save / fallback-to-candidate paths on corruption, permission errors, save failure, Mutex timeout, or alternative-name exhaustion; all fail closed with `.corrupt` preservation and explicit exceptions.
+  - Above 20,000 entries, pruning now removes **only** entries whose local files no longer exist (`!File.Exists`), preserving ownership protection for every existing local file indefinitely.
+- **[P1-02] Implemented two-phase reservation & atomic commit for download ownership (`FtpTransferEngine.cs`)**:
+  - Added `DownloadPathOwnershipMap.CommitDownloadedFileAtomically` executing `Reserve (Confirmed=false, PreviousSourceKey)` → `File.Move` → `Confirm (Confirmed=true)` under the cross-process Mutex, rolling back reservations if `File.Move` fails and preventing `IsSameSizeLocalFile` from ever skipping unconfirmed entries (backward-compatible with v0.7.12 string maps).
 
-All notable changes to **FTPDX** are documented in this file.
+### Fixed & Improved (All 5 P2 Findings + 50 xUnit Regression Tests)
+- **[P2-03]** Loaded the full ownership map in `ResolveDownloadLocalPathForDisk` and `DeduplicateAndResolveDownloadCollisions` and added reverse-lookup reuse so re-downloading a conflicting remote file reuses its existing hashed alternative path instead of proliferating `_2`, `_3` copies.
+- **[P2-04]** Added `ResourceKey` to `TransferPreviewResult`, unified `ShowTransferPreviewDialog` detail-list skip checks with summary & actual transfer (`IsSameSizeLocalFile(..., resourceKey, ownershipSnapshot)`), reflected redirected folder destinations in directory preview rows, and logged commit-time destination changes.
+- **[P2-05]** Added `PartitionRetryItems` in `RetryFailedItemsAsync` so previously vanished local directories (recorded as `FileTransfer`) automatically promote to `DirectoryScan` once restored.
+- **[P2-06]** Reordered `TryStageUninstallerForDeferredDelete` to persist SHA-256 metadata `.json` atomically **before** moving the uninstaller EXE, and allowed user-approved quarantine (without deletion) of unverified stray `._ftpdx_del_<32hex>.exe/.json` crash artifacts (`installer/InstallerEngine.cs`).
+- **[P2-07 / CI Test Fix]** Switched `IsSameSizeLocalFile_DoesNotSkipWhenOwnedByDifferentRemoteFile` from BOM-emitting `Encoding.UTF8` (13 bytes) to `new UTF8Encoding(false)` (10 bytes) with explicit length assertion.
+- **[Tests]** Expanded `tests/FTPDX.Tests/SafetyAndRecoveryTests.cs` from 43 to 50 regression tests covering all v0.7.13 fixes.
 
 ## [v0.7.12] - 2026-12-07
 

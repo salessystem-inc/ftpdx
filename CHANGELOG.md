@@ -1,10 +1,20 @@
-<p align="right">
-  <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
-</p>
+## [v0.7.13] - 2026-12-07
 
-# 変更履歴 (Changelog)
+### Security & Critical Fixes (P1: 2件全件修正)
+- **【P1-01】`DownloadPathOwnershipMap` の異常系フェイルクローズ化＆ 20,000 件超過時の保護情報維持 (`FtpTransferEngine.cs`)**:
+  - 所有権マップ（`download_path_map.json`）の破損・読込不能・保存失敗・Mutex 取得タイムアウト時に、空マップや元パスへフォールバックせず確実に例外停止（`.corrupt` 退避＋`NonRetryableTransferException` / `TimeoutException`）するよう刷新。
+  - `ResolveDownloadLocalPathWithOwnershipMap` の全代替候補衝突時も元パスへ戻さず `IOException` で安全停止。
+  - 20,000 件超過時の自動整理では、ディスク上に実ファイルが存在する保護エントリは一切削除せず、既に削除済みのローカルファイル（`!File.Exists`）のみ整理するよう変更。
+- **【P1-02】ダウンロード所有権の 2 相トランザクション確定（予約 → 配置 → 確定）を実装 (`FtpTransferEngine.cs`)**:
+  - `DownloadPathOwnershipMap.CommitDownloadedFileAtomically` を導入し、Mutex 排他下で「`Confirmed = false`（`PreviousSourceKey` 保持）の予約保存 → 実ファイル `File.Move` → `Confirmed = true` の確定保存」を一貫実行。`File.Move` 失敗時は予約をロールバックし、`IsSameSizeLocalFile` でも未確定エントリ（`Confirmed == false`）を絶対にスキップしない設計へ統一（v0.7.12 の文字列マップ形式とも後方互換維持）。
 
-**FTPDX** のバージョン別変更履歴です。
+### Fixed & Improved (P2: 5件全件修正 + xUnit 回帰テスト 50件へ拡充)
+- **【P2-03】同じリモートファイルの再ダウンロード時に別名ファイルが増殖する不具合を解消 (`FtpTransferEngine.cs`)**: `ResolveDownloadLocalPathForDisk` / `DeduplicateAndResolveDownloadCollisions` で完全な所有権マップを参照し、同一リモートファイルが過去に保存した確定済み代替パスを逆引き再利用。
+- **【P2-04】プレビュー集計・詳細一覧・実転送のスキップ判定と保存先表示を統一 (`MainForm.cs` / `FtpTransferEngine.cs`)**: `TransferPreviewResult` に `ResourceKey` を保持し、プレビュー詳細一覧でも同一の `IsSameSizeLocalFile(..., resourceKey, ownershipSnapshot)` を使用。フォルダプレビューでも衝突分離先を明示し、実転送の確定時変更も `[保存先変更]` ログへ記録。
+- **【P2-05】探索前に消失したローカルフォルダが復元された後に再探索できるよう修正 (`FtpTransferEngine.cs`)**: `PartitionRetryItems` を導入し、再試行時に `Directory.Exists(job.LocalPath)` が成立するアップロードジョブを自動的に `DirectoryScan` へ昇格して再探索。
+- **【P2-06】アンインストーラー退避メタデータの先行永続化＆未検証退避ファイルの安全隔離対応 (`installer/InstallerEngine.cs`)**: `TryStageUninstallerForDeferredDelete` で SHA-256 署名付き `.json` メタデータを先にアトミック保存してから EXE を移動する順序へ変更。さらに未検証の孤立 `._ftpdx_del_<32桁Hex>.exe/.json` もユーザー承認のうえで削除せず退避フォルダへ安全隔離可能に。
+- **【P2-07 / CI テスト修正】`IsSameSizeLocalFile_DoesNotSkipWhenOwnedByDifferentRemoteFile` の UTF-8 BOM 3 バイト混入（13 バイト vs 10 バイト）を `new UTF8Encoding(false)` へ修正 (`tests/FTPDX.Tests/SafetyAndRecoveryTests.cs`)**。
+- **【自動回帰テスト拡充】`tests/FTPDX.Tests/SafetyAndRecoveryTests.cs` を 43件 → 50件へ拡充**（マップ破損・Mutex タイムアウト・20,000 件超実ファイル維持・`File.Move` 失敗時ロールバック＆未確定スキップ禁止・同一代替名の再利用・復元フォルダの `DirectoryScan` 昇格・退避前クラッシュ孤立メタデータ検証・未検証退避 EXE 安全隔離を追加）。
 
 ## [v0.7.12] - 2026-12-07
 

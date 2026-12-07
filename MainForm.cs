@@ -15,7 +15,7 @@ namespace FTPDX;
 
 public class MainForm : Form
 {
-    private const string AppVersion = "v0.7.12";
+    private const string AppVersion = "v0.7.13";
 
     private readonly FtpTransferEngine _engine = new();
     private CancellationTokenSource? _transferCts;
@@ -3151,6 +3151,15 @@ public class MainForm : Form
         string actDl = T("preview.act_download");
         string actSkip = T("preview.act_skip");
         bool skipSame = _chkSkipSameSize.Checked;
+        // P2-04: プレビュー集計・詳細一覧・実転送で完全に同一のスキップ判定(ResourceKey + 所有権マップ)を使用
+        string previewResourceKey = !string.IsNullOrWhiteSpace(preview.ResourceKey)
+            ? preview.ResourceKey
+            : _engine.ActiveResourceKey;
+        Dictionary<string, DownloadOwnershipEntry>? previewOwnership = null;
+        if (!preview.IsUpload && skipSame)
+        {
+            try { previewOwnership = DownloadPathOwnershipMap.LoadSnapshotStrict(); } catch { }
+        }
         int displayCount = Math.Min(preview.Jobs.Count, maxDetailDisplay);
         var fileItems = new List<ListViewItem>(displayCount);
         for (int i = 0; i < displayCount; i++)
@@ -3158,7 +3167,7 @@ public class MainForm : Form
             var j = preview.Jobs[i];
             string actionLabel = j.IsUpload
                 ? actUp
-                : (FtpTransferEngine.IsSameSizeLocalFile(j, skipSame) ? actSkip : actDl);
+                : (FtpTransferEngine.IsSameSizeLocalFile(j, skipSame, previewResourceKey, previewOwnership) ? actSkip : actDl);
             string src = j.IsUpload ? j.LocalPath : j.RemotePath;
             string dst = j.IsUpload ? j.RemotePath : j.LocalPath;
 

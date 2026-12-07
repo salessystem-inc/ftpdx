@@ -403,7 +403,7 @@ public static class InstallerEngine
         }
     }
     public const string AppName = "FTPDX";
-    public const string AppVersion = "0.7.12";
+    public const string AppVersion = "0.7.13";
     private const int MaxPayloadEntries = 500;
     private const long MaxPayloadUncompressedBytes = 500L * 1024 * 1024; // 500MB
     public const string Publisher = "salessystem-inc";
@@ -790,11 +790,18 @@ public static class InstallerEngine
     /// SHA-256 署名付き所有メタデータ (._ftpdx_del_&lt;32hex&gt;.json) を同時に作成する。
     /// 退避に失敗した場合は絶対に固定名 FTPDX_Uninstaller.exe を返さず false を返す。
     /// </summary>
+    /// <summary>
+    /// P2-06: 退避メタデータ(._ftpdx_del_&lt;32hex&gt;.json)を先にアトミック永続保存してから EXE を移動する。
+    /// ・移動前に強制終了した場合：孤立 .json のみ残るため検証済みとして自動清掃可能
+    /// ・移動後に強制終了した場合：.json と .exe の両方が SHA-256 一致で残るため検証済みとして自動清掃可能
+    /// ・移動に失敗した場合：先に作成した .json を削除して false を返し、固定パスへの遅延削除は一切行わない
+    /// </summary>
     internal static bool TryStageUninstallerForDeferredDelete(string uninstallerExe, string fullInstallDir, out string? stagedExePath)
     {
         stagedExePath = null;
         string? candidateExe = null;
         string? candidateMeta = null;
+        string? tmpMeta = null;
         try
         {
             if (string.IsNullOrWhiteSpace(uninstallerExe) || !File.Exists(uninstallerExe)) return false;
@@ -802,10 +809,11 @@ public static class InstallerEngine
             string id = Guid.NewGuid().ToString("N");
             candidateExe = Path.Combine(fullInstall, $"._ftpdx_del_{id}.exe");
             candidateMeta = Path.Combine(fullInstall, $"._ftpdx_del_{id}.json");
+            tmpMeta = $"{candidateMeta}.{Guid.NewGuid():N}.tmp";
 
             string sha = ComputeFileSha256(uninstallerExe);
-            File.Move(uninstallerExe, candidateExe, overwrite: false);
 
+            // Step 1: 退避メタデータを EXE 移動より先にアトミック永続保存する
             var meta = new DeferredCleanupArtifactMeta
             {
                 SchemaVersion = 1,
@@ -814,14 +822,19 @@ public static class InstallerEngine
                 Sha256 = sha,
                 CreatedAtUtc = DateTime.UtcNow.ToString("O")
             };
-            File.WriteAllText(candidateMeta, JsonSerializer.Serialize(meta, new JsonSerializerOptions { WriteIndented = true }), new UTF8Encoding(false));
+            File.WriteAllText(tmpMeta, JsonSerializer.Serialize(meta, new JsonSerializerOptions { WriteIndented = true }), new UTF8Encoding(false));
+            File.Move(tmpMeta, candidateMeta, overwrite: false);
+            tmpMeta = null;
+
+            // Step 2: メタデータ永続化後に EXE を退避移動する
+            File.Move(uninstallerExe, candidateExe, overwrite: false);
 
             stagedExePath = candidateExe;
             return true;
         }
         catch
         {
-            // メタデータ書込のみ失敗した場合は可能なら元へ戻す
+            if (!string.IsNullOrWhiteSpace(tmpMeta)) TryDeleteFile(tmpMeta);
             if (!string.IsNullOrWhiteSpace(candidateMeta)) TryDeleteFile(candidateMeta);
             if (!string.IsNullOrWhiteSpace(candidateExe) && File.Exists(candidateExe) && !File.Exists(uninstallerExe))
             {
@@ -891,15 +904,20 @@ public static class InstallerEngine
             var entries = Directory.EnumerateFileSystemEntries(full).ToList();
             if (entries.Count == 0) return result;
 
+            static bool MatchesQuarantinableCrashArtifact(string p)
+                => MatchesOrphanedTxTempFileName(p) || MatchesDeferredCleanupExeName(p) || MatchesDeferredCleanupMetaName(p);
+
             // 他の無関係ファイルやサブフォルダがある場合は対象外（誤って汎用フォルダを許可しない）
-            if (!entries.All(e => File.Exists(e) && MatchesOrphanedTxTempFileName(e)))
+            if (!entries.All(e => File.Exists(e) && MatchesQuarantinableCrashArtifact(e)))
             {
                 return result;
             }
 
             foreach (string f in entries)
             {
-                if (!IsVerifiedOrphanedTxTempFile(full, f, isJapanese))
+                bool verified = IsVerifiedOrphanedTxTempFile(full, f, isJapanese) ||
+                                IsVerifiedDeferredCleanupArtifact(full, f, isJapanese);
+                if (!verified)
                 {
                     result.Add(f);
                 }
@@ -936,9 +954,11 @@ public static class InstallerEngine
                 {
                     throw new InvalidDataException($"Path escapes install directory: {rawPath}");
                 }
-                if (!MatchesOrphanedTxTempFileName(fullSrc))
+                if (!MatchesOrphanedTxTempFileName(fullSrc) &&
+                    !MatchesDeferredCleanupExeName(fullSrc) &&
+                    !MatchesDeferredCleanupMetaName(fullSrc))
                 {
-                    throw new InvalidDataException($"Only orphaned transaction temporary files can be quarantined: {Path.GetFileName(fullSrc)}");
+                    throw new InvalidDataException($"Only orphaned setup temporary/deferred-cleanup artifacts can be quarantined: {Path.GetFileName(fullSrc)}");
                 }
                 ValidateNoReparsePointInHierarchy(fullInstall, fullSrc, isJapanese);
                 if (!File.Exists(fullSrc)) continue;
