@@ -1,3 +1,19 @@
+## [v0.7.27] - 2026-12-08
+
+### Security & Critical Fixes (All 2 P1 Findings)
+- **[P1-01] Invalidated individual overwrite approval whenever `NotFound` is observed during final existence checks or pre-staging rechecks (`FtpTransferEngine.cs`)**:
+  - Added `SafeUploadRemoteOps.OnMainConfirmedNotFound` wired to `() => approvedForExistingOverwrite = false` and invoked it whenever `RunPreSwapApprovalAndVerifyMainAsync` or pre-staging rechecks observe `RemoteFileExistence.NotFound`, preventing stale approval reuse when falling back from direct rename to staged-old swap.
+- **[P1-02] Verified backup snapshot consistency against live remote size right before staging `MAIN -> OLD` (`FtpTransferEngine.cs`)**:
+  - Added `DoesBackupSnapshotMatchLiveSize` and `SafeUploadRemoteOps.EnsureBackupMatchesSizeBeforeStagingAsync` so any size change detected right before staging triggers `VerifyOrRebackupBeforeOverwriteAsync` (or aborts safely before staging).
+  - Enhanced `VerifyOrRebackupBeforeOverwriteAsync` to verify regular-file kind, size, and modified timestamp before and after downloading the re-backup.
+
+### Fixed & Improved (All 2 P2 Findings + Release Management R-01 + CI Fixes + 247 xUnit Test Cases)
+- **[P2-03]** Kept `._ftpdx_del_*.json` proof metadata on disk in `CleanupVerifiedOrphanedTxTempFilesUnlocked` until BOTH leftover `install_manifest.txt` and `FTPDX_Uninstaller.exe` are deleted, and recognized post-uninstaller-delete recovery states in `IsOfficialFtpdxInstallDir` so crashes or manifest locks during recovery itself never block reinstall (`installer/InstallerEngine.cs`).
+- **[P2-04]** Eliminated `|` delimiter collisions in `BuildResourceKey`, `BuildSiteKey`, and `BuildSourceKey` using unambiguous length-prefixed `v2:` encoding whenever `|` or `v2:` appears while preserving legacy compatibility for clean keys, and enforced strict protection on ambiguous legacy keys via `IsAmbiguousLegacySourceKey` / `IsExactTrustedOwnerMatch` (`FtpTransferEngine.cs`).
+- **[R-01]** Updated `push_to_github.bat` to verify both remote and local tag targets against `HEAD` and exit non-zero prompting a version bump on mismatch instead of silently succeeding or force-pushing published tags.
+- **[CI / Build Fixes Maintained]** Kept `_theme.BgWindow` (`CS1061`) and `snapshots` (`CS8604`) fixes.
+- **[Tests]** Expanded `tests/FTPDX.Tests/SafetyAndRecoveryTests.cs` to 142 `[Fact]` + 10 `[Theory]` methods (247 test cases).
+
 ## [v0.7.26] - 2026-12-08
 
 ### Security & Critical Fixes (All 2 P1 Findings)

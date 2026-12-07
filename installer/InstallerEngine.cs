@@ -403,7 +403,7 @@ public static class InstallerEngine
         }
     }
     public const string AppName = "FTPDX";
-    public const string AppVersion = "0.7.26";
+    public const string AppVersion = "0.7.27";
     private const int MaxPayloadEntries = 500;
     private const long MaxPayloadUncompressedBytes = 500L * 1024 * 1024; // 500MB
     public const string Publisher = "salessystem-inc";
@@ -895,6 +895,7 @@ public static class InstallerEngine
     /// ・移動に失敗した場合：先に作成した .json を削除して false を返し、固定パスへの遅延削除は一切行わない
     /// </summary>
     internal static Action<string>? UninstallStepHookForTest { get; set; }
+    internal static Action<string>? CleanupStepHookForTest { get; set; }
     internal static string? ProcessPathOverrideForTest { get; set; }
 
     /// <summary>
@@ -1217,6 +1218,8 @@ public static class InstallerEngine
             }
         }
 
+        string appExe = Path.Combine(installDir, "FTPDX.exe");
+        string leftoverManifest = Path.Combine(installDir, "install_manifest.txt");
         string fixedUninstaller = Path.Combine(installDir, "FTPDX_Uninstaller.exe");
         foreach (string f in Directory.GetFiles(installDir, "._ftpdx_del_*.json"))
         {
@@ -1233,18 +1236,22 @@ public static class InstallerEngine
                 }
                 if (match == DeferredMetaMatchState.Matched)
                 {
+                    // P2-03: 全清掃が完了するまで証拠メタデータ(f)を絶対に削除しない。
+                    // まず残留マニフェスト（FTPDX.exe不在時）を削除し、次に固定名アンインストーラーを削除し、
+                    // 双方の削除完了を確認した最後にのみ証拠メタデータ(f)を削除する。
+                    if (!File.Exists(appExe) && File.Exists(leftoverManifest) && ManifestMentionsFtpdxExecutable(leftoverManifest))
+                    {
+                        TryDeleteFile(leftoverManifest);
+                        CleanupStepHookForTest?.Invoke("cleanup_after_manifest_delete");
+                    }
+
                     TryDeleteFile(fixedUninstaller);
-                    if (!File.Exists(fixedUninstaller))
+                    CleanupStepHookForTest?.Invoke("cleanup_after_uninstaller_delete");
+
+                    bool manifestStillRemains = !File.Exists(appExe) && File.Exists(leftoverManifest) && ManifestMentionsFtpdxExecutable(leftoverManifest);
+                    if (!File.Exists(fixedUninstaller) && !manifestStillRemains)
                     {
                         TryDeleteFile(f);
-                        // P2-07: アンインストール途中（署名メタ作成後・マニフェスト削除前）に強制終了したケースでは
-                        // FTPDX.exe 削除済みのため、残留した install_manifest.txt も安全に清掃して再インストールを可能にする
-                        string appExe = Path.Combine(installDir, "FTPDX.exe");
-                        string leftoverManifest = Path.Combine(installDir, "install_manifest.txt");
-                        if (!File.Exists(appExe) && File.Exists(leftoverManifest))
-                        {
-                            TryDeleteFile(leftoverManifest);
-                        }
                     }
                     continue;
                 }
@@ -1252,6 +1259,18 @@ public static class InstallerEngine
 
             if (IsVerifiedDeferredCleanupArtifact(installDir, f, isJapanese))
             {
+                // P2-03: 固定名アンインストーラーが既に削除済みでマニフェストのみ残留している復旧途中状態でも、
+                // 保持済みの証拠メタデータ(f)を用いてマニフェストを清掃し、削除成功後にのみ f を削除する。
+                if (!File.Exists(appExe) && File.Exists(leftoverManifest) && ManifestMentionsFtpdxExecutable(leftoverManifest))
+                {
+                    TryDeleteFile(leftoverManifest);
+                    CleanupStepHookForTest?.Invoke("cleanup_after_manifest_delete");
+                    if (File.Exists(leftoverManifest))
+                    {
+                        // マニフェストがロック等で削除できなかった場合は証拠メタデータ(f)を保持して次回再実行可能にする
+                        continue;
+                    }
+                }
                 TryDeleteFile(f);
             }
         }
@@ -1313,16 +1332,30 @@ public static class InstallerEngine
                 return true;
             }
 
-            // P2-05 / P2-07: アンインストール途中で FTPDX.exe 削除・退避メタデータ作成後、install_manifest.txt 削除前に強制終了したフォルダ。
-            // 退避メタデータのハッシュ一致に加え、install_manifest.txt が FTPDX の構成ファイルであることを照合して認定する。
+            // P2-03 / P2-05 / P2-07: アンインストール途中（FTPDX.exe 削除済み・退避メタデータ作成済み）および
+            // 復旧処理自体の中断（固定名アンインストーラー削除済み・マニフェスト残存＋証拠メタデータ残存）を安全に認定する。
             string manifestPath = Path.Combine(full, "install_manifest.txt");
             string uninstPath = Path.Combine(full, "FTPDX_Uninstaller.exe");
-            if (File.Exists(manifestPath) &&
-                File.Exists(uninstPath) &&
-                IsVerifiedDeferredCleanupArtifact(full, uninstPath, isJapanese: false) &&
-                ManifestMentionsFtpdxExecutable(manifestPath))
+            if (File.Exists(manifestPath) && ManifestMentionsFtpdxExecutable(manifestPath))
             {
-                return true;
+                if (File.Exists(uninstPath))
+                {
+                    if (IsVerifiedDeferredCleanupArtifact(full, uninstPath, isJapanese: false))
+                    {
+                        return true;
+                    }
+                }
+                else
+                {
+                    foreach (string metaFile in Directory.GetFiles(full, "._ftpdx_del_*.json"))
+                    {
+                        if (MatchesDeferredCleanupMetaName(metaFile) &&
+                            IsVerifiedDeferredCleanupArtifact(full, metaFile, isJapanese: false))
+                        {
+                            return true;
+                        }
+                    }
+                }
             }
 
             // P2-12: 強制終了等で FTPDX.exe がロールバックフォルダへ移動途中の未完了トランザクションも正式インストール先として認識

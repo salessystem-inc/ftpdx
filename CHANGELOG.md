@@ -1,3 +1,24 @@
+## [v0.7.27] - 2026-12-08
+
+### Security & Critical Fixes (P1: 2件全件修正)
+- **【P1-01】最終存在確認および旧ファイル退避直前の再確認で `NotFound` を取得した場合も個別上書き承認を確実に無効化 (`FtpTransferEngine.cs`)**:
+  - `SafeUploadRemoteOps` に `OnMainConfirmedNotFound` を追加し、`ExecuteJobsAsync` の `() => approvedForExistingOverwrite = false` と接続。
+  - `RunPreSwapApprovalAndVerifyMainAsync` の最終存在確認（`liveMainEx == NotFound`）および退避直前再確認（`recheckMain == NotFound`）で `NotFound` を検出した瞬間に個別承認を解除し、直接リネーム失敗後の退避方式切替時に新しく出現したファイルへ古い承認が流用される経路を根絶。
+- **【P1-02】旧ファイル退避直前に取得したリモートサイズをバックアップスナップショットと照合し、不一致時は再バックアップを実行 (`FtpTransferEngine.cs`)**:
+  - `DoesBackupSnapshotMatchLiveSize` と `SafeUploadRemoteOps.EnsureBackupMatchesSizeBeforeStagingAsync` を導入。`ExecuteSafeUploadCoreAsync` で `MAIN -> OLD` の退避リネームを実行する直前に実サイズ（`curOrig`）と直近のバックアップスナップショット（存在・サイズ・ローカル実ファイル）を照合し、不一致時は `VerifyOrRebackupBeforeOverwriteAsync` で再退避（失敗時は退避・削除を行わず安全停止）。
+  - あわせて `VerifyOrRebackupBeforeOverwriteAsync` 自体もダウンロード前後のリモートサイズ・更新日時・通常ファイル種別を比較し、バックアップ実行中のリモート変更を検知するよう強化。
+
+### Fixed & Improved (P2: 2件 ＋ リリース管理 R-01 ＋ CI ビルド修正維持 ＋ xUnit 回帰テスト 247 ケースへ拡充)
+- **【P2-03】アンインストール中断からの復旧処理自体が中断・マニフェストロックされても再インストール可能に (`installer/InstallerEngine.cs`)**:
+  - `CleanupVerifiedOrphanedTxTempFilesUnlocked` で「残留 `install_manifest.txt` → 固定名 `FTPDX_Uninstaller.exe` → 最後に証拠メタデータ `._ftpdx_del_*.json`」の順で清掃し、マニフェスト削除失敗や途中強制終了時は証拠メタデータを保持。
+  - `IsOfficialFtpdxInstallDir` でも「固定名アンインストーラー削除済み・`install_manifest.txt` 残存・検証済み `._ftpdx_del_*.json` 残存」の復旧途中状態を認定して再開可能に。
+- **【P2-04】所有権識別キー（`BuildResourceKey` / `BuildSiteKey` / `BuildSourceKey`）の区切り文字 `|` による衝突を根絶 (`FtpTransferEngine.cs`)**:
+  - ホスト名・ユーザー名・リモートパスに `|` または `v2:` プレフィックスが含まれる場合は長さプレフィックス付き単射形式（`v2:<len>:<val>|...`）を生成し、通常の `|` 非含有キーは既存互換形式を維持。
+  - `IsAmbiguousLegacySourceKey` / `IsExactTrustedOwnerMatch` を全所有権照合箇所へ統一適用し、旧形式で `|` を 4 個以上含む曖昧キーに対しては厳格保護（非スキップ・非上書き）を維持。
+- **【R-01 / リリース管理】`push_to_github.bat` で既存タグ（リモート／ローカル）と現在の `HEAD` の参照先を照合 (`push_to_github.bat`)**: 同名タグが別コミットを指している場合は成功扱いせずバージョン更新を促して非ゼロ終了（公開済みタグの強制上書きは禁止）。
+- **【CI / ビルド修正維持】`MainForm.cs` の `CS1061`（`_theme.BgWindow`）および `FtpTransferEngine.cs` の `CS8604` 警告解消を維持**。
+- **【自動回帰テスト拡充】`tests/FTPDX.Tests/SafetyAndRecoveryTests.cs` を `[Fact]` 142 件 ＋ `[Theory]` 10 メソッド（計 247 実行ケース）へ拡充**。
+
 ## [v0.7.26] - 2026-12-08
 
 ### Security & Critical Fixes (P1: 2件全件修正)
