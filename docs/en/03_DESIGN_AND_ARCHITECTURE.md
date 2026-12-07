@@ -65,6 +65,6 @@ FTPDX separates concerns into three clean layers: UI (Presentation), Transfer En
 
 ## 4. Roadmap
 
-- **SFTP (SSH File Transfer Protocol)**: v0.7.6 targets FTP / FTPS; SFTP can be added via `SSH.NET` behind a unified transfer interface.
+- **SFTP (SSH File Transfer Protocol)**: v0.7.7 targets FTP / FTPS; SFTP can be added via `SSH.NET` behind a unified transfer interface.
 - **Persistent Transfer Queue**: Save pending jobs to JSON for cross-restart resumption.
 - **Community Language Packs**: Expand built-in/community JSON packs under `lang/`.

@@ -58,8 +58,8 @@ public enum OwnerLivenessState
 }
 
 /// <summary>
-/// P1-02: v0.7.4 の固定数値 (0..6) を絶対に維持し、新規状態は 7 以降へ追加。
-/// JSON 保存時は文字列形式（JsonStringEnumConverter）で永続化し、将来の互換性破壊を構造的に防止する。
+/// v0.7.4 の固定数値 (0..6) を絶対に維持し、新規状態は 7 以降へ追加。
+/// JSON 保存時は文字列形式（JsonStringEnumConverter）で永続化する。
 /// </summary>
 [JsonConverter(typeof(JsonStringEnumConverter))]
 public enum UploadJournalState
@@ -78,7 +78,8 @@ public enum UploadJournalState
     OldCleanupPending = 9,
     CommitStateUnknown = 10,
     ManualReviewRequired = 11,
-    PathOperationLock = 12
+    PathOperationLock = 12,
+    ManualRestoreStaging = 13
 }
 
 public sealed class UploadJournalEntry
@@ -94,6 +95,7 @@ public sealed class UploadJournalEntry
     public bool RemotePathIsDirectory { get; set; }
     public string TempRemotePath { get; set; } = "";
     public string OldRemotePath { get; set; } = "";
+    public string StagedCurrentMainRemotePath { get; set; } = "";
     public long OriginalSize { get; set; } = -1;
     public long ExpectedNewSize { get; set; } = -1;
     public UploadJournalState State { get; set; }
@@ -117,12 +119,10 @@ public sealed class UploadJournalDocument
 }
 
 /// <summary>
-/// P0-01 / P1-02 / P1-05 / P1-06 / P1-07 / P2-12 / P2-14:
 /// 独立クラス化された永続復旧ジャーナル。
-/// ・schemaVersion + 世代番号(Generation) + SHA-256 完全性検証により、古い .bak の無条件復元による情報消失を防止
-/// ・v0.7.4 旧配列形式の自動移行と、v0.7.5 曖昧数値状態の ManualReviewRequired 保護
-/// ・プロセス間 Mutex + 3状態プロセス生存確認(Live/Dead/Unknown) + 原子的所有権取得(TryClaimForRecoveryStrict)
-/// ・ResourceKey（接続方式非依存）によるリモートリソース保護＋親ディレクトリ／退避／一時ファイルの包含チェック
+/// ・P1-05: 排他比較用パス正規化（., .., 重複//, 大文字小文字を保守的に正規化）で別表記による保護突破を根絶
+/// ・P2-08: SchemaVersion=2 では SHA-256 必須・Generation>=1 必須・定義済み State 必須・破損サイドカー即拒否
+/// ・プロセス間 Mutex + 3状態プロセス生存確認(Live/Dead/Unknown) + 原子的所有権取得
 /// </summary>
 internal static class UploadRecoveryJournal
 {
@@ -138,7 +138,6 @@ internal static class UploadRecoveryJournal
     public static readonly int CurrentProcessId = Environment.ProcessId;
     public static readonly long CurrentProcessStartUtcTicks = ResolveCurrentProcessStartTicks();
 
-    // 自動テスト用に保存先フォルダを差し替え可能（本番では null = %AppData%\FTPDX）
     internal static string? JournalDirectoryOverride { get; set; }
 
     private static string EffectiveDirectory => string.IsNullOrWhiteSpace(JournalDirectoryOverride)
@@ -201,10 +200,6 @@ internal static class UploadRecoveryJournal
     public static void MarkActiveInProcess(string entryId) => ActiveInProcessIds[entryId] = 1;
     public static void UnmarkActiveInProcess(string entryId) => ActiveInProcessIds.TryRemove(entryId, out _);
 
-    /// <summary>
-    /// P1-06: 所有プロセスの生存状態を Live / Dead / Unknown の3状態で厳密判定する。
-    /// 例外等で確認できない場合は Dead 扱いせず Unknown を返し、他プロセスへの誤干渉を防ぐ。
-    /// </summary>
     public static OwnerLivenessState GetOwnerLiveness(UploadJournalEntry entry)
     {
         if (string.IsNullOrWhiteSpace(entry.OwnerInstanceId) && entry.OwnerProcessId <= 0)
@@ -233,31 +228,21 @@ internal static class UploadRecoveryJournal
                 long actualStart = proc.StartTime.ToUniversalTime().Ticks;
                 if (Math.Abs(actualStart - entry.OwnerProcessStartUtcTicks) > TimeSpan.FromSeconds(3).Ticks)
                 {
-                    return OwnerLivenessState.Dead; // PID reused by another process
+                    return OwnerLivenessState.Dead;
                 }
             }
             return OwnerLivenessState.Live;
         }
         catch (ArgumentException)
         {
-            // Process with this PID is definitively not running
             return OwnerLivenessState.Dead;
         }
         catch
         {
-            // Access denied or transient OS error -> never assume dead!
             return OwnerLivenessState.Unknown;
         }
     }
 
-    public static bool IsEntryActivelyOwnedByLiveOrUnknownProcess(UploadJournalEntry entry)
-    {
-        return GetOwnerLiveness(entry) != OwnerLivenessState.Dead;
-    }
-
-    /// <summary>
-    /// P2-14: 旧レコードで ResourceKey が未設定の場合でも host|port|user を安全に導出する。
-    /// </summary>
     public static string ResolveEntryResourceKey(UploadJournalEntry entry)
     {
         if (!string.IsNullOrWhiteSpace(entry.ResourceKey)) return entry.ResourceKey;
@@ -277,25 +262,46 @@ internal static class UploadRecoveryJournal
     }
 
     /// <summary>
-    /// P1-07: リモートパス同士の完全一致・親子階層包含（親フォルダ削除／改名による配下保護突破を防止）を判定する。
+    /// P1-05: 排他・復旧保護判定専用の保守的パス正規化（実際のFTP送信コマンドには使用せず比較専用）。
+    /// ・重複スラッシュ (//)、カレント (.)、親参照 (..) をスタック解決し、
+    ///   ファイル名末尾の正当な空白は保持したまま大文字小文字を保守的に同一視(OrdinalIgnoreCase)で比較する。
+    /// ・これにより /app/./config.php, /other/../app/config.php, /app//config.php, /APP/CONFIG.PHP による保護突破を完全防御する。
     /// </summary>
+    public static string CanonicalizeRemotePathForLockComparison(string rawPath)
+    {
+        string exact = FtpTransferEngine.ValidateExactRemotePath(rawPath);
+        var parts = exact.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        var stack = new List<string>(parts.Length);
+        foreach (string seg in parts)
+        {
+            if (seg == ".") continue;
+            if (seg == "..")
+            {
+                if (stack.Count > 0) stack.RemoveAt(stack.Count - 1);
+                continue;
+            }
+            stack.Add(seg);
+        }
+        return stack.Count == 0 ? "/" : "/" + string.Join("/", stack);
+    }
+
     public static bool RemotePathsConflict(string opPath, bool opIsDir, string protectedPath)
     {
         if (string.IsNullOrWhiteSpace(opPath) || string.IsNullOrWhiteSpace(protectedPath)) return false;
-        string a = FtpTransferEngine.ValidateExactRemotePath(opPath);
-        string b = FtpTransferEngine.ValidateExactRemotePath(protectedPath);
 
-        if (string.Equals(a, b, StringComparison.Ordinal)) return true;
+        string a = CanonicalizeRemotePathForLockComparison(opPath);
+        string b = CanonicalizeRemotePathForLockComparison(protectedPath);
 
-        // opPath が protectedPath の親ディレクトリである場合（例: /app の削除・改名は /app/config.php を巻き込む）
+        // 保守的に大文字・小文字を区別せず比較（Windows/IIS/ケース非区別FS上の別表記保護突破を防止）
+        if (string.Equals(a, b, StringComparison.OrdinalIgnoreCase)) return true;
+
         if (opIsDir)
         {
             if (a == "/") return true;
-            if (b.StartsWith(a + "/", StringComparison.Ordinal)) return true;
+            if (b.StartsWith(a + "/", StringComparison.OrdinalIgnoreCase)) return true;
         }
 
-        // protectedPath が opPath の親ディレクトリである場合（例: /app が PathOperationLock 中に /app/config.php を操作）
-        if (b == "/" || a.StartsWith(b + "/", StringComparison.Ordinal))
+        if (b == "/" || a.StartsWith(b + "/", StringComparison.OrdinalIgnoreCase))
         {
             return true;
         }
@@ -312,8 +318,9 @@ internal static class UploadRecoveryJournal
             RemotePathsConflict(opPath, opIsDir, entry.TempRemotePath)) return true;
         if (!string.IsNullOrWhiteSpace(entry.OldRemotePath) &&
             RemotePathsConflict(opPath, opIsDir, entry.OldRemotePath)) return true;
+        if (!string.IsNullOrWhiteSpace(entry.StagedCurrentMainRemotePath) &&
+            RemotePathsConflict(opPath, opIsDir, entry.StagedCurrentMainRemotePath)) return true;
 
-        // フォルダに対する進行中ロック(PathOperationLock)が、配下ファイルへの操作をブロック
         if (entry.RemotePathIsDirectory && RemotePathsConflict(entry.RemotePath, true, opPath)) return true;
         return false;
     }
@@ -372,9 +379,6 @@ internal static class UploadRecoveryJournal
                 EntryBlocksOperation(e, remotePath, isDirectory)));
     }
 
-    /// <summary>
-    /// P1-06: 複数プロセスによる同時復旧を完全に防ぐため、Mutex 内で再読込・所有者生存確認・所有権書換を原子的に行う。
-    /// </summary>
     public static bool TryClaimForRecoveryStrict(string entryId, string sessionId, out UploadJournalEntry? claimed)
     {
         UploadJournalEntry? result = null;
@@ -403,9 +407,6 @@ internal static class UploadRecoveryJournal
         return ok;
     }
 
-    /// <summary>
-    /// 手動解決ダイアログからの排他所有権取得（ManualReviewRequired も含む Dead エントリを取得可能）。
-    /// </summary>
     public static bool TryClaimForManualResolutionStrict(string entryId, string sessionId, out UploadJournalEntry? claimed)
     {
         UploadJournalEntry? result = null;
@@ -464,9 +465,6 @@ internal static class UploadRecoveryJournal
         }
     }
 
-    /// <summary>
-    /// 同一リソース・同一パス／親子階層への排他検証とエントリ登録を単一 Mutex トランザクション内で原子的に実行する。
-    /// </summary>
     public static void RegisterNewStrict(UploadJournalEntry entry)
     {
         ExecuteWithLock(() =>
@@ -543,21 +541,53 @@ internal static class UploadRecoveryJournal
         return Convert.ToHexString(hash).ToLowerInvariant();
     }
 
-    private static long? TryReadGenerationSidecar()
+    /// <summary>
+    /// P2-08: 世代番号サイドカーの「未作成(null)」と「破損・不正値(例外)」を厳密に区別する。
+    /// </summary>
+    private static long? ReadGenerationSidecarStrict()
     {
-        try
-        {
-            if (!PathExistsOrThrowIfInaccessible(GenerationSidecarPath)) return null;
-            string s = File.ReadAllText(GenerationSidecarPath, Encoding.UTF8).Trim();
-            return long.TryParse(s, out long g) ? g : null;
-        }
-        catch (NonRetryableTransferException)
-        {
-            throw;
-        }
-        catch
+        if (!PathExistsOrThrowIfInaccessible(GenerationSidecarPath))
         {
             return null;
+        }
+
+        string s;
+        try
+        {
+            s = File.ReadAllText(GenerationSidecarPath, Encoding.UTF8).Trim();
+        }
+        catch (Exception ex)
+        {
+            throw new NonRetryableTransferException(
+                SafeUploadOutcome.RecoveryRequired,
+                $"復旧ジャーナル世代ファイル({GenerationSidecarPath})を読み取れません: {ex.Message}",
+                ex);
+        }
+
+        if (!long.TryParse(s, out long g) || g < 1)
+        {
+            throw new NonRetryableTransferException(
+                SafeUploadOutcome.RecoveryRequired,
+                $"復旧ジャーナル世代ファイル({GenerationSidecarPath})が破損しています（値: '{s}'）。世代逆行防止のため安全停止しました。");
+        }
+        return g;
+    }
+
+    private static void WriteGenerationSidecarAtomic(long generation)
+    {
+        string tmpGen = $"{GenerationSidecarPath}.{Guid.NewGuid():N}.ftpdxtmp";
+        try
+        {
+            File.WriteAllText(tmpGen, generation.ToString(), new UTF8Encoding(false));
+            File.Move(tmpGen, GenerationSidecarPath, overwrite: true);
+        }
+        catch (Exception ex)
+        {
+            TryDeleteLocalTempFile(tmpGen);
+            throw new NonRetryableTransferException(
+                SafeUploadOutcome.RecoveryRequired,
+                $"復旧ジャーナル世代ファイルの更新に失敗しました: {ex.Message}",
+                ex);
         }
     }
 
@@ -575,22 +605,30 @@ internal static class UploadRecoveryJournal
             using var jdoc = JsonDocument.Parse(json);
             var root = jdoc.RootElement;
 
-            // SchemaVersion 2 形式 (Object envelope with Generation & EntriesSha256)
+            // P2-08: SchemaVersion 2 は SchemaVersion・Generation(>=1)・EntriesSha256(非空一致)・定義済み State すべて必須
             if (root.ValueKind == JsonValueKind.Object && root.TryGetProperty("SchemaVersion", out var verProp))
             {
-                int schemaVer = verProp.GetInt32();
-                if (schemaVer != UploadJournalDocument.CurrentSchemaVersion)
+                if (verProp.ValueKind != JsonValueKind.Number || verProp.GetInt32() != UploadJournalDocument.CurrentSchemaVersion)
                 {
                     return false;
                 }
                 var parsed = JsonSerializer.Deserialize<UploadJournalDocument>(json, JsonOpts);
                 if (parsed == null || parsed.Entries == null) return false;
+                if (parsed.Generation < 1) return false;
+                if (string.IsNullOrWhiteSpace(parsed.EntriesSha256)) return false;
+
+                foreach (var e in parsed.Entries)
+                {
+                    if (e == null || !Enum.IsDefined(typeof(UploadJournalState), e.State))
+                    {
+                        return false;
+                    }
+                }
 
                 string expectedHash = ComputeEntriesSha256(parsed.Entries);
-                if (!string.IsNullOrEmpty(parsed.EntriesSha256) &&
-                    !string.Equals(parsed.EntriesSha256, expectedHash, StringComparison.OrdinalIgnoreCase))
+                if (!string.Equals(parsed.EntriesSha256, expectedHash, StringComparison.OrdinalIgnoreCase))
                 {
-                    return false; // Integrity check failed
+                    return false;
                 }
 
                 foreach (var e in parsed.Entries)
@@ -601,7 +639,7 @@ internal static class UploadRecoveryJournal
                 return true;
             }
 
-            // P1-02: レガシー配列形式（v0.7.4 または v0.7.5）の安全な識別・移行
+            // レガシー配列形式（v0.7.4 / v0.7.5）の安全な識別・移行
             if (root.ValueKind == JsonValueKind.Array)
             {
                 var migrated = new List<UploadJournalEntry>();
@@ -618,13 +656,16 @@ internal static class UploadRecoveryJournal
                     if (entry == null) return false;
                     entry.ResourceKey = ResolveEntryResourceKey(entry);
 
-                    // v0.7.5 の数値状態は v0.7.4 とシフトして衝突し得るため、自動削除や誤復元をせず ManualReviewRequired として厳格保護する
                     if (hasOwnerFields && stateIsNumeric)
                     {
                         entry.State = UploadJournalState.ManualReviewRequired;
                         entry.Note = $"[v0.7.5 移行保護] 旧数値状態({stProp.GetInt32()})の自動解釈を避けるため手動確認待ちへ保護しました。";
                     }
-                    // v0.7.4 は OwnerProcessId が存在せず、0..6 がそのまま現 enum 数値と1対1一致するため安全に移行可能
+                    else if (!Enum.IsDefined(typeof(UploadJournalState), entry.State))
+                    {
+                        entry.State = UploadJournalState.ManualReviewRequired;
+                        entry.Note = "[旧版移行保護] 未知の状態値を検出したため手動確認待ちへ保護しました。";
+                    }
                     migrated.Add(entry);
                 }
 
@@ -648,15 +689,11 @@ internal static class UploadRecoveryJournal
         }
     }
 
-    /// <summary>
-    /// P1-05: 破損またはアクセス不能なメインジャーナルに対して古い .bak を無条件採用しない。
-    /// 最新世代を保証できる場合のみ読み込み、破損・世代不整合時は証拠保全して例外停止する。
-    /// </summary>
     private static UploadJournalDocument LoadDocumentStrictUnlocked()
     {
         bool primaryExists = PathExistsOrThrowIfInaccessible(JournalPath);
         bool bakExists = PathExistsOrThrowIfInaccessible(BackupJournalPath);
-        long? expectedMinGen = TryReadGenerationSidecar();
+        long? expectedMinGen = ReadGenerationSidecarStrict();
 
         if (!primaryExists)
         {
@@ -671,21 +708,35 @@ internal static class UploadRecoveryJournal
 
         if (TryParseJournalFile(JournalPath, out var primaryDoc, out bool migrated))
         {
-            if (!migrated && expectedMinGen.HasValue && primaryDoc.Generation < expectedMinGen.Value)
+            if (!migrated)
             {
-                throw new NonRetryableTransferException(
-                    SafeUploadOutcome.RecoveryRequired,
-                    $"復旧ジャーナルの世代番号({primaryDoc.Generation})が最新記録({expectedMinGen.Value})より古いため、不整合を検知して安全停止しました。");
+                if (expectedMinGen.HasValue)
+                {
+                    if (primaryDoc.Generation < expectedMinGen.Value)
+                    {
+                        throw new NonRetryableTransferException(
+                            SafeUploadOutcome.RecoveryRequired,
+                            $"復旧ジャーナルの世代番号({primaryDoc.Generation})が最新記録({expectedMinGen.Value})より古いため、不整合を検知して安全停止しました。");
+                    }
+                    // ジャーナル本体更新直後に強制終了してサイドカーが1世代遅れた場合は前方同期
+                    if (primaryDoc.Generation > expectedMinGen.Value)
+                    {
+                        WriteGenerationSidecarAtomic(primaryDoc.Generation);
+                    }
+                }
+                else
+                {
+                    // 初回保存直後の強制終了でサイドカー未作成の場合のみ本体世代へ同期
+                    WriteGenerationSidecarAtomic(primaryDoc.Generation);
+                }
             }
-
-            if (migrated)
+            else
             {
                 SaveDocumentStrictUnlocked(primaryDoc);
             }
             return primaryDoc;
         }
 
-        // メインジャーナル破損時: .corrupt へ証拠保全し、古い .bak は無条件復元せず安全停止する
         string corruptBackup = $"{JournalPath}.corrupt.{DateTime.Now:yyyyMMddHHmmss}";
         try { File.Copy(JournalPath, corruptBackup, overwrite: true); } catch { }
 
@@ -699,36 +750,33 @@ internal static class UploadRecoveryJournal
         string dir = EffectiveDirectory;
         if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
 
-        // 正常に解析可能な現行ファイルのみ .bak へ世代退避
         if (PathExistsOrThrowIfInaccessible(JournalPath) && TryParseJournalFile(JournalPath, out _, out _))
         {
             File.Copy(JournalPath, BackupJournalPath, overwrite: true);
         }
 
+        long sidecarGen = ReadGenerationSidecarStrict() ?? 0;
         doc.SchemaVersion = UploadJournalDocument.CurrentSchemaVersion;
-        doc.Generation = Math.Max(doc.Generation, TryReadGenerationSidecar() ?? 0) + 1;
+        doc.Generation = Math.Max(doc.Generation, sidecarGen) + 1;
         doc.UpdatedAtUtc = DateTime.UtcNow.ToString("O");
         doc.EntriesSha256 = ComputeEntriesSha256(doc.Entries);
 
         string tmp = $"{JournalPath}.{Guid.NewGuid():N}.ftpdxtmp";
-        string tmpGen = $"{GenerationSidecarPath}.{Guid.NewGuid():N}.ftpdxtmp";
         try
         {
             string json = JsonSerializer.Serialize(doc, JsonOpts);
             File.WriteAllText(tmp, json, new UTF8Encoding(false));
             File.Move(tmp, JournalPath, overwrite: true);
-
-            File.WriteAllText(tmpGen, doc.Generation.ToString(), new UTF8Encoding(false));
-            File.Move(tmpGen, GenerationSidecarPath, overwrite: true);
         }
         catch (Exception ex)
         {
             TryDeleteLocalTempFile(tmp);
-            TryDeleteLocalTempFile(tmpGen);
             throw new NonRetryableTransferException(
                 SafeUploadOutcome.RecoveryRequired,
                 $"復旧ジャーナルの永続保存に失敗しました（データ保護のため操作を中止します）: {ex.Message}",
                 ex);
         }
+
+        WriteGenerationSidecarAtomic(doc.Generation);
     }
 }

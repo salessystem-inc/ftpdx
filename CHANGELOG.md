@@ -6,6 +6,31 @@
 
 **FTPDX** のバージョン別変更履歴です。
 
+## [v0.7.7] - 2026-12-07
+
+### Security & Critical Fixes (P1: 5件全件修正)
+- **【P1-01】手動復旧時に現在の本ファイルを直接削除しない安全退避切替方式へ刷新 (`FtpTransferEngine.cs` / `UploadRecoveryJournal.cs`)**:
+  - `ResolveRecoveryRestoreOldAsync` の事前 `DeleteFile` を完全廃止。現在の本ファイルが存在する場合は、まずジャーナルに `ManualRestoreStaging`＋`StagedCurrentMainRemotePath`（`.ftpdxcur`）を永続記録して別名退避→旧ファイル復元→検証→退避削除（切替失敗時は退避カレントをロールバック、中断時は次回接続時に自動復旧）する設計へ統一。本ファイル確認不能（`Unknown`）時は即座に安全中止。
+- **【P1-02】「両方保持してロック解除」の実行条件を厳格化＆ライブ状態連動 UI＋「一時ファイルから復元」追加 (`FtpTransferEngine.cs` / `MainForm.cs` / `LocalizationManager.cs` / `lang/*.json`)**:
+  - `ResolveRecoveryKeepBothUnlockAsync` で「本ファイル存在 AND 旧退避ファイル存在」の直前確認を必須化し、一時ファイルしか残っていない状態で唯一のファイルを削除する事故を完全防止。
+  - 手動復旧画面の各ボタンを「サーバー状態を確認」で取得した実状態に応じて自動有効／無効化するよう改善し、一時ファイルのみ残存時の安全な「一時ファイル(.ftpdxtmp)から復元」機能を追加。
+- **【P1-03】インストール復元不能時のサイレントスキップ＆復旧情報削除を根絶 (`installer/InstallerEngine.cs`)**:
+  - 退避時に元ファイルのサイズ・SHA-256（`BackedUpFileMetadata`）を記録し、通常例外時と再起動後で共通の `ExecuteVerifiedRollback` を使用。退避元が不在でも盲目スキップせず復元先の存在＋ハッシュ一致を検証し、復元不能時は `RollbackFailed` として退避フォルダ・マーカーを保持。
+- **【P1-04】インストール復旧マーカーの厳格検証 (`installer/InstallerEngine.cs`)**:
+  - `TryReadValidatedTransaction` で `SchemaVersion`・定義済み `State`・`TransactionId` と `StageDir`/`RollbackDir` 名の完全紐付け・正当な FTPDX 配布ファイル限定（`IsAllowedFtpdxDistributionRelativePath`）・非空許可リスト・`BackedUp`/`NewlyCreated` の排他整合を必須検証。
+- **【P1-05】リモートパスの別表記による排他・復旧保護突破を防止 (`UploadRecoveryJournal.cs`)**:
+  - 排他比較専用の `CanonicalizeRemotePathForLockComparison`（`.`・`..`・重複 `//` 解決＋保守的 `OrdinalIgnoreCase` 比較）を導入し、`/app/./config.php`・`/other/../app/config.php`・`/app//config.php`・`/APP/CONFIG.PHP` 等での保護突破を防御（FTP 実送信パスは末尾空白等を含め無改変のまま維持）。
+
+### Fixed & Improved (P2: 7件全件修正 + xUnit 回帰テスト拡充)
+- **【P2-06】自動復旧・手動復旧の共通削除確認（`EnsureRemoteFileDeletedStrictAsync`）を導入 (`FtpTransferEngine.cs`)**: 一時ファイルや退避ファイルが `Unknown`（確認不能）の場合は処理済みとみなさず例外送出してジャーナルを保持。
+- **【P2-07】`DirectSwapPending` 復旧時および `finally` での一時ファイル誤削除を防止 (`FtpTransferEngine.cs`)**: 本ファイル残存が確定した場合のみ未切替一時ファイルを回収し、切替結果不明・本ファイル不在時は復旧候補の一時ファイルを保護。
+- **【P2-08】復旧ジャーナルの SHA-256 必須化・不正 `State` 拒否・破損世代サイドカー検知 (`UploadRecoveryJournal.cs`)**: `EntriesSha256` 空欄や `Generation < 1` や破損した `recovery_journal.gen` を確実に拒否。
+- **【P2-09】ステージング作成前に `Preparing` トランザクション記録を永続保存 (`installer/InstallerEngine.cs`)**: 展開途中での強制終了後も正常に自動修復・再インストール可能。
+- **【P2-10】新規インストール時に作成したディレクトリ（`NewlyCreatedRelativeDirs`）をロールバック時に空確認削除 (`installer/InstallerEngine.cs`)**: 新規インストール中断後の再インストール拒否を解消。
+- **【P2-11】旧 v0.7.4 / v0.7.5 インストール復旧記録の安全な識別・検証・移行（`TryMigrateLegacyV074OrV075Transaction`）を追加 (`installer/InstallerEngine.cs`)**。
+- **【P2-12】`Committed` / `Registering` 状態からの復旧時は共通 `ExecuteWindowsRegistrationAndCleanup` で Windows アプリ登録・自動起動・ショートカット登録を再開・完了させてから清掃するよう修正 (`installer/InstallerEngine.cs`)**。
+- **【自動回帰テスト拡充】`tests/FTPDX.Tests/SafetyAndRecoveryTests.cs` を 15 テストケースへ拡充**（パス別表記衝突・SHA-256 欠落／世代ファイル破損拒否・`Preparing` 中断修復・新規ロールバック後再インストール・退避欠落フェイルクローズ・旧 v0.7.5 マーカー移行等を網羅）。
+
 ## [v0.7.6] - 2026-12-07
 
 ### Build Fix (P0: 1件)

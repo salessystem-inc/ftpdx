@@ -365,6 +365,9 @@ public static class LocalizationManager
         ["recovery.confirm_restore_old"] = "退避ファイル ({0}) を本ファイル ({1}) へ復元しますか？\n現在の本ファイルがある場合は上書き置換されます。",
         ["recovery.confirm_keep_main"] = "現在の本ファイル ({0}) を採用し、旧退避ファイル ({1}) を削除してロック解除しますか？",
         ["recovery.confirm_keep_both"] = "本ファイルと退避ファイルの両方をサーバー上に保持したまま、({0}) の保護ロックを解除しますか？",
+        ["recovery.inspect_hint"] = "※ 誤操作防止のため、まず「サーバー状態を確認」を押して最新状態を確認してください。",
+        ["recovery.btn_restore_temp"] = "一時ファイル(.ftpdxtmp)から復元",
+        ["recovery.confirm_restore_temp"] = "サイズ整合が確認された一時ファイル ({0}) を本ファイル ({1}) として復元しますか？",
         ["action.backup_check"] = "アップロード前バックアップ",
         ["action.backup_ph"] = "バックアップ保存先フォルダを指定...",
         ["action.backup_browse"] = "参照...",
@@ -700,6 +703,9 @@ public static class LocalizationManager
         ["recovery.confirm_restore_old"] = "Restore staged original ({0}) back to ({1})?\nIf a current main file exists, it will be replaced.",
         ["recovery.confirm_keep_main"] = "Keep the current main file ({0}) and permanently delete the staged original ({1})?",
         ["recovery.confirm_keep_both"] = "Keep both files on the server and clear the recovery protection lock for ({0})?",
+        ["recovery.inspect_hint"] = "* Click 'Inspect Server Status' first to verify live server state before choosing a recovery action.",
+        ["recovery.btn_restore_temp"] = "Restore From Temp (.ftpdxtmp)",
+        ["recovery.confirm_restore_temp"] = "Restore the size-verified temporary file ({0}) as ({1})?",
         ["action.backup_check"] = "Pre-Upload Backup",
         ["action.backup_ph"] = "Select local backup root folder...",
         ["action.backup_browse"] = "Browse...",
@@ -993,7 +999,7 @@ public static class LocalizationManager
             Code = "xx-XX",
             Name = "Your Language Name",
             Author = "Your Name",
-            Version = "0.7.6",
+            Version = "0.7.7",
             Strings = new Dictionary<string, string>(baseDict, StringComparer.Ordinal)
         };
 

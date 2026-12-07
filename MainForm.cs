@@ -15,7 +15,7 @@ namespace FTPDX;
 
 public class MainForm : Form
 {
-    private const string AppVersion = "v0.7.6";
+    private const string AppVersion = "v0.7.7";
 
     private readonly FtpTransferEngine _engine = new();
     private CancellationTokenSource? _transferCts;
@@ -3541,19 +3541,64 @@ public class MainForm : Form
         var btnRestoreOld = CreateButton(T("recovery.btn_restore_old"), bold: true, padH: 10);
         var btnKeepMain = CreateButton(T("recovery.btn_keep_main"), bold: true, padH: 10);
         var btnKeepBoth = CreateButton(T("recovery.btn_keep_both"), padH: 10);
+        var btnRestoreTemp = CreateButton(T("recovery.btn_restore_temp"), padH: 10);
         var btnClose = CreateButton(T("common.close"), padH: 12);
         btnClose.Click += (_, _) => form.Close();
 
-        ThemeManager.StyleButton(btnInspect, _theme);
-        ThemeManager.StyleButton(btnRestoreOld, _theme, _theme.AccentWarning);
-        ThemeManager.StyleButton(btnKeepMain, _theme, _theme.AccentPrimary);
-        ThemeManager.StyleButton(btnKeepBoth, _theme);
-        ThemeManager.StyleButton(btnClose, _theme);
+        btnBar.Controls.AddRange(new Control[] { btnInspect, btnRestoreOld, btnKeepMain, btnKeepBoth, btnRestoreTemp, btnClose });
 
-        btnBar.Controls.AddRange(new Control[] { btnInspect, btnRestoreOld, btnKeepMain, btnKeepBoth, btnClose });
+        FtpTransferEngine.RecoveryRemoteStatus? currentLiveStatus = null;
+        bool dialogBusy = false;
+
+        UploadJournalEntry? GetSelectedEntry() => lv.SelectedItems.Count > 0 ? lv.SelectedItems[0].Tag as UploadJournalEntry : null;
+
+        // P1-02: サーバー実状態のライブ確認結果に基づいてのみ各解決ボタンを有効化（確認前は操作不可）
+        void SyncRecoveryActionButtons()
+        {
+            var e = GetSelectedEntry();
+            bool hasSel = e != null;
+            var st = (hasSel && currentLiveStatus != null && string.Equals(currentLiveStatus.Entry.Id, e!.Id, StringComparison.Ordinal))
+                ? currentLiveStatus
+                : null;
+
+            btnInspect.Enabled = !dialogBusy && hasSel;
+            btnRestoreOld.Enabled = !dialogBusy && st != null &&
+                st.OldExistence == RemoteFileExistence.Exists &&
+                st.MainExistence != RemoteFileExistence.Unknown &&
+                st.TempExistence != RemoteFileExistence.Unknown;
+            btnKeepMain.Enabled = !dialogBusy && st != null &&
+                st.MainExistence == RemoteFileExistence.Exists &&
+                st.OldExistence != RemoteFileExistence.Unknown &&
+                st.TempExistence != RemoteFileExistence.Unknown;
+            btnKeepBoth.Enabled = !dialogBusy && st != null &&
+                st.MainExistence == RemoteFileExistence.Exists &&
+                st.OldExistence == RemoteFileExistence.Exists &&
+                st.TempExistence != RemoteFileExistence.Unknown;
+            btnRestoreTemp.Enabled = !dialogBusy && st != null &&
+                st.TempExistence == RemoteFileExistence.Exists &&
+                st.MainExistence == RemoteFileExistence.NotFound &&
+                st.OldExistence == RemoteFileExistence.NotFound &&
+                (e!.ExpectedNewSize < 0 || st.TempSize == e.ExpectedNewSize);
+            btnClose.Enabled = !dialogBusy;
+
+            ThemeManager.StyleButton(btnInspect, _theme);
+            ThemeManager.StyleButton(btnRestoreOld, _theme, _theme.AccentWarning);
+            ThemeManager.StyleButton(btnKeepMain, _theme, _theme.AccentPrimary);
+            ThemeManager.StyleButton(btnKeepBoth, _theme);
+            ThemeManager.StyleButton(btnRestoreTemp, _theme, _theme.AccentSuccess);
+            ThemeManager.StyleButton(btnClose, _theme);
+        }
+
+        void SetDialogBusy(bool busy)
+        {
+            dialogBusy = busy;
+            form.Cursor = busy ? Cursors.WaitCursor : Cursors.Default;
+            SyncRecoveryActionButtons();
+        }
 
         void ReloadList()
         {
+            currentLiveStatus = null;
             lv.Items.Clear();
             var latest = _engine.GetPendingRecoveryEntries();
             foreach (var e in latest)
@@ -3566,41 +3611,24 @@ public class MainForm : Form
                 lv.Items.Add(lvi);
             }
             if (lv.Items.Count > 0) lv.Items[0].Selected = true;
-            bool hasSel = lv.SelectedItems.Count > 0;
-            btnInspect.Enabled = hasSel;
-            btnRestoreOld.Enabled = hasSel;
-            btnKeepMain.Enabled = hasSel;
-            btnKeepBoth.Enabled = hasSel;
-        }
-
-        UploadJournalEntry? GetSelectedEntry() => lv.SelectedItems.Count > 0 ? lv.SelectedItems[0].Tag as UploadJournalEntry : null;
-
-        void SetDialogBusy(bool busy)
-        {
-            btnInspect.Enabled = !busy && lv.SelectedItems.Count > 0;
-            btnRestoreOld.Enabled = !busy && lv.SelectedItems.Count > 0;
-            btnKeepMain.Enabled = !busy && lv.SelectedItems.Count > 0;
-            btnKeepBoth.Enabled = !busy && lv.SelectedItems.Count > 0;
-            btnClose.Enabled = !busy;
-            form.Cursor = busy ? Cursors.WaitCursor : Cursors.Default;
+            else txtDetail.Text = T("recovery.none");
+            SyncRecoveryActionButtons();
         }
 
         lv.SelectedIndexChanged += (_, _) =>
         {
+            currentLiveStatus = null;
             var e = GetSelectedEntry();
-            bool hasSel = e != null;
-            btnInspect.Enabled = hasSel;
-            btnRestoreOld.Enabled = hasSel && !string.IsNullOrEmpty(e?.OldRemotePath);
-            btnKeepMain.Enabled = hasSel;
-            btnKeepBoth.Enabled = hasSel;
             if (e != null)
             {
-                txtDetail.Text = $"RemotePath : {e.RemotePath}{Environment.NewLine}" +
+                txtDetail.Text = $"{T("recovery.inspect_hint")}{Environment.NewLine}" +
+                                 $"RemotePath : {e.RemotePath}{Environment.NewLine}" +
                                  $"OldRemote  : {e.OldRemotePath}{Environment.NewLine}" +
                                  $"TempRemote : {e.TempRemotePath}{Environment.NewLine}" +
                                  $"State      : {e.State}  (OrigSize={e.OriginalSize}, ExpectedNewSize={e.ExpectedNewSize}){Environment.NewLine}" +
                                  $"Note       : {e.Note}";
             }
+            SyncRecoveryActionButtons();
         };
 
         btnInspect.Click += async (_, _) =>
@@ -3611,6 +3639,7 @@ public class MainForm : Form
             try
             {
                 var st = await _engine.InspectRecoveryEntryAsync(e, CancellationToken.None);
+                currentLiveStatus = st;
                 txtDetail.Text =
                     $"[Live Server Status]{Environment.NewLine}" +
                     $"Main ({e.RemotePath}): {st.MainExistence} | Size={st.MainSize} | ModUtc={(st.MainModifiedUtc > DateTime.MinValue ? st.MainModifiedUtc.ToString("O") : "-")}{Environment.NewLine}" +
@@ -3619,6 +3648,7 @@ public class MainForm : Form
             }
             catch (Exception ex)
             {
+                currentLiveStatus = null;
                 MessageBox.Show(form, ex.Message, T("recovery.title"), MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
             finally
@@ -3683,6 +3713,29 @@ public class MainForm : Form
             try
             {
                 await _engine.ResolveRecoveryKeepBothUnlockAsync(e.Id, EnqueueLog, CancellationToken.None);
+                ReloadList();
+                await LoadRemoteDirectoryAsync(_currentRemotePath);
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(form, ex.Message, T("recovery.title"), MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+            finally
+            {
+                SetDialogBusy(false);
+            }
+        };
+
+        btnRestoreTemp.Click += async (_, _) =>
+        {
+            var e = GetSelectedEntry();
+            if (e == null) return;
+            if (MessageBox.Show(form, T("recovery.confirm_restore_temp", e.TempRemotePath, e.RemotePath), T("recovery.title"),
+                MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
+            SetDialogBusy(true);
+            try
+            {
+                await _engine.ResolveRecoveryRestoreFromTempAsync(e.Id, EnqueueLog, CancellationToken.None);
                 ReloadList();
                 await LoadRemoteDirectoryAsync(_currentRemotePath);
             }

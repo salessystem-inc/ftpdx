@@ -6,6 +6,7 @@ using System.IO.Compression;
 using System.Linq;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -39,9 +40,17 @@ public enum InstallTransactionState
     RollbackFailed = 6
 }
 
+public sealed class BackedUpFileMeta
+{
+    public long Size { get; set; }
+    public string Sha256 { get; set; } = "";
+}
+
 public sealed class InstallTransactionRecord
 {
-    public int SchemaVersion { get; set; } = 1;
+    public const int CurrentSchemaVersion = 2;
+
+    public int SchemaVersion { get; set; } = CurrentSchemaVersion;
     public string TransactionId { get; set; } = "";
     public InstallTransactionState State { get; set; } = InstallTransactionState.Preparing;
     public string TargetInstallDir { get; set; } = "";
@@ -49,9 +58,17 @@ public sealed class InstallTransactionRecord
     public string Version { get; set; } = "";
     public string StageDir { get; set; } = "";
     public string RollbackDir { get; set; } = "";
+    public bool InstallDirExistedBefore { get; set; }
+    public bool CreateDesktopShortcut { get; set; } = true;
+    public bool CreateStartMenuShortcut { get; set; } = true;
+    public bool RunAtWindowsStartup { get; set; }
+    public bool IsJapanese { get; set; } = true;
+    public long TotalBytes { get; set; }
     public List<string> AllowedInstalledRelativePaths { get; set; } = new();
     public List<string> BackedUpRelativePaths { get; set; } = new();
+    public Dictionary<string, BackedUpFileMeta> BackedUpFileMetadata { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     public List<string> NewlyCreatedRelativePaths { get; set; } = new();
+    public List<string> NewlyCreatedRelativeDirs { get; set; } = new();
 }
 
 public static class InstallerEngine
@@ -89,7 +106,7 @@ public static class InstallerEngine
         }
     }
     public const string AppName = "FTPDX";
-    public const string AppVersion = "0.7.6";
+    public const string AppVersion = "0.7.7";
     private const int MaxPayloadEntries = 500;
     private const long MaxPayloadUncompressedBytes = 500L * 1024 * 1024; // 500MB
     public const string Publisher = "salessystem-inc";
@@ -199,6 +216,57 @@ public static class InstallerEngine
 
     public static bool IsExistingInstallPresent(string installDir) => IsOfficialFtpdxInstallDir(installDir);
 
+    private static readonly HashSet<string> OfficialRootDistributionFiles = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "FTPDX.exe",
+        "FTPDX_Uninstaller.exe",
+        "install_manifest.txt",
+        "README.txt",
+        "README.en.txt",
+        "LICENSE",
+        "THIRD_PARTY_NOTICES.md"
+    };
+
+    private static string ComputeFileSha256(string filePath)
+    {
+        using var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.Read);
+        return Convert.ToHexString(SHA256.HashData(fs)).ToLowerInvariant();
+    }
+
+    /// <summary>
+    /// P1-04: 相対パスが正当な FTPDX 配布ファイルであるかを独立検証する（不正なマーカーによる無関係ファイル削除を防止）。
+    /// </summary>
+    public static bool IsAllowedFtpdxDistributionRelativePath(string relPath)
+    {
+        if (string.IsNullOrWhiteSpace(relPath)) return false;
+        if (Path.IsPathRooted(relPath)) return false;
+        string norm = relPath.Replace('/', Path.DirectorySeparatorChar).Trim();
+        if (norm.Length == 0 || norm.Contains("..") || norm.Any(char.IsControl)) return false;
+
+        if (OfficialRootDistributionFiles.Contains(norm)) return true;
+
+        string[] parts = norm.Split(Path.DirectorySeparatorChar, StringSplitOptions.RemoveEmptyEntries);
+        if (parts.Length == 2 && parts[0].Equals("lang", StringComparison.OrdinalIgnoreCase))
+        {
+            string file = parts[1];
+            return file.Equals("README.txt", StringComparison.OrdinalIgnoreCase) ||
+                   (file.EndsWith(".json", StringComparison.OrdinalIgnoreCase) && file.Length > 5);
+        }
+
+        return false;
+    }
+
+    private static bool IsDirectChildExactName(string installDir, string candidateDir, string expectedLeafName)
+    {
+        if (string.IsNullOrWhiteSpace(candidateDir) || string.IsNullOrWhiteSpace(expectedLeafName)) return false;
+        string fullInstall = Path.GetFullPath(installDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        string fullCand = Path.GetFullPath(candidateDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        string? parent = Path.GetDirectoryName(fullCand)?.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        string leaf = Path.GetFileName(fullCand);
+        return string.Equals(parent, fullInstall, StringComparison.OrdinalIgnoreCase) &&
+               string.Equals(leaf, expectedLeafName, StringComparison.OrdinalIgnoreCase);
+    }
+
     private static bool IsDirectChildMatchingPrefix(string installDir, string candidateDir, string expectedPrefix)
     {
         if (string.IsNullOrWhiteSpace(candidateDir)) return false;
@@ -211,9 +279,10 @@ public static class InstallerEngine
     }
 
     /// <summary>
-    /// P1-09: 厳密な未完了トランザクション検証。
-    /// 単に ._ftpdx_stage_* フォルダが存在するだけでは正式な未完了トランザクションとみなさず、
-    /// ._ftpdx_tx.json の存在・JSON妥当性・TransactionId・TargetInstallDir一致・RollbackDir/StageDirの直下パス妥当性をすべて検証する。
+    /// P1-04 / P2-11:
+    /// ・現行 SchemaVersion=2 マーカーの厳格検証（SchemaVersion, 定義済み State, TransactionId と StageDir/RollbackDir 紐付け,
+    ///   AllowedInstalledRelativePaths の非空＆配布ファイル限定＆BackedUp/NewlyCreated との包含・排他整合）
+    /// ・旧 v0.7.4 / v0.7.5 形式（TransactionId なし）を安全に識別・検証して移行サポート（不正・不整合時は安全拒否）
     /// </summary>
     public static bool TryReadValidatedTransaction(string installDir, out InstallTransactionRecord? tx, out string validationError)
     {
@@ -228,12 +297,52 @@ public static class InstallerEngine
             string txMarker = Path.Combine(full, "._ftpdx_tx.json");
             if (!File.Exists(txMarker)) return false;
 
-            var parsed = JsonSerializer.Deserialize<InstallTransactionRecord>(
-                File.ReadAllText(txMarker, Encoding.UTF8),
-                new JsonSerializerOptions { Converters = { new JsonStringEnumConverter() } });
-            if (parsed == null || string.IsNullOrWhiteSpace(parsed.TransactionId))
+            string json = File.ReadAllText(txMarker, Encoding.UTF8);
+            using var jdoc = JsonDocument.Parse(json);
+            var root = jdoc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object)
             {
-                validationError = "Transaction marker is corrupt or missing TransactionId.";
+                validationError = "Transaction marker root is not a JSON object.";
+                return false;
+            }
+
+            // P2-11: 旧 v0.7.4 / v0.7.5 形式（SchemaVersion なし & TransactionId なし）の識別と安全な移行
+            if (!root.TryGetProperty("SchemaVersion", out var verProp) &&
+                !root.TryGetProperty("TransactionId", out _))
+            {
+                return TryMigrateLegacyV074OrV075Transaction(full, root, out tx, out validationError);
+            }
+
+            if (verProp.ValueKind != JsonValueKind.Number)
+            {
+                validationError = "Invalid SchemaVersion type.";
+                return false;
+            }
+            int schemaVer = verProp.GetInt32();
+            if (schemaVer != 1 && schemaVer != InstallTransactionRecord.CurrentSchemaVersion)
+            {
+                validationError = $"Unsupported transaction SchemaVersion: {schemaVer}";
+                return false;
+            }
+
+            var parsed = JsonSerializer.Deserialize<InstallTransactionRecord>(
+                json,
+                new JsonSerializerOptions { Converters = { new JsonStringEnumConverter() } });
+            if (parsed == null)
+            {
+                validationError = "Failed to deserialize transaction record.";
+                return false;
+            }
+
+            if (string.IsNullOrWhiteSpace(parsed.TransactionId) || !parsed.TransactionId.All(char.IsLetterOrDigit))
+            {
+                validationError = "Transaction marker is missing a valid TransactionId.";
+                return false;
+            }
+
+            if (!Enum.IsDefined(typeof(InstallTransactionState), parsed.State))
+            {
+                validationError = $"Invalid transaction State: {parsed.State}";
                 return false;
             }
 
@@ -246,18 +355,87 @@ public static class InstallerEngine
                 return false;
             }
 
-            if (!string.IsNullOrWhiteSpace(parsed.RollbackDir) &&
-                !IsDirectChildMatchingPrefix(full, parsed.RollbackDir, "._ftpdx_rollback_"))
+            // SchemaVersion 2 では TransactionId がフォルダ名に厳密紐付けされていることを検証（SchemaVersion 1 は prefix 検証）
+            if (!string.IsNullOrWhiteSpace(parsed.RollbackDir))
             {
-                validationError = $"Invalid rollback directory outside install root: {parsed.RollbackDir}";
-                return false;
+                bool rbValid = schemaVer >= 2
+                    ? IsDirectChildExactName(full, parsed.RollbackDir, $"._ftpdx_rollback_{parsed.TransactionId}")
+                    : IsDirectChildMatchingPrefix(full, parsed.RollbackDir, "._ftpdx_rollback_");
+                if (!rbValid)
+                {
+                    validationError = $"RollbackDir does not match install root / TransactionId: {parsed.RollbackDir}";
+                    return false;
+                }
             }
 
-            if (!string.IsNullOrWhiteSpace(parsed.StageDir) &&
-                !IsDirectChildMatchingPrefix(full, parsed.StageDir, "._ftpdx_stage_"))
+            if (!string.IsNullOrWhiteSpace(parsed.StageDir))
             {
-                validationError = $"Invalid stage directory outside install root: {parsed.StageDir}";
-                return false;
+                bool stValid = schemaVer >= 2
+                    ? IsDirectChildExactName(full, parsed.StageDir, $"._ftpdx_stage_{parsed.TransactionId}")
+                    : IsDirectChildMatchingPrefix(full, parsed.StageDir, "._ftpdx_stage_");
+                if (!stValid)
+                {
+                    validationError = $"StageDir does not match install root / TransactionId: {parsed.StageDir}";
+                    return false;
+                }
+            }
+
+            // P1-04: AllowedInstalledRelativePaths の厳格検証
+            parsed.AllowedInstalledRelativePaths ??= new List<string>();
+            parsed.BackedUpRelativePaths ??= new List<string>();
+            parsed.NewlyCreatedRelativePaths ??= new List<string>();
+            parsed.NewlyCreatedRelativeDirs ??= new List<string>();
+            parsed.BackedUpFileMetadata ??= new Dictionary<string, BackedUpFileMeta>(StringComparer.OrdinalIgnoreCase);
+
+            if (parsed.State == InstallTransactionState.Preparing)
+            {
+                if (parsed.BackedUpRelativePaths.Count > 0 || parsed.NewlyCreatedRelativePaths.Count > 0)
+                {
+                    validationError = "Preparing transaction cannot already contain backed-up or newly created files.";
+                    return false;
+                }
+            }
+            else
+            {
+                if (parsed.AllowedInstalledRelativePaths.Count == 0)
+                {
+                    validationError = "AllowedInstalledRelativePaths must not be empty.";
+                    return false;
+                }
+            }
+
+            foreach (string allowed in parsed.AllowedInstalledRelativePaths)
+            {
+                if (!IsAllowedFtpdxDistributionRelativePath(allowed))
+                {
+                    validationError = $"Disallowed path in AllowedInstalledRelativePaths: {allowed}";
+                    return false;
+                }
+            }
+
+            var allowedSet = new HashSet<string>(parsed.AllowedInstalledRelativePaths, StringComparer.OrdinalIgnoreCase);
+            var backSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (string b in parsed.BackedUpRelativePaths)
+            {
+                if (!IsAllowedFtpdxDistributionRelativePath(b) || !allowedSet.Contains(b))
+                {
+                    validationError = $"BackedUpRelativePaths contains unallowed entry: {b}";
+                    return false;
+                }
+                backSet.Add(b);
+            }
+            foreach (string n in parsed.NewlyCreatedRelativePaths)
+            {
+                if (!IsAllowedFtpdxDistributionRelativePath(n) || !allowedSet.Contains(n))
+                {
+                    validationError = $"NewlyCreatedRelativePaths contains unallowed entry: {n}";
+                    return false;
+                }
+                if (backSet.Contains(n))
+                {
+                    validationError = $"Path cannot be in both BackedUp and NewlyCreated: {n}";
+                    return false;
+                }
             }
 
             tx = parsed;
@@ -268,6 +446,107 @@ public static class InstallerEngine
             validationError = ex.Message;
             return false;
         }
+    }
+
+    /// <summary>
+    /// P2-11: v0.7.4 / v0.7.5 旧トランザクション記録を安全に識別・検証して現行レコードへ移行する。
+    /// 不正なパスや無関係ファイルが1件でも含まれていれば即拒否してデータを保護する。
+    /// </summary>
+    private static bool TryMigrateLegacyV074OrV075Transaction(
+        string fullInstallDir,
+        JsonElement root,
+        out InstallTransactionRecord? migrated,
+        out string validationError)
+    {
+        migrated = null;
+        validationError = "";
+
+        string rbDir = "";
+        if (root.TryGetProperty("RollbackDir", out var rbProp) && rbProp.ValueKind == JsonValueKind.String)
+            rbDir = rbProp.GetString() ?? "";
+        else if (root.TryGetProperty("rollbackDir", out var rbLower) && rbLower.ValueKind == JsonValueKind.String)
+            rbDir = rbLower.GetString() ?? "";
+
+        string stDir = "";
+        if (root.TryGetProperty("StageDir", out var stProp) && stProp.ValueKind == JsonValueKind.String)
+            stDir = stProp.GetString() ?? "";
+
+        if (!string.IsNullOrWhiteSpace(rbDir) && !IsDirectChildMatchingPrefix(fullInstallDir, rbDir, "._ftpdx_rollback_"))
+        {
+            validationError = $"Legacy transaction has invalid RollbackDir: {rbDir}";
+            return false;
+        }
+        if (!string.IsNullOrWhiteSpace(stDir) && !IsDirectChildMatchingPrefix(fullInstallDir, stDir, "._ftpdx_stage_"))
+        {
+            validationError = $"Legacy transaction has invalid StageDir: {stDir}";
+            return false;
+        }
+
+        var backed = new List<string>();
+        var created = new List<string>();
+        if (root.TryGetProperty("BackedUpRelativePaths", out var bp) && bp.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var item in bp.EnumerateArray())
+            {
+                string? s = item.GetString();
+                if (string.IsNullOrWhiteSpace(s) || !IsAllowedFtpdxDistributionRelativePath(s))
+                {
+                    validationError = $"Legacy BackedUpRelativePaths contains unallowed entry: {s}";
+                    return false;
+                }
+                backed.Add(s);
+            }
+        }
+        if (root.TryGetProperty("NewlyCreatedRelativePaths", out var np) && np.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var item in np.EnumerateArray())
+            {
+                string? s = item.GetString();
+                if (string.IsNullOrWhiteSpace(s) || !IsAllowedFtpdxDistributionRelativePath(s))
+                {
+                    validationError = $"Legacy NewlyCreatedRelativePaths contains unallowed entry: {s}";
+                    return false;
+                }
+                created.Add(s);
+            }
+        }
+
+        // v0.7.4 では配列が空で RollbackDir だけ記録されていたため、RollbackDir 内の正当な配布ファイルのみ安全列挙
+        if (backed.Count == 0 && created.Count == 0 && !string.IsNullOrWhiteSpace(rbDir) && Directory.Exists(rbDir))
+        {
+            foreach (string f in Directory.EnumerateFiles(rbDir, "*", SearchOption.AllDirectories))
+            {
+                string rel = Path.GetRelativePath(rbDir, f);
+                if (!IsAllowedFtpdxDistributionRelativePath(rel))
+                {
+                    validationError = $"Legacy rollback directory contains non-FTPDX file: {rel}";
+                    return false;
+                }
+                backed.Add(rel);
+            }
+        }
+
+        var allowed = backed.Concat(created).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        if (allowed.Count == 0 && string.IsNullOrWhiteSpace(rbDir) && string.IsNullOrWhiteSpace(stDir))
+        {
+            validationError = "Legacy transaction marker contains no recoverable entries.";
+            return false;
+        }
+
+        migrated = new InstallTransactionRecord
+        {
+            SchemaVersion = InstallTransactionRecord.CurrentSchemaVersion,
+            TransactionId = "legacy075",
+            State = allowed.Count == 0 ? InstallTransactionState.Preparing : InstallTransactionState.Installing,
+            TargetInstallDir = fullInstallDir,
+            StageDir = stDir,
+            RollbackDir = rbDir,
+            AllowedInstalledRelativePaths = allowed,
+            BackedUpRelativePaths = backed,
+            NewlyCreatedRelativePaths = created,
+            NewlyCreatedRelativeDirs = new List<string> { "lang" }
+        };
+        return true;
     }
 
     public static bool HasIncompleteTransaction(string installDir, out string details)
@@ -282,10 +561,280 @@ public static class InstallerEngine
     }
 
     /// <summary>
-    /// P1-08 / P1-09:
-    /// ・State が Committed / Registering / CleanupPending / Completed の場合は「後処理清掃のみ」を行い、絶対に旧バージョンへロールバックしない！
-    /// ・State が Preparing / Installing / RollbackFailed の場合のみ、検証済み BackedUpRelativePaths / NewlyCreatedRelativePaths を安全にロールバックする。
-    /// ・不正なマーカーや無関係フォルダの ._ftpdx_rollback_* は絶対に自動復元しない。
+    /// P1-03 / P2-10: 通常例外時ロールバックと再起動後ロールバックの共通検証実装。
+    /// ・退避ファイルが存在しない場合でも盲目スキップせず、復元先ファイルの存在＋メタデータ(サイズ・SHA-256)を検証。
+    /// ・新規作成した空ディレクトリ（lang 等）も逆順で安全に削除し、新規インストール中断後の再インストールを可能にする。
+    /// </summary>
+    private static void ExecuteVerifiedRollback(
+        string installDir,
+        InstallTransactionRecord tx,
+        bool isJapanese,
+        out List<string> rollbackErrors)
+    {
+        rollbackErrors = new List<string>();
+        string fullRootWithSep = installDir.EndsWith(Path.DirectorySeparatorChar) ? installDir : installDir + Path.DirectorySeparatorChar;
+        var allowedSet = new HashSet<string>(tx.AllowedInstalledRelativePaths, StringComparer.OrdinalIgnoreCase);
+
+        // 1. 新規作成したファイルを安全削除
+        foreach (string relNew in tx.NewlyCreatedRelativePaths)
+        {
+            try
+            {
+                if (!IsAllowedFtpdxDistributionRelativePath(relNew) || !allowedSet.Contains(relNew))
+                {
+                    rollbackErrors.Add($"Blocked unallowed cleanup path: {relNew}");
+                    continue;
+                }
+                string target = Path.GetFullPath(Path.Combine(installDir, relNew));
+                if (!target.StartsWith(fullRootWithSep, StringComparison.OrdinalIgnoreCase)) continue;
+                ValidateNoReparsePointInHierarchy(installDir, target, isJapanese);
+                if (!TryDeleteFileChecked(target, out string? delErr) && !string.IsNullOrEmpty(delErr))
+                {
+                    rollbackErrors.Add(delErr);
+                }
+            }
+            catch (Exception ex)
+            {
+                rollbackErrors.Add($"{relNew}: {ex.Message}");
+            }
+        }
+
+        // 2. 退避した既存ファイルを厳格検証しながら復元（逆順）
+        string rbRootWithSep = string.IsNullOrWhiteSpace(tx.RollbackDir)
+            ? ""
+            : (tx.RollbackDir.EndsWith(Path.DirectorySeparatorChar) ? tx.RollbackDir : tx.RollbackDir + Path.DirectorySeparatorChar);
+
+        for (int i = tx.BackedUpRelativePaths.Count - 1; i >= 0; i--)
+        {
+            string relBack = tx.BackedUpRelativePaths[i];
+            try
+            {
+                if (!IsAllowedFtpdxDistributionRelativePath(relBack) || !allowedSet.Contains(relBack))
+                {
+                    rollbackErrors.Add($"Blocked unallowed rollback path: {relBack}");
+                    continue;
+                }
+
+                string dst = Path.GetFullPath(Path.Combine(installDir, relBack));
+                if (!dst.StartsWith(fullRootWithSep, StringComparison.OrdinalIgnoreCase))
+                {
+                    rollbackErrors.Add($"Rollback destination escaped install root: {relBack}");
+                    continue;
+                }
+                ValidateNoReparsePointInHierarchy(installDir, dst, isJapanese);
+
+                bool hasMeta = tx.BackedUpFileMetadata.TryGetValue(relBack, out var meta) && meta != null;
+                string src = string.IsNullOrWhiteSpace(tx.RollbackDir)
+                    ? ""
+                    : Path.GetFullPath(Path.Combine(tx.RollbackDir, relBack));
+
+                bool srcExists = false;
+                if (!string.IsNullOrEmpty(src))
+                {
+                    if (!src.StartsWith(rbRootWithSep, StringComparison.OrdinalIgnoreCase))
+                    {
+                        rollbackErrors.Add($"Rollback source escaped rollback root: {relBack}");
+                        continue;
+                    }
+                    ValidateNoReparsePointInHierarchy(installDir, src, isJapanese);
+                    srcExists = File.Exists(src);
+                }
+
+                if (srcExists)
+                {
+                    if (hasMeta && !string.IsNullOrEmpty(meta!.Sha256))
+                    {
+                        long srcSz = new FileInfo(src).Length;
+                        string srcSha = ComputeFileSha256(src);
+                        if (srcSz != meta.Size || !string.Equals(srcSha, meta.Sha256, StringComparison.OrdinalIgnoreCase))
+                        {
+                            rollbackErrors.Add($"{relBack}: backup file integrity mismatch");
+                            continue;
+                        }
+                    }
+
+                    string? p = Path.GetDirectoryName(dst);
+                    if (!string.IsNullOrEmpty(p)) Directory.CreateDirectory(p);
+                    File.Move(src, dst, overwrite: true);
+
+                    if (!File.Exists(dst))
+                    {
+                        rollbackErrors.Add($"{relBack}: destination missing after restore move");
+                        continue;
+                    }
+                    if (hasMeta && !string.IsNullOrEmpty(meta!.Sha256))
+                    {
+                        string dstSha = ComputeFileSha256(dst);
+                        if (!string.Equals(dstSha, meta.Sha256, StringComparison.OrdinalIgnoreCase))
+                        {
+                            rollbackErrors.Add($"{relBack}: restored file hash verification failed");
+                        }
+                    }
+                }
+                else
+                {
+                    // P1-03: 退避ファイルが存在しない場合も盲目スキップしない！
+                    // 復元先に元ファイルが存在し、かつメタデータ(サイズ・SHA-256)が一致して「既に復元済み／退避前」と確定できた場合のみ正常扱い
+                    if (!File.Exists(dst))
+                    {
+                        rollbackErrors.Add($"{relBack}: both rollback backup and target file are missing");
+                        continue;
+                    }
+                    if (hasMeta && !string.IsNullOrEmpty(meta!.Sha256))
+                    {
+                        long dstSz = new FileInfo(dst).Length;
+                        string dstSha = ComputeFileSha256(dst);
+                        if (dstSz != meta.Size || !string.Equals(dstSha, meta.Sha256, StringComparison.OrdinalIgnoreCase))
+                        {
+                            rollbackErrors.Add($"{relBack}: rollback backup missing and target file does not match original backup hash");
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                rollbackErrors.Add($"{relBack}: {ex.Message}");
+            }
+        }
+
+        // 3. P2-10: 新規作成したディレクトリ（例: lang）を深い順で空確認しつつ安全削除
+        var dirsSorted = tx.NewlyCreatedRelativeDirs
+            .Where(d => !string.IsNullOrWhiteSpace(d) && !Path.IsPathRooted(d) && !d.Contains(".."))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .OrderByDescending(d => d.Length)
+            .ToList();
+        foreach (string relDir in dirsSorted)
+        {
+            try
+            {
+                string fullDir = Path.GetFullPath(Path.Combine(installDir, relDir));
+                if (!fullDir.StartsWith(fullRootWithSep, StringComparison.OrdinalIgnoreCase)) continue;
+                ValidateNoReparsePointInHierarchy(installDir, fullDir, isJapanese);
+                TryDeleteEmptyDirectory(fullDir);
+            }
+            catch { }
+        }
+    }
+
+    /// <summary>
+    /// P2-12: Windows「アプリと機能」登録・ショートカット・自動起動登録・後処理清掃を共通実行する。
+    /// InstallCore の正常経路および Committed/Registering 状態からの復旧経路の両方で共有する。
+    /// </summary>
+    private static List<string> ExecuteWindowsRegistrationAndCleanup(
+        string installDir,
+        InstallTransactionRecord tx,
+        string txMarkerPath,
+        Action<int, string>? reportProgress)
+    {
+        string installedExe = Path.Combine(installDir, "FTPDX.exe");
+        string uninstallerPath = Path.Combine(installDir, "FTPDX_Uninstaller.exe");
+        var shortcutWarnings = new List<string>();
+
+        if (tx.State is InstallTransactionState.Committed or InstallTransactionState.Registering)
+        {
+            tx.State = InstallTransactionState.Registering;
+            WriteTransactionRecordStrict(txMarkerPath, tx);
+
+            string trackedDesktopLnk = File.Exists(DesktopShortcutPath) ? DesktopShortcutPath : "";
+            string trackedStartMenuDir = Directory.Exists(StartMenuFolderPath) ? StartMenuFolderPath : "";
+
+            reportProgress?.Invoke(82, tx.IsJapanese ? "Windows アプリ一覧へ登録中..." : "Registering in Windows Apps & Features...");
+            RegisterUninstallEntry(installDir, installedExe, uninstallerPath, Math.Max(1024, tx.TotalBytes), trackedDesktopLnk, trackedStartMenuDir);
+
+            if (tx.CreateDesktopShortcut)
+            {
+                reportProgress?.Invoke(86, tx.IsJapanese ? "デスクトップショートカットを作成中..." : "Creating Desktop shortcut...");
+                try
+                {
+                    trackedDesktopLnk = DesktopShortcutPath;
+                    CreateShortcutSafeSta(
+                        shortcutPath: trackedDesktopLnk,
+                        targetPath: installedExe,
+                        arguments: "",
+                        workingDir: installDir,
+                        description: tx.IsJapanese ? "FTPDX - 軽量・高耐久 並列FTP/FTPSクライアント" : "FTPDX - Lightweight Resilient Parallel FTP/FTPS Client",
+                        iconPath: installedExe);
+                }
+                catch (Exception scEx)
+                {
+                    shortcutWarnings.Add($"Desktop shortcut: {scEx.Message}");
+                }
+            }
+
+            if (tx.CreateStartMenuShortcut)
+            {
+                reportProgress?.Invoke(90, tx.IsJapanese ? "スタートメニューへ登録中..." : "Creating Start Menu shortcuts...");
+                try
+                {
+                    trackedStartMenuDir = StartMenuFolderPath;
+                    Directory.CreateDirectory(trackedStartMenuDir);
+                    CreateShortcutSafeSta(
+                        shortcutPath: Path.Combine(trackedStartMenuDir, $"{AppName}.lnk"),
+                        targetPath: installedExe,
+                        arguments: "",
+                        workingDir: installDir,
+                        description: tx.IsJapanese ? "FTPDX - 軽量・高耐久 並列FTP/FTPSクライアント" : "FTPDX - Lightweight Resilient Parallel FTP/FTPS Client",
+                        iconPath: installedExe);
+
+                    if (File.Exists(uninstallerPath))
+                    {
+                        TryDeleteFile(Path.Combine(trackedStartMenuDir, "FTPDX アンインストール.lnk"));
+                        TryDeleteFile(Path.Combine(trackedStartMenuDir, "Uninstall FTPDX.lnk"));
+
+                        string uninstallLnkName = tx.IsJapanese ? "FTPDX アンインストール.lnk" : "Uninstall FTPDX.lnk";
+                        CreateShortcutSafeSta(
+                            shortcutPath: Path.Combine(trackedStartMenuDir, uninstallLnkName),
+                            targetPath: uninstallerPath,
+                            arguments: "--uninstall",
+                            workingDir: Path.GetTempPath(),
+                            description: tx.IsJapanese ? "FTPDX をアンインストールします" : "Uninstall FTPDX",
+                            iconPath: uninstallerPath);
+                    }
+                }
+                catch (Exception scEx)
+                {
+                    shortcutWarnings.Add($"Start Menu shortcut: {scEx.Message}");
+                }
+            }
+
+            reportProgress?.Invoke(94, tx.IsJapanese ? "Windows 自動起動設定を反映中..." : "Configuring Windows startup...");
+            SetWindowsStartup(tx.RunAtWindowsStartup, installedExe);
+            RegisterUninstallEntry(installDir, installedExe, uninstallerPath, Math.Max(1024, tx.TotalBytes), trackedDesktopLnk, trackedStartMenuDir);
+
+            tx.State = InstallTransactionState.CleanupPending;
+            WriteTransactionRecordStrict(txMarkerPath, tx);
+        }
+
+        // CleanupPending / Completed: 一時・退避フォルダを清掃し、両方消去確認後にマーカーを削除
+        if (!string.IsNullOrWhiteSpace(tx.StageDir) && Directory.Exists(tx.StageDir))
+        {
+            ValidateNoReparsePointInHierarchy(installDir, tx.StageDir, tx.IsJapanese);
+            TryDeleteDirectoryRecursive(tx.StageDir);
+        }
+        if (!string.IsNullOrWhiteSpace(tx.RollbackDir) && Directory.Exists(tx.RollbackDir))
+        {
+            ValidateNoReparsePointInHierarchy(installDir, tx.RollbackDir, tx.IsJapanese);
+            TryDeleteDirectoryRecursive(tx.RollbackDir);
+        }
+
+        bool stageGone = string.IsNullOrWhiteSpace(tx.StageDir) || !Directory.Exists(tx.StageDir);
+        bool rbGone = string.IsNullOrWhiteSpace(tx.RollbackDir) || !Directory.Exists(tx.RollbackDir);
+        if (stageGone && rbGone)
+        {
+            if (!TryDeleteFileChecked(txMarkerPath, out string? mErr) && !string.IsNullOrEmpty(mErr))
+            {
+                throw new IOException($"Could not remove transaction marker: {mErr}");
+            }
+        }
+
+        return shortcutWarnings;
+    }
+
+    /// <summary>
+    /// P1-03 / P1-04 / P2-10 / P2-12:
+    /// ・Committed / Registering: Windows 登録処理を再開・完了させてから CleanupPending → 清掃（絶対にロールバックしない）
+    /// ・CleanupPending / Completed: 残存一時フォルダの清掃のみ再実行
+    /// ・Preparing / Installing / RollbackFailed: 共通 ExecuteVerifiedRollback で厳格検証しつつ安全ロールバック
     /// </summary>
     public static void RecoverIncompleteTransactionUnlocked(string installDir, bool isJapanese, Action<int, string>? reportProgress)
     {
@@ -296,19 +845,23 @@ public static class InstallerEngine
         if (!TryReadValidatedTransaction(installDir, out var tx, out string err) || tx == null)
         {
             throw new IOException(isJapanese
-                ? $"未完了インストール記録(._ftpdx_tx.json)が不正または破損しているため自動処理を中止しました: {err}"
-                : $"Incomplete transaction marker (._ftpdx_tx.json) is invalid or corrupt; aborting safely: {err}");
+                ? $"未完了インストール記録(._ftpdx_tx.json)が不正または破損しているため自動処理を中止しました（既存退避ファイルは削除せず保護されています）: {err}"
+                : $"Incomplete transaction marker (._ftpdx_tx.json) is invalid or corrupt; aborting safely (existing rollback files preserved): {err}");
         }
 
-        string fullRootWithSep = installDir.EndsWith(Path.DirectorySeparatorChar) ? installDir : installDir + Path.DirectorySeparatorChar;
-        var allowedSet = new HashSet<string>(tx.AllowedInstalledRelativePaths, StringComparer.OrdinalIgnoreCase);
+        // P2-12: Committed / Registering は Windows 登録を再開してから後処理清掃へ進む
+        if (tx.State is InstallTransactionState.Committed or InstallTransactionState.Registering)
+        {
+            reportProgress?.Invoke(12, isJapanese ? "前回の未完了 Windows 登録処理を再開中..." : "Resuming incomplete Windows registration from previous installation...");
+            ExecuteWindowsRegistrationAndCleanup(installDir, tx, txMarker, reportProgress);
+            return;
+        }
 
-        // P1-08: 既に全ファイル配置が完了(Committed 以降)していれば絶対にロールバックせず、残存一時フォルダの清掃のみ再実行
-        if (tx.State is InstallTransactionState.Committed or InstallTransactionState.Registering or InstallTransactionState.CleanupPending or InstallTransactionState.Completed)
+        // CleanupPending / Completed は清掃のみ
+        if (tx.State is InstallTransactionState.CleanupPending or InstallTransactionState.Completed)
         {
             reportProgress?.Invoke(12, isJapanese ? "前回のインストール後処理を完了中..." : "Finishing cleanup from previous completed installation...");
             var cleanupErrors = new List<string>();
-
             if (!string.IsNullOrWhiteSpace(tx.StageDir) && Directory.Exists(tx.StageDir))
             {
                 ValidateNoReparsePointInHierarchy(installDir, tx.StageDir, isJapanese);
@@ -321,14 +874,12 @@ public static class InstallerEngine
                 TryDeleteDirectoryRecursive(tx.RollbackDir);
                 if (Directory.Exists(tx.RollbackDir)) cleanupErrors.Add(tx.RollbackDir);
             }
-
             if (cleanupErrors.Count > 0)
             {
                 throw new IOException(isJapanese
                     ? $"前回のインストール一時フォルダを清掃できませんでした: {string.Join(", ", cleanupErrors)}"
                     : $"Could not clean up previous installation temporary directories: {string.Join(", ", cleanupErrors)}");
             }
-
             if (!TryDeleteFileChecked(txMarker, out string? mErr) && !string.IsNullOrEmpty(mErr))
             {
                 throw new IOException($"Could not remove transaction marker: {mErr}");
@@ -336,62 +887,14 @@ public static class InstallerEngine
             return;
         }
 
-        // Preparing / Installing / RollbackFailed の場合のみ旧バージョンをロールバック復元
+        // Preparing / Installing / RollbackFailed -> 厳格検証付きロールバック
         reportProgress?.Invoke(12, isJapanese ? "前回中断されたインストールを安全ロールバック中..." : "Safely rolling back interrupted installation...");
-        var recoverErrors = new List<string>();
-
-        foreach (string relNew in tx.NewlyCreatedRelativePaths)
-        {
-            try
-            {
-                if (allowedSet.Count > 0 && !allowedSet.Contains(relNew)) continue;
-                string target = Path.GetFullPath(Path.Combine(installDir, relNew));
-                if (!target.StartsWith(fullRootWithSep, StringComparison.OrdinalIgnoreCase)) continue;
-                ValidateNoReparsePointInHierarchy(installDir, target, isJapanese);
-                if (!TryDeleteFileChecked(target, out string? delErr) && !string.IsNullOrEmpty(delErr))
-                {
-                    recoverErrors.Add(delErr);
-                }
-            }
-            catch (Exception ex)
-            {
-                recoverErrors.Add($"{relNew}: {ex.Message}");
-            }
-        }
-
-        if (!string.IsNullOrWhiteSpace(tx.RollbackDir) && Directory.Exists(tx.RollbackDir))
-        {
-            ValidateNoReparsePointInHierarchy(installDir, tx.RollbackDir, isJapanese);
-            string rbRootWithSep = tx.RollbackDir.EndsWith(Path.DirectorySeparatorChar) ? tx.RollbackDir : tx.RollbackDir + Path.DirectorySeparatorChar;
-            foreach (string relBack in tx.BackedUpRelativePaths)
-            {
-                try
-                {
-                    if (allowedSet.Count > 0 && !allowedSet.Contains(relBack)) continue;
-                    string src = Path.GetFullPath(Path.Combine(tx.RollbackDir, relBack));
-                    string dst = Path.GetFullPath(Path.Combine(installDir, relBack));
-                    if (!src.StartsWith(rbRootWithSep, StringComparison.OrdinalIgnoreCase) ||
-                        !dst.StartsWith(fullRootWithSep, StringComparison.OrdinalIgnoreCase))
-                    {
-                        continue;
-                    }
-                    if (!File.Exists(src)) continue;
-                    ValidateNoReparsePointInHierarchy(installDir, src, isJapanese);
-                    ValidateNoReparsePointInHierarchy(installDir, dst, isJapanese);
-                    string? p = Path.GetDirectoryName(dst);
-                    if (!string.IsNullOrEmpty(p)) Directory.CreateDirectory(p);
-                    File.Move(src, dst, overwrite: true);
-                }
-                catch (Exception ex)
-                {
-                    recoverErrors.Add($"{relBack}: {ex.Message}");
-                }
-            }
-        }
+        ExecuteVerifiedRollback(installDir, tx, isJapanese, out var recoverErrors);
 
         if (!string.IsNullOrWhiteSpace(tx.StageDir) && Directory.Exists(tx.StageDir))
         {
             TryDeleteDirectoryRecursive(tx.StageDir);
+            if (Directory.Exists(tx.StageDir)) recoverErrors.Add($"Could not delete staging folder: {tx.StageDir}");
         }
 
         if (recoverErrors.Count > 0)
@@ -400,13 +903,17 @@ public static class InstallerEngine
             try { WriteTransactionRecordStrict(txMarker, tx); } catch { }
             string details = string.Join(Environment.NewLine, recoverErrors.Take(6));
             throw new IOException(isJapanese
-                ? $"前回の未完了インストールの修復に失敗しました（退避フォルダは保持されています）:\n{details}"
-                : $"Failed to recover previous incomplete installation (rollback folders preserved):\n{details}");
+                ? $"前回の未完了インストールの修復に失敗しました（退避フォルダと記録は保持されています）:\n{details}"
+                : $"Failed to recover previous incomplete installation (rollback folders and marker preserved):\n{details}");
         }
 
         if (!string.IsNullOrWhiteSpace(tx.RollbackDir) && Directory.Exists(tx.RollbackDir))
         {
             TryDeleteDirectoryRecursive(tx.RollbackDir);
+            if (Directory.Exists(tx.RollbackDir))
+            {
+                throw new IOException($"Could not delete empty rollback folder: {tx.RollbackDir}");
+            }
         }
         if (!TryDeleteFileChecked(txMarker, out string? delMarkerErr) && !string.IsNullOrEmpty(delMarkerErr))
         {
@@ -434,9 +941,6 @@ public static class InstallerEngine
         }
     }
 
-    /// <summary>
-    /// P2-17 / P1-09: インストール先が空フォルダ、正式な FTPDX インストール先、または検証済み未完了トランザクションであることを検証する。
-    /// </summary>
     public static void ValidateTargetDirectoryForInstall(string installDir, bool isJapanese, bool allowValidatedIncompleteTx = true)
     {
         string full = ValidateInstallDirectory(installDir, isJapanese);
@@ -724,15 +1228,34 @@ public static class InstallerEngine
                 : "Embedded application payload was not found. Please build using build.bat or build_installer.bat.");
         }
 
-        string stageDir = Path.Combine(installDir, $"._ftpdx_stage_{Guid.NewGuid():N}");
-        string rollbackDir = Path.Combine(installDir, $"._ftpdx_rollback_{Guid.NewGuid():N}");
+        string txId = Guid.NewGuid().ToString("N")[..12];
+        string stageDir = Path.Combine(installDir, $"._ftpdx_stage_{txId}");
+        string rollbackDir = Path.Combine(installDir, $"._ftpdx_rollback_{txId}");
+        string txMarkerPath = Path.Combine(installDir, "._ftpdx_tx.json");
+
         long totalBytes = 0;
         var installedFiles = new List<string>();
-        var backedUpOriginals = new List<(string DestPath, string BackupPath)>();
-        var newlyCreatedFiles = new List<string>();
-
         string installedExe = Path.Combine(installDir, "FTPDX.exe");
         string uninstallerPath = Path.Combine(installDir, "FTPDX_Uninstaller.exe");
+
+        // P2-09: ステージングフォルダを作成する「前」に Preparing 状態のトランザクション記録を永続保存する
+        var txRecord = new InstallTransactionRecord
+        {
+            SchemaVersion = InstallTransactionRecord.CurrentSchemaVersion,
+            TransactionId = txId,
+            State = InstallTransactionState.Preparing,
+            TargetInstallDir = installDir,
+            StartedAtUtc = DateTime.UtcNow.ToString("O"),
+            Version = AppVersion,
+            StageDir = stageDir,
+            RollbackDir = rollbackDir,
+            InstallDirExistedBefore = installDirExisted,
+            CreateDesktopShortcut = opt.CreateDesktopShortcut,
+            CreateStartMenuShortcut = opt.CreateStartMenuShortcut,
+            RunAtWindowsStartup = opt.RunAtWindowsStartup,
+            IsJapanese = opt.IsJapanese
+        };
+        WriteTransactionRecordStrict(txMarkerPath, txRecord);
 
         try
         {
@@ -754,6 +1277,10 @@ public static class InstallerEngine
                 {
                     var entry = entries[i];
                     string relPath = entry.FullName.Replace('/', Path.DirectorySeparatorChar);
+                    if (!IsAllowedFtpdxDistributionRelativePath(relPath))
+                    {
+                        throw new InvalidDataException($"Unexpected non-FTPDX entry in payload archive: {entry.FullName}");
+                    }
                     string stagedPath = Path.GetFullPath(Path.Combine(stageDir, relPath));
                     string finalDestPath = Path.GetFullPath(Path.Combine(installDir, relPath));
 
@@ -790,21 +1317,55 @@ public static class InstallerEngine
             }
 
             Directory.CreateDirectory(rollbackDir);
-            string txMarkerPath = Path.Combine(installDir, "._ftpdx_tx.json");
-            var allowedPaths = new List<string>(installedFiles) { "FTPDX_Uninstaller.exe", "install_manifest.txt" };
-            var txRecord = new InstallTransactionRecord
-            {
-                TransactionId = Guid.NewGuid().ToString("N")[..12],
-                State = InstallTransactionState.Installing,
-                TargetInstallDir = installDir,
-                StartedAtUtc = DateTime.UtcNow.ToString("O"),
-                Version = AppVersion,
-                StageDir = stageDir,
-                RollbackDir = rollbackDir,
-                AllowedInstalledRelativePaths = allowedPaths
-            };
+            txRecord.AllowedInstalledRelativePaths = new List<string>(installedFiles) { "FTPDX_Uninstaller.exe", "install_manifest.txt" };
+            txRecord.State = InstallTransactionState.Installing;
             WriteTransactionRecordStrict(txMarkerPath, txRecord);
             reportProgress(60, opt.IsJapanese ? "プログラムファイルを反映中..." : "Committing application files...");
+
+            void EnsureParentDirTracked(string destPath)
+            {
+                string? destParent = Path.GetDirectoryName(destPath);
+                if (string.IsNullOrEmpty(destParent)) return;
+                string fullParent = Path.GetFullPath(destParent).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                string fullInst = Path.GetFullPath(installDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                if (string.Equals(fullParent, fullInst, StringComparison.OrdinalIgnoreCase)) return;
+
+                if (!Directory.Exists(fullParent))
+                {
+                    string relDir = Path.GetRelativePath(fullInst, fullParent);
+                    if (!txRecord.NewlyCreatedRelativeDirs.Contains(relDir, StringComparer.OrdinalIgnoreCase))
+                    {
+                        txRecord.NewlyCreatedRelativeDirs.Add(relDir);
+                        WriteTransactionRecordStrict(txMarkerPath, txRecord);
+                    }
+                    Directory.CreateDirectory(fullParent);
+                }
+            }
+
+            void BackupOrMarkNew(string relPath, string destPath)
+            {
+                if (File.Exists(destPath))
+                {
+                    string backupPath = Path.GetFullPath(Path.Combine(rollbackDir, relPath));
+                    string? backupParent = Path.GetDirectoryName(backupPath);
+                    if (!string.IsNullOrEmpty(backupParent)) Directory.CreateDirectory(backupParent);
+
+                    // P1-03: 退避前に元ファイルのサイズと SHA-256 を記録し、復元時の完全性照合を可能にする
+                    txRecord.BackedUpFileMetadata[relPath] = new BackedUpFileMeta
+                    {
+                        Size = new FileInfo(destPath).Length,
+                        Sha256 = ComputeFileSha256(destPath)
+                    };
+                    txRecord.BackedUpRelativePaths.Add(relPath);
+                    WriteTransactionRecordStrict(txMarkerPath, txRecord);
+                    File.Move(destPath, backupPath, overwrite: true);
+                }
+                else
+                {
+                    txRecord.NewlyCreatedRelativePaths.Add(relPath);
+                    WriteTransactionRecordStrict(txMarkerPath, txRecord);
+                }
+            }
 
             for (int i = 0; i < installedFiles.Count; i++)
             {
@@ -813,27 +1374,10 @@ public static class InstallerEngine
                 string destPath = Path.GetFullPath(Path.Combine(installDir, relPath));
 
                 ValidateNoReparsePointInHierarchy(installDir, destPath, opt.IsJapanese);
-                string? destParent = Path.GetDirectoryName(destPath);
-                if (!string.IsNullOrEmpty(destParent)) Directory.CreateDirectory(destParent);
-
-                if (File.Exists(destPath))
-                {
-                    string backupPath = Path.GetFullPath(Path.Combine(rollbackDir, relPath));
-                    string? backupParent = Path.GetDirectoryName(backupPath);
-                    if (!string.IsNullOrEmpty(backupParent)) Directory.CreateDirectory(backupParent);
-                    txRecord.BackedUpRelativePaths.Add(relPath);
-                    WriteTransactionRecordStrict(txMarkerPath, txRecord);
-                    File.Move(destPath, backupPath, overwrite: true);
-                    backedUpOriginals.Add((destPath, backupPath));
-                }
-                else
-                {
-                    txRecord.NewlyCreatedRelativePaths.Add(relPath);
-                    WriteTransactionRecordStrict(txMarkerPath, txRecord);
-                    newlyCreatedFiles.Add(destPath);
-                }
-
+                EnsureParentDirTracked(destPath);
+                BackupOrMarkNew(relPath, destPath);
                 File.Move(stagedPath, destPath, overwrite: true);
+
                 int pct = 60 + (int)(14.0 * (i + 1) / Math.Max(1, installedFiles.Count));
                 reportProgress(pct, opt.IsJapanese ? $"配置中: {relPath}" : $"Installing: {relPath}");
             }
@@ -847,20 +1391,7 @@ public static class InstallerEngine
                 {
                     string stagedUninst = Path.Combine(stageDir, "FTPDX_Uninstaller.exe");
                     File.Copy(selfPath, stagedUninst, overwrite: true);
-                    if (File.Exists(uninstallerPath))
-                    {
-                        string backupUninst = Path.Combine(rollbackDir, "FTPDX_Uninstaller.exe");
-                        txRecord.BackedUpRelativePaths.Add("FTPDX_Uninstaller.exe");
-                        WriteTransactionRecordStrict(txMarkerPath, txRecord);
-                        File.Move(uninstallerPath, backupUninst, overwrite: true);
-                        backedUpOriginals.Add((uninstallerPath, backupUninst));
-                    }
-                    else
-                    {
-                        txRecord.NewlyCreatedRelativePaths.Add("FTPDX_Uninstaller.exe");
-                        WriteTransactionRecordStrict(txMarkerPath, txRecord);
-                        newlyCreatedFiles.Add(uninstallerPath);
-                    }
+                    BackupOrMarkNew("FTPDX_Uninstaller.exe", uninstallerPath);
                     File.Move(stagedUninst, uninstallerPath, overwrite: true);
                 }
                 try { totalBytes += new FileInfo(uninstallerPath).Length; } catch { }
@@ -870,110 +1401,15 @@ public static class InstallerEngine
             ValidateNoReparsePointInHierarchy(installDir, manifestPath, opt.IsJapanese);
             string tmpManifest = Path.Combine(stageDir, "install_manifest.txt");
             File.WriteAllLines(tmpManifest, installedFiles, new UTF8Encoding(false));
-            if (File.Exists(manifestPath))
-            {
-                string backupManifest = Path.Combine(rollbackDir, "install_manifest.txt");
-                txRecord.BackedUpRelativePaths.Add("install_manifest.txt");
-                WriteTransactionRecordStrict(txMarkerPath, txRecord);
-                File.Move(manifestPath, backupManifest, overwrite: true);
-                backedUpOriginals.Add((manifestPath, backupManifest));
-            }
-            else
-            {
-                txRecord.NewlyCreatedRelativePaths.Add("install_manifest.txt");
-                WriteTransactionRecordStrict(txMarkerPath, txRecord);
-                newlyCreatedFiles.Add(manifestPath);
-            }
+            BackupOrMarkNew("install_manifest.txt", manifestPath);
             File.Move(tmpManifest, manifestPath, overwrite: true);
 
-            // P1-08 / P2-15: 全ファイル配置完了時点で Committed へ遷移し、Windows 登録完了までトランザクション管理下に置く
+            txRecord.TotalBytes = totalBytes;
             txRecord.State = InstallTransactionState.Committed;
             WriteTransactionRecordStrict(txMarkerPath, txRecord);
 
-            txRecord.State = InstallTransactionState.Registering;
-            WriteTransactionRecordStrict(txMarkerPath, txRecord);
-
-            string trackedDesktopLnk = File.Exists(DesktopShortcutPath) ? DesktopShortcutPath : "";
-            string trackedStartMenuDir = Directory.Exists(StartMenuFolderPath) ? StartMenuFolderPath : "";
-            var shortcutWarnings = new List<string>();
-
-            // P2-15: まず Windows「アプリと機能」へのアンインストール登録を確実に完了させ、本体だけ残る不整合を防止
-            reportProgress(82, opt.IsJapanese ? "Windows アプリ一覧へ登録中..." : "Registering in Windows Apps & Features...");
-            RegisterUninstallEntry(installDir, installedExe, uninstallerPath, totalBytes, trackedDesktopLnk, trackedStartMenuDir);
-
-            // 任意のショートカット作成は失敗しても本体・登録を壊さず警告として記録する
-            if (opt.CreateDesktopShortcut)
-            {
-                reportProgress(86, opt.IsJapanese ? "デスクトップショートカットを作成中..." : "Creating Desktop shortcut...");
-                try
-                {
-                    trackedDesktopLnk = DesktopShortcutPath;
-                    CreateShortcutSafeSta(
-                        shortcutPath: trackedDesktopLnk,
-                        targetPath: installedExe,
-                        arguments: "",
-                        workingDir: installDir,
-                        description: opt.IsJapanese ? "FTPDX - 軽量・高耐久 並列FTP/FTPSクライアント" : "FTPDX - Lightweight Resilient Parallel FTP/FTPS Client",
-                        iconPath: installedExe);
-                }
-                catch (Exception scEx)
-                {
-                    shortcutWarnings.Add($"Desktop shortcut: {scEx.Message}");
-                }
-            }
-
-            if (opt.CreateStartMenuShortcut)
-            {
-                reportProgress(90, opt.IsJapanese ? "スタートメニューへ登録中..." : "Creating Start Menu shortcuts...");
-                try
-                {
-                    trackedStartMenuDir = StartMenuFolderPath;
-                    Directory.CreateDirectory(trackedStartMenuDir);
-                    CreateShortcutSafeSta(
-                        shortcutPath: Path.Combine(trackedStartMenuDir, $"{AppName}.lnk"),
-                        targetPath: installedExe,
-                        arguments: "",
-                        workingDir: installDir,
-                        description: opt.IsJapanese ? "FTPDX - 軽量・高耐久 並列FTP/FTPSクライアント" : "FTPDX - Lightweight Resilient Parallel FTP/FTPS Client",
-                        iconPath: installedExe);
-
-                    if (File.Exists(uninstallerPath))
-                    {
-                        TryDeleteFile(Path.Combine(trackedStartMenuDir, "FTPDX アンインストール.lnk"));
-                        TryDeleteFile(Path.Combine(trackedStartMenuDir, "Uninstall FTPDX.lnk"));
-
-                        string uninstallLnkName = opt.IsJapanese ? "FTPDX アンインストール.lnk" : "Uninstall FTPDX.lnk";
-                        CreateShortcutSafeSta(
-                            shortcutPath: Path.Combine(trackedStartMenuDir, uninstallLnkName),
-                            targetPath: uninstallerPath,
-                            arguments: "--uninstall",
-                            workingDir: Path.GetTempPath(),
-                            description: opt.IsJapanese ? "FTPDX をアンインストールします" : "Uninstall FTPDX",
-                            iconPath: uninstallerPath);
-                    }
-                }
-                catch (Exception scEx)
-                {
-                    shortcutWarnings.Add($"Start Menu shortcut: {scEx.Message}");
-                }
-            }
-
-            reportProgress(94, opt.IsJapanese ? "Windows 自動起動設定を反映中..." : "Configuring Windows startup...");
-            SetWindowsStartup(opt.RunAtWindowsStartup, installedExe);
-            // ショートカット追跡パスを最新状態で再反映
-            RegisterUninstallEntry(installDir, installedExe, uninstallerPath, totalBytes, trackedDesktopLnk, trackedStartMenuDir);
-
-            // P1-08: CleanupPending を永続記録してから一時フォルダを削除し、両方消えたことを確認できた場合のみマーカーを削除する
-            // （退避フォルダ削除に失敗しても CleanupPending マーカーが残るため、次回起動時に絶対に誤ロールバックされない！）
-            txRecord.State = InstallTransactionState.CleanupPending;
-            WriteTransactionRecordStrict(txMarkerPath, txRecord);
-
-            TryDeleteDirectoryRecursive(stageDir);
-            TryDeleteDirectoryRecursive(rollbackDir);
-            if (!Directory.Exists(stageDir) && !Directory.Exists(rollbackDir))
-            {
-                TryDeleteFile(txMarkerPath);
-            }
+            // P2-12: Windows 登録と一時領域清掃を共通メソッドで実行
+            var shortcutWarnings = ExecuteWindowsRegistrationAndCleanup(installDir, txRecord, txMarkerPath, reportProgress);
 
             if (shortcutWarnings.Count > 0)
             {
@@ -989,55 +1425,21 @@ public static class InstallerEngine
         }
         catch (Exception installEx)
         {
-            // Committed 以降の登録失敗時はファイル配置を壊さず、エラーのみ通知（旧ファイル退避は CleanupPending 扱いにならないよう注意）
-            bool committedAlready = false;
-            string txPathCheck = Path.Combine(installDir, "._ftpdx_tx.json");
-            if (TryReadValidatedTransaction(installDir, out var curTx, out _) && curTx != null)
-            {
-                committedAlready = curTx.State is InstallTransactionState.Committed or InstallTransactionState.Registering or InstallTransactionState.CleanupPending;
-            }
-
-            if (committedAlready)
+            if (txRecord.State is InstallTransactionState.Committed or InstallTransactionState.Registering or InstallTransactionState.CleanupPending)
             {
                 TryDeleteDirectoryRecursive(stageDir);
                 throw;
             }
 
-            var rollbackErrors = new List<string>();
-            foreach (string created in newlyCreatedFiles)
-            {
-                if (!TryDeleteFileChecked(created, out string? delErr) && !string.IsNullOrEmpty(delErr))
-                {
-                    rollbackErrors.Add($"Cleanup failed: {delErr}");
-                }
-            }
-            for (int i = backedUpOriginals.Count - 1; i >= 0; i--)
-            {
-                var (destPath, backupPath) = backedUpOriginals[i];
-                try
-                {
-                    if (File.Exists(backupPath))
-                    {
-                        string? p = Path.GetDirectoryName(destPath);
-                        if (!string.IsNullOrEmpty(p)) Directory.CreateDirectory(p);
-                        File.Move(backupPath, destPath, overwrite: true);
-                    }
-                }
-                catch (Exception rbEx)
-                {
-                    rollbackErrors.Add($"{Path.GetFileName(destPath)}: {rbEx.Message}");
-                }
-            }
-
+            // P1-03 / P2-10: 通常例外時も共通の厳格検証付きロールバックを実行
+            ExecuteVerifiedRollback(installDir, txRecord, opt.IsJapanese, out var rollbackErrors);
             TryDeleteDirectoryRecursive(stageDir);
+            if (Directory.Exists(stageDir)) rollbackErrors.Add($"Could not delete staging dir: {stageDir}");
 
             if (rollbackErrors.Count > 0)
             {
-                if (TryReadValidatedTransaction(installDir, out var failTx, out _) && failTx != null)
-                {
-                    failTx.State = InstallTransactionState.RollbackFailed;
-                    try { WriteTransactionRecordStrict(txPathCheck, failTx); } catch { }
-                }
+                txRecord.State = InstallTransactionState.RollbackFailed;
+                try { WriteTransactionRecordStrict(txMarkerPath, txRecord); } catch { }
                 string rbDetail = string.Join(Environment.NewLine, rollbackErrors.Take(6));
                 throw new IOException(opt.IsJapanese
                     ? $"インストールに失敗し、旧バージョンの一部復元にも失敗しました。旧ファイルは削除せず以下に保持されています:\n{rollbackDir}\n\n原因: {installEx.Message}\n復元失敗項目:\n{rbDetail}"
@@ -1045,8 +1447,8 @@ public static class InstallerEngine
                     installEx);
             }
 
-            TryDeleteFile(txPathCheck);
             TryDeleteDirectoryRecursive(rollbackDir);
+            TryDeleteFile(txMarkerPath);
             if (!installDirExisted) TryDeleteEmptyDirectory(installDir);
             throw;
         }

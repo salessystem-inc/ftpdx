@@ -6,6 +6,30 @@
 
 All notable changes to **FTPDX** are documented in this file.
 
+## [v0.7.7] - 2026-12-07
+
+### Security & Critical Fixes (All 5 P1 Findings)
+- **[P1-01] Eliminated direct pre-delete in manual recovery (`FtpTransferEngine.cs`, `UploadRecoveryJournal.cs`)**:
+  - `ResolveRecoveryRestoreOldAsync` now stages an existing main file to a journaled `.ftpdxcur` path (`ManualRestoreStaging`) before renaming `.ftpdxold` into place, rolls back `.ftpdxcur` if the rename fails, and aborts safely if main file state is `Unknown`.
+- **[P1-02] Hardened 'Keep Both' & live-status UI gating + added 'Restore From Temp' (`FtpTransferEngine.cs`, `MainForm.cs`, `LocalizationManager.cs`, `lang/*.json`)**:
+  - `ResolveRecoveryKeepBothUnlockAsync` strictly verifies both main and `.ftpdxold` exist before unlocking, preventing deletion of a sole remaining `.ftpdxtmp`. Recovery dialog buttons now enable strictly from live server inspection results, plus added `ResolveRecoveryRestoreFromTempAsync`.
+- **[P1-03] Verified installer rollback integrity without silent skip (`installer/InstallerEngine.cs`)**:
+  - Recorded `BackedUpFileMetadata` (Size + SHA-256) and unified `ExecuteVerifiedRollback` across live failure and restart recovery; missing backup files never skip silently and preserve `RollbackFailed` state + rollback directory.
+- **[P1-04] Strict installer transaction allow-list & schema validation (`installer/InstallerEngine.cs`)**:
+  - Enforced `SchemaVersion`, defined enum `State`, `TransactionId` binding in stage/rollback folder names, official FTPDX distribution allow-list (`IsAllowedFtpdxDistributionRelativePath`), non-empty allow-list on non-Preparing states, and disjointness of backed-up vs. newly-created lists.
+- **[P1-05] Blocked remote path alias bypass in lock/recovery protection (`UploadRecoveryJournal.cs`)**:
+  - Added lock-comparison canonicalization (`CanonicalizeRemotePathForLockComparison`) resolving `.`, `..`, duplicate `//`, and conservative case-insensitive matching while preserving exact remote paths for actual FTP commands.
+
+### Fixed & Improved (All 7 P2 Findings + Expanded xUnit Tests)
+- **[P2-06]** Unified strict post-delete verification (`EnsureRemoteFileDeletedStrictAsync`) across automatic and manual recovery so `Unknown` never clears the journal.
+- **[P2-07]** Prevented deleting `.ftpdxtmp` during `DirectSwapPending` recovery or `finally` when main file existence is unconfirmed or commit state is ambiguous.
+- **[P2-08]** Required non-empty `EntriesSha256`, `Generation >= 1`, defined `State` values, and strict error detection for corrupt `recovery_journal.gen` sidecars.
+- **[P2-09]** Persisted `Preparing` transaction marker **before** creating `stageDir` so crashes during staging recover cleanly.
+- **[P2-10]** Tracked `NewlyCreatedRelativeDirs` and removed empty created directories (e.g., `lang`) on new-install rollback so reinstalls succeed immediately.
+- **[P2-11]** Added safe detection and validated migration (`TryMigrateLegacyV074OrV075Transaction`) for v0.7.4/v0.7.5 installer transaction markers.
+- **[P2-12]** Resumed Windows registration, startup, and shortcuts via `ExecuteWindowsRegistrationAndCleanup` when recovering from `Committed` or `Registering` states instead of skipping directly to cleanup.
+- **[Tests]** Expanded `tests/FTPDX.Tests/SafetyAndRecoveryTests.cs` to 15 regression tests covering path aliases, missing SHA-256, corrupt sidecars, Preparing recovery, empty subdir cleanup, missing-backup rollback fail-closed, and legacy v0.7.5 marker migration.
+
 ## [v0.7.6] - 2026-12-07
 
 ### Build Fix (P0: 1 Finding)

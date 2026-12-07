@@ -2,7 +2,7 @@
   "code": "en",
   "name": "English",
   "author": "salessystem-inc",
-  "version": "0.7.6",
+  "version": "0.7.7",
   "strings": {
     "app.title": "FTPDX {0} — Lightweight Resilient Parallel FTP/FTPS Client",
     "app.about_title": "About FTPDX",
@@ -334,6 +334,9 @@
     "recovery.confirm_restore_old": "Restore staged original ({0}) back to ({1})?\nIf a current main file exists, it will be replaced.",
     "recovery.confirm_keep_main": "Keep the current main file ({0}) and permanently delete the staged original ({1})?",
     "recovery.confirm_keep_both": "Keep both files on the server and clear the recovery protection lock for ({0})?",
-    "common.close": "Close"
+    "common.close": "Close",
+    "recovery.inspect_hint": "* Click 'Inspect Server Status' first to verify live server state before choosing a recovery action.",
+    "recovery.btn_restore_temp": "Restore From Temp (.ftpdxtmp)",
+    "recovery.confirm_restore_temp": "Restore the size-verified temporary file ({0}) as ({1})?"
   }
 }

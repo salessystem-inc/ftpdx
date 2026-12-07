@@ -1,5 +1,5 @@
 ================================================================================
-  FTPDX v0.7.6 - User Manual (English)
+  FTPDX v0.7.7 - User Manual (English)
   Japanese Manual: README.txt
   Lightweight, Resilient Parallel FTP/FTPS Client for Windows
 ================================================================================
@@ -43,12 +43,12 @@ Build Steps (Builds BOTH Portable EXE and Setup Installer EXE):
        and installs the matching SDK before building.
   3. Both editions are generated:
      - Portable Edition (No Install): dist\FTPDX.exe
-     - Installer Edition (Setup)    : dist-installer\FTPDX_Setup_v0.7.6.exe
+     - Installer Edition (Setup)    : dist-installer\FTPDX_Setup_v0.7.7.exe
 
   * For self-contained builds that run on PCs without .NET installed, run
     "build_standalone.bat" to produce:
      - Standalone Portable : dist-standalone\FTPDX.exe
-     - Standalone Installer: dist-installer-standalone\FTPDX_Setup_v0.7.6_standalone.exe
+     - Standalone Installer: dist-installer-standalone\FTPDX_Setup_v0.7.7_standalone.exe
 
 Installer Options & Safe Uninstall:
   - Running the Setup EXE lets you choose install folder (default:
