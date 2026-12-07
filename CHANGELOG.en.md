@@ -1,3 +1,20 @@
+## [v0.7.22] - 2026-12-08
+
+### Security & Critical Fixes (All 2 P1 Findings)
+- **[P1-01] Unified 4-state `RemoteFileExistence` (`DirectoryConflict`-aware) safety across auto-recovery, rollback, deletion, and rename (`FtpTransferEngine.cs`)**:
+  - Extracted `TryRollbackStagedOldFileCoreAsync` enforcing positive-only precondition `mainEx == NotFound && oldEx == Exists` before any rename.
+  - Extracted `RecoverSinglePendingUploadCoreAsync` protecting `DirectoryConflict` entries directly into `ManualReviewRequired` without renaming or deleting.
+  - Blocked `DirectoryConflict` in `EnsureRemoteFileDeletedStrictAsync` and `ExecuteRenameOnceWithVerificationAsync`.
+- **[P1-02] Enforced `StrictUntrackedExistingProtection = true` when recovering `SchemaVersion = 2` with missing `.gen` and existing old WAL (`FtpTransferEngine.cs`)**:
+  - Applied strict untracked-file protection consistently across both WAL-less and WAL-present `SchemaVersion = 2` ambiguous recovery paths, persisting it immediately even if old WAL deletion fails.
+
+### Fixed & Improved (All 3 P2 Findings + GitHub Actions CI Fix + 118 xUnit Regression Tests)
+- **[P2-03]** Restricted manual restore button enablement in `MainForm.cs` (`st.MainExistence is Exists or NotFound`) and rejected `DirectoryConflict` / non-file-or-absent states in `ResolveRecoveryRestoreCandidateCoreAsync`.
+- **[P2-04]** Enforced both `DirectoryConflict` and `Unknown` (symlink / indeterminate object type) checks before `AlwaysOverwrite` / confirmation-skip shortcuts in `ConfirmOverwriteIfExistsAsync`, and blocked `Unknown` before direct rename in `ExecuteSafeUploadCoreAsync`.
+- **[P2-05]** Tracked monotonic hash-chain activation (`seenChainedRecord` / `_cachedWalChainedMode`) in `ApplyWalBytesStrict` so unchained records after chained records are rejected on both cold load and delta sync while preserving legacy-only and legacy-to-chained migration.
+- **[CI Fix]** Allowed post-`.gen` / pre-WAL-delete cleanup for `SchemaVersion = 2` migrations with matching `MigratedLegacyWalSha256` strictly when `!sidecarRequiresCurrentGenWal`, fixing the GitHub Actions regression while maintaining P1-01 rollback protection.
+- **[Tests]** Expanded `tests/FTPDX.Tests/SafetyAndRecoveryTests.cs` from 112 to 118 tests covering the CI fix and all 5 v0.7.21 review findings via production core paths.
+
 ## [v0.7.21] - 2026-12-07
 
 ### Security & Critical Fixes (All 3 P1 Findings)

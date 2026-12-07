@@ -1,3 +1,20 @@
+## [v0.7.22] - 2026-12-08
+
+### Security & Critical Fixes (P1: 2件全件修正)
+- **【P1-01】自動復旧・ロールバックの `RemoteFileExistence` 4 状態（`DirectoryConflict` 含む）厳格判定を統一 (`FtpTransferEngine.cs`)**:
+  - `TryRollbackStagedOldFileAsync` を本番共通コア `TryRollbackStagedOldFileCoreAsync` へ抽出し、否定条件の列挙を廃止して `mainEx == RemoteFileExistence.NotFound && oldEx == RemoteFileExistence.Exists` のみ復元リネームを許可（`DirectoryConflict` / `Unknown` 等では一切リネームせず `RollbackOutcome.Unknown` を返却）。
+  - `RecoverPendingJournalEntriesAsync` を `RecoverSinglePendingUploadCoreAsync` へ抽出し、本ファイル・退避ファイル・一時ファイルのいずれかに `DirectoryConflict` を検知した場合はリネーム・削除を一切行わず `ManualReviewRequired` へ保護。
+  - 横断対策として `EnsureRemoteFileDeletedStrictAsync` および `ExecuteRenameOnceWithVerificationAsync` でも `DirectoryConflict` を拒否。
+- **【P1-02】`SchemaVersion = 2`（v0.7.18/v0.7.19）の旧 WAL 残存＋サイドカー消失状態からの復旧でも厳格保護を強制適用 (`FtpTransferEngine.cs`)**:
+  - 旧 WAL が存在する中断復旧分岐でも `parsedSchemaVersion == 2` の場合は `StrictUntrackedExistingProtection = true` を強制有効化して永続保存（旧 WAL の即時削除に失敗した場合も即時永続化）。
+
+### Fixed & Improved (P2: 3件全件修正 ＋ GitHub Actions CI 修正 ＋ xUnit 回帰テスト 118件へ拡充)
+- **【P2-03】手動復元画面および手動復元実行処理の両方で `DirectoryConflict` を拒否 (`MainForm.cs` / `FtpTransferEngine.cs`)**: `SyncRecoveryActionButtons` の復元ボタン有効条件を `st.MainExistence is RemoteFileExistence.Exists or RemoteFileExistence.NotFound` へ限定し、`ResolveRecoveryRestoreCandidateCoreAsync` でも `DirectoryConflict` および `Exists` / `NotFound` 以外を `IOException` で遮断。
+- **【P2-04】上書き確認省略・常時許可設定でも `Unknown`（シンボリックリンク・種別不明等）の安全確認を省略しないよう修正 (`FtpTransferEngine.cs`)**: `ConfirmOverwriteIfExistsAsync` で `AlwaysOverwrite` / `overwritePolicy == null` 判定より前に `DirectoryConflict` と `Unknown` の双方を必ずチェックして安全停止。`ExecuteSafeUploadCoreAsync` の直接リネーム直前でも `preDirectMainEx == RemoteFileExistence.Unknown` を `CommitStateUnknown` として遮断。
+- **【P2-05】WAL でハッシュ連鎖レコード出現後にハッシュ項目のない旧形式レコードへの逆行を禁止 (`FtpTransferEngine.cs`)**: `ApplyWalBytesStrict` とキャッシュ（`_cachedWalChainedMode`）で連鎖モード移行を追跡し、連鎖レコード後に `PrevH` / `H` 欠落レコードが出現した場合は増分同期・全件読込の双方で `InvalidDataException` により拒否（旧形式のみ・旧→新切替の互換性は維持）。
+- **【CI 修正】`SchemaVersion = 2`（v0.7.18/v0.7.19）移行で `.gen` 保存直後・旧 WAL 削除前に中断した状態の再開処理を修正 (`FtpTransferEngine.cs`)**: サイドカーが現世代 WAL を要求していない（`LatestSeq == baseSeq && !HasWal`）かつ `MigratedLegacyWalSha256` が一致する場合に限り旧 WAL を安全清掃して `SchemaVersion = 3` へ確定し、GitHub Actions テスト失敗を解消。
+- **【自動回帰テスト拡充】`tests/FTPDX.Tests/SafetyAndRecoveryTests.cs` を 112件 → 118件へ拡充**（自動復旧／ロールバックの `DirectoryConflict` 非リネーム検証、`SchemaVersion = 2` 旧 WAL 残存復旧時の厳格保護、手動復元時の `DirectoryConflict` 拒否、直接リネーム直前 `Unknown` 時の非リネーム＆一時ファイル保護、連鎖 WAL 後の無ハッシュレコード拒否、および `SchemaVersion = 2` 現世代 WAL 必須時の旧 WAL 拒否を追加）。
+
 ## [v0.7.21] - 2026-12-07
 
 ### Security & Critical Fixes (P1: 3件全件修正)

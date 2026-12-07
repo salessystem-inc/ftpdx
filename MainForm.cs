@@ -15,7 +15,7 @@ namespace FTPDX;
 
 public class MainForm : Form
 {
-    private const string AppVersion = "v0.7.21";
+    private const string AppVersion = "v0.7.22";
 
     private readonly FtpTransferEngine _engine = new();
     private CancellationTokenSource? _transferCts;
@@ -3704,7 +3704,7 @@ public class MainForm : Form
             if (!dialogBusy && st != null && selCand != null &&
                 selCand.Kind != "MAIN" &&
                 selCand.Existence == RemoteFileExistence.Exists &&
-                st.MainExistence != RemoteFileExistence.Unknown)
+                st.MainExistence is RemoteFileExistence.Exists or RemoteFileExistence.NotFound)
             {
                 if (selCand.Kind == "TEMP")
                 {
