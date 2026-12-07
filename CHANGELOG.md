@@ -1,3 +1,24 @@
+## [v0.7.17] - 2026-12-07
+
+### Security & Critical Fixes (P1: 5件全件修正)
+- **【P1-01】v0.7.15 の旧形式 WAL（`G` / `Seq` なし）を安全に読み込み・移行できるよう修正 (`FtpTransferEngine.cs`)**:
+  - `LooksLikeLegacyV0715Wal` および `ApplyLegacyV0715WalBytesStrict` を導入し、旧形式のベース JSON と旧形式 WAL（または WAL のみ存在）を一体読み込みしてバックアップ（`.legacy.bak`）のうえ、`SchemaVersion = 2`（`EntriesSha256` 付き）＋ 4 項目 `.gen` サイドカーへ安全移行。
+- **【P1-02】初回 WAL 追記前に新形式ベース JSON（`SchemaVersion = 2`）と世代サイドカーを即時確定 (`FtpTransferEngine.cs`)**:
+  - `EnsureSchema2BaseInitializedBeforeWriteUnlocked` により、初回コンパクション（2,000 行）を待たず最初の 1 件目の追記前から `SchemaVersion = 2` ベース JSON と `.gen` サイドカーを作成し、旧ポータブル版混在による WAL 無視上書きを防止。
+- **【P1-03】旧版の NAS ネットワークドライブ所有権キーを正規化移行＆衝突保護 (`FtpTransferEngine.cs`)**:
+  - `MergeCanonicalEntrySafely` により旧版フラット JSON・旧 WAL のキーを `LocalPathCanonicalizer`（ネットワークドライブ→UNC・8.3 短縮パス展開）で正規化移行。異なる所有者が同一正規化キーへ衝突した場合は後勝ち上書きを禁止し、`__CONFLICT__|...`（`Confirmed = false`）として両所有者からの誤上書き・誤スキップを防止（NAS オフライン時は元キーを消さず保持）。
+- **【P1-04】キャンセル・認証エラー停止・未完了回収のすべての終了経路で `RequireNonOverwriteOnRetry` を引き継ぐよう修正 (`FtpTransferEngine.cs`)**:
+  - `CaptureInitialNonOverwriteFlags` と `CollectUnfinishedJobsWithSafetyFlags` を導入し、バッチ開始時に全ダウンロードジョブの初回存在状態を確定。通常失敗・ユーザーキャンセル・認証エラー停止・探索キャンセルのいずれから手動再試行しても非上書き保護を維持。
+- **【P1-05】初回世代のベース JSON 消失・エントリ改変・`BaseSeq` 不一致を厳格検知 (`FtpTransferEngine.cs`)**:
+  - `DownloadOwnershipBaseDocument` に決定論的 `EntriesSha256` を追加（`ComputeEntriesSha256`）。`sidecar.Exists && !baseStat.Exists` は第 1 世代（`Generation = 1, BaseSeq = 0`）でも無条件フェイルクローズとし、`Generation`・`BaseSeq`・`EntriesSha256` のすべてを照合（v0.7.16 の 3 項目サイドカー＋ハッシュなしベース JSON からの自動アップグレードも対応）。
+
+### Fixed & Improved (P2: 4件全件修正 + xUnit 本番経路回帰テスト 84件へ拡充)
+- **【P2-06】WAL 末尾の完全なレコード単位での欠落・巻き戻りを検知 (`FtpTransferEngine.cs`)**: `download_path_map.gen` を 4 項目（`Generation|BaseSeq|LatestSeq|HasWal`）へ拡張し、各 WAL 追記後に O(1) で `LatestSeq` を更新。再起動時・増分同期時に `currentSeq < sidecar.LatestSeq` を検知してフェイルクローズ停止。
+- **【P2-07】コンパクション時・起動時の旧 WAL 削除失敗による新旧世代混在を防止 (`FtpTransferEngine.cs`)**: `TryDeleteStaleWalFile` が失敗した場合は `_cachedStaleWalBlocksAppend = true` を設定し、削除完了を確認できるまで `AppendWalRecordStrictUnlocked` での新世代追記を拒否（ロック解除後は自動清掃して再開可能）。
+- **【P2-08】安全アップロードで直接リネーム拒否から退避方式へ切替時のスキップ・キャンセルで不要な復旧ロックが残らないよう修正 (`FtpTransferEngine.cs`)**: 直接リネーム未実行・一時ファイル残存が確定（`confirmedStillTemp == true`）した時点で `journal.State = UploadJournalState.TempUploaded` を永続記録し、後続の `beforeCommitSwapAsync` でスキップ／キャンセル時に一時ファイル清掃とジャーナル解除を確実に実行（結果不明時の `CommitStateUnknown` 保護は維持）。あわせて `UploadFileAtomicSafeAsync` を `ExecuteSafeUploadCoreAsync` 経由とし、本番状態遷移そのものを xUnit で検証可能化。
+- **【P2-09】同一サイズスキップ確定直前にリモートの現在サイズを確認 (`FtpTransferEngine.cs`)**: `ShouldSkipSameSizeDownloadWithLiveRemoteSizeAsync` を導入。スキップ候補についてのみ `TryGetVerifiedRemoteFileSizeAsync` で最新サイズを確認し、サイズ変更または取得不能（`-1`）時はスキップせず通常ダウンロードを実行（非スキップ対象への追加通信ゼロ）。
+- **【自動回帰テスト拡充】`tests/FTPDX.Tests/SafetyAndRecoveryTests.cs` を 74件 → 84件へ拡充**（v0.7.15 実形式フィクスチャ移行、WAL のみ旧環境移行、初回書込時 SchemaVersion=2 初期化、旧 NAS キー正規化＆衝突保護、第 1 世代ベース消失・`EntriesSha256` 改変・`BaseSeq` 不一致・WAL 末尾欠落検知、旧 WAL ロック時追記禁止＆解除後再開、キャンセル・認証停止時の `RequireNonOverwriteOnRetry` 引き継ぎ、本番 `ExecuteSafeUploadCoreAsync` による切替時スキップ・結果不明保護・退避切替成功、ライブ遠隔サイズ再確認スキップを追加）。
+
 ## [v0.7.16] - 2026-12-07
 
 ### Security & Critical Fixes (P1: 5件全件修正)

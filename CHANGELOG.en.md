@@ -1,3 +1,24 @@
+## [v0.7.17] - 2026-12-07
+
+### Security & Critical Fixes (All 5 P1 Findings)
+- **[P1-01] Added clean migration for authentic v0.7.15 WAL files (`G`/`Seq`-less) (`FtpTransferEngine.cs`)**:
+  - Added `LooksLikeLegacyV0715Wal` and `ApplyLegacyV0715WalBytesStrict` to load legacy base JSON + legacy WAL (or WAL-only environments) together, create `.legacy.bak` backups, write `SchemaVersion = 2` base JSON with `EntriesSha256` and 4-field `.gen` sidecar, and clean up the legacy WAL.
+- **[P1-02] Initialized `SchemaVersion = 2` base JSON and `.gen` sidecar before the very first WAL append (`FtpTransferEngine.cs`)**:
+  - Added `EnsureSchema2BaseInitializedBeforeWriteUnlocked` so old-version coexistence protection takes effect immediately on the first download rather than waiting for the 2,000-line compaction threshold.
+- **[P1-03] Canonicalized legacy NAS/network-drive ownership keys during migration without silent overwrites (`FtpTransferEngine.cs`)**:
+  - Added `MergeCanonicalEntrySafely` applying `LocalPathCanonicalizer` during legacy migration; conflicting owners normalizing to the same canonical key are preserved as `__CONFLICT__|...` (`Confirmed = false`) so neither owner can overwrite or falsely skip the file, while offline NAS keys are preserved intact.
+- **[P1-04] Propagated `RequireNonOverwriteOnRetry` across cancellation, auth-fatal, and all unfinished-job recovery paths (`FtpTransferEngine.cs`)**:
+  - Added `CaptureInitialNonOverwriteFlags` and `CollectUnfinishedJobsWithSafetyFlags` in `ExecuteJobsAsync` plus scan-cancel flag propagation in `DownloadFilteredAsync`.
+- **[P1-05] Detected missing Generation-1 base JSON, base entry tampering, and `BaseSeq` mismatches (`FtpTransferEngine.cs`)**:
+  - Added deterministic `EntriesSha256` (`ComputeEntriesSha256`) to `DownloadOwnershipBaseDocument`, failed closed whenever `sidecar.Exists && !baseStat.Exists` (including Generation 1 / BaseSeq 0), and strictly verified `Generation`, `BaseSeq`, and `EntriesSha256` (with automatic upgrade from v0.7.16 3-field sidecar environments).
+
+### Fixed & Improved (All 4 P2 Findings + 84 Production-Path xUnit Regression Tests)
+- **[P2-06]** Extended `download_path_map.gen` to 4 fields (`Generation|BaseSeq|LatestSeq|HasWal`), updating `LatestSeq` in O(1) on every WAL append and failing closed whenever `currentSeq < sidecar.LatestSeq` (detecting complete tail-record loss/rollback).
+- **[P2-07]** Tracked `_cachedStaleWalBlocksAppend` when old-generation WAL deletion fails during compaction or startup, refusing any new-generation WAL append until the old WAL is successfully deleted after lock release.
+- **[P2-08]** Restored `journal.State = UploadJournalState.TempUploaded` once direct-rename rejection is confirmed (`confirmedStillTemp == true`) in `ExecuteSafeUploadCoreAsync` (used directly by `UploadFileAtomicSafeAsync`) so user skip/cancel during fallback confirmation cleanly deletes the temp file and removes the recovery journal lock while keeping `CommitStateUnknown` intact on ambiguous failures.
+- **[P2-09]** Added 2-stage `ShouldSkipSameSizeDownloadWithLiveRemoteSizeAsync` querying `TryGetVerifiedRemoteFileSizeAsync` exclusively for skip candidates before confirming a same-size skip (falling back to normal download when remote size changed or cannot be verified).
+- **[Tests]** Expanded `tests/FTPDX.Tests/SafetyAndRecoveryTests.cs` from 74 to 84 tests exercising production paths for all 9 findings.
+
 ## [v0.7.16] - 2026-12-07
 
 ### Security & Critical Fixes (All 5 P1 Findings)
