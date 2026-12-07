@@ -6,6 +6,31 @@
 
 All notable changes to **FTPDX** are documented in this file.
 
+## [v0.7.11] - 2026-12-07
+
+### Build Fix (GitHub Actions CI)
+- **[Build Fix]** Fixed `error CS0117: 'FtpCapability' does not contain a definition for 'MLSD'` in `FtpTransferEngine.cs` (in FluentFTP 52.1.0 / RFC 3659, `FtpCapability.MLST` covers both `MLST` and `MLSD`).
+
+### Security & Critical Fixes (All 3 P1 Findings)
+- **[P1-01] Stopped blindly auto-retrying mutating FTP commands (`Delete`, `Rename`, `CreateDirectory`) on connection drops (`FtpTransferEngine.cs`)**:
+  - Separated read-only `ExecuteBrowseReadWithAutoReconnectAsync` from mutating `ExecuteBrowseMutationLockedAsync` + `FtpSafeMutationExecutor`. On response loss, deletes are never re-issued automatically (preventing accidental deletion of externally recreated files), and renames/mkdirs verify post-disconnect 3-state existence before deciding outcome.
+- **[P1-02] Enforced 3-state destination existence verification inside `RenameAsync`'s cross-process lock (`FtpTransferEngine.cs`, `MainForm.cs`)**:
+  - Checks both files and directories via `CheckRemoteItemExistsThreeStateAsync` after acquiring `PathOperationLock`, rejecting both `Exists` and `Unknown`.
+- **[P1-03] Eliminated cross-batch download filename collisions and false `skipSameSize` skips (`FtpTransferEngine.cs`)**:
+  - Appended a deterministic 8-char SHA-256 hash only when Windows sanitization alters a remote segment (e.g., `/data:a.csv` vs `/data?a.csv`), keeping standard filenames clean while `ResolveDownloadLocalPathForDisk` disambiguates on-disk case-variant collisions across batches.
+
+### Fixed & Improved (All 9 P2 Findings + 36 xUnit Fault-Injection & Regression Tests)
+- **[P2-04]** Verified pre/post remote size and modified time against downloaded temp files before moving recovery exports to their final path, rolling back the file if manifest persistence fails and recording `integrityVerification` + `matchedInspectedSize`.
+- **[P2-05]** Passed inspected `ExpectedCandidateMetadata` (`Size`, `ModifiedUtc`) into all manual recovery actions and aborted before modifying anything if remote content changed after inspection.
+- **[P2-06]** Added `InvalidateAndRefreshAfterRecoveryFailure` in `MainForm.cs` so failed recovery operations immediately clear stale candidate states and disable mutation buttons if reload fails.
+- **[P2-07]** Converted journal-preserving exceptions in `UploadFileAtomicSafeAsync` into `NonRetryableTransferException(SafeUploadOutcome.RecoveryRequired)` to prevent redundant auto-retries.
+- **[P2-08]** Tracked `_remoteListValid`, `_remoteLoadedSessionId`, `_remoteLoadedPath`, and `_isRemoteMutationRunning` in `MainForm.cs`, invalidating stale views on disconnect or listing failure, binding preview sessions/destinations to confirmation dialogs, and locking remote mutations.
+- **[P2-09]** Introduced `DisposableConnectionHolder<AsyncFtpClient>` across `ScanRecursiveAsync` and all callers so replacement connections created during retries are deterministically disposed on cancellation or exceptions.
+- **[P2-10]** Preserved all unexecuted upload and mixed download jobs in `TransferResult.Failures` (`BuildAbortedBackupRetryItems`) when pre-upload backup aborts, and populated the retry list in `FinishTransfer`.
+- **[P2-11]** Staged the running uninstaller to a unique `._ftpdx_del_<32hex>.exe` name before deferred cleanup and acquired `Local\FTPDX.Setup.Lock` Mutex inside the PowerShell cleanup loop so immediate reinstalls are never disrupted.
+- **[P2-12]** Validated every `install_manifest.txt` entry and deletion target through `IsAllowedFtpdxDistributionRelativePath` during uninstall to protect unrelated user files.
+- **[Tests]** Expanded `tests/FTPDX.Tests/SafetyAndRecoveryTests.cs` from 27 to 36 tests, including simulated network-drop fault-injection tests for delete/rename, connection-holder disposal, cross-batch collisions, metadata drift detection, deferred cleanup staging, and tampered-manifest protection.
+
 ## [v0.7.10] - 2026-12-07
 
 ### Security & Critical Fixes (All 2 P1 Findings)

@@ -5,6 +5,8 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Threading;
+using System.Threading.Tasks;
 using FTPDX;
 using FTPDX.Setup;
 using Xunit;
@@ -69,6 +71,16 @@ internal sealed class FakeWindowsIntegrationService : IWindowsIntegrationService
 
     public bool IsAnyFtpdxProcessRunning() => AnyFtpdxRunning;
     public bool IsAppRunningInDirectory(string installDir) => AppRunningInDir;
+}
+
+internal sealed class FakeAsyncDisposableClient : IAsyncDisposable
+{
+    public bool Disposed { get; private set; }
+    public ValueTask DisposeAsync()
+    {
+        Disposed = true;
+        return ValueTask.CompletedTask;
+    }
 }
 
 public sealed class SafetyAndRecoveryTests : IDisposable
@@ -927,6 +939,228 @@ public sealed class SafetyAndRecoveryTests : IDisposable
                 Assert.Equal(InstallTransactionState.CleanupPending, persisted!.State);
             }
         }
+    }
+
+    [Fact]
+    public async Task SafeMutation_DeleteDropsAfterServerExecution_NeverReissuesDeleteCommand()
+    {
+        int deleteCalls = 0;
+        int reconnectCalls = 0;
+
+        await Assert.ThrowsAsync<IOException>(() =>
+            FtpSafeMutationExecutor.ExecuteDeleteOnceWithVerificationAsync(
+                "/prod/config.php",
+                deleteOnceAsync: _ =>
+                {
+                    deleteCalls++;
+                    throw new IOException("Connection reset by peer after server deleted file");
+                },
+                reconnectForVerifyAsync: _ =>
+                {
+                    reconnectCalls++;
+                    return Task.CompletedTask;
+                },
+                checkExistsThreeStateAsync: (_, _) => Task.FromResult(RemoteFileExistence.Exists),
+                isProtocolRejection: _ => false,
+                CancellationToken.None));
+
+        Assert.Equal(1, deleteCalls);
+        Assert.Equal(1, reconnectCalls);
+    }
+
+    [Fact]
+    public async Task SafeMutation_RenameChecksDestBeforeRun_AndVerifiesResponseLossWithoutReissuing()
+    {
+        int renameCalls = 0;
+        await Assert.ThrowsAsync<IOException>(() =>
+            FtpSafeMutationExecutor.ExecuteRenameWithVerificationAsync(
+                "/old.txt", "/dest.txt",
+                checkExistsThreeStateAsync: (_, _) => Task.FromResult(RemoteFileExistence.Exists),
+                renameOnceAsync: _ => { renameCalls++; return Task.CompletedTask; },
+                reconnectForVerifyAsync: _ => Task.CompletedTask,
+                isProtocolRejection: _ => false,
+                CancellationToken.None));
+        Assert.Equal(0, renameCalls);
+
+        await Assert.ThrowsAsync<IOException>(() =>
+            FtpSafeMutationExecutor.ExecuteRenameWithVerificationAsync(
+                "/old.txt", "/dest.txt",
+                checkExistsThreeStateAsync: (_, _) => Task.FromResult(RemoteFileExistence.Unknown),
+                renameOnceAsync: _ => { renameCalls++; return Task.CompletedTask; },
+                reconnectForVerifyAsync: _ => Task.CompletedTask,
+                isProtocolRejection: _ => false,
+                CancellationToken.None));
+        Assert.Equal(0, renameCalls);
+
+        int phase = 0;
+        await FtpSafeMutationExecutor.ExecuteRenameWithVerificationAsync(
+            "/old.txt", "/dest.txt",
+            checkExistsThreeStateAsync: (p, _) =>
+            {
+                if (phase == 0) return Task.FromResult(RemoteFileExistence.NotFound);
+                return Task.FromResult(p == "/old.txt" ? RemoteFileExistence.NotFound : RemoteFileExistence.Exists);
+            },
+            renameOnceAsync: _ =>
+            {
+                renameCalls++;
+                phase = 1;
+                throw new IOException("Socket closed before 250 reply");
+            },
+            reconnectForVerifyAsync: _ => Task.CompletedTask,
+            isProtocolRejection: _ => false,
+            CancellationToken.None);
+        Assert.Equal(1, renameCalls);
+    }
+
+    [Fact]
+    public void BuildSafeLocalPath_DeterministicHashPreventsCrossBatchCollision_WhileKeepingNormalNamesClean()
+    {
+        string dlRoot = Path.Combine(_tempRoot, "dl_collisions");
+        Directory.CreateDirectory(dlRoot);
+
+        string p1 = FtpTransferEngine.BuildSafeLocalPath(dlRoot, "/data:a.csv");
+        string p2 = FtpTransferEngine.BuildSafeLocalPath(dlRoot, "/data?a.csv");
+        string p1Again = FtpTransferEngine.BuildSafeLocalPath(dlRoot, "/data:a.csv");
+        string normal = FtpTransferEngine.BuildSafeLocalPath(dlRoot, "/sub/index.php");
+
+        Assert.False(string.Equals(p1, p2, StringComparison.OrdinalIgnoreCase));
+        Assert.Equal(p1, p1Again);
+        Assert.True(p1.EndsWith(".csv", StringComparison.OrdinalIgnoreCase));
+        Assert.True(p2.EndsWith(".csv", StringComparison.OrdinalIgnoreCase));
+        Assert.Equal(Path.Combine(dlRoot, "sub", "index.php"), normal);
+
+        string existingLower = Path.Combine(dlRoot, "config.php");
+        File.WriteAllText(existingLower, "lower", Encoding.UTF8);
+        string sameCase = FtpTransferEngine.ResolveDownloadLocalPathForDisk(existingLower, "/config.php");
+        Assert.Equal(existingLower, sameCase);
+    }
+
+    [Fact]
+    public void CandidateMetadataValidation_DetectsSizeTimestampDisappearanceAndUnknown()
+    {
+        var t1 = new DateTime(2026, 12, 7, 10, 0, 0, DateTimeKind.Utc);
+        var t2 = t1.AddSeconds(5);
+        var exp = new FtpTransferEngine.ExpectedCandidateMetadata("/app.php", 1024, t1);
+
+        Assert.Null(FtpTransferEngine.ValidateCandidateMetadataMatch(exp, RemoteFileExistence.Exists, 1024, t1));
+        Assert.NotNull(FtpTransferEngine.ValidateCandidateMetadataMatch(exp, RemoteFileExistence.Exists, 2048, t1));
+        Assert.NotNull(FtpTransferEngine.ValidateCandidateMetadataMatch(exp, RemoteFileExistence.Exists, 1024, t2));
+        Assert.NotNull(FtpTransferEngine.ValidateCandidateMetadataMatch(exp, RemoteFileExistence.NotFound, -1, DateTime.MinValue));
+        Assert.NotNull(FtpTransferEngine.ValidateCandidateMetadataMatch(exp, RemoteFileExistence.Unknown, -1, DateTime.MinValue));
+    }
+
+    [Fact]
+    public async Task DisposableConnectionHolder_DisposesReplacedAndLatestConnectionsOnCancel()
+    {
+        var c1 = new FakeAsyncDisposableClient();
+        var c2 = new FakeAsyncDisposableClient();
+
+        await Assert.ThrowsAsync<OperationCanceledException>(async () =>
+        {
+            await using var holder = new DisposableConnectionHolder<FakeAsyncDisposableClient> { Current = c1 };
+            await holder.ReplaceAsync(c2);
+            Assert.True(c1.Disposed);
+            Assert.False(c2.Disposed);
+            throw new OperationCanceledException();
+        });
+
+        Assert.True(c1.Disposed);
+        Assert.True(c2.Disposed);
+    }
+
+    [Fact]
+    public void BuildAbortedBackupRetryItems_PreservesAllUploadAndMixedDownloadJobsWithScanErrors()
+    {
+        var conn = new FtpConnectionInfo("ftp.example.com", 21, "user", "pw", EncryptionOption.ExplicitFtps);
+        var jobs = new List<TransferJob>
+        {
+            new("/a.php", @"C:\a.php", 100, IsUpload: true),
+            new("/b.php", @"C:\b.php", 200, IsUpload: false)
+        };
+        var scanErrs = new List<FailedTransferItem>
+        {
+            new(new TransferJob("/err", @"C:\err", 0, true, TransferJobKind.DirectoryScan), "Access denied", DateTime.Now, "k", "ftp.example.com", 21, "user", "s1")
+        };
+
+        var merged = FtpTransferEngine.BuildAbortedBackupRetryItems(jobs, scanErrs, "Disk full", conn, "s1");
+
+        Assert.Equal(3, merged.Count);
+        Assert.Contains(merged, x => x.Job.RemotePath == "/a.php" && x.ErrorMessage.Contains("Disk full"));
+        Assert.Contains(merged, x => x.Job.RemotePath == "/b.php" && !x.Job.IsUpload);
+        Assert.Contains(merged, x => x.Job.RemotePath == "/err");
+    }
+
+    [Fact]
+    public void ExportManifest_RecordsIntegrityVerificationAndMatchedInspectedSize()
+    {
+        string outDir = Path.Combine(_tempRoot, "export_integrity_test");
+        Directory.CreateDirectory(outDir);
+        var records = new List<FtpTransferEngine.RecoveryExportFileRecord>
+        {
+            new("MAIN", "/a.php", "MAIN_a.php", "Saved", 512, "abcd", 512, "", "", "RemoteSizeVerified", true),
+            new("OLD", "/.a.php.old", "OLD_a.php", "Saved", 400, "ef01", -1, "", "", "ServerSizeUnavailable_LocalSha256Only", false)
+        };
+
+        FtpTransferEngine.WriteRecoveryExportManifestAtomic(outDir, "e2", "example.com", 21, "u", "/a.php", completedAll: true, records);
+        using var doc = JsonDocument.Parse(File.ReadAllText(Path.Combine(outDir, "recovery_export_manifest.json"), Encoding.UTF8));
+        var files = doc.RootElement.GetProperty("files");
+        Assert.Equal("RemoteSizeVerified", files[0].GetProperty("integrityVerification").GetString());
+        Assert.True(files[0].GetProperty("matchedInspectedSize").GetBoolean());
+        Assert.Equal("ServerSizeUnavailable_LocalSha256Only", files[1].GetProperty("integrityVerification").GetString());
+        Assert.False(files[1].GetProperty("matchedInspectedSize").GetBoolean());
+    }
+
+    [Fact]
+    public void Installer_DeferredUninstallerCleanup_StagesToUniqueNameAndUsesSetupMutex()
+    {
+        string installDir = Path.Combine(_tempRoot, "ftpdx_deferred_stage");
+        Directory.CreateDirectory(installDir);
+        string uninst = Path.Combine(installDir, "FTPDX_Uninstaller.exe");
+        File.WriteAllText(uninst, "OLD_UNINSTALLER");
+
+        string staged = InstallerEngine.StageUninstallerForDeferredDelete(uninst, installDir);
+        Assert.NotEqual(uninst, staged);
+        Assert.True(InstallerEngine.MatchesDeferredCleanupExeName(staged));
+        Assert.False(File.Exists(uninst));
+        Assert.True(File.Exists(staged));
+
+        InstallerEngine.ValidateTargetDirectoryForInstall(installDir, isJapanese: false);
+
+        string psScript = InstallerEngine.BuildDeferredCleanupPowerShellScript();
+        Assert.Contains("System.Threading.Mutex", psScript);
+        Assert.Contains("FTPDX_SETUP_MUTEX", psScript);
+    }
+
+    [Fact]
+    public void Installer_Uninstall_IgnoresUnrelatedFilesInTamperedManifest()
+    {
+        string installDir = Path.Combine(_tempRoot, "ftpdx_tampered_manifest");
+        Directory.CreateDirectory(installDir);
+        Directory.CreateDirectory(Path.Combine(installDir, "backup"));
+        string exePath = Path.Combine(installDir, "FTPDX.exe");
+        string userNote = Path.Combine(installDir, "user_notes.txt");
+        string userBackup = Path.Combine(installDir, "backup", "important.csv");
+        string outsideFile = Path.Combine(_tempRoot, "escape_target.txt");
+
+        File.WriteAllText(exePath, "FTPDX_BIN");
+        File.WriteAllText(userNote, "my personal notes");
+        File.WriteAllText(userBackup, "id,amount\n1,100");
+        File.WriteAllText(outsideFile, "do not delete");
+
+        File.WriteAllLines(Path.Combine(installDir, "install_manifest.txt"), new[]
+        {
+            "FTPDX.exe",
+            "user_notes.txt",
+            Path.Combine("backup", "important.csv"),
+            Path.Combine("..", "escape_target.txt")
+        }, new UTF8Encoding(false));
+
+        InstallerEngine.Uninstall(installDir, removeUserData: false, isJapanese: false, _ => { });
+
+        Assert.False(File.Exists(exePath));
+        Assert.True(File.Exists(userNote));
+        Assert.True(File.Exists(userBackup));
+        Assert.True(File.Exists(outsideFile));
     }
 }
 

@@ -6,6 +6,31 @@
 
 **FTPDX** のバージョン別変更履歴です。
 
+## [v0.7.11] - 2026-12-07
+
+### Build Fix (GitHub Actions CI)
+- **【ビルド修正】`FtpTransferEngine.cs` の `error CS0117`（`FtpCapability.MLSD` 未定義）を修正**: FluentFTP 52.1.0 では RFC 3659 準拠の `FtpCapability.MLST` が `MLST`/`MLSD` 双方を表すため、存在しない `FtpCapability.MLSD` 参照を撤去。
+
+### Security & Critical Fixes (P1: 3件全件修正)
+- **【P1-01】通常の削除・改名・フォルダ作成命令で通信異常時の無条件自動再実行を廃止 (`FtpTransferEngine.cs`)**:
+  - 読み取り専用（`ExecuteBrowseReadWithAutoReconnectAsync`）と変更操作（`ExecuteBrowseMutationLockedAsync` + `FtpSafeMutationExecutor`）を厳格分離。削除・改名中の通信断では命令を自動再送せず、再接続後に3状態存在確認で実状態を検証して安全に報告（改名完了が確認できた場合のみ成功、削除は再作成ファイルの誤削除防止のため再実行禁止）。
+- **【P1-02】改名先の存在確認をプロセス間排他ロック取得後に3状態確認で実施 (`FtpTransferEngine.cs` / `MainForm.cs`)**:
+  - `RenameAsync` の `PathOperationLock` 取得後に `CheckRemoteItemExistsThreeStateAsync` でファイル・フォルダ両方を検証し、`Exists` / `Unknown` のいずれでも改名を安全中止。
+- **【P1-03】別バッチ間のダウンロードファイル名衝突・上書き・誤スキップを根絶 (`FtpTransferEngine.cs`)**:
+  - Windows 禁止文字・末尾空白/ドット・予約名による変換が発生したセグメントへ元セグメント由来の決定論的8桁 SHA-256 ハッシュを付与（例: `data:a.csv` → `data_a_<hash1>.csv`、`data?a.csv` → `data_a_<hash2>.csv`）。通常ファイル名は無変換のまま維持しつつ、`ResolveDownloadLocalPathForDisk` により既存ファイルとの大文字・小文字違い衝突も自動分離。
+
+### Fixed & Improved (P2: 9件全件修正 + xUnit 異常系・回帰テスト 36件へ拡充)
+- **【P2-04】復旧候補ローカル保存時の完全性検証を強化 (`FtpTransferEngine.cs`)**: ダウンロード前後のリモートサイズ・更新日時と一時ファイル実サイズ・SHA-256 を検証してから最終ファイルへ移動し、マニフェスト保存失敗時は移動ファイルを取り消して整合性を保証。`integrityVerification`・`matchedInspectedSize` も記録。
+- **【P2-05】手動復旧操作直前にサーバー上の候補内容変更を検知 (`FtpTransferEngine.cs` / `MainForm.cs`)**: 確認画面で取得した各候補の `Size`・`ModifiedUtc`（`ExpectedCandidateMetadata`）を実行直前にライブ状態と照合し、外部クライアントによる書き換えや消失があれば変更前に安全中止。
+- **【P2-06】手動復旧失敗時に画面の古い候補状態を即時無効化＆再取得 (`MainForm.cs`)**: `InvalidateAndRefreshAfterRecoveryFailure` を追加し、失敗時や再取得失敗時に古いボタン操作を確実に無効化。
+- **【P2-07】一時ファイル保護によりジャーナルを保持した場合の不要な自動再試行を停止 (`FtpTransferEngine.cs`)**: `UploadFileAtomicSafeAsync` でジャーナルを残存保護した場合は `NonRetryableTransferException(SafeUploadOutcome.RecoveryRequired)` を送出して自動再試行を即停止。
+- **【P2-08】接続先・リモート一覧表示・プレビュー・変更操作のセッション整合性を強化 (`MainForm.cs`)**: `_remoteListValid`・`_remoteLoadedSessionId`・`_remoteLoadedPath`・`_isRemoteMutationRunning` を導入。切断時・一覧取得失敗時に表示と操作対象を即時無効化し、プレビュー確認画面と実行先をセッションID＋実パスで厳密一致。
+- **【P2-09】再帰探索中の FTP 接続リソース解放漏れを解消 (`FtpTransferEngine.cs`)**: `DisposableConnectionHolder<AsyncFtpClient>` を導入し、再接続で差し替えたクライアントもキャンセル・例外時に確実に破棄。
+- **【P2-10】事前バックアップ失敗により未実行となった全ジョブを再試行一覧へ保持 (`FtpTransferEngine.cs` / `MainForm.cs`)**: `BuildAbortedBackupRetryItems` でアップロード・混在ダウンロード対象を探索エラーと合算して返却し、`FinishTransfer` で再試行一覧へ反映。
+- **【P2-11】アンインストール後の遅延削除が直後の再インストールに干渉しないよう修正 (`installer/InstallerEngine.cs`)**: 実行中アンインストーラーを一意退避名（`._ftpdx_del_<32桁Hex>.exe`）へ改名してから遅延削除へ渡し、PowerShell スクリプト側でも共通の `Local\FTPDX.Setup.Lock` Mutex を取得。
+- **【P2-12】アンインストール時の `install_manifest.txt` および削除対象を `IsAllowedFtpdxDistributionRelativePath` で厳格検証 (`installer/InstallerEngine.cs`)**: 破損・改変マニフェストによる無関係ユーザーファイル削除を完全防止。
+- **【自動回帰テスト拡充】`tests/FTPDX.Tests/SafetyAndRecoveryTests.cs` を 27件 → 36件へ拡充**（削除／改名の通信切断異常系シミュレーション、別バッチ間のファイル名衝突、候補変更検知、接続ホルダー破棄、バックアップ失敗時ジョブ保持、遅延削除退避＆Mutex、改変マニフェスト防御を追加）。
+
 ## [v0.7.10] - 2026-12-07
 
 ### Security & Critical Fixes (P1: 2件全件修正)

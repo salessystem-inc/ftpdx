@@ -390,7 +390,7 @@ public static class InstallerEngine
         }
     }
     public const string AppName = "FTPDX";
-    public const string AppVersion = "0.7.10";
+    public const string AppVersion = "0.7.11";
     private const int MaxPayloadEntries = 500;
     private const long MaxPayloadUncompressedBytes = 500L * 1024 * 1024; // 500MB
     public const string Publisher = "salessystem-inc";
@@ -691,6 +691,60 @@ public static class InstallerEngine
         }
     }
 
+    internal static bool MatchesDeferredCleanupExeName(string filePath)
+    {
+        string leaf = Path.GetFileName(filePath);
+        const string prefix = "._ftpdx_del_";
+        const string suffix = ".exe";
+        if (!leaf.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) ||
+            !leaf.EndsWith(suffix, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+        string mid = leaf[prefix.Length..^suffix.Length];
+        return mid.Length == 32 && mid.All(c => Uri.IsHexDigit(c));
+    }
+
+    internal static string StageUninstallerForDeferredDelete(string uninstallerExe, string fullInstallDir)
+    {
+        try
+        {
+            if (File.Exists(uninstallerExe))
+            {
+                string stagedUnique = Path.Combine(fullInstallDir, $"._ftpdx_del_{Guid.NewGuid():N}.exe");
+                File.Move(uninstallerExe, stagedUnique, overwrite: false);
+                return stagedUnique;
+            }
+        }
+        catch { }
+        return uninstallerExe;
+    }
+
+    internal static string BuildDeferredCleanupPowerShellScript()
+    {
+        return
+            "$e=$env:FTPDX_CLEANUP_EXE; $d=$env:FTPDX_CLEANUP_DIR; $mName=$env:FTPDX_SETUP_MUTEX; " +
+            "for($i=0; $i -lt 24; $i++){ " +
+            "  $mtx=$null; $acq=$false; " +
+            "  try { " +
+            "    if($mName){ $mtx = New-Object System.Threading.Mutex($false, $mName); try { $acq = $mtx.WaitOne(1000) } catch [System.Threading.AbandonedMutexException] { $acq = $true } } else { $acq = $true } " +
+            "    if($acq){ " +
+            "      if($e -and (Test-Path -LiteralPath $e)){ Remove-Item -LiteralPath $e -Force -ErrorAction SilentlyContinue } " +
+            "      $done = (-not $e -or -not (Test-Path -LiteralPath $e)); " +
+            "      if($done -and $d -and (Test-Path -LiteralPath $d)){ " +
+            "        $items = Get-ChildItem -LiteralPath $d -Force -ErrorAction SilentlyContinue; " +
+            "        if(-not $items){ Remove-Item -LiteralPath $d -Force -ErrorAction SilentlyContinue } " +
+            "      } " +
+            "      if($done){ break } " +
+            "    } " +
+            "  } finally { " +
+            "    if($acq -and $mtx){ try { $mtx.ReleaseMutex() } catch {} } " +
+            "    if($mtx){ try { $mtx.Dispose() } catch {} } " +
+            "  } " +
+            "  Start-Sleep -Milliseconds 500 " +
+            "}";
+    }
+
     private static bool MatchesOrphanedTxTempFileName(string filePath)
     {
         string leaf = Path.GetFileName(filePath);
@@ -796,6 +850,13 @@ public static class InstallerEngine
         foreach (string f in Directory.GetFiles(installDir, "._ftpdx_tx.json.*.tmp"))
         {
             if (IsVerifiedOrphanedTxTempFile(installDir, f, isJapanese))
+            {
+                TryDeleteFile(f);
+            }
+        }
+        foreach (string f in Directory.GetFiles(installDir, "._ftpdx_del_*.exe"))
+        {
+            if (MatchesDeferredCleanupExeName(f))
             {
                 TryDeleteFile(f);
             }
@@ -1672,8 +1733,8 @@ public static class InstallerEngine
         var existingEntries = Directory.EnumerateFileSystemEntries(full).ToList();
         if (existingEntries.Count == 0) return;
 
-        // P2-10: 初回 ._ftpdx_tx.json 書込途中の強制終了で FTPDX 自身の .tmp だけが残存している場合は修復可能な空フォルダとして許可
-        if (existingEntries.All(e => File.Exists(e) && IsVerifiedOrphanedTxTempFile(full, e, isJapanese)))
+        // P2-10 / P2-11: 検証済み孤立 .tmp や直前アンインストールの退避済み削除待ち ._ftpdx_del_<32hex>.exe のみが残存する空フォルダは許可
+        if (existingEntries.All(e => File.Exists(e) && (IsVerifiedOrphanedTxTempFile(full, e, isJapanese) || MatchesDeferredCleanupExeName(e))))
         {
             return;
         }
@@ -2230,9 +2291,11 @@ public static class InstallerEngine
                 foreach (string line in File.ReadAllLines(manifestPath, Encoding.UTF8))
                 {
                     string trimmed = line.Trim();
+                    // P2-12: 破損・改変されたマニフェストから無関係なユーザーファイルが削除されないよう配布ファイル許可リストで厳格検証
                     if (!string.IsNullOrWhiteSpace(trimmed) &&
                         !trimmed.Equals("install_manifest.txt", StringComparison.OrdinalIgnoreCase) &&
-                        !trimmed.Equals("FTPDX_Uninstaller.exe", StringComparison.OrdinalIgnoreCase))
+                        !trimmed.Equals("FTPDX_Uninstaller.exe", StringComparison.OrdinalIgnoreCase) &&
+                        IsAllowedFtpdxDistributionRelativePath(trimmed))
                     {
                         filesToDelete.Add(trimmed);
                     }
@@ -2255,6 +2318,7 @@ public static class InstallerEngine
         {
             try
             {
+                if (!IsAllowedFtpdxDistributionRelativePath(rel)) continue;
                 string fullFile = Path.GetFullPath(Path.Combine(fullInstallDir, rel));
                 if (!fullFile.StartsWith(fullRootWithSep, StringComparison.OrdinalIgnoreCase)) continue;
                 ValidateNoReparsePointInHierarchy(fullInstallDir, fullFile, isJapanese);
@@ -2372,7 +2436,9 @@ public static class InstallerEngine
             return new UninstallOutcome(false, uninstallerExe, fullInstallDir, preservedRecoveryJournal, preservedRecoveryInfo);
         }
 
-        return new UninstallOutcome(true, uninstallerExe, fullInstallDir, preservedRecoveryJournal, preservedRecoveryInfo);
+        // P2-11: 実行中アンインストーラーを一意退避名へ改名し、直後の再インストールで新しい FTPDX_Uninstaller.exe を誤削除しないよう分離
+        string deferredCleanupTarget = StageUninstallerForDeferredDelete(uninstallerExe, fullInstallDir);
+        return new UninstallOutcome(true, deferredCleanupTarget, fullInstallDir, preservedRecoveryJournal, preservedRecoveryInfo);
     }
 
     /// <summary>
@@ -2393,17 +2459,7 @@ public static class InstallerEngine
                 "powershell.exe");
             if (!File.Exists(psExe)) psExe = "powershell.exe";
 
-            const string fixedCleanupScript =
-                "$e=$env:FTPDX_CLEANUP_EXE; $d=$env:FTPDX_CLEANUP_DIR; " +
-                "for($i=0; $i -lt 20; $i++){ " +
-                "  if($e -and (Test-Path -LiteralPath $e)){ Remove-Item -LiteralPath $e -Force -ErrorAction SilentlyContinue } " +
-                "  if(-not $e -or -not (Test-Path -LiteralPath $e)){ break } " +
-                "  Start-Sleep -Milliseconds 500 " +
-                "} " +
-                "if($d -and (Test-Path -LiteralPath $d)){ " +
-                "  $items = Get-ChildItem -LiteralPath $d -Force -ErrorAction SilentlyContinue; " +
-                "  if(-not $items){ Remove-Item -LiteralPath $d -Force -ErrorAction SilentlyContinue } " +
-                "}";
+            string fixedCleanupScript = BuildDeferredCleanupPowerShellScript();
 
             var psi = new ProcessStartInfo
             {
@@ -2421,6 +2477,7 @@ public static class InstallerEngine
             psi.ArgumentList.Add(fixedCleanupScript);
             psi.Environment["FTPDX_CLEANUP_EXE"] = Path.GetFullPath(uninstallerExe);
             psi.Environment["FTPDX_CLEANUP_DIR"] = Path.GetFullPath(installDir);
+            psi.Environment["FTPDX_SETUP_MUTEX"] = SetupProcessMutexName;
 
             Process.Start(psi);
         }

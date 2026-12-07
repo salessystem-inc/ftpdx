@@ -15,7 +15,7 @@ namespace FTPDX;
 
 public class MainForm : Form
 {
-    private const string AppVersion = "v0.7.10";
+    private const string AppVersion = "v0.7.11";
 
     private readonly FtpTransferEngine _engine = new();
     private CancellationTokenSource? _transferCts;
@@ -34,7 +34,33 @@ public class MainForm : Form
     private List<FailedTransferItem> _failedItems = new();
     private bool _isTransferring;
     private bool _isRecoveryOperationRunning;
+    private bool _isRemoteMutationRunning;
+    private bool _remoteListValid;
+    private string _remoteLoadedSessionId = "";
+    private string _remoteLoadedPath = "";
     private bool _isConnecting;
+
+    private bool IsRemoteViewBoundToActiveSession()
+        => _engine.IsConfigured &&
+           _remoteListValid &&
+           !string.IsNullOrEmpty(_remoteLoadedSessionId) &&
+           string.Equals(_remoteLoadedSessionId, _engine.ActiveSessionId, StringComparison.Ordinal);
+
+    private void InvalidateRemoteView(bool resetPathInput = false)
+    {
+        Interlocked.Increment(ref _remoteLoadSeq);
+        _remoteListValid = false;
+        _remoteLoadedSessionId = "";
+        _remoteLoadedPath = "";
+        _cachedRemoteItems = Array.Empty<FtpListItem>();
+        _lvRemote.Items.Clear();
+        if (resetPathInput)
+        {
+            _currentRemotePath = "/";
+            _txtRemotePath.Text = "/";
+        }
+        UpdateRemoteSummary();
+    }
     private volatile bool _isScanning;
     private volatile bool _isPreviewScanning;
     private volatile bool _isBackingUp;
@@ -1373,7 +1399,7 @@ public class MainForm : Form
     private void UpdateUploadBackupUiState()
     {
         bool enabled = _chkUploadBackup.Checked;
-        bool busy = _isTransferring || _isConnecting || _isRecoveryOperationRunning;
+        bool busy = _isTransferring || _isConnecting || _isRecoveryOperationRunning || _isRemoteMutationRunning;
         _txtUploadBackupDir.Enabled = enabled && !busy;
         _btnUploadBackupBrowse.Enabled = !busy;
         string dir = _txtUploadBackupDir.Text.Trim();
@@ -1589,14 +1615,15 @@ public class MainForm : Form
         int localChecked = CountCheckedSelectable(_lvLocal);
         int remoteChecked = CountCheckedSelectable(_lvRemote);
 
-        bool busy = _isTransferring || _isConnecting || _isRecoveryOperationRunning;
+        bool busy = _isTransferring || _isConnecting || _isRecoveryOperationRunning || _isRemoteMutationRunning;
 
-        // ローカルチェック時はアップロードのみ有効、リモートチェック時はダウンロードのみ有効
-        bool canUpload = !busy && configured && localChecked > 0 && remoteChecked == 0;
-        bool canDownload = !busy && configured && remoteChecked > 0 && localChecked == 0;
+        bool remoteViewReady = IsRemoteViewBoundToActiveSession();
+        // P2-08: 初期ディレクトリ取得失敗やセッション不一致時はリモート操作・アップロード先確定を無効化
+        bool canUpload = !busy && remoteViewReady && localChecked > 0 && remoteChecked == 0;
+        bool canDownload = !busy && remoteViewReady && remoteChecked > 0 && localChecked == 0;
         bool canPreview = !busy && (
-            (localChecked > 0 && remoteChecked == 0) ||
-            (configured && remoteChecked > 0 && localChecked == 0));
+            (localChecked > 0 && remoteChecked == 0 && (!configured || remoteViewReady)) ||
+            (remoteViewReady && remoteChecked > 0 && localChecked == 0));
 
         _btnUpload.Enabled = canUpload;
         _btnDownload.Enabled = canDownload;
@@ -1628,7 +1655,7 @@ public class MainForm : Form
         _miCmdPreview.Enabled = canPreview;
         _miCmdCancel.Enabled = _isTransferring;
         _miCmdRetry.Enabled = !busy && hasMatchingFailed;
-        _miCmdMkdir.Enabled = !busy && configured;
+        _miCmdMkdir.Enabled = !busy && remoteViewReady;
         if (_miCmdPendingRecovery != null) _miCmdPendingRecovery.Enabled = !busy && configured;
 
         if (_ctxLocalUpload != null) _ctxLocalUpload.Enabled = canUpload;
@@ -1952,7 +1979,7 @@ public class MainForm : Form
         };
         _lvRemote.DragDrop += (_, e) =>
         {
-            if (_isTransferring || _isConnecting || _isRecoveryOperationRunning) return;
+            if (_isTransferring || _isConnecting || _isRecoveryOperationRunning || _isRemoteMutationRunning) return;
             if (e.Data?.GetData(DataFormats.FileDrop) is string[] paths && paths.Length > 0)
             {
                 // OLE DragDrop ハンドラを即時返却してエクスプローラーのブロックを防いでから確認ダイアログを表示
@@ -1966,7 +1993,7 @@ public class MainForm : Form
         FormClosing += (_, e) =>
         {
             // P2-03: 復旧操作の実行中はアプリ終了をブロックし、途中破棄・競合を防止
-            if (_isRecoveryOperationRunning)
+            if (_isRecoveryOperationRunning || _isRemoteMutationRunning)
             {
                 MessageBox.Show(this, T("recovery.busy_close_blocked"), "FTPDX", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 e.Cancel = true;
@@ -2318,7 +2345,7 @@ public class MainForm : Form
 
     private async Task ConnectAsync()
     {
-        if (_isTransferring || _isConnecting || _isRecoveryOperationRunning) return;
+        if (_isTransferring || _isConnecting || _isRecoveryOperationRunning || _isRemoteMutationRunning) return;
 
         string host = _txtHost.Text.Trim();
         if (string.IsNullOrEmpty(host))
@@ -2328,6 +2355,7 @@ public class MainForm : Form
         }
 
         _isConnecting = true;
+        InvalidateRemoteView(resetPathInput: false);
         SyncActionMenuStates();
         try
         {
@@ -2377,9 +2405,7 @@ public class MainForm : Form
         {
             _connectedHostLabel = "";
             _connectedBookmarkName = "";
-            _cachedRemoteItems = Array.Empty<FtpListItem>();
-            _lvRemote.Items.Clear();
-            UpdateRemoteSummary();
+            InvalidateRemoteView(resetPathInput: true);
             RenderFailedList(new List<FailedTransferItem>());
             EnqueueLog($"[Connection Error] {ex.Message}");
             MessageBox.Show(this, T("msg.connect_err", ex.Message), T("msg.connect_err_title"), MessageBoxButtons.OK, MessageBoxIcon.Error);
@@ -2393,13 +2419,11 @@ public class MainForm : Form
 
     private async Task DisconnectAsync()
     {
-        if (_isTransferring || _isRecoveryOperationRunning) return;
+        if (_isTransferring || _isRecoveryOperationRunning || _isRemoteMutationRunning) return;
         _connectedHostLabel = "";
         _connectedBookmarkName = "";
         await _engine.DisconnectAsync();
-        _cachedRemoteItems = Array.Empty<FtpListItem>();
-        _lvRemote.Items.Clear();
-        UpdateRemoteSummary();
+        InvalidateRemoteView(resetPathInput: true);
         // P1-01: 切断時は表示中の失敗リストをクリア（サイト別履歴は _failedItemsBySite に保持）
         RenderFailedList(new List<FailedTransferItem>());
         SyncActionMenuStates();
@@ -2410,24 +2434,39 @@ public class MainForm : Form
     {
         if (!_engine.IsConfigured) return;
         int seq = Interlocked.Increment(ref _remoteLoadSeq);
+        string reqSessionId = _engine.ActiveSessionId;
         try
         {
-            // P2-12: サーバーから取得した正確なパス(ダブルクリック等)は Trim/バックスラッシュ変換せずそのまま検証
             string target = fromUserInput
                 ? FtpTransferEngine.NormalizeRemotePath(path)
                 : FtpTransferEngine.ValidateExactRemotePath(path);
             var items = await _engine.ListDirectoryAsync(target, CancellationToken.None);
-            if (seq != Volatile.Read(ref _remoteLoadSeq)) return;
+            if (seq != Volatile.Read(ref _remoteLoadSeq) ||
+                !string.Equals(reqSessionId, _engine.ActiveSessionId, StringComparison.Ordinal))
+            {
+                return;
+            }
 
             _cachedRemoteItems = items;
             _currentRemotePath = target;
+            _remoteLoadedPath = target;
+            _remoteLoadedSessionId = reqSessionId;
+            _remoteListValid = true;
             _txtRemotePath.Text = target;
             RenderRemoteList();
+            SyncActionMenuStates();
         }
         catch (Exception ex)
         {
             if (seq == Volatile.Read(ref _remoteLoadSeq))
             {
+                _remoteListValid = false;
+                _remoteLoadedSessionId = "";
+                _remoteLoadedPath = "";
+                _cachedRemoteItems = Array.Empty<FtpListItem>();
+                _lvRemote.Items.Clear();
+                UpdateRemoteSummary();
+                SyncActionMenuStates();
                 EnqueueLog($"[Listing Error] {ex.Message}");
             }
         }
@@ -2503,7 +2542,7 @@ public class MainForm : Form
         return result.ToArray();
     }
 
-    private bool ConfirmUpload(string[] localPaths)
+    private bool ConfirmUpload(string[] localPaths, string? explicitRemotePath = null)
     {
         var names = localPaths
             .Select(p =>
@@ -2535,7 +2574,7 @@ public class MainForm : Form
 
         var dr = MessageBox.Show(
             this,
-            T("msg.upload_confirm_body", $"{actualTarget}  {_currentRemotePath}", localPaths.Length, sb.ToString().TrimEnd(), backupStatus),
+            T("msg.upload_confirm_body", $"{actualTarget}  {(string.IsNullOrWhiteSpace(explicitRemotePath) ? _currentRemotePath : explicitRemotePath)}", localPaths.Length, sb.ToString().TrimEnd(), backupStatus),
             T("msg.upload_confirm_title"),
             MessageBoxButtons.OKCancel,
             MessageBoxIcon.Question,
@@ -2557,12 +2596,14 @@ public class MainForm : Form
 
         if (localPaths.Length > 0 && remoteTargets.Count == 0)
         {
+            string previewSessionId = _engine.ActiveSessionId;
+            string previewRemoteTarget = IsRemoteViewBoundToActiveSession() ? _remoteLoadedPath : _currentRemotePath;
             SetTransferUiState(true, scanning: true, previewScanning: true);
             _transferCts = new CancellationTokenSource();
             TransferPreviewResult? preview = null;
             try
             {
-                preview = await FtpTransferEngine.BuildUploadPreviewAsync(localPaths, _currentRemotePath, UpdateScanCounters, _transferCts.Token, _engine.ActiveConnectionInfo, _engine.ActiveSessionId);
+                preview = await FtpTransferEngine.BuildUploadPreviewAsync(localPaths, previewRemoteTarget, UpdateScanCounters, _transferCts.Token, _engine.ActiveConnectionInfo, previewSessionId);
             }
             catch (Exception ex)
             {
@@ -2584,10 +2625,11 @@ public class MainForm : Form
             }
 
             _lblStatus.Text = T("status.ready");
-            bool runNow = ShowTransferPreviewDialog(preview, canRunNow: _engine.IsConfigured && preview.TotalFiles > 0);
+            bool sameSession = IsRemoteViewBoundToActiveSession() && string.Equals(previewSessionId, _engine.ActiveSessionId, StringComparison.Ordinal);
+            bool runNow = ShowTransferPreviewDialog(preview, canRunNow: sameSession && preview.TotalFiles > 0);
             if (runNow)
             {
-                await ExecutePreparedUploadAsync(localPaths, preview.Jobs, preview.ScanErrors);
+                await ExecutePreparedUploadAsync(localPaths, preview.Jobs, preview.ScanErrors, previewSessionId, preview.DestinationRoot);
             }
             return;
         }
@@ -2600,6 +2642,7 @@ public class MainForm : Form
                 return;
             }
 
+            string previewSessionId = _engine.ActiveSessionId;
             string activeFilter = _chkEnableFilter.Checked ? _txtFilterFolder.Text.Trim() : "";
             SetTransferUiState(true, scanning: true, previewScanning: true);
             _transferCts = new CancellationTokenSource();
@@ -2635,10 +2678,11 @@ public class MainForm : Form
             }
 
             _lblStatus.Text = T("status.ready");
-            bool runNow = ShowTransferPreviewDialog(preview, canRunNow: preview.TotalFiles > 0);
+            bool sameSession = IsRemoteViewBoundToActiveSession() && string.Equals(previewSessionId, _engine.ActiveSessionId, StringComparison.Ordinal);
+            bool runNow = ShowTransferPreviewDialog(preview, canRunNow: sameSession && preview.TotalFiles > 0);
             if (runNow)
             {
-                await ExecutePreparedDownloadAsync(preview.Jobs, preview.ScanErrors);
+                await ExecutePreparedDownloadAsync(preview.Jobs, preview.ScanErrors, previewSessionId);
             }
             return;
         }
@@ -2852,17 +2896,27 @@ public class MainForm : Form
         return decision;
     }
 
-    private async Task ExecutePreparedUploadAsync(string[] localPaths, List<TransferJob> jobs, List<FailedTransferItem>? priorScanErrors = null)
+    private async Task ExecutePreparedUploadAsync(
+        string[] localPaths,
+        List<TransferJob> jobs,
+        List<FailedTransferItem>? priorScanErrors = null,
+        string? expectedSessionId = null,
+        string? preparedRemoteRoot = null)
     {
-        if (_isTransferring || !_engine.IsConfigured || jobs.Count == 0) return;
+        if (_isTransferring || !IsRemoteViewBoundToActiveSession() || jobs.Count == 0) return;
+        if (!string.IsNullOrEmpty(expectedSessionId) && !string.Equals(expectedSessionId, _engine.ActiveSessionId, StringComparison.Ordinal))
+        {
+            MessageBox.Show(this, T("msg.session_changed_abort"), "FTPDX", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return;
+        }
 
+        string effectiveRemoteRoot = string.IsNullOrWhiteSpace(preparedRemoteRoot) ? _remoteLoadedPath : preparedRemoteRoot;
         if (!TryPrepareUploadBackupConfig(out var backupConfig))
         {
             return;
         }
 
-        // プレビュー経由でもアップロード前は必ず確認ダイアログを表示
-        if (!ConfirmUpload(localPaths))
+        if (!ConfirmUpload(localPaths, effectiveRemoteRoot))
         {
             return;
         }
@@ -2883,7 +2937,7 @@ public class MainForm : Form
                 backupConfig,
                 UpdateBackupCounters,
                 localBaseRootDir: _currentLocalPath,
-                remoteBaseForManifest: _currentRemotePath,
+                remoteBaseForManifest: effectiveRemoteRoot,
                 priorScanErrors: priorScanErrors);
 
             FinishTransfer(T("msg.label_upload"), res);
@@ -2903,9 +2957,14 @@ public class MainForm : Form
         }
     }
 
-    private async Task ExecutePreparedDownloadAsync(List<TransferJob> jobs, List<FailedTransferItem>? priorScanErrors = null)
+    private async Task ExecutePreparedDownloadAsync(List<TransferJob> jobs, List<FailedTransferItem>? priorScanErrors = null, string? expectedSessionId = null)
     {
-        if (_isTransferring || !_engine.IsConfigured || jobs.Count == 0) return;
+        if (_isTransferring || !IsRemoteViewBoundToActiveSession() || jobs.Count == 0) return;
+        if (!string.IsNullOrEmpty(expectedSessionId) && !string.Equals(expectedSessionId, _engine.ActiveSessionId, StringComparison.Ordinal))
+        {
+            MessageBox.Show(this, T("msg.session_changed_abort"), "FTPDX", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return;
+        }
 
         SetTransferUiState(true, scanning: false);
         _transferCts = new CancellationTokenSource();
@@ -3390,7 +3449,10 @@ public class MainForm : Form
 
         if (res.BackupSummary is { AbortedUpload: true, WasCanceled: false } abortedBackup)
         {
-            // アップロード未実行のまま安全中断された場合は既存の失敗一覧を消去せず保持する
+            if (res.Failures is { Count: > 0 })
+            {
+                UpdateFailedList(res.Failures);
+            }
             _progressBar.Style = ProgressBarStyle.Continuous;
             _progressBar.Value = 0;
             _progressBar.Maximum = 1;
@@ -3781,6 +3843,38 @@ public class MainForm : Form
             }
         };
 
+        void InvalidateAndRefreshAfterRecoveryFailure()
+        {
+            currentLiveStatus = null;
+            if (form.IsDisposed) return;
+            lvCandidates.Items.Clear();
+            try
+            {
+                ReloadList();
+            }
+            catch (Exception reloadEx)
+            {
+                lvCandidates.Items.Clear();
+                txtDetail.Text = T("recovery.load_err", reloadEx.Message);
+                SyncRecoveryActionButtons();
+            }
+        }
+
+        List<FtpTransferEngine.ExpectedCandidateMetadata> BuildExpectedMetadataForPaths(IEnumerable<string> paths)
+        {
+            var result = new List<FtpTransferEngine.ExpectedCandidateMetadata>();
+            if (currentLiveStatus == null) return result;
+            var pathSet = new HashSet<string>(paths.Where(p => !string.IsNullOrWhiteSpace(p)), StringComparer.Ordinal);
+            foreach (var c in currentLiveStatus.Candidates)
+            {
+                if (c.Existence == RemoteFileExistence.Exists && pathSet.Contains(c.RemotePath))
+                {
+                    result.Add(new FtpTransferEngine.ExpectedCandidateMetadata(c.RemotePath, c.Size, c.ModifiedUtc));
+                }
+            }
+            return result;
+        }
+
         btnRestoreSelected.Click += async (_, _) =>
         {
             var e = GetSelectedEntry();
@@ -3795,15 +3889,17 @@ public class MainForm : Form
                 MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
 
             string? expectedUpdated = currentLiveStatus?.Entry.UpdatedAtUtc ?? e.UpdatedAtUtc;
+            var expectedMeta = BuildExpectedMetadataForPaths(new[] { cand.RemotePath, e.RemotePath });
             SetDialogBusy(true);
             try
             {
-                await _engine.ResolveRecoveryRestoreCandidateAsync(e.Id, cand.Kind, cand.RemotePath, EnqueueLog, CancellationToken.None, expectedUpdated);
+                await _engine.ResolveRecoveryRestoreCandidateAsync(e.Id, cand.Kind, cand.RemotePath, EnqueueLog, CancellationToken.None, expectedUpdated, expectedMeta);
                 if (!form.IsDisposed) ReloadList();
                 await LoadRemoteDirectoryAsync(_currentRemotePath);
             }
             catch (Exception ex)
             {
+                InvalidateAndRefreshAfterRecoveryFailure();
                 MessageBox.Show(form, ex.Message, T("recovery.title"), MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
             finally
@@ -3826,15 +3922,17 @@ public class MainForm : Form
                 MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
 
             string? expectedUpdated = currentLiveStatus?.Entry.UpdatedAtUtc ?? e.UpdatedAtUtc;
+            var expectedMeta = BuildExpectedMetadataForPaths(new[] { cand.RemotePath });
             SetDialogBusy(true);
             try
             {
-                await _engine.ResolveRecoveryDeleteSingleCandidateAsync(e.Id, cand.RemotePath, EnqueueLog, CancellationToken.None, expectedUpdated);
+                await _engine.ResolveRecoveryDeleteSingleCandidateAsync(e.Id, cand.RemotePath, EnqueueLog, CancellationToken.None, expectedUpdated, expectedMeta);
                 if (!form.IsDisposed) ReloadList();
                 await LoadRemoteDirectoryAsync(_currentRemotePath);
             }
             catch (Exception ex)
             {
+                InvalidateAndRefreshAfterRecoveryFailure();
                 MessageBox.Show(form, ex.Message, T("recovery.title"), MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
             finally
@@ -3866,15 +3964,17 @@ public class MainForm : Form
                 MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
 
             string? expectedUpdated = currentLiveStatus?.Entry.UpdatedAtUtc ?? e.UpdatedAtUtc;
+            var expectedMeta = BuildExpectedMetadataForPaths(auxToDelete.Append(e.RemotePath));
             SetDialogBusy(true);
             try
             {
-                await _engine.ResolveRecoveryKeepMainAsync(e.Id, auxToDelete, EnqueueLog, CancellationToken.None, expectedUpdated);
+                await _engine.ResolveRecoveryKeepMainAsync(e.Id, auxToDelete, EnqueueLog, CancellationToken.None, expectedUpdated, expectedMeta);
                 if (!form.IsDisposed) ReloadList();
                 await LoadRemoteDirectoryAsync(_currentRemotePath);
             }
             catch (Exception ex)
             {
+                InvalidateAndRefreshAfterRecoveryFailure();
                 MessageBox.Show(form, ex.Message, T("recovery.title"), MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
             finally
@@ -3896,15 +3996,17 @@ public class MainForm : Form
                 MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
 
             string? expectedUpdated = currentLiveStatus?.Entry.UpdatedAtUtc ?? e.UpdatedAtUtc;
+            var expectedMeta = BuildExpectedMetadataForPaths(new[] { e.RemotePath });
             SetDialogBusy(true);
             try
             {
-                await _engine.ResolveRecoveryKeepAllUnlockAsync(e.Id, EnqueueLog, CancellationToken.None, expectedUpdated);
+                await _engine.ResolveRecoveryKeepAllUnlockAsync(e.Id, EnqueueLog, CancellationToken.None, expectedUpdated, expectedMeta);
                 if (!form.IsDisposed) ReloadList();
                 await LoadRemoteDirectoryAsync(_currentRemotePath);
             }
             catch (Exception ex)
             {
+                InvalidateAndRefreshAfterRecoveryFailure();
                 MessageBox.Show(form, ex.Message, T("recovery.title"), MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
             finally
@@ -3953,9 +4055,17 @@ public class MainForm : Form
 
     private async Task CreateRemoteDirectoryPromptAsync()
     {
-        if (!_engine.IsConfigured || _isTransferring) return;
-        string? name = ShowInputDialog(T("msg.mkdir_remote_title"), T("msg.mkdir_remote_prompt", _currentRemotePath));
+        if (!IsRemoteViewBoundToActiveSession() || _isTransferring || _isRecoveryOperationRunning || _isRemoteMutationRunning) return;
+        string reqSession = _engine.ActiveSessionId;
+        string baseDir = _remoteLoadedPath.TrimEnd('/');
+
+        string? name = ShowInputDialog(T("msg.mkdir_remote_title"), T("msg.mkdir_remote_prompt", _remoteLoadedPath));
         if (string.IsNullOrWhiteSpace(name)) return;
+        if (!IsRemoteViewBoundToActiveSession() || !string.Equals(reqSession, _engine.ActiveSessionId, StringComparison.Ordinal))
+        {
+            MessageBox.Show(this, T("msg.session_changed_abort"), "FTPDX", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return;
+        }
         string trimmed = name.Trim();
         if (trimmed is "." or "..")
         {
@@ -3967,26 +4077,42 @@ public class MainForm : Form
             MessageBox.Show(this, T("msg.name_invalid_slash"), "FTPDX", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             return;
         }
+
+        _isRemoteMutationRunning = true;
+        SyncActionMenuStates();
         try
         {
-            string baseDir = _currentRemotePath.TrimEnd('/');
             await _engine.CreateDirectoryAsync($"{baseDir}/{trimmed}", CancellationToken.None);
             EnqueueLog($"Remote directory created: {baseDir}/{trimmed}");
-            await LoadRemoteDirectoryAsync(_currentRemotePath);
+            await LoadRemoteDirectoryAsync(_remoteLoadedPath);
         }
         catch (Exception ex)
         {
             MessageBox.Show(this, T("msg.mkdir_failed", ex.Message), "FTPDX", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            await LoadRemoteDirectoryAsync(_remoteLoadedPath);
+        }
+        finally
+        {
+            _isRemoteMutationRunning = false;
+            SyncActionMenuStates();
         }
     }
 
     private async Task RenameSelectedRemoteItemAsync()
     {
-        if (!_engine.IsConfigured || _isTransferring || _lvRemote.SelectedItems.Count == 0) return;
+        if (!IsRemoteViewBoundToActiveSession() || _isTransferring || _isRecoveryOperationRunning || _isRemoteMutationRunning || _lvRemote.SelectedItems.Count == 0) return;
         if (_lvRemote.SelectedItems[0].Tag is not FtpListItem item) return;
 
+        string reqSession = _engine.ActiveSessionId;
+        string baseDir = _remoteLoadedPath.TrimEnd('/');
         string? newName = ShowInputDialog(T("msg.rename_title"), $"{T("msg.rename_prompt")}\n[{_engine.ActiveConnectionDisplay}]", item.Name);
         if (string.IsNullOrWhiteSpace(newName) || newName.Trim() == item.Name) return;
+        if (!IsRemoteViewBoundToActiveSession() || !string.Equals(reqSession, _engine.ActiveSessionId, StringComparison.Ordinal))
+        {
+            MessageBox.Show(this, T("msg.session_changed_abort"), "FTPDX", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return;
+        }
+
         string trimmed = newName.Trim();
         if (trimmed is "." or "..")
         {
@@ -3999,36 +4125,55 @@ public class MainForm : Form
             return;
         }
 
+        _isRemoteMutationRunning = true;
+        SyncActionMenuStates();
         try
         {
-            string baseDir = _currentRemotePath.TrimEnd('/');
             string destPath = $"{baseDir}/{trimmed}";
 
-            // POSIX系FTPサーバーでの同名無断上書き消失を防止するため事前に存在チェック
             bool existsInCache = _cachedRemoteItems.Any(x =>
                 !string.Equals(x.FullName, item.FullName, StringComparison.Ordinal) &&
                 string.Equals(x.Name, trimmed, StringComparison.Ordinal));
-            if (existsInCache || await _engine.RemoteItemExistsAsync(destPath, CancellationToken.None))
+            if (existsInCache)
             {
                 MessageBox.Show(this, T("msg.rename_exists", destPath), "FTPDX", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            var destState = await _engine.CheckRemoteItemExistsAsync(destPath, CancellationToken.None);
+            if (destState == RemoteFileExistence.Exists)
+            {
+                MessageBox.Show(this, T("msg.rename_exists", destPath), "FTPDX", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            if (destState == RemoteFileExistence.Unknown)
+            {
+                MessageBox.Show(this, T("msg.rename_failed", $"改名先の存在確認が確定できませんでした: {destPath}"), "FTPDX", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
 
             await _engine.RenameAsync(item.FullName, destPath, CancellationToken.None, isDirectory: item.Type == FtpObjectType.Directory);
             EnqueueLog($"Renamed: {item.FullName} -> {destPath}");
-            await LoadRemoteDirectoryAsync(_currentRemotePath);
+            await LoadRemoteDirectoryAsync(_remoteLoadedPath);
         }
         catch (Exception ex)
         {
             MessageBox.Show(this, T("msg.rename_failed", ex.Message), "FTPDX", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            await LoadRemoteDirectoryAsync(_remoteLoadedPath);
+        }
+        finally
+        {
+            _isRemoteMutationRunning = false;
+            SyncActionMenuStates();
         }
     }
 
     private async Task DeleteSelectedRemoteItemAsync()
     {
-        if (!_engine.IsConfigured || _isTransferring || _lvRemote.SelectedItems.Count == 0) return;
+        if (!IsRemoteViewBoundToActiveSession() || _isTransferring || _isRecoveryOperationRunning || _isRemoteMutationRunning || _lvRemote.SelectedItems.Count == 0) return;
         if (_lvRemote.SelectedItems[0].Tag is not FtpListItem item) return;
 
+        string reqSession = _engine.ActiveSessionId;
+        string reloadPath = _remoteLoadedPath;
         bool isDir = item.Type == FtpObjectType.Directory;
         var dr = MessageBox.Show(
             this,
@@ -4039,16 +4184,29 @@ public class MainForm : Form
             MessageBoxDefaultButton.Button2);
 
         if (dr != DialogResult.Yes) return;
+        if (!IsRemoteViewBoundToActiveSession() || !string.Equals(reqSession, _engine.ActiveSessionId, StringComparison.Ordinal))
+        {
+            MessageBox.Show(this, T("msg.session_changed_abort"), "FTPDX", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return;
+        }
 
+        _isRemoteMutationRunning = true;
+        SyncActionMenuStates();
         try
         {
             await _engine.DeleteItemAsync(item.FullName, isDir, CancellationToken.None);
             EnqueueLog($"Deleted: {item.FullName}");
-            await LoadRemoteDirectoryAsync(_currentRemotePath);
+            await LoadRemoteDirectoryAsync(reloadPath);
         }
         catch (Exception ex)
         {
             MessageBox.Show(this, T("msg.delete_failed", ex.Message), "FTPDX", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            await LoadRemoteDirectoryAsync(reloadPath);
+        }
+        finally
+        {
+            _isRemoteMutationRunning = false;
+            SyncActionMenuStates();
         }
     }
 

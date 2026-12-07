@@ -2,7 +2,7 @@
   "code": "en",
   "name": "English",
   "author": "salessystem-inc",
-  "version": "0.7.10",
+  "version": "0.7.11",
   "strings": {
     "app.title": "FTPDX {0} — Lightweight Resilient Parallel FTP/FTPS Client",
     "app.about_title": "About FTPDX",
@@ -356,6 +356,7 @@
     "recovery.confirm_delete_selected": "Delete ONLY the selected auxiliary candidate [{0}] ({1}) from the server?\n* Main file and other candidates will not be deleted.",
     "recovery.confirm_keep_main_list": "Keep current main file ({0}) and delete ONLY the listed auxiliary files below from the server?\n\n{1}",
     "recovery.confirm_keep_all_unlock": "Unlock ({0}) WITHOUT deleting any file on the server (keeps main, staged originals, history, and temp files intact)?",
-    "recovery.busy_close_blocked": "A recovery operation is currently running. Please wait until it completes before closing."
+    "recovery.busy_close_blocked": "A recovery operation is currently running. Please wait until it completes before closing.",
+    "msg.session_changed_abort": "Connection or session changed; operation aborted for safety."
   }
 }
