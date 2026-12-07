@@ -1,3 +1,20 @@
+## [v0.7.23] - 2026-12-08
+
+### Security & Critical Fixes (P1: 2件全件修正)
+- **【P1-01】旧版所有権データ（Schema 2）移行復旧の永続保存順序を修正し、途中強制終了でも厳格保護設定が失われないよう徹底 (`FtpTransferEngine.cs`)**:
+  - 旧 WAL あり・旧 WAL なしのいずれの復旧経路でも、`WriteGenSidecarStrictUnlocked` や旧 WAL 削除より**先に** `StrictUntrackedExistingProtection = true` かつ `InitializationPending = true` の `SchemaVersion = 3` ベース JSON を永続保存し、サイドカー確定・旧 WAL 清掃完了後に `InitializationPending = false` へ確定する順序へ統一。
+  - どの永続操作の直後で電源断・強制終了しても、`StrictUntrackedExistingProtection = true` が確実に維持された状態で再開可能。
+- **【P1-02】失敗した通常ファイルジョブの再試行によって未選択フォルダ全体が送信される問題を根絶 (`FtpTransferEngine.cs` / `MainForm.cs`)**:
+  - `TransferJobKind` に `MissingLocalPath` を追加。探索開始前に消失して種類不明だった対象のみ `MissingLocalPath` として記録し、`PartitionRetryItems` では `MissingLocalPath` のみがフォルダ復帰時に `DirectoryScan` へ昇格するよう厳格化。
+  - 元々通常ファイル（`FileTransfer`）として選択されていたジョブは、再試行時に同名フォルダへ変化していても絶対に `DirectoryScan` へ昇格せず、`ValidateUploadSourceFilePath` により `NonRetryableTransferException` で安全停止。
+
+### Fixed & Improved (P2: 4件全件修正 ＋ 組み合わせ `[Theory]` 回帰テスト追加)
+- **【P2-03】自動復旧時に全候補（MAIN / OLD / TEMP / CUR / CUR履歴）の安全確認を完了してから削除・復元を実行 (`FtpTransferEngine.cs`)**: `RecoverSinglePendingUploadCoreAsync` の冒頭で全候補を一括検証し、1 件でも `DirectoryConflict` があれば不可逆な削除・リネームを一切行わず即座に `ManualReviewRequired` へ保護（`Unknown` 時は変更なしで保持）。`TEMP` が `DirectoryConflict` の状態で `OLD` を先に削除する経路や、`ManualRestoreStaging` で `OLD` 異常時に自動復元する経路を完全に解消。
+- **【P2-04】`SIZE` コマンドの成功だけで通常ファイルと確定しないよう存在・種類・サイズ確認を分離 (`FtpTransferEngine.cs`)**: `CheckRemoteFileExistsThreeStateAsync`（MLST 非対応経路）に `ResolveNonMlstFileExistence` を導入し、`DirectoryExists` と親ディレクトリ `LIST` によるオブジェクト種別検証を必ず経由（シンボリックリンク等で `SIZE >= 0` でも `LIST` が `File` を確認できないユーザー対象は `Unknown` として保護）。あわせて `VerifyUploadedTempFileSizeAsync` でも `TryExtractTempFileSizeFromListing` により `FtpObjectType.File` のみを受理。
+- **【P2-05】一時ファイル・旧退避ファイルの全清掃経路で削除前の存在・種類確認を共通化 (`FtpTransferEngine.cs`)**: `TryDeleteManagedFileStrictCoreAsync` を導入し、`DeleteOldAndVerifyGoneAsync`（通常切替後の旧退避ファイル清掃）、`TryDeleteTempRemoteWithReconnectAsync`（既存接続・再接続後の一時ファイル清掃）、および自動復旧の全清掃処理で「削除前存在・種類確認 → `Exists` のみ削除 → 削除後 `NotFound` 確認」を統一適用。
+- **【P2-06】WAL のハッシュ連鎖必須状態（`RequireWalHashChain`）を永続管理＋`PolicySha256` で保護 (`FtpTransferEngine.cs`)**: `DownloadOwnershipBaseDocument` に `RequireWalHashChain` を追加し、`PolicySha256` の計算対象へ組み込み。`RequireWalHashChain = true` の世代では先頭レコード（Seq 1）から `PrevH` / `H` を必須とし、WAL 全レコードがハッシュなし形式へ置換された場合や `RequireWalHashChain` の改変・削除もフェイルクローズ検知（旧 v0.7.20〜v0.7.22 の `SchemaVersion = 3` との後方互換性も維持）。
+- **【自動回帰テスト拡充】`tests/FTPDX.Tests/SafetyAndRecoveryTests.cs` に 8 件の新規テスト（`[Fact]` 122 件 ＋ `[Theory]` 4 件・計 89 組み合わせケース）を追加**（ロールバック 4×4=16 通りの全状態組み合わせ、自動復旧 `Swapped` 4×4×4=64 通りの全状態組み合わせ、`ManualRestoreStaging` の他候補異常保護、Schema 2 復旧の各永続保存ステップ直後クラッシュ試験（WAL あり 3 段階・WAL なし 2 段階）、`FileTransfer`→フォルダ変化時の送信範囲保護、`SIZE` 成功時の種別分離、厳格清掃コア 4 状態検証、全レコード無ハッシュ WAL および `RequireWalHashChain` 改ざん検知）。
+
 ## [v0.7.22] - 2026-12-08
 
 ### Security & Critical Fixes (P1: 2件全件修正)

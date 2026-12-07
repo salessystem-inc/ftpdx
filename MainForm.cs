@@ -15,7 +15,7 @@ namespace FTPDX;
 
 public class MainForm : Form
 {
-    private const string AppVersion = "v0.7.22";
+    private const string AppVersion = "v0.7.23";
 
     private readonly FtpTransferEngine _engine = new();
     private CancellationTokenSource? _transferCts;
@@ -3426,7 +3426,7 @@ public class MainForm : Form
 
         var retrySnapshot = new List<FailedTransferItem>(_failedItems);
         bool hasUpload = retrySnapshot.Any(f => f.Job.IsUpload);
-        bool hasDirScan = retrySnapshot.Any(f => f.Job.Kind == TransferJobKind.DirectoryScan);
+        bool hasDirScan = retrySnapshot.Any(f => f.Job.Kind is TransferJobKind.DirectoryScan or TransferJobKind.MissingLocalPath);
         UploadBackupConfig? backupConfig = null;
         if (hasUpload && !TryPrepareUploadBackupConfig(out backupConfig))
         {

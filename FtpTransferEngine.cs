@@ -30,7 +30,8 @@ public record RemoteSelectionTarget(string FullName, string Name, bool IsDirecto
 public enum TransferJobKind
 {
     FileTransfer,
-    DirectoryScan
+    DirectoryScan,
+    MissingLocalPath
 }
 
 public record TransferJob(
@@ -404,6 +405,9 @@ internal sealed class DownloadOwnershipBaseDocument
     // P2-03: 移行・初回初期化の途中のみ true。通常運用開始前に false へ確定し、
     // 移行完了後の WAL・サイドカー同時消失による巻き戻りを厳格拒否する
     public bool InitializationPending { get; set; } = false;
+    // P2-06: 新形式確定後は true を永続化し、PolicySha256 で保護する。
+    // 全レコードから PrevH/H が欠落した WAL による整合性検証回避を防止する。
+    public bool RequireWalHashChain { get; set; } = false;
     public Dictionary<string, DownloadOwnershipEntry> Entries { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 }
 
@@ -610,6 +614,7 @@ internal static class DownloadPathOwnershipMap
     private static bool _cachedStrictUntrackedProtection = false;
     private static string _cachedWalChainHash = "";
     private static bool _cachedWalChainedMode = false;
+    private static bool _cachedRequireWalHashChain = false;
     private static IncrementalHash? _cachedWalPrefixHasher;
     private static DownloadOwnershipIndex? _cachedIndex;
 
@@ -627,6 +632,7 @@ internal static class DownloadPathOwnershipMap
     internal static TimeSpan? LockTimeoutOverride { get; set; }
     internal static int? CompactThresholdOverride { get; set; }
     internal static Action<string, string>? LegacyBackupCopyOverrideForTest { get; set; }
+    internal static Action<string>? MigrationStepHookForTest { get; set; }
 
     internal static int DiskLoadCount => Volatile.Read(ref _diskLoadCount);
     internal static int FullBaseSaveCount => Volatile.Read(ref _fullBaseSaveCount);
@@ -665,6 +671,7 @@ internal static class DownloadPathOwnershipMap
         _cachedStrictUntrackedProtection = false;
         _cachedWalChainHash = "";
         _cachedWalChainedMode = false;
+        _cachedRequireWalHashChain = false;
         try { _cachedWalPrefixHasher?.Dispose(); } catch { }
         _cachedWalPrefixHasher = null;
     }
@@ -718,9 +725,11 @@ internal static class DownloadPathOwnershipMap
         long baseSeq,
         bool strictUntrackedExistingProtection,
         bool initializationPending,
-        string entriesSha256)
+        string entriesSha256,
+        bool requireWalHashChain = false)
     {
-        string payload = $"{schemaVersion}|{generation}|{baseSeq}|{(strictUntrackedExistingProtection ? "1" : "0")}|{(initializationPending ? "1" : "0")}|{entriesSha256}";
+        string basePayload = $"{schemaVersion}|{generation}|{baseSeq}|{(strictUntrackedExistingProtection ? "1" : "0")}|{(initializationPending ? "1" : "0")}|{entriesSha256}";
+        string payload = requireWalHashChain ? $"{basePayload}|1" : basePayload;
         return ComputeBytesSha256(Encoding.UTF8.GetBytes(payload));
     }
 
@@ -1395,7 +1404,8 @@ internal static class DownloadPathOwnershipMap
         string migratedLegacyBaseSha256 = "",
         string migratedLegacyWalSha256 = "",
         bool strictUntrackedExistingProtection = false,
-        bool initializationPending = false)
+        bool initializationPending = false,
+        bool requireWalHashChain = true)
     {
         string p = MapFilePath;
         string entriesSha = ComputeEntriesSha256(entries);
@@ -1405,7 +1415,8 @@ internal static class DownloadPathOwnershipMap
             baseSeq,
             strictUntrackedExistingProtection,
             initializationPending,
-            entriesSha);
+            entriesSha,
+            requireWalHashChain);
 
         var doc = new DownloadOwnershipBaseDocument
         {
@@ -1418,6 +1429,7 @@ internal static class DownloadPathOwnershipMap
             MigratedLegacyWalSha256 = initializationPending ? (migratedLegacyWalSha256 ?? "") : "",
             StrictUntrackedExistingProtection = strictUntrackedExistingProtection,
             InitializationPending = initializationPending,
+            RequireWalHashChain = requireWalHashChain,
             Entries = entries
         };
         try
@@ -1515,6 +1527,7 @@ internal static class DownloadPathOwnershipMap
         bool needsSchemaUpgradeSave = false;
         bool strictUntrackedProtection = false;
         bool initializationPending = false;
+        bool requireWalHashChain = false;
         string migratedLegacyBaseSha = "";
         string migratedLegacyWalSha = "";
         string currentLegacyBaseFileSha = "";
@@ -1599,6 +1612,14 @@ internal static class DownloadPathOwnershipMap
 
                         strictUntrackedProtection = strictProp.GetBoolean();
                         initializationPending = initProp.GetBoolean();
+                        if (jdoc.RootElement.TryGetProperty("RequireWalHashChain", out var reqChainProp))
+                        {
+                            if (reqChainProp.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+                            {
+                                throw new InvalidDataException("Invalid 'RequireWalHashChain' in SchemaVersion=3 ownership map.");
+                            }
+                            requireWalHashChain = reqChainProp.GetBoolean();
+                        }
 
                         if (!jdoc.RootElement.TryGetProperty("PolicySha256", out var policyProp) ||
                             policyProp.ValueKind != JsonValueKind.String ||
@@ -1608,7 +1629,7 @@ internal static class DownloadPathOwnershipMap
                         }
                         string storedPolicySha = policyProp.GetString()!;
                         string expectedPolicySha = ComputePolicySha256(
-                            parsedSchemaVersion, baseGen, baseSeq, strictUntrackedProtection, initializationPending, computedEntriesSha);
+                            parsedSchemaVersion, baseGen, baseSeq, strictUntrackedProtection, initializationPending, computedEntriesSha, requireWalHashChain);
                         if (storedPolicySha.Length != 64 ||
                             !string.Equals(storedPolicySha, expectedPolicySha, StringComparison.OrdinalIgnoreCase))
                         {
@@ -1800,7 +1821,8 @@ internal static class DownloadPathOwnershipMap
             _cachedStaleWalBlocksAppend = staleWalRemains;
             _cachedStrictUntrackedProtection = migratedWithStrictUntrackedProtection;
             _cachedWalChainHash = ComputeWalGenesisHash(migratedGen, migratedSeq);
-            _cachedWalChainedMode = false;
+            _cachedWalChainedMode = true;
+            _cachedRequireWalHashChain = true;
             ResetCachedWalPrefixHasher(null);
             _cachedIndex = migratedIndex;
             return migratedIndex;
@@ -1823,22 +1845,36 @@ internal static class DownloadPathOwnershipMap
                     byte[] walBytes = File.ReadAllBytes(wal);
                     if (string.Equals(ComputeBytesSha256(walBytes), migratedLegacyWalSha, StringComparison.OrdinalIgnoreCase))
                     {
-                        // P1-02: SchemaVersion=2 では「移行途中の強制終了」と「移行完了後にサイドカー消失＋旧WAL復元された状態」を
-                        // 完全には区別できないため、旧WAL存在時の復旧でも StrictUntrackedExistingProtection=true を強制適用する
+                        // P1-01: サイドカー保存や旧WAL削除より「先に」厳格保護有効＋InitializationPending=true の SchemaVersion=3 を永続化し、
+                        // どの段階で強制終了しても厳格保護設定が絶対に失われないようにする
                         if (parsedSchemaVersion == 2)
                         {
                             strictUntrackedProtection = true;
                         }
-                        WriteGenSidecarStrictUnlocked(baseGen, baseSeq, baseSeq, hasWal: false);
-                        staleAfterCrash = !TryDeleteStaleWalFile(wal);
                         WriteCurrentSchemaBaseFileStrictUnlocked(
                             baseGen, baseSeq, rawEntries, countAsCompaction: false,
-                            migratedLegacyBaseSha256: staleAfterCrash ? migratedLegacyBaseSha : "",
-                            migratedLegacyWalSha256: staleAfterCrash ? migratedLegacyWalSha : "",
+                            migratedLegacyBaseSha256: migratedLegacyBaseSha,
+                            migratedLegacyWalSha256: migratedLegacyWalSha,
                             strictUntrackedExistingProtection: strictUntrackedProtection,
-                            initializationPending: staleAfterCrash);
+                            initializationPending: true,
+                            requireWalHashChain: true);
+                        requireWalHashChain = true;
+                        parsedSchemaVersion = DownloadOwnershipBaseDocument.CurrentSchemaVersion;
+                        MigrationStepHookForTest?.Invoke("recovery_wal_after_strict_base");
+
+                        WriteGenSidecarStrictUnlocked(baseGen, baseSeq, baseSeq, hasWal: false);
+                        MigrationStepHookForTest?.Invoke("recovery_wal_after_gen");
+
+                        staleAfterCrash = !TryDeleteStaleWalFile(wal);
+                        MigrationStepHookForTest?.Invoke("recovery_wal_after_wal_delete");
+
                         if (!staleAfterCrash)
                         {
+                            WriteCurrentSchemaBaseFileStrictUnlocked(
+                                baseGen, baseSeq, rawEntries, countAsCompaction: false,
+                                strictUntrackedExistingProtection: strictUntrackedProtection,
+                                initializationPending: false,
+                                requireWalHashChain: true);
                             initializationPending = false;
                             needsSchemaUpgradeSave = false;
                             migratedLegacyBaseSha = "";
@@ -1856,17 +1892,29 @@ internal static class DownloadPathOwnershipMap
                          !string.IsNullOrEmpty(migratedLegacyBaseSha) &&
                          VerifyBaseOnlyLegacyMigrationCrashMatch(p, migratedLegacyBaseSha, rawEntries))
                 {
-                    // P1-03: SchemaVersion=2 では「移行直後の中断」と「移行完了後のWAL+サイドカー同時消失」を完全判別できないため、
-                    // 条件付き復旧として StrictUntrackedExistingProtection=true を強制有効化し、所有権不明の既存ファイルを保護する
+                    // P1-01: 旧WALなし復旧でも、サイドカー保存より「先に」厳格保護有効＋InitializationPending=true の SchemaVersion=3 を永続化
                     if (parsedSchemaVersion == 2)
                     {
                         strictUntrackedProtection = true;
                     }
+                    WriteCurrentSchemaBaseFileStrictUnlocked(
+                        baseGen, baseSeq, rawEntries, countAsCompaction: false,
+                        migratedLegacyBaseSha256: migratedLegacyBaseSha,
+                        strictUntrackedExistingProtection: strictUntrackedProtection,
+                        initializationPending: true,
+                        requireWalHashChain: true);
+                    requireWalHashChain = true;
+                    parsedSchemaVersion = DownloadOwnershipBaseDocument.CurrentSchemaVersion;
+                    MigrationStepHookForTest?.Invoke("recovery_baseonly_after_strict_base");
+
                     WriteGenSidecarStrictUnlocked(baseGen, baseSeq, baseSeq, hasWal: false);
+                    MigrationStepHookForTest?.Invoke("recovery_baseonly_after_gen");
+
                     WriteCurrentSchemaBaseFileStrictUnlocked(
                         baseGen, baseSeq, rawEntries, countAsCompaction: false,
                         strictUntrackedExistingProtection: strictUntrackedProtection,
-                        initializationPending: false);
+                        initializationPending: false,
+                        requireWalHashChain: true);
                     initializationPending = false;
                     needsSchemaUpgradeSave = false;
                     migratedLegacyBaseSha = "";
@@ -1921,7 +1969,8 @@ internal static class DownloadPathOwnershipMap
                 _cachedStaleWalBlocksAppend = true;
                 _cachedStrictUntrackedProtection = strictUntrackedProtection;
                 _cachedWalChainHash = ComputeWalGenesisHash(baseGen, baseSeq);
-                _cachedWalChainedMode = false;
+                _cachedWalChainedMode = requireWalHashChain;
+                _cachedRequireWalHashChain = requireWalHashChain;
                 ResetCachedWalPrefixHasher(null);
                 _cachedIndex = crashIdx;
                 return crashIdx;
@@ -1968,7 +2017,8 @@ internal static class DownloadPathOwnershipMap
         int walLines = 0;
         bool staleWalBlocksAppend = false;
         string currentWalChainHash = ComputeWalGenesisHash(baseGen, baseSeq);
-        bool currentWalChainedMode = false;
+        // P2-06: RequireWalHashChain=true の世代では先頭レコードからハッシュ連鎖(PrevH/H)を必須とする
+        bool currentWalChainedMode = requireWalHashChain;
         byte[]? loadedCurrentGenWalBytes = null;
 
         if (walStat.Exists && walStat.Length > 0)
@@ -2010,6 +2060,21 @@ internal static class DownloadPathOwnershipMap
                         genStat = StatFileStrict(genPath);
                         sidecar = ReadGenSidecarStrictUnlocked();
                     }
+                    if (matchesMigratedLegacyWal && (parsedSchemaVersion == 2 || !requireWalHashChain))
+                    {
+                        // P1-01 / P2-06: 旧WAL削除前に SchemaVersion=3 (InitializationPending=true, RequireWalHashChain=true) を永続確保
+                        WriteCurrentSchemaBaseFileStrictUnlocked(
+                            baseGen, baseSeq, rawEntries, countAsCompaction: false,
+                            migratedLegacyBaseSha256: migratedLegacyBaseSha,
+                            migratedLegacyWalSha256: migratedLegacyWalSha,
+                            strictUntrackedExistingProtection: strictUntrackedProtection,
+                            initializationPending: true,
+                            requireWalHashChain: true);
+                        requireWalHashChain = true;
+                        parsedSchemaVersion = DownloadOwnershipBaseDocument.CurrentSchemaVersion;
+                        initializationPending = true;
+                        baseStat = StatFileStrict(p);
+                    }
                     if (!TryDeleteStaleWalFile(wal))
                     {
                         staleWalBlocksAppend = true;
@@ -2019,7 +2084,9 @@ internal static class DownloadPathOwnershipMap
                         WriteCurrentSchemaBaseFileStrictUnlocked(
                             baseGen, baseSeq, rawEntries, countAsCompaction: false,
                             strictUntrackedExistingProtection: strictUntrackedProtection,
-                            initializationPending: false);
+                            initializationPending: false,
+                            requireWalHashChain: true);
+                        requireWalHashChain = true;
                         initializationPending = false;
                         needsSchemaUpgradeSave = false;
                         baseStat = StatFileStrict(p);
@@ -2099,7 +2166,8 @@ internal static class DownloadPathOwnershipMap
                     baseSeq = nextBaseSeq;
                     walLines = 0;
                     currentWalChainHash = ComputeWalGenesisHash(baseGen, baseSeq);
-                    currentWalChainedMode = false;
+                    requireWalHashChain = true;
+                    currentWalChainedMode = true;
                     loadedCurrentGenWalBytes = null;
                     needsSchemaUpgradeSave = false;
                     baseStat = StatFileStrict(p);
@@ -2110,13 +2178,18 @@ internal static class DownloadPathOwnershipMap
             }
         }
 
-        if (needsSchemaUpgradeSave && !staleWalBlocksAppend)
+        bool shouldUpgradeRequireWalChain = isStructuredBase && !requireWalHashChain && !staleWalBlocksAppend &&
+            (!walStat.Exists || walLines == 0 || currentWalChainedMode);
+        if ((needsSchemaUpgradeSave || shouldUpgradeRequireWalChain) && !staleWalBlocksAppend)
         {
-            // SchemaVersion=2 -> 3 昇格（同一世代・同一BaseSeqのベースエントリのみを安全更新）
+            bool enableWalChain = !walStat.Exists || walLines == 0 || currentWalChainedMode;
             WriteCurrentSchemaBaseFileStrictUnlocked(
                 baseGen, baseSeq, rawEntries, countAsCompaction: false,
                 strictUntrackedExistingProtection: strictUntrackedProtection,
-                initializationPending: false);
+                initializationPending: false,
+                requireWalHashChain: enableWalChain);
+            requireWalHashChain = enableWalChain;
+            if (enableWalChain) currentWalChainedMode = true;
             baseStat = StatFileStrict(p);
         }
 
@@ -2145,7 +2218,8 @@ internal static class DownloadPathOwnershipMap
         _cachedStaleWalBlocksAppend = staleWalBlocksAppend;
         _cachedStrictUntrackedProtection = strictUntrackedProtection;
         _cachedWalChainHash = currentWalChainHash;
-        _cachedWalChainedMode = currentWalChainedMode;
+        _cachedWalChainedMode = currentWalChainedMode || requireWalHashChain;
+        _cachedRequireWalHashChain = requireWalHashChain;
         ResetCachedWalPrefixHasher(loadedCurrentGenWalBytes);
         _cachedIndex = index;
 
@@ -2220,7 +2294,8 @@ internal static class DownloadPathOwnershipMap
         _cachedWalLineCount = 0;
         _cachedStaleWalBlocksAppend = !oldWalDeleted;
         _cachedWalChainHash = ComputeWalGenesisHash(nextGen, nextBaseSeq);
-        _cachedWalChainedMode = false;
+        _cachedWalChainedMode = true;
+        _cachedRequireWalHashChain = true;
         ResetCachedWalPrefixHasher(null);
         _cachedIndex = updatedIndex;
 
@@ -2321,6 +2396,7 @@ internal static class DownloadPathOwnershipMap
                                 {
                                     _cachedWalChainHash = ComputeWalGenesisHash(_cachedGeneration, _cachedBaseSeq);
                                 }
+                                if (_cachedRequireWalHashChain) _cachedWalChainedMode = true;
                                 ApplyWalBytesStrict(_cachedIndex!, buf, wal, _cachedGeneration, ref _cachedCurrentSeq, ref _cachedWalLineCount, ref _cachedWalChainHash, ref _cachedWalChainedMode);
                                 _cachedWalPrefixHasher ??= IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
                                 _cachedWalPrefixHasher.AppendData(buf);
@@ -2400,6 +2476,8 @@ internal static class DownloadPathOwnershipMap
         _cachedBaseExists = baseStat.Exists;
         _cachedBaseLength = baseStat.Length;
         _cachedBaseWriteTicks = baseStat.WriteTicks;
+        _cachedRequireWalHashChain = true;
+        _cachedWalChainedMode = true;
     }
 
     private static void AppendWalRecordStrictUnlocked(DownloadOwnershipIndex index, DownloadOwnershipWalRecord rec)
@@ -2515,7 +2593,8 @@ internal static class DownloadPathOwnershipMap
         _cachedWalLineCount = 0;
         _cachedStaleWalBlocksAppend = !oldWalDeleted;
         _cachedWalChainHash = ComputeWalGenesisHash(nextGen, nextBaseSeq);
-        _cachedWalChainedMode = false;
+        _cachedWalChainedMode = true;
+        _cachedRequireWalHashChain = true;
         ResetCachedWalPrefixHasher(null);
 
         if (!oldWalDeleted && throwIfWalDeleteFails)
@@ -3127,20 +3206,62 @@ public class FtpTransferEngine : IAsyncDisposable
             return true;
         }
 
+        // P2-03: 不可逆な削除・復元リネームを開始する前に、関連する全候補（MAIN / OLD / TEMP / CUR / CUR履歴）の状態を一括確認する
+        var mainEx = await ops.CheckExistsThreeStateAsync(entry.RemotePath, false, ct);
+        var oldEx = string.IsNullOrEmpty(entry.OldRemotePath)
+            ? RemoteFileExistence.NotFound
+            : await ops.CheckExistsThreeStateAsync(entry.OldRemotePath, true, ct);
+        var tmpEx = string.IsNullOrEmpty(entry.TempRemotePath)
+            ? RemoteFileExistence.NotFound
+            : await ops.CheckExistsThreeStateAsync(entry.TempRemotePath, true, ct);
+        var curStagedEx = string.IsNullOrEmpty(entry.StagedCurrentMainRemotePath)
+            ? RemoteFileExistence.NotFound
+            : await ops.CheckExistsThreeStateAsync(entry.StagedCurrentMainRemotePath, true, ct);
+
+        var historyStates = new List<(string Path, RemoteFileExistence State)>();
+        if (entry.StagedCurrentMainHistory != null)
+        {
+            foreach (string hp in entry.StagedCurrentMainHistory.Where(x => !string.IsNullOrWhiteSpace(x)).Distinct(StringComparer.Ordinal))
+            {
+                historyStates.Add((hp, await ops.CheckExistsThreeStateAsync(hp, true, ct)));
+            }
+        }
+
+        bool anyDirectoryConflict =
+            mainEx == RemoteFileExistence.DirectoryConflict ||
+            oldEx == RemoteFileExistence.DirectoryConflict ||
+            tmpEx == RemoteFileExistence.DirectoryConflict ||
+            curStagedEx == RemoteFileExistence.DirectoryConflict ||
+            historyStates.Any(h => h.State == RemoteFileExistence.DirectoryConflict);
+
+        if (anyDirectoryConflict)
+        {
+            entry.State = UploadJournalState.ManualReviewRequired;
+            entry.Note = $"自動復旧前の全候補確認で通常ファイル以外（ディレクトリ衝突）を検出したため、削除・復元を一切実行せず手動確認待ちとしました (main={mainEx}, old={oldEx}, tmp={tmpEx}, cur={curStagedEx})。";
+            UploadRecoveryJournal.UpsertStrict(entry);
+            log($"[自動復旧保留・ディレクトリ衝突] {entry.RemotePath}: {entry.Note}");
+            return false;
+        }
+
+        bool anyUnknown =
+            mainEx == RemoteFileExistence.Unknown ||
+            oldEx == RemoteFileExistence.Unknown ||
+            tmpEx == RemoteFileExistence.Unknown ||
+            curStagedEx == RemoteFileExistence.Unknown ||
+            historyStates.Any(h => h.State == RemoteFileExistence.Unknown);
+
+        if (anyUnknown)
+        {
+            log($"[自動復旧保留] 全候補の状態を確定できないため削除・復元を実行せずジャーナルを保持します: {entry.RemotePath} (main={mainEx}, old={oldEx}, tmp={tmpEx}, cur={curStagedEx})");
+            return false;
+        }
+
         bool mainStateConfirmed = false;
         bool oldStateResolved = string.IsNullOrEmpty(entry.OldRemotePath);
         bool tempStateResolved = string.IsNullOrEmpty(entry.TempRemotePath);
 
         if (entry.State == UploadJournalState.ManualRestoreStaging)
         {
-            var mainEx = await ops.CheckExistsThreeStateAsync(entry.RemotePath, false, ct);
-            var oldEx = string.IsNullOrEmpty(entry.OldRemotePath)
-                ? RemoteFileExistence.NotFound
-                : await ops.CheckExistsThreeStateAsync(entry.OldRemotePath, true, ct);
-            var curStagedEx = string.IsNullOrEmpty(entry.StagedCurrentMainRemotePath)
-                ? RemoteFileExistence.NotFound
-                : await ops.CheckExistsThreeStateAsync(entry.StagedCurrentMainRemotePath, true, ct);
-
             if (mainEx == RemoteFileExistence.NotFound && curStagedEx == RemoteFileExistence.Exists)
             {
                 await ops.RenameAsync(entry.StagedCurrentMainRemotePath, entry.RemotePath, ct);
@@ -3158,7 +3279,7 @@ public class FtpTransferEngine : IAsyncDisposable
             else
             {
                 entry.State = UploadJournalState.ManualReviewRequired;
-                entry.Note = $"ManualRestoreStaging 状態の自動判定ができないため保護しました (main={mainEx}, old={oldEx}, stagedCur={curStagedEx})。";
+                entry.Note = $"ManualRestoreStaging 状態の自動判定ができないため保護しました (main={mainEx}, old={oldEx}, tmp={tmpEx}, stagedCur={curStagedEx})。";
                 UploadRecoveryJournal.UpsertStrict(entry);
             }
             return false;
@@ -3166,9 +3287,6 @@ public class FtpTransferEngine : IAsyncDisposable
 
         if (entry.State == UploadJournalState.DirectSwapPending)
         {
-            var tmpEx = await ops.CheckExistsThreeStateAsync(entry.TempRemotePath, true, ct);
-            var mainEx = await ops.CheckExistsThreeStateAsync(entry.RemotePath, false, ct);
-
             if (tmpEx == RemoteFileExistence.Exists && mainEx == RemoteFileExistence.Exists)
             {
                 await ops.EnsureRemoteFileDeletedStrictAsync(entry.TempRemotePath, "一時ファイル", true, ct);
@@ -3194,28 +3312,20 @@ public class FtpTransferEngine : IAsyncDisposable
             return false;
         }
 
-        // 退避ファイル (.ftpdxold) と本ファイルの厳格検証（4状態対応）
+        // 手動復旧の退避カレント(.ftpdxcur)が記録されている場合は、いかなる自動削除も実行する前に手動確認待ちへ保護する
+        if (!string.IsNullOrEmpty(entry.StagedCurrentMainRemotePath) ||
+            (entry.StagedCurrentMainHistory != null && entry.StagedCurrentMainHistory.Count > 0))
+        {
+            entry.State = UploadJournalState.ManualReviewRequired;
+            entry.Note = "手動復旧時の退避ファイル(.ftpdxcur)が記録されているため、手動確認待ちとして保護しました。";
+            UploadRecoveryJournal.UpsertStrict(entry);
+            log($"[自動復旧保留・要確認] {entry.RemotePath}: {entry.Note}");
+            return false;
+        }
+
+        // 退避ファイル (.ftpdxold) と本ファイルの復旧判定（全候補事前検証済み）
         if (!oldStateResolved)
         {
-            var oldEx = await ops.CheckExistsThreeStateAsync(entry.OldRemotePath, true, ct);
-            var mainEx = await ops.CheckExistsThreeStateAsync(entry.RemotePath, false, ct);
-
-            // P1-01: DirectoryConflict は絶対に変更操作せず手動確認待ちへ保護する
-            if (oldEx == RemoteFileExistence.DirectoryConflict || mainEx == RemoteFileExistence.DirectoryConflict)
-            {
-                entry.State = UploadJournalState.ManualReviewRequired;
-                entry.Note = $"リモートパスに通常ファイル以外（ディレクトリ衝突）が検出されたため自動復元・削除を停止し手動確認待ちとしました (main={mainEx}, old={oldEx})。";
-                UploadRecoveryJournal.UpsertStrict(entry);
-                log($"[自動復旧保留・ディレクトリ衝突] {entry.RemotePath}: {entry.Note}");
-                return false;
-            }
-
-            if (oldEx == RemoteFileExistence.Unknown || mainEx == RemoteFileExistence.Unknown)
-            {
-                log($"[自動復旧保留] リモート状態が確定できないためジャーナルを保持します: {entry.RemotePath} (main={mainEx}, old={oldEx})");
-                return false;
-            }
-
             if (entry.State is UploadJournalState.Swapped or UploadJournalState.OldCleanupPending)
             {
                 if (mainEx == RemoteFileExistence.Exists)
@@ -3233,13 +3343,10 @@ public class FtpTransferEngine : IAsyncDisposable
                     mainStateConfirmed = true;
                     if (oldEx == RemoteFileExistence.Exists)
                     {
-                        await ops.DeleteFileAsync(entry.OldRemotePath, ct);
-                        var verifyOldGone = await ops.CheckExistsThreeStateAsync(entry.OldRemotePath, true, ct);
-                        oldStateResolved = verifyOldGone == RemoteFileExistence.NotFound;
-                        if (oldStateResolved)
-                        {
-                            log($"[自動復旧完了] 切替済みアップロードの旧退避ファイルを清掃しました: {entry.OldRemotePath}");
-                        }
+                        // P2-05: 厳格削除関数(事前存在・種類確認＋削除後確認)を共通利用
+                        await ops.EnsureRemoteFileDeletedStrictAsync(entry.OldRemotePath, "旧退避ファイル", true, ct);
+                        oldStateResolved = true;
+                        log($"[自動復旧完了] 切替済みアップロードの旧退避ファイルを清掃しました: {entry.OldRemotePath}");
                     }
                     else
                     {
@@ -3296,19 +3403,11 @@ public class FtpTransferEngine : IAsyncDisposable
             }
         }
 
-        if (!string.IsNullOrEmpty(entry.StagedCurrentMainRemotePath) ||
-            (entry.StagedCurrentMainHistory != null && entry.StagedCurrentMainHistory.Count > 0))
-        {
-            entry.State = UploadJournalState.ManualReviewRequired;
-            entry.Note = "手動復旧時の退避ファイル(.ftpdxcur)が記録されているため、手動確認待ちとして保護しました。";
-            UploadRecoveryJournal.UpsertStrict(entry);
-            log($"[自動復旧保留・要確認] {entry.RemotePath}: {entry.Note}");
-            return false;
-        }
-
         if (!mainStateConfirmed || !tempStateResolved)
         {
-            var mainCheck = await ops.CheckExistsThreeStateAsync(entry.RemotePath, false, ct);
+            var mainCheck = mainStateConfirmed
+                ? RemoteFileExistence.Exists
+                : await ops.CheckExistsThreeStateAsync(entry.RemotePath, false, ct);
             if (mainCheck == RemoteFileExistence.DirectoryConflict)
             {
                 entry.State = UploadJournalState.ManualReviewRequired;
@@ -3320,15 +3419,6 @@ public class FtpTransferEngine : IAsyncDisposable
             if (mainCheck == RemoteFileExistence.Unknown)
             {
                 log($"[自動復旧保留] 本ファイルの存在確認が不確定のため一時ファイルを削除せず保持します: {entry.RemotePath}");
-                return false;
-            }
-
-            var tmpEx = string.IsNullOrEmpty(entry.TempRemotePath)
-                ? RemoteFileExistence.NotFound
-                : await ops.CheckExistsThreeStateAsync(entry.TempRemotePath, true, ct);
-            if (tmpEx is RemoteFileExistence.Unknown or RemoteFileExistence.DirectoryConflict)
-            {
-                log($"[自動復旧保留] 一時ファイルの状態が確定できないためジャーナルを保持します (状態={tmpEx}): {entry.TempRemotePath}");
                 return false;
             }
 
@@ -4051,6 +4141,26 @@ public class FtpTransferEngine : IAsyncDisposable
             }
             if (client != null) try { await client.DisposeAsync(); } catch { }
         }
+    }
+
+    /// <summary>
+    /// P2-05: すべての内部一時／旧退避ファイル清掃で共通利用する「削除前存在・種類確認＋削除後不存在確認」コア。
+    /// Exists の場合のみ DeleteFile を呼び出し、NotFound は削除せず true、DirectoryConflict / Unknown は削除せず false を返す。
+    /// </summary>
+    internal static async Task<bool> TryDeleteManagedFileStrictCoreAsync(
+        Func<string, bool, CancellationToken, Task<RemoteFileExistence>> checkExistsAsync,
+        Func<string, CancellationToken, Task> deleteFileAsync,
+        string remotePath,
+        CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(remotePath)) return true;
+        var exState = await checkExistsAsync(remotePath, true, ct);
+        if (exState == RemoteFileExistence.NotFound) return true;
+        if (exState != RemoteFileExistence.Exists) return false;
+
+        await deleteFileAsync(remotePath, ct);
+        var verifyGone = await checkExistsAsync(remotePath, true, ct);
+        return verifyGone == RemoteFileExistence.NotFound;
     }
 
     private static async Task EnsureRemoteFileDeletedStrictAsync(
@@ -4872,8 +4982,11 @@ public class FtpTransferEngine : IAsyncDisposable
                     {
                         string leafName = Path.GetFileName(path.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
                         string remPath = string.IsNullOrWhiteSpace(leafName) ? cleanRemoteBase : $"{cleanRemoteBase}/{leafName}";
+                        var errKind = Directory.Exists(path)
+                            ? TransferJobKind.DirectoryScan
+                            : (File.Exists(path) ? TransferJobKind.FileTransfer : TransferJobKind.MissingLocalPath);
                         scanErrors.Add(new FailedTransferItem(
-                            new TransferJob(remPath, path, 0, true, Directory.Exists(path) ? TransferJobKind.DirectoryScan : TransferJobKind.FileTransfer, path),
+                            new TransferJob(remPath, path, 0, true, errKind, path),
                             ex.Message, DateTime.Now, siteKey, activeConn?.Host ?? "", activeConn?.Port ?? 0, activeConn?.User ?? "", activeSessionId));
                         continue;
                     }
@@ -4941,7 +5054,7 @@ public class FtpTransferEngine : IAsyncDisposable
                         string leafName = Path.GetFileName(path.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
                         string remPath = string.IsNullOrWhiteSpace(leafName) ? cleanRemoteBase : $"{cleanRemoteBase}/{leafName}";
                         scanErrors.Add(new FailedTransferItem(
-                            new TransferJob(remPath, path, 0, true, TransferJobKind.FileTransfer, Path.GetDirectoryName(path) ?? ""),
+                            new TransferJob(remPath, path, 0, true, TransferJobKind.MissingLocalPath, Path.GetDirectoryName(path) ?? ""),
                             $"送信元のローカルファイルまたはフォルダが見つかりません（探索開始前に移動・削除された可能性があります）: {path}",
                             DateTime.Now, siteKey, activeConn?.Host ?? "", activeConn?.Port ?? 0, activeConn?.User ?? "", activeSessionId));
                     }
@@ -5662,8 +5775,11 @@ public class FtpTransferEngine : IAsyncDisposable
                         string leafName = Path.GetFileName(path.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
                         string remPath = string.IsNullOrWhiteSpace(leafName) ? cleanRemoteBase : $"{cleanRemoteBase}/{leafName}";
                         log($"[セキュリティ除外] {ex.Message}");
+                        var errKind = Directory.Exists(path)
+                            ? TransferJobKind.DirectoryScan
+                            : (File.Exists(path) ? TransferJobKind.FileTransfer : TransferJobKind.MissingLocalPath);
                         errors.Add(new FailedTransferItem(
-                            new TransferJob(remPath, path, 0, true, Directory.Exists(path) ? TransferJobKind.DirectoryScan : TransferJobKind.FileTransfer, path),
+                            new TransferJob(remPath, path, 0, true, errKind, path),
                             ex.Message, DateTime.Now, siteKey, connInfoSnapshot.Host, connInfoSnapshot.Port, connInfoSnapshot.User, sessionId));
                         continue;
                     }
@@ -5713,7 +5829,7 @@ public class FtpTransferEngine : IAsyncDisposable
                         string msg = $"送信元のローカルファイルまたはフォルダが見つかりません（探索開始前に移動・削除された可能性があります）: {path}";
                         log($"[探索エラー] {msg}");
                         errors.Add(new FailedTransferItem(
-                            new TransferJob(remPath, path, 0, true, TransferJobKind.FileTransfer, Path.GetDirectoryName(path) ?? ""),
+                            new TransferJob(remPath, path, 0, true, TransferJobKind.MissingLocalPath, Path.GetDirectoryName(path) ?? ""),
                             msg, DateTime.Now, siteKey, connInfoSnapshot.Host, connInfoSnapshot.Port, connInfoSnapshot.User, sessionId));
                     }
                 }
@@ -5739,6 +5855,12 @@ public class FtpTransferEngine : IAsyncDisposable
                         try { len = new FileInfo(remP).Length; } catch { }
                         canceled.Add(new FailedTransferItem(
                             new TransferJob(remTarget, remP, len, true, TransferJobKind.FileTransfer, Path.GetDirectoryName(remP) ?? ""),
+                            "ローカル探索キャンセルにより未実行", DateTime.Now, siteKey, connInfoSnapshot.Host, connInfoSnapshot.Port, connInfoSnapshot.User, sessionId, IsCanceledIncomplete: true));
+                    }
+                    else
+                    {
+                        canceled.Add(new FailedTransferItem(
+                            new TransferJob(remTarget, remP, 0, true, TransferJobKind.MissingLocalPath, Path.GetDirectoryName(remP) ?? ""),
                             "ローカル探索キャンセルにより未実行", DateTime.Now, siteKey, connInfoSnapshot.Host, connInfoSnapshot.Port, connInfoSnapshot.User, sessionId, IsCanceledIncomplete: true));
                     }
                 }
@@ -5865,8 +5987,9 @@ public class FtpTransferEngine : IAsyncDisposable
     /// DirectoryScan 種別の失敗ジョブはフォルダ探索から正しくやり直す。
     /// </summary>
     /// <summary>
-    /// P2-05: 探索開始前に消失して FileTransfer として記録されたローカルパスが、
-    /// 再試行時にフォルダとして復元されていた場合は自動的に DirectoryScan へ昇格して再探索可能にする。
+    /// P1-02: 探索開始前に消失して種類不明(MissingLocalPath)として記録されたローカルパスのみ、
+    /// 再試行時にフォルダとして復元されていた場合に DirectoryScan へ昇格して再探索可能にする。
+    /// 元々通常ファイル(FileTransfer)として選択されたジョブは、同名フォルダに変化していても絶対に DirectoryScan へ昇格しない。
     /// </summary>
     internal static (List<FailedTransferItem> FileItems, List<FailedTransferItem> DirScanItems) PartitionRetryItems(
         IReadOnlyList<FailedTransferItem> itemsToRetry)
@@ -5880,9 +6003,13 @@ public class FtpTransferEngine : IAsyncDisposable
             {
                 dirScanItems.Add(item);
             }
-            else if (item.Job.IsUpload && Directory.Exists(item.Job.LocalPath))
+            else if (item.Job.IsUpload && item.Job.Kind == TransferJobKind.MissingLocalPath && Directory.Exists(item.Job.LocalPath))
             {
                 dirScanItems.Add(item with { Job = item.Job with { Kind = TransferJobKind.DirectoryScan } });
+            }
+            else if (item.Job.IsUpload && item.Job.Kind == TransferJobKind.MissingLocalPath && File.Exists(item.Job.LocalPath))
+            {
+                fileItems.Add(item with { Job = item.Job with { Kind = TransferJobKind.FileTransfer } });
             }
             else
             {
@@ -5891,6 +6018,20 @@ public class FtpTransferEngine : IAsyncDisposable
         }
 
         return (fileItems, dirScanItems);
+    }
+
+    internal static void ValidateUploadSourceFilePath(string localPath)
+    {
+        if (Directory.Exists(localPath))
+        {
+            throw new NonRetryableTransferException(
+                SafeUploadOutcome.RecoveryRequired,
+                $"当初は通常ファイルとして選択された送信元パスが現在はフォルダに変化しているため、意図しないフォルダ全体送信を防ぐ目的で再試行を停止しました: {localPath}");
+        }
+        if (!File.Exists(localPath))
+        {
+            throw new FileNotFoundException($"送信元ローカルファイルが見つかりません: {localPath}", localPath);
+        }
     }
 
     public async Task<TransferResult> RetryFailedItemsAsync(
@@ -6234,6 +6375,37 @@ public class FtpTransferEngine : IAsyncDisposable
         return RemoteFileExistence.NotFound;
     }
 
+    /// <summary>
+    /// P2-04: MLST 非対応サーバーにおける存在・種類・サイズ情報の統合判定。
+    /// SIZE の成功(>=0)だけで通常ファイル(Exists)と確定せず、DirectoryExists および LIST のオブジェクト種別を優先判定する。
+    /// LIST で通常ファイルと確認できないユーザー対象は SIZE>=0 でも安全側(Unknown)とする。
+    /// </summary>
+    internal static RemoteFileExistence ResolveNonMlstFileExistence(
+        RemoteFileExistence listVerdict,
+        bool directoryExists,
+        long sizeResult,
+        bool fileExistsResult,
+        bool isManagedInternalTempFile)
+    {
+        if (directoryExists && !isManagedInternalTempFile)
+        {
+            return RemoteFileExistence.DirectoryConflict;
+        }
+        if (listVerdict != RemoteFileExistence.NotFound)
+        {
+            return listVerdict;
+        }
+        if (sizeResult >= 0 || fileExistsResult)
+        {
+            if (isManagedInternalTempFile && sizeResult >= 0 && !directoryExists)
+            {
+                return RemoteFileExistence.Exists;
+            }
+            return RemoteFileExistence.Unknown;
+        }
+        return RemoteFileExistence.NotFound;
+    }
+
     private static async Task<RemoteFileExistence> CheckRemoteFileExistsThreeStateAsync(
         AsyncFtpClient client,
         string remotePath,
@@ -6265,6 +6437,23 @@ public class FtpTransferEngine : IAsyncDisposable
             }
         }
 
+        // P2-04: MLST 非対応時は SIZE コマンドだけで通常ファイルと確定せず、DirectoryExists と LIST による種別確認を必ず通す
+        bool directoryExists = false;
+        try
+        {
+            directoryExists = await client.DirectoryExists(remotePath, ct);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch { }
+
+        if (directoryExists)
+        {
+            return RemoteFileExistence.DirectoryConflict;
+        }
+
         bool fileExists = false;
         try
         {
@@ -6279,7 +6468,6 @@ public class FtpTransferEngine : IAsyncDisposable
             return RemoteFileExistence.Unknown;
         }
 
-        // RFC 3659 準拠サーバーでは SIZE は通常ファイルのみ成功(>=0)し、ディレクトリは 550 を返す
         long sz = -1;
         try
         {
@@ -6290,28 +6478,6 @@ public class FtpTransferEngine : IAsyncDisposable
             throw;
         }
         catch { }
-
-        if (sz >= 0)
-        {
-            return RemoteFileExistence.Exists;
-        }
-
-        // P1-02: SIZE < 0 の場合、同名ディレクトリの可能性を確実に検査（FileExists がディレクトリに true を返すサーバー対策も含む）
-        if (!isManagedInternalTempFile)
-        {
-            try
-            {
-                if (await client.DirectoryExists(remotePath, ct))
-                {
-                    return RemoteFileExistence.DirectoryConflict;
-                }
-            }
-            catch (OperationCanceledException)
-            {
-                throw;
-            }
-            catch { }
-        }
 
         // 親ディレクトリ一覧(LIST/MLSD)でファイル種別・不存在を厳格検証
         string currentTarget = remotePath;
@@ -6326,15 +6492,11 @@ public class FtpTransferEngine : IAsyncDisposable
             {
                 var listing = await client.GetListing(parentDir, FtpListOption.Auto | FtpListOption.AllFiles, ct);
                 var listVerdict = ClassifyRemoteListingEntriesForFile(listing, childName, depth, isManagedInternalTempFile, supportsMlst);
-                if (listVerdict != RemoteFileExistence.NotFound)
+                if (depth == 0)
                 {
-                    return listVerdict;
+                    return ResolveNonMlstFileExistence(listVerdict, directoryExists, sz, fileExists, isManagedInternalTempFile);
                 }
-                if (depth == 0 && fileExists)
-                {
-                    return isManagedInternalTempFile ? RemoteFileExistence.Exists : RemoteFileExistence.Unknown;
-                }
-                return RemoteFileExistence.NotFound;
+                return listVerdict != RemoteFileExistence.NotFound ? listVerdict : RemoteFileExistence.NotFound;
             }
             catch (OperationCanceledException)
             {
@@ -6894,6 +7056,16 @@ public class FtpTransferEngine : IAsyncDisposable
             ManifestSyncRoot: manifestSyncRoot, UsedBackupLocalPaths: usedBackupPaths);
     }
 
+    internal static long TryExtractTempFileSizeFromListing(IReadOnlyList<FtpListItem> listing, string tempName)
+    {
+        var entry = listing.FirstOrDefault(x => string.Equals(x.Name, tempName, StringComparison.Ordinal));
+        if (entry != null && entry.Type == FtpObjectType.File && entry.Size >= 0)
+        {
+            return entry.Size;
+        }
+        return -2;
+    }
+
     private static async Task<long> VerifyUploadedTempFileSizeAsync(
         AsyncFtpClient client,
         string remoteDir,
@@ -6908,13 +7080,12 @@ public class FtpTransferEngine : IAsyncDisposable
         catch (OperationCanceledException) { throw; }
         catch { }
 
-        // SIZE 非対応サーバーはディレクトリ一覧から一時ファイルのサイズを取得して整合性を検証する
+        // SIZE 非対応サーバーはディレクトリ一覧から通常ファイル(FtpObjectType.File)に限定して一時ファイルサイズを検証
         try
         {
             string tempName = tempRemote[(tempRemote.LastIndexOf('/') + 1)..];
-            var listing = await client.GetListing(remoteDir, FtpListOption.Auto, ct);
-            var entry = listing.FirstOrDefault(x => string.Equals(x.Name, tempName, StringComparison.Ordinal));
-            if (entry != null) return entry.Size;
+            var listing = await client.GetListing(remoteDir, FtpListOption.Auto | FtpListOption.AllFiles, ct);
+            return TryExtractTempFileSizeFromListing(listing, tempName);
         }
         catch (OperationCanceledException) { throw; }
         catch { }
@@ -7024,9 +7195,12 @@ public class FtpTransferEngine : IAsyncDisposable
             {
                 try
                 {
-                    await client.DeleteFile(oldRem, tok);
-                    var verifyOld = await CheckRemoteFileExistsThreeStateAsync(client, oldRem, tok, isManagedInternalTempFile: true);
-                    return verifyOld == RemoteFileExistence.NotFound;
+                    // P2-05: 旧退避ファイル清掃でも削除前に存在・種類を厳格確認
+                    return await TryDeleteManagedFileStrictCoreAsync(
+                        (path, isInternal, t) => CheckRemoteFileExistsThreeStateAsync(client, path, t, isManagedInternalTempFile: isInternal),
+                        (path, t) => client.DeleteFile(path, t),
+                        oldRem,
+                        tok);
                 }
                 catch { return false; }
             },
@@ -7689,9 +7863,15 @@ public class FtpTransferEngine : IAsyncDisposable
         {
             try
             {
-                await existingClient.DeleteFile(tempRemote, CancellationToken.None);
-                var verify = await CheckRemoteFileExistsThreeStateAsync(existingClient, tempRemote, CancellationToken.None, isManagedInternalTempFile: true);
-                if (verify == RemoteFileExistence.NotFound) return true;
+                // P2-05: 既存接続上の一時ファイル清掃でも削除前に存在・種類を厳格確認
+                if (await TryDeleteManagedFileStrictCoreAsync(
+                        (path, isInternal, t) => CheckRemoteFileExistsThreeStateAsync(existingClient, path, t, isManagedInternalTempFile: isInternal),
+                        (path, t) => existingClient.DeleteFile(path, t),
+                        tempRemote,
+                        CancellationToken.None))
+                {
+                    return true;
+                }
             }
             catch { }
         }
@@ -7701,15 +7881,11 @@ public class FtpTransferEngine : IAsyncDisposable
         {
             cleanClient = CreateClient(connInfo);
             await ConnectClientAsync(cleanClient, connInfo, profile, CancellationToken.None, lockedEnc);
-            var exState = await CheckRemoteFileExistsThreeStateAsync(cleanClient, tempRemote, CancellationToken.None, isManagedInternalTempFile: true);
-            if (exState == RemoteFileExistence.NotFound) return true;
-            if (exState == RemoteFileExistence.Exists)
-            {
-                await cleanClient.DeleteFile(tempRemote, CancellationToken.None);
-                var verify = await CheckRemoteFileExistsThreeStateAsync(cleanClient, tempRemote, CancellationToken.None, isManagedInternalTempFile: true);
-                return verify == RemoteFileExistence.NotFound;
-            }
-            return false;
+            return await TryDeleteManagedFileStrictCoreAsync(
+                (path, isInternal, t) => CheckRemoteFileExistsThreeStateAsync(cleanClient, path, t, isManagedInternalTempFile: isInternal),
+                (path, t) => cleanClient.DeleteFile(path, t),
+                tempRemote,
+                CancellationToken.None);
         }
         catch
         {
@@ -8172,10 +8348,7 @@ public class FtpTransferEngine : IAsyncDisposable
                             {
                                 if (job.IsUpload)
                                 {
-                                    if (!File.Exists(job.LocalPath))
-                                    {
-                                        throw new FileNotFoundException($"送信元ローカルファイルが見つかりません: {job.LocalPath}", job.LocalPath);
-                                    }
+                                    ValidateUploadSourceFilePath(job.LocalPath);
                                     ValidateNoReparsePointFromRoot(job.LocalPath);
 
                                     // 転送前の事前上書き確認（無駄な大容量アップロードを避ける）

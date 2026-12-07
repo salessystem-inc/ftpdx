@@ -1,3 +1,18 @@
+## [v0.7.23] - 2026-12-08
+
+### Security & Critical Fixes (All 2 P1 Findings)
+- **[P1-01] Fixed persistence order during `SchemaVersion = 2` legacy recovery so mid-recovery crashes can never drop `StrictUntrackedExistingProtection` (`FtpTransferEngine.cs`)**:
+  - Across both WAL-present and WAL-absent recovery paths, persisted `SchemaVersion = 3` with `StrictUntrackedExistingProtection = true` and `InitializationPending = true` **before** writing `.gen` or deleting the old WAL, finalizing `InitializationPending = false` only after sidecar and WAL cleanup complete.
+- **[P1-02] Eliminated unintended folder-wide uploads when retrying a failed single-file upload (`FtpTransferEngine.cs`, `MainForm.cs`)**:
+  - Added `TransferJobKind.MissingLocalPath` for local paths already missing before scan. Restricted `PartitionRetryItems` directory-scan promotion strictly to `MissingLocalPath`; `FileTransfer` jobs replaced by a directory are never promoted and fail closed in `ValidateUploadSourceFilePath`.
+
+### Fixed & Improved (All 4 P2 Findings + Combinatorial `[Theory]` Regression Suite)
+- **[P2-03]** Verified ALL related candidates (`MAIN`, `OLD`, `TEMP`, `CUR`, and `StagedCurrentMainHistory`) upfront in `RecoverSinglePendingUploadCoreAsync` before executing any delete or rename, moving immediately to `ManualReviewRequired` on any `DirectoryConflict` and preserving without mutation on any `Unknown` (`FtpTransferEngine.cs`).
+- **[P2-04]** Separated `SIZE` from object-type verification via `ResolveNonMlstFileExistence` in `CheckRemoteFileExistsThreeStateAsync` (requiring `LIST` confirmation of `FtpObjectType.File` for non-MLST user targets even when `SIZE >= 0`) and required `FtpObjectType.File` in `TryExtractTempFileSizeFromListing` (`FtpTransferEngine.cs`).
+- **[P2-05]** Unified pre-delete existence & type verification (`TryDeleteManagedFileStrictCoreAsync`) across `DeleteOldAndVerifyGoneAsync`, `TryDeleteTempRemoteWithReconnectAsync` (both existing and fresh connections), and `RecoverSinglePendingUploadCoreAsync` (`FtpTransferEngine.cs`).
+- **[P2-06]** Persisted `RequireWalHashChain` inside `DownloadOwnershipBaseDocument` and bound it cryptographically into `PolicySha256`, rejecting all-unchained WALs starting at Seq 1 while maintaining backward compatibility with existing v0.7.20–v0.7.22 `SchemaVersion = 3` stores (`FtpTransferEngine.cs`).
+- **[Tests]** Added 8 test methods (including `[Theory]`/`[MemberData]` matrices covering all 16 rollback states, all 64 `Swapped` auto-recovery states, all 4 strict-cleanup states, and crash-point tests after every persistence step during WAL-present and WAL-absent Schema 2 recovery) to `tests/FTPDX.Tests/SafetyAndRecoveryTests.cs`.
+
 ## [v0.7.22] - 2026-12-08
 
 ### Security & Critical Fixes (All 2 P1 Findings)
