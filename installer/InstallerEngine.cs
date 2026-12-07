@@ -80,8 +80,283 @@ public sealed class InstallTransactionRecord
     public List<string> NewlyCreatedRelativeDirs { get; set; } = new();
 }
 
+public interface IWindowsIntegrationService
+{
+    string DesktopShortcutPath { get; }
+    string StartMenuFolderPath { get; }
+    string? GetStartupCommand();
+    void SetStartupCommand(string? command);
+    string? GetUninstallRegistryString(string valueName);
+    void RegisterUninstallEntry(
+        string installDir,
+        string installedExe,
+        string uninstallerPath,
+        long totalBytes,
+        string desktopLnk,
+        string startMenuDir);
+    void DeleteUninstallEntry();
+    void CreateShortcut(
+        string shortcutPath,
+        string targetPath,
+        string arguments,
+        string workingDir,
+        string description,
+        string iconPath);
+    bool IsAnyFtpdxProcessRunning();
+    bool IsAppRunningInDirectory(string installDir);
+}
+
+internal sealed class RealWindowsIntegrationService : IWindowsIntegrationService
+{
+    public string StartMenuFolderPath => Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.Programs),
+        InstallerEngine.AppName);
+
+    public string DesktopShortcutPath => Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory),
+        $"{InstallerEngine.AppName}.lnk");
+
+    public string? GetStartupCommand()
+    {
+        try
+        {
+            using var key = Registry.CurrentUser.OpenSubKey(RunKeyPath, writable: false);
+            return key?.GetValue(InstallerEngine.AppName) as string;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    public void SetStartupCommand(string? command)
+    {
+        try
+        {
+            using var key = Registry.CurrentUser.CreateSubKey(RunKeyPath, writable: true);
+            if (key == null) return;
+            if (!string.IsNullOrWhiteSpace(command))
+            {
+                key.SetValue(InstallerEngine.AppName, command, RegistryValueKind.String);
+            }
+            else
+            {
+                key.DeleteValue(InstallerEngine.AppName, throwOnMissingValue: false);
+            }
+        }
+        catch { }
+    }
+
+    public string? GetUninstallRegistryString(string valueName)
+    {
+        try
+        {
+            using var key = Registry.CurrentUser.OpenSubKey(UninstallKeyPath, writable: false);
+            return key?.GetValue(valueName) as string;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    public void RegisterUninstallEntry(
+        string installDir,
+        string installedExe,
+        string uninstallerPath,
+        long totalBytes,
+        string desktopLnk,
+        string startMenuDir)
+    {
+        using var key = Registry.CurrentUser.CreateSubKey(UninstallKeyPath, writable: true);
+        if (key == null) return;
+
+        int estimatedKb = (int)Math.Max(1, totalBytes / 1024);
+        key.SetValue("DisplayName", InstallerEngine.AppName, RegistryValueKind.String);
+        key.SetValue("DisplayVersion", InstallerEngine.AppVersion, RegistryValueKind.String);
+        key.SetValue("Publisher", InstallerEngine.Publisher, RegistryValueKind.String);
+        key.SetValue("URLInfoAbout", InstallerEngine.RepoUrl, RegistryValueKind.String);
+        key.SetValue("InstallLocation", installDir, RegistryValueKind.String);
+        key.SetValue("DisplayIcon", $"{installedExe},0", RegistryValueKind.String);
+        key.SetValue("UninstallString", $"\"{uninstallerPath}\" --uninstall", RegistryValueKind.String);
+        key.SetValue("QuietUninstallString", $"\"{uninstallerPath}\" --uninstall --quiet", RegistryValueKind.String);
+        key.SetValue("EstimatedSize", estimatedKb, RegistryValueKind.DWord);
+        key.SetValue("NoModify", 1, RegistryValueKind.DWord);
+        key.SetValue("NoRepair", 1, RegistryValueKind.DWord);
+        key.SetValue("FTPDX_DesktopShortcut", desktopLnk, RegistryValueKind.String);
+        key.SetValue("FTPDX_StartMenuDir", startMenuDir, RegistryValueKind.String);
+    }
+
+    public void DeleteUninstallEntry()
+    {
+        Registry.CurrentUser.DeleteSubKeyTree(UninstallKeyPath, throwOnMissingSubKey: false);
+    }
+
+    public void CreateShortcut(
+        string shortcutPath,
+        string targetPath,
+        string arguments,
+        string workingDir,
+        string description,
+        string iconPath)
+    {
+        if (Thread.CurrentThread.GetApartmentState() == ApartmentState.STA)
+        {
+            CreateShortcutCore(shortcutPath, targetPath, arguments, workingDir, description, iconPath);
+            return;
+        }
+
+        Exception? captured = null;
+        var staThread = new Thread(() =>
+        {
+            try
+            {
+                CreateShortcutCore(shortcutPath, targetPath, arguments, workingDir, description, iconPath);
+            }
+            catch (Exception ex)
+            {
+                captured = ex;
+            }
+        })
+        {
+            IsBackground = true
+        };
+        staThread.SetApartmentState(ApartmentState.STA);
+        staThread.Start();
+        staThread.Join();
+
+        if (captured != null)
+        {
+            throw new IOException($"Failed to create shortcut '{shortcutPath}': {captured.Message}", captured);
+        }
+    }
+
+    private static void CreateShortcutCore(
+        string shortcutPath,
+        string targetPath,
+        string arguments,
+        string workingDir,
+        string description,
+        string iconPath)
+    {
+        string? dir = Path.GetDirectoryName(shortcutPath);
+        if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+
+        Type? shellType = Type.GetTypeFromProgID("WScript.Shell");
+        if (shellType == null)
+        {
+            throw new InvalidOperationException("WScript.Shell is unavailable on this Windows system.");
+        }
+
+        object? shell = Activator.CreateInstance(shellType);
+        if (shell == null) return;
+
+        try
+        {
+            object? shortcut = shellType.InvokeMember(
+                "CreateShortcut",
+                BindingFlags.InvokeMethod,
+                null,
+                shell,
+                new object[] { shortcutPath });
+
+            if (shortcut == null) return;
+            try
+            {
+                Type scType = shortcut.GetType();
+                scType.InvokeMember("TargetPath", BindingFlags.SetProperty, null, shortcut, new object[] { targetPath });
+                scType.InvokeMember("Arguments", BindingFlags.SetProperty, null, shortcut, new object[] { arguments });
+                scType.InvokeMember("WorkingDirectory", BindingFlags.SetProperty, null, shortcut, new object[] { workingDir });
+                scType.InvokeMember("Description", BindingFlags.SetProperty, null, shortcut, new object[] { description });
+                scType.InvokeMember("IconLocation", BindingFlags.SetProperty, null, shortcut, new object[] { $"{iconPath},0" });
+                scType.InvokeMember("Save", BindingFlags.InvokeMethod, null, shortcut, null);
+            }
+            finally
+            {
+                Marshal.FinalReleaseComObject(shortcut);
+            }
+        }
+        finally
+        {
+            Marshal.FinalReleaseComObject(shell);
+        }
+    }
+
+    public bool IsAnyFtpdxProcessRunning()
+    {
+        try
+        {
+            var procs = Process.GetProcessesByName("FTPDX");
+            try
+            {
+                return procs.Length > 0;
+            }
+            finally
+            {
+                foreach (var p in procs)
+                {
+                    try { p.Dispose(); } catch { }
+                }
+            }
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    public bool IsAppRunningInDirectory(string installDir)
+    {
+        string targetExe = Path.GetFullPath(Path.Combine(installDir, "FTPDX.exe"));
+
+        try
+        {
+            foreach (var proc in Process.GetProcessesByName("FTPDX"))
+            {
+                try
+                {
+                    string? path = proc.MainModule?.FileName;
+                    if (!string.IsNullOrWhiteSpace(path) &&
+                        string.Equals(Path.GetFullPath(path), targetExe, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return true;
+                    }
+                }
+                catch { }
+                finally
+                {
+                    proc.Dispose();
+                }
+            }
+        }
+        catch { }
+
+        if (File.Exists(targetExe))
+        {
+            try
+            {
+                using var fs = new FileStream(targetExe, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+            }
+            catch (IOException)
+            {
+                return true;
+            }
+            catch (UnauthorizedAccessException)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+}
+
 public static class InstallerEngine
 {
+    private static readonly IWindowsIntegrationService DefaultWindowsIntegration = new RealWindowsIntegrationService();
+    internal static IWindowsIntegrationService? WindowsIntegrationOverride { get; set; }
+    private static IWindowsIntegrationService WinIntegration => WindowsIntegrationOverride ?? DefaultWindowsIntegration;
+
     private const string SetupProcessMutexName = @"Local\FTPDX.Setup.Lock";
 
     private static T ExecuteWithSetupLock<T>(bool isJapanese, Func<T> action)
@@ -115,7 +390,7 @@ public static class InstallerEngine
         }
     }
     public const string AppName = "FTPDX";
-    public const string AppVersion = "0.7.8";
+    public const string AppVersion = "0.7.9";
     private const int MaxPayloadEntries = 500;
     private const long MaxPayloadUncompressedBytes = 500L * 1024 * 1024; // 500MB
     public const string Publisher = "salessystem-inc";
@@ -136,6 +411,41 @@ public static class InstallerEngine
         ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), AppName)
         : UserDataDirOverride!;
 
+    private const string SharedRecoveryJournalMutexName = @"Local\FTPDX.RecoveryJournal.Lock";
+
+    private static T ExecuteWithRecoveryJournalLock<T>(Func<T> action)
+    {
+        string mutexName = string.IsNullOrWhiteSpace(UserDataDirOverride)
+            ? SharedRecoveryJournalMutexName
+            : $"Local\\FTPDX.RecoveryJournal.{Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(UserDataDirOverride!))).ToLowerInvariant()[..12]}";
+
+        using var mutex = new Mutex(false, mutexName);
+        bool acquired = false;
+        try
+        {
+            try
+            {
+                acquired = mutex.WaitOne(TimeSpan.FromSeconds(10));
+            }
+            catch (AbandonedMutexException)
+            {
+                acquired = true;
+            }
+            if (!acquired)
+            {
+                throw new TimeoutException("復旧ジャーナルの排他ロックを10秒以内に取得できませんでした。実行中の FTPDX を終了してから再試行してください。");
+            }
+            return action();
+        }
+        finally
+        {
+            if (acquired)
+            {
+                try { mutex.ReleaseMutex(); } catch { }
+            }
+        }
+    }
+
     private static bool IsRecoveryJournalProtectedFileName(string fileName)
     {
         return fileName.Equals("recovery_journal.json", StringComparison.OrdinalIgnoreCase) ||
@@ -144,11 +454,23 @@ public static class InstallerEngine
                fileName.StartsWith("recovery_journal.json.corrupt.", StringComparison.OrdinalIgnoreCase);
     }
 
+    private static bool HasAnyRecoveryJournalFiles(string dir)
+    {
+        if (!Directory.Exists(dir)) return false;
+        return Directory.EnumerateFiles(dir).Any(f => IsRecoveryJournalProtectedFileName(Path.GetFileName(f)));
+    }
+
     /// <summary>
-    /// P1-04: アンインストール前に %AppData%\FTPDX 配下の復旧ジャーナルを検査し、
-    /// 未解決エントリまたは破損・読取不能ジャーナルが存在する場合は保護対象として報告する。
+    /// P1-02 / P1-03: 復旧ジャーナルの共通排他ロック下で厳格検証を行う。
+    /// ・SchemaVersion / Generation / EntriesSha256(非空64桁Hex + 空配列時の実ハッシュ一致) / 世代サイドカー逆行をすべて検証
+    /// ・未解決エントリ、破損、ハッシュ不一致、世代不整合のいずれかがあれば必ず保護対象として報告する
     /// </summary>
     public static RecoveryJournalCheckResult CheckPendingRecoveryJournal(bool isJapanese)
+    {
+        return ExecuteWithRecoveryJournalLock(() => CheckPendingRecoveryJournalUnlocked(isJapanese));
+    }
+
+    private static RecoveryJournalCheckResult CheckPendingRecoveryJournalUnlocked(bool isJapanese)
     {
         var hosts = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         try
@@ -165,9 +487,25 @@ public static class InstallerEngine
             bool hasCorrupt = Directory.EnumerateFiles(dir, "recovery_journal.json.corrupt.*").Any();
 
             bool primaryExists = File.Exists(jPath);
+            bool hasSidecar = File.Exists(genPath);
+            long? sidecarGen = null;
+
+            if (hasSidecar)
+            {
+                string rawGen = File.ReadAllText(genPath, Encoding.UTF8).Trim();
+                if (!long.TryParse(rawGen, out long parsedGen) || parsedGen < 1)
+                {
+                    string warn = isJapanese
+                        ? "復旧ジャーナル世代ファイル(recovery_journal.gen)が破損しているため、すべての復旧ジャーナルファイルを自動保護します。"
+                        : "Recovery journal generation sidecar (recovery_journal.gen) is corrupt; all recovery journal files will be preserved.";
+                    return new RecoveryJournalCheckResult(true, 1, new List<string>(), warn);
+                }
+                sidecarGen = parsedGen;
+            }
+
             if (!primaryExists)
             {
-                if (File.Exists(bakPath) || File.Exists(genPath) || hasCorrupt)
+                if (File.Exists(bakPath) || hasSidecar || hasCorrupt)
                 {
                     string warn = isJapanese
                         ? "復旧ジャーナルの関連ファイル(.bak/.gen/.corrupt)が検出されたため、データ保護のため削除対象から除外します。"
@@ -180,14 +518,67 @@ public static class InstallerEngine
             string json = File.ReadAllText(jPath, Encoding.UTF8);
             using var doc = JsonDocument.Parse(json);
             JsonElement entriesElem;
+
             if (doc.RootElement.ValueKind == JsonValueKind.Array)
             {
+                if (sidecarGen.HasValue)
+                {
+                    string warn = isJapanese
+                        ? "最新世代記録が存在する環境で旧形式ジャーナルが検出されたため保護します。"
+                        : "Legacy journal array detected alongside a newer generation sidecar; preserving for safety.";
+                    return new RecoveryJournalCheckResult(true, 1, new List<string>(), warn);
+                }
                 entriesElem = doc.RootElement;
             }
-            else if (doc.RootElement.ValueKind == JsonValueKind.Object &&
-                     doc.RootElement.TryGetProperty("Entries", out var ep) &&
-                     ep.ValueKind == JsonValueKind.Array)
+            else if (doc.RootElement.ValueKind == JsonValueKind.Object)
             {
+                if (!doc.RootElement.TryGetProperty("SchemaVersion", out var verProp) ||
+                    verProp.ValueKind != JsonValueKind.Number ||
+                    (verProp.GetInt32() != 2 && verProp.GetInt32() != 3) ||
+                    !doc.RootElement.TryGetProperty("Generation", out var genProp) ||
+                    genProp.ValueKind != JsonValueKind.Number ||
+                    genProp.GetInt64() < 1 ||
+                    !doc.RootElement.TryGetProperty("EntriesSha256", out var hashProp) ||
+                    hashProp.ValueKind != JsonValueKind.String ||
+                    !doc.RootElement.TryGetProperty("Entries", out var ep) ||
+                    ep.ValueKind != JsonValueKind.Array)
+                {
+                    string warn = isJapanese
+                        ? "復旧ジャーナル(recovery_journal.json)のスキーマまたは必須項目が不正なため自動保護します。"
+                        : "Recovery journal schema/fields are invalid; preserving all recovery journal files for safety.";
+                    return new RecoveryJournalCheckResult(true, 1, new List<string>(), warn);
+                }
+
+                long docGen = genProp.GetInt64();
+                if (sidecarGen.HasValue && docGen < sidecarGen.Value)
+                {
+                    string warn = isJapanese
+                        ? $"復旧ジャーナルの世代番号({docGen})が最新世代({sidecarGen.Value})より古いため、不整合保護のため削除対象から除外します。"
+                        : $"Recovery journal generation ({docGen}) is older than sidecar ({sidecarGen.Value}); preserving for safety.";
+                    return new RecoveryJournalCheckResult(true, 1, new List<string>(), warn);
+                }
+
+                string storedHash = hashProp.GetString() ?? "";
+                if (storedHash.Length != 64 || !storedHash.All(c => Uri.IsHexDigit(c)))
+                {
+                    string warn = isJapanese
+                        ? "復旧ジャーナルの完全性ハッシュ(EntriesSha256)が不正なため削除対象から除外して保護します。"
+                        : "Recovery journal EntriesSha256 is invalid; preserving for safety.";
+                    return new RecoveryJournalCheckResult(true, 1, new List<string>(), warn);
+                }
+
+                if (ep.GetArrayLength() == 0)
+                {
+                    string emptyArrayHash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes("[]"))).ToLowerInvariant();
+                    if (!string.Equals(storedHash, emptyArrayHash, StringComparison.OrdinalIgnoreCase))
+                    {
+                        string warn = isJapanese
+                            ? "空の復旧ジャーナルでハッシュ不一致（破損または改ざん）を検知したため、バックアップ世代を含め自動保護します。"
+                            : "Empty recovery journal failed SHA-256 verification; preserving journal and backup generations for safety.";
+                        return new RecoveryJournalCheckResult(true, 1, new List<string>(), warn);
+                    }
+                }
+
                 entriesElem = ep;
             }
             else
@@ -201,7 +592,13 @@ public static class InstallerEngine
             int pending = 0;
             foreach (var elem in entriesElem.EnumerateArray())
             {
-                if (elem.ValueKind != JsonValueKind.Object) continue;
+                if (elem.ValueKind != JsonValueKind.Object)
+                {
+                    string warn = isJapanese
+                        ? "復旧ジャーナル内に破損エントリを検知したため保護します。"
+                        : "Corrupt entry detected inside recovery journal; preserving for safety.";
+                    return new RecoveryJournalCheckResult(true, 1, hosts.ToList(), warn);
+                }
                 if (elem.TryGetProperty("State", out var stProp) &&
                     stProp.ValueKind == JsonValueKind.String &&
                     string.Equals(stProp.GetString(), "PathOperationLock", StringComparison.OrdinalIgnoreCase))
@@ -237,13 +634,17 @@ public static class InstallerEngine
     }
 
     /// <summary>
-    /// P2-10: 初回 ._ftpdx_tx.json 書込途中の強制終了で残留した FTPDX 固有の一時ファイルかを厳密判定する。
-    /// ファイル名（._ftpdx_tx.json.&lt;32桁Hex&gt;.tmp）・非リパースポイント・サイズ上限・FTPDX JSON 署名を確認する。
+    /// P0-01 / P2-09: 初回 ._ftpdx_tx.json 書込中断の孤立一時ファイルかを厳密に検証する。
+    /// ・0バイト・空白のみ・単一キーワード含有のみの不完全ファイルは安全側で拒否（無関係ファイルの誤削除を防止）
+    /// ・完全な JSON として InstallTransactionRecord にパースでき、SchemaVersion・TransactionId・State・TargetInstallDir が
+    ///   対象フォルダと一致する場合のみ FTPDX 自身の孤立一時ファイルとして認定する。
     /// </summary>
     public static bool IsVerifiedOrphanedTxTempFile(string installDir, string filePath, bool isJapanese)
     {
         try
         {
+            if (string.IsNullOrWhiteSpace(installDir) || string.IsNullOrWhiteSpace(filePath)) return false;
+
             string leaf = Path.GetFileName(filePath);
             const string prefix = "._ftpdx_tx.json.";
             const string suffix = ".tmp";
@@ -257,29 +658,31 @@ public static class InstallerEngine
 
             ValidateNoReparsePointInHierarchy(installDir, filePath, isJapanese);
             var fi = new FileInfo(filePath);
-            if (!fi.Exists || fi.Length > 128 * 1024) return false;
-            if (fi.Length == 0) return true; // 作成直後の強制終了
+            if (!fi.Exists || fi.Length == 0 || fi.Length > 128 * 1024) return false;
 
-            string content = File.ReadAllText(filePath, Encoding.UTF8).TrimStart();
-            if (content.Length == 0) return true;
-            if (!content.StartsWith('{')) return false;
+            string content = File.ReadAllText(filePath, Encoding.UTF8);
+            if (string.IsNullOrWhiteSpace(content)) return false;
 
-            // 完全JSONまたは書込途中JSONのFTPDX署名確認
-            if (content.Contains(""SchemaVersion"", StringComparison.Ordinal) ||
-                content.Contains(""TransactionId"", StringComparison.Ordinal) ||
-                content.Contains(""TargetInstallDir"", StringComparison.Ordinal))
-            {
-                return true;
-            }
-            // 極短の途中書込（先頭20文字程度）
-            const string expectedHead = "{
-  "SchemaVersion"";
-            const string expectedHeadCrlf = "{
-  "SchemaVersion"";
-            const string expectedHeadMin = "{"SchemaVersion"";
-            return expectedHead.StartsWith(content, StringComparison.Ordinal) ||
-                   expectedHeadCrlf.StartsWith(content, StringComparison.Ordinal) ||
-                   expectedHeadMin.StartsWith(content, StringComparison.Ordinal);
+            var parsed = JsonSerializer.Deserialize<InstallTransactionRecord>(
+                content,
+                new JsonSerializerOptions { Converters = { new JsonStringEnumConverter() } });
+            if (parsed == null) return false;
+
+            if (parsed.SchemaVersion != 1 && parsed.SchemaVersion != InstallTransactionRecord.CurrentSchemaVersion)
+                return false;
+            if (string.IsNullOrWhiteSpace(parsed.TransactionId) || !parsed.TransactionId.All(char.IsLetterOrDigit))
+                return false;
+            if (!Enum.IsDefined(typeof(InstallTransactionState), parsed.State))
+                return false;
+
+            string fullInstall = Path.GetFullPath(installDir.Trim()).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            string normTarget = string.IsNullOrWhiteSpace(parsed.TargetInstallDir)
+                ? ""
+                : Path.GetFullPath(parsed.TargetInstallDir.Trim()).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            if (!string.Equals(normTarget, fullInstall, StringComparison.OrdinalIgnoreCase))
+                return false;
+
+            return true;
         }
         catch
         {
@@ -299,13 +702,9 @@ public static class InstallerEngine
         }
     }
 
-    public static string StartMenuFolderPath => Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.Programs),
-        AppName);
+    public static string StartMenuFolderPath => WinIntegration.StartMenuFolderPath;
 
-    public static string DesktopShortcutPath => Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory),
-        $"{AppName}.lnk");
+    public static string DesktopShortcutPath => WinIntegration.DesktopShortcutPath;
 
     public static bool HasEmbeddedPayload()
     {
@@ -367,8 +766,7 @@ public static class InstallerEngine
 
             try
             {
-                using var key = Registry.CurrentUser.OpenSubKey(UninstallKeyPath, writable: false);
-                if (key?.GetValue("InstallLocation") is string regLoc && !string.IsNullOrWhiteSpace(regLoc))
+                if (WinIntegration.GetUninstallRegistryString("InstallLocation") is string regLoc && !string.IsNullOrWhiteSpace(regLoc))
                 {
                     string normReg = Path.GetFullPath(regLoc.Trim()).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
                     if (string.Equals(full, normReg, StringComparison.OrdinalIgnoreCase) &&
@@ -1225,8 +1623,7 @@ public static class InstallerEngine
     {
         try
         {
-            using var key = Registry.CurrentUser.OpenSubKey(RunKeyPath, writable: false);
-            var val = key?.GetValue(AppName) as string;
+            var val = WinIntegration.GetStartupCommand();
             if (string.IsNullOrWhiteSpace(val)) return false;
             string unquoted = val.Trim().Trim('"');
             return File.Exists(unquoted);
@@ -1241,8 +1638,7 @@ public static class InstallerEngine
     {
         try
         {
-            using var key = Registry.CurrentUser.OpenSubKey(UninstallKeyPath, writable: false);
-            var loc = key?.GetValue("InstallLocation") as string;
+            var loc = WinIntegration.GetUninstallRegistryString("InstallLocation");
             if (!string.IsNullOrWhiteSpace(loc)) return loc.Trim();
         }
         catch { }
@@ -1340,52 +1736,9 @@ public static class InstallerEngine
         return full;
     }
 
-    public static bool IsAppRunningInDirectory(string installDir)
-    {
-        string targetExe = Path.GetFullPath(Path.Combine(installDir, "FTPDX.exe"));
+    public static bool IsAnyFtpdxProcessRunning() => WinIntegration.IsAnyFtpdxProcessRunning();
 
-        // 1. プロセス一覧から同一パス実行中を検査
-        try
-        {
-            foreach (var proc in Process.GetProcessesByName("FTPDX"))
-            {
-                try
-                {
-                    string? path = proc.MainModule?.FileName;
-                    if (!string.IsNullOrWhiteSpace(path) &&
-                        string.Equals(Path.GetFullPath(path), targetExe, StringComparison.OrdinalIgnoreCase))
-                    {
-                        return true;
-                    }
-                }
-                catch { }
-                finally
-                {
-                    proc.Dispose();
-                }
-            }
-        }
-        catch { }
-
-        // 2. 管理者昇格等で MainModule を読めない場合も、既存 FTPDX.exe の排他ロック検査で確実に検出
-        if (File.Exists(targetExe))
-        {
-            try
-            {
-                using var fs = new FileStream(targetExe, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
-            }
-            catch (IOException)
-            {
-                return true;
-            }
-            catch (UnauthorizedAccessException)
-            {
-                return true;
-            }
-        }
-
-        return false;
-    }
+    public static bool IsAppRunningInDirectory(string installDir) => WinIntegration.IsAppRunningInDirectory(installDir);
 
     public static string NormalizeChosenInstallDir(string rawDir)
     {
@@ -1688,6 +2041,14 @@ public static class InstallerEngine
                 : "FTPDX is currently running. Please close FTPDX before uninstalling.");
         }
 
+        // P1-03: ポータブル版など別パスの FTPDX が起動中は共有ユーザーデータ(%AppData%\FTPDX)の削除を禁止
+        if (removeUserData && IsAnyFtpdxProcessRunning())
+        {
+            throw new IOException(isJapanese
+                ? "ポータブル版を含む別の FTPDX が現在起動中です。共有ユーザーデータや復旧ジャーナルを保護するため、すべての FTPDX を終了してからアンインストールを再実行してください。"
+                : "Another FTPDX instance (such as a portable edition) is currently running. Please close all FTPDX windows before deleting shared user data.");
+        }
+
         // P2-11: アンインストール前に未完了インストールを検査し、必ず安全に修復・完結させてから削除へ進む
         if (Directory.Exists(fullInstallDir))
         {
@@ -1704,10 +2065,9 @@ public static class InstallerEngine
         string trackedStartMenuDir = StartMenuFolderPath;
         try
         {
-            using var key = Registry.CurrentUser.OpenSubKey(UninstallKeyPath, writable: false);
-            if (key?.GetValue("FTPDX_DesktopShortcut") is string dl && !string.IsNullOrWhiteSpace(dl))
+            if (WinIntegration.GetUninstallRegistryString("FTPDX_DesktopShortcut") is string dl && !string.IsNullOrWhiteSpace(dl))
                 trackedDesktopLnk = dl;
-            if (key?.GetValue("FTPDX_StartMenuDir") is string sm && !string.IsNullOrWhiteSpace(sm))
+            if (WinIntegration.GetUninstallRegistryString("FTPDX_StartMenuDir") is string sm && !string.IsNullOrWhiteSpace(sm))
                 trackedStartMenuDir = sm;
         }
         catch { }
@@ -1796,40 +2156,56 @@ public static class InstallerEngine
             statusCallback(isJapanese ? "ユーザー設定・ブックマークを削除中（復旧ジャーナル保護確認）..." : "Removing user settings and bookmarks (checking recovery journal)...");
             try
             {
-                ValidateNoReparsePointInHierarchy(UserDataDir, UserDataDir, isJapanese);
-                var recCheck = CheckPendingRecoveryJournal(isJapanese);
-
-                // P1-04: 未解決または検証不能な復旧ジャーナルがある場合は、通常の設定・ブックマークのみを削除し
-                // recovery_journal.json / .bak / .gen / .corrupt.* は絶対に削除せず保護する
-                if (recCheck.HasUnresolvedOrUnreadableJournal)
+                // P1-02 / P1-03: 復旧ジャーナルと共通のプロセス間 Mutex 下で検査・削除を行い、
+                // 復旧ジャーナル関連ファイル (recovery_journal.*) は破損・空・未解決を問わず常に保護する
+                ExecuteWithRecoveryJournalLock(() =>
                 {
-                    preservedRecoveryJournal = true;
-                    preservedRecoveryInfo = recCheck.WarningMessage;
-
-                    foreach (string f in Directory.GetFiles(UserDataDir))
+                    if (IsAnyFtpdxProcessRunning())
                     {
-                        string leaf = Path.GetFileName(f);
-                        if (IsRecoveryJournalProtectedFileName(leaf)) continue;
-                        ValidateNoReparsePointInHierarchy(UserDataDir, f, isJapanese);
-                        if (!TryDeleteFileChecked(f, out string? err) && !string.IsNullOrEmpty(err))
+                        throw new IOException(isJapanese
+                            ? "別の FTPDX インスタンスが起動されたため共有ユーザーデータの削除を中止しました。"
+                            : "Another FTPDX instance started; aborting shared user data deletion.");
+                    }
+
+                    ValidateNoReparsePointInHierarchy(UserDataDir, UserDataDir, isJapanese);
+                    var recCheck = CheckPendingRecoveryJournalUnlocked(isJapanese);
+                    bool anyJournalArtifact = HasAnyRecoveryJournalFiles(UserDataDir);
+
+                    if (recCheck.HasUnresolvedOrUnreadableJournal || anyJournalArtifact)
+                    {
+                        preservedRecoveryJournal = true;
+                        preservedRecoveryInfo = !string.IsNullOrWhiteSpace(recCheck.WarningMessage)
+                            ? recCheck.WarningMessage
+                            : (isJapanese
+                                ? "安全のため復旧ジャーナル関連ファイルは削除せず %AppData%\\FTPDX 配下に保持されました。"
+                                : "Recovery journal files were preserved safely under %AppData%\\FTPDX.");
+
+                        foreach (string f in Directory.GetFiles(UserDataDir))
                         {
-                            failedDeletes.Add(err);
+                            string leaf = Path.GetFileName(f);
+                            if (IsRecoveryJournalProtectedFileName(leaf)) continue;
+                            ValidateNoReparsePointInHierarchy(UserDataDir, f, isJapanese);
+                            if (!TryDeleteFileChecked(f, out string? err) && !string.IsNullOrEmpty(err))
+                            {
+                                failedDeletes.Add(err);
+                            }
+                        }
+                        foreach (string sub in Directory.GetDirectories(UserDataDir))
+                        {
+                            ValidateNoReparsePointInHierarchy(UserDataDir, sub, isJapanese);
+                            TryDeleteDirectoryRecursive(sub);
                         }
                     }
-                    foreach (string sub in Directory.GetDirectories(UserDataDir))
+                    else
                     {
-                        ValidateNoReparsePointInHierarchy(UserDataDir, sub, isJapanese);
-                        TryDeleteDirectoryRecursive(sub);
+                        Directory.Delete(UserDataDir, recursive: true);
                     }
-                }
-                else
-                {
-                    Directory.Delete(UserDataDir, recursive: true);
-                }
+                    return true;
+                });
             }
             catch (Exception ex)
             {
-                failedDeletes.Add($"%AppData%\FTPDX: {ex.Message}");
+                failedDeletes.Add($"%AppData%\\FTPDX: {ex.Message}");
             }
         }
 
@@ -1865,7 +2241,7 @@ public static class InstallerEngine
             }
         }
 
-        Registry.CurrentUser.DeleteSubKeyTree(UninstallKeyPath, throwOnMissingSubKey: false);
+        WinIntegration.DeleteUninstallEntry();
 
         if (!runningFromInstalledUninstaller)
         {
@@ -1930,20 +2306,7 @@ public static class InstallerEngine
 
     private static void SetWindowsStartup(bool enabled, string exePath)
     {
-        try
-        {
-            using var key = Registry.CurrentUser.CreateSubKey(RunKeyPath, writable: true);
-            if (key == null) return;
-            if (enabled && !string.IsNullOrWhiteSpace(exePath))
-            {
-                key.SetValue(AppName, $"\"{exePath}\"", RegistryValueKind.String);
-            }
-            else
-            {
-                key.DeleteValue(AppName, throwOnMissingValue: false);
-            }
-        }
-        catch { }
+        WinIntegration.SetStartupCommand(enabled && !string.IsNullOrWhiteSpace(exePath) ? $"\"{exePath}\"" : null);
     }
 
     private static void RegisterUninstallEntry(
@@ -1954,28 +2317,9 @@ public static class InstallerEngine
         string desktopLnk,
         string startMenuDir)
     {
-        using var key = Registry.CurrentUser.CreateSubKey(UninstallKeyPath, writable: true);
-        if (key == null) return;
-
-        int estimatedKb = (int)Math.Max(1, totalBytes / 1024);
-        key.SetValue("DisplayName", AppName, RegistryValueKind.String);
-        key.SetValue("DisplayVersion", AppVersion, RegistryValueKind.String);
-        key.SetValue("Publisher", Publisher, RegistryValueKind.String);
-        key.SetValue("URLInfoAbout", RepoUrl, RegistryValueKind.String);
-        key.SetValue("InstallLocation", installDir, RegistryValueKind.String);
-        key.SetValue("DisplayIcon", $"{installedExe},0", RegistryValueKind.String);
-        key.SetValue("UninstallString", $"\"{uninstallerPath}\" --uninstall", RegistryValueKind.String);
-        key.SetValue("QuietUninstallString", $"\"{uninstallerPath}\" --uninstall --quiet", RegistryValueKind.String);
-        key.SetValue("EstimatedSize", estimatedKb, RegistryValueKind.DWord);
-        key.SetValue("NoModify", 1, RegistryValueKind.DWord);
-        key.SetValue("NoRepair", 1, RegistryValueKind.DWord);
-        key.SetValue("FTPDX_DesktopShortcut", desktopLnk, RegistryValueKind.String);
-        key.SetValue("FTPDX_StartMenuDir", startMenuDir, RegistryValueKind.String);
+        WinIntegration.RegisterUninstallEntry(installDir, installedExe, uninstallerPath, totalBytes, desktopLnk, startMenuDir);
     }
 
-    /// <summary>
-    /// WScript.Shell COM オブジェクトを確実に STA スレッド上で実行し、追加依存なしで .lnk を作成する。
-    /// </summary>
     private static void CreateShortcutSafeSta(
         string shortcutPath,
         string targetPath,
@@ -1984,86 +2328,7 @@ public static class InstallerEngine
         string description,
         string iconPath)
     {
-        if (Thread.CurrentThread.GetApartmentState() == ApartmentState.STA)
-        {
-            CreateShortcutCore(shortcutPath, targetPath, arguments, workingDir, description, iconPath);
-            return;
-        }
-
-        Exception? captured = null;
-        var staThread = new Thread(() =>
-        {
-            try
-            {
-                CreateShortcutCore(shortcutPath, targetPath, arguments, workingDir, description, iconPath);
-            }
-            catch (Exception ex)
-            {
-                captured = ex;
-            }
-        })
-        {
-            IsBackground = true
-        };
-        staThread.SetApartmentState(ApartmentState.STA);
-        staThread.Start();
-        staThread.Join();
-
-        if (captured != null)
-        {
-            throw new IOException($"Failed to create shortcut '{shortcutPath}': {captured.Message}", captured);
-        }
-    }
-
-    private static void CreateShortcutCore(
-        string shortcutPath,
-        string targetPath,
-        string arguments,
-        string workingDir,
-        string description,
-        string iconPath)
-    {
-        string? dir = Path.GetDirectoryName(shortcutPath);
-        if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-
-        Type? shellType = Type.GetTypeFromProgID("WScript.Shell");
-        if (shellType == null)
-        {
-            throw new InvalidOperationException("WScript.Shell is unavailable on this Windows system.");
-        }
-
-        object? shell = Activator.CreateInstance(shellType);
-        if (shell == null) return;
-
-        try
-        {
-            object? shortcut = shellType.InvokeMember(
-                "CreateShortcut",
-                BindingFlags.InvokeMethod,
-                null,
-                shell,
-                new object[] { shortcutPath });
-
-            if (shortcut == null) return;
-            try
-            {
-                Type scType = shortcut.GetType();
-                scType.InvokeMember("TargetPath", BindingFlags.SetProperty, null, shortcut, new object[] { targetPath });
-                scType.InvokeMember("Arguments", BindingFlags.SetProperty, null, shortcut, new object[] { arguments });
-                scType.InvokeMember("WorkingDirectory", BindingFlags.SetProperty, null, shortcut, new object[] { workingDir });
-                scType.InvokeMember("Description", BindingFlags.SetProperty, null, shortcut, new object[] { description });
-                scType.InvokeMember("IconLocation", BindingFlags.SetProperty, null, shortcut, new object[] { $"{iconPath},0" });
-                scType.InvokeMember("Save", BindingFlags.InvokeMethod, null, shortcut, null);
-            }
-            finally
-            {
-                Marshal.FinalReleaseComObject(shortcut);
-            }
-        }
-        finally
-        {
-            Marshal.FinalReleaseComObject(shell);
-        }
+        WinIntegration.CreateShortcut(shortcutPath, targetPath, arguments, workingDir, description, iconPath);
     }
 
     private static void ValidateNoReparsePointInHierarchy(string rootDir, string targetPath, bool isJapanese)

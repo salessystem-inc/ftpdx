@@ -15,7 +15,7 @@ namespace FTPDX;
 
 public class MainForm : Form
 {
-    private const string AppVersion = "v0.7.8";
+    private const string AppVersion = "v0.7.9";
 
     private readonly FtpTransferEngine _engine = new();
     private CancellationTokenSource? _transferCts;
@@ -3452,7 +3452,7 @@ public class MainForm : Form
         _lblStatus.Text = doneMsg;
     }
 
-    // --- P2-12: 復旧保留の確認・解決ダイアログ（ManualReviewRequired / CommitStateUnknown 等を安全にGUI解決） ---
+    // --- P1-04 / P2-06 / P2-07 / P2-12: 候補ファイル単位の復旧保留確認・解決ダイアログ ---
     private async Task ShowPendingRecoveryDialogAsync()
     {
         if (!_engine.IsConfigured || _isTransferring) return;
@@ -3478,8 +3478,8 @@ public class MainForm : Form
         {
             Text = $"{T("recovery.title")} - {_engine.ActiveConnectionDisplay}",
             AutoScaleMode = AutoScaleMode.Dpi,
-            Size = new Size(860, 520),
-            MinimumSize = new Size(720, 420),
+            Size = new Size(920, 620),
+            MinimumSize = new Size(760, 500),
             StartPosition = FormStartPosition.CenterParent,
             BackColor = _theme.BgPanel,
             ForeColor = _theme.TextPrimary,
@@ -3492,7 +3492,7 @@ public class MainForm : Form
             Text = T("recovery.desc"),
             Dock = DockStyle.Top,
             AutoSize = true,
-            MaximumSize = new Size(820, 0),
+            MaximumSize = new Size(880, 0),
             ForeColor = _theme.TextSecondary,
             Padding = new Padding(0, 0, 0, 8)
         };
@@ -3512,14 +3512,41 @@ public class MainForm : Form
         lv.Columns.Add(T("recovery.col_state"), 140);
         lv.Columns.Add(T("recovery.col_old"), 180);
         lv.Columns.Add(T("recovery.col_updated"), 130);
-        lv.Columns.Add(T("recovery.col_note"), 220);
+        lv.Columns.Add(T("recovery.col_note"), 200);
+
+        var lvCandidates = new BufferedListView
+        {
+            View = View.Details,
+            FullRowSelect = true,
+            MultiSelect = false,
+            HideSelection = false,
+            Dock = DockStyle.Bottom,
+            Height = 145,
+            BackColor = _theme.BgSubPanel,
+            ForeColor = _theme.TextPrimary,
+            BorderStyle = BorderStyle.FixedSingle
+        };
+        lvCandidates.Columns.Add(T("recovery.cand_col_kind"), 90);
+        lvCandidates.Columns.Add(T("recovery.cand_col_path"), 360);
+        lvCandidates.Columns.Add(T("recovery.cand_col_status"), 90);
+        lvCandidates.Columns.Add(T("recovery.cand_col_size"), 110);
+        lvCandidates.Columns.Add(T("recovery.cand_col_mod"), 190);
+
+        var lblCandTitle = new Label
+        {
+            Text = T("recovery.cand_header"),
+            Dock = DockStyle.Bottom,
+            AutoSize = true,
+            ForeColor = _theme.TextSecondary,
+            Padding = new Padding(0, 8, 0, 4)
+        };
 
         var txtDetail = new TextBox
         {
             Dock = DockStyle.Bottom,
             Multiline = true,
             ReadOnly = true,
-            Height = 110,
+            Height = 82,
             ScrollBars = ScrollBars.Vertical,
             BackColor = _theme.BgSubPanel,
             ForeColor = _theme.TextPrimary,
@@ -3539,22 +3566,25 @@ public class MainForm : Form
 
         var btnInspect = CreateButton(T("recovery.btn_inspect"), padH: 10);
         var btnDownloadCand = CreateButton(T("recovery.btn_download_cand"), padH: 10);
-        var btnRestoreOld = CreateButton(T("recovery.btn_restore_old"), bold: true, padH: 10);
-        var btnRestoreCur = CreateButton(T("recovery.btn_restore_cur"), padH: 10);
+        var btnRestoreSelected = CreateButton(T("recovery.btn_restore_selected"), bold: true, padH: 10);
+        var btnDeleteSelected = CreateButton(T("recovery.btn_delete_selected"), padH: 10);
         var btnKeepMain = CreateButton(T("recovery.btn_keep_main"), bold: true, padH: 10);
-        var btnKeepBoth = CreateButton(T("recovery.btn_keep_both"), padH: 10);
-        var btnRestoreTemp = CreateButton(T("recovery.btn_restore_temp"), padH: 10);
+        var btnKeepAllUnlock = CreateButton(T("recovery.btn_keep_all_unlock"), padH: 10);
         var btnClose = CreateButton(T("common.close"), padH: 12);
         btnClose.Click += (_, _) => form.Close();
 
-        btnBar.Controls.AddRange(new Control[] { btnInspect, btnDownloadCand, btnRestoreOld, btnRestoreCur, btnKeepMain, btnKeepBoth, btnRestoreTemp, btnClose });
+        btnBar.Controls.AddRange(new Control[]
+        {
+            btnInspect, btnDownloadCand, btnRestoreSelected, btnDeleteSelected, btnKeepMain, btnKeepAllUnlock, btnClose
+        });
 
         FtpTransferEngine.RecoveryRemoteStatus? currentLiveStatus = null;
         bool dialogBusy = false;
 
         UploadJournalEntry? GetSelectedEntry() => lv.SelectedItems.Count > 0 ? lv.SelectedItems[0].Tag as UploadJournalEntry : null;
+        FtpTransferEngine.RecoveryCandidateItem? GetSelectedCandidate() =>
+            lvCandidates.SelectedItems.Count > 0 ? lvCandidates.SelectedItems[0].Tag as FtpTransferEngine.RecoveryCandidateItem : null;
 
-        // P1-02 / P2-05 / P2-06: 4候補(Main/Old/Temp/StagedCur)すべてのライブ確認結果に基づいてのみ各ボタンを有効化
         void SyncRecoveryActionButtons()
         {
             var e = GetSelectedEntry();
@@ -3562,50 +3592,48 @@ public class MainForm : Form
             var st = (hasSel && currentLiveStatus != null && string.Equals(currentLiveStatus.Entry.Id, e!.Id, StringComparison.Ordinal))
                 ? currentLiveStatus
                 : null;
+            var selCand = GetSelectedCandidate();
 
-            bool anyExists = st != null && (
-                st.MainExistence == RemoteFileExistence.Exists ||
-                st.OldExistence == RemoteFileExistence.Exists ||
-                st.TempExistence == RemoteFileExistence.Exists ||
-                st.StagedCurrentExistence == RemoteFileExistence.Exists);
+            bool anyExists = st != null && st.Candidates.Any(c => c.Existence == RemoteFileExistence.Exists);
+            bool anyUnknown = st != null && st.Candidates.Any(c => c.Existence == RemoteFileExistence.Unknown);
+
+            bool canRestoreSelected = false;
+            if (!dialogBusy && st != null && selCand != null &&
+                selCand.Kind != "MAIN" &&
+                selCand.Existence == RemoteFileExistence.Exists &&
+                st.MainExistence != RemoteFileExistence.Unknown)
+            {
+                if (selCand.Kind == "TEMP")
+                {
+                    canRestoreSelected = e!.ExpectedNewSize >= 0 && selCand.Size == e.ExpectedNewSize;
+                }
+                else
+                {
+                    canRestoreSelected = true;
+                }
+            }
+
+            bool canDeleteSelected = !dialogBusy && st != null && selCand != null &&
+                selCand.Kind != "MAIN" &&
+                selCand.Existence == RemoteFileExistence.Exists;
 
             btnInspect.Enabled = !dialogBusy && hasSel;
             btnDownloadCand.Enabled = !dialogBusy && anyExists;
-            btnRestoreOld.Enabled = !dialogBusy && st != null &&
-                st.OldExistence == RemoteFileExistence.Exists &&
-                st.MainExistence != RemoteFileExistence.Unknown &&
-                st.TempExistence != RemoteFileExistence.Unknown &&
-                st.StagedCurrentExistence == RemoteFileExistence.NotFound;
-            btnRestoreCur.Enabled = !dialogBusy && st != null &&
-                st.StagedCurrentExistence == RemoteFileExistence.Exists &&
-                st.MainExistence == RemoteFileExistence.NotFound;
+            btnRestoreSelected.Enabled = canRestoreSelected;
+            btnDeleteSelected.Enabled = canDeleteSelected;
             btnKeepMain.Enabled = !dialogBusy && st != null &&
                 st.MainExistence == RemoteFileExistence.Exists &&
-                st.OldExistence != RemoteFileExistence.Unknown &&
-                st.TempExistence != RemoteFileExistence.Unknown &&
-                st.StagedCurrentExistence != RemoteFileExistence.Unknown;
-            btnKeepBoth.Enabled = !dialogBusy && st != null &&
-                st.MainExistence == RemoteFileExistence.Exists &&
-                st.OldExistence == RemoteFileExistence.Exists &&
-                st.TempExistence != RemoteFileExistence.Unknown &&
-                st.StagedCurrentExistence != RemoteFileExistence.Unknown;
-            // P2-05: ExpectedNewSize >= 0（期待サイズ記録済みかつ実サイズ一致）の場合のみ昇格を許可
-            btnRestoreTemp.Enabled = !dialogBusy && st != null &&
-                st.TempExistence == RemoteFileExistence.Exists &&
-                st.MainExistence == RemoteFileExistence.NotFound &&
-                st.OldExistence == RemoteFileExistence.NotFound &&
-                st.StagedCurrentExistence == RemoteFileExistence.NotFound &&
-                e!.ExpectedNewSize >= 0 &&
-                st.TempSize == e.ExpectedNewSize;
+                !anyUnknown;
+            btnKeepAllUnlock.Enabled = !dialogBusy && st != null &&
+                st.MainExistence == RemoteFileExistence.Exists;
             btnClose.Enabled = !dialogBusy;
 
             ThemeManager.StyleButton(btnInspect, _theme);
             ThemeManager.StyleButton(btnDownloadCand, _theme);
-            ThemeManager.StyleButton(btnRestoreOld, _theme, _theme.AccentWarning);
-            ThemeManager.StyleButton(btnRestoreCur, _theme, _theme.AccentWarning);
+            ThemeManager.StyleButton(btnRestoreSelected, _theme, _theme.AccentWarning);
+            ThemeManager.StyleButton(btnDeleteSelected, _theme, _theme.AccentDanger);
             ThemeManager.StyleButton(btnKeepMain, _theme, _theme.AccentPrimary);
-            ThemeManager.StyleButton(btnKeepBoth, _theme);
-            ThemeManager.StyleButton(btnRestoreTemp, _theme, _theme.AccentSuccess);
+            ThemeManager.StyleButton(btnKeepAllUnlock, _theme, _theme.AccentSuccess);
             ThemeManager.StyleButton(btnClose, _theme);
         }
 
@@ -3616,9 +3644,26 @@ public class MainForm : Form
             SyncRecoveryActionButtons();
         }
 
+        void RenderCandidates(FtpTransferEngine.RecoveryRemoteStatus? st)
+        {
+            lvCandidates.Items.Clear();
+            if (st == null) return;
+            foreach (var c in st.Candidates)
+            {
+                var ci = new ListViewItem(c.Kind) { Tag = c };
+                ci.SubItems.Add(c.RemotePath);
+                ci.SubItems.Add(c.Existence.ToString());
+                ci.SubItems.Add(c.Size >= 0 ? $"{c.Size:N0} B" : "-");
+                ci.SubItems.Add(c.ModifiedUtc > DateTime.MinValue ? c.ModifiedUtc.ToString("O") : "-");
+                lvCandidates.Items.Add(ci);
+            }
+            if (lvCandidates.Items.Count > 0) lvCandidates.Items[0].Selected = true;
+        }
+
         void ReloadList()
         {
             currentLiveStatus = null;
+            lvCandidates.Items.Clear();
             lv.Items.Clear();
             var latest = _engine.GetPendingRecoveryEntries();
             foreach (var e in latest)
@@ -3638,19 +3683,20 @@ public class MainForm : Form
         lv.SelectedIndexChanged += (_, _) =>
         {
             currentLiveStatus = null;
+            lvCandidates.Items.Clear();
             var e = GetSelectedEntry();
             if (e != null)
             {
+                int histCount = e.StagedCurrentMainHistory?.Count ?? 0;
                 txtDetail.Text = $"{T("recovery.inspect_hint")}{Environment.NewLine}" +
-                                 $"RemotePath : {e.RemotePath}{Environment.NewLine}" +
-                                 $"OldRemote  : {e.OldRemotePath}{Environment.NewLine}" +
-                                 $"TempRemote : {e.TempRemotePath}{Environment.NewLine}" +
-                                 $"CurStaged  : {e.StagedCurrentMainRemotePath}{Environment.NewLine}" +
-                                 $"State      : {e.State}  (OrigSize={e.OriginalSize}, ExpectedNewSize={e.ExpectedNewSize}){Environment.NewLine}" +
+                                 $"RemotePath : {e.RemotePath}  (OrigSize={e.OriginalSize}, ExpectedNewSize={e.ExpectedNewSize}){Environment.NewLine}" +
+                                 $"State      : {e.State}  |  StagedHistory={histCount}{Environment.NewLine}" +
                                  $"Note       : {e.Note}";
             }
             SyncRecoveryActionButtons();
         };
+
+        lvCandidates.SelectedIndexChanged += (_, _) => SyncRecoveryActionButtons();
 
         btnInspect.Click += async (_, _) =>
         {
@@ -3661,19 +3707,15 @@ public class MainForm : Form
             {
                 var st = await _engine.InspectRecoveryEntryAsync(e, CancellationToken.None);
                 currentLiveStatus = st;
-                string histLine = st.ExistingStagedCurrentHistory.Count > 0
-                    ? $"{Environment.NewLine}Hist (.ftpdxcur): {string.Join(", ", st.ExistingStagedCurrentHistory)}"
-                    : "";
-                txtDetail.Text =
-                    $"[Live Server Status]{Environment.NewLine}" +
-                    $"Main ({e.RemotePath}): {st.MainExistence} | Size={st.MainSize} | ModUtc={(st.MainModifiedUtc > DateTime.MinValue ? st.MainModifiedUtc.ToString("O") : "-")}{Environment.NewLine}" +
-                    $"Old  ({e.OldRemotePath}): {st.OldExistence} | Size={st.OldSize} | ModUtc={(st.OldModifiedUtc > DateTime.MinValue ? st.OldModifiedUtc.ToString("O") : "-")}{Environment.NewLine}" +
-                    $"Temp ({e.TempRemotePath}): {st.TempExistence} | Size={st.TempSize} | ModUtc={(st.TempModifiedUtc > DateTime.MinValue ? st.TempModifiedUtc.ToString("O") : "-")}{Environment.NewLine}" +
-                    $"Cur  ({e.StagedCurrentMainRemotePath}): {st.StagedCurrentExistence} | Size={st.StagedCurrentSize} | ModUtc={(st.StagedCurrentModifiedUtc > DateTime.MinValue ? st.StagedCurrentModifiedUtc.ToString("O") : "-")}{histLine}";
+                RenderCandidates(st);
+                txtDetail.Text = $"[Live Status] {st.Candidates.Count(c => c.Existence == RemoteFileExistence.Exists)} existing / " +
+                                 $"{st.Candidates.Count(c => c.Existence == RemoteFileExistence.Unknown)} unknown candidate(s).{Environment.NewLine}" +
+                                 $"Select a candidate row below to save, restore, or delete individually.";
             }
             catch (Exception ex)
             {
                 currentLiveStatus = null;
+                lvCandidates.Items.Clear();
                 MessageBox.Show(form, ex.Message, T("recovery.title"), MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
             finally
@@ -3682,16 +3724,88 @@ public class MainForm : Form
             }
         };
 
-        btnRestoreOld.Click += async (_, _) =>
+        btnDownloadCand.Click += async (_, _) =>
         {
             var e = GetSelectedEntry();
-            if (e == null) return;
-            if (MessageBox.Show(form, T("recovery.confirm_restore_old", e.OldRemotePath, e.RemotePath), T("recovery.title"),
-                MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
+            if (e == null || currentLiveStatus == null) return;
+
+            var existingCands = currentLiveStatus.Candidates
+                .Where(c => c.Existence == RemoteFileExistence.Exists)
+                .ToList();
+            if (existingCands.Count == 0) return;
+
+            using var fbd = new FolderBrowserDialog
+            {
+                Description = T("recovery.download_dir_desc"),
+                SelectedPath = Directory.Exists(_currentLocalPath) ? _currentLocalPath : Environment.GetFolderPath(Environment.SpecialFolder.Desktop)
+            };
+            if (fbd.ShowDialog(form) != DialogResult.OK || string.IsNullOrWhiteSpace(fbd.SelectedPath)) return;
+
             SetDialogBusy(true);
             try
             {
-                await _engine.ResolveRecoveryRestoreOldAsync(e.Id, EnqueueLog, CancellationToken.None);
+                var (outDir, saved) = await _engine.DownloadRecoveryCandidatesToLocalAsync(
+                    e, existingCands, fbd.SelectedPath, CancellationToken.None);
+                MessageBox.Show(form, T("recovery.download_done", saved, outDir), T("recovery.title"), MessageBoxButtons.OK, MessageBoxIcon.Information);
+                OpenFolderInExplorerSafe(outDir);
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(form, ex.Message, T("recovery.title"), MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+            finally
+            {
+                SetDialogBusy(false);
+            }
+        };
+
+        btnRestoreSelected.Click += async (_, _) =>
+        {
+            var e = GetSelectedEntry();
+            var cand = GetSelectedCandidate();
+            if (e == null || cand == null) return;
+            if (MessageBox.Show(
+                form,
+                T("recovery.confirm_restore_selected", cand.Kind, cand.RemotePath, e.RemotePath),
+                T("recovery.title"),
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Warning,
+                MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
+
+            SetDialogBusy(true);
+            try
+            {
+                await _engine.ResolveRecoveryRestoreCandidateAsync(e.Id, cand.Kind, cand.RemotePath, EnqueueLog, CancellationToken.None);
+                ReloadList();
+                await LoadRemoteDirectoryAsync(_currentRemotePath);
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(form, ex.Message, T("recovery.title"), MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+            finally
+            {
+                SetDialogBusy(false);
+            }
+        };
+
+        btnDeleteSelected.Click += async (_, _) =>
+        {
+            var e = GetSelectedEntry();
+            var cand = GetSelectedCandidate();
+            if (e == null || cand == null) return;
+            if (MessageBox.Show(
+                form,
+                T("recovery.confirm_delete_selected", cand.Kind, cand.RemotePath),
+                T("recovery.title"),
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Warning,
+                MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
+
+            SetDialogBusy(true);
+            try
+            {
+                await _engine.ResolveRecoveryDeleteSingleCandidateAsync(e.Id, cand.RemotePath, EnqueueLog, CancellationToken.None);
                 ReloadList();
                 await LoadRemoteDirectoryAsync(_currentRemotePath);
             }
@@ -3708,109 +3822,29 @@ public class MainForm : Form
         btnKeepMain.Click += async (_, _) =>
         {
             var e = GetSelectedEntry();
-            if (e == null) return;
-            if (MessageBox.Show(form, T("recovery.confirm_keep_main", e.RemotePath, e.OldRemotePath), T("recovery.title"),
-                MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
-            SetDialogBusy(true);
-            try
-            {
-                await _engine.ResolveRecoveryKeepMainAsync(e.Id, EnqueueLog, CancellationToken.None);
-                ReloadList();
-                await LoadRemoteDirectoryAsync(_currentRemotePath);
-            }
-            catch (Exception ex)
-            {
-                MessageBox.Show(form, ex.Message, T("recovery.title"), MessageBoxButtons.OK, MessageBoxIcon.Error);
-            }
-            finally
-            {
-                SetDialogBusy(false);
-            }
-        };
-
-        btnKeepBoth.Click += async (_, _) =>
-        {
-            var e = GetSelectedEntry();
-            if (e == null) return;
-            if (MessageBox.Show(form, T("recovery.confirm_keep_both", e.RemotePath), T("recovery.title"),
-                MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
-            SetDialogBusy(true);
-            try
-            {
-                await _engine.ResolveRecoveryKeepBothUnlockAsync(e.Id, EnqueueLog, CancellationToken.None);
-                ReloadList();
-                await LoadRemoteDirectoryAsync(_currentRemotePath);
-            }
-            catch (Exception ex)
-            {
-                MessageBox.Show(form, ex.Message, T("recovery.title"), MessageBoxButtons.OK, MessageBoxIcon.Error);
-            }
-            finally
-            {
-                SetDialogBusy(false);
-            }
-        };
-
-        btnDownloadCand.Click += async (_, _) =>
-        {
-            var e = GetSelectedEntry();
             if (e == null || currentLiveStatus == null) return;
-            using var fbd = new FolderBrowserDialog
-            {
-                Description = T("recovery.download_dir_desc"),
-                SelectedPath = Directory.Exists(_currentLocalPath) ? _currentLocalPath : Environment.GetFolderPath(Environment.SpecialFolder.Desktop)
-            };
-            if (fbd.ShowDialog(form) != DialogResult.OK || string.IsNullOrWhiteSpace(fbd.SelectedPath)) return;
+
+            var auxToDelete = currentLiveStatus.Candidates
+                .Where(c => c.Kind != "MAIN" && c.Existence == RemoteFileExistence.Exists)
+                .Select(c => c.RemotePath)
+                .Distinct(StringComparer.Ordinal)
+                .ToList();
+            string deleteListText = auxToDelete.Count == 0
+                ? "(none)"
+                : string.Join(Environment.NewLine, auxToDelete.Select(p => $"  - {p}"));
+
+            if (MessageBox.Show(
+                form,
+                T("recovery.confirm_keep_main_list", e.RemotePath, deleteListText),
+                T("recovery.title"),
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Warning,
+                MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
 
             SetDialogBusy(true);
             try
             {
-                string outDir = Path.Combine(fbd.SelectedPath, $"FTPDX_Recovery_{DateTime.Now:yyyyMMdd_HHmmss}");
-                Directory.CreateDirectory(outDir);
-                int saved = 0;
-                if (currentLiveStatus.MainExistence == RemoteFileExistence.Exists)
-                {
-                    await _engine.DownloadRecoveryCandidateToLocalAsync(e.RemotePath, Path.Combine(outDir, "MAIN_" + Path.GetFileName(e.RemotePath)), CancellationToken.None);
-                    saved++;
-                }
-                if (currentLiveStatus.OldExistence == RemoteFileExistence.Exists && !string.IsNullOrEmpty(e.OldRemotePath))
-                {
-                    await _engine.DownloadRecoveryCandidateToLocalAsync(e.OldRemotePath, Path.Combine(outDir, "OLD_" + Path.GetFileName(e.RemotePath)), CancellationToken.None);
-                    saved++;
-                }
-                if (currentLiveStatus.TempExistence == RemoteFileExistence.Exists && !string.IsNullOrEmpty(e.TempRemotePath))
-                {
-                    await _engine.DownloadRecoveryCandidateToLocalAsync(e.TempRemotePath, Path.Combine(outDir, "TEMP_" + Path.GetFileName(e.RemotePath)), CancellationToken.None);
-                    saved++;
-                }
-                if (currentLiveStatus.StagedCurrentExistence == RemoteFileExistence.Exists && !string.IsNullOrEmpty(e.StagedCurrentMainRemotePath))
-                {
-                    await _engine.DownloadRecoveryCandidateToLocalAsync(e.StagedCurrentMainRemotePath, Path.Combine(outDir, "CURSTAGED_" + Path.GetFileName(e.RemotePath)), CancellationToken.None);
-                    saved++;
-                }
-                MessageBox.Show(form, T("recovery.download_done", saved, outDir), T("recovery.title"), MessageBoxButtons.OK, MessageBoxIcon.Information);
-                OpenFolderInExplorerSafe(outDir);
-            }
-            catch (Exception ex)
-            {
-                MessageBox.Show(form, ex.Message, T("recovery.title"), MessageBoxButtons.OK, MessageBoxIcon.Error);
-            }
-            finally
-            {
-                SetDialogBusy(false);
-            }
-        };
-
-        btnRestoreCur.Click += async (_, _) =>
-        {
-            var e = GetSelectedEntry();
-            if (e == null) return;
-            if (MessageBox.Show(form, T("recovery.confirm_restore_cur", e.StagedCurrentMainRemotePath, e.RemotePath), T("recovery.title"),
-                MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
-            SetDialogBusy(true);
-            try
-            {
-                await _engine.ResolveRecoveryRestoreFromStagedCurrentAsync(e.Id, EnqueueLog, CancellationToken.None);
+                await _engine.ResolveRecoveryKeepMainAsync(e.Id, auxToDelete, EnqueueLog, CancellationToken.None);
                 ReloadList();
                 await LoadRemoteDirectoryAsync(_currentRemotePath);
             }
@@ -3824,16 +3858,22 @@ public class MainForm : Form
             }
         };
 
-        btnRestoreTemp.Click += async (_, _) =>
+        btnKeepAllUnlock.Click += async (_, _) =>
         {
             var e = GetSelectedEntry();
             if (e == null) return;
-            if (MessageBox.Show(form, T("recovery.confirm_restore_temp", e.TempRemotePath, e.RemotePath), T("recovery.title"),
-                MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
+            if (MessageBox.Show(
+                form,
+                T("recovery.confirm_keep_all_unlock", e.RemotePath),
+                T("recovery.title"),
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Question,
+                MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
+
             SetDialogBusy(true);
             try
             {
-                await _engine.ResolveRecoveryRestoreFromTempAsync(e.Id, EnqueueLog, CancellationToken.None);
+                await _engine.ResolveRecoveryKeepAllUnlockAsync(e.Id, EnqueueLog, CancellationToken.None);
                 ReloadList();
                 await LoadRemoteDirectoryAsync(_currentRemotePath);
             }
@@ -3848,6 +3888,8 @@ public class MainForm : Form
         };
 
         form.Controls.Add(lv);
+        form.Controls.Add(lblCandTitle);
+        form.Controls.Add(lvCandidates);
         form.Controls.Add(txtDetail);
         form.Controls.Add(btnBar);
         form.Controls.Add(lblDesc);

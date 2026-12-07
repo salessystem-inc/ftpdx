@@ -2,7 +2,7 @@
   "code": "ja",
   "name": "日本語",
   "author": "salessystem-inc",
-  "version": "0.7.8",
+  "version": "0.7.9",
   "strings": {
     "app.title": "FTPDX {0} — 軽量・高耐久 並列FTP/FTPSクライアント",
     "app.about_title": "FTPDX バージョン情報",
@@ -342,6 +342,19 @@
     "recovery.btn_restore_cur": "退避カレント(.ftpdxcur)から復元",
     "recovery.confirm_restore_cur": "退避済みカレントファイル ({0}) を本ファイル ({1}) へ復元しますか？",
     "recovery.download_dir_desc": "復旧候補ファイル（内容確認用）の保存先フォルダを選択してください",
-    "recovery.download_done": "確認用の復旧候補ファイル {0:N0} 件をローカルへ保存しました:\n{1}"
+    "recovery.download_done": "確認用の復旧候補ファイル {0:N0} 件をローカルへ保存しました:\n{1}",
+    "recovery.cand_header": "サーバー上の復旧候補ファイル一覧（選択して個別復元・削除できます）:",
+    "recovery.cand_col_kind": "種別",
+    "recovery.cand_col_path": "リモートパス",
+    "recovery.cand_col_status": "存在状態",
+    "recovery.cand_col_size": "サイズ",
+    "recovery.cand_col_mod": "更新日時 (UTC)",
+    "recovery.btn_restore_selected": "選択候補を本ファイルへ復元",
+    "recovery.btn_delete_selected": "選択補助候補のみ削除",
+    "recovery.btn_keep_all_unlock": "全ファイルを保持してロック解除",
+    "recovery.confirm_restore_selected": "選択された候補 [{0}] ({1}) を本ファイル ({2}) へ安全復元しますか？\n※他の残存候補ファイルは自動削除せず保持されます。",
+    "recovery.confirm_delete_selected": "選択された補助候補ファイル [{0}] ({1}) のみをサーバーから削除しますか？\n※本ファイルや他の候補ファイルは削除されません。",
+    "recovery.confirm_keep_main_list": "現在の本ファイル ({0}) を採用し、以下の承認済み補助ファイルのみをサーバーから削除してロック解除しますか？\n\n{1}",
+    "recovery.confirm_keep_all_unlock": "サーバー上のすべての既存ファイル（本ファイル・退避ファイル・過去履歴・一時ファイル）を一切削除せずそのまま保持して、({0}) の保護ロックのみ解除しますか？"
   }
 }

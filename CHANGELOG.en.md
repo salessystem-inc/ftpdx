@@ -6,6 +6,28 @@
 
 All notable changes to **FTPDX** are documented in this file.
 
+## [v0.7.9] - 2026-12-07
+
+### Build Fix (P0: 1 Finding)
+- **[P0-01] Fixed C# string literal syntax error in `installer/InstallerEngine.cs` (`IsVerifiedOrphanedTxTempFile`)** and hardened validation into strict JSON `InstallTransactionRecord` parsing.
+
+### Security & Critical Fixes (All 4 P1 Findings)
+- **[P1-02] Preserved corrupt, hash-mismatched, and stale recovery journals during uninstallation (`installer/InstallerEngine.cs`)**:
+  - Upgraded `CheckPendingRecoveryJournal` to validate `SchemaVersion`, `Generation`, `EntriesSha256` (including exact SHA-256 verification of empty arrays), and `recovery_journal.gen` regression; `UninstallCore` now always excludes `recovery_journal.*` artifacts from user-data deletion.
+- **[P1-03] Blocked shared user-data deletion while any portable/other FTPDX instance is running & unified journal Mutex (`installer/InstallerEngine.cs`)**:
+  - Checks `IsAnyFtpdxProcessRunning()` before deleting `%AppData%\FTPDX` and acquires the shared `Local\FTPDX.RecoveryJournal.Lock` cross-process Mutex.
+- **[P1-04] Eliminated unapproved candidate deletions in manual recovery (`FtpTransferEngine.cs`, `MainForm.cs`, `LocalizationManager.cs`, `lang/*.json`)**:
+  - `ResolveRecoveryKeepAllUnlockAsync` deletes zero server files; `ResolveRecoveryRestoreCandidateAsync` preserves all other existing candidates (including `StagedCurrentMainHistory`); `ResolveRecoveryKeepMainAsync` deletes only auxiliary paths explicitly listed and approved in the confirmation dialog.
+- **[P1-05] Isolated automated tests from real Windows Registry & shortcuts via `IWindowsIntegrationService` (`installer/InstallerEngine.cs`, `tests/FTPDX.Tests/SafetyAndRecoveryTests.cs`)**:
+  - Extracted Registry, shortcut, and process checks behind `IWindowsIntegrationService` and injected `FakeWindowsIntegrationService` in xUnit tests so developer machines are never modified.
+
+### Fixed & Improved (All 5 P2 Findings + 22 xUnit Regression Tests)
+- **[P2-06]** Added per-candidate Recovery Manager UI listing Main, `.ftpdxold`, `.ftpdxtmp`, `.ftpdxcur`, and every `StagedCurrentMainHistory` item for individual restore, delete, and local export.
+- **[P2-07]** Added collision-free `DownloadRecoveryCandidatesToLocalAsync` using unique `FTPDX_Recovery_{timestamp}_{entryId}_{guid}` directories, sanitized filenames, `overwrite: false`, and `recovery_export_manifest.json`.
+- **[P2-08]** Unified normal-upload `finally` temp cleanup so complete `.ftpdxtmp` files are only deleted when main file existence is verified (`IsMainFileConfirmedPresentAsync`) or the user explicitly canceled/skipped before staging.
+- **[P2-09]** Tightened `IsVerifiedOrphanedTxTempFile` to reject 0-byte, whitespace, partial, and wrong-target `.tmp` files, accepting only complete valid `InstallTransactionRecord` JSON matching `installDir`.
+- **[P2-10]** Prevented auto-deleting `.ftpdxold` during `Swapped` / `OldCleanupPending` auto-recovery when `ExpectedNewSize < 0` or live main size cannot be verified.
+
 ## [v0.7.8] - 2026-12-07
 
 ### Security & Critical Fixes (All 4 P1 Findings)

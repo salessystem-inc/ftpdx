@@ -2,7 +2,7 @@
   "code": "en",
   "name": "English",
   "author": "salessystem-inc",
-  "version": "0.7.8",
+  "version": "0.7.9",
   "strings": {
     "app.title": "FTPDX {0} — Lightweight Resilient Parallel FTP/FTPS Client",
     "app.about_title": "About FTPDX",
@@ -342,6 +342,19 @@
     "recovery.btn_restore_cur": "Restore Staged Current (.ftpdxcur)",
     "recovery.confirm_restore_cur": "Restore staged current file ({0}) back to ({1})?",
     "recovery.download_dir_desc": "Select local folder to save recovery candidate files for inspection",
-    "recovery.download_done": "Saved {0:N0} recovery candidate file(s) locally for inspection:\n{1}"
+    "recovery.download_done": "Saved {0:N0} recovery candidate file(s) locally for inspection:\n{1}",
+    "recovery.cand_header": "Server recovery candidate files (select any item to restore or delete individually):",
+    "recovery.cand_col_kind": "Kind",
+    "recovery.cand_col_path": "Remote Path",
+    "recovery.cand_col_status": "Status",
+    "recovery.cand_col_size": "Size",
+    "recovery.cand_col_mod": "Modified (UTC)",
+    "recovery.btn_restore_selected": "Restore Selected Candidate",
+    "recovery.btn_delete_selected": "Delete Selected Auxiliary File",
+    "recovery.btn_keep_all_unlock": "Keep All Files & Unlock",
+    "recovery.confirm_restore_selected": "Safely restore selected candidate [{0}] ({1}) to ({2})?\n* Other remaining candidate files will NOT be auto-deleted.",
+    "recovery.confirm_delete_selected": "Delete ONLY the selected auxiliary candidate [{0}] ({1}) from the server?\n* Main file and other candidates will not be deleted.",
+    "recovery.confirm_keep_main_list": "Keep current main file ({0}) and delete ONLY the listed auxiliary files below from the server?\n\n{1}",
+    "recovery.confirm_keep_all_unlock": "Unlock ({0}) WITHOUT deleting any file on the server (keeps main, staged originals, history, and temp files intact)?"
   }
 }

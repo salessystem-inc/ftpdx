@@ -6,6 +6,30 @@
 
 **FTPDX** のバージョン別変更履歴です。
 
+## [v0.7.9] - 2026-12-07
+
+### Build Fix (P0: 1件)
+- **【P0-01】`installer/InstallerEngine.cs` (`IsVerifiedOrphanedTxTempFile`) の C# 文字列リテラル構文エラーを修正**:
+  - エスケープ漏れ・リテラル内改行を解消し、同時に P2-09 の厳密 JSON デシリアライズ検証へ刷新。
+
+### Security & Critical Fixes (P1: 4件全件修正)
+- **【P1-02】破損・ハッシュ不一致・世代逆行の復旧ジャーナルをアンインストール時に絶対削除しないよう修正 (`installer/InstallerEngine.cs`)**:
+  - `CheckPendingRecoveryJournal` で `SchemaVersion`・`Generation`・`EntriesSha256`（空配列時の実 SHA-256 一致含む）・`recovery_journal.gen` 世代逆行を厳格検証し、さらに `UninstallCore` ではユーザーデータ削除を選択しても復旧ジャーナル関連ファイル（`recovery_journal.json` / `.bak` / `.gen` / `.corrupt.*`）は常に保護対象として除外。
+- **【P1-03】ポータブル版等の他 FTPDX インスタンス実行中の共有ユーザーデータ削除を禁止＆共通 Mutex 排他 (`installer/InstallerEngine.cs`)**:
+  - `IsAnyFtpdxProcessRunning()` で別パスの FTPDX 起動中を検出して共有 `%AppData%\FTPDX` 削除を拒否し、ジャーナル検証・削除を本体と共通のプロセス間 Mutex（`Local\FTPDX.RecoveryJournal.Lock`）下で実行。
+- **【P1-04】手動復旧でユーザーへ明示していない候補ファイルを自動削除しないよう全面改善 (`FtpTransferEngine.cs` / `MainForm.cs` / `LocalizationManager.cs` / `lang/*.json`)**:
+  - 「全ファイルを保持してロック解除」（`ResolveRecoveryKeepAllUnlockAsync`）はサーバー上のファイルを1件も削除せず保護ロックのみ解除。
+  - 「選択候補を本ファイルへ復元」（`ResolveRecoveryRestoreCandidateAsync`）も他の既存候補（過去履歴や一時ファイル）を自動削除せず保持し、「本ファイル採用」（`ResolveRecoveryKeepMainAsync`）は確認ダイアログに列挙・承認されたパスのみを削除。
+- **【P1-05】自動テストが実 Windows レジストリ・実ショートカットを操作しないよう `IWindowsIntegrationService` を導入 (`installer/InstallerEngine.cs` / `tests/FTPDX.Tests/SafetyAndRecoveryTests.cs`)**:
+  - レジストリ（`Run` / `Uninstall`）・ショートカット・プロセス確認を `IWindowsIntegrationService` へ分離し、テストではサンドボックス実装（`FakeWindowsIntegrationService`）を注入して開発者PCの既存環境を一切変更しない設計へ刷新。
+
+### Fixed & Improved (P2: 5件全件修正 + xUnit 自動回帰テスト 22件)
+- **【P2-06】候補ファイル単位の復旧管理 UI を実装 (`MainForm.cs` / `FtpTransferEngine.cs`)**: 本ファイル・`.ftpdxold`・`.ftpdxtmp`・`.ftpdxcur` および全 `StagedCurrentMainHistory`（`HIST#1..`）を個別行で一覧表示し、過去履歴の個別復元・個別削除・一括ローカル保存に対応。
+- **【P2-07】復旧候補ローカル保存先の衝突・上書きを解消 (`FtpTransferEngine.cs`)**: `DownloadRecoveryCandidatesToLocalAsync` で `FTPDX_Recovery_{yyyyMMdd_HHmmss}_{entryId}_{6桁GUID}` フォルダ＋Windows ファイル名サニタイズ＋`File.Move(..., overwrite: false)`＋`recovery_export_manifest.json` 出力を実装。
+- **【P2-08】通常アップロード終了処理（`finally`）での完全な一時ファイル保護を統一 (`FtpTransferEngine.cs`)**: `TempUploaded` / `OldStagedPending` / `OldStagedConfirmed` 等は本ファイルの存在（`IsMainFileConfirmedPresentAsync`）が確認できた場合またはユーザー明示キャンセル時のみ削除し、本ファイル不在・不明時は `ManualReviewRequired` として完全な一時ファイルを保護。
+- **【P2-09】孤立一時ファイル `._ftpdx_tx.json.<32桁Hex>.tmp` の厳密判定 (`installer/InstallerEngine.cs`)**: 0バイト・空白のみ・単一キーワード含有ファイルを拒否し、完全な JSON `InstallTransactionRecord` として `SchemaVersion`・`TransactionId`・`State`・`TargetInstallDir` 一致を確認できた場合のみ回収許可。
+- **【P2-10】旧版移行などで期待サイズ不明（`ExpectedNewSize < 0`）または実サイズ取得不能な `Swapped` / `OldCleanupPending` 記録では旧退避ファイルを自動削除せず `ManualReviewRequired` へ保護 (`FtpTransferEngine.cs`)**。
+
 ## [v0.7.8] - 2026-12-07
 
 ### Security & Critical Fixes (P1: 4件全件修正)
