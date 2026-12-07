@@ -1,3 +1,22 @@
+## [v0.7.24] - 2026-12-08
+
+### Security & Critical Fixes (P1: 4件全件修正)
+- **【P1-01】旧形式と新形式が混在する正常な WAL を安全にコンパクションしてからハッシュ必須化 (`FtpTransferEngine.cs`)**:
+  - `ApplyWalBytesStrict` で `sawAnyUnchainedRecord` を追跡。旧形式レコードを含む WAL（全件旧形式または旧新混在）が存在する場合は、同一世代のまま `RequireWalHashChain = true` を書き換えずに次世代（`baseGen + 1`）へ安全にコンパクションしてから `RequireWalHashChain = true` を有効化するよう修正。複数回再起動しても正常読み込みを維持しつつ、新世代以降は先頭からハッシュ連鎖を必須化。
+- **【P1-02】旧版（Schema 2）のサイドカー保存済み移行中断状態でも厳格保護を強制適用 (`FtpTransferEngine.cs`)**:
+  - `LoadBaseAndWalFullUnlocked` で `parsedSchemaVersion == 2 && matchesMigratedLegacyWal` の場合、サイドカーが存在していても旧 WAL 削除前に `StrictUntrackedExistingProtection = true` を有効化して `SchemaVersion = 3` を永続保存するよう修正。
+- **【P1-03】ユーザー選択時のファイル／フォルダ種別（`LocalSelectionTarget`）を探索・プレビュー・D&D・再試行の全段階で保持 (`FtpTransferEngine.cs` / `MainForm.cs`)**:
+  - `LocalSelectionTarget(LocalPath, IsDirectory, IsTypeUnknown)` を導入し、`MainForm` のチェック選択（`GetCheckedLocalTargets`）・ドラッグ＆ドロップ（`CaptureLocalSelectionTargets`）・プレビュー・通常アップロードのすべてで選択時の種別を固定して渡すよう統一。
+  - 通常ファイル選択後に探索前でフォルダへ変化していた場合は即座に安全停止し、探索前に消失した場合も `FileTransfer` / `DirectoryScan` の元の種別を維持（本当に種別不明な場合のみ `MissingLocalPath` を使用）。
+- **【P1-04】未確定の所有権予約（`Confirmed = false`）による既存ファイル上書き保護突破を根絶 (`FtpTransferEngine.cs`)**:
+  - `CommitDownloadedFileAtomically` の `sameOwnerOverwrite` に `previousCopy is { Confirmed: true }` を必須化し、`hasUnconfirmedReservation` 時は上書きを禁止。あわせて `ResolveDownloadLocalPathWithOwnershipMap` でも未確定予約パスに実ファイルが存在する場合は衝突として扱い、厳格保護の ON/OFF を問わず別名保存で既存ファイルを保護。
+
+### Fixed & Improved (P2: 3件全件修正 ＋ 64ケース自動復旧テスト正常系アサーション拡充 ＋ xUnit テスト拡充)
+- **【P2-05】内部管理ファイルに対しても `SIZE` のみによる通常ファイル確定および MLST `null` 単体での不存在断定を廃止 (`FtpTransferEngine.cs`)**: `ResolveNonMlstFileExistence` の内部管理ファイル例外を撤廃し、`LIST` 未確認の `SIZE >= 0` は内部管理ファイルでも `Unknown` として保護。
+- **【P2-06】安全アップロードの直接リネーム・旧ファイル退避切替の直前に一時ファイルの種類・存在・サイズを検証 (`FtpTransferEngine.cs`)**: `VerifyUploadedTempFileSizeAsync` で `CheckRemoteFileExistsThreeStateAsync` による通常ファイル確認を先行実施し、さらに `SafeUploadRemoteOps.CheckTempExistsAsync` と `EnsureTempReadyBeforeSwapAsync` を導入して直接リネーム前・退避方式切替前の双方で一時ファイルの種別とサイズを再検証。
+- **【P2-07】旧 WAL の遅延清掃完了後に `InitializationPending = false` を永続確定してから通常運用を開始 (`FtpTransferEngine.cs`)**: `_cachedInitializationPending` を追跡し、`TryClearStaleWalBeforeGenerationMutationUnlocked` で旧 WAL 削除成功時に即座に `InitializationPending = false`・`MigratedLegacy*Sha256 = ""`・`RequireWalHashChain = true` を永続保存。
+- **【自動回帰テスト拡充】`tests/FTPDX.Tests/SafetyAndRecoveryTests.cs` に 8 メソッド（`[Fact]` 129 件 ＋ `[Theory]` 6 件・計 220 実行ケース）を追加・拡充**（64 ケース自動復旧 `[Theory]` への正常系 8 ケース完全アサーション追加、旧新混在 WAL・全旧形式 WAL のコンパクション＆複数回再起動、Schema 2 サイドカー保存済み中断復旧の厳格保護、`LocalSelectionTarget` のファイル→フォルダ／フォルダ→ファイル変化・消失保護、未確定所有権予約後の実 `File.Move` 非上書き保護、内部管理ファイルの `SIZE` 単独非確定、一時ファイル種別変化時の直接リネーム／退避切替停止、キャッシュ維持状態での旧 WAL 遅延清掃＋`InitializationPending` 永続確定）。
+
 ## [v0.7.23] - 2026-12-08
 
 ### Security & Critical Fixes (P1: 2件全件修正)
@@ -13,7 +32,7 @@
 - **【P2-04】`SIZE` コマンドの成功だけで通常ファイルと確定しないよう存在・種類・サイズ確認を分離 (`FtpTransferEngine.cs`)**: `CheckRemoteFileExistsThreeStateAsync`（MLST 非対応経路）に `ResolveNonMlstFileExistence` を導入し、`DirectoryExists` と親ディレクトリ `LIST` によるオブジェクト種別検証を必ず経由（シンボリックリンク等で `SIZE >= 0` でも `LIST` が `File` を確認できないユーザー対象は `Unknown` として保護）。あわせて `VerifyUploadedTempFileSizeAsync` でも `TryExtractTempFileSizeFromListing` により `FtpObjectType.File` のみを受理。
 - **【P2-05】一時ファイル・旧退避ファイルの全清掃経路で削除前の存在・種類確認を共通化 (`FtpTransferEngine.cs`)**: `TryDeleteManagedFileStrictCoreAsync` を導入し、`DeleteOldAndVerifyGoneAsync`（通常切替後の旧退避ファイル清掃）、`TryDeleteTempRemoteWithReconnectAsync`（既存接続・再接続後の一時ファイル清掃）、および自動復旧の全清掃処理で「削除前存在・種類確認 → `Exists` のみ削除 → 削除後 `NotFound` 確認」を統一適用。
 - **【P2-06】WAL のハッシュ連鎖必須状態（`RequireWalHashChain`）を永続管理＋`PolicySha256` で保護 (`FtpTransferEngine.cs`)**: `DownloadOwnershipBaseDocument` に `RequireWalHashChain` を追加し、`PolicySha256` の計算対象へ組み込み。`RequireWalHashChain = true` の世代では先頭レコード（Seq 1）から `PrevH` / `H` を必須とし、WAL 全レコードがハッシュなし形式へ置換された場合や `RequireWalHashChain` の改変・削除もフェイルクローズ検知（旧 v0.7.20〜v0.7.22 の `SchemaVersion = 3` との後方互換性も維持）。
-- **【自動回帰テスト拡充】`tests/FTPDX.Tests/SafetyAndRecoveryTests.cs` に 8 件の新規テスト（`[Fact]` 122 件 ＋ `[Theory]` 4 件・計 89 組み合わせケース）を追加**（ロールバック 4×4=16 通りの全状態組み合わせ、自動復旧 `Swapped` 4×4×4=64 通りの全状態組み合わせ、`ManualRestoreStaging` の他候補異常保護、Schema 2 復旧の各永続保存ステップ直後クラッシュ試験（WAL あり 3 段階・WAL なし 2 段階）、`FileTransfer`→フォルダ変化時の送信範囲保護、`SIZE` 成功時の種別分離、厳格清掃コア 4 状態検証、全レコード無ハッシュ WAL および `RequireWalHashChain` 改ざん検知）。
+- **【自動回帰テスト拡充】`tests/FTPDX.Tests/SafetyAndRecoveryTests.cs` に 8 件の新規テスト（`[Fact]` 122 件 ＋ `[Theory]` 5 件・計 89 組み合わせケース）を追加**（ロールバック 4×4=16 通りの全状態組み合わせ、自動復旧 `Swapped` 4×4×4=64 通りの全状態組み合わせ、`ManualRestoreStaging` の他候補異常保護、Schema 2 復旧の各永続保存ステップ直後クラッシュ試験（WAL あり 3 段階・WAL なし 2 段階）、`FileTransfer`→フォルダ変化時の送信範囲保護、`SIZE` 成功時の種別分離、厳格清掃コア 4 状態検証、全レコード無ハッシュ WAL および `RequireWalHashChain` 改ざん検知）。
 
 ## [v0.7.22] - 2026-12-08
 

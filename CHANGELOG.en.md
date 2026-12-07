@@ -1,3 +1,21 @@
+## [v0.7.24] - 2026-12-08
+
+### Security & Critical Fixes (All 4 P1 Findings)
+- **[P1-01] Safely compacted mixed/unchained legacy WALs before enabling `RequireWalHashChain` (`FtpTransferEngine.cs`)**:
+  - Tracked `sawAnyUnchainedRecord` in `ApplyWalBytesStrict`. When an active WAL contains any unchained record (all-unchained or mixed unchained+chained), `LoadBaseAndWalFullUnlocked` compacts it cleanly into `baseGen + 1` with `RequireWalHashChain = true` before deleting the old WAL, ensuring multi-restart compatibility while enforcing hash chains from Seq 1 onward on the new generation.
+- **[P1-02] Enforced `StrictUntrackedExistingProtection = true` on `SchemaVersion = 2` post-sidecar interrupted migration recovery (`FtpTransferEngine.cs`)**:
+  - Updated `matchesMigratedLegacyWal` cleanup when `parsedSchemaVersion == 2` to activate and persist `StrictUntrackedExistingProtection = true` before deleting the legacy WAL even when `.gen` already exists.
+- **[P1-03] Preserved user-selected item type (`LocalSelectionTarget`) across upload, preview, drag-and-drop, and retry (`FtpTransferEngine.cs`, `MainForm.cs`)**:
+  - Introduced `LocalSelectionTarget(LocalPath, IsDirectory, IsTypeUnknown)` and wired `GetCheckedLocalTargets` / `CaptureLocalSelectionTargets` into `BuildUploadPreviewAsync` and `UploadPathsAsync`, blocking file-to-directory expansion and directory-to-file swaps before enumeration and restricting `MissingLocalPath` solely to truly unknown-type paths.
+- **[P1-04] Blocked unconfirmed ownership reservations (`Confirmed = false`) from authorizing overwrites (`FtpTransferEngine.cs`)**:
+  - Required `previousCopy is { Confirmed: true }` in `CommitDownloadedFileAtomically` (`!hasUnconfirmedReservation`) and treated `!entry.Confirmed && existsOnDisk` as a conflict in `ResolveDownloadLocalPathWithOwnershipMap`, protecting externally created files regardless of `StrictUntrackedExistingProtection`.
+
+### Fixed & Improved (All 3 P2 Findings + Full Normal-Case Assertions in 64-Case Theory + 220 Test Cases)
+- **[P2-05]** Removed the `isManagedInternalTempFile` SIZE-only bypass in `ResolveNonMlstFileExistence` and MLST-null shortcut in `CheckRemoteFileExistsThreeStateAsync` so internal managed files follow the same strict regular-file verification as user files.
+- **[P2-06]** Added upfront `CheckRemoteFileExistsThreeStateAsync` verification in `VerifyUploadedTempFileSizeAsync` and `CheckTempExistsAsync` / `EnsureTempReadyBeforeSwapAsync` checks immediately before both direct rename and staged-old fallback in `ExecuteSafeUploadCoreAsync`.
+- **[P2-07]** Tracked `_cachedInitializationPending` and finalized `InitializationPending = false` (clearing `MigratedLegacy*Sha256`) inside `TryClearStaleWalBeforeGenerationMutationUnlocked` before permitting any new WAL appends after delayed stale-WAL deletion.
+- **[Tests]** Added 8 test methods (bringing `SafetyAndRecoveryTests.cs` to 129 `[Fact]` + 6 `[Theory]` = 220 test cases) and added full final-state, rename/delete count, and journal-state assertions for all 8 normal cases in the 64-case `AutoRecovery_Swapped` matrix.
+
 ## [v0.7.23] - 2026-12-08
 
 ### Security & Critical Fixes (All 2 P1 Findings)

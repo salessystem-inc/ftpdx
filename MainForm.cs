@@ -15,7 +15,7 @@ namespace FTPDX;
 
 public class MainForm : Form
 {
-    private const string AppVersion = "v0.7.23";
+    private const string AppVersion = "v0.7.24";
 
     private readonly FtpTransferEngine _engine = new();
     private CancellationTokenSource? _transferCts;
@@ -1986,10 +1986,11 @@ public class MainForm : Form
             if (!IsRemoteViewBoundToActiveSession() || _isTransferring || _isConnecting || _isRecoveryOperationRunning || _isRemoteMutationRunning) return;
             if (e.Data?.GetData(DataFormats.FileDrop) is string[] paths && paths.Length > 0)
             {
-                var droppedCopy = (string[])paths.Clone();
+                // P1-03: ドロップ時点で各パスのファイル／フォルダ種別を固定して保持する
+                var droppedTargets = FtpTransferEngine.CaptureLocalSelectionTargets(paths);
                 string dropSessionId = _engine.ActiveSessionId;
                 string dropRemotePath = _remoteLoadedPath;
-                BeginInvoke(async () => await ExecuteUploadAsync(droppedCopy, dropSessionId, dropRemotePath));
+                BeginInvoke(async () => await ExecuteUploadAsync(droppedTargets, dropSessionId, dropRemotePath));
             }
         };
 
@@ -2537,18 +2538,22 @@ public class MainForm : Form
         return result;
     }
 
-    private string[] GetCheckedLocalPaths()
+    private LocalSelectionTarget[] GetCheckedLocalTargets()
     {
-        var result = new List<string>();
+        var result = new List<LocalSelectionTarget>();
         foreach (ListViewItem? lvi in _lvLocal.Items)
         {
             if (lvi != null && lvi.Checked && lvi.Tag is string path)
             {
-                result.Add(path);
+                bool isDir = lvi.SubItems.Count > 3 && lvi.SubItems[3].Tag is true;
+                result.Add(new LocalSelectionTarget(path, isDir));
             }
         }
         return result.ToArray();
     }
+
+    private bool ConfirmUpload(LocalSelectionTarget[] localTargets, string? explicitRemotePath = null)
+        => ConfirmUpload(localTargets.Select(t => t.LocalPath).ToArray(), explicitRemotePath);
 
     private bool ConfirmUpload(string[] localPaths, string? explicitRemotePath = null)
     {
@@ -2599,10 +2604,11 @@ public class MainForm : Form
             return;
         }
 
-        var localPaths = GetCheckedLocalPaths();
+        var localTargets = GetCheckedLocalTargets();
+        var localPaths = localTargets.Select(t => t.LocalPath).ToArray();
         var remoteTargets = GetCheckedRemoteTargets();
 
-        if (localPaths.Length > 0 && remoteTargets.Count == 0)
+        if (localTargets.Length > 0 && remoteTargets.Count == 0)
         {
             string previewSessionId = _engine.ActiveSessionId;
             string previewRemoteTarget = IsRemoteViewBoundToActiveSession() ? _remoteLoadedPath : _currentRemotePath;
@@ -2611,7 +2617,7 @@ public class MainForm : Form
             TransferPreviewResult? preview = null;
             try
             {
-                preview = await FtpTransferEngine.BuildUploadPreviewAsync(localPaths, previewRemoteTarget, UpdateScanCounters, _transferCts.Token, _engine.ActiveConnectionInfo, previewSessionId);
+                preview = await FtpTransferEngine.BuildUploadPreviewAsync(localTargets, previewRemoteTarget, UpdateScanCounters, _transferCts.Token, _engine.ActiveConnectionInfo, previewSessionId);
             }
             catch (Exception ex)
             {
@@ -3317,16 +3323,16 @@ public class MainForm : Form
             return;
         }
 
-        var paths = GetCheckedLocalPaths();
-        if (paths.Length == 0)
+        var targets = GetCheckedLocalTargets();
+        if (targets.Length == 0)
         {
             MessageBox.Show(this, T("msg.upload_select_first"), "FTPDX", MessageBoxButtons.OK, MessageBoxIcon.Information);
             return;
         }
-        await ExecuteUploadAsync(paths);
+        await ExecuteUploadAsync(targets);
     }
 
-    private async Task ExecuteUploadAsync(string[] localPaths, string? expectedSessionId = null, string? expectedRemotePath = null)
+    private async Task ExecuteUploadAsync(LocalSelectionTarget[] localTargets, string? expectedSessionId = null, string? expectedRemotePath = null)
     {
         if (_isTransferring || _isConnecting || _isRecoveryOperationRunning || _isRemoteMutationRunning)
         {
@@ -3353,7 +3359,7 @@ public class MainForm : Form
             return;
         }
 
-        if (!ConfirmUpload(localPaths, targetRemotePath))
+        if (!ConfirmUpload(localTargets, targetRemotePath))
         {
             return;
         }
@@ -3372,7 +3378,7 @@ public class MainForm : Form
         try
         {
             var res = await _engine.UploadPathsAsync(
-                localPaths,
+                localTargets,
                 targetRemotePath,
                 (int)_numWorkers.Value,
                 CreateUploadOverwritePolicy(),
