@@ -1,3 +1,17 @@
+## [v0.7.20] - 2026-12-07
+
+### Security & Critical Fixes (All 2 P1 Findings)
+- **[P1-01] Upgraded download ownership storage to `SchemaVersion = 3` with mandatory `StrictUntrackedExistingProtection` and `PolicySha256` verification (`FtpTransferEngine.cs`)**:
+  - Added required `StrictUntrackedExistingProtection` (bool), `InitializationPending` (bool), and `PolicySha256` (covering `SchemaVersion|Generation|BaseSeq|StrictUntrackedExistingProtection|InitializationPending|EntriesSha256`).
+  - Older portable versions (v0.7.16–v0.7.19) reject `SchemaVersion = 3` instead of silently stripping `StrictUntrackedExistingProtection` during compaction; existing `SchemaVersion = 2` maps upgrade automatically while preserving `StrictUntrackedExistingProtection`.
+- **[P1-02] Persisted `UploadJournalState.ManualRestoreStaging` before any remote mutation during manual restore even when the main file is absent (`FtpTransferEngine.cs`)**:
+  - Consolidated `ResolveRecoveryRestoreCandidateAsync` into testable production core `ResolveRecoveryRestoreCandidateCoreAsync`, persisting `ManualRestoreStaging` before `Rename(candidate -> main)` regardless of main file existence, preventing auto-recovery from deleting remaining candidates after a mid-restore crash. Also persisted `ManualReviewRequired` before remote deletion in `ResolveRecoveryDeleteSingleCandidateAsync`.
+
+### Fixed & Improved (All 2 P2 Findings + 106 xUnit Regression Tests)
+- **[P2-03]** Added `InitializationPending` lifecycle finalization so legacy migration and initial empty-base creation clear `InitializationPending = false` and `MigratedLegacy*Sha256 = ""` before normal operation begins; post-completion loss of WAL + `.gen` always fails closed instead of rolling back (`FtpTransferEngine.cs`).
+- **[P2-04]** Unified stale-WAL protection (`TryClearStaleWalBeforeGenerationMutationUnlocked` / `EnsureNoStaleWalBlocksGenerationMutationUnlocked`) across WAL appends, compaction, and NAS re-canonicalization so disk generation never advances while a previous-generation WAL remains locked, while still protecting reads in memory and resuming cleanly once unlocked (`FtpTransferEngine.cs`).
+- **[Tests]** Expanded `tests/FTPDX.Tests/SafetyAndRecoveryTests.cs` from 100 to 106 tests covering all 4 findings via production code paths.
+
 ## [v0.7.19] - 2026-12-07
 
 ### Security & Critical Fixes (All 2 P1 Findings)

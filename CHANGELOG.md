@@ -1,3 +1,19 @@
+## [v0.7.20] - 2026-12-07
+
+### Security & Critical Fixes (P1: 2件全件修正)
+- **【P1-01】ダウンロード所有権マップを `SchemaVersion = 3` へ昇格し、`StrictUntrackedExistingProtection` を必須検証＆改ざん検知対象化 (`FtpTransferEngine.cs`)**:
+  - `DownloadOwnershipBaseDocument.CurrentSchemaVersion` を `3` へ昇格し、`StrictUntrackedExistingProtection`・`InitializationPending`・`EntriesSha256`・`PolicySha256`（`SchemaVersion|Generation|BaseSeq|StrictUntrackedExistingProtection|InitializationPending|EntriesSha256` の SHA-256）を必須検証化。
+  - これにより、v0.7.16〜v0.7.19 の旧ポータブル版が v0.7.20 の所有権マップを誤読・コンパクションして厳格保護設定を消失させる経路を遮断（旧版側も `SchemaVersion != 2` により安全停止）。v0.7.16〜v0.7.19 の `SchemaVersion = 2` からは自動で `SchemaVersion = 3` へ昇格（既存の `StrictUntrackedExistingProtection` を継承）。
+  - ※旧ポータブル版との混在利用は非推奨（ダウングレード時は `download_path_map.json.legacy.bak` からの手動復元または別ユーザーデータ環境での利用が必要）。
+- **【P1-02】本ファイル不存在時の手動復元でも最初のリモート変更前に `ManualRestoreStaging` を永続保存 (`FtpTransferEngine.cs`)**:
+  - `ResolveRecoveryRestoreCandidateAsync` を本番共通コア `ResolveRecoveryRestoreCandidateCoreAsync` へ集約し、本ファイルが存在しない場合（`mainEx == RemoteFileExistence.NotFound`）でも `Rename(candidateRemotePath -> entry.RemotePath)` の直前に必ず `entry.State = UploadJournalState.ManualRestoreStaging` を永続保存。
+  - リネーム直後・完了保存前に強制終了しても次回自動復旧が旧状態（`OldStagedPending` 等）のまま他候補を自動削除することを根絶。あわせて `ResolveRecoveryDeleteSingleCandidateAsync` でもリモート削除前に `ManualReviewRequired` を永続化。
+
+### Fixed & Improved (P2: 2件全件修正 + xUnit 回帰テスト 106件へ拡充)
+- **【P2-03】移行・初回初期化の中断復旧条件を通常運用開始前に確定解除 (`FtpTransferEngine.cs`)**: `DownloadOwnershipBaseDocument.InitializationPending` を導入。移行・初回空ベース作成中のみ `InitializationPending = true` とし、`.gen` 作成と旧 WAL 清掃が完了した時点で `InitializationPending = false`・`MigratedLegacyBaseSha256 = ""`・`MigratedLegacyWalSha256 = ""` を永続確定。通常運用開始後に WAL とサイドカーが同時消失しても旧データへの巻き戻りを許容せずフェイルクローズ停止。
+- **【P2-04】旧 WAL 残存中のすべての世代変更操作（WAL追記・コンパクション・NAS再正規化）を共通ガードで禁止 (`FtpTransferEngine.cs`)**: `TryClearStaleWalBeforeGenerationMutationUnlocked` / `EnsureNoStaleWalBlocksGenerationMutationUnlocked` を全世代更新経路で共通化。旧 WAL ロック中に NAS がオンライン復帰しても読取はメモリ上で正規化保護しつつディスク世代を絶対に進めず（書込・コンパクションは安全停止）、ロック解除後に旧 WAL 清掃と新世代確定を安全に再開。
+- **【自動回帰テスト拡充】`tests/FTPDX.Tests/SafetyAndRecoveryTests.cs` を 100件 → 106件へ拡充**（`SchemaVersion = 3` の `StrictUntrackedExistingProtection` 改変／欠落／`PolicySha256` 欠落拒否＆v0.7.19 昇格、本ファイル不存在時の OLD／TEMP 手動復元でのリネーム前 `ManualRestoreStaging` 永続化＆直後クラッシュ保護、移行完了後および初回空ベース確定後の WAL・サイドカー消失フェイルクローズ、旧 WAL ロック中の NAS 復帰による世代変更ブロック＆解除後再開を追加）。
+
 ## [v0.7.19] - 2026-12-07
 
 ### Security & Critical Fixes (P1: 2件全件修正)
