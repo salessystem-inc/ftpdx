@@ -1,3 +1,22 @@
+## [v0.7.25] - 2026-12-08
+
+### Security & Critical Fixes (P1: 3件全件修正)
+- **【P1-01】上書き確認・バックアップ確認後に新しく出現した既存ファイルの無確認置換を根絶 (`FtpTransferEngine.cs`)**:
+  - `ConfirmOverwriteIfExistsAsync` と `VerifyOrRebackupBeforeOverwriteAsync` が確認時点の `RemoteFileExistence` を返却するよう拡張し、`ExecuteSafeUploadCoreAsync` に共通ヘルパー `RunPreSwapApprovalAndVerifyMainAsync` を導入。
+  - 承認・バックアップ確認時は `NotFound` だったのに最終存在確認（`CheckMainExistsAsync`）で `Exists` を検出した場合、直接リネーム前・旧ファイル退避切替前の双方で上書き確認および再バックアップを強制再実行（不一致継続またはスキップ時はリネームを行わず安全停止）。
+- **【P1-02】旧ファイル退避直前の通常ファイル種類確認失敗（`-2`）を無視してリネームしないよう修正 (`FtpTransferEngine.cs`)**:
+  - `VerifyRemoteFileKindAndSizeAsync` を導入し、通常ファイル未確認（`-2`）と通常ファイル確認済み・サイズ取得不能（`-1`）を明確に分離（ユーザー対象は `isManagedInternalTempFile: false` で検証）。
+  - `ExecuteSafeUploadCoreAsync` の旧ファイル退避直前で `curOrig < -1`（`-2`）または `curOrig == -1` を検知した場合、必ず `CheckMainExistsAsync` で再確認し、`DirectoryConflict` は `RecoveryRequired`、種類不明は `CommitStateUnknown` で退避リネームを中止（`NotFound` 時は状態再評価）。
+- **【P1-03】旧版（Schema 2）の移行用ハッシュ残存データでは旧 WAL 削除済み・サイドカーあり状態でも厳格保護を有効化 (`FtpTransferEngine.cs`)**:
+  - `LoadBaseAndWalFullUnlocked` の `SchemaVersion = 2` 読込で `MigratedLegacyBaseSha256` または `MigratedLegacyWalSha256` が存在する場合、サイドカーおよび旧 WAL の有無にかかわらず `StrictUntrackedExistingProtection = true` を適用して `SchemaVersion = 3` へ昇格。
+
+### Fixed & Improved (P2: 4件全件修正 ＋ テスト期待値整合 ＋ xUnit 回帰テスト拡充)
+- **【P2-04】旧ファイル退避後（`MAIN -> OLD` 後）、最終切替（`TEMP -> MAIN`）直前にも一時ファイルの種類・存在・サイズを再検証し、異常時は安全ロールバックへ接続 (`FtpTransferEngine.cs`)**: `EnsureTempReadyBeforeSwapAsync("最終切替", allowRollbackOnFailure: true)` と `TempIntegrityBeforeFinalSwapException` を導入。`MAIN` 退避後に `TEMP` が `DirectoryConflict` / `Unknown` / サイズ不一致へ変化していた場合は、既存の `TryRollbackOldAsync` で `MAIN` を復元したうえで `CommitStateUnknown` により安全停止。
+- **【P2-05】64 ケース自動復旧 `[Theory]` テストの期待値不一致を修正 (`tests/FTPDX.Tests/SafetyAndRecoveryTests.cs`)**: `Swapped` 状態で `MAIN`・`OLD`・`TEMP` がすべて `NotFound` のケースについて、本番の状態遷移に合わせて期待値を `UploadJournalState.ManualReviewRequired` へ修正。あわせて未確定所有権テストのポジティブケースも実ストレージ（`download_path_map.json` / `.gen`）へ永続保存して検証するよう改善。
+- **【P2-06】種類不明（`IsTypeUnknown` / `MissingLocalPath`）だったドラッグ＆ドロップ対象および再試行対象について、送信範囲確定後の明示承認を必須化 (`FtpTransferEngine.cs` / `MainForm.cs` / `LocalizationManager.cs` / `lang/*.json`)**: 送信確認画面に `[種別未確認]` タグを明示し、`ResolveAndConfirmUnknownLocalTargetsCoreAsync` と `ConfirmResolvedUnknownTargetsAsync` でフォルダ配下ファイル件数・合計サイズを表示してユーザー承認を得た場合のみ送信を許可（未承認・拒否時は保留）。
+- **【P2-07】アンインストール途中の強制終了で同一フォルダへ再インストール不能になる問題を解消 (`installer/InstallerEngine.cs`)**: インストール済み `FTPDX_Uninstaller.exe` 自身からのアンインストール時は、`install_manifest.txt` 削除および `WinIntegration.DeleteUninstallEntry()` より**前に** `TryPrepareDeferredCleanupMetadata` で SHA-256 署名付きメタデータ（`._ftpdx_del_<32hex>.json`）を `WriteThrough` + `Flush(true)` でアトミック永続保存。固定名 EXE の無条件削除を許さず、暗号学的ハッシュ照合による安全な復旧・再インストールを実現。
+- **【自動回帰テスト拡充】`tests/FTPDX.Tests/SafetyAndRecoveryTests.cs` に 6 メソッド（`[Fact]` 133 件 ＋ `[Theory]` 8 メソッド・計 230 実行ケース）を追加**。
+
 ## [v0.7.24] - 2026-12-08
 
 ### Security & Critical Fixes (P1: 4件全件修正)

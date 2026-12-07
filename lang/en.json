@@ -2,7 +2,7 @@
   "code": "en",
   "name": "English",
   "author": "salessystem-inc",
-  "version": "0.7.24",
+  "version": "0.7.25",
   "strings": {
     "app.title": "FTPDX {0} — Lightweight Resilient Parallel FTP/FTPS Client",
     "app.about_title": "About FTPDX",
@@ -360,6 +360,11 @@
     "msg.session_changed_abort": "Connection or session changed; operation aborted for safety.",
     "msg.remote_dir_unavailable": "Remote directory listing is unavailable or invalid. Please reload the remote directory before transferring.",
     "recovery.btn_close_all_gone": "Finish Recovery & Unlock (None Left)",
-    "recovery.confirm_close_all_gone": "Confirmed that neither the main file nor any recovery candidate exists on the server.\nFinish recovery and unlock ({0}) so you can re-upload?"
+    "recovery.confirm_close_all_gone": "Confirmed that neither the main file nor any recovery candidate exists on the server.\nFinish recovery and unlock ({0}) so you can re-upload?",
+    "msg.upload_type_unknown_tag": "[Type Unknown]",
+    "msg.confirm_unknown_targets_title": "Confirm Resolved Unknown Upload Targets",
+    "msg.confirm_unknown_targets_body": "{0} target(s) whose type could not be verified when selected were resolved as follows.\nTo prevent unintended folder-wide uploads, review the scope before continuing:\n\n{1}",
+    "msg.unknown_target_dir_item": "[Folder] {0} ({1:N0} files / {2} total)",
+    "msg.unknown_target_file_item": "[File] {0} ({1})"
   }
 }

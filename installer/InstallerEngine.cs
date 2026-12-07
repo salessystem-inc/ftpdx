@@ -403,7 +403,7 @@ public static class InstallerEngine
         }
     }
     public const string AppName = "FTPDX";
-    public const string AppVersion = "0.7.24";
+    public const string AppVersion = "0.7.25";
     private const int MaxPayloadEntries = 500;
     private const long MaxPayloadUncompressedBytes = 500L * 1024 * 1024; // 500MB
     public const string Publisher = "salessystem-inc";
@@ -894,53 +894,106 @@ public static class InstallerEngine
     /// ・移動後に強制終了した場合：.json と .exe の両方が SHA-256 一致で残るため検証済みとして自動清掃可能
     /// ・移動に失敗した場合：先に作成した .json を削除して false を返し、固定パスへの遅延削除は一切行わない
     /// </summary>
-    internal static bool TryStageUninstallerForDeferredDelete(string uninstallerExe, string fullInstallDir, out string? stagedExePath)
+    internal static Action<string>? UninstallStepHookForTest { get; set; }
+    internal static string? ProcessPathOverrideForTest { get; set; }
+
+    /// <summary>
+    /// P2-07: アンインストール時にインストール記録(install_manifest.txt)やWindows登録を削除する「前」に、
+    /// 実行中アンインストーラー(FTPDX_Uninstaller.exe)のSHA-256署名付き退避メタデータ(._ftpdx_del_&lt;32hex&gt;.json)を
+    /// アトミックに永続保存する。これにより、マニフェスト削除やWindows登録削除の直後に強制終了しても、
+    /// 次回再インストール時に IsVerifiedDeferredCleanupArtifact による暗号学的SHA-256照合で安全復旧・再インストール可能になる。
+    /// </summary>
+    internal static bool TryPrepareDeferredCleanupMetadata(
+        string uninstallerExe,
+        string fullInstallDir,
+        out string? candidateMetaPath,
+        out string? candidateExePath)
     {
-        stagedExePath = null;
-        string? candidateExe = null;
-        string? candidateMeta = null;
+        candidateMetaPath = null;
+        candidateExePath = null;
         string? tmpMeta = null;
         try
         {
             if (string.IsNullOrWhiteSpace(uninstallerExe) || !File.Exists(uninstallerExe)) return false;
             string fullInstall = Path.GetFullPath(fullInstallDir.Trim()).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
             string id = Guid.NewGuid().ToString("N");
-            candidateExe = Path.Combine(fullInstall, $"._ftpdx_del_{id}.exe");
-            candidateMeta = Path.Combine(fullInstall, $"._ftpdx_del_{id}.json");
-            tmpMeta = $"{candidateMeta}.{Guid.NewGuid():N}.tmp";
+            string exeTarget = Path.Combine(fullInstall, $"._ftpdx_del_{id}.exe");
+            string metaTarget = Path.Combine(fullInstall, $"._ftpdx_del_{id}.json");
+            tmpMeta = $"{metaTarget}.{Guid.NewGuid():N}.tmp";
 
             string sha = ComputeFileSha256(uninstallerExe);
-
-            // Step 1: 退避メタデータを EXE 移動より先にアトミック永続保存する
             var meta = new DeferredCleanupArtifactMeta
             {
                 SchemaVersion = 1,
                 TargetInstallDir = fullInstall,
-                StagedExeName = Path.GetFileName(candidateExe),
+                StagedExeName = Path.GetFileName(exeTarget),
                 Sha256 = sha,
                 CreatedAtUtc = DateTime.UtcNow.ToString("O")
             };
-            File.WriteAllText(tmpMeta, JsonSerializer.Serialize(meta, new JsonSerializerOptions { WriteIndented = true }), new UTF8Encoding(false));
-            File.Move(tmpMeta, candidateMeta, overwrite: false);
+            byte[] bytes = new UTF8Encoding(false).GetBytes(JsonSerializer.Serialize(meta, new JsonSerializerOptions { WriteIndented = true }));
+            using (var fs = new FileStream(tmpMeta, FileMode.CreateNew, FileAccess.Write, FileShare.None, 4096, FileOptions.WriteThrough))
+            {
+                fs.Write(bytes, 0, bytes.Length);
+                fs.Flush(flushToDisk: true);
+            }
+            File.Move(tmpMeta, metaTarget, overwrite: false);
             tmpMeta = null;
 
-            // Step 2: メタデータ永続化後に EXE を退避移動する
-            File.Move(uninstallerExe, candidateExe, overwrite: false);
-
-            stagedExePath = candidateExe;
+            candidateMetaPath = metaTarget;
+            candidateExePath = exeTarget;
             return true;
         }
         catch
         {
             if (!string.IsNullOrWhiteSpace(tmpMeta)) TryDeleteFile(tmpMeta);
-            if (!string.IsNullOrWhiteSpace(candidateMeta)) TryDeleteFile(candidateMeta);
-            if (!string.IsNullOrWhiteSpace(candidateExe) && File.Exists(candidateExe) && !File.Exists(uninstallerExe))
+            candidateMetaPath = null;
+            candidateExePath = null;
+            return false;
+        }
+    }
+
+    internal static bool TryMoveUninstallerToStagedTarget(
+        string uninstallerExe,
+        string candidateExePath,
+        out string? stagedExePath)
+    {
+        stagedExePath = null;
+        try
+        {
+            if (string.IsNullOrWhiteSpace(uninstallerExe) || !File.Exists(uninstallerExe)) return false;
+            if (string.IsNullOrWhiteSpace(candidateExePath)) return false;
+            File.Move(uninstallerExe, candidateExePath, overwrite: false);
+            stagedExePath = candidateExePath;
+            return true;
+        }
+        catch
+        {
+            if (!string.IsNullOrWhiteSpace(candidateExePath) && File.Exists(candidateExePath) && !File.Exists(uninstallerExe))
             {
-                try { File.Move(candidateExe, uninstallerExe, overwrite: false); } catch { }
+                try { File.Move(candidateExePath, uninstallerExe, overwrite: false); } catch { }
             }
             stagedExePath = null;
             return false;
         }
+    }
+
+    internal static bool TryStageUninstallerForDeferredDelete(string uninstallerExe, string fullInstallDir, out string? stagedExePath)
+    {
+        stagedExePath = null;
+        if (!TryPrepareDeferredCleanupMetadata(uninstallerExe, fullInstallDir, out string? candidateMeta, out string? candidateExe) ||
+            string.IsNullOrWhiteSpace(candidateMeta) || string.IsNullOrWhiteSpace(candidateExe))
+        {
+            return false;
+        }
+
+        if (TryMoveUninstallerToStagedTarget(uninstallerExe, candidateExe, out stagedExePath))
+        {
+            return true;
+        }
+
+        TryDeleteFile(candidateMeta);
+        stagedExePath = null;
+        return false;
     }
 
     internal static string BuildDeferredCleanupPowerShellScript()
@@ -2743,18 +2796,40 @@ public static class InstallerEngine
                 : $"Uninstallation incomplete because some files could not be deleted (uninstaller and Windows Apps & Features entry preserved):\n{details}");
         }
 
-        // 全主要ファイルの削除完了を確認した後に、マニフェスト・外部からのアンインストーラー・アプリ一覧登録を順番に削除
+        string uninstallerExe = Path.Combine(fullInstallDir, "FTPDX_Uninstaller.exe");
+        string? selfPath = !string.IsNullOrWhiteSpace(ProcessPathOverrideForTest)
+            ? ProcessPathOverrideForTest
+            : Environment.ProcessPath;
+        bool runningFromInstalledUninstaller = !string.IsNullOrWhiteSpace(selfPath) &&
+            string.Equals(Path.GetFullPath(selfPath), Path.GetFullPath(uninstallerExe), StringComparison.OrdinalIgnoreCase);
+
+        // P2-07: インストール済みアンインストーラー自身から実行されている場合は、
+        // install_manifest.txt や Windows アプリ一覧登録を削除する「前」に SHA-256 署名付き退避メタデータを永続保存する。
+        // これにより途中強制終了しても、固定名 FTPDX_Uninstaller.exe を暗号学的ハッシュ照合で安全復旧・再インストール可能にする。
+        string? preparedDeferredMeta = null;
+        string? preparedDeferredExe = null;
+        if (runningFromInstalledUninstaller && File.Exists(uninstallerExe))
+        {
+            if (!TryPrepareDeferredCleanupMetadata(uninstallerExe, fullInstallDir, out preparedDeferredMeta, out preparedDeferredExe) ||
+                string.IsNullOrWhiteSpace(preparedDeferredMeta) ||
+                string.IsNullOrWhiteSpace(preparedDeferredExe))
+            {
+                throw new IOException(isJapanese
+                    ? "アンインストーラーの安全な復旧メタデータを作成できなかったため、アンインストール完了処理を中止しました（インストール記録とアプリ一覧登録は維持されています）。"
+                    : "Could not create signed recovery metadata for the uninstaller; finalizing uninstall was aborted (manifest and Apps & Features entry preserved).");
+            }
+            UninstallStepHookForTest?.Invoke("after_deferred_meta");
+        }
+
+        // 全主要ファイルの削除完了（および必要時の署名付き復旧メタデータ永続化）を確認した後に、マニフェスト・登録を削除
         if (File.Exists(manifestPath) && !TryDeleteFileChecked(manifestPath, out string? mErr) && !string.IsNullOrEmpty(mErr))
         {
+            if (!string.IsNullOrWhiteSpace(preparedDeferredMeta)) TryDeleteFile(preparedDeferredMeta);
             throw new IOException(isJapanese
                 ? $"インストール記録ファイル(install_manifest.txt)を削除できませんでした: {mErr}"
                 : $"Could not remove install_manifest.txt: {mErr}");
         }
-
-        string uninstallerExe = Path.Combine(fullInstallDir, "FTPDX_Uninstaller.exe");
-        string? selfPath = Environment.ProcessPath;
-        bool runningFromInstalledUninstaller = !string.IsNullOrWhiteSpace(selfPath) &&
-            string.Equals(Path.GetFullPath(selfPath), Path.GetFullPath(uninstallerExe), StringComparison.OrdinalIgnoreCase);
+        UninstallStepHookForTest?.Invoke("after_manifest_delete");
 
         if (!runningFromInstalledUninstaller && File.Exists(uninstallerExe))
         {
@@ -2767,6 +2842,7 @@ public static class InstallerEngine
         }
 
         WinIntegration.DeleteUninstallEntry();
+        UninstallStepHookForTest?.Invoke("after_registry_delete");
 
         if (!runningFromInstalledUninstaller)
         {
@@ -2774,8 +2850,10 @@ public static class InstallerEngine
             return new UninstallOutcome(false, uninstallerExe, fullInstallDir, preservedRecoveryJournal, preservedRecoveryInfo);
         }
 
-        // P2-04: 一意退避名への改名に成功した場合のみ遅延削除を予約し、失敗時は固定名 FTPDX_Uninstaller.exe を遅延削除せず案内する
-        if (TryStageUninstallerForDeferredDelete(uninstallerExe, fullInstallDir, out string? stagedCleanupTarget) &&
+        // P2-04 / P2-07: 既に永続化済みの署名付きメタデータに対応する一意退避名へ改名する。
+        // 移動に失敗した場合でも、マニフェスト・登録削除済みのため署名付きメタデータは保持し、次回再インストール時のSHA-256検証清掃を可能にする。
+        if (!string.IsNullOrWhiteSpace(preparedDeferredExe) &&
+            TryMoveUninstallerToStagedTarget(uninstallerExe, preparedDeferredExe, out string? stagedCleanupTarget) &&
             !string.IsNullOrWhiteSpace(stagedCleanupTarget))
         {
             return new UninstallOutcome(true, stagedCleanupTarget, fullInstallDir, preservedRecoveryJournal, preservedRecoveryInfo);

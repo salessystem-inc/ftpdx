@@ -318,6 +318,11 @@ public static class LocalizationManager
         ["msg.upload_confirm_title"] = "FTPDX - アップロード確認",
         ["msg.upload_confirm_body"] = "選択したフォルダやファイルを本当にアップロードしますか？\n\n送信先リモート: {0}\n{3}\n対象項目 ({1:N0} 件):\n{2}",
         ["msg.upload_confirm_more"] = "  ...ほか {0:N0} 件",
+        ["msg.upload_type_unknown_tag"] = "[種別未確認]",
+        ["msg.confirm_unknown_targets_title"] = "種別未確認だった送信対象の最終確認",
+        ["msg.confirm_unknown_targets_body"] = "選択時点で種類を確認できなかった {0} 件の対象が、送信開始時点で以下の実体として検出されました。\n意図しないフォルダ全体送信を防ぐため、送信範囲を確認のうえ続行しますか？\n\n{1}",
+        ["msg.unknown_target_dir_item"] = "[フォルダ] {0}（配下 {1:N0} ファイル / 合計 {2}）",
+        ["msg.unknown_target_file_item"] = "[ファイル] {0}（{1}）",
         ["preview.title_upload"] = "FTPDX - アップロード プレビュー",
         ["preview.title_download"] = "FTPDX - ダウンロード プレビュー",
         ["preview.summary_upload"] = "方向: アップロード (ローカル → リモート)\n送信先リモート: {0}\n上位対象: {1:N0} 件 / 総ファイル数: {2:N0} 件 / 合計サイズ: {3}",
@@ -679,6 +684,11 @@ public static class LocalizationManager
         ["msg.upload_confirm_title"] = "FTPDX - Confirm Upload",
         ["msg.upload_confirm_body"] = "Are you sure you want to upload the selected folders and files?\n\nDestination Remote: {0}\n{3}\nSelected Items ({1:N0}):\n{2}",
         ["msg.upload_confirm_more"] = "  ...and {0:N0} more",
+        ["msg.upload_type_unknown_tag"] = "[Type Unknown]",
+        ["msg.confirm_unknown_targets_title"] = "Confirm Resolved Unknown Upload Targets",
+        ["msg.confirm_unknown_targets_body"] = "{0} target(s) whose type could not be verified when selected were resolved as follows.\nTo prevent unintended folder-wide uploads, review the scope before continuing:\n\n{1}",
+        ["msg.unknown_target_dir_item"] = "[Folder] {0} ({1:N0} files / {2} total)",
+        ["msg.unknown_target_file_item"] = "[File] {0} ({1})",
         ["preview.title_upload"] = "FTPDX - Upload Preview",
         ["preview.title_download"] = "FTPDX - Download Preview",
         ["preview.summary_upload"] = "Direction: Upload (Local → Remote)\nDestination Remote: {0}\nTop-level items: {1:N0} / Total files: {2:N0} / Total size: {3}",
@@ -1045,7 +1055,7 @@ public static class LocalizationManager
             Code = "xx-XX",
             Name = "Your Language Name",
             Author = "Your Name",
-            Version = "0.7.24",
+            Version = "0.7.25",
             Strings = new Dictionary<string, string>(baseDict, StringComparer.Ordinal)
         };
 

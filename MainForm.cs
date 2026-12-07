@@ -15,7 +15,7 @@ namespace FTPDX;
 
 public class MainForm : Form
 {
-    private const string AppVersion = "v0.7.24";
+    private const string AppVersion = "v0.7.25";
 
     private readonly FtpTransferEngine _engine = new();
     private CancellationTokenSource? _transferCts;
@@ -2553,7 +2553,51 @@ public class MainForm : Form
     }
 
     private bool ConfirmUpload(LocalSelectionTarget[] localTargets, string? explicitRemotePath = null)
-        => ConfirmUpload(localTargets.Select(t => t.LocalPath).ToArray(), explicitRemotePath);
+    {
+        var displayItems = localTargets.Select(t =>
+        {
+            string n = Path.GetFileName(t.LocalPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+            string baseName = string.IsNullOrWhiteSpace(n) ? t.LocalPath : n;
+            return t.IsTypeUnknown ? $"{baseName} {T("msg.upload_type_unknown_tag")}" : baseName;
+        }).ToArray();
+        return ConfirmUpload(displayItems, explicitRemotePath);
+    }
+
+    private Task<bool> ConfirmResolvedUnknownTargetsAsync(IReadOnlyList<ResolvedUnknownLocalTargetInfo> resolvedTargets)
+    {
+        if (resolvedTargets.Count == 0) return Task.FromResult(true);
+
+        bool AskOnUi()
+        {
+            var sb = new StringBuilder();
+            foreach (var item in resolvedTargets.Take(10))
+            {
+                string detail = item.IsDirectory
+                    ? T("msg.unknown_target_dir_item", item.LocalPath, item.FileCount, FormatBytes(item.TotalBytes))
+                    : T("msg.unknown_target_file_item", item.LocalPath, FormatBytes(item.TotalBytes));
+                sb.AppendLine($"  - {detail}");
+            }
+            if (resolvedTargets.Count > 10)
+            {
+                sb.AppendLine(T("msg.upload_confirm_more", resolvedTargets.Count - 10));
+            }
+
+            var dr = MessageBox.Show(
+                this,
+                T("msg.confirm_unknown_targets_body", resolvedTargets.Count, sb.ToString().TrimEnd()),
+                T("msg.confirm_unknown_targets_title"),
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Warning,
+                MessageBoxDefaultButton.Button2);
+            return dr == DialogResult.Yes;
+        }
+
+        if (InvokeRequired)
+        {
+            return Task.FromResult((bool)Invoke(new Func<bool>(AskOnUi)));
+        }
+        return Task.FromResult(AskOnUi());
+    }
 
     private bool ConfirmUpload(string[] localPaths, string? explicitRemotePath = null)
     {
@@ -3387,7 +3431,8 @@ public class MainForm : Form
                 _transferCts.Token,
                 backupConfig,
                 UpdateBackupCounters,
-                UpdateScanCounters);
+                UpdateScanCounters,
+                confirmUnknownTargetsAsync: ConfirmResolvedUnknownTargetsAsync);
 
             FinishTransfer(T("msg.label_upload"), res);
             await LoadRemoteDirectoryAsync(targetRemotePath);
@@ -3456,7 +3501,8 @@ public class MainForm : Form
                 UpdateBackupCounters,
                 UpdateScanCounters,
                 localBaseRootDir: _currentLocalPath,
-                remoteBaseForManifest: _currentRemotePath);
+                remoteBaseForManifest: _currentRemotePath,
+                confirmUnknownTargetsAsync: ConfirmResolvedUnknownTargetsAsync);
 
             FinishTransfer(T("msg.label_retry"), res);
             LoadLocalDirectory(_currentLocalPath);

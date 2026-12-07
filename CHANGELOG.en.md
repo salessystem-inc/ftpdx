@@ -1,3 +1,19 @@
+## [v0.7.25] - 2026-12-08
+
+### Security & Critical Fixes (All 3 P1 Findings)
+- **[P1-01] Linked final main-file existence verification with overwrite approval and backup state (`FtpTransferEngine.cs`)**:
+  - Updated `ConfirmOverwriteIfExistsAsync` and `VerifyOrRebackupBeforeOverwriteAsync` to return observed `RemoteFileExistence`, and added `RunPreSwapApprovalAndVerifyMainAsync` in `ExecuteSafeUploadCoreAsync` so if `MAIN` changes from `NotFound` at approval time to `Exists` at final verification, approval & re-backup are re-executed before either direct rename or staged-old fallback.
+- **[P1-02] Stopped ignoring regular-file kind check failures (`-2`) before staging the old file (`FtpTransferEngine.cs`)**:
+  - Separated `-2` (not verified regular file) from `-1` (verified regular file, size unknown) in `VerifyRemoteFileKindAndSizeAsync` (using `isManagedInternalTempFile: false` for user targets) and re-verified `CheckMainExistsAsync` before staging `MAIN -> OLD`, blocking `DirectoryConflict` (`RecoveryRequired`) and `Unknown` (`CommitStateUnknown`).
+- **[P1-03] Enforced `StrictUntrackedExistingProtection = true` on `SchemaVersion = 2` maps carrying legacy migration hashes even when `.gen` exists and the old WAL was already deleted (`FtpTransferEngine.cs`)**.
+
+### Fixed & Improved (All 4 P2 Findings + Test Alignment + 230 xUnit Test Cases)
+- **[P2-04]** Re-verified temporary file type, existence, and size after staging `MAIN -> OLD` and immediately before final `TEMP -> MAIN` rename (`EnsureTempReadyBeforeSwapAsync(..., allowRollbackOnFailure: true)`), routing failures through `TempIntegrityBeforeFinalSwapException` into `TryRollbackOldAsync` to restore the original `MAIN` file cleanly (`FtpTransferEngine.cs`).
+- **[P2-05]** Aligned the 64-case `AutoRecovery_Swapped` `[Theory]` all-`NotFound` expectation with production `UploadJournalState.ManualReviewRequired`, and persisted the unconfirmed-reservation positive test fixture to disk storage (`tests/FTPDX.Tests/SafetyAndRecoveryTests.cs`).
+- **[P2-06]** Flagged `IsTypeUnknown` items in `ConfirmUpload` and required explicit scope confirmation (`ResolveAndConfirmUnknownLocalTargetsCoreAsync` / `ConfirmResolvedUnknownTargetsAsync`) with resolved folder file counts and byte totals before uploading previously unknown drag-and-drop or `MissingLocalPath` retry targets (`FtpTransferEngine.cs`, `MainForm.cs`, `LocalizationManager.cs`, `lang/*.json`).
+- **[P2-07]** Persisted SHA-256-signed deferred cleanup metadata (`TryPrepareDeferredCleanupMetadata` with `WriteThrough` + `Flush(true)`) **before** deleting `install_manifest.txt` or Windows Apps & Features registry entries when uninstalling from `FTPDX_Uninstaller.exe`, enabling cryptographically verified recovery and reinstall into the same folder after mid-uninstall crashes (`installer/InstallerEngine.cs`).
+- **[Tests]** Added 6 test methods (bringing `SafetyAndRecoveryTests.cs` to 133 `[Fact]` + 8 `[Theory]` = 230 test cases) covering all 7 v0.7.24 review findings.
+
 ## [v0.7.24] - 2026-12-08
 
 ### Security & Critical Fixes (All 4 P1 Findings)
