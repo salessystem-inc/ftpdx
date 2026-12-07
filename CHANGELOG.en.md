@@ -1,3 +1,18 @@
+## [v0.7.19] - 2026-12-07
+
+### Security & Critical Fixes (All 2 P1 Findings)
+- **[P1-01] Made base-missing legacy WAL migration conditional with strict protection for untracked existing files (`FtpTransferEngine.cs`, `MainForm.cs`)**:
+  - Added persisted `StrictUntrackedExistingProtection` to `DownloadOwnershipBaseDocument` and `DownloadOwnershipIndex` (preserved across compactions and reloads).
+  - When migrating an ambiguous WAL-only legacy state without a base JSON, tracked files keep working normally while untracked existing files are never silently overwritten (redirected with `overwrite: false`) and never skipped on same-size across preview summary, preview details, and live transfer.
+- **[P1-02] Automatically re-canonicalized offline NAS keys when NAS reconnects while cache remains warm (`FtpTransferEngine.cs`)**:
+  - Added `LocalPathCanonicalizer.IsPotentiallyRecanonicalizableKey`, per-index `_recanonicalizableKeys` tracking, and `DownloadPathOwnershipMap.RecanonicalizeCachedIndexIfNeededUnlocked` so fixed local drives retain O(1) fast paths while reconnected network drives immediately re-canonicalize and persist without cache invalidation.
+
+### Fixed & Improved (All 3 P2 Findings + 100 xUnit Regression Tests)
+- **[P2-03]** Added `MigratedLegacyBaseSha256` and `VerifyBaseOnlyLegacyMigrationCrashMatch` so crashes between writing the new `SchemaVersion = 2` base JSON and writing `.gen` during WAL-less base-only legacy migrations resume safely after verifying `.legacy.bak` SHA-256 and canonicalized `EntriesSha256`.
+- **[P2-04]** Upgraded `CreateLegacyBackupStrict` to verify existing `.legacy.bak` size + SHA-256 against the source, write backups atomically via `WriteThrough` temp files + `Flush(flushToDisk: true)`, and abort migration on any integrity mismatch.
+- **[P2-05]** Blocked warm-cache reuse and incremental WAL delta sync whenever `download_path_map.gen` is missing (`baseStat.Exists && !genStat.Exists`), routing directly to fail-closed full verification and requiring `sidecar.Exists && !sidecar.IsLegacy3Field` for delta sync.
+- **[Tests]** Expanded `tests/FTPDX.Tests/SafetyAndRecoveryTests.cs` from 93 to 100 tests covering all 5 findings including warm-cache NAS reconnect and warm-cache missing-sidecar scenarios.
+
 ## [v0.7.18] - 2026-12-07
 
 ### Build Fixes (P0 / GitHub Actions CI: All 2 Errors Fixed)

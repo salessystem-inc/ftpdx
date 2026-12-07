@@ -248,6 +248,38 @@ internal static class LocalPathCanonicalizer
     private static readonly ConcurrentDictionary<char, bool> KnownFixedLocalDrives = new();
     internal static Func<string, string>? OverrideForTest { get; set; }
 
+    /// <summary>
+    /// P1-02: キャッシュ維持中の NAS 接続復帰等を低コストで検知するため、
+    /// ネットワークドライブ・未接続ドライブ・8.3短縮パス・テスト用フック対象など再正規化の余地があるキーを判別する。
+    /// 確定済みのローカル固定ドライブ(C:\ 等)上の通常パスは false を返し O(1) の高速経路を維持する。
+    /// </summary>
+    public static bool IsPotentiallyRecanonicalizableKey(string key)
+    {
+        if (string.IsNullOrWhiteSpace(key)) return false;
+        if (OverrideForTest != null) return true;
+        if (!OperatingSystem.IsWindows()) return false;
+        if (key.Contains('~')) return true;
+
+        if (key.Length >= 2 && char.IsLetter(key[0]) && key[1] == ':')
+        {
+            char driveLetter = char.ToUpperInvariant(key[0]);
+            if (KnownFixedLocalDrives.ContainsKey(driveLetter)) return false;
+            try
+            {
+                var di = new DriveInfo(key[..2]);
+                if (di.DriveType == DriveType.Fixed)
+                {
+                    KnownFixedLocalDrives.TryAdd(driveLetter, true);
+                    return false;
+                }
+            }
+            catch { }
+            return true; // ネットワークドライブまたはオフライン/未割当ドライブ
+        }
+
+        return false;
+    }
+
     public static string CanonicalizeForOwnershipKey(string localPath)
     {
         string full = Path.TrimEndingDirectorySeparator(Path.GetFullPath(localPath));
@@ -360,7 +392,11 @@ internal sealed class DownloadOwnershipBaseDocument
     public long Generation { get; set; } = 1;
     public long BaseSeq { get; set; } = 0;
     public string EntriesSha256 { get; set; } = "";
+    public string MigratedLegacyBaseSha256 { get; set; } = "";
     public string MigratedLegacyWalSha256 { get; set; } = "";
+    // P1-01: ベースJSON欠落・未作成の区別不能な旧WALのみ移行では true を永続保持し、
+    // 所有権不明な既存ローカルファイルへの無確認上書き・誤スキップを防止する
+    public bool StrictUntrackedExistingProtection { get; set; } = false;
     public Dictionary<string, DownloadOwnershipEntry> Entries { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 }
 
@@ -378,25 +414,42 @@ internal sealed class DownloadOwnershipWalRecord
 internal sealed class DownloadOwnershipIndex
 {
     public Dictionary<string, DownloadOwnershipEntry> Entries { get; }
+    public bool StrictUntrackedExistingProtection { get; set; }
     private readonly Dictionary<string, HashSet<string>> _confirmedPathsBySourceKey;
+    private readonly HashSet<string> _recanonicalizableKeys;
 
     private DownloadOwnershipIndex(
         Dictionary<string, DownloadOwnershipEntry> entries,
-        Dictionary<string, HashSet<string>> confirmedBySource)
+        Dictionary<string, HashSet<string>> confirmedBySource,
+        HashSet<string> recanonicalizableKeys,
+        bool strictUntrackedExistingProtection)
     {
         Entries = entries;
         _confirmedPathsBySourceKey = confirmedBySource;
+        _recanonicalizableKeys = recanonicalizableKeys;
+        StrictUntrackedExistingProtection = strictUntrackedExistingProtection;
     }
 
     public static DownloadOwnershipIndex Empty => new(
         new Dictionary<string, DownloadOwnershipEntry>(StringComparer.OrdinalIgnoreCase),
-        new Dictionary<string, HashSet<string>>(StringComparer.Ordinal));
+        new Dictionary<string, HashSet<string>>(StringComparer.Ordinal),
+        new HashSet<string>(StringComparer.OrdinalIgnoreCase),
+        strictUntrackedExistingProtection: false);
 
-    public static DownloadOwnershipIndex BuildFrom(Dictionary<string, DownloadOwnershipEntry> entries)
+    public bool HasRecanonicalizableKeys => _recanonicalizableKeys.Count > 0;
+
+    public static DownloadOwnershipIndex BuildFrom(
+        Dictionary<string, DownloadOwnershipEntry> entries,
+        bool strictUntrackedExistingProtection = false)
     {
         var reverse = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
+        var recan = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var kv in entries)
         {
+            if (LocalPathCanonicalizer.IsPotentiallyRecanonicalizableKey(kv.Key))
+            {
+                recan.Add(kv.Key);
+            }
             if (kv.Value.Confirmed && !string.IsNullOrWhiteSpace(kv.Value.SourceKey))
             {
                 if (!reverse.TryGetValue(kv.Value.SourceKey, out var set))
@@ -407,7 +460,7 @@ internal sealed class DownloadOwnershipIndex
                 set.Add(kv.Key);
             }
         }
-        return new DownloadOwnershipIndex(entries, reverse);
+        return new DownloadOwnershipIndex(entries, reverse, recan, strictUntrackedExistingProtection);
     }
 
     public DownloadOwnershipIndex Clone()
@@ -422,7 +475,7 @@ internal sealed class DownloadOwnershipIndex
                 PreviousSourceKey = kv.Value.PreviousSourceKey
             };
         }
-        return BuildFrom(copy);
+        return BuildFrom(copy, StrictUntrackedExistingProtection);
     }
 
     public void SetEntry(string normalizedKey, DownloadOwnershipEntry entry)
@@ -437,6 +490,11 @@ internal sealed class DownloadOwnershipIndex
         }
 
         Entries[normalizedKey] = entry;
+        if (LocalPathCanonicalizer.IsPotentiallyRecanonicalizableKey(normalizedKey))
+        {
+            _recanonicalizableKeys.Add(normalizedKey);
+        }
+
         if (entry.Confirmed && !string.IsNullOrWhiteSpace(entry.SourceKey))
         {
             if (!_confirmedPathsBySourceKey.TryGetValue(entry.SourceKey, out var newSet))
@@ -459,6 +517,45 @@ internal sealed class DownloadOwnershipIndex
             if (oldSet.Count == 0) _confirmedPathsBySourceKey.Remove(old.SourceKey);
         }
         Entries.Remove(normalizedKey);
+        _recanonicalizableKeys.Remove(normalizedKey);
+    }
+
+    /// <summary>
+    /// P1-02: キャッシュ維持中に NAS がオフラインからオンラインへ復帰した（またはテスト用マッピングが変化した）かを検出する。
+    /// 同一ドライブ文字の非短縮パスはドライブ単位で 1 回だけ照会し、大量エントリ時のコストを最小化する。
+    /// </summary>
+    public bool AnyKeyNeedsRecanonicalization()
+    {
+        if (_recanonicalizableKeys.Count == 0) return false;
+
+        bool usingTestHook = LocalPathCanonicalizer.OverrideForTest != null;
+        HashSet<char>? unchangedDrives = usingTestHook ? null : new HashSet<char>();
+
+        foreach (string key in _recanonicalizableKeys)
+        {
+            if (!usingTestHook && !key.Contains('~') && key.Length >= 2 && char.IsLetter(key[0]) && key[1] == ':')
+            {
+                char drive = char.ToUpperInvariant(key[0]);
+                if (unchangedDrives!.Contains(drive)) continue;
+
+                string canon = DownloadPathOwnershipMap.NormalizeLocalKey(key);
+                if (!string.Equals(canon, key, StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+                unchangedDrives.Add(drive);
+            }
+            else
+            {
+                string canon = DownloadPathOwnershipMap.NormalizeLocalKey(key);
+                if (!string.Equals(canon, key, StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
     }
 
     public IReadOnlyCollection<string>? GetConfirmedPathsForSource(string sourceKey)
@@ -469,14 +566,13 @@ internal sealed class DownloadOwnershipIndex
 }
 
 /// <summary>
-/// P1-02 / P1-03 / P1-04 / P2-05 / P2-06:
+/// P1-01 / P1-02 / P2-03 / P2-04 / P2-05:
 /// プロセス間 Mutex 保護下の世代・SHA-256・末尾Seq管理付き Append-Only WAL 永続所有権マップ。
-/// ・v0.7.12〜v0.7.16（コンパクション前・後すべて）を統一パイプラインで安全移行:
-///   1) 旧形式ベースJSONを元のキーのまま読込 -> 2) 旧WALを元のキーのまま全適用 ->
-///   3) 最終状態を正規化＋衝突保護 -> 4) 旧データの厳格バックアップ(.legacy.bak、失敗時は移行中止) ->
-///   5) SchemaVersion=2(EntriesSha256 + MigratedLegacyWalSha256)と4項目.gen永続保存 -> 6) 旧WAL整理
-/// ・SchemaVersion=2 読み込み時もハッシュ検証・WAL適用後に未正規化NASキーがあれば自動正規化移行
-/// ・移行途中の強制終了は MigratedLegacyWalSha256 照合で安全再開し、通常の.genサイドカー消失はフェイルクローズ停止
+/// ・v0.7.12〜v0.7.16（ベースなしWALのみ含む）の統一安全移行：ベース欠落区別不能時は StrictUntrackedExistingProtection=true を付与
+/// ・移行前バックアップ(.legacy.bak)はアトミック書込＋原本とのサイズ・SHA-256完全一致検証を必須化
+/// ・WALなし旧ベースJSONのみの移行途中強制終了も MigratedLegacyBaseSha256 ＋ .legacy.bak 照合で安全再開
+/// ・キャッシュ維持中の NAS オンライン復帰を未正規化キー追跡で自動検知し、即座に再正規化・保護継続
+/// ・世代サイドカー(.gen)消失時はキャッシュ再利用・増分同期を一切許可せず厳格全件検証へフォールバック
 /// </summary>
 internal static class DownloadPathOwnershipMap
 {
@@ -506,6 +602,7 @@ internal static class DownloadPathOwnershipMap
     private static long _cachedCurrentSeq = 0;
     private static bool _cachedHasWalMarker = false;
     private static bool _cachedStaleWalBlocksAppend = false;
+    private static bool _cachedStrictUntrackedProtection = false;
     private static DownloadOwnershipIndex? _cachedIndex;
 
     private static string? _mapDirectoryOverride;
@@ -557,6 +654,7 @@ internal static class DownloadPathOwnershipMap
         _cachedCurrentSeq = 0;
         _cachedHasWalMarker = false;
         _cachedStaleWalBlocksAppend = false;
+        _cachedStrictUntrackedProtection = false;
     }
 
     internal static string BaseDirPath => string.IsNullOrWhiteSpace(_mapDirectoryOverride)
@@ -685,14 +783,13 @@ internal static class DownloadPathOwnershipMap
         return (true, fi.Length, fi.LastWriteTimeUtc.Ticks);
     }
 
-    private static void WriteTextAtomicWithFlushStrict(string targetPath, string content)
+    private static void WriteBytesAtomicWithFlushStrict(string targetPath, byte[] bytes)
     {
         string? dir = Path.GetDirectoryName(targetPath);
         if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
         string tmp = Path.Combine(dir ?? ".", $"._ftpdx_map_{Guid.NewGuid():N}.ftpdxtmp");
         try
         {
-            byte[] bytes = new UTF8Encoding(false).GetBytes(content);
             using (var fs = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None, 4096, FileOptions.WriteThrough))
             {
                 fs.Write(bytes, 0, bytes.Length);
@@ -707,29 +804,85 @@ internal static class DownloadPathOwnershipMap
         }
     }
 
+    private static void WriteTextAtomicWithFlushStrict(string targetPath, string content)
+        => WriteBytesAtomicWithFlushStrict(targetPath, new UTF8Encoding(false).GetBytes(content));
+
+    /// <summary>
+    /// P2-04: 移行前バックアップ(.legacy.bak)をアトミックに作成し、原本とのサイズ・SHA-256 完全一致を保証する。
+    /// ・既存の .legacy.bak が部分書込や別データ（サイズまたは SHA-256 不一致）の場合は正式バックアップとして認めず、
+    ///   一時ファイル経由で完全なバックアップを再作成して検証する（失敗時は移行を中止）。
+    /// </summary>
     private static void CreateLegacyBackupStrict(string sourcePath)
     {
         if (!File.Exists(sourcePath)) return;
         string backupPath = sourcePath + ".legacy.bak";
-        if (File.Exists(backupPath)) return;
+        string? dir = Path.GetDirectoryName(backupPath);
+        string tmpBak = Path.Combine(dir ?? ".", $"._ftpdx_bak_{Guid.NewGuid():N}.ftpdxtmp");
 
         try
         {
+            byte[] sourceBytes = File.ReadAllBytes(sourcePath);
+            long sourceLen = sourceBytes.LongLength;
+            string sourceSha = ComputeBytesSha256(sourceBytes);
+
+            if (File.Exists(backupPath))
+            {
+                var existingInfo = new FileInfo(backupPath);
+                if (existingInfo.Length == sourceLen)
+                {
+                    string existingSha = ComputeBytesSha256(File.ReadAllBytes(backupPath));
+                    if (string.Equals(existingSha, sourceSha, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return; // 既存のバックアップが原本とサイズ・SHA-256 ともに完全一致
+                    }
+                }
+            }
+
             if (LegacyBackupCopyOverrideForTest != null)
             {
-                LegacyBackupCopyOverrideForTest(sourcePath, backupPath);
+                LegacyBackupCopyOverrideForTest(sourcePath, tmpBak);
             }
             else
             {
-                File.Copy(sourcePath, backupPath, overwrite: false);
+                using (var fs = new FileStream(tmpBak, FileMode.CreateNew, FileAccess.Write, FileShare.None, 4096, FileOptions.WriteThrough))
+                {
+                    fs.Write(sourceBytes, 0, sourceBytes.Length);
+                    fs.Flush(flushToDisk: true);
+                }
             }
+
+            if (!File.Exists(tmpBak))
+            {
+                throw new IOException($"Temporary backup file was not created: {tmpBak}");
+            }
+            byte[] tmpBytes = File.ReadAllBytes(tmpBak);
+            if (tmpBytes.LongLength != sourceLen ||
+                !string.Equals(ComputeBytesSha256(tmpBytes), sourceSha, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new InvalidDataException($"Backup integrity verification failed (size/SHA-256 mismatch) for '{sourcePath}'.");
+            }
+
+            File.Move(tmpBak, backupPath, overwrite: true);
+
+            byte[] finalBytes = File.ReadAllBytes(backupPath);
+            if (finalBytes.LongLength != sourceLen ||
+                !string.Equals(ComputeBytesSha256(finalBytes), sourceSha, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new InvalidDataException($"Final backup integrity verification failed for '{backupPath}'.");
+            }
+        }
+        catch (NonRetryableTransferException)
+        {
+            try { if (File.Exists(tmpBak)) File.Delete(tmpBak); } catch { }
+            throw;
         }
         catch (Exception ex)
         {
+            try { if (File.Exists(tmpBak)) File.Delete(tmpBak); } catch { }
             InvalidateInMemoryCache();
             throw new NonRetryableTransferException(
                 SafeUploadOutcome.RecoveryRequired,
-                $"旧形式の所有権データ({sourcePath})の移行前バックアップ作成に失敗したため移行を中止しました: {ex.Message}",
+                $"旧形式の所有権データ({sourcePath})の移行前バックアップ作成または完全性検証に失敗したため移行を中止しました: {ex.Message}",
                 ex);
         }
     }
@@ -837,11 +990,6 @@ internal static class DownloadPathOwnershipMap
         }
     }
 
-    /// <summary>
-    /// P1-03 / P1-04: 旧WAL全適用後の最終状態（または SchemaVersion=2 読み込み後の状態）に対してのみ
-    /// ローカルパスキーを正規化し、異なる所有者の衝突は __CONFLICT__|... (Confirmed=false) として安全保護する。
-    /// オフラインNAS等で正規化できないキーは削除せずそのまま保持する。
-    /// </summary>
     private static Dictionary<string, DownloadOwnershipEntry> CanonicalizeEntriesSafely(
         IReadOnlyDictionary<string, DownloadOwnershipEntry> sourceEntries,
         out bool anyKeyChanged)
@@ -950,10 +1098,6 @@ internal static class DownloadPathOwnershipMap
         }
     }
 
-    /// <summary>
-    /// P1-03: v0.7.15 旧形式 WAL（G/Seq なし）を「元のキーのまま」全レコード適用する。
-    /// 正規化は全レコード適用後に一括実施することで、別表記キーへの削除誤波及を根絶する。
-    /// </summary>
     private static void ApplyLegacyV0715WalRawStrict(
         Dictionary<string, DownloadOwnershipEntry> target,
         byte[] walBytes,
@@ -1113,12 +1257,53 @@ internal static class DownloadPathOwnershipMap
         }
     }
 
+    /// <summary>
+    /// P2-03: WAL が存在しない旧ベース JSON のみの移行途中で（新ベース保存直後・.gen 保存前に）強制終了した場合に、
+    /// .legacy.bak の SHA-256 および再正規化結果が現在の新ベース JSON と完全一致することを検証する。
+    /// </summary>
+    private static bool VerifyBaseOnlyLegacyMigrationCrashMatch(
+        string mapPath,
+        string expectedLegacyBaseSha256,
+        Dictionary<string, DownloadOwnershipEntry> currentMigratedEntries)
+    {
+        try
+        {
+            string bakPath = mapPath + ".legacy.bak";
+            if (!File.Exists(bakPath)) return false;
+
+            byte[] bakBytes = File.ReadAllBytes(bakPath);
+            if (!string.Equals(ComputeBytesSha256(bakBytes), expectedLegacyBaseSha256, StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            using var jdoc = JsonDocument.Parse(Encoding.UTF8.GetString(bakBytes));
+            if (jdoc.RootElement.ValueKind != JsonValueKind.Object) return false;
+            if (jdoc.RootElement.TryGetProperty("SchemaVersion", out _)) return false;
+
+            var parsedBak = new Dictionary<string, DownloadOwnershipEntry>(StringComparer.OrdinalIgnoreCase);
+            ParseEntriesObjectRawStrict(jdoc.RootElement, parsedBak);
+            var canonicalBak = CanonicalizeEntriesSafely(parsedBak, out _);
+
+            return string.Equals(
+                ComputeEntriesSha256(canonicalBak),
+                ComputeEntriesSha256(currentMigratedEntries),
+                StringComparison.OrdinalIgnoreCase);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     private static void WriteSchema2BaseFileStrictUnlocked(
         long generation,
         long baseSeq,
         Dictionary<string, DownloadOwnershipEntry> entries,
         bool countAsCompaction,
-        string migratedLegacyWalSha256 = "")
+        string migratedLegacyBaseSha256 = "",
+        string migratedLegacyWalSha256 = "",
+        bool strictUntrackedExistingProtection = false)
     {
         string p = MapFilePath;
         var doc = new DownloadOwnershipBaseDocument
@@ -1127,7 +1312,9 @@ internal static class DownloadPathOwnershipMap
             Generation = generation,
             BaseSeq = baseSeq,
             EntriesSha256 = ComputeEntriesSha256(entries),
+            MigratedLegacyBaseSha256 = migratedLegacyBaseSha256 ?? "",
             MigratedLegacyWalSha256 = migratedLegacyWalSha256 ?? "",
+            StrictUntrackedExistingProtection = strictUntrackedExistingProtection,
             Entries = entries
         };
         try
@@ -1172,11 +1359,9 @@ internal static class DownloadPathOwnershipMap
         var walStat = StatFileStrict(wal);
         var genStat = StatFileStrict(genPath);
 
-        // P1-02: v0.7.16 の初回コンパクション前状態（3項目サイドカー 1|0|1 ＋ ベースJSONなしまたは旧フラットJSON）を明示判定
         bool isV0716PreCompactionCandidate =
             sidecar.Exists && sidecar.IsLegacy3Field && sidecar.Generation == 1 && sidecar.BaseSeq == 0;
 
-        // P1-05: 4項目サイドカー(v0.7.17+)または第2世代以降の3項目サイドカーが存在するのにベースJSONが消失している場合は無条件フェイルクローズ
         if (sidecar.Exists && !baseStat.Exists && !isV0716PreCompactionCandidate)
         {
             InvalidateInMemoryCache();
@@ -1190,13 +1375,17 @@ internal static class DownloadPathOwnershipMap
         long baseSeq = 0;
         bool isSchema2Base = false;
         bool needsSchema2UpgradeSave = false;
+        bool strictUntrackedProtection = false;
+        string migratedLegacyBaseSha = "";
         string migratedLegacyWalSha = "";
+        string currentLegacyBaseFileSha = "";
 
         if (baseStat.Exists)
         {
             try
             {
-                string json = File.ReadAllText(p, Encoding.UTF8);
+                byte[] baseFileBytes = File.ReadAllBytes(p);
+                string json = Encoding.UTF8.GetString(baseFileBytes);
                 if (string.IsNullOrWhiteSpace(json))
                 {
                     throw new InvalidDataException("Download ownership map file is empty.");
@@ -1222,10 +1411,20 @@ internal static class DownloadPathOwnershipMap
                     }
                     baseGen = genProp.GetInt64();
                     baseSeq = seqProp.GetInt64();
+                    if (jdoc.RootElement.TryGetProperty("MigratedLegacyBaseSha256", out var migBaseProp) &&
+                        migBaseProp.ValueKind == JsonValueKind.String)
+                    {
+                        migratedLegacyBaseSha = migBaseProp.GetString() ?? "";
+                    }
                     if (jdoc.RootElement.TryGetProperty("MigratedLegacyWalSha256", out var migProp) &&
                         migProp.ValueKind == JsonValueKind.String)
                     {
                         migratedLegacyWalSha = migProp.GetString() ?? "";
+                    }
+                    if (jdoc.RootElement.TryGetProperty("StrictUntrackedExistingProtection", out var strictProp) &&
+                        strictProp.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                    {
+                        strictUntrackedProtection = strictProp.GetBoolean();
                     }
 
                     isSchema2Base = true;
@@ -1249,7 +1448,6 @@ internal static class DownloadPathOwnershipMap
                     }
                     else if (sidecar.Exists && sidecar.IsLegacy3Field)
                     {
-                        // v0.7.16 (3項目サイドカー＋ハッシュなしSchemaVersion=2) からのアップグレード
                         needsSchema2UpgradeSave = true;
                     }
                     else
@@ -1259,12 +1457,12 @@ internal static class DownloadPathOwnershipMap
                 }
                 else
                 {
-                    // 旧版フラットJSON: 許されるのはサイドカーなし(v0.7.12〜v0.7.15)または v0.7.16 初回コンパクション前(1|0|*)のみ
                     if (sidecar.Exists && !isV0716PreCompactionCandidate)
                     {
                         throw new InvalidDataException(
                             $"旧形式の所有権マップが検出されましたが、世代サイドカーは第{sidecar.Generation}世代を記録しています（旧バージョンの混在起動による整合性崩れを検知）。");
                     }
+                    currentLegacyBaseFileSha = ComputeBytesSha256(baseFileBytes);
                     ParseEntriesObjectRawStrict(jdoc.RootElement, rawEntries);
                 }
             }
@@ -1286,7 +1484,7 @@ internal static class DownloadPathOwnershipMap
 
         // =========================================================
         // 統一旧版移行パイプライン (v0.7.12〜v0.7.15 & v0.7.16 初回コンパクション前)
-        // P1-01 / P1-02 / P1-03 / P2-05
+        // P1-01 / P1-03 / P2-03 / P2-04
         // =========================================================
         bool shouldRunLegacyMigration = !isSchema2Base && (
             (!sidecar.Exists && (baseStat.Exists || (walStat.Exists && walStat.Length > 0))) ||
@@ -1307,6 +1505,10 @@ internal static class DownloadPathOwnershipMap
             long migratedGen = isV0716PreCompactionCandidate ? 2 : 1;
             long migratedSeq = 0;
 
+            // P1-01: ベースJSONが存在せず旧WALのみ存在する場合、元々ベースなしの新規利用かベース消失かを
+            // 旧データだけでは判別できないため、条件付き移行として所有権不明既存ファイルの厳格保護を有効化する
+            bool migratedWithStrictUntrackedProtection = !baseStat.Exists && hadLegacyWal;
+
             if (hadLegacyWal)
             {
                 try
@@ -1316,7 +1518,6 @@ internal static class DownloadPathOwnershipMap
 
                     if (isV0716PreCompactionCandidate)
                     {
-                        // v0.7.16 初回コンパクション前 WAL (G=1, Seq=1..N) を元のキーのまま全適用
                         var rawIdx = DownloadOwnershipIndex.BuildFrom(rawEntries);
                         long seq = 0;
                         int lines = 0;
@@ -1325,7 +1526,6 @@ internal static class DownloadPathOwnershipMap
                     }
                     else
                     {
-                        // v0.7.15 旧形式 WAL (G=0, Seq=0) を元のキーのまま全適用
                         if (!LooksLikeLegacyV0715Wal(walBytes))
                         {
                             throw new InvalidDataException($"Unsupported or corrupt legacy WAL '{wal}'.");
@@ -1349,16 +1549,22 @@ internal static class DownloadPathOwnershipMap
                 }
             }
 
-            // P1-03: 旧WALを元のキーのまま全適用した最終状態に対して一括正規化＋衝突保護を実施
             var canonicalEntries = CanonicalizeEntriesSafely(rawEntries, out _);
 
-            // P2-05: 移行前バックアップ作成に失敗した場合は絶対に握りつぶさず移行を安全中止する
+            // P2-04: 原本とサイズ・SHA-256 完全一致を検証したアトミックバックアップを必須実行
             if (baseStat.Exists) CreateLegacyBackupStrict(p);
             if (hadLegacyWal) CreateLegacyBackupStrict(wal);
             if (sidecar.Exists) CreateLegacyBackupStrict(genPath);
 
-            // 新形式ベースJSON (EntriesSha256 + MigratedLegacyWalSha256) と 4項目 .gen サイドカーを確定
-            WriteSchema2BaseFileStrictUnlocked(migratedGen, migratedSeq, canonicalEntries, countAsCompaction: false, migratedLegacyWalSha256: walSha);
+            // P2-03: MigratedLegacyBaseSha256 と MigratedLegacyWalSha256 の両方を永続保存し、WALなし移行の中断からも安全再開可能にする
+            WriteSchema2BaseFileStrictUnlocked(
+                migratedGen,
+                migratedSeq,
+                canonicalEntries,
+                countAsCompaction: false,
+                migratedLegacyBaseSha256: currentLegacyBaseFileSha,
+                migratedLegacyWalSha256: walSha,
+                strictUntrackedExistingProtection: migratedWithStrictUntrackedProtection);
             WriteGenSidecarStrictUnlocked(migratedGen, migratedSeq, migratedSeq, hasWal: false);
 
             bool staleWalRemains = hadLegacyWal && !TryDeleteStaleWalFile(wal);
@@ -1367,7 +1573,7 @@ internal static class DownloadPathOwnershipMap
             walStat = StatFileStrict(wal);
             genStat = StatFileStrict(genPath);
 
-            var migratedIndex = DownloadOwnershipIndex.BuildFrom(canonicalEntries);
+            var migratedIndex = DownloadOwnershipIndex.BuildFrom(canonicalEntries, migratedWithStrictUntrackedProtection);
             _cachedMapPath = p;
             _cachedBaseExists = baseStat.Exists;
             _cachedBaseLength = baseStat.Length;
@@ -1384,12 +1590,13 @@ internal static class DownloadPathOwnershipMap
             _cachedCurrentSeq = migratedSeq;
             _cachedHasWalMarker = false;
             _cachedStaleWalBlocksAppend = staleWalRemains;
+            _cachedStrictUntrackedProtection = migratedWithStrictUntrackedProtection;
             _cachedIndex = migratedIndex;
             return migratedIndex;
         }
 
         // =========================================================
-        // P2-05 / P2-06: SchemaVersion=2 ベースJSON存在時の .gen サイドカー欠落判定
+        // P2-03 / P2-05: SchemaVersion=2 ベースJSON存在時の .gen サイドカー欠落判定
         // =========================================================
         if (isSchema2Base && !sidecar.Exists)
         {
@@ -1401,7 +1608,6 @@ internal static class DownloadPathOwnershipMap
                 byte[] walBytes = File.ReadAllBytes(wal);
                 if (string.Equals(ComputeBytesSha256(walBytes), migratedLegacyWalSha, StringComparison.OrdinalIgnoreCase))
                 {
-                    // P2-05: 移行ベース保存直後・.gen保存前の強制終了 -> サイドカー復元＋旧WAL清掃で安全再開
                     WriteGenSidecarStrictUnlocked(baseGen, baseSeq, baseSeq, hasWal: false);
                     staleAfterCrash = !TryDeleteStaleWalFile(wal);
                     recoveredFromMigrationCrash = true;
@@ -1410,9 +1616,19 @@ internal static class DownloadPathOwnershipMap
                     sidecar = ReadGenSidecarStrictUnlocked();
                 }
             }
+            else if (!walStat.Exists &&
+                     string.IsNullOrEmpty(migratedLegacyWalSha) &&
+                     !string.IsNullOrEmpty(migratedLegacyBaseSha) &&
+                     VerifyBaseOnlyLegacyMigrationCrashMatch(p, migratedLegacyBaseSha, rawEntries))
+            {
+                // P2-03: WALなし旧ベースJSON移行の「新ベース保存直後・.gen保存前」強制終了を .legacy.bak 照合で検証して安全再開
+                WriteGenSidecarStrictUnlocked(baseGen, baseSeq, baseSeq, hasWal: false);
+                genStat = StatFileStrict(genPath);
+                sidecar = ReadGenSidecarStrictUnlocked();
+                recoveredFromMigrationCrash = true;
+            }
             else if (baseGen == 1 && baseSeq == 0 && rawEntries.Count == 0 && !walStat.Exists)
             {
-                // 初回の空 SchemaVersion=2 ベース作成直後・.gen 作成前の強制終了のみ許容
                 WriteGenSidecarStrictUnlocked(1, 0, 0, hasWal: false);
                 genStat = StatFileStrict(genPath);
                 sidecar = ReadGenSidecarStrictUnlocked();
@@ -1421,7 +1637,6 @@ internal static class DownloadPathOwnershipMap
 
             if (!recoveredFromMigrationCrash)
             {
-                // P2-06: ベースJSONのみ復元・サイドカー消失による巻き戻りを検知してフェイルクローズ停止
                 InvalidateInMemoryCache();
                 throw new NonRetryableTransferException(
                     SafeUploadOutcome.RecoveryRequired,
@@ -1430,7 +1645,7 @@ internal static class DownloadPathOwnershipMap
 
             if (staleAfterCrash)
             {
-                var crashIdx = DownloadOwnershipIndex.BuildFrom(rawEntries);
+                var crashIdx = DownloadOwnershipIndex.BuildFrom(rawEntries, strictUntrackedProtection);
                 _cachedMapPath = p;
                 _cachedBaseExists = baseStat.Exists;
                 _cachedBaseLength = baseStat.Length;
@@ -1447,6 +1662,7 @@ internal static class DownloadPathOwnershipMap
                 _cachedCurrentSeq = baseSeq;
                 _cachedHasWalMarker = false;
                 _cachedStaleWalBlocksAppend = true;
+                _cachedStrictUntrackedProtection = strictUntrackedProtection;
                 _cachedIndex = crashIdx;
                 return crashIdx;
             }
@@ -1487,7 +1703,7 @@ internal static class DownloadPathOwnershipMap
                 $"ダウンロード所有権WAL({wal})が欠落または0バイトのため、最新所有権を復元できず安全停止しました（世代={baseGen}, 期待Seq={sidecar.LatestSeq}）。");
         }
 
-        var index = DownloadOwnershipIndex.BuildFrom(rawEntries);
+        var index = DownloadOwnershipIndex.BuildFrom(rawEntries, strictUntrackedProtection);
         long currentSeq = baseSeq;
         int walLines = 0;
         bool staleWalBlocksAppend = false;
@@ -1544,7 +1760,6 @@ internal static class DownloadPathOwnershipMap
                 $"ダウンロード所有権WAL({wal})の末尾レコード欠落または巻き戻りを検知しました (WAL最新Seq={currentSeq} < サイドカー記録Seq={sidecar.LatestSeq})。");
         }
 
-        // P1-04: SchemaVersion=2 読み込み＋WAL適用後も、未正規化の旧NASキー(Z:\等)が含まれていれば正規化移行する
         if (isSchema2Base && index.Entries.Count > 0)
         {
             var canonicalized = CanonicalizeEntriesSafely(index.Entries, out bool anyKeyCanonicalized);
@@ -1552,13 +1767,13 @@ internal static class DownloadPathOwnershipMap
             {
                 long nextGen = baseGen + 1;
                 long nextBaseSeq = currentSeq;
-                WriteSchema2BaseFileStrictUnlocked(nextGen, nextBaseSeq, canonicalized, countAsCompaction: false);
+                WriteSchema2BaseFileStrictUnlocked(nextGen, nextBaseSeq, canonicalized, countAsCompaction: false, strictUntrackedExistingProtection: strictUntrackedProtection);
                 WriteGenSidecarStrictUnlocked(nextGen, nextBaseSeq, nextBaseSeq, hasWal: false);
                 if (walStat.Exists && !TryDeleteStaleWalFile(wal))
                 {
                     staleWalBlocksAppend = true;
                 }
-                index = DownloadOwnershipIndex.BuildFrom(canonicalized);
+                index = DownloadOwnershipIndex.BuildFrom(canonicalized, strictUntrackedProtection);
                 baseGen = nextGen;
                 baseSeq = nextBaseSeq;
                 walLines = 0;
@@ -1572,7 +1787,7 @@ internal static class DownloadPathOwnershipMap
 
         if (needsSchema2UpgradeSave)
         {
-            WriteSchema2BaseFileStrictUnlocked(baseGen, baseSeq, index.Entries, countAsCompaction: false);
+            WriteSchema2BaseFileStrictUnlocked(baseGen, baseSeq, index.Entries, countAsCompaction: false, strictUntrackedExistingProtection: strictUntrackedProtection);
             baseStat = StatFileStrict(p);
         }
 
@@ -1599,9 +1814,70 @@ internal static class DownloadPathOwnershipMap
         _cachedCurrentSeq = currentSeq;
         _cachedHasWalMarker = walLines > 0 || (sidecar.Exists && sidecar.Generation == baseGen && sidecar.HasWal);
         _cachedStaleWalBlocksAppend = staleWalBlocksAppend;
+        _cachedStrictUntrackedProtection = strictUntrackedProtection;
         _cachedIndex = index;
 
         return index;
+    }
+
+    /// <summary>
+    /// P1-02: キャッシュ維持中に NAS がオフラインからオンラインへ復帰した場合、
+    /// 未正規化キーを再正規化して新世代ベースJSONへ永続化し、キャッシュを即時最新化する。
+    /// ローカル固定ドライブのみの環境では HasRecanonicalizableKeys == false のため O(1) で即返却する。
+    /// </summary>
+    private static DownloadOwnershipIndex RecanonicalizeCachedIndexIfNeededUnlocked(DownloadOwnershipIndex index)
+    {
+        if (!index.HasRecanonicalizableKeys || !index.AnyKeyNeedsRecanonicalization())
+        {
+            return index;
+        }
+
+        var canonicalized = CanonicalizeEntriesSafely(index.Entries, out bool anyChanged);
+        if (!anyChanged)
+        {
+            return index;
+        }
+
+        string p = MapFilePath;
+        string wal = WalFilePath;
+        string genPath = GenFilePath;
+
+        long nextGen = _cachedGeneration + 1;
+        long nextBaseSeq = _cachedCurrentSeq;
+
+        WriteSchema2BaseFileStrictUnlocked(
+            nextGen,
+            nextBaseSeq,
+            canonicalized,
+            countAsCompaction: false,
+            strictUntrackedExistingProtection: _cachedStrictUntrackedProtection);
+        WriteGenSidecarStrictUnlocked(nextGen, nextBaseSeq, nextBaseSeq, hasWal: false);
+        bool oldWalDeleted = TryDeleteStaleWalFile(wal);
+
+        var baseStat = StatFileStrict(p);
+        var walStat = StatFileStrict(wal);
+        var genStat = StatFileStrict(genPath);
+
+        var updatedIndex = DownloadOwnershipIndex.BuildFrom(canonicalized, _cachedStrictUntrackedProtection);
+        _cachedMapPath = p;
+        _cachedBaseExists = baseStat.Exists;
+        _cachedBaseLength = baseStat.Length;
+        _cachedBaseWriteTicks = baseStat.WriteTicks;
+        _cachedWalExists = walStat.Exists;
+        _cachedWalLength = walStat.Length;
+        _cachedWalWriteTicks = walStat.WriteTicks;
+        _cachedGenExists = genStat.Exists;
+        _cachedGenLength = genStat.Length;
+        _cachedGenWriteTicks = genStat.WriteTicks;
+        _cachedGeneration = nextGen;
+        _cachedBaseSeq = nextBaseSeq;
+        _cachedCurrentSeq = nextBaseSeq;
+        _cachedHasWalMarker = false;
+        _cachedWalLineCount = 0;
+        _cachedStaleWalBlocksAppend = !oldWalDeleted;
+        _cachedIndex = updatedIndex;
+
+        return updatedIndex;
     }
 
     private static DownloadOwnershipIndex EnsureSyncedIndexUnlocked()
@@ -1612,6 +1888,14 @@ internal static class DownloadPathOwnershipMap
         var baseStat = StatFileStrict(p);
         var walStat = StatFileStrict(wal);
         var genStat = StatFileStrict(genPath);
+
+        // P2-05: すでにベースJSONが存在する管理状態で世代サイドカー(.gen)が消失している場合は、
+        // キャッシュ再利用も WAL 増分同期も一切許可せず、厳格な全件検証(LoadBaseAndWalFullUnlocked)で安全停止させる
+        if (baseStat.Exists && !genStat.Exists)
+        {
+            InvalidateInMemoryCache();
+            return LoadBaseAndWalFullUnlocked();
+        }
 
         bool sameBase = _cachedIndex != null &&
                         string.Equals(_cachedMapPath, p, StringComparison.OrdinalIgnoreCase) &&
@@ -1630,14 +1914,17 @@ internal static class DownloadPathOwnershipMap
 
             if (sameGen && sameWal)
             {
-                return _cachedIndex!;
+                return RecanonicalizeCachedIndexIfNeededUnlocked(_cachedIndex!);
             }
 
             var sidecar = sameGen
                 ? new GenSidecarInfo(_cachedGenExists, _cachedGeneration, _cachedBaseSeq, _cachedCurrentSeq, _cachedHasWalMarker, false)
                 : ReadGenSidecarStrictUnlocked();
 
-            if (!sidecar.Exists || (sidecar.Generation == _cachedGeneration && sidecar.BaseSeq == _cachedBaseSeq))
+            // P2-05: 増分同期は .gen サイドカーが存在し現行4項目形式で世代・BaseSeq が一致する場合のみ許可
+            if (sidecar.Exists && !sidecar.IsLegacy3Field &&
+                sidecar.Generation == _cachedGeneration &&
+                sidecar.BaseSeq == _cachedBaseSeq)
             {
                 if (walStat.Exists && walStat.Length > _cachedWalLength)
                 {
@@ -1663,7 +1950,7 @@ internal static class DownloadPathOwnershipMap
                             ApplyWalBytesStrict(_cachedIndex!, buf, wal, _cachedGeneration, ref _cachedCurrentSeq, ref _cachedWalLineCount);
                         }
 
-                        if (sidecar.Exists && _cachedCurrentSeq < sidecar.LatestSeq)
+                        if (_cachedCurrentSeq < sidecar.LatestSeq)
                         {
                             throw new InvalidDataException($"WAL latest sequence ({_cachedCurrentSeq}) lags behind sidecar ({sidecar.LatestSeq}).");
                         }
@@ -1674,8 +1961,8 @@ internal static class DownloadPathOwnershipMap
                         _cachedGenExists = genStat.Exists;
                         _cachedGenLength = genStat.Length;
                         _cachedGenWriteTicks = genStat.WriteTicks;
-                        _cachedHasWalMarker = sidecar.Exists ? sidecar.HasWal : true;
-                        return _cachedIndex!;
+                        _cachedHasWalMarker = sidecar.HasWal;
+                        return RecanonicalizeCachedIndexIfNeededUnlocked(_cachedIndex!);
                     }
                     catch (NonRetryableTransferException)
                     {
@@ -1707,7 +1994,12 @@ internal static class DownloadPathOwnershipMap
             return;
         }
 
-        WriteSchema2BaseFileStrictUnlocked(_cachedGeneration, _cachedBaseSeq, index.Entries, countAsCompaction: false);
+        WriteSchema2BaseFileStrictUnlocked(
+            _cachedGeneration,
+            _cachedBaseSeq,
+            index.Entries,
+            countAsCompaction: false,
+            strictUntrackedExistingProtection: _cachedStrictUntrackedProtection);
         WriteGenSidecarStrictUnlocked(_cachedGeneration, _cachedBaseSeq, _cachedCurrentSeq, hasWal: _cachedWalLineCount > 0);
         var baseStat = StatFileStrict(p);
         _cachedMapPath = p;
@@ -1801,7 +2093,12 @@ internal static class DownloadPathOwnershipMap
         long nextGen = _cachedGeneration + 1;
         long nextBaseSeq = _cachedCurrentSeq;
 
-        WriteSchema2BaseFileStrictUnlocked(nextGen, nextBaseSeq, index.Entries, countAsCompaction: true);
+        WriteSchema2BaseFileStrictUnlocked(
+            nextGen,
+            nextBaseSeq,
+            index.Entries,
+            countAsCompaction: true,
+            strictUntrackedExistingProtection: _cachedStrictUntrackedProtection);
 
         WriteGenSidecarStrictUnlocked(nextGen, nextBaseSeq, nextBaseSeq, hasWal: false);
         bool oldWalDeleted = TryDeleteStaleWalFile(wal);
@@ -1848,13 +2145,18 @@ internal static class DownloadPathOwnershipMap
         return LoadSnapshotIndexStrict().Entries;
     }
 
-    public static DownloadOwnershipEntry? TryGetEntryStrict(string localPath)
+    public static bool IsStrictUntrackedExistingProtectionActive()
     {
-        if (string.IsNullOrWhiteSpace(localPath)) return null;
+        return ExecuteWithLockStrict(() => EnsureSyncedIndexUnlocked().StrictUntrackedExistingProtection);
+    }
+
+    public static (DownloadOwnershipEntry? Entry, bool StrictUntrackedExistingProtection) TryGetEntryWithPolicyStrict(string localPath)
+    {
+        if (string.IsNullOrWhiteSpace(localPath)) return (null, false);
         return ExecuteWithLockStrict(() =>
         {
             var index = EnsureSyncedIndexUnlocked();
-            return index.Entries.TryGetValue(NormalizeLocalKey(localPath), out var entry)
+            DownloadOwnershipEntry? copy = index.Entries.TryGetValue(NormalizeLocalKey(localPath), out var entry)
                 ? new DownloadOwnershipEntry
                 {
                     SourceKey = entry.SourceKey,
@@ -1862,8 +2164,12 @@ internal static class DownloadPathOwnershipMap
                     PreviousSourceKey = entry.PreviousSourceKey
                 }
                 : null;
+            return (copy, index.StrictUntrackedExistingProtection);
         });
     }
+
+    public static DownloadOwnershipEntry? TryGetEntryStrict(string localPath)
+        => TryGetEntryWithPolicyStrict(localPath).Entry;
 
     public static string? TryGetConfirmedOwnerStrict(string localPath)
     {
@@ -1932,9 +2238,11 @@ internal static class DownloadPathOwnershipMap
                                       string.Equals(previousCopy.SourceKey, expectedSourceKey, StringComparison.Ordinal);
             bool sameResolvedAsCandidate = string.Equals(normKey, normCandidate, StringComparison.OrdinalIgnoreCase);
 
+            // P1-01: StrictUntrackedExistingProtection 有効時は、所有権一致が確認できた既存ファイルのみ上書き許可し、
+            // 所有権不明な既存ファイルへの上書きを絶対に許可しない
             bool allowOverwrite = candidateExistedBeforeDownload &&
                                   sameResolvedAsCandidate &&
-                                  (sameOwnerOverwrite || !wasTransformed);
+                                  (sameOwnerOverwrite || (!wasTransformed && !index.StrictUntrackedExistingProtection));
 
             string prevSource = previousCopy != null
                 ? (previousCopy.Confirmed ? previousCopy.SourceKey : previousCopy.PreviousSourceKey)
@@ -4218,7 +4526,7 @@ public class FtpTransferEngine : IAsyncDisposable
                                 !string.Equals(DownloadPathOwnershipMap.NormalizeLocalKey(uniqueLocal), DownloadPathOwnershipMap.NormalizeLocalKey(targetLocalDest), StringComparison.OrdinalIgnoreCase);
                             var job = new TransferJob(targetNorm, uniqueLocal, target.Size, false, TransferJobKind.FileTransfer, localBaseDir, targetFolderNamesInput, IsCollisionAlias: isAlias);
                             allJobs.Add(job);
-                            bool willSkip = IsSameSizeLocalFile(job, skipSameSize, resourceKey, ownershipIndex.Entries);
+                            bool willSkip = IsSameSizeLocalFile(job, skipSameSize, resourceKey, ownershipIndex);
                             if (willSkip) totalSkip++;
 
                             // P2-07: プレビュー表示の保存先は衝突解決後の実保存先(uniqueLocal)と完全一致させる
@@ -4308,7 +4616,7 @@ public class FtpTransferEngine : IAsyncDisposable
                     }
                     string? parentD = Path.GetDirectoryName(resolvedJob.LocalPath);
                     if (!string.IsNullOrEmpty(parentD)) resolvedTopDirs.Add(parentD);
-                    if (IsSameSizeLocalFile(resolvedJob, skipSameSize, resourceKey, ownershipIndex.Entries))
+                    if (IsSameSizeLocalFile(resolvedJob, skipSameSize, resourceKey, ownershipIndex))
                     {
                         skippedForTarget++;
                         totalSkip++;
@@ -4390,7 +4698,20 @@ public class FtpTransferEngine : IAsyncDisposable
         TransferJob job,
         bool skipSameSize,
         string? resourceKey,
-        IReadOnlyDictionary<string, DownloadOwnershipEntry>? ownershipSnapshot)
+        DownloadOwnershipIndex? ownershipIndex)
+        => IsSameSizeLocalFile(
+            job,
+            skipSameSize,
+            resourceKey,
+            ownershipIndex?.Entries,
+            ownershipIndex?.StrictUntrackedExistingProtection);
+
+    internal static bool IsSameSizeLocalFile(
+        TransferJob job,
+        bool skipSameSize,
+        string? resourceKey,
+        IReadOnlyDictionary<string, DownloadOwnershipEntry>? ownershipSnapshot,
+        bool? strictUntrackedOverride = null)
     {
         if (!skipSameSize || job.IsUpload || job.Size < 0) return false;
         try
@@ -4399,13 +4720,17 @@ public class FtpTransferEngine : IAsyncDisposable
             if (new FileInfo(job.LocalPath).Length != job.Size) return false;
 
             DownloadOwnershipEntry? entry;
+            bool strictUntracked;
             if (ownershipSnapshot != null)
             {
                 ownershipSnapshot.TryGetValue(DownloadPathOwnershipMap.NormalizeLocalKey(job.LocalPath), out entry);
+                strictUntracked = strictUntrackedOverride ?? false;
             }
             else
             {
-                entry = DownloadPathOwnershipMap.TryGetEntryStrict(job.LocalPath);
+                var (liveEntry, liveStrict) = DownloadPathOwnershipMap.TryGetEntryWithPolicyStrict(job.LocalPath);
+                entry = liveEntry;
+                strictUntracked = strictUntrackedOverride ?? liveStrict;
             }
 
             if (entry != null)
@@ -4420,7 +4745,8 @@ public class FtpTransferEngine : IAsyncDisposable
                 return true;
             }
 
-            if (IsJobAliasOrTransformedPath(job))
+            // P1-01: ベースJSON欠落の区別不能な移行環境では、所有権不明な既存ファイルを同一サイズだけで無条件スキップしない
+            if (strictUntracked || IsJobAliasOrTransformedPath(job))
             {
                 return false;
             }
@@ -4437,13 +4763,14 @@ public class FtpTransferEngine : IAsyncDisposable
         bool skipSameSize,
         string resourceKey,
         IReadOnlyDictionary<string, DownloadOwnershipEntry>? batchSnapshot,
-        bool candidateExistedBeforeDownload = true)
+        bool candidateExistedBeforeDownload = true,
+        bool? strictUntrackedOverride = null)
     {
         if (!candidateExistedBeforeDownload)
         {
             return false;
         }
-        if (!IsSameSizeLocalFile(job, skipSameSize, resourceKey, batchSnapshot))
+        if (!IsSameSizeLocalFile(job, skipSameSize, resourceKey, batchSnapshot, strictUntrackedOverride))
         {
             return false;
         }
@@ -4457,9 +4784,10 @@ public class FtpTransferEngine : IAsyncDisposable
         IReadOnlyDictionary<string, DownloadOwnershipEntry>? batchSnapshot,
         bool candidateExistedBeforeDownload,
         Func<CancellationToken, Task<long>> getLiveRemoteSizeAsync,
-        CancellationToken ct)
+        CancellationToken ct,
+        bool? strictUntrackedOverride = null)
     {
-        if (!ShouldSkipSameSizeDownloadLiveVerified(job, skipSameSize, resourceKey, batchSnapshot, candidateExistedBeforeDownload))
+        if (!ShouldSkipSameSizeDownloadLiveVerified(job, skipSameSize, resourceKey, batchSnapshot, candidateExistedBeforeDownload, strictUntrackedOverride))
         {
             return false;
         }
@@ -7054,9 +7382,9 @@ public class FtpTransferEngine : IAsyncDisposable
         // 失敗・キャンセル・認証エラー停止・未実行回収のすべての終了経路へ確実に引き継ぐ
         bool[] requireNonOverwriteAtStart = CaptureInitialNonOverwriteFlags(jobs);
 
-        Dictionary<string, DownloadOwnershipEntry>? batchDownloadOwnershipSnapshot =
+        DownloadOwnershipIndex? batchDownloadOwnershipIndex =
             (skipSameSize && jobs.Any(j => !j.IsUpload))
-                ? DownloadPathOwnershipMap.LoadSnapshotStrict()
+                ? DownloadPathOwnershipMap.LoadSnapshotIndexStrict()
                 : null;
 
         using var overwritePromptLock = new SemaphoreSlim(1, 1);
@@ -7310,10 +7638,11 @@ public class FtpTransferEngine : IAsyncDisposable
                                             job,
                                             skipSameSize,
                                             dlResourceKey,
-                                            batchDownloadOwnershipSnapshot,
+                                            batchDownloadOwnershipIndex?.Entries,
                                             existedAtFirstAttempt,
                                             t => TryGetVerifiedRemoteFileSizeAsync(workerClient, job.RemotePath, t),
-                                            token))
+                                            token,
+                                            batchDownloadOwnershipIndex?.StrictUntrackedExistingProtection))
                                     {
                                         wasSkipped = true;
                                         return;
@@ -7899,6 +8228,9 @@ public class FtpTransferEngine : IAsyncDisposable
 
             // P2-07: 転送開始時点に存在しなかった保存先へ外部アプリが新規作成した未登録ファイルは衝突として保護
             if (!allowPreexistingAtStart) return true;
+
+            // P1-01: ベースJSON欠落の区別不能な移行環境では、所有権不明の既存ファイルへの無確認上書きを禁止し別名保存へ分離
+            if (ownershipIndex?.StrictUntrackedExistingProtection == true) return true;
 
             // 変換・ハッシュ付与された代替名なら無関係な既存ファイルへの上書きを禁止
             if (isTransformedCandidate) return true;

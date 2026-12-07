@@ -15,7 +15,7 @@ namespace FTPDX;
 
 public class MainForm : Form
 {
-    private const string AppVersion = "v0.7.18";
+    private const string AppVersion = "v0.7.19";
 
     private readonly FtpTransferEngine _engine = new();
     private CancellationTokenSource? _transferCts;
@@ -3155,10 +3155,10 @@ public class MainForm : Form
         string previewResourceKey = !string.IsNullOrWhiteSpace(preview.ResourceKey)
             ? preview.ResourceKey
             : _engine.ActiveResourceKey;
-        Dictionary<string, DownloadOwnershipEntry>? previewOwnership = null;
+        DownloadOwnershipIndex? previewOwnership = null;
         if (!preview.IsUpload && skipSame)
         {
-            try { previewOwnership = DownloadPathOwnershipMap.LoadSnapshotStrict(); } catch { }
+            try { previewOwnership = DownloadPathOwnershipMap.LoadSnapshotIndexStrict(); } catch { }
         }
         int displayCount = Math.Min(preview.Jobs.Count, maxDetailDisplay);
         var fileItems = new List<ListViewItem>(displayCount);

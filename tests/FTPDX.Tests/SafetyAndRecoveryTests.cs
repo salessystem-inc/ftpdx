@@ -3396,5 +3396,313 @@ public sealed class SafetyAndRecoveryTests : IDisposable
         Assert.Single(saved);
         Assert.Equal(UploadJournalState.ManualReviewRequired, saved[0].State);
     }
+
+    [Fact]
+    public void DownloadOwnership_V0716BaseMissingConditionalMigration_ProtectsUntrackedExistingFilesFromOverwriteAndSkip()
+    {
+        // P1-01: Authentic v0.7.16 base-missing + WAL-only ("1|0|1") could be a fresh install OR a lost base JSON.
+        // Conditional migration MUST succeed AND set StrictUntrackedExistingProtection=true so:
+        //  1) Files recorded in WAL still work normally (skip & same-owner overwrite allowed).
+        //  2) Untracked existing files are NEVER overwritten (redirected with allowOverwrite=false) and NEVER skipped on same-size!
+        string mapDir = DownloadPathOwnershipMap.MapDirectoryOverride!;
+        Directory.CreateDirectory(mapDir);
+        string dlRoot = Path.Combine(_tempRoot, "p101_v0716_strict_untracked");
+        Directory.CreateDirectory(dlRoot);
+        const string resKey = "srv|21|u";
+
+        string trackedFile = Path.Combine(dlRoot, "tracked.csv");
+        string untrackedExisting = Path.Combine(dlRoot, "from_lost_base.csv");
+        File.WriteAllText(trackedFile, "1234567890", new UTF8Encoding(false));
+        File.WriteAllText(untrackedExisting, "1234567890", new UTF8Encoding(false));
+
+        string walFixture =
+            JsonSerializer.Serialize(new DownloadOwnershipWalRecord { Op = "S", K = trackedFile, S = $"{resKey}|/tracked.csv", C = true, P = "", G = 1, Seq = 1 }) + "\n";
+        File.WriteAllText(DownloadPathOwnershipMap.WalFilePath, walFixture, new UTF8Encoding(false));
+        File.WriteAllText(DownloadPathOwnershipMap.GenFilePath, "1|0|1\n", new UTF8Encoding(false));
+        DownloadPathOwnershipMap.InvalidateInMemoryCache();
+
+        var migratedIdx = DownloadPathOwnershipMap.LoadSnapshotIndexStrict();
+        Assert.True(migratedIdx.StrictUntrackedExistingProtection);
+        Assert.True(DownloadPathOwnershipMap.IsStrictUntrackedExistingProtectionActive());
+
+        // 1) Tracked file from WAL still skips cleanly when size & owner match
+        var trackedJob = new TransferJob("/tracked.csv", trackedFile, 10, IsUpload: false, TransferJobKind.FileTransfer, dlRoot);
+        Assert.True(FtpTransferEngine.IsSameSizeLocalFile(trackedJob, skipSameSize: true, resKey, migratedIdx));
+        Assert.True(FtpTransferEngine.ShouldSkipSameSizeDownloadLiveVerified(trackedJob, skipSameSize: true, resKey, migratedIdx.Entries, true, migratedIdx.StrictUntrackedExistingProtection));
+
+        // 2) Untracked existing file MUST NOT be skipped on same-size!
+        var untrackedJob = new TransferJob("/from_lost_base.csv", untrackedExisting, 10, IsUpload: false, TransferJobKind.FileTransfer, dlRoot);
+        Assert.False(FtpTransferEngine.IsSameSizeLocalFile(untrackedJob, skipSameSize: true, resKey, migratedIdx));
+        Assert.False(FtpTransferEngine.IsSameSizeLocalFile(untrackedJob, skipSameSize: true, resKey));
+        Assert.False(FtpTransferEngine.ShouldSkipSameSizeDownloadLiveVerified(untrackedJob, skipSameSize: true, resKey, migratedIdx.Entries, true, migratedIdx.StrictUntrackedExistingProtection));
+
+        // 3) Untracked existing file MUST NOT be overwritten via real File.Move (redirected to safe alternative path with allowOverwrite=false)!
+        string tmpDl = FtpTransferEngine.BuildIndependentLocalTempPath(untrackedExisting);
+        File.WriteAllText(tmpDl, "NEW_REMOTE_CONTENT", new UTF8Encoding(false));
+        bool observedAllowOverwrite = true;
+        string savedPath = DownloadPathOwnershipMap.CommitDownloadedFileAtomically(
+            dlRoot, untrackedExisting, "/from_lost_base.csv", resKey, wasTransformed: false,
+            (resolved, allowOverwrite) =>
+            {
+                observedAllowOverwrite = allowOverwrite;
+                File.Move(tmpDl, resolved, overwrite: allowOverwrite);
+            },
+            candidateExistedBeforeDownload: true);
+
+        Assert.False(observedAllowOverwrite);
+        Assert.NotEqual(untrackedExisting, savedPath, StringComparer.OrdinalIgnoreCase);
+        Assert.Equal("1234567890", File.ReadAllText(untrackedExisting, Encoding.UTF8));
+        Assert.Equal("NEW_REMOTE_CONTENT", File.ReadAllText(savedPath, Encoding.UTF8));
+    }
+
+    [Fact]
+    public void DownloadOwnership_StrictUntrackedProtection_PersistsAcrossCompactionAndReload_AndNormalMigrationStaysFalse()
+    {
+        // P1-01 persistence check across compaction + reload
+        string mapDir = DownloadPathOwnershipMap.MapDirectoryOverride!;
+        Directory.CreateDirectory(mapDir);
+        string dlRoot = Path.Combine(_tempRoot, "p101_persist_compact");
+        Directory.CreateDirectory(dlRoot);
+        string f1 = Path.Combine(dlRoot, "a.csv");
+        string f2 = Path.Combine(dlRoot, "b.csv");
+
+        string walFixture =
+            JsonSerializer.Serialize(new DownloadOwnershipWalRecord { Op = "S", K = f1, S = "srv|21|u|/a.csv", C = true, P = "", G = 1, Seq = 1 }) + "\n";
+        File.WriteAllText(DownloadPathOwnershipMap.WalFilePath, walFixture, new UTF8Encoding(false));
+        File.WriteAllText(DownloadPathOwnershipMap.GenFilePath, "1|0|1\n", new UTF8Encoding(false));
+        DownloadPathOwnershipMap.InvalidateInMemoryCache();
+
+        Assert.True(DownloadPathOwnershipMap.IsStrictUntrackedExistingProtectionActive());
+        DownloadPathOwnershipMap.RecordOwner(f2, "srv|21|u|/b.csv");
+        DownloadPathOwnershipMap.CompactNowStrict();
+        DownloadPathOwnershipMap.InvalidateInMemoryCache();
+        Assert.True(DownloadPathOwnershipMap.IsStrictUntrackedExistingProtectionActive());
+
+        // Whereas a normal v0.7.16 migration where BOTH base JSON and WAL exist does NOT enable strictUntracked
+        string normalMapDir = Path.Combine(_tempRoot, "p101_normal_map");
+        Directory.CreateDirectory(normalMapDir);
+        DownloadPathOwnershipMap.MapDirectoryOverride = normalMapDir;
+        File.WriteAllText(DownloadPathOwnershipMap.MapFilePath, JsonSerializer.Serialize(new Dictionary<string, object>
+        {
+            [f1] = new { SourceKey = "srv|21|u|/a.csv", Confirmed = true, PreviousSourceKey = "" }
+        }), new UTF8Encoding(false));
+        File.WriteAllText(DownloadPathOwnershipMap.WalFilePath,
+            JsonSerializer.Serialize(new DownloadOwnershipWalRecord { Op = "S", K = f2, S = "srv|21|u|/b.csv", C = true, P = "", G = 1, Seq = 1 }) + "\n",
+            new UTF8Encoding(false));
+        File.WriteAllText(DownloadPathOwnershipMap.GenFilePath, "1|0|1\n", new UTF8Encoding(false));
+        DownloadPathOwnershipMap.InvalidateInMemoryCache();
+
+        Assert.False(DownloadPathOwnershipMap.IsStrictUntrackedExistingProtectionActive());
+    }
+
+    [Fact]
+    public void DownloadOwnership_NasReconnectWhileCacheRemainsWarm_RecanonicalizesAndBlocksOverwrite()
+    {
+        // P1-02: NO InvalidateInMemoryCache()!
+        // Phase 1: NAS offline -> Z:\report.csv recorded & cached in warm in-memory index.
+        // Phase 2: NAS comes back online while cache is STILL WARM -> Z:\ now resolves to \\NAS\share\.
+        // Phase 3: Server B tries to download /report.csv to \\NAS\share\report.csv -> MUST recognize Server A's ownership and redirect without overwrite!
+        string simUnc = Path.Combine(_tempRoot, "p102_warm_unc");
+        string simZ = Path.Combine(_tempRoot, "p102_warm_z");
+        Directory.CreateDirectory(simUnc);
+        Directory.CreateDirectory(simZ);
+
+        string pathZ = Path.Combine(simZ, "report.csv");
+        string pathUnc = Path.Combine(simUnc, "report.csv");
+
+        // Phase 1: NAS offline (canonicalizer returns path as-is, leaving simZ key in warm cache)
+        LocalPathCanonicalizer.OverrideForTest = p => p;
+        DownloadPathOwnershipMap.RecordOwner(pathZ, "serverA|21|u|/report.csv");
+        Assert.Equal("serverA|21|u|/report.csv", DownloadPathOwnershipMap.TryGetConfirmedOwnerStrict(pathZ));
+
+        // Phase 2: NAS reconnects MID-BATCH without invalidating cache!
+        File.WriteAllText(pathUnc, "SERVER_A_NAS_CONTENT", new UTF8Encoding(false));
+        LocalPathCanonicalizer.OverrideForTest = p =>
+            p.StartsWith(simZ, StringComparison.OrdinalIgnoreCase)
+                ? simUnc + p[simZ.Length..]
+                : p;
+
+        // Warm-cache lookup via UNC MUST immediately find Server A (triggers in-place recanonicalization!)
+        Assert.Equal("serverA|21|u|/report.csv", DownloadPathOwnershipMap.TryGetConfirmedOwnerStrict(pathUnc));
+
+        // Phase 3: Server B tries to commit to pathUnc via real File.Move -> MUST NOT overwrite Server A's file!
+        string tmpB = FtpTransferEngine.BuildIndependentLocalTempPath(pathUnc);
+        File.WriteAllText(tmpB, "SERVER_B_NAS_CONTENT", new UTF8Encoding(false));
+        bool allowOverwriteB = true;
+        string savedB = DownloadPathOwnershipMap.CommitDownloadedFileAtomically(
+            simUnc, pathUnc, "/report.csv", "serverB|21|u", wasTransformed: false,
+            (resolved, allowOverwrite) =>
+            {
+                allowOverwriteB = allowOverwrite;
+                File.Move(tmpB, resolved, overwrite: allowOverwrite);
+            },
+            candidateExistedBeforeDownload: true);
+
+        Assert.False(allowOverwriteB);
+        Assert.NotEqual(pathUnc, savedB, StringComparer.OrdinalIgnoreCase);
+        Assert.Equal("SERVER_A_NAS_CONTENT", File.ReadAllText(pathUnc, Encoding.UTF8));
+        Assert.Equal("SERVER_B_NAS_CONTENT", File.ReadAllText(savedB, Encoding.UTF8));
+    }
+
+    [Fact]
+    public void DownloadOwnership_BaseOnlyLegacyMigrationCrashBeforeGen_ResumesCleanlyViaLegacyBakVerification()
+    {
+        // P2-03: Legacy base JSON ONLY (no legacy WAL). Crash occurs AFTER writing .legacy.bak and AFTER writing SchemaVersion=2 base JSON,
+        // BEFORE writing .gen sidecar! Next startup MUST verify .legacy.bak SHA-256 + canonicalized EntriesSha256 and resume cleanly!
+        string mapDir = DownloadPathOwnershipMap.MapDirectoryOverride!;
+        Directory.CreateDirectory(mapDir);
+        string dlRoot = Path.Combine(_tempRoot, "p203_baseonly_crash");
+        Directory.CreateDirectory(dlRoot);
+        string f1 = Path.Combine(dlRoot, "legacy_only.csv");
+
+        string legacyBaseJson = JsonSerializer.Serialize(new Dictionary<string, object>
+        {
+            [f1] = new { SourceKey = "srv|21|u|/legacy_only.csv", Confirmed = true, PreviousSourceKey = "" }
+        });
+        byte[] legacyBytes = new UTF8Encoding(false).GetBytes(legacyBaseJson);
+        string legacyBaseSha = Convert.ToHexString(SHA256.HashData(legacyBytes)).ToLowerInvariant();
+
+        var migratedEntries = new Dictionary<string, DownloadOwnershipEntry>(StringComparer.OrdinalIgnoreCase)
+        {
+            [DownloadPathOwnershipMap.NormalizeLocalKey(f1)] = new DownloadOwnershipEntry
+            {
+                SourceKey = "srv|21|u|/legacy_only.csv",
+                Confirmed = true
+            }
+        };
+        var schema2Doc = new DownloadOwnershipBaseDocument
+        {
+            SchemaVersion = 2,
+            Generation = 1,
+            BaseSeq = 0,
+            EntriesSha256 = DownloadPathOwnershipMap.ComputeEntriesSha256(migratedEntries),
+            MigratedLegacyBaseSha256 = legacyBaseSha,
+            MigratedLegacyWalSha256 = "",
+            Entries = migratedEntries
+        };
+
+        // Simulate crash right before WriteGenSidecarStrictUnlocked:
+        File.WriteAllBytes(DownloadPathOwnershipMap.MapFilePath + ".legacy.bak", legacyBytes);
+        File.WriteAllText(DownloadPathOwnershipMap.MapFilePath, JsonSerializer.Serialize(schema2Doc), new UTF8Encoding(false));
+        Assert.False(File.Exists(DownloadPathOwnershipMap.GenFilePath));
+        Assert.False(File.Exists(DownloadPathOwnershipMap.WalFilePath));
+        DownloadPathOwnershipMap.InvalidateInMemoryCache();
+
+        var resumed = DownloadPathOwnershipMap.LoadSnapshotStrict();
+        Assert.Single(resumed);
+        Assert.Equal("srv|21|u|/legacy_only.csv", DownloadPathOwnershipMap.TryGetConfirmedOwnerStrict(f1));
+        Assert.True(File.Exists(DownloadPathOwnershipMap.GenFilePath));
+        Assert.Equal("1|0|0|0", File.ReadAllText(DownloadPathOwnershipMap.GenFilePath, Encoding.UTF8).Trim());
+
+        // Negative test: if .legacy.bak is tampered (SHA-256 mismatch) and .gen is missing -> MUST fail closed!
+        File.Delete(DownloadPathOwnershipMap.GenFilePath);
+        File.WriteAllText(DownloadPathOwnershipMap.MapFilePath + ".legacy.bak", "{}", new UTF8Encoding(false));
+        DownloadPathOwnershipMap.InvalidateInMemoryCache();
+        Assert.Throws<NonRetryableTransferException>(() => DownloadPathOwnershipMap.LoadSnapshotStrict());
+    }
+
+    [Fact]
+    public void DownloadOwnership_PartialOrStaleLegacyBackup_IsReplacedAtomically_AndCorruptBackupWriteAbortsMigration()
+    {
+        // P2-04 Case A: Pre-existing truncated .legacy.bak MUST NOT be trusted blindly; migration must replace it atomically with exact match!
+        string mapDir = DownloadPathOwnershipMap.MapDirectoryOverride!;
+        Directory.CreateDirectory(mapDir);
+        string dlRoot = Path.Combine(_tempRoot, "p204_partial_bak");
+        Directory.CreateDirectory(dlRoot);
+        string f1 = Path.Combine(dlRoot, "file1.csv");
+
+        string origBase = JsonSerializer.Serialize(new Dictionary<string, object>
+        {
+            [f1] = new { SourceKey = "srv|21|u|/file1.csv", Confirmed = true, PreviousSourceKey = "" }
+        });
+        File.WriteAllText(DownloadPathOwnershipMap.MapFilePath, origBase, new UTF8Encoding(false));
+        // Plant a truncated leftover .legacy.bak from a previous interrupted run
+        File.WriteAllText(DownloadPathOwnershipMap.MapFilePath + ".legacy.bak", "{\"partial", new UTF8Encoding(false));
+        DownloadPathOwnershipMap.InvalidateInMemoryCache();
+
+        var migrated = DownloadPathOwnershipMap.LoadSnapshotStrict();
+        Assert.Single(migrated);
+        // .legacy.bak MUST now match the exact original base JSON!
+        Assert.Equal(origBase, File.ReadAllText(DownloadPathOwnershipMap.MapFilePath + ".legacy.bak", Encoding.UTF8));
+
+        // P2-04 Case B: Simulated partial write during backup creation -> integrity check fails, migration aborts, original untouched!
+        string mapDir2 = Path.Combine(_tempRoot, "p204_corrupt_write");
+        Directory.CreateDirectory(mapDir2);
+        DownloadPathOwnershipMap.MapDirectoryOverride = mapDir2;
+        File.WriteAllText(DownloadPathOwnershipMap.MapFilePath, origBase, new UTF8Encoding(false));
+        DownloadPathOwnershipMap.LegacyBackupCopyOverrideForTest = (src, tmpDst) =>
+        {
+            // Write only first 10 bytes (truncated!)
+            File.WriteAllText(tmpDst, origBase[..10], new UTF8Encoding(false));
+        };
+        DownloadPathOwnershipMap.InvalidateInMemoryCache();
+
+        Assert.Throws<NonRetryableTransferException>(() => DownloadPathOwnershipMap.LoadSnapshotStrict());
+        Assert.Equal(origBase, File.ReadAllText(DownloadPathOwnershipMap.MapFilePath, Encoding.UTF8));
+        Assert.False(File.Exists(DownloadPathOwnershipMap.MapFilePath + ".legacy.bak"));
+        Assert.False(File.Exists(DownloadPathOwnershipMap.GenFilePath));
+    }
+
+    [Fact]
+    public void DownloadOwnership_MissingGenSidecarDuringWarmCacheDeltaSync_FailsClosedInsteadOfAcceptingTruncatedWal()
+    {
+        // P2-05: Warm cache at Seq 1..2; external process adds Seq 3..4 to WAL AND deletes .gen sidecar (simulating Seq 5..6 lost + .gen missing).
+        // Calling TryGetEntryStrict WITHOUT InvalidateInMemoryCache() MUST fail closed (never allow delta sync without .gen)!
+        string dlRoot = Path.Combine(_tempRoot, "p205_warm_missing_gen");
+        Directory.CreateDirectory(dlRoot);
+        const string resKey = "srv|21|u";
+
+        string f1 = Path.Combine(dlRoot, "f1.csv");
+        string f2 = Path.Combine(dlRoot, "f2.csv");
+        string f3 = Path.Combine(dlRoot, "f3.csv");
+        DownloadPathOwnershipMap.RecordOwner(f1, $"{resKey}|/f1.csv"); // Seq 1
+        DownloadPathOwnershipMap.RecordOwner(f2, $"{resKey}|/f2.csv"); // Seq 2
+
+        // Append valid Seq 3 to WAL so walStat.Length > _cachedWalLength, AND delete .gen sidecar!
+        string seq3Line = JsonSerializer.Serialize(new DownloadOwnershipWalRecord
+        {
+            Op = "S",
+            K = DownloadPathOwnershipMap.NormalizeLocalKey(f3),
+            S = $"{resKey}|/f3.csv",
+            C = true,
+            P = "",
+            G = 1,
+            Seq = 3
+        }) + "\n";
+        File.AppendAllText(DownloadPathOwnershipMap.WalFilePath, seq3Line, new UTF8Encoding(false));
+        File.Delete(DownloadPathOwnershipMap.GenFilePath);
+
+        // Warm cache MUST NOT bypass .gen check via delta sync -> MUST throw NonRetryableTransferException!
+        Assert.Throws<NonRetryableTransferException>(() => DownloadPathOwnershipMap.TryGetEntryStrict(f3));
+    }
+
+    [Fact]
+    public void DownloadOwnership_WarmCacheDeltaSync_RejectsWalLaggingBehindSidecarLatestSeq()
+    {
+        // P2-05: Warm cache at Seq 1; external process advances .gen to LatestSeq=4 while WAL only has Seq 1..2 -> MUST fail closed!
+        string dlRoot = Path.Combine(_tempRoot, "p205_warm_wal_lag");
+        Directory.CreateDirectory(dlRoot);
+        const string resKey = "srv|21|u";
+
+        string f1 = Path.Combine(dlRoot, "f1.csv");
+        string f2 = Path.Combine(dlRoot, "f2.csv");
+        DownloadPathOwnershipMap.RecordOwner(f1, $"{resKey}|/f1.csv"); // Seq 1
+
+        string seq2Line = JsonSerializer.Serialize(new DownloadOwnershipWalRecord
+        {
+            Op = "S",
+            K = DownloadPathOwnershipMap.NormalizeLocalKey(f2),
+            S = $"{resKey}|/f2.csv",
+            C = true,
+            P = "",
+            G = 1,
+            Seq = 2
+        }) + "\n";
+        File.AppendAllText(DownloadPathOwnershipMap.WalFilePath, seq2Line, new UTF8Encoding(false));
+        // Sidecar says LatestSeq=4 while WAL ends at Seq=2 (Seq 3..4 missing!)
+        File.WriteAllText(DownloadPathOwnershipMap.GenFilePath, "1|0|4|1\n", new UTF8Encoding(false));
+
+        Assert.Throws<NonRetryableTransferException>(() => DownloadPathOwnershipMap.TryGetEntryStrict(f2));
+    }
 }
 

@@ -1,3 +1,19 @@
+## [v0.7.19] - 2026-12-07
+
+### Security & Critical Fixes (P1: 2件全件修正)
+- **【P1-01】v0.7.16 からの移行時にベース JSON が存在しない環境を条件付き移行とし、所有権不明の既存ファイルを保護 (`FtpTransferEngine.cs` / `MainForm.cs`)**:
+  - `DownloadOwnershipBaseDocument` と `DownloadOwnershipIndex` に `StrictUntrackedExistingProtection` を追加（コンパクションや再起動後も永続継承）。
+  - ベース JSON なし・旧 WAL のみの移行（新規利用かベース消失かを旧データだけでは区別不能なケース）では `StrictUntrackedExistingProtection = true` を設定し、WAL で所有権が確認できるファイルは通常通り扱う一方、所有権不明な既存ファイルへの無確認上書きを禁止（別名保存へ分離＋`overwrite: false`）し、同一サイズスキップも禁止（プレビュー集計・プレビュー詳細一覧・実転送で統一判定）。
+- **【P1-02】NAS 接続復帰時にキャッシュ維持状態でも旧所有権キーを即時再正規化し保護を維持 (`FtpTransferEngine.cs`)**:
+  - `LocalPathCanonicalizer.IsPotentiallyRecanonicalizableKey` と `DownloadOwnershipIndex` 内の `_recanonicalizableKeys` 追跡、および `DownloadPathOwnershipMap.RecanonicalizeCachedIndexIfNeededUnlocked` を導入。
+  - ローカル固定ドライブ（`C:\` 等）の O(1) 高速経路を維持しつつ、オフラインだったネットワークドライブ（`Z:\` 等）がキャッシュ維持中・バッチ実行中にオンライン復帰した瞬間に再正規化＋新世代永続化を実行し、UNC 経由の別サーバーによる上書きを防止。
+
+### Fixed & Improved (P2: 3件全件修正 + xUnit 回帰テスト 100件へ拡充)
+- **【P2-03】WAL が存在しない旧ベース JSON のみの移行途中で強制終了しても安全に再開できるよう修正 (`FtpTransferEngine.cs`)**: `DownloadOwnershipBaseDocument` に `MigratedLegacyBaseSha256` を追加し、`VerifyBaseOnlyLegacyMigrationCrashMatch` で `.legacy.bak` の SHA-256 と再正規化後の `EntriesSha256` が完全一致することを検証した場合のみ世代サイドカーを復元して再開（不一致・改変時はフェイルクローズ停止）。
+- **【P2-04】移行前バックアップ（`.legacy.bak`）のアトミック保存＋原本とのサイズ・SHA-256 完全一致検証を必須化 (`FtpTransferEngine.cs`)**: `CreateLegacyBackupStrict` で既存 `.legacy.bak` の存在だけを信用せずサイズと SHA-256 を検証。不完全・古い `.legacy.bak` は一時ファイル（`FileOptions.WriteThrough` + `Flush(flushToDisk: true)`）経由で安全に再作成・検証し、検証失敗時は移行を中止。
+- **【P2-05】世代サイドカー（`.gen`）消失時にキャッシュの増分同期を許可していた抜け道を完全に塞ぐ (`FtpTransferEngine.cs`)**: `EnsureSyncedIndexUnlocked` で `baseStat.Exists && !genStat.Exists` の場合はキャッシュ破棄のうえ厳格な全件検証（`LoadBaseAndWalFullUnlocked`）へ落とし、増分同期も `sidecar.Exists && !sidecar.IsLegacy3Field` を必須条件に統一。
+- **【自動回帰テスト拡充】`tests/FTPDX.Tests/SafetyAndRecoveryTests.cs` を 93件 → 100件へ拡充**（v0.7.16 ベースなし条件付き移行の所有権不明ファイル保護＆コンパクション永続確認、キャッシュ非破棄状態での NAS オンライン復帰再正規化、WAL なし旧ベース移行の途中強制終了再開、部分書込 `.legacy.bak` の検出・置換・失敗中止、キャッシュ維持中の `.gen` 消失および WAL 末尾欠落時の増分同期拒否を追加）。
+
 ## [v0.7.18] - 2026-12-07
 
 ### Build Fixes (P0 / GitHub Actions CI: 2件全件修正)
