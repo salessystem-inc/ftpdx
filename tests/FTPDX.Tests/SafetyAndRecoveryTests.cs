@@ -1495,8 +1495,9 @@ public sealed class SafetyAndRecoveryTests : IDisposable
         File.WriteAllText(anotherReal, "REAL2", new UTF8Encoding(false));
         DownloadPathOwnershipMap.RecordOwner(anotherReal, "ftp.example.com|21|u|/second_real.csv");
 
+        // P1-02: NAS切断・アクセス不可による誤削除を防ぐため自動削除は完全廃止 -> 全 20,052 件が保護維持される
         var after = DownloadPathOwnershipMap.LoadSnapshotStrict();
-        Assert.Equal(2, after.Count);
+        Assert.Equal(20052, after.Count);
         Assert.Equal("ftp.example.com|21|u|/keep_me.csv", DownloadPathOwnershipMap.TryGetConfirmedOwnerStrict(realExistingFile));
         Assert.Equal("ftp.example.com|21|u|/second_real.csv", DownloadPathOwnershipMap.TryGetConfirmedOwnerStrict(anotherReal));
     }
@@ -1560,6 +1561,274 @@ public sealed class SafetyAndRecoveryTests : IDisposable
         Assert.True(File.Exists(Path.Combine(qDir, Path.GetFileName(strayExe))));
         Assert.False(File.Exists(strayExe));
         InstallerEngine.ValidateTargetDirectoryForInstall(installDir, isJapanese: false);
+    }
+
+    [Fact]
+    public void DownloadOwnership_DotDotPrefixedFilenamesAndFolders_AreVerifiedNotBypassed_AndActualTraversalRejected()
+    {
+        // P1-01: "..report.csv" and "..config/app.php" are valid filenames/folders and MUST go through ownership verification!
+        string dlRoot = Path.Combine(_tempRoot, "dl_dotdot_names");
+        Directory.CreateDirectory(dlRoot);
+        const string resA = "serverA.example.com|21|u";
+        const string resB = "serverB.example.com|21|u";
+
+        // 1) Server A saves /..report.csv
+        string candA = FtpTransferEngine.BuildSafeLocalPath(dlRoot, "/..report.csv", out bool tA);
+        string savedA = DownloadPathOwnershipMap.CommitDownloadedFileAtomically(
+            dlRoot, candA, "/..report.csv", resA, tA,
+            (p, allowOverwrite) => File.WriteAllText(p, "SERVER_A_CONTENT", new UTF8Encoding(false)),
+            candidateExistedBeforeDownload: false);
+        Assert.Equal(Path.Combine(dlRoot, "..report.csv"), savedA, StringComparer.OrdinalIgnoreCase);
+
+        // 2) Server B downloads /..report.csv -> MUST NOT bypass verification or overwrite Server A's file!
+        string candB = FtpTransferEngine.BuildSafeLocalPath(dlRoot, "/..report.csv", out bool tB);
+        string savedB = DownloadPathOwnershipMap.CommitDownloadedFileAtomically(
+            dlRoot, candB, "/..report.csv", resB, tB,
+            (p, allowOverwrite) =>
+            {
+                Assert.False(allowOverwrite);
+                File.WriteAllText(p, "SERVER_B_CONTENT", new UTF8Encoding(false));
+            },
+            candidateExistedBeforeDownload: true);
+        Assert.NotEqual(savedA, savedB, StringComparer.OrdinalIgnoreCase);
+        Assert.Equal("SERVER_A_CONTENT", File.ReadAllText(savedA, Encoding.UTF8));
+        Assert.Equal("SERVER_B_CONTENT", File.ReadAllText(savedB, Encoding.UTF8));
+
+        // 3) "..config/app.php" folder also goes through ownership verification
+        string cfgCand = FtpTransferEngine.BuildSafeLocalPath(dlRoot, "/..config/app.php", out bool tCfg);
+        Directory.CreateDirectory(Path.GetDirectoryName(cfgCand)!);
+        string savedCfgA = DownloadPathOwnershipMap.CommitDownloadedFileAtomically(
+            dlRoot, cfgCand, "/..config/app.php", resA, tCfg,
+            (p, _) => File.WriteAllText(p, "CFG_A", new UTF8Encoding(false)),
+            candidateExistedBeforeDownload: false);
+        string resolvedCfgB = FtpTransferEngine.ResolveDownloadLocalPathForDisk(dlRoot, cfgCand, "/..config/app.php", resB, tCfg);
+        Assert.NotEqual(savedCfgA, resolvedCfgB, StringComparer.OrdinalIgnoreCase);
+
+        // 4) Actual parent traversal escaping baseDir MUST throw IOException (fail closed!)
+        string escapingPath = Path.GetFullPath(Path.Combine(dlRoot, "..", "escaped.txt"));
+        Assert.Throws<IOException>(() =>
+            FtpTransferEngine.ResolveDownloadLocalPathWithOwnershipMap(
+                dlRoot, escapingPath, "/escaped.txt", DownloadPathOwnershipMap.BuildSourceKey(resA, "/escaped.txt"), false, DownloadOwnershipIndex.Empty));
+    }
+
+    [Fact]
+    public void DownloadOwnership_NasDisconnectedEntriesAbove20000_AreNeverAutoDeleted()
+    {
+        // P1-02: Even when NAS/offline paths return File.Exists()==false and count > 20,000, ownership entries remain 100% intact
+        string dlRoot = Path.Combine(_tempRoot, "dl_nas_offline");
+        Directory.CreateDirectory(dlRoot);
+        string nasSimulatedPath = Path.Combine(_tempRoot, "offline_nas_share", "important.csv");
+
+        var map = new Dictionary<string, DownloadOwnershipEntry>(StringComparer.OrdinalIgnoreCase)
+        {
+            [DownloadPathOwnershipMap.NormalizeLocalKey(nasSimulatedPath)] = new DownloadOwnershipEntry
+            {
+                SourceKey = "nas.example.com|21|u|/important.csv",
+                Confirmed = true
+            }
+        };
+        for (int i = 0; i < 20010; i++)
+        {
+            string p = Path.Combine(_tempRoot, "offline_nas_share", $"file_{i}.dat");
+            map[DownloadPathOwnershipMap.NormalizeLocalKey(p)] = new DownloadOwnershipEntry
+            {
+                SourceKey = $"nas.example.com|21|u|/file_{i}.dat",
+                Confirmed = true
+            };
+        }
+
+        string mapDir = DownloadPathOwnershipMap.MapDirectoryOverride!;
+        Directory.CreateDirectory(mapDir);
+        File.WriteAllText(DownloadPathOwnershipMap.MapFilePath, JsonSerializer.Serialize(map), new UTF8Encoding(false));
+
+        string localFile = Path.Combine(dlRoot, "local.txt");
+        File.WriteAllText(localFile, "LOCAL", new UTF8Encoding(false));
+        DownloadPathOwnershipMap.RecordOwner(localFile, "local.example.com|21|u|/local.txt");
+
+        Assert.Equal("nas.example.com|21|u|/important.csv", DownloadPathOwnershipMap.TryGetConfirmedOwnerStrict(nasSimulatedPath));
+    }
+
+    [Fact]
+    public void DownloadOwnership_LegacyV0712StringFormat_MigratesAsUnconfirmed_AndMissingConfirmedIsRejected()
+    {
+        // P2-03: Legacy v0.7.12 string values MUST load as Confirmed=false (prevents false skip while still blocking overwrite by other remote files)
+        string mapDir = DownloadPathOwnershipMap.MapDirectoryOverride!;
+        Directory.CreateDirectory(mapDir);
+        string dlRoot = Path.Combine(_tempRoot, "dl_legacy_0712");
+        Directory.CreateDirectory(dlRoot);
+        string localFile = Path.Combine(dlRoot, "data.csv");
+        File.WriteAllText(localFile, "1234567890", new UTF8Encoding(false));
+
+        const string resKey = "ftp.example.com|21|alice";
+        string legacyJson = JsonSerializer.Serialize(new Dictionary<string, string>
+        {
+            [DownloadPathOwnershipMap.NormalizeLocalKey(localFile)] = DownloadPathOwnershipMap.BuildSourceKey(resKey, "/siteA/data.csv")
+        });
+        File.WriteAllText(DownloadPathOwnershipMap.MapFilePath, legacyJson, new UTF8Encoding(false));
+
+        // 1) Loaded entry is NOT Confirmed (prevents false skipSameSize!)
+        var entry = DownloadPathOwnershipMap.TryGetEntryStrict(localFile);
+        Assert.NotNull(entry);
+        Assert.False(entry!.Confirmed);
+        var sameJob = new TransferJob("/siteA/data.csv", localFile, 10, IsUpload: false);
+        Assert.False(FtpTransferEngine.IsSameSizeLocalFile(sameJob, skipSameSize: true, resKey));
+
+        // 2) Still protects against overwrite by a DIFFERENT remote file!
+        string resolvedOther = FtpTransferEngine.ResolveDownloadLocalPathForDisk(dlRoot, localFile, "/siteB/data.csv", resKey, false);
+        Assert.NotEqual(localFile, resolvedOther, StringComparer.OrdinalIgnoreCase);
+
+        // 3) New object format missing required "Confirmed" boolean MUST fail closed as corrupt!
+        string missingConfirmedJson = JsonSerializer.Serialize(new Dictionary<string, object>
+        {
+            [DownloadPathOwnershipMap.NormalizeLocalKey(localFile)] = new { SourceKey = DownloadPathOwnershipMap.BuildSourceKey(resKey, "/siteA/data.csv") }
+        });
+        File.WriteAllText(DownloadPathOwnershipMap.MapFilePath, missingConfirmedJson, new UTF8Encoding(false));
+        Assert.Throws<NonRetryableTransferException>(() => DownloadPathOwnershipMap.LoadSnapshotStrict());
+    }
+
+    [Fact]
+    public void Installer_UninstallWithRemoveUserData_PreservesDownloadOwnershipMap()
+    {
+        // P2-04: Uninstalling with removeUserData=true removes settings.json but preserves download_path_map.json
+        string installDir = Path.Combine(_tempRoot, "ftpdx_preserve_dlmap");
+        Directory.CreateDirectory(installDir);
+        File.WriteAllText(Path.Combine(installDir, "FTPDX.exe"), "BIN");
+        File.WriteAllText(Path.Combine(installDir, "install_manifest.txt"), "FTPDX.exe");
+
+        string userDir = InstallerEngine.UserDataDir;
+        Directory.CreateDirectory(userDir);
+        string settingsPath = Path.Combine(userDir, "settings.json");
+        string dlMapPath = Path.Combine(userDir, "download_path_map.json");
+        File.WriteAllText(settingsPath, "{}", new UTF8Encoding(false));
+        File.WriteAllText(dlMapPath, """{"C:\\dl\\a.csv":{"SourceKey":"h|21|u|/a.csv","Confirmed":true}}""", new UTF8Encoding(false));
+
+        var outcome = InstallerEngine.Uninstall(installDir, removeUserData: true, isJapanese: false, _ => { });
+
+        Assert.True(outcome.PreservedRecoveryJournal);
+        Assert.False(File.Exists(settingsPath));
+        Assert.True(File.Exists(dlMapPath));
+    }
+
+    [Fact]
+    public void DownloadOwnership_BatchCollisionResolution_LoadsJsonOnlyOnceAndUsesO1ReverseLookup()
+    {
+        // P2-05: Resolving 500 download jobs with a shared DownloadOwnershipIndex performs ONLY 1 disk load!
+        string dlRoot = Path.Combine(_tempRoot, "dl_perf_batch");
+        Directory.CreateDirectory(dlRoot);
+        const string resKey = "ftp.example.com|21|perf";
+
+        // Seed an existing conflict so reverse lookup is exercised
+        string existingConflict = Path.Combine(dlRoot, "item_0.csv");
+        File.WriteAllText(existingConflict, "OTHER", new UTF8Encoding(false));
+        DownloadPathOwnershipMap.RecordOwner(existingConflict, "other.example.com|21|u|/item_0.csv");
+
+        string reusedAlt = FtpTransferEngine.ResolveDownloadLocalPathForDisk(dlRoot, existingConflict, "/item_0.csv", resKey, false);
+        File.WriteAllText(reusedAlt, "MINE", new UTF8Encoding(false));
+        DownloadPathOwnershipMap.RecordOwner(reusedAlt, DownloadPathOwnershipMap.BuildSourceKey(resKey, "/item_0.csv"));
+
+        var jobs = new List<TransferJob>(500);
+        for (int i = 0; i < 500; i++)
+        {
+            string rem = $"/item_{i}.csv";
+            string loc = Path.Combine(dlRoot, $"item_{i}.csv");
+            jobs.Add(new TransferJob(rem, loc, 100, IsUpload: false, TransferJobKind.FileTransfer, dlRoot));
+        }
+
+        DownloadPathOwnershipMap.ResetDiskLoadCount();
+        var sharedIndex = DownloadPathOwnershipMap.LoadSnapshotIndexStrict();
+        var resolved = FtpTransferEngine.DeduplicateAndResolveDownloadCollisions(jobs, null, resKey, sharedIndex);
+
+        Assert.Equal(1, DownloadPathOwnershipMap.DiskLoadCount);
+        Assert.Equal(500, resolved.Count);
+        Assert.Equal(reusedAlt, resolved[0].LocalPath, StringComparer.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void Installer_DeferredCleanupCrashStates_AllFourStatesRecoverOrQuarantineCleanly()
+    {
+        // P2-06: Verify all 4 crash states during TryStageUninstallerForDeferredDelete:
+        // State 1: Crash during metadata temp write -> FTPDX_Uninstaller.exe + ._ftpdx_del_<id>.json.<id2>.tmp -> safely quarantined!
+        string dir1 = Path.Combine(_tempRoot, "ftpdx_crash_state1");
+        Directory.CreateDirectory(dir1);
+        string uninst1 = Path.Combine(dir1, "FTPDX_Uninstaller.exe");
+        string metaTmp1 = Path.Combine(dir1, $"._ftpdx_del_{Guid.NewGuid():N}.json.{Guid.NewGuid():N}.tmp");
+        File.WriteAllText(uninst1, "UNINST_BIN_1", new UTF8Encoding(false));
+        File.WriteAllText(metaTmp1, "{\"SchemaVersion\": 1", new UTF8Encoding(false));
+
+        Assert.True(InstallerEngine.MatchesDeferredCleanupMetaTempName(metaTmp1));
+        var found1 = InstallerEngine.FindUnverifiedOrphanedTxTempFiles(dir1, isJapanese: false);
+        Assert.Equal(2, found1.Count);
+        string qDir1 = InstallerEngine.QuarantineUnverifiedTxTempFiles(dir1, found1, isJapanese: false);
+        Assert.True(File.Exists(Path.Combine(qDir1, "FTPDX_Uninstaller.exe")));
+        Assert.True(File.Exists(Path.Combine(qDir1, Path.GetFileName(metaTmp1))));
+        InstallerEngine.ValidateTargetDirectoryForInstall(dir1, isJapanese: false);
+
+        // State 2: Crash AFTER metadata commit, BEFORE EXE move -> FTPDX_Uninstaller.exe + matching SHA-256 ._ftpdx_del_<id>.json -> verified!
+        string dir2 = Path.Combine(_tempRoot, "ftpdx_crash_state2");
+        Directory.CreateDirectory(dir2);
+        string uninst2 = Path.Combine(dir2, "FTPDX_Uninstaller.exe");
+        byte[] binBytes = Encoding.UTF8.GetBytes("UNINST_BIN_2");
+        File.WriteAllBytes(uninst2, binBytes);
+        string sha2 = Convert.ToHexString(SHA256.HashData(binBytes)).ToLowerInvariant();
+        string id2 = Guid.NewGuid().ToString("N");
+        string meta2 = Path.Combine(dir2, $"._ftpdx_del_{id2}.json");
+        File.WriteAllText(meta2, JsonSerializer.Serialize(new DeferredCleanupArtifactMeta
+        {
+            SchemaVersion = 1,
+            TargetInstallDir = dir2,
+            StagedExeName = $"._ftpdx_del_{id2}.exe",
+            Sha256 = sha2,
+            CreatedAtUtc = DateTime.UtcNow.ToString("O")
+        }), new UTF8Encoding(false));
+
+        Assert.True(InstallerEngine.IsVerifiedDeferredCleanupArtifact(dir2, meta2, isJapanese: false));
+        Assert.True(InstallerEngine.IsVerifiedDeferredCleanupArtifact(dir2, uninst2, isJapanese: false));
+        InstallerEngine.ValidateTargetDirectoryForInstall(dir2, isJapanese: false);
+
+        // State 3: Crash AFTER EXE move -> ._ftpdx_del_<id>.exe + .json -> verified!
+        string dir3 = Path.Combine(_tempRoot, "ftpdx_crash_state3");
+        Directory.CreateDirectory(dir3);
+        string uninst3 = Path.Combine(dir3, "FTPDX_Uninstaller.exe");
+        File.WriteAllText(uninst3, "UNINST_BIN_3", new UTF8Encoding(false));
+        Assert.True(InstallerEngine.TryStageUninstallerForDeferredDelete(uninst3, dir3, out string? staged3));
+        Assert.NotNull(staged3);
+        InstallerEngine.ValidateTargetDirectoryForInstall(dir3, isJapanese: false);
+
+        // State 4: Crash AFTER EXE delete -> .json only -> verified!
+        File.Delete(staged3!);
+        InstallerEngine.ValidateTargetDirectoryForInstall(dir3, isJapanese: false);
+    }
+
+    [Fact]
+    public void DownloadOwnership_UntrackedFileCreatedDuringDownload_IsNotOverwritten()
+    {
+        // P2-07: Destination did NOT exist when download started (candidateExistedBeforeDownload=false),
+        // then another app created an untracked file at that path before commit -> MUST redirect & pass allowOverwrite=false!
+        string dlRoot = Path.Combine(_tempRoot, "dl_external_race");
+        Directory.CreateDirectory(dlRoot);
+        string dest = Path.Combine(dlRoot, "live.csv");
+
+        // External app creates dest while download is in flight
+        File.WriteAllText(dest, "CREATED_BY_EXTERNAL_APP", new UTF8Encoding(false));
+
+        bool observedAllowOverwrite = true;
+        string finalSaved = DownloadPathOwnershipMap.CommitDownloadedFileAtomically(
+            dlRoot,
+            dest,
+            "/live.csv",
+            "ftp.example.com|21|u",
+            wasTransformed: false,
+            (resolvedPath, allowOverwrite) =>
+            {
+                observedAllowOverwrite = allowOverwrite;
+                File.WriteAllText(resolvedPath, "DOWNLOADED_FROM_FTP", new UTF8Encoding(false));
+            },
+            candidateExistedBeforeDownload: false);
+
+        Assert.False(observedAllowOverwrite);
+        Assert.NotEqual(dest, finalSaved, StringComparer.OrdinalIgnoreCase);
+        Assert.Equal("CREATED_BY_EXTERNAL_APP", File.ReadAllText(dest, Encoding.UTF8));
+        Assert.Equal("DOWNLOADED_FROM_FTP", File.ReadAllText(finalSaved, Encoding.UTF8));
     }
 }
 

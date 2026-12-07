@@ -403,7 +403,7 @@ public static class InstallerEngine
         }
     }
     public const string AppName = "FTPDX";
-    public const string AppVersion = "0.7.13";
+    public const string AppVersion = "0.7.14";
     private const int MaxPayloadEntries = 500;
     private const long MaxPayloadUncompressedBytes = 500L * 1024 * 1024; // 500MB
     public const string Publisher = "salessystem-inc";
@@ -465,10 +465,22 @@ public static class InstallerEngine
                fileName.StartsWith("recovery_journal.json.corrupt.", StringComparison.OrdinalIgnoreCase);
     }
 
-    private static bool HasAnyRecoveryJournalFiles(string dir)
+    private static bool IsDownloadOwnershipProtectedFileName(string fileName)
+    {
+        return fileName.Equals("download_path_map.json", StringComparison.OrdinalIgnoreCase) ||
+               fileName.StartsWith("download_path_map.json.corrupt.", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool IsProtectedSafetyDataFileName(string fileName)
+    {
+        return IsRecoveryJournalProtectedFileName(fileName) ||
+               IsDownloadOwnershipProtectedFileName(fileName);
+    }
+
+    private static bool HasAnyProtectedSafetyDataFiles(string dir)
     {
         if (!Directory.Exists(dir)) return false;
-        return Directory.EnumerateFiles(dir).Any(f => IsRecoveryJournalProtectedFileName(Path.GetFileName(f)));
+        return Directory.EnumerateFiles(dir).Any(f => IsProtectedSafetyDataFileName(Path.GetFileName(f)));
     }
 
     /// <summary>
@@ -729,26 +741,74 @@ public static class InstallerEngine
         return mid.Length == 32 && mid.All(c => Uri.IsHexDigit(c));
     }
 
+    internal static bool MatchesDeferredCleanupMetaTempName(string filePath)
+    {
+        // P2-06: メタデータ書込途中で強制終了した際に残る ._ftpdx_del_<32hex>.json.<32hex>.tmp を識別
+        string leaf = Path.GetFileName(filePath);
+        const string prefix = "._ftpdx_del_";
+        const string midSep = ".json.";
+        const string suffix = ".tmp";
+        if (!leaf.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) ||
+            !leaf.EndsWith(suffix, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+        string body = leaf[prefix.Length..^suffix.Length];
+        int sepIdx = body.IndexOf(midSep, StringComparison.OrdinalIgnoreCase);
+        if (sepIdx != 32) return false;
+        string id1 = body[..32];
+        string id2 = body[(32 + midSep.Length)..];
+        return id1.All(c => Uri.IsHexDigit(c)) && id2.Length == 32 && id2.All(c => Uri.IsHexDigit(c));
+    }
+
     /// <summary>
-    /// P2-04: 退避済み遅延削除ファイル (._ftpdx_del_&lt;32hex&gt;.exe / .json) が
-    /// FTPDX 自身が生成した正当な所有物かを、メタデータ JSON の TargetInstallDir・StagedExeName・SHA-256 で検証する。
-    /// ファイル名一致だけで無関係なファイルを自動削除しない。
+    /// P2-04 / P2-06: 退避済み遅延削除ファイル (._ftpdx_del_&lt;32hex&gt;.exe / .json) および
+    /// メタデータ確定後・移動前クラッシュで残留した FTPDX_Uninstaller.exe を、
+    /// メタデータ JSON の TargetInstallDir・StagedExeName・SHA-256 で厳格検証する。
     /// </summary>
     internal static bool IsVerifiedDeferredCleanupArtifact(string installDir, string filePath, bool isJapanese)
     {
         try
         {
             if (string.IsNullOrWhiteSpace(installDir) || string.IsNullOrWhiteSpace(filePath)) return false;
-            bool isExe = MatchesDeferredCleanupExeName(filePath);
-            bool isMeta = MatchesDeferredCleanupMetaName(filePath);
-            if (!isExe && !isMeta) return false;
-
             string fullInstall = Path.GetFullPath(installDir.Trim()).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
             string fullPath = Path.GetFullPath(filePath);
             string? parent = Path.GetDirectoryName(fullPath)?.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
             if (!string.Equals(parent, fullInstall, StringComparison.OrdinalIgnoreCase)) return false;
 
             ValidateNoReparsePointInHierarchy(fullInstall, fullPath, isJapanese);
+
+            string leaf = Path.GetFileName(fullPath);
+
+            // P2-06: メタデータ確定直後・EXE 移動前に強制終了した場合、固定名 FTPDX_Uninstaller.exe が
+            // 検証済み ._ftpdx_del_<32hex>.json と一致する SHA-256 で残るため、暗号学的ハッシュ一致で認定する
+            if (leaf.Equals("FTPDX_Uninstaller.exe", StringComparison.OrdinalIgnoreCase))
+            {
+                if (!File.Exists(fullPath)) return false;
+                string actualUninstSha = ComputeFileSha256(fullPath);
+                foreach (string metaFile in Directory.GetFiles(fullInstall, "._ftpdx_del_*.json"))
+                {
+                    if (!MatchesDeferredCleanupMetaName(metaFile)) continue;
+                    ValidateNoReparsePointInHierarchy(fullInstall, metaFile, isJapanese);
+                    var m = JsonSerializer.Deserialize<DeferredCleanupArtifactMeta>(File.ReadAllText(metaFile, Encoding.UTF8));
+                    if (m == null || m.SchemaVersion != 1) continue;
+                    string normT = string.IsNullOrWhiteSpace(m.TargetInstallDir)
+                        ? ""
+                        : Path.GetFullPath(m.TargetInstallDir.Trim()).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                    if (string.Equals(normT, fullInstall, StringComparison.OrdinalIgnoreCase) &&
+                        !string.IsNullOrWhiteSpace(m.Sha256) &&
+                        m.Sha256.Length == 64 &&
+                        string.Equals(m.Sha256, actualUninstSha, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return true;
+                    }
+                }
+                return false;
+            }
+
+            bool isExe = MatchesDeferredCleanupExeName(filePath);
+            bool isMeta = MatchesDeferredCleanupMetaName(filePath);
+            if (!isExe && !isMeta) return false;
 
             string baseName = Path.GetFileNameWithoutExtension(fullPath);
             string exePath = Path.Combine(fullInstall, baseName + ".exe");
@@ -904,8 +964,17 @@ public static class InstallerEngine
             var entries = Directory.EnumerateFileSystemEntries(full).ToList();
             if (entries.Count == 0) return result;
 
-            static bool MatchesQuarantinableCrashArtifact(string p)
-                => MatchesOrphanedTxTempFileName(p) || MatchesDeferredCleanupExeName(p) || MatchesDeferredCleanupMetaName(p);
+            static bool MatchesDeferredArtifactOrTmp(string p)
+                => MatchesDeferredCleanupExeName(p) ||
+                   MatchesDeferredCleanupMetaName(p) ||
+                   MatchesDeferredCleanupMetaTempName(p);
+
+            bool hasDeferredArtifact = entries.Any(e => File.Exists(e) && MatchesDeferredArtifactOrTmp(e));
+
+            bool MatchesQuarantinableCrashArtifact(string p)
+                => MatchesOrphanedTxTempFileName(p) ||
+                   MatchesDeferredArtifactOrTmp(p) ||
+                   (hasDeferredArtifact && Path.GetFileName(p).Equals("FTPDX_Uninstaller.exe", StringComparison.OrdinalIgnoreCase));
 
             // 他の無関係ファイルやサブフォルダがある場合は対象外（誤って汎用フォルダを許可しない）
             if (!entries.All(e => File.Exists(e) && MatchesQuarantinableCrashArtifact(e)))
@@ -954,9 +1023,15 @@ public static class InstallerEngine
                 {
                     throw new InvalidDataException($"Path escapes install directory: {rawPath}");
                 }
+                bool isDeferredUninstallerPair =
+                    Path.GetFileName(fullSrc).Equals("FTPDX_Uninstaller.exe", StringComparison.OrdinalIgnoreCase) &&
+                    filePaths.Any(p => MatchesDeferredCleanupExeName(p) || MatchesDeferredCleanupMetaName(p) || MatchesDeferredCleanupMetaTempName(p));
+
                 if (!MatchesOrphanedTxTempFileName(fullSrc) &&
                     !MatchesDeferredCleanupExeName(fullSrc) &&
-                    !MatchesDeferredCleanupMetaName(fullSrc))
+                    !MatchesDeferredCleanupMetaName(fullSrc) &&
+                    !MatchesDeferredCleanupMetaTempName(fullSrc) &&
+                    !isDeferredUninstallerPair)
                 {
                     throw new InvalidDataException($"Only orphaned setup temporary/deferred-cleanup artifacts can be quarantined: {Path.GetFileName(fullSrc)}");
                 }
@@ -2499,21 +2574,23 @@ public static class InstallerEngine
 
                     ValidateNoReparsePointInHierarchy(UserDataDir, UserDataDir, isJapanese);
                     var recCheck = CheckPendingRecoveryJournalUnlocked(isJapanese);
-                    bool anyJournalArtifact = HasAnyRecoveryJournalFiles(UserDataDir);
+                    bool anyProtectedSafetyArtifact = HasAnyProtectedSafetyDataFiles(UserDataDir);
 
-                    if (recCheck.HasUnresolvedOrUnreadableJournal || anyJournalArtifact)
+                    // P2-04: 復旧ジャーナルに加えてダウンロード所有権マップ(download_path_map.json*)も
+                    // 外部フォルダの実ファイル上書き防止に必須の安全データとして常時保護する
+                    if (recCheck.HasUnresolvedOrUnreadableJournal || anyProtectedSafetyArtifact)
                     {
                         preservedRecoveryJournal = true;
                         preservedRecoveryInfo = !string.IsNullOrWhiteSpace(recCheck.WarningMessage)
                             ? recCheck.WarningMessage
                             : (isJapanese
-                                ? "安全のため復旧ジャーナル関連ファイルは削除せず %AppData%\\FTPDX 配下に保持されました。"
-                                : "Recovery journal files were preserved safely under %AppData%\\FTPDX.");
+                                ? "安全のため復旧ジャーナルおよびダウンロード所有権保護データは削除せず %AppData%\\FTPDX 配下に保持されました。"
+                                : "Recovery journal and download ownership protection files were preserved safely under %AppData%\\FTPDX.");
 
                         foreach (string f in Directory.GetFiles(UserDataDir))
                         {
                             string leaf = Path.GetFileName(f);
-                            if (IsRecoveryJournalProtectedFileName(leaf)) continue;
+                            if (IsProtectedSafetyDataFileName(leaf)) continue;
                             ValidateNoReparsePointInHierarchy(UserDataDir, f, isJapanese);
                             if (!TryDeleteFileChecked(f, out string? err) && !string.IsNullOrEmpty(err))
                             {

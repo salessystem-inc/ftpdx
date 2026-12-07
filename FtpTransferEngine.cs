@@ -231,25 +231,76 @@ public enum RemoteDirectoryExistence
 internal sealed class DownloadOwnershipEntry
 {
     public string SourceKey { get; set; } = "";
-    public bool Confirmed { get; set; } = true;
+    // P2-03: 既定値は false（JSON から Confirmed が欠落した場合に誤って確定済み扱いにしない）
+    public bool Confirmed { get; set; } = false;
     public string PreviousSourceKey { get; set; } = "";
 }
 
 /// <summary>
-/// P1-01 / P1-02 / P2-03: ダウンロード済みローカルパスと元のリモートパス（ResourceKey|RemotePath）の対応を
+/// P2-05: 所有権マップの O(1) 正引き・逆引きスナップショット。
+/// 探索・プレビュー・衝突解決・同一サイズ判定で 1 回だけ読み込み、ファイルごとの全件 JSON 読込と O(N) 走査を排除する。
+/// </summary>
+internal sealed class DownloadOwnershipIndex
+{
+    public Dictionary<string, DownloadOwnershipEntry> Entries { get; }
+    private readonly Dictionary<string, List<string>> _confirmedPathsBySourceKey;
+
+    private DownloadOwnershipIndex(
+        Dictionary<string, DownloadOwnershipEntry> entries,
+        Dictionary<string, List<string>> confirmedBySource)
+    {
+        Entries = entries;
+        _confirmedPathsBySourceKey = confirmedBySource;
+    }
+
+    public static DownloadOwnershipIndex Empty => new(
+        new Dictionary<string, DownloadOwnershipEntry>(StringComparer.OrdinalIgnoreCase),
+        new Dictionary<string, List<string>>(StringComparer.Ordinal));
+
+    public static DownloadOwnershipIndex BuildFrom(Dictionary<string, DownloadOwnershipEntry> entries)
+    {
+        var reverse = new Dictionary<string, List<string>>(StringComparer.Ordinal);
+        foreach (var kv in entries)
+        {
+            if (kv.Value.Confirmed && !string.IsNullOrWhiteSpace(kv.Value.SourceKey))
+            {
+                if (!reverse.TryGetValue(kv.Value.SourceKey, out var list))
+                {
+                    list = new List<string>(1);
+                    reverse[kv.Value.SourceKey] = list;
+                }
+                list.Add(kv.Key);
+            }
+        }
+        return new DownloadOwnershipIndex(entries, reverse);
+    }
+
+    public IReadOnlyList<string>? GetConfirmedPathsForSource(string sourceKey)
+    {
+        if (string.IsNullOrWhiteSpace(sourceKey)) return null;
+        return _confirmedPathsBySourceKey.TryGetValue(sourceKey, out var list) ? list : null;
+    }
+}
+
+/// <summary>
+/// P1-01 / P1-02 / P2-03 / P2-05 / P2-07:
+/// ダウンロード済みローカルパスと元のリモートパス（ResourceKey|RemotePath）の対応を
 /// プロセス間 Mutex 保護下で厳格管理する永続所有権マップ。
-/// ・破損・読込不能・保存失敗・Mutex取得失敗時は絶対に空マップや無確認上書きへフォールバックせずフェイルクローズで停止
-/// ・既存ローカルファイルが存在するエントリは 20,000 件を超えても絶対に自動削除しない（消失済みファイルのみ整理）
-/// ・予約(Confirmed=false) → 実ファイル配置 → 確定(Confirmed=true) の 2 相コミットにより、配置失敗時の誤スキップを根絶
+/// ・破損・読込不能・保存失敗・Mutex取得失敗時はフェイルクローズで停止
+/// ・NAS切断や権限不足による誤削除を防ぐため、所有権エントリの自動削除を完全廃止
+/// ・v0.7.12 旧文字列形式は Confirmed=false（未検証）として移行し、上書き防止を維持しつつ誤スキップを防止
+/// ・予約(Confirmed=false) → 実ファイル配置 → 確定(Confirmed=true) の 2 相トランザクションで一貫管理
 /// </summary>
 internal static class DownloadPathOwnershipMap
 {
     private const string CrossProcessMutexName = @"Local\FTPDX.DownloadOwnership.Lock";
-    private const int PruneTriggerThreshold = 20000;
     private static readonly JsonSerializerOptions JsonOpts = new() { WriteIndented = false };
+    private static int _diskLoadCount;
 
     internal static string? MapDirectoryOverride { get; set; }
     internal static TimeSpan? LockTimeoutOverride { get; set; }
+    internal static int DiskLoadCount => Volatile.Read(ref _diskLoadCount);
+    internal static void ResetDiskLoadCount() => Interlocked.Exchange(ref _diskLoadCount, 0);
 
     internal static string MapFilePath => Path.Combine(
         string.IsNullOrWhiteSpace(MapDirectoryOverride)
@@ -315,12 +366,9 @@ internal static class DownloadPathOwnershipMap
         }
     }
 
-    /// <summary>
-    /// P1-01: 初回未作成のみ空マップを返し、破損・読込不能・形式異常時は証拠保全(.corrupt)のうえ必ず例外送出する。
-    /// v0.7.12 の旧 string 値形式と現行 DownloadOwnershipEntry 形式の双方を安全に読み込む。
-    /// </summary>
     private static Dictionary<string, DownloadOwnershipEntry> LoadStrictUnlocked()
     {
+        Interlocked.Increment(ref _diskLoadCount);
         string p = MapFilePath;
         if (!PathExistsOrThrowIfInaccessible(p))
         {
@@ -346,20 +394,32 @@ internal static class DownloadPathOwnershipMap
             {
                 if (prop.Value.ValueKind == JsonValueKind.String)
                 {
-                    // v0.7.12 互換: 文字列値 -> 確定済みエントリとして読み込む
+                    // P2-03: v0.7.12 旧形式は未検証(Confirmed=false)として移行（別ファイル上書き防止を維持し誤スキップを防止）
                     string val = prop.Value.GetString() ?? "";
-                    if (!string.IsNullOrWhiteSpace(val))
+                    if (string.IsNullOrWhiteSpace(val))
                     {
-                        result[prop.Name] = new DownloadOwnershipEntry { SourceKey = val, Confirmed = true };
+                        throw new InvalidDataException($"Empty legacy ownership value for '{prop.Name}'.");
                     }
+                    result[prop.Name] = new DownloadOwnershipEntry
+                    {
+                        SourceKey = val,
+                        Confirmed = false
+                    };
                 }
                 else if (prop.Value.ValueKind == JsonValueKind.Object)
                 {
+                    // P2-03: 新形式オブジェクトでは Confirmed(bool) と SourceKey(string) の存在を必須検証
+                    if (!prop.Value.TryGetProperty("Confirmed", out var confProp) ||
+                        confProp.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+                    {
+                        throw new InvalidDataException($"Missing or invalid 'Confirmed' field for '{prop.Name}'.");
+                    }
                     var entry = JsonSerializer.Deserialize<DownloadOwnershipEntry>(prop.Value.GetRawText(), JsonOpts);
                     if (entry == null || string.IsNullOrWhiteSpace(entry.SourceKey))
                     {
                         throw new InvalidDataException($"Invalid ownership entry for '{prop.Name}'.");
                     }
+                    entry.Confirmed = confProp.GetBoolean();
                     result[prop.Name] = entry;
                 }
                 else
@@ -386,32 +446,14 @@ internal static class DownloadPathOwnershipMap
     }
 
     /// <summary>
-    /// P1-01:
-    /// ・PruneTriggerThreshold(20,000件)超過時でも、ディスク上に実ファイルが存在する保護エントリは絶対に削除せず、
-    ///   既にローカルから削除されたファイル(!File.Exists)のエントリだけを安全に整理する。
-    /// ・保存失敗時は絶対に例外を握りつぶさず呼び出し元へ伝播する。
+    /// P1-02: NAS 切断・権限不足・ドライブ一時離脱等による誤削除を完全に防ぐため、
+    /// 件数超過による所有権エントリの自動削除は一切行わず、全エントリを確実に永続保存する。
     /// </summary>
     private static void SaveStrictUnlocked(Dictionary<string, DownloadOwnershipEntry> map)
     {
         string p = MapFilePath;
         string? dir = Path.GetDirectoryName(p);
         if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-
-        if (map.Count > PruneTriggerThreshold)
-        {
-            var staleKeys = new List<string>();
-            foreach (var kv in map)
-            {
-                // 予約中(Confirmed=false)や、実ファイルが存在するパスは絶対に削除しない
-                if (!kv.Value.Confirmed) continue;
-                try
-                {
-                    if (!File.Exists(kv.Key)) staleKeys.Add(kv.Key);
-                }
-                catch { }
-            }
-            foreach (string k in staleKeys) map.Remove(k);
-        }
 
         string tmp = $"{p}.{Guid.NewGuid():N}.ftpdxtmp";
         try
@@ -427,6 +469,12 @@ internal static class DownloadPathOwnershipMap
                 $"ダウンロード所有権マップ({p})の保存に失敗しました（既存ファイル保護のため操作を中止します）: {ex.Message}",
                 ex);
         }
+    }
+
+    public static DownloadOwnershipIndex LoadSnapshotIndexStrict()
+    {
+        var entries = ExecuteWithLockStrict(LoadStrictUnlocked);
+        return DownloadOwnershipIndex.BuildFrom(entries);
     }
 
     public static Dictionary<string, DownloadOwnershipEntry> LoadSnapshotStrict()
@@ -467,12 +515,11 @@ internal static class DownloadPathOwnershipMap
     }
 
     /// <summary>
-    /// P1-01 / P1-02:
+    /// P1-01 / P1-02 / P2-07:
     /// ダウンロード完了ファイルの一貫した 2 相トランザクション確定処理（Mutex 排他下）。
-    /// 1) 最新所有権マップを厳格読込して最終保存先を決定
-    /// 2) 実ファイル移動「前」に予約状態 (Confirmed=false, PreviousSourceKey保持) を永続保存（保存失敗なら移動せず安全中止）
-    /// 3) moveFileToFinalDest(finalLocalPath) で実ファイルを配置（失敗時は予約をロールバックして旧所有権を復元）
-    /// 4) 配置成功後に Confirmed=true として所有権を確定保存
+    /// ・candidateExistedBeforeDownload == false の場合、転送中に外部アプリが新規作成した所有権未登録ファイルへの
+    ///   上書きを防ぎ、別名保存または overwrite: false で保護する。
+    /// ・moveFileToFinalDest(resolvedFinalPath, allowOverwrite) に安全な上書き可否を渡して実行する。
     /// </summary>
     public static string CommitDownloadedFileAtomically(
         string localBaseDir,
@@ -480,22 +527,38 @@ internal static class DownloadPathOwnershipMap
         string remoteFullPath,
         string resourceKey,
         bool wasTransformed,
-        Action<string> moveFileToFinalDest)
+        Action<string, bool> moveFileToFinalDest,
+        bool candidateExistedBeforeDownload = true)
     {
         string expectedSourceKey = BuildSourceKey(resourceKey, remoteFullPath);
         return ExecuteWithLockStrict(() =>
         {
             var map = LoadStrictUnlocked();
+            var index = DownloadOwnershipIndex.BuildFrom(map);
             string resolved = FtpTransferEngine.ResolveDownloadLocalPathWithOwnershipMap(
-                localBaseDir, candidateLocalPath, remoteFullPath, expectedSourceKey, wasTransformed, map);
+                localBaseDir,
+                candidateLocalPath,
+                remoteFullPath,
+                expectedSourceKey,
+                wasTransformed,
+                index,
+                candidateExistedBeforeDownload);
             string normKey = NormalizeLocalKey(resolved);
 
             bool hadPrevious = map.TryGetValue(normKey, out var previousEntry);
+            bool sameOwnerOverwrite = hadPrevious && previousEntry != null &&
+                                      string.Equals(previousEntry.SourceKey, expectedSourceKey, StringComparison.Ordinal);
+            bool sameOriginalPreexistingTarget = candidateExistedBeforeDownload &&
+                                                 string.Equals(normKey, NormalizeLocalKey(candidateLocalPath), StringComparison.OrdinalIgnoreCase);
+
+            // P2-07: 転送開始時に不存在だった保存先や新規の衝突回避代替パスへは overwrite: false で配置する
+            bool allowOverwrite = sameOwnerOverwrite || sameOriginalPreexistingTarget;
+
             string prevSource = hadPrevious && previousEntry != null
                 ? (previousEntry.Confirmed ? previousEntry.SourceKey : previousEntry.PreviousSourceKey)
                 : "";
 
-            // Phase 1: 予約状態を永続保存（ディスク満杯等で失敗した場合は実ファイルに一切触れない）
+            // Phase 1: 予約状態を永続保存
             map[normKey] = new DownloadOwnershipEntry
             {
                 SourceKey = expectedSourceKey,
@@ -504,10 +567,10 @@ internal static class DownloadPathOwnershipMap
             };
             SaveStrictUnlocked(map);
 
-            // Phase 2: 実ファイル配置（失敗時は予約を取り消して元の所有権を復元する）
+            // Phase 2: 実ファイル配置（失敗時は予約をロールバック）
             try
             {
-                moveFileToFinalDest(resolved);
+                moveFileToFinalDest(resolved, allowOverwrite);
             }
             catch
             {
@@ -527,7 +590,7 @@ internal static class DownloadPathOwnershipMap
                 throw;
             }
 
-            // Phase 3: 実ファイル配置成功後にのみ確定済み (Confirmed=true) を保存
+            // Phase 3: 配置成功後にのみ確定済み (Confirmed=true) を保存
             map[normKey] = new DownloadOwnershipEntry
             {
                 SourceKey = expectedSourceKey,
@@ -537,6 +600,24 @@ internal static class DownloadPathOwnershipMap
             SaveStrictUnlocked(map);
             return resolved;
         });
+    }
+
+    public static string CommitDownloadedFileAtomically(
+        string localBaseDir,
+        string candidateLocalPath,
+        string remoteFullPath,
+        string resourceKey,
+        bool wasTransformed,
+        Action<string> moveFileToFinalDest)
+    {
+        return CommitDownloadedFileAtomically(
+            localBaseDir,
+            candidateLocalPath,
+            remoteFullPath,
+            resourceKey,
+            wasTransformed,
+            (resolvedPath, _) => moveFileToFinalDest(resolvedPath),
+            candidateExistedBeforeDownload: true);
     }
 }
 
@@ -2596,7 +2677,7 @@ public class FtpTransferEngine : IAsyncDisposable
         string filterSummary = filterEnabled ? string.Join(" / ", filterSet) : "";
 
         string previewResourceKey = BuildResourceKey(connSnapshot.Host, connSnapshot.Port, connSnapshot.User);
-        var ownershipSnapshot = DownloadPathOwnershipMap.LoadSnapshotStrict();
+        var ownershipIndex = DownloadPathOwnershipMap.LoadSnapshotIndexStrict();
         var topEntries = new List<PreviewTopEntry>();
         var allJobs = new List<TransferJob>();
         var scanErrors = new List<FailedTransferItem>();
@@ -2635,11 +2716,11 @@ public class FtpTransferEngine : IAsyncDisposable
                                 targetNorm,
                                 DownloadPathOwnershipMap.BuildSourceKey(resourceKey, targetNorm),
                                 targetWasTransformed,
-                                ownershipSnapshot);
+                                ownershipIndex);
                             string uniqueLocal = EnsureUniqueLocalPath(diskSafe, usedLocalPaths, log, targetNorm);
                             var job = new TransferJob(targetNorm, uniqueLocal, target.Size, false, TransferJobKind.FileTransfer, localBaseDir, targetFolderNamesInput);
                             allJobs.Add(job);
-                            bool willSkip = IsSameSizeLocalFile(job, skipSameSize, resourceKey, ownershipSnapshot);
+                            bool willSkip = IsSameSizeLocalFile(job, skipSameSize, resourceKey, ownershipIndex.Entries);
                             if (willSkip) totalSkip++;
 
                             // P2-07: プレビュー表示の保存先は衝突解決後の実保存先(uniqueLocal)と完全一致させる
@@ -2694,7 +2775,8 @@ public class FtpTransferEngine : IAsyncDisposable
                     matchedDirs,
                     log,
                     (foundInTarget, curDir) => onScanProgress(allJobs.Count + foundInTarget, curDir),
-                    ct);
+                    ct,
+                    ownershipIndex);
 
                 if (filterEnabled && startsInsideTarget && targetJobs.Count > 0)
                 {
@@ -2722,7 +2804,7 @@ public class FtpTransferEngine : IAsyncDisposable
                     }
                     string? parentD = Path.GetDirectoryName(resolvedJob.LocalPath);
                     if (!string.IsNullOrEmpty(parentD)) resolvedTopDirs.Add(parentD);
-                    if (IsSameSizeLocalFile(resolvedJob, skipSameSize, resourceKey, ownershipSnapshot))
+                    if (IsSameSizeLocalFile(resolvedJob, skipSameSize, resourceKey, ownershipIndex.Entries))
                     {
                         skippedForTarget++;
                         totalSkip++;
@@ -2851,6 +2933,7 @@ public class FtpTransferEngine : IAsyncDisposable
             : "探索開始: 選択対象の全ファイルをスキャン中...");
 
         string resourceKey = BuildResourceKey(connSnapshot.Host, connSnapshot.Port, connSnapshot.User);
+        var ownershipIndex = DownloadPathOwnershipMap.LoadSnapshotIndexStrict();
 
         // P2-03: 探索用 FTP 接続のライフタイムを探索ブロックだけに限定し、ダウンロード開始前に確実に解放する
         await using (var scanHolder = new DisposableConnectionHolder<AsyncFtpClient>())
@@ -2873,7 +2956,10 @@ public class FtpTransferEngine : IAsyncDisposable
                         {
                             string remoteExact = ValidateExactRemotePath(target.FullName);
                             string baseLocal = BuildSafeLocalPath(localBaseDir, remoteExact, out bool transformed);
-                            string localPath = ResolveDownloadLocalPathForDisk(localBaseDir, baseLocal, remoteExact, resourceKey, transformed);
+                            string localPath = ResolveDownloadLocalPathWithOwnershipMap(
+                                localBaseDir, baseLocal, remoteExact,
+                                DownloadPathOwnershipMap.BuildSourceKey(resourceKey, remoteExact),
+                                transformed, ownershipIndex);
                             jobs.Add(new TransferJob(remoteExact, localPath, target.Size, false, TransferJobKind.FileTransfer, localBaseDir, targetFolderNamesCsv, InsideTargetFolder: true));
                             onScanProgress(jobs.Count, remoteExact);
                         }
@@ -2900,13 +2986,14 @@ public class FtpTransferEngine : IAsyncDisposable
                         matchedFilterDirs: null,
                         log,
                         onScanProgress,
-                        ct);
+                        ct,
+                        ownershipIndex);
                 }
             }
             catch (OperationCanceledException)
             {
                 var canceled = new List<FailedTransferItem>();
-                foreach (var j in DeduplicateAndResolveDownloadCollisions(jobs, null, resourceKey))
+                foreach (var j in DeduplicateAndResolveDownloadCollisions(jobs, null, resourceKey, ownershipIndex))
                 {
                     canceled.Add(new FailedTransferItem(j, "探索キャンセルにより未実行", DateTime.Now, siteKey, connSnapshot.Host, connSnapshot.Port, connSnapshot.User, sessionId, IsCanceledIncomplete: true));
                 }
@@ -2924,7 +3011,10 @@ public class FtpTransferEngine : IAsyncDisposable
                     else if (!filterEnabled && !jobs.Any(x => string.Equals(x.RemotePath, remExact, StringComparison.Ordinal)))
                     {
                         string baseLocal = BuildSafeLocalPath(localBaseDir, remExact, out bool transformed);
-                        string resolvedLocal = ResolveDownloadLocalPathForDisk(localBaseDir, baseLocal, remExact, resourceKey, transformed);
+                        string resolvedLocal = ResolveDownloadLocalPathWithOwnershipMap(
+                            localBaseDir, baseLocal, remExact,
+                            DownloadPathOwnershipMap.BuildSourceKey(resourceKey, remExact),
+                            transformed, ownershipIndex);
                         canceled.Add(new FailedTransferItem(
                             new TransferJob(remExact, resolvedLocal, t.Size, false, TransferJobKind.FileTransfer, localBaseDir, targetFolderNamesCsv, InsideTargetFolder: true),
                             "探索キャンセルにより未実行", DateTime.Now, siteKey, connSnapshot.Host, connSnapshot.Port, connSnapshot.User, sessionId, IsCanceledIncomplete: true));
@@ -2934,7 +3024,7 @@ public class FtpTransferEngine : IAsyncDisposable
             }
         }
 
-        var uniqueJobs = DeduplicateAndResolveDownloadCollisions(jobs, log, resourceKey);
+        var uniqueJobs = DeduplicateAndResolveDownloadCollisions(jobs, log, resourceKey, ownershipIndex);
 
         log($"探索完了: ダウンロード対象 {uniqueJobs.Count:N0} ファイル (探索エラー: {scanErrors.Count:N0} 件)");
         var dlRes = await ExecuteJobsAsync(uniqueJobs, maxConcurrency, skipSameSize, overwritePolicy: null, log, onProgress, ct, localBaseRootDir: localBaseDir);
@@ -2972,7 +3062,8 @@ public class FtpTransferEngine : IAsyncDisposable
         List<string>? matchedFilterDirs,
         Action<string> log,
         Action<int, string> onScanProgress,
-        CancellationToken ct)
+        CancellationToken ct,
+        DownloadOwnershipIndex? ownershipIndex = null)
     {
         ct.ThrowIfCancellationRequested();
 
@@ -3075,7 +3166,8 @@ public class FtpTransferEngine : IAsyncDisposable
                     matchedFilterDirs,
                     log,
                     onScanProgress,
-                    ct);
+                    ct,
+                    ownershipIndex);
                 if (directHit && jobs.Count > beforeCount)
                 {
                     matchedFilterDirs?.Add(item.Name);
@@ -3088,7 +3180,13 @@ public class FtpTransferEngine : IAsyncDisposable
                     string remoteExact = ValidateExactRemotePath(item.FullName);
                     string resKey = BuildResourceKey(connInfo.Host, connInfo.Port, connInfo.User);
                     string baseLocal = BuildSafeLocalPath(localBaseDir, remoteExact, out bool transformed);
-                    string localPath = ResolveDownloadLocalPathForDisk(localBaseDir, baseLocal, remoteExact, resKey, transformed);
+                    // P2-05: 共有スナップショット(ownershipIndex)を使い、ファイルごとの JSON 全件読込を完全排除
+                    string localPath = ownershipIndex != null
+                        ? ResolveDownloadLocalPathWithOwnershipMap(
+                            localBaseDir, baseLocal, remoteExact,
+                            DownloadPathOwnershipMap.BuildSourceKey(resKey, remoteExact),
+                            transformed, ownershipIndex)
+                        : ResolveDownloadLocalPathForDisk(localBaseDir, baseLocal, remoteExact, resKey, transformed);
                     jobs.Add(new TransferJob(remoteExact, localPath, item.Size, false, TransferJobKind.FileTransfer, localBaseDir, filterFoldersCsv));
                     if (jobs.Count % 50 == 0) onScanProgress(jobs.Count, currentPath);
                 }
@@ -3401,6 +3499,10 @@ public class FtpTransferEngine : IAsyncDisposable
         var scanErrors = new List<FailedTransferItem>();
 
         var (fileItems, dirScanItems) = PartitionRetryItems(itemsToRetry);
+        string retryResourceKey = BuildResourceKey(connInfoSnapshot.Host, connInfoSnapshot.Port, connInfoSnapshot.User);
+        DownloadOwnershipIndex? retryOwnershipIndex = itemsToRetry.Any(i => !i.Job.IsUpload)
+            ? DownloadPathOwnershipMap.LoadSnapshotIndexStrict()
+            : null;
 
         foreach (var fi in fileItems) expandedJobs.Add(fi.Job);
 
@@ -3474,7 +3576,8 @@ public class FtpTransferEngine : IAsyncDisposable
                             matchedFilterDirs: null,
                             log,
                             onScanProgress ?? ((_, _) => { }),
-                            ct);
+                            ct,
+                            retryOwnershipIndex);
                     }
                 }
             }
@@ -3498,7 +3601,7 @@ public class FtpTransferEngine : IAsyncDisposable
         }
 
         // ダウンロードジョブの衝突解決（アップロードジョブはそのまま保持）
-        var dlJobs = DeduplicateAndResolveDownloadCollisions(expandedJobs.Where(j => !j.IsUpload).ToList(), log, BuildResourceKey(connInfoSnapshot.Host, connInfoSnapshot.Port, connInfoSnapshot.User));
+        var dlJobs = DeduplicateAndResolveDownloadCollisions(expandedJobs.Where(j => !j.IsUpload).ToList(), log, retryResourceKey, retryOwnershipIndex);
         var upJobs = expandedJobs.Where(j => j.IsUpload).ToList();
         var finalJobs = new List<TransferJob>(upJobs.Count + dlJobs.Count);
         finalJobs.AddRange(upJobs);
@@ -5166,6 +5269,13 @@ public class FtpTransferEngine : IAsyncDisposable
         var failures = new ConcurrentBag<FailedTransferItem>();
         int workerCount = Math.Min(Math.Clamp(maxConcurrency, 1, 16), total);
 
+        // P2-05: ダウンロードジョブがある場合は開始時に所有権スナップショットを 1 回読み込み、
+        // ワーカーごとの同一サイズスキップ確認でファイル単位の全件 JSON 読込を繰り返さないようにする
+        Dictionary<string, DownloadOwnershipEntry>? batchDownloadOwnershipSnapshot =
+            (skipSameSize && jobs.Any(j => !j.IsUpload))
+                ? DownloadPathOwnershipMap.LoadSnapshotStrict()
+                : null;
+
         using var overwritePromptLock = new SemaphoreSlim(1, 1);
         using var authErrorCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
 
@@ -5408,11 +5518,15 @@ public class FtpTransferEngine : IAsyncDisposable
                                     }
 
                                     string dlResourceKey = BuildResourceKey(connInfoSnapshot.Host, connInfoSnapshot.Port, connInfoSnapshot.User);
-                                    if (IsSameSizeLocalFile(job, skipSameSize, dlResourceKey))
+                                    if (IsSameSizeLocalFile(job, skipSameSize, dlResourceKey, batchDownloadOwnershipSnapshot))
                                     {
                                         wasSkipped = true;
                                         return;
                                     }
+
+                                    // P2-07: 転送開始時点に保存先ファイルが存在していたかを記録し、
+                                    // ダウンロード中に外部アプリが新規作成した所有権未登録ファイルへの無確認上書きを防止する
+                                    bool existedBeforeDownload = File.Exists(job.LocalPath);
 
                                     string tmpPath = $"{job.LocalPath}.{Guid.NewGuid():N}.ftpdxtmp";
                                     try
@@ -5436,7 +5550,7 @@ public class FtpTransferEngine : IAsyncDisposable
                                             throw new IOException($"ダウンロード結果が異常です ({status})");
                                         }
 
-                                        // P1-01 / P1-02: 所有権の予約 → 実ファイル配置 → 所有権確定を Mutex 保護下の 2 相トランザクションで一貫実行
+                                        // P1-01 / P1-02 / P2-07: 所有権の予約 → 実ファイル配置 → 所有権確定を Mutex 保護下の 2 相トランザクションで一貫実行
                                         _ = BuildSafeLocalPath(rootToCheck, job.RemotePath, out bool wasTransformed);
                                         string finalLocalPath = DownloadPathOwnershipMap.CommitDownloadedFileAtomically(
                                             rootToCheck,
@@ -5444,7 +5558,7 @@ public class FtpTransferEngine : IAsyncDisposable
                                             job.RemotePath,
                                             dlResourceKey,
                                             wasTransformed,
-                                            resolvedFinalPath =>
+                                            (resolvedFinalPath, allowOverwrite) =>
                                             {
                                                 string? finalParent = Path.GetDirectoryName(resolvedFinalPath);
                                                 if (!string.IsNullOrEmpty(finalParent))
@@ -5453,8 +5567,9 @@ public class FtpTransferEngine : IAsyncDisposable
                                                     ValidateNoReparsePointInPathHierarchy(rootToCheck, finalParent);
                                                 }
                                                 ValidateNoReparsePointInPathHierarchy(rootToCheck, resolvedFinalPath);
-                                                File.Move(tmpPath, resolvedFinalPath, overwrite: true);
-                                            });
+                                                File.Move(tmpPath, resolvedFinalPath, overwrite: allowOverwrite);
+                                            },
+                                            candidateExistedBeforeDownload: existedBeforeDownload);
                                         if (!string.Equals(finalLocalPath, job.LocalPath, StringComparison.OrdinalIgnoreCase))
                                         {
                                             log($"[保存先変更] 衝突回避のため保存先を変更しました: {job.RemotePath} -> {finalLocalPath}");
@@ -5887,13 +6002,22 @@ public class FtpTransferEngine : IAsyncDisposable
     ///   および所有権マップ上の別リモートファイル衝突（変換ハッシュ名と通常ファイル名の一致含む）を検出して安全分離
     /// ・全代替パスが衝突した場合や検証不能時は元パスへ戻さず必ず IOException で安全停止する
     /// </summary>
+    /// <summary>
+    /// P1-01 / P2-03 / P2-05 / P2-07:
+    /// ・「..report.csv」等の正常なファイル名を親ディレクトリ脱出(..)と誤認せず必ず所有権検証を通す
+    /// ・実際に基準フォルダ外へ脱出するパスは元パスへ戻さず必ず IOException で安全停止する
+    /// ・DownloadOwnershipIndex による O(1) 逆引きで同一リモートファイルの既存代替パスを再利用
+    /// ・転送開始時に不存在(candidateExistedBeforeDownload=false)だった保存先へ外部アプリがファイルを作成した場合は
+    ///   衝突として検出し、別名保存へ安全分離する
+    /// </summary>
     internal static string ResolveDownloadLocalPathWithOwnershipMap(
         string localBaseDir,
         string candidateLocalPath,
         string remoteFullPath,
         string expectedSourceKey,
         bool wasTransformed,
-        IReadOnlyDictionary<string, DownloadOwnershipEntry>? ownershipMap)
+        DownloadOwnershipIndex? ownershipIndex,
+        bool candidateExistedBeforeDownload = true)
     {
         if (string.IsNullOrWhiteSpace(candidateLocalPath))
         {
@@ -5903,13 +6027,24 @@ public class FtpTransferEngine : IAsyncDisposable
         string fullBase = Path.GetFullPath(localBaseDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
         string fullCand = Path.GetFullPath(candidateLocalPath);
         string relPath = Path.GetRelativePath(fullBase, fullCand);
-        if (string.IsNullOrEmpty(relPath) || relPath == "." || relPath.StartsWith(".."))
+
+        // P1-01: 親ディレクトリ移動(..)と「..report.csv」等の正常ファイル名を厳密に区別し、脱出パスは必ず拒否する
+        bool escapesBase =
+            Path.IsPathRooted(relPath) ||
+            relPath == ".." ||
+            relPath.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal) ||
+            relPath.StartsWith(".." + Path.AltDirectorySeparatorChar, StringComparison.Ordinal);
+
+        if (string.IsNullOrEmpty(relPath) || relPath == "." || escapesBase)
         {
-            return fullCand;
+            throw new IOException($"安全でない保存先パスをブロックしました: {fullCand}");
         }
 
         string[] segs = relPath.Split(new[] { Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar }, StringSplitOptions.RemoveEmptyEntries);
-        if (segs.Length == 0) return fullCand;
+        if (segs.Length == 0)
+        {
+            throw new IOException($"安全でない保存先パスをブロックしました: {fullCand}");
+        }
 
         // 1. 親ディレクトリ階層の大文字・小文字衝突を検査（/App vs /app 等）
         string currentDir = fullBase;
@@ -5938,30 +6073,31 @@ public class FtpTransferEngine : IAsyncDisposable
 
         string expectedFileName = segs[^1];
         string resolvedCandidate = Path.Combine(currentDir, expectedFileName);
+        var ownershipMap = ownershipIndex?.Entries;
 
-        // P2-03: 同一リモートファイル(expectedSourceKey)が過去にこのディレクトリ配下へ保存した確定済みパスがあれば再利用する
-        if (ownershipMap != null && !string.IsNullOrWhiteSpace(expectedSourceKey))
+        // P2-03 / P2-05: 逆引き辞書を用いて O(1) で同一リモートファイルの確定済み既存保存先を再利用
+        if (ownershipIndex != null && !string.IsNullOrWhiteSpace(expectedSourceKey))
         {
-            string curDirWithSep = currentDir.EndsWith(Path.DirectorySeparatorChar)
-                ? currentDir
-                : currentDir + Path.DirectorySeparatorChar;
-            foreach (var kv in ownershipMap)
+            var prevPaths = ownershipIndex.GetConfirmedPathsForSource(expectedSourceKey);
+            if (prevPaths != null)
             {
-                if (kv.Value.Confirmed &&
-                    string.Equals(kv.Value.SourceKey, expectedSourceKey, StringComparison.Ordinal) &&
-                    kv.Key.StartsWith(curDirWithSep, StringComparison.OrdinalIgnoreCase))
+                string curDirWithSep = currentDir.EndsWith(Path.DirectorySeparatorChar)
+                    ? currentDir
+                    : currentDir + Path.DirectorySeparatorChar;
+                foreach (string prevPath in prevPaths)
                 {
-                    string? parentOfMapped = Path.GetDirectoryName(kv.Key)?.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                    if (!prevPath.StartsWith(curDirWithSep, StringComparison.OrdinalIgnoreCase)) continue;
+                    string? parentOfMapped = Path.GetDirectoryName(prevPath)?.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
                     if (string.Equals(parentOfMapped, currentDir, StringComparison.OrdinalIgnoreCase) &&
-                        File.Exists(kv.Key))
+                        File.Exists(prevPath))
                     {
-                        return kv.Key;
+                        return prevPath;
                     }
                 }
             }
         }
 
-        bool HasConflictAt(string pathToTest, bool isTransformedCandidate)
+        bool HasConflictAt(string pathToTest, bool isTransformedCandidate, bool allowPreexistingUntracked)
         {
             string normKey = DownloadPathOwnershipMap.NormalizeLocalKey(pathToTest);
             if (ownershipMap != null && ownershipMap.TryGetValue(normKey, out var entry))
@@ -5975,11 +6111,13 @@ public class FtpTransferEngine : IAsyncDisposable
 
             if (!File.Exists(pathToTest)) return false;
 
-            // 所有権未登録だがディスク上に実ファイルが存在する場合:
-            // (a) 変換・ハッシュ付与された代替名なら無関係な既存ファイルへの上書きを禁止
+            // P2-07: 転送開始時点に存在しなかった保存先へ外部アプリが新規作成した未登録ファイルは衝突として保護
+            if (!allowPreexistingUntracked) return true;
+
+            // 変換・ハッシュ付与された代替名なら無関係な既存ファイルへの上書きを禁止
             if (isTransformedCandidate) return true;
 
-            // (b) 大文字・小文字のみ異なる別ファイルなら衝突
+            // 大文字・小文字のみ異なる別ファイルなら衝突
             string? pDir = Path.GetDirectoryName(pathToTest);
             string fName = Path.GetFileName(pathToTest);
             if (!string.IsNullOrEmpty(pDir) && Directory.Exists(pDir))
@@ -5997,7 +6135,7 @@ public class FtpTransferEngine : IAsyncDisposable
             return false;
         }
 
-        if (!HasConflictAt(resolvedCandidate, wasTransformed))
+        if (!HasConflictAt(resolvedCandidate, wasTransformed, allowPreexistingUntracked: candidateExistedBeforeDownload))
         {
             return resolvedCandidate;
         }
@@ -6008,7 +6146,7 @@ public class FtpTransferEngine : IAsyncDisposable
         string pathHash = ComputeShortDeterministicHash(expectedSourceKey);
 
         string firstAlt = Path.Combine(currentDir, $"{stem}_{pathHash}{ext}");
-        if (!HasConflictAt(firstAlt, isTransformedCandidate: true))
+        if (!HasConflictAt(firstAlt, isTransformedCandidate: true, allowPreexistingUntracked: false))
         {
             return firstAlt;
         }
@@ -6016,14 +6154,27 @@ public class FtpTransferEngine : IAsyncDisposable
         for (int n = 2; n < 10000; n++)
         {
             string nextAlt = Path.Combine(currentDir, $"{stem}_{pathHash}_{n}{ext}");
-            if (!HasConflictAt(nextAlt, isTransformedCandidate: true))
+            if (!HasConflictAt(nextAlt, isTransformedCandidate: true, allowPreexistingUntracked: false))
             {
                 return nextAlt;
             }
         }
 
-        // P1-01: すべての代替候補が衝突した場合は絶対に元パスへ戻して上書きせず失敗とする
         throw new IOException($"衝突しないローカル保存先を確保できませんでした（既存ファイル保護のため中止）: {remoteFullPath}");
+    }
+
+    internal static string ResolveDownloadLocalPathWithOwnershipMap(
+        string localBaseDir,
+        string candidateLocalPath,
+        string remoteFullPath,
+        string expectedSourceKey,
+        bool wasTransformed,
+        Dictionary<string, DownloadOwnershipEntry>? ownershipMap,
+        bool candidateExistedBeforeDownload = true)
+    {
+        var idx = ownershipMap != null ? DownloadOwnershipIndex.BuildFrom(ownershipMap) : null;
+        return ResolveDownloadLocalPathWithOwnershipMap(
+            localBaseDir, candidateLocalPath, remoteFullPath, expectedSourceKey, wasTransformed, idx, candidateExistedBeforeDownload);
     }
 
     internal static string ResolveDownloadLocalPathForDisk(
@@ -6033,19 +6184,22 @@ public class FtpTransferEngine : IAsyncDisposable
         string resourceKey = "",
         bool wasTransformed = false)
     {
-        // P2-03: 最初の1件だけでなく完全な所有権マップを読み込んで照合し、既存代替パスの再利用を保証する
-        var fullMap = DownloadPathOwnershipMap.LoadSnapshotStrict();
+        var fullIndex = DownloadPathOwnershipMap.LoadSnapshotIndexStrict();
         string expectedSourceKey = DownloadPathOwnershipMap.BuildSourceKey(resourceKey, remoteFullPath);
         return ResolveDownloadLocalPathWithOwnershipMap(
-            localBaseDir, candidateLocalPath, remoteFullPath, expectedSourceKey, wasTransformed, fullMap);
+            localBaseDir, candidateLocalPath, remoteFullPath, expectedSourceKey, wasTransformed, fullIndex);
     }
 
-    private static List<TransferJob> DeduplicateAndResolveDownloadCollisions(List<TransferJob> jobs, Action<string>? log, string resourceKey = "")
+    internal static List<TransferJob> DeduplicateAndResolveDownloadCollisions(
+        List<TransferJob> jobs,
+        Action<string>? log,
+        string resourceKey = "",
+        DownloadOwnershipIndex? sharedOwnershipIndex = null)
     {
         var seenRemote = new HashSet<string>(StringComparer.Ordinal);
         var usedLocal = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var resolved = new List<TransferJob>(jobs.Count);
-        var ownershipSnapshot = jobs.Count > 0 ? DownloadPathOwnershipMap.LoadSnapshotStrict() : null;
+        var ownershipIndex = sharedOwnershipIndex ?? (jobs.Count > 0 ? DownloadPathOwnershipMap.LoadSnapshotIndexStrict() : null);
 
         foreach (var j in jobs)
         {
@@ -6056,7 +6210,7 @@ public class FtpTransferEngine : IAsyncDisposable
             _ = BuildSafeLocalPath(baseDir, j.RemotePath, out bool wasTransformed);
             string expectedSourceKey = DownloadPathOwnershipMap.BuildSourceKey(resourceKey, j.RemotePath);
             string diskSafe = ResolveDownloadLocalPathWithOwnershipMap(
-                baseDir, j.LocalPath, j.RemotePath, expectedSourceKey, wasTransformed, ownershipSnapshot);
+                baseDir, j.LocalPath, j.RemotePath, expectedSourceKey, wasTransformed, ownershipIndex);
             string safeLocal = EnsureUniqueLocalPath(diskSafe, usedLocal, log, j.RemotePath);
             resolved.Add(safeLocal == j.LocalPath ? j : j with { LocalPath = safeLocal });
         }

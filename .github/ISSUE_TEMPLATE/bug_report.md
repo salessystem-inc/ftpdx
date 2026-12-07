@@ -15,7 +15,7 @@ labels: bug
 
 ## 動作環境 / Environment
 - OS: Windows 10 / 11 (64bit)
-- FTPDX Version: v0.7.13
+- FTPDX Version: v0.7.14
 - 接続方式: Auto / FTP (平文) / FTPS (Explicit) / FTPS (Implicit)
 - 並列数:
 

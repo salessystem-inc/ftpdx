@@ -1,3 +1,19 @@
+## [v0.7.14] - 2026-12-07
+
+### Security & Critical Fixes (All 2 P1 Findings)
+- **[P1-01] Fixed ownership verification bypass for legitimate `..`-prefixed filenames/folders (`..report.csv`, `..config/app.php`) (`FtpTransferEngine.cs`)**:
+  - Replaced `relPath.StartsWith("..")` in `ResolveDownloadLocalPathWithOwnershipMap` with strict path-escape checks (`Path.IsPathRooted(relPath) || relPath == ".." || relPath.StartsWith(".." + Path.DirectorySeparatorChar) || relPath.StartsWith(".." + Path.AltDirectorySeparatorChar)`), and failed closed with `IOException` on true escapes instead of returning the unverified candidate path.
+- **[P1-02] Abolished automatic ownership-map pruning to prevent data-protection loss on NAS disconnects or permission errors (`FtpTransferEngine.cs`)**:
+  - Removed the `> 20,000` `!File.Exists(...)` deletion loop in `DownloadPathOwnershipMap.SaveStrictUnlocked`, ensuring offline NAS shares and temporarily inaccessible drives never lose ownership protection.
+
+### Fixed & Improved (All 5 P2 Findings + 57 xUnit Regression Tests)
+- **[P2-03]** Changed `DownloadOwnershipEntry.Confirmed` default to `false`, migrated legacy v0.7.12 string entries as `Confirmed = false` (preserving overwrite protection while preventing false same-size skips), and required an explicit boolean `Confirmed` field in object entries (`FtpTransferEngine.cs`).
+- **[P2-04]** Added `download_path_map.json` and `download_path_map.json.corrupt.*` to `IsProtectedSafetyDataFileName` so uninstallation with user-data removal preserves download ownership protection alongside recovery journals (`installer/InstallerEngine.cs`).
+- **[P2-05]** Introduced `DownloadOwnershipIndex` with an O(1) reverse-lookup dictionary (`ConfirmedPathsBySourceKey`) loaded once per scan/preview/retry/download batch, eliminating per-file full JSON reads and O(N) scans (`FtpTransferEngine.cs`).
+- **[P2-06]** Covered all 4 deferred-cleanup crash states (`._ftpdx_del_<32hex>.json.<32hex>.tmp` + `FTPDX_Uninstaller.exe`, verified SHA-256 `FTPDX_Uninstaller.exe` + `.json`, staged `.exe` + `.json`, and `.json` only) via verification and user-approved quarantine (`installer/InstallerEngine.cs`).
+- **[P2-07]** Recorded `existedBeforeDownload` before starting each download in `ExecuteJobsAsync`, redirecting to a safe alternative path and enforcing `overwrite: false` if an untracked file appears while the download is in flight (`FtpTransferEngine.cs`).
+- **[Tests]** Expanded `tests/FTPDX.Tests/SafetyAndRecoveryTests.cs` from 50 to 57 regression tests covering all v0.7.14 fixes.
+
 ## [v0.7.13] - 2026-12-07
 
 ### Security & Critical Fixes (All 2 P1 Findings)

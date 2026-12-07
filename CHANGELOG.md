@@ -1,3 +1,19 @@
+## [v0.7.14] - 2026-12-07
+
+### Security & Critical Fixes (P1: 2件全件修正)
+- **【P1-01】`..` から始まる正常なファイル名・フォルダ名（`..report.csv`, `..config/app.php` 等）の所有権検証突破を根絶 (`FtpTransferEngine.cs`)**:
+  - `ResolveDownloadLocalPathWithOwnershipMap` の `relPath.StartsWith("..")` 判定を厳密な階層脱出判定（`Path.IsPathRooted(relPath) || relPath == ".." || relPath.StartsWith(".." + Path.DirectorySeparatorChar) || relPath.StartsWith(".." + Path.AltDirectorySeparatorChar)`）へ修正し、実際に基準フォルダ外へ脱出する場合も元パスへ戻さず `IOException` でフェイルクローズ停止。
+- **【P1-02】NAS 切断・アクセス権限不足による所有権情報の誤削除を根絶 (`FtpTransferEngine.cs`)**:
+  - `DownloadPathOwnershipMap.SaveStrictUnlocked` にあった 20,000 件超過時の `!File.Exists(...)` 自動整理を完全廃止。オフラインの NAS や一時アクセス不能ドライブ上の既存ファイル保護情報が削除されるリスクを構造的に排除。
+
+### Fixed & Improved (P2: 5件全件修正 + xUnit 回帰テスト 57件へ拡充)
+- **【P2-03】v0.7.12 旧形式の所有権移行を未検証（`Confirmed = false`）とし、新形式でも `Confirmed` を必須検証 (`FtpTransferEngine.cs`)**: `DownloadOwnershipEntry.Confirmed` の既定値を `false` に変更。旧形式移行データによる別ファイル上書き防止を維持しつつ、未確定ファイルに対する誤スキップを防止。新形式 JSON で `Confirmed` が欠落・非 bool の場合は破損としてフェイルクローズ停止。
+- **【P2-04】アンインストール時のユーザーデータ削除からダウンロード所有権マップを保護 (`installer/InstallerEngine.cs`)**: `IsProtectedSafetyDataFileName` に `download_path_map.json` および `download_path_map.json.corrupt.*` を追加し、復旧ジャーナルと共通の保護対象として `%AppData%\FTPDX` 配下に保持。
+- **【P2-05】大量ダウンロード時の所有権マップ処理を O(1) 逆引き＆バッチ単位 1 回読込へ最適化 (`FtpTransferEngine.cs`)**: `DownloadOwnershipIndex`（正引き＋`ConfirmedPathsBySourceKey` 逆引き辞書）を導入し、`BuildDownloadPreviewAsync`・`DownloadFilteredAsync`・`ScanRecursiveAsync`・`DeduplicateAndResolveDownloadCollisions`・`RetryFailedItemsAsync`・`ExecuteJobsAsync` でファイルごとの全件 JSON 読込と O(N) 走査を排除。
+- **【P2-06】アンインストーラー退避処理の全 4 種強制終了状態からの再インストール復旧を確立 (`installer/InstallerEngine.cs`)**: `MatchesDeferredCleanupMetaTempName`（`._ftpdx_del_<32桁Hex>.json.<32桁Hex>.tmp`）を追加し、メタデータ確定後・EXE 移動前クラッシュ時の `FTPDX_Uninstaller.exe` も SHA-256 一致検証で認定。未検証の退避中断ファイル（メタデータ `.tmp` ＋対になる `FTPDX_Uninstaller.exe`）も削除せずユーザー承認で安全隔離可能に。
+- **【P2-07】ダウンロード開始後に外部アプリが新規作成した所有権未登録ファイルへの無確認上書きを防止 (`FtpTransferEngine.cs`)**: `ExecuteJobsAsync` で転送開始前の `File.Exists(job.LocalPath)` を記録して `CommitDownloadedFileAtomically` へ渡し、当初不存在だった保存先へ新規ファイルが出現した場合は衝突として別名保存へ分離しつつ `File.Move(..., overwrite: false)` で保護。
+- **【自動回帰テスト拡充】`tests/FTPDX.Tests/SafetyAndRecoveryTests.cs` を 50件 → 57件へ拡充**（`..report.csv`/`..config` 所有権検証＆実脱出拒否、NAS オフライン 20,000 件超の完全保持、v0.7.12 未確定移行＆`Confirmed` 欠落拒否、アンインストール時の `download_path_map.json` 保護、500 ファイルバッチの JSON 読込 1 回＆O(1) 再利用、退避クラッシュ全 4 状態、転送中新規作成ファイルの非上書き保護を追加）。
+
 ## [v0.7.13] - 2026-12-07
 
 ### Security & Critical Fixes (P1: 2件全件修正)
