@@ -1,4 +1,5 @@
 ﻿using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Text;
 using System.Text.Json;
@@ -26,6 +27,8 @@ public class AppSettings
     public string RemoteArchiveTrashDir { get; set; } = FtpTransferEngine.DefaultRemoteArchiveTrashDir;
     public bool AcknowledgedRemoteArchiveRenameRisk { get; set; } = false;
     public string AcknowledgedRemoteArchiveTrashDir { get; set; } = "";
+    // P2-02 (v0.8.2): 接続先(ResourceKey)・モード・退避先パス(大文字小文字区別)ごとのセキュリティ確認済みスコープ一覧
+    public List<string> AcknowledgedRemoteArchiveScopes { get; set; } = new();
 }
 
 public static class AppSettingsManager
@@ -86,6 +89,10 @@ public static class AppSettingsManager
             if (loaded.AcknowledgedRemoteArchiveTrashDir == null)
             {
                 loaded.AcknowledgedRemoteArchiveTrashDir = "";
+            }
+            if (loaded.AcknowledgedRemoteArchiveScopes == null)
+            {
+                loaded.AcknowledgedRemoteArchiveScopes = new List<string>();
             }
             return loaded;
         }

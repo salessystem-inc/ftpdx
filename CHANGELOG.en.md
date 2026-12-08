@@ -1,3 +1,16 @@
+## [v0.8.2] - 2026-12-08
+
+### Security & Critical Fixes (P1: 1 Finding)
+- **[P1-01] Separated remote archive candidate reservation from recovery target commitment to prevent false restores on mid-reservation crashes (`UploadRecoveryJournal.cs`, `FtpTransferEngine.cs`)**:
+  - Replaced direct `OldRemotePath` writes with two-phase cross-process Mutex operations: `TryReserveArchiveCandidatePathStrict` (reserves exclusively in `SecondaryRemotePath` while keeping `OldRemotePath` untouched and `State = TempUploaded`), `TryCommitReservedOldRemotePathStrict` (atomically promotes to `OldRemotePath` + `OldStagedPending` only after server `NotFound` verification), and `ClearReservedArchiveCandidatePathStrict`.
+
+### Fixed & Improved (All 2 P2 Findings + 282 xUnit Test Cases)
+- **[P2-02] Scoped remote archive security acknowledgments per FTP connection (`ResourceKey`) and case-sensitive trash path (`AppSettings.cs`, `FtpTransferEngine.cs`, `MainForm.cs`, `LocalizationManager.cs`, `lang/*.json`)**:
+  - Added `AppSettings.AcknowledgedRemoteArchiveScopes` and `BuildRemoteArchiveAckScopeKey` using `StringComparison.Ordinal` so confirmations never leak across different hosts, ports, users, or case-distinct Linux folders (`/Private` vs `/private`), and displayed the target server in the warning dialog.
+- **[P2-03] Shared batch-created trash directory state across workers so hidden files (`.htaccess`) archive cleanly in the same batch (`FtpTransferEngine.cs`)**:
+  - Added `RemoteArchiveBatchContext` to track directories newly created by the current upload batch while preserving strict fail-closed protection for pre-existing trash directories.
+- **[Tests]** Added 3 `[Fact]` tests (bringing `SafetyAndRecoveryTests.cs` to 171 `[Fact]` + 12 `[Theory]` = 282 test cases).
+
 ## [v0.8.1] - 2026-12-08
 
 ### Security & Critical Fixes (All 2 P1 Findings)

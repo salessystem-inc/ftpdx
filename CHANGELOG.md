@@ -1,3 +1,18 @@
+## [v0.8.2] - 2026-12-08
+
+### Security & Critical Fixes (P1: 1件)
+- **【P1-01】サーバー側退避先の「排他予約」と「復旧対象としての確定」を 2 段階分離し、予約途中の異常終了による誤復元を根絶 (`UploadRecoveryJournal.cs` / `FtpTransferEngine.cs`)**:
+  - `UploadRecoveryJournal.TryReserveArchiveCandidatePathStrict`（排他予約のみを `SecondaryRemotePath` へ記録し、`OldRemotePath` と `State = TempUploaded` は未変更）、`TryCommitReservedOldRemotePathStrict`（サーバー上の不存在 `NotFound` 確認後にのみ `OldRemotePath` + `OldStagedPending` へ原子昇格）、`ClearReservedArchiveCandidatePathStrict` を導入。
+  - 既存のクロスプロセス Mutex 排他制御を維持したまま、サーバー存在確認前の強制終了時にも未確認の候補パスが自動復旧で `MAIN` へ誤復元・削除される経路を完全に遮断（`UploadJournalDocument` SchemaVersion=3 維持）。
+
+### Fixed & Improved (P2: 2件 ＋ xUnit 回帰テスト 282 ケースへ拡充)
+- **【P2-02】サーバー側旧ファイル保存のセキュリティ確認結果を FTP 接続先（`ResourceKey`）・退避先パス（大文字小文字区別）単位で管理 (`AppSettings.cs` / `FtpTransferEngine.cs` / `MainForm.cs` / `LocalizationManager.cs` / `lang/*.json`)**:
+  - `AppSettings.AcknowledgedRemoteArchiveScopes` および `BuildRemoteArchiveAckScopeKey`（`StringComparison.Ordinal` による大文字小文字厳密比較）を導入し、接続先ホスト・ポート・アカウント・ごみ箱パス（例：`/Private` vs `/private`）ごとに確認結果を独立管理。
+  - 異なる FTP サーバーや失敗転送の再試行時にも未確認サーバーへ確認結果を引き継がず、対象接続先名を明示した警告ダイアログで確実に確認。
+- **【P2-03】同一バッチ内で新規作成したごみ箱フォルダの状態を共有し、2 件目以降の隠しファイル（`.htaccess` 等）の安全な退避に対応 (`FtpTransferEngine.cs`)**:
+  - `RemoteArchiveBatchContext` を新設し、同一バッチ内の全ワーカー間で「このバッチが新規作成した空フォルダか、バッチ前から既存だったフォルダか」を排他共有。同一バッチ 2 件目以降の隠しファイル退避を正常化しつつ、バッチ開始前から存在していた既存ごみ箱フォルダ内の隠しファイル保護（`Unknown` 停止）は厳格維持。
+- **【自動回帰テスト拡充】`tests/FTPDX.Tests/SafetyAndRecoveryTests.cs` に 3 件の `[Fact]` テストを追加（`[Fact]` 171 件 ＋ `[Theory]` 12 メソッド・計 282 実行ケース）**。
+
 ## [v0.8.1] - 2026-12-08
 
 ### Security & Critical Fixes (P1: 2件全件修正)

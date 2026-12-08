@@ -385,8 +385,9 @@ public static class LocalizationManager
         ["remote_archive.confirm_rename_warn"] = "  ※ 注意: Web公開フォルダ内の .bak はソースコード露出・実行の危険があります（公開領域ではPC側バックアップまたは公開ルート外のごみ箱を推奨）。",
         ["remote_archive.confirm_trash_warn"] = "  ※ 注意: 退避フォルダが HTTP 公開ルート外、またはアクセス制限済みであることをご確認ください。",
         ["remote_archive.risk_confirm_title"] = "サーバー側旧ファイル保存のセキュリティ確認",
-        ["remote_archive.risk_confirm_rename"] = "【セキュリティ警告】\n「同フォルダに改名 (.bak)」を有効にすると、上書き前の旧ファイル（例: config.php.20261208_210600.bak）が同じフォルダに残ります。\n\nWeb公開フォルダ（httpdocs / public_html 等）では、サーバー設定によって .bak ファイルが PHP として処理されず生のソースコード（DB接続情報・APIキー・認証情報など）が外部へ配信されたり、複数拡張子設定により実行されたりする危険があります。\n\n公開領域への影響を確認のうえ、このモードを有効にしますか？",
-        ["remote_archive.risk_confirm_trash"] = "【セキュリティ警告】\n「サーバーごみ箱へ移動」の退避先として以下が指定されています:\n  {0}\n\nFTP 上のルート「/」は、Web サーバーの公開ルート（httpdocs / public_html 等）と同一の場合があります。FTPDX からは HTTP 公開範囲やアクセス制限を自動判定できません。\n\n指定した退避フォルダが Web 公開ルート外にある、または .htaccess 等で外部アクセスが確実に遮断されていることを確認済みですか？",
+        ["remote_archive.risk_target_unset"] = "（未接続・接続先未指定）",
+        ["remote_archive.risk_confirm_rename"] = "【セキュリティ警告】\n対象接続先: {0}\n\n「同フォルダに改名 (.bak)」を有効にすると、上書き前の旧ファイル（例: config.php.20261208_210600.bak）が同じフォルダに残ります。\n\nWeb公開フォルダ（httpdocs / public_html 等）では、サーバー設定によって .bak ファイルが PHP として処理されず生のソースコード（DB接続情報・APIキー・認証情報など）が外部へ配信されたり、複数拡張子設定により実行されたりする危険があります。\n\nこの接続先での公開領域への影響を確認のうえ、このモードを有効にしますか？",
+        ["remote_archive.risk_confirm_trash"] = "【セキュリティ警告】\n対象接続先: {0}\n退避フォルダ: {1}\n\nFTP 上のルート「/」は、Web サーバーの公開ルート（httpdocs / public_html 等）と同一の場合があります。FTPDX からは HTTP 公開範囲やアクセス制限を自動判定できません。\n\nこの接続先において、指定した退避フォルダが Web 公開ルート外にある、または .htaccess 等で外部アクセスが確実に遮断されていることを確認済みですか？",
         ["menu.cmd.pending_recovery"] = "復旧保留の確認・解決...",
         ["recovery.title"] = "復旧保留の確認・解決 (安全アップロード保護)",
         ["recovery.desc"] = "通信断や曖昧な応答により保護ロック中のリモートファイル一覧です。「サーバー状態を確認」で最新サイズ・日時を比較し、適切な解決方法を選択してください。",
@@ -786,8 +787,9 @@ public static class LocalizationManager
         ["remote_archive.confirm_rename_warn"] = "  * Warning: .bak files inside public web folders may expose raw source code or credentials.",
         ["remote_archive.confirm_trash_warn"] = "  * Notice: Verify that the trash folder is outside the HTTP public web root or access-restricted.",
         ["remote_archive.risk_confirm_title"] = "Server-side Old File Archive — Security Confirmation",
-        ["remote_archive.risk_confirm_rename"] = "[Security Warning]\nEnabling 'Rename in place (.bak)' leaves previous files (e.g., config.php.20261208_210600.bak) in the same remote folder.\n\nInside public web directories (httpdocs / public_html), web servers may serve .bak files as plain text—exposing DB credentials, API keys, or source code—or execute them under multi-extension rules.\n\nHave you verified that this is safe for your server and want to enable this mode?",
-        ["remote_archive.risk_confirm_trash"] = "[Security Warning]\nThe following folder is configured as the server trash directory:\n  {0}\n\nOn many hosts, FTP root '/' is the same directory as the public HTTP web root, and FTPDX cannot automatically verify HTTP access restrictions.\n\nHave you verified that this trash folder is outside the public web root or strictly blocked from external HTTP access?",
+        ["remote_archive.risk_target_unset"] = "(Not connected / target server unset)",
+        ["remote_archive.risk_confirm_rename"] = "[Security Warning]\nTarget server: {0}\n\nEnabling 'Rename in place (.bak)' leaves previous files (e.g., config.php.20261208_210600.bak) in the same remote folder.\n\nInside public web directories (httpdocs / public_html), web servers may serve .bak files as plain text—exposing DB credentials, API keys, or source code—or execute them under multi-extension rules.\n\nHave you verified that this is safe for this server and want to enable this mode?",
+        ["remote_archive.risk_confirm_trash"] = "[Security Warning]\nTarget server: {0}\nTrash folder: {1}\n\nOn many hosts, FTP root '/' is the same directory as the public HTTP web root, and FTPDX cannot automatically verify HTTP access restrictions.\n\nHave you verified that on this server, the trash folder is outside the public web root or strictly blocked from external HTTP access?",
         ["menu.cmd.pending_recovery"] = "Pending Recovery Manager...",
         ["recovery.title"] = "Pending Recovery Manager (Safe Upload Protection)",
         ["recovery.desc"] = "Remote files currently protected due to an interrupted upload or ambiguous server response. Click 'Inspect Server Status' to compare sizes/timestamps and resolve safely.",
@@ -1125,7 +1127,7 @@ public static class LocalizationManager
             Code = "xx-XX",
             Name = "Your Language Name",
             Author = "Your Name",
-            Version = "0.8.1",
+            Version = "0.8.2",
             Strings = new Dictionary<string, string>(baseDict, StringComparer.Ordinal)
         };
 

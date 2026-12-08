@@ -757,16 +757,16 @@ internal static class UploadRecoveryJournal
     }
 
     /// <summary>
-    /// P1-02 (v0.8.1): 既存のクロスプロセス Mutex 内で「他プロセス・他エントリとの退避先競合確認」と
-    /// 「当該エントリの OldRemotePath への予約登録」を原子的に実行する。
-    /// 別エントリが同一または親子衝突する退避先を予約済みであれば false を返し、ジャーナルを変更しない。
+    /// P1-01 (v0.8.2): 既存のクロスプロセス Mutex 内で「他プロセス・他エントリとの退避先競合確認」と
+    /// 「排他予約のみ（SecondaryRemotePath への記録）」を原子的に実行する。
+    /// この段階では復旧対象(OldRemotePath)および State(OldStagedPending) は変更しないため、
+    /// サーバー存在確認前にプロセスが強制終了しても未確認の退避先候補が自動復元・削除されることはない。
     /// </summary>
-    public static bool TryReserveOldRemotePathStrict(
+    public static bool TryReserveArchiveCandidatePathStrict(
         UploadJournalEntry entry,
-        string candidateOldRemotePath,
-        long? updatedOriginalSize = null)
+        string candidateArchivePath)
     {
-        if (entry == null || string.IsNullOrWhiteSpace(entry.Id) || string.IsNullOrWhiteSpace(candidateOldRemotePath))
+        if (entry == null || string.IsNullOrWhiteSpace(entry.Id) || string.IsNullOrWhiteSpace(candidateArchivePath))
         {
             return false;
         }
@@ -783,17 +783,87 @@ internal static class UploadRecoveryJournal
             bool hasConflict = doc.Entries.Any(e =>
                 !string.Equals(e.Id, entry.Id, StringComparison.Ordinal) &&
                 EntryMatchesResourceKey(e, canonicalResKey) &&
-                EntryBlocksOperation(e, candidateOldRemotePath, opIsDir: false));
+                EntryBlocksOperation(e, candidateArchivePath, opIsDir: false));
             if (hasConflict)
             {
                 return false;
             }
 
-            entry.OldRemotePath = candidateOldRemotePath;
+            entry.SecondaryRemotePath = candidateArchivePath;
+            entry.ResourceKey = ResolvePersistedCompatibleResourceKey(entry);
+            entry.StagedCurrentMainHistory ??= new List<string>();
+            entry.UpdatedAtUtc = DateTime.UtcNow.ToString("O");
+            doc.Entries[idx] = entry;
+            SaveDocumentStrictUnlocked(doc);
+            return true;
+        });
+    }
+
+    /// <summary>
+    /// P1-01 (v0.8.2): サーバー上の不存在を確認した予約済み退避先を、同一クロスプロセス Mutex 内で
+    /// 排他予約(SecondaryRemotePath)から復旧対象(OldRemotePath + OldStagedPending)へ原子的に昇格する。
+    /// </summary>
+    public static bool TryCommitReservedOldRemotePathStrict(
+        UploadJournalEntry entry,
+        string confirmedArchivePath,
+        long? updatedOriginalSize = null)
+    {
+        if (entry == null || string.IsNullOrWhiteSpace(entry.Id) || string.IsNullOrWhiteSpace(confirmedArchivePath))
+        {
+            return false;
+        }
+
+        return ExecuteWithLock(() =>
+        {
+            var doc = LoadDocumentStrictUnlocked();
+            int idx = doc.Entries.FindIndex(x => string.Equals(x.Id, entry.Id, StringComparison.Ordinal));
+            if (idx < 0) return false;
+
+            EnsureHostFieldsFromStructuredResourceKey(entry);
+            string canonicalResKey = ResolveEntryResourceKey(entry);
+
+            bool hasConflict = doc.Entries.Any(e =>
+                !string.Equals(e.Id, entry.Id, StringComparison.Ordinal) &&
+                EntryMatchesResourceKey(e, canonicalResKey) &&
+                EntryBlocksOperation(e, confirmedArchivePath, opIsDir: false));
+            if (hasConflict)
+            {
+                return false;
+            }
+
+            entry.OldRemotePath = confirmedArchivePath;
+            entry.SecondaryRemotePath = "";
+            entry.State = UploadJournalState.OldStagedPending;
             if (updatedOriginalSize is >= 0)
             {
                 entry.OriginalSize = updatedOriginalSize.Value;
             }
+            entry.ResourceKey = ResolvePersistedCompatibleResourceKey(entry);
+            entry.StagedCurrentMainHistory ??= new List<string>();
+            entry.UpdatedAtUtc = DateTime.UtcNow.ToString("O");
+            doc.Entries[idx] = entry;
+            SaveDocumentStrictUnlocked(doc);
+            return true;
+        });
+    }
+
+    /// <summary>
+    /// P1-01 (v0.8.2): サーバー存在確認で衝突・不明となった未確定の排他予約(SecondaryRemotePath)を解放する。
+    /// </summary>
+    public static void ClearReservedArchiveCandidatePathStrict(UploadJournalEntry entry)
+    {
+        if (entry == null || string.IsNullOrWhiteSpace(entry.Id)) return;
+        ExecuteWithLock(() =>
+        {
+            var doc = LoadDocumentStrictUnlocked();
+            int idx = doc.Entries.FindIndex(x => string.Equals(x.Id, entry.Id, StringComparison.Ordinal));
+            if (idx < 0) return true;
+            if (string.IsNullOrEmpty(entry.SecondaryRemotePath) && string.IsNullOrEmpty(doc.Entries[idx].SecondaryRemotePath))
+            {
+                return true;
+            }
+
+            entry.SecondaryRemotePath = "";
             entry.ResourceKey = ResolvePersistedCompatibleResourceKey(entry);
             entry.StagedCurrentMainHistory ??= new List<string>();
             entry.UpdatedAtUtc = DateTime.UtcNow.ToString("O");

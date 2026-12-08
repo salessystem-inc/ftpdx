@@ -15,7 +15,7 @@ namespace FTPDX;
 
 public class MainForm : Form
 {
-    private const string AppVersion = "v0.8.1";
+    private const string AppVersion = "v0.8.2";
 
     private readonly FtpTransferEngine _engine = new();
     private CancellationTokenSource? _transferCts;
@@ -1468,7 +1468,7 @@ public class MainForm : Form
         ThemeManager.StyleButton(_btnUploadBackupBrowse, _theme);
         ThemeManager.StyleButton(_btnUploadBackupOpen, _theme);
 
-        // v0.8.1: サーバー側旧ファイル自動保存 UI 状態同期
+        // v0.8.2: サーバー側旧ファイル自動保存 UI 状態同期
         var archMode = GetSelectedRemoteArchiveMode();
         bool isTrashMode = archMode == RemoteOldFileArchiveMode.MoveToTrashDir;
         bool remoteReady = IsRemoteViewBoundToActiveSession();
@@ -1518,7 +1518,7 @@ public class MainForm : Form
             finally { _suppressBackupEvents = false; }
         }
 
-        if (!EnsureRemoteArchiveSecurityAcknowledged(mode, trashDir))
+        if (!EnsureRemoteArchiveSecurityAcknowledged(mode, trashDir, requireActiveConnection: true))
         {
             return false;
         }
@@ -1534,28 +1534,61 @@ public class MainForm : Form
         return true;
     }
 
-    /// <summary>
-    /// P1-01 (v0.8.1): Web公開フォルダにおける旧ファイル（.bak / 公開ルート内ごみ箱）の情報漏洩・意図しない実行リスクを
-    /// 明示し、初回有効化時またはごみ箱パス変更時にユーザーの確認を取得する。
-    /// </summary>
-    private bool EnsureRemoteArchiveSecurityAcknowledged(RemoteOldFileArchiveMode mode, string? trashDir)
+    private (string ResourceKey, string DisplayLabel) GetCurrentRemoteArchiveAckTarget(bool requireActiveConnection)
     {
+        if (_engine.IsConfigured && _engine.ActiveConnectionInfo is { } activeConn)
+        {
+            string rk = FtpTransferEngine.BuildResourceKey(activeConn.Host, activeConn.Port, activeConn.User);
+            string display = $"{activeConn.User}@{activeConn.Host}:{activeConn.Port}";
+            return (rk, display);
+        }
+        if (requireActiveConnection)
+        {
+            return ("", T("remote_archive.risk_target_unset"));
+        }
+
+        string host = _txtHost.Text.Trim();
+        if (!string.IsNullOrWhiteSpace(host))
+        {
+            int port = (int)_numPort.Value;
+            string user = _txtUser.Text.Trim();
+            string rk = FtpTransferEngine.BuildResourceKey(host, port, user);
+            string display = string.IsNullOrWhiteSpace(user) ? $"{host}:{port}" : $"{user}@{host}:{port}";
+            return (rk, display);
+        }
+
+        return ("", T("remote_archive.risk_target_unset"));
+    }
+
+    /// <summary>
+    /// P1-01 / P2-02 (v0.8.2): Web公開フォルダにおける旧ファイル（.bak / 公開ルート内ごみ箱）の情報漏洩・意図しない実行リスクを
+    /// FTP接続先(ResourceKey)・退避先パス（大文字小文字区別）単位で明示確認し、異なるサーバーへ確認結果を引き継がない。
+    /// </summary>
+    private bool EnsureRemoteArchiveSecurityAcknowledged(
+        RemoteOldFileArchiveMode mode,
+        string? trashDir,
+        bool requireActiveConnection = false)
+    {
+        var (resourceKey, displayTarget) = GetCurrentRemoteArchiveAckTarget(requireActiveConnection);
+        _settings.AcknowledgedRemoteArchiveScopes ??= new List<string>();
+
         if (!FtpTransferEngine.RequiresRemoteArchiveSecurityConfirmation(
-                mode, trashDir, _settings.AcknowledgedRemoteArchiveRenameRisk, _settings.AcknowledgedRemoteArchiveTrashDir))
+                resourceKey, mode, trashDir, _settings.AcknowledgedRemoteArchiveScopes))
         {
             return true;
         }
 
         string message;
+        string? normTrash = null;
         if (mode == RemoteOldFileArchiveMode.RenameInPlace)
         {
-            message = T("remote_archive.risk_confirm_rename");
+            message = T("remote_archive.risk_confirm_rename", displayTarget);
         }
         else
         {
-            string normTrash = FtpTransferEngine.ValidateAndNormalizeRemoteArchiveTrashDir(
+            normTrash = FtpTransferEngine.ValidateAndNormalizeRemoteArchiveTrashDir(
                 string.IsNullOrWhiteSpace(trashDir) ? FtpTransferEngine.DefaultRemoteArchiveTrashDir : trashDir);
-            message = T("remote_archive.risk_confirm_trash", normTrash);
+            message = T("remote_archive.risk_confirm_trash", displayTarget, normTrash);
         }
 
         var dr = MessageBox.Show(
@@ -1570,16 +1603,16 @@ public class MainForm : Form
             return false;
         }
 
-        if (mode == RemoteOldFileArchiveMode.RenameInPlace)
+        if (!string.IsNullOrWhiteSpace(resourceKey))
         {
-            _settings.AcknowledgedRemoteArchiveRenameRisk = true;
+            string scopeKey = FtpTransferEngine.BuildRemoteArchiveAckScopeKey(resourceKey, mode, normTrash);
+            if (!string.IsNullOrEmpty(scopeKey) &&
+                !_settings.AcknowledgedRemoteArchiveScopes.Contains(scopeKey, StringComparer.Ordinal))
+            {
+                _settings.AcknowledgedRemoteArchiveScopes.Add(scopeKey);
+            }
+            AppSettingsManager.Save(_settings);
         }
-        else if (mode == RemoteOldFileArchiveMode.MoveToTrashDir)
-        {
-            _settings.AcknowledgedRemoteArchiveTrashDir = FtpTransferEngine.ValidateAndNormalizeRemoteArchiveTrashDir(
-                string.IsNullOrWhiteSpace(trashDir) ? FtpTransferEngine.DefaultRemoteArchiveTrashDir : trashDir);
-        }
-        AppSettingsManager.Save(_settings);
         return true;
     }
 
@@ -1769,7 +1802,7 @@ public class MainForm : Form
                 try
                 {
                     string normTrash = FtpTransferEngine.ValidateAndNormalizeRemoteArchiveTrashDir(txtTrash.Text);
-                    // v0.8.1: ごみ箱フォルダ自体を閲覧中に設定画面を開いた場合でも誤ってエラー扱いにならないよう、
+                    // v0.8.2: ごみ箱フォルダ自体を閲覧中に設定画面を開いた場合でも誤ってエラー扱いにならないよう、
                     // プレビュー用のサンプルパスのみ退避フォルダ外のパスへ自動フォールバックする
                     string previewSample = sampleRemoteFile;
                     if (FtpTransferEngine.IsRemotePathUnderDirectory(previewSample, normTrash) ||

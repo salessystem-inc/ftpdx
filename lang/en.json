@@ -2,7 +2,7 @@
   "code": "en",
   "name": "English",
   "author": "salessystem-inc",
-  "version": "0.8.1",
+  "version": "0.8.2",
   "strings": {
     "app.title": "FTPDX {0} — Lightweight Resilient Parallel FTP/FTPS Client",
     "app.about_title": "About FTPDX",
@@ -399,7 +399,8 @@
     "remote_archive.confirm_rename_warn": "  * Warning: .bak files inside public web folders may expose raw source code or credentials.",
     "remote_archive.confirm_trash_warn": "  * Notice: Verify that the trash folder is outside the HTTP public web root or access-restricted.",
     "remote_archive.risk_confirm_title": "Server-side Old File Archive — Security Confirmation",
-    "remote_archive.risk_confirm_rename": "[Security Warning]\nEnabling 'Rename in place (.bak)' leaves previous files (e.g., config.php.20261208_210600.bak) in the same remote folder.\n\nInside public web directories (httpdocs / public_html), web servers may serve .bak files as plain text—exposing DB credentials, API keys, or source code—or execute them under multi-extension rules.\n\nHave you verified that this is safe for your server and want to enable this mode?",
-    "remote_archive.risk_confirm_trash": "[Security Warning]\nThe following folder is configured as the server trash directory:\n  {0}\n\nOn many hosts, FTP root '/' is the same directory as the public HTTP web root, and FTPDX cannot automatically verify HTTP access restrictions.\n\nHave you verified that this trash folder is outside the public web root or strictly blocked from external HTTP access?"
+    "remote_archive.risk_confirm_rename": "[Security Warning]\nTarget server: {0}\n\nEnabling 'Rename in place (.bak)' leaves previous files (e.g., config.php.20261208_210600.bak) in the same remote folder.\n\nInside public web directories (httpdocs / public_html), web servers may serve .bak files as plain text—exposing DB credentials, API keys, or source code—or execute them under multi-extension rules.\n\nHave you verified that this is safe for this server and want to enable this mode?",
+    "remote_archive.risk_confirm_trash": "[Security Warning]\nTarget server: {0}\nTrash folder: {1}\n\nOn many hosts, FTP root '/' is the same directory as the public HTTP web root, and FTPDX cannot automatically verify HTTP access restrictions.\n\nHave you verified that on this server, the trash folder is outside the public web root or strictly blocked from external HTTP access?",
+    "remote_archive.risk_target_unset": "(Not connected / target server unset)"
   }
 }

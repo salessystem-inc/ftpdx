@@ -8503,30 +8503,39 @@ public sealed class SafetyAndRecoveryTests : IDisposable
     [Fact]
     public void RemoteArchive_SecurityConfirmationGuard_RequiresAcknowledgmentForRenameAndEachTrashDir()
     {
-        // P1-01 (v0.8.1):
+        // P1-01 / P2-02 (v0.8.2): Per-connection & case-sensitive confirmation guard
+        string rkA = FtpTransferEngine.BuildResourceKey("ftp-a.example.com", 21, "alice");
+        var scopes = new List<string>();
+
         // - Off mode never requires confirmation
         Assert.False(FtpTransferEngine.RequiresRemoteArchiveSecurityConfirmation(
-            RemoteOldFileArchiveMode.Off, "/.ftpdx_trash", acknowledgedRenameRisk: false, acknowledgedTrashDir: ""));
+            rkA, RemoteOldFileArchiveMode.Off, "/.ftpdx_trash", scopes));
 
-        // - RenameInPlace requires explicit confirmation until acknowledgedRenameRisk == true
+        // - Unbound / empty resourceKey ALWAYS requires confirmation when enabled
         Assert.True(FtpTransferEngine.RequiresRemoteArchiveSecurityConfirmation(
-            RemoteOldFileArchiveMode.RenameInPlace, "/.ftpdx_trash", acknowledgedRenameRisk: false, acknowledgedTrashDir: ""));
+            "", RemoteOldFileArchiveMode.RenameInPlace, "/.ftpdx_trash", scopes));
+
+        // - RenameInPlace requires explicit confirmation until acknowledged for rkA
+        Assert.True(FtpTransferEngine.RequiresRemoteArchiveSecurityConfirmation(
+            rkA, RemoteOldFileArchiveMode.RenameInPlace, "/.ftpdx_trash", scopes));
+        scopes.Add(FtpTransferEngine.BuildRemoteArchiveAckScopeKey(rkA, RemoteOldFileArchiveMode.RenameInPlace));
         Assert.False(FtpTransferEngine.RequiresRemoteArchiveSecurityConfirmation(
-            RemoteOldFileArchiveMode.RenameInPlace, "/.ftpdx_trash", acknowledgedRenameRisk: true, acknowledgedTrashDir: ""));
+            rkA, RemoteOldFileArchiveMode.RenameInPlace, "/.ftpdx_trash", scopes));
 
         // - MoveToTrashDir requires confirmation when unacknowledged OR when trash directory changes!
         Assert.True(FtpTransferEngine.RequiresRemoteArchiveSecurityConfirmation(
-            RemoteOldFileArchiveMode.MoveToTrashDir, "/.ftpdx_trash", acknowledgedRenameRisk: true, acknowledgedTrashDir: ""));
+            rkA, RemoteOldFileArchiveMode.MoveToTrashDir, "/.ftpdx_trash", scopes));
+        scopes.Add(FtpTransferEngine.BuildRemoteArchiveAckScopeKey(rkA, RemoteOldFileArchiveMode.MoveToTrashDir, "/.ftpdx_trash"));
         Assert.False(FtpTransferEngine.RequiresRemoteArchiveSecurityConfirmation(
-            RemoteOldFileArchiveMode.MoveToTrashDir, "/.ftpdx_trash/", acknowledgedRenameRisk: false, acknowledgedTrashDir: "/.ftpdx_trash"));
+            rkA, RemoteOldFileArchiveMode.MoveToTrashDir, "/.ftpdx_trash/", scopes));
         Assert.True(FtpTransferEngine.RequiresRemoteArchiveSecurityConfirmation(
-            RemoteOldFileArchiveMode.MoveToTrashDir, "/private_archive", acknowledgedRenameRisk: false, acknowledgedTrashDir: "/.ftpdx_trash"));
+            rkA, RemoteOldFileArchiveMode.MoveToTrashDir, "/private_archive", scopes));
 
-        // Verify AppSettings persistence of acknowledgment fields (backward-compatible default = false / "")
+        // Verify AppSettings persistence of acknowledgment scopes (backward-compatible default = empty list)
         string legacyJson = """{"SettingsVersion":3,"RemoteOldFileArchiveMode":1}""";
         var legacy = JsonSerializer.Deserialize<AppSettings>(legacyJson)!;
-        Assert.False(legacy.AcknowledgedRemoteArchiveRenameRisk);
-        Assert.Equal("", legacy.AcknowledgedRemoteArchiveTrashDir);
+        Assert.NotNull(legacy.AcknowledgedRemoteArchiveScopes);
+        Assert.Empty(legacy.AcknowledgedRemoteArchiveScopes);
     }
 
     [Fact]
@@ -8569,19 +8578,31 @@ public sealed class SafetyAndRecoveryTests : IDisposable
         UploadRecoveryJournal.RegisterNewStrict(entryB);
 
         const string sharedCandidate = "/public_html/shared_target.php.20261208_210600.bak";
-        Assert.True(UploadRecoveryJournal.TryReserveOldRemotePathStrict(entryA, sharedCandidate, updatedOriginalSize: 100));
-        // Process B MUST be blocked atomically by the cross-process journal Mutex!
-        Assert.False(UploadRecoveryJournal.TryReserveOldRemotePathStrict(entryB, sharedCandidate, updatedOriginalSize: 200));
+        // Phase 1: Process A reserves sharedCandidate ONLY in SecondaryRemotePath (OldRemotePath stays untouched!)
+        Assert.True(UploadRecoveryJournal.TryReserveArchiveCandidatePathStrict(entryA, sharedCandidate));
+        Assert.Equal("/public_html/._ftpdx_a.ftpdxold", entryA.OldRemotePath);
+        Assert.Equal(sharedCandidate, entryA.SecondaryRemotePath);
+
+        // Process B MUST be blocked atomically by the cross-process journal Mutex while Process A holds SecondaryRemotePath!
+        Assert.False(UploadRecoveryJournal.TryReserveArchiveCandidatePathStrict(entryB, sharedCandidate));
 
         // End-to-end ResolveUniqueRemoteArchiveDestinationAsync for Process B with null in-process dictionary
-        // MUST skip attempt 1 (held by Process A in recovery_journal.json) and atomically reserve attempt 2!
+        // MUST skip attempt 1 (held by Process A in recovery_journal.json), reserve attempt 2 in SecondaryRemotePath,
+        // verify NotFound, and atomically commit attempt 2 into OldRemotePath + OldStagedPending!
         var dummyOps = new FtpTransferEngine.SafeUploadRemoteOps
         {
             GetInitialOriginalSizeAsync = (_, _) => Task.FromResult(200L),
             UploadTempAsync = (_, _, _) => Task.FromResult(FtpStatus.Success),
             VerifyUploadedTempSizeAsync = (_, _, _) => Task.FromResult(10L),
             CheckMainExistsAsync = (_, _) => Task.FromResult(RemoteFileExistence.NotFound),
-            CheckArchiveTargetExistsAsync = (_, _, _) => Task.FromResult(RemoteFileExistence.NotFound),
+            CheckArchiveTargetExistsAsync = (cand, _, _) =>
+            {
+                // During server check, candidate MUST be reserved in SecondaryRemotePath and NOT yet written to OldRemotePath!
+                var midDiskB = UploadRecoveryJournal.LoadForResourceStrict(resKey).Single(e => e.Id == "p102-proc-b");
+                Assert.Equal(cand, midDiskB.SecondaryRemotePath);
+                Assert.Equal("/public_html/._ftpdx_b.ftpdxold", midDiskB.OldRemotePath);
+                return Task.FromResult(RemoteFileExistence.NotFound);
+            },
             RenameAsync = (_, _, _) => Task.CompletedTask,
             VerifyDirectSwapOutcomeAsync = (_, _, _) => Task.FromResult((false, true)),
             EnsureConnectedAsync = _ => Task.CompletedTask,
@@ -8606,8 +8627,13 @@ public sealed class SafetyAndRecoveryTests : IDisposable
 
         Assert.Equal("/public_html/shared_target.php.20261208_210600_2.bak", reservedByB);
         var diskEntries = UploadRecoveryJournal.LoadForResourceStrict(resKey);
-        Assert.Equal(sharedCandidate, diskEntries.Single(e => e.Id == "p102-proc-a").OldRemotePath);
-        Assert.Equal(reservedByB, diskEntries.Single(e => e.Id == "p102-proc-b").OldRemotePath);
+        var diskA = diskEntries.Single(e => e.Id == "p102-proc-a");
+        var diskB = diskEntries.Single(e => e.Id == "p102-proc-b");
+        Assert.Equal(sharedCandidate, diskA.SecondaryRemotePath);
+        Assert.Equal("/public_html/._ftpdx_a.ftpdxold", diskA.OldRemotePath);
+        Assert.Equal(reservedByB, diskB.OldRemotePath);
+        Assert.Equal("", diskB.SecondaryRemotePath);
+        Assert.Equal(UploadJournalState.OldStagedPending, diskB.State);
 
         UploadRecoveryJournal.RemoveStrict("p102-proc-a");
         UploadRecoveryJournal.RemoveStrict("p102-proc-b");
@@ -8730,6 +8756,249 @@ public sealed class SafetyAndRecoveryTests : IDisposable
         Assert.Matches(@"^\d{8}_\d{6}_[0-9a-f]{6}$", t1);
         Assert.Matches(@"^\d{8}_\d{6}_[0-9a-f]{6}$", t2);
         Assert.NotEqual(t1, t2);
+    }
+
+    [Fact]
+    public async Task RemoteArchive_CrashAfterReservationBeforeExistenceCheck_AutoRecoveryNeverRestoresExistingArchiveToMain()
+    {
+        // P1-01 (v0.8.2):
+        // Simulate a hard crash right after TryReserveArchiveCandidatePathStrict (BEFORE CheckArchiveTargetExistsAsync
+        // and BEFORE RenameAsync), where an unrelated older archive ALREADY exists at the reserved candidate path!
+        // Case 1: MAIN still exists -> auto-recovery cleans TEMP and removes journal, NEVER touching the existing archive!
+        // Case 2: MAIN vanished externally after crash -> auto-recovery MUST NOT rename the unrelated existing archive to MAIN
+        //         and MUST NOT delete TEMP; it MUST protect TEMP under ManualReviewRequired!
+        const string host = "ftp.example.com";
+        const int port = 21;
+        const string user = "u";
+        string resKey = FtpTransferEngine.BuildResourceKey(host, port, user);
+        const string unrelatedArchivePath = "/public_html/index.php.20261208_230000.bak";
+
+        foreach (bool mainVanishedAfterCrash in new[] { false, true })
+        {
+            var crashedEntry = new UploadJournalEntry
+            {
+                Id = $"p101-crash-precheck-{mainVanishedAfterCrash}",
+                ResourceKey = resKey,
+                Host = host,
+                Port = port,
+                User = user,
+                RemotePath = "/public_html/index.php",
+                TempRemotePath = "/public_html/._ftpdx_t1.ftpdxtmp",
+                OldRemotePath = "/public_html/._ftpdx_o1.ftpdxold",
+                ExpectedNewSize = 100,
+                State = UploadJournalState.TempUploaded
+            };
+            UploadRecoveryJournal.RegisterNewStrict(crashedEntry);
+
+            // Phase 1 reservation succeeds in SecondaryRemotePath; process crashes BEFORE server existence check!
+            Assert.True(UploadRecoveryJournal.TryReserveArchiveCandidatePathStrict(crashedEntry, unrelatedArchivePath));
+            UploadRecoveryJournal.ReleaseClaimStrict(crashedEntry.Id);
+
+            var persisted = UploadRecoveryJournal.LoadForResourceStrict(resKey).Single(e => e.Id == crashedEntry.Id);
+            Assert.Equal(UploadJournalState.TempUploaded, persisted.State);
+            Assert.Equal("/public_html/._ftpdx_o1.ftpdxold", persisted.OldRemotePath);
+            Assert.Equal(unrelatedArchivePath, persisted.SecondaryRemotePath);
+
+            int renameCalls = 0;
+            var deletedPaths = new List<string>();
+            var autoOps = new FtpTransferEngine.AutoRecoveryRemoteOps
+            {
+                CheckExistsThreeStateAsync = (p, _, _) =>
+                {
+                    if (p == crashedEntry.RemotePath)
+                        return Task.FromResult(mainVanishedAfterCrash ? RemoteFileExistence.NotFound : RemoteFileExistence.Exists);
+                    if (p == crashedEntry.TempRemotePath)
+                        return Task.FromResult(RemoteFileExistence.Exists);
+                    if (p == unrelatedArchivePath)
+                        return Task.FromResult(RemoteFileExistence.Exists); // Existing unrelated archive on server!
+                    return Task.FromResult(RemoteFileExistence.NotFound); // ._ftpdx_o1.ftpdxold does NOT exist
+                },
+                GetVerifiedRemoteSizeAsync = (_, _) => Task.FromResult(100L),
+                DeleteFileAsync = (p, _) => { deletedPaths.Add(p); return Task.CompletedTask; },
+                RenameAsync = (_, _, _) => { renameCalls++; return Task.CompletedTask; },
+                EnsureRemoteFileDeletedStrictAsync = (p, _, _, _) => { deletedPaths.Add(p); return Task.CompletedTask; }
+            };
+
+            bool removed = await FtpTransferEngine.RecoverSinglePendingUploadCoreAsync(persisted, autoOps, _ => { }, CancellationToken.None);
+
+            // CRITICAL: NEVER rename unrelatedArchivePath to MAIN and NEVER delete unrelatedArchivePath!
+            Assert.Equal(0, renameCalls);
+            Assert.DoesNotContain(unrelatedArchivePath, deletedPaths);
+
+            if (!mainVanishedAfterCrash)
+            {
+                Assert.True(removed);
+                Assert.Contains(crashedEntry.TempRemotePath, deletedPaths);
+                Assert.DoesNotContain(UploadRecoveryJournal.LoadForResourceStrict(resKey), e => e.Id == crashedEntry.Id);
+            }
+            else
+            {
+                Assert.False(removed);
+                Assert.Empty(deletedPaths); // TEMP is preserved when MAIN is missing!
+                var after = UploadRecoveryJournal.LoadForResourceStrict(resKey).Single(e => e.Id == crashedEntry.Id);
+                Assert.Equal(UploadJournalState.ManualReviewRequired, after.State);
+                UploadRecoveryJournal.RemoveStrict(crashedEntry.Id);
+            }
+        }
+    }
+
+    [Fact]
+    public void RemoteArchive_SecurityConfirmation_IsolatedByServerPortUserAndCaseSensitiveTrashDir()
+    {
+        // P2-02 (v0.8.2):
+        // Confirming /.ftpdx_trash or RenameInPlace on Server A MUST NOT carry over to:
+        // - Server B (different host)
+        // - Different port on Server A
+        // - Different FTP account on Server A
+        // - Case-different trash folder (/Private vs /private) on Server A!
+        string rkServerA = FtpTransferEngine.BuildResourceKey("ftp-a.example.com", 21, "alice");
+        string rkServerB = FtpTransferEngine.BuildResourceKey("ftp-b.example.com", 21, "alice");
+        string rkDiffPort = FtpTransferEngine.BuildResourceKey("ftp-a.example.com", 2121, "alice");
+        string rkDiffUser = FtpTransferEngine.BuildResourceKey("ftp-a.example.com", 21, "bob");
+
+        var settings = new AppSettings();
+        settings.AcknowledgedRemoteArchiveScopes.Add(
+            FtpTransferEngine.BuildRemoteArchiveAckScopeKey(rkServerA, RemoteOldFileArchiveMode.MoveToTrashDir, "/.ftpdx_trash"));
+        settings.AcknowledgedRemoteArchiveScopes.Add(
+            FtpTransferEngine.BuildRemoteArchiveAckScopeKey(rkServerA, RemoteOldFileArchiveMode.MoveToTrashDir, "/Private"));
+        settings.AcknowledgedRemoteArchiveScopes.Add(
+            FtpTransferEngine.BuildRemoteArchiveAckScopeKey(rkServerA, RemoteOldFileArchiveMode.RenameInPlace));
+
+        // Round-trip through JSON serialization
+        var rt = JsonSerializer.Deserialize<AppSettings>(JsonSerializer.Serialize(settings))!;
+
+        // Server A confirmed combinations -> no re-prompt
+        Assert.False(FtpTransferEngine.RequiresRemoteArchiveSecurityConfirmation(
+            rkServerA, RemoteOldFileArchiveMode.MoveToTrashDir, "/.ftpdx_trash", rt.AcknowledgedRemoteArchiveScopes));
+        Assert.False(FtpTransferEngine.RequiresRemoteArchiveSecurityConfirmation(
+            rkServerA, RemoteOldFileArchiveMode.MoveToTrashDir, "/Private", rt.AcknowledgedRemoteArchiveScopes));
+        Assert.False(FtpTransferEngine.RequiresRemoteArchiveSecurityConfirmation(
+            rkServerA, RemoteOldFileArchiveMode.RenameInPlace, null, rt.AcknowledgedRemoteArchiveScopes));
+
+        // Case-sensitive Linux path: /private MUST still require confirmation even though /Private was confirmed!
+        Assert.True(FtpTransferEngine.RequiresRemoteArchiveSecurityConfirmation(
+            rkServerA, RemoteOldFileArchiveMode.MoveToTrashDir, "/private", rt.AcknowledgedRemoteArchiveScopes));
+
+        // Server B, different port, and different user MUST ALL require confirmation for BOTH modes!
+        foreach (string otherRk in new[] { rkServerB, rkDiffPort, rkDiffUser })
+        {
+            Assert.True(FtpTransferEngine.RequiresRemoteArchiveSecurityConfirmation(
+                otherRk, RemoteOldFileArchiveMode.MoveToTrashDir, "/.ftpdx_trash", rt.AcknowledgedRemoteArchiveScopes));
+            Assert.True(FtpTransferEngine.RequiresRemoteArchiveSecurityConfirmation(
+                otherRk, RemoteOldFileArchiveMode.RenameInPlace, null, rt.AcknowledgedRemoteArchiveScopes));
+        }
+    }
+
+    [Fact]
+    public async Task RemoteArchive_SameBatchNewlyCreatedTrashDir_AllowsSecondHiddenFileWhilePreExistingTrashDirRemainsStrict()
+    {
+        // P2-03 (v0.8.2):
+        // Part A: Same batch uploads /public_html/index.php (creates /.ftpdx_trash/<tag>/public_html) followed by
+        //         /public_html/.htaccess on a non-MLST server whose LIST returns [index.php] (no dotfiles yet).
+        //         With shared RemoteArchiveBatchContext, EnsureRemoteDirectoryAsync runs ONCE and BOTH files know
+        //         the directory was newly created by this batch -> .htaccess succeeds cleanly!
+        string upRoot = Path.Combine(_tempRoot, "v082_batch_trash_hidden");
+        Directory.CreateDirectory(upRoot);
+        string localIdx = Path.Combine(upRoot, "index.php");
+        string localHt = Path.Combine(upRoot, ".htaccess");
+        File.WriteAllText(localIdx, "NEW_IDX_10", new UTF8Encoding(false));
+        File.WriteAllText(localHt, "NEW_HT_10!", new UTF8Encoding(false));
+        var conn = new FtpConnectionInfo("ftp.example.com", 21, "u", "p");
+        string resKey = FtpTransferEngine.BuildResourceKey(conn.Host, conn.Port, conn.User);
+
+        var batchCtxNew = new FtpTransferEngine.RemoteArchiveBatchContext();
+        var cfgNew = new RemoteOldFileArchiveConfig(RemoteOldFileArchiveMode.MoveToTrashDir, "/.ftpdx_trash", "20261208_231000_abc123");
+        int mkdirCallsBatchA = 0;
+        var movedToTrashBatchA = new List<string>();
+        bool idxMoved = false;
+        bool htMoved = false;
+
+        FtpTransferEngine.SafeUploadRemoteOps MakeBatchOps(string targetRemote, Func<bool> isMoved, Action markMoved, bool preExistingDir, Action incMkdir, List<string> archivedFiles)
+        {
+            return new FtpTransferEngine.SafeUploadRemoteOps
+            {
+                GetInitialOriginalSizeAsync = (_, _) => Task.FromResult(10L),
+                UploadTempAsync = (_, _, _) => Task.FromResult(FtpStatus.Success),
+                VerifyUploadedTempSizeAsync = (_, _, _) => Task.FromResult(10L),
+                CheckMainExistsAsync = (_, _) => Task.FromResult(isMoved() ? RemoteFileExistence.NotFound : RemoteFileExistence.Exists),
+                CheckTempExistsAsync = (_, _) => Task.FromResult(RemoteFileExistence.Exists),
+                EnsureRemoteDirectoryAsync = (_, _) =>
+                {
+                    incMkdir();
+                    // Simulate real server: if preExistingDir==true returns false; else returns true ONLY on 1st call!
+                    return Task.FromResult(!preExistingDir && mkdirCallsBatchA == 1);
+                },
+                CheckArchiveTargetExistsAsync = (archRem, trustEmptyNewDir, _) =>
+                {
+                    string child = archRem[(archRem.LastIndexOf('/') + 1)..];
+                    // Simulate non-MLST LIST containing files already archived in this folder (no dotfiles yet)
+                    var listing = archivedFiles
+                        .Select(f => new FtpListItem { Name = f[(f.LastIndexOf('/') + 1)..], Type = FtpObjectType.File, Size = 10 })
+                        .ToArray();
+                    var verdict = FtpTransferEngine.ClassifyRemoteListingEntriesForFile(
+                        listing, child, depth: 0, isManagedInternalTempFile: trustEmptyNewDir, supportsMlst: false);
+                    return Task.FromResult(verdict);
+                },
+                RenameAsync = (src, dst, _) =>
+                {
+                    if (src == targetRemote)
+                    {
+                        markMoved();
+                        archivedFiles.Add(dst);
+                    }
+                    return Task.CompletedTask;
+                },
+                VerifyDirectSwapOutcomeAsync = (_, _, _) => Task.FromResult((false, true)),
+                EnsureConnectedAsync = _ => Task.CompletedTask,
+                GetVerifiedRemoteSizeAsync = (_, _) => Task.FromResult(10L),
+                ConfirmOldStagedAsync = (_, _) => Task.FromResult(OldStageConfirmation.ConfirmedStaged),
+                DeleteOldAndVerifyGoneAsync = (_, _) => Task.FromResult(true),
+                TryRollbackOldAsync = (_, _, _) => Task.FromResult(RollbackOutcome.Restored),
+                IsMainConfirmedPresentAsync = _ => Task.FromResult(true),
+                TryDeleteTempWithReconnectAsync = _ => Task.FromResult(true)
+            };
+        }
+
+        // File 1: index.php creates trash dir
+        var out1 = await FtpTransferEngine.ExecuteSafeUploadCoreAsync(
+            conn, "sess_v082_a1", localIdx, "/public_html/index.php", 10,
+            MakeBatchOps("/public_html/index.php", () => idxMoved, () => idxMoved = true, preExistingDir: false, () => mkdirCallsBatchA++, movedToTrashBatchA),
+            null, _ => { }, CancellationToken.None, cfgNew, batchCtxNew.ReservedArchiveRemotePaths, batchCtxNew);
+        Assert.Equal(SafeUploadOutcome.Completed, out1);
+
+        // File 2: .htaccess in the SAME batch reuses batchCtxNew -> succeeds even though LIST has [index.php] and no dotfiles!
+        var out2 = await FtpTransferEngine.ExecuteSafeUploadCoreAsync(
+            conn, "sess_v082_a2", localHt, "/public_html/.htaccess", 10,
+            MakeBatchOps("/public_html/.htaccess", () => htMoved, () => htMoved = true, preExistingDir: false, () => mkdirCallsBatchA++, movedToTrashBatchA),
+            null, _ => { }, CancellationToken.None, cfgNew, batchCtxNew.ReservedArchiveRemotePaths, batchCtxNew);
+        Assert.Equal(SafeUploadOutcome.Completed, out2);
+        Assert.Equal(1, mkdirCallsBatchA); // Directory creation was checked/performed ONCE for the batch!
+        Assert.Contains("/.ftpdx_trash/20261208_231000_abc123/public_html/index.php", movedToTrashBatchA);
+        Assert.Contains("/.ftpdx_trash/20261208_231000_abc123/public_html/.htaccess", movedToTrashBatchA);
+
+        // Part B: Pre-existing trash directory BEFORE batch starts -> File 1 succeeds, File 2 (.htaccess) MUST STILL fail closed with CommitStateUnknown!
+        var batchCtxPre = new FtpTransferEngine.RemoteArchiveBatchContext();
+        var cfgPre = new RemoteOldFileArchiveConfig(RemoteOldFileArchiveMode.MoveToTrashDir, "/.ftpdx_trash", "20261208_231000_preexist");
+        int mkdirCallsBatchB = 0;
+        var movedToTrashBatchB = new List<string>();
+        bool idxMovedB = false;
+        bool htMovedB = false;
+
+        var outB1 = await FtpTransferEngine.ExecuteSafeUploadCoreAsync(
+            conn, "sess_v082_b1", localIdx, "/public_html/index.php", 10,
+            MakeBatchOps("/public_html/index.php", () => idxMovedB, () => idxMovedB = true, preExistingDir: true, () => mkdirCallsBatchB++, movedToTrashBatchB),
+            null, _ => { }, CancellationToken.None, cfgPre, batchCtxPre.ReservedArchiveRemotePaths, batchCtxPre);
+        Assert.Equal(SafeUploadOutcome.Completed, outB1);
+
+        var exB2 = await Assert.ThrowsAsync<NonRetryableTransferException>(() =>
+            FtpTransferEngine.ExecuteSafeUploadCoreAsync(
+                conn, "sess_v082_b2", localHt, "/public_html/.htaccess", 10,
+                MakeBatchOps("/public_html/.htaccess", () => htMovedB, () => htMovedB = true, preExistingDir: true, () => mkdirCallsBatchB++, movedToTrashBatchB),
+                null, _ => { }, CancellationToken.None, cfgPre, batchCtxPre.ReservedArchiveRemotePaths, batchCtxPre));
+        Assert.Equal(SafeUploadOutcome.CommitStateUnknown, exB2.Outcome);
+        Assert.False(htMovedB);
+        Assert.Equal(1, mkdirCallsBatchB);
+        Assert.Empty(UploadRecoveryJournal.LoadForResourceStrict(resKey));
     }
 }
 
