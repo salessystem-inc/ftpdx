@@ -1,3 +1,37 @@
+## [v0.9.2] - 2026-12-09
+
+### Security & Critical Fixes (2 P1 Fixes)
+- **[P1-01] Unified canonical-path matching across S3/WebDAV download ownership, same-size skip, and directory reuse (`FtpTransferEngine.cs`)**:
+  - Updated `IsSameSizeLocalFile`, `ShouldSkipSameSizeDownload*`, `CaptureInitialDownloadStartState`, and `DeduplicateAndResolveDownloadCollisions` to match canonical remote paths consistently with `CommitDownloadedFileAtomically`.
+  - Aligned prefix offsets in `ResolveDownloadLocalPathWithOwnershipMap` and `RemoteDirectoryLocalPathMapper` (`remoteDirPrefixBase`) so pinned S3 buckets and WebDAV base paths reuse their confirmed local folders and same-size skips without spurious `_<hash>` aliasing.
+- **[P1-02] Fixed S3 final-swap residual-temp recovery with server archiving and fail-closed S3 `DirectSwapPending` recovery (`FtpTransferEngine.cs`)**:
+  - Kept `journal.State = Swapped` when final-swap temp cleanup is deferred so auto-recovery preserves server-side `.bak`/trash archives while cleaning residual `TEMP` cleanly instead of escalating to `ManualReviewRequired`.
+  - Updated `RecoverSinglePendingUploadCoreAsync` to protect S3 `DirectSwapPending` entries as `ManualReviewRequired` when both `MAIN` and `TEMP` coexist.
+
+### Fixed & Improved (3 P2 Fixes + 306 xUnit Test Cases)
+- **[P2-03]** Added strict `CheckMainExistsAsync` validation in post-archive-reservation recheck when `GetVerifiedRemoteSizeAsync` returns `-1`.
+- **[P2-04]** Prioritized exact-case (`Ordinal`) self matching in `WebDavRemoteStorageClient.ParsePropfindDetailedXml` and added safe `PROPFIND Depth: 0` trailing-slash retry on `301`/`302`/`307`/`308` redirects.
+- **[P2-05]** Added destination prefix collision guard (`409`) and unsupported-key pre-validation (`400`) before S3 virtual folder renames.
+- **[Tests]** Added 5 `[Fact]` tests (bringing `SafetyAndRecoveryTests.cs` to 195 `[Fact]` + 12 `[Theory]` = 306 test cases).
+
+## [v0.9.1] - 2026-12-09
+
+### Security & Critical Fixes (All 2 P1 Findings)
+- **[P1-01] Strictly separated S3 single-object vs virtual-folder renames (`RemoteStorageClients.cs`, `FtpTransferEngine.cs`)**:
+  - Extended `IRemoteStorageClient.RenameAsync` with `bool? isDirectory = null`, propagated the UI selection type through `FtpTransferEngine.RenameAsync`, and added `ResolveS3RenameTargetIsDirectory` so renaming a virtual folder never touches a coexisting object of the same name (and ambiguous `null` calls fail closed with 409).
+- **[P1-02] Unified recovery, locking, and ownership tracking across S3 bucket modes and WebDAV base paths (`FtpTransferEngine.cs`, `MainForm.cs`)**:
+  - Separated connection-config `BuildSiteKey` from server-level `BuildResourceKey` and mapped virtual paths via `ToCanonicalRemotePath` / `TryToVirtualRemotePath` so the same physical S3 object or WebDAV file shares recovery journal locks and ownership regardless of bucket pinning or base path configuration.
+
+### Fixed & Improved (All 7 P2 Findings + 301 xUnit Test Cases)
+- **[P2-03]** Added structured `CopyObject` XML/ETag/size verification (`ParseCopyObjectResultXml`), `RemoteRenameCopySucceededDeleteFailedException` handling (recording `TempPendingCleanup` / `CommitStateUnknown` instead of misclassifying as unswapped), and fail-closed S3 handling in `VerifyDirectSwapOutcomeAsync`.
+- **[P2-04]** Added `ValidateMultiStatusMutationResponse` for WebDAV 207 DELETE/MOVE partial failures and `ParsePropfindDetailedXml` to reject non-200 `propstat` fallbacks and unknown attributes.
+- **[P2-05]** Hardened `SftpKnownHostsStore` to fail closed on corrupt/unreadable files (`LoadStrictUnlocked`) and prevent concurrent first-time key overwrites (`TryTrustIfUnchanged`).
+- **[P2-06]** Added `ShouldEnablePreemptiveBasicAuth` so WebDAV never sends Basic credentials after Digest authentication succeeds.
+- **[P2-07]** Restricted `FfftpIniMigrator.ExportToIni` to FTP/FTPS bookmarks, returning `IniExportResult` and informing the user of excluded SFTP/WebDAV/S3 entries.
+- **[P2-08]** Added `ValidateS3ObjectKeySupported` and exact single-trailing-slash trimming in `ParseListObjectsV2Xml` so `//` and `./..` S3 keys are never silently collapsed.
+- **[P2-09]** Added post-archive-reservation `MAIN` size/existence recheck and re-backup in `ExecuteSafeUploadCoreAsync` before staging rename.
+- **[Tests]** Added 9 `[Fact]` tests (bringing `SafetyAndRecoveryTests.cs` to 190 `[Fact]` + 12 `[Theory]` = 301 test cases).
+
 ## [v0.9.0] - 2026-12-09
 
 ### Added (Multi-Protocol Support: SFTP (SSH), WebDAV (HTTPS/HTTP), and Amazon S3 / S3-Compatible)

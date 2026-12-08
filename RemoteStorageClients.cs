@@ -37,6 +37,30 @@ public sealed class RemoteProtocolRejectionException : IOException
     }
 }
 
+/// <summary>
+/// P2-03 (v0.9.1): S3 等のコピー＋削除方式による疑似リネームで、
+/// 移動先へのコピーおよび整合検証は成功したが移動元の削除のみ失敗したことを明示する例外。
+/// </summary>
+public sealed class RemoteRenameCopySucceededDeleteFailedException : IOException
+{
+    public string SourcePath { get; }
+    public string DestinationPath { get; }
+    public long VerifiedDestinationSize { get; }
+
+    public RemoteRenameCopySucceededDeleteFailedException(
+        string sourcePath,
+        string destinationPath,
+        long verifiedDestinationSize,
+        string message,
+        Exception? inner = null)
+        : base(message, inner)
+    {
+        SourcePath = sourcePath;
+        DestinationPath = destinationPath;
+        VerifiedDestinationSize = verifiedDestinationSize;
+    }
+}
+
 public record SftpHostKeyPromptInfo(
     string Host,
     int Port,
@@ -100,28 +124,40 @@ public static class SftpKnownHostsStore
         }
     }
 
-    private static Dictionary<string, SftpKnownHostEntry> LoadUnlocked()
+    /// <summary>
+    /// P2-05 (v0.9.1): ストアファイルの「不存在」と「読み込み失敗・JSON破損」を厳密に区別する。
+    /// ファイルが存在するのに読み込みや解析に失敗した場合は空辞書へフォールバックせず例外送出して安全停止する。
+    /// </summary>
+    private static Dictionary<string, SftpKnownHostEntry> LoadStrictUnlocked()
     {
+        if (!File.Exists(FilePath))
+        {
+            return new Dictionary<string, SftpKnownHostEntry>(StringComparer.OrdinalIgnoreCase);
+        }
+
         try
         {
-            if (!File.Exists(FilePath)) return new Dictionary<string, SftpKnownHostEntry>(StringComparer.OrdinalIgnoreCase);
             using var fs = new FileStream(FilePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
             using var sr = new StreamReader(fs, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
             string json = sr.ReadToEnd();
-            var list = JsonSerializer.Deserialize<List<SftpKnownHostEntry>>(json, JsonOpts) ?? new List<SftpKnownHostEntry>();
+            var list = JsonSerializer.Deserialize<List<SftpKnownHostEntry>>(json, JsonOpts)
+                ?? throw new InvalidDataException("SSH ホスト鍵ストアの JSON 内容が空または不正です。");
             var map = new Dictionary<string, SftpKnownHostEntry>(StringComparer.OrdinalIgnoreCase);
             foreach (var item in list)
             {
-                if (item != null && !string.IsNullOrWhiteSpace(item.Host) && item.Port > 0 && !string.IsNullOrWhiteSpace(item.FingerprintSha256))
+                if (item == null || string.IsNullOrWhiteSpace(item.Host) || item.Port <= 0 || string.IsNullOrWhiteSpace(item.FingerprintSha256))
                 {
-                    map[BuildHostKey(item.Host, item.Port)] = item;
+                    throw new InvalidDataException("SSH ホスト鍵ストアに不正なエントリが含まれています。");
                 }
+                map[BuildHostKey(item.Host, item.Port)] = item;
             }
             return map;
         }
-        catch
+        catch (Exception ex)
         {
-            return new Dictionary<string, SftpKnownHostEntry>(StringComparer.OrdinalIgnoreCase);
+            throw new IOException(
+                $"SSH ホスト鍵ストア ({FilePath}) の読み込みまたは解析に失敗したため、安全性確保のため接続を中止しました: {ex.Message}",
+                ex);
         }
     }
 
@@ -146,7 +182,7 @@ public static class SftpKnownHostsStore
     }
 
     public static List<SftpKnownHostEntry> GetAll()
-        => ExecuteWithLock(() => LoadUnlocked().Values
+        => ExecuteWithLock(() => LoadStrictUnlocked().Values
             .OrderBy(e => e.Host, StringComparer.OrdinalIgnoreCase)
             .ThenBy(e => e.Port)
             .ToList());
@@ -155,7 +191,7 @@ public static class SftpKnownHostsStore
     {
         ExecuteWithLock(() =>
         {
-            var map = LoadUnlocked();
+            var map = LoadStrictUnlocked();
             map[BuildHostKey(host, port)] = new SftpKnownHostEntry
             {
                 Host = host.Trim().ToLowerInvariant(),
@@ -169,11 +205,55 @@ public static class SftpKnownHostsStore
         });
     }
 
+    /// <summary>
+    /// P2-05 (v0.9.1): 同一 Mutex 内で最新の既存鍵を再確認し、別プロセスが先に異なる鍵を登録していた場合は
+    /// 無条件上書きを行わず MITM 変更検知として拒否する。
+    /// </summary>
+    public static bool TryTrustIfUnchanged(
+        string host,
+        int port,
+        string algorithm,
+        string fingerprintSha256,
+        out string rejectReason)
+    {
+        string localReason = "";
+        bool ok = ExecuteWithLock(() =>
+        {
+            var map = LoadStrictUnlocked();
+            string key = BuildHostKey(host, port);
+            if (map.TryGetValue(key, out var existing))
+            {
+                if (string.Equals(existing.FingerprintSha256, fingerprintSha256.Trim(), StringComparison.Ordinal))
+                {
+                    return true;
+                }
+                localReason =
+                    $"別プロセスにより既に異なる SSH ホスト鍵が登録されています ({host}:{port})。\n" +
+                    $"登録済み: {existing.FingerprintSha256}\n今回: {fingerprintSha256}\n" +
+                    "中間者攻撃(MITM)の可能性があるため上書き保存と接続を拒否しました。";
+                return false;
+            }
+
+            map[key] = new SftpKnownHostEntry
+            {
+                Host = host.Trim().ToLowerInvariant(),
+                Port = port,
+                Algorithm = algorithm ?? "",
+                FingerprintSha256 = fingerprintSha256.Trim(),
+                FirstTrustedUtc = DateTime.UtcNow.ToString("O")
+            };
+            SaveUnlocked(map);
+            return true;
+        });
+        rejectReason = localReason;
+        return ok;
+    }
+
     public static bool Remove(string host, int port)
     {
         return ExecuteWithLock(() =>
         {
-            var map = LoadUnlocked();
+            var map = LoadStrictUnlocked();
             if (!map.Remove(BuildHostKey(host, port))) return false;
             SaveUnlocked(map);
             return true;
@@ -191,8 +271,21 @@ public static class SftpKnownHostsStore
     {
         rejectReason = "";
         string key = BuildHostKey(host, port);
-        SftpKnownHostEntry? existing = ExecuteWithLock(() =>
-            LoadUnlocked().TryGetValue(key, out var found) ? found : null);
+        SftpKnownHostEntry? existing;
+        try
+        {
+            existing = ExecuteWithLock(() =>
+                LoadStrictUnlocked().TryGetValue(key, out var found) ? found : null);
+        }
+        catch (Exception loadEx)
+        {
+            if (allowUntrusted)
+            {
+                return true;
+            }
+            rejectReason = loadEx.Message;
+            return false;
+        }
 
         if (existing != null)
         {
@@ -222,8 +315,15 @@ public static class SftpKnownHostsStore
                 host, port, algorithm ?? "", fingerprintSha256, IsChangedMismatch: false));
             if (accepted)
             {
-                Trust(host, port, algorithm ?? "", fingerprintSha256);
-                return true;
+                try
+                {
+                    return TryTrustIfUnchanged(host, port, algorithm ?? "", fingerprintSha256, out rejectReason);
+                }
+                catch (Exception saveEx)
+                {
+                    rejectReason = saveEx.Message;
+                    return false;
+                }
             }
             rejectReason = $"ユーザーが未知の SSH ホスト鍵の信頼をキャンセルしました ({host}:{port})。";
             return false;
@@ -256,7 +356,7 @@ internal interface IRemoteStorageClient : IAsyncDisposable
     Task<bool> CreateDirectoryAsync(string remotePath, bool force, CancellationToken ct);
     Task DeleteFileAsync(string remotePath, CancellationToken ct);
     Task DeleteDirectoryAsync(string remotePath, CancellationToken ct);
-    Task RenameAsync(string oldRemotePath, string newRemotePath, CancellationToken ct);
+    Task RenameAsync(string oldRemotePath, string newRemotePath, CancellationToken ct, bool? isDirectory = null);
     Task<FtpStatus> UploadFileAsync(string localPath, string remotePath, bool createRemoteDir, IProgress<FtpProgress>? progress, CancellationToken ct);
     Task<FtpStatus> DownloadFileAsync(string localPath, string remotePath, IProgress<FtpProgress>? progress, CancellationToken ct);
 
@@ -360,7 +460,7 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
     public Task DeleteDirectoryAsync(string remotePath, CancellationToken ct)
         => InnerClient.DeleteDirectory(remotePath, ct);
 
-    public Task RenameAsync(string oldRemotePath, string newRemotePath, CancellationToken ct)
+    public Task RenameAsync(string oldRemotePath, string newRemotePath, CancellationToken ct, bool? isDirectory = null)
         => InnerClient.Rename(oldRemotePath, newRemotePath, ct);
 
     public Task<FtpStatus> UploadFileAsync(string localPath, string remotePath, bool createRemoteDir, IProgress<FtpProgress>? progress, CancellationToken ct)
@@ -718,7 +818,7 @@ internal sealed class SftpRemoteStorageClient : IRemoteStorageClient
         }
     }
 
-    public async Task RenameAsync(string oldRemotePath, string newRemotePath, CancellationToken ct)
+    public async Task RenameAsync(string oldRemotePath, string newRemotePath, CancellationToken ct, bool? isDirectory = null)
     {
         var c = RequireClient();
         try
@@ -1023,13 +1123,124 @@ internal sealed class WebDavRemoteStorageClient : IRemoteStorageClient
         return new Uri($"{scheme}://{authority}{encodedPath}");
     }
 
-    internal static List<FtpListItem> ParsePropfindXml(
+    internal static int ParseHttpStatusCodeFromDavStatus(string? statusLine)
+    {
+        if (string.IsNullOrWhiteSpace(statusLine)) return 0;
+        var parts = statusLine.Trim().Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        if (parts.Length >= 2 && int.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out int code))
+        {
+            return code;
+        }
+        return 0;
+    }
+
+    internal static List<(string Href, int StatusCode, string RawStatus)> ParseMultiStatusEntries(string xml)
+    {
+        var list = new List<(string Href, int StatusCode, string RawStatus)>();
+        if (string.IsNullOrWhiteSpace(xml)) return list;
+
+        var doc = XDocument.Parse(xml);
+        foreach (var resp in doc.Descendants().Where(e => e.Name.LocalName == "response"))
+        {
+            string href = resp.Elements().FirstOrDefault(e => e.Name.LocalName == "href")?.Value?.Trim() ?? "";
+            var directStatus = resp.Elements().FirstOrDefault(e => e.Name.LocalName == "status")?.Value?.Trim();
+            if (!string.IsNullOrEmpty(directStatus))
+            {
+                list.Add((href, ParseHttpStatusCodeFromDavStatus(directStatus), directStatus));
+                continue;
+            }
+
+            var propstats = resp.Elements().Where(e => e.Name.LocalName == "propstat").ToList();
+            if (propstats.Count > 0)
+            {
+                foreach (var ps in propstats)
+                {
+                    string st = ps.Elements().FirstOrDefault(e => e.Name.LocalName == "status")?.Value?.Trim() ?? "";
+                    list.Add((href, ParseHttpStatusCodeFromDavStatus(st), st));
+                }
+            }
+            else
+            {
+                list.Add((href, 0, ""));
+            }
+        }
+        return list;
+    }
+
+    internal static void ValidateMultiStatusMutationResponse(string xml, string context)
+    {
+        if (string.IsNullOrWhiteSpace(xml))
+        {
+            throw new IOException($"WebDAV 207 Multi-Status の応答本文が空のため結果を確定できません: {context}");
+        }
+
+        List<(string Href, int StatusCode, string RawStatus)> entries;
+        try
+        {
+            entries = ParseMultiStatusEntries(xml);
+        }
+        catch (Exception ex)
+        {
+            throw new IOException($"WebDAV 207 Multi-Status の XML 解析に失敗しました: {context} ({ex.Message})", ex);
+        }
+
+        if (entries.Count == 0)
+        {
+            throw new IOException($"WebDAV 207 Multi-Status に結果エントリが含まれていません: {context}");
+        }
+
+        var failures = entries.Where(e => e.StatusCode < 200 || e.StatusCode >= 300).ToList();
+        if (failures.Count == 0) return;
+
+        if (failures.Any(f => f.StatusCode == 401))
+        {
+            throw new RemoteAuthenticationException($"WebDAV 認証エラー (207内 401): {context}");
+        }
+
+        var first = failures[0];
+        string detail = $"{first.Href} => {(first.StatusCode > 0 ? first.StatusCode.ToString(CultureInfo.InvariantCulture) : "Unknown")} ({first.RawStatus})";
+        if (first.StatusCode is >= 400 and < 500)
+        {
+            throw new RemoteProtocolRejectionException(
+                first.StatusCode.ToString(CultureInfo.InvariantCulture),
+                $"WebDAV 操作が一部または全部拒否されました ({failures.Count}件失敗: {detail}): {context}");
+        }
+
+        throw new IOException($"WebDAV 207 Multi-Status 内に失敗または不明ステータスが含まれています ({failures.Count}件: {detail}): {context}");
+    }
+
+    internal static bool ShouldEnablePreemptiveBasicAuth(
+        HttpStatusCode statusCode,
+        IEnumerable<string> wwwAuthenticateSchemes,
+        bool hasCredentials)
+    {
+        if (!hasCredentials) return false;
+        if (statusCode != HttpStatusCode.Unauthorized) return false;
+
+        bool offersBasic = false;
+        bool offersDigest = false;
+        foreach (string scheme in wwwAuthenticateSchemes)
+        {
+            if (scheme.Equals("Basic", StringComparison.OrdinalIgnoreCase)) offersBasic = true;
+            if (scheme.Equals("Digest", StringComparison.OrdinalIgnoreCase)) offersDigest = true;
+        }
+        return offersBasic && !offersDigest;
+    }
+
+    internal sealed record WebDavPropfindItem(
+        FtpListItem ListItem,
+        bool IsExactRequestedSelf,
+        bool HasKnownResourceType,
+        bool HasKnownContentLength,
+        int ResponseStatusCode);
+
+    internal static List<WebDavPropfindItem> ParsePropfindDetailedXml(
         string xml,
         string basePath,
         string requestedRemotePath,
         bool includeSelf)
     {
-        var results = new List<FtpListItem>();
+        var results = new List<WebDavPropfindItem>();
         if (string.IsNullOrWhiteSpace(xml)) return results;
 
         var doc = XDocument.Parse(xml);
@@ -1063,41 +1274,80 @@ internal sealed class WebDavRemoteStorageClient : IRemoteStorageClient
             string trimmedPath = decodedPath.TrimEnd('/');
             if (string.IsNullOrEmpty(trimmedPath)) trimmedPath = "/";
 
-            bool isSelf = string.Equals(trimmedPath, expectedSelfTrimmed, StringComparison.OrdinalIgnoreCase);
-            if (isSelf && !includeSelf) continue;
+            // P2-04 (v0.9.2): Linux 等の大文字小文字区別サーバーで /App 要求時に /app を自己応答と誤認しないよう厳密一致を優先する
+            bool isExactCaseSelf = string.Equals(trimmedPath, expectedSelfTrimmed, StringComparison.Ordinal);
+            bool isCaseInsensitiveSelf = isExactCaseSelf || string.Equals(trimmedPath, expectedSelfTrimmed, StringComparison.OrdinalIgnoreCase);
+            if (isExactCaseSelf && !includeSelf) continue;
             if (!includeSelf && expectedSelfTrimmed != "/" &&
                 !trimmedPath.StartsWith(expectedSelfTrimmed + "/", StringComparison.OrdinalIgnoreCase))
             {
-                // 要求した親ディレクトリ配下以外の不正・親階層 href を除外
                 continue;
             }
+            bool isSelf = isExactCaseSelf;
 
-            XElement? okProp = null;
+            var okProps = new List<XElement>();
+            int firstNonOkStatus = 0;
             foreach (var ps in resp.Elements().Where(e => e.Name.LocalName == "propstat"))
             {
                 string statusText = ps.Elements().FirstOrDefault(e => e.Name.LocalName == "status")?.Value ?? "";
-                if (statusText.Contains(" 200 ", StringComparison.Ordinal) || statusText.EndsWith(" 200", StringComparison.Ordinal))
+                int stCode = ParseHttpStatusCodeFromDavStatus(statusText);
+                if (stCode is >= 200 and < 300)
                 {
-                    okProp = ps.Elements().FirstOrDefault(e => e.Name.LocalName == "prop");
-                    if (okProp != null) break;
+                    var propEl = ps.Elements().FirstOrDefault(e => e.Name.LocalName == "prop");
+                    if (propEl != null) okProps.Add(propEl);
+                }
+                else if (firstNonOkStatus == 0 && stCode > 0)
+                {
+                    firstNonOkStatus = stCode;
                 }
             }
-            okProp ??= resp.Descendants().FirstOrDefault(e => e.Name.LocalName == "prop");
 
-            bool isCollection = okProp?
-                .Elements().FirstOrDefault(e => e.Name.LocalName == "resourcetype")?
-                .Elements().Any(e => e.Name.LocalName == "collection") == true;
-            if (!isCollection && rawHref.EndsWith('/')) isCollection = true;
+            int directRespStatus = ParseHttpStatusCodeFromDavStatus(
+                resp.Elements().FirstOrDefault(e => e.Name.LocalName == "status")?.Value);
 
-            long size = 0;
-            string? lenText = okProp?.Elements().FirstOrDefault(e => e.Name.LocalName == "getcontentlength")?.Value?.Trim();
-            if (!string.IsNullOrWhiteSpace(lenText) && long.TryParse(lenText, NumberStyles.Integer, CultureInfo.InvariantCulture, out long parsedLen) && parsedLen >= 0)
+            if (okProps.Count == 0)
+            {
+                int errCode = directRespStatus > 0 ? directRespStatus : firstNonOkStatus;
+                if (includeSelf && isSelf)
+                {
+                    results.Add(new WebDavPropfindItem(
+                        new FtpListItem { Name = "", FullName = exactReq, Type = FtpObjectType.Link, Size = -1, Modified = DateTime.MinValue },
+                        IsExactRequestedSelf: true,
+                        HasKnownResourceType: false,
+                        HasKnownContentLength: false,
+                        ResponseStatusCode: errCode));
+                }
+                continue;
+            }
+
+            XElement? resourceTypeEl = okProps
+                .SelectMany(p => p.Elements())
+                .FirstOrDefault(e => e.Name.LocalName == "resourcetype");
+            bool hasKnownType = resourceTypeEl != null;
+            bool isCollection = resourceTypeEl?.Elements().Any(e => e.Name.LocalName == "collection") == true;
+            if (!hasKnownType && rawHref.EndsWith('/'))
+            {
+                hasKnownType = true;
+                isCollection = true;
+            }
+
+            long size = -1;
+            bool hasKnownLen = false;
+            string? lenText = okProps
+                .SelectMany(p => p.Elements())
+                .FirstOrDefault(e => e.Name.LocalName == "getcontentlength")?.Value?.Trim();
+            if (!string.IsNullOrWhiteSpace(lenText) &&
+                long.TryParse(lenText, NumberStyles.Integer, CultureInfo.InvariantCulture, out long parsedLen) &&
+                parsedLen >= 0)
             {
                 size = parsedLen;
+                hasKnownLen = true;
             }
 
             DateTime modified = DateTime.MinValue;
-            string? modText = okProp?.Elements().FirstOrDefault(e => e.Name.LocalName == "getlastmodified")?.Value?.Trim();
+            string? modText = okProps
+                .SelectMany(p => p.Elements())
+                .FirstOrDefault(e => e.Name.LocalName == "getlastmodified")?.Value?.Trim();
             if (!string.IsNullOrWhiteSpace(modText) &&
                 DateTimeOffset.TryParse(modText, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var dto))
             {
@@ -1123,18 +1373,37 @@ internal sealed class WebDavRemoteStorageClient : IRemoteStorageClient
                 : virtualPath[(virtualPath.LastIndexOf('/') + 1)..];
             if (string.IsNullOrEmpty(name)) continue;
 
-            results.Add(new FtpListItem
-            {
-                Name = name,
-                FullName = virtualPath,
-                Type = isCollection ? FtpObjectType.Directory : FtpObjectType.File,
-                Size = isCollection ? 0 : size,
-                Modified = modified
-            });
+            var objType = !hasKnownType
+                ? FtpObjectType.Link
+                : (isCollection ? FtpObjectType.Directory : FtpObjectType.File);
+
+            results.Add(new WebDavPropfindItem(
+                new FtpListItem
+                {
+                    Name = name,
+                    FullName = virtualPath,
+                    Type = objType,
+                    Size = isCollection ? 0 : size,
+                    Modified = modified
+                },
+                IsExactRequestedSelf: isSelf,
+                HasKnownResourceType: hasKnownType,
+                HasKnownContentLength: hasKnownLen,
+                ResponseStatusCode: 200));
         }
 
         return results;
     }
+
+    internal static List<FtpListItem> ParsePropfindXml(
+        string xml,
+        string basePath,
+        string requestedRemotePath,
+        bool includeSelf)
+        => ParsePropfindDetailedXml(xml, basePath, requestedRemotePath, includeSelf)
+            .Where(x => x.ResponseStatusCode is >= 200 and < 300)
+            .Select(x => x.ListItem)
+            .ToList();
 
     private HttpClient CreateHttpClient()
     {
@@ -1167,7 +1436,7 @@ internal sealed class WebDavRemoteStorageClient : IRemoteStorageClient
     private HttpRequestMessage CreateRequest(HttpMethod method, Uri uri)
     {
         var req = new HttpRequestMessage(method, uri);
-        req.Headers.UserAgent.ParseAdd("FTPDX/0.9.0");
+        req.Headers.UserAgent.ParseAdd("FTPDX/0.9.2");
         if (_sendPreemptiveBasicAuth && (!string.IsNullOrEmpty(_info.User) || !string.IsNullOrEmpty(_info.Password)))
         {
             string rawCreds = $"{_info.User ?? ""}:{_info.Password ?? ""}";
@@ -1217,9 +1486,9 @@ internal sealed class WebDavRemoteStorageClient : IRemoteStorageClient
         using var resp = await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct);
         if (resp.StatusCode == HttpStatusCode.Unauthorized)
         {
-            bool offersBasic = resp.Headers.WwwAuthenticate.Any(h => h.Scheme.Equals("Basic", StringComparison.OrdinalIgnoreCase));
-            bool offersDigest = resp.Headers.WwwAuthenticate.Any(h => h.Scheme.Equals("Digest", StringComparison.OrdinalIgnoreCase));
-            if (offersBasic && !offersDigest && (!string.IsNullOrEmpty(_info.User) || !string.IsNullOrEmpty(_info.Password)))
+            var schemes = resp.Headers.WwwAuthenticate.Select(h => h.Scheme).ToArray();
+            bool hasCreds = !string.IsNullOrEmpty(_info.User) || !string.IsNullOrEmpty(_info.Password);
+            if (ShouldEnablePreemptiveBasicAuth(resp.StatusCode, schemes, hasCreds))
             {
                 _sendPreemptiveBasicAuth = true;
                 using var retryReq = CreateRequest(MethodPropfind, rootUri);
@@ -1236,11 +1505,6 @@ internal sealed class WebDavRemoteStorageClient : IRemoteStorageClient
         else
         {
             ThrowIfAuthOrRejection(resp, rootUri.ToString());
-            if (!string.IsNullOrEmpty(_info.User) &&
-                !resp.Headers.WwwAuthenticate.Any(h => h.Scheme.Equals("Digest", StringComparison.OrdinalIgnoreCase)))
-            {
-                _sendPreemptiveBasicAuth = true;
-            }
         }
 
         _connected = true;
@@ -1266,7 +1530,7 @@ internal sealed class WebDavRemoteStorageClient : IRemoteStorageClient
         }
     }
 
-    private async Task<FtpListItem?> PropfindSingleAsync(string remotePath, CancellationToken ct)
+    private async Task<WebDavPropfindItem?> PropfindSingleDetailedAsync(string remotePath, CancellationToken ct)
     {
         var http = RequireHttp();
         string exact = FtpTransferEngine.ValidateExactRemotePath(remotePath);
@@ -1276,20 +1540,42 @@ internal sealed class WebDavRemoteStorageClient : IRemoteStorageClient
         req.Headers.Add("Depth", "0");
         req.Content = new StringContent(PropfindBody, Encoding.UTF8, "application/xml");
 
-        using var resp = await http.SendAsync(req, ct);
-        if (resp.StatusCode == HttpStatusCode.NotFound) return null;
-        if (resp.StatusCode == HttpStatusCode.Unauthorized)
+        HttpResponseMessage resp = await http.SendAsync(req, ct);
+        if (resp.StatusCode is HttpStatusCode.MovedPermanently or HttpStatusCode.Redirect or HttpStatusCode.TemporaryRedirect or HttpStatusCode.PermanentRedirect &&
+            !uri.AbsolutePath.EndsWith('/'))
+        {
+            resp.Dispose();
+            Uri dirUri = BuildWebDavUri(_info.Host, _info.Port, _useHttps, _basePath, exact, trailingSlash: true);
+            using var dirReq = CreateRequest(MethodPropfind, dirUri);
+            dirReq.Headers.Add("Depth", "0");
+            dirReq.Content = new StringContent(PropfindBody, Encoding.UTF8, "application/xml");
+            resp = await http.SendAsync(dirReq, ct);
+        }
+        using var finalResp = resp;
+        if (finalResp.StatusCode == HttpStatusCode.NotFound) return null;
+        if (finalResp.StatusCode == HttpStatusCode.Unauthorized)
         {
             throw new RemoteAuthenticationException($"WebDAV 認証エラー (401): {exact}");
         }
-        if ((int)resp.StatusCode != 207 && !resp.IsSuccessStatusCode)
+        if ((int)finalResp.StatusCode != 207 && !finalResp.IsSuccessStatusCode)
         {
-            throw new IOException($"WebDAV PROPFIND 失敗 ({(int)resp.StatusCode}): {exact}");
+            throw new IOException($"WebDAV PROPFIND 失敗 ({(int)finalResp.StatusCode}): {exact}");
         }
 
-        string xml = await resp.Content.ReadAsStringAsync(ct);
-        var items = ParsePropfindXml(xml, _basePath, exact, includeSelf: true);
-        return items.FirstOrDefault();
+        string xml = await finalResp.Content.ReadAsStringAsync(ct);
+        var items = ParsePropfindDetailedXml(xml, _basePath, exact, includeSelf: true);
+        var matched = items.FirstOrDefault(x => x.IsExactRequestedSelf)
+            ?? items.FirstOrDefault(x => string.Equals(x.ListItem.FullName, exact, StringComparison.OrdinalIgnoreCase));
+        if (matched == null)
+        {
+            throw new IOException($"WebDAV PROPFIND 応答に対象パス ({exact}) の一致エントリが含まれていません。");
+        }
+        if (matched.ResponseStatusCode == 404) return null;
+        if (matched.ResponseStatusCode is < 200 or >= 300)
+        {
+            throw new IOException($"WebDAV PROPFIND 応答内ステータス異常 ({matched.ResponseStatusCode}): {exact}");
+        }
+        return matched;
     }
 
     public async Task<FtpListItem[]> GetListingAsync(string remotePath, FtpListOption options, CancellationToken ct)
@@ -1316,14 +1602,16 @@ internal sealed class WebDavRemoteStorageClient : IRemoteStorageClient
 
     public async Task<long> GetFileSizeAsync(string remotePath, CancellationToken ct)
     {
-        var item = await PropfindSingleAsync(remotePath, ct);
-        return item is { Type: FtpObjectType.File } ? item.Size : -1;
+        var item = await PropfindSingleDetailedAsync(remotePath, ct);
+        return item is { HasKnownResourceType: true, HasKnownContentLength: true, ListItem.Type: FtpObjectType.File }
+            ? item.ListItem.Size
+            : -1;
     }
 
     public async Task<DateTime> GetModifiedTimeUtcAsync(string remotePath, CancellationToken ct)
     {
-        var item = await PropfindSingleAsync(remotePath, ct);
-        return item != null ? item.Modified : DateTime.MinValue;
+        var item = await PropfindSingleDetailedAsync(remotePath, ct);
+        return item != null ? item.ListItem.Modified : DateTime.MinValue;
     }
 
     public async Task<bool> CreateDirectoryAsync(string remotePath, bool force, CancellationToken ct)
@@ -1381,6 +1669,11 @@ internal sealed class WebDavRemoteStorageClient : IRemoteStorageClient
         using var req = CreateRequest(HttpMethod.Delete, uri);
         using var resp = await http.SendAsync(req, ct);
         if (resp.StatusCode == HttpStatusCode.NotFound) return;
+        if ((int)resp.StatusCode == 207)
+        {
+            ValidateMultiStatusMutationResponse(await resp.Content.ReadAsStringAsync(ct), $"DELETE {exact}");
+            return;
+        }
         ThrowIfAuthOrRejection(resp, exact);
     }
 
@@ -1393,15 +1686,34 @@ internal sealed class WebDavRemoteStorageClient : IRemoteStorageClient
         using var req = CreateRequest(HttpMethod.Delete, uri);
         using var resp = await http.SendAsync(req, ct);
         if (resp.StatusCode == HttpStatusCode.NotFound) return;
+        if ((int)resp.StatusCode == 207)
+        {
+            ValidateMultiStatusMutationResponse(await resp.Content.ReadAsStringAsync(ct), $"DELETE {exact}");
+            return;
+        }
         ThrowIfAuthOrRejection(resp, exact);
     }
 
-    public async Task RenameAsync(string oldRemotePath, string newRemotePath, CancellationToken ct)
+    public async Task RenameAsync(string oldRemotePath, string newRemotePath, CancellationToken ct, bool? isDirectory = null)
     {
         var http = RequireHttp();
         string exactOld = FtpTransferEngine.ValidateExactRemotePath(oldRemotePath);
         string exactNew = FtpTransferEngine.ValidateExactRemotePath(newRemotePath);
-        bool isDir = await CheckDirectoryExistsStrictlyAsync(exactOld, ct) == RemoteDirectoryExistence.DirectoryExists;
+        bool isDir;
+        if (isDirectory.HasValue)
+        {
+            isDir = isDirectory.Value;
+        }
+        else
+        {
+            var dirSt = await CheckDirectoryExistsStrictlyAsync(exactOld, ct);
+            if (dirSt == RemoteDirectoryExistence.Unknown)
+            {
+                throw new IOException($"WebDAV 移動元の種類を確定できないため改名を安全中止しました: {exactOld}");
+            }
+            isDir = dirSt == RemoteDirectoryExistence.DirectoryExists;
+        }
+
         Uri srcUri = BuildWebDavUri(_info.Host, _info.Port, _useHttps, _basePath, exactOld, trailingSlash: isDir);
         Uri dstUri = BuildWebDavUri(_info.Host, _info.Port, _useHttps, _basePath, exactNew, trailingSlash: isDir);
 
@@ -1416,6 +1728,11 @@ internal sealed class WebDavRemoteStorageClient : IRemoteStorageClient
         if (resp.StatusCode == HttpStatusCode.PreconditionFailed)
         {
             throw new IOException($"WebDAV MOVE 拒否 (412: 移動先に同名ファイルが存在します): {exactNew}");
+        }
+        if ((int)resp.StatusCode == 207)
+        {
+            ValidateMultiStatusMutationResponse(await resp.Content.ReadAsStringAsync(ct), $"MOVE {exactOld} -> {exactNew}");
+            return;
         }
         ThrowIfAuthOrRejection(resp, $"{exactOld} -> {exactNew}");
     }
@@ -1487,11 +1804,15 @@ internal sealed class WebDavRemoteStorageClient : IRemoteStorageClient
     {
         try
         {
-            var item = await PropfindSingleAsync(remotePath, ct);
+            var item = await PropfindSingleDetailedAsync(remotePath, ct);
             if (item == null) return RemoteFileExistence.NotFound;
-            return item.Type == FtpObjectType.Directory
-                ? RemoteFileExistence.DirectoryConflict
-                : RemoteFileExistence.Exists;
+            if (!item.HasKnownResourceType) return RemoteFileExistence.Unknown;
+            return item.ListItem.Type switch
+            {
+                FtpObjectType.Directory => RemoteFileExistence.DirectoryConflict,
+                FtpObjectType.File => RemoteFileExistence.Exists,
+                _ => RemoteFileExistence.Unknown
+            };
         }
         catch (OperationCanceledException) { throw; }
         catch { return RemoteFileExistence.Unknown; }
@@ -1503,11 +1824,15 @@ internal sealed class WebDavRemoteStorageClient : IRemoteStorageClient
         {
             string exact = FtpTransferEngine.ValidateExactRemotePath(remotePath);
             if (exact == "/") return RemoteDirectoryExistence.DirectoryExists;
-            var item = await PropfindSingleAsync(exact, ct);
+            var item = await PropfindSingleDetailedAsync(exact, ct);
             if (item == null) return RemoteDirectoryExistence.NotFound;
-            return item.Type == FtpObjectType.Directory
-                ? RemoteDirectoryExistence.DirectoryExists
-                : RemoteDirectoryExistence.FileConflict;
+            if (!item.HasKnownResourceType) return RemoteDirectoryExistence.Unknown;
+            return item.ListItem.Type switch
+            {
+                FtpObjectType.Directory => RemoteDirectoryExistence.DirectoryExists,
+                FtpObjectType.File => RemoteDirectoryExistence.FileConflict,
+                _ => RemoteDirectoryExistence.Unknown
+            };
         }
         catch (OperationCanceledException) { throw; }
         catch { return RemoteDirectoryExistence.Unknown; }
@@ -1521,9 +1846,9 @@ internal sealed class WebDavRemoteStorageClient : IRemoteStorageClient
 
     public async Task<long> VerifyFileKindAndSizeAsync(string remoteDir, string remotePath, bool isManagedInternalTempFile, CancellationToken ct)
     {
-        var item = await PropfindSingleAsync(remotePath, ct);
-        if (item == null || item.Type != FtpObjectType.File) return -2;
-        return item.Size;
+        var item = await PropfindSingleDetailedAsync(remotePath, ct);
+        if (item == null || !item.HasKnownResourceType || item.ListItem.Type != FtpObjectType.File) return -2;
+        return item.HasKnownContentLength ? item.ListItem.Size : -1;
     }
 
     public ValueTask DisposeAsync()
@@ -1696,13 +2021,44 @@ internal sealed class S3RemoteStorageClient : IRemoteStorageClient
     internal static string NormalizeEndpointHost(string rawHost)
         => WebDavRemoteStorageClient.NormalizeHostOnly(rawHost);
 
+    internal static bool IsSupportedS3KeySegmentSequence(string key, out string reason)
+    {
+        reason = "";
+        if (string.IsNullOrEmpty(key)) return true;
+        if (key.Contains("//", StringComparison.Ordinal))
+        {
+            reason = "連続スラッシュ (//) を含む S3 オブジェクトキーはパス表現の衝突を防ぐため直接操作できません";
+            return false;
+        }
+        string[] segs = key.Split('/');
+        foreach (string seg in segs)
+        {
+            if (seg is "." or "..")
+            {
+                reason = "'.' または '..' セグメントを含む S3 オブジェクトキーは安全のため直接操作できません";
+                return false;
+            }
+        }
+        return true;
+    }
+
+    internal static void ValidateS3ObjectKeySupported(string key, string displayPath)
+    {
+        if (!IsSupportedS3KeySegmentSequence(key, out string reason))
+        {
+            throw new RemoteProtocolRejectionException("400", $"{reason}: {displayPath}");
+        }
+    }
+
     internal static (string Bucket, string Key) SplitVirtualPath(string remotePath, string configuredBucket)
     {
         string exact = FtpTransferEngine.ValidateExactRemotePath(remotePath);
-        string trimmed = exact.TrimStart('/');
+        string trimmed = exact.StartsWith('/') ? exact[1..] : exact;
         if (!string.IsNullOrWhiteSpace(configuredBucket))
         {
-            return (configuredBucket.Trim().Trim('/'), trimmed);
+            string b = configuredBucket.Trim().Trim('/');
+            ValidateS3ObjectKeySupported(trimmed, exact);
+            return (b, trimmed);
         }
 
         if (string.IsNullOrEmpty(trimmed))
@@ -1715,7 +2071,10 @@ internal sealed class S3RemoteStorageClient : IRemoteStorageClient
         {
             return (trimmed, "");
         }
-        return (trimmed[..slash], trimmed[(slash + 1)..]);
+        string parsedBucket = trimmed[..slash];
+        string parsedKey = trimmed[(slash + 1)..];
+        ValidateS3ObjectKeySupported(parsedKey, exact);
+        return (parsedBucket, parsedKey);
     }
 
     internal static bool ShouldUsePathStyle(string endpointHost, int port, bool useHttps, string bucket, bool forcePathStyle)
@@ -1825,12 +2184,16 @@ internal sealed class S3RemoteStorageClient : IRemoteStorageClient
         foreach (var cp in doc.Descendants().Where(e => e.Name.LocalName == "CommonPrefixes"))
         {
             string? p = cp.Elements().FirstOrDefault(e => e.Name.LocalName == "Prefix")?.Value;
-            if (string.IsNullOrWhiteSpace(p)) continue;
-            string trimmed = p.TrimEnd('/');
+            if (string.IsNullOrEmpty(p)) continue;
+            string trimmed = p.EndsWith('/') ? p[..^1] : p;
+            if (string.IsNullOrEmpty(trimmed) || trimmed.EndsWith('/') || !IsSupportedS3KeySegmentSequence(trimmed, out _))
+            {
+                continue;
+            }
             string relName = !string.IsNullOrEmpty(normPrefix) && trimmed.StartsWith(normPrefix, StringComparison.Ordinal)
                 ? trimmed[normPrefix.Length..]
                 : trimmed;
-            if (string.IsNullOrEmpty(relName)) continue;
+            if (string.IsNullOrEmpty(relName) || relName.Contains('/')) continue;
 
             items.Add(new FtpListItem
             {
@@ -1847,6 +2210,7 @@ internal sealed class S3RemoteStorageClient : IRemoteStorageClient
             string? key = obj.Elements().FirstOrDefault(e => e.Name.LocalName == "Key")?.Value;
             if (string.IsNullOrEmpty(key)) continue;
             if (key.EndsWith('/')) continue;
+            if (!IsSupportedS3KeySegmentSequence(key, out _)) continue;
 
             string relName = !string.IsNullOrEmpty(normPrefix) && key.StartsWith(normPrefix, StringComparison.Ordinal)
                 ? key[normPrefix.Length..]
@@ -1920,7 +2284,7 @@ internal sealed class S3RemoteStorageClient : IRemoteStorageClient
         var http = _http ?? throw new IOException("Amazon S3 に接続されていません。");
         var (uri, canonicalPath) = BuildS3RequestTarget(_endpointHost, _info.Port, _useHttps, bucket, key, _info.S3ForcePathStyle, queryParams);
         using var req = new HttpRequestMessage(method, uri);
-        req.Headers.UserAgent.ParseAdd("FTPDX/0.9.0");
+        req.Headers.UserAgent.ParseAdd("FTPDX/0.9.2");
         if (content != null) req.Content = content;
 
         S3SigV4Signer.SignRequest(
@@ -2059,15 +2423,53 @@ internal sealed class S3RemoteStorageClient : IRemoteStorageClient
         return allItems.ToArray();
     }
 
-    private async Task<(bool Exists, long Size, DateTime ModifiedUtc)> HeadObjectAsync(string bucket, string key, CancellationToken ct)
+    private async Task<(bool Exists, long Size, DateTime ModifiedUtc, string ETag)> HeadObjectWithETagAsync(string bucket, string key, CancellationToken ct)
     {
-        if (string.IsNullOrEmpty(bucket) || string.IsNullOrEmpty(key)) return (false, -1, DateTime.MinValue);
+        if (string.IsNullOrEmpty(bucket) || string.IsNullOrEmpty(key)) return (false, -1, DateTime.MinValue, "");
         using var resp = await SendSignedAsync(HttpMethod.Head, bucket, key, null, S3SigV4Signer.EmptyPayloadSha256, null, null, HttpCompletionOption.ResponseHeadersRead, ct);
-        if (resp.StatusCode == HttpStatusCode.NotFound) return (false, -1, DateTime.MinValue);
+        if (resp.StatusCode == HttpStatusCode.NotFound) return (false, -1, DateTime.MinValue, "");
         await ThrowIfS3ErrorAsync(resp, $"{bucket}/{key}", ct);
         long sz = resp.Content.Headers.ContentLength ?? -1;
         DateTime mod = resp.Content.Headers.LastModified?.UtcDateTime ?? DateTime.MinValue;
-        return (true, sz, mod);
+        string etag = (resp.Headers.ETag?.Tag ?? "").Trim().Trim('"');
+        return (true, sz, mod, etag);
+    }
+
+    private async Task<(bool Exists, long Size, DateTime ModifiedUtc)> HeadObjectAsync(string bucket, string key, CancellationToken ct)
+    {
+        var (ex, sz, mod, _) = await HeadObjectWithETagAsync(bucket, key, ct);
+        return (ex, sz, mod);
+    }
+
+    internal static (bool Success, string ETag, string ErrorMessage) ParseCopyObjectResultXml(string xml)
+    {
+        if (string.IsNullOrWhiteSpace(xml))
+        {
+            return (false, "", "CopyObject 応答ボディが空です。");
+        }
+        try
+        {
+            var doc = XDocument.Parse(xml);
+            var root = doc.Root;
+            if (root == null) return (false, "", "CopyObject 応答 XML にルート要素がありません。");
+            if (string.Equals(root.Name.LocalName, "Error", StringComparison.OrdinalIgnoreCase) ||
+                doc.Descendants().Any(e => string.Equals(e.Name.LocalName, "Error", StringComparison.OrdinalIgnoreCase)))
+            {
+                string code = doc.Descendants().FirstOrDefault(e => e.Name.LocalName == "Code")?.Value?.Trim() ?? "UnknownError";
+                string msg = doc.Descendants().FirstOrDefault(e => e.Name.LocalName == "Message")?.Value?.Trim() ?? "";
+                return (false, "", $"{code}: {msg}".TrimEnd(':', ' '));
+            }
+            if (!string.Equals(root.Name.LocalName, "CopyObjectResult", StringComparison.OrdinalIgnoreCase))
+            {
+                return (false, "", $"予期しない CopyObject 応答ルート要素: {root.Name.LocalName}");
+            }
+            string etag = (doc.Descendants().FirstOrDefault(e => e.Name.LocalName == "ETag")?.Value ?? "").Trim().Trim('"');
+            return (true, etag, "");
+        }
+        catch (Exception ex)
+        {
+            return (false, "", $"CopyObject 応答 XML の解析に失敗しました: {ex.Message}");
+        }
     }
 
     private async Task<bool> PrefixHasAnyObjectAsync(string bucket, string dirKey, CancellationToken ct)
@@ -2189,7 +2591,13 @@ internal sealed class S3RemoteStorageClient : IRemoteStorageClient
         }
     }
 
-    private async Task CopySingleObjectStrictAsync(string srcBucket, string srcKey, string dstBucket, string dstKey, CancellationToken ct)
+    private async Task<long> CopySingleObjectStrictAsync(
+        string srcBucket,
+        string srcKey,
+        string dstBucket,
+        string dstKey,
+        long expectedSourceSize,
+        CancellationToken ct)
     {
         string copySource = $"/{S3SigV4Signer.AwsUrlEncode(srcBucket, true)}/{S3SigV4Signer.AwsUrlEncode(srcKey, false)}";
         var extra = new Dictionary<string, string>(StringComparer.Ordinal)
@@ -2202,19 +2610,56 @@ internal sealed class S3RemoteStorageClient : IRemoteStorageClient
         await ThrowIfS3ErrorAsync(copyResp, $"CopyObject {srcBucket}/{srcKey} -> {dstBucket}/{dstKey}", ct);
 
         string body = await copyResp.Content.ReadAsStringAsync(ct);
-        if (!string.IsNullOrWhiteSpace(body) && body.Contains("<Error>", StringComparison.OrdinalIgnoreCase))
+        var (xmlOk, copyETag, xmlErr) = ParseCopyObjectResultXml(body);
+        if (!xmlOk)
         {
-            throw new IOException($"Amazon S3 CopyObject が内部エラーを返しました: {srcBucket}/{srcKey} -> {dstBucket}/{dstKey}");
+            throw new IOException($"Amazon S3 CopyObject 検証に失敗しました ({xmlErr}): {srcBucket}/{srcKey} -> {dstBucket}/{dstKey}");
         }
 
-        var (dstExists, _, _) = await HeadObjectAsync(dstBucket, dstKey, ct);
+        var (dstExists, dstSize, _, dstETag) = await HeadObjectWithETagAsync(dstBucket, dstKey, ct);
         if (!dstExists)
         {
             throw new IOException($"Amazon S3 コピー後の移動先オブジェクトを確認できませんでした: {dstBucket}/{dstKey}");
         }
+        if (expectedSourceSize >= 0 && dstSize >= 0 && dstSize != expectedSourceSize)
+        {
+            throw new IOException($"Amazon S3 コピー後のサイズ不一致を検知しました (元={expectedSourceSize} B / 先={dstSize} B): {dstBucket}/{dstKey}");
+        }
+        if (!string.IsNullOrEmpty(copyETag) && !string.IsNullOrEmpty(dstETag) &&
+            !string.Equals(copyETag, dstETag, StringComparison.OrdinalIgnoreCase))
+        {
+            throw new IOException($"Amazon S3 コピー後の ETag 不一致を検知しました: {dstBucket}/{dstKey}");
+        }
+        return dstSize;
     }
 
-    public async Task RenameAsync(string oldRemotePath, string newRemotePath, CancellationToken ct)
+    internal static bool ResolveS3RenameTargetIsDirectory(bool? requestedIsDirectory, bool hasSingleObject, bool hasVirtualFolderPrefix, string displayPath)
+    {
+        if (requestedIsDirectory == false)
+        {
+            if (!hasSingleObject)
+            {
+                throw new RemoteProtocolRejectionException("404", $"移動元の S3 オブジェクトが見つかりません: {displayPath}");
+            }
+            return false;
+        }
+        if (requestedIsDirectory == true)
+        {
+            return true;
+        }
+        if (hasSingleObject && hasVirtualFolderPrefix)
+        {
+            throw new RemoteProtocolRejectionException("409",
+                $"S3 上に同名のオブジェクトと仮想フォルダが共存しているため対象種別を特定できず改名を安全中止しました: {displayPath}");
+        }
+        if (!hasSingleObject && !hasVirtualFolderPrefix)
+        {
+            throw new RemoteProtocolRejectionException("404", $"移動元の S3 オブジェクトまたはフォルダが見つかりません: {displayPath}");
+        }
+        return !hasSingleObject;
+    }
+
+    public async Task RenameAsync(string oldRemotePath, string newRemotePath, CancellationToken ct, bool? isDirectory = null)
     {
         var (srcBucket, srcKey) = SplitVirtualPath(oldRemotePath, _configuredBucket);
         var (dstBucket, dstKey) = SplitVirtualPath(newRemotePath, _configuredBucket);
@@ -2224,19 +2669,58 @@ internal sealed class S3RemoteStorageClient : IRemoteStorageClient
             throw new RemoteProtocolRejectionException("400", $"S3 オブジェクトの移動元または移動先が不正です: {oldRemotePath} -> {newRemotePath}");
         }
 
-        var (isSingleObject, _, _) = await HeadObjectAsync(srcBucket, srcKey, ct);
-        if (isSingleObject)
+        bool treatAsDirectory;
+        long singleObjectSize = -1;
+        if (isDirectory == false)
         {
-            await CopySingleObjectStrictAsync(srcBucket, srcKey, dstBucket, dstKey, ct);
-            await DeleteFileAsync(oldRemotePath, ct);
+            var (exists, sz, _) = await HeadObjectAsync(srcBucket, srcKey, ct);
+            treatAsDirectory = ResolveS3RenameTargetIsDirectory(false, exists, hasVirtualFolderPrefix: false, oldRemotePath);
+            singleObjectSize = sz;
+        }
+        else if (isDirectory == true)
+        {
+            treatAsDirectory = true;
+        }
+        else
+        {
+            var (hasObj, sz, _) = await HeadObjectAsync(srcBucket, srcKey, ct);
+            bool hasPrefix = await PrefixHasAnyObjectAsync(srcBucket, srcKey, ct);
+            treatAsDirectory = ResolveS3RenameTargetIsDirectory(null, hasObj, hasPrefix, oldRemotePath);
+            singleObjectSize = sz;
+        }
+
+        if (!treatAsDirectory)
+        {
+            long verifiedDstSize = await CopySingleObjectStrictAsync(srcBucket, srcKey, dstBucket, dstKey, singleObjectSize, ct);
+            try
+            {
+                await DeleteFileAsync(oldRemotePath, ct);
+            }
+            catch (OperationCanceledException) { throw; }
+            catch (Exception delEx)
+            {
+                throw new RemoteRenameCopySucceededDeleteFailedException(
+                    oldRemotePath,
+                    newRemotePath,
+                    verifiedDstSize,
+                    $"S3 コピー完了後の移動元オブジェクト削除に失敗しました ({oldRemotePath} -> {newRemotePath}): {delEx.Message}",
+                    delEx);
+            }
             return;
         }
 
-        // フォルダ(プレフィックス)の改名: 配下すべてのオブジェクトを安全コピー・検証した後に元オブジェクトを削除する
         string srcPrefix = srcKey.EndsWith('/') ? srcKey : srcKey + "/";
         string dstPrefix = dstKey.EndsWith('/') ? dstKey : dstKey + "/";
+
+        // P2-05 (v0.9.2): フォルダ改名先プレフィックスに既存オブジェクト／同名オブジェクトがないことを二重検証
+        var (dstFileCollision, _, _) = await HeadObjectAsync(dstBucket, dstKey, ct);
+        if (dstFileCollision || await PrefixHasAnyObjectAsync(dstBucket, dstKey, ct))
+        {
+            throw new RemoteProtocolRejectionException("409", $"改名先の S3 パスに既にオブジェクトまたはフォルダが存在するため中止しました: {newRemotePath}");
+        }
+
         string? continuationToken = null;
-        var keysToMove = new List<string>();
+        var keysToMove = new List<(string Key, long Size)>();
         while (true)
         {
             ct.ThrowIfCancellationRequested();
@@ -2251,9 +2735,17 @@ internal sealed class S3RemoteStorageClient : IRemoteStorageClient
             await ThrowIfS3ErrorAsync(resp, oldRemotePath, ct);
             string xml = await resp.Content.ReadAsStringAsync(ct);
             var doc = XDocument.Parse(xml);
-            foreach (var kElem in doc.Descendants().Where(e => e.Name.LocalName == "Key"))
+            foreach (var objEl in doc.Descendants().Where(e => e.Name.LocalName == "Contents"))
             {
-                if (!string.IsNullOrEmpty(kElem.Value)) keysToMove.Add(kElem.Value);
+                string? kVal = objEl.Elements().FirstOrDefault(e => e.Name.LocalName == "Key")?.Value;
+                if (string.IsNullOrEmpty(kVal)) continue;
+                long kSz = -1;
+                string? szStr = objEl.Elements().FirstOrDefault(e => e.Name.LocalName == "Size")?.Value?.Trim();
+                if (!string.IsNullOrWhiteSpace(szStr) && long.TryParse(szStr, NumberStyles.Integer, CultureInfo.InvariantCulture, out long parsedSz))
+                {
+                    kSz = parsedSz;
+                }
+                keysToMove.Add((kVal, kSz));
             }
             bool isTrunc = string.Equals(doc.Descendants().FirstOrDefault(e => e.Name.LocalName == "IsTruncated")?.Value?.Trim(), "true", StringComparison.OrdinalIgnoreCase);
             continuationToken = doc.Descendants().FirstOrDefault(e => e.Name.LocalName == "NextContinuationToken")?.Value;
@@ -2262,19 +2754,27 @@ internal sealed class S3RemoteStorageClient : IRemoteStorageClient
 
         if (keysToMove.Count == 0)
         {
-            throw new RemoteProtocolRejectionException("404", $"移動元の S3 オブジェクトまたはフォルダが見つかりません: {oldRemotePath}");
+            throw new RemoteProtocolRejectionException("404", $"移動元の S3 仮想フォルダが見つかりません: {oldRemotePath}");
         }
 
-        var distinctKeys = keysToMove.Distinct(StringComparer.Ordinal).ToList();
-        foreach (string k in distinctKeys)
+        var distinctKeys = keysToMove
+            .GroupBy(x => x.Key, StringComparer.Ordinal)
+            .Select(g => g.First())
+            .ToList();
+        foreach (var (k, _) in distinctKeys)
+        {
+            string checkKey = k.EndsWith('/') ? k[..^1] : k;
+            ValidateS3ObjectKeySupported(checkKey, $"/{srcBucket}/{k}");
+        }
+        foreach (var (k, kSz) in distinctKeys)
         {
             ct.ThrowIfCancellationRequested();
             string suffix = k.StartsWith(srcPrefix, StringComparison.Ordinal) ? k[srcPrefix.Length..] : k;
             string targetKey = dstPrefix + suffix;
-            await CopySingleObjectStrictAsync(srcBucket, k, dstBucket, targetKey, ct);
+            await CopySingleObjectStrictAsync(srcBucket, k, dstBucket, targetKey, kSz, ct);
         }
 
-        foreach (string k in distinctKeys)
+        foreach (var (k, _) in distinctKeys)
         {
             ct.ThrowIfCancellationRequested();
             using var delResp = await SendSignedAsync(HttpMethod.Delete, srcBucket, k, null, S3SigV4Signer.EmptyPayloadSha256, null, null, HttpCompletionOption.ResponseHeadersRead, ct);

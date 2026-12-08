@@ -9200,6 +9200,17 @@ public sealed class SafetyAndRecoveryTests : IDisposable
         var s3InfoA = new FtpConnectionInfo("s3.ap-northeast-1.amazonaws.com", 443, "AKIA1", "sec", EncryptionOption.AmazonS3, S3Bucket: "bucket-a", S3Region: "ap-northeast-1");
         var s3InfoB = new FtpConnectionInfo("s3.ap-northeast-1.amazonaws.com", 443, "AKIA1", "sec", EncryptionOption.AmazonS3, S3Bucket: "bucket-b", S3Region: "ap-northeast-1");
 
+        var siteKeys = new[]
+        {
+            FtpTransferEngine.BuildSiteKey(ftpInfo),
+            FtpTransferEngine.BuildSiteKey(sftpInfo),
+            FtpTransferEngine.BuildSiteKey(davInfoA),
+            FtpTransferEngine.BuildSiteKey(davInfoB),
+            FtpTransferEngine.BuildSiteKey(s3InfoA),
+            FtpTransferEngine.BuildSiteKey(s3InfoB)
+        };
+        Assert.Equal(6, siteKeys.Distinct(StringComparer.Ordinal).Count());
+
         var keys = new[]
         {
             FtpTransferEngine.BuildResourceKey(ftpInfo),
@@ -9209,7 +9220,17 @@ public sealed class SafetyAndRecoveryTests : IDisposable
             FtpTransferEngine.BuildResourceKey(s3InfoA),
             FtpTransferEngine.BuildResourceKey(s3InfoB)
         };
-        Assert.Equal(6, keys.Distinct(StringComparer.Ordinal).Count());
+        // P1-02 (v0.9.1): FTP / SFTP / WebDAV / S3 are distinct, while same WebDAV/S3 server shares ResourceKey
+        // and distinguishes different basePaths/buckets via ToCanonicalRemotePath!
+        Assert.Equal(4, keys.Distinct(StringComparer.Ordinal).Count());
+        Assert.Equal(keys[2], keys[3]);
+        Assert.Equal(keys[4], keys[5]);
+        Assert.NotEqual(
+            FtpTransferEngine.ToCanonicalRemotePath(davInfoA, "/app/config.php"),
+            FtpTransferEngine.ToCanonicalRemotePath(davInfoB, "/app/config.php"));
+        Assert.NotEqual(
+            FtpTransferEngine.ToCanonicalRemotePath(s3InfoA, "/app/config.json"),
+            FtpTransferEngine.ToCanonicalRemotePath(s3InfoB, "/app/config.json"));
         Assert.Equal("storage.example.com|21|alice", keys[0]); // FTP key stays 100% backwards-compatible!
         Assert.Equal("storage.example.com|21|alice|2", FtpTransferEngine.BuildSiteKey(ftpInfo));
         Assert.StartsWith("sftp:", keys[1]);
@@ -9372,6 +9393,643 @@ public sealed class SafetyAndRecoveryTests : IDisposable
         Assert.StartsWith("SHA256:", fp);
         Assert.DoesNotContain("=", fp);
         Assert.Equal(7 + 43, fp.Length); // "SHA256:" + 43 unpadded base64 chars for 32-byte SHA-256
+    }
+
+    [Fact]
+    public void S3Rename_DistinguishesFileAndVirtualFolderStrictly_AndRejectsAmbiguousCoexistence()
+    {
+        // P1-01 (v0.9.1): S3 object "report" and virtual folder "report/" can coexist!
+        // - Explicitly renaming folder (requestedIsDirectory: true) MUST target folder even when object "report" exists!
+        Assert.True(S3RemoteStorageClient.ResolveS3RenameTargetIsDirectory(
+            requestedIsDirectory: true, hasSingleObject: true, hasVirtualFolderPrefix: true, "/report"));
+
+        // - Explicitly renaming file (requestedIsDirectory: false) MUST target file only!
+        Assert.False(S3RemoteStorageClient.ResolveS3RenameTargetIsDirectory(
+            requestedIsDirectory: false, hasSingleObject: true, hasVirtualFolderPrefix: true, "/report"));
+
+        // - Explicitly renaming file when only folder exists MUST fail 404 (never fall back to moving folder!)
+        var exNotFound = Assert.Throws<RemoteProtocolRejectionException>(() =>
+            S3RemoteStorageClient.ResolveS3RenameTargetIsDirectory(
+                requestedIsDirectory: false, hasSingleObject: false, hasVirtualFolderPrefix: true, "/report"));
+        Assert.Equal("404", exNotFound.StatusCode);
+
+        // - Unspecified kind (null) when BOTH object and virtual folder exist MUST fail closed with 409!
+        var exAmbig = Assert.Throws<RemoteProtocolRejectionException>(() =>
+            S3RemoteStorageClient.ResolveS3RenameTargetIsDirectory(
+                requestedIsDirectory: null, hasSingleObject: true, hasVirtualFolderPrefix: true, "/report"));
+        Assert.Equal("409", exAmbig.StatusCode);
+    }
+
+    [Fact]
+    public void MultiProtocol_SamePhysicalFileAcrossDifferentS3BucketOrWebDavBasePath_SharesRecoveryAndExclusion()
+    {
+        // P1-02 (v0.9.1):
+        // 1) S3: Bucket-pinned ("prod" + "/app/config.json") vs Root multi-bucket ("" + "/prod/app/config.json")
+        var s3Pinned = new FtpConnectionInfo("s3.ap-northeast-1.amazonaws.com", 443, "AKIA1", "sec", EncryptionOption.AmazonS3, S3Bucket: "prod", S3Region: "ap-northeast-1");
+        var s3Root = new FtpConnectionInfo("s3.ap-northeast-1.amazonaws.com", 443, "AKIA1", "sec", EncryptionOption.AmazonS3, S3Bucket: "", S3Region: "ap-northeast-1");
+
+        Assert.Equal(FtpTransferEngine.BuildResourceKey(s3Pinned), FtpTransferEngine.BuildResourceKey(s3Root));
+        Assert.NotEqual(FtpTransferEngine.BuildSiteKey(s3Pinned), FtpTransferEngine.BuildSiteKey(s3Root));
+
+        string s3CanonA = FtpTransferEngine.ToCanonicalRemotePath(s3Pinned, "/app/config.json");
+        string s3CanonB = FtpTransferEngine.ToCanonicalRemotePath(s3Root, "/prod/app/config.json");
+        Assert.Equal("/prod/app/config.json", s3CanonA);
+        Assert.Equal(s3CanonA, s3CanonB);
+
+        Assert.True(FtpTransferEngine.TryToVirtualRemotePath(s3Pinned, s3CanonB, out string virtPinned));
+        Assert.Equal("/app/config.json", virtPinned);
+        Assert.True(FtpTransferEngine.TryToVirtualRemotePath(s3Root, s3CanonA, out string virtRoot));
+        Assert.Equal("/prod/app/config.json", virtRoot);
+
+        // Unrelated bucket ("staging") is cleanly out of scope for s3Pinned!
+        Assert.False(FtpTransferEngine.TryToVirtualRemotePath(s3Pinned, "/staging/app/config.json", out _));
+
+        // Register recovery entry via s3Pinned -> MUST block s3Root on /prod/app/config.json!
+        string s3ResKey = FtpTransferEngine.BuildResourceKey(s3Pinned);
+        var entryS3 = new UploadJournalEntry
+        {
+            Id = "p102-s3-cross-mode",
+            ResourceKey = s3ResKey,
+            SiteKey = FtpTransferEngine.BuildSiteKey(s3Pinned),
+            Host = s3Pinned.Host,
+            Port = s3Pinned.Port,
+            User = s3Pinned.User,
+            RemotePath = s3CanonA,
+            State = UploadJournalState.ManualReviewRequired
+        };
+        UploadRecoveryJournal.RegisterNewStrict(entryS3);
+        Assert.NotNull(UploadRecoveryJournal.FindBlockingEntryForResourcePath(FtpTransferEngine.BuildResourceKey(s3Root), s3CanonB));
+        UploadRecoveryJournal.RemoveStrict(entryS3.Id);
+
+        // 2) WebDAV: basePath="/dav" + "/app/config.php" vs basePath="/dav/app" + "/config.php"
+        var davA = new FtpConnectionInfo("dav.example.com", 443, "alice", "pw", EncryptionOption.WebDavHttps, WebDavBasePath: "/dav");
+        var davB = new FtpConnectionInfo("dav.example.com", 443, "alice", "pw", EncryptionOption.WebDavHttps, WebDavBasePath: "/dav/app");
+
+        Assert.Equal(FtpTransferEngine.BuildResourceKey(davA), FtpTransferEngine.BuildResourceKey(davB));
+        Assert.NotEqual(FtpTransferEngine.BuildSiteKey(davA), FtpTransferEngine.BuildSiteKey(davB));
+
+        string davCanonA = FtpTransferEngine.ToCanonicalRemotePath(davA, "/app/config.php");
+        string davCanonB = FtpTransferEngine.ToCanonicalRemotePath(davB, "/config.php");
+        Assert.Equal("/dav/app/config.php", davCanonA);
+        Assert.Equal(davCanonA, davCanonB);
+
+        Assert.True(FtpTransferEngine.TryToVirtualRemotePath(davB, davCanonA, out string virtDavB));
+        Assert.Equal("/config.php", virtDavB);
+        Assert.False(FtpTransferEngine.TryToVirtualRemotePath(davB, "/dav/other/file.php", out _));
+    }
+
+    [Fact]
+    public async Task S3CopySucceededDeleteFailed_NeverMisclassifiedAsUnswappedAndParsesCopyObjectXmlStrictly()
+    {
+        // P2-03 (v0.9.1):
+        // Part A: Structured CopyObject XML validation
+        var (okGood, etagGood, _) = S3RemoteStorageClient.ParseCopyObjectResultXml(
+            """<CopyObjectResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><ETag>"9b2cf535f27731c974343645a3985328"</ETag></CopyObjectResult>""");
+        Assert.True(okGood);
+        Assert.Equal("9b2cf535f27731c974343645a3985328", etagGood);
+
+        var (okErr, _, errMsg) = S3RemoteStorageClient.ParseCopyObjectResultXml(
+            """<Error><Code>InternalError</Code><Message>Copy failed midway</Message></Error>""");
+        Assert.False(okErr);
+        Assert.Contains("InternalError", errMsg);
+
+        // Part B: Direct swap on S3 throws RemoteRenameCopySucceededDeleteFailedException (MAIN already copied, TEMP delete failed) ->
+        // MUST NOT fall back to old-file staging, MUST attempt temp cleanup, and if cleanup still fails, record TempPendingCleanup!
+        string upRoot = Path.Combine(_tempRoot, "p203_s3_copy_del");
+        Directory.CreateDirectory(upRoot);
+        string localSrc = Path.Combine(upRoot, "app.json");
+        File.WriteAllText(localSrc, "NEW_S3_DATA", new UTF8Encoding(false));
+        var s3Conn = new FtpConnectionInfo("s3.ap-northeast-1.amazonaws.com", 443, "AKIA1", "sec", EncryptionOption.AmazonS3, S3Bucket: "prod", S3Region: "ap-northeast-1");
+        string s3ResKey = FtpTransferEngine.BuildResourceKey(s3Conn);
+
+        int renameCalls = 0;
+        int tempDeleteAttempts = 0;
+        var ops = new FtpTransferEngine.SafeUploadRemoteOps
+        {
+            GetInitialOriginalSizeAsync = (_, _) => Task.FromResult(50L),
+            UploadTempAsync = (_, _, _) => Task.FromResult(FtpStatus.Success),
+            VerifyUploadedTempSizeAsync = (_, _, _) => Task.FromResult(11L),
+            CheckMainExistsAsync = (_, _) => Task.FromResult(RemoteFileExistence.Exists),
+            CheckTempExistsAsync = (_, _) => Task.FromResult(RemoteFileExistence.Exists),
+            RenameAsync = (src, dst, _) =>
+            {
+                renameCalls++;
+                throw new RemoteRenameCopySucceededDeleteFailedException(src, dst, 11L, "Simulated S3 delete failure after verified copy");
+            },
+            VerifyDirectSwapOutcomeAsync = (_, _, _) => throw new InvalidOperationException("Should not treat verified copy as ambiguous!"),
+            EnsureConnectedAsync = _ => Task.CompletedTask,
+            GetVerifiedRemoteSizeAsync = (_, _) => Task.FromResult(50L),
+            ConfirmOldStagedAsync = (_, _) => Task.FromResult(OldStageConfirmation.ConfirmedNotStaged),
+            DeleteOldAndVerifyGoneAsync = (_, _) => Task.FromResult(true),
+            TryRollbackOldAsync = (_, _, _) => Task.FromResult(RollbackOutcome.Restored),
+            IsMainConfirmedPresentAsync = _ => Task.FromResult(true),
+            TryDeleteTempWithReconnectAsync = _ => { tempDeleteAttempts++; return Task.FromResult(false); }
+        };
+
+        var outcome = await FtpTransferEngine.ExecuteSafeUploadCoreAsync(
+            s3Conn, "sess_p203_s3", localSrc, "/app.json", 11, ops, null, _ => { }, CancellationToken.None);
+
+        Assert.Equal(SafeUploadOutcome.Completed, outcome);
+        Assert.Equal(1, renameCalls); // NEVER fell back to old-file staging!
+        Assert.Equal(1, tempDeleteAttempts);
+        var journalEntries = UploadRecoveryJournal.LoadForResourceStrict(s3ResKey);
+        Assert.Single(journalEntries);
+        Assert.Equal(UploadJournalState.TempPendingCleanup, journalEntries[0].State);
+        Assert.Equal("/prod/app.json", journalEntries[0].RemotePath);
+        UploadRecoveryJournal.RemoveStrict(journalEntries[0].Id);
+    }
+
+    [Fact]
+    public void WebDav_MultiStatus207PartialFailureAndMissingPropstat_AreRejectedOrMarkedUnknownStrictly()
+    {
+        // P2-04 (v0.9.1):
+        // 1) 207 Multi-Status containing 403 Forbidden or 423 Locked MUST throw RemoteProtocolRejectionException!
+        string partialFailXml = """
+            <?xml version="1.0" encoding="utf-8"?>
+            <d:multistatus xmlns:d="DAV:">
+              <d:response>
+                <d:href>/dav/dir/file1.txt</d:href>
+                <d:status>HTTP/1.1 200 OK</d:status>
+              </d:response>
+              <d:response>
+                <d:href>/dav/dir/file2.txt</d:href>
+                <d:status>HTTP/1.1 423 Locked</d:status>
+              </d:response>
+            </d:multistatus>
+            """;
+        var rejEx = Assert.Throws<RemoteProtocolRejectionException>(() =>
+            WebDavRemoteStorageClient.ValidateMultiStatusMutationResponse(partialFailXml, "DELETE /dir"));
+        Assert.Equal("423", rejEx.StatusCode);
+
+        // 2) PROPFIND with only 404 propstat MUST NOT fall back to non-200 prop and fabricate a file!
+        string only404PropstatXml = """
+            <?xml version="1.0" encoding="utf-8"?>
+            <d:multistatus xmlns:d="DAV:">
+              <d:response>
+                <d:href>/dav/missing.txt</d:href>
+                <d:propstat>
+                  <d:prop><d:resourcetype/><d:getcontentlength/></d:prop>
+                  <d:status>HTTP/1.1 404 Not Found</d:status>
+                </d:propstat>
+              </d:response>
+            </d:multistatus>
+            """;
+        var detailed404 = WebDavRemoteStorageClient.ParsePropfindDetailedXml(only404PropstatXml, "/dav", "/missing.txt", includeSelf: true);
+        Assert.Single(detailed404);
+        Assert.Equal(404, detailed404[0].ResponseStatusCode);
+        Assert.False(detailed404[0].HasKnownResourceType);
+
+        // 3) PROPFIND 200 OK missing resourcetype & getcontentlength MUST mark HasKnownResourceType=false & HasKnownContentLength=false (NOT 0-byte regular file!)
+        string missingAttrsXml = """
+            <?xml version="1.0" encoding="utf-8"?>
+            <d:multistatus xmlns:d="DAV:">
+              <d:response>
+                <d:href>/dav/opaque</d:href>
+                <d:propstat>
+                  <d:prop><d:getlastmodified>Tue, 08 Dec 2026 12:00:00 GMT</d:getlastmodified></d:prop>
+                  <d:status>HTTP/1.1 200 OK</d:status>
+                </d:propstat>
+              </d:response>
+            </d:multistatus>
+            """;
+        var detailedOpaque = WebDavRemoteStorageClient.ParsePropfindDetailedXml(missingAttrsXml, "/dav", "/opaque", includeSelf: true);
+        Assert.Single(detailedOpaque);
+        Assert.True(detailedOpaque[0].IsExactRequestedSelf);
+        Assert.False(detailedOpaque[0].HasKnownResourceType);
+        Assert.False(detailedOpaque[0].HasKnownContentLength);
+        Assert.Equal(-1L, detailedOpaque[0].ListItem.Size);
+    }
+
+    [Fact]
+    public void SftpKnownHostsStore_CorruptStoreFailsClosedAndConcurrentRegistrationNeverOverwritesExistingKey()
+    {
+        // P2-05 (v0.9.1):
+        string dir = Path.Combine(_tempRoot, "p205_sftp_store");
+        Directory.CreateDirectory(dir);
+        SftpKnownHostsStore.DirectoryOverride = dir;
+
+        // 1) Corrupt JSON store MUST NOT silently behave like an empty store!
+        File.WriteAllText(SftpKnownHostsStore.FilePath, "{ CORRUPT_JSON !!!", new UTF8Encoding(false));
+        bool promptCalledOnCorrupt = false;
+        bool okCorrupt = SftpKnownHostsStore.VerifyOrTrust(
+            "sftp.example.com", 22, "ssh-ed25519", "SHA256:aaa", allowUntrusted: false,
+            _ => { promptCalledOnCorrupt = true; return true; },
+            out string corruptReason);
+        Assert.False(okCorrupt);
+        Assert.False(promptCalledOnCorrupt); // Never treat corrupt store as first-time TOFU!
+        Assert.NotEmpty(corruptReason);
+
+        // 2) Concurrent first-time registration race: Process A registers key1 while Process B is confirming key2 ->
+        //    TryTrustIfUnchanged MUST reject key2 and preserve key1!
+        File.Delete(SftpKnownHostsStore.FilePath);
+        const string key1 = "SHA256:FIRST_PROC_KEY_111";
+        const string key2 = "SHA256:SECOND_PROC_MITM_222";
+
+        bool okRace = SftpKnownHostsStore.VerifyOrTrust(
+            "race.example.com", 22, "ssh-ed25519", key2, allowUntrusted: false,
+            _ =>
+            {
+                // Simulate Process A winning the race and trusting key1 while Process B's dialog is open!
+                SftpKnownHostsStore.Trust("race.example.com", 22, "ssh-ed25519", key1);
+                return true;
+            },
+            out string raceReason);
+
+        Assert.False(okRace);
+        Assert.Contains(key1, raceReason);
+        Assert.Contains(key2, raceReason);
+        Assert.Equal(key1, SftpKnownHostsStore.GetAll().Single().FingerprintSha256);
+    }
+
+    [Fact]
+    public void WebDavAuth_NeverEnablesPreemptiveBasicAfterDigestOrSuccessResponse()
+    {
+        // P2-06 (v0.9.1):
+        // - 200 OK / 207 Multi-Status (even with NO WWW-Authenticate header, e.g. after Digest auth succeeded) -> MUST NOT enable Basic!
+        Assert.False(WebDavRemoteStorageClient.ShouldEnablePreemptiveBasicAuth(
+            System.Net.HttpStatusCode.OK, Array.Empty<string>(), hasCredentials: true));
+        Assert.False(WebDavRemoteStorageClient.ShouldEnablePreemptiveBasicAuth(
+            (System.Net.HttpStatusCode)207, Array.Empty<string>(), hasCredentials: true));
+
+        // - 401 offering Digest (or Basic+Digest) -> MUST NOT enable preemptive Basic!
+        Assert.False(WebDavRemoteStorageClient.ShouldEnablePreemptiveBasicAuth(
+            System.Net.HttpStatusCode.Unauthorized, new[] { "Digest" }, hasCredentials: true));
+        Assert.False(WebDavRemoteStorageClient.ShouldEnablePreemptiveBasicAuth(
+            System.Net.HttpStatusCode.Unauthorized, new[] { "Basic", "Digest" }, hasCredentials: true));
+
+        // - 401 offering ONLY Basic with credentials -> enables preemptive Basic
+        Assert.True(WebDavRemoteStorageClient.ShouldEnablePreemptiveBasicAuth(
+            System.Net.HttpStatusCode.Unauthorized, new[] { "Basic" }, hasCredentials: true));
+    }
+
+    [Fact]
+    public void FfftpIniMigrator_ExportToIni_ExcludesNonFtpProtocolsAndReportsSkippedBookmarks()
+    {
+        // P2-07 (v0.9.1):
+        string iniPath = Path.Combine(_tempRoot, "p207_mixed_export.ini");
+        var mixed = new List<FtpBookmark>
+        {
+            new() { Name = "MyFTP", Host = "ftp.example.com", Port = 21, User = "u", Encryption = EncryptionOption.ExplicitFtps },
+            new() { Name = "MySFTP", Host = "sftp.example.com", Port = 22, User = "u", Encryption = EncryptionOption.Sftp, SftpPrivateKeyPath = @"C:\keys\id_ed25519" },
+            new() { Name = "MyWebDAV", Host = "dav.example.com", Port = 443, User = "u", Encryption = EncryptionOption.WebDavHttps, WebDavBasePath = "/dav" },
+            new() { Name = "MyS3", Host = "s3.ap-northeast-1.amazonaws.com", Port = 443, User = "AKIA", Encryption = EncryptionOption.AmazonS3, S3Bucket = "prod" }
+        };
+
+        var res = FfftpIniMigrator.ExportToIni(iniPath, mixed, includePasswords: false);
+        Assert.Equal(1, res.ExportedCount);
+        Assert.Equal(3, res.SkippedNonFtpCount);
+        Assert.Equal(3, res.SkippedBookmarkNames.Count);
+
+        var reimported = FfftpIniMigrator.ImportFromIni(iniPath);
+        Assert.Single(reimported.Bookmarks);
+        Assert.Equal("MyFTP", reimported.Bookmarks[0].Name);
+        Assert.Equal(EncryptionOption.ExplicitFtps, reimported.Bookmarks[0].Encryption);
+
+        // Exporting ONLY non-FTP bookmarks MUST throw InvalidOperationException rather than silently converting to FTP Auto!
+        string onlyNonFtpPath = Path.Combine(_tempRoot, "p207_non_ftp_only.ini");
+        Assert.Throws<InvalidOperationException>(() =>
+            FfftpIniMigrator.ExportToIni(onlyNonFtpPath, mixed.Skip(1).ToList(), includePasswords: false));
+        Assert.False(File.Exists(onlyNonFtpPath));
+    }
+
+    [Fact]
+    public void S3Keys_ConsecutiveSlashesAndDotSegments_AreNeverSilentlyMergedOrConverted()
+    {
+        // P2-08 (v0.9.1):
+        // 1) SplitVirtualPath explicitly rejects keys with "//" or ".." segments instead of silently collapsing them
+        Assert.Throws<RemoteProtocolRejectionException>(() =>
+            S3RemoteStorageClient.SplitVirtualPath("/data//file.csv", "prod"));
+        Assert.Throws<RemoteProtocolRejectionException>(() =>
+            S3RemoteStorageClient.SplitVirtualPath("/data/../secret.csv", "prod"));
+
+        // 2) ParseListObjectsV2Xml MUST NOT turn "data//" into "data" via TrimEnd('/')!
+        string xml = """
+            <ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+              <Name>prod</Name>
+              <IsTruncated>false</IsTruncated>
+              <CommonPrefixes><Prefix>data/</Prefix></CommonPrefixes>
+              <CommonPrefixes><Prefix>data//</Prefix></CommonPrefixes>
+              <Contents><Key>data//hidden.csv</Key><Size>12</Size><LastModified>2026-12-09T00:00:00.000Z</LastModified></Contents>
+              <Contents><Key>normal.csv</Key><Size>34</Size><LastModified>2026-12-09T00:00:00.000Z</LastModified></Contents>
+            </ListBucketResult>
+            """;
+        var (items, _, _) = S3RemoteStorageClient.ParseListObjectsV2Xml(xml, "prod", "", includeBucketInFullName: false);
+        Assert.Equal(2, items.Count);
+        Assert.Single(items, x => x.Name == "data" && x.Type == FtpObjectType.Directory);
+        Assert.Single(items, x => x.Name == "normal.csv" && x.Type == FtpObjectType.File);
+    }
+
+    [Fact]
+    public async Task SafeUploadCore_RemoteArchive_RechecksMainSizeAfterArchiveReservationAndUpdatesRollbackSize()
+    {
+        // P2-09 (v0.9.1):
+        // Before archive reservation, MAIN is 100B. During archive reservation (mkdir/check), an external process updates MAIN to 250B!
+        // Post-reservation recheck MUST detect 250B, invoke EnsureBackupMatchesSizeBeforeStagingAsync with 250B,
+        // update journal.OriginalSize to 250B, and pass 250B to TryRollbackOldAsync if final swap fails!
+        string upRoot = Path.Combine(_tempRoot, "p209_post_reserve_recheck");
+        Directory.CreateDirectory(upRoot);
+        string localSrc = Path.Combine(upRoot, "site.php");
+        File.WriteAllText(localSrc, "NEW_CONTENT", new UTF8Encoding(false));
+        var conn = new FtpConnectionInfo("ftp.example.com", 21, "u", "p");
+        string resKey = FtpTransferEngine.BuildResourceKey(conn);
+
+        bool archivePrepared = false;
+        bool mainMovedOut = false;
+        int renameCalls = 0;
+        var backupCheckedSizes = new List<long>();
+        long observedRollbackOrigSize = -1;
+
+        var ops = new FtpTransferEngine.SafeUploadRemoteOps
+        {
+            GetInitialOriginalSizeAsync = (_, _) => Task.FromResult(100L),
+            UploadTempAsync = (_, _, _) => Task.FromResult(FtpStatus.Success),
+            VerifyUploadedTempSizeAsync = (_, _, _) => Task.FromResult(11L),
+            CheckMainExistsAsync = (_, _) => Task.FromResult(mainMovedOut ? RemoteFileExistence.NotFound : RemoteFileExistence.Exists),
+            CheckTempExistsAsync = (_, _) => Task.FromResult(RemoteFileExistence.Exists),
+            EnsureRemoteDirectoryAsync = (_, _) =>
+            {
+                archivePrepared = true; // External update to 250B happens while preparing archive dir!
+                return Task.FromResult(true);
+            },
+            CheckArchiveTargetExistsAsync = (_, _, _) => Task.FromResult(RemoteFileExistence.NotFound),
+            GetVerifiedRemoteSizeAsync = (_, _) => Task.FromResult(archivePrepared ? 250L : 100L),
+            EnsureBackupMatchesSizeBeforeStagingAsync = (liveSz, _) =>
+            {
+                backupCheckedSizes.Add(liveSz);
+                return Task.FromResult((RemoteFileExistence.Exists, liveSz));
+            },
+            RenameAsync = (src, dst, _) =>
+            {
+                renameCalls++;
+                if (renameCalls == 1)
+                {
+                    mainMovedOut = true;
+                    return Task.CompletedTask; // MAIN (250B) -> trash succeeds
+                }
+                throw new IOException("Simulated swap disconnect");
+            },
+            VerifyDirectSwapOutcomeAsync = (_, _, _) => Task.FromResult((false, false)),
+            EnsureConnectedAsync = _ => Task.CompletedTask,
+            ConfirmOldStagedAsync = (_, _) => Task.FromResult(OldStageConfirmation.ConfirmedStaged),
+            DeleteOldAndVerifyGoneAsync = (_, _) => Task.FromResult(true),
+            TryRollbackOldAsync = (_, _, expectedOrigSz) =>
+            {
+                observedRollbackOrigSize = expectedOrigSz;
+                return Task.FromResult(expectedOrigSz == 250L ? RollbackOutcome.Restored : RollbackOutcome.Unknown);
+            },
+            IsMainConfirmedPresentAsync = _ => Task.FromResult(true),
+            TryDeleteTempWithReconnectAsync = _ => Task.FromResult(true)
+        };
+
+        var cfg = new RemoteOldFileArchiveConfig(RemoteOldFileArchiveMode.MoveToTrashDir, "/.ftpdx_trash", "20261209_011500_p209");
+        await Assert.ThrowsAsync<IOException>(() =>
+            FtpTransferEngine.ExecuteSafeUploadCoreAsync(
+                conn, "sess_p209_recheck", localSrc, "/site.php", 11, ops, null, _ => { }, CancellationToken.None, cfg));
+
+        Assert.Equal(new[] { 100L, 250L }, backupCheckedSizes);
+        Assert.Equal(250L, observedRollbackOrigSize);
+        Assert.Empty(UploadRecoveryJournal.LoadForResourceStrict(resKey));
+    }
+
+    [Fact]
+    public void MultiProtocol_S3AndWebDavDownloadOwnership_ReusesFolderAndSameSizeSkipWithoutAliasing()
+    {
+        // P1-01 (v0.9.2):
+        // S3 with pinned bucket ("prod") downloading "/app/config.json" into C:\dl\app\config.json:
+        // CommitDownloadedFileAtomically records canonical path "/prod/app/config.json".
+        // On subsequent download, DeduplicateAndResolveDownloadCollisions, ResolveDownloadLocalPathWithOwnershipMap,
+        // CaptureInitialDownloadStartState, and IsSameSizeLocalFile MUST all resolve to the SAME local path & skip cleanly!
+        string dlRoot = Path.Combine(_tempRoot, "v092_s3_dl_ownership");
+        Directory.CreateDirectory(dlRoot);
+        var s3Conn = new FtpConnectionInfo("s3.ap-northeast-1.amazonaws.com", 443, "AKIA_DL", "sec", EncryptionOption.AmazonS3, S3Bucket: "prod", S3Region: "ap-northeast-1");
+        string resKey = FtpTransferEngine.BuildResourceKey(s3Conn);
+        string virtualRemote = "/app/config.json";
+        string canonicalRemote = FtpTransferEngine.ToCanonicalRemotePath(s3Conn, virtualRemote);
+        Assert.Equal("/prod/app/config.json", canonicalRemote);
+
+        string expectedLocal = Path.Combine(dlRoot, "app", "config.json");
+        Directory.CreateDirectory(Path.GetDirectoryName(expectedLocal)!);
+        string tmpFile = Path.Combine(dlRoot, "tmp_config.bin");
+        File.WriteAllText(tmpFile, "HELLO_S3_123", new UTF8Encoding(false));
+
+        string committed = DownloadPathOwnershipMap.CommitDownloadedFileAtomically(
+            dlRoot,
+            expectedLocal,
+            canonicalRemote,
+            resKey,
+            wasTransformed: false,
+            (dest, allowOverwrite) => File.Move(tmpFile, dest, overwrite: allowOverwrite),
+            candidateExistedBeforeDownload: false);
+        Assert.Equal(expectedLocal, committed);
+
+        // Reload ownership snapshot as next download session would
+        var idx = DownloadPathOwnershipMap.LoadSnapshotIndexStrict();
+
+        // 1) DeduplicateAndResolveDownloadCollisions MUST reuse C:\dl\app\config.json (NO app_<hash> or config_<hash>.json!)
+        var reJob = new TransferJob(virtualRemote, expectedLocal, 12, IsUpload: false, LocalBaseDir: dlRoot);
+        var resolvedJobs = FtpTransferEngine.DeduplicateAndResolveDownloadCollisions(new List<TransferJob> { reJob }, null, resKey, idx, s3Conn);
+        Assert.Single(resolvedJobs);
+        Assert.Equal(expectedLocal, resolvedJobs[0].LocalPath);
+        Assert.False(resolvedJobs[0].IsCollisionAlias);
+
+        // 2) CaptureInitialDownloadStartState MUST recognize confirmed ownership
+        var (reqNonOv, preexisting) = FtpTransferEngine.CaptureInitialDownloadStartState(resolvedJobs, resKey, idx, s3Conn);
+        Assert.False(reqNonOv[0]);
+        Assert.NotNull(preexisting[0]);
+
+        // 3) IsSameSizeLocalFile with canonicalRemote MUST return true (same-size skip works!)
+        Assert.True(FtpTransferEngine.IsSameSizeLocalFile(resolvedJobs[0], skipSameSize: true, resKey, idx, canonicalRemote));
+
+        // 4) Unrelated bucket ("staging") downloading "/app/config.json" into SAME dlRoot MUST be separated (different canonical owner!)
+        var s3Other = s3Conn with { S3Bucket = "staging" };
+        var otherJob = new TransferJob(virtualRemote, expectedLocal, 12, IsUpload: false, LocalBaseDir: dlRoot);
+        var otherResolved = FtpTransferEngine.DeduplicateAndResolveDownloadCollisions(new List<TransferJob> { otherJob }, null, FtpTransferEngine.BuildResourceKey(s3Other), idx, s3Other);
+        Assert.NotEqual(expectedLocal, otherResolved[0].LocalPath);
+    }
+
+    [Fact]
+    public async Task S3FinalSwapCopySucceededDeleteFailed_WithServerArchive_KeepsSwappedStateAndAutoRecoversCleanly()
+    {
+        // P1-02 (v0.9.2):
+        // S3 upload with server-side archive (RenameInPlace) where final swap TEMP->MAIN copy succeeds
+        // but TEMP delete fails MUST persist journal.State == Swapped (NOT TempPendingCleanup),
+        // so next auto-recovery preserves the .bak archive AND deletes residual TEMP cleanly without ManualReviewRequired!
+        string upRoot = Path.Combine(_tempRoot, "v092_s3_final_swap_archive");
+        Directory.CreateDirectory(upRoot);
+        string localSrc = Path.Combine(upRoot, "index.php");
+        File.WriteAllText(localSrc, "NEW_S3_V092", new UTF8Encoding(false));
+        var s3Conn = new FtpConnectionInfo("s3.ap-northeast-1.amazonaws.com", 443, "AKIA_SW", "sec", EncryptionOption.AmazonS3, S3Bucket: "prod", S3Region: "ap-northeast-1");
+        string resKey = FtpTransferEngine.BuildResourceKey(s3Conn);
+
+        bool mainMoved = false;
+        int renameStep = 0;
+        var ops = new FtpTransferEngine.SafeUploadRemoteOps
+        {
+            GetInitialOriginalSizeAsync = (_, _) => Task.FromResult(50L),
+            UploadTempAsync = (_, _, _) => Task.FromResult(FtpStatus.Success),
+            VerifyUploadedTempSizeAsync = (_, _, _) => Task.FromResult(11L),
+            CheckMainExistsAsync = (_, _) => Task.FromResult(mainMoved ? RemoteFileExistence.NotFound : RemoteFileExistence.Exists),
+            CheckTempExistsAsync = (_, _) => Task.FromResult(RemoteFileExistence.Exists),
+            CheckArchiveTargetExistsAsync = (_, _, _) => Task.FromResult(RemoteFileExistence.NotFound),
+            GetVerifiedRemoteSizeAsync = (_, _) => Task.FromResult(50L),
+            RenameAsync = (src, dst, _) =>
+            {
+                renameStep++;
+                if (renameStep == 1)
+                {
+                    mainMoved = true;
+                    return Task.CompletedTask; // MAIN -> .bak succeeds
+                }
+                throw new RemoteRenameCopySucceededDeleteFailedException(src, dst, 11L, "TEMP delete failed after verified copy");
+            },
+            VerifyDirectSwapOutcomeAsync = (_, _, _) => Task.FromResult((false, false)),
+            EnsureConnectedAsync = _ => Task.CompletedTask,
+            ConfirmOldStagedAsync = (_, _) => Task.FromResult(OldStageConfirmation.ConfirmedStaged),
+            DeleteOldAndVerifyGoneAsync = (_, _) => Task.FromResult(true),
+            TryRollbackOldAsync = (_, _, _) => Task.FromResult(RollbackOutcome.Restored),
+            IsMainConfirmedPresentAsync = _ => Task.FromResult(true),
+            TryDeleteTempWithReconnectAsync = _ => Task.FromResult(false) // simulate immediate cleanup still fails
+        };
+
+        var cfg = new RemoteOldFileArchiveConfig(RemoteOldFileArchiveMode.RenameInPlace, BatchTimestampTag: "20261209_013500");
+        var outcome = await FtpTransferEngine.ExecuteSafeUploadCoreAsync(
+            s3Conn, "sess_v092_sw", localSrc, "/index.php", 11, ops, null, _ => { }, CancellationToken.None, cfg);
+        Assert.Equal(SafeUploadOutcome.Completed, outcome);
+
+        var entries = UploadRecoveryJournal.LoadForResourceStrict(resKey);
+        Assert.Single(entries);
+        Assert.Equal(UploadJournalState.Swapped, entries[0].State);
+
+        // Next session auto-recovery MUST preserve the .bak archive, delete TEMP, and remove journal cleanly!
+        var deletedPaths = new List<string>();
+        var recOps = new FtpTransferEngine.AutoRecoveryRemoteOps
+        {
+            CheckExistsThreeStateAsync = (path, _, _) => Task.FromResult(RemoteFileExistence.Exists),
+            GetVerifiedRemoteSizeAsync = (_, _) => Task.FromResult(11L),
+            DeleteFileAsync = (p, _) => { deletedPaths.Add(p); return Task.CompletedTask; },
+            RenameAsync = (_, _, _) => throw new InvalidOperationException("Must not rename during Swapped cleanup!"),
+            EnsureRemoteFileDeletedStrictAsync = (p, _, _, _) => { deletedPaths.Add(p); return Task.CompletedTask; }
+        };
+
+        bool recovered = await FtpTransferEngine.RecoverSinglePendingUploadCoreAsync(entries[0], recOps, _ => { }, CancellationToken.None);
+        Assert.True(recovered);
+        Assert.Single(deletedPaths);
+        Assert.Equal(entries[0].TempRemotePath, deletedPaths[0]); // Only TEMP deleted; .bak archive preserved!
+        Assert.Empty(UploadRecoveryJournal.LoadForResourceStrict(resKey));
+    }
+
+    [Fact]
+    public async Task AutoRecovery_S3DirectSwapPendingWithMainAndTempBothPresent_ProtectsAsManualReview()
+    {
+        // P1-02 (v0.9.2): S3 DirectSwapPending crash where both MAIN and TEMP exist MUST NOT auto-delete TEMP!
+        var s3Conn = new FtpConnectionInfo("s3.ap-northeast-1.amazonaws.com", 443, "AKIA_DS", "sec", EncryptionOption.AmazonS3, S3Bucket: "prod", S3Region: "ap-northeast-1");
+        string resKey = FtpTransferEngine.BuildResourceKey(s3Conn);
+        var entry = new UploadJournalEntry
+        {
+            Id = "v092-s3-direct-swap-crash",
+            ResourceKey = resKey,
+            Host = s3Conn.Host,
+            Port = s3Conn.Port,
+            User = s3Conn.User,
+            RemotePath = "/prod/app.bin",
+            TempRemotePath = "/prod/app.bin.ftpdxtmp_1234",
+            ExpectedNewSize = 99,
+            State = UploadJournalState.DirectSwapPending
+        };
+        UploadRecoveryJournal.RegisterNewStrict(entry);
+
+        int deleteCalls = 0;
+        var recOps = new FtpTransferEngine.AutoRecoveryRemoteOps
+        {
+            CheckExistsThreeStateAsync = (p, _, _) => Task.FromResult(
+                string.IsNullOrEmpty(p) ? RemoteFileExistence.NotFound : RemoteFileExistence.Exists),
+            GetVerifiedRemoteSizeAsync = (_, _) => Task.FromResult(99L),
+            DeleteFileAsync = (_, _) => { deleteCalls++; return Task.CompletedTask; },
+            RenameAsync = (_, _, _) => Task.CompletedTask,
+            EnsureRemoteFileDeletedStrictAsync = (_, _, _, _) => { deleteCalls++; return Task.CompletedTask; }
+        };
+
+        bool autoDone = await FtpTransferEngine.RecoverSinglePendingUploadCoreAsync(entry, recOps, _ => { }, CancellationToken.None);
+        Assert.False(autoDone);
+        Assert.Equal(0, deleteCalls);
+        var saved = UploadRecoveryJournal.LoadForResourceStrict(resKey).Single();
+        Assert.Equal(UploadJournalState.ManualReviewRequired, saved.State);
+        UploadRecoveryJournal.RemoveStrict(entry.Id);
+    }
+
+    [Fact]
+    public async Task SafeUploadCore_RemoteArchive_PostReserveSizeUnknownChecksMainDirectoryConflict()
+    {
+        // P2-03 (v0.9.2): After archive reservation, if GetVerifiedRemoteSizeAsync returns -1 (size unknown)
+        // and CheckMainExistsAsync detects DirectoryConflict, upload MUST abort BEFORE staging rename!
+        string upRoot = Path.Combine(_tempRoot, "v092_post_reserve_minus1");
+        Directory.CreateDirectory(upRoot);
+        string localSrc = Path.Combine(upRoot, "page.html");
+        File.WriteAllText(localSrc, "HELLO_HTML", new UTF8Encoding(false));
+        var conn = new FtpConnectionInfo("ftp.example.com", 21, "u", "p");
+        string resKey = FtpTransferEngine.BuildResourceKey(conn);
+
+        bool archiveReserved = false;
+        int renameCalls = 0;
+        var ops = new FtpTransferEngine.SafeUploadRemoteOps
+        {
+            GetInitialOriginalSizeAsync = (_, _) => Task.FromResult(80L),
+            UploadTempAsync = (_, _, _) => Task.FromResult(FtpStatus.Success),
+            VerifyUploadedTempSizeAsync = (_, _, _) => Task.FromResult(10L),
+            CheckMainExistsAsync = (_, _) => Task.FromResult(archiveReserved ? RemoteFileExistence.DirectoryConflict : RemoteFileExistence.Exists),
+            CheckTempExistsAsync = (_, _) => Task.FromResult(RemoteFileExistence.Exists),
+            CheckArchiveTargetExistsAsync = (_, _, _) =>
+            {
+                archiveReserved = true;
+                return Task.FromResult(RemoteFileExistence.NotFound);
+            },
+            GetVerifiedRemoteSizeAsync = (_, _) => Task.FromResult(archiveReserved ? -1L : 80L),
+            RenameAsync = (_, _, _) => { renameCalls++; return Task.CompletedTask; },
+            VerifyDirectSwapOutcomeAsync = (_, _, _) => Task.FromResult((false, false)),
+            EnsureConnectedAsync = _ => Task.CompletedTask,
+            ConfirmOldStagedAsync = (_, _) => Task.FromResult(OldStageConfirmation.ConfirmedNotStaged),
+            DeleteOldAndVerifyGoneAsync = (_, _) => Task.FromResult(true),
+            TryRollbackOldAsync = (_, _, _) => Task.FromResult(RollbackOutcome.Restored),
+            IsMainConfirmedPresentAsync = _ => Task.FromResult(true),
+            TryDeleteTempWithReconnectAsync = _ => Task.FromResult(true)
+        };
+
+        var cfg = new RemoteOldFileArchiveConfig(RemoteOldFileArchiveMode.RenameInPlace, BatchTimestampTag: "20261209_013501");
+        var ex = await Assert.ThrowsAsync<NonRetryableTransferException>(() =>
+            FtpTransferEngine.ExecuteSafeUploadCoreAsync(
+                conn, "sess_v092_m1", localSrc, "/page.html", 10, ops, null, _ => { }, CancellationToken.None, cfg));
+        Assert.Equal(SafeUploadOutcome.RecoveryRequired, ex.Outcome);
+        Assert.Equal(0, renameCalls);
+        Assert.Empty(UploadRecoveryJournal.LoadForResourceStrict(resKey));
+    }
+
+    [Fact]
+    public void WebDavPropfindDetailedXml_DistinguishesCaseSensitiveSiblingFromSelf()
+    {
+        // P2-04 (v0.9.2): On case-sensitive Linux WebDAV servers, requesting "/App" MUST NOT treat "/app" as IsExactRequestedSelf!
+        string xml = """
+            <?xml version="1.0" encoding="utf-8"?>
+            <d:multistatus xmlns:d="DAV:">
+              <d:response>
+                <d:href>/dav/app</d:href>
+                <d:propstat>
+                  <d:prop><d:resourcetype/><d:getcontentlength>10</d:getcontentlength></d:prop>
+                  <d:status>HTTP/1.1 200 OK</d:status>
+                </d:propstat>
+              </d:response>
+              <d:response>
+                <d:href>/dav/App</d:href>
+                <d:propstat>
+                  <d:prop><d:resourcetype/><d:getcontentlength>99</d:getcontentlength></d:prop>
+                  <d:status>HTTP/1.1 200 OK</d:status>
+                </d:propstat>
+              </d:response>
+            </d:multistatus>
+            """;
+        var items = WebDavRemoteStorageClient.ParsePropfindDetailedXml(xml, "/dav", "/App", includeSelf: true);
+        var exactSelf = items.Single(x => x.IsExactRequestedSelf);
+        Assert.Equal("/App", exactSelf.ListItem.FullName);
+        Assert.Equal(99L, exactSelf.ListItem.Size);
     }
 }
 

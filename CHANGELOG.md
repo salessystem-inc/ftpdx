@@ -1,3 +1,38 @@
+## [v0.9.2] - 2026-12-09
+
+### Security & Critical Fixes (P1: 2件)
+- **【P1-01】S3（バケット指定）および WebDAV（ベースパス指定）のダウンロード所有権・同一サイズスキップ・フォルダ再利用の不整合を完全解消 (`FtpTransferEngine.cs`)**:
+  - `IsSameSizeLocalFile` / `ShouldSkipSameSizeDownloadLiveVerified` / `ShouldSkipSameSizeDownloadWithLiveRemoteSizeAsync` / `CaptureInitialDownloadStartState` / `DeduplicateAndResolveDownloadCollisions` へ正規パス照合を導入し、`CommitDownloadedFileAtomically` と 100% 同一の正規パス（`/prod/...`・`/dav/...`）で比較するよう統一。
+  - `ResolveDownloadLocalPathWithOwnershipMap` および `RemoteDirectoryLocalPathMapper`（`remoteDirPrefixBase`）で、正規リモートパスの先頭プレフィックス分（S3 バケット／WebDAV ベースパス）をオフセット整列させ、再ダウンロード時に既存フォルダが別名フォルダ（`_<hash>`）へ誤分離される不具合と同一サイズスキップ無効化を解消。
+- **【P1-02】S3 最終切替時のコピー済み・TEMP 削除失敗とサーバー側旧ファイル自動保存の併用時、および S3 `DirectSwapPending` クラッシュ時の自動復旧を安全化 (`FtpTransferEngine.cs`)**:
+  - 最終切替でコピー検証完了後に TEMP 削除のみ失敗した場合、ジャーナル状態を `TempPendingCleanup` ではなく `Swapped` のまま保持することで、サーバー側アーカイブ（`.bak` / ごみ箱）が残存していても次回自動復旧が `ManualReviewRequired` へ誤昇格せずアーカイブ保護＋残留 TEMP 清掃を完了できるよう修正。
+  - `RecoverSinglePendingUploadCoreAsync` で S3 の `DirectSwapPending` 中断時に `MAIN` と `TEMP` が双方残存している場合は「未切替」と断定せず `ManualReviewRequired` へ保護。
+
+### Fixed & Improved (P2: 3件 ＋ xUnit 回帰テスト 306 ケースへ拡充)
+- **【P2-03】退避先確保後の直前再確認でサイズ取得不能 (`-1`) 時の厳格存在確認を追加 (`FtpTransferEngine.cs`)**: `postReserveOrig == -1` の場合も `CheckMainExistsAsync` で `NotFound` / `DirectoryConflict` / `Unknown` を検証するよう初回確認と基準を統一。
+- **【P2-04】WebDAV `PROPFIND` の大文字小文字区別環境における自己応答誤認防止＆ディレクトリ末尾 `/` リダイレクト安全追従 (`RemoteStorageClients.cs`)**: `ParsePropfindDetailedXml` で厳密大文字小文字一致（`Ordinal`）を優先し、`PropfindSingleDetailedAsync` で `301`/`302`/`307`/`308` リダイレクト時に `PROPFIND Depth: 0` のまま末尾 `/` 付きで安全再試行。
+- **【P2-05】S3 仮想フォルダ改名時の移動先衝突二重ガードおよび配下未対応キー (`//`) の事前検証 (`RemoteStorageClients.cs`)**: フォルダ改名コピー開始前に移動先プレフィックス衝突を `409` で拒否し、移動元配下に未対応キーが含まれる場合も `400` で安全停止。
+- **【自動回帰テスト拡充】`tests/FTPDX.Tests/SafetyAndRecoveryTests.cs` に 5 件の `[Fact]` テストを追加（`[Fact]` 195 件 ＋ `[Theory]` 12 メソッド・計 306 実行ケース）**。
+
+## [v0.9.1] - 2026-12-09
+
+### Security & Critical Fixes (P1: 2件全件修正)
+- **【P1-01】Amazon S3 で仮想フォルダ改名時に同名単一オブジェクトを誤移動する不具合を解消 (`RemoteStorageClients.cs` / `FtpTransferEngine.cs`)**:
+  - `IRemoteStorageClient.RenameAsync` に `bool? isDirectory = null` を追加し、`MainForm` の選択種別を `S3RemoteStorageClient.RenameAsync` まで一貫伝達。
+  - `isDirectory == true` 時はプレフィックス配下のみ、`false` 時は単一オブジェクトのみを対象とし、`null` かつ同名オブジェクトと仮想フォルダが共存する場合は `409` で安全停止する `ResolveS3RenameTargetIsDirectory` を実装。
+- **【P1-02】同一 S3 オブジェクト・WebDAV ファイルに対する復旧・排他・所有権管理を接続方式横断で統一 (`FtpTransferEngine.cs` / `MainForm.cs`)**:
+  - 接続設定識別子（`BuildSiteKey`：バケット指定・ベースパスを区別）と実リソースサーバー識別子（`BuildResourceKey`：S3 バケット非依存・WebDAV ベースパス非依存）を分離し、`ToCanonicalRemotePath` / `TryToVirtualRemotePath` により実体パス（例：`/prod/app/config.json`・`/dav/app/config.php`）ベースで復旧ジャーナル・排他制御・ダウンロード所有権・サーバーごみ箱確認を統一管理。
+
+### Fixed & Improved (P2: 7件全件修正 ＋ xUnit 回帰テスト 301 ケースへ拡充)
+- **【P2-03】S3 コピー成功・削除失敗時の状態管理と CopyObject XML/ETag/サイズ厳格検証 (`RemoteStorageClients.cs` / `FtpTransferEngine.cs`)**: `ParseCopyObjectResultXml`（構造化 XML 検証）・ETag/サイズ照合・`RemoteRenameCopySucceededDeleteFailedException` を導入し、コピー検証済み・削除失敗を「未切替」と誤認せず `TempPendingCleanup`（退避時は `CommitStateUnknown`）で安全保護。S3 の `VerifyDirectSwapOutcomeAsync` も `TEMP` 残存時に安全側へ倒すよう修正。
+- **【P2-04】WebDAV 207 Multi-Status の部分失敗検出と PROPFIND 属性の厳格判定 (`RemoteStorageClients.cs`)**: `ValidateMultiStatusMutationResponse` により DELETE / MOVE の 207 応答内 403 / 423 Locked 等の個別失敗を確実にエラー化。`ParsePropfindDetailedXml` で非 200 `propstat` のフォールバック採用および `resourcetype` / `getcontentlength` 欠落時の 0 バイト通常ファイル誤認を廃止。
+- **【P2-05】SSH ホスト鍵ストア破損時の安全停止と並行初回登録の上書き防止 (`RemoteStorageClients.cs`)**: `SftpKnownHostsStore.LoadStrictUnlocked` でファイル不存在と読み込み失敗・JSON 破損を分離し、`TryTrustIfUnchanged` により同一 Mutex 内で既存鍵を再確認して並行登録時の無条件上書きを禁止。
+- **【P2-06】WebDAV の Digest 認証成功後に Basic 認証を先行送信しないよう修正 (`RemoteStorageClients.cs`)**: `ShouldEnablePreemptiveBasicAuth` を導入し、`401 Unauthorized` で Basic のみが提示された場合以外に Basic 先行送信を有効化しないよう修正。
+- **【P2-07】FFFTP 互換 INI エクスポートを FTP / FTPS に限定し除外ブックマークを明示案内 (`FfftpIniMigrator.cs` / `MainForm.cs` / `LocalizationManager.cs` / `lang/*.json`)**: `IniExportResult` を導入して SFTP / WebDAV / Amazon S3 ブックマークの誤変換出力を防止し、除外件数・名称および `bookmarks.json` 移行案内を表示。
+- **【P2-08】S3 オブジェクトキーの連続スラッシュ (`//`) や `.` / `..` に対する厳格検証 (`RemoteStorageClients.cs`)**: `ValidateS3ObjectKeySupported` で未対応キーの無言変換を禁止し、`ParseListObjectsV2Xml` で `TrimEnd('/')` を廃止して末尾 1 文字の `/` のみ除去。
+- **【P2-09】サーバー側退避先確保・予約後の旧ファイルサイズ直前再確認＆再バックアップ (`FtpTransferEngine.cs`)**: `ExecuteSafeUploadCoreAsync` で `ResolveUniqueRemoteArchiveDestinationAsync` 完了後に `GetVerifiedRemoteSizeAsync` を再確認し、変更検知時は再バックアップおよび `journal.OriginalSize` 更新を実施。
+- **【自動回帰テスト拡充】`tests/FTPDX.Tests/SafetyAndRecoveryTests.cs` に 9 件の `[Fact]` テストを追加（`[Fact]` 190 件 ＋ `[Theory]` 12 メソッド・計 301 実行ケース）**。
+
 ## [v0.9.0] - 2026-12-09
 
 ### Added (新機能: SFTP (SSH) / WebDAV (HTTPS・HTTP) / Amazon S3 (S3互換含む) 接続に全面対応)

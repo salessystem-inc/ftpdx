@@ -318,6 +318,8 @@ public static class LocalizationManager
         ["ini.export_empty"] = "エクスポートするブックマークが登録されていません。\n先に接続設定を「保存」してから実行してください。",
         ["ini.save_title"] = "FFFTP 互換 INI ファイルとして保存",
         ["ini.export_done_title"] = "FTPDX - INI エクスポート完了",
+        ["ini.export_no_ftp_only"] = "FFFTP 互換 INI 形式で出力できる FTP / FTPS ブックマークがありません（{0} 件の SFTP / WebDAV / Amazon S3 ブックマークは INI 非対応です）。\n全プロトコルの移行には %APPDATA%\\FTPDX\\bookmarks.json をご利用ください。",
+        ["ini.export_skipped_non_ftp"] = "※ SFTP / WebDAV / Amazon S3 のブックマーク {0} 件は FFFTP 互換 INI 非対応のため除外しました:\n  {1}\n（全プロトコルの設定移行には %APPDATA%\\FTPDX\\bookmarks.json をご利用ください）",
         ["ini.export_done_body"] = "ブックマーク {0:N0} 件を FFFTP 互換 INI ファイルへ保存しました。\n\n保存先:\n{1}\n\n{2}",
         ["ini.export_note_enc"] = "※パスワードは AES-256-CBC (0C形式) で暗号化して出力しています。",
         ["ini.export_note_no_pass"] = "※パスワードは除外して出力しました。",
@@ -765,6 +767,8 @@ public static class LocalizationManager
         ["ini.export_empty"] = "No bookmarks available to export.\nPlease save at least one bookmark first.",
         ["ini.save_title"] = "Save as FFFTP-Compatible INI File",
         ["ini.export_done_title"] = "FTPDX - INI Export Complete",
+        ["ini.export_no_ftp_only"] = "There are no FTP/FTPS bookmarks to export to FFFTP-compatible INI ({0} SFTP/WebDAV/Amazon S3 bookmarks are not supported by FFFTP INI).\nTo migrate all protocols, copy %APPDATA%\\FTPDX\\bookmarks.json.",
+        ["ini.export_skipped_non_ftp"] = "* {0} SFTP / WebDAV / Amazon S3 bookmark(s) were excluded because FFFTP INI only supports FTP/FTPS:\n  {1}\n(To migrate all protocol settings, use %APPDATA%\\FTPDX\\bookmarks.json.)",
         ["ini.export_done_body"] = "Exported {0:N0} bookmark(s) to an FFFTP-compatible INI file.\n\nSaved to:\n{1}\n\n{2}",
         ["ini.export_note_enc"] = "* Passwords are encrypted using AES-256-CBC (0C format).",
         ["ini.export_note_no_pass"] = "* Passwords were excluded from the exported file.",
@@ -1217,7 +1221,7 @@ public static class LocalizationManager
             Code = "xx-XX",
             Name = "Your Language Name",
             Author = "Your Name",
-            Version = "0.9.0",
+            Version = "0.9.2",
             Strings = new Dictionary<string, string>(baseDict, StringComparer.Ordinal)
         };
 

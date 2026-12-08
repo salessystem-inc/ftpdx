@@ -15,7 +15,7 @@ namespace FTPDX;
 
 public class MainForm : Form
 {
-    private const string AppVersion = "v0.9.0";
+    private const string AppVersion = "v0.9.2";
 
     private readonly FtpTransferEngine _engine = new();
     private CancellationTokenSource? _transferCts;
@@ -162,7 +162,7 @@ public class MainForm : Form
     private readonly Button _btnDisconnect;
     private readonly Label _lblConnBadge = new() { AutoSize = true, Anchor = AnchorStyles.Left };
 
-    // v0.9.0: プロトコル専用オプションバー（FTP/FTPS時は非表示、SFTP/WebDAV/S3選択時のみ表示）
+    // v0.9.2: プロトコル専用オプションバー（FTP/FTPS時は非表示、SFTP/WebDAV/S3選択時のみ表示）
     private FlowLayoutPanel _protocolBar = null!;
     private Label _lblSftpKey = null!;
     private readonly TextBox _txtSftpKeyPath = new() { Width = 240, Anchor = AnchorStyles.Left };
@@ -804,7 +804,7 @@ public class MainForm : Form
         _lblConnBadge.Margin = new Padding(10, 4, 8, 4);
         _themedChecks.Add(_chkAllowInvalidCert);
 
-        // 1.5段目 (v0.9.0): プロトコル専用オプションバー（SFTP / WebDAV / Amazon S3 選択時のみ展開）
+        // 1.5段目 (v0.9.2): プロトコル専用オプションバー（SFTP / WebDAV / Amazon S3 選択時のみ展開）
         _protocolBar = new FlowLayoutPanel
         {
             Dock = DockStyle.Top,
@@ -1555,7 +1555,7 @@ public class MainForm : Form
         ThemeManager.StyleButton(_btnUploadBackupBrowse, _theme);
         ThemeManager.StyleButton(_btnUploadBackupOpen, _theme);
 
-        // v0.9.0: サーバー側旧ファイル自動保存 UI 状態同期
+        // v0.9.2: サーバー側旧ファイル自動保存 UI 状態同期
         var archMode = GetSelectedRemoteArchiveMode();
         bool isTrashMode = archMode == RemoteOldFileArchiveMode.MoveToTrashDir;
         bool remoteReady = IsRemoteViewBoundToActiveSession();
@@ -1963,7 +1963,7 @@ public class MainForm : Form
     }
 
     /// <summary>
-    /// P1-01 / P2-02 (v0.9.0): Web公開フォルダにおける旧ファイル（.bak / 公開ルート内ごみ箱）の情報漏洩・意図しない実行リスクを
+    /// P1-01 / P2-02 (v0.9.2): Web公開フォルダにおける旧ファイル（.bak / 公開ルート内ごみ箱）の情報漏洩・意図しない実行リスクを
     /// FTP接続先(ResourceKey)・退避先パス（大文字小文字区別）単位で明示確認し、異なるサーバーへ確認結果を引き継がない。
     /// </summary>
     private bool EnsureRemoteArchiveSecurityAcknowledged(
@@ -1974,8 +1974,22 @@ public class MainForm : Form
         var (resourceKey, displayTarget) = GetCurrentRemoteArchiveAckTarget(requireActiveConnection);
         _settings.AcknowledgedRemoteArchiveScopes ??= new List<string>();
 
+        string? effectiveAckTrash = trashDir;
+        if (mode == RemoteOldFileArchiveMode.MoveToTrashDir && !string.IsNullOrWhiteSpace(trashDir))
+        {
+            var ackInfo = _engine.IsConfigured && _engine.ActiveConnectionInfo != null
+                ? _engine.ActiveConnectionInfo
+                : BuildConnectionInfoFromUi();
+            try
+            {
+                string normLocalTrash = FtpTransferEngine.ValidateAndNormalizeRemoteArchiveTrashDir(trashDir);
+                effectiveAckTrash = FtpTransferEngine.ToCanonicalRemotePath(ackInfo, normLocalTrash);
+            }
+            catch { }
+        }
+
         if (!FtpTransferEngine.RequiresRemoteArchiveSecurityConfirmation(
-                resourceKey, mode, trashDir, _settings.AcknowledgedRemoteArchiveScopes))
+                resourceKey, mode, effectiveAckTrash, _settings.AcknowledgedRemoteArchiveScopes))
         {
             return true;
         }
@@ -2007,7 +2021,7 @@ public class MainForm : Form
 
         if (!string.IsNullOrWhiteSpace(resourceKey))
         {
-            string scopeKey = FtpTransferEngine.BuildRemoteArchiveAckScopeKey(resourceKey, mode, normTrash);
+            string scopeKey = FtpTransferEngine.BuildRemoteArchiveAckScopeKey(resourceKey, mode, effectiveAckTrash ?? normTrash);
             if (!string.IsNullOrEmpty(scopeKey) &&
                 !_settings.AcknowledgedRemoteArchiveScopes.Contains(scopeKey, StringComparer.Ordinal))
             {
@@ -2204,7 +2218,7 @@ public class MainForm : Form
                 try
                 {
                     string normTrash = FtpTransferEngine.ValidateAndNormalizeRemoteArchiveTrashDir(txtTrash.Text);
-                    // v0.9.0: ごみ箱フォルダ自体を閲覧中に設定画面を開いた場合でも誤ってエラー扱いにならないよう、
+                    // v0.9.2: ごみ箱フォルダ自体を閲覧中に設定画面を開いた場合でも誤ってエラー扱いにならないよう、
                     // プレビュー用のサンプルパスのみ退避フォルダ外のパスへ自動フォールバックする
                     string previewSample = sampleRemoteFile;
                     if (FtpTransferEngine.IsRemotePathUnderDirectory(previewSample, normTrash) ||
@@ -6162,7 +6176,15 @@ public class MainForm : Form
             return;
         }
 
-        var opt = ShowIniExportOptionsDialog(_bookmarks.Count);
+        int ftpExportableCount = _bookmarks.Count(b => b.Encryption.IsFtpFamily());
+        int nonFtpCount = _bookmarks.Count - ftpExportableCount;
+        if (ftpExportableCount == 0)
+        {
+            MessageBox.Show(this, T("ini.export_no_ftp_only", nonFtpCount), T("ini.export_empty_title"), MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+
+        var opt = ShowIniExportOptionsDialog(ftpExportableCount);
         if (opt == null) return;
 
         using var sfd = new SaveFileDialog
@@ -6176,11 +6198,18 @@ public class MainForm : Form
 
         try
         {
-            FfftpIniMigrator.ExportToIni(sfd.FileName, _bookmarks, opt.Value.IncludePasswords, opt.Value.MasterPassword, opt.Value.AllowDefaultWeakKey);
-            EnqueueLog($"INI export complete ({_bookmarks.Count:N0}): {sfd.FileName}");
+            var res = FfftpIniMigrator.ExportToIni(sfd.FileName, _bookmarks, opt.Value.IncludePasswords, opt.Value.MasterPassword, opt.Value.AllowDefaultWeakKey);
+            EnqueueLog($"INI export complete (exported:{res.ExportedCount:N0}, skipped non-FTP:{res.SkippedNonFtpCount:N0}): {sfd.FileName}");
+            string body = T("ini.export_done_body", res.ExportedCount, sfd.FileName, opt.Value.IncludePasswords ? T("ini.export_note_enc") : T("ini.export_note_no_pass"));
+            if (res.SkippedNonFtpCount > 0)
+            {
+                string previewNames = string.Join(", ", res.SkippedBookmarkNames.Take(5));
+                if (res.SkippedBookmarkNames.Count > 5) previewNames += $" (+{res.SkippedBookmarkNames.Count - 5})";
+                body += Environment.NewLine + Environment.NewLine + T("ini.export_skipped_non_ftp", res.SkippedNonFtpCount, previewNames);
+            }
             MessageBox.Show(
                 this,
-                T("ini.export_done_body", _bookmarks.Count, sfd.FileName, opt.Value.IncludePasswords ? T("ini.export_note_enc") : T("ini.export_note_no_pass")),
+                body,
                 T("ini.export_done_title"),
                 MessageBoxButtons.OK,
                 MessageBoxIcon.Information);

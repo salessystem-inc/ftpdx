@@ -9,6 +9,11 @@ using System.Text.RegularExpressions;
 
 namespace FTPDX;
 
+public record IniExportResult(
+    int ExportedCount,
+    int SkippedNonFtpCount,
+    List<string> SkippedBookmarkNames);
+
 public record IniPreviewSummary(
     int HostCount,
     int GroupCount,
@@ -31,7 +36,7 @@ public record IniImportResult(
 public static class FfftpIniMigrator
 {
     public const string DefaultMasterPassword = "DefaultPassword";
-    private const string GeneratorVersion = "0.9.0";
+    private const string GeneratorVersion = "0.9.2";
     private const long MaxIniFileBytes = 10 * 1024 * 1024; // 10MB
 
     private static readonly Regex HostSectionRegex = new(
@@ -220,10 +225,10 @@ public static class FfftpIniMigrator
     }
 
     /// <summary>
-    /// FTPDX のブックマーク一覧を FFFTP 互換 INI 形式でエクスポートする。
-    /// FTPDX 独自項目も拡張キーとして併記するため、FTPDX 間の完全移行と FFFTP 互換の両立が可能。
+    /// P2-07 (v0.9.2): FTPDX のブックマーク一覧のうち FFFTP 互換 INI で正確に表現できる FTP / FTPS 接続のみをエクスポートする。
+    /// SFTP / WebDAV / Amazon S3 ブックマークは設定欠落を防ぐため自動的に除外し、除外件数・名称を返却する。
     /// </summary>
-    public static void ExportToIni(
+    public static IniExportResult ExportToIni(
         string filePath,
         IReadOnlyList<FtpBookmark> bookmarks,
         bool includePasswords = false,
@@ -236,6 +241,27 @@ public static class FfftpIniMigrator
                 "パスワードを含めて INI 出力する場合は、任意のマスターパスワードを設定するか、明示的に FFFTP 既定鍵互換モードを選択してください。");
         }
 
+        var exportable = new List<FtpBookmark>(bookmarks.Count);
+        var skippedNames = new List<string>();
+        foreach (var b in bookmarks)
+        {
+            if (b.Encryption.IsFtpFamily())
+            {
+                exportable.Add(b);
+            }
+            else
+            {
+                string label = string.IsNullOrWhiteSpace(b.Name) ? b.Host : b.Name;
+                skippedNames.Add($"{label} ({b.Encryption})");
+            }
+        }
+
+        if (exportable.Count == 0)
+        {
+            throw new InvalidOperationException(
+                "FFFTP 互換 INI 形式で出力できる FTP / FTPS ブックマークがありません（SFTP / WebDAV / Amazon S3 の移行には bookmarks.json をご利用ください）。");
+        }
+
         string effectiveMaster = string.IsNullOrEmpty(masterPassword)
             ? DefaultMasterPassword
             : masterPassword;
@@ -244,7 +270,11 @@ public static class FfftpIniMigrator
         sb.AppendLine("; ============================================================");
         sb.AppendLine($"; FTPDX v{GeneratorVersion} / FFFTP Compatible Settings File (INI)");
         sb.AppendLine($"; ExportedAt: {DateTime.Now:yyyy-MM-dd HH:mm:ss}");
-        sb.AppendLine($"; HostCount: {bookmarks.Count}");
+        sb.AppendLine($"; HostCount: {exportable.Count}");
+        if (skippedNames.Count > 0)
+        {
+            sb.AppendLine($"; SkippedNonFtpCount: {skippedNames.Count}");
+        }
         sb.AppendLine("; ============================================================");
         sb.AppendLine();
         sb.AppendLine("[FFFTP]");
@@ -252,12 +282,12 @@ public static class FfftpIniMigrator
         sb.AppendLine($"Generator=FTPDX {GeneratorVersion}");
         sb.AppendLine();
         sb.AppendLine("[FFFTP\\Options]");
-        sb.AppendLine($"HostCount={bookmarks.Count}");
+        sb.AppendLine($"HostCount={exportable.Count}");
         sb.AppendLine();
 
-        for (int i = 0; i < bookmarks.Count; i++)
+        for (int i = 0; i < exportable.Count; i++)
         {
-            var b = bookmarks[i];
+            var b = exportable[i];
             sb.AppendLine($"[FFFTP\\Options\\Host{i}]");
             sb.AppendLine("Level=0");
             sb.AppendLine($"HostName={SanitizeIniValue(string.IsNullOrWhiteSpace(b.Name) ? b.Host : b.Name)}");
@@ -326,6 +356,8 @@ public static class FfftpIniMigrator
             try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
             throw;
         }
+
+        return new IniExportResult(exportable.Count, skippedNames.Count, skippedNames);
     }
 
     // =========================================================================
