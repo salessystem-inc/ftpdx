@@ -1,3 +1,15 @@
+## [v0.7.32] - 2026-12-08
+
+### Security & Critical Fixes (P1: 1 Finding)
+- **[P1-01] Unified download start-existence capture into a single snapshot so external-file protection cannot be bypassed by dual checks (`FtpTransferEngine.cs`)**:
+  - Added `CaptureInitialDownloadStartState` in `ExecuteJobsAsync` to load `DownloadOwnershipIndex` once and capture both `RequireNonOverwriteAtStart` and `PreexistingLocalPathsPerJob` in a single pass without checking `File.Exists(job.LocalPath)` twice.
+  - Added fail-safe `IsTrustedPreexistingAtStart` in both `CommitDownloadedFileAtomically` and `ResolveDownloadLocalPathWithOwnershipMap` so any contradiction where `candidateExistedBeforeDownload == false` always favors safety and persists `ExternalFileOwnerSentinel`.
+
+### Fixed & Improved (P2: 1 Finding + 264 xUnit Test Cases)
+- **[P2-02] Resolved file-vs-directory name collisions (both case-insensitive and sanitization-hash collisions) across downloads and backups (`FtpTransferEngine.cs`)**:
+  - Extended `RemoteDirectoryLocalPathMapper` with reserved-file tracking (`RegisterReservedFilePath` / `IsReservedDirectoryPath` / `IsReservedFilePath`) and `File.Exists` checks, and updated `EnsureUniqueLocalPath`, `ResolveDownloadLocalPathWithOwnershipMap`, `BuildUniqueBackupDestinationPath`, `DeduplicateAndResolveDownloadCollisions`, and `BuildDownloadPreviewAsync` to separate colliding files and folders in either order and across sessions.
+- **[Tests]** Added 3 new `[Fact]` tests (bringing `SafetyAndRecoveryTests.cs` to 153 `[Fact]` + 12 `[Theory]` = 264 test cases).
+
 ## [v0.7.31] - 2026-12-08
 
 ### Fixed & Improved (All 2 P2 Findings + 261 xUnit Test Cases)

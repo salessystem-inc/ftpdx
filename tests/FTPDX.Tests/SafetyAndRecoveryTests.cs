@@ -7691,5 +7691,260 @@ public sealed class SafetyAndRecoveryTests : IDisposable
 
         Assert.Equal(sessDirColon, Path.GetDirectoryName(savedColon2)!, StringComparer.OrdinalIgnoreCase);
     }
+
+    [Fact]
+    public void DownloadOwnership_ExternalFileCreatedBetweenDualStartChecksOrContradictorySnapshot_StillPersistsProtectionAcrossRestarts()
+    {
+        // P1-01 (v0.7.32):
+        // Part A: Unified CaptureInitialDownloadStartState checks File.Exists(job.LocalPath) once and keeps
+        //         requireNonOverwriteAtStart and preexistingLocalPathsPerJob strictly consistent.
+        // Part B: Even when check 1 sees report.csv absent -> external app creates report.csv -> check 2 runs
+        //         (CaptureInitialPreexistingLocalPathsPerJob with requireNonOverwriteAtStart), report.csv MUST NOT
+        //         enter preexistingLocalPathsPerJob!
+        // Part C: Even if contradictory state (candidateExistedBeforeDownload=false AND preexistingLocalPathsAtStart
+        //         containing normCandidate) is passed directly to CommitDownloadedFileAtomically, safety wins:
+        //         ExternalFileOwnerSentinel (Confirmed=false) is persisted, surviving alias deletion + app restart!
+        string dlRoot = Path.Combine(_tempRoot, "p101_dual_check_race");
+        Directory.CreateDirectory(dlRoot);
+        const string resKey = "ftp.example.com|21|u";
+        string dest = Path.Combine(dlRoot, "report.csv");
+
+        // 1) Initial legitimate download confirms ownership on report.csv
+        string tmp1 = FtpTransferEngine.BuildIndependentLocalTempPath(dest);
+        File.WriteAllText(tmp1, "OLD_FTP_10", new UTF8Encoding(false));
+        DownloadPathOwnershipMap.CommitDownloadedFileAtomically(
+            dlRoot, dest, "/report.csv", resKey, false,
+            (r, ow) => File.Move(tmp1, r, overwrite: ow),
+            candidateExistedBeforeDownload: false);
+        Assert.Equal(DownloadPathOwnershipMap.BuildSourceKey(resKey, "/report.csv"), DownloadPathOwnershipMap.TryGetConfirmedOwnerStrict(dest));
+
+        // 2) Delete report.csv before transfer starts
+        File.Delete(dest);
+        var jobs = new List<TransferJob>
+        {
+            new("/report.csv", dest, 10, IsUpload: false, TransferJobKind.FileTransfer, dlRoot)
+        };
+
+        // Check 1: report.csv is absent -> requireNonOverwrite[0] == true
+        bool[] flagsFromCheck1 = FtpTransferEngine.CaptureInitialNonOverwriteFlags(jobs);
+        Assert.True(flagsFromCheck1[0]);
+
+        // Load ownership index, and simulate external app creating report.csv right BEFORE Check 2!
+        var idx = DownloadPathOwnershipMap.LoadSnapshotIndexStrict();
+        File.WriteAllText(dest, "EXT_APP_10", new UTF8Encoding(false)); // 10 bytes
+
+        // Check 2 with flagsFromCheck1 MUST NOT register dest as preexisting!
+        var preexistingWithFlags = FtpTransferEngine.CaptureInitialPreexistingLocalPathsPerJob(jobs, resKey, idx, flagsFromCheck1);
+        Assert.DoesNotContain(DownloadPathOwnershipMap.NormalizeLocalKey(dest), preexistingWithFlags[0]!);
+
+        // Now test Part C: pass a deliberately CONTRADICTORY preexisting set containing dest alongside candidateExistedBeforeDownload: false!
+        var contradictorySet = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            DownloadPathOwnershipMap.NormalizeLocalKey(dest)
+        };
+        string tmp2 = FtpTransferEngine.BuildIndependentLocalTempPath(dest);
+        File.WriteAllText(tmp2, "NEW_FTP_10", new UTF8Encoding(false));
+        bool ow2 = true;
+        string savedAlt = DownloadPathOwnershipMap.CommitDownloadedFileAtomically(
+            dlRoot, dest, "/report.csv", resKey, false,
+            (r, ow) => { ow2 = ow; File.Move(tmp2, r, overwrite: ow); },
+            candidateExistedBeforeDownload: false,
+            preexistingLocalPathsAtStart: contradictorySet);
+
+        Assert.False(ow2);
+        Assert.NotEqual(dest, savedAlt, StringComparer.OrdinalIgnoreCase);
+        Assert.Equal("EXT_APP_10", File.ReadAllText(dest, Encoding.UTF8));
+
+        // Delete alias AND simulate restart -> ExternalFileOwnerSentinel MUST be persisted on dest!
+        File.Delete(savedAlt);
+        DownloadPathOwnershipMap.InvalidateInMemoryCache();
+
+        var persistedEntry = DownloadPathOwnershipMap.TryGetEntryStrict(dest);
+        Assert.NotNull(persistedEntry);
+        Assert.False(persistedEntry!.Confirmed);
+        Assert.Equal(DownloadPathOwnershipMap.ExternalFileOwnerSentinel, persistedEntry.SourceKey);
+
+        // Same-size skip MUST return false, and 3rd download MUST STILL NOT overwrite EXT_APP_10!
+        Assert.False(FtpTransferEngine.IsSameSizeLocalFile(jobs[0], skipSameSize: true, resKey));
+
+        var (flags3, preexisting3) = FtpTransferEngine.CaptureInitialDownloadStartState(jobs, resKey, DownloadPathOwnershipMap.LoadSnapshotIndexStrict());
+        Assert.False(flags3[0]); // File exists at start of 3rd download
+        string tmp3 = FtpTransferEngine.BuildIndependentLocalTempPath(dest);
+        File.WriteAllText(tmp3, "THIRD_FTP!", new UTF8Encoding(false));
+        bool ow3 = true;
+        string saved3 = DownloadPathOwnershipMap.CommitDownloadedFileAtomically(
+            dlRoot, dest, "/report.csv", resKey, false,
+            (r, ow) => { ow3 = ow; File.Move(tmp3, r, overwrite: ow); },
+            candidateExistedBeforeDownload: !flags3[0],
+            preexistingLocalPathsAtStart: preexisting3[0]);
+
+        Assert.False(ow3);
+        Assert.NotEqual(dest, saved3, StringComparer.OrdinalIgnoreCase);
+        Assert.Equal("EXT_APP_10", File.ReadAllText(dest, Encoding.UTF8));
+        Assert.Equal("THIRD_FTP!", File.ReadAllText(saved3, Encoding.UTF8));
+    }
+
+    [Fact]
+    public void BackupDestination_FileAndFolderNameCollisions_CaseAndSanitizeHash_BothOrdersNeverCollide()
+    {
+        // P2-02 (v0.7.32): Backup file-vs-folder collisions in BOTH orders, for BOTH case collisions & sanitize-hash collisions!
+        // Order A: File first, then Folder
+        string filesDirA = Path.Combine(_tempRoot, "p202_bk_file_then_dir");
+        Directory.CreateDirectory(filesDirA);
+        var mapperA = new RemoteDirectoryLocalPathMapper(filesDirA);
+        var usedA = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        // 1) Case collision: file /App then /app/index.php
+        string bkFileAppA = FtpTransferEngine.BuildUniqueBackupDestinationPath(filesDirA, "/App", mapperA, usedA, null, out _);
+        string bkDirAppIdxA = FtpTransferEngine.BuildUniqueBackupDestinationPath(filesDirA, "/app/index.php", mapperA, usedA, null, out bool dirRenA);
+        Assert.True(dirRenA);
+        Assert.NotEqual(bkFileAppA, Path.GetDirectoryName(bkDirAppIdxA)!, StringComparer.OrdinalIgnoreCase);
+
+        // 2) Sanitize-hash collision: file /data:a (data_a_4abbbad1) then /data_a_4abbbad1/index.php
+        string bkFileColonA = FtpTransferEngine.BuildUniqueBackupDestinationPath(filesDirA, "/data:a", mapperA, usedA, null, out _);
+        string bkDirLitIdxA = FtpTransferEngine.BuildUniqueBackupDestinationPath(filesDirA, "/data_a_4abbbad1/index.php", mapperA, usedA, null, out bool dirLitRenA);
+        Assert.True(dirLitRenA);
+        Assert.NotEqual(bkFileColonA, Path.GetDirectoryName(bkDirLitIdxA)!, StringComparer.OrdinalIgnoreCase);
+
+        // Verify all 4 files can actually be created simultaneously on Windows filesystem without IOException!
+        foreach (string p in new[] { bkFileAppA, bkDirAppIdxA, bkFileColonA, bkDirLitIdxA })
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(p)!);
+            File.WriteAllText(p, "OK", new UTF8Encoding(false));
+            Assert.True(File.Exists(p));
+        }
+
+        // Order B: Folder first, then File
+        string filesDirB = Path.Combine(_tempRoot, "p202_bk_dir_then_file");
+        Directory.CreateDirectory(filesDirB);
+        var mapperB = new RemoteDirectoryLocalPathMapper(filesDirB);
+        var usedB = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        // 1) Case collision: /app/index.php then file /App
+        string bkDirAppIdxB = FtpTransferEngine.BuildUniqueBackupDestinationPath(filesDirB, "/app/index.php", mapperB, usedB, null, out _);
+        string bkFileAppB = FtpTransferEngine.BuildUniqueBackupDestinationPath(filesDirB, "/App", mapperB, usedB, null, out bool fileRenB);
+        Assert.True(fileRenB);
+        Assert.NotEqual(bkFileAppB, Path.GetDirectoryName(bkDirAppIdxB)!, StringComparer.OrdinalIgnoreCase);
+
+        // 2) Sanitize-hash collision: /data:a/config.php (folder data_a_4abbbad1) then file /data_a_4abbbad1
+        string bkDirColonCfgB = FtpTransferEngine.BuildUniqueBackupDestinationPath(filesDirB, "/data:a/config.php", mapperB, usedB, null, out _);
+        string bkFileLitB = FtpTransferEngine.BuildUniqueBackupDestinationPath(filesDirB, "/data_a_4abbbad1", mapperB, usedB, null, out bool fileLitRenB);
+        Assert.True(fileLitRenB);
+        Assert.NotEqual(bkFileLitB, Path.GetDirectoryName(bkDirColonCfgB)!, StringComparer.OrdinalIgnoreCase);
+
+        // Verify all 4 files can actually be created simultaneously on disk without IOException!
+        foreach (string p in new[] { bkDirAppIdxB, bkFileAppB, bkDirColonCfgB, bkFileLitB })
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(p)!);
+            File.WriteAllText(p, "OK", new UTF8Encoding(false));
+            Assert.True(File.Exists(p));
+        }
+    }
+
+    [Fact]
+    public void DownloadCollision_FileAndFolderNameCollisions_CaseAndSanitizeHash_BothOrdersAndCrossSessionNeverFail()
+    {
+        // P2-02 (v0.7.32): Normal download file-vs-folder collisions in same batch (both orders) AND cross-session on disk!
+        const string resKey = "ftp.example.com|21|u";
+
+        // Part 1: Same batch, File first -> Folder second (case + sanitize-hash + nested)
+        string rootA = Path.Combine(_tempRoot, "p202_dl_file_then_dir");
+        Directory.CreateDirectory(rootA);
+        var jobsA = new List<TransferJob>
+        {
+            new("/App", FtpTransferEngine.BuildSafeLocalPath(rootA, "/App"), 10, false, TransferJobKind.FileTransfer, rootA),
+            new("/app/index.php", FtpTransferEngine.BuildSafeLocalPath(rootA, "/app/index.php"), 10, false, TransferJobKind.FileTransfer, rootA),
+            new("/data:a", FtpTransferEngine.BuildSafeLocalPath(rootA, "/data:a"), 10, false, TransferJobKind.FileTransfer, rootA),
+            new("/data_a_4abbbad1/index.php", FtpTransferEngine.BuildSafeLocalPath(rootA, "/data_a_4abbbad1/index.php"), 10, false, TransferJobKind.FileTransfer, rootA),
+            new("/sub/Item", FtpTransferEngine.BuildSafeLocalPath(rootA, "/sub/Item"), 10, false, TransferJobKind.FileTransfer, rootA),
+            new("/sub/item/leaf.txt", FtpTransferEngine.BuildSafeLocalPath(rootA, "/sub/item/leaf.txt"), 10, false, TransferJobKind.FileTransfer, rootA)
+        };
+        var resolvedA = FtpTransferEngine.DeduplicateAndResolveDownloadCollisions(jobsA, null, resKey, DownloadPathOwnershipMap.LoadSnapshotIndexStrict());
+        Assert.Equal(6, resolvedA.Count);
+        Assert.NotEqual(resolvedA[0].LocalPath, Path.GetDirectoryName(resolvedA[1].LocalPath)!, StringComparer.OrdinalIgnoreCase);
+        Assert.NotEqual(resolvedA[2].LocalPath, Path.GetDirectoryName(resolvedA[3].LocalPath)!, StringComparer.OrdinalIgnoreCase);
+        Assert.NotEqual(resolvedA[4].LocalPath, Path.GetDirectoryName(resolvedA[5].LocalPath)!, StringComparer.OrdinalIgnoreCase);
+
+        // Materialize all 6 files on disk to prove zero OS file/directory collision!
+        foreach (var j in resolvedA)
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(j.LocalPath)!);
+            File.WriteAllText(j.LocalPath, "DL_A", new UTF8Encoding(false));
+            Assert.True(File.Exists(j.LocalPath));
+        }
+
+        // Part 2: Same batch, Folder first -> File second (case + sanitize-hash + nested)
+        string rootB = Path.Combine(_tempRoot, "p202_dl_dir_then_file");
+        Directory.CreateDirectory(rootB);
+        var jobsB = new List<TransferJob>
+        {
+            new("/app/index.php", FtpTransferEngine.BuildSafeLocalPath(rootB, "/app/index.php"), 10, false, TransferJobKind.FileTransfer, rootB),
+            new("/App", FtpTransferEngine.BuildSafeLocalPath(rootB, "/App"), 10, false, TransferJobKind.FileTransfer, rootB),
+            new("/data:a/config.php", FtpTransferEngine.BuildSafeLocalPath(rootB, "/data:a/config.php"), 10, false, TransferJobKind.FileTransfer, rootB),
+            new("/data_a_4abbbad1", FtpTransferEngine.BuildSafeLocalPath(rootB, "/data_a_4abbbad1"), 10, false, TransferJobKind.FileTransfer, rootB),
+            new("/sub/item/leaf.txt", FtpTransferEngine.BuildSafeLocalPath(rootB, "/sub/item/leaf.txt"), 10, false, TransferJobKind.FileTransfer, rootB),
+            new("/sub/Item", FtpTransferEngine.BuildSafeLocalPath(rootB, "/sub/Item"), 10, false, TransferJobKind.FileTransfer, rootB)
+        };
+        var resolvedB = FtpTransferEngine.DeduplicateAndResolveDownloadCollisions(jobsB, null, resKey, DownloadPathOwnershipMap.LoadSnapshotIndexStrict());
+        Assert.Equal(6, resolvedB.Count);
+        Assert.NotEqual(resolvedB[1].LocalPath, Path.GetDirectoryName(resolvedB[0].LocalPath)!, StringComparer.OrdinalIgnoreCase);
+        Assert.NotEqual(resolvedB[3].LocalPath, Path.GetDirectoryName(resolvedB[2].LocalPath)!, StringComparer.OrdinalIgnoreCase);
+        Assert.NotEqual(resolvedB[5].LocalPath, Path.GetDirectoryName(resolvedB[4].LocalPath)!, StringComparer.OrdinalIgnoreCase);
+
+        foreach (var j in resolvedB)
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(j.LocalPath)!);
+            File.WriteAllText(j.LocalPath, "DL_B", new UTF8Encoding(false));
+            Assert.True(File.Exists(j.LocalPath));
+        }
+
+        // Part 3: Cross-session disk collision (Session 1 creates file /App and folder /dirx/a.txt; Session 2 downloads /app/index.php and file /dirx)
+        string rootC = Path.Combine(_tempRoot, "p202_dl_cross_session_file_dir");
+        Directory.CreateDirectory(rootC);
+
+        // Session 1: commit file /App and /dirx/a.txt
+        string candFileApp = FtpTransferEngine.BuildSafeLocalPath(rootC, "/App", out bool t1);
+        string tmpC1 = FtpTransferEngine.BuildIndependentLocalTempPath(candFileApp);
+        File.WriteAllText(tmpC1, "FILE_APP", new UTF8Encoding(false));
+        string savedFileApp = DownloadPathOwnershipMap.CommitDownloadedFileAtomically(
+            rootC, candFileApp, "/App", resKey, t1,
+            (r, ow) => File.Move(tmpC1, r, overwrite: ow),
+            candidateExistedBeforeDownload: false);
+
+        string candDirFile = FtpTransferEngine.BuildSafeLocalPath(rootC, "/dirx/a.txt", out bool t2);
+        Directory.CreateDirectory(Path.GetDirectoryName(candDirFile)!);
+        string tmpC2 = FtpTransferEngine.BuildIndependentLocalTempPath(candDirFile);
+        File.WriteAllText(tmpC2, "DIRX_A", new UTF8Encoding(false));
+        string savedDirFile = DownloadPathOwnershipMap.CommitDownloadedFileAtomically(
+            rootC, candDirFile, "/dirx/a.txt", resKey, t2,
+            (r, ow) => { Directory.CreateDirectory(Path.GetDirectoryName(r)!); File.Move(tmpC2, r, overwrite: ow); },
+            candidateExistedBeforeDownload: false);
+
+        DownloadPathOwnershipMap.InvalidateInMemoryCache();
+
+        // Session 2: download /app/index.php (collides with existing file App!) and file /dirx (collides with existing folder dirx!)
+        string candAppIdx = FtpTransferEngine.BuildSafeLocalPath(rootC, "/app/index.php", out bool t3);
+        string tmpC3 = FtpTransferEngine.BuildIndependentLocalTempPath(Path.Combine(rootC, "tmp_idx"));
+        File.WriteAllText(tmpC3, "APP_IDX", new UTF8Encoding(false));
+        string savedAppIdx = DownloadPathOwnershipMap.CommitDownloadedFileAtomically(
+            rootC, candAppIdx, "/app/index.php", resKey, t3,
+            (r, ow) => { Directory.CreateDirectory(Path.GetDirectoryName(r)!); File.Move(tmpC3, r, overwrite: ow); },
+            candidateExistedBeforeDownload: false);
+
+        string candFileDirx = FtpTransferEngine.BuildSafeLocalPath(rootC, "/dirx", out bool t4);
+        string tmpC4 = FtpTransferEngine.BuildIndependentLocalTempPath(Path.Combine(rootC, "tmp_dirx"));
+        File.WriteAllText(tmpC4, "FILE_DIRX", new UTF8Encoding(false));
+        string savedFileDirx = DownloadPathOwnershipMap.CommitDownloadedFileAtomically(
+            rootC, candFileDirx, "/dirx", resKey, t4,
+            (r, ow) => File.Move(tmpC4, r, overwrite: ow),
+            candidateExistedBeforeDownload: false);
+
+        Assert.NotEqual(savedFileApp, Path.GetDirectoryName(savedAppIdx)!, StringComparer.OrdinalIgnoreCase);
+        Assert.NotEqual(Path.GetDirectoryName(savedDirFile)!, savedFileDirx, StringComparer.OrdinalIgnoreCase);
+        Assert.Equal("FILE_APP", File.ReadAllText(savedFileApp, Encoding.UTF8));
+        Assert.Equal("APP_IDX", File.ReadAllText(savedAppIdx, Encoding.UTF8));
+        Assert.Equal("DIRX_A", File.ReadAllText(savedDirFile, Encoding.UTF8));
+        Assert.Equal("FILE_DIRX", File.ReadAllText(savedFileDirx, Encoding.UTF8));
+    }
 }
 

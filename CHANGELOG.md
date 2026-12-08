@@ -1,3 +1,16 @@
+## [v0.7.32] - 2026-12-08
+
+### Security & Critical Fixes (P1: 1件)
+- **【P1-01】転送開始時の存在確認を単一スナップショットへ統一し、二重確認間の外部ファイル出現による永続保護漏れを解消 (`FtpTransferEngine.cs`)**:
+  - `CaptureInitialDownloadStartState` を導入し、`ExecuteJobsAsync` で所有権スナップショット読込後に「初回非上書き保護フラグ（`RequireNonOverwriteAtStart`）」と「パス別開始時実在セット（`PreexistingLocalPathsPerJob`）」を単一パスで一括確定（同一の `job.LocalPath` に対する二重 `File.Exists` を廃止）。
+  - `CaptureInitialPreexistingLocalPathsPerJob` も初回非上書きフラグを受け取れるよう拡張し、`CommitDownloadedFileAtomically` / `ResolveDownloadLocalPathWithOwnershipMap` の双方に `IsTrustedPreexistingAtStart` 防御ガードを導入。仮に矛盾する開始状態（`candidateExistedBeforeDownload == false` かつ `preexistingLocalPathsAtStart` に元候補含有）が渡されても安全側を優先し、`ExternalFileOwnerSentinel` を確実に WAL へ永続保存。
+
+### Fixed & Improved (P2: 1件 ＋ xUnit 回帰テスト 264 ケースへ拡充)
+- **【P2-02】ファイル名とフォルダ名の衝突（大文字小文字差異・ハッシュ変換後衝突の双方）を通常ダウンロードおよびバックアップの両経路で自動分離 (`FtpTransferEngine.cs`)**:
+  - `RemoteDirectoryLocalPathMapper` に予約済みファイルパス追跡（`RegisterReservedFilePath` / `IsReservedDirectoryPath` / `IsReservedFilePath`）と `File.Exists` 検査を追加。
+  - `EnsureUniqueLocalPath`・`ResolveDownloadLocalPathWithOwnershipMap`・`BuildUniqueBackupDestinationPath`・`DeduplicateAndResolveDownloadCollisions`・`BuildDownloadPreviewAsync` の全経路で、ファイル⇔フォルダの相互衝突（例：`/App` と `/app/index.php`、`/data:a` と `/data_a_4abbbad1/index.php`、および逆順・別セッション既存ファイル／フォルダ）をハッシュ付き別名へ自動分離し、転送・バックアップ失敗を防止。
+- **【自動回帰テスト拡充】`tests/FTPDX.Tests/SafetyAndRecoveryTests.cs` を `[Fact]` 153 件 ＋ `[Theory]` 12 メソッド（計 264 実行ケース）へ拡充**（二重存在確認間レース＆矛盾状態での外部ファイル永続保護・再起動後検証テスト、およびバックアップ／通常ダウンロード双方におけるファイル⇔フォルダ衝突テストを追加）。
+
 ## [v0.7.31] - 2026-12-08
 
 ### Fixed & Improved (P2: 2件全件修正 ＋ xUnit 回帰テスト 261 ケースへ拡充)
