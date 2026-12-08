@@ -1,3 +1,12 @@
+## [v0.9.6] - 2026-12-09
+
+### Fixed & Improved (P2: 1件修正 ＋ xUnit 回帰テスト 325 ケースへ拡充)
+- **【P2-01】WebDAV・Amazon S3 ダウンロード中の無通信（通信停止）に対するアイドル読み取りタイムアウトを追加 (`RemoteStorageClients.cs`)**:
+  - `HttpStreamTransferHelper`（既定アイドルタイムアウト 60 秒）を新設し、`WebDavRemoteStorageClient.DownloadFileAsync` と `S3RemoteStorageClient.DownloadFileAsync` の応答ヘッダー待機・本文ストリーム読み取りの双方へ適用。
+  - `HttpCompletionOption.ResponseHeadersRead` 使用時に本文受信が途中停止しても永久ハングせず、`OperationCanceledException` ではなく `IOException`（`InnerException: TimeoutException`）を送出することで、ユーザー自身のキャンセルと厳密区別しながら既存の自動再接続・再試行経路（`ExecuteWithRetryAsync`）へ安全に移行。
+  - 正常にデータを受信し続けている間は毎回タイマーを更新するため、大容量ファイルの長時間転送は時間上限なく継続可能（ローカルディスク書き込み中はタイマーを一時停止し誤発火を防止）。
+- **【自動回帰テスト拡充】ローカル `TcpListener` HTTP サーバーを用いた実ソケット結合テスト 3 件を `tests/FTPDX.Tests/SafetyAndRecoveryTests.cs` へ追加（`[Fact]` 214 件 ＋ `[Theory]` 12 メソッド・計 325 実行ケース）**。
+
 ## [v0.9.5] - 2026-12-09
 
 ### Fixed & Improved (P2: 2件全件修正 ＋ xUnit 回帰テスト 322 ケースへ拡充)

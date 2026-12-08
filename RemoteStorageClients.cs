@@ -369,6 +369,165 @@ internal interface IRemoteStorageClient : IAsyncDisposable
     Task<long> VerifyFileKindAndSizeAsync(string remoteDir, string remotePath, bool isManagedInternalTempFile, CancellationToken ct);
 }
 
+/// <summary>
+/// P2-01 (v0.9.6): HTTP 系プロトコル (WebDAV / Amazon S3) のダウンロードにおける無通信(アイドル)読み取りタイムアウト制御。
+/// ・HttpCompletionOption.ResponseHeadersRead 使用時でも本文読み取り中の通信停止を確実に検知する。
+/// ・正常にデータを受信し続けている限り大容量ファイルの長時間転送は継続する。
+/// ・無通信タイムアウト時は OperationCanceledException ではなく IOException (InnerException: TimeoutException) を送出し、
+///   ユーザー自身のキャンセル (ct.IsCancellationRequested) と厳密に区別して既存の自動再接続・再試行経路へ接続する。
+/// </summary>
+internal static class HttpStreamTransferHelper
+{
+    public static readonly TimeSpan DefaultIdleReadTimeout = TimeSpan.FromSeconds(60);
+
+    internal static TimeSpan? IdleReadTimeoutOverride { get; set; }
+
+    internal static TimeSpan EffectiveIdleReadTimeout
+        => IdleReadTimeoutOverride is { } ov && ov > TimeSpan.Zero ? ov : DefaultIdleReadTimeout;
+
+    public static async Task<HttpResponseMessage> SendHeadersWithIdleTimeoutAsync(
+        Func<CancellationToken, Task<HttpResponseMessage>> sendAsync,
+        string remotePath,
+        string protocolLabel,
+        CancellationToken ct,
+        TimeSpan? idleReadTimeoutOverride = null)
+    {
+        TimeSpan timeout = idleReadTimeoutOverride is { } ov && ov > TimeSpan.Zero ? ov : EffectiveIdleReadTimeout;
+        using var headerCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        headerCts.CancelAfter(timeout);
+        try
+        {
+            return await sendAsync(headerCts.Token);
+        }
+        catch (OperationCanceledException ex) when (!ct.IsCancellationRequested)
+        {
+            throw new IOException(
+                $"{protocolLabel} ダウンロード応答ヘッダーの待機が {timeout.TotalSeconds:0.#} 秒を超過したためタイムアウトしました ({remotePath})。",
+                new TimeoutException($"{protocolLabel} response header timeout after {timeout.TotalSeconds:0.#}s: {remotePath}", ex));
+        }
+        finally
+        {
+            if (!headerCts.IsCancellationRequested)
+            {
+                headerCts.CancelAfter(Timeout.InfiniteTimeSpan);
+            }
+        }
+    }
+
+    public static async Task<long> CopyResponseBodyWithIdleReadTimeoutAsync(
+        HttpResponseMessage response,
+        string localPath,
+        string remotePath,
+        IProgress<FtpProgress>? progress,
+        string protocolLabel,
+        CancellationToken ct,
+        TimeSpan? idleReadTimeoutOverride = null)
+    {
+        TimeSpan idleTimeout = idleReadTimeoutOverride is { } ov && ov > TimeSpan.Zero ? ov : EffectiveIdleReadTimeout;
+        long totalLen = response.Content.Headers.ContentLength ?? -1;
+
+        Stream netStream;
+        using (var streamCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
+        {
+            streamCts.CancelAfter(idleTimeout);
+            try
+            {
+                netStream = await response.Content.ReadAsStreamAsync(streamCts.Token);
+            }
+            catch (OperationCanceledException ex) when (!ct.IsCancellationRequested)
+            {
+                throw new IOException(
+                    $"{protocolLabel} ダウンロードストリーム開始が {idleTimeout.TotalSeconds:0.#} 秒を超過したためタイムアウトしました ({remotePath})。",
+                    new TimeoutException($"{protocolLabel} response stream open timeout after {idleTimeout.TotalSeconds:0.#}s: {remotePath}", ex));
+            }
+            finally
+            {
+                if (!streamCts.IsCancellationRequested)
+                {
+                    streamCts.CancelAfter(Timeout.InfiniteTimeSpan);
+                }
+            }
+        }
+
+        await using (netStream)
+        using (var localStream = new FileStream(localPath, FileMode.Create, FileAccess.Write, FileShare.None, 65536, useAsync: true))
+        {
+            return await CopyStreamWithIdleReadTimeoutAsync(
+                netStream, localStream, totalLen, localPath, remotePath, progress, idleTimeout, protocolLabel, ct);
+        }
+    }
+
+    internal static async Task<long> CopyStreamWithIdleReadTimeoutAsync(
+        Stream netStream,
+        Stream localStream,
+        long totalLen,
+        string localPath,
+        string remotePath,
+        IProgress<FtpProgress>? progress,
+        TimeSpan idleReadTimeout,
+        string protocolLabel,
+        CancellationToken ct)
+    {
+        byte[] buffer = new byte[65536];
+        long received = 0;
+        var idleCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        try
+        {
+            while (true)
+            {
+                ct.ThrowIfCancellationRequested();
+
+                // ReadAsync 完了とタイマー発火が同時発生した場合でも誤タイムアウトしないよう再生成
+                if (idleCts.IsCancellationRequested)
+                {
+                    idleCts.Dispose();
+                    idleCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                }
+
+                int read;
+                idleCts.CancelAfter(idleReadTimeout);
+                try
+                {
+                    read = await netStream.ReadAsync(buffer.AsMemory(0, buffer.Length), idleCts.Token);
+                }
+                catch (OperationCanceledException ex) when (!ct.IsCancellationRequested)
+                {
+                    throw new IOException(
+                        $"{protocolLabel} ダウンロード中にデータ受信が {idleReadTimeout.TotalSeconds:0.#} 秒以上停止したためタイムアウトしました ({remotePath}, 受信済み: {received:N0} B)。",
+                        new TimeoutException($"{protocolLabel} idle read timeout after {idleReadTimeout.TotalSeconds:0.#}s: {remotePath}", ex));
+                }
+                finally
+                {
+                    if (!idleCts.IsCancellationRequested)
+                    {
+                        idleCts.CancelAfter(Timeout.InfiniteTimeSpan);
+                    }
+                }
+
+                if (read <= 0) break;
+
+                await localStream.WriteAsync(buffer.AsMemory(0, read), ct);
+                received += read;
+                double pct = totalLen > 0 ? Math.Min(100.0, received * 100.0 / totalLen) : 0.0;
+                progress?.Report(new FtpProgress(pct, received, 0, TimeSpan.Zero, localPath, remotePath, null));
+            }
+
+            if (totalLen >= 0 && received < totalLen)
+            {
+                throw new IOException(
+                    $"{protocolLabel} ダウンロードが途中で終了しました ({remotePath}, 受信済み: {received:N0} B / 期待値: {totalLen:N0} B)。");
+            }
+
+            await localStream.FlushAsync(ct);
+            return received;
+        }
+        finally
+        {
+            idleCts.Dispose();
+        }
+    }
+}
+
 internal sealed class ProgressStreamContent : HttpContent
 {
     private readonly Stream _source;
@@ -1621,7 +1780,7 @@ internal sealed class WebDavRemoteStorageClient : IRemoteStorageClient
     private HttpRequestMessage CreateRequest(HttpMethod method, Uri uri)
     {
         var req = new HttpRequestMessage(method, uri);
-        req.Headers.UserAgent.ParseAdd("FTPDX/0.9.5");
+        req.Headers.UserAgent.ParseAdd("FTPDX/0.9.6");
         if (_sendPreemptiveBasicAuth && (!string.IsNullOrEmpty(_info.User) || !string.IsNullOrEmpty(_info.Password)))
         {
             string rawCreds = $"{_info.User ?? ""}:{_info.Password ?? ""}";
@@ -1967,24 +2126,15 @@ internal sealed class WebDavRemoteStorageClient : IRemoteStorageClient
         Uri uri = BuildWebDavUri(_info.Host, _info.Port, _useHttps, _basePath, exact, trailingSlash: false);
 
         using var req = CreateRequest(HttpMethod.Get, uri);
-        using var resp = await http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct);
+        using var resp = await HttpStreamTransferHelper.SendHeadersWithIdleTimeoutAsync(
+            tok => http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, tok),
+            exact,
+            "WebDAV",
+            ct);
         ThrowIfAuthOrRejection(resp, exact);
 
-        long totalLen = resp.Content.Headers.ContentLength ?? -1;
-        using var netStream = await resp.Content.ReadAsStreamAsync(ct);
-        using var localStream = new FileStream(localPath, FileMode.Create, FileAccess.Write, FileShare.None, 65536, useAsync: true);
-
-        byte[] buffer = new byte[65536];
-        long received = 0;
-        int read;
-        while ((read = await netStream.ReadAsync(buffer.AsMemory(0, buffer.Length), ct)) > 0)
-        {
-            await localStream.WriteAsync(buffer.AsMemory(0, read), ct);
-            received += read;
-            double pct = totalLen > 0 ? Math.Min(100.0, received * 100.0 / totalLen) : 0.0;
-            progress?.Report(new FtpProgress(pct, received, 0, TimeSpan.Zero, localPath, exact, null));
-        }
-        await localStream.FlushAsync(ct);
+        await HttpStreamTransferHelper.CopyResponseBodyWithIdleReadTimeoutAsync(
+            resp, localPath, exact, progress, "WebDAV", ct);
         return FtpStatus.Success;
     }
 
@@ -2534,7 +2684,7 @@ internal sealed class S3RemoteStorageClient : IRemoteStorageClient
         var http = _http ?? throw new IOException("Amazon S3 に接続されていません。");
         var (uri, canonicalPath) = BuildS3RequestTarget(_endpointHost, _info.Port, _useHttps, bucket, key, _info.S3ForcePathStyle, queryParams);
         using var req = new HttpRequestMessage(method, uri);
-        req.Headers.UserAgent.ParseAdd("FTPDX/0.9.5");
+        req.Headers.UserAgent.ParseAdd("FTPDX/0.9.6");
         if (content != null) req.Content = content;
 
         S3SigV4Signer.SignRequest(
@@ -3102,24 +3252,15 @@ internal sealed class S3RemoteStorageClient : IRemoteStorageClient
             throw new RemoteProtocolRejectionException("400", $"S3 バケット名またはオブジェクトキーが未指定です: {remotePath}");
         }
 
-        using var resp = await SendSignedAsync(HttpMethod.Get, bucket, key, null, S3SigV4Signer.EmptyPayloadSha256, null, null, HttpCompletionOption.ResponseHeadersRead, ct);
+        using var resp = await HttpStreamTransferHelper.SendHeadersWithIdleTimeoutAsync(
+            tok => SendSignedAsync(HttpMethod.Get, bucket, key, null, S3SigV4Signer.EmptyPayloadSha256, null, null, HttpCompletionOption.ResponseHeadersRead, tok),
+            remotePath,
+            "Amazon S3",
+            ct);
         await ThrowIfS3ErrorAsync(resp, remotePath, ct);
 
-        long totalLen = resp.Content.Headers.ContentLength ?? -1;
-        using var netStream = await resp.Content.ReadAsStreamAsync(ct);
-        using var localStream = new FileStream(localPath, FileMode.Create, FileAccess.Write, FileShare.None, 65536, useAsync: true);
-
-        byte[] buffer = new byte[65536];
-        long received = 0;
-        int read;
-        while ((read = await netStream.ReadAsync(buffer.AsMemory(0, buffer.Length), ct)) > 0)
-        {
-            await localStream.WriteAsync(buffer.AsMemory(0, read), ct);
-            received += read;
-            double pct = totalLen > 0 ? Math.Min(100.0, received * 100.0 / totalLen) : 0.0;
-            progress?.Report(new FtpProgress(pct, received, 0, TimeSpan.Zero, localPath, remotePath, null));
-        }
-        await localStream.FlushAsync(ct);
+        await HttpStreamTransferHelper.CopyResponseBodyWithIdleReadTimeoutAsync(
+            resp, localPath, remotePath, progress, "Amazon S3", ct);
         return FtpStatus.Success;
     }
 

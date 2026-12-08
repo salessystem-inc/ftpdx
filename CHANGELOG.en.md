@@ -1,3 +1,11 @@
+## [v0.9.6] - 2026-12-09
+
+### Fixed & Improved (P2-01 Fix + 325 xUnit Test Cases)
+- **[P2-01] Added idle read timeout for stalled WebDAV and Amazon S3 downloads (`RemoteStorageClients.cs`)**:
+  - Added `HttpStreamTransferHelper` (default 60s per-read idle timeout) and applied it to response header receipt and response body streaming in both `WebDavRemoteStorageClient.DownloadFileAsync` and `S3RemoteStorageClient.DownloadFileAsync`.
+  - Stalled connections throw retryable `IOException` wrapping `TimeoutException` (distinct from user-initiated `OperationCanceledException`) so `ExecuteWithRetryAsync` reconnects and retries cleanly, while actively streaming large files continue indefinitely without triggering a whole-transfer timeout.
+- **[Tests]** Added 3 real-socket local HTTP server integration `[Fact]` tests (bringing `SafetyAndRecoveryTests.cs` to 214 `[Fact]` + 12 `[Theory]` = 325 test cases).
+
 ## [v0.9.5] - 2026-12-09
 
 ### Fixed & Improved (All 2 P2 Findings + 322 xUnit Test Cases)

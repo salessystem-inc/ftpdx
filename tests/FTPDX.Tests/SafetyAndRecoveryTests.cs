@@ -116,6 +116,7 @@ public sealed class SafetyAndRecoveryTests : IDisposable
         InstallerEngine.CleanupStepHookForTest = null;
         InstallerEngine.ProcessPathOverrideForTest = null;
         SftpKnownHostsStore.DirectoryOverride = null;
+        HttpStreamTransferHelper.IdleReadTimeoutOverride = null;
         InstallerEngine.UserDataDirOverride = null;
         InstallerEngine.WindowsIntegrationOverride = null;
         InstallerEngine.QuarantineRootOverride = null;
@@ -10727,6 +10728,339 @@ public sealed class SafetyAndRecoveryTests : IDisposable
         Assert.DoesNotContain(scanErrors, e => e.Job.RemotePath == "/site/confirmed_file.bin");
         Assert.Contains(scanErrors, e => e.Job.RemotePath == "/site/confirmed_dir");
         Assert.Contains(scanErrors, e => e.Job.RemotePath == "/site/unknown_item");
+    }
+
+    private static async Task ReadHttpRequestHeadersAsync(System.Net.Sockets.NetworkStream ns, CancellationToken ct)
+    {
+        var sb = new StringBuilder();
+        byte[] b = new byte[1024];
+        while (!sb.ToString().Contains("\r\n\r\n", StringComparison.Ordinal))
+        {
+            int n = await ns.ReadAsync(b.AsMemory(0, b.Length), ct);
+            if (n <= 0) break;
+            sb.Append(Encoding.ASCII.GetString(b, 0, n));
+            if (sb.Length > 32768) break;
+        }
+    }
+
+    [Fact]
+    public async Task WebDavDownload_StalledBodyAfterHeaders_TimesOutAsRetryableIOExceptionAndRetriesToSuccess()
+    {
+        // P2-01 (v0.9.6): Real local HTTP server sends 200 OK headers + partial body then stalls on 1st GET,
+        // and delivers the complete 20-byte body on 2nd GET.
+        // Verifies: (1) idle read timeout fires as IOException(TimeoutException), NOT OperationCanceledException,
+        //           (2) ExecuteWithRetryAsync automatically retries and completes cleanly!
+        HttpStreamTransferHelper.IdleReadTimeoutOverride = TimeSpan.FromMilliseconds(250);
+        using var serverStopCts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+        listener.Start();
+        int port = ((System.Net.IPEndPoint)listener.LocalEndpoint).Port;
+        int getAttempt = 0;
+
+        var serverTask = Task.Run(async () =>
+        {
+            try
+            {
+                while (!serverStopCts.IsCancellationRequested)
+                {
+                    var tcp = await listener.AcceptTcpClientAsync(serverStopCts.Token);
+                    _ = Task.Run(async () =>
+                    {
+                        using (tcp)
+                        using (var ns = tcp.GetStream())
+                        {
+                            try
+                            {
+                                var reqBuf = new byte[4096];
+                                int r = await ns.ReadAsync(reqBuf.AsMemory(0, reqBuf.Length), serverStopCts.Token);
+                                string reqText = Encoding.ASCII.GetString(reqBuf, 0, Math.Max(0, r));
+                                if (reqText.StartsWith("PROPFIND ", StringComparison.OrdinalIgnoreCase))
+                                {
+                                    string davResp = "HTTP/1.1 207 Multi-Status\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                                    await ns.WriteAsync(Encoding.ASCII.GetBytes(davResp), serverStopCts.Token);
+                                    await ns.FlushAsync(serverStopCts.Token);
+                                    return;
+                                }
+
+                                int curGet = Interlocked.Increment(ref getAttempt);
+                                if (curGet == 1)
+                                {
+                                    // Send headers + first 10 bytes of 20-byte body, then stall without closing socket!
+                                    string partial = "HTTP/1.1 200 OK\r\nContent-Length: 20\r\nConnection: close\r\n\r\nPARTIAL_10";
+                                    await ns.WriteAsync(Encoding.ASCII.GetBytes(partial), serverStopCts.Token);
+                                    await ns.FlushAsync(serverStopCts.Token);
+                                    await Task.Delay(TimeSpan.FromSeconds(10), serverStopCts.Token);
+                                }
+                                else
+                                {
+                                    string full = "HTTP/1.1 200 OK\r\nContent-Length: 20\r\nConnection: close\r\n\r\nPARTIAL_10_COMPLETE!";
+                                    await ns.WriteAsync(Encoding.ASCII.GetBytes(full), serverStopCts.Token);
+                                    await ns.FlushAsync(serverStopCts.Token);
+                                }
+                            }
+                            catch { }
+                        }
+                    }, CancellationToken.None);
+                }
+            }
+            catch { }
+        }, CancellationToken.None);
+
+        try
+        {
+            var info = new FtpConnectionInfo("127.0.0.1", port, "", "", EncryptionOption.WebDavHttp, WebDavBasePath: "/");
+            await using var client = new WebDavRemoteStorageClient(info);
+            await client.ConnectAsync(info, null, CancellationToken.None);
+
+            string destPath = Path.Combine(_tempRoot, "p201_webdav_stalled.bin");
+
+            // 1st attempt stalls and MUST throw IOException wrapping TimeoutException (NOT OperationCanceledException!)
+            int reconnects = 0;
+            await using var engine = new FtpTransferEngine();
+            var (ok, lastErr, isAuthFatal) = await engine.ExecuteWithRetryAsync(
+                async tok =>
+                {
+                    if (Volatile.Read(ref getAttempt) == 0)
+                    {
+                        var ex = await Assert.ThrowsAsync<IOException>(() =>
+                            client.DownloadFileAsync(destPath, "/test.bin", null, tok));
+                        Assert.IsNotType<OperationCanceledException>(ex);
+                        Assert.IsType<TimeoutException>(ex.InnerException);
+                        throw ex;
+                    }
+                    var st = await client.DownloadFileAsync(destPath, "/test.bin", null, tok);
+                    Assert.Equal(FtpStatus.Success, st);
+                },
+                async tok =>
+                {
+                    reconnects++;
+                    await client.ConnectAsync(info, null, tok);
+                },
+                "/test.bin",
+                _ => { },
+                CancellationToken.None);
+
+            Assert.True(ok, $"Expected retry to succeed, lastErr={lastErr}");
+            Assert.False(isAuthFatal);
+            Assert.Equal(1, reconnects);
+            Assert.Equal(2, Volatile.Read(ref getAttempt));
+            Assert.Equal("PARTIAL_10_COMPLETE!", File.ReadAllText(destPath, Encoding.UTF8));
+        }
+        finally
+        {
+            serverStopCts.Cancel();
+            listener.Stop();
+            try { await serverTask; } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task S3Download_StalledBodyAfterHeaders_TimesOutAsRetryableIOExceptionAndRetriesToSuccess()
+    {
+        // P2-01 (v0.9.6): Real local S3-compatible HTTP server stalls mid-body on 1st GetObject,
+        // then succeeds on retry!
+        HttpStreamTransferHelper.IdleReadTimeoutOverride = TimeSpan.FromMilliseconds(250);
+        using var serverStopCts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+        listener.Start();
+        int port = ((System.Net.IPEndPoint)listener.LocalEndpoint).Port;
+        int getObjectAttempt = 0;
+
+        var serverTask = Task.Run(async () =>
+        {
+            try
+            {
+                while (!serverStopCts.IsCancellationRequested)
+                {
+                    var tcp = await listener.AcceptTcpClientAsync(serverStopCts.Token);
+                    _ = Task.Run(async () =>
+                    {
+                        using (tcp)
+                        using (var ns = tcp.GetStream())
+                        {
+                            try
+                            {
+                                var reqBuf = new byte[4096];
+                                int r = await ns.ReadAsync(reqBuf.AsMemory(0, reqBuf.Length), serverStopCts.Token);
+                                string reqText = Encoding.ASCII.GetString(reqBuf, 0, Math.Max(0, r));
+                                if (reqText.Contains("list-type=2", StringComparison.OrdinalIgnoreCase))
+                                {
+                                    string listXml = "<ListBucketResult><Name>prod</Name><IsTruncated>false</IsTruncated></ListBucketResult>";
+                                    string listResp = $"HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {Encoding.UTF8.GetByteCount(listXml)}\r\nConnection: close\r\n\r\n{listXml}";
+                                    await ns.WriteAsync(Encoding.UTF8.GetBytes(listResp), serverStopCts.Token);
+                                    await ns.FlushAsync(serverStopCts.Token);
+                                    return;
+                                }
+
+                                int curGet = Interlocked.Increment(ref getObjectAttempt);
+                                if (curGet == 1)
+                                {
+                                    string partial = "HTTP/1.1 200 OK\r\nContent-Length: 20\r\nConnection: close\r\n\r\nS3_HALF_10";
+                                    await ns.WriteAsync(Encoding.ASCII.GetBytes(partial), serverStopCts.Token);
+                                    await ns.FlushAsync(serverStopCts.Token);
+                                    await Task.Delay(TimeSpan.FromSeconds(10), serverStopCts.Token);
+                                }
+                                else
+                                {
+                                    string full = "HTTP/1.1 200 OK\r\nContent-Length: 20\r\nConnection: close\r\n\r\nS3_HALF_10_FULL_OK!!";
+                                    await ns.WriteAsync(Encoding.ASCII.GetBytes(full), serverStopCts.Token);
+                                    await ns.FlushAsync(serverStopCts.Token);
+                                }
+                            }
+                            catch { }
+                        }
+                    }, CancellationToken.None);
+                }
+            }
+            catch { }
+        }, CancellationToken.None);
+
+        try
+        {
+            var info = new FtpConnectionInfo(
+                "127.0.0.1", port, "AKIA_TEST", "SECRET_TEST",
+                EncryptionOption.AmazonS3, S3Bucket: "prod", S3Region: "ap-northeast-1", S3ForcePathStyle: true, S3UseHttp: true);
+            await using var client = new S3RemoteStorageClient(info);
+            await client.ConnectAsync(info, null, CancellationToken.None);
+
+            string destPath = Path.Combine(_tempRoot, "p201_s3_stalled.bin");
+
+            int reconnects = 0;
+            await using var engine = new FtpTransferEngine();
+            var (ok, lastErr, isAuthFatal) = await engine.ExecuteWithRetryAsync(
+                async tok =>
+                {
+                    if (Volatile.Read(ref getObjectAttempt) == 0)
+                    {
+                        var ex = await Assert.ThrowsAsync<IOException>(() =>
+                            client.DownloadFileAsync(destPath, "/app.bin", null, tok));
+                        Assert.IsNotType<OperationCanceledException>(ex);
+                        Assert.IsType<TimeoutException>(ex.InnerException);
+                        throw ex;
+                    }
+                    var st = await client.DownloadFileAsync(destPath, "/app.bin", null, tok);
+                    Assert.Equal(FtpStatus.Success, st);
+                },
+                async tok =>
+                {
+                    reconnects++;
+                    await client.ConnectAsync(info, null, tok);
+                },
+                "/app.bin",
+                _ => { },
+                CancellationToken.None);
+
+            Assert.True(ok, $"Expected S3 retry to succeed, lastErr={lastErr}");
+            Assert.False(isAuthFatal);
+            Assert.Equal(1, reconnects);
+            Assert.Equal(2, Volatile.Read(ref getObjectAttempt));
+            Assert.Equal("S3_HALF_10_FULL_OK!!", File.ReadAllText(destPath, Encoding.UTF8));
+        }
+        finally
+        {
+            serverStopCts.Cancel();
+            listener.Stop();
+            try { await serverTask; } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task HttpIdleReadTimeout_ContinuesLongChunkedTransferAndDistinguishesUserCancellation()
+    {
+        // P2-01 (v0.9.6):
+        // Part A: Active transfer whose TOTAL duration (9 * 100ms = 900ms) EXCEEDS the per-read idle timeout (600ms)
+        //         MUST complete successfully as long as each chunk arrives within the idle timeout!
+        using var serverStopCts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+        listener.Start();
+        int port = ((System.Net.IPEndPoint)listener.LocalEndpoint).Port;
+
+        var serverTask = Task.Run(async () =>
+        {
+            try
+            {
+                while (!serverStopCts.IsCancellationRequested)
+                {
+                    var tcp = await listener.AcceptTcpClientAsync(serverStopCts.Token);
+                    _ = Task.Run(async () =>
+                    {
+                        using (tcp)
+                        using (var ns = tcp.GetStream())
+                        {
+                            try
+                            {
+                                var reqBuf = new byte[4096];
+                                int r = await ns.ReadAsync(reqBuf.AsMemory(0, reqBuf.Length), serverStopCts.Token);
+                                string reqText = Encoding.ASCII.GetString(reqBuf, 0, Math.Max(0, r));
+                                if (reqText.StartsWith("PROPFIND ", StringComparison.OrdinalIgnoreCase))
+                                {
+                                    await ns.WriteAsync(Encoding.ASCII.GetBytes("HTTP/1.1 207 Multi-Status\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"), serverStopCts.Token);
+                                    return;
+                                }
+                                if (reqText.Contains("/slow_ok.bin", StringComparison.Ordinal))
+                                {
+                                    // 9 chunks x 4 bytes = 36 bytes, spaced by 100ms (total ~900ms > 600ms idle timeout!)
+                                    await ns.WriteAsync(Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\nContent-Length: 36\r\nConnection: close\r\n\r\n"), serverStopCts.Token);
+                                    for (int i = 0; i < 9; i++)
+                                    {
+                                        await Task.Delay(100, serverStopCts.Token);
+                                        await ns.WriteAsync(Encoding.ASCII.GetBytes($"CH{i:00}"), serverStopCts.Token);
+                                        await ns.FlushAsync(serverStopCts.Token);
+                                    }
+                                }
+                                else if (reqText.Contains("/hang_cancel.bin", StringComparison.Ordinal))
+                                {
+                                    await ns.WriteAsync(Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\nWAIT"), serverStopCts.Token);
+                                    await ns.FlushAsync(serverStopCts.Token);
+                                    await Task.Delay(TimeSpan.FromSeconds(10), serverStopCts.Token);
+                                }
+                            }
+                            catch { }
+                        }
+                    }, CancellationToken.None);
+                }
+            }
+            catch { }
+        }, CancellationToken.None);
+
+        try
+        {
+            var info = new FtpConnectionInfo("127.0.0.1", port, "", "", EncryptionOption.WebDavHttp, WebDavBasePath: "/");
+            await using var client = new WebDavRemoteStorageClient(info);
+            await client.ConnectAsync(info, null, CancellationToken.None);
+
+            // Part A: Continuous slow transfer exceeds idle timeout in total duration, yet succeeds!
+            HttpStreamTransferHelper.IdleReadTimeoutOverride = TimeSpan.FromMilliseconds(600);
+            string slowDest = Path.Combine(_tempRoot, "p201_slow_ok.bin");
+            var st = await client.DownloadFileAsync(slowDest, "/slow_ok.bin", null, CancellationToken.None);
+            Assert.Equal(FtpStatus.Success, st);
+            Assert.Equal("CH00CH01CH02CH03CH04CH05CH06CH07CH08", File.ReadAllText(slowDest, Encoding.UTF8));
+
+            // Part B: User cancellation MUST propagate OperationCanceledException (NEVER retried as timeout!)
+            HttpStreamTransferHelper.IdleReadTimeoutOverride = TimeSpan.FromSeconds(10);
+            string cancelDest = Path.Combine(_tempRoot, "p201_user_cancel.bin");
+            using var userCts = new CancellationTokenSource(TimeSpan.FromMilliseconds(150));
+            int retryAttempts = 0;
+            await using var engine = new FtpTransferEngine();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+                engine.ExecuteWithRetryAsync(
+                    async tok =>
+                    {
+                        retryAttempts++;
+                        await client.DownloadFileAsync(cancelDest, "/hang_cancel.bin", null, tok);
+                    },
+                    _ => Task.CompletedTask,
+                    "/hang_cancel.bin",
+                    _ => { },
+                    userCts.Token));
+            Assert.Equal(1, retryAttempts); // User cancel MUST NOT retry!
+        }
+        finally
+        {
+            serverStopCts.Cancel();
+            listener.Stop();
+            try { await serverTask; } catch { }
+        }
     }
 }
 
