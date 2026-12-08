@@ -10241,42 +10241,73 @@ public sealed class SafetyAndRecoveryTests : IDisposable
         string v090S3Rk = "s3:https:31:s3.ap-northeast-1.amazonaws.com|443|14:ap-northeast-1|4:prod|9:AKIA_V090";
         string legacyS3SrcKey = DownloadPathOwnershipMap.BuildSourceKey(v090S3Rk, "/app/config.json");
 
+        var davConn = new FtpConnectionInfo("dav.example.com", 443, "alice", "pw", EncryptionOption.WebDavHttps, WebDavBasePath: "/dav");
+        string v090DavRk = "webdav:https:15:dav.example.com|443|4:/dav|5:alice";
+        string legacyDavSrcKey = DownloadPathOwnershipMap.BuildSourceKey(v090DavRk, "/web/index.php");
+
         string localFile = Path.Combine(dlRoot, "app", "config.json");
         Directory.CreateDirectory(Path.GetDirectoryName(localFile)!);
-        File.WriteAllText(localFile, "S3_V090_DATA", new UTF8Encoding(false));
+        string davLocalFile = Path.Combine(dlRoot, "web", "index.php");
+        Directory.CreateDirectory(Path.GetDirectoryName(davLocalFile)!);
 
-        // Simulate v0.9.0 writing download_path_map.json with legacy 5-field S3 ResourceKey + virtual path
-        string tmpSeed = Path.Combine(dlRoot, "seed.tmp");
-        File.WriteAllText(tmpSeed, "S3_V090_DATA", new UTF8Encoding(false));
-        DownloadPathOwnershipMap.CommitDownloadedFileAtomically(
+        // Simulate v0.9.0 committing fresh downloads (destination does NOT pre-exist before commit!)
+        string tmpSeedS3 = Path.Combine(dlRoot, "seed_s3.tmp");
+        File.WriteAllText(tmpSeedS3, "S3_V090_DATA", new UTF8Encoding(false));
+        string committedS3 = DownloadPathOwnershipMap.CommitDownloadedFileAtomically(
             dlRoot, localFile, "/app/config.json", v090S3Rk, wasTransformed: false,
-            (dest, allowOv) => File.Move(tmpSeed, dest, overwrite: true),
+            (dest, allowOv) => File.Move(tmpSeedS3, dest, overwrite: allowOv),
             candidateExistedBeforeDownload: false);
+        Assert.Equal(localFile, committedS3);
+
+        string tmpSeedDav = Path.Combine(dlRoot, "seed_dav.tmp");
+        File.WriteAllText(tmpSeedDav, "DAV_V090_TXT", new UTF8Encoding(false));
+        string committedDav = DownloadPathOwnershipMap.CommitDownloadedFileAtomically(
+            dlRoot, davLocalFile, "/web/index.php", v090DavRk, wasTransformed: false,
+            (dest, allowOv) => File.Move(tmpSeedDav, dest, overwrite: allowOv),
+            candidateExistedBeforeDownload: false);
+        Assert.Equal(davLocalFile, committedDav);
 
         // Force full reload (simulating restart after upgrading to v0.9.3)
         DownloadPathOwnershipMap.InvalidateInMemoryCache();
         var idx = DownloadPathOwnershipMap.LoadSnapshotIndexStrict();
 
+        // 1) Verify S3 migration
         string newS3Rk = FtpTransferEngine.BuildResourceKey(s3Pinned);
-        string canonicalRemote = FtpTransferEngine.ToCanonicalRemotePath(s3Pinned, "/app/config.json");
-        string expectedNewSrcKey = DownloadPathOwnershipMap.BuildSourceKey(newS3Rk, canonicalRemote);
-        Assert.NotEqual(legacyS3SrcKey, expectedNewSrcKey);
+        string canonicalS3Remote = FtpTransferEngine.ToCanonicalRemotePath(s3Pinned, "/app/config.json");
+        string expectedNewS3SrcKey = DownloadPathOwnershipMap.BuildSourceKey(newS3Rk, canonicalS3Remote);
+        Assert.NotEqual(legacyS3SrcKey, expectedNewS3SrcKey);
 
         string normLocal = DownloadPathOwnershipMap.NormalizeLocalKey(localFile);
-        Assert.True(idx.Entries.TryGetValue(normLocal, out var migratedEntry));
-        Assert.Equal(expectedNewSrcKey, migratedEntry!.SourceKey);
-        Assert.True(migratedEntry.Confirmed);
+        Assert.True(idx.Entries.TryGetValue(normLocal, out var migratedS3Entry));
+        Assert.Equal(expectedNewS3SrcKey, migratedS3Entry!.SourceKey);
+        Assert.True(migratedS3Entry.Confirmed);
 
-        // Same-size skip & collision resolution MUST recognize migrated ownership without aliasing!
-        var reJob = new TransferJob("/app/config.json", localFile, 12, IsUpload: false, LocalBaseDir: dlRoot);
-        var resolved = FtpTransferEngine.DeduplicateAndResolveDownloadCollisions(new List<TransferJob> { reJob }, null, newS3Rk, idx, s3Pinned);
-        Assert.Equal(localFile, resolved[0].LocalPath);
-        Assert.True(FtpTransferEngine.IsSameSizeLocalFile(resolved[0], skipSameSize: true, newS3Rk, idx, canonicalRemote));
+        var reJobS3 = new TransferJob("/app/config.json", localFile, 12, IsUpload: false, LocalBaseDir: dlRoot);
+        var resolvedS3 = FtpTransferEngine.DeduplicateAndResolveDownloadCollisions(new List<TransferJob> { reJobS3 }, null, newS3Rk, idx, s3Pinned);
+        Assert.Equal(localFile, resolvedS3[0].LocalPath);
+        Assert.True(FtpTransferEngine.IsSameSizeLocalFile(resolvedS3[0], skipSameSize: true, newS3Rk, idx, canonicalS3Remote));
 
-        // Second reload is idempotent (no double /prod/prod)
+        // 2) Verify WebDAV migration
+        string newDavRk = FtpTransferEngine.BuildResourceKey(davConn);
+        string canonicalDavRemote = FtpTransferEngine.ToCanonicalRemotePath(davConn, "/web/index.php");
+        string expectedNewDavSrcKey = DownloadPathOwnershipMap.BuildSourceKey(newDavRk, canonicalDavRemote);
+        Assert.NotEqual(legacyDavSrcKey, expectedNewDavSrcKey);
+
+        string normDavLocal = DownloadPathOwnershipMap.NormalizeLocalKey(davLocalFile);
+        Assert.True(idx.Entries.TryGetValue(normDavLocal, out var migratedDavEntry));
+        Assert.Equal(expectedNewDavSrcKey, migratedDavEntry!.SourceKey);
+        Assert.True(migratedDavEntry.Confirmed);
+
+        var reJobDav = new TransferJob("/web/index.php", davLocalFile, 12, IsUpload: false, LocalBaseDir: dlRoot);
+        var resolvedDav = FtpTransferEngine.DeduplicateAndResolveDownloadCollisions(new List<TransferJob> { reJobDav }, null, newDavRk, idx, davConn);
+        Assert.Equal(davLocalFile, resolvedDav[0].LocalPath);
+        Assert.True(FtpTransferEngine.IsSameSizeLocalFile(resolvedDav[0], skipSameSize: true, newDavRk, idx, canonicalDavRemote));
+
+        // 3) Second reload is idempotent (no double /prod/prod or /dav/dav)
         DownloadPathOwnershipMap.InvalidateInMemoryCache();
         var idx2 = DownloadPathOwnershipMap.LoadSnapshotIndexStrict();
-        Assert.Equal(expectedNewSrcKey, idx2.Entries[normLocal].SourceKey);
+        Assert.Equal(expectedNewS3SrcKey, idx2.Entries[normLocal].SourceKey);
+        Assert.Equal(expectedNewDavSrcKey, idx2.Entries[normDavLocal].SourceKey);
     }
 
     [Fact]
