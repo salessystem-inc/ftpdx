@@ -6838,11 +6838,17 @@ public sealed class SafetyAndRecoveryTests : IDisposable
 
         // 5) Manual resolution claim with v2ResKey MUST succeed on deadLegacyEntry!
         bool claimed = UploadRecoveryJournal.TryClaimForManualResolutionStrict(
-            "p101-legacy-dead", "sess-manual", v2ResKey, deadLegacyEntry.UpdatedAtUtc,
-            out var claimedEntry, out string reason);
+            "p101-legacy-dead",
+            "sess-manual",
+            out var claimedEntry,
+            out string reason,
+            expectedResourceKey: v2ResKey,
+            expectedUpdatedAtUtc: deadLegacyEntry.UpdatedAtUtc);
         Assert.True(claimed, reason);
         Assert.NotNull(claimedEntry);
         Assert.Equal(v2ResKey, claimedEntry!.ResourceKey);
+        UploadRecoveryJournal.ReleaseClaimStrict("p101-legacy-dead");
+        UploadRecoveryJournal.ReleaseClaimStrict("p101-new-ok");
     }
 
     [Fact]
