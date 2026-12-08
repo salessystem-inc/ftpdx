@@ -15,7 +15,7 @@ namespace FTPDX;
 
 public class MainForm : Form
 {
-    private const string AppVersion = "v0.8.2";
+    private const string AppVersion = "v0.9.0";
 
     private readonly FtpTransferEngine _engine = new();
     private CancellationTokenSource? _transferCts;
@@ -95,6 +95,7 @@ public class MainForm : Form
     private ToolStripMenuItem _miConnMigrate = null!;
     private ToolStripMenuItem _miConnImportIni = null!;
     private ToolStripMenuItem _miConnExportIni = null!;
+    private ToolStripMenuItem _miConnSftpHosts = null!;
     private ToolStripMenuItem _miConnExit = null!;
 
     private ToolStripMenuItem _miCmd = null!;
@@ -155,11 +156,30 @@ public class MainForm : Form
     private readonly TextBox _txtPass = new() { UseSystemPasswordChar = true, Width = 115, Anchor = AnchorStyles.Left };
     private readonly Button _btnTogglePass;
     private Label _lblEncryption = null!;
-    private readonly ComboBox _cmbEncryption = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 158, Anchor = AnchorStyles.Left };
+    private readonly ComboBox _cmbEncryption = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 178, Anchor = AnchorStyles.Left };
     private readonly CheckBox _chkAllowInvalidCert = new() { AutoSize = true, Checked = false, Anchor = AnchorStyles.Left };
     private readonly Button _btnConnect;
     private readonly Button _btnDisconnect;
     private readonly Label _lblConnBadge = new() { AutoSize = true, Anchor = AnchorStyles.Left };
+
+    // v0.9.0: プロトコル専用オプションバー（FTP/FTPS時は非表示、SFTP/WebDAV/S3選択時のみ表示）
+    private FlowLayoutPanel _protocolBar = null!;
+    private Label _lblSftpKey = null!;
+    private readonly TextBox _txtSftpKeyPath = new() { Width = 240, Anchor = AnchorStyles.Left };
+    private readonly Button _btnSftpKeyBrowse;
+    private readonly Button _btnSftpKeyClear;
+    private readonly Button _btnSftpKnownHosts;
+    private Label _lblWebDavBase = null!;
+    private readonly TextBox _txtWebDavBasePath = new() { Text = "/", Width = 260, Anchor = AnchorStyles.Left };
+    private Label _lblWebDavHint = null!;
+    private Label _lblS3Bucket = null!;
+    private readonly TextBox _txtS3Bucket = new() { Width = 155, Anchor = AnchorStyles.Left };
+    private Label _lblS3Region = null!;
+    private readonly ComboBox _cmbS3Region = new() { DropDownStyle = ComboBoxStyle.DropDown, Width = 135, Anchor = AnchorStyles.Left };
+    private readonly CheckBox _chkS3ForcePathStyle = new() { AutoSize = true, Checked = false, Anchor = AnchorStyles.Left };
+    private readonly CheckBox _chkS3UseHttp = new() { AutoSize = true, Checked = false, Anchor = AnchorStyles.Left };
+    private Label _lblS3Token = null!;
+    private readonly TextBox _txtS3SessionToken = new() { UseSystemPasswordChar = true, Width = 150, Anchor = AnchorStyles.Left };
 
     // 2段目: FFFTPライク転送・抽出コントロールバー
     private readonly Button _btnUpload;
@@ -286,6 +306,20 @@ public class MainForm : Form
         _btnConnect = CreateButton(T("bar.connect"), bold: true);
         _btnDisconnect = CreateButton(T("bar.disconnect"));
         _btnDisconnect.Enabled = false;
+        _btnSftpKeyBrowse = CreateButton(T("proto.sftp_key_browse"), padH: 7);
+        _btnSftpKeyClear = CreateButton(T("proto.sftp_key_clear"), padH: 7);
+        _btnSftpKnownHosts = CreateButton(T("proto.sftp_known_hosts"), padH: 7);
+        _cmbS3Region.Items.AddRange(new object[]
+        {
+            "ap-northeast-1",
+            "ap-northeast-3",
+            "us-east-1",
+            "us-west-2",
+            "eu-west-1",
+            "ap-southeast-1",
+            "auto"
+        });
+        _cmbS3Region.Text = "ap-northeast-1";
 
         _btnUpload = CreateButton(T("action.upload"), bold: true, padH: 12);
         _btnUpload.Enabled = false;
@@ -405,6 +439,7 @@ public class MainForm : Form
         _miConnImportIni = new ToolStripMenuItem("", null, (_, _) => ImportFromIniWorkflow());
         _miConnExportIni = new ToolStripMenuItem("", null, (_, _) => ExportToIniWorkflow());
         _miConnMigrate.DropDownItems.AddRange(new ToolStripItem[] { _miConnImportIni, _miConnExportIni });
+        _miConnSftpHosts = new ToolStripMenuItem("", null, (_, _) => ShowSftpKnownHostsDialog());
         _miConnExit = new ToolStripMenuItem("", null, (_, _) => Close());
 
         _miConn.DropDownItems.AddRange(new ToolStripItem[]
@@ -414,6 +449,7 @@ public class MainForm : Form
             _miConnSearchBm, _miConnSaveBm, _miConnDelBm,
             new ToolStripSeparator(),
             _miConnMigrate,
+            _miConnSftpHosts,
             new ToolStripSeparator(),
             _miConnExit
         });
@@ -768,6 +804,34 @@ public class MainForm : Form
         _lblConnBadge.Margin = new Padding(10, 4, 8, 4);
         _themedChecks.Add(_chkAllowInvalidCert);
 
+        // 1.5段目 (v0.9.0): プロトコル専用オプションバー（SFTP / WebDAV / Amazon S3 選択時のみ展開）
+        _protocolBar = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            Padding = new Padding(8, 3, 8, 4),
+            WrapContents = true,
+            Visible = false
+        };
+        _themedPanels.Add(_protocolBar);
+        _lblSftpKey = CreateLabel("", new Padding(2, 4, 2, 4));
+        _lblWebDavBase = CreateLabel("", new Padding(2, 4, 2, 4));
+        _lblWebDavHint = CreateLabel("", new Padding(8, 4, 2, 4));
+        _lblS3Bucket = CreateLabel("", new Padding(2, 4, 2, 4));
+        _lblS3Region = CreateLabel("", new Padding(8, 4, 2, 4));
+        _lblS3Token = CreateLabel("", new Padding(8, 4, 2, 4));
+        _chkS3ForcePathStyle.Margin = new Padding(8, 4, 4, 4);
+        _chkS3UseHttp.Margin = new Padding(4, 4, 4, 4);
+        _themedChecks.Add(_chkS3ForcePathStyle);
+        _themedChecks.Add(_chkS3UseHttp);
+        _protocolBar.Controls.AddRange(new Control[]
+        {
+            _lblSftpKey, _txtSftpKeyPath, _btnSftpKeyBrowse, _btnSftpKeyClear, _btnSftpKnownHosts,
+            _lblWebDavBase, _txtWebDavBasePath, _lblWebDavHint,
+            _lblS3Bucket, _txtS3Bucket, _lblS3Region, _cmbS3Region, _chkS3ForcePathStyle, _chkS3UseHttp, _lblS3Token, _txtS3SessionToken
+        });
+
         // 2段目: FFFTPライク転送・抽出バー
         var actionBar = new FlowLayoutPanel
         {
@@ -993,6 +1057,7 @@ public class MainForm : Form
 
         Controls.Add(_mainSplit);
         Controls.Add(actionBar);
+        Controls.Add(_protocolBar);
         Controls.Add(bookmarkBar);
         Controls.Add(_menuStrip);
         Controls.Add(_statusStrip);
@@ -1000,6 +1065,7 @@ public class MainForm : Form
         _neutralButtons.AddRange(new[]
         {
             _btnSaveBookmark, _btnDeleteBookmark, _btnImportIni, _btnExportIni, _btnTogglePass, _btnDisconnect,
+            _btnSftpKeyBrowse, _btnSftpKeyClear, _btnSftpKnownHosts,
             _btnPreview, _btnUploadBackupBrowse, _btnUploadBackupOpen,
             _btnLocalUp, _btnLocalBrowse, _btnLocalRefresh, _btnLocalSelectAll,
             _btnRemoteUp, _btnRemoteRefresh, _btnRemoteNewDir, _btnRemoteSelectAll, _btnClearLog
@@ -1062,6 +1128,7 @@ public class MainForm : Form
         _miConnMigrate.Text = T("menu.conn.migrate");
         _miConnImportIni.Text = T("menu.conn.import_ini");
         _miConnExportIni.Text = T("menu.conn.export_ini");
+        _miConnSftpHosts.Text = T("menu.conn.sftp_known_hosts");
         _miConnExit.Text = T("menu.conn.exit");
 
         _miCmd.Text = T("menu.cmd");
@@ -1125,18 +1192,38 @@ public class MainForm : Form
                 T("bar.enc_auto"),
                 T("bar.enc_plain"),
                 T("bar.enc_ftpes"),
-                T("bar.enc_ftpis")
+                T("bar.enc_ftpis"),
+                T("bar.enc_sftp"),
+                T("bar.enc_webdav_https"),
+                T("bar.enc_webdav_http"),
+                T("bar.enc_s3")
             });
-            _cmbEncryption.SelectedIndex = Math.Clamp(prevEncIdx, 0, 3);
+            _cmbEncryption.SelectedIndex = Math.Clamp(prevEncIdx, 0, 7);
         }
         finally
         {
             _suppressEncryptionPortHint = false;
         }
 
-        _chkAllowInvalidCert.Text = T("bar.allow_cert");
+        _lblSftpKey.Text = T("proto.sftp_key_label");
+        _txtSftpKeyPath.PlaceholderText = T("proto.sftp_key_ph");
+        _btnSftpKeyBrowse.Text = T("proto.sftp_key_browse");
+        _btnSftpKeyClear.Text = T("proto.sftp_key_clear");
+        _btnSftpKnownHosts.Text = T("proto.sftp_known_hosts");
+        _lblWebDavBase.Text = T("proto.webdav_base_label");
+        _txtWebDavBasePath.PlaceholderText = T("proto.webdav_base_ph");
+        _lblWebDavHint.Text = T("proto.webdav_hint");
+        _lblS3Bucket.Text = T("proto.s3_bucket_label");
+        _txtS3Bucket.PlaceholderText = T("proto.s3_bucket_ph");
+        _lblS3Region.Text = T("proto.s3_region_label");
+        _chkS3ForcePathStyle.Text = T("proto.s3_path_style");
+        _chkS3UseHttp.Text = T("proto.s3_use_http");
+        _lblS3Token.Text = T("proto.s3_token_label");
+        _txtS3SessionToken.PlaceholderText = T("proto.s3_token_ph");
+
         _btnConnect.Text = T("bar.connect");
         _btnDisconnect.Text = T("bar.disconnect");
+        UpdateProtocolOptionsUiState(updateDefaultPort: false);
 
         // アクションバー
         _btnUpload.Text = T("action.upload");
@@ -1390,7 +1477,7 @@ public class MainForm : Form
         _tabFailed.BackColor = t.BgPanel;
         _tabFailed.ForeColor = t.TextPrimary;
 
-        foreach (Control c in new Control[] { _txtBookmarkSearch, _cmbBookmarks, _txtHost, _numPort, _txtUser, _txtPass, _cmbEncryption, _txtFilterFolder, _numWorkers, _txtUploadBackupDir, _cmbRemoteArchiveMode, _txtRemoteArchiveTrashDir, _txtLocalPath, _txtRemotePath, _txtRemoteSearch })
+        foreach (Control c in new Control[] { _txtBookmarkSearch, _cmbBookmarks, _txtHost, _numPort, _txtUser, _txtPass, _cmbEncryption, _txtSftpKeyPath, _txtWebDavBasePath, _txtS3Bucket, _cmbS3Region, _txtS3SessionToken, _txtFilterFolder, _numWorkers, _txtUploadBackupDir, _cmbRemoteArchiveMode, _txtRemoteArchiveTrashDir, _txtLocalPath, _txtRemotePath, _txtRemoteSearch })
         {
             c.BackColor = t.BgInput;
             c.ForeColor = t.TextPrimary;
@@ -1468,7 +1555,7 @@ public class MainForm : Form
         ThemeManager.StyleButton(_btnUploadBackupBrowse, _theme);
         ThemeManager.StyleButton(_btnUploadBackupOpen, _theme);
 
-        // v0.8.2: サーバー側旧ファイル自動保存 UI 状態同期
+        // v0.9.0: サーバー側旧ファイル自動保存 UI 状態同期
         var archMode = GetSelectedRemoteArchiveMode();
         bool isTrashMode = archMode == RemoteOldFileArchiveMode.MoveToTrashDir;
         bool remoteReady = IsRemoteViewBoundToActiveSession();
@@ -1513,6 +1600,15 @@ public class MainForm : Form
                 return false;
             }
 
+            if (_engine.ActiveConnectionInfo is { } activeS3 &&
+                activeS3.Encryption.IsS3() &&
+                string.IsNullOrWhiteSpace(activeS3.S3Bucket) &&
+                trashDir.Split('/', StringSplitOptions.RemoveEmptyEntries).Length < 2)
+            {
+                MessageBox.Show(this, T("remote_archive.s3_bucket_required_for_trash", trashDir), "FTPDX", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return false;
+            }
+
             _suppressBackupEvents = true;
             try { _txtRemoteArchiveTrashDir.Text = trashDir; }
             finally { _suppressBackupEvents = false; }
@@ -1534,12 +1630,320 @@ public class MainForm : Form
         return true;
     }
 
+    private EncryptionOption GetSelectedEncryptionOption()
+        => (EncryptionOption)Math.Clamp(_cmbEncryption.SelectedIndex < 0 ? 0 : _cmbEncryption.SelectedIndex, 0, 7);
+
+    private string GetEffectiveHostInput(EncryptionOption enc)
+    {
+        string rawHost = _txtHost.Text.Trim();
+        if (string.IsNullOrWhiteSpace(rawHost) && enc.IsS3())
+        {
+            string reg = string.IsNullOrWhiteSpace(_cmbS3Region.Text) ? "ap-northeast-1" : _cmbS3Region.Text.Trim();
+            return $"s3.{reg}.amazonaws.com";
+        }
+        return rawHost;
+    }
+
+    private FtpConnectionInfo BuildConnectionInfoFromUi()
+    {
+        var enc = GetSelectedEncryptionOption();
+        string rawHost = GetEffectiveHostInput(enc);
+        int port = (int)_numPort.Value;
+        string webDavBase = WebDavRemoteStorageClient.NormalizeWebDavBasePath(_txtWebDavBasePath.Text);
+        bool s3UseHttp = _chkS3UseHttp.Checked;
+
+        // ユーザーがフルURL（例: https://dav.example.com:8443/remote.php/dav や http://127.0.0.1:9000）を貼り付けた場合も自動補正
+        string host = rawHost;
+        if ((enc.IsWebDav() || enc.IsS3()) &&
+            (rawHost.StartsWith("http://", StringComparison.OrdinalIgnoreCase) || rawHost.StartsWith("https://", StringComparison.OrdinalIgnoreCase)) &&
+            Uri.TryCreate(rawHost, UriKind.Absolute, out var parsedUrl) &&
+            !string.IsNullOrWhiteSpace(parsedUrl.Host))
+        {
+            host = parsedUrl.Host;
+            if (!parsedUrl.IsDefaultPort && parsedUrl.Port is >= 1 and <= 65535)
+            {
+                port = parsedUrl.Port;
+            }
+            if (enc.IsWebDav() && webDavBase == "/" && !string.IsNullOrWhiteSpace(parsedUrl.AbsolutePath) && parsedUrl.AbsolutePath != "/")
+            {
+                webDavBase = WebDavRemoteStorageClient.NormalizeWebDavBasePath(parsedUrl.AbsolutePath);
+            }
+            if (enc.IsS3() && parsedUrl.Scheme.Equals("http", StringComparison.OrdinalIgnoreCase))
+            {
+                s3UseHttp = true;
+                if (parsedUrl.IsDefaultPort) port = 80;
+            }
+        }
+        else if (enc.IsWebDav() || enc.IsS3())
+        {
+            host = WebDavRemoteStorageClient.NormalizeHostOnly(rawHost);
+        }
+
+        string region = string.IsNullOrWhiteSpace(_cmbS3Region.Text) ? "ap-northeast-1" : _cmbS3Region.Text.Trim();
+        return new FtpConnectionInfo(
+            Host: host,
+            Port: port,
+            User: _txtUser.Text.Trim(),
+            Password: _txtPass.Text,
+            Encryption: enc,
+            AllowInvalidCert: _chkAllowInvalidCert.Checked,
+            SftpPrivateKeyPath: _txtSftpKeyPath.Text.Trim(),
+            WebDavBasePath: webDavBase,
+            S3Bucket: _txtS3Bucket.Text.Trim().Trim('/'),
+            S3Region: region,
+            S3ForcePathStyle: _chkS3ForcePathStyle.Checked,
+            S3UseHttp: s3UseHttp,
+            S3SessionToken: _txtS3SessionToken.Text.Trim());
+    }
+
+    private void UpdateProtocolOptionsUiState(bool updateDefaultPort)
+    {
+        var enc = GetSelectedEncryptionOption();
+
+        if (updateDefaultPort && !_suppressEncryptionPortHint)
+        {
+            int curPort = (int)_numPort.Value;
+            if (EncryptionOptionExtensions.IsStandardDefaultPort(curPort))
+            {
+                _numPort.Value = enc.GetDefaultPort(_chkS3UseHttp.Checked);
+            }
+        }
+
+        bool isSftp = enc.IsSftp();
+        bool isWebDav = enc.IsWebDav();
+        bool isS3 = enc.IsS3();
+
+        if (isS3)
+        {
+            _lblHost.Text = T("bar.host_s3");
+            _txtHost.PlaceholderText = T("bar.host_s3_ph");
+            _lblUser.Text = T("bar.user_s3");
+            _txtUser.PlaceholderText = T("bar.user_s3_ph");
+            _lblPass.Text = T("bar.pass_s3");
+            _txtPass.PlaceholderText = T("bar.pass_s3_ph");
+            _chkAllowInvalidCert.Text = T("bar.allow_cert");
+        }
+        else if (isSftp)
+        {
+            _lblHost.Text = T("bar.host");
+            _txtHost.PlaceholderText = T("bar.host_sftp_ph");
+            _lblUser.Text = T("bar.user");
+            _txtUser.PlaceholderText = T("bar.user_ph");
+            _lblPass.Text = T("bar.pass_sftp");
+            _txtPass.PlaceholderText = T("bar.pass_sftp_ph");
+            _chkAllowInvalidCert.Text = T("bar.allow_sftp_hostkey");
+        }
+        else if (isWebDav)
+        {
+            _lblHost.Text = T("bar.host");
+            _txtHost.PlaceholderText = T("bar.host_webdav_ph");
+            _lblUser.Text = T("bar.user");
+            _txtUser.PlaceholderText = T("bar.user_ph");
+            _lblPass.Text = T("bar.pass");
+            _txtPass.PlaceholderText = T("bar.pass_ph");
+            _chkAllowInvalidCert.Text = T("bar.allow_cert");
+        }
+        else
+        {
+            _lblHost.Text = T("bar.host");
+            _txtHost.PlaceholderText = T("bar.host_ph");
+            _lblUser.Text = T("bar.user");
+            _txtUser.PlaceholderText = T("bar.user_ph");
+            _lblPass.Text = T("bar.pass");
+            _txtPass.PlaceholderText = T("bar.pass_ph");
+            _chkAllowInvalidCert.Text = T("bar.allow_cert");
+        }
+
+        bool showBar = isSftp || isWebDav || isS3;
+        _protocolBar.SuspendLayout();
+        try
+        {
+            _lblSftpKey.Visible = isSftp;
+            _txtSftpKeyPath.Visible = isSftp;
+            _btnSftpKeyBrowse.Visible = isSftp;
+            _btnSftpKeyClear.Visible = isSftp;
+            _btnSftpKnownHosts.Visible = isSftp;
+
+            _lblWebDavBase.Visible = isWebDav;
+            _txtWebDavBasePath.Visible = isWebDav;
+            _lblWebDavHint.Visible = isWebDav;
+
+            _lblS3Bucket.Visible = isS3;
+            _txtS3Bucket.Visible = isS3;
+            _lblS3Region.Visible = isS3;
+            _cmbS3Region.Visible = isS3;
+            _chkS3ForcePathStyle.Visible = isS3;
+            _chkS3UseHttp.Visible = isS3;
+            _lblS3Token.Visible = isS3;
+            _txtS3SessionToken.Visible = isS3;
+
+            _protocolBar.Visible = showBar;
+        }
+        finally
+        {
+            _protocolBar.ResumeLayout(true);
+        }
+    }
+
+    private void BrowseSftpPrivateKey()
+    {
+        using var ofd = new OpenFileDialog
+        {
+            Title = T("proto.sftp_key_browse_title"),
+            Filter = T("proto.sftp_key_filter"),
+            CheckFileExists = true
+        };
+        string cur = _txtSftpKeyPath.Text.Trim();
+        if (!string.IsNullOrEmpty(cur))
+        {
+            string? dir = Path.GetDirectoryName(cur);
+            if (!string.IsNullOrEmpty(dir) && Directory.Exists(dir)) ofd.InitialDirectory = dir;
+        }
+        else
+        {
+            string sshDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".ssh");
+            if (Directory.Exists(sshDir)) ofd.InitialDirectory = sshDir;
+        }
+        if (ofd.ShowDialog(this) == DialogResult.OK)
+        {
+            _txtSftpKeyPath.Text = ofd.FileName;
+        }
+    }
+
+    private bool ConfirmSftpHostKeyOnUi(SftpHostKeyPromptInfo info)
+    {
+        bool Ask()
+        {
+            var dr = MessageBox.Show(
+                this,
+                T("sftp.hostkey_confirm_body", info.Host, info.Port, info.Algorithm, info.FingerprintSha256),
+                T("sftp.hostkey_confirm_title"),
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Warning,
+                MessageBoxDefaultButton.Button2);
+            return dr == DialogResult.Yes;
+        }
+
+        if (InvokeRequired)
+        {
+            return (bool)Invoke(new Func<bool>(Ask));
+        }
+        return Ask();
+    }
+
+    private void ShowSftpKnownHostsDialog()
+    {
+        using var dlg = new Form
+        {
+            Text = T("sftp.known_hosts_title"),
+            AutoScaleMode = AutoScaleMode.Dpi,
+            Size = new Size(760, 420),
+            MinimumSize = new Size(600, 320),
+            StartPosition = FormStartPosition.CenterParent,
+            FormBorderStyle = FormBorderStyle.Sizable,
+            MaximizeBox = false,
+            MinimizeBox = false,
+            BackColor = _theme.BgWindow,
+            ForeColor = _theme.TextPrimary,
+            Font = Font
+        };
+
+        var lblDesc = new Label
+        {
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            MaximumSize = new Size(720, 0),
+            Padding = new Padding(12, 10, 12, 8),
+            Text = T("sftp.known_hosts_desc"),
+            ForeColor = _theme.TextSecondary
+        };
+
+        var lv = new ListView
+        {
+            Dock = DockStyle.Fill,
+            View = View.Details,
+            FullRowSelect = true,
+            MultiSelect = false,
+            BackColor = _theme.BgList,
+            ForeColor = _theme.TextPrimary,
+            BorderStyle = BorderStyle.FixedSingle
+        };
+        lv.Columns.Add(T("sftp.col_host"), 190);
+        lv.Columns.Add(T("sftp.col_port"), 65);
+        lv.Columns.Add(T("sftp.col_algo"), 120);
+        lv.Columns.Add(T("sftp.col_fp"), 340);
+
+        void ReloadList()
+        {
+            lv.BeginUpdate();
+            try
+            {
+                lv.Items.Clear();
+                foreach (var entry in SftpKnownHostsStore.GetAll())
+                {
+                    var item = new ListViewItem(entry.Host) { Tag = entry };
+                    item.SubItems.Add(entry.Port.ToString());
+                    item.SubItems.Add(entry.Algorithm);
+                    item.SubItems.Add(entry.FingerprintSha256);
+                    lv.Items.Add(item);
+                }
+            }
+            finally
+            {
+                lv.EndUpdate();
+            }
+        }
+
+        var btnPanel = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Bottom,
+            FlowDirection = FlowDirection.RightToLeft,
+            Height = 46,
+            Padding = new Padding(10, 8, 12, 8),
+            BackColor = _theme.BgWindow
+        };
+        var btnClose = CreateButton(T("common.close"), padH: 14);
+        var btnDelete = CreateButton(T("sftp.known_hosts_remove"), padH: 12);
+        btnClose.DialogResult = DialogResult.OK;
+        ThemeManager.StyleButton(btnClose, _theme);
+        ThemeManager.StyleButton(btnDelete, _theme, _theme.AccentDanger);
+        btnDelete.Enabled = false;
+
+        lv.SelectedIndexChanged += (_, _) =>
+        {
+            btnDelete.Enabled = lv.SelectedItems.Count > 0;
+            ThemeManager.StyleButton(btnDelete, _theme, _theme.AccentDanger);
+        };
+        btnDelete.Click += (_, _) =>
+        {
+            if (lv.SelectedItems.Count == 0 || lv.SelectedItems[0].Tag is not SftpKnownHostEntry sel) return;
+            if (MessageBox.Show(this, T("sftp.known_hosts_remove_confirm", sel.Host, sel.Port), T("sftp.known_hosts_title"),
+                    MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) == DialogResult.Yes)
+            {
+                SftpKnownHostsStore.Remove(sel.Host, sel.Port);
+                ReloadList();
+                btnDelete.Enabled = false;
+            }
+        };
+
+        btnPanel.Controls.Add(btnClose);
+        btnPanel.Controls.Add(btnDelete);
+
+        dlg.Controls.Add(lv);
+        dlg.Controls.Add(lblDesc);
+        dlg.Controls.Add(btnPanel);
+        dlg.CancelButton = btnClose;
+
+        ReloadList();
+        dlg.ShowDialog(this);
+    }
+
     private (string ResourceKey, string DisplayLabel) GetCurrentRemoteArchiveAckTarget(bool requireActiveConnection)
     {
         if (_engine.IsConfigured && _engine.ActiveConnectionInfo is { } activeConn)
         {
-            string rk = FtpTransferEngine.BuildResourceKey(activeConn.Host, activeConn.Port, activeConn.User);
-            string display = $"{activeConn.User}@{activeConn.Host}:{activeConn.Port}";
+            string rk = FtpTransferEngine.BuildResourceKey(activeConn);
+            string display = FtpTransferEngine.FormatConnectionDisplay(activeConn);
             return (rk, display);
         }
         if (requireActiveConnection)
@@ -1547,13 +1951,11 @@ public class MainForm : Form
             return ("", T("remote_archive.risk_target_unset"));
         }
 
-        string host = _txtHost.Text.Trim();
-        if (!string.IsNullOrWhiteSpace(host))
+        var uiInfo = BuildConnectionInfoFromUi();
+        if (!string.IsNullOrWhiteSpace(uiInfo.Host))
         {
-            int port = (int)_numPort.Value;
-            string user = _txtUser.Text.Trim();
-            string rk = FtpTransferEngine.BuildResourceKey(host, port, user);
-            string display = string.IsNullOrWhiteSpace(user) ? $"{host}:{port}" : $"{user}@{host}:{port}";
+            string rk = FtpTransferEngine.BuildResourceKey(uiInfo);
+            string display = FtpTransferEngine.FormatConnectionDisplay(uiInfo);
             return (rk, display);
         }
 
@@ -1561,7 +1963,7 @@ public class MainForm : Form
     }
 
     /// <summary>
-    /// P1-01 / P2-02 (v0.8.2): Web公開フォルダにおける旧ファイル（.bak / 公開ルート内ごみ箱）の情報漏洩・意図しない実行リスクを
+    /// P1-01 / P2-02 (v0.9.0): Web公開フォルダにおける旧ファイル（.bak / 公開ルート内ごみ箱）の情報漏洩・意図しない実行リスクを
     /// FTP接続先(ResourceKey)・退避先パス（大文字小文字区別）単位で明示確認し、異なるサーバーへ確認結果を引き継がない。
     /// </summary>
     private bool EnsureRemoteArchiveSecurityAcknowledged(
@@ -1802,7 +2204,7 @@ public class MainForm : Form
                 try
                 {
                     string normTrash = FtpTransferEngine.ValidateAndNormalizeRemoteArchiveTrashDir(txtTrash.Text);
-                    // v0.8.2: ごみ箱フォルダ自体を閲覧中に設定画面を開いた場合でも誤ってエラー扱いにならないよう、
+                    // v0.9.0: ごみ箱フォルダ自体を閲覧中に設定画面を開いた場合でも誤ってエラー扱いにならないよう、
                     // プレビュー用のサンプルパスのみ退避フォルダ外のパスへ自動フォールバックする
                     string previewSample = sampleRemoteFile;
                     if (FtpTransferEngine.IsRemotePathUnderDirectory(previewSample, normTrash) ||
@@ -2162,6 +2564,21 @@ public class MainForm : Form
         if (_ctxLocalUpload != null) _ctxLocalUpload.Enabled = canUpload;
         if (_ctxRemoteDownload != null) _ctxRemoteDownload.Enabled = canDownload;
 
+        _txtSftpKeyPath.Enabled = canEditConnection;
+        _btnSftpKeyBrowse.Enabled = canEditConnection;
+        _btnSftpKeyClear.Enabled = canEditConnection;
+        _btnSftpKnownHosts.Enabled = !busy;
+        _txtWebDavBasePath.Enabled = canEditConnection;
+        _txtS3Bucket.Enabled = canEditConnection;
+        _cmbS3Region.Enabled = canEditConnection;
+        _chkS3ForcePathStyle.Enabled = canEditConnection;
+        _chkS3UseHttp.Enabled = canEditConnection;
+        _txtS3SessionToken.Enabled = canEditConnection;
+        if (_miConnSftpHosts != null) _miConnSftpHosts.Enabled = !busy;
+        ThemeManager.StyleButton(_btnSftpKeyBrowse, _theme);
+        ThemeManager.StyleButton(_btnSftpKeyClear, _theme);
+        ThemeManager.StyleButton(_btnSftpKnownHosts, _theme);
+
         _chkUploadBackup.Enabled = !busy;
         if (_miCmdUploadBackup != null) _miCmdUploadBackup.Enabled = !busy;
         if (_miCmdSelectBackupDir != null) _miCmdSelectBackupDir.Enabled = !busy;
@@ -2375,13 +2792,23 @@ public class MainForm : Form
 
         _cmbEncryption.SelectedIndexChanged += (_, _) =>
         {
-            if (_suppressEncryptionPortHint) return;
-            var enc = (EncryptionOption)Math.Clamp(_cmbEncryption.SelectedIndex, 0, 3);
-            if (enc == EncryptionOption.ImplicitFtps && _numPort.Value == 21)
-                _numPort.Value = 990;
-            else if (enc != EncryptionOption.ImplicitFtps && _numPort.Value == 990)
-                _numPort.Value = 21;
+            UpdateProtocolOptionsUiState(updateDefaultPort: !_suppressEncryptionPortHint);
         };
+        _chkS3UseHttp.CheckedChanged += (_, _) =>
+        {
+            if (_suppressEncryptionPortHint) return;
+            if (GetSelectedEncryptionOption().IsS3())
+            {
+                int curPort = (int)_numPort.Value;
+                if (EncryptionOptionExtensions.IsStandardDefaultPort(curPort))
+                {
+                    _numPort.Value = _chkS3UseHttp.Checked ? 80 : 443;
+                }
+            }
+        };
+        _btnSftpKeyBrowse.Click += (_, _) => BrowseSftpPrivateKey();
+        _btnSftpKeyClear.Click += (_, _) => _txtSftpKeyPath.Clear();
+        _btnSftpKnownHosts.Click += (_, _) => ShowSftpKnownHostsDialog();
 
         KeyEventHandler connectOnEnter = async (_, e) =>
         {
@@ -2394,6 +2821,22 @@ public class MainForm : Form
         _txtHost.KeyDown += connectOnEnter;
         _txtUser.KeyDown += connectOnEnter;
         _txtPass.KeyDown += connectOnEnter;
+        _txtSftpKeyPath.KeyDown += connectOnEnter;
+        _txtWebDavBasePath.KeyDown += connectOnEnter;
+        _txtS3Bucket.KeyDown += connectOnEnter;
+        _txtS3SessionToken.KeyDown += connectOnEnter;
+        _cmbS3Region.TextChanged += (_, _) =>
+        {
+            if (_suppressEncryptionPortHint || !GetSelectedEncryptionOption().IsS3()) return;
+            string curHost = _txtHost.Text.Trim();
+            string reg = _cmbS3Region.Text.Trim();
+            if (!string.IsNullOrEmpty(reg) &&
+                curHost.StartsWith("s3.", StringComparison.OrdinalIgnoreCase) &&
+                curHost.EndsWith(".amazonaws.com", StringComparison.OrdinalIgnoreCase))
+            {
+                _txtHost.Text = $"s3.{reg}.amazonaws.com";
+            }
+        };
 
         // ローカル操作
         _btnLocalBrowse.Click += (_, _) =>
@@ -2916,11 +3359,21 @@ public class MainForm : Form
     {
         if (_isTransferring || _isConnecting || _isRecoveryOperationRunning || _isRemoteMutationRunning) return;
 
-        string host = _txtHost.Text.Trim();
+        var enc = GetSelectedEncryptionOption();
+        string host = GetEffectiveHostInput(enc);
         if (string.IsNullOrEmpty(host))
         {
             MessageBox.Show(this, T("msg.host_required"), "FTPDX", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             return;
+        }
+        if (enc.IsS3() && (string.IsNullOrWhiteSpace(_txtUser.Text) || string.IsNullOrWhiteSpace(_txtPass.Text)))
+        {
+            MessageBox.Show(this, T("msg.s3_creds_required"), "FTPDX", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return;
+        }
+        if (enc.IsS3() && string.IsNullOrWhiteSpace(_txtHost.Text))
+        {
+            _txtHost.Text = host;
         }
 
         _isConnecting = true;
@@ -2928,13 +3381,12 @@ public class MainForm : Form
         SyncActionMenuStates();
         try
         {
-            var enc = (EncryptionOption)Math.Clamp(_cmbEncryption.SelectedIndex, 0, 3);
-            var info = new FtpConnectionInfo(host, (int)_numPort.Value, _txtUser.Text.Trim(), _txtPass.Text, enc, _chkAllowInvalidCert.Checked);
-            _connectedHostLabel = string.IsNullOrWhiteSpace(info.User) ? $"{info.Host}:{info.Port}" : $"{info.User}@{info.Host}:{info.Port}";
+            var info = BuildConnectionInfoFromUi();
+            _connectedHostLabel = FtpTransferEngine.FormatConnectionDisplay(info);
             _connectedBookmarkName = _cmbBookmarks.SelectedItem is FtpBookmark activeBm && !string.IsNullOrWhiteSpace(activeBm.Name)
                 ? activeBm.Name.Trim()
                 : info.Host;
-            await _engine.ConnectAsync(info, EnqueueLog, CancellationToken.None);
+            await _engine.ConnectAsync(info, EnqueueLog, CancellationToken.None, ConfirmSftpHostKeyOnUi);
 
             // P1-01: 接続先サイト固有の失敗リストを復元（別サーバーの失敗ジョブを混在させない）
             string siteKey = _engine.ActiveSiteKey;
@@ -5471,11 +5923,19 @@ public class MainForm : Form
         try
         {
             _txtHost.Text = b.Host;
-            _cmbEncryption.SelectedIndex = Math.Clamp((int)b.Encryption, 0, 3);
+            _cmbEncryption.SelectedIndex = Math.Clamp((int)b.Encryption, 0, Math.Max(0, _cmbEncryption.Items.Count - 1));
             _numPort.Value = Math.Clamp(b.Port, (int)_numPort.Minimum, (int)_numPort.Maximum);
             _txtUser.Text = b.User;
             _txtPass.Text = b.Password;
             _chkAllowInvalidCert.Checked = b.AllowInvalidCert;
+            _txtSftpKeyPath.Text = b.SftpPrivateKeyPath ?? "";
+            _txtWebDavBasePath.Text = string.IsNullOrWhiteSpace(b.WebDavBasePath) ? "/" : b.WebDavBasePath;
+            _txtS3Bucket.Text = b.S3Bucket ?? "";
+            _cmbS3Region.Text = string.IsNullOrWhiteSpace(b.S3Region) ? "ap-northeast-1" : b.S3Region;
+            _chkS3ForcePathStyle.Checked = b.S3ForcePathStyle;
+            _chkS3UseHttp.Checked = b.S3UseHttp;
+            _txtS3SessionToken.Text = b.S3SessionToken;
+            UpdateProtocolOptionsUiState(updateDefaultPort: false);
             _chkEnableFilter.Checked = b.EnableFolderFilter;
             _txtFilterFolder.Text = b.FilterFolder;
             _numWorkers.Value = Math.Clamp(b.Workers, (int)_numWorkers.Minimum, (int)_numWorkers.Maximum);
@@ -5533,7 +5993,8 @@ public class MainForm : Form
 
     private void SaveCurrentBookmark()
     {
-        string host = _txtHost.Text.Trim();
+        var enc = GetSelectedEncryptionOption();
+        string host = GetEffectiveHostInput(enc);
         if (string.IsNullOrEmpty(host))
         {
             MessageBox.Show(this, T("msg.host_required"), T("bm.save_err_title"), MessageBoxButtons.OK, MessageBoxIcon.Warning);
@@ -5547,7 +6008,7 @@ public class MainForm : Form
             Host = host,
             Port = (int)_numPort.Value,
             User = _txtUser.Text.Trim(),
-            Encryption = (EncryptionOption)Math.Clamp(_cmbEncryption.SelectedIndex, 0, 3),
+            Encryption = enc,
             AllowInvalidCert = _chkAllowInvalidCert.Checked,
             EnableFolderFilter = _chkEnableFilter.Checked,
             FilterFolder = _txtFilterFolder.Text.Trim(),
@@ -5558,9 +6019,16 @@ public class MainForm : Form
             EnableUploadBackup = _chkUploadBackup.Checked,
             UploadBackupDir = _txtUploadBackupDir.Text.Trim(),
             RemoteOldFileArchiveMode = GetSelectedRemoteArchiveMode(),
-            RemoteArchiveTrashDir = GetCurrentRemoteArchiveTrashDirOrDefault()
+            RemoteArchiveTrashDir = GetCurrentRemoteArchiveTrashDirOrDefault(),
+            SftpPrivateKeyPath = _txtSftpKeyPath.Text.Trim(),
+            WebDavBasePath = WebDavRemoteStorageClient.NormalizeWebDavBasePath(_txtWebDavBasePath.Text),
+            S3Bucket = _txtS3Bucket.Text.Trim().Trim('/'),
+            S3Region = string.IsNullOrWhiteSpace(_cmbS3Region.Text) ? "ap-northeast-1" : _cmbS3Region.Text.Trim(),
+            S3ForcePathStyle = _chkS3ForcePathStyle.Checked,
+            S3UseHttp = _chkS3UseHttp.Checked
         };
         updatedItem.Password = _txtPass.Text;
+        updatedItem.S3SessionToken = _txtS3SessionToken.Text.Trim();
 
         try
         {

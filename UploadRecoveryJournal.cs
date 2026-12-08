@@ -333,8 +333,18 @@ internal static class UploadRecoveryJournal
     /// v0.7.26 以前の旧版プロセスはディスク上の entry.ResourceKey を単純連結形式でそのまま照合するため、
     /// 永続化時は常に旧版互換キーを保存しつつ、新版内部では ResolveEntryResourceKey (Host/Port/User からの v2:... 正規化キー) で厳密識別する。
     /// </summary>
+    private static bool IsNonFtpProtocolResourceKey(string? key)
+        => !string.IsNullOrWhiteSpace(key) &&
+           (key.StartsWith("sftp:", StringComparison.Ordinal) ||
+            key.StartsWith("webdav:", StringComparison.Ordinal) ||
+            key.StartsWith("s3:", StringComparison.Ordinal));
+
     public static string ResolvePersistedCompatibleResourceKey(UploadJournalEntry entry)
     {
+        if (IsNonFtpProtocolResourceKey(entry.ResourceKey))
+        {
+            return entry.ResourceKey;
+        }
         if (!string.IsNullOrWhiteSpace(entry.Host) && entry.Port > 0)
         {
             return FtpTransferEngine.BuildLegacyResourceKey(entry.Host, entry.Port, entry.User ?? "");
@@ -364,6 +374,10 @@ internal static class UploadRecoveryJournal
     /// </summary>
     public static string ResolveEntryResourceKey(UploadJournalEntry entry)
     {
+        if (IsNonFtpProtocolResourceKey(entry.ResourceKey))
+        {
+            return entry.ResourceKey;
+        }
         if (!string.IsNullOrWhiteSpace(entry.Host) && entry.Port > 0)
         {
             return FtpTransferEngine.BuildResourceKey(entry.Host, entry.Port, entry.User ?? "");

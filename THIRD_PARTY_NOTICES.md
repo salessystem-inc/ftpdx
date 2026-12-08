@@ -5,6 +5,7 @@ FTPDX is licensed under the MIT License (Copyright (c) 2026 salessystem-inc) and
 | Component | Version | Copyright | License | Project URL |
 |---|---|---|---|---|
 | **FluentFTP** | 52.1.0 | Copyright (c) 2015-2026 Robin Rodricks and FluentFTP Contributors | MIT License | https://github.com/robinrodricks/FluentFTP |
+| **SSH.NET** | 2025.0.0 | Copyright (c) 2010-2026 RENCI and SSH.NET Contributors | MIT License | https://github.com/sshnet/SSH.NET |
 | **System.Security.Cryptography.ProtectedData** | 8.0.0 | Copyright (c) .NET Foundation and Contributors | MIT License | https://github.com/dotnet/runtime |
 | **System.Text.Encoding.CodePages** | 8.0.0 | Copyright (c) .NET Foundation and Contributors | MIT License | https://github.com/dotnet/runtime |
 | **.NET 8 Runtime / Windows Desktop** (bundled in standalone builds) | 8.0.x | Copyright (c) .NET Foundation and Contributors | MIT License | https://github.com/dotnet/runtime |

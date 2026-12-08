@@ -15,7 +15,36 @@ public enum EncryptionOption
     Auto = 0,
     PlainFtp = 1,
     ExplicitFtps = 2,
-    ImplicitFtps = 3
+    ImplicitFtps = 3,
+    Sftp = 4,
+    WebDavHttps = 5,
+    WebDavHttp = 6,
+    AmazonS3 = 7
+}
+
+public static class EncryptionOptionExtensions
+{
+    public static bool IsFtpFamily(this EncryptionOption opt)
+        => opt is EncryptionOption.Auto or EncryptionOption.PlainFtp or EncryptionOption.ExplicitFtps or EncryptionOption.ImplicitFtps;
+
+    public static bool IsSftp(this EncryptionOption opt) => opt == EncryptionOption.Sftp;
+
+    public static bool IsWebDav(this EncryptionOption opt) => opt is EncryptionOption.WebDavHttps or EncryptionOption.WebDavHttp;
+
+    public static bool IsS3(this EncryptionOption opt) => opt == EncryptionOption.AmazonS3;
+
+    public static int GetDefaultPort(this EncryptionOption opt, bool s3UseHttp = false) => opt switch
+    {
+        EncryptionOption.ImplicitFtps => 990,
+        EncryptionOption.Sftp => 22,
+        EncryptionOption.WebDavHttps => 443,
+        EncryptionOption.WebDavHttp => 80,
+        EncryptionOption.AmazonS3 => s3UseHttp ? 80 : 443,
+        _ => 21
+    };
+
+    public static bool IsStandardDefaultPort(int port)
+        => port is 21 or 990 or 22 or 443 or 80;
 }
 
 public class FtpBookmark
@@ -37,11 +66,27 @@ public class FtpBookmark
     public RemoteOldFileArchiveMode? RemoteOldFileArchiveMode { get; set; } = null;
     public string RemoteArchiveTrashDir { get; set; } = "";
 
+    // v0.9.0: Multi-protocol settings (SFTP / WebDAV / Amazon S3)
+    public string SftpPrivateKeyPath { get; set; } = "";
+    public string WebDavBasePath { get; set; } = "/";
+    public string S3Bucket { get; set; } = "";
+    public string S3Region { get; set; } = "ap-northeast-1";
+    public bool S3ForcePathStyle { get; set; } = false;
+    public bool S3UseHttp { get; set; } = false;
+    public string EncryptedS3SessionToken { get; set; } = "";
+
     [JsonIgnore]
     public string Password
     {
         get => BookmarkManager.Unprotect(EncryptedPassword);
         set => EncryptedPassword = BookmarkManager.Protect(value);
+    }
+
+    [JsonIgnore]
+    public string S3SessionToken
+    {
+        get => BookmarkManager.Unprotect(EncryptedS3SessionToken);
+        set => EncryptedS3SessionToken = BookmarkManager.Protect(value);
     }
 
     public override string ToString() => string.IsNullOrWhiteSpace(Name) ? (Host ?? "") : Name;

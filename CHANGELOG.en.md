@@ -1,3 +1,15 @@
+## [v0.9.0] - 2026-12-09
+
+### Added (Multi-Protocol Support: SFTP (SSH), WebDAV (HTTPS/HTTP), and Amazon S3 / S3-Compatible)
+- **[Unified Multi-Protocol Engine]** Introduced `IRemoteStorageClient` (`RemoteStorageClients.cs`, `FtpTransferEngine.cs`) bringing FTPDX's atomic safe uploads, rollback, server-side old file archiving, PC pre-upload backups, and download ownership protection to all 8 connection modes:
+  - **SFTP (SSH)** (`SSH.NET 2025.0.0`, MIT): Password, keyboard-interactive, and private key authentication (with passphrase), 64 KB chunked progress transfers, `SftpKnownHostsStore` SHA-256 TOFU host-key verification with MITM mismatch blocking, and a trusted SSH host key manager dialog.
+  - **WebDAV (HTTPS / HTTP)** (zero extra dependencies using .NET `HttpClient` + XML): Basic/Digest auth, `PROPFIND`/`MKCOL`/`GET`/`PUT`/`MOVE`/`DELETE`/`OPTIONS`, and custom base paths (Nextcloud, ownCloud, Apache `mod_dav`, etc.).
+  - **Amazon S3 / S3-Compatible** (zero extra dependencies using .NET `HttpClient` + AWS SigV4): Supports AWS S3, Cloudflare R2, MinIO, Wasabi, and other S3-compatible services with optional bucket pinning or bucket listing, automatic/forced Path-Style URLs, DPAPI-encrypted STS session tokens, paginated `ListObjectsV2`, verified `CopyObject` renames, and SHA-256 signed streaming transfers.
+- **[Adaptive UI/UX & Bookmarks]** (`MainForm.cs`, `BookmarkManager.cs`, `LocalizationManager.cs`, `lang/*.json`):
+  - Automatically switches default ports (21/990/22/443/80), field labels, and placeholders per protocol, while revealing a compact protocol-specific options bar only for SFTP, WebDAV, and S3 (keeping FTP/FTPS clean).
+  - Persists all protocol-specific fields in `bookmarks.json` with full backward compatibility and protocol-scoped `ResourceKey` / `SiteKey` isolation (`sftp:`, `webdav:`, `s3:`).
+- **[Tests]** Added 10 `[Fact]` tests (bringing `SafetyAndRecoveryTests.cs` to 181 `[Fact]` + 12 `[Theory]` = 292 test cases).
+
 ## [v0.8.2] - 2026-12-08
 
 ### Security & Critical Fixes (P1: 1 Finding)

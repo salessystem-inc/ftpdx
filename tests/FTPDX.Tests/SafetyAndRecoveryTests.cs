@@ -115,6 +115,7 @@ public sealed class SafetyAndRecoveryTests : IDisposable
         InstallerEngine.UninstallStepHookForTest = null;
         InstallerEngine.CleanupStepHookForTest = null;
         InstallerEngine.ProcessPathOverrideForTest = null;
+        SftpKnownHostsStore.DirectoryOverride = null;
         InstallerEngine.UserDataDirOverride = null;
         InstallerEngine.WindowsIntegrationOverride = null;
         InstallerEngine.QuarantineRootOverride = null;
@@ -8999,6 +9000,377 @@ public sealed class SafetyAndRecoveryTests : IDisposable
         Assert.False(htMovedB);
         Assert.Equal(1, mkdirCallsBatchB);
         Assert.Empty(UploadRecoveryJournal.LoadForResourceStrict(resKey));
+    }
+
+    [Fact]
+    public void SftpKnownHostsStore_TofuAndMitmChangeDetection_WorksReliably()
+    {
+        // v0.9.0: SFTP host key TOFU verification + MITM change blocking + remove & re-trust
+        SftpKnownHostsStore.DirectoryOverride = Path.Combine(_tempRoot, "sftp_known_hosts_test");
+        const string fp1 = "SHA256:aaaa1111bbbb2222cccc3333dddd4444";
+        const string fp2 = "SHA256:9999eeee8888ffff7777aaaa6666bbbb";
+
+        // 1) Unknown host rejected when user declines prompt
+        bool promptCalled = false;
+        bool okDecline = SftpKnownHostsStore.VerifyOrTrust(
+            "sftp.example.com", 22, "ssh-ed25519", fp1, allowUntrusted: false,
+            info => { promptCalled = true; Assert.Equal(fp1, info.FingerprintSha256); return false; },
+            out string rejectDecline);
+        Assert.True(promptCalled);
+        Assert.False(okDecline);
+        Assert.NotEmpty(rejectDecline);
+        Assert.Empty(SftpKnownHostsStore.GetAll());
+
+        // 2) Unknown host accepted -> persisted and trusted on subsequent connections without prompting
+        bool okAccept = SftpKnownHostsStore.VerifyOrTrust(
+            "SFTP.Example.Com", 22, "ssh-ed25519", fp1, allowUntrusted: false,
+            _ => true,
+            out _);
+        Assert.True(okAccept);
+        Assert.Single(SftpKnownHostsStore.GetAll());
+
+        int secondPromptCount = 0;
+        bool okRepeat = SftpKnownHostsStore.VerifyOrTrust(
+            "sftp.example.com", 22, "ssh-ed25519", fp1, allowUntrusted: false,
+            _ => { secondPromptCount++; return false; },
+            out _);
+        Assert.True(okRepeat);
+        Assert.Equal(0, secondPromptCount);
+
+        // 3) Changed host key (MITM) MUST be rejected without trusting!
+        bool okMitm = SftpKnownHostsStore.VerifyOrTrust(
+            "sftp.example.com", 22, "ssh-ed25519", fp2, allowUntrusted: false,
+            _ => true,
+            out string rejectMitm);
+        Assert.False(okMitm);
+        Assert.Contains(fp1, rejectMitm);
+        Assert.Contains(fp2, rejectMitm);
+
+        // 4) After user removes old key, new key can be trusted cleanly
+        Assert.True(SftpKnownHostsStore.Remove("sftp.example.com", 22));
+        Assert.Empty(SftpKnownHostsStore.GetAll());
+        bool okRetrust = SftpKnownHostsStore.VerifyOrTrust(
+            "sftp.example.com", 22, "ssh-ed25519", fp2, allowUntrusted: false,
+            _ => true,
+            out _);
+        Assert.True(okRetrust);
+        Assert.Equal(fp2, SftpKnownHostsStore.GetAll()[0].FingerprintSha256);
+    }
+
+    [Fact]
+    public void WebDavClient_UriConstructionAndPropfindXmlParsing_HandlesBasePathAndJapaneseNames()
+    {
+        // v0.9.0: WebDAV URI construction (HTTPS/HTTP, default/custom ports, basePath, URL encoding)
+        Assert.Equal(
+            "https://dav.example.com/remote.php/dav/files/alice/docs/%E8%A8%AD%E8%A8%88%E6%9B%B8.pdf",
+            WebDavRemoteStorageClient.BuildWebDavUri("dav.example.com", 443, true, "/remote.php/dav/files/alice/", "/docs/設計書.pdf").AbsoluteUri);
+        Assert.Equal(
+            "http://192.168.1.10:8080/dav/sub/",
+            WebDavRemoteStorageClient.BuildWebDavUri("http://192.168.1.10", 8080, false, "/dav", "/sub", trailingSlash: true).AbsoluteUri);
+
+        // PROPFIND XML parsing (Nextcloud / Apache multi-status with mixed namespace prefixes)
+        string xml = """
+            <?xml version="1.0" encoding="utf-8"?>
+            <d:multistatus xmlns:d="DAV:">
+              <d:response>
+                <d:href>/remote.php/dav/files/alice/docs/</d:href>
+                <d:propstat>
+                  <d:prop>
+                    <d:resourcetype><d:collection/></d:resourcetype>
+                  </d:prop>
+                  <d:status>HTTP/1.1 200 OK</d:status>
+                </d:propstat>
+              </d:response>
+              <d:response>
+                <d:href>/remote.php/dav/files/alice/docs/sub/</d:href>
+                <d:propstat>
+                  <d:prop>
+                    <d:resourcetype><d:collection/></d:resourcetype>
+                    <d:getlastmodified>Tue, 08 Dec 2026 12:00:00 GMT</d:getlastmodified>
+                  </d:prop>
+                  <d:status>HTTP/1.1 200 OK</d:status>
+                </d:propstat>
+              </d:response>
+              <d:response>
+                <d:href>/remote.php/dav/files/alice/docs/%E8%A8%AD%E8%A8%88%E6%9B%B8.pdf</d:href>
+                <d:propstat>
+                  <d:prop>
+                    <d:resourcetype/>
+                    <d:getcontentlength>4096</d:getcontentlength>
+                    <d:getlastmodified>Tue, 08 Dec 2026 12:30:00 GMT</d:getlastmodified>
+                  </d:prop>
+                  <d:status>HTTP/1.1 200 OK</d:status>
+                </d:propstat>
+              </d:response>
+            </d:multistatus>
+            """;
+
+        var children = WebDavRemoteStorageClient.ParsePropfindXml(xml, "/remote.php/dav/files/alice", "/docs", includeSelf: false);
+        Assert.Equal(2, children.Count);
+        var dirItem = children.Single(x => x.Name == "sub");
+        Assert.Equal(FtpObjectType.Directory, dirItem.Type);
+        Assert.Equal("/docs/sub", dirItem.FullName);
+
+        var fileItem = children.Single(x => x.Name == "設計書.pdf");
+        Assert.Equal(FtpObjectType.File, fileItem.Type);
+        Assert.Equal("/docs/設計書.pdf", fileItem.FullName);
+        Assert.Equal(4096L, fileItem.Size);
+        Assert.Equal(2026, fileItem.Modified.Year);
+    }
+
+    [Fact]
+    public void S3SigV4AndXmlParsing_ProducesValidSignatureAndParsesBucketsAndObjectsV2()
+    {
+        // v0.9.0: AWS SigV4 official test vector (GET /test.txt from examplebucket.s3.amazonaws.com, us-east-1, 20130524T000000Z)
+        var reqUri = new Uri("https://examplebucket.s3.amazonaws.com/test.txt");
+        using var req = new System.Net.Http.HttpRequestMessage(System.Net.Http.HttpMethod.Get, reqUri);
+        string auth = S3SigV4Signer.SignRequest(
+            req,
+            reqUri,
+            accessKey: "AKIAIOSFODNN7EXAMPLE",
+            secretKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+            region: "us-east-1",
+            payloadSha256Hex: S3SigV4Signer.EmptyPayloadSha256,
+            utcNow: new DateTime(2013, 5, 24, 0, 0, 0, DateTimeKind.Utc),
+            extraSignedHeaders: new Dictionary<string, string> { ["range"] = "bytes=0-9" });
+
+        Assert.Equal(
+            "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request, SignedHeaders=host;range;x-amz-content-sha256;x-amz-date, Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41",
+            auth);
+
+        // Path-style vs virtual-hosted-style URI generation
+        Assert.Equal(
+            "https://my-bucket.s3.ap-northeast-1.amazonaws.com/dir/file.txt",
+            S3RemoteStorageClient.BuildS3RequestUri("s3.ap-northeast-1.amazonaws.com", 443, true, "my-bucket", "dir/file.txt", forcePathStyle: false).AbsoluteUri);
+        Assert.Equal(
+            "http://127.0.0.1:9000/my-bucket/dir/file.txt",
+            S3RemoteStorageClient.BuildS3RequestUri("127.0.0.1", 9000, false, "my-bucket", "dir/file.txt", forcePathStyle: false).AbsoluteUri);
+        Assert.Equal(
+            "https://s3.ap-northeast-1.amazonaws.com/my.dotted.bucket/a.txt",
+            S3RemoteStorageClient.BuildS3RequestUri("s3.ap-northeast-1.amazonaws.com", 443, true, "my.dotted.bucket", "a.txt", forcePathStyle: false).AbsoluteUri);
+
+        // Virtual path splitting (bucket configured vs root multi-bucket mode)
+        Assert.Equal(("prod-bucket", "app/index.php"), S3RemoteStorageClient.SplitVirtualPath("/app/index.php", "prod-bucket"));
+        Assert.Equal(("prod-bucket", "app/index.php"), S3RemoteStorageClient.SplitVirtualPath("/prod-bucket/app/index.php", ""));
+        Assert.Equal(("prod-bucket", ""), S3RemoteStorageClient.SplitVirtualPath("/prod-bucket", ""));
+
+        // ListBuckets XML parsing
+        string bucketsXml = """
+            <ListAllMyBucketsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+              <Buckets>
+                <Bucket><Name>alpha-bucket</Name><CreationDate>2026-01-01T00:00:00.000Z</CreationDate></Bucket>
+                <Bucket><Name>beta-bucket</Name><CreationDate>2026-06-15T10:20:30.000Z</CreationDate></Bucket>
+              </Buckets>
+            </ListAllMyBucketsResult>
+            """;
+        var buckets = S3RemoteStorageClient.ParseListBucketsXml(bucketsXml);
+        Assert.Equal(2, buckets.Count);
+        Assert.Equal("/alpha-bucket", buckets[0].FullName);
+        Assert.Equal(FtpObjectType.Directory, buckets[0].Type);
+
+        // ListObjectsV2 XML parsing (CommonPrefixes + Contents + skips folder marker + pagination token)
+        string listV2Xml = """
+            <ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+              <Name>alpha-bucket</Name>
+              <IsTruncated>true</IsTruncated>
+              <NextContinuationToken>tok_page2</NextContinuationToken>
+              <CommonPrefixes><Prefix>app/assets/</Prefix></CommonPrefixes>
+              <Contents><Key>app/</Key><Size>0</Size><LastModified>2026-12-08T00:00:00.000Z</LastModified></Contents>
+              <Contents><Key>app/index.php</Key><Size>1234</Size><LastModified>2026-12-08T01:02:03.000Z</LastModified></Contents>
+            </ListBucketResult>
+            """;
+        var (objs, isTrunc, nextTok) = S3RemoteStorageClient.ParseListObjectsV2Xml(listV2Xml, "alpha-bucket", "app/", includeBucketInFullName: false);
+        Assert.True(isTrunc);
+        Assert.Equal("tok_page2", nextTok);
+        Assert.Equal(2, objs.Count);
+        Assert.Equal("/app/assets", objs.Single(x => x.Name == "assets").FullName);
+        Assert.Equal(FtpObjectType.Directory, objs.Single(x => x.Name == "assets").Type);
+        Assert.Equal("/app/index.php", objs.Single(x => x.Name == "index.php").FullName);
+        Assert.Equal(1234L, objs.Single(x => x.Name == "index.php").Size);
+    }
+
+    [Fact]
+    public void MultiProtocol_ResourceKeysAndRecoveryJournal_IsolateFtpSftpWebDavAndS3Cleanly()
+    {
+        // v0.9.0: Same host/user across FTP, SFTP, WebDAV (different base paths), and S3 (different buckets) MUST have distinct ResourceKeys!
+        var ftpInfo = new FtpConnectionInfo("storage.example.com", 21, "alice", "pw", EncryptionOption.ExplicitFtps);
+        var sftpInfo = new FtpConnectionInfo("storage.example.com", 22, "alice", "pw", EncryptionOption.Sftp);
+        var davInfoA = new FtpConnectionInfo("storage.example.com", 443, "alice", "pw", EncryptionOption.WebDavHttps, WebDavBasePath: "/davA");
+        var davInfoB = new FtpConnectionInfo("storage.example.com", 443, "alice", "pw", EncryptionOption.WebDavHttps, WebDavBasePath: "/davB");
+        var s3InfoA = new FtpConnectionInfo("s3.ap-northeast-1.amazonaws.com", 443, "AKIA1", "sec", EncryptionOption.AmazonS3, S3Bucket: "bucket-a", S3Region: "ap-northeast-1");
+        var s3InfoB = new FtpConnectionInfo("s3.ap-northeast-1.amazonaws.com", 443, "AKIA1", "sec", EncryptionOption.AmazonS3, S3Bucket: "bucket-b", S3Region: "ap-northeast-1");
+
+        var keys = new[]
+        {
+            FtpTransferEngine.BuildResourceKey(ftpInfo),
+            FtpTransferEngine.BuildResourceKey(sftpInfo),
+            FtpTransferEngine.BuildResourceKey(davInfoA),
+            FtpTransferEngine.BuildResourceKey(davInfoB),
+            FtpTransferEngine.BuildResourceKey(s3InfoA),
+            FtpTransferEngine.BuildResourceKey(s3InfoB)
+        };
+        Assert.Equal(6, keys.Distinct(StringComparer.Ordinal).Count());
+        Assert.Equal("storage.example.com|21|alice", keys[0]); // FTP key stays 100% backwards-compatible!
+        Assert.StartsWith("sftp:", keys[1]);
+        Assert.StartsWith("webdav:", keys[2]);
+        Assert.StartsWith("s3:", keys[4]);
+
+        // Recovery journal preserves protocol-prefixed ResourceKey and isolates locks between SFTP and S3!
+        var sftpEntry = new UploadJournalEntry
+        {
+            Id = "v090-sftp-entry",
+            ResourceKey = keys[1],
+            Host = sftpInfo.Host,
+            Port = sftpInfo.Port,
+            User = sftpInfo.User,
+            RemotePath = "/app/config.php",
+            State = UploadJournalState.ManualReviewRequired
+        };
+        UploadRecoveryJournal.RegisterNewStrict(sftpEntry);
+        Assert.Single(UploadRecoveryJournal.LoadForResourceStrict(keys[1]));
+        Assert.Empty(UploadRecoveryJournal.LoadForResourceStrict(keys[0]));
+        Assert.Empty(UploadRecoveryJournal.LoadForResourceStrict(keys[4]));
+        UploadRecoveryJournal.RemoveStrict(sftpEntry.Id);
+    }
+
+    [Fact]
+    public void MultiProtocol_BookmarkPersistenceAndDefaultPorts_RoundTripsEncryptedCredentialsAndBackwardCompat()
+    {
+        // v0.9.0: Default port helpers
+        Assert.Equal(21, EncryptionOption.Auto.GetDefaultPort());
+        Assert.Equal(990, EncryptionOption.ImplicitFtps.GetDefaultPort());
+        Assert.Equal(22, EncryptionOption.Sftp.GetDefaultPort());
+        Assert.Equal(443, EncryptionOption.WebDavHttps.GetDefaultPort());
+        Assert.Equal(80, EncryptionOption.WebDavHttp.GetDefaultPort());
+        Assert.Equal(443, EncryptionOption.AmazonS3.GetDefaultPort(s3UseHttp: false));
+        Assert.Equal(80, EncryptionOption.AmazonS3.GetDefaultPort(s3UseHttp: true));
+
+        // Legacy v0.8.2 bookmark JSON deserializes cleanly with safe defaults
+        string legacyBmJson = """{"Name":"LegacyFTP","Host":"ftp.example.com","Port":21,"User":"u","Encryption":2}""";
+        var legacyBm = JsonSerializer.Deserialize<FtpBookmark>(legacyBmJson)!;
+        Assert.Equal(EncryptionOption.ExplicitFtps, legacyBm.Encryption);
+        Assert.Equal("/", legacyBm.WebDavBasePath);
+        Assert.Equal("ap-northeast-1", legacyBm.S3Region);
+        Assert.Equal("", legacyBm.SftpPrivateKeyPath);
+
+        // S3 bookmark encrypts Secret Key and Session Token via DPAPI on Windows
+        var s3Bm = new FtpBookmark
+        {
+            Name = "ProdS3",
+            Host = "s3.ap-northeast-1.amazonaws.com",
+            Port = 443,
+            User = "AKIA_TEST",
+            Encryption = EncryptionOption.AmazonS3,
+            S3Bucket = "my-prod-bucket",
+            S3Region = "ap-northeast-1",
+            S3ForcePathStyle = true,
+            S3UseHttp = false
+        };
+        s3Bm.Password = "SUPER_SECRET_KEY";
+        s3Bm.S3SessionToken = "TEMP_STS_TOKEN_123";
+
+        string savedJson = JsonSerializer.Serialize(s3Bm);
+        Assert.DoesNotContain("SUPER_SECRET_KEY", savedJson);
+        Assert.DoesNotContain("TEMP_STS_TOKEN_123", savedJson);
+
+        var loadedS3 = JsonSerializer.Deserialize<FtpBookmark>(savedJson)!;
+        Assert.Equal(EncryptionOption.AmazonS3, loadedS3.Encryption);
+        Assert.Equal("my-prod-bucket", loadedS3.S3Bucket);
+        Assert.True(loadedS3.S3ForcePathStyle);
+        Assert.Equal("SUPER_SECRET_KEY", loadedS3.Password);
+        Assert.Equal("TEMP_STS_TOKEN_123", loadedS3.S3SessionToken);
+    }
+
+    [Fact]
+    public async Task ExecuteWithRetryAsync_StopsImmediatelyOnRemoteAuthenticationAndProtocolRejectionExceptions()
+    {
+        // v0.9.0: RemoteAuthenticationException -> IsAuthFatal=true on attempt 1; RemoteProtocolRejectionException -> no retry!
+        await using var engine = new FtpTransferEngine();
+
+        int authAttempts = 0;
+        var (okAuth, errAuth, isAuthFatal) = await engine.ExecuteWithRetryAsync(
+            _ => { authAttempts++; throw new RemoteAuthenticationException("401 InvalidAccessKeyId"); },
+            _ => Task.CompletedTask,
+            "/secret.bin",
+            _ => { },
+            CancellationToken.None);
+        Assert.False(okAuth);
+        Assert.True(isAuthFatal);
+        Assert.Equal(1, authAttempts);
+        Assert.Contains("401", errAuth);
+
+        int rejAttempts = 0;
+        var (okRej, _, isRejAuthFatal) = await engine.ExecuteWithRetryAsync(
+            _ => { rejAttempts++; throw new RemoteProtocolRejectionException("403", "AccessDenied"); },
+            _ => Task.CompletedTask,
+            "/forbidden.bin",
+            _ => { },
+            CancellationToken.None);
+        Assert.False(okRej);
+        Assert.False(isRejAuthFatal);
+        Assert.Equal(1, rejAttempts);
+    }
+
+    [Fact]
+    public void S3SigV4_SpecialCharsAndJapaneseKeys_UsesExactCanonicalPathMatchingWireEncoding()
+    {
+        // v0.9.0 audit fix: Keys containing parens, exclamation, apostrophe, asterisk, spaces, and Japanese
+        // MUST use exact AwsUrlEncode canonical path rather than .NET Uri.AbsolutePath normalization!
+        var (uri, canonicalPath) = S3RemoteStorageClient.BuildS3RequestTarget(
+            "s3.ap-northeast-1.amazonaws.com", 443, true, "my-bucket", "docs/photo (1)!*' 設計書.jpg", forcePathStyle: false);
+
+        Assert.Equal("/docs/photo%20%281%29%21%2A%27%20%E8%A8%AD%E8%A8%88%E6%9B%B8.jpg", canonicalPath);
+        Assert.Equal("my-bucket.s3.ap-northeast-1.amazonaws.com", uri.Host);
+
+        using var req = new System.Net.Http.HttpRequestMessage(System.Net.Http.HttpMethod.Get, uri);
+        string auth1 = S3SigV4Signer.SignRequest(
+            req, uri, "AKIA_TEST", "SECRET_TEST", "ap-northeast-1", S3SigV4Signer.EmptyPayloadSha256,
+            new DateTime(2026, 12, 9, 0, 0, 0, DateTimeKind.Utc), canonicalUriOverride: canonicalPath);
+        Assert.StartsWith("AWS4-HMAC-SHA256 Credential=AKIA_TEST/20261209/ap-northeast-1/s3/aws4_request", auth1);
+    }
+
+    [Fact]
+    public void MultiProtocol_HostNormalization_StripsEmbeddedSchemePortAndPathCleanly()
+    {
+        // v0.9.0 audit fix: Pasting full URLs with embedded port/path must never produce broken double-port URIs!
+        Assert.Equal("127.0.0.1", S3RemoteStorageClient.NormalizeEndpointHost("http://127.0.0.1:9000/my-bucket"));
+        Assert.Equal("dav.example.com", WebDavRemoteStorageClient.NormalizeHostOnly("https://dav.example.com:8443/remote.php/dav"));
+        Assert.Equal("minio.local", S3RemoteStorageClient.NormalizeEndpointHost("minio.local:9000"));
+
+        var s3Uri = S3RemoteStorageClient.BuildS3RequestUri("http://127.0.0.1:9000/", 9000, false, "bucket", "a.txt", forcePathStyle: true);
+        Assert.Equal("http://127.0.0.1:9000/bucket/a.txt", s3Uri.AbsoluteUri);
+
+        var davUri = WebDavRemoteStorageClient.BuildWebDavUri("https://dav.example.com:8443/old", 8443, true, "/dav", "/file.txt");
+        Assert.Equal("https://dav.example.com:8443/dav/file.txt", davUri.AbsoluteUri);
+    }
+
+    [Fact]
+    public void WebDavPropfindXml_IgnoresOutOfScopeParentOrSiblingHrefs()
+    {
+        // v0.9.0 audit fix: Malformed WebDAV responses containing parent or sibling hrefs MUST NOT leak into child listings!
+        string xml = """
+            <?xml version="1.0" encoding="utf-8"?>
+            <d:multistatus xmlns:d="DAV:">
+              <d:response><d:href>/dav/docs/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
+              <d:response><d:href>/dav/other/secret.txt</d:href><d:propstat><d:prop><d:resourcetype/><d:getcontentlength>99</d:getcontentlength></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
+              <d:response><d:href>/dav/docs/valid.txt</d:href><d:propstat><d:prop><d:resourcetype/><d:getcontentlength>42</d:getcontentlength></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
+            </d:multistatus>
+            """;
+        var children = WebDavRemoteStorageClient.ParsePropfindXml(xml, "/dav", "/docs", includeSelf: false);
+        Assert.Single(children);
+        Assert.Equal("valid.txt", children[0].Name);
+        Assert.Equal("/docs/valid.txt", children[0].FullName);
+    }
+
+    [Fact]
+    public void SftpKnownHostsStore_FormatOpenSshSha256Fingerprint_MatchesStandardBase64NoPaddingFormat()
+    {
+        // v0.9.0 audit fix: Version-independent OpenSSH SHA-256 fingerprint format (SHA256:<base64 without '='>)
+        byte[] sampleKey = Encoding.UTF8.GetBytes("ssh-ed25519-sample-host-key-bytes");
+        string fp = SftpKnownHostsStore.FormatOpenSshSha256Fingerprint(sampleKey);
+        Assert.StartsWith("SHA256:", fp);
+        Assert.DoesNotContain("=", fp);
+        Assert.Equal(7 + 43, fp.Length); // "SHA256:" + 43 unpadded base64 chars for 32-byte SHA-256
     }
 }
 

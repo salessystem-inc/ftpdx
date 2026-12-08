@@ -1,3 +1,17 @@
+## [v0.9.0] - 2026-12-09
+
+### Added (新機能: SFTP (SSH) / WebDAV (HTTPS・HTTP) / Amazon S3 (S3互換含む) 接続に全面対応)
+- **【マルチプロトコル抽象化】`IRemoteStorageClient` を導入し、FTPDX の安全アップロード・ロールバック・サーバー側旧ファイル自動保存・PC側事前バックアップ・ダウンロード所有権マップを全 8 接続方式で共通利用可能に (`RemoteStorageClients.cs` / `FtpTransferEngine.cs`)**:
+  - **SFTP (SSH)**（`SSH.NET 2025.0.0` / MIT ライセンス）: パスワード認証・Keyboard-Interactive 認証・秘密鍵認証（パスフレーズ対応）、64KB チャンク進捗通知付き並列転送に対応。さらに `SftpKnownHostsStore` による **SSH ホスト鍵 SHA-256 フィンガープリント確認（TOFU）＆鍵変更時の MITM 遮断**、および「接続 → SSH ホスト鍵の管理...」ダイアログを実装。
+  - **WebDAV (HTTPS / HTTP)**（.NET 8 標準 `HttpClient` + XML パーサーによる外部依存ゼロ実装）: Basic / Digest 認証、`PROPFIND` / `MKCOL` / `GET` / `PUT` / `MOVE` / `DELETE` / `OPTIONS`、Nextcloud / ownCloud 等向けのベースパス指定に対応。
+  - **Amazon S3 / S3 互換ストレージ**（.NET 8 標準 `HttpClient` + AWS Signature Version 4 署名による外部依存ゼロ実装）: AWS S3 に加え Cloudflare R2 / MinIO / Wasabi / さくらのオブジェクトストレージ等に対応。バケット指定・全バケット一覧の両対応、Virtual-Hosted / Path-Style 自動切替＆強制指定、STS 一時セッショントークン（DPAPI 暗号化保存）、`ListObjectsV2` ページング・`CopyObject` 安全リネーム・SHA-256 署名付きストリーミング転送を実装。
+- **【使いやすい UI/UX とブックマーク連携】(`MainForm.cs` / `BookmarkManager.cs` / `LocalizationManager.cs` / `lang/*.json`)**:
+  - 接続方式プルダウンからプロトコルを選ぶと、デフォルトポート（21 / 990 / 22 / 443 / 80）および入力ラベル・プレースホルダー（例：S3 選択時は「エンドポイント / Access Key / Secret Key」）を自動切替。
+  - FTP / FTPS 選択時は従来どおりスッキリ表示を維持し、SFTP / WebDAV / Amazon S3 選択時のみ接続バー直下に専用オプションバーを自動展開。
+  - ブックマーク（`bookmarks.json`）へ各プロトコル設定（SFTP 秘密鍵パス・WebDAV ベースパス・S3 バケット／リージョン／Path-Style／HTTP／DPAPI 暗号化セッショントークン）を保存・復元（既存ブックマークと完全後方互換）。
+  - 接続識別キー（`BuildResourceKey` / `BuildSiteKey`）をプロトコル別（`sftp:` / `webdav:` / `s3:`）へ厳密分離し、復旧ジャーナル・ダウンロード所有権・サーバー側旧ファイル保存のセキュリティ確認をプロトコル／バケット／ベースパス単位で独立管理。
+- **【自動回帰テスト拡充】`tests/FTPDX.Tests/SafetyAndRecoveryTests.cs` に 10 件の `[Fact]` テストを追加（`[Fact]` 181 件 ＋ `[Theory]` 12 メソッド・計 292 実行ケース）**。
+
 ## [v0.8.2] - 2026-12-08
 
 ### Security & Critical Fixes (P1: 1件)
