@@ -24,6 +24,8 @@ public class AppSettings
     public string UploadBackupDir { get; set; } = "";
     public RemoteOldFileArchiveMode RemoteOldFileArchiveMode { get; set; } = RemoteOldFileArchiveMode.Off;
     public string RemoteArchiveTrashDir { get; set; } = FtpTransferEngine.DefaultRemoteArchiveTrashDir;
+    public bool AcknowledgedRemoteArchiveRenameRisk { get; set; } = false;
+    public string AcknowledgedRemoteArchiveTrashDir { get; set; } = "";
 }
 
 public static class AppSettingsManager
@@ -80,6 +82,10 @@ public static class AppSettingsManager
             if (string.IsNullOrWhiteSpace(loaded.RemoteArchiveTrashDir))
             {
                 loaded.RemoteArchiveTrashDir = FtpTransferEngine.DefaultRemoteArchiveTrashDir;
+            }
+            if (loaded.AcknowledgedRemoteArchiveTrashDir == null)
+            {
+                loaded.AcknowledgedRemoteArchiveTrashDir = "";
             }
             return loaded;
         }

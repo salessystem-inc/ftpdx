@@ -1,3 +1,20 @@
+## [v0.8.1] - 2026-12-08
+
+### Security & Critical Fixes (All 2 P1 Findings)
+- **[P1-01] Added explicit security risk confirmation and upload warnings for server-side old file archiving in public web folders (`AppSettings.cs`, `FtpTransferEngine.cs`, `MainForm.cs`, `LocalizationManager.cs`, `lang/*.json`)**:
+  - Added `RequiresRemoteArchiveSecurityConfirmation` and `EnsureRemoteArchiveSecurityAcknowledged` across the action bar, settings dialog, and upload preparation paths—requiring explicit user confirmation (default No) when first enabling `RenameInPlace` (`.bak` is not access control and may expose raw PHP/config source code or be executed) and whenever a new/changed `MoveToTrashDir` path is configured (FTP `/` may be the public HTTP root).
+  - Added concise security warnings to the upload confirmation dialog and updated the settings tip.
+- **[P1-02] Unified cross-process archive destination conflict check and reservation inside the existing recovery journal Mutex (`UploadRecoveryJournal.cs`, `FtpTransferEngine.cs`)**:
+  - Added `UploadRecoveryJournal.TryReserveOldRemotePathStrict` and called it inside `ResolveUniqueRemoteArchiveDestinationAsync` before server existence checks so concurrent FTPDX processes never claim the same remote archive destination.
+
+### Fixed & Improved (All 2 P2 Findings + 279 xUnit Test Cases)
+- **[P2-03] Distinguished newly created vs pre-existing trash directories for hidden-file checks and added unique batch tags (`FtpTransferEngine.cs`)**:
+  - Changed `EnsureRemoteDirectoryAsync` to return `Task<bool>` (`true` = newly created empty dir, `false` = pre-existing dir) so hidden files in pre-existing trash directories retain strict non-MLST verification (`Unknown` fails closed).
+  - Added `BuildRemoteArchiveBatchTag()` (`yyyyMMdd_HHmmss_<6hex>`) to prevent same-second batch collisions.
+- **[P2-04] Enforced UTF-8 byte-length truncation with deterministic hashes for multibyte archive filenames (`FtpTransferEngine.cs`)**:
+  - Added Rune-aware `TruncateUtf8Safe` and UTF-8 byte-bounded `BuildBoundedBackupFileNameWithTrailingSuffix` / `BuildBoundedRemoteArchiveFileNameWithSuffix` (`<= 240` UTF-8 bytes) so long Japanese/emoji filenames rename cleanly on Linux (255-byte `NAME_MAX`) without truncation collisions.
+- **[Tests]** Added 5 `[Fact]` tests (bringing `SafetyAndRecoveryTests.cs` to 168 `[Fact]` + 12 `[Theory]` = 279 test cases).
+
 ## [v0.8.0] - 2026-12-08
 
 ### Added (Server-side Old File Auto-Archive Before Overwrite — FTP & FTPS)

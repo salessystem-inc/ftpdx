@@ -15,7 +15,7 @@ namespace FTPDX;
 
 public class MainForm : Form
 {
-    private const string AppVersion = "v0.8.0";
+    private const string AppVersion = "v0.8.1";
 
     private readonly FtpTransferEngine _engine = new();
     private CancellationTokenSource? _transferCts;
@@ -1468,7 +1468,7 @@ public class MainForm : Form
         ThemeManager.StyleButton(_btnUploadBackupBrowse, _theme);
         ThemeManager.StyleButton(_btnUploadBackupOpen, _theme);
 
-        // v0.8.0: サーバー側旧ファイル自動保存 UI 状態同期
+        // v0.8.1: サーバー側旧ファイル自動保存 UI 状態同期
         var archMode = GetSelectedRemoteArchiveMode();
         bool isTrashMode = archMode == RemoteOldFileArchiveMode.MoveToTrashDir;
         bool remoteReady = IsRemoteViewBoundToActiveSession();
@@ -1518,6 +1518,11 @@ public class MainForm : Form
             finally { _suppressBackupEvents = false; }
         }
 
+        if (!EnsureRemoteArchiveSecurityAcknowledged(mode, trashDir))
+        {
+            return false;
+        }
+
         _settings.RemoteOldFileArchiveMode = mode;
         if (mode == RemoteOldFileArchiveMode.MoveToTrashDir)
         {
@@ -1526,6 +1531,55 @@ public class MainForm : Form
         AppSettingsManager.Save(_settings);
 
         remoteArchiveConfig = new RemoteOldFileArchiveConfig(mode, trashDir);
+        return true;
+    }
+
+    /// <summary>
+    /// P1-01 (v0.8.1): Web公開フォルダにおける旧ファイル（.bak / 公開ルート内ごみ箱）の情報漏洩・意図しない実行リスクを
+    /// 明示し、初回有効化時またはごみ箱パス変更時にユーザーの確認を取得する。
+    /// </summary>
+    private bool EnsureRemoteArchiveSecurityAcknowledged(RemoteOldFileArchiveMode mode, string? trashDir)
+    {
+        if (!FtpTransferEngine.RequiresRemoteArchiveSecurityConfirmation(
+                mode, trashDir, _settings.AcknowledgedRemoteArchiveRenameRisk, _settings.AcknowledgedRemoteArchiveTrashDir))
+        {
+            return true;
+        }
+
+        string message;
+        if (mode == RemoteOldFileArchiveMode.RenameInPlace)
+        {
+            message = T("remote_archive.risk_confirm_rename");
+        }
+        else
+        {
+            string normTrash = FtpTransferEngine.ValidateAndNormalizeRemoteArchiveTrashDir(
+                string.IsNullOrWhiteSpace(trashDir) ? FtpTransferEngine.DefaultRemoteArchiveTrashDir : trashDir);
+            message = T("remote_archive.risk_confirm_trash", normTrash);
+        }
+
+        var dr = MessageBox.Show(
+            this,
+            message,
+            T("remote_archive.risk_confirm_title"),
+            MessageBoxButtons.YesNo,
+            MessageBoxIcon.Warning,
+            MessageBoxDefaultButton.Button2);
+        if (dr != DialogResult.Yes)
+        {
+            return false;
+        }
+
+        if (mode == RemoteOldFileArchiveMode.RenameInPlace)
+        {
+            _settings.AcknowledgedRemoteArchiveRenameRisk = true;
+        }
+        else if (mode == RemoteOldFileArchiveMode.MoveToTrashDir)
+        {
+            _settings.AcknowledgedRemoteArchiveTrashDir = FtpTransferEngine.ValidateAndNormalizeRemoteArchiveTrashDir(
+                string.IsNullOrWhiteSpace(trashDir) ? FtpTransferEngine.DefaultRemoteArchiveTrashDir : trashDir);
+        }
+        AppSettingsManager.Save(_settings);
         return true;
     }
 
@@ -1715,7 +1769,7 @@ public class MainForm : Form
                 try
                 {
                     string normTrash = FtpTransferEngine.ValidateAndNormalizeRemoteArchiveTrashDir(txtTrash.Text);
-                    // v0.8.0: ごみ箱フォルダ自体を閲覧中に設定画面を開いた場合でも誤ってエラー扱いにならないよう、
+                    // v0.8.1: ごみ箱フォルダ自体を閲覧中に設定画面を開いた場合でも誤ってエラー扱いにならないよう、
                     // プレビュー用のサンプルパスのみ退避フォルダ外のパスへ自動フォールバックする
                     string previewSample = sampleRemoteFile;
                     if (FtpTransferEngine.IsRemotePathUnderDirectory(previewSample, normTrash) ||
@@ -1767,6 +1821,11 @@ public class MainForm : Form
         string chosenTrash = chosenMode == RemoteOldFileArchiveMode.MoveToTrashDir
             ? FtpTransferEngine.ValidateAndNormalizeRemoteArchiveTrashDir(txtTrash.Text)
             : GetCurrentRemoteArchiveTrashDirOrDefault();
+
+        if (!EnsureRemoteArchiveSecurityAcknowledged(chosenMode, chosenTrash))
+        {
+            return;
+        }
 
         _suppressBackupEvents = true;
         try
@@ -2223,7 +2282,42 @@ public class MainForm : Form
         _cmbRemoteArchiveMode.SelectedIndexChanged += (_, _) =>
         {
             if (_suppressBackupEvents) return;
-            _settings.RemoteOldFileArchiveMode = GetSelectedRemoteArchiveMode();
+            var prevMode = _settings.RemoteOldFileArchiveMode;
+            var newMode = GetSelectedRemoteArchiveMode();
+            if (newMode != RemoteOldFileArchiveMode.Off)
+            {
+                string? trashToCheck = null;
+                if (newMode == RemoteOldFileArchiveMode.MoveToTrashDir)
+                {
+                    try
+                    {
+                        trashToCheck = FtpTransferEngine.ValidateAndNormalizeRemoteArchiveTrashDir(GetCurrentRemoteArchiveTrashDirOrDefault());
+                    }
+                    catch
+                    {
+                        trashToCheck = FtpTransferEngine.DefaultRemoteArchiveTrashDir;
+                    }
+                }
+                if (!EnsureRemoteArchiveSecurityAcknowledged(newMode, trashToCheck))
+                {
+                    _suppressBackupEvents = true;
+                    try
+                    {
+                        int prevIdx = (int)prevMode;
+                        if (prevIdx >= 0 && prevIdx < _cmbRemoteArchiveMode.Items.Count)
+                        {
+                            _cmbRemoteArchiveMode.SelectedIndex = prevIdx;
+                        }
+                    }
+                    finally
+                    {
+                        _suppressBackupEvents = false;
+                    }
+                    UpdateUploadBackupUiState();
+                    return;
+                }
+            }
+            _settings.RemoteOldFileArchiveMode = newMode;
             UpdateUploadBackupUiState();
             AppSettingsManager.Save(_settings);
         };
@@ -3129,8 +3223,8 @@ public class MainForm : Form
             : T("backup.confirm_off");
         string serverArchiveStatus = GetSelectedRemoteArchiveMode() switch
         {
-            RemoteOldFileArchiveMode.RenameInPlace => T("remote_archive.confirm_rename"),
-            RemoteOldFileArchiveMode.MoveToTrashDir => T("remote_archive.confirm_trash", GetCurrentRemoteArchiveTrashDirOrDefault()),
+            RemoteOldFileArchiveMode.RenameInPlace => T("remote_archive.confirm_rename") + Environment.NewLine + T("remote_archive.confirm_rename_warn"),
+            RemoteOldFileArchiveMode.MoveToTrashDir => T("remote_archive.confirm_trash", GetCurrentRemoteArchiveTrashDirOrDefault()) + Environment.NewLine + T("remote_archive.confirm_trash_warn"),
             _ => T("remote_archive.confirm_off")
         };
         string backupStatus = $"{pcBackupStatus}{Environment.NewLine}{serverArchiveStatus}";

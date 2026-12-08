@@ -2,7 +2,7 @@
   "code": "en",
   "name": "English",
   "author": "salessystem-inc",
-  "version": "0.8.0",
+  "version": "0.8.1",
   "strings": {
     "app.title": "FTPDX {0} — Lightweight Resilient Parallel FTP/FTPS Client",
     "app.about_title": "About FTPDX",
@@ -393,8 +393,13 @@
     "remote_archive.preview_off": "Preview: Old files will not be kept on the server after commit.",
     "remote_archive.preview_example": "Preview:\n  Original: {0}\n  Archived: {1}",
     "remote_archive.preview_error": "Validation error: {0}",
-    "remote_archive.security_tip": "Tip: For public web directories, prefer 'Move to server trash' pointing outside the web root (e.g., /.ftpdx_trash) or periodically clean up old .bak files so old versions are not publicly accessible.",
+    "remote_archive.security_tip": "[Security Notice] Appending .bak is NOT an access control. Renaming files inside a public web folder can expose raw PHP/config source code (DB passwords, API keys) for download or allow execution depending on server rules. Also, FTP '/' may map directly to the HTTP web root—always verify that your trash folder is outside the public web root or access-restricted.",
     "remote_archive.trash_not_created_yet": "The server trash folder ({0}) does not exist yet.\nIt will be created automatically the first time an existing file is overwritten with 'Move to server trash' enabled.",
-    "remote_archive.trash_open_err": "Could not open server trash folder ({0}):\n{1}"
+    "remote_archive.trash_open_err": "Could not open server trash folder ({0}):\n{1}",
+    "remote_archive.confirm_rename_warn": "  * Warning: .bak files inside public web folders may expose raw source code or credentials.",
+    "remote_archive.confirm_trash_warn": "  * Notice: Verify that the trash folder is outside the HTTP public web root or access-restricted.",
+    "remote_archive.risk_confirm_title": "Server-side Old File Archive — Security Confirmation",
+    "remote_archive.risk_confirm_rename": "[Security Warning]\nEnabling 'Rename in place (.bak)' leaves previous files (e.g., config.php.20261208_210600.bak) in the same remote folder.\n\nInside public web directories (httpdocs / public_html), web servers may serve .bak files as plain text—exposing DB credentials, API keys, or source code—or execute them under multi-extension rules.\n\nHave you verified that this is safe for your server and want to enable this mode?",
+    "remote_archive.risk_confirm_trash": "[Security Warning]\nThe following folder is configured as the server trash directory:\n  {0}\n\nOn many hosts, FTP root '/' is the same directory as the public HTTP web root, and FTPDX cannot automatically verify HTTP access restrictions.\n\nHave you verified that this trash folder is outside the public web root or strictly blocked from external HTTP access?"
   }
 }

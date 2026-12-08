@@ -2,7 +2,7 @@
   "code": "ja",
   "name": "日本語",
   "author": "salessystem-inc",
-  "version": "0.8.0",
+  "version": "0.8.1",
   "strings": {
     "app.title": "FTPDX {0} — 軽量・高耐久 並列FTP/FTPSクライアント",
     "app.about_title": "FTPDX バージョン情報",
@@ -393,8 +393,13 @@
     "remote_archive.preview_off": "保存先プレビュー: 旧ファイルはサーバー上に残りません（切替中の一時退避のみ実行）。",
     "remote_archive.preview_example": "保存先プレビュー:\n  元ファイル: {0}\n  旧ファイル保存先: {1}",
     "remote_archive.preview_error": "設定エラー: {0}",
-    "remote_archive.security_tip": "ヒント: Web公開フォルダでご利用の場合、旧ファイルが外部から参照されないよう「サーバーごみ箱へ移動」で公開ルート外（例: /.ftpdx_trash）を指定するか、不要な .bak を定期的に整理してください。",
+    "remote_archive.security_tip": "【セキュリティ注意】.bak 拡張子はアクセス制御ではありません。Web公開フォルダ内で改名すると PHP 等のソースコード（DBパスワード・APIキー等）が生のままダウンロードされたり実行されたりする危険があります。また FTP の / は Web 公開ルートと同一の場合があるため、ごみ箱先も Web 公開ルート外かアクセス制限済みであることを必ず確認してください。",
     "remote_archive.trash_not_created_yet": "サーバー上に退避フォルダ ({0}) はまだ作成されていません。\n「サーバーごみ箱へ移動」が有効な状態で既存ファイルを上書きアップロードすると自動で作成されます。",
-    "remote_archive.trash_open_err": "サーバー上の退避フォルダ ({0}) を開けませんでした:\n{1}"
+    "remote_archive.trash_open_err": "サーバー上の退避フォルダ ({0}) を開けませんでした:\n{1}",
+    "remote_archive.confirm_rename_warn": "  ※ 注意: Web公開フォルダ内の .bak はソースコード露出・実行の危険があります（公開領域ではPC側バックアップまたは公開ルート外のごみ箱を推奨）。",
+    "remote_archive.confirm_trash_warn": "  ※ 注意: 退避フォルダが HTTP 公開ルート外、またはアクセス制限済みであることをご確認ください。",
+    "remote_archive.risk_confirm_title": "サーバー側旧ファイル保存のセキュリティ確認",
+    "remote_archive.risk_confirm_rename": "【セキュリティ警告】\n「同フォルダに改名 (.bak)」を有効にすると、上書き前の旧ファイル（例: config.php.20261208_210600.bak）が同じフォルダに残ります。\n\nWeb公開フォルダ（httpdocs / public_html 等）では、サーバー設定によって .bak ファイルが PHP として処理されず生のソースコード（DB接続情報・APIキー・認証情報など）が外部へ配信されたり、複数拡張子設定により実行されたりする危険があります。\n\n公開領域への影響を確認のうえ、このモードを有効にしますか？",
+    "remote_archive.risk_confirm_trash": "【セキュリティ警告】\n「サーバーごみ箱へ移動」の退避先として以下が指定されています:\n  {0}\n\nFTP 上のルート「/」は、Web サーバーの公開ルート（httpdocs / public_html 等）と同一の場合があります。FTPDX からは HTTP 公開範囲やアクセス制限を自動判定できません。\n\n指定した退避フォルダが Web 公開ルート外にある、または .htaccess 等で外部アクセスが確実に遮断されていることを確認済みですか？"
   }
 }

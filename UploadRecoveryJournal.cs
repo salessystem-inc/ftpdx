@@ -756,6 +756,53 @@ internal static class UploadRecoveryJournal
         });
     }
 
+    /// <summary>
+    /// P1-02 (v0.8.1): 既存のクロスプロセス Mutex 内で「他プロセス・他エントリとの退避先競合確認」と
+    /// 「当該エントリの OldRemotePath への予約登録」を原子的に実行する。
+    /// 別エントリが同一または親子衝突する退避先を予約済みであれば false を返し、ジャーナルを変更しない。
+    /// </summary>
+    public static bool TryReserveOldRemotePathStrict(
+        UploadJournalEntry entry,
+        string candidateOldRemotePath,
+        long? updatedOriginalSize = null)
+    {
+        if (entry == null || string.IsNullOrWhiteSpace(entry.Id) || string.IsNullOrWhiteSpace(candidateOldRemotePath))
+        {
+            return false;
+        }
+
+        return ExecuteWithLock(() =>
+        {
+            var doc = LoadDocumentStrictUnlocked();
+            int idx = doc.Entries.FindIndex(x => string.Equals(x.Id, entry.Id, StringComparison.Ordinal));
+            if (idx < 0) return false;
+
+            EnsureHostFieldsFromStructuredResourceKey(entry);
+            string canonicalResKey = ResolveEntryResourceKey(entry);
+
+            bool hasConflict = doc.Entries.Any(e =>
+                !string.Equals(e.Id, entry.Id, StringComparison.Ordinal) &&
+                EntryMatchesResourceKey(e, canonicalResKey) &&
+                EntryBlocksOperation(e, candidateOldRemotePath, opIsDir: false));
+            if (hasConflict)
+            {
+                return false;
+            }
+
+            entry.OldRemotePath = candidateOldRemotePath;
+            if (updatedOriginalSize is >= 0)
+            {
+                entry.OriginalSize = updatedOriginalSize.Value;
+            }
+            entry.ResourceKey = ResolvePersistedCompatibleResourceKey(entry);
+            entry.StagedCurrentMainHistory ??= new List<string>();
+            entry.UpdatedAtUtc = DateTime.UtcNow.ToString("O");
+            doc.Entries[idx] = entry;
+            SaveDocumentStrictUnlocked(doc);
+            return true;
+        });
+    }
+
     public static void UpsertStrict(UploadJournalEntry entry)
     {
         ExecuteWithLock(() =>

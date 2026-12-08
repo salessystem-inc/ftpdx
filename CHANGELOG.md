@@ -1,3 +1,20 @@
+## [v0.8.1] - 2026-12-08
+
+### Security & Critical Fixes (P1: 2件全件修正)
+- **【P1-01】Web公開フォルダにおけるサーバー側旧ファイル保存の機密情報漏洩リスクに対する明示警告・利用者確認を導入 (`AppSettings.cs` / `FtpTransferEngine.cs` / `MainForm.cs` / `LocalizationManager.cs` / `lang/*.json`)**:
+  - `RequiresRemoteArchiveSecurityConfirmation` と `EnsureRemoteArchiveSecurityAcknowledged` を追加し、アクションバー・詳細設定ダイアログ・アップロード開始時の全経路で、「同フォルダに改名 (`.bak`)」初回有効化時および「サーバーごみ箱へ移動」の未確認／変更済み退避フォルダに対して具体的なセキュリティ警告とユーザー明示確認（既定ボタン＝「いいえ」）を必須化。
+  - `.bak` はアクセス制御ではないこと（Web サーバー設定により生の PHP ソースコードや DB パスワード等が配信・実行され得ること）、および FTP 上の `/` は Web 公開ルートと同一の場合があることを明記し、アップロード確認ダイアログにも注意書きを併記。
+- **【P1-02】複数プロセス間でのサーバー側退避先の排他予約を既存クロスプロセス Mutex 内で一体化 (`UploadRecoveryJournal.cs` / `FtpTransferEngine.cs`)**:
+  - `UploadRecoveryJournal.TryReserveOldRemotePathStrict` を新設し、既存のクロスプロセス Mutex 内で「他プロセス・他エントリとの競合確認」と「`journal.OldRemotePath` の永続予約」を原子的に実行してからサーバー存在確認を行う構成へ修正。同一 v0.8.1 の複数プロセス同時稼働時でも同一退避先への衝突・上書きを根絶。
+
+### Fixed & Improved (P2: 2件全件修正 ＋ xUnit 回帰テスト 279 ケースへ拡充)
+- **【P2-03】既存ごみ箱ディレクトリ内の隠しファイルに対する厳格判定を維持＋バッチ識別子へ固有 ID を追加 (`FtpTransferEngine.cs`)**:
+  - `EnsureRemoteDirectoryAsync` の戻り値を `Task<bool>`（新規作成で空確定=`true` / 既存ディレクトリ=`false`）へ拡張し、新規作成が確定した空ディレクトリのみドットファイルの空 `LIST` を `NotFound` と受理（既存ごみ箱ディレクトリ内の隠しファイルは従来どおり厳格判定を維持し、`Unknown` 時は安全停止）。
+  - `BuildRemoteArchiveBatchTag` で `yyyyMMdd_HHmmss_<6桁Hex>` の固有バッチタグを生成し、同秒開始バッチ間の衝突を軽減。
+- **【P2-04】日本語等のマルチバイトファイル名を UTF-8 バイト数基準で安全に切り詰め＋切り詰め時ハッシュ付与 (`FtpTransferEngine.cs`)**:
+  - `Rune` ベースの `TruncateUtf8Safe` と UTF-8 バイト数上限（240 バイト以内）に基づく `BuildBoundedBackupFileNameWithTrailingSuffix` / `BuildBoundedRemoteArchiveFileNameWithSuffix` を導入。Linux（255 バイト上限）での日本語長名ファイルの退避リネーム失敗と切り詰め衝突を同時に解消。
+- **【自動回帰テスト拡充】`tests/FTPDX.Tests/SafetyAndRecoveryTests.cs` に 5 件の `[Fact]` テストを追加（`[Fact]` 168 件 ＋ `[Theory]` 12 メソッド・計 279 実行ケース）**。
+
 ## [v0.8.0] - 2026-12-08
 
 ### Added (新機能: 上書き前のサーバー側旧ファイル自動保存 — FTP / FTPS 両対応)

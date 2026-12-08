@@ -3689,13 +3689,120 @@ public class FtpTransferEngine : IAsyncDisposable
         return normPath.StartsWith(normDir + "/", StringComparison.OrdinalIgnoreCase);
     }
 
-    internal static string BuildBoundedBackupFileNameWithTrailingSuffix(string fileName, string trailingSuffix, int maxChars = 240)
+    /// <summary>
+    /// P1-01 (v0.8.1): Web公開フォルダでの旧ファイル露出リスクに対するユーザー明示確認が必要かを判定する。
+    /// ・RenameInPlace は初回有効化時に確認必須
+    /// ・MoveToTrashDir は指定された退避フォルダが未確認（または変更された）場合に確認必須
+    /// </summary>
+    public static bool RequiresRemoteArchiveSecurityConfirmation(
+        RemoteOldFileArchiveMode mode,
+        string? trashDir,
+        bool acknowledgedRenameRisk,
+        string? acknowledgedTrashDir)
+    {
+        if (mode == RemoteOldFileArchiveMode.Off) return false;
+        if (mode == RemoteOldFileArchiveMode.RenameInPlace) return !acknowledgedRenameRisk;
+        if (mode == RemoteOldFileArchiveMode.MoveToTrashDir)
+        {
+            if (string.IsNullOrWhiteSpace(trashDir) || string.IsNullOrWhiteSpace(acknowledgedTrashDir))
+            {
+                return true;
+            }
+            try
+            {
+                string normCurrent = ValidateAndNormalizeRemoteArchiveTrashDir(trashDir);
+                string normAck = ValidateAndNormalizeRemoteArchiveTrashDir(acknowledgedTrashDir);
+                return !string.Equals(normCurrent, normAck, StringComparison.OrdinalIgnoreCase);
+            }
+            catch
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// P2-03 (v0.8.1): 日時＋固有識別子(6桁Hex)のバッチタグを生成し、同秒開始の他バッチとの衝突を防止する。
+    /// </summary>
+    public static string BuildRemoteArchiveBatchTag()
+        => $"{DateTime.Now:yyyyMMdd_HHmmss}_{Guid.NewGuid().ToString("N")[..6]}";
+
+    /// <summary>
+    /// P2-04 (v0.8.1): UTF-8 バイト数上限以内でサロゲートペア・マルチバイト文字を壊さず安全に切り詰める。
+    /// </summary>
+    internal static string TruncateUtf8Safe(string text, int maxUtf8Bytes)
+    {
+        if (string.IsNullOrEmpty(text) || maxUtf8Bytes <= 0) return "";
+        if (Encoding.UTF8.GetByteCount(text) <= maxUtf8Bytes) return text;
+
+        var sb = new StringBuilder(Math.Min(text.Length, maxUtf8Bytes));
+        int usedBytes = 0;
+        foreach (var rune in text.EnumerateRunes())
+        {
+            int runeBytes = rune.Utf8SequenceLength;
+            if (usedBytes + runeBytes > maxUtf8Bytes) break;
+            sb.Append(rune.ToString());
+            usedBytes += runeBytes;
+        }
+        return sb.ToString();
+    }
+
+    /// <summary>
+    /// P2-04 (v0.8.1): Linux (255バイト制限) / Windows 双方で安全に退避リネームできるよう、
+    /// UTF-8 バイト数を基準に切り詰め、切り詰めが発生した場合のみ元ファイル名のハッシュを付与して別名衝突を防ぐ。
+    /// </summary>
+    internal static string BuildBoundedBackupFileNameWithTrailingSuffix(string fileName, string trailingSuffix, int maxUtf8Bytes = 240)
     {
         string safeBase = string.IsNullOrEmpty(fileName) ? "file" : fileName;
-        int maxBase = Math.Max(1, maxChars - trailingSuffix.Length);
-        string truncated = safeBase.Length > maxBase ? safeBase[..maxBase].TrimEnd(' ', '.') : safeBase;
+        int baseBytes = Encoding.UTF8.GetByteCount(safeBase);
+        int suffixBytes = Encoding.UTF8.GetByteCount(trailingSuffix);
+        if (baseBytes + suffixBytes <= maxUtf8Bytes)
+        {
+            return $"{safeBase}{trailingSuffix}";
+        }
+
+        string truncHash = ComputeShortDeterministicHash(safeBase);
+        string hashAndSuffix = $"_{truncHash}{trailingSuffix}";
+        int reservedBytes = Encoding.UTF8.GetByteCount(hashAndSuffix);
+        int maxBaseBytes = Math.Max(1, maxUtf8Bytes - reservedBytes);
+        string truncated = TruncateUtf8Safe(safeBase, maxBaseBytes).TrimEnd(' ', '.');
         if (string.IsNullOrEmpty(truncated)) truncated = "_";
-        return $"{truncated}{trailingSuffix}";
+        return $"{truncated}{hashAndSuffix}";
+    }
+
+    /// <summary>
+    /// P2-04 (v0.8.1): ごみ箱移動時の連番付与・長名ファイル名を UTF-8 バイト数基準で安全に制限し、
+    /// 切り詰め発生時は元ファイル名ハッシュを付与して衝突を防ぐ。
+    /// </summary>
+    internal static string BuildBoundedRemoteArchiveFileNameWithSuffix(string baseFileName, string suffixTag, int maxUtf8Bytes = 240)
+    {
+        string safeBase = string.IsNullOrEmpty(baseFileName) ? "file" : baseFileName;
+        string ext = Path.GetExtension(safeBase);
+        string stem;
+        if (!string.IsNullOrEmpty(ext) && Encoding.UTF8.GetByteCount(ext) <= 32 && safeBase.Length > ext.Length)
+        {
+            stem = safeBase[..^ext.Length];
+        }
+        else
+        {
+            ext = "";
+            stem = safeBase;
+        }
+
+        string direct = $"{stem}{suffixTag}{ext}";
+        if (Encoding.UTF8.GetByteCount(direct) <= maxUtf8Bytes)
+        {
+            return direct;
+        }
+
+        string truncHash = ComputeShortDeterministicHash(safeBase);
+        string combinedSuffix = $"_{truncHash}{suffixTag}{ext}";
+        int reservedBytes = Encoding.UTF8.GetByteCount(combinedSuffix);
+        int maxStemBytes = Math.Max(1, maxUtf8Bytes - reservedBytes);
+        string truncatedStem = TruncateUtf8Safe(stem, maxStemBytes).TrimEnd(' ', '.');
+        if (string.IsNullOrEmpty(truncatedStem)) truncatedStem = "_";
+        return $"{truncatedStem}{combinedSuffix}";
     }
 
     public static string BuildRemoteArchiveCandidatePath(
@@ -3712,7 +3819,7 @@ public class FtpTransferEngine : IAsyncDisposable
         if (string.IsNullOrWhiteSpace(leaf)) leaf = "file";
 
         string safeTs = string.IsNullOrWhiteSpace(timestampTag)
-            ? DateTime.Now.ToString("yyyyMMdd_HHmmss")
+            ? BuildRemoteArchiveBatchTag()
             : timestampTag.Trim();
 
         if (config.Mode == RemoteOldFileArchiveMode.RenameInPlace)
@@ -3733,7 +3840,9 @@ public class FtpTransferEngine : IAsyncDisposable
             }
 
             string relParent = dirPrefix.TrimStart('/');
-            string archiveLeaf = attempt <= 1 ? leaf : BuildBoundedFileNameWithSuffix(leaf, $"_{attempt}");
+            string archiveLeaf = attempt <= 1
+                ? BuildBoundedRemoteArchiveFileNameWithSuffix(leaf, "")
+                : BuildBoundedRemoteArchiveFileNameWithSuffix(leaf, $"_{attempt}");
             return string.IsNullOrEmpty(relParent)
                 ? $"{normTrash}/{safeTs}/{archiveLeaf}"
                 : $"{normTrash}/{safeTs}/{relParent}/{archiveLeaf}";
@@ -8443,7 +8552,7 @@ public class FtpTransferEngine : IAsyncDisposable
         public required Func<string, Task<bool>> IsMainConfirmedPresentAsync { get; init; }
         public required Func<string, Task<bool>> TryDeleteTempWithReconnectAsync { get; init; }
         public Func<string, bool, CancellationToken, Task<RemoteFileExistence>>? CheckArchiveTargetExistsAsync { get; init; }
-        public Func<string, CancellationToken, Task>? EnsureRemoteDirectoryAsync { get; init; }
+        public Func<string, CancellationToken, Task<bool>>? EnsureRemoteDirectoryAsync { get; init; }
     }
 
     private static Task<SafeUploadOutcome> UploadFileAtomicSafeAsync(
@@ -8516,12 +8625,15 @@ public class FtpTransferEngine : IAsyncDisposable
             EnsureRemoteDirectoryAsync = async (archDir, tok) =>
             {
                 string exactDir = ValidateExactRemotePath(archDir);
-                if (exactDir == "/") return;
+                if (exactDir == "/") return false;
+                bool existedBefore = false;
+                try { existedBefore = await client.DirectoryExists(exactDir, tok); } catch { }
+                if (existedBefore) return false;
+
                 bool created = await client.CreateDirectory(exactDir, force: true, tok);
-                if (!created && !await client.DirectoryExists(exactDir, tok))
-                {
-                    throw new IOException($"サーバー上の退避フォルダを作成できませんでした（権限不足または同名ファイル衝突の可能性があります）: {exactDir}");
-                }
+                if (created) return true;
+                if (await client.DirectoryExists(exactDir, tok)) return false;
+                throw new IOException($"サーバー上の退避フォルダを作成できませんでした（権限不足または同名ファイル衝突の可能性があります）: {exactDir}");
             }
         };
 
@@ -8530,21 +8642,26 @@ public class FtpTransferEngine : IAsyncDisposable
             remoteArchiveConfig, reservedArchiveRemotePaths);
     }
 
+    /// <summary>
+    /// P1-02 / P2-03 (v0.8.1):
+    /// 1) MoveToTrashDir 時は退避親フォルダを先に作成・検証し、「新規作成が確定した空フォルダ」か「既存フォルダ」かを区別する。
+    ///    既存フォルダ内の隠しファイルは従来どおり厳格判定(trustEmptyNewDir=false)を維持する。
+    /// 2) 各候補について、サーバー存在確認より先に UploadRecoveryJournal.TryReserveOldRemotePathStrict で
+    ///    クロスプロセス Mutex 下の競合確認＋予約登録を原子的に完了し、複数プロセス間の同一退避先衝突を根絶する。
+    /// </summary>
     internal static async Task<string> ResolveUniqueRemoteArchiveDestinationAsync(
-        string resourceKey,
+        UploadJournalEntry journal,
         string remotePath,
         RemoteOldFileArchiveConfig config,
         string timestampTag,
+        long liveOriginalSize,
         SafeUploadRemoteOps ops,
         ConcurrentDictionary<string, byte>? reservedArchiveRemotePaths,
-        string? excludeJournalEntryId,
         CancellationToken ct)
     {
         bool isTrashMode = config.Mode == RemoteOldFileArchiveMode.MoveToTrashDir;
+        bool parentDirNewlyCreated = false;
 
-        // v0.8.0: MoveToTrashDir 時は存在確認より先に退避親フォルダを 1 回作成・検証する。
-        // これにより非 MLST サーバーで /.ftpdx_trash 未作成時にルート '/' まで遡ってドットフォルダが Unknown と誤判定される問題を防ぎ、
-        // 退避先の権限不足・同名ファイル衝突も即座に検知できる。
         if (isTrashMode && ops.EnsureRemoteDirectoryAsync != null)
         {
             string firstCandidate = BuildRemoteArchiveCandidatePath(remotePath, config, timestampTag, attempt: 1);
@@ -8554,7 +8671,7 @@ public class FtpTransferEngine : IAsyncDisposable
             {
                 try
                 {
-                    await ops.EnsureRemoteDirectoryAsync(parentDir, ct);
+                    parentDirNewlyCreated = await ops.EnsureRemoteDirectoryAsync(parentDir, ct);
                 }
                 catch (OperationCanceledException) { throw; }
                 catch (NonRetryableTransferException) { throw; }
@@ -8568,6 +8685,8 @@ public class FtpTransferEngine : IAsyncDisposable
             }
         }
 
+        bool trustEmptyNewTrashDir = isTrashMode && parentDirNewlyCreated;
+
         for (int attempt = 1; attempt <= 100; attempt++)
         {
             ct.ThrowIfCancellationRequested();
@@ -8580,14 +8699,15 @@ public class FtpTransferEngine : IAsyncDisposable
 
             try
             {
-                if (UploadRecoveryJournal.FindBlockingEntryForResourcePath(resourceKey, candidate, isDirectory: false, excludeEntryId: excludeJournalEntryId) != null)
+                // P1-02 (v0.8.1): 既存クロスプロセス Mutex 内で競合確認と journal.OldRemotePath への予約登録を一体化
+                if (!UploadRecoveryJournal.TryReserveOldRemotePathStrict(journal, candidate, liveOriginalSize))
                 {
                     reservedArchiveRemotePaths?.TryRemove(candidate, out _);
                     continue;
                 }
 
                 var exState = ops.CheckArchiveTargetExistsAsync != null
-                    ? await ops.CheckArchiveTargetExistsAsync(candidate, isTrashMode, ct)
+                    ? await ops.CheckArchiveTargetExistsAsync(candidate, trustEmptyNewTrashDir, ct)
                     : await ops.CheckMainExistsAsync(candidate, ct);
 
                 if (exState == RemoteFileExistence.NotFound)
@@ -8603,6 +8723,7 @@ public class FtpTransferEngine : IAsyncDisposable
                         $"サーバー側旧ファイル保存先の存在状態を確認できないため上書きを安全停止しました: {candidate}");
                 }
 
+                // Exists / DirectoryConflict -> 次の連番候補を予約し直す
                 reservedArchiveRemotePaths?.TryRemove(candidate, out _);
             }
             catch
@@ -8636,7 +8757,7 @@ public class FtpTransferEngine : IAsyncDisposable
         bool preserveOldOnServer = remoteArchiveConfig is { Enabled: true };
         string archiveTimestampTag = !string.IsNullOrWhiteSpace(remoteArchiveConfig?.BatchTimestampTag)
             ? remoteArchiveConfig!.BatchTimestampTag!
-            : DateTime.Now.ToString("yyyyMMdd_HHmmss");
+            : BuildRemoteArchiveBatchTag();
         if (preserveOldOnServer && remoteArchiveConfig!.Mode == RemoteOldFileArchiveMode.MoveToTrashDir)
         {
             string normTrash = ValidateAndNormalizeRemoteArchiveTrashDir(remoteArchiveConfig.TrashDirectory);
@@ -8648,7 +8769,8 @@ public class FtpTransferEngine : IAsyncDisposable
             }
         }
         string tempRemote = BuildIndependentRemoteTempPath(dirPrefix, ".ftpdxtmp");
-        string oldRemote = BuildIndependentRemoteTempPath(dirPrefix, ".ftpdxold");
+        string initialInternalOldRemote = BuildIndependentRemoteTempPath(dirPrefix, ".ftpdxold");
+        string oldRemote = initialInternalOldRemote;
 
         string siteKey = BuildSiteKey(connInfo.Host, connInfo.Port, connInfo.User, connInfo.Encryption);
         string resourceKey = BuildResourceKey(connInfo.Host, connInfo.Port, connInfo.User);
@@ -8990,30 +9112,27 @@ public class FtpTransferEngine : IAsyncDisposable
                     {
                         if (preserveOldOnServer)
                         {
-                            // v0.8.0: 衝突しないサーバー側アーカイブ先（改名先またはごみ箱先）を確定し、
-                            // リネーム実行前に復旧ジャーナルの OldRemotePath へ永続記録する。
-                            // ここで失敗した場合は MAIN に未接触のため journal.State を TempUploaded へ戻し、不要な復旧ロック残留を防ぐ。
+                            // P1-02 (v0.8.1): クロスプロセス Mutex 内で排他予約済みのアーカイブ先を確定する。
+                            // ここで失敗した場合は MAIN に未接触のため OldRemotePath を初期一時パスへ戻し TempUploaded とする。
                             try
                             {
                                 oldRemote = await ResolveUniqueRemoteArchiveDestinationAsync(
-                                    resourceKey,
+                                    journal,
                                     remotePath,
                                     remoteArchiveConfig!,
                                     archiveTimestampTag,
+                                    curOrig,
                                     ops,
                                     reservedArchiveRemotePaths,
-                                    excludeJournalEntryId: journal.Id,
                                     ct);
                             }
                             catch
                             {
+                                journal.OldRemotePath = initialInternalOldRemote;
                                 journal.State = UploadJournalState.TempUploaded;
                                 UploadRecoveryJournal.UpsertStrict(journal);
                                 throw;
                             }
-                            journal.OldRemotePath = oldRemote;
-                            if (curOrig >= 0) journal.OriginalSize = curOrig;
-                            UploadRecoveryJournal.UpsertStrict(journal);
                         }
                         else if (curOrig >= 0 && curOrig != journal.OriginalSize)
                         {
@@ -9047,7 +9166,8 @@ public class FtpTransferEngine : IAsyncDisposable
                                 reservedArchiveRemotePaths?.TryRemove(oldRemote, out _);
                                 if (preserveOldOnServer)
                                 {
-                                    // MAIN が未移動であることを確認済みのため TempUploaded へ戻し、ロックを残さず安全終了する
+                                    // MAIN が未移動であることを確認済みのため OldRemotePath 予約を解放し TempUploaded へ戻して安全終了する
+                                    journal.OldRemotePath = initialInternalOldRemote;
                                     journal.State = UploadJournalState.TempUploaded;
                                     UploadRecoveryJournal.UpsertStrict(journal);
                                     string modeHint = remoteArchiveConfig!.Mode == RemoteOldFileArchiveMode.MoveToTrashDir
@@ -10105,7 +10225,7 @@ public class FtpTransferEngine : IAsyncDisposable
 
         RemoteOldFileArchiveConfig? effectiveRemoteArchiveConfig = remoteArchiveConfig is { Enabled: true }
             ? (string.IsNullOrWhiteSpace(remoteArchiveConfig.BatchTimestampTag)
-                ? remoteArchiveConfig with { BatchTimestampTag = DateTime.Now.ToString("yyyyMMdd_HHmmss") }
+                ? remoteArchiveConfig with { BatchTimestampTag = BuildRemoteArchiveBatchTag() }
                 : remoteArchiveConfig)
             : null;
         var reservedArchiveRemotePaths = effectiveRemoteArchiveConfig != null
