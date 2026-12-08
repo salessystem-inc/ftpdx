@@ -1,3 +1,13 @@
+## [v0.9.8] - 2026-12-09
+
+### Fixed & Improved (P2: 1件修正 — HTTP 通信全体のタイムアウト・キャンセル管理を完全統一 ＋ xUnit 回帰テスト 332 ケースへ拡充)
+- **【P2-01】WebDAV・Amazon S3 の固定 30 分アップロード制限を撤廃し、全 HTTP 通信のタイムアウトとユーザーキャンセル判定を一元化 (`RemoteStorageClients.cs` / `FtpTransferEngine.cs`)**:
+  - `WebDavRemoteStorageClient` および `S3RemoteStorageClient` の `HttpClient.Timeout` を `Timeout.InfiniteTimeSpan` へ変更し、すべてのタイムアウト制御を `HttpStreamTransferHelper` へ統合。
+  - `HttpStreamTransferHelper.SendUploadWithIdleTimeoutAsync` と `ProgressStreamContent` の送信チャンク連動タイマー（既定 60 秒アイドル送信タイムアウト＋送信完了後の応答待機 120 秒タイムアウト）を実装。正常にデータ送信が続いている限り 30 分を超える大容量アップロードも中断せず継続可能とし、送信停止や応答待機停止時は `IOException`（`InnerException: TimeoutException`）へ変換して自動再接続・再試行へ移行。
+  - 一覧取得（`PROPFIND` / `ListBuckets` / `ListObjectsV2`）・存在確認（`HeadObject` / `PROPFIND Depth: 0`）・フォルダ作成・削除・移動／コピー（`CopyObject` はサーバー側コピー向け 5 分タイムアウト）のすべての HTTP リクエストを `SendRequestWithTimeoutAsync` ＋ `ReadStringWithIdleReadTimeoutAsync` へ統一し、タイムアウトとユーザーキャンセルを全経路で厳密分離。
+  - 多層防御として `FtpTransferEngine.ExecuteWithRetryAsync` および `ScanRecursiveAsync` でも `catch (OperationCanceledException) when (ct.IsCancellationRequested)` へ厳密化し、ユーザー自身のキャンセル以外のキャンセル例外でワーカーが誤終了しないよう保護。
+- **【自動回帰テスト拡充】ローカル `TcpListener` HTTP サーバーを用いたアップロード応答停止リトライ（WebDAV / S3）、アイドル時間超過の長尺アップロード継続＋ユーザーキャンセル区別、`PROPFIND` タイムアウト再試行の実ソケット結合テスト 4 件を追加（`[Fact]` 221 件 ＋ `[Theory]` 12 メソッド・計 332 実行ケース）**。
+
 ## [v0.9.7] - 2026-12-09
 
 ### Fixed & Improved (P2: 1件修正 ＋ xUnit 回帰テスト 328 ケースへ拡充)

@@ -1,3 +1,13 @@
+## [v0.9.8] - 2026-12-09
+
+### Fixed & Improved (P2-01 Fix — Unified HTTP Timeout & Cancellation Handling Across WebDAV & S3 + 332 xUnit Test Cases)
+- **[P2-01] Removed fixed 30-minute upload cutoff and unified timeout vs. user-cancellation handling across all WebDAV and S3 HTTP operations (`RemoteStorageClients.cs`, `FtpTransferEngine.cs`)**:
+  - Set `HttpClient.Timeout = Timeout.InfiniteTimeSpan` on both `WebDavRemoteStorageClient` and `S3RemoteStorageClient` so all timeouts are managed centrally by `HttpStreamTransferHelper`.
+  - Added `HttpStreamTransferHelper.SendUploadWithIdleTimeoutAsync` with per-chunk send-activity callbacks on `ProgressStreamContent` (default 60s idle write timeout + 120s post-upload response wait), allowing active large uploads exceeding 30 minutes to complete uninterrupted while converting stalls into retryable `IOException(TimeoutException)`.
+  - Routed all remaining WebDAV/S3 HTTP requests (`PROPFIND`, `OPTIONS`, `MKCOL`, `DELETE`, `MOVE`, `ListBuckets`, `ListObjectsV2`, `HeadObject`, `CopyObject`) through `SendRequestWithTimeoutAsync` and `ReadStringWithIdleReadTimeoutAsync` so timeouts never leak as `OperationCanceledException`.
+  - Tightened `FtpTransferEngine.ExecuteWithRetryAsync` and `ScanRecursiveAsync` to only treat `OperationCanceledException` as user cancellation when `ct.IsCancellationRequested` is true.
+- **[Tests]** Added 4 real-socket local HTTP server integration `[Fact]` tests covering stalled WebDAV/S3 uploads, active slow uploads exceeding the idle window, user cancellation during upload, and stalled `PROPFIND` retry (bringing `SafetyAndRecoveryTests.cs` to 221 `[Fact]` + 12 `[Theory]` = 332 test cases).
+
 ## [v0.9.7] - 2026-12-09
 
 ### Fixed & Improved (P2-01 Fix + 328 xUnit Test Cases)

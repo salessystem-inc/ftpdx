@@ -7114,7 +7114,7 @@ public class FtpTransferEngine : IAsyncDisposable
                 unsupportedEntries = clientHolder.Current.LastListingUnsupportedEntries;
                 break;
             }
-            catch (OperationCanceledException)
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
                 throw;
             }
@@ -7167,7 +7167,7 @@ public class FtpTransferEngine : IAsyncDisposable
                 var nextClient = CreateClient(connInfo);
                 await clientHolder.ReplaceAsync(nextClient);
                 try { await ConnectClientAsync(nextClient, connInfo, profile, ct, lockedEncryptionMode); }
-                catch (OperationCanceledException) { throw; }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
                 catch { }
             }
         }
@@ -11555,7 +11555,7 @@ public class FtpTransferEngine : IAsyncDisposable
                 await action(ct);
                 return (true, null, false);
             }
-            catch (OperationCanceledException)
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
                 throw;
             }
