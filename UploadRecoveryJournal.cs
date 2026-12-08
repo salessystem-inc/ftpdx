@@ -313,8 +313,54 @@ internal static class UploadRecoveryJournal
     }
 
     /// <summary>
-    /// P1-01: Host・Port・User が記録されている場合は旧形式 ResourceKey を優先せず、
-    /// 現行の正規 ResourceKey（'|' 含有時は v2:... 形式）を確定して旧版復旧ジャーナルとの互換性を保証する。
+    /// P1-01 (v0.7.30): Host が未設定で ResourceKey が構造化形式(v2:...)の場合、
+    /// Host / Port / User を復元補完し、旧版互換 ResourceKey へ変換しても一意識別情報を失わないようにする。
+    /// </summary>
+    internal static void EnsureHostFieldsFromStructuredResourceKey(UploadJournalEntry entry)
+    {
+        if (string.IsNullOrWhiteSpace(entry.Host) &&
+            !string.IsNullOrWhiteSpace(entry.ResourceKey) &&
+            FtpTransferEngine.TryDecodeStructuredResourceKey(entry.ResourceKey, out string dh, out int dp, out string du))
+        {
+            entry.Host = dh;
+            entry.Port = dp;
+            entry.User = du;
+        }
+    }
+
+    /// <summary>
+    /// P1-01 (v0.7.30): 永続保存用の旧版互換 ResourceKey (host|port|user) を解決する。
+    /// v0.7.26 以前の旧版プロセスはディスク上の entry.ResourceKey を単純連結形式でそのまま照合するため、
+    /// 永続化時は常に旧版互換キーを保存しつつ、新版内部では ResolveEntryResourceKey (Host/Port/User からの v2:... 正規化キー) で厳密識別する。
+    /// </summary>
+    public static string ResolvePersistedCompatibleResourceKey(UploadJournalEntry entry)
+    {
+        if (!string.IsNullOrWhiteSpace(entry.Host) && entry.Port > 0)
+        {
+            return FtpTransferEngine.BuildLegacyResourceKey(entry.Host, entry.Port, entry.User ?? "");
+        }
+        if (!string.IsNullOrWhiteSpace(entry.ResourceKey))
+        {
+            if (FtpTransferEngine.TryDecodeStructuredResourceKey(entry.ResourceKey, out string dh, out int dp, out string du))
+            {
+                return FtpTransferEngine.BuildLegacyResourceKey(dh, dp, du);
+            }
+            return entry.ResourceKey;
+        }
+        if (!string.IsNullOrWhiteSpace(entry.SiteKey))
+        {
+            string[] parts = entry.SiteKey.Split('|');
+            if (parts.Length >= 3)
+            {
+                return $"{parts[0]}|{parts[1]}|{parts[2]}";
+            }
+        }
+        return entry.SiteKey;
+    }
+
+    /// <summary>
+    /// P1-01: 新版内部で使用する正規化 ResourceKey（'|' 含有時は v2:... 構造化形式）を解決する。
+    /// Host・Port・User が記録されている場合は旧形式 ResourceKey を優先せず正規キーを確定する。
     /// </summary>
     public static string ResolveEntryResourceKey(UploadJournalEntry entry)
     {
@@ -508,7 +554,8 @@ internal static class UploadRecoveryJournal
             if (entry.State == UploadJournalState.ManualReviewRequired) return false;
             if (GetOwnerLiveness(entry) != OwnerLivenessState.Dead) return false;
 
-            entry.ResourceKey = ResolveEntryResourceKey(entry);
+            EnsureHostFieldsFromStructuredResourceKey(entry);
+            entry.ResourceKey = ResolvePersistedCompatibleResourceKey(entry);
             entry.OwnerInstanceId = CurrentInstanceId;
             entry.OwnerProcessId = CurrentProcessId;
             entry.OwnerProcessStartUtcTicks = CurrentProcessStartUtcTicks;
@@ -619,7 +666,8 @@ internal static class UploadRecoveryJournal
                 }
             }
 
-            entry.ResourceKey = ResolveEntryResourceKey(entry);
+            EnsureHostFieldsFromStructuredResourceKey(entry);
+            entry.ResourceKey = ResolvePersistedCompatibleResourceKey(entry);
             entry.OwnerInstanceId = CurrentInstanceId;
             entry.OwnerProcessId = CurrentProcessId;
             entry.OwnerProcessStartUtcTicks = CurrentProcessStartUtcTicks;
@@ -672,12 +720,15 @@ internal static class UploadRecoveryJournal
         ExecuteWithLock(() =>
         {
             var doc = LoadDocumentStrictUnlocked();
-            string resKey = ResolveEntryResourceKey(entry);
-            entry.ResourceKey = resKey;
+            EnsureHostFieldsFromStructuredResourceKey(entry);
+            string canonicalResKey = ResolveEntryResourceKey(entry);
+            // P1-01 (v0.7.30): 永続保存する ResourceKey には旧版(v0.7.26以前)でも照合できる互換形式を保存し、
+            // 新版内部の排他判定は Host/Port/User 由来の canonicalResKey (v2:...) で厳密照合する
+            entry.ResourceKey = ResolvePersistedCompatibleResourceKey(entry);
             entry.StagedCurrentMainHistory ??= new List<string>();
 
             var conflict = doc.Entries.FirstOrDefault(e =>
-                EntryMatchesResourceKey(e, resKey) &&
+                EntryMatchesResourceKey(e, canonicalResKey) &&
                 (EntryBlocksOperation(e, entry.RemotePath, entry.RemotePathIsDirectory) ||
                  (!string.IsNullOrWhiteSpace(entry.SecondaryRemotePath) && EntryBlocksOperation(e, entry.SecondaryRemotePath, entry.RemotePathIsDirectory))));
 
@@ -710,7 +761,8 @@ internal static class UploadRecoveryJournal
         ExecuteWithLock(() =>
         {
             var doc = LoadDocumentStrictUnlocked();
-            entry.ResourceKey = ResolveEntryResourceKey(entry);
+            EnsureHostFieldsFromStructuredResourceKey(entry);
+            entry.ResourceKey = ResolvePersistedCompatibleResourceKey(entry);
             entry.StagedCurrentMainHistory ??= new List<string>();
             entry.UpdatedAtUtc = DateTime.UtcNow.ToString("O");
             int idx = doc.Entries.FindIndex(x => string.Equals(x.Id, entry.Id, StringComparison.Ordinal));
@@ -900,7 +952,7 @@ internal static class UploadRecoveryJournal
                     {
                         if (string.IsNullOrWhiteSpace(e.ResourceKey))
                         {
-                            e.ResourceKey = ResolveEntryResourceKey(e);
+                            e.ResourceKey = ResolvePersistedCompatibleResourceKey(e);
                         }
                     }
                     doc = new UploadJournalDocument
@@ -925,7 +977,7 @@ internal static class UploadRecoveryJournal
                         if (string.Equals(storedHash, h076, StringComparison.OrdinalIgnoreCase))
                         {
                             var migrated = v2_076.Select(ConvertV2_076ToCurrent).ToList();
-                            foreach (var e in migrated) e.ResourceKey = ResolveEntryResourceKey(e);
+                            foreach (var e in migrated) { EnsureHostFieldsFromStructuredResourceKey(e); e.ResourceKey = ResolvePersistedCompatibleResourceKey(e); }
                             doc = new UploadJournalDocument
                             {
                                 SchemaVersion = UploadJournalDocument.CurrentSchemaVersion,
@@ -946,7 +998,7 @@ internal static class UploadRecoveryJournal
                         if (string.Equals(storedHash, h077, StringComparison.OrdinalIgnoreCase))
                         {
                             var migrated = v2_077.Select(ConvertV2_077ToCurrent).ToList();
-                            foreach (var e in migrated) e.ResourceKey = ResolveEntryResourceKey(e);
+                            foreach (var e in migrated) { EnsureHostFieldsFromStructuredResourceKey(e); e.ResourceKey = ResolvePersistedCompatibleResourceKey(e); }
                             doc = new UploadJournalDocument
                             {
                                 SchemaVersion = UploadJournalDocument.CurrentSchemaVersion,
@@ -980,7 +1032,7 @@ internal static class UploadRecoveryJournal
 
                     var entry = JsonSerializer.Deserialize<UploadJournalEntry>(elem.GetRawText(), JsonOpts);
                     if (entry == null) return JournalParseKind.Invalid;
-                    entry.ResourceKey = ResolveEntryResourceKey(entry);
+                    EnsureHostFieldsFromStructuredResourceKey(entry); entry.ResourceKey = ResolvePersistedCompatibleResourceKey(entry);
                     entry.StagedCurrentMainHistory ??= new List<string>();
 
                     if (hasOwnerFields && stateIsNumeric)

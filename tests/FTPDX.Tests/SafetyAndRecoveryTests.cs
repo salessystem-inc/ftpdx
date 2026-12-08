@@ -6846,7 +6846,9 @@ public sealed class SafetyAndRecoveryTests : IDisposable
             expectedUpdatedAtUtc: deadLegacyEntry.UpdatedAtUtc);
         Assert.True(claimed, reason);
         Assert.NotNull(claimedEntry);
-        Assert.Equal(v2ResKey, claimedEntry!.ResourceKey);
+        // P1-01 (v0.7.30): Persisted ResourceKey stays v0.7.26-compatible while internal ResolveEntryResourceKey returns canonical v2ResKey!
+        Assert.Equal(legacyResKey, claimedEntry!.ResourceKey);
+        Assert.Equal(v2ResKey, UploadRecoveryJournal.ResolveEntryResourceKey(claimedEntry));
         UploadRecoveryJournal.ReleaseClaimStrict("p101-legacy-dead");
         UploadRecoveryJournal.ReleaseClaimStrict("p101-new-ok");
     }
@@ -7048,6 +7050,368 @@ public sealed class SafetyAndRecoveryTests : IDisposable
         var saved = UploadRecoveryJournal.LoadForResourceStrict(resKey);
         Assert.Single(saved);
         Assert.Equal(UploadJournalState.CommitStateUnknown, saved[0].State);
+    }
+
+    [Fact]
+    public void RecoveryJournal_BidirectionalCompatibilityWithActualV0726Logic_MutualExclusionAndRecovery()
+    {
+        // P1-01 (v0.7.30): Verify TRUE bidirectional compatibility using the EXACT v0.7.26 matching & hash logic
+        // directly against the recovery_journal.json persisted on disk!
+        static string V0726_BuildResourceKey(string host, int port, string user)
+            => $"{host.Trim().ToLowerInvariant()}|{port}|{user.Trim()}";
+
+        static string V0726_ResolveEntryResourceKey(UploadJournalEntry e)
+        {
+            if (!string.IsNullOrWhiteSpace(e.ResourceKey)) return e.ResourceKey;
+            if (!string.IsNullOrWhiteSpace(e.Host)) return V0726_BuildResourceKey(e.Host, e.Port, e.User);
+            if (!string.IsNullOrWhiteSpace(e.SiteKey))
+            {
+                string[] parts = e.SiteKey.Split('|');
+                if (parts.Length >= 3) return $"{parts[0]}|{parts[1]}|{parts[2]}";
+            }
+            return e.SiteKey;
+        }
+
+        static List<UploadJournalEntry> V0726_LoadAndVerifyJournalFromDisk(string journalPath, string host, int port, string user)
+        {
+            string raw = File.ReadAllText(journalPath, Encoding.UTF8);
+            var jsonOpts = new JsonSerializerOptions
+            {
+                WriteIndented = true,
+                Converters = { new JsonStringEnumConverter() }
+            };
+            using var jdoc = JsonDocument.Parse(raw);
+            var root = jdoc.RootElement;
+            Assert.Equal(3, root.GetProperty("SchemaVersion").GetInt32());
+            string storedSha = root.GetProperty("EntriesSha256").GetString()!;
+            var entries = JsonSerializer.Deserialize<List<UploadJournalEntry>>(root.GetProperty("Entries").GetRawText(), jsonOpts)!;
+            string expectedSha = UploadRecoveryJournal.ComputeEntriesSha256(entries);
+            Assert.Equal(storedSha, expectedSha, StringComparer.OrdinalIgnoreCase);
+
+            string v26Key = V0726_BuildResourceKey(host, port, user);
+            return entries.Where(e => string.Equals(V0726_ResolveEntryResourceKey(e), v26Key, StringComparison.Ordinal)).ToList();
+        }
+
+        const string host = "ftp.example.com";
+        const int port = 21;
+        const string pipeUser = "alice|/foo";
+        string v2ResKey = FtpTransferEngine.BuildResourceKey(host, port, pipeUser);
+        string v26ResKey = V0726_BuildResourceKey(host, port, pipeUser);
+        Assert.StartsWith("v2:", v2ResKey);
+        Assert.NotEqual(v2ResKey, v26ResKey);
+
+        // === Direction A: v0.7.30 registers an upload -> ACTUAL v0.7.26 logic reads & enforces mutual exclusion! ===
+        var newVerEntry = new UploadJournalEntry
+        {
+            Id = "p101-v0730-active",
+            ResourceKey = v2ResKey,
+            SiteKey = FtpTransferEngine.BuildSiteKey(host, port, pipeUser, EncryptionOption.ExplicitFtps),
+            Host = host,
+            Port = port,
+            User = pipeUser,
+            RemotePath = "/public_html/app/index.php",
+            TempRemotePath = "/public_html/app/._ftpdx_t.ftpdxtmp",
+            State = UploadJournalState.TempUploadPending
+        };
+        UploadRecoveryJournal.RegisterNewStrict(newVerEntry);
+
+        // Actual v0.7.26 process parses recovery_journal.json from disk and runs its exact matching logic:
+        var visibleToV0726 = V0726_LoadAndVerifyJournalFromDisk(UploadRecoveryJournal.JournalPath, host, port, pipeUser);
+        Assert.Single(visibleToV0726);
+        Assert.Equal("p101-v0730-active", visibleToV0726[0].Id);
+        Assert.Equal(v26ResKey, visibleToV0726[0].ResourceKey);
+
+        // v0.7.26 conflict check blocks same file AND parent directory delete/rename!
+        Assert.True(visibleToV0726.Any(e => UploadRecoveryJournal.EntryBlocksOperation(e, "/public_html/app/index.php", false)));
+        Assert.True(visibleToV0726.Any(e => UploadRecoveryJournal.EntryBlocksOperation(e, "/public_html/app", true)));
+
+        // Unrelated user ("alice") in v0.7.26 MUST NOT see this entry!
+        var visibleToOtherUserInV0726 = V0726_LoadAndVerifyJournalFromDisk(UploadRecoveryJournal.JournalPath, host, port, "alice");
+        Assert.Empty(visibleToOtherUserInV0726);
+
+        // After UpsertStrict by v0.7.30, persisted ResourceKey MUST remain v0.7.26-compatible!
+        newVerEntry.State = UploadJournalState.ManualReviewRequired;
+        UploadRecoveryJournal.UpsertStrict(newVerEntry);
+        var visibleAfterUpsert = V0726_LoadAndVerifyJournalFromDisk(UploadRecoveryJournal.JournalPath, host, port, pipeUser);
+        Assert.Single(visibleAfterUpsert);
+        Assert.Equal(UploadJournalState.ManualReviewRequired, visibleAfterUpsert[0].State);
+        UploadRecoveryJournal.ReleaseClaimStrict(newVerEntry.Id);
+
+        // === Direction B: Host-less entry passed with v2ResKey populates Host/Port/User and still persists v0.7.26-compatible key ===
+        var hostlessV2Entry = new UploadJournalEntry
+        {
+            Id = "p101-v0730-from-v2-only",
+            ResourceKey = v2ResKey,
+            RemotePath = "/public_html/other.php",
+            State = UploadJournalState.ManualReviewRequired
+        };
+        UploadRecoveryJournal.RegisterNewStrict(hostlessV2Entry);
+        var visibleBothToV0726 = V0726_LoadAndVerifyJournalFromDisk(UploadRecoveryJournal.JournalPath, host, port, pipeUser);
+        Assert.Equal(2, visibleBothToV0726.Count);
+        var decoded = visibleBothToV0726.Single(e => e.Id == "p101-v0730-from-v2-only");
+        Assert.Equal(host, decoded.Host);
+        Assert.Equal(port, decoded.Port);
+        Assert.Equal(pipeUser, decoded.User);
+        Assert.Equal(v26ResKey, decoded.ResourceKey);
+        Assert.Equal(v2ResKey, UploadRecoveryJournal.ResolveEntryResourceKey(decoded));
+        UploadRecoveryJournal.ReleaseClaimStrict(hostlessV2Entry.Id);
+
+        // === Direction C: Two distinct structured accounts with colliding legacy keys DO NOT collide in v0.7.30! ===
+        string keyHostPipe = FtpTransferEngine.BuildResourceKey("a|21|b", 21, "c");
+        string keyUserPipe = FtpTransferEngine.BuildResourceKey("a", 21, "b|21|c");
+        Assert.NotEqual(keyHostPipe, keyUserPipe);
+        Assert.Equal(FtpTransferEngine.BuildLegacyResourceKey("a|21|b", 21, "c"), FtpTransferEngine.BuildLegacyResourceKey("a", 21, "b|21|c"));
+
+        var entryHostPipe = new UploadJournalEntry
+        {
+            Id = "p101-host-pipe",
+            ResourceKey = keyHostPipe,
+            Host = "a|21|b",
+            Port = 21,
+            User = "c",
+            RemotePath = "/shared.php",
+            State = UploadJournalState.ManualReviewRequired
+        };
+        var entryUserPipe = new UploadJournalEntry
+        {
+            Id = "p101-user-pipe",
+            ResourceKey = keyUserPipe,
+            Host = "a",
+            Port = 21,
+            User = "b|21|c",
+            RemotePath = "/shared.php",
+            State = UploadJournalState.ManualReviewRequired
+        };
+        UploadRecoveryJournal.RegisterNewStrict(entryHostPipe);
+        UploadRecoveryJournal.RegisterNewStrict(entryUserPipe); // MUST NOT falsely conflict in v0.7.30!
+
+        Assert.Single(UploadRecoveryJournal.LoadForResourceStrict(keyHostPipe));
+        Assert.Equal("p101-host-pipe", UploadRecoveryJournal.LoadForResourceStrict(keyHostPipe)[0].Id);
+        Assert.Single(UploadRecoveryJournal.LoadForResourceStrict(keyUserPipe));
+        Assert.Equal("p101-user-pipe", UploadRecoveryJournal.LoadForResourceStrict(keyUserPipe)[0].Id);
+
+        UploadRecoveryJournal.ReleaseClaimStrict(entryHostPipe.Id);
+        UploadRecoveryJournal.ReleaseClaimStrict(entryUserPipe.Id);
+    }
+
+    [Fact]
+    public void DownloadOwnership_MultipleAlternativePathsExternalFiles_InvalidatesAllStaleConfirmedOwnershipAndProtectsAcrossRestarts()
+    {
+        // P1-02 (v0.7.30):
+        // 1) Remote file /report.csv previously had 3 confirmed local destinations:
+        //    report.csv, report_<hash>.csv, and report_<hash>_2.csv.
+        // 2) All 3 files are deleted before transfer (candidateExistedBeforeDownload = false).
+        // 3) During transfer, an external app creates NEW external files at ALL 3 paths!
+        // 4) CommitDownloadedFileAtomically redirects to report_<hash>_3.csv AND MUST persist
+        //    ExternalFileOwnerSentinel (Confirmed=false) on ALL 3 conflicted paths (not just report.csv!).
+        // 5) After deleting report_<hash>_3.csv and restarting (cold reload), ALL 3 external files MUST remain
+        //    protected from both overwrite AND same-size skip across multiple subsequent downloads!
+        string dlRoot = Path.Combine(_tempRoot, "p102_multi_alt_ext");
+        Directory.CreateDirectory(dlRoot);
+        const string resKey = "ftp.example.com|21|u";
+        string sourceKey = DownloadPathOwnershipMap.BuildSourceKey(resKey, "/report.csv");
+
+        string path0 = Path.Combine(dlRoot, "report.csv");
+        // Seed confirmed ownership at path0, then determine exact deterministic alt paths path1 and path2 via real production CommitDownloadedFileAtomically!
+        string tmpSeed0 = FtpTransferEngine.BuildIndependentLocalTempPath(path0);
+        File.WriteAllText(tmpSeed0, "FTP_V0", new UTF8Encoding(false));
+        string saved0 = DownloadPathOwnershipMap.CommitDownloadedFileAtomically(
+            dlRoot, path0, "/report.csv", resKey, false,
+            (r, ow) => File.Move(tmpSeed0, r, overwrite: ow),
+            candidateExistedBeforeDownload: false);
+        Assert.Equal(path0, saved0, StringComparer.OrdinalIgnoreCase);
+
+        // Force alt1 (report_<hash>.csv) to be created & confirmed
+        string tmpSeed1 = FtpTransferEngine.BuildIndependentLocalTempPath(path0);
+        File.WriteAllText(tmpSeed1, "FTP_V1", new UTF8Encoding(false));
+        string path1 = DownloadPathOwnershipMap.CommitDownloadedFileAtomically(
+            dlRoot, path0, "/report.csv", resKey, false,
+            (r, ow) => File.Move(tmpSeed1, r, overwrite: ow),
+            candidateExistedBeforeDownload: false);
+        Assert.NotEqual(path0, path1, StringComparer.OrdinalIgnoreCase);
+
+        // Force alt2 (report_<hash>_2.csv) to be created & confirmed
+        string tmpSeed2 = FtpTransferEngine.BuildIndependentLocalTempPath(path0);
+        File.WriteAllText(tmpSeed2, "FTP_V2", new UTF8Encoding(false));
+        string path2 = DownloadPathOwnershipMap.CommitDownloadedFileAtomically(
+            dlRoot, path0, "/report.csv", resKey, false,
+            (r, ow) => File.Move(tmpSeed2, r, overwrite: ow),
+            candidateExistedBeforeDownload: false);
+        Assert.NotEqual(path0, path2, StringComparer.OrdinalIgnoreCase);
+        Assert.NotEqual(path1, path2, StringComparer.OrdinalIgnoreCase);
+
+        // Re-seed all 3 as Confirmed=true for /report.csv (simulating 3 past confirmed destinations in ownership map)
+        DownloadPathOwnershipMap.RecordOwner(path0, sourceKey);
+        DownloadPathOwnershipMap.RecordOwner(path1, sourceKey);
+        DownloadPathOwnershipMap.RecordOwner(path2, sourceKey);
+
+        // Delete all 3 before transfer starts -> candidateExistedBeforeDownload = false
+        File.Delete(path0);
+        File.Delete(path1);
+        File.Delete(path2);
+        Assert.False(File.Exists(path0));
+        Assert.False(File.Exists(path1));
+        Assert.False(File.Exists(path2));
+
+        // During transfer, external app creates important files at ALL 3 paths!
+        File.WriteAllText(path0, "EXT_DATA_0", new UTF8Encoding(false)); // 10 bytes
+        File.WriteAllText(path1, "EXT_DATA_1", new UTF8Encoding(false)); // 10 bytes
+        File.WriteAllText(path2, "EXT_DATA_2", new UTF8Encoding(false)); // 10 bytes
+
+        string tmpRun = FtpTransferEngine.BuildIndependentLocalTempPath(path0);
+        File.WriteAllText(tmpRun, "FTP_FRESH!", new UTF8Encoding(false)); // 10 bytes
+        bool owRun = true;
+        string path3 = DownloadPathOwnershipMap.CommitDownloadedFileAtomically(
+            dlRoot, path0, "/report.csv", resKey, false,
+            (r, ow) => { owRun = ow; File.Move(tmpRun, r, overwrite: ow); },
+            candidateExistedBeforeDownload: false);
+
+        Assert.False(owRun);
+        Assert.NotEqual(path0, path3, StringComparer.OrdinalIgnoreCase);
+        Assert.NotEqual(path1, path3, StringComparer.OrdinalIgnoreCase);
+        Assert.NotEqual(path2, path3, StringComparer.OrdinalIgnoreCase);
+        Assert.Equal("EXT_DATA_0", File.ReadAllText(path0, Encoding.UTF8));
+        Assert.Equal("EXT_DATA_1", File.ReadAllText(path1, Encoding.UTF8));
+        Assert.Equal("EXT_DATA_2", File.ReadAllText(path2, Encoding.UTF8));
+        Assert.Equal("FTP_FRESH!", File.ReadAllText(path3, Encoding.UTF8));
+
+        // Delete path3 AND simulate cold restart (InvalidateInMemoryCache)
+        File.Delete(path3);
+        DownloadPathOwnershipMap.InvalidateInMemoryCache();
+
+        // ALL 3 external paths MUST be persisted as ExternalFileOwnerSentinel (Confirmed=false)!
+        foreach (string extPath in new[] { path0, path1, path2 })
+        {
+            var e = DownloadPathOwnershipMap.TryGetEntryStrict(extPath);
+            Assert.NotNull(e);
+            Assert.False(e!.Confirmed);
+            Assert.Equal(DownloadPathOwnershipMap.ExternalFileOwnerSentinel, e.SourceKey);
+            Assert.Null(DownloadPathOwnershipMap.TryGetConfirmedOwnerStrict(extPath));
+
+            // Same-size skip MUST return false for every single protected external file!
+            var sameSzJob = new TransferJob("/report.csv", extPath, 10, IsUpload: false, TransferJobKind.FileTransfer, dlRoot);
+            Assert.False(FtpTransferEngine.IsSameSizeLocalFile(sameSzJob, skipSameSize: true, resKey));
+        }
+
+        // Next download (transfer #2 after restart, even with candidateExistedBeforeDownload: true):
+        // MUST NOT overwrite ANY of path0, path1, path2 -> cleanly saves to path3!
+        string tmpNext1 = FtpTransferEngine.BuildIndependentLocalTempPath(path0);
+        File.WriteAllText(tmpNext1, "FTP_NEXT_1", new UTF8Encoding(false));
+        bool owNext1 = true;
+        string savedNext1 = DownloadPathOwnershipMap.CommitDownloadedFileAtomically(
+            dlRoot, path0, "/report.csv", resKey, false,
+            (r, ow) => { owNext1 = ow; File.Move(tmpNext1, r, overwrite: ow); },
+            candidateExistedBeforeDownload: true);
+
+        Assert.False(owNext1);
+        Assert.Equal(path3, savedNext1, StringComparer.OrdinalIgnoreCase);
+        Assert.Equal("EXT_DATA_0", File.ReadAllText(path0, Encoding.UTF8));
+        Assert.Equal("EXT_DATA_1", File.ReadAllText(path1, Encoding.UTF8));
+        Assert.Equal("EXT_DATA_2", File.ReadAllText(path2, Encoding.UTF8));
+
+        // Transfer #3 after deleting path3 again + second restart: ALL 3 external files STILL protected!
+        File.Delete(path3);
+        DownloadPathOwnershipMap.InvalidateInMemoryCache();
+        string tmpNext2 = FtpTransferEngine.BuildIndependentLocalTempPath(path0);
+        File.WriteAllText(tmpNext2, "FTP_NEXT_2", new UTF8Encoding(false));
+        string savedNext2 = DownloadPathOwnershipMap.CommitDownloadedFileAtomically(
+            dlRoot, path0, "/report.csv", resKey, false,
+            (r, ow) => { Assert.False(ow); File.Move(tmpNext2, r, overwrite: ow); },
+            candidateExistedBeforeDownload: true);
+
+        Assert.Equal(path3, savedNext2, StringComparer.OrdinalIgnoreCase);
+        Assert.Equal("EXT_DATA_0", File.ReadAllText(path0, Encoding.UTF8));
+        Assert.Equal("EXT_DATA_1", File.ReadAllText(path1, Encoding.UTF8));
+        Assert.Equal("EXT_DATA_2", File.ReadAllText(path2, Encoding.UTF8));
+    }
+
+    [Fact]
+    public void DownloadOwnership_ExternalConflictProtection_NeverInvalidatesOtherRemoteOwnersOrOtherDirectoryConfirmedFiles()
+    {
+        // P1-02 (v0.7.30) preservation check:
+        // 1) /siteA/report.csv legitimately owns dlRoot\report.csv (Confirmed=true).
+        // 2) /siteB/report.csv downloads to candidate dlRoot\report.csv with candidateExistedBeforeDownload=false
+        //    (e.g., concurrent download where SiteA finished first!) -> SiteB redirects to an alt name,
+        //    and SiteA's confirmed ownership on dlRoot\report.csv MUST remain intact (NOT overwritten with sentinel!).
+        // 3) Meanwhile, /siteB/report.csv ALSO has a confirmed file in a DIFFERENT subdir (otherDir\report.csv) ->
+        //    an external file conflict in dlRoot MUST NOT invalidate otherDir\report.csv!
+        // 4) And if /siteB/report.csv had TWO stale confirmed alt paths in dlRoot (alt1 and alt2) that were deleted before
+        //    transfer and external files appeared at BOTH while scan picked alt1 as candidateLocalPath (candidateExistedBeforeDownload=false),
+        //    BOTH alt1 and alt2 are protected without touching SiteA or otherDir!
+        string dlRoot = Path.Combine(_tempRoot, "p102_preserve_legit");
+        string otherDir = Path.Combine(_tempRoot, "p102_other_subdir");
+        Directory.CreateDirectory(dlRoot);
+        Directory.CreateDirectory(otherDir);
+        const string resKey = "ftp.example.com|21|u";
+
+        string sharedBase = Path.Combine(dlRoot, "report.csv");
+        string otherSubFile = Path.Combine(otherDir, "report.csv");
+
+        // SiteA commits sharedBase legitimately
+        string tmpA = FtpTransferEngine.BuildIndependentLocalTempPath(sharedBase);
+        File.WriteAllText(tmpA, "SITE_A_DATA", new UTF8Encoding(false));
+        DownloadPathOwnershipMap.CommitDownloadedFileAtomically(
+            dlRoot, sharedBase, "/siteA/report.csv", resKey, false,
+            (r, ow) => File.Move(tmpA, r, overwrite: ow),
+            candidateExistedBeforeDownload: false);
+        string srcA = DownloadPathOwnershipMap.BuildSourceKey(resKey, "/siteA/report.csv");
+        Assert.Equal(srcA, DownloadPathOwnershipMap.TryGetConfirmedOwnerStrict(sharedBase));
+
+        // SiteB commits a confirmed copy in otherDir\report.csv
+        string tmpOther = FtpTransferEngine.BuildIndependentLocalTempPath(otherSubFile);
+        File.WriteAllText(tmpOther, "SITE_B_OTHERDIR", new UTF8Encoding(false));
+        DownloadPathOwnershipMap.CommitDownloadedFileAtomically(
+            otherDir, otherSubFile, "/siteB/report.csv", resKey, false,
+            (r, ow) => File.Move(tmpOther, r, overwrite: ow),
+            candidateExistedBeforeDownload: false);
+        string srcB = DownloadPathOwnershipMap.BuildSourceKey(resKey, "/siteB/report.csv");
+        Assert.Equal(srcB, DownloadPathOwnershipMap.TryGetConfirmedOwnerStrict(otherSubFile));
+
+        // SiteB downloads to dlRoot\report.csv with candidateExistedBeforeDownload=false (simulating SiteA finishing concurrently)
+        string tmpB1 = FtpTransferEngine.BuildIndependentLocalTempPath(sharedBase);
+        File.WriteAllText(tmpB1, "SITE_B_ALT1", new UTF8Encoding(false));
+        string altB1 = DownloadPathOwnershipMap.CommitDownloadedFileAtomically(
+            dlRoot, sharedBase, "/siteB/report.csv", resKey, false,
+            (r, ow) => { Assert.False(ow); File.Move(tmpB1, r, overwrite: ow); },
+            candidateExistedBeforeDownload: false);
+        Assert.NotEqual(sharedBase, altB1, StringComparer.OrdinalIgnoreCase);
+
+        // CRITICAL: SiteA's confirmed ownership on sharedBase MUST STILL BE INTACT!
+        Assert.Equal(srcA, DownloadPathOwnershipMap.TryGetConfirmedOwnerStrict(sharedBase));
+        Assert.Equal("SITE_A_DATA", File.ReadAllText(sharedBase, Encoding.UTF8));
+
+        // Now give SiteB a second confirmed alt path (altB2) in dlRoot as well
+        string altB2 = Path.Combine(dlRoot, Path.GetFileNameWithoutExtension(altB1) + "_2.csv");
+        DownloadPathOwnershipMap.RecordOwner(altB2, srcB);
+
+        // Delete both altB1 and altB2 before next transfer; during transfer, external files appear at BOTH altB1 and altB2!
+        File.Delete(altB1);
+        File.WriteAllText(altB1, "EXT_AT_ALTB1", new UTF8Encoding(false));
+        File.WriteAllText(altB2, "EXT_AT_ALTB2", new UTF8Encoding(false));
+
+        // Scan picked altB1 as candidateLocalPath (absent at start -> candidateExistedBeforeDownload=false)
+        string tmpB2 = FtpTransferEngine.BuildIndependentLocalTempPath(altB1);
+        File.WriteAllText(tmpB2, "SITE_B_NEW", new UTF8Encoding(false));
+        string altB3 = DownloadPathOwnershipMap.CommitDownloadedFileAtomically(
+            dlRoot, altB1, "/siteB/report.csv", resKey, wasTransformed: true,
+            (r, ow) => { Assert.False(ow); File.Move(tmpB2, r, overwrite: ow); },
+            candidateExistedBeforeDownload: false);
+
+        Assert.NotEqual(altB1, altB3, StringComparer.OrdinalIgnoreCase);
+        Assert.NotEqual(altB2, altB3, StringComparer.OrdinalIgnoreCase);
+
+        // Cold reload from disk
+        DownloadPathOwnershipMap.InvalidateInMemoryCache();
+
+        // BOTH altB1 and altB2 MUST be protected with ExternalFileOwnerSentinel!
+        Assert.Equal(DownloadPathOwnershipMap.ExternalFileOwnerSentinel, DownloadPathOwnershipMap.TryGetEntryStrict(altB1)!.SourceKey);
+        Assert.False(DownloadPathOwnershipMap.TryGetEntryStrict(altB1)!.Confirmed);
+        Assert.Equal(DownloadPathOwnershipMap.ExternalFileOwnerSentinel, DownloadPathOwnershipMap.TryGetEntryStrict(altB2)!.SourceKey);
+        Assert.False(DownloadPathOwnershipMap.TryGetEntryStrict(altB2)!.Confirmed);
+
+        // SiteA's ownership on sharedBase AND SiteB's ownership in otherDir MUST BOTH remain Confirmed=true!
+        Assert.Equal(srcA, DownloadPathOwnershipMap.TryGetConfirmedOwnerStrict(sharedBase));
+        Assert.Equal(srcB, DownloadPathOwnershipMap.TryGetConfirmedOwnerStrict(otherSubFile));
     }
 }
 

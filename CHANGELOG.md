@@ -1,3 +1,15 @@
+## [v0.7.30] - 2026-12-08
+
+### Security & Critical Fixes (P1: 2件全件修正 ＋ xUnit 回帰テスト 258 ケースへ拡充)
+- **【P1-01】旧版（v0.7.26 以前）と新版間の復旧ジャーナル双方向互換・相互排他を確立 (`UploadRecoveryJournal.cs`)**:
+  - 永続保存用の旧版互換キー（`ResolvePersistedCompatibleResourceKey`: `host|port|user`）と、新版内部の正規化キー（`ResolveEntryResourceKey`: `Host`/`Port`/`User` 由来の `v2:...` 構造化形式）を分離。
+  - `EnsureHostFieldsFromStructuredResourceKey` を導入し、ディスクへ永続保存する `UploadJournalEntry.ResourceKey` には常に旧版（v0.7.26 以前）が照合可能な形式を保存しつつ、新版内部では `Host`/`Port`/`User` から導出した衝突しない `v2:...` キーで厳密な排他・識別を実行。
+  - これにより、v0.7.26 以前の旧版と v0.7.30 を同時稼働させても、同一 FTP アカウント・リモートパスに対する復旧保護と排他制御が双方向で完全に成立。
+- **【P1-02】複数の代替保存先における外部ファイル保護の永続化および正常所有権の保全 (`FtpTransferEngine.cs`)**:
+  - `ResolveDownloadLocalPathWithOwnershipMap` へ `detectedExternalConflictPaths` 収集引数を追加し、元の保存先候補だけでなく代替保存先（`firstAlt` / `nextAlt`）の探索中に衝突した全パス、および同一ディレクトリ内で転送中に出現した過去の確定済み保存先の古い確定済み所有権をすべて無効化して `ExternalFileOwnerSentinel`（`Confirmed = false`）を WAL へ永続保存。
+  - 別のリモートファイルが保有する正常な確定済み所有権や他ディレクトリの確定済み所有権は一切無効化しないよう厳密ガードを追加（並行ダウンロード時に他サイトの所有権を上書き保護してしまう潜在経路も同時解消）。
+- **【自動回帰テスト拡充】`tests/FTPDX.Tests/SafetyAndRecoveryTests.cs` を `[Fact]` 147 件 ＋ `[Theory]` 12 メソッド（計 258 実行ケース）へ拡充**（実際の v0.7.26 照合ロジックによる双方向互換・相互排他・`EntriesSha256` 検証テスト、3 パス同時外部ファイル出現後の複数回再起動・複数回転送・同一サイズ誤スキップ防止テスト、および他リモートファイル・他サブディレクトリの正常所有権保全テストを追加）。
+
 ## [v0.7.29] - 2026-12-08
 
 ### Security & Critical Fixes (P1: 2件全件修正)

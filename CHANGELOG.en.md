@@ -1,3 +1,13 @@
+## [v0.7.30] - 2026-12-08
+
+### Security & Critical Fixes (All 2 P1 Findings + 258 xUnit Test Cases)
+- **[P1-01] Established bidirectional recovery-journal mutual exclusion between v0.7.26 (or older) and v0.7.30 (`UploadRecoveryJournal.cs`)**:
+  - Separated persisted legacy-compatible resource keys (`ResolvePersistedCompatibleResourceKey`: `host|port|user`) from internal canonical keys (`ResolveEntryResourceKey`: collision-free `v2:...` derived from `Host`/`Port`/`User`), with `EnsureHostFieldsFromStructuredResourceKey` ensuring structured host fields are preserved before persistence.
+  - Entries written by v0.7.30 are now immediately recognized and enforced by actual v0.7.26 processes (passing SchemaVersion=3 and `EntriesSha256` validation), while v0.7.30 retains unambiguous canonical matching internally.
+- **[P1-02] Persisted external-file protection across all conflicted alternative destination paths while preserving unrelated legitimate ownership (`FtpTransferEngine.cs`)**:
+  - Extended `ResolveDownloadLocalPathWithOwnershipMap` with `detectedExternalConflictPaths` and updated `CommitDownloadedFileAtomically` to invalidate stale confirmed ownership to `ExternalFileOwnerSentinel` (`Confirmed = false`) across all conflicted candidate/alternative paths and same-directory newly occupied confirmed paths of the same remote source, without ever invalidating another remote source's or another directory's confirmed ownership.
+- **[Tests]** Added 3 new `[Fact]` tests (bringing `SafetyAndRecoveryTests.cs` to 147 `[Fact]` + 12 `[Theory]` = 258 test cases) verifying bidirectional compatibility against verbatim v0.7.26 matching logic, multi-path external file protection across multiple restarts and downloads, and preservation of legitimate ownership.
+
 ## [v0.7.29] - 2026-12-08
 
 ### Security & Critical Fixes (All 2 P1 Findings)

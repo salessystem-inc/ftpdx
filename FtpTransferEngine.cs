@@ -2812,6 +2812,7 @@ internal static class DownloadPathOwnershipMap
         return ExecuteWithLockStrict(() =>
         {
             var index = EnsureSyncedIndexUnlocked(forMutation: true);
+            var detectedExternalConflicts = new List<string>();
             string resolved = FtpTransferEngine.ResolveDownloadLocalPathWithOwnershipMap(
                 localBaseDir,
                 candidateLocalPath,
@@ -2819,7 +2820,8 @@ internal static class DownloadPathOwnershipMap
                 expectedSourceKey,
                 wasTransformed,
                 index,
-                candidateExistedBeforeDownload);
+                candidateExistedBeforeDownload,
+                detectedExternalConflicts);
             ValidateNotProtectedFtpdxSafetyFilePath(resolved);
 
             string normKey = NormalizeLocalKey(resolved);
@@ -2847,23 +2849,58 @@ internal static class DownloadPathOwnershipMap
                                   !hasUnconfirmedReservation &&
                                   (sameOwnerOverwrite || (!wasTransformed && !index.StrictUntrackedExistingProtection));
 
-            // P1-02: ダウンロード開始時に不存在だった元の保存先候補(candidateLocalPath)へ外部アプリが新規ファイルを作成し、
-            // 衝突回避で別名(resolved)へ退避した場合、元の保存先候補に残る古い確定済み所有権を無効化して
-            // ExternalFileOwnerSentinel (Confirmed=false) を WAL へ永続保存する。
-            // これにより、別名ファイルを削除した後の次回ダウンロードや再起動後でも外部ファイルを上書き・誤スキップしない。
-            if (!candidateExistedBeforeDownload && !sameResolvedAsCandidate && File.Exists(candidateLocalPath))
+            // P1-02 (v0.7.30): 元の保存先候補だけでなく、代替保存先の探索中に衝突した全パスおよび
+            // 同一ディレクトリ内で転送開始時に不存在だったのに転送中に出現した過去の確定済み保存先について、
+            // 古い確定済み所有権を無効化して ExternalFileOwnerSentinel (Confirmed=false) を WAL へ永続保存する。
+            // 他リモートファイルの正常な所有権は絶対に無効化しない。
+            if (!candidateExistedBeforeDownload && !sameResolvedAsCandidate && detectedExternalConflicts.Count > 0)
             {
-                bool needsCandidateProtect =
-                    !index.Entries.TryGetValue(normCandidate, out var existingCand) ||
-                    existingCand == null ||
-                    existingCand.Confirmed ||
-                    !string.Equals(existingCand.SourceKey, ExternalFileOwnerSentinel, StringComparison.Ordinal);
-                if (needsCandidateProtect)
+                string? resolvedDirRaw = Path.GetDirectoryName(resolved);
+                if (!string.IsNullOrEmpty(resolvedDirRaw))
+                {
+                    string canonicalResolvedDir = NormalizeLocalKey(resolvedDirRaw);
+                    var prevConfirmedForSameSource = index.GetConfirmedPathsForSource(expectedSourceKey);
+                    if (prevConfirmedForSameSource != null)
+                    {
+                        foreach (string prevPath in prevConfirmedForSameSource.ToList())
+                        {
+                            if (string.Equals(prevPath, normKey, StringComparison.OrdinalIgnoreCase)) continue;
+                            string? prevParentRaw = Path.GetDirectoryName(prevPath);
+                            if (string.IsNullOrEmpty(prevParentRaw)) continue;
+                            if (!string.Equals(NormalizeLocalKey(prevParentRaw), canonicalResolvedDir, StringComparison.OrdinalIgnoreCase)) continue;
+                            string projected = Path.Combine(resolvedDirRaw, Path.GetFileName(prevPath));
+                            if (File.Exists(projected) || File.Exists(prevPath))
+                            {
+                                detectedExternalConflicts.Add(prevPath);
+                            }
+                        }
+                    }
+                }
+            }
+
+            foreach (string conflictNormKey in detectedExternalConflicts.Distinct(StringComparer.OrdinalIgnoreCase))
+            {
+                if (string.Equals(conflictNormKey, normKey, StringComparison.OrdinalIgnoreCase)) continue;
+
+                // 別のリモートファイルが保有する正常な所有権は絶対に無効化しない
+                if (index.Entries.TryGetValue(conflictNormKey, out var existingEntry) &&
+                    existingEntry != null &&
+                    !string.Equals(existingEntry.SourceKey, ExternalFileOwnerSentinel, StringComparison.Ordinal) &&
+                    !IsExactTrustedOwnerMatch(existingEntry.SourceKey, expectedSourceKey))
+                {
+                    continue;
+                }
+
+                bool needsProtect =
+                    existingEntry == null ||
+                    existingEntry.Confirmed ||
+                    !string.Equals(existingEntry.SourceKey, ExternalFileOwnerSentinel, StringComparison.Ordinal);
+                if (needsProtect)
                 {
                     AppendWalRecordStrictUnlocked(index, new DownloadOwnershipWalRecord
                     {
                         Op = "S",
-                        K = normCandidate,
+                        K = conflictNormKey,
                         S = ExternalFileOwnerSentinel,
                         C = false,
                         P = ""
@@ -9904,7 +9941,8 @@ public class FtpTransferEngine : IAsyncDisposable
         string expectedSourceKey,
         bool wasTransformed,
         DownloadOwnershipIndex? ownershipIndex,
-        bool candidateExistedBeforeDownload = true)
+        bool candidateExistedBeforeDownload = true,
+        ICollection<string>? detectedExternalConflictPaths = null)
     {
         if (string.IsNullOrWhiteSpace(candidateLocalPath))
         {
@@ -10011,23 +10049,35 @@ public class FtpTransferEngine : IAsyncDisposable
                     // 予約直後の強制終了後に外部アプリが作成した別ファイルの可能性があるため衝突として保護する
                     if (!entry.Confirmed && existsOnDisk)
                     {
+                        if (!allowPreexistingAtStart)
+                        {
+                            detectedExternalConflictPaths?.Add(normKey);
+                        }
                         return true;
                     }
-                    // P1-02: 過去の所有権が一致していても、今回の転送開始時に不存在だった保存先に
-                    // 外部アプリが新規ファイルを作成した場合は衝突として保護する
+                    // P1-02 (v0.7.30): 過去の所有権が一致していても、今回の転送開始時に不存在だった保存先や
+                    // 代替保存先の探索中に外部ファイルが出現した場合は衝突として保護し、古い確定済み所有権を無効化対象へ記録する
                     if (!allowPreexistingAtStart && existsOnDisk)
                     {
+                        detectedExternalConflictPaths?.Add(normKey);
                         return true;
                     }
                     return false;
                 }
-                return true; // 別のリモートファイルが所有または予約中 -> 衝突!
+                return true; // 別のリモートファイルが所有または予約中 -> 衝突!（他ファイルの正常所有権は無効化しない）
             }
 
             if (!existsOnDisk) return false;
 
-            // P2-07: 転送開始時点に存在しなかった保存先へ外部アプリが新規作成した未登録ファイルは衝突として保護
-            if (!allowPreexistingAtStart) return true;
+            // P2-07 / P1-02: 転送開始時点に存在しなかった保存先（または代替探索先）へ外部アプリが新規作成した未登録ファイルは衝突として保護
+            if (!allowPreexistingAtStart)
+            {
+                if (!candidateExistedBeforeDownload)
+                {
+                    detectedExternalConflictPaths?.Add(normKey);
+                }
+                return true;
+            }
 
             // P1-01: ベースJSON欠落の区別不能な移行環境では、所有権不明の既存ファイルへの無確認上書きを禁止し別名保存へ分離
             if (ownershipIndex?.StrictUntrackedExistingProtection == true) return true;
