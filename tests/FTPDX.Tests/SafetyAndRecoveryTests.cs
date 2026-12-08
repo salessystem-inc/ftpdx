@@ -7123,8 +7123,8 @@ public sealed class SafetyAndRecoveryTests : IDisposable
         Assert.Equal(v26ResKey, visibleToV0726[0].ResourceKey);
 
         // v0.7.26 conflict check blocks same file AND parent directory delete/rename!
-        Assert.True(visibleToV0726.Any(e => UploadRecoveryJournal.EntryBlocksOperation(e, "/public_html/app/index.php", false)));
-        Assert.True(visibleToV0726.Any(e => UploadRecoveryJournal.EntryBlocksOperation(e, "/public_html/app", true)));
+        Assert.Contains(visibleToV0726, e => UploadRecoveryJournal.EntryBlocksOperation(e, "/public_html/app/index.php", false));
+        Assert.Contains(visibleToV0726, e => UploadRecoveryJournal.EntryBlocksOperation(e, "/public_html/app", true));
 
         // Unrelated user ("alice") in v0.7.26 MUST NOT see this entry!
         var visibleToOtherUserInV0726 = V0726_LoadAndVerifyJournalFromDisk(UploadRecoveryJournal.JournalPath, host, port, "alice");
@@ -9211,6 +9211,7 @@ public sealed class SafetyAndRecoveryTests : IDisposable
         };
         Assert.Equal(6, keys.Distinct(StringComparer.Ordinal).Count());
         Assert.Equal("storage.example.com|21|alice", keys[0]); // FTP key stays 100% backwards-compatible!
+        Assert.Equal("storage.example.com|21|alice|2", FtpTransferEngine.BuildSiteKey(ftpInfo));
         Assert.StartsWith("sftp:", keys[1]);
         Assert.StartsWith("webdav:", keys[2]);
         Assert.StartsWith("s3:", keys[4]);

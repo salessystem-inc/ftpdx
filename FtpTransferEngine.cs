@@ -3989,7 +3989,7 @@ public class FtpTransferEngine : IAsyncDisposable
     {
         if (info.Encryption.IsFtpFamily())
         {
-            return BuildSiteKey(info);
+            return BuildSiteKey(info.Host, info.Port, info.User, info.Encryption);
         }
         return $"{BuildResourceKey(info)}|{(int)info.Encryption}";
     }
@@ -3998,7 +3998,7 @@ public class FtpTransferEngine : IAsyncDisposable
     {
         if (info.Encryption.IsFtpFamily())
         {
-            return BuildResourceKey(info);
+            return BuildResourceKey(info.Host, info.Port, info.User);
         }
         if (info.Encryption.IsSftp())
         {
@@ -4023,7 +4023,7 @@ public class FtpTransferEngine : IAsyncDisposable
             string ak = (info.User ?? "").Trim();
             return $"s3:{scheme}:{ep.Length}:{ep}|{info.Port}|{reg.Length}:{reg}|{bucket.Length}:{bucket}|{ak.Length}:{ak}";
         }
-        return BuildResourceKey(info);
+        return BuildResourceKey(info.Host, info.Port, info.User);
     }
 
     /// <summary>
