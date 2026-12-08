@@ -15,7 +15,7 @@ namespace FTPDX;
 
 public class MainForm : Form
 {
-    private const string AppVersion = "v0.7.32";
+    private const string AppVersion = "v0.8.0";
 
     private readonly FtpTransferEngine _engine = new();
     private CancellationTokenSource? _transferCts;
@@ -108,6 +108,8 @@ public class MainForm : Form
     private ToolStripMenuItem _miCmdUploadBackup = null!;
     private ToolStripMenuItem _miCmdSelectBackupDir = null!;
     private ToolStripMenuItem _miCmdOpenBackupDir = null!;
+    private ToolStripMenuItem _miCmdRemoteArchiveSettings = null!;
+    private ToolStripMenuItem _miCmdOpenRemoteTrash = null!;
     private ToolStripMenuItem _miCmdPendingRecovery = null!;
 
     private ToolStripMenuItem _miView = null!;
@@ -173,6 +175,11 @@ public class MainForm : Form
     private readonly TextBox _txtUploadBackupDir = new() { Text = "", Width = 190, Anchor = AnchorStyles.Left };
     private readonly Button _btnUploadBackupBrowse;
     private readonly Button _btnUploadBackupOpen;
+    private Label _lblRemoteArchive = null!;
+    private readonly ComboBox _cmbRemoteArchiveMode = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 158, Anchor = AnchorStyles.Left };
+    private readonly TextBox _txtRemoteArchiveTrashDir = new() { Text = FtpTransferEngine.DefaultRemoteArchiveTrashDir, Width = 128, Anchor = AnchorStyles.Left };
+    private readonly Button _btnRemoteArchiveSettings;
+    private readonly Button _btnOpenRemoteTrash;
 
     // 左ペイン（ローカル）
     private readonly Label _lblLocalTitle = new() { AutoSize = true, Anchor = AnchorStyles.Left };
@@ -290,6 +297,8 @@ public class MainForm : Form
         _btnPreview.Enabled = false;
         _btnUploadBackupBrowse = CreateButton(T("action.backup_browse"), padH: 7);
         _btnUploadBackupOpen = CreateButton(T("action.backup_open"), padH: 7);
+        _btnRemoteArchiveSettings = CreateButton(T("action.remote_archive_settings"), padH: 7);
+        _btnOpenRemoteTrash = CreateButton(T("action.remote_archive_open_trash"), padH: 7);
 
         _btnLocalUp = CreateButton(T("pane.up"), padH: 7);
         _btnLocalBrowse = CreateButton(T("pane.browse"), padH: 7);
@@ -326,6 +335,9 @@ public class MainForm : Form
         _chkSkipSameSize.Checked = _settings.SkipSameSize;
         _chkUploadBackup.Checked = _settings.EnableUploadBackup;
         _txtUploadBackupDir.Text = _settings.UploadBackupDir;
+        _txtRemoteArchiveTrashDir.Text = string.IsNullOrWhiteSpace(_settings.RemoteArchiveTrashDir)
+            ? FtpTransferEngine.DefaultRemoteArchiveTrashDir
+            : _settings.RemoteArchiveTrashDir;
 
         _lvLocal.SmallImageList = _fileIcons;
         _lvRemote.SmallImageList = _fileIcons;
@@ -436,6 +448,8 @@ public class MainForm : Form
         };
         _miCmdSelectBackupDir = new ToolStripMenuItem("", null, (_, _) => BrowseUploadBackupDirectory());
         _miCmdOpenBackupDir = new ToolStripMenuItem("", null, (_, _) => OpenUploadBackupDirectory());
+        _miCmdRemoteArchiveSettings = new ToolStripMenuItem("", null, (_, _) => ShowRemoteArchiveSettingsDialog());
+        _miCmdOpenRemoteTrash = new ToolStripMenuItem("", null, async (_, _) => await OpenRemoteArchiveTrashDirAsync());
         _miCmdPendingRecovery = new ToolStripMenuItem("", null, async (_, _) => await ShowPendingRecoveryDialogAsync());
 
         _miCmd.DropDownItems.AddRange(new ToolStripItem[]
@@ -448,6 +462,9 @@ public class MainForm : Form
             _miCmdUploadBackup,
             _miCmdSelectBackupDir,
             _miCmdOpenBackupDir,
+            new ToolStripSeparator(),
+            _miCmdRemoteArchiveSettings,
+            _miCmdOpenRemoteTrash,
             new ToolStripSeparator(),
             _miCmdPendingRecovery
         });
@@ -768,6 +785,7 @@ public class MainForm : Form
         _themedChecks.Add(_chkSkipSameSize);
         _themedChecks.Add(_chkUploadBackup);
         _lblWorkers = CreateLabel("", new Padding(10, 4, 2, 4));
+        _lblRemoteArchive = CreateLabel("", new Padding(4, 4, 2, 4));
         actionBar.Controls.AddRange(new Control[]
         {
             _btnUpload, _btnDownload, _btnCancel,
@@ -776,7 +794,9 @@ public class MainForm : Form
             _lblWorkers, _numWorkers,
             _chkSkipSameSize, _btnPreview,
             CreateSeparator(),
-            _chkUploadBackup, _txtUploadBackupDir, _btnUploadBackupBrowse, _btnUploadBackupOpen
+            _chkUploadBackup, _txtUploadBackupDir, _btnUploadBackupBrowse, _btnUploadBackupOpen,
+            CreateSeparator(),
+            _lblRemoteArchive, _cmbRemoteArchiveMode, _txtRemoteArchiveTrashDir, _btnRemoteArchiveSettings, _btnOpenRemoteTrash
         });
 
         // 左ペイン: ローカル (PC)
@@ -1057,6 +1077,8 @@ public class MainForm : Form
         _miCmdUploadBackup.Checked = _chkUploadBackup.Checked;
         _miCmdSelectBackupDir.Text = T("menu.cmd.select_backup_dir");
         _miCmdOpenBackupDir.Text = T("menu.cmd.open_backup_dir");
+        _miCmdRemoteArchiveSettings.Text = T("menu.cmd.remote_archive_settings");
+        _miCmdOpenRemoteTrash.Text = T("menu.cmd.remote_archive_open_trash");
         _miCmdPendingRecovery.Text = T("menu.cmd.pending_recovery");
 
         _miView.Text = T("menu.view");
@@ -1128,6 +1150,29 @@ public class MainForm : Form
         _txtUploadBackupDir.PlaceholderText = T("action.backup_ph");
         _btnUploadBackupBrowse.Text = T("action.backup_browse");
         _btnUploadBackupOpen.Text = T("action.backup_open");
+        _lblRemoteArchive.Text = T("action.remote_archive_label");
+        int prevArchIdx = initialLoad
+            ? (int)_settings.RemoteOldFileArchiveMode
+            : (_cmbRemoteArchiveMode.SelectedIndex < 0 ? (int)_settings.RemoteOldFileArchiveMode : _cmbRemoteArchiveMode.SelectedIndex);
+        _suppressBackupEvents = true;
+        try
+        {
+            _cmbRemoteArchiveMode.Items.Clear();
+            _cmbRemoteArchiveMode.Items.AddRange(new object[]
+            {
+                T("remote_archive.mode_off"),
+                T("remote_archive.mode_rename"),
+                T("remote_archive.mode_trash")
+            });
+            _cmbRemoteArchiveMode.SelectedIndex = Math.Clamp(prevArchIdx, 0, 2);
+        }
+        finally
+        {
+            _suppressBackupEvents = false;
+        }
+        _txtRemoteArchiveTrashDir.PlaceholderText = T("action.remote_archive_trash_ph");
+        _btnRemoteArchiveSettings.Text = T("action.remote_archive_settings");
+        _btnOpenRemoteTrash.Text = T("action.remote_archive_open_trash");
         UpdateFilterUiState();
         UpdateUploadBackupUiState();
 
@@ -1345,7 +1390,7 @@ public class MainForm : Form
         _tabFailed.BackColor = t.BgPanel;
         _tabFailed.ForeColor = t.TextPrimary;
 
-        foreach (Control c in new Control[] { _txtBookmarkSearch, _cmbBookmarks, _txtHost, _numPort, _txtUser, _txtPass, _cmbEncryption, _txtFilterFolder, _numWorkers, _txtUploadBackupDir, _txtLocalPath, _txtRemotePath, _txtRemoteSearch })
+        foreach (Control c in new Control[] { _txtBookmarkSearch, _cmbBookmarks, _txtHost, _numPort, _txtUser, _txtPass, _cmbEncryption, _txtFilterFolder, _numWorkers, _txtUploadBackupDir, _cmbRemoteArchiveMode, _txtRemoteArchiveTrashDir, _txtLocalPath, _txtRemotePath, _txtRemoteSearch })
         {
             c.BackColor = t.BgInput;
             c.ForeColor = t.TextPrimary;
@@ -1396,6 +1441,19 @@ public class MainForm : Form
             : T("action.download");
     }
 
+    private RemoteOldFileArchiveMode GetSelectedRemoteArchiveMode()
+    {
+        int idx = _cmbRemoteArchiveMode.SelectedIndex;
+        if (idx >= 0 && idx <= 2) return (RemoteOldFileArchiveMode)idx;
+        return _settings.RemoteOldFileArchiveMode;
+    }
+
+    private string GetCurrentRemoteArchiveTrashDirOrDefault()
+    {
+        string raw = _txtRemoteArchiveTrashDir.Text.Trim();
+        return string.IsNullOrWhiteSpace(raw) ? FtpTransferEngine.DefaultRemoteArchiveTrashDir : raw;
+    }
+
     private void UpdateUploadBackupUiState()
     {
         bool enabled = _chkUploadBackup.Checked;
@@ -1409,6 +1467,357 @@ public class MainForm : Form
         if (_miCmdOpenBackupDir != null) _miCmdOpenBackupDir.Enabled = hasDir;
         ThemeManager.StyleButton(_btnUploadBackupBrowse, _theme);
         ThemeManager.StyleButton(_btnUploadBackupOpen, _theme);
+
+        // v0.8.0: サーバー側旧ファイル自動保存 UI 状態同期
+        var archMode = GetSelectedRemoteArchiveMode();
+        bool isTrashMode = archMode == RemoteOldFileArchiveMode.MoveToTrashDir;
+        bool remoteReady = IsRemoteViewBoundToActiveSession();
+        _cmbRemoteArchiveMode.Enabled = !busy;
+        _txtRemoteArchiveTrashDir.Enabled = isTrashMode && !busy;
+        _btnRemoteArchiveSettings.Enabled = !busy;
+        _btnOpenRemoteTrash.Enabled = !busy && remoteReady && !string.IsNullOrWhiteSpace(GetCurrentRemoteArchiveTrashDirOrDefault());
+        if (_miCmdRemoteArchiveSettings != null) _miCmdRemoteArchiveSettings.Enabled = !busy;
+        if (_miCmdOpenRemoteTrash != null) _miCmdOpenRemoteTrash.Enabled = _btnOpenRemoteTrash.Enabled;
+        ThemeManager.StyleButton(_btnRemoteArchiveSettings, _theme);
+        ThemeManager.StyleButton(_btnOpenRemoteTrash, _theme);
+    }
+
+    private bool TryPrepareRemoteArchiveConfig(out RemoteOldFileArchiveConfig? remoteArchiveConfig, string? targetRemoteRoot = null)
+    {
+        remoteArchiveConfig = null;
+        var mode = GetSelectedRemoteArchiveMode();
+        if (mode == RemoteOldFileArchiveMode.Off)
+        {
+            return true;
+        }
+
+        string trashDir = FtpTransferEngine.DefaultRemoteArchiveTrashDir;
+        if (mode == RemoteOldFileArchiveMode.MoveToTrashDir)
+        {
+            string rawTrash = _txtRemoteArchiveTrashDir.Text.Trim();
+            try
+            {
+                trashDir = FtpTransferEngine.ValidateAndNormalizeRemoteArchiveTrashDir(rawTrash);
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, T("remote_archive.trash_invalid", ex.Message), "FTPDX", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return false;
+            }
+
+            if (!string.IsNullOrWhiteSpace(targetRemoteRoot) &&
+                (FtpTransferEngine.IsRemotePathUnderDirectory(targetRemoteRoot, trashDir) ||
+                 (targetRemoteRoot != "/" && FtpTransferEngine.IsRemotePathUnderDirectory(trashDir, targetRemoteRoot))))
+            {
+                MessageBox.Show(this, T("remote_archive.cyclic_blocked", targetRemoteRoot, trashDir), "FTPDX", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return false;
+            }
+
+            _suppressBackupEvents = true;
+            try { _txtRemoteArchiveTrashDir.Text = trashDir; }
+            finally { _suppressBackupEvents = false; }
+        }
+
+        _settings.RemoteOldFileArchiveMode = mode;
+        if (mode == RemoteOldFileArchiveMode.MoveToTrashDir)
+        {
+            _settings.RemoteArchiveTrashDir = trashDir;
+        }
+        AppSettingsManager.Save(_settings);
+
+        remoteArchiveConfig = new RemoteOldFileArchiveConfig(mode, trashDir);
+        return true;
+    }
+
+    private void ShowRemoteArchiveSettingsDialog()
+    {
+        using var dlg = new Form
+        {
+            Text = T("remote_archive.dlg_title"),
+            AutoScaleMode = AutoScaleMode.Dpi,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            MinimumSize = new Size(600, 0),
+            StartPosition = FormStartPosition.CenterParent,
+            FormBorderStyle = FormBorderStyle.FixedDialog,
+            MaximizeBox = false,
+            MinimizeBox = false,
+            BackColor = _theme.BgWindow,
+            ForeColor = _theme.TextPrimary,
+            Font = Font
+        };
+
+        var root = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            ColumnCount = 1,
+            RowCount = 6,
+            Padding = new Padding(14)
+        };
+        root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        for (int i = 0; i < 6; i++) root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+
+        var lblDesc = new Label
+        {
+            AutoSize = true,
+            MaximumSize = new Size(575, 0),
+            Text = T("remote_archive.dlg_desc"),
+            ForeColor = _theme.TextSecondary,
+            Margin = new Padding(0, 0, 0, 10)
+        };
+
+        var modePanel = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            FlowDirection = FlowDirection.TopDown,
+            WrapContents = false,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            BackColor = _theme.BgPanel,
+            Padding = new Padding(10, 8, 10, 8),
+            Margin = new Padding(0, 0, 0, 8)
+        };
+
+        var currentMode = GetSelectedRemoteArchiveMode();
+        var rbOff = new RadioButton
+        {
+            AutoSize = true,
+            Text = T("remote_archive.radio_off"),
+            ForeColor = _theme.TextPrimary,
+            Checked = currentMode == RemoteOldFileArchiveMode.Off,
+            Margin = new Padding(2, 3, 2, 3)
+        };
+        var rbRename = new RadioButton
+        {
+            AutoSize = true,
+            Text = T("remote_archive.radio_rename"),
+            ForeColor = _theme.TextPrimary,
+            Checked = currentMode == RemoteOldFileArchiveMode.RenameInPlace,
+            Margin = new Padding(2, 3, 2, 3)
+        };
+        var rbTrash = new RadioButton
+        {
+            AutoSize = true,
+            Text = T("remote_archive.radio_trash"),
+            ForeColor = _theme.TextPrimary,
+            Checked = currentMode == RemoteOldFileArchiveMode.MoveToTrashDir,
+            Margin = new Padding(2, 3, 2, 3)
+        };
+        modePanel.Controls.AddRange(new Control[] { rbOff, rbRename, rbTrash });
+
+        var trashRow = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            ColumnCount = 3,
+            RowCount = 1,
+            AutoSize = true,
+            Margin = new Padding(0, 2, 0, 8)
+        };
+        trashRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        trashRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        trashRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        var lblTrash = new Label
+        {
+            Text = T("remote_archive.trash_dir_label"),
+            AutoSize = true,
+            Anchor = AnchorStyles.Left,
+            ForeColor = _theme.TextPrimary,
+            Margin = new Padding(0, 5, 8, 0)
+        };
+        var txtTrash = new TextBox
+        {
+            Text = GetCurrentRemoteArchiveTrashDirOrDefault(),
+            Dock = DockStyle.Fill,
+            BackColor = _theme.BgInput,
+            ForeColor = _theme.TextPrimary
+        };
+        var btnDefault = CreateButton(T("remote_archive.reset_default"), padH: 8);
+        ThemeManager.StyleButton(btnDefault, _theme);
+        btnDefault.Click += (_, _) => txtTrash.Text = FtpTransferEngine.DefaultRemoteArchiveTrashDir;
+        trashRow.Controls.Add(lblTrash, 0, 0);
+        trashRow.Controls.Add(txtTrash, 1, 0);
+        trashRow.Controls.Add(btnDefault, 2, 0);
+
+        var previewPanel = new Panel
+        {
+            Dock = DockStyle.Fill,
+            AutoSize = true,
+            BackColor = _theme.BgSubPanel,
+            Padding = new Padding(10, 8, 10, 8),
+            Margin = new Padding(0, 0, 0, 8)
+        };
+        var lblPreview = new Label
+        {
+            AutoSize = true,
+            MaximumSize = new Size(555, 0),
+            ForeColor = _theme.TextPrimary
+        };
+        previewPanel.Controls.Add(lblPreview);
+
+        var lblTip = new Label
+        {
+            AutoSize = true,
+            MaximumSize = new Size(575, 0),
+            Text = T("remote_archive.security_tip"),
+            ForeColor = _theme.TextSecondary,
+            Margin = new Padding(0, 0, 0, 10)
+        };
+
+        var btnPanel = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            FlowDirection = FlowDirection.RightToLeft,
+            AutoSize = true,
+            Margin = new Padding(0, 4, 0, 0)
+        };
+        var btnCancel = CreateButton(T("common.cancel"), padH: 14);
+        var btnOk = CreateButton(T("common.ok"), bold: true, padH: 14);
+        btnCancel.DialogResult = DialogResult.Cancel;
+        btnOk.DialogResult = DialogResult.OK;
+        ThemeManager.StyleButton(btnCancel, _theme);
+        ThemeManager.StyleButton(btnOk, _theme, _theme.AccentPrimary);
+        btnPanel.Controls.Add(btnCancel);
+        btnPanel.Controls.Add(btnOk);
+
+        string sampleRemoteDir = IsRemoteViewBoundToActiveSession() && !string.IsNullOrWhiteSpace(_remoteLoadedPath)
+            ? _remoteLoadedPath.TrimEnd('/')
+            : "/public_html";
+        string sampleRemoteFile = string.IsNullOrEmpty(sampleRemoteDir) || sampleRemoteDir == "/"
+            ? "/index.php"
+            : $"{sampleRemoteDir}/index.php";
+
+        void RefreshPreview()
+        {
+            var m = rbRename.Checked
+                ? RemoteOldFileArchiveMode.RenameInPlace
+                : (rbTrash.Checked ? RemoteOldFileArchiveMode.MoveToTrashDir : RemoteOldFileArchiveMode.Off);
+            txtTrash.Enabled = m == RemoteOldFileArchiveMode.MoveToTrashDir;
+            btnDefault.Enabled = m == RemoteOldFileArchiveMode.MoveToTrashDir;
+
+            if (m == RemoteOldFileArchiveMode.Off)
+            {
+                lblPreview.ForeColor = _theme.TextSecondary;
+                lblPreview.Text = T("remote_archive.preview_off");
+                btnOk.Enabled = true;
+            }
+            else if (m == RemoteOldFileArchiveMode.RenameInPlace)
+            {
+                string dest = FtpTransferEngine.BuildRemoteArchiveCandidatePath(
+                    sampleRemoteFile, new RemoteOldFileArchiveConfig(m), "20261208_195730");
+                lblPreview.ForeColor = _theme.TextPrimary;
+                lblPreview.Text = T("remote_archive.preview_example", sampleRemoteFile, dest);
+                btnOk.Enabled = true;
+            }
+            else
+            {
+                try
+                {
+                    string normTrash = FtpTransferEngine.ValidateAndNormalizeRemoteArchiveTrashDir(txtTrash.Text);
+                    // v0.8.0: ごみ箱フォルダ自体を閲覧中に設定画面を開いた場合でも誤ってエラー扱いにならないよう、
+                    // プレビュー用のサンプルパスのみ退避フォルダ外のパスへ自動フォールバックする
+                    string previewSample = sampleRemoteFile;
+                    if (FtpTransferEngine.IsRemotePathUnderDirectory(previewSample, normTrash) ||
+                        FtpTransferEngine.IsRemotePathUnderDirectory(normTrash, previewSample))
+                    {
+                        previewSample = FtpTransferEngine.IsRemotePathUnderDirectory("/public_html/index.php", normTrash) ||
+                                        FtpTransferEngine.IsRemotePathUnderDirectory(normTrash, "/public_html/index.php")
+                            ? "/site/index.php"
+                            : "/public_html/index.php";
+                    }
+                    string dest = FtpTransferEngine.BuildRemoteArchiveCandidatePath(
+                        previewSample, new RemoteOldFileArchiveConfig(m, normTrash), "20261208_195730");
+                    lblPreview.ForeColor = _theme.TextPrimary;
+                    lblPreview.Text = T("remote_archive.preview_example", previewSample, dest);
+                    btnOk.Enabled = true;
+                }
+                catch (Exception ex)
+                {
+                    lblPreview.ForeColor = _theme.AccentDanger;
+                    lblPreview.Text = T("remote_archive.preview_error", ex.Message);
+                    btnOk.Enabled = false;
+                }
+            }
+            ThemeManager.StyleButton(btnOk, _theme, _theme.AccentPrimary);
+        }
+
+        rbOff.CheckedChanged += (_, _) => RefreshPreview();
+        rbRename.CheckedChanged += (_, _) => RefreshPreview();
+        rbTrash.CheckedChanged += (_, _) => RefreshPreview();
+        txtTrash.TextChanged += (_, _) => RefreshPreview();
+        RefreshPreview();
+
+        root.Controls.Add(lblDesc, 0, 0);
+        root.Controls.Add(modePanel, 0, 1);
+        root.Controls.Add(trashRow, 0, 2);
+        root.Controls.Add(previewPanel, 0, 3);
+        root.Controls.Add(lblTip, 0, 4);
+        root.Controls.Add(btnPanel, 0, 5);
+
+        dlg.Controls.Add(root);
+        dlg.AcceptButton = btnOk;
+        dlg.CancelButton = btnCancel;
+
+        if (dlg.ShowDialog(this) != DialogResult.OK) return;
+
+        var chosenMode = rbRename.Checked
+            ? RemoteOldFileArchiveMode.RenameInPlace
+            : (rbTrash.Checked ? RemoteOldFileArchiveMode.MoveToTrashDir : RemoteOldFileArchiveMode.Off);
+        string chosenTrash = chosenMode == RemoteOldFileArchiveMode.MoveToTrashDir
+            ? FtpTransferEngine.ValidateAndNormalizeRemoteArchiveTrashDir(txtTrash.Text)
+            : GetCurrentRemoteArchiveTrashDirOrDefault();
+
+        _suppressBackupEvents = true;
+        try
+        {
+            _cmbRemoteArchiveMode.SelectedIndex = (int)chosenMode;
+            _txtRemoteArchiveTrashDir.Text = chosenTrash;
+        }
+        finally
+        {
+            _suppressBackupEvents = false;
+        }
+
+        _settings.RemoteOldFileArchiveMode = chosenMode;
+        _settings.RemoteArchiveTrashDir = chosenTrash;
+        AppSettingsManager.Save(_settings);
+        UpdateUploadBackupUiState();
+    }
+
+    private async Task OpenRemoteArchiveTrashDirAsync()
+    {
+        if (!IsRemoteViewBoundToActiveSession() || _isTransferring || _isConnecting || _isRecoveryOperationRunning || _isRemoteMutationRunning)
+        {
+            return;
+        }
+
+        string trashDir;
+        try
+        {
+            trashDir = FtpTransferEngine.ValidateAndNormalizeRemoteArchiveTrashDir(GetCurrentRemoteArchiveTrashDirOrDefault());
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, T("remote_archive.trash_invalid", ex.Message), "FTPDX", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return;
+        }
+
+        try
+        {
+            bool exists = await _engine.RemoteDirectoryExistsAsync(trashDir, CancellationToken.None);
+            if (!exists)
+            {
+                MessageBox.Show(this, T("remote_archive.trash_not_created_yet", trashDir), "FTPDX", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+            await LoadRemoteDirectoryAsync(trashDir);
+        }
+        catch (Exception ex)
+        {
+            EnqueueLog($"[Remote Trash Open Error] {ex.Message}");
+            MessageBox.Show(this, T("remote_archive.trash_open_err", trashDir, ex.Message), "FTPDX", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
     }
 
     private string GetCurrentBackupSiteLabel()
@@ -1811,6 +2220,31 @@ public class MainForm : Form
         };
         _btnUploadBackupBrowse.Click += (_, _) => BrowseUploadBackupDirectory();
         _btnUploadBackupOpen.Click += (_, _) => OpenUploadBackupDirectory();
+        _cmbRemoteArchiveMode.SelectedIndexChanged += (_, _) =>
+        {
+            if (_suppressBackupEvents) return;
+            _settings.RemoteOldFileArchiveMode = GetSelectedRemoteArchiveMode();
+            UpdateUploadBackupUiState();
+            AppSettingsManager.Save(_settings);
+        };
+        _txtRemoteArchiveTrashDir.TextChanged += (_, _) =>
+        {
+            if (_suppressBackupEvents) return;
+            _settings.RemoteArchiveTrashDir = _txtRemoteArchiveTrashDir.Text.Trim();
+            UpdateUploadBackupUiState();
+        };
+        _txtRemoteArchiveTrashDir.Leave += (_, _) =>
+        {
+            if (_suppressBackupEvents) return;
+            if (string.IsNullOrWhiteSpace(_txtRemoteArchiveTrashDir.Text))
+            {
+                _txtRemoteArchiveTrashDir.Text = FtpTransferEngine.DefaultRemoteArchiveTrashDir;
+            }
+            _settings.RemoteArchiveTrashDir = _txtRemoteArchiveTrashDir.Text.Trim();
+            AppSettingsManager.Save(_settings);
+        };
+        _btnRemoteArchiveSettings.Click += (_, _) => ShowRemoteArchiveSettingsDialog();
+        _btnOpenRemoteTrash.Click += async (_, _) => await OpenRemoteArchiveTrashDirAsync();
 
         _cmbEncryption.SelectedIndexChanged += (_, _) =>
         {
@@ -2195,6 +2629,8 @@ public class MainForm : Form
         _settings.SkipSameSize = _chkSkipSameSize.Checked;
         _settings.EnableUploadBackup = _chkUploadBackup.Checked;
         _settings.UploadBackupDir = _txtUploadBackupDir.Text.Trim();
+        _settings.RemoteOldFileArchiveMode = GetSelectedRemoteArchiveMode();
+        _settings.RemoteArchiveTrashDir = GetCurrentRemoteArchiveTrashDirOrDefault();
         AppSettingsManager.Save(_settings);
     }
 
@@ -2686,11 +3122,18 @@ public class MainForm : Form
             sb.AppendLine(T("msg.upload_confirm_more", names.Count - 8));
         }
 
-        string backupStatus = _chkUploadBackup.Checked
+        string pcBackupStatus = _chkUploadBackup.Checked
             ? (!string.IsNullOrWhiteSpace(_txtUploadBackupDir.Text)
                 ? T("backup.confirm_on", FtpTransferEngine.BuildBackupPreviewFolder(_txtUploadBackupDir.Text.Trim(), GetCurrentBackupSiteLabel()))
                 : T("backup.confirm_unset"))
             : T("backup.confirm_off");
+        string serverArchiveStatus = GetSelectedRemoteArchiveMode() switch
+        {
+            RemoteOldFileArchiveMode.RenameInPlace => T("remote_archive.confirm_rename"),
+            RemoteOldFileArchiveMode.MoveToTrashDir => T("remote_archive.confirm_trash", GetCurrentRemoteArchiveTrashDirOrDefault()),
+            _ => T("remote_archive.confirm_off")
+        };
+        string backupStatus = $"{pcBackupStatus}{Environment.NewLine}{serverArchiveStatus}";
 
         string actualTarget = string.IsNullOrWhiteSpace(_engine.ActiveConnectionDisplay)
             ? _connectedHostLabel
@@ -3040,6 +3483,10 @@ public class MainForm : Form
         {
             return;
         }
+        if (!TryPrepareRemoteArchiveConfig(out var remoteArchiveConfig, effectiveRemoteRoot))
+        {
+            return;
+        }
 
         if (!ConfirmUpload(localPaths, effectiveRemoteRoot))
         {
@@ -3063,7 +3510,8 @@ public class MainForm : Form
                 UpdateBackupCounters,
                 localBaseRootDir: _currentLocalPath,
                 remoteBaseForManifest: effectiveRemoteRoot,
-                priorScanErrors: priorScanErrors);
+                priorScanErrors: priorScanErrors,
+                remoteArchiveConfig: remoteArchiveConfig);
 
             FinishTransfer(T("msg.label_upload"), res);
             await LoadRemoteDirectoryAsync(_currentRemotePath);
@@ -3469,6 +3917,10 @@ public class MainForm : Form
         {
             return;
         }
+        if (!TryPrepareRemoteArchiveConfig(out var remoteArchiveConfig, targetRemotePath))
+        {
+            return;
+        }
 
         if (!ConfirmUpload(localTargets, targetRemotePath))
         {
@@ -3499,7 +3951,8 @@ public class MainForm : Form
                 backupConfig,
                 UpdateBackupCounters,
                 UpdateScanCounters,
-                confirmUnknownTargetsAsync: ConfirmResolvedUnknownTargetsAsync);
+                confirmUnknownTargetsAsync: ConfirmResolvedUnknownTargetsAsync,
+                remoteArchiveConfig: remoteArchiveConfig);
 
             FinishTransfer(T("msg.label_upload"), res);
             await LoadRemoteDirectoryAsync(targetRemotePath);
@@ -3546,9 +3999,28 @@ public class MainForm : Form
         bool hasUpload = retrySnapshot.Any(f => f.Job.IsUpload);
         bool hasDirScan = retrySnapshot.Any(f => f.Job.Kind is TransferJobKind.DirectoryScan or TransferJobKind.MissingLocalPath);
         UploadBackupConfig? backupConfig = null;
+        RemoteOldFileArchiveConfig? remoteArchiveConfig = null;
         if (hasUpload && !TryPrepareUploadBackupConfig(out backupConfig))
         {
             return;
+        }
+        if (hasUpload && !TryPrepareRemoteArchiveConfig(out remoteArchiveConfig))
+        {
+            return;
+        }
+        if (hasUpload && remoteArchiveConfig is { Mode: RemoteOldFileArchiveMode.MoveToTrashDir })
+        {
+            string normTrash = FtpTransferEngine.ValidateAndNormalizeRemoteArchiveTrashDir(remoteArchiveConfig.TrashDirectory);
+            var cyclicRetry = retrySnapshot.FirstOrDefault(f =>
+                f.Job.IsUpload &&
+                !string.IsNullOrWhiteSpace(f.Job.RemotePath) &&
+                (FtpTransferEngine.IsRemotePathUnderDirectory(f.Job.RemotePath, normTrash) ||
+                 FtpTransferEngine.IsRemotePathUnderDirectory(normTrash, f.Job.RemotePath)));
+            if (cyclicRetry != null)
+            {
+                MessageBox.Show(this, T("remote_archive.cyclic_blocked", cyclicRetry.Job.RemotePath, normTrash), "FTPDX", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
         }
 
         SetTransferUiState(true, scanning: hasDirScan);
@@ -3569,7 +4041,8 @@ public class MainForm : Form
                 UpdateScanCounters,
                 localBaseRootDir: _currentLocalPath,
                 remoteBaseForManifest: _currentRemotePath,
-                confirmUnknownTargetsAsync: ConfirmResolvedUnknownTargetsAsync);
+                confirmUnknownTargetsAsync: ConfirmResolvedUnknownTargetsAsync,
+                remoteArchiveConfig: remoteArchiveConfig);
 
             FinishTransfer(T("msg.label_retry"), res);
             LoadLocalDirectory(_currentLocalPath);
@@ -4902,6 +5375,21 @@ public class MainForm : Form
                 {
                     _chkUploadBackup.Checked = b.EnableUploadBackup.Value;
                 }
+                string effectiveTrash = !string.IsNullOrWhiteSpace(b.RemoteArchiveTrashDir)
+                    ? b.RemoteArchiveTrashDir
+                    : (string.IsNullOrWhiteSpace(_settings.RemoteArchiveTrashDir)
+                        ? FtpTransferEngine.DefaultRemoteArchiveTrashDir
+                        : _settings.RemoteArchiveTrashDir);
+                _txtRemoteArchiveTrashDir.Text = effectiveTrash;
+
+                var effectiveMode = b.RemoteOldFileArchiveMode.HasValue && Enum.IsDefined(typeof(RemoteOldFileArchiveMode), b.RemoteOldFileArchiveMode.Value)
+                    ? b.RemoteOldFileArchiveMode.Value
+                    : _settings.RemoteOldFileArchiveMode;
+                int modeIdx = (int)effectiveMode;
+                if (modeIdx >= 0 && modeIdx < _cmbRemoteArchiveMode.Items.Count)
+                {
+                    _cmbRemoteArchiveMode.SelectedIndex = modeIdx;
+                }
             }
             finally
             {
@@ -4941,7 +5429,9 @@ public class MainForm : Form
             InitialRemoteDir = FtpTransferEngine.NormalizeRemotePath(
                 string.IsNullOrWhiteSpace(_txtRemotePath.Text) ? _currentRemotePath : _txtRemotePath.Text),
             EnableUploadBackup = _chkUploadBackup.Checked,
-            UploadBackupDir = _txtUploadBackupDir.Text.Trim()
+            UploadBackupDir = _txtUploadBackupDir.Text.Trim(),
+            RemoteOldFileArchiveMode = GetSelectedRemoteArchiveMode(),
+            RemoteArchiveTrashDir = GetCurrentRemoteArchiveTrashDirOrDefault()
         };
         updatedItem.Password = _txtPass.Text;
 

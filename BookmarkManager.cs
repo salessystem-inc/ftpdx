@@ -34,6 +34,8 @@ public class FtpBookmark
     public string InitialRemoteDir { get; set; } = "/";
     public bool? EnableUploadBackup { get; set; } = null;
     public string UploadBackupDir { get; set; } = "";
+    public RemoteOldFileArchiveMode? RemoteOldFileArchiveMode { get; set; } = null;
+    public string RemoteArchiveTrashDir { get; set; } = "";
 
     [JsonIgnore]
     public string Password

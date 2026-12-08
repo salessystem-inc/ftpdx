@@ -1,3 +1,17 @@
+## [v0.8.0] - 2026-12-08
+
+### Added (Server-side Old File Auto-Archive Before Overwrite — FTP & FTPS)
+- **[Server-side Old File Auto-Archive]** Added 3 configurable modes to automatically preserve overwritten files on the remote server (`FtpTransferEngine.cs`, `MainForm.cs`, `AppSettings.cs`, `BookmarkManager.cs`):
+  - **Off (default)**: Standard atomic overwrite without keeping old files on the server.
+  - **Rename in place (`RenameInPlace`)**: Renames existing files to `<filename>.YYYYMMDD_HHMMSS.bak` (with `_2.bak` collision numbering and 240-char cap) before placing the new file.
+  - **Move to server trash (`MoveToTrashDir`)**: Moves existing files into a configured trash folder (default `/.ftpdx_trash`) preserving batch timestamp and original folder hierarchy (e.g., `/.ftpdx_trash/20261208_195730/public_html/index.php`).
+- **[Safety & Recovery Integration]**:
+  - Automatically bypasses direct overwrite rename when archiving an existing file, rolls back cleanly from the archived path on swap failure, and protects user archive files from deletion during `Swapped` crash auto-recovery (`IsManagedInternalOldTempPath`) while keeping `UploadJournalDocument` SchemaVersion=3 intact.
+  - Strictly validates trash paths (blocking `/`, `..`, `\`, control chars), blocks recursive uploads into the trash directory, and prevents concurrent archive path collisions across parallel workers.
+- **[UI/UX & Persistence]**:
+  - Added compact action-bar controls (mode dropdown, trash folder field, Options dialog with live destination preview and instant validation, and one-click Trash folder navigation), Command menu entries, Upload confirmation status display, per-bookmark & app-wide persistence, and full JA/EN localization.
+- **[Tests]** Added 10 `[Fact]` tests (bringing `SafetyAndRecoveryTests.cs` to 163 `[Fact]` + 12 `[Theory]` = 274 test cases).
+
 ## [v0.7.32] - 2026-12-08
 
 ### Security & Critical Fixes (P1: 1 Finding)

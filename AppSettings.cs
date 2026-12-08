@@ -22,6 +22,8 @@ public class AppSettings
     public bool AlwaysOverwriteOnUpload { get; set; } = false;
     public bool EnableUploadBackup { get; set; } = false;
     public string UploadBackupDir { get; set; } = "";
+    public RemoteOldFileArchiveMode RemoteOldFileArchiveMode { get; set; } = RemoteOldFileArchiveMode.Off;
+    public string RemoteArchiveTrashDir { get; set; } = FtpTransferEngine.DefaultRemoteArchiveTrashDir;
 }
 
 public static class AppSettingsManager
@@ -70,6 +72,14 @@ public static class AppSettingsManager
             if (loaded.UploadBackupDir == null)
             {
                 loaded.UploadBackupDir = "";
+            }
+            if (!Enum.IsDefined(typeof(RemoteOldFileArchiveMode), loaded.RemoteOldFileArchiveMode))
+            {
+                loaded.RemoteOldFileArchiveMode = RemoteOldFileArchiveMode.Off;
+            }
+            if (string.IsNullOrWhiteSpace(loaded.RemoteArchiveTrashDir))
+            {
+                loaded.RemoteArchiveTrashDir = FtpTransferEngine.DefaultRemoteArchiveTrashDir;
             }
             return loaded;
         }
