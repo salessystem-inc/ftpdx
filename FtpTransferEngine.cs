@@ -1550,6 +1550,29 @@ internal static class DownloadPathOwnershipMap
         }
     }
 
+    /// <summary>
+    /// P1-01 (v0.9.3): v0.9.0 が download_path_map.json / WAL へ保存した旧形式 S3 (5フィールド) /
+    /// WebDAV (4フィールド) の SourceKey を検出し、新形式の正規 SourceKey へ無損失・冪等移行する。
+    /// </summary>
+    internal static bool TryMigrateLegacyV090MultiProtocolSourceKey(string? rawSourceKey, out string migratedSourceKey)
+    {
+        migratedSourceKey = rawSourceKey ?? "";
+        if (!TrySplitSourceKey(rawSourceKey, out string rk, out string remotePath))
+        {
+            return false;
+        }
+        if (!UploadRecoveryJournal.TryParseLegacyV090MultiProtocolResourceKey(rk, out string newRk, out string pathPrefix, out _))
+        {
+            return false;
+        }
+        string exact = FtpTransferEngine.ValidateExactRemotePath(remotePath);
+        string expandedPath = string.IsNullOrEmpty(pathPrefix) || pathPrefix == "/"
+            ? exact
+            : (exact == "/" ? pathPrefix : $"{pathPrefix}{exact}");
+        migratedSourceKey = BuildSourceKey(newRk, expandedPath);
+        return !string.Equals(migratedSourceKey, rawSourceKey, StringComparison.Ordinal);
+    }
+
     private static Dictionary<string, DownloadOwnershipEntry> CanonicalizeEntriesSafely(
         IReadOnlyDictionary<string, DownloadOwnershipEntry> sourceEntries,
         out bool anyKeyChanged)
@@ -1560,11 +1583,23 @@ internal static class DownloadPathOwnershipMap
         foreach (var kv in sourceEntries)
         {
             string rawKey = kv.Key;
+            string srcKey = kv.Value.SourceKey;
+            if (TryMigrateLegacyV090MultiProtocolSourceKey(srcKey, out string migratedSrc))
+            {
+                srcKey = migratedSrc;
+                anyKeyChanged = true;
+            }
+            string prevSrcKey = kv.Value.PreviousSourceKey;
+            if (TryMigrateLegacyV090MultiProtocolSourceKey(prevSrcKey, out string migratedPrev))
+            {
+                prevSrcKey = migratedPrev;
+                anyKeyChanged = true;
+            }
             var incoming = new DownloadOwnershipEntry
             {
-                SourceKey = kv.Value.SourceKey,
+                SourceKey = srcKey,
                 Confirmed = kv.Value.Confirmed,
-                PreviousSourceKey = kv.Value.PreviousSourceKey
+                PreviousSourceKey = prevSrcKey
             };
 
             string canonKey;
@@ -4988,11 +5023,18 @@ public class FtpTransferEngine : IAsyncDisposable
         return null;
     }
 
+    public IReadOnlyList<UnsupportedRemoteEntry> LastBrowseUnsupportedEntries { get; private set; } = Array.Empty<UnsupportedRemoteEntry>();
+
     public Task<FtpListItem[]> ListDirectoryAsync(string remotePath, CancellationToken ct)
     {
         string exact = ValidateExactRemotePath(remotePath);
         return ExecuteBrowseReadWithAutoReconnectAsync(
-            c => c.GetListingAsync(exact, FtpListOption.Auto, ct), ct);
+            async c =>
+            {
+                var items = await c.GetListingAsync(exact, FtpListOption.Auto, ct);
+                LastBrowseUnsupportedEntries = c.LastListingUnsupportedEntries;
+                return items;
+            }, ct);
     }
 
     public Task<bool> CreateDirectoryAsync(string remotePath, CancellationToken ct)
@@ -6972,6 +7014,47 @@ public class FtpTransferEngine : IAsyncDisposable
         return dlRes;
     }
 
+    internal static void RecordUnsupportedListingEntriesAsScanErrors(
+        IReadOnlyList<UnsupportedRemoteEntry> unsupportedEntries,
+        string currentPath,
+        string localBaseDir,
+        string filterFoldersCsv,
+        bool insideTargetFolder,
+        string siteKey,
+        FtpConnectionInfo connInfo,
+        string sessionId,
+        List<FailedTransferItem> scanErrors,
+        Action<string> log,
+        bool filterEnabled = false)
+    {
+        if (unsupportedEntries == null || unsupportedEntries.Count == 0) return;
+        foreach (var u in unsupportedEntries)
+        {
+            // フォルダ抽出フィルタ有効時かつ対象フォルダ外の場合、通常ファイルは元来取得対象外だが、
+            // 仮想フォルダプレフィックスは配下に抽出対象フォルダを含み得るため未対応エラーとして計上する。
+            if (filterEnabled && !insideTargetFolder && !u.IsDirectoryPrefix) continue;
+            string msg = $"未対応の S3 キーのため取得対象から除外しました ({u.Reason}): {u.RawKey}";
+            log($"[未対応キー警告] {currentPath}: {u.RawKey} ({u.Reason})");
+            scanErrors.Add(new FailedTransferItem(
+                new TransferJob(
+                    RemotePath: "/" + u.RawKey.TrimStart('/'),
+                    LocalPath: localBaseDir,
+                    Size: 0,
+                    IsUpload: false,
+                    Kind: u.IsDirectoryPrefix ? TransferJobKind.DirectoryScan : TransferJobKind.FileTransfer,
+                    LocalBaseDir: localBaseDir,
+                    FilterFoldersCsv: filterFoldersCsv,
+                    InsideTargetFolder: insideTargetFolder),
+                ErrorMessage: msg,
+                FailedAt: DateTime.Now,
+                SiteKey: siteKey,
+                Host: connInfo.Host,
+                Port: connInfo.Port,
+                User: connInfo.User,
+                SessionId: sessionId));
+        }
+    }
+
     private static async Task ScanRecursiveAsync(
         DisposableConnectionHolder<IRemoteStorageClient> clientHolder,
         FtpConnectionInfo connInfo,
@@ -7013,6 +7096,7 @@ public class FtpTransferEngine : IAsyncDisposable
         onScanProgress(jobs.Count, currentPath);
 
         FtpListItem[]? items = null;
+        IReadOnlyList<UnsupportedRemoteEntry> unsupportedEntries = Array.Empty<UnsupportedRemoteEntry>();
         for (int attempt = 0; attempt < 3; attempt++)
         {
             try
@@ -7026,6 +7110,7 @@ public class FtpTransferEngine : IAsyncDisposable
                     await ConnectClientAsync(clientHolder.Current, connInfo, profile, ct, lockedEncryptionMode);
                 }
                 items = await clientHolder.Current.GetListingAsync(currentPath, FtpListOption.Auto, ct);
+                unsupportedEntries = clientHolder.Current.LastListingUnsupportedEntries;
                 break;
             }
             catch (OperationCanceledException)
@@ -7034,6 +7119,28 @@ public class FtpTransferEngine : IAsyncDisposable
             }
             catch (Exception ex)
             {
+                var authEx = FindRemoteAuthenticationException(ex);
+                if (authEx != null)
+                {
+                    string msg = $"認証エラー: {authEx.Message}";
+                    log($"[探索エラー・認証] {currentPath}: {authEx.Message}");
+                    scanErrors.Add(new FailedTransferItem(
+                        new TransferJob(currentPath, localBaseDir, 0, false, TransferJobKind.DirectoryScan, localBaseDir, filterFoldersCsv, InsideTargetFolder: insideTargetFolder),
+                        msg, DateTime.Now, siteKey, connInfo.Host, connInfo.Port, connInfo.User, sessionId));
+                    return;
+                }
+
+                var rejEx = FindRemoteProtocolRejectionException(ex);
+                if (rejEx != null)
+                {
+                    string msg = $"{rejEx.StatusCode}: フォルダアクセス不可 ({rejEx.Message})";
+                    log($"[探索エラー {rejEx.StatusCode}] {currentPath}: {rejEx.Message}");
+                    scanErrors.Add(new FailedTransferItem(
+                        new TransferJob(currentPath, localBaseDir, 0, false, TransferJobKind.DirectoryScan, localBaseDir, filterFoldersCsv, InsideTargetFolder: insideTargetFolder),
+                        msg, DateTime.Now, siteKey, connInfo.Host, connInfo.Port, connInfo.User, sessionId));
+                    return;
+                }
+
                 var ftpEx = FindFtpCommandException(ex);
                 if (ftpEx?.CompletionCode == "550")
                 {
@@ -7065,6 +7172,20 @@ public class FtpTransferEngine : IAsyncDisposable
         }
 
         if (items == null) return;
+
+        // P2-03 (v0.9.3): S3 の連続スラッシュ等を含む未対応キーを無言除外せず、未取得・失敗として集計しログへ警告する
+        RecordUnsupportedListingEntriesAsScanErrors(
+            unsupportedEntries,
+            currentPath,
+            localBaseDir,
+            filterFoldersCsv,
+            insideTargetFolder,
+            siteKey,
+            connInfo,
+            sessionId,
+            scanErrors,
+            log,
+            filterEnabled);
 
         foreach (var item in items)
         {

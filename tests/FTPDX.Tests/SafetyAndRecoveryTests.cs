@@ -9578,6 +9578,9 @@ public sealed class SafetyAndRecoveryTests : IDisposable
         Assert.Single(detailed404);
         Assert.Equal(404, detailed404[0].ResponseStatusCode);
         Assert.False(detailed404[0].HasKnownResourceType);
+        Assert.False(detailed404[0].IsResourceNotFound);
+        Assert.Equal(RemoteFileExistence.Unknown, WebDavRemoteStorageClient.ClassifySinglePropfindFileExistence(detailed404[0]));
+        Assert.Equal(RemoteDirectoryExistence.Unknown, WebDavRemoteStorageClient.ClassifySinglePropfindDirectoryExistence(detailed404[0]));
 
         // 3) PROPFIND 200 OK missing resourcetype & getcontentlength MUST mark HasKnownResourceType=false & HasKnownContentLength=false (NOT 0-byte regular file!)
         string missingAttrsXml = """
@@ -10033,6 +10036,281 @@ public sealed class SafetyAndRecoveryTests : IDisposable
         var exactSelf = items.Single(x => x.IsExactRequestedSelf);
         Assert.Equal("/App", exactSelf.ListItem.FullName);
         Assert.Equal(99L, exactSelf.ListItem.Size);
+    }
+
+    [Fact]
+    public void RecoveryJournal_MigratesLegacyV090S3AndWebDavEntriesWithHashVerificationAndPreservesLockProtection()
+    {
+        // P1-01 (v0.9.3): Write an authentic v0.9.0 SchemaVersion=3 recovery_journal.json on disk
+        // with bucket-embedded S3 ResourceKey (5 fields) and basePath-embedded WebDAV ResourceKey (4 fields),
+        // valid EntriesSha256, and generation sidecar, then load via v0.9.3!
+        var s3Pinned = new FtpConnectionInfo("s3.ap-northeast-1.amazonaws.com", 443, "AKIA_V090", "sec", EncryptionOption.AmazonS3, S3Bucket: "prod", S3Region: "ap-northeast-1");
+        var s3Root = new FtpConnectionInfo("s3.ap-northeast-1.amazonaws.com", 443, "AKIA_V090", "sec", EncryptionOption.AmazonS3, S3Bucket: "", S3Region: "ap-northeast-1");
+        var davA = new FtpConnectionInfo("dav.example.com", 443, "alice", "pw", EncryptionOption.WebDavHttps, WebDavBasePath: "/dav");
+        var davB = new FtpConnectionInfo("dav.example.com", 443, "alice", "pw", EncryptionOption.WebDavHttps, WebDavBasePath: "/dav/app");
+
+        string v090S3ResKey = "s3:https:31:s3.ap-northeast-1.amazonaws.com|443|14:ap-northeast-1|4:prod|9:AKIA_V090";
+        string v090DavResKey = "webdav:https:15:dav.example.com|443|4:/dav|5:alice";
+
+        var legacyEntries = new List<UploadJournalEntry>
+        {
+            new()
+            {
+                Id = "v090-s3-pending",
+                ResourceKey = v090S3ResKey,
+                SiteKey = $"{v090S3ResKey}|7",
+                Host = s3Pinned.Host,
+                Port = 443,
+                User = s3Pinned.User,
+                RemotePath = "/app/config.json",
+                TempRemotePath = "/app/config.json.ftpdxtmp_1111",
+                OldRemotePath = "/.ftpdx_trash/20261209/app/config.json",
+                StagedCurrentMainRemotePath = "/app/config.json.ftpdxcur_1111",
+                StagedCurrentMainHistory = new List<string> { "/app/config.json.ftpdxcur_0000" },
+                State = UploadJournalState.ManualReviewRequired,
+                OwnerProcessId = 0,
+                UpdatedAtUtc = "2026-12-09T00:00:00.0000000Z"
+            },
+            new()
+            {
+                Id = "v090-dav-pending",
+                ResourceKey = v090DavResKey,
+                SiteKey = $"{v090DavResKey}|5",
+                Host = davA.Host,
+                Port = 443,
+                User = davA.User,
+                RemotePath = "/app/index.php",
+                TempRemotePath = "/app/index.php.ftpdxtmp_2222",
+                OldRemotePath = "/app/index.php.20261209.bak",
+                State = UploadJournalState.ManualReviewRequired,
+                OwnerProcessId = 0,
+                UpdatedAtUtc = "2026-12-09T00:00:00.0000000Z"
+            }
+        };
+
+        var jsonOpts = new JsonSerializerOptions { WriteIndented = true };
+        string entriesJson = JsonSerializer.Serialize(legacyEntries, jsonOpts);
+        string sha = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(entriesJson))).ToLowerInvariant();
+        var legacyDoc = new UploadJournalDocument
+        {
+            SchemaVersion = UploadJournalDocument.CurrentSchemaVersion,
+            Generation = 5,
+            UpdatedAtUtc = "2026-12-09T00:00:00.0000000Z",
+            EntriesSha256 = sha,
+            Entries = legacyEntries
+        };
+        Directory.CreateDirectory(Path.GetDirectoryName(UploadRecoveryJournal.JournalPath)!);
+        File.WriteAllText(UploadRecoveryJournal.JournalPath, JsonSerializer.Serialize(legacyDoc, jsonOpts), new UTF8Encoding(false));
+        File.WriteAllText(UploadRecoveryJournal.GenerationSidecarPath, "5", new UTF8Encoding(false));
+
+        // 1) Loading via new S3 ResourceKey (both pinned & root mode) MUST find and migrate the v0.9.0 entry!
+        string newS3ResKey = FtpTransferEngine.BuildResourceKey(s3Pinned);
+        Assert.Equal(newS3ResKey, FtpTransferEngine.BuildResourceKey(s3Root));
+        var s3Loaded = UploadRecoveryJournal.LoadForResourceStrict(newS3ResKey);
+        Assert.Single(s3Loaded);
+        Assert.Equal("v090-s3-pending", s3Loaded[0].Id);
+        Assert.Equal(newS3ResKey, s3Loaded[0].ResourceKey);
+        Assert.Equal("/prod/app/config.json", s3Loaded[0].RemotePath);
+        Assert.Equal("/prod/app/config.json.ftpdxtmp_1111", s3Loaded[0].TempRemotePath);
+        Assert.Equal("/prod/.ftpdx_trash/20261209/app/config.json", s3Loaded[0].OldRemotePath);
+        Assert.Equal("/prod/app/config.json.ftpdxcur_1111", s3Loaded[0].StagedCurrentMainRemotePath);
+        Assert.Equal("/prod/app/config.json.ftpdxcur_0000", s3Loaded[0].StagedCurrentMainHistory[0]);
+
+        // 2) Loading via new WebDAV ResourceKey MUST find the migrated entry with /dav/app/index.php
+        string newDavResKey = FtpTransferEngine.BuildResourceKey(davB);
+        var davLoaded = UploadRecoveryJournal.LoadForResourceStrict(newDavResKey);
+        Assert.Single(davLoaded);
+        Assert.Equal("v090-dav-pending", davLoaded[0].Id);
+        Assert.Equal("/dav/app/index.php", davLoaded[0].RemotePath);
+        Assert.Equal("/dav/app/index.php.ftpdxtmp_2222", davLoaded[0].TempRemotePath);
+        Assert.Equal("/dav/app/index.php.20261209.bak", davLoaded[0].OldRemotePath);
+
+        // 3) Exclusion lock MUST block new uploads to the same file from BOTH S3 root mode & WebDAV /dav/app!
+        Assert.NotNull(UploadRecoveryJournal.FindBlockingEntryForResourcePath(
+            FtpTransferEngine.BuildResourceKey(s3Root),
+            FtpTransferEngine.ToCanonicalRemotePath(s3Root, "/prod/app/config.json")));
+        Assert.NotNull(UploadRecoveryJournal.FindBlockingEntryForResourcePath(
+            FtpTransferEngine.BuildResourceKey(davB),
+            FtpTransferEngine.ToCanonicalRemotePath(davB, "/index.php")));
+
+        // 4) Migration MUST be idempotent (re-loading never double-prepends /prod or /dav!)
+        var s3Reloaded = UploadRecoveryJournal.LoadForResourceStrict(newS3ResKey);
+        Assert.Equal("/prod/app/config.json", s3Reloaded[0].RemotePath);
+        var davReloaded = UploadRecoveryJournal.LoadForResourceStrict(newDavResKey);
+        Assert.Equal("/dav/app/index.php", davReloaded[0].RemotePath);
+
+        UploadRecoveryJournal.RemoveStrict("v090-s3-pending");
+        UploadRecoveryJournal.RemoveStrict("v090-dav-pending");
+    }
+
+    [Fact]
+    public void WebDavPropfind_DistinguishesPropertyLevel404UnknownFromResourceLevel404NotFound()
+    {
+        // P2-02 (v0.9.3):
+        // Case A: Property-level 404 inside <d:propstat> -> resource may exist, MUST return Unknown (NEVER NotFound!)
+        string prop404Xml = """
+            <?xml version="1.0" encoding="utf-8"?>
+            <d:multistatus xmlns:d="DAV:">
+              <d:response>
+                <d:href>/dav/existing.dat</d:href>
+                <d:propstat>
+                  <d:prop><d:resourcetype/><d:getcontentlength/></d:prop>
+                  <d:status>HTTP/1.1 404 Not Found</d:status>
+                </d:propstat>
+              </d:response>
+            </d:multistatus>
+            """;
+        var propItems = WebDavRemoteStorageClient.ParsePropfindDetailedXml(prop404Xml, "/dav", "/existing.dat", includeSelf: true);
+        Assert.Single(propItems);
+        Assert.False(propItems[0].IsResourceNotFound);
+        Assert.Equal(RemoteFileExistence.Unknown, WebDavRemoteStorageClient.ClassifySinglePropfindFileExistence(propItems[0]));
+        Assert.Equal(RemoteDirectoryExistence.Unknown, WebDavRemoteStorageClient.ClassifySinglePropfindDirectoryExistence(propItems[0]));
+
+        // Case B: Resource-level 404 directly on <d:response><d:status> -> resource genuinely absent -> NotFound!
+        string resource404Xml = """
+            <?xml version="1.0" encoding="utf-8"?>
+            <d:multistatus xmlns:d="DAV:">
+              <d:response>
+                <d:href>/dav/absent.dat</d:href>
+                <d:status>HTTP/1.1 404 Not Found</d:status>
+              </d:response>
+            </d:multistatus>
+            """;
+        var resItems = WebDavRemoteStorageClient.ParsePropfindDetailedXml(resource404Xml, "/dav", "/absent.dat", includeSelf: true);
+        Assert.Single(resItems);
+        Assert.True(resItems[0].IsResourceNotFound);
+        Assert.Equal(RemoteFileExistence.NotFound, WebDavRemoteStorageClient.ClassifySinglePropfindFileExistence(resItems[0]));
+        Assert.Equal(RemoteDirectoryExistence.NotFound, WebDavRemoteStorageClient.ClassifySinglePropfindDirectoryExistence(resItems[0]));
+    }
+
+    [Fact]
+    public void S3UnsupportedKeys_ReportedExplicitlyInListingAndAggregatedAsScanErrorsInBatchDownload()
+    {
+        // P2-03 (v0.9.3):
+        string xml = """
+            <ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+              <Name>prod</Name>
+              <IsTruncated>false</IsTruncated>
+              <CommonPrefixes><Prefix>data/</Prefix></CommonPrefixes>
+              <CommonPrefixes><Prefix>data//</Prefix></CommonPrefixes>
+              <Contents><Key>data//hidden.csv</Key><Size>12</Size><LastModified>2026-12-09T00:00:00.000Z</LastModified></Contents>
+              <Contents><Key>normal.csv</Key><Size>34</Size><LastModified>2026-12-09T00:00:00.000Z</LastModified></Contents>
+            </ListBucketResult>
+            """;
+        var (items, unsupported, _, _) = S3RemoteStorageClient.ParseListObjectsV2XmlDetailed(xml, "prod", "", includeBucketInFullName: false);
+        Assert.Equal(2, items.Count);
+        Assert.Equal(2, unsupported.Count);
+        Assert.Contains(unsupported, u => u.RawKey == "data//" && u.IsDirectoryPrefix);
+        Assert.Contains(unsupported, u => u.RawKey == "data//hidden.csv" && !u.IsDirectoryPrefix);
+
+        // Batch download scan error aggregation MUST record every unsupported key as FailedTransferItem + log warning!
+        var conn = new FtpConnectionInfo("s3.ap-northeast-1.amazonaws.com", 443, "AKIA1", "sec", EncryptionOption.AmazonS3, S3Bucket: "prod");
+        var scanErrors = new List<FailedTransferItem>();
+        var logs = new List<string>();
+        FtpTransferEngine.RecordUnsupportedListingEntriesAsScanErrors(
+            unsupported, "/", _tempRoot, "", insideTargetFolder: true,
+            FtpTransferEngine.BuildSiteKey(conn), conn, "sess_p203_warn", scanErrors, logs.Add);
+
+        Assert.Equal(2, scanErrors.Count);
+        Assert.Equal(2, logs.Count);
+        Assert.Contains(scanErrors, e => e.Job.RemotePath == "/data//hidden.csv" && e.Job.Kind == TransferJobKind.FileTransfer);
+        Assert.Contains(scanErrors, e => e.Job.RemotePath == "/data//" && e.Job.Kind == TransferJobKind.DirectoryScan);
+    }
+
+    [Fact]
+    public void S3BatchDelete_PreValidatesAllKeysBeforeDeletingAnyObject()
+    {
+        // P2-03 (v0.9.3): DeleteDirectoryAsync MUST reject the entire batch upfront if any child key is unsupported!
+        var validKeys = S3RemoteStorageClient.ValidateS3KeysForBatchDelete("prod", new[] { "dir/a.txt", "dir/b.txt", "dir/a.txt" });
+        Assert.Equal(2, validKeys.Count);
+
+        var ex = Assert.Throws<RemoteProtocolRejectionException>(() =>
+            S3RemoteStorageClient.ValidateS3KeysForBatchDelete("prod", new[] { "dir/ok.txt", "dir//bad.txt" }));
+        Assert.Equal("400", ex.StatusCode);
+    }
+
+    [Fact]
+    public void DownloadOwnershipMap_MigratesLegacyV090S3AndWebDavSourceKeysToCanonicalFormatIdempotently()
+    {
+        // v0.9.3 audit fix (P1): Upgrading from v0.9.0 must also migrate download_path_map.json SourceKeys
+        // so re-downloading S3 (bucket-pinned) or WebDAV (basePath) files reuses folders and skips same-size cleanly!
+        string dlRoot = Path.Combine(_tempRoot, "v093_legacy_dl_map_mig");
+        Directory.CreateDirectory(dlRoot);
+
+        var s3Pinned = new FtpConnectionInfo("s3.ap-northeast-1.amazonaws.com", 443, "AKIA_V090", "sec", EncryptionOption.AmazonS3, S3Bucket: "prod", S3Region: "ap-northeast-1");
+        string v090S3Rk = "s3:https:31:s3.ap-northeast-1.amazonaws.com|443|14:ap-northeast-1|4:prod|9:AKIA_V090";
+        string legacyS3SrcKey = DownloadPathOwnershipMap.BuildSourceKey(v090S3Rk, "/app/config.json");
+
+        string localFile = Path.Combine(dlRoot, "app", "config.json");
+        Directory.CreateDirectory(Path.GetDirectoryName(localFile)!);
+        File.WriteAllText(localFile, "S3_V090_DATA", new UTF8Encoding(false));
+
+        // Simulate v0.9.0 writing download_path_map.json with legacy 5-field S3 ResourceKey + virtual path
+        string tmpSeed = Path.Combine(dlRoot, "seed.tmp");
+        File.WriteAllText(tmpSeed, "S3_V090_DATA", new UTF8Encoding(false));
+        DownloadPathOwnershipMap.CommitDownloadedFileAtomically(
+            dlRoot, localFile, "/app/config.json", v090S3Rk, wasTransformed: false,
+            (dest, allowOv) => File.Move(tmpSeed, dest, overwrite: true),
+            candidateExistedBeforeDownload: false);
+
+        // Force full reload (simulating restart after upgrading to v0.9.3)
+        DownloadPathOwnershipMap.InvalidateInMemoryCache();
+        var idx = DownloadPathOwnershipMap.LoadSnapshotIndexStrict();
+
+        string newS3Rk = FtpTransferEngine.BuildResourceKey(s3Pinned);
+        string canonicalRemote = FtpTransferEngine.ToCanonicalRemotePath(s3Pinned, "/app/config.json");
+        string expectedNewSrcKey = DownloadPathOwnershipMap.BuildSourceKey(newS3Rk, canonicalRemote);
+        Assert.NotEqual(legacyS3SrcKey, expectedNewSrcKey);
+
+        string normLocal = DownloadPathOwnershipMap.NormalizeLocalKey(localFile);
+        Assert.True(idx.Entries.TryGetValue(normLocal, out var migratedEntry));
+        Assert.Equal(expectedNewSrcKey, migratedEntry!.SourceKey);
+        Assert.True(migratedEntry.Confirmed);
+
+        // Same-size skip & collision resolution MUST recognize migrated ownership without aliasing!
+        var reJob = new TransferJob("/app/config.json", localFile, 12, IsUpload: false, LocalBaseDir: dlRoot);
+        var resolved = FtpTransferEngine.DeduplicateAndResolveDownloadCollisions(new List<TransferJob> { reJob }, null, newS3Rk, idx, s3Pinned);
+        Assert.Equal(localFile, resolved[0].LocalPath);
+        Assert.True(FtpTransferEngine.IsSameSizeLocalFile(resolved[0], skipSameSize: true, newS3Rk, idx, canonicalRemote));
+
+        // Second reload is idempotent (no double /prod/prod)
+        DownloadPathOwnershipMap.InvalidateInMemoryCache();
+        var idx2 = DownloadPathOwnershipMap.LoadSnapshotIndexStrict();
+        Assert.Equal(expectedNewSrcKey, idx2.Entries[normLocal].SourceKey);
+    }
+
+    [Fact]
+    public void S3BatchDelete_RejectsTrailingDoubleSlashFolderMarkerAndLeadingSlashKeys()
+    {
+        // v0.9.3 audit fix (P2): Folder marker "data//" (whose k[..^1] is "data/") and "/leading.txt" MUST be rejected!
+        var exDoubleMarker = Assert.Throws<RemoteProtocolRejectionException>(() =>
+            S3RemoteStorageClient.ValidateS3KeysForBatchDelete("prod", new[] { "data/ok.txt", "data//" }));
+        Assert.Equal("400", exDoubleMarker.StatusCode);
+
+        var exLeading = Assert.Throws<RemoteProtocolRejectionException>(() =>
+            S3RemoteStorageClient.ValidateS3KeysForBatchDelete("prod", new[] { "/leading.txt" }));
+        Assert.Equal("400", exLeading.StatusCode);
+    }
+
+    [Fact]
+    public void S3UnsupportedKeys_FilterModeSkipsOutOfScopeFileWarningsWhileKeepingDirectoryPrefixWarnings()
+    {
+        // v0.9.3 audit fix (P2): When folder filter is active and we are outside target folders,
+        // unsupported files outside target folders are skipped, while unsupported prefixes (which could contain target folders) ARE reported!
+        var conn = new FtpConnectionInfo("s3.ap-northeast-1.amazonaws.com", 443, "AKIA1", "sec", EncryptionOption.AmazonS3, S3Bucket: "prod");
+        var unsupported = new List<UnsupportedRemoteEntry>
+        {
+            new("data//", IsDirectoryPrefix: true, "double slash prefix"),
+            new("root//ignored.csv", IsDirectoryPrefix: false, "double slash file")
+        };
+        var scanErrors = new List<FailedTransferItem>();
+        FtpTransferEngine.RecordUnsupportedListingEntriesAsScanErrors(
+            unsupported, "/", _tempRoot, "images", insideTargetFolder: false,
+            FtpTransferEngine.BuildSiteKey(conn), conn, "sess_filter_unsup", scanErrors, _ => { }, filterEnabled: true);
+
+        Assert.Single(scanErrors);
+        Assert.Equal("/data//", scanErrors[0].Job.RemotePath);
+        Assert.Equal(TransferJobKind.DirectoryScan, scanErrors[0].Job.Kind);
     }
 }
 

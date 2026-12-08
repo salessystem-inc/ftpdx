@@ -15,7 +15,7 @@ namespace FTPDX;
 
 public class MainForm : Form
 {
-    private const string AppVersion = "v0.9.2";
+    private const string AppVersion = "v0.9.3";
 
     private readonly FtpTransferEngine _engine = new();
     private CancellationTokenSource? _transferCts;
@@ -162,7 +162,7 @@ public class MainForm : Form
     private readonly Button _btnDisconnect;
     private readonly Label _lblConnBadge = new() { AutoSize = true, Anchor = AnchorStyles.Left };
 
-    // v0.9.2: プロトコル専用オプションバー（FTP/FTPS時は非表示、SFTP/WebDAV/S3選択時のみ表示）
+    // v0.9.3: プロトコル専用オプションバー（FTP/FTPS時は非表示、SFTP/WebDAV/S3選択時のみ表示）
     private FlowLayoutPanel _protocolBar = null!;
     private Label _lblSftpKey = null!;
     private readonly TextBox _txtSftpKeyPath = new() { Width = 240, Anchor = AnchorStyles.Left };
@@ -804,7 +804,7 @@ public class MainForm : Form
         _lblConnBadge.Margin = new Padding(10, 4, 8, 4);
         _themedChecks.Add(_chkAllowInvalidCert);
 
-        // 1.5段目 (v0.9.2): プロトコル専用オプションバー（SFTP / WebDAV / Amazon S3 選択時のみ展開）
+        // 1.5段目 (v0.9.3): プロトコル専用オプションバー（SFTP / WebDAV / Amazon S3 選択時のみ展開）
         _protocolBar = new FlowLayoutPanel
         {
             Dock = DockStyle.Top,
@@ -1555,7 +1555,7 @@ public class MainForm : Form
         ThemeManager.StyleButton(_btnUploadBackupBrowse, _theme);
         ThemeManager.StyleButton(_btnUploadBackupOpen, _theme);
 
-        // v0.9.2: サーバー側旧ファイル自動保存 UI 状態同期
+        // v0.9.3: サーバー側旧ファイル自動保存 UI 状態同期
         var archMode = GetSelectedRemoteArchiveMode();
         bool isTrashMode = archMode == RemoteOldFileArchiveMode.MoveToTrashDir;
         bool remoteReady = IsRemoteViewBoundToActiveSession();
@@ -1963,7 +1963,7 @@ public class MainForm : Form
     }
 
     /// <summary>
-    /// P1-01 / P2-02 (v0.9.2): Web公開フォルダにおける旧ファイル（.bak / 公開ルート内ごみ箱）の情報漏洩・意図しない実行リスクを
+    /// P1-01 / P2-02 (v0.9.3): Web公開フォルダにおける旧ファイル（.bak / 公開ルート内ごみ箱）の情報漏洩・意図しない実行リスクを
     /// FTP接続先(ResourceKey)・退避先パス（大文字小文字区別）単位で明示確認し、異なるサーバーへ確認結果を引き継がない。
     /// </summary>
     private bool EnsureRemoteArchiveSecurityAcknowledged(
@@ -2218,7 +2218,7 @@ public class MainForm : Form
                 try
                 {
                     string normTrash = FtpTransferEngine.ValidateAndNormalizeRemoteArchiveTrashDir(txtTrash.Text);
-                    // v0.9.2: ごみ箱フォルダ自体を閲覧中に設定画面を開いた場合でも誤ってエラー扱いにならないよう、
+                    // v0.9.3: ごみ箱フォルダ自体を閲覧中に設定画面を開いた場合でも誤ってエラー扱いにならないよう、
                     // プレビュー用のサンプルパスのみ退避フォルダ外のパスへ自動フォールバックする
                     string previewSample = sampleRemoteFile;
                     if (FtpTransferEngine.IsRemotePathUnderDirectory(previewSample, normTrash) ||
@@ -2489,6 +2489,7 @@ public class MainForm : Form
                 _btnDisconnect.Enabled = false;
                 _sslConn.Text = T("conn.ssl_disconnected");
                 _sslHost.Text = "";
+                _sslHint.Text = T("status.hint");
                 break;
         }
         SyncActionMenuStates();
@@ -3493,6 +3494,19 @@ public class MainForm : Form
             _txtRemotePath.Text = target;
             RenderRemoteList();
             SyncActionMenuStates();
+
+            var unsupported = _engine.LastBrowseUnsupportedEntries;
+            if (unsupported.Count > 0)
+            {
+                string sample = string.Join(", ", unsupported.Take(3).Select(u => u.RawKey));
+                if (unsupported.Count > 3) sample += $" (+{unsupported.Count - 3})";
+                EnqueueLog(T("s3.unsupported_keys_skipped_log", target, unsupported.Count, sample, unsupported[0].Reason));
+                _sslHint.Text = T("s3.unsupported_keys_skipped_status", unsupported.Count, sample);
+            }
+            else
+            {
+                _sslHint.Text = T("status.hint");
+            }
         }
         catch (Exception ex)
         {

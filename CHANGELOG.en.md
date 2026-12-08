@@ -1,3 +1,20 @@
+## [v0.9.3] - 2026-12-09
+
+### Security & Critical Fixes (1 P1 Fix)
+- **[P1-01] Automatic, tamper-verified migration for legacy v0.9.0 S3 & WebDAV recovery journals and download ownership maps (`UploadRecoveryJournal.cs`, `FtpTransferEngine.cs`)**:
+  - Added `TryParseLegacyV090MultiProtocolResourceKey` and `MigrateLegacyV090MultiProtocolEntryInPlace` to detect legacy v0.9.0 S3 (5-field bucket-embedded) and WebDAV (4-field basePath-embedded) `ResourceKey` records.
+  - After passing full SHA-256 and generation anti-rollback checks inside the cross-process mutex, automatically expands bucket/basePath prefixes across all entry paths (`RemotePath`, `SecondaryRemotePath`, `TempRemotePath`, `OldRemotePath`, `StagedCurrentMainRemotePath`, `StagedCurrentMainHistory`) and persists the upgraded format idempotently.
+  - Also added `DownloadPathOwnershipMap.TryMigrateLegacyV090MultiProtocolSourceKey` to automatically migrate v0.9.0 S3/WebDAV entries in `download_path_map.json`/WAL after integrity verification so folder reuse and same-size skips continue seamlessly across upgrades.
+
+### Fixed & Improved (2 P2 Fixes + 310 xUnit Test Cases)
+- **[P2-02] Separated WebDAV property-level 404 (`<d:propstat>`) from resource-level 404 (`RemoteStorageClients.cs`)**:
+  - Added `IsResourceNotFound` on `WebDavPropfindItem` plus `ClassifySinglePropfindFileExistence` / `ClassifySinglePropfindDirectoryExistence` so missing-property 404 responses safely return `Unknown` rather than `NotFound`.
+- **[P2-03] Explicit reporting, download failure aggregation, and pre-delete validation for unsupported S3 keys (`RemoteStorageClients.cs`, `FtpTransferEngine.cs`, `MainForm.cs`, `LocalizationManager.cs`, `lang/*.json`)**:
+  - Introduced `UnsupportedRemoteEntry` and `ParseListObjectsV2XmlDetailed` to warn users in logs and the status bar whenever keys containing `//` or `.`/`..` are excluded from listing.
+  - Aggregated unsupported keys into `scanErrors` (`RecordUnsupportedListingEntriesAsScanErrors`) during batch downloads and previews so skipped objects are never silently missed.
+  - Added upfront `ValidateS3KeysForBatchDelete` in `S3RemoteStorageClient.DeleteDirectoryAsync` before deleting any object.
+- **[Tests]** Added 7 `[Fact]` tests (bringing `SafetyAndRecoveryTests.cs` to 202 `[Fact]` + 12 `[Theory]` = 313 test cases).
+
 ## [v0.9.2] - 2026-12-09
 
 ### Security & Critical Fixes (2 P1 Fixes)

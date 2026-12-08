@@ -339,11 +339,170 @@ internal static class UploadRecoveryJournal
             key.StartsWith("webdav:", StringComparison.Ordinal) ||
             key.StartsWith("s3:", StringComparison.Ordinal));
 
+    private static bool TryReadLengthPrefixedToken(string input, ref int pos, out string value)
+    {
+        value = "";
+        int colon = input.IndexOf(':', pos);
+        if (colon <= pos) return false;
+        if (!int.TryParse(input[pos..colon], out int len) || len < 0) return false;
+        int start = colon + 1;
+        if (start + len > input.Length) return false;
+        value = input.Substring(start, len);
+        pos = start + len;
+        return true;
+    }
+
+    private static bool TryReadIntUntilPipe(string input, ref int pos, out int value)
+    {
+        value = 0;
+        int pipe = input.IndexOf('|', pos);
+        if (pipe <= pos) return false;
+        if (!int.TryParse(input[pos..pipe], out value) || value <= 0) return false;
+        pos = pipe + 1;
+        return true;
+    }
+
+    /// <summary>
+    /// P1-01 (v0.9.3): v0.9.0 が永続保存した旧形式の S3 (5フィールド: bucket入り) および
+    /// WebDAV (4フィールド: basePath入り) の ResourceKey を検出し、新形式の ResourceKey・SiteKey・
+    /// 展開用パスプレフィックスへ無損失変換する。現行形式(v0.9.1+)や FTP/SFTP は false を返す（冪等）。
+    /// </summary>
+    internal static bool TryParseLegacyV090MultiProtocolResourceKey(
+        string? rawResourceKey,
+        out string migratedResourceKey,
+        out string pathPrefixToPrepend,
+        out string migratedSiteKey)
+    {
+        migratedResourceKey = "";
+        pathPrefixToPrepend = "";
+        migratedSiteKey = "";
+        if (string.IsNullOrWhiteSpace(rawResourceKey)) return false;
+
+        if (rawResourceKey.StartsWith("s3:", StringComparison.Ordinal))
+        {
+            int schemeEnd = rawResourceKey.IndexOf(':', 3);
+            if (schemeEnd <= 3) return false;
+            string scheme = rawResourceKey[3..schemeEnd];
+            if (scheme is not ("http" or "https")) return false;
+
+            int pos = schemeEnd + 1;
+            if (!TryReadLengthPrefixedToken(rawResourceKey, ref pos, out string ep)) return false;
+            if (pos >= rawResourceKey.Length || rawResourceKey[pos] != '|') return false;
+            pos++;
+            if (!TryReadIntUntilPipe(rawResourceKey, ref pos, out int port)) return false;
+            if (!TryReadLengthPrefixedToken(rawResourceKey, ref pos, out string reg)) return false;
+            if (pos >= rawResourceKey.Length || rawResourceKey[pos] != '|') return false;
+            pos++;
+            if (!TryReadLengthPrefixedToken(rawResourceKey, ref pos, out string fourth)) return false;
+
+            // 4フィールドで終端している場合は既に v0.9.1+ の現行形式
+            if (pos == rawResourceKey.Length) return false;
+            if (rawResourceKey[pos] != '|') return false;
+            pos++;
+            if (!TryReadLengthPrefixedToken(rawResourceKey, ref pos, out string ak)) return false;
+            if (pos != rawResourceKey.Length) return false;
+
+            string normEp = S3RemoteStorageClient.NormalizeEndpointHost(ep).ToLowerInvariant();
+            string normReg = (string.IsNullOrWhiteSpace(reg) ? "ap-northeast-1" : reg.Trim()).ToLowerInvariant();
+            string normBucket = (fourth ?? "").Trim().Trim('/');
+            string normAk = (ak ?? "").Trim();
+
+            migratedResourceKey = $"s3:{scheme}:{normEp.Length}:{normEp}|{port}|{normReg.Length}:{normReg}|{normAk.Length}:{normAk}";
+            pathPrefixToPrepend = string.IsNullOrEmpty(normBucket) ? "" : $"/{normBucket}";
+            migratedSiteKey = $"{migratedResourceKey}|bk:{normBucket.Length}:{normBucket}|{(int)EncryptionOption.AmazonS3}";
+            return true;
+        }
+
+        if (rawResourceKey.StartsWith("webdav:", StringComparison.Ordinal))
+        {
+            int schemeEnd = rawResourceKey.IndexOf(':', 7);
+            if (schemeEnd <= 7) return false;
+            string scheme = rawResourceKey[7..schemeEnd];
+            if (scheme is not ("http" or "https")) return false;
+
+            int pos = schemeEnd + 1;
+            if (!TryReadLengthPrefixedToken(rawResourceKey, ref pos, out string host)) return false;
+            if (pos >= rawResourceKey.Length || rawResourceKey[pos] != '|') return false;
+            pos++;
+            if (!TryReadIntUntilPipe(rawResourceKey, ref pos, out int port)) return false;
+            if (!TryReadLengthPrefixedToken(rawResourceKey, ref pos, out string third)) return false;
+
+            // 3フィールドで終端している場合は既に v0.9.1+ の現行形式
+            if (pos == rawResourceKey.Length) return false;
+            if (rawResourceKey[pos] != '|') return false;
+            pos++;
+            if (!TryReadLengthPrefixedToken(rawResourceKey, ref pos, out string user)) return false;
+            if (pos != rawResourceKey.Length) return false;
+
+            string normHost = WebDavRemoteStorageClient.NormalizeHostOnly(host).ToLowerInvariant();
+            string normBp = WebDavRemoteStorageClient.NormalizeWebDavBasePath(third);
+            string normUser = (user ?? "").Trim();
+            int encInt = scheme == "http" ? (int)EncryptionOption.WebDavHttp : (int)EncryptionOption.WebDavHttps;
+
+            migratedResourceKey = $"webdav:{scheme}:{normHost.Length}:{normHost}|{port}|{normUser.Length}:{normUser}";
+            pathPrefixToPrepend = normBp == "/" ? "" : normBp;
+            migratedSiteKey = $"{migratedResourceKey}|bp:{normBp.Length}:{normBp}|{encInt}";
+            return true;
+        }
+
+        return false;
+    }
+
+    private static string PrependCanonicalPrefixIfNeeded(string? rawPath, string pathPrefix)
+    {
+        if (string.IsNullOrWhiteSpace(rawPath)) return rawPath ?? "";
+        string exact = FtpTransferEngine.ValidateExactRemotePath(rawPath);
+        if (string.IsNullOrEmpty(pathPrefix) || pathPrefix == "/") return exact;
+        return exact == "/" ? pathPrefix : $"{pathPrefix}{exact}";
+    }
+
+    /// <summary>
+    /// P1-01 (v0.9.3): 単一ジャーナルエントリが v0.9.0 旧形式の S3/WebDAV 記録であれば、
+    /// ResourceKey・SiteKey・全リモートパス(MAIN/SECONDARY/TEMP/OLD/CUR/HIST)を新形式へ移行する。
+    /// </summary>
+    internal static bool MigrateLegacyV090MultiProtocolEntryInPlace(UploadJournalEntry entry)
+    {
+        if (entry == null) return false;
+        if (!TryParseLegacyV090MultiProtocolResourceKey(
+                entry.ResourceKey,
+                out string newResKey,
+                out string pathPrefix,
+                out string newSiteKey))
+        {
+            return false;
+        }
+
+        entry.ResourceKey = newResKey;
+        if (!string.IsNullOrEmpty(newSiteKey))
+        {
+            entry.SiteKey = newSiteKey;
+        }
+
+        if (!string.IsNullOrEmpty(pathPrefix))
+        {
+            entry.RemotePath = PrependCanonicalPrefixIfNeeded(entry.RemotePath, pathPrefix);
+            entry.SecondaryRemotePath = PrependCanonicalPrefixIfNeeded(entry.SecondaryRemotePath, pathPrefix);
+            entry.TempRemotePath = PrependCanonicalPrefixIfNeeded(entry.TempRemotePath, pathPrefix);
+            entry.OldRemotePath = PrependCanonicalPrefixIfNeeded(entry.OldRemotePath, pathPrefix);
+            entry.StagedCurrentMainRemotePath = PrependCanonicalPrefixIfNeeded(entry.StagedCurrentMainRemotePath, pathPrefix);
+            if (entry.StagedCurrentMainHistory != null && entry.StagedCurrentMainHistory.Count > 0)
+            {
+                for (int i = 0; i < entry.StagedCurrentMainHistory.Count; i++)
+                {
+                    entry.StagedCurrentMainHistory[i] = PrependCanonicalPrefixIfNeeded(entry.StagedCurrentMainHistory[i], pathPrefix);
+                }
+            }
+        }
+        return true;
+    }
+
     public static string ResolvePersistedCompatibleResourceKey(UploadJournalEntry entry)
     {
         if (IsNonFtpProtocolResourceKey(entry.ResourceKey))
         {
-            return entry.ResourceKey;
+            return TryParseLegacyV090MultiProtocolResourceKey(entry.ResourceKey, out string migratedRk, out _, out _)
+                ? migratedRk
+                : entry.ResourceKey;
         }
         if (!string.IsNullOrWhiteSpace(entry.Host) && entry.Port > 0)
         {
@@ -376,7 +535,9 @@ internal static class UploadRecoveryJournal
     {
         if (IsNonFtpProtocolResourceKey(entry.ResourceKey))
         {
-            return entry.ResourceKey;
+            return TryParseLegacyV090MultiProtocolResourceKey(entry.ResourceKey, out string migratedRk, out _, out _)
+                ? migratedRk
+                : entry.ResourceKey;
         }
         if (!string.IsNullOrWhiteSpace(entry.Host) && entry.Port > 0)
         {
@@ -1077,24 +1238,31 @@ internal static class UploadRecoveryJournal
                     if (!string.Equals(storedHash, expectedHash, StringComparison.OrdinalIgnoreCase))
                         return JournalParseKind.Invalid;
 
-                    // P1-01: 旧版プロセスが稼働中に作成した旧形式 ResourceKey を不用意に書き換えないよう、
-                    // 空の場合のみ補完し、照合は EntryMatchesResourceKey / ResolveEntryResourceKey で統一する
+                    // P1-01: 空の ResourceKey 補完に加え、v0.9.0 の旧形式 S3/WebDAV エントリを検出した場合は
+                    // SHA-256 検証成功後にバケット名／ベースパスを各パスへ展開した新形式へ自動移行する
+                    bool migratedLegacyMultiProtocol = false;
                     foreach (var e in parsedEntries)
                     {
                         if (string.IsNullOrWhiteSpace(e.ResourceKey))
                         {
                             e.ResourceKey = ResolvePersistedCompatibleResourceKey(e);
                         }
+                        else if (MigrateLegacyV090MultiProtocolEntryInPlace(e))
+                        {
+                            migratedLegacyMultiProtocol = true;
+                        }
                     }
                     doc = new UploadJournalDocument
                     {
                         SchemaVersion = UploadJournalDocument.CurrentSchemaVersion,
                         Generation = gen,
-                        UpdatedAtUtc = root.TryGetProperty("UpdatedAtUtc", out var up) && up.ValueKind == JsonValueKind.String ? (up.GetString() ?? "") : "",
-                        EntriesSha256 = storedHash,
+                        UpdatedAtUtc = migratedLegacyMultiProtocol
+                            ? DateTime.UtcNow.ToString("O")
+                            : (root.TryGetProperty("UpdatedAtUtc", out var up) && up.ValueKind == JsonValueKind.String ? (up.GetString() ?? "") : ""),
+                        EntriesSha256 = migratedLegacyMultiProtocol ? ComputeEntriesSha256(parsedEntries) : storedHash,
                         Entries = parsedEntries
                     };
-                    return JournalParseKind.CurrentSchema;
+                    return migratedLegacyMultiProtocol ? JournalParseKind.OlderVersionedSchema : JournalParseKind.CurrentSchema;
                 }
 
                 // P1-01: SchemaVersion 2 (v0.7.6 および v0.7.7) の正確な旧モデル別 SHA-256 検証＆無損失移行

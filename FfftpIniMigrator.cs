@@ -36,7 +36,7 @@ public record IniImportResult(
 public static class FfftpIniMigrator
 {
     public const string DefaultMasterPassword = "DefaultPassword";
-    private const string GeneratorVersion = "0.9.2";
+    private const string GeneratorVersion = "0.9.3";
     private const long MaxIniFileBytes = 10 * 1024 * 1024; // 10MB
 
     private static readonly Regex HostSectionRegex = new(
@@ -225,7 +225,7 @@ public static class FfftpIniMigrator
     }
 
     /// <summary>
-    /// P2-07 (v0.9.2): FTPDX のブックマーク一覧のうち FFFTP 互換 INI で正確に表現できる FTP / FTPS 接続のみをエクスポートする。
+    /// P2-07 (v0.9.3): FTPDX のブックマーク一覧のうち FFFTP 互換 INI で正確に表現できる FTP / FTPS 接続のみをエクスポートする。
     /// SFTP / WebDAV / Amazon S3 ブックマークは設定欠落を防ぐため自動的に除外し、除外件数・名称を返却する。
     /// </summary>
     public static IniExportResult ExportToIni(

@@ -1,3 +1,20 @@
+## [v0.9.3] - 2026-12-09
+
+### Security & Critical Fixes (P1: 1件)
+- **【P1-01】v0.9.0 からアップデートした際に既存の S3 / WebDAV 復旧ジャーナルおよびダウンロード所有権マップを認識できない不具合を解消 (`UploadRecoveryJournal.cs` / `FtpTransferEngine.cs`)**:
+  - `TryParseLegacyV090MultiProtocolResourceKey` および `MigrateLegacyV090MultiProtocolEntryInPlace` を実装し、v0.9.0 が保存した旧形式の S3（5フィールド：バケット名込み）および WebDAV（4フィールド：ベースパス込み）の `ResourceKey` を検出。
+  - 既存の SHA-256 改ざん検証および世代番号逆行チェックを通過した後にのみ、バケット名・ベースパスを全パス項目（`RemotePath` / `SecondaryRemotePath` / `TempRemotePath` / `OldRemotePath` / `StagedCurrentMainRemotePath` / `StagedCurrentMainHistory`）へ展開し、クロスプロセス Mutex 内で安全に新形式へ移行保存（冪等・無損失）。
+  - あわせて `DownloadPathOwnershipMap.TryMigrateLegacyV090MultiProtocolSourceKey` を実装し、v0.9.0 でダウンロードした S3 / WebDAV の所有権記録（`download_path_map.json` / WAL）も改ざん・ハッシュ連鎖検証後に自動移行することで、アップデート後の再ダウンロードでのフォルダ再利用・同一サイズスキップを継続維持。
+
+### Fixed & Improved (P2: 2件 ＋ xUnit 回帰テスト 310 ケースへ拡充)
+- **【P2-02】WebDAV `PROPFIND` の属性 404 (`propstat`) をファイル自体の不存在 (`NotFound`) と誤認しないよう修正 (`RemoteStorageClients.cs`)**:
+  - `WebDavPropfindItem` にリソース自体の `<d:status>404</d:status>` のみを表す `IsResourceNotFound` を分離し、`ClassifySinglePropfindFileExistence` / `ClassifySinglePropfindDirectoryExistence` により属性欠落の `<d:propstat>404</d:propstat>` を安全側（`Unknown`）として厳密判定。
+- **【P2-03】S3 の未対応オブジェクトキー（連続スラッシュ `//` や `.` / `..`）を無言除外せず警告・失敗集計・削除前事前検証へ対応 (`RemoteStorageClients.cs` / `FtpTransferEngine.cs` / `MainForm.cs` / `LocalizationManager.cs` / `lang/*.json`)**:
+  - `UnsupportedRemoteEntry` と `ParseListObjectsV2XmlDetailed` を導入し、一覧取得時に除外した未対応キーと理由をログおよびステータスバーへ明示通知。
+  - 一括ダウンロード／プレビュー（`ScanRecursiveAsync`）では `RecordUnsupportedListingEntriesAsScanErrors` により未取得の未対応キーを `scanErrors`（失敗件数・一覧）へ確実に計上し、取得漏れの見落としを防止。
+  - フォルダ一括削除（`DeleteDirectoryAsync`）でも改名処理と同様に、1 件も削除する前に `ValidateS3KeysForBatchDelete` で配下の全キーを事前検証するよう統一。
+- **【自動回帰テスト拡充】`tests/FTPDX.Tests/SafetyAndRecoveryTests.cs` に 7 件の `[Fact]` テストを追加（`[Fact]` 202 件 ＋ `[Theory]` 12 メソッド・計 313 実行ケース）**。
+
 ## [v0.9.2] - 2026-12-09
 
 ### Security & Critical Fixes (P1: 2件)
