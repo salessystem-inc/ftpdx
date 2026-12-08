@@ -1,3 +1,12 @@
+## [v0.9.7] - 2026-12-09
+
+### Fixed & Improved (P2: 1件修正 ＋ xUnit 回帰テスト 328 ケースへ拡充)
+- **【P2-01】Amazon S3 の共通エラー応答処理 (`ThrowIfS3ErrorAsync`) へアイドル読み取りタイムアウト・最大読み取り上限・ユーザーキャンセル伝播を適用 (`RemoteStorageClients.cs`)**:
+  - `HttpStreamTransferHelper.ReadBoundedStringWithIdleReadTimeoutAsync`（既定 60 秒アイドルタイムアウト・64 KB 上限）を追加し、`S3RemoteStorageClient.ThrowIfS3ErrorAsync` のエラー XML 本文読み取りへ適用。
+  - `HttpCompletionOption.ResponseHeadersRead` を使用するダウンロード・アップロード・削除・フォルダ作成で、503 等の一時エラー後にエラー XML 送信途中で通信停止してもハングせず、タイムアウト後に HTTP ステータスコードへ基づいて自動再接続・再試行（5xx）または安全停止（401 / 403 / 4xx）へ確実に移行。
+  - エラー応答読み取り中にユーザー自身がキャンセルした場合は `OperationCanceledException` を握りつぶさずそのまま伝播させ、キャンセルがサーバーエラーとして誤再試行される経路を完全に遮断。
+- **【自動回帰テスト拡充】ローカル `TcpListener` HTTP サーバーを用いた S3 エラー応答の実ソケット結合テスト 3 件を `tests/FTPDX.Tests/SafetyAndRecoveryTests.cs` へ追加（`[Fact]` 217 件 ＋ `[Theory]` 12 メソッド・計 328 実行ケース）**。
+
 ## [v0.9.6] - 2026-12-09
 
 ### Fixed & Improved (P2: 1件修正 ＋ xUnit 回帰テスト 325 ケースへ拡充)

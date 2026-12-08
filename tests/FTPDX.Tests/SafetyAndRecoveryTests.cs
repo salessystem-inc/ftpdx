@@ -11062,5 +11062,240 @@ public sealed class SafetyAndRecoveryTests : IDisposable
             try { await serverTask; } catch { }
         }
     }
+
+    [Fact]
+    public async Task S3ErrorResponse_Stalled503ErrorXml_TimesOutAndRetriesToSuccess_WhileStalled403StopsSafely()
+    {
+        // P2-01 (v0.9.7):
+        // Part A: S3 server returns HTTP 503 with an incomplete error XML then stalls on 1st GetObject ->
+        //         ThrowIfS3ErrorAsync MUST time out (NOT hang), classify as retryable IOException (503),
+        //         and ExecuteWithRetryAsync MUST reconnect and succeed on 2nd GetObject!
+        // Part B: S3 server returns HTTP 403 with a stalled incomplete error XML ->
+        //         ThrowIfS3ErrorAsync MUST time out and stop safely on attempt 1 with RemoteProtocolRejectionException("403")!
+        HttpStreamTransferHelper.IdleReadTimeoutOverride = TimeSpan.FromMilliseconds(250);
+        using var serverStopCts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+        listener.Start();
+        int port = ((System.Net.IPEndPoint)listener.LocalEndpoint).Port;
+        int retryableGetAttempt = 0;
+        int forbiddenGetAttempt = 0;
+
+        var serverTask = Task.Run(async () =>
+        {
+            try
+            {
+                while (!serverStopCts.IsCancellationRequested)
+                {
+                    var tcp = await listener.AcceptTcpClientAsync(serverStopCts.Token);
+                    _ = Task.Run(async () =>
+                    {
+                        using (tcp)
+                        using (var ns = tcp.GetStream())
+                        {
+                            try
+                            {
+                                var reqBuf = new byte[4096];
+                                int r = await ns.ReadAsync(reqBuf.AsMemory(0, reqBuf.Length), serverStopCts.Token);
+                                string reqText = Encoding.ASCII.GetString(reqBuf, 0, Math.Max(0, r));
+                                if (reqText.Contains("list-type=2", StringComparison.OrdinalIgnoreCase))
+                                {
+                                    string listXml = "<ListBucketResult><Name>prod</Name><IsTruncated>false</IsTruncated></ListBucketResult>";
+                                    string listResp = $"HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {Encoding.UTF8.GetByteCount(listXml)}\r\nConnection: close\r\n\r\n{listXml}";
+                                    await ns.WriteAsync(Encoding.ASCII.GetBytes(listResp), serverStopCts.Token);
+                                    await ns.FlushAsync(serverStopCts.Token);
+                                    return;
+                                }
+
+                                if (reqText.Contains("/forbidden.bin", StringComparison.Ordinal))
+                                {
+                                    Interlocked.Increment(ref forbiddenGetAttempt);
+                                    string stalled403 = "HTTP/1.1 403 Forbidden\r\nContent-Type: application/xml\r\nContent-Length: 120\r\nConnection: close\r\n\r\n<Error><Code>Access";
+                                    await ns.WriteAsync(Encoding.ASCII.GetBytes(stalled403), serverStopCts.Token);
+                                    await ns.FlushAsync(serverStopCts.Token);
+                                    await Task.Delay(TimeSpan.FromSeconds(10), serverStopCts.Token);
+                                    return;
+                                }
+
+                                int cur = Interlocked.Increment(ref retryableGetAttempt);
+                                if (cur == 1)
+                                {
+                                    // 503 + incomplete XML, then stall without closing socket!
+                                    string stalled503 = "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/xml\r\nContent-Length: 120\r\nConnection: close\r\n\r\n<Error><Code>SlowDown";
+                                    await ns.WriteAsync(Encoding.ASCII.GetBytes(stalled503), serverStopCts.Token);
+                                    await ns.FlushAsync(serverStopCts.Token);
+                                    await Task.Delay(TimeSpan.FromSeconds(10), serverStopCts.Token);
+                                }
+                                else
+                                {
+                                    string okResp = "HTTP/1.1 200 OK\r\nContent-Length: 16\r\nConnection: close\r\n\r\nS3_RECOVERED_503";
+                                    await ns.WriteAsync(Encoding.ASCII.GetBytes(okResp), serverStopCts.Token);
+                                    await ns.FlushAsync(serverStopCts.Token);
+                                }
+                            }
+                            catch { }
+                        }
+                    }, CancellationToken.None);
+                }
+            }
+            catch { }
+        }, CancellationToken.None);
+
+        try
+        {
+            var info = new FtpConnectionInfo(
+                "127.0.0.1", port, "AKIA_TEST", "SECRET_TEST",
+                EncryptionOption.AmazonS3, S3Bucket: "prod", S3Region: "ap-northeast-1", S3ForcePathStyle: true, S3UseHttp: true);
+            await using var client = new S3RemoteStorageClient(info);
+            await client.ConnectAsync(info, null, CancellationToken.None);
+
+            // Part A: 503 stalled error XML -> times out -> retries -> succeeds!
+            string dest503 = Path.Combine(_tempRoot, "p201_s3_503_recovered.bin");
+            int reconnects = 0;
+            await using var engine = new FtpTransferEngine();
+            var (ok503, err503, authFatal503) = await engine.ExecuteWithRetryAsync(
+                async tok =>
+                {
+                    var st = await client.DownloadFileAsync(dest503, "/retry503.bin", null, tok);
+                    Assert.Equal(FtpStatus.Success, st);
+                },
+                async tok =>
+                {
+                    reconnects++;
+                    await client.ConnectAsync(info, null, tok);
+                },
+                "/retry503.bin",
+                _ => { },
+                CancellationToken.None);
+
+            Assert.True(ok503, $"Expected 503 stalled error XML to retry and succeed, err={err503}");
+            Assert.False(authFatal503);
+            Assert.Equal(1, reconnects);
+            Assert.Equal(2, Volatile.Read(ref retryableGetAttempt));
+            Assert.Equal("S3_RECOVERED_503", File.ReadAllText(dest503, Encoding.UTF8));
+
+            // Part B: 403 stalled error XML -> times out -> stops safely on attempt 1 (NO retry!)
+            string dest403 = Path.Combine(_tempRoot, "p201_s3_403_stalled.bin");
+            var (ok403, err403, authFatal403) = await engine.ExecuteWithRetryAsync(
+                async tok =>
+                {
+                    await client.DownloadFileAsync(dest403, "/forbidden.bin", null, tok);
+                },
+                _ => Task.CompletedTask,
+                "/forbidden.bin",
+                _ => { },
+                CancellationToken.None);
+
+            Assert.False(ok403);
+            Assert.False(authFatal403);
+            Assert.Equal(1, Volatile.Read(ref forbiddenGetAttempt));
+            Assert.Contains("403", err403);
+        }
+        finally
+        {
+            serverStopCts.Cancel();
+            listener.Stop();
+            try { await serverTask; } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task S3ErrorResponse_UserCancelDuringStalledErrorXml_PropagatesOperationCanceledWithoutRetry()
+    {
+        // P2-01 (v0.9.7): User cancellation while reading a stalled S3 503 error XML MUST propagate
+        // OperationCanceledException directly (NEVER swallowed by catch{} and converted into a retryable 503 IOException!).
+        HttpStreamTransferHelper.IdleReadTimeoutOverride = TimeSpan.FromSeconds(10);
+        using var serverStopCts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+        listener.Start();
+        int port = ((System.Net.IPEndPoint)listener.LocalEndpoint).Port;
+
+        var serverTask = Task.Run(async () =>
+        {
+            try
+            {
+                while (!serverStopCts.IsCancellationRequested)
+                {
+                    var tcp = await listener.AcceptTcpClientAsync(serverStopCts.Token);
+                    _ = Task.Run(async () =>
+                    {
+                        using (tcp)
+                        using (var ns = tcp.GetStream())
+                        {
+                            try
+                            {
+                                var reqBuf = new byte[4096];
+                                int r = await ns.ReadAsync(reqBuf.AsMemory(0, reqBuf.Length), serverStopCts.Token);
+                                string reqText = Encoding.ASCII.GetString(reqBuf, 0, Math.Max(0, r));
+                                if (reqText.Contains("list-type=2", StringComparison.OrdinalIgnoreCase))
+                                {
+                                    string listXml = "<ListBucketResult><Name>prod</Name><IsTruncated>false</IsTruncated></ListBucketResult>";
+                                    string listResp = $"HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {Encoding.UTF8.GetByteCount(listXml)}\r\nConnection: close\r\n\r\n{listXml}";
+                                    await ns.WriteAsync(Encoding.ASCII.GetBytes(listResp), serverStopCts.Token);
+                                    await ns.FlushAsync(serverStopCts.Token);
+                                    return;
+                                }
+
+                                string stalled503 = "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/xml\r\nContent-Length: 200\r\nConnection: close\r\n\r\n<Error><Code>Wait";
+                                await ns.WriteAsync(Encoding.ASCII.GetBytes(stalled503), serverStopCts.Token);
+                                await ns.FlushAsync(serverStopCts.Token);
+                                await Task.Delay(TimeSpan.FromSeconds(10), serverStopCts.Token);
+                            }
+                            catch { }
+                        }
+                    }, CancellationToken.None);
+                }
+            }
+            catch { }
+        }, CancellationToken.None);
+
+        try
+        {
+            var info = new FtpConnectionInfo(
+                "127.0.0.1", port, "AKIA_TEST", "SECRET_TEST",
+                EncryptionOption.AmazonS3, S3Bucket: "prod", S3Region: "ap-northeast-1", S3ForcePathStyle: true, S3UseHttp: true);
+            await using var client = new S3RemoteStorageClient(info);
+            await client.ConnectAsync(info, null, CancellationToken.None);
+
+            string destPath = Path.Combine(_tempRoot, "p201_s3_err_cancel.bin");
+            using var userCts = new CancellationTokenSource(TimeSpan.FromMilliseconds(150));
+            int attempts = 0;
+            await using var engine = new FtpTransferEngine();
+
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+                engine.ExecuteWithRetryAsync(
+                    async tok =>
+                    {
+                        attempts++;
+                        await client.DownloadFileAsync(destPath, "/cancel503.bin", null, tok);
+                    },
+                    _ => Task.CompletedTask,
+                    "/cancel503.bin",
+                    _ => { },
+                    userCts.Token));
+
+            Assert.Equal(1, attempts); // User cancel MUST NOT retry!
+        }
+        finally
+        {
+            serverStopCts.Cancel();
+            listener.Stop();
+            try { await serverTask; } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task HttpStreamTransferHelper_ReadBoundedStringWithIdleReadTimeout_CapsOversizedErrorBody()
+    {
+        // P2-01 (v0.9.7): Oversized error response body (128 KB) MUST be capped cleanly at maxBytes (4096 B).
+        using var resp = new System.Net.Http.HttpResponseMessage(System.Net.HttpStatusCode.ServiceUnavailable)
+        {
+            Content = new System.Net.Http.ByteArrayContent(Encoding.UTF8.GetBytes(new string('X', 128 * 1024)))
+        };
+
+        string capped = await HttpStreamTransferHelper.ReadBoundedStringWithIdleReadTimeoutAsync(
+            resp, "/huge-error", "Amazon S3", CancellationToken.None, maxBytes: 4096, idleReadTimeoutOverride: TimeSpan.FromSeconds(5));
+
+        Assert.Equal(4096, Encoding.UTF8.GetByteCount(capped));
+    }
 }
 

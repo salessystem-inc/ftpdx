@@ -526,6 +526,102 @@ internal static class HttpStreamTransferHelper
             idleCts.Dispose();
         }
     }
+
+    public const int DefaultMaxErrorBodyBytes = 64 * 1024;
+
+    /// <summary>
+    /// P2-01 (v0.9.7): エラー応答本文をアイドル読み取りタイムアウト＆最大バイト数上限付きで安全に読み取る。
+    /// ・データ受信停止時は OperationCanceledException ではなく IOException (InnerException: TimeoutException) を送出する。
+    /// ・ユーザー自身のキャンセル (ct.IsCancellationRequested) はそのまま OperationCanceledException として伝播させる。
+    /// ・巨大エラー本文によるメモリ消費や無限読み取りを防ぐため maxBytes で打ち切る。
+    /// </summary>
+    public static async Task<string> ReadBoundedStringWithIdleReadTimeoutAsync(
+        HttpResponseMessage response,
+        string context,
+        string protocolLabel,
+        CancellationToken ct,
+        int maxBytes = DefaultMaxErrorBodyBytes,
+        TimeSpan? idleReadTimeoutOverride = null)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (response.Content == null) return "";
+
+        TimeSpan idleTimeout = idleReadTimeoutOverride is { } ov && ov > TimeSpan.Zero ? ov : EffectiveIdleReadTimeout;
+        int limit = Math.Max(1024, maxBytes);
+
+        Stream netStream;
+        using (var openCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
+        {
+            openCts.CancelAfter(idleTimeout);
+            try
+            {
+                netStream = await response.Content.ReadAsStreamAsync(openCts.Token);
+            }
+            catch (OperationCanceledException ex) when (!ct.IsCancellationRequested)
+            {
+                throw new IOException(
+                    $"{protocolLabel} エラー応答ストリームの開始が {idleTimeout.TotalSeconds:0.#} 秒を超過したためタイムアウトしました ({context})。",
+                    new TimeoutException($"{protocolLabel} error response stream open timeout after {idleTimeout.TotalSeconds:0.#}s: {context}", ex));
+            }
+            finally
+            {
+                if (!openCts.IsCancellationRequested)
+                {
+                    openCts.CancelAfter(Timeout.InfiniteTimeSpan);
+                }
+            }
+        }
+
+        await using (netStream)
+        using (var ms = new MemoryStream())
+        {
+            byte[] buffer = new byte[Math.Min(8192, limit)];
+            var idleCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            try
+            {
+                while (ms.Length < limit)
+                {
+                    ct.ThrowIfCancellationRequested();
+
+                    if (idleCts.IsCancellationRequested)
+                    {
+                        idleCts.Dispose();
+                        idleCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    }
+
+                    int toRead = Math.Min(buffer.Length, limit - (int)ms.Length);
+                    int read;
+                    idleCts.CancelAfter(idleTimeout);
+                    try
+                    {
+                        read = await netStream.ReadAsync(buffer.AsMemory(0, toRead), idleCts.Token);
+                    }
+                    catch (OperationCanceledException ex) when (!ct.IsCancellationRequested)
+                    {
+                        throw new IOException(
+                            $"{protocolLabel} エラー応答本文の受信が {idleTimeout.TotalSeconds:0.#} 秒以上停止したためタイムアウトしました ({context})。",
+                            new TimeoutException($"{protocolLabel} error response idle read timeout after {idleTimeout.TotalSeconds:0.#}s: {context}", ex));
+                    }
+                    finally
+                    {
+                        if (!idleCts.IsCancellationRequested)
+                        {
+                            idleCts.CancelAfter(Timeout.InfiniteTimeSpan);
+                        }
+                    }
+
+                    if (read <= 0) break;
+                    ms.Write(buffer, 0, read);
+                }
+            }
+            finally
+            {
+                idleCts.Dispose();
+            }
+
+            return Encoding.UTF8.GetString(ms.GetBuffer(), 0, (int)ms.Length);
+        }
+    }
 }
 
 internal sealed class ProgressStreamContent : HttpContent
@@ -1780,7 +1876,7 @@ internal sealed class WebDavRemoteStorageClient : IRemoteStorageClient
     private HttpRequestMessage CreateRequest(HttpMethod method, Uri uri)
     {
         var req = new HttpRequestMessage(method, uri);
-        req.Headers.UserAgent.ParseAdd("FTPDX/0.9.6");
+        req.Headers.UserAgent.ParseAdd("FTPDX/0.9.7");
         if (_sendPreemptiveBasicAuth && (!string.IsNullOrEmpty(_info.User) || !string.IsNullOrEmpty(_info.Password)))
         {
             string rawCreds = $"{_info.User ?? ""}:{_info.Password ?? ""}";
@@ -2684,7 +2780,7 @@ internal sealed class S3RemoteStorageClient : IRemoteStorageClient
         var http = _http ?? throw new IOException("Amazon S3 に接続されていません。");
         var (uri, canonicalPath) = BuildS3RequestTarget(_endpointHost, _info.Port, _useHttps, bucket, key, _info.S3ForcePathStyle, queryParams);
         using var req = new HttpRequestMessage(method, uri);
-        req.Headers.UserAgent.ParseAdd("FTPDX/0.9.6");
+        req.Headers.UserAgent.ParseAdd("FTPDX/0.9.7");
         if (content != null) req.Content = content;
 
         S3SigV4Signer.SignRequest(
@@ -2707,8 +2803,33 @@ internal sealed class S3RemoteStorageClient : IRemoteStorageClient
     {
         if (resp.IsSuccessStatusCode) return;
 
+        ct.ThrowIfCancellationRequested();
+
         string errBody = "";
-        try { errBody = await resp.Content.ReadAsStringAsync(ct); } catch { }
+        bool errorBodyTimedOut = false;
+        try
+        {
+            errBody = await HttpStreamTransferHelper.ReadBoundedStringWithIdleReadTimeoutAsync(
+                resp,
+                context,
+                "Amazon S3",
+                ct);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            // P2-01 (v0.9.7): ユーザー自身によるキャンセルはサーバーエラーへ変換せずそのまま伝播する
+            throw;
+        }
+        catch (IOException ioEx) when (ioEx.InnerException is TimeoutException)
+        {
+            // P2-01 (v0.9.7): エラーXMLの受信停止時はタイムアウト後にHTTPステータスで判定する
+            errorBodyTimedOut = true;
+        }
+        catch
+        {
+            if (ct.IsCancellationRequested) throw new OperationCanceledException(ct);
+        }
+
         string s3Code = "";
         string s3Msg = "";
         try
@@ -2723,7 +2844,9 @@ internal sealed class S3RemoteStorageClient : IRemoteStorageClient
         catch { }
 
         string detail = string.IsNullOrEmpty(s3Code)
-            ? $"{(int)resp.StatusCode} {resp.ReasonPhrase}"
+            ? (errorBodyTimedOut
+                ? $"{(int)resp.StatusCode} {resp.ReasonPhrase} (エラー本文読み取りタイムアウト)"
+                : $"{(int)resp.StatusCode} {resp.ReasonPhrase}")
             : $"{(int)resp.StatusCode} {s3Code}: {s3Msg}";
 
         if (resp.StatusCode == HttpStatusCode.Unauthorized ||

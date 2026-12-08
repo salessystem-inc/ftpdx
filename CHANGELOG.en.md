@@ -1,3 +1,12 @@
+## [v0.9.7] - 2026-12-09
+
+### Fixed & Improved (P2-01 Fix + 328 xUnit Test Cases)
+- **[P2-01] Applied idle read timeout, body size cap, and user-cancellation propagation to S3 error response handling (`RemoteStorageClients.cs`)**:
+  - Added `HttpStreamTransferHelper.ReadBoundedStringWithIdleReadTimeoutAsync` (default 60s idle timeout, 64 KB cap) and wired it into `S3RemoteStorageClient.ThrowIfS3ErrorAsync`.
+  - If an S3 server or proxy stalls while sending an error XML body (e.g., HTTP 503 or 403), FTPDX now times out cleanly and falls back to HTTP status classification (retrying transient 5xx errors and failing closed on 4xx/auth errors) instead of hanging indefinitely.
+  - Preserved user-initiated `OperationCanceledException` during error body reads so cancellations propagate immediately without being converted into retryable server errors.
+- **[Tests]** Added 3 `[Fact]` tests including real-socket local HTTP server tests for stalled 503/403 S3 error XML and user cancellation (bringing `SafetyAndRecoveryTests.cs` to 217 `[Fact]` + 12 `[Theory]` = 328 test cases).
+
 ## [v0.9.6] - 2026-12-09
 
 ### Fixed & Improved (P2-01 Fix + 325 xUnit Test Cases)
