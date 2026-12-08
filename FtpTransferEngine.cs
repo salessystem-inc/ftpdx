@@ -9933,7 +9933,7 @@ public class FtpTransferEngine : IAsyncDisposable
                 // P2-05: 既存接続上の一時ファイル清掃でも削除前に存在・種類を厳格確認
                 if (await TryDeleteManagedFileStrictCoreAsync(
                         (path, isInternal, t) => CheckRemoteFileExistsThreeStateAsync(existingClient, path, t, isManagedInternalTempFile: isInternal),
-                        (path, t) => existingClient.DeleteFile(path, t),
+                        (path, t) => existingClient.DeleteFileAsync(path, t),
                         tempRemote,
                         CancellationToken.None))
                 {

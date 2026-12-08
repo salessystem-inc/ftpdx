@@ -537,10 +537,12 @@ internal sealed class SftpRemoteStorageClient : IRemoteStorageClient
     private SftpClient RequireClient()
         => _client is { IsConnected: true } ? _client : throw new IOException("SFTP サーバーに接続されていません。");
 
-    public async Task SendKeepAliveAsync(CancellationToken ct)
+    public Task SendKeepAliveAsync(CancellationToken ct)
     {
-        var c = RequireClient();
-        await Task.Run(() => c.SendKeepAlive(), ct);
+        // SSH.NET は KeepAliveInterval (30秒) によりネイティブに Keep-Alive を定期送信し、
+        // 切断検知時は IsConnected=false となるため、ここでは接続生存状態を確認する。
+        _ = RequireClient();
+        return Task.CompletedTask;
     }
 
     public async Task<FtpListItem[]> GetListingAsync(string remotePath, FtpListOption options, CancellationToken ct)
@@ -578,8 +580,8 @@ internal sealed class SftpRemoteStorageClient : IRemoteStorageClient
         var c = RequireClient();
         try
         {
-            var attrs = await c.GetAttributesAsync(remotePath, ct);
-            return attrs.IsRegularFile ? attrs.Size : -1;
+            ISftpFile file = await c.GetAsync(remotePath, ct);
+            return file.IsRegularFile ? file.Length : -1;
         }
         catch (SftpPathNotFoundException)
         {
@@ -592,8 +594,8 @@ internal sealed class SftpRemoteStorageClient : IRemoteStorageClient
         var c = RequireClient();
         try
         {
-            var attrs = await c.GetAttributesAsync(remotePath, ct);
-            return attrs.LastWriteTimeUtc;
+            ISftpFile file = await c.GetAsync(remotePath, ct);
+            return file.LastWriteTimeUtc;
         }
         catch (SftpPathNotFoundException)
         {
@@ -825,10 +827,10 @@ internal sealed class SftpRemoteStorageClient : IRemoteStorageClient
             {
             }
 
-            var attrs = await c.GetAttributesAsync(exact, ct);
-            if (attrs.IsSymbolicLink) return RemoteFileExistence.Unknown;
-            if (attrs.IsDirectory) return RemoteFileExistence.DirectoryConflict;
-            return attrs.IsRegularFile ? RemoteFileExistence.Exists : RemoteFileExistence.Unknown;
+            ISftpFile file = await c.GetAsync(exact, ct);
+            if (file.IsSymbolicLink) return RemoteFileExistence.Unknown;
+            if (file.IsDirectory) return RemoteFileExistence.DirectoryConflict;
+            return file.IsRegularFile ? RemoteFileExistence.Exists : RemoteFileExistence.Unknown;
         }
         catch (SftpPathNotFoundException)
         {
@@ -878,9 +880,9 @@ internal sealed class SftpRemoteStorageClient : IRemoteStorageClient
             {
             }
 
-            var attrs = await c.GetAttributesAsync(exact, ct);
-            if (attrs.IsSymbolicLink) return RemoteDirectoryExistence.Unknown;
-            return attrs.IsDirectory
+            ISftpFile file = await c.GetAsync(exact, ct);
+            if (file.IsSymbolicLink) return RemoteDirectoryExistence.Unknown;
+            return file.IsDirectory
                 ? RemoteDirectoryExistence.DirectoryExists
                 : RemoteDirectoryExistence.FileConflict;
         }
