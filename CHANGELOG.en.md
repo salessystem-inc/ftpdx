@@ -1,3 +1,14 @@
+## [v0.9.4] - 2026-12-09
+
+### Fixed & Improved (All 3 P2 Findings + 318 xUnit Test Cases)
+- **[P2-01] Excluded unsupported S3 keys from automatic retry expansion and preserved bucket context in multi-bucket mode (`FtpTransferEngine.cs`, `RemoteStorageClients.cs`, `MainForm.cs`)**:
+  - Added `TransferJobKind.UnsupportedRemoteEntry` and `PartitionRetryItemsWithUnsupported` so unsupported keys (e.g., `/data//`) are never retried as `DirectoryScan` (preventing path normalization to `/data`), displayed them as `DL-UNSUP` in the Failed list, and preserved `<bucket>/<key>` in `ParseListObjectsV2XmlDetailed` when `includeBucketInFullName` is true.
+- **[P2-02] Reported WebDAV child resources with failed attribute retrieval (e.g., 403) or unknown `resourcetype` instead of silently dropping them (`RemoteStorageClients.cs`, `LocalizationManager.cs`, `lang/*.json`)**:
+  - Implemented `LastListingUnsupportedEntries` and `ParsePropfindListingDetailedXml` on `WebDavRemoteStorageClient` so inaccessible or unknown-type children surface in logs, the status bar, and batch download `scanErrors`.
+- **[P2-03] Detected and reported non-empty trailing-slash S3 objects instead of treating them as 0-byte folder markers (`RemoteStorageClients.cs`)**:
+  - Parsed `<Size>` before checking `key.EndsWith('/')` in `ParseListObjectsV2XmlDetailed`; 0-byte folder markers remain cleanly ignored while trailing-slash objects with `Size > 0` are explicitly recorded as `UnsupportedRemoteEntry`.
+- **[Tests]** Added 5 `[Fact]` tests (bringing `SafetyAndRecoveryTests.cs` to 207 `[Fact]` + 12 `[Theory]` = 318 test cases).
+
 ## [v0.9.3] - 2026-12-09
 
 ### Security & Critical Fixes (1 P1 Fix)

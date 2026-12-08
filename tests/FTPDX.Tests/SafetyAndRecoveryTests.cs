@@ -10213,8 +10213,8 @@ public sealed class SafetyAndRecoveryTests : IDisposable
 
         Assert.Equal(2, scanErrors.Count);
         Assert.Equal(2, logs.Count);
-        Assert.Contains(scanErrors, e => e.Job.RemotePath == "/data//hidden.csv" && e.Job.Kind == TransferJobKind.FileTransfer);
-        Assert.Contains(scanErrors, e => e.Job.RemotePath == "/data//" && e.Job.Kind == TransferJobKind.DirectoryScan);
+        Assert.Contains(scanErrors, e => e.Job.RemotePath == "/data//hidden.csv" && e.Job.Kind == TransferJobKind.UnsupportedRemoteEntry);
+        Assert.Contains(scanErrors, e => e.Job.RemotePath == "/data//" && e.Job.Kind == TransferJobKind.UnsupportedRemoteEntry);
     }
 
     [Fact]
@@ -10341,7 +10341,204 @@ public sealed class SafetyAndRecoveryTests : IDisposable
 
         Assert.Single(scanErrors);
         Assert.Equal("/data//", scanErrors[0].Job.RemotePath);
-        Assert.Equal(TransferJobKind.DirectoryScan, scanErrors[0].Job.Kind);
+        Assert.Equal(TransferJobKind.UnsupportedRemoteEntry, scanErrors[0].Job.Kind);
+    }
+
+    [Fact]
+    public void S3UnsupportedPrefix_RetryPartitionNeverExpandsIntoNormalFolderOrFileTransfer()
+    {
+        // P2-01 (v0.9.4): An unsupported S3 prefix (/data//) registered as a failed item MUST use
+        // TransferJobKind.UnsupportedRemoteEntry and MUST NEVER enter DirScanItems or FileItems on retry
+        // (preventing ValidateExactRemotePath("/data//") -> "/data" from scanning the normal /data folder!).
+        var conn = new FtpConnectionInfo("s3.ap-northeast-1.amazonaws.com", 443, "AKIA1", "sec", EncryptionOption.AmazonS3, S3Bucket: "prod");
+        string siteKey = FtpTransferEngine.BuildSiteKey(conn);
+        var unsupported = new List<UnsupportedRemoteEntry>
+        {
+            new("data//", IsDirectoryPrefix: true, "double slash prefix"),
+            new("data//hidden.csv", IsDirectoryPrefix: false, "double slash key")
+        };
+        var scanErrors = new List<FailedTransferItem>();
+        FtpTransferEngine.RecordUnsupportedListingEntriesAsScanErrors(
+            unsupported, "/", _tempRoot, "", insideTargetFolder: true, siteKey, conn, "sess_p201", scanErrors, _ => { });
+
+        var normalRetryFile = new FailedTransferItem(
+            new TransferJob("/data/normal.csv", Path.Combine(_tempRoot, "normal.csv"), 10, IsUpload: false, TransferJobKind.FileTransfer, _tempRoot),
+            "Transient timeout", DateTime.Now, siteKey, conn.Host, conn.Port, conn.User, "sess_p201");
+
+        var mixedRetry = new List<FailedTransferItem>(scanErrors) { normalRetryFile };
+
+        var (fileItems, dirScanItems, unsupportedItems) = FtpTransferEngine.PartitionRetryItemsWithUnsupported(mixedRetry);
+        Assert.Single(fileItems);
+        Assert.Equal("/data/normal.csv", fileItems[0].Job.RemotePath);
+        Assert.Empty(dirScanItems); // "/data//" MUST NEVER become a DirectoryScan!
+        Assert.Equal(2, unsupportedItems.Count);
+        Assert.All(unsupportedItems, u => Assert.Equal(TransferJobKind.UnsupportedRemoteEntry, u.Job.Kind));
+
+        // Legacy 2-tuple PartitionRetryItems MUST also exclude UnsupportedRemoteEntry!
+        var (legacyFiles, legacyDirs) = FtpTransferEngine.PartitionRetryItems(mixedRetry);
+        Assert.Single(legacyFiles);
+        Assert.Empty(legacyDirs);
+    }
+
+    [Fact]
+    public void S3UnsupportedKeys_MultiBucketModePreservesBucketPrefixInRawKeyAndFailedJob()
+    {
+        // P2-01 (v0.9.4): In S3 root multi-bucket mode (includeBucketInFullName: true),
+        // unsupported keys MUST retain the bucket prefix ("prod/data//", "prod/data//hidden.csv")
+        // so failed items and logs never lose bucket context!
+        string xml = """
+            <ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+              <Name>prod</Name>
+              <IsTruncated>false</IsTruncated>
+              <CommonPrefixes><Prefix>data//</Prefix></CommonPrefixes>
+              <Contents><Key>data//hidden.csv</Key><Size>12</Size><LastModified>2026-12-09T00:00:00.000Z</LastModified></Contents>
+              <Contents><Key>normal.csv</Key><Size>34</Size><LastModified>2026-12-09T00:00:00.000Z</LastModified></Contents>
+            </ListBucketResult>
+            """;
+        var (items, unsupported, _, _) = S3RemoteStorageClient.ParseListObjectsV2XmlDetailed(xml, "prod", "", includeBucketInFullName: true);
+        Assert.Single(items);
+        Assert.Equal("/prod/normal.csv", items[0].FullName);
+        Assert.Equal(2, unsupported.Count);
+        Assert.Contains(unsupported, u => u.RawKey == "prod/data//" && u.IsDirectoryPrefix);
+        Assert.Contains(unsupported, u => u.RawKey == "prod/data//hidden.csv" && !u.IsDirectoryPrefix);
+
+        var conn = new FtpConnectionInfo("s3.ap-northeast-1.amazonaws.com", 443, "AKIA1", "sec", EncryptionOption.AmazonS3, S3Bucket: "");
+        var scanErrors = new List<FailedTransferItem>();
+        FtpTransferEngine.RecordUnsupportedListingEntriesAsScanErrors(
+            unsupported, "/prod", _tempRoot, "", insideTargetFolder: true,
+            FtpTransferEngine.BuildSiteKey(conn), conn, "sess_p201_mb", scanErrors, _ => { });
+
+        Assert.Contains(scanErrors, e => e.Job.RemotePath == "/prod/data//" && e.Job.Kind == TransferJobKind.UnsupportedRemoteEntry);
+        Assert.Contains(scanErrors, e => e.Job.RemotePath == "/prod/data//hidden.csv" && e.Job.Kind == TransferJobKind.UnsupportedRemoteEntry);
+    }
+
+    [Fact]
+    public void WebDavListing_Reports403AndPropstatFailedChildResourcesAsUnsupportedInsteadOfSilentDrop()
+    {
+        // P2-02 (v0.9.4): In Depth: 1 PROPFIND, child resources with 403 Forbidden or propstat 404 (no 200 props)
+        // MUST be returned in UnsupportedEntries (and aggregated as scanErrors), while genuinely 404 resources are skipped
+        // and valid 200 OK files continue to download normally!
+        string xml = """
+            <?xml version="1.0" encoding="utf-8"?>
+            <d:multistatus xmlns:d="DAV:">
+              <d:response>
+                <d:href>/dav/site/</d:href>
+                <d:propstat>
+                  <d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop>
+                  <d:status>HTTP/1.1 200 OK</d:status>
+                </d:propstat>
+              </d:response>
+              <d:response>
+                <d:href>/dav/site/index.php</d:href>
+                <d:propstat>
+                  <d:prop><d:resourcetype/><d:getcontentlength>123</d:getcontentlength></d:prop>
+                  <d:status>HTTP/1.1 200 OK</d:status>
+                </d:propstat>
+              </d:response>
+              <d:response>
+                <d:href>/dav/site/config.php</d:href>
+                <d:propstat>
+                  <d:prop><d:resourcetype/><d:getcontentlength/></d:prop>
+                  <d:status>HTTP/1.1 403 Forbidden</d:status>
+                </d:propstat>
+              </d:response>
+              <d:response>
+                <d:href>/dav/site/gone.txt</d:href>
+                <d:status>HTTP/1.1 404 Not Found</d:status>
+              </d:response>
+            </d:multistatus>
+            """;
+
+        var (items, unsupported) = WebDavRemoteStorageClient.ParsePropfindListingDetailedXml(xml, "/dav", "/site");
+        Assert.Single(items);
+        Assert.Equal("/site/index.php", items[0].FullName);
+
+        Assert.Single(unsupported);
+        Assert.Equal("/site/config.php", unsupported[0].RawKey);
+        Assert.Contains("403", unsupported[0].Reason);
+
+        var davConn = new FtpConnectionInfo("dav.example.com", 443, "alice", "pw", EncryptionOption.WebDavHttps, WebDavBasePath: "/dav");
+        var scanErrors = new List<FailedTransferItem>();
+        FtpTransferEngine.RecordUnsupportedListingEntriesAsScanErrors(
+            unsupported, "/site", _tempRoot, "", insideTargetFolder: true,
+            FtpTransferEngine.BuildSiteKey(davConn), davConn, "sess_p202_403", scanErrors, _ => { });
+        Assert.Single(scanErrors);
+        Assert.Equal("/site/config.php", scanErrors[0].Job.RemotePath);
+        Assert.Equal(TransferJobKind.UnsupportedRemoteEntry, scanErrors[0].Job.Kind);
+    }
+
+    [Fact]
+    public void WebDavListing_ReportsUnknownResourceTypeChildAsUnsupportedInsteadOfSilentDrop()
+    {
+        // P2-02 (v0.9.4): A WebDAV child with 200 OK propstat but missing <d:resourcetype> MUST NOT be
+        // silently dropped as FtpObjectType.Link; it MUST appear in UnsupportedEntries!
+        string xml = """
+            <?xml version="1.0" encoding="utf-8"?>
+            <d:multistatus xmlns:d="DAV:">
+              <d:response>
+                <d:href>/dav/site/</d:href>
+                <d:propstat>
+                  <d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop>
+                  <d:status>HTTP/1.1 200 OK</d:status>
+                </d:propstat>
+              </d:response>
+              <d:response>
+                <d:href>/dav/site/data.csv</d:href>
+                <d:propstat>
+                  <d:prop><d:getcontentlength>512</d:getcontentlength></d:prop>
+                  <d:status>HTTP/1.1 200 OK</d:status>
+                </d:propstat>
+              </d:response>
+              <d:response>
+                <d:href>/dav/site/ok.txt</d:href>
+                <d:propstat>
+                  <d:prop><d:resourcetype/><d:getcontentlength>10</d:getcontentlength></d:prop>
+                  <d:status>HTTP/1.1 200 OK</d:status>
+                </d:propstat>
+              </d:response>
+            </d:multistatus>
+            """;
+
+        var (items, unsupported) = WebDavRemoteStorageClient.ParsePropfindListingDetailedXml(xml, "/dav", "/site");
+        Assert.Single(items);
+        Assert.Equal("/site/ok.txt", items[0].FullName);
+
+        Assert.Single(unsupported);
+        Assert.Equal("/site/data.csv", unsupported[0].RawKey);
+        Assert.Contains("resourcetype", unsupported[0].Reason);
+    }
+
+    [Fact]
+    public void S3ListObjectsV2_NonEmptyTrailingSlashObjectReportedAsUnsupportedWhileZeroByteFolderMarkerIgnored()
+    {
+        // P2-03 (v0.9.4):
+        // - "data/" with Size=0 -> normal folder marker (ignored cleanly, NOT in unsupported)
+        // - "data/archive/" with Size=51200 -> carries real payload data -> MUST be reported in UnsupportedEntries!
+        // - "data/report.csv" with Size=10240 -> normal downloadable file
+        string xml = """
+            <ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+              <Name>prod</Name>
+              <IsTruncated>false</IsTruncated>
+              <Contents><Key>data/</Key><Size>0</Size><LastModified>2026-12-09T00:00:00.000Z</LastModified></Contents>
+              <Contents><Key>data/archive/</Key><Size>51200</Size><LastModified>2026-12-09T00:00:00.000Z</LastModified></Contents>
+              <Contents><Key>data/report.csv</Key><Size>10240</Size><LastModified>2026-12-09T00:00:00.000Z</LastModified></Contents>
+            </ListBucketResult>
+            """;
+
+        var (items, unsupported, _, _) = S3RemoteStorageClient.ParseListObjectsV2XmlDetailed(xml, "prod", "data/", includeBucketInFullName: false);
+        Assert.Single(items);
+        Assert.Equal("/data/report.csv", items[0].FullName);
+        Assert.Equal(10240L, items[0].Size);
+
+        Assert.Single(unsupported);
+        Assert.Equal("data/archive/", unsupported[0].RawKey);
+        Assert.False(unsupported[0].IsDirectoryPrefix);
+        Assert.Contains("51,200", unsupported[0].Reason);
+
+        // Multi-bucket mode preserves bucket prefix for data-bearing trailing-slash objects too!
+        var (_, unsupportedMb, _, _) = S3RemoteStorageClient.ParseListObjectsV2XmlDetailed(xml, "prod", "data/", includeBucketInFullName: true);
+        Assert.Single(unsupportedMb);
+        Assert.Equal("prod/data/archive/", unsupportedMb[0].RawKey);
     }
 }
 

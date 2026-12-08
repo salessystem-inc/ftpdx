@@ -165,8 +165,8 @@ public static class LocalizationManager
         ["proto.s3_token_label"] = "Token:",
         ["proto.s3_token_ph"] = "任意 (STS一時トークン)",
         ["msg.s3_creds_required"] = "Amazon S3 接続には Access Key と Secret Key を入力してください。",
-        ["s3.unsupported_keys_skipped_log"] = "[警告] {0} で未対応の S3 キー {1} 件を一覧から除外しました: {2} ({3})",
-        ["s3.unsupported_keys_skipped_status"] = "⚠ 未対応の S3 キー {0} 件を除外: {1}",
+        ["s3.unsupported_keys_skipped_log"] = "[警告] {0} で未対応・属性取得不可の項目 {1} 件を一覧から除外しました: {2} ({3})",
+        ["s3.unsupported_keys_skipped_status"] = "⚠ 未対応・属性取得不可の項目 {0} 件を除外: {1}",
         ["sftp.hostkey_confirm_title"] = "SSH ホスト鍵の確認",
         ["sftp.hostkey_confirm_body"] = "初めての SFTP サーバーへ接続しようとしています。\n\nホスト: {0}:{1}\nアルゴリズム: {2}\nSHA-256 フィンガープリント:\n  {3}\n\nこのホスト鍵を信頼して保存し、接続を続行しますか？",
         ["sftp.known_hosts_title"] = "信頼済み SSH ホスト鍵の管理",
@@ -616,8 +616,8 @@ public static class LocalizationManager
         ["proto.s3_token_label"] = "Token:",
         ["proto.s3_token_ph"] = "Optional (STS session token)",
         ["msg.s3_creds_required"] = "Please enter both Access Key and Secret Key to connect to Amazon S3.",
-        ["s3.unsupported_keys_skipped_log"] = "[Warning] Excluded {1} unsupported S3 key(s) in {0}: {2} ({3})",
-        ["s3.unsupported_keys_skipped_status"] = "⚠ Excluded {0} unsupported S3 key(s): {1}",
+        ["s3.unsupported_keys_skipped_log"] = "[Warning] Excluded {1} unsupported/inaccessible item(s) in {0}: {2} ({3})",
+        ["s3.unsupported_keys_skipped_status"] = "⚠ Excluded {0} unsupported/inaccessible item(s): {1}",
         ["sftp.hostkey_confirm_title"] = "Verify SSH Host Key",
         ["sftp.hostkey_confirm_body"] = "You are connecting to this SFTP server for the first time.\n\nHost: {0}:{1}\nAlgorithm: {2}\nSHA-256 Fingerprint:\n  {3}\n\nTrust and save this host key to continue?",
         ["sftp.known_hosts_title"] = "Manage Trusted SSH Host Keys",
@@ -1225,7 +1225,7 @@ public static class LocalizationManager
             Code = "xx-XX",
             Name = "Your Language Name",
             Author = "Your Name",
-            Version = "0.9.3",
+            Version = "0.9.4",
             Strings = new Dictionary<string, string>(baseDict, StringComparer.Ordinal)
         };
 

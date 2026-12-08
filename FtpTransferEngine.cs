@@ -42,7 +42,8 @@ public enum TransferJobKind
 {
     FileTransfer,
     DirectoryScan,
-    MissingLocalPath
+    MissingLocalPath,
+    UnsupportedRemoteEntry
 }
 
 public record TransferJob(
@@ -7033,15 +7034,15 @@ public class FtpTransferEngine : IAsyncDisposable
             // フォルダ抽出フィルタ有効時かつ対象フォルダ外の場合、通常ファイルは元来取得対象外だが、
             // 仮想フォルダプレフィックスは配下に抽出対象フォルダを含み得るため未対応エラーとして計上する。
             if (filterEnabled && !insideTargetFolder && !u.IsDirectoryPrefix) continue;
-            string msg = $"未対応の S3 キーのため取得対象から除外しました ({u.Reason}): {u.RawKey}";
-            log($"[未対応キー警告] {currentPath}: {u.RawKey} ({u.Reason})");
+            string msg = $"未対応または属性取得不可のリモート項目のため取得対象から除外しました ({u.Reason}): {u.RawKey}";
+            log($"[未対応項目警告] {currentPath}: {u.RawKey} ({u.Reason})");
             scanErrors.Add(new FailedTransferItem(
                 new TransferJob(
                     RemotePath: "/" + u.RawKey.TrimStart('/'),
                     LocalPath: localBaseDir,
                     Size: 0,
                     IsUpload: false,
-                    Kind: u.IsDirectoryPrefix ? TransferJobKind.DirectoryScan : TransferJobKind.FileTransfer,
+                    Kind: TransferJobKind.UnsupportedRemoteEntry,
                     LocalBaseDir: localBaseDir,
                     FilterFoldersCsv: filterFoldersCsv,
                     InsideTargetFolder: insideTargetFolder),
@@ -7768,12 +7769,28 @@ public class FtpTransferEngine : IAsyncDisposable
     internal static (List<FailedTransferItem> FileItems, List<FailedTransferItem> DirScanItems) PartitionRetryItems(
         IReadOnlyList<FailedTransferItem> itemsToRetry)
     {
+        var (files, dirs, _) = PartitionRetryItemsWithUnsupported(itemsToRetry);
+        return (files, dirs);
+    }
+
+    /// <summary>
+    /// P2-01 (v0.9.4): 未対応リモート項目(UnsupportedRemoteEntry)を通常のファイル／フォルダ再探索対象から
+    /// 厳密に分離し、再試行時のパス正規化(例: /data// -> /data)による別フォルダへの誤再探索を完全に防止する。
+    /// </summary>
+    internal static (List<FailedTransferItem> FileItems, List<FailedTransferItem> DirScanItems, List<FailedTransferItem> UnsupportedItems) PartitionRetryItemsWithUnsupported(
+        IReadOnlyList<FailedTransferItem> itemsToRetry)
+    {
         var fileItems = new List<FailedTransferItem>();
         var dirScanItems = new List<FailedTransferItem>();
+        var unsupportedItems = new List<FailedTransferItem>();
 
         foreach (var item in itemsToRetry)
         {
-            if (item.Job.Kind == TransferJobKind.DirectoryScan)
+            if (item.Job.Kind == TransferJobKind.UnsupportedRemoteEntry)
+            {
+                unsupportedItems.Add(item);
+            }
+            else if (item.Job.Kind == TransferJobKind.DirectoryScan)
             {
                 dirScanItems.Add(item);
             }
@@ -7791,7 +7808,7 @@ public class FtpTransferEngine : IAsyncDisposable
             }
         }
 
-        return (fileItems, dirScanItems);
+        return (fileItems, dirScanItems, unsupportedItems);
     }
 
     internal static void ValidateUploadSourceFilePath(string localPath)
@@ -7875,7 +7892,12 @@ public class FtpTransferEngine : IAsyncDisposable
             }
         }
 
-        var (fileItems, dirScanItems) = PartitionRetryItems(confirmedRetryItems);
+        var (fileItems, dirScanItems, unsupportedRetryItems) = PartitionRetryItemsWithUnsupported(confirmedRetryItems);
+        foreach (var uItem in unsupportedRetryItems)
+        {
+            log($"[再試行除外・未対応項目] 自動再試行対象外のためそのまま保持しました: {uItem.Job.RemotePath}");
+            scanErrors.Add(uItem with { FailedAt = DateTime.Now });
+        }
         string retryResourceKey = BuildResourceKey(connInfoSnapshot);
         DownloadOwnershipIndex? retryOwnershipIndex = itemsToRetry.Any(i => !i.Job.IsUpload)
             ? DownloadPathOwnershipMap.LoadSnapshotIndexStrict()

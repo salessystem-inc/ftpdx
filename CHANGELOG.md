@@ -1,3 +1,15 @@
+## [v0.9.4] - 2026-12-09
+
+### Fixed & Improved (P2: 3件全件修正 ＋ xUnit 回帰テスト 318 ケースへ拡充)
+- **【P2-01】S3 の未対応キーを再試行対象から分離し、別フォルダへの誤再探索を防止 ＋ 全バケット一覧でのバケット情報保持 (`FtpTransferEngine.cs` / `RemoteStorageClients.cs` / `MainForm.cs`)**:
+  - 専用の失敗種別 `TransferJobKind.UnsupportedRemoteEntry` と `PartitionRetryItemsWithUnsupported` を導入し、未対応キー（例：`/data//`）が再試行時に `DirectoryScan` として `/data` へ正規化・誤再探索される不具合を完全に遮断（失敗タブでは `DL-UNSUP` として区別表示し、未対応項目のみの場合は再試行ボタンを無効化）。
+  - 全バケット一覧モード（`S3Bucket` 未指定）では `ParseListObjectsV2XmlDetailed` で未対応キーにバケット名プレフィックス（例：`prod/data//`）を保持し、バケット識別情報の欠落を防止。
+- **【P2-02】WebDAV の一括一覧取得（`Depth: 1`）で属性取得失敗（403 等）や種別不明（`resourcetype` 欠落）の子リソースを無言除外せず警告・失敗集計へ計上 (`RemoteStorageClients.cs` / `LocalizationManager.cs` / `lang/*.json`)**:
+  - `WebDavRemoteStorageClient` へ `LastListingUnsupportedEntries` と `ParsePropfindListingDetailedXml` を実装し、リソース自体の 404 を除く属性取得失敗および種別不明の子リソースを S3 と共通の未対応項目警告・失敗集計経路へ統合。
+- **【P2-03】実データを持つ末尾スラッシュ付き S3 オブジェクト（例：`data/archive/`・50 KB）を無言除外せず未対応項目として明示通知・失敗集計 (`RemoteStorageClients.cs`)**:
+  - `ParseListObjectsV2XmlDetailed` で `key.EndsWith('/')` 判定の前に `<Size>` を解析し、0 バイトの通常フォルダマーカーと実データ（`Size > 0`）を持つオブジェクトを厳密に区別。データ付き末尾スラッシュオブジェクトはサイズ明記のうえ未対応項目として警告・失敗計上。
+- **【自動回帰テスト拡充】`tests/FTPDX.Tests/SafetyAndRecoveryTests.cs` に 5 件の `[Fact]` テストを追加（`[Fact]` 207 件 ＋ `[Theory]` 12 メソッド・計 318 実行ケース）**。
+
 ## [v0.9.3] - 2026-12-09
 
 ### Security & Critical Fixes (P1: 1件)

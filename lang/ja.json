@@ -2,7 +2,7 @@
   "code": "ja",
   "name": "日本語",
   "author": "salessystem-inc",
-  "version": "0.9.3",
+  "version": "0.9.4",
   "strings": {
     "app.title": "FTPDX {0} — 軽量・高耐久 並列FTP/FTPSクライアント",
     "app.about_title": "FTPDX バージョン情報",
@@ -449,7 +449,7 @@
     "remote_archive.s3_bucket_required_for_trash": "Amazon S3 でバケット未指定（全バケット一覧モード）のまま「サーバーごみ箱へ移動」を使う場合は、バケット名を含めたパス（例: /my-bucket/.ftpdx_trash）を指定するか、接続設定でバケット名を指定してください。\n現在の指定: {0}",
     "ini.export_no_ftp_only": "FFFTP 互換 INI 形式で出力できる FTP / FTPS ブックマークがありません（{0} 件の SFTP / WebDAV / Amazon S3 ブックマークは INI 非対応です）。\n全プロトコルの移行には %APPDATA%\\FTPDX\\bookmarks.json をご利用ください。",
     "ini.export_skipped_non_ftp": "※ SFTP / WebDAV / Amazon S3 のブックマーク {0} 件は FFFTP 互換 INI 非対応のため除外しました:\n  {1}\n（全プロトコルの設定移行には %APPDATA%\\FTPDX\\bookmarks.json をご利用ください）",
-    "s3.unsupported_keys_skipped_log": "[警告] {0} で未対応の S3 キー {1} 件を一覧から除外しました: {2} ({3})",
-    "s3.unsupported_keys_skipped_status": "⚠ 未対応の S3 キー {0} 件を除外: {1}"
+    "s3.unsupported_keys_skipped_log": "[警告] {0} で未対応・属性取得不可の項目 {1} 件を一覧から除外しました: {2} ({3})",
+    "s3.unsupported_keys_skipped_status": "⚠ 未対応・属性取得不可の項目 {0} 件を除外: {1}"
   }
 }

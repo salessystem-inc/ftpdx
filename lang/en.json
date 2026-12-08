@@ -2,7 +2,7 @@
   "code": "en",
   "name": "English",
   "author": "salessystem-inc",
-  "version": "0.9.3",
+  "version": "0.9.4",
   "strings": {
     "app.title": "FTPDX {0} — Lightweight Resilient Parallel FTP/FTPS Client",
     "app.about_title": "About FTPDX",
@@ -449,7 +449,7 @@
     "remote_archive.s3_bucket_required_for_trash": "When using 'Move to server trash' on Amazon S3 without a pinned bucket, please specify a trash path that includes the bucket name (e.g., /my-bucket/.ftpdx_trash) or set the Bucket field in the connection bar.\nCurrent path: {0}",
     "ini.export_no_ftp_only": "There are no FTP/FTPS bookmarks to export to FFFTP-compatible INI ({0} SFTP/WebDAV/Amazon S3 bookmarks are not supported by FFFTP INI).\nTo migrate all protocols, copy %APPDATA%\\FTPDX\\bookmarks.json.",
     "ini.export_skipped_non_ftp": "* {0} SFTP / WebDAV / Amazon S3 bookmark(s) were excluded because FFFTP INI only supports FTP/FTPS:\n  {1}\n(To migrate all protocol settings, use %APPDATA%\\FTPDX\\bookmarks.json.)",
-    "s3.unsupported_keys_skipped_log": "[Warning] Excluded {1} unsupported S3 key(s) in {0}: {2} ({3})",
-    "s3.unsupported_keys_skipped_status": "⚠ Excluded {0} unsupported S3 key(s): {1}"
+    "s3.unsupported_keys_skipped_log": "[Warning] Excluded {1} unsupported/inaccessible item(s) in {0}: {2} ({3})",
+    "s3.unsupported_keys_skipped_status": "⚠ Excluded {0} unsupported/inaccessible item(s): {1}"
   }
 }
