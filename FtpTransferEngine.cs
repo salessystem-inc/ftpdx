@@ -698,6 +698,7 @@ internal static class DownloadPathOwnershipMap
         => LocalPathCanonicalizer.CanonicalizeForOwnershipKey(localPath);
 
     private const string StructuredKeyPrefix = "v2:";
+    internal const string ExternalFileOwnerSentinel = "__EXTERNAL_FILE_PROTECTED__";
 
     /// <summary>
     /// P2-04: 区切り文字 '|' の衝突を防ぐ所有権識別キー生成。
@@ -732,6 +733,7 @@ internal static class DownloadPathOwnershipMap
     internal static bool IsExactTrustedOwnerMatch(string? storedSourceKey, string? expectedSourceKey)
     {
         if (string.IsNullOrWhiteSpace(storedSourceKey) || string.IsNullOrWhiteSpace(expectedSourceKey)) return false;
+        if (string.Equals(storedSourceKey, ExternalFileOwnerSentinel, StringComparison.Ordinal)) return false;
         if (IsAmbiguousLegacySourceKey(storedSourceKey) || IsAmbiguousLegacySourceKey(expectedSourceKey)) return false;
         return string.Equals(storedSourceKey, expectedSourceKey, StringComparison.Ordinal);
     }
@@ -2845,6 +2847,30 @@ internal static class DownloadPathOwnershipMap
                                   !hasUnconfirmedReservation &&
                                   (sameOwnerOverwrite || (!wasTransformed && !index.StrictUntrackedExistingProtection));
 
+            // P1-02: ダウンロード開始時に不存在だった元の保存先候補(candidateLocalPath)へ外部アプリが新規ファイルを作成し、
+            // 衝突回避で別名(resolved)へ退避した場合、元の保存先候補に残る古い確定済み所有権を無効化して
+            // ExternalFileOwnerSentinel (Confirmed=false) を WAL へ永続保存する。
+            // これにより、別名ファイルを削除した後の次回ダウンロードや再起動後でも外部ファイルを上書き・誤スキップしない。
+            if (!candidateExistedBeforeDownload && !sameResolvedAsCandidate && File.Exists(candidateLocalPath))
+            {
+                bool needsCandidateProtect =
+                    !index.Entries.TryGetValue(normCandidate, out var existingCand) ||
+                    existingCand == null ||
+                    existingCand.Confirmed ||
+                    !string.Equals(existingCand.SourceKey, ExternalFileOwnerSentinel, StringComparison.Ordinal);
+                if (needsCandidateProtect)
+                {
+                    AppendWalRecordStrictUnlocked(index, new DownloadOwnershipWalRecord
+                    {
+                        Op = "S",
+                        K = normCandidate,
+                        S = ExternalFileOwnerSentinel,
+                        C = false,
+                        P = ""
+                    });
+                }
+            }
+
             string prevSource = previousCopy != null
                 ? (previousCopy.Confirmed ? previousCopy.SourceKey : previousCopy.PreviousSourceKey)
                 : "";
@@ -2864,9 +2890,23 @@ internal static class DownloadPathOwnershipMap
             }
             catch (Exception moveEx)
             {
+                bool externalRaceDetected = !allowOverwrite && moveEx is IOException && File.Exists(resolved);
                 try
                 {
-                    if (previousCopy != null)
+                    if (externalRaceDetected)
+                    {
+                        // P1-02: File.Move 直前のレースで外部アプリがファイルを作成した場合も、
+                        // 古い確定済み所有権へ戻さず外部保護状態(Confirmed=false)を永続保存する
+                        AppendWalRecordStrictUnlocked(index, new DownloadOwnershipWalRecord
+                        {
+                            Op = "S",
+                            K = normKey,
+                            S = ExternalFileOwnerSentinel,
+                            C = false,
+                            P = ""
+                        });
+                    }
+                    else if (previousCopy != null)
                     {
                         AppendWalRecordStrictUnlocked(index, new DownloadOwnershipWalRecord
                         {
@@ -2888,7 +2928,7 @@ internal static class DownloadPathOwnershipMap
                 }
                 catch { }
 
-                if (!allowOverwrite && moveEx is IOException && File.Exists(resolved))
+                if (externalRaceDetected)
                 {
                     throw new NonRetryableTransferException(
                         SafeUploadOutcome.RecoveryRequired,
@@ -3174,6 +3214,43 @@ public class FtpTransferEngine : IAsyncDisposable
             return $"v2:{normHost.Length}:{normHost}|{port}|{normUser.Length}:{normUser}";
         }
         return $"{normHost}|{port}|{normUser}";
+    }
+
+    internal static string BuildLegacyResourceKey(string host, int port, string user)
+        => $"{host.Trim().ToLowerInvariant()}|{port}|{user.Trim()}";
+
+    internal static bool TryDecodeStructuredResourceKey(string? resourceKey, out string host, out int port, out string user)
+    {
+        host = "";
+        port = 0;
+        user = "";
+        if (string.IsNullOrWhiteSpace(resourceKey) || !resourceKey.StartsWith("v2:", StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        int idx = 3;
+        int colon1 = resourceKey.IndexOf(':', idx);
+        if (colon1 <= idx || !int.TryParse(resourceKey[idx..colon1], out int hostLen) || hostLen < 0) return false;
+        int hostStart = colon1 + 1;
+        if (hostStart + hostLen >= resourceKey.Length || resourceKey[hostStart + hostLen] != '|') return false;
+        string parsedHost = resourceKey.Substring(hostStart, hostLen);
+
+        int portStart = hostStart + hostLen + 1;
+        int pipe2 = resourceKey.IndexOf('|', portStart);
+        if (pipe2 <= portStart || !int.TryParse(resourceKey[portStart..pipe2], out int parsedPort) || parsedPort < 0) return false;
+
+        int uLenStart = pipe2 + 1;
+        int colon2 = resourceKey.IndexOf(':', uLenStart);
+        if (colon2 <= uLenStart || !int.TryParse(resourceKey[uLenStart..colon2], out int userLen) || userLen < 0) return false;
+        int userStart = colon2 + 1;
+        if (userStart + userLen != resourceKey.Length) return false;
+        string parsedUser = resourceKey.Substring(userStart, userLen);
+
+        host = parsedHost;
+        port = parsedPort;
+        user = parsedUser;
+        return true;
     }
 
     public event Action<string>? ConnectionStateChanged;
@@ -7698,7 +7775,7 @@ public class FtpTransferEngine : IAsyncDisposable
         public required Func<string, CancellationToken, Task<long>> GetInitialOriginalSizeAsync { get; init; }
         public Func<CancellationToken, Task<RemoteFileExistence>>? ConfirmBeforeSwapWithExistenceAsync { get; init; }
         public Action? OnMainConfirmedNotFound { get; init; }
-        public Func<long, CancellationToken, Task<RemoteFileExistence>>? EnsureBackupMatchesSizeBeforeStagingAsync { get; init; }
+        public Func<long, CancellationToken, Task<(RemoteFileExistence Existence, long VerifiedSize)>>? EnsureBackupMatchesSizeBeforeStagingAsync { get; init; }
         public required Func<string, string, CancellationToken, Task<FtpStatus>> UploadTempAsync { get; init; }
         public required Func<string, string, CancellationToken, Task<long>> VerifyUploadedTempSizeAsync { get; init; }
         public required Func<string, string, CancellationToken, Task> RenameAsync { get; init; }
@@ -7728,7 +7805,7 @@ public class FtpTransferEngine : IAsyncDisposable
         Action<string> log,
         CancellationToken ct,
         Action? onMainConfirmedNotFound = null,
-        Func<AsyncFtpClient, long, CancellationToken, Task<RemoteFileExistence>>? ensureBackupMatchesSizeBeforeStagingAsync = null)
+        Func<AsyncFtpClient, long, CancellationToken, Task<(RemoteFileExistence Existence, long VerifiedSize)>>? ensureBackupMatchesSizeBeforeStagingAsync = null)
     {
         var ops = new SafeUploadRemoteOps
         {
@@ -8097,9 +8174,9 @@ public class FtpTransferEngine : IAsyncDisposable
 
                     if (existsNow == RemoteFileExistence.Exists && ops.EnsureBackupMatchesSizeBeforeStagingAsync != null)
                     {
-                        // P1-02: 退避直前に取得した実サイズ(curOrig)が直近のバックアップスナップショットと一致しているか検証し、
-                        // 不一致時は再バックアップを実行する（失敗時は例外停止し、未バックアップの既存ファイルを退避・削除しない）
-                        var backupSyncState = await ops.EnsureBackupMatchesSizeBeforeStagingAsync(curOrig, ct);
+                        // P1-02 / P2-03: 退避直前に取得した実サイズ(curOrig)が直近のバックアップスナップショットと一致しているか検証し、
+                        // 不一致時は再バックアップを実行して確定した最新サイズ(backupVerifiedSize)を curOrig / journal.OriginalSize へ反映する
+                        var (backupSyncState, backupVerifiedSize) = await ops.EnsureBackupMatchesSizeBeforeStagingAsync(curOrig, ct);
                         if (backupSyncState == RemoteFileExistence.NotFound)
                         {
                             ops.OnMainConfirmedNotFound?.Invoke();
@@ -8114,6 +8191,10 @@ public class FtpTransferEngine : IAsyncDisposable
                                     ? SafeUploadOutcome.RecoveryRequired
                                     : SafeUploadOutcome.CommitStateUnknown,
                                 $"退避直前のバックアップ整合確認で通常ファイルを確認できませんでした (state={backupSyncState}): {remotePath}");
+                        }
+                        else if (backupVerifiedSize >= 0)
+                        {
+                            curOrig = backupVerifiedSize;
                         }
                     }
 
@@ -8157,14 +8238,13 @@ public class FtpTransferEngine : IAsyncDisposable
                     }
                 }
 
-                // P1-02 / P2-04: MAIN退避完了後、TEMP -> MAIN の最終リネーム直前に
-                // 1) MAINが引き続き不存在(NotFound)であることを確認（別ファイル・ディレクトリ出現や確認不能時は
-                //    上書きも強制ロールバックも禁止し、MAIN/OLD/TEMPの全候補を ManualReviewRequired で保護する）
-                // 2) 一時ファイルの種類・存在・サイズを再検証（異常時は安全ロールバックでOLDをMAINへ復元）
-                if (stagedOldConfirmed)
+                // P1-02 / P2-04: 旧ファイル退避の有無(stagedOldConfirmed)にかかわらず、TEMP -> MAIN の最終リネーム直前に必ず
+                // 1) MAINが引き続き不存在(NotFound)であることを確認（再出現・ディレクトリ衝突・確認不能時は上書き禁止で保護停止）
+                // 2) 一時ファイルの種類・存在・サイズを再検証（旧ファイル退避済みの場合は安全ロールバックへ接続、未退避の場合は安全停止）
+                var mainBeforeFinalSwap = await ops.CheckMainExistsAsync(remotePath, ct);
+                if (mainBeforeFinalSwap != RemoteFileExistence.NotFound)
                 {
-                    var mainBeforeFinalSwap = await ops.CheckMainExistsAsync(remotePath, ct);
-                    if (mainBeforeFinalSwap != RemoteFileExistence.NotFound)
+                    if (stagedOldConfirmed)
                     {
                         journal.State = UploadJournalState.ManualReviewRequired;
                         journal.Note = $"旧ファイル退避後の最終切替直前に本ファイルパスで予期しない状態({mainBeforeFinalSwap})を検出したため、上書き・強制ロールバックを行わず全候補(MAIN/OLD/TEMP)を保護しました。";
@@ -8175,8 +8255,28 @@ public class FtpTransferEngine : IAsyncDisposable
                             $"旧ファイル退避後の最終切替直前に本ファイルパスで予期しない状態({mainBeforeFinalSwap})を検出したため、全候補を保護して停止しました: {remotePath}");
                     }
 
-                    await EnsureTempReadyBeforeSwapAsync("最終切替", allowRollbackOnFailure: true);
+                    if (mainBeforeFinalSwap == RemoteFileExistence.DirectoryConflict)
+                    {
+                        explicitUserAbort = true;
+                        journal.State = UploadJournalState.TempUploaded;
+                        UploadRecoveryJournal.UpsertStrict(journal);
+                        throw new NonRetryableTransferException(
+                            SafeUploadOutcome.RecoveryRequired,
+                            $"最終切替直前にアップロード先で同名ディレクトリを検出したため切替を中止しました: {remotePath}");
+                    }
+
+                    journal.State = UploadJournalState.ManualReviewRequired;
+                    journal.Note = $"最終切替直前に本ファイルパスで予期しない状態({mainBeforeFinalSwap})を検出したため、無確認上書きを行わず保護停止しました。";
+                    UploadRecoveryJournal.UpsertStrict(journal);
+                    log($"[要手動確認] 最終切替直前に本ファイルパスの変化を検知したため保護停止しました ({mainBeforeFinalSwap}): {remotePath}");
+                    throw new NonRetryableTransferException(
+                        mainBeforeFinalSwap == RemoteFileExistence.Exists
+                            ? SafeUploadOutcome.RecoveryRequired
+                            : SafeUploadOutcome.CommitStateUnknown,
+                        $"最終切替直前に本ファイルパスで予期しない状態({mainBeforeFinalSwap})を検出したため、切替を中止して保護しました: {remotePath}");
                 }
+
+                await EnsureTempReadyBeforeSwapAsync("最終切替", allowRollbackOnFailure: stagedOldConfirmed);
 
                 try
                 {
@@ -8729,7 +8829,7 @@ public class FtpTransferEngine : IAsyncDisposable
         return observed;
     }
 
-    private static async Task<RemoteFileExistence?> VerifyOrRebackupBeforeOverwriteAsync(
+    private static async Task<(RemoteFileExistence Existence, long VerifiedSize)?> VerifyOrRebackupBeforeOverwriteAsync(
         AsyncFtpClient client,
         string remotePath,
         UploadBackupSummary backupSummary,
@@ -8755,7 +8855,7 @@ public class FtpTransferEngine : IAsyncDisposable
         {
             throw new IOException($"上書き直前のファイル存在再確認が失敗しました（安全のため中断）: {remotePath}");
         }
-        if (currentExistence == RemoteFileExistence.NotFound) return RemoteFileExistence.NotFound;
+        if (currentExistence == RemoteFileExistence.NotFound) return (RemoteFileExistence.NotFound, -1L);
 
         long curSize = -1;
         DateTime curModUtc = DateTime.MinValue;
@@ -8772,7 +8872,7 @@ public class FtpTransferEngine : IAsyncDisposable
             curSize != snap.RemoteSize ||
             curModUtc != snap.RemoteModifiedUtc;
 
-        if (!changed) return RemoteFileExistence.Exists;
+        if (!changed) return (RemoteFileExistence.Exists, curSize >= 0 ? curSize : snap.RemoteSize);
 
         if (!localBackupIntact && snap.RemoteExisted)
         {
@@ -8875,7 +8975,7 @@ public class FtpTransferEngine : IAsyncDisposable
                 syncRoot,
                 pendingCommitEntry: candidateSnap);
             log($"[変更検知・再退避] 上書き直前にサーバー側変更を検知し再退避しました: {remotePath} -> {relPath}");
-            return RemoteFileExistence.Exists;
+            return (RemoteFileExistence.Exists, verifiedBackupSize);
         }
         catch
         {
@@ -9241,35 +9341,35 @@ public class FtpTransferEngine : IAsyncDisposable
                                             tok => ConfirmOverwriteIfExistsAsync(c, tok),
                                             backupSummary == null
                                                 ? null
-                                                : tok => VerifyOrRebackupBeforeOverwriteAsync(
-                                                    c, job.RemotePath, backupSummary, connInfoSnapshot, remoteBaseForManifest ?? "/", log, tok),
+                                                : async tok => (await VerifyOrRebackupBeforeOverwriteAsync(
+                                                    c, job.RemotePath, backupSummary, connInfoSnapshot, remoteBaseForManifest ?? "/", log, tok))?.Existence,
                                             () => approvedForExistingOverwrite = false,
                                             () => Volatile.Read(ref skipAllUploadExistingFlag) != 0,
                                             t);
 
                                     try
                                     {
-                                        async Task<RemoteFileExistence> EnsureBackupBeforeStagingAsync(AsyncFtpClient c, long liveOrigSize, CancellationToken t)
+                                        async Task<(RemoteFileExistence Existence, long VerifiedSize)> EnsureBackupBeforeStagingAsync(AsyncFtpClient c, long liveOrigSize, CancellationToken t)
                                         {
                                             if (backupSummary == null || !backupSummary.Enabled)
                                             {
-                                                return RemoteFileExistence.Exists;
+                                                return (RemoteFileExistence.Exists, liveOrigSize);
                                             }
                                             BackupFileSnapshot? snap = null;
                                             backupSummary.Snapshots?.TryGetValue(job.RemotePath, out snap);
                                             if (DoesBackupSnapshotMatchLiveSize(snap, liveOrigSize))
                                             {
-                                                return RemoteFileExistence.Exists;
+                                                return (RemoteFileExistence.Exists, liveOrigSize);
                                             }
                                             log($"[退避直前バックアップ再確認] 既存ファイルのサイズ変化またはバックアップ不整合を検知したため再退避します (実測={liveOrigSize} B): {job.RemotePath}");
                                             var rebackupResult = await VerifyOrRebackupBeforeOverwriteAsync(
                                                 c, job.RemotePath, backupSummary, connInfoSnapshot, remoteBaseForManifest ?? "/", log, t);
-                                            if (rebackupResult == RemoteFileExistence.NotFound)
+                                            if (rebackupResult is { Existence: RemoteFileExistence.NotFound })
                                             {
                                                 approvedForExistingOverwrite = false;
-                                                return RemoteFileExistence.NotFound;
+                                                return (RemoteFileExistence.NotFound, -1L);
                                             }
-                                            return rebackupResult ?? RemoteFileExistence.Exists;
+                                            return rebackupResult ?? (RemoteFileExistence.Exists, liveOrigSize);
                                         }
 
                                         await UploadFileAtomicSafeAsync(
@@ -9900,6 +10000,11 @@ public class FtpTransferEngine : IAsyncDisposable
             string normKey = DownloadPathOwnershipMap.NormalizeLocalKey(pathToTest);
             if (ownershipMap != null && ownershipMap.TryGetValue(normKey, out var entry))
             {
+                if (string.Equals(entry.SourceKey, DownloadPathOwnershipMap.ExternalFileOwnerSentinel, StringComparison.Ordinal))
+                {
+                    // P1-02: 過去に外部アプリ作成ファイルとして保護したパスは、実ファイルが存在する限り衝突として別名保存へ分離する
+                    return existsOnDisk;
+                }
                 if (DownloadPathOwnershipMap.IsExactTrustedOwnerMatch(entry.SourceKey, expectedSourceKey))
                 {
                     // P1-04: 未確定の所有権予約(Confirmed=false)しかないパスに実ファイルが存在する場合、

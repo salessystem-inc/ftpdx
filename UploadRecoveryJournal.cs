@@ -312,13 +312,17 @@ internal static class UploadRecoveryJournal
         }
     }
 
+    /// <summary>
+    /// P1-01: Host・Port・User が記録されている場合は旧形式 ResourceKey を優先せず、
+    /// 現行の正規 ResourceKey（'|' 含有時は v2:... 形式）を確定して旧版復旧ジャーナルとの互換性を保証する。
+    /// </summary>
     public static string ResolveEntryResourceKey(UploadJournalEntry entry)
     {
-        if (!string.IsNullOrWhiteSpace(entry.ResourceKey)) return entry.ResourceKey;
-        if (!string.IsNullOrWhiteSpace(entry.Host))
+        if (!string.IsNullOrWhiteSpace(entry.Host) && entry.Port > 0)
         {
-            return FtpTransferEngine.BuildResourceKey(entry.Host, entry.Port, entry.User);
+            return FtpTransferEngine.BuildResourceKey(entry.Host, entry.Port, entry.User ?? "");
         }
+        if (!string.IsNullOrWhiteSpace(entry.ResourceKey)) return entry.ResourceKey;
         if (!string.IsNullOrWhiteSpace(entry.SiteKey))
         {
             string[] parts = entry.SiteKey.Split('|');
@@ -328,6 +332,45 @@ internal static class UploadRecoveryJournal
             }
         }
         return entry.SiteKey;
+    }
+
+    /// <summary>
+    /// P1-01: 復旧ジャーナルのエントリが対象リソースキー(新形式 v2:... または旧形式 host|port|user)と一致するか判定する。
+    /// ・Host/Port/User があるエントリは正規 ResourceKey で厳密一致する（旧版が書いた旧形式 ResourceKey も正しく認識）
+    /// ・Host 未記録の超旧版エントリが旧形式 ResourceKey のみを持つ場合も、対象リソースの旧形式キーと照合して保護漏れを防ぐ
+    /// </summary>
+    public static bool EntryMatchesResourceKey(UploadJournalEntry entry, string targetResourceKey)
+    {
+        if (string.IsNullOrWhiteSpace(targetResourceKey)) return false;
+
+        string resolved = ResolveEntryResourceKey(entry);
+        if (string.Equals(resolved, targetResourceKey, StringComparison.Ordinal))
+        {
+            return true;
+        }
+
+        // 旧版プロセスやテストが旧形式キーで検索した場合も、正規化済みエントリの旧形式表現と照合する
+        if (FtpTransferEngine.TryDecodeStructuredResourceKey(resolved, out string eh, out int ep, out string eu))
+        {
+            string entryLegacy = FtpTransferEngine.BuildLegacyResourceKey(eh, ep, eu);
+            if (string.Equals(entryLegacy, targetResourceKey, StringComparison.Ordinal))
+            {
+                return true;
+            }
+        }
+
+        // Host 未記録の旧形式エントリのみ、対象 v2:... キーの旧形式表現と照合して保護記録の見落としを防止する
+        if (string.IsNullOrWhiteSpace(entry.Host) &&
+            FtpTransferEngine.TryDecodeStructuredResourceKey(targetResourceKey, out string th, out int tp, out string tu))
+        {
+            string targetLegacy = FtpTransferEngine.BuildLegacyResourceKey(th, tp, tu);
+            if (string.Equals(resolved, targetLegacy, StringComparison.Ordinal))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     public static string CanonicalizeRemotePathForLockComparison(string rawPath)
@@ -435,7 +478,7 @@ internal static class UploadRecoveryJournal
     {
         return ExecuteWithLock(() =>
             LoadDocumentStrictUnlocked().Entries
-                .Where(e => string.Equals(ResolveEntryResourceKey(e), resourceKey, StringComparison.Ordinal))
+                .Where(e => EntryMatchesResourceKey(e, resourceKey))
                 .ToList());
     }
 
@@ -447,7 +490,7 @@ internal static class UploadRecoveryJournal
     {
         return ExecuteWithLock(() =>
             LoadDocumentStrictUnlocked().Entries.FirstOrDefault(e =>
-                string.Equals(ResolveEntryResourceKey(e), resourceKey, StringComparison.Ordinal) &&
+                EntryMatchesResourceKey(e, resourceKey) &&
                 !string.Equals(e.Id, excludeEntryId, StringComparison.Ordinal) &&
                 EntryBlocksOperation(e, remotePath, isDirectory)));
     }
@@ -465,6 +508,7 @@ internal static class UploadRecoveryJournal
             if (entry.State == UploadJournalState.ManualReviewRequired) return false;
             if (GetOwnerLiveness(entry) != OwnerLivenessState.Dead) return false;
 
+            entry.ResourceKey = ResolveEntryResourceKey(entry);
             entry.OwnerInstanceId = CurrentInstanceId;
             entry.OwnerProcessId = CurrentProcessId;
             entry.OwnerProcessStartUtcTicks = CurrentProcessStartUtcTicks;
@@ -550,7 +594,7 @@ internal static class UploadRecoveryJournal
             }
 
             if (!string.IsNullOrWhiteSpace(expectedResourceKey) &&
-                !string.Equals(ResolveEntryResourceKey(entry), expectedResourceKey, StringComparison.Ordinal))
+                !EntryMatchesResourceKey(entry, expectedResourceKey))
             {
                 reason = "接続先サーバーが復旧エントリの対象サーバーと一致しません。";
                 return false;
@@ -575,6 +619,7 @@ internal static class UploadRecoveryJournal
                 }
             }
 
+            entry.ResourceKey = ResolveEntryResourceKey(entry);
             entry.OwnerInstanceId = CurrentInstanceId;
             entry.OwnerProcessId = CurrentProcessId;
             entry.OwnerProcessStartUtcTicks = CurrentProcessStartUtcTicks;
@@ -632,7 +677,7 @@ internal static class UploadRecoveryJournal
             entry.StagedCurrentMainHistory ??= new List<string>();
 
             var conflict = doc.Entries.FirstOrDefault(e =>
-                string.Equals(ResolveEntryResourceKey(e), resKey, StringComparison.Ordinal) &&
+                EntryMatchesResourceKey(e, resKey) &&
                 (EntryBlocksOperation(e, entry.RemotePath, entry.RemotePathIsDirectory) ||
                  (!string.IsNullOrWhiteSpace(entry.SecondaryRemotePath) && EntryBlocksOperation(e, entry.SecondaryRemotePath, entry.RemotePathIsDirectory))));
 
@@ -849,7 +894,15 @@ internal static class UploadRecoveryJournal
                     if (!string.Equals(storedHash, expectedHash, StringComparison.OrdinalIgnoreCase))
                         return JournalParseKind.Invalid;
 
-                    foreach (var e in parsedEntries) e.ResourceKey = ResolveEntryResourceKey(e);
+                    // P1-01: 旧版プロセスが稼働中に作成した旧形式 ResourceKey を不用意に書き換えないよう、
+                    // 空の場合のみ補完し、照合は EntryMatchesResourceKey / ResolveEntryResourceKey で統一する
+                    foreach (var e in parsedEntries)
+                    {
+                        if (string.IsNullOrWhiteSpace(e.ResourceKey))
+                        {
+                            e.ResourceKey = ResolveEntryResourceKey(e);
+                        }
+                    }
                     doc = new UploadJournalDocument
                     {
                         SchemaVersion = UploadJournalDocument.CurrentSchemaVersion,

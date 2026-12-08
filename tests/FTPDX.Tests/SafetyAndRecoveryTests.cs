@@ -2330,6 +2330,52 @@ public sealed class SafetyAndRecoveryTests : IDisposable
         Assert.NotEqual(dest, saved2, StringComparer.OrdinalIgnoreCase);
         Assert.Equal("NEW_EXTERNAL_APP_DATA", File.ReadAllText(dest, Encoding.UTF8));
         Assert.Equal("SECOND_FTP_DATA", File.ReadAllText(saved2, Encoding.UTF8));
+
+        // P1-02 (v0.7.29): Delete the aliased file AND simulate an app restart (cold reload from disk)!
+        // Old confirmed ownership on dest MUST have been invalidated and persisted as ExternalFileOwnerSentinel!
+        File.Delete(saved2);
+        DownloadPathOwnershipMap.InvalidateInMemoryCache();
+
+        var destEntryAfterRestart = DownloadPathOwnershipMap.TryGetEntryStrict(dest);
+        Assert.NotNull(destEntryAfterRestart);
+        Assert.False(destEntryAfterRestart!.Confirmed);
+        Assert.Equal(DownloadPathOwnershipMap.ExternalFileOwnerSentinel, destEntryAfterRestart.SourceKey);
+        Assert.Null(DownloadPathOwnershipMap.TryGetConfirmedOwnerStrict(dest));
+
+        // Same-size skip MUST NOT skip the external file even when remote size matches exact byte length!
+        long extSize = new FileInfo(dest).Length;
+        var sameSizeJob = new TransferJob("/report.csv", dest, extSize, IsUpload: false, TransferJobKind.FileTransfer, dlRoot);
+        Assert.False(FtpTransferEngine.IsSameSizeLocalFile(sameSizeJob, skipSameSize: true, resKey));
+
+        // 3rd download (dest now ALREADY existed at start!): MUST STILL NOT overwrite external file B!
+        string tmp3 = FtpTransferEngine.BuildIndependentLocalTempPath(dest);
+        File.WriteAllText(tmp3, "THIRD_FTP_DATA", new UTF8Encoding(false));
+        bool observedOverwrite3 = true;
+        string saved3 = DownloadPathOwnershipMap.CommitDownloadedFileAtomically(
+            dlRoot, dest, "/report.csv", resKey, false,
+            (resolved, allowOverwrite) =>
+            {
+                observedOverwrite3 = allowOverwrite;
+                File.Move(tmp3, resolved, overwrite: allowOverwrite);
+            },
+            candidateExistedBeforeDownload: true);
+
+        Assert.False(observedOverwrite3);
+        Assert.NotEqual(dest, saved3, StringComparer.OrdinalIgnoreCase);
+        Assert.Equal("NEW_EXTERNAL_APP_DATA", File.ReadAllText(dest, Encoding.UTF8));
+        Assert.Equal("THIRD_FTP_DATA", File.ReadAllText(saved3, Encoding.UTF8));
+
+        // Once the user removes both dest and saved3, a fresh download cleanly reclaims dest and confirms ownership!
+        File.Delete(dest);
+        File.Delete(saved3);
+        string tmp4 = FtpTransferEngine.BuildIndependentLocalTempPath(dest);
+        File.WriteAllText(tmp4, "FOURTH_CLEAN_DATA", new UTF8Encoding(false));
+        string saved4 = DownloadPathOwnershipMap.CommitDownloadedFileAtomically(
+            dlRoot, dest, "/report.csv", resKey, false,
+            (resolved, allowOverwrite) => File.Move(tmp4, resolved, overwrite: allowOverwrite),
+            candidateExistedBeforeDownload: false);
+        Assert.Equal(dest, saved4, StringComparer.OrdinalIgnoreCase);
+        Assert.Equal(DownloadPathOwnershipMap.BuildSourceKey(resKey, "/report.csv"), DownloadPathOwnershipMap.TryGetConfirmedOwnerStrict(dest));
     }
 
     [Fact]
@@ -6516,7 +6562,7 @@ public sealed class SafetyAndRecoveryTests : IDisposable
             {
                 Assert.Equal(200L, liveSz);
                 rebackupSucceededCalls++;
-                return Task.FromResult(RemoteFileExistence.Exists);
+                return Task.FromResult((RemoteFileExistence.Exists, 200L));
             },
             RenameAsync = (_, _, _) =>
             {
@@ -6676,6 +6722,326 @@ public sealed class SafetyAndRecoveryTests : IDisposable
             new TransferJob("/bar.csv", legacyFile, 10, IsUpload: false, TransferJobKind.FileTransfer, dlRoot), true, resA));
         Assert.False(FtpTransferEngine.IsSameSizeLocalFile(
             new TransferJob("/foo|/bar.csv", legacyFile, 10, IsUpload: false, TransferJobKind.FileTransfer, dlRoot), true, resB));
+    }
+
+    [Fact]
+    public void RecoveryJournal_LegacyResourceKeyWithPipeUser_MatchesNewV2KeyAndBlocksNewUploadAndPreservesLiveLegacyEntry()
+    {
+        // P1-01: Simulate a v0.7.26 SchemaVersion=3 recovery journal written for a pipe-containing username
+        // ("alice|/foo") using the old flat ResourceKey ("ftp.example.com|21|alice|/foo") with valid EntriesSha256.
+        const string host = "ftp.example.com";
+        const int port = 21;
+        const string pipeUser = "alice|/foo";
+        string legacyResKey = FtpTransferEngine.BuildLegacyResourceKey(host, port, pipeUser);
+        string v2ResKey = FtpTransferEngine.BuildResourceKey(host, port, pipeUser);
+        string otherUserKey = FtpTransferEngine.BuildResourceKey(host, port, "alice");
+        Assert.NotEqual(legacyResKey, v2ResKey);
+        Assert.StartsWith("v2:", v2ResKey);
+
+        var deadLegacyEntry = new UploadJournalEntry
+        {
+            Id = "p101-legacy-dead",
+            ResourceKey = legacyResKey,
+            SiteKey = $"{legacyResKey}|2",
+            Host = host,
+            Port = port,
+            User = pipeUser,
+            RemotePath = "/public_html/app.php",
+            OldRemotePath = "/public_html/._ftpdx_old.ftpdxold",
+            State = UploadJournalState.ManualReviewRequired,
+            OwnerInstanceId = "dead-v0726-instance",
+            OwnerProcessId = 999999,
+            OwnerProcessStartUtcTicks = 123456,
+            UpdatedAtUtc = "2026-12-08T00:00:00.0000000Z"
+        };
+
+        var liveLegacyEntry = new UploadJournalEntry
+        {
+            Id = "p101-legacy-live",
+            ResourceKey = legacyResKey,
+            SiteKey = $"{legacyResKey}|2",
+            Host = host,
+            Port = port,
+            User = pipeUser,
+            RemotePath = "/public_html/live_other.php",
+            State = UploadJournalState.TempUploadPending,
+            OwnerInstanceId = "other-live-v0726-instance",
+            OwnerProcessId = Environment.ProcessId,
+            OwnerProcessStartUtcTicks = UploadRecoveryJournal.CurrentProcessStartUtcTicks,
+            UpdatedAtUtc = "2026-12-08T00:00:00.0000000Z"
+        };
+
+        // Also test an ultra-legacy entry with NO Host/Port, only old flat ResourceKey
+        var hostlessLegacyEntry = new UploadJournalEntry
+        {
+            Id = "p101-legacy-hostless",
+            ResourceKey = legacyResKey,
+            RemotePath = "/public_html/hostless.php",
+            State = UploadJournalState.ManualReviewRequired,
+            UpdatedAtUtc = "2026-12-08T00:00:00.0000000Z"
+        };
+
+        var seedEntries = new List<UploadJournalEntry> { deadLegacyEntry, liveLegacyEntry, hostlessLegacyEntry };
+        string jsonOptsText = JsonSerializer.Serialize(new UploadJournalDocument
+        {
+            SchemaVersion = UploadJournalDocument.CurrentSchemaVersion,
+            Generation = 1,
+            UpdatedAtUtc = "2026-12-08T00:00:00.0000000Z",
+            EntriesSha256 = UploadRecoveryJournal.ComputeEntriesSha256(seedEntries),
+            Entries = seedEntries
+        });
+
+        string journalDir = UploadRecoveryJournal.JournalDirectoryOverride!;
+        Directory.CreateDirectory(journalDir);
+        File.WriteAllText(UploadRecoveryJournal.JournalPath, jsonOptsText, new UTF8Encoding(false));
+
+        // 1) New v0.7.29 connecting with v2ResKey MUST see all 3 legacy entries!
+        var loaded = UploadRecoveryJournal.LoadForResourceStrict(v2ResKey);
+        Assert.Equal(3, loaded.Count);
+
+        // 2) Unrelated account ("alice") MUST NOT falsely match any of them!
+        Assert.Empty(UploadRecoveryJournal.LoadForResourceStrict(otherUserKey));
+
+        // 3) Blocking lookup & RegisterNewStrict MUST block new uploads to /public_html/app.php and /public_html/hostless.php!
+        Assert.NotNull(UploadRecoveryJournal.FindBlockingEntryForResourcePath(v2ResKey, "/public_html/app.php"));
+        Assert.NotNull(UploadRecoveryJournal.FindBlockingEntryForResourcePath(v2ResKey, "/public_html/hostless.php"));
+
+        var blockedNewUpload = new UploadJournalEntry
+        {
+            Id = "p101-new-blocked",
+            ResourceKey = v2ResKey,
+            Host = host,
+            Port = port,
+            User = pipeUser,
+            RemotePath = "/public_html/app.php",
+            State = UploadJournalState.TempUploadPending
+        };
+        Assert.Throws<NonRetryableTransferException>(() => UploadRecoveryJournal.RegisterNewStrict(blockedNewUpload));
+
+        // 4) Registering a non-conflicting new upload MUST preserve the live legacy entry's original ResourceKey on disk!
+        var allowedNewUpload = new UploadJournalEntry
+        {
+            Id = "p101-new-ok",
+            ResourceKey = v2ResKey,
+            Host = host,
+            Port = port,
+            User = pipeUser,
+            RemotePath = "/public_html/unrelated.php",
+            State = UploadJournalState.TempUploadPending
+        };
+        UploadRecoveryJournal.RegisterNewStrict(allowedNewUpload);
+
+        // Legacy process querying with legacyResKey MUST STILL see both its own live entry AND the new v2 entry (mutual exclusion)!
+        var seenByLegacy = UploadRecoveryJournal.LoadForResourceStrict(legacyResKey);
+        Assert.Equal(4, seenByLegacy.Count);
+        Assert.Equal(legacyResKey, seenByLegacy.Single(e => e.Id == "p101-legacy-live").ResourceKey);
+
+        // 5) Manual resolution claim with v2ResKey MUST succeed on deadLegacyEntry!
+        bool claimed = UploadRecoveryJournal.TryClaimForManualResolutionStrict(
+            "p101-legacy-dead", "sess-manual", v2ResKey, deadLegacyEntry.UpdatedAtUtc,
+            out var claimedEntry, out string reason);
+        Assert.True(claimed, reason);
+        Assert.NotNull(claimedEntry);
+        Assert.Equal(v2ResKey, claimedEntry!.ResourceKey);
+    }
+
+    [Fact]
+    public async Task SafeUploadCore_RebackupBeforeStagingUpdatesOriginalSizeForRollback()
+    {
+        // P2-03: Right before staging, GetVerifiedRemoteSizeAsync observes 200B, then external update changes it to 300B,
+        // and EnsureBackupMatchesSizeBeforeStagingAsync re-backs up and returns (Exists, 300L).
+        // When final TEMP -> MAIN rename fails, TryRollbackOldAsync MUST receive expectedOriginalSize == 300 (NOT stale 200)!
+        string upRoot = Path.Combine(_tempRoot, "p203_rebackup_size_rollback");
+        Directory.CreateDirectory(upRoot);
+        string localSrc = Path.Combine(upRoot, "site.bin");
+        File.WriteAllText(localSrc, "NEW_PAYLOAD", new UTF8Encoding(false));
+        var conn = new FtpConnectionInfo("ftp.example.com", 21, "u", "p");
+        string resKey = FtpTransferEngine.BuildResourceKey(conn.Host, conn.Port, conn.User);
+
+        int renameCalls = 0;
+        long observedRollbackExpectedSize = -1;
+
+        var ops = new FtpTransferEngine.SafeUploadRemoteOps
+        {
+            GetInitialOriginalSizeAsync = (_, _) => Task.FromResult(100L),
+            UploadTempAsync = (_, _, _) => Task.FromResult(FtpStatus.Success),
+            VerifyUploadedTempSizeAsync = (_, _, _) => Task.FromResult(11L),
+            CheckMainExistsAsync = (_, _) => Task.FromResult(renameCalls >= 2 ? RemoteFileExistence.NotFound : RemoteFileExistence.Exists),
+            CheckTempExistsAsync = (_, _) => Task.FromResult(RemoteFileExistence.Exists),
+            GetVerifiedRemoteSizeAsync = (_, _) => Task.FromResult(200L),
+            EnsureBackupMatchesSizeBeforeStagingAsync = (liveSz, _) =>
+            {
+                Assert.Equal(200L, liveSz);
+                // Re-backup observes and backs up the newer 300B version!
+                return Task.FromResult((RemoteFileExistence.Exists, 300L));
+            },
+            RenameAsync = (_, _, _) =>
+            {
+                renameCalls++;
+                if (renameCalls == 1) throw new IOException("550 Direct overwrite rejected");
+                if (renameCalls == 2) return Task.CompletedTask; // MAIN (300B) -> OLD succeeds
+                throw new IOException("Connection dropped during final TEMP -> MAIN");
+            },
+            VerifyDirectSwapOutcomeAsync = (_, _, _) =>
+                Task.FromResult(renameCalls == 1 ? (false, true) : (false, false)),
+            EnsureConnectedAsync = _ => Task.CompletedTask,
+            ConfirmOldStagedAsync = (_, _) => Task.FromResult(OldStageConfirmation.ConfirmedStaged),
+            DeleteOldAndVerifyGoneAsync = (_, _) => Task.FromResult(true),
+            TryRollbackOldAsync = (_, _, expectedOrigSz) =>
+            {
+                observedRollbackExpectedSize = expectedOrigSz;
+                return Task.FromResult(expectedOrigSz == 300L ? RollbackOutcome.Restored : RollbackOutcome.Unknown);
+            },
+            IsMainConfirmedPresentAsync = _ => Task.FromResult(true),
+            TryDeleteTempWithReconnectAsync = _ => Task.FromResult(true)
+        };
+
+        await Assert.ThrowsAsync<IOException>(() =>
+            FtpTransferEngine.ExecuteSafeUploadCoreAsync(
+                conn, "sess_p203_rb", localSrc, "/site.bin", 11, ops, null, _ => { }, CancellationToken.None));
+
+        Assert.Equal(300L, observedRollbackExpectedSize);
+        Assert.Equal(3, renameCalls);
+        Assert.Empty(UploadRecoveryJournal.LoadForResourceStrict(resKey));
+    }
+
+    [Theory]
+    [InlineData(RemoteFileExistence.Exists)]
+    [InlineData(RemoteFileExistence.DirectoryConflict)]
+    [InlineData(RemoteFileExistence.Unknown)]
+    public async Task SafeUploadCore_NoOldStaging_MainReappearsBeforeFinalRename_BlocksOverwriteWithoutRollback(
+        RemoteFileExistence lateMainState)
+    {
+        // P2-04: Direct rename fails -> fallback sees MAIN == NotFound (so stagedOldConfirmed == false) ->
+        // BEFORE final TEMP -> MAIN rename, MAIN unexpectedly becomes Exists / DirectoryConflict / Unknown!
+        // Final TEMP -> MAIN rename MUST NOT execute (renameCalls stays 1) and rollback MUST NOT run!
+        string upRoot = Path.Combine(_tempRoot, $"p204_nostage_main_{lateMainState}");
+        Directory.CreateDirectory(upRoot);
+        string localSrc = Path.Combine(upRoot, "fresh.php");
+        File.WriteAllText(localSrc, "HELLO_WORLD", new UTF8Encoding(false));
+        var conn = new FtpConnectionInfo("ftp.example.com", 21, "u", "p");
+        string resKey = FtpTransferEngine.BuildResourceKey(conn.Host, conn.Port, conn.User);
+
+        int mainCheckCalls = 0;
+        int renameCalls = 0;
+        int rollbackCalls = 0;
+
+        var ops = new FtpTransferEngine.SafeUploadRemoteOps
+        {
+            GetInitialOriginalSizeAsync = (_, _) => Task.FromResult(-1L),
+            UploadTempAsync = (_, _, _) => Task.FromResult(FtpStatus.Success),
+            VerifyUploadedTempSizeAsync = (_, _, _) => Task.FromResult(11L),
+            CheckMainExistsAsync = (_, _) =>
+            {
+                mainCheckCalls++;
+                // 1st (pre-direct): NotFound, 2nd (pre-fallback): NotFound (stagedOldConfirmed stays false),
+                // 3rd (pre-final-swap): lateMainState!
+                return Task.FromResult(mainCheckCalls < 3 ? RemoteFileExistence.NotFound : lateMainState);
+            },
+            CheckTempExistsAsync = (_, _) => Task.FromResult(RemoteFileExistence.Exists),
+            RenameAsync = (_, _, _) =>
+            {
+                renameCalls++;
+                if (renameCalls == 1) throw new IOException("Transient error on direct rename");
+                throw new InvalidOperationException("Final TEMP -> MAIN rename MUST NOT run when MAIN is not NotFound!");
+            },
+            VerifyDirectSwapOutcomeAsync = (_, _, _) => Task.FromResult((false, true)),
+            EnsureConnectedAsync = _ => Task.CompletedTask,
+            GetVerifiedRemoteSizeAsync = (_, _) => Task.FromResult(-1L),
+            ConfirmOldStagedAsync = (_, _) => Task.FromResult(OldStageConfirmation.ConfirmedNotStaged),
+            DeleteOldAndVerifyGoneAsync = (_, _) => Task.FromResult(true),
+            TryRollbackOldAsync = (_, _, _) => { rollbackCalls++; return Task.FromResult(RollbackOutcome.Restored); },
+            IsMainConfirmedPresentAsync = _ => Task.FromResult(false),
+            TryDeleteTempWithReconnectAsync = _ => Task.FromResult(true)
+        };
+
+        var ex = await Assert.ThrowsAsync<NonRetryableTransferException>(() =>
+            FtpTransferEngine.ExecuteSafeUploadCoreAsync(
+                conn, $"sess_p204_m_{lateMainState}", localSrc, "/fresh.php", 11, ops, null, _ => { }, CancellationToken.None));
+
+        Assert.Equal(1, renameCalls);
+        Assert.Equal(0, rollbackCalls);
+        if (lateMainState == RemoteFileExistence.DirectoryConflict)
+        {
+            Assert.Equal(SafeUploadOutcome.RecoveryRequired, ex.Outcome);
+            Assert.Empty(UploadRecoveryJournal.LoadForResourceStrict(resKey));
+        }
+        else
+        {
+            var saved = UploadRecoveryJournal.LoadForResourceStrict(resKey);
+            Assert.Single(saved);
+            Assert.Equal(UploadJournalState.ManualReviewRequired, saved[0].State);
+        }
+    }
+
+    [Theory]
+    [InlineData("dir_conflict")]
+    [InlineData("unknown_type")]
+    [InlineData("size_mismatch")]
+    public async Task SafeUploadCore_NoOldStaging_TempMutatesBeforeFinalRename_BlocksFinalRenameWithoutRollback(string mutationMode)
+    {
+        // P2-04: Direct rename fails -> fallback sees MAIN == NotFound (stagedOldConfirmed == false) ->
+        // BEFORE final TEMP -> MAIN rename, TEMP mutates to DirectoryConflict / Unknown / wrong size!
+        // Final TEMP -> MAIN rename MUST NOT execute (renameCalls stays 1) and rollback MUST NOT run!
+        string upRoot = Path.Combine(_tempRoot, $"p204_nostage_temp_{mutationMode}");
+        Directory.CreateDirectory(upRoot);
+        string localSrc = Path.Combine(upRoot, "fresh2.php");
+        File.WriteAllText(localSrc, "HELLO_WORLD", new UTF8Encoding(false));
+        var conn = new FtpConnectionInfo("ftp.example.com", 21, "u", "p");
+        string resKey = FtpTransferEngine.BuildResourceKey(conn.Host, conn.Port, conn.User);
+
+        int tempTypeCalls = 0;
+        int tempSizeCalls = 0;
+        int renameCalls = 0;
+        int rollbackCalls = 0;
+
+        var ops = new FtpTransferEngine.SafeUploadRemoteOps
+        {
+            GetInitialOriginalSizeAsync = (_, _) => Task.FromResult(-1L),
+            UploadTempAsync = (_, _, _) => Task.FromResult(FtpStatus.Success),
+            VerifyUploadedTempSizeAsync = (_, _, _) =>
+            {
+                tempSizeCalls++;
+                if (mutationMode == "size_mismatch" && tempSizeCalls >= 4) return Task.FromResult(777L);
+                return Task.FromResult(11L);
+            },
+            CheckMainExistsAsync = (_, _) => Task.FromResult(RemoteFileExistence.NotFound),
+            CheckTempExistsAsync = (_, _) =>
+            {
+                tempTypeCalls++;
+                if (tempTypeCalls >= 3)
+                {
+                    if (mutationMode == "dir_conflict") return Task.FromResult(RemoteFileExistence.DirectoryConflict);
+                    if (mutationMode == "unknown_type") return Task.FromResult(RemoteFileExistence.Unknown);
+                }
+                return Task.FromResult(RemoteFileExistence.Exists);
+            },
+            RenameAsync = (_, _, _) =>
+            {
+                renameCalls++;
+                if (renameCalls == 1) throw new IOException("Transient error on direct rename");
+                throw new InvalidOperationException("Final TEMP -> MAIN rename MUST NOT run after temp mutation!");
+            },
+            VerifyDirectSwapOutcomeAsync = (_, _, _) => Task.FromResult((false, true)),
+            EnsureConnectedAsync = _ => Task.CompletedTask,
+            GetVerifiedRemoteSizeAsync = (_, _) => Task.FromResult(-1L),
+            ConfirmOldStagedAsync = (_, _) => Task.FromResult(OldStageConfirmation.ConfirmedNotStaged),
+            DeleteOldAndVerifyGoneAsync = (_, _) => Task.FromResult(true),
+            TryRollbackOldAsync = (_, _, _) => { rollbackCalls++; return Task.FromResult(RollbackOutcome.Restored); },
+            IsMainConfirmedPresentAsync = _ => Task.FromResult(false),
+            TryDeleteTempWithReconnectAsync = _ => Task.FromResult(true)
+        };
+
+        var ex = await Assert.ThrowsAsync<NonRetryableTransferException>(() =>
+            FtpTransferEngine.ExecuteSafeUploadCoreAsync(
+                conn, $"sess_p204_t_{mutationMode}", localSrc, "/fresh2.php", 11, ops, null, _ => { }, CancellationToken.None));
+
+        Assert.Equal(SafeUploadOutcome.CommitStateUnknown, ex.Outcome);
+        Assert.Equal(1, renameCalls);
+        Assert.Equal(0, rollbackCalls);
+        var saved = UploadRecoveryJournal.LoadForResourceStrict(resKey);
+        Assert.Single(saved);
+        Assert.Equal(UploadJournalState.CommitStateUnknown, saved[0].State);
     }
 }
 

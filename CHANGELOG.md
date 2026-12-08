@@ -1,3 +1,19 @@
+## [v0.7.29] - 2026-12-08
+
+### Security & Critical Fixes (P1: 2件全件修正)
+- **【P1-01】旧版復旧ジャーナルと新形式接続識別キー（`v2:...`）の完全互換性を確保 (`UploadRecoveryJournal.cs` / `FtpTransferEngine.cs`)**:
+  - `ResolveEntryResourceKey` で `Host`・`Port` が記録されているエントリは旧形式 `ResourceKey` を優先せず `BuildResourceKey` から正規キーを確定するよう変更。
+  - `EntryMatchesResourceKey`（および `BuildLegacyResourceKey` / `TryDecodeStructuredResourceKey`）を導入し、`LoadForResourceStrict`・`FindBlockingEntryForResourcePath`・`RegisterNewStrict`・`TryClaimForManualResolutionStrict` の全経路で旧形式／新形式キーを相互照合（`Host` 未記録の超旧版エントリも保護）。
+  - `TryParseJournalFile` 読込時に他稼働中旧版プロセスが作成した既存 `ResourceKey` を不用意に上書きしないよう保護し、旧版・新版混在時のプロセス間排他を維持。
+- **【P1-02】一度保護した外部アプリ作成ファイルが次回ダウンロードや再起動後に上書き・誤スキップされないよう保護状態を永続化 (`FtpTransferEngine.cs`)**:
+  - `DownloadPathOwnershipMap.ExternalFileOwnerSentinel` を導入し、ダウンロード開始時に不存在だった保存先候補へ外部ファイルが出現して別名退避した際（および `File.Move` 直前の外部レース検知時）に、元の保存先候補の古い確定済み所有権を無効化して `ExternalFileOwnerSentinel`（`Confirmed = false`）を WAL へ永続保存。
+  - `IsExactTrustedOwnerMatch` と `ResolveDownloadLocalPathWithOwnershipMap` で `ExternalFileOwnerSentinel` パスに実ファイルが存在する限り衝突として別名保存へ分離し、別名ファイル削除後の 3 回目ダウンロードや再起動後でも外部ファイルの上書き・同一サイズ誤スキップを完全に防止。
+
+### Fixed & Improved (P2: 2件全件修正 ＋ v0.7.28 インストーラー修正維持 ＋ xUnit 回帰テスト 255 ケースへ拡充)
+- **【P2-03】退避直前の再バックアップで確定した最新サイズを復旧ジャーナルへ反映 (`FtpTransferEngine.cs`)**: `VerifyOrRebackupBeforeOverwriteAsync` および `SafeUploadRemoteOps.EnsureBackupMatchesSizeBeforeStagingAsync` が `(RemoteFileExistence Existence, long VerifiedSize)` を返すよう拡張し、退避直前の再バックアップ後に確定した最新サイズで `curOrig` / `journal.OriginalSize` を更新してロールバック時のサイズ照合不整合を解消。
+- **【P2-04】旧ファイル退避なし（`stagedOldConfirmed == false`）の経路でも最終リネーム直前に `MAIN`・`TEMP` の安全確認を必ず実施 (`FtpTransferEngine.cs`)**: `ExecuteSafeUploadCoreAsync` で `CheckMainExistsAsync`（`NotFound` 確認）と `EnsureTempReadyBeforeSwapAsync("最終切替", allowRollbackOnFailure: stagedOldConfirmed)` を `if (stagedOldConfirmed)` の外へ移動し、途中消失等で退避をスキップした経路でも再出現ファイル上書きや破損一時ファイル切替を確実に遮断。
+- **【自動回帰テスト拡充】`tests/FTPDX.Tests/SafetyAndRecoveryTests.cs` を `[Fact]` 144 件 ＋ `[Theory]` 12 メソッド（計 255 実行ケース）へ拡充**（既存 `DownloadOwnership_PastOwnershipWithDeletedLocalFile_NeverOverwritesNewlyCreatedExternalFile` への 3 回目ダウンロード・再起動・同一サイズスキップ検証追加に加え、旧形式復旧ジャーナル互換・旧版混在排他、再バックアップ最新サイズでのロールバック、および旧ファイル退避なし経路での `MAIN` 再出現／`TEMP` 変異テストを追加）。
+
 ## [v0.7.28] - 2026-12-08
 
 ### Fixed (GitHub Actions CI テスト修正: ロック中マニフェストに対する 3 状態判定)

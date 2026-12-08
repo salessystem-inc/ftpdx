@@ -1,3 +1,17 @@
+## [v0.7.29] - 2026-12-08
+
+### Security & Critical Fixes (All 2 P1 Findings)
+- **[P1-01] Restored full compatibility between legacy recovery journals and structured `v2:` resource keys (`UploadRecoveryJournal.cs`, `FtpTransferEngine.cs`)**:
+  - Updated `ResolveEntryResourceKey` to derive the canonical `ResourceKey` from `Host`/`Port`/`User` when present instead of trusting stale flat keys, and added `EntryMatchesResourceKey` (`BuildLegacyResourceKey` / `TryDecodeStructuredResourceKey`) across `LoadForResourceStrict`, `FindBlockingEntryForResourcePath`, `RegisterNewStrict`, and `TryClaimForManualResolutionStrict` (including host-less legacy entries).
+  - Preserved non-empty `ResourceKey` values of other running legacy processes during `TryParseJournalFile` to maintain cross-version exclusion.
+- **[P1-02] Persisted external-file protection across subsequent downloads and restarts (`FtpTransferEngine.cs`)**:
+  - Added `DownloadPathOwnershipMap.ExternalFileOwnerSentinel` (`Confirmed = false`) persisted to WAL whenever an external file appears at a previously absent candidate path (during conflict redirection or `File.Move` race), invalidating stale confirmed ownership so 3rd+ downloads, restarts, and same-size skip checks never overwrite or false-skip the protected external file.
+
+### Fixed & Improved (All 2 P2 Findings + v0.7.28 Installer Fix Maintained + 255 xUnit Test Cases)
+- **[P2-03]** Returned `(RemoteFileExistence Existence, long VerifiedSize)` from `VerifyOrRebackupBeforeOverwriteAsync` and `EnsureBackupMatchesSizeBeforeStagingAsync`, updating `curOrig` and `journal.OriginalSize` with the latest verified re-backup size so rollback size checks stay accurate (`FtpTransferEngine.cs`).
+- **[P2-04]** Moved pre-final-rename `CheckMainExistsAsync` (`NotFound` verification) and `EnsureTempReadyBeforeSwapAsync(..., allowRollbackOnFailure: stagedOldConfirmed)` outside `if (stagedOldConfirmed)` so final safety checks run even when `MAIN` vanished before staging (`FtpTransferEngine.cs`).
+- **[Tests]** Expanded `DownloadOwnership_PastOwnershipWithDeletedLocalFile_NeverOverwritesNewlyCreatedExternalFile` through alias deletion, cold reload, same-size skip check, and 3rd download, and added 4 new test methods bringing `SafetyAndRecoveryTests.cs` to 144 `[Fact]` + 12 `[Theory]` methods (255 test cases).
+
 ## [v0.7.28] - 2026-12-08
 
 ### Fixed (GitHub Actions CI Fix: 3-State Manifest Check Under Exclusive Lock)
