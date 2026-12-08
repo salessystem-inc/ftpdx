@@ -1,3 +1,12 @@
+## [v0.9.5] - 2026-12-09
+
+### Fixed & Improved (All 2 P2 Findings + 322 xUnit Test Cases)
+- **[P2-01] Validated self-directory status inside WebDAV `Depth: 1` PROPFIND 207 responses instead of treating errors as empty folders (`RemoteStorageClients.cs`)**:
+  - Updated `ParsePropfindDetailedXml` and `ParsePropfindListingDetailedXml` to inspect the requested directory's own `<d:response>` before excluding it from child items, throwing appropriate authentication/protocol/I/O exceptions on self `401`/`403`/`404`/`423`, missing self responses, or unconfirmed collection types.
+- **[P2-02] Preserved unknown-type WebDAV entries in scan error reporting when folder extraction filter is active (`RemoteStorageClients.cs`, `FtpTransferEngine.cs`)**:
+  - Added `bool IsTypeUnknown = false` to `UnsupportedRemoteEntry`, marked non-trailing-slash failed WebDAV children and missing-`resourcetype` children as `IsTypeUnknown: true`, and updated `RecordUnsupportedListingEntriesAsScanErrors` so only confirmed regular files are skipped outside target filter folders while confirmed directories and unknown-type items are always reported.
+- **[Tests]** Added 4 `[Fact]` tests (bringing `SafetyAndRecoveryTests.cs` to 211 `[Fact]` + 12 `[Theory]` = 322 test cases).
+
 ## [v0.9.4] - 2026-12-09
 
 ### Fixed & Improved (All 3 P2 Findings + 318 xUnit Test Cases)

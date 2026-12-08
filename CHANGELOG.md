@@ -1,3 +1,14 @@
+## [v0.9.5] - 2026-12-09
+
+### Fixed & Improved (P2: 2件全件修正 ＋ xUnit 回帰テスト 322 ケースへ拡充)
+- **【P2-01】WebDAV のフォルダ一覧取得 (`Depth: 1` PROPFIND) で対象フォルダ自体のエラー応答を空フォルダと誤認しないよう厳格検証 (`RemoteStorageClients.cs`)**:
+  - `ParsePropfindListingDetailedXml` で対象フォルダ自身の `<d:response>` を除外する前にステータスおよび `collection` 種別を必ず検証するよう修正。
+  - HTTP 207 Multi-Status 内に含まれる対象フォルダ自身の `401` / `403` / `404` / `423` 等のエラーや自己応答欠落・種別未確認を探索エラーとして送出し、アクセス不能フォルダを空フォルダとして無言スキップする問題を解消。
+- **【P2-02】フォルダ抽出フィルタ有効時に、WebDAV の種類不明項目（フォルダの可能性あり）が失敗集計から漏れないよう 3 値分類へ拡張 (`RemoteStorageClients.cs` / `FtpTransferEngine.cs`)**:
+  - `UnsupportedRemoteEntry` に `bool IsTypeUnknown = false` を追加し、「通常ファイル確定」「フォルダ確定 (`IsDirectoryPrefix`)」「ファイル／フォルダ種類不明 (`IsTypeUnknown`)」の 3 種類を厳密区別。
+  - `WebDavRemoteStorageClient.ParsePropfindListingDetailedXml` で末尾 `/` なしの 403/423 エラー項目および `resourcetype` 欠落項目へ `IsTypeUnknown: true` を付与し、`RecordUnsupportedListingEntriesAsScanErrors` がフォルダ抽出フィルタ有効・対象フォルダ外でも種類不明項目を探索不可エラーとして確実に集計するよう修正（既存の S3 フィルタ動作は完全維持）。
+- **【自動回帰テスト拡充】`tests/FTPDX.Tests/SafetyAndRecoveryTests.cs` に 4 件の `[Fact]` テストを追加（`[Fact]` 211 件 ＋ `[Theory]` 12 メソッド・計 322 実行ケース）**。
+
 ## [v0.9.4] - 2026-12-09
 
 ### Fixed & Improved (P2: 3件全件修正 ＋ xUnit 回帰テスト 318 ケースへ拡充)

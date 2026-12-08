@@ -10540,5 +10540,193 @@ public sealed class SafetyAndRecoveryTests : IDisposable
         Assert.Single(unsupportedMb);
         Assert.Equal("prod/data/archive/", unsupportedMb[0].RawKey);
     }
+
+    [Fact]
+    public void WebDavListing_207SelfFolder403Or423OrMissingSelf_ThrowsErrorInsteadOfEmptyFolder()
+    {
+        // P2-01 (v0.9.5):
+        // Case A: 207 Multi-Status where the requested folder itself (/private/) has 403 Forbidden -> MUST throw RemoteProtocolRejectionException("403")!
+        string self403Xml = """
+            <?xml version="1.0" encoding="utf-8"?>
+            <d:multistatus xmlns:d="DAV:">
+              <d:response>
+                <d:href>/dav/private/</d:href>
+                <d:status>HTTP/1.1 403 Forbidden</d:status>
+              </d:response>
+            </d:multistatus>
+            """;
+        var ex403 = Assert.Throws<RemoteProtocolRejectionException>(() =>
+            WebDavRemoteStorageClient.ParsePropfindListingDetailedXml(self403Xml, "/dav", "/private"));
+        Assert.Equal("403", ex403.StatusCode);
+
+        // Case B: 207 Multi-Status where self folder has propstat 423 Locked -> MUST throw RemoteProtocolRejectionException("423")!
+        string self423Xml = """
+            <?xml version="1.0" encoding="utf-8"?>
+            <d:multistatus xmlns:d="DAV:">
+              <d:response>
+                <d:href>/dav/private/</d:href>
+                <d:propstat>
+                  <d:prop><d:resourcetype/></d:prop>
+                  <d:status>HTTP/1.1 423 Locked</d:status>
+                </d:propstat>
+              </d:response>
+            </d:multistatus>
+            """;
+        var ex423 = Assert.Throws<RemoteProtocolRejectionException>(() =>
+            WebDavRemoteStorageClient.ParsePropfindListingDetailedXml(self423Xml, "/dav", "/private"));
+        Assert.Equal("423", ex423.StatusCode);
+
+        // Case C: 207 Multi-Status where self folder has 401 Unauthorized -> MUST throw RemoteAuthenticationException!
+        string self401Xml = """
+            <?xml version="1.0" encoding="utf-8"?>
+            <d:multistatus xmlns:d="DAV:">
+              <d:response>
+                <d:href>/dav/private/</d:href>
+                <d:status>HTTP/1.1 401 Unauthorized</d:status>
+              </d:response>
+            </d:multistatus>
+            """;
+        Assert.Throws<RemoteAuthenticationException>(() =>
+            WebDavRemoteStorageClient.ParsePropfindListingDetailedXml(self401Xml, "/dav", "/private"));
+
+        // Case D: 207 Multi-Status missing self folder response entirely -> MUST throw IOException (NOT empty folder)!
+        string missingSelfXml = """
+            <?xml version="1.0" encoding="utf-8"?>
+            <d:multistatus xmlns:d="DAV:"></d:multistatus>
+            """;
+        Assert.Throws<IOException>(() =>
+            WebDavRemoteStorageClient.ParsePropfindListingDetailedXml(missingSelfXml, "/dav", "/private"));
+
+        // Case E: Normal empty folder with 200 OK collection self response -> succeeds with 0 items & 0 unsupported!
+        string normalEmptyXml = """
+            <?xml version="1.0" encoding="utf-8"?>
+            <d:multistatus xmlns:d="DAV:">
+              <d:response>
+                <d:href>/dav/empty/</d:href>
+                <d:propstat>
+                  <d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop>
+                  <d:status>HTTP/1.1 200 OK</d:status>
+                </d:propstat>
+              </d:response>
+            </d:multistatus>
+            """;
+        var (emptyItems, emptyUnsupported) = WebDavRemoteStorageClient.ParsePropfindListingDetailedXml(normalEmptyXml, "/dav", "/empty");
+        Assert.Empty(emptyItems);
+        Assert.Empty(emptyUnsupported);
+    }
+
+    [Fact]
+    public void WebDavListing_207SelfFolderMissingResourceTypeOrFileType_ThrowsIOExceptionInsteadOfEmptyFolder()
+    {
+        // P2-01 (v0.9.5): Self response returning 200 OK without <d:resourcetype> (no trailing slash) or as regular file
+        // cannot confirm a valid directory listing -> MUST throw IOException!
+        string selfOpaqueXml = """
+            <?xml version="1.0" encoding="utf-8"?>
+            <d:multistatus xmlns:d="DAV:">
+              <d:response>
+                <d:href>/dav/mystery</d:href>
+                <d:propstat>
+                  <d:prop><d:getlastmodified>Tue, 08 Dec 2026 12:00:00 GMT</d:getlastmodified></d:prop>
+                  <d:status>HTTP/1.1 200 OK</d:status>
+                </d:propstat>
+              </d:response>
+            </d:multistatus>
+            """;
+        Assert.Throws<IOException>(() =>
+            WebDavRemoteStorageClient.ParsePropfindListingDetailedXml(selfOpaqueXml, "/dav", "/mystery"));
+    }
+
+    [Fact]
+    public void WebDavListing_UnknownTypeAndNoSlash403Child_MarkedIsTypeUnknownAndKeptUnderFolderFilter()
+    {
+        // P2-02 (v0.9.5):
+        // Under folder filter ("backup") while scanning outside target folders (insideTargetFolder: false):
+        // - "/site/private" (403, no trailing slash -> could be folder containing backup/) -> IsTypeUnknown=true -> MUST be recorded in scanErrors!
+        // - "/site/opaque_dir" (200 OK, missing resourcetype, no trailing slash) -> IsTypeUnknown=true -> MUST be recorded in scanErrors!
+        // - "/site/locked_dir/" (423, trailing slash -> confirmed directory) -> IsDirectoryPrefix=true -> MUST be recorded in scanErrors!
+        string xml = """
+            <?xml version="1.0" encoding="utf-8"?>
+            <d:multistatus xmlns:d="DAV:">
+              <d:response>
+                <d:href>/dav/site/</d:href>
+                <d:propstat>
+                  <d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop>
+                  <d:status>HTTP/1.1 200 OK</d:status>
+                </d:propstat>
+              </d:response>
+              <d:response>
+                <d:href>/dav/site/private</d:href>
+                <d:propstat>
+                  <d:prop><d:resourcetype/></d:prop>
+                  <d:status>HTTP/1.1 403 Forbidden</d:status>
+                </d:propstat>
+              </d:response>
+              <d:response>
+                <d:href>/dav/site/opaque_dir</d:href>
+                <d:propstat>
+                  <d:prop><d:getlastmodified>Tue, 08 Dec 2026 12:00:00 GMT</d:getlastmodified></d:prop>
+                  <d:status>HTTP/1.1 200 OK</d:status>
+                </d:propstat>
+              </d:response>
+              <d:response>
+                <d:href>/dav/site/locked_dir/</d:href>
+                <d:status>HTTP/1.1 423 Locked</d:status>
+              </d:response>
+            </d:multistatus>
+            """;
+
+        var (items, unsupported) = WebDavRemoteStorageClient.ParsePropfindListingDetailedXml(xml, "/dav", "/site");
+        Assert.Empty(items);
+        Assert.Equal(3, unsupported.Count);
+
+        var uPrivate = unsupported.Single(u => u.RawKey == "/site/private");
+        Assert.False(uPrivate.IsDirectoryPrefix);
+        Assert.True(uPrivate.IsTypeUnknown);
+
+        var uOpaque = unsupported.Single(u => u.RawKey == "/site/opaque_dir");
+        Assert.False(uOpaque.IsDirectoryPrefix);
+        Assert.True(uOpaque.IsTypeUnknown);
+
+        var uLockedDir = unsupported.Single(u => u.RawKey == "/site/locked_dir");
+        Assert.True(uLockedDir.IsDirectoryPrefix);
+        Assert.False(uLockedDir.IsTypeUnknown);
+
+        // Under folder filter outside target folders, ALL 3 MUST be recorded in scanErrors!
+        var davConn = new FtpConnectionInfo("dav.example.com", 443, "alice", "pw", EncryptionOption.WebDavHttps, WebDavBasePath: "/dav");
+        var scanErrors = new List<FailedTransferItem>();
+        FtpTransferEngine.RecordUnsupportedListingEntriesAsScanErrors(
+            unsupported, "/site", _tempRoot, "backup", insideTargetFolder: false,
+            FtpTransferEngine.BuildSiteKey(davConn), davConn, "sess_p202_filter", scanErrors, _ => { }, filterEnabled: true);
+
+        Assert.Equal(3, scanErrors.Count);
+        Assert.Contains(scanErrors, e => e.Job.RemotePath == "/site/private" && e.Job.Kind == TransferJobKind.UnsupportedRemoteEntry);
+        Assert.Contains(scanErrors, e => e.Job.RemotePath == "/site/opaque_dir" && e.Job.Kind == TransferJobKind.UnsupportedRemoteEntry);
+        Assert.Contains(scanErrors, e => e.Job.RemotePath == "/site/locked_dir" && e.Job.Kind == TransferJobKind.UnsupportedRemoteEntry);
+    }
+
+    [Fact]
+    public void RecordUnsupportedListingEntriesAsScanErrors_FilterModeDistinguishesConfirmedFileFromUnknownAndDirectory()
+    {
+        // P2-02 (v0.9.5): Verify exact 3-way filter behavior when filterEnabled=true && insideTargetFolder=false:
+        // - Confirmed regular file (IsDirectoryPrefix=false, IsTypeUnknown=false) -> excluded
+        // - Confirmed directory (IsDirectoryPrefix=true, IsTypeUnknown=false) -> included
+        // - Unknown type (IsDirectoryPrefix=false, IsTypeUnknown=true) -> included
+        var conn = new FtpConnectionInfo("dav.example.com", 443, "alice", "pw", EncryptionOption.WebDavHttps, WebDavBasePath: "/dav");
+        var entries = new List<UnsupportedRemoteEntry>
+        {
+            new("/site/confirmed_file.bin", IsDirectoryPrefix: false, "confirmed file", IsTypeUnknown: false),
+            new("/site/confirmed_dir", IsDirectoryPrefix: true, "confirmed dir", IsTypeUnknown: false),
+            new("/site/unknown_item", IsDirectoryPrefix: false, "unknown type", IsTypeUnknown: true)
+        };
+        var scanErrors = new List<FailedTransferItem>();
+        FtpTransferEngine.RecordUnsupportedListingEntriesAsScanErrors(
+            entries, "/site", _tempRoot, "backup", insideTargetFolder: false,
+            FtpTransferEngine.BuildSiteKey(conn), conn, "sess_p202_3way", scanErrors, _ => { }, filterEnabled: true);
+
+        Assert.Equal(2, scanErrors.Count);
+        Assert.DoesNotContain(scanErrors, e => e.Job.RemotePath == "/site/confirmed_file.bin");
+        Assert.Contains(scanErrors, e => e.Job.RemotePath == "/site/confirmed_dir");
+        Assert.Contains(scanErrors, e => e.Job.RemotePath == "/site/unknown_item");
+    }
 }
 

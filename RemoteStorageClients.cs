@@ -334,7 +334,7 @@ public static class SftpKnownHostsStore
     }
 }
 
-public record UnsupportedRemoteEntry(string RawKey, bool IsDirectoryPrefix, string Reason);
+public record UnsupportedRemoteEntry(string RawKey, bool IsDirectoryPrefix, string Reason, bool IsTypeUnknown = false);
 
 internal interface IRemoteStorageClient : IAsyncDisposable
 {
@@ -1271,7 +1271,8 @@ internal sealed class WebDavRemoteStorageClient : IRemoteStorageClient
         string xml,
         string basePath,
         string requestedRemotePath,
-        bool includeSelf)
+        bool includeSelf,
+        bool includeFailedChildren = false)
     {
         var results = new List<WebDavPropfindItem>();
         if (string.IsNullOrWhiteSpace(xml)) return results;
@@ -1307,11 +1308,11 @@ internal sealed class WebDavRemoteStorageClient : IRemoteStorageClient
             string trimmedPath = decodedPath.TrimEnd('/');
             if (string.IsNullOrEmpty(trimmedPath)) trimmedPath = "/";
 
-            // P2-04 (v0.9.2): Linux 等の大文字小文字区別サーバーで /App 要求時に /app を自己応答と誤認しないよう厳密一致を優先する
+            // P2-04 (v0.9.2) / P2-01 (v0.9.5): Linux 等の大文字小文字区別サーバーで /App 要求時に /app を自己応答と誤認しないよう厳密一致を優先する
             bool isExactCaseSelf = string.Equals(trimmedPath, expectedSelfTrimmed, StringComparison.Ordinal);
             bool isCaseInsensitiveSelf = isExactCaseSelf || string.Equals(trimmedPath, expectedSelfTrimmed, StringComparison.OrdinalIgnoreCase);
             if (isExactCaseSelf && !includeSelf) continue;
-            if (!includeSelf && expectedSelfTrimmed != "/" &&
+            if (!isCaseInsensitiveSelf && (!includeSelf || includeFailedChildren) && expectedSelfTrimmed != "/" &&
                 !trimmedPath.StartsWith(expectedSelfTrimmed + "/", StringComparison.OrdinalIgnoreCase))
             {
                 continue;
@@ -1357,7 +1358,7 @@ internal sealed class WebDavRemoteStorageClient : IRemoteStorageClient
 
             if (okProps.Count == 0)
             {
-                // P2-02 (v0.9.3 / v0.9.4): リソース自体の <d:status>404</d:status> と、属性欠落・権限拒否(403/423等)を厳密に分離する。
+                // P2-02 (v0.9.3 / v0.9.4) / P2-01 (v0.9.5): リソース自体の <d:status>404</d:status> と、属性欠落・権限拒否(403/423等)を厳密に分離する。
                 bool isResourceNotFound = directRespStatus == 404;
                 int errCode = directRespStatus > 0 ? directRespStatus : firstNonOkStatus;
                 if (includeSelf && isSelf)
@@ -1370,7 +1371,18 @@ internal sealed class WebDavRemoteStorageClient : IRemoteStorageClient
                         ResponseStatusCode: errCode,
                         IsResourceNotFound: isResourceNotFound));
                 }
-                else if (!includeSelf && !isSelf && !isResourceNotFound)
+                else if (includeSelf && isCaseInsensitiveSelf)
+                {
+                    string ciVirtPath = ResolveVirtualPathFromTrimmed(trimmedPath);
+                    results.Add(new WebDavPropfindItem(
+                        new FtpListItem { Name = "", FullName = ciVirtPath, Type = FtpObjectType.Link, Size = -1, Modified = DateTime.MinValue },
+                        IsExactRequestedSelf: false,
+                        HasKnownResourceType: false,
+                        HasKnownContentLength: false,
+                        ResponseStatusCode: errCode,
+                        IsResourceNotFound: isResourceNotFound));
+                }
+                else if ((!includeSelf || includeFailedChildren) && !isCaseInsensitiveSelf && !isResourceNotFound)
                 {
                     // P2-02 (v0.9.4): Depth:1 一覧で属性取得失敗(403 Forbidden / 423 Locked / propstat 404等)した子項目も無言除外せず記録する
                     string childVirtPath = ResolveVirtualPathFromTrimmed(trimmedPath);
@@ -1482,21 +1494,62 @@ internal sealed class WebDavRemoteStorageClient : IRemoteStorageClient
             .ToList();
 
     /// <summary>
-    /// P2-02 (v0.9.4): Depth:1 一覧の解析結果を「正常なファイル／フォルダ」と
-    /// 「属性取得失敗(403等)・種別不明により取得できない項目(UnsupportedEntries)」へ厳密分離する。
+    /// P2-01 / P2-02 (v0.9.5): Depth:1 一覧の解析前に要求フォルダ自体のステータスを必ず検証し、
+    /// 207 内の 403/423/404/属性不明・応答欠落を空フォルダとして誤認せず例外送出する。
+    /// 子リソースについては「正常なファイル／フォルダ」と「属性取得失敗・種別不明(IsTypeUnknown=true)」を厳密分離する。
     /// </summary>
     internal static (List<FtpListItem> Items, List<UnsupportedRemoteEntry> UnsupportedEntries) ParsePropfindListingDetailedXml(
         string xml,
         string basePath,
         string requestedRemotePath)
     {
-        var detailed = ParsePropfindDetailedXml(xml, basePath, requestedRemotePath, includeSelf: false);
+        string exactReq = FtpTransferEngine.ValidateExactRemotePath(requestedRemotePath);
+        if (string.IsNullOrWhiteSpace(xml))
+        {
+            throw new IOException($"WebDAV フォルダ一覧の応答本文が空のため取得成否を確定できませんでした: {exactReq}");
+        }
+
+        var detailed = ParsePropfindDetailedXml(xml, basePath, exactReq, includeSelf: true, includeFailedChildren: true);
+
+        // P2-01 (v0.9.5): 対象フォルダ自身の応答を除外する前に必ず検証する
+        var selfEntry = detailed.FirstOrDefault(x => x.IsExactRequestedSelf)
+            ?? detailed.FirstOrDefault(x => string.Equals(x.ListItem.FullName, exactReq, StringComparison.OrdinalIgnoreCase));
+        if (selfEntry == null)
+        {
+            throw new IOException($"WebDAV フォルダ一覧の応答に対象フォルダ ({exactReq}) 自身のステータスが含まれていないため、空フォルダとせずエラーとして処理しました。");
+        }
+        if (selfEntry.ResponseStatusCode == 401)
+        {
+            throw new RemoteAuthenticationException($"WebDAV フォルダ一覧の認証エラー (207内 401): {exactReq}");
+        }
+        if (selfEntry.IsResourceNotFound || selfEntry.ResponseStatusCode == 404)
+        {
+            throw new RemoteProtocolRejectionException("404", $"WebDAV 対象フォルダが見つかりません (207内 404): {exactReq}");
+        }
+        if (selfEntry.ResponseStatusCode is >= 400 and < 500)
+        {
+            throw new RemoteProtocolRejectionException(
+                selfEntry.ResponseStatusCode.ToString(CultureInfo.InvariantCulture),
+                $"WebDAV フォルダへのアクセスが拒否されました (207内 HTTP {selfEntry.ResponseStatusCode}): {exactReq}");
+        }
+        if (selfEntry.ResponseStatusCode is < 200 or >= 300)
+        {
+            throw new IOException($"WebDAV フォルダ一覧の取得状態を確認できませんでした (207内ステータス={selfEntry.ResponseStatusCode}): {exactReq}");
+        }
+        if (!selfEntry.HasKnownResourceType || selfEntry.ListItem.Type != FtpObjectType.Directory)
+        {
+            throw new IOException($"WebDAV 対象パス ({exactReq}) が正常なフォルダであることを確認できなかったため、空フォルダとせずエラーとして処理しました (type={selfEntry.ListItem.Type}, knownType={selfEntry.HasKnownResourceType})。");
+        }
+
         var items = new List<FtpListItem>(detailed.Count);
         var unsupported = new List<UnsupportedRemoteEntry>();
         var seenUnsupported = new HashSet<string>(StringComparer.Ordinal);
 
         foreach (var entry in detailed)
         {
+            if (ReferenceEquals(entry, selfEntry) || entry.IsExactRequestedSelf) continue;
+            if (exactReq == "/" && entry.ListItem.FullName == "/") continue;
+            if (exactReq != "/" && !entry.ListItem.FullName.StartsWith(exactReq + "/", StringComparison.OrdinalIgnoreCase)) continue;
             if (entry.IsResourceNotFound) continue;
 
             if (entry.ResponseStatusCode is < 200 or >= 300)
@@ -1504,13 +1557,15 @@ internal sealed class WebDavRemoteStorageClient : IRemoteStorageClient
                 string key = entry.ListItem.FullName;
                 if (seenUnsupported.Add(key))
                 {
+                    bool isKnownDir = entry.ListItem.Type == FtpObjectType.Directory;
                     string statusLabel = entry.ResponseStatusCode > 0
                         ? $"HTTP {entry.ResponseStatusCode.ToString(CultureInfo.InvariantCulture)}"
                         : "ステータス不明";
                     unsupported.Add(new UnsupportedRemoteEntry(
                         RawKey: key,
-                        IsDirectoryPrefix: entry.ListItem.Type == FtpObjectType.Directory,
-                        Reason: $"WebDAV 子リソースの属性取得に失敗しました ({statusLabel})"));
+                        IsDirectoryPrefix: isKnownDir,
+                        Reason: $"WebDAV 子リソースの属性取得に失敗しました ({statusLabel})",
+                        IsTypeUnknown: !isKnownDir));
                 }
                 continue;
             }
@@ -1523,7 +1578,8 @@ internal sealed class WebDavRemoteStorageClient : IRemoteStorageClient
                     unsupported.Add(new UnsupportedRemoteEntry(
                         RawKey: key,
                         IsDirectoryPrefix: false,
-                        Reason: "WebDAV リソースの種別 (resourcetype) を判別できなかったため取得対象から除外しました"));
+                        Reason: "WebDAV リソースの種別 (resourcetype) を判別できなかったため取得対象から除外しました",
+                        IsTypeUnknown: true));
                 }
                 continue;
             }
@@ -1565,7 +1621,7 @@ internal sealed class WebDavRemoteStorageClient : IRemoteStorageClient
     private HttpRequestMessage CreateRequest(HttpMethod method, Uri uri)
     {
         var req = new HttpRequestMessage(method, uri);
-        req.Headers.UserAgent.ParseAdd("FTPDX/0.9.4");
+        req.Headers.UserAgent.ParseAdd("FTPDX/0.9.5");
         if (_sendPreemptiveBasicAuth && (!string.IsNullOrEmpty(_info.User) || !string.IsNullOrEmpty(_info.Password)))
         {
             string rawCreds = $"{_info.User ?? ""}:{_info.Password ?? ""}";
@@ -2478,7 +2534,7 @@ internal sealed class S3RemoteStorageClient : IRemoteStorageClient
         var http = _http ?? throw new IOException("Amazon S3 に接続されていません。");
         var (uri, canonicalPath) = BuildS3RequestTarget(_endpointHost, _info.Port, _useHttps, bucket, key, _info.S3ForcePathStyle, queryParams);
         using var req = new HttpRequestMessage(method, uri);
-        req.Headers.UserAgent.ParseAdd("FTPDX/0.9.4");
+        req.Headers.UserAgent.ParseAdd("FTPDX/0.9.5");
         if (content != null) req.Content = content;
 
         S3SigV4Signer.SignRequest(

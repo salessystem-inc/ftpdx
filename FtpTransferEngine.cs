@@ -7031,9 +7031,9 @@ public class FtpTransferEngine : IAsyncDisposable
         if (unsupportedEntries == null || unsupportedEntries.Count == 0) return;
         foreach (var u in unsupportedEntries)
         {
-            // フォルダ抽出フィルタ有効時かつ対象フォルダ外の場合、通常ファイルは元来取得対象外だが、
-            // 仮想フォルダプレフィックスは配下に抽出対象フォルダを含み得るため未対応エラーとして計上する。
-            if (filterEnabled && !insideTargetFolder && !u.IsDirectoryPrefix) continue;
+            // P2-02 (v0.9.5): フォルダ抽出フィルタ有効時かつ対象フォルダ外の場合、通常ファイルと確定済みの項目のみ除外し、
+            // フォルダ確定項目(IsDirectoryPrefix)およびファイル／フォルダ種別不明項目(IsTypeUnknown)は配下に抽出対象を含み得るためエラー計上する。
+            if (filterEnabled && !insideTargetFolder && !u.IsDirectoryPrefix && !u.IsTypeUnknown) continue;
             string msg = $"未対応または属性取得不可のリモート項目のため取得対象から除外しました ({u.Reason}): {u.RawKey}";
             log($"[未対応項目警告] {currentPath}: {u.RawKey} ({u.Reason})");
             scanErrors.Add(new FailedTransferItem(
