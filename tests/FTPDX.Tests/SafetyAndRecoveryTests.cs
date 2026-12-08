@@ -9792,7 +9792,7 @@ public sealed class SafetyAndRecoveryTests : IDisposable
     }
 
     [Fact]
-    public void MultiProtocol_S3AndWebDavDownloadOwnership_ReusesFolderAndSameSizeSkipWithoutAliasing()
+    public async Task MultiProtocol_S3AndWebDavDownloadOwnership_ReusesFolderAndSameSizeSkipWithoutAliasing()
     {
         // P1-01 (v0.9.2):
         // S3 with pinned bucket ("prod") downloading "/app/config.json" into C:\dl\app\config.json:
@@ -9837,8 +9837,11 @@ public sealed class SafetyAndRecoveryTests : IDisposable
         Assert.False(reqNonOv[0]);
         Assert.NotNull(preexisting[0]);
 
-        // 3) IsSameSizeLocalFile with canonicalRemote MUST return true (same-size skip works!)
+        // 3) IsSameSizeLocalFile AND ShouldSkipSameSizeDownloadWithLiveRemoteSizeAsync with canonicalRemote MUST return true!
         Assert.True(FtpTransferEngine.IsSameSizeLocalFile(resolvedJobs[0], skipSameSize: true, resKey, idx, canonicalRemote));
+        Assert.True(await FtpTransferEngine.ShouldSkipSameSizeDownloadWithLiveRemoteSizeAsync(
+            resolvedJobs[0], skipSameSize: true, resKey, idx.Entries, candidateExistedBeforeDownload: true,
+            _ => Task.FromResult(12L), CancellationToken.None, idx.StrictUntrackedExistingProtection, canonicalRemote));
 
         // 4) Unrelated bucket ("staging") downloading "/app/config.json" into SAME dlRoot MUST be separated (different canonical owner!)
         var s3Other = s3Conn with { S3Bucket = "staging" };

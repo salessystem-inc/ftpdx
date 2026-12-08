@@ -4323,9 +4323,12 @@ public class MainForm : Form
         for (int i = 0; i < displayCount; i++)
         {
             var j = preview.Jobs[i];
+            string? canonicalPreviewRemote = !j.IsUpload && _engine.ActiveConnectionInfo != null
+                ? FtpTransferEngine.ToCanonicalRemotePath(_engine.ActiveConnectionInfo, j.RemotePath)
+                : null;
             string actionLabel = j.IsUpload
                 ? actUp
-                : (FtpTransferEngine.IsSameSizeLocalFile(j, skipSame, previewResourceKey, previewOwnership) ? actSkip : actDl);
+                : (FtpTransferEngine.IsSameSizeLocalFile(j, skipSame, previewResourceKey, previewOwnership, canonicalPreviewRemote) ? actSkip : actDl);
             string src = j.IsUpload ? j.LocalPath : j.RemotePath;
             string dst = j.IsUpload ? j.RemotePath : j.LocalPath;
 

@@ -5807,7 +5807,7 @@ public class FtpTransferEngine : IAsyncDisposable
             ClearCandidateReferenceFromEntry(entry, candidateRemotePath);
 
             var mainEx = await CheckRemoteFileExistsThreeStateAsync(client, ResolveClientPathOrThrow(info, entry.RemotePath), ct);
-            if (mainEx == RemoteFileExistence.Exists && !await AnyAuxiliaryCandidatesRemainAsync(client, entry, ct))
+            if (mainEx == RemoteFileExistence.Exists && !await AnyAuxiliaryCandidatesRemainAsync(client, info, entry, ct))
             {
                 UploadRecoveryJournal.RemoveStrict(entry.Id);
                 removed = true;
@@ -6826,7 +6826,7 @@ public class FtpTransferEngine : IAsyncDisposable
 
         var refreshedJob = liveRemoteSize == job.Size ? job : job with { Size = liveRemoteSize };
         return ShouldSkipSameSizeDownloadLiveVerified(
-            refreshedJob, skipSameSize, resourceKey, batchSnapshot: null, candidateExistedBeforeDownload);
+            refreshedJob, skipSameSize, resourceKey, batchSnapshot: null, candidateExistedBeforeDownload, strictUntrackedOverride, canonicalRemotePathOverride);
     }
 
     public async Task<TransferResult> DownloadFilteredAsync(
