@@ -3179,7 +3179,7 @@ internal sealed class S3RemoteStorageClient : IRemoteStorageClient
         {
             using var resp = await SendSignedAsync(HttpMethod.Get, "", "", null, S3SigV4Signer.EmptyPayloadSha256, null, null, HttpCompletionOption.ResponseContentRead, ct);
             await ThrowIfS3ErrorAsync(resp, "/", ct);
-            string xml = await HttpStreamTransferHelper.ReadStringWithIdleReadTimeoutAsync(resp, bucket, "Amazon S3", ct);
+            string xml = await HttpStreamTransferHelper.ReadStringWithIdleReadTimeoutAsync(resp, "/", "Amazon S3", ct);
             return ParseListBucketsXml(xml).ToArray();
         }
 
@@ -3203,7 +3203,7 @@ internal sealed class S3RemoteStorageClient : IRemoteStorageClient
 
             using var resp = await SendSignedAsync(HttpMethod.Get, bucket, "", qp, S3SigV4Signer.EmptyPayloadSha256, null, null, HttpCompletionOption.ResponseContentRead, ct);
             await ThrowIfS3ErrorAsync(resp, remotePath, ct);
-            string xml = await HttpStreamTransferHelper.ReadStringWithIdleReadTimeoutAsync(resp, bucket, "Amazon S3", ct);
+            string xml = await HttpStreamTransferHelper.ReadStringWithIdleReadTimeoutAsync(resp, remotePath, "Amazon S3", ct);
             var (pageItems, pageUnsupported, isTrunc, nextTok) = ParseListObjectsV2XmlDetailed(xml, bucket, prefix, includeBucket);
             allItems.AddRange(pageItems);
             foreach (var u in pageUnsupported)
@@ -3281,7 +3281,7 @@ internal sealed class S3RemoteStorageClient : IRemoteStorageClient
         using var resp = await SendSignedAsync(HttpMethod.Get, bucket, "", qp, S3SigV4Signer.EmptyPayloadSha256, null, null, HttpCompletionOption.ResponseContentRead, ct);
         if (resp.StatusCode == HttpStatusCode.NotFound) return false;
         await ThrowIfS3ErrorAsync(resp, $"{bucket}/{prefix}", ct);
-        string xml = await HttpStreamTransferHelper.ReadStringWithIdleReadTimeoutAsync(resp, bucket, "Amazon S3", ct);
+        string xml = await HttpStreamTransferHelper.ReadStringWithIdleReadTimeoutAsync(resp, $"{bucket}/{prefix}", "Amazon S3", ct);
         var doc = XDocument.Parse(xml);
         string? kc = doc.Descendants().FirstOrDefault(e => e.Name.LocalName == "KeyCount")?.Value?.Trim();
         if (int.TryParse(kc, out int count)) return count > 0;
@@ -3364,7 +3364,7 @@ internal sealed class S3RemoteStorageClient : IRemoteStorageClient
 
             using var resp = await SendSignedAsync(HttpMethod.Get, bucket, "", qp, S3SigV4Signer.EmptyPayloadSha256, null, null, HttpCompletionOption.ResponseContentRead, ct);
             await ThrowIfS3ErrorAsync(resp, remotePath, ct);
-            string xml = await HttpStreamTransferHelper.ReadStringWithIdleReadTimeoutAsync(resp, bucket, "Amazon S3", ct);
+            string xml = await HttpStreamTransferHelper.ReadStringWithIdleReadTimeoutAsync(resp, remotePath, "Amazon S3", ct);
             var doc = XDocument.Parse(xml);
             foreach (var kElem in doc.Descendants().Where(e => e.Name.LocalName == "Key"))
             {
@@ -3549,7 +3549,7 @@ internal sealed class S3RemoteStorageClient : IRemoteStorageClient
 
             using var resp = await SendSignedAsync(HttpMethod.Get, srcBucket, "", qp, S3SigV4Signer.EmptyPayloadSha256, null, null, HttpCompletionOption.ResponseContentRead, ct);
             await ThrowIfS3ErrorAsync(resp, oldRemotePath, ct);
-            string xml = await HttpStreamTransferHelper.ReadStringWithIdleReadTimeoutAsync(resp, bucket, "Amazon S3", ct);
+            string xml = await HttpStreamTransferHelper.ReadStringWithIdleReadTimeoutAsync(resp, oldRemotePath, "Amazon S3", ct);
             var doc = XDocument.Parse(xml);
             foreach (var objEl in doc.Descendants().Where(e => e.Name.LocalName == "Contents"))
             {
