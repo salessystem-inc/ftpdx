@@ -1,3 +1,14 @@
+## [v0.7.31] - 2026-12-08
+
+### Fixed & Improved (P2: 2件全件修正 ＋ xUnit 回帰テスト 261 ケースへ拡充)
+- **【P2-01】転送開始時の保存先ごとの存在状態保持により、正常な確定済みダウンロード所有権の誤無効化を解消 (`FtpTransferEngine.cs`)**:
+  - `CaptureInitialPreexistingLocalPathsPerJob` を新設し、バッチ開始時点（`ExecuteJobsAsync`）で各ダウンロードジョブの対象パス本体および同一リモートソースの確定済み保存先ごとに「転送開始時に実在していたか」をスナップショット保持。
+  - `CommitDownloadedFileAtomically` / `ResolveDownloadLocalPathWithOwnershipMap` へ `preexistingLocalPathsAtStart` を受け渡し、転送開始前から存在していた正常な確定済み代替保存先は外部ファイル扱いせず正当に再利用（`allowOverwrite = true`）し、同一サイズスキップ機能と不要な別名ファイル増殖防止を両立。開始時に不存在だった保存先へ転送中に出現した外部ファイルのみ確実に `ExternalFileOwnerSentinel` で永続保護。
+- **【P2-02】フォルダ階層単位のリモート⇔ローカル対応管理を導入し、異なるリモートフォルダの同一ローカルフォルダへの統合を根絶 (`FtpTransferEngine.cs`)**:
+  - `RemoteDirectoryLocalPathMapper`・`BuildUniqueBackupDestinationPath`・`BuildBoundedDirectoryNameWithSuffix`・`DownloadPathOwnershipMap.TrySplitSourceKey`、および `DownloadOwnershipIndex` の O(1) 階層別フォルダ所有権インデックス（`_confirmedRemoteDirCountsByLocalDir` / `_confirmedLocalDirsByRemoteDir`）を導入。
+  - バックアップ（`BackupExistingRemoteFilesBeforeUploadAsync`）・上書き直前再バックアップ（`VerifyOrRebackupBeforeOverwriteAsync`）・通常ダウンロード（`DeduplicateAndResolveDownloadCollisions` / `BuildDownloadPreviewAsync` / `ResolveDownloadLocalPathWithOwnershipMap`）の全経路で、大文字小文字差異（`/App/config.php` vs `/app/index.php`）および Windows 向けハッシュ変換衝突（`/data:a/config.php` vs `/data_a_4abbbad1/index.php`）による別フォルダ統合を同一バッチ・別セッション再起動後・ネスト階層を含め完全に分離（既存確定フォルダの再利用も維持）。
+- **【自動回帰テスト拡充】`tests/FTPDX.Tests/SafetyAndRecoveryTests.cs` を `[Fact]` 150 件 ＋ `[Theory]` 12 メソッド（計 261 実行ケース）へ拡充**（P2-01 の転送開始時実在代替パスの保全・再利用・同一サイズスキップ維持テスト、および P2-02 のバックアップ／ダウンロード双方における大文字小文字衝突・サニタイズ変換衝突・再起動後再利用テストを追加）。
+
 ## [v0.7.30] - 2026-12-08
 
 ### Security & Critical Fixes (P1: 2件全件修正 ＋ xUnit 回帰テスト 258 ケースへ拡充)

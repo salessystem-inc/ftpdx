@@ -1,3 +1,13 @@
+## [v0.7.31] - 2026-12-08
+
+### Fixed & Improved (All 2 P2 Findings + 261 xUnit Test Cases)
+- **[P2-01] Preserved legitimate confirmed download ownership via per-path start-existence tracking (`FtpTransferEngine.cs`)**:
+  - Added `CaptureInitialPreexistingLocalPathsPerJob` in `ExecuteJobsAsync` and `preexistingLocalPathsAtStart` in `CommitDownloadedFileAtomically` / `ResolveDownloadLocalPathWithOwnershipMap` so preexisting confirmed alternative destinations are reused cleanly without being invalidated to `ExternalFileOwnerSentinel`, preserving same-size skipping and preventing alias proliferation while still protecting newly appearing external files.
+- **[P2-02] Prevented distinct remote directories from merging into the same local folder across backups, downloads, and restarts (`FtpTransferEngine.cs`)**:
+  - Added `RemoteDirectoryLocalPathMapper`, `BuildUniqueBackupDestinationPath`, `BuildBoundedDirectoryNameWithSuffix`, `DownloadPathOwnershipMap.TrySplitSourceKey`, and O(1) directory-level ownership tracking in `DownloadOwnershipIndex`.
+  - Separated case-colliding folders (`/App/config.php` vs `/app/index.php`) and Windows-sanitization-colliding folders (`/data:a/config.php` vs `/data_a_4abbbad1/index.php`) consistently across initial backups, pre-overwrite re-backups, download previews, batch collision resolution, and cross-session post-restart downloads.
+- **[Tests]** Added 3 new `[Fact]` tests (bringing `SafetyAndRecoveryTests.cs` to 150 `[Fact]` + 12 `[Theory]` = 261 test cases).
+
 ## [v0.7.30] - 2026-12-08
 
 ### Security & Critical Fixes (All 2 P1 Findings + 258 xUnit Test Cases)
