@@ -6597,6 +6597,12 @@ public sealed class SafetyAndRecoveryTests : IDisposable
                 InstallerEngine.CleanupVerifiedOrphanedTxTempFilesUnlocked(installDir, isJapanese: false);
                 Assert.True(File.Exists(manifest));
                 Assert.Single(Directory.GetFiles(installDir, "._ftpdx_del_*.json"));
+
+                // Even on a 2nd recovery pass while uninstaller is already gone and manifest is STILL locked,
+                // proof metadata MUST still be retained!
+                InstallerEngine.CleanupVerifiedOrphanedTxTempFilesUnlocked(installDir, isJapanese: false);
+                Assert.True(File.Exists(manifest));
+                Assert.Single(Directory.GetFiles(installDir, "._ftpdx_del_*.json"));
             }
 
             InstallerEngine.ValidateTargetDirectoryForInstall(installDir, isJapanese: false);

@@ -403,7 +403,7 @@ public static class InstallerEngine
         }
     }
     public const string AppName = "FTPDX";
-    public const string AppVersion = "0.7.27";
+    public const string AppVersion = "0.7.28";
     private const int MaxPayloadEntries = 500;
     private const long MaxPayloadUncompressedBytes = 500L * 1024 * 1024; // 500MB
     public const string Publisher = "salessystem-inc";
@@ -1239,17 +1239,27 @@ public static class InstallerEngine
                     // P2-03: 全清掃が完了するまで証拠メタデータ(f)を絶対に削除しない。
                     // まず残留マニフェスト（FTPDX.exe不在時）を削除し、次に固定名アンインストーラーを削除し、
                     // 双方の削除完了を確認した最後にのみ証拠メタデータ(f)を削除する。
-                    if (!File.Exists(appExe) && File.Exists(leftoverManifest) && ManifestMentionsFtpdxExecutable(leftoverManifest))
+                    // マニフェストが排他ロック等で読み取り不能(Unreadable)な場合も未清掃とみなし、証拠メタデータを必ず保持する。
+                    if (!File.Exists(appExe) && File.Exists(leftoverManifest))
                     {
-                        TryDeleteFile(leftoverManifest);
-                        CleanupStepHookForTest?.Invoke("cleanup_after_manifest_delete");
+                        var mfBefore = CheckManifestMentionsFtpdxExecutableState(leftoverManifest);
+                        if (mfBefore == DeferredMetaMatchState.Matched)
+                        {
+                            TryDeleteFile(leftoverManifest);
+                            CleanupStepHookForTest?.Invoke("cleanup_after_manifest_delete");
+                        }
                     }
 
                     TryDeleteFile(fixedUninstaller);
                     CleanupStepHookForTest?.Invoke("cleanup_after_uninstaller_delete");
 
-                    bool manifestStillRemains = !File.Exists(appExe) && File.Exists(leftoverManifest) && ManifestMentionsFtpdxExecutable(leftoverManifest);
-                    if (!File.Exists(fixedUninstaller) && !manifestStillRemains)
+                    bool manifestStillPending = false;
+                    if (!File.Exists(appExe) && File.Exists(leftoverManifest))
+                    {
+                        var mfAfter = CheckManifestMentionsFtpdxExecutableState(leftoverManifest);
+                        manifestStillPending = mfAfter is DeferredMetaMatchState.Matched or DeferredMetaMatchState.Unreadable;
+                    }
+                    if (!File.Exists(fixedUninstaller) && !manifestStillPending)
                     {
                         TryDeleteFile(f);
                     }
@@ -1261,14 +1271,22 @@ public static class InstallerEngine
             {
                 // P2-03: 固定名アンインストーラーが既に削除済みでマニフェストのみ残留している復旧途中状態でも、
                 // 保持済みの証拠メタデータ(f)を用いてマニフェストを清掃し、削除成功後にのみ f を削除する。
-                if (!File.Exists(appExe) && File.Exists(leftoverManifest) && ManifestMentionsFtpdxExecutable(leftoverManifest))
+                if (!File.Exists(appExe) && File.Exists(leftoverManifest))
                 {
-                    TryDeleteFile(leftoverManifest);
-                    CleanupStepHookForTest?.Invoke("cleanup_after_manifest_delete");
-                    if (File.Exists(leftoverManifest))
+                    var mfState = CheckManifestMentionsFtpdxExecutableState(leftoverManifest);
+                    if (mfState == DeferredMetaMatchState.Unreadable)
                     {
-                        // マニフェストがロック等で削除できなかった場合は証拠メタデータ(f)を保持して次回再実行可能にする
+                        // ロック等で読み取り・削除できない場合は証拠メタデータ(f)を保持して次回再実行可能にする
                         continue;
+                    }
+                    if (mfState == DeferredMetaMatchState.Matched)
+                    {
+                        TryDeleteFile(leftoverManifest);
+                        CleanupStepHookForTest?.Invoke("cleanup_after_manifest_delete");
+                        if (File.Exists(leftoverManifest))
+                        {
+                            continue;
+                        }
                     }
                 }
                 TryDeleteFile(f);
@@ -1386,22 +1404,30 @@ public static class InstallerEngine
         }
     }
 
-    private static bool ManifestMentionsFtpdxExecutable(string manifestPath)
+    private static DeferredMetaMatchState CheckManifestMentionsFtpdxExecutableState(string manifestPath)
     {
         try
         {
             var lines = File.ReadAllLines(manifestPath, Encoding.UTF8)
                 .Select(l => l.Trim())
                 .Where(l => !string.IsNullOrWhiteSpace(l));
-            return lines.Any(l =>
+            bool matched = lines.Any(l =>
                 l.Equals("FTPDX.exe", StringComparison.OrdinalIgnoreCase) ||
                 l.Equals("FTPDX_Uninstaller.exe", StringComparison.OrdinalIgnoreCase));
+            return matched ? DeferredMetaMatchState.Matched : DeferredMetaMatchState.Mismatched;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return DeferredMetaMatchState.Unreadable;
         }
         catch
         {
-            return false;
+            return DeferredMetaMatchState.Mismatched;
         }
     }
+
+    private static bool ManifestMentionsFtpdxExecutable(string manifestPath)
+        => CheckManifestMentionsFtpdxExecutableState(manifestPath) == DeferredMetaMatchState.Matched;
 
     public static bool IsExistingInstallPresent(string installDir) => IsOfficialFtpdxInstallDir(installDir);
 

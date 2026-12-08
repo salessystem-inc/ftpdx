@@ -1,3 +1,10 @@
+## [v0.7.28] - 2026-12-08
+
+### Fixed (GitHub Actions CI Fix: 3-State Manifest Check Under Exclusive Lock)
+- **[CI / Uninstall Recovery Fix]** Fixed premature deletion of `._ftpdx_del_*.json` proof metadata when `install_manifest.txt` is exclusively locked on Windows (`installer/InstallerEngine.cs`):
+  - Added 3-state `CheckManifestMentionsFtpdxExecutableState` (`Matched` / `Mismatched` / `Unreadable`) so an `IOException` / `UnauthorizedAccessException` while reading a locked manifest never collapses to `false` and always retains `._ftpdx_del_*.json` until the manifest is unlocked and cleaned up.
+  - Resolved the GitHub Actions failure in `Installer_RecoveryCleanupWithLockedManifest_RetainsProofMetadataAndRecoversAfterUnlock` (and added a 2nd-pass lock assertion).
+
 ## [v0.7.27] - 2026-12-08
 
 ### Security & Critical Fixes (All 2 P1 Findings)

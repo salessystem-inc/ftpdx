@@ -1,3 +1,11 @@
+## [v0.7.28] - 2026-12-08
+
+### Fixed (GitHub Actions CI テスト修正: ロック中マニフェストに対する 3 状態判定)
+- **【CI / アンインストール復旧修正】排他ロック中の `install_manifest.txt` に対して証拠メタデータ（`._ftpdx_del_*.json`）が誤削除される不具合を修正 (`installer/InstallerEngine.cs`)**:
+  - `CheckManifestMentionsFtpdxExecutableState`（`Matched` / `Mismatched` / `Unreadable` の 3 状態判定）を導入。
+  - `install_manifest.txt` が他プロセスによって排他ロックされ `IOException` / `UnauthorizedAccessException` で読み取れない場合（`Unreadable`）は「無関係ファイル（`false`）」と誤認せず「未清掃・要保持」として扱い、`._ftpdx_del_*.json` 証拠メタデータを確実に保持してロック解除後の再インストール復旧を保証。
+  - これにより GitHub Actions で失敗していた `Installer_RecoveryCleanupWithLockedManifest_RetainsProofMetadataAndRecoversAfterUnlock` を解消（2 回連続清掃試行時のメタデータ保持検証も追加）。
+
 ## [v0.7.27] - 2026-12-08
 
 ### Security & Critical Fixes (P1: 2件全件修正)
