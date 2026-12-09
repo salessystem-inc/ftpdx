@@ -1,3 +1,23 @@
+## [v1.1.4] - 2026-12-10 (P1 Linux Secret Service 非破壊鍵保存・P2 全4件修正 & 365回帰テスト)
+
+### Security & Critical Fixes (P1: 1件修正)
+- **【P1】Linux Secret Service での初回鍵保存競合による既存鍵上書きを根絶 (`src/FTPDX.Core/Platform/PlatformServices.cs`)**:
+  - 同一ユーザー内の異なる設定ディレクトリ間でも OS キーリング初期化を直列化するユーザー共通排他ロック（`UserGlobalKeyringLockName` -> `keyDir` ロックの固定順）を導入。
+  - Linux `secret-tool store` の登録属性へ一意の `key_id`（`application=ftpdx, purpose=masterkey, key_id=<keyId8>`）を必ず付与する非破壊方式へ変更し、旧版（`key_id` なし）や他プロセス並行登録の既存項目を上書き置換しない構造へ刷新。
+  - 保存直後に Secret Service を再照会（`search --all` ＋ `lookup`）して正規の保存済み鍵（旧版項目優先 → 作成時刻最古 → `key_id` 辞書順最小）を再取得・検証してから `.master.meta` を確定。`TryResolveExistingKeyForSource` も指定 `key_id` で直接照会し、競合発生時も双方の暗号文が復号可能であることを保証。
+
+### Fixed & Improved (P2: 4件対応)
+- **【P2-01】再試行 (`RetryFailedItemsAsync`) での大小文字アップロード衝突ブロックを追加 (`src/FTPDX.Core/FtpTransferEngine.cs`)**:
+  - 名前衝突で止めたファイルが再試行からそのまま送信・バックアップされないよう、バックアップおよび送信処理に入る前に `SeparateCaseOnlyUploadCollisions` を適用（厳密区別の Amazon S3 は除外）。
+- **【P2-02】macOS / Linux の接続操作で初回一覧取得完了まで排他を維持し、全入口を共通状態判定へ統一 (`src/FTPDX.Desktop/MainWindow.cs` / `FtpTransferEngine.cs`)**:
+  - `ConnectAsync` で初回 `LoadRemoteDirectoryAsync(..., allowDuringInitialConnect: true)` が完了するまで `_isConnecting` を維持し、単調増加 ID (`_connectOpSeq`) により古い `finally` が後続接続のフラグを誤解除しないよう保護。
+  - `TransferSessionGuard.CanStartRemoteOperation` / `CanStartRemoteTransferOrMutation()` を新設し、接続中・切断中・転送中・変更中・復旧中の全入口（ボタン・メニュー・ドラッグ＆ドロップ）を統一ガード。
+- **【P2-03】正式配布コード署名・macOS 公証パイプラインの検証強化と README・ガイド整備 (`.github/workflows/build-and-release.yml` / `README*.md` / `docs/04_BUILD_AND_RELEASE_GUIDE*.md`)**:
+  - 署名済み macOS ビルドへの `spctl --assess`・DMG `codesign --verify` 検証と、未署名タグ実行時の明示警告を追加。README の macOS 導入手順を署名・公証済み版の標準インストール手順へ更新し、ビルドガイドへ GitHub Secrets・`REQUIRE_PRODUCTION_SIGNING=true` 設定手順を明記。
+- **【P2-04】Windows ダウンロード要件・バッジ・CONTRIBUTING を `.NET 10 LTS` (`10.0.15` 以降) へ完全統一 (`README*.md` / `README*.txt` / `CONTRIBUTING*.md` / `docs/04_BUILD_AND_RELEASE_GUIDE*.md`)**:
+  - 日英 README の `.NET 8` バッジおよびリンク、`CONTRIBUTING*.md` の `.NET 8 SDK` を `.NET 10 LTS` へ修正し、Windows 軽量版の最小要件（**`.NET 10 Desktop Runtime 10.0.15` 以降**）を明記。
+- **【自動回帰テスト拡充】Linux Secret Service の lookup-to-store 競合・旧版鍵保護・異設定ディレクトリ間ユーザー共通ロック、`RetryFailedItemsAsync` の大小文字衝突実ソケット検証、`TransferSessionGuard.CanStartRemoteOperation` の 4 件の `[Fact]` テストを `PlatformServicesTests.cs` へ追加（計 365 実行ケース：3 OS Core 329 ケース ＋ Windows 36 ケース）**。
+
 ## [v1.1.3] - 2026-12-09 (P1 全2件 + P2 全9件修正・旧版鍵移行保護・Avalonia 11.3.23 脆弱性解消 & 最新 .NET 10 パッチ検証)
 
 ### Security & Critical Fixes (P1: 2件全件修正)

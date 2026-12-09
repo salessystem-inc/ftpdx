@@ -7,8 +7,8 @@
 Contributions to FTPDX are warmly welcome! Bug reports, feature requests, language translations (JSON language packs), and pull requests are all appreciated.
 
 ## Development Environment
-- Windows 10 / 11 (x64 / ARM64 / x86)
-- [.NET 8 SDK](https://dotnet.microsoft.com/download/dotnet/8.0) (can also be auto-installed by running `build.bat`)
+- Windows 10 / 11 (x64 / ARM64 / x86), macOS 14+ (Apple Silicon / Intel), Linux (x64)
+- [.NET 10 SDK (LTS)](https://dotnet.microsoft.com/download/dotnet/10.0) (on Windows, `build.bat` can also auto-install it)
 
 ## Local Build
 ```bat

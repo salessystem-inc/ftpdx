@@ -847,5 +847,406 @@ public sealed class PlatformServicesTests : IDisposable
         Assert.Equal(50, resolved.Count);
         Assert.InRange(sharedCache.DiskEnumerationCount, 1, 2);
     }
+
+    /// <summary>
+    /// Faithful in-memory simulation of Linux libsecret / secret-tool behavior where
+    /// `secret-tool store` OVERWRITES any item with the exact same attribute dictionary!
+    /// Used to verify P1 (v1.1.4) non-overwriting key_id storage & lookup-to-store race safety.
+    /// </summary>
+    private sealed class FakeLinuxSecretServiceStore
+    {
+        private sealed record StoredSecret(string Key, string? KeyId, long Created, string SecretHex);
+        private readonly object _sync = new();
+        private readonly Dictionary<string, StoredSecret> _items = new(StringComparer.Ordinal);
+        private long _clock = 1700000000;
+        public int StoreCount { get; private set; }
+        public int OverwriteCount { get; private set; }
+        public Action<string, IReadOnlyList<string>>? OnBeforeCommand { get; set; }
+
+        public void SeedLegacyItem(byte[] key)
+        {
+            lock (_sync)
+            {
+                string attrKey = "application=ftpdx|purpose=masterkey";
+                _items[attrKey] = new StoredSecret(attrKey, null, ++_clock, Convert.ToHexString(key));
+            }
+        }
+
+        public void SeedTaggedItem(byte[] key)
+        {
+            lock (_sync)
+            {
+                string kid = UnixAesGcmSecretProtector.ComputeKeyId(key);
+                string attrKey = $"application=ftpdx|key_id={kid}|purpose=masterkey";
+                _items[attrKey] = new StoredSecret(attrKey, kid, ++_clock, Convert.ToHexString(key));
+            }
+        }
+
+        public int ItemCount { get { lock (_sync) return _items.Count; } }
+
+        public UnixAesGcmSecretProtector.BoundedCommandResult Execute(string fileName, IReadOnlyList<string> args, string? stdinText, int timeoutMs)
+        {
+            OnBeforeCommand?.Invoke(fileName, args);
+            if (!string.Equals(fileName, "secret-tool", StringComparison.Ordinal) || args.Count == 0)
+            {
+                return new UnixAesGcmSecretProtector.BoundedCommandResult(false, true, false, -1, "", "not found");
+            }
+
+            string verb = args[0];
+            var attrs = new SortedDictionary<string, string>(StringComparer.Ordinal);
+            int i = 1;
+            while (i < args.Count)
+            {
+                if (args[i].StartsWith("--", StringComparison.Ordinal)) { i++; continue; }
+                if (i + 1 < args.Count)
+                {
+                    attrs[args[i]] = args[i + 1];
+                    i += 2;
+                }
+                else break;
+            }
+
+            string exactAttrKey = string.Join("|", attrs.Select(kv => $"{kv.Key}={kv.Value}"));
+
+            lock (_sync)
+            {
+                if (verb == "store")
+                {
+                    StoreCount++;
+                    if (_items.ContainsKey(exactAttrKey)) OverwriteCount++;
+                    attrs.TryGetValue("key_id", out string? kid);
+                    _items[exactAttrKey] = new StoredSecret(exactAttrKey, kid, ++_clock, (stdinText ?? "").Trim());
+                    return new UnixAesGcmSecretProtector.BoundedCommandResult(true, false, false, 0, "", "");
+                }
+
+                if (verb == "lookup")
+                {
+                    if (_items.TryGetValue(exactAttrKey, out var found))
+                    {
+                        return new UnixAesGcmSecretProtector.BoundedCommandResult(true, false, false, 0, found.SecretHex + "\n", "");
+                    }
+                    // Also allow attribute-subset lookup matching real secret-tool if exact match absent
+                    var subsetMatches = _items.Values
+                        .Where(item => attrs.All(kv =>
+                            (kv.Key == "application" && kv.Value == "ftpdx") ||
+                            (kv.Key == "purpose" && kv.Value == "masterkey") ||
+                            (kv.Key == "key_id" && string.Equals(item.KeyId, kv.Value, StringComparison.Ordinal))))
+                        .OrderBy(item => item.Created)
+                        .ToList();
+                    if (subsetMatches.Count > 0)
+                    {
+                        return new UnixAesGcmSecretProtector.BoundedCommandResult(true, false, false, 0, subsetMatches[0].SecretHex + "\n", "");
+                    }
+                    return new UnixAesGcmSecretProtector.BoundedCommandResult(true, false, false, 1, "", "");
+                }
+
+                if (verb == "search")
+                {
+                    var matches = _items.Values
+                        .Where(item => !attrs.TryGetValue("key_id", out string? reqKid) || string.Equals(item.KeyId, reqKid, StringComparison.Ordinal))
+                        .OrderBy(item => item.Created)
+                        .ToList();
+                    if (matches.Count == 0)
+                    {
+                        return new UnixAesGcmSecretProtector.BoundedCommandResult(true, false, false, 1, "", "");
+                    }
+                    var sb = new StringBuilder();
+                    int idx = 1;
+                    foreach (var m in matches)
+                    {
+                        sb.AppendLine($"[/org/freedesktop/secrets/collection/login/{idx++}]");
+                        sb.AppendLine("label = FTPDX Master Key");
+                        sb.AppendLine($"created = {m.Created}");
+                        sb.AppendLine("attribute.application = ftpdx");
+                        sb.AppendLine("attribute.purpose = masterkey");
+                        if (!string.IsNullOrEmpty(m.KeyId))
+                        {
+                            sb.AppendLine($"attribute.key_id = {m.KeyId}");
+                        }
+                    }
+                    return new UnixAesGcmSecretProtector.BoundedCommandResult(true, false, false, 0, sb.ToString(), "");
+                }
+
+                return new UnixAesGcmSecretProtector.BoundedCommandResult(true, false, false, 1, "", "unknown verb");
+            }
+        }
+    }
+
+    [Fact]
+    public void UnixAesGcmSecretProtector_LinuxSecretService_LookupToStoreRaceAcrossConfigDirs_NeverOverwritesExistingKey()
+    {
+        // P1 (v1.1.4): Simulate a real race BETWEEN secret-tool search/lookup and secret-tool store
+        // across two different config directories! Even when another process inserts a key right before
+        // `secret-tool store` runs:
+        // 1) Existing key (both tagged key_id AND legacy keyless) MUST NEVER be overwritten (OverwriteCount == 0).
+        // 2) Post-store re-fetch adopts the canonical earlier key before committing .master.meta.
+        // 3) Secrets encrypted under BOTH keys remain 100% decryptable on restart!
+        var fakeService = new FakeLinuxSecretServiceStore();
+        byte[] racerKey = System.Security.Cryptography.RandomNumberGenerator.GetBytes(32);
+        string racerKeyId = UnixAesGcmSecretProtector.ComputeKeyId(racerKey);
+
+        string dirA = Path.Combine(_tempRoot, "p1_linux_race_dirA");
+        string dirB = Path.Combine(_tempRoot, "p1_linux_race_dirB");
+        string lockDirA = Path.Combine(_tempRoot, "p1_linux_lockA");
+        string lockDirB = Path.Combine(_tempRoot, "p1_linux_lockB");
+        Directory.CreateDirectory(dirA);
+        Directory.CreateDirectory(dirB);
+
+        // Inject a competing process's tagged key right between Process B's pre-check and `secret-tool store`!
+        bool injected = false;
+        fakeService.OnBeforeCommand = (_, args) =>
+        {
+            if (!injected && args.Count > 0 && args[0] == "store")
+            {
+                injected = true;
+                fakeService.SeedTaggedItem(racerKey);
+            }
+        };
+
+        var protB = new UnixAesGcmSecretProtector
+        {
+            KeyDirectoryOverrideForTest = dirB,
+            UserGlobalKeyringLockDirectoryOverrideForTest = lockDirB,
+            ForceLinuxKeyringPathForTest = true,
+            TestKeyringSourceCodeOverride = UnixAesGcmSecretProtector.SourceSecretService,
+            TestCommandRunnerOverride = fakeService.Execute
+        };
+
+        string tokenFromB = protB.Protect("SecretAfterRace!");
+        Assert.Equal(0, fakeService.OverwriteCount); // ZERO overwrites!
+        Assert.StartsWith($"enc:v2:ss:{racerKeyId}:", tokenFromB); // Adopted canonical earlier racerKey via post-store re-fetch!
+
+        // Simulate Process A restarting and decrypting data encrypted with racerKey, AND Process B restarting
+        var protARestart = new UnixAesGcmSecretProtector
+        {
+            KeyDirectoryOverrideForTest = dirA,
+            UserGlobalKeyringLockDirectoryOverrideForTest = lockDirA,
+            ForceLinuxKeyringPathForTest = true,
+            TestKeyringSourceCodeOverride = UnixAesGcmSecretProtector.SourceSecretService,
+            TestCommandRunnerOverride = fakeService.Execute
+        };
+        Assert.True(protARestart.TryUnprotect(tokenFromB, out string decFromA));
+        Assert.Equal("SecretAfterRace!", decFromA);
+
+        // Also test racing against a LEGACY keyless item (application=ftpdx, purpose=masterkey)
+        var legacyService = new FakeLinuxSecretServiceStore();
+        byte[] legacyKey = System.Security.Cryptography.RandomNumberGenerator.GetBytes(32);
+        string legacyKeyId = UnixAesGcmSecretProtector.ComputeKeyId(legacyKey);
+        string dirLegacy = Path.Combine(_tempRoot, "p1_linux_legacy_race");
+        Directory.CreateDirectory(dirLegacy);
+        bool injectedLegacy = false;
+        legacyService.OnBeforeCommand = (_, args) =>
+        {
+            if (!injectedLegacy && args.Count > 0 && args[0] == "store")
+            {
+                injectedLegacy = true;
+                legacyService.SeedLegacyItem(legacyKey);
+            }
+        };
+
+        var protLegacyRace = new UnixAesGcmSecretProtector
+        {
+            KeyDirectoryOverrideForTest = dirLegacy,
+            UserGlobalKeyringLockDirectoryOverrideForTest = Path.Combine(_tempRoot, "p1_linux_legacy_lock"),
+            ForceLinuxKeyringPathForTest = true,
+            TestKeyringSourceCodeOverride = UnixAesGcmSecretProtector.SourceSecretService,
+            TestCommandRunnerOverride = legacyService.Execute
+        };
+
+        string tokenLegacy = protLegacyRace.Protect("LegacyPreserved!");
+        Assert.Equal(0, legacyService.OverwriteCount); // Legacy keyless item was NEVER overwritten!
+        Assert.StartsWith($"enc:v2:ss:{legacyKeyId}:", tokenLegacy); // Post-store re-fetch prioritized legacy item!
+        protLegacyRace.InvalidateCachedKey();
+        Assert.True(protLegacyRace.TryUnprotect(tokenLegacy, out string decLegacy));
+        Assert.Equal("LegacyPreserved!", decLegacy);
+    }
+
+    [Fact]
+    public async System.Threading.Tasks.Task UnixAesGcmSecretProtector_LinuxSecretService_UserGlobalLockSerializesDifferentConfigDirectories()
+    {
+        // P1 (v1.1.4): Two different config directories sharing the same user-global lock MUST serialize
+        // initialization so only 1 master key is ever stored in Secret Service and both dirs share it!
+        var fakeService = new FakeLinuxSecretServiceStore();
+        string sharedGlobalLockDir = Path.Combine(_tempRoot, "p1_shared_user_global_lock");
+        string dir1 = Path.Combine(_tempRoot, "p1_cfg_dir_1");
+        string dir2 = Path.Combine(_tempRoot, "p1_cfg_dir_2");
+        Directory.CreateDirectory(dir1);
+        Directory.CreateDirectory(dir2);
+
+        string token1 = "";
+        string token2 = "";
+
+        var t1 = System.Threading.Tasks.Task.Run(() =>
+        {
+            var p = new UnixAesGcmSecretProtector
+            {
+                KeyDirectoryOverrideForTest = dir1,
+                UserGlobalKeyringLockDirectoryOverrideForTest = sharedGlobalLockDir,
+                ForceLinuxKeyringPathForTest = true,
+                TestKeyringSourceCodeOverride = UnixAesGcmSecretProtector.SourceSecretService,
+                TestCommandRunnerOverride = fakeService.Execute
+            };
+            token1 = p.Protect("Dir1Secret");
+        });
+
+        var t2 = System.Threading.Tasks.Task.Run(() =>
+        {
+            var p = new UnixAesGcmSecretProtector
+            {
+                KeyDirectoryOverrideForTest = dir2,
+                UserGlobalKeyringLockDirectoryOverrideForTest = sharedGlobalLockDir,
+                ForceLinuxKeyringPathForTest = true,
+                TestKeyringSourceCodeOverride = UnixAesGcmSecretProtector.SourceSecretService,
+                TestCommandRunnerOverride = fakeService.Execute
+            };
+            token2 = p.Protect("Dir2Secret");
+        });
+
+        await System.Threading.Tasks.Task.WhenAll(t1, t2);
+
+        Assert.Equal(1, fakeService.StoreCount);
+        Assert.Equal(0, fakeService.OverwriteCount);
+        Assert.Equal(1, fakeService.ItemCount);
+
+        // Both tokens share the exact same keyId prefix (enc:v2:ss:<sameKeyId>:)
+        string prefix1 = token1[..token1.LastIndexOf(':')];
+        string prefix2 = token2[..token2.LastIndexOf(':')];
+        Assert.Equal(prefix1, prefix2);
+
+        var verify = new UnixAesGcmSecretProtector
+        {
+            KeyDirectoryOverrideForTest = dir1,
+            UserGlobalKeyringLockDirectoryOverrideForTest = sharedGlobalLockDir,
+            ForceLinuxKeyringPathForTest = true,
+            TestKeyringSourceCodeOverride = UnixAesGcmSecretProtector.SourceSecretService,
+            TestCommandRunnerOverride = fakeService.Execute
+        };
+        Assert.True(verify.TryUnprotect(token1, out string d1));
+        Assert.True(verify.TryUnprotect(token2, out string d2));
+        Assert.Equal("Dir1Secret", d1);
+        Assert.Equal("Dir2Secret", d2);
+    }
+
+    [Fact]
+    public async System.Threading.Tasks.Task RetryFailedItemsAsync_CaseOnlyUploadCollision_BlockedBeforeBackupAndUpload()
+    {
+        // P2-01 (v1.1.4): Real end-to-end test via local HTTP WebDAV server proving that retrying
+        // colliding /web/App.js and /web/app.js upload failures blocks BOTH BEFORE backup or PUT!
+        string srcDir = Path.Combine(_tempRoot, "p201_retry_collision_src");
+        string bkDir = Path.Combine(_tempRoot, "p201_retry_collision_bk");
+        Directory.CreateDirectory(srcDir);
+        string localA = Path.Combine(srcDir, "file_upper.js");
+        string localB = Path.Combine(srcDir, "file_lower.js");
+        File.WriteAllText(localA, "UPPER_CONTENT", new UTF8Encoding(false));
+        File.WriteAllText(localB, "LOWER_CONTENT", new UTF8Encoding(false));
+
+        using var stopCts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+        listener.Start();
+        int port = ((System.Net.IPEndPoint)listener.LocalEndpoint).Port;
+        int putOrGetCount = 0;
+
+        var serverTask = System.Threading.Tasks.Task.Run(async () =>
+        {
+            try
+            {
+                while (!stopCts.IsCancellationRequested)
+                {
+                    var tcp = await listener.AcceptTcpClientAsync(stopCts.Token);
+                    _ = System.Threading.Tasks.Task.Run(async () =>
+                    {
+                        using (tcp)
+                        using (var ns = tcp.GetStream())
+                        {
+                            try
+                            {
+                                var buf = new byte[4096];
+                                int r = await ns.ReadAsync(buf.AsMemory(0, buf.Length), stopCts.Token);
+                                string req = Encoding.ASCII.GetString(buf, 0, Math.Max(0, r));
+                                if (req.StartsWith("PROPFIND ", StringComparison.OrdinalIgnoreCase))
+                                {
+                                    await ns.WriteAsync(Encoding.ASCII.GetBytes("HTTP/1.1 207 Multi-Status\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"), stopCts.Token);
+                                    return;
+                                }
+                                Interlocked.Increment(ref putOrGetCount);
+                                await ns.WriteAsync(Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"), stopCts.Token);
+                            }
+                            catch { }
+                        }
+                    }, CancellationToken.None);
+                }
+            }
+            catch { }
+        }, CancellationToken.None);
+
+        try
+        {
+            var conn = new FtpConnectionInfo("127.0.0.1", port, "", "", EncryptionOption.WebDavHttp, WebDavBasePath: "/");
+            await using var engine = new FtpTransferEngine();
+            await engine.ConnectAsync(conn, _ => { }, CancellationToken.None);
+
+            string siteKey = engine.ActiveSiteKey;
+            var retryItems = new System.Collections.Generic.List<FailedTransferItem>
+            {
+                new(new TransferJob("/web/App.js", localA, 13, IsUpload: true), "prior collision", DateTime.Now, siteKey, conn.Host, conn.Port, conn.User, engine.ActiveSessionId),
+                new(new TransferJob("/web/app.js", localB, 13, IsUpload: true), "prior collision", DateTime.Now, siteKey, conn.Host, conn.Port, conn.User, engine.ActiveSessionId)
+            };
+
+            var res = await engine.RetryFailedItemsAsync(
+                retryItems,
+                maxConcurrency: 2,
+                skipSameSize: false,
+                overwritePolicy: new UploadOverwritePolicy(alwaysOverwrite: true),
+                log: _ => { },
+                onProgress: (_, _, _, _, _) => { },
+                ct: CancellationToken.None,
+                backupConfig: new UploadBackupConfig(bkDir, "testsite", AbortOnBackupFailure: true));
+
+            Assert.Equal(0, Volatile.Read(ref putOrGetCount)); // ZERO backup GETs and ZERO upload PUTs!
+            Assert.Equal(0, res.Completed);
+            Assert.Equal(2, res.Failed);
+            Assert.Equal(2, res.Failures.Count);
+            Assert.All(res.Failures, f => Assert.Contains("大文字・小文字", f.ErrorMessage));
+        }
+        finally
+        {
+            stopCts.Cancel();
+            listener.Stop();
+            try { await serverTask; } catch { }
+        }
+    }
+
+    [Fact]
+    public void TransferSessionGuard_CanStartRemoteOperation_BlocksConnectingDisconnectingAndBusyStates()
+    {
+        // P2-02 (v1.1.4): Unified guard MUST block transfers/mutations while connecting (including initial listing),
+        // disconnecting, transferring, mutating, or running recovery!
+        Assert.True(TransferSessionGuard.CanStartRemoteOperation(
+            isConfigured: true, isConnecting: false, isDisconnecting: false, isRemoteListValid: true,
+            remoteLoadedSessionId: "s1", activeSessionId: "s1", remoteLoadedPath: "/app",
+            isTransferring: false, isRemoteMutationRunning: false, isRecoveryOperationRunning: false));
+
+        // Connecting (initial listing still in progress) -> MUST be blocked
+        Assert.False(TransferSessionGuard.CanStartRemoteOperation(
+            isConfigured: true, isConnecting: true, isDisconnecting: false, isRemoteListValid: true,
+            remoteLoadedSessionId: "s1", activeSessionId: "s1", remoteLoadedPath: "/app",
+            isTransferring: false, isRemoteMutationRunning: false, isRecoveryOperationRunning: false));
+
+        // Disconnecting -> MUST be blocked
+        Assert.False(TransferSessionGuard.CanStartRemoteOperation(
+            isConfigured: true, isConnecting: false, isDisconnecting: true, isRemoteListValid: true,
+            remoteLoadedSessionId: "s1", activeSessionId: "s1", remoteLoadedPath: "/app",
+            isTransferring: false, isRemoteMutationRunning: false, isRecoveryOperationRunning: false));
+
+        // Remote mutation or recovery running -> MUST be blocked
+        Assert.False(TransferSessionGuard.CanStartRemoteOperation(
+            isConfigured: true, isConnecting: false, isDisconnecting: false, isRemoteListValid: true,
+            remoteLoadedSessionId: "s1", activeSessionId: "s1", remoteLoadedPath: "/app",
+            isTransferring: false, isRemoteMutationRunning: true, isRecoveryOperationRunning: false));
+        Assert.False(TransferSessionGuard.CanStartRemoteOperation(
+            isConfigured: true, isConnecting: false, isDisconnecting: false, isRemoteListValid: true,
+            remoteLoadedSessionId: "s1", activeSessionId: "s1", remoteLoadedPath: "/app",
+            isTransferring: false, isRemoteMutationRunning: false, isRecoveryOperationRunning: true));
+    }
 }
 

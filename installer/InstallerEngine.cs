@@ -403,7 +403,7 @@ public static class InstallerEngine
         }
     }
     public const string AppName = "FTPDX";
-    public const string AppVersion = "1.1.3";
+    public const string AppVersion = "1.1.4";
     private const int MaxPayloadEntries = 500;
     private const long MaxPayloadUncompressedBytes = 500L * 1024 * 1024; // 500MB
     public const string Publisher = "salessystem-inc";

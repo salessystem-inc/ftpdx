@@ -24,7 +24,7 @@ namespace FTPDX.Desktop;
 
 public sealed class MainWindow : Window
 {
-    private const string AppVersion = "1.1.3";
+    private const string AppVersion = "1.1.4";
 
     private readonly FtpTransferEngine _engine = new();
     private readonly AppSettings _settings;
@@ -59,14 +59,33 @@ public sealed class MainWindow : Window
     private string _preservedUndecryptedS3Token = "";
     private string _preservedUndecryptedBookmarkName = "";
     private int _remoteLoadSeq;
+    private int _connectOpSeq;
+
+    private bool IsConnectionTransitioning => _isConnecting || _isDisconnecting;
+
+    private bool IsAnyOperationBusy
+        => _isConnecting || _isDisconnecting || _isTransferring || _isRemoteMutationRunning || _isRecoveryOperationRunning;
 
     private bool IsRemoteViewBoundToActiveSession()
         => _engine.IsConfigured &&
-           !_isConnecting &&
+           !IsConnectionTransitioning &&
            _remoteListValid &&
            !string.IsNullOrEmpty(_remoteLoadedSessionId) &&
            !string.IsNullOrEmpty(_remoteLoadedPath) &&
            string.Equals(_remoteLoadedSessionId, _engine.ActiveSessionId, StringComparison.Ordinal);
+
+    private bool CanStartRemoteTransferOrMutation()
+        => TransferSessionGuard.CanStartRemoteOperation(
+            _engine.IsConfigured,
+            _isConnecting,
+            _isDisconnecting,
+            _remoteListValid,
+            _remoteLoadedSessionId,
+            _engine.ActiveSessionId,
+            _remoteLoadedPath,
+            _isTransferring,
+            _isRemoteMutationRunning,
+            _isRecoveryOperationRunning);
 
     private void InvalidateRemoteView(bool resetPathInput = false)
     {
@@ -1215,8 +1234,9 @@ public sealed class MainWindow : Window
             return;
         }
 
+        int myConnectOp = Interlocked.Increment(ref _connectOpSeq);
         _isConnecting = true;
-        _btnConnect.IsEnabled = false;
+        bool connectedAndListed = false;
         InvalidateRemoteView(resetPathInput: false);
         UpdateActionButtons();
         UpdateConnectionBadge("Connecting");
@@ -1231,13 +1251,31 @@ public sealed class MainWindow : Window
                 : null;
 
             await _engine.ConnectAsync(info, EnqueueLog, CancellationToken.None, confirmSftp);
-            _isConnecting = false;
             UpdateConnectionBadge("Connected");
             _lblStatusHost.Text = T("conn.ssl_host", _engine.ActiveConnectionDisplay);
 
+            // P2-02 (v1.1.4): 初回フォルダ一覧の取得完了まで _isConnecting 排他を維持する
             string initPath = string.IsNullOrWhiteSpace(_txtRemotePath.Text) ? "/" : _txtRemotePath.Text.Trim();
-            await LoadRemoteDirectoryAsync(initPath, fromUserInput: true);
+            await LoadRemoteDirectoryAsync(initPath, fromUserInput: true, allowDuringInitialConnect: true);
+            connectedAndListed = true;
+        }
+        catch (Exception ex)
+        {
+            UpdateConnectionBadge("Disconnected");
+            EnqueueLog($"[Connect Error] {ex.Message}");
+            await DesktopDialogs.ShowMessageAsync(this, T("msg.connect_err_title"), T("msg.connect_err", ex.Message), _theme, isError: true);
+        }
+        finally
+        {
+            if (myConnectOp == Volatile.Read(ref _connectOpSeq))
+            {
+                _isConnecting = false;
+            }
+            UpdateActionButtons();
+        }
 
+        if (connectedAndListed && !IsAnyOperationBusy && _engine.IsConfigured)
+        {
             var pending = _engine.GetPendingRecoveryEntries();
             if (pending.Count > 0)
             {
@@ -1251,18 +1289,6 @@ public sealed class MainWindow : Window
                     await OpenPendingRecoveryAsync();
                 }
             }
-        }
-        catch (Exception ex)
-        {
-            UpdateConnectionBadge("Disconnected");
-            EnqueueLog($"[Connect Error] {ex.Message}");
-            await DesktopDialogs.ShowMessageAsync(this, T("msg.connect_err_title"), T("msg.connect_err", ex.Message), _theme, isError: true);
-        }
-        finally
-        {
-            _isConnecting = false;
-            _btnConnect.IsEnabled = true;
-            UpdateActionButtons();
         }
     }
 
@@ -1291,8 +1317,8 @@ public sealed class MainWindow : Window
             case "Connected":
                 _lblConnBadge.Text = T("conn.connected");
                 _lblConnBadge.Foreground = _theme.AccentSuccess;
-                _btnDisconnect.IsEnabled = true;
                 _lblStatusConn.Text = T("conn.ssl_connected");
+                UpdateActionButtons();
                 break;
             case "Connecting":
             case "Reconnecting":
@@ -1409,9 +1435,9 @@ public sealed class MainWindow : Window
         }
     }
 
-    private async Task LoadRemoteDirectoryAsync(string path, bool fromUserInput = false)
+    private async Task LoadRemoteDirectoryAsync(string path, bool fromUserInput = false, bool allowDuringInitialConnect = false)
     {
-        if (!_engine.IsConfigured) return;
+        if (!_engine.IsConfigured || _isDisconnecting || (_isConnecting && !allowDuringInitialConnect)) return;
         int seq = Interlocked.Increment(ref _remoteLoadSeq);
         string reqSession = _engine.ActiveSessionId;
         _remoteListValid = false;
@@ -1518,7 +1544,7 @@ public sealed class MainWindow : Window
 
     private async Task NavigateRemoteUpAsync()
     {
-        if (!_engine.IsConfigured || _currentRemotePath == "/") return;
+        if (!_engine.IsConfigured || IsConnectionTransitioning || _currentRemotePath == "/") return;
         string trimmed = _currentRemotePath.TrimEnd('/');
         int idx = trimmed.LastIndexOf('/');
         string parent = idx <= 0 ? "/" : trimmed[..idx];
@@ -1527,7 +1553,7 @@ public sealed class MainWindow : Window
 
     private async Task CreateRemoteFolderAsync()
     {
-        if (!IsRemoteViewBoundToActiveSession() || _isTransferring || _isRemoteMutationRunning) return;
+        if (!CanStartRemoteTransferOrMutation()) return;
         string targetSession = _engine.ActiveSessionId;
         string basePath = _remoteLoadedPath;
         string? name = await DesktopDialogs.ShowInputAsync(this, T("ctx.remote.mkdir"), T("pane.new_folder"), "", _theme);
@@ -1558,7 +1584,7 @@ public sealed class MainWindow : Window
 
     private async Task RenameSelectedRemoteItemAsync()
     {
-        if (!IsRemoteViewBoundToActiveSession() || _isTransferring || _isRemoteMutationRunning) return;
+        if (!CanStartRemoteTransferOrMutation()) return;
         if (_lvRemote.SelectedItem is not RemotePaneItem sel || sel.IsParent) return;
         string targetSession = _engine.ActiveSessionId;
         string basePath = _remoteLoadedPath;
@@ -1592,7 +1618,7 @@ public sealed class MainWindow : Window
 
     private async Task DeleteSelectedRemoteItemAsync()
     {
-        if (!IsRemoteViewBoundToActiveSession() || _isTransferring || _isRemoteMutationRunning) return;
+        if (!CanStartRemoteTransferOrMutation()) return;
         if (_lvRemote.SelectedItem is not RemotePaneItem sel || sel.IsParent) return;
         string targetSession = _engine.ActiveSessionId;
         string basePath = _remoteLoadedPath;
@@ -1723,7 +1749,7 @@ public sealed class MainWindow : Window
 
     private async Task StartUploadAsync(IReadOnlyList<LocalSelectionTarget>? explicitTargets = null)
     {
-        if (_isTransferring || !IsRemoteViewBoundToActiveSession()) return;
+        if (!CanStartRemoteTransferOrMutation()) return;
         var targets = explicitTargets != null ? explicitTargets.ToList() : GetCheckedLocalTargets();
         if (targets.Count == 0) return;
 
@@ -1782,7 +1808,7 @@ public sealed class MainWindow : Window
 
     private async Task StartDownloadAsync()
     {
-        if (_isTransferring || !IsRemoteViewBoundToActiveSession()) return;
+        if (!CanStartRemoteTransferOrMutation()) return;
         var targets = GetCheckedRemoteTargets();
         if (targets.Count == 0) return;
 
@@ -1806,7 +1832,7 @@ public sealed class MainWindow : Window
 
     private async Task StartPreviewAsync()
     {
-        if (_isTransferring || !IsRemoteViewBoundToActiveSession()) return;
+        if (!CanStartRemoteTransferOrMutation()) return;
         var localTargets = GetCheckedLocalTargets();
         var remoteTargets = GetCheckedRemoteTargets();
         if (localTargets.Count == 0 && remoteTargets.Count == 0) return;
@@ -1930,7 +1956,7 @@ public sealed class MainWindow : Window
 
     private async Task RetryFailedAsync()
     {
-        if (_isTransferring || !IsRemoteViewBoundToActiveSession()) return;
+        if (!CanStartRemoteTransferOrMutation()) return;
         var retryable = _failedItems.Where(f => f.Job.Kind != TransferJobKind.UnsupportedRemoteEntry).ToList();
         if (retryable.Count == 0) return;
 
@@ -2074,7 +2100,7 @@ public sealed class MainWindow : Window
 
     private async Task OpenPendingRecoveryAsync()
     {
-        if (!_engine.IsConfigured || _isRecoveryOperationRunning) return;
+        if (!_engine.IsConfigured || IsAnyOperationBusy) return;
         _isRecoveryOperationRunning = true;
         UpdateActionButtons();
         try
@@ -2307,7 +2333,7 @@ public sealed class MainWindow : Window
     private async Task RefreshAllAsync()
     {
         LoadLocalDirectory(_currentLocalDir);
-        if (_engine.IsConfigured)
+        if (_engine.IsConfigured && !IsConnectionTransitioning)
         {
             await LoadRemoteDirectoryAsync(_currentRemotePath);
         }
@@ -2333,14 +2359,14 @@ public sealed class MainWindow : Window
 
     private void OnRemotePaneDragOver(object? sender, DragEventArgs e)
     {
-        e.DragEffects = (IsRemoteViewBoundToActiveSession() && !_isTransferring && !_isRemoteMutationRunning && e.DataTransfer.Contains(DataFormat.File))
+        e.DragEffects = (CanStartRemoteTransferOrMutation() && e.DataTransfer.Contains(DataFormat.File))
             ? DragDropEffects.Copy
             : DragDropEffects.None;
     }
 
     private async void OnRemotePaneDrop(object? sender, DragEventArgs e)
     {
-        if (!IsRemoteViewBoundToActiveSession() || _isTransferring || _isRemoteMutationRunning) return;
+        if (!CanStartRemoteTransferOrMutation()) return;
         var files = e.DataTransfer.TryGetFiles();
         if (files == null) return;
         var paths = files.Select(f => f.TryGetLocalPath()).Where(p => !string.IsNullOrWhiteSpace(p)).Select(p => p!).ToList();
@@ -2575,7 +2601,7 @@ public sealed class MainWindow : Window
 
     private async Task OpenRemoteArchiveTrashFolderAsync()
     {
-        if (!_engine.IsConfigured || _isTransferring) return;
+        if (!CanStartRemoteTransferOrMutation()) return;
         string trashDir = string.IsNullOrWhiteSpace(_settings.RemoteArchiveTrashDir)
             ? FtpTransferEngine.DefaultRemoteArchiveTrashDir
             : _settings.RemoteArchiveTrashDir;

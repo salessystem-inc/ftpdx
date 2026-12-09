@@ -110,6 +110,8 @@ jobs:
             if (-not $signtoolExe) { throw "WIN_SIGN_CERT_BASE64 is configured, but signtool.exe was not found." }
           } elseif ($requireSign) {
             throw "REQUIRE_PRODUCTION_SIGNING=true, but WIN_SIGN_CERT_BASE64 secret is missing."
+          } elseif ($env:GITHUB_REF -like 'refs/tags/v*') {
+            Write-Host "::warning::Windows Authenticode signing skipped on tag $($env:GITHUB_REF_NAME) (WIN_SIGN_CERT_BASE64 secret is not configured; set GitHub Secrets and vars.REQUIRE_PRODUCTION_SIGNING=true for signed production releases)."
           }
 
           function Invoke-OptionalSign([string]$targetExe) {
@@ -241,6 +243,8 @@ jobs:
           elif [[ "${REQUIRE_PRODUCTION_SIGNING:-}" == "true" ]]; then
             echo "ERROR: REQUIRE_PRODUCTION_SIGNING=true, but Apple Developer ID signing secrets are missing." >&2
             exit 1
+          elif [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+            echo "::warning::macOS Developer ID signing & notarization skipped on tag ${GITHUB_REF_NAME:-} (APPLE_CERT_BASE64 / APPLE_SIGNING_IDENTITY secrets are not configured; set GitHub Secrets and vars.REQUIRE_PRODUCTION_SIGNING=true for signed production releases)."
           fi
 
           for RID in osx-arm64 osx-x64; do
@@ -292,6 +296,8 @@ jobs:
                   --wait
                 xcrun stapler staple "${DMG_PATH}"
                 xcrun stapler validate "${DMG_PATH}"
+                codesign --verify --strict --verbose=2 "${DMG_PATH}"
+                spctl --assess --type execute --verbose=4 "${APP_DIR}"
               elif [[ "${REQUIRE_PRODUCTION_SIGNING:-}" == "true" ]]; then
                 echo "ERROR: REQUIRE_PRODUCTION_SIGNING=true, but Apple Notarization secrets are missing." >&2
                 exit 1
@@ -370,7 +376,7 @@ jobs:
 
           printf '%s\n' \
             'Package: ftpdx' \
-            'Version: 1.1.3' \
+            'Version: 1.1.4' \
             'Section: net' \
             'Priority: optional' \
             'Architecture: amd64' \

@@ -479,6 +479,28 @@ public static class TransferSessionGuard
             FtpTransferEngine.ValidateExactRemotePath(currentRemotePath),
             StringComparison.Ordinal);
     }
+
+    public static bool CanStartRemoteOperation(
+        bool isConfigured,
+        bool isConnecting,
+        bool isDisconnecting,
+        bool isRemoteListValid,
+        string remoteLoadedSessionId,
+        string activeSessionId,
+        string remoteLoadedPath,
+        bool isTransferring,
+        bool isRemoteMutationRunning,
+        bool isRecoveryOperationRunning)
+        => isConfigured &&
+           !isConnecting &&
+           !isDisconnecting &&
+           isRemoteListValid &&
+           !string.IsNullOrEmpty(remoteLoadedSessionId) &&
+           !string.IsNullOrEmpty(remoteLoadedPath) &&
+           string.Equals(remoteLoadedSessionId, activeSessionId, StringComparison.Ordinal) &&
+           !isTransferring &&
+           !isRemoteMutationRunning &&
+           !isRecoveryOperationRunning;
 }
 
 /// <summary>
@@ -8261,9 +8283,11 @@ public class FtpTransferEngine : IAsyncDisposable
             }
         }
 
-        // ダウンロードジョブの衝突解決（アップロードジョブはそのまま保持）
+        // ダウンロードジョブの衝突解決およびアップロードジョブの大小文字衝突検証
         var dlJobs = DeduplicateAndResolveDownloadCollisions(expandedJobs.Where(j => !j.IsUpload).ToList(), log, retryResourceKey, retryOwnershipIndex, connInfoSnapshot, retryDirLookupCache);
         var upJobs = expandedJobs.Where(j => j.IsUpload).ToList();
+        // P2-01 (v1.1.4): 再試行でもバックアップ・送信に入る前に同一バッチ内の大小文字アップロード衝突を検出・ブロックする
+        SeparateCaseOnlyUploadCollisions(upJobs, scanErrors, connInfoSnapshot.Encryption, activeSiteKey, connInfoSnapshot, _activeSessionId, log);
         var finalJobs = new List<TransferJob>(upJobs.Count + dlJobs.Count);
         finalJobs.AddRange(upJobs);
         finalJobs.AddRange(dlJobs);

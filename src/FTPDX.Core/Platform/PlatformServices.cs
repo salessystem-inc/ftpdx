@@ -552,6 +552,9 @@ public sealed class UnixAesGcmSecretProtector : ISecretProtector
     internal Func<byte[], bool>? TestKeyringStoreOverride { get; set; }
     internal Func<KeyringLookupResult>? TestKeyringLookupDetailedOverride { get; set; }
     internal Func<byte[], KeyringStoreResult>? TestKeyringStoreDetailedOverride { get; set; }
+    internal Func<string, IReadOnlyList<string>, string?, int, BoundedCommandResult>? TestCommandRunnerOverride { get; set; }
+    internal bool ForceLinuxKeyringPathForTest { get; set; }
+    internal string? UserGlobalKeyringLockDirectoryOverrideForTest { get; set; }
     internal string? TestKeyringSourceCodeOverride { get; set; }
 
     public void ConfigureMasterPassword(string? password)
@@ -692,8 +695,36 @@ public sealed class UnixAesGcmSecretProtector : ISecretProtector
         return OperatingSystem.IsMacOS() ? SourceKeychain : SourceSecretService;
     }
 
+    private const string UserGlobalKeyringLockName = @"Local\FTPDX.UserGlobalKeyring.Lock";
+
     private static string BuildKeyLockName(string keyDir)
         => $"Local\\FTPDX.MasterKey.{Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(Path.GetFullPath(keyDir)))).ToLowerInvariant()[..12]}";
+
+    internal string ResolveUserGlobalKeyringLockDirectory()
+    {
+        if (!string.IsNullOrWhiteSpace(UserGlobalKeyringLockDirectoryOverrideForTest))
+        {
+            return Path.GetFullPath(UserGlobalKeyringLockDirectoryOverrideForTest!);
+        }
+
+        if (!OperatingSystem.IsWindows())
+        {
+            string? xdgRuntime = Environment.GetEnvironmentVariable("XDG_RUNTIME_DIR");
+            if (!string.IsNullOrWhiteSpace(xdgRuntime) && Path.IsPathRooted(xdgRuntime) && Directory.Exists(xdgRuntime))
+            {
+                return Path.Combine(xdgRuntime.Trim(), "ftpdx-keyring-locks");
+            }
+        }
+
+        string rawUser = Environment.UserName ?? "user";
+        var sb = new StringBuilder(rawUser.Length);
+        foreach (char c in rawUser)
+        {
+            sb.Append(char.IsLetterOrDigit(c) || c is '.' or '-' or '_' ? c : '_');
+        }
+        string safeUser = sb.Length > 0 ? sb.ToString() : "user";
+        return Path.Combine(Path.GetTempPath(), $"ftpdx-keyring-locks-{safeUser}");
+    }
 
     private (byte[] Key, string Source, string KeyId) GetOrCreateActiveMasterKey()
     {
@@ -731,7 +762,26 @@ public sealed class UnixAesGcmSecretProtector : ISecretProtector
 
     private T ExecuteWithKeyLock<T>(string keyDir, Func<T> action)
     {
+        // P1 (v1.1.4): OS キーリングは同一ユーザー内の別設定ディレクトリ間でも共有されるため、
+        // 常に「ユーザー共通キーリングロック -> 設定ディレクトリ別ロック」の固定順で排他取得する。
         PlatformServices.AppDataPaths.EnsureSecureDirectory(keyDir);
+        if (!DisableOsKeyringForTest)
+        {
+            string globalLockDir = ResolveUserGlobalKeyringLockDirectory();
+            PlatformServices.AppDataPaths.EnsureSecureDirectory(globalLockDir);
+            return PlatformServices.CrossProcessLock.ExecuteWithLock(
+                UserGlobalKeyringLockName,
+                globalLockDir,
+                TimeSpan.FromSeconds(10),
+                "ユーザー共通キーリングの排他ロックを10秒以内に取得できませんでした。",
+                () => PlatformServices.CrossProcessLock.ExecuteWithLock(
+                    BuildKeyLockName(keyDir),
+                    keyDir,
+                    TimeSpan.FromSeconds(10),
+                    "マスター鍵ストアの排他ロックを10秒以内に取得できませんでした。",
+                    action));
+        }
+
         return PlatformServices.CrossProcessLock.ExecuteWithLock(
             BuildKeyLockName(keyDir),
             keyDir,
@@ -751,7 +801,7 @@ public sealed class UnixAesGcmSecretProtector : ISecretProtector
         {
             if (meta.Source is SourceKeychain or SourceSecretService)
             {
-                var krLookup = LookupKeyringKeyDetailed();
+                var krLookup = LookupKeyringKeyDetailed(meta.KeyId);
                 if (krLookup.Status == KeyringLookupStatus.Found && krLookup.Key != null &&
                     (string.IsNullOrEmpty(meta.KeyId) || string.Equals(ComputeKeyId(krLookup.Key), meta.KeyId, StringComparison.OrdinalIgnoreCase)))
                 {
@@ -790,7 +840,7 @@ public sealed class UnixAesGcmSecretProtector : ISecretProtector
         }
 
         bool canUseKeyring = !DisableOsKeyringForTest &&
-            (TestKeyringLookupDetailedOverride != null || TestKeyringLoadOverride != null || string.IsNullOrWhiteSpace(KeyDirectoryOverrideForTest));
+            (ForceLinuxKeyringPathForTest || TestCommandRunnerOverride != null || TestKeyringLookupDetailedOverride != null || TestKeyringLoadOverride != null || string.IsNullOrWhiteSpace(KeyDirectoryOverrideForTest));
         if (canUseKeyring)
         {
             // P1-01 (v1.1.3): キーリングの「不存在 (NotFound)」と「取得失敗／ロック (ErrorOrLocked)」を厳密分離する
@@ -858,8 +908,8 @@ public sealed class UnixAesGcmSecretProtector : ISecretProtector
                 : null,
             SourceKeyFile => TryReadExistingPrivateKeyFile(keyDir),
             SourceKeychain or SourceSecretService => (!DisableOsKeyringForTest &&
-                (TestKeyringLookupDetailedOverride != null || TestKeyringLoadOverride != null || string.IsNullOrWhiteSpace(KeyDirectoryOverrideForTest)))
-                ? (LookupKeyringKeyDetailed() is { Status: KeyringLookupStatus.Found, Key: { } foundKr } ? foundKr : null)
+                (ForceLinuxKeyringPathForTest || TestCommandRunnerOverride != null || TestKeyringLookupDetailedOverride != null || TestKeyringLoadOverride != null || string.IsNullOrWhiteSpace(KeyDirectoryOverrideForTest)))
+                ? (LookupKeyringKeyDetailed(expectedKeyId) is { Status: KeyringLookupStatus.Found, Key: { } foundKr } ? foundKr : null)
                 : null,
             _ => null
         };
@@ -881,7 +931,7 @@ public sealed class UnixAesGcmSecretProtector : ISecretProtector
             byte[]? pwKey = TryDeriveExistingPasswordKey(keyDir, _masterPassword!);
             if (pwKey != null) yield return pwKey;
         }
-        if (!DisableOsKeyringForTest && (TestKeyringLookupDetailedOverride != null || TestKeyringLoadOverride != null || string.IsNullOrWhiteSpace(KeyDirectoryOverrideForTest)))
+        if (!DisableOsKeyringForTest && (ForceLinuxKeyringPathForTest || TestCommandRunnerOverride != null || TestKeyringLookupDetailedOverride != null || TestKeyringLoadOverride != null || string.IsNullOrWhiteSpace(KeyDirectoryOverrideForTest)))
         {
             var kr = LookupKeyringKeyDetailed();
             if (kr.Status == KeyringLookupStatus.Found && kr.Key != null) yield return kr.Key;
@@ -1030,7 +1080,12 @@ public sealed class UnixAesGcmSecretProtector : ISecretProtector
         return newKey;
     }
 
-    private KeyringLookupResult LookupKeyringKeyDetailed()
+    private BoundedCommandResult RunKeyringCommand(string fileName, IReadOnlyList<string> args, string? stdinText, int timeoutMs = 3000)
+        => TestCommandRunnerOverride != null
+            ? TestCommandRunnerOverride(fileName, args, stdinText, timeoutMs)
+            : TryRunCommandDetailed(fileName, args, stdinText, timeoutMs);
+
+    private KeyringLookupResult LookupKeyringKeyDetailed(string? preferredKeyId = null)
     {
         if (TestKeyringLookupDetailedOverride != null)
         {
@@ -1044,6 +1099,11 @@ public sealed class UnixAesGcmSecretProtector : ISecretProtector
                 : new KeyringLookupResult(KeyringLookupStatus.NotFound);
         }
 
+        if (ForceLinuxKeyringPathForTest || TestCommandRunnerOverride != null)
+        {
+            return LookupLinuxSecretServiceDetailed(preferredKeyId);
+        }
+
         if (OperatingSystem.IsMacOS())
         {
             return MacOsNativeKeychain.FindMasterKeyDetailed();
@@ -1051,7 +1111,7 @@ public sealed class UnixAesGcmSecretProtector : ISecretProtector
 
         if (OperatingSystem.IsLinux())
         {
-            return LookupLinuxSecretServiceDetailed();
+            return LookupLinuxSecretServiceDetailed(preferredKeyId);
         }
 
         return new KeyringLookupResult(KeyringLookupStatus.NotInstalled, null, "No OS keyring on this platform");
@@ -1070,6 +1130,11 @@ public sealed class UnixAesGcmSecretProtector : ISecretProtector
                 : new KeyringStoreResult(KeyringStoreStatus.Error, null, "Test store override returned false");
         }
 
+        if (ForceLinuxKeyringPathForTest || TestCommandRunnerOverride != null)
+        {
+            return StoreLinuxSecretServiceKeyIfAbsentDetailed(key);
+        }
+
         if (OperatingSystem.IsMacOS())
         {
             return MacOsNativeKeychain.AddMasterKeyIfAbsentDetailed(key);
@@ -1077,86 +1142,267 @@ public sealed class UnixAesGcmSecretProtector : ISecretProtector
 
         if (OperatingSystem.IsLinux())
         {
-            // P1-01 (v1.1.3): Linux secret-tool store は既存属性を上書きするため、保存直前に再度 lookup + search で不存在を確認する
-            var preCheck = LookupLinuxSecretServiceDetailed();
-            if (preCheck.Status == KeyringLookupStatus.Found && preCheck.Key != null)
-            {
-                return new KeyringStoreResult(KeyringStoreStatus.AlreadyExisted, preCheck.Key);
-            }
-            if (preCheck.Status != KeyringLookupStatus.NotFound)
-            {
-                return new KeyringStoreResult(KeyringStoreStatus.Error, null, preCheck.Detail);
-            }
-
-            string hex = Convert.ToHexString(key);
-            var storeCmd = TryRunCommandDetailed("secret-tool", new[] { "store", "--label=FTPDX Master Key", "application", "ftpdx", "purpose", "masterkey" }, hex, 3000);
-            if (!storeCmd.Started || storeCmd.TimedOut || storeCmd.ExitCode != 0)
-            {
-                return new KeyringStoreResult(KeyringStoreStatus.Error, null, $"secret-tool store failed (exit={storeCmd.ExitCode}, timedOut={storeCmd.TimedOut}, err={storeCmd.StdErr.Trim()})");
-            }
-            return new KeyringStoreResult(KeyringStoreStatus.Stored, key);
+            return StoreLinuxSecretServiceKeyIfAbsentDetailed(key);
         }
 
         return new KeyringStoreResult(KeyringStoreStatus.Error, null, "Unsupported platform for keyring store");
     }
 
-    private static KeyringLookupResult LookupLinuxSecretServiceDetailed()
+    /// <summary>
+    /// P1 (v1.1.4): Linux Secret Service (libsecret / secret-tool) への非破壊・競合耐性のある初回鍵登録。
+    /// ・常に一意の key_id 属性付き (application=ftpdx, purpose=masterkey, key_id=&lt;keyId8&gt;) で登録するため、
+    ///   旧版 (key_id なし) または他プロセスが並行登録した別 key_id の既存項目を絶対に上書き置換しない。
+    /// ・登録直後に必ず Secret Service を再照会して正規の保存済み鍵を再取得・検証してから返却し、
+    ///   メタデータ確定前に別プロセスとの競合があっても既存の先着鍵へ収束させる。
+    /// </summary>
+    private KeyringStoreResult StoreLinuxSecretServiceKeyIfAbsentDetailed(byte[] key)
     {
-        var cmd = TryRunCommandDetailed("secret-tool", new[] { "lookup", "application", "ftpdx", "purpose", "masterkey" }, null, 3000);
-        if (cmd.BinaryMissing)
+        var preCheck = LookupLinuxSecretServiceDetailed(preferredKeyId: null);
+        if (preCheck.Status == KeyringLookupStatus.Found && preCheck.Key != null)
+        {
+            return new KeyringStoreResult(KeyringStoreStatus.AlreadyExisted, preCheck.Key, "Existing key found before store");
+        }
+        if (preCheck.Status != KeyringLookupStatus.NotFound)
+        {
+            return new KeyringStoreResult(KeyringStoreStatus.Error, null, preCheck.Detail);
+        }
+
+        string newKeyId = ComputeKeyId(key);
+        string hex = Convert.ToHexString(key);
+        var storeCmd = RunKeyringCommand(
+            "secret-tool",
+            new[] { "store", $"--label=FTPDX Master Key ({newKeyId})", "application", "ftpdx", "purpose", "masterkey", "key_id", newKeyId },
+            hex,
+            3000);
+        if (!storeCmd.Started || storeCmd.TimedOut || storeCmd.ExitCode != 0)
+        {
+            return new KeyringStoreResult(
+                KeyringStoreStatus.Error,
+                null,
+                $"secret-tool store failed (exit={storeCmd.ExitCode}, timedOut={storeCmd.TimedOut}, err={storeCmd.StdErr.Trim()})");
+        }
+
+        // 保存直後に Secret Service から再取得して実保存と正規鍵（先着または旧版）を検証する
+        var postRead = LookupLinuxSecretServiceDetailed(preferredKeyId: null);
+        if (postRead.Status == KeyringLookupStatus.Found && postRead.Key != null)
+        {
+            string effectiveKeyId = ComputeKeyId(postRead.Key);
+            bool won = string.Equals(effectiveKeyId, newKeyId, StringComparison.OrdinalIgnoreCase);
+            return new KeyringStoreResult(
+                won ? KeyringStoreStatus.Stored : KeyringStoreStatus.AlreadyExisted,
+                postRead.Key,
+                won ? "Stored and verified via post-store lookup" : $"Adopted canonical existing key ({effectiveKeyId}) after concurrent store");
+        }
+
+        return new KeyringStoreResult(
+            KeyringStoreStatus.Error,
+            null,
+            $"Post-store verification lookup failed ({postRead.Status}: {postRead.Detail})");
+    }
+
+    private sealed record SecretToolSearchEntry(string? KeyId, long Created);
+
+    internal static List<SecretToolSearchEntry> ParseSecretToolSearchEntries(string searchOutput)
+    {
+        var entries = new List<SecretToolSearchEntry>();
+        if (string.IsNullOrWhiteSpace(searchOutput)) return entries;
+
+        bool inBlock = false;
+        string? curKeyId = null;
+        long curCreated = long.MaxValue;
+
+        void Flush()
+        {
+            if (inBlock)
+            {
+                entries.Add(new SecretToolSearchEntry(curKeyId, curCreated));
+            }
+            inBlock = false;
+            curKeyId = null;
+            curCreated = long.MaxValue;
+        }
+
+        foreach (string rawLine in searchOutput.Replace("\r\n", "\n").Split('\n'))
+        {
+            string line = rawLine.Trim();
+            if (line.Length == 0) continue;
+
+            if (line.StartsWith('[') && line.EndsWith(']'))
+            {
+                Flush();
+                inBlock = true;
+                continue;
+            }
+
+            if (!inBlock) continue;
+
+            if (line.StartsWith("attribute.key_id", StringComparison.OrdinalIgnoreCase))
+            {
+                int eq = line.IndexOf('=');
+                if (eq >= 0)
+                {
+                    string val = line[(eq + 1)..].Trim();
+                    if (!string.IsNullOrEmpty(val)) curKeyId = val;
+                }
+            }
+            else if (line.StartsWith("created", StringComparison.OrdinalIgnoreCase))
+            {
+                int eq = line.IndexOf('=');
+                if (eq >= 0 && long.TryParse(line[(eq + 1)..].Trim(), out long ts))
+                {
+                    curCreated = ts;
+                }
+            }
+        }
+        Flush();
+        return entries;
+    }
+
+    private KeyringLookupResult LookupLinuxSecretServiceDetailed(string? preferredKeyId = null)
+    {
+        // 1) 特定 key_id が指定されている場合（.master.meta 読込・enc:v2:ss:<keyId> 復号）は該当 key_id を最優先で直接照会
+        if (!string.IsNullOrWhiteSpace(preferredKeyId))
+        {
+            var taggedCmd = RunKeyringCommand(
+                "secret-tool",
+                new[] { "lookup", "application", "ftpdx", "purpose", "masterkey", "key_id", preferredKeyId! },
+                null,
+                3000);
+            if (taggedCmd.BinaryMissing)
+            {
+                return new KeyringLookupResult(KeyringLookupStatus.NotInstalled, null, "secret-tool not installed");
+            }
+            if (!taggedCmd.Started || taggedCmd.TimedOut)
+            {
+                return new KeyringLookupResult(KeyringLookupStatus.ErrorOrLocked, null, "secret-tool tagged lookup timed out or failed to start");
+            }
+            if (!string.IsNullOrWhiteSpace(taggedCmd.StdErr))
+            {
+                return new KeyringLookupResult(KeyringLookupStatus.ErrorOrLocked, null, $"secret-tool error: {taggedCmd.StdErr.Trim()}");
+            }
+            string taggedOut = taggedCmd.StdOut.Trim();
+            if (taggedCmd.ExitCode == 0 && !string.IsNullOrEmpty(taggedOut))
+            {
+                try
+                {
+                    byte[] parsed = Convert.FromHexString(taggedOut);
+                    if (parsed.Length == KeySize && string.Equals(ComputeKeyId(parsed), preferredKeyId, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return new KeyringLookupResult(KeyringLookupStatus.Found, parsed);
+                    }
+                }
+                catch { }
+                return new KeyringLookupResult(KeyringLookupStatus.ErrorOrLocked, null, $"Tagged secret-tool entry ({preferredKeyId}) has unexpected format or mismatched key_id");
+            }
+
+            // 旧版 (v1.0.0〜v1.1.3 の key_id なし項目) へフォールバック照会
+            var legacyFallback = RunKeyringCommand("secret-tool", new[] { "lookup", "application", "ftpdx", "purpose", "masterkey" }, null, 3000);
+            if (!legacyFallback.Started || legacyFallback.TimedOut || !string.IsNullOrWhiteSpace(legacyFallback.StdErr))
+            {
+                return new KeyringLookupResult(KeyringLookupStatus.ErrorOrLocked, null, $"secret-tool legacy lookup failed: {legacyFallback.StdErr.Trim()}");
+            }
+            string legacyOut = legacyFallback.StdOut.Trim();
+            if (legacyFallback.ExitCode == 0 && !string.IsNullOrEmpty(legacyOut))
+            {
+                try
+                {
+                    byte[] parsed = Convert.FromHexString(legacyOut);
+                    if (parsed.Length == KeySize && string.Equals(ComputeKeyId(parsed), preferredKeyId, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return new KeyringLookupResult(KeyringLookupStatus.Found, parsed);
+                    }
+                }
+                catch { }
+            }
+            return new KeyringLookupResult(KeyringLookupStatus.NotFound, null, $"Requested key_id ({preferredKeyId}) not found in Secret Service");
+        }
+
+        // 2) 正規鍵探索（初回初期化・移行・再取得検証）: search --all で全項目を列挙して決定論的に最優先鍵を選ぶ
+        var searchCmd = RunKeyringCommand("secret-tool", new[] { "search", "--all", "application", "ftpdx", "purpose", "masterkey" }, null, 3000);
+        if (searchCmd.BinaryMissing)
         {
             return new KeyringLookupResult(KeyringLookupStatus.NotInstalled, null, "secret-tool not installed");
         }
-        if (!cmd.Started || cmd.TimedOut)
+        if (!searchCmd.Started || searchCmd.TimedOut)
         {
-            return new KeyringLookupResult(KeyringLookupStatus.ErrorOrLocked, null, "secret-tool lookup timed out or failed to start");
+            return new KeyringLookupResult(KeyringLookupStatus.ErrorOrLocked, null, "secret-tool search timed out or failed to start");
+        }
+        if (!string.IsNullOrWhiteSpace(searchCmd.StdErr))
+        {
+            return new KeyringLookupResult(KeyringLookupStatus.ErrorOrLocked, null, $"secret-tool search error: {searchCmd.StdErr.Trim()}");
         }
 
-        string trimmedOut = cmd.StdOut.Trim();
-        if (cmd.ExitCode == 0 && !string.IsNullOrEmpty(trimmedOut))
+        if (searchCmd.ExitCode == 0 && !string.IsNullOrWhiteSpace(searchCmd.StdOut))
         {
-            try
+            var entries = ParseSecretToolSearchEntries(searchCmd.StdOut);
+            if (entries.Count == 0)
             {
-                byte[] parsed = Convert.FromHexString(trimmedOut);
-                if (parsed.Length == KeySize)
+                // 出力が存在するのに解析不能 -> 既存項目を保護するため ErrorOrLocked として上書き禁止
+                return new KeyringLookupResult(KeyringLookupStatus.ErrorOrLocked, null, "Unparseable non-empty secret-tool search output");
+            }
+
+            // 優先順位: (1) 旧版 key_id なし項目 -> (2) 作成時刻(created)が最も古い項目 -> (3) key_id 辞書順最小
+            var canonical = entries
+                .OrderBy(e => string.IsNullOrEmpty(e.KeyId) ? 0 : 1)
+                .ThenBy(e => e.Created)
+                .ThenBy(e => e.KeyId ?? "", StringComparer.Ordinal)
+                .First();
+
+            string[] lookupArgs = string.IsNullOrEmpty(canonical.KeyId)
+                ? new[] { "lookup", "application", "ftpdx", "purpose", "masterkey" }
+                : new[] { "lookup", "application", "ftpdx", "purpose", "masterkey", "key_id", canonical.KeyId! };
+
+            var lookupCmd = RunKeyringCommand("secret-tool", lookupArgs, null, 3000);
+            if (!lookupCmd.Started || lookupCmd.TimedOut || !string.IsNullOrWhiteSpace(lookupCmd.StdErr))
+            {
+                return new KeyringLookupResult(KeyringLookupStatus.ErrorOrLocked, null, $"Existing masterkey item could not be read: {lookupCmd.StdErr.Trim()}");
+            }
+
+            string secretHex = lookupCmd.StdOut.Trim();
+            if (lookupCmd.ExitCode == 0 && !string.IsNullOrEmpty(secretHex))
+            {
+                try
                 {
-                    return new KeyringLookupResult(KeyringLookupStatus.Found, parsed);
+                    byte[] parsed = Convert.FromHexString(secretHex);
+                    if (parsed.Length == KeySize &&
+                        (string.IsNullOrEmpty(canonical.KeyId) || string.Equals(ComputeKeyId(parsed), canonical.KeyId, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        return new KeyringLookupResult(KeyringLookupStatus.Found, parsed);
+                    }
                 }
+                catch { }
+                return new KeyringLookupResult(KeyringLookupStatus.ErrorOrLocked, null, "Existing masterkey item in Secret Service has invalid format");
             }
-            catch { }
-            return new KeyringLookupResult(KeyringLookupStatus.ErrorOrLocked, null, "Existing secret-tool entry has unexpected format");
+
+            return new KeyringLookupResult(KeyringLookupStatus.ErrorOrLocked, null, "Existing masterkey item detected in keyring but could not be unlocked");
         }
 
-        // secret-tool lookup がエラーメッセージを出力した場合はロック／D-Bus 障害とみなし、絶対に不存在と断定しない
-        if (!string.IsNullOrWhiteSpace(cmd.StdErr))
+        if (searchCmd.ExitCode is 0 or 1)
         {
-            return new KeyringLookupResult(KeyringLookupStatus.ErrorOrLocked, null, $"secret-tool error: {cmd.StdErr.Trim()}");
-        }
-
-        // ExitCode 0 (空出力) または ExitCode 1 (stderr 空) の場合、search --all でロック中エントリの存在有無を追加検証する
-        if (cmd.ExitCode is 0 or 1)
-        {
-            var searchCmd = TryRunCommandDetailed("secret-tool", new[] { "search", "--all", "application", "ftpdx", "purpose", "masterkey" }, null, 3000);
-            if (!searchCmd.Started || searchCmd.TimedOut)
+            // search --all が空の場合も、念のため lookup で旧版項目の有無を最終確認する
+            var legacyCheck = RunKeyringCommand("secret-tool", new[] { "lookup", "application", "ftpdx", "purpose", "masterkey" }, null, 3000);
+            if (!legacyCheck.Started || legacyCheck.TimedOut || !string.IsNullOrWhiteSpace(legacyCheck.StdErr))
             {
-                return new KeyringLookupResult(KeyringLookupStatus.ErrorOrLocked, null, "secret-tool search timed out");
+                return new KeyringLookupResult(KeyringLookupStatus.ErrorOrLocked, null, $"secret-tool lookup verification error: {legacyCheck.StdErr.Trim()}");
             }
-            if (!string.IsNullOrWhiteSpace(searchCmd.StdErr))
+            string legacyHex = legacyCheck.StdOut.Trim();
+            if (legacyCheck.ExitCode == 0 && !string.IsNullOrEmpty(legacyHex))
             {
-                return new KeyringLookupResult(KeyringLookupStatus.ErrorOrLocked, null, $"secret-tool search error: {searchCmd.StdErr.Trim()}");
+                try
+                {
+                    byte[] parsed = Convert.FromHexString(legacyHex);
+                    if (parsed.Length == KeySize) return new KeyringLookupResult(KeyringLookupStatus.Found, parsed);
+                }
+                catch { }
+                return new KeyringLookupResult(KeyringLookupStatus.ErrorOrLocked, null, "Existing legacy masterkey entry has invalid format");
             }
-            if (searchCmd.ExitCode == 0 && !string.IsNullOrWhiteSpace(searchCmd.StdOut))
-            {
-                // エントリ自体は存在するのに lookup で取り出せなかった（ロック等） -> 上書き禁止
-                return new KeyringLookupResult(KeyringLookupStatus.ErrorOrLocked, null, "Existing masterkey item detected in keyring but could not be unlocked");
-            }
-            if (searchCmd.ExitCode is 0 or 1)
+            if (legacyCheck.ExitCode is 0 or 1)
             {
                 return new KeyringLookupResult(KeyringLookupStatus.NotFound, null, "Confirmed absent in Secret Service");
             }
         }
 
-        return new KeyringLookupResult(KeyringLookupStatus.ErrorOrLocked, null, $"secret-tool lookup exited with code {cmd.ExitCode}");
+        return new KeyringLookupResult(KeyringLookupStatus.ErrorOrLocked, null, $"secret-tool search exited with code {searchCmd.ExitCode}");
     }
 
     internal readonly record struct BoundedCommandResult(bool Started, bool BinaryMissing, bool TimedOut, int ExitCode, string StdOut, string StdErr);

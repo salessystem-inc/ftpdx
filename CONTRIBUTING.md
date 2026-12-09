@@ -7,8 +7,8 @@
 FTPDX へのコントリビューションを歓迎します！バグ報告、機能提案、翻訳（言語ファイル JSON の追加）、プルリクエストのいずれも大歓迎です。
 
 ## 開発環境
-- Windows 10 / 11 (x64 / ARM64 / x86)
-- [.NET 8 SDK](https://dotnet.microsoft.com/download/dotnet/8.0)（`build.bat` 実行時に自動導入も可能）
+- Windows 10 / 11 (x64 / ARM64 / x86)、macOS 14+ (Apple Silicon / Intel)、Linux (x64)
+- [.NET 10 SDK (LTS)](https://dotnet.microsoft.com/download/dotnet/10.0)（Windows は `build.bat` 実行時に自動導入も可能）
 
 ## ローカルビルド手順
 ```bat

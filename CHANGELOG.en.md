@@ -1,3 +1,18 @@
+## [v1.1.4] - 2026-12-10 (P1 Non-Destructive Linux Secret Service Key Init, All 4 P2 Fixes & 365 Tests)
+
+### Security & Critical Fixes (P1)
+- **[P1] Eliminated Linux Secret Service first-time key overwrite races (`PlatformServices.cs`)**:
+  - Added a user-global cross-process lock (`UserGlobalKeyringLockName` -> per-`keyDir` lock) to serialize OS keyring initialization even across distinct config directories.
+  - Stored new Linux Secret Service master keys with unique `key_id` attributes (`application=ftpdx, purpose=masterkey, key_id=<keyId8>`) so `secret-tool store` can never overwrite legacy keyless items or concurrently registered keys.
+  - Added mandatory post-store re-fetch (`search --all` + `lookup`) to deterministically adopt the canonical existing key (legacy item first, then earliest `created`, then lowest `key_id`) before committing `.master.meta`, and enabled direct `key_id` lookup on decryption.
+
+### Fixed & Improved (All 4 P2 Findings)
+- **[P2-01]** Applied `SeparateCaseOnlyUploadCollisions` in `RetryFailedItemsAsync` prior to pre-upload backup and transfer execution so case-colliding upload items blocked initially are never sent via retry on non-S3 servers (`FtpTransferEngine.cs`).
+- **[P2-02]** Kept `_isConnecting` active through the initial `LoadRemoteDirectoryAsync` in `FTPDX.Desktop`, guarded `finally` cleanup with monotonic `_connectOpSeq`, and unified all menu/toolbar/drag-and-drop entry guards via `TransferSessionGuard.CanStartRemoteOperation` (`MainWindow.cs`, `FtpTransferEngine.cs`).
+- **[P2-03]** Added `spctl --assess` and DMG `codesign --verify` checks for signed macOS releases, added explicit CI warnings on unsigned `v*` tags, updated macOS installation instructions in `README*.md` to standard signed-app steps, and documented signing Secrets + `REQUIRE_PRODUCTION_SIGNING=true` in `docs/04_BUILD_AND_RELEASE_GUIDE*.md`.
+- **[P2-04]** Updated leftover `.NET 8` badges/links in `README*.md` and `CONTRIBUTING*.md` to `.NET 10 LTS`, and explicitly documented `.NET 10 Desktop Runtime 10.0.15 or later` for Windows lightweight editions across all README and guide files.
+- **[Tests]** Added 4 `[Fact]` tests in `PlatformServicesTests.cs` covering Linux Secret Service lookup-to-store races, user-global locking across config dirs, end-to-end `RetryFailedItemsAsync` collision blocking, and connection transition gating (365 total cases: 329 Core on 3 OSes + 36 Windows).
+
 ## [v1.1.3] - 2026-12-09 (All 2 P1 + 9 P2 Fixes: Legacy Key Migration Safety, Avalonia 11.3.23 CVE Fix & .NET 10 Patch Verification)
 
 ### Security & Critical Fixes (All 2 P1 Findings)

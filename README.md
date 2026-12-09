@@ -7,13 +7,13 @@
 [![Build and Release](https://github.com/salessystem-inc/ftpdx/actions/workflows/build-and-release.yml/badge.svg)](https://github.com/salessystem-inc/ftpdx/actions/workflows/build-and-release.yml)
 [![Release](https://img.shields.io/github/v/release/salessystem-inc/ftpdx?include_prereleases)](https://github.com/salessystem-inc/ftpdx/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
-[![.NET 10](https://img.shields.io/badge/.NET-8.0-512BD4)](https://dotnet.microsoft.com/download/dotnet/8.0)
-[![Platform](https://img.shields.io/badge/Platform-Windows%20x64-0078D6)]()
+[![.NET 10 LTS](https://img.shields.io/badge/.NET-10.0%20LTS-512BD4)](https://dotnet.microsoft.com/download/dotnet/10.0)
+[![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-0078D6)]()
 [![Website](https://img.shields.io/badge/Website-ftpdx.jp-10B981)](https://ftpdx.jp/)
 
 **軽量・落ちない・切れない** を追求した Windows 向け並列 FTP / FTPS クライアント（C# / .NET 10 WinForms）。
 
-- **Version**: `v1.1.3`
+- **Version**: `v1.1.4`
 - **Author**: [`salessystem-inc`](https://github.com/salessystem-inc)
 - **公式サイト (Official Website)**: https://ftpdx.jp/
 - **Repository**: https://github.com/salessystem-inc/ftpdx
@@ -50,11 +50,13 @@
 2. `build.bat`（または `build_installer.bat`）をダブルクリックします（`.NET` 未導入の別PC向け完全単体版は `build_standalone.bat`）。
    - 実行OSのアーキテクチャ（`x64` / `arm64` / `x86`）を自動判別し、.NET 10 SDK が未導入なら自動でインストールしたうえで、**ポータブル版 EXE とインストールセットアップ EXE の両方**を自動生成します。
 3. 用途に合わせてどちらかを起動します:
-   - **インストールして使う場合**: `dist-installer\FTPDX_Setup_v1.1.3.exe`（`build_standalone.bat` 時は `dist-installer-standalone\FTPDX_Setup_v1.1.3_standalone.exe`）を実行し、デスクトップショートカットや Windows 起動時自動起動のチェックを選んでインストールします。
+   - **インストールして使う場合**: `dist-installer\FTPDX_Setup_v1.1.4.exe`（`build_standalone.bat` 時は `dist-installer-standalone\FTPDX_Setup_v1.1.4_standalone.exe`）を実行し、デスクトップショートカットや Windows 起動時自動起動のチェックを選んでインストールします。
    - **インストールせずに使う場合（ポータブル）**: `dist\FTPDX.exe`（または `dist-standalone\FTPDX.exe`）をそのまま起動します。
 
-### GitHub Actions 自動リリース
-`v*` 形式のタグ（例: `v1.1.3`）をプッシュすると、`.github/workflows/build-and-release.yml` が自動実行され、Windows 64bit 用の**ポータブル版 ZIP（軽量／完全単体）**と**インストーラー版セットアップ EXE（軽量／完全単体）**の全4種が [Releases](https://github.com/salessystem-inc/ftpdx/releases) ページに自動公開されます。
+### Windows 配布版の起動要件・GitHub Actions 自動リリース
+- **Windows 軽量版**（`FTPDX-win-x64-light.zip` / `FTPDX-Setup-win-x64-light.exe`）: 実行 PC に **`.NET 10 Desktop Runtime 10.0.15` 以降**（[公式ダウンロード](https://dotnet.microsoft.com/download/dotnet/10.0)）が必要です。
+- **Windows 完全単体版**（`FTPDX-win-x64-standalone.zip` / `FTPDX-Setup-win-x64-standalone.exe`）: `.NET 10 LTS` ランタイム同梱のため追加インストール不要です。
+- `v*` 形式のタグ（例: `v1.1.4`）をプッシュすると、`.github/workflows/build-and-release.yml` が自動実行され、Windows 4種・macOS 2種（`arm64` / `x64` `.dmg`）・Linux 2種（`.deb` / `.tar.gz`）の全 8 アセットと `SHA256SUMS.txt` が [Releases](https://github.com/salessystem-inc/ftpdx/releases) ページに自動公開されます。
 
 ---
 
@@ -82,8 +84,8 @@ Released under the [MIT License](./LICENSE).
 ### macOS / Linux 版のインストール（Avalonia UI 11・自己完結型）
 
 - **macOS 14 (Sonoma) 以降 (Apple Silicon / Intel)**:
-  1. Releases から `FTPDX-macos-arm64.dmg`（M1/M2/M3/M4 以降）または `FTPDX-macos-x64.dmg`（Intel）をダウンロードして開き、`FTPDX.app` を `Applications` へドラッグします。
-  2. 未署名ビルドのため初回起動時に Gatekeeper の警告が表示された場合は、ターミナルで `xattr -dr com.apple.quarantine /Applications/FTPDX.app` を実行してから起動してください。
+  1. Releases から `FTPDX-macos-arm64.dmg`（Apple Silicon）または `FTPDX-macos-x64.dmg`（Intel）をダウンロードして開き、`FTPDX.app` を `Applications` フォルダへドラッグして起動します。
+  2. Apple Developer ID 署名・公証済みの正式リリースでは追加操作なしで起動できます（※ローカル自己ビルドや未署名の検証版を利用する場合のみ、初回起動時に macOS の「システム設定 → プライバシーとセキュリティ」から実行を許可してください）。
 - **Linux (Debian / Ubuntu / その他 x64)**:
   - `.deb` パッケージ: `sudo apt install ./FTPDX-linux-x64.deb`（インストール後はアプリ一覧または `ftpdx` コマンドで起動）
   - ポータブル `.tar.gz`: `tar -xzf FTPDX-linux-x64.tar.gz && ./ftpdx/FTPDX`

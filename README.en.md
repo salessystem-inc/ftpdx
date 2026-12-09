@@ -7,13 +7,13 @@
 [![Build and Release](https://github.com/salessystem-inc/ftpdx/actions/workflows/build-and-release.yml/badge.svg)](https://github.com/salessystem-inc/ftpdx/actions/workflows/build-and-release.yml)
 [![Release](https://img.shields.io/github/v/release/salessystem-inc/ftpdx?include_prereleases)](https://github.com/salessystem-inc/ftpdx/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
-[![.NET 10](https://img.shields.io/badge/.NET-8.0-512BD4)](https://dotnet.microsoft.com/download/dotnet/8.0)
-[![Platform](https://img.shields.io/badge/Platform-Windows%20x64-0078D6)]()
+[![.NET 10 LTS](https://img.shields.io/badge/.NET-10.0%20LTS-512BD4)](https://dotnet.microsoft.com/download/dotnet/10.0)
+[![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-0078D6)]()
 [![Website](https://img.shields.io/badge/Website-ftpdx.jp-10B981)](https://ftpdx.jp/)
 
 A **lightweight, crash-proof, always-connected** multi-connection parallel FTP / FTPS client for Windows built with C# (.NET 10 WinForms).
 
-- **Version**: `v1.1.3`
+- **Version**: `v1.1.4`
 - **Author**: [`salessystem-inc`](https://github.com/salessystem-inc)
 - **Official Website**: https://ftpdx.jp/
 - **Repository**: https://github.com/salessystem-inc/ftpdx
@@ -50,11 +50,13 @@ A **lightweight, crash-proof, always-connected** multi-connection parallel FTP /
 2. Double-click `build.bat` (or `build_installer.bat`) — or `build_standalone.bat` for self-contained builds with .NET 10 bundled.
    - Automatically detects your Windows architecture (`x64` / `arm64` / `x86`), installs `.NET 10 SDK` if missing, and builds **both the Portable EXE and the Windows Setup Installer EXE**.
 3. Choose either edition:
-   - **Installer Edition**: Run `dist-installer\FTPDX_Setup_v1.1.3.exe` (or `dist-installer-standalone\FTPDX_Setup_v1.1.3_standalone.exe`) to choose Desktop/Start Menu shortcuts and Windows startup auto-launch.
+   - **Installer Edition**: Run `dist-installer\FTPDX_Setup_v1.1.4.exe` (or `dist-installer-standalone\FTPDX_Setup_v1.1.4_standalone.exe`) to choose Desktop/Start Menu shortcuts and Windows startup auto-launch.
    - **Portable Edition (No Install)**: Run `dist\FTPDX.exe` (or `dist-standalone\FTPDX.exe`) directly.
 
-### GitHub Actions Automated Releases
-Pushing any `v*` tag (e.g. `v1.1.3`) triggers `.github/workflows/build-and-release.yml` to automatically publish all 4 Windows x64 assets on [Releases](https://github.com/salessystem-inc/ftpdx/releases): Portable ZIP (lightweight & standalone) and Setup Installer EXE (lightweight & standalone).
+### Windows Runtime Requirements & Automated Releases
+- **Windows Lightweight Editions** (`FTPDX-win-x64-light.zip` / `FTPDX-Setup-win-x64-light.exe`): Require **`.NET 10 Desktop Runtime 10.0.15` or later** ([Official Download](https://dotnet.microsoft.com/download/dotnet/10.0)).
+- **Windows Standalone Editions** (`FTPDX-win-x64-standalone.zip` / `FTPDX-Setup-win-x64-standalone.exe`): Bundle `.NET 10 LTS` (no separate runtime required).
+- Pushing any `v*` tag (e.g. `v1.1.4`) triggers `.github/workflows/build-and-release.yml` to automatically publish all 8 assets plus `SHA256SUMS.txt` on [Releases](https://github.com/salessystem-inc/ftpdx/releases): Windows (4), macOS `.dmg` (`arm64` / `x64`), and Linux (`.deb` / `.tar.gz`).
 
 ---
 
@@ -82,8 +84,8 @@ Released under the [MIT License](./LICENSE).
 ### macOS / Linux Installation (Avalonia UI 11, Self-Contained)
 
 - **macOS 14 (Sonoma) or later (Apple Silicon / Intel)**:
-  1. Download `FTPDX-macos-arm64.dmg` (Apple Silicon) or `FTPDX-macos-x64.dmg` (Intel) from Releases and drag `FTPDX.app` into `Applications`.
-  2. If Gatekeeper blocks first launch on an unsigned build, run `xattr -dr com.apple.quarantine /Applications/FTPDX.app` in Terminal and open again.
+  1. Download `FTPDX-macos-arm64.dmg` (Apple Silicon) or `FTPDX-macos-x64.dmg` (Intel) from Releases, open the disk image, and drag `FTPDX.app` into `Applications`.
+  2. Official Developer ID signed and notarized releases launch directly without extra steps. (For local self-built or unsigned preview builds only, allow launch via macOS System Settings → Privacy & Security.)
 - **Linux (Debian / Ubuntu / Portable x64)**:
   - `.deb` package: `sudo apt install ./FTPDX-linux-x64.deb` (launch via application menu or `ftpdx`)
   - Portable `.tar.gz`: `tar -xzf FTPDX-linux-x64.tar.gz && ./ftpdx/FTPDX`
