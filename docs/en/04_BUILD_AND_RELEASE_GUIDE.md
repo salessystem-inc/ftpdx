@@ -18,13 +18,13 @@
 ### 2.1 Standard Build (Portable EXE + Setup Installer EXE)
 Double-click `build.bat` (or `build_installer.bat`):
 - Portable Edition (No Install): `dist\FTPDX.exe` (plus `dist\lang\*.json`)
-- Installer Edition (Setup)    : `dist-installer\FTPDX_Setup_v1.1.6.exe`
+- Installer Edition (Setup)    : `dist-installer\FTPDX_Setup_v1.1.9.exe`
 - Requires **`.NET 10 Desktop Runtime 10.0.15` or later** on the target PC (https://dotnet.microsoft.com/download/dotnet/10.0).
 
 ### 2.2 Standalone Self-Contained Build (Zero .NET Prerequisites)
 Double-click `build_standalone.bat`:
 - Standalone Portable EXE : `dist-standalone\FTPDX.exe`
-- Standalone Setup EXE    : `dist-installer-standalone\FTPDX_Setup_v1.1.6_standalone.exe`
+- Standalone Setup EXE    : `dist-installer-standalone\FTPDX_Setup_v1.1.9_standalone.exe`
 - Runs and installs cleanly on Windows 10/11 PCs with no .NET runtime installed.
 
 ---
@@ -37,20 +37,27 @@ Target Repository: `https://github.com/salessystem-inc/ftpdx`
    - `bookmarks.json` and `settings.json` live under `%AppData%\FTPDX\`, never inside the repo.
    - Verify `.gitignore` excludes `bin/`, `obj/`, `dist/`, `dist-standalone/`, `dist-installer/`, `dist-installer-standalone/`, `installer/payload.zip`, and `push_to_github.bat`.
 2. **One-Click Publish / Update (`push_to_github.bat`) or Manual Git Commands**:
-   - Double-clicking `push_to_github.bat` automatically syncs onto existing remote `main` history, commits changes, pushes `main`, and pushes tag `v1.1.6`.
+   - Double-clicking `push_to_github.bat` automatically syncs onto existing remote `main` history, commits changes, pushes `main`, and pushes tag `v1.1.9`.
    - Manual update:
    ```bat
    cd ftpdx
    git add -A
-   git commit -m "Release FTPDX v1.1.6"
+   git commit -m "Release FTPDX v1.1.9"
    git push origin main
-   git tag -a v1.1.6 -m "FTPDX v1.1.6"
-   git push origin v1.1.6
+   git tag -a v1.1.9 -m "FTPDX v1.1.9"
+   git push origin v1.1.9
    ```
 3. **GitHub Actions Automated Releases (Windows / macOS / Linux)**:
-   - Pushing tag `v1.1.6` triggers `.github/workflows/build-and-release.yml`, automatically publishing all 8 release assets (4 Windows, 2 macOS `.dmg`, 2 Linux `.deb`/`.tar.gz`) plus `SHA256SUMS.txt` to `https://github.com/salessystem-inc/ftpdx/releases`.
-4. **Enabling Production Code Signing & macOS Notarization**:
-   - Configure **GitHub Secrets** for Windows Authenticode (`WIN_SIGN_CERT_BASE64`, `WIN_SIGN_CERT_PASSWORD`, optional `WIN_SIGN_TIMESTAMP_URL`) and Apple Developer ID signing/notarization (`APPLE_CERT_BASE64`, `APPLE_CERT_PASSWORD`, `APPLE_SIGNING_IDENTITY`, `APPLE_NOTARY_APPLE_ID`, `APPLE_NOTARY_TEAM_ID`, `APPLE_NOTARY_PASSWORD`), and set **Repository Variable** `REQUIRE_PRODUCTION_SIGNING=true` to enforce signed and verified releases.
+   - Pushing tag `v1.1.9` triggers `.github/workflows/build-and-release.yml`, automatically publishing all 8 release assets (4 Windows, 2 macOS `.dmg`, 2 Linux `.deb`/`.tar.gz`) plus `SHA256SUMS.txt` to `https://github.com/salessystem-inc/ftpdx/releases`.
+4. **Enabling Production Code Signing (Windows: Azure Artifact Signing OIDC / macOS: Developer ID + Notarization)**:
+   - **Windows (Azure Artifact Signing via OIDC — Recommended)**:
+     - Create an Azure Artifact Signing account (e.g., `Japan East`) with an organization-validated `Public Trust` certificate profile, configure a GitHub OIDC federated credential on your Microsoft Entra app registration, and assign the `Artifact Signing Certificate Profile Signer` role.
+     - Register **GitHub Secrets** (`AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID`) and **Repository Variables** (`AZURE_SIGNING_ENDPOINT` e.g. `https://jpe.codesigning.azure.net`, `AZURE_SIGNING_ACCOUNT`, `AZURE_SIGNING_PROFILE`). CI automatically authenticates via `azure/login@v3`, signs with `azure/artifact-signing-action@v2` + RFC 3161 timestamp (`http://timestamp.acs.microsoft.com`), and verifies both valid signatures and timestamps across all 4 final Windows release assets.
+     - Legacy PFX signing (`WIN_SIGN_CERT_BASE64`, `WIN_SIGN_CERT_PASSWORD`, optional `WIN_SIGN_TIMESTAMP_URL`) remains supported as a fallback.
+   - **macOS (Developer ID Application + Notarization)**:
+     - Configure **GitHub Secrets** (`APPLE_CERT_BASE64`, `APPLE_CERT_PASSWORD`, `APPLE_SIGNING_IDENTITY`, `APPLE_NOTARY_APPLE_ID`, `APPLE_NOTARY_TEAM_ID`, `APPLE_NOTARY_PASSWORD`) for inside-out Hardened Runtime signing with `packaging/macos/entitlements.plist`, `notarytool` notarization, stapling, and mounted DMG `spctl` verification.
+   - **Enforcing Signed Releases**:
+     - Set **Repository Variable** `REQUIRE_PRODUCTION_SIGNING=true` to block unsigned releases and guarantee only signed, timestamped, and notarized assets are published.
 
 ---
 

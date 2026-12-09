@@ -45,15 +45,16 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y libsecret-tools gnome-keyring dbus-bin locales language-pack-ja
+          sudo apt-get install -y libsecret-tools gnome-keyring dbus-bin locales language-pack-ja language-pack-ja-base
           sudo locale-gen ja_JP.UTF-8
 
-          # Verify GNU stat actually translates %F under ja_JP.UTF-8 (proving the Japanese locale environment is active)
-          JA_STAT_TYPE="$(LANG=ja_JP.UTF-8 LC_ALL=ja_JP.UTF-8 stat -c '%F' /tmp)"
+          # Verify GNU stat actually translates %F under ja_JP.UTF-8 (with LANGUAGE=ja_JP:ja so gettext uses Japanese catalog)
+          JA_STAT_TYPE="$(LANGUAGE=ja_JP:ja LANG=ja_JP.UTF-8 LC_ALL=ja_JP.UTF-8 stat -c '%F' /tmp)"
           echo "Localized GNU stat -c '%F' /tmp under ja_JP.UTF-8 => ${JA_STAT_TYPE}"
 
           dbus-run-session -- bash -c '
             set -euo pipefail
+            export LANGUAGE=ja_JP:ja
             export LANG=ja_JP.UTF-8
             export LC_ALL=ja_JP.UTF-8
             TMP_XDG="$(mktemp -d)"
@@ -90,10 +91,64 @@ jobs:
     runs-on: windows-latest
     permissions:
       contents: read
+      id-token: write
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
+
+      - name: Determine Windows code signing mode (Azure Artifact Signing OIDC / Legacy PFX)
+        id: win_sign_cfg
+        shell: pwsh
+        env:
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+          AZURE_SIGNING_ENDPOINT: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          AZURE_SIGNING_ACCOUNT: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          AZURE_SIGNING_PROFILE: ${{ vars.AZURE_SIGNING_PROFILE }}
+          WIN_SIGN_CERT_BASE64: ${{ secrets.WIN_SIGN_CERT_BASE64 }}
+          REQUIRE_PRODUCTION_SIGNING: ${{ vars.REQUIRE_PRODUCTION_SIGNING }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $requireSign = ($env:REQUIRE_PRODUCTION_SIGNING -eq 'true')
+
+          $azureFields = [ordered]@{
+            'secrets.AZURE_CLIENT_ID'        = $env:AZURE_CLIENT_ID
+            'secrets.AZURE_TENANT_ID'        = $env:AZURE_TENANT_ID
+            'secrets.AZURE_SUBSCRIPTION_ID'  = $env:AZURE_SUBSCRIPTION_ID
+            'vars.AZURE_SIGNING_ENDPOINT'    = $env:AZURE_SIGNING_ENDPOINT
+            'vars.AZURE_SIGNING_ACCOUNT'     = $env:AZURE_SIGNING_ACCOUNT
+            'vars.AZURE_SIGNING_PROFILE'     = $env:AZURE_SIGNING_PROFILE
+          }
+          $presentAzure = @($azureFields.GetEnumerator() | Where-Object { -not [string]::IsNullOrWhiteSpace($_.Value) })
+          $missingAzure = @($azureFields.GetEnumerator() | Where-Object { [string]::IsNullOrWhiteSpace($_.Value) } | ForEach-Object { $_.Key })
+
+          $mode = 'none'
+          if ($presentAzure.Count -eq $azureFields.Count) {
+            if ($env:AZURE_SIGNING_ENDPOINT -notmatch '^https://') {
+              throw "vars.AZURE_SIGNING_ENDPOINT must start with https:// (e.g. https://jpe.codesigning.azure.net)"
+            }
+            $mode = 'azure'
+            Write-Host "Windows code signing mode: Azure Artifact Signing (OIDC) -> $($env:AZURE_SIGNING_ENDPOINT) / $($env:AZURE_SIGNING_ACCOUNT) / $($env:AZURE_SIGNING_PROFILE)"
+          } elseif ($presentAzure.Count -gt 0) {
+            throw "Partial Azure Artifact Signing configuration detected. Missing required settings: $($missingAzure -join ', ')"
+          } elseif (-not [string]::IsNullOrWhiteSpace($env:WIN_SIGN_CERT_BASE64)) {
+            $mode = 'pfx'
+            Write-Host "Windows code signing mode: Legacy PFX (signtool.exe)"
+          } elseif ($requireSign) {
+            throw "REQUIRE_PRODUCTION_SIGNING=true, but Windows signing is not configured. Configure Azure Artifact Signing (AZURE_CLIENT_ID, AZURE_TENANT_ID, AZURE_SUBSCRIPTION_ID, AZURE_SIGNING_ENDPOINT, AZURE_SIGNING_ACCOUNT, AZURE_SIGNING_PROFILE)."
+          } elseif ($env:GITHUB_REF -like 'refs/tags/v*') {
+            Write-Host "::warning::Windows Authenticode signing skipped on tag $($env:GITHUB_REF_NAME) (configure Azure Artifact Signing Secrets/Variables and vars.REQUIRE_PRODUCTION_SIGNING=true for signed production releases)."
+          }
+
+          "mode=$mode" >> $env:GITHUB_OUTPUT
+
+      - name: Setup .NET 8 Runtime (required by Azure Artifact Signing CLI)
+        if: steps.win_sign_cfg.outputs.mode == 'azure'
+        uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '8.0.x'
 
       - name: Setup .NET 10 LTS SDK
         uses: actions/setup-dotnet@v5
@@ -133,131 +188,202 @@ jobs:
       - name: Build standalone portable single-file EXE (Self-Contained, latest .NET 10 patch)
         run: dotnet publish FTPDX.csproj -c Release -r win-x64 -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:EnableCompressionInSingleFile=true -p:RuntimeFrameworkVersion=${{ steps.runtime_ver.outputs.netcore }} --self-contained true -o ./dist-standalone
 
-      - name: Package portable ZIP archives and build Installer Setup EXEs (with optional/enforced Authenticode signing)
+      - name: Verify standalone FTPDX bundles latest .NET 10 runtime patch
+        shell: pwsh
+        env:
+          EXPECTED_RUNTIME_VER: ${{ steps.runtime_ver.outputs.netcore }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $standaloneDeps = Join-Path './obj/Release/net10.0-windows/win-x64' 'FTPDX.deps.json'
+          if (Test-Path -LiteralPath $standaloneDeps) {
+            $depsContent = Get-Content -LiteralPath $standaloneDeps -Raw
+            if (-not $depsContent.Contains("runtimepack.Microsoft.NETCore.App.Runtime.win-x64/$($env:EXPECTED_RUNTIME_VER)")) {
+              throw "Standalone FTPDX.deps.json did not bundle expected .NET runtime patch $($env:EXPECTED_RUNTIME_VER)"
+            }
+            Write-Host "Verified standalone FTPDX bundles Microsoft.NETCore.App $($env:EXPECTED_RUNTIME_VER)"
+          }
+
+      - name: Azure Login (OIDC for Artifact Signing)
+        if: steps.win_sign_cfg.outputs.mode == 'azure'
+        uses: azure/login@v3
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Sign portable FTPDX.exe binaries (Azure Artifact Signing)
+        if: steps.win_sign_cfg.outputs.mode == 'azure'
+        uses: azure/artifact-signing-action@v2
+        with:
+          endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.AZURE_SIGNING_PROFILE }}
+          files: |
+            ${{ github.workspace }}\dist\FTPDX.exe
+            ${{ github.workspace }}\dist-standalone\FTPDX.exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+          description: FTPDX
+          description-url: https://ftpdx.jp/
+
+      - name: Sign portable FTPDX.exe binaries (Legacy PFX fallback)
+        if: steps.win_sign_cfg.outputs.mode == 'pfx'
         shell: pwsh
         env:
           WIN_SIGN_CERT_BASE64: ${{ secrets.WIN_SIGN_CERT_BASE64 }}
           WIN_SIGN_CERT_PASSWORD: ${{ secrets.WIN_SIGN_CERT_PASSWORD }}
           WIN_SIGN_TIMESTAMP_URL: ${{ secrets.WIN_SIGN_TIMESTAMP_URL }}
-          REQUIRE_PRODUCTION_SIGNING: ${{ vars.REQUIRE_PRODUCTION_SIGNING }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $signPfxPath = Join-Path $env:RUNNER_TEMP 'ftpdx_win_sign.pfx'
+          [System.IO.File]::WriteAllBytes($signPfxPath, [Convert]::FromBase64String($env:WIN_SIGN_CERT_BASE64))
+          $signtoolExe = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe' -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
+          if (-not $signtoolExe) { throw "WIN_SIGN_CERT_BASE64 is configured, but signtool.exe was not found." }
+          $tsUrl = if ([string]::IsNullOrWhiteSpace($env:WIN_SIGN_TIMESTAMP_URL)) { 'http://timestamp.digicert.com' } else { $env:WIN_SIGN_TIMESTAMP_URL }
+          try {
+            foreach ($targetExe in @('./dist/FTPDX.exe', './dist-standalone/FTPDX.exe')) {
+              & $signtoolExe sign /fd SHA256 /f $signPfxPath /p $env:WIN_SIGN_CERT_PASSWORD /tr $tsUrl /td SHA256 $targetExe
+              if ($LASTEXITCODE -ne 0) { throw "signtool failed for $targetExe" }
+            }
+          } finally {
+            if (Test-Path -LiteralPath $signPfxPath) { Remove-Item -LiteralPath $signPfxPath -Force -ErrorAction SilentlyContinue }
+          }
+
+      - name: Package portable ZIP archives and publish Installer Setup EXEs
+        shell: pwsh
+        env:
           EXPECTED_RUNTIME_VER: ${{ steps.runtime_ver.outputs.netcore }}
         run: |
           $ErrorActionPreference = 'Stop'
           Add-Type -AssemblyName System.IO.Compression.FileSystem
           New-Item -ItemType Directory -Force -Path ./release-assets | Out-Null
 
-          $requireSign = ($env:REQUIRE_PRODUCTION_SIGNING -eq 'true')
-          $signPfxPath = $null
-          $signtoolExe = $null
-          if (-not [string]::IsNullOrWhiteSpace($env:WIN_SIGN_CERT_BASE64)) {
-            $signPfxPath = Join-Path $env:RUNNER_TEMP 'ftpdx_win_sign.pfx'
-            [System.IO.File]::WriteAllBytes($signPfxPath, [Convert]::FromBase64String($env:WIN_SIGN_CERT_BASE64))
-            $signtoolExe = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe' -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
-            if (-not $signtoolExe) { throw "WIN_SIGN_CERT_BASE64 is configured, but signtool.exe was not found." }
-          } elseif ($requireSign) {
-            throw "REQUIRE_PRODUCTION_SIGNING=true, but WIN_SIGN_CERT_BASE64 secret is missing."
-          } elseif ($env:GITHUB_REF -like 'refs/tags/v*') {
-            Write-Host "::warning::Windows Authenticode signing skipped on tag $($env:GITHUB_REF_NAME) (WIN_SIGN_CERT_BASE64 secret is not configured; set GitHub Secrets and vars.REQUIRE_PRODUCTION_SIGNING=true for signed production releases)."
-          }
+          # 1. Lightweight Portable ZIP (bundles signed FTPDX.exe when signing is enabled)
+          if (Test-Path ./stage-light) { Remove-Item ./stage-light -Recurse -Force }
+          New-Item -ItemType Directory -Force -Path ./stage-light | Out-Null
+          Copy-Item ./dist/FTPDX.exe ./stage-light/
+          Copy-Item ./README.txt ./stage-light/
+          Copy-Item ./README.en.txt ./stage-light/
+          Copy-Item ./LICENSE ./stage-light/
+          Copy-Item ./THIRD_PARTY_NOTICES.md ./stage-light/
+          Copy-Item ./lang ./stage-light/lang -Recurse -Force
+          $lightZip = Join-Path (Resolve-Path ./release-assets).Path 'FTPDX-win-x64-light.zip'
+          if (Test-Path -LiteralPath $lightZip) { Remove-Item -LiteralPath $lightZip -Force }
+          [System.IO.Compression.ZipFile]::CreateFromDirectory((Resolve-Path ./stage-light).Path, $lightZip, [System.IO.Compression.CompressionLevel]::Optimal, $false)
 
-          function Invoke-OptionalSign([string]$targetExe) {
-            if ($signPfxPath -and $signtoolExe -and (Test-Path -LiteralPath $targetExe)) {
-              $tsUrl = if ([string]::IsNullOrWhiteSpace($env:WIN_SIGN_TIMESTAMP_URL)) { 'http://timestamp.digicert.com' } else { $env:WIN_SIGN_TIMESTAMP_URL }
+          # 2. Lightweight Setup Installer EXE
+          Copy-Item -LiteralPath $lightZip -Destination ./installer/payload.zip -Force
+          if (Test-Path ./installer/obj) { Remove-Item ./installer/obj -Recurse -Force }
+          if (Test-Path ./installer/bin) { Remove-Item ./installer/bin -Recurse -Force }
+          dotnet publish installer/FTPDX.Setup.csproj -c Release -r win-x64 -p:PublishSingleFile=true --self-contained false -o ./dist-installer
+          if ($LASTEXITCODE -ne 0) { throw "Lightweight installer publish failed" }
+          Copy-Item ./dist-installer/FTPDX_Setup.exe ./release-assets/FTPDX-Setup-win-x64-light.exe -Force
+
+          # 3. Standalone Portable ZIP (bundles signed standalone FTPDX.exe when signing is enabled)
+          if (Test-Path ./stage-standalone) { Remove-Item ./stage-standalone -Recurse -Force }
+          New-Item -ItemType Directory -Force -Path ./stage-standalone | Out-Null
+          Copy-Item ./dist-standalone/FTPDX.exe ./stage-standalone/
+          Copy-Item ./README.txt ./stage-standalone/
+          Copy-Item ./README.en.txt ./stage-standalone/
+          Copy-Item ./LICENSE ./stage-standalone/
+          Copy-Item ./THIRD_PARTY_NOTICES.md ./stage-standalone/
+          Copy-Item ./lang ./stage-standalone/lang -Recurse -Force
+          $standaloneZip = Join-Path (Resolve-Path ./release-assets).Path 'FTPDX-win-x64-standalone.zip'
+          if (Test-Path -LiteralPath $standaloneZip) { Remove-Item -LiteralPath $standaloneZip -Force }
+          [System.IO.Compression.ZipFile]::CreateFromDirectory((Resolve-Path ./stage-standalone).Path, $standaloneZip, [System.IO.Compression.CompressionLevel]::Optimal, $false)
+
+          # 4. Standalone Setup Installer EXE (Self-Contained, latest .NET 10 patch, zero prerequisites)
+          Copy-Item -LiteralPath $standaloneZip -Destination ./installer/payload.zip -Force
+          if (Test-Path ./installer/obj) { Remove-Item ./installer/obj -Recurse -Force }
+          if (Test-Path ./installer/bin) { Remove-Item ./installer/bin -Recurse -Force }
+          dotnet publish installer/FTPDX.Setup.csproj -c Release -r win-x64 -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:EnableCompressionInSingleFile=true -p:RuntimeFrameworkVersion=$($env:EXPECTED_RUNTIME_VER) --self-contained true -o ./dist-installer-standalone
+          if ($LASTEXITCODE -ne 0) { throw "Standalone installer publish failed" }
+          Copy-Item ./dist-installer-standalone/FTPDX_Setup.exe ./release-assets/FTPDX-Setup-win-x64-standalone.exe -Force
+
+          Remove-Item ./installer/payload.zip -Force -ErrorAction SilentlyContinue
+
+      - name: Sign Setup Installer EXEs (Azure Artifact Signing)
+        if: steps.win_sign_cfg.outputs.mode == 'azure'
+        uses: azure/artifact-signing-action@v2
+        with:
+          endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.AZURE_SIGNING_PROFILE }}
+          files: |
+            ${{ github.workspace }}\release-assets\FTPDX-Setup-win-x64-light.exe
+            ${{ github.workspace }}\release-assets\FTPDX-Setup-win-x64-standalone.exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+          description: FTPDX Setup
+          description-url: https://ftpdx.jp/
+
+      - name: Sign Setup Installer EXEs (Legacy PFX fallback)
+        if: steps.win_sign_cfg.outputs.mode == 'pfx'
+        shell: pwsh
+        env:
+          WIN_SIGN_CERT_BASE64: ${{ secrets.WIN_SIGN_CERT_BASE64 }}
+          WIN_SIGN_CERT_PASSWORD: ${{ secrets.WIN_SIGN_CERT_PASSWORD }}
+          WIN_SIGN_TIMESTAMP_URL: ${{ secrets.WIN_SIGN_TIMESTAMP_URL }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $signPfxPath = Join-Path $env:RUNNER_TEMP 'ftpdx_win_sign.pfx'
+          [System.IO.File]::WriteAllBytes($signPfxPath, [Convert]::FromBase64String($env:WIN_SIGN_CERT_BASE64))
+          $signtoolExe = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe' -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
+          if (-not $signtoolExe) { throw "WIN_SIGN_CERT_BASE64 is configured, but signtool.exe was not found." }
+          $tsUrl = if ([string]::IsNullOrWhiteSpace($env:WIN_SIGN_TIMESTAMP_URL)) { 'http://timestamp.digicert.com' } else { $env:WIN_SIGN_TIMESTAMP_URL }
+          try {
+            foreach ($targetExe in @('./release-assets/FTPDX-Setup-win-x64-light.exe', './release-assets/FTPDX-Setup-win-x64-standalone.exe')) {
               & $signtoolExe sign /fd SHA256 /f $signPfxPath /p $env:WIN_SIGN_CERT_PASSWORD /tr $tsUrl /td SHA256 $targetExe
               if ($LASTEXITCODE -ne 0) { throw "signtool failed for $targetExe" }
-              $sig = Get-AuthenticodeSignature -LiteralPath $targetExe
-              Write-Host "Authenticode status for ${targetExe}: $($sig.Status)"
-              if ($sig.Status -ne 'Valid') { throw "Authenticode signature invalid for ${targetExe}: $($sig.Status) ($($sig.StatusMessage))" }
             }
-          }
-
-          try {
-            # Verify bundled .NET 10 runtime patch in standalone build matches latest SDK runtime
-            $standaloneDeps = Join-Path './obj/Release/net10.0-windows/win-x64' 'FTPDX.deps.json'
-            if (Test-Path -LiteralPath $standaloneDeps) {
-              $depsContent = Get-Content -LiteralPath $standaloneDeps -Raw
-              if (-not $depsContent.Contains("runtimepack.Microsoft.NETCore.App.Runtime.win-x64/$($env:EXPECTED_RUNTIME_VER)")) {
-                throw "Standalone FTPDX.deps.json did not bundle expected .NET runtime patch $($env:EXPECTED_RUNTIME_VER)"
-              }
-              Write-Host "Verified standalone FTPDX bundles Microsoft.NETCore.App $($env:EXPECTED_RUNTIME_VER)"
-            }
-
-            Invoke-OptionalSign './dist/FTPDX.exe'
-            Invoke-OptionalSign './dist-standalone/FTPDX.exe'
-
-            # 1. Lightweight Portable ZIP
-            New-Item -ItemType Directory -Force -Path ./stage-light | Out-Null
-            Copy-Item ./dist/FTPDX.exe ./stage-light/
-            Copy-Item ./README.txt ./stage-light/
-            Copy-Item ./README.en.txt ./stage-light/
-            Copy-Item ./LICENSE ./stage-light/
-            Copy-Item ./THIRD_PARTY_NOTICES.md ./stage-light/
-            Copy-Item ./lang ./stage-light/lang -Recurse -Force
-            $lightZip = Join-Path (Resolve-Path ./release-assets).Path 'FTPDX-win-x64-light.zip'
-            if (Test-Path -LiteralPath $lightZip) { Remove-Item -LiteralPath $lightZip -Force }
-            [System.IO.Compression.ZipFile]::CreateFromDirectory((Resolve-Path ./stage-light).Path, $lightZip, [System.IO.Compression.CompressionLevel]::Optimal, $false)
-
-            # 2. Lightweight Setup Installer EXE
-            Copy-Item -LiteralPath $lightZip -Destination ./installer/payload.zip -Force
-            if (Test-Path ./installer/obj) { Remove-Item ./installer/obj -Recurse -Force }
-            if (Test-Path ./installer/bin) { Remove-Item ./installer/bin -Recurse -Force }
-            dotnet publish installer/FTPDX.Setup.csproj -c Release -r win-x64 -p:PublishSingleFile=true --self-contained false -o ./dist-installer
-            if ($LASTEXITCODE -ne 0) { throw "Lightweight installer publish failed" }
-            Copy-Item ./dist-installer/FTPDX_Setup.exe ./release-assets/FTPDX-Setup-win-x64-light.exe -Force
-            Invoke-OptionalSign './release-assets/FTPDX-Setup-win-x64-light.exe'
-
-            # 3. Standalone Portable ZIP
-            New-Item -ItemType Directory -Force -Path ./stage-standalone | Out-Null
-            Copy-Item ./dist-standalone/FTPDX.exe ./stage-standalone/
-            Copy-Item ./README.txt ./stage-standalone/
-            Copy-Item ./README.en.txt ./stage-standalone/
-            Copy-Item ./LICENSE ./stage-standalone/
-            Copy-Item ./THIRD_PARTY_NOTICES.md ./stage-standalone/
-            Copy-Item ./lang ./stage-standalone/lang -Recurse -Force
-            $standaloneZip = Join-Path (Resolve-Path ./release-assets).Path 'FTPDX-win-x64-standalone.zip'
-            if (Test-Path -LiteralPath $standaloneZip) { Remove-Item -LiteralPath $standaloneZip -Force }
-            [System.IO.Compression.ZipFile]::CreateFromDirectory((Resolve-Path ./stage-standalone).Path, $standaloneZip, [System.IO.Compression.CompressionLevel]::Optimal, $false)
-
-            # 4. Standalone Setup Installer EXE (Self-Contained, latest .NET 10 patch, zero prerequisites)
-            Copy-Item -LiteralPath $standaloneZip -Destination ./installer/payload.zip -Force
-            if (Test-Path ./installer/obj) { Remove-Item ./installer/obj -Recurse -Force }
-            if (Test-Path ./installer/bin) { Remove-Item ./installer/bin -Recurse -Force }
-            dotnet publish installer/FTPDX.Setup.csproj -c Release -r win-x64 -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:EnableCompressionInSingleFile=true -p:RuntimeFrameworkVersion=$($env:EXPECTED_RUNTIME_VER) --self-contained true -o ./dist-installer-standalone
-            if ($LASTEXITCODE -ne 0) { throw "Standalone installer publish failed" }
-            Copy-Item ./dist-installer-standalone/FTPDX_Setup.exe ./release-assets/FTPDX-Setup-win-x64-standalone.exe -Force
-            Invoke-OptionalSign './release-assets/FTPDX-Setup-win-x64-standalone.exe'
-
-            # When signed, verify all 4 final release assets (Setup EXEs + FTPDX.exe inside both portable ZIPs)
-            if ($signPfxPath -and $signtoolExe) {
-              foreach ($setupExe in @('./release-assets/FTPDX-Setup-win-x64-light.exe', './release-assets/FTPDX-Setup-win-x64-standalone.exe')) {
-                $s = Get-AuthenticodeSignature -LiteralPath $setupExe
-                if ($s.Status -ne 'Valid') { throw "Final asset Authenticode check failed for ${setupExe}: $($s.Status)" }
-              }
-              foreach ($zipAsset in @('./release-assets/FTPDX-win-x64-light.zip', './release-assets/FTPDX-win-x64-standalone.zip')) {
-                $verifyDir = Join-Path $env:RUNNER_TEMP ("verify_zip_" + [Guid]::NewGuid().ToString("N"))
-                try {
-                  [System.IO.Compression.ZipFile]::ExtractToDirectory($zipAsset, $verifyDir)
-                  $innerExe = Join-Path $verifyDir 'FTPDX.exe'
-                  $s = Get-AuthenticodeSignature -LiteralPath $innerExe
-                  if ($s.Status -ne 'Valid') { throw "Inner FTPDX.exe Authenticode check failed inside ${zipAsset}: $($s.Status)" }
-                } finally {
-                  if (Test-Path -LiteralPath $verifyDir) { Remove-Item -LiteralPath $verifyDir -Recurse -Force -ErrorAction SilentlyContinue }
-                }
-              }
-              Write-Host "Verified valid Authenticode signatures on all 4 final Windows release assets."
-            }
-
-            Remove-Item ./installer/payload.zip -Force -ErrorAction SilentlyContinue
           } finally {
-            if ($signPfxPath -and (Test-Path -LiteralPath $signPfxPath)) { Remove-Item -LiteralPath $signPfxPath -Force -ErrorAction SilentlyContinue }
+            if (Test-Path -LiteralPath $signPfxPath) { Remove-Item -LiteralPath $signPfxPath -Force -ErrorAction SilentlyContinue }
           }
+
+      - name: Verify Authenticode signatures and RFC 3161 timestamps on all 4 final Windows release assets
+        if: steps.win_sign_cfg.outputs.mode != 'none'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+
+          function Assert-ValidTimestampedSignature([string]$exePath, [string]$label) {
+            $sig = Get-AuthenticodeSignature -LiteralPath $exePath
+            Write-Host "[$label] Status=$($sig.Status) | Signer=$($sig.SignerCertificate.Subject) | Timestamp=$($sig.TimeStamperCertificate.Subject)"
+            if ($sig.Status -ne 'Valid') {
+              throw "Authenticode signature invalid for ${label}: $($sig.Status) ($($sig.StatusMessage))"
+            }
+            if ($null -eq $sig.SignerCertificate) {
+              throw "Missing SignerCertificate for ${label}"
+            }
+            if ($null -eq $sig.TimeStamperCertificate) {
+              throw "Missing RFC 3161 TimeStamperCertificate for ${label} (required for short-lived Azure Artifact Signing certificates)"
+            }
+          }
+
+          Assert-ValidTimestampedSignature './release-assets/FTPDX-Setup-win-x64-light.exe' 'FTPDX-Setup-win-x64-light.exe'
+          Assert-ValidTimestampedSignature './release-assets/FTPDX-Setup-win-x64-standalone.exe' 'FTPDX-Setup-win-x64-standalone.exe'
+
+          foreach ($zipAsset in @('./release-assets/FTPDX-win-x64-light.zip', './release-assets/FTPDX-win-x64-standalone.zip')) {
+            $verifyDir = Join-Path $env:RUNNER_TEMP ("verify_zip_" + [Guid]::NewGuid().ToString("N"))
+            try {
+              [System.IO.Compression.ZipFile]::ExtractToDirectory((Resolve-Path $zipAsset).Path, $verifyDir)
+              $innerExe = Join-Path $verifyDir 'FTPDX.exe'
+              Assert-ValidTimestampedSignature $innerExe "${zipAsset}::FTPDX.exe"
+            } finally {
+              if (Test-Path -LiteralPath $verifyDir) { Remove-Item -LiteralPath $verifyDir -Recurse -Force -ErrorAction SilentlyContinue }
+            }
+          }
+
+          Write-Host "Verified valid Authenticode signatures and RFC 3161 timestamps on all 4 final Windows release assets."
 
       - name: Upload Windows Build Artifacts
         uses: actions/upload-artifact@v6
         with:
           name: FTPDX-win-x64-builds
           path: ./release-assets/*
-
   build-macos:
     name: Build macOS (Avalonia UI / .NET 10 LTS / arm64 & x64)
     runs-on: macos-latest
@@ -447,7 +573,7 @@ jobs:
 
           printf '%s\n' \
             'Package: ftpdx' \
-            'Version: 1.1.6' \
+            'Version: 1.1.9' \
             'Section: net' \
             'Priority: optional' \
             'Architecture: amd64' \

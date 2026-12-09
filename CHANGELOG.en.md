@@ -1,3 +1,33 @@
+## [v1.1.9] - 2026-12-10 (Updated GitHub README & Bundled Manuals With Latest Features and Code Signing Notice)
+
+### Documentation & Release Packaging
+- **Refreshed GitHub repository landing pages (`README.md`, `README.en.md`) and bundled user manuals (`README.txt`, `README.en.txt`)**:
+  - Added a prominent **Notice on Code Signing** callout explaining that organization verification for Windows (Azure Artifact Signing) and macOS (Apple Developer ID / Notarization) is in progress, along with `SHA256SUMS.txt` verification and safe first-launch guidance.
+  - Updated feature tables and download matrix to reflect all current capabilities (3 OSes, 5 protocols FTP/FTPS/SFTP/WebDAV/Amazon S3, server-side archiving & Recovery Journal, OS-native keyrings, 8 release assets, 374 automated tests).
+- **Bumped release version & `push_to_github.bat` tag to `v1.1.9`** so pushing immediately updates `main` and publishes a fresh release without colliding with any existing `v1.1.8` tag.
+- **Preserved all application code, Azure Artifact Signing OIDC workflow, and 374 regression tests unchanged from v1.1.8**.
+
+## [v1.1.8] - 2026-12-10 (Windows: Azure Artifact Signing OIDC & RFC 3161 Timestamp Verification)
+
+### Added & Improved (CI/CD Signing Pipeline)
+- **Integrated Azure Artifact Signing via GitHub OIDC in the Windows release job (`.github/workflows/build-and-release.yml`)**:
+  - Granted job-scoped `id-token: write` on the `build` job and added automatic mode detection (`azure` / `pfx` / `none`) with fail-fast partial-configuration detection and `REQUIRE_PRODUCTION_SIGNING=true` gating.
+  - Signs portable `FTPDX.exe` (lightweight & standalone) via `azure/login@v3` (Node 24) and `azure/artifact-signing-action@v2` with RFC 3161 timestamping (`http://timestamp.acs.microsoft.com`, `SHA256`) before packaging portable ZIPs and Setup payloads, then signs both Setup Installer EXEs.
+  - Verifies valid Authenticode signatures AND embedded RFC 3161 `TimeStamperCertificate` (required for Azure Artifact Signing's short-lived certificates) on all 4 final Windows release assets (both Setup EXEs and `FTPDX.exe` extracted from both ZIPs).
+  - Installs `.NET 8` runtime conditionally ahead of `.NET 10 LTS` SDK only when `mode == 'azure'` for `artifact-signing-action` CLI compatibility while keeping `.NET 10 LTS` as the active build/publish SDK.
+- **Updated Japanese & English Build/Release Guides (`docs/04_BUILD_AND_RELEASE_GUIDE.md`, `docs/en/04_BUILD_AND_RELEASE_GUIDE.md`)** with Azure Artifact Signing OIDC setup instructions.
+- **Refreshed `README.md`, `README.en.md`, `README.txt`, and `README.en.txt`** with full current feature coverage (3 OSes, 5 protocols, server-side archiving & Recovery Journal, OS-native keyrings, 374 tests) and a clear code-signing verification-in-progress notice.
+- **Preserved all application code and 374 automated regression tests unchanged from v1.1.7**.
+
+## [v1.1.7] - 2026-12-10 (P2 Fix: Bookmark Re-Save During Legacy Migration With Locked Keyring Sibling, 374 Tests)
+
+### Fixed & Improved (P2)
+- **[P2-01] Fixed bookmark re-save failure during Linux legacy migration when `.master.meta` does not exist yet and another keyring item is locked (`BookmarkManager.cs`, `PlatformServices.cs`, `MainWindow.cs`)**:
+  - Added `BookmarkManager.ResolveEncryptedSecretForSave` and tracked loaded bookmark credential snapshots in `FTPDX.Desktop.MainWindow`: when credentials are unchanged on re-save, the original ciphertext is preserved directly without unnecessary re-encryption or keyring re-querying.
+  - Updated `UnixAesGcmSecretProtector` to record keys cryptographically verified via AES-GCM authenticated decryption (`TryUnprotect` for both `enc:v1:aesgcm:` and `enc:v2:`). During legacy migration when another keyring item is locked, `LoadOrInitializePersistentMasterKeyLocked` re-verifies that exact existing key via `LookupKeyringKeyDetailed(verifiedKeyId)`, reuses it without calling `store`, and persists `.master.meta` — while keeping unverified fresh key creation strictly fail-closed.
+- **[CI]** Installed `language-pack-ja-base` and exported `LANGUAGE=ja_JP:ja` in the Ubuntu Japanese-locale test step so GNU gettext translations are actively exercised.
+- **[Tests]** Added 2 `[Fact]` tests and expanded partial-locked migration coverage in `PlatformServicesTests.cs` (374 total cases: 338 Core on 3 OSes + 36 Windows).
+
 ## [v1.1.6] - 2026-12-10 (P1 Localized Linux `stat` Fix, P2 Mixed Locked-Keyring Decryption & Test Isolation, 372 Tests)
 
 ### Security & Critical Fixes (P1)

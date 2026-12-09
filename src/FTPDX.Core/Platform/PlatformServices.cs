@@ -526,6 +526,10 @@ public sealed class UnixAesGcmSecretProtector : ISecretProtector
     private string? _cachedKeySource;
     private string? _cachedKeyId;
     private string? _cachedKeyDir;
+    private byte[]? _verifiedExistingKey;
+    private string? _verifiedExistingKeySource;
+    private string? _verifiedExistingKeyId;
+    private string? _verifiedExistingKeyDir;
     private string? _masterPassword;
 
     internal enum KeyringLookupStatus
@@ -593,6 +597,56 @@ public sealed class UnixAesGcmSecretProtector : ISecretProtector
         _cachedKeySource = null;
         _cachedKeyId = null;
         _cachedKeyDir = null;
+
+        if (_verifiedExistingKey != null)
+        {
+            CryptographicOperations.ZeroMemory(_verifiedExistingKey);
+            _verifiedExistingKey = null;
+        }
+        _verifiedExistingKeySource = null;
+        _verifiedExistingKeyId = null;
+        _verifiedExistingKeyDir = null;
+    }
+
+    private void RecordVerifiedExistingKey(string keyDir, byte[] key, string source, string keyId)
+    {
+        if (key.Length != KeySize || string.IsNullOrWhiteSpace(keyId)) return;
+        if (source is not (SourceKeychain or SourceSecretService or SourceKeyFile)) return;
+
+        lock (_keySync)
+        {
+            if (_verifiedExistingKey != null)
+            {
+                CryptographicOperations.ZeroMemory(_verifiedExistingKey);
+            }
+            _verifiedExistingKey = (byte[])key.Clone();
+            _verifiedExistingKeySource = source;
+            _verifiedExistingKeyId = keyId;
+            _verifiedExistingKeyDir = keyDir;
+        }
+    }
+
+    private bool TryGetVerifiedExistingKeyUnlocked(
+        string keyDir,
+        out byte[]? key,
+        out string? source,
+        out string? keyId)
+    {
+        if (_verifiedExistingKey != null &&
+            !string.IsNullOrWhiteSpace(_verifiedExistingKeySource) &&
+            !string.IsNullOrWhiteSpace(_verifiedExistingKeyId) &&
+            string.Equals(_verifiedExistingKeyDir, keyDir, StringComparison.Ordinal))
+        {
+            key = (byte[])_verifiedExistingKey.Clone();
+            source = _verifiedExistingKeySource;
+            keyId = _verifiedExistingKeyId;
+            return true;
+        }
+
+        key = null;
+        source = null;
+        keyId = null;
+        return false;
     }
 
     internal static string ComputeKeyId(byte[] key)
@@ -647,7 +701,12 @@ public sealed class UnixAesGcmSecretProtector : ISecretProtector
 
             byte[]? key = TryResolveExistingKeyForSource(tokenSource, tokenKeyId);
             if (key == null) return false;
-            return TryDecryptAesGcm(key, payload, AssociatedDataV2, out plainText);
+            if (TryDecryptAesGcm(key, payload, AssociatedDataV2, out plainText))
+            {
+                RecordVerifiedExistingKey(EffectiveKeyDir, key, tokenSource, ComputeKeyId(key));
+                return true;
+            }
+            return false;
         }
 
         // Legacy v1 format: enc:v1:aesgcm:<base64>
@@ -658,10 +717,11 @@ public sealed class UnixAesGcmSecretProtector : ISecretProtector
             catch { return false; }
             if (payload.Length < NonceSize + TagSize) return false;
 
-            foreach (byte[] candKey in EnumerateExistingCandidateKeysForLegacyV1())
+            foreach (var (candKey, candSource) in EnumerateExistingCandidateKeysForLegacyV1())
             {
                 if (TryDecryptAesGcm(candKey, payload, AssociatedDataV1, out plainText))
                 {
+                    RecordVerifiedExistingKey(EffectiveKeyDir, candKey, candSource, ComputeKeyId(candKey));
                     return true;
                 }
             }
@@ -1071,7 +1131,25 @@ public sealed class UnixAesGcmSecretProtector : ISecretProtector
 
             if (krLookup.Status == KeyringLookupStatus.ErrorOrLocked)
             {
-                // 既存の認証鍵がキーリング内に存在する可能性があるため、絶対に新規鍵を保存・上書きしない
+                // P2-01 (v1.1.7): 移行時 (.master.meta 未作成) でも、このセッションで復号により
+                // 暗号学的に検証済みの既存キーリング鍵があり、かつ現在もキーリングから直接再取得できる場合は
+                // 新規鍵を一切生成せずその検証済み既存鍵を再利用・メタ確定する。
+                if (TryGetVerifiedExistingKeyUnlocked(keyDir, out byte[]? verifiedKey, out string? verifiedSource, out string? verifiedKeyId) &&
+                    verifiedKey != null &&
+                    verifiedSource is SourceKeychain or SourceSecretService &&
+                    !string.IsNullOrEmpty(verifiedKeyId))
+                {
+                    var verifiedLookup = LookupKeyringKeyDetailed(verifiedKeyId);
+                    if (verifiedLookup.Status == KeyringLookupStatus.Found &&
+                        verifiedLookup.Key != null &&
+                        string.Equals(ComputeKeyId(verifiedLookup.Key), verifiedKeyId, StringComparison.OrdinalIgnoreCase))
+                    {
+                        SaveMetaAtomicUnlocked(metaPath, verifiedSource, verifiedKeyId);
+                        return (verifiedLookup.Key, verifiedSource, verifiedKeyId);
+                    }
+                }
+
+                // 検証済み既存鍵がない場合は、新規鍵の生成・上書きを防ぐためフェイルクローズで安全停止する
                 throw new InvalidOperationException(
                     $"OS キーリングの状態確認に失敗したため、既存の認証鍵を上書き保護する目的で保存を中止しました ({krLookup.Detail})。キーリングをロック解除してから再試行してください。");
             }
@@ -1139,23 +1217,24 @@ public sealed class UnixAesGcmSecretProtector : ISecretProtector
         return candidate;
     }
 
-    private IEnumerable<byte[]> EnumerateExistingCandidateKeysForLegacyV1()
+    private IEnumerable<(byte[] Key, string Source)> EnumerateExistingCandidateKeysForLegacyV1()
     {
         string keyDir = EffectiveKeyDir;
         if (!string.IsNullOrEmpty(_masterPassword))
         {
             byte[]? pwKey = TryDeriveExistingPasswordKey(keyDir, _masterPassword!);
-            if (pwKey != null) yield return pwKey;
+            if (pwKey != null) yield return (pwKey, SourceMasterPassword);
         }
         if (!DisableOsKeyringForTest && (ForceLinuxKeyringPathForTest || TestCommandRunnerOverride != null || TestKeyringLookupDetailedOverride != null || TestKeyringLoadOverride != null || string.IsNullOrWhiteSpace(KeyDirectoryOverrideForTest)))
         {
+            string krSource = ResolveOsKeyringSourceCode();
             foreach (byte[] krKey in EnumerateAllExistingKeyringKeys())
             {
-                yield return krKey;
+                yield return (krKey, krSource);
             }
         }
         byte[]? fileKey = TryReadExistingPrivateKeyFile(keyDir);
-        if (fileKey != null) yield return fileKey;
+        if (fileKey != null) yield return (fileKey, SourceKeyFile);
     }
 
     private static MasterKeyMeta? ReadMetaOrThrowIfCorruptUnlocked(string metaPath)

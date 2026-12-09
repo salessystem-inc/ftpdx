@@ -1,3 +1,33 @@
+## [v1.1.9] - 2026-12-10 (GitHub リポジトリトップ README・同梱マニュアル最新化 & コード署名審査中案内反映リリース)
+
+### Documentation & Release Packaging
+- **GitHub リポジトリトップ（`README.md` / `README.en.md`）および配布同梱マニュアル（`README.txt` / `README.en.txt`）を最新仕様へ全面更新**:
+  - ページ最上部に **コード署名証明書（Windows: Azure Artifact Signing / macOS: Apple Developer ID・公証）審査中のご案内** と、`SHA256SUMS.txt` ハッシュ照合・初回起動時の安全な確認手順を明記。
+  - 最新の全機能（3 OS 対応・5 プロトコル FTP/FTPS/SFTP/WebDAV/Amazon S3・サーバー側旧ファイル自動退避＆復旧ジャーナル・OS ネイティブ暗号化鍵管理・全 8 配布アセット・374 自動回帰テスト）へ情報を刷新。
+- **ワンクリック公開対応（`push_to_github.bat` → `v1.1.9`）**: 既に `v1.1.8` タグが公開済みの場合でもタグ衝突なしでそのまま `main` 反映と新リリース生成が行えるようバージョンを `v1.1.9` へ更新。
+- **アプリ本体ソースコード・Azure Artifact Signing OIDC ワークフロー・全 374 自動回帰テストは v1.1.8 から無劣化維持**。
+
+## [v1.1.8] - 2026-12-10 (Windows: Azure Artifact Signing OIDC 自動署名・RFC 3161 タイムスタンプ検証対応)
+
+### Added & Improved (CI/CD 署名パイプライン対応)
+- **Windows リリースジョブへ Azure Artifact Signing（OIDC）自動署名を統合 (`.github/workflows/build-and-release.yml`)**:
+  - `build` ジョブへ最小権限の `id-token: write` を付与し、Secrets（`AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID`）と Variables（`AZURE_SIGNING_ENDPOINT`, `AZURE_SIGNING_ACCOUNT`, `AZURE_SIGNING_PROFILE`）が揃った場合に `azure/login@v3`（Node 24 対応）＋ `azure/artifact-signing-action@v2` で自動署名を実行（部分設定ミスは即時エラー検知、後方互換として PFX フォールバックも維持）。
+  - 署名順序を厳密化し、ポータブル版 `FTPDX.exe` 2 本を署名してから ZIP・Setup ペイロードへ格納し、続いて `FTPDX-Setup-win-x64-light.exe` / `FTPDX-Setup-win-x64-standalone.exe` の 2 本を署名。
+  - 短命証明書（3 日間有効）に必須の RFC 3161 タイムスタンプ（`http://timestamp.acs.microsoft.com` / `SHA256`）を付与し、最終検証ステップで全 4 配布物（Setup EXE 2 点＋両 ZIP 内の `FTPDX.exe` 2 点）の `Get-AuthenticodeSignature`（`Status == Valid` および `TimeStamperCertificate != null`）を自動検証。
+  - Azure Artifact Signing ツール互換性のため、Azure 署名有効時のみ `.NET 8` ランタイムを先行導入したうえで `.NET 10 LTS` SDK を既定としてビルド・テストを実行。
+- **ビルド・リリースガイド（日英）へ Azure Artifact Signing（OIDC）設定手順を追記 (`docs/04_BUILD_AND_RELEASE_GUIDE.md` / `docs/en/04_BUILD_AND_RELEASE_GUIDE.md`)**。
+- **GitHub リポジトリトップ（`README.md` / `README.en.md`）および同梱マニュアル（`README.txt` / `README.en.txt`）を最新機能仕様（3 OS・5 プロトコル・サーバー側旧ファイル退避＆復旧ジャーナル・OS ネイティブ鍵管理・374 自動テスト）へ全面刷新し、コード署名証明書審査中のご案内を追記**。
+- **アプリ本体ソースコード・全 374 自動回帰テストは v1.1.7 から無劣化維持**。
+
+## [v1.1.7] - 2026-12-10 (P2 旧版移行直後のロック混在ブックマーク再保存修正 & 374回帰テスト)
+
+### Fixed & Improved (P2: 修正対応)
+- **【P2-01】Linux 旧版移行環境（`.master.meta` 未作成・別キーリング項目ロック混在時）でのブックマーク再保存失敗を解消 (`src/FTPDX.Core/BookmarkManager.cs`, `src/FTPDX.Core/Platform/PlatformServices.cs`, `src/FTPDX.Desktop/MainWindow.cs`)**:
+  - `BookmarkManager.ResolveEncryptedSecretForSave` を新設し、ブックマーク選択時の復号済みパスワード／S3 トークンと元暗号文を `MainWindow` で保持。認証情報を変更せずに再保存する場合は不要な再暗号化・キーリング再検索を行わず、元の暗号文をそのまま引き継ぐよう改善。
+  - `UnixAesGcmSecretProtector` で `TryUnprotect`（旧形式 `enc:v1:aesgcm:` および現行 `enc:v2:` 双方）の AES-GCM 認証付き復号に成功した既存鍵を検証済み鍵として記録。`.master.meta` 未作成の移行時に別項目ロックで全件検索が `ErrorOrLocked` となっても、検証済み既存鍵がキーリングに現存することを `LookupKeyringKeyDetailed(verifiedKeyId)` で再確認できた場合のみ新規鍵を生成せずその既存鍵を再利用・`.master.meta` 確定する構造へ改善（未検証の新規環境で新規鍵を生成しないフェイルクローズ保護は完全維持）。
+- **【CI 強化】Ubuntu 日本語ロケール検証で `language-pack-ja-base` と `LANGUAGE=ja_JP:ja` を明示設定し、GNU `stat` の翻訳環境での動作検証精度を向上 (`.github/workflows/build-and-release.yml`)**。
+- **【自動回帰テスト拡充】未変更認証情報の元暗号文引き継ぎ検証、および旧形式 `v1` 復号→別項目ロック混在での再保存＆再起動移行検証の 2 件の `[Fact]` を追加（計 374 実行ケース：3 OS Core 338 ケース ＋ Windows 36 ケース）**。
+
 ## [v1.1.6] - 2026-12-10 (P1 日本語ロケール Linux 鍵保存回帰修正・P2 ロック項目混在復号/テスト隔離修正 & 372回帰テスト)
 
 ### Security & Critical Fixes (P1: 1件修正)

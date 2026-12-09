@@ -9,54 +9,87 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![.NET 10 LTS](https://img.shields.io/badge/.NET-10.0%20LTS-512BD4)](https://dotnet.microsoft.com/download/dotnet/10.0)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-0078D6)]()
+[![Protocols](https://img.shields.io/badge/Protocols-FTP%20%7C%20FTPS%20%7C%20SFTP%20%7C%20WebDAV%20%7C%20S3-0EA5E9)]()
 [![Website](https://img.shields.io/badge/Website-ftpdx.jp-10B981)](https://ftpdx.jp/)
 
-A **lightweight, crash-proof, always-connected** multi-connection parallel FTP / FTPS client for Windows built with C# (.NET 10 WinForms).
+A **lightweight, crash-proof, always-connected** cross-platform parallel file transfer client for **Windows, macOS, and Linux** supporting **FTP / FTPS / SFTP / WebDAV / Amazon S3** (built with C# / .NET 10 LTS).
 
-- **Version**: `v1.1.6`
+- **Version**: `v1.1.9`
 - **Author**: [`salessystem-inc`](https://github.com/salessystem-inc)
 - **Official Website**: https://ftpdx.jp/
 - **Repository**: https://github.com/salessystem-inc/ftpdx
 - **License**: MIT License
 
+> [!NOTE]
+> **Notice on Code Signing**  
+> Organization verification for Windows (Azure Artifact Signing) and macOS (Apple Developer ID / Notarization) certificates is currently in progress. Until verification completes, current release binaries are temporarily published unsigned and may trigger OS security prompts on first launch. Once verification completes, subsequent releases will transition to signed and notarized binaries.
+>
+> - **Windows**: Verify the downloaded file against `SHA256SUMS.txt` on [Releases](https://github.com/salessystem-inc/ftpdx/releases), then click **More info → Run anyway** if SmartScreen prompts.
+> - **macOS**: Allow launch via **System Settings → Privacy & Security → Open Anyway** on first launch.
+> - All binaries are transparently built from this open-source (MIT) repository via GitHub Actions, and you may also build directly from source at any time.
+
 ---
 
-## Key Features
+## Key Features (v1.1.9)
 
 | Feature | Description |
 |---|---|
-| **High-Speed Parallel Worker Pool** | Channel-based worker pool (1–16 concurrent connections) reusing connections and negotiated FTPS profiles to minimize overhead across tens of thousands of files. |
-| **Always-On Keep-Alive & Auto-Reconnect** | 30-second periodic `NOOP` heartbeat plus forced reconnect on TCP half-open drops so long idle sessions stay alive. |
-| **Selective Folder Extraction Download** | Off and empty by default for general-purpose use. When enabled, separate multiple folder names with `/` or other invalid filename characters (e.g. `data/images`) to extract matching subfolders while preserving hierarchy. |
-| **Resilient Retry & Safe Persistence** | Exponential backoff with jitter, global dynamic throttling on FTP `421`, atomic `.ftpdxtmp` downloads, same-size resume skip, and a Failed tab with one-click batch retry. |
-| **Automatic Pre-Upload Remote Backup** | Specify a local backup root once to automatically download existing server files in parallel before overwriting (`BackupRoot\Site\YYYYMMDD_HHMMSS\remote-path`). Aborts safely if backup fails or disk space is low; supports per-bookmark settings. |
-| **Mistake-Proof FFFTP-Style 2-Pane UI** | Exclusive check gating (Local=Upload only / Remote=Download only), top-level **Transfer Preview**, FFFTP-style **Upload Overwrite Confirmation** (with 'Overwrite without asking in the future'), rename overwrite protection, download collision disambiguation, and Sun/Moon theme buttons. |
-| **Multi-Language & Custom JSON Packs** | Switch between Japanese and English via the top-right Globe menu, or add any new language simply by uploading a JSON file (or dropping it into `lang/`). |
-| **Encrypted Bookmarks & Prefix Search** | Passwords encrypted via Windows DPAPI (`ProtectedData`). Instant prefix search (`Ctrl+B`) with live filtering and autocomplete for large host lists. |
-| **FFFTP-Compatible INI Migration** | Import hosts directly from FFFTP's INI export (`ffftp.ini`) and export bookmarks back to FFFTP-compatible INI format. |
-| **Full FTPS & Security Hardening** | Enforces TLS 1.2 / 1.3; supports Auto, Plain FTP, Explicit / Implicit FTPS (port 990 hint). Includes path-traversal, CRLF injection, and symlink/reparse-point defenses. |
-| **Installer & Portable Dual Editions** | Builds both a unified-design High-DPI Windows Setup EXE (Light/Dark + JA/EN toggle, 3-step card UI, Desktop/Start Menu shortcuts, Launch at Windows Startup, safe uninstaller) and a no-install Portable EXE. |
+| **5 Protocols in One Client** | Supports **FTP (Plain)**, **FTPS (Auto / Explicit / Implicit, TLS 1.2/1.3 enforced, port 990 hint)**, **SFTP (SSH.NET, host-key fingerprint prompt, private key auth)**, **WebDAV (HTTP/HTTPS, custom base path)**, and **Amazon S3 (signed API, region, path-style, session token, unsupported-key protection)**. |
+| **3-OS Cross-Platform Architecture** | Built on shared `FTPDX.Core` (.NET 10 LTS) with native High-DPI WinForms on **Windows 10/11** and Avalonia UI 11.3.23 on **macOS 14+ (Apple Silicon / Intel)** and **Linux (x64)**. |
+| **High-Speed Parallel Worker Pool & Keep-Alive** | Channel-based worker pool (1–16 concurrent connections) reusing connections and negotiated profiles, paired with 30-second `NOOP` keep-alive and automatic forced reconnect on TCP half-open drops. |
+| **Automatic Pre-Upload Remote Backup (Local)** | Automatically downloads existing server files in parallel before overwriting (`BackupRoot\Site\YYYYMMDD_HHMMSS\remote-path`). Aborts safely if destination is unset, backup fails, or disk space is low; supports per-bookmark settings. |
+| **Server-Side Old File Archiving & Recovery Journal** | Archives overwritten remote files on the server (**in-place timestamp rename** or **move to remote trash folder**) with per-site security acknowledgement and a **Recovery Journal** UI for safe rollback or pending recovery resolution. |
+| **Resilient Retry, Atomic Save & Collision Defense** | Error-code-aware exponential backoff with jitter, dynamic `421` throttling, atomic `.ftpdxtmp` downloads, same-size skip, ownership-map protection for existing local files, case-only upload collision blocking (non-S3), and one-click batch retry. |
+| **Mistake-Proof FFFTP-Style 2-Pane UI** | Exclusive check gating (Local = Upload only / Remote = Download only), top-level **Transfer Preview** with strict confirmation-to-execution session & path binding, FFFTP-style **Upload Overwrite Confirmation** (with "Always overwrite" and menu toggle to re-enable), close guards during remote mutations/recovery, drag-and-drop support, and Sun/Moon theme buttons. |
+| **Selective Folder Extraction Download** | Off and empty by default for general-purpose use. When enabled, separate multiple folder names with `/` (e.g., `data/images`) to extract matching subfolders with loop protection and scan retries. |
+| **OS-Native Encrypted Bookmarks & Prefix Search** | Protects credentials using **Windows DPAPI**, **macOS Keychain (native `Security.framework` P/Invoke)**, or **Linux Secret Service (`libsecret` non-destructive `key_id` storage + headless `0600` key-file fallback)** with AES-256-GCM key-ID binding and safe legacy migration. Includes instant prefix search (`Ctrl+B` / `Cmd+B`) and automatic initial remote folder restore. |
+| **FFFTP-Compatible INI Migration & Custom Languages** | Import and export FFFTP INI (`ffftp.ini`) with explicit cancel-vs-continue confirmation on undecrypted passwords. Switch Japanese / English instantly via the Globe menu or drop/upload custom JSON language packs. |
+| **3-OS Automated Testing & Signing CI/CD** | Runs **374 automated regression tests** across Windows, macOS, and Ubuntu (including real Linux Secret Service E2E under `ja_JP.UTF-8` locale) plus NuGet high-severity vulnerability enforcement (`NU1903`/`NU1904`). Built-in Windows Azure Artifact Signing (OIDC) and macOS Developer ID signing/notarization pipeline. |
 
 ---
 
-## Quick Start
+## Downloads & Installation (8 Release Assets + `SHA256SUMS.txt`)
 
-### Building from Source (Automatic .NET 10 SDK Setup)
+Download prebuilt packages for your OS from [Releases](https://github.com/salessystem-inc/ftpdx/releases). Every release includes `SHA256SUMS.txt` for integrity verification.
+
+| OS | Release Files | Notes & Requirements |
+|---|---|---|
+| **Windows 10 / 11 (x64)** | `FTPDX-Setup-win-x64-standalone.exe`<br>`FTPDX-win-x64-standalone.zip` | **Standalone (Recommended)**: Bundles `.NET 10 LTS` (no separate runtime needed). Setup EXE supports Desktop/Start Menu shortcuts, Launch at Windows Startup, and clean uninstall (no admin rights required). |
+| **Windows 10 / 11 (x64)** | `FTPDX-Setup-win-x64-light.exe`<br>`FTPDX-win-x64-light.zip` | **Lightweight**: Smallest download; requires **`.NET 10 Desktop Runtime 10.0.15` or later** ([Official Download](https://dotnet.microsoft.com/download/dotnet/10.0)). |
+| **macOS 14 (Sonoma) or later** | `FTPDX-macos-arm64.dmg` (Apple Silicon)<br>`FTPDX-macos-x64.dmg` (Intel) | **Self-Contained `.app` (Avalonia UI 11.3.23)**: Open the `.dmg` and drag `FTPDX.app` into `Applications`. |
+| **Linux (x64)** | `FTPDX-linux-x64.deb` (Debian / Ubuntu)<br>`FTPDX-linux-x64.tar.gz` (Portable) | **Self-Contained (Avalonia UI 11.3.23)**: Install `.deb` via `sudo apt install ./FTPDX-linux-x64.deb` (launch via menu or `ftpdx`), or run portable via `tar -xzf FTPDX-linux-x64.tar.gz && ./ftpdx/FTPDX`. |
+
+- **User Data Location**:
+  - **Windows**: `%APPDATA%\FTPDX`
+  - **macOS**: `~/Library/Application Support/FTPDX` (`0700` / `0600` POSIX permissions)
+  - **Linux**: `~/.config/ftpdx` or `$XDG_CONFIG_HOME/ftpdx` (`0700` / `0600` POSIX permissions)
+
+---
+
+## Quick Start (Building from Source)
+
+### Windows (Automatic .NET 10 SDK Setup)
 1. Clone the repository:
    ```bat
    git clone https://github.com/salessystem-inc/ftpdx.git
    cd ftpdx
    ```
-2. Double-click `build.bat` (or `build_installer.bat`) — or `build_standalone.bat` for self-contained builds with .NET 10 bundled.
+2. Double-click `build.bat` (or `build_installer.bat`) — or `build_standalone.bat` for self-contained builds with `.NET 10` bundled.
    - Automatically detects your Windows architecture (`x64` / `arm64` / `x86`), installs `.NET 10 SDK` if missing, and builds **both the Portable EXE and the Windows Setup Installer EXE**.
-3. Choose either edition:
-   - **Installer Edition**: Run `dist-installer\FTPDX_Setup_v1.1.6.exe` (or `dist-installer-standalone\FTPDX_Setup_v1.1.6_standalone.exe`) to choose Desktop/Start Menu shortcuts and Windows startup auto-launch.
-   - **Portable Edition (No Install)**: Run `dist\FTPDX.exe` (or `dist-standalone\FTPDX.exe`) directly.
+3. Run your preferred edition:
+   - **Installer Edition**: `dist-installer\FTPDX_Setup_v1.1.9.exe` (or `dist-installer-standalone\FTPDX_Setup_v1.1.9_standalone.exe`)
+   - **Portable Edition**: `dist\FTPDX.exe` (or `dist-standalone\FTPDX.exe`)
 
-### Windows Runtime Requirements & Automated Releases
-- **Windows Lightweight Editions** (`FTPDX-win-x64-light.zip` / `FTPDX-Setup-win-x64-light.exe`): Require **`.NET 10 Desktop Runtime 10.0.15` or later** ([Official Download](https://dotnet.microsoft.com/download/dotnet/10.0)).
-- **Windows Standalone Editions** (`FTPDX-win-x64-standalone.zip` / `FTPDX-Setup-win-x64-standalone.exe`): Bundle `.NET 10 LTS` (no separate runtime required).
-- Pushing any `v*` tag (e.g. `v1.1.6`) triggers `.github/workflows/build-and-release.yml` to automatically publish all 8 assets plus `SHA256SUMS.txt` on [Releases](https://github.com/salessystem-inc/ftpdx/releases): Windows (4), macOS `.dmg` (`arm64` / `x64`), and Linux (`.deb` / `.tar.gz`).
+### macOS / Linux (.NET 10 SDK)
+```bash
+git clone https://github.com/salessystem-inc/ftpdx.git
+cd ftpdx
+dotnet test tests/FTPDX.Core.Tests/FTPDX.Core.Tests.csproj -c Release
+dotnet run --project src/FTPDX.Desktop/FTPDX.Desktop.csproj -c Release
+```
+
+### GitHub Actions Automated Releases
+Pushing any `v*` tag (e.g., `v1.1.9`) triggers `.github/workflows/build-and-release.yml` to run all 374 tests across 3 OSes and publish all 8 release assets plus `SHA256SUMS.txt` to [Releases](https://github.com/salessystem-inc/ftpdx/releases). For enabling production code signing (Windows Azure Artifact Signing OIDC / macOS Developer ID + Notarization), see [`docs/en/04_BUILD_AND_RELEASE_GUIDE.md`](./docs/en/04_BUILD_AND_RELEASE_GUIDE.md).
 
 ---
 
@@ -80,13 +113,3 @@ A **lightweight, crash-proof, always-connected** multi-connection parallel FTP /
 
 Copyright (c) 2026 **salessystem-inc**  
 Released under the [MIT License](./LICENSE).
-
-### macOS / Linux Installation (Avalonia UI 11, Self-Contained)
-
-- **macOS 14 (Sonoma) or later (Apple Silicon / Intel)**:
-  1. Download `FTPDX-macos-arm64.dmg` (Apple Silicon) or `FTPDX-macos-x64.dmg` (Intel) from Releases, open the disk image, and drag `FTPDX.app` into `Applications`.
-  2. Official Developer ID signed and notarized releases launch directly without extra steps. (For local self-built or unsigned preview builds only, allow launch via macOS System Settings → Privacy & Security.)
-- **Linux (Debian / Ubuntu / Portable x64)**:
-  - `.deb` package: `sudo apt install ./FTPDX-linux-x64.deb` (launch via application menu or `ftpdx`)
-  - Portable `.tar.gz`: `tar -xzf FTPDX-linux-x64.tar.gz && ./ftpdx/FTPDX`
-- **User Data Location**: macOS stores settings in `~/Library/Application Support/FTPDX` and Linux in `~/.config/ftpdx` (`$XDG_CONFIG_HOME/ftpdx`) with `0700`/`0600` POSIX permissions.

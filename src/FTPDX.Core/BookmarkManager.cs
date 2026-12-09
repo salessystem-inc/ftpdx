@@ -297,6 +297,48 @@ public static class BookmarkManager
         => PlatformServices.SecretProtector.TryUnprotect(encryptedText, out plainText);
 
     /// <summary>
+    /// P2-01 (v1.1.7): ブックマーク保存時の認証情報暗号化解決。
+    /// ・復号失敗した既存ブックマークで空欄のまま再保存する場合は元の暗号文を保護する。
+    /// ・復号成功後に認証情報を変更せず再保存する場合は、不要な再暗号化・キーリング再検索を避けて元の暗号文を引き継ぐ。
+    /// ・認証情報が変更された場合または別名保存の場合のみ新規暗号化を実行する。
+    /// </summary>
+    public static string ResolveEncryptedSecretForSave(
+        string targetBookmarkName,
+        string? loadedBookmarkName,
+        string currentPlainInput,
+        string loadedPlainValue,
+        string loadedEncryptedValue,
+        bool loadedDecryptSucceeded,
+        Func<string, string>? protectOverride = null)
+    {
+        bool sameBookmark = !string.IsNullOrWhiteSpace(loadedBookmarkName) &&
+                            string.Equals(targetBookmarkName.Trim(), loadedBookmarkName!.Trim(), StringComparison.OrdinalIgnoreCase);
+
+        if (sameBookmark &&
+            !loadedDecryptSucceeded &&
+            string.IsNullOrEmpty(currentPlainInput) &&
+            !string.IsNullOrEmpty(loadedEncryptedValue))
+        {
+            return loadedEncryptedValue;
+        }
+
+        if (sameBookmark &&
+            loadedDecryptSucceeded &&
+            !string.IsNullOrEmpty(loadedEncryptedValue) &&
+            string.Equals(currentPlainInput, loadedPlainValue, StringComparison.Ordinal))
+        {
+            return loadedEncryptedValue;
+        }
+
+        if (string.IsNullOrEmpty(currentPlainInput))
+        {
+            return "";
+        }
+
+        return (protectOverride ?? Protect)(currentPlainInput);
+    }
+
+    /// <summary>
     /// ブックマーク一覧を前方一致で高速絞り込みする。
     /// 優先度: (1) 表示名の前方一致 -> (2) FFFTPグループ配下ホスト名の前方一致 -> (3) ホストアドレスの前方一致
     /// </summary>

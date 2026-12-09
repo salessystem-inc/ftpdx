@@ -1,35 +1,45 @@
 ================================================================================
-  FTPDX v1.1.6 - User Manual (English)
+  FTPDX v1.1.9 - User Manual (English)
   Japanese Manual: README.txt
-  Lightweight, Resilient Parallel FTP/FTPS Client for Windows
+  Lightweight, Resilient Cross-Platform Parallel File Transfer Client
+  (Windows / macOS / Linux | FTP / FTPS / SFTP / WebDAV / Amazon S3)
 ================================================================================
 
 1. About FTPDX
 --------------------------------------------------------------------------------
-FTPDX is a lightweight, high-speed, Windows-native FTP/FTPS client designed to
+FTPDX is a lightweight, high-speed, .NET 10 LTS file transfer client for
+Windows (WinForms), macOS 14+ and Linux (Avalonia UI 11.3.23), designed to
 handle tens of thousands of files smoothly without freezing or dropping idle
 connections.
 
 Key Highlights:
+  - 5 Protocols: FTP / FTPS (Auto, Explicit, Implicit, TLS 1.2/1.3) /
+    SFTP (SSH.NET, host-key prompt, private key auth) / WebDAV (HTTP/HTTPS) /
+    Amazon S3 (signed API, region, path-style, session token)
   - Parallel worker pool (1-16 connections) reusing connections for fast transfers
   - 30-second Keep-Alive (NOOP) + automatic reconnect on dropped/half-open sockets
   - Automatic Pre-Upload Remote Backup (downloads existing server files in
-    parallel before overwriting; aborts upload safely if backup fails)
+    parallel before overwriting; aborts safely if unset or backup fails)
+  - Server-Side Old File Archiving (in-place rename / remote trash folder) +
+    Recovery Journal UI for safe rollback and recovery
   - Exclusive check gating (Local = Upload only / Remote = Download only) +
-    top-level Transfer Preview + mandatory Upload confirmation dialog
+    top-level Transfer Preview with strict session/path binding
+  - Atomic downloads via .ftpdxtmp + ownership-map collision defense + skip same size
   - Selective folder extraction download (off/empty by default; separate
     multiple folder names with '/' e.g. data/images)
-  - Atomic downloads via .ftpdxtmp + same-size resume skip
-  - Error-code aware exponential backoff, HTTP/FTP 421 dynamic throttling, and
-    one-click retry of failed files
-  - Windows DPAPI encrypted bookmarks + instant prefix search (Ctrl+B)
+  - Error-code aware exponential backoff, 421 dynamic throttling, and batch retry
+  - OS-native credential protection (Windows DPAPI / macOS Keychain / Linux
+    Secret Service with AES-256-GCM) + prefix search (Ctrl+B / Cmd+B)
   - FFFTP-compatible INI import / export for effortless host migration
-  - Sun / Moon icon buttons in the top menu bar for Light / Dark theme switching
-  - Globe language menu for instant Japanese / English switching + custom JSON
-    language pack upload
-  - Dual distribution: native Windows Setup Installer EXE (Desktop/Start Menu
-    shortcuts, Launch at Windows Startup, Apps & Features uninstaller) AND
-    no-install Portable EXE
+  - Sun / Moon theme toggle + Globe Japanese/English toggle + custom JSON packs
+  - Packages for Windows (Installer & Portable), macOS (.dmg arm64/x64), and
+    Linux (.deb / .tar.gz)
+
+Notice on Code Signing:
+  Organization verification for Windows (Azure Artifact Signing) and macOS
+  (Apple Developer ID / Notarization) certificates is currently in progress.
+  Until verification completes, binaries are temporarily published unsigned.
+  Verify files against SHA256SUMS.txt on GitHub Releases before launching.
 
 2. Requirements & Building from Source
 --------------------------------------------------------------------------------
@@ -43,13 +53,13 @@ Build Steps (Builds BOTH Portable EXE and Setup Installer EXE):
        and installs the matching SDK before building.
   3. Both editions are generated:
      - Portable Edition (No Install): dist\FTPDX.exe
-     - Installer Edition (Setup)    : dist-installer\FTPDX_Setup_v1.1.6.exe
+     - Installer Edition (Setup)    : dist-installer\FTPDX_Setup_v1.1.9.exe
 
   * Lightweight Windows editions require .NET 10 Desktop Runtime 10.0.15 or later.
   * For self-contained builds that run on PCs without .NET installed, run
     "build_standalone.bat" to produce:
      - Standalone Portable : dist-standalone\FTPDX.exe
-     - Standalone Installer: dist-installer-standalone\FTPDX_Setup_v1.1.6_standalone.exe
+     - Standalone Installer: dist-installer-standalone\FTPDX_Setup_v1.1.9_standalone.exe
 
 Installer Options & Safe Uninstall:
   - Running the Setup EXE lets you choose install folder (default:

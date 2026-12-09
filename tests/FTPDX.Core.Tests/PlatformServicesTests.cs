@@ -1655,15 +1655,44 @@ public sealed class PlatformServicesTests : IDisposable
             TestCommandRunnerOverride = PartialLockedRunner
         };
 
-        // 1) Decryption succeeds for BOTH v2 (by keyId verification) AND legacy v1 (by AES-GCM authenticated decryption)!
+        // 1) An UNVERIFIED fresh instance (has NOT decrypted any existing secret yet, no .master.meta)
+        //    MUST STILL fail closed on Protect() so a brand-new key is NEVER created while another item is locked!
+        Assert.Throws<InvalidOperationException>(() => prot.Protect("ShouldNotCreateNewKeyWhileOtherItemLocked"));
+        Assert.False(storeCalled);
+        Assert.False(File.Exists(Path.Combine(keyDir, ".master.meta")));
+
+        // 2) Decryption succeeds for BOTH v2 (by keyId verification) AND legacy v1 (by AES-GCM authenticated decryption)!
         Assert.True(prot.TryUnprotect(tokenV2, out string decV2));
         Assert.Equal("ReadableOldKey_V2!", decV2);
         Assert.True(prot.TryUnprotect(tokenV1, out string decV1));
         Assert.Equal("ReadableOldKey_V1!", decV1);
 
-        // 2) Creating a brand-new key when the store has locked/error items MUST still fail closed!
-        Assert.Throws<InvalidOperationException>(() => prot.Protect("ShouldNotCreateNewKeyWhileOtherItemLocked"));
+        // 3) P2-01 (v1.1.7): Once an existing key has been cryptographically verified via TryUnprotect,
+        //    re-saving / updating a credential during legacy migration MUST reuse that verified existing key,
+        //    persist .master.meta, and NEVER call `secret-tool store` to create a new key!
+        string reencrypted = prot.Protect("UpdatedPasswordDuringMigration!");
         Assert.False(storeCalled);
+        Assert.StartsWith($"enc:v2:ss:{oldKeyId}:", reencrypted);
+        Assert.True(File.Exists(Path.Combine(keyDir, ".master.meta")));
+
+        // 4) After simulated restart (fresh instance with .master.meta persisted), BOTH decryption AND further saves
+        //    continue to work seamlessly using oldKeyId even while the unrelated keyring item stays locked!
+        var restarted = new UnixAesGcmSecretProtector
+        {
+            KeyDirectoryOverrideForTest = keyDir,
+            UserGlobalKeyringLockDirectoryOverrideForTest = lockDir,
+            ForceLinuxKeyringPathForTest = true,
+            TestKeyringSourceCodeOverride = UnixAesGcmSecretProtector.SourceSecretService,
+            TestCommandRunnerOverride = PartialLockedRunner
+        };
+        Assert.True(restarted.TryUnprotect(reencrypted, out string decAfterRestart));
+        Assert.Equal("UpdatedPasswordDuringMigration!", decAfterRestart);
+
+        string savedAfterRestart = restarted.Protect("AnotherSavedSecret!");
+        Assert.False(storeCalled);
+        Assert.StartsWith($"enc:v2:ss:{oldKeyId}:", savedAfterRestart);
+        Assert.True(restarted.TryUnprotect(savedAfterRestart, out string decSecond));
+        Assert.Equal("AnotherSavedSecret!", decSecond);
     }
 
     [Fact]
@@ -1816,4 +1845,174 @@ public sealed class PlatformServicesTests : IDisposable
             ClearIsolatedTestKeyring();
         }
     }
+
+    [Fact]
+    public void BookmarkManager_ResolveEncryptedSecretForSave_PreservesCiphertextWhenUnchangedAndReencryptsWhenModified()
+    {
+        // P2-01 (v1.1.7): Re-saving a bookmark without editing password/token MUST preserve the original
+        // ciphertext directly without calling Protect() (even if Protect would fail on a locked keyring).
+        int protectCalls = 0;
+        string ThrowingProtect(string _)
+        {
+            protectCalls++;
+            throw new InvalidOperationException("Protect must not be invoked for unchanged credentials");
+        }
+        string MockProtect(string plain)
+        {
+            protectCalls++;
+            return $"ENC({plain})";
+        }
+
+        // 1) Unchanged decrypted password on same bookmark -> preserves original ciphertext with 0 Protect calls
+        string preserved = BookmarkManager.ResolveEncryptedSecretForSave(
+            targetBookmarkName: "ProdServer",
+            loadedBookmarkName: "ProdServer",
+            currentPlainInput: "OldPass!123",
+            loadedPlainValue: "OldPass!123",
+            loadedEncryptedValue: "enc:v1:aesgcm:ORIGINAL_CIPHERTEXT",
+            loadedDecryptSucceeded: true,
+            protectOverride: ThrowingProtect);
+        Assert.Equal("enc:v1:aesgcm:ORIGINAL_CIPHERTEXT", preserved);
+        Assert.Equal(0, protectCalls);
+
+        // 2) Undecryptable bookmark left blank -> still preserves original ciphertext with 0 Protect calls
+        string preservedUndec = BookmarkManager.ResolveEncryptedSecretForSave(
+            targetBookmarkName: "ProdServer",
+            loadedBookmarkName: "ProdServer",
+            currentPlainInput: "",
+            loadedPlainValue: "",
+            loadedEncryptedValue: "enc:v2:ss:12345678:UNDECRYPTABLE",
+            loadedDecryptSucceeded: false,
+            protectOverride: ThrowingProtect);
+        Assert.Equal("enc:v2:ss:12345678:UNDECRYPTABLE", preservedUndec);
+        Assert.Equal(0, protectCalls);
+
+        // 3) Explicitly cleared password on decrypted bookmark -> returns "" with 0 Protect calls
+        string cleared = BookmarkManager.ResolveEncryptedSecretForSave(
+            targetBookmarkName: "ProdServer",
+            loadedBookmarkName: "ProdServer",
+            currentPlainInput: "",
+            loadedPlainValue: "OldPass!123",
+            loadedEncryptedValue: "enc:v1:aesgcm:ORIGINAL_CIPHERTEXT",
+            loadedDecryptSucceeded: true,
+            protectOverride: ThrowingProtect);
+        Assert.Equal("", cleared);
+        Assert.Equal(0, protectCalls);
+
+        // 4) Modified password -> calls Protect() once
+        string modified = BookmarkManager.ResolveEncryptedSecretForSave(
+            targetBookmarkName: "ProdServer",
+            loadedBookmarkName: "ProdServer",
+            currentPlainInput: "NewPass!456",
+            loadedPlainValue: "OldPass!123",
+            loadedEncryptedValue: "enc:v1:aesgcm:ORIGINAL_CIPHERTEXT",
+            loadedDecryptSucceeded: true,
+            protectOverride: MockProtect);
+        Assert.Equal("ENC(NewPass!456)", modified);
+        Assert.Equal(1, protectCalls);
+
+        // 5) Saved under a DIFFERENT bookmark name -> calls Protect() cleanly
+        string renamed = BookmarkManager.ResolveEncryptedSecretForSave(
+            targetBookmarkName: "StagingServer",
+            loadedBookmarkName: "ProdServer",
+            currentPlainInput: "OldPass!123",
+            loadedPlainValue: "OldPass!123",
+            loadedEncryptedValue: "enc:v1:aesgcm:ORIGINAL_CIPHERTEXT",
+            loadedDecryptSucceeded: true,
+            protectOverride: MockProtect);
+        Assert.Equal("ENC(OldPass!123)", renamed);
+        Assert.Equal(2, protectCalls);
+    }
+
+    [Fact]
+    public void UnixAesGcmSecretProtector_LinuxSecretService_LegacyV1DecryptOnlyThenResaveWithLockedSibling_MigratesCleanly()
+    {
+        // P2-01 (v1.1.7): Pure legacy v1 (enc:v1:aesgcm:) migration path with a locked sibling keyring item:
+        // Only a v1 token is decrypted -> verified existing key is recorded -> Protect() migrates .master.meta
+        // using that exact existing key without calling store -> restart decrypts both old v1 and new v2!
+        byte[] legacyKey = System.Security.Cryptography.RandomNumberGenerator.GetBytes(32);
+        string legacyKeyId = UnixAesGcmSecretProtector.ComputeKeyId(legacyKey);
+        string legacyHex = Convert.ToHexString(legacyKey);
+
+        byte[] nonce = System.Security.Cryptography.RandomNumberGenerator.GetBytes(12);
+        byte[] ptBytes = Encoding.UTF8.GetBytes("LegacyV1OnlySecret!");
+        byte[] ctBytes = new byte[ptBytes.Length];
+        byte[] tagBytes = new byte[16];
+        using (var aes = new System.Security.Cryptography.AesGcm(legacyKey, 16))
+        {
+            aes.Encrypt(nonce, ptBytes, ctBytes, tagBytes, Encoding.UTF8.GetBytes("FTPDX.Secret.v1"));
+        }
+        byte[] payload = new byte[28 + ctBytes.Length];
+        Buffer.BlockCopy(nonce, 0, payload, 0, 12);
+        Buffer.BlockCopy(tagBytes, 0, payload, 12, 16);
+        Buffer.BlockCopy(ctBytes, 0, payload, 28, ctBytes.Length);
+        string v1Token = UnixAesGcmSecretProtector.FormatPrefixV1 + Convert.ToBase64String(payload);
+
+        bool storeCalled = false;
+        UnixAesGcmSecretProtector.BoundedCommandResult Runner(string file, IReadOnlyList<string> args, string? stdin, int timeoutMs)
+        {
+            if (args.Count > 0 && args[0] == "lookup")
+                return new UnixAesGcmSecretProtector.BoundedCommandResult(true, false, false, 1, "", "");
+            if (args.Count > 0 && args[0] == "search")
+            {
+                string stdout =
+                    "[/org/freedesktop/secrets/collection/login/1]\n" +
+                    "label = FTPDX Master Key\n" +
+                    $"secret = {legacyHex}\n" +
+                    "created = 2025-10-01 08:00:00\n" +
+                    "[/org/freedesktop/secrets/collection/other/2]\n" +
+                    "label = FTPDX Master Key (locked)\n" +
+                    "created = 2026-10-01 08:00:00\n";
+                string stderr =
+                    "attribute.application = ftpdx\n" +
+                    "attribute.purpose = masterkey\n" +
+                    "secret-tool: cannot retrieve secret: item is locked\n";
+                return new UnixAesGcmSecretProtector.BoundedCommandResult(true, false, false, 1, stdout, stderr);
+            }
+            if (args.Count > 0 && args[0] == "store")
+            {
+                storeCalled = true;
+                return new UnixAesGcmSecretProtector.BoundedCommandResult(true, false, false, 0, "", "");
+            }
+            return new UnixAesGcmSecretProtector.BoundedCommandResult(true, false, false, 1, "", "unexpected");
+        }
+
+        string keyDir = Path.Combine(_tempRoot, "p201_v117_v1_only_migrate");
+        string lockDir = Path.Combine(_tempRoot, "p201_v117_v1_only_lock");
+        Directory.CreateDirectory(keyDir);
+
+        var prot = new UnixAesGcmSecretProtector
+        {
+            KeyDirectoryOverrideForTest = keyDir,
+            UserGlobalKeyringLockDirectoryOverrideForTest = lockDir,
+            ForceLinuxKeyringPathForTest = true,
+            TestKeyringSourceCodeOverride = UnixAesGcmSecretProtector.SourceSecretService,
+            TestCommandRunnerOverride = Runner
+        };
+
+        // Decrypt ONLY the legacy v1 token
+        Assert.True(prot.TryUnprotect(v1Token, out string decV1));
+        Assert.Equal("LegacyV1OnlySecret!", decV1);
+
+        // Now save a new/updated secret -> migrates to .master.meta using legacyKey without calling store!
+        string newV2 = prot.Protect("NewSavedPassword!");
+        Assert.False(storeCalled);
+        Assert.StartsWith($"enc:v2:ss:{legacyKeyId}:", newV2);
+        Assert.True(File.Exists(Path.Combine(keyDir, ".master.meta")));
+
+        // Verify fresh instance after restart decrypts both old v1 and new v2
+        var afterRestart = new UnixAesGcmSecretProtector
+        {
+            KeyDirectoryOverrideForTest = keyDir,
+            UserGlobalKeyringLockDirectoryOverrideForTest = lockDir,
+            ForceLinuxKeyringPathForTest = true,
+            TestKeyringSourceCodeOverride = UnixAesGcmSecretProtector.SourceSecretService,
+            TestCommandRunnerOverride = Runner
+        };
+        Assert.True(afterRestart.TryUnprotect(v1Token, out string rV1));
+        Assert.Equal("LegacyV1OnlySecret!", rV1);
+        Assert.True(afterRestart.TryUnprotect(newV2, out string rV2));
+        Assert.Equal("NewSavedPassword!", rV2);
+    }
 }
+

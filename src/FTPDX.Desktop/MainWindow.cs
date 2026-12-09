@@ -24,7 +24,7 @@ namespace FTPDX.Desktop;
 
 public sealed class MainWindow : Window
 {
-    private const string AppVersion = "1.1.6";
+    private const string AppVersion = "1.1.9";
 
     private readonly FtpTransferEngine _engine = new();
     private readonly AppSettings _settings;
@@ -55,9 +55,13 @@ public sealed class MainWindow : Window
     private bool _suppressBookmarkSelect;
     private bool _suppressLanguageSelect;
     private bool _suppressItemCheckEvents;
-    private string _preservedUndecryptedPassword = "";
-    private string _preservedUndecryptedS3Token = "";
-    private string _preservedUndecryptedBookmarkName = "";
+    private string _loadedBookmarkName = "";
+    private string _loadedBookmarkPlainPassword = "";
+    private string _loadedBookmarkEncryptedPassword = "";
+    private bool _loadedBookmarkPasswordDecryptOk = true;
+    private string _loadedBookmarkPlainS3Token = "";
+    private string _loadedBookmarkEncryptedS3Token = "";
+    private bool _loadedBookmarkS3TokenDecryptOk = true;
     private int _remoteLoadSeq;
     private int _connectOpSeq;
 
@@ -1078,9 +1082,13 @@ public sealed class MainWindow : Window
 
         bool pwDecryptOk = BookmarkManager.TryUnprotect(bm.EncryptedPassword, out string decPw);
         bool tokDecryptOk = BookmarkManager.TryUnprotect(bm.EncryptedS3SessionToken, out string decTok);
-        _preservedUndecryptedBookmarkName = (!pwDecryptOk || !tokDecryptOk) ? bm.Name : "";
-        _preservedUndecryptedPassword = !pwDecryptOk ? bm.EncryptedPassword : "";
-        _preservedUndecryptedS3Token = !tokDecryptOk ? bm.EncryptedS3SessionToken : "";
+        _loadedBookmarkName = bm.Name;
+        _loadedBookmarkPlainPassword = decPw;
+        _loadedBookmarkEncryptedPassword = bm.EncryptedPassword ?? "";
+        _loadedBookmarkPasswordDecryptOk = pwDecryptOk;
+        _loadedBookmarkPlainS3Token = decTok;
+        _loadedBookmarkEncryptedS3Token = bm.EncryptedS3SessionToken ?? "";
+        _loadedBookmarkS3TokenDecryptOk = tokDecryptOk;
 
         _txtPass.Text = decPw;
         _chkAllowInvalidCert.IsChecked = bm.AllowInvalidCert;
@@ -1160,30 +1168,39 @@ public sealed class MainWindow : Window
         };
         try
         {
-            // P2-03 (v1.1.3): 認証情報の暗号化も try ブロック内で実行し、キーリングロック時等の例外漏洩を防止する
-            if (string.IsNullOrEmpty(info.Password) &&
-                !string.IsNullOrEmpty(_preservedUndecryptedPassword) &&
-                string.Equals(bm.Name, _preservedUndecryptedBookmarkName, StringComparison.OrdinalIgnoreCase))
-            {
-                bm.EncryptedPassword = _preservedUndecryptedPassword;
-            }
-            else
-            {
-                bm.Password = info.Password;
-            }
+            // P2-03 (v1.1.3) / P2-01 (v1.1.9): 認証情報を変更していない場合は元の暗号文を引き継ぎ、
+            // 不要な再暗号化を回避しつつ暗号化例外も try ブロック内で安全に捕捉する
+            bm.EncryptedPassword = BookmarkManager.ResolveEncryptedSecretForSave(
+                bm.Name,
+                _loadedBookmarkName,
+                info.Password,
+                _loadedBookmarkPlainPassword,
+                _loadedBookmarkEncryptedPassword,
+                _loadedBookmarkPasswordDecryptOk);
 
-            if (string.IsNullOrEmpty(info.S3SessionToken) &&
-                !string.IsNullOrEmpty(_preservedUndecryptedS3Token) &&
-                string.Equals(bm.Name, _preservedUndecryptedBookmarkName, StringComparison.OrdinalIgnoreCase))
-            {
-                bm.EncryptedS3SessionToken = _preservedUndecryptedS3Token;
-            }
-            else
-            {
-                bm.S3SessionToken = info.S3SessionToken;
-            }
+            bm.EncryptedS3SessionToken = BookmarkManager.ResolveEncryptedSecretForSave(
+                bm.Name,
+                _loadedBookmarkName,
+                info.S3SessionToken,
+                _loadedBookmarkPlainS3Token,
+                _loadedBookmarkEncryptedS3Token,
+                _loadedBookmarkS3TokenDecryptOk);
 
             _bookmarks = BookmarkManager.UpsertAtomic(bm);
+            bool keptUndecryptedPw = !_loadedBookmarkPasswordDecryptOk &&
+                                     string.IsNullOrEmpty(info.Password) &&
+                                     string.Equals(bm.EncryptedPassword, _loadedBookmarkEncryptedPassword, StringComparison.Ordinal);
+            bool keptUndecryptedTok = !_loadedBookmarkS3TokenDecryptOk &&
+                                      string.IsNullOrEmpty(info.S3SessionToken) &&
+                                      string.Equals(bm.EncryptedS3SessionToken, _loadedBookmarkEncryptedS3Token, StringComparison.Ordinal);
+            _loadedBookmarkName = bm.Name;
+            _loadedBookmarkPlainPassword = info.Password;
+            _loadedBookmarkEncryptedPassword = bm.EncryptedPassword;
+            _loadedBookmarkPasswordDecryptOk = !keptUndecryptedPw;
+            _loadedBookmarkPlainS3Token = info.S3SessionToken;
+            _loadedBookmarkEncryptedS3Token = bm.EncryptedS3SessionToken;
+            _loadedBookmarkS3TokenDecryptOk = !keptUndecryptedTok;
+
             ApplyBookmarkFilter();
             EnqueueLog($"Bookmark saved: {bm.Name}");
         }
@@ -1204,6 +1221,16 @@ public sealed class MainWindow : Window
         try
         {
             _bookmarks = BookmarkManager.DeleteAtomic(bm.Name);
+            if (string.Equals(bm.Name, _loadedBookmarkName, StringComparison.OrdinalIgnoreCase))
+            {
+                _loadedBookmarkName = "";
+                _loadedBookmarkPlainPassword = "";
+                _loadedBookmarkEncryptedPassword = "";
+                _loadedBookmarkPasswordDecryptOk = true;
+                _loadedBookmarkPlainS3Token = "";
+                _loadedBookmarkEncryptedS3Token = "";
+                _loadedBookmarkS3TokenDecryptOk = true;
+            }
             ApplyBookmarkFilter();
             EnqueueLog($"Bookmark deleted: {bm.Name}");
         }
