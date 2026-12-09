@@ -393,7 +393,14 @@ jobs:
             echo "--- ldd ${bin} ---"
             OUT="$(ldd "${bin}")"
             echo "${OUT}"
-            if echo "${OUT}" | grep -q "not found"; then
+            # libcoreclrtraceptprovider.so は .NET ランタイムの任意 LTTng トレース用プロバイダであり、
+            # liblttng-ust.so.* 非導入環境でも通常動作に不要なため、同項目のみ除外して他すべての欠落を厳格検知する
+            if [[ "$(basename "${bin}")" == "libcoreclrtraceptprovider.so" ]]; then
+              FILTERED_OUT="$(echo "${OUT}" | grep -v 'liblttng-ust\.so' || true)"
+            else
+              FILTERED_OUT="${OUT}"
+            fi
+            if echo "${FILTERED_OUT}" | grep -q "not found"; then
               echo "ERROR: Missing shared library dependency in ${bin}" >&2
               MISSING_DEPS=1
             fi
