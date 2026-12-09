@@ -779,7 +779,94 @@ internal static class HttpStreamTransferHelper
                 idleCts.Dispose();
             }
 
-            return Encoding.UTF8.GetString(ms.GetBuffer(), 0, (int)ms.Length);
+            return DecodeBufferedHttpBodyString(ms.GetBuffer(), (int)ms.Length, response.Content.Headers.ContentType);
+        }
+    }
+
+    /// <summary>
+    /// P2-01 (v0.9.9): 受信済み HTTP 応答バイト列を BOM および Content-Type の charset に従って正しくデコードする。
+    /// ・UTF-8 / UTF-8 BOM / UTF-16 LE / UTF-16 BE / UTF-32 および各種 charset (ISO-8859-1 / Shift_JIS 等) に対応。
+    /// ・BOM バイト列は除去して返すため、XDocument.Parse 等での XML 解析が charset 指定の有無を問わず確実に成功する。
+    /// </summary>
+    internal static string DecodeBufferedHttpBodyString(byte[] bytes, int length, MediaTypeHeaderValue? contentType)
+    {
+        if (bytes == null || length <= 0) return "";
+        int count = Math.Min(length, bytes.Length);
+
+        // 1) BOM 検出を最優先（RFC 2781 / RFC 7303 / XML 1.0 準拠: charset=utf-16 + BE BOM の組合せや UTF-8 BOM 除去も正確に処理）
+        if (count >= 4 && bytes[0] == 0x00 && bytes[1] == 0x00 && bytes[2] == 0xFE && bytes[3] == 0xFF)
+        {
+            return new UTF32Encoding(bigEndian: true, byteOrderMark: false).GetString(bytes, 4, count - 4);
+        }
+        if (count >= 4 && bytes[0] == 0xFF && bytes[1] == 0xFE && bytes[2] == 0x00 && bytes[3] == 0x00)
+        {
+            return new UTF32Encoding(bigEndian: false, byteOrderMark: false).GetString(bytes, 4, count - 4);
+        }
+        if (count >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF)
+        {
+            return Encoding.UTF8.GetString(bytes, 3, count - 3);
+        }
+        if (count >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF)
+        {
+            return Encoding.BigEndianUnicode.GetString(bytes, 2, count - 2);
+        }
+        if (count >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE)
+        {
+            return Encoding.Unicode.GetString(bytes, 2, count - 2);
+        }
+
+        // 2) BOM なしの場合、Content-Type ヘッダーの charset を尊重
+        string? rawCharSet = contentType?.CharSet;
+        if (!string.IsNullOrWhiteSpace(rawCharSet))
+        {
+            string cleanCharSet = rawCharSet.Trim().Trim('"').Trim();
+            if (!string.IsNullOrEmpty(cleanCharSet))
+            {
+                Encoding? enc = TryResolveHttpCharsetEncoding(cleanCharSet);
+                if (enc != null)
+                {
+                    return enc.GetString(bytes, 0, count);
+                }
+            }
+        }
+
+        // 3) BOM・charset ともに未指定でも XML 宣言の先頭パターンから BOM なし UTF-16 XML を検出
+        if (count >= 4 && bytes[0] == 0x00 && bytes[1] == 0x3C && bytes[2] == 0x00 && bytes[3] == 0x3F)
+        {
+            return Encoding.BigEndianUnicode.GetString(bytes, 0, count);
+        }
+        if (count >= 4 && bytes[0] == 0x3C && bytes[1] == 0x00 && bytes[2] == 0x3F && bytes[3] == 0x00)
+        {
+            return Encoding.Unicode.GetString(bytes, 0, count);
+        }
+
+        return Encoding.UTF8.GetString(bytes, 0, count);
+    }
+
+    private static Encoding? TryResolveHttpCharsetEncoding(string charset)
+    {
+        if (charset.Equals("utf-8", StringComparison.OrdinalIgnoreCase) || charset.Equals("utf8", StringComparison.OrdinalIgnoreCase))
+            return Encoding.UTF8;
+        if (charset.Equals("utf-16le", StringComparison.OrdinalIgnoreCase) || charset.Equals("utf-16", StringComparison.OrdinalIgnoreCase))
+            return Encoding.Unicode;
+        if (charset.Equals("utf-16be", StringComparison.OrdinalIgnoreCase))
+            return Encoding.BigEndianUnicode;
+
+        try
+        {
+            return Encoding.GetEncoding(charset);
+        }
+        catch (ArgumentException)
+        {
+            try
+            {
+                Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
+                return Encoding.GetEncoding(charset);
+            }
+            catch
+            {
+                return null;
+            }
         }
     }
 }
@@ -2072,7 +2159,7 @@ internal sealed class WebDavRemoteStorageClient : IRemoteStorageClient
     private HttpRequestMessage CreateRequest(HttpMethod method, Uri uri)
     {
         var req = new HttpRequestMessage(method, uri);
-        req.Headers.UserAgent.ParseAdd("FTPDX/0.9.8");
+        req.Headers.UserAgent.ParseAdd("FTPDX/0.9.9");
         if (_sendPreemptiveBasicAuth && (!string.IsNullOrEmpty(_info.User) || !string.IsNullOrEmpty(_info.Password)))
         {
             string rawCreds = $"{_info.User ?? ""}:{_info.Password ?? ""}";
@@ -3037,7 +3124,7 @@ internal sealed class S3RemoteStorageClient : IRemoteStorageClient
         var http = _http ?? throw new IOException("Amazon S3 に接続されていません。");
         var (uri, canonicalPath) = BuildS3RequestTarget(_endpointHost, _info.Port, _useHttps, bucket, key, _info.S3ForcePathStyle, queryParams);
         using var req = new HttpRequestMessage(method, uri);
-        req.Headers.UserAgent.ParseAdd("FTPDX/0.9.8");
+        req.Headers.UserAgent.ParseAdd("FTPDX/0.9.9");
         if (content != null) req.Content = content;
 
         S3SigV4Signer.SignRequest(
@@ -3634,7 +3721,7 @@ internal sealed class S3RemoteStorageClient : IRemoteStorageClient
             async (content, tok) =>
             {
                 using var req = new HttpRequestMessage(HttpMethod.Put, uri);
-                req.Headers.UserAgent.ParseAdd("FTPDX/0.9.8");
+                req.Headers.UserAgent.ParseAdd("FTPDX/0.9.9");
                 req.Content = content;
                 S3SigV4Signer.SignRequest(
                     req,

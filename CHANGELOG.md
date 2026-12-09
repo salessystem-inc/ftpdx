@@ -1,3 +1,11 @@
+## [v0.9.9] - 2026-12-09
+
+### Fixed & Improved (P2: 1件修正 ＋ xUnit 回帰テスト 334 ケースへ拡充)
+- **【P2-01】HTTP 応答本文の文字コード変換を UTF-8 固定から BOM・`Content-Type` `charset` 準拠の自動判定へ修正 (`RemoteStorageClients.cs`)**:
+  - `HttpStreamTransferHelper.ReadStringWithIdleReadTimeoutAsync` に `DecodeBufferedHttpBodyString` を導入し、既存のアイドルタイムアウト・64 KB 上限・ユーザーキャンセル制御をそのまま維持しつつ、UTF-8・UTF-8 BOM 付き・UTF-16 LE・UTF-16 BE・UTF-32 および各種 `charset`（`ISO-8859-1` / `Shift_JIS` 等）の HTTP 応答を正確に文字列変換するよう修正。
+  - BOM バイト列をデコード前に除去するため、WebDAV（RFC 4918）で UTF-16 や BOM 付き XML を返すサーバーに対しても `XDocument.Parse` がエラーなく解析可能。
+- **【自動回帰テスト拡充】UTF-8 / UTF-8 BOM / UTF-16 LE / UTF-16 BE / ISO-8859-1 の網羅検証テストおよび実ローカル HTTP WebDAV サーバーでの UTF-16 LE/BE `PROPFIND` 結合テストの 2 件を追加（`[Fact]` 223 件 ＋ `[Theory]` 12 メソッド・計 334 実行ケース）**。
+
 ## [v0.9.8] - 2026-12-09
 
 ### Fixed & Improved (P2: 1件修正 — HTTP 通信全体のタイムアウト・キャンセル管理を完全統一 ＋ xUnit 回帰テスト 332 ケースへ拡充)

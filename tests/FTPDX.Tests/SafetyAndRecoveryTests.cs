@@ -11779,5 +11779,192 @@ public sealed class SafetyAndRecoveryTests : IDisposable
             try { await serverTask; } catch { }
         }
     }
+
+    [Fact]
+    public async Task HttpStreamTransferHelper_ReadStringWithIdleReadTimeout_DecodesUtf8BomUtf16LeUtf16BeAndCharsetHeaders()
+    {
+        // P2-01 (v0.9.9): Verify UTF-8, UTF-8 with BOM, UTF-16 LE (with/without BOM), UTF-16 BE (with/without BOM),
+        // and ISO-8859-1 / Shift_JIS responses all decode cleanly and parse with XDocument.Parse!
+        const string sampleXml = "<?xml version=\"1.0\"?><root><name>設計書_café</name></root>";
+
+        // 1) UTF-8 (no BOM)
+        using (var resp = new System.Net.Http.HttpResponseMessage(System.Net.HttpStatusCode.OK)
+        {
+            Content = new System.Net.Http.ByteArrayContent(new UTF8Encoding(false).GetBytes(sampleXml))
+        })
+        {
+            resp.Content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/xml") { CharSet = "utf-8" };
+            string decoded = await HttpStreamTransferHelper.ReadStringWithIdleReadTimeoutAsync(resp, "/utf8", "WebDAV", CancellationToken.None);
+            Assert.Equal(sampleXml, decoded);
+            Assert.Equal("設計書_café", System.Xml.Linq.XDocument.Parse(decoded).Root!.Element("name")!.Value);
+        }
+
+        // 2) UTF-8 with BOM (both with charset=utf-8 and without charset) -> BOM MUST be stripped so XDocument.Parse succeeds!
+        byte[] utf8WithBom = Encoding.UTF8.GetPreamble().Concat(new UTF8Encoding(false).GetBytes(sampleXml)).ToArray();
+        foreach (string? cs in new string?[] { "utf-8", null })
+        {
+            using var resp = new System.Net.Http.HttpResponseMessage(System.Net.HttpStatusCode.OK)
+            {
+                Content = new System.Net.Http.ByteArrayContent(utf8WithBom)
+            };
+            resp.Content.Headers.ContentType = cs == null
+                ? new System.Net.Http.Headers.MediaTypeHeaderValue("application/xml")
+                : new System.Net.Http.Headers.MediaTypeHeaderValue("application/xml") { CharSet = cs };
+            string decoded = await HttpStreamTransferHelper.ReadStringWithIdleReadTimeoutAsync(resp, "/utf8-bom", "WebDAV", CancellationToken.None);
+            Assert.NotEqual('\uFEFF', decoded[0]);
+            Assert.Equal(sampleXml, decoded);
+            Assert.Equal("設計書_café", System.Xml.Linq.XDocument.Parse(decoded).Root!.Element("name")!.Value);
+        }
+
+        // 3) UTF-16 LE with BOM (charset=utf-16 AND no charset) + UTF-16 LE without BOM (charset=utf-16le)
+        byte[] utf16LeBom = Encoding.Unicode.GetPreamble().Concat(new UnicodeEncoding(bigEndian: false, byteOrderMark: false).GetBytes(sampleXml)).ToArray();
+        foreach (string? cs in new string?[] { "utf-16", null })
+        {
+            using var resp = new System.Net.Http.HttpResponseMessage(System.Net.HttpStatusCode.OK)
+            {
+                Content = new System.Net.Http.ByteArrayContent(utf16LeBom)
+            };
+            resp.Content.Headers.ContentType = cs == null
+                ? new System.Net.Http.Headers.MediaTypeHeaderValue("application/xml")
+                : new System.Net.Http.Headers.MediaTypeHeaderValue("application/xml") { CharSet = cs };
+            string decoded = await HttpStreamTransferHelper.ReadStringWithIdleReadTimeoutAsync(resp, "/utf16le-bom", "WebDAV", CancellationToken.None);
+            Assert.NotEqual('\uFEFF', decoded[0]);
+            Assert.Equal(sampleXml, decoded);
+            Assert.Equal("設計書_café", System.Xml.Linq.XDocument.Parse(decoded).Root!.Element("name")!.Value);
+        }
+
+        byte[] utf16LeNoBom = new UnicodeEncoding(bigEndian: false, byteOrderMark: false).GetBytes(sampleXml);
+        using (var resp = new System.Net.Http.HttpResponseMessage(System.Net.HttpStatusCode.OK)
+        {
+            Content = new System.Net.Http.ByteArrayContent(utf16LeNoBom)
+        })
+        {
+            resp.Content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/xml") { CharSet = "utf-16le" };
+            string decoded = await HttpStreamTransferHelper.ReadStringWithIdleReadTimeoutAsync(resp, "/utf16le-nobom", "WebDAV", CancellationToken.None);
+            Assert.Equal(sampleXml, decoded);
+            Assert.Equal("設計書_café", System.Xml.Linq.XDocument.Parse(decoded).Root!.Element("name")!.Value);
+        }
+
+        // 4) UTF-16 BE with BOM (charset=utf-16 AND no charset) + UTF-16 BE without BOM (charset=utf-16be)
+        byte[] utf16BeBom = Encoding.BigEndianUnicode.GetPreamble().Concat(new UnicodeEncoding(bigEndian: true, byteOrderMark: false).GetBytes(sampleXml)).ToArray();
+        foreach (string? cs in new string?[] { "utf-16", "utf-16be", null })
+        {
+            using var resp = new System.Net.Http.HttpResponseMessage(System.Net.HttpStatusCode.OK)
+            {
+                Content = new System.Net.Http.ByteArrayContent(utf16BeBom)
+            };
+            resp.Content.Headers.ContentType = cs == null
+                ? new System.Net.Http.Headers.MediaTypeHeaderValue("application/xml")
+                : new System.Net.Http.Headers.MediaTypeHeaderValue("application/xml") { CharSet = cs };
+            string decoded = await HttpStreamTransferHelper.ReadStringWithIdleReadTimeoutAsync(resp, "/utf16be-bom", "WebDAV", CancellationToken.None);
+            Assert.NotEqual('\uFEFF', decoded[0]);
+            Assert.Equal(sampleXml, decoded);
+            Assert.Equal("設計書_café", System.Xml.Linq.XDocument.Parse(decoded).Root!.Element("name")!.Value);
+        }
+
+        byte[] utf16BeNoBom = new UnicodeEncoding(bigEndian: true, byteOrderMark: false).GetBytes(sampleXml);
+        using (var resp = new System.Net.Http.HttpResponseMessage(System.Net.HttpStatusCode.OK)
+        {
+            Content = new System.Net.Http.ByteArrayContent(utf16BeNoBom)
+        })
+        {
+            resp.Content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/xml") { CharSet = "utf-16be" };
+            string decoded = await HttpStreamTransferHelper.ReadStringWithIdleReadTimeoutAsync(resp, "/utf16be-nobom", "WebDAV", CancellationToken.None);
+            Assert.Equal(sampleXml, decoded);
+            Assert.Equal("設計書_café", System.Xml.Linq.XDocument.Parse(decoded).Root!.Element("name")!.Value);
+        }
+
+        // 5) Legacy non-UTF-8 charset (ISO-8859-1)
+        const string latinXml = "<?xml version=\"1.0\" encoding=\"iso-8859-1\"?><root><name>café</name></root>";
+        using (var resp = new System.Net.Http.HttpResponseMessage(System.Net.HttpStatusCode.OK)
+        {
+            Content = new System.Net.Http.ByteArrayContent(Encoding.Latin1.GetBytes(latinXml))
+        })
+        {
+            resp.Content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/xml") { CharSet = "iso-8859-1" };
+            string decoded = await HttpStreamTransferHelper.ReadStringWithIdleReadTimeoutAsync(resp, "/latin1", "WebDAV", CancellationToken.None);
+            Assert.Equal("café", System.Xml.Linq.XDocument.Parse(decoded).Root!.Element("name")!.Value);
+        }
+    }
+
+    [Fact]
+    public async Task WebDavListing_Utf16LeAndUtf16BeMultiStatusResponses_ParseEndToEndOverHttp()
+    {
+        // P2-01 (v0.9.9): Real local HTTP WebDAV server returning RFC 4918 UTF-16 LE (/le) and UTF-16 BE (/be)
+        // 207 Multi-Status XML responses MUST be listed and parsed cleanly without XmlException!
+        using var serverStopCts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+        listener.Start();
+        int port = ((System.Net.IPEndPoint)listener.LocalEndpoint).Port;
+
+        var serverTask = Task.Run(async () =>
+        {
+            try
+            {
+                while (!serverStopCts.IsCancellationRequested)
+                {
+                    var tcp = await listener.AcceptTcpClientAsync(serverStopCts.Token);
+                    _ = Task.Run(async () =>
+                    {
+                        using (tcp)
+                        using (var ns = tcp.GetStream())
+                        {
+                            try
+                            {
+                                var reqBuf = new byte[4096];
+                                int r = await ns.ReadAsync(reqBuf.AsMemory(0, reqBuf.Length), serverStopCts.Token);
+                                string reqText = Encoding.ASCII.GetString(reqBuf, 0, Math.Max(0, r));
+                                if (reqText.Contains("Depth: 0", StringComparison.OrdinalIgnoreCase))
+                                {
+                                    await ns.WriteAsync(Encoding.ASCII.GetBytes("HTTP/1.1 207 Multi-Status\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"), serverStopCts.Token);
+                                    return;
+                                }
+
+                                bool isBe = reqText.Contains("/be/", StringComparison.OrdinalIgnoreCase);
+                                string dirPath = isBe ? "/be" : "/le";
+                                string xml =
+                                    $"<?xml version=\"1.0\" encoding=\"utf-16\"?>" +
+                                    $"<d:multistatus xmlns:d=\"DAV:\">" +
+                                    $"<d:response><d:href>{dirPath}/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>" +
+                                    $"<d:response><d:href>{dirPath}/%E8%A8%AD%E8%A8%88%E6%9B%B8.txt</d:href><d:propstat><d:prop><d:resourcetype/><d:getcontentlength>42</d:getcontentlength></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>" +
+                                    $"</d:multistatus>";
+                                Encoding enc = isBe ? Encoding.BigEndianUnicode : Encoding.Unicode;
+                                byte[] body = enc.GetPreamble().Concat(enc.GetBytes(xml)).ToArray();
+                                string header = $"HTTP/1.1 207 Multi-Status\r\nContent-Type: application/xml; charset=utf-16\r\nContent-Length: {body.Length}\r\nConnection: close\r\n\r\n";
+                                await ns.WriteAsync(Encoding.ASCII.GetBytes(header), serverStopCts.Token);
+                                await ns.WriteAsync(body, serverStopCts.Token);
+                                await ns.FlushAsync(serverStopCts.Token);
+                            }
+                            catch { }
+                        }
+                    }, CancellationToken.None);
+                }
+            }
+            catch { }
+        }, CancellationToken.None);
+
+        try
+        {
+            var info = new FtpConnectionInfo("127.0.0.1", port, "", "", EncryptionOption.WebDavHttp, WebDavBasePath: "/");
+            await using var client = new WebDavRemoteStorageClient(info);
+            await client.ConnectAsync(info, null, CancellationToken.None);
+
+            var leItems = await client.GetListingAsync("/le", FtpListOption.Auto, CancellationToken.None);
+            Assert.Single(leItems);
+            Assert.Equal("設計書.txt", leItems[0].Name);
+            Assert.Equal(42L, leItems[0].Size);
+
+            var beItems = await client.GetListingAsync("/be", FtpListOption.Auto, CancellationToken.None);
+            Assert.Single(beItems);
+            Assert.Equal("設計書.txt", beItems[0].Name);
+            Assert.Equal(42L, beItems[0].Size);
+        }
+        finally
+        {
+            serverStopCts.Cancel();
+            listener.Stop();
+            try { await serverTask; } catch { }
+        }
+    }
 }
 

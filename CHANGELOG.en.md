@@ -1,3 +1,11 @@
+## [v0.9.9] - 2026-12-09
+
+### Fixed & Improved (P2-01 Fix + 334 xUnit Test Cases)
+- **[P2-01] Replaced hardcoded UTF-8 HTTP body decoding with BOM- and `Content-Type` `charset`-aware decoding (`RemoteStorageClients.cs`)**:
+  - Added `HttpStreamTransferHelper.DecodeBufferedHttpBodyString` inside `ReadStringWithIdleReadTimeoutAsync`, preserving all idle timeout, 64 KB error cap, and user-cancellation guarantees while accurately decoding UTF-8, UTF-8 with BOM, UTF-16 LE, UTF-16 BE, UTF-32, and explicit HTTP `charset` headers (e.g., `iso-8859-1`, `shift_jis`).
+  - Stripped BOM bytes cleanly prior to XML parsing so RFC 4918 WebDAV servers returning UTF-16 or BOM-prefixed XML work reliably.
+- **[Tests]** Added 2 `[Fact]` tests covering UTF-8, UTF-8 BOM, UTF-16 LE, UTF-16 BE, ISO-8859-1, and end-to-end local HTTP WebDAV UTF-16 LE/BE `PROPFIND` listings (bringing `SafetyAndRecoveryTests.cs` to 223 `[Fact]` + 12 `[Theory]` = 334 test cases).
+
 ## [v0.9.8] - 2026-12-09
 
 ### Fixed & Improved (P2-01 Fix — Unified HTTP Timeout & Cancellation Handling Across WebDAV & S3 + 332 xUnit Test Cases)
