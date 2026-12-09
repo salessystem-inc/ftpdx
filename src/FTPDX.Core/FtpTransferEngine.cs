@@ -457,6 +457,143 @@ internal sealed class DownloadOwnershipWalRecord
 /// 大文字小文字差異（/App vs /app）や Windows 非対応文字のハッシュ変換衝突（/data:a vs /data_a_4abbbad1）で
 /// 異なるリモートフォルダが同じローカルフォルダへ統合されるのを防止するマッパー。
 /// </summary>
+/// <summary>
+/// P1-01 (v1.1.2): アップロード・プレビュー実行時のセッションおよびリモート保存先の一致を厳密検証するガード。
+/// 確認ダイアログ表示中に一覧更新や再接続が発生しても、確認時と異なる接続先・フォルダへ送信することを完全に防止する。
+/// </summary>
+public static class TransferSessionGuard
+{
+    public static bool CanProceedWithConfirmedTarget(
+        bool isRemoteViewBoundToActiveSession,
+        string expectedSessionId,
+        string currentSessionId,
+        string expectedRemotePath,
+        string currentRemotePath)
+    {
+        if (!isRemoteViewBoundToActiveSession) return false;
+        if (string.IsNullOrWhiteSpace(expectedSessionId) || string.IsNullOrWhiteSpace(currentSessionId)) return false;
+        if (!string.Equals(expectedSessionId, currentSessionId, StringComparison.Ordinal)) return false;
+        if (string.IsNullOrWhiteSpace(expectedRemotePath) || string.IsNullOrWhiteSpace(currentRemotePath)) return false;
+        return string.Equals(
+            FtpTransferEngine.ValidateExactRemotePath(expectedRemotePath),
+            FtpTransferEngine.ValidateExactRemotePath(currentRemotePath),
+            StringComparison.Ordinal);
+    }
+}
+
+/// <summary>
+/// P1-02 (v1.1.2): アップロード前バックアップが ON のとき、保存先フォルダが未設定・不正・リパースポイントの場合は
+/// 決して「バックアップなし (null)」へ変換せず必ず拒否する厳格バリデータ。
+/// </summary>
+public static class UploadBackupConfigValidator
+{
+    public static bool TryValidate(
+        bool backupEnabled,
+        string? rawBackupDir,
+        string siteLabel,
+        out UploadBackupConfig? config,
+        out string errorReason)
+    {
+        config = null;
+        errorReason = "";
+        if (!backupEnabled)
+        {
+            return true;
+        }
+
+        string trimmed = (rawBackupDir ?? "").Trim();
+        if (string.IsNullOrWhiteSpace(trimmed))
+        {
+            errorReason = "backup.dir_required";
+            return false;
+        }
+
+        try
+        {
+            string fullDir = Path.GetFullPath(trimmed);
+            FtpTransferEngine.ValidateNoReparsePointFromRoot(fullDir);
+            Directory.CreateDirectory(fullDir);
+            string safeSite = string.IsNullOrWhiteSpace(siteLabel) ? "site" : siteLabel.Trim();
+            config = new UploadBackupConfig(fullDir, safeSite, AbortOnBackupFailure: true);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            errorReason = ex.Message;
+            return false;
+        }
+    }
+}
+
+/// <summary>
+/// P2-11 (v1.1.2): 大量ダウンロードの計画段階（プレビュー・衝突解決）で親フォルダの列挙結果をキャッシュし、
+/// 同一フォルダへの数千ファイル保存時に O(N^2) のディレクトリ列挙が発生することを防ぐキャッシュ。
+/// コミット直前の実ディスク検証ではキャッシュを使わずライブ確認を維持する。
+/// </summary>
+internal sealed class DirectoryEntryLookupCache
+{
+    private sealed record CachedEntries(
+        Dictionary<string, string> DirectoriesByLower,
+        Dictionary<string, string> FilesByLower);
+
+    private readonly Dictionary<string, CachedEntries> _cache = new(StringComparer.OrdinalIgnoreCase);
+
+    internal int DiskEnumerationCount { get; private set; }
+
+    private CachedEntries? GetOrLoad(string dirPath)
+    {
+        if (string.IsNullOrWhiteSpace(dirPath)) return null;
+        string norm = DownloadPathOwnershipMap.NormalizeLocalKey(dirPath);
+        if (_cache.TryGetValue(norm, out var existing))
+        {
+            return existing;
+        }
+
+        if (!Directory.Exists(dirPath)) return null;
+
+        DiskEnumerationCount++;
+        var dirs = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var files = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            foreach (string d in Directory.EnumerateDirectories(dirPath))
+            {
+                string? name = Path.GetFileName(d);
+                if (!string.IsNullOrEmpty(name)) dirs.TryAdd(name, name);
+            }
+            foreach (string f in Directory.EnumerateFiles(dirPath))
+            {
+                string? name = Path.GetFileName(f);
+                if (!string.IsNullOrEmpty(name)) files.TryAdd(name, name);
+            }
+        }
+        catch
+        {
+            return null;
+        }
+
+        var loaded = new CachedEntries(dirs, files);
+        _cache[norm] = loaded;
+        return loaded;
+    }
+
+    public bool TryGetActualDirectoryNameCaseInsensitive(string parentDir, string expectedLeaf, out string? actualName)
+    {
+        actualName = null;
+        var entries = GetOrLoad(parentDir);
+        if (entries == null) return false;
+        return entries.DirectoriesByLower.TryGetValue(expectedLeaf, out actualName);
+    }
+
+    public bool TryGetActualFileNameCaseInsensitive(string parentDir, string expectedLeaf, out string? actualName)
+    {
+        actualName = null;
+        var entries = GetOrLoad(parentDir);
+        if (entries == null) return false;
+        return entries.FilesByLower.TryGetValue(expectedLeaf, out actualName);
+    }
+}
+
 public sealed class RemoteDirectoryLocalPathMapper
 {
     private readonly string _baseDir;
@@ -494,7 +631,8 @@ public sealed class RemoteDirectoryLocalPathMapper
         out bool dirWasRenamed,
         DownloadOwnershipIndex? ownershipIndex = null,
         bool checkDiskCaseConflict = false,
-        string? remoteDirPrefixBase = null)
+        string? remoteDirPrefixBase = null,
+        DirectoryEntryLookupCache? dirLookupCache = null)
     {
         dirWasRenamed = false;
         var invalidChars = PlatformServices.PathService.GetPortableInvalidFileNameChars();
@@ -587,23 +725,39 @@ public sealed class RemoteDirectoryLocalPathMapper
                     return true;
                 }
 
-                if (checkDiskCaseConflict && Directory.Exists(currentLocalDir))
+                if (checkDiskCaseConflict)
                 {
-                    var ciOpts = new EnumerationOptions { MatchCasing = MatchCasing.CaseInsensitive };
-                    string? actualDirOnDisk = Directory.EnumerateDirectories(currentLocalDir, expectedLeaf, ciOpts)
-                        .Select(Path.GetFileName)
-                        .FirstOrDefault(n => string.Equals(n, expectedLeaf, StringComparison.OrdinalIgnoreCase));
-                    if (!string.IsNullOrEmpty(actualDirOnDisk) &&
-                        !string.Equals(actualDirOnDisk, expectedLeaf, StringComparison.Ordinal))
+                    if (dirLookupCache != null)
                     {
-                        return true;
+                        if (dirLookupCache.TryGetActualDirectoryNameCaseInsensitive(currentLocalDir, expectedLeaf, out string? actualDir) &&
+                            !string.IsNullOrEmpty(actualDir) &&
+                            !string.Equals(actualDir, expectedLeaf, StringComparison.Ordinal))
+                        {
+                            return true;
+                        }
+                        if (dirLookupCache.TryGetActualFileNameCaseInsensitive(currentLocalDir, expectedLeaf, out _))
+                        {
+                            return true;
+                        }
                     }
-                    bool caseInsensitiveFileExists = Directory.EnumerateFiles(currentLocalDir, expectedLeaf, ciOpts)
-                        .Select(Path.GetFileName)
-                        .Any(n => string.Equals(n, expectedLeaf, StringComparison.OrdinalIgnoreCase));
-                    if (caseInsensitiveFileExists)
+                    else if (Directory.Exists(currentLocalDir))
                     {
-                        return true;
+                        var ciOpts = new EnumerationOptions { MatchCasing = MatchCasing.CaseInsensitive };
+                        string? actualDirOnDisk = Directory.EnumerateDirectories(currentLocalDir, expectedLeaf, ciOpts)
+                            .Select(Path.GetFileName)
+                            .FirstOrDefault(n => string.Equals(n, expectedLeaf, StringComparison.OrdinalIgnoreCase));
+                        if (!string.IsNullOrEmpty(actualDirOnDisk) &&
+                            !string.Equals(actualDirOnDisk, expectedLeaf, StringComparison.Ordinal))
+                        {
+                            return true;
+                        }
+                        bool caseInsensitiveFileExists = Directory.EnumerateFiles(currentLocalDir, expectedLeaf, ciOpts)
+                            .Select(Path.GetFileName)
+                            .Any(n => string.Equals(n, expectedLeaf, StringComparison.OrdinalIgnoreCase));
+                        if (caseInsensitiveFileExists)
+                        {
+                            return true;
+                        }
                     }
                 }
 
@@ -6340,6 +6494,36 @@ public class FtpTransferEngine : IAsyncDisposable
     /// アップロード対象のプレビューを最上位階層ベースで構築する（実際の転送は行わない）。
     /// P1-03: ユーザー選択時のファイル／フォルダ種別を厳格に維持し、探索前に種類が変わっていた場合は停止する。
     /// </summary>
+    /// <summary>
+    /// P2-02 (v1.1.2): 大文字・小文字を区別するファイルシステム（Linux ext4 等）では App.js と app.js を
+    /// 別々の送信対象として保持し、非区別ボリューム（Windows / 標準 macOS APFS）のみ大小文字無視で重複排除する。
+    /// </summary>
+    internal static List<LocalSelectionTarget> DeduplicateLocalSelectionTargets(IEnumerable<LocalSelectionTarget> localTargets)
+    {
+        var result = new List<LocalSelectionTarget>();
+        var seenCaseSensitive = new HashSet<string>(StringComparer.Ordinal);
+        var seenCaseInsensitive = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var t in localTargets)
+        {
+            if (string.IsNullOrWhiteSpace(t.LocalPath)) continue;
+            string? parentDir = Path.GetDirectoryName(t.LocalPath);
+            bool isCaseSensitive = !OperatingSystem.IsWindows() &&
+                !string.IsNullOrWhiteSpace(parentDir) &&
+                PlatformServices.PathService.IsDirectoryCaseSensitive(parentDir);
+
+            if (isCaseSensitive)
+            {
+                if (seenCaseSensitive.Add(t.LocalPath)) result.Add(t);
+            }
+            else
+            {
+                if (seenCaseInsensitive.Add(t.LocalPath)) result.Add(t);
+            }
+        }
+        return result;
+    }
+
     public static Task<TransferPreviewResult> BuildUploadPreviewAsync(
         IEnumerable<LocalSelectionTarget> localTargets,
         string remoteBaseDir,
@@ -6348,11 +6532,7 @@ public class FtpTransferEngine : IAsyncDisposable
         FtpConnectionInfo? activeConn = null,
         string activeSessionId = "")
     {
-        var targetList = localTargets
-            .Where(t => !string.IsNullOrWhiteSpace(t.LocalPath))
-            .GroupBy(t => t.LocalPath, StringComparer.OrdinalIgnoreCase)
-            .Select(g => g.First())
-            .ToList();
+        var targetList = DeduplicateLocalSelectionTargets(localTargets);
         return Task.Run(() =>
         {
             var topEntries = new List<PreviewTopEntry>();
@@ -6528,6 +6708,7 @@ public class FtpTransferEngine : IAsyncDisposable
         var globalSeenRemote = new HashSet<string>(StringComparer.Ordinal);
         var usedLocalPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var previewDirMapper = new RemoteDirectoryLocalPathMapper(localBaseDir);
+        var previewDirLookupCache = new DirectoryEntryLookupCache();
         int totalSkip = 0;
 
         log(filterEnabled
@@ -6558,14 +6739,15 @@ public class FtpTransferEngine : IAsyncDisposable
                             string canonicalTargetNorm = ToCanonicalRemotePath(connSnapshot, targetNorm);
                             string expectedSourceKey = DownloadPathOwnershipMap.BuildSourceKey(resourceKey, canonicalTargetNorm);
                             string mappedCand = ApplyBatchDirectoryMapperToDownloadCandidate(
-                                localBaseDir, targetLocalDest, targetNorm, resourceKey, previewDirMapper, ownershipIndex, out bool dirMapped, GetCanonicalRemotePrefixBase(connSnapshot));
+                                localBaseDir, targetLocalDest, targetNorm, resourceKey, previewDirMapper, ownershipIndex, out bool dirMapped, GetCanonicalRemotePrefixBase(connSnapshot), previewDirLookupCache);
                             string diskSafe = ResolveDownloadLocalPathWithOwnershipMap(
                                 localBaseDir,
                                 mappedCand,
                                 targetNorm,
                                 expectedSourceKey,
                                 targetWasTransformed || dirMapped,
-                                ownershipIndex);
+                                ownershipIndex,
+                                dirLookupCache: previewDirLookupCache);
                             string uniqueLocal = EnsureUniqueLocalPath(diskSafe, usedLocalPaths, log, targetNorm, out bool wasBatchAliased, ownershipIndex, expectedSourceKey, previewDirMapper);
                             bool isAlias = targetWasTransformed || wasBatchAliased ||
                                 !string.Equals(DownloadPathOwnershipMap.NormalizeLocalKey(uniqueLocal), DownloadPathOwnershipMap.NormalizeLocalKey(targetLocalDest), StringComparison.OrdinalIgnoreCase);
@@ -6648,9 +6830,9 @@ public class FtpTransferEngine : IAsyncDisposable
                     string expectedSourceKey = DownloadPathOwnershipMap.BuildSourceKey(resourceKey, canonicalJobRemote);
                     string rawNormal = BuildSafeLocalPath(localBaseDir, j.RemotePath, out bool wasSanitized);
                     string mappedCand = ApplyBatchDirectoryMapperToDownloadCandidate(
-                        localBaseDir, j.LocalPath, j.RemotePath, resourceKey, previewDirMapper, ownershipIndex, out bool dirMapped, GetCanonicalRemotePrefixBase(connSnapshot));
+                        localBaseDir, j.LocalPath, j.RemotePath, resourceKey, previewDirMapper, ownershipIndex, out bool dirMapped, GetCanonicalRemotePrefixBase(connSnapshot), previewDirLookupCache);
                     string diskSafe = ResolveDownloadLocalPathWithOwnershipMap(
-                        localBaseDir, mappedCand, j.RemotePath, expectedSourceKey, wasSanitized || dirMapped, ownershipIndex);
+                        localBaseDir, mappedCand, j.RemotePath, expectedSourceKey, wasSanitized || dirMapped, ownershipIndex, dirLookupCache: previewDirLookupCache);
                     string uniqueLocal = EnsureUniqueLocalPath(diskSafe, usedLocalPaths, log, j.RemotePath, out bool wasBatchAliased, ownershipIndex, expectedSourceKey, previewDirMapper);
                     bool isAlias = j.IsCollisionAlias || wasSanitized || wasBatchAliased ||
                         !string.Equals(DownloadPathOwnershipMap.NormalizeLocalKey(uniqueLocal), DownloadPathOwnershipMap.NormalizeLocalKey(rawNormal), StringComparison.OrdinalIgnoreCase);
@@ -7454,11 +7636,7 @@ public class FtpTransferEngine : IAsyncDisposable
         string sessionId = _activeSessionId;
         string siteKey = BuildSiteKey(connInfoSnapshot);
 
-        var rawTargets = localTargets
-            .Where(t => !string.IsNullOrWhiteSpace(t.LocalPath))
-            .GroupBy(t => t.LocalPath, StringComparer.OrdinalIgnoreCase)
-            .Select(g => g.First())
-            .ToList();
+        var rawTargets = DeduplicateLocalSelectionTargets(localTargets);
 
         // P2-06: 種類不明(IsTypeUnknown)のドラッグ＆ドロップ対象は、送信範囲が確定した段階で明示承認を取得してから探索へ進める
         var preDeferredErrors = new List<FailedTransferItem>();
@@ -11800,7 +11978,8 @@ public class FtpTransferEngine : IAsyncDisposable
         DownloadOwnershipIndex? ownershipIndex,
         bool candidateExistedBeforeDownload = true,
         ICollection<string>? detectedExternalConflictPaths = null,
-        IReadOnlySet<string>? preexistingLocalPathsAtStart = null)
+        IReadOnlySet<string>? preexistingLocalPathsAtStart = null,
+        DirectoryEntryLookupCache? dirLookupCache = null)
     {
         if (string.IsNullOrWhiteSpace(candidateLocalPath))
         {
@@ -11899,7 +12078,20 @@ public class FtpTransferEngine : IAsyncDisposable
                 {
                     return true;
                 }
-                if (Directory.Exists(currentDir))
+                if (dirLookupCache != null)
+                {
+                    if (dirLookupCache.TryGetActualDirectoryNameCaseInsensitive(currentDir, expectedLeaf, out string? actualDir) &&
+                        !string.IsNullOrEmpty(actualDir) &&
+                        !string.Equals(actualDir, expectedLeaf, StringComparison.Ordinal))
+                    {
+                        return true;
+                    }
+                    if (dirLookupCache.TryGetActualFileNameCaseInsensitive(currentDir, expectedLeaf, out _))
+                    {
+                        return true;
+                    }
+                }
+                else if (Directory.Exists(currentDir))
                 {
                     var ciOpts = new EnumerationOptions { MatchCasing = MatchCasing.CaseInsensitive };
                     string? actualDirOnDisk = Directory.EnumerateDirectories(currentDir, expectedLeaf, ciOpts)
@@ -12021,14 +12213,24 @@ public class FtpTransferEngine : IAsyncDisposable
             }
             string? checkParentDir = Path.GetDirectoryName(pathToTest);
             string checkLeafName = Path.GetFileName(pathToTest);
-            if (!string.IsNullOrEmpty(checkParentDir) && !string.IsNullOrEmpty(checkLeafName) && Directory.Exists(checkParentDir))
+            if (!string.IsNullOrEmpty(checkParentDir) && !string.IsNullOrEmpty(checkLeafName))
             {
-                var ciOpts = new EnumerationOptions { MatchCasing = MatchCasing.CaseInsensitive };
-                if (Directory.EnumerateDirectories(checkParentDir, checkLeafName, ciOpts)
-                    .Select(Path.GetFileName)
-                    .Any(n => string.Equals(n, checkLeafName, StringComparison.OrdinalIgnoreCase)))
+                if (dirLookupCache != null)
                 {
-                    return true;
+                    if (dirLookupCache.TryGetActualDirectoryNameCaseInsensitive(checkParentDir, checkLeafName, out _))
+                    {
+                        return true;
+                    }
+                }
+                else if (Directory.Exists(checkParentDir))
+                {
+                    var ciOpts = new EnumerationOptions { MatchCasing = MatchCasing.CaseInsensitive };
+                    if (Directory.EnumerateDirectories(checkParentDir, checkLeafName, ciOpts)
+                        .Select(Path.GetFileName)
+                        .Any(n => string.Equals(n, checkLeafName, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        return true;
+                    }
                 }
             }
             if (ownershipMap != null && ownershipMap.TryGetValue(normKey, out var entry))
@@ -12083,11 +12285,19 @@ public class FtpTransferEngine : IAsyncDisposable
             // 大文字・小文字のみ異なる別ファイルなら衝突
             string? pDir = Path.GetDirectoryName(pathToTest);
             string fName = Path.GetFileName(pathToTest);
-            if (!string.IsNullOrEmpty(pDir) && Directory.Exists(pDir))
+            if (!string.IsNullOrEmpty(pDir))
             {
-                string? actualOnDisk = Directory.EnumerateFiles(pDir, fName, new EnumerationOptions { MatchCasing = MatchCasing.CaseInsensitive })
-                    .Select(Path.GetFileName)
-                    .FirstOrDefault(n => string.Equals(n, fName, StringComparison.OrdinalIgnoreCase));
+                string? actualOnDisk = null;
+                if (dirLookupCache != null)
+                {
+                    dirLookupCache.TryGetActualFileNameCaseInsensitive(pDir, fName, out actualOnDisk);
+                }
+                else if (Directory.Exists(pDir))
+                {
+                    actualOnDisk = Directory.EnumerateFiles(pDir, fName, new EnumerationOptions { MatchCasing = MatchCasing.CaseInsensitive })
+                        .Select(Path.GetFileName)
+                        .FirstOrDefault(n => string.Equals(n, fName, StringComparison.OrdinalIgnoreCase));
+                }
                 if (!string.IsNullOrEmpty(actualOnDisk) &&
                     !string.Equals(actualOnDisk, fName, StringComparison.Ordinal))
                 {
@@ -12208,7 +12418,8 @@ public class FtpTransferEngine : IAsyncDisposable
         RemoteDirectoryLocalPathMapper dirMapper,
         DownloadOwnershipIndex? ownershipIndex,
         out bool dirWasRenamed,
-        string? remoteDirPrefixBase = null)
+        string? remoteDirPrefixBase = null,
+        DirectoryEntryLookupCache? dirLookupCache = null)
     {
         dirWasRenamed = false;
         if (string.IsNullOrWhiteSpace(baseDir) || string.IsNullOrWhiteSpace(candidateLocalPath))
@@ -12240,7 +12451,7 @@ public class FtpTransferEngine : IAsyncDisposable
         }
 
         string mappedDir = dirMapper.ResolveLocalDirectoryForRemoteFile(
-            remoteFullPath, resourceKey, out dirWasRenamed, ownershipIndex, checkDiskCaseConflict: true, remoteDirPrefixBase);
+            remoteFullPath, resourceKey, out dirWasRenamed, ownershipIndex, checkDiskCaseConflict: true, remoteDirPrefixBase, dirLookupCache);
         return Path.Combine(mappedDir, localSegs[^1]);
     }
 
@@ -12249,13 +12460,15 @@ public class FtpTransferEngine : IAsyncDisposable
         Action<string>? log,
         string resourceKey = "",
         DownloadOwnershipIndex? sharedOwnershipIndex = null,
-        FtpConnectionInfo? connInfo = null)
+        FtpConnectionInfo? connInfo = null,
+        DirectoryEntryLookupCache? sharedDirLookupCache = null)
     {
         var seenRemote = new HashSet<string>(StringComparer.Ordinal);
         var usedLocal = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var dirMappersByBase = new Dictionary<string, RemoteDirectoryLocalPathMapper>(StringComparer.OrdinalIgnoreCase);
         var resolved = new List<TransferJob>(jobs.Count);
         var ownershipIndex = sharedOwnershipIndex ?? (jobs.Count > 0 ? DownloadPathOwnershipMap.LoadSnapshotIndexStrict() : null);
+        var dirLookupCache = sharedDirLookupCache ?? new DirectoryEntryLookupCache();
         string prefixBase = GetCanonicalRemotePrefixBase(connInfo);
 
         foreach (var j in jobs)
@@ -12275,9 +12488,9 @@ public class FtpTransferEngine : IAsyncDisposable
             string canonicalJobRemote = connInfo != null ? ToCanonicalRemotePath(connInfo, j.RemotePath) : j.RemotePath;
             string expectedSourceKey = DownloadPathOwnershipMap.BuildSourceKey(resourceKey, canonicalJobRemote);
             string mappedCand = ApplyBatchDirectoryMapperToDownloadCandidate(
-                baseDir, j.LocalPath, j.RemotePath, resourceKey, dirMapper, ownershipIndex, out bool dirMapped, prefixBase);
+                baseDir, j.LocalPath, j.RemotePath, resourceKey, dirMapper, ownershipIndex, out bool dirMapped, prefixBase, dirLookupCache);
             string diskSafe = ResolveDownloadLocalPathWithOwnershipMap(
-                baseDir, mappedCand, j.RemotePath, expectedSourceKey, wasTransformed || dirMapped, ownershipIndex);
+                baseDir, mappedCand, j.RemotePath, expectedSourceKey, wasTransformed || dirMapped, ownershipIndex, dirLookupCache: dirLookupCache);
             string safeLocal = EnsureUniqueLocalPath(diskSafe, usedLocal, log, j.RemotePath, out bool wasBatchAliased, ownershipIndex, expectedSourceKey, dirMapper);
             bool isAlias = j.IsCollisionAlias || wasTransformed || dirMapped || wasBatchAliased ||
                 !string.Equals(DownloadPathOwnershipMap.NormalizeLocalKey(safeLocal), DownloadPathOwnershipMap.NormalizeLocalKey(rawNormal), StringComparison.OrdinalIgnoreCase);

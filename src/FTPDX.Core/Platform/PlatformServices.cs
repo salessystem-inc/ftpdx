@@ -4,7 +4,10 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
+using System.Text.Json;
+using System.Threading.Tasks;
 using System.Security;
 using System.Security.Cryptography;
 using System.Text;
@@ -29,6 +32,16 @@ public interface ISecretProtector
 {
     string Protect(string plainText);
     string Unprotect(string protectedText);
+    bool TryUnprotect(string protectedText, out string plainText)
+    {
+        if (string.IsNullOrEmpty(protectedText))
+        {
+            plainText = "";
+            return true;
+        }
+        plainText = Unprotect(protectedText);
+        return !string.IsNullOrEmpty(plainText);
+    }
 }
 
 public interface IPlatformPathService
@@ -437,26 +450,32 @@ public sealed class WindowsDpapiSecretProtector : ISecretProtector
         return Convert.ToBase64String(encrypted);
     }
 
-    public string Unprotect(string protectedText)
+    public bool TryUnprotect(string protectedText, out string plainText)
     {
-        if (string.IsNullOrEmpty(protectedText)) return "";
-        if (!OperatingSystem.IsWindows()) return "";
-        if (protectedText.StartsWith(UnixAesGcmSecretProtector.FormatPrefix, StringComparison.Ordinal))
+        plainText = "";
+        if (string.IsNullOrEmpty(protectedText)) return true;
+        if (!OperatingSystem.IsWindows()) return false;
+        if (protectedText.StartsWith(UnixAesGcmSecretProtector.FormatPrefixV1, StringComparison.Ordinal) ||
+            protectedText.StartsWith(UnixAesGcmSecretProtector.FormatPrefixV2, StringComparison.Ordinal))
         {
-            // 他OS形式で暗号化されたブックマークが持ち込まれた場合は安全に空文字を返す
-            return "";
+            // 他OS形式で暗号化されたブックマークが持ち込まれた場合は安全に復号失敗を返す
+            return false;
         }
         try
         {
             byte[] encrypted = Convert.FromBase64String(protectedText);
             byte[] decrypted = UnprotectWindows(encrypted);
-            return Encoding.UTF8.GetString(decrypted);
+            plainText = Encoding.UTF8.GetString(decrypted);
+            return true;
         }
         catch
         {
-            return "";
+            return false;
         }
     }
+
+    public string Unprotect(string protectedText)
+        => TryUnprotect(protectedText, out string plain) ? plain : "";
 
     [SupportedOSPlatform("windows")]
     private static byte[] ProtectWindows(byte[] data)
@@ -468,27 +487,51 @@ public sealed class WindowsDpapiSecretProtector : ISecretProtector
 }
 
 /// <summary>
-/// macOS (Keychain) / Linux (libsecret / Secret Service) 向け AES-256-GCM 秘密情報保護。
-/// ・256-bit マスター鍵 1 本のみを OS キーリングへ格納し、個別パスワードはインプロセスで AES-256-GCM 暗号化する（Keychain プロンプト連発を防止）。
-/// ・ヘッドレス環境やキーリング不在環境では 0700 ディレクトリ内の 0600 ユーザー専用鍵ファイルへ安全フォールバックし、平文保存は一切行わない。
-/// ・明示的なユーザーマスターパスワード指定 (PBKDF2-SHA256) にも対応。
+/// macOS (Keychain Security.framework) / Linux (libsecret Secret Service) 向け AES-256-GCM 秘密情報保護。
+/// ・P1-03 (v1.1.2):
+///   - 暗号文に鍵ソースと鍵IDを明示付与 (enc:v2:&lt;source&gt;:&lt;keyId8&gt;:&lt;base64&gt;) し、v1 形式とも後方互換を維持。
+///   - 初回鍵生成・保存を CrossProcessLock でプロセス間直列化し、複数プロセス同時起動時の鍵上書きを完全に防止。
+///   - 利用中の鍵ソースを .master.meta に永続化し、OS キーリング可否変動による無言の鍵切替を防止。
+///   - TryUnprotect で復号成否を明示返却し、復号失敗時に既存暗号文を消去せず利用者へ通知可能にする。
+/// ・P2-07 (v1.1.2): 外部鍵保管ツール実行は stdout/stderr 読み取りを含む全体を単一タイムアウトで制限。
+/// ・P2-08 (v1.1.2): macOS Keychain は Security.framework のネイティブ API を直接 P/Invoke し、子プロセス起動引数に鍵を一切渡さない。
 /// </summary>
 public sealed class UnixAesGcmSecretProtector : ISecretProtector
 {
     public const string FormatPrefix = "enc:v1:aesgcm:";
+    public const string FormatPrefixV1 = FormatPrefix;
+    public const string FormatPrefixV2 = "enc:v2:";
+
+    public const string SourceKeychain = "kc";
+    public const string SourceSecretService = "ss";
+    public const string SourceKeyFile = "kf";
+    public const string SourceMasterPassword = "mp";
+
     private const int NonceSize = 12;
     private const int TagSize = 16;
     private const int KeySize = 32;
     private const int Pbkdf2Iterations = 310_000;
-    private static readonly byte[] AssociatedData = Encoding.UTF8.GetBytes("FTPDX.Secret.v1");
+    private static readonly byte[] AssociatedDataV1 = Encoding.UTF8.GetBytes("FTPDX.Secret.v1");
+    private static readonly byte[] AssociatedDataV2 = Encoding.UTF8.GetBytes("FTPDX.Secret.v2");
+
+    private sealed class MasterKeyMeta
+    {
+        public string Source { get; set; } = "";
+        public string KeyId { get; set; } = "";
+    }
 
     private readonly object _keySync = new();
     private byte[]? _cachedMasterKey;
-    private string? _cachedKeySourceDir;
+    private string? _cachedKeySource;
+    private string? _cachedKeyId;
+    private string? _cachedKeyDir;
     private string? _masterPassword;
 
     internal string? KeyDirectoryOverrideForTest { get; set; }
     internal bool DisableOsKeyringForTest { get; set; }
+    internal Func<byte[]?>? TestKeyringLoadOverride { get; set; }
+    internal Func<byte[], bool>? TestKeyringStoreOverride { get; set; }
+    internal string? TestKeyringSourceCodeOverride { get; set; }
 
     public void ConfigureMasterPassword(string? password)
     {
@@ -514,13 +557,18 @@ public sealed class UnixAesGcmSecretProtector : ISecretProtector
             CryptographicOperations.ZeroMemory(_cachedMasterKey);
             _cachedMasterKey = null;
         }
-        _cachedKeySourceDir = null;
+        _cachedKeySource = null;
+        _cachedKeyId = null;
+        _cachedKeyDir = null;
     }
+
+    internal static string ComputeKeyId(byte[] key)
+        => Convert.ToHexString(SHA256.HashData(key)).ToLowerInvariant()[..8];
 
     public string Protect(string plainText)
     {
         if (string.IsNullOrEmpty(plainText)) return "";
-        byte[] key = GetOrCreateMasterKey();
+        var (key, source, keyId) = GetOrCreateActiveMasterKey();
         byte[] plainBytes = Encoding.UTF8.GetBytes(plainText);
         byte[] nonce = RandomNumberGenerator.GetBytes(NonceSize);
         byte[] cipher = new byte[plainBytes.Length];
@@ -528,31 +576,73 @@ public sealed class UnixAesGcmSecretProtector : ISecretProtector
 
         using (var aes = new AesGcm(key, TagSize))
         {
-            aes.Encrypt(nonce, plainBytes, cipher, tag, AssociatedData);
+            aes.Encrypt(nonce, plainBytes, cipher, tag, AssociatedDataV2);
         }
 
         byte[] payload = new byte[NonceSize + TagSize + cipher.Length];
         Buffer.BlockCopy(nonce, 0, payload, 0, NonceSize);
         Buffer.BlockCopy(tag, 0, payload, NonceSize, TagSize);
         Buffer.BlockCopy(cipher, 0, payload, NonceSize + TagSize, cipher.Length);
-        return FormatPrefix + Convert.ToBase64String(payload);
+        return $"{FormatPrefixV2}{source}:{keyId}:{Convert.ToBase64String(payload)}";
     }
 
     public string Unprotect(string protectedText)
+        => TryUnprotect(protectedText, out string plain) ? plain : "";
+
+    public bool TryUnprotect(string protectedText, out string plainText)
     {
-        if (string.IsNullOrEmpty(protectedText)) return "";
-        if (!protectedText.StartsWith(FormatPrefix, StringComparison.Ordinal))
+        plainText = "";
+        if (string.IsNullOrEmpty(protectedText)) return true;
+
+        // v2 format: enc:v2:<source>:<keyId8>:<base64>
+        if (protectedText.StartsWith(FormatPrefixV2, StringComparison.Ordinal))
         {
-            // Windows DPAPI 形式など別OS形式が持ち込まれた場合は安全に空文字を返す
-            return "";
+            string rest = protectedText[FormatPrefixV2.Length..];
+            int c1 = rest.IndexOf(':');
+            if (c1 <= 0) return false;
+            int c2 = rest.IndexOf(':', c1 + 1);
+            if (c2 <= c1 + 1) return false;
+
+            string tokenSource = rest[..c1];
+            string tokenKeyId = rest[(c1 + 1)..c2];
+            string b64 = rest[(c2 + 1)..];
+
+            byte[] payload;
+            try { payload = Convert.FromBase64String(b64); }
+            catch { return false; }
+            if (payload.Length < NonceSize + TagSize) return false;
+
+            byte[]? key = TryResolveExistingKeyForSource(tokenSource, tokenKeyId);
+            if (key == null) return false;
+            return TryDecryptAesGcm(key, payload, AssociatedDataV2, out plainText);
         }
 
+        // Legacy v1 format: enc:v1:aesgcm:<base64>
+        if (protectedText.StartsWith(FormatPrefixV1, StringComparison.Ordinal))
+        {
+            byte[] payload;
+            try { payload = Convert.FromBase64String(protectedText[FormatPrefixV1.Length..]); }
+            catch { return false; }
+            if (payload.Length < NonceSize + TagSize) return false;
+
+            foreach (byte[] candKey in EnumerateExistingCandidateKeysForLegacyV1())
+            {
+                if (TryDecryptAesGcm(candKey, payload, AssociatedDataV1, out plainText))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        return false;
+    }
+
+    private static bool TryDecryptAesGcm(byte[] key, byte[] payload, byte[] aad, out string plainText)
+    {
+        plainText = "";
         try
         {
-            byte[] payload = Convert.FromBase64String(protectedText[FormatPrefix.Length..]);
-            if (payload.Length < NonceSize + TagSize) return "";
-
-            byte[] key = GetOrCreateMasterKey();
             var nonce = payload.AsSpan(0, NonceSize);
             var tag = payload.AsSpan(NonceSize, TagSize);
             var cipher = payload.AsSpan(NonceSize + TagSize);
@@ -560,56 +650,253 @@ public sealed class UnixAesGcmSecretProtector : ISecretProtector
 
             using (var aes = new AesGcm(key, TagSize))
             {
-                aes.Decrypt(nonce, cipher, tag, plain, AssociatedData);
+                aes.Decrypt(nonce, cipher, tag, plain, aad);
             }
-            return Encoding.UTF8.GetString(plain);
+            plainText = Encoding.UTF8.GetString(plain);
+            return true;
         }
         catch
         {
-            return "";
+            return false;
         }
     }
 
-    private byte[] GetOrCreateMasterKey()
+    private string EffectiveKeyDir => !string.IsNullOrWhiteSpace(KeyDirectoryOverrideForTest)
+        ? KeyDirectoryOverrideForTest!
+        : PlatformServices.AppDataPaths.GetAppDataDirectory();
+
+    private string ResolveOsKeyringSourceCode()
     {
-        string keyDir = !string.IsNullOrWhiteSpace(KeyDirectoryOverrideForTest)
-            ? KeyDirectoryOverrideForTest!
-            : PlatformServices.AppDataPaths.GetAppDataDirectory();
+        if (!string.IsNullOrWhiteSpace(TestKeyringSourceCodeOverride)) return TestKeyringSourceCodeOverride!;
+        return OperatingSystem.IsMacOS() ? SourceKeychain : SourceSecretService;
+    }
+
+    private static string BuildKeyLockName(string keyDir)
+        => $"Local\\FTPDX.MasterKey.{Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(Path.GetFullPath(keyDir)))).ToLowerInvariant()[..12]}";
+
+    private (byte[] Key, string Source, string KeyId) GetOrCreateActiveMasterKey()
+    {
+        string keyDir = EffectiveKeyDir;
 
         lock (_keySync)
         {
-            if (_cachedMasterKey != null && string.Equals(_cachedKeySourceDir, keyDir, StringComparison.Ordinal))
+            if (_cachedMasterKey != null &&
+                _cachedKeySource != null &&
+                _cachedKeyId != null &&
+                string.Equals(_cachedKeyDir, keyDir, StringComparison.Ordinal))
             {
-                return _cachedMasterKey;
+                return (_cachedMasterKey, _cachedKeySource, _cachedKeyId);
             }
 
             if (!string.IsNullOrEmpty(_masterPassword))
             {
-                byte[] derived = DeriveKeyFromPassword(keyDir, _masterPassword!);
+                byte[] derived = ExecuteWithKeyLock(keyDir, () => DeriveKeyFromPasswordLocked(keyDir, _masterPassword!));
+                string kid = ComputeKeyId(derived);
                 _cachedMasterKey = derived;
-                _cachedKeySourceDir = keyDir;
-                return derived;
+                _cachedKeySource = SourceMasterPassword;
+                _cachedKeyId = kid;
+                _cachedKeyDir = keyDir;
+                return (derived, SourceMasterPassword, kid);
             }
 
-            if (!DisableOsKeyringForTest && string.IsNullOrWhiteSpace(KeyDirectoryOverrideForTest))
-            {
-                byte[]? fromKeyring = TryLoadOrCreateOsKeyringMasterKey();
-                if (fromKeyring != null)
-                {
-                    _cachedMasterKey = fromKeyring;
-                    _cachedKeySourceDir = keyDir;
-                    return fromKeyring;
-                }
-            }
-
-            byte[] fromFile = LoadOrCreatePrivateKeyFile(keyDir);
-            _cachedMasterKey = fromFile;
-            _cachedKeySourceDir = keyDir;
-            return fromFile;
+            var resolved = ExecuteWithKeyLock(keyDir, () => LoadOrInitializePersistentMasterKeyLocked(keyDir));
+            _cachedMasterKey = resolved.Key;
+            _cachedKeySource = resolved.Source;
+            _cachedKeyId = resolved.KeyId;
+            _cachedKeyDir = keyDir;
+            return resolved;
         }
     }
 
-    private static byte[] DeriveKeyFromPassword(string keyDir, string password)
+    private T ExecuteWithKeyLock<T>(string keyDir, Func<T> action)
+    {
+        PlatformServices.AppDataPaths.EnsureSecureDirectory(keyDir);
+        return PlatformServices.CrossProcessLock.ExecuteWithLock(
+            BuildKeyLockName(keyDir),
+            keyDir,
+            TimeSpan.FromSeconds(10),
+            "マスター鍵ストアの排他ロックを10秒以内に取得できませんでした。",
+            action);
+    }
+
+    private (byte[] Key, string Source, string KeyId) LoadOrInitializePersistentMasterKeyLocked(string keyDir)
+    {
+        string metaPath = Path.Combine(keyDir, ".master.meta");
+        MasterKeyMeta? meta = TryReadMetaUnlocked(metaPath);
+
+        // 1) 既にメタデータで鍵ソースが確定している場合は、必ず同一ソースを優先（無言切替を禁止）
+        if (meta != null && !string.IsNullOrWhiteSpace(meta.Source))
+        {
+            if (meta.Source is SourceKeychain or SourceSecretService)
+            {
+                byte[]? existingKr = TryLoadExistingKeyringKey();
+                if (existingKr != null && (string.IsNullOrEmpty(meta.KeyId) || string.Equals(ComputeKeyId(existingKr), meta.KeyId, StringComparison.OrdinalIgnoreCase)))
+                {
+                    return (existingKr, meta.Source, ComputeKeyId(existingKr));
+                }
+                throw new InvalidOperationException(
+                    $"OS キーリング ({meta.Source}) に保存済みのマスター鍵 (ID={meta.KeyId}) を読み込めませんでした。キーリングのロック解除状態を確認してください。");
+            }
+
+            if (meta.Source == SourceKeyFile)
+            {
+                byte[]? existingFileKey = TryReadExistingPrivateKeyFile(keyDir);
+                if (existingFileKey != null && (string.IsNullOrEmpty(meta.KeyId) || string.Equals(ComputeKeyId(existingFileKey), meta.KeyId, StringComparison.OrdinalIgnoreCase)))
+                {
+                    return (existingFileKey, SourceKeyFile, ComputeKeyId(existingFileKey));
+                }
+                throw new InvalidOperationException(
+                    $"保存済みのマスター鍵ファイル (ID={meta.KeyId}) を読み込めませんでした。既存認証情報保護のため新規鍵の上書き生成を中止しました。");
+            }
+        }
+
+        // 2) メタ未作成の既存環境（v1.0.0〜v1.1.1 移行）: 既存鍵があれば新規生成せず引き継ぐ
+        byte[]? existingFile = TryReadExistingPrivateKeyFile(keyDir);
+        if (existingFile != null)
+        {
+            string kid = ComputeKeyId(existingFile);
+            SaveMetaAtomicUnlocked(metaPath, SourceKeyFile, kid);
+            return (existingFile, SourceKeyFile, kid);
+        }
+
+        bool canUseKeyring = !DisableOsKeyringForTest &&
+            (TestKeyringLoadOverride != null || string.IsNullOrWhiteSpace(KeyDirectoryOverrideForTest));
+        if (canUseKeyring)
+        {
+            byte[]? existingKr = TryLoadExistingKeyringKey();
+            if (existingKr != null)
+            {
+                string src = ResolveOsKeyringSourceCode();
+                string kid = ComputeKeyId(existingKr);
+                SaveMetaAtomicUnlocked(metaPath, src, kid);
+                return (existingKr, src, kid);
+            }
+
+            // 初回生成: OS キーリングへ格納し、再読込確認後にメタを確定
+            byte[] created = RandomNumberGenerator.GetBytes(KeySize);
+            if (TryStoreKeyringKey(created))
+            {
+                string src = ResolveOsKeyringSourceCode();
+                string kid = ComputeKeyId(created);
+                SaveMetaAtomicUnlocked(metaPath, src, kid);
+                return (created, src, kid);
+            }
+        }
+
+        // 3) OS キーリング不在環境: 排他ロック内で 0600 鍵ファイルを初回生成（既存上書き禁止）
+        byte[] fileKey = CreatePrivateKeyFileIfAbsentLocked(keyDir);
+        string fileKid = ComputeKeyId(fileKey);
+        SaveMetaAtomicUnlocked(metaPath, SourceKeyFile, fileKid);
+        return (fileKey, SourceKeyFile, fileKid);
+    }
+
+    private byte[]? TryResolveExistingKeyForSource(string tokenSource, string expectedKeyId)
+    {
+        string keyDir = EffectiveKeyDir;
+        lock (_keySync)
+        {
+            if (_cachedMasterKey != null &&
+                string.Equals(_cachedKeyDir, keyDir, StringComparison.Ordinal) &&
+                string.Equals(_cachedKeySource, tokenSource, StringComparison.Ordinal) &&
+                string.Equals(_cachedKeyId, expectedKeyId, StringComparison.OrdinalIgnoreCase))
+            {
+                return _cachedMasterKey;
+            }
+        }
+
+        byte[]? candidate = tokenSource switch
+        {
+            SourceMasterPassword => !string.IsNullOrEmpty(_masterPassword)
+                ? TryDeriveExistingPasswordKey(keyDir, _masterPassword!)
+                : null,
+            SourceKeyFile => TryReadExistingPrivateKeyFile(keyDir),
+            SourceKeychain or SourceSecretService => (!DisableOsKeyringForTest &&
+                (TestKeyringLoadOverride != null || string.IsNullOrWhiteSpace(KeyDirectoryOverrideForTest)))
+                ? TryLoadExistingKeyringKey()
+                : null,
+            _ => null
+        };
+
+        if (candidate == null) return null;
+        if (!string.IsNullOrEmpty(expectedKeyId) &&
+            !string.Equals(ComputeKeyId(candidate), expectedKeyId, StringComparison.OrdinalIgnoreCase))
+        {
+            return null;
+        }
+        return candidate;
+    }
+
+    private IEnumerable<byte[]> EnumerateExistingCandidateKeysForLegacyV1()
+    {
+        string keyDir = EffectiveKeyDir;
+        if (!string.IsNullOrEmpty(_masterPassword))
+        {
+            byte[]? pwKey = TryDeriveExistingPasswordKey(keyDir, _masterPassword!);
+            if (pwKey != null) yield return pwKey;
+        }
+        if (!DisableOsKeyringForTest && (TestKeyringLoadOverride != null || string.IsNullOrWhiteSpace(KeyDirectoryOverrideForTest)))
+        {
+            byte[]? krKey = TryLoadExistingKeyringKey();
+            if (krKey != null) yield return krKey;
+        }
+        byte[]? fileKey = TryReadExistingPrivateKeyFile(keyDir);
+        if (fileKey != null) yield return fileKey;
+    }
+
+    private static MasterKeyMeta? TryReadMetaUnlocked(string metaPath)
+    {
+        try
+        {
+            if (!File.Exists(metaPath)) return null;
+            string json = File.ReadAllText(metaPath, Encoding.UTF8);
+            return JsonSerializer.Deserialize<MasterKeyMeta>(json);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static void SaveMetaAtomicUnlocked(string metaPath, string source, string keyId)
+    {
+        string tmp = $"{metaPath}.{Guid.NewGuid():N}.tmp";
+        try
+        {
+            string json = JsonSerializer.Serialize(new MasterKeyMeta { Source = source, KeyId = keyId });
+            File.WriteAllText(tmp, json, new UTF8Encoding(false));
+            PlatformServices.AppDataPaths.EnsureSecureFile(tmp);
+            File.Move(tmp, metaPath, overwrite: true);
+            PlatformServices.AppDataPaths.EnsureSecureFile(metaPath);
+        }
+        catch
+        {
+            try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+            throw;
+        }
+    }
+
+    private static byte[]? TryDeriveExistingPasswordKey(string keyDir, string password)
+    {
+        string saltPath = Path.Combine(keyDir, ".master.salt");
+        if (!File.Exists(saltPath)) return null;
+        try
+        {
+            byte[] salt = File.ReadAllBytes(saltPath);
+            if (salt.Length < 16) return null;
+            return Rfc2898DeriveBytes.Pbkdf2(
+                Encoding.UTF8.GetBytes(password),
+                salt,
+                Pbkdf2Iterations,
+                HashAlgorithmName.SHA256,
+                KeySize);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static byte[] DeriveKeyFromPasswordLocked(string keyDir, string password)
     {
         PlatformServices.AppDataPaths.EnsureSecureDirectory(keyDir);
         string saltPath = Path.Combine(keyDir, ".master.salt");
@@ -617,7 +904,7 @@ public sealed class UnixAesGcmSecretProtector : ISecretProtector
         if (File.Exists(saltPath))
         {
             byte[] raw = File.ReadAllBytes(saltPath);
-            salt = raw.Length >= 16 ? raw : RandomNumberGenerator.GetBytes(16);
+            salt = raw.Length >= 16 ? raw : throw new InvalidDataException("Master password salt file is corrupted.");
         }
         else
         {
@@ -625,7 +912,7 @@ public sealed class UnixAesGcmSecretProtector : ISecretProtector
             string tmp = $"{saltPath}.{Guid.NewGuid():N}.tmp";
             File.WriteAllBytes(tmp, salt);
             PlatformServices.AppDataPaths.EnsureSecureFile(tmp);
-            File.Move(tmp, saltPath, overwrite: true);
+            File.Move(tmp, saltPath, overwrite: false);
             PlatformServices.AppDataPaths.EnsureSecureFile(saltPath);
         }
 
@@ -637,19 +924,33 @@ public sealed class UnixAesGcmSecretProtector : ISecretProtector
             KeySize);
     }
 
-    private static byte[] LoadOrCreatePrivateKeyFile(string keyDir)
+    private static byte[]? TryReadExistingPrivateKeyFile(string keyDir)
+    {
+        try
+        {
+            string keyPath = Path.Combine(keyDir, ".master.key");
+            if (!File.Exists(keyPath)) return null;
+            string hex = File.ReadAllText(keyPath, Encoding.UTF8).Trim();
+            byte[] parsed = Convert.FromHexString(hex);
+            if (parsed.Length != KeySize) return null;
+            PlatformServices.AppDataPaths.EnsureSecureFile(keyPath);
+            return parsed;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static byte[] CreatePrivateKeyFileIfAbsentLocked(string keyDir)
     {
         PlatformServices.AppDataPaths.EnsureSecureDirectory(keyDir);
         string keyPath = Path.Combine(keyDir, ".master.key");
+        byte[]? existing = TryReadExistingPrivateKeyFile(keyDir);
+        if (existing != null) return existing;
         if (File.Exists(keyPath))
         {
-            string hex = File.ReadAllText(keyPath, Encoding.UTF8).Trim();
-            byte[] parsed = Convert.FromHexString(hex);
-            if (parsed.Length == KeySize)
-            {
-                PlatformServices.AppDataPaths.EnsureSecureFile(keyPath);
-                return parsed;
-            }
+            throw new InvalidDataException($"既存のマスター鍵ファイル ({keyPath}) が破損しているため、上書き生成を中止しました。");
         }
 
         byte[] newKey = RandomNumberGenerator.GetBytes(KeySize);
@@ -658,42 +959,31 @@ public sealed class UnixAesGcmSecretProtector : ISecretProtector
         {
             File.WriteAllText(tmp, Convert.ToHexString(newKey), new UTF8Encoding(false));
             PlatformServices.AppDataPaths.EnsureSecureFile(tmp);
-            File.Move(tmp, keyPath, overwrite: true);
+            File.Move(tmp, keyPath, overwrite: false);
             PlatformServices.AppDataPaths.EnsureSecureFile(keyPath);
         }
         catch
         {
             try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+            byte[]? raced = TryReadExistingPrivateKeyFile(keyDir);
+            if (raced != null) return raced;
             throw;
         }
         return newKey;
     }
 
-    private static byte[]? TryLoadOrCreateOsKeyringMasterKey()
+    private byte[]? TryLoadExistingKeyringKey()
     {
+        if (TestKeyringLoadOverride != null) return TestKeyringLoadOverride();
+
         if (OperatingSystem.IsMacOS())
         {
-            string? existing = TryRunCommand("/usr/bin/security", new[] { "find-generic-password", "-s", "jp.ftpdx.masterkey", "-a", "default", "-w" }, null);
-            if (!string.IsNullOrWhiteSpace(existing))
-            {
-                try
-                {
-                    byte[] parsed = Convert.FromHexString(existing.Trim());
-                    if (parsed.Length == KeySize) return parsed;
-                }
-                catch { }
-            }
-
-            byte[] created = RandomNumberGenerator.GetBytes(KeySize);
-            string hex = Convert.ToHexString(created);
-            string? stored = TryRunCommand("/usr/bin/security", new[] { "add-generic-password", "-U", "-s", "jp.ftpdx.masterkey", "-a", "default", "-w", hex }, null);
-            if (stored != null) return created;
-            return null;
+            return MacOsNativeKeychain.TryFindMasterKey();
         }
 
         if (OperatingSystem.IsLinux())
         {
-            string? existing = TryRunCommand("secret-tool", new[] { "lookup", "application", "ftpdx", "purpose", "masterkey" }, null);
+            string? existing = TryRunCommandBounded("secret-tool", new[] { "lookup", "application", "ftpdx", "purpose", "masterkey" }, null, 3000);
             if (!string.IsNullOrWhiteSpace(existing))
             {
                 try
@@ -703,18 +993,34 @@ public sealed class UnixAesGcmSecretProtector : ISecretProtector
                 }
                 catch { }
             }
-
-            byte[] created = RandomNumberGenerator.GetBytes(KeySize);
-            string hex = Convert.ToHexString(created);
-            string? stored = TryRunCommand("secret-tool", new[] { "store", "--label=FTPDX Master Key", "application", "ftpdx", "purpose", "masterkey" }, hex);
-            if (stored != null) return created;
-            return null;
         }
 
         return null;
     }
 
-    private static string? TryRunCommand(string fileName, IReadOnlyList<string> args, string? stdinText)
+    private bool TryStoreKeyringKey(byte[] key)
+    {
+        if (TestKeyringStoreOverride != null) return TestKeyringStoreOverride(key);
+
+        if (OperatingSystem.IsMacOS())
+        {
+            return MacOsNativeKeychain.TryStoreMasterKey(key);
+        }
+
+        if (OperatingSystem.IsLinux())
+        {
+            string hex = Convert.ToHexString(key);
+            return TryRunCommandBounded("secret-tool", new[] { "store", "--label=FTPDX Master Key", "application", "ftpdx", "purpose", "masterkey" }, hex, 3000) != null;
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// P2-07 (v1.1.2): stdout / stderr 読み取りとプロセス終了待機を含めた呼び出し全体に単一のタイムアウト期限を適用する。
+    /// タイムアウト時はプロセスツリーを強制終了して即座に null を返し、UI スレッドの無期限待機を完全に防止する。
+    /// </summary>
+    internal static string? TryRunCommandBounded(string fileName, IReadOnlyList<string> args, string? stdinText, int timeoutMs = 3000)
     {
         try
         {
@@ -732,27 +1038,205 @@ public sealed class UnixAesGcmSecretProtector : ISecretProtector
             using var proc = Process.Start(psi);
             if (proc == null) return null;
 
-            if (stdinText != null)
+            using var cts = new CancellationTokenSource(Math.Max(50, timeoutMs));
+            try
             {
-                proc.StandardInput.Write(stdinText);
-                proc.StandardInput.Close();
-            }
+                return Task.Run(async () =>
+                {
+                    Task<string> stdoutTask = proc.StandardOutput.ReadToEndAsync(cts.Token);
+                    Task<string> stderrTask = proc.StandardError.ReadToEndAsync(cts.Token);
 
-            string output = proc.StandardOutput.ReadToEnd();
-            if (!proc.WaitForExit(3000))
+                    if (stdinText != null)
+                    {
+                        await proc.StandardInput.WriteAsync(stdinText.AsMemory(), cts.Token).ConfigureAwait(false);
+                        await proc.StandardInput.FlushAsync(cts.Token).ConfigureAwait(false);
+                        proc.StandardInput.Close();
+                    }
+
+                    await proc.WaitForExitAsync(cts.Token).ConfigureAwait(false);
+                    string output = await stdoutTask.ConfigureAwait(false);
+                    try { _ = await stderrTask.ConfigureAwait(false); } catch { }
+                    return proc.ExitCode == 0 ? output : null;
+                }, cts.Token).GetAwaiter().GetResult();
+            }
+            catch
             {
-                try { proc.Kill(entireProcessTree: true); } catch { }
+                try { if (!proc.HasExited) proc.Kill(entireProcessTree: true); } catch { }
                 return null;
             }
-            return proc.ExitCode == 0 ? output : null;
         }
         catch
         {
             return null;
         }
     }
-}
 
+    /// <summary>
+    /// P2-08 (v1.1.2): macOS Security.framework ネイティブ API による Keychain 直接読み書き。
+    /// 子プロセス (security CLI) の起動引数へマスター鍵を渡さないため、監査ログや ps 出力への鍵露出を完全に防止する。
+    /// </summary>
+    private static class MacOsNativeKeychain
+    {
+        private const string SecurityLib = "/System/Library/Frameworks/Security.framework/Security";
+        private const string CoreFoundationLib = "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation";
+        private const int ErrSecSuccess = 0;
+        private const int ErrSecDuplicateItem = -25299;
+
+        private static readonly byte[] ServiceBytes = Encoding.UTF8.GetBytes("jp.ftpdx.masterkey");
+        private static readonly byte[] AccountBytes = Encoding.UTF8.GetBytes("default");
+
+        [DllImport(SecurityLib)]
+        private static extern int SecKeychainFindGenericPassword(
+            IntPtr keychainOrArray,
+            uint serviceNameLength,
+            byte[] serviceName,
+            uint accountNameLength,
+            byte[] accountName,
+            out uint passwordLength,
+            out IntPtr passwordData,
+            out IntPtr itemRef);
+
+        [DllImport(SecurityLib)]
+        private static extern int SecKeychainAddGenericPassword(
+            IntPtr keychain,
+            uint serviceNameLength,
+            byte[] serviceName,
+            uint accountNameLength,
+            byte[] accountName,
+            uint passwordLength,
+            byte[] passwordData,
+            out IntPtr itemRef);
+
+        [DllImport(SecurityLib)]
+        private static extern int SecKeychainItemModifyAttributesAndData(
+            IntPtr itemRef,
+            IntPtr attrList,
+            uint length,
+            byte[] data);
+
+        [DllImport(SecurityLib)]
+        private static extern int SecKeychainItemFreeContent(
+            IntPtr attrList,
+            IntPtr data);
+
+        [DllImport(CoreFoundationLib)]
+        private static extern void CFRelease(IntPtr cf);
+
+        public static byte[]? TryFindMasterKey()
+        {
+            if (!OperatingSystem.IsMacOS()) return null;
+            IntPtr passwordData = IntPtr.Zero;
+            IntPtr itemRef = IntPtr.Zero;
+            try
+            {
+                int status = SecKeychainFindGenericPassword(
+                    IntPtr.Zero,
+                    (uint)ServiceBytes.Length,
+                    ServiceBytes,
+                    (uint)AccountBytes.Length,
+                    AccountBytes,
+                    out uint length,
+                    out passwordData,
+                    out itemRef);
+                if (status != ErrSecSuccess || passwordData == IntPtr.Zero || length == 0)
+                {
+                    return null;
+                }
+
+                byte[] raw = new byte[length];
+                Marshal.Copy(passwordData, raw, 0, (int)length);
+                if (raw.Length == KeySize) return raw;
+
+                // 過去の HEX テキスト形式とも互換読み込み
+                try
+                {
+                    byte[] decoded = Convert.FromHexString(Encoding.UTF8.GetString(raw).Trim());
+                    if (decoded.Length == KeySize) return decoded;
+                }
+                catch { }
+                return null;
+            }
+            catch
+            {
+                return null;
+            }
+            finally
+            {
+                if (passwordData != IntPtr.Zero)
+                {
+                    try { SecKeychainItemFreeContent(IntPtr.Zero, passwordData); } catch { }
+                }
+                if (itemRef != IntPtr.Zero)
+                {
+                    try { CFRelease(itemRef); } catch { }
+                }
+            }
+        }
+
+        public static bool TryStoreMasterKey(byte[] key)
+        {
+            if (!OperatingSystem.IsMacOS() || key.Length != KeySize) return false;
+            IntPtr itemRef = IntPtr.Zero;
+            try
+            {
+                byte[] hexBytes = Encoding.ASCII.GetBytes(Convert.ToHexString(key));
+                int status = SecKeychainAddGenericPassword(
+                    IntPtr.Zero,
+                    (uint)ServiceBytes.Length,
+                    ServiceBytes,
+                    (uint)AccountBytes.Length,
+                    AccountBytes,
+                    (uint)hexBytes.Length,
+                    hexBytes,
+                    out itemRef);
+
+                if (status == ErrSecSuccess)
+                {
+                    return true;
+                }
+
+                if (status == ErrSecDuplicateItem)
+                {
+                    IntPtr existingData = IntPtr.Zero;
+                    IntPtr existingRef = IntPtr.Zero;
+                    try
+                    {
+                        int findStatus = SecKeychainFindGenericPassword(
+                            IntPtr.Zero,
+                            (uint)ServiceBytes.Length,
+                            ServiceBytes,
+                            (uint)AccountBytes.Length,
+                            AccountBytes,
+                            out _,
+                            out existingData,
+                            out existingRef);
+                        if (findStatus == ErrSecSuccess && existingRef != IntPtr.Zero)
+                        {
+                            return SecKeychainItemModifyAttributesAndData(existingRef, IntPtr.Zero, (uint)hexBytes.Length, hexBytes) == ErrSecSuccess;
+                        }
+                    }
+                    finally
+                    {
+                        if (existingData != IntPtr.Zero) { try { SecKeychainItemFreeContent(IntPtr.Zero, existingData); } catch { } }
+                        if (existingRef != IntPtr.Zero) { try { CFRelease(existingRef); } catch { } }
+                    }
+                }
+                return false;
+            }
+            catch
+            {
+                return false;
+            }
+            finally
+            {
+                if (itemRef != IntPtr.Zero)
+                {
+                    try { CFRelease(itemRef); } catch { }
+                }
+            }
+        }
+    }
+}
 public sealed class DefaultPlatformPathService : IPlatformPathService
 {
     private static readonly char[] PortableInvalidFileNameChars = BuildPortableInvalidFileNameChars();

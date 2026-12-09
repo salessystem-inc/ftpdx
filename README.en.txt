@@ -1,5 +1,5 @@
 ================================================================================
-  FTPDX v1.1.1 - User Manual (English)
+  FTPDX v1.1.2 - User Manual (English)
   Japanese Manual: README.txt
   Lightweight, Resilient Parallel FTP/FTPS Client for Windows
 ================================================================================
@@ -34,21 +34,21 @@ Key Highlights:
 2. Requirements & Building from Source
 --------------------------------------------------------------------------------
   - Windows 10 / 11 (x64 / ARM64 / x86 auto-detected)
-  - .NET 8 SDK (automatically installed by build.bat if not already present)
+  - .NET 10 SDK (automatically installed by build.bat if not already present)
 
 Build Steps (Builds BOTH Portable EXE and Setup Installer EXE):
   1. Extract this archive to any folder.
   2. Double-click "build.bat" (or "build_installer.bat").
-     * If .NET 8 SDK is missing, the script auto-detects your OS architecture
+     * If .NET 10 SDK is missing, the script auto-detects your OS architecture
        and installs the matching SDK before building.
   3. Both editions are generated:
      - Portable Edition (No Install): dist\FTPDX.exe
-     - Installer Edition (Setup)    : dist-installer\FTPDX_Setup_v1.1.1.exe
+     - Installer Edition (Setup)    : dist-installer\FTPDX_Setup_v1.1.2.exe
 
   * For self-contained builds that run on PCs without .NET installed, run
     "build_standalone.bat" to produce:
      - Standalone Portable : dist-standalone\FTPDX.exe
-     - Standalone Installer: dist-installer-standalone\FTPDX_Setup_v1.1.1_standalone.exe
+     - Standalone Installer: dist-installer-standalone\FTPDX_Setup_v1.1.2_standalone.exe
 
 Installer Options & Safe Uninstall:
   - Running the Setup EXE lets you choose install folder (default:

@@ -1,3 +1,32 @@
+## [v1.1.2] - 2026-12-09 (P1 全3件 + P2 全14件対応・.NET 10 LTS 移行 & 3 OS 本番品質仕上げ)
+
+### Security & Critical Fixes (P1: 3件全件修正)
+- **【P1-01】macOS / Linux で確認したアップロード先と実送信先がずれる不具合・プレビュー実行時のセッション照合漏れを解消 (`src/FTPDX.Desktop/MainWindow.cs` / `src/FTPDX.Core/FtpTransferEngine.cs`)**:
+  - Windows 版の `_remoteLoadedSessionId` / `_remoteLoadedPath` / `IsRemoteViewBoundToActiveSession()` / `InvalidateRemoteView()` を Avalonia 版へ完全移植し、一覧取得中・接続中は送信操作を無効化。
+  - 確認ダイアログ・プレビュー作成前にセッション ID と確定済みリモートパスを固定し、実行直前に `TransferSessionGuard.CanProceedWithConfirmedTarget` で一致を厳密検証（不一致時は安全中止）。
+- **【P1-02】macOS / Linux でアップロード前バックアップ ON かつ保存先空欄時に上書きまで進行する不具合を解消 (`src/FTPDX.Desktop/MainWindow.cs` / `src/FTPDX.Core/FtpTransferEngine.cs`)**:
+  - `UploadBackupConfigValidator.TryValidate` と `TryPrepareUploadBackupConfigAsync` を導入し、通常アップロード・プレビュー実行・再試行の全 3 経路で空欄・不正パス・リパースポイントを確実に停止。
+- **【P1-03】macOS / Linux の認証情報復号不能（鍵ソース切替・並行初回生成レース・失敗時消失リスク）を根本解決 (`src/FTPDX.Core/Platform/PlatformServices.cs` / `BookmarkManager.cs` / `MainWindow.cs`)**:
+  - 暗号文へ鍵ソースと鍵 ID を結び付ける `enc:v2:<source>:<keyId8>:<base64>` 形式を導入（旧 `enc:v1:aesgcm:` 後方互換維持）。
+  - 初回鍵生成・保存を `PlatformServices.CrossProcessLock` でプロセス間直列化し、`.master.meta` へ利用ソースを固定して無言の鍵切替を禁止。
+  - `ISecretProtector.TryUnprotect` / `BookmarkManager.TryUnprotect` を追加し、復号失敗時は既存暗号文を消去せず保護したまま利用者へ明示通知。
+
+### Fixed & Improved (P2: 14件全件対応 & Node 24 CI 対応)
+- **【P2-01】.NET 10 LTS へ完全移行**: サポート終了した .NET 8 から全 6 プロジェクト（`net10.0` / `net10.0-windows`）・`build*.bat`・CI (`dotnet-version: '10.0.x'`) を .NET 10 LTS へ移行。
+- **【P2-02】大文字・小文字が異なるローカルファイル (`App.js` vs `app.js`) の無言除外を解消**: `FtpTransferEngine.DeduplicateLocalSelectionTargets` により区別ファイルシステムでは `StringComparer.Ordinal` で両方保持（D&D・プレビュー・通常アップロード全 3 経路）。
+- **【P2-03】macOS / Linux でブックマーク保存済みの初期リモートフォルダ (`InitialRemoteDir`) を接続直後に復元**。
+- **【P2-04】再試行 (`RetryFailedAsync`) でもサーバー側旧ファイル退避のセキュリティ確認を必須化**。
+- **【P2-05】macOS / Linux コマンドメニューへ「アップロード時に上書き確認する (`menu.cmd.confirm_overwrite`)」チェック切替を追加**。
+- **【P2-06】FFFTP INI 取り込みのマスターパスワード再入力キャンセル時に、取り込み中止か未復号続行かを明示確認**。
+- **【P2-07】外部鍵保管ツール実行 (`TryRunCommandBounded`) の stdout/stderr 読み取りを含む全体を単一タイムアウト期限で制限**。
+- **【P2-08】macOS Keychain 読み書きを `Security.framework` ネイティブ API (`SecKeychainFindGenericPassword` / `SecKeychainAddGenericPassword`) の直接 P/Invoke へ移行し、子プロセス起動引数への鍵露出を根絶**。
+- **【P2-09 / P2-10】左右ペインの排他チェック選択を移植し、一括全選択を `_suppressItemCheckEvents` で $O(N)$ 化**。
+- **【P2-11】大量ダウンロードの計画段階へ `DirectoryEntryLookupCache` を導入し、同一親フォルダの重複列挙を解消（コミット時の実ディスクライブ確認は維持）**。
+- **【P2-12】リモート削除・改名・フォルダ作成・復旧操作の実行中にウィンドウを閉じられないよう終了ガードを移植**。
+- **【P2-13】Linux `.deb` パッケージへ `Depends: libc6, libgcc-s1, libstdc++6, libfontconfig1, libx11-6, libice6, libsm6` を明示宣言し、CI で `ldd` 検証を追加**。
+- **【P2-14 / CI】GitHub Secrets 設定時に自動有効化される macOS Developer ID 署名＆公証 (`codesign` / `notarytool`)・Windows Authenticode 署名 (`signtool`) を CI へ組み込み、全 Action を Node 24 対応版（`checkout@v6` / `setup-dotnet@v5` / `upload-artifact@v6` / `download-artifact@v7` / `action-gh-release@v3`）へ更新**。
+- **【自動回帰テスト拡充】優先 3 テストを含む 6 件の `[Fact]` テストを `PlatformServicesTests.cs` へ追加（計 356 実行ケース：3 OS Core 320 ケース ＋ Windows 36 ケース）**。
+
 ## [v1.1.1] - 2026-12-09 (クロスプラットフォーム徹底監査修正 & Step 3 パリティ完成版)
 
 ### Critical Cross-Platform Fixes (Linux / macOS 実機・CI 障害の事前根絶)

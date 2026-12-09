@@ -3,7 +3,7 @@ chcp 65001 > nul
 cd /d "%~dp0"
 
 echo ==============================================================
-echo   FTPDX v1.1.1 Build Script [Portable + Setup EXE]
+echo   FTPDX v1.1.2 Build Script [Portable + Setup EXE]
 echo ==============================================================
 echo.
 
@@ -24,22 +24,22 @@ set "USER_DOTNET_DIR=%LocalAppData%\Microsoft\dotnet"
 echo [環境判定] OSアーキテクチャ: %RAW_ARCH% -^> ターゲット: %RID%
 echo.
 
-REM --- 2. 既存の .NET 8 SDK を検出 ---
-call :check_dotnet8
+REM --- 2. 既存の .NET 10 SDK を検出 ---
+call :check_dotnet10
 if not errorlevel 1 goto :dotnet_ready
 
 if exist "%SYS_DOTNET_DIR%\dotnet.exe" set "DOTNET_ROOT=%SYS_DOTNET_DIR%"
 if exist "%SYS_DOTNET_DIR%\dotnet.exe" set "PATH=%SYS_DOTNET_DIR%;%PATH%"
-call :check_dotnet8
+call :check_dotnet10
 if not errorlevel 1 goto :dotnet_ready
 
 if exist "%USER_DOTNET_DIR%\dotnet.exe" set "DOTNET_ROOT=%USER_DOTNET_DIR%"
 if exist "%USER_DOTNET_DIR%\dotnet.exe" set "PATH=%USER_DOTNET_DIR%;%PATH%"
-call :check_dotnet8
+call :check_dotnet10
 if not errorlevel 1 goto :dotnet_ready
 
-REM --- 3. .NET 8 SDK が未導入のため環境にマッチした版を自動インストール ---
-echo [自動導入] %RID% 用の .NET 8 SDK が見つかりませんでした。自動インストールを開始します...
+REM --- 3. .NET 10 SDK が未導入のため環境にマッチした版を自動インストール ---
+echo [自動導入] %RID% 用の .NET 10 SDK が見つかりませんでした。自動インストールを開始します...
 echo.
 
 where winget >nul 2>nul
@@ -51,23 +51,23 @@ if errorlevel 1 goto :install_via_ps
 
 if exist "%SYS_DOTNET_DIR%\dotnet.exe" set "DOTNET_ROOT=%SYS_DOTNET_DIR%"
 if exist "%SYS_DOTNET_DIR%\dotnet.exe" set "PATH=%SYS_DOTNET_DIR%;%PATH%"
-call :check_dotnet8
+call :check_dotnet10
 if not errorlevel 1 goto :dotnet_ready
 
 :install_via_ps
 echo.
-echo [自動導入 2/2] Microsoft公式インストーラーで .NET 8 SDK [%DOTNET_ARCH%] を導入中...
+echo [自動導入 2/2] Microsoft公式インストーラーで .NET 10 SDK [%DOTNET_ARCH%] を導入中...
 echo               インストール先: %USER_DOTNET_DIR%
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Stop'; [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; $dir=Join-Path $env:LocalAppData 'Microsoft\dotnet'; $script=Join-Path $env:TEMP 'dotnet-install.ps1'; try { Invoke-WebRequest -UseBasicParsing -Uri 'https://dot.net/v1/dotnet-install.ps1' -OutFile $script; & $script -Channel 8.0 -Architecture '%DOTNET_ARCH%' -InstallDir $dir } finally { Remove-Item -LiteralPath $script -Force -ErrorAction SilentlyContinue }; [Environment]::SetEnvironmentVariable('DOTNET_ROOT',$dir,'User'); $up=[Environment]::GetEnvironmentVariable('Path','User'); if (-not $up) { $up='' }; $parts=$up -split ';'; if ($parts -notcontains $dir) { [Environment]::SetEnvironmentVariable('Path',($dir + ';' + $up).TrimEnd(';'),'User') }"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Stop'; [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; $dir=Join-Path $env:LocalAppData 'Microsoft\dotnet'; $script=Join-Path $env:TEMP 'dotnet-install.ps1'; try { Invoke-WebRequest -UseBasicParsing -Uri 'https://dot.net/v1/dotnet-install.ps1' -OutFile $script; & $script -Channel 10.0 -Architecture '%DOTNET_ARCH%' -InstallDir $dir } finally { Remove-Item -LiteralPath $script -Force -ErrorAction SilentlyContinue }; [Environment]::SetEnvironmentVariable('DOTNET_ROOT',$dir,'User'); $up=[Environment]::GetEnvironmentVariable('Path','User'); if (-not $up) { $up='' }; $parts=$up -split ';'; if ($parts -notcontains $dir) { [Environment]::SetEnvironmentVariable('Path',($dir + ';' + $up).TrimEnd(';'),'User') }"
 if errorlevel 1 goto :install_failed
 
 set "DOTNET_ROOT=%USER_DOTNET_DIR%"
 set "PATH=%USER_DOTNET_DIR%;%PATH%"
-call :check_dotnet8
+call :check_dotnet10
 if errorlevel 1 goto :install_failed
 
 :dotnet_ready
-echo [確認完了] .NET 8 SDK を検出しました。
+echo [確認完了] .NET 10 SDK を検出しました。
 echo.
 echo [1/3] ポータブル版単一EXE (インストール不要) をビルド中...
 dotnet publish FTPDX.csproj -c Release -r %RID% -p:PublishSingleFile=true --self-contained false -o ./dist
@@ -103,11 +103,11 @@ if exist "installer\bin" rmdir /s /q "installer\bin"
 dotnet publish installer\FTPDX.Setup.csproj -c Release -r %RID% -p:PublishSingleFile=true --self-contained false -o ./dist-installer
 if errorlevel 1 goto :build_failed
 
-if exist "dist-installer\FTPDX_Setup_v1.1.1.exe" del /f /q "dist-installer\FTPDX_Setup_v1.1.1.exe"
+if exist "dist-installer\FTPDX_Setup_v1.1.2.exe" del /f /q "dist-installer\FTPDX_Setup_v1.1.2.exe"
 if not exist "dist-installer\FTPDX_Setup.exe" goto :build_failed
-move /y "dist-installer\FTPDX_Setup.exe" "dist-installer\FTPDX_Setup_v1.1.1.exe" >nul
+move /y "dist-installer\FTPDX_Setup.exe" "dist-installer\FTPDX_Setup_v1.1.2.exe" >nul
 if errorlevel 1 goto :build_failed
-if not exist "dist-installer\FTPDX_Setup_v1.1.1.exe" goto :build_failed
+if not exist "dist-installer\FTPDX_Setup_v1.1.2.exe" goto :build_failed
 if exist "installer\_stage" rmdir /s /q "installer\_stage"
 if exist "installer\payload.zip" del /f /q "installer\payload.zip"
 
@@ -115,24 +115,24 @@ echo.
 echo ==============================================================
 echo   ビルド完了！ [%RID%]
 echo   1. ポータブル版 (インストール不要): dist\FTPDX.exe
-echo   2. インストーラー版 (セットアップ): dist-installer\FTPDX_Setup_v1.1.1.exe
+echo   2. インストーラー版 (セットアップ): dist-installer\FTPDX_Setup_v1.1.2.exe
 echo   ※ .NET ランタイム未導入の別PCへ配布する場合は build_standalone.bat を実行してください。
 echo ==============================================================
 pause
 exit /b 0
 
-:check_dotnet8
+:check_dotnet10
 where dotnet >nul 2>nul
 if errorlevel 1 exit /b 1
-dotnet --list-sdks 2>nul | findstr /b "8\." >nul
+dotnet --list-sdks 2>nul | findstr /b "10\." >nul
 if errorlevel 1 exit /b 1
 exit /b 0
 
 :install_failed
 echo.
-echo [エラー] .NET 8 SDK [%DOTNET_ARCH%] の自動インストールに失敗しました。
-echo インターネット接続をご確認のうえ、手動で .NET 8 SDK をインストールしてください:
-echo https://dotnet.microsoft.com/download/dotnet/8.0
+echo [エラー] .NET 10 SDK [%DOTNET_ARCH%] の自動インストールに失敗しました。
+echo インターネット接続をご確認のうえ、手動で .NET 10 SDK をインストールしてください:
+echo https://dotnet.microsoft.com/download/dotnet/10.0
 pause
 exit /b 1
 

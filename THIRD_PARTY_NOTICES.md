@@ -9,7 +9,7 @@ FTPDX is licensed under the MIT License (Copyright (c) 2026 salessystem-inc) and
 | **SSH.NET** | 2026.0.1 | Copyright (c) 2010-2026 RENCI and SSH.NET Contributors | MIT License | https://github.com/sshnet/SSH.NET |
 | **System.Security.Cryptography.ProtectedData** | 8.0.0 | Copyright (c) .NET Foundation and Contributors | MIT License | https://github.com/dotnet/runtime |
 | **System.Text.Encoding.CodePages** | 8.0.0 | Copyright (c) .NET Foundation and Contributors | MIT License | https://github.com/dotnet/runtime |
-| **.NET 8 Runtime / Windows Desktop** (bundled in standalone builds) | 8.0.x | Copyright (c) .NET Foundation and Contributors | MIT License | https://github.com/dotnet/runtime |
+| **.NET 10 LTS Runtime / Windows Desktop** (bundled in standalone builds) | 10.0.x | Copyright (c) .NET Foundation and Contributors | MIT License | https://github.com/dotnet/runtime |
 
 ---
 

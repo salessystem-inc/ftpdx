@@ -1,3 +1,26 @@
+## [v1.1.2] - 2026-12-09 (All 3 P1 + 14 P2 Audit Fixes, .NET 10 LTS Migration & Production Hardening)
+
+### Security & Critical Fixes (All 3 P1 Findings)
+- **[P1-01] Bound upload & preview targets strictly to confirmed session & directory on macOS/Linux (`MainWindow.cs`, `FtpTransferEngine.cs`)**: Ported `_remoteLoadedSessionId`, `_remoteLoadedPath`, `IsRemoteViewBoundToActiveSession`, and `TransferSessionGuard.CanProceedWithConfirmedTarget` so confirmation target and execution target can never diverge.
+- **[P1-02] Blocked uploads when pre-upload backup is enabled with an empty/invalid destination (`MainWindow.cs`, `FtpTransferEngine.cs`)**: Added `UploadBackupConfigValidator.TryValidate` and `TryPrepareUploadBackupConfigAsync` across upload, preview execution, and retry.
+- **[P1-03] Hardened Unix master key persistence, concurrency, and failure protection (`PlatformServices.cs`, `BookmarkManager.cs`, `MainWindow.cs`)**: Introduced key-tagged `enc:v2:<source>:<keyId8>:<base64>` format (v1 compatible), serialized key creation with `CrossProcessLock` + `.master.meta` source pinning, and added `TryUnprotect` to preserve undecryptable ciphertext and alert the user.
+
+### Fixed & Improved (All 14 P2 Findings + Node 24 CI)
+- **[P2-01]** Migrated all 6 projects, build scripts, and CI workflows from EOL .NET 8 to **.NET 10 LTS** (`net10.0` / `net10.0-windows`).
+- **[P2-02]** Preserved case-distinct files (`App.js` vs `app.js`) on case-sensitive filesystems via `DeduplicateLocalSelectionTargets`.
+- **[P2-03]** Restored bookmark `InitialRemoteDir` automatically on connect in `FTPDX.Desktop`.
+- **[P2-04]** Enforced server-side archive security confirmation on upload retries.
+- **[P2-05]** Added `menu.cmd.confirm_overwrite` toggle to re-enable upload overwrite prompts in `FTPDX.Desktop`.
+- **[P2-06]** Prompted explicitly to abort or continue undecrypted when canceling FFFTP INI master-password retry.
+- **[P2-07]** Applied a single end-to-end async timeout across stdout/stderr reading and process exit in `TryRunCommandBounded`.
+- **[P2-08]** Replaced macOS `/usr/bin/security -w` CLI calls with direct `Security.framework` P/Invoke (`SecKeychainFindGenericPassword` / `SecKeychainAddGenericPassword`) so master keys never appear in process arguments.
+- **[P2-09 / P2-10]** Added exclusive left/right pane checkbox selection and $O(N)$ batched Select All via `_suppressItemCheckEvents`.
+- **[P2-11]** Added `DirectoryEntryLookupCache` during download planning/preview to eliminate repeated parent-directory disk enumerations while keeping live commit checks.
+- **[P2-12]** Blocked closing `MainWindow` during active remote mutations (delete/rename/mkdir) and recovery operations.
+- **[P2-13]** Declared explicit native runtime `Depends` in Linux `.deb` control metadata and added `ldd` audit output in CI.
+- **[P2-14 / CI]** Added optional Secret-gated macOS Developer ID signing/notarization and Windows Authenticode signing steps, and upgraded all GitHub Actions to Node 24 releases (`checkout@v6`, `setup-dotnet@v5`, `upload-artifact@v6`, `download-artifact@v7`, `action-gh-release@v3`).
+- **[Tests]** Added 6 `[Fact]` tests in `PlatformServicesTests.cs` (356 total cases: 320 Core on 3 OSes + 36 Windows).
+
 ## [v1.1.1] - 2026-12-09 (Cross-Platform Audit Fixes & Step 3 Feature Parity)
 
 ### Critical Cross-Platform Fixes

@@ -293,6 +293,9 @@ public static class BookmarkManager
     public static string Unprotect(string encryptedBase64)
         => PlatformServices.SecretProtector.Unprotect(encryptedBase64);
 
+    public static bool TryUnprotect(string encryptedText, out string plainText)
+        => PlatformServices.SecretProtector.TryUnprotect(encryptedText, out plainText);
+
     /// <summary>
     /// ブックマーク一覧を前方一致で高速絞り込みする。
     /// 優先度: (1) 表示名の前方一致 -> (2) FFFTPグループ配下ホスト名の前方一致 -> (3) ホストアドレスの前方一致

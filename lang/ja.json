@@ -2,7 +2,7 @@
   "code": "ja",
   "name": "日本語",
   "author": "salessystem-inc",
-  "version": "1.1.1",
+  "version": "1.1.2",
   "strings": {
     "app.title": "FTPDX {0} — 軽量・高耐久 並列FTP/FTPSクライアント",
     "app.about_title": "FTPDX バージョン情報",
@@ -450,6 +450,8 @@
     "ini.export_no_ftp_only": "FFFTP 互換 INI 形式で出力できる FTP / FTPS ブックマークがありません（{0} 件の SFTP / WebDAV / Amazon S3 ブックマークは INI 非対応です）。\n全プロトコルの移行には %APPDATA%\\FTPDX\\bookmarks.json をご利用ください。",
     "ini.export_skipped_non_ftp": "※ SFTP / WebDAV / Amazon S3 のブックマーク {0} 件は FFFTP 互換 INI 非対応のため除外しました:\n  {1}\n（全プロトコルの設定移行には %APPDATA%\\FTPDX\\bookmarks.json をご利用ください）",
     "s3.unsupported_keys_skipped_log": "[警告] {0} で未対応・属性取得不可の項目 {1} 件を一覧から除外しました: {2} ({3})",
-    "s3.unsupported_keys_skipped_status": "⚠ 未対応・属性取得不可の項目 {0} 件を除外: {1}"
+    "s3.unsupported_keys_skipped_status": "⚠ 未対応・属性取得不可の項目 {0} 件を除外: {1}",
+    "bm.decrypt_failed_warn": "ブックマーク「{0}」に保存されていた認証情報を現在の鍵で復号できませんでした。\nOS キーリングのロック状態や鍵設定を確認してください。\n※既存の暗号化データは消去せず保護しています。再接続する場合はパスワードを再入力してください。",
+    "ini.cancel_import_confirm": "マスターパスワード入力がキャンセルされました（未復号パスワード: {0:N0} 件）。\n\n未復号のままブックマークの取り込みを続行しますか？\n（「キャンセル」を選ぶと取り込み自体を中止し、既存のブックマークを変更しません）"
   }
 }

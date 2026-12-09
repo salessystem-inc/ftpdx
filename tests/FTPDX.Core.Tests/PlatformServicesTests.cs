@@ -82,20 +82,23 @@ public sealed class PlatformServicesTests : IDisposable
         string enc1 = protector.Protect(secret);
         string enc2 = protector.Protect(secret);
 
-        Assert.StartsWith(UnixAesGcmSecretProtector.FormatPrefix, enc1);
+        Assert.StartsWith(UnixAesGcmSecretProtector.FormatPrefixV2, enc1);
         Assert.NotEqual(enc1, enc2); // Random 12-byte nonce per encryption
         Assert.Equal(secret, protector.Unprotect(enc1));
         Assert.Equal(secret, protector.Unprotect(enc2));
 
         // Reloading key from disk (simulating process restart) decrypts identically
         protector.InvalidateCachedKey();
-        Assert.Equal(secret, protector.Unprotect(enc1));
+        Assert.True(protector.TryUnprotect(enc1, out string afterRestart));
+        Assert.Equal(secret, afterRestart);
 
-        // Tampered ciphertext MUST fail authentication tag check and return empty string safely
-        byte[] rawPayload = Convert.FromBase64String(enc1[UnixAesGcmSecretProtector.FormatPrefix.Length..]);
+        // Tampered ciphertext MUST fail authentication tag check and return false / empty string safely
+        int lastColon = enc1.LastIndexOf(':');
+        byte[] rawPayload = Convert.FromBase64String(enc1[(lastColon + 1)..]);
         rawPayload[^1] ^= 0xFF;
-        string tampered = UnixAesGcmSecretProtector.FormatPrefix + Convert.ToBase64String(rawPayload);
-        Assert.Equal("", protector.Unprotect(tampered));
+        string tampered = enc1[..(lastColon + 1)] + Convert.ToBase64String(rawPayload);
+        Assert.False(protector.TryUnprotect(tampered, out string tamperedOut));
+        Assert.Equal("", tamperedOut);
 
         // Foreign raw Base64 (e.g. Windows DPAPI token) MUST return empty string safely without throwing
         Assert.Equal("", protector.Unprotect(Convert.ToBase64String(Encoding.UTF8.GetBytes("FAKE_DPAPI_BLOB"))));
@@ -423,6 +426,240 @@ public sealed class PlatformServicesTests : IDisposable
             DownloadPathOwnershipMap.MapDirectoryOverride = null;
             DownloadPathOwnershipMap.InvalidateInMemoryCache();
         }
+    }
+
+    [Fact]
+    public void TransferSessionGuard_AllowsOnlyExactConfirmedSessionAndPath_AndRejectsMismatch()
+    {
+        // P1-01 (v1.1.2): Priority CI test #1 — "確認した転送先にだけ送る"
+        Assert.True(TransferSessionGuard.CanProceedWithConfirmedTarget(
+            isRemoteViewBoundToActiveSession: true,
+            expectedSessionId: "sess-1",
+            currentSessionId: "sess-1",
+            expectedRemotePath: "/public_html/app",
+            currentRemotePath: "/public_html/app/"));
+
+        // Must reject if remote view is still loading / unbound
+        Assert.False(TransferSessionGuard.CanProceedWithConfirmedTarget(
+            isRemoteViewBoundToActiveSession: false,
+            expectedSessionId: "sess-1",
+            currentSessionId: "sess-1",
+            expectedRemotePath: "/public_html/app",
+            currentRemotePath: "/public_html/app"));
+
+        // Must reject if connection session changed while confirmation dialog was open
+        Assert.False(TransferSessionGuard.CanProceedWithConfirmedTarget(
+            isRemoteViewBoundToActiveSession: true,
+            expectedSessionId: "sess-1",
+            currentSessionId: "sess-2",
+            expectedRemotePath: "/public_html/app",
+            currentRemotePath: "/public_html/app"));
+
+        // Must reject if directory listing finished and updated _remoteLoadedPath to another folder!
+        Assert.False(TransferSessionGuard.CanProceedWithConfirmedTarget(
+            isRemoteViewBoundToActiveSession: true,
+            expectedSessionId: "sess-1",
+            currentSessionId: "sess-1",
+            expectedRemotePath: "/staging",
+            currentRemotePath: "/production"));
+    }
+
+    [Fact]
+    public void UploadBackupConfigValidator_RejectsEmptyOrInvalidBackupDirWhenEnabled_AndAllowsWhenDisabled()
+    {
+        // P1-02 (v1.1.2): Priority CI test #2 — "バックアップ未設定なら送らない"
+        // Disabled -> allowed with null config
+        Assert.True(UploadBackupConfigValidator.TryValidate(false, "", "prod.example.com", out var offCfg, out _));
+        Assert.Null(offCfg);
+
+        // Enabled + empty / whitespace -> MUST return false (NEVER fall back to null/no-backup!)
+        Assert.False(UploadBackupConfigValidator.TryValidate(true, "", "prod.example.com", out var emptyCfg, out string err1));
+        Assert.Null(emptyCfg);
+        Assert.Equal("backup.dir_required", err1);
+
+        Assert.False(UploadBackupConfigValidator.TryValidate(true, "   ", "prod.example.com", out var wsCfg, out _));
+        Assert.Null(wsCfg);
+
+        // Enabled + valid writable directory -> returns non-null config with AbortOnBackupFailure=true
+        string validDir = Path.Combine(_tempRoot, "valid_backup_root");
+        Assert.True(UploadBackupConfigValidator.TryValidate(true, validDir, "prod.example.com", out var okCfg, out string errOk));
+        Assert.NotNull(okCfg);
+        Assert.Equal("", errOk);
+        Assert.True(okCfg!.AbortOnBackupFailure);
+        Assert.True(Directory.Exists(validDir));
+    }
+
+    [Fact]
+    public void UnixAesGcmSecretProtector_KeyIdBinding_SurvivesKeyringFlap_SerializesConcurrentInit_AndReportsFailure()
+    {
+        // P1-03 (v1.1.2): Priority CI test #3 — "再起動後も同じ鍵で復号できる" + concurrent init safety!
+        string keyDir = Path.Combine(_tempRoot, "p103_key_stability");
+        Directory.CreateDirectory(keyDir);
+
+        // Scenario A: Saved with keyfile (.master.key) while keyring was unavailable ->
+        //             On restart, OS keyring becomes available -> MUST STILL decrypt the kf-tagged secret
+        //             and MUST keep using the bound .master.meta source without switching keys!
+        byte[]? fakeKeyringSlot = null;
+        var p1 = new UnixAesGcmSecretProtector
+        {
+            KeyDirectoryOverrideForTest = keyDir,
+            DisableOsKeyringForTest = true
+        };
+        const string secretA = "StableSecret_AcrossKeyringFlap!99";
+        string tokenKf = p1.Protect(secretA);
+        Assert.StartsWith("enc:v2:kf:", tokenKf);
+
+        // Restart with simulated keyring suddenly available!
+        var p2 = new UnixAesGcmSecretProtector
+        {
+            KeyDirectoryOverrideForTest = keyDir,
+            DisableOsKeyringForTest = false,
+            TestKeyringSourceCodeOverride = UnixAesGcmSecretProtector.SourceSecretService,
+            TestKeyringLoadOverride = () => fakeKeyringSlot,
+            TestKeyringStoreOverride = k => { fakeKeyringSlot = (byte[])k.Clone(); return true; }
+        };
+        Assert.True(p2.TryUnprotect(tokenKf, out string decryptedAfterFlap));
+        Assert.Equal(secretA, decryptedAfterFlap);
+
+        // Saving a second secret on p2 MUST stay on the same persisted kf key (never silently switch to ss)
+        string tokenKf2 = p2.Protect("SecondSecret");
+        Assert.StartsWith("enc:v2:kf:", tokenKf2);
+        Assert.Null(fakeKeyringSlot);
+
+        // Scenario B: Saved with OS keyring -> later keyring becomes locked/unavailable ->
+        //             TryUnprotect MUST return false (never silently generate a different key or wipe data!)
+        string krDir = Path.Combine(_tempRoot, "p103_keyring_locked");
+        Directory.CreateDirectory(krDir);
+        byte[]? simulatedKr = null;
+        bool keyringAvailable = true;
+
+        var pKr1 = new UnixAesGcmSecretProtector
+        {
+            KeyDirectoryOverrideForTest = krDir,
+            DisableOsKeyringForTest = false,
+            TestKeyringSourceCodeOverride = UnixAesGcmSecretProtector.SourceKeychain,
+            TestKeyringLoadOverride = () => keyringAvailable ? simulatedKr : null,
+            TestKeyringStoreOverride = k => { if (!keyringAvailable) return false; simulatedKr = (byte[])k.Clone(); return true; }
+        };
+        string tokenKc = pKr1.Protect("MacKeychainSecret!");
+        Assert.StartsWith("enc:v2:kc:", tokenKc);
+
+        // Lock keyring & simulate restart
+        keyringAvailable = false;
+        pKr1.InvalidateCachedKey();
+        Assert.False(pKr1.TryUnprotect(tokenKc, out string failOut));
+        Assert.Equal("", failOut);
+
+        // Unlock keyring again -> original token decrypts cleanly!
+        keyringAvailable = true;
+        Assert.True(pKr1.TryUnprotect(tokenKc, out string recoveredOut));
+        Assert.Equal("MacKeychainSecret!", recoveredOut);
+
+        // Scenario C: Concurrent first-time initialization from 4 threads -> ALL share the exact same key!
+        string raceDir = Path.Combine(_tempRoot, "p103_concurrent_init");
+        Directory.CreateDirectory(raceDir);
+        var tokens = new string[4];
+        var tasks = new System.Threading.Tasks.Task[4];
+        for (int i = 0; i < 4; i++)
+        {
+            int idx = i;
+            tasks[i] = System.Threading.Tasks.Task.Run(() =>
+            {
+                var procProt = new UnixAesGcmSecretProtector
+                {
+                    KeyDirectoryOverrideForTest = raceDir,
+                    DisableOsKeyringForTest = true
+                };
+                tokens[idx] = procProt.Protect($"ConcurrentSecret_{idx}");
+            });
+        }
+        System.Threading.Tasks.Task.WaitAll(tasks);
+
+        var verifier = new UnixAesGcmSecretProtector
+        {
+            KeyDirectoryOverrideForTest = raceDir,
+            DisableOsKeyringForTest = true
+        };
+        for (int i = 0; i < 4; i++)
+        {
+            Assert.True(verifier.TryUnprotect(tokens[i], out string dec));
+            Assert.Equal($"ConcurrentSecret_{i}", dec);
+        }
+    }
+
+    [Fact]
+    public void UnixAesGcmSecretProtector_TryRunCommandBounded_TimesOutSlowChildProcessWithinDeadline()
+    {
+        // P2-07 (v1.1.2): Slow child process that holds stdout open MUST be killed and return null within timeout!
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        string? res;
+        if (OperatingSystem.IsWindows())
+        {
+            res = UnixAesGcmSecretProtector.TryRunCommandBounded("cmd.exe", new[] { "/c", "ping -n 10 127.0.0.1 >nul" }, null, timeoutMs: 300);
+        }
+        else
+        {
+            res = UnixAesGcmSecretProtector.TryRunCommandBounded("/bin/sh", new[] { "-c", "sleep 10" }, null, timeoutMs: 300);
+        }
+        sw.Stop();
+
+        Assert.Null(res);
+        Assert.True(sw.Elapsed < TimeSpan.FromSeconds(4), $"Expected bounded timeout < 4s, took {sw.Elapsed.TotalSeconds:0.0}s");
+    }
+
+    [Fact]
+    public void FtpTransferEngine_DeduplicateLocalSelectionTargets_PreservesCaseDistinctFilesOnCaseSensitiveVolume()
+    {
+        // P2-02 (v1.1.2): On case-sensitive volumes (Linux ext4), App.js and app.js MUST BOTH be preserved!
+        string dir = Path.Combine(_tempRoot, "p202_case_upload");
+        Directory.CreateDirectory(dir);
+        string upper = Path.Combine(dir, "App.js");
+        string lower = Path.Combine(dir, "app.js");
+
+        var targets = new[]
+        {
+            new LocalSelectionTarget(upper, IsDirectory: false),
+            new LocalSelectionTarget(lower, IsDirectory: false),
+            new LocalSelectionTarget(upper, IsDirectory: false) // exact duplicate
+        };
+
+        var deduped = FtpTransferEngine.DeduplicateLocalSelectionTargets(targets);
+        if (!OperatingSystem.IsWindows() && PlatformServices.PathService.IsDirectoryCaseSensitive(dir))
+        {
+            Assert.Equal(2, deduped.Count);
+            Assert.Contains(deduped, t => t.LocalPath == upper);
+            Assert.Contains(deduped, t => t.LocalPath == lower);
+        }
+        else
+        {
+            Assert.Single(deduped);
+        }
+    }
+
+    [Fact]
+    public void DownloadPlanning_DirectoryEntryLookupCache_EnumeratesEachParentFolderAtMostOnceForManyFiles()
+    {
+        // P2-11 (v1.1.2): Planning collision resolution for 100 files in the same folder MUST enumerate disk at most once!
+        string dlRoot = Path.Combine(_tempRoot, "p211_cache_dl");
+        string subDir = Path.Combine(dlRoot, "assets");
+        Directory.CreateDirectory(subDir);
+        File.WriteAllText(Path.Combine(subDir, "existing.txt"), "EXIST", new UTF8Encoding(false));
+
+        var jobs = new System.Collections.Generic.List<TransferJob>();
+        for (int i = 0; i < 100; i++)
+        {
+            string rem = $"/assets/file_{i:000}.dat";
+            string loc = FtpTransferEngine.BuildSafeLocalPath(dlRoot, rem);
+            jobs.Add(new TransferJob(rem, loc, 10, IsUpload: false, TransferJobKind.FileTransfer, dlRoot));
+        }
+
+        var cache = new DirectoryEntryLookupCache();
+        var resolved = FtpTransferEngine.DeduplicateAndResolveDownloadCollisions(
+            jobs, null, "ftp.example.com|21|u", DownloadOwnershipIndex.Empty, null, cache);
+
+        Assert.Equal(100, resolved.Count);
+        // Only dlRoot and dlRoot/assets (<= 2 directories) should ever be enumerated across all 100 files!
+        Assert.InRange(cache.DiskEnumerationCount, 1, 2);
     }
 }
 
