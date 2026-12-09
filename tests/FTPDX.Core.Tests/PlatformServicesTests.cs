@@ -861,7 +861,27 @@ public sealed class PlatformServicesTests : IDisposable
         private long _clock = 1700000000;
         public int StoreCount { get; private set; }
         public int OverwriteCount { get; private set; }
+        public bool ReturnNewestFirstInLookup { get; set; }
         public Action<string, IReadOnlyList<string>>? OnBeforeCommand { get; set; }
+
+        public void SeedLegacyItemWithTimestamp(byte[] key, long unixSeconds)
+        {
+            lock (_sync)
+            {
+                string attrKey = "application=ftpdx|purpose=masterkey";
+                _items[attrKey] = new StoredSecret(attrKey, null, unixSeconds, Convert.ToHexString(key));
+            }
+        }
+
+        public void SeedTaggedItemWithTimestamp(byte[] key, long unixSeconds)
+        {
+            lock (_sync)
+            {
+                string kid = UnixAesGcmSecretProtector.ComputeKeyId(key);
+                string attrKey = $"application=ftpdx|key_id={kid}|purpose=masterkey";
+                _items[attrKey] = new StoredSecret(attrKey, kid, unixSeconds, Convert.ToHexString(key));
+            }
+        }
 
         public void SeedLegacyItem(byte[] key)
         {
@@ -921,18 +941,19 @@ public sealed class PlatformServicesTests : IDisposable
 
                 if (verb == "lookup")
                 {
-                    if (_items.TryGetValue(exactAttrKey, out var found))
+                    if (!ReturnNewestFirstInLookup && _items.TryGetValue(exactAttrKey, out var found))
                     {
                         return new UnixAesGcmSecretProtector.BoundedCommandResult(true, false, false, 0, found.SecretHex + "\n", "");
                     }
-                    // Also allow attribute-subset lookup matching real secret-tool if exact match absent
-                    var subsetMatches = _items.Values
+                    // Simulate libsecret subset lookup (when ReturnNewestFirstInLookup=true, newer tagged item shadows legacy item!)
+                    var subsetQuery = _items.Values
                         .Where(item => attrs.All(kv =>
                             (kv.Key == "application" && kv.Value == "ftpdx") ||
                             (kv.Key == "purpose" && kv.Value == "masterkey") ||
-                            (kv.Key == "key_id" && string.Equals(item.KeyId, kv.Value, StringComparison.Ordinal))))
-                        .OrderBy(item => item.Created)
-                        .ToList();
+                            (kv.Key == "key_id" && string.Equals(item.KeyId, kv.Value, StringComparison.Ordinal))));
+                    var subsetMatches = (ReturnNewestFirstInLookup
+                        ? subsetQuery.OrderByDescending(item => item.Created)
+                        : subsetQuery.OrderBy(item => item.Created)).ToList();
                     if (subsetMatches.Count > 0)
                     {
                         return new UnixAesGcmSecretProtector.BoundedCommandResult(true, false, false, 0, subsetMatches[0].SecretHex + "\n", "");
@@ -950,21 +971,29 @@ public sealed class PlatformServicesTests : IDisposable
                     {
                         return new UnixAesGcmSecretProtector.BoundedCommandResult(true, false, false, 1, "", "");
                     }
-                    var sb = new StringBuilder();
+                    // Real libsecret 0.21.7 behavior: item blocks (including secret + formatted created timestamp) go to STDOUT,
+                    // while attribute.* = ... lines go to STDERR!
+                    var sbOut = new StringBuilder();
+                    var sbErr = new StringBuilder();
                     int idx = 1;
                     foreach (var m in matches)
                     {
-                        sb.AppendLine($"[/org/freedesktop/secrets/collection/login/{idx++}]");
-                        sb.AppendLine("label = FTPDX Master Key");
-                        sb.AppendLine($"created = {m.Created}");
-                        sb.AppendLine("attribute.application = ftpdx");
-                        sb.AppendLine("attribute.purpose = masterkey");
+                        string createdText = DateTimeOffset.FromUnixTimeSeconds(m.Created).UtcDateTime.ToString("yyyy-MM-dd HH:mm:ss", System.Globalization.CultureInfo.InvariantCulture);
+                        sbOut.AppendLine($"[/org/freedesktop/secrets/collection/login/{idx++}]");
+                        sbOut.AppendLine("label = FTPDX Master Key");
+                        sbOut.AppendLine($"secret = {m.SecretHex}");
+                        sbOut.AppendLine($"created = {createdText}");
+                        sbOut.AppendLine($"modified = {createdText}");
+                        sbOut.AppendLine("schema = org.freedesktop.Secret.Generic");
+
+                        sbErr.AppendLine("attribute.application = ftpdx");
+                        sbErr.AppendLine("attribute.purpose = masterkey");
                         if (!string.IsNullOrEmpty(m.KeyId))
                         {
-                            sb.AppendLine($"attribute.key_id = {m.KeyId}");
+                            sbErr.AppendLine($"attribute.key_id = {m.KeyId}");
                         }
                     }
-                    return new UnixAesGcmSecretProtector.BoundedCommandResult(true, false, false, 0, sb.ToString(), "");
+                    return new UnixAesGcmSecretProtector.BoundedCommandResult(true, false, false, 0, sbOut.ToString(), sbErr.ToString());
                 }
 
                 return new UnixAesGcmSecretProtector.BoundedCommandResult(true, false, false, 1, "", "unknown verb");
@@ -1247,6 +1276,308 @@ public sealed class PlatformServicesTests : IDisposable
             isConfigured: true, isConnecting: false, isDisconnecting: false, isRemoteListValid: true,
             remoteLoadedSessionId: "s1", activeSessionId: "s1", remoteLoadedPath: "/app",
             isTransferring: false, isRemoteMutationRunning: false, isRecoveryOperationRunning: true));
+    }
+
+    [Fact]
+    public void UnixAesGcmSecretProtector_LinuxSecretService_NormalAttributeStdErrSucceeds_AndRealStdErrFailsClosed()
+    {
+        // P1 (v1.1.5): libsecret 0.21.x writes `attribute.* = ...` to stderr on normal `search --all` success.
+        // Normal attribute lines MUST NOT be treated as errors, while genuine error lines MUST fail closed!
+        const string normalAttrStdErr = "attribute.application = ftpdx\nattribute.purpose = masterkey\nattribute.key_id = 1234abcd\n";
+        Assert.False(UnixAesGcmSecretProtector.HasRealSecretToolStdErr(normalAttrStdErr, out string noErr));
+        Assert.Equal("", noErr);
+
+        const string mixedRealErr = "attribute.application = ftpdx\nsecret-tool: Cannot autolaunch D-Bus without X11 $DISPLAY\n";
+        Assert.True(UnixAesGcmSecretProtector.HasRealSecretToolStdErr(mixedRealErr, out string extractedErr));
+        Assert.Contains("Cannot autolaunch D-Bus", extractedErr);
+
+        // End-to-end: First-time Protect() against FakeLinuxSecretServiceStore (which writes attribute.* to stderr)
+        // MUST succeed and re-decrypt cleanly after restart!
+        var fakeService = new FakeLinuxSecretServiceStore();
+        string keyDir = Path.Combine(_tempRoot, "p1_v115_stderr_ok");
+        string lockDir = Path.Combine(_tempRoot, "p1_v115_stderr_lock");
+        Directory.CreateDirectory(keyDir);
+
+        var prot = new UnixAesGcmSecretProtector
+        {
+            KeyDirectoryOverrideForTest = keyDir,
+            UserGlobalKeyringLockDirectoryOverrideForTest = lockDir,
+            ForceLinuxKeyringPathForTest = true,
+            TestKeyringSourceCodeOverride = UnixAesGcmSecretProtector.SourceSecretService,
+            TestCommandRunnerOverride = fakeService.Execute
+        };
+
+        string enc = prot.Protect("LinuxKeyringWorks_日本語!");
+        Assert.StartsWith("enc:v2:ss:", enc);
+        prot.InvalidateCachedKey();
+        Assert.True(prot.TryUnprotect(enc, out string dec));
+        Assert.Equal("LinuxKeyringWorks_日本語!", dec);
+
+        // If secret-tool emits a genuine D-Bus error on stderr, Protect() MUST fail closed (never overwrite)!
+        string errDir = Path.Combine(_tempRoot, "p1_v115_real_stderr_fail");
+        Directory.CreateDirectory(errDir);
+        var protErr = new UnixAesGcmSecretProtector
+        {
+            KeyDirectoryOverrideForTest = errDir,
+            UserGlobalKeyringLockDirectoryOverrideForTest = lockDir,
+            ForceLinuxKeyringPathForTest = true,
+            TestKeyringSourceCodeOverride = UnixAesGcmSecretProtector.SourceSecretService,
+            TestCommandRunnerOverride = (_, _, _, _) => new UnixAesGcmSecretProtector.BoundedCommandResult(
+                true, false, false, 1, "", "secret-tool: The name org.freedesktop.secrets was not provided")
+        };
+        Assert.Throws<InvalidOperationException>(() => protErr.Protect("ShouldFailClosed"));
+    }
+
+    [Fact]
+    public void UnixAesGcmSecretProtector_LinuxSecretService_CoexistingOldAndNewKeys_DecryptsBothAndParsesIsoCreatedTime()
+    {
+        // P2-01 (v1.1.5):
+        // 1) ParseSecretToolTimestampTicks parses libsecret ISO/datetime strings AND unix timestamps accurately.
+        Assert.True(UnixAesGcmSecretProtector.TryParseSecretToolTimestampTicks("2026-01-15 09:30:00", out long tOld));
+        Assert.True(UnixAesGcmSecretProtector.TryParseSecretToolTimestampTicks("2026-12-10 01:05:00", out long tNew));
+        Assert.True(tOld < tNew);
+        Assert.True(UnixAesGcmSecretProtector.TryParseSecretToolTimestampTicks("2026-06-01T12:00:00Z", out long tMid));
+        Assert.True(tOld < tMid && tMid < tNew);
+
+        // 2) Coexisting OLD legacy keyless key + NEWER tagged key where ambiguous `lookup` returns NEWER key first!
+        var fakeService = new FakeLinuxSecretServiceStore { ReturnNewestFirstInLookup = true };
+        byte[] oldLegacyKey = System.Security.Cryptography.RandomNumberGenerator.GetBytes(32);
+        byte[] newTaggedKey = System.Security.Cryptography.RandomNumberGenerator.GetBytes(32);
+        string oldKeyId = UnixAesGcmSecretProtector.ComputeKeyId(oldLegacyKey);
+        string newKeyId = UnixAesGcmSecretProtector.ComputeKeyId(newTaggedKey);
+
+        long oldEpoch = new DateTimeOffset(2025, 11, 1, 10, 0, 0, TimeSpan.Zero).ToUnixTimeSeconds();
+        long newEpoch = new DateTimeOffset(2026, 12, 10, 1, 0, 0, TimeSpan.Zero).ToUnixTimeSeconds();
+        fakeService.SeedLegacyItemWithTimestamp(oldLegacyKey, oldEpoch);
+        fakeService.SeedTaggedItemWithTimestamp(newTaggedKey, newEpoch);
+
+        // Encrypt tokens under BOTH keys (v2 old, v2 new, AND legacy v1 old!)
+        string keyDir = Path.Combine(_tempRoot, "p201_coexist_dir");
+        string lockDir = Path.Combine(_tempRoot, "p201_coexist_lock");
+        Directory.CreateDirectory(keyDir);
+
+        static string EncryptRawV2(byte[] key, string source, string plain)
+        {
+            byte[] nonce = System.Security.Cryptography.RandomNumberGenerator.GetBytes(12);
+            byte[] pt = Encoding.UTF8.GetBytes(plain);
+            byte[] ct = new byte[pt.Length];
+            byte[] tag = new byte[16];
+            using var aes = new System.Security.Cryptography.AesGcm(key, 16);
+            aes.Encrypt(nonce, pt, ct, tag, Encoding.UTF8.GetBytes("FTPDX.Secret.v2"));
+            byte[] payload = new byte[12 + 16 + ct.Length];
+            Buffer.BlockCopy(nonce, 0, payload, 0, 12);
+            Buffer.BlockCopy(tag, 0, payload, 12, 16);
+            Buffer.BlockCopy(ct, 0, payload, 28, ct.Length);
+            return $"enc:v2:{source}:{UnixAesGcmSecretProtector.ComputeKeyId(key)}:{Convert.ToBase64String(payload)}";
+        }
+
+        static string EncryptRawV1(byte[] key, string plain)
+        {
+            byte[] nonce = System.Security.Cryptography.RandomNumberGenerator.GetBytes(12);
+            byte[] pt = Encoding.UTF8.GetBytes(plain);
+            byte[] ct = new byte[pt.Length];
+            byte[] tag = new byte[16];
+            using var aes = new System.Security.Cryptography.AesGcm(key, 16);
+            aes.Encrypt(nonce, pt, ct, tag, Encoding.UTF8.GetBytes("FTPDX.Secret.v1"));
+            byte[] payload = new byte[12 + 16 + ct.Length];
+            Buffer.BlockCopy(nonce, 0, payload, 0, 12);
+            Buffer.BlockCopy(tag, 0, payload, 12, 16);
+            Buffer.BlockCopy(ct, 0, payload, 28, ct.Length);
+            return UnixAesGcmSecretProtector.FormatPrefixV1 + Convert.ToBase64String(payload);
+        }
+
+        string tokenV2Old = EncryptRawV2(oldLegacyKey, UnixAesGcmSecretProtector.SourceSecretService, "OldLegacyV2Secret");
+        string tokenV2New = EncryptRawV2(newTaggedKey, UnixAesGcmSecretProtector.SourceSecretService, "NewTaggedV2Secret");
+        string tokenV1Old = EncryptRawV1(oldLegacyKey, "OldLegacyV1Secret");
+
+        var prot = new UnixAesGcmSecretProtector
+        {
+            KeyDirectoryOverrideForTest = keyDir,
+            UserGlobalKeyringLockDirectoryOverrideForTest = lockDir,
+            ForceLinuxKeyringPathForTest = true,
+            TestKeyringSourceCodeOverride = UnixAesGcmSecretProtector.SourceSecretService,
+            TestCommandRunnerOverride = fakeService.Execute
+        };
+
+        // Even though ambiguous `lookup` returns newTaggedKey first, individual search-entry inspection MUST decrypt ALL 3!
+        Assert.True(prot.TryUnprotect(tokenV2Old, out string decOldV2));
+        Assert.Equal("OldLegacyV2Secret", decOldV2);
+
+        Assert.True(prot.TryUnprotect(tokenV2New, out string decNewV2));
+        Assert.Equal("NewTaggedV2Secret", decNewV2);
+
+        Assert.True(prot.TryUnprotect(tokenV1Old, out string decOldV1));
+        Assert.Equal("OldLegacyV1Secret", decOldV1);
+
+        // 3) When two tagged keys coexist without a legacy key, canonical selection MUST pick the earlier ISO created timestamp!
+        var twoTaggedService = new FakeLinuxSecretServiceStore();
+        byte[] earlierKey = System.Security.Cryptography.RandomNumberGenerator.GetBytes(32);
+        byte[] laterKey = System.Security.Cryptography.RandomNumberGenerator.GetBytes(32);
+        twoTaggedService.SeedTaggedItemWithTimestamp(laterKey, newEpoch);
+        twoTaggedService.SeedTaggedItemWithTimestamp(earlierKey, oldEpoch);
+
+        string twoDir = Path.Combine(_tempRoot, "p201_two_tagged_dir");
+        Directory.CreateDirectory(twoDir);
+        var protTwo = new UnixAesGcmSecretProtector
+        {
+            KeyDirectoryOverrideForTest = twoDir,
+            UserGlobalKeyringLockDirectoryOverrideForTest = lockDir,
+            ForceLinuxKeyringPathForTest = true,
+            TestKeyringSourceCodeOverride = UnixAesGcmSecretProtector.SourceSecretService,
+            TestCommandRunnerOverride = twoTaggedService.Execute
+        };
+        string tokTwo = protTwo.Protect("PickEarlierTimestamp");
+        Assert.StartsWith($"enc:v2:ss:{UnixAesGcmSecretProtector.ComputeKeyId(earlierKey)}:", tokTwo);
+    }
+
+    [Fact]
+    public void UnixAesGcmSecretProtector_UserGlobalLockDirectory_NeverUsesSharedTempAndRejectsForeignUidOrPermissiveMode()
+    {
+        // P2-02 (v1.1.5):
+        // 1) Default user-global lock directory MUST NEVER fall back to shared /tmp (Path.GetTempPath())!
+        var defaultProt = new UnixAesGcmSecretProtector();
+        string resolvedDefault = defaultProt.ResolveUserGlobalKeyringLockDirectory();
+        Assert.False(string.IsNullOrWhiteSpace(resolvedDefault));
+        if (!OperatingSystem.IsWindows())
+        {
+            string normTemp = Path.GetFullPath(Path.GetTempPath()).TrimEnd('/');
+            string normResolved = Path.GetFullPath(resolvedDefault);
+            bool underSharedTemp = normResolved.StartsWith(normTemp + "/", StringComparison.Ordinal);
+            Assert.False(
+                underSharedTemp,
+                $"User-global lock dir MUST NOT live under shared temp dir '{normTemp}': {normResolved}");
+        }
+
+        // 2) Directory owned by a different UID MUST be rejected with UnauthorizedAccessException!
+        string lockDirForeign = Path.Combine(_tempRoot, "p202_foreign_uid_lock");
+        Directory.CreateDirectory(lockDirForeign);
+        var protForeign = new UnixAesGcmSecretProtector
+        {
+            TestCurrentUidOverride = () => 1000u,
+            TestStatDirectoryOverride = _ => (true, 9999u, true, 0x1C0) // 0700 owned by UID 9999 != 1000
+        };
+        Assert.Throws<UnauthorizedAccessException>(() => protForeign.EnsureUserPrivateLockDirectoryStrict(lockDirForeign));
+
+        // 3) Stat failure (unverifiable owner) MUST be rejected with UnauthorizedAccessException!
+        var protStatFail = new UnixAesGcmSecretProtector
+        {
+            TestCurrentUidOverride = () => 1000u,
+            TestStatDirectoryOverride = _ => (false, 0u, false, 0)
+        };
+        Assert.Throws<UnauthorizedAccessException>(() => protStatFail.EnsureUserPrivateLockDirectoryStrict(lockDirForeign));
+
+        // 4) Own UID + 0700 passes cleanly!
+        var protOwned = new UnixAesGcmSecretProtector
+        {
+            TestCurrentUidOverride = () => 1000u,
+            TestStatDirectoryOverride = _ => (true, 1000u, true, 0x1C0) // 0700 octal == 0x1C0
+        };
+        protOwned.EnsureUserPrivateLockDirectoryStrict(lockDirForeign);
+    }
+
+    [Fact]
+    public void UnixAesGcmSecretProtector_RealLinuxSecretService_FirstStoreAndLegacyMigration_EndToEnd()
+    {
+        // P1 + P2-01 (v1.1.5): Executes against the REAL Linux gnome-keyring-daemon + secret-tool on ubuntu-latest CI!
+        if (!OperatingSystem.IsLinux() ||
+            !string.Equals(Environment.GetEnvironmentVariable("FTPDX_RUN_REAL_SECRET_SERVICE_TESTS"), "1", StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        void ClearRealKeyring()
+        {
+            _ = UnixAesGcmSecretProtector.TryRunCommandDetailed(
+                "secret-tool", new[] { "clear", "application", "ftpdx", "purpose", "masterkey" }, null, 3000);
+        }
+
+        ClearRealKeyring();
+        try
+        {
+            // Phase 1: Fresh first-time store -> real secret-tool store + post-store search --all (with stderr attributes!) -> restart decrypt
+            string dir1 = Path.Combine(_tempRoot, "real_ss_fresh");
+            Directory.CreateDirectory(dir1);
+
+            var freshProt = new UnixAesGcmSecretProtector
+            {
+                KeyDirectoryOverrideForTest = dir1,
+                ForceLinuxKeyringPathForTest = true
+            };
+
+            const string freshSecret = "RealGnomeKeyring_FirstStore_日本語#2026";
+            string encFresh = freshProt.Protect(freshSecret);
+            Assert.StartsWith("enc:v2:ss:", encFresh);
+            Assert.True(File.Exists(Path.Combine(dir1, ".master.meta")));
+            Assert.False(File.Exists(Path.Combine(dir1, ".master.key")));
+
+            var restartedProt = new UnixAesGcmSecretProtector
+            {
+                KeyDirectoryOverrideForTest = dir1,
+                ForceLinuxKeyringPathForTest = true
+            };
+            Assert.True(restartedProt.TryUnprotect(encFresh, out string decFresh));
+            Assert.Equal(freshSecret, decFresh);
+
+            // Phase 2: Legacy v1.0-v1.1.3 keyless migration + coexistence with a newer tagged key in REAL gnome-keyring!
+            ClearRealKeyring();
+
+            byte[] legacyKey = System.Security.Cryptography.RandomNumberGenerator.GetBytes(32);
+            string legacyKeyId = UnixAesGcmSecretProtector.ComputeKeyId(legacyKey);
+            var seedLegacy = UnixAesGcmSecretProtector.TryRunCommandDetailed(
+                "secret-tool",
+                new[] { "store", "--label=FTPDX Master Key", "application", "ftpdx", "purpose", "masterkey" },
+                Convert.ToHexString(legacyKey),
+                3000);
+            Assert.Equal(0, seedLegacy.ExitCode);
+
+            // Also store a SECOND newer tagged key so BOTH legacy and new coexist in the real Secret Service!
+            byte[] newerKey = System.Security.Cryptography.RandomNumberGenerator.GetBytes(32);
+            string newerKeyId = UnixAesGcmSecretProtector.ComputeKeyId(newerKey);
+            var seedNewer = UnixAesGcmSecretProtector.TryRunCommandDetailed(
+                "secret-tool",
+                new[] { "store", $"--label=FTPDX Master Key ({newerKeyId})", "application", "ftpdx", "purpose", "masterkey", "key_id", newerKeyId },
+                Convert.ToHexString(newerKey),
+                3000);
+            Assert.Equal(0, seedNewer.ExitCode);
+
+            // Build a legacy v1 token using legacyKey
+            byte[] v1Nonce = System.Security.Cryptography.RandomNumberGenerator.GetBytes(12);
+            byte[] v1Plain = Encoding.UTF8.GetBytes("RealLegacyV1Password!");
+            byte[] v1Ct = new byte[v1Plain.Length];
+            byte[] v1Tag = new byte[16];
+            using (var aes = new System.Security.Cryptography.AesGcm(legacyKey, 16))
+            {
+                aes.Encrypt(v1Nonce, v1Plain, v1Ct, v1Tag, Encoding.UTF8.GetBytes("FTPDX.Secret.v1"));
+            }
+            byte[] v1Payload = new byte[12 + 16 + v1Ct.Length];
+            Buffer.BlockCopy(v1Nonce, 0, v1Payload, 0, 12);
+            Buffer.BlockCopy(v1Tag, 0, v1Payload, 12, 16);
+            Buffer.BlockCopy(v1Ct, 0, v1Payload, 28, v1Ct.Length);
+            string legacyV1Token = UnixAesGcmSecretProtector.FormatPrefixV1 + Convert.ToBase64String(v1Payload);
+
+            // Upgrade from v1.1.1 (no .master.meta yet)
+            string migrateDir = Path.Combine(_tempRoot, "real_ss_migrate");
+            Directory.CreateDirectory(migrateDir);
+            var migrateProt = new UnixAesGcmSecretProtector
+            {
+                KeyDirectoryOverrideForTest = migrateDir,
+                ForceLinuxKeyringPathForTest = true
+            };
+
+            string encAfterMigrate = migrateProt.Protect("PostMigrationSecret!");
+            Assert.StartsWith($"enc:v2:ss:{legacyKeyId}:", encAfterMigrate);
+
+            migrateProt.InvalidateCachedKey();
+            Assert.True(migrateProt.TryUnprotect(encAfterMigrate, out string decAfterMigrate));
+            Assert.Equal("PostMigrationSecret!", decAfterMigrate);
+
+            Assert.True(migrateProt.TryUnprotect(legacyV1Token, out string decV1));
+            Assert.Equal("RealLegacyV1Password!", decV1);
+        }
+        finally
+        {
+            ClearRealKeyring();
+        }
     }
 }
 

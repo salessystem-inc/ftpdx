@@ -39,6 +39,44 @@ jobs:
       - name: Run cross-platform Core regression tests (xUnit / net10.0)
         run: dotnet test tests/FTPDX.Core.Tests/FTPDX.Core.Tests.csproj -c Release --no-restore
 
+      - name: Run real Linux Secret Service (gnome-keyring + secret-tool) regression tests
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y libsecret-tools gnome-keyring dbus-bin
+          dbus-run-session -- bash -c '
+            set -euo pipefail
+            TMP_XDG="$(mktemp -d)"
+            trap "rm -rf \"${TMP_XDG}\"" EXIT
+            export XDG_DATA_HOME="${TMP_XDG}/data"
+            export XDG_CONFIG_HOME="${TMP_XDG}/config"
+            export XDG_STATE_HOME="${TMP_XDG}/state"
+            mkdir -p "${XDG_DATA_HOME}" "${XDG_CONFIG_HOME}" "${XDG_STATE_HOME}"
+            chmod 0700 "${XDG_DATA_HOME}" "${XDG_CONFIG_HOME}" "${XDG_STATE_HOME}"
+
+            printf "%s\n" "ftpdx-ci-keyring-pass" | gnome-keyring-daemon --replace --unlock --components=secrets >/dev/null 2>&1
+
+            READY=0
+            for _ in $(seq 1 30); do
+              if printf "%s" "probe-ok" | secret-tool store --label="FTPDX CI Probe" application ftpdx-ci-probe purpose probe >/dev/null 2>&1; then
+                secret-tool clear application ftpdx-ci-probe purpose probe >/dev/null 2>&1 || true
+                READY=1
+                break
+              fi
+              sleep 0.2
+            done
+            if [[ "${READY}" -ne 1 ]]; then
+              echo "ERROR: gnome-keyring-daemon Secret Service did not become writable within timeout" >&2
+              exit 1
+            fi
+
+            FTPDX_RUN_REAL_SECRET_SERVICE_TESTS=1 dotnet test tests/FTPDX.Core.Tests/FTPDX.Core.Tests.csproj \
+              -c Release --no-restore --no-build \
+              --filter "FullyQualifiedName~RealLinuxSecretService"
+          ' 
+
   build:
     name: Build & Test Windows (WinForms + Installer / .NET 10 LTS)
     runs-on: windows-latest
@@ -376,7 +414,7 @@ jobs:
 
           printf '%s\n' \
             'Package: ftpdx' \
-            'Version: 1.1.4' \
+            'Version: 1.1.5' \
             'Section: net' \
             'Priority: optional' \
             'Architecture: amd64' \

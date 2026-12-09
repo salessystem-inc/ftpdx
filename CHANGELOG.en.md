@@ -1,3 +1,18 @@
+## [v1.1.5] - 2026-12-10 (P1 Linux `secret-tool` stderr Regression Fix, Real Secret Service CI Test & P2 Fixes)
+
+### Security & Critical Fixes (P1)
+- **[P1] Fixed Linux `secret-tool search --all` misclassifying normal `attribute.*` stderr output as failure (`PlatformServices.cs`)**:
+  - Added `HasRealSecretToolStdErr` to distinguish libsecret's normal `attribute.<key> = <val>` lines on stderr from real D-Bus/keyring errors, and updated `ParseSecretToolSearchEntries` to combine stdout item blocks (`secret`, `created`) with stderr `attribute.key_id` tags.
+  - Added a real Linux Secret Service CI test step on `ubuntu-latest` (`dbus-run-session` + unlocked `gnome-keyring-daemon` + real `secret-tool`) covering first-time store, post-restart decryption, and legacy keyless migration with coexisting keys.
+
+### Fixed & Improved (P2)
+- **[P2-01]** Fixed old+new key coexistence lookup and libsecret timestamp parsing (`PlatformServices.cs`):
+  - Enumerates every item from `secret-tool search --all` individually and matches each item's computed key ID (and enumerates all unlocked keys for legacy v1 decryption), preventing a newer key from shadowing an older key.
+  - Added `TryParseSecretToolTimestampTicks` supporting libsecret's `yyyy-MM-dd HH:mm:ss` / ISO-8601 date strings as well as Unix epoch integers.
+- **[P2-02]** Removed shared `/tmp` fallback for Linux user-global keyring locks and added strict owner/symlink/`0700` verification (`PlatformServices.cs`):
+  - Uses verified `XDG_RUNTIME_DIR` (current UID, non-symlink, `0700`) or falls back strictly to user-private home state directories (`$XDG_STATE_HOME/ftpdx/keyring-locks` / `~/.local/state/ftpdx/keyring-locks`; `~/Library/Application Support/FTPDX/.keyring-locks` on macOS), failing closed via `EnsureUserPrivateLockDirectoryStrict` on UID mismatch, symlink, or permission errors.
+- **[Tests]** Added 4 `[Fact]` tests in `PlatformServicesTests.cs` (369 total cases: 333 Core on 3 OSes + 36 Windows, including real `gnome-keyring-daemon` E2E test on Linux CI).
+
 ## [v1.1.4] - 2026-12-10 (P1 Non-Destructive Linux Secret Service Key Init, All 4 P2 Fixes & 365 Tests)
 
 ### Security & Critical Fixes (P1)

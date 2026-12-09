@@ -1,3 +1,20 @@
+## [v1.1.5] - 2026-12-10 (P1 Linux `secret-tool` stderr 回帰修正・実 Secret Service CI テスト・P2 修正 & 369回帰テスト)
+
+### Security & Critical Fixes (P1: 1件修正)
+- **【P1】Linux `secret-tool search --all` の正常な属性出力（stderr）をエラーと誤判定する回帰を解消 (`src/FTPDX.Core/Platform/PlatformServices.cs`)**:
+  - `libsecret` (`secret-tool search --all`) が正常終了時も項目の `attribute.* = ...` を標準エラー出力（stderr）へ書き出す実仕様に対応し、`HasRealSecretToolStdErr` で通常の属性行と実際の D-Bus / キーリングエラーを厳密分離。
+  - `ParseSecretToolSearchEntries` で stdout の `[path]` / `secret` / `created` と stderr の `attribute.key_id` を統合解析し、新規ユーザーの初回鍵保存・保存直後の再取得確認・旧形式（`enc:v1:aesgcm:`）復号のすべてが正常動作するよう修正。
+  - **実 Secret Service 結合テストの CI 追加 (`.github/workflows/build-and-release.yml` / `PlatformServicesTests.cs`)**: `ubuntu-latest` CI 上で `dbus-run-session` ＋ `gnome-keyring-daemon --replace --unlock --components=secrets` を起動し、実 `secret-tool` を使った初回保存・再起動復号・旧版無タグ鍵からの移行および新旧鍵共存テストを自動実行。
+
+### Fixed & Improved (P2: 修正対応)
+- **【P2-01】旧鍵と新鍵が共存する環境での復号取り逃しと作成日時パース不具合を解消 (`src/FTPDX.Core/Platform/PlatformServices.cs`)**:
+  - `LookupLinuxSecretServiceDetailed(preferredKeyId)` で `key_id` 付き直接照会が未ヒット時は `search --all` で全項目を列挙し、各項目の `secret` から算出した鍵 ID を個別に全件照合（新鍵が先に返る環境でも旧鍵を確実取得）。`EnumerateExistingCandidateKeysForLegacyV1` も全アンロック済み鍵を列挙。
+  - `TryParseSecretToolTimestampTicks` により、`libsecret` が返す日時文字列（`yyyy-MM-dd HH:mm:ss` / ISO-8601）および Unix 秒整数の双方を UTC ticks へ正しく変換して最古項目を選別。
+- **【P2-02】Linux ユーザー共通キーリングロックの共有 `/tmp` 依存を完全廃止し、所有者 UID・非リンク・`0700` 権限を厳格検証 (`src/FTPDX.Core/Platform/PlatformServices.cs`)**:
+  - `ResolveUserGlobalKeyringLockDirectory` から `Path.GetTempPath()` への退避を完全削除。`XDG_RUNTIME_DIR` は非シンボリックリンク・現在 UID 所有・`0700` 権限を検証できた場合のみ使用し、利用不可時はユーザー専用ホーム配下（`$XDG_STATE_HOME/ftpdx/keyring-locks` または `~/.local/state/ftpdx/keyring-locks`、macOS は `~/Library/Application Support/FTPDX/.keyring-locks`）を使用。
+  - `EnsureUserPrivateLockDirectoryStrict` により、作成・利用前に `lstat` (`stat`) で所有者 UID (`getuid()`)・非リンク・`0700` 権限を厳格検証し、不一致・設定失敗時は即座に `UnauthorizedAccessException` で安全停止。
+- **【自動回帰テスト拡充】`secret-tool` stderr 属性行／実エラー分離、旧鍵＋新鍵共存と ISO 日時選別、ユーザー専用ロックディレクトリ検証（`/tmp` 非使用・他ユーザー UID 拒否）、実 `gnome-keyring-daemon` E2E テストの 4 件の `[Fact]` を追加（計 369 実行ケース：3 OS Core 333 ケース ＋ Windows 36 ケース）**。
+
 ## [v1.1.4] - 2026-12-10 (P1 Linux Secret Service 非破壊鍵保存・P2 全4件修正 & 365回帰テスト)
 
 ### Security & Critical Fixes (P1: 1件修正)
