@@ -1,5 +1,6 @@
 ﻿using System;
 using System.Collections.Generic;
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
@@ -317,7 +318,9 @@ internal static class SetupVisuals
 
 internal sealed class PillLabel : Control
 {
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
     public Color PillBackColor { get; set; } = Color.FromArgb(219, 234, 254);
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
     public Color PillForeColor { get; set; } = Color.FromArgb(37, 99, 235);
 
     public PillLabel()
@@ -393,8 +396,11 @@ internal sealed class PillLabel : Control
 
 internal sealed class RoundedCardPanel : Panel
 {
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
     public Color CardBackColor { get; set; } = Color.White;
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
     public Color CardBorderColor { get; set; } = Color.FromArgb(203, 213, 225);
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
     public int CornerRadius { get; set; } = 10;
 
     public RoundedCardPanel()
@@ -433,10 +439,14 @@ internal sealed class SmoothProgressBar : Control
     private float _marqueeOffset;
     private readonly System.Windows.Forms.Timer _animTimer;
 
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
     public Color TrackColor { get; set; } = Color.FromArgb(226, 232, 240);
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
     public Color FillStartColor { get; set; } = Color.FromArgb(37, 99, 235);
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
     public Color FillEndColor { get; set; } = Color.FromArgb(59, 130, 246);
 
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
     public int Value
     {
         get => _value;
@@ -451,6 +461,7 @@ internal sealed class SmoothProgressBar : Control
         }
     }
 
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
     public bool Indeterminate
     {
         get => _indeterminate;
@@ -533,9 +544,13 @@ internal sealed class SmoothProgressBar : Control
 
 internal sealed class StepIndicatorBar : Control
 {
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
     public string[] StepLabels { get; set; } = { "設定", "インストール", "完了" };
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
     public int ActiveStep { get; set; }
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
     public SetupTheme Theme { get; set; } = SetupVisuals.Light;
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
     public Color AccentColor { get; set; } = SetupVisuals.Light.AccentPrimary;
 
     public StepIndicatorBar()

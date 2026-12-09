@@ -122,6 +122,7 @@ jobs:
             if (Test-Path ./installer/obj) { Remove-Item ./installer/obj -Recurse -Force }
             if (Test-Path ./installer/bin) { Remove-Item ./installer/bin -Recurse -Force }
             dotnet publish installer/FTPDX.Setup.csproj -c Release -r win-x64 -p:PublishSingleFile=true --self-contained false -o ./dist-installer
+            if ($LASTEXITCODE -ne 0) { throw "Lightweight installer publish failed" }
             Copy-Item ./dist-installer/FTPDX_Setup.exe ./release-assets/FTPDX-Setup-win-x64-light.exe -Force
             Invoke-OptionalSign './release-assets/FTPDX-Setup-win-x64-light.exe'
 
@@ -142,6 +143,7 @@ jobs:
             if (Test-Path ./installer/obj) { Remove-Item ./installer/obj -Recurse -Force }
             if (Test-Path ./installer/bin) { Remove-Item ./installer/bin -Recurse -Force }
             dotnet publish installer/FTPDX.Setup.csproj -c Release -r win-x64 -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:EnableCompressionInSingleFile=true --self-contained true -o ./dist-installer-standalone
+            if ($LASTEXITCODE -ne 0) { throw "Standalone installer publish failed" }
             Copy-Item ./dist-installer-standalone/FTPDX_Setup.exe ./release-assets/FTPDX-Setup-win-x64-standalone.exe -Force
             Invoke-OptionalSign './release-assets/FTPDX-Setup-win-x64-standalone.exe'
 
