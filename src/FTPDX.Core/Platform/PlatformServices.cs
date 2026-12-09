@@ -713,19 +713,19 @@ public sealed class UnixAesGcmSecretProtector : ISecretProtector
             {
                 byte[] derived = ExecuteWithKeyLock(keyDir, () => DeriveKeyFromPasswordLocked(keyDir, _masterPassword!));
                 string kid = ComputeKeyId(derived);
-                _cachedMasterKey = derived;
+                _cachedMasterKey = (byte[])derived.Clone();
                 _cachedKeySource = SourceMasterPassword;
                 _cachedKeyId = kid;
                 _cachedKeyDir = keyDir;
-                return (derived, SourceMasterPassword, kid);
+                return (_cachedMasterKey, SourceMasterPassword, kid);
             }
 
             var resolved = ExecuteWithKeyLock(keyDir, () => LoadOrInitializePersistentMasterKeyLocked(keyDir));
-            _cachedMasterKey = resolved.Key;
+            _cachedMasterKey = (byte[])resolved.Key.Clone();
             _cachedKeySource = resolved.Source;
             _cachedKeyId = resolved.KeyId;
             _cachedKeyDir = keyDir;
-            return resolved;
+            return (_cachedMasterKey, resolved.Source, resolved.KeyId);
         }
     }
 

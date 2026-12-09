@@ -374,7 +374,7 @@ jobs:
             'Section: net' \
             'Priority: optional' \
             'Architecture: amd64' \
-            'Depends: libc6, libgcc-s1, libstdc++6, zlib1g, ca-certificates, libicu76 | libicu74 | libicu72 | libicu70 | libicu67 | libicu66, libssl3t64 | libssl3 | libssl1.1, libfontconfig1, libx11-6, libice6, libsm6' \
+            'Depends: libc6, libgcc-s1, libstdc++6, zlib1g, ca-certificates, libicu78 | libicu76 | libicu74 | libicu72 | libicu70 | libicu67 | libicu66, libssl3t64 | libssl3 | libssl1.1, libfontconfig1, libx11-6, libice6, libsm6' \
             'Maintainer: salessystem-inc <https://ftpdx.jp/>' \
             'Description: Lightweight, high-speed, resilient parallel FTP/FTPS/SFTP/WebDAV/Amazon S3 client' \
             > ./stage-linux-deb/DEBIAN/control

@@ -2315,12 +2315,12 @@ public sealed class MainWindow : Window
 
     private void OnLocalPaneDragOver(object? sender, DragEventArgs e)
     {
-        e.DragEffects = e.Data.Contains(DataFormats.Files) ? DragDropEffects.Copy : DragDropEffects.None;
+        e.DragEffects = e.DataTransfer.Contains(DataFormat.File) ? DragDropEffects.Copy : DragDropEffects.None;
     }
 
     private void OnLocalPaneDrop(object? sender, DragEventArgs e)
     {
-        var files = e.Data.GetFiles();
+        var files = e.DataTransfer.TryGetFiles();
         string? first = files?.FirstOrDefault()?.TryGetLocalPath();
         if (string.IsNullOrWhiteSpace(first)) return;
         string dir = Directory.Exists(first) ? first : (Path.GetDirectoryName(first) ?? "");
@@ -2333,7 +2333,7 @@ public sealed class MainWindow : Window
 
     private void OnRemotePaneDragOver(object? sender, DragEventArgs e)
     {
-        e.DragEffects = (IsRemoteViewBoundToActiveSession() && !_isTransferring && !_isRemoteMutationRunning && e.Data.Contains(DataFormats.Files))
+        e.DragEffects = (IsRemoteViewBoundToActiveSession() && !_isTransferring && !_isRemoteMutationRunning && e.DataTransfer.Contains(DataFormat.File))
             ? DragDropEffects.Copy
             : DragDropEffects.None;
     }
@@ -2341,7 +2341,7 @@ public sealed class MainWindow : Window
     private async void OnRemotePaneDrop(object? sender, DragEventArgs e)
     {
         if (!IsRemoteViewBoundToActiveSession() || _isTransferring || _isRemoteMutationRunning) return;
-        var files = e.Data.GetFiles();
+        var files = e.DataTransfer.TryGetFiles();
         if (files == null) return;
         var paths = files.Select(f => f.TryGetLocalPath()).Where(p => !string.IsNullOrWhiteSpace(p)).Select(p => p!).ToList();
         if (paths.Count == 0) return;

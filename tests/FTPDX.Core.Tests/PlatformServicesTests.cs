@@ -490,7 +490,7 @@ public sealed class PlatformServicesTests : IDisposable
     }
 
     [Fact]
-    public void UnixAesGcmSecretProtector_KeyIdBinding_SurvivesKeyringFlap_SerializesConcurrentInit_AndReportsFailure()
+    public async System.Threading.Tasks.Task UnixAesGcmSecretProtector_KeyIdBinding_SurvivesKeyringFlap_SerializesConcurrentInit_AndReportsFailure()
     {
         // P1-03 (v1.1.2): Priority CI test #3 — "再起動後も同じ鍵で復号できる" + concurrent init safety!
         string keyDir = Path.Combine(_tempRoot, "p103_key_stability");
@@ -573,7 +573,7 @@ public sealed class PlatformServicesTests : IDisposable
                 tokens[idx] = procProt.Protect($"ConcurrentSecret_{idx}");
             });
         }
-        System.Threading.Tasks.Task.WaitAll(tasks);
+        await System.Threading.Tasks.Task.WhenAll(tasks);
 
         var verifier = new UnixAesGcmSecretProtector
         {
@@ -744,7 +744,7 @@ public sealed class PlatformServicesTests : IDisposable
             TestKeyringLookupDetailedOverride = () => new UnixAesGcmSecretProtector.KeyringLookupResult(
                 UnixAesGcmSecretProtector.KeyringLookupStatus.NotFound),
             TestKeyringStoreDetailedOverride = _ => new UnixAesGcmSecretProtector.KeyringStoreResult(
-                UnixAesGcmSecretProtector.KeyringStoreStatus.AlreadyExisted, winnerKey)
+                UnixAesGcmSecretProtector.KeyringStoreStatus.AlreadyExisted, (byte[])winnerKey.Clone())
         };
 
         string token = protRace.Protect("RaceProtectedSecret");
