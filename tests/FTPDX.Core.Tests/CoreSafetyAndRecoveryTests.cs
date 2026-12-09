@@ -6695,7 +6695,7 @@ public sealed class CoreSafetyAndRecoveryTests : IDisposable
             candidateExistedBeforeDownload: false);
 
         string candLower = FtpTransferEngine.BuildSafeLocalPath(sessionRoot, "/app/index.php", out bool tLower);
-        string tmpLower = FtpTransferEngine.BuildIndependentLocalTempPath(candLower);
+        string tmpLower = FtpTransferEngine.BuildIndependentLocalTempPath(Path.Combine(sessionRoot, "tmp_lower_idx"));
         File.WriteAllText(tmpLower, "LOWER_IDX", new UTF8Encoding(false));
         string savedLower = DownloadPathOwnershipMap.CommitDownloadedFileAtomically(
             sessionRoot, candLower, "/app/index.php", resKey, tLower,

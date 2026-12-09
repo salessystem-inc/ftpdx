@@ -1498,9 +1498,8 @@ public sealed class MainWindow : Window
     }
 
     private UploadOverwritePolicy BuildUploadOverwritePolicy()
-        => new()
+        => new(_settings.AlwaysOverwriteOnUpload)
         {
-            AlwaysOverwrite = _settings.AlwaysOverwriteOnUpload,
             OnAlwaysOverwriteEnabled = () =>
             {
                 _settings.AlwaysOverwriteOnUpload = true;
