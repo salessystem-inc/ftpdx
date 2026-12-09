@@ -1200,7 +1200,7 @@ public sealed class UnixAesGcmSecretProtector : ISecretProtector
             $"Post-store verification lookup failed ({postRead.Status}: {postRead.Detail})");
     }
 
-    private sealed record SecretToolSearchEntry(string? KeyId, long Created);
+    internal sealed record SecretToolSearchEntry(string? KeyId, long Created);
 
     internal static List<SecretToolSearchEntry> ParseSecretToolSearchEntries(string searchOutput)
     {
