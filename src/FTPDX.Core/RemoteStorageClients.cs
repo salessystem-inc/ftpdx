@@ -89,7 +89,7 @@ public static class SftpKnownHostsStore
     internal static string? DirectoryOverride { get; set; }
 
     private static string EffectiveDirectory => string.IsNullOrWhiteSpace(DirectoryOverride)
-        ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "FTPDX")
+        ? PlatformServices.AppDataPaths.GetAppDataDirectory()
         : DirectoryOverride!;
 
     public static string FilePath => Path.Combine(EffectiveDirectory, "sftp_known_hosts.json");
@@ -109,19 +109,12 @@ public static class SftpKnownHostsStore
         string mutexName = string.IsNullOrWhiteSpace(DirectoryOverride)
             ? CrossProcessMutexName
             : $"Local\\FTPDX.SftpKnownHosts.{Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(DirectoryOverride!))).ToLowerInvariant()[..12]}";
-        using var mutex = new Mutex(false, mutexName);
-        bool acquired = false;
-        try
-        {
-            try { acquired = mutex.WaitOne(TimeSpan.FromSeconds(10)); }
-            catch (AbandonedMutexException) { acquired = true; }
-            if (!acquired) throw new TimeoutException("SFTPホスト鍵ストアのロックを取得できませんでした。");
-            return action();
-        }
-        finally
-        {
-            if (acquired) { try { mutex.ReleaseMutex(); } catch { } }
-        }
+        return PlatformServices.CrossProcessLock.ExecuteWithLock(
+            mutexName,
+            EffectiveDirectory,
+            TimeSpan.FromSeconds(10),
+            "SFTPホスト鍵ストアのロックを取得できませんでした。",
+            action);
     }
 
     /// <summary>
@@ -163,7 +156,7 @@ public static class SftpKnownHostsStore
 
     private static void SaveUnlocked(Dictionary<string, SftpKnownHostEntry> map)
     {
-        Directory.CreateDirectory(EffectiveDirectory);
+        PlatformServices.AppDataPaths.EnsureSecureDirectory(EffectiveDirectory);
         var sorted = map.Values
             .OrderBy(e => e.Host, StringComparer.OrdinalIgnoreCase)
             .ThenBy(e => e.Port)
@@ -172,7 +165,9 @@ public static class SftpKnownHostsStore
         try
         {
             File.WriteAllText(tmp, JsonSerializer.Serialize(sorted, JsonOpts), new UTF8Encoding(false));
+            PlatformServices.AppDataPaths.EnsureSecureFile(tmp);
             File.Move(tmp, FilePath, overwrite: true);
+            PlatformServices.AppDataPaths.EnsureSecureFile(FilePath);
         }
         catch
         {
@@ -2159,7 +2154,7 @@ internal sealed class WebDavRemoteStorageClient : IRemoteStorageClient
     private HttpRequestMessage CreateRequest(HttpMethod method, Uri uri)
     {
         var req = new HttpRequestMessage(method, uri);
-        req.Headers.UserAgent.ParseAdd("FTPDX/0.9.9");
+        req.Headers.UserAgent.ParseAdd("FTPDX/1.1.1");
         if (_sendPreemptiveBasicAuth && (!string.IsNullOrEmpty(_info.User) || !string.IsNullOrEmpty(_info.Password)))
         {
             string rawCreds = $"{_info.User ?? ""}:{_info.Password ?? ""}";
@@ -3124,7 +3119,7 @@ internal sealed class S3RemoteStorageClient : IRemoteStorageClient
         var http = _http ?? throw new IOException("Amazon S3 に接続されていません。");
         var (uri, canonicalPath) = BuildS3RequestTarget(_endpointHost, _info.Port, _useHttps, bucket, key, _info.S3ForcePathStyle, queryParams);
         using var req = new HttpRequestMessage(method, uri);
-        req.Headers.UserAgent.ParseAdd("FTPDX/0.9.9");
+        req.Headers.UserAgent.ParseAdd("FTPDX/1.1.1");
         if (content != null) req.Content = content;
 
         S3SigV4Signer.SignRequest(
@@ -3721,7 +3716,7 @@ internal sealed class S3RemoteStorageClient : IRemoteStorageClient
             async (content, tok) =>
             {
                 using var req = new HttpRequestMessage(HttpMethod.Put, uri);
-                req.Headers.UserAgent.ParseAdd("FTPDX/0.9.9");
+                req.Headers.UserAgent.ParseAdd("FTPDX/1.1.1");
                 req.Content = content;
                 S3SigV4Signer.SignRequest(
                     req,

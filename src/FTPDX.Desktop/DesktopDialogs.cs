@@ -1,0 +1,1011 @@
+using System;
+using System.Collections.Generic;
+using System.Collections.ObjectModel;
+using System.IO;
+using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
+using Avalonia;
+using Avalonia.Controls;
+using Avalonia.Controls.Primitives;
+using Avalonia.Controls.Templates;
+using Avalonia.Layout;
+using Avalonia.Media;
+using Avalonia.Platform.Storage;
+
+namespace FTPDX.Desktop;
+
+internal sealed record ProtocolAdvancedOptions(
+    string SftpPrivateKeyPath,
+    string WebDavBasePath,
+    string S3Bucket,
+    string S3Region,
+    bool S3ForcePathStyle,
+    bool S3UseHttp,
+    string S3SessionToken);
+
+internal sealed record RemoteArchiveDialogResult(RemoteOldFileArchiveMode Mode, string TrashDir);
+internal sealed record IniImportDialogOptions(bool ReplaceAll, bool IncludeGroupPrefix, string MasterPassword);
+internal sealed record IniExportDialogOptions(bool IncludePasswords, string MasterPassword, bool AllowDefaultWeakKey);
+internal sealed record PreviewJobDisplayRow(string Action, string Src, string Dst, string Size);
+
+internal static class DesktopDialogs
+{
+    private static string T(string key) => LocalizationManager.T(key);
+    private static string T(string key, params object[] args) => LocalizationManager.T(key, args);
+
+    private static Window CreateBaseDialog(string title, double width, double height, DesktopTheme theme, bool resizable = false)
+        => new()
+        {
+            Title = title,
+            Width = width,
+            Height = height,
+            MinWidth = Math.Min(width, 360),
+            MinHeight = Math.Min(height, 180),
+            CanResize = resizable,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            Background = theme.BgPanel,
+            Foreground = theme.TextPrimary
+        };
+
+    private static Button MakeButton(string text, DesktopTheme theme, IBrush? accent = null, double minWidth = 88)
+    {
+        var btn = new Button
+        {
+            Content = text,
+            MinWidth = minWidth,
+            Padding = new Thickness(12, 6),
+            HorizontalContentAlignment = HorizontalAlignment.Center
+        };
+        theme.StyleButton(btn, accent);
+        return btn;
+    }
+
+    public static async Task ShowMessageAsync(Window owner, string title, string message, DesktopTheme theme, bool isError = false)
+    {
+        var dlg = CreateBaseDialog(title, 500, 240, theme, resizable: true);
+        var root = new DockPanel { Margin = new Thickness(16) };
+
+        var btnPanel = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            HorizontalAlignment = HorizontalAlignment.Right,
+            Spacing = 8,
+            Margin = new Thickness(0, 12, 0, 0)
+        };
+        var btnOk = MakeButton(T("common.ok"), theme, isError ? theme.AccentDanger : theme.AccentPrimary);
+        btnOk.Click += (_, _) => dlg.Close(true);
+        btnPanel.Children.Add(btnOk);
+        DockPanel.SetDock(btnPanel, Dock.Bottom);
+        root.Children.Add(btnPanel);
+
+        var scroll = new ScrollViewer
+        {
+            Content = new SelectableTextBlock
+            {
+                Text = message,
+                TextWrapping = TextWrapping.Wrap,
+                Foreground = theme.TextPrimary
+            }
+        };
+        root.Children.Add(scroll);
+        dlg.Content = root;
+        await dlg.ShowDialog<bool>(owner);
+    }
+
+    public static async Task<bool> ShowConfirmAsync(Window owner, string title, string message, DesktopTheme theme, bool dangerAccent = false)
+    {
+        var dlg = CreateBaseDialog(title, 520, 260, theme, resizable: true);
+        var root = new DockPanel { Margin = new Thickness(16) };
+
+        var btnPanel = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            HorizontalAlignment = HorizontalAlignment.Right,
+            Spacing = 8,
+            Margin = new Thickness(0, 12, 0, 0)
+        };
+        var btnCancel = MakeButton(T("common.cancel"), theme);
+        var btnOk = MakeButton(T("common.ok"), theme, dangerAccent ? theme.AccentDanger : theme.AccentPrimary);
+        btnCancel.Click += (_, _) => dlg.Close(false);
+        btnOk.Click += (_, _) => dlg.Close(true);
+        btnPanel.Children.Add(btnCancel);
+        btnPanel.Children.Add(btnOk);
+        DockPanel.SetDock(btnPanel, Dock.Bottom);
+        root.Children.Add(btnPanel);
+
+        var scroll = new ScrollViewer
+        {
+            Content = new SelectableTextBlock
+            {
+                Text = message,
+                TextWrapping = TextWrapping.Wrap,
+                Foreground = theme.TextPrimary
+            }
+        };
+        root.Children.Add(scroll);
+        dlg.Content = root;
+        return await dlg.ShowDialog<bool>(owner);
+    }
+
+    public static async Task<string?> ShowInputAsync(Window owner, string title, string prompt, string defaultValue, DesktopTheme theme, bool isPassword = false)
+    {
+        var dlg = CreateBaseDialog(title, 480, 200, theme, resizable: false);
+        var root = new StackPanel { Margin = new Thickness(16), Spacing = 10 };
+        root.Children.Add(new TextBlock
+        {
+            Text = prompt,
+            TextWrapping = TextWrapping.Wrap,
+            Foreground = theme.TextPrimary
+        });
+
+        var txt = new TextBox
+        {
+            Text = defaultValue,
+            Background = theme.BgInput,
+            Foreground = theme.TextPrimary
+        };
+        if (isPassword) txt.PasswordChar = '●';
+        root.Children.Add(txt);
+
+        var btnPanel = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            HorizontalAlignment = HorizontalAlignment.Right,
+            Spacing = 8,
+            Margin = new Thickness(0, 8, 0, 0)
+        };
+        var btnCancel = MakeButton(T("common.cancel"), theme);
+        var btnOk = MakeButton(T("common.ok"), theme, theme.AccentPrimary);
+        btnCancel.Click += (_, _) => dlg.Close(null);
+        btnOk.Click += (_, _) => dlg.Close(txt.Text ?? "");
+        btnPanel.Children.Add(btnCancel);
+        btnPanel.Children.Add(btnOk);
+        root.Children.Add(btnPanel);
+
+        dlg.Content = root;
+        return await dlg.ShowDialog<string?>(owner);
+    }
+
+    public static async Task<ProtocolAdvancedOptions?> ShowProtocolAdvancedDialogAsync(
+        Window owner,
+        EncryptionOption protocol,
+        ProtocolAdvancedOptions current,
+        DesktopTheme theme)
+    {
+        var dlg = CreateBaseDialog($"{protocol} — {T("action.remote_archive_settings").TrimEnd('.')}", 560, 420, theme, resizable: true);
+        var root = new DockPanel { Margin = new Thickness(16) };
+
+        var btnPanel = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            HorizontalAlignment = HorizontalAlignment.Right,
+            Spacing = 8,
+            Margin = new Thickness(0, 12, 0, 0)
+        };
+        var btnCancel = MakeButton(T("common.cancel"), theme);
+        var btnOk = MakeButton(T("common.ok"), theme, theme.AccentPrimary);
+        btnPanel.Children.Add(btnCancel);
+        btnPanel.Children.Add(btnOk);
+        DockPanel.SetDock(btnPanel, Dock.Bottom);
+        root.Children.Add(btnPanel);
+
+        var form = new StackPanel { Spacing = 10 };
+
+        // SFTP section
+        var txtSftpKey = new TextBox { Text = current.SftpPrivateKeyPath, Watermark = T("proto.sftp_key_ph") };
+        var btnBrowseKey = MakeButton(T("proto.sftp_key_browse"), theme, minWidth: 74);
+        var btnClearKey = MakeButton(T("proto.sftp_key_clear"), theme, minWidth: 68);
+        btnBrowseKey.Click += async (_, _) =>
+        {
+            var top = TopLevel.GetTopLevel(dlg);
+            if (top?.StorageProvider == null) return;
+            var picked = await top.StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
+            {
+                Title = T("proto.sftp_key_browse_title"),
+                AllowMultiple = false
+            });
+            string? path = picked.FirstOrDefault()?.TryGetLocalPath();
+            if (!string.IsNullOrWhiteSpace(path)) txtSftpKey.Text = path;
+        };
+        btnClearKey.Click += (_, _) => txtSftpKey.Text = "";
+
+        var sftpRow = new DockPanel { LastChildFill = true };
+        DockPanel.SetDock(btnClearKey, Dock.Right);
+        DockPanel.SetDock(btnBrowseKey, Dock.Right);
+        btnClearKey.Margin = new Thickness(6, 0, 0, 0);
+        btnBrowseKey.Margin = new Thickness(6, 0, 0, 0);
+        sftpRow.Children.Add(btnClearKey);
+        sftpRow.Children.Add(btnBrowseKey);
+        sftpRow.Children.Add(txtSftpKey);
+
+        form.Children.Add(new TextBlock { Text = T("proto.sftp_key_label"), FontWeight = FontWeight.SemiBold });
+        form.Children.Add(sftpRow);
+
+        // WebDAV section
+        var txtWebDavBase = new TextBox { Text = string.IsNullOrWhiteSpace(current.WebDavBasePath) ? "/" : current.WebDavBasePath, Watermark = T("proto.webdav_base_ph") };
+        form.Children.Add(new TextBlock { Text = T("proto.webdav_base_label") + " " + T("proto.webdav_hint"), FontWeight = FontWeight.SemiBold, Margin = new Thickness(0, 6, 0, 0) });
+        form.Children.Add(txtWebDavBase);
+
+        // S3 section
+        var txtS3Bucket = new TextBox { Text = current.S3Bucket, Watermark = T("proto.s3_bucket_ph") };
+        var txtS3Region = new TextBox { Text = string.IsNullOrWhiteSpace(current.S3Region) ? "ap-northeast-1" : current.S3Region };
+        var txtS3Token = new TextBox { Text = current.S3SessionToken, Watermark = T("proto.s3_token_ph"), PasswordChar = '●' };
+        var chkPathStyle = new CheckBox { Content = T("proto.s3_path_style"), IsChecked = current.S3ForcePathStyle };
+        var chkS3Http = new CheckBox { Content = T("proto.s3_use_http"), IsChecked = current.S3UseHttp };
+
+        form.Children.Add(new TextBlock { Text = T("proto.s3_bucket_label"), FontWeight = FontWeight.SemiBold, Margin = new Thickness(0, 6, 0, 0) });
+        form.Children.Add(txtS3Bucket);
+        form.Children.Add(new TextBlock { Text = T("proto.s3_region_label"), FontWeight = FontWeight.SemiBold });
+        form.Children.Add(txtS3Region);
+        form.Children.Add(new TextBlock { Text = T("proto.s3_token_label"), FontWeight = FontWeight.SemiBold });
+        form.Children.Add(txtS3Token);
+        var s3Flags = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 16 };
+        s3Flags.Children.Add(chkPathStyle);
+        s3Flags.Children.Add(chkS3Http);
+        form.Children.Add(s3Flags);
+
+        root.Children.Add(new ScrollViewer { Content = form });
+
+        btnCancel.Click += (_, _) => dlg.Close(null);
+        btnOk.Click += (_, _) => dlg.Close(new ProtocolAdvancedOptions(
+            SftpPrivateKeyPath: (txtSftpKey.Text ?? "").Trim(),
+            WebDavBasePath: string.IsNullOrWhiteSpace(txtWebDavBase.Text) ? "/" : txtWebDavBase.Text.Trim(),
+            S3Bucket: (txtS3Bucket.Text ?? "").Trim(),
+            S3Region: string.IsNullOrWhiteSpace(txtS3Region.Text) ? "ap-northeast-1" : txtS3Region.Text.Trim(),
+            S3ForcePathStyle: chkPathStyle.IsChecked == true,
+            S3UseHttp: chkS3Http.IsChecked == true,
+            S3SessionToken: (txtS3Token.Text ?? "").Trim()));
+
+        dlg.Content = root;
+        return await dlg.ShowDialog<ProtocolAdvancedOptions?>(owner);
+    }
+
+    public static async Task<bool> ShowSftpHostKeyPromptAsync(Window owner, SftpHostKeyPromptInfo promptInfo, DesktopTheme theme)
+    {
+        string body = T("sftp.hostkey_confirm_body", promptInfo.Host, promptInfo.Port, promptInfo.Algorithm, promptInfo.FingerprintSha256);
+        return await ShowConfirmAsync(owner, T("sftp.hostkey_confirm_title"), body, theme, dangerAccent: false);
+    }
+
+    public static async Task ShowSftpKnownHostsDialogAsync(Window owner, DesktopTheme theme)
+    {
+        var dlg = CreateBaseDialog(T("sftp.known_hosts_title"), 720, 440, theme, resizable: true);
+        var root = new DockPanel { Margin = new Thickness(14) };
+
+        var lblDesc = new TextBlock
+        {
+            Text = T("sftp.known_hosts_desc"),
+            TextWrapping = TextWrapping.Wrap,
+            Foreground = theme.TextSecondary,
+            Margin = new Thickness(0, 0, 0, 10)
+        };
+        DockPanel.SetDock(lblDesc, Dock.Top);
+        root.Children.Add(lblDesc);
+
+        var items = new ObservableCollection<SftpKnownHostEntry>();
+        void Reload()
+        {
+            items.Clear();
+            try
+            {
+                foreach (var entry in SftpKnownHostsStore.GetAll()) items.Add(entry);
+            }
+            catch
+            {
+            }
+        }
+        Reload();
+
+        var listBox = new ListBox
+        {
+            ItemsSource = items,
+            Background = theme.BgList,
+            BorderBrush = theme.BorderBrush,
+            BorderThickness = new Thickness(1),
+            ItemTemplate = new FuncDataTemplate<SftpKnownHostEntry>((e, _) =>
+            {
+                if (e == null) return new TextBlock();
+                var g = new Grid { ColumnDefinitions = ColumnDefinitions.Parse("180,60,120,*") };
+                var c0 = new TextBlock { Text = e.Host, TextTrimming = TextTrimming.CharacterEllipsis };
+                var c1 = new TextBlock { Text = e.Port.ToString(), Margin = new Thickness(6, 0) };
+                var c2 = new TextBlock { Text = e.Algorithm, Margin = new Thickness(6, 0), TextTrimming = TextTrimming.CharacterEllipsis };
+                var c3 = new TextBlock { Text = e.FingerprintSha256, Margin = new Thickness(6, 0), TextTrimming = TextTrimming.CharacterEllipsis };
+                Grid.SetColumn(c0, 0); Grid.SetColumn(c1, 1); Grid.SetColumn(c2, 2); Grid.SetColumn(c3, 3);
+                g.Children.Add(c0); g.Children.Add(c1); g.Children.Add(c2); g.Children.Add(c3);
+                return g;
+            })
+        };
+
+        var btnPanel = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            HorizontalAlignment = HorizontalAlignment.Right,
+            Spacing = 8,
+            Margin = new Thickness(0, 10, 0, 0)
+        };
+        var btnRemove = MakeButton(T("sftp.known_hosts_remove"), theme, theme.AccentDanger);
+        var btnClose = MakeButton(T("common.close"), theme);
+        btnRemove.Click += async (_, _) =>
+        {
+            if (listBox.SelectedItem is not SftpKnownHostEntry sel) return;
+            bool ok = await ShowConfirmAsync(dlg, T("sftp.known_hosts_title"), T("sftp.known_hosts_remove_confirm", sel.Host, sel.Port), theme, dangerAccent: true);
+            if (!ok) return;
+            SftpKnownHostsStore.Remove(sel.Host, sel.Port);
+            Reload();
+        };
+        btnClose.Click += (_, _) => dlg.Close(true);
+        btnPanel.Children.Add(btnRemove);
+        btnPanel.Children.Add(btnClose);
+        DockPanel.SetDock(btnPanel, Dock.Bottom);
+        root.Children.Add(btnPanel);
+        root.Children.Add(listBox);
+
+        dlg.Content = root;
+        await dlg.ShowDialog<bool>(owner);
+    }
+
+    public static async Task<UploadOverwriteDecision> ShowUploadOverwriteDialogAsync(Window owner, UploadOverwritePromptInfo info, DesktopTheme theme)
+    {
+        var dlg = CreateBaseDialog(T("overwrite.title"), 580, 320, theme, resizable: false);
+        var root = new DockPanel { Margin = new Thickness(16) };
+
+        var btnPanel = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            HorizontalAlignment = HorizontalAlignment.Right,
+            Spacing = 8,
+            Margin = new Thickness(0, 12, 0, 0)
+        };
+        var btnOverwrite = MakeButton(T("overwrite.btn_overwrite"), theme, theme.AccentWarning);
+        var btnSkip = MakeButton(T("overwrite.btn_skip"), theme);
+        var btnSkipAll = MakeButton(T("overwrite.btn_skip_all"), theme);
+        var btnCancel = MakeButton(T("overwrite.btn_cancel"), theme, theme.AccentDanger);
+        btnPanel.Children.Add(btnOverwrite);
+        btnPanel.Children.Add(btnSkip);
+        btnPanel.Children.Add(btnSkipAll);
+        btnPanel.Children.Add(btnCancel);
+        DockPanel.SetDock(btnPanel, Dock.Bottom);
+        root.Children.Add(btnPanel);
+
+        var chkAlways = new CheckBox { Content = T("overwrite.always_check"), Margin = new Thickness(0, 8, 0, 0) };
+
+        string remSizeText = info.RemoteSize >= 0 ? ThemePalette.FormatBytes(info.RemoteSize) : T("overwrite.unknown");
+        string remModText = info.RemoteModified != DateTime.MinValue ? info.RemoteModified.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss") : T("overwrite.unknown");
+
+        var content = new StackPanel { Spacing = 6 };
+        content.Children.Add(new TextBlock { Text = T("overwrite.header"), FontWeight = FontWeight.Bold, TextWrapping = TextWrapping.Wrap });
+        content.Children.Add(new TextBlock { Text = T("overwrite.remote_path", info.RemotePath), TextWrapping = TextWrapping.Wrap });
+        content.Children.Add(new TextBlock { Text = T("overwrite.local_info", ThemePalette.FormatBytes(info.LocalSize), info.LocalModified.ToString("yyyy-MM-dd HH:mm:ss")), Foreground = theme.TextSecondary });
+        content.Children.Add(new TextBlock { Text = T("overwrite.remote_info", remSizeText, remModText), Foreground = theme.TextSecondary });
+        content.Children.Add(chkAlways);
+        content.Children.Add(new TextBlock { Text = T("overwrite.always_hint"), FontSize = 11, Foreground = theme.TextSecondary, TextWrapping = TextWrapping.Wrap });
+        root.Children.Add(content);
+
+        btnOverwrite.Click += (_, _) => dlg.Close(chkAlways.IsChecked == true ? UploadOverwriteDecision.OverwriteAlways : UploadOverwriteDecision.OverwriteOnce);
+        btnSkip.Click += (_, _) => dlg.Close(UploadOverwriteDecision.SkipOnce);
+        btnSkipAll.Click += (_, _) => dlg.Close(UploadOverwriteDecision.SkipAll);
+        btnCancel.Click += (_, _) => dlg.Close(UploadOverwriteDecision.CancelTransfer);
+
+        dlg.Content = root;
+        var result = await dlg.ShowDialog<UploadOverwriteDecision?>(owner);
+        return result ?? UploadOverwriteDecision.CancelTransfer;
+    }
+
+    public static async Task<bool> ShowTransferPreviewDialogAsync(
+        Window owner,
+        TransferPreviewResult preview,
+        bool skipSameSize,
+        FtpConnectionInfo? activeConn,
+        DesktopTheme theme)
+    {
+        var dlg = CreateBaseDialog(
+            preview.IsUpload ? T("preview.title_upload") : T("preview.title_download"),
+            900,
+            600,
+            theme,
+            resizable: true);
+
+        var root = new DockPanel { Margin = new Thickness(14) };
+
+        string filterLine = !string.IsNullOrEmpty(preview.FilterSummary) ? T("preview.filter_line", preview.FilterSummary) : "";
+        string scanWarn = preview.ScanErrorCount > 0 ? T("preview.scan_errors", preview.ScanErrorCount) : "";
+        string summaryText = preview.IsUpload
+            ? T("preview.summary_upload", preview.DestinationRoot, preview.TopEntries.Count, preview.TotalFiles, ThemePalette.FormatBytes(preview.TotalBytes)) + scanWarn
+            : T("preview.summary_download", preview.DestinationRoot, filterLine, preview.TopEntries.Count, preview.TotalFiles, preview.SkipCount, ThemePalette.FormatBytes(preview.TotalBytes)) + scanWarn;
+
+        var lblSummary = new TextBlock
+        {
+            Text = summaryText,
+            TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(0, 0, 0, 10)
+        };
+        DockPanel.SetDock(lblSummary, Dock.Top);
+        root.Children.Add(lblSummary);
+
+        var btnPanel = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            HorizontalAlignment = HorizontalAlignment.Right,
+            Spacing = 8,
+            Margin = new Thickness(0, 10, 0, 0)
+        };
+        var btnClose = MakeButton(T("preview.btn_close"), theme);
+        var btnRun = MakeButton(
+            preview.IsUpload ? T("preview.btn_run_upload") : T("preview.btn_run_download"),
+            theme,
+            preview.IsUpload ? theme.AccentPrimary : theme.AccentSuccess);
+        btnRun.IsEnabled = preview.Jobs.Count > 0;
+        btnClose.Click += (_, _) => dlg.Close(false);
+        btnRun.Click += (_, _) => dlg.Close(true);
+        btnPanel.Children.Add(btnClose);
+        btnPanel.Children.Add(btnRun);
+        DockPanel.SetDock(btnPanel, Dock.Bottom);
+        root.Children.Add(btnPanel);
+
+        var topList = new ListBox
+        {
+            ItemsSource = preview.TopEntries,
+            Background = theme.BgList,
+            ItemTemplate = new FuncDataTemplate<PreviewTopEntry>((e, _) =>
+            {
+                if (e == null) return new TextBlock();
+                var g = new Grid { ColumnDefinitions = ColumnDefinitions.Parse("220,70,70,70,100,*") };
+                var c0 = new TextBlock { Text = (e.IsDirectory ? "📁 " : "📄 ") + e.TopName, TextTrimming = TextTrimming.CharacterEllipsis };
+                var c1 = new TextBlock { Text = e.IsDirectory ? T("type.folder") : T("type.file"), Margin = new Thickness(4, 0) };
+                var c2 = new TextBlock { Text = e.FileCount.ToString("N0"), HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(4, 0) };
+                var c3 = new TextBlock { Text = e.SkipCount.ToString("N0"), HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(4, 0) };
+                var c4 = new TextBlock { Text = ThemePalette.FormatBytes(e.TotalBytes), HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(4, 0) };
+                var c5 = new TextBlock { Text = e.DestPath, Margin = new Thickness(6, 0), TextTrimming = TextTrimming.CharacterEllipsis, Foreground = theme.TextSecondary };
+                Grid.SetColumn(c0, 0); Grid.SetColumn(c1, 1); Grid.SetColumn(c2, 2); Grid.SetColumn(c3, 3); Grid.SetColumn(c4, 4); Grid.SetColumn(c5, 5);
+                g.Children.Add(c0); g.Children.Add(c1); g.Children.Add(c2); g.Children.Add(c3); g.Children.Add(c4); g.Children.Add(c5);
+                return g;
+            })
+        };
+
+        const int maxDisplay = 5000;
+        DownloadOwnershipIndex? ownershipIndex = null;
+        if (!preview.IsUpload && skipSameSize)
+        {
+            try { ownershipIndex = DownloadPathOwnershipMap.LoadSnapshotIndexStrict(); } catch { }
+        }
+        string resKey = !string.IsNullOrWhiteSpace(preview.ResourceKey)
+            ? preview.ResourceKey
+            : (activeConn != null ? FtpTransferEngine.BuildResourceKey(activeConn) : "");
+
+        var jobRows = preview.Jobs.Take(maxDisplay).Select(j =>
+        {
+            string? canonRem = !j.IsUpload && activeConn != null
+                ? FtpTransferEngine.ToCanonicalRemotePath(activeConn, j.RemotePath)
+                : null;
+            string act = j.IsUpload
+                ? T("preview.act_upload")
+                : (FtpTransferEngine.IsSameSizeLocalFile(j, skipSameSize, resKey, ownershipIndex, canonRem) ? T("preview.act_skip") : T("preview.act_download"));
+            return new PreviewJobDisplayRow(
+                act,
+                j.IsUpload ? j.LocalPath : j.RemotePath,
+                j.IsUpload ? j.RemotePath : j.LocalPath,
+                ThemePalette.FormatBytes(j.Size));
+        }).ToList();
+
+        var filesList = new ListBox
+        {
+            ItemsSource = jobRows,
+            Background = theme.BgList,
+            ItemTemplate = new FuncDataTemplate<PreviewJobDisplayRow>((r, _) =>
+            {
+                if (r == null) return new TextBlock();
+                var g = new Grid { ColumnDefinitions = ColumnDefinitions.Parse("95,*,*,90") };
+                var c0 = new TextBlock { Text = r.Action, FontWeight = FontWeight.SemiBold };
+                var c1 = new TextBlock { Text = r.Src, Margin = new Thickness(6, 0), TextTrimming = TextTrimming.CharacterEllipsis };
+                var c2 = new TextBlock { Text = r.Dst, Margin = new Thickness(6, 0), TextTrimming = TextTrimming.CharacterEllipsis, Foreground = theme.TextSecondary };
+                var c3 = new TextBlock { Text = r.Size, HorizontalAlignment = HorizontalAlignment.Right };
+                Grid.SetColumn(c0, 0); Grid.SetColumn(c1, 1); Grid.SetColumn(c2, 2); Grid.SetColumn(c3, 3);
+                g.Children.Add(c0); g.Children.Add(c1); g.Children.Add(c2); g.Children.Add(c3);
+                return g;
+            })
+        };
+
+        var tabs = new TabControl();
+        tabs.Items.Add(new TabItem { Header = T("preview.tab_top", preview.TopEntries.Count), Content = topList });
+        tabs.Items.Add(new TabItem { Header = T("preview.tab_files", preview.Jobs.Count), Content = filesList });
+        root.Children.Add(tabs);
+
+        dlg.Content = root;
+        return await dlg.ShowDialog<bool>(owner);
+    }
+
+    public static async Task<RemoteArchiveDialogResult?> ShowRemoteArchiveSettingsDialogAsync(
+        Window owner,
+        RemoteOldFileArchiveMode currentMode,
+        string currentTrashDir,
+        DesktopTheme theme)
+    {
+        var dlg = CreateBaseDialog(T("remote_archive.dlg_title"), 600, 390, theme, resizable: true);
+        var root = new DockPanel { Margin = new Thickness(16) };
+
+        var btnPanel = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            HorizontalAlignment = HorizontalAlignment.Right,
+            Spacing = 8,
+            Margin = new Thickness(0, 12, 0, 0)
+        };
+        var btnReset = MakeButton(T("remote_archive.reset_default"), theme);
+        var btnCancel = MakeButton(T("common.cancel"), theme);
+        var btnOk = MakeButton(T("common.ok"), theme, theme.AccentPrimary);
+        btnPanel.Children.Add(btnReset);
+        btnPanel.Children.Add(btnCancel);
+        btnPanel.Children.Add(btnOk);
+        DockPanel.SetDock(btnPanel, Dock.Bottom);
+        root.Children.Add(btnPanel);
+
+        var rbOff = new RadioButton { GroupName = "ArchiveMode", Content = T("remote_archive.radio_off"), IsChecked = currentMode == RemoteOldFileArchiveMode.Off };
+        var rbRename = new RadioButton { GroupName = "ArchiveMode", Content = T("remote_archive.radio_rename"), IsChecked = currentMode == RemoteOldFileArchiveMode.RenameInPlace };
+        var rbTrash = new RadioButton { GroupName = "ArchiveMode", Content = T("remote_archive.radio_trash"), IsChecked = currentMode == RemoteOldFileArchiveMode.MoveToTrashDir };
+        var txtTrash = new TextBox
+        {
+            Text = string.IsNullOrWhiteSpace(currentTrashDir) ? FtpTransferEngine.DefaultRemoteArchiveTrashDir : currentTrashDir,
+            Watermark = T("action.remote_archive_trash_ph"),
+            IsEnabled = currentMode == RemoteOldFileArchiveMode.MoveToTrashDir
+        };
+        rbTrash.IsCheckedChanged += (_, _) => txtTrash.IsEnabled = rbTrash.IsChecked == true;
+        rbOff.IsCheckedChanged += (_, _) => txtTrash.IsEnabled = rbTrash.IsChecked == true;
+        rbRename.IsCheckedChanged += (_, _) => txtTrash.IsEnabled = rbTrash.IsChecked == true;
+
+        btnReset.Click += (_, _) =>
+        {
+            rbOff.IsChecked = true;
+            txtTrash.Text = FtpTransferEngine.DefaultRemoteArchiveTrashDir;
+        };
+
+        var body = new StackPanel { Spacing = 8 };
+        body.Children.Add(new TextBlock { Text = T("remote_archive.dlg_desc"), TextWrapping = TextWrapping.Wrap });
+        body.Children.Add(rbOff);
+        body.Children.Add(rbRename);
+        body.Children.Add(rbTrash);
+        body.Children.Add(new TextBlock { Text = T("remote_archive.trash_dir_label"), FontWeight = FontWeight.SemiBold, Margin = new Thickness(0, 6, 0, 0) });
+        body.Children.Add(txtTrash);
+        body.Children.Add(new TextBlock { Text = T("remote_archive.security_tip"), FontSize = 11, Foreground = theme.AccentWarning, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 6, 0, 0) });
+        root.Children.Add(new ScrollViewer { Content = body });
+
+        btnCancel.Click += (_, _) => dlg.Close(null);
+        btnOk.Click += async (_, _) =>
+        {
+            var mode = rbRename.IsChecked == true
+                ? RemoteOldFileArchiveMode.RenameInPlace
+                : (rbTrash.IsChecked == true ? RemoteOldFileArchiveMode.MoveToTrashDir : RemoteOldFileArchiveMode.Off);
+            string trash = (txtTrash.Text ?? "").Trim();
+            if (mode == RemoteOldFileArchiveMode.MoveToTrashDir)
+            {
+                try
+                {
+                    trash = FtpTransferEngine.ValidateAndNormalizeRemoteArchiveTrashDir(trash);
+                }
+                catch (Exception ex)
+                {
+                    await ShowMessageAsync(dlg, T("remote_archive.dlg_title"), T("remote_archive.trash_invalid", ex.Message), theme, isError: true);
+                    return;
+                }
+            }
+            dlg.Close(new RemoteArchiveDialogResult(mode, string.IsNullOrWhiteSpace(trash) ? FtpTransferEngine.DefaultRemoteArchiveTrashDir : trash));
+        };
+
+        dlg.Content = root;
+        return await dlg.ShowDialog<RemoteArchiveDialogResult?>(owner);
+    }
+
+    public static async Task ShowPendingRecoveryDialogAsync(
+        Window owner,
+        FtpTransferEngine engine,
+        Action<string> log,
+        DesktopTheme theme)
+    {
+        List<UploadJournalEntry> initialEntries;
+        try
+        {
+            initialEntries = engine.GetPendingRecoveryEntries();
+        }
+        catch (Exception ex)
+        {
+            await ShowMessageAsync(owner, T("recovery.title"), T("recovery.load_err", ex.Message), theme, isError: true);
+            return;
+        }
+
+        if (initialEntries.Count == 0)
+        {
+            await ShowMessageAsync(owner, T("recovery.title"), T("recovery.none"), theme);
+            return;
+        }
+
+        var dlg = CreateBaseDialog(T("recovery.title"), 920, 620, theme, resizable: true);
+        var root = new DockPanel { Margin = new Thickness(14) };
+        bool busy = false;
+
+        dlg.Closing += (_, e) =>
+        {
+            if (busy) e.Cancel = true;
+        };
+
+        var lblDesc = new TextBlock { Text = T("recovery.desc"), TextWrapping = TextWrapping.Wrap, Foreground = theme.TextSecondary, Margin = new Thickness(0, 0, 0, 8) };
+        DockPanel.SetDock(lblDesc, Dock.Top);
+        root.Children.Add(lblDesc);
+
+        var entries = new ObservableCollection<UploadJournalEntry>(initialEntries);
+        var candidates = new ObservableCollection<FtpTransferEngine.RecoveryCandidateItem>();
+        FtpTransferEngine.RecoveryRemoteStatus? lastStatus = null;
+
+        var lvEntries = new ListBox
+        {
+            ItemsSource = entries,
+            Height = 170,
+            Background = theme.BgList,
+            BorderBrush = theme.BorderBrush,
+            BorderThickness = new Thickness(1),
+            ItemTemplate = new FuncDataTemplate<UploadJournalEntry>((e, _) =>
+            {
+                if (e == null) return new TextBlock();
+                var g = new Grid { ColumnDefinitions = ColumnDefinitions.Parse("280,140,140,*") };
+                var c0 = new TextBlock { Text = e.RemotePath, TextTrimming = TextTrimming.CharacterEllipsis };
+                var c1 = new TextBlock { Text = e.State.ToString(), Margin = new Thickness(6, 0) };
+                var c2 = new TextBlock { Text = e.UpdatedAtUtc, Margin = new Thickness(6, 0), TextTrimming = TextTrimming.CharacterEllipsis };
+                var c3 = new TextBlock { Text = e.Note, Margin = new Thickness(6, 0), TextTrimming = TextTrimming.CharacterEllipsis, Foreground = theme.TextSecondary };
+                Grid.SetColumn(c0, 0); Grid.SetColumn(c1, 1); Grid.SetColumn(c2, 2); Grid.SetColumn(c3, 3);
+                g.Children.Add(c0); g.Children.Add(c1); g.Children.Add(c2); g.Children.Add(c3);
+                return g;
+            })
+        };
+        if (entries.Count > 0) lvEntries.SelectedIndex = 0;
+
+        var lvCandidates = new ListBox
+        {
+            ItemsSource = candidates,
+            Background = theme.BgList,
+            BorderBrush = theme.BorderBrush,
+            BorderThickness = new Thickness(1),
+            ItemTemplate = new FuncDataTemplate<FtpTransferEngine.RecoveryCandidateItem>((c, _) =>
+            {
+                if (c == null) return new TextBlock();
+                var g = new Grid { ColumnDefinitions = ColumnDefinitions.Parse("70,*,120,90,150") };
+                var c0 = new TextBlock { Text = c.Kind, FontWeight = FontWeight.Bold };
+                var c1 = new TextBlock { Text = c.RemotePath, Margin = new Thickness(6, 0), TextTrimming = TextTrimming.CharacterEllipsis };
+                var c2 = new TextBlock { Text = c.Existence.ToString(), Margin = new Thickness(6, 0) };
+                var c3 = new TextBlock { Text = c.Size >= 0 ? ThemePalette.FormatBytes(c.Size) : "-", HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(6, 0) };
+                var c4 = new TextBlock { Text = c.ModifiedUtc != DateTime.MinValue ? c.ModifiedUtc.ToString("yyyy-MM-dd HH:mm:ss") : "-", Margin = new Thickness(6, 0) };
+                Grid.SetColumn(c0, 0); Grid.SetColumn(c1, 1); Grid.SetColumn(c2, 2); Grid.SetColumn(c3, 3); Grid.SetColumn(c4, 4);
+                g.Children.Add(c0); g.Children.Add(c1); g.Children.Add(c2); g.Children.Add(c3); g.Children.Add(c4);
+                return g;
+            })
+        };
+
+        var lblHint = new TextBlock { Text = T("recovery.inspect_hint"), Foreground = theme.AccentWarning, Margin = new Thickness(0, 8, 0, 4), TextWrapping = TextWrapping.Wrap };
+
+        var actionWrap = new WrapPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 10, 0, 0) };
+        var btnInspect = MakeButton(T("recovery.btn_inspect"), theme, theme.AccentPrimary);
+        var btnDownload = MakeButton(T("recovery.btn_download_cand"), theme);
+        var btnRestore = MakeButton(T("recovery.btn_restore_selected"), theme, theme.AccentWarning);
+        var btnDeleteOne = MakeButton(T("recovery.btn_delete_selected"), theme, theme.AccentDanger);
+        var btnKeepMain = MakeButton(T("recovery.btn_keep_main"), theme, theme.AccentSuccess);
+        var btnKeepAll = MakeButton(T("recovery.btn_keep_all_unlock"), theme);
+        var btnCloseGone = MakeButton(T("recovery.btn_close_all_gone"), theme);
+        var btnClose = MakeButton(T("common.close"), theme);
+
+        foreach (var b in new[] { btnInspect, btnDownload, btnRestore, btnDeleteOne, btnKeepMain, btnKeepAll, btnCloseGone, btnClose })
+        {
+            b.Margin = new Thickness(0, 0, 6, 6);
+            actionWrap.Children.Add(b);
+        }
+
+        void RefreshButtons()
+        {
+            bool hasEntry = lvEntries.SelectedItem is UploadJournalEntry;
+            bool inspected = lastStatus != null && lvEntries.SelectedItem is UploadJournalEntry sel && lastStatus.Entry.Id == sel.Id;
+            var selCand = lvCandidates.SelectedItem as FtpTransferEngine.RecoveryCandidateItem;
+            bool isAuxExists = selCand != null && selCand.Kind != "MAIN" && selCand.Existence == RemoteFileExistence.Exists;
+            bool allGone = inspected && lastStatus!.Candidates.All(c => c.Existence == RemoteFileExistence.NotFound);
+
+            btnInspect.IsEnabled = !busy && hasEntry;
+            btnDownload.IsEnabled = !busy && inspected && lastStatus!.Candidates.Any(c => c.Existence == RemoteFileExistence.Exists);
+            btnRestore.IsEnabled = !busy && inspected && isAuxExists;
+            btnDeleteOne.IsEnabled = !busy && inspected && isAuxExists;
+            btnKeepMain.IsEnabled = !busy && inspected && lastStatus!.MainExistence == RemoteFileExistence.Exists;
+            btnKeepAll.IsEnabled = !busy && inspected;
+            btnCloseGone.IsEnabled = !busy && allGone;
+            btnClose.IsEnabled = !busy;
+        }
+
+        void ReloadEntries()
+        {
+            entries.Clear();
+            candidates.Clear();
+            lastStatus = null;
+            foreach (var e in engine.GetPendingRecoveryEntries()) entries.Add(e);
+            if (entries.Count > 0) lvEntries.SelectedIndex = 0;
+            RefreshButtons();
+        }
+
+        List<FtpTransferEngine.ExpectedCandidateMetadata> BuildExpectedMeta()
+            => lastStatus == null
+                ? new List<FtpTransferEngine.ExpectedCandidateMetadata>()
+                : lastStatus.Candidates.Select(c => new FtpTransferEngine.ExpectedCandidateMetadata(c.RemotePath, c.Size, c.ModifiedUtc, c.Existence)).ToList();
+
+        lvEntries.SelectionChanged += (_, _) =>
+        {
+            candidates.Clear();
+            lastStatus = null;
+            RefreshButtons();
+        };
+        lvCandidates.SelectionChanged += (_, _) => RefreshButtons();
+
+        btnInspect.Click += async (_, _) =>
+        {
+            if (lvEntries.SelectedItem is not UploadJournalEntry entry) return;
+            busy = true; RefreshButtons();
+            try
+            {
+                lastStatus = await engine.InspectRecoveryEntryAsync(entry, CancellationToken.None);
+                candidates.Clear();
+                foreach (var c in lastStatus.Candidates) candidates.Add(c);
+                lblHint.Text = T("recovery.cand_header");
+            }
+            catch (Exception ex)
+            {
+                await ShowMessageAsync(dlg, T("recovery.title"), ex.Message, theme, isError: true);
+            }
+            finally { busy = false; RefreshButtons(); }
+        };
+
+        btnDownload.Click += async (_, _) =>
+        {
+            if (lastStatus == null) return;
+            var top = TopLevel.GetTopLevel(dlg);
+            if (top?.StorageProvider == null) return;
+            var picked = await top.StorageProvider.OpenFolderPickerAsync(new FolderPickerOpenOptions { Title = T("recovery.download_dir_desc"), AllowMultiple = false });
+            string? folder = picked.FirstOrDefault()?.TryGetLocalPath();
+            if (string.IsNullOrWhiteSpace(folder)) return;
+
+            busy = true; RefreshButtons();
+            try
+            {
+                var existing = lastStatus.Candidates.Where(c => c.Existence == RemoteFileExistence.Exists).ToList();
+                var (outDir, saved) = await engine.DownloadRecoveryCandidatesToLocalAsync(lastStatus.Entry, existing, folder, CancellationToken.None);
+                await ShowMessageAsync(dlg, T("recovery.title"), T("recovery.download_done", saved, outDir), theme);
+            }
+            catch (Exception ex)
+            {
+                await ShowMessageAsync(dlg, T("recovery.title"), ex.Message, theme, isError: true);
+            }
+            finally { busy = false; RefreshButtons(); }
+        };
+
+        btnRestore.Click += async (_, _) =>
+        {
+            if (lastStatus == null || lvCandidates.SelectedItem is not FtpTransferEngine.RecoveryCandidateItem cand || cand.Kind == "MAIN") return;
+            if (!await ShowConfirmAsync(dlg, T("recovery.title"), T("recovery.confirm_restore_selected", cand.Kind, cand.RemotePath, lastStatus.Entry.RemotePath), theme)) return;
+            busy = true; RefreshButtons();
+            try
+            {
+                await engine.ResolveRecoveryRestoreCandidateAsync(lastStatus.Entry.Id, cand.RemotePath, cand.Kind, log, CancellationToken.None, lastStatus.Entry.UpdatedAtUtc, BuildExpectedMeta());
+                ReloadEntries();
+            }
+            catch (Exception ex) { await ShowMessageAsync(dlg, T("recovery.title"), ex.Message, theme, isError: true); }
+            finally { busy = false; RefreshButtons(); }
+        };
+
+        btnDeleteOne.Click += async (_, _) =>
+        {
+            if (lastStatus == null || lvCandidates.SelectedItem is not FtpTransferEngine.RecoveryCandidateItem cand || cand.Kind == "MAIN") return;
+            if (!await ShowConfirmAsync(dlg, T("recovery.title"), T("recovery.confirm_delete_selected", cand.Kind, cand.RemotePath), theme, dangerAccent: true)) return;
+            busy = true; RefreshButtons();
+            try
+            {
+                await engine.ResolveRecoveryDeleteSingleCandidateAsync(lastStatus.Entry.Id, cand.RemotePath, log, CancellationToken.None, lastStatus.Entry.UpdatedAtUtc, BuildExpectedMeta());
+                ReloadEntries();
+            }
+            catch (Exception ex) { await ShowMessageAsync(dlg, T("recovery.title"), ex.Message, theme, isError: true); }
+            finally { busy = false; RefreshButtons(); }
+        };
+
+        btnKeepMain.Click += async (_, _) =>
+        {
+            if (lastStatus == null) return;
+            var auxPaths = lastStatus.Candidates.Where(c => c.Kind != "MAIN" && c.Existence == RemoteFileExistence.Exists).Select(c => c.RemotePath).ToList();
+            string listStr = auxPaths.Count > 0 ? string.Join("\n", auxPaths) : "(none)";
+            if (!await ShowConfirmAsync(dlg, T("recovery.title"), T("recovery.confirm_keep_main_list", lastStatus.Entry.RemotePath, listStr), theme, dangerAccent: true)) return;
+            busy = true; RefreshButtons();
+            try
+            {
+                await engine.ResolveRecoveryKeepMainAsync(lastStatus.Entry.Id, auxPaths, log, CancellationToken.None, lastStatus.Entry.UpdatedAtUtc, BuildExpectedMeta());
+                ReloadEntries();
+            }
+            catch (Exception ex) { await ShowMessageAsync(dlg, T("recovery.title"), ex.Message, theme, isError: true); }
+            finally { busy = false; RefreshButtons(); }
+        };
+
+        btnKeepAll.Click += async (_, _) =>
+        {
+            if (lastStatus == null) return;
+            if (!await ShowConfirmAsync(dlg, T("recovery.title"), T("recovery.confirm_keep_all_unlock", lastStatus.Entry.RemotePath), theme)) return;
+            busy = true; RefreshButtons();
+            try
+            {
+                await engine.ResolveRecoveryKeepAllUnlockAsync(lastStatus.Entry.Id, log, CancellationToken.None, lastStatus.Entry.UpdatedAtUtc, BuildExpectedMeta());
+                ReloadEntries();
+            }
+            catch (Exception ex) { await ShowMessageAsync(dlg, T("recovery.title"), ex.Message, theme, isError: true); }
+            finally { busy = false; RefreshButtons(); }
+        };
+
+        btnCloseGone.Click += async (_, _) =>
+        {
+            if (lastStatus == null) return;
+            if (!await ShowConfirmAsync(dlg, T("recovery.title"), T("recovery.confirm_close_all_gone", lastStatus.Entry.RemotePath), theme)) return;
+            busy = true; RefreshButtons();
+            try
+            {
+                await engine.ResolveRecoveryCloseWhenAllGoneAsync(lastStatus.Entry.Id, log, CancellationToken.None, lastStatus.Entry.UpdatedAtUtc, BuildExpectedMeta());
+                ReloadEntries();
+            }
+            catch (Exception ex) { await ShowMessageAsync(dlg, T("recovery.title"), ex.Message, theme, isError: true); }
+            finally { busy = false; RefreshButtons(); }
+        };
+
+        btnClose.Click += (_, _) => dlg.Close(true);
+
+        DockPanel.SetDock(actionWrap, Dock.Bottom);
+        root.Children.Add(actionWrap);
+
+        var centerGrid = new Grid { RowDefinitions = RowDefinitions.Parse("Auto,Auto,*") };
+        Grid.SetRow(lvEntries, 0);
+        Grid.SetRow(lblHint, 1);
+        Grid.SetRow(lvCandidates, 2);
+        centerGrid.Children.Add(lvEntries);
+        centerGrid.Children.Add(lblHint);
+        centerGrid.Children.Add(lvCandidates);
+        root.Children.Add(centerGrid);
+
+        RefreshButtons();
+        dlg.Content = root;
+        await dlg.ShowDialog<bool>(owner);
+    }
+
+    public static async Task<IniImportDialogOptions?> ShowIniImportOptionsDialogAsync(
+        Window owner,
+        string fileName,
+        IniPreviewSummary preview,
+        DesktopTheme theme)
+    {
+        var dlg = CreateBaseDialog(T("ini.dlg_import_title"), 520, 340, theme, resizable: false);
+        var root = new DockPanel { Margin = new Thickness(16) };
+
+        var btnPanel = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, Spacing = 8, Margin = new Thickness(0, 12, 0, 0) };
+        var btnCancel = MakeButton(T("common.cancel"), theme);
+        var btnOk = MakeButton(T("ini.dlg_import_ok"), theme, theme.AccentPrimary);
+        btnPanel.Children.Add(btnCancel);
+        btnPanel.Children.Add(btnOk);
+        DockPanel.SetDock(btnPanel, Dock.Bottom);
+        root.Children.Add(btnPanel);
+
+        var rbMerge = new RadioButton { GroupName = "IniMode", Content = T("ini.dlg_import_merge"), IsChecked = true };
+        var rbReplace = new RadioButton { GroupName = "IniMode", Content = T("ini.dlg_import_replace") };
+        var chkGroup = new CheckBox { Content = T("ini.dlg_import_group"), IsChecked = true };
+        var txtMaster = new TextBox { PasswordChar = '●' };
+
+        var body = new StackPanel { Spacing = 8 };
+        body.Children.Add(new TextBlock { Text = T("ini.dlg_import_summary", fileName, preview.HostCount, preview.GroupCount, preview.EncryptedPasswordCount, preview.DetectedEncodingName), TextWrapping = TextWrapping.Wrap });
+        body.Children.Add(rbMerge);
+        body.Children.Add(rbReplace);
+        body.Children.Add(chkGroup);
+        body.Children.Add(new TextBlock { Text = T("ini.dlg_import_master"), Margin = new Thickness(0, 4, 0, 0) });
+        body.Children.Add(txtMaster);
+        root.Children.Add(body);
+
+        btnCancel.Click += (_, _) => dlg.Close(null);
+        btnOk.Click += (_, _) => dlg.Close(new IniImportDialogOptions(rbReplace.IsChecked == true, chkGroup.IsChecked == true, txtMaster.Text ?? ""));
+        dlg.Content = root;
+        return await dlg.ShowDialog<IniImportDialogOptions?>(owner);
+    }
+
+    public static async Task<IniExportDialogOptions?> ShowIniExportOptionsDialogAsync(Window owner, int exportableCount, DesktopTheme theme)
+    {
+        var dlg = CreateBaseDialog(T("ini.dlg_export_title"), 540, 340, theme, resizable: false);
+        var root = new DockPanel { Margin = new Thickness(16) };
+
+        var btnPanel = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, Spacing = 8, Margin = new Thickness(0, 12, 0, 0) };
+        var btnCancel = MakeButton(T("common.cancel"), theme);
+        var btnOk = MakeButton(T("ini.dlg_export_ok"), theme, theme.AccentPrimary);
+        btnPanel.Children.Add(btnCancel);
+        btnPanel.Children.Add(btnOk);
+        DockPanel.SetDock(btnPanel, Dock.Bottom);
+        root.Children.Add(btnPanel);
+
+        var chkPass = new CheckBox { Content = T("ini.dlg_export_pass"), IsChecked = false };
+        var txtMaster = new TextBox { PasswordChar = '●', IsEnabled = false };
+        var chkWeak = new CheckBox { Content = T("ini.dlg_export_weak_compat"), IsChecked = false, IsEnabled = false };
+
+        chkPass.IsCheckedChanged += (_, _) =>
+        {
+            bool inc = chkPass.IsChecked == true;
+            txtMaster.IsEnabled = inc;
+            chkWeak.IsEnabled = inc;
+        };
+
+        var body = new StackPanel { Spacing = 8 };
+        body.Children.Add(new TextBlock { Text = T("ini.dlg_export_info", exportableCount), TextWrapping = TextWrapping.Wrap });
+        body.Children.Add(chkPass);
+        body.Children.Add(new TextBlock { Text = T("ini.dlg_export_master"), TextWrapping = TextWrapping.Wrap });
+        body.Children.Add(txtMaster);
+        body.Children.Add(chkWeak);
+        root.Children.Add(body);
+
+        btnCancel.Click += (_, _) => dlg.Close(null);
+        btnOk.Click += async (_, _) =>
+        {
+            bool inc = chkPass.IsChecked == true;
+            string master = txtMaster.Text ?? "";
+            bool weak = chkWeak.IsChecked == true;
+            if (inc && string.IsNullOrEmpty(master) && !weak)
+            {
+                await ShowMessageAsync(dlg, T("ini.dlg_export_title"), T("ini.dlg_export_master_required"), theme, isError: true);
+                return;
+            }
+            dlg.Close(new IniExportDialogOptions(inc, master, weak));
+        };
+        dlg.Content = root;
+        return await dlg.ShowDialog<IniExportDialogOptions?>(owner);
+    }
+
+    public static async Task<bool> ConfirmResolvedUnknownTargetsAsync(
+        Window owner,
+        IReadOnlyList<ResolvedUnknownLocalTargetInfo> targets,
+        DesktopTheme theme)
+    {
+        var dlg = CreateBaseDialog(T("msg.confirm_unknown_targets_title"), 640, 400, theme, resizable: true);
+        var root = new DockPanel { Margin = new Thickness(16) };
+
+        int totalFiles = targets.Sum(t => t.FileCount);
+        long totalBytes = targets.Sum(t => t.TotalBytes);
+        int scanErrs = targets.Sum(t => t.ScanErrorCount);
+        string warn = scanErrs > 0 ? T("msg.confirm_unknown_targets_scan_err_warn", scanErrs) : "";
+        string headerText = T("msg.confirm_unknown_targets_body", targets.Count, totalFiles, ThemePalette.FormatBytes(totalBytes)) + warn;
+
+        var lblHeader = new TextBlock
+        {
+            Text = headerText,
+            TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(0, 0, 0, 10)
+        };
+        DockPanel.SetDock(lblHeader, Dock.Top);
+        root.Children.Add(lblHeader);
+
+        var btnPanel = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            HorizontalAlignment = HorizontalAlignment.Right,
+            Spacing = 8,
+            Margin = new Thickness(0, 12, 0, 0)
+        };
+        var btnCancel = MakeButton(T("common.cancel"), theme);
+        var btnOk = MakeButton(T("common.ok"), theme, theme.AccentWarning);
+        btnCancel.Click += (_, _) => dlg.Close(false);
+        btnOk.Click += (_, _) => dlg.Close(true);
+        btnPanel.Children.Add(btnCancel);
+        btnPanel.Children.Add(btnOk);
+        DockPanel.SetDock(btnPanel, Dock.Bottom);
+        root.Children.Add(btnPanel);
+
+        var lines = targets.Select(t =>
+            $"[{(t.IsDirectory ? T("type.folder") : T("type.file"))}] {t.LocalPath}  ({t.FileCount:N0} files / {ThemePalette.FormatBytes(t.TotalBytes)})");
+        var txtList = new TextBox
+        {
+            IsReadOnly = true,
+            AcceptsReturn = true,
+            Text = string.Join(Environment.NewLine, lines),
+            Background = theme.BgList,
+            Foreground = theme.TextPrimary
+        };
+        root.Children.Add(txtList);
+
+        dlg.Content = root;
+        return await dlg.ShowDialog<bool>(owner);
+    }
+}

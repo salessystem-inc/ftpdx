@@ -1,3 +1,48 @@
+## [v1.1.1] - 2026-12-09 (Cross-Platform Audit Fixes & Step 3 Feature Parity)
+
+### Critical Cross-Platform Fixes
+- **[P1] Fixed case-sensitive filesystem (Linux `ext4`) file-vs-directory cross-session collision detection (`src/FTPDX.Core/FtpTransferEngine.cs`)**:
+  - Updated `HasDirConflict`, `HasLocalDirConflict`, and `HasConflictAt` to cross-check `ownershipIndex` file/directory owners and use `EnumerationOptions { MatchCasing = MatchCasing.CaseInsensitive }`, guaranteeing consistent separation between `/App` (file) and `/app/index.php` (directory) across Windows, macOS, and Linux.
+- **[P2] Isolated Unix lock files into `.locks/` with canonical paths (`src/FTPDX.Core/Platform/PlatformServices.cs`)**:
+  - Normalized `UnixFileCrossProcessLock.ResolveLockFilePath` under `<dir>/.locks/` via `Path.GetFullPath`, keeping data directories clean and slot keys consistent.
+- **[P2] Fixed opening folders containing spaces on macOS/Linux (`src/FTPDX.Desktop/MainWindow.cs`)**:
+  - Switched `OpenInOsFileManager` to `ProcessStartInfo.ArgumentList.Add(path)`.
+- **[P2] Fixed Avalonia `ListBox` checkbox synchronization & added SFTP UI-thread deadlock guard (`src/FTPDX.Desktop/MainWindow.cs`)**:
+  - Switched pane checkboxes to two-way `Binding` and guarded `confirmSftp` with `Dispatcher.UIThread.CheckAccess()`.
+
+### Added (Complete Windows Parity, Packaging Verification & Docs)
+- Added password show/hide toggle, local/remote Select All buttons, clickable column sorting (Name/Type/Size/Modified), Open Backup Folder & Open Server Trash Folder actions, startup menu checkmark, `ConfirmResolvedUnknownTargetsAsync` integration for upload/retry, and FFFTP INI custom master-password retry loop.
+- Added `Icon=network-transmit-receive` to `ftpdx.desktop`, CI output checks (`test -s` / `dpkg-deb --info`), macOS/Linux installation guides in `README.md`/`README.en.md`, and 2 new `[Fact]` tests in `PlatformServicesTests.cs` (350 total cases: 314 Core on 3 OSes + 36 Windows).
+
+## [v1.1.0] - 2026-12-09 (Step 2: Avalonia UI 11 Desktop Client for macOS / Linux & 3-OS Release Pipeline)
+
+### Added (macOS / Linux Avalonia UI Desktop Client — Windows WinForms Preserved 100%)
+- **Implemented cross-platform desktop UI `src/FTPDX.Desktop` (Avalonia UI 11.1.3 / MIT) for macOS & Linux**:
+  - Shared `ThemePalette` (`src/FTPDX.Core/ThemePalette.cs`) ensures identical Light/Dark HEX colors and byte formatting between Windows WinForms and Avalonia UI.
+  - `MainWindow.cs`: Menu bar + macOS `NativeMenu`, prefix bookmark search (`Cmd+B`/`Ctrl+B`), all 8 protocol modes (FTP/FTPS/SFTP/WebDAV/Amazon S3), dual-pane file browsing, OS file manager integration (`open` / `xdg-open`), drag-and-drop (local folder selection & quick upload), parallel transfer progress, live logs, retryable failure list (`DL-UNSUP` safe handling), live JA/EN & custom JSON language switching, and OS startup toggling.
+  - `DesktopDialogs.cs`: Full workflow dialogs for protocol advanced settings, SFTP TOFU host key confirmation & known-hosts manager, transfer preview, upload overwrite confirmation, server-side old-file archive settings (with security acknowledgement), pending recovery inspection/export/restore/delete/unlock, and FFFTP-compatible INI import/export.
+- **3-OS Packaging & GitHub Actions Release Automation (`.github/workflows/build-and-release.yml`)**:
+  - **Windows (existing WinForms + Setup unchanged)**: 4 release assets (`light.zip`, `standalone.zip`, `Setup-light.exe`, `Setup-standalone.exe`).
+  - **macOS (new self-contained Avalonia `.app` / `.dmg`)**: `FTPDX-macos-arm64.dmg` (Apple Silicon) and `FTPDX-macos-x64.dmg` (Intel) using `packaging/macos/Info.plist`.
+  - **Linux (new self-contained Avalonia `.deb` / `.tar.gz`)**: `FTPDX-linux-x64.deb` and `FTPDX-linux-x64.tar.gz` using `packaging/linux/ftpdx.desktop`.
+  - Automatically generates `SHA256SUMS.txt` and attaches all 9 files to GitHub Releases. Updated `THIRD_PARTY_NOTICES.md` with Avalonia UI 11.1.3 (MIT).
+- **[Tests]** Added 4 `[Fact]` tests in `PlatformServicesTests.cs` (bringing total suite to 348 cases: 312 cross-platform Core cases on 3 OSes + 36 Windows cases).
+
+## [v1.0.0] - 2026-12-09 (Step 1: Cross-Platform `FTPDX.Core` Extraction & 3-OS CI Matrix)
+
+### Architecture & Cross-Platform Foundation (Step 1)
+- **Extracted OS-independent `src/FTPDX.Core` (`net8.0`) while preserving 100% Windows WinForms parity**:
+  - Moved transfer engine, multi-protocol clients (FTP/FTPS/SFTP/WebDAV/Amazon S3), recovery journal, download ownership map, bookmarks, FFFTP INI migrator, settings, localization, and `LogSanitizer` into `FTPDX.Core` (`net8.0`), referenced by the existing Windows WinForms app (`FTPDX.csproj`) and `FTPDX.sln`.
+- **Abstracted all 5 OS-specific dependencies in `PlatformServices` (`src/FTPDX.Core/Platform/PlatformServices.cs`)**:
+  1. **`IAppDataPathProvider`**: Windows `%APPDATA%\FTPDX`, macOS `~/Library/Application Support/FTPDX`, Linux `$XDG_CONFIG_HOME/ftpdx` (`~/.config/ftpdx`) with `0700`/`0600` POSIX permissions on Unix.
+  2. **`ICrossProcessLock`**: Windows named `Mutex` (`Local\FTPDX.*`, unchanged) and Unix reentrant `Monitor` + OS-kernel exclusive file lock (`FileStream` + `FileShare.None` / `flock`).
+  3. **`ISecretProtector`**: Windows DPAPI (100% existing `bookmarks.json` compatible) and macOS Keychain / Linux `libsecret` + `AesGcm` (`enc:v1:aesgcm:...`) with PBKDF2 master password support and `0600` key-file fallback for headless environments.
+  4. **`IPlatformPathService`**: Cross-OS portable filename sanitization, live directory case-sensitivity detection, and strict symlink validation allowing only macOS SIP system links (`/var`, `/tmp`, `/etc` -> `private/*`).
+  5. **`IStartupManager`**: Windows registry (`WindowsStartupProvider.cs` via `[ModuleInitializer]`), macOS LaunchAgents plist, and Linux XDG `.desktop` autostart.
+- **3-OS GitHub Actions Matrix & Split Test Suites (344 total test cases)**:
+  - `tests/FTPDX.Core.Tests` (`net8.0`, 314 cases including 8 new `PlatformServicesTests`) runs on **`windows-latest`, `macos-latest`, and `ubuntu-latest`**.
+  - `tests/FTPDX.Tests` (`net8.0-windows`, 30 cases covering `InstallerEngine`, Windows DPAPI, and Registry startup) runs on `windows-latest` alongside the 4 Windows release assets.
+
 ## [v0.9.9] - 2026-12-09
 
 ### Fixed & Improved (P2-01 Fix + 334 xUnit Test Cases)

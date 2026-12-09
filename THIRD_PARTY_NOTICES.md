@@ -4,6 +4,7 @@ FTPDX is licensed under the MIT License (Copyright (c) 2026 salessystem-inc) and
 
 | Component | Version | Copyright | License | Project URL |
 |---|---|---|---|---|
+| **Avalonia UI** (`Avalonia`, `Avalonia.Desktop`, `Avalonia.Themes.Fluent`, `Avalonia.Fonts.Inter`) | 11.1.3 | Copyright (c) AvaloniaUI OÜ and Contributors | MIT License | https://github.com/AvaloniaUI/Avalonia |
 | **FluentFTP** | 52.1.0 | Copyright (c) 2015-2026 Robin Rodricks and FluentFTP Contributors | MIT License | https://github.com/robinrodricks/FluentFTP |
 | **SSH.NET** | 2026.0.1 | Copyright (c) 2010-2026 RENCI and SSH.NET Contributors | MIT License | https://github.com/sshnet/SSH.NET |
 | **System.Security.Cryptography.ProtectedData** | 8.0.0 | Copyright (c) .NET Foundation and Contributors | MIT License | https://github.com/dotnet/runtime |

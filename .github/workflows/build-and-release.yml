@@ -12,7 +12,35 @@ permissions:
   contents: read
 
 jobs:
+  test-core-crossplatform:
+    name: Core Tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ windows-latest, macos-latest, ubuntu-latest ]
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 8 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Restore FTPDX.Core and Core Tests
+        run: |
+          dotnet restore src/FTPDX.Core/FTPDX.Core.csproj
+          dotnet restore tests/FTPDX.Core.Tests/FTPDX.Core.Tests.csproj
+
+      - name: Run cross-platform Core regression tests (xUnit / net8.0)
+        run: dotnet test tests/FTPDX.Core.Tests/FTPDX.Core.Tests.csproj -c Release --no-restore
+
   build:
+    name: Build & Test Windows (WinForms + Installer)
     runs-on: windows-latest
     permissions:
       contents: read
@@ -28,11 +56,16 @@ jobs:
 
       - name: Restore dependencies
         run: |
+          dotnet restore src/FTPDX.Core/FTPDX.Core.csproj
           dotnet restore FTPDX.csproj
           dotnet restore installer/FTPDX.Setup.csproj
+          dotnet restore tests/FTPDX.Core.Tests/FTPDX.Core.Tests.csproj
           dotnet restore tests/FTPDX.Tests/FTPDX.Tests.csproj
 
-      - name: Run automated regression tests (xUnit)
+      - name: Run Core automated regression tests (xUnit / net8.0)
+        run: dotnet test tests/FTPDX.Core.Tests/FTPDX.Core.Tests.csproj -c Release --no-restore
+
+      - name: Run Windows Installer & Integration regression tests (xUnit / net8.0-windows)
         run: dotnet test tests/FTPDX.Tests/FTPDX.Tests.csproj -c Release --no-restore
 
       - name: Build lightweight portable single-file EXE (Framework-Dependent)
@@ -88,25 +121,158 @@ jobs:
 
           Remove-Item ./installer/payload.zip -Force -ErrorAction SilentlyContinue
 
-      - name: Upload Build Artifacts
+      - name: Upload Windows Build Artifacts
         uses: actions/upload-artifact@v4
         with:
           name: FTPDX-win-x64-builds
           path: ./release-assets/*
 
+  build-macos:
+    name: Build macOS (Avalonia UI / arm64 & x64)
+    runs-on: macos-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 8 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Publish & Package macOS .app / .dmg (arm64 and x64)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p ./release-assets
+
+          for RID in osx-arm64 osx-x64; do
+            ARCH="${RID#osx-}"
+            PUB_DIR="./dist-macos-${ARCH}"
+            STAGE_DIR="./stage-macos-${ARCH}"
+            APP_DIR="${STAGE_DIR}/FTPDX.app"
+
+            dotnet publish src/FTPDX.Desktop/FTPDX.Desktop.csproj \
+              -c Release -r "${RID}" --self-contained true -o "${PUB_DIR}"
+
+            rm -rf "${STAGE_DIR}"
+            mkdir -p "${APP_DIR}/Contents/MacOS" "${APP_DIR}/Contents/Resources"
+            cp -R "${PUB_DIR}/." "${APP_DIR}/Contents/MacOS/"
+            cp ./packaging/macos/Info.plist "${APP_DIR}/Contents/Info.plist"
+            cp ./LICENSE ./THIRD_PARTY_NOTICES.md ./README.txt ./README.en.txt "${APP_DIR}/Contents/Resources/"
+            chmod +x "${APP_DIR}/Contents/MacOS/FTPDX"
+
+            ln -s /Applications "${STAGE_DIR}/Applications"
+            hdiutil create -volname "FTPDX" -srcfolder "${STAGE_DIR}" -ov -format UDZO \
+              "./release-assets/FTPDX-macos-${ARCH}.dmg"
+            test -s "./release-assets/FTPDX-macos-${ARCH}.dmg"
+          done
+
+      - name: Upload macOS Build Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: FTPDX-macos-builds
+          path: ./release-assets/*
+
+  build-linux:
+    name: Build Linux (Avalonia UI / x64 .deb & .tar.gz)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 8 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Publish & Package Linux x64 (.tar.gz and .deb)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p ./release-assets
+
+          dotnet publish src/FTPDX.Desktop/FTPDX.Desktop.csproj \
+            -c Release -r linux-x64 --self-contained true -o ./dist-linux-x64
+          chmod +x ./dist-linux-x64/FTPDX
+
+          # 1. Portable tar.gz
+          rm -rf ./stage-linux-tar
+          mkdir -p ./stage-linux-tar/ftpdx
+          cp -R ./dist-linux-x64/. ./stage-linux-tar/ftpdx/
+          cp ./LICENSE ./THIRD_PARTY_NOTICES.md ./README.txt ./README.en.txt ./packaging/linux/ftpdx.desktop ./stage-linux-tar/ftpdx/
+          tar -czf ./release-assets/FTPDX-linux-x64.tar.gz -C ./stage-linux-tar ftpdx
+
+          # 2. Debian / Ubuntu .deb package
+          rm -rf ./stage-linux-deb
+          mkdir -p ./stage-linux-deb/DEBIAN
+          mkdir -p ./stage-linux-deb/opt/ftpdx
+          mkdir -p ./stage-linux-deb/usr/bin
+          mkdir -p ./stage-linux-deb/usr/share/applications
+          cp -R ./dist-linux-x64/. ./stage-linux-deb/opt/ftpdx/
+          cp ./LICENSE ./THIRD_PARTY_NOTICES.md ./README.txt ./README.en.txt ./stage-linux-deb/opt/ftpdx/
+          ln -s /opt/ftpdx/FTPDX ./stage-linux-deb/usr/bin/ftpdx
+          cp ./packaging/linux/ftpdx.desktop ./stage-linux-deb/usr/share/applications/ftpdx.desktop
+
+          printf '%s\n' \
+            'Package: ftpdx' \
+            'Version: 1.1.1' \
+            'Section: net' \
+            'Priority: optional' \
+            'Architecture: amd64' \
+            'Maintainer: salessystem-inc <https://ftpdx.jp/>' \
+            'Description: Lightweight, high-speed, resilient parallel FTP/FTPS/SFTP/WebDAV/Amazon S3 client' \
+            > ./stage-linux-deb/DEBIAN/control
+          chmod 0755 ./stage-linux-deb/DEBIAN
+          chmod 0644 ./stage-linux-deb/DEBIAN/control ./stage-linux-deb/usr/share/applications/ftpdx.desktop
+          dpkg-deb --root-owner-group --build ./stage-linux-deb ./release-assets/FTPDX-linux-x64.deb
+          dpkg-deb --info ./release-assets/FTPDX-linux-x64.deb
+          test -s ./release-assets/FTPDX-linux-x64.tar.gz
+
+      - name: Upload Linux Build Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: FTPDX-linux-builds
+          path: ./release-assets/*
+
   release:
-    needs: build
+    needs: [ test-core-crossplatform, build, build-macos, build-linux ]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
       contents: write
 
     steps:
-      - name: Download Build Artifacts
+      - name: Download Windows Artifacts
         uses: actions/download-artifact@v4
         with:
           name: FTPDX-win-x64-builds
           path: ./release-assets
+
+      - name: Download macOS Artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: FTPDX-macos-builds
+          path: ./release-assets
+
+      - name: Download Linux Artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: FTPDX-linux-builds
+          path: ./release-assets
+
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd ./release-assets
+          sha256sum FTPDX-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
 
       - name: Create GitHub Release (on tag push)
         uses: softprops/action-gh-release@v2
@@ -117,3 +283,8 @@ jobs:
             ./release-assets/FTPDX-win-x64-standalone.zip
             ./release-assets/FTPDX-Setup-win-x64-light.exe
             ./release-assets/FTPDX-Setup-win-x64-standalone.exe
+            ./release-assets/FTPDX-macos-arm64.dmg
+            ./release-assets/FTPDX-macos-x64.dmg
+            ./release-assets/FTPDX-linux-x64.deb
+            ./release-assets/FTPDX-linux-x64.tar.gz
+            ./release-assets/SHA256SUMS.txt

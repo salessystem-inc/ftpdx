@@ -3,7 +3,7 @@ chcp 65001 > nul
 cd /d "%~dp0"
 
 echo ==============================================================
-echo   FTPDX v0.9.9 Installer + Portable Build Script
+echo   FTPDX v1.1.1 Installer + Portable Build Script
 echo ==============================================================
 echo.
 
@@ -103,11 +103,11 @@ if exist "installer\bin" rmdir /s /q "installer\bin"
 dotnet publish installer\FTPDX.Setup.csproj -c Release -r %RID% -p:PublishSingleFile=true --self-contained false -o ./dist-installer
 if errorlevel 1 goto :build_failed
 
-if exist "dist-installer\FTPDX_Setup_v0.9.9.exe" del /f /q "dist-installer\FTPDX_Setup_v0.9.9.exe"
+if exist "dist-installer\FTPDX_Setup_v1.1.1.exe" del /f /q "dist-installer\FTPDX_Setup_v1.1.1.exe"
 if not exist "dist-installer\FTPDX_Setup.exe" goto :build_failed
-move /y "dist-installer\FTPDX_Setup.exe" "dist-installer\FTPDX_Setup_v0.9.9.exe" >nul
+move /y "dist-installer\FTPDX_Setup.exe" "dist-installer\FTPDX_Setup_v1.1.1.exe" >nul
 if errorlevel 1 goto :build_failed
-if not exist "dist-installer\FTPDX_Setup_v0.9.9.exe" goto :build_failed
+if not exist "dist-installer\FTPDX_Setup_v1.1.1.exe" goto :build_failed
 if exist "installer\_stage" rmdir /s /q "installer\_stage"
 if exist "installer\payload.zip" del /f /q "installer\payload.zip"
 
@@ -115,7 +115,7 @@ echo.
 echo ==============================================================
 echo   ビルド完了！ [%RID%]
 echo   1. ポータブル版 (インストール不要): dist\FTPDX.exe
-echo   2. インストーラー版 (セットアップ): dist-installer\FTPDX_Setup_v0.9.9.exe
+echo   2. インストーラー版 (セットアップ): dist-installer\FTPDX_Setup_v1.1.1.exe
 echo   ※ .NET ランタイム未導入の別PCへ配布する場合は build_standalone.bat を実行してください。
 echo ==============================================================
 pause

@@ -33,9 +33,8 @@ public class AppSettings
 
 public static class AppSettingsManager
 {
-    public static readonly string FilePath = Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
-        "FTPDX",
+    public static string FilePath => Path.Combine(
+        PlatformServices.AppDataPaths.GetAppDataDirectory(),
         "settings.json");
 
     private static readonly JsonSerializerOptions JsonOptions = new() { WriteIndented = true };
@@ -109,11 +108,13 @@ public static class AppSettingsManager
         {
             settings.SettingsVersion = AppSettings.CurrentSettingsVersion;
             string? dir = Path.GetDirectoryName(FilePath);
-            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+            if (!string.IsNullOrEmpty(dir)) PlatformServices.AppDataPaths.EnsureSecureDirectory(dir);
 
             string json = JsonSerializer.Serialize(settings, JsonOptions);
             File.WriteAllText(tmpPath, json, Encoding.UTF8);
+            PlatformServices.AppDataPaths.EnsureSecureFile(tmpPath);
             File.Move(tmpPath, FilePath, overwrite: true);
+            PlatformServices.AppDataPaths.EnsureSecureFile(FilePath);
         }
         catch
         {

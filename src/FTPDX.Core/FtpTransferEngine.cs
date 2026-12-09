@@ -497,7 +497,7 @@ public sealed class RemoteDirectoryLocalPathMapper
         string? remoteDirPrefixBase = null)
     {
         dirWasRenamed = false;
-        var invalidChars = Path.GetInvalidFileNameChars();
+        var invalidChars = PlatformServices.PathService.GetPortableInvalidFileNameChars();
         var rawSegments = remoteFullPath
             .Replace("\r", "")
             .Replace("\n", "")
@@ -579,18 +579,29 @@ public sealed class RemoteDirectoryLocalPathMapper
                     return true;
                 }
 
-                if (ownershipIndex != null && ownershipIndex.HasDifferentRemoteDirOwner(normTest, remoteDirKey))
+                // v1.1.1: 大文字小文字区別FS(Linux)でも、所有権マップ上に同名ファイル(大文字小文字違い含む)が登録済みなら衝突として分離する
+                if (ownershipIndex != null &&
+                    (ownershipIndex.HasDifferentRemoteDirOwner(normTest, remoteDirKey) ||
+                     ownershipIndex.Entries.ContainsKey(normTest)))
                 {
                     return true;
                 }
 
-                if (checkDiskCaseConflict && Directory.Exists(currentLocalDir) && Directory.Exists(testDir))
+                if (checkDiskCaseConflict && Directory.Exists(currentLocalDir))
                 {
-                    string? actualDirOnDisk = Directory.EnumerateDirectories(currentLocalDir, expectedLeaf)
+                    var ciOpts = new EnumerationOptions { MatchCasing = MatchCasing.CaseInsensitive };
+                    string? actualDirOnDisk = Directory.EnumerateDirectories(currentLocalDir, expectedLeaf, ciOpts)
                         .Select(Path.GetFileName)
                         .FirstOrDefault(n => string.Equals(n, expectedLeaf, StringComparison.OrdinalIgnoreCase));
                     if (!string.IsNullOrEmpty(actualDirOnDisk) &&
                         !string.Equals(actualDirOnDisk, expectedLeaf, StringComparison.Ordinal))
+                    {
+                        return true;
+                    }
+                    bool caseInsensitiveFileExists = Directory.EnumerateFiles(currentLocalDir, expectedLeaf, ciOpts)
+                        .Select(Path.GetFileName)
+                        .Any(n => string.Equals(n, expectedLeaf, StringComparison.OrdinalIgnoreCase));
+                    if (caseInsensitiveFileExists)
                     {
                         return true;
                     }
@@ -1075,7 +1086,7 @@ internal static class DownloadPathOwnershipMap
     }
 
     internal static string BaseDirPath => string.IsNullOrWhiteSpace(_mapDirectoryOverride)
-        ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "FTPDX")
+        ? PlatformServices.AppDataPaths.GetAppDataDirectory()
         : _mapDirectoryOverride!;
 
     internal static string MapFilePath => Path.Combine(BaseDirPath, "download_path_map.json");
@@ -1289,7 +1300,7 @@ internal static class DownloadPathOwnershipMap
 
             var protectedDirs = new List<string>
             {
-                NormalizeLocalKey(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "FTPDX")),
+                NormalizeLocalKey(PlatformServices.AppDataPaths.GetAppDataDirectory()),
                 NormalizeLocalKey(BaseDirPath)
             };
             if (!string.IsNullOrWhiteSpace(UploadRecoveryJournal.JournalDirectoryOverride))
@@ -1527,28 +1538,19 @@ internal static class DownloadPathOwnershipMap
         }
     }
 
+    internal static IDisposable? AcquireCrossProcessLockHandleForTest(TimeSpan timeout)
+        => PlatformServices.CrossProcessLock.TryAcquireHandle(GetMutexName(), BaseDirPath, timeout);
+
     private static T ExecuteWithLockStrict<T>(Func<T> action)
     {
         string mutexName = GetMutexName();
         TimeSpan waitTimeout = LockTimeoutOverride ?? TimeSpan.FromSeconds(10);
-
-        using var mutex = new Mutex(false, mutexName);
-        bool acquired = false;
-        try
-        {
-            try { acquired = mutex.WaitOne(waitTimeout); }
-            catch (AbandonedMutexException) { acquired = true; }
-            if (!acquired)
-            {
-                throw new TimeoutException(
-                    $"ダウンロード所有権マップのプロセス間ロックを {waitTimeout.TotalSeconds:0.#} 秒以内に取得できませんでした（既存ファイル保護のため上書きを中止しました）。");
-            }
-            return action();
-        }
-        finally
-        {
-            if (acquired) { try { mutex.ReleaseMutex(); } catch { } }
-        }
+        return PlatformServices.CrossProcessLock.ExecuteWithLock(
+            mutexName,
+            BaseDirPath,
+            waitTimeout,
+            $"ダウンロード所有権マップのプロセス間ロックを {waitTimeout.TotalSeconds:0.#} 秒以内に取得できませんでした（既存ファイル保護のため上書きを中止しました）。",
+            action);
     }
 
     /// <summary>
@@ -5374,7 +5376,7 @@ public class FtpTransferEngine : IAsyncDisposable
         ValidateNoReparsePointFromRoot(outDir);
         Directory.CreateDirectory(outDir);
 
-        var invalidChars = Path.GetInvalidFileNameChars();
+        var invalidChars = PlatformServices.PathService.GetPortableInvalidFileNameChars();
         string rawBaseName = Path.GetFileName(entry.RemotePath.TrimEnd('/'));
         if (string.IsNullOrWhiteSpace(rawBaseName)) rawBaseName = "file";
         string safeBaseName = SanitizeWindowsSegment(rawBaseName, invalidChars);
@@ -8570,7 +8572,7 @@ public class FtpTransferEngine : IAsyncDisposable
         }
 
         string rawSite = string.IsNullOrWhiteSpace(config.SiteLabel) ? connInfoSnapshot.Host : config.SiteLabel.Trim();
-        string safeSite = SanitizeWindowsSegment(rawSite, Path.GetInvalidFileNameChars());
+        string safeSite = SanitizeWindowsSegment(rawSite, PlatformServices.PathService.GetPortableInvalidFileNameChars());
         // P1-06: 複数プロセス同時起動でもバックアップ保存先が衝突しないよう転送単位の一意ID(8桁GUID)を付与
         string timestamp = DateTime.Now.ToString("yyyyMMdd_HHmmss");
         string uniqueId = Guid.NewGuid().ToString("N")[..8];
@@ -11739,7 +11741,8 @@ public class FtpTransferEngine : IAsyncDisposable
                 throw new IOException($"パスの属性を確認できないため安全のためブロックしました: {current} ({ex.Message})", ex);
             }
 
-            if ((attrs & FileAttributes.ReparsePoint) != 0)
+            if ((attrs & FileAttributes.ReparsePoint) != 0 &&
+                !PlatformServices.PathService.IsAllowedOsSystemSymlink(current))
             {
                 throw new InvalidOperationException($"ジャンクション／シンボリックリンク経由の操作をブロックしました: {current}");
             }
@@ -11889,17 +11892,28 @@ public class FtpTransferEngine : IAsyncDisposable
                 {
                     return true;
                 }
-                if (ownershipIndex != null && ownershipIndex.HasDifferentRemoteDirOwner(normTestDir, remoteDirKey))
+                // v1.1.1: Linux 等の大文字小文字区別FSでも通常ファイル(/App)とフォルダ(/app)の衝突を確実に検知・分離する
+                if (ownershipIndex != null &&
+                    (ownershipIndex.HasDifferentRemoteDirOwner(normTestDir, remoteDirKey) ||
+                     ownershipIndex.Entries.ContainsKey(normTestDir)))
                 {
                     return true;
                 }
-                if (Directory.Exists(currentDir) && Directory.Exists(testDir))
+                if (Directory.Exists(currentDir))
                 {
-                    string? actualDirOnDisk = Directory.EnumerateDirectories(currentDir, expectedLeaf)
+                    var ciOpts = new EnumerationOptions { MatchCasing = MatchCasing.CaseInsensitive };
+                    string? actualDirOnDisk = Directory.EnumerateDirectories(currentDir, expectedLeaf, ciOpts)
                         .Select(Path.GetFileName)
                         .FirstOrDefault(n => string.Equals(n, expectedLeaf, StringComparison.OrdinalIgnoreCase));
                     if (!string.IsNullOrEmpty(actualDirOnDisk) &&
                         !string.Equals(actualDirOnDisk, expectedLeaf, StringComparison.Ordinal))
+                    {
+                        return true;
+                    }
+                    bool caseInsensitiveFileExists = Directory.EnumerateFiles(currentDir, expectedLeaf, ciOpts)
+                        .Select(Path.GetFileName)
+                        .Any(n => string.Equals(n, expectedLeaf, StringComparison.OrdinalIgnoreCase));
+                    if (caseInsensitiveFileExists)
                     {
                         return true;
                     }
@@ -11993,7 +12007,7 @@ public class FtpTransferEngine : IAsyncDisposable
                 return true;
             }
 
-            // P2-02 (v0.7.32): ディスク上に同名フォルダが実在する場合は通常ファイルとして保存できないため別名へ分離する
+            // P2-02 (v0.7.32) / v1.1.1: ディスク上または所有権マップ上に同名フォルダ(大文字小文字違い含む)が存在する場合は別名へ分離する
             if (Directory.Exists(pathToTest))
             {
                 return true;
@@ -12001,6 +12015,22 @@ public class FtpTransferEngine : IAsyncDisposable
 
             bool existsOnDisk = File.Exists(pathToTest);
             string normKey = DownloadPathOwnershipMap.NormalizeLocalKey(pathToTest);
+            if (ownershipIndex != null && ownershipIndex.HasDifferentRemoteDirOwner(normKey, ""))
+            {
+                return true;
+            }
+            string? checkParentDir = Path.GetDirectoryName(pathToTest);
+            string checkLeafName = Path.GetFileName(pathToTest);
+            if (!string.IsNullOrEmpty(checkParentDir) && !string.IsNullOrEmpty(checkLeafName) && Directory.Exists(checkParentDir))
+            {
+                var ciOpts = new EnumerationOptions { MatchCasing = MatchCasing.CaseInsensitive };
+                if (Directory.EnumerateDirectories(checkParentDir, checkLeafName, ciOpts)
+                    .Select(Path.GetFileName)
+                    .Any(n => string.Equals(n, checkLeafName, StringComparison.OrdinalIgnoreCase)))
+                {
+                    return true;
+                }
+            }
             if (ownershipMap != null && ownershipMap.TryGetValue(normKey, out var entry))
             {
                 if (string.Equals(entry.SourceKey, DownloadPathOwnershipMap.ExternalFileOwnerSentinel, StringComparison.Ordinal))
@@ -12055,7 +12085,7 @@ public class FtpTransferEngine : IAsyncDisposable
             string fName = Path.GetFileName(pathToTest);
             if (!string.IsNullOrEmpty(pDir) && Directory.Exists(pDir))
             {
-                string? actualOnDisk = Directory.EnumerateFiles(pDir, fName)
+                string? actualOnDisk = Directory.EnumerateFiles(pDir, fName, new EnumerationOptions { MatchCasing = MatchCasing.CaseInsensitive })
                     .Select(Path.GetFileName)
                     .FirstOrDefault(n => string.Equals(n, fName, StringComparison.OrdinalIgnoreCase));
                 if (!string.IsNullOrEmpty(actualOnDisk) &&
@@ -12152,7 +12182,7 @@ public class FtpTransferEngine : IAsyncDisposable
             .Where(s => s is not ("." or ".."))
             .ToArray();
         string rawLeaf = rawSegments.Length > 0 ? rawSegments[^1] : "unnamed_file";
-        string safeLeaf = SanitizeWindowsSegmentWithHash(rawLeaf, Path.GetInvalidFileNameChars(), preserveExtension: true);
+        string safeLeaf = SanitizeWindowsSegmentWithHash(rawLeaf, PlatformServices.PathService.GetPortableInvalidFileNameChars(), preserveExtension: true);
         string finalLeaf = !string.IsNullOrEmpty(fileSuffixTag)
             ? BuildBoundedFileNameWithSuffix(safeLeaf, fileSuffixTag)
             : safeLeaf;
@@ -12340,7 +12370,7 @@ public class FtpTransferEngine : IAsyncDisposable
         string fullBase = NormalizeDirectoryPathPreservingRoot(localBaseDir);
         string baseWithSep = EnsureTrailingDirectorySeparator(fullBase);
 
-        var invalidChars = Path.GetInvalidFileNameChars();
+        var invalidChars = PlatformServices.PathService.GetPortableInvalidFileNameChars();
         var rawSegments = remoteFullPath
             .Replace("\r", "")
             .Replace("\n", "")
@@ -12487,7 +12517,7 @@ public class FtpTransferEngine : IAsyncDisposable
         if (string.IsNullOrWhiteSpace(rootDir)) return "";
         string safeSite = SanitizeWindowsSegment(
             string.IsNullOrWhiteSpace(siteLabel) ? "site" : siteLabel.Trim(),
-            Path.GetInvalidFileNameChars());
+            PlatformServices.PathService.GetPortableInvalidFileNameChars());
         return Path.Combine(rootDir.Trim(), safeSite, "YYYYMMDD_HHMMSS_<id>", "files");
     }
 

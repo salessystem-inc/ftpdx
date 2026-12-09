@@ -94,46 +94,29 @@ public class FtpBookmark
 
 public static class BookmarkManager
 {
-    // 後方互換維持のため、バージョンアップ時もエントロピー値は変更しないこと
-    private static readonly byte[] Entropy = Encoding.UTF8.GetBytes("FTPDX.Bookmark.v0.1.0");
+    internal static string? DirectoryOverride { get; set; }
 
-    public static readonly string FilePath = Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
-        "FTPDX",
-        "bookmarks.json");
+    private static string EffectiveDirectory => string.IsNullOrWhiteSpace(DirectoryOverride)
+        ? PlatformServices.AppDataPaths.GetAppDataDirectory()
+        : DirectoryOverride!;
 
-    public static readonly string BackupFilePath = FilePath + ".bak";
+    public static string FilePath => Path.Combine(EffectiveDirectory, "bookmarks.json");
+    public static string BackupFilePath => FilePath + ".bak";
     private const string CrossProcessMutexName = @"Local\FTPDX.Bookmarks.Lock";
 
     private static readonly JsonSerializerOptions JsonOptions = new() { WriteIndented = true };
 
     private static T ExecuteWithLock<T>(Func<T> action)
     {
-        using var mutex = new Mutex(false, CrossProcessMutexName);
-        bool acquired = false;
-        try
-        {
-            try
-            {
-                acquired = mutex.WaitOne(TimeSpan.FromSeconds(10));
-            }
-            catch (AbandonedMutexException)
-            {
-                acquired = true;
-            }
-            if (!acquired)
-            {
-                throw new TimeoutException("ブックマークの排他ロックを10秒以内に取得できませんでした。別ウィンドウの保存完了後に再試行してください。");
-            }
-            return action();
-        }
-        finally
-        {
-            if (acquired)
-            {
-                try { mutex.ReleaseMutex(); } catch { }
-            }
-        }
+        string lockName = string.IsNullOrWhiteSpace(DirectoryOverride)
+            ? CrossProcessMutexName
+            : $"Local\\FTPDX.Bookmarks.{Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(DirectoryOverride!))).ToLowerInvariant()[..12]}";
+        return PlatformServices.CrossProcessLock.ExecuteWithLock(
+            lockName,
+            EffectiveDirectory,
+            TimeSpan.FromSeconds(10),
+            "ブックマークの排他ロックを10秒以内に取得できませんでした。別ウィンドウの保存完了後に再試行してください。",
+            action);
     }
 
     public static List<FtpBookmark> Load()
@@ -276,7 +259,7 @@ public static class BookmarkManager
     private static void SaveUnlocked(List<FtpBookmark> bookmarks)
     {
         string? dir = Path.GetDirectoryName(FilePath);
-        if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+        if (!string.IsNullOrEmpty(dir)) PlatformServices.AppDataPaths.EnsureSecureDirectory(dir);
 
         // 既存ファイルが正常なJSONとして解析できる場合のみ .bak へ退避（破損ファイルで正常な .bak を上書きしない）
         if (File.Exists(FilePath) && TryLoadFile(FilePath, out _))
@@ -293,7 +276,9 @@ public static class BookmarkManager
         try
         {
             File.WriteAllText(tmpPath, json, Encoding.UTF8);
+            PlatformServices.AppDataPaths.EnsureSecureFile(tmpPath);
             File.Move(tmpPath, FilePath, overwrite: true);
+            PlatformServices.AppDataPaths.EnsureSecureFile(FilePath);
         }
         catch
         {
@@ -303,28 +288,10 @@ public static class BookmarkManager
     }
 
     public static string Protect(string plainText)
-    {
-        if (string.IsNullOrEmpty(plainText)) return "";
-        byte[] data = Encoding.UTF8.GetBytes(plainText);
-        byte[] encrypted = ProtectedData.Protect(data, Entropy, DataProtectionScope.CurrentUser);
-        return Convert.ToBase64String(encrypted);
-    }
+        => PlatformServices.SecretProtector.Protect(plainText);
 
     public static string Unprotect(string encryptedBase64)
-    {
-        if (string.IsNullOrEmpty(encryptedBase64)) return "";
-        try
-        {
-            byte[] encrypted = Convert.FromBase64String(encryptedBase64);
-            byte[] decrypted = ProtectedData.Unprotect(encrypted, Entropy, DataProtectionScope.CurrentUser);
-            return Encoding.UTF8.GetString(decrypted);
-        }
-        catch
-        {
-            // 別PC・別Windowsユーザー環境へJSONが持ち出された場合は安全に空文字を返す
-            return "";
-        }
-    }
+        => PlatformServices.SecretProtector.Unprotect(encryptedBase64);
 
     /// <summary>
     /// ブックマーク一覧を前方一致で高速絞り込みする。

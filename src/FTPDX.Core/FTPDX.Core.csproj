@@ -1,0 +1,35 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>FTPDX.Core</AssemblyName>
+    <RootNamespace>FTPDX</RootNamespace>
+    <Version>1.1.1</Version>
+    <AssemblyVersion>1.1.1.0</AssemblyVersion>
+    <FileVersion>1.1.1.0</FileVersion>
+    <Product>FTPDX Core</Product>
+    <Authors>salessystem-inc</Authors>
+    <Company>salessystem-inc</Company>
+    <Copyright>Copyright (c) 2026 salessystem-inc</Copyright>
+    <Description>Cross-platform .NET 8 core engine for FTPDX (FTP/FTPS/SFTP/WebDAV/Amazon S3).</Description>
+    <PackageProjectUrl>https://ftpdx.jp/</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/salessystem-inc/ftpdx</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="FTPDX" />
+    <InternalsVisibleTo Include="FTPDX.Desktop" />
+    <InternalsVisibleTo Include="FTPDX.Core.Tests" />
+    <InternalsVisibleTo Include="FTPDX.Tests" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="FluentFTP" Version="52.1.0" />
+    <PackageReference Include="SSH.NET" Version="2026.0.1" />
+    <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="8.0.0" />
+    <PackageReference Include="System.Text.Encoding.CodePages" Version="8.0.0" />
+  </ItemGroup>
+</Project>

@@ -15,6 +15,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <ProjectReference Include="..\..\src\FTPDX.Core\FTPDX.Core.csproj" />
     <ProjectReference Include="..\..\FTPDX.csproj" />
     <Compile Include="..\..\installer\InstallerEngine.cs" Link="InstallerEngine.cs" />
   </ItemGroup>

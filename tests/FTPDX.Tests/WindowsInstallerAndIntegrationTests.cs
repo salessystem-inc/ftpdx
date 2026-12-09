@@ -1,0 +1,1044 @@
+using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using System.Threading;
+using System.Threading.Tasks;
+using FluentFTP;
+using FTPDX;
+using FTPDX.Setup;
+using Xunit;
+
+namespace FTPDX.Tests;
+
+internal sealed class FakeWindowsIntegrationService : IWindowsIntegrationService
+{
+    private readonly string _sandboxRoot;
+    public string? StartupCommand { get; private set; }
+    public Dictionary<string, string> UninstallRegistry { get; } = new(StringComparer.OrdinalIgnoreCase);
+    public bool UninstallEntryDeleted { get; private set; }
+    public bool AnyFtpdxRunning { get; set; }
+    public bool AppRunningInDir { get; set; }
+
+    public FakeWindowsIntegrationService(string sandboxRoot)
+    {
+        _sandboxRoot = sandboxRoot;
+    }
+
+    public string DesktopShortcutPath => Path.Combine(_sandboxRoot, "fake_desktop", "FTPDX.lnk");
+    public string StartMenuFolderPath => Path.Combine(_sandboxRoot, "fake_startmenu", "FTPDX");
+
+    public string? GetStartupCommand() => StartupCommand;
+    public void SetStartupCommand(string? command) => StartupCommand = command;
+
+    public string? GetUninstallRegistryString(string valueName)
+        => UninstallRegistry.TryGetValue(valueName, out var v) ? v : null;
+
+    public void RegisterUninstallEntry(
+        string installDir,
+        string installedExe,
+        string uninstallerPath,
+        long totalBytes,
+        string desktopLnk,
+        string startMenuDir)
+    {
+        UninstallRegistry["InstallLocation"] = installDir;
+        UninstallRegistry["FTPDX_DesktopShortcut"] = desktopLnk;
+        UninstallRegistry["FTPDX_StartMenuDir"] = startMenuDir;
+        UninstallEntryDeleted = false;
+    }
+
+    public void DeleteUninstallEntry()
+    {
+        UninstallRegistry.Clear();
+        UninstallEntryDeleted = true;
+    }
+
+    public void CreateShortcut(
+        string shortcutPath,
+        string targetPath,
+        string arguments,
+        string workingDir,
+        string description,
+        string iconPath)
+    {
+        string? dir = Path.GetDirectoryName(shortcutPath);
+        if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+        File.WriteAllText(shortcutPath, $"FAKE_LNK:{targetPath}", Encoding.UTF8);
+    }
+
+    public bool IsAnyFtpdxProcessRunning() => AnyFtpdxRunning;
+    public bool IsAppRunningInDirectory(string installDir) => AppRunningInDir;
+}
+
+public sealed class WindowsInstallerAndIntegrationTests : IDisposable
+{
+    private readonly string _tempRoot;
+    private readonly FakeWindowsIntegrationService _fakeWin;
+
+    public WindowsInstallerAndIntegrationTests()
+    {
+        _tempRoot = Path.Combine(Path.GetTempPath(), $"ftpdx_win_test_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(_tempRoot);
+        UploadRecoveryJournal.JournalDirectoryOverride = Path.Combine(_tempRoot, "journal");
+        DownloadPathOwnershipMap.MapDirectoryOverride = Path.Combine(_tempRoot, "dlmap");
+        InstallerEngine.UserDataDirOverride = Path.Combine(_tempRoot, "userdata");
+        _fakeWin = new FakeWindowsIntegrationService(_tempRoot);
+        InstallerEngine.WindowsIntegrationOverride = _fakeWin;
+        InstallerEngine.QuarantineRootOverride = Path.Combine(_tempRoot, "quarantine");
+    }
+
+    public void Dispose()
+    {
+        UploadRecoveryJournal.JournalDirectoryOverride = null;
+        DownloadPathOwnershipMap.MapDirectoryOverride = null;
+        DownloadPathOwnershipMap.LockTimeoutOverride = null;
+        DownloadPathOwnershipMap.CompactThresholdOverride = null;
+        DownloadPathOwnershipMap.InvalidateInMemoryCache();
+        LocalPathCanonicalizer.OverrideForTest = null;
+        InstallerEngine.UninstallStepHookForTest = null;
+        InstallerEngine.CleanupStepHookForTest = null;
+        InstallerEngine.ProcessPathOverrideForTest = null;
+        InstallerEngine.UserDataDirOverride = null;
+        InstallerEngine.WindowsIntegrationOverride = null;
+        InstallerEngine.QuarantineRootOverride = null;
+        try { if (Directory.Exists(_tempRoot)) Directory.Delete(_tempRoot, recursive: true); } catch { }
+    }
+
+    [Fact]
+    public void Installer_StrayStageDirInUnrelatedFolder_IsRejected()
+    {
+        string unrelated = Path.Combine(_tempRoot, "other_app");
+        Directory.CreateDirectory(unrelated);
+        File.WriteAllText(Path.Combine(unrelated, "README.txt"), "unrelated software");
+        Directory.CreateDirectory(Path.Combine(unrelated, "._ftpdx_stage_fake"));
+
+        Assert.False(InstallerEngine.HasIncompleteTransaction(unrelated, out _));
+        Assert.Throws<InvalidOperationException>(() =>
+            InstallerEngine.ValidateTargetDirectoryForInstall(unrelated, isJapanese: false));
+    }
+
+    [Fact]
+    public void Installer_RejectsEmptyAllowList_InvalidSchema_MissingBackupSha256_AndDisallowedPaths()
+    {
+        string dir = Path.Combine(_tempRoot, "bad_tx");
+        Directory.CreateDirectory(dir);
+        string txPath = Path.Combine(dir, "._ftpdx_tx.json");
+
+        var emptyAllow = new InstallTransactionRecord
+        {
+            SchemaVersion = 2,
+            TransactionId = "abc123456789",
+            State = InstallTransactionState.Installing,
+            TargetInstallDir = dir,
+            AllowedInstalledRelativePaths = new(),
+            NewlyCreatedRelativePaths = new() { "FTPDX.exe" }
+        };
+        File.WriteAllText(txPath, JsonSerializer.Serialize(emptyAllow), new UTF8Encoding(false));
+        Assert.False(InstallerEngine.TryReadValidatedTransaction(dir, out _, out _));
+
+        var badVer = new InstallTransactionRecord
+        {
+            SchemaVersion = 99,
+            TransactionId = "abc123456789",
+            State = InstallTransactionState.Installing,
+            TargetInstallDir = dir,
+            AllowedInstalledRelativePaths = new() { "FTPDX.exe" }
+        };
+        File.WriteAllText(txPath, JsonSerializer.Serialize(badVer), new UTF8Encoding(false));
+        Assert.False(InstallerEngine.TryReadValidatedTransaction(dir, out _, out _));
+
+        var badPath = new InstallTransactionRecord
+        {
+            SchemaVersion = 2,
+            TransactionId = "abc123456789",
+            State = InstallTransactionState.Installing,
+            TargetInstallDir = dir,
+            AllowedInstalledRelativePaths = new() { "user_secrets.db" }
+        };
+        File.WriteAllText(txPath, JsonSerializer.Serialize(badPath), new UTF8Encoding(false));
+        Assert.False(InstallerEngine.TryReadValidatedTransaction(dir, out _, out _));
+
+        var missingMeta = new InstallTransactionRecord
+        {
+            SchemaVersion = 2,
+            TransactionId = "abc123456789",
+            State = InstallTransactionState.Installing,
+            TargetInstallDir = dir,
+            RollbackDir = Path.Combine(dir, "._ftpdx_rollback_abc123456789"),
+            AllowedInstalledRelativePaths = new() { "FTPDX.exe" },
+            BackedUpRelativePaths = new() { "FTPDX.exe" },
+            BackedUpFileMetadata = new()
+        };
+        File.WriteAllText(txPath, JsonSerializer.Serialize(missingMeta), new UTF8Encoding(false));
+        Assert.False(InstallerEngine.TryReadValidatedTransaction(dir, out _, out _));
+    }
+
+    [Fact]
+    public void Installer_OrphanedTxTmp_AcceptsCompleteValidJsonOnly_AndRejectsZeroByteOrPartial()
+    {
+        string dir = Path.Combine(_tempRoot, "ftpdx_orphan_strict");
+        Directory.CreateDirectory(dir);
+
+        var validRec = new InstallTransactionRecord
+        {
+            SchemaVersion = 2,
+            TransactionId = "abc123456789",
+            State = InstallTransactionState.Preparing,
+            TargetInstallDir = dir
+        };
+
+        string validPretty = Path.Combine(dir, $"._ftpdx_tx.json.{Guid.NewGuid():N}.tmp");
+        File.WriteAllText(validPretty, JsonSerializer.Serialize(validRec, new JsonSerializerOptions { WriteIndented = true }), new UTF8Encoding(false));
+        Assert.True(InstallerEngine.IsVerifiedOrphanedTxTempFile(dir, validPretty, isJapanese: false));
+
+        string validMin = Path.Combine(dir, $"._ftpdx_tx.json.{Guid.NewGuid():N}.tmp");
+        File.WriteAllText(validMin, JsonSerializer.Serialize(validRec), new UTF8Encoding(false));
+        Assert.True(InstallerEngine.IsVerifiedOrphanedTxTempFile(dir, validMin, isJapanese: false));
+
+        string zeroFile = Path.Combine(dir, $"._ftpdx_tx.json.{Guid.NewGuid():N}.tmp");
+        File.WriteAllText(zeroFile, "", new UTF8Encoding(false));
+        Assert.False(InstallerEngine.IsVerifiedOrphanedTxTempFile(dir, zeroFile, isJapanese: false));
+
+        string partialFile = Path.Combine(dir, $"._ftpdx_tx.json.{Guid.NewGuid():N}.tmp");
+        File.WriteAllText(partialFile, "{\"SchemaVersion\": 2", new UTF8Encoding(false));
+        Assert.False(InstallerEngine.IsVerifiedOrphanedTxTempFile(dir, partialFile, isJapanese: false));
+
+        var wrongDirRec = new InstallTransactionRecord
+        {
+            SchemaVersion = 2,
+            TransactionId = "abc123456789",
+            State = InstallTransactionState.Preparing,
+            TargetInstallDir = Path.Combine(_tempRoot, "other_dir")
+        };
+        string wrongDirTmp = Path.Combine(dir, $"._ftpdx_tx.json.{Guid.NewGuid():N}.tmp");
+        File.WriteAllText(wrongDirTmp, JsonSerializer.Serialize(wrongDirRec), new UTF8Encoding(false));
+        Assert.False(InstallerEngine.IsVerifiedOrphanedTxTempFile(dir, wrongDirTmp, isJapanese: false));
+    }
+
+    [Fact]
+    public void Installer_PreparingCrashRecovery_CleansStageDirAndAllowsReinstall()
+    {
+        string installDir = Path.Combine(_tempRoot, "ftpdx_preparing_crash");
+        Directory.CreateDirectory(installDir);
+        string txId = "prep12345678";
+        string stageDir = Path.Combine(installDir, $"._ftpdx_stage_{txId}");
+        Directory.CreateDirectory(stageDir);
+        File.WriteAllText(Path.Combine(stageDir, "FTPDX.exe"), "PARTIAL");
+
+        var tx = new InstallTransactionRecord
+        {
+            SchemaVersion = 2,
+            TransactionId = txId,
+            State = InstallTransactionState.Preparing,
+            TargetInstallDir = installDir,
+            StageDir = stageDir,
+            RollbackDir = Path.Combine(installDir, $"._ftpdx_rollback_{txId}")
+        };
+        File.WriteAllText(Path.Combine(installDir, "._ftpdx_tx.json"), JsonSerializer.Serialize(tx), new UTF8Encoding(false));
+
+        Assert.True(InstallerEngine.TryReadValidatedTransaction(installDir, out _, out _));
+        InstallerEngine.RecoverIncompleteTransactionUnlocked(installDir, isJapanese: false, null);
+        Assert.False(Directory.Exists(stageDir));
+        Assert.False(File.Exists(Path.Combine(installDir, "._ftpdx_tx.json")));
+        InstallerEngine.ValidateTargetDirectoryForInstall(installDir, isJapanese: false, allowValidatedIncompleteTx: false);
+    }
+
+    [Fact]
+    public void Installer_NewInstallRollback_RemovesNewlyCreatedEmptySubdirs_AllowsReinstall()
+    {
+        string installDir = Path.Combine(_tempRoot, "ftpdx_new_rollback");
+        Directory.CreateDirectory(installDir);
+        Directory.CreateDirectory(Path.Combine(installDir, "lang"));
+        string txId = "new123456789";
+        string rbDir = Path.Combine(installDir, $"._ftpdx_rollback_{txId}");
+        Directory.CreateDirectory(rbDir);
+        File.WriteAllText(Path.Combine(installDir, "lang", "ja.json"), "{}");
+
+        var tx = new InstallTransactionRecord
+        {
+            SchemaVersion = 2,
+            TransactionId = txId,
+            State = InstallTransactionState.Installing,
+            TargetInstallDir = installDir,
+            RollbackDir = rbDir,
+            AllowedInstalledRelativePaths = new() { Path.Combine("lang", "ja.json") },
+            NewlyCreatedRelativePaths = new() { Path.Combine("lang", "ja.json") },
+            NewlyCreatedRelativeDirs = new() { "lang" }
+        };
+        File.WriteAllText(Path.Combine(installDir, "._ftpdx_tx.json"), JsonSerializer.Serialize(tx), new UTF8Encoding(false));
+
+        InstallerEngine.RecoverIncompleteTransactionUnlocked(installDir, isJapanese: false, null);
+        Assert.False(Directory.Exists(Path.Combine(installDir, "lang")));
+        InstallerEngine.ValidateTargetDirectoryForInstall(installDir, isJapanese: false, allowValidatedIncompleteTx: false);
+    }
+
+    [Fact]
+    public void Installer_MissingRollbackSource_FailsClosedAndPreservesMarker()
+    {
+        string installDir = Path.Combine(_tempRoot, "ftpdx_missing_rb");
+        Directory.CreateDirectory(installDir);
+        string txId = "miss12345678";
+        string rbDir = Path.Combine(installDir, $"._ftpdx_rollback_{txId}");
+        Directory.CreateDirectory(rbDir);
+
+        File.WriteAllText(Path.Combine(installDir, "FTPDX.exe"), "CORRUPTED_OR_NEW");
+        string origHash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes("ORIGINAL_OLD_EXE"))).ToLowerInvariant();
+
+        var tx = new InstallTransactionRecord
+        {
+            SchemaVersion = 2,
+            TransactionId = txId,
+            State = InstallTransactionState.Installing,
+            TargetInstallDir = installDir,
+            RollbackDir = rbDir,
+            AllowedInstalledRelativePaths = new() { "FTPDX.exe" },
+            BackedUpRelativePaths = new() { "FTPDX.exe" },
+            BackedUpFileMetadata = new()
+            {
+                ["FTPDX.exe"] = new BackedUpFileMeta { Size = 16, Sha256 = origHash }
+            }
+        };
+        string markerPath = Path.Combine(installDir, "._ftpdx_tx.json");
+        File.WriteAllText(markerPath, JsonSerializer.Serialize(tx), new UTF8Encoding(false));
+
+        Assert.Throws<IOException>(() =>
+            InstallerEngine.RecoverIncompleteTransactionUnlocked(installDir, isJapanese: false, null));
+        Assert.True(File.Exists(markerPath));
+        Assert.True(Directory.Exists(rbDir));
+    }
+
+    [Fact]
+    public void Installer_LegacyV075Marker_SurvivesRollbackFailureAndReRecovery()
+    {
+        string installDir = Path.Combine(_tempRoot, "ftpdx_legacy075_retry");
+        Directory.CreateDirectory(installDir);
+        string rbDir = Path.Combine(installDir, "._ftpdx_rollback_a1b2c3d4");
+        Directory.CreateDirectory(rbDir);
+
+        string legacyTxJson = JsonSerializer.Serialize(new
+        {
+            StartedAtUtc = "2026-12-07T00:00:00Z",
+            Version = "0.7.5",
+            StageDir = "",
+            RollbackDir = rbDir,
+            BackedUpRelativePaths = new[] { "FTPDX.exe" },
+            NewlyCreatedRelativePaths = Array.Empty<string>()
+        });
+        File.WriteAllText(Path.Combine(installDir, "._ftpdx_tx.json"), legacyTxJson, new UTF8Encoding(false));
+
+        Assert.Throws<IOException>(() =>
+            InstallerEngine.RecoverIncompleteTransactionUnlocked(installDir, isJapanese: false, null));
+
+        File.WriteAllText(Path.Combine(rbDir, "FTPDX.exe"), "OLD_075_BINARY");
+        Assert.True(InstallerEngine.TryReadValidatedTransaction(installDir, out var reloaded, out _));
+        Assert.NotNull(reloaded);
+        Assert.True(reloaded!.IsLegacyMigrated);
+
+        InstallerEngine.RecoverIncompleteTransactionUnlocked(installDir, isJapanese: false, null);
+        Assert.Equal("OLD_075_BINARY", File.ReadAllText(Path.Combine(installDir, "FTPDX.exe")));
+        Assert.False(File.Exists(Path.Combine(installDir, "._ftpdx_tx.json")));
+    }
+
+    [Fact]
+    public void Installer_CleanupPendingTransaction_DeletesRollbackInsteadOfRollingBackNewVersion()
+    {
+        string installDir = Path.Combine(_tempRoot, "ftpdx_committed");
+        Directory.CreateDirectory(installDir);
+        string txId = "clean1234567";
+        string rbDir = Path.Combine(installDir, $"._ftpdx_rollback_{txId}");
+        Directory.CreateDirectory(rbDir);
+
+        File.WriteAllText(Path.Combine(installDir, "FTPDX.exe"), "NEW_VERSION");
+        File.WriteAllText(Path.Combine(installDir, "install_manifest.txt"), "FTPDX.exe");
+        File.WriteAllText(Path.Combine(rbDir, "FTPDX.exe"), "OLD_VERSION");
+
+        var tx = new InstallTransactionRecord
+        {
+            SchemaVersion = 2,
+            TransactionId = txId,
+            State = InstallTransactionState.CleanupPending,
+            TargetInstallDir = installDir,
+            RollbackDir = rbDir,
+            AllowedInstalledRelativePaths = new() { "FTPDX.exe", "install_manifest.txt" },
+            BackedUpRelativePaths = new() { "FTPDX.exe" }
+        };
+        File.WriteAllText(
+            Path.Combine(installDir, "._ftpdx_tx.json"),
+            JsonSerializer.Serialize(tx, new JsonSerializerOptions { WriteIndented = true }),
+            new UTF8Encoding(false));
+
+        InstallerEngine.RecoverIncompleteTransactionUnlocked(installDir, isJapanese: false, null);
+
+        Assert.Equal("NEW_VERSION", File.ReadAllText(Path.Combine(installDir, "FTPDX.exe")));
+        Assert.False(Directory.Exists(rbDir));
+        Assert.False(File.Exists(Path.Combine(installDir, "._ftpdx_tx.json")));
+    }
+
+    [Fact]
+    public void Installer_CheckPendingRecoveryJournal_DetectsCorruptEmptyHash_AndStaleEmptyGeneration()
+    {
+        string userDir = InstallerEngine.UserDataDir;
+        Directory.CreateDirectory(userDir);
+        string jPath = Path.Combine(userDir, "recovery_journal.json");
+        string genPath = Path.Combine(userDir, "recovery_journal.gen");
+
+        File.WriteAllText(jPath, """
+        {
+          "SchemaVersion": 3,
+          "Generation": 1,
+          "EntriesSha256": "invalid_hash_value",
+          "Entries": []
+        }
+        """, new UTF8Encoding(false));
+        var badHashCheck = InstallerEngine.CheckPendingRecoveryJournal(isJapanese: false);
+        Assert.True(badHashCheck.HasUnresolvedOrUnreadableJournal);
+
+        string validEmptyHash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes("[]"))).ToLowerInvariant();
+        File.WriteAllText(jPath, $$"""
+        {
+          "SchemaVersion": 3,
+          "Generation": 1,
+          "EntriesSha256": "{{validEmptyHash}}",
+          "Entries": []
+        }
+        """, new UTF8Encoding(false));
+        File.WriteAllText(genPath, "5", new UTF8Encoding(false));
+        var staleCheck = InstallerEngine.CheckPendingRecoveryJournal(isJapanese: false);
+        Assert.True(staleCheck.HasUnresolvedOrUnreadableJournal);
+    }
+
+    [Fact]
+    public void Installer_Uninstall_BlocksSharedUserDataDeletion_WhenPortableFtpdxIsRunning()
+    {
+        string installDir = Path.Combine(_tempRoot, "ftpdx_portable_conflict");
+        Directory.CreateDirectory(installDir);
+        File.WriteAllText(Path.Combine(installDir, "FTPDX.exe"), "BIN");
+        _fakeWin.AnyFtpdxRunning = true;
+
+        Assert.Throws<IOException>(() =>
+            InstallerEngine.Uninstall(installDir, removeUserData: true, isJapanese: false, _ => { }));
+        Assert.True(File.Exists(Path.Combine(installDir, "FTPDX.exe")));
+    }
+
+    [Fact]
+    public void Installer_Uninstall_UsesSandboxedFakeWindowsIntegration_AndProtectsCorruptEmptyJournal()
+    {
+        string installDir = Path.Combine(_tempRoot, "ftpdx_uninstall_sandboxed");
+        Directory.CreateDirectory(installDir);
+        string txId = "uninst123456";
+        string stageDir = Path.Combine(installDir, $"._ftpdx_stage_{txId}");
+        Directory.CreateDirectory(stageDir);
+        File.WriteAllText(Path.Combine(installDir, "FTPDX.exe"), "BIN");
+        File.WriteAllText(Path.Combine(installDir, "install_manifest.txt"), "FTPDX.exe");
+
+        var tx = new InstallTransactionRecord
+        {
+            SchemaVersion = 2,
+            TransactionId = txId,
+            State = InstallTransactionState.Preparing,
+            TargetInstallDir = installDir,
+            StageDir = stageDir,
+            RollbackDir = Path.Combine(installDir, $"._ftpdx_rollback_{txId}")
+        };
+        File.WriteAllText(Path.Combine(installDir, "._ftpdx_tx.json"), JsonSerializer.Serialize(tx), new UTF8Encoding(false));
+
+        string userDir = InstallerEngine.UserDataDir;
+        Directory.CreateDirectory(userDir);
+        File.WriteAllText(Path.Combine(userDir, "settings.json"), "{}");
+        string journalPath = Path.Combine(userDir, "recovery_journal.json");
+        string bakPath = journalPath + ".bak";
+        File.WriteAllText(journalPath, """{"SchemaVersion":3,"Generation":1,"EntriesSha256":"invalid","Entries":[]}""", new UTF8Encoding(false));
+        File.WriteAllText(bakPath, """{"SchemaVersion":3,"Generation":1,"Entries":[]}""", new UTF8Encoding(false));
+
+        var outcome = InstallerEngine.Uninstall(installDir, removeUserData: true, isJapanese: false, _ => { });
+
+        Assert.True(_fakeWin.UninstallEntryDeleted);
+        Assert.False(File.Exists(Path.Combine(installDir, "._ftpdx_tx.json")));
+        Assert.False(Directory.Exists(stageDir));
+        Assert.False(File.Exists(Path.Combine(installDir, "FTPDX.exe")));
+
+        Assert.True(outcome.PreservedRecoveryJournal);
+        Assert.False(File.Exists(Path.Combine(userDir, "settings.json")));
+        Assert.True(File.Exists(journalPath));
+        Assert.True(File.Exists(bakPath));
+    }
+
+    [Fact]
+    public void Installer_ZeroByteAndPartialInitialTxTmp_CanBeSafelyQuarantinedToAllowReinstall()
+    {
+        string installDir = Path.Combine(_tempRoot, "ftpdx_quarantine_reinstall");
+        Directory.CreateDirectory(installDir);
+        string zeroTmp = Path.Combine(installDir, $"._ftpdx_tx.json.{Guid.NewGuid():N}.tmp");
+        string partialTmp = Path.Combine(installDir, $"._ftpdx_tx.json.{Guid.NewGuid():N}.tmp");
+        File.WriteAllText(zeroTmp, "", new UTF8Encoding(false));
+        File.WriteAllText(partialTmp, "{\"SchemaVersion\": 2, \"Trans", new UTF8Encoding(false));
+
+        Assert.Throws<InvalidOperationException>(() =>
+            InstallerEngine.ValidateTargetDirectoryForInstall(installDir, isJapanese: false));
+
+        var found = InstallerEngine.FindUnverifiedOrphanedTxTempFiles(installDir, isJapanese: false);
+        Assert.Equal(2, found.Count);
+
+        string qDir = InstallerEngine.QuarantineUnverifiedTxTempFiles(installDir, found, isJapanese: false);
+        Assert.True(Directory.Exists(qDir));
+        Assert.True(File.Exists(Path.Combine(qDir, Path.GetFileName(zeroTmp))));
+        Assert.Equal("{\"SchemaVersion\": 2, \"Trans", File.ReadAllText(Path.Combine(qDir, Path.GetFileName(partialTmp)), Encoding.UTF8));
+
+        InstallerEngine.ValidateTargetDirectoryForInstall(installDir, isJapanese: false);
+    }
+
+    [Fact]
+    public void Installer_CommittedRecovery_ThrowsWhenCleanupFails_PreservingCleanupPendingMarker()
+    {
+        string installDir = Path.Combine(_tempRoot, "ftpdx_cleanup_locked");
+        Directory.CreateDirectory(installDir);
+        string txId = "lock12345678";
+        string rbDir = Path.Combine(installDir, $"._ftpdx_rollback_{txId}");
+        Directory.CreateDirectory(rbDir);
+        string lockedFile = Path.Combine(rbDir, "FTPDX.exe");
+        File.WriteAllText(lockedFile, "LOCKED_OLD");
+        File.WriteAllText(Path.Combine(installDir, "FTPDX.exe"), "NEW_EXE");
+        File.WriteAllText(Path.Combine(installDir, "install_manifest.txt"), "FTPDX.exe");
+
+        var tx = new InstallTransactionRecord
+        {
+            SchemaVersion = 2,
+            TransactionId = txId,
+            State = InstallTransactionState.Committed,
+            TargetInstallDir = installDir,
+            RollbackDir = rbDir,
+            CreateDesktopShortcut = false,
+            CreateStartMenuShortcut = false,
+            RunAtWindowsStartup = false,
+            IsJapanese = false,
+            AllowedInstalledRelativePaths = new() { "FTPDX.exe", "install_manifest.txt" },
+            BackedUpRelativePaths = new() { "FTPDX.exe" }
+        };
+        string markerPath = Path.Combine(installDir, "._ftpdx_tx.json");
+        File.WriteAllText(markerPath, JsonSerializer.Serialize(tx), new UTF8Encoding(false));
+
+        using (var lockStream = new FileStream(lockedFile, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            if (OperatingSystem.IsWindows())
+            {
+                Assert.Throws<IOException>(() =>
+                    InstallerEngine.RecoverIncompleteTransactionUnlocked(installDir, isJapanese: false, null));
+                Assert.True(File.Exists(markerPath));
+                Assert.True(InstallerEngine.TryReadValidatedTransaction(installDir, out var persisted, out _));
+                Assert.Equal(InstallTransactionState.CleanupPending, persisted!.State);
+            }
+        }
+    }
+
+    [Fact]
+    public void Installer_DeferredUninstallerCleanup_StagesToUniqueNameAndUsesSetupMutex()
+    {
+        string installDir = Path.Combine(_tempRoot, "ftpdx_deferred_stage");
+        Directory.CreateDirectory(installDir);
+        string uninst = Path.Combine(installDir, "FTPDX_Uninstaller.exe");
+        File.WriteAllText(uninst, "OLD_UNINSTALLER");
+
+        bool stagedOk = InstallerEngine.TryStageUninstallerForDeferredDelete(uninst, installDir, out string? staged);
+        Assert.True(stagedOk);
+        Assert.NotNull(staged);
+        Assert.NotEqual(uninst, staged);
+        Assert.True(InstallerEngine.MatchesDeferredCleanupExeName(staged!));
+        Assert.True(InstallerEngine.IsVerifiedDeferredCleanupArtifact(installDir, staged!, isJapanese: false));
+        Assert.False(File.Exists(uninst));
+        Assert.True(File.Exists(staged!));
+
+        InstallerEngine.ValidateTargetDirectoryForInstall(installDir, isJapanese: false);
+
+        string psScript = InstallerEngine.BuildDeferredCleanupPowerShellScript();
+        Assert.Contains("System.Threading.Mutex", psScript);
+        Assert.Contains("FTPDX_SETUP_MUTEX", psScript);
+        Assert.Contains("FTPDX_CLEANUP_META", psScript);
+    }
+
+    [Fact]
+    public void Installer_Uninstall_IgnoresUnrelatedFilesInTamperedManifest()
+    {
+        string installDir = Path.Combine(_tempRoot, "ftpdx_tampered_manifest");
+        Directory.CreateDirectory(installDir);
+        Directory.CreateDirectory(Path.Combine(installDir, "backup"));
+        string exePath = Path.Combine(installDir, "FTPDX.exe");
+        string userNote = Path.Combine(installDir, "user_notes.txt");
+        string userBackup = Path.Combine(installDir, "backup", "important.csv");
+        string outsideFile = Path.Combine(_tempRoot, "escape_target.txt");
+
+        File.WriteAllText(exePath, "FTPDX_BIN");
+        File.WriteAllText(userNote, "my personal notes");
+        File.WriteAllText(userBackup, "id,amount\n1,100");
+        File.WriteAllText(outsideFile, "do not delete");
+
+        File.WriteAllLines(Path.Combine(installDir, "install_manifest.txt"), new[]
+        {
+            "FTPDX.exe",
+            "user_notes.txt",
+            Path.Combine("backup", "important.csv"),
+            Path.Combine("..", "escape_target.txt")
+        }, new UTF8Encoding(false));
+
+        InstallerEngine.Uninstall(installDir, removeUserData: false, isJapanese: false, _ => { });
+
+        Assert.False(File.Exists(exePath));
+        Assert.True(File.Exists(userNote));
+        Assert.True(File.Exists(userBackup));
+        Assert.True(File.Exists(outsideFile));
+    }
+
+    [Fact]
+    public void Installer_DeferredUninstallerStaging_ReturnsFalseOnFailureAndNeverFallsBackToFixedExe()
+    {
+        // P2-04: When staging fails (e.g. missing file or locked), TryStage returns false and stagedExePath is null (NEVER fixed FTPDX_Uninstaller.exe)
+        string installDir = Path.Combine(_tempRoot, "ftpdx_stage_fail");
+        Directory.CreateDirectory(installDir);
+        string missingExe = Path.Combine(installDir, "FTPDX_Uninstaller.exe");
+
+        bool ok = InstallerEngine.TryStageUninstallerForDeferredDelete(missingExe, installDir, out string? staged);
+        Assert.False(ok);
+        Assert.Null(staged);
+        Assert.False(InstallerEngine.MatchesDeferredCleanupExeName(missingExe));
+    }
+
+    [Fact]
+    public void Installer_UnverifiedDeferredCleanupExeWithoutMetadata_IsRejected()
+    {
+        // P2-04: Stray ._ftpdx_del_<32hex>.exe without valid SHA-256 .json metadata MUST NOT be treated as verified FTPDX artifact
+        string installDir = Path.Combine(_tempRoot, "ftpdx_stray_del_exe");
+        Directory.CreateDirectory(installDir);
+        string strayExe = Path.Combine(installDir, $"._ftpdx_del_{Guid.NewGuid():N}.exe");
+        File.WriteAllText(strayExe, "UNRELATED_EXECUTABLE", Encoding.UTF8);
+
+        Assert.False(InstallerEngine.IsVerifiedDeferredCleanupArtifact(installDir, strayExe, isJapanese: false));
+        Assert.Throws<InvalidOperationException>(() =>
+            InstallerEngine.ValidateTargetDirectoryForInstall(installDir, isJapanese: false));
+    }
+
+    [Fact]
+    public void Installer_OrphanedDeferredCleanupMetadata_WhenCrashOccursBeforeExeMove_IsVerifiedAndCleaned()
+    {
+        // P2-06: Metadata written BEFORE File.Move -> if crash occurs before File.Move, orphan .json is verified & allows clean reinstall
+        string installDir = Path.Combine(_tempRoot, "ftpdx_orphan_meta_before_move");
+        Directory.CreateDirectory(installDir);
+        string id = Guid.NewGuid().ToString("N");
+        string metaPath = Path.Combine(installDir, $"._ftpdx_del_{id}.json");
+        var meta = new DeferredCleanupArtifactMeta
+        {
+            SchemaVersion = 1,
+            TargetInstallDir = installDir,
+            StagedExeName = $"._ftpdx_del_{id}.exe",
+            Sha256 = new string('a', 64),
+            CreatedAtUtc = DateTime.UtcNow.ToString("O")
+        };
+        File.WriteAllText(metaPath, JsonSerializer.Serialize(meta), new UTF8Encoding(false));
+
+        Assert.True(InstallerEngine.IsVerifiedDeferredCleanupArtifact(installDir, metaPath, isJapanese: false));
+        InstallerEngine.ValidateTargetDirectoryForInstall(installDir, isJapanese: false);
+    }
+
+    [Fact]
+    public void Installer_UnverifiedStrayDeferredExe_CanBeSafelyQuarantinedWithoutDeletionToAllowReinstall()
+    {
+        // P2-06: Even if an older version crashed mid-staging leaving an unverified ._ftpdx_del_<32hex>.exe, user-approved quarantine moves it safely
+        string installDir = Path.Combine(_tempRoot, "ftpdx_quarantine_stray_del");
+        Directory.CreateDirectory(installDir);
+        string strayExe = Path.Combine(installDir, $"._ftpdx_del_{Guid.NewGuid():N}.exe");
+        File.WriteAllText(strayExe, "STRAY_UNVERIFIED_BIN", new UTF8Encoding(false));
+
+        var found = InstallerEngine.FindUnverifiedOrphanedTxTempFiles(installDir, isJapanese: false);
+        Assert.Single(found);
+        Assert.Equal(strayExe, found[0]);
+
+        string qDir = InstallerEngine.QuarantineUnverifiedTxTempFiles(installDir, found, isJapanese: false);
+        Assert.True(File.Exists(Path.Combine(qDir, Path.GetFileName(strayExe))));
+        Assert.False(File.Exists(strayExe));
+        InstallerEngine.ValidateTargetDirectoryForInstall(installDir, isJapanese: false);
+    }
+
+    [Fact]
+    public void Installer_UninstallWithRemoveUserData_PreservesDownloadOwnershipMap()
+    {
+        // P2-04: Uninstalling with removeUserData=true removes settings.json but preserves download_path_map.json
+        string installDir = Path.Combine(_tempRoot, "ftpdx_preserve_dlmap");
+        Directory.CreateDirectory(installDir);
+        File.WriteAllText(Path.Combine(installDir, "FTPDX.exe"), "BIN");
+        File.WriteAllText(Path.Combine(installDir, "install_manifest.txt"), "FTPDX.exe");
+
+        string userDir = InstallerEngine.UserDataDir;
+        Directory.CreateDirectory(userDir);
+        string settingsPath = Path.Combine(userDir, "settings.json");
+        string dlMapPath = Path.Combine(userDir, "download_path_map.json");
+        File.WriteAllText(settingsPath, "{}", new UTF8Encoding(false));
+        File.WriteAllText(dlMapPath, """{"C:\\dl\\a.csv":{"SourceKey":"h|21|u|/a.csv","Confirmed":true}}""", new UTF8Encoding(false));
+
+        var outcome = InstallerEngine.Uninstall(installDir, removeUserData: true, isJapanese: false, _ => { });
+
+        Assert.True(outcome.PreservedRecoveryJournal);
+        Assert.False(File.Exists(settingsPath));
+        Assert.True(File.Exists(dlMapPath));
+    }
+
+    [Fact]
+    public void Installer_DeferredCleanupCrashStates_AllFourStatesRecoverOrQuarantineCleanly()
+    {
+        // P2-06: Verify all 4 crash states during TryStageUninstallerForDeferredDelete:
+        // State 1: Crash during metadata temp write -> FTPDX_Uninstaller.exe + ._ftpdx_del_<id>.json.<id2>.tmp -> safely quarantined!
+        string dir1 = Path.Combine(_tempRoot, "ftpdx_crash_state1");
+        Directory.CreateDirectory(dir1);
+        string uninst1 = Path.Combine(dir1, "FTPDX_Uninstaller.exe");
+        string metaTmp1 = Path.Combine(dir1, $"._ftpdx_del_{Guid.NewGuid():N}.json.{Guid.NewGuid():N}.tmp");
+        File.WriteAllText(uninst1, "UNINST_BIN_1", new UTF8Encoding(false));
+        File.WriteAllText(metaTmp1, "{\"SchemaVersion\": 1", new UTF8Encoding(false));
+
+        Assert.True(InstallerEngine.MatchesDeferredCleanupMetaTempName(metaTmp1));
+        var found1 = InstallerEngine.FindUnverifiedOrphanedTxTempFiles(dir1, isJapanese: false);
+        Assert.Equal(2, found1.Count);
+        string qDir1 = InstallerEngine.QuarantineUnverifiedTxTempFiles(dir1, found1, isJapanese: false);
+        Assert.True(File.Exists(Path.Combine(qDir1, "FTPDX_Uninstaller.exe")));
+        Assert.True(File.Exists(Path.Combine(qDir1, Path.GetFileName(metaTmp1))));
+        InstallerEngine.ValidateTargetDirectoryForInstall(dir1, isJapanese: false);
+
+        // State 2: Crash AFTER metadata commit, BEFORE EXE move -> FTPDX_Uninstaller.exe + matching SHA-256 ._ftpdx_del_<id>.json -> verified!
+        string dir2 = Path.Combine(_tempRoot, "ftpdx_crash_state2");
+        Directory.CreateDirectory(dir2);
+        string uninst2 = Path.Combine(dir2, "FTPDX_Uninstaller.exe");
+        byte[] binBytes = Encoding.UTF8.GetBytes("UNINST_BIN_2");
+        File.WriteAllBytes(uninst2, binBytes);
+        string sha2 = Convert.ToHexString(SHA256.HashData(binBytes)).ToLowerInvariant();
+        string id2 = Guid.NewGuid().ToString("N");
+        string meta2 = Path.Combine(dir2, $"._ftpdx_del_{id2}.json");
+        File.WriteAllText(meta2, JsonSerializer.Serialize(new DeferredCleanupArtifactMeta
+        {
+            SchemaVersion = 1,
+            TargetInstallDir = dir2,
+            StagedExeName = $"._ftpdx_del_{id2}.exe",
+            Sha256 = sha2,
+            CreatedAtUtc = DateTime.UtcNow.ToString("O")
+        }), new UTF8Encoding(false));
+
+        Assert.True(InstallerEngine.IsVerifiedDeferredCleanupArtifact(dir2, meta2, isJapanese: false));
+        Assert.True(InstallerEngine.IsVerifiedDeferredCleanupArtifact(dir2, uninst2, isJapanese: false));
+        InstallerEngine.ValidateTargetDirectoryForInstall(dir2, isJapanese: false);
+
+        // State 3: Crash AFTER EXE move -> ._ftpdx_del_<id>.exe + .json -> verified!
+        string dir3 = Path.Combine(_tempRoot, "ftpdx_crash_state3");
+        Directory.CreateDirectory(dir3);
+        string uninst3 = Path.Combine(dir3, "FTPDX_Uninstaller.exe");
+        File.WriteAllText(uninst3, "UNINST_BIN_3", new UTF8Encoding(false));
+        Assert.True(InstallerEngine.TryStageUninstallerForDeferredDelete(uninst3, dir3, out string? staged3));
+        Assert.NotNull(staged3);
+        InstallerEngine.ValidateTargetDirectoryForInstall(dir3, isJapanese: false);
+
+        // State 4: Crash AFTER EXE delete -> .json only -> verified!
+        File.Delete(staged3!);
+        InstallerEngine.ValidateTargetDirectoryForInstall(dir3, isJapanese: false);
+    }
+
+    [Fact]
+    public void Installer_FullInstallSequence_CleansFixedUninstallerAndMetadataAtomically_AndPassesRevalidation()
+    {
+        // P2-04: Run the EXACT install sequence:
+        // ValidateTargetDirectoryForInstall -> CleanupVerifiedOrphanedTxTempFilesUnlocked ->
+        // RecoverIncompleteTransactionUnlocked -> ValidateTargetDirectoryForInstall(..., allowValidatedIncompleteTx: false)
+        string installDir = Path.Combine(_tempRoot, "ftpdx_full_seq_fixed_uninst");
+        Directory.CreateDirectory(installDir);
+        string fixedUninst = Path.Combine(installDir, "FTPDX_Uninstaller.exe");
+        byte[] binBytes = Encoding.UTF8.GetBytes("UNINSTALLER_PAYLOAD_V0714");
+        File.WriteAllBytes(fixedUninst, binBytes);
+        string sha = Convert.ToHexString(SHA256.HashData(binBytes)).ToLowerInvariant();
+        string id = Guid.NewGuid().ToString("N");
+        string metaPath = Path.Combine(installDir, $"._ftpdx_del_{id}.json");
+        File.WriteAllText(metaPath, JsonSerializer.Serialize(new DeferredCleanupArtifactMeta
+        {
+            SchemaVersion = 1,
+            TargetInstallDir = installDir,
+            StagedExeName = $"._ftpdx_del_{id}.exe",
+            Sha256 = sha,
+            CreatedAtUtc = DateTime.UtcNow.ToString("O")
+        }), new UTF8Encoding(false));
+
+        // Step 1: Initial validation passes
+        InstallerEngine.ValidateTargetDirectoryForInstall(installDir, isJapanese: false);
+
+        // Step 2: Cleanup removes BOTH fixedUninst AND metaPath cleanly (EXE first, then metadata)
+        InstallerEngine.CleanupVerifiedOrphanedTxTempFilesUnlocked(installDir, isJapanese: false);
+        Assert.False(File.Exists(fixedUninst));
+        Assert.False(File.Exists(metaPath));
+
+        // Step 3 & 4: Recovery + Second validation MUST PASS!
+        InstallerEngine.RecoverIncompleteTransactionUnlocked(installDir, isJapanese: false, null);
+        InstallerEngine.ValidateTargetDirectoryForInstall(installDir, isJapanese: false, allowValidatedIncompleteTx: false);
+
+        // Also test when fixedUninst is locked on Windows: metadata MUST NOT be deleted prematurely!
+        File.WriteAllBytes(fixedUninst, binBytes);
+        File.WriteAllText(metaPath, JsonSerializer.Serialize(new DeferredCleanupArtifactMeta
+        {
+            SchemaVersion = 1,
+            TargetInstallDir = installDir,
+            StagedExeName = $"._ftpdx_del_{id}.exe",
+            Sha256 = sha,
+            CreatedAtUtc = DateTime.UtcNow.ToString("O")
+        }), new UTF8Encoding(false));
+
+        using (var lockStream = new FileStream(fixedUninst, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            if (OperatingSystem.IsWindows())
+            {
+                InstallerEngine.CleanupVerifiedOrphanedTxTempFilesUnlocked(installDir, isJapanese: false);
+                Assert.True(File.Exists(fixedUninst));
+                Assert.True(File.Exists(metaPath)); // Metadata preserved while EXE still exists!
+            }
+        }
+    }
+
+    [Fact]
+    public void Installer_UninstallWithRemoveUserData_PreservesWalAndGenWithoutRecursiveWipe()
+    {
+        string installDir = Path.Combine(_tempRoot, "ftpdx_preserve_wal_gen");
+        Directory.CreateDirectory(installDir);
+        File.WriteAllText(Path.Combine(installDir, "FTPDX.exe"), "BIN");
+        File.WriteAllText(Path.Combine(installDir, "install_manifest.txt"), "FTPDX.exe");
+
+        string userDir = InstallerEngine.UserDataDir;
+        Directory.CreateDirectory(userDir);
+        string settingsPath = Path.Combine(userDir, "settings.json");
+        string mapPath = Path.Combine(userDir, "download_path_map.json");
+        string walPath = Path.Combine(userDir, "download_path_map.wal");
+        string genPath = Path.Combine(userDir, "download_path_map.gen");
+        File.WriteAllText(settingsPath, "{}", new UTF8Encoding(false));
+        File.WriteAllText(mapPath, """{"SchemaVersion":2,"Generation":2,"BaseSeq":1,"Entries":{}}""", new UTF8Encoding(false));
+        File.WriteAllText(walPath, """{"Op":"S","K":"C:\\a","S":"h|21|u|/a","C":true,"P":"","G":2,"Seq":2}""" + "\n", new UTF8Encoding(false));
+        File.WriteAllText(genPath, "2|1|1\n", new UTF8Encoding(false));
+
+        var outcome = InstallerEngine.Uninstall(installDir, removeUserData: true, isJapanese: false, _ => { });
+
+        Assert.True(outcome.PreservedRecoveryJournal);
+        Assert.False(File.Exists(settingsPath));
+        Assert.True(File.Exists(mapPath));
+        Assert.True(File.Exists(walPath));
+        Assert.True(File.Exists(genPath));
+    }
+
+    [Fact]
+    public void Installer_LockedFixedUninstaller_PreservesRecoveryMetadataAndRecoversOnceUnlocked()
+    {
+        string installDir = Path.Combine(_tempRoot, "ftpdx_locked_uninst_p206");
+        Directory.CreateDirectory(installDir);
+        string fixedUninst = Path.Combine(installDir, "FTPDX_Uninstaller.exe");
+        byte[] binBytes = Encoding.UTF8.GetBytes("UNINSTALLER_LOCKED_TEST");
+        File.WriteAllBytes(fixedUninst, binBytes);
+        string sha = Convert.ToHexString(SHA256.HashData(binBytes)).ToLowerInvariant();
+        string id = Guid.NewGuid().ToString("N");
+        string metaPath = Path.Combine(installDir, $"._ftpdx_del_{id}.json");
+        File.WriteAllText(metaPath, JsonSerializer.Serialize(new DeferredCleanupArtifactMeta
+        {
+            SchemaVersion = 1,
+            TargetInstallDir = installDir,
+            StagedExeName = $"._ftpdx_del_{id}.exe",
+            Sha256 = sha,
+            CreatedAtUtc = DateTime.UtcNow.ToString("O")
+        }), new UTF8Encoding(false));
+
+        using (var lockStream = new FileStream(fixedUninst, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            if (OperatingSystem.IsWindows())
+            {
+                InstallerEngine.CleanupVerifiedOrphanedTxTempFilesUnlocked(installDir, isJapanese: false);
+                Assert.True(File.Exists(fixedUninst));
+                Assert.True(File.Exists(metaPath));
+            }
+        }
+
+        InstallerEngine.ValidateTargetDirectoryForInstall(installDir, isJapanese: false);
+        InstallerEngine.CleanupVerifiedOrphanedTxTempFilesUnlocked(installDir, isJapanese: false);
+        Assert.False(File.Exists(fixedUninst));
+        Assert.False(File.Exists(metaPath));
+        InstallerEngine.ValidateTargetDirectoryForInstall(installDir, isJapanese: false, allowValidatedIncompleteTx: false);
+    }
+
+    [Theory]
+    [InlineData("after_deferred_meta", true)]
+    [InlineData("after_manifest_delete", true)]
+    [InlineData("after_registry_delete", true)]
+    [InlineData("after_deferred_meta", false)]
+    [InlineData("after_manifest_delete", false)]
+    [InlineData("after_registry_delete", false)]
+    public void Installer_UninstallCrashBetweenDeferredMetaManifestAndRegistry_AllowsSafeCleanupAndReinstall(string crashStep, bool withRegistryEntry)
+    {
+        // P2-05 / P2-07: Test BOTH realistic Windows-registered installs AND registry-absent installs crashing at EACH critical step!
+        string installDir = Path.Combine(_tempRoot, $"p207_uninst_crash_{crashStep}_{withRegistryEntry}");
+        Directory.CreateDirectory(installDir);
+        string appExe = Path.Combine(installDir, "FTPDX.exe");
+        string uninstExe = Path.Combine(installDir, "FTPDX_Uninstaller.exe");
+        string manifest = Path.Combine(installDir, "install_manifest.txt");
+        File.WriteAllText(appExe, "APP_BINARY", new UTF8Encoding(false));
+        File.WriteAllText(uninstExe, "UNINSTALLER_BINARY_V0726", new UTF8Encoding(false));
+        File.WriteAllText(manifest, "FTPDX.exe\nFTPDX_Uninstaller.exe\n", new UTF8Encoding(false));
+
+        if (withRegistryEntry)
+        {
+            _fakeWin.UninstallRegistry["InstallLocation"] = installDir;
+            _fakeWin.UninstallRegistry["UninstallString"] = $"\"{uninstExe}\" --uninstall";
+        }
+        else
+        {
+            _fakeWin.UninstallRegistry.Clear();
+        }
+
+        InstallerEngine.ProcessPathOverrideForTest = uninstExe;
+        InstallerEngine.UninstallStepHookForTest = step =>
+        {
+            if (step == crashStep) throw new IOException($"Simulated power loss at {step}");
+        };
+
+        Assert.Throws<IOException>(() =>
+            InstallerEngine.Uninstall(installDir, removeUserData: false, isJapanese: false, _ => { }));
+
+        InstallerEngine.UninstallStepHookForTest = null;
+        InstallerEngine.ProcessPathOverrideForTest = null;
+
+        var metaFiles = Directory.GetFiles(installDir, "._ftpdx_del_*.json");
+        Assert.Single(metaFiles);
+        Assert.True(File.Exists(uninstExe));
+
+        // Reinstall target validation MUST succeed cleanly without blocking the user!
+        InstallerEngine.ValidateTargetDirectoryForInstall(installDir, isJapanese: false);
+
+        // Verified cleanup removes signed FTPDX_Uninstaller.exe, its metadata JSON, and any leftover manifest (when FTPDX.exe is already absent)!
+        InstallerEngine.CleanupVerifiedOrphanedTxTempFilesUnlocked(installDir, isJapanese: false);
+        Assert.False(File.Exists(uninstExe));
+        Assert.False(File.Exists(manifest));
+        Assert.Empty(Directory.GetFiles(installDir, "._ftpdx_del_*.json"));
+        // Post-cleanup validation (matching InstallCore) MUST also pass cleanly!
+        InstallerEngine.ValidateTargetDirectoryForInstall(installDir, isJapanese: false, allowValidatedIncompleteTx: false);
+
+        // Negative security check: an UNSIGNED fixed-name FTPDX_Uninstaller.exe MUST STILL be rejected!
+        string rogueDir = Path.Combine(_tempRoot, $"p207_rogue_{crashStep}_{withRegistryEntry}");
+        Directory.CreateDirectory(rogueDir);
+        File.WriteAllText(Path.Combine(rogueDir, "FTPDX_Uninstaller.exe"), "UNTRUSTED_EXE", new UTF8Encoding(false));
+        Assert.Throws<InvalidOperationException>(() =>
+            InstallerEngine.ValidateTargetDirectoryForInstall(rogueDir, isJapanese: false));
+    }
+
+    [Fact]
+    public void Installer_ManifestWithoutFtpdxExecutable_IsNotAcceptedAsOfficialInstallDirEvenWithDeferredMeta()
+    {
+        // P2-05 security check: unrelated install_manifest.txt that does NOT list FTPDX.exe / FTPDX_Uninstaller.exe
+        // MUST NOT pass IsOfficialFtpdxInstallDir!
+        string dir = Path.Combine(_tempRoot, "p205_bogus_manifest");
+        Directory.CreateDirectory(dir);
+        string uninstExe = Path.Combine(dir, "FTPDX_Uninstaller.exe");
+        File.WriteAllText(uninstExe, "BIN", new UTF8Encoding(false));
+        Assert.True(InstallerEngine.TryPrepareDeferredCleanupMetadata(uninstExe, dir, out _, out _));
+        File.WriteAllText(Path.Combine(dir, "install_manifest.txt"), "unrelated_app.exe\nreadme.txt\n", new UTF8Encoding(false));
+
+        Assert.False(InstallerEngine.IsOfficialFtpdxInstallDir(dir));
+        Assert.Throws<InvalidOperationException>(() =>
+            InstallerEngine.ValidateTargetDirectoryForInstall(dir, isJapanese: false));
+    }
+
+    [Theory]
+    [InlineData("cleanup_after_manifest_delete")]
+    [InlineData("cleanup_after_uninstaller_delete")]
+    public void Installer_RecoveryCleanupCrashOrLockedManifest_KeepsProofMetadataAndAllowsSubsequentReinstall(string crashStep)
+    {
+        // P2-03: Simulate uninstall crash after_deferred_meta (unregistered Windows environment),
+        // then simulate a SECOND crash/interruption DURING CleanupVerifiedOrphanedTxTempFilesUnlocked!
+        string installDir = Path.Combine(_tempRoot, $"p203_recovery_crash_{crashStep}");
+        Directory.CreateDirectory(installDir);
+        string uninstExe = Path.Combine(installDir, "FTPDX_Uninstaller.exe");
+        string manifest = Path.Combine(installDir, "install_manifest.txt");
+        File.WriteAllText(uninstExe, "UNINSTALLER_BIN_V0727", new UTF8Encoding(false));
+        File.WriteAllText(manifest, "FTPDX.exe\nFTPDX_Uninstaller.exe\n", new UTF8Encoding(false));
+        Assert.True(InstallerEngine.TryPrepareDeferredCleanupMetadata(uninstExe, installDir, out _, out _));
+        _fakeWin.UninstallRegistry.Clear();
+
+        InstallerEngine.CleanupStepHookForTest = step =>
+        {
+            if (step == crashStep) throw new IOException($"Simulated power loss during recovery at {step}");
+        };
+        Assert.Throws<IOException>(() =>
+            InstallerEngine.CleanupVerifiedOrphanedTxTempFilesUnlocked(installDir, isJapanese: false));
+        InstallerEngine.CleanupStepHookForTest = null;
+
+        Assert.Single(Directory.GetFiles(installDir, "._ftpdx_del_*.json"));
+
+        InstallerEngine.ValidateTargetDirectoryForInstall(installDir, isJapanese: false);
+        InstallerEngine.CleanupVerifiedOrphanedTxTempFilesUnlocked(installDir, isJapanese: false);
+        Assert.False(File.Exists(uninstExe));
+        Assert.False(File.Exists(manifest));
+        Assert.Empty(Directory.GetFiles(installDir, "._ftpdx_del_*.json"));
+        InstallerEngine.ValidateTargetDirectoryForInstall(installDir, isJapanese: false, allowValidatedIncompleteTx: false);
+    }
+
+    [Fact]
+    public void Installer_RecoveryCleanupWithLockedManifest_RetainsProofMetadataAndRecoversAfterUnlock()
+    {
+        // P2-03: Windows lock on install_manifest.txt during recovery (without any crash!):
+        // Even if FTPDX_Uninstaller.exe gets deleted while install_manifest.txt is locked,
+        // proof metadata ._ftpdx_del_*.json MUST remain so after unlock reinstall still succeeds!
+        string installDir = Path.Combine(_tempRoot, "p203_locked_manifest");
+        Directory.CreateDirectory(installDir);
+        string uninstExe = Path.Combine(installDir, "FTPDX_Uninstaller.exe");
+        string manifest = Path.Combine(installDir, "install_manifest.txt");
+        File.WriteAllText(uninstExe, "UNINSTALLER_BIN_LOCK", new UTF8Encoding(false));
+        File.WriteAllText(manifest, "FTPDX.exe\nFTPDX_Uninstaller.exe\n", new UTF8Encoding(false));
+        Assert.True(InstallerEngine.TryPrepareDeferredCleanupMetadata(uninstExe, installDir, out _, out _));
+        _fakeWin.UninstallRegistry.Clear();
+
+        if (OperatingSystem.IsWindows())
+        {
+            using (var manifestLock = new FileStream(manifest, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            {
+                InstallerEngine.CleanupVerifiedOrphanedTxTempFilesUnlocked(installDir, isJapanese: false);
+                Assert.True(File.Exists(manifest));
+                Assert.Single(Directory.GetFiles(installDir, "._ftpdx_del_*.json"));
+
+                // Even on a 2nd recovery pass while uninstaller is already gone and manifest is STILL locked,
+                // proof metadata MUST still be retained!
+                InstallerEngine.CleanupVerifiedOrphanedTxTempFilesUnlocked(installDir, isJapanese: false);
+                Assert.True(File.Exists(manifest));
+                Assert.Single(Directory.GetFiles(installDir, "._ftpdx_del_*.json"));
+            }
+
+            InstallerEngine.ValidateTargetDirectoryForInstall(installDir, isJapanese: false);
+            InstallerEngine.CleanupVerifiedOrphanedTxTempFilesUnlocked(installDir, isJapanese: false);
+            Assert.False(File.Exists(uninstExe));
+            Assert.False(File.Exists(manifest));
+            Assert.Empty(Directory.GetFiles(installDir, "._ftpdx_del_*.json"));
+            InstallerEngine.ValidateTargetDirectoryForInstall(installDir, isJapanese: false, allowValidatedIncompleteTx: false);
+        }
+    }
+
+    [Fact]
+    public void WindowsDpapiSecretProtector_RoundTripsPasswordAndRejectsForeignAesGcmPrefix()
+    {
+        // Step 1 (v1.0.0): Ensure Windows DPAPI backward compatibility is 100% preserved!
+        Assert.IsType<WindowsDpapiSecretProtector>(PlatformServices.SecretProtector);
+        const string sample = "WinDpapi_日本語_Secret#2026";
+        string enc = BookmarkManager.Protect(sample);
+        Assert.False(string.IsNullOrEmpty(enc));
+        Assert.DoesNotContain(UnixAesGcmSecretProtector.FormatPrefix, enc);
+        Assert.Equal(sample, BookmarkManager.Unprotect(enc));
+
+        // Foreign Unix AES-GCM format copied to Windows returns empty string safely without throwing
+        Assert.Equal("", BookmarkManager.Unprotect(UnixAesGcmSecretProtector.FormatPrefix + "AAAA"));
+    }
+
+    [Fact]
+    public void WindowsWinFormsHost_RegistersWindowsRegistryStartupManagerViaModuleInitializer()
+    {
+        // Step 1 (v1.0.0): Verify FTPDX Windows WinForms assembly automatically registers WindowsRegistryStartupManager!
+        // Trigger assembly module initializer by referencing WindowsRegistryStartupManager
+        Assert.True(typeof(WindowsRegistryStartupManager).IsClass);
+        WindowsRegistryStartupManager.Register();
+        Assert.IsType<WindowsRegistryStartupManager>(PlatformServices.StartupManager);
+    }
+}

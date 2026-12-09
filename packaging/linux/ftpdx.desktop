@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=FTPDX
+GenericName=Multi-Protocol File Transfer Client
+Comment=Lightweight, high-speed, resilient parallel FTP/FTPS/SFTP/WebDAV/Amazon S3 client
+Exec=/opt/ftpdx/FTPDX %U
+Terminal=false
+Icon=network-transmit-receive
+Categories=Network;FileTransfer;Utility;
+StartupNotify=true

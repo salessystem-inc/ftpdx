@@ -1,3 +1,53 @@
+## [v1.1.1] - 2026-12-09 (クロスプラットフォーム徹底監査修正 & Step 3 パリティ完成版)
+
+### Critical Cross-Platform Fixes (Linux / macOS 実機・CI 障害の事前根絶)
+- **【P1】Linux 大文字小文字区別ファイルシステム (`ext4` 等) での通常ファイル vs フォルダの大文字小文字衝突検知を修正 (`src/FTPDX.Core/FtpTransferEngine.cs`)**:
+  - `HasDirConflict` / `HasLocalDirConflict` で `ownershipIndex.Entries.ContainsKey(normTestDir)` と `MatchCasing.CaseInsensitive` ファイル確認を追加し、`HasConflictAt` で `ownershipIndex.HasDifferentRemoteDirOwner(normKey, "")` と大文字小文字無視の既存フォルダ確認を追加。`/App`（ファイル）と `/app/index.php`（フォルダ）のクロスセッション衝突を Windows・macOS・Linux すべてで一貫分離。
+- **【P2】Unix 排他ロックファイルの `.locks/` サブディレクトリ隔離とパス正規化 (`src/FTPDX.Core/Platform/PlatformServices.cs`)**:
+  - `UnixFileCrossProcessLock.ResolveLockFilePath` が常に `<dir>/.locks/` 配下のフルパスを使用するよう修正し、データディレクトリ直下への `.lock` 混在と相対パス表記揺れによるスロット不一致を防止。
+- **【P2】macOS / Linux でスペースを含むフォルダパスをファイルマネージャで開けない不具合を修正 (`src/FTPDX.Desktop/MainWindow.cs`)**:
+  - `OpenInOsFileManager` を `ProcessStartInfo.ArgumentList.Add(path)` へ変更し、`~/Library/Application Support/FTPDX` 等のスペース含有パスを安全に開けるよう修正。
+- **【P2】Avalonia `ListBox` チェックボックス双方向バインディング修正 ＆ SFTP TOFU デッドロック防止 (`src/FTPDX.Desktop/MainWindow.cs`)**:
+  - `CheckBox` を `[!ToggleButton.IsCheckedProperty] = new Binding(..., BindingMode.TwoWay)` へ変更し、全選択や仮想化再利用時のチェック表示ズレを解消。SFTP ホスト鍵確認コールバックにも `Dispatcher.UIThread.CheckAccess()` ガードを追加。
+
+### Added (Windows 版との細部パリティ完成 & ドキュメント・CI 強化)
+- **Avalonia UI (`src/FTPDX.Desktop`) へ残余の Windows パリティ機能をすべて実装**:
+  - パスワード表示／隠す切替ボタン、ローカル／リモート両ペインの全選択ボタン＆カラムクリック昇順・降順ソート、バックアップ先フォルダを開く／サーバーのごみ箱フォルダを開くボタン、自動起動メニューの ON/OFF チェック（`✓`）表示を追加。
+  - 消失後に再出現した種類不明ローカルターゲットの確認ダイアログ（`DesktopDialogs.ConfirmResolvedUnknownTargetsAsync`）を `UploadPathsAsync` / `RetryFailedItemsAsync` へ接続。
+  - FFFTP INI インポートで既定鍵復号に失敗した場合のカスタムマスターパスワード再入力ループを実装。
+- **パッケージング検証・導入ガイド・回帰テスト拡充（計 350 実行ケース）**:
+  - `packaging/linux/ftpdx.desktop` へアイコン指定を追加、CI へ `.dmg` / `.deb` / `.tar.gz` の成果物検証を追加、`README.md` / `README.en.md` へ macOS・Linux 導入ガイド（Gatekeeper 回避手順含む）を追記。
+  - `PlatformServicesTests.cs` に 2 件の `[Fact]` テスト（`.locks/` 隔離検証、Linux 大文字小文字区別環境でのファイル vs フォルダ衝突分離）を追加（3 OS Core 314 ケース ＋ Windows 36 ケース＝計 350 ケース）。
+
+## [v1.1.0] - 2026-12-09 (Step 2: macOS / Linux 向け Avalonia UI 11 デスクトップ版 & 3 OS フル配布ビルド)
+
+### Added (macOS / Linux Avalonia UI Desktop Client — Windows WinForms 版は 100% 無劣化維持)
+- **macOS / Linux 向けクロスプラットフォーム デスクトップ UI `src/FTPDX.Desktop` (Avalonia UI 11.1.3 / MIT) を実装**:
+  - `src/FTPDX.Core/ThemePalette.cs` により、Windows WinForms 版と同一のライト／ダーク配色（HEX 定義）およびサイズ書式を共通化。
+  - `MainWindow.cs`: メニューバー（macOS はグローバル `NativeMenu` 統合＋`Cmd+B` ショートカット対応）、ブックマーク前方一致検索、全 8 プロトコル（FTP/FTPS/SFTP/WebDAV/Amazon S3）切替、2 ペインファイル操作、Finder／Linux ファイルマネージャ連携、ドラッグ＆ドロップ（左ペイン：フォルダ指定／右ペイン：即時アップロード）、並列転送進捗・リアルタイムログ・失敗再試行（`DL-UNSUP` 除外対応）、JA/EN 動的言語切替＋外部 JSON 言語追加、OS 別スタートアップ自動起動を実装。
+  - `DesktopDialogs.cs`: 接続詳細設定（SFTP 秘密鍵 / WebDAV ベースパス / S3 バケット・リージョン・Path-Style）、SFTP ホスト鍵初回信頼確認（TOFU）＆SSH 鍵管理、転送プレビュー（上位階層＋ファイル詳細）、アップロード上書き確認、サーバー側旧ファイル自動保存設定（セキュリティ確認連動）、復旧保留の確認・解決（候補検証・ローカル退避・復元・個別削除・ロック解除）、FFFTP 互換 INI インポート／エクスポートの全主要ダイアログを完備。
+- **3 OS フルパッケージング ＆ GitHub Actions 自動リリース拡張 (`.github/workflows/build-and-release.yml`)**:
+  - **Windows（現行 WinForms＋インストーラー維持）**: `FTPDX-win-x64-light.zip` / `FTPDX-win-x64-standalone.zip` / `FTPDX-Setup-win-x64-light.exe` / `FTPDX-Setup-win-x64-standalone.exe`
+  - **macOS（新規・Avalonia UI 自己完結型）**: `packaging/macos/Info.plist` による `.app` バンドル生成＋`FTPDX-macos-arm64.dmg`（Apple Silicon）・`FTPDX-macos-x64.dmg`（Intel）
+  - **Linux（新規・Avalonia UI 自己完結型）**: `packaging/linux/ftpdx.desktop` 同梱の `FTPDX-linux-x64.deb`（Debian/Ubuntu）・`FTPDX-linux-x64.tar.gz`（ポータブル）
+  - タグプッシュ時の GitHub Release へ全 8 アセット＋`SHA256SUMS.txt` を自動公開。`THIRD_PARTY_NOTICES.md` に Avalonia UI 11.1.3（MIT）を追記。
+- **【自動回帰テスト拡充】`tests/FTPDX.Core.Tests/PlatformServicesTests.cs` に 4 件の `[Fact]` テストを追加（計 348 実行ケース：3 OS マトリクス Core 312 ケース ＋ Windows 36 ケース）**。
+
+## [v1.0.0] - 2026-12-09 (Step 1: クロスプラットフォーム `FTPDX.Core` 分離 & 3 OS 並列 CI 対応)
+
+### Architecture & Cross-Platform Foundation (Step 1)
+- **OS 非依存コアライブラリ `src/FTPDX.Core` (`net8.0`) を分離し、Windows WinForms 版の機能を 100% 無劣化維持**:
+  - 転送エンジン・マルチプロトコル（FTP/FTPS/SFTP/WebDAV/Amazon S3）・復旧ジャーナル・ダウンロード所有権マップ・ブックマーク・FFFTP INI 移行・設定・多言語・ログサニタイザを `FTPDX.Core` (`net8.0`) へ分離し、既存 Windows 版（`FTPDX.csproj` / `net8.0-windows`）およびインストーラー（`FTPDX.Setup.csproj`）は `FTPDX.Core` を参照する構成へ移行。`FTPDX.sln` を追加。
+- **5 つのプラットフォーム固有依存を `PlatformServices` (`src/FTPDX.Core/Platform/PlatformServices.cs`) へ抽象化**:
+  1. **`IAppDataPathProvider`**: Windows (`%APPDATA%\FTPDX`)・macOS (`~/Library/Application Support/FTPDX`)・Linux (`$XDG_CONFIG_HOME/ftpdx` / `~/.config/ftpdx`) の各 OS 標準保存先へ自動切替し、Unix 環境ではディレクトリ `0700`・機密ファイル `0600` 権限を自動適用。
+  2. **`ICrossProcessLock`**: Windows は従来の `Local\FTPDX.*` 名前付き `Mutex` を完全維持し、macOS / Linux は同一スレッド再入対応 `Monitor`＋OS カーネル管理の排他ファイルロック（`FileStream` + `FileShare.None` / `flock`）へ切替。
+  3. **`ISecretProtector`**: Windows は従来の DPAPI（既存 `bookmarks.json` 100% 互換）を維持し、macOS（Keychain）および Linux（`libsecret` / Secret Service＋PBKDF2 マスターパスワード対応＋`0600` 鍵ファイルフォールバック）は単一 256-bit マスター鍵＋`AesGcm`（`enc:v1:aesgcm:...`）で保護。
+  4. **`IPlatformPathService`**: 全 OS 共通のポータブル禁止文字サニタイズ（`GetPortableInvalidFileNameChars`）、実ボリュームの大文字小文字区別判定（`IsDirectoryCaseSensitive`）、および macOS SIP 保護システムシンボリックリンク（`/var`, `/tmp`, `/etc` -> `private/*`）のみを明示許可しつつユーザー作成リンクを厳格遮断する `IsAllowedOsSystemSymlink` を実装。
+  5. **`IStartupManager`**: Windows は `WindowsStartupProvider.cs`（`[ModuleInitializer]`）で従来の `HKCU\...\Run` レジストリ自動起動を維持し、macOS は `~/Library/LaunchAgents/jp.ftpdx.desktop.plist`、Linux は `~/.config/autostart/ftpdx.desktop` を管理。
+- **GitHub Actions 3 OS マトリクス CI ＆ テストプロジェクト分離（計 344 実行ケース）**:
+  - `tests/FTPDX.Core.Tests`（`net8.0`：コア 207 メソッド／306 ケース ＋ 新規 `PlatformServicesTests` 8 件＝計 314 ケース）を **`windows-latest` / `macos-latest` / `ubuntu-latest` の 3 OS マトリクス** で自動実行。
+  - `tests/FTPDX.Tests`（`net8.0-windows`：`InstallerEngine` 28 件 ＋ Windows DPAPI / スタートアップ結合テスト 2 件＝計 30 ケース）を `windows-latest` で実行し、全 4 種の Windows 配布アセット生成・自動リリースを継続維持。
+
 ## [v0.9.9] - 2026-12-09
 
 ### Fixed & Improved (P2: 1件修正 ＋ xUnit 回帰テスト 334 ケースへ拡充)

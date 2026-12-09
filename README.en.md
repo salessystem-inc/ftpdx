@@ -13,7 +13,7 @@
 
 A **lightweight, crash-proof, always-connected** multi-connection parallel FTP / FTPS client for Windows built with C# (.NET 8 WinForms).
 
-- **Version**: `v0.9.9`
+- **Version**: `v1.1.1`
 - **Author**: [`salessystem-inc`](https://github.com/salessystem-inc)
 - **Official Website**: https://ftpdx.jp/
 - **Repository**: https://github.com/salessystem-inc/ftpdx
@@ -50,11 +50,11 @@ A **lightweight, crash-proof, always-connected** multi-connection parallel FTP /
 2. Double-click `build.bat` (or `build_installer.bat`) — or `build_standalone.bat` for self-contained builds with .NET 8 bundled.
    - Automatically detects your Windows architecture (`x64` / `arm64` / `x86`), installs `.NET 8 SDK` if missing, and builds **both the Portable EXE and the Windows Setup Installer EXE**.
 3. Choose either edition:
-   - **Installer Edition**: Run `dist-installer\FTPDX_Setup_v0.9.9.exe` (or `dist-installer-standalone\FTPDX_Setup_v0.9.9_standalone.exe`) to choose Desktop/Start Menu shortcuts and Windows startup auto-launch.
+   - **Installer Edition**: Run `dist-installer\FTPDX_Setup_v1.1.1.exe` (or `dist-installer-standalone\FTPDX_Setup_v1.1.1_standalone.exe`) to choose Desktop/Start Menu shortcuts and Windows startup auto-launch.
    - **Portable Edition (No Install)**: Run `dist\FTPDX.exe` (or `dist-standalone\FTPDX.exe`) directly.
 
 ### GitHub Actions Automated Releases
-Pushing any `v*` tag (e.g. `v0.9.9`) triggers `.github/workflows/build-and-release.yml` to automatically publish all 4 Windows x64 assets on [Releases](https://github.com/salessystem-inc/ftpdx/releases): Portable ZIP (lightweight & standalone) and Setup Installer EXE (lightweight & standalone).
+Pushing any `v*` tag (e.g. `v1.1.1`) triggers `.github/workflows/build-and-release.yml` to automatically publish all 4 Windows x64 assets on [Releases](https://github.com/salessystem-inc/ftpdx/releases): Portable ZIP (lightweight & standalone) and Setup Installer EXE (lightweight & standalone).
 
 ---
 
@@ -78,3 +78,13 @@ Pushing any `v*` tag (e.g. `v0.9.9`) triggers `.github/workflows/build-and-relea
 
 Copyright (c) 2026 **salessystem-inc**  
 Released under the [MIT License](./LICENSE).
+
+### macOS / Linux Installation (Avalonia UI 11, Self-Contained)
+
+- **macOS (Apple Silicon / Intel)**:
+  1. Download `FTPDX-macos-arm64.dmg` (Apple Silicon) or `FTPDX-macos-x64.dmg` (Intel) from Releases and drag `FTPDX.app` into `Applications`.
+  2. If Gatekeeper blocks first launch on an unsigned build, run `xattr -dr com.apple.quarantine /Applications/FTPDX.app` in Terminal and open again.
+- **Linux (Debian / Ubuntu / Portable x64)**:
+  - `.deb` package: `sudo apt install ./FTPDX-linux-x64.deb` (launch via application menu or `ftpdx`)
+  - Portable `.tar.gz`: `tar -xzf FTPDX-linux-x64.tar.gz && ./ftpdx/FTPDX`
+- **User Data Location**: macOS stores settings in `~/Library/Application Support/FTPDX` and Linux in `~/.config/ftpdx` (`$XDG_CONFIG_HOME/ftpdx`) with `0700`/`0600` POSIX permissions.

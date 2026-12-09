@@ -210,7 +210,7 @@ internal static class UploadRecoveryJournal
     internal static string? JournalDirectoryOverride { get; set; }
 
     private static string EffectiveDirectory => string.IsNullOrWhiteSpace(JournalDirectoryOverride)
-        ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "FTPDX")
+        ? PlatformServices.AppDataPaths.GetAppDataDirectory()
         : JournalDirectoryOverride!;
 
     public static string JournalPath => Path.Combine(EffectiveDirectory, "recovery_journal.json");
@@ -668,31 +668,12 @@ internal static class UploadRecoveryJournal
             ? CrossProcessMutexName
             : $"Local\\FTPDX.RecoveryJournal.{ComputeSha256Hex(JournalDirectoryOverride!)[..12]}";
 
-        using var mutex = new Mutex(false, mutexName);
-        bool acquired = false;
-        try
-        {
-            try
-            {
-                acquired = mutex.WaitOne(TimeSpan.FromSeconds(10));
-            }
-            catch (AbandonedMutexException)
-            {
-                acquired = true;
-            }
-            if (!acquired)
-            {
-                throw new TimeoutException("復旧ジャーナルのプロセス間ロックを10秒以内に取得できませんでした。");
-            }
-            return action();
-        }
-        finally
-        {
-            if (acquired)
-            {
-                try { mutex.ReleaseMutex(); } catch { }
-            }
-        }
+        return PlatformServices.CrossProcessLock.ExecuteWithLock(
+            mutexName,
+            EffectiveDirectory,
+            TimeSpan.FromSeconds(10),
+            "復旧ジャーナルのプロセス間ロックを10秒以内に取得できませんでした。",
+            action);
     }
 
     public static List<UploadJournalEntry> LoadForResourceStrict(string resourceKey)
@@ -1443,7 +1424,7 @@ internal static class UploadRecoveryJournal
     private static void SaveDocumentStrictUnlocked(UploadJournalDocument doc)
     {
         string dir = EffectiveDirectory;
-        if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+        if (!string.IsNullOrEmpty(dir)) PlatformServices.AppDataPaths.EnsureSecureDirectory(dir);
 
         if (PathExistsOrThrowIfInaccessible(JournalPath) && TryParseJournalFile(JournalPath, out _) != JournalParseKind.Invalid)
         {
@@ -1461,7 +1442,9 @@ internal static class UploadRecoveryJournal
         {
             string json = JsonSerializer.Serialize(doc, JsonOpts);
             File.WriteAllText(tmp, json, new UTF8Encoding(false));
+            PlatformServices.AppDataPaths.EnsureSecureFile(tmp);
             File.Move(tmp, JournalPath, overwrite: true);
+            PlatformServices.AppDataPaths.EnsureSecureFile(JournalPath);
         }
         catch (Exception ex)
         {

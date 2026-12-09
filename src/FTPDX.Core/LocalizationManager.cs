@@ -66,9 +66,8 @@ public static class LocalizationManager
     };
 
     public static readonly string AppLangDirectory = Path.Combine(AppContext.BaseDirectory, "lang");
-    public static readonly string UserLangDirectory = Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
-        "FTPDX",
+    public static string UserLangDirectory => Path.Combine(
+        PlatformServices.AppDataPaths.GetAppDataDirectory(),
         "lang");
 
     private static readonly Dictionary<string, string> BuiltInJa = new(StringComparer.Ordinal)
@@ -1225,7 +1224,7 @@ public static class LocalizationManager
             Code = "xx-XX",
             Name = "Your Language Name",
             Author = "Your Name",
-            Version = "0.9.9",
+            Version = "1.1.1",
             Strings = new Dictionary<string, string>(baseDict, StringComparer.Ordinal)
         };
 
