@@ -1475,33 +1475,271 @@ public sealed class PlatformServicesTests : IDisposable
         protOwned.EnsureUserPrivateLockDirectoryStrict(lockDirForeign);
     }
 
+    internal static bool IsIsolatedRealSecretServiceTestEnvironment(
+        string? isolatedFlag,
+        string? dbusAddress,
+        string? xdgDataHome,
+        string? xdgStateHome,
+        string? userHome,
+        string testAppAttr,
+        out string reason)
+    {
+        reason = "";
+        if (!string.Equals(isolatedFlag, "1", StringComparison.Ordinal))
+        {
+            reason = "FTPDX_ISOLATED_TEST_DBUS=1 is required to prevent touching a real user keyring.";
+            return false;
+        }
+        if (string.IsNullOrWhiteSpace(dbusAddress))
+        {
+            reason = "DBUS_SESSION_BUS_ADDRESS must point to an isolated dbus-run-session bus.";
+            return false;
+        }
+        if (string.IsNullOrWhiteSpace(xdgDataHome) || !Path.IsPathRooted(xdgDataHome) ||
+            string.IsNullOrWhiteSpace(xdgStateHome) || !Path.IsPathRooted(xdgStateHome))
+        {
+            reason = "Isolated absolute XDG_DATA_HOME and XDG_STATE_HOME are required.";
+            return false;
+        }
+        if (string.IsNullOrWhiteSpace(testAppAttr) ||
+            string.Equals(testAppAttr.Trim(), "ftpdx", StringComparison.OrdinalIgnoreCase))
+        {
+            reason = "Test MUST use a dedicated test-only application attribute, never production 'ftpdx'.";
+            return false;
+        }
+
+        if (!string.IsNullOrWhiteSpace(userHome) && Path.IsPathRooted(userHome))
+        {
+            string normHome = Path.GetFullPath(userHome.Trim()).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            string realLocalShare = Path.GetFullPath(Path.Combine(normHome, ".local", "share")).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            string realLocalState = Path.GetFullPath(Path.Combine(normHome, ".local", "state")).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            string normData = Path.GetFullPath(xdgDataHome.Trim()).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            string normState = Path.GetFullPath(xdgStateHome.Trim()).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+
+            if (string.Equals(normData, realLocalShare, StringComparison.Ordinal) ||
+                string.Equals(normState, realLocalState, StringComparison.Ordinal))
+            {
+                reason = "XDG_DATA_HOME / XDG_STATE_HOME point to real user home directories; refusing to run destructive keyring test.";
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    [Fact]
+    public void UnixAesGcmSecretProtector_TryParseStatNumericOutput_DetectsDirectorySymlinkAndFileIndependentlyOfLocale()
+    {
+        // P1 (v1.1.6): Verify locale-independent numeric st_mode parsing for both GNU stat (hex %f) and BSD/macOS stat (octal %p)
+        // Linux GNU stat hex (%u:%f): 41c0 = S_IFDIR (0x4000) | 0700 (0x1c0)
+        Assert.True(UnixAesGcmSecretProtector.TryParseStatNumericOutput("1000:41c0\n", modeIsHex: true, out uint uidLinDir, out bool isLinDir, out int permLinDir));
+        Assert.Equal(1000u, uidLinDir);
+        Assert.True(isLinDir);
+        Assert.Equal(0x1C0, permLinDir);
+
+        // Linux GNU stat symlink: a1ff = S_IFLNK (0xA000) | 0777
+        Assert.True(UnixAesGcmSecretProtector.TryParseStatNumericOutput("1000:a1ff\n", modeIsHex: true, out _, out bool isLinLnk, out _));
+        Assert.False(isLinLnk);
+
+        // Linux GNU stat regular file: 81a4 = S_IFREG (0x8000) | 0644
+        Assert.True(UnixAesGcmSecretProtector.TryParseStatNumericOutput("1000:81a4\n", modeIsHex: true, out _, out bool isLinReg, out _));
+        Assert.False(isLinReg);
+
+        // macOS BSD stat octal (%u:%p): 40700 = S_IFDIR | 0700
+        Assert.True(UnixAesGcmSecretProtector.TryParseStatNumericOutput("501:40700\n", modeIsHex: false, out uint uidMacDir, out bool isMacDir, out int permMacDir));
+        Assert.Equal(501u, uidMacDir);
+        Assert.True(isMacDir);
+        Assert.Equal(0x1C0, permMacDir);
+
+        // macOS BSD stat symlink: 120755 = S_IFLNK | 0755
+        Assert.True(UnixAesGcmSecretProtector.TryParseStatNumericOutput("501:120755\n", modeIsHex: false, out _, out bool isMacLnk, out _));
+        Assert.False(isMacLnk);
+
+        // Live OS check: real directory passes StatDirectoryNoFollow and EnsureUserPrivateLockDirectoryStrict
+        string realDir = Path.Combine(_tempRoot, "p1_v116_stat_live_dir");
+        Directory.CreateDirectory(realDir);
+        var prot = new UnixAesGcmSecretProtector();
+        prot.EnsureUserPrivateLockDirectoryStrict(realDir);
+        var liveStat = prot.StatDirectoryNoFollow(realDir);
+        Assert.True(liveStat.Ok);
+        Assert.True(liveStat.IsDirectory);
+    }
+
+    [Fact]
+    public void UnixAesGcmSecretProtector_LinuxSecretService_AnotherItemLockedErrorOnStdErr_StillDecryptsReadableOldKey_ButBlocksNewKeyCreation()
+    {
+        // P2-01 (v1.1.6): When libsecret `search --all` returns a readable old key on stdout AND emits an error on stderr
+        // for a DIFFERENT locked item in another collection:
+        // 1) Decryption of enc:v2:ss:<oldKeyId> AND legacy enc:v1:aesgcm: MUST SUCCEED using the readable old key!
+        // 2) Creating a brand-new key (Protect() with no .master.meta) MUST STILL FAIL CLOSED until store state is certain!
+        byte[] oldKey = System.Security.Cryptography.RandomNumberGenerator.GetBytes(32);
+        string oldKeyId = UnixAesGcmSecretProtector.ComputeKeyId(oldKey);
+        string oldHex = Convert.ToHexString(oldKey);
+
+        static string EncryptRawV2(byte[] key, string plain)
+        {
+            byte[] nonce = System.Security.Cryptography.RandomNumberGenerator.GetBytes(12);
+            byte[] pt = Encoding.UTF8.GetBytes(plain);
+            byte[] ct = new byte[pt.Length];
+            byte[] tag = new byte[16];
+            using var aes = new System.Security.Cryptography.AesGcm(key, 16);
+            aes.Encrypt(nonce, pt, ct, tag, Encoding.UTF8.GetBytes("FTPDX.Secret.v2"));
+            byte[] payload = new byte[28 + ct.Length];
+            Buffer.BlockCopy(nonce, 0, payload, 0, 12);
+            Buffer.BlockCopy(tag, 0, payload, 12, 16);
+            Buffer.BlockCopy(ct, 0, payload, 28, ct.Length);
+            return $"enc:v2:ss:{UnixAesGcmSecretProtector.ComputeKeyId(key)}:{Convert.ToBase64String(payload)}";
+        }
+
+        static string EncryptRawV1(byte[] key, string plain)
+        {
+            byte[] nonce = System.Security.Cryptography.RandomNumberGenerator.GetBytes(12);
+            byte[] pt = Encoding.UTF8.GetBytes(plain);
+            byte[] ct = new byte[pt.Length];
+            byte[] tag = new byte[16];
+            using var aes = new System.Security.Cryptography.AesGcm(key, 16);
+            aes.Encrypt(nonce, pt, ct, tag, Encoding.UTF8.GetBytes("FTPDX.Secret.v1"));
+            byte[] payload = new byte[28 + ct.Length];
+            Buffer.BlockCopy(nonce, 0, payload, 0, 12);
+            Buffer.BlockCopy(tag, 0, payload, 12, 16);
+            Buffer.BlockCopy(ct, 0, payload, 28, ct.Length);
+            return UnixAesGcmSecretProtector.FormatPrefixV1 + Convert.ToBase64String(payload);
+        }
+
+        string tokenV2 = EncryptRawV2(oldKey, "ReadableOldKey_V2!");
+        string tokenV1 = EncryptRawV1(oldKey, "ReadableOldKey_V1!");
+
+        bool storeCalled = false;
+        UnixAesGcmSecretProtector.BoundedCommandResult PartialLockedRunner(string file, IReadOnlyList<string> args, string? stdin, int timeoutMs)
+        {
+            if (args.Count > 0 && args[0] == "lookup")
+            {
+                // Tagged lookup doesn't match legacy keyless item
+                return new UnixAesGcmSecretProtector.BoundedCommandResult(true, false, false, 1, "", "");
+            }
+            if (args.Count > 0 && args[0] == "search")
+            {
+                // Unlocked legacy item returned on stdout; another item in a locked collection emits an item-level error on stderr!
+                string stdout =
+                    "[/org/freedesktop/secrets/collection/login/1]\n" +
+                    "label = FTPDX Master Key\n" +
+                    $"secret = {oldHex}\n" +
+                    "created = 2025-11-01 10:00:00\n" +
+                    "[/org/freedesktop/secrets/collection/locked/2]\n" +
+                    "label = FTPDX Master Key (locked)\n" +
+                    "created = 2026-12-01 10:00:00\n";
+                string stderr =
+                    "attribute.application = ftpdx\n" +
+                    "attribute.purpose = masterkey\n" +
+                    "secret-tool: cannot retrieve secret for /org/freedesktop/secrets/collection/locked/2: item is locked\n";
+                return new UnixAesGcmSecretProtector.BoundedCommandResult(true, false, false, 1, stdout, stderr);
+            }
+            if (args.Count > 0 && args[0] == "store")
+            {
+                storeCalled = true;
+                return new UnixAesGcmSecretProtector.BoundedCommandResult(true, false, false, 0, "", "");
+            }
+            return new UnixAesGcmSecretProtector.BoundedCommandResult(true, false, false, 1, "", "unexpected");
+        }
+
+        string keyDir = Path.Combine(_tempRoot, "p201_v116_partial_locked");
+        string lockDir = Path.Combine(_tempRoot, "p201_v116_partial_lock");
+        Directory.CreateDirectory(keyDir);
+
+        var prot = new UnixAesGcmSecretProtector
+        {
+            KeyDirectoryOverrideForTest = keyDir,
+            UserGlobalKeyringLockDirectoryOverrideForTest = lockDir,
+            ForceLinuxKeyringPathForTest = true,
+            TestKeyringSourceCodeOverride = UnixAesGcmSecretProtector.SourceSecretService,
+            TestCommandRunnerOverride = PartialLockedRunner
+        };
+
+        // 1) Decryption succeeds for BOTH v2 (by keyId verification) AND legacy v1 (by AES-GCM authenticated decryption)!
+        Assert.True(prot.TryUnprotect(tokenV2, out string decV2));
+        Assert.Equal("ReadableOldKey_V2!", decV2);
+        Assert.True(prot.TryUnprotect(tokenV1, out string decV1));
+        Assert.Equal("ReadableOldKey_V1!", decV1);
+
+        // 2) Creating a brand-new key when the store has locked/error items MUST still fail closed!
+        Assert.Throws<InvalidOperationException>(() => prot.Protect("ShouldNotCreateNewKeyWhileOtherItemLocked"));
+        Assert.False(storeCalled);
+    }
+
+    [Fact]
+    public void UnixAesGcmSecretProtector_RealSecretServiceTestIsolationGuard_RejectsUnisolatedLoginSession()
+    {
+        // P2-02 (v1.1.6): Verify the real Secret Service test refuses to run unless strictly isolated and using a test-only attribute!
+        Assert.False(IsIsolatedRealSecretServiceTestEnvironment(
+            isolatedFlag: null, dbusAddress: "unix:path=/tmp/bus",
+            xdgDataHome: "/tmp/iso/data", xdgStateHome: "/tmp/iso/state", userHome: "/home/alice",
+            testAppAttr: "ftpdx-ci-test-1", out _));
+
+        // Production 'ftpdx' attribute MUST ALWAYS be rejected!
+        Assert.False(IsIsolatedRealSecretServiceTestEnvironment(
+            isolatedFlag: "1", dbusAddress: "unix:path=/tmp/bus",
+            xdgDataHome: "/tmp/iso/data", xdgStateHome: "/tmp/iso/state", userHome: "/home/alice",
+            testAppAttr: "ftpdx", out _));
+
+        // Real user ~/.local/share MUST ALWAYS be rejected!
+        string fakeHome = Path.Combine(_tempRoot, "fake_home_alice");
+        string realShare = Path.Combine(fakeHome, ".local", "share");
+        string isoState = Path.Combine(_tempRoot, "iso_state");
+        Assert.False(IsIsolatedRealSecretServiceTestEnvironment(
+            isolatedFlag: "1", dbusAddress: "unix:path=/tmp/bus",
+            xdgDataHome: realShare, xdgStateHome: isoState, userHome: fakeHome,
+            testAppAttr: "ftpdx-ci-test-1", out _));
+
+        // Fully isolated temp XDG + isolated flag + test-only attribute -> accepted!
+        string isoData = Path.Combine(_tempRoot, "iso_data");
+        Assert.True(IsIsolatedRealSecretServiceTestEnvironment(
+            isolatedFlag: "1", dbusAddress: "unix:path=/tmp/bus",
+            xdgDataHome: isoData, xdgStateHome: isoState, userHome: fakeHome,
+            testAppAttr: "ftpdx-ci-test-1", out string okReason));
+        Assert.Equal("", okReason);
+    }
+
     [Fact]
     public void UnixAesGcmSecretProtector_RealLinuxSecretService_FirstStoreAndLegacyMigration_EndToEnd()
     {
-        // P1 + P2-01 (v1.1.5): Executes against the REAL Linux gnome-keyring-daemon + secret-tool on ubuntu-latest CI!
+        // P1 + P2-01 + P2-02 (v1.1.6): Executes against REAL Linux gnome-keyring-daemon + secret-tool on ubuntu-latest CI
+        // under Japanese locale (LANG=ja_JP.UTF-8 LC_ALL=ja_JP.UTF-8) using strictly isolated test-only attributes!
         if (!OperatingSystem.IsLinux() ||
             !string.Equals(Environment.GetEnvironmentVariable("FTPDX_RUN_REAL_SECRET_SERVICE_TESTS"), "1", StringComparison.Ordinal))
         {
             return;
         }
 
-        void ClearRealKeyring()
+        // Dedicated per-run test attribute so production `application=ftpdx` items can NEVER be touched or cleared!
+        string testAppAttr = $"ftpdx-ci-test-{Guid.NewGuid():N}";
+        bool isolated = IsIsolatedRealSecretServiceTestEnvironment(
+            Environment.GetEnvironmentVariable("FTPDX_ISOLATED_TEST_DBUS"),
+            Environment.GetEnvironmentVariable("DBUS_SESSION_BUS_ADDRESS"),
+            Environment.GetEnvironmentVariable("XDG_DATA_HOME"),
+            Environment.GetEnvironmentVariable("XDG_STATE_HOME"),
+            Environment.GetEnvironmentVariable("HOME"),
+            testAppAttr,
+            out string isolationReason);
+        Assert.True(isolated, $"Refusing to run real Secret Service test without verified isolation: {isolationReason}");
+
+        void ClearIsolatedTestKeyring()
         {
             _ = UnixAesGcmSecretProtector.TryRunCommandDetailed(
-                "secret-tool", new[] { "clear", "application", "ftpdx", "purpose", "masterkey" }, null, 3000);
+                "secret-tool", new[] { "clear", "application", testAppAttr, "purpose", "masterkey" }, null, 3000);
         }
 
-        ClearRealKeyring();
+        ClearIsolatedTestKeyring();
         try
         {
-            // Phase 1: Fresh first-time store -> real secret-tool store + post-store search --all (with stderr attributes!) -> restart decrypt
+            // Phase 1: Fresh first-time store -> real secret-tool store + real numeric stat (under ja_JP.UTF-8!) + restart decrypt
             string dir1 = Path.Combine(_tempRoot, "real_ss_fresh");
             Directory.CreateDirectory(dir1);
 
             var freshProt = new UnixAesGcmSecretProtector
             {
                 KeyDirectoryOverrideForTest = dir1,
-                ForceLinuxKeyringPathForTest = true
+                ForceLinuxKeyringPathForTest = true,
+                LinuxSecretToolAppAttributeOverrideForTest = testAppAttr
             };
 
             const string freshSecret = "RealGnomeKeyring_FirstStore_日本語#2026";
@@ -1513,34 +1751,33 @@ public sealed class PlatformServicesTests : IDisposable
             var restartedProt = new UnixAesGcmSecretProtector
             {
                 KeyDirectoryOverrideForTest = dir1,
-                ForceLinuxKeyringPathForTest = true
+                ForceLinuxKeyringPathForTest = true,
+                LinuxSecretToolAppAttributeOverrideForTest = testAppAttr
             };
             Assert.True(restartedProt.TryUnprotect(encFresh, out string decFresh));
             Assert.Equal(freshSecret, decFresh);
 
-            // Phase 2: Legacy v1.0-v1.1.3 keyless migration + coexistence with a newer tagged key in REAL gnome-keyring!
-            ClearRealKeyring();
+            // Phase 2: Legacy keyless migration + coexistence with a newer tagged key in REAL gnome-keyring!
+            ClearIsolatedTestKeyring();
 
             byte[] legacyKey = System.Security.Cryptography.RandomNumberGenerator.GetBytes(32);
             string legacyKeyId = UnixAesGcmSecretProtector.ComputeKeyId(legacyKey);
             var seedLegacy = UnixAesGcmSecretProtector.TryRunCommandDetailed(
                 "secret-tool",
-                new[] { "store", "--label=FTPDX Master Key", "application", "ftpdx", "purpose", "masterkey" },
+                new[] { "store", "--label=FTPDX CI Test Legacy Key", "application", testAppAttr, "purpose", "masterkey" },
                 Convert.ToHexString(legacyKey),
                 3000);
             Assert.Equal(0, seedLegacy.ExitCode);
 
-            // Also store a SECOND newer tagged key so BOTH legacy and new coexist in the real Secret Service!
             byte[] newerKey = System.Security.Cryptography.RandomNumberGenerator.GetBytes(32);
             string newerKeyId = UnixAesGcmSecretProtector.ComputeKeyId(newerKey);
             var seedNewer = UnixAesGcmSecretProtector.TryRunCommandDetailed(
                 "secret-tool",
-                new[] { "store", $"--label=FTPDX Master Key ({newerKeyId})", "application", "ftpdx", "purpose", "masterkey", "key_id", newerKeyId },
+                new[] { "store", $"--label=FTPDX CI Test Tagged Key ({newerKeyId})", "application", testAppAttr, "purpose", "masterkey", "key_id", newerKeyId },
                 Convert.ToHexString(newerKey),
                 3000);
             Assert.Equal(0, seedNewer.ExitCode);
 
-            // Build a legacy v1 token using legacyKey
             byte[] v1Nonce = System.Security.Cryptography.RandomNumberGenerator.GetBytes(12);
             byte[] v1Plain = Encoding.UTF8.GetBytes("RealLegacyV1Password!");
             byte[] v1Ct = new byte[v1Plain.Length];
@@ -1549,19 +1786,19 @@ public sealed class PlatformServicesTests : IDisposable
             {
                 aes.Encrypt(v1Nonce, v1Plain, v1Ct, v1Tag, Encoding.UTF8.GetBytes("FTPDX.Secret.v1"));
             }
-            byte[] v1Payload = new byte[12 + 16 + v1Ct.Length];
+            byte[] v1Payload = new byte[28 + v1Ct.Length];
             Buffer.BlockCopy(v1Nonce, 0, v1Payload, 0, 12);
             Buffer.BlockCopy(v1Tag, 0, v1Payload, 12, 16);
             Buffer.BlockCopy(v1Ct, 0, v1Payload, 28, v1Ct.Length);
             string legacyV1Token = UnixAesGcmSecretProtector.FormatPrefixV1 + Convert.ToBase64String(v1Payload);
 
-            // Upgrade from v1.1.1 (no .master.meta yet)
             string migrateDir = Path.Combine(_tempRoot, "real_ss_migrate");
             Directory.CreateDirectory(migrateDir);
             var migrateProt = new UnixAesGcmSecretProtector
             {
                 KeyDirectoryOverrideForTest = migrateDir,
-                ForceLinuxKeyringPathForTest = true
+                ForceLinuxKeyringPathForTest = true,
+                LinuxSecretToolAppAttributeOverrideForTest = testAppAttr
             };
 
             string encAfterMigrate = migrateProt.Protect("PostMigrationSecret!");
@@ -1576,8 +1813,7 @@ public sealed class PlatformServicesTests : IDisposable
         }
         finally
         {
-            ClearRealKeyring();
+            ClearIsolatedTestKeyring();
         }
     }
 }
-

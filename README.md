@@ -13,7 +13,7 @@
 
 **軽量・落ちない・切れない** を追求した Windows 向け並列 FTP / FTPS クライアント（C# / .NET 10 WinForms）。
 
-- **Version**: `v1.1.5`
+- **Version**: `v1.1.6`
 - **Author**: [`salessystem-inc`](https://github.com/salessystem-inc)
 - **公式サイト (Official Website)**: https://ftpdx.jp/
 - **Repository**: https://github.com/salessystem-inc/ftpdx
@@ -50,13 +50,13 @@
 2. `build.bat`（または `build_installer.bat`）をダブルクリックします（`.NET` 未導入の別PC向け完全単体版は `build_standalone.bat`）。
    - 実行OSのアーキテクチャ（`x64` / `arm64` / `x86`）を自動判別し、.NET 10 SDK が未導入なら自動でインストールしたうえで、**ポータブル版 EXE とインストールセットアップ EXE の両方**を自動生成します。
 3. 用途に合わせてどちらかを起動します:
-   - **インストールして使う場合**: `dist-installer\FTPDX_Setup_v1.1.5.exe`（`build_standalone.bat` 時は `dist-installer-standalone\FTPDX_Setup_v1.1.5_standalone.exe`）を実行し、デスクトップショートカットや Windows 起動時自動起動のチェックを選んでインストールします。
+   - **インストールして使う場合**: `dist-installer\FTPDX_Setup_v1.1.6.exe`（`build_standalone.bat` 時は `dist-installer-standalone\FTPDX_Setup_v1.1.6_standalone.exe`）を実行し、デスクトップショートカットや Windows 起動時自動起動のチェックを選んでインストールします。
    - **インストールせずに使う場合（ポータブル）**: `dist\FTPDX.exe`（または `dist-standalone\FTPDX.exe`）をそのまま起動します。
 
 ### Windows 配布版の起動要件・GitHub Actions 自動リリース
 - **Windows 軽量版**（`FTPDX-win-x64-light.zip` / `FTPDX-Setup-win-x64-light.exe`）: 実行 PC に **`.NET 10 Desktop Runtime 10.0.15` 以降**（[公式ダウンロード](https://dotnet.microsoft.com/download/dotnet/10.0)）が必要です。
 - **Windows 完全単体版**（`FTPDX-win-x64-standalone.zip` / `FTPDX-Setup-win-x64-standalone.exe`）: `.NET 10 LTS` ランタイム同梱のため追加インストール不要です。
-- `v*` 形式のタグ（例: `v1.1.5`）をプッシュすると、`.github/workflows/build-and-release.yml` が自動実行され、Windows 4種・macOS 2種（`arm64` / `x64` `.dmg`）・Linux 2種（`.deb` / `.tar.gz`）の全 8 アセットと `SHA256SUMS.txt` が [Releases](https://github.com/salessystem-inc/ftpdx/releases) ページに自動公開されます。
+- `v*` 形式のタグ（例: `v1.1.6`）をプッシュすると、`.github/workflows/build-and-release.yml` が自動実行され、Windows 4種・macOS 2種（`arm64` / `x64` `.dmg`）・Linux 2種（`.deb` / `.tar.gz`）の全 8 アセットと `SHA256SUMS.txt` が [Releases](https://github.com/salessystem-inc/ftpdx/releases) ページに自動公開されます。
 
 ---
 

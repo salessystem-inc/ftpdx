@@ -13,7 +13,7 @@
 
 A **lightweight, crash-proof, always-connected** multi-connection parallel FTP / FTPS client for Windows built with C# (.NET 10 WinForms).
 
-- **Version**: `v1.1.5`
+- **Version**: `v1.1.6`
 - **Author**: [`salessystem-inc`](https://github.com/salessystem-inc)
 - **Official Website**: https://ftpdx.jp/
 - **Repository**: https://github.com/salessystem-inc/ftpdx
@@ -50,13 +50,13 @@ A **lightweight, crash-proof, always-connected** multi-connection parallel FTP /
 2. Double-click `build.bat` (or `build_installer.bat`) — or `build_standalone.bat` for self-contained builds with .NET 10 bundled.
    - Automatically detects your Windows architecture (`x64` / `arm64` / `x86`), installs `.NET 10 SDK` if missing, and builds **both the Portable EXE and the Windows Setup Installer EXE**.
 3. Choose either edition:
-   - **Installer Edition**: Run `dist-installer\FTPDX_Setup_v1.1.5.exe` (or `dist-installer-standalone\FTPDX_Setup_v1.1.5_standalone.exe`) to choose Desktop/Start Menu shortcuts and Windows startup auto-launch.
+   - **Installer Edition**: Run `dist-installer\FTPDX_Setup_v1.1.6.exe` (or `dist-installer-standalone\FTPDX_Setup_v1.1.6_standalone.exe`) to choose Desktop/Start Menu shortcuts and Windows startup auto-launch.
    - **Portable Edition (No Install)**: Run `dist\FTPDX.exe` (or `dist-standalone\FTPDX.exe`) directly.
 
 ### Windows Runtime Requirements & Automated Releases
 - **Windows Lightweight Editions** (`FTPDX-win-x64-light.zip` / `FTPDX-Setup-win-x64-light.exe`): Require **`.NET 10 Desktop Runtime 10.0.15` or later** ([Official Download](https://dotnet.microsoft.com/download/dotnet/10.0)).
 - **Windows Standalone Editions** (`FTPDX-win-x64-standalone.zip` / `FTPDX-Setup-win-x64-standalone.exe`): Bundle `.NET 10 LTS` (no separate runtime required).
-- Pushing any `v*` tag (e.g. `v1.1.5`) triggers `.github/workflows/build-and-release.yml` to automatically publish all 8 assets plus `SHA256SUMS.txt` on [Releases](https://github.com/salessystem-inc/ftpdx/releases): Windows (4), macOS `.dmg` (`arm64` / `x64`), and Linux (`.deb` / `.tar.gz`).
+- Pushing any `v*` tag (e.g. `v1.1.6`) triggers `.github/workflows/build-and-release.yml` to automatically publish all 8 assets plus `SHA256SUMS.txt` on [Releases](https://github.com/salessystem-inc/ftpdx/releases): Windows (4), macOS `.dmg` (`arm64` / `x64`), and Linux (`.deb` / `.tar.gz`).
 
 ---
 

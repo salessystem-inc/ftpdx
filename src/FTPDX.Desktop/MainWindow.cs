@@ -24,7 +24,7 @@ namespace FTPDX.Desktop;
 
 public sealed class MainWindow : Window
 {
-    private const string AppVersion = "1.1.5";
+    private const string AppVersion = "1.1.6";
 
     private readonly FtpTransferEngine _engine = new();
     private readonly AppSettings _settings;
@@ -1254,7 +1254,7 @@ public sealed class MainWindow : Window
             UpdateConnectionBadge("Connected");
             _lblStatusHost.Text = T("conn.ssl_host", _engine.ActiveConnectionDisplay);
 
-            // P2-02 (v1.1.5): 初回フォルダ一覧の取得完了まで _isConnecting 排他を維持する
+            // P2-02 (v1.1.6): 初回フォルダ一覧の取得完了まで _isConnecting 排他を維持する
             string initPath = string.IsNullOrWhiteSpace(_txtRemotePath.Text) ? "/" : _txtRemotePath.Text.Trim();
             await LoadRemoteDirectoryAsync(initPath, fromUserInput: true, allowDuringInitialConnect: true);
             connectedAndListed = true;

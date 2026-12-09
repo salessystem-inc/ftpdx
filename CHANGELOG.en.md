@@ -1,3 +1,16 @@
+## [v1.1.6] - 2026-12-10 (P1 Localized Linux `stat` Fix, P2 Mixed Locked-Keyring Decryption & Test Isolation, 372 Tests)
+
+### Security & Critical Fixes (P1)
+- **[P1] Fixed credential save failure on non-English (e.g. `ja_JP.UTF-8`) Linux locales (`PlatformServices.cs`)**:
+  - Replaced GNU `stat %F` translated string matching with locale-independent numeric `st_mode` parsing (`stat -c "%u:%f"` hex on Linux, `stat -f "%u:%p"` octal on macOS, checking `(rawMode & 0xF000) == 0x4000` for `S_IFDIR`) plus `LC_ALL=C` defense-in-depth.
+  - Enabled `language-pack-ja` + `ja_JP.UTF-8` in `ubuntu-latest` CI to execute real Secret Service first-store, post-restart decryption, and migration tests under Japanese locale.
+
+### Fixed & Improved (P2)
+- **[P2-01]** Allowed decryption (`LookupLinuxSecretServiceDetailed(preferredKeyId)` and `EnumerateAllExistingKeyringKeys()`) to inspect and use readable stdout keys verified by key ID / AES-GCM authentication even when another locked item emits an error on stderr, while keeping new key creation (`preferredKeyId == null`) strictly fail-closed (`PlatformServices.cs`).
+- **[P2-02]** Isolated the real Secret Service integration test with a dedicated per-run test attribute (`LinuxSecretToolAppAttributeOverrideForTest = "ftpdx-ci-test-<guid>"`) and strict `IsIsolatedRealSecretServiceTestEnvironment` guards (`FTPDX_ISOLATED_TEST_DBUS=1`, isolated `XDG_DATA_HOME`/`XDG_STATE_HOME` outside `$HOME/.local/*`, non-production attribute) so a user's real `ftpdx` keyring entry can never be cleared (`PlatformServices.cs`, `PlatformServicesTests.cs`, `build-and-release.yml`).
+- **[P2-03]** Strengthened CI signature verification to check final release artifacts directly (including `FTPDX.exe` extracted from both Windows portable ZIPs and `FTPDX.app` mounted inside both macOS DMGs) whenever signing Secrets / `REQUIRE_PRODUCTION_SIGNING=true` are configured.
+- **[Tests]** Added 3 `[Fact]` tests in `PlatformServicesTests.cs` (372 total cases: 336 Core on 3 OSes + 36 Windows).
+
 ## [v1.1.5] - 2026-12-10 (P1 Linux `secret-tool` stderr Regression Fix, Real Secret Service CI Test & P2 Fixes)
 
 ### Security & Critical Fixes (P1)

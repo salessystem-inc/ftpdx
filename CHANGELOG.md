@@ -1,3 +1,20 @@
+## [v1.1.6] - 2026-12-10 (P1 日本語ロケール Linux 鍵保存回帰修正・P2 ロック項目混在復号/テスト隔離修正 & 372回帰テスト)
+
+### Security & Critical Fixes (P1: 1件修正)
+- **【P1】日本語等の非英語ロケール有効な Linux で認証情報を保存できない回帰を解消 (`src/FTPDX.Core/Platform/PlatformServices.cs`)**:
+  - GNU `stat` の翻訳される `%F`（日本語環境では `ディレクトリ`）への依存を完全廃止し、ロケール非依存の数値 `st_mode`（Linux: `stat -c "%u:%f"` 16進、macOS: `stat -f "%u:%p"` 8進）から `S_IFMT == S_IFDIR (0x4000)` および権限ビットを判定する `TryParseStatNumericOutput` を実装（さらに `stat` 実行時は `LC_ALL=C` / `LANG=C` も強制設定）。
+  - `ubuntu-latest` CI で `language-pack-ja` ＋ `ja_JP.UTF-8` ロケールを有効化し、`LANG=ja_JP.UTF-8 LC_ALL=ja_JP.UTF-8` 下で初回保存・再起動復号・旧版移行を実テスト検証。
+
+### Fixed & Improved (P2: 修正対応)
+- **【P2-01】別項目がロック中の Linux Secret Service でも取得済みの旧鍵・対象鍵で復号できるよう改善 (`src/FTPDX.Core/Platform/PlatformServices.cs`)**:
+  - `LookupLinuxSecretServiceDetailed(preferredKeyId)` および `EnumerateAllExistingKeyringKeys()`（`enc:v1` 旧形式復号）で、`secret-tool search --all` の stderr に別項目の読み取りエラーが出ていても stdout 側で取得できた鍵を先に検査・採用するよう修正（鍵 ID 一致または AES-GCM 認証タグで検証）。
+  - 一方、新規鍵作成前の状態確認（`preferredKeyId == null`）は引き続きフェイルクローズを維持し、ストア状態が確定できない状況での新規鍵作成を阻止。
+- **【P2-02】実 Secret Service 結合テストが通常ログインセッションの実ユーザー鍵を削除できないよう二重隔離 (`src/FTPDX.Core/Platform/PlatformServices.cs` / `PlatformServicesTests.cs` / `.github/workflows/build-and-release.yml`)**:
+  - `UnixAesGcmSecretProtector.LinuxSecretToolAppAttributeOverrideForTest` を追加し、結合テストでは実運用の `application=ftpdx` ではなくテスト専用属性（`ftpdx-ci-test-<guid>`）のみを使用。
+  - さらに `IsIsolatedRealSecretServiceTestEnvironment` により、`FTPDX_ISOLATED_TEST_DBUS=1`・`DBUS_SESSION_BUS_ADDRESS`・実ホーム外の一時 `XDG_DATA_HOME` / `XDG_STATE_HOME`・非本番属性のすべてを確認できない場合は削除・保存前に即座に停止。
+- **【P2-03】署名有効時の最終配布物（ZIP 内 `FTPDX.exe`・Setup EXE・DMG マウント内 `FTPDX.app`）への直接署名検証を CI へ強化 (`.github/workflows/build-and-release.yml`)**。
+- **【自動回帰テスト拡充】ロケール非依存 `stat` 数値モード検証、別項目ロック混在時の復号成功＆新規鍵作成フェイルクローズ検証、結合テスト隔離ガード検証の 3 件の `[Fact]` を追加（計 372 実行ケース：3 OS Core 336 ケース ＋ Windows 36 ケース）**。
+
 ## [v1.1.5] - 2026-12-10 (P1 Linux `secret-tool` stderr 回帰修正・実 Secret Service CI テスト・P2 修正 & 369回帰テスト)
 
 ### Security & Critical Fixes (P1: 1件修正)
