@@ -93,7 +93,7 @@
 ## 6. Windows インストーラー版＆ポータブル版両対応機能
 
 ### 6.1 ネイティブ Windows セットアップ (`installer/FTPDX.Setup.csproj`)
-- **外部ツール不要**: `.NET 8 SDK` のみで内蔵ペイロード（`FTPDX.exe`・`lang\`・`README.txt`・`README.en.txt`・`LICENSE`）を内包した単一セットアップ EXE を生成。
+- **外部ツール不要**: `.NET 10 SDK` のみで内蔵ペイロード（`FTPDX.exe`・`lang\`・`README.txt`・`README.en.txt`・`LICENSE`）を内包した単一セットアップ EXE を生成。
 - **インストールオプション（GUIチェックボックス）**:
   - インストール先フォルダ指定（既定 `%LocalAppData%\Programs\FTPDX`、管理者権限不要。汎用フォルダ選択時は自動で `\FTPDX` を付与して分離）。
   - デスクトップショートカット作成（ON/OFF）。

@@ -5,7 +5,7 @@
 # FTPDX System Specification
 
 - **Product**: FTPDX
-- **Version**: v1.1.2
+- **Version**: v1.1.3
 - **Author**: salessystem-inc
 - **Official Website**: https://ftpdx.jp/
 - **Repository**: https://github.com/salessystem-inc/ftpdx
@@ -30,15 +30,15 @@ Traditional Windows FTP clients (such as FFFTP) frequently encounter operational
 
 | Category | Specification |
 |---|---|
-| Language | C# 12 (.NET 8) |
-| UI Framework | .NET 8 Windows Desktop (`net8.0-windows`, WinForms) |
+| Language | C# 14 (.NET 10 LTS) |
+| UI Framework | .NET 10 LTS (`net10.0-windows` WinForms / `net10.0` Avalonia UI 11.3.23 for macOS 14+ & Linux) |
 | FTP/FTPS Engine | FluentFTP 52.1.0 |
 | Credential Encryption | `System.Security.Cryptography.ProtectedData` 8.0.0 (Windows DPAPI) / FFFTP-compatible AES-256-CBC (0C) |
 | Character Encodings | UTF-8 + `System.Text.Encoding.CodePages` 8.0.0 (Shift_JIS / CP932 support) |
 | Localization | Built-in `ja` / `en` + external JSON language packs (`lang\*.json`, `%AppData%\FTPDX\lang\*.json`) |
-| Build Pipeline | Single-click `.bat` with auto OS arch detection, auto `.NET 8 SDK` installation, and single-file `.exe` publish |
+| Build Pipeline | Single-click `.bat` with auto OS arch detection, auto `.NET 10 SDK` installation, and single-file `.exe` publish |
 | CI/CD | GitHub Actions (`windows-latest`) automated build & tagged release packaging |
-| Distribution | Portable EXE (`dist\FTPDX.exe`, `dist-standalone\FTPDX.exe`) and native Windows Setup Installer EXE (`dist-installer\FTPDX_Setup_v1.1.2.exe`, `dist-installer-standalone\FTPDX_Setup_v1.1.2_standalone.exe`) |
+| Distribution | Portable EXE (`dist\FTPDX.exe`, `dist-standalone\FTPDX.exe`) and native Windows Setup Installer EXE (`dist-installer\FTPDX_Setup_v1.1.3.exe`, `dist-installer-standalone\FTPDX_Setup_v1.1.3_standalone.exe`) |
 
 ---
 
@@ -69,7 +69,7 @@ ftpdx/
 │   ├── en.json                           # English language pack
 │   └── README.txt                        # Language pack creation guide
 ├── installer/
-│   ├── FTPDX.Setup.csproj                # Native .NET 8 Windows Setup & Uninstaller project
+│   ├── FTPDX.Setup.csproj                # Native .NET 10 LTS Windows Setup & Uninstaller project
 │   ├── Program.cs                        # Installer entry point (--uninstall / --quiet flags)
 │   ├── InstallerEngine.cs                # Extraction, shortcuts, startup, registry & safe uninstall
 │   └── SetupForm.cs                      # Unified-design (Light/Dark, JA/EN, 3-step card UI) DPI-safe Setup & Uninstall GUI
@@ -145,7 +145,7 @@ All user settings, encrypted bookmarks, and imported language packs are stored a
   "code": "fr",
   "name": "Français",
   "author": "Contributor Name",
-  "version": "1.1.2",
+  "version": "1.1.3",
   "strings": {
     "menu.conn": "&Connexion"
   }

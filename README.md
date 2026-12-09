@@ -13,7 +13,7 @@
 
 **軽量・落ちない・切れない** を追求した Windows 向け並列 FTP / FTPS クライアント（C# / .NET 10 WinForms）。
 
-- **Version**: `v1.1.2`
+- **Version**: `v1.1.3`
 - **Author**: [`salessystem-inc`](https://github.com/salessystem-inc)
 - **公式サイト (Official Website)**: https://ftpdx.jp/
 - **Repository**: https://github.com/salessystem-inc/ftpdx
@@ -50,11 +50,11 @@
 2. `build.bat`（または `build_installer.bat`）をダブルクリックします（`.NET` 未導入の別PC向け完全単体版は `build_standalone.bat`）。
    - 実行OSのアーキテクチャ（`x64` / `arm64` / `x86`）を自動判別し、.NET 10 SDK が未導入なら自動でインストールしたうえで、**ポータブル版 EXE とインストールセットアップ EXE の両方**を自動生成します。
 3. 用途に合わせてどちらかを起動します:
-   - **インストールして使う場合**: `dist-installer\FTPDX_Setup_v1.1.2.exe`（`build_standalone.bat` 時は `dist-installer-standalone\FTPDX_Setup_v1.1.2_standalone.exe`）を実行し、デスクトップショートカットや Windows 起動時自動起動のチェックを選んでインストールします。
+   - **インストールして使う場合**: `dist-installer\FTPDX_Setup_v1.1.3.exe`（`build_standalone.bat` 時は `dist-installer-standalone\FTPDX_Setup_v1.1.3_standalone.exe`）を実行し、デスクトップショートカットや Windows 起動時自動起動のチェックを選んでインストールします。
    - **インストールせずに使う場合（ポータブル）**: `dist\FTPDX.exe`（または `dist-standalone\FTPDX.exe`）をそのまま起動します。
 
 ### GitHub Actions 自動リリース
-`v*` 形式のタグ（例: `v1.1.2`）をプッシュすると、`.github/workflows/build-and-release.yml` が自動実行され、Windows 64bit 用の**ポータブル版 ZIP（軽量／完全単体）**と**インストーラー版セットアップ EXE（軽量／完全単体）**の全4種が [Releases](https://github.com/salessystem-inc/ftpdx/releases) ページに自動公開されます。
+`v*` 形式のタグ（例: `v1.1.3`）をプッシュすると、`.github/workflows/build-and-release.yml` が自動実行され、Windows 64bit 用の**ポータブル版 ZIP（軽量／完全単体）**と**インストーラー版セットアップ EXE（軽量／完全単体）**の全4種が [Releases](https://github.com/salessystem-inc/ftpdx/releases) ページに自動公開されます。
 
 ---
 
@@ -81,7 +81,7 @@ Released under the [MIT License](./LICENSE).
 
 ### macOS / Linux 版のインストール（Avalonia UI 11・自己完結型）
 
-- **macOS (Apple Silicon / Intel)**:
+- **macOS 14 (Sonoma) 以降 (Apple Silicon / Intel)**:
   1. Releases から `FTPDX-macos-arm64.dmg`（M1/M2/M3/M4 以降）または `FTPDX-macos-x64.dmg`（Intel）をダウンロードして開き、`FTPDX.app` を `Applications` へドラッグします。
   2. 未署名ビルドのため初回起動時に Gatekeeper の警告が表示された場合は、ターミナルで `xattr -dr com.apple.quarantine /Applications/FTPDX.app` を実行してから起動してください。
 - **Linux (Debian / Ubuntu / その他 x64)**:

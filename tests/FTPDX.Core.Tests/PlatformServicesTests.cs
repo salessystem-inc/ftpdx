@@ -661,5 +661,191 @@ public sealed class PlatformServicesTests : IDisposable
         // Only dlRoot and dlRoot/assets (<= 2 directories) should ever be enumerated across all 100 files!
         Assert.InRange(cache.DiskEnumerationCount, 1, 2);
     }
+
+    [Fact]
+    public void UnixAesGcmSecretProtector_LegacyWithoutMeta_LockedKeyringError_FailsClosedAndNeverOverwritesExistingKey()
+    {
+        // P1-01 (v1.1.3): Legacy upgrade environment where .master.meta does NOT exist yet,
+        // and the OS keyring already holds an existing key, but lookup fails (locked / D-Bus error).
+        // Protect() MUST throw (fail closed) and MUST NEVER call store to overwrite the existing keyring key!
+        string keyDir = Path.Combine(_tempRoot, "p101_legacy_locked_kr");
+        Directory.CreateDirectory(keyDir);
+
+        byte[] originalKey = System.Security.Cryptography.RandomNumberGenerator.GetBytes(32);
+        bool storeWasCalled = false;
+
+        var protLocked = new UnixAesGcmSecretProtector
+        {
+            KeyDirectoryOverrideForTest = keyDir,
+            DisableOsKeyringForTest = false,
+            TestKeyringSourceCodeOverride = UnixAesGcmSecretProtector.SourceKeychain,
+            TestKeyringLookupDetailedOverride = () => new UnixAesGcmSecretProtector.KeyringLookupResult(
+                UnixAesGcmSecretProtector.KeyringLookupStatus.ErrorOrLocked, null, "Keychain is locked (-25308)"),
+            TestKeyringStoreDetailedOverride = _ =>
+            {
+                storeWasCalled = true;
+                return new UnixAesGcmSecretProtector.KeyringStoreResult(UnixAesGcmSecretProtector.KeyringStoreStatus.Stored, originalKey);
+            }
+        };
+
+        // Saving while keyring is locked MUST fail closed without calling store and without creating .master.key or .master.meta!
+        Assert.Throws<InvalidOperationException>(() => protLocked.Protect("NewPassword123"));
+        Assert.False(storeWasCalled);
+        Assert.False(File.Exists(Path.Combine(keyDir, ".master.key")));
+        Assert.False(File.Exists(Path.Combine(keyDir, ".master.meta")));
+
+        // Once unlocked, lookup returns Found with the original key -> migrates cleanly into .master.meta without calling store!
+        protLocked.TestKeyringLookupDetailedOverride = () => new UnixAesGcmSecretProtector.KeyringLookupResult(
+            UnixAesGcmSecretProtector.KeyringLookupStatus.Found, originalKey);
+        string encrypted = protLocked.Protect("MigratedPassword!");
+        Assert.False(storeWasCalled);
+        Assert.StartsWith("enc:v2:kc:", encrypted);
+        Assert.True(File.Exists(Path.Combine(keyDir, ".master.meta")));
+        Assert.True(protLocked.TryUnprotect(encrypted, out string dec));
+        Assert.Equal("MigratedPassword!", dec);
+    }
+
+    [Fact]
+    public void UnixAesGcmSecretProtector_CorruptMetaOrDuplicateStoreRace_ReusesExistingKeyWithoutOverwrite()
+    {
+        // P1-01 (v1.1.3):
+        // Case A: Corrupt .master.meta MUST fail closed (never treated as missing!)
+        string corruptDir = Path.Combine(_tempRoot, "p101_corrupt_meta");
+        Directory.CreateDirectory(corruptDir);
+        File.WriteAllText(Path.Combine(corruptDir, ".master.meta"), "{ NOT_VALID_JSON", new UTF8Encoding(false));
+
+        bool storeCalledOnCorrupt = false;
+        var protCorrupt = new UnixAesGcmSecretProtector
+        {
+            KeyDirectoryOverrideForTest = corruptDir,
+            DisableOsKeyringForTest = false,
+            TestKeyringLookupDetailedOverride = () => new UnixAesGcmSecretProtector.KeyringLookupResult(
+                UnixAesGcmSecretProtector.KeyringLookupStatus.NotFound),
+            TestKeyringStoreDetailedOverride = k =>
+            {
+                storeCalledOnCorrupt = true;
+                return new UnixAesGcmSecretProtector.KeyringStoreResult(UnixAesGcmSecretProtector.KeyringStoreStatus.Stored, k);
+            }
+        };
+        Assert.Throws<InvalidDataException>(() => protCorrupt.Protect("SecretShouldFail"));
+        Assert.False(storeCalledOnCorrupt);
+
+        // Case B: Store hits AlreadyExisted (-25299 duplicate race) -> MUST adopt the existing key returned, NOT the newly generated one!
+        string dupDir = Path.Combine(_tempRoot, "p101_dup_race");
+        Directory.CreateDirectory(dupDir);
+        byte[] winnerKey = System.Security.Cryptography.RandomNumberGenerator.GetBytes(32);
+        string expectedKeyId = UnixAesGcmSecretProtector.ComputeKeyId(winnerKey);
+
+        var protRace = new UnixAesGcmSecretProtector
+        {
+            KeyDirectoryOverrideForTest = dupDir,
+            DisableOsKeyringForTest = false,
+            TestKeyringSourceCodeOverride = UnixAesGcmSecretProtector.SourceKeychain,
+            TestKeyringLookupDetailedOverride = () => new UnixAesGcmSecretProtector.KeyringLookupResult(
+                UnixAesGcmSecretProtector.KeyringLookupStatus.NotFound),
+            TestKeyringStoreDetailedOverride = _ => new UnixAesGcmSecretProtector.KeyringStoreResult(
+                UnixAesGcmSecretProtector.KeyringStoreStatus.AlreadyExisted, winnerKey)
+        };
+
+        string token = protRace.Protect("RaceProtectedSecret");
+        Assert.StartsWith($"enc:v2:kc:{expectedKeyId}:", token);
+
+        // Re-verify decryption using winnerKey directly after cache invalidation
+        protRace.InvalidateCachedKey();
+        protRace.TestKeyringLookupDetailedOverride = () => new UnixAesGcmSecretProtector.KeyringLookupResult(
+            UnixAesGcmSecretProtector.KeyringLookupStatus.Found, winnerKey);
+        Assert.True(protRace.TryUnprotect(token, out string decrypted));
+        Assert.Equal("RaceProtectedSecret", decrypted);
+    }
+
+    [Fact]
+    public void FtpTransferEngine_UploadCaseOnlyCollision_BlockedInPreviewAndExecution_AllowedOnS3()
+    {
+        // P2-04 (v1.1.3): App.js and app.js targeting the same remote folder MUST be detected and blocked
+        // on potentially case-insensitive protocols (WebDAV/FTP/SFTP), while allowed on strictly case-sensitive Amazon S3!
+        var jobs = new System.Collections.Generic.List<TransferJob>
+        {
+            new("/web/App.js", "/tmp/App.js", 100, IsUpload: true),
+            new("/web/app.js", "/tmp/app.js", 120, IsUpload: true),
+            new("/web/readme.md", "/tmp/readme.md", 50, IsUpload: true)
+        };
+
+        // 1) WebDAV -> App.js and app.js collide and are blocked; readme.md remains!
+        var davJobs = new System.Collections.Generic.List<TransferJob>(jobs);
+        var davErrors = new System.Collections.Generic.List<FailedTransferItem>();
+        int blockedDav = FtpTransferEngine.SeparateCaseOnlyUploadCollisions(
+            davJobs, davErrors, EncryptionOption.WebDavHttps, "site|443|u", null, "s1");
+
+        Assert.Equal(2, blockedDav);
+        Assert.Equal(2, davErrors.Count);
+        Assert.Single(davJobs);
+        Assert.Equal("/web/readme.md", davJobs[0].RemotePath);
+
+        // 2) Amazon S3 -> strictly case-sensitive object keys -> 0 blocked, all 3 preserved!
+        var s3Jobs = new System.Collections.Generic.List<TransferJob>(jobs);
+        var s3Errors = new System.Collections.Generic.List<FailedTransferItem>();
+        int blockedS3 = FtpTransferEngine.SeparateCaseOnlyUploadCollisions(
+            s3Jobs, s3Errors, EncryptionOption.AmazonS3, "s3|443|k", null, "s1");
+
+        Assert.Equal(0, blockedS3);
+        Assert.Empty(s3Errors);
+        Assert.Equal(3, s3Jobs.Count);
+    }
+
+    [Fact]
+    public void FtpTransferEngine_CaptureLocalSelectionTargets_PreservesCaseDistinctFilesOnCaseSensitiveVolume()
+    {
+        // P2-04 (v1.1.3): CaptureLocalSelectionTargets (used by D&D and string[] overloads) MUST preserve App.js & app.js on case-sensitive FS!
+        string dir = Path.Combine(_tempRoot, "p204_capture_case");
+        Directory.CreateDirectory(dir);
+        string upper = Path.Combine(dir, "App.js");
+        string lower = Path.Combine(dir, "app.js");
+        File.WriteAllText(upper, "UPPER", new UTF8Encoding(false));
+        if (!OperatingSystem.IsWindows() && PlatformServices.PathService.IsDirectoryCaseSensitive(dir))
+        {
+            File.WriteAllText(lower, "LOWER", new UTF8Encoding(false));
+            var captured = FtpTransferEngine.CaptureLocalSelectionTargets(new[] { upper, lower, upper });
+            Assert.Equal(2, captured.Length);
+            Assert.Contains(captured, t => t.LocalPath == upper && !t.IsDirectory);
+            Assert.Contains(captured, t => t.LocalPath == lower && !t.IsDirectory);
+        }
+        else
+        {
+            var captured = FtpTransferEngine.CaptureLocalSelectionTargets(new[] { upper, lower });
+            Assert.Single(captured);
+        }
+    }
+
+    [Fact]
+    public void DownloadScanAndPlan_SharedDirectoryEntryLookupCache_ReusedAcrossScanAndCollisionResolution()
+    {
+        // P2-08 (v1.1.3): Sharing one DirectoryEntryLookupCache across initial scan candidate resolution AND
+        // DeduplicateAndResolveDownloadCollisions MUST enumerate the target folder at most once total!
+        string dlRoot = Path.Combine(_tempRoot, "p208_shared_scan_cache");
+        string assetsDir = Path.Combine(dlRoot, "assets");
+        Directory.CreateDirectory(assetsDir);
+        File.WriteAllText(Path.Combine(assetsDir, "seed.txt"), "SEED", new UTF8Encoding(false));
+
+        var sharedCache = new DirectoryEntryLookupCache();
+        var jobs = new System.Collections.Generic.List<TransferJob>();
+        const string resKey = "ftp.example.com|21|u";
+
+        // Simulate ScanRecursiveAsync resolving 50 files in /assets using the shared cache
+        for (int i = 0; i < 50; i++)
+        {
+            string rem = $"/assets/item_{i:000}.bin";
+            string baseLoc = FtpTransferEngine.BuildSafeLocalPath(dlRoot, rem, out bool tr);
+            string loc = FtpTransferEngine.ResolveDownloadLocalPathWithOwnershipMap(
+                dlRoot, baseLoc, rem, $"{resKey}|{rem}", tr, DownloadOwnershipIndex.Empty, dirLookupCache: sharedCache);
+            jobs.Add(new TransferJob(rem, loc, 10, IsUpload: false, TransferJobKind.FileTransfer, dlRoot));
+        }
+
+        // Followed by final batch collision resolution reusing the exact same cache
+        var resolved = FtpTransferEngine.DeduplicateAndResolveDownloadCollisions(
+            jobs, null, resKey, DownloadOwnershipIndex.Empty, null, sharedCache);
+
+        Assert.Equal(50, resolved.Count);
+        Assert.InRange(sharedCache.DiskEnumerationCount, 1, 2);
+    }
 }
 

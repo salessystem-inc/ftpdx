@@ -31,7 +31,7 @@ jobs:
         with:
           dotnet-version: '10.0.x'
 
-      - name: Restore FTPDX.Core and Core Tests
+      - name: Restore FTPDX.Core and Core Tests (fail on High/Critical NuGet advisories)
         run: |
           dotnet restore src/FTPDX.Core/FTPDX.Core.csproj
           dotnet restore tests/FTPDX.Core.Tests/FTPDX.Core.Tests.csproj
@@ -54,7 +54,20 @@ jobs:
         with:
           dotnet-version: '10.0.x'
 
-      - name: Restore dependencies
+      - name: Resolve latest installed .NET 10 runtime patch
+        id: runtime_ver
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $netCoreVer = (dotnet --list-runtimes | Select-String '^Microsoft\.NETCore\.App\s+(10\.0\.\d+)\s' | ForEach-Object { $_.Matches[0].Groups[1].Value } | Sort-Object { [version]$_ } -Descending | Select-Object -First 1)
+          $winDesktopVer = (dotnet --list-runtimes | Select-String '^Microsoft\.WindowsDesktop\.App\s+(10\.0\.\d+)\s' | ForEach-Object { $_.Matches[0].Groups[1].Value } | Sort-Object { [version]$_ } -Descending | Select-Object -First 1)
+          if (-not $netCoreVer) { throw "Could not detect installed Microsoft.NETCore.App 10.0.x runtime" }
+          if (-not $winDesktopVer) { $winDesktopVer = $netCoreVer }
+          Write-Host "Detected latest .NET 10 runtimes: NETCore=$netCoreVer, WindowsDesktop=$winDesktopVer"
+          "netcore=$netCoreVer" >> $env:GITHUB_OUTPUT
+          "windesktop=$winDesktopVer" >> $env:GITHUB_OUTPUT
+
+      - name: Restore dependencies (with NU1903/NU1904 audit enforcement)
         run: |
           dotnet restore src/FTPDX.Core/FTPDX.Core.csproj
           dotnet restore FTPDX.csproj
@@ -71,26 +84,32 @@ jobs:
       - name: Build lightweight portable single-file EXE (Framework-Dependent)
         run: dotnet publish FTPDX.csproj -c Release -r win-x64 -p:PublishSingleFile=true --self-contained false -o ./dist
 
-      - name: Build standalone portable single-file EXE (Self-Contained)
-        run: dotnet publish FTPDX.csproj -c Release -r win-x64 -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:EnableCompressionInSingleFile=true --self-contained true -o ./dist-standalone
+      - name: Build standalone portable single-file EXE (Self-Contained, latest .NET 10 patch)
+        run: dotnet publish FTPDX.csproj -c Release -r win-x64 -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:EnableCompressionInSingleFile=true -p:RuntimeFrameworkVersion=${{ steps.runtime_ver.outputs.netcore }} --self-contained true -o ./dist-standalone
 
-      - name: Package portable ZIP archives and build Installer Setup EXEs (with optional Authenticode signing)
+      - name: Package portable ZIP archives and build Installer Setup EXEs (with optional/enforced Authenticode signing)
         shell: pwsh
         env:
           WIN_SIGN_CERT_BASE64: ${{ secrets.WIN_SIGN_CERT_BASE64 }}
           WIN_SIGN_CERT_PASSWORD: ${{ secrets.WIN_SIGN_CERT_PASSWORD }}
           WIN_SIGN_TIMESTAMP_URL: ${{ secrets.WIN_SIGN_TIMESTAMP_URL }}
+          REQUIRE_PRODUCTION_SIGNING: ${{ vars.REQUIRE_PRODUCTION_SIGNING }}
+          EXPECTED_RUNTIME_VER: ${{ steps.runtime_ver.outputs.netcore }}
         run: |
           $ErrorActionPreference = 'Stop'
           Add-Type -AssemblyName System.IO.Compression.FileSystem
           New-Item -ItemType Directory -Force -Path ./release-assets | Out-Null
 
+          $requireSign = ($env:REQUIRE_PRODUCTION_SIGNING -eq 'true')
           $signPfxPath = $null
           $signtoolExe = $null
           if (-not [string]::IsNullOrWhiteSpace($env:WIN_SIGN_CERT_BASE64)) {
             $signPfxPath = Join-Path $env:RUNNER_TEMP 'ftpdx_win_sign.pfx'
             [System.IO.File]::WriteAllBytes($signPfxPath, [Convert]::FromBase64String($env:WIN_SIGN_CERT_BASE64))
             $signtoolExe = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe' -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
+            if (-not $signtoolExe) { throw "WIN_SIGN_CERT_BASE64 is configured, but signtool.exe was not found." }
+          } elseif ($requireSign) {
+            throw "REQUIRE_PRODUCTION_SIGNING=true, but WIN_SIGN_CERT_BASE64 secret is missing."
           }
 
           function Invoke-OptionalSign([string]$targetExe) {
@@ -98,10 +117,23 @@ jobs:
               $tsUrl = if ([string]::IsNullOrWhiteSpace($env:WIN_SIGN_TIMESTAMP_URL)) { 'http://timestamp.digicert.com' } else { $env:WIN_SIGN_TIMESTAMP_URL }
               & $signtoolExe sign /fd SHA256 /f $signPfxPath /p $env:WIN_SIGN_CERT_PASSWORD /tr $tsUrl /td SHA256 $targetExe
               if ($LASTEXITCODE -ne 0) { throw "signtool failed for $targetExe" }
+              $sig = Get-AuthenticodeSignature -LiteralPath $targetExe
+              Write-Host "Authenticode status for ${targetExe}: $($sig.Status)"
+              if ($sig.Status -ne 'Valid') { throw "Authenticode signature invalid for ${targetExe}: $($sig.Status) ($($sig.StatusMessage))" }
             }
           }
 
           try {
+            # Verify bundled .NET 10 runtime patch in standalone build matches latest SDK runtime
+            $standaloneDeps = Join-Path './obj/Release/net10.0-windows/win-x64' 'FTPDX.deps.json'
+            if (Test-Path -LiteralPath $standaloneDeps) {
+              $depsContent = Get-Content -LiteralPath $standaloneDeps -Raw
+              if (-not $depsContent.Contains("runtimepack.Microsoft.NETCore.App.Runtime.win-x64/$($env:EXPECTED_RUNTIME_VER)")) {
+                throw "Standalone FTPDX.deps.json did not bundle expected .NET runtime patch $($env:EXPECTED_RUNTIME_VER)"
+              }
+              Write-Host "Verified standalone FTPDX bundles Microsoft.NETCore.App $($env:EXPECTED_RUNTIME_VER)"
+            }
+
             Invoke-OptionalSign './dist/FTPDX.exe'
             Invoke-OptionalSign './dist-standalone/FTPDX.exe'
 
@@ -138,11 +170,11 @@ jobs:
             if (Test-Path -LiteralPath $standaloneZip) { Remove-Item -LiteralPath $standaloneZip -Force }
             [System.IO.Compression.ZipFile]::CreateFromDirectory((Resolve-Path ./stage-standalone).Path, $standaloneZip, [System.IO.Compression.CompressionLevel]::Optimal, $false)
 
-            # 4. Standalone Setup Installer EXE (Self-Contained, zero .NET prerequisites)
+            # 4. Standalone Setup Installer EXE (Self-Contained, latest .NET 10 patch, zero prerequisites)
             Copy-Item -LiteralPath $standaloneZip -Destination ./installer/payload.zip -Force
             if (Test-Path ./installer/obj) { Remove-Item ./installer/obj -Recurse -Force }
             if (Test-Path ./installer/bin) { Remove-Item ./installer/bin -Recurse -Force }
-            dotnet publish installer/FTPDX.Setup.csproj -c Release -r win-x64 -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:EnableCompressionInSingleFile=true --self-contained true -o ./dist-installer-standalone
+            dotnet publish installer/FTPDX.Setup.csproj -c Release -r win-x64 -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:EnableCompressionInSingleFile=true -p:RuntimeFrameworkVersion=$($env:EXPECTED_RUNTIME_VER) --self-contained true -o ./dist-installer-standalone
             if ($LASTEXITCODE -ne 0) { throw "Standalone installer publish failed" }
             Copy-Item ./dist-installer-standalone/FTPDX_Setup.exe ./release-assets/FTPDX-Setup-win-x64-standalone.exe -Force
             Invoke-OptionalSign './release-assets/FTPDX-Setup-win-x64-standalone.exe'
@@ -173,7 +205,7 @@ jobs:
         with:
           dotnet-version: '10.0.x'
 
-      - name: Publish & Package macOS .app / .dmg (arm64 and x64, with optional Developer ID signing & notarization)
+      - name: Publish & Package macOS .app / .dmg (arm64 and x64, latest .NET 10 patch + entitlements signing)
         shell: bash
         env:
           APPLE_CERT_BASE64: ${{ secrets.APPLE_CERT_BASE64 }}
@@ -182,9 +214,17 @@ jobs:
           APPLE_NOTARY_APPLE_ID: ${{ secrets.APPLE_NOTARY_APPLE_ID }}
           APPLE_NOTARY_TEAM_ID: ${{ secrets.APPLE_NOTARY_TEAM_ID }}
           APPLE_NOTARY_PASSWORD: ${{ secrets.APPLE_NOTARY_PASSWORD }}
+          REQUIRE_PRODUCTION_SIGNING: ${{ vars.REQUIRE_PRODUCTION_SIGNING }}
         run: |
           set -euo pipefail
           mkdir -p ./release-assets
+
+          LATEST_NETCORE_VER="$(dotnet --list-runtimes | awk '/^Microsoft\.NETCore\.App 10\.0\./ {print $2}' | sort -V | tail -n 1)"
+          if [[ -z "${LATEST_NETCORE_VER}" ]]; then
+            echo "ERROR: Could not detect installed Microsoft.NETCore.App 10.0.x runtime" >&2
+            exit 1
+          fi
+          echo "Detected latest .NET 10 runtime on macOS: ${LATEST_NETCORE_VER}"
 
           SIGN_KEYCHAIN=""
           if [[ -n "${APPLE_CERT_BASE64:-}" && -n "${APPLE_SIGNING_IDENTITY:-}" ]]; then
@@ -198,6 +238,9 @@ jobs:
             security list-keychain -d user -s "${SIGN_KEYCHAIN}"
             security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "ftpdx-ci-temp" "${SIGN_KEYCHAIN}"
             rm -f "${CERT_P12}"
+          elif [[ "${REQUIRE_PRODUCTION_SIGNING:-}" == "true" ]]; then
+            echo "ERROR: REQUIRE_PRODUCTION_SIGNING=true, but Apple Developer ID signing secrets are missing." >&2
+            exit 1
           fi
 
           for RID in osx-arm64 osx-x64; do
@@ -207,7 +250,16 @@ jobs:
             APP_DIR="${STAGE_DIR}/FTPDX.app"
 
             dotnet publish src/FTPDX.Desktop/FTPDX.Desktop.csproj \
-              -c Release -r "${RID}" --self-contained true -o "${PUB_DIR}"
+              -c Release -r "${RID}" --self-contained true \
+              -p:RuntimeFrameworkVersion="${LATEST_NETCORE_VER}" \
+              -o "${PUB_DIR}"
+
+            # Verify bundled .NET 10 runtime patch version matches SDK latest
+            if ! grep -q "runtimepack.Microsoft.NETCore.App.Runtime.${RID}/${LATEST_NETCORE_VER}" "${PUB_DIR}/FTPDX.deps.json"; then
+              echo "ERROR: ${RID} FTPDX.deps.json did not bundle expected runtime ${LATEST_NETCORE_VER}" >&2
+              exit 1
+            fi
+            echo "Verified ${RID} bundles Microsoft.NETCore.App ${LATEST_NETCORE_VER}"
 
             rm -rf "${STAGE_DIR}"
             mkdir -p "${APP_DIR}/Contents/MacOS" "${APP_DIR}/Contents/Resources"
@@ -217,7 +269,11 @@ jobs:
             chmod +x "${APP_DIR}/Contents/MacOS/FTPDX"
 
             if [[ -n "${SIGN_KEYCHAIN}" ]]; then
-              codesign --force --deep --options runtime --timestamp --sign "${APPLE_SIGNING_IDENTITY}" "${APP_DIR}"
+              # Inside-out Hardened Runtime signing with .NET JIT entitlements (no deprecated --deep)
+              find "${APP_DIR}/Contents/MacOS" -type f \( -name "*.dylib" -o -name "*.so" -o -name "createdump" \) -print0 | \
+                xargs -0 -I{} codesign --force --options runtime --entitlements ./packaging/macos/entitlements.plist --timestamp --sign "${APPLE_SIGNING_IDENTITY}" "{}"
+              codesign --force --options runtime --entitlements ./packaging/macos/entitlements.plist --timestamp --sign "${APPLE_SIGNING_IDENTITY}" "${APP_DIR}/Contents/MacOS/FTPDX"
+              codesign --force --options runtime --entitlements ./packaging/macos/entitlements.plist --timestamp --sign "${APPLE_SIGNING_IDENTITY}" "${APP_DIR}"
               codesign --verify --deep --strict --verbose=2 "${APP_DIR}"
             fi
 
@@ -235,6 +291,10 @@ jobs:
                   --password "${APPLE_NOTARY_PASSWORD}" \
                   --wait
                 xcrun stapler staple "${DMG_PATH}"
+                xcrun stapler validate "${DMG_PATH}"
+              elif [[ "${REQUIRE_PRODUCTION_SIGNING:-}" == "true" ]]; then
+                echo "ERROR: REQUIRE_PRODUCTION_SIGNING=true, but Apple Notarization secrets are missing." >&2
+                exit 1
               fi
             fi
           done
@@ -264,22 +324,31 @@ jobs:
         with:
           dotnet-version: '10.0.x'
 
-      - name: Publish & Package Linux x64 (.tar.gz and .deb)
+      - name: Publish, Package & Verify Linux x64 (.tar.gz and .deb, latest .NET 10 patch)
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p ./release-assets
 
+          LATEST_NETCORE_VER="$(dotnet --list-runtimes | awk '/^Microsoft\.NETCore\.App 10\.0\./ {print $2}' | sort -V | tail -n 1)"
+          if [[ -z "${LATEST_NETCORE_VER}" ]]; then
+            echo "ERROR: Could not detect installed Microsoft.NETCore.App 10.0.x runtime" >&2
+            exit 1
+          fi
+          echo "Detected latest .NET 10 runtime on Linux: ${LATEST_NETCORE_VER}"
+
           dotnet publish src/FTPDX.Desktop/FTPDX.Desktop.csproj \
-            -c Release -r linux-x64 --self-contained true -o ./dist-linux-x64
+            -c Release -r linux-x64 --self-contained true \
+            -p:RuntimeFrameworkVersion="${LATEST_NETCORE_VER}" \
+            -o ./dist-linux-x64
           chmod +x ./dist-linux-x64/FTPDX
 
-          # Inspect native shared library dependencies for audit visibility
-          ldd ./dist-linux-x64/FTPDX || true
-          for so in ./dist-linux-x64/*.so; do
-            echo "--- ldd ${so} ---"
-            ldd "${so}" || true
-          done
+          # Verify bundled .NET 10 runtime patch version matches SDK latest
+          if ! grep -q "runtimepack.Microsoft.NETCore.App.Runtime.linux-x64/${LATEST_NETCORE_VER}" "./dist-linux-x64/FTPDX.deps.json"; then
+            echo "ERROR: linux-x64 FTPDX.deps.json did not bundle expected runtime ${LATEST_NETCORE_VER}" >&2
+            exit 1
+          fi
+          echo "Verified linux-x64 bundles Microsoft.NETCore.App ${LATEST_NETCORE_VER}"
 
           # 1. Portable tar.gz
           rm -rf ./stage-linux-tar
@@ -288,7 +357,7 @@ jobs:
           cp ./LICENSE ./THIRD_PARTY_NOTICES.md ./README.txt ./README.en.txt ./packaging/linux/ftpdx.desktop ./stage-linux-tar/ftpdx/
           tar -czf ./release-assets/FTPDX-linux-x64.tar.gz -C ./stage-linux-tar ftpdx
 
-          # 2. Debian / Ubuntu .deb package with explicit runtime library Depends
+          # 2. Debian / Ubuntu .deb package with complete runtime library Depends (ICU, OpenSSL, zlib, ca-certificates, X11, fontconfig)
           rm -rf ./stage-linux-deb
           mkdir -p ./stage-linux-deb/DEBIAN
           mkdir -p ./stage-linux-deb/opt/ftpdx
@@ -301,11 +370,11 @@ jobs:
 
           printf '%s\n' \
             'Package: ftpdx' \
-            'Version: 1.1.2' \
+            'Version: 1.1.3' \
             'Section: net' \
             'Priority: optional' \
             'Architecture: amd64' \
-            'Depends: libc6, libgcc-s1, libstdc++6, libfontconfig1, libx11-6, libice6, libsm6' \
+            'Depends: libc6, libgcc-s1, libstdc++6, zlib1g, ca-certificates, libicu76 | libicu74 | libicu72 | libicu70 | libicu67 | libicu66, libssl3t64 | libssl3 | libssl1.1, libfontconfig1, libx11-6, libice6, libsm6' \
             'Maintainer: salessystem-inc <https://ftpdx.jp/>' \
             'Description: Lightweight, high-speed, resilient parallel FTP/FTPS/SFTP/WebDAV/Amazon S3 client' \
             > ./stage-linux-deb/DEBIAN/control
@@ -314,6 +383,24 @@ jobs:
           dpkg-deb --root-owner-group --build ./stage-linux-deb ./release-assets/FTPDX-linux-x64.deb
           dpkg-deb --info ./release-assets/FTPDX-linux-x64.deb
           test -s ./release-assets/FTPDX-linux-x64.tar.gz
+
+          # 3. Clean install verification via apt-get and strict ldd shared-library verification
+          sudo apt-get update
+          sudo apt-get install -y ./release-assets/FTPDX-linux-x64.deb
+          test -x /usr/bin/ftpdx
+          MISSING_DEPS=0
+          for bin in /opt/ftpdx/FTPDX /opt/ftpdx/*.so; do
+            echo "--- ldd ${bin} ---"
+            OUT="$(ldd "${bin}")"
+            echo "${OUT}"
+            if echo "${OUT}" | grep -q "not found"; then
+              echo "ERROR: Missing shared library dependency in ${bin}" >&2
+              MISSING_DEPS=1
+            fi
+          done
+          if [[ "${MISSING_DEPS}" -ne 0 ]]; then
+            exit 1
+          fi
 
       - name: Upload Linux Build Artifacts
         uses: actions/upload-artifact@v6

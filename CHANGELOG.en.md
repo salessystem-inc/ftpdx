@@ -1,3 +1,23 @@
+## [v1.1.3] - 2026-12-09 (All 2 P1 + 9 P2 Fixes: Legacy Key Migration Safety, Avalonia 11.3.23 CVE Fix & .NET 10 Patch Verification)
+
+### Security & Critical Fixes (All 2 P1 Findings)
+- **[P1-01] Eliminated legacy master-key overwrite paths during macOS/Linux migration (`PlatformServices.cs`)**:
+  - Separated keyring lookup into 4 states (`Found`, `NotFound`, `NotInstalled`, `ErrorOrLocked`); macOS treats only `ErrSecItemNotFound (-25300)` as absent, and Linux cross-checks `secret-tool search --all` before assuming absence.
+  - Failed closed on unreadable/corrupt `.master.meta`, locked keyrings, or D-Bus/Keychain errors; on duplicate races (`ErrSecDuplicateItem -25299` or pre-store detection), re-fetches and adopts the existing key without ever overwriting it.
+- **[P1-02] Unified Windows installer `WFO1000` fixes (14 `DesignerSerializationVisibility.Hidden` annotations) and CI exit-code checks in the single release source tree**.
+
+### Fixed & Improved (All 9 P2 Findings)
+- **[P2-01]** Upgraded Avalonia UI from `11.1.3` to **`11.3.23`** (bringing `Tmds.DBus.Protocol >= 0.21.3` to fix `NU1903` / CVE-2026-39959) and enforced `NuGetAudit=true`, `NuGetAuditLevel=high`, and `WarningsAsErrors` (`NU1903;NU1904`) across all 4 app/core projects.
+- **[P2-02]** Enabled `TargetLatestRuntimePatch=true`, passed the runner's latest installed `Microsoft.NETCore.App` 10.0.x patch via `-p:RuntimeFrameworkVersion`, and verified bundled runtime versions in `FTPDX.deps.json` across Windows, macOS, and Linux self-contained builds.
+- **[P2-03]** Moved bookmark password & S3 token encryption inside the `try/catch` block in `MainWindow.SaveCurrentBookmarkAsync` so locked keyrings never leak unhandled exceptions.
+- **[P2-04]** Updated `CaptureLocalSelectionTargets` for case-sensitive volumes and added `SeparateCaseOnlyUploadCollisions` to detect and block colliding case-only upload targets (`/dir/App.js` vs `/dir/app.js`) across preview, upload, and prepared-job execution for non-S3 protocols.
+- **[P2-05]** Guarded `ConnectAsync` and `DisconnectAsync` against overlapping invocations and synchronized toolbar, menu, and macOS `NativeMenu` enabled states.
+- **[P2-06]** Declared complete Linux `.deb` runtime `Depends` (ICU, OpenSSL, zlib, ca-certificates, X11, fontconfig), added strict `ldd` failure enforcement, and verified clean `apt-get install ./FTPDX-linux-x64.deb` in CI.
+- **[P2-07]** Added `packaging/macos/entitlements.plist` (.NET JIT Hardened Runtime entitlements), switched to inside-out `codesign` (without deprecated `--deep`), added Windows `Get-AuthenticodeSignature` checks, and added an optional `REQUIRE_PRODUCTION_SIGNING=true` CI gate.
+- **[P2-08]** Shared plan-scoped `DirectoryEntryLookupCache` across `ScanRecursiveAsync`, `BuildDownloadPreviewAsync`, `DownloadFilteredAsync`, and `RetryFailedItemsAsync` while preserving live disk checks at commit time.
+- **[P2-09]** Updated `packaging/macos/Info.plist` `LSMinimumSystemVersion` to `14.0` (macOS 14+ per .NET 10 support policy) and aligned all `docs/` and `README*` files to `.NET 10 LTS`.
+- **[Tests]** Added 5 `[Fact]` tests in `PlatformServicesTests.cs` (361 total cases: 325 Core on 3 OSes + 36 Windows).
+
 ## [v1.1.2] - 2026-12-09 (All 3 P1 + 14 P2 Audit Fixes, .NET 10 LTS Migration & Production Hardening)
 
 ### Security & Critical Fixes (All 3 P1 Findings)

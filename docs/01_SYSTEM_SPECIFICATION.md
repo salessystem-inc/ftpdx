@@ -5,7 +5,7 @@
 # FTPDX システム全体仕様書
 
 - **プロダクト名**: FTPDX
-- **バージョン**: v1.1.2
+- **バージョン**: v1.1.3
 - **作成者**: salessystem-inc
 - **公式サイト**: https://ftpdx.jp/
 - **リポジトリ**: https://github.com/salessystem-inc/ftpdx
@@ -30,15 +30,15 @@
 
 | 項目 | 仕様 |
 |---|---|
-| 開発言語 | C# 12 (.NET 8) |
-| フレームワーク | .NET 8 Windows Desktop (`net8.0-windows`, WinForms) |
+| 開発言語 | C# 14 (.NET 10 LTS) |
+| フレームワーク | .NET 10 LTS (`net10.0-windows` WinForms / `net10.0` Avalonia UI 11.3.23 for macOS 14+ & Linux) |
 | FTP/FTPS 通信ライブラリ | FluentFTP 52.1.0 |
 | パスワード暗号化 | `System.Security.Cryptography.ProtectedData` 8.0.0 (Windows DPAPI) / FFFTP互換 AES-256-CBC (0C) |
 | 文字コードサポート | UTF-8 + `System.Text.Encoding.CodePages` 8.0.0 (Shift_JIS 等レガシー対応) |
 | 多言語アーキテクチャ | 組込 `ja` / `en` + 外部 JSON 言語パック (`lang\*.json` / `%AppData%\FTPDX\lang\*.json`) |
-| ビルド方式 | `.bat` 1回実行による OS自動判別・.NET 8 SDK自動導入・単一 `.exe` 生成 |
+| ビルド方式 | `.bat` 1回実行による OS自動判別・.NET 10 SDK自動導入・単一 `.exe` 生成 |
 | CI/CD 自動配布 | GitHub Actions (`windows-latest`) による自動ビルド・タグリリース |
-| 配布形態 | ポータブル版（`dist\FTPDX.exe` / `dist-standalone\FTPDX.exe`）および Windows インストーラー版（`dist-installer\FTPDX_Setup_v1.1.2.exe` / `dist-installer-standalone\FTPDX_Setup_v1.1.2_standalone.exe`） |
+| 配布形態 | ポータブル版（`dist\FTPDX.exe` / `dist-standalone\FTPDX.exe`）および Windows インストーラー版（`dist-installer\FTPDX_Setup_v1.1.3.exe` / `dist-installer-standalone\FTPDX_Setup_v1.1.3_standalone.exe`） |
 
 ---
 
@@ -147,7 +147,7 @@ ftpdx/
   "code": "ko",
   "name": "한국어",
   "author": "Contributor Name",
-  "version": "1.1.2",
+  "version": "1.1.3",
   "strings": {
     "menu.conn": "연결(&C)"
   }

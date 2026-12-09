@@ -527,10 +527,31 @@ public sealed class UnixAesGcmSecretProtector : ISecretProtector
     private string? _cachedKeyDir;
     private string? _masterPassword;
 
+    internal enum KeyringLookupStatus
+    {
+        Found,
+        NotFound,
+        NotInstalled,
+        ErrorOrLocked
+    }
+
+    internal readonly record struct KeyringLookupResult(KeyringLookupStatus Status, byte[]? Key = null, string Detail = "");
+
+    internal enum KeyringStoreStatus
+    {
+        Stored,
+        AlreadyExisted,
+        Error
+    }
+
+    internal readonly record struct KeyringStoreResult(KeyringStoreStatus Status, byte[]? EffectiveKey = null, string Detail = "");
+
     internal string? KeyDirectoryOverrideForTest { get; set; }
     internal bool DisableOsKeyringForTest { get; set; }
     internal Func<byte[]?>? TestKeyringLoadOverride { get; set; }
     internal Func<byte[], bool>? TestKeyringStoreOverride { get; set; }
+    internal Func<KeyringLookupResult>? TestKeyringLookupDetailedOverride { get; set; }
+    internal Func<byte[], KeyringStoreResult>? TestKeyringStoreDetailedOverride { get; set; }
     internal string? TestKeyringSourceCodeOverride { get; set; }
 
     public void ConfigureMasterPassword(string? password)
@@ -722,20 +743,22 @@ public sealed class UnixAesGcmSecretProtector : ISecretProtector
     private (byte[] Key, string Source, string KeyId) LoadOrInitializePersistentMasterKeyLocked(string keyDir)
     {
         string metaPath = Path.Combine(keyDir, ".master.meta");
-        MasterKeyMeta? meta = TryReadMetaUnlocked(metaPath);
+        // P1-01 (v1.1.3): .master.meta が存在するのに読み取れない・破損している場合は「未作成」と扱わず即座に安全停止する
+        MasterKeyMeta? meta = ReadMetaOrThrowIfCorruptUnlocked(metaPath);
 
         // 1) 既にメタデータで鍵ソースが確定している場合は、必ず同一ソースを優先（無言切替を禁止）
         if (meta != null && !string.IsNullOrWhiteSpace(meta.Source))
         {
             if (meta.Source is SourceKeychain or SourceSecretService)
             {
-                byte[]? existingKr = TryLoadExistingKeyringKey();
-                if (existingKr != null && (string.IsNullOrEmpty(meta.KeyId) || string.Equals(ComputeKeyId(existingKr), meta.KeyId, StringComparison.OrdinalIgnoreCase)))
+                var krLookup = LookupKeyringKeyDetailed();
+                if (krLookup.Status == KeyringLookupStatus.Found && krLookup.Key != null &&
+                    (string.IsNullOrEmpty(meta.KeyId) || string.Equals(ComputeKeyId(krLookup.Key), meta.KeyId, StringComparison.OrdinalIgnoreCase)))
                 {
-                    return (existingKr, meta.Source, ComputeKeyId(existingKr));
+                    return (krLookup.Key, meta.Source, ComputeKeyId(krLookup.Key));
                 }
                 throw new InvalidOperationException(
-                    $"OS キーリング ({meta.Source}) に保存済みのマスター鍵 (ID={meta.KeyId}) を読み込めませんでした。キーリングのロック解除状態を確認してください。");
+                    $"OS キーリング ({meta.Source}) に保存済みのマスター鍵 (ID={meta.KeyId}) を読み込めませんでした ({krLookup.Status}: {krLookup.Detail})。キーリングのロック解除状態を確認してください。");
             }
 
             if (meta.Source == SourceKeyFile)
@@ -748,42 +771,66 @@ public sealed class UnixAesGcmSecretProtector : ISecretProtector
                 throw new InvalidOperationException(
                     $"保存済みのマスター鍵ファイル (ID={meta.KeyId}) を読み込めませんでした。既存認証情報保護のため新規鍵の上書き生成を中止しました。");
             }
+
+            throw new InvalidDataException($"マスター鍵メタデータのソース指定が不正です ({meta.Source})。既存認証情報保護のため鍵生成を中止しました。");
         }
 
-        // 2) メタ未作成の既存環境（v1.0.0〜v1.1.1 移行）: 既存鍵があれば新規生成せず引き継ぐ
-        byte[]? existingFile = TryReadExistingPrivateKeyFile(keyDir);
-        if (existingFile != null)
+        // 2) メタ未作成の既存環境（v1.0.0〜v1.1.1 移行）: 既存 .master.key があれば確認（破損時は安全停止）
+        string keyFilePath = Path.Combine(keyDir, ".master.key");
+        if (File.Exists(keyFilePath))
         {
+            byte[]? existingFile = TryReadExistingPrivateKeyFile(keyDir);
+            if (existingFile == null)
+            {
+                throw new InvalidDataException($"既存のマスター鍵ファイル ({keyFilePath}) を読み込めないため、新規鍵の生成・上書きを中止しました。");
+            }
             string kid = ComputeKeyId(existingFile);
             SaveMetaAtomicUnlocked(metaPath, SourceKeyFile, kid);
             return (existingFile, SourceKeyFile, kid);
         }
 
         bool canUseKeyring = !DisableOsKeyringForTest &&
-            (TestKeyringLoadOverride != null || string.IsNullOrWhiteSpace(KeyDirectoryOverrideForTest));
+            (TestKeyringLookupDetailedOverride != null || TestKeyringLoadOverride != null || string.IsNullOrWhiteSpace(KeyDirectoryOverrideForTest));
         if (canUseKeyring)
         {
-            byte[]? existingKr = TryLoadExistingKeyringKey();
-            if (existingKr != null)
+            // P1-01 (v1.1.3): キーリングの「不存在 (NotFound)」と「取得失敗／ロック (ErrorOrLocked)」を厳密分離する
+            var krLookup = LookupKeyringKeyDetailed();
+            if (krLookup.Status == KeyringLookupStatus.Found && krLookup.Key != null)
             {
                 string src = ResolveOsKeyringSourceCode();
-                string kid = ComputeKeyId(existingKr);
+                string kid = ComputeKeyId(krLookup.Key);
                 SaveMetaAtomicUnlocked(metaPath, src, kid);
-                return (existingKr, src, kid);
+                return (krLookup.Key, src, kid);
             }
 
-            // 初回生成: OS キーリングへ格納し、再読込確認後にメタを確定
-            byte[] created = RandomNumberGenerator.GetBytes(KeySize);
-            if (TryStoreKeyringKey(created))
+            if (krLookup.Status == KeyringLookupStatus.ErrorOrLocked)
             {
-                string src = ResolveOsKeyringSourceCode();
-                string kid = ComputeKeyId(created);
-                SaveMetaAtomicUnlocked(metaPath, src, kid);
-                return (created, src, kid);
+                // 既存の認証鍵がキーリング内に存在する可能性があるため、絶対に新規鍵を保存・上書きしない
+                throw new InvalidOperationException(
+                    $"OS キーリングの状態確認に失敗したため、既存の認証鍵を上書き保護する目的で保存を中止しました ({krLookup.Detail})。キーリングをロック解除してから再試行してください。");
             }
+
+            if (krLookup.Status == KeyringLookupStatus.NotFound)
+            {
+                // 確認済み不存在のみ新規生成を許可。重複競合 (AlreadyExisted) 時は上書きせず既存鍵を再取得する
+                byte[] created = RandomNumberGenerator.GetBytes(KeySize);
+                var storeRes = StoreKeyringKeyIfAbsentDetailed(created);
+                if (storeRes.Status is KeyringStoreStatus.Stored or KeyringStoreStatus.AlreadyExisted && storeRes.EffectiveKey != null)
+                {
+                    string src = ResolveOsKeyringSourceCode();
+                    string kid = ComputeKeyId(storeRes.EffectiveKey);
+                    SaveMetaAtomicUnlocked(metaPath, src, kid);
+                    return (storeRes.EffectiveKey, src, kid);
+                }
+
+                throw new InvalidOperationException(
+                    $"OS キーリングへのマスター鍵登録に失敗しました ({storeRes.Detail})。既存の認証情報保護のためローカル鍵ファイルへの無言切替を中止しました。");
+            }
+
+            // KeyringLookupStatus.NotInstalled の場合のみ、キーリング非導入のヘッドレス環境として 0600 鍵ファイルへ安全フォールバック
         }
 
-        // 3) OS キーリング不在環境: 排他ロック内で 0600 鍵ファイルを初回生成（既存上書き禁止）
+        // 3) OS キーリング非導入環境（またはテストで無効化時）: 排他ロック内で 0600 鍵ファイルを初回生成（既存上書き禁止）
         byte[] fileKey = CreatePrivateKeyFileIfAbsentLocked(keyDir);
         string fileKid = ComputeKeyId(fileKey);
         SaveMetaAtomicUnlocked(metaPath, SourceKeyFile, fileKid);
@@ -811,8 +858,8 @@ public sealed class UnixAesGcmSecretProtector : ISecretProtector
                 : null,
             SourceKeyFile => TryReadExistingPrivateKeyFile(keyDir),
             SourceKeychain or SourceSecretService => (!DisableOsKeyringForTest &&
-                (TestKeyringLoadOverride != null || string.IsNullOrWhiteSpace(KeyDirectoryOverrideForTest)))
-                ? TryLoadExistingKeyringKey()
+                (TestKeyringLookupDetailedOverride != null || TestKeyringLoadOverride != null || string.IsNullOrWhiteSpace(KeyDirectoryOverrideForTest)))
+                ? (LookupKeyringKeyDetailed() is { Status: KeyringLookupStatus.Found, Key: { } foundKr } ? foundKr : null)
                 : null,
             _ => null
         };
@@ -834,26 +881,37 @@ public sealed class UnixAesGcmSecretProtector : ISecretProtector
             byte[]? pwKey = TryDeriveExistingPasswordKey(keyDir, _masterPassword!);
             if (pwKey != null) yield return pwKey;
         }
-        if (!DisableOsKeyringForTest && (TestKeyringLoadOverride != null || string.IsNullOrWhiteSpace(KeyDirectoryOverrideForTest)))
+        if (!DisableOsKeyringForTest && (TestKeyringLookupDetailedOverride != null || TestKeyringLoadOverride != null || string.IsNullOrWhiteSpace(KeyDirectoryOverrideForTest)))
         {
-            byte[]? krKey = TryLoadExistingKeyringKey();
-            if (krKey != null) yield return krKey;
+            var kr = LookupKeyringKeyDetailed();
+            if (kr.Status == KeyringLookupStatus.Found && kr.Key != null) yield return kr.Key;
         }
         byte[]? fileKey = TryReadExistingPrivateKeyFile(keyDir);
         if (fileKey != null) yield return fileKey;
     }
 
-    private static MasterKeyMeta? TryReadMetaUnlocked(string metaPath)
+    private static MasterKeyMeta? ReadMetaOrThrowIfCorruptUnlocked(string metaPath)
     {
+        if (!File.Exists(metaPath)) return null;
         try
         {
-            if (!File.Exists(metaPath)) return null;
             string json = File.ReadAllText(metaPath, Encoding.UTF8);
-            return JsonSerializer.Deserialize<MasterKeyMeta>(json);
+            var parsed = JsonSerializer.Deserialize<MasterKeyMeta>(json);
+            if (parsed == null || string.IsNullOrWhiteSpace(parsed.Source))
+            {
+                throw new InvalidDataException($"マスター鍵メタデータ ({metaPath}) の内容が空または不正です。");
+            }
+            return parsed;
         }
-        catch
+        catch (InvalidDataException)
         {
-            return null;
+            throw;
+        }
+        catch (Exception ex)
+        {
+            throw new InvalidDataException(
+                $"マスター鍵メタデータ ({metaPath}) を読み取れないため、既存の認証鍵保護のため処理を中止しました: {ex.Message}",
+                ex);
         }
     }
 
@@ -972,55 +1030,138 @@ public sealed class UnixAesGcmSecretProtector : ISecretProtector
         return newKey;
     }
 
-    private byte[]? TryLoadExistingKeyringKey()
+    private KeyringLookupResult LookupKeyringKeyDetailed()
     {
-        if (TestKeyringLoadOverride != null) return TestKeyringLoadOverride();
+        if (TestKeyringLookupDetailedOverride != null)
+        {
+            return TestKeyringLookupDetailedOverride();
+        }
+        if (TestKeyringLoadOverride != null)
+        {
+            byte[]? legacy = TestKeyringLoadOverride();
+            return legacy != null
+                ? new KeyringLookupResult(KeyringLookupStatus.Found, legacy)
+                : new KeyringLookupResult(KeyringLookupStatus.NotFound);
+        }
 
         if (OperatingSystem.IsMacOS())
         {
-            return MacOsNativeKeychain.TryFindMasterKey();
+            return MacOsNativeKeychain.FindMasterKeyDetailed();
         }
 
         if (OperatingSystem.IsLinux())
         {
-            string? existing = TryRunCommandBounded("secret-tool", new[] { "lookup", "application", "ftpdx", "purpose", "masterkey" }, null, 3000);
-            if (!string.IsNullOrWhiteSpace(existing))
+            return LookupLinuxSecretServiceDetailed();
+        }
+
+        return new KeyringLookupResult(KeyringLookupStatus.NotInstalled, null, "No OS keyring on this platform");
+    }
+
+    private KeyringStoreResult StoreKeyringKeyIfAbsentDetailed(byte[] key)
+    {
+        if (TestKeyringStoreDetailedOverride != null)
+        {
+            return TestKeyringStoreDetailedOverride(key);
+        }
+        if (TestKeyringStoreOverride != null)
+        {
+            return TestKeyringStoreOverride(key)
+                ? new KeyringStoreResult(KeyringStoreStatus.Stored, key)
+                : new KeyringStoreResult(KeyringStoreStatus.Error, null, "Test store override returned false");
+        }
+
+        if (OperatingSystem.IsMacOS())
+        {
+            return MacOsNativeKeychain.AddMasterKeyIfAbsentDetailed(key);
+        }
+
+        if (OperatingSystem.IsLinux())
+        {
+            // P1-01 (v1.1.3): Linux secret-tool store は既存属性を上書きするため、保存直前に再度 lookup + search で不存在を確認する
+            var preCheck = LookupLinuxSecretServiceDetailed();
+            if (preCheck.Status == KeyringLookupStatus.Found && preCheck.Key != null)
             {
-                try
+                return new KeyringStoreResult(KeyringStoreStatus.AlreadyExisted, preCheck.Key);
+            }
+            if (preCheck.Status != KeyringLookupStatus.NotFound)
+            {
+                return new KeyringStoreResult(KeyringStoreStatus.Error, null, preCheck.Detail);
+            }
+
+            string hex = Convert.ToHexString(key);
+            var storeCmd = TryRunCommandDetailed("secret-tool", new[] { "store", "--label=FTPDX Master Key", "application", "ftpdx", "purpose", "masterkey" }, hex, 3000);
+            if (!storeCmd.Started || storeCmd.TimedOut || storeCmd.ExitCode != 0)
+            {
+                return new KeyringStoreResult(KeyringStoreStatus.Error, null, $"secret-tool store failed (exit={storeCmd.ExitCode}, timedOut={storeCmd.TimedOut}, err={storeCmd.StdErr.Trim()})");
+            }
+            return new KeyringStoreResult(KeyringStoreStatus.Stored, key);
+        }
+
+        return new KeyringStoreResult(KeyringStoreStatus.Error, null, "Unsupported platform for keyring store");
+    }
+
+    private static KeyringLookupResult LookupLinuxSecretServiceDetailed()
+    {
+        var cmd = TryRunCommandDetailed("secret-tool", new[] { "lookup", "application", "ftpdx", "purpose", "masterkey" }, null, 3000);
+        if (cmd.BinaryMissing)
+        {
+            return new KeyringLookupResult(KeyringLookupStatus.NotInstalled, null, "secret-tool not installed");
+        }
+        if (!cmd.Started || cmd.TimedOut)
+        {
+            return new KeyringLookupResult(KeyringLookupStatus.ErrorOrLocked, null, "secret-tool lookup timed out or failed to start");
+        }
+
+        string trimmedOut = cmd.StdOut.Trim();
+        if (cmd.ExitCode == 0 && !string.IsNullOrEmpty(trimmedOut))
+        {
+            try
+            {
+                byte[] parsed = Convert.FromHexString(trimmedOut);
+                if (parsed.Length == KeySize)
                 {
-                    byte[] parsed = Convert.FromHexString(existing.Trim());
-                    if (parsed.Length == KeySize) return parsed;
+                    return new KeyringLookupResult(KeyringLookupStatus.Found, parsed);
                 }
-                catch { }
+            }
+            catch { }
+            return new KeyringLookupResult(KeyringLookupStatus.ErrorOrLocked, null, "Existing secret-tool entry has unexpected format");
+        }
+
+        // secret-tool lookup がエラーメッセージを出力した場合はロック／D-Bus 障害とみなし、絶対に不存在と断定しない
+        if (!string.IsNullOrWhiteSpace(cmd.StdErr))
+        {
+            return new KeyringLookupResult(KeyringLookupStatus.ErrorOrLocked, null, $"secret-tool error: {cmd.StdErr.Trim()}");
+        }
+
+        // ExitCode 0 (空出力) または ExitCode 1 (stderr 空) の場合、search --all でロック中エントリの存在有無を追加検証する
+        if (cmd.ExitCode is 0 or 1)
+        {
+            var searchCmd = TryRunCommandDetailed("secret-tool", new[] { "search", "--all", "application", "ftpdx", "purpose", "masterkey" }, null, 3000);
+            if (!searchCmd.Started || searchCmd.TimedOut)
+            {
+                return new KeyringLookupResult(KeyringLookupStatus.ErrorOrLocked, null, "secret-tool search timed out");
+            }
+            if (!string.IsNullOrWhiteSpace(searchCmd.StdErr))
+            {
+                return new KeyringLookupResult(KeyringLookupStatus.ErrorOrLocked, null, $"secret-tool search error: {searchCmd.StdErr.Trim()}");
+            }
+            if (searchCmd.ExitCode == 0 && !string.IsNullOrWhiteSpace(searchCmd.StdOut))
+            {
+                // エントリ自体は存在するのに lookup で取り出せなかった（ロック等） -> 上書き禁止
+                return new KeyringLookupResult(KeyringLookupStatus.ErrorOrLocked, null, "Existing masterkey item detected in keyring but could not be unlocked");
+            }
+            if (searchCmd.ExitCode is 0 or 1)
+            {
+                return new KeyringLookupResult(KeyringLookupStatus.NotFound, null, "Confirmed absent in Secret Service");
             }
         }
 
-        return null;
+        return new KeyringLookupResult(KeyringLookupStatus.ErrorOrLocked, null, $"secret-tool lookup exited with code {cmd.ExitCode}");
     }
 
-    private bool TryStoreKeyringKey(byte[] key)
-    {
-        if (TestKeyringStoreOverride != null) return TestKeyringStoreOverride(key);
+    internal readonly record struct BoundedCommandResult(bool Started, bool BinaryMissing, bool TimedOut, int ExitCode, string StdOut, string StdErr);
 
-        if (OperatingSystem.IsMacOS())
-        {
-            return MacOsNativeKeychain.TryStoreMasterKey(key);
-        }
-
-        if (OperatingSystem.IsLinux())
-        {
-            string hex = Convert.ToHexString(key);
-            return TryRunCommandBounded("secret-tool", new[] { "store", "--label=FTPDX Master Key", "application", "ftpdx", "purpose", "masterkey" }, hex, 3000) != null;
-        }
-
-        return false;
-    }
-
-    /// <summary>
-    /// P2-07 (v1.1.2): stdout / stderr 読み取りとプロセス終了待機を含めた呼び出し全体に単一のタイムアウト期限を適用する。
-    /// タイムアウト時はプロセスツリーを強制終了して即座に null を返し、UI スレッドの無期限待機を完全に防止する。
-    /// </summary>
-    internal static string? TryRunCommandBounded(string fileName, IReadOnlyList<string> args, string? stdinText, int timeoutMs = 3000)
+    internal static BoundedCommandResult TryRunCommandDetailed(string fileName, IReadOnlyList<string> args, string? stdinText, int timeoutMs = 3000)
     {
         try
         {
@@ -1036,7 +1177,10 @@ public sealed class UnixAesGcmSecretProtector : ISecretProtector
             foreach (string a in args) psi.ArgumentList.Add(a);
 
             using var proc = Process.Start(psi);
-            if (proc == null) return null;
+            if (proc == null)
+            {
+                return new BoundedCommandResult(false, false, false, -1, "", "Process.Start returned null");
+            }
 
             using var cts = new CancellationTokenSource(Math.Max(50, timeoutMs));
             try
@@ -1055,25 +1199,51 @@ public sealed class UnixAesGcmSecretProtector : ISecretProtector
 
                     await proc.WaitForExitAsync(cts.Token).ConfigureAwait(false);
                     string output = await stdoutTask.ConfigureAwait(false);
-                    try { _ = await stderrTask.ConfigureAwait(false); } catch { }
-                    return proc.ExitCode == 0 ? output : null;
+                    string errOut = "";
+                    try { errOut = await stderrTask.ConfigureAwait(false); } catch { }
+                    return new BoundedCommandResult(true, false, false, proc.ExitCode, output, errOut);
                 }, cts.Token).GetAwaiter().GetResult();
             }
-            catch
+            catch (OperationCanceledException)
             {
                 try { if (!proc.HasExited) proc.Kill(entireProcessTree: true); } catch { }
-                return null;
+                return new BoundedCommandResult(true, false, true, -1, "", "Command timed out");
+            }
+            catch (Exception ex)
+            {
+                try { if (!proc.HasExited) proc.Kill(entireProcessTree: true); } catch { }
+                return new BoundedCommandResult(true, false, false, -1, "", ex.Message);
             }
         }
-        catch
+        catch (System.ComponentModel.Win32Exception wex) when (wex.NativeErrorCode == 2)
         {
-            return null;
+            return new BoundedCommandResult(false, true, false, -1, "", wex.Message);
+        }
+        catch (FileNotFoundException fex)
+        {
+            return new BoundedCommandResult(false, true, false, -1, "", fex.Message);
+        }
+        catch (Exception ex)
+        {
+            return new BoundedCommandResult(false, false, false, -1, "", ex.Message);
         }
     }
 
     /// <summary>
-    /// P2-08 (v1.1.2): macOS Security.framework ネイティブ API による Keychain 直接読み書き。
-    /// 子プロセス (security CLI) の起動引数へマスター鍵を渡さないため、監査ログや ps 出力への鍵露出を完全に防止する。
+    /// P2-07 (v1.1.2): stdout / stderr 読み取りとプロセス終了待機を含めた呼び出し全体に単一のタイムアウト期限を適用する。
+    /// タイムアウト時はプロセスツリーを強制終了して即座に null を返し、UI スレッドの無期限待機を完全に防止する。
+    /// </summary>
+    internal static string? TryRunCommandBounded(string fileName, IReadOnlyList<string> args, string? stdinText, int timeoutMs = 3000)
+    {
+        var r = TryRunCommandDetailed(fileName, args, stdinText, timeoutMs);
+        return r.Started && !r.TimedOut && r.ExitCode == 0 ? r.StdOut : null;
+    }
+
+    /// <summary>
+    /// P2-08 (v1.1.2) / P1-01 (v1.1.3): macOS Security.framework ネイティブ API による Keychain 直接読み書き。
+    /// ・子プロセス (security CLI) の起動引数へマスター鍵を渡さないため、監査ログや ps 出力への鍵露出を完全に防止する。
+    /// ・ErrSecItemNotFound (-25300) のみ「不存在」と判定し、その他のエラー（ロック・認証拒否等）はすべて ErrorOrLocked として上書きを禁止する。
+    /// ・ErrSecDuplicateItem (-25299) 発生時は既存項目を絶対に上書き変更せず、既存鍵の再取得を行う。
     /// </summary>
     private static class MacOsNativeKeychain
     {
@@ -1081,6 +1251,7 @@ public sealed class UnixAesGcmSecretProtector : ISecretProtector
         private const string CoreFoundationLib = "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation";
         private const int ErrSecSuccess = 0;
         private const int ErrSecDuplicateItem = -25299;
+        private const int ErrSecItemNotFound = -25300;
 
         private static readonly byte[] ServiceBytes = Encoding.UTF8.GetBytes("jp.ftpdx.masterkey");
         private static readonly byte[] AccountBytes = Encoding.UTF8.GetBytes("default");
@@ -1108,13 +1279,6 @@ public sealed class UnixAesGcmSecretProtector : ISecretProtector
             out IntPtr itemRef);
 
         [DllImport(SecurityLib)]
-        private static extern int SecKeychainItemModifyAttributesAndData(
-            IntPtr itemRef,
-            IntPtr attrList,
-            uint length,
-            byte[] data);
-
-        [DllImport(SecurityLib)]
         private static extern int SecKeychainItemFreeContent(
             IntPtr attrList,
             IntPtr data);
@@ -1122,9 +1286,12 @@ public sealed class UnixAesGcmSecretProtector : ISecretProtector
         [DllImport(CoreFoundationLib)]
         private static extern void CFRelease(IntPtr cf);
 
-        public static byte[]? TryFindMasterKey()
+        public static KeyringLookupResult FindMasterKeyDetailed()
         {
-            if (!OperatingSystem.IsMacOS()) return null;
+            if (!OperatingSystem.IsMacOS())
+            {
+                return new KeyringLookupResult(KeyringLookupStatus.NotInstalled, null, "Not macOS");
+            }
             IntPtr passwordData = IntPtr.Zero;
             IntPtr itemRef = IntPtr.Zero;
             try
@@ -1138,27 +1305,41 @@ public sealed class UnixAesGcmSecretProtector : ISecretProtector
                     out uint length,
                     out passwordData,
                     out itemRef);
-                if (status != ErrSecSuccess || passwordData == IntPtr.Zero || length == 0)
+
+                if (status == ErrSecItemNotFound)
                 {
-                    return null;
+                    return new KeyringLookupResult(KeyringLookupStatus.NotFound, null, "OSStatus -25300 (errSecItemNotFound)");
+                }
+                if (status != ErrSecSuccess)
+                {
+                    return new KeyringLookupResult(KeyringLookupStatus.ErrorOrLocked, null, $"SecKeychainFindGenericPassword OSStatus={status}");
+                }
+                if (passwordData == IntPtr.Zero || length == 0)
+                {
+                    return new KeyringLookupResult(KeyringLookupStatus.ErrorOrLocked, null, "Keychain entry returned empty payload");
                 }
 
                 byte[] raw = new byte[length];
                 Marshal.Copy(passwordData, raw, 0, (int)length);
-                if (raw.Length == KeySize) return raw;
+                if (raw.Length == KeySize)
+                {
+                    return new KeyringLookupResult(KeyringLookupStatus.Found, raw);
+                }
 
-                // 過去の HEX テキスト形式とも互換読み込み
                 try
                 {
                     byte[] decoded = Convert.FromHexString(Encoding.UTF8.GetString(raw).Trim());
-                    if (decoded.Length == KeySize) return decoded;
+                    if (decoded.Length == KeySize)
+                    {
+                        return new KeyringLookupResult(KeyringLookupStatus.Found, decoded);
+                    }
                 }
                 catch { }
-                return null;
+                return new KeyringLookupResult(KeyringLookupStatus.ErrorOrLocked, null, "Keychain entry payload is not a valid 32-byte key");
             }
-            catch
+            catch (Exception ex)
             {
-                return null;
+                return new KeyringLookupResult(KeyringLookupStatus.ErrorOrLocked, null, ex.Message);
             }
             finally
             {
@@ -1173,9 +1354,12 @@ public sealed class UnixAesGcmSecretProtector : ISecretProtector
             }
         }
 
-        public static bool TryStoreMasterKey(byte[] key)
+        public static KeyringStoreResult AddMasterKeyIfAbsentDetailed(byte[] key)
         {
-            if (!OperatingSystem.IsMacOS() || key.Length != KeySize) return false;
+            if (!OperatingSystem.IsMacOS() || key.Length != KeySize)
+            {
+                return new KeyringStoreResult(KeyringStoreStatus.Error, null, "Invalid platform or key length");
+            }
             IntPtr itemRef = IntPtr.Zero;
             try
             {
@@ -1192,40 +1376,25 @@ public sealed class UnixAesGcmSecretProtector : ISecretProtector
 
                 if (status == ErrSecSuccess)
                 {
-                    return true;
+                    return new KeyringStoreResult(KeyringStoreStatus.Stored, key);
                 }
 
                 if (status == ErrSecDuplicateItem)
                 {
-                    IntPtr existingData = IntPtr.Zero;
-                    IntPtr existingRef = IntPtr.Zero;
-                    try
+                    // P1-01 (v1.1.3): 重複項目は絶対に上書き更新せず、既存鍵を再取得して採用する
+                    var existing = FindMasterKeyDetailed();
+                    if (existing.Status == KeyringLookupStatus.Found && existing.Key != null)
                     {
-                        int findStatus = SecKeychainFindGenericPassword(
-                            IntPtr.Zero,
-                            (uint)ServiceBytes.Length,
-                            ServiceBytes,
-                            (uint)AccountBytes.Length,
-                            AccountBytes,
-                            out _,
-                            out existingData,
-                            out existingRef);
-                        if (findStatus == ErrSecSuccess && existingRef != IntPtr.Zero)
-                        {
-                            return SecKeychainItemModifyAttributesAndData(existingRef, IntPtr.Zero, (uint)hexBytes.Length, hexBytes) == ErrSecSuccess;
-                        }
+                        return new KeyringStoreResult(KeyringStoreStatus.AlreadyExisted, existing.Key, "Reused existing Keychain master key on duplicate");
                     }
-                    finally
-                    {
-                        if (existingData != IntPtr.Zero) { try { SecKeychainItemFreeContent(IntPtr.Zero, existingData); } catch { } }
-                        if (existingRef != IntPtr.Zero) { try { CFRelease(existingRef); } catch { } }
-                    }
+                    return new KeyringStoreResult(KeyringStoreStatus.Error, null, $"Keychain item already exists (-25299) but could not be read: {existing.Detail}");
                 }
-                return false;
+
+                return new KeyringStoreResult(KeyringStoreStatus.Error, null, $"SecKeychainAddGenericPassword OSStatus={status}");
             }
-            catch
+            catch (Exception ex)
             {
-                return false;
+                return new KeyringStoreResult(KeyringStoreStatus.Error, null, ex.Message);
             }
             finally
             {

@@ -1,3 +1,25 @@
+## [v1.1.3] - 2026-12-09 (P1 全2件 + P2 全9件修正・旧版鍵移行保護・Avalonia 11.3.23 脆弱性解消 & 最新 .NET 10 パッチ検証)
+
+### Security & Critical Fixes (P1: 2件全件修正)
+- **【P1-01】macOS / Linux 旧版移行時の認証鍵上書きリスクを根絶 (`src/FTPDX.Core/Platform/PlatformServices.cs`)**:
+  - キーリング照会を 4 状態（`Found` / `NotFound` / `NotInstalled` / `ErrorOrLocked`）へ厳密分離。macOS は `ErrSecItemNotFound (-25300)` のみ不存在と判定し、Linux は `secret-tool lookup` に加え `secret-tool search --all` でロック中エントリの存在有無を検証。
+  - `.master.meta` 破損・読み取り不能時およびキーリングのロック／一時障害時は「不存在」と扱わず即座に安全停止（フェイルクローズ）し、既存鍵の上書きを完全に禁止。
+  - macOS の `ErrSecDuplicateItem (-25299)` や Linux の競合時は既存項目を上書き更新せず、既存鍵を再取得して採用するよう変更。
+- **【P1-02】完全ソース ZIP と GitHub リリースタグの完全一致保証 (`installer/SetupForm.cs` / `.github/workflows/build-and-release.yml`)**:
+  - Windows インストーラーの .NET 10 `WFO1000` 対策（`[DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]` 14 箇所）および `$LASTEXITCODE` チェックを単一の最新ソースツリーへ完全統合。
+
+### Fixed & Improved (P2: 9件全件修正)
+- **【P2-01】`Tmds.DBus.Protocol` の高重大度脆弱性 (`NU1903` / CVE-2026-39959) を解消**: Avalonia UI を `11.1.3` → **`11.3.23`**（`Tmds.DBus.Protocol >= 0.21.3` 採用）へ更新し、全 4 本体 `.csproj` へ `NuGetAudit=true`・`NuGetAuditLevel=high`・`WarningsAsErrors` (`NU1903;NU1904`) を設定して高重大度以上の警告残存時はビルド・公開を自動停止。
+- **【P2-02】自己完結型配布物の .NET 10 最新パッチ同梱を強制・検証**: `<TargetLatestRuntimePatch>true</TargetLatestRuntimePatch>` を設定し、CI で SDK の最新 `Microsoft.NETCore.App` 10.0.x パッチを検出して `-p:RuntimeFrameworkVersion` 指定＋`FTPDX.deps.json` 内バンドルバージョンを自動検証。
+- **【P2-03】ブックマーク保存時の暗号化例外漏洩を防止 (`MainWindow.cs`)**: パスワードおよび S3 セッショントークンの暗号化を `SaveCurrentBookmarkAsync` の `try/catch` 内へ移動し、キーリングロック時も既存データを保護してエラー表示。
+- **【P2-04】大小文字のみ異なるローカルファイルの送信先衝突を検出・安全ブロック (`FtpTransferEngine.cs`)**: `CaptureLocalSelectionTargets` を大小文字区別対応へ統一し、`SeparateCaseOnlyUploadCollisions` により WebDAV / FTP / FTPS / SFTP 等での同一バッチ内衝突（`/dir/App.js` vs `/dir/app.js`）をプレビュー・通常送信・準備済み実行の全経路で事前ブロック（厳密区別の Amazon S3 は除外）。
+- **【P2-05】macOS / Linux メニューからの接続・切断重複実行を排他化 (`MainWindow.cs`)**: `_isDisconnecting` フラグと `ConnectAsync` / `DisconnectAsync` 入口での厳格排他ガードを追加し、ツールバー・通常メニュー・macOS `NativeMenu` の有効状態を同期。
+- **【P2-06】Linux `.deb` 実行時依存関係 (`ICU` / `OpenSSL` / `zlib` / `ca-certificates` / `X11` / `fontconfig`) の明示と CI クリーン導入・`ldd` 厳格検証を追加**。
+- **【P2-07】macOS .NET 10 JIT Entitlements (`packaging/macos/entitlements.plist`) 追加・`--deep` 非使用の内側からの正規署名手順へ刷新・`REQUIRE_PRODUCTION_SIGNING` ゲート＆Windows `Get-AuthenticodeSignature` 検証を追加**。
+- **【P2-08】大量ダウンロードの探索段階 (`ScanRecursiveAsync` / `DownloadFilteredAsync` / `BuildDownloadPreviewAsync` / `RetryFailedItemsAsync`) から計画単位の `DirectoryEntryLookupCache` を共有し、ファイルごとの反復列挙を解消（コミット直前の実ディスク確認は維持）**。
+- **【P2-09】`packaging/macos/Info.plist` の最小対応 OS を `14.0`（macOS 14 Sonoma 以降）へ更新し、全 `docs/`・`README*` のランタイム表記を `.NET 10 LTS` へ統一**。
+- **【自動回帰テスト拡充】旧版鍵移行（ロック・破損メタ・重複競合）、大小文字アップロード衝突、探索＋衝突解決共有キャッシュの 5 件の `[Fact]` テストを `PlatformServicesTests.cs` へ追加（計 361 実行ケース：3 OS Core 325 ケース ＋ Windows 36 ケース）**。
+
 ## [v1.1.2] - 2026-12-09 (P1 全3件 + P2 全14件対応・.NET 10 LTS 移行 & 3 OS 本番品質仕上げ)
 
 ### Security & Critical Fixes (P1: 3件全件修正)

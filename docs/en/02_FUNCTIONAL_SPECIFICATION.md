@@ -91,7 +91,7 @@
 ## 6. Windows Installer & Portable Dual Distribution
 
 ### 6.1 Native Windows Setup (`installer/FTPDX.Setup.csproj`)
-- **Zero External Installer Tools**: Built purely with `.NET 8 SDK`, embedding `payload.zip` (`FTPDX.exe`, `lang\`, `README.txt`, `README.en.txt`, `LICENSE`) directly into a single Setup EXE.
+- **Zero External Installer Tools**: Built purely with `.NET 10 SDK`, embedding `payload.zip` (`FTPDX.exe`, `lang\`, `README.txt`, `README.en.txt`, `LICENSE`) directly into a single Setup EXE.
 - **Interactive Installation Checkboxes**:
   - Custom installation directory (default `%LocalAppData%\Programs\FTPDX`, no admin privileges required; auto-appends `\FTPDX` when choosing a generic parent folder).
   - Create Desktop shortcut.

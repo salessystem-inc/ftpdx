@@ -6469,16 +6469,77 @@ public class FtpTransferEngine : IAsyncDisposable
     /// </summary>
     public static LocalSelectionTarget[] CaptureLocalSelectionTargets(IEnumerable<string> localPaths)
     {
-        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var list = new List<LocalSelectionTarget>();
         foreach (string raw in localPaths)
         {
-            if (string.IsNullOrWhiteSpace(raw) || !seen.Add(raw)) continue;
+            if (string.IsNullOrWhiteSpace(raw)) continue;
             if (Directory.Exists(raw)) list.Add(new LocalSelectionTarget(raw, IsDirectory: true));
             else if (File.Exists(raw)) list.Add(new LocalSelectionTarget(raw, IsDirectory: false));
             else list.Add(new LocalSelectionTarget(raw, IsDirectory: false, IsTypeUnknown: true));
         }
-        return list.ToArray();
+        return DeduplicateLocalSelectionTargets(list).ToArray();
+    }
+
+    /// <summary>
+    /// P2-04 (v1.1.3): 同一アップロードバッチ内で大文字・小文字のみ異なるリモートパス（例: /dir/App.js と /dir/app.js）を検出する。
+    /// Amazon S3 は仕様上キーが厳密に大文字・小文字区別のため衝突対象外とし、
+    /// WebDAV / FTP / FTPS / SFTP 等（サーバー側ファイルシステムが非区別の可能性あり）で衝突グループを返す。
+    /// </summary>
+    internal static List<List<TransferJob>> FindUploadRemoteCaseCollisionGroups(
+        IEnumerable<TransferJob> jobs,
+        EncryptionOption? protocol)
+    {
+        if (protocol == EncryptionOption.AmazonS3)
+        {
+            return new List<List<TransferJob>>();
+        }
+
+        return jobs
+            .Where(j => j.IsUpload && j.Kind == TransferJobKind.FileTransfer && !string.IsNullOrWhiteSpace(j.RemotePath))
+            .GroupBy(j => ValidateExactRemotePath(j.RemotePath), StringComparer.OrdinalIgnoreCase)
+            .Where(g => g.Select(x => ValidateExactRemotePath(x.RemotePath)).Distinct(StringComparer.Ordinal).Count() > 1)
+            .Select(g => g.ToList())
+            .ToList();
+    }
+
+    internal static int SeparateCaseOnlyUploadCollisions(
+        List<TransferJob> jobs,
+        List<FailedTransferItem> errors,
+        EncryptionOption? protocol,
+        string siteKey,
+        FtpConnectionInfo? connInfo,
+        string sessionId,
+        Action<string>? log = null)
+    {
+        var groups = FindUploadRemoteCaseCollisionGroups(jobs, protocol);
+        if (groups.Count == 0) return 0;
+
+        var blockedPaths = new HashSet<string>(StringComparer.Ordinal);
+        int blockedCount = 0;
+        foreach (var grp in groups)
+        {
+            string collidingNames = string.Join(" / ", grp.Select(x => ValidateExactRemotePath(x.RemotePath)).Distinct(StringComparer.Ordinal));
+            foreach (var job in grp)
+            {
+                string norm = ValidateExactRemotePath(job.RemotePath);
+                blockedPaths.Add(norm);
+                string msg = $"大文字・小文字のみが異なる複数ファイルが同一アップロード先へ衝突するため、意図しない上書きを防ぐ目的で送信をブロックしました ({collidingNames})";
+                log?.Invoke($"[大小文字衝突ブロック] {norm} ({collidingNames})");
+                errors.Add(new FailedTransferItem(
+                    job,
+                    msg,
+                    DateTime.Now,
+                    siteKey,
+                    connInfo?.Host ?? "",
+                    connInfo?.Port ?? 0,
+                    connInfo?.User ?? "",
+                    sessionId));
+                blockedCount++;
+            }
+        }
+
+        jobs.RemoveAll(j => j.IsUpload && j.Kind == TransferJobKind.FileTransfer && blockedPaths.Contains(ValidateExactRemotePath(j.RemotePath)));
+        return blockedCount;
     }
 
     public static Task<TransferPreviewResult> BuildUploadPreviewAsync(
@@ -6663,6 +6724,9 @@ public class FtpTransferEngine : IAsyncDisposable
                 return new TransferPreviewResult(true, ValidateExactRemotePath(remoteBaseDir), "", topEntries, allJobs, allJobs.Count, 0, allJobs.Sum(j => Math.Max(0, j.Size)), WasCanceled: true, ScanErrorCount: scanErrors.Count, ScanErrors: scanErrors);
             }
 
+            // P2-04 (v1.1.3): 同一バッチ内で大文字・小文字のみ異なるリモートパス衝突をプレビュー段階で検出・ブロック
+            SeparateCaseOnlyUploadCollisions(allJobs, scanErrors, activeConn?.Encryption, siteKey, activeConn, activeSessionId);
+
             long totalBytes = allJobs.Sum(j => Math.Max(0, j.Size));
             return new TransferPreviewResult(
                 IsUpload: true,
@@ -6809,7 +6873,8 @@ public class FtpTransferEngine : IAsyncDisposable
                     log,
                     (foundInTarget, curDir) => onScanProgress(allJobs.Count + foundInTarget, curDir),
                     ct,
-                    ownershipIndex);
+                    ownershipIndex,
+                    previewDirLookupCache);
 
                 if (filterEnabled && startsInsideTarget && targetJobs.Count > 0)
                 {
@@ -7087,6 +7152,7 @@ public class FtpTransferEngine : IAsyncDisposable
 
         string resourceKey = BuildResourceKey(connSnapshot);
         var ownershipIndex = DownloadPathOwnershipMap.LoadSnapshotIndexStrict();
+        var planDirLookupCache = new DirectoryEntryLookupCache();
 
         // P2-03: 探索用 FTP 接続のライフタイムを探索ブロックだけに限定し、ダウンロード開始前に確実に解放する
         await using (var scanHolder = new DisposableConnectionHolder<IRemoteStorageClient>())
@@ -7112,7 +7178,7 @@ public class FtpTransferEngine : IAsyncDisposable
                             string localPath = ResolveDownloadLocalPathWithOwnershipMap(
                                 localBaseDir, baseLocal, remoteExact,
                                 DownloadPathOwnershipMap.BuildSourceKey(resourceKey, ToCanonicalRemotePath(connSnapshot, remoteExact)),
-                                transformed, ownershipIndex);
+                                transformed, ownershipIndex, dirLookupCache: planDirLookupCache);
                             jobs.Add(new TransferJob(remoteExact, localPath, target.Size, false, TransferJobKind.FileTransfer, localBaseDir, targetFolderNamesCsv, InsideTargetFolder: true));
                             onScanProgress(jobs.Count, remoteExact);
                         }
@@ -7140,13 +7206,14 @@ public class FtpTransferEngine : IAsyncDisposable
                         log,
                         onScanProgress,
                         ct,
-                        ownershipIndex);
+                        ownershipIndex,
+                        planDirLookupCache);
                 }
             }
             catch (OperationCanceledException)
             {
                 var canceled = new List<FailedTransferItem>();
-                foreach (var j in DeduplicateAndResolveDownloadCollisions(jobs, null, resourceKey, ownershipIndex, connSnapshot))
+                foreach (var j in DeduplicateAndResolveDownloadCollisions(jobs, null, resourceKey, ownershipIndex, connSnapshot, planDirLookupCache))
                 {
                     var protectedJob = (!j.IsUpload && !File.Exists(j.LocalPath) && !j.RequireNonOverwriteOnRetry)
                         ? j with { RequireNonOverwriteOnRetry = true }
@@ -7170,7 +7237,7 @@ public class FtpTransferEngine : IAsyncDisposable
                         string resolvedLocal = ResolveDownloadLocalPathWithOwnershipMap(
                             localBaseDir, baseLocal, remExact,
                             DownloadPathOwnershipMap.BuildSourceKey(resourceKey, ToCanonicalRemotePath(connSnapshot, remExact)),
-                            transformed, ownershipIndex);
+                            transformed, ownershipIndex, dirLookupCache: planDirLookupCache);
                         canceled.Add(new FailedTransferItem(
                             new TransferJob(remExact, resolvedLocal, t.Size, false, TransferJobKind.FileTransfer, localBaseDir, targetFolderNamesCsv, InsideTargetFolder: true, RequireNonOverwriteOnRetry: !File.Exists(resolvedLocal)),
                             "探索キャンセルにより未実行", DateTime.Now, siteKey, connSnapshot.Host, connSnapshot.Port, connSnapshot.User, sessionId, IsCanceledIncomplete: true));
@@ -7180,7 +7247,7 @@ public class FtpTransferEngine : IAsyncDisposable
             }
         }
 
-        var uniqueJobs = DeduplicateAndResolveDownloadCollisions(jobs, log, resourceKey, ownershipIndex, connSnapshot);
+        var uniqueJobs = DeduplicateAndResolveDownloadCollisions(jobs, log, resourceKey, ownershipIndex, connSnapshot, planDirLookupCache);
 
         log($"探索完了: ダウンロード対象 {uniqueJobs.Count:N0} ファイル (探索エラー: {scanErrors.Count:N0} 件)");
         var dlRes = await ExecuteJobsAsync(uniqueJobs, maxConcurrency, skipSameSize, overwritePolicy: null, log, onProgress, ct, localBaseRootDir: localBaseDir);
@@ -7260,7 +7327,8 @@ public class FtpTransferEngine : IAsyncDisposable
         Action<string> log,
         Action<int, string> onScanProgress,
         CancellationToken ct,
-        DownloadOwnershipIndex? ownershipIndex = null)
+        DownloadOwnershipIndex? ownershipIndex = null,
+        DirectoryEntryLookupCache? dirLookupCache = null)
     {
         ct.ThrowIfCancellationRequested();
 
@@ -7402,7 +7470,8 @@ public class FtpTransferEngine : IAsyncDisposable
                     log,
                     onScanProgress,
                     ct,
-                    ownershipIndex);
+                    ownershipIndex,
+                    dirLookupCache);
                 if (directHit && jobs.Count > beforeCount)
                 {
                     matchedFilterDirs?.Add(item.Name);
@@ -7415,12 +7484,12 @@ public class FtpTransferEngine : IAsyncDisposable
                     string remoteExact = ValidateExactRemotePath(item.FullName);
                     string resKey = BuildResourceKey(connInfo);
                     string baseLocal = BuildSafeLocalPath(localBaseDir, remoteExact, out bool transformed);
-                    // P2-05: 共有スナップショット(ownershipIndex)を使い、ファイルごとの JSON 全件読込を完全排除
+                    // P2-05 / P2-08 (v1.1.3): 共有スナップショット(ownershipIndex)と計画単位ディレクトリキャッシュ(dirLookupCache)で反復列挙を排除
                     string localPath = ownershipIndex != null
                         ? ResolveDownloadLocalPathWithOwnershipMap(
                             localBaseDir, baseLocal, remoteExact,
                             DownloadPathOwnershipMap.BuildSourceKey(resKey, ToCanonicalRemotePath(connInfo, remoteExact)),
-                            transformed, ownershipIndex)
+                            transformed, ownershipIndex, dirLookupCache: dirLookupCache)
                         : ResolveDownloadLocalPathForDisk(localBaseDir, baseLocal, remoteExact, resKey, transformed);
                     jobs.Add(new TransferJob(remoteExact, localPath, item.Size, false, TransferJobKind.FileTransfer, localBaseDir, filterFoldersCsv));
                     if (jobs.Count % 50 == 0) onScanProgress(jobs.Count, currentPath);
@@ -7838,6 +7907,9 @@ public class FtpTransferEngine : IAsyncDisposable
             return new TransferResult(0, 0, scanErrors.Count, WasCanceled: true, AuthFailed: false, scanErrors, CanceledCount: scanCanceledItems.Count, ScanErrorCount: scanErrors.Count, CanceledItems: scanCanceledItems);
         }
 
+        // P2-04 (v1.1.3): 送信開始前に同一バッチ内の大文字・小文字衝突を検出・ブロック（S3 以外）
+        SeparateCaseOnlyUploadCollisions(uniqueJobs, scanErrors, connInfoSnapshot.Encryption, siteKey, connInfoSnapshot, sessionId, log);
+
         UploadBackupSummary? backupSummary = null;
         if (backupConfig != null && uniqueJobs.Count > 0)
         {
@@ -7894,6 +7966,7 @@ public class FtpTransferEngine : IAsyncDisposable
         var connInfoSnapshot = _connInfo ?? throw new InvalidOperationException("サーバーに接続してください。");
         var list = preparedJobs.ToList();
         var scanErrList = priorScanErrors != null ? new List<FailedTransferItem>(priorScanErrors) : new List<FailedTransferItem>();
+        SeparateCaseOnlyUploadCollisions(list, scanErrList, connInfoSnapshot.Encryption, BuildSiteKey(connInfoSnapshot), connInfoSnapshot, _activeSessionId, log);
 
         UploadBackupSummary? backupSummary = null;
         if (backupConfig != null)
@@ -8082,6 +8155,7 @@ public class FtpTransferEngine : IAsyncDisposable
         DownloadOwnershipIndex? retryOwnershipIndex = itemsToRetry.Any(i => !i.Job.IsUpload)
             ? DownloadPathOwnershipMap.LoadSnapshotIndexStrict()
             : null;
+        var retryDirLookupCache = new DirectoryEntryLookupCache();
 
         foreach (var fi in fileItems) expandedJobs.Add(fi.Job);
 
@@ -8163,7 +8237,8 @@ public class FtpTransferEngine : IAsyncDisposable
                             log,
                             onScanProgress ?? ((_, _) => { }),
                             ct,
-                            retryOwnershipIndex);
+                            retryOwnershipIndex,
+                            retryDirLookupCache);
                     }
                 }
             }
@@ -8187,7 +8262,7 @@ public class FtpTransferEngine : IAsyncDisposable
         }
 
         // ダウンロードジョブの衝突解決（アップロードジョブはそのまま保持）
-        var dlJobs = DeduplicateAndResolveDownloadCollisions(expandedJobs.Where(j => !j.IsUpload).ToList(), log, retryResourceKey, retryOwnershipIndex, connInfoSnapshot);
+        var dlJobs = DeduplicateAndResolveDownloadCollisions(expandedJobs.Where(j => !j.IsUpload).ToList(), log, retryResourceKey, retryOwnershipIndex, connInfoSnapshot, retryDirLookupCache);
         var upJobs = expandedJobs.Where(j => j.IsUpload).ToList();
         var finalJobs = new List<TransferJob>(upJobs.Count + dlJobs.Count);
         finalJobs.AddRange(upJobs);

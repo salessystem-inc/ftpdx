@@ -24,7 +24,7 @@ namespace FTPDX.Desktop;
 
 public sealed class MainWindow : Window
 {
-    private const string AppVersion = "1.1.2";
+    private const string AppVersion = "1.1.3";
 
     private readonly FtpTransferEngine _engine = new();
     private readonly AppSettings _settings;
@@ -44,6 +44,11 @@ public sealed class MainWindow : Window
     private string _remoteLoadedSessionId = "";
     private string _remoteLoadedPath = "";
     private bool _isConnecting;
+    private bool _isDisconnecting;
+    private MenuItem? _miConnect;
+    private MenuItem? _miDisconnect;
+    private NativeMenuItem? _nativeConnect;
+    private NativeMenuItem? _nativeDisconnect;
     private bool _isTransferring;
     private bool _isRemoteMutationRunning;
     private bool _isRecoveryOperationRunning;
@@ -261,8 +266,10 @@ public sealed class MainWindow : Window
         menu.Items.Clear();
 
         var mConn = new MenuItem { Header = CleanMnemonic(T("menu.conn")) };
-        mConn.Items.Add(MakeMenuItem("menu.conn.connect", async () => await ConnectAsync()));
-        mConn.Items.Add(MakeMenuItem("menu.conn.disconnect", async () => await DisconnectAsync()));
+        _miConnect = MakeMenuItem("menu.conn.connect", async () => await ConnectAsync());
+        _miDisconnect = MakeMenuItem("menu.conn.disconnect", async () => await DisconnectAsync());
+        mConn.Items.Add(_miConnect);
+        mConn.Items.Add(_miDisconnect);
         mConn.Items.Add(new Separator());
         mConn.Items.Add(MakeMenuItem("menu.conn.save_bm", async () => await SaveCurrentBookmarkAsync()));
         mConn.Items.Add(MakeMenuItem("menu.conn.del_bm", async () => await DeleteSelectedBookmarkAsync()));
@@ -324,8 +331,10 @@ public sealed class MainWindow : Window
         if (!OperatingSystem.IsMacOS()) return;
         var nm = new NativeMenu();
         var mFile = new NativeMenuItem(CleanMnemonic(T("menu.conn"))) { Menu = new NativeMenu() };
-        var iConn = new NativeMenuItem(T("menu.conn.connect")); iConn.Click += async (_, _) => await ConnectAsync();
-        var iDisc = new NativeMenuItem(T("menu.conn.disconnect")); iDisc.Click += async (_, _) => await DisconnectAsync();
+        _nativeConnect = new NativeMenuItem(T("menu.conn.connect")); _nativeConnect.Click += async (_, _) => await ConnectAsync();
+        _nativeDisconnect = new NativeMenuItem(T("menu.conn.disconnect")); _nativeDisconnect.Click += async (_, _) => await DisconnectAsync();
+        var iConn = _nativeConnect;
+        var iDisc = _nativeDisconnect;
         var iImp = new NativeMenuItem(T("menu.conn.import_ini")); iImp.Click += async (_, _) => await ImportIniWorkflowAsync();
         var iExp = new NativeMenuItem(T("menu.conn.export_ini")); iExp.Click += async (_, _) => await ExportIniWorkflowAsync();
         var iSsh = new NativeMenuItem(CleanMnemonic(T("menu.conn.sftp_known_hosts"))); iSsh.Click += async (_, _) => await DesktopDialogs.ShowSftpKnownHostsDialogAsync(this, _theme);
@@ -1130,36 +1139,38 @@ public sealed class MainWindow : Window
             S3ForcePathStyle = _advancedOptions.S3ForcePathStyle,
             S3UseHttp = _advancedOptions.S3UseHttp
         };
-        if (string.IsNullOrEmpty(info.Password) &&
-            !string.IsNullOrEmpty(_preservedUndecryptedPassword) &&
-            string.Equals(bm.Name, _preservedUndecryptedBookmarkName, StringComparison.OrdinalIgnoreCase))
-        {
-            bm.EncryptedPassword = _preservedUndecryptedPassword;
-        }
-        else
-        {
-            bm.Password = info.Password;
-        }
-
-        if (string.IsNullOrEmpty(info.S3SessionToken) &&
-            !string.IsNullOrEmpty(_preservedUndecryptedS3Token) &&
-            string.Equals(bm.Name, _preservedUndecryptedBookmarkName, StringComparison.OrdinalIgnoreCase))
-        {
-            bm.EncryptedS3SessionToken = _preservedUndecryptedS3Token;
-        }
-        else
-        {
-            bm.S3SessionToken = info.S3SessionToken;
-        }
-
         try
         {
+            // P2-03 (v1.1.3): 認証情報の暗号化も try ブロック内で実行し、キーリングロック時等の例外漏洩を防止する
+            if (string.IsNullOrEmpty(info.Password) &&
+                !string.IsNullOrEmpty(_preservedUndecryptedPassword) &&
+                string.Equals(bm.Name, _preservedUndecryptedBookmarkName, StringComparison.OrdinalIgnoreCase))
+            {
+                bm.EncryptedPassword = _preservedUndecryptedPassword;
+            }
+            else
+            {
+                bm.Password = info.Password;
+            }
+
+            if (string.IsNullOrEmpty(info.S3SessionToken) &&
+                !string.IsNullOrEmpty(_preservedUndecryptedS3Token) &&
+                string.Equals(bm.Name, _preservedUndecryptedBookmarkName, StringComparison.OrdinalIgnoreCase))
+            {
+                bm.EncryptedS3SessionToken = _preservedUndecryptedS3Token;
+            }
+            else
+            {
+                bm.S3SessionToken = info.S3SessionToken;
+            }
+
             _bookmarks = BookmarkManager.UpsertAtomic(bm);
             ApplyBookmarkFilter();
             EnqueueLog($"Bookmark saved: {bm.Name}");
         }
         catch (Exception ex)
         {
+            EnqueueLog($"[Bookmark Save Error] {ex.Message}");
             await DesktopDialogs.ShowMessageAsync(this, T("bm.save_err_title"), T("bm.save_failed", ex.Message), _theme, isError: true);
         }
     }
@@ -1195,7 +1206,8 @@ public sealed class MainWindow : Window
 
     private async Task ConnectAsync()
     {
-        if (_isTransferring) return;
+        // P2-05 (v1.1.3): メニュー／ツールバー双方からの接続・切断重複実行を入口で厳格排他
+        if (_isConnecting || _isDisconnecting || _isTransferring || _isRemoteMutationRunning || _isRecoveryOperationRunning) return;
         var info = BuildConnectionInfoFromUi();
         if (string.IsNullOrWhiteSpace(info.Host))
         {
@@ -1256,11 +1268,20 @@ public sealed class MainWindow : Window
 
     private async Task DisconnectAsync()
     {
-        if (_isTransferring || _isRemoteMutationRunning || _isRecoveryOperationRunning) return;
-        await _engine.DisconnectAsync();
-        InvalidateRemoteView(resetPathInput: true);
-        UpdateConnectionBadge("Disconnected");
+        if (_isConnecting || _isDisconnecting || _isTransferring || _isRemoteMutationRunning || _isRecoveryOperationRunning) return;
+        _isDisconnecting = true;
         UpdateActionButtons();
+        try
+        {
+            await _engine.DisconnectAsync();
+            InvalidateRemoteView(resetPathInput: true);
+            UpdateConnectionBadge("Disconnected");
+        }
+        finally
+        {
+            _isDisconnecting = false;
+            UpdateActionButtons();
+        }
     }
 
     private void UpdateConnectionBadge(string state)
@@ -2372,9 +2393,19 @@ public sealed class MainWindow : Window
 
     private void UpdateActionButtons()
     {
-        bool connected = _engine.IsConfigured && !_isConnecting;
-        bool remoteBound = IsRemoteViewBoundToActiveSession();
+        bool connBusy = _isConnecting || _isDisconnecting;
+        bool connected = _engine.IsConfigured && !connBusy;
+        bool remoteBound = IsRemoteViewBoundToActiveSession() && !connBusy;
         bool busy = _isTransferring || _isRemoteMutationRunning || _isRecoveryOperationRunning;
+
+        bool canConnect = !connBusy && !busy;
+        bool canDisconnect = connected && !busy;
+        _btnConnect.IsEnabled = canConnect;
+        _btnDisconnect.IsEnabled = canDisconnect;
+        if (_miConnect != null) _miConnect.IsEnabled = canConnect;
+        if (_miDisconnect != null) _miDisconnect.IsEnabled = canDisconnect;
+        if (_nativeConnect != null) _nativeConnect.IsEnabled = canConnect;
+        if (_nativeDisconnect != null) _nativeDisconnect.IsEnabled = canDisconnect;
         int localChecked = _localItems.Count(x => x.IsChecked);
         int remoteChecked = _remoteItems.Count(x => x.IsChecked);
 
