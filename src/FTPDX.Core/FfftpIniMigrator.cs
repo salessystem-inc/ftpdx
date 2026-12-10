@@ -36,7 +36,7 @@ public record IniImportResult(
 public static class FfftpIniMigrator
 {
     public const string DefaultMasterPassword = "DefaultPassword";
-    private const string GeneratorVersion = "1.1.13";
+    private const string GeneratorVersion = "1.1.14";
     private const long MaxIniFileBytes = 10 * 1024 * 1024; // 10MB
 
     // P1 (v1.1.12): FFFTP Ver.1.98b〜v5.8 公式 0C (AES-256-CBC) 鍵導出用 16 バイトソルト（余分な空白なし）
@@ -71,16 +71,29 @@ public static class FfftpIniMigrator
         foreach (var (_, kv) in doc.HostSections)
         {
             var (isGroup, _) = ParseHierarchyLevel(kv);
-            string hostAdrs = GetFirstVal(kv, "HostAdrs", "HostAddress", "Host");
-
-            if (isGroup || string.IsNullOrWhiteSpace(hostAdrs))
+            if (isGroup)
             {
-                if (isGroup) groups++;
+                groups++;
+                continue;
+            }
+
+            // P2 (v1.1.14): 共通ホスト設定 ([FFFTP\Options\DefaultHost]) から HostAdrs / Password を継承
+            string hostAdrs = GetFirstVal(kv, "HostAdrs", "HostAddress", "Host");
+            if (string.IsNullOrWhiteSpace(hostAdrs))
+            {
+                hostAdrs = GetFirstVal(doc.DefaultHost, "HostAdrs", "HostAddress", "Host");
+            }
+            if (string.IsNullOrWhiteSpace(hostAdrs))
+            {
                 continue;
             }
 
             hosts++;
             string rawPass = GetFirstVal(kv, "Password", "PassWord", "Pass");
+            if (string.IsNullOrEmpty(rawPass))
+            {
+                rawPass = GetFirstVal(doc.DefaultHost, "Password", "PassWord", "Pass");
+            }
             if (IsEncryptedPasswordFormat(rawPass))
             {
                 encrypted++;
@@ -113,8 +126,9 @@ public static class FfftpIniMigrator
             ? DefaultMasterPassword
             : masterPassword;
 
-        // P2-04 (v1.1.13): INI ヘッダーにマスターパスワード確認情報 (0C 暗号化検証値) がある場合は先に照合する
-        bool headerMasterPasswordMismatch = !VerifyFileMasterPasswordIfPresent(doc, effectiveMaster, preferUtf8Escapes);
+        // P1 (v1.1.14): INI ヘッダーの EncryptAllDetector (0C 暗号化 "0" / "1") 等を先に照合し、
+        // 正しいマスターパスワード確認時は公式 FFFTP の終端後乱数バイトを含む 0C 復号を確実に許可する。
+        HeaderMasterPasswordStatus headerMasterStatus = VerifyFileMasterPasswordIfPresent(doc, effectiveMaster, preferUtf8Escapes);
 
         var bookmarks = new List<FtpBookmark>();
         var usedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -131,7 +145,6 @@ public static class FfftpIniMigrator
             var (isGroup, depth) = ParseHierarchyLevel(kv);
 
             string hostName = UnescapeFfftpIniValue(GetFirstVal(kv, "HostName", "Name"), isWindowsPath: false, preferUtf8: preferUtf8Escapes).Trim();
-            string hostAdrs = UnescapeFfftpIniValue(GetFirstVal(kv, "HostAdrs", "HostAddress", "Host"), isWindowsPath: false, preferUtf8: preferUtf8Escapes).Trim();
 
             if (isGroup)
             {
@@ -147,6 +160,14 @@ public static class FfftpIniMigrator
                 groupStack.Add(hostName);
                 continue;
             }
+
+            // P2 (v1.1.14): 共通ホスト設定 ([FFFTP\Options\DefaultHost]) から HostAdrs を継承
+            string rawHostAdrs = GetFirstVal(kv, "HostAdrs", "HostAddress", "Host");
+            if (string.IsNullOrWhiteSpace(rawHostAdrs))
+            {
+                rawHostAdrs = GetFirstVal(doc.DefaultHost, "HostAdrs", "HostAddress", "Host");
+            }
+            string hostAdrs = UnescapeFfftpIniValue(rawHostAdrs, isWindowsPath: false, preferUtf8: preferUtf8Escapes).Trim();
 
             if (string.IsNullOrWhiteSpace(hostAdrs))
             {
@@ -179,20 +200,37 @@ public static class FfftpIniMigrator
                 uniqueName = $"{candidateName} ({suffix++})";
             }
 
-            string user = UnescapeFfftpIniValue(GetFirstVal(kv, "UserName", "User"), isWindowsPath: false, preferUtf8: preferUtf8Escapes).Trim();
-            string rawPass = UnescapeFfftpIniValue(GetFirstVal(kv, "Password", "PassWord", "Pass"), isWindowsPath: false, preferUtf8: preferUtf8Escapes);
+            // P2 (v1.1.14): 共通ホスト設定 ([FFFTP\Options\DefaultHost]) から UserName / Password を継承
+            string rawUser = GetFirstVal(kv, "UserName", "User");
+            if (string.IsNullOrEmpty(rawUser))
+            {
+                rawUser = GetFirstVal(doc.DefaultHost, "UserName", "User");
+            }
+            string user = UnescapeFfftpIniValue(rawUser, isWindowsPath: false, preferUtf8: preferUtf8Escapes).Trim();
+
+            string rawPassVal = GetFirstVal(kv, "Password", "PassWord", "Pass");
+            if (string.IsNullOrEmpty(rawPassVal))
+            {
+                rawPassVal = GetFirstVal(doc.DefaultHost, "Password", "PassWord", "Pass");
+            }
+            string rawPass = UnescapeFfftpIniValue(rawPassVal, isWindowsPath: false, preferUtf8: preferUtf8Escapes);
             string plainPassword = "";
 
             if (!string.IsNullOrEmpty(rawPass))
             {
                 bool is0CEncrypted = rawPass.Trim().StartsWith("0C", StringComparison.OrdinalIgnoreCase) &&
                                      IsEncryptedPasswordFormat(rawPass);
-                if (headerMasterPasswordMismatch && is0CEncrypted)
+                if (headerMasterStatus == HeaderMasterPasswordStatus.Mismatch && is0CEncrypted)
                 {
                     undecryptedCount++;
                     undecryptedNames.Add(uniqueName);
                 }
-                else if (TryDecryptPassword(rawPass, effectiveMaster, out string decoded, preferUtf8Escapes))
+                else if (TryDecryptPassword(
+                    rawPass,
+                    effectiveMaster,
+                    out string decoded,
+                    preferUtf8Escapes,
+                    trustOfficialKeyRandomTail: headerMasterStatus == HeaderMasterPasswordStatus.VerifiedOfficial))
                 {
                     plainPassword = decoded;
                     if (IsEncryptedPasswordFormat(rawPass)) decryptedCount++;
@@ -311,14 +349,17 @@ public static class FfftpIniMigrator
         }
         sb.AppendLine("; ============================================================");
         sb.AppendLine();
+        // P2 (v1.1.14): FFFTP v5.8 公式の検査欄 EncryptAllDetector は通常モード値 "0" を 0C 暗号化して出力する
+        // （平文で出力すると FFFTP 本体の読込処理が設定破損と判定するため）
+        string encryptedDetector = EncryptPasswordAes0C("0", effectiveMaster);
+
         sb.AppendLine("[FFFTP]");
         sb.AppendLine("Version=5800");
-        sb.AppendLine("EncryptAllDetector=1");
         sb.AppendLine($"Generator=FTPDX {GeneratorVersion}");
         sb.AppendLine();
         sb.AppendLine("[FFFTP\\Options]");
         sb.AppendLine("Version=5800");
-        sb.AppendLine("EncryptAllDetector=1");
+        sb.AppendLine($"EncryptAllDetector={encryptedDetector}");
         sb.AppendLine($"SetNum={exportable.Count}");
         sb.AppendLine($"HostCount={exportable.Count}");
         sb.AppendLine();
@@ -328,9 +369,9 @@ public static class FfftpIniMigrator
             var b = exportable[i];
             sb.AppendLine($"[FFFTP\\Options\\Host{i}]");
             sb.AppendLine("Set=0");
-            sb.AppendLine($"HostName={SanitizeIniValue(string.IsNullOrWhiteSpace(b.Name) ? b.Host : b.Name)}");
-            sb.AppendLine($"HostAdrs={SanitizeIniValue(b.Host)}");
-            sb.AppendLine($"UserName={SanitizeIniValue(b.User)}");
+            sb.AppendLine($"HostName={EscapeFfftpIniValue(string.IsNullOrWhiteSpace(b.Name) ? b.Host : b.Name)}");
+            sb.AppendLine($"HostAdrs={EscapeFfftpIniValue(b.Host)}");
+            sb.AppendLine($"UserName={EscapeFfftpIniValue(b.User)}");
 
             if (includePasswords)
             {
@@ -345,8 +386,8 @@ public static class FfftpIniMigrator
                 sb.AppendLine("Password=");
             }
 
-            sb.AppendLine($"LocalDir={SanitizeIniValue(b.LocalDir)}");
-            sb.AppendLine($"RemoteDir={SanitizeIniValue(string.IsNullOrWhiteSpace(b.InitialRemoteDir) ? "/" : b.InitialRemoteDir)}");
+            sb.AppendLine($"LocalDir={EscapeFfftpIniValue(b.LocalDir)}");
+            sb.AppendLine($"RemoteDir={EscapeFfftpIniValue(string.IsNullOrWhiteSpace(b.InitialRemoteDir) ? "/" : b.InitialRemoteDir)}");
             sb.AppendLine($"Port={Math.Clamp(b.Port, 1, 65535)}");
 
             // P2-03 (v1.1.13): FFFTP v5.8 公式の暗号化フラグ項目名 (NoEncryption / FTPES / FTPIS / SFTP) を出力
@@ -593,8 +634,12 @@ public static class FfftpIniMigrator
     {
         if (string.IsNullOrEmpty(val) || !val.Contains('\\')) return val;
 
-        bool allowTwoHexByteEscape = !isWindowsPath || IsValidFfftpEscapedWindowsPath(val);
-        bool decodeSimpleBackslash = !isWindowsPath || LooksLikeFullyDoubledBackslashPath(val);
+        // P2 (v1.1.14): 公式 FFFTP 形式の Windows パス（例: C:\\Users\\\E9\96\8B\E7\99\BA や C:\\Users\\01data）では
+        // `\\`（パス区切り二重化）と `\HH`（バイトエスケープ）が同一文字列内に混在するため、
+        // 有効な FFFTP エスケープ形式と判定された場合は `\\` と `\HH` の両方を同時に展開する。
+        bool isFfftpEscapedWinPath = isWindowsPath && IsValidFfftpEscapedWindowsPath(val);
+        bool allowTwoHexByteEscape = !isWindowsPath || isFfftpEscapedWinPath;
+        bool decodeSimpleBackslash = !isWindowsPath || isFfftpEscapedWinPath || LooksLikeFullyDoubledBackslashPath(val);
 
         var sb = new StringBuilder(val.Length);
         var byteBuf = new List<byte>();
@@ -742,9 +787,13 @@ public static class FfftpIniMigrator
         }
     }
 
+    /// <summary>
+    /// P2 (v1.1.14): すべての `\` が公式 FFFTP エスケープ（`\\`, `\HH`, `\uHHHH`, `\UHHHHHHHH`, `\xHH`）として
+    /// 整合している Windows パスかを判定する。非エスケープの通常パス（C:\Users\new\test, C:\01data 等）は false を返す。
+    /// </summary>
     private static bool IsValidFfftpEscapedWindowsPath(string val)
     {
-        bool foundHexEscape = false;
+        bool foundAnyEscape = false;
         int i = 0;
         while (i < val.Length)
         {
@@ -752,16 +801,55 @@ public static class FfftpIniMigrator
             if (i + 1 >= val.Length) return false;
 
             char next = val[i + 1];
-            if (next == '\\') { i += 2; continue; }
-            if (next == 'u' && i + 5 < val.Length && TryParseHexUInt(val, i + 2, 4, out _)) { i += 6; continue; }
-            if (next == 'U' && i + 9 < val.Length && TryParseHexUInt(val, i + 2, 8, out _)) { i += 10; continue; }
-            if ((next == 'x' || next == 'X') && i + 3 < val.Length && TryParseHexUInt(val, i + 2, 2, out _)) { foundHexEscape = true; i += 4; continue; }
-            if (i + 2 < val.Length && TryParseHexUInt(val, i + 1, 2, out _)) { foundHexEscape = true; i += 3; continue; }
+            if (next == '\\')
+            {
+                foundAnyEscape = true;
+                i += 2;
+                continue;
+            }
+            if (next == 'u' && i + 5 < val.Length && TryParseHexUInt(val, i + 2, 4, out _))
+            {
+                foundAnyEscape = true;
+                i += 6;
+                continue;
+            }
+            if (next == 'U' && i + 9 < val.Length && TryParseHexUInt(val, i + 2, 8, out _))
+            {
+                foundAnyEscape = true;
+                i += 10;
+                continue;
+            }
+            if ((next == 'x' || next == 'X') && i + 3 < val.Length && TryParseHexUInt(val, i + 2, 2, out _))
+            {
+                foundAnyEscape = true;
+                i += 4;
+                continue;
+            }
+            if (i + 2 < val.Length && TryParseHexUInt(val, i + 1, 2, out uint hexByte))
+            {
+                // 生の未エスケープパス (例: C:\01data) の誤解釈を防ぐため、制御文字 (0x00..0x1F) の単独 \HH は却下
+                if (hexByte < 0x20) return false;
+                foundAnyEscape = true;
+                i += 3;
+                continue;
+            }
 
-            // 通常の Windows パス (C:\Users\new\test など) は非エスケープの単独 '\' を含むためここで false を返す
+            // 通常の Windows パス (C:\Users\new\test など) は非エスケープの単独 '\' を含むため false
             return false;
         }
-        return foundHexEscape;
+        return foundAnyEscape;
+    }
+
+    /// <summary>
+    /// P2 (v1.1.14): FFFTP v5.8 の INI 読込規則に合わせてバックスラッシュを `\\` へエスケープする。
+    /// これにより `C:\01_data\2026` のような数字・16進文字始まりのフォルダを含むパスが
+    /// FFFTP 側で `\01` / `\20` バイトエスケープとして誤解釈・破損するのを防止する。
+    /// </summary>
+    internal static string EscapeFfftpIniValue(string val)
+    {
+        string sanitized = SanitizeIniValue(val);
+        if (string.IsNullOrEmpty(sanitized)) return "";
+        return sanitized.Replace("\\", "\\\\");
     }
 
     private static bool LooksLikeFullyDoubledBackslashPath(string val)
@@ -886,12 +974,23 @@ public static class FfftpIniMigrator
         return (false, 0);
     }
 
-    /// <summary>
-    /// P2-04 (v1.1.13): [FFFTP] / [FFFTP\Options] にマスターパスワード確認用の 0C 暗号化値が存在する場合、
-    /// ホスト個別パスワードの復号へ進む前にマスターパスワードを照合する。
-    /// </summary>
-    private static bool VerifyFileMasterPasswordIfPresent(ParsedIniDocument doc, string effectiveMaster, bool preferUtf8)
+    private enum HeaderMasterPasswordStatus
     {
+        NotPresent,
+        VerifiedOfficial,
+        Mismatch
+    }
+
+    /// <summary>
+    /// P1 (v1.1.14): [FFFTP\Options] / [FFFTP] の EncryptAllDetector（FFFTP 公式は通常時 "0"、全暗号化時 "1" を
+    /// 0C 暗号化＋終端後乱数バイト付きで保存）等の確認値を公式鍵で事前照合する。
+    /// </summary>
+    private static HeaderMasterPasswordStatus VerifyFileMasterPasswordIfPresent(
+        ParsedIniDocument doc,
+        string effectiveMaster,
+        bool preferUtf8)
+    {
+        bool sawVerifier = false;
         string[] verifierKeys = { "EncryptAllDetector", "MasterPassword", "PasswordValidation", "PasswordCheck", "Password", "PassWord" };
         foreach (var section in new[] { doc.OptionsSection, doc.RootSection })
         {
@@ -903,18 +1002,74 @@ public static class FfftpIniMigrator
                 if (!trimmed.StartsWith("0C", StringComparison.OrdinalIgnoreCase) || !IsEncryptedPasswordFormat(trimmed))
                     continue;
 
-                if (!TryDecryptAes0C(trimmed, effectiveMaster, out string decrypted, preferUtf8))
+                sawVerifier = true;
+                if (key.Equals("EncryptAllDetector", StringComparison.OrdinalIgnoreCase))
                 {
-                    return false;
+                    if (!TryVerifyOfficialEncryptAllDetector(trimmed, effectiveMaster, out _))
+                    {
+                        return HeaderMasterPasswordStatus.Mismatch;
+                    }
                 }
-                if (key.Equals("EncryptAllDetector", StringComparison.OrdinalIgnoreCase) &&
-                    !string.Equals(decrypted, "1", StringComparison.Ordinal))
+                else
                 {
-                    return false;
+                    if (!TryDecryptAes0C(trimmed, effectiveMaster, out _, preferUtf8, trustOfficialKeyRandomTail: false))
+                    {
+                        return HeaderMasterPasswordStatus.Mismatch;
+                    }
                 }
             }
         }
-        return true;
+        return sawVerifier ? HeaderMasterPasswordStatus.VerifiedOfficial : HeaderMasterPasswordStatus.NotPresent;
+    }
+
+    private static bool TryVerifyOfficialEncryptAllDetector(string encoded0C, string masterPassword, out string detectorValue)
+    {
+        detectorValue = "";
+        if (!TrySplit0CIvAndCipher(encoded0C, out byte[] iv, out byte[] cipher))
+            return false;
+
+        string keyPass = string.IsNullOrEmpty(masterPassword) ? DefaultMasterPassword : masterPassword;
+        foreach (byte[] key in BuildOfficial0CKeyCandidates(keyPass))
+        {
+            try
+            {
+                using var aes = Aes.Create();
+                aes.KeySize = 256;
+                aes.Mode = CipherMode.CBC;
+                aes.Padding = PaddingMode.None;
+                aes.Key = key;
+                aes.IV = iv;
+
+                using var dec = aes.CreateDecryptor();
+                byte[] decrypted = dec.TransformFinalBlock(cipher, 0, cipher.Length);
+                // 公式 FFFTP の EncryptAllDetector は "0\0<random...>" または "1\0<random...>"（PKCS#7 の場合は "0\x0f..." も許容）
+                if (decrypted.Length >= 2 && (decrypted[0] == (byte)'0' || decrypted[0] == (byte)'1'))
+                {
+                    if (decrypted[1] == 0)
+                    {
+                        detectorValue = decrypted[0] == (byte)'0' ? "0" : "1";
+                        return true;
+                    }
+                    // PKCS#7 パディング (例: "0" + 0x0F×15) 互換
+                    byte pad = decrypted[^1];
+                    if (pad == decrypted.Length - 1)
+                    {
+                        bool validPkcs7 = true;
+                        for (int i = 1; i < decrypted.Length; i++)
+                        {
+                            if (decrypted[i] != pad) { validPkcs7 = false; break; }
+                        }
+                        if (validPkcs7)
+                        {
+                            detectorValue = decrypted[0] == (byte)'0' ? "0" : "1";
+                            return true;
+                        }
+                    }
+                }
+            }
+            catch { }
+        }
+        return false;
     }
 
     private static string UnquoteIniValue(string val)
@@ -1183,9 +1338,14 @@ public static class FfftpIniMigrator
     /// FFFTP の各パスワード形式（0C AES-256-CBC / 0A 従来暗号 / 平文）を自動判別して復号を試みる。
     /// </summary>
     public static bool TryDecryptPassword(string rawValue, string masterPassword, out string plainPassword)
-        => TryDecryptPassword(rawValue, masterPassword, out plainPassword, preferUtf8: true);
+        => TryDecryptPassword(rawValue, masterPassword, out plainPassword, preferUtf8: true, trustOfficialKeyRandomTail: false);
 
-    internal static bool TryDecryptPassword(string rawValue, string masterPassword, out string plainPassword, bool preferUtf8)
+    internal static bool TryDecryptPassword(
+        string rawValue,
+        string masterPassword,
+        out string plainPassword,
+        bool preferUtf8,
+        bool trustOfficialKeyRandomTail = false)
     {
         plainPassword = "";
         if (string.IsNullOrEmpty(rawValue)) return true;
@@ -1200,7 +1360,7 @@ public static class FfftpIniMigrator
 
         if (s.StartsWith("0C", StringComparison.OrdinalIgnoreCase))
         {
-            return TryDecryptAes0C(s, masterPassword, out plainPassword, preferUtf8);
+            return TryDecryptAes0C(s, masterPassword, out plainPassword, preferUtf8, trustOfficialKeyRandomTail);
         }
 
         if (s.StartsWith("0A", StringComparison.OrdinalIgnoreCase))
@@ -1211,7 +1371,7 @@ public static class FfftpIniMigrator
         return false;
     }
 
-    private static List<byte[]> Build0CKeyCandidates(string keyPass)
+    private static List<byte[]> BuildOfficial0CKeyCandidates(string keyPass)
     {
         var seen = new HashSet<string>(StringComparer.Ordinal);
         var result = new List<byte[]>();
@@ -1226,45 +1386,83 @@ public static class FfftpIniMigrator
         byte[] cp932Bytes = Encoding.GetEncoding(932).GetBytes(keyPass);
         byte[] utf16Bytes = Encoding.Unicode.GetBytes(keyPass);
 
-        // 1. FFFTP v1.98b〜v5.8 公式鍵（16バイトソルト SHA-1×2 ＋ 4バイト単位エンディアン反転）を最優先
+        // FFFTP v1.98b〜v5.8 公式鍵（16バイトソルト SHA-1×2 ＋ 4バイト単位エンディアン反転）
         AddUnique(DeriveFfftp0CAesKey(utf8Bytes, reverseFourByteWords: true));
         AddUnique(DeriveFfftp0CAesKey(cp932Bytes, reverseFourByteWords: true));
         AddUnique(DeriveFfftp0CAesKey(utf16Bytes, reverseFourByteWords: true));
+        return result;
+    }
 
-        // 2. 非反転 SHA-1 バリアント
+    private static List<byte[]> Build0CKeyCandidates(string keyPass)
+    {
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        var result = new List<byte[]>();
+
+        void AddUnique(byte[] key)
+        {
+            string hex = Convert.ToHexString(key);
+            if (seen.Add(hex)) result.Add(key);
+        }
+
+        foreach (byte[] k in BuildOfficial0CKeyCandidates(keyPass)) AddUnique(k);
+
+        byte[] utf8Bytes = Encoding.UTF8.GetBytes(keyPass);
+        byte[] cp932Bytes = Encoding.GetEncoding(932).GetBytes(keyPass);
+        byte[] utf16Bytes = Encoding.Unicode.GetBytes(keyPass);
+
+        // 非反転 SHA-1 バリアント
         AddUnique(DeriveFfftp0CAesKey(utf8Bytes, reverseFourByteWords: false));
 
-        // 3. FTPDX v0.9〜v1.1.10 でエクスポートされた旧 SHA-256 鍵との後方互換
+        // FTPDX v0.9〜v1.1.10 でエクスポートされた旧 SHA-256 鍵との後方互換
         AddUnique(SHA256.HashData(utf8Bytes));
         AddUnique(SHA256.HashData(utf16Bytes));
         AddUnique(SHA256.HashData(cp932Bytes));
 
-        // 4. FTPDX v1.1.11 でエクスポートされた旧 17 バイトソルト鍵との後方互換
+        // FTPDX v1.1.11 でエクスポートされた旧 17 バイトソルト鍵との後方互換
         AddUnique(DeriveFfftp0CAesKeyWithSalts(utf8Bytes, LegacyV1111Salt1, LegacyV1111Salt2, reverseFourByteWords: true));
 
         return result;
     }
 
-    private static bool TryDecryptAes0C(string encoded, string masterPassword, out string plainPassword, bool preferUtf8 = true)
+    private static bool TryDecryptAes0C(
+        string encoded,
+        string masterPassword,
+        out string plainPassword,
+        bool preferUtf8 = true,
+        bool trustOfficialKeyRandomTail = false)
     {
         plainPassword = "";
         if (!TrySplit0CIvAndCipher(encoded, out byte[] iv, out byte[] cipher))
             return false;
 
         string keyPass = string.IsNullOrEmpty(masterPassword) ? DefaultMasterPassword : masterPassword;
-        List<byte[]> keyCandidates = Build0CKeyCandidates(keyPass);
+        List<byte[]> officialKeys = BuildOfficial0CKeyCandidates(keyPass);
+        List<byte[]> allKeys = Build0CKeyCandidates(keyPass);
 
-        // 1. FFFTP v5.8 公式形式（AES-256-CBC ゼロパディング: 日本語 UTF-8 および 16/32 バイト境界 NUL なし双方対応）を最優先検証
-        foreach (byte[] key in keyCandidates)
+        // 0. ヘッダーの EncryptAllDetector により公式マスターパスワードが事前検証済みの場合:
+        //    公式 FFFTP v5.8 仕様（NUL 終端後の乱数パディング／16・32バイト境界 NUL なし双方）を最優先で復号する
+        if (trustOfficialKeyRandomTail)
         {
-            if (TryDecryptAes0CZeroPadded(key, iv, cipher, preferUtf8, out plainPassword))
+            foreach (byte[] key in officialKeys)
+            {
+                if (TryDecryptAes0CRaw(key, iv, cipher, preferUtf8, allowRandomTailAfterNul: true, minBytesBeforeRandomTail: 1, out plainPassword))
+                {
+                    return true;
+                }
+            }
+        }
+
+        // 1. 厳密ゼロパディングまたはブロック境界 NUL なし（全鍵候補のうち公式鍵を優先）
+        foreach (byte[] key in officialKeys)
+        {
+            if (TryDecryptAes0CRaw(key, iv, cipher, preferUtf8, allowRandomTailAfterNul: false, minBytesBeforeRandomTail: 1, out plainPassword))
             {
                 return true;
             }
         }
 
-        // 2. PKCS#7 パディング形式（旧 FTPDX v0.9〜v1.1.12 エクスポート・外部 PKCS#7 互換）
-        foreach (byte[] key in keyCandidates)
+        // 2. PKCS#7 パディング形式（旧 FTPDX v0.9〜v1.1.12 エクスポート・外部 PKCS#7 互換を全鍵候補で優先検証）
+        foreach (byte[] key in allKeys)
         {
             if (TryDecryptAes0CPkcs7(key, iv, cipher, preferUtf8, out plainPassword))
             {
@@ -1272,19 +1470,35 @@ public static class FfftpIniMigrator
             }
         }
 
+        // 3. P1 (v1.1.14): ヘッダー検査欄なしの単体 0C 復号でも、FFFTP v5.8 公式の
+        //    「文字列＋NUL 終端＋終端後乱数バイト」を公式鍵（UTF-8 / CP932）で安全復号する
+        byte[] primaryOfficialUtf8Key = DeriveFfftp0CAesKey(Encoding.UTF8.GetBytes(keyPass), reverseFourByteWords: true);
+        if (TryDecryptAes0CRaw(primaryOfficialUtf8Key, iv, cipher, preferUtf8, allowRandomTailAfterNul: true, minBytesBeforeRandomTail: 1, out plainPassword))
+        {
+            return true;
+        }
+        byte[] primaryOfficialCp932Key = DeriveFfftp0CAesKey(Encoding.GetEncoding(932).GetBytes(keyPass), reverseFourByteWords: true);
+        if (!primaryOfficialCp932Key.AsSpan().SequenceEqual(primaryOfficialUtf8Key) &&
+            TryDecryptAes0CRaw(primaryOfficialCp932Key, iv, cipher, preferUtf8, allowRandomTailAfterNul: true, minBytesBeforeRandomTail: 1, out plainPassword))
+        {
+            return true;
+        }
+
         return false;
     }
 
     /// <summary>
-    /// P2-04 (v1.1.13): FFFTP v5.8 公式 0C 形式（AES-256-CBC / PaddingMode.None / ゼロパディング）の復号。
-    /// ・末尾に 0x00 パディングがある場合: 先頭 NUL 以降がすべて 0x00 であることを検証し、NUL 前を UTF-8 / CP932 厳密検証。
-    /// ・16/32 バイトちょうど等で NUL が含まれない場合: 全バイトが印字可能 UTF-8（ASCII および日本語含む正規 Unicode カテゴリ）であることを厳密検証。
+    /// P1 (v1.1.14) / P2-04 (v1.1.13): FFFTP v5.8 公式 0C 形式（AES-256-CBC / PaddingMode.None）の復号。
+    /// ・FFFTP 公式が文字列終端 (0x00) の後ろに詰める乱数バイト（allowRandomTailAfterNul=true）と、
+    ///   末尾ゼロ埋め・16/32 バイト境界 NUL なし（日本語 UTF-8 / ASCII）のすべてに対応。
     /// </summary>
-    private static bool TryDecryptAes0CZeroPadded(
+    private static bool TryDecryptAes0CRaw(
         byte[] key,
         byte[] iv,
         byte[] cipher,
         bool preferUtf8,
+        bool allowRandomTailAfterNul,
+        int minBytesBeforeRandomTail,
         out string plainPassword)
     {
         plainPassword = "";
@@ -1320,10 +1534,16 @@ public static class FfftpIniMigrator
             byte[] payload;
             if (nulIdx > 0)
             {
-                // FFFTP 公式ゼロパディングでは NUL 終端からブロック末尾まで全バイトが 0x00
+                bool tailAllZero = true;
                 for (int i = nulIdx; i < decrypted.Length; i++)
                 {
-                    if (decrypted[i] != 0) return false;
+                    if (decrypted[i] != 0) { tailAllZero = false; break; }
+                }
+
+                if (!tailAllZero)
+                {
+                    if (!allowRandomTailAfterNul) return false;
+                    if (nulIdx < minBytesBeforeRandomTail) return false;
                 }
                 payload = decrypted[..nulIdx];
             }

@@ -1,3 +1,20 @@
+## [v1.1.14] - 2026-12-10 (P1 FFFTP v5.8 通常 INI パスワード移行修正 + P2 3件修正: 暗号化 EncryptAllDetector・共通ホスト継承・Windows パス入出力エスケープ)
+
+### Critical Fixes (P1: 1件修正)
+- **【P1】FFFTP v5.8 通常 INI の `EncryptAllDetector` (`"0"`) 検証と、文字列終端後乱数パディング付き `0C` パスワード復号を修正 (`src/FTPDX.Core/FfftpIniMigrator.cs`)**:
+  - `VerifyFileMasterPasswordIfPresent` / `TryVerifyOfficialEncryptAllDetector` で、FFFTP v5.8 が通常設定時に保存する復号値 `"0"`（および全暗号化時の `"1"`）の双方を公式 16 バイト鍵で検証するよう修正（誤ったマスターパスワード時は全 `0C` ホストを確実に未復号拒否）。
+  - `TryDecryptAes0CRaw` で FFFTP 公式が NUL 終端 (`\0`) 以降に詰める乱数バイトを許容するよう修正し、短い ASCII・日本語・固定長バッファ・ブロック境界（16/32 バイト NUL なし）のすべての公式 `0C` パスワードを正しく復号可能化。
+
+### Fixed & Improved (P2: コード修正 3 件)
+- **【P2-01】FFFTP 向け INI 出力の検査欄 (`EncryptAllDetector`) を `0C` 暗号化値 (`"0"`) として出力 (`src/FTPDX.Core/FfftpIniMigrator.cs`)**:
+  - 平文 `EncryptAllDetector=1` 出力を廃止し、`[FFFTP\Options]` へ `EncryptPasswordAes0C("0", effectiveMaster)` を出力することで FFFTP 公式読込処理での設定破損誤判定を解消。
+- **【P2-02】共通ホスト設定 (`[FFFTP\Options\DefaultHost]`) からの `HostAdrs`・`UserName`・`Password` 継承を追加 (`src/FTPDX.Core/FfftpIniMigrator.cs`)**:
+  - `InspectIniFile` および `ImportFromIni` の双方で、ホスト個別設定が省略している `HostAdrs`・`UserName`・`Password` を `DefaultHost` から引き継ぐよう修正。
+- **【P2-03】Windows 初期ディレクトリ (`LocalDir`) の双方向エスケープ整合を修正 (`src/FTPDX.Core/FfftpIniMigrator.cs`)**:
+  - 入力側: `C:\\Users\\\E9\96\8B\E7\99\BA\\01_data` のようにパス区切り二重化 (`\\`) とバイトエスケープ (`\HH`) が混在する公式 FFFTP 入力で二重バックスラッシュが残らないよう `IsValidFfftpEscapedWindowsPath` / `UnescapeFfftpIniValue` を修正（非エスケープの通常パス `C:\Users\new\test` / `C:\01data` も非破壊維持）。
+  - 出力側: `EscapeFfftpIniValue` を新設し、バックスラッシュを `\\` へエスケープ出力することで、`C:\01_work\2026_release` のように数字や 16 進文字で始まるフォルダを含むパスが FFFTP 読込規則で変化する問題を解消。
+- **【自動回帰テスト拡充】FFFTP v5.8 通常 INI (`EncryptAllDetector`=`"0"`/`"1"`＋終端後乱数付き短い ASCII／日本語／固定長 32B／誤マスター拒否)、`DefaultHost` 継承 (`HostAdrs`/`UserName`/`Password`)、および Windows `LocalDir` 双方向エスケープの 4 件の `[Fact]` テストを `PlatformServicesTests.cs` へ追加（計 396 実行ケース：3 OS Core 360 ケース ＋ Windows 36 ケース）**。
+
 ## [v1.1.13] - 2026-12-10 (P1 未復号同名別接続先へのパスワード移譲防止 + FFFTP v5.8 公式 INI 仕様完全準拠 & P2/P3 全件修正)
 
 ### Security & Critical Fixes (P1: 1件修正)

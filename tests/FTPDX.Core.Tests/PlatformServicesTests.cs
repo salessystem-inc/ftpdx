@@ -2631,6 +2631,7 @@ public sealed class PlatformServicesTests : IDisposable
             Port = 21,
             User = "devuser",
             Encryption = EncryptionOption.ExplicitFtps,
+            LocalDir = @"C:\01_data\2026_release\開発",
             InitialRemoteDir = "/public_html"
         };
         bm.Password = "OfficialFfftp!58";
@@ -2644,13 +2645,30 @@ public sealed class PlatformServicesTests : IDisposable
         Assert.Equal(1, exp.ExportedCount);
 
         string text = File.ReadAllText(outPath, Encoding.UTF8);
-        Assert.Contains("EncryptAllDetector=1", text);
+        Assert.DoesNotContain("EncryptAllDetector=1\r\n", text);
+        Assert.DoesNotContain("EncryptAllDetector=1\n", text);
+        Assert.Contains("EncryptAllDetector=0C", text);
         Assert.Contains("SetNum=1", text);
         Assert.Contains("Set=0", text);
         Assert.Contains("Password=0C", text);
         Assert.Contains("NoEncryption=0", text);
         Assert.Contains("FTPES=1", text);
         Assert.Contains("FTPIS=0", text);
+        // P2 (v1.1.14): Digit-prefixed folders MUST escape '\' as '\\' so FFFTP does not parse \01 / \20 as hex bytes!
+        Assert.Contains(@"LocalDir=C:\\01_data\\2026_release\\開発", text);
+
+        // Verify EncryptAllDetector decrypts to "0" (normal FFFTP v5.8 mode) with official 16-byte key!
+        string? detLine = text.Split('\n').Select(l => l.Trim()).FirstOrDefault(l => l.StartsWith("EncryptAllDetector=0C", StringComparison.Ordinal));
+        Assert.NotNull(detLine);
+        string rawDet = detLine!["EncryptAllDetector=".Length..];
+        Assert.True(FfftpIniMigrator.TryDecryptPassword(rawDet, FfftpIniMigrator.DefaultMasterPassword, out string decDet));
+        Assert.Equal("0", decDet);
+
+        // Re-importing exported INI MUST restore exact LocalDir and Password!
+        var reimp = FfftpIniMigrator.ImportFromIni(outPath, masterPassword: null);
+        Assert.Single(reimp.Bookmarks);
+        Assert.Equal(@"C:\01_data\2026_release\開発", reimp.Bookmarks[0].LocalDir);
+        Assert.Equal("OfficialFfftp!58", reimp.Bookmarks[0].Password);
 
         // Extract Password=0C... and independently decrypt with official 16-byte key + zero-padding (PaddingMode.None)!
         string? pwLine = text.Split('\n').Select(l => l.Trim()).FirstOrDefault(l => l.StartsWith("Password=0C", StringComparison.Ordinal));
@@ -2994,6 +3012,206 @@ public sealed class PlatformServicesTests : IDisposable
 
         Assert.Throws<InvalidOperationException>(() => prot.Protect("MustNotSwitchDuringBackupRecovery"));
         Assert.False(File.Exists(Path.Combine(bakOnlyDir, ".master.key")));
+    }
+
+    [Fact]
+    public void FfftpIniMigrator_OfficialV58NormalIni_EncryptAllDetectorZeroAndRandomTailAfterNul_DecryptsWithRightMasterAndRejectsWrongMaster()
+    {
+        // P1 (v1.1.14): Genuine FFFTP v5.8 normal INI format:
+        // - EncryptAllDetector decrypts to "0" (default EncryptAll=0) with random bytes after NUL
+        // - Host passwords have random bytes after NUL (short ASCII, short Japanese, multi-block Japanese, fixed-32B buffer, exact 32B no-NUL)
+        const string detZeroDefault = "0CA1A2A3A4A5A6A7A8A9AAABACADAEAF00:FEB2BD7E5D2FCC32BCFB1E7C0C2E4EB3";
+        const string passShortAscii = "0CD1D2D3D4D5D6D7D8D9DADBDCDDDEDF00:2078AAE87583D842A936536EDC7086F0"; // "pass123\0<rand>"
+        const string passShortJp = "0CE1E2E3E4E5E6E7E8E9EAEBECEDEEEF00:11D50375B5B538916985C726008E245A";    // "開発鍵!\0<rand>"
+        const string passFix32Short = "0C77777777777777777777777777777777:D62DD1F90C1A71737D29EA52F660E7E280C351712B08AEAB803B770F45012F27"; // "abc\0<28 rand bytes>"
+
+        // 1) Normal INI with DefaultPassword
+        string defaultIni = Path.Combine(_tempRoot, "p1_v1114_ffftp_v58_default_master.ini");
+        string contentDefault =
+            "[FFFTP]\r\nVersion=5800\r\n" +
+            "[FFFTP\\Options]\r\n" +
+            "Version=5800\r\n" +
+            $"EncryptAllDetector={detZeroDefault}\r\n" +
+            "SetNum=3\r\n" +
+            "[FFFTP\\Options\\Host0]\r\nSet=0\r\nHostName=ShortAscii\r\nHostAdrs=a.example.jp\r\nUserName=ua\r\n" +
+            $"Password={passShortAscii}\r\n" +
+            "[FFFTP\\Options\\Host1]\r\nSet=0\r\nHostName=ShortJapanese\r\nHostAdrs=b.example.jp\r\nUserName=ub\r\n" +
+            $"Password={passShortJp}\r\n" +
+            "[FFFTP\\Options\\Host2]\r\nSet=0\r\nHostName=Fixed32Short\r\nHostAdrs=c.example.jp\r\nUserName=uc\r\n" +
+            $"Password={passFix32Short}\r\n";
+        File.WriteAllText(defaultIni, contentDefault, new UTF8Encoding(false));
+
+        // Correct default master password -> ALL 3 hosts decrypt cleanly!
+        var okDef = FfftpIniMigrator.ImportFromIni(defaultIni, masterPassword: null);
+        Assert.Equal(3, okDef.Bookmarks.Count);
+        Assert.Equal(3, okDef.PasswordDecryptedCount);
+        Assert.Equal(0, okDef.PasswordUndecryptedCount);
+        Assert.Equal("pass123", okDef.Bookmarks[0].Password);
+        Assert.Equal("開発鍵!", okDef.Bookmarks[1].Password);
+        Assert.Equal("abc", okDef.Bookmarks[2].Password);
+
+        // Wrong master password -> EncryptAllDetector fails -> ALL 3 hosts rejected (0 decrypted, 3 undecrypted)!
+        var badDef = FfftpIniMigrator.ImportFromIni(defaultIni, masterPassword: "WrongMasterPassword!");
+        Assert.Equal(0, badDef.PasswordDecryptedCount);
+        Assert.Equal(3, badDef.PasswordUndecryptedCount);
+        Assert.All(badDef.Bookmarks, b => Assert.Equal("", b.Password));
+
+        // 2) Normal INI with custom master password ("MyMaster#2026"), EncryptAllDetector="0" + random tail, Japanese & 32-byte passwords
+        const string detZeroCustom = "0CC1C2C3C4C5C6C7C8C9CACBCCCDCECF00:6F85E2DB73B910A99069D730F64FD051";
+        const string passCustomJp = "0CF1F2F3F4F5F6F7F8F9FAFBFCFDFEFF00:F80C14C1E6B8A6B42144FF63B9CAEAE4781F1656B12A6DC783CD0F142F14D677";
+        const string pass32Exact = "0C0102030405060708090A0B0C0D0E0F10:B39496BED090F45AACA1B62E88FF3CB0AF858D715A88B239B76FB01C9513E471";
+
+        string customIni = Path.Combine(_tempRoot, "p1_v1114_ffftp_v58_custom_master.ini");
+        string contentCustom =
+            "[FFFTP]\r\nVersion=5800\r\n" +
+            "[FFFTP\\Options]\r\n" +
+            $"EncryptAllDetector={detZeroCustom}\r\n" +
+            "SetNum=2\r\n" +
+            "[FFFTP\\Options\\Host0]\r\nSet=0\r\nHostName=CustomJp\r\nHostAdrs=jp.example.jp\r\nUserName=uj\r\n" +
+            $"Password={passCustomJp}\r\n" +
+            "[FFFTP\\Options\\Host1]\r\nSet=0\r\nHostName=Custom32\r\nHostAdrs=c32.example.jp\r\nUserName=u32\r\n" +
+            $"Password={pass32Exact}\r\n";
+        File.WriteAllText(customIni, contentCustom, new UTF8Encoding(false));
+
+        // Default master password MUST reject custom-master INI!
+        var badCustom = FfftpIniMigrator.ImportFromIni(customIni, masterPassword: null);
+        Assert.Equal(0, badCustom.PasswordDecryptedCount);
+        Assert.Equal(2, badCustom.PasswordUndecryptedCount);
+
+        // Correct custom master password -> ALL 2 hosts decrypt cleanly!
+        var okCustom = FfftpIniMigrator.ImportFromIni(customIni, masterPassword: "MyMaster#2026");
+        Assert.Equal(2, okCustom.PasswordDecryptedCount);
+        Assert.Equal(0, okCustom.PasswordUndecryptedCount);
+        Assert.Equal("日本語パスワード58", okCustom.Bookmarks[0].Password);
+        Assert.Equal("0123456789ABCDEF0123456789ABCDEF", okCustom.Bookmarks[1].Password);
+
+        // Standalone TryDecryptPassword (without header) MUST also decrypt random-tail short ASCII & Japanese!
+        Assert.True(FfftpIniMigrator.TryDecryptPassword(passShortAscii, FfftpIniMigrator.DefaultMasterPassword, out string s1));
+        Assert.Equal("pass123", s1);
+        Assert.True(FfftpIniMigrator.TryDecryptPassword(passShortJp, FfftpIniMigrator.DefaultMasterPassword, out string s2));
+        Assert.Equal("開発鍵!", s2);
+    }
+
+    [Fact]
+    public void FfftpIniMigrator_DefaultHostInheritance_InheritsHostAdrsUserNameAndPasswordInInspectAndImport()
+    {
+        // P2 (v1.1.14): Hosts omitting HostAdrs, UserName, or Password MUST inherit them from [FFFTP\Options\DefaultHost]
+        // in BOTH InspectIniFile and ImportFromIni!
+        const string detZeroDefault = "0CA1A2A3A4A5A6A7A8A9AAABACADAEAF00:FEB2BD7E5D2FCC32BCFB1E7C0C2E4EB3";
+        const string defaultPass = "0CD1D2D3D4D5D6D7D8D9DADBDCDDDEDF00:2078AAE87583D842A936536EDC7086F0"; // "pass123"
+
+        string iniPath = Path.Combine(_tempRoot, "p2_v1114_defaulthost_inheritance.ini");
+        string content =
+            "[FFFTP]\r\nVersion=5800\r\n" +
+            "[FFFTP\\Options]\r\n" +
+            $"EncryptAllDetector={detZeroDefault}\r\n" +
+            "SetNum=2\r\n" +
+            "[FFFTP\\Options\\DefaultHost]\r\n" +
+            "HostAdrs=shared.example.jp\r\n" +
+            "UserName=shared_user\r\n" +
+            $"Password={defaultPass}\r\n" +
+            "Port=2121\r\n" +
+            "NoEncryption=0\r\nFTPES=1\r\nFTPIS=0\r\n" +
+            "[FFFTP\\Options\\Host0]\r\n" +
+            "Set=0\r\n" +
+            "HostName=共通アドレス継承ホスト\r\n" +
+            "UserName=custom_user\r\n" +
+            "[FFFTP\\Options\\Host1]\r\n" +
+            "Set=0\r\n" +
+            "HostName=共通ユーザー継承ホスト\r\n" +
+            "HostAdrs=host1.example.jp\r\n";
+        File.WriteAllText(iniPath, content, new UTF8Encoding(false));
+
+        var preview = FfftpIniMigrator.InspectIniFile(iniPath);
+        Assert.Equal(2, preview.HostCount);
+        Assert.Equal(2, preview.EncryptedPasswordCount);
+
+        var imp = FfftpIniMigrator.ImportFromIni(iniPath, masterPassword: null);
+        Assert.Equal(2, imp.Bookmarks.Count);
+        Assert.Equal(2, imp.PasswordDecryptedCount);
+        Assert.Equal(0, imp.PasswordUndecryptedCount);
+
+        Assert.Equal("共通アドレス継承ホスト", imp.Bookmarks[0].Name);
+        Assert.Equal("shared.example.jp", imp.Bookmarks[0].Host);
+        Assert.Equal("custom_user", imp.Bookmarks[0].User);
+        Assert.Equal("pass123", imp.Bookmarks[0].Password);
+        Assert.Equal(2121, imp.Bookmarks[0].Port);
+        Assert.Equal(EncryptionOption.ExplicitFtps, imp.Bookmarks[0].Encryption);
+
+        Assert.Equal("共通ユーザー継承ホスト", imp.Bookmarks[1].Name);
+        Assert.Equal("host1.example.jp", imp.Bookmarks[1].Host);
+        Assert.Equal("shared_user", imp.Bookmarks[1].User);
+        Assert.Equal("pass123", imp.Bookmarks[1].Password);
+    }
+
+    [Fact]
+    public void FfftpIniMigrator_WindowsLocalDir_UnescapesOfficialDoubledBackslashWithHexBytesAndEscapesDigitFoldersOnExport()
+    {
+        // P2 (v1.1.14):
+        // 1) Official FFFTP input combining `\\` path separators AND `\HH` byte escapes MUST NOT leave doubled `\\`!
+        // 2) ExportToIni MUST escape `\` as `\\` so digit-prefixed folders (e.g. C:\01_work\2026\ab_dir) survive FFFTP's \HH reader!
+        // 3) Legacy raw unescaped paths (C:\Users\new\test, C:\01data) MUST remain intact on import!
+        string iniPath = Path.Combine(_tempRoot, "p2_v1114_localdir_escapes.ini");
+        string content =
+            "[FFFTP]\r\nVersion=5800\r\n" +
+            "[FFFTP\\Options]\r\nSetNum=4\r\n" +
+            "[FFFTP\\Options\\Host0]\r\nSet=0\r\nHostName=OfficialMixed\r\nHostAdrs=h0.example.jp\r\nUserName=u\r\n" +
+            "LocalDir=C:\\\\Users\\\\\\E9\\96\\8B\\E7\\99\\BA\\\\01_data\r\n" +
+            "[FFFTP\\Options\\Host1]\r\nSet=0\r\nHostName=OfficialDoubledDigits\r\nHostAdrs=h1.example.jp\r\nUserName=u\r\n" +
+            "LocalDir=C:\\\\01_work\\\\2026_release\\\\ab_test\r\n" +
+            "[FFFTP\\Options\\Host2]\r\nSet=0\r\nHostName=RawUnescaped\r\nHostAdrs=h2.example.jp\r\nUserName=u\r\n" +
+            "LocalDir=C:\\Users\\new\\test\r\n" +
+            "[FFFTP\\Options\\Host3]\r\nSet=0\r\nHostName=RawDigitUnescaped\r\nHostAdrs=h3.example.jp\r\nUserName=u\r\n" +
+            "LocalDir=C:\\01data\r\n";
+        File.WriteAllText(iniPath, content, new UTF8Encoding(false));
+
+        var imp = FfftpIniMigrator.ImportFromIni(iniPath);
+        Assert.Equal(4, imp.Bookmarks.Count);
+        Assert.Equal(@"C:\Users\開発\01_data", imp.Bookmarks[0].LocalDir);
+        Assert.Equal(@"C:\01_work\2026_release\ab_test", imp.Bookmarks[1].LocalDir);
+        Assert.Equal(@"C:\Users\new\test", imp.Bookmarks[2].LocalDir);
+        Assert.Equal(@"C:\01data", imp.Bookmarks[3].LocalDir);
+
+        // Verify Export -> FFFTP-style unescape round-trip for digit-prefixed folders!
+        string outPath = Path.Combine(_tempRoot, "p2_v1114_digit_folder_export.ini");
+        FfftpIniMigrator.ExportToIni(outPath, imp.Bookmarks, includePasswords: false);
+        string exportedText = File.ReadAllText(outPath, Encoding.UTF8);
+        Assert.Contains(@"LocalDir=C:\\01_work\\2026_release\\ab_test", exportedText);
+        Assert.Contains(@"LocalDir=C:\\01data", exportedText);
+
+        var reimp = FfftpIniMigrator.ImportFromIni(outPath);
+        Assert.Equal(@"C:\Users\開発\01_data", reimp.Bookmarks[0].LocalDir);
+        Assert.Equal(@"C:\01_work\2026_release\ab_test", reimp.Bookmarks[1].LocalDir);
+        Assert.Equal(@"C:\Users\new\test", reimp.Bookmarks[2].LocalDir);
+        Assert.Equal(@"C:\01data", reimp.Bookmarks[3].LocalDir);
+    }
+
+    [Fact]
+    public void FfftpIniMigrator_EncryptAllDetectorOne_EncryptAllEnabledIni_StillVerifiesCleanly()
+    {
+        // P1 (v1.1.14): Official FFFTP INI with EncryptAll=1 (EncryptAllDetector decrypts to "1" + random tail)
+        // MUST also verify cleanly with the matching master password and reject wrong passwords!
+        const string detOneCustom = "0CB1B2B3B4B5B6B7B8B9BABBBCBDBEBF00:971C65B5F3A7B05B48BA97C7DB5F96BA";
+        const string passCustomJp = "0CF1F2F3F4F5F6F7F8F9FAFBFCFDFEFF00:F80C14C1E6B8A6B42144FF63B9CAEAE4781F1656B12A6DC783CD0F142F14D677";
+
+        string iniPath = Path.Combine(_tempRoot, "p1_v1114_detector_one.ini");
+        string content =
+            "[FFFTP]\r\nVersion=5800\r\n" +
+            "[FFFTP\\Options]\r\n" +
+            $"EncryptAllDetector={detOneCustom}\r\n" +
+            "SetNum=1\r\n" +
+            "[FFFTP\\Options\\Host0]\r\nSet=0\r\nHostName=EncAllHost\r\nHostAdrs=e.example.jp\r\nUserName=ue\r\n" +
+            $"Password={passCustomJp}\r\n";
+        File.WriteAllText(iniPath, content, new UTF8Encoding(false));
+
+        var ok = FfftpIniMigrator.ImportFromIni(iniPath, masterPassword: "MyMaster#2026");
+        Assert.Equal(1, ok.PasswordDecryptedCount);
+        Assert.Equal(0, ok.PasswordUndecryptedCount);
+        Assert.Equal("日本語パスワード58", ok.Bookmarks[0].Password);
+
+        var bad = FfftpIniMigrator.ImportFromIni(iniPath, masterPassword: "WrongMaster!");
+        Assert.Equal(0, bad.PasswordDecryptedCount);
+        Assert.Equal(1, bad.PasswordUndecryptedCount);
     }
 }
 

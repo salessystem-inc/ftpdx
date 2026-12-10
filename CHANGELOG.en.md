@@ -1,3 +1,16 @@
+## [v1.1.14] - 2026-12-10 (P1 FFFTP v5.8 Normal INI Password Migration + P2 Fixes: Encrypted EncryptAllDetector, DefaultHost Inheritance & Windows Path Escaping)
+
+### Critical Fixes (P1)
+- **[P1] Fixed FFFTP v5.8 normal INI `EncryptAllDetector` (`"0"`) verification and random tail bytes after NUL in `0C` decryption (`FfftpIniMigrator.cs`)**:
+  - Updated `VerifyFileMasterPasswordIfPresent` / `TryVerifyOfficialEncryptAllDetector` to accept both `"0"` (default FFFTP normal mode) and `"1"` (EncryptAll mode) decrypted with the official 16-byte key, rejecting all `0C` host passwords when the master password mismatches.
+  - Updated `TryDecryptAes0CRaw` to allow FFFTP's random padding bytes following the `\0` string terminator so short ASCII, Japanese, fixed-buffer, and block-boundary (16/32-byte no-NUL) `0C` passwords all decrypt reliably.
+
+### Fixed & Improved (P2)
+- **[P2-01]** Emitted `EncryptAllDetector` in `[FFFTP\Options]` as `0C`-encrypted `"0"` instead of plaintext `"1"` so official FFFTP does not flag exported INIs as corrupted (`FfftpIniMigrator.cs`).
+- **[P2-02]** Inherited `HostAdrs`, `UserName`, and `Password` from `[FFFTP\Options\DefaultHost]` in both `InspectIniFile` and `ImportFromIni` (`FfftpIniMigrator.cs`).
+- **[P2-03]** Fixed official FFFTP Windows `LocalDir` unescaping when `\\` and `\HH` appear together (eliminating leftover doubled backslashes) and added `EscapeFfftpIniValue` (`\` -> `\\`) on export so digit/hex-prefixed folder names (e.g., `C:\01_work\2026`) survive FFFTP's `\HH` reader (`FfftpIniMigrator.cs`).
+- **[Tests]** Added 4 `[Fact]` tests in `PlatformServicesTests.cs` (396 total cases: 360 Core on 3 OSes + 36 Windows).
+
 ## [v1.1.13] - 2026-12-10 (P1 Connection-Identity Credential Isolation, Official FFFTP v5.8 INI Parity & P2/P3 Fixes)
 
 ### Security & Critical Fixes (P1)
