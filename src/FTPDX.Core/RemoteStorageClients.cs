@@ -1557,6 +1557,84 @@ internal sealed class SftpRemoteStorageClient : IRemoteStorageClient
     }
 }
 
+/// <summary>
+/// P2-01 (v1.1.10): WebDAV / Amazon S3 通信で、利用者が指定した接続先以外のホスト・スキーム・ポートへ
+/// アップロード内容や認証情報（Basic 認証 / S3 セッショントークン）がリダイレクト送信されることを防ぐ厳格検証ヘルパー。
+/// </summary>
+internal static class HttpRedirectSecurityHelper
+{
+    public static bool IsRedirectStatusCode(HttpStatusCode statusCode)
+        => statusCode is HttpStatusCode.MovedPermanently
+            or HttpStatusCode.Redirect
+            or HttpStatusCode.RedirectMethod
+            or HttpStatusCode.TemporaryRedirect
+            or HttpStatusCode.PermanentRedirect;
+
+    public static bool TryResolveSameOriginRedirectUri(
+        Uri requestUri,
+        Uri? locationHeader,
+        out Uri? resolvedTarget,
+        out string rejectReason)
+    {
+        resolvedTarget = null;
+        rejectReason = "";
+
+        if (locationHeader == null)
+        {
+            rejectReason = "Location ヘッダーが指定されていません。";
+            return false;
+        }
+
+        Uri candidate;
+        try
+        {
+            candidate = locationHeader.IsAbsoluteUri
+                ? locationHeader
+                : new Uri(requestUri, locationHeader);
+        }
+        catch (Exception ex)
+        {
+            rejectReason = $"Location ヘッダーの解析に失敗しました ({ex.Message})。";
+            return false;
+        }
+
+        if (!string.IsNullOrEmpty(candidate.UserInfo))
+        {
+            rejectReason = $"ユーザー情報を含むリダイレクト先は許可されていません ({candidate.GetLeftPart(UriPartial.Authority)})。";
+            return false;
+        }
+
+        bool sameScheme = string.Equals(requestUri.Scheme, candidate.Scheme, StringComparison.OrdinalIgnoreCase);
+        bool sameHost = string.Equals(requestUri.IdnHost, candidate.IdnHost, StringComparison.OrdinalIgnoreCase);
+        bool samePort = requestUri.Port == candidate.Port;
+
+        if (!sameScheme || !sameHost || !samePort)
+        {
+            rejectReason =
+                $"指定接続先 ({requestUri.Scheme}://{requestUri.IdnHost}:{requestUri.Port}) と異なるリダイレクト先 ({candidate.Scheme}://{candidate.IdnHost}:{candidate.Port}) への転送をセキュリティ保護のためブロックしました。";
+            return false;
+        }
+
+        resolvedTarget = candidate;
+        return true;
+    }
+
+    public static string FormatRedirectBlockDetail(HttpResponseMessage resp, Uri? requestUri)
+    {
+        int code = (int)resp.StatusCode;
+        Uri? loc = resp.Headers.Location;
+        if (loc == null)
+        {
+            return $"HTTP {code} {resp.ReasonPhrase}";
+        }
+        if (requestUri != null && !TryResolveSameOriginRedirectUri(requestUri, loc, out _, out string reason))
+        {
+            return $"HTTP {code}: {reason}";
+        }
+        return $"HTTP {code} -> {loc}";
+    }
+}
+
 internal sealed class WebDavRemoteStorageClient : IRemoteStorageClient
 {
     private static readonly HttpMethod MethodPropfind = new("PROPFIND");
@@ -2115,6 +2193,7 @@ internal sealed class WebDavRemoteStorageClient : IRemoteStorageClient
         {
             ConnectTimeout = TimeSpan.FromSeconds(15),
             PooledConnectionLifetime = TimeSpan.FromMinutes(5),
+            AllowAutoRedirect = false,
             PreAuthenticate = true,
             AutomaticDecompression = DecompressionMethods.None,
             SslOptions = new System.Net.Security.SslClientAuthenticationOptions
@@ -2154,7 +2233,7 @@ internal sealed class WebDavRemoteStorageClient : IRemoteStorageClient
     private HttpRequestMessage CreateRequest(HttpMethod method, Uri uri)
     {
         var req = new HttpRequestMessage(method, uri);
-        req.Headers.UserAgent.ParseAdd("FTPDX/1.1.9");
+        req.Headers.UserAgent.ParseAdd("FTPDX/1.1.11");
         if (_sendPreemptiveBasicAuth && (!string.IsNullOrEmpty(_info.User) || !string.IsNullOrEmpty(_info.Password)))
         {
             string rawCreds = $"{_info.User ?? ""}:{_info.Password ?? ""}";
@@ -2172,6 +2251,12 @@ internal sealed class WebDavRemoteStorageClient : IRemoteStorageClient
         if (resp.StatusCode == HttpStatusCode.Forbidden)
         {
             throw new RemoteProtocolRejectionException("403", $"WebDAV アクセス拒否 (403 Forbidden): {context}");
+        }
+        if (HttpRedirectSecurityHelper.IsRedirectStatusCode(resp.StatusCode))
+        {
+            string redirDetail = HttpRedirectSecurityHelper.FormatRedirectBlockDetail(resp, resp.RequestMessage?.RequestUri);
+            throw new RemoteProtocolRejectionException(((int)resp.StatusCode).ToString(CultureInfo.InvariantCulture),
+                $"WebDAV リダイレクトをセキュリティ保護のため拒否しました ({redirDetail}): {context}");
         }
         if ((int)resp.StatusCode >= 400 && (int)resp.StatusCode < 500)
         {
@@ -2257,6 +2342,12 @@ internal sealed class WebDavRemoteStorageClient : IRemoteStorageClient
         {
             throw new RemoteAuthenticationException("WebDAV 認証エラー (401)");
         }
+        if (HttpRedirectSecurityHelper.IsRedirectStatusCode(resp.StatusCode))
+        {
+            string redirDetail = HttpRedirectSecurityHelper.FormatRedirectBlockDetail(resp, rootUri);
+            throw new RemoteProtocolRejectionException(((int)resp.StatusCode).ToString(CultureInfo.InvariantCulture),
+                $"WebDAV Keep-Alive リダイレクト拒否 ({redirDetail})");
+        }
         if ((int)resp.StatusCode >= 500)
         {
             throw new IOException($"WebDAV Keep-Alive 失敗 ({(int)resp.StatusCode})");
@@ -2279,19 +2370,43 @@ internal sealed class WebDavRemoteStorageClient : IRemoteStorageClient
             "WebDAV",
             "存在確認 (PROPFIND)",
             ct);
-        if (resp.StatusCode is HttpStatusCode.MovedPermanently or HttpStatusCode.Redirect or HttpStatusCode.TemporaryRedirect or HttpStatusCode.PermanentRedirect &&
-            !uri.AbsolutePath.EndsWith('/'))
+        if (HttpRedirectSecurityHelper.IsRedirectStatusCode(resp.StatusCode))
         {
+            // P2-01 (v1.1.10): 末尾スラッシュ補完の再要求を行う場合も、Location のスキーム・ホスト・ポート一致を厳格照合する
+            Uri? loc = resp.Headers.Location;
+            if (loc != null && !HttpRedirectSecurityHelper.TryResolveSameOriginRedirectUri(uri, loc, out Uri? sameOriginTarget, out string rejectReason))
+            {
+                int code = (int)resp.StatusCode;
+                resp.Dispose();
+                throw new RemoteProtocolRejectionException(code.ToString(CultureInfo.InvariantCulture),
+                    $"WebDAV PROPFIND リダイレクト拒否 (HTTP {code}: {rejectReason}): {exact}");
+            }
+
+            Uri expectedDirUri = BuildWebDavUri(_info.Host, _info.Port, _useHttps, _basePath, exact, trailingSlash: true);
+            bool matchesTrailingSlashDir = !uri.AbsolutePath.EndsWith('/') &&
+                (loc == null ||
+                 (HttpRedirectSecurityHelper.TryResolveSameOriginRedirectUri(uri, loc, out Uri? resolvedDir, out _) &&
+                  resolvedDir != null &&
+                  string.Equals(resolvedDir.AbsolutePath, expectedDirUri.AbsolutePath, StringComparison.Ordinal)));
+
+            if (!matchesTrailingSlashDir)
+            {
+                string redirDetail = HttpRedirectSecurityHelper.FormatRedirectBlockDetail(resp, uri);
+                int code = (int)resp.StatusCode;
+                resp.Dispose();
+                throw new RemoteProtocolRejectionException(code.ToString(CultureInfo.InvariantCulture),
+                    $"WebDAV PROPFIND 予期しないリダイレクトを拒否しました ({redirDetail}): {exact}");
+            }
+
             resp.Dispose();
-            Uri dirUri = BuildWebDavUri(_info.Host, _info.Port, _useHttps, _basePath, exact, trailingSlash: true);
-            using var dirReq = CreateRequest(MethodPropfind, dirUri);
+            using var dirReq = CreateRequest(MethodPropfind, expectedDirUri);
             dirReq.Headers.Add("Depth", "0");
             dirReq.Content = new StringContent(PropfindBody, Encoding.UTF8, "application/xml");
             resp = await HttpStreamTransferHelper.SendRequestWithTimeoutAsync(
                 tok => http.SendAsync(dirReq, HttpCompletionOption.ResponseHeadersRead, tok),
                 exact,
                 "WebDAV",
-                "存在確認 (PROPFINDリダイレクト)",
+                "存在確認 (PROPFIND末尾スラッシュ再要求)",
                 ct);
         }
         using var finalResp = resp;
@@ -3087,6 +3202,7 @@ internal sealed class S3RemoteStorageClient : IRemoteStorageClient
         {
             ConnectTimeout = TimeSpan.FromSeconds(15),
             PooledConnectionLifetime = TimeSpan.FromMinutes(5),
+            AllowAutoRedirect = false,
             AutomaticDecompression = DecompressionMethods.None,
             SslOptions = new System.Net.Security.SslClientAuthenticationOptions
             {
@@ -3119,7 +3235,7 @@ internal sealed class S3RemoteStorageClient : IRemoteStorageClient
         var http = _http ?? throw new IOException("Amazon S3 に接続されていません。");
         var (uri, canonicalPath) = BuildS3RequestTarget(_endpointHost, _info.Port, _useHttps, bucket, key, _info.S3ForcePathStyle, queryParams);
         using var req = new HttpRequestMessage(method, uri);
-        req.Headers.UserAgent.ParseAdd("FTPDX/1.1.9");
+        req.Headers.UserAgent.ParseAdd("FTPDX/1.1.11");
         if (content != null) req.Content = content;
 
         S3SigV4Signer.SignRequest(
@@ -3201,10 +3317,12 @@ internal sealed class S3RemoteStorageClient : IRemoteStorageClient
             throw new RemoteAuthenticationException($"Amazon S3 認証エラー ({detail}): {context}");
         }
 
-        if (resp.StatusCode == HttpStatusCode.MovedPermanently || s3Code == "PermanentRedirect")
+        if (HttpRedirectSecurityHelper.IsRedirectStatusCode(resp.StatusCode) ||
+            s3Code is "PermanentRedirect" or "TemporaryRedirect")
         {
-            throw new RemoteProtocolRejectionException("301",
-                $"Amazon S3 リージョンまたはエンドポイントが一致しません ({detail})。リージョン設定を確認してください: {context}");
+            string redirDetail = HttpRedirectSecurityHelper.FormatRedirectBlockDetail(resp, resp.RequestMessage?.RequestUri);
+            throw new RemoteProtocolRejectionException(((int)resp.StatusCode).ToString(CultureInfo.InvariantCulture),
+                $"Amazon S3 リダイレクトをセキュリティ保護のためブロックしました ({detail} / {redirDetail})。接続先エンドポイント・リージョン設定を確認してください: {context}");
         }
 
         if ((int)resp.StatusCode >= 400 && (int)resp.StatusCode < 500)
@@ -3716,7 +3834,7 @@ internal sealed class S3RemoteStorageClient : IRemoteStorageClient
             async (content, tok) =>
             {
                 using var req = new HttpRequestMessage(HttpMethod.Put, uri);
-                req.Headers.UserAgent.ParseAdd("FTPDX/1.1.9");
+                req.Headers.UserAgent.ParseAdd("FTPDX/1.1.11");
                 req.Content = content;
                 S3SigV4Signer.SignRequest(
                     req,

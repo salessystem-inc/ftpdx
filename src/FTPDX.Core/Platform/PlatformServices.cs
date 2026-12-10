@@ -29,10 +29,17 @@ public interface ICrossProcessLock
     IDisposable? TryAcquireHandle(string lockName, string? lockDirectory, TimeSpan timeout);
 }
 
+public readonly record struct CredentialStorageStatus(
+    string StorageKind,
+    string KeyLocationDescription,
+    bool IsFileFallback);
+
 public interface ISecretProtector
 {
     string Protect(string plainText);
     string Unprotect(string protectedText);
+    CredentialStorageStatus GetCredentialStorageStatus()
+        => new("unknown", "", false);
     bool TryUnprotect(string protectedText, out string plainText)
     {
         if (string.IsNullOrEmpty(protectedText))
@@ -478,6 +485,9 @@ public sealed class WindowsDpapiSecretProtector : ISecretProtector
     public string Unprotect(string protectedText)
         => TryUnprotect(protectedText, out string plain) ? plain : "";
 
+    public CredentialStorageStatus GetCredentialStorageStatus()
+        => new("dpapi", "Windows DPAPI (CurrentUser)", IsFileFallback: false);
+
     [SupportedOSPlatform("windows")]
     private static byte[] ProtectWindows(byte[] data)
         => ProtectedData.Protect(data, Entropy, DataProtectionScope.CurrentUser);
@@ -675,6 +685,80 @@ public sealed class UnixAesGcmSecretProtector : ISecretProtector
 
     public string Unprotect(string protectedText)
         => TryUnprotect(protectedText, out string plain) ? plain : "";
+
+    /// <summary>
+    /// P2-05 (v1.1.10): 現在使用中または既定で使用される認証情報マスター鍵の保存先を返す。
+    /// ローカル鍵ファイル (.master.key) フォールバックを使用している場合は IsFileFallback=true と正確なファイルパスを明示する。
+    /// </summary>
+    public CredentialStorageStatus GetCredentialStorageStatus()
+    {
+        string keyDir = EffectiveKeyDir;
+        string keyFilePath = Path.Combine(keyDir, ".master.key");
+        string metaPath = Path.Combine(keyDir, ".master.meta");
+
+        lock (_keySync)
+        {
+            if (!string.IsNullOrEmpty(_masterPassword))
+            {
+                return new CredentialStorageStatus(SourceMasterPassword, Path.Combine(keyDir, ".master.salt"), IsFileFallback: false);
+            }
+
+            if (!string.IsNullOrEmpty(_cachedKeySource) &&
+                string.Equals(_cachedKeyDir, keyDir, StringComparison.Ordinal))
+            {
+                return BuildStorageStatusFromSource(_cachedKeySource!, keyDir);
+            }
+        }
+
+        try
+        {
+            MasterKeyMeta? meta = ReadMetaOrThrowIfCorruptUnlocked(metaPath);
+            if (meta != null && !string.IsNullOrWhiteSpace(meta.Source))
+            {
+                return BuildStorageStatusFromSource(meta.Source, keyDir);
+            }
+        }
+        catch
+        {
+            return new CredentialStorageStatus("meta_error", metaPath, IsFileFallback: false);
+        }
+
+        if (File.Exists(keyFilePath))
+        {
+            return new CredentialStorageStatus(SourceKeyFile, keyFilePath, IsFileFallback: true);
+        }
+
+        if (DisableOsKeyringForTest)
+        {
+            return new CredentialStorageStatus(SourceKeyFile, keyFilePath, IsFileFallback: true);
+        }
+
+        if (OperatingSystem.IsMacOS())
+        {
+            return new CredentialStorageStatus(SourceKeychain, "macOS Keychain (jp.ftpdx.masterkey)", IsFileFallback: false);
+        }
+
+        if (OperatingSystem.IsLinux() || ForceLinuxKeyringPathForTest || TestCommandRunnerOverride != null)
+        {
+            var probe = LookupLinuxSecretServiceDetailed(preferredKeyId: null);
+            if (probe.Status == KeyringLookupStatus.NotInstalled)
+            {
+                return new CredentialStorageStatus(SourceKeyFile, keyFilePath, IsFileFallback: true);
+            }
+            return new CredentialStorageStatus(SourceSecretService, "Linux Secret Service (libsecret / secret-tool)", IsFileFallback: false);
+        }
+
+        return new CredentialStorageStatus(SourceKeyFile, keyFilePath, IsFileFallback: true);
+    }
+
+    private static CredentialStorageStatus BuildStorageStatusFromSource(string source, string keyDir)
+        => source switch
+        {
+            SourceKeychain => new CredentialStorageStatus(SourceKeychain, "macOS Keychain (jp.ftpdx.masterkey)", IsFileFallback: false),
+            SourceSecretService => new CredentialStorageStatus(SourceSecretService, "Linux Secret Service (libsecret / secret-tool)", IsFileFallback: false),
+            SourceMasterPassword => new CredentialStorageStatus(SourceMasterPassword, Path.Combine(keyDir, ".master.salt"), IsFileFallback: false),
+            _ => new CredentialStorageStatus(SourceKeyFile, Path.Combine(keyDir, ".master.key"), IsFileFallback: true)
+        };
 
     public bool TryUnprotect(string protectedText, out string plainText)
     {

@@ -19,13 +19,13 @@
 ### 2.1 標準ビルド（ポータブルEXE＋インストーラーセットアップEXE 同時生成）
 `build.bat`（または `build_installer.bat`）をダブルクリックします。
 - ポータブル版（インストール不要）: `dist\FTPDX.exe`（および `dist\lang\*.json`）
-- インストーラー版（セットアップ）: `dist-installer\FTPDX_Setup_v1.1.9.exe`
+- インストーラー版（セットアップ）: `dist-installer\FTPDX_Setup_v1.1.11.exe`
 - 実行要件: 実行PCに **`.NET 10 Desktop Runtime 10.0.15` 以降** が必要（https://dotnet.microsoft.com/download/dotnet/10.0）
 
 ### 2.2 完全スタンドアロンビルド（.NET未導入PC配布用・両方同時生成）
 `build_standalone.bat` をダブルクリックします。
 - 完全単体ポータブル版（インストール不要）: `dist-standalone\FTPDX.exe`
-- 完全単体インストーラー版（セットアップ）: `dist-installer-standalone\FTPDX_Setup_v1.1.9_standalone.exe`
+- 完全単体インストーラー版（セットアップ）: `dist-installer-standalone\FTPDX_Setup_v1.1.11_standalone.exe`
 - 実行要件: 追加ランタイム不要（Windows 10/11 であればそのまま起動・インストール可能）
 
 ---
@@ -38,18 +38,18 @@
    - ブックマーク（`bookmarks.json`）および設定（`settings.json`）は `%AppData%\FTPDX\` に保存されるため、リポジトリ内には生成されません。
    - `.gitignore` に `bin/`, `obj/`, `dist/`, `dist-standalone/`, `dist-installer/`, `dist-installer-standalone/`, `installer/payload.zip`, `push_to_github.bat` が含まれていることを確認してください。
 2. **ワンクリック公開・更新（`push_to_github.bat`）または手動コマンド**:
-   - 新規公開・既存リポジトリの更新（例: `v1.1.8` → `v1.1.9`）のどちらでも、展開フォルダ内の `push_to_github.bat` をダブルクリックするだけで自動反映されます。
+   - 新規公開・既存リポジトリの更新（例: `v1.1.10` → `v1.1.11`）のどちらでも、展開フォルダ内の `push_to_github.bat` をダブルクリックするだけで自動反映されます。
    - 手動で更新する場合:
    ```bat
    cd ftpdx
    git add -A
-   git commit -m "Release FTPDX v1.1.9"
+   git commit -m "Release FTPDX v1.1.11"
    git push origin main
-   git tag -a v1.1.9 -m "FTPDX v1.1.9"
-   git push origin v1.1.9
+   git tag -a v1.1.11 -m "FTPDX v1.1.11"
+   git push origin v1.1.11
    ```
 3. **GitHub Actions 自動リリース（Windows / macOS / Linux 3 OS 対応）**:
-   - タグ `v1.1.9` をプッシュすると `.github/workflows/build-and-release.yml` が自動実行され、Windows 4点・macOS 2点（`arm64` / `x64` `.dmg`）・Linux 2点（`.deb` / `.tar.gz`）の全 8 アセットと `SHA256SUMS.txt` が `https://github.com/salessystem-inc/ftpdx/releases` に自動公開されます。
+   - タグ `v1.1.11` をプッシュすると `.github/workflows/build-and-release.yml` が自動実行され、Windows 4点・macOS 2点（`arm64` / `x64` `.dmg`）・Linux 2点（`.deb` / `.tar.gz`）の全 8 アセットと `SHA256SUMS.txt` が `https://github.com/salessystem-inc/ftpdx/releases` に自動公開されます。
 4. **本番コード署名（Windows: Azure Artifact Signing OIDC / macOS: Developer ID ＋ 公証）の有効化**:
    - **Windows（Azure Artifact Signing・OIDC 推奨）**:
      - Azure ポータルで `Japan East` に Artifact Signing アカウントと法人 ID 検証済み `Public Trust` 証明書プロファイルを作成し、Entra アプリ登録へ GitHub Actions 向けフェデレーション資格情報（OIDC）と `Artifact Signing Certificate Profile Signer` ロールを付与します。
@@ -57,8 +57,9 @@
      - 既存の PFX 証明書を使う場合のみ、後方互換として `WIN_SIGN_CERT_BASE64`, `WIN_SIGN_CERT_PASSWORD`, 任意で `WIN_SIGN_TIMESTAMP_URL` も利用可能です。
    - **macOS（Developer ID Application ＋ 公証 Notarization）**:
      - リポジトリの **GitHub Secrets** に `APPLE_CERT_BASE64`, `APPLE_CERT_PASSWORD`, `APPLE_SIGNING_IDENTITY`, `APPLE_NOTARY_APPLE_ID`, `APPLE_NOTARY_TEAM_ID`, `APPLE_NOTARY_PASSWORD` を登録します（.NET JIT 用 `packaging/macos/entitlements.plist` による内側からの署名・公証・ステープル・DMG マウント内 `spctl` 検証まで自動実行されます）。
-   - **本番署名の必須化**:
-     - **Repository Variables** に `REQUIRE_PRODUCTION_SIGNING=true` を設定すると、署名設定が欠落した未署名ビルドを CI で自動停止し、署名・タイムスタンプ・公証検証済みの配布物のみを公開できます。
+   - **保護付き GitHub Environment (`release`) への分離と本番署名の必須化**:
+     - 署名ジョブ（`build-windows-release` / `build-macos-release`）は **`v*` タグプッシュ** または手動 `workflow_dispatch`（`enable_signing=true` 指定時）にのみ実行され、保護付き GitHub Environment **`release`** に紐付いています（通常の `main` プッシュやフォーク PR の CI には署名設定や Azure OIDC が一切適用されません）。
+     - GitHub リポジトリの **Settings → Environments → `release`** に上記 Secrets / Variables と `REQUIRE_PRODUCTION_SIGNING=true` を登録し、デプロイ許可ブランチ／タグを `v*` タグに限定してください。Apple 側も 6 項目すべてが揃っていない部分設定状態では DMG 生成前に即停止します。
 
 ---
 

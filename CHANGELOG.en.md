@@ -1,3 +1,29 @@
+## [v1.1.11] - 2026-12-10 (FFFTP v5.8 INI Migration Fixes: Japanese HostName Mojibake & 0C/0A Password Decryption)
+
+### Fixed (2 Real-World FFFTP INI Migration Bugs)
+- **[Fix 1] Fixed garbled Japanese host names when importing FFFTP v5.8 UTF-8 INI files (`FfftpIniMigrator.cs`)**:
+  - Replaced whole-file strict UTF-8 decoding (where a single non-UTF-8 byte in another section forced the entire file to Shift_JIS CP932) with line-level UTF-8 / CP932 hybrid detection and Japanese readability scoring, plus BOM-less UTF-16 LE/BE detection, automatic `CodePagesEncodingProvider` registration, and quoted key unquoting.
+- **[Fix 2] Fixed FFFTP v5.8 `PassWord=0C...` passwords not being imported (`FfftpIniMigrator.cs`)**:
+  - Implemented the authentic FFFTP v1.98b–v5.8 `0C` AES-256-CBC key derivation (two salted SHA-1 digests concatenated to 32 bytes with 4-byte word endianness swap) and NUL-terminated buffer extraction, while preserving backward compatibility with legacy FTPDX SHA-256 `0C` exports and updating `ExportToIni` to emit FFFTP-compatible `0C` ciphertext.
+  - Also implemented authentic FFFTP `0A` bit-rotation password decryption.
+- **[Tests]** Added 5 `[Fact]` regression tests in `PlatformServicesTests.cs` (383 total cases: 347 Core on 3 OSes + 36 Windows).
+
+## [v1.1.10] - 2026-12-10 (All 5 P2 Fixes: WebDAV/S3 Redirect Lockdown, Protected `release` CI Environment, macOS Pre-Build Notarization Gate, Atomic Push & `libsecret-tools`)
+
+### Fixed & Improved (All 5 P2 Findings)
+- **[P2-01] Blocked cross-host redirects on WebDAV and Amazon S3 (`RemoteStorageClients.cs`)**:
+  - Set `AllowAutoRedirect = false` on both `WebDavRemoteStorageClient` and `S3RemoteStorageClient` `SocketsHttpHandler` instances so uploaded payloads, Basic credentials, and `x-amz-security-token` are never forwarded to another host.
+  - Added `HttpRedirectSecurityHelper` to strictly verify scheme, host, and port (and forbid userinfo) before allowing WebDAV trailing-slash collection `PROPFIND` retries; all other `3xx` redirects on WebDAV and S3 raise `RemoteProtocolRejectionException`.
+- **[P2-02] Isolated production signing jobs into protected GitHub Environment `release` (`build-and-release.yml`)**:
+  - Separated unsigned CI jobs (`build`, `build-macos`) for `main`, PRs, and fork PRs from production signing jobs (`build-windows-release`, `build-macos-release`), which run only on `v*` tags or explicit `workflow_dispatch` (`enable_signing=true`) under `environment: release`.
+- **[P2-03] Enforced all-or-nothing Apple signing & notarization validation prior to macOS DMG creation (`build-and-release.yml`)**:
+  - `build-macos-release` validates all 6 Apple signing/notarization secrets up front and fails fast before `dotnet publish` or `hdiutil create` if only a subset is configured, preventing signed-but-unnotarized DMGs from ever being published.
+- **[P2-04] Pre-verified tags and switched to atomic branch+tag push in `push_to_github.bat`**:
+  - Verifies remote and local tag consistency before pushing `main`, then publishes both via `git push --atomic -u origin main "refs/tags/%VERSION_TAG%"`.
+- **[P2-05] Added `libsecret-tools` to Linux `.deb` `Depends` and disclosed key-file fallback path (`build-and-release.yml`, `PlatformServices.cs`, `MainWindow.cs`, `LocalizationManager.cs`, `lang/*.json`)**:
+  - Added `libsecret-tools` to `.deb` `Depends` (`Recommends: gnome-keyring | kwalletmanager`) with `command -v secret-tool` CI verification, and added `ISecretProtector.GetCredentialStorageStatus()` to explicitly log and notify the exact `.master.key` file path whenever file fallback is used.
+- **[Tests]** Added 4 `[Fact]` tests in `PlatformServicesTests.cs` covering redirect origin validation, live dual-socket WebDAV & S3 `307`/`301` redirect blocking, and key-file storage status disclosure (378 total cases: 342 Core on 3 OSes + 36 Windows).
+
 ## [v1.1.9] - 2026-12-10 (Updated GitHub README & Bundled Manuals With Latest Features and Code Signing Notice)
 
 ### Documentation & Release Packaging

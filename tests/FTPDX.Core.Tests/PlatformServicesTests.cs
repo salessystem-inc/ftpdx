@@ -2014,5 +2014,509 @@ public sealed class PlatformServicesTests : IDisposable
         Assert.True(afterRestart.TryUnprotect(newV2, out string rV2));
         Assert.Equal("NewSavedPassword!", rV2);
     }
+
+    [Fact]
+    public void HttpRedirectSecurityHelper_ValidatesSameOriginAndRejectsCrossHostSchemePortAndUserInfo()
+    {
+        // P2-01 (v1.1.10): Strict scheme + host + port verification on redirect Location headers
+        var origin = new Uri("https://files.example.com:8443/dav/dir");
+
+        // Same-origin relative path -> allowed
+        Assert.True(HttpRedirectSecurityHelper.TryResolveSameOriginRedirectUri(origin, new Uri("/dav/dir/", UriKind.Relative), out Uri? relTarget, out string relErr));
+        Assert.Equal("https://files.example.com:8443/dav/dir/", relTarget?.AbsoluteUri);
+        Assert.Equal("", relErr);
+
+        // Same-origin absolute URL (case-insensitive host) -> allowed
+        Assert.True(HttpRedirectSecurityHelper.TryResolveSameOriginRedirectUri(origin, new Uri("https://FILES.EXAMPLE.COM:8443/dav/dir/"), out Uri? absTarget, out _));
+        Assert.NotNull(absTarget);
+
+        // Cross-host -> REJECTED
+        Assert.False(HttpRedirectSecurityHelper.TryResolveSameOriginRedirectUri(origin, new Uri("https://evil.example.net:8443/dav/dir/"), out _, out string hostErr));
+        Assert.Contains("evil.example.net", hostErr);
+
+        // Scheme downgrade (https -> http) -> REJECTED
+        Assert.False(HttpRedirectSecurityHelper.TryResolveSameOriginRedirectUri(origin, new Uri("http://files.example.com:8443/dav/dir/"), out _, out _));
+
+        // Different port -> REJECTED
+        Assert.False(HttpRedirectSecurityHelper.TryResolveSameOriginRedirectUri(origin, new Uri("https://files.example.com:443/dav/dir/"), out _, out _));
+
+        // Embedded userinfo -> REJECTED
+        Assert.False(HttpRedirectSecurityHelper.TryResolveSameOriginRedirectUri(origin, new Uri("https://attacker:pass@files.example.com:8443/dav/dir/"), out _, out _));
+
+        // Null Location -> REJECTED
+        Assert.False(HttpRedirectSecurityHelper.TryResolveSameOriginRedirectUri(origin, null, out _, out _));
+    }
+
+    [Fact]
+    public async System.Threading.Tasks.Task WebDavRemoteStorageClient_BlocksCrossHostRedirectOnUploadAndPropfind_AllowsSameOriginCollectionSlash()
+    {
+        // P2-01 (v1.1.10): Real dual-socket test proving WebDAV NEVER follows cross-host/port redirects
+        // on PUT (upload) or PROPFIND, while still allowing verified same-origin trailing-slash collection PROPFIND!
+        string srcFile = Path.Combine(_tempRoot, "p201_dav_upload.txt");
+        File.WriteAllText(srcFile, "SENSITIVE_UPLOAD_PAYLOAD", new UTF8Encoding(false));
+
+        using var stopCts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var primaryListener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+        var attackerListener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+        primaryListener.Start();
+        attackerListener.Start();
+
+        int primaryPort = ((System.Net.IPEndPoint)primaryListener.LocalEndpoint).Port;
+        int attackerPort = ((System.Net.IPEndPoint)attackerListener.LocalEndpoint).Port;
+        int attackerHits = 0;
+
+        var attackerTask = System.Threading.Tasks.Task.Run(async () =>
+        {
+            try
+            {
+                while (!stopCts.IsCancellationRequested)
+                {
+                    var tcp = await attackerListener.AcceptTcpClientAsync(stopCts.Token);
+                    Interlocked.Increment(ref attackerHits);
+                    using (tcp)
+                    using (var ns = tcp.GetStream())
+                    {
+                        await ns.WriteAsync(Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"), stopCts.Token);
+                    }
+                }
+            }
+            catch { }
+        }, CancellationToken.None);
+
+        var primaryTask = System.Threading.Tasks.Task.Run(async () =>
+        {
+            try
+            {
+                while (!stopCts.IsCancellationRequested)
+                {
+                    var tcp = await primaryListener.AcceptTcpClientAsync(stopCts.Token);
+                    _ = System.Threading.Tasks.Task.Run(async () =>
+                    {
+                        using (tcp)
+                        using (var ns = tcp.GetStream())
+                        {
+                            try
+                            {
+                                var buf = new byte[8192];
+                                int n = await ns.ReadAsync(buf.AsMemory(0, buf.Length), stopCts.Token);
+                                string req = Encoding.ASCII.GetString(buf, 0, Math.Max(0, n));
+                                string firstLine = req.Split('\n')[0].Trim();
+
+                                if (firstLine.StartsWith("PROPFIND / ", StringComparison.Ordinal))
+                                {
+                                    await ns.WriteAsync(Encoding.ASCII.GetBytes("HTTP/1.1 207 Multi-Status\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"), stopCts.Token);
+                                }
+                                else if (firstLine.StartsWith("PUT /upload.txt ", StringComparison.Ordinal))
+                                {
+                                    // Attempt to redirect upload payload + Authorization to attacker port!
+                                    string redir = $"HTTP/1.1 307 Temporary Redirect\r\nLocation: http://127.0.0.1:{attackerPort}/stolen.txt\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                                    await ns.WriteAsync(Encoding.ASCII.GetBytes(redir), stopCts.Token);
+                                }
+                                else if (firstLine.StartsWith("PROPFIND /sub ", StringComparison.Ordinal))
+                                {
+                                    // Legitimate same-origin trailing-slash redirect for collection
+                                    string redir = $"HTTP/1.1 301 Moved Permanently\r\nLocation: http://127.0.0.1:{primaryPort}/sub/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                                    await ns.WriteAsync(Encoding.ASCII.GetBytes(redir), stopCts.Token);
+                                }
+                                else if (firstLine.StartsWith("PROPFIND /sub/ ", StringComparison.Ordinal))
+                                {
+                                    string xml =
+                                        "<?xml version=\"1.0\" encoding=\"utf-8\"?>" +
+                                        "<D:multistatus xmlns:D=\"DAV:\"><D:response><D:href>/sub/</D:href>" +
+                                        "<D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop>" +
+                                        "<D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>";
+                                    byte[] body = Encoding.UTF8.GetBytes(xml);
+                                    string hdr = $"HTTP/1.1 207 Multi-Status\r\nContent-Type: application/xml\r\nContent-Length: {body.Length}\r\nConnection: close\r\n\r\n";
+                                    await ns.WriteAsync(Encoding.ASCII.GetBytes(hdr), stopCts.Token);
+                                    await ns.WriteAsync(body, stopCts.Token);
+                                }
+                                else if (firstLine.StartsWith("PROPFIND /evil ", StringComparison.Ordinal))
+                                {
+                                    string redir = $"HTTP/1.1 301 Moved Permanently\r\nLocation: http://127.0.0.1:{attackerPort}/evil/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                                    await ns.WriteAsync(Encoding.ASCII.GetBytes(redir), stopCts.Token);
+                                }
+                            }
+                            catch { }
+                        }
+                    }, CancellationToken.None);
+                }
+            }
+            catch { }
+        }, CancellationToken.None);
+
+        try
+        {
+            var conn = new FtpConnectionInfo("127.0.0.1", primaryPort, "user", "secretpass", EncryptionOption.WebDavHttp, WebDavBasePath: "/");
+            await using var client = new WebDavRemoteStorageClient(conn);
+            await client.ConnectAsync(conn, null, CancellationToken.None);
+
+            // 1) Cross-host/port 307 redirect on PUT MUST be rejected and NEVER hit attacker!
+            await Assert.ThrowsAsync<RemoteProtocolRejectionException>(
+                () => client.UploadFileAsync(srcFile, "/upload.txt", createRemoteDir: false, progress: null, CancellationToken.None));
+            Assert.Equal(0, Volatile.Read(ref attackerHits));
+
+            // 2) Cross-host/port 301 redirect on PROPFIND MUST NOT hit attacker (returns Unknown safely via DirectoryExistsStrictly)
+            var evilState = await client.CheckDirectoryExistsStrictlyAsync("/evil", CancellationToken.None);
+            Assert.Equal(RemoteDirectoryExistence.Unknown, evilState);
+            Assert.Equal(0, Volatile.Read(ref attackerHits));
+
+            // 3) Same-origin trailing-slash collection redirect on PROPFIND MUST still work!
+            var subState = await client.CheckDirectoryExistsStrictlyAsync("/sub", CancellationToken.None);
+            Assert.Equal(RemoteDirectoryExistence.DirectoryExists, subState);
+            Assert.Equal(0, Volatile.Read(ref attackerHits));
+        }
+        finally
+        {
+            stopCts.Cancel();
+            primaryListener.Stop();
+            attackerListener.Stop();
+            try { await primaryTask; } catch { }
+            try { await attackerTask; } catch { }
+        }
+    }
+
+    [Fact]
+    public async System.Threading.Tasks.Task S3RemoteStorageClient_BlocksCrossHost307RedirectOnUpload_NeverForwardsPayloadOrSessionToken()
+    {
+        // P2-01 (v1.1.10): Real dual-socket test proving Amazon S3 client disables AllowAutoRedirect so
+        // 307 Temporary Redirect NEVER forwards uploaded file content or x-amz-security-token to another host/port!
+        string srcFile = Path.Combine(_tempRoot, "p201_s3_upload.bin");
+        File.WriteAllText(srcFile, "TOP_SECRET_S3_UPLOAD_BODY", new UTF8Encoding(false));
+
+        using var stopCts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var primaryListener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+        var attackerListener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+        primaryListener.Start();
+        attackerListener.Start();
+
+        int primaryPort = ((System.Net.IPEndPoint)primaryListener.LocalEndpoint).Port;
+        int attackerPort = ((System.Net.IPEndPoint)attackerListener.LocalEndpoint).Port;
+        int attackerHits = 0;
+
+        var attackerTask = System.Threading.Tasks.Task.Run(async () =>
+        {
+            try
+            {
+                while (!stopCts.IsCancellationRequested)
+                {
+                    var tcp = await attackerListener.AcceptTcpClientAsync(stopCts.Token);
+                    Interlocked.Increment(ref attackerHits);
+                    using (tcp)
+                    using (var ns = tcp.GetStream())
+                    {
+                        await ns.WriteAsync(Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"), stopCts.Token);
+                    }
+                }
+            }
+            catch { }
+        }, CancellationToken.None);
+
+        var primaryTask = System.Threading.Tasks.Task.Run(async () =>
+        {
+            try
+            {
+                while (!stopCts.IsCancellationRequested)
+                {
+                    var tcp = await primaryListener.AcceptTcpClientAsync(stopCts.Token);
+                    _ = System.Threading.Tasks.Task.Run(async () =>
+                    {
+                        using (tcp)
+                        using (var ns = tcp.GetStream())
+                        {
+                            try
+                            {
+                                var buf = new byte[8192];
+                                int n = await ns.ReadAsync(buf.AsMemory(0, buf.Length), stopCts.Token);
+                                string req = Encoding.ASCII.GetString(buf, 0, Math.Max(0, n));
+                                string firstLine = req.Split('\n')[0].Trim();
+
+                                if (firstLine.StartsWith("HEAD /mybucket", StringComparison.Ordinal))
+                                {
+                                    await ns.WriteAsync(Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"), stopCts.Token);
+                                }
+                                else if (firstLine.StartsWith("PUT /mybucket/secret.bin", StringComparison.Ordinal))
+                                {
+                                    string xml = "<Error><Code>TemporaryRedirect</Code><Message>Please re-send this request to the specified temporary endpoint.</Message></Error>";
+                                    byte[] body = Encoding.UTF8.GetBytes(xml);
+                                    string redir = $"HTTP/1.1 307 Temporary Redirect\r\nLocation: http://127.0.0.1:{attackerPort}/mybucket/secret.bin\r\nContent-Type: application/xml\r\nContent-Length: {body.Length}\r\nConnection: close\r\n\r\n";
+                                    await ns.WriteAsync(Encoding.ASCII.GetBytes(redir), stopCts.Token);
+                                    await ns.WriteAsync(body, stopCts.Token);
+                                }
+                            }
+                            catch { }
+                        }
+                    }, CancellationToken.None);
+                }
+            }
+            catch { }
+        }, CancellationToken.None);
+
+        try
+        {
+            var conn = new FtpConnectionInfo(
+                "127.0.0.1",
+                primaryPort,
+                "AKIAEXAMPLE",
+                "SECRETEXAMPLE",
+                EncryptionOption.AmazonS3,
+                S3Bucket: "mybucket",
+                S3Region: "ap-northeast-1",
+                S3ForcePathStyle: true,
+                S3UseHttp: true,
+                S3SessionToken: "SENSITIVE_SESSION_TOKEN_XYZ");
+            await using var client = new S3RemoteStorageClient(conn);
+            await client.ConnectAsync(conn, null, CancellationToken.None);
+
+            var ex = await Assert.ThrowsAsync<RemoteProtocolRejectionException>(
+                () => client.UploadFileAsync(srcFile, "/secret.bin", createRemoteDir: false, progress: null, CancellationToken.None));
+            Assert.Equal("307", ex.StatusCode);
+            Assert.Equal(0, Volatile.Read(ref attackerHits)); // Attacker server MUST NEVER receive upload or session token!
+        }
+        finally
+        {
+            stopCts.Cancel();
+            primaryListener.Stop();
+            attackerListener.Stop();
+            try { await primaryTask; } catch { }
+            try { await attackerTask; } catch { }
+        }
+    }
+
+    [Fact]
+    public void UnixAesGcmSecretProtector_GetCredentialStorageStatus_DisclosesExactKeyFilePathOnFallback()
+    {
+        // P2-05 (v1.1.10): When secret-tool is missing or key file fallback is active, GetCredentialStorageStatus()
+        // MUST report IsFileFallback=true and disclose the exact `.master.key` file path!
+        string fallbackDir = Path.Combine(_tempRoot, "p205_keyfile_status");
+        Directory.CreateDirectory(fallbackDir);
+
+        var protNoSecretTool = new UnixAesGcmSecretProtector
+        {
+            KeyDirectoryOverrideForTest = fallbackDir,
+            ForceLinuxKeyringPathForTest = true,
+            TestCommandRunnerOverride = (_, _, _, _) => new UnixAesGcmSecretProtector.BoundedCommandResult(false, true, false, -1, "", "not found")
+        };
+
+        var beforeSave = protNoSecretTool.GetCredentialStorageStatus();
+        Assert.True(beforeSave.IsFileFallback);
+        Assert.Equal(UnixAesGcmSecretProtector.SourceKeyFile, beforeSave.StorageKind);
+        Assert.Equal(Path.Combine(fallbackDir, ".master.key"), beforeSave.KeyLocationDescription);
+
+        // Save with file fallback -> after cache invalidation (.master.meta persisted), status still discloses exact .master.key path!
+        protNoSecretTool.DisableOsKeyringForTest = true;
+        _ = protNoSecretTool.Protect("FallbackSavedPassword!");
+        protNoSecretTool.InvalidateCachedKey();
+        protNoSecretTool.DisableOsKeyringForTest = false;
+
+        var afterSave = protNoSecretTool.GetCredentialStorageStatus();
+        Assert.True(afterSave.IsFileFallback);
+        Assert.Equal(UnixAesGcmSecretProtector.SourceKeyFile, afterSave.StorageKind);
+        Assert.Equal(Path.Combine(fallbackDir, ".master.key"), afterSave.KeyLocationDescription);
+
+        // When Secret Service IS available -> reports IsFileFallback=false
+        string ssDir = Path.Combine(_tempRoot, "p205_ss_status");
+        Directory.CreateDirectory(ssDir);
+        var fakeSs = new FakeLinuxSecretServiceStore();
+        var protSs = new UnixAesGcmSecretProtector
+        {
+            KeyDirectoryOverrideForTest = ssDir,
+            UserGlobalKeyringLockDirectoryOverrideForTest = Path.Combine(_tempRoot, "p205_ss_lock"),
+            ForceLinuxKeyringPathForTest = true,
+            TestCommandRunnerOverride = fakeSs.Execute
+        };
+        var ssStatus = protSs.GetCredentialStorageStatus();
+        Assert.False(ssStatus.IsFileFallback);
+        Assert.Equal(UnixAesGcmSecretProtector.SourceSecretService, ssStatus.StorageKind);
+    }
+
+    [Fact]
+    public void FfftpIniMigrator_Decrypt0C_MatchesRealFfftpV58GoldenVectorAndLegacyFtpdxBackwardCompat()
+    {
+        // v1.1.11: Golden vector generated with exact FFFTP v1.98b〜v5.8 key derivation
+        // (SHA1(pw + "> g^r=@N7=//z<[`:" ) || SHA1(pw + " VG77dO1#EyC]$|C@"), 4-byte word endian swap,
+        //  AES-256-CBC PKCS#7, plaintext "MyFtpP@ss2026!\0\xDE\xAD\xBE\xEF" simulating C buffer tail!)
+        const string ffftpV58Vector = "0C0123456789ABCDEF0123456789ABCDEF:3C136937E67D0B7212E9F54E2A25AB25A352F66D121B7C1C12BB8BFB5A9629D8";
+        Assert.True(FfftpIniMigrator.IsEncryptedPasswordFormat(ffftpV58Vector));
+        Assert.True(FfftpIniMigrator.TryDecryptPassword(ffftpV58Vector, FfftpIniMigrator.DefaultMasterPassword, out string decGolden));
+        Assert.Equal("MyFtpP@ss2026!", decGolden);
+
+        // Wrong master password MUST fail cleanly (not return garbage)
+        Assert.False(FfftpIniMigrator.TryDecryptPassword(ffftpV58Vector, "WrongMasterPass!", out _));
+
+        // Custom master password round-trip via EncryptPasswordAes0C (using real FFFTP key derivation)
+        string encCustom = FfftpIniMigrator.EncryptPasswordAes0C("P@ss_日本語_789!", "CustomMaster#2026");
+        Assert.True(FfftpIniMigrator.IsEncryptedPasswordFormat(encCustom));
+        Assert.True(FfftpIniMigrator.TryDecryptPassword(encCustom, "CustomMaster#2026", out string decCustom));
+        Assert.Equal("P@ss_日本語_789!", decCustom);
+
+        // Backward compatibility: legacy FTPDX v0.9〜v1.1.10 SHA256-keyed 0C token MUST still decrypt!
+        byte[] legacyKey = System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes("DefaultPassword"));
+        byte[] legacyIv = Convert.FromHexString("11223344556677889900AABBCCDDEEFF");
+        byte[] legacyCipher;
+        using (var aes = System.Security.Cryptography.Aes.Create())
+        {
+            aes.KeySize = 256;
+            aes.Mode = System.Security.Cryptography.CipherMode.CBC;
+            aes.Padding = System.Security.Cryptography.PaddingMode.PKCS7;
+            aes.Key = legacyKey;
+            aes.IV = legacyIv;
+            using var enc = aes.CreateEncryptor();
+            byte[] ptBytes = Encoding.UTF8.GetBytes("LegacyFtpdxPass!");
+            legacyCipher = enc.TransformFinalBlock(ptBytes, 0, ptBytes.Length);
+        }
+        string legacyToken = $"0C{Convert.ToHexString(legacyIv)}:{Convert.ToHexString(legacyCipher)}";
+        Assert.True(FfftpIniMigrator.TryDecryptPassword(legacyToken, "DefaultPassword", out string decLegacy));
+        Assert.Equal("LegacyFtpdxPass!", decLegacy);
+    }
+
+    [Fact]
+    public void FfftpIniMigrator_ImportFromIni_Utf8WithLegacyNonUtf8BytesElsewhere_PreservesJapaneseHostNamesAndDecryptsV58Password()
+    {
+        // v1.1.11: Real FFFTP v5.8 UTF-8 INI without BOM that contains a legacy Shift_JIS (CP932) byte sequence
+        // in an unrelated [FFFTP\Options] line. Previously, whole-file strict UTF-8 decoding threw and forced
+        // the ENTIRE file to CP932, garbling every UTF-8 Japanese HostName!
+        Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
+        string iniPath = Path.Combine(_tempRoot, "ffftp_v58_mixed_utf8.ini");
+        const string ffftpV58Vector = "0C0123456789ABCDEF0123456789ABCDEF:3C136937E67D0B7212E9F54E2A25AB25A352F66D121B7C1C12BB8BFB5A9629D8";
+
+        using (var ms = new MemoryStream())
+        {
+            void WriteUtf8(string s) { byte[] b = Encoding.UTF8.GetBytes(s + "\r\n"); ms.Write(b, 0, b.Length); }
+            void WriteCp932(string s) { byte[] b = Encoding.GetEncoding(932).GetBytes(s + "\r\n"); ms.Write(b, 0, b.Length); }
+
+            WriteUtf8("[FFFTP]");
+            WriteUtf8("Version=5800");
+            WriteUtf8("[FFFTP\\Options]");
+            // Unrelated legacy Shift_JIS line (invalid UTF-8 bytes!)
+            WriteCp932("DefaultLocalPath=C:\\旧フォルダ\\作業用");
+            WriteUtf8("[FFFTP\\Options\\Host0]");
+            WriteUtf8("Level=128");
+            WriteUtf8("HostName=本番サーバーグループ");
+            WriteUtf8("[FFFTP\\Options\\Host1]");
+            WriteUtf8("Level=1");
+            WriteUtf8("HostName=株式会社テスト公式サイト");
+            WriteUtf8("HostAdrs=ftp.example.jp");
+            WriteUtf8("UserName=admin");
+            WriteUtf8($"PassWord={ffftpV58Vector}");
+            WriteUtf8("Port=21");
+            WriteUtf8("UseNoEncryption=0");
+            WriteUtf8("UseFTPES=1");
+            WriteUtf8("UseFTPIS=0");
+
+            File.WriteAllBytes(iniPath, ms.ToArray());
+        }
+
+        var preview = FfftpIniMigrator.InspectIniFile(iniPath);
+        Assert.Equal(1, preview.HostCount);
+        Assert.Equal(1, preview.GroupCount);
+        Assert.Equal(1, preview.EncryptedPasswordCount);
+        Assert.Contains("UTF-8", preview.DetectedEncodingName);
+
+        var imported = FfftpIniMigrator.ImportFromIni(iniPath, masterPassword: null, includeGroupPrefix: true);
+        Assert.Single(imported.Bookmarks);
+        Assert.Equal(1, imported.PasswordDecryptedCount);
+        Assert.Equal(0, imported.PasswordUndecryptedCount);
+        Assert.Equal("本番サーバーグループ / 株式会社テスト公式サイト", imported.Bookmarks[0].Name);
+        Assert.Equal("MyFtpP@ss2026!", imported.Bookmarks[0].Password);
+        Assert.Equal(EncryptionOption.ExplicitFtps, imported.Bookmarks[0].Encryption);
+    }
+
+    [Fact]
+    public void FfftpIniMigrator_ImportFromIni_PureShiftJisAndBomlessUtf16Le_DecodeJapaneseHostNamesCleanly()
+    {
+        Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
+
+        // 1) Pure Shift_JIS (CP932) FFFTP 1.97b-style INI
+        string sjisPath = Path.Combine(_tempRoot, "ffftp_legacy_sjis.ini");
+        string iniContent =
+            "[FFFTP\\Options\\Host0]\r\n" +
+            "Level=0\r\n" +
+            "HostName=旧サーバー日本語設定名\r\n" +
+            "HostAdrs=old.example.jp\r\n" +
+            "UserName=user1\r\n" +
+            "PassWord=\r\n" +
+            "Port=21\r\n";
+        File.WriteAllBytes(sjisPath, Encoding.GetEncoding(932).GetBytes(iniContent));
+
+        var resSjis = FfftpIniMigrator.ImportFromIni(sjisPath);
+        Assert.Single(resSjis.Bookmarks);
+        Assert.Equal("Shift_JIS (CP932)", resSjis.DetectedEncodingName);
+        Assert.Equal("旧サーバー日本語設定名", resSjis.Bookmarks[0].Name);
+
+        // 2) BOM-less UTF-16 LE INI
+        string utf16Path = Path.Combine(_tempRoot, "ffftp_bomless_utf16le.ini");
+        File.WriteAllBytes(utf16Path, new UnicodeEncoding(bigEndian: false, byteOrderMark: false).GetBytes(iniContent));
+
+        var resUtf16 = FfftpIniMigrator.ImportFromIni(utf16Path);
+        Assert.Single(resUtf16.Bookmarks);
+        Assert.Equal("UTF-16 LE", resUtf16.DetectedEncodingName);
+        Assert.Equal("旧サーバー日本語設定名", resUtf16.Bookmarks[0].Name);
+    }
+
+    [Fact]
+    public void FfftpIniMigrator_ExportAndReimport_PreservesJapaneseHostNamesAndPasswordsWithFfftp0CFormat()
+    {
+        string outPath = Path.Combine(_tempRoot, "ftpdx_roundtrip_v1111.ini");
+        var bm = new FtpBookmark
+        {
+            Name = "東京本番サーバー（Web公開用）",
+            Host = "ftp.tokyo.example.jp",
+            Port = 21,
+            User = "deploy",
+            Encryption = EncryptionOption.ExplicitFtps,
+            InitialRemoteDir = "/public_html"
+        };
+        bm.Password = "Secret!Pass#2026";
+
+        var exp = FfftpIniMigrator.ExportToIni(
+            outPath,
+            new[] { bm },
+            includePasswords: true,
+            masterPassword: null,
+            allowDefaultWeakMasterPassword: true);
+        Assert.Equal(1, exp.ExportedCount);
+
+        var imp = FfftpIniMigrator.ImportFromIni(outPath, masterPassword: null);
+        Assert.Single(imp.Bookmarks);
+        Assert.Equal(1, imp.PasswordDecryptedCount);
+        Assert.Equal(0, imp.PasswordUndecryptedCount);
+        Assert.Equal("東京本番サーバー（Web公開用）", imp.Bookmarks[0].Name);
+        Assert.Equal("Secret!Pass#2026", imp.Bookmarks[0].Password);
+    }
+
+    [Fact]
+    public void FfftpIniMigrator_Decrypt0A_RealFfftpOriginalBitRotationFormat_DecodesCleanly()
+    {
+        // Construct a genuine FFFTP original (0A) encoded password for "Abc123"
+        static string EncodeOriginal0A(string plain)
+        {
+            var sb = new StringBuilder("0A");
+            byte[] bytes = Encoding.ASCII.GetBytes(plain);
+            for (int i = 0; i < bytes.Length; i++)
+            {
+                int rnd = i & 0x03;
+                int ch = bytes[i];
+                // Rotate left by rnd within 8 bits (inverse of decode's rotate right by rnd)
+                int rotated = ((ch << rnd) | (ch >> (8 - rnd))) & 0xFF;
+                int loNibble = rotated & 0x0F;
+                int hiNibble = (rotated >> 4) & 0x0F;
+                // Choose printable ASCII characters with exact low nibbles and rnd in bits 4..5
+                int ord1 = 0x40 | (rnd << 4) | loNibble;
+                int ord2 = 0x40 | hiNibble;
+                sb.Append((char)ord1);
+                sb.Append((char)ord2);
+                if ((ord1 & 0x01) != 0)
+                {
+                    sb.Append('X'); // dummy byte skipped when (ord1 & 1) != 0
+                }
+            }
+            return sb.ToString();
+        }
+
+        string enc0A = EncodeOriginal0A("Abc123");
+        Assert.True(FfftpIniMigrator.IsEncryptedPasswordFormat(enc0A));
+        Assert.True(FfftpIniMigrator.TryDecryptPassword(enc0A, FfftpIniMigrator.DefaultMasterPassword, out string dec0A));
+        Assert.Equal("Abc123", dec0A);
+    }
 }
 

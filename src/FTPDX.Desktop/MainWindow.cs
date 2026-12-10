@@ -24,7 +24,7 @@ namespace FTPDX.Desktop;
 
 public sealed class MainWindow : Window
 {
-    private const string AppVersion = "1.1.9";
+    private const string AppVersion = "1.1.11";
 
     private readonly FtpTransferEngine _engine = new();
     private readonly AppSettings _settings;
@@ -186,6 +186,7 @@ public sealed class MainWindow : Window
 
     private readonly StringBuilder _logBuffer = new();
     private bool _closingConfirmed;
+    private bool _keyFileNoticeShown;
 
     private static string T(string key) => LocalizationManager.T(key);
     private static string T(string key, params object[] args) => LocalizationManager.T(key, args);
@@ -208,6 +209,7 @@ public sealed class MainWindow : Window
         ApplyTheme();
         ApplyLocalizedTexts();
         LoadInitialState();
+        LogActiveCredentialStorageLocation();
 
         Closing += OnWindowClosing;
     }
@@ -1058,6 +1060,23 @@ public sealed class MainWindow : Window
         }
     }
 
+    private void LogActiveCredentialStorageLocation()
+    {
+        try
+        {
+            var status = PlatformServices.SecretProtector.GetCredentialStorageStatus();
+            if (status.IsFileFallback)
+            {
+                EnqueueLog(T("bm.keyfile_location_log", status.KeyLocationDescription));
+            }
+            else if (!string.IsNullOrWhiteSpace(status.KeyLocationDescription))
+            {
+                EnqueueLog($"Credential key storage: {status.KeyLocationDescription}");
+            }
+        }
+        catch { }
+    }
+
     private void OnBookmarkSelected()
     {
         if (_suppressBookmarkSelect) return;
@@ -1168,7 +1187,7 @@ public sealed class MainWindow : Window
         };
         try
         {
-            // P2-03 (v1.1.3) / P2-01 (v1.1.9): 認証情報を変更していない場合は元の暗号文を引き継ぎ、
+            // P2-03 (v1.1.3) / P2-01 (v1.1.10): 認証情報を変更していない場合は元の暗号文を引き継ぎ、
             // 不要な再暗号化を回避しつつ暗号化例外も try ブロック内で安全に捕捉する
             bm.EncryptedPassword = BookmarkManager.ResolveEncryptedSecretForSave(
                 bm.Name,
@@ -1203,6 +1222,23 @@ public sealed class MainWindow : Window
 
             ApplyBookmarkFilter();
             EnqueueLog($"Bookmark saved: {bm.Name}");
+
+            // P2-05 (v1.1.10): ローカル鍵ファイル (.master.key) を使用して認証情報を保存した場合は保存先パスを明示通知
+            if (!string.IsNullOrEmpty(bm.EncryptedPassword) || !string.IsNullOrEmpty(bm.EncryptedS3SessionToken))
+            {
+                var keyStatus = PlatformServices.SecretProtector.GetCredentialStorageStatus();
+                if (keyStatus.IsFileFallback && !_keyFileNoticeShown)
+                {
+                    _keyFileNoticeShown = true;
+                    EnqueueLog(T("bm.keyfile_location_log", keyStatus.KeyLocationDescription));
+                    await DesktopDialogs.ShowMessageAsync(
+                        this,
+                        "FTPDX",
+                        T("bm.keyfile_location_notice", keyStatus.KeyLocationDescription),
+                        _theme,
+                        isError: false);
+                }
+            }
         }
         catch (Exception ex)
         {

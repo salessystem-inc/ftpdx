@@ -2,7 +2,7 @@
   "code": "ja",
   "name": "日本語",
   "author": "salessystem-inc",
-  "version": "1.1.9",
+  "version": "1.1.11",
   "strings": {
     "app.title": "FTPDX {0} — 軽量・高耐久 並列FTP/FTPSクライアント",
     "app.about_title": "FTPDX バージョン情報",
@@ -452,6 +452,8 @@
     "s3.unsupported_keys_skipped_log": "[警告] {0} で未対応・属性取得不可の項目 {1} 件を一覧から除外しました: {2} ({3})",
     "s3.unsupported_keys_skipped_status": "⚠ 未対応・属性取得不可の項目 {0} 件を除外: {1}",
     "bm.decrypt_failed_warn": "ブックマーク「{0}」に保存されていた認証情報を現在の鍵で復号できませんでした。\nOS キーリングのロック状態や鍵設定を確認してください。\n※既存の暗号化データは消去せず保護しています。再接続する場合はパスワードを再入力してください。",
-    "ini.cancel_import_confirm": "マスターパスワード入力がキャンセルされました（未復号パスワード: {0:N0} 件）。\n\n未復号のままブックマークの取り込みを続行しますか？\n（「キャンセル」を選ぶと取り込み自体を中止し、既存のブックマークを変更しません）"
+    "ini.cancel_import_confirm": "マスターパスワード入力がキャンセルされました（未復号パスワード: {0:N0} 件）。\n\n未復号のままブックマークの取り込みを続行しますか？\n（「キャンセル」を選ぶと取り込み自体を中止し、既存のブックマークを変更しません）",
+    "bm.keyfile_location_notice": "認証情報の暗号化マスター鍵は OS キーリングではなくローカル鍵ファイル (0600 権限) に保存されています:\n{0}\n\n※Linux デスクトップで OS キーリング (Secret Service) を使用する場合は `libsecret-tools` (`secret-tool`) を導入してください。",
+    "bm.keyfile_location_log": "認証情報マスター鍵はローカル鍵ファイルを使用中です: {0}"
   }
 }

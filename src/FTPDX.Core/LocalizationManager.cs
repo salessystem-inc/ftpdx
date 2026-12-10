@@ -292,6 +292,8 @@ public static class LocalizationManager
         ["bm.save_err_title"] = "FTPDX - 保存エラー",
         ["bm.save_failed"] = "ブックマークの保存に失敗しました:\n{0}",
         ["bm.decrypt_failed_warn"] = "ブックマーク「{0}」に保存されていた認証情報を現在の鍵で復号できませんでした。\nOS キーリングのロック状態や鍵設定を確認してください。\n※既存の暗号化データは消去せず保護しています。再接続する場合はパスワードを再入力してください。",
+        ["bm.keyfile_location_notice"] = "認証情報の暗号化マスター鍵は OS キーリングではなくローカル鍵ファイル (0600 権限) に保存されています:\n{0}\n\n※Linux デスクトップで OS キーリング (Secret Service) を使用する場合は `libsecret-tools` (`secret-tool`) を導入してください。",
+        ["bm.keyfile_location_log"] = "認証情報マスター鍵はローカル鍵ファイルを使用中です: {0}",
         ["ini.cancel_import_confirm"] = "マスターパスワード入力がキャンセルされました（未復号パスワード: {0:N0} 件）。\n\n未復号のままブックマークの取り込みを続行しますか？\n（「キャンセル」を選ぶと取り込み自体を中止し、既存のブックマークを変更しません）",
         ["bm.del_confirm_title"] = "FTPDX - 削除確認",
         ["bm.del_confirm"] = "ブックマーク「{0}」を削除しますか？",
@@ -745,6 +747,8 @@ public static class LocalizationManager
         ["bm.save_err_title"] = "FTPDX - Save Error",
         ["bm.save_failed"] = "Failed to save bookmark:\n{0}",
         ["bm.decrypt_failed_warn"] = "Saved credentials for bookmark \"{0}\" could not be decrypted with the current key.\nPlease check your OS keyring unlock status or master key settings.\n* Existing encrypted data has been preserved untouched. Re-enter your password to connect.",
+        ["bm.keyfile_location_notice"] = "Your credential encryption master key is stored in a local key file (0600 permissions) rather than the OS keyring:\n{0}\n\n* On Linux desktops, install `libsecret-tools` (`secret-tool`) to use the OS Secret Service keyring.",
+        ["bm.keyfile_location_log"] = "Credential master key is using local key file: {0}",
         ["ini.cancel_import_confirm"] = "Master password entry was canceled ({0:N0} password(s) remain undecrypted).\n\nContinue importing bookmarks without those passwords?\n(Click Cancel to abort the import and leave existing bookmarks untouched.)",
         ["bm.del_confirm_title"] = "FTPDX - Confirm Delete",
         ["bm.del_confirm"] = "Delete bookmark '{0}'?",
@@ -1228,7 +1232,7 @@ public static class LocalizationManager
             Code = "xx-XX",
             Name = "Your Language Name",
             Author = "Your Name",
-            Version = "1.1.9",
+            Version = "1.1.11",
             Strings = new Dictionary<string, string>(baseDict, StringComparer.Ordinal)
         };
 

@@ -2,7 +2,7 @@
   "code": "en",
   "name": "English",
   "author": "salessystem-inc",
-  "version": "1.1.9",
+  "version": "1.1.11",
   "strings": {
     "app.title": "FTPDX {0} — Lightweight Resilient Parallel FTP/FTPS Client",
     "app.about_title": "About FTPDX",
@@ -452,6 +452,8 @@
     "s3.unsupported_keys_skipped_log": "[Warning] Excluded {1} unsupported/inaccessible item(s) in {0}: {2} ({3})",
     "s3.unsupported_keys_skipped_status": "⚠ Excluded {0} unsupported/inaccessible item(s): {1}",
     "bm.decrypt_failed_warn": "Saved credentials for bookmark \"{0}\" could not be decrypted with the current key.\nPlease check your OS keyring unlock status or master key settings.\n* Existing encrypted data has been preserved untouched. Re-enter your password to connect.",
-    "ini.cancel_import_confirm": "Master password entry was canceled ({0:N0} password(s) remain undecrypted).\n\nContinue importing bookmarks without those passwords?\n(Click Cancel to abort the import and leave existing bookmarks untouched.)"
+    "ini.cancel_import_confirm": "Master password entry was canceled ({0:N0} password(s) remain undecrypted).\n\nContinue importing bookmarks without those passwords?\n(Click Cancel to abort the import and leave existing bookmarks untouched.)",
+    "bm.keyfile_location_notice": "Your credential encryption master key is stored in a local key file (0600 permissions) rather than the OS keyring:\n{0}\n\n* On Linux desktops, install `libsecret-tools` (`secret-tool`) to use the OS Secret Service keyring.",
+    "bm.keyfile_location_log": "Credential master key is using local key file: {0}"
   }
 }
