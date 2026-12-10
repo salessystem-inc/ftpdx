@@ -2230,9 +2230,16 @@ public sealed class PlatformServicesTests : IDisposable
                                 string req = Encoding.ASCII.GetString(buf, 0, Math.Max(0, n));
                                 string firstLine = req.Split('\n')[0].Trim();
 
-                                if (firstLine.StartsWith("HEAD /mybucket", StringComparison.Ordinal))
+                                if (firstLine.StartsWith("GET /mybucket", StringComparison.Ordinal) ||
+                                    firstLine.StartsWith("HEAD /mybucket", StringComparison.Ordinal))
                                 {
-                                    await ns.WriteAsync(Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"), stopCts.Token);
+                                    byte[] okBody = Encoding.UTF8.GetBytes("<ListBucketResult></ListBucketResult>");
+                                    string okHdr = $"HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {okBody.Length}\r\nConnection: close\r\n\r\n";
+                                    await ns.WriteAsync(Encoding.ASCII.GetBytes(okHdr), stopCts.Token);
+                                    if (firstLine.StartsWith("GET ", StringComparison.Ordinal))
+                                    {
+                                        await ns.WriteAsync(okBody, stopCts.Token);
+                                    }
                                 }
                                 else if (firstLine.StartsWith("PUT /mybucket/secret.bin", StringComparison.Ordinal))
                                 {

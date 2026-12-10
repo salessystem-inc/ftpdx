@@ -733,12 +733,22 @@ public sealed class UnixAesGcmSecretProtector : ISecretProtector
             return new CredentialStorageStatus(SourceKeyFile, keyFilePath, IsFileFallback: true);
         }
 
+        if (ForceLinuxKeyringPathForTest || TestCommandRunnerOverride != null)
+        {
+            var probe = LookupLinuxSecretServiceDetailed(preferredKeyId: null);
+            if (probe.Status == KeyringLookupStatus.NotInstalled)
+            {
+                return new CredentialStorageStatus(SourceKeyFile, keyFilePath, IsFileFallback: true);
+            }
+            return new CredentialStorageStatus(SourceSecretService, "Linux Secret Service (libsecret / secret-tool)", IsFileFallback: false);
+        }
+
         if (OperatingSystem.IsMacOS())
         {
             return new CredentialStorageStatus(SourceKeychain, "macOS Keychain (jp.ftpdx.masterkey)", IsFileFallback: false);
         }
 
-        if (OperatingSystem.IsLinux() || ForceLinuxKeyringPathForTest || TestCommandRunnerOverride != null)
+        if (OperatingSystem.IsLinux())
         {
             var probe = LookupLinuxSecretServiceDetailed(preferredKeyId: null);
             if (probe.Status == KeyringLookupStatus.NotInstalled)
