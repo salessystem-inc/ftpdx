@@ -1,3 +1,22 @@
+## [v1.1.15] - 2026-12-10 (P1 匿名FTPへの共通パスワード混入防止 + P2 4件修正: [FFFTP]検査欄配置・空欄/結合濁点復号・旧版Windowsパス保護・照合強化)
+
+### Security & Critical Fixes (P1: 1件修正)
+- **【P1】匿名 FTP ホストへ共通ホスト (`DefaultHost`) のパスワードが引き継がれる問題を遮断 (`src/FTPDX.Core/FfftpIniMigrator.cs`)**:
+  - `IsAnonymousHost()` を新設し、`InspectIniFile`・`ImportFromIni` 双方で `Anonymous=1`（個別設定優先・`DefaultHost` 継承）および `UserName=anonymous`/`ftp` を先に判定。
+  - 匿名ホストでは `DefaultHost` の `Password` および一般 `UserName` を一切引き継がないよう修正（`ExportToIni` でも `Anonymous=0`/`1` を明示出力）。
+
+### Fixed & Improved (P2: コード修正 4 件)
+- **【P2-01】FFFTP 向け INI 出力の `EncryptAllDetector` を公式のルートセクション `[FFFTP]` 直下へ配置 (`src/FTPDX.Core/FfftpIniMigrator.cs`)**:
+  - パスワードを含む場合・含まない場合の双方で、`[FFFTP]` セクションに `0C` 暗号化済み `EncryptAllDetector`（復号値 `"0"`）を出力するよう修正。
+- **【P2-02】マスターパスワード照合と誤鍵拒否の強化 (`src/FTPDX.Core/FfftpIniMigrator.cs`)**:
+  - `VerifyFileMasterPasswordIfPresent` の優先順位を `[FFFTP]` ルートセクション先頭とし、`CredentialCheck` 系キーの `0C` 検査を追加。公式鍵候補から非公式 UTF-16LE を外し、ヘッダー未検証時のランダム終端最小長を 3 バイトへ厳格化。
+- **【P2-03】空の `0C` パスワード（乱数終端付き）および結合濁点付き日本語パスワードの復号に対応 (`src/FTPDX.Core/FfftpIniMigrator.cs`)**:
+  - ヘッダー照合済み環境で `"\0<random...>"` 形式の空パスワードを正常に `""` として復号するよう修正。
+  - `IsPlausiblePasswordString` に `UnicodeCategory.NonSpacingMark` / `SpacingCombiningMark` を追加し、結合濁点・半濁点（`U+3099` / `U+309A` 等）を含む日本語パスワードを正常復号可能化。
+- **【P2-04】旧版 FTPDX 出力の未エスケープ Windows パス (`C:\2026` 等) の誤変換を修正 (`src/FTPDX.Core/FfftpIniMigrator.cs`)**:
+  - `IsValidFfftpEscapedWindowsPath` / `LooksLikeFullyDoubledBackslashPath` で、ドライブ直後が `\\` でも `\5C` でもない単独 `\` パス（`C:\2026`, `C:\ab\cd`）および生 UNC パス（`\\server\2026`）を非エスケープ生パスとしてそのまま保持するよう修正。
+- **【自動回帰テスト拡充】匿名 FTP パスワード非継承、`[FFFTP]` 直下 `EncryptAllDetector` 出力、空 `0C` パスワード＆結合濁点復号、および `C:\2026` / UNC 生パス保護の 4 件の `[Fact]` テストを `PlatformServicesTests.cs` へ追加（計 400 実行ケース：3 OS Core 364 ケース ＋ Windows 36 ケース）**。
+
 ## [v1.1.14] - 2026-12-10 (P1 FFFTP v5.8 通常 INI パスワード移行修正 + P2 3件修正: 暗号化 EncryptAllDetector・共通ホスト継承・Windows パス入出力エスケープ)
 
 ### Critical Fixes (P1: 1件修正)

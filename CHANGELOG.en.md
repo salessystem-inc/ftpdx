@@ -1,3 +1,16 @@
+## [v1.1.15] - 2026-12-10 (P1 Anonymous FTP Credential Isolation + P2 Fixes: Root [FFFTP] EncryptAllDetector, Empty/Combining-Mark Passwords & Legacy Windows Paths)
+
+### Security & Critical Fixes (P1)
+- **[P1] Prevented `DefaultHost` passwords from leaking into anonymous FTP hosts (`FfftpIniMigrator.cs`)**:
+  - Added `IsAnonymousHost()` in both `InspectIniFile` and `ImportFromIni` to evaluate `Anonymous=1` and `anonymous`/`ftp` users before `DefaultHost` fallback, blocking password and non-anonymous username inheritance for anonymous entries (and emitting `Anonymous=0`/`1` on export).
+
+### Fixed & Improved (P2)
+- **[P2-01]** Moved `0C`-encrypted `EncryptAllDetector` (`"0"`) to the official `[FFFTP]` root section for both password-included and password-excluded INI exports (`FfftpIniMigrator.cs`).
+- **[P2-02]** Prioritized `[FFFTP]` root verification, added `CredentialCheck` key scanning, narrowed official key derivation candidates to official UTF-8/CP932 keys, and tightened unverified random-tail minimum length (`FfftpIniMigrator.cs`).
+- **[P2-03]** Supported decrypting official empty `0C` passwords with random tail bytes (`\0<random>`) under verified headers and added `NonSpacingMark` / `SpacingCombiningMark` support for combining dakuten/handakuten Japanese passwords (`FfftpIniMigrator.cs`).
+- **[P2-04]** Preserved legacy raw Windows paths like `C:\2026`, `C:\ab\cd`, and `\\server\2026` intact by requiring escaped drive separators (`\\` or `\5C`) or 4-backslash escaped UNC prefixes before applying `\HH` unescaping (`FfftpIniMigrator.cs`).
+- **[Tests]** Added 4 `[Fact]` tests in `PlatformServicesTests.cs` (400 total cases: 364 Core on 3 OSes + 36 Windows).
+
 ## [v1.1.14] - 2026-12-10 (P1 FFFTP v5.8 Normal INI Password Migration + P2 Fixes: Encrypted EncryptAllDetector, DefaultHost Inheritance & Windows Path Escaping)
 
 ### Critical Fixes (P1)
