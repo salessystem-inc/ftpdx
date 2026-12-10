@@ -1,3 +1,11 @@
+## [v1.1.18] - 2026-12-10 (P2-01 Complete: Full Official FFFTP CredentialSalt & CredentialCheck 40-Char Hash Read/Write Parity)
+
+### Fixed & Improved
+- **[P2-01] Implemented full read/write support for FFFTP v5.8 official `CredentialSalt` and `CredentialCheck` (40-char `'@'..'O'` encoded `SHA-1(UTF8(masterPassword) || 0x00 || BigEndianUInt32(CredentialSalt))`) (`FfftpIniMigrator.cs`)**:
+  - **Export (`ExportToIni`)**: Emits `CredentialSalt`, `CredentialCheck`, `EncryptAll=0`, `EncryptAllDetector`, and `EncryptAllChecksum` under `[FFFTP]`, enabling official FFFTP startup to cleanly prompt for custom master passwords without triggering corruption warnings.
+  - **Import (`ImportFromIni`)**: Verifies official `CredentialCheck` with constant-time comparison (`CryptographicOperations.FixedTimeEquals`) before decrypting host passwords, failing closed on mismatch or malformed verifier values.
+- **[Tests]** Added 2 `[Fact]` tests in `PlatformServicesTests.cs` covering golden vectors, signed/unsigned salt parsing, custom-master export/import round-trip, standalone `CredentialCheck` verification, and malformed-verifier fail-closed behavior (408 total cases: 372 Core on 3 OSes + 36 Windows).
+
 ## [v1.1.17] - 2026-12-10 (P1 Security & Data-Safety Fixes: Fail-Closed Block on EncryptedOptions INIs + Eliminate Plaintext UserMail Export for Anonymous Passwords)
 
 ### Security & Critical Fixes (P1)

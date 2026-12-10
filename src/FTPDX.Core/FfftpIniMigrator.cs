@@ -37,7 +37,7 @@ public record IniImportResult(
 public static class FfftpIniMigrator
 {
     public const string DefaultMasterPassword = "DefaultPassword";
-    private const string GeneratorVersion = "1.1.17";
+    private const string GeneratorVersion = "1.1.18";
     private const long MaxIniFileBytes = 10 * 1024 * 1024; // 10MB
 
     // P1 (v1.1.12): FFFTP Ver.1.98b〜v5.8 公式 0C (AES-256-CBC) 鍵導出用 16 バイトソルト（余分な空白なし）
@@ -413,13 +413,20 @@ public static class FfftpIniMigrator
         }
         sb.AppendLine("; ============================================================");
         sb.AppendLine();
-        // P2-01 (v1.1.16): FFFTP v5.8 公式のルートセクション [FFFTP] へ EncryptAll=0 および 0C 暗号化済み EncryptAllDetector ("0") を出力
+        // P2-01 (v1.1.18): FFFTP v5.8 公式のルートセクション [FFFTP] へ CredentialSalt・CredentialCheck（40文字ハッシュ）・
+        // EncryptAll=0・0C 暗号化済み EncryptAllDetector ("0")・EncryptAllChecksum をすべて公式仕様どおりに出力する。
+        // これにより独自マスターパスワード付き INI でも FFFTP 標準起動時にマスター入力画面へ正常遷移する。
+        uint credentialSalt = (uint)RandomNumberGenerator.GetInt32(1, int.MaxValue);
+        string credentialCheck = ComputeOfficialCredentialCheck(effectiveMaster, credentialSalt, useUtf8: true);
         string encryptedDetector = EncryptPasswordAes0C("0", effectiveMaster);
 
         sb.AppendLine("[FFFTP]");
         sb.AppendLine("Version=5800");
+        sb.AppendLine($"CredentialSalt={credentialSalt.ToString(CultureInfo.InvariantCulture)}");
+        sb.AppendLine($"CredentialCheck={credentialCheck}");
         sb.AppendLine("EncryptAll=0");
         sb.AppendLine($"EncryptAllDetector={encryptedDetector}");
+        sb.AppendLine(@"EncryptAllChecksum=\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00");
         sb.AppendLine($"Generator=FTPDX {GeneratorVersion}");
         sb.AppendLine();
         sb.AppendLine("[FFFTP\\Options]");
@@ -1215,8 +1222,94 @@ public static class FfftpIniMigrator
     }
 
     /// <summary>
-    /// P2-01 (v1.1.16): [FFFTP] / [FFFTP\Options] の EncryptAllDetector（公式は通常時 "0"、全暗号化時 "1"）を検証し、
-    /// [FFFTP] に EncryptAll が明記されている場合は復号値との整合（0/1 一致）も厳格に照合する。
+    /// P2-01 (v1.1.18): FFFTP v5.8 公式のマスターパスワード確認値 (CredentialCheck) を算出する。
+    /// アルゴリズム: SHA-1(Encoding(masterPassword) || 0x00 || BigEndianUInt32(CredentialSalt)) の
+    /// 20 バイトを上位・下位ニブルごとに '@' (0x40) 〜 'O' (0x4F) の 40 文字へ符号化する。
+    /// </summary>
+    internal static string ComputeOfficialCredentialCheck(string masterPassword, uint credentialSalt, bool useUtf8 = true)
+    {
+        string keyPass = string.IsNullOrEmpty(masterPassword) ? DefaultMasterPassword : masterPassword;
+        byte[] pwBytes = useUtf8
+            ? Encoding.UTF8.GetBytes(keyPass)
+            : Encoding.GetEncoding(932).GetBytes(keyPass);
+
+        byte[] input = new byte[pwBytes.Length + 1 + 4];
+        Buffer.BlockCopy(pwBytes, 0, input, 0, pwBytes.Length);
+        input[pwBytes.Length] = 0;
+        input[pwBytes.Length + 1] = (byte)(credentialSalt >> 24);
+        input[pwBytes.Length + 2] = (byte)(credentialSalt >> 16);
+        input[pwBytes.Length + 3] = (byte)(credentialSalt >> 8);
+        input[pwBytes.Length + 4] = (byte)(credentialSalt & 0xFF);
+
+        byte[] hash = SHA1.HashData(input);
+        char[] chars = new char[40];
+        for (int i = 0; i < 20; i++)
+        {
+            byte b = hash[i];
+            chars[i * 2] = (char)('@' + (b >> 4));
+            chars[i * 2 + 1] = (char)('@' + (b & 0x0F));
+        }
+        return new string(chars);
+    }
+
+    internal static bool IsOfficialCredentialCheckFormat(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return false;
+        string s = value.Trim();
+        if (s.Length != 40) return false;
+        for (int i = 0; i < 40; i++)
+        {
+            if (s[i] < '@' || s[i] > 'O') return false;
+        }
+        return true;
+    }
+
+    internal static uint ParseCredentialSaltUInt32(string? rawSalt)
+    {
+        if (string.IsNullOrWhiteSpace(rawSalt)) return 0;
+        string s = rawSalt.Trim();
+        if (uint.TryParse(s, NumberStyles.Integer, CultureInfo.InvariantCulture, out uint uval))
+            return uval;
+        if (int.TryParse(s, NumberStyles.Integer, CultureInfo.InvariantCulture, out int ival))
+            return unchecked((uint)ival);
+        if (s.StartsWith("0x", StringComparison.OrdinalIgnoreCase) &&
+            uint.TryParse(s[2..], NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out uint hval))
+            return hval;
+        return 0;
+    }
+
+    internal static bool VerifyOfficialCredentialCheck(
+        string expectedCredentialCheck,
+        string masterPassword,
+        uint credentialSalt,
+        bool preferUtf8 = true)
+    {
+        if (!IsOfficialCredentialCheckFormat(expectedCredentialCheck)) return false;
+        string target = expectedCredentialCheck.Trim();
+        byte[] targetBytes = Encoding.ASCII.GetBytes(target);
+
+        string utf8Hash = ComputeOfficialCredentialCheck(masterPassword, credentialSalt, useUtf8: true);
+        if (CryptographicOperations.FixedTimeEquals(Encoding.ASCII.GetBytes(utf8Hash), targetBytes))
+        {
+            return true;
+        }
+
+        if (!preferUtf8)
+        {
+            string cp932Hash = ComputeOfficialCredentialCheck(masterPassword, credentialSalt, useUtf8: false);
+            if (CryptographicOperations.FixedTimeEquals(Encoding.ASCII.GetBytes(cp932Hash), targetBytes))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// P2-01 (v1.1.18): [FFFTP] / [FFFTP\Options] の公式 CredentialCheck (40文字ハッシュ ＋ CredentialSalt)
+    /// および EncryptAllDetector（公式は通常時 "0"、全暗号化時 "1"）を厳格照合し、
+    /// [FFFTP] に EncryptAll が明記されている場合は復号値との整合（0/1 一致）も検証する。
     /// </summary>
     private static HeaderMasterPasswordStatus VerifyFileMasterPasswordIfPresent(
         ParsedIniDocument doc,
@@ -1224,7 +1317,44 @@ public static class FfftpIniMigrator
         bool preferUtf8)
     {
         bool sawVerifier = false;
-        string[] verifierKeys = { "EncryptAllDetector", "CredentialCheck", "CredentialCheck1", "CredentialCheck2", "CredentialCheck3", "MasterPassword", "PasswordValidation", "PasswordCheck", "Password", "PassWord" };
+
+        // 1. 公式 FFFTP の CredentialCheck (40文字 '@'..'O' ハッシュ ＋ CredentialSalt) を最優先で厳格照合
+        foreach (var section in new[] { doc.RootSection, doc.OptionsSection })
+        {
+            if (!section.TryGetValue("CredentialCheck", out string? rawCheck) || string.IsNullOrWhiteSpace(rawCheck))
+                continue;
+
+            string trimmedCheck = rawCheck.Trim();
+            sawVerifier = true;
+
+            if (IsOfficialCredentialCheckFormat(trimmedCheck))
+            {
+                string rawSalt = GetVal(section, "CredentialSalt");
+                if (string.IsNullOrWhiteSpace(rawSalt)) rawSalt = GetVal(doc.RootSection, "CredentialSalt");
+                if (string.IsNullOrWhiteSpace(rawSalt)) rawSalt = GetVal(doc.OptionsSection, "CredentialSalt");
+                uint salt = ParseCredentialSaltUInt32(rawSalt);
+
+                if (!VerifyOfficialCredentialCheck(trimmedCheck, effectiveMaster, salt, preferUtf8))
+                {
+                    return HeaderMasterPasswordStatus.Mismatch;
+                }
+            }
+            else if (Is0CEncryptedField(trimmedCheck))
+            {
+                if (!TryDecryptAes0C(trimmedCheck, effectiveMaster, out _, preferUtf8, trustOfficialKeyRandomTail: false))
+                {
+                    return HeaderMasterPasswordStatus.Mismatch;
+                }
+            }
+            else
+            {
+                // 不正・破損形式の CredentialCheck を無言で読み飛ばさずフェイルクローズで拒否
+                return HeaderMasterPasswordStatus.Mismatch;
+            }
+        }
+
+        // 2. EncryptAllDetector およびその他の 0C 暗号化確認欄を照合
+        string[] verifierKeys = { "EncryptAllDetector", "CredentialCheck2", "CredentialCheck3", "MasterPassword", "PasswordValidation", "PasswordCheck", "Password", "PassWord" };
         foreach (var section in new[] { doc.RootSection, doc.OptionsSection })
         {
             foreach (string key in verifierKeys)

@@ -3658,5 +3658,117 @@ public sealed class PlatformServicesTests : IDisposable
         Assert.Equal("deploy", imp.Bookmarks[1].User);
         Assert.Equal("", imp.Bookmarks[1].Password);
     }
+
+    [Fact]
+    public void FfftpIniMigrator_OfficialCredentialCheck_GoldenVectorsAndBidirectionalExportImportVerification()
+    {
+        // P2-01 (v1.1.18): Official FFFTP v5.8 CredentialCheck algorithm:
+        // SHA1(UTF8(masterPassword) || 0x00 || BigEndianUInt32(CredentialSalt)) encoded as 40 chars ('@' + nibble).
+        Assert.Equal("ECHMB@JIGOO@M@DBHMKAJHBEKFAB@JIJAHKDLJH@", FfftpIniMigrator.ComputeOfficialCredentialCheck("DefaultPassword", 12345678u));
+        Assert.Equal("GBHAEBGF@DHODJLGAMHOLBGIOBIOIGIBLAN@IMEL", FfftpIniMigrator.ComputeOfficialCredentialCheck("CustomMaster#2026", 987654321u));
+        Assert.Equal("HNNIKEGEIJNMCBGCCJMCNDMMJKDAKOFMMFFCIDHG", FfftpIniMigrator.ComputeOfficialCredentialCheck("日本語マスター58", 2147483647u));
+        Assert.Equal("DMNHLJGBKIONA@LLDLEJGCMKK@K@CN@IKNDOD@CD", FfftpIniMigrator.ComputeOfficialCredentialCheck("DefaultPassword", 0u));
+        // Signed negative int32 salt ("-2147483647" == 0x80000001u) MUST parse identically to unsigned uint32!
+        uint parsedNegSalt = FfftpIniMigrator.ParseCredentialSaltUInt32("-2147483647");
+        Assert.Equal(0x80000001u, parsedNegSalt);
+        Assert.Equal("AFFEENLNK@FNKNNN@JADIIBOHMGBIBDKHLHHNIOM", FfftpIniMigrator.ComputeOfficialCredentialCheck("CustomMaster#2026", parsedNegSalt));
+
+        // 1) ExportToIni with custom master password MUST write CredentialSalt, CredentialCheck (40 '@'..'O' chars),
+        //    EncryptAll=0, EncryptAllDetector, and EncryptAllChecksum under [FFFTP] root section!
+        string customExportPath = Path.Combine(_tempRoot, "p201_v1118_custom_master_export.ini");
+        var bm = new FtpBookmark { Name = "CustomMasterSite", Host = "cm.example.jp", Port = 21, User = "deploy", Encryption = EncryptionOption.ExplicitFtps };
+        bm.Password = "DeploySecret#2026";
+
+        FfftpIniMigrator.ExportToIni(customExportPath, new[] { bm }, includePasswords: true, masterPassword: "CustomMaster#2026");
+        string exported = File.ReadAllText(customExportPath, Encoding.UTF8).Replace("\r\n", "\n");
+
+        int ffftpIdx = exported.IndexOf("[FFFTP]", StringComparison.Ordinal);
+        int optIdx = exported.IndexOf("[FFFTP\\Options]", StringComparison.Ordinal);
+        string rootSec = exported[ffftpIdx..optIdx];
+
+        string? saltLine = rootSec.Split('\n').Select(l => l.Trim()).FirstOrDefault(l => l.StartsWith("CredentialSalt=", StringComparison.Ordinal));
+        string? checkLine = rootSec.Split('\n').Select(l => l.Trim()).FirstOrDefault(l => l.StartsWith("CredentialCheck=", StringComparison.Ordinal));
+        Assert.NotNull(saltLine);
+        Assert.NotNull(checkLine);
+        Assert.Contains("EncryptAll=0", rootSec);
+        Assert.Contains("EncryptAllDetector=0C", rootSec);
+        Assert.Contains(@"EncryptAllChecksum=\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00", rootSec);
+
+        uint exportedSalt = FfftpIniMigrator.ParseCredentialSaltUInt32(saltLine!["CredentialSalt=".Length..]);
+        string exportedCheck = checkLine!["CredentialCheck=".Length..];
+        Assert.True(exportedSalt > 0);
+        Assert.True(FfftpIniMigrator.IsOfficialCredentialCheckFormat(exportedCheck));
+
+        // Official FFFTP startup check: DefaultPassword MUST NOT match exported custom-master CredentialCheck (triggers FFFTP master prompt!),
+        // while CustomMaster#2026 MUST match exactly!
+        Assert.False(FfftpIniMigrator.VerifyOfficialCredentialCheck(exportedCheck, FfftpIniMigrator.DefaultMasterPassword, exportedSalt));
+        Assert.True(FfftpIniMigrator.VerifyOfficialCredentialCheck(exportedCheck, "CustomMaster#2026", exportedSalt));
+
+        // 2) Re-import exported INI: wrong master (and DefaultPassword) MUST be rejected; right master MUST decrypt cleanly!
+        var wrongDefault = FfftpIniMigrator.ImportFromIni(customExportPath, masterPassword: null);
+        Assert.Equal(0, wrongDefault.PasswordDecryptedCount);
+        Assert.Equal(1, wrongDefault.PasswordUndecryptedCount);
+        Assert.Equal("", wrongDefault.Bookmarks[0].Password);
+
+        var wrongOther = FfftpIniMigrator.ImportFromIni(customExportPath, masterPassword: "WrongMaster!");
+        Assert.Equal(0, wrongOther.PasswordDecryptedCount);
+        Assert.Equal(1, wrongOther.PasswordUndecryptedCount);
+
+        var okReimp = FfftpIniMigrator.ImportFromIni(customExportPath, masterPassword: "CustomMaster#2026");
+        Assert.Equal(1, okReimp.PasswordDecryptedCount);
+        Assert.Equal(0, okReimp.PasswordUndecryptedCount);
+        Assert.Equal("DeploySecret#2026", okReimp.Bookmarks[0].Password);
+    }
+
+    [Fact]
+    public void FfftpIniMigrator_ImportWithCredentialCheckOnly_StrictlyEnforcesMasterPasswordAndSupportsEmptyRandomTail()
+    {
+        // P2-01 (v1.1.18): An official FFFTP INI containing CredentialSalt + CredentialCheck (WITHOUT EncryptAllDetector)
+        // MUST reject wrong master passwords AND allow empty/short random-tail 0C passwords when CredentialCheck matches!
+        const string passCustomJp = "0CF1F2F3F4F5F6F7F8F9FAFBFCFDFEFF00:F80C14C1E6B8A6B42144FF63B9CAEAE4781F1656B12A6DC783CD0F142F14D677"; // "日本語パスワード58" with MyMaster#2026
+        const string emptyCustomRand = "0C66778899AABBCCDDEEFF001122334455:DB355C20E42499ABFED2CF107A2D1979"; // "" + random tail with MyMaster#2026
+        string expectedCheck = FfftpIniMigrator.ComputeOfficialCredentialCheck("MyMaster#2026", 42424242u);
+
+        string iniPath = Path.Combine(_tempRoot, "p201_v1118_credentialcheck_only.ini");
+        File.WriteAllText(
+            iniPath,
+            "[FFFTP]\r\n" +
+            "Version=2000\r\n" +
+            "CredentialSalt=42424242\r\n" +
+            $"CredentialCheck={expectedCheck}\r\n" +
+            "EncryptAll=0\r\n" +
+            "[FFFTP\\Options]\r\n" +
+            "SetNum=2\r\n" +
+            "[FFFTP\\Options\\Host0]\r\n" +
+            "Set=0\r\nHostName=JpHost\r\nHostAdrs=jp.example.jp\r\nUserName=u0\r\n" +
+            $"Password={passCustomJp}\r\n" +
+            "[FFFTP\\Options\\Host1]\r\n" +
+            "Set=0\r\nHostName=EmptyHost\r\nHostAdrs=empty.example.jp\r\nUserName=u1\r\n" +
+            $"Password={emptyCustomRand}\r\n",
+            new UTF8Encoding(false));
+
+        // Wrong master password -> CredentialCheck mismatch -> BOTH hosts rejected!
+        var bad = FfftpIniMigrator.ImportFromIni(iniPath, masterPassword: "WrongMaster!");
+        Assert.Equal(0, bad.PasswordDecryptedCount);
+        Assert.Equal(2, bad.PasswordUndecryptedCount);
+        Assert.Equal("", bad.Bookmarks[0].Password);
+
+        // Correct master password -> CredentialCheck verified -> BOTH Japanese and empty random-tail decrypt cleanly!
+        var ok = FfftpIniMigrator.ImportFromIni(iniPath, masterPassword: "MyMaster#2026");
+        Assert.Equal(2, ok.PasswordDecryptedCount);
+        Assert.Equal(0, ok.PasswordUndecryptedCount);
+        Assert.Equal("日本語パスワード58", ok.Bookmarks[0].Password);
+        Assert.Equal("", ok.Bookmarks[1].Password);
+
+        // Corrupted / malformed CredentialCheck MUST fail closed (NOT silently skipped)!
+        string corruptPath = Path.Combine(_tempRoot, "p201_v1118_corrupt_credentialcheck.ini");
+        File.WriteAllText(
+            corruptPath,
+            File.ReadAllText(iniPath, Encoding.UTF8).Replace(expectedCheck, "INVALID_NOT_40_CHAR_HASH"),
+            new UTF8Encoding(false));
+        var corruptRes = FfftpIniMigrator.ImportFromIni(corruptPath, masterPassword: "MyMaster#2026");
+        Assert.Equal(0, corruptRes.PasswordDecryptedCount);
+        Assert.Equal(2, corruptRes.PasswordUndecryptedCount);
+    }
 }
 

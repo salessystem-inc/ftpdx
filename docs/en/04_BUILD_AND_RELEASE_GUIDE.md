@@ -18,13 +18,13 @@
 ### 2.1 Standard Build (Portable EXE + Setup Installer EXE)
 Double-click `build.bat` (or `build_installer.bat`):
 - Portable Edition (No Install): `dist\FTPDX.exe` (plus `dist\lang\*.json`)
-- Installer Edition (Setup)    : `dist-installer\FTPDX_Setup_v1.1.17.exe`
+- Installer Edition (Setup)    : `dist-installer\FTPDX_Setup_v1.1.18.exe`
 - Requires **`.NET 10 Desktop Runtime 10.0.15` or later** on the target PC (https://dotnet.microsoft.com/download/dotnet/10.0).
 
 ### 2.2 Standalone Self-Contained Build (Zero .NET Prerequisites)
 Double-click `build_standalone.bat`:
 - Standalone Portable EXE : `dist-standalone\FTPDX.exe`
-- Standalone Setup EXE    : `dist-installer-standalone\FTPDX_Setup_v1.1.17_standalone.exe`
+- Standalone Setup EXE    : `dist-installer-standalone\FTPDX_Setup_v1.1.18_standalone.exe`
 - Runs and installs cleanly on Windows 10/11 PCs with no .NET runtime installed.
 
 ---
@@ -37,18 +37,18 @@ Target Repository: `https://github.com/salessystem-inc/ftpdx`
    - `bookmarks.json` and `settings.json` live under `%AppData%\FTPDX\`, never inside the repo.
    - Verify `.gitignore` excludes `bin/`, `obj/`, `dist/`, `dist-standalone/`, `dist-installer/`, `dist-installer-standalone/`, `installer/payload.zip`, and `push_to_github.bat`.
 2. **One-Click Publish / Update (`push_to_github.bat`) or Manual Git Commands**:
-   - Double-clicking `push_to_github.bat` automatically syncs onto existing remote `main` history, commits changes, pushes `main`, and pushes tag `v1.1.17`.
+   - Double-clicking `push_to_github.bat` automatically syncs onto existing remote `main` history, commits changes, pushes `main`, and pushes tag `v1.1.18`.
    - Manual update:
    ```bat
    cd ftpdx
    git add -A
-   git commit -m "Release FTPDX v1.1.17"
+   git commit -m "Release FTPDX v1.1.18"
    git push origin main
-   git tag -a v1.1.17 -m "FTPDX v1.1.17"
-   git push origin v1.1.17
+   git tag -a v1.1.18 -m "FTPDX v1.1.18"
+   git push origin v1.1.18
    ```
 3. **GitHub Actions Automated Releases (Windows / macOS / Linux)**:
-   - Pushing tag `v1.1.17` triggers `.github/workflows/build-and-release.yml`, automatically publishing all 8 release assets (4 Windows, 2 macOS `.dmg`, 2 Linux `.deb`/`.tar.gz`) plus `SHA256SUMS.txt` to `https://github.com/salessystem-inc/ftpdx/releases`.
+   - Pushing tag `v1.1.18` triggers `.github/workflows/build-and-release.yml`, automatically publishing all 8 release assets (4 Windows, 2 macOS `.dmg`, 2 Linux `.deb`/`.tar.gz`) plus `SHA256SUMS.txt` to `https://github.com/salessystem-inc/ftpdx/releases`.
 4. **Enabling Production Code Signing (Windows: Azure Artifact Signing OIDC / macOS: Developer ID + Notarization)**:
    - **Windows (Azure Artifact Signing via OIDC — Recommended)**:
      - Create an Azure Artifact Signing account (e.g., `Japan East`) with an organization-validated `Public Trust` certificate profile, configure a GitHub OIDC federated credential on your Microsoft Entra app registration, and assign the `Artifact Signing Certificate Profile Signer` role.

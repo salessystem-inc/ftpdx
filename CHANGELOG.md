@@ -1,3 +1,12 @@
+## [v1.1.18] - 2026-12-10 (P2-01 完了: FFFTP 公式マスターパスワード確認値 CredentialSalt / CredentialCheck 40文字ハッシュの双方向読み書きを完全実装)
+
+### Fixed & Improved (P2-01 完了)
+- **【P2-01】FFFTP v5.8 公式のマスターパスワード確認値（`CredentialSalt` ＋ `CredentialCheck` 40 文字ハッシュ）の読み書きを完全実装 (`src/FTPDX.Core/FfftpIniMigrator.cs`)**:
+  - 実 INI との照合で確定した公式アルゴリズム `SHA-1(UTF8(masterPassword) || 0x00 || BigEndianUInt32(CredentialSalt))`（20 バイトを 4 ビット単位で `'@'`〜`'O'` の 40 文字へ符号化）を `ComputeOfficialCredentialCheck()` / `VerifyOfficialCredentialCheck()` として実装。
+  - **出力 (`ExportToIni`)**: ルートセクション `[FFFTP]` へランダムな 31 ビット正整数 `CredentialSalt`・`CredentialCheck`・`EncryptAll=0`・`EncryptAllDetector`・`EncryptAllChecksum` を公式仕様どおりに出力。これにより独自マスターパスワード付き INI でも FFFTP 標準起動時にマスターパスワード入力画面へ正常遷移する。
+  - **取り込み (`ImportFromIni`)**: `VerifyFileMasterPasswordIfPresent()` で `CredentialCheck`（40 文字ハッシュ＋`CredentialSalt`）を定数時間比較（`CryptographicOperations.FixedTimeEquals`）で最優先照合。不一致や破損形式は即座にフェイルクローズ拒否し、誤ったマスターパスワードによる誤復号を完全に排除。
+- **【自動回帰テスト拡充】`CredentialCheck` ゴールデンベクタ・負値塩 (`int32`) 互換・独自マスター往復・`CredentialCheck` 単独 INI（日本語＆空欄乱数終端復号／誤マスター拒否／破損形式フェイルクローズ）の 2 件の `[Fact]` テストを `PlatformServicesTests.cs` へ追加（計 408 実行ケース：3 OS Core 372 ケース ＋ Windows 36 ケース）**。
+
 ## [v1.1.17] - 2026-12-10 (P1 全件修正: 全設定暗号化 INI の誤取り込み・全置換防止 + 匿名 FTP パスワード平文 UserMail 出力の完全廃止)
 
 ### Security & Critical Fixes (P1: 2件修正)
