@@ -1,3 +1,12 @@
+## [v1.1.16] - 2026-12-10 (P2 Fixes: Anonymous/Regular FTP Credentials, Legacy C:\5C-work Path, EncryptedOptions Full-Encryption INI Support & EncryptAll Consistency)
+
+### Fixed & Improved
+- **[P2-01]** Emitted `EncryptAll=0` under `[FFFTP]` and enforced `EncryptAll` vs `EncryptAllDetector` mode consistency during import (`FfftpIniMigrator.cs`).
+- **[P2-02]** Aligned anonymous host detection with FFFTP's official `Anonymous` flag so regular `ftp` accounts inherited from `DefaultHost` stay `ftp`, imported `[FFFTP\Options]` `UserMail` as the anonymous password without inheriting `DefaultHost.Password`, and exported anonymous passwords via `UserMail` with `Anonymous=1`/`Password=` (using `Anonymous=0`/`Password=0C...` only for secondary anonymous hosts with distinct passwords) (`FfftpIniMigrator.cs`).
+- **[P2-03]** Parsed `[FFFTP]` `Generator=FTPDX <version>` to skip unescaping for pre-v1.1.14 legacy FTPDX exports and tightened `IsValidFfftpEscapedWindowsPath` so raw `C:\5C-work` is preserved intact with or without a `Generator` header (`FfftpIniMigrator.cs`).
+- **[P2-04]** Added `[FFFTP\EncryptedOptions]` / `DefaultHost` / `HostN` recognition, `IniPreviewSummary.IsEncryptedAllSettings` detection, field-level `0C` decryption in `ImportFromIni`, and dedicated UI abort/guidance when 0 entries can be decrypted (`FfftpIniMigrator.cs`, `MainForm.cs`, `MainWindow.cs`, `LocalizationManager.cs`, `lang/*.json`).
+- **[Tests]** Added 5 `[Fact]` tests in `PlatformServicesTests.cs` (405 total cases: 369 Core on 3 OSes + 36 Windows).
+
 ## [v1.1.15] - 2026-12-10 (P1 Anonymous FTP Credential Isolation + P2 Fixes: Root [FFFTP] EncryptAllDetector, Empty/Combining-Mark Passwords & Legacy Windows Paths)
 
 ### Security & Critical Fixes (P1)

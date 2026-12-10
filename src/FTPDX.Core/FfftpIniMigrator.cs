@@ -18,7 +18,8 @@ public record IniPreviewSummary(
     int HostCount,
     int GroupCount,
     int EncryptedPasswordCount,
-    string DetectedEncodingName);
+    string DetectedEncodingName,
+    bool IsEncryptedAllSettings = false);
 
 public record IniImportResult(
     List<FtpBookmark> Bookmarks,
@@ -36,7 +37,7 @@ public record IniImportResult(
 public static class FfftpIniMigrator
 {
     public const string DefaultMasterPassword = "DefaultPassword";
-    private const string GeneratorVersion = "1.1.15";
+    private const string GeneratorVersion = "1.1.16";
     private const long MaxIniFileBytes = 10 * 1024 * 1024; // 10MB
 
     // P1 (v1.1.12): FFFTP Ver.1.98b〜v5.8 公式 0C (AES-256-CBC) 鍵導出用 16 バイトソルト（余分な空白なし）
@@ -53,35 +54,56 @@ public static class FfftpIniMigrator
     }
 
     private static readonly Regex HostSectionRegex = new(
-        @"^(?:(?:FFFTP\\)?(?:Options\\)?)?(?:Host|Set)(\d+)$",
+        @"^(?:(?:FFFTP\\)?(?:(?:Options|EncryptedOptions)\\)?)?(?:Host|Set)(\d+)$",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     /// <summary>
-    /// INI ファイルの事前解析（ホスト数・グループ数・暗号化パスワード数・文字コード判定）
+    /// INI ファイルの事前解析（ホスト数・グループ数・暗号化パスワード数・文字コード判定・全設定暗号化検出）
     /// </summary>
     public static IniPreviewSummary InspectIniFile(string filePath)
     {
         var (lines, encName) = ReadIniLinesAutoEncoding(filePath);
         var doc = ParseIniDocument(lines);
 
+        bool isEncryptedAll = doc.HasEncryptedOptions || doc.IsEncryptAllEnabled;
         int hosts = 0;
         int groups = 0;
         int encrypted = 0;
 
-        foreach (var (_, kv) in doc.HostSections)
+        foreach (var (_, kv, isEncryptedSection) in doc.HostSections)
         {
-            var (isGroup, _) = ParseHierarchyLevel(kv);
+            var effectiveDefaultHost = isEncryptedSection && doc.EncryptedDefaultHost.Count > 0
+                ? doc.EncryptedDefaultHost
+                : doc.DefaultHost;
+
+            // EncryptedOptions の場合、Set が 0C 暗号化されていれば既定鍵でグループ判定を試行（不可時はホスト候補扱い）
+            bool isGroup = false;
+            string rawSet = GetFirstVal(kv, "Set", "Level");
+            if (isEncryptedSection && Is0CEncryptedField(rawSet))
+            {
+                if (TryDecryptAes0C(rawSet, DefaultMasterPassword, out string decSet, preferUtf8: true, trustOfficialKeyRandomTail: false))
+                {
+                    var tmpKv = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                    if (kv.ContainsKey("Set")) tmpKv["Set"] = decSet;
+                    else tmpKv["Level"] = decSet;
+                    (isGroup, _) = ParseHierarchyLevel(tmpKv);
+                }
+            }
+            else
+            {
+                (isGroup, _) = ParseHierarchyLevel(kv);
+            }
+
             if (isGroup)
             {
                 groups++;
                 continue;
             }
 
-            // P2 (v1.1.14): 共通ホスト設定 ([FFFTP\Options\DefaultHost]) から HostAdrs / Password を継承
             string hostAdrs = GetFirstVal(kv, "HostAdrs", "HostAddress", "Host");
             if (string.IsNullOrWhiteSpace(hostAdrs))
             {
-                hostAdrs = GetFirstVal(doc.DefaultHost, "HostAdrs", "HostAddress", "Host");
+                hostAdrs = GetFirstVal(effectiveDefaultHost, "HostAdrs", "HostAddress", "Host");
             }
             if (string.IsNullOrWhiteSpace(hostAdrs))
             {
@@ -89,24 +111,29 @@ public static class FfftpIniMigrator
             }
 
             hosts++;
-            // P1 (v1.1.15): 匿名ホスト (Anonymous=1 または anonymous/ftp ユーザー) へ共通ホストのパスワードを絶対に引き継がない
-            bool isAnonymous = IsAnonymousHost(kv, doc.DefaultHost, preferUtf8: true);
+
+            // P2-02 (v1.1.16): 匿名判定は公式の Anonymous フラグ（個別優先・DefaultHost継承）に従う
+            bool isAnonymous = IsAnonymousHost(kv, effectiveDefaultHost, preferUtf8: true, isLegacyUnescapedFtpdx: doc.IsLegacyUnescapedFtpdxIni);
             string rawPass = GetFirstVal(kv, "Password", "PassWord", "Pass");
             if (string.IsNullOrEmpty(rawPass) && !isAnonymous)
             {
-                rawPass = GetFirstVal(doc.DefaultHost, "Password", "PassWord", "Pass");
+                rawPass = GetFirstVal(effectiveDefaultHost, "Password", "PassWord", "Pass");
             }
-            if (IsEncryptedPasswordFormat(rawPass))
+
+            bool hasEncryptedField = IsEncryptedPasswordFormat(rawPass) ||
+                                     (isEncryptedSection && Is0CEncryptedField(hostAdrs));
+            if (hasEncryptedField)
             {
                 encrypted++;
             }
         }
 
-        return new IniPreviewSummary(hosts, groups, encrypted, encName);
+        return new IniPreviewSummary(hosts, groups, encrypted, encName, IsEncryptedAllSettings: isEncryptedAll);
     }
 
     /// <summary>
     /// FFFTP / FTPDX 互換 INI ファイルからブックマーク一覧をインポートする。
+    /// 通常 INI (`[FFFTP\Options]`) および全設定暗号化 INI (`[FFFTP\EncryptedOptions]`) の双方に対応する。
     /// </summary>
     public static IniImportResult ImportFromIni(
         string filePath,
@@ -117,20 +144,22 @@ public static class FfftpIniMigrator
         var doc = ParseIniDocument(lines);
 
         // P2-02 (v1.1.13): [FFFTP] / [FFFTP\Options] の Version に従ってバイトエスケープの文字コードを決定
-        // （FFFTP 1.98+ / v5.8 は UTF-8、1.97b 以前 (< 1980) は Shift_JIS CP932）
         bool preferUtf8Escapes = doc.IniVersion == 0 || doc.IniVersion >= 1980;
         if (doc.IniVersion == 0 && encName.StartsWith("Shift_JIS", StringComparison.OrdinalIgnoreCase))
         {
             preferUtf8Escapes = false;
         }
 
+        // P2-03 (v1.1.16): Generator=FTPDX (< 1.1.14) は未エスケープ生文字列を出力しているため展開しない
+        bool skipUnescape = doc.IsLegacyUnescapedFtpdxIni;
+
         string effectiveMaster = string.IsNullOrEmpty(masterPassword)
             ? DefaultMasterPassword
             : masterPassword;
 
-        // P1 (v1.1.14): INI ヘッダーの EncryptAllDetector (0C 暗号化 "0" / "1") 等を先に照合し、
-        // 正しいマスターパスワード確認時は公式 FFFTP の終端後乱数バイトを含む 0C 復号を確実に許可する。
+        // P2-01 (v1.1.16): [FFFTP] の EncryptAll と EncryptAllDetector の整合照合を含むヘッダー事前検証
         HeaderMasterPasswordStatus headerMasterStatus = VerifyFileMasterPasswordIfPresent(doc, effectiveMaster, preferUtf8Escapes);
+        bool trustRandomTail = headerMasterStatus == HeaderMasterPasswordStatus.VerifiedOfficial;
 
         var bookmarks = new List<FtpBookmark>();
         var usedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -142,11 +171,128 @@ public static class FfftpIniMigrator
         int decryptedCount = 0;
         int undecryptedCount = 0;
 
-        foreach (var (_, kv) in doc.HostSections)
-        {
-            var (isGroup, depth) = ParseHierarchyLevel(kv);
+        string DecodeTextValue(string raw, bool isWindowsPath)
+            => skipUnescape
+                ? raw
+                : UnescapeFfftpIniValue(raw, isWindowsPath: isWindowsPath, preferUtf8: preferUtf8Escapes);
 
-            string hostName = UnescapeFfftpIniValue(GetFirstVal(kv, "HostName", "Name"), isWindowsPath: false, preferUtf8: preferUtf8Escapes).Trim();
+        bool TryResolveSectionValue(string raw, bool isEncryptedSection, bool isWindowsPath, out string resolved, out bool wasEncrypted)
+        {
+            resolved = "";
+            wasEncrypted = false;
+            if (string.IsNullOrEmpty(raw)) return true;
+
+            if (isEncryptedSection && Is0CEncryptedField(raw))
+            {
+                wasEncrypted = true;
+                if (headerMasterStatus == HeaderMasterPasswordStatus.Mismatch)
+                {
+                    return false;
+                }
+                if (!TryDecryptAes0C(raw, effectiveMaster, out string dec, preferUtf8Escapes, trustRandomTail))
+                {
+                    return false;
+                }
+                resolved = DecodeTextValue(dec, isWindowsPath);
+                return true;
+            }
+
+            resolved = DecodeTextValue(raw, isWindowsPath);
+            return true;
+        }
+
+        foreach (var (hostIdx, kv, isEncryptedSection) in doc.HostSections)
+        {
+            var effectiveOptions = isEncryptedSection && doc.EncryptedOptionsSection.Count > 0
+                ? doc.EncryptedOptionsSection
+                : doc.OptionsSection;
+            var effectiveDefaultHost = isEncryptedSection && doc.EncryptedDefaultHost.Count > 0
+                ? doc.EncryptedDefaultHost
+                : doc.DefaultHost;
+
+            // P2-04 (v1.1.16): EncryptedOptions セクションでは各項目が 0C 暗号化され得るため、
+            // 必須フィールドを復号してからグループ・ホスト処理を行う
+            Dictionary<string, string> workKv = kv;
+            Dictionary<string, string> workDefaultHost = effectiveDefaultHost;
+            bool sectionDecryptedAnyField = false;
+
+            if (isEncryptedSection)
+            {
+                bool failedEncryptedHeader = false;
+                workKv = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var pair in kv)
+                {
+                    // Password 自体は後段で個別判定するためそのまま渡す
+                    if (pair.Key.Equals("Password", StringComparison.OrdinalIgnoreCase) ||
+                        pair.Key.Equals("PassWord", StringComparison.OrdinalIgnoreCase) ||
+                        pair.Key.Equals("Pass", StringComparison.OrdinalIgnoreCase))
+                    {
+                        workKv[pair.Key] = pair.Value;
+                        continue;
+                    }
+
+                    bool isWinPath = pair.Key.Equals("LocalDir", StringComparison.OrdinalIgnoreCase) ||
+                                     pair.Key.Equals("LocalInitDir", StringComparison.OrdinalIgnoreCase);
+                    if (Is0CEncryptedField(pair.Value))
+                    {
+                        if (!TryResolveSectionValue(pair.Value, isEncryptedSection: true, isWindowsPath: isWinPath, out string decField, out _))
+                        {
+                            failedEncryptedHeader = true;
+                            break;
+                        }
+                        sectionDecryptedAnyField = true;
+                        workKv[pair.Key] = decField;
+                    }
+                    else
+                    {
+                        workKv[pair.Key] = pair.Value;
+                    }
+                }
+
+                if (!failedEncryptedHeader && effectiveDefaultHost.Count > 0)
+                {
+                    workDefaultHost = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                    foreach (var pair in effectiveDefaultHost)
+                    {
+                        if (pair.Key.Equals("Password", StringComparison.OrdinalIgnoreCase) ||
+                            pair.Key.Equals("PassWord", StringComparison.OrdinalIgnoreCase) ||
+                            pair.Key.Equals("Pass", StringComparison.OrdinalIgnoreCase))
+                        {
+                            workDefaultHost[pair.Key] = pair.Value;
+                            continue;
+                        }
+                        bool isWinPath = pair.Key.Equals("LocalDir", StringComparison.OrdinalIgnoreCase) ||
+                                         pair.Key.Equals("LocalInitDir", StringComparison.OrdinalIgnoreCase);
+                        if (Is0CEncryptedField(pair.Value))
+                        {
+                            if (!TryResolveSectionValue(pair.Value, isEncryptedSection: true, isWindowsPath: isWinPath, out string decField, out _))
+                            {
+                                failedEncryptedHeader = true;
+                                break;
+                            }
+                            workDefaultHost[pair.Key] = decField;
+                        }
+                        else
+                        {
+                            workDefaultHost[pair.Key] = pair.Value;
+                        }
+                    }
+                }
+
+                if (failedEncryptedHeader)
+                {
+                    // 全設定暗号化 INI でマスターパスワード不一致時は、壊れた 0C 文字列をブックマーク化せず未復号として報告
+                    undecryptedCount++;
+                    undecryptedNames.Add($"Host{hostIdx} (EncryptedOptions)");
+                    continue;
+                }
+            }
+
+            var (isGroup, depth) = ParseHierarchyLevel(workKv);
+
+            string hostName = (isEncryptedSection && sectionDecryptedAnyField
+                ? GetFirstVal(workKv, "HostName", "Name")
+                : DecodeTextValue(GetFirstVal(workKv, "HostName", "Name"), isWindowsPath: false)).Trim();
 
             if (isGroup)
             {
@@ -163,13 +309,14 @@ public static class FfftpIniMigrator
                 continue;
             }
 
-            // P2 (v1.1.14): 共通ホスト設定 ([FFFTP\Options\DefaultHost]) から HostAdrs を継承
-            string rawHostAdrs = GetFirstVal(kv, "HostAdrs", "HostAddress", "Host");
+            string rawHostAdrs = GetFirstVal(workKv, "HostAdrs", "HostAddress", "Host");
             if (string.IsNullOrWhiteSpace(rawHostAdrs))
             {
-                rawHostAdrs = GetFirstVal(doc.DefaultHost, "HostAdrs", "HostAddress", "Host");
+                rawHostAdrs = GetFirstVal(workDefaultHost, "HostAdrs", "HostAddress", "Host");
             }
-            string hostAdrs = UnescapeFfftpIniValue(rawHostAdrs, isWindowsPath: false, preferUtf8: preferUtf8Escapes).Trim();
+            string hostAdrs = (isEncryptedSection && sectionDecryptedAnyField
+                ? rawHostAdrs
+                : DecodeTextValue(rawHostAdrs, isWindowsPath: false)).Trim();
 
             if (string.IsNullOrWhiteSpace(hostAdrs))
             {
@@ -177,7 +324,6 @@ public static class FfftpIniMigrator
                 continue;
             }
 
-            // 現在の深さに合わせてグループスタックを整形
             if (depth < groupStack.Count)
             {
                 groupStack.RemoveRange(depth, groupStack.Count - depth);
@@ -194,7 +340,6 @@ public static class FfftpIniMigrator
                 }
             }
 
-            // 同一INI内で同名ホストが重複する場合に上書き欠損を防ぐため連番付与
             string uniqueName = candidateName;
             int suffix = 2;
             while (!usedNames.Add(uniqueName))
@@ -202,76 +347,131 @@ public static class FfftpIniMigrator
                 uniqueName = $"{candidateName} ({suffix++})";
             }
 
-            // P1 (v1.1.15): 匿名設定を先に判定し、匿名ホストへ共通ホストの認証情報（特に Password）が渡る経路を完全遮断する
-            bool isAnonymous = IsAnonymousHost(kv, doc.DefaultHost, preferUtf8Escapes);
+            // P2-02 (v1.1.16): 匿名判定は公式の Anonymous フラグ（個別優先・DefaultHost 継承）に従い、
+            // 通常の `ftp` アカウント継承を匿名と誤認しない。
+            // また匿名ホストは DefaultHost.Password を絶対に継承せず、公式の UserMail を匿名パスワードとして取り込む。
+            bool isAnonymous = IsAnonymousHost(workKv, workDefaultHost, preferUtf8Escapes, skipUnescape);
 
-            string rawUser = GetFirstVal(kv, "UserName", "User");
+            string rawUser = GetFirstVal(workKv, "UserName", "User");
             if (string.IsNullOrEmpty(rawUser) && !isAnonymous)
             {
-                rawUser = GetFirstVal(doc.DefaultHost, "UserName", "User");
+                rawUser = GetFirstVal(workDefaultHost, "UserName", "User");
             }
-            string user = UnescapeFfftpIniValue(rawUser, isWindowsPath: false, preferUtf8: preferUtf8Escapes).Trim();
+            string user = (isEncryptedSection && sectionDecryptedAnyField
+                ? rawUser
+                : DecodeTextValue(rawUser, isWindowsPath: false)).Trim();
             if (isAnonymous && string.IsNullOrEmpty(user))
             {
                 user = "anonymous";
             }
 
-            string rawPassVal = GetFirstVal(kv, "Password", "PassWord", "Pass");
-            if (string.IsNullOrEmpty(rawPassVal) && !isAnonymous)
-            {
-                rawPassVal = GetFirstVal(doc.DefaultHost, "Password", "PassWord", "Pass");
-            }
-            string rawPass = UnescapeFfftpIniValue(rawPassVal, isWindowsPath: false, preferUtf8: preferUtf8Escapes);
             string plainPassword = "";
+            string rawPassVal = GetFirstVal(workKv, "Password", "PassWord", "Pass");
 
-            if (!string.IsNullOrEmpty(rawPass))
+            if (isAnonymous)
             {
-                bool is0CEncrypted = rawPass.Trim().StartsWith("0C", StringComparison.OrdinalIgnoreCase) &&
-                                     IsEncryptedPasswordFormat(rawPass);
-                if (headerMasterStatus == HeaderMasterPasswordStatus.Mismatch && is0CEncrypted)
+                if (!string.IsNullOrEmpty(rawPassVal))
                 {
-                    undecryptedCount++;
-                    undecryptedNames.Add(uniqueName);
-                }
-                else if (TryDecryptPassword(
-                    rawPass,
-                    effectiveMaster,
-                    out string decoded,
-                    preferUtf8Escapes,
-                    trustOfficialKeyRandomTail: headerMasterStatus == HeaderMasterPasswordStatus.VerifiedOfficial))
-                {
-                    plainPassword = decoded;
-                    if (IsEncryptedPasswordFormat(rawPass)) decryptedCount++;
+                    string rawPass = DecodeTextValue(rawPassVal, isWindowsPath: false);
+                    bool is0CEncrypted = Is0CEncryptedField(rawPass);
+                    if (headerMasterStatus == HeaderMasterPasswordStatus.Mismatch && is0CEncrypted)
+                    {
+                        undecryptedCount++;
+                        undecryptedNames.Add(uniqueName);
+                    }
+                    else if (TryDecryptPassword(rawPass, effectiveMaster, out string decoded, preferUtf8Escapes, trustRandomTail))
+                    {
+                        plainPassword = decoded;
+                        if (IsEncryptedPasswordFormat(rawPass)) decryptedCount++;
+                    }
+                    else
+                    {
+                        undecryptedCount++;
+                        undecryptedNames.Add(uniqueName);
+                    }
                 }
                 else
                 {
-                    undecryptedCount++;
-                    undecryptedNames.Add(uniqueName);
+                    // 公式 FFFTP 仕様: 匿名ホストのパスワードには [FFFTP\Options] (または EncryptedOptions) の UserMail を使用
+                    string rawUserMail = GetVal(effectiveOptions, "UserMail");
+                    if (string.IsNullOrEmpty(rawUserMail)) rawUserMail = GetVal(doc.OptionsSection, "UserMail");
+                    if (string.IsNullOrEmpty(rawUserMail)) rawUserMail = GetVal(doc.RootSection, "UserMail");
+
+                    if (!string.IsNullOrEmpty(rawUserMail))
+                    {
+                        if (TryResolveSectionValue(rawUserMail, isEncryptedSection || Is0CEncryptedField(rawUserMail), isWindowsPath: false, out string resolvedMail, out bool mailWasEncrypted))
+                        {
+                            plainPassword = resolvedMail;
+                            if (mailWasEncrypted) decryptedCount++;
+                        }
+                        else
+                        {
+                            undecryptedCount++;
+                            undecryptedNames.Add(uniqueName);
+                        }
+                    }
+                }
+            }
+            else
+            {
+                if (string.IsNullOrEmpty(rawPassVal))
+                {
+                    rawPassVal = GetFirstVal(workDefaultHost, "Password", "PassWord", "Pass");
+                }
+                string rawPass = DecodeTextValue(rawPassVal, isWindowsPath: false);
+
+                if (!string.IsNullOrEmpty(rawPass))
+                {
+                    bool is0CEncrypted = Is0CEncryptedField(rawPass);
+                    if (headerMasterStatus == HeaderMasterPasswordStatus.Mismatch && is0CEncrypted)
+                    {
+                        undecryptedCount++;
+                        undecryptedNames.Add(uniqueName);
+                    }
+                    else if (TryDecryptPassword(rawPass, effectiveMaster, out string decoded, preferUtf8Escapes, trustRandomTail))
+                    {
+                        plainPassword = decoded;
+                        if (IsEncryptedPasswordFormat(rawPass)) decryptedCount++;
+                    }
+                    else
+                    {
+                        undecryptedCount++;
+                        undecryptedNames.Add(uniqueName);
+                    }
+                }
+                else if (sectionDecryptedAnyField)
+                {
+                    // 全設定暗号化セクションでパスワード以外の項目を正常復号できたケース
+                    decryptedCount++;
                 }
             }
 
-            int defaultPort = Math.Clamp(ParseIntFlexible(GetVal(doc.DefaultHost, "Port"), 21), 1, 65535);
-            int port = Math.Clamp(ParseIntFlexible(GetVal(kv, "Port"), defaultPort), 1, 65535);
+            int defaultPort = Math.Clamp(ParseIntFlexible(GetVal(workDefaultHost, "Port"), 21), 1, 65535);
+            int port = Math.Clamp(ParseIntFlexible(GetVal(workKv, "Port"), defaultPort), 1, 65535);
 
-            string rawLocalDir = GetFirstVal(kv, "LocalDir", "LocalInitDir");
-            if (string.IsNullOrWhiteSpace(rawLocalDir)) rawLocalDir = GetFirstVal(doc.DefaultHost, "LocalDir", "LocalInitDir");
-            string localDir = UnescapeFfftpIniValue(rawLocalDir, isWindowsPath: true, preferUtf8: preferUtf8Escapes).Trim();
+            string rawLocalDir = GetFirstVal(workKv, "LocalDir", "LocalInitDir");
+            if (string.IsNullOrWhiteSpace(rawLocalDir)) rawLocalDir = GetFirstVal(workDefaultHost, "LocalDir", "LocalInitDir");
+            string localDir = (isEncryptedSection && sectionDecryptedAnyField
+                ? rawLocalDir
+                : DecodeTextValue(rawLocalDir, isWindowsPath: true)).Trim();
 
-            string rawRemoteDir = GetFirstVal(kv, "RemoteDir", "RemoteInitDir");
-            if (string.IsNullOrWhiteSpace(rawRemoteDir)) rawRemoteDir = GetFirstVal(doc.DefaultHost, "RemoteDir", "RemoteInitDir");
-            string remoteDir = UnescapeFfftpIniValue(rawRemoteDir, isWindowsPath: false, preferUtf8: preferUtf8Escapes).Trim();
+            string rawRemoteDir = GetFirstVal(workKv, "RemoteDir", "RemoteInitDir");
+            if (string.IsNullOrWhiteSpace(rawRemoteDir)) rawRemoteDir = GetFirstVal(workDefaultHost, "RemoteDir", "RemoteInitDir");
+            string remoteDir = (isEncryptedSection && sectionDecryptedAnyField
+                ? rawRemoteDir
+                : DecodeTextValue(rawRemoteDir, isWindowsPath: false)).Trim();
             if (string.IsNullOrWhiteSpace(remoteDir)) remoteDir = "/";
 
-            EncryptionOption encryption = ResolveEncryption(kv, doc.DefaultHost, port);
+            EncryptionOption encryption = ResolveEncryption(workKv, workDefaultHost, port);
 
-            bool allowInvalidCert = ParseBoolFlexible(GetVal(kv, "FTPDX_AllowInvalidCert"), false);
-            bool enableFilter = ParseBoolFlexible(GetVal(kv, "FTPDX_EnableFolderFilter"), false);
-            string filterFolder = kv.TryGetValue("FTPDX_FilterFolder", out string? ff) ? ff.Trim() : "";
-            int workers = Math.Clamp(ParseIntFlexible(GetVal(kv, "FTPDX_Workers"), 5), 1, 16);
-            bool? enableUploadBackup = kv.TryGetValue("FTPDX_EnableUploadBackup", out string? eub) && !string.IsNullOrWhiteSpace(eub)
+            bool allowInvalidCert = ParseBoolFlexible(GetVal(workKv, "FTPDX_AllowInvalidCert"), false);
+            bool enableFilter = ParseBoolFlexible(GetVal(workKv, "FTPDX_EnableFolderFilter"), false);
+            string filterFolder = workKv.TryGetValue("FTPDX_FilterFolder", out string? ff) ? ff.Trim() : "";
+            int workers = Math.Clamp(ParseIntFlexible(GetVal(workKv, "FTPDX_Workers"), 5), 1, 16);
+            bool? enableUploadBackup = workKv.TryGetValue("FTPDX_EnableUploadBackup", out string? eub) && !string.IsNullOrWhiteSpace(eub)
                 ? ParseBoolFlexible(eub, false)
                 : null;
-            string uploadBackupDir = kv.TryGetValue("FTPDX_UploadBackupDir", out string? ubd) ? ubd.Trim() : "";
+            string uploadBackupDir = workKv.TryGetValue("FTPDX_UploadBackupDir", out string? ubd) ? ubd.Trim() : "";
 
             var bm = new FtpBookmark
             {
@@ -357,16 +557,41 @@ public static class FfftpIniMigrator
         }
         sb.AppendLine("; ============================================================");
         sb.AppendLine();
-        // P2-01 (v1.1.15): FFFTP v5.8 公式はルートセクション [FFFTP] 直下の EncryptAllDetector (0C 暗号化 "0") を読み込む
+        // P2-01 (v1.1.16): FFFTP v5.8 公式のルートセクション [FFFTP] へ EncryptAll=0 および 0C 暗号化済み EncryptAllDetector ("0") を出力
         string encryptedDetector = EncryptPasswordAes0C("0", effectiveMaster);
+
+        // P2-02 (v1.1.16): FFFTP 公式では Anonymous=1 ホストは個別 Password ではなく [FFFTP\Options] の UserMail を使用する。
+        // パスワードを含める場合、匿名ブックマークの代表的な非空パスワードを UserMail へ出力し、一致する匿名ホストは Anonymous=1 / Password= で出力する。
+        // 異なる固有パスワードを持つ別の匿名ホストがある場合は、情報が失われないよう Anonymous=0 / Password=<0C> として個別保持する。
+        string sharedAnonymousUserMail = "";
+        if (includePasswords)
+        {
+            foreach (var b in exportable)
+            {
+                if (string.Equals((b.User ?? "").Trim(), "anonymous", StringComparison.OrdinalIgnoreCase))
+                {
+                    string p = b.Password;
+                    if (!string.IsNullOrEmpty(p))
+                    {
+                        sharedAnonymousUserMail = p;
+                        break;
+                    }
+                }
+            }
+        }
 
         sb.AppendLine("[FFFTP]");
         sb.AppendLine("Version=5800");
+        sb.AppendLine("EncryptAll=0");
         sb.AppendLine($"EncryptAllDetector={encryptedDetector}");
         sb.AppendLine($"Generator=FTPDX {GeneratorVersion}");
         sb.AppendLine();
         sb.AppendLine("[FFFTP\\Options]");
         sb.AppendLine("Version=5800");
+        if (!string.IsNullOrEmpty(sharedAnonymousUserMail))
+        {
+            sb.AppendLine($"UserMail={EscapeFfftpIniValue(sharedAnonymousUserMail)}");
+        }
         sb.AppendLine($"SetNum={exportable.Count}");
         sb.AppendLine($"HostCount={exportable.Count}");
         sb.AppendLine();
@@ -374,26 +599,51 @@ public static class FfftpIniMigrator
         for (int i = 0; i < exportable.Count; i++)
         {
             var b = exportable[i];
-            bool isAnonExport = string.Equals((b.User ?? "").Trim(), "anonymous", StringComparison.OrdinalIgnoreCase);
+            bool isAnonUser = string.Equals((b.User ?? "").Trim(), "anonymous", StringComparison.OrdinalIgnoreCase);
+            string plain = includePasswords ? b.Password : "";
+
+            bool emitAnonymousFlag;
+            string passwordField;
+            if (isAnonUser)
+            {
+                if (!includePasswords)
+                {
+                    emitAnonymousFlag = true;
+                    passwordField = "";
+                }
+                else if (string.IsNullOrEmpty(plain) && string.IsNullOrEmpty(sharedAnonymousUserMail))
+                {
+                    emitAnonymousFlag = true;
+                    passwordField = "";
+                }
+                else if (string.Equals(plain, sharedAnonymousUserMail, StringComparison.Ordinal))
+                {
+                    // FFFTP 公式読込規則どおり Anonymous=1 + UserMail 参照（使われない個別 Password は空欄）
+                    emitAnonymousFlag = true;
+                    passwordField = "";
+                }
+                else
+                {
+                    // 共通 UserMail と異なる個別パスワード（または UserMail 設定下での空欄）を正確に引き継ぐため通常ログイン形式で出力
+                    emitAnonymousFlag = false;
+                    passwordField = string.IsNullOrEmpty(plain) ? "" : EncryptPasswordAes0C(plain, effectiveMaster);
+                }
+            }
+            else
+            {
+                emitAnonymousFlag = false;
+                passwordField = includePasswords && !string.IsNullOrEmpty(plain)
+                    ? EncryptPasswordAes0C(plain, effectiveMaster)
+                    : "";
+            }
+
             sb.AppendLine($"[FFFTP\\Options\\Host{i}]");
             sb.AppendLine("Set=0");
             sb.AppendLine($"HostName={EscapeFfftpIniValue(string.IsNullOrWhiteSpace(b.Name) ? b.Host : b.Name)}");
             sb.AppendLine($"HostAdrs={EscapeFfftpIniValue(b.Host)}");
             sb.AppendLine($"UserName={EscapeFfftpIniValue(b.User)}");
-            sb.AppendLine($"Anonymous={(isAnonExport ? 1 : 0)}");
-
-            if (includePasswords)
-            {
-                string plain = b.Password;
-                string encPass = string.IsNullOrEmpty(plain)
-                    ? ""
-                    : EncryptPasswordAes0C(plain, effectiveMaster);
-                sb.AppendLine($"Password={encPass}");
-            }
-            else
-            {
-                sb.AppendLine("Password=");
-            }
+            sb.AppendLine($"Anonymous={(emitAnonymousFlag ? 1 : 0)}");
+            sb.AppendLine($"Password={passwordField}");
 
             sb.AppendLine($"LocalDir={EscapeFfftpIniValue(b.LocalDir)}");
             sb.AppendLine($"RemoteDir={EscapeFfftpIniValue(string.IsNullOrWhiteSpace(b.InitialRemoteDir) ? "/" : b.InitialRemoteDir)}");
@@ -805,12 +1055,12 @@ public static class FfftpIniMigrator
     /// </summary>
     private static bool IsValidFfftpEscapedWindowsPath(string val)
     {
+        bool startsWithHex5CDriveSep = false;
         if (val.Length >= 3 && char.IsAsciiLetter(val[0]) && val[1] == ':' && val[2] == '\\')
         {
-            bool escapedDriveSep =
-                (val.Length >= 4 && val[3] == '\\') ||
-                (val.Length >= 5 && val[3] == '5' && (val[4] == 'C' || val[4] == 'c'));
-            if (!escapedDriveSep) return false;
+            bool hasDoubledDriveSep = val.Length >= 4 && val[3] == '\\';
+            startsWithHex5CDriveSep = val.Length >= 5 && val[3] == '5' && (val[4] == 'C' || val[4] == 'c');
+            if (!hasDoubledDriveSep && !startsWithHex5CDriveSep) return false;
         }
 
         if (val.StartsWith("\\\\", StringComparison.Ordinal) && !val.StartsWith("\\\\\\\\", StringComparison.Ordinal))
@@ -819,6 +1069,7 @@ public static class FfftpIniMigrator
         }
 
         bool foundAnyEscape = false;
+        bool foundStrongEscapeEvidence = false;
         int i = 0;
         while (i < val.Length)
         {
@@ -829,37 +1080,45 @@ public static class FfftpIniMigrator
             if (next == '\\')
             {
                 foundAnyEscape = true;
+                foundStrongEscapeEvidence = true;
                 i += 2;
                 continue;
             }
             if (next == 'u' && i + 5 < val.Length && TryParseHexUInt(val, i + 2, 4, out _))
             {
                 foundAnyEscape = true;
+                foundStrongEscapeEvidence = true;
                 i += 6;
                 continue;
             }
             if (next == 'U' && i + 9 < val.Length && TryParseHexUInt(val, i + 2, 8, out _))
             {
                 foundAnyEscape = true;
+                foundStrongEscapeEvidence = true;
                 i += 10;
                 continue;
             }
             if ((next == 'x' || next == 'X') && i + 3 < val.Length && TryParseHexUInt(val, i + 2, 2, out _))
             {
                 foundAnyEscape = true;
+                foundStrongEscapeEvidence = true;
                 i += 4;
                 continue;
             }
             if (i + 2 < val.Length && TryParseHexUInt(val, i + 1, 2, out uint hexByte))
             {
-                // 生の未エスケープパス (例: C:\01data) の誤解釈を防ぐため、制御文字 (0x00..0x1F) の単独 \HH は却下
                 if (hexByte < 0x20) return false;
                 foundAnyEscape = true;
+                if (hexByte >= 0x80) foundStrongEscapeEvidence = true;
                 i += 3;
                 continue;
             }
 
-            // 通常の Windows パス (C:\Users\new\test など) は非エスケープの単独 '\' を含むため false
+            return false;
+        }
+        // P2-03 (v1.1.16): `C:\5C-work` のような未エスケープ生パスが `\5C` 展開されて `C:\-work` に化けるのを防止
+        if (startsWithHex5CDriveSep && !foundStrongEscapeEvidence)
+        {
             return false;
         }
         return foundAnyEscape;
@@ -908,9 +1167,23 @@ public static class FfftpIniMigrator
     {
         public Dictionary<string, string> RootSection { get; } = new(StringComparer.OrdinalIgnoreCase);
         public Dictionary<string, string> OptionsSection { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public Dictionary<string, string> EncryptedOptionsSection { get; } = new(StringComparer.OrdinalIgnoreCase);
         public Dictionary<string, string> DefaultHost { get; } = new(StringComparer.OrdinalIgnoreCase);
-        public List<(int Index, Dictionary<string, string> Values)> HostSections { get; } = new();
+        public Dictionary<string, string> EncryptedDefaultHost { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public List<(int Index, Dictionary<string, string> Values, bool IsEncryptedSection)> HostSections { get; } = new();
         public int IniVersion { get; set; }
+        public bool HasEncryptedOptions { get; set; }
+        public bool IsEncryptAllEnabled { get; set; }
+        public bool HasExplicitEncryptAll { get; set; }
+        public Version? FtpdxGeneratorVersion { get; set; }
+        public bool IsLegacyUnescapedFtpdxIni => FtpdxGeneratorVersion != null && FtpdxGeneratorVersion < new Version(1, 1, 14);
+    }
+
+    private static bool Is0CEncryptedField(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return false;
+        string trimmed = raw.Trim();
+        return trimmed.StartsWith("0C", StringComparison.OrdinalIgnoreCase) && IsEncryptedPasswordFormat(trimmed);
     }
 
     private static ParsedIniDocument ParseIniDocument(string[] lines)
@@ -930,8 +1203,10 @@ public static class FfftpIniMigrator
                 var m = HostSectionRegex.Match(sectionName);
                 if (m.Success && int.TryParse(m.Groups[1].Value, out int idx))
                 {
+                    bool isEncSec = sectionName.Contains("EncryptedOptions", StringComparison.OrdinalIgnoreCase);
+                    if (isEncSec) doc.HasEncryptedOptions = true;
                     current = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-                    doc.HostSections.Add((idx, current));
+                    doc.HostSections.Add((idx, current, isEncSec));
                 }
                 else if (sectionName.Equals("FFFTP", StringComparison.OrdinalIgnoreCase))
                 {
@@ -942,11 +1217,23 @@ public static class FfftpIniMigrator
                 {
                     current = doc.OptionsSection;
                 }
+                else if (sectionName.Equals("FFFTP\\EncryptedOptions", StringComparison.OrdinalIgnoreCase) ||
+                         sectionName.Equals("EncryptedOptions", StringComparison.OrdinalIgnoreCase))
+                {
+                    doc.HasEncryptedOptions = true;
+                    current = doc.EncryptedOptionsSection;
+                }
                 else if (sectionName.Equals("FFFTP\\Options\\DefaultHost", StringComparison.OrdinalIgnoreCase) ||
                          sectionName.Equals("Options\\DefaultHost", StringComparison.OrdinalIgnoreCase) ||
                          sectionName.Equals("DefaultHost", StringComparison.OrdinalIgnoreCase))
                 {
                     current = doc.DefaultHost;
+                }
+                else if (sectionName.Equals("FFFTP\\EncryptedOptions\\DefaultHost", StringComparison.OrdinalIgnoreCase) ||
+                         sectionName.Equals("EncryptedOptions\\DefaultHost", StringComparison.OrdinalIgnoreCase))
+                {
+                    doc.HasEncryptedOptions = true;
+                    current = doc.EncryptedDefaultHost;
                 }
                 else
                 {
@@ -970,6 +1257,24 @@ public static class FfftpIniMigrator
         int optVer = ParseIntFlexible(GetVal(doc.OptionsSection, "Version"), 0);
         int rootVer = ParseIntFlexible(GetVal(doc.RootSection, "Version"), 0);
         doc.IniVersion = optVer > 0 ? optVer : rootVer;
+
+        // P2-01 / P2-04 (v1.1.16): [FFFTP] の EncryptAll フラグを解析
+        if (doc.RootSection.TryGetValue("EncryptAll", out string? rawEncAll) && !string.IsNullOrWhiteSpace(rawEncAll))
+        {
+            doc.HasExplicitEncryptAll = true;
+            doc.IsEncryptAllEnabled = ParseBoolFlexible(rawEncAll, false);
+        }
+
+        // P2-03 (v1.1.16): [FFFTP] の Generator=FTPDX x.y.z を解析し、エスケープ導入前の旧 FTPDX INI (< 1.1.14) を識別
+        string gen = GetVal(doc.RootSection, "Generator").Trim();
+        if (gen.StartsWith("FTPDX", StringComparison.OrdinalIgnoreCase))
+        {
+            string verPart = gen[5..].Trim().TrimStart('v', 'V');
+            if (Version.TryParse(verPart, out var parsedGenVer))
+            {
+                doc.FtpdxGeneratorVersion = parsedGenVer;
+            }
+        }
 
         return doc;
     }
@@ -1002,44 +1307,45 @@ public static class FfftpIniMigrator
     }
 
     /// <summary>
-    /// P1 (v1.1.15): ホストが匿名 FTP 接続かを個別設定優先・共通ホスト設定 (DefaultHost) 継承で判定する。
+    /// P2-02 (v1.1.16): ホストが匿名 FTP 接続かを公式の `Anonymous` フラグ（個別優先・DefaultHost 継承）に従って判定する。
+    /// 通常アカウント名 `ftp` の共通継承を匿名と誤認しないよう、`Anonymous` 省略時はホスト個別の `UserName=anonymous`（かつ個別パスワード空欄）のみ匿名フォールバックとする。
     /// </summary>
     private static bool IsAnonymousHost(
         Dictionary<string, string> kv,
         Dictionary<string, string> defaultHost,
-        bool preferUtf8)
+        bool preferUtf8,
+        bool isLegacyUnescapedFtpdx = false)
     {
+        // 1. ホスト個別の Anonymous フラグが明示されている場合は最優先
         if (kv.TryGetValue("Anonymous", out string? hostAnon) && !string.IsNullOrWhiteSpace(hostAnon))
         {
             return ParseBoolFlexible(hostAnon, false);
         }
 
+        // 2. DefaultHost の Anonymous フラグを継承（ホスト側で明示的に非匿名ユーザー名を指定していない場合）
         string rawHostUser = GetFirstVal(kv, "UserName", "User");
-        if (!string.IsNullOrWhiteSpace(rawHostUser))
+        string hostUser = string.IsNullOrEmpty(rawHostUser)
+            ? ""
+            : (isLegacyUnescapedFtpdx ? rawHostUser : UnescapeFfftpIniValue(rawHostUser, isWindowsPath: false, preferUtf8: preferUtf8)).Trim();
+
+        if (defaultHost.TryGetValue("Anonymous", out string? defAnon) && !string.IsNullOrWhiteSpace(defAnon))
         {
-            string u = UnescapeFfftpIniValue(rawHostUser, isWindowsPath: false, preferUtf8: preferUtf8).Trim();
-            if (u.Equals("anonymous", StringComparison.OrdinalIgnoreCase) ||
-                u.Equals("ftp", StringComparison.OrdinalIgnoreCase))
+            bool defIsAnon = ParseBoolFlexible(defAnon, false);
+            if (defIsAnon)
             {
-                return true;
+                // ホスト側に通常ユーザー名が明示されている場合は非匿名、空または anonymous なら匿名継承
+                return string.IsNullOrEmpty(hostUser) || hostUser.Equals("anonymous", StringComparison.OrdinalIgnoreCase);
             }
             return false;
         }
 
-        if (defaultHost.TryGetValue("Anonymous", out string? defAnon) && !string.IsNullOrWhiteSpace(defAnon))
+        // 3. Anonymous キーがホスト・DefaultHost 双方に存在しない場合の安全な後方互換判定:
+        //    ホスト個別の UserName が明示的に "anonymous" かつ個別パスワードが空欄の場合のみ匿名扱い
+        //    （通常の "ftp" アカウントや DefaultHost.UserName=ftp 継承は絶対に匿名扱いしない）
+        string rawHostPass = GetFirstVal(kv, "Password", "PassWord", "Pass");
+        if (hostUser.Equals("anonymous", StringComparison.OrdinalIgnoreCase) && string.IsNullOrEmpty(rawHostPass))
         {
-            if (ParseBoolFlexible(defAnon, false)) return true;
-        }
-
-        string rawDefUser = GetFirstVal(defaultHost, "UserName", "User");
-        if (!string.IsNullOrWhiteSpace(rawDefUser))
-        {
-            string du = UnescapeFfftpIniValue(rawDefUser, isWindowsPath: false, preferUtf8: preferUtf8).Trim();
-            if (du.Equals("anonymous", StringComparison.OrdinalIgnoreCase) ||
-                du.Equals("ftp", StringComparison.OrdinalIgnoreCase))
-            {
-                return true;
-            }
+            return true;
         }
 
         return false;
@@ -1053,8 +1359,8 @@ public static class FfftpIniMigrator
     }
 
     /// <summary>
-    /// P1 (v1.1.14): [FFFTP\Options] / [FFFTP] の EncryptAllDetector（FFFTP 公式は通常時 "0"、全暗号化時 "1" を
-    /// 0C 暗号化＋終端後乱数バイト付きで保存）等の確認値を公式鍵で事前照合する。
+    /// P2-01 (v1.1.16): [FFFTP] / [FFFTP\Options] の EncryptAllDetector（公式は通常時 "0"、全暗号化時 "1"）を検証し、
+    /// [FFFTP] に EncryptAll が明記されている場合は復号値との整合（0/1 一致）も厳格に照合する。
     /// </summary>
     private static HeaderMasterPasswordStatus VerifyFileMasterPasswordIfPresent(
         ParsedIniDocument doc,
@@ -1062,8 +1368,7 @@ public static class FfftpIniMigrator
         bool preferUtf8)
     {
         bool sawVerifier = false;
-        // P2-01/P2-02 (v1.1.15): ルートセクション [FFFTP] を最優先とし、EncryptAllDetector および CredentialCheck 系も検査する
-        string[] verifierKeys = { "EncryptAllDetector", "CredentialCheck", "CredentialCheck2", "CredentialCheck3", "MasterPassword", "PasswordValidation", "PasswordCheck", "Password", "PassWord" };
+        string[] verifierKeys = { "EncryptAllDetector", "CredentialCheck", "CredentialCheck1", "CredentialCheck2", "CredentialCheck3", "MasterPassword", "PasswordValidation", "PasswordCheck", "Password", "PassWord" };
         foreach (var section in new[] { doc.RootSection, doc.OptionsSection })
         {
             foreach (string key in verifierKeys)
@@ -1071,15 +1376,24 @@ public static class FfftpIniMigrator
                 if (!section.TryGetValue(key, out string? rawVal) || string.IsNullOrWhiteSpace(rawVal))
                     continue;
                 string trimmed = rawVal.Trim();
-                if (!trimmed.StartsWith("0C", StringComparison.OrdinalIgnoreCase) || !IsEncryptedPasswordFormat(trimmed))
+                if (!Is0CEncryptedField(trimmed))
                     continue;
 
                 sawVerifier = true;
                 if (key.Equals("EncryptAllDetector", StringComparison.OrdinalIgnoreCase))
                 {
-                    if (!TryVerifyOfficialEncryptAllDetector(trimmed, effectiveMaster, out _))
+                    if (!TryVerifyOfficialEncryptAllDetector(trimmed, effectiveMaster, out string detectorValue))
                     {
                         return HeaderMasterPasswordStatus.Mismatch;
+                    }
+                    // [FFFTP] に EncryptAll が明記されている場合は、復号値 ("0" / "1") との一致を検証する
+                    if (doc.HasExplicitEncryptAll)
+                    {
+                        string expected = doc.IsEncryptAllEnabled ? "1" : "0";
+                        if (!string.Equals(detectorValue, expected, StringComparison.Ordinal))
+                        {
+                            return HeaderMasterPasswordStatus.Mismatch;
+                        }
                     }
                 }
                 else

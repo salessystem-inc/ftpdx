@@ -306,6 +306,8 @@ public static class LocalizationManager
         ["ini.parse_failed"] = "INI ファイルの解析に失敗しました:\n{0}",
         ["ini.no_hosts_title"] = "FTPDX - インポート",
         ["ini.no_hosts"] = "インポート可能なホスト設定が見つかりませんでした。\nFFFTP の「接続 → 設定 → 設定をファイルに保存」で作成した INI ファイルを選択してください。",
+        ["ini.no_hosts_encrypted_all"] = "FFFTP の「全設定を暗号化する」モード (EncryptedOptions) の INI ファイルですが、取り込み可能なホスト設定を検出できませんでした。",
+        ["ini.encrypted_all_abort"] = "全設定暗号化 INI (EncryptedOptions) のマスターパスワードが一致しなかったため、ホスト設定を 1 件も復号できませんでした。\n既存のブックマークは変更せずに取り込みを中止しました。",
         ["ini.master_title"] = "FFFTP マスターパスワードの入力",
         ["ini.master_prompt_first"] = "{0} 件のパスワードが標準鍵で復号できませんでした。\nFFFTP でカスタムのマスターパスワードを設定している場合は入力してください（スキップでパスワード未設定のまま続行）。",
         ["ini.master_prompt_retry"] = "入力されたマスターパスワードでは {0} 件のパスワードを復号できませんでした。\n正しいマスターパスワードを再入力してください（スキップで続行）。",
@@ -762,6 +764,8 @@ public static class LocalizationManager
         ["ini.parse_failed"] = "Failed to parse INI file:\n{0}",
         ["ini.no_hosts_title"] = "FTPDX - Import",
         ["ini.no_hosts"] = "No importable host entries were found.\nPlease select an INI file saved from FFFTP (Connection -> Settings -> Save settings to file).",
+        ["ini.no_hosts_encrypted_all"] = "This INI file uses FFFTP's 'Encrypt all settings' format (EncryptedOptions), but no importable host entries were found.",
+        ["ini.encrypted_all_abort"] = "Could not decrypt any host entries from this 'Encrypt all settings' (EncryptedOptions) INI because the master password did not match.\nImport was canceled without modifying your existing bookmarks.",
         ["ini.master_title"] = "Enter FFFTP Master Password",
         ["ini.master_prompt_first"] = "{0} password(s) could not be decrypted with the default key.\nIf FFFTP uses a custom master password, enter it below (or click Skip to continue without those passwords).",
         ["ini.master_prompt_retry"] = "{0} password(s) still could not be decrypted with the entered master password.\nPlease re-enter the correct master password (or click Skip).",
@@ -1234,7 +1238,7 @@ public static class LocalizationManager
             Code = "xx-XX",
             Name = "Your Language Name",
             Author = "Your Name",
-            Version = "1.1.15",
+            Version = "1.1.16",
             Strings = new Dictionary<string, string>(baseDict, StringComparer.Ordinal)
         };
 

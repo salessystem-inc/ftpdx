@@ -24,7 +24,7 @@ namespace FTPDX.Desktop;
 
 public sealed class MainWindow : Window
 {
-    private const string AppVersion = "1.1.15";
+    private const string AppVersion = "1.1.16";
 
     private readonly FtpTransferEngine _engine = new();
     private readonly AppSettings _settings;
@@ -2212,7 +2212,8 @@ public sealed class MainWindow : Window
 
         if (preview.HostCount == 0)
         {
-            await DesktopDialogs.ShowMessageAsync(this, T("ini.no_hosts_title"), T("ini.no_hosts"), _theme);
+            string noHostMsg = preview.IsEncryptedAllSettings ? T("ini.no_hosts_encrypted_all") : T("ini.no_hosts");
+            await DesktopDialogs.ShowMessageAsync(this, T("ini.no_hosts_title"), noHostMsg, _theme);
             return;
         }
 
@@ -2239,7 +2240,15 @@ public sealed class MainWindow : Window
                 res = FfftpIniMigrator.ImportFromIni(filePath, string.IsNullOrEmpty(entered) ? null : entered, opt.IncludeGroupPrefix);
             }
 
-            // P2-04 (v1.1.12): キャンセル・再試行上限いずれの場合も未復号ホストが残っていれば保存前に一覧を示して確認する
+            // P2-04 (v1.1.16): 全設定暗号化 INI 等で 1 件も復号できなかった場合は既存ブックマークを保護して安全中止する
+            if (res.Bookmarks.Count == 0 && res.PasswordUndecryptedCount > 0)
+            {
+                EnqueueLog("INI import aborted: 0 host entries could be decrypted from EncryptedOptions INI.");
+                await DesktopDialogs.ShowMessageAsync(this, T("ini.dlg_import_title"), T("ini.encrypted_all_abort"), _theme);
+                return;
+            }
+
+            // P2-04 (v1.1.16): キャンセル・再試行上限いずれの場合も未復号ホストが残っていれば保存前に一覧を示して確認する
             if (res.PasswordUndecryptedCount > 0)
             {
                 var listSb = new StringBuilder();

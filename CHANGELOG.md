@@ -1,3 +1,21 @@
+## [v1.1.16] - 2026-12-10 (P2 修正: 匿名/通常FTPログイン情報整合・旧版 C:\5C-work 保護・全設定暗号化 EncryptedOptions 対応・EncryptAll=0 整合検証)
+
+### Fixed & Improved
+- **【P2-01】`[FFFTP]` ルートセクションへの `EncryptAll=0` 出力および `EncryptAll` / `EncryptAllDetector` 整合照合を追加 (`src/FTPDX.Core/FfftpIniMigrator.cs`)**:
+  - `ExportToIni` で `[FFFTP]` に `EncryptAll=0` を併記し、`VerifyFileMasterPasswordIfPresent` で `EncryptAll` と `EncryptAllDetector` 復号値（`"0"` / `"1"`）の一致を厳格検証。
+  - ※公式 `CredentialCheck` / `CredentialCheck1`（40 文字ハッシュ）の算出式は未照合のため、次版で公式実装と照合次第追加予定。
+- **【P2-02】匿名・通常 FTP のログイン情報（`Anonymous` / `ftp` アカウント / `UserMail`）の双方向整合を修正 (`src/FTPDX.Core/FfftpIniMigrator.cs`)**:
+  - `IsAnonymousHost` を公式の `Anonymous` フラグ基準へ統一し、共通ホスト設定の通常アカウント `ftp` を継承したホストが `anonymous` へ変わる不具合を解消。
+  - 取り込み時、匿名ホスト（`Anonymous=1`）は `DefaultHost.Password` を継承せず、`[FFFTP\Options]` / `[FFFTP\EncryptedOptions]` の公式 `UserMail` を匿名パスワードとして取得。
+  - 出力時（`includePasswords=true`）、匿名ブックマークのパスワードを `[FFFTP\Options]` の `UserMail=` へ出力し、一致する匿名ホストは `Anonymous=1`・`Password=`（空欄）として FFFTP 公式読込規則に準拠（異なるパスワードを持つ別匿名ホストがある場合は `Anonymous=0`・暗号化 `Password` として損失なく出力）。
+- **【P2-03】旧版 FTPDX 出力の `C:\5C-work` 誤変換を修正 (`src/FTPDX.Core/FfftpIniMigrator.cs`)**:
+  - `[FFFTP]` の `Generator=FTPDX <version>` を解析し、`v1.1.14` 未満の旧 FTPDX 出力 INI ではエスケープ展開をスキップして生文字列を完全保持。
+  - `Generator` ヘッダーがない INI でも `C:\5C-work` を誤展開しないよう `IsValidFfftpEscapedWindowsPath` の判定を厳格化。
+- **【P2-04】FFFTP の全設定暗号化 INI (`[FFFTP\EncryptedOptions]`) のプレビュー・復号取り込みおよび安全中止に対応 (`FfftpIniMigrator.cs`, `MainForm.cs`, `MainWindow.cs`, `LocalizationManager.cs`, `lang/*.json`)**:
+  - `HostSectionRegex` および `ParseIniDocument` が `[FFFTP\EncryptedOptions]` / `DefaultHost` / `HostN` を認識し、`IniPreviewSummary.IsEncryptedAllSettings` で全設定暗号化 INI を明示検出。
+  - `ImportFromIni` で `EncryptedOptions` 内の `0C` 暗号化フィールド（`Set`, `HostName`, `HostAdrs`, `UserName`, `Password`, `LocalDir`, `Port`, `NoEncryption`, `FTPES`, `FTPIS`, `Anonymous`, `UserMail`）をマスターパスワードで復号。誤マスター時は壊れた暗号文をブックマーク化せず、Windows / Avalonia UI の再入力および 0 件時の既存ブックマーク保護中止に対応。
+- **【自動回帰テスト拡充】`EncryptAll` 整合、通常 `ftp` 継承＆`UserMail` 往復、`C:\5C-work` 保護、`EncryptedOptions` プレビュー・完全復号・誤マスター拒否の 5 件の `[Fact]` テストを `PlatformServicesTests.cs` へ追加（計 405 実行ケース：3 OS Core 369 ケース ＋ Windows 36 ケース）**。
+
 ## [v1.1.15] - 2026-12-10 (P1 匿名FTPへの共通パスワード混入防止 + P2 4件修正: [FFFTP]検査欄配置・空欄/結合濁点復号・旧版Windowsパス保護・照合強化)
 
 ### Security & Critical Fixes (P1: 1件修正)
