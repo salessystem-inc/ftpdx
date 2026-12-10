@@ -1,3 +1,13 @@
+## [v1.1.20] - 2026-12-11 (All 2 P2 Fixes: Explicit Consent for Manual DefaultPassword Input & ZWJ/ZWNJ Connection Password Round-Trip)
+
+### Fixed & Improved
+- **[P2-01] Required explicit compatibility-mode consent when `"DefaultPassword"` is typed manually (`FfftpIniMigrator.cs`, `MainForm.cs`, `DesktopDialogs.cs`, `LocalizationManager.cs`, `lang/*.json`)**:
+  - Added `FfftpIniMigrator.IsDefaultWeakMasterPassword()` and enforced `allowDefaultWeakMasterPassword: true` in `ExportToIni(includePasswords: true)` whenever the input is empty or equals `"DefaultPassword"`, with clear user explanation in both WinForms and Avalonia dialogs (password-excluded exports continue to work normally).
+- **[P2-02] Preserved ZWJ (`U+200D`, e.g., combined emojis) and ZWNJ (`U+200C`) in connection passwords decrypted from header-verified official INIs (`FfftpIniMigrator.cs`)**:
+  - Threaded `allowZeroWidthJoiners` only on verified official decryption paths while keeping control-character rejection and unverified strict filtering unchanged.
+- **[Note on v1.1.19]** Official FFFTP v5.8 omitted-salt `CredentialCheck` hashes include the terminating NUL byte (`SHA-1(UTF8(master) || 0x00)`); the non-NUL variant accepted alongside it is a compatibility allowance.
+- **[Tests]** Added 2 `[Fact]` tests in `PlatformServicesTests.cs` covering P2-01 and P2-02 (413 total cases: 377 Core on 3 OSes + 36 Windows).
+
 ## [v1.1.19] - 2026-12-11 (All 3 P2 Fixes: Omitted vs Explicit-0 CredentialSalt, FFFTP Master Password Export Validation & Ignore Stale Master When Excluding Passwords)
 
 ### Fixed & Improved

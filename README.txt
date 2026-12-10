@@ -1,5 +1,5 @@
 ================================================================================
-  FTPDX v1.1.19 - 使い方マニュアル（日本語）
+  FTPDX v1.1.20 - 使い方マニュアル（日本語）
   English Manual: README.en.txt
   軽量・落ちない・切れない クロスプラットフォーム並列ファイル転送クライアント
   (Windows / macOS / Linux | FTP / FTPS / SFTP / WebDAV / Amazon S3)
@@ -48,16 +48,16 @@ Windows（WinForms）に加え、macOS 14+・Linux（Avalonia UI 11.3.23）に�
         winget または Microsoft公式インストーラーで自動導入してからビルドを行います。
   3. 完了後、以下の2種類が両方生成されます:
      ・ポータブル版（インストール不要）: dist\FTPDX.exe
-     ・インストーラー版（セットアップ）: dist-installer\FTPDX_Setup_v1.1.19.exe
+     ・インストーラー版（セットアップ）: dist-installer\FTPDX_Setup_v1.1.20.exe
 
   ※ 軽量版（FTPDX-win-x64-light.zip / FTPDX-Setup-win-x64-light.exe）は .NET 10 Desktop Runtime 10.0.15 以降が必要です。
   ※ .NETランタイムが入っていない別のWindows PCでもそのまま動かしたい場合は、
      「build_standalone.bat」を実行すると以下の完全単体版2種類が生成されます:
      ・完全単体ポータブル版  : dist-standalone\FTPDX.exe
-     ・完全単体インストーラー: dist-installer-standalone\FTPDX_Setup_v1.1.19_standalone.exe
+     ・完全単体インストーラー: dist-installer-standalone\FTPDX_Setup_v1.1.20_standalone.exe
 
 【インストール版のセットアップ・アンインストール】
-  ・FTPDX_Setup_v1.1.19.exe を実行すると、以下のオプションをチェックボックスで選択できます（管理者権限不要）:
+  ・FTPDX_Setup_v1.1.20.exe を実行すると、以下のオプションをチェックボックスで選択できます（管理者権限不要）:
     - インストール先フォルダ（既定: %LocalAppData%\Programs\FTPDX）
     - デスクトップにショートカットを作成する
     - スタートメニューにショートカットを作成する

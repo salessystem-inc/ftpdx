@@ -927,7 +927,8 @@ internal static class DesktopDialogs
         {
             bool inc = chkPass.IsChecked == true;
             txtMaster.IsEnabled = inc;
-            bool allowWeak = inc && string.IsNullOrEmpty(txtMaster.Text);
+            // P2-01 (v1.1.20): 未入力だけでなく公開既定固定鍵 ("DefaultPassword") の手入力時も互換モード明示同意を必須化
+            bool allowWeak = inc && FfftpIniMigrator.IsDefaultWeakMasterPassword(txtMaster.Text);
             chkWeak.IsEnabled = allowWeak;
             if (!allowWeak) chkWeak.IsChecked = false;
         }
@@ -951,11 +952,14 @@ internal static class DesktopDialogs
             bool weak = inc && chkWeak.IsChecked == true;
             if (inc)
             {
-                if (string.IsNullOrEmpty(master))
+                if (FfftpIniMigrator.IsDefaultWeakMasterPassword(master))
                 {
                     if (!weak)
                     {
-                        await ShowMessageAsync(dlg, T("ini.dlg_export_title"), T("ini.dlg_export_master_required"), theme, isError: true);
+                        string msgKey = string.IsNullOrEmpty(master)
+                            ? "ini.dlg_export_master_required"
+                            : "ini.dlg_export_default_key_typed";
+                        await ShowMessageAsync(dlg, T("ini.dlg_export_title"), T(msgKey), theme, isError: true);
                         return;
                     }
                 }

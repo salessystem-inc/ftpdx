@@ -3948,5 +3948,121 @@ public sealed class PlatformServicesTests : IDisposable
         Assert.Equal(0, reimp.PasswordUndecryptedCount);
         Assert.Equal("", reimp.Bookmarks[0].Password);
     }
+
+    [Fact]
+    public void FfftpIniMigrator_ExportToIni_ManualDefaultPasswordInput_RequiresExplicitWeakCompatConsent()
+    {
+        // P2-01 (v1.1.20): Typing FFFTP's publicly known fixed key ("DefaultPassword") manually MUST require
+        // allowDefaultWeakMasterPassword: true just like leaving masterPassword empty, while password-excluded
+        // shared INI export still succeeds under the default header key.
+        Assert.True(FfftpIniMigrator.IsDefaultWeakMasterPassword(null));
+        Assert.True(FfftpIniMigrator.IsDefaultWeakMasterPassword(""));
+        Assert.True(FfftpIniMigrator.IsDefaultWeakMasterPassword("DefaultPassword"));
+        Assert.False(FfftpIniMigrator.IsDefaultWeakMasterPassword("defaultpassword"));
+        Assert.False(FfftpIniMigrator.IsDefaultWeakMasterPassword("CustomMaster#20"));
+
+        var bm = new FtpBookmark { Name = "DefaultKeyGuard", Host = "dk.example.jp", Port = 21, User = "u", Encryption = EncryptionOption.ExplicitFtps };
+        bm.Password = "SensitiveConnPass#20";
+
+        // 1) Manual "DefaultPassword" WITHOUT explicit consent -> MUST throw & NOT create file!
+        string blockedPath = Path.Combine(_tempRoot, "p201_v1120_manual_default_blocked.ini");
+        Assert.Throws<InvalidOperationException>(() =>
+            FfftpIniMigrator.ExportToIni(
+                blockedPath,
+                new[] { bm },
+                includePasswords: true,
+                masterPassword: FfftpIniMigrator.DefaultMasterPassword,
+                allowDefaultWeakMasterPassword: false));
+        Assert.False(File.Exists(blockedPath));
+
+        // 2) Manual "DefaultPassword" WITH explicit consent -> succeeds & round-trips cleanly!
+        string allowedPath = Path.Combine(_tempRoot, "p201_v1120_manual_default_allowed.ini");
+        var exp = FfftpIniMigrator.ExportToIni(
+            allowedPath,
+            new[] { bm },
+            includePasswords: true,
+            masterPassword: FfftpIniMigrator.DefaultMasterPassword,
+            allowDefaultWeakMasterPassword: true);
+        Assert.Equal(1, exp.ExportedCount);
+
+        var reimp = FfftpIniMigrator.ImportFromIni(allowedPath, masterPassword: null);
+        Assert.Equal(1, reimp.PasswordDecryptedCount);
+        Assert.Equal("SensitiveConnPass#20", reimp.Bookmarks[0].Password);
+
+        // 3) Password-excluded shared INI with manual "DefaultPassword" & allowDefaultWeakMasterPassword=false -> STILL succeeds!
+        string sharedPath = Path.Combine(_tempRoot, "p201_v1120_shared_nopass_default.ini");
+        FfftpIniMigrator.ExportToIni(
+            sharedPath,
+            new[] { bm },
+            includePasswords: false,
+            masterPassword: FfftpIniMigrator.DefaultMasterPassword,
+            allowDefaultWeakMasterPassword: false);
+        Assert.True(File.Exists(sharedPath));
+        string sharedText = File.ReadAllText(sharedPath, Encoding.UTF8);
+        Assert.DoesNotContain("SensitiveConnPass#20", sharedText);
+    }
+
+    [Fact]
+    public void FfftpIniMigrator_VerifiedOfficialIni_PreservesZwjEmojiAndZwnjConnectionPasswords_WhileKeepingUnverifiedStrict()
+    {
+        // P2-02 (v1.1.20):
+        // 1) Connection passwords containing ZWJ (U+200D, e.g. combined emoji 👨‍👩‍👧‍👦 / 👩‍💻) and ZWNJ (U+200C)
+        //    MUST round-trip cleanly through ExportToIni -> ImportFromIni when verified by official header!
+        // 2) Wrong master password MUST still reject all hosts.
+        // 3) Unverified standalone TryDecryptPassword (no header verification) MUST keep strict behavior (U+200D/U+200C NOT relaxed)
+        //    and control characters MUST remain rejected even under verified headers!
+        const string pwZwjFamily = "Pass_\U0001F468\u200D\U0001F469\u200D\U0001F467\u200D\U0001F466_2026";
+        const string pwZwjDev = "\U0001F469\u200D\U0001F4BB!secret";
+        const string pwZwnj = "key\u200Cword_2026";
+
+        var bms = new List<FtpBookmark>
+        {
+            new() { Name = "ZwjFamily", Host = "f1.example.jp", Port = 21, User = "u1", Encryption = EncryptionOption.ExplicitFtps },
+            new() { Name = "ZwjDev", Host = "f2.example.jp", Port = 21, User = "u2", Encryption = EncryptionOption.ExplicitFtps },
+            new() { Name = "ZwnjHost", Host = "f3.example.jp", Port = 21, User = "u3", Encryption = EncryptionOption.ExplicitFtps }
+        };
+        bms[0].Password = pwZwjFamily;
+        bms[1].Password = pwZwjDev;
+        bms[2].Password = pwZwnj;
+
+        string outPath = Path.Combine(_tempRoot, "p202_v1120_zwj_zwnj_roundtrip.ini");
+        FfftpIniMigrator.ExportToIni(outPath, bms, includePasswords: true, masterPassword: "EmojiMaster#2026");
+
+        // Correct master -> ALL 3 passwords decrypt cleanly with exact ZWJ / ZWNJ preserved!
+        var ok = FfftpIniMigrator.ImportFromIni(outPath, masterPassword: "EmojiMaster#2026");
+        Assert.Equal(3, ok.Bookmarks.Count);
+        Assert.Equal(3, ok.PasswordDecryptedCount);
+        Assert.Equal(0, ok.PasswordUndecryptedCount);
+        Assert.Equal(pwZwjFamily, ok.Bookmarks[0].Password);
+        Assert.Equal(pwZwjDev, ok.Bookmarks[1].Password);
+        Assert.Equal(pwZwnj, ok.Bookmarks[2].Password);
+
+        // Wrong master -> ALL 3 rejected!
+        var bad = FfftpIniMigrator.ImportFromIni(outPath, masterPassword: "WrongEmojiMaster!");
+        Assert.Equal(0, bad.PasswordDecryptedCount);
+        Assert.Equal(3, bad.PasswordUndecryptedCount);
+        Assert.All(bad.Bookmarks, b => Assert.Equal("", b.Password));
+
+        // Unverified standalone TryDecryptPassword MUST keep strict filter (rejects U+200D/U+200C without header verification)
+        string rawZwjToken = FfftpIniMigrator.EncryptPasswordAes0C(pwZwjDev, "EmojiMaster#2026");
+        Assert.False(FfftpIniMigrator.TryDecryptPassword(rawZwjToken, "EmojiMaster#2026", out _));
+
+        // Control characters (e.g. \x07 BEL) MUST remain rejected even inside a verified official INI!
+        string ctrlIniPath = Path.Combine(_tempRoot, "p202_v1120_ctrl_char_rejected.ini");
+        string ctrlToken = FfftpIniMigrator.EncryptPasswordAes0C("bad\u0007pass", "EmojiMaster#2026");
+        string ctrlCheck = FfftpIniMigrator.ComputeOfficialCredentialCheck("EmojiMaster#2026", 123456u);
+        File.WriteAllText(
+            ctrlIniPath,
+            "[FFFTP]\r\nVersion=5800\r\nCredentialSalt=123456\r\n" +
+            $"CredentialCheck={ctrlCheck}\r\nEncryptAll=0\r\n" +
+            "[FFFTP\\Options]\r\nSetNum=1\r\n" +
+            "[FFFTP\\Options\\Host0]\r\nSet=0\r\nHostName=CtrlHost\r\nHostAdrs=ctrl.example.jp\r\nUserName=u\r\n" +
+            $"Password={ctrlToken}\r\n",
+            new UTF8Encoding(false));
+        var ctrlRes = FfftpIniMigrator.ImportFromIni(ctrlIniPath, masterPassword: "EmojiMaster#2026");
+        Assert.Equal(0, ctrlRes.PasswordDecryptedCount);
+        Assert.Equal(1, ctrlRes.PasswordUndecryptedCount);
+        Assert.Equal("", ctrlRes.Bookmarks[0].Password);
+    }
 }
 

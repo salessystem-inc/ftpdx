@@ -348,6 +348,7 @@ public static class LocalizationManager
         ["preview.scan_errors"] = "\n⚠ 探索エラー / 除外項目: {0:N0} 件（詳細はログをご確認ください）",
         ["ini.dlg_export_weak_compat"] = "FFFTP 既定固定鍵互換モードを使用する（非推奨・鍵が公開値のため機密環境では非推奨）",
         ["ini.dlg_export_master_required"] = "パスワードを含めて INI 出力する場合は、任意のマスターパスワードを入力してください。\n（FFFTP 既定固定鍵で出力する必要がある場合のみ互換モードにチェックを入れてください）",
+        ["ini.dlg_export_default_key_typed"] = "\"DefaultPassword\" は FFFTP の公開既定固定鍵であり、第三者にも知られている鍵です。\nこのまま出力する場合は別の独自マスターパスワードを入力するか、下の「FFFTP既定鍵互換モード」に明示的にチェックを入れてください。",
         ["ini.dlg_export_master_edge_space"] = "FFFTP の標準入力画面はマスターパスワード前後の半角空白を除去するため、先頭または末尾に半角空白を含むマスターパスワードは指定できません。\n前後の半角空白を取り除いてから再度お試しください。",
         ["ini.dlg_export_master_too_long"] = "FFFTP の標準入力画面で復元できるマスターパスワードの上限は UTF-8 で 128 バイトまでです（現在 {0} バイト）。\n128 バイト以内に収まるマスターパスワードを指定してください。",
         ["ini.dlg_export_ok"] = "保存先を選択...",
@@ -808,6 +809,7 @@ public static class LocalizationManager
         ["preview.scan_errors"] = "\n⚠ Scan errors / excluded items: {0:N0} (see Transfer Log for details)",
         ["ini.dlg_export_weak_compat"] = "Use FFFTP default fixed-key compatibility mode (not recommended for sensitive hosts)",
         ["ini.dlg_export_master_required"] = "Please enter a custom master password when exporting passwords.\n(Only check compatibility mode if you explicitly need FFFTP's well-known default key.)",
+        ["ini.dlg_export_default_key_typed"] = "\"DefaultPassword\" is FFFTP's publicly known default fixed key.\nPlease enter a custom secret master password, or explicitly check the FFFTP default-key compatibility option below to proceed.",
         ["ini.dlg_export_master_edge_space"] = "FFFTP's standard password dialog trims leading and trailing ASCII spaces, so a master password starting or ending with an ASCII space cannot be restored in FFFTP.\nPlease remove leading/trailing spaces and try again.",
         ["ini.dlg_export_master_too_long"] = "FFFTP's standard password dialog supports up to 128 UTF-8 bytes for the master password (current input: {0} bytes).\nPlease enter a master password within 128 UTF-8 bytes.",
         ["ini.dlg_export_ok"] = "Choose Destination...",
@@ -1242,7 +1244,7 @@ public static class LocalizationManager
             Code = "xx-XX",
             Name = "Your Language Name",
             Author = "Your Name",
-            Version = "1.1.19",
+            Version = "1.1.20",
             Strings = new Dictionary<string, string>(baseDict, StringComparer.Ordinal)
         };
 

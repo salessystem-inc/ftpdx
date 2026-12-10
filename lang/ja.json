@@ -2,7 +2,7 @@
   "code": "ja",
   "name": "日本語",
   "author": "salessystem-inc",
-  "version": "1.1.19",
+  "version": "1.1.20",
   "strings": {
     "app.title": "FTPDX {0} — 軽量・高耐久 並列FTP/FTPSクライアント",
     "app.about_title": "FTPDX バージョン情報",
@@ -459,6 +459,7 @@
     "ini.no_hosts_encrypted_all": "この INI ファイルは FFFTP の「マスターパスワードで全設定を暗号化する」形式 (EncryptedOptions / EncryptAll=1) で保存されているため、現在の FTPDX では取り込めません。\n\n既存のブックマークを保護するため取り込みを中止しました。\nFFFTP 側で「マスターパスワードで全設定を暗号化する」を一時的にオフにして INI を再保存してから取り込んでください。",
     "ini.encrypted_all_abort": "全設定暗号化 INI (EncryptedOptions) のマスターパスワードが一致しなかったため、ホスト設定を 1 件も復号できませんでした。\n既存のブックマークは変更せずに取り込みを中止しました。",
     "ini.dlg_export_master_edge_space": "FFFTP の標準入力画面はマスターパスワード前後の半角空白を除去するため、先頭または末尾に半角空白を含むマスターパスワードは指定できません。\n前後の半角空白を取り除いてから再度お試しください。",
-    "ini.dlg_export_master_too_long": "FFFTP の標準入力画面で復元できるマスターパスワードの上限は UTF-8 で 128 バイトまでです（現在 {0} バイト）。\n128 バイト以内に収まるマスターパスワードを指定してください。"
+    "ini.dlg_export_master_too_long": "FFFTP の標準入力画面で復元できるマスターパスワードの上限は UTF-8 で 128 バイトまでです（現在 {0} バイト）。\n128 バイト以内に収まるマスターパスワードを指定してください。",
+    "ini.dlg_export_default_key_typed": "\"DefaultPassword\" は FFFTP の公開既定固定鍵であり、第三者にも知られている鍵です。\nこのまま出力する場合は別の独自マスターパスワードを入力するか、下の「FFFTP既定鍵互換モード」に明示的にチェックを入れてください。"
   }
 }

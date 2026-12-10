@@ -1,9 +1,20 @@
+## [v1.1.20] - 2026-12-11 (P2 全 2 件修正: 既定固定鍵の手入力時明示同意必須化・結合絵文字 ZWJ/ZWNJ 接続パスワードの復元対応)
+
+### Fixed & Improved (P2: 全 2 件完了)
+- **【P2-01】公開既定固定鍵 (`DefaultPassword`) を手入力した場合も、コアと両 UI で互換モードの明示同意を必須化 (`FfftpIniMigrator.cs`, `MainForm.cs`, `DesktopDialogs.cs`, `LocalizationManager.cs`, `lang/*.json`)**:
+  - `FfftpIniMigrator.IsDefaultWeakMasterPassword()` を新設し、空欄だけでなく `"DefaultPassword"` の手入力時も `ExportToIni(includePasswords: true)` で `allowDefaultWeakMasterPassword: true` の明示指定を必須化。
+  - Windows 版（`MainForm.cs`）・Avalonia 版（`DesktopDialogs.cs`）の双方で、`"DefaultPassword"` 入力時にも互換モードチェックを有効化し、未チェックで確定しようとした場合は公開既定固定鍵である旨と理由を明示案内するよう修正（パスワード除外出力時は従来どおり既定鍵ヘッダーで共有用 INI を出力可能）。
+- **【P2-02】マスター照合済みの公式 INI で、結合絵文字等に含まれるゼロ幅接合子 (`U+200D`)・ゼロ幅非接合子 (`U+200C`) を含む接続パスワードを復元可能化 (`src/FTPDX.Core/FfftpIniMigrator.cs`)**:
+  - `TryDecryptAes0CRaw` / `TryValidateDecryptedText` / `IsPlausiblePasswordString` に `allowZeroWidthJoiners` を追加し、ヘッダーでマスターパスワードを照合できた公式形式（`trustOfficialKeyRandomTail == true`）に限定して `U+200C` / `U+200D` を保持。
+  - 制御文字（`Rune.IsControl` / `U+FFFD` 等）の拒否およびマスター確認がない形式の厳格判定はそのまま維持。
+- **【自動回帰テスト拡充】P2-01（`"DefaultPassword"` 手入力の拒否・明示同意時の成功・パスワード除外時の許可）および P2-02（結合絵文字 `👨‍👩‍👧‍👦` / `👩‍💻`・`U+200C` の往復復元・誤マスター拒否・未検証単体復号の厳格維持・制御文字拒否）の 2 件の `[Fact]` テストを `PlatformServicesTests.cs` へ追加（計 413 実行ケース：3 OS Core 377 ケース ＋ Windows 36 ケース）**。
+
 ## [v1.1.19] - 2026-12-11 (P2 全 3 件修正: CredentialSalt 省略と明示 0 の厳密区別・FFFTP 標準画面のマスター入力検証・パスワード除外時の独自マスター無視)
 
 ### Fixed & Improved (P2: 全 3 件完了)
 - **【P2-01】`CredentialSalt` 省略 INI と明示値 `CredentialSalt=0` を厳密区別して照合 (`src/FTPDX.Core/FfftpIniMigrator.cs`)**:
   - `TryParseCredentialSalt` を新設し、ソルト省略 (`null`)・明示値 `0` (`0u`)・不正文字列 (`false`) を厳密に分離。
-  - `ComputeOfficialCredentialCheck` / `VerifyOfficialCredentialCheck` で、`CredentialSalt` が省略された INI ではソルト 4 バイトを付けない公式ハッシュ（`SHA-1(UTF8(master) || 0x00)` / `SHA-1(UTF8(master))`）で照合し、明示 `CredentialSalt=0` では 4 バイトゼロソルト付きのみを照合するよう修正。
+  - `ComputeOfficialCredentialCheck` / `VerifyOfficialCredentialCheck` で、`CredentialSalt` が省略された INI ではソルト 4 バイトを付けない公式ハッシュ（公式仕様の終端 NUL 付き `SHA-1(UTF8(master) || 0x00)` および互換上の許容形式である終端 NUL なし `SHA-1(UTF8(master))`）で照合し、明示 `CredentialSalt=0` では 4 バイトゼロソルト付きのみを照合するよう修正。
 - **【P2-02】FFFTP 標準画面で復元できないマスターパスワードの事前検証を追加 (`FfftpIniMigrator.cs`, `MainForm.cs`, `DesktopDialogs.cs`, `LocalizationManager.cs`, `lang/*.json`)**:
   - `ValidateExportMasterPassword()`（`MaxFfftpMasterPasswordUtf8Bytes = 128`）を新設し、パスワードを含める INI 出力時に **先頭・末尾の半角空白** または **UTF-8 で 128 バイト超（例: 日本語 43 文字 = 129 バイト）** をコア (`ExportToIni`)・Windows UI・Avalonia UI のすべてで出力前に拒否するよう修正。
 - **【P2-03】パスワード除外時に入力済みの独自マスターパスワードを完全に無視 (`FfftpIniMigrator.cs`, `MainForm.cs`, `DesktopDialogs.cs`)**:
