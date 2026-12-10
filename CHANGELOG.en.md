@@ -1,3 +1,18 @@
+## [v1.1.13] - 2026-12-10 (P1 Connection-Identity Credential Isolation, Official FFFTP v5.8 INI Parity & P2/P3 Fixes)
+
+### Security & Critical Fixes (P1)
+- **[P1-01] Prevented saved passwords from transferring to a different connection target on undecrypted same-name INI imports (`BookmarkManager.cs`, `LocalizationManager.cs`, `lang/*.json`)**:
+  - Added strict `HasSameConnectionIdentity` matching (Host, Port, User, Encryption, AllowInvalidCert, and protocol-specific fields). Same-target rows preserve the existing bookmark intact; different-target rows preserve the existing record and import the incoming row separately (`... (imported)`) with an empty password in both merge and replace-all modes.
+
+### Fixed & Improved (P2 & P3)
+- **[P2-01]** Added support for official FFFTP v5.8 encryption keys (`NoEncryption`, `FTPES`, `FTPIS`) and `[FFFTP\Options\DefaultHost]` inheritance alongside legacy `Use*` keys (`FfftpIniMigrator.cs`).
+- **[P2-02]** Fixed official FFFTP group bit detection (`Set` = `0x8000` / `0x7FFF` vs legacy `Level` = `0x80` / `0x7F`) and implemented version-aware `\HH` 2-digit hex byte escape decoding for both UTF-8 (`Version >= 1980`) and Shift_JIS CP932 (`Version < 1980`, including ASCII 2nd-byte sequences like `\8AJ\94\AD`) (`FfftpIniMigrator.cs`).
+- **[P2-03]** Emitted `EncryptAllDetector=1` and official connection flags (`NoEncryption`, `FTPES`, `FTPIS`, `SFTP`) in `ExportToIni` (`FfftpIniMigrator.cs`).
+- **[P2-04]** Supported official FFFTP v5.8 zero-padded `0C` decryption for Japanese UTF-8/CP932 and exact 16/32-byte block-boundary passwords with strict Unicode-category validation and header master-password verifier pre-check (`FfftpIniMigrator.cs`).
+- **[P2-06]** Included `bookmarks.json.bak` and `bookmarks.json.corrupt.*` in `HasExistingKeyringOrLegacyEncryptedBookmarks` so Linux backup recovery never silently switches to `.master.key` (`PlatformServices.cs`).
+- **[P3]** Updated WinGet SDK ID to `Microsoft.DotNet.SDK.10` in all 3 `build*.bat` scripts, improved Ubuntu `ja_JP.UTF-8` locale diagnostic logging, added optional `vars.WIN_SIGN_EXPECTED_SUBJECT` Authenticode publisher check in CI, and removed a stray literal NUL byte from `CHANGELOG.md`.
+- **[Tests]** Added 4 `[Fact]` tests in `PlatformServicesTests.cs` (392 total cases: 356 Core on 3 OSes + 36 Windows).
+
 ## [v1.1.12] - 2026-12-10 (P1 Official FFFTP v5.8 0C Key Salts & Format Fix, P2 Fixes & 388 Tests)
 
 ### Security & Critical Fixes (P1)

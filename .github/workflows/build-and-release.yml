@@ -54,9 +54,10 @@ jobs:
           sudo apt-get install -y libsecret-tools gnome-keyring dbus-bin locales language-pack-ja language-pack-ja-base
           sudo locale-gen ja_JP.UTF-8
 
-          # Verify GNU stat actually translates %F under ja_JP.UTF-8 (with LANGUAGE=ja_JP:ja so gettext uses Japanese catalog)
+          # Log active Japanese locale diagnostics (Ubuntu runner coreutils may omit coreutils.mo even when ja_JP.UTF-8 is active)
+          JA_DAY="$(LANGUAGE=ja_JP:ja LANG=ja_JP.UTF-8 LC_ALL=ja_JP.UTF-8 date +%A)"
           JA_STAT_TYPE="$(LANGUAGE=ja_JP:ja LANG=ja_JP.UTF-8 LC_ALL=ja_JP.UTF-8 stat -c '%F' /tmp)"
-          echo "Localized GNU stat -c '%F' /tmp under ja_JP.UTF-8 => ${JA_STAT_TYPE}"
+          echo "Japanese locale check (ja_JP.UTF-8): date +%A => ${JA_DAY} | stat -c '%F' /tmp => ${JA_STAT_TYPE}"
 
           dbus-run-session -- bash -c '
             set -euo pipefail
@@ -94,7 +95,7 @@ jobs:
 
   # =========================================================================
   # Regular CI Jobs (main / PR / fork PR / unsigned manual dispatch)
-  # P2-02 (v1.1.12): Never touch production signing secrets, OIDC tokens, or
+  # P2-02 (v1.1.13): Never touch production signing secrets, OIDC tokens, or
   # REQUIRE_PRODUCTION_SIGNING so normal CI & fork PRs never fail due to
   # tag/environment-scoped signing credentials.
   # =========================================================================
@@ -258,7 +259,7 @@ jobs:
 
   # =========================================================================
   # Protected Release Signing Jobs (v* tag push OR explicit workflow_dispatch enable_signing=true)
-  # P2-02 (v1.1.12): Bound strictly to protected GitHub Environment `release`
+  # P2-02 (v1.1.13): Bound strictly to protected GitHub Environment `release`
   # so signing secrets and Azure OIDC tokens are never exposed to PRs or main CI.
   # =========================================================================
   build-windows-release:
@@ -508,6 +509,8 @@ jobs:
       - name: Verify Authenticode signatures and RFC 3161 timestamps on all 4 final Windows release assets
         if: steps.win_sign_cfg.outputs.mode != 'none'
         shell: pwsh
+        env:
+          WIN_SIGN_EXPECTED_SUBJECT: ${{ vars.WIN_SIGN_EXPECTED_SUBJECT }}
         run: |
           $ErrorActionPreference = 'Stop'
           Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -520,6 +523,10 @@ jobs:
             }
             if ($null -eq $sig.SignerCertificate) {
               throw "Missing SignerCertificate for ${label}"
+            }
+            if (-not [string]::IsNullOrWhiteSpace($env:WIN_SIGN_EXPECTED_SUBJECT) -and
+                -not $sig.SignerCertificate.Subject.Contains($env:WIN_SIGN_EXPECTED_SUBJECT, [System.StringComparison]::OrdinalIgnoreCase)) {
+              throw "SignerCertificate subject mismatch for ${label}: expected substring '$($env:WIN_SIGN_EXPECTED_SUBJECT)', actual '$($sig.SignerCertificate.Subject)'"
             }
             if ($null -eq $sig.TimeStamperCertificate) {
               throw "Missing RFC 3161 TimeStamperCertificate for ${label} (required for short-lived Azure Artifact Signing certificates)"
@@ -574,7 +581,7 @@ jobs:
           FORCE_MANUAL_SIGNING: ${{ github.event_name == 'workflow_dispatch' && inputs.enable_signing == true }}
         run: |
           set -euo pipefail
-          # P2-03 (v1.1.12): Require ALL 6 Apple signing + notarization secrets together before building any DMG.
+          # P2-03 (v1.1.13): Require ALL 6 Apple signing + notarization secrets together before building any DMG.
           # Partial configuration (e.g. Developer ID cert without notarization credentials) MUST abort immediately
           # so a signed-but-unnotarized DMG can never be created or published.
           MISSING=()
@@ -776,7 +783,7 @@ jobs:
 
           printf '%s\n' \
             'Package: ftpdx' \
-            'Version: 1.1.12' \
+            'Version: 1.1.13' \
             'Section: net' \
             'Priority: optional' \
             'Architecture: amd64' \

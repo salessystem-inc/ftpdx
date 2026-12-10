@@ -220,8 +220,89 @@ public static class BookmarkManager
     }
 
     /// <summary>
-    /// P2-04 (v1.1.12): インポート対象のうちパスワード未復号だったホスト名一覧 (undecryptedBookmarkNames) を受け取り、
-    /// 同名の既存ブックマークに保存済み暗号化パスワードがある場合は空欄で上書きせず保護して引き継ぐ。
+    /// P1-01 (v1.1.13): 2つのブックマークが同一の接続先（ホスト・ポート・ユーザー・接続方式・証明書検証設定等）か厳密照合する。
+    /// </summary>
+    internal static bool HasSameConnectionIdentity(FtpBookmark a, FtpBookmark b)
+    {
+        if (!string.Equals((a.Host ?? "").Trim(), (b.Host ?? "").Trim(), StringComparison.OrdinalIgnoreCase))
+            return false;
+        if (a.Port != b.Port)
+            return false;
+        if (!string.Equals(a.User ?? "", b.User ?? "", StringComparison.Ordinal))
+            return false;
+        if (a.Encryption != b.Encryption)
+            return false;
+        if (a.AllowInvalidCert != b.AllowInvalidCert)
+            return false;
+        if (!string.Equals((a.SftpPrivateKeyPath ?? "").Trim(), (b.SftpPrivateKeyPath ?? "").Trim(), StringComparison.Ordinal))
+            return false;
+        if (!string.Equals((a.WebDavBasePath ?? "/").Trim(), (b.WebDavBasePath ?? "/").Trim(), StringComparison.Ordinal))
+            return false;
+        if (!string.Equals((a.S3Bucket ?? "").Trim(), (b.S3Bucket ?? "").Trim(), StringComparison.Ordinal))
+            return false;
+        if (!string.Equals((a.S3Region ?? "").Trim(), (b.S3Region ?? "").Trim(), StringComparison.OrdinalIgnoreCase))
+            return false;
+        if (a.S3ForcePathStyle != b.S3ForcePathStyle || a.S3UseHttp != b.S3UseHttp)
+            return false;
+        return true;
+    }
+
+    private static FtpBookmark CloneBookmarkWithOverrides(FtpBookmark src, string newName, string newEncryptedPassword)
+        => new()
+        {
+            Name = newName,
+            Host = src.Host,
+            Port = src.Port,
+            User = src.User,
+            EncryptedPassword = newEncryptedPassword,
+            Encryption = src.Encryption,
+            AllowInvalidCert = src.AllowInvalidCert,
+            EnableFolderFilter = src.EnableFolderFilter,
+            FilterFolder = src.FilterFolder,
+            Workers = src.Workers,
+            LocalDir = src.LocalDir,
+            InitialRemoteDir = src.InitialRemoteDir,
+            EnableUploadBackup = src.EnableUploadBackup,
+            UploadBackupDir = src.UploadBackupDir,
+            RemoteOldFileArchiveMode = src.RemoteOldFileArchiveMode,
+            RemoteArchiveTrashDir = src.RemoteArchiveTrashDir,
+            SftpPrivateKeyPath = src.SftpPrivateKeyPath,
+            WebDavBasePath = src.WebDavBasePath,
+            S3Bucket = src.S3Bucket,
+            S3Region = src.S3Region,
+            S3ForcePathStyle = src.S3ForcePathStyle,
+            S3UseHttp = src.S3UseHttp,
+            EncryptedS3SessionToken = src.EncryptedS3SessionToken
+        };
+
+    private static string AllocateUniqueImportedName(string baseName, IReadOnlyCollection<FtpBookmark> currentList, HashSet<string> reservedNames)
+    {
+        string firstCandidate = $"{baseName} (imported)";
+        if (!reservedNames.Contains(firstCandidate) &&
+            !currentList.Any(b => b.Name.Equals(firstCandidate, StringComparison.OrdinalIgnoreCase)))
+        {
+            reservedNames.Add(firstCandidate);
+            return firstCandidate;
+        }
+        int n = 2;
+        while (true)
+        {
+            string candidate = $"{baseName} (imported {n++})";
+            if (!reservedNames.Contains(candidate) &&
+                !currentList.Any(b => b.Name.Equals(candidate, StringComparison.OrdinalIgnoreCase)))
+            {
+                reservedNames.Add(candidate);
+                return candidate;
+            }
+        }
+    }
+
+    /// <summary>
+    /// P1-01 (v1.1.13): インポート対象のうちパスワード未復号だったホスト名一覧 (undecryptedBookmarkNames) を受け取り、
+    /// 同名の既存ブックマークに保存済み暗号化パスワードがある場合は以下のように安全保護する:
+    /// ・ホスト・ポート・ユーザー・接続方式・証明書検証条件が完全一致する場合: 既存レコードごとそのまま保持する。
+    /// ・接続先が異なる場合: 既存パスワードを絶対に新接続先へ移さず、既存レコードを保護したうえで
+    ///   取り込み側は認証情報空欄の別名ブックマーク ("... (imported)") として登録する（結合・全置換の双方で適用）。
     /// </summary>
     public static (List<FtpBookmark> Saved, int Added, int Updated) ImportAtomic(
         IReadOnlyList<FtpBookmark> incoming,
@@ -237,68 +318,79 @@ public static class BookmarkManager
             int added = 0;
             int updated = 0;
             List<FtpBookmark> existingList = LoadUnlocked();
-
-            FtpBookmark PreserveExistingPasswordIfUndecrypted(FtpBookmark candidate)
-            {
-                if (undecryptedSet == null ||
-                    !undecryptedSet.Contains(candidate.Name) ||
-                    !string.IsNullOrEmpty(candidate.EncryptedPassword))
-                {
-                    return candidate;
-                }
-
-                var matchedExisting = existingList.FirstOrDefault(
-                    b => b.Name.Equals(candidate.Name, StringComparison.OrdinalIgnoreCase));
-                if (matchedExisting == null || string.IsNullOrEmpty(matchedExisting.EncryptedPassword))
-                {
-                    return candidate;
-                }
-
-                return new FtpBookmark
-                {
-                    Name = candidate.Name,
-                    Host = candidate.Host,
-                    Port = candidate.Port,
-                    User = candidate.User,
-                    EncryptedPassword = matchedExisting.EncryptedPassword,
-                    Encryption = candidate.Encryption,
-                    AllowInvalidCert = candidate.AllowInvalidCert,
-                    EnableFolderFilter = candidate.EnableFolderFilter,
-                    FilterFolder = candidate.FilterFolder,
-                    Workers = candidate.Workers,
-                    LocalDir = candidate.LocalDir,
-                    InitialRemoteDir = candidate.InitialRemoteDir,
-                    EnableUploadBackup = candidate.EnableUploadBackup,
-                    UploadBackupDir = candidate.UploadBackupDir,
-                    RemoteOldFileArchiveMode = candidate.RemoteOldFileArchiveMode,
-                    RemoteArchiveTrashDir = candidate.RemoteArchiveTrashDir,
-                    SftpPrivateKeyPath = candidate.SftpPrivateKeyPath,
-                    WebDavBasePath = candidate.WebDavBasePath,
-                    S3Bucket = candidate.S3Bucket,
-                    S3Region = candidate.S3Region,
-                    S3ForcePathStyle = candidate.S3ForcePathStyle,
-                    S3UseHttp = candidate.S3UseHttp,
-                    EncryptedS3SessionToken = string.IsNullOrEmpty(candidate.EncryptedS3SessionToken)
-                        ? matchedExisting.EncryptedS3SessionToken
-                        : candidate.EncryptedS3SessionToken
-                };
-            }
+            var reservedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var ex in existingList) reservedNames.Add(ex.Name);
+            foreach (var inc in incoming) reservedNames.Add(inc.Name);
 
             List<FtpBookmark> next;
             if (replaceAll)
             {
-                next = incoming.Select(PreserveExistingPasswordIfUndecrypted).ToList();
-                added = next.Count;
+                next = new List<FtpBookmark>(incoming.Count);
+                foreach (var item in incoming)
+                {
+                    bool isUndecrypted = undecryptedSet != null &&
+                                         undecryptedSet.Contains(item.Name) &&
+                                         string.IsNullOrEmpty(item.EncryptedPassword);
+                    if (isUndecrypted)
+                    {
+                        var matchedExisting = existingList.FirstOrDefault(
+                            b => b.Name.Equals(item.Name, StringComparison.OrdinalIgnoreCase));
+                        if (matchedExisting != null && !string.IsNullOrEmpty(matchedExisting.EncryptedPassword))
+                        {
+                            if (HasSameConnectionIdentity(matchedExisting, item))
+                            {
+                                if (!next.Any(b => b.Name.Equals(matchedExisting.Name, StringComparison.OrdinalIgnoreCase)))
+                                {
+                                    next.Add(matchedExisting);
+                                }
+                                updated++;
+                            }
+                            else
+                            {
+                                if (!next.Any(b => b.Name.Equals(matchedExisting.Name, StringComparison.OrdinalIgnoreCase)))
+                                {
+                                    next.Add(matchedExisting);
+                                }
+                                string distinctName = AllocateUniqueImportedName(item.Name, next, reservedNames);
+                                next.Add(CloneBookmarkWithOverrides(item, distinctName, ""));
+                                added++;
+                            }
+                            continue;
+                        }
+                    }
+
+                    next.Add(item);
+                    added++;
+                }
             }
             else
             {
-                next = existingList;
-                foreach (var rawItem in incoming)
+                next = new List<FtpBookmark>(existingList);
+                foreach (var item in incoming)
                 {
-                    var item = PreserveExistingPasswordIfUndecrypted(rawItem);
                     int idx = next.FindIndex(b => b.Name.Equals(item.Name, StringComparison.OrdinalIgnoreCase));
+                    bool isUndecrypted = undecryptedSet != null &&
+                                         undecryptedSet.Contains(item.Name) &&
+                                         string.IsNullOrEmpty(item.EncryptedPassword);
+
                     if (idx >= 0)
                     {
+                        var matchedExisting = next[idx];
+                        if (isUndecrypted && !string.IsNullOrEmpty(matchedExisting.EncryptedPassword))
+                        {
+                            if (HasSameConnectionIdentity(matchedExisting, item))
+                            {
+                                updated++;
+                            }
+                            else
+                            {
+                                string distinctName = AllocateUniqueImportedName(item.Name, next, reservedNames);
+                                next.Add(CloneBookmarkWithOverrides(item, distinctName, ""));
+                                added++;
+                            }
+                            continue;
+                        }
+
                         next[idx] = item;
                         updated++;
                     }
@@ -313,7 +405,6 @@ public static class BookmarkManager
             return (next, added, updated);
         });
     }
-
     private static void SaveUnlocked(List<FtpBookmark> bookmarks)
     {
         string? dir = Path.GetDirectoryName(FilePath);

@@ -1679,11 +1679,34 @@ public sealed class UnixAesGcmSecretProtector : ISecretProtector
     {
         try
         {
-            string bmPath = Path.Combine(keyDir, "bookmarks.json");
-            if (!File.Exists(bmPath)) return false;
-            string content = File.ReadAllText(bmPath, Encoding.UTF8);
-            return content.Contains("enc:v2:ss:", StringComparison.Ordinal) ||
-                   content.Contains(FormatPrefixV1, StringComparison.Ordinal);
+            // P2-06 (v1.1.13): 主ファイル (bookmarks.json) だけでなく、復旧対象のバックアップ (bookmarks.json.bak)
+            // および破損退避スナップショット (bookmarks.json.corrupt.*) も検査し、バックアップ復旧時に
+            // 新規環境と誤認して鍵ファイルへ切り替わる経路を完全に遮断する。
+            var candidatePaths = new List<string>
+            {
+                Path.Combine(keyDir, "bookmarks.json"),
+                Path.Combine(keyDir, "bookmarks.json.bak")
+            };
+
+            if (Directory.Exists(keyDir))
+            {
+                foreach (string corruptSnap in Directory.EnumerateFiles(keyDir, "bookmarks.json.corrupt.*"))
+                {
+                    candidatePaths.Add(corruptSnap);
+                }
+            }
+
+            foreach (string path in candidatePaths)
+            {
+                if (!File.Exists(path)) continue;
+                string content = File.ReadAllText(path, Encoding.UTF8);
+                if (content.Contains("enc:v2:ss:", StringComparison.Ordinal) ||
+                    content.Contains(FormatPrefixV1, StringComparison.Ordinal))
+                {
+                    return true;
+                }
+            }
+            return false;
         }
         catch
         {
