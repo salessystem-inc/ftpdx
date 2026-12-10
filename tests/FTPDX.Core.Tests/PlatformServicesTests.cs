@@ -4141,5 +4141,137 @@ public sealed class PlatformServicesTests : IDisposable
         Assert.Equal(1, c1Res.PasswordUndecryptedCount);
         Assert.Equal("", c1Res.Bookmarks[0].Password);
     }
+
+    [Fact]
+    public void FfftpIniMigrator_CorruptedOrTruncatedEncryptedPasswordField_TreatedAsUndecryptedAndPreservesExistingBookmarkPasswordInMergeAndReplaceAll()
+    {
+        // P2-01 (v1.1.22):
+        // When an exported FTPDX/FFFTP INI has a truncated or corrupted Password= field:
+        // 1) InspectIniFile reports EncryptedPasswordCount=1.
+        // 2) ImportFromIni reports PasswordDecryptedCount=0, PasswordUndecryptedCount=1, UndecryptedHostNames=[name],
+        //    and sets the imported bookmark's Password to "" (NEVER the broken 0C... string!).
+        // 3) BookmarkManager.ImportAtomic preserves the existing saved password on matching connection identity
+        //    in BOTH Merge (replaceAll: false) AND ReplaceAll (replaceAll: true) modes!
+        string bmDir = Path.Combine(_tempRoot, "p201_v1122_corrupt_pw_protect");
+        Directory.CreateDirectory(bmDir);
+        string? prevDir = BookmarkManager.DirectoryOverride;
+        BookmarkManager.DirectoryOverride = bmDir;
+        try
+        {
+            var existing = new FtpBookmark
+            {
+                Name = "ProdServer",
+                Host = "prod.example.jp",
+                Port = 21,
+                User = "deploy",
+                Encryption = EncryptionOption.ExplicitFtps,
+                InitialRemoteDir = "/var/www"
+            };
+            existing.Password = "RealProdSecret#2026!";
+            BookmarkManager.Save(new List<FtpBookmark> { existing });
+
+            // Export a valid FTPDX INI with a custom master password
+            string validIniPath = Path.Combine(_tempRoot, "p201_v1122_valid.ini");
+            FfftpIniMigrator.ExportToIni(validIniPath, new[] { existing }, includePasswords: true, masterPassword: "BackupMaster#22");
+            string validText = File.ReadAllText(validIniPath, Encoding.UTF8);
+
+            string? origPwLine = validText.Split('\n').Select(l => l.Trim()).FirstOrDefault(l => l.StartsWith("Password=0C", StringComparison.Ordinal));
+            Assert.NotNull(origPwLine);
+            string origToken = origPwLine!["Password=".Length..];
+            int colonIdx = origToken.IndexOf(':');
+            Assert.True(colonIdx > 20);
+
+            // Test multiple corruption/truncation variants in an FTPDX-exported INI:
+            // (a) truncated ciphertext after colon, (b) missing ciphertext after colon,
+            // (c) truncated IV before colon, (d) severely truncated "0C", (e) arbitrary garbage in encrypted-doc
+            string[] corruptTokens =
+            {
+                origToken[..(colonIdx + 9)],  // truncated ciphertext (e.g. 0C<IV>:AABBCCDD)
+                origToken[..(colonIdx + 1)],  // missing ciphertext (0C<IV>:)
+                origToken[..18],              // truncated IV before colon (0C<16 hex>)
+                "0C",                         // truncated right after prefix
+                "corrupted_non_0c_value"      // arbitrary corruption inside FTPDX INI
+            };
+
+            foreach (string badToken in corruptTokens)
+            {
+                // Re-seed existing bookmark with its real saved password before each mode check
+                BookmarkManager.Save(new List<FtpBookmark> { existing });
+
+                string corruptIniPath = Path.Combine(_tempRoot, $"p201_v1122_corrupt_{Guid.NewGuid():N}.ini");
+                File.WriteAllText(corruptIniPath, validText.Replace(origPwLine!, $"Password={badToken}"), new UTF8Encoding(false));
+
+                var preview = FfftpIniMigrator.InspectIniFile(corruptIniPath);
+                Assert.Equal(1, preview.HostCount);
+                Assert.Equal(1, preview.EncryptedPasswordCount);
+
+                var res = FfftpIniMigrator.ImportFromIni(corruptIniPath, masterPassword: "BackupMaster#22");
+                Assert.Single(res.Bookmarks);
+                Assert.Equal(0, res.PasswordDecryptedCount);
+                Assert.Equal(1, res.PasswordUndecryptedCount);
+                Assert.Contains("ProdServer", res.UndecryptedHostNames);
+                Assert.Equal("", res.Bookmarks[0].Password);
+
+                // Merge (replaceAll: false) MUST preserve existing saved password!
+                var (afterMerge, _, _) = BookmarkManager.ImportAtomic(res.Bookmarks, replaceAll: false, res.UndecryptedHostNames);
+                Assert.Single(afterMerge);
+                Assert.Equal("RealProdSecret#2026!", afterMerge[0].Password);
+                Assert.Equal("RealProdSecret#2026!", BookmarkManager.Load()[0].Password);
+
+                // ReplaceAll (replaceAll: true) MUST ALSO preserve existing saved password!
+                var (afterReplace, _, _) = BookmarkManager.ImportAtomic(res.Bookmarks, replaceAll: true, res.UndecryptedHostNames);
+                Assert.Single(afterReplace);
+                Assert.Equal("RealProdSecret#2026!", afterReplace[0].Password);
+                Assert.Equal("RealProdSecret#2026!", BookmarkManager.Load()[0].Password);
+            }
+        }
+        finally
+        {
+            BookmarkManager.DirectoryOverride = prevDir;
+        }
+    }
+
+    [Fact]
+    public void FfftpIniMigrator_GenericIni_StillImportsPlaintextPasswords_WhileRejectingTruncatedEncryptedTokens()
+    {
+        // P2-01 (v1.1.22):
+        // 1) Generic INI without FFFTP/FTPDX crypto headers MUST still support plaintext passwords (including "0Apple" & "MyPlainPass123").
+        // 2) Truncated/corrupted 0C/0A:/0B: tokens in a generic INI (and standalone TryDecryptPassword) MUST still be rejected as undecrypted!
+        Assert.False(FfftpIniMigrator.LooksLikeCorruptedEncryptedPassword("0Apple"));
+        Assert.False(FfftpIniMigrator.LooksLikeCorruptedEncryptedPassword("MyPlainPass123"));
+        Assert.False(FfftpIniMigrator.LooksLikeCorruptedEncryptedPassword("0C_my_pass"));
+        Assert.True(FfftpIniMigrator.LooksLikeCorruptedEncryptedPassword("0C0123456789ABCDEF0123456789ABCDEF:E61F"));
+        Assert.True(FfftpIniMigrator.LooksLikeCorruptedEncryptedPassword("0C0123456789ABCDEF0123456789ABCDEF:"));
+        Assert.True(FfftpIniMigrator.LooksLikeCorruptedEncryptedPassword("0C0123456789ABCDEF"));
+        Assert.True(FfftpIniMigrator.LooksLikeCorruptedEncryptedPassword("0C:1234"));
+        Assert.True(FfftpIniMigrator.LooksLikeCorruptedEncryptedPassword("0A:123"));
+        Assert.True(FfftpIniMigrator.LooksLikeCorruptedEncryptedPassword("0B:123"));
+
+        Assert.False(FfftpIniMigrator.TryDecryptPassword("0C0123456789ABCDEF0123456789ABCDEF:E61F", "DefaultPassword", out string failOut));
+        Assert.Equal("", failOut);
+        Assert.True(FfftpIniMigrator.TryDecryptPassword("0Apple", "DefaultPassword", out string appleOut));
+        Assert.Equal("0Apple", appleOut);
+
+        string genericIni = Path.Combine(_tempRoot, "p201_v1122_generic_mixed.ini");
+        File.WriteAllText(
+            genericIni,
+            "[Host0]\r\nHostName=PlainSite\r\nHostAdrs=plain.example.jp\r\nUserName=u0\r\nPassword=MyPlainPass123\r\n" +
+            "[Host1]\r\nHostName=ZeroAppleSite\r\nHostAdrs=apple.example.jp\r\nUserName=u1\r\nPassword=0Apple\r\n" +
+            "[Host2]\r\nHostName=Truncated0CSite\r\nHostAdrs=trunc.example.jp\r\nUserName=u2\r\nPassword=0C0123456789ABCDEF0123456789ABCDEF:E61F\r\n",
+            new UTF8Encoding(false));
+
+        var preview = FfftpIniMigrator.InspectIniFile(genericIni);
+        Assert.Equal(3, preview.HostCount);
+        Assert.Equal(1, preview.EncryptedPasswordCount);
+
+        var res = FfftpIniMigrator.ImportFromIni(genericIni);
+        Assert.Equal(3, res.Bookmarks.Count);
+        Assert.Equal(0, res.PasswordDecryptedCount);
+        Assert.Equal(1, res.PasswordUndecryptedCount);
+        Assert.Contains("Truncated0CSite", res.UndecryptedHostNames);
+        Assert.Equal("MyPlainPass123", res.Bookmarks[0].Password);
+        Assert.Equal("0Apple", res.Bookmarks[1].Password);
+        Assert.Equal("", res.Bookmarks[2].Password);
+    }
 }
 

@@ -38,7 +38,7 @@ public static class FfftpIniMigrator
 {
     public const string DefaultMasterPassword = "DefaultPassword";
     public const int MaxFfftpMasterPasswordUtf8Bytes = 128;
-    private const string GeneratorVersion = "1.1.21";
+    private const string GeneratorVersion = "1.1.22";
 
     /// <summary>
     /// P2-01 (v1.1.20): 未入力または FFFTP の公開既定固定鍵 ("DefaultPassword") の手入力かを判定する。
@@ -107,6 +107,7 @@ public static class FfftpIniMigrator
             return new IniPreviewSummary(0, 0, 0, encName, IsEncryptedAllSettings: true);
         }
 
+        bool isEncryptedPasswordDoc = IsEncryptedPasswordDocument(doc);
         int hosts = 0;
         int groups = 0;
         int encrypted = 0;
@@ -140,7 +141,8 @@ public static class FfftpIniMigrator
                 rawPass = GetFirstVal(doc.DefaultHost, "Password", "PassWord", "Pass");
             }
 
-            if (IsEncryptedPasswordFormat(rawPass))
+            if (!string.IsNullOrEmpty(rawPass) &&
+                (IsEncryptedPasswordFormat(rawPass) || isEncryptedPasswordDoc || LooksLikeCorruptedEncryptedPassword(rawPass)))
             {
                 encrypted++;
             }
@@ -186,6 +188,8 @@ public static class FfftpIniMigrator
         // P2-01 (v1.1.16): [FFFTP] の EncryptAll と EncryptAllDetector の整合照合を含むヘッダー事前検証
         HeaderMasterPasswordStatus headerMasterStatus = VerifyFileMasterPasswordIfPresent(doc, effectiveMaster, preferUtf8Escapes);
         bool trustRandomTail = headerMasterStatus == HeaderMasterPasswordStatus.VerifiedOfficial;
+        // P2-01 (v1.1.22): FTPDX 出力 INI や公式暗号化ヘッダー付き INI では、破損した暗号化欄を平文と誤認させない
+        bool isEncryptedPasswordDoc = IsEncryptedPasswordDocument(doc);
 
         var bookmarks = new List<FtpBookmark>();
         var usedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -284,12 +288,12 @@ public static class FfftpIniMigrator
                 {
                     string rawPass = DecodeTextValue(rawPassVal, isWindowsPath: false);
                     bool is0CEncrypted = Is0CEncryptedField(rawPass);
-                    if (headerMasterStatus == HeaderMasterPasswordStatus.Mismatch && is0CEncrypted)
+                    if (headerMasterStatus == HeaderMasterPasswordStatus.Mismatch && (is0CEncrypted || isEncryptedPasswordDoc || LooksLikeCorruptedEncryptedPassword(rawPass)))
                     {
                         undecryptedCount++;
                         undecryptedNames.Add(uniqueName);
                     }
-                    else if (TryDecryptPassword(rawPass, effectiveMaster, out string decoded, preferUtf8Escapes, trustRandomTail))
+                    else if (TryDecryptPassword(rawPass, effectiveMaster, out string decoded, preferUtf8Escapes, trustRandomTail, requireEncryptedFormat: isEncryptedPasswordDoc))
                     {
                         plainPassword = decoded;
                         if (IsEncryptedPasswordFormat(rawPass)) decryptedCount++;
@@ -322,12 +326,12 @@ public static class FfftpIniMigrator
                 if (!string.IsNullOrEmpty(rawPass))
                 {
                     bool is0CEncrypted = Is0CEncryptedField(rawPass);
-                    if (headerMasterStatus == HeaderMasterPasswordStatus.Mismatch && is0CEncrypted)
+                    if (headerMasterStatus == HeaderMasterPasswordStatus.Mismatch && (is0CEncrypted || isEncryptedPasswordDoc || LooksLikeCorruptedEncryptedPassword(rawPass)))
                     {
                         undecryptedCount++;
                         undecryptedNames.Add(uniqueName);
                     }
-                    else if (TryDecryptPassword(rawPass, effectiveMaster, out string decoded, preferUtf8Escapes, trustRandomTail))
+                    else if (TryDecryptPassword(rawPass, effectiveMaster, out string decoded, preferUtf8Escapes, trustRandomTail, requireEncryptedFormat: isEncryptedPasswordDoc))
                     {
                         plainPassword = decoded;
                         if (IsEncryptedPasswordFormat(rawPass)) decryptedCount++;
@@ -1208,6 +1212,28 @@ public static class FfftpIniMigrator
         return false;
     }
 
+    /// <summary>
+    /// P2-01 (v1.1.22): FTPDX 自身が出力した INI (Generator=FTPDX ...) や、FFFTP の暗号化管理ヘッダー
+    /// (CredentialCheck / CredentialSalt / EncryptAllDetector / EncryptAll / EncryptAllChecksum) を持つ INI では、
+    /// 非空の Password 欄が常に暗号化形式であることを前提とし、欠損・破損した暗号化文字列を平文と誤認させない。
+    /// </summary>
+    private static bool IsEncryptedPasswordDocument(ParsedIniDocument doc)
+    {
+        if (doc.FtpdxGeneratorVersion != null || doc.HasExplicitEncryptAll)
+            return true;
+
+        string[] cryptoHeaderKeys = { "EncryptAllDetector", "CredentialCheck", "CredentialSalt", "EncryptAllChecksum" };
+        foreach (var section in new[] { doc.RootSection, doc.OptionsSection })
+        {
+            foreach (string key in cryptoHeaderKeys)
+            {
+                if (section.TryGetValue(key, out string? v) && !string.IsNullOrWhiteSpace(v))
+                    return true;
+            }
+        }
+        return false;
+    }
+
     private static (bool IsGroup, int Depth) ParseHierarchyLevel(Dictionary<string, string> kv)
     {
         if (kv.TryGetValue("Set", out string? rawSet) && !string.IsNullOrWhiteSpace(rawSet))
@@ -1719,8 +1745,62 @@ public static class FfftpIniMigrator
     }
 
     /// <summary>
+    /// P2-01 (v1.1.22): 暗号化ヘッダーを持たない汎用 INI や単体復号でも、途中で欠けた・破損した FFFTP 暗号化欄
+    /// （例: 0C{IV}:{欠損暗号文}, 0C{欠損IV}, 0C:{...}, 0A:{...}, 0B:{...}）を平文パスワードと誤認しないよう検出する。
+    /// 一方で "0Apple" や "0C_my_pass" のような一般的な平文パスワードは誤検知しない。
+    /// </summary>
+    internal static bool LooksLikeCorruptedEncryptedPassword(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return false;
+        string s = raw.Trim();
+        if (IsEncryptedPasswordFormat(s)) return false;
+        if (s.Length < 3) return false;
+
+        static bool IsAllAsciiHex(string text)
+        {
+            if (text.Length == 0) return false;
+            for (int i = 0; i < text.Length; i++)
+            {
+                char c = text[i];
+                bool hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+                if (!hex) return false;
+            }
+            return true;
+        }
+
+        if (s.StartsWith("0C", StringComparison.OrdinalIgnoreCase))
+        {
+            if (s[2] == ':') return true;
+            string body = s[2..];
+            int colon = body.IndexOf(':');
+            if (colon >= 0)
+            {
+                string ivPart = body[..colon].Trim();
+                // 0C<hexIV>:<truncated_or_corrupt_cipher> / 0C<hexIV>:
+                return ivPart.Length >= 4 && IsAllAsciiHex(ivPart);
+            }
+            // コロン到達前に途中で切れた IV あるいは欠損コロンなし 0C (例: 0C6ab6f5d392ad889b)
+            return body.Length >= 8 && IsAllAsciiHex(body);
+        }
+
+        if (s.StartsWith("0B", StringComparison.OrdinalIgnoreCase))
+        {
+            if (s[2] == ':') return true;
+            return s.Length >= 10 && IsAllAsciiHex(s[2..]);
+        }
+
+        if (s.StartsWith("0A", StringComparison.OrdinalIgnoreCase))
+        {
+            if (s[2] == ':') return true;
+            return s.Length >= 10 && IsAllAsciiHex(s[2..]);
+        }
+
+        return false;
+    }
+
+    /// <summary>
     /// FFFTP v1.98b〜v5.8 公式 0C 形式の 32 バイト AES-256 鍵を導出する。
-    /// hash_key = SHA1(masterPassword + "> g^r=@N7=//z<[`:" ) || SHA1(masterPassword + " VG77dO1#EyC]$|C@")
+    /// hash_key = SHA1(masterPassword + ">g^r=@N7=//z<[`:" ) || SHA1(masterPassword + "VG77dO1#EyC]$|C@")
     /// 先頭 32 バイト（8 個の 32bit ワード）を 4 バイト単位でバイト順反転（Big-Endian -> Little-Endian）する。
     /// </summary>
     internal static byte[] DeriveFfftp0CAesKey(byte[] masterPasswordBytes, bool reverseFourByteWords = true)
@@ -1825,14 +1905,15 @@ public static class FfftpIniMigrator
     /// FFFTP の各パスワード形式（0C AES-256-CBC / 0A 従来暗号 / 平文）を自動判別して復号を試みる。
     /// </summary>
     public static bool TryDecryptPassword(string rawValue, string masterPassword, out string plainPassword)
-        => TryDecryptPassword(rawValue, masterPassword, out plainPassword, preferUtf8: true, trustOfficialKeyRandomTail: false);
+        => TryDecryptPassword(rawValue, masterPassword, out plainPassword, preferUtf8: true, trustOfficialKeyRandomTail: false, requireEncryptedFormat: false);
 
     internal static bool TryDecryptPassword(
         string rawValue,
         string masterPassword,
         out string plainPassword,
         bool preferUtf8,
-        bool trustOfficialKeyRandomTail = false)
+        bool trustOfficialKeyRandomTail = false,
+        bool requireEncryptedFormat = false)
     {
         plainPassword = "";
         if (string.IsNullOrEmpty(rawValue)) return true;
@@ -1841,6 +1922,12 @@ public static class FfftpIniMigrator
 
         if (!IsEncryptedPasswordFormat(s))
         {
+            // P2-01 (v1.1.22): FTPDX/FFFTP の暗号化 INI (requireEncryptedFormat=true) または
+            // 途中で欠損・破損した暗号化文字列 (0C... 等) は絶対に平文パスワードとして採用せず未復号扱いにする
+            if (requireEncryptedFormat || LooksLikeCorruptedEncryptedPassword(s))
+            {
+                return false;
+            }
             plainPassword = s;
             return true;
         }

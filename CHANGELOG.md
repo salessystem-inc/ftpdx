@@ -1,3 +1,12 @@
+## [v1.1.22] - 2026-12-11 (P2-01 修正: 破損・途中欠損した暗号化パスワード欄を未復号として扱い、既存ブックマークの保存済みパスワード上書きを防止)
+
+### Fixed & Improved (P2-01 完了)
+- **【P2-01】破損・途中欠損した暗号化パスワード欄を取り込んでも平文誤認せず、未復号ホストとして既存の保存済みパスワードを保護 (`src/FTPDX.Core/FfftpIniMigrator.cs`)**:
+  - `IsEncryptedPasswordDocument()` を新設し、FTPDX 自身が出力した INI (`Generator=FTPDX ...`) や FFFTP の暗号化ヘッダー（`CredentialCheck` / `CredentialSalt` / `EncryptAllDetector` / `EncryptAll` / `EncryptAllChecksum`）を持つ INI では非空の `Password` 欄が暗号化形式であることを必須化。
+  - `LooksLikeCorruptedEncryptedPassword()` を新設し、暗号化ヘッダーのない汎用 INI や単体 `TryDecryptPassword()` でも途中で欠損・破損した `0C` / `0A:` / `0B:` 文字列を平文パスワードと誤認せず拒否（汎用 INI の通常平文パスワードや `"0Apple"` の取り込みは従来どおり維持）。
+  - 破損した暗号化欄は `InspectIniFile` で暗号化件数に計上し、`ImportFromIni` でパスワード空欄＋未復号ホスト一覧（`UndecryptedHostNames`）へ登録することで、Windows / Avalonia 両 UI の確認ダイアログおよび `BookmarkManager.ImportAtomic`（結合・全置換の双方）による既存保存済みパスワード保護経路が確実に動作するよう修正。
+- **【自動回帰テスト拡充】破損・途中欠損した暗号化欄 5 パターンにおける結合・全置換双方での既存パスワード保護と、汎用 INI での平文維持＋欠損 `0C` 拒否を検証する 2 件の `[Fact]` テストを `PlatformServicesTests.cs` へ追加（計 416 実行ケース：3 OS Core 380 ケース ＋ Windows 36 ケース）**。
+
 ## [v1.1.21] - 2026-12-11 (P2-01 修正: マスター照合済み公式 INI におけるキーキャップ絵文字・囲み記号など全非制御 UTF-8 接続パスワードの復元統一)
 
 ### Fixed & Improved (P2-01 完了)
