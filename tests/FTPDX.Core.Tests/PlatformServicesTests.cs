@@ -2961,9 +2961,9 @@ public sealed class PlatformServicesTests : IDisposable
         Assert.False(FfftpIniMigrator.TryDecryptPassword(vec32, "WrongPass!", out _));
         Assert.False(FfftpIniMigrator.TryDecryptPassword(vec16, "WrongPass!", out _));
 
-        // 4) Header master password verifier (0C encrypted EncryptAllDetector="1") pre-check in ImportFromIni
+        // 4) Header master password verifier (0C encrypted normal-mode EncryptAllDetector="0") pre-check in ImportFromIni
         string verIni = Path.Combine(_tempRoot, "p204_header_verifier.ini");
-        string encDetector = FfftpIniMigrator.EncryptPasswordAes0C("1", "HeaderMaster!2026");
+        string encDetector = FfftpIniMigrator.EncryptPasswordAes0C("0", "HeaderMaster!2026");
         string encHostPass = FfftpIniMigrator.EncryptPasswordAes0C("開発パスワード2026!", "HeaderMaster!2026");
         string content =
             "[FFFTP]\r\nVersion=5800\r\n" +

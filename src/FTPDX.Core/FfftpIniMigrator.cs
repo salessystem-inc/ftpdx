@@ -943,9 +943,9 @@ public static class FfftpIniMigrator
     /// これにより `C:\01_data\2026` のような数字・16進文字始まりのフォルダを含むパスが
     /// FFFTP 側で `\01` / `\20` バイトエスケープとして誤解釈・破損するのを防止する。
     /// </summary>
-    internal static string EscapeFfftpIniValue(string val)
+    internal static string EscapeFfftpIniValue(string? val)
     {
-        string sanitized = SanitizeIniValue(val);
+        string sanitized = SanitizeIniValue(val ?? "");
         if (string.IsNullOrEmpty(sanitized)) return "";
         return sanitized.Replace("\\", "\\\\");
     }
@@ -1324,7 +1324,7 @@ public static class FfftpIniMigrator
         return val;
     }
 
-    private static string SanitizeIniValue(string val)
+    private static string SanitizeIniValue(string? val)
     {
         if (string.IsNullOrEmpty(val)) return "";
         return val.Replace("\r", "").Replace("\n", "");
