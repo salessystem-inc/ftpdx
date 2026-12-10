@@ -1378,6 +1378,15 @@ public static class FfftpIniMigrator
                 return true;
             }
 
+            if (nulIdx > 0)
+            {
+                bool tailAllZero = true;
+                for (int i = nulIdx; i < decrypted.Length; i++)
+                {
+                    if (decrypted[i] != 0) { tailAllZero = false; break; }
+                }
+                if (!tailAllZero && nulIdx < 6) return false;
+            }
             byte[] trimmed = nulIdx > 0 ? decrypted[..nulIdx] : decrypted;
             return TryValidateDecryptedText(trimmed, requireAsciiOnly: false, out plainPassword, preferUtf8, strictUnicodeCategory: true);
         }
@@ -1395,7 +1404,14 @@ public static class FfftpIniMigrator
         {
             byte lo = bytes[i];
             byte hi = bytes[i + 1];
-            if (lo == 0 && hi == 0) break;
+            if (lo == 0 && hi == 0)
+            {
+                for (int j = i; j < bytes.Length; j++)
+                {
+                    if (bytes[j] != 0) return false;
+                }
+                break;
+            }
             if (hi != 0 || lo < 0x20 || lo > 0x7E) return false;
             pairs++;
         }
@@ -1550,18 +1566,15 @@ public static class FfftpIniMigrator
 
         if (preferUtf8)
         {
+            // v1.1.13: FFFTP 0C (Ver.1.98b以降) は UTF-8 格納のため、UTF-8 厳密検証のみを許可する。
+            // 無条件の UTF-16LE / CP932 フォールバックは、旧 PKCS#7 パディング (0x10×16) や誤鍵ランダム出力を
+            // 漢字・ミャンマー文字等として誤復号する原因になるため行わない。
             if (TryUtf8(out text)) return true;
-            if (TryCp932(out text)) return true;
         }
         else
         {
             if (TryCp932(out text)) return true;
             if (TryUtf8(out text)) return true;
-        }
-
-        if (TryValidateUtf16LePassword(bytes, requireAsciiOnly, out text))
-        {
-            return true;
         }
 
         return false;
