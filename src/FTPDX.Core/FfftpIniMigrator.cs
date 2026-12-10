@@ -620,7 +620,8 @@ public static class FfftpIniMigrator
             // 3) \xHHHH (4桁16進 UTF-16) または \xHH (2桁16進バイト列 -> 連続分を UTF-8 / CP932 復号)
             if ((next == 'x' || next == 'X') && i + 3 < val.Length && TryParseHexUInt(val, i + 2, 2, out uint b2))
             {
-                bool has4Hex = i + 5 < val.Length && TryParseHexUInt(val, i + 2, 4, out uint u16x);
+                uint u16x = 0;
+                bool has4Hex = i + 5 < val.Length && TryParseHexUInt(val, i + 2, 4, out u16x);
                 bool nextAfter2IsBackslashX = i + 5 < val.Length && val[i + 4] == '\\' && (val[i + 5] == 'x' || val[i + 5] == 'X');
                 if (has4Hex && !nextAfter2IsBackslashX && byteBuf.Count == 0 && u16x >= 0x0100)
                 {
