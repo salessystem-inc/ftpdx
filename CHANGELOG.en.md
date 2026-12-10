@@ -1,3 +1,18 @@
+## [v1.1.12] - 2026-12-10 (P1 Official FFFTP v5.8 0C Key Salts & Format Fix, P2 Fixes & 388 Tests)
+
+### Security & Critical Fixes (P1)
+- **[P1] Fixed FFFTP v5.8 `0C` key derivation salts and plaintext format (`FfftpIniMigrator.cs`)**:
+  - Removed the unintended extra space from both 16-byte official FFFTP `0C` key derivation salts (`>g^r=@N7=//z<[`:` and `VG77dO1#EyC]$|C@`), appended NUL termination (`0x00`) on `EncryptPasswordAes0C`, and supported both `0C<IV>:<Cipher>` and colon-less `0C<IV><Cipher>` while preserving backward compatibility.
+
+### Fixed & Improved (P2)
+- **[P2-01]** Prevented FTPS-only FFFTP entries (`UseNoEncryption=0`) from ever downgrading to `Auto` or `PlainFtp` (`FfftpIniMigrator.cs`).
+- **[P2-02]** Fixed BOM-less valid UTF-8 mojibake (e.g., `"開発"` -> `"髢狗匱"`), prioritized official `Set` key for group hierarchy restoration, and added safe FFFTP INI escape decoding (`\uHHHH`, `\UHHHHHHHH`, `\xHHHH`, `\xHH`, `\OOO`, `\\`, `\"`) without breaking Windows `LocalDir` paths (`FfftpIniMigrator.cs`).
+- **[P2-03]** Emitted official FFFTP INI keys (`SetNum`, `Set=0`, `Password=`) in `ExportToIni` (`FfftpIniMigrator.cs`).
+- **[P2-04]** Added pre-save confirmation listing undecrypted hosts on both Windows and Avalonia UIs and preserved existing saved `EncryptedPassword` in `BookmarkManager.ImportAtomic` for matching bookmark names (`BookmarkManager.cs`, `MainForm.cs`, `MainWindow.cs`).
+- **[P2-05]** Documented required GitHub `release` environment protection rules (Required reviewers + `v*` tag restriction) prior to adding signing credentials (`docs/04_BUILD_AND_RELEASE_GUIDE*.md`).
+- **[P2-06]** Separated `KeyringLookupStatus.ServiceUnavailable` from `ErrorOrLocked` so fresh Linux installs without an active Secret Service daemon safely fall back to a `0600` key file with disclosed path, while keeping existing Secret Service users and locked keyrings fail-closed (`PlatformServices.cs`).
+- **[Tests]** Added 5 `[Fact]` tests in `PlatformServicesTests.cs` (388 total cases: 352 Core on 3 OSes + 36 Windows).
+
 ## [v1.1.11] - 2026-12-10 (FFFTP v5.8 INI Migration Fixes: Japanese HostName Mojibake & 0C/0A Password Decryption)
 
 ### Fixed (2 Real-World FFFTP INI Migration Bugs)

@@ -318,6 +318,7 @@ public static class LocalizationManager
         ["ini.import_done_decrypted"] = "・暗号化パスワード復号成功: {0:N0} 件",
         ["ini.import_done_undecrypted"] = "[注意] {0:N0} 件はパスワードを復号できませんでした（接続前に再入力してください）:",
         ["ini.import_done_more"] = "  ...ほか {0:N0} 件",
+        ["ini.undecrypted_confirm_save"] = "{0} 件のホストのパスワードを復号できませんでした:\n{1}\n\nこのまま取り込みを続行しますか？\n・既存の同名ブックマークに保存済みのパスワードは自動的に保護（維持）されます。\n・新規追加される未復号ホストはパスワード空欄で登録されます。\n\n「いいえ」を選ぶとブックマークを変更せずに中止します。",
         ["ini.import_failed"] = "インポート中にエラーが発生しました:\n{0}",
         ["ini.export_empty_title"] = "FTPDX - INI エクスポート",
         ["ini.export_empty"] = "エクスポートするブックマークが登録されていません。\n先に接続設定を「保存」してから実行してください。",
@@ -773,6 +774,7 @@ public static class LocalizationManager
         ["ini.import_done_decrypted"] = "• Encrypted passwords decrypted: {0:N0}",
         ["ini.import_done_undecrypted"] = "[Note] {0:N0} password(s) could not be decrypted (please re-enter before connecting):",
         ["ini.import_done_more"] = "  ...and {0:N0} more",
+        ["ini.undecrypted_confirm_save"] = "Could not decrypt passwords for {0} host(s):\n{1}\n\nDo you want to continue importing?\n- Existing saved passwords on matching bookmarks will be preserved automatically.\n- Newly added undecrypted hosts will be imported with empty passwords.\n\nChoose No to cancel without modifying your bookmarks.",
         ["ini.import_failed"] = "An error occurred during import:\n{0}",
         ["ini.export_empty_title"] = "FTPDX - INI Export",
         ["ini.export_empty"] = "No bookmarks available to export.\nPlease save at least one bookmark first.",
@@ -1232,7 +1234,7 @@ public static class LocalizationManager
             Code = "xx-XX",
             Name = "Your Language Name",
             Author = "Your Name",
-            Version = "1.1.11",
+            Version = "1.1.12",
             Strings = new Dictionary<string, string>(baseDict, StringComparer.Ordinal)
         };
 

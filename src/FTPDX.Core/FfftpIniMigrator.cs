@@ -36,12 +36,16 @@ public record IniImportResult(
 public static class FfftpIniMigrator
 {
     public const string DefaultMasterPassword = "DefaultPassword";
-    private const string GeneratorVersion = "1.1.11";
+    private const string GeneratorVersion = "1.1.12";
     private const long MaxIniFileBytes = 10 * 1024 * 1024; // 10MB
 
-    // FFFTP Ver.1.98b〜v5.8 公式 0C (AES-256-CBC) 鍵導出用ソルト
-    private static readonly byte[] Ffftp0CSalt1 = Encoding.ASCII.GetBytes("> g^r=@N7=//z<[`:");
-    private static readonly byte[] Ffftp0CSalt2 = Encoding.ASCII.GetBytes(" VG77dO1#EyC]$|C@");
+    // P1 (v1.1.12): FFFTP Ver.1.98b〜v5.8 公式 0C (AES-256-CBC) 鍵導出用 16 バイトソルト（余分な空白なし）
+    private static readonly byte[] Ffftp0CSalt1 = Encoding.ASCII.GetBytes(">g^r=@N7=//z<[`:");
+    private static readonly byte[] Ffftp0CSalt2 = Encoding.ASCII.GetBytes("VG77dO1#EyC]$|C@");
+
+    // 後方互換用: FTPDX v1.1.11 出力 INI のみで生成された旧 17 バイトソルト
+    private static readonly byte[] LegacyV1111Salt1 = Encoding.ASCII.GetBytes("> g^r=@N7=//z<[`:");
+    private static readonly byte[] LegacyV1111Salt2 = Encoding.ASCII.GetBytes(" VG77dO1#EyC]$|C@");
 
     static FfftpIniMigrator()
     {
@@ -66,7 +70,7 @@ public static class FfftpIniMigrator
 
         foreach (var (_, kv) in hostSections)
         {
-            int level = ParseIntFlexible(GetVal(kv, "Level"), 0);
+            int level = ParseIntFlexible(GetFirstVal(kv, "Set", "Level"), 0);
             bool isGroup = (level & 0x80) != 0;
             string hostAdrs = GetFirstVal(kv, "HostAdrs", "HostAddress", "Host");
 
@@ -114,12 +118,12 @@ public static class FfftpIniMigrator
 
         foreach (var (_, kv) in hostSections)
         {
-            int level = ParseIntFlexible(GetVal(kv, "Level"), 0);
+            int level = ParseIntFlexible(GetFirstVal(kv, "Set", "Level"), 0);
             int depth = level & 0x7F;
             bool isGroup = (level & 0x80) != 0;
 
-            string hostName = GetFirstVal(kv, "HostName", "Name").Trim();
-            string hostAdrs = GetFirstVal(kv, "HostAdrs", "HostAddress", "Host").Trim();
+            string hostName = UnescapeFfftpIniValue(GetFirstVal(kv, "HostName", "Name"), isWindowsPath: false).Trim();
+            string hostAdrs = UnescapeFfftpIniValue(GetFirstVal(kv, "HostAdrs", "HostAddress", "Host"), isWindowsPath: false).Trim();
 
             if (isGroup)
             {
@@ -167,8 +171,8 @@ public static class FfftpIniMigrator
                 uniqueName = $"{candidateName} ({suffix++})";
             }
 
-            string user = GetFirstVal(kv, "UserName", "User").Trim();
-            string rawPass = GetFirstVal(kv, "PassWord", "Password", "Pass");
+            string user = UnescapeFfftpIniValue(GetFirstVal(kv, "UserName", "User"), isWindowsPath: false).Trim();
+            string rawPass = UnescapeFfftpIniValue(GetFirstVal(kv, "Password", "PassWord", "Pass"), isWindowsPath: false);
             string plainPassword = "";
 
             if (!string.IsNullOrEmpty(rawPass))
@@ -186,11 +190,11 @@ public static class FfftpIniMigrator
             }
 
             int port = Math.Clamp(ParseIntFlexible(GetVal(kv, "Port"), 21), 1, 65535);
-            string localDir = GetFirstVal(kv, "LocalDir", "LocalInitDir").Trim();
-            string remoteDir = GetFirstVal(kv, "RemoteDir", "RemoteInitDir").Trim();
+            string localDir = UnescapeFfftpIniValue(GetFirstVal(kv, "LocalDir", "LocalInitDir"), isWindowsPath: true).Trim();
+            string remoteDir = UnescapeFfftpIniValue(GetFirstVal(kv, "RemoteDir", "RemoteInitDir"), isWindowsPath: false).Trim();
             if (string.IsNullOrWhiteSpace(remoteDir)) remoteDir = "/";
 
-            EncryptionOption encryption = ResolveEncryption(kv);
+            EncryptionOption encryption = ResolveEncryption(kv, port);
 
             bool allowInvalidCert = ParseBoolFlexible(GetVal(kv, "FTPDX_AllowInvalidCert"), false);
             bool enableFilter = ParseBoolFlexible(GetVal(kv, "FTPDX_EnableFolderFilter"), false);
@@ -287,10 +291,11 @@ public static class FfftpIniMigrator
         sb.AppendLine("; ============================================================");
         sb.AppendLine();
         sb.AppendLine("[FFFTP]");
-        sb.AppendLine("Version=5000");
+        sb.AppendLine("Version=5800");
         sb.AppendLine($"Generator=FTPDX {GeneratorVersion}");
         sb.AppendLine();
         sb.AppendLine("[FFFTP\\Options]");
+        sb.AppendLine($"SetNum={exportable.Count}");
         sb.AppendLine($"HostCount={exportable.Count}");
         sb.AppendLine();
 
@@ -298,7 +303,7 @@ public static class FfftpIniMigrator
         {
             var b = exportable[i];
             sb.AppendLine($"[FFFTP\\Options\\Host{i}]");
-            sb.AppendLine("Level=0");
+            sb.AppendLine("Set=0");
             sb.AppendLine($"HostName={SanitizeIniValue(string.IsNullOrWhiteSpace(b.Name) ? b.Host : b.Name)}");
             sb.AppendLine($"HostAdrs={SanitizeIniValue(b.Host)}");
             sb.AppendLine($"UserName={SanitizeIniValue(b.User)}");
@@ -309,11 +314,11 @@ public static class FfftpIniMigrator
                 string encPass = string.IsNullOrEmpty(plain)
                     ? ""
                     : EncryptPasswordAes0C(plain, effectiveMaster);
-                sb.AppendLine($"PassWord={encPass}");
+                sb.AppendLine($"Password={encPass}");
             }
             else
             {
-                sb.AppendLine("PassWord=");
+                sb.AppendLine("Password=");
             }
 
             sb.AppendLine($"LocalDir={SanitizeIniValue(b.LocalDir)}");
@@ -414,76 +419,62 @@ public static class FfftpIniMigrator
             return (text.Replace("\r\n", "\n").Replace('\r', '\n').Split('\n'), isLittleEndian ? "UTF-16 LE" : "UTF-16 BE");
         }
 
-        // v1.1.11: FFFTP v5.x の BOM なし UTF-8 INI では、他セクションや旧版引き継ぎ項目に
-        // 1 バイトでも非 UTF-8 (Shift_JIS 等) バイトが混在するとファイル全体の一括 UTF-8 検証が失敗し、
-        // 全行が Shift_JIS へ誤フォールバックして UTF-8 の日本語ホスト名が文字化けする不具合があった。
-        // そのため行単位の厳密 UTF-8 検証＋日本語妥当性スコアで行ごとに安全復号する。
+        // P2-02 (v1.1.12): ファイル全体が厳密 UTF-8 として完全に妥当な場合は、
+        // CP932 との漢字数比較を行わず即座に UTF-8 として確定する（例: "開発" が CP932 誤読 "髢狗匱" に化けるのを防止）。
         var strictUtf8 = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
+        if (TryDecodeStrict(strictUtf8, raw, out string wholeUtf8))
+        {
+            return (wholeUtf8.Replace("\r\n", "\n").Replace('\r', '\n').Split('\n'), "UTF-8");
+        }
+
+        // ファイル内に非 UTF-8 バイトが存在する場合のみ、行単位で UTF-8 混在か純 Shift_JIS (CP932) かを判定する
         Encoding cp932 = Encoding.GetEncoding(932);
         List<byte[]> rawLines = SplitRawLines(raw);
 
-        bool allLinesValidUtf8 = true;
-        int utf8PreferredNonAsciiLines = 0;
-        int cp932OnlyNonAsciiLines = 0;
-
+        int validUtf8NonAsciiLines = 0;
+        int invalidUtf8NonAsciiLines = 0;
         foreach (byte[] lineBytes in rawLines)
         {
             if (!ContainsNonAscii(lineBytes)) continue;
-
-            if (TryDecodeStrict(strictUtf8, lineBytes, out string utf8Candidate))
-            {
-                string cp932Candidate = cp932.GetString(lineBytes);
-                if (ScoreJapaneseReadability(utf8Candidate) >= ScoreJapaneseReadability(cp932Candidate))
-                {
-                    utf8PreferredNonAsciiLines++;
-                }
-                else
-                {
-                    cp932OnlyNonAsciiLines++;
-                }
-            }
+            if (TryDecodeStrict(strictUtf8, lineBytes, out _))
+                validUtf8NonAsciiLines++;
             else
-            {
-                allLinesValidUtf8 = false;
-                cp932OnlyNonAsciiLines++;
-            }
+                invalidUtf8NonAsciiLines++;
         }
 
-        if (utf8PreferredNonAsciiLines == 0 && cp932OnlyNonAsciiLines > 0)
+        // 純 Shift_JIS (CP932) ファイル（有効な UTF-8 非 ASCII 行が存在しない）
+        if (validUtf8NonAsciiLines == 0)
         {
             string cpText = cp932.GetString(raw);
             return (cpText.Replace("\r\n", "\n").Replace('\r', '\n').Split('\n'), "Shift_JIS (CP932)");
         }
 
-        if (allLinesValidUtf8 && cp932OnlyNonAsciiLines == 0)
+        // UTF-8 と CP932 が混在するファイル: 厳密 UTF-8 として妥当な行は UTF-8 のまま復号し、非 UTF-8 行のみ CP932 補完
+        if (validUtf8NonAsciiLines >= invalidUtf8NonAsciiLines)
         {
-            string u8Text = strictUtf8.GetString(raw);
-            return (u8Text.Replace("\r\n", "\n").Replace('\r', '\n').Split('\n'), "UTF-8");
+            var decodedLines = new string[rawLines.Count];
+            for (int i = 0; i < rawLines.Count; i++)
+            {
+                byte[] lb = rawLines[i];
+                if (!ContainsNonAscii(lb))
+                {
+                    decodedLines[i] = Encoding.ASCII.GetString(lb);
+                }
+                else if (TryDecodeStrict(strictUtf8, lb, out string u8Line))
+                {
+                    decodedLines[i] = u8Line;
+                }
+                else
+                {
+                    decodedLines[i] = cp932.GetString(lb);
+                }
+            }
+            return (decodedLines, "UTF-8 (混在行 CP932 補完)");
         }
 
-        // UTF-8 優勢かつ一部行に非 UTF-8 バイトが混在: 行ごとに UTF-8 優先で復号し、非 UTF-8 行のみ CP932 補完
-        var decodedLines = new string[rawLines.Count];
-        for (int i = 0; i < rawLines.Count; i++)
-        {
-            byte[] lb = rawLines[i];
-            if (!ContainsNonAscii(lb))
-            {
-                decodedLines[i] = Encoding.ASCII.GetString(lb);
-            }
-            else if (TryDecodeStrict(strictUtf8, lb, out string u8Line))
-            {
-                string sjisLine = cp932.GetString(lb);
-                decodedLines[i] = ScoreJapaneseReadability(u8Line) >= ScoreJapaneseReadability(sjisLine)
-                    ? u8Line
-                    : sjisLine;
-            }
-            else
-            {
-                decodedLines[i] = cp932.GetString(lb);
-            }
-        }
-
-        return (decodedLines, "UTF-8 (混在行 CP932 補完)");
+        // 大多数が非 UTF-8（Shift_JIS 主体）の場合
+        string sjisFallback = cp932.GetString(raw);
+        return (sjisFallback.Replace("\r\n", "\n").Replace('\r', '\n').Split('\n'), "Shift_JIS (CP932)");
     }
 
     private static bool TryDetectBomlessUtf16(byte[] raw, out bool isLittleEndian)
@@ -564,37 +555,169 @@ public static class FfftpIniMigrator
         }
     }
 
-    private static int ScoreJapaneseReadability(string text)
+    /// <summary>
+    /// P2-02 (v1.1.12): FFFTP 公式 INI に含まれ得るエスケープ表記（\uHHHH / \UHHHHHHHH / \xHHHH / \xHH / \OOO / \\ / \"）を
+    /// 安全に復元する。Windows ローカルパス (C:\Users\...) の通常の単一バックスラッシュは破壊しない。
+    /// </summary>
+    internal static string UnescapeFfftpIniValue(string val, bool isWindowsPath)
     {
-        int score = 0;
-        foreach (char c in text)
-        {
-            if (c == '\uFFFD') { score -= 50; continue; }
-            if (c < 0x20 && c != '\t') { score -= 30; continue; }
-            if (c <= 0x7E) continue; // ASCII は中立
+        if (string.IsNullOrEmpty(val) || !val.Contains('\\')) return val;
 
-            // ひらがな・カタカナ・全角記号
-            if ((c >= 0x3040 && c <= 0x30FF) || (c >= 0x3000 && c <= 0x303F) || (c >= 0xFF01 && c <= 0xFF60))
+        // Windows パスで \u/\U/\x エスケープを含まない通常のパス（例: C:\Users\new\test）はそのまま保持。
+        // ただし全バックスラッシュが二重化されている場合（例: C:\\Users\\test）は二重バックスラッシュのみ解除する。
+        bool decodeSimpleBackslash = !isWindowsPath || LooksLikeFullyDoubledBackslashPath(val);
+
+        var sb = new StringBuilder(val.Length);
+        var byteBuf = new List<byte>();
+
+        void FlushByteBuffer()
+        {
+            if (byteBuf.Count == 0) return;
+            byte[] arr = byteBuf.ToArray();
+            byteBuf.Clear();
+            var strictUtf8 = new UTF8Encoding(false, throwOnInvalidBytes: true);
+            if (TryDecodeStrict(strictUtf8, arr, out string utf8Str))
             {
-                score += 6;
+                sb.Append(utf8Str);
             }
-            // 常用・一般漢字 (CJK Unified Ideographs)
-            else if (c >= 0x4E00 && c <= 0x9FFF)
-            {
-                score += 4;
-            }
-            // 半角カタカナ（UTF-8 を CP932 誤読した際の高頻出文字）
-            else if (c >= 0xFF61 && c <= 0xFF9F)
-            {
-                score -= 4;
-            }
-            // 記号・罫線・ラテン拡張・キリル等（文字化けで出やすい領域）
             else
             {
-                score -= 5;
+                sb.Append(Encoding.GetEncoding(932).GetString(arr));
             }
         }
-        return score;
+
+        int i = 0;
+        while (i < val.Length)
+        {
+            if (val[i] != '\\' || i + 1 >= val.Length)
+            {
+                FlushByteBuffer();
+                sb.Append(val[i++]);
+                continue;
+            }
+
+            char next = val[i + 1];
+
+            // 1) \uHHHH (UTF-16 コード単位、サロゲートペア対応)
+            if (next == 'u' && i + 5 < val.Length && TryParseHexUInt(val, i + 2, 4, out uint u16))
+            {
+                FlushByteBuffer();
+                sb.Append((char)u16);
+                i += 6;
+                continue;
+            }
+
+            // 2) \UHHHHHHHH (UTF-32 コードポイント)
+            if (next == 'U' && i + 9 < val.Length && TryParseHexUInt(val, i + 2, 8, out uint u32) &&
+                u32 <= 0x10FFFF && !(u32 >= 0xD800 && u32 <= 0xDFFF))
+            {
+                FlushByteBuffer();
+                sb.Append(char.ConvertFromUtf32((int)u32));
+                i += 10;
+                continue;
+            }
+
+            // 3) \xHHHH (4桁16進 UTF-16) または \xHH (2桁16進バイト列 -> 連続分を UTF-8 / CP932 復号)
+            if ((next == 'x' || next == 'X') && i + 3 < val.Length && TryParseHexUInt(val, i + 2, 2, out uint b2))
+            {
+                bool has4Hex = i + 5 < val.Length && TryParseHexUInt(val, i + 2, 4, out uint u16x);
+                bool nextAfter2IsBackslashX = i + 5 < val.Length && val[i + 4] == '\\' && (val[i + 5] == 'x' || val[i + 5] == 'X');
+                if (has4Hex && !nextAfter2IsBackslashX && byteBuf.Count == 0 && u16x >= 0x0100)
+                {
+                    FlushByteBuffer();
+                    sb.Append((char)u16x);
+                    i += 6;
+                    continue;
+                }
+                byteBuf.Add((byte)b2);
+                i += 4;
+                continue;
+            }
+
+            // 4) \OOO (3桁8進バイト列: 非パス項目のみ)
+            if (!isWindowsPath && next >= '0' && next <= '3' && i + 3 < val.Length &&
+                val[i + 2] >= '0' && val[i + 2] <= '7' && val[i + 3] >= '0' && val[i + 3] <= '7')
+            {
+                int oct = ((next - '0') << 6) | ((val[i + 2] - '0') << 3) | (val[i + 3] - '0');
+                if (oct <= 0xFF)
+                {
+                    byteBuf.Add((byte)oct);
+                    i += 4;
+                    continue;
+                }
+            }
+
+            // 5) 単純エスケープ (\\, \", \t, \r, \n)
+            if (decodeSimpleBackslash)
+            {
+                if (next == '\\')
+                {
+                    FlushByteBuffer();
+                    sb.Append('\\');
+                    i += 2;
+                    continue;
+                }
+                if (!isWindowsPath && next == '"')
+                {
+                    FlushByteBuffer();
+                    sb.Append('"');
+                    i += 2;
+                    continue;
+                }
+                if (!isWindowsPath && next == 't')
+                {
+                    FlushByteBuffer();
+                    sb.Append('\t');
+                    i += 2;
+                    continue;
+                }
+                if (!isWindowsPath && next == 'n')
+                {
+                    FlushByteBuffer();
+                    sb.Append('\n');
+                    i += 2;
+                    continue;
+                }
+                if (!isWindowsPath && next == 'r')
+                {
+                    FlushByteBuffer();
+                    sb.Append('\r');
+                    i += 2;
+                    continue;
+                }
+            }
+
+            FlushByteBuffer();
+            sb.Append(val[i++]);
+        }
+
+        FlushByteBuffer();
+        return sb.ToString();
+    }
+
+    private static bool LooksLikeFullyDoubledBackslashPath(string val)
+    {
+        if (!val.Contains("\\\\", StringComparison.Ordinal)) return false;
+        int start = val.StartsWith("\\\\\\\\", StringComparison.Ordinal) ? 4 : 0;
+        for (int i = start; i < val.Length; i++)
+        {
+            if (val[i] == '\\')
+            {
+                if (i + 1 >= val.Length || val[i + 1] != '\\')
+                {
+                    return false; // 単独バックスラッシュが混在しているため二重化パスではない
+                }
+                i++;
+            }
+        }
+        return true;
+    }
+
+    private static bool TryParseHexUInt(string s, int start, int length, out uint value)
+    {
+        value = 0;
+        if (start + length > s.Length) return false;
+        return uint.TryParse(s.AsSpan(start, length), NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out value);
     }
 
     private static List<(int Index, Dictionary<string, string> Values)> ParseHostSections(string[] lines)
@@ -692,7 +815,7 @@ public static class FfftpIniMigrator
         return fallback;
     }
 
-    private static EncryptionOption ResolveEncryption(Dictionary<string, string> kv)
+    private static EncryptionOption ResolveEncryption(Dictionary<string, string> kv, int port)
     {
         string ftpdxEnc = GetVal(kv, "FTPDX_Encryption").Trim();
         if (!string.IsNullOrEmpty(ftpdxEnc))
@@ -710,15 +833,26 @@ public static class FfftpIniMigrator
         if (!hasNoEnc && !hasFtpes && !hasFtpis)
             return EncryptionOption.Auto;
 
-        int useNoEnc = ParseIntFlexible(GetVal(kv, "UseNoEncryption"), 1);
+        // P2-01 (v1.1.12): UseNoEncryption=0（平文FTPを許可しない）設定時は絶対に Auto や PlainFtp へ落とさず、
+        // FTPS 専用設定（ImplicitFtps / ExplicitFtps）を厳密に引き継ぐ。
         int useFtpes = ParseIntFlexible(GetVal(kv, "UseFTPES"), 0);
         int useFtpis = ParseIntFlexible(GetVal(kv, "UseFTPIS"), 0);
+        // UseNoEncryption が明記されていない場合で FTPS フラグのみ指定されている場合も平文許可へ暗黙拡張しない
+        int defaultNoEnc = (useFtpes != 0 || useFtpis != 0) ? 0 : 1;
+        int useNoEnc = hasNoEnc ? ParseIntFlexible(GetVal(kv, "UseNoEncryption"), defaultNoEnc) : defaultNoEnc;
 
-        if (useFtpis != 0 && useFtpes == 0 && useNoEnc == 0)
-            return EncryptionOption.ImplicitFtps;
-        if (useFtpes != 0 && useNoEnc == 0 && useFtpis == 0)
-            return EncryptionOption.ExplicitFtps;
-        if (useNoEnc != 0 && useFtpes == 0 && useFtpis == 0)
+        if (useNoEnc == 0)
+        {
+            if (useFtpis != 0 && useFtpes == 0)
+                return EncryptionOption.ImplicitFtps;
+            if (useFtpes != 0 && useFtpis == 0)
+                return EncryptionOption.ExplicitFtps;
+            // UseFTPES=1 かつ UseFTPIS=1（FTPS 両方許可・平文禁止）や UseNoEncryption=0 単独指定時:
+            // ポート 990 は Implicit FTPS、それ以外は Explicit FTPS として平文フォールバックを確実に禁止する
+            return port == 990 ? EncryptionOption.ImplicitFtps : EncryptionOption.ExplicitFtps;
+        }
+
+        if (useFtpes == 0 && useFtpis == 0)
             return EncryptionOption.PlainFtp;
 
         return EncryptionOption.Auto;
@@ -739,14 +873,7 @@ public static class FfftpIniMigrator
 
         if (s.StartsWith("0C", StringComparison.OrdinalIgnoreCase))
         {
-            string body = s.Length > 2 && s[2] == ':' ? s[3..] : s[2..];
-            int colon = body.IndexOf(':');
-            if (colon <= 0 || colon >= body.Length - 1) return false;
-            return TryDecodeHexOrBase64(body[..colon].Trim(), out byte[] iv)
-                && iv.Length == 16
-                && TryDecodeHexOrBase64(body[(colon + 1)..].Trim(), out byte[] cipher)
-                && cipher.Length > 0
-                && cipher.Length % 16 == 0;
+            return TrySplit0CIvAndCipher(s, out _, out _);
         }
 
         if (s.StartsWith("0A", StringComparison.OrdinalIgnoreCase))
@@ -773,14 +900,21 @@ public static class FfftpIniMigrator
     /// 先頭 32 バイト（8 個の 32bit ワード）を 4 バイト単位でバイト順反転（Big-Endian -> Little-Endian）する。
     /// </summary>
     internal static byte[] DeriveFfftp0CAesKey(byte[] masterPasswordBytes, bool reverseFourByteWords = true)
-    {
-        byte[] buf1 = new byte[masterPasswordBytes.Length + Ffftp0CSalt1.Length];
-        Buffer.BlockCopy(masterPasswordBytes, 0, buf1, 0, masterPasswordBytes.Length);
-        Buffer.BlockCopy(Ffftp0CSalt1, 0, buf1, masterPasswordBytes.Length, Ffftp0CSalt1.Length);
+        => DeriveFfftp0CAesKeyWithSalts(masterPasswordBytes, Ffftp0CSalt1, Ffftp0CSalt2, reverseFourByteWords);
 
-        byte[] buf2 = new byte[masterPasswordBytes.Length + Ffftp0CSalt2.Length];
+    private static byte[] DeriveFfftp0CAesKeyWithSalts(
+        byte[] masterPasswordBytes,
+        byte[] salt1,
+        byte[] salt2,
+        bool reverseFourByteWords)
+    {
+        byte[] buf1 = new byte[masterPasswordBytes.Length + salt1.Length];
+        Buffer.BlockCopy(masterPasswordBytes, 0, buf1, 0, masterPasswordBytes.Length);
+        Buffer.BlockCopy(salt1, 0, buf1, masterPasswordBytes.Length, salt1.Length);
+
+        byte[] buf2 = new byte[masterPasswordBytes.Length + salt2.Length];
         Buffer.BlockCopy(masterPasswordBytes, 0, buf2, 0, masterPasswordBytes.Length);
-        Buffer.BlockCopy(Ffftp0CSalt2, 0, buf2, masterPasswordBytes.Length, Ffftp0CSalt2.Length);
+        Buffer.BlockCopy(salt2, 0, buf2, masterPasswordBytes.Length, salt2.Length);
 
         byte[] h1 = SHA1.HashData(buf1); // 20 bytes
         byte[] h2 = SHA1.HashData(buf2); // 20 bytes
@@ -801,8 +935,40 @@ public static class FfftpIniMigrator
         return key;
     }
 
+    private static bool TrySplit0CIvAndCipher(string encoded, out byte[] iv, out byte[] cipher)
+    {
+        iv = Array.Empty<byte>();
+        cipher = Array.Empty<byte>();
+        if (!encoded.StartsWith("0C", StringComparison.OrdinalIgnoreCase)) return false;
+
+        string body = encoded.Length > 2 && encoded[2] == ':'
+            ? encoded[3..].Trim()
+            : encoded[2..].Trim();
+
+        int colon = body.IndexOf(':');
+        if (colon > 0 && colon < body.Length - 1)
+        {
+            return TryDecodeHexOrBase64(body[..colon].Trim(), out iv)
+                && iv.Length == 16
+                && TryDecodeHexOrBase64(body[(colon + 1)..].Trim(), out cipher)
+                && cipher.Length > 0
+                && cipher.Length % 16 == 0;
+        }
+
+        // コロン区切りなしの 0C{32桁HexIV}{HexCipher} 形式にも対応
+        if (body.Length >= 64 && body.Length % 32 == 0 && TryDecodeHex(body, out byte[] combined) && combined.Length >= 32)
+        {
+            iv = combined[..16];
+            cipher = combined[16..];
+            return cipher.Length > 0 && cipher.Length % 16 == 0;
+        }
+
+        return false;
+    }
+
     /// <summary>
-    /// FFFTP v1.98b〜v5.8 公式互換の 0C 形式（AES-256-CBC / FFFTP 固有 SHA-1 導出鍵 / 16バイトIV）で暗号化する。
+    /// P1 (v1.1.12): FFFTP v1.98b〜v5.8 公式互換の 0C 形式（公式 16 バイトソルト SHA-1×2＋4バイト反転鍵、
+    /// NUL 終端 C 文字列バッファ、AES-256-CBC PKCS#7）でパスワードを暗号化する。
     /// 書式: 0C{32桁HexIV}:{HexCipher}
     /// </summary>
     public static string EncryptPasswordAes0C(string plainText, string masterPassword)
@@ -812,7 +978,11 @@ public static class FfftpIniMigrator
 
         byte[] key = DeriveFfftp0CAesKey(Encoding.UTF8.GetBytes(keyPass), reverseFourByteWords: true);
         byte[] iv = RandomNumberGenerator.GetBytes(16);
-        byte[] plainBytes = Encoding.UTF8.GetBytes(plainText);
+        byte[] utf8 = Encoding.UTF8.GetBytes(plainText);
+        // FFFTP の C/C++ DecodePassword3 と完全相互運用するため終端 NUL (0x00) を付与して暗号化
+        byte[] plainWithNul = new byte[utf8.Length + 1];
+        Buffer.BlockCopy(utf8, 0, plainWithNul, 0, utf8.Length);
+        plainWithNul[utf8.Length] = 0;
 
         using var aes = Aes.Create();
         aes.KeySize = 256;
@@ -822,7 +992,7 @@ public static class FfftpIniMigrator
         aes.IV = iv;
 
         using var enc = aes.CreateEncryptor();
-        byte[] cipher = enc.TransformFinalBlock(plainBytes, 0, plainBytes.Length);
+        byte[] cipher = enc.TransformFinalBlock(plainWithNul, 0, plainWithNul.Length);
 
         return $"0C{Convert.ToHexString(iv)}:{Convert.ToHexString(cipher)}";
     }
@@ -888,25 +1058,16 @@ public static class FfftpIniMigrator
         AddUnique(SHA256.HashData(utf16Bytes));
         AddUnique(SHA256.HashData(cp932Bytes));
 
+        // 4. FTPDX v1.1.11 でエクスポートされた旧 17 バイトソルト鍵との後方互換
+        AddUnique(DeriveFfftp0CAesKeyWithSalts(utf8Bytes, LegacyV1111Salt1, LegacyV1111Salt2, reverseFourByteWords: true));
+
         return result;
     }
 
     private static bool TryDecryptAes0C(string encoded, string masterPassword, out string plainPassword)
     {
         plainPassword = "";
-        string body = encoded.Length > 2 && encoded[2] == ':'
-            ? encoded[3..]
-            : encoded[2..];
-
-        int colon = body.IndexOf(':');
-        if (colon <= 0 || colon >= body.Length - 1) return false;
-
-        string ivPart = body[..colon].Trim();
-        string cipherPart = body[(colon + 1)..].Trim();
-
-        if (!TryDecodeHexOrBase64(ivPart, out byte[] iv) || iv.Length != 16)
-            return false;
-        if (!TryDecodeHexOrBase64(cipherPart, out byte[] cipher) || cipher.Length == 0 || cipher.Length % 16 != 0)
+        if (!TrySplit0CIvAndCipher(encoded, out byte[] iv, out byte[] cipher))
             return false;
 
         string keyPass = string.IsNullOrEmpty(masterPassword) ? DefaultMasterPassword : masterPassword;
@@ -964,7 +1125,17 @@ public static class FfftpIniMigrator
                 }
 
                 int nulIdx = Array.IndexOf(decrypted, (byte)0);
-                byte[] trimmed = nulIdx >= 0 ? decrypted[..nulIdx] : decrypted;
+                if (nulIdx == 0)
+                {
+                    // 誤鍵による偶然の 0x00 先頭バイト誤採用を防ぐため、空パスワードは全バイト NUL の場合のみ許可
+                    for (int i = 0; i < decrypted.Length; i++)
+                    {
+                        if (decrypted[i] != 0) return false;
+                    }
+                    plainPassword = "";
+                    return true;
+                }
+                byte[] trimmed = nulIdx > 0 ? decrypted[..nulIdx] : decrypted;
                 return TryValidateDecryptedText(trimmed, requireAsciiOnly: false, out plainPassword);
             }
             else

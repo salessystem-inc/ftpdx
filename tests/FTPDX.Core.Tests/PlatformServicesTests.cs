@@ -1313,7 +1313,7 @@ public sealed class PlatformServicesTests : IDisposable
         Assert.True(prot.TryUnprotect(enc, out string dec));
         Assert.Equal("LinuxKeyringWorks_日本語!", dec);
 
-        // If secret-tool emits a genuine D-Bus error on stderr, Protect() MUST fail closed (never overwrite)!
+        // If secret-tool reports a locked keyring / unlock error on stderr, Protect() MUST fail closed (never overwrite)!
         string errDir = Path.Combine(_tempRoot, "p1_v115_real_stderr_fail");
         Directory.CreateDirectory(errDir);
         var protErr = new UnixAesGcmSecretProtector
@@ -1323,7 +1323,7 @@ public sealed class PlatformServicesTests : IDisposable
             ForceLinuxKeyringPathForTest = true,
             TestKeyringSourceCodeOverride = UnixAesGcmSecretProtector.SourceSecretService,
             TestCommandRunnerOverride = (_, _, _, _) => new UnixAesGcmSecretProtector.BoundedCommandResult(
-                true, false, false, 1, "", "secret-tool: The name org.freedesktop.secrets was not provided")
+                true, false, false, 1, "", "secret-tool: Cannot unlock keyring collection: item is locked")
         };
         Assert.Throws<InvalidOperationException>(() => protErr.Protect("ShouldFailClosed"));
     }
@@ -2339,11 +2339,23 @@ public sealed class PlatformServicesTests : IDisposable
     [Fact]
     public void FfftpIniMigrator_Decrypt0C_MatchesRealFfftpV58GoldenVectorAndLegacyFtpdxBackwardCompat()
     {
-        // v1.1.11: Golden vector generated with exact FFFTP v1.98b〜v5.8 key derivation
-        // (SHA1(pw + "> g^r=@N7=//z<[`:" ) || SHA1(pw + " VG77dO1#EyC]$|C@"), 4-byte word endian swap,
-        //  AES-256-CBC PKCS#7, plaintext "MyFtpP@ss2026!\0\xDE\xAD\xBE\xEF" simulating C buffer tail!)
+        // P1 (v1.1.12): Official 16-byte FFFTP v1.98b〜v5.8 key derivation salts (NO extra spaces):
+        // Salt1 = ">g^r=@N7=//z<[`:" (16 bytes), Salt2 = "VG77dO1#EyC]$|C@" (16 bytes),
+        // SHA1×2 concatenated -> 32 bytes -> 4-byte word endian swap, NUL-terminated plaintext "FfftpV58Pass!2026\0"
+        byte[] derivedKey = FfftpIniMigrator.DeriveFfftp0CAesKey(Encoding.UTF8.GetBytes("DefaultPassword"), reverseFourByteWords: true);
+        Assert.Equal("4efa7e24d78c8cabaaf6c0cf163b098964bb2497207622b1871b17b0a00905f0", Convert.ToHexString(derivedKey).ToLowerInvariant());
+
+        const string officialV58Colon = "0C0123456789ABCDEF0123456789ABCDEF:E61F67CCB98F6F8B2E5B32D110032BF5D756033799F09E9877062347EE68A52D";
+        const string officialV58NoColon = "0C0123456789ABCDEF0123456789ABCDEFE61F67CCB98F6F8B2E5B32D110032BF5D756033799F09E9877062347EE68A52D";
+        Assert.True(FfftpIniMigrator.IsEncryptedPasswordFormat(officialV58Colon));
+        Assert.True(FfftpIniMigrator.IsEncryptedPasswordFormat(officialV58NoColon));
+        Assert.True(FfftpIniMigrator.TryDecryptPassword(officialV58Colon, FfftpIniMigrator.DefaultMasterPassword, out string decOfficial));
+        Assert.Equal("FfftpV58Pass!2026", decOfficial);
+        Assert.True(FfftpIniMigrator.TryDecryptPassword(officialV58NoColon, FfftpIniMigrator.DefaultMasterPassword, out string decNoColon));
+        Assert.Equal("FfftpV58Pass!2026", decNoColon);
+
+        // Legacy v1.1.11 17-byte salted export backward compatibility
         const string ffftpV58Vector = "0C0123456789ABCDEF0123456789ABCDEF:3C136937E67D0B7212E9F54E2A25AB25A352F66D121B7C1C12BB8BFB5A9629D8";
-        Assert.True(FfftpIniMigrator.IsEncryptedPasswordFormat(ffftpV58Vector));
         Assert.True(FfftpIniMigrator.TryDecryptPassword(ffftpV58Vector, FfftpIniMigrator.DefaultMasterPassword, out string decGolden));
         Assert.Equal("MyFtpP@ss2026!", decGolden);
 
@@ -2524,6 +2536,264 @@ public sealed class PlatformServicesTests : IDisposable
         Assert.True(FfftpIniMigrator.IsEncryptedPasswordFormat(enc0A));
         Assert.True(FfftpIniMigrator.TryDecryptPassword(enc0A, FfftpIniMigrator.DefaultMasterPassword, out string dec0A));
         Assert.Equal("Abc123", dec0A);
+    }
+
+    [Fact]
+    public void FfftpIniMigrator_ImportFromIni_FtpsOnlySettings_NeverDowngradeToAutoOrPlainFtp()
+    {
+        // P2-01 (v1.1.12): Official FFFTP FTPS-only combinations (UseNoEncryption=0) MUST NEVER fall back to Auto or PlainFtp!
+        string iniPath = Path.Combine(_tempRoot, "p201_ftps_only.ini");
+        string content =
+            "[FFFTP]\r\n" +
+            "Version=5800\r\n" +
+            "[FFFTP\\Options]\r\n" +
+            "SetNum=4\r\n" +
+            "[FFFTP\\Options\\Host0]\r\n" +
+            "Set=0\r\nHostName=FTPS両許可・平文禁止(21)\r\nHostAdrs=ftpes.example.jp\r\nUserName=u\r\nPort=21\r\n" +
+            "UseNoEncryption=0\r\nUseFTPES=1\r\nUseFTPIS=1\r\n" +
+            "[FFFTP\\Options\\Host1]\r\n" +
+            "Set=0\r\nHostName=FTPS両許可・平文禁止(990)\r\nHostAdrs=ftpis.example.jp\r\nUserName=u\r\nPort=990\r\n" +
+            "UseNoEncryption=0\r\nUseFTPES=1\r\nUseFTPIS=1\r\n" +
+            "[FFFTP\\Options\\Host2]\r\n" +
+            "Set=0\r\nHostName=UseFTPES単独指定\r\nHostAdrs=only-ftpes.example.jp\r\nUserName=u\r\nPort=21\r\n" +
+            "UseFTPES=1\r\n" +
+            "[FFFTP\\Options\\Host3]\r\n" +
+            "Set=0\r\nHostName=平文とFTPS両許可\r\nHostAdrs=auto.example.jp\r\nUserName=u\r\nPort=21\r\n" +
+            "UseNoEncryption=1\r\nUseFTPES=1\r\nUseFTPIS=0\r\n";
+        File.WriteAllText(iniPath, content, new UTF8Encoding(false));
+
+        var imported = FfftpIniMigrator.ImportFromIni(iniPath);
+        Assert.Equal(4, imported.Bookmarks.Count);
+        Assert.Equal(EncryptionOption.ExplicitFtps, imported.Bookmarks[0].Encryption);
+        Assert.Equal(EncryptionOption.ImplicitFtps, imported.Bookmarks[1].Encryption);
+        Assert.Equal(EncryptionOption.ExplicitFtps, imported.Bookmarks[2].Encryption);
+        Assert.Equal(EncryptionOption.Auto, imported.Bookmarks[3].Encryption);
+    }
+
+    [Fact]
+    public void FfftpIniMigrator_ImportFromIni_BomlessUtf8Kaihatsu_SetGroupHierarchyAndEscapedJapaneseNames_RestoreCleanly()
+    {
+        // P2-02 (v1.1.12):
+        // 1) Pure BOM-less UTF-8 with HostName=開発 MUST stay "開発" (NEVER garbled to CP932 "髢狗匱"!)
+        // 2) Official FFFTP group key `Set=128` / `Set=1` MUST restore group hierarchy!
+        // 3) Escaped Japanese strings (\uHHHH, \xHH, \xHHHH) MUST unescape cleanly while keeping Windows LocalDir intact!
+        string iniPath = Path.Combine(_tempRoot, "p202_kaihatsu_and_escapes.ini");
+        string content =
+            "[FFFTP]\r\n" +
+            "Version=5800\r\n" +
+            "[FFFTP\\Options]\r\n" +
+            "SetNum=4\r\n" +
+            "[FFFTP\\Options\\Host0]\r\n" +
+            "Set=128\r\n" +
+            "HostName=開発\r\n" +
+            "[FFFTP\\Options\\Host1]\r\n" +
+            "Set=1\r\n" +
+            "HostName=開発\r\n" +
+            "HostAdrs=dev1.example.jp\r\n" +
+            "UserName=dev\r\n" +
+            "LocalDir=C:\\Users\\new\\test\r\n" +
+            "RemoteDir=/var/www\r\n" +
+            "[FFFTP\\Options\\Host2]\r\n" +
+            "Set=1\r\n" +
+            "HostName=\\u958B\\u767A\\u30B5\\u30FC\\u30D0\\u30FC\r\n" +
+            "HostAdrs=dev2.example.jp\r\n" +
+            "UserName=dev\r\n" +
+            "[FFFTP\\Options\\Host3]\r\n" +
+            "Set=1\r\n" +
+            "HostName=\\xE9\\x96\\x8B\\xE7\\x99\\xBA2\r\n" +
+            "HostAdrs=dev3.example.jp\r\n" +
+            "UserName=dev\r\n";
+        File.WriteAllText(iniPath, content, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+
+        var preview = FfftpIniMigrator.InspectIniFile(iniPath);
+        Assert.Equal("UTF-8", preview.DetectedEncodingName);
+        Assert.Equal(3, preview.HostCount);
+        Assert.Equal(1, preview.GroupCount);
+
+        var res = FfftpIniMigrator.ImportFromIni(iniPath, includeGroupPrefix: true);
+        Assert.Equal(3, res.Bookmarks.Count);
+        Assert.Equal("開発 / 開発", res.Bookmarks[0].Name);
+        Assert.Equal("C:\\Users\\new\\test", res.Bookmarks[0].LocalDir);
+        Assert.Equal("開発 / 開発サーバー", res.Bookmarks[1].Name);
+        Assert.Equal("開発 / 開発2", res.Bookmarks[2].Name);
+    }
+
+    [Fact]
+    public void FfftpIniMigrator_ExportToIni_EmitsOfficialSetNumSetAndPasswordKeysAndNulTerminated0CPassword()
+    {
+        // P1 + P2-03 (v1.1.12): Verify exported INI contains official FFFTP keys (SetNum, Set=0, Password=0C...)
+        // and that the 0C ciphertext decrypts with official 16-byte FFFTP key derivation to NUL-terminated plaintext!
+        string outPath = Path.Combine(_tempRoot, "p203_official_export.ini");
+        var bm = new FtpBookmark
+        {
+            Name = "開発",
+            Host = "ftp.dev.example.jp",
+            Port = 21,
+            User = "devuser",
+            Encryption = EncryptionOption.ExplicitFtps,
+            InitialRemoteDir = "/public_html"
+        };
+        bm.Password = "OfficialFfftp!58";
+
+        var exp = FfftpIniMigrator.ExportToIni(
+            outPath,
+            new[] { bm },
+            includePasswords: true,
+            masterPassword: null,
+            allowDefaultWeakMasterPassword: true);
+        Assert.Equal(1, exp.ExportedCount);
+
+        string text = File.ReadAllText(outPath, Encoding.UTF8);
+        Assert.Contains("SetNum=1", text);
+        Assert.Contains("Set=0", text);
+        Assert.Contains("Password=0C", text);
+
+        // Extract Password=0C... and independently decrypt with official 16-byte key to verify trailing \0 terminator!
+        string? pwLine = text.Split('\n').Select(l => l.Trim()).FirstOrDefault(l => l.StartsWith("Password=0C", StringComparison.Ordinal));
+        Assert.NotNull(pwLine);
+        string raw0C = pwLine!["Password=".Length..];
+        int colon = raw0C.IndexOf(':');
+        byte[] iv = Convert.FromHexString(raw0C[2..colon]);
+        byte[] ct = Convert.FromHexString(raw0C[(colon + 1)..]);
+        byte[] officialKey = FfftpIniMigrator.DeriveFfftp0CAesKey(Encoding.UTF8.GetBytes("DefaultPassword"), reverseFourByteWords: true);
+
+        using var aes = System.Security.Cryptography.Aes.Create();
+        aes.KeySize = 256;
+        aes.Mode = System.Security.Cryptography.CipherMode.CBC;
+        aes.Padding = System.Security.Cryptography.PaddingMode.PKCS7;
+        aes.Key = officialKey;
+        aes.IV = iv;
+        using var dec = aes.CreateDecryptor();
+        byte[] plainBytes = dec.TransformFinalBlock(ct, 0, ct.Length);
+        Assert.Equal((byte)0, plainBytes[^1]);
+        Assert.Equal("OfficialFfftp!58", Encoding.UTF8.GetString(plainBytes[..^1]));
+    }
+
+    [Fact]
+    public void BookmarkManager_ImportAtomic_PreservesExistingSavedPasswordWhenIncomingHostIsUndecrypted()
+    {
+        // P2-04 (v1.1.12): Merging or replacing with undecrypted hosts MUST preserve existing saved EncryptedPassword
+        // on matching bookmark names instead of overwriting with empty string!
+        string bmDir = Path.Combine(_tempRoot, "p204_preserve_existing_pw");
+        Directory.CreateDirectory(bmDir);
+        string? prevDir = BookmarkManager.DirectoryOverride;
+        BookmarkManager.DirectoryOverride = bmDir;
+        try
+        {
+            var existing = new FtpBookmark
+            {
+                Name = "ProdSite",
+                Host = "prod.example.jp",
+                Port = 21,
+                User = "admin",
+                EncryptedPassword = "PRESERVED_EXISTING_CIPHERTEXT_TOKEN"
+            };
+            BookmarkManager.Save(new List<FtpBookmark> { existing });
+
+            var incomingMerge = new FtpBookmark
+            {
+                Name = "ProdSite",
+                Host = "prod.example.jp",
+                Port = 2121,
+                User = "admin",
+                EncryptedPassword = ""
+            };
+            var incomingNew = new FtpBookmark
+            {
+                Name = "BrandNewUndecrypted",
+                Host = "new.example.jp",
+                Port = 21,
+                User = "user",
+                EncryptedPassword = ""
+            };
+
+            var (savedMerge, addedM, updatedM) = BookmarkManager.ImportAtomic(
+                new[] { incomingMerge, incomingNew },
+                replaceAll: false,
+                undecryptedBookmarkNames: new[] { "ProdSite", "BrandNewUndecrypted" });
+
+            Assert.Equal(1, addedM);
+            Assert.Equal(1, updatedM);
+            var prodAfterMerge = savedMerge.First(b => b.Name == "ProdSite");
+            Assert.Equal(2121, prodAfterMerge.Port);
+            Assert.Equal("PRESERVED_EXISTING_CIPHERTEXT_TOKEN", prodAfterMerge.EncryptedPassword);
+            var newAfterMerge = savedMerge.First(b => b.Name == "BrandNewUndecrypted");
+            Assert.Equal("", newAfterMerge.EncryptedPassword);
+
+            var incomingReplace = new FtpBookmark
+            {
+                Name = "ProdSite",
+                Host = "prod.example.jp",
+                Port = 21,
+                User = "admin",
+                EncryptedPassword = ""
+            };
+            var (savedReplace, _, _) = BookmarkManager.ImportAtomic(
+                new[] { incomingReplace },
+                replaceAll: true,
+                undecryptedBookmarkNames: new[] { "ProdSite" });
+            Assert.Single(savedReplace);
+            Assert.Equal("PRESERVED_EXISTING_CIPHERTEXT_TOKEN", savedReplace[0].EncryptedPassword);
+        }
+        finally
+        {
+            BookmarkManager.DirectoryOverride = prevDir;
+        }
+    }
+
+    [Fact]
+    public void UnixAesGcmSecretProtector_LinuxSecretServiceUnavailable_FallsBackToKeyFileOnFirstSave_ButFailsClosedForExistingSecretServiceUsers()
+    {
+        // P2-06 (v1.1.12):
+        Assert.True(UnixAesGcmSecretProtector.IsSecretServiceUnavailableError("secret-tool: The name org.freedesktop.secrets was not provided by any .service files"));
+        Assert.True(UnixAesGcmSecretProtector.IsSecretServiceUnavailableError("secret-tool: Cannot autolaunch D-Bus without X11 $DISPLAY"));
+        Assert.False(UnixAesGcmSecretProtector.IsSecretServiceUnavailableError("secret-tool: Cannot unlock keyring collection: item is locked"));
+
+        string freshDir = Path.Combine(_tempRoot, "p206_fresh_unavail");
+        string lockDir = Path.Combine(_tempRoot, "p206_lock");
+        Directory.CreateDirectory(freshDir);
+
+        static UnixAesGcmSecretProtector.BoundedCommandResult ServiceUnavailableRunner(string f, IReadOnlyList<string> a, string? s, int t)
+            => new(true, false, false, 1, "", "secret-tool: The name org.freedesktop.secrets was not provided by any .service files");
+
+        var freshProt = new UnixAesGcmSecretProtector
+        {
+            KeyDirectoryOverrideForTest = freshDir,
+            UserGlobalKeyringLockDirectoryOverrideForTest = lockDir,
+            ForceLinuxKeyringPathForTest = true,
+            TestCommandRunnerOverride = ServiceUnavailableRunner
+        };
+
+        var preStatus = freshProt.GetCredentialStorageStatus();
+        Assert.True(preStatus.IsFileFallback);
+        Assert.Equal(Path.Combine(freshDir, ".master.key"), preStatus.KeyLocationDescription);
+
+        string encFresh = freshProt.Protect("DebianHeadlessPassword!");
+        Assert.StartsWith("enc:v2:kf:", encFresh);
+        Assert.True(File.Exists(Path.Combine(freshDir, ".master.key")));
+        Assert.True(File.Exists(Path.Combine(freshDir, ".master.meta")));
+
+        freshProt.InvalidateCachedKey();
+        Assert.True(freshProt.TryUnprotect(encFresh, out string decFresh));
+        Assert.Equal("DebianHeadlessPassword!", decFresh);
+
+        // Existing Secret Service user MUST STILL fail closed!
+        string existingSsDir = Path.Combine(_tempRoot, "p206_existing_ss_bookmarks");
+        Directory.CreateDirectory(existingSsDir);
+        File.WriteAllText(
+            Path.Combine(existingSsDir, "bookmarks.json"),
+            "[{\"Name\":\"OldHost\",\"EncryptedPassword\":\"enc:v2:ss:12345678:AAAA\"}]",
+            new UTF8Encoding(false));
+
+        var existingSsProt = new UnixAesGcmSecretProtector
+        {
+            KeyDirectoryOverrideForTest = existingSsDir,
+            UserGlobalKeyringLockDirectoryOverrideForTest = lockDir,
+            ForceLinuxKeyringPathForTest = true,
+            TestCommandRunnerOverride = ServiceUnavailableRunner
+        };
+        Assert.Throws<InvalidOperationException>(() => existingSsProt.Protect("MustNotSwitchToKeyFile"));
+        Assert.False(File.Exists(Path.Combine(existingSsDir, ".master.key")));
     }
 }
 

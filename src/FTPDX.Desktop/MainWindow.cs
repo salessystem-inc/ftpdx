@@ -24,7 +24,7 @@ namespace FTPDX.Desktop;
 
 public sealed class MainWindow : Window
 {
-    private const string AppVersion = "1.1.11";
+    private const string AppVersion = "1.1.12";
 
     private readonly FtpTransferEngine _engine = new();
     private readonly AppSettings _settings;
@@ -2239,22 +2239,30 @@ public sealed class MainWindow : Window
                 res = FfftpIniMigrator.ImportFromIni(filePath, string.IsNullOrEmpty(entered) ? null : entered, opt.IncludeGroupPrefix);
             }
 
-            if (userCanceledPasswordPrompt && res.PasswordUndecryptedCount > 0)
+            // P2-04 (v1.1.12): キャンセル・再試行上限いずれの場合も未復号ホストが残っていれば保存前に一覧を示して確認する
+            if (res.PasswordUndecryptedCount > 0)
             {
+                var listSb = new StringBuilder();
+                foreach (string h in res.UndecryptedHostNames.Take(5)) listSb.AppendLine($"  - {h}");
+                if (res.UndecryptedHostNames.Count > 5)
+                    listSb.AppendLine(T("ini.import_done_more", res.UndecryptedHostNames.Count - 5));
+
                 bool proceedWithoutPasswords = await DesktopDialogs.ShowConfirmAsync(
                     this,
                     T("ini.dlg_import_title"),
-                    T("ini.cancel_import_confirm", res.PasswordUndecryptedCount),
+                    T("ini.undecrypted_confirm_save", res.PasswordUndecryptedCount, listSb.ToString().TrimEnd()),
                     _theme,
                     dangerAccent: true);
                 if (!proceedWithoutPasswords)
                 {
-                    EnqueueLog("INI import aborted by user on master password cancel.");
+                    EnqueueLog(userCanceledPasswordPrompt
+                        ? "INI import aborted by user on master password cancel."
+                        : "INI import aborted by user due to undecrypted passwords.");
                     return;
                 }
             }
 
-            var (saved, added, updated) = BookmarkManager.ImportAtomic(res.Bookmarks, opt.ReplaceAll);
+            var (saved, added, updated) = BookmarkManager.ImportAtomic(res.Bookmarks, opt.ReplaceAll, res.UndecryptedHostNames);
             _bookmarks = saved;
             ApplyBookmarkFilter();
             EnqueueLog($"INI import complete: added={added}, updated={updated}, decrypted={res.PasswordDecryptedCount}, undecrypted={res.PasswordUndecryptedCount}");

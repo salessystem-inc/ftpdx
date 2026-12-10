@@ -547,6 +547,7 @@ public sealed class UnixAesGcmSecretProtector : ISecretProtector
         Found,
         NotFound,
         NotInstalled,
+        ServiceUnavailable,
         ErrorOrLocked
     }
 
@@ -736,7 +737,8 @@ public sealed class UnixAesGcmSecretProtector : ISecretProtector
         if (ForceLinuxKeyringPathForTest || TestCommandRunnerOverride != null)
         {
             var probe = LookupLinuxSecretServiceDetailed(preferredKeyId: null);
-            if (probe.Status == KeyringLookupStatus.NotInstalled)
+            if (probe.Status == KeyringLookupStatus.NotInstalled ||
+                (probe.Status == KeyringLookupStatus.ServiceUnavailable && !HasExistingKeyringOrLegacyEncryptedBookmarks(keyDir)))
             {
                 return new CredentialStorageStatus(SourceKeyFile, keyFilePath, IsFileFallback: true);
             }
@@ -751,7 +753,8 @@ public sealed class UnixAesGcmSecretProtector : ISecretProtector
         if (OperatingSystem.IsLinux())
         {
             var probe = LookupLinuxSecretServiceDetailed(preferredKeyId: null);
-            if (probe.Status == KeyringLookupStatus.NotInstalled)
+            if (probe.Status == KeyringLookupStatus.NotInstalled ||
+                (probe.Status == KeyringLookupStatus.ServiceUnavailable && !HasExistingKeyringOrLegacyEncryptedBookmarks(keyDir)))
             {
                 return new CredentialStorageStatus(SourceKeyFile, keyFilePath, IsFileFallback: true);
             }
@@ -1265,10 +1268,22 @@ public sealed class UnixAesGcmSecretProtector : ISecretProtector
                     $"OS キーリングへのマスター鍵登録に失敗しました ({storeRes.Detail})。既存の認証情報保護のためローカル鍵ファイルへの無言切替を中止しました。");
             }
 
-            // KeyringLookupStatus.NotInstalled の場合のみ、キーリング非導入のヘッドレス環境として 0600 鍵ファイルへ安全フォールバック
+            if (krLookup.Status == KeyringLookupStatus.ServiceUnavailable)
+            {
+                // P2-06 (v1.1.12): secret-tool CLI は導入済みでも Secret Service デーモン自体が利用できない環境
+                // （ヘッドレス / 非 GNOME・KWallet セッション等）では、既存の Secret Service / 旧 v1 暗号化
+                // ブックマークが存在しない初回保存に限って 0600 鍵ファイルへ安全フォールバックする。
+                if (HasExistingKeyringOrLegacyEncryptedBookmarks(keyDir))
+                {
+                    throw new InvalidOperationException(
+                        $"OS キーリング (Secret Service) に接続できず、既存の暗号化ブックマークが存在するためローカル鍵ファイルへの無言切替を中止しました ({krLookup.Detail})。");
+                }
+                // 初回保存として 3) の 0600 鍵ファイル生成へ安全フォールバック
+            }
+            // KeyringLookupStatus.NotInstalled / 初回 ServiceUnavailable は 0600 鍵ファイルへ安全フォールバック
         }
 
-        // 3) OS キーリング非導入環境（またはテストで無効化時）: 排他ロック内で 0600 鍵ファイルを初回生成（既存上書き禁止）
+        // 3) OS キーリング非導入／初回利用不可環境（またはテストで無効化時）: 排他ロック内で 0600 鍵ファイルを初回生成（既存上書き禁止）
         byte[] fileKey = CreatePrivateKeyFileIfAbsentLocked(keyDir);
         string fileKid = ComputeKeyId(fileKey);
         SaveMetaAtomicUnlocked(metaPath, SourceKeyFile, fileKid);
@@ -1626,6 +1641,55 @@ public sealed class UnixAesGcmSecretProtector : ISecretProtector
         if (!trimmedLine.StartsWith("attribute.", StringComparison.Ordinal)) return false;
         int eq = trimmedLine.IndexOf('=');
         return eq > "attribute.".Length;
+    }
+
+    /// <summary>
+    /// P2-06 (v1.1.12): secret-tool CLI は存在するが、D-Bus セッションまたは org.freedesktop.secrets サービス自体が
+    /// 未稼働・利用不可であるエラーと、既存キーリングのロック中／タイムアウト等のエラーを厳密に区別する。
+    /// </summary>
+    internal static bool IsSecretServiceUnavailableError(string? stdErr)
+    {
+        if (string.IsNullOrWhiteSpace(stdErr)) return false;
+        string err = stdErr;
+
+        // 既存キーリングのロック・ユーザー拒否・タイムアウトは絶対に「サービス未稼働」とみなさない
+        if (err.Contains("locked", StringComparison.OrdinalIgnoreCase) ||
+            err.Contains("unlock", StringComparison.OrdinalIgnoreCase) ||
+            err.Contains("dismissed", StringComparison.OrdinalIgnoreCase) ||
+            err.Contains("cancelled", StringComparison.OrdinalIgnoreCase) ||
+            err.Contains("canceled", StringComparison.OrdinalIgnoreCase) ||
+            err.Contains("timed out", StringComparison.OrdinalIgnoreCase) ||
+            err.Contains("timeout", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        return err.Contains("org.freedesktop.secrets was not provided", StringComparison.OrdinalIgnoreCase) ||
+               err.Contains("Cannot autolaunch D-Bus", StringComparison.OrdinalIgnoreCase) ||
+               err.Contains("Unable to autolaunch a dbus-daemon", StringComparison.OrdinalIgnoreCase) ||
+               err.Contains("ServiceUnknown", StringComparison.OrdinalIgnoreCase) ||
+               err.Contains("Cannot connect to D-Bus", StringComparison.OrdinalIgnoreCase) ||
+               err.Contains("Failed to connect to socket", StringComparison.OrdinalIgnoreCase) ||
+               err.Contains("DBUS_SESSION_BUS_ADDRESS", StringComparison.OrdinalIgnoreCase) ||
+               err.Contains("dbus-launch", StringComparison.OrdinalIgnoreCase) ||
+               err.Contains("The name is not activatable", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool HasExistingKeyringOrLegacyEncryptedBookmarks(string keyDir)
+    {
+        try
+        {
+            string bmPath = Path.Combine(keyDir, "bookmarks.json");
+            if (!File.Exists(bmPath)) return false;
+            string content = File.ReadAllText(bmPath, Encoding.UTF8);
+            return content.Contains("enc:v2:ss:", StringComparison.Ordinal) ||
+                   content.Contains(FormatPrefixV1, StringComparison.Ordinal);
+        }
+        catch
+        {
+            // 読み取り不能時は安全側（既存あり扱い）へ倒してフェイルクローズする
+            return true;
+        }
     }
 
     /// <summary>
@@ -2000,7 +2064,10 @@ public sealed class UnixAesGcmSecretProtector : ISecretProtector
         }
         if (HasRealSecretToolStdErr(searchCmd.StdErr, out string realSearchErr))
         {
-            return new KeyringLookupResult(KeyringLookupStatus.ErrorOrLocked, null, $"secret-tool search error: {realSearchErr}");
+            var status = IsSecretServiceUnavailableError(realSearchErr)
+                ? KeyringLookupStatus.ServiceUnavailable
+                : KeyringLookupStatus.ErrorOrLocked;
+            return new KeyringLookupResult(status, null, $"secret-tool search error: {realSearchErr}");
         }
 
         if (searchCmd.ExitCode == 0 && !string.IsNullOrWhiteSpace(searchCmd.StdOut))
@@ -2049,9 +2116,16 @@ public sealed class UnixAesGcmSecretProtector : ISecretProtector
         if (searchCmd.ExitCode is 0 or 1)
         {
             var legacyCheck = RunKeyringCommand("secret-tool", new[] { "lookup", "application", appAttr, "purpose", "masterkey" }, null, 3000);
-            if (!legacyCheck.Started || legacyCheck.TimedOut || HasRealSecretToolStdErr(legacyCheck.StdErr, out _))
+            if (!legacyCheck.Started || legacyCheck.TimedOut)
             {
                 return new KeyringLookupResult(KeyringLookupStatus.ErrorOrLocked, null, $"secret-tool lookup verification error: {legacyCheck.StdErr.Trim()}");
+            }
+            if (HasRealSecretToolStdErr(legacyCheck.StdErr, out string legacyRealErr))
+            {
+                var legacyStatus = IsSecretServiceUnavailableError(legacyRealErr)
+                    ? KeyringLookupStatus.ServiceUnavailable
+                    : KeyringLookupStatus.ErrorOrLocked;
+                return new KeyringLookupResult(legacyStatus, null, $"secret-tool lookup verification error: {legacyRealErr}");
             }
             string legacyHex = legacyCheck.StdOut.Trim();
             if (legacyCheck.ExitCode == 0 && !string.IsNullOrEmpty(legacyHex))
