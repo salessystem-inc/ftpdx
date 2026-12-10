@@ -1,3 +1,12 @@
+## [v1.1.17] - 2026-12-10 (P1 Security & Data-Safety Fixes: Fail-Closed Block on EncryptedOptions INIs + Eliminate Plaintext UserMail Export for Anonymous Passwords)
+
+### Security & Critical Fixes (P1)
+- **[P1-01] Blocked unsupported FFFTP full-settings-encrypted INIs (`EncryptedOptions` / `EncryptAll=1` / `CredentialCheck1` / `EncryptAllDetector`=`"1"`) at detection time (`FfftpIniMigrator.cs`, `MainForm.cs`, `MainWindow.cs`, `LocalizationManager.cs`, `lang/*.json`)**:
+  - Added `IsFullSettingsEncryptedDocument()`. `InspectIniFile` now returns `IsEncryptedAllSettings=true` with `HostCount=0`, `ImportFromIni` throws `NotSupportedException`, and both WinForms and Avalonia UIs abort immediately with clear guidance before reaching save or ReplaceAll.
+- **[P1-02] Eliminated plaintext `UserMail=` export of saved anonymous FTP passwords (`FfftpIniMigrator.cs`)**:
+  - Removed the logic that wrote `anonymous` bookmarks' saved passwords in plaintext as `UserMail=`. When exporting with encrypted passwords, any non-empty anonymous bookmark password is now always encrypted in its per-host `Password=0C...` field with `Anonymous=0` (and `Anonymous=1` with empty `Password=` only when omitted or empty).
+- **[Tests]** Updated and added regression tests for P1-01 and P1-02 in `PlatformServicesTests.cs` (406 total cases: 370 Core on 3 OSes + 36 Windows).
+
 ## [v1.1.16] - 2026-12-10 (P2 Fixes: Anonymous/Regular FTP Credentials, Legacy C:\5C-work Path, EncryptedOptions Full-Encryption INI Support & EncryptAll Consistency)
 
 ### Fixed & Improved

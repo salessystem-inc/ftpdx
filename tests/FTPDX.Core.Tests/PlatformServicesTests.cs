@@ -3191,14 +3191,14 @@ public sealed class PlatformServicesTests : IDisposable
     }
 
     [Fact]
-    public void FfftpIniMigrator_EncryptAllDetectorOne_EncryptAllEnabledIni_StillVerifiesCleanly()
+    public void FfftpIniMigrator_EncryptAllDetectorOne_EncryptAllEnabledIni_BlocksImportFailClosed()
     {
-        // P1 (v1.1.14): Official FFFTP INI with EncryptAll=1 (EncryptAllDetector decrypts to "1" + random tail)
-        // MUST also verify cleanly with the matching master password and reject wrong passwords!
+        // P1-01 (v1.1.17): When EncryptAllDetector decrypts to "1" (FFFTP full-settings encryption mode),
+        // ImportFromIni MUST abort with NotSupportedException instead of partially importing or allowing ReplaceAll!
         const string detOneCustom = "0CB1B2B3B4B5B6B7B8B9BABBBCBDBEBF00:971C65B5F3A7B05B48BA97C7DB5F96BA";
         const string passCustomJp = "0CF1F2F3F4F5F6F7F8F9FAFBFCFDFEFF00:F80C14C1E6B8A6B42144FF63B9CAEAE4781F1656B12A6DC783CD0F142F14D677";
 
-        string iniPath = Path.Combine(_tempRoot, "p1_v1114_detector_one.ini");
+        string iniPath = Path.Combine(_tempRoot, "p1_v1117_detector_one_blocked.ini");
         string content =
             "[FFFTP]\r\nVersion=5800\r\n" +
             "[FFFTP\\Options]\r\n" +
@@ -3208,10 +3208,7 @@ public sealed class PlatformServicesTests : IDisposable
             $"Password={passCustomJp}\r\n";
         File.WriteAllText(iniPath, content, new UTF8Encoding(false));
 
-        var ok = FfftpIniMigrator.ImportFromIni(iniPath, masterPassword: "MyMaster#2026");
-        Assert.Equal(1, ok.PasswordDecryptedCount);
-        Assert.Equal(0, ok.PasswordUndecryptedCount);
-        Assert.Equal("日本語パスワード58", ok.Bookmarks[0].Password);
+        Assert.Throws<NotSupportedException>(() => FfftpIniMigrator.ImportFromIni(iniPath, masterPassword: "MyMaster#2026"));
 
         var bad = FfftpIniMigrator.ImportFromIni(iniPath, masterPassword: "WrongMaster!");
         Assert.Equal(0, bad.PasswordDecryptedCount);
@@ -3384,13 +3381,19 @@ public sealed class PlatformServicesTests : IDisposable
         int encAllIdx = exported.IndexOf("EncryptAll=0", StringComparison.Ordinal);
         Assert.True(ffftpIdx >= 0 && encAllIdx > ffftpIdx && encAllIdx < optIdx);
 
-        // Tamper EncryptAll=0 -> EncryptAll=1 while detector still decrypts to "0" -> MUST reject as Mismatch!
-        string mismatchPath = Path.Combine(_tempRoot, "p201_v1116_mode_mismatch.ini");
+        // Tamper EncryptAll=0 -> EncryptAll=1 -> MUST be detected as unsupported full-settings encryption and blocked!
+        string mismatchPath = Path.Combine(_tempRoot, "p201_v1117_encryptall_one_blocked.ini");
         File.WriteAllText(mismatchPath, exported.Replace("EncryptAll=0", "EncryptAll=1"), new UTF8Encoding(false));
-        var bad = FfftpIniMigrator.ImportFromIni(mismatchPath, masterPassword: "CustomKey#16");
-        Assert.Equal(0, bad.PasswordDecryptedCount);
-        Assert.Equal(1, bad.PasswordUndecryptedCount);
-        Assert.Equal("", bad.Bookmarks[0].Password);
+        var prevBlocked = FfftpIniMigrator.InspectIniFile(mismatchPath);
+        Assert.True(prevBlocked.IsEncryptedAllSettings);
+        Assert.Equal(0, prevBlocked.HostCount);
+        Assert.Throws<NotSupportedException>(() => FfftpIniMigrator.ImportFromIni(mismatchPath, masterPassword: "CustomKey#16"));
+
+        // Wrong master password against EncryptAll=0 + EncryptAllDetector="0" MUST still reject as Mismatch (0 decrypted)!
+        var wrongMaster = FfftpIniMigrator.ImportFromIni(outPath, masterPassword: "WrongKey#99");
+        Assert.Equal(0, wrongMaster.PasswordDecryptedCount);
+        Assert.Equal(1, wrongMaster.PasswordUndecryptedCount);
+        Assert.Equal("", wrongMaster.Bookmarks[0].Password);
     }
 
     [Fact]
@@ -3454,7 +3457,12 @@ public sealed class PlatformServicesTests : IDisposable
         FfftpIniMigrator.ExportToIni(exportPath, bms, includePasswords: true, masterPassword: null, allowDefaultWeakMasterPassword: true);
         string exported = File.ReadAllText(exportPath, Encoding.UTF8).Replace("\r\n", "\n");
 
-        Assert.Contains("UserMail=primary-anon@example.org", exported);
+        // P1-02 (v1.1.17): Saved anonymous passwords MUST NEVER be written in plaintext as UserMail!
+        Assert.DoesNotContain("UserMail=", exported);
+        Assert.DoesNotContain("primary-anon@example.org", exported);
+        Assert.DoesNotContain("distinct-anon@example.net", exported);
+        Assert.DoesNotContain("RegularFtpSecret!", exported);
+
         int h0Idx = exported.IndexOf("[FFFTP\\Options\\Host0]", StringComparison.Ordinal);
         int h1Idx = exported.IndexOf("[FFFTP\\Options\\Host1]", StringComparison.Ordinal);
         int h2Idx = exported.IndexOf("[FFFTP\\Options\\Host2]", StringComparison.Ordinal);
@@ -3462,11 +3470,12 @@ public sealed class PlatformServicesTests : IDisposable
         string h1Sec = exported[h1Idx..h2Idx];
         string h2Sec = exported[h2Idx..];
 
-        // Host0 (matching UserMail): Anonymous=1 and empty Password= (so FFFTP uses UserMail)
-        Assert.Contains("Anonymous=1", h0Sec);
-        Assert.Contains("Password=\n", h0Sec);
-        // Host1 (distinct anonymous password): Anonymous=0 and encrypted Password=0C... (so FFFTP actually uses it!)
+        // Host0 & Host1 (anonymous bookmarks with saved passwords): Anonymous=0 + per-host encrypted Password=0C...
+        Assert.Contains("Anonymous=0", h0Sec);
+        Assert.Contains("UserName=anonymous", h0Sec);
+        Assert.Contains("Password=0C", h0Sec);
         Assert.Contains("Anonymous=0", h1Sec);
+        Assert.Contains("UserName=anonymous", h1Sec);
         Assert.Contains("Password=0C", h1Sec);
         // Host2 (regular ftp user): Anonymous=0 and encrypted Password=0C...
         Assert.Contains("Anonymous=0", h2Sec);
@@ -3520,88 +3529,113 @@ public sealed class PlatformServicesTests : IDisposable
     }
 
     [Fact]
-    public void FfftpIniMigrator_EncryptedOptionsIni_PlainSectionAndFullyEncryptedHosts_PreviewImportAndRejectWrongMaster()
+    public void FfftpIniMigrator_EncryptedOptionsIni_AlwaysBlocksAtDetectionTimeToPreventPartialImportOrReplaceAll()
     {
-        // P2-04 (v1.1.16):
-        // Part 1: Section-name format check (`[FFFTP\EncryptedOptions\Host0]` with plain values) -> preview=1, import=1, IsEncryptedAllSettings=true
-        string secOnlyPath = Path.Combine(_tempRoot, "p204_v1116_encryptedoptions_section.ini");
+        // P1-01 (v1.1.17): Official FFFTP v5.8 "Encrypt all settings" INI (EncryptedOptions / EncryptAll=1 / CredentialCheck1)
+        // applies per-entry transformations to strings and integers. Until full official format decoding is implemented,
+        // InspectIniFile MUST report IsEncryptedAllSettings=true with HostCount=0 AND ImportFromIni MUST throw NotSupportedException
+        // so neither WinForms nor Avalonia can ever reach BookmarkManager.ImportAtomic (merge or ReplaceAll)!
+
+        // Case 1: Official-like EncryptedOptions INI with 4 hosts whose fields are NOT direct 0C tokens (transformed strings/ints)
+        string transformedPath = Path.Combine(_tempRoot, "p101_v1117_official_transformed_encryptedoptions.ini");
         File.WriteAllText(
-            secOnlyPath,
-            "[FFFTP]\r\nVersion=5800\r\nEncryptAll=1\r\n" +
-            "[FFFTP\\EncryptedOptions]\r\nSetNum=1\r\n" +
-            "[FFFTP\\EncryptedOptions\\Host0]\r\nSet=0\r\nHostName=EncSecHost\r\nHostAdrs=sec.example.jp\r\nUserName=u\r\n",
-            new UTF8Encoding(false));
-
-        var prevSec = FfftpIniMigrator.InspectIniFile(secOnlyPath);
-        Assert.Equal(1, prevSec.HostCount);
-        Assert.True(prevSec.IsEncryptedAllSettings);
-        var impSec = FfftpIniMigrator.ImportFromIni(secOnlyPath);
-        Assert.Single(impSec.Bookmarks);
-        Assert.Equal("EncSecHost", impSec.Bookmarks[0].Name);
-
-        // Part 2: Full FFFTP v5.8 "Encrypt all settings" INI where every field under EncryptedOptions is 0C-encrypted!
-        string fullEncPath = Path.Combine(_tempRoot, "p204_v1116_full_encryptedoptions.ini");
-        string fullContent =
+            transformedPath,
             "[FFFTP]\r\n" +
             "Version=5800\r\n" +
             "EncryptAll=1\r\n" +
             "EncryptAllDetector=0C010E1B2835424F5C697683909DAAB7C4:E1541A5E7114F00AF07F0FE4969C24BD\r\n" +
+            "CredentialCheck1=ABCDEF0123456789ABCDEF0123456789ABCDEF01\r\n" +
             "[FFFTP\\EncryptedOptions]\r\n" +
-            "UserMail=0C0F1C293643505D6A7784919EABB8C5D2:B711427808E965AD34BBEC36DDC181292B02D87A6503AAED2CFE91017C17C6BC\r\n" +
-            "SetNum=3\r\n" +
-            "[FFFTP\\EncryptedOptions\\Host0]\r\n" +
-            "Set=0C03101D2A3744515E6B7885929FACB9C6:E7A1B38072F32E0F888BCA2DC437538F\r\n" +
-            "HostName=0C04111E2B3845525F6C798693A0ADBAC7:F44FE9EDBA87BF433F87CB77487839610CEC05CF2A195342FD8D8161E51EF6DE\r\n" +
-            "[FFFTP\\EncryptedOptions\\Host1]\r\n" +
-            "Set=0C05121F2C394653606D7A8794A1AEBBC8:0A7740B342CF14DEBA90A35DA4A6DBBA\r\n" +
-            "HostName=0C0613202D3A4754616E7B8895A2AFBCC9:46983619A02889A97C26A1914926BA5A95829D4F242B65DEB40757AF42320819\r\n" +
-            "HostAdrs=0C0714212E3B4855626F7C8996A3B0BDCA:4EF6F9D621A4EBCA51CC867BB94769B2\r\n" +
-            "UserName=0C0815222F3C495663707D8A97A4B1BECB:799B28B2A786D8C68ADA6DDFFB0667DA\r\n" +
-            "Password=0C091623303D4A5764717E8B98A5B2BFCC:1C2747A63C9CDFAECBBC207307702338A43351620C89D001D251F78F3CE522A0\r\n" +
-            "Port=0C0A1724313E4B5865727F8C99A6B3C0CD:BEA26E60F13C919FA27D3B4CD6E50399\r\n" +
-            "NoEncryption=0C0B1825323F4C596673808D9AA7B4C1CE:EDDB95B42D23F4820B0BE13536FE2DA4\r\n" +
-            "FTPES=0C0C192633404D5A6774818E9BA8B5C2CF:F9253D0C8915BA9096CC425810EDA3A1\r\n" +
-            "FTPIS=0C0D1A2734414E5B6875828F9CA9B6C3D0:42600840F34F7C02B7AB78958828EC73\r\n" +
-            "LocalDir=0C0E1B2835424F5C697683909DAAB7C4D1:F0ABD2BFC5E712BE8CAE2AAEC9438A108413BC78077D113CFFDF9129B7A5E058\r\n" +
-            "[FFFTP\\EncryptedOptions\\Host2]\r\n" +
-            "Set=0C101D2A3744515E6B7885929FACB9C6D3:47C81D01DBBA565FC6C238749B5A8863\r\n" +
-            "HostName=0C111E2B3845525F6C798693A0ADBAC7D4:CDC418E38CB7E39A902C322D495030E9F0352897339D88C96394AB4DF4C5FB72\r\n" +
-            "HostAdrs=0C121F2C394653606D7A8794A1AEBBC8D5:7CC40A06F58546EBAAEC3644E3917FCE1351F22C56EE5CB65FA155BD5EAD899D\r\n" +
-            "Anonymous=0C13202D3A4754616E7B8895A2AFBCC9D6:9411E77A4FE935739E5A3EC3828A1A95\r\n";
-        File.WriteAllText(fullEncPath, fullContent, new UTF8Encoding(false));
+            "SetNum=4\r\n" +
+            "[FFFTP\\EncryptedOptions\\Host0]\r\nSet=12345\r\nHostName=transformed_name_0\r\nHostAdrs=transformed_adrs_0\r\nUserName=transformed_u0\r\nPassword=transformed_p0\r\n" +
+            "[FFFTP\\EncryptedOptions\\Host1]\r\nSet=12346\r\nHostName=transformed_name_1\r\nHostAdrs=transformed_adrs_1\r\n" +
+            "[FFFTP\\EncryptedOptions\\Host2]\r\nSet=12347\r\nHostName=transformed_name_2\r\nHostAdrs=transformed_adrs_2\r\n" +
+            "[FFFTP\\EncryptedOptions\\Host3]\r\nSet=12348\r\nHostName=transformed_name_3\r\nHostAdrs=transformed_adrs_3\r\n",
+            new UTF8Encoding(false));
 
-        // Preview detects EncryptedOptions hosts & marks IsEncryptedAllSettings=true
-        var prevFull = FfftpIniMigrator.InspectIniFile(fullEncPath);
-        Assert.True(prevFull.IsEncryptedAllSettings);
-        Assert.True(prevFull.HostCount >= 2);
-        Assert.True(prevFull.EncryptedPasswordCount >= 2);
+        var prevTransformed = FfftpIniMigrator.InspectIniFile(transformedPath);
+        Assert.True(prevTransformed.IsEncryptedAllSettings);
+        Assert.Equal(0, prevTransformed.HostCount);
+        Assert.Throws<NotSupportedException>(() => FfftpIniMigrator.ImportFromIni(transformedPath, masterPassword: "FullEncMaster#58"));
+        Assert.Throws<NotSupportedException>(() => FfftpIniMigrator.ImportFromIni(transformedPath, masterPassword: null));
 
-        // Wrong master password -> 0 corrupted bookmarks added, undecrypted > 0 (triggers retry prompt safely!)
-        var badFull = FfftpIniMigrator.ImportFromIni(fullEncPath, masterPassword: "WrongMaster!");
-        Assert.Empty(badFull.Bookmarks);
-        Assert.Equal(0, badFull.PasswordDecryptedCount);
-        Assert.True(badFull.PasswordUndecryptedCount >= 2);
+        // Case 2: EncryptedOptions section WITHOUT EncryptAll=1 header -> STILL blocked!
+        string secOnlyPath = Path.Combine(_tempRoot, "p101_v1117_encryptedoptions_no_flag.ini");
+        File.WriteAllText(
+            secOnlyPath,
+            "[FFFTP]\r\nVersion=5800\r\n" +
+            "[FFFTP\\EncryptedOptions\\Host0]\r\nSet=0\r\nHostName=EncSecHost\r\nHostAdrs=sec.example.jp\r\nUserName=u\r\n",
+            new UTF8Encoding(false));
 
-        // Correct master password -> group hierarchy, Japanese host name, FTPS-only, LocalDir, password, AND encrypted UserMail for anonymous host ALL decrypt cleanly!
-        var okFull = FfftpIniMigrator.ImportFromIni(fullEncPath, masterPassword: "FullEncMaster#58", includeGroupPrefix: true);
-        Assert.Equal(2, okFull.Bookmarks.Count);
-        Assert.Equal(1, okFull.GroupSkippedCount);
-        Assert.Equal(0, okFull.PasswordUndecryptedCount);
+        var prevSec = FfftpIniMigrator.InspectIniFile(secOnlyPath);
+        Assert.True(prevSec.IsEncryptedAllSettings);
+        Assert.Equal(0, prevSec.HostCount);
+        Assert.Throws<NotSupportedException>(() => FfftpIniMigrator.ImportFromIni(secOnlyPath));
 
-        Assert.Equal("全暗号グループ / 暗号本番サーバー", okFull.Bookmarks[0].Name);
-        Assert.Equal("enc.example.jp", okFull.Bookmarks[0].Host);
-        Assert.Equal("enc_user", okFull.Bookmarks[0].User);
-        Assert.Equal("EncPass!2026日本語", okFull.Bookmarks[0].Password);
-        Assert.Equal(2121, okFull.Bookmarks[0].Port);
-        Assert.Equal(EncryptionOption.ExplicitFtps, okFull.Bookmarks[0].Encryption);
-        Assert.Equal(@"C:\Users\enc_dir", okFull.Bookmarks[0].LocalDir);
+        // Case 3: CredentialCheck1 present without EncryptedOptions section -> STILL blocked!
+        string cc1Path = Path.Combine(_tempRoot, "p101_v1117_credentialcheck1_only.ini");
+        File.WriteAllText(
+            cc1Path,
+            "[FFFTP]\r\nVersion=5800\r\nCredentialCheck1=0123456789ABCDEF0123456789ABCDEF01234567\r\n" +
+            "[FFFTP\\Options\\Host0]\r\nSet=0\r\nHostName=H0\r\nHostAdrs=h0.example.jp\r\n",
+            new UTF8Encoding(false));
 
-        Assert.Equal("暗号匿名サーバー", okFull.Bookmarks[1].Name);
-        Assert.Equal("anon-enc.example.org", okFull.Bookmarks[1].Host);
-        Assert.Equal("anonymous", okFull.Bookmarks[1].User);
-        Assert.Equal("anon-enc@example.org", okFull.Bookmarks[1].Password);
+        var prevCc1 = FfftpIniMigrator.InspectIniFile(cc1Path);
+        Assert.True(prevCc1.IsEncryptedAllSettings);
+        Assert.Equal(0, prevCc1.HostCount);
+        Assert.Throws<NotSupportedException>(() => FfftpIniMigrator.ImportFromIni(cc1Path));
     }
 
+    [Fact]
+    public void FfftpIniMigrator_ExportToIni_CustomMasterPassword_EncryptsAnonymousPasswordAndNeverEmitsPlaintextUserMail()
+    {
+        // P1-02 (v1.1.17): Exporting with "Include encrypted passwords" and a custom master password MUST encrypt
+        // anonymous bookmarks' saved passwords in their per-host Password=0C... field (never plaintext UserMail=).
+        string outEncPath = Path.Combine(_tempRoot, "p102_v1117_anon_encrypted_custom_master.ini");
+        var anonWithPass = new FtpBookmark { Name = "AnonMail", Host = "anon.example.org", Port = 21, User = "anonymous", Encryption = EncryptionOption.PlainFtp };
+        anonWithPass.Password = "secret-anon-email@example.org";
+        var anonEmpty = new FtpBookmark { Name = "AnonEmpty", Host = "anon2.example.org", Port = 21, User = "anonymous", Encryption = EncryptionOption.PlainFtp };
+        anonEmpty.Password = "";
+
+        FfftpIniMigrator.ExportToIni(outEncPath, new[] { anonWithPass, anonEmpty }, includePasswords: true, masterPassword: "StrongExportKey#17");
+        string encText = File.ReadAllText(outEncPath, Encoding.UTF8).Replace("\r\n", "\n");
+
+        Assert.DoesNotContain("UserMail=", encText);
+        Assert.DoesNotContain("secret-anon-email@example.org", encText);
+
+        int h0 = encText.IndexOf("[FFFTP\\Options\\Host0]", StringComparison.Ordinal);
+        int h1 = encText.IndexOf("[FFFTP\\Options\\Host1]", StringComparison.Ordinal);
+        string h0Sec = encText[h0..h1];
+        string h1Sec = encText[h1..];
+
+        // Host0 (anonymous with password): Anonymous=0 + Password=0C... encrypted with StrongExportKey#17
+        Assert.Contains("Anonymous=0", h0Sec);
+        Assert.Contains("Password=0C", h0Sec);
+        // Host1 (anonymous with empty password): Anonymous=1 + Password= (empty)
+        Assert.Contains("Anonymous=1", h1Sec);
+        Assert.Contains("Password=\n", h1Sec);
+
+        // Wrong master MUST NOT decrypt Host0; right master MUST restore exact anonymous password!
+        var wrong = FfftpIniMigrator.ImportFromIni(outEncPath, masterPassword: "WrongExportKey!");
+        Assert.Equal(1, wrong.PasswordUndecryptedCount);
+        Assert.Equal("", wrong.Bookmarks[0].Password);
+
+        var ok = FfftpIniMigrator.ImportFromIni(outEncPath, masterPassword: "StrongExportKey#17");
+        Assert.Equal(0, ok.PasswordUndecryptedCount);
+        Assert.Equal(1, ok.PasswordDecryptedCount);
+        Assert.Equal("anonymous", ok.Bookmarks[0].User);
+        Assert.Equal("secret-anon-email@example.org", ok.Bookmarks[0].Password);
+        Assert.Equal("anonymous", ok.Bookmarks[1].User);
+        Assert.Equal("", ok.Bookmarks[1].Password);
+
+        // Export with includePasswords: false -> NO passwords, NO UserMail, Anonymous=1 for both
+        string outNoPassPath = Path.Combine(_tempRoot, "p102_v1117_anon_nopass.ini");
+        FfftpIniMigrator.ExportToIni(outNoPassPath, new[] { anonWithPass, anonEmpty }, includePasswords: false);
+        string noPassText = File.ReadAllText(outNoPassPath, Encoding.UTF8);
+        Assert.DoesNotContain("UserMail=", noPassText);
+        Assert.DoesNotContain("secret-anon-email@example.org", noPassText);
+        Assert.DoesNotContain("Password=0C", noPassText);
+    }
     [Fact]
     public void FfftpIniMigrator_AnonymousDefaultHostInheritance_HonorsExplicitHostUserOverride()
     {

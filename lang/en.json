@@ -2,7 +2,7 @@
   "code": "en",
   "name": "English",
   "author": "salessystem-inc",
-  "version": "1.1.16",
+  "version": "1.1.17",
   "strings": {
     "app.title": "FTPDX {0} — Lightweight Resilient Parallel FTP/FTPS Client",
     "app.about_title": "About FTPDX",
@@ -456,7 +456,7 @@
     "bm.keyfile_location_notice": "Your credential encryption master key is stored in a local key file (0600 permissions) rather than the OS keyring:\n{0}\n\n* On Linux desktops, install `libsecret-tools` (`secret-tool`) to use the OS Secret Service keyring.",
     "bm.keyfile_location_log": "Credential master key is using local key file: {0}",
     "ini.undecrypted_confirm_save": "Could not decrypt passwords for {0} host(s):\n{1}\n\nDo you want to continue importing?\n- Same-name bookmarks with identical connection targets (host/port/user/encryption) are kept intact.\n- Same-name rows pointing to a different connection target are imported separately with empty passwords so existing credentials are never sent to another server.\n\nChoose No to cancel without modifying your bookmarks.",
-    "ini.no_hosts_encrypted_all": "This INI file uses FFFTP's 'Encrypt all settings' format (EncryptedOptions), but no importable host entries were found.",
+    "ini.no_hosts_encrypted_all": "This INI file was saved with FFFTP's 'Encrypt all settings with master password' mode (EncryptedOptions / EncryptAll=1), which is not currently supported by FTPDX.\n\nImport was aborted without modifying your existing bookmarks.\nPlease temporarily disable 'Encrypt all settings' in FFFTP, save the INI file again, and re-import.",
     "ini.encrypted_all_abort": "Could not decrypt any host entries from this 'Encrypt all settings' (EncryptedOptions) INI because the master password did not match.\nImport was canceled without modifying your existing bookmarks."
   }
 }

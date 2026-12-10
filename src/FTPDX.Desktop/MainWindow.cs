@@ -24,7 +24,7 @@ namespace FTPDX.Desktop;
 
 public sealed class MainWindow : Window
 {
-    private const string AppVersion = "1.1.16";
+    private const string AppVersion = "1.1.17";
 
     private readonly FtpTransferEngine _engine = new();
     private readonly AppSettings _settings;
@@ -2210,10 +2210,17 @@ public sealed class MainWindow : Window
             return;
         }
 
+        // P1-01 (v1.1.17): FFFTP の全設定暗号化 INI (EncryptedOptions / EncryptAll=1) は検出時点で確実に中止し、保存・全置換へ進ませない
+        if (preview.IsEncryptedAllSettings)
+        {
+            EnqueueLog("INI import blocked: unsupported FFFTP EncryptedOptions / EncryptAll=1 INI detected.");
+            await DesktopDialogs.ShowMessageAsync(this, T("ini.no_hosts_title"), T("ini.no_hosts_encrypted_all"), _theme);
+            return;
+        }
+
         if (preview.HostCount == 0)
         {
-            string noHostMsg = preview.IsEncryptedAllSettings ? T("ini.no_hosts_encrypted_all") : T("ini.no_hosts");
-            await DesktopDialogs.ShowMessageAsync(this, T("ini.no_hosts_title"), noHostMsg, _theme);
+            await DesktopDialogs.ShowMessageAsync(this, T("ini.no_hosts_title"), T("ini.no_hosts"), _theme);
             return;
         }
 

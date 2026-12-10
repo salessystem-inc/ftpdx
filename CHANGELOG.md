@@ -1,3 +1,14 @@
+## [v1.1.17] - 2026-12-10 (P1 全件修正: 全設定暗号化 INI の誤取り込み・全置換防止 + 匿名 FTP パスワード平文 UserMail 出力の完全廃止)
+
+### Security & Critical Fixes (P1: 2件修正)
+- **【P1-01】FFFTP の全設定暗号化 INI (`EncryptedOptions` / `EncryptAll=1` / `CredentialCheck1` / `EncryptAllDetector`=`"1"`) を検出時点で安全中止するよう修正 (`FfftpIniMigrator.cs`, `MainForm.cs`, `MainWindow.cs`, `LocalizationManager.cs`, `lang/*.json`)**:
+  - `IsFullSettingsEncryptedDocument()` を新設し、全設定暗号化形式を検出した場合は `InspectIniFile` が `IsEncryptedAllSettings=true`・`HostCount=0` を返し、`ImportFromIni` も `NotSupportedException` を送出して即座に中止するよう変更。
+  - Windows 版（`MainForm.cs`）・Avalonia 版（`MainWindow.cs`）の双方で、検出時点で未対応形式である旨と FFFTP 側での一時解除手順を案内して終了することで、不完全な復号結果による保存・全置換（既存ブックマーク喪失）経路を完全に遮断。
+- **【P1-02】「パスワードを暗号化して含める」INI 出力で匿名 FTP のパスワードが平文 `UserMail` へ出力される問題を根絶 (`src/FTPDX.Core/FfftpIniMigrator.cs`)**:
+  - `ExportToIni` からブックマークのパスワードを平文 `UserMail=` へ書き出す処理を全面廃止。
+  - パスワードを暗号化して含める場合、ユーザー名が `anonymous` のブックマークであっても保存済みパスワードが存在すれば **`Anonymous=0`＋ホスト個別の暗号化 `Password=0C...`** として出力（平文漏洩をゼロにしつつ、FFFTP 読込時および FTPDX 再取り込み時の双方でログイン情報を保持）。パスワード除外時または空欄時のみ `Anonymous=1`・`Password=` とする。
+- **【自動回帰テスト拡充】P1-01（変換済み `EncryptedOptions` 4 ホスト・`EncryptAll=1`・`CredentialCheck1`・`EncryptAllDetector`=`"1"` の全経路検出＆`NotSupportedException` 中止）および P1-02（独自マスターパスワード含む匿名 FTP パスワードの非平文化・`UserMail=` 非出力・暗号化往復）を検証するテストを更新・追加（計 406 実行ケース：3 OS Core 370 ケース ＋ Windows 36 ケース）**。
+
 ## [v1.1.16] - 2026-12-10 (P2 修正: 匿名/通常FTPログイン情報整合・旧版 C:\5C-work 保護・全設定暗号化 EncryptedOptions 対応・EncryptAll=0 整合検証)
 
 ### Fixed & Improved

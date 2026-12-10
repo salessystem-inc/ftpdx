@@ -2,7 +2,7 @@
   "code": "ja",
   "name": "日本語",
   "author": "salessystem-inc",
-  "version": "1.1.16",
+  "version": "1.1.17",
   "strings": {
     "app.title": "FTPDX {0} — 軽量・高耐久 並列FTP/FTPSクライアント",
     "app.about_title": "FTPDX バージョン情報",
@@ -456,7 +456,7 @@
     "bm.keyfile_location_notice": "認証情報の暗号化マスター鍵は OS キーリングではなくローカル鍵ファイル (0600 権限) に保存されています:\n{0}\n\n※Linux デスクトップで OS キーリング (Secret Service) を使用する場合は `libsecret-tools` (`secret-tool`) を導入してください。",
     "bm.keyfile_location_log": "認証情報マスター鍵はローカル鍵ファイルを使用中です: {0}",
     "ini.undecrypted_confirm_save": "{0} 件のホストのパスワードを復号できませんでした:\n{1}\n\nこのまま取り込みを続行しますか？\n・接続先（ホスト／ポート／ユーザー／暗号化）が一致する同名ブックマークは既存レコードごと保護されます。\n・接続先が異なる同名行は既存レコードを保護したまま認証情報空欄の別ブックマークとして登録されます。\n\n「いいえ」を選ぶとブックマークを変更せずに中止します。",
-    "ini.no_hosts_encrypted_all": "FFFTP の「全設定を暗号化する」モード (EncryptedOptions) の INI ファイルですが、取り込み可能なホスト設定を検出できませんでした。",
+    "ini.no_hosts_encrypted_all": "この INI ファイルは FFFTP の「マスターパスワードで全設定を暗号化する」形式 (EncryptedOptions / EncryptAll=1) で保存されているため、現在の FTPDX では取り込めません。\n\n既存のブックマークを保護するため取り込みを中止しました。\nFFFTP 側で「マスターパスワードで全設定を暗号化する」を一時的にオフにして INI を再保存してから取り込んでください。",
     "ini.encrypted_all_abort": "全設定暗号化 INI (EncryptedOptions) のマスターパスワードが一致しなかったため、ホスト設定を 1 件も復号できませんでした。\n既存のブックマークは変更せずに取り込みを中止しました。"
   }
 }
