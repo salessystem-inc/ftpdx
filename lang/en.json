@@ -2,7 +2,7 @@
   "code": "en",
   "name": "English",
   "author": "salessystem-inc",
-  "version": "1.1.18",
+  "version": "1.1.19",
   "strings": {
     "app.title": "FTPDX {0} — Lightweight Resilient Parallel FTP/FTPS Client",
     "app.about_title": "About FTPDX",
@@ -457,6 +457,8 @@
     "bm.keyfile_location_log": "Credential master key is using local key file: {0}",
     "ini.undecrypted_confirm_save": "Could not decrypt passwords for {0} host(s):\n{1}\n\nDo you want to continue importing?\n- Same-name bookmarks with identical connection targets (host/port/user/encryption) are kept intact.\n- Same-name rows pointing to a different connection target are imported separately with empty passwords so existing credentials are never sent to another server.\n\nChoose No to cancel without modifying your bookmarks.",
     "ini.no_hosts_encrypted_all": "This INI file was saved with FFFTP's 'Encrypt all settings with master password' mode (EncryptedOptions / EncryptAll=1), which is not currently supported by FTPDX.\n\nImport was aborted without modifying your existing bookmarks.\nPlease temporarily disable 'Encrypt all settings' in FFFTP, save the INI file again, and re-import.",
-    "ini.encrypted_all_abort": "Could not decrypt any host entries from this 'Encrypt all settings' (EncryptedOptions) INI because the master password did not match.\nImport was canceled without modifying your existing bookmarks."
+    "ini.encrypted_all_abort": "Could not decrypt any host entries from this 'Encrypt all settings' (EncryptedOptions) INI because the master password did not match.\nImport was canceled without modifying your existing bookmarks.",
+    "ini.dlg_export_master_edge_space": "FFFTP's standard password dialog trims leading and trailing ASCII spaces, so a master password starting or ending with an ASCII space cannot be restored in FFFTP.\nPlease remove leading/trailing spaces and try again.",
+    "ini.dlg_export_master_too_long": "FFFTP's standard password dialog supports up to 128 UTF-8 bytes for the master password (current input: {0} bytes).\nPlease enter a master password within 128 UTF-8 bytes."
   }
 }

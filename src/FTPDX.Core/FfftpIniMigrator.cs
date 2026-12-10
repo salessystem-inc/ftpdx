@@ -37,7 +37,34 @@ public record IniImportResult(
 public static class FfftpIniMigrator
 {
     public const string DefaultMasterPassword = "DefaultPassword";
-    private const string GeneratorVersion = "1.1.18";
+    public const int MaxFfftpMasterPasswordUtf8Bytes = 128;
+    private const string GeneratorVersion = "1.1.19";
+
+    public enum ExportMasterPasswordValidationError
+    {
+        None = 0,
+        LeadingOrTrailingAsciiSpace = 1,
+        ExceedsMaxUtf8Bytes = 2
+    }
+
+    /// <summary>
+    /// P2-02 (v1.1.19): FFFTP v5.8 の標準マスターパスワード入力画面でそのまま復元できる条件を検証する。
+    /// ・先頭または末尾の半角空白 (' ') は FFFTP 標準入力で除去されるため不可。
+    /// ・内部鍵として使われる UTF-8 表現の上限は 128 バイト (PASSWORD_LEN) までのため 129 バイト以上は不可。
+    /// </summary>
+    public static ExportMasterPasswordValidationError ValidateExportMasterPassword(string? masterPassword)
+    {
+        if (string.IsNullOrEmpty(masterPassword)) return ExportMasterPasswordValidationError.None;
+        if (masterPassword[0] == ' ' || masterPassword[^1] == ' ')
+        {
+            return ExportMasterPasswordValidationError.LeadingOrTrailingAsciiSpace;
+        }
+        if (Encoding.UTF8.GetByteCount(masterPassword) > MaxFfftpMasterPasswordUtf8Bytes)
+        {
+            return ExportMasterPasswordValidationError.ExceedsMaxUtf8Bytes;
+        }
+        return ExportMasterPasswordValidationError.None;
+    }
     private const long MaxIniFileBytes = 10 * 1024 * 1024; // 10MB
 
     // P1 (v1.1.12): FFFTP Ver.1.98b〜v5.8 公式 0C (AES-256-CBC) 鍵導出用 16 バイトソルト（余分な空白なし）
@@ -371,10 +398,34 @@ public static class FfftpIniMigrator
         string? masterPassword = null,
         bool allowDefaultWeakMasterPassword = false)
     {
-        if (includePasswords && string.IsNullOrEmpty(masterPassword) && !allowDefaultWeakMasterPassword)
+        if (includePasswords)
         {
-            throw new InvalidOperationException(
-                "パスワードを含めて INI 出力する場合は、任意のマスターパスワードを設定するか、明示的に FFFTP 既定鍵互換モードを選択してください。");
+            if (string.IsNullOrEmpty(masterPassword))
+            {
+                if (!allowDefaultWeakMasterPassword)
+                {
+                    throw new InvalidOperationException(
+                        "パスワードを含めて INI 出力する場合は、任意のマスターパスワードを設定するか、明示的に FFFTP 既定鍵互換モードを選択してください。");
+                }
+            }
+            else
+            {
+                // P2-02 (v1.1.19): FFFTP 標準画面で復元不能なマスターパスワード（前後半角空白 / UTF-8 128バイト超）を出力前に拒否
+                var pwErr = ValidateExportMasterPassword(masterPassword);
+                if (pwErr == ExportMasterPasswordValidationError.LeadingOrTrailingAsciiSpace)
+                {
+                    throw new ArgumentException(
+                        "FFFTP の標準画面はマスターパスワード前後の半角空白を除去するため、先頭または末尾に半角空白を含むマスターパスワードは FFFTP 互換 INI へ出力できません。",
+                        nameof(masterPassword));
+                }
+                if (pwErr == ExportMasterPasswordValidationError.ExceedsMaxUtf8Bytes)
+                {
+                    int actualBytes = Encoding.UTF8.GetByteCount(masterPassword);
+                    throw new ArgumentException(
+                        $"FFFTP の標準画面で復元できるマスターパスワードの上限は UTF-8 で {MaxFfftpMasterPasswordUtf8Bytes} バイトまでです（入力値: {actualBytes} バイト）。128 バイト以内に収めてください。",
+                        nameof(masterPassword));
+                }
+            }
         }
 
         var exportable = new List<FtpBookmark>(bookmarks.Count);
@@ -398,7 +449,9 @@ public static class FfftpIniMigrator
                 "FFFTP 互換 INI 形式で出力できる FTP / FTPS ブックマークがありません（SFTP / WebDAV / Amazon S3 の移行には bookmarks.json をご利用ください）。");
         }
 
-        string effectiveMaster = string.IsNullOrEmpty(masterPassword)
+        // P2-03 (v1.1.19): パスワードを除外する場合は入力欄等から渡された独自マスターを必ず無視し、
+        // FFFTP の初期鍵 (DefaultPassword) でヘッダー確認値を出力して共有用 INI を初期状態で開けるようにする。
+        string effectiveMaster = (!includePasswords || string.IsNullOrEmpty(masterPassword))
             ? DefaultMasterPassword
             : masterPassword;
 
@@ -1222,24 +1275,44 @@ public static class FfftpIniMigrator
     }
 
     /// <summary>
-    /// P2-01 (v1.1.18): FFFTP v5.8 公式のマスターパスワード確認値 (CredentialCheck) を算出する。
-    /// アルゴリズム: SHA-1(Encoding(masterPassword) || 0x00 || BigEndianUInt32(CredentialSalt)) の
-    /// 20 バイトを上位・下位ニブルごとに '@' (0x40) 〜 'O' (0x4F) の 40 文字へ符号化する。
+    /// P2-01 (v1.1.18 / v1.1.19): FFFTP v5.8 公式のマスターパスワード確認値 (CredentialCheck) を算出する。
+    /// ・CredentialSalt が指定されている場合 (0 を含む): SHA-1(Encoding(masterPassword) || 0x00 || BigEndianUInt32(CredentialSalt))
+    /// ・CredentialSalt が省略されている場合 (null): ソルト 4 バイトを付けず SHA-1(Encoding(masterPassword) [|| 0x00])
+    /// 生成された 20 バイトを上位・下位ニブルごとに '@' (0x40) 〜 'O' (0x4F) の 40 文字へ符号化する。
     /// </summary>
-    internal static string ComputeOfficialCredentialCheck(string masterPassword, uint credentialSalt, bool useUtf8 = true)
+    internal static string ComputeOfficialCredentialCheck(
+        string masterPassword,
+        uint? credentialSalt,
+        bool useUtf8 = true,
+        bool includeNulWhenUnsalted = true)
     {
         string keyPass = string.IsNullOrEmpty(masterPassword) ? DefaultMasterPassword : masterPassword;
         byte[] pwBytes = useUtf8
             ? Encoding.UTF8.GetBytes(keyPass)
             : Encoding.GetEncoding(932).GetBytes(keyPass);
 
-        byte[] input = new byte[pwBytes.Length + 1 + 4];
-        Buffer.BlockCopy(pwBytes, 0, input, 0, pwBytes.Length);
-        input[pwBytes.Length] = 0;
-        input[pwBytes.Length + 1] = (byte)(credentialSalt >> 24);
-        input[pwBytes.Length + 2] = (byte)(credentialSalt >> 16);
-        input[pwBytes.Length + 3] = (byte)(credentialSalt >> 8);
-        input[pwBytes.Length + 4] = (byte)(credentialSalt & 0xFF);
+        byte[] input;
+        if (credentialSalt.HasValue)
+        {
+            uint s = credentialSalt.Value;
+            input = new byte[pwBytes.Length + 1 + 4];
+            Buffer.BlockCopy(pwBytes, 0, input, 0, pwBytes.Length);
+            input[pwBytes.Length] = 0;
+            input[pwBytes.Length + 1] = (byte)(s >> 24);
+            input[pwBytes.Length + 2] = (byte)(s >> 16);
+            input[pwBytes.Length + 3] = (byte)(s >> 8);
+            input[pwBytes.Length + 4] = (byte)(s & 0xFF);
+        }
+        else if (includeNulWhenUnsalted)
+        {
+            input = new byte[pwBytes.Length + 1];
+            Buffer.BlockCopy(pwBytes, 0, input, 0, pwBytes.Length);
+            input[pwBytes.Length] = 0;
+        }
+        else
+        {
+            input = pwBytes;
+        }
 
         byte[] hash = SHA1.HashData(input);
         char[] chars = new char[40];
@@ -1264,50 +1337,77 @@ public static class FfftpIniMigrator
         return true;
     }
 
-    internal static uint ParseCredentialSaltUInt32(string? rawSalt)
+    /// <summary>
+    /// P2-01 (v1.1.19): CredentialSalt の「省略 (null)」と「明示値 0 (0u)」および「不正文字列 (false)」を厳密区別して解析する。
+    /// </summary>
+    internal static bool TryParseCredentialSalt(string? rawSalt, out uint? salt)
     {
-        if (string.IsNullOrWhiteSpace(rawSalt)) return 0;
+        if (string.IsNullOrWhiteSpace(rawSalt))
+        {
+            salt = null;
+            return true;
+        }
         string s = rawSalt.Trim();
         if (uint.TryParse(s, NumberStyles.Integer, CultureInfo.InvariantCulture, out uint uval))
-            return uval;
+        {
+            salt = uval;
+            return true;
+        }
         if (int.TryParse(s, NumberStyles.Integer, CultureInfo.InvariantCulture, out int ival))
-            return unchecked((uint)ival);
+        {
+            salt = unchecked((uint)ival);
+            return true;
+        }
         if (s.StartsWith("0x", StringComparison.OrdinalIgnoreCase) &&
             uint.TryParse(s[2..], NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out uint hval))
-            return hval;
-        return 0;
+        {
+            salt = hval;
+            return true;
+        }
+        salt = null;
+        return false;
     }
+
+    internal static uint ParseCredentialSaltUInt32(string? rawSalt)
+        => TryParseCredentialSalt(rawSalt, out uint? parsed) && parsed.HasValue ? parsed.Value : 0u;
 
     internal static bool VerifyOfficialCredentialCheck(
         string expectedCredentialCheck,
         string masterPassword,
-        uint credentialSalt,
+        uint? credentialSalt,
         bool preferUtf8 = true)
     {
         if (!IsOfficialCredentialCheckFormat(expectedCredentialCheck)) return false;
         string target = expectedCredentialCheck.Trim();
         byte[] targetBytes = Encoding.ASCII.GetBytes(target);
 
-        string utf8Hash = ComputeOfficialCredentialCheck(masterPassword, credentialSalt, useUtf8: true);
-        if (CryptographicOperations.FixedTimeEquals(Encoding.ASCII.GetBytes(utf8Hash), targetBytes))
+        bool Matches(bool useUtf8, bool includeNulWhenUnsalted)
         {
-            return true;
+            string computed = ComputeOfficialCredentialCheck(masterPassword, credentialSalt, useUtf8, includeNulWhenUnsalted);
+            return CryptographicOperations.FixedTimeEquals(Encoding.ASCII.GetBytes(computed), targetBytes);
         }
 
+        if (credentialSalt.HasValue)
+        {
+            // 明示ソルトあり（0 を含む）: 必ず 4 バイトソルト付きハッシュのみを厳格照合
+            if (Matches(useUtf8: true, includeNulWhenUnsalted: true)) return true;
+            if (!preferUtf8 && Matches(useUtf8: false, includeNulWhenUnsalted: true)) return true;
+            return false;
+        }
+
+        // P2-01 (v1.1.19): CredentialSalt 省略時（ソルトなし）: ソルト 4 バイトを付けないハッシュのみを照合
+        if (Matches(useUtf8: true, includeNulWhenUnsalted: true)) return true;
+        if (Matches(useUtf8: true, includeNulWhenUnsalted: false)) return true;
         if (!preferUtf8)
         {
-            string cp932Hash = ComputeOfficialCredentialCheck(masterPassword, credentialSalt, useUtf8: false);
-            if (CryptographicOperations.FixedTimeEquals(Encoding.ASCII.GetBytes(cp932Hash), targetBytes))
-            {
-                return true;
-            }
+            if (Matches(useUtf8: false, includeNulWhenUnsalted: true)) return true;
+            if (Matches(useUtf8: false, includeNulWhenUnsalted: false)) return true;
         }
-
         return false;
     }
 
     /// <summary>
-    /// P2-01 (v1.1.18): [FFFTP] / [FFFTP\Options] の公式 CredentialCheck (40文字ハッシュ ＋ CredentialSalt)
+    /// P2-01 (v1.1.18 / v1.1.19): [FFFTP] / [FFFTP\Options] の公式 CredentialCheck (40文字ハッシュ ＋ 任意の CredentialSalt)
     /// および EncryptAllDetector（公式は通常時 "0"、全暗号化時 "1"）を厳格照合し、
     /// [FFFTP] に EncryptAll が明記されている場合は復号値との整合（0/1 一致）も検証する。
     /// </summary>
@@ -1318,7 +1418,7 @@ public static class FfftpIniMigrator
     {
         bool sawVerifier = false;
 
-        // 1. 公式 FFFTP の CredentialCheck (40文字 '@'..'O' ハッシュ ＋ CredentialSalt) を最優先で厳格照合
+        // 1. 公式 FFFTP の CredentialCheck (40文字 '@'..'O' ハッシュ ＋ 任意 CredentialSalt) を最優先で厳格照合
         foreach (var section in new[] { doc.RootSection, doc.OptionsSection })
         {
             if (!section.TryGetValue("CredentialCheck", out string? rawCheck) || string.IsNullOrWhiteSpace(rawCheck))
@@ -1329,10 +1429,15 @@ public static class FfftpIniMigrator
 
             if (IsOfficialCredentialCheckFormat(trimmedCheck))
             {
-                string rawSalt = GetVal(section, "CredentialSalt");
-                if (string.IsNullOrWhiteSpace(rawSalt)) rawSalt = GetVal(doc.RootSection, "CredentialSalt");
-                if (string.IsNullOrWhiteSpace(rawSalt)) rawSalt = GetVal(doc.OptionsSection, "CredentialSalt");
-                uint salt = ParseCredentialSaltUInt32(rawSalt);
+                string? rawSalt = null;
+                if (section.TryGetValue("CredentialSalt", out string? s1) && !string.IsNullOrWhiteSpace(s1)) rawSalt = s1;
+                else if (doc.RootSection.TryGetValue("CredentialSalt", out string? s2) && !string.IsNullOrWhiteSpace(s2)) rawSalt = s2;
+                else if (doc.OptionsSection.TryGetValue("CredentialSalt", out string? s3) && !string.IsNullOrWhiteSpace(s3)) rawSalt = s3;
+
+                if (!TryParseCredentialSalt(rawSalt, out uint? salt))
+                {
+                    return HeaderMasterPasswordStatus.Mismatch;
+                }
 
                 if (!VerifyOfficialCredentialCheck(trimmedCheck, effectiveMaster, salt, preferUtf8))
                 {

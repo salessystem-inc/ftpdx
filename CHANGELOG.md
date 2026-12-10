@@ -1,3 +1,16 @@
+## [v1.1.19] - 2026-12-11 (P2 全 3 件修正: CredentialSalt 省略と明示 0 の厳密区別・FFFTP 標準画面のマスター入力検証・パスワード除外時の独自マスター無視)
+
+### Fixed & Improved (P2: 全 3 件完了)
+- **【P2-01】`CredentialSalt` 省略 INI と明示値 `CredentialSalt=0` を厳密区別して照合 (`src/FTPDX.Core/FfftpIniMigrator.cs`)**:
+  - `TryParseCredentialSalt` を新設し、ソルト省略 (`null`)・明示値 `0` (`0u`)・不正文字列 (`false`) を厳密に分離。
+  - `ComputeOfficialCredentialCheck` / `VerifyOfficialCredentialCheck` で、`CredentialSalt` が省略された INI ではソルト 4 バイトを付けない公式ハッシュ（`SHA-1(UTF8(master) || 0x00)` / `SHA-1(UTF8(master))`）で照合し、明示 `CredentialSalt=0` では 4 バイトゼロソルト付きのみを照合するよう修正。
+- **【P2-02】FFFTP 標準画面で復元できないマスターパスワードの事前検証を追加 (`FfftpIniMigrator.cs`, `MainForm.cs`, `DesktopDialogs.cs`, `LocalizationManager.cs`, `lang/*.json`)**:
+  - `ValidateExportMasterPassword()`（`MaxFfftpMasterPasswordUtf8Bytes = 128`）を新設し、パスワードを含める INI 出力時に **先頭・末尾の半角空白** または **UTF-8 で 128 バイト超（例: 日本語 43 文字 = 129 バイト）** をコア (`ExportToIni`)・Windows UI・Avalonia UI のすべてで出力前に拒否するよう修正。
+- **【P2-03】パスワード除外時に入力済みの独自マスターパスワードを完全に無視 (`FfftpIniMigrator.cs`, `MainForm.cs`, `DesktopDialogs.cs`)**:
+  - `ExportToIni` で `includePasswords == false` の場合は渡された独自マスターを無視して既定鍵（`DefaultPassword`）で `CredentialCheck` / `EncryptAllDetector` を生成するよう修正。
+  - Windows 版（`MainForm.cs`）・Avalonia 版（`DesktopDialogs.cs`）の双方でも、チェックオフ時は無効化された入力欄の文字列を出力処理へ渡さないよう修正（共有用 INI を FFFTP の初期状態でそのまま開けることを確認）。
+- **【自動回帰テスト拡充】P2-01（ソルト省略 vs 明示 `0` の厳密区別と復元）・P2-02（128B 許容 / 129B 日本語・前後半角空白拒否）・P2-03（パスワード除外時の独自マスター無視と既定鍵ヘッダー検証）の 3 件の `[Fact]` テストを `PlatformServicesTests.cs` へ追加（計 411 実行ケース：3 OS Core 375 ケース ＋ Windows 36 ケース）**。
+
 ## [v1.1.18] - 2026-12-10 (P2-01 完了: FFFTP 公式マスターパスワード確認値 CredentialSalt / CredentialCheck 40文字ハッシュの双方向読み書きを完全実装)
 
 ### Fixed & Improved (P2-01 完了)

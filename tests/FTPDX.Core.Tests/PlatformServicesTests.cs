@@ -3770,5 +3770,183 @@ public sealed class PlatformServicesTests : IDisposable
         Assert.Equal(0, corruptRes.PasswordDecryptedCount);
         Assert.Equal(2, corruptRes.PasswordUndecryptedCount);
     }
+
+    [Fact]
+    public void FfftpIniMigrator_OmittedCredentialSaltVsExplicitSaltZero_AreStrictlyDistinguishedAndBothRestoreCleanly()
+    {
+        // P2-01 (v1.1.19):
+        // - Omitted CredentialSalt (null) MUST compute/verify unsalted CredentialCheck (NO 4-byte salt appended).
+        // - Explicit CredentialSalt=0 (0u) MUST compute/verify 4-byte zero-salted CredentialCheck.
+        // - They MUST NOT cross-match each other!
+        Assert.Equal("INELLBA@CFAIK@D@GNANO@LMAKDKEAJFKME@LIOD", FfftpIniMigrator.ComputeOfficialCredentialCheck("DefaultPassword", credentialSalt: null, useUtf8: true, includeNulWhenUnsalted: true));
+        Assert.Equal("@FNCBFJBDIMKCCCFENGHGNLHMLKGC@HCJONBKOEC", FfftpIniMigrator.ComputeOfficialCredentialCheck("DefaultPassword", credentialSalt: null, useUtf8: true, includeNulWhenUnsalted: false));
+        Assert.Equal("DMNHLJGBKIONA@LLDLEJGCMKK@K@CN@IKNDOD@CD", FfftpIniMigrator.ComputeOfficialCredentialCheck("DefaultPassword", credentialSalt: 0u));
+
+        Assert.True(FfftpIniMigrator.TryParseCredentialSalt(null, out uint? omittedSalt));
+        Assert.Null(omittedSalt);
+        Assert.True(FfftpIniMigrator.TryParseCredentialSalt("0", out uint? zeroSalt));
+        Assert.Equal(0u, zeroSalt);
+        Assert.False(FfftpIniMigrator.TryParseCredentialSalt("not_a_number", out _));
+
+        // Cross-match MUST fail!
+        Assert.False(FfftpIniMigrator.VerifyOfficialCredentialCheck("DMNHLJGBKIONA@LLDLEJGCMKK@K@CN@IKNDOD@CD", "DefaultPassword", credentialSalt: null));
+        Assert.False(FfftpIniMigrator.VerifyOfficialCredentialCheck("INELLBA@CFAIK@D@GNANO@LMAKDKEAJFKME@LIOD", "DefaultPassword", credentialSalt: 0u));
+        Assert.False(FfftpIniMigrator.VerifyOfficialCredentialCheck("@FNCBFJBDIMKCCCFENGHGNLHMLKGC@HCJONBKOEC", "DefaultPassword", credentialSalt: 0u));
+
+        // End-to-end INI import tests for: (1) omitted salt with NUL unsalted hash, (2) omitted salt with no-NUL unsalted hash, (3) explicit CredentialSalt=0
+        const string passCustomJp = "0CF1F2F3F4F5F6F7F8F9FAFBFCFDFEFF00:F80C14C1E6B8A6B42144FF63B9CAEAE4781F1656B12A6DC783CD0F142F14D677"; // "日本語パスワード58" with MyMaster#2026
+
+        string[] unsaltedHashes =
+        {
+            "OCNCIHLBCEGF@GIAHLG@KN@KBLGKHEBALOHNK@@D", // SHA1("MyMaster#2026\0")
+            "I@F@NIHGGJNMOFFIMOJHGJLCIHLIEEAGBCMFHEDH"  // SHA1("MyMaster#2026")
+        };
+
+        for (int i = 0; i < unsaltedHashes.Length; i++)
+        {
+            string omittedIni = Path.Combine(_tempRoot, $"p201_v1119_omitted_salt_{i}.ini");
+            File.WriteAllText(
+                omittedIni,
+                "[FFFTP]\r\n" +
+                "Version=2000\r\n" +
+                $"CredentialCheck={unsaltedHashes[i]}\r\n" +
+                "EncryptAll=0\r\n" +
+                "[FFFTP\\Options]\r\nSetNum=1\r\n" +
+                "[FFFTP\\Options\\Host0]\r\nSet=0\r\nHostName=OmittedSaltHost\r\nHostAdrs=os.example.jp\r\nUserName=u\r\n" +
+                $"Password={passCustomJp}\r\n",
+                new UTF8Encoding(false));
+
+            var ok = FfftpIniMigrator.ImportFromIni(omittedIni, masterPassword: "MyMaster#2026");
+            Assert.Equal(1, ok.PasswordDecryptedCount);
+            Assert.Equal(0, ok.PasswordUndecryptedCount);
+            Assert.Equal("日本語パスワード58", ok.Bookmarks[0].Password);
+
+            var bad = FfftpIniMigrator.ImportFromIni(omittedIni, masterPassword: "WrongMaster!");
+            Assert.Equal(0, bad.PasswordDecryptedCount);
+            Assert.Equal(1, bad.PasswordUndecryptedCount);
+            Assert.Equal("", bad.Bookmarks[0].Password);
+        }
+
+        // Explicit CredentialSalt=0 with matching 0-salted hash succeeds; mismatched unsalted hash under CredentialSalt=0 fails!
+        string explicitZeroIni = Path.Combine(_tempRoot, "p201_v1119_explicit_salt_zero.ini");
+        File.WriteAllText(
+            explicitZeroIni,
+            "[FFFTP]\r\n" +
+            "Version=2000\r\n" +
+            "CredentialSalt=0\r\n" +
+            "CredentialCheck=IGHGGOBHHKDOAMON@EEAENBOFM@BKCGIHAEMD@FI\r\n" +
+            "EncryptAll=0\r\n" +
+            "[FFFTP\\Options]\r\nSetNum=1\r\n" +
+            "[FFFTP\\Options\\Host0]\r\nSet=0\r\nHostName=ZeroSaltHost\r\nHostAdrs=zs.example.jp\r\nUserName=u\r\n" +
+            $"Password={passCustomJp}\r\n",
+            new UTF8Encoding(false));
+
+        var okZero = FfftpIniMigrator.ImportFromIni(explicitZeroIni, masterPassword: "MyMaster#2026");
+        Assert.Equal(1, okZero.PasswordDecryptedCount);
+        Assert.Equal(0, okZero.PasswordUndecryptedCount);
+        Assert.Equal("日本語パスワード58", okZero.Bookmarks[0].Password);
+
+        // Explicit CredentialSalt=0 with an UNSALTED hash MUST be rejected (strict distinction)!
+        string mismatchZeroIni = Path.Combine(_tempRoot, "p201_v1119_mismatch_salt_zero.ini");
+        File.WriteAllText(
+            mismatchZeroIni,
+            File.ReadAllText(explicitZeroIni, Encoding.UTF8).Replace("IGHGGOBHHKDOAMON@EEAENBOFM@BKCGIHAEMD@FI", unsaltedHashes[0]),
+            new UTF8Encoding(false));
+        var badMismatch = FfftpIniMigrator.ImportFromIni(mismatchZeroIni, masterPassword: "MyMaster#2026");
+        Assert.Equal(0, badMismatch.PasswordDecryptedCount);
+        Assert.Equal(1, badMismatch.PasswordUndecryptedCount);
+    }
+
+    [Fact]
+    public void FfftpIniMigrator_ExportToIni_RejectsLeadingTrailingAsciiSpacesAndOver128Utf8ByteMasterPasswords()
+    {
+        // P2-02 (v1.1.19): FFFTP v5.8 standard UI trims leading/trailing ASCII spaces and caps internal UTF-8 key at 128 bytes.
+        // ExportToIni(includePasswords: true) MUST accept 128 UTF-8 bytes & internal spaces, and reject edge spaces or 129+ UTF-8 bytes!
+        var bm = new FtpBookmark { Name = "ExportCheck", Host = "ec.example.jp", Port = 21, User = "u", Encryption = EncryptionOption.ExplicitFtps };
+        bm.Password = "HostPass#19";
+
+        string jp128Bytes = new string('あ', 42) + "ab"; // 42 * 3 + 2 = 128 UTF-8 bytes (VALID)
+        string jp129Bytes = new string('あ', 43);        // 43 * 3 = 129 UTF-8 bytes (INVALID)
+        string ascii128 = new string('A', 128);
+        string ascii129 = new string('A', 129);
+        string internalSpace = "My Master Pass";
+
+        Assert.Equal(FfftpIniMigrator.ExportMasterPasswordValidationError.None, FfftpIniMigrator.ValidateExportMasterPassword(jp128Bytes));
+        Assert.Equal(FfftpIniMigrator.ExportMasterPasswordValidationError.None, FfftpIniMigrator.ValidateExportMasterPassword(ascii128));
+        Assert.Equal(FfftpIniMigrator.ExportMasterPasswordValidationError.None, FfftpIniMigrator.ValidateExportMasterPassword(internalSpace));
+        Assert.Equal(FfftpIniMigrator.ExportMasterPasswordValidationError.ExceedsMaxUtf8Bytes, FfftpIniMigrator.ValidateExportMasterPassword(jp129Bytes));
+        Assert.Equal(FfftpIniMigrator.ExportMasterPasswordValidationError.ExceedsMaxUtf8Bytes, FfftpIniMigrator.ValidateExportMasterPassword(ascii129));
+        Assert.Equal(FfftpIniMigrator.ExportMasterPasswordValidationError.LeadingOrTrailingAsciiSpace, FfftpIniMigrator.ValidateExportMasterPassword(" LeadingSpace"));
+        Assert.Equal(FfftpIniMigrator.ExportMasterPasswordValidationError.LeadingOrTrailingAsciiSpace, FfftpIniMigrator.ValidateExportMasterPassword("TrailingSpace "));
+        Assert.Equal(FfftpIniMigrator.ExportMasterPasswordValidationError.LeadingOrTrailingAsciiSpace, FfftpIniMigrator.ValidateExportMasterPassword(" BothSides "));
+
+        // Reject 129-byte Japanese, 129-byte ASCII, leading space, trailing space
+        string rejectPath = Path.Combine(_tempRoot, "p202_v1119_should_not_exist.ini");
+        Assert.Throws<ArgumentException>(() => FfftpIniMigrator.ExportToIni(rejectPath, new[] { bm }, includePasswords: true, masterPassword: jp129Bytes));
+        Assert.Throws<ArgumentException>(() => FfftpIniMigrator.ExportToIni(rejectPath, new[] { bm }, includePasswords: true, masterPassword: ascii129));
+        Assert.Throws<ArgumentException>(() => FfftpIniMigrator.ExportToIni(rejectPath, new[] { bm }, includePasswords: true, masterPassword: " LeadingSpace"));
+        Assert.Throws<ArgumentException>(() => FfftpIniMigrator.ExportToIni(rejectPath, new[] { bm }, includePasswords: true, masterPassword: "TrailingSpace "));
+        Assert.False(File.Exists(rejectPath));
+
+        // Accept exact 128-byte Japanese master and internal space master, and verify round-trip!
+        string ok128Path = Path.Combine(_tempRoot, "p202_v1119_ok_128bytes.ini");
+        FfftpIniMigrator.ExportToIni(ok128Path, new[] { bm }, includePasswords: true, masterPassword: jp128Bytes);
+        var reimp128 = FfftpIniMigrator.ImportFromIni(ok128Path, masterPassword: jp128Bytes);
+        Assert.Equal(1, reimp128.PasswordDecryptedCount);
+        Assert.Equal("HostPass#19", reimp128.Bookmarks[0].Password);
+
+        string okSpacePath = Path.Combine(_tempRoot, "p202_v1119_ok_internal_space.ini");
+        FfftpIniMigrator.ExportToIni(okSpacePath, new[] { bm }, includePasswords: true, masterPassword: internalSpace);
+        var reimpSpace = FfftpIniMigrator.ImportFromIni(okSpacePath, masterPassword: internalSpace);
+        Assert.Equal(1, reimpSpace.PasswordDecryptedCount);
+        Assert.Equal("HostPass#19", reimpSpace.Bookmarks[0].Password);
+    }
+
+    [Fact]
+    public void FfftpIniMigrator_ExportToIni_WhenIncludePasswordsFalse_IgnoresSuppliedCustomMasterAndUsesDefaultKeyHeader()
+    {
+        // P2-03 (v1.1.19): Even if a caller passes a non-empty (or even edge-space/overlong) masterPassword
+        // while includePasswords=false, ExportToIni MUST ignore it and emit CredentialCheck + EncryptAllDetector
+        // computed with FFFTP's default key ("DefaultPassword") so FFFTP opens the shared INI without prompting!
+        var bm = new FtpBookmark { Name = "SharedSite", Host = "shared.example.jp", Port = 21, User = "deploy", Encryption = EncryptionOption.ExplicitFtps };
+        bm.Password = "MustNotBeExported!";
+
+        string sharedPath = Path.Combine(_tempRoot, "p203_v1119_nopass_ignores_stale_master.ini");
+        FfftpIniMigrator.ExportToIni(
+            sharedPath,
+            new[] { bm },
+            includePasswords: false,
+            masterPassword: " StaleCustomMasterPasswordThatShouldBeIgnored! ");
+
+        string text = File.ReadAllText(sharedPath, Encoding.UTF8).Replace("\r\n", "\n");
+        Assert.DoesNotContain("MustNotBeExported!", text);
+        Assert.Contains("Password=\n", text);
+
+        int ffftpIdx = text.IndexOf("[FFFTP]", StringComparison.Ordinal);
+        int optIdx = text.IndexOf("[FFFTP\\Options]", StringComparison.Ordinal);
+        string rootSec = text[ffftpIdx..optIdx];
+
+        string? saltLine = rootSec.Split('\n').Select(l => l.Trim()).FirstOrDefault(l => l.StartsWith("CredentialSalt=", StringComparison.Ordinal));
+        string? checkLine = rootSec.Split('\n').Select(l => l.Trim()).FirstOrDefault(l => l.StartsWith("CredentialCheck=", StringComparison.Ordinal));
+        string? detLine = rootSec.Split('\n').Select(l => l.Trim()).FirstOrDefault(l => l.StartsWith("EncryptAllDetector=0C", StringComparison.Ordinal));
+        Assert.NotNull(saltLine);
+        Assert.NotNull(checkLine);
+        Assert.NotNull(detLine);
+
+        uint salt = FfftpIniMigrator.ParseCredentialSaltUInt32(saltLine!["CredentialSalt=".Length..]);
+        string check = checkLine!["CredentialCheck=".Length..];
+        string det = detLine!["EncryptAllDetector=".Length..];
+
+        // MUST match FFFTP's DefaultPassword (NOT the stale custom master)!
+        Assert.True(FfftpIniMigrator.VerifyOfficialCredentialCheck(check, FfftpIniMigrator.DefaultMasterPassword, salt));
+        Assert.False(FfftpIniMigrator.VerifyOfficialCredentialCheck(check, " StaleCustomMasterPasswordThatShouldBeIgnored! ", salt));
+        Assert.True(FfftpIniMigrator.TryDecryptPassword(det, FfftpIniMigrator.DefaultMasterPassword, out string decDet));
+        Assert.Equal("0", decDet);
+
+        var reimp = FfftpIniMigrator.ImportFromIni(sharedPath, masterPassword: null);
+        Assert.Single(reimp.Bookmarks);
+        Assert.Equal(0, reimp.PasswordUndecryptedCount);
+        Assert.Equal("", reimp.Bookmarks[0].Password);
+    }
 }
 

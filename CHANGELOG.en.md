@@ -1,3 +1,14 @@
+## [v1.1.19] - 2026-12-11 (All 3 P2 Fixes: Omitted vs Explicit-0 CredentialSalt, FFFTP Master Password Export Validation & Ignore Stale Master When Excluding Passwords)
+
+### Fixed & Improved
+- **[P2-01] Strictly distinguished omitted `CredentialSalt` (`null`) from explicit `CredentialSalt=0` (`0u`) (`FfftpIniMigrator.cs`)**:
+  - Added `TryParseCredentialSalt` and updated `ComputeOfficialCredentialCheck` / `VerifyOfficialCredentialCheck` so unsalted INIs verify without appending 4 zero salt bytes while explicit `CredentialSalt=0` requires the 4-byte zero salt.
+- **[P2-02] Validated export master passwords against FFFTP's standard UI rules before writing (`FfftpIniMigrator.cs`, `MainForm.cs`, `DesktopDialogs.cs`, `LocalizationManager.cs`, `lang/*.json`)**:
+  - Added `ValidateExportMasterPassword()` enforcing no leading/trailing ASCII spaces and a maximum of 128 UTF-8 bytes (`MaxFfftpMasterPasswordUtf8Bytes`), enforced in both `ExportToIni` and WinForms/Avalonia dialogs.
+- **[P2-03] Ignored stale custom master passwords when `includePasswords` is disabled (`FfftpIniMigrator.cs`, `MainForm.cs`, `DesktopDialogs.cs`)**:
+  - Forced `DefaultMasterPassword` in `ExportToIni` whenever `includePasswords == false` and cleared disabled master input values in both UIs so password-free shared INIs always open cleanly under FFFTP's default key.
+- **[Tests]** Added 3 `[Fact]` tests in `PlatformServicesTests.cs` covering P2-01, P2-02, and P2-03 (411 total cases: 375 Core on 3 OSes + 36 Windows).
+
 ## [v1.1.18] - 2026-12-10 (P2-01 Complete: Full Official FFFTP CredentialSalt & CredentialCheck 40-Char Hash Read/Write Parity)
 
 ### Fixed & Improved

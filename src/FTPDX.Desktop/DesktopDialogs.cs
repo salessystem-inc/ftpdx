@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.IO;
 using System.Linq;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using Avalonia;
@@ -922,12 +923,16 @@ internal static class DesktopDialogs
         var txtMaster = new TextBox { PasswordChar = '●', IsEnabled = false };
         var chkWeak = new CheckBox { Content = T("ini.dlg_export_weak_compat"), IsChecked = false, IsEnabled = false };
 
-        chkPass.IsCheckedChanged += (_, _) =>
+        void SyncExportPassInputs()
         {
             bool inc = chkPass.IsChecked == true;
             txtMaster.IsEnabled = inc;
-            chkWeak.IsEnabled = inc;
-        };
+            bool allowWeak = inc && string.IsNullOrEmpty(txtMaster.Text);
+            chkWeak.IsEnabled = allowWeak;
+            if (!allowWeak) chkWeak.IsChecked = false;
+        }
+        chkPass.IsCheckedChanged += (_, _) => SyncExportPassInputs();
+        txtMaster.TextChanged += (_, _) => SyncExportPassInputs();
 
         var body = new StackPanel { Spacing = 8 };
         body.Children.Add(new TextBlock { Text = T("ini.dlg_export_info", exportableCount), TextWrapping = TextWrapping.Wrap });
@@ -941,12 +946,34 @@ internal static class DesktopDialogs
         btnOk.Click += async (_, _) =>
         {
             bool inc = chkPass.IsChecked == true;
-            string master = txtMaster.Text ?? "";
-            bool weak = chkWeak.IsChecked == true;
-            if (inc && string.IsNullOrEmpty(master) && !weak)
+            // P2-03 (v1.1.19): パスワード除外時は無効化された入力欄の独自マスターを渡さない
+            string master = inc ? (txtMaster.Text ?? "") : "";
+            bool weak = inc && chkWeak.IsChecked == true;
+            if (inc)
             {
-                await ShowMessageAsync(dlg, T("ini.dlg_export_title"), T("ini.dlg_export_master_required"), theme, isError: true);
-                return;
+                if (string.IsNullOrEmpty(master))
+                {
+                    if (!weak)
+                    {
+                        await ShowMessageAsync(dlg, T("ini.dlg_export_title"), T("ini.dlg_export_master_required"), theme, isError: true);
+                        return;
+                    }
+                }
+                else
+                {
+                    // P2-02 (v1.1.19): FFFTP 標準画面で復元可能なマスターパスワード条件を事前検証
+                    var pwErr = FfftpIniMigrator.ValidateExportMasterPassword(master);
+                    if (pwErr == FfftpIniMigrator.ExportMasterPasswordValidationError.LeadingOrTrailingAsciiSpace)
+                    {
+                        await ShowMessageAsync(dlg, T("ini.dlg_export_title"), T("ini.dlg_export_master_edge_space"), theme, isError: true);
+                        return;
+                    }
+                    if (pwErr == FfftpIniMigrator.ExportMasterPasswordValidationError.ExceedsMaxUtf8Bytes)
+                    {
+                        await ShowMessageAsync(dlg, T("ini.dlg_export_title"), T("ini.dlg_export_master_too_long", Encoding.UTF8.GetByteCount(master)), theme, isError: true);
+                        return;
+                    }
+                }
             }
             dlg.Close(new IniExportDialogOptions(inc, master, weak));
         };

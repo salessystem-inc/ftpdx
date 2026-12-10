@@ -14,7 +14,7 @@
 
 **軽量・落ちない・切れない** を追求したクロスプラットフォーム並列ファイル転送クライアント（**Windows / macOS / Linux** 対応・**FTP / FTPS / SFTP / WebDAV / Amazon S3** 対応・C# / .NET 10 LTS）。
 
-- **Version**: `v1.1.18`
+- **Version**: `v1.1.19`
 - **Author**: [`salessystem-inc`](https://github.com/salessystem-inc)
 - **公式サイト (Official Website)**: https://ftpdx.jp/
 - **Repository**: https://github.com/salessystem-inc/ftpdx
@@ -30,7 +30,7 @@
 
 ---
 
-## 主な機能（v1.1.18 最新版）
+## 主な機能（v1.1.19 最新版）
 
 | 機能 | 概要 |
 |---|---|
@@ -44,7 +44,7 @@
 | **特定フォルダ一括抽出 DL** | 既定は全件転送の汎用設計。抽出 ON 時は `/` などファイル名に使えない記号で複数フォルダを指定可能（例: `data/images`）。探索リトライ＆循環保護付き。 |
 | **OS ネイティブ暗号化ブックマーク＆前方一致検索** | **Windows DPAPI**、**macOS Keychain（`Security.framework` ネイティブ API 直接連携）**、**Linux Secret Service（`libsecret`・非破壊 `key_id` 管理＋ヘッドレス 0600 鍵ファイルフォールバック）** と AES-256-GCM（鍵 ID 紐付け・旧版安全移行）で認証情報を保護。大量ブックマークの前方一致検索（`Ctrl+B` / `Cmd+B`）、初期リモートフォルダ復元にも対応。 |
 | **FFFTP 互換 INI 移行＆多言語 JSON 追加** | FFFTP の INI 設定ファイル（`ffftp.ini`）からのインポート／エクスポートに対応（マスターパスワード再入力キャンセル時の安全確認付き）。上部メニューの **地球アイコン** から日本語／English を即時切替、外部 JSON 言語ファイルの追加にも対応。 |
-| **3 OS 自動テスト＆配布・署名パイプライン** | Windows・macOS・Ubuntu で計 **408 件の自動回帰テスト**（Ubuntu 日本語ロケール＋実 Secret Service 結合テスト含む）と NuGet 高重大度脆弱性監査（`NU1903`/`NU1904` ブロック）を毎ビルド実行。Windows（Azure Artifact Signing OIDC）・macOS（Developer ID 署名・公証）パイプライン内蔵。 |
+| **3 OS 自動テスト＆配布・署名パイプライン** | Windows・macOS・Ubuntu で計 **411 件の自動回帰テスト**（Ubuntu 日本語ロケール＋実 Secret Service 結合テスト含む）と NuGet 高重大度脆弱性監査（`NU1903`/`NU1904` ブロック）を毎ビルド実行。Windows（Azure Artifact Signing OIDC）・macOS（Developer ID 署名・公証）パイプライン内蔵。 |
 
 ---
 
@@ -77,7 +77,7 @@
 2. `build.bat`（または `build_installer.bat`）をダブルクリックします（`.NET` 未導入の別 PC 向け完全単体版は `build_standalone.bat`）。
    - 実行 OS のアーキテクチャ（`x64` / `arm64` / `x86`）を自動判別し、.NET 10 SDK が未導入なら自動でインストールしたうえで、**ポータブル版 EXE とインストールセットアップ EXE の両方**を自動生成します。
 3. 用途に合わせて起動します:
-   - **インストールして使う場合**: `dist-installer\FTPDX_Setup_v1.1.18.exe`（完全単体版は `dist-installer-standalone\FTPDX_Setup_v1.1.18_standalone.exe`）
+   - **インストールして使う場合**: `dist-installer\FTPDX_Setup_v1.1.19.exe`（完全単体版は `dist-installer-standalone\FTPDX_Setup_v1.1.19_standalone.exe`）
    - **ポータブル起動する場合**: `dist\FTPDX.exe`（完全単体版は `dist-standalone\FTPDX.exe`）
 
 ### macOS / Linux（.NET 10 SDK）
@@ -89,7 +89,7 @@ dotnet run --project src/FTPDX.Desktop/FTPDX.Desktop.csproj -c Release
 ```
 
 ### GitHub Actions 自動リリース
-`v*` 形式のタグ（例: `v1.1.18`）をプッシュすると、`.github/workflows/build-and-release.yml` が自動実行され、3 OS 全テスト合格後に Windows 4 種・macOS 2 種・Linux 2 種の全 8 アセットと `SHA256SUMS.txt` が [Releases](https://github.com/salessystem-inc/ftpdx/releases) へ自動公開されます。本番コード署名（Windows: Azure Artifact Signing OIDC / macOS: Developer ID ＋ 公証）の有効化手順は [`docs/04_BUILD_AND_RELEASE_GUIDE.md`](./docs/04_BUILD_AND_RELEASE_GUIDE.md) を参照してください。
+`v*` 形式のタグ（例: `v1.1.19`）をプッシュすると、`.github/workflows/build-and-release.yml` が自動実行され、3 OS 全テスト合格後に Windows 4 種・macOS 2 種・Linux 2 種の全 8 アセットと `SHA256SUMS.txt` が [Releases](https://github.com/salessystem-inc/ftpdx/releases) へ自動公開されます。本番コード署名（Windows: Azure Artifact Signing OIDC / macOS: Developer ID ＋ 公証）の有効化手順は [`docs/04_BUILD_AND_RELEASE_GUIDE.md`](./docs/04_BUILD_AND_RELEASE_GUIDE.md) を参照してください。
 
 ---
 
