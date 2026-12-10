@@ -38,7 +38,7 @@ public static class FfftpIniMigrator
 {
     public const string DefaultMasterPassword = "DefaultPassword";
     public const int MaxFfftpMasterPasswordUtf8Bytes = 128;
-    private const string GeneratorVersion = "1.1.20";
+    private const string GeneratorVersion = "1.1.21";
 
     /// <summary>
     /// P2-01 (v1.1.20): 未入力または FFFTP の公開既定固定鍵 ("DefaultPassword") の手入力かを判定する。
@@ -1933,8 +1933,10 @@ public static class FfftpIniMigrator
         {
             foreach (byte[] key in officialKeys)
             {
-                // P2-02 (v1.1.20): マスター確認済みの公式形式では結合絵文字等の ZWJ (U+200D) / ZWNJ (U+200C) を保持する
-                if (TryDecryptAes0CRaw(key, iv, cipher, preferUtf8, allowRandomTailAfterNul: true, minBytesBeforeRandomTail: 0, out plainPassword, allowZeroWidthJoiners: true))
+                // P2-01 (v1.1.21): ヘッダーでマスター照合済みの公式形式では、厳密な UTF-8 復号・終端処理・
+                // 制御文字拒否を維持したうえで文字カテゴリの狭い許可リストを外し、出力した接続パスワード
+                // （キーキャップ絵文字 U+20E3、囲み丸 U+20DD、ZWJ/ZWNJ U+200C/U+200D、タグ絵文字等）を漏れなく復元する
+                if (TryDecryptAes0CRaw(key, iv, cipher, preferUtf8, allowRandomTailAfterNul: true, minBytesBeforeRandomTail: 0, out plainPassword, strictUnicodeCategory: false))
                 {
                     return true;
                 }
@@ -1953,7 +1955,7 @@ public static class FfftpIniMigrator
         // 2. PKCS#7 パディング形式（旧 FTPDX v0.9〜v1.1.12 エクスポート・外部 PKCS#7 互換を全鍵候補で優先検証）
         foreach (byte[] key in allKeys)
         {
-            if (TryDecryptAes0CPkcs7(key, iv, cipher, preferUtf8, out plainPassword, allowZeroWidthJoiners: trustOfficialKeyRandomTail))
+            if (TryDecryptAes0CPkcs7(key, iv, cipher, preferUtf8, out plainPassword, strictUnicodeCategory: !trustOfficialKeyRandomTail))
             {
                 return true;
             }
@@ -1990,7 +1992,7 @@ public static class FfftpIniMigrator
         bool allowRandomTailAfterNul,
         int minBytesBeforeRandomTail,
         out string plainPassword,
-        bool allowZeroWidthJoiners = false)
+        bool strictUnicodeCategory = true)
     {
         plainPassword = "";
         try
@@ -2051,7 +2053,7 @@ public static class FfftpIniMigrator
                 payload = decrypted;
             }
 
-            return TryValidateDecryptedText(payload, requireAsciiOnly: false, out plainPassword, preferUtf8, strictUnicodeCategory: true, allowZeroWidthJoiners: allowZeroWidthJoiners);
+            return TryValidateDecryptedText(payload, requireAsciiOnly: false, out plainPassword, preferUtf8, strictUnicodeCategory: strictUnicodeCategory);
         }
         catch
         {
@@ -2065,7 +2067,7 @@ public static class FfftpIniMigrator
         byte[] cipher,
         bool preferUtf8,
         out string plainPassword,
-        bool allowZeroWidthJoiners = false)
+        bool strictUnicodeCategory = true)
     {
         plainPassword = "";
         try
@@ -2107,7 +2109,7 @@ public static class FfftpIniMigrator
                 if (!tailAllZero && nulIdx < 6) return false;
             }
             byte[] trimmed = nulIdx > 0 ? decrypted[..nulIdx] : decrypted;
-            return TryValidateDecryptedText(trimmed, requireAsciiOnly: false, out plainPassword, preferUtf8, strictUnicodeCategory: true, allowZeroWidthJoiners: allowZeroWidthJoiners);
+            return TryValidateDecryptedText(trimmed, requireAsciiOnly: false, out plainPassword, preferUtf8, strictUnicodeCategory: strictUnicodeCategory);
         }
         catch
         {
@@ -2242,8 +2244,7 @@ public static class FfftpIniMigrator
         bool requireAsciiOnly,
         out string text,
         bool preferUtf8 = true,
-        bool strictUnicodeCategory = true,
-        bool allowZeroWidthJoiners = false)
+        bool strictUnicodeCategory = true)
     {
         text = "";
         if (bytes.Length == 0) return true;
@@ -2255,7 +2256,7 @@ public static class FfftpIniMigrator
             {
                 var strictUtf8 = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
                 string s = strictUtf8.GetString(bytes);
-                if (IsPlausiblePasswordString(s, requireAsciiOnly, strictUnicodeCategory, allowZeroWidthJoiners))
+                if (IsPlausiblePasswordString(s, requireAsciiOnly, strictUnicodeCategory))
                 {
                     result = s;
                     return true;
@@ -2316,11 +2317,11 @@ public static class FfftpIniMigrator
     private static bool IsPlausiblePasswordString(
         string s,
         bool requireAsciiOnly,
-        bool strictUnicodeCategory = true,
-        bool allowZeroWidthJoiners = false)
+        bool strictUnicodeCategory = true)
     {
         foreach (Rune r in s.EnumerateRunes())
         {
+            // U+FFFD および全制御文字 (ASCII C0/DEL・C1 制御文字) はマスター照合済みでも常に拒否する
             if (r.Value == 0xFFFD || Rune.IsControl(r)) return false;
             if (r.Value <= 0x7F)
             {
@@ -2330,12 +2331,6 @@ public static class FfftpIniMigrator
             if (requireAsciiOnly) return false;
             if (strictUnicodeCategory)
             {
-                // P2-02 (v1.1.20): マスター照合済みの公式形式のみ、結合絵文字や複合文字で使われる
-                // ゼロ幅非接合子 (U+200C) およびゼロ幅接合子 (U+200D) を許可する
-                if (allowZeroWidthJoiners && (r.Value == 0x200C || r.Value == 0x200D))
-                {
-                    continue;
-                }
                 var cat = Rune.GetUnicodeCategory(r);
                 bool printable = cat is
                     UnicodeCategory.UppercaseLetter or

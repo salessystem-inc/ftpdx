@@ -4064,5 +4064,82 @@ public sealed class PlatformServicesTests : IDisposable
         Assert.Equal(1, ctrlRes.PasswordUndecryptedCount);
         Assert.Equal("", ctrlRes.Bookmarks[0].Password);
     }
+
+    [Fact]
+    public void FfftpIniMigrator_VerifiedOfficialIni_PreservesKeycapEmojiEnclosingMarksAndUnicodeTagSequences_WhileRejectingControlCharsAndUnverified()
+    {
+        // P2-01 (v1.1.21):
+        // 1) Under a header-verified official INI, connection passwords containing EnclosingMark (U+20E3 keycap emojis 1️⃣/#️⃣,
+        //    U+20DD combining enclosing circle), ZWJ/ZWNJ (U+200D/U+200C), and Unicode tag flag sequences (🏴󠁧󠁢󠁥󠁮󠁧󠁿)
+        //    MUST all round-trip cleanly with exact fidelity.
+        // 2) Wrong master password MUST reject all hosts (0 decrypted).
+        // 3) Unverified standalone TryDecryptPassword MUST still keep strict Unicode category filtering (rejects U+20E3 / U+20DD).
+        // 4) Both C0 (\u0007) and C1 (\u0085) control characters MUST remain rejected even under verified headers!
+        const string pwKeycap1 = "Pass_1\uFE0F\u20E3_ok";
+        const string pwKeycapHash = "#\uFE0F\u20E3_secret";
+        const string pwEnclosingCircle = "A\u20DD_circle";
+        const string pwZwj = "\U0001F468\u200D\U0001F469\u200D\U0001F467\u200D\U0001F466";
+        const string pwZwnj = "key\u200Cword";
+        const string pwTagFlag = "flag_\U0001F3F4\U000E0067\U000E0062\U000E0065\U000E006E\U000E0067\U000E007F_end";
+
+        var bms = new List<FtpBookmark>
+        {
+            new() { Name = "Keycap1", Host = "k1.example.jp", Port = 21, User = "u1", Encryption = EncryptionOption.ExplicitFtps },
+            new() { Name = "KeycapHash", Host = "k2.example.jp", Port = 21, User = "u2", Encryption = EncryptionOption.ExplicitFtps },
+            new() { Name = "EnclosingCircle", Host = "k3.example.jp", Port = 21, User = "u3", Encryption = EncryptionOption.ExplicitFtps },
+            new() { Name = "ZwjHost", Host = "k4.example.jp", Port = 21, User = "u4", Encryption = EncryptionOption.ExplicitFtps },
+            new() { Name = "ZwnjHost", Host = "k5.example.jp", Port = 21, User = "u5", Encryption = EncryptionOption.ExplicitFtps },
+            new() { Name = "TagFlagHost", Host = "k6.example.jp", Port = 21, User = "u6", Encryption = EncryptionOption.ExplicitFtps }
+        };
+        bms[0].Password = pwKeycap1;
+        bms[1].Password = pwKeycapHash;
+        bms[2].Password = pwEnclosingCircle;
+        bms[3].Password = pwZwj;
+        bms[4].Password = pwZwnj;
+        bms[5].Password = pwTagFlag;
+
+        string outPath = Path.Combine(_tempRoot, "p201_v1121_keycap_enclosing_roundtrip.ini");
+        FfftpIniMigrator.ExportToIni(outPath, bms, includePasswords: true, masterPassword: "KeycapMaster#2026");
+
+        var ok = FfftpIniMigrator.ImportFromIni(outPath, masterPassword: "KeycapMaster#2026");
+        Assert.Equal(6, ok.Bookmarks.Count);
+        Assert.Equal(6, ok.PasswordDecryptedCount);
+        Assert.Equal(0, ok.PasswordUndecryptedCount);
+        Assert.Equal(pwKeycap1, ok.Bookmarks[0].Password);
+        Assert.Equal(pwKeycapHash, ok.Bookmarks[1].Password);
+        Assert.Equal(pwEnclosingCircle, ok.Bookmarks[2].Password);
+        Assert.Equal(pwZwj, ok.Bookmarks[3].Password);
+        Assert.Equal(pwZwnj, ok.Bookmarks[4].Password);
+        Assert.Equal(pwTagFlag, ok.Bookmarks[5].Password);
+
+        // Wrong master -> ALL 6 rejected!
+        var bad = FfftpIniMigrator.ImportFromIni(outPath, masterPassword: "WrongKeycapMaster!");
+        Assert.Equal(0, bad.PasswordDecryptedCount);
+        Assert.Equal(6, bad.PasswordUndecryptedCount);
+        Assert.All(bad.Bookmarks, b => Assert.Equal("", b.Password));
+
+        // Unverified standalone TryDecryptPassword MUST still reject EnclosingMark (U+20E3 / U+20DD)
+        string rawKeycapToken = FfftpIniMigrator.EncryptPasswordAes0C(pwKeycap1, "KeycapMaster#2026");
+        string rawCircleToken = FfftpIniMigrator.EncryptPasswordAes0C(pwEnclosingCircle, "KeycapMaster#2026");
+        Assert.False(FfftpIniMigrator.TryDecryptPassword(rawKeycapToken, "KeycapMaster#2026", out _));
+        Assert.False(FfftpIniMigrator.TryDecryptPassword(rawCircleToken, "KeycapMaster#2026", out _));
+
+        // C1 control character (U+0085 NEL) MUST remain rejected even inside a verified official INI!
+        string c1IniPath = Path.Combine(_tempRoot, "p201_v1121_c1_ctrl_rejected.ini");
+        string c1Token = FfftpIniMigrator.EncryptPasswordAes0C("bad\u0085pass", "KeycapMaster#2026");
+        string c1Check = FfftpIniMigrator.ComputeOfficialCredentialCheck("KeycapMaster#2026", 654321u);
+        File.WriteAllText(
+            c1IniPath,
+            "[FFFTP]\r\nVersion=5800\r\nCredentialSalt=654321\r\n" +
+            $"CredentialCheck={c1Check}\r\nEncryptAll=0\r\n" +
+            "[FFFTP\\Options]\r\nSetNum=1\r\n" +
+            "[FFFTP\\Options\\Host0]\r\nSet=0\r\nHostName=C1CtrlHost\r\nHostAdrs=c1.example.jp\r\nUserName=u\r\n" +
+            $"Password={c1Token}\r\n",
+            new UTF8Encoding(false));
+        var c1Res = FfftpIniMigrator.ImportFromIni(c1IniPath, masterPassword: "KeycapMaster#2026");
+        Assert.Equal(0, c1Res.PasswordDecryptedCount);
+        Assert.Equal(1, c1Res.PasswordUndecryptedCount);
+        Assert.Equal("", c1Res.Bookmarks[0].Password);
+    }
 }
 

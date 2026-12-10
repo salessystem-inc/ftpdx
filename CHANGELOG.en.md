@@ -1,3 +1,11 @@
+## [v1.1.21] - 2026-12-11 (P2-01 Fix: Unified Non-Control UTF-8 Connection Password Restoration for Header-Verified Official INIs)
+
+### Fixed & Improved
+- **[P2-01] Aligned connection-password decryption character rules with export for header-verified official FFFTP INIs (`FfftpIniMigrator.cs`)**:
+  - Scoped strictly to verified official headers (`trustOfficialKeyRandomTail == true`), passed `strictUnicodeCategory: false` while retaining strict UTF-8 decoding, NUL termination, `U+FFFD` rejection, and full C0/DEL/C1 control-character rejection (`Rune.IsControl`).
+  - Resolves restoration failures for `EnclosingMark` sequences (keycap emojis `1️⃣`/`#️⃣` `U+20E3`, combining enclosing circle `U+20DD`), `Format` sequences (`U+200C`/`U+200D`, Unicode tag flags), and any other non-control UTF-8 characters exported by FTPDX, while keeping unverified/standalone decryption strictly category-filtered.
+- **[Tests]** Added a `[Fact]` test in `PlatformServicesTests.cs` covering keycap emojis, enclosing circles, ZWJ/ZWNJ, Unicode tag flags, wrong master rejection, unverified standalone rejection, and C1 control-character rejection (414 total cases: 378 Core on 3 OSes + 36 Windows).
+
 ## [v1.1.20] - 2026-12-11 (All 2 P2 Fixes: Explicit Consent for Manual DefaultPassword Input & ZWJ/ZWNJ Connection Password Round-Trip)
 
 ### Fixed & Improved
