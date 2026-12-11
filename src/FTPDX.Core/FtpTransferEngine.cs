@@ -17,6 +17,13 @@ using FluentFTP.Exceptions;
 
 namespace FTPDX;
 
+public sealed record AutoFtpPlaintextFallbackPromptInfo(
+    string Host,
+    int Port,
+    string User,
+    string LastEncryptedMethod,
+    string EncryptedFailureReason);
+
 public record FtpConnectionInfo(
     string Host,
     int Port,
@@ -4480,8 +4487,9 @@ public class FtpTransferEngine : IAsyncDisposable
         CancellationToken ct,
         FtpEncryptionMode? lockedEncryptionMode = null,
         Func<SftpHostKeyPromptInfo, bool>? confirmSftpHostKey = null,
-        Action<string>? log = null)
-        => client.ConnectAsync(info, cachedProfile, ct, lockedEncryptionMode, confirmSftpHostKey, log);
+        Action<string>? log = null,
+        Func<AutoFtpPlaintextFallbackPromptInfo, Task<bool>>? confirmPlaintextFallback = null)
+        => client.ConnectAsync(info, cachedProfile, ct, lockedEncryptionMode, confirmSftpHostKey, log, confirmPlaintextFallback);
 
     internal readonly record struct AutoFtpAttemptCandidate(
         FtpEncryptionMode EncryptionMode,
@@ -4564,64 +4572,249 @@ public class FtpTransferEngine : IAsyncDisposable
     /// v1.1.24: 候補リストを順に試行し、「ログイン」だけでなく「フォルダ一覧の取得（データチャネル＆操作権限）」まで
     /// 実際に成功した最適な接続方式を選択する共通コア。
     /// </summary>
+    /// <summary>
+    /// P2-01 (v1.1.26): FluentFTP 52.1.0 の GetListing() が空フォルダー対応として 550 等を吸収したり
+    /// データ接続例外を内部処理して空配列を返したケースを厳密に見分け、
+    /// 正常完了した空フォルダー (226/250 または明確な空フォルダ 550) と、権限拒否 550・データ接続失敗を区別する。
+    /// </summary>
+    internal static void ValidateAutoConnectListingOutcome(
+        IReadOnlyList<(string Code, string Message)> repliesDuringListing,
+        string? lastReplyCode,
+        string? lastReplyMessage,
+        int itemCount,
+        bool isConnected)
+    {
+        if (!isConnected)
+        {
+            throw new IOException("フォルダ一覧の確認中にサーバーとの接続が切断されました。");
+        }
+
+        var replies = new List<(string Code, string Message)>();
+        if (repliesDuringListing != null && repliesDuringListing.Count > 0)
+        {
+            foreach (var r in repliesDuringListing)
+            {
+                string c = (r.Code ?? "").Trim();
+                string m = (r.Message ?? "").Trim();
+                if (!string.IsNullOrEmpty(c) || !string.IsNullOrEmpty(m))
+                {
+                    replies.Add((c, m));
+                }
+            }
+        }
+        if (replies.Count == 0)
+        {
+            string lc = (lastReplyCode ?? "").Trim();
+            string lm = (lastReplyMessage ?? "").Trim();
+            if (!string.IsNullOrEmpty(lc) || !string.IsNullOrEmpty(lm))
+            {
+                replies.Add((lc, lm));
+            }
+        }
+
+        if (replies.Count == 0)
+        {
+            throw new IOException("フォルダ一覧の完了応答をサーバーから確認できませんでした（データ接続またはコマンド応答の異常）。");
+        }
+
+        bool sawTransferComplete = false;
+        bool sawUnambiguousEmpty550 = false;
+
+        foreach (var (code, msg) in replies)
+        {
+            if (code.Length == 0) continue;
+
+            if (code[0] == '4' || code[0] == '5')
+            {
+                if (code == "550" && itemCount == 0 && IsUnambiguousEmptyDirectory550Message(msg))
+                {
+                    sawUnambiguousEmpty550 = true;
+                    continue;
+                }
+                throw new IOException($"フォルダ一覧の取得がサーバーから拒否または失敗しました ({code} {msg})。");
+            }
+
+            // RFC 959 / RFC 3659: 226 (Transfer complete / Directory send OK) または 250 (一部FTPDの一覧完了) のみ完了応答として受理。
+            // 227 (PASV) / 229 (EPSV) / 200 (TYPE/PORT) / 150 (Opening data connection) 単体では完了とみなさない。
+            if (code == "226" || code == "250")
+            {
+                sawTransferComplete = true;
+            }
+        }
+
+        if (sawTransferComplete || sawUnambiguousEmpty550)
+        {
+            return;
+        }
+
+        var last = replies[^1];
+        throw new IOException($"フォルダ一覧のデータ転送完了応答 (226/250) を確認できませんでした (最終応答: {last.Code} {last.Message})。");
+    }
+
+    internal static bool IsUnambiguousEmptyDirectory550Message(string? message)
+    {
+        if (string.IsNullOrWhiteSpace(message)) return false;
+        string m = message.Trim();
+
+        string[] rejectKeywords =
+        {
+            "permission", "denied", "access", "forbidden", "not allowed", "unauthorized",
+            "failed", "cannot", "can't", "unable", "invalid", "error", "not recognized",
+            "no such file or directory", "not found", "doesn't exist", "does not exist"
+        };
+        foreach (string rk in rejectKeywords)
+        {
+            if (m.Contains(rk, StringComparison.OrdinalIgnoreCase)) return false;
+        }
+
+        return m.Contains("no files found", StringComparison.OrdinalIgnoreCase) ||
+               m.Contains("empty directory", StringComparison.OrdinalIgnoreCase) ||
+               m.Contains("no files in directory", StringComparison.OrdinalIgnoreCase) ||
+               m.Equals("no files", StringComparison.OrdinalIgnoreCase) ||
+               m.Equals("no files.", StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// P1-01 (v1.1.26): 接続・認証フェーズ (tryConnectAndLoginAsync) と一覧取得検証フェーズ (verifyListingAsync) を
+    /// 構造的に分離した 2 段階自動選択コア。
+    /// FTPS で認証に成功した後に一覧取得で失敗した場合、以降の自動リトライは暗号化候補のみに限定し、
+    /// 平文 FTP 候補へ進む前に必ず利用者の明示確認を求める（確認未指定・拒否時は平文送信せず即中止）。
+    /// </summary>
     internal static async Task<AutoFtpAttemptCandidate> SelectWorkingAutoCandidateAsync(
         IReadOnlyList<AutoFtpAttemptCandidate> candidates,
-        Func<AutoFtpAttemptCandidate, CancellationToken, Task> tryConnectAndVerifyListingAsync,
+        Func<AutoFtpAttemptCandidate, CancellationToken, Task> tryConnectAndLoginAsync,
+        Func<AutoFtpAttemptCandidate, CancellationToken, Task> verifyListingAsync,
         CancellationToken ct,
-        Action<string>? log = null)
+        Action<string>? log = null,
+        Func<AutoFtpPlaintextFallbackPromptInfo, Task<bool>>? confirmPlaintextFallback = null,
+        FtpConnectionInfo? connectionInfoForPrompt = null)
     {
         var (_, selected) = await SelectWorkingAutoResourceAsync(
             candidates,
             async (cand, token) =>
             {
-                await tryConnectAndVerifyListingAsync(cand, token);
+                await tryConnectAndLoginAsync(cand, token);
                 return cand;
             },
-            disposeFailedResourceAsync: null,
+            async (_, cand, token) => await verifyListingAsync(cand, token),
+            disposeResourceAsync: null,
             ct,
-            log);
+            log,
+            confirmPlaintextFallback,
+            connectionInfoForPrompt);
         return selected;
     }
 
-    /// <summary>
-    /// v1.1.25: 候補ごとに独立したクライアントインスタンスを生成・検証し、
-    /// 「ログイン」と「フォルダ一覧の取得（データチャネル＆操作権限）」まで実際に成功した
-    /// 真っさらな接続インスタンスと最適な接続方式を返す共通コア。
-    /// 失敗した候補のインスタンスは即座に破棄し、前の試行の TLS / 内部状態汚染を完全に防ぐ。
-    /// </summary>
     internal static async Task<(TResource Resource, AutoFtpAttemptCandidate Selected)> SelectWorkingAutoResourceAsync<TResource>(
         IReadOnlyList<AutoFtpAttemptCandidate> candidates,
-        Func<AutoFtpAttemptCandidate, CancellationToken, Task<TResource>> tryConnectAndVerifyListingAsync,
-        Func<TResource, Task>? disposeFailedResourceAsync,
+        Func<AutoFtpAttemptCandidate, CancellationToken, Task<TResource>> tryConnectAndLoginAsync,
+        Func<TResource, AutoFtpAttemptCandidate, CancellationToken, Task> verifyListingAsync,
+        Func<TResource, Task>? disposeResourceAsync,
         CancellationToken ct,
-        Action<string>? log = null)
+        Action<string>? log = null,
+        Func<AutoFtpPlaintextFallbackPromptInfo, Task<bool>>? confirmPlaintextFallback = null,
+        FtpConnectionInfo? connectionInfoForPrompt = null)
     {
         var failures = new List<string>(candidates.Count);
         Exception? lastEx = null;
+        bool encryptedAuthSucceeded = false;
+        string lastEncryptedMethod = "";
+        string lastEncryptedListingFailure = "";
+        bool plaintextFallbackConfirmed = false;
 
         foreach (var cand in candidates)
         {
             ct.ThrowIfCancellationRequested();
+
+            // P1-01 (v1.1.26): FTPS で一度でも認証に成功した後は、利用者が明示承認しない限り平文 FTP 候補へ絶対に認証情報を送らない
+            if (cand.EncryptionMode == FtpEncryptionMode.None && encryptedAuthSucceeded && !plaintextFallbackConfirmed)
+            {
+                if (confirmPlaintextFallback == null)
+                {
+                    string blockedMsg =
+                        $"FTPS ({lastEncryptedMethod}) での認証には成功しましたが、フォルダ一覧の取得に失敗しました ({lastEncryptedListingFailure})。" +
+                        "認証情報の平文送信を防ぐため、平文 FTP への自動切替を中止しました。";
+                    log?.Invoke($"[自動接続・安全停止] {blockedMsg}");
+                    throw new IOException(blockedMsg, lastEx);
+                }
+
+                var promptInfo = new AutoFtpPlaintextFallbackPromptInfo(
+                    Host: connectionInfoForPrompt?.Host ?? "",
+                    Port: connectionInfoForPrompt?.Port ?? 21,
+                    User: connectionInfoForPrompt?.User ?? "",
+                    LastEncryptedMethod: lastEncryptedMethod,
+                    EncryptedFailureReason: lastEncryptedListingFailure);
+
+                bool userApproved = await confirmPlaintextFallback(promptInfo);
+                if (!userApproved)
+                {
+                    string cancelMsg =
+                        $"FTPS ({lastEncryptedMethod}) でのフォルダ一覧取得に失敗しました ({lastEncryptedListingFailure})。" +
+                        "平文 FTP への切替が許可されなかったため接続を中止しました。";
+                    log?.Invoke($"[自動接続・中止] {cancelMsg}");
+                    throw new IOException(cancelMsg, lastEx);
+                }
+
+                plaintextFallbackConfirmed = true;
+                log?.Invoke("[自動接続] 利用者の明示承認により、平文 FTP 候補での接続検証を続行します。");
+            }
+
+            TResource resource;
             try
             {
-                TResource resource = await tryConnectAndVerifyListingAsync(cand, ct);
-                log?.Invoke($"[自動接続] 最適な接続方式を確定しました: {cand.Label}");
-                return (resource, cand);
+                resource = await tryConnectAndLoginAsync(cand, ct);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
                 throw;
             }
-            catch (Exception ex)
+            catch (Exception connectEx)
             {
-                if (cand.EncryptionMode != FtpEncryptionMode.None && IsDefinitiveFtpAuthenticationFailure(ex))
+                if (cand.EncryptionMode != FtpEncryptionMode.None && IsDefinitiveFtpAuthenticationFailure(connectEx))
                 {
                     log?.Invoke($"[自動接続] {cand.Label} で認証拒否 (530) を検出したため安全に中断しました。");
                     throw;
                 }
-                lastEx = ex;
-                failures.Add($"{cand.Label}: {ex.Message}");
-                log?.Invoke($"[自動接続] {cand.Label} では接続／一覧取得に失敗したため次候補を試行します: {ex.Message}");
+                lastEx = connectEx;
+                failures.Add($"{cand.Label}: {connectEx.Message}");
+                log?.Invoke($"[自動接続] {cand.Label} では接続に失敗したため次候補を試行します: {connectEx.Message}");
+                continue;
+            }
+
+            // ここへ到達した時点でログイン (認証) は完了済み。以降は認証後の検証フェーズ。
+            if (cand.EncryptionMode != FtpEncryptionMode.None)
+            {
+                encryptedAuthSucceeded = true;
+                lastEncryptedMethod = cand.Label;
+            }
+
+            try
+            {
+                await verifyListingAsync(resource, cand, ct);
+                log?.Invoke($"[自動接続] 最適な接続方式を確定しました: {cand.Label}");
+                return (resource, cand);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                if (disposeResourceAsync != null)
+                {
+                    try { await disposeResourceAsync(resource); } catch { }
+                }
+                throw;
+            }
+            catch (Exception listEx)
+            {
+                if (disposeResourceAsync != null)
+                {
+                    try { await disposeResourceAsync(resource); } catch { }
+                }
+                if (cand.EncryptionMode != FtpEncryptionMode.None)
+                {
+                    lastEncryptedListingFailure = listEx.Message;
+                }
+                lastEx = listEx;
+                failures.Add($"{cand.Label} (一覧検証): {listEx.Message}");
+                log?.Invoke($"[自動接続] {cand.Label} はログイン後の一覧取得に失敗しました: {listEx.Message}");
             }
         }
 
@@ -4635,10 +4828,11 @@ public class FtpTransferEngine : IAsyncDisposable
         FtpProfile? cachedProfile,
         CancellationToken ct,
         FtpEncryptionMode? lockedEncryptionMode = null,
-        Action<string>? log = null)
+        Action<string>? log = null,
+        Func<AutoFtpPlaintextFallbackPromptInfo, Task<bool>>? confirmPlaintextFallback = null)
     {
         var (activeClient, profile) = await ConnectRawFtpClientWithFreshAutoAsync(
-            client, info, cachedProfile, ct, lockedEncryptionMode, log);
+            client, info, cachedProfile, ct, lockedEncryptionMode, log, confirmPlaintextFallback);
         if (!ReferenceEquals(activeClient, client))
         {
             try { await activeClient.DisposeAsync(); } catch { }
@@ -4661,7 +4855,8 @@ public class FtpTransferEngine : IAsyncDisposable
         FtpProfile? cachedProfile,
         CancellationToken ct,
         FtpEncryptionMode? lockedEncryptionMode = null,
-        Action<string>? log = null)
+        Action<string>? log = null,
+        Func<AutoFtpPlaintextFallbackPromptInfo, Task<bool>>? confirmPlaintextFallback = null)
     {
         bool requireEncrypted = lockedEncryptionMode is FtpEncryptionMode.Explicit or FtpEncryptionMode.Implicit;
 
@@ -4726,13 +4921,12 @@ public class FtpTransferEngine : IAsyncDisposable
 
         if (info.Encryption == EncryptionOption.Auto)
         {
-            // v1.1.25: 候補ごとに新しい AsyncFtpClient インスタンスを生成し、短めのプローブタイムアウトで
-            // 「ログイン」＋「カレントフォルダ確認 (PWD)」＋「一覧取得 (GetListing)」まで通る方式を確定する。
-            // 失敗インスタンスは即座に破棄し、前の試行（壊れた FTPS 等）の内部状態汚染を完全に排除する。
+            // P1-01 / P2-01 (v1.1.26): 候補ごとに独立した AsyncFtpClient を生成し、
+            // (1) 接続・認証フェーズ と (2) PWD＋GetListing＋完了応答厳格検証フェーズ を分離実行する。
             var candidates = BuildAutoConnectCandidates(info.Port);
             var (winningClient, selected) = await SelectWorkingAutoResourceAsync(
                 candidates,
-                async (cand, token) =>
+                tryConnectAndLoginAsync: async (cand, token) =>
                 {
                     var probeClient = CreateRawFtpClient(info);
                     try
@@ -4742,29 +4936,12 @@ public class FtpTransferEngine : IAsyncDisposable
                         probeClient.Config.RetryAttempts = 0;
                         probeClient.Config.SslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13;
                         probeClient.Config.ValidateAnyCertificate = info.AllowInvalidCert;
-                        // プローブ時は応答性向上のため短めのタイムアウトを適用し、確定後に通常値へ戻す
                         probeClient.Config.ConnectTimeout = 6000;
                         probeClient.Config.ReadTimeout = 8000;
                         probeClient.Config.DataConnectionConnectTimeout = 6000;
                         probeClient.Config.DataConnectionReadTimeout = 8000;
 
                         await probeClient.Connect(token);
-
-                        string workingDir = "/";
-                        try
-                        {
-                            string pwd = await probeClient.GetWorkingDirectory(token);
-                            if (!string.IsNullOrWhiteSpace(pwd)) workingDir = pwd;
-                        }
-                        catch { }
-
-                        _ = await probeClient.GetListing(workingDir, FtpListOption.Auto, token);
-
-                        // 一覧取得まで成功したため通常運用タイムアウトへ復元
-                        probeClient.Config.ConnectTimeout = 10000;
-                        probeClient.Config.ReadTimeout = 30000;
-                        probeClient.Config.DataConnectionConnectTimeout = 10000;
-                        probeClient.Config.DataConnectionReadTimeout = 30000;
                         return probeClient;
                     }
                     catch
@@ -4773,9 +4950,49 @@ public class FtpTransferEngine : IAsyncDisposable
                         throw;
                     }
                 },
-                disposeFailedResourceAsync: async c => { try { await c.DisposeAsync(); } catch { } },
+                verifyListingAsync: async (probeClient, _, token) =>
+                {
+                    string workingDir = "/";
+                    try
+                    {
+                        string pwd = await probeClient.GetWorkingDirectory(token);
+                        if (!string.IsNullOrWhiteSpace(pwd)) workingDir = pwd;
+                    }
+                    catch (OperationCanceledException) when (token.IsCancellationRequested)
+                    {
+                        throw;
+                    }
+                    catch (Exception pwdEx) when (IsDefinitiveFtpAuthenticationFailure(pwdEx))
+                    {
+                        throw;
+                    }
+                    catch { }
+
+                    // P2-01 (v1.1.26): GetListing 実行中に受け取った応答列だけを厳格検査できるよう直前にクリア
+                    probeClient.LastReplies?.Clear();
+                    var items = await probeClient.GetListing(workingDir, FtpListOption.Auto, token);
+
+                    var repliesDuringListing = probeClient.LastReplies != null
+                        ? probeClient.LastReplies.Select(r => (r.Code ?? "", r.Message ?? "")).ToList()
+                        : new List<(string Code, string Message)>();
+                    ValidateAutoConnectListingOutcome(
+                        repliesDuringListing,
+                        probeClient.LastReply.Code,
+                        probeClient.LastReply.Message,
+                        items?.Length ?? 0,
+                        probeClient.IsConnected);
+
+                    // 完了応答まで確認できたため通常運用タイムアウトへ復元
+                    probeClient.Config.ConnectTimeout = 10000;
+                    probeClient.Config.ReadTimeout = 30000;
+                    probeClient.Config.DataConnectionConnectTimeout = 10000;
+                    probeClient.Config.DataConnectionReadTimeout = 30000;
+                },
+                disposeResourceAsync: async c => { try { await c.DisposeAsync(); } catch { } },
                 ct,
-                log);
+                log,
+                confirmPlaintextFallback,
+                connectionInfoForPrompt: info);
 
             var profile = new FtpProfile
             {
@@ -4798,7 +5015,8 @@ public class FtpTransferEngine : IAsyncDisposable
         FtpConnectionInfo info,
         Action<string> log,
         CancellationToken ct,
-        Func<SftpHostKeyPromptInfo, bool>? confirmSftpHostKey = null)
+        Func<SftpHostKeyPromptInfo, bool>? confirmSftpHostKey = null,
+        Func<AutoFtpPlaintextFallbackPromptInfo, Task<bool>>? confirmPlaintextFallback = null)
     {
         await DisconnectAsync();
         _connInfo = info;
@@ -4811,7 +5029,7 @@ public class FtpTransferEngine : IAsyncDisposable
         {
             ConnectionStateChanged?.Invoke("Connecting");
             _browseClient = CreateClient(info);
-            _negotiatedProfile = await ConnectClientAsync(_browseClient, info, null, ct, null, confirmSftpHostKey, log);
+            _negotiatedProfile = await ConnectClientAsync(_browseClient, info, null, ct, null, confirmSftpHostKey, log, confirmPlaintextFallback);
             _establishedEncryptionMode = _browseClient.EstablishedFtpEncryptionMode;
             ConnectionStateChanged?.Invoke("Connected");
             log($"接続成功: {FormatConnectionDisplay(info)} ({_browseClient.EstablishedProtocolSummary})");

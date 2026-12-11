@@ -1,3 +1,19 @@
+## [v1.1.26] - 2026-12-11 (P1 + All 3 P2 Fixes: Block Silent Post-Auth Plaintext Fallback, Strict Listing Reply Validation, 0700/0600 Linux Trash Permissions & Backslash Restore Path Fix)
+
+### Security & Critical Fixes (P1)
+- **[P1-01] Blocked silent plaintext FTP fallback after FTPS authentication succeeded (`FtpTransferEngine.cs`, `RemoteStorageClients.cs`, `MainForm.cs`, `MainWindow.cs`, `LocalizationManager.cs`, `lang/*.json`)**:
+  - Split `SelectWorkingAutoResourceAsync` / `SelectWorkingAutoCandidateAsync` into distinct connect/login and listing-verification phases so post-auth FTPS listing failures restrict automatic retries to encrypted candidates only.
+  - Added mandatory pre-send user confirmation dialogs (defaulting safely to No) on both WinForms and Avalonia before attempting plaintext FTP after FTPS authentication, failing closed when declined or when no confirmation handler is provided.
+
+### Fixed & Improved (P2)
+- **[P2-01] Strictly validated FTP listing replies during Auto-Connect (`FtpTransferEngine.cs`)**:
+  - Added `ValidateAutoConnectListingOutcome()` inspecting all `LastReplies` received during `GetListing()` to distinguish genuine empty directories (`226`/`250` or unambiguous `550 No files found`) from swallowed `550 Permission denied`, `425`/`426`, incomplete `227`/`150`, or disconnected sessions.
+- **[P2-02] Enforced owner-only (`0700`/`0600`) permissions on Linux/macOS fallback Trash directories, `.trashinfo`, and moved private files (`PlatformServices.cs`)**:
+  - Added `EnsureSecureUserTrashDirectory()` verifying symlink-free paths, owner UID match, and `0700` permissions on `Trash`/`files`/`info`; created `.trashinfo` atomically with `0600`; and tightened moved entry permissions to never exceed the original parent directory's group/other mask.
+- **[P2-03] Preserved literal backslashes in Linux/macOS `.trashinfo` restore paths (`PlatformServices.cs`)**:
+  - Added `EncodeXdgTrashInfoPath()` splitting strictly on `/` on Unix so literal `\` in filenames encodes as `%5C` per the FreeDesktop Trash 1.0 specification.
+- **[Tests]** Added 4 `[Fact]` tests in `PlatformServicesTests.cs` covering P1-01, P2-01, P2-02, and P2-03 (430 total cases: 394 Core on 3 OSes + 36 Windows).
+
 ## [v1.1.25] - 2026-12-11 (v1.1.24 Audit Hardening: Native IntPtr Double-NUL Recycle Bin Safety, Clean Per-Candidate Auto-Connect Probing & Avalonia Dynamic Sync)
 
 ### Hardening & Bug Fixes

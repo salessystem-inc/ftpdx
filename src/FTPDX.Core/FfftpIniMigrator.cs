@@ -38,7 +38,7 @@ public static class FfftpIniMigrator
 {
     public const string DefaultMasterPassword = "DefaultPassword";
     public const int MaxFfftpMasterPasswordUtf8Bytes = 128;
-    private const string GeneratorVersion = "1.1.25";
+    private const string GeneratorVersion = "1.1.26";
 
     /// <summary>
     /// P2-01 (v1.1.20): 未入力または FFFTP の公開既定固定鍵 ("DefaultPassword") の手入力かを判定する。

@@ -24,7 +24,7 @@ namespace FTPDX.Desktop;
 
 public sealed class MainWindow : Window
 {
-    private const string AppVersion = "1.1.25";
+    private const string AppVersion = "1.1.26";
 
     private readonly FtpTransferEngine _engine = new();
     private readonly AppSettings _settings;
@@ -1463,7 +1463,16 @@ public sealed class MainWindow : Window
                 }
                 : null;
 
-            await _engine.ConnectAsync(info, EnqueueLog, CancellationToken.None, confirmSftp);
+            Func<AutoFtpPlaintextFallbackPromptInfo, Task<bool>> confirmPlaintextFallback = async prompt =>
+                await Dispatcher.UIThread.InvokeAsync(() =>
+                    DesktopDialogs.ShowConfirmAsync(
+                        this,
+                        T("msg.auto_plaintext_fallback_title"),
+                        T("msg.auto_plaintext_fallback_body", prompt.LastEncryptedMethod, prompt.Host, prompt.Port, prompt.EncryptedFailureReason),
+                        _theme,
+                        dangerAccent: true));
+
+            await _engine.ConnectAsync(info, EnqueueLog, CancellationToken.None, confirmSftp, confirmPlaintextFallback);
             UpdateConnectionBadge("Connected");
             _lblStatusHost.Text = T("conn.ssl_host", _engine.ActiveConnectionDisplay);
 

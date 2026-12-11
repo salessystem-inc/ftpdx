@@ -2,7 +2,7 @@
   "code": "ja",
   "name": "日本語",
   "author": "salessystem-inc",
-  "version": "1.1.25",
+  "version": "1.1.26",
   "strings": {
     "app.title": "FTPDX {0} — 軽量・高耐久 並列FTP/FTPSクライアント",
     "app.about_title": "FTPDX バージョン情報",
@@ -468,6 +468,8 @@
     "msg.local_delete_confirm_single": "ローカルPCからこのファイルを削除します（ゴミ箱に移動します）がよろしいですか？\n\n{0}",
     "msg.local_delete_confirm_multi": "ローカルPCから選択した {0} 件を削除します（ゴミ箱に移動します）がよろしいですか？\n\n{1}",
     "msg.local_delete_failed": "ゴミ箱への移動に失敗しました:\n{0}",
-    "msg.local_delete_partial": "{0} 件をゴミ箱へ移動しました（失敗: {1} 件）:\n{2}"
+    "msg.local_delete_partial": "{0} 件をゴミ箱へ移動しました（失敗: {1} 件）:\n{2}",
+    "msg.auto_plaintext_fallback_title": "平文 FTP への切替確認（セキュリティ警告）",
+    "msg.auto_plaintext_fallback_body": "FTPS ({0}) でのログインには成功しましたが、フォルダ一覧の取得に失敗しました。\n\n対象: {1}:{2}\n理由: {3}\n\n平文 FTP（非暗号化）へ切り替えて再試行すると、ユーザー名・パスワードやファイル内容が暗号化されずに送信されます。\n平文 FTP への切替を許可して接続を続行しますか？（安全な既定は「いいえ」）"
   }
 }

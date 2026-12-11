@@ -344,7 +344,8 @@ internal interface IRemoteStorageClient : IAsyncDisposable
         CancellationToken ct,
         FtpEncryptionMode? lockedEncryptionMode = null,
         Func<SftpHostKeyPromptInfo, bool>? confirmSftpHostKey = null,
-        Action<string>? log = null);
+        Action<string>? log = null,
+        Func<AutoFtpPlaintextFallbackPromptInfo, Task<bool>>? confirmPlaintextFallback = null);
 
     Task SendKeepAliveAsync(CancellationToken ct);
     Task<FtpListItem[]> GetListingAsync(string remotePath, FtpListOption options, CancellationToken ct);
@@ -948,10 +949,11 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
         CancellationToken ct,
         FtpEncryptionMode? lockedEncryptionMode = null,
         Func<SftpHostKeyPromptInfo, bool>? confirmSftpHostKey = null,
-        Action<string>? log = null)
+        Action<string>? log = null,
+        Func<AutoFtpPlaintextFallbackPromptInfo, Task<bool>>? confirmPlaintextFallback = null)
     {
         var (activeClient, profile) = await FtpTransferEngine.ConnectRawFtpClientWithFreshAutoAsync(
-            InnerClient, info, cachedProfile, ct, lockedEncryptionMode, log);
+            InnerClient, info, cachedProfile, ct, lockedEncryptionMode, log, confirmPlaintextFallback);
         if (!ReferenceEquals(activeClient, InnerClient))
         {
             try { await InnerClient.DisposeAsync(); } catch { }
@@ -1108,7 +1110,8 @@ internal sealed class SftpRemoteStorageClient : IRemoteStorageClient
         CancellationToken ct,
         FtpEncryptionMode? lockedEncryptionMode = null,
         Func<SftpHostKeyPromptInfo, bool>? confirmSftpHostKey = null,
-        Action<string>? log = null)
+        Action<string>? log = null,
+        Func<AutoFtpPlaintextFallbackPromptInfo, Task<bool>>? confirmPlaintextFallback = null)
     {
         DisposeInner();
 
@@ -2245,7 +2248,7 @@ internal sealed class WebDavRemoteStorageClient : IRemoteStorageClient
     private HttpRequestMessage CreateRequest(HttpMethod method, Uri uri)
     {
         var req = new HttpRequestMessage(method, uri);
-        req.Headers.UserAgent.ParseAdd("FTPDX/1.1.25");
+        req.Headers.UserAgent.ParseAdd("FTPDX/1.1.26");
         if (_sendPreemptiveBasicAuth && (!string.IsNullOrEmpty(_info.User) || !string.IsNullOrEmpty(_info.Password)))
         {
             string rawCreds = $"{_info.User ?? ""}:{_info.Password ?? ""}";
@@ -2287,7 +2290,8 @@ internal sealed class WebDavRemoteStorageClient : IRemoteStorageClient
         CancellationToken ct,
         FtpEncryptionMode? lockedEncryptionMode = null,
         Func<SftpHostKeyPromptInfo, bool>? confirmSftpHostKey = null,
-        Action<string>? log = null)
+        Action<string>? log = null,
+        Func<AutoFtpPlaintextFallbackPromptInfo, Task<bool>>? confirmPlaintextFallback = null)
     {
         _http?.Dispose();
         _connected = false;
@@ -3248,7 +3252,7 @@ internal sealed class S3RemoteStorageClient : IRemoteStorageClient
         var http = _http ?? throw new IOException("Amazon S3 に接続されていません。");
         var (uri, canonicalPath) = BuildS3RequestTarget(_endpointHost, _info.Port, _useHttps, bucket, key, _info.S3ForcePathStyle, queryParams);
         using var req = new HttpRequestMessage(method, uri);
-        req.Headers.UserAgent.ParseAdd("FTPDX/1.1.25");
+        req.Headers.UserAgent.ParseAdd("FTPDX/1.1.26");
         if (content != null) req.Content = content;
 
         S3SigV4Signer.SignRequest(
@@ -3353,7 +3357,8 @@ internal sealed class S3RemoteStorageClient : IRemoteStorageClient
         CancellationToken ct,
         FtpEncryptionMode? lockedEncryptionMode = null,
         Func<SftpHostKeyPromptInfo, bool>? confirmSftpHostKey = null,
-        Action<string>? log = null)
+        Action<string>? log = null,
+        Func<AutoFtpPlaintextFallbackPromptInfo, Task<bool>>? confirmPlaintextFallback = null)
     {
         _http?.Dispose();
         _connected = false;
@@ -3848,7 +3853,7 @@ internal sealed class S3RemoteStorageClient : IRemoteStorageClient
             async (content, tok) =>
             {
                 using var req = new HttpRequestMessage(HttpMethod.Put, uri);
-                req.Headers.UserAgent.ParseAdd("FTPDX/1.1.25");
+                req.Headers.UserAgent.ParseAdd("FTPDX/1.1.26");
                 req.Content = content;
                 S3SigV4Signer.SignRequest(
                     req,

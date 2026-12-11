@@ -884,12 +884,17 @@ public sealed class UnixAesGcmSecretProtector : ISecretProtector
     [DllImport("/usr/lib/libSystem.B.dylib", EntryPoint = "getuid")]
     private static extern uint MacOsGetUid();
 
-    private uint GetCurrentUnixUid()
+    internal static uint GetCurrentProcessUnixUid()
     {
-        if (TestCurrentUidOverride != null) return TestCurrentUidOverride();
         if (OperatingSystem.IsLinux()) return LinuxGetUid();
         if (OperatingSystem.IsMacOS()) return MacOsGetUid();
         return 0;
+    }
+
+    private uint GetCurrentUnixUid()
+    {
+        if (TestCurrentUidOverride != null) return TestCurrentUidOverride();
+        return GetCurrentProcessUnixUid();
     }
 
     /// <summary>
@@ -933,21 +938,14 @@ public sealed class UnixAesGcmSecretProtector : ISecretProtector
         return true;
     }
 
-    internal (bool Ok, uint OwnerUid, bool IsDirectory, int ModeOctal) StatDirectoryNoFollow(string dirPath)
+    internal static (bool Ok, uint OwnerUid, bool IsDirectory, int ModeOctal) StatDirectoryNoFollowStatic(string dirPath)
     {
-        if (TestStatDirectoryOverride != null)
-        {
-            return TestStatDirectoryOverride(dirPath);
-        }
-
         if (OperatingSystem.IsWindows())
         {
             return (Directory.Exists(dirPath), 0, Directory.Exists(dirPath), 0x1C0);
         }
 
         bool isMac = OperatingSystem.IsMacOS();
-        // Linux (GNU stat): %u=UID, %f=raw st_mode in hex (locale-independent)
-        // macOS (BSD stat): %u=UID, %p=raw st_mode in octal (locale-independent)
         string[] args = isMac
             ? new[] { "-f", "%u:%p", dirPath }
             : new[] { "-c", "%u:%f", dirPath };
@@ -963,6 +961,15 @@ public sealed class UnixAesGcmSecretProtector : ISecretProtector
             return (false, 0, false, 0);
         }
         return (true, uid, isDir, permBits);
+    }
+
+    internal (bool Ok, uint OwnerUid, bool IsDirectory, int ModeOctal) StatDirectoryNoFollow(string dirPath)
+    {
+        if (TestStatDirectoryOverride != null)
+        {
+            return TestStatDirectoryOverride(dirPath);
+        }
+        return StatDirectoryNoFollowStatic(dirPath);
     }
 
     private bool IsVerifiedUserPrivateBaseDirectory(string candidateDir)
@@ -2723,6 +2730,98 @@ internal sealed class NoOpStartupManager : IStartupManager
 public sealed class DefaultRecycleBinService : IRecycleBinService
 {
     internal string? TrashDirectoryOverrideForTest { get; set; }
+    internal Func<string, (bool Ok, uint OwnerUid, bool IsDirectory, int ModeOctal)>? TestStatDirectoryOverride { get; set; }
+    internal Func<uint>? TestCurrentUidOverride { get; set; }
+
+    /// <summary>
+    /// P2-03 (v1.1.26): FreeDesktop Trash 1.0 の Path= 値へパスをエンコードする。
+    /// Linux / macOS ではバックスラッシュ ('\') はディレクトリ区切りではなくファイル名の一部であるため、
+    /// '/' のみで分割して '\' を %5C として保持する（Windows テスト時のみ '\' を区切り扱い）。
+    /// </summary>
+    internal static string EncodeXdgTrashInfoPath(string fullPath, bool treatBackslashAsSeparator)
+    {
+        if (treatBackslashAsSeparator)
+        {
+            return string.Join("/", fullPath.Replace('\\', '/').Split('/').Select(Uri.EscapeDataString));
+        }
+        return string.Join("/", fullPath.Split('/').Select(Uri.EscapeDataString));
+    }
+
+    /// <summary>
+    /// P2-02 (v1.1.26): Unix 系のごみ箱ディレクトリ (Trash / files / info / ~/.Trash) について、
+    /// 新規作成時は 0700 (所有者専用) で作成し、既存時はシンボリックリンク拒否・所有者 UID 一致・0700 権限を検証する。
+    /// </summary>
+    internal void EnsureSecureUserTrashDirectory(string dirPath)
+    {
+        string fullDir = Path.GetFullPath(dirPath);
+        FtpTransferEngine.ValidateNoReparsePointFromRoot(fullDir);
+
+        if (!OperatingSystem.IsWindows())
+        {
+            const UnixFileMode ownerOnlyDir = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
+            const UnixFileMode forbiddenMask =
+                UnixFileMode.GroupRead | UnixFileMode.GroupWrite | UnixFileMode.GroupExecute |
+                UnixFileMode.OtherRead | UnixFileMode.OtherWrite | UnixFileMode.OtherExecute;
+
+            bool existed = Directory.Exists(fullDir);
+            if (!existed)
+            {
+                if (File.Exists(fullDir))
+                {
+                    throw new IOException($"ゴミ箱ディレクトリと同名のファイルが既に存在するため移動を中止しました: {fullDir}");
+                }
+                Directory.CreateDirectory(fullDir, ownerOnlyDir);
+            }
+
+            FtpTransferEngine.ValidateNoReparsePointFromRoot(fullDir);
+
+            var st = TestStatDirectoryOverride != null
+                ? TestStatDirectoryOverride(fullDir)
+                : UnixAesGcmSecretProtector.StatDirectoryNoFollowStatic(fullDir);
+            if (!st.Ok || !st.IsDirectory)
+            {
+                throw new UnauthorizedAccessException($"ゴミ箱ディレクトリ ({fullDir}) の所有者・種別を検証できないため移動を中止しました。");
+            }
+            uint expectedUid = TestCurrentUidOverride != null
+                ? TestCurrentUidOverride()
+                : UnixAesGcmSecretProtector.GetCurrentProcessUnixUid();
+            if (st.OwnerUid != expectedUid)
+            {
+                throw new UnauthorizedAccessException($"ゴミ箱ディレクトリ ({fullDir}) の所有者 UID={st.OwnerUid} が現在のユーザー UID={expectedUid} と一致しないため移動を中止しました。");
+            }
+
+            if (existed)
+            {
+                if ((st.ModeOctal & 0x3F) != 0)
+                {
+                    File.SetUnixFileMode(fullDir, ownerOnlyDir);
+                }
+            }
+            else
+            {
+                File.SetUnixFileMode(fullDir, ownerOnlyDir);
+            }
+
+            UnixFileMode actualMode = File.GetUnixFileMode(fullDir);
+            if ((actualMode & forbiddenMask) != 0 || (actualMode & ownerOnlyDir) != ownerOnlyDir)
+            {
+                throw new UnauthorizedAccessException($"ゴミ箱ディレクトリ ({fullDir}) のアクセス権を所有者専用 (0700) に設定・確認できないため移動を中止しました (actual={actualMode})。");
+            }
+        }
+        else
+        {
+            Directory.CreateDirectory(fullDir);
+            if (TestStatDirectoryOverride != null)
+            {
+                var st = TestStatDirectoryOverride(fullDir);
+                uint expectedUid = TestCurrentUidOverride != null ? TestCurrentUidOverride() : 0;
+                if (!st.Ok || !st.IsDirectory || st.OwnerUid != expectedUid || (st.ModeOctal & 0x3F) != 0)
+                {
+                    throw new UnauthorizedAccessException($"ゴミ箱ディレクトリ ({fullDir}) の所有者・アクセス権検証に失敗したため移動を中止しました。");
+                }
+            }
+        }
+    }
 
     internal static bool IsPathEqualOrUnder(string candidateFullPath, string baseFullPath)
     {
@@ -2803,7 +2902,7 @@ public sealed class DefaultRecycleBinService : IRecycleBinService
 
         if (!string.IsNullOrWhiteSpace(TrashDirectoryOverrideForTest))
         {
-            MoveToXdgTrashDirectory(fullPath, TrashDirectoryOverrideForTest!);
+            MoveToXdgTrashDirectoryCore(fullPath, TrashDirectoryOverrideForTest!);
             return;
         }
 
@@ -2956,7 +3055,7 @@ public sealed class DefaultRecycleBinService : IRecycleBinService
         }
     }
 
-    private static void MoveToMacOsTrash(string fullPath)
+    private void MoveToMacOsTrash(string fullPath)
     {
         string trashDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".Trash");
         if (IsPathEqualOrUnder(fullPath, trashDir))
@@ -2978,12 +3077,14 @@ public sealed class DefaultRecycleBinService : IRecycleBinService
             return;
         }
 
-        Directory.CreateDirectory(trashDir);
+        EnsureSecureUserTrashDirectory(trashDir);
+        UnixFileMode? parentPermLimit = GetParentGroupOtherMaskOnUnix(fullPath);
         string dest = AllocateUniqueTrashPath(trashDir, Path.GetFileName(fullPath));
         MoveFileOrDirectoryWithoutPermanentDelete(fullPath, dest);
+        if (parentPermLimit.HasValue) TightenMovedEntryPermissionsOnUnix(dest, parentPermLimit.Value);
     }
 
-    private static void MoveToLinuxTrash(string fullPath)
+    private void MoveToLinuxTrash(string fullPath)
     {
         string xdgData = Environment.GetEnvironmentVariable("XDG_DATA_HOME") ?? "";
         string trashRoot = !string.IsNullOrWhiteSpace(xdgData)
@@ -3000,20 +3101,68 @@ public sealed class DefaultRecycleBinService : IRecycleBinService
             return;
         }
 
-        MoveToXdgTrashDirectory(fullPath, trashRoot);
+        MoveToXdgTrashDirectoryCore(fullPath, trashRoot);
     }
 
     internal static void MoveToXdgTrashDirectory(string fullPath, string trashRoot)
+        => new DefaultRecycleBinService().MoveToXdgTrashDirectoryCore(fullPath, trashRoot);
+
+    private static UnixFileMode? GetParentGroupOtherMaskOnUnix(string fullPath)
+    {
+        if (OperatingSystem.IsWindows()) return null;
+        try
+        {
+            string? parentDir = Path.GetDirectoryName(fullPath);
+            if (string.IsNullOrEmpty(parentDir) || !Directory.Exists(parentDir)) return null;
+            UnixFileMode parentMode = File.GetUnixFileMode(parentDir);
+            const UnixFileMode groupOtherMask =
+                UnixFileMode.GroupRead | UnixFileMode.GroupWrite | UnixFileMode.GroupExecute |
+                UnixFileMode.OtherRead | UnixFileMode.OtherWrite | UnixFileMode.OtherExecute;
+            return parentMode & groupOtherMask;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static void TightenMovedEntryPermissionsOnUnix(string destPath, UnixFileMode allowedGroupOtherBits)
+    {
+        if (OperatingSystem.IsWindows()) return;
+        try
+        {
+            // シンボリックリンク先の権限は絶対に変更しない
+            var fsi = Directory.Exists(destPath) ? (FileSystemInfo)new DirectoryInfo(destPath) : new FileInfo(destPath);
+            if (fsi.LinkTarget != null) return;
+            UnixFileMode current = File.GetUnixFileMode(destPath);
+            const UnixFileMode groupOtherMask =
+                UnixFileMode.GroupRead | UnixFileMode.GroupWrite | UnixFileMode.GroupExecute |
+                UnixFileMode.OtherRead | UnixFileMode.OtherWrite | UnixFileMode.OtherExecute;
+            UnixFileMode keepMask = ~groupOtherMask | allowedGroupOtherBits;
+            UnixFileMode tightened = current & keepMask;
+            if (tightened != current)
+            {
+                File.SetUnixFileMode(destPath, tightened);
+            }
+        }
+        catch { }
+    }
+
+    internal void MoveToXdgTrashDirectoryCore(string fullPath, string trashRoot)
     {
         if (IsPathEqualOrUnder(fullPath, trashRoot))
         {
             throw new InvalidOperationException("ゴミ箱ディレクトリ自身またはゴミ箱内の項目は移動できません。");
         }
 
+        // P2-02 (v1.1.26): Trash / files / info のすべてを 0700（所有者専用）で作成・所有者＆権限検証してから保存する
         string filesDir = Path.Combine(trashRoot, "files");
         string infoDir = Path.Combine(trashRoot, "info");
-        Directory.CreateDirectory(filesDir);
-        Directory.CreateDirectory(infoDir);
+        EnsureSecureUserTrashDirectory(trashRoot);
+        EnsureSecureUserTrashDirectory(filesDir);
+        EnsureSecureUserTrashDirectory(infoDir);
+
+        UnixFileMode? parentPermLimit = GetParentGroupOtherMaskOnUnix(fullPath);
 
         string baseName = Path.GetFileName(fullPath);
         if (string.IsNullOrWhiteSpace(baseName)) baseName = "item";
@@ -3036,15 +3185,31 @@ public sealed class DefaultRecycleBinService : IRecycleBinService
 
             try
             {
-                string encodedPath = string.Join(
-                    "/",
-                    fullPath.Replace('\\', '/').Split('/').Select(Uri.EscapeDataString));
+                // P2-03 (v1.1.26): Linux/macOS ではバックスラッシュをディレクトリ区切りへ置換せず %5C として保持する
+                string encodedPath = EncodeXdgTrashInfoPath(fullPath, treatBackslashAsSeparator: OperatingSystem.IsWindows());
                 string infoContent =
                     "[Trash Info]\n" +
                     $"Path={encodedPath}\n" +
                     $"DeletionDate={DateTime.Now:yyyy-MM-ddTHH:mm:ss}\n";
 
-                using (var fs = new FileStream(candInfo, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                // P2-02 (v1.1.26): .trashinfo は Unix で 0600（所有者専用）にて原子的作成する
+                FileStream fs;
+                if (!OperatingSystem.IsWindows())
+                {
+                    fs = new FileStream(candInfo, new FileStreamOptions
+                    {
+                        Mode = FileMode.CreateNew,
+                        Access = FileAccess.Write,
+                        Share = FileShare.None,
+                        UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite
+                    });
+                }
+                else
+                {
+                    fs = new FileStream(candInfo, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+                }
+
+                using (fs)
                 using (var sw = new StreamWriter(fs, new UTF8Encoding(false)))
                 {
                     sw.Write(infoContent);
@@ -3067,6 +3232,11 @@ public sealed class DefaultRecycleBinService : IRecycleBinService
         try
         {
             MoveFileOrDirectoryWithoutPermanentDelete(fullPath, destPath);
+            if (parentPermLimit.HasValue)
+            {
+                // 元の親ディレクトリが 0700 / 0750 等の制限付きだった場合、移動後のファイル本体も同範囲へ引き締めて閲覧範囲拡大を防ぐ
+                TightenMovedEntryPermissionsOnUnix(destPath, parentPermLimit.Value);
+            }
         }
         catch
         {

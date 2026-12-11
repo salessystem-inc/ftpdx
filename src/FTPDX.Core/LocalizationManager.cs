@@ -270,6 +270,8 @@ public static class LocalizationManager
         ["msg.host_required"] = "ホスト名を入力してください。",
         ["msg.connect_err_title"] = "FTPDX - 接続エラー",
         ["msg.connect_err"] = "接続できませんでした:\n{0}",
+        ["msg.auto_plaintext_fallback_title"] = "平文 FTP への切替確認（セキュリティ警告）",
+        ["msg.auto_plaintext_fallback_body"] = "FTPS ({0}) でのログインには成功しましたが、フォルダ一覧の取得に失敗しました。\n\n対象: {1}:{2}\n理由: {3}\n\n平文 FTP（非暗号化）へ切り替えて再試行すると、ユーザー名・パスワードやファイル内容が暗号化されずに送信されます。\n平文 FTP への切替を許可して接続を続行しますか？（安全な既定は「いいえ」）",
         ["msg.transfer_busy"] = "現在別の転送が実行中です。完了または中断後に実行してください。",
         ["msg.connect_first"] = "先にサーバーへ接続してください。",
         ["msg.upload_select_first"] = "左側（ローカル）でアップロードしたいファイルまたはフォルダにチェックを入れてください。",
@@ -739,6 +741,8 @@ public static class LocalizationManager
         ["msg.host_required"] = "Please enter a hostname.",
         ["msg.connect_err_title"] = "FTPDX - Connection Error",
         ["msg.connect_err"] = "Could not connect to the server:\n{0}",
+        ["msg.auto_plaintext_fallback_title"] = "Confirm Plaintext FTP Fallback (Security Warning)",
+        ["msg.auto_plaintext_fallback_body"] = "FTPS ({0}) login succeeded, but retrieving the directory listing failed.\n\nTarget: {1}:{2}\nReason: {3}\n\nSwitching to plaintext (unencrypted) FTP will transmit your username, password, and files without encryption.\nDo you want to allow switching to plaintext FTP and continue? (Recommended default: No)",
         ["msg.transfer_busy"] = "Another transfer is currently running. Please wait until it finishes or cancel it.",
         ["msg.connect_first"] = "Please connect to a server first.",
         ["msg.upload_select_first"] = "Please check files or folders in the left (Local) pane to upload.",
@@ -1260,7 +1264,7 @@ public static class LocalizationManager
             Code = "xx-XX",
             Name = "Your Language Name",
             Author = "Your Name",
-            Version = "1.1.25",
+            Version = "1.1.26",
             Strings = new Dictionary<string, string>(baseDict, StringComparer.Ordinal)
         };
 

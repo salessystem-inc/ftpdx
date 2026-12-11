@@ -1,3 +1,22 @@
+## [v1.1.26] - 2026-12-11 (P1 1件＋P2 3件 全修正: FTPS認証後の無断平文フォールバック防止・一覧完了応答の厳格検証・Linuxごみ箱権限0700/0600保護＆バックスラッシュ復元修正)
+
+### Security & Critical Fixes (P1: 1件修正)
+- **【P1-01】FTPS ログイン成功後の一覧取得失敗による平文 FTP への無断フォールバックを完全に遮断 (`FtpTransferEngine.cs`, `RemoteStorageClients.cs`, `MainForm.cs`, `MainWindow.cs`, `LocalizationManager.cs`, `lang/*.json`)**:
+  - `SelectWorkingAutoResourceAsync` / `SelectWorkingAutoCandidateAsync` を **接続・認証フェーズ (`tryConnectAndLoginAsync`)** と **一覧検証フェーズ (`verifyListingAsync`)** の 2 段階へ分離。
+  - FTPS で認証に成功した後に一覧取得エラー（タイムアウト等）が発生した場合は、自動リトライを暗号化候補のみ（例：`Explicit FTPS (PASV)`）に限定。
+  - すべての暗号化候補で一覧取得に失敗し平文 FTP 候補へ進む場合は、**平文へ認証情報を送信する前**に Windows / Avalonia 両 UI でセキュリティ警告確認ダイアログ（安全な既定ボタン＝「いいえ」）を必須表示し、未承認・ハンドラ未指定時は平文接続せず安全中止するよう修正。
+
+### Fixed & Improved (P2: 全 3 件完了)
+- **【P2-01】FluentFTP が権限拒否 `550` 等を吸収して空一覧を返すケースを厳格に検出・拒否 (`src/FTPDX.Core/FtpTransferEngine.cs`)**:
+  - `ValidateAutoConnectListingOutcome()` を新設し、`GetListing()` 実行中にサーバーから受信した全応答列（`LastReplies` / `LastReply`）および接続状態を検証。
+  - 正常な空フォルダー（`226`/`250` 完了応答、または権限拒否語句を含まない明確な `550 No files found` 等）と、権限拒否 `550`・データ接続失敗 `425`/`426`・未完了応答（`227`/`150` 止まり）を厳密に区別し、一覧取得に失敗した候補が「最適な接続方式」として誤採用されないよう修正。
+- **【P2-02】Linux（および macOS 代替経路）のごみ箱移動でアクセス範囲が広がらないよう所有者専用権限 (`0700` / `0600`) を徹底 (`src/FTPDX.Core/Platform/PlatformServices.cs`)**:
+  - `EnsureSecureUserTrashDirectory()` を新設し、`Trash` / `files` / `info`（および `~/.Trash`）の新規作成を `0700` で行い、既存ディレクトリはシンボリックリンク拒否・所有者 UID 一致・`0700` 権限を検証してから保存。
+  - `.trashinfo` は `FileStreamOptions.UnixCreateMode = 0600` で原子的作成し、元の親ディレクトリが `0700` 等の非公開権限だった場合は移動後のファイル本体も同範囲へ引き締めて他ローカルユーザーからの閲覧を防止。
+- **【P2-03】Linux ごみ箱代替処理でバックスラッシュを含むファイル名の復元先パスが変化する問題を修正 (`src/FTPDX.Core/Platform/PlatformServices.cs`)**:
+  - `EncodeXdgTrashInfoPath()` を新設し、Linux / macOS では `/` のみで分割してファイル名内の `\` をディレクトリ区切りへ置換せず `%5C` として正確にエンコード。
+- **【自動回帰テスト拡充】P1-01（FTPS 認証後一覧失敗時の無断平文拒否・否認時中止・承認後のみ平文進行）、P2-01（`226`/`250`/`550 No files` 許可 vs `550 Permission denied`/`425`/`227`/`150` 拒否）、P2-02（`0700`/`0600` 検証＆他ユーザー所有拒否）、P2-03（`\` → `%5C` 往復検証）の 4 件の `[Fact]` テストを `PlatformServicesTests.cs` へ追加（計 430 実行ケース：3 OS Core 394 ケース ＋ Windows 36 ケース）**。
+
 ## [v1.1.25] - 2026-12-11 (v1.1.24 精査・堅牢化: ごみ箱移動のネイティブ構造体・非対応ドライブ保護、自動接続の候補別クリーン再生成＆高速プローブ、Avalonia 列・メニュー動的同期)
 
 ### Hardening & Bug Fixes

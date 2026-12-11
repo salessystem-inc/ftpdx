@@ -2,7 +2,7 @@
   "code": "en",
   "name": "English",
   "author": "salessystem-inc",
-  "version": "1.1.25",
+  "version": "1.1.26",
   "strings": {
     "app.title": "FTPDX {0} — Lightweight Resilient Parallel FTP/FTPS Client",
     "app.about_title": "About FTPDX",
@@ -468,6 +468,8 @@
     "msg.local_delete_confirm_single": "Are you sure you want to delete this item from your local PC (move it to the Recycle Bin)?\n\n{0}",
     "msg.local_delete_confirm_multi": "Are you sure you want to delete {0} selected items from your local PC (move them to the Recycle Bin)?\n\n{1}",
     "msg.local_delete_failed": "Failed to move item to the Recycle Bin:\n{0}",
-    "msg.local_delete_partial": "Moved {0} item(s) to the Recycle Bin ({1} failed):\n{2}"
+    "msg.local_delete_partial": "Moved {0} item(s) to the Recycle Bin ({1} failed):\n{2}",
+    "msg.auto_plaintext_fallback_title": "Confirm Plaintext FTP Fallback (Security Warning)",
+    "msg.auto_plaintext_fallback_body": "FTPS ({0}) login succeeded, but retrieving the directory listing failed.\n\nTarget: {1}:{2}\nReason: {3}\n\nSwitching to plaintext (unencrypted) FTP will transmit your username, password, and files without encryption.\nDo you want to allow switching to plaintext FTP and continue? (Recommended default: No)"
   }
 }

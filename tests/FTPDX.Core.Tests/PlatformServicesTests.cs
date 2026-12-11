@@ -4472,29 +4472,31 @@ public sealed class PlatformServicesTests : IDisposable
         var p990 = FtpTransferEngine.BuildAutoConnectCandidates(990);
         Assert.Equal(FluentFTP.FtpEncryptionMode.Implicit, p990[0].EncryptionMode);
 
-        // 2) Server accepts FTPS control channel, but data-channel listing fails under Explicit FTPS -> MUST automatically fall back to Plain FTP!
-        var triedBrokenFtps = new List<string>();
+        // 2) Plain-FTP-only server rejects AUTH TLS before login -> falls back cleanly to Plain FTP (AutoPassive)!
+        var triedTlsRefused = new List<string>();
         var selectedPlain = await FtpTransferEngine.SelectWorkingAutoCandidateAsync(
             p21,
-            (cand, _) =>
+            tryConnectAndLoginAsync: (cand, _) =>
             {
-                triedBrokenFtps.Add(cand.Label);
+                triedTlsRefused.Add(cand.Label);
                 if (cand.EncryptionMode != FluentFTP.FtpEncryptionMode.None)
                 {
-                    throw new IOException("FTPS data connection TLS session resumption failed during LIST");
+                    throw new IOException("500 AUTH TLS not understood");
                 }
                 return Task.CompletedTask;
             },
+            verifyListingAsync: (_, _) => Task.CompletedTask,
             CancellationToken.None);
 
         Assert.Equal(FluentFTP.FtpEncryptionMode.None, selectedPlain.EncryptionMode);
         Assert.Equal(FluentFTP.FtpDataConnectionType.AutoPassive, selectedPlain.DataConnectionType);
-        Assert.Equal(3, triedBrokenFtps.Count); // Explicit AutoPassive -> Explicit PASV -> Plain AutoPassive (succeeded!)
+        Assert.Equal(3, triedTlsRefused.Count);
 
-        // 3) Server works on Explicit FTPS (PASV) after AutoPassive fails -> picks Explicit FTPS (PASV), NEVER downgrading unnecessarily!
+        // 3) Server logs in over Explicit FTPS, AutoPassive listing fails, PASV listing succeeds -> picks Explicit FTPS (PASV) without ever touching Plain FTP!
         var selectedFtpsPasv = await FtpTransferEngine.SelectWorkingAutoCandidateAsync(
             p21,
-            (cand, _) =>
+            tryConnectAndLoginAsync: (_, _) => Task.CompletedTask,
+            verifyListingAsync: (cand, _) =>
             {
                 if (cand.EncryptionMode == FluentFTP.FtpEncryptionMode.Explicit &&
                     cand.DataConnectionType == FluentFTP.FtpDataConnectionType.PASV)
@@ -4512,11 +4514,12 @@ public sealed class PlatformServicesTests : IDisposable
         await Assert.ThrowsAsync<FluentFTP.Exceptions.FtpAuthenticationException>(async () =>
             await FtpTransferEngine.SelectWorkingAutoCandidateAsync(
                 p21,
-                (cand, _) =>
+                tryConnectAndLoginAsync: (cand, _) =>
                 {
                     triedAuthFail.Add(cand.EncryptionMode);
                     throw new FluentFTP.Exceptions.FtpAuthenticationException("530", "Login incorrect.");
                 },
+                verifyListingAsync: (_, _) => Task.CompletedTask,
                 CancellationToken.None));
         Assert.Single(triedAuthFail);
         Assert.Equal(FluentFTP.FtpEncryptionMode.Explicit, triedAuthFail[0]);
@@ -4638,18 +4641,22 @@ public sealed class PlatformServicesTests : IDisposable
 
         var (winnerId, selected) = await FtpTransferEngine.SelectWorkingAutoResourceAsync(
             candidates,
-            (cand, _) =>
+            tryConnectAndLoginAsync: (cand, _) =>
             {
                 int id = ++nextId;
                 createdIds.Add(id);
-                if (cand.EncryptionMode != FluentFTP.FtpEncryptionMode.None)
-                {
-                    disposedIds.Add(id);
-                    throw new IOException("TLS data channel blocked");
-                }
                 return Task.FromResult(id);
             },
-            disposeFailedResourceAsync: id =>
+            verifyListingAsync: (_, cand, _) =>
+            {
+                if (cand.EncryptionMode == FluentFTP.FtpEncryptionMode.Explicit &&
+                    cand.DataConnectionType == FluentFTP.FtpDataConnectionType.PASV)
+                {
+                    return Task.CompletedTask;
+                }
+                throw new IOException("EPSV listing failed");
+            },
+            disposeResourceAsync: id =>
             {
                 disposedIds.Add(id);
                 return Task.CompletedTask;
@@ -4657,11 +4664,12 @@ public sealed class PlatformServicesTests : IDisposable
             CancellationToken.None,
             msg => logs.Add(msg));
 
-        Assert.Equal(3, createdIds.Count);
-        Assert.Equal(new[] { 1, 2 }, disposedIds);
-        Assert.Equal(3, winnerId);
-        Assert.Equal(FluentFTP.FtpEncryptionMode.None, selected.EncryptionMode);
-        Assert.Equal(3, logs.Count);
+        Assert.Equal(2, createdIds.Count);
+        Assert.Equal(new[] { 1 }, disposedIds);
+        Assert.Equal(2, winnerId);
+        Assert.Equal(FluentFTP.FtpEncryptionMode.Explicit, selected.EncryptionMode);
+        Assert.Equal(FluentFTP.FtpDataConnectionType.PASV, selected.DataConnectionType);
+        Assert.Equal(2, logs.Count);
         Assert.Contains("最適な接続方式を確定", logs[^1]);
     }
 
@@ -4696,6 +4704,242 @@ public sealed class PlatformServicesTests : IDisposable
             minTypeWidth: 68,
             maxNameExpansionWidth: 1200);
         Assert.Equal(1200, capped.NameWidth);
+    }
+
+    [Fact]
+    public async Task FtpTransferEngine_SmartAutoConnect_AfterFtpsAuthSuccess_BlocksSilentPlaintextFallbackAndRequiresExplicitApproval()
+    {
+        // P1-01 (v1.1.26):
+        // Once FTPS authentication succeeds, if directory listing fails (e.g. TimeoutException on data channel):
+        // 1) Retries stay strictly within encrypted candidates (Explicit AutoPassive -> Explicit PASV).
+        // 2) Without a confirmation handler (null), plaintext FTP MUST NEVER be attempted (throws IOException).
+        // 3) With a confirmation handler returning false, plaintext FTP MUST NEVER be attempted.
+        // 4) Only when the user explicitly approves via confirmPlaintextFallback BEFORE plaintext login does it proceed to Plain FTP!
+        var p21 = FtpTransferEngine.BuildAutoConnectCandidates(21);
+        var connInfo = new FtpConnectionInfo("ftp.example.jp", 21, "alice", "secret", EncryptionOption.Auto);
+
+        // Case A: confirmPlaintextFallback == null -> blocks before any Plain FTP login!
+        var attemptedNoPrompt = new List<FluentFTP.FtpEncryptionMode>();
+        var exNoPrompt = await Assert.ThrowsAsync<IOException>(async () =>
+            await FtpTransferEngine.SelectWorkingAutoCandidateAsync(
+                p21,
+                tryConnectAndLoginAsync: (cand, _) =>
+                {
+                    attemptedNoPrompt.Add(cand.EncryptionMode);
+                    return Task.CompletedTask;
+                },
+                verifyListingAsync: (cand, _) =>
+                {
+                    if (cand.EncryptionMode != FluentFTP.FtpEncryptionMode.None)
+                    {
+                        throw new TimeoutException("FTPS LIST timed out");
+                    }
+                    return Task.CompletedTask;
+                },
+                CancellationToken.None,
+                confirmPlaintextFallback: null,
+                connectionInfoForPrompt: connInfo));
+        Assert.DoesNotContain(FluentFTP.FtpEncryptionMode.None, attemptedNoPrompt);
+        Assert.Equal(2, attemptedNoPrompt.Count); // Explicit AutoPassive + Explicit PASV only
+        Assert.Contains("平文", exNoPrompt.Message);
+
+        // Case B: User declines confirmation dialog -> blocks before any Plain FTP login!
+        var attemptedDeclined = new List<FluentFTP.FtpEncryptionMode>();
+        AutoFtpPlaintextFallbackPromptInfo? capturedPrompt = null;
+        await Assert.ThrowsAsync<IOException>(async () =>
+            await FtpTransferEngine.SelectWorkingAutoCandidateAsync(
+                p21,
+                tryConnectAndLoginAsync: (cand, _) =>
+                {
+                    attemptedDeclined.Add(cand.EncryptionMode);
+                    return Task.CompletedTask;
+                },
+                verifyListingAsync: (cand, _) =>
+                {
+                    if (cand.EncryptionMode != FluentFTP.FtpEncryptionMode.None)
+                    {
+                        throw new TimeoutException("FTPS data channel timed out");
+                    }
+                    return Task.CompletedTask;
+                },
+                CancellationToken.None,
+                confirmPlaintextFallback: info =>
+                {
+                    capturedPrompt = info;
+                    return Task.FromResult(false);
+                },
+                connectionInfoForPrompt: connInfo));
+        Assert.NotNull(capturedPrompt);
+        Assert.Equal("ftp.example.jp", capturedPrompt!.Host);
+        Assert.Contains("Explicit FTPS", capturedPrompt.LastEncryptedMethod);
+        Assert.Contains("timed out", capturedPrompt.EncryptedFailureReason);
+        Assert.DoesNotContain(FluentFTP.FtpEncryptionMode.None, attemptedDeclined);
+
+        // Case C: User explicitly approves confirmation dialog BEFORE plaintext login -> proceeds to Plain FTP!
+        var events = new List<string>();
+        var selectedApproved = await FtpTransferEngine.SelectWorkingAutoCandidateAsync(
+            p21,
+            tryConnectAndLoginAsync: (cand, _) =>
+            {
+                events.Add($"login:{cand.EncryptionMode}:{cand.DataConnectionType}");
+                return Task.CompletedTask;
+            },
+            verifyListingAsync: (cand, _) =>
+            {
+                if (cand.EncryptionMode != FluentFTP.FtpEncryptionMode.None)
+                {
+                    throw new TimeoutException("FTPS data channel timed out");
+                }
+                return Task.CompletedTask;
+            },
+            CancellationToken.None,
+            confirmPlaintextFallback: _ =>
+            {
+                events.Add("prompt:approved");
+                return Task.FromResult(true);
+            },
+            connectionInfoForPrompt: connInfo);
+
+        Assert.Equal(FluentFTP.FtpEncryptionMode.None, selectedApproved.EncryptionMode);
+        int promptIdx = events.IndexOf("prompt:approved");
+        int plainLoginIdx = events.IndexOf("login:None:AutoPassive");
+        Assert.True(promptIdx >= 0 && plainLoginIdx > promptIdx);
+    }
+
+    [Fact]
+    public void FtpTransferEngine_ValidateAutoConnectListingOutcome_DistinguishesEmptyDirFromPermissionDenied550AndSwallowedDataErrors()
+    {
+        // P2-01 (v1.1.26):
+        // 1) Normal empty directory (226 or 250 or unambiguous "550 No files found") MUST succeed.
+        FtpTransferEngine.ValidateAutoConnectListingOutcome(
+            new[] { ("227", "Entering Passive Mode"), ("150", "Here comes the directory listing."), ("226", "Directory send OK.") },
+            "226", "Directory send OK.", itemCount: 0, isConnected: true);
+        FtpTransferEngine.ValidateAutoConnectListingOutcome(
+            new[] { ("250", "Directory listing completed.") },
+            "250", "Directory listing completed.", itemCount: 0, isConnected: true);
+        FtpTransferEngine.ValidateAutoConnectListingOutcome(
+            new[] { ("550", "No files found.") },
+            "550", "No files found.", itemCount: 0, isConnected: true);
+
+        // 2) Permission denied 550 (even if FluentFTP swallowed it and later ran CWD 250!) MUST fail!
+        Assert.Throws<IOException>(() => FtpTransferEngine.ValidateAutoConnectListingOutcome(
+            new[] { ("227", "Entering Passive Mode"), ("550", "Permission denied.") },
+            "550", "Permission denied.", itemCount: 0, isConnected: true));
+        Assert.Throws<IOException>(() => FtpTransferEngine.ValidateAutoConnectListingOutcome(
+            new[] { ("550", "Permission denied."), ("250", "CWD command successful.") },
+            "250", "CWD command successful.", itemCount: 0, isConnected: true));
+        Assert.Throws<IOException>(() => FtpTransferEngine.ValidateAutoConnectListingOutcome(
+            new[] { ("550", "Failed to open directory.") },
+            "550", "Failed to open directory.", itemCount: 0, isConnected: true));
+
+        // 3) Swallowed data-connection errors (425/426, or stuck at 227 PASV / 150 Opening without 226/250, or disconnected) MUST fail!
+        Assert.Throws<IOException>(() => FtpTransferEngine.ValidateAutoConnectListingOutcome(
+            new[] { ("425", "Can't open data connection.") },
+            "425", "Can't open data connection.", itemCount: 0, isConnected: true));
+        Assert.Throws<IOException>(() => FtpTransferEngine.ValidateAutoConnectListingOutcome(
+            new[] { ("227", "Entering Passive Mode (1,2,3,4,10,20)") },
+            "227", "Entering Passive Mode (1,2,3,4,10,20)", itemCount: 0, isConnected: true));
+        Assert.Throws<IOException>(() => FtpTransferEngine.ValidateAutoConnectListingOutcome(
+            new[] { ("227", "Entering Passive Mode"), ("150", "Opening data channel") },
+            "150", "Opening data channel", itemCount: 0, isConnected: true));
+        Assert.Throws<IOException>(() => FtpTransferEngine.ValidateAutoConnectListingOutcome(
+            new[] { ("226", "Transfer complete.") },
+            "226", "Transfer complete.", itemCount: 0, isConnected: false));
+    }
+
+    [Fact]
+    public void DefaultRecycleBinService_XdgTrashEnforcesOwnerOnly0700Directories0600TrashInfoAndRejectsForeignOwner()
+    {
+        // P2-02 (v1.1.26):
+        // 1) Moving a file from a 0700 private directory into XDG Trash MUST create Trash / files / info as 0700,
+        //    create .trashinfo as 0600, and tighten the moved file so group/other access is never widened!
+        string privateParent = Path.Combine(_tempRoot, "v1126_private_0700_src");
+        string trashDir = Path.Combine(_tempRoot, "v1126_private_trash");
+        Directory.CreateDirectory(privateParent);
+
+        string srcFile = Path.Combine(privateParent, "secret_doc.txt");
+        File.WriteAllText(srcFile, "confidential-content", Encoding.UTF8);
+
+        if (!OperatingSystem.IsWindows())
+        {
+            const UnixFileMode mode0700 = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
+            const UnixFileMode mode0644 = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.GroupRead | UnixFileMode.OtherRead;
+            File.SetUnixFileMode(privateParent, mode0700);
+            File.SetUnixFileMode(srcFile, mode0644);
+        }
+
+        var svc = new DefaultRecycleBinService { TrashDirectoryOverrideForTest = trashDir };
+        svc.MoveToRecycleBin(srcFile);
+
+        string movedFile = Path.Combine(trashDir, "files", "secret_doc.txt");
+        string infoFile = Path.Combine(trashDir, "info", "secret_doc.txt.trashinfo");
+        Assert.False(File.Exists(srcFile));
+        Assert.True(File.Exists(movedFile));
+        Assert.True(File.Exists(infoFile));
+
+        if (!OperatingSystem.IsWindows())
+        {
+            const UnixFileMode groupOtherMask =
+                UnixFileMode.GroupRead | UnixFileMode.GroupWrite | UnixFileMode.GroupExecute |
+                UnixFileMode.OtherRead | UnixFileMode.OtherWrite | UnixFileMode.OtherExecute;
+
+            Assert.Equal((UnixFileMode)0, File.GetUnixFileMode(trashDir) & groupOtherMask);
+            Assert.Equal((UnixFileMode)0, File.GetUnixFileMode(Path.Combine(trashDir, "files")) & groupOtherMask);
+            Assert.Equal((UnixFileMode)0, File.GetUnixFileMode(Path.Combine(trashDir, "info")) & groupOtherMask);
+            Assert.Equal((UnixFileMode)0, File.GetUnixFileMode(infoFile) & groupOtherMask);
+            Assert.Equal((UnixFileMode)0, File.GetUnixFileMode(movedFile) & groupOtherMask);
+        }
+
+        // 2) Foreign-owned existing Trash directory MUST be rejected (fail closed) across all OSes!
+        string foreignTrash = Path.Combine(_tempRoot, "v1126_foreign_trash");
+        Directory.CreateDirectory(foreignTrash);
+        string srcFile2 = Path.Combine(privateParent, "secret_doc_2.txt");
+        File.WriteAllText(srcFile2, "keep-safe", Encoding.UTF8);
+
+        var foreignSvc = new DefaultRecycleBinService
+        {
+            TrashDirectoryOverrideForTest = foreignTrash,
+            TestCurrentUidOverride = () => 1000u,
+            TestStatDirectoryOverride = _ => (true, 9999u, true, 0x1C0)
+        };
+        Assert.Throws<UnauthorizedAccessException>(() => foreignSvc.MoveToRecycleBin(srcFile2));
+        Assert.True(File.Exists(srcFile2));
+    }
+
+    [Fact]
+    public void DefaultRecycleBinService_XdgTrashInfoPath_EncodesBackslashInUnixFilenamesAsPercent5C()
+    {
+        // P2-03 (v1.1.26): On Linux/macOS, '\' is a valid filename character (NOT a path separator).
+        // .trashinfo Path= MUST encode '\' as %5C so restoring returns the exact original path!
+        const string unixPathWithBackslash = "/home/alice/docs/sub\\name\\file.txt";
+        string encodedUnix = DefaultRecycleBinService.EncodeXdgTrashInfoPath(unixPathWithBackslash, treatBackslashAsSeparator: false);
+        Assert.Equal("/home/alice/docs/sub%5Cname%5Cfile.txt", encodedUnix);
+        Assert.Equal(unixPathWithBackslash, Uri.UnescapeDataString(encodedUnix));
+
+        if (!OperatingSystem.IsWindows())
+        {
+            string workDir = Path.Combine(_tempRoot, "v1126_bs_work");
+            string trashDir = Path.Combine(_tempRoot, "v1126_bs_trash");
+            Directory.CreateDirectory(workDir);
+
+            string bsName = @"file\with\backslash.txt";
+            string bsFullPath = Path.Combine(workDir, bsName);
+            File.WriteAllText(bsFullPath, "backslash-payload", Encoding.UTF8);
+
+            var svc = new DefaultRecycleBinService { TrashDirectoryOverrideForTest = trashDir };
+            svc.MoveToRecycleBin(bsFullPath);
+
+            string moved = Path.Combine(trashDir, "files", bsName);
+            string info = Path.Combine(trashDir, "info", bsName + ".trashinfo");
+            Assert.True(File.Exists(moved));
+            Assert.True(File.Exists(info));
+
+            string? pathLine = File.ReadAllLines(info, Encoding.UTF8).FirstOrDefault(l => l.StartsWith("Path=", StringComparison.Ordinal));
+            Assert.NotNull(pathLine);
+            string encodedVal = pathLine!["Path=".Length..];
+            Assert.Contains("%5C", encodedVal);
+            Assert.Equal(Path.GetFullPath(bsFullPath), Uri.UnescapeDataString(encodedVal));
+        }
     }
 }
 

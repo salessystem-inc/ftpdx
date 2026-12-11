@@ -15,7 +15,7 @@ namespace FTPDX;
 
 public class MainForm : Form
 {
-    private const string AppVersion = "v1.1.25";
+    private const string AppVersion = "v1.1.26";
 
     private readonly FtpTransferEngine _engine = new();
     private CancellationTokenSource? _transferCts;
@@ -162,7 +162,7 @@ public class MainForm : Form
     private readonly Button _btnDisconnect;
     private readonly Label _lblConnBadge = new() { AutoSize = true, Anchor = AnchorStyles.Left };
 
-    // v1.1.25: プロトコル専用オプションバー（FTP/FTPS時は非表示、SFTP/WebDAV/S3選択時のみ表示）
+    // v1.1.26: プロトコル専用オプションバー（FTP/FTPS時は非表示、SFTP/WebDAV/S3選択時のみ表示）
     private FlowLayoutPanel _protocolBar = null!;
     private Label _lblSftpKey = null!;
     private readonly TextBox _txtSftpKeyPath = new() { Width = 240, Anchor = AnchorStyles.Left };
@@ -812,7 +812,7 @@ public class MainForm : Form
         _lblConnBadge.Margin = new Padding(10, 4, 8, 4);
         _themedChecks.Add(_chkAllowInvalidCert);
 
-        // 1.5段目 (v1.1.25): プロトコル専用オプションバー（SFTP / WebDAV / Amazon S3 選択時のみ展開）
+        // 1.5段目 (v1.1.26): プロトコル専用オプションバー（SFTP / WebDAV / Amazon S3 選択時のみ展開）
         _protocolBar = new FlowLayoutPanel
         {
             Dock = DockStyle.Top,
@@ -1585,7 +1585,7 @@ public class MainForm : Form
         ThemeManager.StyleButton(_btnUploadBackupBrowse, _theme);
         ThemeManager.StyleButton(_btnUploadBackupOpen, _theme);
 
-        // v1.1.25: サーバー側旧ファイル自動保存 UI 状態同期
+        // v1.1.26: サーバー側旧ファイル自動保存 UI 状態同期
         var archMode = GetSelectedRemoteArchiveMode();
         bool isTrashMode = archMode == RemoteOldFileArchiveMode.MoveToTrashDir;
         bool remoteReady = IsRemoteViewBoundToActiveSession();
@@ -1861,6 +1861,27 @@ public class MainForm : Form
         return Ask();
     }
 
+    private Task<bool> ConfirmPlaintextFallbackOnUiAsync(AutoFtpPlaintextFallbackPromptInfo info)
+    {
+        bool Ask()
+        {
+            var dr = MessageBox.Show(
+                this,
+                T("msg.auto_plaintext_fallback_body", info.LastEncryptedMethod, info.Host, info.Port, info.EncryptedFailureReason),
+                T("msg.auto_plaintext_fallback_title"),
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Warning,
+                MessageBoxDefaultButton.Button2);
+            return dr == DialogResult.Yes;
+        }
+
+        if (InvokeRequired)
+        {
+            return Task.FromResult((bool)Invoke(new Func<bool>(Ask)));
+        }
+        return Task.FromResult(Ask());
+    }
+
     private void ShowSftpKnownHostsDialog()
     {
         using var dlg = new Form
@@ -1993,7 +2014,7 @@ public class MainForm : Form
     }
 
     /// <summary>
-    /// P1-01 / P2-02 (v1.1.25): Web公開フォルダにおける旧ファイル（.bak / 公開ルート内ごみ箱）の情報漏洩・意図しない実行リスクを
+    /// P1-01 / P2-02 (v1.1.26): Web公開フォルダにおける旧ファイル（.bak / 公開ルート内ごみ箱）の情報漏洩・意図しない実行リスクを
     /// FTP接続先(ResourceKey)・退避先パス（大文字小文字区別）単位で明示確認し、異なるサーバーへ確認結果を引き継がない。
     /// </summary>
     private bool EnsureRemoteArchiveSecurityAcknowledged(
@@ -2248,7 +2269,7 @@ public class MainForm : Form
                 try
                 {
                     string normTrash = FtpTransferEngine.ValidateAndNormalizeRemoteArchiveTrashDir(txtTrash.Text);
-                    // v1.1.25: ごみ箱フォルダ自体を閲覧中に設定画面を開いた場合でも誤ってエラー扱いにならないよう、
+                    // v1.1.26: ごみ箱フォルダ自体を閲覧中に設定画面を開いた場合でも誤ってエラー扱いにならないよう、
                     // プレビュー用のサンプルパスのみ退避フォルダ外のパスへ自動フォールバックする
                     string previewSample = sampleRemoteFile;
                     if (FtpTransferEngine.IsRemotePathUnderDirectory(previewSample, normTrash) ||
@@ -3341,7 +3362,7 @@ public class MainForm : Form
     }
 
     /// <summary>
-    /// v1.1.25: 左右ファイル一覧の各列をヘッダー・表示項目の実文字幅から自動計測し、
+    /// v1.1.26: 左右ファイル一覧の各列をヘッダー・表示項目の実文字幅から自動計測し、
     /// 補助列（サイズ・更新日時・種類）を文字切れゼロに保ちつつペイン最大幅を使って名前列を表示する。
     /// </summary>
     private void AdjustFileListColumns(ListView? lv)
@@ -3448,7 +3469,7 @@ public class MainForm : Form
     }
 
     /// <summary>
-    /// v1.1.25: ローカルペインでチェックまたは選択されたファイル・フォルダを確認ダイアログのうえで Windows のゴミ箱へ移動する。
+    /// v1.1.26: ローカルペインでチェックまたは選択されたファイル・フォルダを確認ダイアログのうえで Windows のゴミ箱へ移動する。
     /// 完全削除は一切行わず、復旧しやすいゴミ箱移動のみを実施する。
     /// </summary>
     private void DeleteSelectedLocalItemsToRecycleBin()
@@ -3706,7 +3727,7 @@ public class MainForm : Form
             _connectedBookmarkName = _cmbBookmarks.SelectedItem is FtpBookmark activeBm && !string.IsNullOrWhiteSpace(activeBm.Name)
                 ? activeBm.Name.Trim()
                 : info.Host;
-            await _engine.ConnectAsync(info, EnqueueLog, CancellationToken.None, ConfirmSftpHostKeyOnUi);
+            await _engine.ConnectAsync(info, EnqueueLog, CancellationToken.None, ConfirmSftpHostKeyOnUi, ConfirmPlaintextFallbackOnUiAsync);
 
             // P1-01: 接続先サイト固有の失敗リストを復元（別サーバーの失敗ジョブを混在させない）
             string siteKey = _engine.ActiveSiteKey;
@@ -6426,7 +6447,7 @@ public class MainForm : Form
             return;
         }
 
-        // P1-01 (v1.1.25): FFFTP の全設定暗号化 INI (EncryptedOptions / EncryptAll=1) は検出時点で確実に中止し、保存・全置換へ進ませない
+        // P1-01 (v1.1.26): FFFTP の全設定暗号化 INI (EncryptedOptions / EncryptAll=1) は検出時点で確実に中止し、保存・全置換へ進ませない
         if (preview.IsEncryptedAllSettings)
         {
             EnqueueLog("INI import blocked: unsupported FFFTP EncryptedOptions / EncryptAll=1 INI detected.");
@@ -6463,7 +6484,7 @@ public class MainForm : Form
                 retryAttempt++;
             }
 
-            // P2-04 (v1.1.25): 全設定暗号化 INI 等で 1 件も復号できなかった場合は既存ブックマークを保護して安全中止する
+            // P2-04 (v1.1.26): 全設定暗号化 INI 等で 1 件も復号できなかった場合は既存ブックマークを保護して安全中止する
             if (res.Bookmarks.Count == 0 && res.PasswordUndecryptedCount > 0)
             {
                 EnqueueLog("INI import aborted: 0 host entries could be decrypted from EncryptedOptions INI.");
@@ -6471,7 +6492,7 @@ public class MainForm : Form
                 return;
             }
 
-            // P2-04 (v1.1.25): 未復号ホストがある場合は保存前に該当ホスト一覧を示して続行確認し、同名既存パスワードを保護する
+            // P2-04 (v1.1.26): 未復号ホストがある場合は保存前に該当ホスト一覧を示して続行確認し、同名既存パスワードを保護する
             if (res.PasswordUndecryptedCount > 0)
             {
                 var listSb = new StringBuilder();
@@ -6773,7 +6794,7 @@ public class MainForm : Form
         void SyncExportPassInputs()
         {
             txtMaster.Enabled = chkPass.Checked;
-            // P2-01 (v1.1.25): 未入力だけでなく公開既定固定鍵 ("DefaultPassword") の手入力時も互換モード明示同意を必須化
+            // P2-01 (v1.1.26): 未入力だけでなく公開既定固定鍵 ("DefaultPassword") の手入力時も互換モード明示同意を必須化
             bool usesDefaultWeak = FfftpIniMigrator.IsDefaultWeakMasterPassword(txtMaster.Text);
             chkCompatWeak.Enabled = chkPass.Checked && usesDefaultWeak;
             if (!chkPass.Checked || !usesDefaultWeak)
@@ -6811,7 +6832,7 @@ public class MainForm : Form
                 }
                 else
                 {
-                    // P2-02 (v1.1.25): FFFTP 標準画面で復元可能なマスターパスワード条件を事前検証
+                    // P2-02 (v1.1.26): FFFTP 標準画面で復元可能なマスターパスワード条件を事前検証
                     var pwErr = FfftpIniMigrator.ValidateExportMasterPassword(txtMaster.Text);
                     if (pwErr == FfftpIniMigrator.ExportMasterPasswordValidationError.LeadingOrTrailingAsciiSpace)
                     {
@@ -6849,7 +6870,7 @@ public class MainForm : Form
         form.CancelButton = cancel;
 
         if (form.ShowDialog(this) != DialogResult.OK) return null;
-        // P2-03 (v1.1.25): パスワード除外時は無効化された入力欄に残った独自マスターを渡さない
+        // P2-03 (v1.1.26): パスワード除外時は無効化された入力欄に残った独自マスターを渡さない
         return (chkPass.Checked, chkPass.Checked ? txtMaster.Text : "", chkPass.Checked && chkCompatWeak.Checked);
     }
 
