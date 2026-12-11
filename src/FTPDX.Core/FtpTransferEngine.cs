@@ -39,10 +39,29 @@ public record FtpConnectionInfo(
     bool S3UseHttp = false,
     string S3SessionToken = "");
 
-public record RemoteSelectionTarget(string FullName, string Name, bool IsDirectory, long Size);
+public record RemoteSelectionTarget(
+    string FullName,
+    string Name,
+    bool IsDirectory,
+    long Size,
+    bool IsSymlink = false,
+    int KnownSpecialBits = 0);
 
-public readonly record struct RemotePermissions(int Owner, int Group, int Others)
+public sealed class RemoteSymlinkSkippedException : Exception
 {
+    public string RemotePath { get; }
+    public RemoteSymlinkSkippedException(string remotePath)
+        : base($"シンボリックリンクのためパーミッション変更をスキップしました: {remotePath}")
+    {
+        RemotePath = remotePath;
+    }
+}
+
+public readonly record struct RemotePermissions(int Owner, int Group, int Others, int Special = 0)
+{
+    public bool SetUid => (Special & 4) != 0;
+    public bool SetGid => (Special & 2) != 0;
+    public bool StickyBit => (Special & 1) != 0;
     public bool OwnerRead => (Owner & 4) != 0;
     public bool OwnerWrite => (Owner & 2) != 0;
     public bool OwnerExecute => (Owner & 1) != 0;
@@ -53,19 +72,23 @@ public readonly record struct RemotePermissions(int Owner, int Group, int Others
     public bool OthersWrite => (Others & 2) != 0;
     public bool OthersExecute => (Others & 1) != 0;
 
-    public int DecimalOctalMode => Owner * 100 + Group * 10 + Others;
-    public string OctalText => $"{Owner}{Group}{Others}";
-    public string SymbolicText => RemotePermissionHelper.FormatSymbolic(Owner, Group, Others);
+    public int DecimalOctalMode => Special * 1000 + Owner * 100 + Group * 10 + Others;
+    public string OctalText => Special > 0 ? $"{Special}{Owner}{Group}{Others}" : $"{Owner}{Group}{Others}";
+    public string FourDigitOctalText => $"{Special}{Owner}{Group}{Others}";
+    public string BasicOctalText => $"{Owner}{Group}{Others}";
+    public string SymbolicText => RemotePermissionHelper.FormatSymbolic(Owner, Group, Others, Special);
     public string FormatDisplay() => $"{OctalText} ({SymbolicText})";
 
     public static RemotePermissions FromFlags(
         bool ownerRead, bool ownerWrite, bool ownerExecute,
         bool groupRead, bool groupWrite, bool groupExecute,
-        bool othersRead, bool othersWrite, bool othersExecute)
+        bool othersRead, bool othersWrite, bool othersExecute,
+        bool setUid = false, bool setGid = false, bool stickyBit = false)
         => new(
             (ownerRead ? 4 : 0) | (ownerWrite ? 2 : 0) | (ownerExecute ? 1 : 0),
             (groupRead ? 4 : 0) | (groupWrite ? 2 : 0) | (groupExecute ? 1 : 0),
-            (othersRead ? 4 : 0) | (othersWrite ? 2 : 0) | (othersExecute ? 1 : 0));
+            (othersRead ? 4 : 0) | (othersWrite ? 2 : 0) | (othersExecute ? 1 : 0),
+            (setUid ? 4 : 0) | (setGid ? 2 : 0) | (stickyBit ? 1 : 0));
 }
 
 public sealed record RemoteChmodResult(
@@ -75,60 +98,81 @@ public sealed record RemoteChmodResult(
     List<string> Errors);
 
 /// <summary>
-/// v1.1.27: サーバー側ファイルの UNIX パーミッション (000〜777) の解析・書式化・妥当性検証を担う共通ヘルパー。
+/// v1.1.27 / v1.1.29: サーバー側ファイルの UNIX パーミッション (000〜777 / 特殊権限付き 0000〜7777) の解析・書式化・妥当性検証を担う共通ヘルパー。
 /// </summary>
 public static class RemotePermissionHelper
 {
-    public static string FormatSymbolic(int owner, int group, int others)
+    public static string FormatSymbolic(int owner, int group, int others, int special = 0)
     {
-        static void WriteTriad(Span<char> dest, int bits)
-        {
-            dest[0] = (bits & 4) != 0 ? 'r' : '-';
-            dest[1] = (bits & 2) != 0 ? 'w' : '-';
-            dest[2] = (bits & 1) != 0 ? 'x' : '-';
-        }
         Span<char> buf = stackalloc char[9];
-        WriteTriad(buf.Slice(0, 3), owner);
-        WriteTriad(buf.Slice(3, 3), group);
-        WriteTriad(buf.Slice(6, 3), others);
+        bool suid = (special & 4) != 0;
+        bool sgid = (special & 2) != 0;
+        bool sticky = (special & 1) != 0;
+
+        buf[0] = (owner & 4) != 0 ? 'r' : '-';
+        buf[1] = (owner & 2) != 0 ? 'w' : '-';
+        buf[2] = (owner & 1) != 0 ? (suid ? 's' : 'x') : (suid ? 'S' : '-');
+
+        buf[3] = (group & 4) != 0 ? 'r' : '-';
+        buf[4] = (group & 2) != 0 ? 'w' : '-';
+        buf[5] = (group & 1) != 0 ? (sgid ? 's' : 'x') : (sgid ? 'S' : '-');
+
+        buf[6] = (others & 4) != 0 ? 'r' : '-';
+        buf[7] = (others & 2) != 0 ? 'w' : '-';
+        buf[8] = (others & 1) != 0 ? (sticky ? 't' : 'x') : (sticky ? 'T' : '-');
+
         return new string(buf);
     }
 
     public static bool TryFromDecimalOctal(int decimalOctalMode, out RemotePermissions permissions)
     {
         permissions = default;
-        if (decimalOctalMode < 0 || decimalOctalMode > 777) return false;
-        int owner = decimalOctalMode / 100;
+        if (decimalOctalMode < 0 || decimalOctalMode > 7777) return false;
+        int special = decimalOctalMode / 1000;
+        int owner = (decimalOctalMode / 100) % 10;
         int group = (decimalOctalMode / 10) % 10;
         int others = decimalOctalMode % 10;
-        if (owner > 7 || group > 7 || others > 7) return false;
-        permissions = new RemotePermissions(owner, group, others);
+        if (special > 7 || owner > 7 || group > 7 || others > 7) return false;
+        permissions = new RemotePermissions(owner, group, others, special);
         return true;
     }
 
     /// <summary>
-    /// "755", "0755", "644", "0600" 等の 3 桁（または先頭 0 付きの 4 桁）8 進パーミッション文字列を厳密解析する。
+    /// "755", "644" 等の 3 桁 8 進数、または "1777", "4755", "0755" 等の 4 桁 8 進数（特殊権限含む）を厳密解析する。
     /// </summary>
     public static bool TryParseOctalMode(string? input, out RemotePermissions permissions)
+        => TryParseOctalMode(input, out permissions, out _);
+
+    public static bool TryParseOctalMode(string? input, out RemotePermissions permissions, out bool hasExplicitSpecialDigit)
     {
         permissions = default;
+        hasExplicitSpecialDigit = false;
         if (string.IsNullOrWhiteSpace(input)) return false;
         string s = input.Trim();
-        if (s.Length == 4 && s[0] == '0')
+        if (s.Length == 3)
         {
-            s = s[1..];
+            if (s[0] < '0' || s[0] > '7' || s[1] < '0' || s[1] > '7' || s[2] < '0' || s[2] > '7')
+            {
+                return false;
+            }
+            permissions = new RemotePermissions(s[0] - '0', s[1] - '0', s[2] - '0', 0);
+            return true;
         }
-        if (s.Length != 3) return false;
-        if (s[0] < '0' || s[0] > '7' || s[1] < '0' || s[1] > '7' || s[2] < '0' || s[2] > '7')
+        if (s.Length == 4)
         {
-            return false;
+            if (s[0] < '0' || s[0] > '7' || s[1] < '0' || s[1] > '7' || s[2] < '0' || s[2] > '7' || s[3] < '0' || s[3] > '7')
+            {
+                return false;
+            }
+            hasExplicitSpecialDigit = true;
+            permissions = new RemotePermissions(s[1] - '0', s[2] - '0', s[3] - '0', s[0] - '0');
+            return true;
         }
-        permissions = new RemotePermissions(s[0] - '0', s[1] - '0', s[2] - '0');
-        return true;
+        return false;
     }
 
     /// <summary>
-    /// "rwxr-xr-x", "-rw-r--r--", "drwxr-xr-x", "rwsr-xr-t" 等のシンボリック権限表記を解析する。
+    /// "rwxr-xr-x", "-rw-r--r--", "drwxrwxrwt", "rwsr-sr-t" 等のシンボリック権限表記（特殊権限含む）を解析する。
     /// </summary>
     public static bool TryParseSymbolicMode(string? raw, out RemotePermissions permissions)
     {
@@ -142,30 +186,47 @@ public static class RemotePermissionHelper
         if (s.Length < 9) return false;
         if (s.Length > 9) s = s[..9];
 
-        static bool TryParseTriad(ReadOnlySpan<char> t, out int bits)
+        static bool TryParseTriad(ReadOnlySpan<char> t, char specialLower, char specialUpper, out int bits, out bool hasSpecial)
         {
             bits = 0;
+            hasSpecial = false;
             if (t[0] == 'r') bits |= 4;
             else if (t[0] != '-') return false;
 
             if (t[1] == 'w') bits |= 2;
             else if (t[1] != '-') return false;
 
-            if (t[2] is 'x' or 's' or 't') bits |= 1;
-            else if (t[2] is not ('-' or 'S' or 'T')) return false;
+            if (t[2] == 'x')
+            {
+                bits |= 1;
+            }
+            else if (t[2] == specialLower)
+            {
+                bits |= 1;
+                hasSpecial = true;
+            }
+            else if (t[2] == specialUpper)
+            {
+                hasSpecial = true;
+            }
+            else if (t[2] != '-')
+            {
+                return false;
+            }
 
             return true;
         }
 
         var span = s.AsSpan();
-        if (!TryParseTriad(span.Slice(0, 3), out int o) ||
-            !TryParseTriad(span.Slice(3, 3), out int g) ||
-            !TryParseTriad(span.Slice(6, 3), out int ot))
+        if (!TryParseTriad(span.Slice(0, 3), 's', 'S', out int o, out bool suid) ||
+            !TryParseTriad(span.Slice(3, 3), 's', 'S', out int g, out bool sgid) ||
+            !TryParseTriad(span.Slice(6, 3), 't', 'T', out int ot, out bool sticky))
         {
             return false;
         }
 
-        permissions = new RemotePermissions(o, g, ot);
+        int special = (suid ? 4 : 0) | (sgid ? 2 : 0) | (sticky ? 1 : 0);
+        permissions = new RemotePermissions(o, g, ot, special);
         return true;
     }
 
@@ -181,8 +242,8 @@ public static class RemotePermissionHelper
 
         if (item.Chmod > 0)
         {
-            int low3 = item.Chmod % 1000;
-            if (TryFromDecimalOctal(low3, out permissions))
+            int low4 = item.Chmod % 10000;
+            if (TryFromDecimalOctal(low4, out permissions))
             {
                 return true;
             }
@@ -196,8 +257,22 @@ public static class RemotePermissionHelper
 
     public static int GetSortKey(FtpListItem? item)
         => TryExtractFromFtpListItem(item, out var perms) ? perms.DecimalOctalMode : -1;
-}
 
+    /// <summary>
+    /// P2-05 (v1.1.29): 通常の 9 ビットのみ変更する場合は対象固有の既存特殊ビット (SetUID/SetGID/Sticky) を保持し、
+    /// 明示変更時 (applySpecialBits == true) のみ指定された特殊ビットを適用する。
+    /// </summary>
+    public static RemotePermissions ResolveEffectivePermissions(
+        RemotePermissions requested,
+        int existingSpecialBits,
+        bool applySpecialBits)
+    {
+        int effectiveSpecial = applySpecialBits
+            ? Math.Clamp(requested.Special, 0, 7)
+            : Math.Clamp(existingSpecialBits, 0, 7);
+        return new RemotePermissions(requested.Owner, requested.Group, requested.Others, effectiveSpecial);
+    }
+}
 
 public record LocalSelectionTarget(string LocalPath, bool IsDirectory, bool IsTypeUnknown = false);
 
@@ -4675,19 +4750,22 @@ public class FtpTransferEngine : IAsyncDisposable
             };
         }
 
+        // P1-01 / P2-01 (v1.1.29): すべての暗号化候補を必ず平文 FTP 候補より先に検証し、
+        // 21・990 以外のポートでも Implicit FTPS (AutoPassive / PASV) の双方を含める。
         var list = new List<AutoFtpAttemptCandidate>
         {
             new(FtpEncryptionMode.Explicit, FtpDataConnectionType.AutoPassive, "Explicit FTPS (AutoPassive)"),
-            new(FtpEncryptionMode.Explicit, FtpDataConnectionType.PASV, "Explicit FTPS (PASV)"),
-            new(FtpEncryptionMode.None, FtpDataConnectionType.AutoPassive, "Plain FTP (AutoPassive)"),
-            new(FtpEncryptionMode.None, FtpDataConnectionType.PASV, "Plain FTP (PASV)")
+            new(FtpEncryptionMode.Explicit, FtpDataConnectionType.PASV, "Explicit FTPS (PASV)")
         };
 
         if (port != 21)
         {
             list.Add(new AutoFtpAttemptCandidate(FtpEncryptionMode.Implicit, FtpDataConnectionType.AutoPassive, "Implicit FTPS (AutoPassive)"));
+            list.Add(new AutoFtpAttemptCandidate(FtpEncryptionMode.Implicit, FtpDataConnectionType.PASV, "Implicit FTPS (PASV)"));
         }
 
+        list.Add(new AutoFtpAttemptCandidate(FtpEncryptionMode.None, FtpDataConnectionType.AutoPassive, "Plain FTP (AutoPassive)"));
+        list.Add(new AutoFtpAttemptCandidate(FtpEncryptionMode.None, FtpDataConnectionType.PASV, "Plain FTP (PASV)"));
         return list;
     }
 
@@ -4776,34 +4854,78 @@ public class FtpTransferEngine : IAsyncDisposable
             throw new IOException("フォルダ一覧の完了応答をサーバーから確認できませんでした（データ接続またはコマンド応答の異常）。");
         }
 
-        bool sawTransferComplete = false;
-        bool sawUnambiguousEmpty550 = false;
+        // P2-01 (v1.1.29): 応答列を時系列に追跡し、先行する EPSV/MLSD 拒否 (500/502/522 等) の後に
+        // PASV (227) ＋ LIST (125/150 -> 226/250) で正常回復・完了したケースを正当に受理する。
+        // 一方で 550 権限拒否のあとに CWD 復元 (250) だけが返るケースや、150 のまま 426/未完了で終わったケースは確実に拒否する。
+        bool dataOpened = false;
+        bool transferCompleted = false;
+        bool unambiguousEmpty550 = false;
+        (string Code, string Message)? lastError = null;
+        (string Code, string Message)? errorAfterCompletion = null;
 
         foreach (var (code, msg) in replies)
         {
             if (code.Length == 0) continue;
 
+            if (code == "125" || code == "150")
+            {
+                dataOpened = true;
+                transferCompleted = false;
+                unambiguousEmpty550 = false;
+                errorAfterCompletion = null;
+                continue;
+            }
+
+            if (code == "226")
+            {
+                // RFC 959: 226 はデータ転送完了専用応答（CWD 等では返らない）
+                transferCompleted = true;
+                dataOpened = false;
+                errorAfterCompletion = null;
+                continue;
+            }
+
+            if (code == "250")
+            {
+                // 125/150 の直後に返る 250 のみデータ転送完了として受理し、単独の 250 (CWD 等) は完了とみなさない
+                if (dataOpened)
+                {
+                    transferCompleted = true;
+                    dataOpened = false;
+                    errorAfterCompletion = null;
+                }
+                continue;
+            }
+
             if (code[0] == '4' || code[0] == '5')
             {
                 if (code == "550" && itemCount == 0 && IsUnambiguousEmptyDirectory550Message(msg))
                 {
-                    sawUnambiguousEmpty550 = true;
+                    unambiguousEmpty550 = true;
+                    dataOpened = false;
+                    errorAfterCompletion = null;
                     continue;
                 }
-                throw new IOException($"フォルダ一覧の取得がサーバーから拒否または失敗しました ({code} {msg})。");
-            }
 
-            // RFC 959 / RFC 3659: 226 (Transfer complete / Directory send OK) または 250 (一部FTPDの一覧完了) のみ完了応答として受理。
-            // 227 (PASV) / 229 (EPSV) / 200 (TYPE/PORT) / 150 (Opening data connection) 単体では完了とみなさない。
-            if (code == "226" || code == "250")
-            {
-                sawTransferComplete = true;
+                dataOpened = false;
+                lastError = (code, msg);
+                if (transferCompleted || unambiguousEmpty550)
+                {
+                    errorAfterCompletion = (code, msg);
+                    transferCompleted = false;
+                    unambiguousEmpty550 = false;
+                }
             }
         }
 
-        if (sawTransferComplete || sawUnambiguousEmpty550)
+        if ((transferCompleted || unambiguousEmpty550) && !dataOpened && errorAfterCompletion == null)
         {
             return;
+        }
+
+        if (lastError.HasValue)
+        {
+            throw new IOException($"フォルダ一覧の取得がサーバーから拒否または失敗しました ({lastError.Value.Code} {lastError.Value.Message})。");
         }
 
         var last = replies[^1];
@@ -4876,23 +4998,25 @@ public class FtpTransferEngine : IAsyncDisposable
     {
         var failures = new List<string>(candidates.Count);
         Exception? lastEx = null;
-        bool encryptedAuthSucceeded = false;
+        bool attemptedEncrypted = false;
         string lastEncryptedMethod = "";
-        string lastEncryptedListingFailure = "";
+        string lastEncryptedFailure = "";
         bool plaintextFallbackConfirmed = false;
 
         foreach (var cand in candidates)
         {
             ct.ThrowIfCancellationRequested();
 
-            // P1-01 (v1.1.26): FTPS で一度でも認証に成功した後は、利用者が明示承認しない限り平文 FTP 候補へ絶対に認証情報を送らない
-            if (cand.EncryptionMode == FtpEncryptionMode.None && encryptedAuthSucceeded && !plaintextFallbackConfirmed)
+            // P1-01 (v1.1.29): 自動接続ですべての暗号化 (FTPS) 候補が失敗した場合
+            // （AUTH TLS 拒否、認証後の PBSZ/PROT P 失敗、データチャネル一覧取得失敗のすべてを含む）、
+            // 平文 FTP へ認証情報を送信する前に必ず利用者の明示同意を必須化する（未指定・拒否時は即中止）。
+            if (cand.EncryptionMode == FtpEncryptionMode.None && attemptedEncrypted && !plaintextFallbackConfirmed)
             {
                 if (confirmPlaintextFallback == null)
                 {
                     string blockedMsg =
-                        $"FTPS ({lastEncryptedMethod}) での認証には成功しましたが、フォルダ一覧の取得に失敗しました ({lastEncryptedListingFailure})。" +
-                        "認証情報の平文送信を防ぐため、平文 FTP への自動切替を中止しました。";
+                        $"暗号化接続 ({lastEncryptedMethod}) に失敗しました ({lastEncryptedFailure})。" +
+                        "認証情報の無断平文送信を防ぐため、平文 FTP への自動切替を中止しました。";
                     log?.Invoke($"[自動接続・安全停止] {blockedMsg}");
                     throw new IOException(blockedMsg, lastEx);
                 }
@@ -4902,13 +5026,13 @@ public class FtpTransferEngine : IAsyncDisposable
                     Port: connectionInfoForPrompt?.Port ?? 21,
                     User: connectionInfoForPrompt?.User ?? "",
                     LastEncryptedMethod: lastEncryptedMethod,
-                    EncryptedFailureReason: lastEncryptedListingFailure);
+                    EncryptedFailureReason: lastEncryptedFailure);
 
                 bool userApproved = await confirmPlaintextFallback(promptInfo);
                 if (!userApproved)
                 {
                     string cancelMsg =
-                        $"FTPS ({lastEncryptedMethod}) でのフォルダ一覧取得に失敗しました ({lastEncryptedListingFailure})。" +
+                        $"暗号化接続 ({lastEncryptedMethod}) に失敗しました ({lastEncryptedFailure})。" +
                         "平文 FTP への切替が許可されなかったため接続を中止しました。";
                     log?.Invoke($"[自動接続・中止] {cancelMsg}");
                     throw new IOException(cancelMsg, lastEx);
@@ -4916,6 +5040,12 @@ public class FtpTransferEngine : IAsyncDisposable
 
                 plaintextFallbackConfirmed = true;
                 log?.Invoke("[自動接続] 利用者の明示承認により、平文 FTP 候補での接続検証を続行します。");
+            }
+
+            if (cand.EncryptionMode != FtpEncryptionMode.None)
+            {
+                attemptedEncrypted = true;
+                lastEncryptedMethod = cand.Label;
             }
 
             TResource resource;
@@ -4934,17 +5064,14 @@ public class FtpTransferEngine : IAsyncDisposable
                     log?.Invoke($"[自動接続] {cand.Label} で認証拒否 (530) を検出したため安全に中断しました。");
                     throw;
                 }
+                if (cand.EncryptionMode != FtpEncryptionMode.None)
+                {
+                    lastEncryptedFailure = connectEx.Message;
+                }
                 lastEx = connectEx;
                 failures.Add($"{cand.Label}: {connectEx.Message}");
                 log?.Invoke($"[自動接続] {cand.Label} では接続に失敗したため次候補を試行します: {connectEx.Message}");
                 continue;
-            }
-
-            // ここへ到達した時点でログイン (認証) は完了済み。以降は認証後の検証フェーズ。
-            if (cand.EncryptionMode != FtpEncryptionMode.None)
-            {
-                encryptedAuthSucceeded = true;
-                lastEncryptedMethod = cand.Label;
             }
 
             try
@@ -4969,7 +5096,7 @@ public class FtpTransferEngine : IAsyncDisposable
                 }
                 if (cand.EncryptionMode != FtpEncryptionMode.None)
                 {
-                    lastEncryptedListingFailure = listEx.Message;
+                    lastEncryptedFailure = listEx.Message;
                 }
                 lastEx = listEx;
                 failures.Add($"{cand.Label} (一覧検証): {listEx.Message}");
@@ -6991,12 +7118,13 @@ public class FtpTransferEngine : IAsyncDisposable
         bool applyToFiles,
         bool applyToDirectories,
         Action<string> log,
-        CancellationToken ct)
+        CancellationToken ct,
+        bool applySpecialBits = false)
     {
         if (_connInfo == null) throw new InvalidOperationException("サーバーに接続してください。");
         if (!RemotePermissionHelper.TryFromDecimalOctal(decimalOctalMode, out var perms))
         {
-            throw new ArgumentOutOfRangeException(nameof(decimalOctalMode), "パーミッションは 000〜777 の有効な 8 進数で指定してください。");
+            throw new ArgumentOutOfRangeException(nameof(decimalOctalMode), "パーミッションは 000〜777（または特殊権限付き 0000〜7777）の有効な 8 進数で指定してください。");
         }
         if (targets == null || targets.Count == 0)
         {
@@ -7020,7 +7148,8 @@ public class FtpTransferEngine : IAsyncDisposable
                 {
                     try
                     {
-                        return await _browseClient!.GetListingAsync(dirPath, FtpListOption.Auto, token);
+                        // P2-03 (v1.1.29): FTP の 550 権限拒否が空配列へ吸収されないよう厳密応答検証付き一覧取得を使用
+                        return await _browseClient!.GetListingStrictAsync(dirPath, FtpListOption.Auto, token);
                     }
                     catch (OperationCanceledException) when (token.IsCancellationRequested)
                     {
@@ -7029,31 +7158,52 @@ public class FtpTransferEngine : IAsyncDisposable
                     catch (Exception ex) when (!IsFtpProtocolRejection(ex))
                     {
                         await reconnect(token);
-                        return await _browseClient!.GetListingAsync(dirPath, FtpListOption.Auto, token);
+                        return await _browseClient!.GetListingStrictAsync(dirPath, FtpListOption.Auto, token);
                     }
                 },
-                setPermissionsAsync: async (remotePath, mode, token) =>
+                setPermissionsAsync: async (remotePath, mode, knownSpecial, token) =>
                 {
                     try
                     {
-                        await _browseClient!.SetPermissionsAsync(remotePath, mode, token);
+                        await _browseClient!.SetPermissionsAsync(remotePath, mode, applySpecialBits, token, knownSpecial);
                     }
                     catch (OperationCanceledException) when (token.IsCancellationRequested)
+                    {
+                        throw;
+                    }
+                    catch (RemoteSymlinkSkippedException)
                     {
                         throw;
                     }
                     catch (Exception ex) when (!IsFtpProtocolRejection(ex) && ex is not NotSupportedException)
                     {
                         await reconnect(token);
-                        await _browseClient!.SetPermissionsAsync(remotePath, mode, token);
+                        await _browseClient!.SetPermissionsAsync(remotePath, mode, applySpecialBits, token, knownSpecial);
                     }
                 },
                 log,
-                ct);
+                ct,
+                checkIsSymlinkAsync: async (remotePath, token) =>
+                {
+                    try
+                    {
+                        return await _browseClient!.IsSymbolicLinkAsync(remotePath, token);
+                    }
+                    catch (OperationCanceledException) when (token.IsCancellationRequested)
+                    {
+                        throw;
+                    }
+                    catch (Exception ex) when (!IsFtpProtocolRejection(ex))
+                    {
+                        await reconnect(token);
+                        return await _browseClient!.IsSymbolicLinkAsync(remotePath, token);
+                    }
+                },
+                applySpecialBits: applySpecialBits);
         }, ct);
     }
 
-    internal static async Task<RemoteChmodResult> ChangePermissionsCoreAsync(
+    internal static Task<RemoteChmodResult> ChangePermissionsCoreAsync(
         IReadOnlyList<RemoteSelectionTarget> targets,
         int decimalOctalMode,
         bool recursive,
@@ -7062,11 +7212,45 @@ public class FtpTransferEngine : IAsyncDisposable
         Func<string, CancellationToken, Task<FtpListItem[]>> listDirectoryAsync,
         Func<string, int, CancellationToken, Task> setPermissionsAsync,
         Action<string>? log,
-        CancellationToken ct)
+        CancellationToken ct,
+        Func<string, CancellationToken, Task<bool>>? checkIsSymlinkAsync = null,
+        bool applySpecialBits = false)
+        => ChangePermissionsCoreAsync(
+            targets,
+            decimalOctalMode,
+            recursive,
+            applyToFiles,
+            applyToDirectories,
+            listDirectoryAsync,
+            (path, mode, _, token) => setPermissionsAsync(path, mode, token),
+            log,
+            ct,
+            checkIsSymlinkAsync,
+            applySpecialBits);
+
+    /// <summary>
+    /// v1.1.27 / v1.1.29 (P2-03, P2-04, P2-05):
+    /// ・P2-03: 再帰ディレクトリ CHMOD は「子要素をすべて処理してから親ディレクトリを変更する」後順 (post-order) を徹底し、
+    ///   000 や 644 等の探索権限を落とすモードでも配下の更新を取りこぼさない。また列挙失敗時は未処理エラーとして明示記録する。
+    /// ・P2-04: 直接選択・再帰走査のいずれでもシンボリックリンク (IsSymlink / FtpObjectType.Link / 適用直前チェック) を確実に除外する。
+    /// ・P2-05: 特殊権限 (SetUID/SetGID/Sticky) を明示変更しない場合は各対象の既存特殊ビットを保持する。
+    /// </summary>
+    internal static async Task<RemoteChmodResult> ChangePermissionsCoreAsync(
+        IReadOnlyList<RemoteSelectionTarget> targets,
+        int decimalOctalMode,
+        bool recursive,
+        bool applyToFiles,
+        bool applyToDirectories,
+        Func<string, CancellationToken, Task<FtpListItem[]>> listDirectoryAsync,
+        Func<string, int, int, CancellationToken, Task> setPermissionsAsync,
+        Action<string>? log,
+        CancellationToken ct,
+        Func<string, CancellationToken, Task<bool>>? checkIsSymlinkAsync = null,
+        bool applySpecialBits = false)
     {
         if (!RemotePermissionHelper.TryFromDecimalOctal(decimalOctalMode, out var perms))
         {
-            throw new ArgumentOutOfRangeException(nameof(decimalOctalMode), "パーミッションは 000〜777 の有効な 8 進数で指定してください。");
+            throw new ArgumentOutOfRangeException(nameof(decimalOctalMode), "パーミッションは 000〜777（または特殊権限付き 0000〜7777）の有効な 8 進数で指定してください。");
         }
 
         int succeeded = 0;
@@ -7076,17 +7260,36 @@ public class FtpTransferEngine : IAsyncDisposable
         var appliedPaths = new HashSet<string>(StringComparer.Ordinal);
         var visitedDirs = new HashSet<string>(StringComparer.Ordinal);
 
-        async Task ApplySingleAsync(string path, bool isDir)
+        async Task<bool> ApplySingleAsync(string path, bool isDir, int knownSpecialBits, bool verifySymlinkBeforeApply, bool bypassScopeFilter = false)
         {
-            if (isDir && !applyToDirectories) return;
-            if (!isDir && !applyToFiles) return;
-            if (!appliedPaths.Add(path)) return;
+            if (!bypassScopeFilter)
+            {
+                if (isDir && !applyToDirectories) return true;
+                if (!isDir && !applyToFiles) return true;
+            }
+            if (!appliedPaths.Add(path)) return true;
 
             try
             {
-                await setPermissionsAsync(path, perms.DecimalOctalMode, ct);
+                // P2-04 (v1.1.29): 適用直前にシンボリックリンクでないことを再確認（SFTP OpenSSH のリンク先誤変更を防止）
+                if (verifySymlinkBeforeApply && checkIsSymlinkAsync != null && await checkIsSymlinkAsync(path, ct))
+                {
+                    skippedSymlinks++;
+                    log?.Invoke($"[CHMOD Skip Symlink] {path}");
+                    return false;
+                }
+
+                await setPermissionsAsync(path, perms.DecimalOctalMode, knownSpecialBits, ct);
                 succeeded++;
-                log?.Invoke($"[CHMOD] {perms.OctalText} ({perms.SymbolicText}) -> {path}");
+                string displayMode = applySpecialBits ? perms.FourDigitOctalText : perms.BasicOctalText;
+                log?.Invoke($"[CHMOD] {displayMode} -> {path}");
+                return true;
+            }
+            catch (RemoteSymlinkSkippedException)
+            {
+                skippedSymlinks++;
+                log?.Invoke($"[CHMOD Skip Symlink] {path}");
+                return false;
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
@@ -7097,18 +7300,28 @@ public class FtpTransferEngine : IAsyncDisposable
                 failed++;
                 errors.Add($"{path}: {ex.Message}");
                 log?.Invoke($"[CHMOD Error] {path}: {ex.Message}");
+                return false;
             }
         }
 
-        async Task WalkRecursiveAsync(string rootDir)
+        async Task ProcessDirectoryPostOrderAsync(string rootDir, int rootKnownSpecialBits)
         {
-            var stack = new Stack<string>();
-            if (visitedDirs.Add(rootDir)) stack.Push(rootDir);
+            // 明示スタックによる非再帰後順走査 (expanded == false: 列挙前, expanded == true: 配下処理済み・自身の適用待ち)
+            var stack = new Stack<(string Dir, int KnownSpecialBits, bool Expanded)>();
+            if (!visitedDirs.Add(rootDir)) return;
+            stack.Push((rootDir, rootKnownSpecialBits, false));
 
             while (stack.Count > 0)
             {
                 ct.ThrowIfCancellationRequested();
-                string dir = stack.Pop();
+                var (dir, dirKnownSpecial, expanded) = stack.Pop();
+
+                if (expanded)
+                {
+                    await ApplySingleAsync(dir, isDir: true, dirKnownSpecial, verifySymlinkBeforeApply: false);
+                    continue;
+                }
+
                 FtpListItem[] children;
                 try
                 {
@@ -7118,14 +7331,49 @@ public class FtpTransferEngine : IAsyncDisposable
                 {
                     throw;
                 }
-                catch (Exception ex)
+                catch (Exception listEx)
                 {
-                    failed++;
-                    errors.Add($"{dir}: {ex.Message}");
-                    log?.Invoke($"[CHMOD Scan Error] {dir}: {ex.Message}");
-                    continue;
+                    // 既に 000 等で読取不可のフォルダへ所有者 r+x (5) を付与する回復ケースのみ、先に親を解除して1回だけ再列挙を試行
+                    bool canUnlockAndRetry = applyToDirectories && (perms.Owner & 5) == 5 && !appliedPaths.Contains(dir);
+                    if (canUnlockAndRetry)
+                    {
+                        bool unlocked = await ApplySingleAsync(dir, isDir: true, dirKnownSpecial, verifySymlinkBeforeApply: false);
+                        if (unlocked)
+                        {
+                            try
+                            {
+                                children = await listDirectoryAsync(dir, ct);
+                            }
+                            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                            {
+                                throw;
+                            }
+                            catch (Exception retryEx)
+                            {
+                                failed++;
+                                errors.Add($"{dir} (配下列挙失敗): {retryEx.Message}");
+                                log?.Invoke($"[CHMOD Scan Error] {dir}: {retryEx.Message}");
+                                continue;
+                            }
+                        }
+                        else
+                        {
+                            continue;
+                        }
+                    }
+                    else
+                    {
+                        failed++;
+                        errors.Add($"{dir} (配下列挙失敗): {listEx.Message}");
+                        log?.Invoke($"[CHMOD Scan Error] {dir}: {listEx.Message}");
+                        continue;
+                    }
                 }
 
+                // 親ディレクトリ自身は配下のすべてのファイル・サブフォルダ処理が終わった「後」に変更する
+                stack.Push((dir, dirKnownSpecial, true));
+
+                var childDirs = new List<(string Path, int KnownSpecial)>();
                 foreach (var child in children)
                 {
                     ct.ThrowIfCancellationRequested();
@@ -7154,12 +7402,26 @@ public class FtpTransferEngine : IAsyncDisposable
                         continue;
                     }
 
+                    int childSpecial = RemotePermissionHelper.TryExtractFromFtpListItem(child, out var childPerms)
+                        ? childPerms.Special
+                        : 0;
                     bool childIsDir = child.Type == FtpObjectType.Directory;
-                    await ApplySingleAsync(childPath, childIsDir);
-                    if (childIsDir && visitedDirs.Add(childPath))
+                    if (childIsDir)
                     {
-                        stack.Push(childPath);
+                        if (visitedDirs.Add(childPath))
+                        {
+                            childDirs.Add((childPath, childSpecial));
+                        }
                     }
+                    else
+                    {
+                        await ApplySingleAsync(childPath, isDir: false, childSpecial, verifySymlinkBeforeApply: false);
+                    }
+                }
+
+                for (int i = childDirs.Count - 1; i >= 0; i--)
+                {
+                    stack.Push((childDirs[i].Path, childDirs[i].KnownSpecial, false));
                 }
             }
         }
@@ -7186,14 +7448,25 @@ public class FtpTransferEngine : IAsyncDisposable
                 continue;
             }
 
-            if (!recursive)
+            // P2-04 (v1.1.29): 直接選択またはチェック混在で渡されたシンボリックリンクも対象外としてスキップ
+            if (t.IsSymlink)
             {
-                if (!appliedPaths.Add(exact)) continue;
+                skippedSymlinks++;
+                log?.Invoke($"[CHMOD Skip Symlink] {exact}");
+                continue;
+            }
+
+            // 直接選択項目は適用・走査前にサーバー側でもシンボリックリンクでないことを再確認
+            if (checkIsSymlinkAsync != null)
+            {
                 try
                 {
-                    await setPermissionsAsync(exact, perms.DecimalOctalMode, ct);
-                    succeeded++;
-                    log?.Invoke($"[CHMOD] {perms.OctalText} ({perms.SymbolicText}) -> {exact}");
+                    if (await checkIsSymlinkAsync(exact, ct))
+                    {
+                        skippedSymlinks++;
+                        log?.Invoke($"[CHMOD Skip Symlink] {exact}");
+                        continue;
+                    }
                 }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested)
                 {
@@ -7202,17 +7475,23 @@ public class FtpTransferEngine : IAsyncDisposable
                 catch (Exception ex)
                 {
                     failed++;
-                    errors.Add($"{exact}: {ex.Message}");
-                    log?.Invoke($"[CHMOD Error] {exact}: {ex.Message}");
+                    errors.Add($"{exact} (種別確認失敗): {ex.Message}");
+                    log?.Invoke($"[CHMOD Link Check Error] {exact}: {ex.Message}");
+                    continue;
                 }
+            }
+
+            if (!recursive)
+            {
+                await ApplySingleAsync(exact, t.IsDirectory, t.KnownSpecialBits, verifySymlinkBeforeApply: false, bypassScopeFilter: true);
+            }
+            else if (t.IsDirectory)
+            {
+                await ProcessDirectoryPostOrderAsync(exact, t.KnownSpecialBits);
             }
             else
             {
-                await ApplySingleAsync(exact, t.IsDirectory);
-                if (t.IsDirectory)
-                {
-                    await WalkRecursiveAsync(exact);
-                }
+                await ApplySingleAsync(exact, isDir: false, t.KnownSpecialBits, verifySymlinkBeforeApply: false);
             }
         }
 

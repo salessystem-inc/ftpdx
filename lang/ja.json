@@ -2,7 +2,7 @@
   "code": "ja",
   "name": "日本語",
   "author": "salessystem-inc",
-  "version": "1.1.28",
+  "version": "1.1.29",
   "strings": {
     "app.title": "FTPDX {0} — 軽量・高耐久 並列FTP/FTPSクライアント",
     "app.about_title": "FTPDX バージョン情報",
@@ -470,7 +470,7 @@
     "msg.local_delete_failed": "ゴミ箱への移動に失敗しました:\n{0}",
     "msg.local_delete_partial": "{0} 件をゴミ箱へ移動しました（失敗: {1} 件）:\n{2}",
     "msg.auto_plaintext_fallback_title": "平文 FTP への切替確認（セキュリティ警告）",
-    "msg.auto_plaintext_fallback_body": "FTPS ({0}) でのログインには成功しましたが、フォルダ一覧の取得に失敗しました。\n\n対象: {1}:{2}\n理由: {3}\n\n平文 FTP（非暗号化）へ切り替えて再試行すると、ユーザー名・パスワードやファイル内容が暗号化されずに送信されます。\n平文 FTP への切替を許可して接続を続行しますか？（安全な既定は「いいえ」）",
+    "msg.auto_plaintext_fallback_body": "暗号化接続 ({0}) に失敗しました。\n\n対象: {1}:{2}\n理由: {3}\n\n平文 FTP（非暗号化）へ切り替えて再試行すると、ユーザー名・パスワードやファイル内容が暗号化されずに送信されます。\n平文 FTP への切替を許可して接続を続行しますか？（安全な既定は「いいえ」）",
     "col.permissions": "属性",
     "ctx.remote.chmod": "属性変更 (CHMOD)...",
     "chmod.title": "パーミッション（属性）の変更 (CHMOD)",
@@ -484,16 +484,22 @@
     "chmod.read": "読取 (4)",
     "chmod.write": "書込 (2)",
     "chmod.exec": "実行 (1)",
-    "chmod.numeric_label": "数値指定 (000〜777):",
+    "chmod.numeric_label": "数値指定 (000〜777 / 4桁で特殊権限):",
     "chmod.presets_label": "プリセット:",
     "chmod.recursive": "サブフォルダ内の項目にも再帰的に適用する（シンボリックリンクは除外）",
     "chmod.scope_all": "ファイル・フォルダ両方",
     "chmod.scope_files": "ファイルのみ",
     "chmod.scope_dirs": "フォルダのみ",
-    "chmod.invalid_mode": "パーミッションは 000〜777 の有効な 3 桁 8 進数（例: 755, 644, 600）で入力してください。",
+    "chmod.invalid_mode": "パーミッションは 000〜777（または特殊権限付き 0000〜7777）の有効な 8 進数で入力してください。",
     "chmod.not_supported": "現在接続中のプロトコル（WebDAV / Amazon S3 等）は UNIX パーミッション変更 (CHMOD) に対応していません。",
     "chmod.done": "パーミッションを {0} ({1}) へ変更しました（成功: {2} 件）。",
     "chmod.partial": "パーミッション変更が完了しました（成功: {0} 件 / 失敗: {1} 件）:\n{2}",
-    "chmod.failed": "パーミッションの変更に失敗しました:\n{0}"
+    "chmod.failed": "パーミッションの変更に失敗しました:\n{0}",
+    "chmod.change_special": "特殊権限も変更する（未チェック時は各対象の SetUID / SetGID / Sticky を保持）",
+    "chmod.setuid": "SetUID (4000)",
+    "chmod.setgid": "SetGID (2000)",
+    "chmod.sticky": "Sticky (1000)",
+    "chmod.skipped_symlinks_note": "\n（シンボリックリンク {0} 件は安全のため対象外としました）",
+    "chmod.only_symlinks": "選択された項目はすべてシンボリックリンクのため、安全のためパーミッション変更の対象外です。"
   }
 }

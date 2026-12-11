@@ -1,3 +1,28 @@
+## [v1.1.29] - 2026-12-11 (P1 1件＋P2 6件 全修正: 自動接続の平文同意必須化・EPSV→PASV回復受理・Linuxハードリンク権限保持・再帰CHMOD後順化＆厳密列挙・シンボリックリンク完全除外・特殊権限12bit保持＆設定・Avalonia狭小ペイン同期横スクロール)
+
+### Security & Critical Fixes (P1: 1件修正)
+- **【P1-01】自動接続 (`Auto`) で暗号化候補が失敗した全経路（認証後の `PBSZ`/`PROT P` 失敗・TLS 拒否・一覧失敗）において、平文 FTP 送信前に利用者の明示同意を必須化 (`FtpTransferEngine.cs`, `LocalizationManager.cs`, `lang/*.json`)**:
+  - `BuildAutoConnectCandidates()` ですべての暗号化候補を必ず平文 FTP 候補より先へ配置（21・990 以外のポートにも `Implicit FTPS (PASV)` を追加）。
+  - `SelectWorkingAutoResourceAsync()` で暗号化候補を試行した後は、失敗段階を問わず平文 FTP へ認証情報を送る前に必ず `confirmPlaintextFallback` による明示承認を要求し、未指定・拒否時は即座に安全中止するよう修正。
+
+### Fixed & Improved (P2: 全 6 件完了)
+- **【P2-01】IPv4 `AutoPassive` で先行する `EPSV` 拒否後に `PASV` で回復・完了した候補を正当に受理 (`src/FTPDX.Core/FtpTransferEngine.cs`)**:
+  - `ValidateAutoConnectListingOutcome()` を時系列状態遷移へ刷新し、`500`/`502` の `EPSV`/`MLSD` 拒否の後に `227`＋`150`/`125`＋`226`/`250` で完了した候補を受理しつつ、`550 Permission denied` 後の単独 `250 CWD` や `426` 未完了は引き続き確実に拒否。
+- **【P2-02】Linux（および macOS 代替経路）のごみ箱移動で未選択ハードリンクの権限が変わらないよう修正 (`src/FTPDX.Core/Platform/PlatformServices.cs`)**:
+  - 移動後のファイル実体に対する権限変更を廃止し、`Trash` / `files` / `info` の `0700` および `.trashinfo` の `0600` によってアクセス保護を行いつつ、ファイル実体とハードリンクの権限をそのまま保持。
+- **【P2-03】再帰 CHMOD を後順（配下を先に変更し親ディレクトリを最後に変更）へ変更し、FTP 列挙拒否も厳密検出 (`FtpTransferEngine.cs`, `RemoteStorageClients.cs`)**:
+  - `ProcessDirectoryPostOrderAsync()` により `000` 等の探索権限を外すモードでも全配下を更新してから親ディレクトリを変更（既に読取不可のフォルダへ所有者 `r+x` を付与する回復ケースのみ 1 回解除再試行）。
+  - `IRemoteStorageClient.GetListingStrictAsync()` を新設し、FTP で `550 Permission denied` が空一覧に吸収されて「成功・失敗 0 件」と誤表示される経路を完全に遮断。
+- **【P2-04】直接選択・チェック混在のシンボリックリンクも CHMOD 対象から完全除外 (`FtpTransferEngine.cs`, `RemoteStorageClients.cs`, `MainForm.cs`, `MainWindow.cs`)**:
+  - `RemoteSelectionTarget.IsSymlink` の引き継ぎに加え、`IRemoteStorageClient.IsSymbolicLinkAsync()` と SFTP 適用直前の `GetAsync` (`lstat`) 確認により、直接選択・混在選択・再帰走査のすべてでシンボリックリンクをスキップしてリンク先権限の誤変更を防止し、除外件数を完了画面へ明示表示。
+- **【P2-05】SFTP/FTP の特殊権限（SetUID / SetGID / Sticky Bit：`1777` 等）の表示・保持・明示変更に対応 (`FtpTransferEngine.cs`, `RemoteStorageClients.cs`, `MainForm.cs`, `DesktopDialogs.cs`, `MainWindow.cs`)**:
+  - `RemotePermissions` / `RemotePermissionHelper` を 4 桁 12 ビット（`0000`〜`7777`・`rwsr-sr-t` 等）へ拡張し、`SftpRemoteStorageClient` の一覧取得・`SetAttributes` 更新時に `IsUIDBitSet` / `IsGroupIDBitSet` / `IsStickyBitSet` を正確に表示・保持。
+  - WinForms / Avalonia 両 CHMOD ダイアログに「特殊権限も変更する」チェックと `SetUID (4000)` / `SetGID (2000)` / `Sticky (1000)` 欄を追加し、未チェック時は対象ごとの既存特殊ビットを保持。
+- **【P2-06】狭いペインでも属性列が見切れないよう補助列圧縮とヘッダー同期横スクロールを実装 (`PlatformServices.cs`, `PaneItems.cs`, `MainWindow.cs`)**:
+  - `PaneColumnLayoutCalculator.Compute()` でペイン幅不足時に補助列の余剰幅を圧縮するよう改善。
+  - Avalonia 版の左右ペインで列ヘッダーと `ListBox` を共通の横スクロール可能 `ScrollViewer` に収め、十分な幅では横スクロールなし、極狭ペイン（318px 等）ではヘッダーと行が完全同期した横スクロールで属性列まで確実に参照可能化。
+- **【自動回帰テスト拡充】P1-01・P2-01〜P2-06 の全 7 件を検証する 6 件の `[Fact]` テストを追加（計 441 実行ケース：3 OS Core 405 ケース ＋ Windows 36 ケース）**。
+
 ## [v1.1.28] - 2026-12-11 (UI 改善: 長いファイル名でも全カラムを画面内に収める項目優先レイアウト＆手動ドラッグ幅保持・ツールチップ表示)
 
 ### Fixed & Improved

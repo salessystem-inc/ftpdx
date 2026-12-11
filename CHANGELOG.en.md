@@ -1,3 +1,18 @@
+## [v1.1.29] - 2026-12-11 (P1 + All 6 P2 Fixes: Unconditional Plaintext Consent in Auto-Connect, PASV Recovery After EPSV Reject, Hard-Link Safe Trash, Post-Order Recursive CHMOD, Direct Symlink Exclusion, 12-Bit Special Permissions & Synchronized Narrow-Pane Scroll)
+
+### Security & Critical Fixes (P1)
+- **[P1-01] Required explicit user consent before attempting plaintext FTP after any FTPS failure in Auto mode (`FtpTransferEngine.cs`, `LocalizationManager.cs`, `lang/*.json`)**:
+  - Ordered all encrypted candidates (including `Implicit FTPS (PASV)` on custom ports) ahead of plaintext FTP in `BuildAutoConnectCandidates()`, and enforced `confirmPlaintextFallback` prior to any plaintext attempt regardless of whether FTPS failed at `AUTH TLS`, post-auth `PBSZ`/`PROT P`, or directory listing.
+
+### Fixed & Improved (P2)
+- **[P2-01] Accepted PASV listing recovery after EPSV/MLSD rejection (`FtpTransferEngine.cs`)**: Rewrote `ValidateAutoConnectListingOutcome()` as a chronological reply state machine so `500`/`502` EPSV/MLSD rejections followed by `227`+`150`/`125`+`226`/`250` succeed while swallowed `550 Permission denied` + `250 CWD` still fails.
+- **[P2-02] Preserved hard-linked file permissions in Linux/macOS fallback Trash (`PlatformServices.cs`)**: Removed post-move file inode chmod so unselected hard links keep their original mode, relying on owner-only `0700` Trash directories and `0600` `.trashinfo`.
+- **[P2-03] Switched recursive CHMOD to post-order (children before parent) and strict FTP directory listing (`FtpTransferEngine.cs`, `RemoteStorageClients.cs`)**: Added `GetListingStrictAsync()` and `ProcessDirectoryPostOrderAsync()` so `chmod -R 000` updates all descendants before restricting the parent and denied directory listings are reported as failures.
+- **[P2-04] Excluded directly selected and live-detected symlinks from CHMOD (`FtpTransferEngine.cs`, `RemoteStorageClients.cs`, `MainForm.cs`, `MainWindow.cs`)**: Preserved `IsSymlink` on `RemoteSelectionTarget`, added pre-apply `IsSymbolicLinkAsync()` / SFTP `lstat` guard, and surfaced skipped symlink counts in UI results.
+- **[P2-05] Preserved and supported 12-bit special permissions (`SetUID`/`SetGID`/`Sticky`) (`FtpTransferEngine.cs`, `RemoteStorageClients.cs`, `MainForm.cs`, `DesktopDialogs.cs`, `MainWindow.cs`)**: Extended `RemotePermissions` and `SftpRemoteStorageClient` (`SetAttributes`) to display `1777 (rwxrwxrwt)` and preserve existing special bits unless explicitly modified in the CHMOD dialog.
+- **[P2-06] Fixed narrow-pane Permissions column clipping in Avalonia and column calculator (`PlatformServices.cs`, `PaneItems.cs`, `MainWindow.cs`)**: Compacted auxiliary excess width in `PaneColumnLayoutCalculator` and wrapped Avalonia column headers + `ListBox` in a synchronized horizontal `ScrollViewer` when narrower than minimum column widths.
+- **[Tests]** Added 6 `[Fact]` tests in `PlatformServicesTests.cs` covering P1-01 and P2-01 through P2-06 (441 total cases: 405 Core on 3 OSes + 36 Windows).
+
 ## [v1.1.28] - 2026-12-11 (UI Fix: Prioritize Keeping All Columns Visible Inside Viewport on Long Filenames + Preserve Manual Header Drag & Item Tooltips)
 
 ### Fixed & Improved

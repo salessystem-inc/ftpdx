@@ -2,7 +2,7 @@
   "code": "en",
   "name": "English",
   "author": "salessystem-inc",
-  "version": "1.1.28",
+  "version": "1.1.29",
   "strings": {
     "app.title": "FTPDX {0} — Lightweight Resilient Parallel FTP/FTPS Client",
     "app.about_title": "About FTPDX",
@@ -470,7 +470,7 @@
     "msg.local_delete_failed": "Failed to move item to the Recycle Bin:\n{0}",
     "msg.local_delete_partial": "Moved {0} item(s) to the Recycle Bin ({1} failed):\n{2}",
     "msg.auto_plaintext_fallback_title": "Confirm Plaintext FTP Fallback (Security Warning)",
-    "msg.auto_plaintext_fallback_body": "FTPS ({0}) login succeeded, but retrieving the directory listing failed.\n\nTarget: {1}:{2}\nReason: {3}\n\nSwitching to plaintext (unencrypted) FTP will transmit your username, password, and files without encryption.\nDo you want to allow switching to plaintext FTP and continue? (Recommended default: No)",
+    "msg.auto_plaintext_fallback_body": "Encrypted connection ({0}) failed.\n\nTarget: {1}:{2}\nReason: {3}\n\nSwitching to plaintext (unencrypted) FTP will transmit your username, password, and files without encryption.\nDo you want to allow switching to plaintext FTP and continue? (Recommended default: No)",
     "col.permissions": "Permissions",
     "ctx.remote.chmod": "Change Permissions (CHMOD)...",
     "chmod.title": "Change Permissions (CHMOD)",
@@ -484,16 +484,22 @@
     "chmod.read": "Read (4)",
     "chmod.write": "Write (2)",
     "chmod.exec": "Execute (1)",
-    "chmod.numeric_label": "Numeric value (000-777):",
+    "chmod.numeric_label": "Numeric value (000-777 or 4-digit):",
     "chmod.presets_label": "Presets:",
     "chmod.recursive": "Apply recursively to subdirectories (symlinks skipped)",
     "chmod.scope_all": "Both files and folders",
     "chmod.scope_files": "Files only",
     "chmod.scope_dirs": "Folders only",
-    "chmod.invalid_mode": "Please enter a valid 3-digit octal permission between 000 and 777 (e.g. 755, 644, 600).",
+    "chmod.invalid_mode": "Please enter a valid 3-digit (000-777) or 4-digit (0000-7777) octal permission.",
     "chmod.not_supported": "The active protocol (e.g. WebDAV / Amazon S3) does not support UNIX CHMOD permissions.",
     "chmod.done": "Changed permissions to {0} ({1}) ({2} item(s) updated).",
     "chmod.partial": "Permission update completed ({0} succeeded, {1} failed):\n{2}",
-    "chmod.failed": "Failed to change permissions:\n{0}"
+    "chmod.failed": "Failed to change permissions:\n{0}",
+    "chmod.change_special": "Also modify special bits (unchecked preserves each item's SetUID / SetGID / Sticky)",
+    "chmod.setuid": "SetUID (4000)",
+    "chmod.setgid": "SetGID (2000)",
+    "chmod.sticky": "Sticky (1000)",
+    "chmod.skipped_symlinks_note": "\n({0} symbolic link(s) were skipped for safety)",
+    "chmod.only_symlinks": "All selected items are symbolic links and were excluded from CHMOD for safety."
   }
 }

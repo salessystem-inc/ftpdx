@@ -4474,7 +4474,7 @@ public sealed class PlatformServicesTests : IDisposable
         var p990 = FtpTransferEngine.BuildAutoConnectCandidates(990);
         Assert.Equal(FluentFTP.FtpEncryptionMode.Implicit, p990[0].EncryptionMode);
 
-        // 2) Plain-FTP-only server rejects AUTH TLS before login -> falls back cleanly to Plain FTP (AutoPassive)!
+        // 2) Plain-FTP-only server rejects AUTH TLS before login -> with explicit user approval, falls back cleanly to Plain FTP (AutoPassive)!
         var triedTlsRefused = new List<string>();
         var selectedPlain = await FtpTransferEngine.SelectWorkingAutoCandidateAsync(
             p21,
@@ -4488,7 +4488,8 @@ public sealed class PlatformServicesTests : IDisposable
                 return Task.CompletedTask;
             },
             verifyListingAsync: (_, _) => Task.CompletedTask,
-            CancellationToken.None);
+            CancellationToken.None,
+            confirmPlaintextFallback: _ => Task.FromResult(true));
 
         Assert.Equal(FluentFTP.FtpEncryptionMode.None, selectedPlain.EncryptionMode);
         Assert.Equal(FluentFTP.FtpDataConnectionType.AutoPassive, selectedPlain.DataConnectionType);
@@ -4820,7 +4821,7 @@ public sealed class PlatformServicesTests : IDisposable
             new[] { ("227", "Entering Passive Mode"), ("150", "Here comes the directory listing."), ("226", "Directory send OK.") },
             "226", "Directory send OK.", itemCount: 0, isConnected: true);
         FtpTransferEngine.ValidateAutoConnectListingOutcome(
-            new[] { ("250", "Directory listing completed.") },
+            new[] { ("150", "Opening data connection"), ("250", "Directory listing completed.") },
             "250", "Directory listing completed.", itemCount: 0, isConnected: true);
         FtpTransferEngine.ValidateAutoConnectListingOutcome(
             new[] { ("550", "No files found.") },
@@ -4892,7 +4893,9 @@ public sealed class PlatformServicesTests : IDisposable
             Assert.Equal((UnixFileMode)0, File.GetUnixFileMode(Path.Combine(trashDir, "files")) & groupOtherMask);
             Assert.Equal((UnixFileMode)0, File.GetUnixFileMode(Path.Combine(trashDir, "info")) & groupOtherMask);
             Assert.Equal((UnixFileMode)0, File.GetUnixFileMode(infoFile) & groupOtherMask);
-            Assert.Equal((UnixFileMode)0, File.GetUnixFileMode(movedFile) & groupOtherMask);
+            // P2-02 (v1.1.29): Moved file inode retains its original mode so unselected hard links are never altered;
+            // isolation is guaranteed by 0700 Trash/files/info and 0600 .trashinfo!
+            Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.GroupRead | UnixFileMode.OtherRead, File.GetUnixFileMode(movedFile));
         }
 
         // 2) Foreign-owned existing Trash directory MUST be rejected (fail closed) across all OSes!
@@ -4970,13 +4973,21 @@ public sealed class PlatformServicesTests : IDisposable
         Assert.False(RemotePermissionHelper.TryParseOctalMode("789", out _));
         Assert.False(RemotePermissionHelper.TryParseOctalMode("800", out _));
         Assert.False(RemotePermissionHelper.TryParseOctalMode("75", out _));
-        Assert.False(RemotePermissionHelper.TryParseOctalMode("1755", out _));
+        Assert.True(RemotePermissionHelper.TryParseOctalMode("1755", out var p1755, out bool hasSpec1755));
+        Assert.True(hasSpec1755);
+        Assert.Equal(1755, p1755.DecimalOctalMode);
+        Assert.True(p1755.StickyBit && !p1755.SetUid && !p1755.SetGid);
+        Assert.Equal("1755 (rwxr-xr-t)", p1755.FormatDisplay());
+
+        Assert.False(RemotePermissionHelper.TryParseOctalMode("8755", out _));
+        Assert.False(RemotePermissionHelper.TryParseOctalMode("12345", out _));
         Assert.False(RemotePermissionHelper.TryParseOctalMode("-755", out _));
         Assert.False(RemotePermissionHelper.TryParseOctalMode("abc", out _));
         Assert.False(RemotePermissionHelper.TryFromDecimalOctal(789, out _));
+        Assert.False(RemotePermissionHelper.TryFromDecimalOctal(8000, out _));
         Assert.False(RemotePermissionHelper.TryFromDecimalOctal(-1, out _));
 
-        // Symbolic parsing (9-char, 10-char with type prefix, setuid/sticky bits)
+        // Symbolic parsing (9-char, 10-char with type prefix, setuid/setgid/sticky bits)
         Assert.True(RemotePermissionHelper.TryParseSymbolicMode("drwxr-xr-x", out var sDir));
         Assert.Equal(755, sDir.DecimalOctalMode);
         Assert.True(RemotePermissionHelper.TryParseSymbolicMode("-rw-------", out var s600));
@@ -4984,7 +4995,11 @@ public sealed class PlatformServicesTests : IDisposable
         Assert.True(RemotePermissionHelper.TryParseSymbolicMode("---------", out var s000));
         Assert.Equal(0, s000.DecimalOctalMode);
         Assert.True(RemotePermissionHelper.TryParseSymbolicMode("rwsr-xr-t", out var sSpecial));
-        Assert.Equal(755, sSpecial.DecimalOctalMode);
+        Assert.Equal(5755, sSpecial.DecimalOctalMode);
+        Assert.True(sSpecial.SetUid && !sSpecial.SetGid && sSpecial.StickyBit);
+        Assert.True(RemotePermissionHelper.TryParseSymbolicMode("drwxrwxrwt", out var s1777));
+        Assert.Equal(1777, s1777.DecimalOctalMode);
+        Assert.Equal("1777 (rwxrwxrwt)", s1777.FormatDisplay());
         Assert.False(RemotePermissionHelper.TryParseSymbolicMode("invalid", out _));
 
         // FtpListItem extraction (RawPermissions, Chmod fallback, and unknown empty case)
@@ -5186,6 +5201,296 @@ public sealed class PlatformServicesTests : IDisposable
         Assert.Equal(126, remote.PermissionsWidth);
         Assert.Equal(720 - (88 + 136 + 72 + 126), remote.NameWidth);
         Assert.Equal(720, remote.NameWidth + remote.SizeWidth + remote.ModifiedWidth + remote.TypeWidth + remote.PermissionsWidth);
+    }
+
+    [Fact]
+    public async Task FtpTransferEngine_SmartAutoConnect_MidConnectProtPFailure_BlocksUnconsentedPlaintextAndOrdersEncryptedFirstOnCustomPort()
+    {
+        // P1-01 & P2-01 (v1.1.29):
+        // 1) Custom port (e.g. 2121) MUST order ALL encrypted candidates (Explicit AutoPassive/PASV + Implicit AutoPassive/PASV) BEFORE Plain FTP!
+        var p2121 = FtpTransferEngine.BuildAutoConnectCandidates(2121);
+        Assert.Equal(6, p2121.Count);
+        Assert.Equal(FluentFTP.FtpEncryptionMode.Explicit, p2121[0].EncryptionMode);
+        Assert.Equal(FluentFTP.FtpEncryptionMode.Explicit, p2121[1].EncryptionMode);
+        Assert.Equal(FluentFTP.FtpEncryptionMode.Implicit, p2121[2].EncryptionMode);
+        Assert.Equal(FluentFTP.FtpDataConnectionType.AutoPassive, p2121[2].DataConnectionType);
+        Assert.Equal(FluentFTP.FtpEncryptionMode.Implicit, p2121[3].EncryptionMode);
+        Assert.Equal(FluentFTP.FtpDataConnectionType.PASV, p2121[3].DataConnectionType);
+        Assert.Equal(FluentFTP.FtpEncryptionMode.None, p2121[4].EncryptionMode);
+        Assert.Equal(FluentFTP.FtpEncryptionMode.None, p2121[5].EncryptionMode);
+
+        // 2) Simulated FluentFTP Connect() throwing AFTER auth (e.g. during PBSZ/PROT P) -> MUST NEVER advance to Plain FTP without explicit approval!
+        var p21 = FtpTransferEngine.BuildAutoConnectCandidates(21);
+        var attempted = new List<FluentFTP.FtpEncryptionMode>();
+        await Assert.ThrowsAsync<IOException>(async () =>
+            await FtpTransferEngine.SelectWorkingAutoCandidateAsync(
+                p21,
+                tryConnectAndLoginAsync: (cand, _) =>
+                {
+                    attempted.Add(cand.EncryptionMode);
+                    if (cand.EncryptionMode != FluentFTP.FtpEncryptionMode.None)
+                    {
+                        throw new IOException("534 PROT P failed after authentication");
+                    }
+                    return Task.CompletedTask;
+                },
+                verifyListingAsync: (_, _) => Task.CompletedTask,
+                CancellationToken.None,
+                confirmPlaintextFallback: null));
+        Assert.DoesNotContain(FluentFTP.FtpEncryptionMode.None, attempted);
+        Assert.Equal(2, attempted.Count);
+    }
+
+    [Fact]
+    public void FtpTransferEngine_ValidateAutoConnectListingOutcome_AcceptsPasvRecoveryAfterEpsvRejection()
+    {
+        // P2-01 (v1.1.29): IPv4 AutoPassive tries EPSV (500/502/522), recovers with PASV (227) + 150 + 226 -> MUST succeed!
+        FtpTransferEngine.ValidateAutoConnectListingOutcome(
+            new[]
+            {
+                ("500", "EPSV not understood"),
+                ("227", "Entering Passive Mode (192,0,2,10,195,80)"),
+                ("150", "Opening ASCII mode data connection for file list"),
+                ("226", "Transfer complete")
+            },
+            "226", "Transfer complete", itemCount: 3, isConnected: true);
+
+        // MLSD rejected -> LIST succeeds with 150 -> 250 -> MUST succeed!
+        FtpTransferEngine.ValidateAutoConnectListingOutcome(
+            new[]
+            {
+                ("502", "MLSD command not implemented"),
+                ("227", "Entering Passive Mode (192,0,2,10,195,81)"),
+                ("150", "Here comes the directory listing"),
+                ("250", "Directory send OK")
+            },
+            "250", "Directory send OK", itemCount: 0, isConnected: true);
+
+        // 550 Permission denied followed by CWD restore 250 (NO 150/226) -> MUST STILL FAIL!
+        Assert.Throws<IOException>(() => FtpTransferEngine.ValidateAutoConnectListingOutcome(
+            new[]
+            {
+                ("500", "EPSV not understood"),
+                ("227", "Entering Passive Mode"),
+                ("550", "Permission denied"),
+                ("250", "CWD command successful")
+            },
+            "250", "CWD command successful", itemCount: 0, isConnected: true));
+    }
+
+    [Fact]
+    public void DefaultRecycleBinService_XdgTrashPreservesHardLinkPermissionsWhileEnforcing0700TrashAnd0600Info()
+    {
+        // P2-02 (v1.1.29): Moving one hard link from a 0700 private directory to XDG Trash MUST NOT modify
+        // the shared inode's mode (unselected hard link keeps 0644), while Trash/files/info remain 0700 and .trashinfo 0600!
+        if (OperatingSystem.IsWindows()) return;
+
+        string privateParent = Path.Combine(_tempRoot, "v1129_hl_private_0700");
+        string siblingDir = Path.Combine(_tempRoot, "v1129_hl_sibling");
+        string trashDir = Path.Combine(_tempRoot, "v1129_hl_trash");
+        Directory.CreateDirectory(privateParent);
+        Directory.CreateDirectory(siblingDir);
+
+        string targetLink = Path.Combine(privateParent, "selected.txt");
+        string unselectedLink = Path.Combine(siblingDir, "keep_hardlink.txt");
+        File.WriteAllText(targetLink, "shared-inode-data", Encoding.UTF8);
+
+        const UnixFileMode mode0700 = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
+        const UnixFileMode mode0644 = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.GroupRead | UnixFileMode.OtherRead;
+        File.SetUnixFileMode(privateParent, mode0700);
+        File.SetUnixFileMode(targetLink, mode0644);
+
+        using (var proc = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("ln", $"\"{targetLink}\" \"{unselectedLink}\"")
+        {
+            UseShellExecute = false,
+            RedirectStandardError = true,
+            CreateNoWindow = true
+        }))
+        {
+            Assert.NotNull(proc);
+            proc!.WaitForExit(5000);
+            Assert.Equal(0, proc.ExitCode);
+        }
+
+        var svc = new DefaultRecycleBinService { TrashDirectoryOverrideForTest = trashDir };
+        svc.MoveToRecycleBin(targetLink);
+
+        Assert.False(File.Exists(targetLink));
+        Assert.True(File.Exists(unselectedLink));
+        Assert.Equal(mode0644, File.GetUnixFileMode(unselectedLink));
+
+        const UnixFileMode groupOtherMask =
+            UnixFileMode.GroupRead | UnixFileMode.GroupWrite | UnixFileMode.GroupExecute |
+            UnixFileMode.OtherRead | UnixFileMode.OtherWrite | UnixFileMode.OtherExecute;
+        Assert.Equal((UnixFileMode)0, File.GetUnixFileMode(trashDir) & groupOtherMask);
+        Assert.Equal((UnixFileMode)0, File.GetUnixFileMode(Path.Combine(trashDir, "files")) & groupOtherMask);
+        Assert.Equal((UnixFileMode)0, File.GetUnixFileMode(Path.Combine(trashDir, "info")) & groupOtherMask);
+        Assert.Equal((UnixFileMode)0, File.GetUnixFileMode(Path.Combine(trashDir, "info", "selected.txt.trashinfo")) & groupOtherMask);
+    }
+
+    [Fact]
+    public async Task FtpTransferEngine_ChangePermissionsCore_AppliesPostOrderOnRecursive000AndReportsListingDenial()
+    {
+        // P2-03 (v1.1.29):
+        // 1) Recursive CHMOD 000 on a tree MUST chmod descendants BEFORE parent directories so parent never loses r/x prematurely!
+        var liveModes = new Dictionary<string, int>(StringComparer.Ordinal)
+        {
+            ["/app"] = 755,
+            ["/app/sub"] = 755,
+            ["/app/sub/a.txt"] = 644,
+            ["/app/root.txt"] = 644
+        };
+        var tree = new Dictionary<string, FluentFTP.FtpListItem[]>(StringComparer.Ordinal)
+        {
+            ["/app"] = new[]
+            {
+                new FluentFTP.FtpListItem { Name = "sub", FullName = "/app/sub", Type = FluentFTP.FtpObjectType.Directory },
+                new FluentFTP.FtpListItem { Name = "root.txt", FullName = "/app/root.txt", Type = FluentFTP.FtpObjectType.File }
+            },
+            ["/app/sub"] = new[]
+            {
+                new FluentFTP.FtpListItem { Name = "a.txt", FullName = "/app/sub/a.txt", Type = FluentFTP.FtpObjectType.File }
+            }
+        };
+
+        var order = new List<string>();
+        var res000 = await FtpTransferEngine.ChangePermissionsCoreAsync(
+            new[] { new RemoteSelectionTarget("/app", "app", IsDirectory: true, Size: 0) },
+            decimalOctalMode: 0,
+            recursive: true,
+            applyToFiles: true,
+            applyToDirectories: true,
+            listDirectoryAsync: (dir, _) =>
+            {
+                // Enforce real POSIX semantics: if directory already lost owner r+x, listing MUST fail!
+                int mode = liveModes[dir];
+                int owner = (mode / 100) % 10;
+                if ((owner & 5) != 5) throw new IOException($"550 Permission denied listing {dir}");
+                return Task.FromResult(tree[dir]);
+            },
+            setPermissionsAsync: (path, mode, _) =>
+            {
+                liveModes[path] = mode;
+                order.Add(path);
+                return Task.CompletedTask;
+            },
+            log: null,
+            CancellationToken.None);
+
+        Assert.Equal(4, res000.SucceededCount);
+        Assert.Equal(0, res000.FailedCount);
+        Assert.All(liveModes.Values, m => Assert.Equal(0, m));
+        Assert.True(order.IndexOf("/app/sub/a.txt") < order.IndexOf("/app/sub"));
+        Assert.True(order.IndexOf("/app/sub") < order.IndexOf("/app"));
+        Assert.True(order.IndexOf("/app/root.txt") < order.IndexOf("/app"));
+
+        // 2) If listing a directory fails (e.g. 550 Permission denied), FailedCount MUST be > 0 (NEVER silently succeed with 0 failures)!
+        var resDenied = await FtpTransferEngine.ChangePermissionsCoreAsync(
+            new[] { new RemoteSelectionTarget("/locked", "locked", IsDirectory: true, Size: 0) },
+            decimalOctalMode: 600,
+            recursive: true,
+            applyToFiles: true,
+            applyToDirectories: true,
+            listDirectoryAsync: (_, _) => throw new IOException("550 Permission denied"),
+            setPermissionsAsync: (_, _, _) => Task.CompletedTask,
+            log: null,
+            CancellationToken.None);
+        Assert.Equal(0, resDenied.SucceededCount);
+        Assert.Equal(1, resDenied.FailedCount);
+        Assert.Single(resDenied.Errors);
+    }
+
+    [Fact]
+    public async Task FtpTransferEngine_ChangePermissionsCore_SkipsDirectlySelectedAndLiveDetectedSymlinksAndPreservesSpecialBits()
+    {
+        // P2-04 & P2-05 (v1.1.29):
+        // 1) Directly selected symlink (IsSymlink=true) AND live-detected symlink (checkIsSymlinkAsync=true) MUST be skipped!
+        // 2) Non-special mode change (applySpecialBits=false) MUST preserve target's existing sticky/setuid/setgid bits!
+        var targets = new[]
+        {
+            new RemoteSelectionTarget("/site/direct_link", "direct_link", IsDirectory: false, Size: 0, IsSymlink: true),
+            new RemoteSelectionTarget("/site/raced_link", "raced_link", IsDirectory: false, Size: 0, IsSymlink: false),
+            new RemoteSelectionTarget("/site/shared_tmp", "shared_tmp", IsDirectory: true, Size: 0, IsSymlink: false, KnownSpecialBits: 1)
+        };
+
+        var applied = new List<(string Path, int Mode, int KnownSpecial)>();
+        var res = await FtpTransferEngine.ChangePermissionsCoreAsync(
+            targets,
+            decimalOctalMode: 777,
+            recursive: false,
+            applyToFiles: true,
+            applyToDirectories: true,
+            listDirectoryAsync: (_, _) => Task.FromResult(Array.Empty<FluentFTP.FtpListItem>()),
+            setPermissionsAsync: (p, m, ks, _) =>
+            {
+                applied.Add((p, m, ks));
+                return Task.CompletedTask;
+            },
+            log: null,
+            CancellationToken.None,
+            checkIsSymlinkAsync: (p, _) => Task.FromResult(p == "/site/raced_link"),
+            applySpecialBits: false);
+
+        Assert.Equal(1, res.SucceededCount);
+        Assert.Equal(0, res.FailedCount);
+        Assert.Equal(2, res.SkippedSymlinkCount);
+        Assert.Single(applied);
+        Assert.Equal(("/site/shared_tmp", 777, 1), applied[0]);
+
+        // P2-05: ResolveEffectivePermissions preserves sticky bit (1777 -> 1755) when applySpecialBits=false,
+        // and updates special bits explicitly (1777 -> 0755 or 4755) when applySpecialBits=true!
+        var preserved = RemotePermissionHelper.ResolveEffectivePermissions(new RemotePermissions(7, 5, 5, 0), existingSpecialBits: 1, applySpecialBits: false);
+        Assert.Equal(1755, preserved.DecimalOctalMode);
+        Assert.True(preserved.StickyBit);
+        Assert.Equal("1755 (rwxr-xr-t)", preserved.FormatDisplay());
+
+        var clearedExplicit = RemotePermissionHelper.ResolveEffectivePermissions(new RemotePermissions(7, 5, 5, 0), existingSpecialBits: 1, applySpecialBits: true);
+        Assert.Equal(755, clearedExplicit.DecimalOctalMode);
+        Assert.False(clearedExplicit.StickyBit);
+
+        var setuidExplicit = RemotePermissionHelper.ResolveEffectivePermissions(new RemotePermissions(7, 5, 5, 4), existingSpecialBits: 0, applySpecialBits: true);
+        Assert.Equal(4755, setuidExplicit.DecimalOctalMode);
+        Assert.True(setuidExplicit.SetUid);
+        Assert.Equal("4755 (rwsr-xr-x)", setuidExplicit.FormatDisplay());
+    }
+
+    [Fact]
+    public void PaneColumnLayoutCalculator_CompactsAuxiliaryExcessOnNarrowPanesBeforeFallingBackToMinimums()
+    {
+        // P2-06 (v1.1.29): When pane is moderately narrow (470px), excess width in auxiliary columns compacts cleanly
+        // so all 5 columns still fit inside 470px; when ultra-narrow (318px), minimum readable column widths are preserved!
+        var moderate = PaneColumnLayoutCalculator.Compute(
+            availablePaneWidth: 470,
+            measuredNameWidth: 260,
+            measuredSizeWidth: 110,
+            measuredModifiedWidth: 165,
+            measuredTypeWidth: 95,
+            minNameWidth: 100,
+            minSizeWidth: 66,
+            minModifiedWidth: 108,
+            minTypeWidth: 56,
+            measuredPermissionsWidth: 150,
+            minPermissionsWidth: 92);
+        Assert.Equal(470, moderate.NameWidth + moderate.SizeWidth + moderate.ModifiedWidth + moderate.TypeWidth + moderate.PermissionsWidth);
+        Assert.True(moderate.PermissionsWidth >= 92);
+
+        var ultraNarrow = PaneColumnLayoutCalculator.Compute(
+            availablePaneWidth: 318,
+            measuredNameWidth: 260,
+            measuredSizeWidth: 110,
+            measuredModifiedWidth: 165,
+            measuredTypeWidth: 95,
+            minNameWidth: 100,
+            minSizeWidth: 66,
+            minModifiedWidth: 108,
+            minTypeWidth: 56,
+            measuredPermissionsWidth: 150,
+            minPermissionsWidth: 92);
+        Assert.Equal(100, ultraNarrow.NameWidth);
+        Assert.Equal(66, ultraNarrow.SizeWidth);
+        Assert.Equal(108, ultraNarrow.ModifiedWidth);
+        Assert.Equal(56, ultraNarrow.TypeWidth);
+        Assert.Equal(92, ultraNarrow.PermissionsWidth);
     }
 }
 

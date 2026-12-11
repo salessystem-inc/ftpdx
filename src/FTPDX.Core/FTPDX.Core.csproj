@@ -5,9 +5,9 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <AssemblyName>FTPDX.Core</AssemblyName>
     <RootNamespace>FTPDX</RootNamespace>
-    <Version>1.1.28</Version>
-    <AssemblyVersion>1.1.28.0</AssemblyVersion>
-    <FileVersion>1.1.28.0</FileVersion>
+    <Version>1.1.29</Version>
+    <AssemblyVersion>1.1.29.0</AssemblyVersion>
+    <FileVersion>1.1.29.0</FileVersion>
     <Product>FTPDX Core</Product>
     <Authors>salessystem-inc</Authors>
     <Company>salessystem-inc</Company>

@@ -24,7 +24,7 @@ namespace FTPDX.Desktop;
 
 public sealed class MainWindow : Window
 {
-    private const string AppVersion = "1.1.28";
+    private const string AppVersion = "1.1.29";
 
     private readonly FtpTransferEngine _engine = new();
     private readonly AppSettings _settings;
@@ -625,8 +625,6 @@ public sealed class MainWindow : Window
         dock.Children.Add(nav);
 
         var colHdr = BuildColumnHeaderRow(col => SortLocalBy(col), _localColWidths);
-        DockPanel.SetDock(colHdr, Dock.Top);
-        dock.Children.Add(colHdr);
 
         _lblLocalSummary = new TextBlock { Margin = new Thickness(8, 4), FontSize = 11 };
         DockPanel.SetDock(_lblLocalSummary, Dock.Bottom);
@@ -722,7 +720,24 @@ public sealed class MainWindow : Window
         _lvLocal.AddHandler(DragDrop.DragOverEvent, OnLocalPaneDragOver);
         _lvLocal.AddHandler(DragDrop.DropEvent, OnLocalPaneDrop);
 
-        dock.Children.Add(_lvLocal);
+        var localListContainer = new DockPanel
+        {
+            LastChildFill = true,
+            [!Layoutable.WidthProperty] = new Binding(nameof(PaneColumnWidthsState.ContentWidth)) { Source = _localColWidths }
+        };
+        DockPanel.SetDock(colHdr, Dock.Top);
+        localListContainer.Children.Add(colHdr);
+        localListContainer.Children.Add(_lvLocal);
+
+        var localScroll = new ScrollViewer
+        {
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Auto,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Disabled,
+            Content = localListContainer
+        };
+        localScroll.SizeChanged += (_, e) => _localColWidths.UpdateViewportWidth(e.NewSize.Width);
+
+        dock.Children.Add(localScroll);
         return new Border { BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(4), Child = dock };
     }
 
@@ -769,8 +784,6 @@ public sealed class MainWindow : Window
         dock.Children.Add(nav);
 
         var colHdr = BuildColumnHeaderRow(col => SortRemoteBy(col), _remoteColWidths, includePermissionsColumn: true);
-        DockPanel.SetDock(colHdr, Dock.Top);
-        dock.Children.Add(colHdr);
 
         _lblRemoteSummary = new TextBlock { Text = T("summary.not_connected"), Margin = new Thickness(8, 4), FontSize = 11 };
         DockPanel.SetDock(_lblRemoteSummary, Dock.Bottom);
@@ -879,7 +892,24 @@ public sealed class MainWindow : Window
         _lvRemote.AddHandler(DragDrop.DragOverEvent, OnRemotePaneDragOver);
         _lvRemote.AddHandler(DragDrop.DropEvent, OnRemotePaneDrop);
 
-        dock.Children.Add(_lvRemote);
+        var remoteListContainer = new DockPanel
+        {
+            LastChildFill = true,
+            [!Layoutable.WidthProperty] = new Binding(nameof(PaneColumnWidthsState.ContentWidth)) { Source = _remoteColWidths }
+        };
+        DockPanel.SetDock(colHdr, Dock.Top);
+        remoteListContainer.Children.Add(colHdr);
+        remoteListContainer.Children.Add(_lvRemote);
+
+        var remoteScroll = new ScrollViewer
+        {
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Auto,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Disabled,
+            Content = remoteListContainer
+        };
+        remoteScroll.SizeChanged += (_, e) => _remoteColWidths.UpdateViewportWidth(e.NewSize.Width);
+
+        dock.Children.Add(remoteScroll);
         return new Border { BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(4), Child = dock };
     }
 
@@ -1886,18 +1916,31 @@ public sealed class MainWindow : Window
             : (_lvRemote.SelectedItem is RemotePaneItem sel && !sel.IsParent ? new List<RemotePaneItem> { sel } : new List<RemotePaneItem>());
         if (targetRows.Count == 0) return;
 
+        // P2-04 (v1.1.29): 直接選択・チェック混在のシンボリックリンクは安全のため対象外とする
+        int preSkippedSymlinks = targetRows.Count(x => x.ObjectType == FtpObjectType.Link);
+        var actionableRows = targetRows.Where(x => x.ObjectType != FtpObjectType.Link).ToList();
+        if (actionableRows.Count == 0)
+        {
+            await DesktopDialogs.ShowMessageAsync(this, T("chmod.title"), T("chmod.only_symlinks"), _theme);
+            return;
+        }
+
         string targetSession = _engine.ActiveSessionId;
         string basePath = _remoteLoadedPath;
-        bool hasDir = targetRows.Any(x => x.IsDirectory);
-        RemotePermissions initialPerms = targetRows.Count == 1 && RemotePermissionHelper.TryExtractFromFtpListItem(targetRows[0].SourceItem, out var parsedInit)
+        bool hasDir = actionableRows.Any(x => x.IsDirectory);
+        RemotePermissions initialPerms = actionableRows.Count == 1 && RemotePermissionHelper.TryExtractFromFtpListItem(actionableRows[0].SourceItem, out var parsedInit)
             ? parsedInit
-            : (hasDir && targetRows.Count == 1 ? new RemotePermissions(7, 5, 5) : new RemotePermissions(6, 4, 4));
-        string currentLabel = targetRows.Count == 1 && RemotePermissionHelper.TryExtractFromFtpListItem(targetRows[0].SourceItem, out var curP)
+            : (hasDir && actionableRows.Count == 1 ? new RemotePermissions(7, 5, 5) : new RemotePermissions(6, 4, 4));
+        string currentLabel = actionableRows.Count == 1 && RemotePermissionHelper.TryExtractFromFtpListItem(actionableRows[0].SourceItem, out var curP)
             ? curP.FormatDisplay()
             : T("chmod.unknown");
-        string targetSummary = targetRows.Count == 1
-            ? T("chmod.target_single", targetRows[0].FullName)
-            : T("chmod.target_multi", targetRows.Count);
+        string targetSummary = actionableRows.Count == 1
+            ? T("chmod.target_single", actionableRows[0].FullName)
+            : T("chmod.target_multi", actionableRows.Count);
+        if (preSkippedSymlinks > 0)
+        {
+            targetSummary += T("chmod.skipped_symlinks_note", preSkippedSymlinks);
+        }
 
         var choice = await DesktopDialogs.ShowChmodDialogAsync(
             this,
@@ -1916,7 +1959,17 @@ public sealed class MainWindow : Window
         }
 
         var targets = targetRows
-            .Select(x => new RemoteSelectionTarget(x.FullName, x.Name, x.IsDirectory, x.Size))
+            .Select(x =>
+            {
+                int knownSpecial = RemotePermissionHelper.TryExtractFromFtpListItem(x.SourceItem, out var ep) ? ep.Special : 0;
+                return new RemoteSelectionTarget(
+                    x.FullName,
+                    x.Name,
+                    x.IsDirectory,
+                    x.Size,
+                    IsSymlink: x.ObjectType == FtpObjectType.Link,
+                    KnownSpecialBits: knownSpecial);
+            })
             .ToList();
 
         _isRemoteMutationRunning = true;
@@ -1930,26 +1983,34 @@ public sealed class MainWindow : Window
                 choice.ApplyToFiles,
                 choice.ApplyToDirectories,
                 EnqueueLog,
-                CancellationToken.None);
+                CancellationToken.None,
+                applySpecialBits: choice.ApplySpecialBits);
 
             await LoadRemoteDirectoryAsync(basePath);
 
+            string skipNote = res.SkippedSymlinkCount > 0
+                ? T("chmod.skipped_symlinks_note", res.SkippedSymlinkCount)
+                : "";
+            string shownOctal = choice.ApplySpecialBits
+                ? choice.Permissions.FourDigitOctalText
+                : choice.Permissions.OctalText;
+
             if (res.FailedCount == 0)
             {
-                EnqueueLog($"CHMOD complete: {choice.Permissions.FormatDisplay()} ({res.SucceededCount} item(s))");
+                EnqueueLog($"CHMOD complete: {shownOctal} ({choice.Permissions.SymbolicText}) ({res.SucceededCount} item(s), skipped symlinks={res.SkippedSymlinkCount})");
                 await DesktopDialogs.ShowMessageAsync(
                     this,
                     T("chmod.title"),
-                    T("chmod.done", choice.Permissions.OctalText, choice.Permissions.SymbolicText, res.SucceededCount),
+                    T("chmod.done", shownOctal, choice.Permissions.SymbolicText, res.SucceededCount) + skipNote,
                     _theme);
             }
             else
             {
                 string errDetail = string.Join("\n", res.Errors.Take(6));
                 if (res.Errors.Count > 6) errDetail += "\n" + T("msg.upload_confirm_more", res.Errors.Count - 6);
-                string msg = res.SucceededCount > 0
+                string msg = (res.SucceededCount > 0
                     ? T("chmod.partial", res.SucceededCount, res.FailedCount, errDetail)
-                    : T("chmod.failed", errDetail);
+                    : T("chmod.failed", errDetail)) + skipNote;
                 await DesktopDialogs.ShowMessageAsync(this, T("chmod.title"), msg, _theme, isError: true);
             }
         }

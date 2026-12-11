@@ -350,6 +350,10 @@ internal interface IRemoteStorageClient : IAsyncDisposable
 
     Task SendKeepAliveAsync(CancellationToken ct);
     Task<FtpListItem[]> GetListingAsync(string remotePath, FtpListOption options, CancellationToken ct);
+    Task<FtpListItem[]> GetListingStrictAsync(string remotePath, FtpListOption options, CancellationToken ct)
+        => GetListingAsync(remotePath, options, ct);
+    Task<bool> IsSymbolicLinkAsync(string remotePath, CancellationToken ct)
+        => Task.FromResult(false);
     Task<bool> DirectoryExistsAsync(string remotePath, CancellationToken ct);
     Task<bool> FileExistsAsync(string remotePath, CancellationToken ct);
     Task<long> GetFileSizeAsync(string remotePath, CancellationToken ct);
@@ -358,7 +362,7 @@ internal interface IRemoteStorageClient : IAsyncDisposable
     Task DeleteFileAsync(string remotePath, CancellationToken ct);
     Task DeleteDirectoryAsync(string remotePath, CancellationToken ct);
     Task RenameAsync(string oldRemotePath, string newRemotePath, CancellationToken ct, bool? isDirectory = null);
-    Task SetPermissionsAsync(string remotePath, int decimalOctalMode, CancellationToken ct);
+    Task SetPermissionsAsync(string remotePath, int decimalOctalMode, bool applySpecialBits, CancellationToken ct, int knownExistingSpecialBits = 0);
     Task<FtpStatus> UploadFileAsync(string localPath, string remotePath, bool createRemoteDir, IProgress<FtpProgress>? progress, CancellationToken ct);
     Task<FtpStatus> DownloadFileAsync(string localPath, string remotePath, IProgress<FtpProgress>? progress, CancellationToken ct);
 
@@ -977,6 +981,34 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
     public Task<FtpListItem[]> GetListingAsync(string remotePath, FtpListOption options, CancellationToken ct)
         => InnerClient.GetListing(remotePath, options, ct);
 
+    public async Task<FtpListItem[]> GetListingStrictAsync(string remotePath, FtpListOption options, CancellationToken ct)
+    {
+        InnerClient.LastReplies?.Clear();
+        var items = await InnerClient.GetListing(remotePath, options, ct);
+        var replies = InnerClient.LastReplies != null
+            ? InnerClient.LastReplies.Select(r => (r.Code ?? "", r.Message ?? "")).ToList()
+            : new List<(string Code, string Message)>();
+        FtpTransferEngine.ValidateAutoConnectListingOutcome(
+            replies,
+            InnerClient.LastReply.Code,
+            InnerClient.LastReply.Message,
+            items?.Length ?? 0,
+            InnerClient.IsConnected);
+        return items ?? Array.Empty<FtpListItem>();
+    }
+
+    public async Task<bool> IsSymbolicLinkAsync(string remotePath, CancellationToken ct)
+    {
+        string exact = FtpTransferEngine.ValidateExactRemotePath(remotePath);
+        if (exact == "/") return false;
+        int slash = exact.LastIndexOf('/');
+        string parentDir = slash > 0 ? exact[..slash] : "/";
+        string name = exact[(slash + 1)..];
+        var items = await GetListingStrictAsync(parentDir, FtpListOption.Auto | FtpListOption.AllFiles, ct);
+        var match = items.FirstOrDefault(x => string.Equals(x.Name, name, StringComparison.Ordinal));
+        return match != null && match.Type == FtpObjectType.Link;
+    }
+
     public Task<bool> DirectoryExistsAsync(string remotePath, CancellationToken ct)
         => InnerClient.DirectoryExists(remotePath, ct);
 
@@ -1001,19 +1033,23 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
     public Task RenameAsync(string oldRemotePath, string newRemotePath, CancellationToken ct, bool? isDirectory = null)
         => InnerClient.Rename(oldRemotePath, newRemotePath, ct);
 
-    public async Task SetPermissionsAsync(string remotePath, int decimalOctalMode, CancellationToken ct)
+    public async Task SetPermissionsAsync(string remotePath, int decimalOctalMode, bool applySpecialBits, CancellationToken ct, int knownExistingSpecialBits = 0)
     {
         string exact = FtpTransferEngine.ValidateExactRemotePath(remotePath);
         if (!RemotePermissionHelper.TryFromDecimalOctal(decimalOctalMode, out var perms))
         {
-            throw new ArgumentOutOfRangeException(nameof(decimalOctalMode), "パーミッションは 000〜777 の有効な 8 進数で指定してください。");
+            throw new ArgumentOutOfRangeException(nameof(decimalOctalMode), "パーミッションは 000〜777（または特殊権限付き 0000〜7777）の有効な 8 進数で指定してください。");
         }
-        var reply = await InnerClient.Execute($"SITE CHMOD {perms.OctalText} {exact}", ct);
+        int effectiveSpecial = applySpecialBits ? perms.Special : Math.Clamp(knownExistingSpecialBits, 0, 7);
+        string modeArg = (applySpecialBits || effectiveSpecial > 0)
+            ? $"{effectiveSpecial}{perms.Owner}{perms.Group}{perms.Others}"
+            : perms.BasicOctalText;
+        var reply = await InnerClient.Execute($"SITE CHMOD {modeArg} {exact}", ct);
         if (!reply.Success)
         {
             throw new RemoteProtocolRejectionException(
                 reply.Code ?? "550",
-                $"パーミッション変更 (SITE CHMOD {perms.OctalText}) に失敗しました: {reply.Code} {reply.Message}");
+                $"パーミッション変更 (SITE CHMOD {modeArg}) に失敗しました: {reply.Code} {reply.Message}");
         }
     }
 
@@ -1214,10 +1250,7 @@ internal sealed class SftpRemoteStorageClient : IRemoteStorageClient
             var objType = f.IsSymbolicLink
                 ? FtpObjectType.Link
                 : (f.IsDirectory ? FtpObjectType.Directory : FtpObjectType.File);
-            var perms = RemotePermissions.FromFlags(
-                f.OwnerCanRead, f.OwnerCanWrite, f.OwnerCanExecute,
-                f.GroupCanRead, f.GroupCanWrite, f.GroupCanExecute,
-                f.OthersCanRead, f.OthersCanWrite, f.OthersCanExecute);
+            var perms = ExtractPermissionsFromSftpAttributes(f.Attributes);
             items.Add(new FtpListItem
             {
                 Name = f.Name,
@@ -1394,17 +1427,83 @@ internal sealed class SftpRemoteStorageClient : IRemoteStorageClient
         }
     }
 
-    public async Task SetPermissionsAsync(string remotePath, int decimalOctalMode, CancellationToken ct)
+    internal static RemotePermissions ExtractPermissionsFromSftpAttributes(SftpFileAttributes attrs)
+        => RemotePermissions.FromFlags(
+            attrs.OwnerCanRead, attrs.OwnerCanWrite, attrs.OwnerCanExecute,
+            attrs.GroupCanRead, attrs.GroupCanWrite, attrs.GroupCanExecute,
+            attrs.OthersCanRead, attrs.OthersCanWrite, attrs.OthersCanExecute,
+            setUid: attrs.IsUIDBitSet,
+            setGid: attrs.IsGroupIDBitSet,
+            stickyBit: attrs.IsStickyBitSet);
+
+    /// <summary>
+    /// P2-05 (v1.1.29): SFTP の SftpFileAttributes へパーミッションを適用する。
+    /// applySpecialBits == false のときは対象が元々持つ SetUID / SetGID / Sticky Bit を確実に保持し、
+    /// 共有ディレクトリの 1777 が 0777 へ意図せず上書きされる事故を防ぐ。
+    /// </summary>
+    internal static RemotePermissions ApplyPermissionsToSftpAttributes(
+        SftpFileAttributes attrs,
+        RemotePermissions perms,
+        bool applySpecialBits)
+    {
+        int existingSpecial = (attrs.IsUIDBitSet ? 4 : 0) | (attrs.IsGroupIDBitSet ? 2 : 0) | (attrs.IsStickyBitSet ? 1 : 0);
+        var effective = RemotePermissionHelper.ResolveEffectivePermissions(perms, existingSpecial, applySpecialBits);
+
+        attrs.SetPermissions((short)effective.DecimalOctalMode);
+        attrs.OwnerCanRead = effective.OwnerRead;
+        attrs.OwnerCanWrite = effective.OwnerWrite;
+        attrs.OwnerCanExecute = effective.OwnerExecute;
+        attrs.GroupCanRead = effective.GroupRead;
+        attrs.GroupCanWrite = effective.GroupWrite;
+        attrs.GroupCanExecute = effective.GroupExecute;
+        attrs.OthersCanRead = effective.OthersRead;
+        attrs.OthersCanWrite = effective.OthersWrite;
+        attrs.OthersCanExecute = effective.OthersExecute;
+        attrs.IsUIDBitSet = effective.SetUid;
+        attrs.IsGroupIDBitSet = effective.SetGid;
+        attrs.IsStickyBitSet = effective.StickyBit;
+        return effective;
+    }
+
+    public async Task<bool> IsSymbolicLinkAsync(string remotePath, CancellationToken ct)
+    {
+        var c = RequireClient();
+        string exact = FtpTransferEngine.ValidateExactRemotePath(remotePath);
+        if (exact == "/") return false;
+        try
+        {
+            ISftpFile file = await c.GetAsync(exact, ct);
+            return file.IsSymbolicLink;
+        }
+        catch (SftpPathNotFoundException)
+        {
+            return false;
+        }
+    }
+
+    public async Task SetPermissionsAsync(string remotePath, int decimalOctalMode, bool applySpecialBits, CancellationToken ct, int knownExistingSpecialBits = 0)
     {
         var c = RequireClient();
         string exact = FtpTransferEngine.ValidateExactRemotePath(remotePath);
         if (!RemotePermissionHelper.TryFromDecimalOctal(decimalOctalMode, out var perms))
         {
-            throw new ArgumentOutOfRangeException(nameof(decimalOctalMode), "パーミッションは 000〜777 の有効な 8 進数で指定してください。");
+            throw new ArgumentOutOfRangeException(nameof(decimalOctalMode), "パーミッションは 000〜777（または特殊権限付き 0000〜7777）の有効な 8 進数で指定してください。");
         }
         try
         {
-            await Task.Run(() => c.ChangePermissions(exact, (short)perms.DecimalOctalMode), ct);
+            // P2-04 / P2-05 (v1.1.29): lstat (GetAsync) で直前にシンボリックリンクと既存特殊権限を確認し、
+            // リンク先誤変更および sticky bit / setuid / setgid の意図しない消失を防止する。
+            ISftpFile file = await c.GetAsync(exact, ct);
+            if (file.IsSymbolicLink)
+            {
+                throw new RemoteSymlinkSkippedException(exact);
+            }
+            ApplyPermissionsToSftpAttributes(file.Attributes, perms, applySpecialBits);
+            await Task.Run(() => c.SetAttributes(exact, file.Attributes), ct);
+        }
+        catch (RemoteSymlinkSkippedException)
+        {
+            throw;
         }
         catch (SftpPermissionDeniedException permEx)
         {
@@ -1731,7 +1830,7 @@ internal sealed class WebDavRemoteStorageClient : IRemoteStorageClient
     public bool SupportsChmod => false;
     public string EstablishedProtocolSummary => _useHttps ? "WebDAV (HTTPS)" : "WebDAV (HTTP)";
 
-    public Task SetPermissionsAsync(string remotePath, int decimalOctalMode, CancellationToken ct)
+    public Task SetPermissionsAsync(string remotePath, int decimalOctalMode, bool applySpecialBits, CancellationToken ct, int knownExistingSpecialBits = 0)
         => throw new NotSupportedException("WebDAV プロトコルは UNIX パーミッション変更 (CHMOD) に対応していません。");
     public FtpEncryptionMode? EstablishedFtpEncryptionMode => null;
 
@@ -2300,7 +2399,7 @@ internal sealed class WebDavRemoteStorageClient : IRemoteStorageClient
     private HttpRequestMessage CreateRequest(HttpMethod method, Uri uri)
     {
         var req = new HttpRequestMessage(method, uri);
-        req.Headers.UserAgent.ParseAdd("FTPDX/1.1.28");
+        req.Headers.UserAgent.ParseAdd("FTPDX/1.1.29");
         if (_sendPreemptiveBasicAuth && (!string.IsNullOrEmpty(_info.User) || !string.IsNullOrEmpty(_info.Password)))
         {
             string rawCreds = $"{_info.User ?? ""}:{_info.Password ?? ""}";
@@ -2957,7 +3056,7 @@ internal sealed class S3RemoteStorageClient : IRemoteStorageClient
 
     public bool IsConnected => _connected && _http != null;
     public bool SupportsChmod => false;
-    public Task SetPermissionsAsync(string remotePath, int decimalOctalMode, CancellationToken ct)
+    public Task SetPermissionsAsync(string remotePath, int decimalOctalMode, bool applySpecialBits, CancellationToken ct, int knownExistingSpecialBits = 0)
         => throw new NotSupportedException("Amazon S3 プロトコルは UNIX パーミッション変更 (CHMOD) に対応していません。");
     public string EstablishedProtocolSummary => string.IsNullOrEmpty(_configuredBucket)
         ? $"Amazon S3 ({_region})"
@@ -3307,7 +3406,7 @@ internal sealed class S3RemoteStorageClient : IRemoteStorageClient
         var http = _http ?? throw new IOException("Amazon S3 に接続されていません。");
         var (uri, canonicalPath) = BuildS3RequestTarget(_endpointHost, _info.Port, _useHttps, bucket, key, _info.S3ForcePathStyle, queryParams);
         using var req = new HttpRequestMessage(method, uri);
-        req.Headers.UserAgent.ParseAdd("FTPDX/1.1.28");
+        req.Headers.UserAgent.ParseAdd("FTPDX/1.1.29");
         if (content != null) req.Content = content;
 
         S3SigV4Signer.SignRequest(
@@ -3908,7 +4007,7 @@ internal sealed class S3RemoteStorageClient : IRemoteStorageClient
             async (content, tok) =>
             {
                 using var req = new HttpRequestMessage(HttpMethod.Put, uri);
-                req.Headers.UserAgent.ParseAdd("FTPDX/1.1.28");
+                req.Headers.UserAgent.ParseAdd("FTPDX/1.1.29");
                 req.Content = content;
                 S3SigV4Signer.SignRequest(
                     req,

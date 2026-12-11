@@ -3077,11 +3077,10 @@ public sealed class DefaultRecycleBinService : IRecycleBinService
             return;
         }
 
+        // P2-02 (v1.1.29): ごみ箱ディレクトリ自体を 0700 (所有者専用) で保護し、移動ファイル実体の権限は変更しない（別ハードリンクへの波及を防止）
         EnsureSecureUserTrashDirectory(trashDir);
-        UnixFileMode? parentPermLimit = GetParentGroupOtherMaskOnUnix(fullPath);
         string dest = AllocateUniqueTrashPath(trashDir, Path.GetFileName(fullPath));
         MoveFileOrDirectoryWithoutPermanentDelete(fullPath, dest);
-        if (parentPermLimit.HasValue) TightenMovedEntryPermissionsOnUnix(dest, parentPermLimit.Value);
     }
 
     private void MoveToLinuxTrash(string fullPath)
@@ -3107,47 +3106,6 @@ public sealed class DefaultRecycleBinService : IRecycleBinService
     internal static void MoveToXdgTrashDirectory(string fullPath, string trashRoot)
         => new DefaultRecycleBinService().MoveToXdgTrashDirectoryCore(fullPath, trashRoot);
 
-    private static UnixFileMode? GetParentGroupOtherMaskOnUnix(string fullPath)
-    {
-        if (OperatingSystem.IsWindows()) return null;
-        try
-        {
-            string? parentDir = Path.GetDirectoryName(fullPath);
-            if (string.IsNullOrEmpty(parentDir) || !Directory.Exists(parentDir)) return null;
-            UnixFileMode parentMode = File.GetUnixFileMode(parentDir);
-            const UnixFileMode groupOtherMask =
-                UnixFileMode.GroupRead | UnixFileMode.GroupWrite | UnixFileMode.GroupExecute |
-                UnixFileMode.OtherRead | UnixFileMode.OtherWrite | UnixFileMode.OtherExecute;
-            return parentMode & groupOtherMask;
-        }
-        catch
-        {
-            return null;
-        }
-    }
-
-    private static void TightenMovedEntryPermissionsOnUnix(string destPath, UnixFileMode allowedGroupOtherBits)
-    {
-        if (OperatingSystem.IsWindows()) return;
-        try
-        {
-            // シンボリックリンク先の権限は絶対に変更しない
-            var fsi = Directory.Exists(destPath) ? (FileSystemInfo)new DirectoryInfo(destPath) : new FileInfo(destPath);
-            if (fsi.LinkTarget != null) return;
-            UnixFileMode current = File.GetUnixFileMode(destPath);
-            const UnixFileMode groupOtherMask =
-                UnixFileMode.GroupRead | UnixFileMode.GroupWrite | UnixFileMode.GroupExecute |
-                UnixFileMode.OtherRead | UnixFileMode.OtherWrite | UnixFileMode.OtherExecute;
-            UnixFileMode keepMask = ~groupOtherMask | allowedGroupOtherBits;
-            UnixFileMode tightened = current & keepMask;
-            if (tightened != current)
-            {
-                File.SetUnixFileMode(destPath, tightened);
-            }
-        }
-        catch { }
-    }
-
     internal void MoveToXdgTrashDirectoryCore(string fullPath, string trashRoot)
     {
         if (IsPathEqualOrUnder(fullPath, trashRoot))
@@ -3161,8 +3119,6 @@ public sealed class DefaultRecycleBinService : IRecycleBinService
         EnsureSecureUserTrashDirectory(trashRoot);
         EnsureSecureUserTrashDirectory(filesDir);
         EnsureSecureUserTrashDirectory(infoDir);
-
-        UnixFileMode? parentPermLimit = GetParentGroupOtherMaskOnUnix(fullPath);
 
         string baseName = Path.GetFileName(fullPath);
         if (string.IsNullOrWhiteSpace(baseName)) baseName = "item";
@@ -3231,12 +3187,9 @@ public sealed class DefaultRecycleBinService : IRecycleBinService
 
         try
         {
+            // P2-02 (v1.1.29): Trash / files / info の 0700 および .trashinfo の 0600 で他ユーザーからのアクセスを遮断し、
+            // ファイル実体の権限 (chmod) は変更しないことで未選択のハードリンクへの副作用を防止する
             MoveFileOrDirectoryWithoutPermanentDelete(fullPath, destPath);
-            if (parentPermLimit.HasValue)
-            {
-                // 元の親ディレクトリが 0700 / 0750 等の制限付きだった場合、移動後のファイル本体も同範囲へ引き締めて閲覧範囲拡大を防ぐ
-                TightenMovedEntryPermissionsOnUnix(destPath, parentPermLimit.Value);
-            }
         }
         catch
         {
@@ -3311,12 +3264,47 @@ public static class PaneColumnLayoutCalculator
             ? Math.Max(minPermissionsWidth, measuredPermissionsWidth)
             : 0;
 
+        // P2-06 (v1.1.29): ペイン幅が狭い場合、まずは補助列の余剰幅（実測値 - 最小幅）を比率で圧縮して
+        // できる限り全列を画面内に収める。全列の最小幅合計よりさらに狭い場合は各列の最小幅を保ち、
+        // UI 側の横スクロールで属性列まで確実に参照できるようにする。
         int auxTotal = wSize + wMod + wType + wPerm;
-        // v1.1.28: すべての項目（サイズ・更新日時・種類・属性）が画面内に収まる表示を最優先とし、
-        // 名前列にはペイン表示幅から補助列を引いた残り幅だけを割り当てる（長いファイル名でも横スクロールを発生させない）。
-        // ファイル名が省略された場合は、ヘッダー境界のドラッグでユーザーが任意に広げられる。
-        int wName = Math.Max(minNameWidth, availablePaneWidth - auxTotal);
+        if (availablePaneWidth > 0 && minNameWidth + auxTotal > availablePaneWidth)
+        {
+            int deficit = (minNameWidth + auxTotal) - availablePaneWidth;
+            int exSize = Math.Max(0, wSize - minSizeWidth);
+            int exMod = Math.Max(0, wMod - minModifiedWidth);
+            int exType = Math.Max(0, wType - minTypeWidth);
+            int exPerm = wPerm > 0 ? Math.Max(0, wPerm - minPermissionsWidth) : 0;
+            int totalExcess = exSize + exMod + exType + exPerm;
 
+            if (totalExcess > 0)
+            {
+                int shrink = Math.Min(deficit, totalExcess);
+                int cutSize = Math.Min(exSize, (int)Math.Floor((double)shrink * exSize / totalExcess));
+                int cutMod = Math.Min(exMod, (int)Math.Floor((double)shrink * exMod / totalExcess));
+                int cutType = Math.Min(exType, (int)Math.Floor((double)shrink * exType / totalExcess));
+                int cutPerm = Math.Min(exPerm, (int)Math.Floor((double)shrink * exPerm / totalExcess));
+
+                wSize -= cutSize;
+                wMod -= cutMod;
+                wType -= cutType;
+                wPerm -= cutPerm;
+
+                int rem = shrink - (cutSize + cutMod + cutType + cutPerm);
+                while (rem > 0)
+                {
+                    bool progressed = false;
+                    if (rem > 0 && wPerm > minPermissionsWidth) { wPerm--; rem--; progressed = true; }
+                    if (rem > 0 && wMod > minModifiedWidth) { wMod--; rem--; progressed = true; }
+                    if (rem > 0 && wSize > minSizeWidth) { wSize--; rem--; progressed = true; }
+                    if (rem > 0 && wType > minTypeWidth) { wType--; rem--; progressed = true; }
+                    if (!progressed) break;
+                }
+                auxTotal = wSize + wMod + wType + wPerm;
+            }
+        }
+
+        int wName = Math.Max(minNameWidth, availablePaneWidth - auxTotal);
         return new PaneColumnWidths(wName, wSize, wMod, wType, wPerm);
     }
 

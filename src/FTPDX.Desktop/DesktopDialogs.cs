@@ -1042,6 +1042,7 @@ internal static class DesktopDialogs
 
     public sealed record ChmodDialogOptions(
         RemotePermissions Permissions,
+        bool ApplySpecialBits,
         bool Recursive,
         bool ApplyToFiles,
         bool ApplyToDirectories);
@@ -1055,7 +1056,7 @@ internal static class DesktopDialogs
         bool allowRecursive,
         DesktopTheme theme)
     {
-        var dlg = CreateBaseDialog(T("chmod.title"), 500, allowRecursive ? 420 : 340, theme, resizable: false);
+        var dlg = CreateBaseDialog(T("chmod.title"), 520, allowRecursive ? 485 : 405, theme, resizable: false);
         var root = new DockPanel { Margin = new Thickness(16) };
 
         var btnPanel = new StackPanel
@@ -1072,7 +1073,7 @@ internal static class DesktopDialogs
         DockPanel.SetDock(btnPanel, Dock.Bottom);
         root.Children.Add(btnPanel);
 
-        var body = new StackPanel { Spacing = 10 };
+        var body = new StackPanel { Spacing = 9 };
         body.Children.Add(new TextBlock
         {
             Text = $"{targetSummary}\n{T("chmod.current", currentPermLabel)}\n[{connectionDisplay}]",
@@ -1119,6 +1120,18 @@ internal static class DesktopDialogs
         AddRow(3, T("chmod.others"), chkTR, chkTW, chkTX);
         body.Children.Add(grid);
 
+        // P2-05 (v1.1.29): 特殊権限 (SetUID / SetGID / Sticky) は既定で各対象の既存値を保持し、明示変更時のみ適用
+        var chkChangeSpecial = new CheckBox { Content = T("chmod.change_special"), IsChecked = false };
+        var chkSuid = new CheckBox { Content = T("chmod.setuid"), IsChecked = initialPerms.SetUid, IsEnabled = false };
+        var chkSgid = new CheckBox { Content = T("chmod.setgid"), IsChecked = initialPerms.SetGid, IsEnabled = false };
+        var chkSticky = new CheckBox { Content = T("chmod.sticky"), IsChecked = initialPerms.StickyBit, IsEnabled = false };
+        var specialRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10, Margin = new Thickness(18, 0, 0, 0) };
+        specialRow.Children.Add(chkSuid);
+        specialRow.Children.Add(chkSgid);
+        specialRow.Children.Add(chkSticky);
+        body.Children.Add(chkChangeSpecial);
+        body.Children.Add(specialRow);
+
         var txtMode = new TextBox
         {
             Text = initialPerms.OctalText,
@@ -1141,7 +1154,7 @@ internal static class DesktopDialogs
         body.Children.Add(numRow);
 
         bool syncing = false;
-        void ApplyPerms(RemotePermissions p, bool updateText)
+        void ApplyPerms(RemotePermissions p, bool updateText, bool updateSpecialChecks)
         {
             syncing = true;
             try
@@ -1149,8 +1162,19 @@ internal static class DesktopDialogs
                 chkOR.IsChecked = p.OwnerRead; chkOW.IsChecked = p.OwnerWrite; chkOX.IsChecked = p.OwnerExecute;
                 chkGR.IsChecked = p.GroupRead; chkGW.IsChecked = p.GroupWrite; chkGX.IsChecked = p.GroupExecute;
                 chkTR.IsChecked = p.OthersRead; chkTW.IsChecked = p.OthersWrite; chkTX.IsChecked = p.OthersExecute;
-                if (updateText) txtMode.Text = p.OctalText;
-                lblSym.Text = p.SymbolicText;
+                if (updateSpecialChecks)
+                {
+                    chkSuid.IsChecked = p.SetUid;
+                    chkSgid.IsChecked = p.SetGid;
+                    chkSticky.IsChecked = p.StickyBit;
+                }
+                int previewSpecial = (chkSuid.IsChecked == true ? 4 : 0) | (chkSgid.IsChecked == true ? 2 : 0) | (chkSticky.IsChecked == true ? 1 : 0);
+                var previewPerms = new RemotePermissions(p.Owner, p.Group, p.Others, previewSpecial);
+                if (updateText)
+                {
+                    txtMode.Text = chkChangeSpecial.IsChecked == true ? previewPerms.FourDigitOctalText : previewPerms.OctalText;
+                }
+                lblSym.Text = previewPerms.SymbolicText;
             }
             finally { syncing = false; }
         }
@@ -1161,20 +1185,38 @@ internal static class DesktopDialogs
             var p = RemotePermissions.FromFlags(
                 chkOR.IsChecked == true, chkOW.IsChecked == true, chkOX.IsChecked == true,
                 chkGR.IsChecked == true, chkGW.IsChecked == true, chkGX.IsChecked == true,
-                chkTR.IsChecked == true, chkTW.IsChecked == true, chkTX.IsChecked == true);
-            ApplyPerms(p, updateText: true);
+                chkTR.IsChecked == true, chkTW.IsChecked == true, chkTX.IsChecked == true,
+                chkSuid.IsChecked == true, chkSgid.IsChecked == true, chkSticky.IsChecked == true);
+            ApplyPerms(p, updateText: true, updateSpecialChecks: false);
         }
 
-        foreach (var c in new[] { chkOR, chkOW, chkOX, chkGR, chkGW, chkGX, chkTR, chkTW, chkTX })
+        chkChangeSpecial.IsCheckedChanged += (_, _) =>
+        {
+            bool en = chkChangeSpecial.IsChecked == true;
+            chkSuid.IsEnabled = en;
+            chkSgid.IsEnabled = en;
+            chkSticky.IsEnabled = en;
+            if (!syncing) SyncFromCheckboxes();
+        };
+        foreach (var c in new[] { chkOR, chkOW, chkOX, chkGR, chkGW, chkGX, chkTR, chkTW, chkTX, chkSuid, chkSgid, chkSticky })
         {
             c.IsCheckedChanged += (_, _) => SyncFromCheckboxes();
         }
         txtMode.TextChanged += (_, _) =>
         {
             if (syncing) return;
-            if (RemotePermissionHelper.TryParseOctalMode(txtMode.Text, out var parsed))
+            if (RemotePermissionHelper.TryParseOctalMode(txtMode.Text, out var parsed, out bool hasExplicitSpecial))
             {
-                ApplyPerms(parsed, updateText: false);
+                if (hasExplicitSpecial && chkChangeSpecial.IsChecked != true)
+                {
+                    syncing = true;
+                    chkChangeSpecial.IsChecked = true;
+                    chkSuid.IsEnabled = true;
+                    chkSgid.IsEnabled = true;
+                    chkSticky.IsEnabled = true;
+                    syncing = false;
+                }
+                ApplyPerms(parsed, updateText: false, updateSpecialChecks: hasExplicitSpecial);
             }
             else
             {
@@ -1191,7 +1233,7 @@ internal static class DesktopDialogs
             pb.Click += (_, _) =>
             {
                 if (RemotePermissionHelper.TryParseOctalMode(captured, out var p))
-                    ApplyPerms(p, updateText: true);
+                    ApplyPerms(p, updateText: true, updateSpecialChecks: false);
             };
             presetRow.Children.Add(pb);
         }
@@ -1226,15 +1268,20 @@ internal static class DesktopDialogs
         btnCancel.Click += (_, _) => dlg.Close(null);
         btnOk.Click += async (_, _) =>
         {
-            if (!RemotePermissionHelper.TryParseOctalMode(txtMode.Text, out var parsed))
+            if (!RemotePermissionHelper.TryParseOctalMode(txtMode.Text, out var parsed, out bool hasExplicitSpecial))
             {
                 await ShowMessageAsync(dlg, T("chmod.title"), T("chmod.invalid_mode"), theme, isError: true);
                 return;
             }
+            bool applySpecial = chkChangeSpecial.IsChecked == true || hasExplicitSpecial;
+            int special = applySpecial
+                ? (hasExplicitSpecial ? parsed.Special : ((chkSuid.IsChecked == true ? 4 : 0) | (chkSgid.IsChecked == true ? 2 : 0) | (chkSticky.IsChecked == true ? 1 : 0)))
+                : 0;
+            var finalPerms = new RemotePermissions(parsed.Owner, parsed.Group, parsed.Others, special);
             bool rec = allowRecursive && chkRecursive.IsChecked == true;
             bool applyFiles = !rec || radAll.IsChecked == true || radFiles.IsChecked == true;
             bool applyDirs = !rec || radAll.IsChecked == true || radDirs.IsChecked == true;
-            dlg.Close(new ChmodDialogOptions(parsed, rec, applyFiles, applyDirs));
+            dlg.Close(new ChmodDialogOptions(finalPerms, applySpecial, rec, applyFiles, applyDirs));
         };
 
         dlg.Content = root;

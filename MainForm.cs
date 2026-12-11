@@ -15,7 +15,7 @@ namespace FTPDX;
 
 public class MainForm : Form
 {
-    private const string AppVersion = "v1.1.28";
+    private const string AppVersion = "v1.1.29";
 
     private readonly FtpTransferEngine _engine = new();
     private CancellationTokenSource? _transferCts;
@@ -162,7 +162,7 @@ public class MainForm : Form
     private readonly Button _btnDisconnect;
     private readonly Label _lblConnBadge = new() { AutoSize = true, Anchor = AnchorStyles.Left };
 
-    // v1.1.28: プロトコル専用オプションバー（FTP/FTPS時は非表示、SFTP/WebDAV/S3選択時のみ表示）
+    // v1.1.29: プロトコル専用オプションバー（FTP/FTPS時は非表示、SFTP/WebDAV/S3選択時のみ表示）
     private FlowLayoutPanel _protocolBar = null!;
     private Label _lblSftpKey = null!;
     private readonly TextBox _txtSftpKeyPath = new() { Width = 240, Anchor = AnchorStyles.Left };
@@ -817,7 +817,7 @@ public class MainForm : Form
         _lblConnBadge.Margin = new Padding(10, 4, 8, 4);
         _themedChecks.Add(_chkAllowInvalidCert);
 
-        // 1.5段目 (v1.1.28): プロトコル専用オプションバー（SFTP / WebDAV / Amazon S3 選択時のみ展開）
+        // 1.5段目 (v1.1.29): プロトコル専用オプションバー（SFTP / WebDAV / Amazon S3 選択時のみ展開）
         _protocolBar = new FlowLayoutPanel
         {
             Dock = DockStyle.Top,
@@ -1594,7 +1594,7 @@ public class MainForm : Form
         ThemeManager.StyleButton(_btnUploadBackupBrowse, _theme);
         ThemeManager.StyleButton(_btnUploadBackupOpen, _theme);
 
-        // v1.1.28: サーバー側旧ファイル自動保存 UI 状態同期
+        // v1.1.29: サーバー側旧ファイル自動保存 UI 状態同期
         var archMode = GetSelectedRemoteArchiveMode();
         bool isTrashMode = archMode == RemoteOldFileArchiveMode.MoveToTrashDir;
         bool remoteReady = IsRemoteViewBoundToActiveSession();
@@ -2023,7 +2023,7 @@ public class MainForm : Form
     }
 
     /// <summary>
-    /// P1-01 / P2-02 (v1.1.28): Web公開フォルダにおける旧ファイル（.bak / 公開ルート内ごみ箱）の情報漏洩・意図しない実行リスクを
+    /// P1-01 / P2-02 (v1.1.29): Web公開フォルダにおける旧ファイル（.bak / 公開ルート内ごみ箱）の情報漏洩・意図しない実行リスクを
     /// FTP接続先(ResourceKey)・退避先パス（大文字小文字区別）単位で明示確認し、異なるサーバーへ確認結果を引き継がない。
     /// </summary>
     private bool EnsureRemoteArchiveSecurityAcknowledged(
@@ -2278,7 +2278,7 @@ public class MainForm : Form
                 try
                 {
                     string normTrash = FtpTransferEngine.ValidateAndNormalizeRemoteArchiveTrashDir(txtTrash.Text);
-                    // v1.1.28: ごみ箱フォルダ自体を閲覧中に設定画面を開いた場合でも誤ってエラー扱いにならないよう、
+                    // v1.1.29: ごみ箱フォルダ自体を閲覧中に設定画面を開いた場合でも誤ってエラー扱いにならないよう、
                     // プレビュー用のサンプルパスのみ退避フォルダ外のパスへ自動フォールバックする
                     string previewSample = sampleRemoteFile;
                     if (FtpTransferEngine.IsRemotePathUnderDirectory(previewSample, normTrash) ||
@@ -2703,7 +2703,7 @@ public class MainForm : Form
             AdjustFileListColumns(_lvLocal);
             AdjustFileListColumns(_lvRemote);
         };
-        // v1.1.28: ユーザーがヘッダー境界をドラッグして横スクロールが発生した際は ClientSize.Height のみ変化するため、
+        // v1.1.29: ユーザーがヘッダー境界をドラッグして横スクロールが発生した際は ClientSize.Height のみ変化するため、
         // ClientSize.Width が変化したとき（ウィンドウ／スプリッタのリサイズや縦スクロールバー出現時）だけ自動再調整する
         _lvLocal.SizeChanged += (_, _) =>
         {
@@ -3380,7 +3380,7 @@ public class MainForm : Form
     }
 
     /// <summary>
-    /// v1.1.28: 左右ファイル一覧の各列をヘッダー・表示項目の実文字幅から自動計測し、
+    /// v1.1.29: 左右ファイル一覧の各列をヘッダー・表示項目の実文字幅から自動計測し、
     /// 補助列（サイズ・更新日時・種類）を文字切れゼロに保ちつつペイン最大幅を使って名前列を表示する。
     /// </summary>
     private void AdjustFileListColumns(ListView? lv)
@@ -3500,7 +3500,7 @@ public class MainForm : Form
     }
 
     /// <summary>
-    /// v1.1.28: ローカルペインでチェックまたは選択されたファイル・フォルダを確認ダイアログのうえで Windows のゴミ箱へ移動する。
+    /// v1.1.29: ローカルペインでチェックまたは選択されたファイル・フォルダを確認ダイアログのうえで Windows のゴミ箱へ移動する。
     /// 完全削除は一切行わず、復旧しやすいゴミ箱移動のみを実施する。
     /// </summary>
     private void DeleteSelectedLocalItemsToRecycleBin()
@@ -5839,18 +5839,31 @@ public class MainForm : Form
         var items = GetRemoteChmodTargetItems();
         if (items.Count == 0) return;
 
+        // P2-04 (v1.1.29): 直接選択・チェック混在のシンボリックリンクは安全のため対象から除外し、除外件数を把握する
+        int preSkippedSymlinks = items.Count(x => x.Type == FtpObjectType.Link);
+        var actionableItems = items.Where(x => x.Type != FtpObjectType.Link).ToList();
+        if (actionableItems.Count == 0)
+        {
+            MessageBox.Show(this, T("chmod.only_symlinks"), T("chmod.title"), MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+
         string reqSession = _engine.ActiveSessionId;
         string reloadPath = _remoteLoadedPath;
-        bool hasDirectory = items.Any(x => x.Type == FtpObjectType.Directory);
-        RemotePermissions initialPerms = items.Count == 1 && RemotePermissionHelper.TryExtractFromFtpListItem(items[0], out var parsedInitial)
+        bool hasDirectory = actionableItems.Any(x => x.Type == FtpObjectType.Directory);
+        RemotePermissions initialPerms = actionableItems.Count == 1 && RemotePermissionHelper.TryExtractFromFtpListItem(actionableItems[0], out var parsedInitial)
             ? parsedInitial
-            : (hasDirectory && items.Count == 1 ? new RemotePermissions(7, 5, 5) : new RemotePermissions(6, 4, 4));
-        string currentLabel = items.Count == 1 && RemotePermissionHelper.TryExtractFromFtpListItem(items[0], out var curP)
+            : (hasDirectory && actionableItems.Count == 1 ? new RemotePermissions(7, 5, 5) : new RemotePermissions(6, 4, 4));
+        string currentLabel = actionableItems.Count == 1 && RemotePermissionHelper.TryExtractFromFtpListItem(actionableItems[0], out var curP)
             ? curP.FormatDisplay()
             : T("chmod.unknown");
-        string targetSummary = items.Count == 1
-            ? T("chmod.target_single", items[0].FullName)
-            : T("chmod.target_multi", items.Count);
+        string targetSummary = actionableItems.Count == 1
+            ? T("chmod.target_single", actionableItems[0].FullName)
+            : T("chmod.target_multi", actionableItems.Count);
+        if (preSkippedSymlinks > 0)
+        {
+            targetSummary += T("chmod.skipped_symlinks_note", preSkippedSymlinks);
+        }
 
         var choice = ShowChmodDialog(targetSummary, currentLabel, initialPerms, hasDirectory);
         if (choice == null) return;
@@ -5862,7 +5875,17 @@ public class MainForm : Form
         }
 
         var targets = items
-            .Select(x => new RemoteSelectionTarget(x.FullName, x.Name, x.Type == FtpObjectType.Directory, x.Size))
+            .Select(x =>
+            {
+                int knownSpecial = RemotePermissionHelper.TryExtractFromFtpListItem(x, out var ep) ? ep.Special : 0;
+                return new RemoteSelectionTarget(
+                    x.FullName,
+                    x.Name,
+                    x.Type == FtpObjectType.Directory,
+                    x.Size,
+                    IsSymlink: x.Type == FtpObjectType.Link,
+                    KnownSpecialBits: knownSpecial);
+            })
             .ToList();
 
         _isRemoteMutationRunning = true;
@@ -5876,16 +5899,24 @@ public class MainForm : Form
                 choice.Value.ApplyToFiles,
                 choice.Value.ApplyToDirectories,
                 EnqueueLog,
-                CancellationToken.None);
+                CancellationToken.None,
+                applySpecialBits: choice.Value.ApplySpecialBits);
 
             await LoadRemoteDirectoryAsync(reloadPath);
 
+            string skipNote = res.SkippedSymlinkCount > 0
+                ? T("chmod.skipped_symlinks_note", res.SkippedSymlinkCount)
+                : "";
+            string shownOctal = choice.Value.ApplySpecialBits
+                ? choice.Value.Permissions.FourDigitOctalText
+                : choice.Value.Permissions.OctalText;
+
             if (res.FailedCount == 0)
             {
-                EnqueueLog($"CHMOD complete: {choice.Value.Permissions.FormatDisplay()} ({res.SucceededCount} item(s))");
+                EnqueueLog($"CHMOD complete: {shownOctal} ({choice.Value.Permissions.SymbolicText}) ({res.SucceededCount} item(s), skipped symlinks={res.SkippedSymlinkCount})");
                 MessageBox.Show(
                     this,
-                    T("chmod.done", choice.Value.Permissions.OctalText, choice.Value.Permissions.SymbolicText, res.SucceededCount),
+                    T("chmod.done", shownOctal, choice.Value.Permissions.SymbolicText, res.SucceededCount) + skipNote,
                     T("chmod.title"),
                     MessageBoxButtons.OK,
                     MessageBoxIcon.Information);
@@ -5894,9 +5925,9 @@ public class MainForm : Form
             {
                 string errDetail = string.Join(Environment.NewLine, res.Errors.Take(6));
                 if (res.Errors.Count > 6) errDetail += Environment.NewLine + T("msg.upload_confirm_more", res.Errors.Count - 6);
-                string msg = res.SucceededCount > 0
+                string msg = (res.SucceededCount > 0
                     ? T("chmod.partial", res.SucceededCount, res.FailedCount, errDetail)
-                    : T("chmod.failed", errDetail);
+                    : T("chmod.failed", errDetail)) + skipNote;
                 MessageBox.Show(this, msg, T("chmod.title"), MessageBoxButtons.OK, MessageBoxIcon.Warning);
             }
         }
@@ -5912,7 +5943,7 @@ public class MainForm : Form
         }
     }
 
-    private (RemotePermissions Permissions, bool Recursive, bool ApplyToFiles, bool ApplyToDirectories)? ShowChmodDialog(
+    private (RemotePermissions Permissions, bool ApplySpecialBits, bool Recursive, bool ApplyToFiles, bool ApplyToDirectories)? ShowChmodDialog(
         string targetSummary,
         string currentPermLabel,
         RemotePermissions initialPerms,
@@ -5924,7 +5955,7 @@ public class MainForm : Form
             AutoScaleMode = AutoScaleMode.Dpi,
             AutoSize = true,
             AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            MinimumSize = new Size(470, 0),
+            MinimumSize = new Size(490, 0),
             FormBorderStyle = FormBorderStyle.FixedDialog,
             StartPosition = FormStartPosition.CenterParent,
             MaximizeBox = false,
@@ -5941,16 +5972,16 @@ public class MainForm : Form
             AutoSize = true,
             AutoSizeMode = AutoSizeMode.GrowAndShrink,
             ColumnCount = 1,
-            RowCount = 7
+            RowCount = 9
         };
         root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        for (int r = 0; r < 7; r++) root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        for (int r = 0; r < 9; r++) root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
         var lblTarget = new Label
         {
             Text = $"{targetSummary}\n{T("chmod.current", currentPermLabel)}\n[{_engine.ActiveConnectionDisplay}]",
             AutoSize = true,
-            MaximumSize = new Size(440, 0),
+            MaximumSize = new Size(460, 0),
             ForeColor = _theme.TextPrimary,
             Margin = new Padding(0, 0, 0, 10)
         };
@@ -6004,6 +6035,27 @@ public class MainForm : Form
         grid.Controls.Add(chkTW, 2, 3);
         grid.Controls.Add(chkTX, 3, 3);
 
+        // P2-05 (v1.1.29): 特殊権限 (SetUID / SetGID / Sticky) は既定で対象ごとの既存値を保持し、明示チェック時または 4 桁入力時のみ変更する
+        var chkChangeSpecial = new CheckBox
+        {
+            Text = T("chmod.change_special"),
+            AutoSize = true,
+            Checked = false,
+            ForeColor = _theme.TextPrimary,
+            Margin = new Padding(0, 0, 0, 4)
+        };
+        var specialRow = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            Margin = new Padding(16, 0, 0, 8)
+        };
+        var chkSuid = new CheckBox { Text = T("chmod.setuid"), AutoSize = true, Checked = initialPerms.SetUid, Enabled = false, ForeColor = _theme.TextPrimary };
+        var chkSgid = new CheckBox { Text = T("chmod.setgid"), AutoSize = true, Checked = initialPerms.SetGid, Enabled = false, ForeColor = _theme.TextPrimary };
+        var chkSticky = new CheckBox { Text = T("chmod.sticky"), AutoSize = true, Checked = initialPerms.StickyBit, Enabled = false, ForeColor = _theme.TextPrimary };
+        specialRow.Controls.AddRange(new Control[] { chkSuid, chkSgid, chkSticky });
+
         var numRow = new FlowLayoutPanel
         {
             Dock = DockStyle.Fill,
@@ -6044,7 +6096,7 @@ public class MainForm : Form
         presetRow.Controls.Add(new Label { Text = T("chmod.presets_label"), AutoSize = true, ForeColor = _theme.TextSecondary, Margin = new Padding(0, 5, 6, 0) });
 
         bool syncing = false;
-        void ApplyPermsToControls(RemotePermissions p, bool updateText)
+        void ApplyPermsToControls(RemotePermissions p, bool updateText, bool updateSpecialChecks)
         {
             syncing = true;
             try
@@ -6052,8 +6104,19 @@ public class MainForm : Form
                 chkOR.Checked = p.OwnerRead; chkOW.Checked = p.OwnerWrite; chkOX.Checked = p.OwnerExecute;
                 chkGR.Checked = p.GroupRead; chkGW.Checked = p.GroupWrite; chkGX.Checked = p.GroupExecute;
                 chkTR.Checked = p.OthersRead; chkTW.Checked = p.OthersWrite; chkTX.Checked = p.OthersExecute;
-                if (updateText) txtMode.Text = p.OctalText;
-                lblSym.Text = p.SymbolicText;
+                if (updateSpecialChecks)
+                {
+                    chkSuid.Checked = p.SetUid;
+                    chkSgid.Checked = p.SetGid;
+                    chkSticky.Checked = p.StickyBit;
+                }
+                int previewSpecial = (chkSuid.Checked ? 4 : 0) | (chkSgid.Checked ? 2 : 0) | (chkSticky.Checked ? 1 : 0);
+                var previewPerms = new RemotePermissions(p.Owner, p.Group, p.Others, previewSpecial);
+                if (updateText)
+                {
+                    txtMode.Text = chkChangeSpecial.Checked ? previewPerms.FourDigitOctalText : previewPerms.OctalText;
+                }
+                lblSym.Text = previewPerms.SymbolicText;
             }
             finally { syncing = false; }
         }
@@ -6064,20 +6127,38 @@ public class MainForm : Form
             var p = RemotePermissions.FromFlags(
                 chkOR.Checked, chkOW.Checked, chkOX.Checked,
                 chkGR.Checked, chkGW.Checked, chkGX.Checked,
-                chkTR.Checked, chkTW.Checked, chkTX.Checked);
-            ApplyPermsToControls(p, updateText: true);
+                chkTR.Checked, chkTW.Checked, chkTX.Checked,
+                chkSuid.Checked, chkSgid.Checked, chkSticky.Checked);
+            ApplyPermsToControls(p, updateText: true, updateSpecialChecks: false);
         }
 
-        foreach (var c in new[] { chkOR, chkOW, chkOX, chkGR, chkGW, chkGX, chkTR, chkTW, chkTX })
+        chkChangeSpecial.CheckedChanged += (_, _) =>
+        {
+            bool en = chkChangeSpecial.Checked;
+            chkSuid.Enabled = en;
+            chkSgid.Enabled = en;
+            chkSticky.Enabled = en;
+            if (!syncing) SyncFromCheckboxes();
+        };
+        foreach (var c in new[] { chkOR, chkOW, chkOX, chkGR, chkGW, chkGX, chkTR, chkTW, chkTX, chkSuid, chkSgid, chkSticky })
         {
             c.CheckedChanged += (_, _) => SyncFromCheckboxes();
         }
         txtMode.TextChanged += (_, _) =>
         {
             if (syncing) return;
-            if (RemotePermissionHelper.TryParseOctalMode(txtMode.Text, out var parsed))
+            if (RemotePermissionHelper.TryParseOctalMode(txtMode.Text, out var parsed, out bool hasExplicitSpecial))
             {
-                ApplyPermsToControls(parsed, updateText: false);
+                if (hasExplicitSpecial && !chkChangeSpecial.Checked)
+                {
+                    syncing = true;
+                    chkChangeSpecial.Checked = true;
+                    chkSuid.Enabled = true;
+                    chkSgid.Enabled = true;
+                    chkSticky.Enabled = true;
+                    syncing = false;
+                }
+                ApplyPermsToControls(parsed, updateText: false, updateSpecialChecks: hasExplicitSpecial);
             }
             else
             {
@@ -6093,7 +6174,7 @@ public class MainForm : Form
             pBtn.Click += (_, _) =>
             {
                 if (RemotePermissionHelper.TryParseOctalMode(captured, out var p))
-                    ApplyPermsToControls(p, updateText: true);
+                    ApplyPermsToControls(p, updateText: true, updateSpecialChecks: false);
             };
             presetRow.Controls.Add(pBtn);
         }
@@ -6130,6 +6211,7 @@ public class MainForm : Form
         };
 
         RemotePermissions confirmedPerms = initialPerms;
+        bool confirmedApplySpecial = false;
         var btnPanel = new FlowLayoutPanel
         {
             Dock = DockStyle.Fill,
@@ -6141,13 +6223,17 @@ public class MainForm : Form
         var ok = CreateButton(T("common.ok"), bold: true, padH: 14);
         ok.Click += (_, _) =>
         {
-            if (!RemotePermissionHelper.TryParseOctalMode(txtMode.Text, out var parsed))
+            if (!RemotePermissionHelper.TryParseOctalMode(txtMode.Text, out var parsed, out bool hasExplicitSpecial))
             {
                 MessageBox.Show(form, T("chmod.invalid_mode"), T("chmod.title"), MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 txtMode.Focus();
                 return;
             }
-            confirmedPerms = parsed;
+            confirmedApplySpecial = chkChangeSpecial.Checked || hasExplicitSpecial;
+            int special = confirmedApplySpecial
+                ? (hasExplicitSpecial ? parsed.Special : ((chkSuid.Checked ? 4 : 0) | (chkSgid.Checked ? 2 : 0) | (chkSticky.Checked ? 1 : 0)))
+                : 0;
+            confirmedPerms = new RemotePermissions(parsed.Owner, parsed.Group, parsed.Others, special);
             form.DialogResult = DialogResult.OK;
             form.Close();
         };
@@ -6160,11 +6246,13 @@ public class MainForm : Form
 
         root.Controls.Add(lblTarget, 0, 0);
         root.Controls.Add(grid, 0, 1);
-        root.Controls.Add(numRow, 0, 2);
-        root.Controls.Add(presetRow, 0, 3);
-        root.Controls.Add(chkRecursive, 0, 4);
-        root.Controls.Add(scopeRow, 0, 5);
-        root.Controls.Add(btnPanel, 0, 6);
+        root.Controls.Add(chkChangeSpecial, 0, 2);
+        root.Controls.Add(specialRow, 0, 3);
+        root.Controls.Add(numRow, 0, 4);
+        root.Controls.Add(presetRow, 0, 5);
+        root.Controls.Add(chkRecursive, 0, 6);
+        root.Controls.Add(scopeRow, 0, 7);
+        root.Controls.Add(btnPanel, 0, 8);
 
         form.Controls.Add(root);
         form.AcceptButton = ok;
@@ -6174,7 +6262,7 @@ public class MainForm : Form
         bool recursive = allowRecursive && chkRecursive.Checked;
         bool applyFiles = !recursive || radAll.Checked || radFiles.Checked;
         bool applyDirs = !recursive || radAll.Checked || radDirs.Checked;
-        return (confirmedPerms, recursive, applyFiles, applyDirs);
+        return (confirmedPerms, confirmedApplySpecial, recursive, applyFiles, applyDirs);
     }
 
     private async Task DeleteSelectedRemoteItemAsync()
@@ -6855,7 +6943,7 @@ public class MainForm : Form
             return;
         }
 
-        // P1-01 (v1.1.28): FFFTP の全設定暗号化 INI (EncryptedOptions / EncryptAll=1) は検出時点で確実に中止し、保存・全置換へ進ませない
+        // P1-01 (v1.1.29): FFFTP の全設定暗号化 INI (EncryptedOptions / EncryptAll=1) は検出時点で確実に中止し、保存・全置換へ進ませない
         if (preview.IsEncryptedAllSettings)
         {
             EnqueueLog("INI import blocked: unsupported FFFTP EncryptedOptions / EncryptAll=1 INI detected.");
@@ -6892,7 +6980,7 @@ public class MainForm : Form
                 retryAttempt++;
             }
 
-            // P2-04 (v1.1.28): 全設定暗号化 INI 等で 1 件も復号できなかった場合は既存ブックマークを保護して安全中止する
+            // P2-04 (v1.1.29): 全設定暗号化 INI 等で 1 件も復号できなかった場合は既存ブックマークを保護して安全中止する
             if (res.Bookmarks.Count == 0 && res.PasswordUndecryptedCount > 0)
             {
                 EnqueueLog("INI import aborted: 0 host entries could be decrypted from EncryptedOptions INI.");
@@ -6900,7 +6988,7 @@ public class MainForm : Form
                 return;
             }
 
-            // P2-04 (v1.1.28): 未復号ホストがある場合は保存前に該当ホスト一覧を示して続行確認し、同名既存パスワードを保護する
+            // P2-04 (v1.1.29): 未復号ホストがある場合は保存前に該当ホスト一覧を示して続行確認し、同名既存パスワードを保護する
             if (res.PasswordUndecryptedCount > 0)
             {
                 var listSb = new StringBuilder();
@@ -7202,7 +7290,7 @@ public class MainForm : Form
         void SyncExportPassInputs()
         {
             txtMaster.Enabled = chkPass.Checked;
-            // P2-01 (v1.1.28): 未入力だけでなく公開既定固定鍵 ("DefaultPassword") の手入力時も互換モード明示同意を必須化
+            // P2-01 (v1.1.29): 未入力だけでなく公開既定固定鍵 ("DefaultPassword") の手入力時も互換モード明示同意を必須化
             bool usesDefaultWeak = FfftpIniMigrator.IsDefaultWeakMasterPassword(txtMaster.Text);
             chkCompatWeak.Enabled = chkPass.Checked && usesDefaultWeak;
             if (!chkPass.Checked || !usesDefaultWeak)
@@ -7240,7 +7328,7 @@ public class MainForm : Form
                 }
                 else
                 {
-                    // P2-02 (v1.1.28): FFFTP 標準画面で復元可能なマスターパスワード条件を事前検証
+                    // P2-02 (v1.1.29): FFFTP 標準画面で復元可能なマスターパスワード条件を事前検証
                     var pwErr = FfftpIniMigrator.ValidateExportMasterPassword(txtMaster.Text);
                     if (pwErr == FfftpIniMigrator.ExportMasterPasswordValidationError.LeadingOrTrailingAsciiSpace)
                     {
@@ -7278,7 +7366,7 @@ public class MainForm : Form
         form.CancelButton = cancel;
 
         if (form.ShowDialog(this) != DialogResult.OK) return null;
-        // P2-03 (v1.1.28): パスワード除外時は無効化された入力欄に残った独自マスターを渡さない
+        // P2-03 (v1.1.29): パスワード除外時は無効化された入力欄に残った独自マスターを渡さない
         return (chkPass.Checked, chkPass.Checked ? txtMaster.Text : "", chkPass.Checked && chkCompatWeak.Checked);
     }
 
