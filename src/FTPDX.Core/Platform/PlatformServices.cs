@@ -2779,19 +2779,20 @@ public sealed class DefaultRecycleBinService : IRecycleBinService
         if (path.IndexOfAny(new[] { '*', '?' }) >= 0)
             throw new ArgumentException("削除対象のパスにワイルドカード文字が含まれています。", nameof(path));
 
-        string fullPath = Path.GetFullPath(path).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-        if (string.IsNullOrEmpty(fullPath))
-            throw new ArgumentException("削除対象のパスが不正です。", nameof(path));
-
-        string? root = Path.GetPathRoot(fullPath);
+        string resolvedFullPath = Path.GetFullPath(path);
+        string? root = Path.GetPathRoot(resolvedFullPath);
         if (!string.IsNullOrEmpty(root) &&
             string.Equals(
-                fullPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
+                resolvedFullPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
                 root.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
                 StringComparison.OrdinalIgnoreCase))
         {
             throw new InvalidOperationException("ルートディレクトリはゴミ箱へ移動できません。");
         }
+
+        string fullPath = resolvedFullPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        if (string.IsNullOrEmpty(fullPath))
+            throw new ArgumentException("削除対象のパスが不正です。", nameof(path));
 
         bool isFile = File.Exists(fullPath);
         bool isDir = Directory.Exists(fullPath);

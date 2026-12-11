@@ -439,7 +439,7 @@ public static class FfftpIniMigrator
                 }
                 if (pwErr == ExportMasterPasswordValidationError.ExceedsMaxUtf8Bytes)
                 {
-                    int actualBytes = Encoding.UTF8.GetByteCount(masterPassword);
+                    int actualBytes = Encoding.UTF8.GetByteCount(masterPassword ?? "");
                     throw new ArgumentException(
                         $"FFFTP の標準画面で復元できるマスターパスワードの上限は UTF-8 で {MaxFfftpMasterPasswordUtf8Bytes} バイトまでです（入力値: {actualBytes} バイト）。128 バイト以内に収めてください。",
                         nameof(masterPassword));
