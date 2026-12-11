@@ -1,3 +1,19 @@
+## [v1.1.31] - 2026-12-12 (CHMOD P2 全 4 件修正: FTP フラグなし LIST によるリンク＆最新特殊権限検証、SFTP 列挙エラーとリンク除外の厳密分離、一括 CHMOD の O(1) キャッシュ最適化＆中断ボタン対応)
+
+### Fixed & Improved (P2: 全 4 件完了)
+- **【P2-01】FTP/FTPS の通常変更・特殊権限明示変更の双方で、MLSD に依存せず最新 `LIST` によるリンク確認を必須化 (`src/FTPDX.Core/RemoteStorageClients.cs`)**:
+  - `FtpRemoteStorageClient.ProbeFtpEntryForChmodCoreAsync()` を新設し、通常変更・特殊権限明示変更（`applySpecialBits == true`）の双方で適用直前に `LIST` 応答からリンク種別を検証。
+  - `LIST` でリンク確認できないサーバーや取得不能時は安全にエラー中止し、`MLSD` がリンクを通常ファイルと返すサーバーで参照先の権限が変わる経路を遮断。
+- **【P2-02】FTP/FTPS の最新モード確認へフラグなし `LIST` (`ForceList`) を追加し、保持モードでの古い値フォールバックを廃止 (`src/FTPDX.Core/RemoteStorageClients.cs`)**:
+  - `BuildFtpChmodProbeOptions()` で通常項目はフラグなし `ForceList` → `ForceList | AllFiles`、ドットファイルは `ForceList | AllFiles` → `ForceList` の順で照会（`LIST -a` を `550` で拒否するサーバーでもフラグなし `LIST` から `1777` 等を取得可能）。
+  - 特殊権限保持モード（`!applySpecialBits`）では、画面や走査時の古いキャッシュ値 (`knownExistingSpecialBits`) へのフォールバックを完全に廃止し、最新の `LIST` 実測値のみを採用（取得不能時は理由を表示して安全中止）。
+- **【P2-03】SFTP の祖先列挙エラー・通信エラー・重複エントリをシンボリックリンク除外と厳密分離 (`src/FTPDX.Core/RemoteStorageClients.cs`)**:
+  - `SftpNonFollowingInspectStatus` を `RegularEntry` / `SymbolicLink` / `NotFound` / `PermissionDenied` / `CommunicationError` / `Ambiguous` へ細分化し、実際のシンボリックリンクのみ `SkippedSymlinkCount` へ加算。権限拒否・通信エラー・重複は詳細な原因メッセージ付きで `FailedCount` とエラー一覧へ報告。
+- **【P2-04】一括 CHMOD の親ディレクトリ一覧重複取得 ($O(N^2)$) を操作スコープ O(1) キャッシュで解消し、両 UI に中断操作を追加 (`FtpTransferEngine.cs`, `RemoteStorageClients.cs`, `MainForm.cs`, `MainWindow.cs`, `LocalizationManager.cs`, `lang/*.json`)**:
+  - `IRemoteStorageClient.BeginChmodOperationScope()` / `ResetChmodOperationScopeCache()` および `SftpDirectoryLookupCache` / `FtpChmodDirCache` を導入。同一フォルダ内の 1,000 ファイル一括 CHMOD でも親・祖先ディレクトリの一覧取得を各 1 回のみ（再接続時は自動リセット）へ削減。
+  - WinForms (`MainForm.cs`)・Avalonia (`MainWindow.cs`) 双方に CHMOD 用 `_remoteMutationCts` と「中断」ボタン連動を追加し、中断時は `RemoteChmodResult.IsCanceled` / `UnprocessedCount` により適用済み・失敗・未処理件数を明示表示。
+- **【自動回帰テスト拡充】P2-01/P2-02（`LIST -a` 550 時のフラグなし `LIST` によるリンク検知＆`1777` 取得＆キャッシュ共有）、P2-03（SFTP 祖先権限拒否・通信エラーの `FailedCount=1`/`SkippedSymlinkCount=0` 分離）、P2-04（1,000 ファイル一括検査での親一覧 3 回固定＆途中中断カウント検証）の 4 件の `[Fact]` テストを追加（計 449 実行ケース：3 OS Core 413 ケース ＋ Windows 36 ケース）**。
+
 ## [v1.1.30] - 2026-12-11 (P1 1件＋P2 2件 全修正: FluentFTP LastReplies の新しい順→古い順正規化・SFTP READDIR 非解決リンク確認＆再帰降下前検証・FTP 未知特殊権限の安全中止)
 
 ### Critical Bug Fixes (P1: 1件修正)

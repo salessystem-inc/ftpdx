@@ -2,7 +2,7 @@
   "code": "ja",
   "name": "日本語",
   "author": "salessystem-inc",
-  "version": "1.1.30",
+  "version": "1.1.31",
   "strings": {
     "app.title": "FTPDX {0} — 軽量・高耐久 並列FTP/FTPSクライアント",
     "app.about_title": "FTPDX バージョン情報",
@@ -500,6 +500,8 @@
     "chmod.setgid": "SetGID (2000)",
     "chmod.sticky": "Sticky (1000)",
     "chmod.skipped_symlinks_note": "\n（シンボリックリンク {0} 件は安全のため対象外としました）",
-    "chmod.only_symlinks": "選択された項目はすべてシンボリックリンクのため、安全のためパーミッション変更の対象外です。"
+    "chmod.only_symlinks": "選択された項目はすべてシンボリックリンクのため、安全のためパーミッション変更の対象外です。",
+    "chmod.running": "パーミッション (CHMOD) を変更中... 「中断」ボタンで停止できます",
+    "chmod.canceled": "パーミッション変更を中断しました（適用済み: {0} 件 / 失敗: {1} 件 / 未処理: {2} 件以上）。"
   }
 }

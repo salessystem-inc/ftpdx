@@ -2,7 +2,7 @@
   "code": "en",
   "name": "English",
   "author": "salessystem-inc",
-  "version": "1.1.30",
+  "version": "1.1.31",
   "strings": {
     "app.title": "FTPDX {0} — Lightweight Resilient Parallel FTP/FTPS Client",
     "app.about_title": "About FTPDX",
@@ -500,6 +500,8 @@
     "chmod.setgid": "SetGID (2000)",
     "chmod.sticky": "Sticky (1000)",
     "chmod.skipped_symlinks_note": "\n({0} symbolic link(s) were skipped for safety)",
-    "chmod.only_symlinks": "All selected items are symbolic links and were excluded from CHMOD for safety."
+    "chmod.only_symlinks": "All selected items are symbolic links and were excluded from CHMOD for safety.",
+    "chmod.running": "Changing permissions (CHMOD)... Click Cancel to stop",
+    "chmod.canceled": "Permission update was canceled ({0} applied, {1} failed, at least {2} unprocessed)."
   }
 }

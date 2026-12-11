@@ -244,6 +244,8 @@ public static class LocalizationManager
         ["chmod.invalid_mode"] = "パーミッションは 000〜777（または特殊権限付き 0000〜7777）の有効な 8 進数で入力してください。",
         ["chmod.not_supported"] = "現在接続中のプロトコル（WebDAV / Amazon S3 等）は UNIX パーミッション変更 (CHMOD) に対応していません。",
         ["chmod.done"] = "パーミッションを {0} ({1}) へ変更しました（成功: {2} 件）。",
+        ["chmod.running"] = "パーミッション (CHMOD) を変更中... 「中断」ボタンで停止できます",
+        ["chmod.canceled"] = "パーミッション変更を中断しました（適用済み: {0} 件 / 失敗: {1} 件 / 未処理: {2} 件以上）。",
         ["chmod.partial"] = "パーミッション変更が完了しました（成功: {0} 件 / 失敗: {1} 件）:\n{2}",
         ["chmod.failed"] = "パーミッションの変更に失敗しました:\n{0}",
         ["type.parent"] = "親フォルダ",
@@ -745,6 +747,8 @@ public static class LocalizationManager
         ["chmod.invalid_mode"] = "Please enter a valid 3-digit (000-777) or 4-digit (0000-7777) octal permission.",
         ["chmod.not_supported"] = "The active protocol (e.g. WebDAV / Amazon S3) does not support UNIX CHMOD permissions.",
         ["chmod.done"] = "Changed permissions to {0} ({1}) ({2} item(s) updated).",
+        ["chmod.running"] = "Changing permissions (CHMOD)... Click Cancel to stop",
+        ["chmod.canceled"] = "Permission update was canceled ({0} applied, {1} failed, at least {2} unprocessed).",
         ["chmod.partial"] = "Permission update completed ({0} succeeded, {1} failed):\n{2}",
         ["chmod.failed"] = "Failed to change permissions:\n{0}",
         ["type.parent"] = "Parent",
@@ -1324,7 +1328,7 @@ public static class LocalizationManager
             Code = "xx-XX",
             Name = "Your Language Name",
             Author = "Your Name",
-            Version = "1.1.30",
+            Version = "1.1.31",
             Strings = new Dictionary<string, string>(baseDict, StringComparer.Ordinal)
         };
 

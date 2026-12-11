@@ -1,3 +1,12 @@
+## [v1.1.31] - 2026-12-12 (All 4 CHMOD P2 Fixes: Flagless LIST Symlink & Live Special-Bit Verification, Distinct SFTP Inspection Error Reporting, O(1) Scoped Batch Cache & Cancel Support)
+
+### Fixed & Improved
+- **[P2-01] Enforced live `LIST` symlink verification on both standard and explicit special-bit FTP/FTPS CHMOD paths (`RemoteStorageClients.cs`)**: Added `ProbeFtpEntryForChmodCoreAsync()` so `applySpecialBits=true` also verifies entry type via `LIST` (not `MLSD` alone) and fails closed if entry type cannot be reliably verified.
+- **[P2-02] Added flagless `LIST` (`FtpListOption.ForceList`) probing and removed stale special-bit fallback (`RemoteStorageClients.cs`)**: Probed flagless `ForceList` alongside `ForceList | AllFiles` so servers rejecting `LIST -a` still yield live `1777` modes, and never fell back to stale UI/scan `knownExistingSpecialBits` when live special bits are unavailable.
+- **[P2-03] Separated SFTP ancestor permission/I/O/duplicate errors from symlink skips (`RemoteStorageClients.cs`)**: Split `SftpNonFollowingInspectStatus` into `PermissionDenied`, `CommunicationError`, `Ambiguous`, `NotFound`, and `SymbolicLink` so only genuine symlinks increment `SkippedSymlinkCount` while errors increment `FailedCount` with diagnostic reasons.
+- **[P2-04] Eliminated $O(N^2)$ parent listings in batch CHMOD and added UI cancel support (`FtpTransferEngine.cs`, `RemoteStorageClients.cs`, `MainForm.cs`, `MainWindow.cs`, `LocalizationManager.cs`, `lang/*.json`)**: Added per-operation scoped caches (`SftpDirectoryLookupCache` / `FtpChmodDirCache`) so 1,000 sibling files list each ancestor/parent directory once, and wired `_remoteMutationCts` + Cancel button reporting applied/failed/unprocessed counts.
+- **[Tests]** Added 4 `[Fact]` tests in `PlatformServicesTests.cs` covering P2-01, P2-02, P2-03, and P2-04 (449 total cases: 413 Core on 3 OSes + 36 Windows).
+
 ## [v1.1.30] - 2026-12-11 (P1 + All 2 P2 Fixes: Chronological FluentFTP LastReplies Normalization, Non-Following SFTP READDIR Symlink Verification & Fail-Closed Unknown FTP Special Bits)
 
 ### Critical Bug Fixes (P1)

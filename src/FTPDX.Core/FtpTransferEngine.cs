@@ -95,7 +95,9 @@ public sealed record RemoteChmodResult(
     int SucceededCount,
     int FailedCount,
     int SkippedSymlinkCount,
-    List<string> Errors);
+    List<string> Errors,
+    bool IsCanceled = false,
+    int UnprocessedCount = 0);
 
 /// <summary>
 /// v1.1.27 / v1.1.29: サーバー側ファイルの UNIX パーミッション (000〜777 / 特殊権限付き 0000〜7777) の解析・書式化・妥当性検証を担う共通ヘルパー。
@@ -7194,6 +7196,9 @@ public class FtpTransferEngine : IAsyncDisposable
                 throw new NotSupportedException("現在の接続プロトコル（WebDAV / Amazon S3 等）は UNIX パーミッション変更 (CHMOD) に対応していません。");
             }
 
+            // P2-04 (v1.1.31): 同一 CHMOD 操作内での親ディレクトリ一覧を O(1) キャッシュするスコープを開始し、
+            // 1,000 ファイル一括処理でも親一覧の重複取得 (O(N^2)) を完全に解消する。
+            using var chmodScope = _browseClient.BeginChmodOperationScope();
             return await ChangePermissionsCoreAsync(
                 targets,
                 perms.DecimalOctalMode,
@@ -7214,6 +7219,7 @@ public class FtpTransferEngine : IAsyncDisposable
                     catch (Exception ex) when (!IsFtpProtocolRejection(ex))
                     {
                         await reconnect(token);
+                        _browseClient!.ResetChmodOperationScopeCache();
                         return await _browseClient!.GetListingStrictAsync(dirPath, FtpListOption.Auto, token);
                     }
                 },
@@ -7238,6 +7244,7 @@ public class FtpTransferEngine : IAsyncDisposable
                     catch (Exception ex) when (!IsFtpProtocolRejection(ex) && ex is not NotSupportedException)
                     {
                         await reconnect(token);
+                        _browseClient!.ResetChmodOperationScopeCache();
                         await _browseClient!.SetPermissionsAsync(remotePath, mode, applySpecialBits, token, knownSpecial);
                     }
                 },
@@ -7256,6 +7263,7 @@ public class FtpTransferEngine : IAsyncDisposable
                     catch (Exception ex) when (!IsFtpProtocolRejection(ex))
                     {
                         await reconnect(token);
+                        _browseClient!.ResetChmodOperationScopeCache();
                         return await _browseClient!.IsSymbolicLinkAsync(remotePath, token);
                     }
                 },
@@ -7316,6 +7324,8 @@ public class FtpTransferEngine : IAsyncDisposable
         int succeeded = 0;
         int failed = 0;
         int skippedSymlinks = 0;
+        bool isCanceled = false;
+        int unprocessedCount = 0;
         var errors = new List<string>();
         var appliedPaths = new HashSet<string>(StringComparer.Ordinal);
         var visitedDirs = new HashSet<string>(StringComparer.Ordinal);
@@ -7511,76 +7521,94 @@ public class FtpTransferEngine : IAsyncDisposable
             }
         }
 
-        foreach (var t in targets)
+        for (int targetIdx = 0; targetIdx < targets.Count; targetIdx++)
         {
-            ct.ThrowIfCancellationRequested();
-            string exact;
+            if (ct.IsCancellationRequested)
+            {
+                isCanceled = true;
+                unprocessedCount += targets.Count - targetIdx;
+                log?.Invoke($"[CHMOD Canceled] ユーザー操作により中断しました (適用済み: {succeeded}, 未処理: {unprocessedCount})");
+                break;
+            }
+
+            var t = targets[targetIdx];
             try
             {
-                exact = ValidateExactRemotePath(t.FullName);
-            }
-            catch (Exception ex)
-            {
-                failed++;
-                errors.Add($"{t.FullName}: {ex.Message}");
-                continue;
-            }
-
-            if (exact == "/")
-            {
-                failed++;
-                errors.Add("/: ルートディレクトリ (/) のパーミッション変更は安全のためブロックしました。");
-                continue;
-            }
-
-            // P2-04 (v1.1.29): 直接選択またはチェック混在で渡されたシンボリックリンクも対象外としてスキップ
-            if (t.IsSymlink)
-            {
-                skippedSymlinks++;
-                log?.Invoke($"[CHMOD Skip Symlink] {exact}");
-                continue;
-            }
-
-            // 直接選択項目は適用・走査前にサーバー側でもシンボリックリンクでないことを再確認
-            if (checkIsSymlinkAsync != null)
-            {
+                string exact;
                 try
                 {
-                    if (await checkIsSymlinkAsync(exact, ct))
-                    {
-                        skippedSymlinks++;
-                        log?.Invoke($"[CHMOD Skip Symlink] {exact}");
-                        continue;
-                    }
-                }
-                catch (OperationCanceledException) when (ct.IsCancellationRequested)
-                {
-                    throw;
+                    exact = ValidateExactRemotePath(t.FullName);
                 }
                 catch (Exception ex)
                 {
                     failed++;
-                    errors.Add($"{exact} (種別確認失敗): {ex.Message}");
-                    log?.Invoke($"[CHMOD Link Check Error] {exact}: {ex.Message}");
+                    errors.Add($"{t.FullName}: {ex.Message}");
                     continue;
                 }
-            }
 
-            if (!recursive)
-            {
-                await ApplySingleAsync(exact, t.IsDirectory, t.KnownSpecialBits, verifySymlinkBeforeApply: false, bypassScopeFilter: true);
+                if (exact == "/")
+                {
+                    failed++;
+                    errors.Add("/: ルートディレクトリ (/) のパーミッション変更は安全のためブロックしました。");
+                    continue;
+                }
+
+                // P2-04 (v1.1.29): 直接選択またはチェック混在で渡されたシンボリックリンクも対象外としてスキップ
+                if (t.IsSymlink)
+                {
+                    skippedSymlinks++;
+                    log?.Invoke($"[CHMOD Skip Symlink] {exact}");
+                    continue;
+                }
+
+                // 直接選択項目は適用・走査前にサーバー側でもシンボリックリンクでないことを再確認
+                if (checkIsSymlinkAsync != null)
+                {
+                    try
+                    {
+                        if (await checkIsSymlinkAsync(exact, ct))
+                        {
+                            skippedSymlinks++;
+                            log?.Invoke($"[CHMOD Skip Symlink] {exact}");
+                            continue;
+                        }
+                    }
+                    catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                    {
+                        throw;
+                    }
+                    catch (Exception ex)
+                    {
+                        failed++;
+                        errors.Add($"{exact} (種別確認失敗): {ex.Message}");
+                        log?.Invoke($"[CHMOD Link Check Error] {exact}: {ex.Message}");
+                        continue;
+                    }
+                }
+
+                if (!recursive)
+                {
+                    await ApplySingleAsync(exact, t.IsDirectory, t.KnownSpecialBits, verifySymlinkBeforeApply: false, bypassScopeFilter: true);
+                }
+                else if (t.IsDirectory)
+                {
+                    await ProcessDirectoryPostOrderAsync(exact, t.KnownSpecialBits);
+                }
+                else
+                {
+                    await ApplySingleAsync(exact, isDir: false, t.KnownSpecialBits, verifySymlinkBeforeApply: false);
+                }
             }
-            else if (t.IsDirectory)
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
-                await ProcessDirectoryPostOrderAsync(exact, t.KnownSpecialBits);
-            }
-            else
-            {
-                await ApplySingleAsync(exact, isDir: false, t.KnownSpecialBits, verifySymlinkBeforeApply: false);
+                isCanceled = true;
+                unprocessedCount += Math.Max(1, targets.Count - targetIdx);
+                log?.Invoke($"[CHMOD Canceled] ユーザー操作により中断しました (適用済み: {succeeded}, 未処理: {unprocessedCount} 件以上)");
+                break;
             }
         }
 
-        return new RemoteChmodResult(succeeded, failed, skippedSymlinks, errors);
+        return new RemoteChmodResult(succeeded, failed, skippedSymlinks, errors, isCanceled, unprocessedCount);
     }
 
     /// <summary>

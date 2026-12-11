@@ -5576,24 +5576,26 @@ public sealed class PlatformServicesTests : IDisposable
         }
 
         // 1) Normal file with non-symlink parents -> RegularEntry
-        var (stOk, entryOk) = await SftpRemoteStorageClient.InspectPathSegmentsWithoutFollowingAsync("/var/www/index.php", ListDir, CancellationToken.None);
+        var (stOk, entryOk, errOk) = await SftpRemoteStorageClient.InspectPathSegmentsWithoutFollowingAsync("/var/www/index.php", ListDir, CancellationToken.None);
         Assert.Equal(SftpRemoteStorageClient.SftpNonFollowingInspectStatus.RegularEntry, stOk);
         Assert.Equal("file:index.php", entryOk);
+        Assert.Null(errOk);
 
         // 2) Leaf replaced with symlink -> SymbolicLink (NEVER resolves target!)
-        var (stLeafLink, _) = await SftpRemoteStorageClient.InspectPathSegmentsWithoutFollowingAsync("/var/leaf_link", ListDir, CancellationToken.None);
+        var (stLeafLink, _, _) = await SftpRemoteStorageClient.InspectPathSegmentsWithoutFollowingAsync("/var/leaf_link", ListDir, CancellationToken.None);
         Assert.Equal(SftpRemoteStorageClient.SftpNonFollowingInspectStatus.SymbolicLink, stLeafLink);
 
         // 3) Intermediate parent replaced with symlink -> SymbolicLink (stops at /sym_parent!)
-        var (stParentLink, _) = await SftpRemoteStorageClient.InspectPathSegmentsWithoutFollowingAsync("/sym_parent/secret.txt", ListDir, CancellationToken.None);
+        var (stParentLink, _, _) = await SftpRemoteStorageClient.InspectPathSegmentsWithoutFollowingAsync("/sym_parent/secret.txt", ListDir, CancellationToken.None);
         Assert.Equal(SftpRemoteStorageClient.SftpNonFollowingInspectStatus.SymbolicLink, stParentLink);
 
-        // 4) Ambiguous duplicate name -> Uncertain (fail-safe skip)
-        var (stDup, _) = await SftpRemoteStorageClient.InspectPathSegmentsWithoutFollowingAsync("/var/dup", ListDir, CancellationToken.None);
-        Assert.Equal(SftpRemoteStorageClient.SftpNonFollowingInspectStatus.Uncertain, stDup);
+        // 4) Ambiguous duplicate name -> Ambiguous (reported as error, NOT disguised as symlink!)
+        var (stDup, _, errDup) = await SftpRemoteStorageClient.InspectPathSegmentsWithoutFollowingAsync("/var/dup", ListDir, CancellationToken.None);
+        Assert.Equal(SftpRemoteStorageClient.SftpNonFollowingInspectStatus.Ambiguous, stDup);
+        Assert.False(string.IsNullOrWhiteSpace(errDup));
 
         // 5) Missing entry -> NotFound
-        var (stMissing, _) = await SftpRemoteStorageClient.InspectPathSegmentsWithoutFollowingAsync("/var/www/missing.php", ListDir, CancellationToken.None);
+        var (stMissing, _, _) = await SftpRemoteStorageClient.InspectPathSegmentsWithoutFollowingAsync("/var/www/missing.php", ListDir, CancellationToken.None);
         Assert.Equal(SftpRemoteStorageClient.SftpNonFollowingInspectStatus.NotFound, stMissing);
     }
 
@@ -5667,6 +5669,185 @@ public sealed class PlatformServicesTests : IDisposable
         // 4) Explicit special-bit mode (applySpecialBits=true) always emits explicit 4-digit mode even if prior bits were unknown!
         Assert.Equal("0755", RemotePermissionHelper.ResolveFtpSiteChmodModeArg(req755, applySpecialBits: true, resolvedExistingSpecialBits: null, "/shared_tmp"));
         Assert.Equal("1777", RemotePermissionHelper.ResolveFtpSiteChmodModeArg(new RemotePermissions(7, 7, 7, 1), applySpecialBits: true, resolvedExistingSpecialBits: null, "/shared_tmp"));
+    }
+
+    [Fact]
+    public async Task FtpRemoteStorageClient_ProbeFtpEntryForChmodCore_UsesFlaglessListToDetectSymlinksAndSticky1777EvenWhenListAFails()
+    {
+        // P2-01 & P2-02 (v1.1.31):
+        // Simulate exact loopback FTP server behavior from review:
+        // - LIST -a (ForceList | AllFiles) returns 550 error
+        // - Flagless LIST (ForceList) succeeds and returns:
+        //   * symlink reported as Link (even if MLSD would report File)
+        //   * sticky directory with 1777 ("drwxrwxrwt")
+        //   * file without mode -> LiveSpecialBits == null (NEVER silently 0!)
+        // - Cache ensures 100 files in the same folder only issue 1 flagless LIST call!
+        var optionsCalled = new List<FluentFTP.FtpListOption>();
+        var cache = new FtpRemoteStorageClient.FtpChmodDirCache();
+
+        Task<FluentFTP.FtpListItem[]> FakeListAsync(string parentDir, FluentFTP.FtpListOption opt, CancellationToken _)
+        {
+            optionsCalled.Add(opt);
+            if (opt.HasFlag(FluentFTP.FtpListOption.AllFiles))
+            {
+                throw new IOException("550 LIST -a not supported");
+            }
+            return Task.FromResult(new[]
+            {
+                new FluentFTP.FtpListItem { Name = "sym_target", Type = FluentFTP.FtpObjectType.Link, RawPermissions = "lrwxrwxrwx" },
+                new FluentFTP.FtpListItem { Name = "shared_tmp", Type = FluentFTP.FtpObjectType.Directory, RawPermissions = "drwxrwxrwt", Chmod = 1777 },
+                new FluentFTP.FtpListItem { Name = "no_mode.txt", Type = FluentFTP.FtpObjectType.File, RawPermissions = "", Chmod = 0 }
+            });
+        }
+
+        // 1) Symlink MUST be detected via flagless LIST (so even applySpecialBits=true skips it!)
+        var symRes = await FtpRemoteStorageClient.ProbeFtpEntryForChmodCoreAsync("/sym_target", FakeListAsync, CancellationToken.None, cache);
+        Assert.Equal(FtpRemoteStorageClient.FtpChmodProbeStatus.SymbolicLink, symRes.Status);
+
+        // 2) Sticky 1777 directory MUST return LiveSpecialBits == 1 via flagless LIST (and reuse cache with 0 extra LIST calls!)
+        var stickyRes = await FtpRemoteStorageClient.ProbeFtpEntryForChmodCoreAsync("/shared_tmp", FakeListAsync, CancellationToken.None, cache);
+        Assert.Equal(FtpRemoteStorageClient.FtpChmodProbeStatus.RegularEntry, stickyRes.Status);
+        Assert.Equal(1, stickyRes.LiveSpecialBits);
+
+        // 3) Entry with no UNIX mode MUST return LiveSpecialBits == null (never 0)
+        var noModeRes = await FtpRemoteStorageClient.ProbeFtpEntryForChmodCoreAsync("/no_mode.txt", FakeListAsync, CancellationToken.None, cache);
+        Assert.Equal(FtpRemoteStorageClient.FtpChmodProbeStatus.RegularEntry, noModeRes.Status);
+        Assert.Null(noModeRes.LiveSpecialBits);
+
+        // All 3 items in "/" shared ONE single flagless LIST call!
+        Assert.Single(optionsCalled);
+        Assert.Equal(FluentFTP.FtpListOption.ForceList, optionsCalled[0]);
+
+        // 4) If BOTH ForceList and ForceList|AllFiles fail, status MUST be Unverifiable (never silently RegularEntry!)
+        var failRes = await FtpRemoteStorageClient.ProbeFtpEntryForChmodCoreAsync(
+            "/blocked/item.txt",
+            (_, _, _) => throw new IOException("502 LIST disabled"),
+            CancellationToken.None);
+        Assert.Equal(FtpRemoteStorageClient.FtpChmodProbeStatus.Unverifiable, failRes.Status);
+        Assert.False(string.IsNullOrWhiteSpace(failRes.ErrorMessage));
+    }
+
+    [Fact]
+    public async Task SftpRemoteStorageClient_InspectPathSegmentsWithoutFollowing_DistinguishesPermissionAndIoErrorsFromSymlinks()
+    {
+        // P2-03 (v1.1.31): Ancestor directory permission denial and I/O errors MUST return PermissionDenied / CommunicationError
+        // with clear diagnostic messages — NEVER SymbolicLink!
+        var (stPerm, _, errPerm) = await SftpRemoteStorageClient.InspectPathSegmentsWithoutFollowingAsync<string>(
+            "/restricted/sub/file.txt",
+            (dir, _) =>
+            {
+                if (dir == "/") return Task.FromResult<IReadOnlyList<(string, bool, bool, string)>>(new[] { ("restricted", false, true, "dir:restricted") });
+                throw new UnauthorizedAccessException("Permission denied on /restricted");
+            },
+            CancellationToken.None);
+        Assert.Equal(SftpRemoteStorageClient.SftpNonFollowingInspectStatus.PermissionDenied, stPerm);
+        Assert.Contains("/restricted", errPerm ?? "");
+
+        var (stIo, _, errIo) = await SftpRemoteStorageClient.InspectPathSegmentsWithoutFollowingAsync<string>(
+            "/flaky/file.txt",
+            (dir, _) =>
+            {
+                if (dir == "/") return Task.FromResult<IReadOnlyList<(string, bool, bool, string)>>(new[] { ("flaky", false, true, "dir:flaky") });
+                throw new IOException("Connection reset by peer");
+            },
+            CancellationToken.None);
+        Assert.Equal(SftpRemoteStorageClient.SftpNonFollowingInspectStatus.CommunicationError, stIo);
+        Assert.Contains("Connection reset", errIo ?? "");
+
+        // Verify ChangePermissionsCoreAsync reports permission/IO error as FailedCount=1, SkippedSymlinkCount=0 (NOT symlink skip!)
+        var coreRes = await FtpTransferEngine.ChangePermissionsCoreAsync(
+            new[] { new RemoteSelectionTarget("/restricted/sub/file.txt", "file.txt", IsDirectory: false, Size: 10) },
+            decimalOctalMode: 644,
+            recursive: false,
+            applyToFiles: true,
+            applyToDirectories: true,
+            listDirectoryAsync: (_, _) => Task.FromResult(Array.Empty<FluentFTP.FtpListItem>()),
+            setPermissionsAsync: (_, _, _, _) => Task.CompletedTask,
+            log: null,
+            CancellationToken.None,
+            checkIsSymlinkAsync: (_, _) => throw new RemoteProtocolRejectionException("550", errPerm!));
+
+        Assert.Equal(0, coreRes.SucceededCount);
+        Assert.Equal(1, coreRes.FailedCount);
+        Assert.Equal(0, coreRes.SkippedSymlinkCount);
+        Assert.Single(coreRes.Errors);
+        Assert.Contains("/restricted", coreRes.Errors[0]);
+    }
+
+    [Fact]
+    public async Task SftpRemoteStorageClient_BatchInspect1000FilesWithScopedCache_ListsEachParentOnlyOnce()
+    {
+        // P2-04 (v1.1.31): Inspecting 1,000 sibling files in /var/www with a scoped SftpDirectoryLookupCache
+        // MUST call listDirNoFollowAsync ONLY 3 times total ("/", "/var", "/var/www") instead of 3,000 times (1,000,000+ scans)!
+        var thousandFiles = Enumerable.Range(0, 1000)
+            .Select(i => ($"file_{i:D4}.txt", false, false, $"entry_{i:D4}"))
+            .ToList();
+
+        var listCallsByDir = new Dictionary<string, int>(StringComparer.Ordinal);
+        Task<IReadOnlyList<(string Name, bool IsSymlink, bool IsDirectory, string Entry)>> ListDir(string dir, CancellationToken _)
+        {
+            listCallsByDir[dir] = listCallsByDir.GetValueOrDefault(dir) + 1;
+            return dir switch
+            {
+                "/" => Task.FromResult<IReadOnlyList<(string, bool, bool, string)>>(new[] { ("var", false, true, "dir:var") }),
+                "/var" => Task.FromResult<IReadOnlyList<(string, bool, bool, string)>>(new[] { ("www", false, true, "dir:www") }),
+                "/var/www" => Task.FromResult<IReadOnlyList<(string, bool, bool, string)>>(thousandFiles),
+                _ => Task.FromResult<IReadOnlyList<(string, bool, bool, string)>>(Array.Empty<(string, bool, bool, string)>())
+            };
+        }
+
+        var cache = new SftpRemoteStorageClient.SftpDirectoryLookupCache<string>();
+        for (int i = 0; i < 1000; i++)
+        {
+            string p = $"/var/www/file_{i:D4}.txt";
+            // Simulate BOTH pre-check AND pre-SetAttributes check per file (2,000 checks total!)
+            var (st1, e1, _) = await SftpRemoteStorageClient.InspectPathSegmentsWithoutFollowingAsync(p, ListDir, CancellationToken.None, cache);
+            var (st2, e2, _) = await SftpRemoteStorageClient.InspectPathSegmentsWithoutFollowingAsync(p, ListDir, CancellationToken.None, cache);
+            Assert.Equal(SftpRemoteStorageClient.SftpNonFollowingInspectStatus.RegularEntry, st1);
+            Assert.Equal(SftpRemoteStorageClient.SftpNonFollowingInspectStatus.RegularEntry, st2);
+            Assert.Equal($"entry_{i:D4}", e1);
+            Assert.Equal(e1, e2);
+        }
+
+        Assert.Equal(1, listCallsByDir["/"]);
+        Assert.Equal(1, listCallsByDir["/var"]);
+        Assert.Equal(1, listCallsByDir["/var/www"]);
+        Assert.Equal(3, listCallsByDir.Values.Sum());
+    }
+
+    [Fact]
+    public async Task FtpTransferEngine_ChangePermissionsCore_SupportsCooperativeCancellationAndReportsAppliedAndUnprocessedCounts()
+    {
+        // P2-04 (v1.1.31): Canceling a batch CHMOD mid-way MUST stop immediately and report IsCanceled=true,
+        // SucceededCount (already applied), and UnprocessedCount (remaining items)!
+        var targets = Enumerable.Range(0, 10)
+            .Select(i => new RemoteSelectionTarget($"/site/f{i}.txt", $"f{i}.txt", IsDirectory: false, Size: 10))
+            .ToList();
+
+        using var cts = new CancellationTokenSource();
+        var applied = new List<string>();
+        var res = await FtpTransferEngine.ChangePermissionsCoreAsync(
+            targets,
+            decimalOctalMode: 644,
+            recursive: false,
+            applyToFiles: true,
+            applyToDirectories: true,
+            listDirectoryAsync: (_, _) => Task.FromResult(Array.Empty<FluentFTP.FtpListItem>()),
+            setPermissionsAsync: (path, _, _, token) =>
+            {
+                token.ThrowIfCancellationRequested();
+                applied.Add(path);
+                if (applied.Count == 3) cts.Cancel();
+                return Task.CompletedTask;
+            },
+            log: null,
+            cts.Token);
+
+        Assert.True(res.IsCanceled);
+        Assert.Equal(3, res.SucceededCount);
+        Assert.Equal(0, res.FailedCount);
+        Assert.Equal(7, res.UnprocessedCount);
+        Assert.Equal(3, applied.Count);
     }
 }
 

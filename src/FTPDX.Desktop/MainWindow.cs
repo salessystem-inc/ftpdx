@@ -24,7 +24,7 @@ namespace FTPDX.Desktop;
 
 public sealed class MainWindow : Window
 {
-    private const string AppVersion = "1.1.30";
+    private const string AppVersion = "1.1.31";
 
     private readonly FtpTransferEngine _engine = new();
     private readonly AppSettings _settings;
@@ -107,6 +107,7 @@ public sealed class MainWindow : Window
         UpdateRemoteSummary();
     }
     private CancellationTokenSource? _transferCts;
+    private CancellationTokenSource? _remoteMutationCts;
     private DateTime _transferStartedUtc;
     private ProtocolAdvancedOptions _advancedOptions = new("", "/", "", "ap-northeast-1", false, false, "");
     private string _localSortColumn = "name";
@@ -1973,6 +1974,8 @@ public sealed class MainWindow : Window
             .ToList();
 
         _isRemoteMutationRunning = true;
+        _remoteMutationCts = new CancellationTokenSource();
+        UpdateProgressText(T("chmod.running"));
         UpdateActionButtons();
         try
         {
@@ -1983,7 +1986,7 @@ public sealed class MainWindow : Window
                 choice.ApplyToFiles,
                 choice.ApplyToDirectories,
                 EnqueueLog,
-                CancellationToken.None,
+                _remoteMutationCts.Token,
                 applySpecialBits: choice.ApplySpecialBits);
 
             await LoadRemoteDirectoryAsync(basePath);
@@ -1995,7 +1998,19 @@ public sealed class MainWindow : Window
                 ? choice.Permissions.FourDigitOctalText
                 : choice.Permissions.OctalText;
 
-            if (res.FailedCount == 0)
+            if (res.IsCanceled)
+            {
+                string errNote = res.Errors.Count > 0
+                    ? "\n\n" + string.Join("\n", res.Errors.Take(4))
+                    : "";
+                await DesktopDialogs.ShowMessageAsync(
+                    this,
+                    T("chmod.title"),
+                    T("chmod.canceled", res.SucceededCount, res.FailedCount, res.UnprocessedCount) + skipNote + errNote,
+                    _theme,
+                    isError: true);
+            }
+            else if (res.FailedCount == 0)
             {
                 EnqueueLog($"CHMOD complete: {shownOctal} ({choice.Permissions.SymbolicText}) ({res.SucceededCount} item(s), skipped symlinks={res.SkippedSymlinkCount})");
                 await DesktopDialogs.ShowMessageAsync(
@@ -2014,6 +2029,11 @@ public sealed class MainWindow : Window
                 await DesktopDialogs.ShowMessageAsync(this, T("chmod.title"), msg, _theme, isError: true);
             }
         }
+        catch (OperationCanceledException)
+        {
+            await DesktopDialogs.ShowMessageAsync(this, T("chmod.title"), T("chmod.canceled", 0, 0, targets.Count), _theme, isError: true);
+            await LoadRemoteDirectoryAsync(basePath);
+        }
         catch (Exception ex)
         {
             await DesktopDialogs.ShowMessageAsync(this, T("chmod.title"), T("chmod.failed", ex.Message), _theme, isError: true);
@@ -2021,7 +2041,10 @@ public sealed class MainWindow : Window
         }
         finally
         {
+            _remoteMutationCts?.Dispose();
+            _remoteMutationCts = null;
             _isRemoteMutationRunning = false;
+            UpdateProgressText(T("status.ready"));
             UpdateActionButtons();
         }
     }
@@ -2454,9 +2477,10 @@ public sealed class MainWindow : Window
 
     private void CancelTransfer()
     {
-        if (!_isTransferring) return;
+        if (!_isTransferring && _remoteMutationCts == null) return;
         UpdateProgressText(T("status.canceling"));
         try { _transferCts?.Cancel(); } catch { }
+        try { _remoteMutationCts?.Cancel(); } catch { }
     }
 
     private void OnTransferProgress(int done, int total, int skipped, int failed, long bytes)
@@ -2875,7 +2899,7 @@ public sealed class MainWindow : Window
         _btnUpload.IsEnabled = remoteBound && !busy && localChecked > 0 && remoteChecked == 0;
         _btnDownload.IsEnabled = remoteBound && !busy && remoteChecked > 0 && localChecked == 0;
         _btnPreview.IsEnabled = remoteBound && !busy && ((localChecked > 0 && remoteChecked == 0) || (remoteChecked > 0 && localChecked == 0));
-        _btnCancel.IsEnabled = _isTransferring;
+        _btnCancel.IsEnabled = _isTransferring || _remoteMutationCts != null;
         _btnPendingRecovery.IsEnabled = connected && !busy;
         _btnOpenTrashDir.IsEnabled = remoteBound && !busy;
         _btnOpenBackupDir.IsEnabled = !string.IsNullOrWhiteSpace(_txtUploadBackupDir.Text) && Directory.Exists(_txtUploadBackupDir.Text.Trim());
