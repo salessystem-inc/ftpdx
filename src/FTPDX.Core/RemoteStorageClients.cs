@@ -366,7 +366,7 @@ internal interface IRemoteStorageClient : IAsyncDisposable
     Task DeleteFileAsync(string remotePath, CancellationToken ct);
     Task DeleteDirectoryAsync(string remotePath, CancellationToken ct);
     Task RenameAsync(string oldRemotePath, string newRemotePath, CancellationToken ct, bool? isDirectory = null);
-    Task SetPermissionsAsync(string remotePath, int decimalOctalMode, bool applySpecialBits, CancellationToken ct, int? knownExistingSpecialBits = null);
+    Task SetPermissionsAsync(string remotePath, int decimalOctalMode, bool applySpecialBits, CancellationToken ct, int? knownExistingSpecialBits = null, bool? targetIsDirectory = null);
     Task<FtpStatus> UploadFileAsync(string localPath, string remotePath, bool createRemoteDir, IProgress<FtpProgress>? progress, CancellationToken ct);
     Task<FtpStatus> DownloadFileAsync(string localPath, string remotePath, IProgress<FtpProgress>? progress, CancellationToken ct);
 
@@ -959,18 +959,49 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
 
     internal sealed class FtpChmodDirCache
     {
-        private readonly Dictionary<(string ParentDir, FtpListOption Option), (bool Succeeded, Dictionary<string, (int Count, FtpListItem Item)>? Entries, bool IsPermissionDenied, string? ErrorMessage)> _cache = new();
+        internal sealed class CachedParentListing
+        {
+            public required bool Succeeded { get; init; }
+            public Dictionary<string, (int Count, FtpListItem Item)>? Entries { get; init; }
+            public bool IsPermissionDenied { get; init; }
+            public string? ErrorMessage { get; init; }
+            public bool IsFreshUpdateSnapshot { get; set; }
+            public DateTime FetchedAtUtc { get; set; }
+            public int FreshUseCount { get; set; }
+        }
 
-        public bool TryGet(
-            string parentDir,
-            FtpListOption option,
-            out (bool Succeeded, Dictionary<string, (int Count, FtpListItem Item)>? Entries, bool IsPermissionDenied, string? ErrorMessage) entry)
-            => _cache.TryGetValue((parentDir, option), out entry);
+        public TimeSpan FreshSnapshotTtl { get; set; } = TimeSpan.FromSeconds(2);
+        public int MaxFreshReusesPerSnapshot { get; set; } = 256;
 
-        public void Set(
-            string parentDir,
-            FtpListOption option,
-            (bool Succeeded, Dictionary<string, (int Count, FtpListItem Item)>? Entries, bool IsPermissionDenied, string? ErrorMessage) entry)
+        private readonly Dictionary<(string ParentDir, FtpListOption Option), CachedParentListing> _cache = new();
+
+        public bool TryGet(string parentDir, FtpListOption option, out CachedParentListing entry)
+            => _cache.TryGetValue((parentDir, option), out entry!);
+
+        /// <summary>
+        /// P2-04 (v1.1.33): フォルダ一括 CHMOD 時の親一覧転送量を抑えつつ鮮度を保つため、
+        /// 更新フェーズ自身で取得し直したスナップショット（IsFreshUpdateSnapshot == true）のみを
+        /// 短い有効期限 (FreshSnapshotTtl) かつ上限回数 (MaxFreshReusesPerSnapshot) の範囲内で再利用する。
+        /// 事前チェック由来の古いキャッシュ (IsFreshUpdateSnapshot == false) は常に最新再取得へ進ませる。
+        /// </summary>
+        public bool TryConsumeFreshUpdateSnapshot(string parentDir, FtpListOption option, out CachedParentListing entry)
+        {
+            if (_cache.TryGetValue((parentDir, option), out var existing) &&
+                existing.Succeeded &&
+                existing.Entries != null &&
+                existing.IsFreshUpdateSnapshot &&
+                existing.FreshUseCount < Math.Max(1, MaxFreshReusesPerSnapshot) &&
+                (DateTime.UtcNow - existing.FetchedAtUtc) <= FreshSnapshotTtl)
+            {
+                existing.FreshUseCount++;
+                entry = existing;
+                return true;
+            }
+            entry = null!;
+            return false;
+        }
+
+        public void Set(string parentDir, FtpListOption option, CachedParentListing entry)
             => _cache[(parentDir, option)] = entry;
 
         public void Clear() => _cache.Clear();
@@ -1086,7 +1117,8 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
         Func<string, FtpListOption, CancellationToken, Task<FtpListItem[]>> listWithOptionAsync,
         CancellationToken ct,
         FtpChmodDirCache? cache = null,
-        bool bypassCacheRead = false)
+        bool bypassCacheRead = false,
+        bool isFreshUpdatePhase = false)
     {
         if (exactPath == "/")
         {
@@ -1103,12 +1135,38 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
 
         foreach (var opt in probeOptions)
         {
-            (bool Succeeded, Dictionary<string, (int Count, FtpListItem Item)>? Entries, bool IsPermissionDenied, string? ErrorMessage) dirResult;
-            if (!bypassCacheRead && cache != null && cache.TryGet(parentDir, opt, out var cached))
+            FtpChmodDirCache.CachedParentListing dirResult;
+            bool cacheHit = false;
+            if (!bypassCacheRead && cache != null)
             {
-                dirResult = cached;
+                if (isFreshUpdatePhase)
+                {
+                    if (cache.TryConsumeFreshUpdateSnapshot(parentDir, opt, out var freshHit))
+                    {
+                        dirResult = freshHit;
+                        cacheHit = true;
+                    }
+                    else
+                    {
+                        dirResult = null!;
+                    }
+                }
+                else if (cache.TryGet(parentDir, opt, out var anyHit))
+                {
+                    dirResult = anyHit;
+                    cacheHit = true;
+                }
+                else
+                {
+                    dirResult = null!;
+                }
             }
             else
+            {
+                dirResult = null!;
+            }
+
+            if (!cacheHit)
             {
                 try
                 {
@@ -1126,7 +1184,16 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
                             map[it.Name] = (1, it);
                         }
                     }
-                    dirResult = (true, map, false, null);
+                    dirResult = new FtpChmodDirCache.CachedParentListing
+                    {
+                        Succeeded = true,
+                        Entries = map,
+                        IsPermissionDenied = false,
+                        ErrorMessage = null,
+                        IsFreshUpdateSnapshot = isFreshUpdatePhase,
+                        FetchedAtUtc = DateTime.UtcNow,
+                        FreshUseCount = isFreshUpdatePhase ? 1 : 0
+                    };
                     // P2-02 (v1.1.32): 正常に取得できた親一覧のみキャッシュし、一時的な通信エラーは後続へ残さない
                     cache?.Set(parentDir, opt, dirResult);
                 }
@@ -1139,7 +1206,13 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
                     bool permDenied = ex.Message.Contains("550", StringComparison.Ordinal) &&
                                       (ex.Message.Contains("denied", StringComparison.OrdinalIgnoreCase) ||
                                        ex.Message.Contains("permission", StringComparison.OrdinalIgnoreCase));
-                    dirResult = (false, null, permDenied, ex.Message);
+                    dirResult = new FtpChmodDirCache.CachedParentListing
+                    {
+                        Succeeded = false,
+                        Entries = null,
+                        IsPermissionDenied = permDenied,
+                        ErrorMessage = ex.Message
+                    };
                 }
             }
 
@@ -1194,30 +1267,38 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
             $"対象 ({exactPath}) の最新種別・属性をサーバーの LIST 応答から確認できないため、リンク誤変更および属性破損を防ぐ目的で中止しました ({lastError ?? "LIST unavailable"})。");
     }
 
-    private static bool MatchesSingleItemListEntry(FtpListItem item, string exactPath, string leafName)
+    /// <summary>
+    /// P2-01 (v1.1.33): 単項目 LIST 応答が「対象自身」であることを厳密に検証する。
+    /// フォルダ "/dir" に対する LIST が配下の同名子ファイル "/dir/dir" を返した場合、FullName は "/dir/dir" となり
+    /// exactPath ("/dir") と一致しないため、名前一致だけで採用せず必ず親一覧確認へフォールバックさせる。
+    /// </summary>
+    internal static bool MatchesSingleItemListEntry(FtpListItem item, string exactPath)
     {
-        string n = (item.Name ?? "").Trim();
-        string full = (item.FullName ?? "").Trim();
-        if (string.Equals(n, leafName, StringComparison.Ordinal) ||
-            string.Equals(n, exactPath, StringComparison.Ordinal) ||
-            string.Equals(n, exactPath.TrimStart('/'), StringComparison.Ordinal))
+        if (string.IsNullOrEmpty(item.FullName)) return false;
+        try
         {
-            return true;
+            string itemExact = FtpTransferEngine.ValidateExactRemotePath(item.FullName);
+            return string.Equals(itemExact, exactPath, StringComparison.Ordinal);
         }
-        return string.Equals(full, exactPath, StringComparison.Ordinal);
+        catch
+        {
+            return false;
+        }
     }
 
     /// <summary>
-    /// P2-01 (v1.1.32): CHMOD 適用直前に、操作開始時の親キャッシュを使い回さず対象単体の最新種別・最新特殊権限を確認する。
-    /// ・通常ファイルに対してはまず単項目 LIST (&lt;exactPath&gt;) を試行し、1 行の応答で O(1) かつ最新値を取得する。
-    /// ・対象がディレクトリ、または単項目 LIST が対象自身を確定できない場合（ディレクトリの中身を返した・0件・複数件・非対応）は、
-    ///   キャッシュをバイパスして親ディレクトリの最新 LIST を取得して最新値を確認する。
+    /// P2-01 / P2-04 (v1.1.32 / v1.1.33): CHMOD 適用直前に対象の最新種別・最新特殊権限を確認する。
+    /// ・対象がディレクトリ (targetIsDirectory == true またはキャッシュ上 Directory) の場合は、中身を返す単項目 LIST を一切使わず
+    ///   親ディレクトリの最新スナップショット（TTL＋上限回数付き再利用）で対象自身の属性を確定する。
+    /// ・通常ファイルに対してはまず単項目 LIST (&lt;exactPath&gt;) を試行し、FullName == exactPath で同一性を厳密確定できた場合のみ O(1) 採用する。
+    ///   同一性を確定できない場合（同名子ファイル等）は親ディレクトリの最新スナップショットへフォールバックする。
     /// </summary>
     internal static async Task<FtpChmodProbeOutcome> ProbeFtpSingleTargetFreshCoreAsync(
         string exactPath,
         Func<string, FtpListOption, CancellationToken, Task<FtpListItem[]>> listWithOptionAsync,
         CancellationToken ct,
-        FtpChmodDirCache? cache = null)
+        FtpChmodDirCache? cache = null,
+        bool? targetIsDirectory = null)
     {
         if (exactPath == "/")
         {
@@ -1227,9 +1308,8 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
         string parentDir = slash > 0 ? exactPath[..slash] : "/";
         string name = exactPath[(slash + 1)..];
 
-        // キャッシュから対象がディレクトリと分かっている場合は単項目 LIST が中身を返すため、直接親の最新 LIST を確認する
-        bool cachedAsDirectory = false;
-        if (cache != null)
+        bool knownDirectory = targetIsDirectory == true;
+        if (!knownDirectory && cache != null)
         {
             foreach (var opt in BuildFtpChmodProbeOptions(name))
             {
@@ -1240,26 +1320,25 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
                     found.Count == 1 &&
                     found.Item.Type == FtpObjectType.Directory)
                 {
-                    cachedAsDirectory = true;
+                    knownDirectory = true;
                     break;
                 }
             }
         }
 
-        if (!cachedAsDirectory)
+        if (!knownDirectory)
         {
             try
             {
                 var singleItems = await listWithOptionAsync(exactPath, FtpListOption.ForceList, ct);
                 var validItems = singleItems.Where(x => x != null && !string.IsNullOrEmpty(x.Name) && x.Name is not ("." or "..")).ToList();
-                if (validItems.Count == 1 && MatchesSingleItemListEntry(validItems[0], exactPath, name))
+                if (validItems.Count == 1 && MatchesSingleItemListEntry(validItems[0], exactPath))
                 {
                     var only = validItems[0];
                     if (IsFtpListItemSymlink(only))
                     {
                         return new FtpChmodProbeOutcome(FtpChmodProbeStatus.SymbolicLink, null, null);
                     }
-                    // ディレクトリの場合は中身に同名ファイルが1件あるケースとの混同を防ぐため親の最新 LIST で確認する
                     if (only.Type != FtpObjectType.Directory)
                     {
                         int? liveSpecial = RemotePermissionHelper.TryExtractFromFtpListItem(only, out var livePerms)
@@ -1275,18 +1354,26 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
             }
             catch
             {
-                // 単項目 LIST 非対応・エラー時は親ディレクトリの最新 LIST (キャッシュバイパス) へフォールバック
+                // 単項目 LIST 非対応・エラー時は親ディレクトリの最新スナップショットへフォールバック
             }
         }
 
-        return await ProbeFtpEntryForChmodCoreAsync(exactPath, listWithOptionAsync, ct, cache, bypassCacheRead: true);
+        // P2-04 (v1.1.33): 親一覧フォールバック時は isFreshUpdatePhase: true を指定し、
+        // 事前チェックキャッシュからは必ず 1 回リフレッシュしたうえで、同一バッチ内の兄弟フォルダは上限回数・TTL の範囲で再利用する
+        return await ProbeFtpEntryForChmodCoreAsync(
+            exactPath,
+            listWithOptionAsync,
+            ct,
+            cache,
+            bypassCacheRead: false,
+            isFreshUpdatePhase: true);
     }
 
     private Task<FtpChmodProbeOutcome> ProbeFtpEntryForChmodAsync(string exactPath, CancellationToken ct)
         => ProbeFtpEntryForChmodCoreAsync(exactPath, GetListingStrictAsync, ct, _activeChmodCache);
 
-    private Task<FtpChmodProbeOutcome> ProbeFtpSingleTargetFreshAsync(string exactPath, CancellationToken ct)
-        => ProbeFtpSingleTargetFreshCoreAsync(exactPath, GetListingStrictAsync, ct, _activeChmodCache);
+    private Task<FtpChmodProbeOutcome> ProbeFtpSingleTargetFreshAsync(string exactPath, bool? targetIsDirectory, CancellationToken ct)
+        => ProbeFtpSingleTargetFreshCoreAsync(exactPath, GetListingStrictAsync, ct, _activeChmodCache, targetIsDirectory);
 
     public async Task<bool> IsSymbolicLinkAsync(string remotePath, CancellationToken ct)
     {
@@ -1328,7 +1415,7 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
     public Task RenameAsync(string oldRemotePath, string newRemotePath, CancellationToken ct, bool? isDirectory = null)
         => InnerClient.Rename(oldRemotePath, newRemotePath, ct);
 
-    public async Task SetPermissionsAsync(string remotePath, int decimalOctalMode, bool applySpecialBits, CancellationToken ct, int? knownExistingSpecialBits = null)
+    public async Task SetPermissionsAsync(string remotePath, int decimalOctalMode, bool applySpecialBits, CancellationToken ct, int? knownExistingSpecialBits = null, bool? targetIsDirectory = null)
     {
         string exact = FtpTransferEngine.ValidateExactRemotePath(remotePath);
         if (!RemotePermissionHelper.TryFromDecimalOctal(decimalOctalMode, out var perms))
@@ -1336,13 +1423,13 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
             throw new ArgumentOutOfRangeException(nameof(decimalOctalMode), "パーミッションは 000〜777（または特殊権限付き 0000〜7777）の有効な 8 進数で指定してください。");
         }
 
-        // P2-01 / P2-04 (v1.1.32): 更新直前にキャッシュを使わず対象単体の最新種別・最新特殊権限を取得する。
+        // P2-01 / P2-04 (v1.1.32 / v1.1.33): 対象種別 (targetIsDirectory) を引き継いだ最新プローブを実行する。
         // この検証中の中断は SITE CHMOD 送信前なので RemoteChmodCanceledBeforeDispatchException（未処理扱い）として送出する。
         FtpChmodProbeOutcome probe;
         try
         {
             ct.ThrowIfCancellationRequested();
-            probe = await ProbeFtpSingleTargetFreshAsync(exact, ct);
+            probe = await ProbeFtpSingleTargetFreshAsync(exact, targetIsDirectory, ct);
         }
         catch (OperationCanceledException oce) when (ct.IsCancellationRequested)
         {
@@ -1420,7 +1507,6 @@ internal sealed class SftpRemoteStorageClient : IRemoteStorageClient
             if (_disposed) return;
             _disposed = true;
             _owner._activeChmodCache = null;
-            _owner._canonicalParentCache = null;
         }
     }
 
@@ -1428,13 +1514,11 @@ internal sealed class SftpRemoteStorageClient : IRemoteStorageClient
     private SftpClient? _client;
     private readonly List<IDisposable> _authDisposables = new();
     private SftpDirectoryLookupCache<ISftpFile>? _activeChmodCache;
-    private Dictionary<string, string>? _canonicalParentCache;
     internal bool HasActiveChmodCache => _activeChmodCache != null;
 
     public IDisposable BeginChmodOperationScope()
     {
         _activeChmodCache = new SftpDirectoryLookupCache<ISftpFile>();
-        _canonicalParentCache = new Dictionary<string, string>(StringComparer.Ordinal);
         return new SftpChmodScopeHandle(this);
     }
 
@@ -1443,9 +1527,6 @@ internal sealed class SftpRemoteStorageClient : IRemoteStorageClient
         // P2-03 (v1.1.32): 再接続後の新クライアントインスタンスでも確実に CHMOD キャッシュを再作成・有効化する
         if (_activeChmodCache == null) _activeChmodCache = new SftpDirectoryLookupCache<ISftpFile>();
         else _activeChmodCache.Clear();
-
-        if (_canonicalParentCache == null) _canonicalParentCache = new Dictionary<string, string>(StringComparer.Ordinal);
-        else _canonicalParentCache.Clear();
     }
 
     public SftpRemoteStorageClient(FtpConnectionInfo info)
@@ -1988,14 +2069,34 @@ internal sealed class SftpRemoteStorageClient : IRemoteStorageClient
     ///    ・途中で sticky bit / setuid / setgid 等の特殊権限が変わった場合
     ///    を O(1) コストで確実に捕捉する。
     /// </summary>
+    private static void InvalidatePathAndAncestorsInCache<TEntry>(SftpDirectoryLookupCache<TEntry>? dirCache, string normalizedPath)
+    {
+        if (dirCache == null) return;
+        dirCache.Remove("/");
+        string[] segs = normalizedPath.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        string cur = "";
+        for (int i = 0; i < segs.Length - 1; i++)
+        {
+            cur += "/" + segs[i];
+            dirCache.Remove(cur);
+        }
+    }
+
+    /// <summary>
+    /// P2-01 (v1.1.32) / P2-02 & P2-03 (v1.1.33): SFTP の権限更新直前検証コア。
+    /// 1) ルート "/" から対象までの全セグメントをキャッシュ付き READDIR で O(1) 非リンク検証する。
+    /// 2) P2-02: 親の REALPATH を後出しで期待基準に採用すると、初回取得前に親がリンクへ差し替わった場合に
+    ///    リンク先の親パスを基準として誤認するため、非リンク確認済みの正規パス (normalized) 自身を基準とする。
+    /// 3) P2-03: 応答パスの比較には .Trim() を使わず ValidateExactRemotePath を使い、末尾空白を含む正当なファイル名を保持する。
+    /// 4) 応答パス不一致または不在時は全祖先キャッシュを破棄して "/" から非リンク READDIR を再検証し、
+    ///    親または末端がリンクへ差し替わっていれば SymbolicLink、それ以外の不一致は Ambiguous として更新を安全に止める。
+    /// </summary>
     internal static async Task<(SftpNonFollowingInspectStatus Status, TEntry? LiveEntry, string? ErrorMessage)> InspectAndVerifyFreshTargetForChmodCoreAsync<TEntry>(
         string exactPath,
         Func<string, CancellationToken, Task<IReadOnlyList<(string Name, bool IsSymlink, bool IsDirectory, TEntry Entry)>>> listDirNoFollowAsync,
-        Func<string, CancellationToken, Task<string>> resolveCanonicalParentAsync,
         Func<string, CancellationToken, Task<(bool Found, bool IsSymlink, string CanonicalFullName, TEntry? Entry)>> fetchLiveSingleEntryAsync,
         CancellationToken ct,
-        SftpDirectoryLookupCache<TEntry>? dirCache = null,
-        Dictionary<string, string>? canonicalParentCache = null)
+        SftpDirectoryLookupCache<TEntry>? dirCache = null)
     {
         var (ancestorStatus, _, ancestorErr) = await InspectPathSegmentsWithoutFollowingAsync(
             exactPath,
@@ -2008,45 +2109,8 @@ internal sealed class SftpRemoteStorageClient : IRemoteStorageClient
             return (ancestorStatus, default, ancestorErr);
         }
 
+        // P2-02 (v1.1.33): 全セグメントが非シンボリックリンクと検証された normalized 自身を期待正規パスとする
         string normalized = FtpTransferEngine.ValidateExactRemotePath(exactPath);
-        int slash = normalized.LastIndexOf('/');
-        string parentDir = slash > 0 ? normalized[..slash] : "/";
-        string leafName = normalized[(slash + 1)..];
-
-        string canonicalParent;
-        if (canonicalParentCache != null && canonicalParentCache.TryGetValue(parentDir, out var cachedCanon))
-        {
-            canonicalParent = cachedCanon;
-        }
-        else
-        {
-            try
-            {
-                string rawParentCanon = await resolveCanonicalParentAsync(parentDir, ct);
-                canonicalParent = FtpTransferEngine.ValidateExactRemotePath(rawParentCanon);
-                if (canonicalParentCache != null) canonicalParentCache[parentDir] = canonicalParent;
-            }
-            catch (SftpPermissionDeniedException permEx)
-            {
-                return (SftpNonFollowingInspectStatus.PermissionDenied, default, $"親フォルダ ({parentDir}) のアクセス権限がありません: {permEx.Message}");
-            }
-            catch (SftpPathNotFoundException notFoundEx)
-            {
-                return (SftpNonFollowingInspectStatus.NotFound, default, $"親フォルダ ({parentDir}) が見つかりません: {notFoundEx.Message}");
-            }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested)
-            {
-                throw;
-            }
-            catch (Exception ex)
-            {
-                return (SftpNonFollowingInspectStatus.CommunicationError, default, $"親フォルダ ({parentDir}) の正規パス確認に失敗しました: {ex.Message}");
-            }
-        }
-
-        string expectedCanonicalPath = canonicalParent == "/"
-            ? "/" + leafName
-            : canonicalParent.TrimEnd('/') + "/" + leafName;
 
         (bool Found, bool IsSymlink, string CanonicalFullName, TEntry? Entry) live;
         try
@@ -2068,8 +2132,8 @@ internal sealed class SftpRemoteStorageClient : IRemoteStorageClient
 
         if (!live.Found)
         {
-            // 壊れたシンボリックリンクへ差し替わったか実ファイルが削除されたかを親の最新 READDIR で確定する
-            dirCache?.Remove(parentDir);
+            // 親または末端が壊れたシンボリックリンクへ差し替わったか実ファイルが削除されたかを "/" から最新 READDIR で確定する
+            InvalidatePathAndAncestorsInCache(dirCache, normalized);
             var (recheckStatus, _, recheckErr) = await InspectPathSegmentsWithoutFollowingAsync(
                 normalized,
                 listDirNoFollowAsync,
@@ -2088,13 +2152,24 @@ internal sealed class SftpRemoteStorageClient : IRemoteStorageClient
             return (SftpNonFollowingInspectStatus.SymbolicLink, default, null);
         }
 
-        string actualCanonical = (live.CanonicalFullName ?? "").Trim();
-        if (actualCanonical.Length > 1) actualCanonical = actualCanonical.TrimEnd('/');
-
-        if (!string.Equals(actualCanonical, expectedCanonicalPath, StringComparison.Ordinal))
+        // P2-03 (v1.1.33): 末尾空白をファイル名の一部として保持するため .Trim() を使わず共通の ValidateExactRemotePath で正規化する
+        string actualCanonical;
+        try
         {
-            // REALPATH が別パスへ解決した ＝ 一括処理中にシンボリックリンクへ差し替わった可能性が極めて高い
-            dirCache?.Remove(parentDir);
+            actualCanonical = FtpTransferEngine.ValidateExactRemotePath(live.CanonicalFullName ?? "");
+        }
+        catch
+        {
+            return (
+                SftpNonFollowingInspectStatus.Ambiguous,
+                default,
+                $"対象 ({normalized}) のサーバー応答パスが不正なため、安全のため変更を中止しました。");
+        }
+
+        if (!string.Equals(actualCanonical, normalized, StringComparison.Ordinal))
+        {
+            // REALPATH が別パスへ解決した ＝ 親ディレクトリまたは対象自体がシンボリックリンクへ差し替わった可能性が極めて高い
+            InvalidatePathAndAncestorsInCache(dirCache, normalized);
             var (recheckStatus, _, recheckErr) = await InspectPathSegmentsWithoutFollowingAsync(
                 normalized,
                 listDirNoFollowAsync,
@@ -2108,7 +2183,7 @@ internal sealed class SftpRemoteStorageClient : IRemoteStorageClient
             return (
                 SftpNonFollowingInspectStatus.Ambiguous,
                 default,
-                recheckErr ?? $"対象 ({normalized}) の解決先パス ({actualCanonical}) が期待値 ({expectedCanonicalPath}) と一致しないため、リンク先誤変更を防ぐ目的で中止しました。");
+                recheckErr ?? $"対象 ({normalized}) の解決先パス ({actualCanonical}) が期待値 ({normalized}) と一致しないため、リンク先誤変更を防ぐ目的で中止しました。");
         }
 
         return (SftpNonFollowingInspectStatus.RegularEntry, live.Entry, null);
@@ -2156,7 +2231,7 @@ internal sealed class SftpRemoteStorageClient : IRemoteStorageClient
         };
     }
 
-    public async Task SetPermissionsAsync(string remotePath, int decimalOctalMode, bool applySpecialBits, CancellationToken ct, int? knownExistingSpecialBits = null)
+    public async Task SetPermissionsAsync(string remotePath, int decimalOctalMode, bool applySpecialBits, CancellationToken ct, int? knownExistingSpecialBits = null, bool? targetIsDirectory = null)
     {
         var c = RequireClient();
         string exact = FtpTransferEngine.ValidateExactRemotePath(remotePath);
@@ -2165,10 +2240,10 @@ internal sealed class SftpRemoteStorageClient : IRemoteStorageClient
             throw new ArgumentOutOfRangeException(nameof(decimalOctalMode), "パーミッションは 000〜777（または特殊権限付き 0000〜7777）の有効な 8 進数で指定してください。");
         }
 
-        // P2-01 / P2-02 / P2-04 (v1.1.32):
-        // 1) 親までの祖先経路はキャッシュ付き READDIR で O(1) 検証しつつ、最終対象は単項目 GetAsync で最新属性＆正規パス一致を確認する。
-        // 2) 通信エラー (CommunicationError) は RemoteProtocolRejectionException にせず IOException として送出し、自動再接続＆リトライを有効化する。
-        // 3) 検証中の中断は送信前中断 (RemoteChmodCanceledBeforeDispatchException)、SetAttributes 中の中断は結果未確認 (RemoteChmodDispatchUncertainException) として分離する。
+        // P2-01 / P2-02 / P2-03 (v1.1.32 / v1.1.33):
+        // 1) 祖先経路はキャッシュ付き READDIR で O(1) 検証し、最終対象は単項目 GetAsync の正規パスが exact と厳密一致（末尾空白保持）することを確認。
+        // 2) 通信エラー (CommunicationError) は IOException として送出し、自動再接続＆リトライを有効化する。
+        // 3) 検証中の中断は送信前中断、SetAttributes 中の中断は結果未確認として分離する。
         (SftpNonFollowingInspectStatus Status, ISftpFile? LiveEntry, string? ErrorMessage) verify;
         try
         {
@@ -2176,11 +2251,6 @@ internal sealed class SftpRemoteStorageClient : IRemoteStorageClient
             verify = await InspectAndVerifyFreshTargetForChmodCoreAsync<ISftpFile>(
                 exact,
                 (parentDir, token) => ListSftpDirForInspectAsync(c, parentDir, token),
-                async (parentDir, token) =>
-                {
-                    ISftpFile parentFile = await c.GetAsync(parentDir, token);
-                    return parentFile.FullName;
-                },
                 async (targetPath, token) =>
                 {
                     try
@@ -2194,8 +2264,7 @@ internal sealed class SftpRemoteStorageClient : IRemoteStorageClient
                     }
                 },
                 ct,
-                _activeChmodCache,
-                _canonicalParentCache);
+                _activeChmodCache);
         }
         catch (OperationCanceledException oce) when (ct.IsCancellationRequested)
         {
@@ -2556,7 +2625,7 @@ internal sealed class WebDavRemoteStorageClient : IRemoteStorageClient
     public bool SupportsChmod => false;
     public string EstablishedProtocolSummary => _useHttps ? "WebDAV (HTTPS)" : "WebDAV (HTTP)";
 
-    public Task SetPermissionsAsync(string remotePath, int decimalOctalMode, bool applySpecialBits, CancellationToken ct, int? knownExistingSpecialBits = null)
+    public Task SetPermissionsAsync(string remotePath, int decimalOctalMode, bool applySpecialBits, CancellationToken ct, int? knownExistingSpecialBits = null, bool? targetIsDirectory = null)
         => throw new NotSupportedException("WebDAV プロトコルは UNIX パーミッション変更 (CHMOD) に対応していません。");
     public FtpEncryptionMode? EstablishedFtpEncryptionMode => null;
 
@@ -3125,7 +3194,7 @@ internal sealed class WebDavRemoteStorageClient : IRemoteStorageClient
     private HttpRequestMessage CreateRequest(HttpMethod method, Uri uri)
     {
         var req = new HttpRequestMessage(method, uri);
-        req.Headers.UserAgent.ParseAdd("FTPDX/1.1.32");
+        req.Headers.UserAgent.ParseAdd("FTPDX/1.1.33");
         if (_sendPreemptiveBasicAuth && (!string.IsNullOrEmpty(_info.User) || !string.IsNullOrEmpty(_info.Password)))
         {
             string rawCreds = $"{_info.User ?? ""}:{_info.Password ?? ""}";
@@ -3782,7 +3851,7 @@ internal sealed class S3RemoteStorageClient : IRemoteStorageClient
 
     public bool IsConnected => _connected && _http != null;
     public bool SupportsChmod => false;
-    public Task SetPermissionsAsync(string remotePath, int decimalOctalMode, bool applySpecialBits, CancellationToken ct, int? knownExistingSpecialBits = null)
+    public Task SetPermissionsAsync(string remotePath, int decimalOctalMode, bool applySpecialBits, CancellationToken ct, int? knownExistingSpecialBits = null, bool? targetIsDirectory = null)
         => throw new NotSupportedException("Amazon S3 プロトコルは UNIX パーミッション変更 (CHMOD) に対応していません。");
     public string EstablishedProtocolSummary => string.IsNullOrEmpty(_configuredBucket)
         ? $"Amazon S3 ({_region})"
@@ -4132,7 +4201,7 @@ internal sealed class S3RemoteStorageClient : IRemoteStorageClient
         var http = _http ?? throw new IOException("Amazon S3 に接続されていません。");
         var (uri, canonicalPath) = BuildS3RequestTarget(_endpointHost, _info.Port, _useHttps, bucket, key, _info.S3ForcePathStyle, queryParams);
         using var req = new HttpRequestMessage(method, uri);
-        req.Headers.UserAgent.ParseAdd("FTPDX/1.1.32");
+        req.Headers.UserAgent.ParseAdd("FTPDX/1.1.33");
         if (content != null) req.Content = content;
 
         S3SigV4Signer.SignRequest(
@@ -4733,7 +4802,7 @@ internal sealed class S3RemoteStorageClient : IRemoteStorageClient
             async (content, tok) =>
             {
                 using var req = new HttpRequestMessage(HttpMethod.Put, uri);
-                req.Headers.UserAgent.ParseAdd("FTPDX/1.1.32");
+                req.Headers.UserAgent.ParseAdd("FTPDX/1.1.33");
                 req.Content = content;
                 S3SigV4Signer.SignRequest(
                     req,

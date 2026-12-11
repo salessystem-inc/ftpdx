@@ -7263,11 +7263,11 @@ public class FtpTransferEngine : IAsyncDisposable
                             return await _browseClient!.GetListingStrictAsync(dirPath, FtpListOption.Auto, token);
                         }
                     },
-                    setPermissionsAsync: async (remotePath, mode, knownSpecial, token) =>
+                    setPermissionsWithKindAsync: async (remotePath, isDir, mode, knownSpecial, token) =>
                     {
                         try
                         {
-                            await _browseClient!.SetPermissionsAsync(remotePath, mode, applySpecialBits, token, knownSpecial);
+                            await _browseClient!.SetPermissionsAsync(remotePath, mode, applySpecialBits, token, knownSpecial, targetIsDirectory: isDir);
                         }
                         catch (OperationCanceledException) when (token.IsCancellationRequested)
                         {
@@ -7284,7 +7284,7 @@ public class FtpTransferEngine : IAsyncDisposable
                         catch (Exception ex) when (!IsFtpProtocolRejection(ex) && ex is not NotSupportedException)
                         {
                             await ReconnectAndRenewChmodScopeAsync(token);
-                            await _browseClient!.SetPermissionsAsync(remotePath, mode, applySpecialBits, token, knownSpecial);
+                            await _browseClient!.SetPermissionsAsync(remotePath, mode, applySpecialBits, token, knownSpecial, targetIsDirectory: isDir);
                         }
                     },
                     log,
@@ -7346,7 +7346,7 @@ public class FtpTransferEngine : IAsyncDisposable
     /// ・P2-04: 直接選択・再帰走査のいずれでもシンボリックリンク (IsSymlink / FtpObjectType.Link / 適用直前チェック) を確実に除外する。
     /// ・P2-05: 特殊権限 (SetUID/SetGID/Sticky) を明示変更しない場合は各対象の既存特殊ビットを保持する。
     /// </summary>
-    internal static async Task<RemoteChmodResult> ChangePermissionsCoreAsync(
+    internal static Task<RemoteChmodResult> ChangePermissionsCoreAsync(
         IReadOnlyList<RemoteSelectionTarget> targets,
         int decimalOctalMode,
         bool recursive,
@@ -7354,6 +7354,31 @@ public class FtpTransferEngine : IAsyncDisposable
         bool applyToDirectories,
         Func<string, CancellationToken, Task<FtpListItem[]>> listDirectoryAsync,
         Func<string, int, int?, CancellationToken, Task> setPermissionsAsync,
+        Action<string>? log,
+        CancellationToken ct,
+        Func<string, CancellationToken, Task<bool>>? checkIsSymlinkAsync = null,
+        bool applySpecialBits = false)
+        => ChangePermissionsCoreAsync(
+            targets,
+            decimalOctalMode,
+            recursive,
+            applyToFiles,
+            applyToDirectories,
+            listDirectoryAsync,
+            (path, _, mode, knownSpecial, token) => setPermissionsAsync(path, mode, knownSpecial, token),
+            log,
+            ct,
+            checkIsSymlinkAsync,
+            applySpecialBits);
+
+    internal static async Task<RemoteChmodResult> ChangePermissionsCoreAsync(
+        IReadOnlyList<RemoteSelectionTarget> targets,
+        int decimalOctalMode,
+        bool recursive,
+        bool applyToFiles,
+        bool applyToDirectories,
+        Func<string, CancellationToken, Task<FtpListItem[]>> listDirectoryAsync,
+        Func<string, bool, int, int?, CancellationToken, Task> setPermissionsWithKindAsync,
         Action<string>? log,
         CancellationToken ct,
         Func<string, CancellationToken, Task<bool>>? checkIsSymlinkAsync = null,
@@ -7399,7 +7424,7 @@ public class FtpTransferEngine : IAsyncDisposable
                 ct.ThrowIfCancellationRequested();
                 try
                 {
-                    await setPermissionsAsync(path, perms.DecimalOctalMode, knownSpecialBits, ct);
+                    await setPermissionsWithKindAsync(path, isDir, perms.DecimalOctalMode, knownSpecialBits, ct);
                 }
                 catch (RemoteChmodCanceledBeforeDispatchException)
                 {
@@ -7456,6 +7481,29 @@ public class FtpTransferEngine : IAsyncDisposable
             }
         }
 
+        int CountRemainingTopTargets(int fromIndex)
+        {
+            int count = 0;
+            for (int i = Math.Max(0, fromIndex); i < targets.Count; i++)
+            {
+                var remT = targets[i];
+                if (remT.IsSymlink) continue;
+                if (!recursive)
+                {
+                    count++;
+                }
+                else if (remT.IsDirectory)
+                {
+                    if (applyToDirectories || applyToFiles) count++;
+                }
+                else if (applyToFiles)
+                {
+                    count++;
+                }
+            }
+            return count;
+        }
+
         async Task ProcessDirectoryPostOrderAsync(string rootDir, int? rootKnownSpecialBits)
         {
             // 明示スタックによる非再帰後順走査 (expanded == false: 列挙前, expanded == true: 配下処理済み・自身の適用待ち)
@@ -7463,11 +7511,29 @@ public class FtpTransferEngine : IAsyncDisposable
             if (!visitedDirs.Add(rootDir)) return;
             stack.Push((rootDir, rootKnownSpecialBits, false));
 
+            // P3-01 (v1.1.33): 適用対象外の親フォルダ (例: 「ファイルのみ」時の Expanded 済み親) を未処理件数へ含めない
+            int CountRemainingStackWork()
+            {
+                int rem = 0;
+                foreach (var entry in stack)
+                {
+                    if (entry.Expanded)
+                    {
+                        if (applyToDirectories && !appliedPaths.Contains(entry.Dir)) rem++;
+                    }
+                    else
+                    {
+                        if (applyToDirectories || applyToFiles) rem++;
+                    }
+                }
+                return rem;
+            }
+
             while (stack.Count > 0)
             {
                 if (ct.IsCancellationRequested)
                 {
-                    unprocessedCount += stack.Count;
+                    unprocessedCount += CountRemainingStackWork();
                     throw new RemoteChmodCanceledBeforeDispatchException(stack.Peek().Dir);
                 }
 
@@ -7475,18 +7541,19 @@ public class FtpTransferEngine : IAsyncDisposable
 
                 if (expanded)
                 {
+                    if (!applyToDirectories) continue;
                     try
                     {
                         await ApplySingleAsync(dir, isDir: true, dirKnownSpecial, verifySymlinkBeforeApply: false);
                     }
                     catch (RemoteChmodDispatchUncertainException)
                     {
-                        unprocessedCount += stack.Count;
+                        unprocessedCount += CountRemainingStackWork();
                         throw;
                     }
                     catch (OperationCanceledException) when (ct.IsCancellationRequested)
                     {
-                        unprocessedCount += stack.Count + 1;
+                        unprocessedCount += CountRemainingStackWork() + (appliedPaths.Contains(dir) ? 0 : 1);
                         throw;
                     }
                     continue;
@@ -7506,7 +7573,7 @@ public class FtpTransferEngine : IAsyncDisposable
                     }
                     catch (OperationCanceledException) when (ct.IsCancellationRequested)
                     {
-                        unprocessedCount += stack.Count + 1;
+                        unprocessedCount += CountRemainingStackWork() + ((applyToDirectories || applyToFiles) ? 1 : 0);
                         throw;
                     }
                     catch (Exception ex)
@@ -7525,7 +7592,7 @@ public class FtpTransferEngine : IAsyncDisposable
                 }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested)
                 {
-                    unprocessedCount += stack.Count + 1;
+                    unprocessedCount += CountRemainingStackWork() + ((applyToDirectories || applyToFiles) ? 1 : 0);
                     throw;
                 }
                 catch (Exception listEx)
@@ -7541,12 +7608,12 @@ public class FtpTransferEngine : IAsyncDisposable
                         }
                         catch (RemoteChmodDispatchUncertainException)
                         {
-                            unprocessedCount += stack.Count;
+                            unprocessedCount += CountRemainingStackWork();
                             throw;
                         }
                         catch (OperationCanceledException) when (ct.IsCancellationRequested)
                         {
-                            unprocessedCount += stack.Count + 1;
+                            unprocessedCount += CountRemainingStackWork() + 1;
                             throw;
                         }
                         if (unlocked)
@@ -7557,7 +7624,7 @@ public class FtpTransferEngine : IAsyncDisposable
                             }
                             catch (OperationCanceledException) when (ct.IsCancellationRequested)
                             {
-                                unprocessedCount += stack.Count + 1;
+                                unprocessedCount += CountRemainingStackWork() + ((applyToDirectories || applyToFiles) ? 1 : 0);
                                 throw;
                             }
                             catch (Exception retryEx)
@@ -7582,8 +7649,11 @@ public class FtpTransferEngine : IAsyncDisposable
                     }
                 }
 
-                // 親ディレクトリ自身は配下のすべてのファイル・サブフォルダ処理が終わった「後」に変更する
-                stack.Push((dir, dirKnownSpecial, true));
+                // 親ディレクトリ自身はフォルダ適用対象の場合のみ、配下処理が終わった「後」に変更するよう積む
+                if (applyToDirectories)
+                {
+                    stack.Push((dir, dirKnownSpecial, true));
+                }
 
                 var childDirs = new List<(string Path, int? KnownSpecial)>();
                 var childFiles = new List<(string Path, int? KnownSpecial)>();
@@ -7591,7 +7661,9 @@ public class FtpTransferEngine : IAsyncDisposable
                 {
                     if (ct.IsCancellationRequested)
                     {
-                        unprocessedCount += stack.Count + childDirs.Count + childFiles.Count;
+                        int remFiles = applyToFiles ? childFiles.Count : 0;
+                        int remDirs = (applyToDirectories || applyToFiles) ? childDirs.Count : 0;
+                        unprocessedCount += CountRemainingStackWork() + remDirs + remFiles;
                         throw new RemoteChmodCanceledBeforeDispatchException(dir);
                     }
                     if (child == null || child.Name is "." or "..") continue;
@@ -7636,21 +7708,26 @@ public class FtpTransferEngine : IAsyncDisposable
                     }
                 }
 
-                for (int i = 0; i < childFiles.Count; i++)
+                if (applyToFiles)
                 {
-                    try
+                    for (int i = 0; i < childFiles.Count; i++)
                     {
-                        await ApplySingleAsync(childFiles[i].Path, isDir: false, childFiles[i].KnownSpecial, verifySymlinkBeforeApply: false);
-                    }
-                    catch (RemoteChmodDispatchUncertainException)
-                    {
-                        unprocessedCount += (childFiles.Count - i - 1) + childDirs.Count + stack.Count;
-                        throw;
-                    }
-                    catch (OperationCanceledException) when (ct.IsCancellationRequested)
-                    {
-                        unprocessedCount += (childFiles.Count - i) + childDirs.Count + stack.Count;
-                        throw;
+                        try
+                        {
+                            await ApplySingleAsync(childFiles[i].Path, isDir: false, childFiles[i].KnownSpecial, verifySymlinkBeforeApply: false);
+                        }
+                        catch (RemoteChmodDispatchUncertainException)
+                        {
+                            int remDirs = (applyToDirectories || applyToFiles) ? childDirs.Count : 0;
+                            unprocessedCount += (childFiles.Count - i - 1) + remDirs + CountRemainingStackWork();
+                            throw;
+                        }
+                        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                        {
+                            int remDirs = (applyToDirectories || applyToFiles) ? childDirs.Count : 0;
+                            unprocessedCount += (childFiles.Count - i) + remDirs + CountRemainingStackWork();
+                            throw;
+                        }
                     }
                 }
 
@@ -7666,7 +7743,7 @@ public class FtpTransferEngine : IAsyncDisposable
             if (ct.IsCancellationRequested)
             {
                 isCanceled = true;
-                unprocessedCount += targets.Count - targetIdx;
+                unprocessedCount += CountRemainingTopTargets(targetIdx);
                 log?.Invoke($"[CHMOD Canceled] ユーザー操作により中断しました (適用済み: {succeeded}, 結果未確認: {uncertainCount}, 未処理: {unprocessedCount})");
                 break;
             }
@@ -7743,9 +7820,9 @@ public class FtpTransferEngine : IAsyncDisposable
             }
             catch (RemoteChmodDispatchUncertainException)
             {
-                // P2-04 (v1.1.32): 現在実行中だった項目は uncertainCount へ計上済みのため、残りの未着手項目のみを未処理へ加算する
+                // P2-04 (v1.1.32): 現在実行中だった項目は uncertainCount へ計上済みのため、残りの未着手対象のみを加算する
                 isCanceled = true;
-                unprocessedCount += Math.Max(0, targets.Count - targetIdx - 1);
+                unprocessedCount += CountRemainingTopTargets(targetIdx + 1);
                 log?.Invoke($"[CHMOD Canceled] ユーザー操作により中断しました (適用済み: {succeeded}, 結果未確認: {uncertainCount}, 未処理: {unprocessedCount})");
                 break;
             }
@@ -7755,11 +7832,11 @@ public class FtpTransferEngine : IAsyncDisposable
                 if (enteredRecursiveWalk)
                 {
                     // 再帰走査内の残件は ProcessDirectoryPostOrderAsync で既に加算済みなので、残りのトップレベル対象のみ加算
-                    unprocessedCount += Math.Max(0, targets.Count - targetIdx - 1);
+                    unprocessedCount += CountRemainingTopTargets(targetIdx + 1);
                 }
                 else
                 {
-                    unprocessedCount += Math.Max(1, targets.Count - targetIdx);
+                    unprocessedCount += CountRemainingTopTargets(targetIdx);
                 }
                 log?.Invoke($"[CHMOD Canceled] ユーザー操作により中断しました (適用済み: {succeeded}, 結果未確認: {uncertainCount}, 未処理: {unprocessedCount})");
                 break;

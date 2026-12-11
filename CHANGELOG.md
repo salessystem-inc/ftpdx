@@ -1,3 +1,20 @@
+## [v1.1.33] - 2026-12-12 (CHMOD P2 全 4 件＋P3 1 件 全修正: FTP フォルダ同名子ファイル誤認解消・SFTP 親リンク差し替え検知＆末尾空白保持・FTP フォルダ一括の親一覧最適化・再帰中断の適用対象外除外)
+
+### Fixed & Improved (P2: 全 4 件 ＋ P3: 1 件 完了)
+- **【P2-01】FTP/FTPS の単体 `LIST` でフォルダ自身と配下の同名子ファイルを取り違える問題を解消 (`FtpTransferEngine.cs`, `RemoteStorageClients.cs`)**:
+  - `IRemoteStorageClient.SetPermissionsAsync` および `ProbeFtpSingleTargetFreshCoreAsync` へ `targetIsDirectory` を引き継ぎ、再接続直後でキャッシュが空の場合でも対象フォルダに対して単項目 `LIST` を発行せず親一覧からフォルダ自身の属性を確定するよう修正。
+  - `MatchesSingleItemListEntry()` も名前一致だけの判定を廃止し、`ValidateExactRemotePath(item.FullName) == exactPath` の厳密一致のみ受理するよう変更（配下の同名子ファイル `/shared/shared` を `/shared` と誤認しない）。
+- **【P2-02】SFTP で初回解決時の親リンク差し替えを見落とす経路を遮断 (`src/FTPDX.Core/RemoteStorageClients.cs`)**:
+  - `InspectAndVerifyFreshTargetForChmodCoreAsync()` で後出しの親 `REALPATH` 結果を期待基準へ採用する処理を廃止し、非リンク `READDIR` 検証済みの正規パス (`normalized`) 自身を期待基準とするよう刷新。
+  - 応答パス不一致または不在時は全祖先キャッシュを破棄して `/` から非リンク `READDIR` を再検証し、親ディレクトリがリンクへ差し替わっていた場合も確実に更新を中止。
+- **【P2-03】SFTP の末尾空白を含むファイル名・フォルダ名が正規パス比較で拒否される問題を修正 (`src/FTPDX.Core/RemoteStorageClients.cs`)**:
+  - `live.CanonicalFullName` への `.Trim()` を廃止し、要求側と同じ `FtpTransferEngine.ValidateExactRemotePath()` で比較することで末尾空白を含む正当な名前をそのまま処理可能化。
+- **【P2-04】FTP/FTPS のフォルダ一括 CHMOD での親一覧重複取得 ($O(N^2)$) を解消 (`src/FTPDX.Core/RemoteStorageClients.cs`)**:
+  - `FtpChmodDirCache` に更新フェーズ専用の有界スナップショット管理（`IsFreshUpdateSnapshot`・TTL 2 秒・最大 256 件再利用）を導入。事前チェックキャッシュからは必ず 1 回リフレッシュして最新属性を取り直しつつ、同一親の 1,000 フォルダ一括更新でも親 `LIST` を計 4〜5 回へ大幅削減。
+- **【P3-01】再帰 CHMOD 中断時に適用対象外の親フォルダが未処理件数へ含まれないよう修正 (`src/FTPDX.Core/FtpTransferEngine.cs`)**:
+  - `CountRemainingStackWork()` / `CountRemainingTopTargets()` を導入し、「ファイルのみ」モードでは適用対象外の親フォルダを未処理件数へ計上しないよう修正（対象ファイル全件適用後の中断は未処理 0 件）。
+- **【自動回帰テスト拡充】P2-01（空キャッシュ＋同名子ファイル `/shared/shared` に対する `/shared` 1755 確定）、P2-02（初回解決前の親リンク差し替え検知）、P2-03（末尾空白 `/app/report ` 受理）、P2-04（1,000 兄弟フォルダで親 `LIST` 5 回）、P3-01（「ファイルのみ」再帰中断での未処理 0/1 件精度）の 5 件の `[Fact]` テストを追加（計 459 実行ケース：3 OS Core 423 ケース ＋ Windows 36 ケース）**。
+
 ## [v1.1.32] - 2026-12-12 (CHMOD P2 全 4 件修正: 適用直前の対象単体最新確認、SFTP 一時通信エラー非キャッシュ＆再接続回復、再接続後のキャッシュ自動再開、送信済み・応答未確認項目の「結果未確認」分離表示)
 
 ### Fixed & Improved (P2: 全 4 件完了)

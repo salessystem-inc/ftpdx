@@ -1,3 +1,13 @@
+## [v1.1.33] - 2026-12-12 (All 4 P2 + 1 P3 CHMOD Fixes: Strict FTP Target Identity, SFTP Parent-Swap Detection & Trailing-Space Preservation, Bounded FTP Batch Directory Refresh & Scope-Aware Cancel Counting)
+
+### Fixed & Improved
+- **[P2-01] Prevented FTP single-item `LIST` from confusing a same-named child file with its parent directory (`FtpTransferEngine.cs`, `RemoteStorageClients.cs`)**: Propagated `targetIsDirectory` into `SetPermissionsAsync` / `ProbeFtpSingleTargetFreshCoreAsync` (including after reconnect) and tightened `MatchesSingleItemListEntry()` to require exact `ValidateExactRemotePath(item.FullName) == exactPath`.
+- **[P2-02] Blocked SFTP parent-directory symlink swaps occurring before first canonical resolution (`RemoteStorageClients.cs`)**: Verified `live.CanonicalFullName` directly against the `READDIR`-verified normalized target path instead of adopting a post-scan `REALPATH(parentDir)` as the baseline, invalidating all ancestor caches on mismatch.
+- **[P2-03] Preserved trailing spaces in SFTP CHMOD canonical path comparisons (`RemoteStorageClients.cs`)**: Replaced `.Trim()` on `live.CanonicalFullName` with `FtpTransferEngine.ValidateExactRemotePath()`.
+- **[P2-04] Eliminated $O(N^2)$ parent listings on batch FTP directory CHMOD (`RemoteStorageClients.cs`)**: Added bounded fresh-update snapshot reuse (`IsFreshUpdateSnapshot`, 2s TTL, max 256 reuses) in `FtpChmodDirCache`, guaranteeing a live refresh from pre-check while cutting 1,000 sibling folders from 1,000 parent `LIST` calls down to 4 refreshes.
+- **[P3-01] Excluded out-of-scope parent directories from recursive CHMOD `UnprocessedCount` on cancellation (`FtpTransferEngine.cs`)**: Added `CountRemainingStackWork()` / `CountRemainingTopTargets()` so "Files only" cancellations never count already-scanned parent directories as unprocessed.
+- **[Tests]** Added 5 `[Fact]` tests in `PlatformServicesTests.cs` covering P2-01 through P2-04 and P3-01 (459 total cases: 423 Core on 3 OSes + 36 Windows).
+
 ## [v1.1.32] - 2026-12-12 (All 4 CHMOD P2 Fixes: Fresh Per-Target Pre-Update Verification, Transient SFTP Error Recovery, Post-Reconnect Cache Renewal & Uncertain In-Flight Cancel Reporting)
 
 ### Fixed & Improved

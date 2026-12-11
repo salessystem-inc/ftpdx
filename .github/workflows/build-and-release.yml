@@ -95,7 +95,7 @@ jobs:
 
   # =========================================================================
   # Regular CI Jobs (main / PR / fork PR / unsigned manual dispatch)
-  # P2-02 (v1.1.32): Never touch production signing secrets, OIDC tokens, or
+  # P2-02 (v1.1.33): Never touch production signing secrets, OIDC tokens, or
   # REQUIRE_PRODUCTION_SIGNING so normal CI & fork PRs never fail due to
   # tag/environment-scoped signing credentials.
   # =========================================================================
@@ -259,7 +259,7 @@ jobs:
 
   # =========================================================================
   # Protected Release Signing Jobs (v* tag push OR explicit workflow_dispatch enable_signing=true)
-  # P2-02 (v1.1.32): Bound strictly to protected GitHub Environment `release`
+  # P2-02 (v1.1.33): Bound strictly to protected GitHub Environment `release`
   # so signing secrets and Azure OIDC tokens are never exposed to PRs or main CI.
   # =========================================================================
   build-windows-release:
@@ -581,7 +581,7 @@ jobs:
           FORCE_MANUAL_SIGNING: ${{ github.event_name == 'workflow_dispatch' && inputs.enable_signing == true }}
         run: |
           set -euo pipefail
-          # P2-03 (v1.1.32): Require ALL 6 Apple signing + notarization secrets together before building any DMG.
+          # P2-03 (v1.1.33): Require ALL 6 Apple signing + notarization secrets together before building any DMG.
           # Partial configuration (e.g. Developer ID cert without notarization credentials) MUST abort immediately
           # so a signed-but-unnotarized DMG can never be created or published.
           MISSING=()
@@ -783,7 +783,7 @@ jobs:
 
           printf '%s\n' \
             'Package: ftpdx' \
-            'Version: 1.1.32' \
+            'Version: 1.1.33' \
             'Section: net' \
             'Priority: optional' \
             'Architecture: amd64' \
