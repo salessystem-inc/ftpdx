@@ -1,3 +1,19 @@
+## [v1.1.30] - 2026-12-11 (P1 1件＋P2 2件 全修正: FluentFTP LastReplies の新しい順→古い順正規化・SFTP READDIR 非解決リンク確認＆再帰降下前検証・FTP 未知特殊権限の安全中止)
+
+### Critical Bug Fixes (P1: 1件修正)
+- **【P1-01】FluentFTP 52.1.0 の `LastReplies` が新しい順 (newest-first) である仕様に合わせて古い順へ正規化し、自動接続および FTP 厳密一覧取得の回帰を解消 (`FtpTransferEngine.cs`, `RemoteStorageClients.cs`)**:
+  - `NormalizeFluentFtpLastRepliesChronological()` および `ValidateFluentFtpListingClientOutcome()` を新設し、自動接続プローブ（`ConnectRawFtpClientWithFreshAutoAsync`）と FTP/FTPS の CHMOD 用厳密一覧取得（`FtpRemoteStorageClient.GetListingStrictAsync`）の双方で `LastReplies` を必ず時系列順（古い順）へ反転してから `ValidateAutoConnectListingOutcome()` を評価するよう統一。
+  - これにより実際の `MLSD` 応答（`226 → 125 → 229 → 200`）および `EPSV` 拒否後の `PASV` 回復（`226 → 150 → 227 → 500 → 200`）が正しく成功と判定され、権限拒否 `550`・転送中断 `426` は引き続き確実に失敗判定となる。
+
+### Fixed & Improved (P2: 全 2 件完了)
+- **【P2-01】SFTP の直前リンク確認を `REALPATH` 非依存の `READDIR` ベース全セグメント検証へ刷新し、再帰 CHMOD 降下前チェックも追加 (`RemoteStorageClients.cs`, `FtpTransferEngine.cs`)**:
+  - `SftpRemoteStorageClient.InspectPathSegmentsWithoutFollowingAsync()` を新設し、SSH.NET の `GetAsync`（内部で `REALPATH` によりリンクを解決）を使わず、ルート `/` から最終要素まで親ディレクトリの `ListDirectoryAsync` (`READDIR` / サーバー側 `lstat`) で各セグメントの種別・属性を確認。途中セグメントまたは最終要素がリンク、あるいは安全に判定不能（重複・取得不可）な場合は参照先へ一切触れずスキップ。
+  - `ChangePermissionsCoreAsync` の `ProcessDirectoryPostOrderAsync()` でサブディレクトリへ降りる直前にも `checkIsSymlinkAsync` を実行し、一覧取得後のリンク差し替えによる再帰逸脱を防止。
+- **【P2-02】FTP/FTPS で特殊権限を取得できなかった場合に `0` 扱いせず安全中止するよう修正 (`FtpTransferEngine.cs`, `RemoteStorageClients.cs`, `MainForm.cs`, `MainWindow.cs`)**:
+  - `RemoteSelectionTarget.KnownSpecialBits` および `IRemoteStorageClient.SetPermissionsAsync` の `knownExistingSpecialBits` を `int?`（`null`＝未知、`0..7`＝確認済み）へ変更。
+  - `FtpRemoteStorageClient.SetPermissionsAsync` では既存特殊ビット保持時（`applySpecialBits == false`）に適用直前へ `ForceList | AllFiles`（標準 `LIST`）で最新の特殊ビット・リンク種別を取得。`RemotePermissionHelper.ResolveFtpSiteChmodModeArg()` により確認できた特殊ビットを保持し、取得不能 (`null`) の場合は sticky bit 等の意図しない消失を防ぐため理由を明示して安全中止。
+- **【自動回帰テスト拡充】P1-01（実際の FluentFTP 降順 `FtpReply` 配列での通常完了・PASV 回復・550 拒否・426 中断）、P2-01（`READDIR` 全セグメント非解決検証・再帰降下前リンク検知）、P2-02（未知特殊ビット中止・確認済み `1`/`0` 保持・明示 4 桁指定）の 4 件の `[Fact]` テストを追加（計 445 実行ケース：3 OS Core 409 ケース ＋ Windows 36 ケース）**。
+
 ## [v1.1.29] - 2026-12-11 (P1 1件＋P2 6件 全修正: 自動接続の平文同意必須化・EPSV→PASV回復受理・Linuxハードリンク権限保持・再帰CHMOD後順化＆厳密列挙・シンボリックリンク完全除外・特殊権限12bit保持＆設定・Avalonia狭小ペイン同期横スクロール)
 
 ### Security & Critical Fixes (P1: 1件修正)

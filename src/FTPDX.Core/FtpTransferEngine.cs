@@ -45,7 +45,7 @@ public record RemoteSelectionTarget(
     bool IsDirectory,
     long Size,
     bool IsSymlink = false,
-    int KnownSpecialBits = 0);
+    int? KnownSpecialBits = null);
 
 public sealed class RemoteSymlinkSkippedException : Exception
 {
@@ -271,6 +271,33 @@ public static class RemotePermissionHelper
             ? Math.Clamp(requested.Special, 0, 7)
             : Math.Clamp(existingSpecialBits, 0, 7);
         return new RemotePermissions(requested.Owner, requested.Group, requested.Others, effectiveSpecial);
+    }
+
+    /// <summary>
+    /// P2-02 (v1.1.30): FTP の SITE CHMOD へ渡すモード文字列を厳密に決定する。
+    /// ・applySpecialBits == true: 指定された 4 桁モード (0000〜7777) をそのまま使用。
+    /// ・applySpecialBits == false（既存特殊ビット保持）:
+    ///   サーバーから最新の特殊ビットを取得できた場合のみ、その特殊ビットを保持したモードを返す。
+    ///   特殊ビットが不明 (null) のまま 0 扱いすると sticky bit 等が消失する恐れがあるため、安全に例外送出して中止する。
+    /// </summary>
+    public static string ResolveFtpSiteChmodModeArg(
+        RemotePermissions requested,
+        bool applySpecialBits,
+        int? resolvedExistingSpecialBits,
+        string remotePath)
+    {
+        if (applySpecialBits)
+        {
+            return requested.FourDigitOctalText;
+        }
+        if (!resolvedExistingSpecialBits.HasValue)
+        {
+            throw new InvalidOperationException(
+                $"対象 ({remotePath}) の現在の特殊権限 (SetUID / SetGID / Sticky Bit) をサーバーから取得できないため、既存特殊権限の消失を防ぐ目的で変更を中止しました。" +
+                "特殊権限を含めて変更する場合は、CHMOD 画面で「特殊権限も変更する」をチェックして 4 桁（例: 0755 / 1777）で明示指定してください。");
+        }
+        var effective = ResolveEffectivePermissions(requested, resolvedExistingSpecialBits.Value, applySpecialBits: false);
+        return effective.Special > 0 ? effective.FourDigitOctalText : effective.BasicOctalText;
     }
 }
 
@@ -4814,6 +4841,42 @@ public class FtpTransferEngine : IAsyncDisposable
     /// データ接続例外を内部処理して空配列を返したケースを厳密に見分け、
     /// 正常完了した空フォルダー (226/250 または明確な空フォルダ 550) と、権限拒否 550・データ接続失敗を区別する。
     /// </summary>
+    /// <summary>
+    /// P1-01 (v1.1.30): FluentFTP 52.1.0 の LastReplies は最新の応答を先頭 (index 0) に格納する降順 (newest-first) のため、
+    /// 古い順（時系列順: oldest-first）へ正規化してから一覧完了応答を検証する。
+    /// </summary>
+    internal static List<(string Code, string Message)> NormalizeFluentFtpLastRepliesChronological(
+        IReadOnlyList<FtpReply>? newestFirstReplies)
+    {
+        var chronological = new List<(string Code, string Message)>();
+        if (newestFirstReplies == null || newestFirstReplies.Count == 0)
+        {
+            return chronological;
+        }
+        for (int i = newestFirstReplies.Count - 1; i >= 0; i--)
+        {
+            var r = newestFirstReplies[i];
+            string code = (r.Code ?? "").Trim();
+            string msg = (r.Message ?? "").Trim();
+            if (!string.IsNullOrEmpty(code) || !string.IsNullOrEmpty(msg))
+            {
+                chronological.Add((code, msg));
+            }
+        }
+        return chronological;
+    }
+
+    internal static void ValidateFluentFtpListingClientOutcome(AsyncFtpClient client, int itemCount)
+    {
+        var chronologicalReplies = NormalizeFluentFtpLastRepliesChronological(client.LastReplies);
+        ValidateAutoConnectListingOutcome(
+            chronologicalReplies,
+            client.LastReply.Code,
+            client.LastReply.Message,
+            itemCount,
+            client.IsConnected);
+    }
+
     internal static void ValidateAutoConnectListingOutcome(
         IReadOnlyList<(string Code, string Message)> repliesDuringListing,
         string? lastReplyCode,
@@ -5258,15 +5321,8 @@ public class FtpTransferEngine : IAsyncDisposable
                     probeClient.LastReplies?.Clear();
                     var items = await probeClient.GetListing(workingDir, FtpListOption.Auto, token);
 
-                    var repliesDuringListing = probeClient.LastReplies != null
-                        ? probeClient.LastReplies.Select(r => (r.Code ?? "", r.Message ?? "")).ToList()
-                        : new List<(string Code, string Message)>();
-                    ValidateAutoConnectListingOutcome(
-                        repliesDuringListing,
-                        probeClient.LastReply.Code,
-                        probeClient.LastReply.Message,
-                        items?.Length ?? 0,
-                        probeClient.IsConnected);
+                    // P1-01 (v1.1.30): FluentFTP の LastReplies (newest-first) を古い順へ正規化して検証
+                    ValidateFluentFtpListingClientOutcome(probeClient, items?.Length ?? 0);
 
                     // 完了応答まで確認できたため通常運用タイムアウトへ復元
                     probeClient.Config.ConnectTimeout = 10000;
@@ -7175,6 +7231,10 @@ public class FtpTransferEngine : IAsyncDisposable
                     {
                         throw;
                     }
+                    catch (InvalidOperationException)
+                    {
+                        throw;
+                    }
                     catch (Exception ex) when (!IsFtpProtocolRejection(ex) && ex is not NotSupportedException)
                     {
                         await reconnect(token);
@@ -7242,7 +7302,7 @@ public class FtpTransferEngine : IAsyncDisposable
         bool applyToFiles,
         bool applyToDirectories,
         Func<string, CancellationToken, Task<FtpListItem[]>> listDirectoryAsync,
-        Func<string, int, int, CancellationToken, Task> setPermissionsAsync,
+        Func<string, int, int?, CancellationToken, Task> setPermissionsAsync,
         Action<string>? log,
         CancellationToken ct,
         Func<string, CancellationToken, Task<bool>>? checkIsSymlinkAsync = null,
@@ -7260,7 +7320,7 @@ public class FtpTransferEngine : IAsyncDisposable
         var appliedPaths = new HashSet<string>(StringComparer.Ordinal);
         var visitedDirs = new HashSet<string>(StringComparer.Ordinal);
 
-        async Task<bool> ApplySingleAsync(string path, bool isDir, int knownSpecialBits, bool verifySymlinkBeforeApply, bool bypassScopeFilter = false)
+        async Task<bool> ApplySingleAsync(string path, bool isDir, int? knownSpecialBits, bool verifySymlinkBeforeApply, bool bypassScopeFilter = false)
         {
             if (!bypassScopeFilter)
             {
@@ -7304,10 +7364,10 @@ public class FtpTransferEngine : IAsyncDisposable
             }
         }
 
-        async Task ProcessDirectoryPostOrderAsync(string rootDir, int rootKnownSpecialBits)
+        async Task ProcessDirectoryPostOrderAsync(string rootDir, int? rootKnownSpecialBits)
         {
             // 明示スタックによる非再帰後順走査 (expanded == false: 列挙前, expanded == true: 配下処理済み・自身の適用待ち)
-            var stack = new Stack<(string Dir, int KnownSpecialBits, bool Expanded)>();
+            var stack = new Stack<(string Dir, int? KnownSpecialBits, bool Expanded)>();
             if (!visitedDirs.Add(rootDir)) return;
             stack.Push((rootDir, rootKnownSpecialBits, false));
 
@@ -7320,6 +7380,31 @@ public class FtpTransferEngine : IAsyncDisposable
                 {
                     await ApplySingleAsync(dir, isDir: true, dirKnownSpecial, verifySymlinkBeforeApply: false);
                     continue;
+                }
+
+                // P2-01 (v1.1.30): 再帰でサブディレクトリへ降りる直前にもリンクでないことを再確認（一覧取得後の差し替えを防止）
+                if (!string.Equals(dir, rootDir, StringComparison.Ordinal) && checkIsSymlinkAsync != null)
+                {
+                    try
+                    {
+                        if (await checkIsSymlinkAsync(dir, ct))
+                        {
+                            skippedSymlinks++;
+                            log?.Invoke($"[CHMOD Skip Symlink] {dir}");
+                            continue;
+                        }
+                    }
+                    catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                    {
+                        throw;
+                    }
+                    catch (Exception ex)
+                    {
+                        failed++;
+                        errors.Add($"{dir} (種別確認失敗): {ex.Message}");
+                        log?.Invoke($"[CHMOD Link Check Error] {dir}: {ex.Message}");
+                        continue;
+                    }
                 }
 
                 FtpListItem[] children;
@@ -7373,7 +7458,7 @@ public class FtpTransferEngine : IAsyncDisposable
                 // 親ディレクトリ自身は配下のすべてのファイル・サブフォルダ処理が終わった「後」に変更する
                 stack.Push((dir, dirKnownSpecial, true));
 
-                var childDirs = new List<(string Path, int KnownSpecial)>();
+                var childDirs = new List<(string Path, int? KnownSpecial)>();
                 foreach (var child in children)
                 {
                     ct.ThrowIfCancellationRequested();
@@ -7402,9 +7487,9 @@ public class FtpTransferEngine : IAsyncDisposable
                         continue;
                     }
 
-                    int childSpecial = RemotePermissionHelper.TryExtractFromFtpListItem(child, out var childPerms)
+                    int? childSpecial = RemotePermissionHelper.TryExtractFromFtpListItem(child, out var childPerms)
                         ? childPerms.Special
-                        : 0;
+                        : null;
                     bool childIsDir = child.Type == FtpObjectType.Directory;
                     if (childIsDir)
                     {

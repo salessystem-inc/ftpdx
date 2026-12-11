@@ -1,3 +1,16 @@
+## [v1.1.30] - 2026-12-11 (P1 + All 2 P2 Fixes: Chronological FluentFTP LastReplies Normalization, Non-Following SFTP READDIR Symlink Verification & Fail-Closed Unknown FTP Special Bits)
+
+### Critical Bug Fixes (P1)
+- **[P1-01] Normalized FluentFTP 52.1.0 newest-first `LastReplies` into chronological order before validating listing replies (`FtpTransferEngine.cs`, `RemoteStorageClients.cs`)**:
+  - Added `NormalizeFluentFtpLastRepliesChronological()` and `ValidateFluentFtpListingClientOutcome()`, shared across both Auto-Connect probing and `FtpRemoteStorageClient.GetListingStrictAsync()`, fixing false failures on normal `MLSD` (`226 -> 125 -> 229 -> 200`) and `EPSV`-to-`PASV` recoveries while still rejecting `550` denials and `426` aborts.
+
+### Fixed & Improved (P2)
+- **[P2-01] Replaced `REALPATH`-resolving SFTP `GetAsync` checks with `READDIR`-based non-following segment inspection and pre-descend recursive symlink checks (`RemoteStorageClients.cs`, `FtpTransferEngine.cs`)**:
+  - Added `SftpRemoteStorageClient.InspectPathSegmentsWithoutFollowingAsync()` verifying every path segment from `/` to leaf via parent `ListDirectoryAsync` (`READDIR`/`lstat`) without resolving symlinks, skipping symlinks and uncertain entries safely, and invoking `checkIsSymlinkAsync` prior to descending into each subdirectory in `ProcessDirectoryPostOrderAsync()`.
+- **[P2-02] Distinguished unknown (`null`) from verified-zero (`0`) FTP special bits and aborted safely when preserving unknown special bits (`FtpTransferEngine.cs`, `RemoteStorageClients.cs`, `MainForm.cs`, `MainWindow.cs`)**:
+  - Changed `KnownSpecialBits` to `int?`, probed `ForceList | AllFiles` (`LIST`) immediately before `SITE CHMOD` when preserving special bits, and added `RemotePermissionHelper.ResolveFtpSiteChmodModeArg()` to preserve verified bits (`1755`/`755`) and abort with an actionable explanation if special bits cannot be determined.
+- **[Tests]** Added 4 `[Fact]` tests in `PlatformServicesTests.cs` covering P1-01, P2-01, and P2-02 (445 total cases: 409 Core on 3 OSes + 36 Windows).
+
 ## [v1.1.29] - 2026-12-11 (P1 + All 6 P2 Fixes: Unconditional Plaintext Consent in Auto-Connect, PASV Recovery After EPSV Reject, Hard-Link Safe Trash, Post-Order Recursive CHMOD, Direct Symlink Exclusion, 12-Bit Special Permissions & Synchronized Narrow-Pane Scroll)
 
 ### Security & Critical Fixes (P1)

@@ -24,7 +24,7 @@ namespace FTPDX.Desktop;
 
 public sealed class MainWindow : Window
 {
-    private const string AppVersion = "1.1.29";
+    private const string AppVersion = "1.1.30";
 
     private readonly FtpTransferEngine _engine = new();
     private readonly AppSettings _settings;
@@ -1961,7 +1961,7 @@ public sealed class MainWindow : Window
         var targets = targetRows
             .Select(x =>
             {
-                int knownSpecial = RemotePermissionHelper.TryExtractFromFtpListItem(x.SourceItem, out var ep) ? ep.Special : 0;
+                int? knownSpecial = RemotePermissionHelper.TryExtractFromFtpListItem(x.SourceItem, out var ep) ? ep.Special : null;
                 return new RemoteSelectionTarget(
                     x.FullName,
                     x.Name,

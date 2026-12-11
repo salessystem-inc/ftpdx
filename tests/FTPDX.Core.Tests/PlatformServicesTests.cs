@@ -5413,7 +5413,7 @@ public sealed class PlatformServicesTests : IDisposable
             new RemoteSelectionTarget("/site/shared_tmp", "shared_tmp", IsDirectory: true, Size: 0, IsSymlink: false, KnownSpecialBits: 1)
         };
 
-        var applied = new List<(string Path, int Mode, int KnownSpecial)>();
+        var applied = new List<(string Path, int Mode, int? KnownSpecial)>();
         var res = await FtpTransferEngine.ChangePermissionsCoreAsync(
             targets,
             decimalOctalMode: 777,
@@ -5435,7 +5435,7 @@ public sealed class PlatformServicesTests : IDisposable
         Assert.Equal(0, res.FailedCount);
         Assert.Equal(2, res.SkippedSymlinkCount);
         Assert.Single(applied);
-        Assert.Equal(("/site/shared_tmp", 777, 1), applied[0]);
+        Assert.Equal(("/site/shared_tmp", 777, (int?)1), applied[0]);
 
         // P2-05: ResolveEffectivePermissions preserves sticky bit (1777 -> 1755) when applySpecialBits=false,
         // and updates special bits explicitly (1777 -> 0755 or 4755) when applySpecialBits=true!
@@ -5491,6 +5491,182 @@ public sealed class PlatformServicesTests : IDisposable
         Assert.Equal(108, ultraNarrow.ModifiedWidth);
         Assert.Equal(56, ultraNarrow.TypeWidth);
         Assert.Equal(92, ultraNarrow.PermissionsWidth);
+    }
+
+    [Fact]
+    public void FtpTransferEngine_NormalizeFluentFtpLastRepliesChronological_HandlesActualNewestFirstFtpRepliesAndRejectsErrors()
+    {
+        // P1-01 (v1.1.30): FluentFTP 52.1.0 stores LastReplies in NEWEST-FIRST order (index 0 is latest reply!).
+        // 1) Actual loopback MLSD trace reported in review: newest-first [226, 125, 229, 200] -> chronological [200, 229, 125, 226] -> MUST SUCCEED!
+        var mlsdNewestFirst = new[]
+        {
+            new FluentFTP.FtpReply { Code = "226", Message = "Transfer complete." },
+            new FluentFTP.FtpReply { Code = "125", Message = "Data connection already open; Transfer starting." },
+            new FluentFTP.FtpReply { Code = "229", Message = "Entering Extended Passive Mode (|||51234|)" },
+            new FluentFTP.FtpReply { Code = "200", Message = "Type set to A." }
+        };
+        var mlsdChrono = FtpTransferEngine.NormalizeFluentFtpLastRepliesChronological(mlsdNewestFirst);
+        Assert.Equal(new[] { "200", "229", "125", "226" }, mlsdChrono.Select(r => r.Code).ToArray());
+        FtpTransferEngine.ValidateAutoConnectListingOutcome(mlsdChrono, "226", "Transfer complete.", itemCount: 2, isConnected: true);
+
+        // 2) EPSV rejected -> PASV recovered -> 150 -> 226 (newest-first!) -> MUST SUCCEED!
+        var pasvRecoveryNewestFirst = new[]
+        {
+            new FluentFTP.FtpReply { Code = "226", Message = "Directory send OK." },
+            new FluentFTP.FtpReply { Code = "150", Message = "Here comes the directory listing." },
+            new FluentFTP.FtpReply { Code = "227", Message = "Entering Passive Mode (127,0,0,1,195,80)" },
+            new FluentFTP.FtpReply { Code = "500", Message = "EPSV not understood." },
+            new FluentFTP.FtpReply { Code = "200", Message = "Type set to A." }
+        };
+        var pasvChrono = FtpTransferEngine.NormalizeFluentFtpLastRepliesChronological(pasvRecoveryNewestFirst);
+        FtpTransferEngine.ValidateAutoConnectListingOutcome(pasvChrono, "226", "Directory send OK.", itemCount: 0, isConnected: true);
+
+        // 3) Permission denied 550 followed by CWD restore 250 (newest-first: [250, 550, 227]) -> MUST FAIL!
+        var deniedNewestFirst = new[]
+        {
+            new FluentFTP.FtpReply { Code = "250", Message = "CWD command successful." },
+            new FluentFTP.FtpReply { Code = "550", Message = "Permission denied." },
+            new FluentFTP.FtpReply { Code = "227", Message = "Entering Passive Mode." }
+        };
+        var deniedChrono = FtpTransferEngine.NormalizeFluentFtpLastRepliesChronological(deniedNewestFirst);
+        Assert.Throws<IOException>(() =>
+            FtpTransferEngine.ValidateAutoConnectListingOutcome(deniedChrono, "250", "CWD command successful.", itemCount: 0, isConnected: true));
+
+        // 4) Aborted data transfer (newest-first: [426, 150, 227]) -> MUST FAIL!
+        var abortedNewestFirst = new[]
+        {
+            new FluentFTP.FtpReply { Code = "426", Message = "Failure writing network stream." },
+            new FluentFTP.FtpReply { Code = "150", Message = "Opening ASCII mode data connection." },
+            new FluentFTP.FtpReply { Code = "227", Message = "Entering Passive Mode." }
+        };
+        var abortedChrono = FtpTransferEngine.NormalizeFluentFtpLastRepliesChronological(abortedNewestFirst);
+        Assert.Throws<IOException>(() =>
+            FtpTransferEngine.ValidateAutoConnectListingOutcome(abortedChrono, "426", "Failure writing network stream.", itemCount: 0, isConnected: true));
+    }
+
+    [Fact]
+    public async Task SftpRemoteStorageClient_InspectPathSegmentsWithoutFollowing_DetectsLeafAndParentSymlinksAndUncertainEntries()
+    {
+        // P2-01 (v1.1.30): InspectPathSegmentsWithoutFollowingAsync walks READDIR entries from "/" to leaf
+        // without calling REALPATH, detecting both leaf symlinks and intermediate parent symlinks!
+        var dirs = new Dictionary<string, IReadOnlyList<(string Name, bool IsSymlink, bool IsDirectory, string Entry)>>(StringComparer.Ordinal)
+        {
+            ["/"] = new[]
+            {
+                ("var", false, true, "dir:var"),
+                ("sym_parent", true, true, "link:sym_parent")
+            },
+            ["/var"] = new[]
+            {
+                ("www", false, true, "dir:www"),
+                ("leaf_link", true, false, "link:leaf_link"),
+                ("dup", false, false, "file:dup1"),
+                ("dup", false, false, "file:dup2")
+            },
+            ["/var/www"] = new[]
+            {
+                ("index.php", false, false, "file:index.php")
+            }
+        };
+
+        Task<IReadOnlyList<(string Name, bool IsSymlink, bool IsDirectory, string Entry)>> ListDir(string p, CancellationToken _)
+        {
+            if (p == "/err") throw new IOException("permission denied");
+            return Task.FromResult(dirs.TryGetValue(p, out var list) ? list : Array.Empty<(string, bool, bool, string)>());
+        }
+
+        // 1) Normal file with non-symlink parents -> RegularEntry
+        var (stOk, entryOk) = await SftpRemoteStorageClient.InspectPathSegmentsWithoutFollowingAsync("/var/www/index.php", ListDir, CancellationToken.None);
+        Assert.Equal(SftpRemoteStorageClient.SftpNonFollowingInspectStatus.RegularEntry, stOk);
+        Assert.Equal("file:index.php", entryOk);
+
+        // 2) Leaf replaced with symlink -> SymbolicLink (NEVER resolves target!)
+        var (stLeafLink, _) = await SftpRemoteStorageClient.InspectPathSegmentsWithoutFollowingAsync("/var/leaf_link", ListDir, CancellationToken.None);
+        Assert.Equal(SftpRemoteStorageClient.SftpNonFollowingInspectStatus.SymbolicLink, stLeafLink);
+
+        // 3) Intermediate parent replaced with symlink -> SymbolicLink (stops at /sym_parent!)
+        var (stParentLink, _) = await SftpRemoteStorageClient.InspectPathSegmentsWithoutFollowingAsync("/sym_parent/secret.txt", ListDir, CancellationToken.None);
+        Assert.Equal(SftpRemoteStorageClient.SftpNonFollowingInspectStatus.SymbolicLink, stParentLink);
+
+        // 4) Ambiguous duplicate name -> Uncertain (fail-safe skip)
+        var (stDup, _) = await SftpRemoteStorageClient.InspectPathSegmentsWithoutFollowingAsync("/var/dup", ListDir, CancellationToken.None);
+        Assert.Equal(SftpRemoteStorageClient.SftpNonFollowingInspectStatus.Uncertain, stDup);
+
+        // 5) Missing entry -> NotFound
+        var (stMissing, _) = await SftpRemoteStorageClient.InspectPathSegmentsWithoutFollowingAsync("/var/www/missing.php", ListDir, CancellationToken.None);
+        Assert.Equal(SftpRemoteStorageClient.SftpNonFollowingInspectStatus.NotFound, stMissing);
+    }
+
+    [Fact]
+    public async Task FtpTransferEngine_ChangePermissionsCore_ChecksSubdirectorySymlinkBeforeDescendingRecursively()
+    {
+        // P2-01 (v1.1.30): Even if a child directory appeared as a normal Directory during parent listing,
+        // if it becomes a symlink before recursion descends into it, ChangePermissionsCoreAsync MUST skip it
+        // without listing or modifying its target!
+        var listedDirs = new List<string>();
+        var chmodPaths = new List<string>();
+
+        var tree = new Dictionary<string, FluentFTP.FtpListItem[]>(StringComparer.Ordinal)
+        {
+            ["/app"] = new[]
+            {
+                new FluentFTP.FtpListItem { Name = "raced_sub", FullName = "/app/raced_sub", Type = FluentFTP.FtpObjectType.Directory },
+                new FluentFTP.FtpListItem { Name = "safe.txt", FullName = "/app/safe.txt", Type = FluentFTP.FtpObjectType.File }
+            },
+            ["/app/raced_sub"] = new[]
+            {
+                new FluentFTP.FtpListItem { Name = "outside_secret.txt", FullName = "/app/raced_sub/outside_secret.txt", Type = FluentFTP.FtpObjectType.File }
+            }
+        };
+
+        var res = await FtpTransferEngine.ChangePermissionsCoreAsync(
+            new[] { new RemoteSelectionTarget("/app", "app", IsDirectory: true, Size: 0) },
+            decimalOctalMode: 755,
+            recursive: true,
+            applyToFiles: true,
+            applyToDirectories: true,
+            listDirectoryAsync: (d, _) =>
+            {
+                listedDirs.Add(d);
+                return Task.FromResult(tree.GetValueOrDefault(d, Array.Empty<FluentFTP.FtpListItem>()));
+            },
+            setPermissionsAsync: (p, _, _, _) =>
+            {
+                chmodPaths.Add(p);
+                return Task.CompletedTask;
+            },
+            log: null,
+            CancellationToken.None,
+            checkIsSymlinkAsync: (p, _) => Task.FromResult(p == "/app/raced_sub"));
+
+        Assert.Equal(2, res.SucceededCount); // /app/safe.txt + /app
+        Assert.Equal(0, res.FailedCount);
+        Assert.Equal(1, res.SkippedSymlinkCount);
+        Assert.DoesNotContain("/app/raced_sub", listedDirs);
+        Assert.DoesNotContain("/app/raced_sub", chmodPaths);
+        Assert.DoesNotContain("/app/raced_sub/outside_secret.txt", chmodPaths);
+    }
+
+    [Fact]
+    public void RemotePermissionHelper_ResolveFtpSiteChmodModeArg_PreservesVerifiedSpecialBitsAndAbortsWhenUnknown()
+    {
+        // P2-02 (v1.1.30):
+        // 1) Preserving special bits (applySpecialBits=false) when existing special bits are UNKNOWN (null) MUST abort (throw InvalidOperationException)
+        //    so sticky bit / setuid / setgid can never be silently wiped to 0!
+        var req755 = new RemotePermissions(7, 5, 5, 0);
+        var ex = Assert.Throws<InvalidOperationException>(() =>
+            RemotePermissionHelper.ResolveFtpSiteChmodModeArg(req755, applySpecialBits: false, resolvedExistingSpecialBits: null, "/shared_tmp"));
+        Assert.Contains("特殊権限", ex.Message);
+
+        // 2) Preserving special bits when LIST verified sticky bit (1) -> keeps "1755"!
+        Assert.Equal("1755", RemotePermissionHelper.ResolveFtpSiteChmodModeArg(req755, applySpecialBits: false, resolvedExistingSpecialBits: 1, "/shared_tmp"));
+
+        // 3) Preserving special bits when LIST verified zero special bits (0) -> emits standard 3-digit "755"!
+        Assert.Equal("755", RemotePermissionHelper.ResolveFtpSiteChmodModeArg(req755, applySpecialBits: false, resolvedExistingSpecialBits: 0, "/normal_dir"));
+
+        // 4) Explicit special-bit mode (applySpecialBits=true) always emits explicit 4-digit mode even if prior bits were unknown!
+        Assert.Equal("0755", RemotePermissionHelper.ResolveFtpSiteChmodModeArg(req755, applySpecialBits: true, resolvedExistingSpecialBits: null, "/shared_tmp"));
+        Assert.Equal("1777", RemotePermissionHelper.ResolveFtpSiteChmodModeArg(new RemotePermissions(7, 7, 7, 1), applySpecialBits: true, resolvedExistingSpecialBits: null, "/shared_tmp"));
     }
 }
 
