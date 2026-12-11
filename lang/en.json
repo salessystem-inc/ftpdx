@@ -2,7 +2,7 @@
   "code": "en",
   "name": "English",
   "author": "salessystem-inc",
-  "version": "1.1.33",
+  "version": "1.1.34",
   "strings": {
     "app.title": "FTPDX {0} — Lightweight Resilient Parallel FTP/FTPS Client",
     "app.about_title": "About FTPDX",
@@ -502,7 +502,8 @@
     "chmod.skipped_symlinks_note": "\n({0} symbolic link(s) were skipped for safety)",
     "chmod.only_symlinks": "All selected items are symbolic links and were excluded from CHMOD for safety.",
     "chmod.running": "Changing permissions (CHMOD)... Click Cancel to stop",
-    "chmod.canceled": "Permission update was canceled ({0} applied, {1} uncertain, {2} failed, at least {3} unprocessed).",
-    "chmod.uncertain_note": "\n\n[Uncertain / Possibly Applied ({0} item(s))]\nCancellation occurred while waiting for the server reply after sending the request. Please refresh and verify:\n{1}"
+    "chmod.canceled": "Permission update was canceled ({0} applied, {1} uncertain, {2} failed, {3} confirmed unprocessed).",
+    "chmod.uncertain_note": "\n\n[Uncertain / Possibly Applied ({0} item(s))]\nCancellation occurred while waiting for the server reply after sending the request. Please refresh and verify:\n{1}",
+    "chmod.unscanned_dirs_note": "\n(Unscanned folders: {0} — additional unprocessed items may remain inside)"
   }
 }

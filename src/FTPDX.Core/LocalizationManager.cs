@@ -245,7 +245,8 @@ public static class LocalizationManager
         ["chmod.not_supported"] = "現在接続中のプロトコル（WebDAV / Amazon S3 等）は UNIX パーミッション変更 (CHMOD) に対応していません。",
         ["chmod.done"] = "パーミッションを {0} ({1}) へ変更しました（成功: {2} 件）。",
         ["chmod.running"] = "パーミッション (CHMOD) を変更中... 「中断」ボタンで停止できます",
-        ["chmod.canceled"] = "パーミッション変更を中断しました（適用済み: {0} 件 / 結果未確認: {1} 件 / 失敗: {2} 件 / 未処理: {3} 件以上）。",
+        ["chmod.canceled"] = "パーミッション変更を中断しました（適用済み: {0} 件 / 結果未確認: {1} 件 / 失敗: {2} 件 / 確認済み未処理: {3} 件）。",
+        ["chmod.unscanned_dirs_note"] = "\n（未走査フォルダ: {0} 件 — 配下に未処理の項目が残っている可能性があります）",
         ["chmod.uncertain_note"] = "\n\n【結果未確認（送信済みの可能性あり: {0} 件）】\n以下の項目は変更要求の送信後に応答確認を中断したため、サーバー側で既に適用されている可能性があります。一覧を更新して属性を確認してください:\n{1}",
         ["chmod.partial"] = "パーミッション変更が完了しました（成功: {0} 件 / 失敗: {1} 件）:\n{2}",
         ["chmod.failed"] = "パーミッションの変更に失敗しました:\n{0}",
@@ -749,7 +750,8 @@ public static class LocalizationManager
         ["chmod.not_supported"] = "The active protocol (e.g. WebDAV / Amazon S3) does not support UNIX CHMOD permissions.",
         ["chmod.done"] = "Changed permissions to {0} ({1}) ({2} item(s) updated).",
         ["chmod.running"] = "Changing permissions (CHMOD)... Click Cancel to stop",
-        ["chmod.canceled"] = "Permission update was canceled ({0} applied, {1} uncertain, {2} failed, at least {3} unprocessed).",
+        ["chmod.canceled"] = "Permission update was canceled ({0} applied, {1} uncertain, {2} failed, {3} confirmed unprocessed).",
+        ["chmod.unscanned_dirs_note"] = "\n(Unscanned folders: {0} — additional unprocessed items may remain inside)",
         ["chmod.uncertain_note"] = "\n\n[Uncertain / Possibly Applied ({0} item(s))]\nCancellation occurred while waiting for the server reply after sending the request. Please refresh and verify:\n{1}",
         ["chmod.partial"] = "Permission update completed ({0} succeeded, {1} failed):\n{2}",
         ["chmod.failed"] = "Failed to change permissions:\n{0}",
@@ -1330,7 +1332,7 @@ public static class LocalizationManager
             Code = "xx-XX",
             Name = "Your Language Name",
             Author = "Your Name",
-            Version = "1.1.33",
+            Version = "1.1.34",
             Strings = new Dictionary<string, string>(baseDict, StringComparer.Ordinal)
         };
 

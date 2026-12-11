@@ -1,3 +1,20 @@
+## [v1.1.34] - 2026-12-12 (CHMOD P2 全 2 件＋P3 全 2 件 全修正: FTP 特殊権限保持の毎対象最新取得、FTP/SFTP 更新直前のファイル／フォルダ実種別照合、MLST 確認付き通常ファイル単体 LIST 最適化、中断時の未走査フォルダ数分離表示)
+
+### Fixed & Improved (P2: 全 2 件 ＋ P3: 全 2 件 完了)
+- **【P2-01】FTP/FTPS の特殊権限保持時に、親一覧キャッシュの再利用による古い特殊ビット（SetGID 等）上書きを根絶 (`src/FTPDX.Core/RemoteStorageClients.cs`)**:
+  - `FtpChmodDirCache` の更新フェーズ共有（2 秒／256 件再利用）を廃止し、事前チェック（候補絞り込み）のみキャッシュを利用するよう分離。
+  - 更新直前プローブ (`ProbeFtpSingleTargetFreshCoreAsync`) で単項目 `LIST` から確定できない対象（フォルダ等）は常にキャッシュをバイパス (`bypassCacheRead: true`) して直前応答から最新特殊ビットを確定し、同一バッチの別項目更新中に変化した SetGID (`2755`) 等を確実に保持。
+- **【P2-02】FTP/FTPS・SFTP 双方で、更新直前に現在のファイル／フォルダ実種別が適用対象種別 (`targetIsDirectory`) と一致するか照合 (`FtpTransferEngine.cs`, `RemoteStorageClients.cs`)**:
+  - `RemotePermissionHelper.BuildTargetKindMismatchMessage()`、`FtpChmodProbeStatus.TypeMismatch`、`SftpNonFollowingInspectStatus.TypeMismatch` を新設。
+  - バッチ途中でファイルがフォルダへ（またはフォルダがファイルへ）差し替わった場合は `SITE CHMOD` / `SetAttributes` 実行前に `InvalidOperationException` で安全中止し、対象パスと理由を結果画面へ明示報告（再接続リトライ対象外）。
+- **【P3-01】通常ファイルでの単体 `LIST` を `MLST` 確認と組み合わせて採用し、不要な親一覧 `LIST` 取得を解消 (`src/FTPDX.Core/RemoteStorageClients.cs`)**:
+  - `ProbeFtpMlstObjectTypeAsync()`（`HasFeature(FtpCapability.MLST)` ＋ `GetObjectInfo`）および `MatchesFluentFtpConfirmedSingleFileListEntry()` を新設。
+  - `MLST` で対象がディレクトリでないこと (`File`) を事前確認できた場合に限り、FluentFTP 52.1.0 が単項目 `LIST` で生成する `FullName == "/example.txt/example.txt"` を対象ファイル自身として受理し（同名子ファイル誤認防止と両立しつつ、単体 `LIST` によるリンク検知・特殊権限取得も維持）、通常ファイル一括処理時の親一覧取得を 0 回へ削減。
+- **【P3-02】再帰 CHMOD 中断時に「確認済み未処理件数」と「未走査フォルダ数」を厳密分離して表示 (`FtpTransferEngine.cs`, `MainForm.cs`, `MainWindow.cs`, `LocalizationManager.cs`, `lang/*.json`)**:
+  - `RemoteChmodResult.UnscannedDirectoryCount` および日英メッセージ `chmod.unscanned_dirs_note` を新設。
+  - 「ファイルのみ」で全ファイル適用後に未走査の空フォルダが残る中断ケースでも、確認済み未処理 `0` 件・未走査フォルダ `1` 件として正確に区別表示。
+- **【自動回帰テスト拡充】P2-01（事前チェックキャッシュ維持＋同一バッチ次項目での SetGID `2755` 変化検知）、P2-02（FTP・SFTP 双方のファイル↔フォルダ種別変化拒否）、P3-01（`MLST`＋FluentFTP 単項目 `LIST` で 32 ファイルの親一覧 0 回＋リンク検知）、P3-02（「ファイルのみ」中断時の `UnprocessedCount=0` / `UnscannedDirectoryCount=1` 分離）の 4 件の `[Fact]` テストを追加（計 463 実行ケース：3 OS Core 427 ケース ＋ Windows 36 ケース）**。
+
 ## [v1.1.33] - 2026-12-12 (CHMOD P2 全 4 件＋P3 1 件 全修正: FTP フォルダ同名子ファイル誤認解消・SFTP 親リンク差し替え検知＆末尾空白保持・FTP フォルダ一括の親一覧最適化・再帰中断の適用対象外除外)
 
 ### Fixed & Improved (P2: 全 4 件 ＋ P3: 1 件 完了)

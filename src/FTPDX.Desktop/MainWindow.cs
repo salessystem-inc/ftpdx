@@ -24,7 +24,7 @@ namespace FTPDX.Desktop;
 
 public sealed class MainWindow : Window
 {
-    private const string AppVersion = "1.1.33";
+    private const string AppVersion = "1.1.34";
 
     private readonly FtpTransferEngine _engine = new();
     private readonly AppSettings _settings;
@@ -2011,10 +2011,13 @@ public sealed class MainWindow : Window
                 string errNote = res.Errors.Count > 0
                     ? "\n\n" + string.Join("\n", res.Errors.Take(4))
                     : "";
+                string unscannedNote = res.UnscannedDirectoryCount > 0
+                    ? T("chmod.unscanned_dirs_note", res.UnscannedDirectoryCount)
+                    : "";
                 await DesktopDialogs.ShowMessageAsync(
                     this,
                     T("chmod.title"),
-                    T("chmod.canceled", res.SucceededCount, res.UncertainCount, res.FailedCount, res.UnprocessedCount) + skipNote + uncertainNote + errNote,
+                    T("chmod.canceled", res.SucceededCount, res.UncertainCount, res.FailedCount, res.UnprocessedCount) + unscannedNote + skipNote + uncertainNote + errNote,
                     _theme,
                     isError: true);
             }

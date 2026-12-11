@@ -1,3 +1,12 @@
+## [v1.1.34] - 2026-12-12 (All 2 P2 + 2 P3 CHMOD Fixes: Per-Target Live FTP Special-Bit Refresh, Live File/Directory Kind Verification on FTP & SFTP, MLST-Confirmed Single-File LIST & Separate Unscanned Directory Count)
+
+### Fixed & Improved
+- **[P2-01] Removed stale update-phase parent-listing reuse in FTP/FTPS CHMOD (`RemoteStorageClients.cs`)**: Kept `FtpChmodDirCache` for pre-check filtering only and always bypassed cache on directory/fallback update probes so mid-batch SetGID/Sticky changes (e.g. `2755`) on sibling items are never overwritten with stale `755`.
+- **[P2-02] Enforced live File-vs-Directory kind matching immediately before CHMOD on both FTP/FTPS and SFTP (`FtpTransferEngine.cs`, `RemoteStorageClients.cs`)**: Added `BuildTargetKindMismatchMessage()`, `FtpChmodProbeStatus.TypeMismatch`, and `SftpNonFollowingInspectStatus.TypeMismatch` so items swapped between file and directory mid-batch abort cleanly with path and reason instead of applying a file-only `644` mode to a directory.
+- **[P3-01] Eliminated extra parent `LIST` calls for normal FTP files via `MLST` non-directory confirmation (`RemoteStorageClients.cs`)**: Combined `GetObjectInfo` (`MLST`) with `MatchesFluentFtpConfirmedSingleFileListEntry()` so FluentFTP 52.1.0's `/file/file` single-file `LIST` path is safely accepted once `MLST` confirms `File` while preserving `LIST` symlink detection and same-named child-file safety.
+- **[P3-02] Separated `UnscannedDirectoryCount` from confirmed `UnprocessedCount` on recursive CHMOD cancellation (`FtpTransferEngine.cs`, `MainForm.cs`, `MainWindow.cs`, `LocalizationManager.cs`, `lang/*.json`)**: Added `RemoteChmodResult.UnscannedDirectoryCount` and `chmod.unscanned_dirs_note` so "Files only" cancellations accurately distinguish 0 confirmed unprocessed files from remaining unscanned folders.
+- **[Tests]** Added 4 `[Fact]` tests in `PlatformServicesTests.cs` covering P2-01, P2-02 (FTP & SFTP), P3-01, and P3-02 (463 total cases: 427 Core on 3 OSes + 36 Windows).
+
 ## [v1.1.33] - 2026-12-12 (All 4 P2 + 1 P3 CHMOD Fixes: Strict FTP Target Identity, SFTP Parent-Swap Detection & Trailing-Space Preservation, Bounded FTP Batch Directory Refresh & Scope-Aware Cancel Counting)
 
 ### Fixed & Improved

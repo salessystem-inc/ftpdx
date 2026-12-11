@@ -6274,52 +6274,64 @@ public sealed class PlatformServicesTests : IDisposable
     }
 
     [Fact]
-    public async Task FtpRemoteStorageClient_ProbeFtpSingleTargetFreshCore_Batch1000SiblingDirectoriesAvoidsQuadraticParentListings()
+    public async Task FtpRemoteStorageClient_ProbeFtpSingleTargetFreshCore_DetectsMidBatchSetGidChangeBetweenSiblingDirectoriesWhilePreCheckCachesParent()
     {
-        // P2-04 (v1.1.33):
-        // With 1,000 sibling directories under "/sites" and a pre-populated pre-check cache,
-        // ProbeFtpSingleTargetFreshCoreAsync MUST refresh once on transition from pre-check to update,
-        // then reuse the bounded fresh snapshot (default 256 uses / 2s TTL) so 1,000 folders issue ONLY 4 parent LISTs (not 1,000)!
-        var thousandDirs = Enumerable.Range(0, 1000)
-            .Select(i => new FluentFTP.FtpListItem
-            {
-                Name = $"dir_{i:D4}",
-                FullName = $"/sites/dir_{i:D4}",
-                Type = FluentFTP.FtpObjectType.Directory,
-                RawPermissions = "drwxr-xr-t",
-                Chmod = 1755
-            })
-            .ToArray();
-
+        // P2-01 (v1.1.34):
+        // 1) Pre-check phase (ProbeFtpEntryForChmodCoreAsync) caches "/sites" so 50 sibling pre-checks issue ONLY 1 parent LIST!
+        // 2) Update phase (ProbeFtpSingleTargetFreshCoreAsync) NEVER reuses a stale parent listing across sibling directories:
+        //    if dir_b gains SetGID (0755 -> 2755) right after dir_a is updated, dir_b MUST compute "2755" (NOT stale "755")!
+        bool dirBGainedSetGid = false;
         int parentListCalls = 0;
+
         Task<FluentFTP.FtpListItem[]> ListAsync(string path, FluentFTP.FtpListOption opt, CancellationToken _)
         {
             Assert.Equal("/sites", path);
             parentListCalls++;
-            return Task.FromResult(thousandDirs);
+            var list = new List<FluentFTP.FtpListItem>
+            {
+                new() { Name = "dir_a", FullName = "/sites/dir_a", Type = FluentFTP.FtpObjectType.Directory, RawPermissions = "drwxr-xr-x", Chmod = 755 },
+                new()
+                {
+                    Name = "dir_b",
+                    FullName = "/sites/dir_b",
+                    Type = FluentFTP.FtpObjectType.Directory,
+                    RawPermissions = dirBGainedSetGid ? "drwxr-sr-x" : "drwxr-xr-x",
+                    Chmod = dirBGainedSetGid ? 2755 : 755
+                }
+            };
+            for (int i = 0; i < 48; i++)
+            {
+                list.Add(new FluentFTP.FtpListItem { Name = $"dir_{i:D2}", FullName = $"/sites/dir_{i:D2}", Type = FluentFTP.FtpObjectType.Directory, RawPermissions = "drwxr-xr-x", Chmod = 755 });
+            }
+            return Task.FromResult(list.ToArray());
         }
 
         var cache = new FtpRemoteStorageClient.FtpChmodDirCache();
-        // Seed initial pre-check cache (1 call)
-        var pre = await FtpRemoteStorageClient.ProbeFtpEntryForChmodCoreAsync("/sites/dir_0000", ListAsync, CancellationToken.None, cache);
-        Assert.Equal(1, pre.LiveSpecialBits);
+        // Pre-check 50 siblings -> ONLY 1 parent LIST call!
+        for (int i = 0; i < 48; i++)
+        {
+            var pre = await FtpRemoteStorageClient.ProbeFtpEntryForChmodCoreAsync($"/sites/dir_{i:D2}", ListAsync, CancellationToken.None, cache);
+            Assert.Equal(FtpRemoteStorageClient.FtpChmodProbeStatus.RegularEntry, pre.Status);
+        }
+        var preA = await FtpRemoteStorageClient.ProbeFtpEntryForChmodCoreAsync("/sites/dir_a", ListAsync, CancellationToken.None, cache);
+        var preB = await FtpRemoteStorageClient.ProbeFtpEntryForChmodCoreAsync("/sites/dir_b", ListAsync, CancellationToken.None, cache);
+        Assert.Equal(0, preA.LiveSpecialBits);
+        Assert.Equal(0, preB.LiveSpecialBits);
         Assert.Equal(1, parentListCalls);
 
-        // Fresh update probes for all 1,000 sibling directories
-        for (int i = 0; i < 1000; i++)
-        {
-            var res = await FtpRemoteStorageClient.ProbeFtpSingleTargetFreshCoreAsync(
-                $"/sites/dir_{i:D4}",
-                ListAsync,
-                CancellationToken.None,
-                cache,
-                targetIsDirectory: true);
-            Assert.Equal(FtpRemoteStorageClient.FtpChmodProbeStatus.RegularEntry, res.Status);
-            Assert.Equal(1, res.LiveSpecialBits);
-        }
+        // Update dir_a -> fresh parent LIST sees 0
+        var freshA = await FtpRemoteStorageClient.ProbeFtpSingleTargetFreshCoreAsync("/sites/dir_a", ListAsync, CancellationToken.None, cache, targetIsDirectory: true);
+        Assert.Equal(FtpRemoteStorageClient.FtpChmodProbeStatus.RegularEntry, freshA.Status);
+        Assert.Equal(0, freshA.LiveSpecialBits);
 
-        // 1 initial pre-check + ceil(1000 / 256) = 4 fresh update snapshots = 5 total (NOT 1,001!)
-        Assert.Equal(5, parentListCalls);
+        // Mid-batch (immediately after dir_a, well within 1ms!): external process sets SetGID (2755) on dir_b!
+        dirBGainedSetGid = true;
+
+        // Update dir_b -> MUST fetch fresh parent LIST and preserve SetGID (2755, NOT stale 755)!
+        var freshB = await FtpRemoteStorageClient.ProbeFtpSingleTargetFreshCoreAsync("/sites/dir_b", ListAsync, CancellationToken.None, cache, targetIsDirectory: true);
+        Assert.Equal(FtpRemoteStorageClient.FtpChmodProbeStatus.RegularEntry, freshB.Status);
+        Assert.Equal(2, freshB.LiveSpecialBits);
+        Assert.Equal("2755", RemotePermissionHelper.ResolveFtpSiteChmodModeArg(new RemotePermissions(7, 5, 5), applySpecialBits: false, freshB.LiveSpecialBits, "/sites/dir_b"));
     }
 
     [Fact]
@@ -6379,6 +6391,244 @@ public sealed class PlatformServicesTests : IDisposable
         Assert.True(resAfterFirst.IsCanceled);
         Assert.Equal(1, resAfterFirst.SucceededCount);
         Assert.Equal(1, resAfterFirst.UnprocessedCount);
+    }
+
+    [Fact]
+    public async Task FtpRemoteStorageClient_ProbeFtpSingleTargetFreshCore_RejectsLiveFileToDirectoryAndDirectoryToFileTypeMismatch()
+    {
+        // P2-02 (v1.1.34): FTP/FTPS MUST verify live File vs Directory kind against targetIsDirectory before SITE CHMOD!
+        // 1) "Files only" expected file "/app/item" (targetIsDirectory=false), but server swapped it to a Directory -> TypeMismatch!
+        Task<FluentFTP.FtpListItem[]> ListFileSwappedToDir(string path, FluentFTP.FtpListOption opt, CancellationToken _)
+        {
+            if (path == "/app")
+            {
+                return Task.FromResult(new[]
+                {
+                    new FluentFTP.FtpListItem { Name = "item", FullName = "/app/item", Type = FluentFTP.FtpObjectType.Directory, RawPermissions = "drwxr-xr-x", Chmod = 755 }
+                });
+            }
+            return Task.FromResult(Array.Empty<FluentFTP.FtpListItem>());
+        }
+
+        var resFileToDir = await FtpRemoteStorageClient.ProbeFtpSingleTargetFreshCoreAsync(
+            "/app/item",
+            ListFileSwappedToDir,
+            CancellationToken.None,
+            cache: null,
+            targetIsDirectory: false,
+            probeMlstObjectTypeAsync: (_, _) => Task.FromResult<FluentFTP.FtpObjectType?>(FluentFTP.FtpObjectType.Directory));
+        Assert.Equal(FtpRemoteStorageClient.FtpChmodProbeStatus.TypeMismatch, resFileToDir.Status);
+        Assert.True(resFileToDir.IsDirectory);
+        Assert.Contains("/app/item", resFileToDir.ErrorMessage ?? "");
+
+        // 2) "Folders only" expected directory "/app/sub" (targetIsDirectory=true), but server swapped it to a File -> TypeMismatch!
+        Task<FluentFTP.FtpListItem[]> ListDirSwappedToFile(string path, FluentFTP.FtpListOption opt, CancellationToken _)
+        {
+            if (path == "/app")
+            {
+                return Task.FromResult(new[]
+                {
+                    new FluentFTP.FtpListItem { Name = "sub", FullName = "/app/sub", Type = FluentFTP.FtpObjectType.File, RawPermissions = "-rw-r--r--", Chmod = 644 }
+                });
+            }
+            return Task.FromResult(Array.Empty<FluentFTP.FtpListItem>());
+        }
+
+        var resDirToFile = await FtpRemoteStorageClient.ProbeFtpSingleTargetFreshCoreAsync(
+            "/app/sub",
+            ListDirSwappedToFile,
+            CancellationToken.None,
+            cache: null,
+            targetIsDirectory: true);
+        Assert.Equal(FtpRemoteStorageClient.FtpChmodProbeStatus.TypeMismatch, resDirToFile.Status);
+        Assert.False(resDirToFile.IsDirectory);
+        Assert.Contains("/app/sub", resDirToFile.ErrorMessage ?? "");
+    }
+
+    [Fact]
+    public async Task SftpRemoteStorageClient_InspectAndVerifyFreshTargetForChmodCore_RejectsLiveFileToDirectoryAndDirectoryToFileTypeMismatch()
+    {
+        // P2-02 (v1.1.34): SFTP MUST verify live IsDirectory against expectedIsDirectory right before SetAttributes!
+        Task<IReadOnlyList<(string Name, bool IsSymlink, bool IsDirectory, string Entry)>> ListDir(string dir, CancellationToken _)
+            => dir switch
+            {
+                "/" => Task.FromResult<IReadOnlyList<(string, bool, bool, string)>>(new[] { ("app", false, true, "dir:app") }),
+                "/app" => Task.FromResult<IReadOnlyList<(string, bool, bool, string)>>(new[]
+                {
+                    ("target_a", false, false, "file:a"),
+                    ("target_b", false, true, "dir:b")
+                }),
+                _ => Task.FromResult<IReadOnlyList<(string, bool, bool, string)>>(Array.Empty<(string, bool, bool, string)>())
+            };
+
+        // 1) Expected file (false), live GetAsync shows directory (true) -> TypeMismatch!
+        var (st1, entry1, err1) = await SftpRemoteStorageClient.InspectAndVerifyFreshTargetForChmodCoreAsync(
+            "/app/target_a",
+            ListDir,
+            (p, _) => Task.FromResult((true, false, true, "/app/target_a", (string?)"live_dir")),
+            CancellationToken.None,
+            dirCache: null,
+            expectedIsDirectory: false);
+        Assert.Equal(SftpRemoteStorageClient.SftpNonFollowingInspectStatus.TypeMismatch, st1);
+        Assert.Null(entry1);
+        Assert.Contains("/app/target_a", err1 ?? "");
+
+        // 2) Expected directory (true), live GetAsync shows file (false) -> TypeMismatch!
+        var (st2, entry2, err2) = await SftpRemoteStorageClient.InspectAndVerifyFreshTargetForChmodCoreAsync(
+            "/app/target_b",
+            ListDir,
+            (p, _) => Task.FromResult((true, false, false, "/app/target_b", (string?)"live_file")),
+            CancellationToken.None,
+            dirCache: null,
+            expectedIsDirectory: true);
+        Assert.Equal(SftpRemoteStorageClient.SftpNonFollowingInspectStatus.TypeMismatch, st2);
+        Assert.Null(entry2);
+        Assert.Contains("/app/target_b", err2 ?? "");
+
+        // 3) Matching kind (false == false) -> RegularEntry!
+        var (stOk, entryOk, errOk) = await SftpRemoteStorageClient.InspectAndVerifyFreshTargetForChmodCoreAsync(
+            "/app/target_a",
+            ListDir,
+            (p, _) => Task.FromResult((true, false, false, "/app/target_a", (string?)"live_file_ok")),
+            CancellationToken.None,
+            dirCache: null,
+            expectedIsDirectory: false);
+        Assert.Equal(SftpRemoteStorageClient.SftpNonFollowingInspectStatus.RegularEntry, stOk);
+        Assert.Equal("live_file_ok", entryOk);
+        Assert.Null(errOk);
+    }
+
+    [Fact]
+    public async Task FtpRemoteStorageClient_ProbeFtpSingleTargetFreshCore_AcceptsFluentFtpSingleFileListWithMlstConfirmationWithoutParentList()
+    {
+        // P3-01 (v1.1.34):
+        // Simulate FluentFTP 52.1.0 + pyftpdlib 2.1.0 behavior on 32 normal files:
+        // - MLST confirms type=File (not a directory!)
+        // - Single-item LIST "/dir/f00.txt" returns Name="f00.txt", FullName="/dir/f00.txt/f00.txt"
+        // -> MUST succeed directly with ZERO parent directory LIST calls, while STILL rejecting a symlink returned by LIST!
+        var listPathsCalled = new List<string>();
+        Task<FluentFTP.FtpListItem[]> FakeListAsync(string path, FluentFTP.FtpListOption opt, CancellationToken _)
+        {
+            listPathsCalled.Add(path);
+            if (path == "/dir/sym_as_file.txt")
+            {
+                return Task.FromResult(new[]
+                {
+                    new FluentFTP.FtpListItem
+                    {
+                        Name = "sym_as_file.txt",
+                        FullName = "/dir/sym_as_file.txt/sym_as_file.txt",
+                        Type = FluentFTP.FtpObjectType.Link,
+                        RawPermissions = "lrwxrwxrwx"
+                    }
+                });
+            }
+            string leaf = path[(path.LastIndexOf('/') + 1)..];
+            return Task.FromResult(new[]
+            {
+                new FluentFTP.FtpListItem
+                {
+                    Name = leaf,
+                    FullName = path + "/" + leaf, // FluentFTP 52.1.0 FtpListParser behavior
+                    Type = FluentFTP.FtpObjectType.File,
+                    RawPermissions = "-rwsr-xr-x",
+                    Chmod = 4755
+                }
+            });
+        }
+
+        for (int i = 0; i < 32; i++)
+        {
+            string fPath = $"/dir/file_{i:D2}.txt";
+            var res = await FtpRemoteStorageClient.ProbeFtpSingleTargetFreshCoreAsync(
+                fPath,
+                FakeListAsync,
+                CancellationToken.None,
+                cache: null,
+                targetIsDirectory: false,
+                probeMlstObjectTypeAsync: (_, _) => Task.FromResult<FluentFTP.FtpObjectType?>(FluentFTP.FtpObjectType.File));
+            Assert.Equal(FtpRemoteStorageClient.FtpChmodProbeStatus.RegularEntry, res.Status);
+            Assert.False(res.IsDirectory);
+            Assert.Equal(4, res.LiveSpecialBits); // live SetUID extracted directly from single-item LIST!
+        }
+
+        // ZERO parent "/dir" LIST calls across all 32 files!
+        Assert.Equal(32, listPathsCalled.Count);
+        Assert.DoesNotContain("/dir", listPathsCalled);
+
+        // Even if MLST followed a symlink and reported File, single-item LIST catches lrwxrwxrwx -> SymbolicLink!
+        var symRes = await FtpRemoteStorageClient.ProbeFtpSingleTargetFreshCoreAsync(
+            "/dir/sym_as_file.txt",
+            FakeListAsync,
+            CancellationToken.None,
+            cache: null,
+            targetIsDirectory: false,
+            probeMlstObjectTypeAsync: (_, _) => Task.FromResult<FluentFTP.FtpObjectType?>(FluentFTP.FtpObjectType.File));
+        Assert.Equal(FtpRemoteStorageClient.FtpChmodProbeStatus.SymbolicLink, symRes.Status);
+    }
+
+    [Fact]
+    public async Task FtpTransferEngine_ChangePermissionsCore_FilesOnlyCancelWithRemainingEmptySubdir_SeparatesConfirmedUnprocessedFromUnscannedDirs()
+    {
+        // P3-02 (v1.1.34):
+        // Under "Files only" (applyToFiles=true, applyToDirectories=false) on "/app" with 2 files + 1 unscanned empty subdir:
+        // 1) Canceled right after BOTH files complete -> Confirmed UnprocessedCount MUST be 0, UnscannedDirectoryCount MUST be 1!
+        // 2) Canceled right after 1st file completes -> Confirmed UnprocessedCount MUST be 1 (b.txt), UnscannedDirectoryCount MUST be 1 (empty_sub)!
+        var tree = new Dictionary<string, FluentFTP.FtpListItem[]>(StringComparer.Ordinal)
+        {
+            ["/app"] = new[]
+            {
+                new FluentFTP.FtpListItem { Name = "a.txt", FullName = "/app/a.txt", Type = FluentFTP.FtpObjectType.File },
+                new FluentFTP.FtpListItem { Name = "b.txt", FullName = "/app/b.txt", Type = FluentFTP.FtpObjectType.File },
+                new FluentFTP.FtpListItem { Name = "empty_sub", FullName = "/app/empty_sub", Type = FluentFTP.FtpObjectType.Directory }
+            },
+            ["/app/empty_sub"] = Array.Empty<FluentFTP.FtpListItem>()
+        };
+        var target = new[] { new RemoteSelectionTarget("/app", "app", IsDirectory: true, Size: 0) };
+
+        // Case 1: cancel after both files finish, before scanning empty_sub
+        using var ctsAfterBoth = new CancellationTokenSource();
+        int done1 = 0;
+        var resBoth = await FtpTransferEngine.ChangePermissionsCoreAsync(
+            target,
+            decimalOctalMode: 644,
+            recursive: true,
+            applyToFiles: true,
+            applyToDirectories: false,
+            listDirectoryAsync: (d, _) => Task.FromResult(tree.GetValueOrDefault(d, Array.Empty<FluentFTP.FtpListItem>())),
+            setPermissionsAsync: (_, _, _, _) =>
+            {
+                if (++done1 == 2) ctsAfterBoth.Cancel();
+                return Task.CompletedTask;
+            },
+            log: null,
+            ctsAfterBoth.Token);
+        Assert.True(resBoth.IsCanceled);
+        Assert.Equal(2, resBoth.SucceededCount);
+        Assert.Equal(0, resBoth.UnprocessedCount);
+        Assert.Equal(1, resBoth.UnscannedDirectoryCount);
+
+        // Case 2: cancel after 1st file finishes -> 1 confirmed file (b.txt) + 1 unscanned dir (empty_sub)
+        using var ctsAfterFirst = new CancellationTokenSource();
+        int done2 = 0;
+        var resFirst = await FtpTransferEngine.ChangePermissionsCoreAsync(
+            target,
+            decimalOctalMode: 644,
+            recursive: true,
+            applyToFiles: true,
+            applyToDirectories: false,
+            listDirectoryAsync: (d, _) => Task.FromResult(tree.GetValueOrDefault(d, Array.Empty<FluentFTP.FtpListItem>())),
+            setPermissionsAsync: (_, _, _, _) =>
+            {
+                if (++done2 == 1) ctsAfterFirst.Cancel();
+                return Task.CompletedTask;
+            },
+            log: null,
+            ctsAfterFirst.Token);
+        Assert.True(resFirst.IsCanceled);
+        Assert.Equal(1, resFirst.SucceededCount);
+        Assert.Equal(1, resFirst.UnprocessedCount);
+        Assert.Equal(1, resFirst.UnscannedDirectoryCount);
     }
 }
 
