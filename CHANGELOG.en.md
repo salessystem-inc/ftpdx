@@ -1,3 +1,14 @@
+## [v1.1.32] - 2026-12-12 (All 4 CHMOD P2 Fixes: Fresh Per-Target Pre-Update Verification, Transient SFTP Error Recovery, Post-Reconnect Cache Renewal & Uncertain In-Flight Cancel Reporting)
+
+### Fixed & Improved
+- **[P2-01] Added fresh per-target type & special-bit verification immediately before CHMOD while maintaining $O(N)$ parent-listing efficiency (`RemoteStorageClients.cs`)**:
+  - **FTP/FTPS**: Added `ProbeFtpSingleTargetFreshCoreAsync()` probing single-item `LIST` first (falling back to cache-bypassed parent `LIST` for directories or unsupported servers) so mid-batch sticky-bit additions and symlink swaps are never missed.
+  - **SFTP**: Added `InspectAndVerifyFreshTargetForChmodCoreAsync()` keeping ancestor `READDIR` checks cached while querying live single-item attributes + canonical path verification immediately before `SetAttributes` to preserve mid-batch special-bit changes and block symlink swaps.
+- **[P2-02] Stopped caching transient directory listing failures and fixed SFTP `CommunicationError` exception classification (`RemoteStorageClients.cs`)**: Cached only successful listings and ensured `CommunicationError` throws `IOException` instead of `RemoteProtocolRejectionException("550")` so automatic reconnect & retry recovers subsequent items cleanly.
+- **[P2-03] Renewed CHMOD operation caches on newly created clients after reconnect (`FtpTransferEngine.cs`, `RemoteStorageClients.cs`)**: Updated `ChangePermissionsAsync` to dispose the old scope and call `BeginChmodOperationScope()` on the reconnected client (and made `ResetChmodOperationScopeCache()` lazily initialize missing caches).
+- **[P2-04] Distinguished in-flight canceled CHMOD items ("Uncertain") from pre-dispatch canceled items ("Unprocessed") (`FtpTransferEngine.cs`, `RemoteStorageClients.cs`, `MainForm.cs`, `MainWindow.cs`, `LocalizationManager.cs`, `lang/*.json`)**: Added `RemoteChmodCanceledBeforeDispatchException`, `RemoteChmodDispatchUncertainException`, and `RemoteChmodResult.UncertainCount` / `UncertainPaths`, surfaced clearly in both WinForms and Avalonia cancellation dialogs.
+- **[Tests]** Added 5 `[Fact]` tests in `PlatformServicesTests.cs` covering P2-01 through P2-04 (454 total cases: 418 Core on 3 OSes + 36 Windows).
+
 ## [v1.1.31] - 2026-12-12 (All 4 CHMOD P2 Fixes: Flagless LIST Symlink & Live Special-Bit Verification, Distinct SFTP Inspection Error Reporting, O(1) Scoped Batch Cache & Cancel Support)
 
 ### Fixed & Improved

@@ -57,6 +57,32 @@ public sealed class RemoteSymlinkSkippedException : Exception
     }
 }
 
+/// <summary>
+/// P2-04 (v1.1.32): CHMOD 変更コマンドをサーバーへ送信する「前」の検証段階で中断されたことを表す例外。
+/// </summary>
+internal sealed class RemoteChmodCanceledBeforeDispatchException : OperationCanceledException
+{
+    public string RemotePath { get; }
+    public RemoteChmodCanceledBeforeDispatchException(string remotePath, Exception? inner = null)
+        : base($"送信前に中断されました: {remotePath}", inner)
+    {
+        RemotePath = remotePath;
+    }
+}
+
+/// <summary>
+/// P2-04 (v1.1.32): CHMOD 変更コマンドの送信開始後・応答確定前に中断され、サーバー側の適用結果が未確認であることを表す例外。
+/// </summary>
+internal sealed class RemoteChmodDispatchUncertainException : OperationCanceledException
+{
+    public string RemotePath { get; }
+    public RemoteChmodDispatchUncertainException(string remotePath, Exception? inner = null)
+        : base($"変更要求送信後の応答待ち中に中断されたため結果未確認です: {remotePath}", inner)
+    {
+        RemotePath = remotePath;
+    }
+}
+
 public readonly record struct RemotePermissions(int Owner, int Group, int Others, int Special = 0)
 {
     public bool SetUid => (Special & 4) != 0;
@@ -97,7 +123,9 @@ public sealed record RemoteChmodResult(
     int SkippedSymlinkCount,
     List<string> Errors,
     bool IsCanceled = false,
-    int UnprocessedCount = 0);
+    int UnprocessedCount = 0,
+    int UncertainCount = 0,
+    List<string>? UncertainPaths = null);
 
 /// <summary>
 /// v1.1.27 / v1.1.29: サーバー側ファイルの UNIX パーミッション (000〜777 / 特殊権限付き 0000〜7777) の解析・書式化・妥当性検証を担う共通ヘルパー。
@@ -7196,78 +7224,93 @@ public class FtpTransferEngine : IAsyncDisposable
                 throw new NotSupportedException("現在の接続プロトコル（WebDAV / Amazon S3 等）は UNIX パーミッション変更 (CHMOD) に対応していません。");
             }
 
-            // P2-04 (v1.1.31): 同一 CHMOD 操作内での親ディレクトリ一覧を O(1) キャッシュするスコープを開始し、
-            // 1,000 ファイル一括処理でも親一覧の重複取得 (O(N^2)) を完全に解消する。
-            using var chmodScope = _browseClient.BeginChmodOperationScope();
-            return await ChangePermissionsCoreAsync(
-                targets,
-                perms.DecimalOctalMode,
-                recursive,
-                applyToFiles,
-                applyToDirectories,
-                listDirectoryAsync: async (dirPath, token) =>
+            // P2-03 (v1.1.32) / P2-04 (v1.1.31): 同一 CHMOD 操作内での親・祖先ディレクトリ一覧キャッシュを管理し、
+            // 再接続でクライアントが作り直された場合も旧キャッシュを破棄して新クライアント上で必ずキャッシュを再開する。
+            IDisposable? chmodScope = _browseClient.BeginChmodOperationScope();
+            async Task ReconnectAndRenewChmodScopeAsync(CancellationToken token)
+            {
+                try { chmodScope?.Dispose(); } catch { }
+                chmodScope = null;
+                await reconnect(token);
+                if (_browseClient != null)
                 {
-                    try
+                    chmodScope = _browseClient.BeginChmodOperationScope();
+                }
+            }
+
+            try
+            {
+                return await ChangePermissionsCoreAsync(
+                    targets,
+                    perms.DecimalOctalMode,
+                    recursive,
+                    applyToFiles,
+                    applyToDirectories,
+                    listDirectoryAsync: async (dirPath, token) =>
                     {
-                        // P2-03 (v1.1.29): FTP の 550 権限拒否が空配列へ吸収されないよう厳密応答検証付き一覧取得を使用
-                        return await _browseClient!.GetListingStrictAsync(dirPath, FtpListOption.Auto, token);
-                    }
-                    catch (OperationCanceledException) when (token.IsCancellationRequested)
+                        try
+                        {
+                            // P2-03 (v1.1.29): FTP の 550 権限拒否が空配列へ吸収されないよう厳密応答検証付き一覧取得を使用
+                            return await _browseClient!.GetListingStrictAsync(dirPath, FtpListOption.Auto, token);
+                        }
+                        catch (OperationCanceledException) when (token.IsCancellationRequested)
+                        {
+                            throw;
+                        }
+                        catch (Exception ex) when (!IsFtpProtocolRejection(ex))
+                        {
+                            await ReconnectAndRenewChmodScopeAsync(token);
+                            return await _browseClient!.GetListingStrictAsync(dirPath, FtpListOption.Auto, token);
+                        }
+                    },
+                    setPermissionsAsync: async (remotePath, mode, knownSpecial, token) =>
                     {
-                        throw;
-                    }
-                    catch (Exception ex) when (!IsFtpProtocolRejection(ex))
+                        try
+                        {
+                            await _browseClient!.SetPermissionsAsync(remotePath, mode, applySpecialBits, token, knownSpecial);
+                        }
+                        catch (OperationCanceledException) when (token.IsCancellationRequested)
+                        {
+                            throw;
+                        }
+                        catch (RemoteSymlinkSkippedException)
+                        {
+                            throw;
+                        }
+                        catch (InvalidOperationException)
+                        {
+                            throw;
+                        }
+                        catch (Exception ex) when (!IsFtpProtocolRejection(ex) && ex is not NotSupportedException)
+                        {
+                            await ReconnectAndRenewChmodScopeAsync(token);
+                            await _browseClient!.SetPermissionsAsync(remotePath, mode, applySpecialBits, token, knownSpecial);
+                        }
+                    },
+                    log,
+                    ct,
+                    checkIsSymlinkAsync: async (remotePath, token) =>
                     {
-                        await reconnect(token);
-                        _browseClient!.ResetChmodOperationScopeCache();
-                        return await _browseClient!.GetListingStrictAsync(dirPath, FtpListOption.Auto, token);
-                    }
-                },
-                setPermissionsAsync: async (remotePath, mode, knownSpecial, token) =>
-                {
-                    try
-                    {
-                        await _browseClient!.SetPermissionsAsync(remotePath, mode, applySpecialBits, token, knownSpecial);
-                    }
-                    catch (OperationCanceledException) when (token.IsCancellationRequested)
-                    {
-                        throw;
-                    }
-                    catch (RemoteSymlinkSkippedException)
-                    {
-                        throw;
-                    }
-                    catch (InvalidOperationException)
-                    {
-                        throw;
-                    }
-                    catch (Exception ex) when (!IsFtpProtocolRejection(ex) && ex is not NotSupportedException)
-                    {
-                        await reconnect(token);
-                        _browseClient!.ResetChmodOperationScopeCache();
-                        await _browseClient!.SetPermissionsAsync(remotePath, mode, applySpecialBits, token, knownSpecial);
-                    }
-                },
-                log,
-                ct,
-                checkIsSymlinkAsync: async (remotePath, token) =>
-                {
-                    try
-                    {
-                        return await _browseClient!.IsSymbolicLinkAsync(remotePath, token);
-                    }
-                    catch (OperationCanceledException) when (token.IsCancellationRequested)
-                    {
-                        throw;
-                    }
-                    catch (Exception ex) when (!IsFtpProtocolRejection(ex))
-                    {
-                        await reconnect(token);
-                        _browseClient!.ResetChmodOperationScopeCache();
-                        return await _browseClient!.IsSymbolicLinkAsync(remotePath, token);
-                    }
-                },
-                applySpecialBits: applySpecialBits);
+                        try
+                        {
+                            return await _browseClient!.IsSymbolicLinkAsync(remotePath, token);
+                        }
+                        catch (OperationCanceledException) when (token.IsCancellationRequested)
+                        {
+                            throw;
+                        }
+                        catch (Exception ex) when (!IsFtpProtocolRejection(ex))
+                        {
+                            await ReconnectAndRenewChmodScopeAsync(token);
+                            return await _browseClient!.IsSymbolicLinkAsync(remotePath, token);
+                        }
+                    },
+                    applySpecialBits: applySpecialBits);
+            }
+            finally
+            {
+                try { chmodScope?.Dispose(); } catch { }
+            }
         }, ct);
     }
 
@@ -7326,6 +7369,8 @@ public class FtpTransferEngine : IAsyncDisposable
         int skippedSymlinks = 0;
         bool isCanceled = false;
         int unprocessedCount = 0;
+        int uncertainCount = 0;
+        var uncertainPaths = new List<string>();
         var errors = new List<string>();
         var appliedPaths = new HashSet<string>(StringComparer.Ordinal);
         var visitedDirs = new HashSet<string>(StringComparer.Ordinal);
@@ -7341,6 +7386,8 @@ public class FtpTransferEngine : IAsyncDisposable
 
             try
             {
+                ct.ThrowIfCancellationRequested();
+
                 // P2-04 (v1.1.29): 適用直前にシンボリックリンクでないことを再確認（SFTP OpenSSH のリンク先誤変更を防止）
                 if (verifySymlinkBeforeApply && checkIsSymlinkAsync != null && await checkIsSymlinkAsync(path, ct))
                 {
@@ -7349,7 +7396,33 @@ public class FtpTransferEngine : IAsyncDisposable
                     return false;
                 }
 
-                await setPermissionsAsync(path, perms.DecimalOctalMode, knownSpecialBits, ct);
+                ct.ThrowIfCancellationRequested();
+                try
+                {
+                    await setPermissionsAsync(path, perms.DecimalOctalMode, knownSpecialBits, ct);
+                }
+                catch (RemoteChmodCanceledBeforeDispatchException)
+                {
+                    // 送信前のプローブ／検証中に中断されたため「未処理」扱い（結果未確認には入れない）
+                    appliedPaths.Remove(path);
+                    throw;
+                }
+                catch (RemoteChmodDispatchUncertainException uncertainEx)
+                {
+                    uncertainCount++;
+                    uncertainPaths.Add(uncertainEx.RemotePath);
+                    log?.Invoke($"[CHMOD Uncertain] 応答確認前に中断されたため適用結果が未確認です: {uncertainEx.RemotePath}");
+                    throw;
+                }
+                catch (OperationCanceledException oce) when (ct.IsCancellationRequested)
+                {
+                    // setPermissionsAsync 呼び出し後の中断は送信済み・応答未確認の可能性があるため結果未確認へ分類
+                    uncertainCount++;
+                    uncertainPaths.Add(path);
+                    log?.Invoke($"[CHMOD Uncertain] 応答確認前に中断されたため適用結果が未確認です: {path}");
+                    throw new RemoteChmodDispatchUncertainException(path, oce);
+                }
+
                 succeeded++;
                 string displayMode = applySpecialBits ? perms.FourDigitOctalText : perms.BasicOctalText;
                 log?.Invoke($"[CHMOD] {displayMode} -> {path}");
@@ -7361,8 +7434,17 @@ public class FtpTransferEngine : IAsyncDisposable
                 log?.Invoke($"[CHMOD Skip Symlink] {path}");
                 return false;
             }
+            catch (RemoteChmodDispatchUncertainException)
+            {
+                throw;
+            }
+            catch (RemoteChmodCanceledBeforeDispatchException)
+            {
+                throw;
+            }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
+                appliedPaths.Remove(path);
                 throw;
             }
             catch (Exception ex)
@@ -7383,12 +7465,30 @@ public class FtpTransferEngine : IAsyncDisposable
 
             while (stack.Count > 0)
             {
-                ct.ThrowIfCancellationRequested();
+                if (ct.IsCancellationRequested)
+                {
+                    unprocessedCount += stack.Count;
+                    throw new RemoteChmodCanceledBeforeDispatchException(stack.Peek().Dir);
+                }
+
                 var (dir, dirKnownSpecial, expanded) = stack.Pop();
 
                 if (expanded)
                 {
-                    await ApplySingleAsync(dir, isDir: true, dirKnownSpecial, verifySymlinkBeforeApply: false);
+                    try
+                    {
+                        await ApplySingleAsync(dir, isDir: true, dirKnownSpecial, verifySymlinkBeforeApply: false);
+                    }
+                    catch (RemoteChmodDispatchUncertainException)
+                    {
+                        unprocessedCount += stack.Count;
+                        throw;
+                    }
+                    catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                    {
+                        unprocessedCount += stack.Count + 1;
+                        throw;
+                    }
                     continue;
                 }
 
@@ -7406,6 +7506,7 @@ public class FtpTransferEngine : IAsyncDisposable
                     }
                     catch (OperationCanceledException) when (ct.IsCancellationRequested)
                     {
+                        unprocessedCount += stack.Count + 1;
                         throw;
                     }
                     catch (Exception ex)
@@ -7424,6 +7525,7 @@ public class FtpTransferEngine : IAsyncDisposable
                 }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested)
                 {
+                    unprocessedCount += stack.Count + 1;
                     throw;
                 }
                 catch (Exception listEx)
@@ -7432,7 +7534,21 @@ public class FtpTransferEngine : IAsyncDisposable
                     bool canUnlockAndRetry = applyToDirectories && (perms.Owner & 5) == 5 && !appliedPaths.Contains(dir);
                     if (canUnlockAndRetry)
                     {
-                        bool unlocked = await ApplySingleAsync(dir, isDir: true, dirKnownSpecial, verifySymlinkBeforeApply: false);
+                        bool unlocked;
+                        try
+                        {
+                            unlocked = await ApplySingleAsync(dir, isDir: true, dirKnownSpecial, verifySymlinkBeforeApply: false);
+                        }
+                        catch (RemoteChmodDispatchUncertainException)
+                        {
+                            unprocessedCount += stack.Count;
+                            throw;
+                        }
+                        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                        {
+                            unprocessedCount += stack.Count + 1;
+                            throw;
+                        }
                         if (unlocked)
                         {
                             try
@@ -7441,6 +7557,7 @@ public class FtpTransferEngine : IAsyncDisposable
                             }
                             catch (OperationCanceledException) when (ct.IsCancellationRequested)
                             {
+                                unprocessedCount += stack.Count + 1;
                                 throw;
                             }
                             catch (Exception retryEx)
@@ -7469,9 +7586,14 @@ public class FtpTransferEngine : IAsyncDisposable
                 stack.Push((dir, dirKnownSpecial, true));
 
                 var childDirs = new List<(string Path, int? KnownSpecial)>();
+                var childFiles = new List<(string Path, int? KnownSpecial)>();
                 foreach (var child in children)
                 {
-                    ct.ThrowIfCancellationRequested();
+                    if (ct.IsCancellationRequested)
+                    {
+                        unprocessedCount += stack.Count + childDirs.Count + childFiles.Count;
+                        throw new RemoteChmodCanceledBeforeDispatchException(dir);
+                    }
                     if (child == null || child.Name is "." or "..") continue;
 
                     string childPath = string.IsNullOrWhiteSpace(child.FullName)
@@ -7510,7 +7632,25 @@ public class FtpTransferEngine : IAsyncDisposable
                     }
                     else
                     {
-                        await ApplySingleAsync(childPath, isDir: false, childSpecial, verifySymlinkBeforeApply: false);
+                        childFiles.Add((childPath, childSpecial));
+                    }
+                }
+
+                for (int i = 0; i < childFiles.Count; i++)
+                {
+                    try
+                    {
+                        await ApplySingleAsync(childFiles[i].Path, isDir: false, childFiles[i].KnownSpecial, verifySymlinkBeforeApply: false);
+                    }
+                    catch (RemoteChmodDispatchUncertainException)
+                    {
+                        unprocessedCount += (childFiles.Count - i - 1) + childDirs.Count + stack.Count;
+                        throw;
+                    }
+                    catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                    {
+                        unprocessedCount += (childFiles.Count - i) + childDirs.Count + stack.Count;
+                        throw;
                     }
                 }
 
@@ -7527,11 +7667,12 @@ public class FtpTransferEngine : IAsyncDisposable
             {
                 isCanceled = true;
                 unprocessedCount += targets.Count - targetIdx;
-                log?.Invoke($"[CHMOD Canceled] ユーザー操作により中断しました (適用済み: {succeeded}, 未処理: {unprocessedCount})");
+                log?.Invoke($"[CHMOD Canceled] ユーザー操作により中断しました (適用済み: {succeeded}, 結果未確認: {uncertainCount}, 未処理: {unprocessedCount})");
                 break;
             }
 
             var t = targets[targetIdx];
+            bool enteredRecursiveWalk = false;
             try
             {
                 string exact;
@@ -7592,6 +7733,7 @@ public class FtpTransferEngine : IAsyncDisposable
                 }
                 else if (t.IsDirectory)
                 {
+                    enteredRecursiveWalk = true;
                     await ProcessDirectoryPostOrderAsync(exact, t.KnownSpecialBits);
                 }
                 else
@@ -7599,16 +7741,32 @@ public class FtpTransferEngine : IAsyncDisposable
                     await ApplySingleAsync(exact, isDir: false, t.KnownSpecialBits, verifySymlinkBeforeApply: false);
                 }
             }
+            catch (RemoteChmodDispatchUncertainException)
+            {
+                // P2-04 (v1.1.32): 現在実行中だった項目は uncertainCount へ計上済みのため、残りの未着手項目のみを未処理へ加算する
+                isCanceled = true;
+                unprocessedCount += Math.Max(0, targets.Count - targetIdx - 1);
+                log?.Invoke($"[CHMOD Canceled] ユーザー操作により中断しました (適用済み: {succeeded}, 結果未確認: {uncertainCount}, 未処理: {unprocessedCount})");
+                break;
+            }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
                 isCanceled = true;
-                unprocessedCount += Math.Max(1, targets.Count - targetIdx);
-                log?.Invoke($"[CHMOD Canceled] ユーザー操作により中断しました (適用済み: {succeeded}, 未処理: {unprocessedCount} 件以上)");
+                if (enteredRecursiveWalk)
+                {
+                    // 再帰走査内の残件は ProcessDirectoryPostOrderAsync で既に加算済みなので、残りのトップレベル対象のみ加算
+                    unprocessedCount += Math.Max(0, targets.Count - targetIdx - 1);
+                }
+                else
+                {
+                    unprocessedCount += Math.Max(1, targets.Count - targetIdx);
+                }
+                log?.Invoke($"[CHMOD Canceled] ユーザー操作により中断しました (適用済み: {succeeded}, 結果未確認: {uncertainCount}, 未処理: {unprocessedCount})");
                 break;
             }
         }
 
-        return new RemoteChmodResult(succeeded, failed, skippedSymlinks, errors, isCanceled, unprocessedCount);
+        return new RemoteChmodResult(succeeded, failed, skippedSymlinks, errors, isCanceled, unprocessedCount, uncertainCount, uncertainPaths);
     }
 
     /// <summary>

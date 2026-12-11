@@ -5849,5 +5849,311 @@ public sealed class PlatformServicesTests : IDisposable
         Assert.Equal(7, res.UnprocessedCount);
         Assert.Equal(3, applied.Count);
     }
+
+    [Fact]
+    public async Task FtpRemoteStorageClient_ProbeFtpSingleTargetFreshCore_DetectsLiveStickyBitAndSymlinkChangesDespiteStaleCache()
+    {
+        // P2-01 (v1.1.32):
+        // Even if the parent cache initially saw "/dir/item.sh" as 0755 (Special=0) and "/dir/shared" as 0755 (Special=0),
+        // when another session adds sticky bit (1755) or replaces a file with a symlink mid-batch,
+        // ProbeFtpSingleTargetFreshCoreAsync MUST observe the live server state (NOT the stale initial cache)!
+        var cache = new FtpRemoteStorageClient.FtpChmodDirCache();
+        bool serverMutated = false;
+        var listPathsCalled = new List<string>();
+
+        Task<FluentFTP.FtpListItem[]> FakeListAsync(string targetPath, FluentFTP.FtpListOption opt, CancellationToken _)
+        {
+            listPathsCalled.Add(targetPath);
+            if (targetPath == "/dir/item.sh")
+            {
+                // Single-item LIST returns 1 fresh row with live sticky bit (1755)!
+                return Task.FromResult(new[]
+                {
+                    new FluentFTP.FtpListItem
+                    {
+                        Name = "item.sh",
+                        FullName = "/dir/item.sh",
+                        Type = FluentFTP.FtpObjectType.File,
+                        RawPermissions = serverMutated ? "-rwxr-xr-t" : "-rwxr-xr-x",
+                        Chmod = serverMutated ? 1755 : 755
+                    }
+                });
+            }
+            if (targetPath == "/dir/swapped.txt")
+            {
+                // Single-item LIST shows target was replaced by a symlink!
+                return Task.FromResult(new[]
+                {
+                    new FluentFTP.FtpListItem
+                    {
+                        Name = "swapped.txt",
+                        FullName = "/dir/swapped.txt",
+                        Type = FluentFTP.FtpObjectType.Link,
+                        RawPermissions = "lrwxrwxrwx"
+                    }
+                });
+            }
+            if (targetPath == "/dir")
+            {
+                return Task.FromResult(new[]
+                {
+                    new FluentFTP.FtpListItem { Name = "item.sh", Type = FluentFTP.FtpObjectType.File, RawPermissions = "-rwxr-xr-x", Chmod = 755 },
+                    new FluentFTP.FtpListItem { Name = "swapped.txt", Type = FluentFTP.FtpObjectType.File, RawPermissions = "-rw-r--r--", Chmod = 644 },
+                    new FluentFTP.FtpListItem
+                    {
+                        Name = "shared",
+                        Type = FluentFTP.FtpObjectType.Directory,
+                        RawPermissions = serverMutated ? "drwxrwxrwt" : "drwxr-xr-x",
+                        Chmod = serverMutated ? 1777 : 755
+                    }
+                });
+            }
+            return Task.FromResult(Array.Empty<FluentFTP.FtpListItem>());
+        }
+
+        // Seed parent cache before mutation (simulating initial batch pre-check)
+        var initialItem = await FtpRemoteStorageClient.ProbeFtpEntryForChmodCoreAsync("/dir/item.sh", FakeListAsync, CancellationToken.None, cache);
+        Assert.Equal(0, initialItem.LiveSpecialBits);
+        var initialDir = await FtpRemoteStorageClient.ProbeFtpEntryForChmodCoreAsync("/dir/shared", FakeListAsync, CancellationToken.None, cache);
+        Assert.Equal(0, initialDir.LiveSpecialBits);
+        Assert.Single(listPathsCalled); // only "/dir"
+
+        // Mid-batch external mutation on server!
+        serverMutated = true;
+
+        // 1) File: single-item LIST detects live sticky bit (1) -> preserving mode computes "1755", NOT stale "755"!
+        var freshFile = await FtpRemoteStorageClient.ProbeFtpSingleTargetFreshCoreAsync("/dir/item.sh", FakeListAsync, CancellationToken.None, cache);
+        Assert.Equal(FtpRemoteStorageClient.FtpChmodProbeStatus.RegularEntry, freshFile.Status);
+        Assert.Equal(1, freshFile.LiveSpecialBits);
+        Assert.Equal("1755", RemotePermissionHelper.ResolveFtpSiteChmodModeArg(new RemotePermissions(7, 5, 5), applySpecialBits: false, freshFile.LiveSpecialBits, "/dir/item.sh"));
+
+        // 2) Swapped symlink: single-item LIST detects SymbolicLink despite cached RegularEntry!
+        var freshSym = await FtpRemoteStorageClient.ProbeFtpSingleTargetFreshCoreAsync("/dir/swapped.txt", FakeListAsync, CancellationToken.None, cache);
+        Assert.Equal(FtpRemoteStorageClient.FtpChmodProbeStatus.SymbolicLink, freshSym.Status);
+
+        // 3) Directory: bypasses stale parent cache and detects live sticky bit (1) on /dir/shared!
+        var freshDir = await FtpRemoteStorageClient.ProbeFtpSingleTargetFreshCoreAsync("/dir/shared", FakeListAsync, CancellationToken.None, cache);
+        Assert.Equal(FtpRemoteStorageClient.FtpChmodProbeStatus.RegularEntry, freshDir.Status);
+        Assert.Equal(1, freshDir.LiveSpecialBits);
+    }
+
+    [Fact]
+    public async Task SftpRemoteStorageClient_InspectAndVerifyFreshTargetForChmodCore_DetectsLiveSymlinkSwapAndAttributeUpdateWhileKeepingO1ParentReads()
+    {
+        // P2-01 (v1.1.32):
+        // 1) Parent/ancestor READDIR is cached (O(1) parent reads across many files).
+        // 2) Live single-item check detects updated special bits (e.g. sticky bit added mid-batch).
+        // 3) Live single-item check detects OpenSSH REALPATH resolving to a different path (symlink swap mid-batch) and refuses!
+        var dirReads = 0;
+        var parentCanonReads = 0;
+        var dirCache = new SftpRemoteStorageClient.SftpDirectoryLookupCache<string>();
+        var canonCache = new Dictionary<string, string>(StringComparer.Ordinal);
+        bool swappedToSymlink = false;
+
+        Task<IReadOnlyList<(string Name, bool IsSymlink, bool IsDirectory, string Entry)>> ListDir(string dir, CancellationToken _)
+        {
+            dirReads++;
+            return dir switch
+            {
+                "/" => Task.FromResult<IReadOnlyList<(string, bool, bool, string)>>(new[] { ("app", false, true, "dir:app") }),
+                "/app" => Task.FromResult<IReadOnlyList<(string, bool, bool, string)>>(new[]
+                {
+                    ("a.txt", false, false, "old_mode:0644"),
+                    ("b.txt", swappedToSymlink, false, swappedToSymlink ? "link:b" : "old_mode:0644")
+                }),
+                _ => Task.FromResult<IReadOnlyList<(string, bool, bool, string)>>(Array.Empty<(string, bool, bool, string)>())
+            };
+        }
+
+        Task<string> ResolveParentCanon(string parentDir, CancellationToken _)
+        {
+            parentCanonReads++;
+            return Task.FromResult(parentDir);
+        }
+
+        // First file: live single-item returns updated attribute "live_mode:1644" at expected canonical path
+        var (stA, liveA, _) = await SftpRemoteStorageClient.InspectAndVerifyFreshTargetForChmodCoreAsync(
+            "/app/a.txt",
+            ListDir,
+            ResolveParentCanon,
+            (p, _) => Task.FromResult((true, false, "/app/a.txt", (string?)"live_mode:1644")),
+            CancellationToken.None,
+            dirCache,
+            canonCache);
+        Assert.Equal(SftpRemoteStorageClient.SftpNonFollowingInspectStatus.RegularEntry, stA);
+        Assert.Equal("live_mode:1644", liveA);
+        Assert.Equal(2, dirReads); // "/" + "/app"
+        Assert.Equal(1, parentCanonReads);
+
+        // Second file: mid-batch, /app/b.txt is replaced by a symlink pointing to /etc/shadow (REALPATH returns "/etc/shadow")!
+        swappedToSymlink = true;
+        var (stB, liveB, _) = await SftpRemoteStorageClient.InspectAndVerifyFreshTargetForChmodCoreAsync(
+            "/app/b.txt",
+            ListDir,
+            ResolveParentCanon,
+            (p, _) => Task.FromResult((true, false, "/etc/shadow", (string?)"target_attr")),
+            CancellationToken.None,
+            dirCache,
+            canonCache);
+        Assert.Equal(SftpRemoteStorageClient.SftpNonFollowingInspectStatus.SymbolicLink, stB);
+        Assert.Null(liveB);
+        Assert.Equal(1, parentCanonReads); // parent canonical path was reused from cache!
+    }
+
+    [Fact]
+    public async Task SftpRemoteStorageClient_InspectPathSegmentsWithoutFollowing_DoesNotCacheTransientCommunicationErrorAndRecoversOnRetry()
+    {
+        // P2-02 (v1.1.32):
+        // A transient communication error while listing a parent directory MUST NOT be cached;
+        // once connectivity recovers, sibling files in the same parent MUST succeed cleanly!
+        var cache = new SftpRemoteStorageClient.SftpDirectoryLookupCache<string>();
+        int appListAttempts = 0;
+
+        Task<IReadOnlyList<(string Name, bool IsSymlink, bool IsDirectory, string Entry)>> FlakyListDir(string dir, CancellationToken _)
+        {
+            if (dir == "/")
+                return Task.FromResult<IReadOnlyList<(string, bool, bool, string)>>(new[] { ("app", false, true, "dir:app") });
+            if (dir == "/app")
+            {
+                appListAttempts++;
+                if (appListAttempts == 1)
+                {
+                    throw new IOException("Transient network reset");
+                }
+                return Task.FromResult<IReadOnlyList<(string, bool, bool, string)>>(new[]
+                {
+                    ("f1.txt", false, false, "entry:f1"),
+                    ("f2.txt", false, false, "entry:f2")
+                });
+            }
+            return Task.FromResult<IReadOnlyList<(string, bool, bool, string)>>(Array.Empty<(string, bool, bool, string)>());
+        }
+
+        // First item hits transient IO error -> CommunicationError (NOT cached!)
+        var (st1, _, err1) = await SftpRemoteStorageClient.InspectPathSegmentsWithoutFollowingAsync("/app/f1.txt", FlakyListDir, CancellationToken.None, cache);
+        Assert.Equal(SftpRemoteStorageClient.SftpNonFollowingInspectStatus.CommunicationError, st1);
+        Assert.Contains("Transient network reset", err1 ?? "");
+
+        // Second item (or retry) after network recovers -> succeeds and populates cache!
+        var (st2, entry2, _) = await SftpRemoteStorageClient.InspectPathSegmentsWithoutFollowingAsync("/app/f2.txt", FlakyListDir, CancellationToken.None, cache);
+        Assert.Equal(SftpRemoteStorageClient.SftpNonFollowingInspectStatus.RegularEntry, st2);
+        Assert.Equal("entry:f2", entry2);
+        Assert.Equal(2, appListAttempts);
+
+        // Subsequent item reuses the now-cached successful listing (no 3rd READDIR!)
+        var (st3, entry3, _) = await SftpRemoteStorageClient.InspectPathSegmentsWithoutFollowingAsync("/app/f1.txt", FlakyListDir, CancellationToken.None, cache);
+        Assert.Equal(SftpRemoteStorageClient.SftpNonFollowingInspectStatus.RegularEntry, st3);
+        Assert.Equal("entry:f1", entry3);
+        Assert.Equal(2, appListAttempts);
+    }
+
+    [Fact]
+    public async Task FtpAndSftpRemoteStorageClients_ResetChmodOperationScopeCache_RecreatesCacheOnFreshInstanceAfterReconnect()
+    {
+        // P2-03 (v1.1.32):
+        // After automatic reconnect replaces the client instance with a brand new one, calling ResetChmodOperationScopeCache()
+        // (as well as BeginChmodOperationScope()) MUST create an active cache rather than silently remaining null!
+        var ftpInfo = new FtpConnectionInfo("127.0.0.1", 21, "user", "pass", EncryptionOption.PlainFtp);
+        await using var freshFtp = new FtpRemoteStorageClient(ftpInfo);
+        Assert.False(freshFtp.HasActiveChmodCache);
+        freshFtp.ResetChmodOperationScopeCache();
+        Assert.True(freshFtp.HasActiveChmodCache);
+        using (freshFtp.BeginChmodOperationScope())
+        {
+            Assert.True(freshFtp.HasActiveChmodCache);
+        }
+        Assert.False(freshFtp.HasActiveChmodCache);
+
+        var sftpInfo = new FtpConnectionInfo("127.0.0.1", 22, "user", "pass", EncryptionOption.Sftp);
+        await using var freshSftp = new SftpRemoteStorageClient(sftpInfo);
+        Assert.False(freshSftp.HasActiveChmodCache);
+        freshSftp.ResetChmodOperationScopeCache();
+        Assert.True(freshSftp.HasActiveChmodCache);
+        using (freshSftp.BeginChmodOperationScope())
+        {
+            Assert.True(freshSftp.HasActiveChmodCache);
+        }
+        Assert.False(freshSftp.HasActiveChmodCache);
+    }
+
+    [Fact]
+    public async Task FtpTransferEngine_ChangePermissionsCore_ClassifiesInFlightCancelAsUncertainAndPreDispatchCancelAsUnprocessed()
+    {
+        // P2-04 (v1.1.32):
+        // 1) Cancellation while awaiting reply after sending SITE CHMOD MUST classify that item as Uncertain (NOT Unprocessed)!
+        var targets3 = new[]
+        {
+            new RemoteSelectionTarget("/site/a.php", "a.php", IsDirectory: false, Size: 10),
+            new RemoteSelectionTarget("/site/b.php", "b.php", IsDirectory: false, Size: 20),
+            new RemoteSelectionTarget("/site/c.php", "c.php", IsDirectory: false, Size: 30)
+        };
+
+        using var ctsInFlight = new CancellationTokenSource();
+        var resUncertain = await FtpTransferEngine.ChangePermissionsCoreAsync(
+            targets3,
+            decimalOctalMode: 644,
+            recursive: false,
+            applyToFiles: true,
+            applyToDirectories: true,
+            listDirectoryAsync: (_, _) => Task.FromResult(Array.Empty<FluentFTP.FtpListItem>()),
+            setPermissionsAsync: (path, _, _, token) =>
+            {
+                // Simulate server applied CHMOD, then user canceled while awaiting reply!
+                ctsInFlight.Cancel();
+                throw new OperationCanceledException(token);
+            },
+            log: null,
+            ctsInFlight.Token);
+
+        Assert.True(resUncertain.IsCanceled);
+        Assert.Equal(0, resUncertain.SucceededCount);
+        Assert.Equal(1, resUncertain.UncertainCount);
+        Assert.NotNull(resUncertain.UncertainPaths);
+        Assert.Single(resUncertain.UncertainPaths!);
+        Assert.Equal("/site/a.php", resUncertain.UncertainPaths![0]);
+        Assert.Equal(2, resUncertain.UnprocessedCount); // only b.php and c.php are unprocessed!
+
+        // 2) Single-item in-flight cancel -> Succeeded=0, Uncertain=1, Unprocessed=0!
+        using var ctsSingle = new CancellationTokenSource();
+        var resSingleUncertain = await FtpTransferEngine.ChangePermissionsCoreAsync(
+            new[] { targets3[0] },
+            decimalOctalMode: 644,
+            recursive: false,
+            applyToFiles: true,
+            applyToDirectories: true,
+            listDirectoryAsync: (_, _) => Task.FromResult(Array.Empty<FluentFTP.FtpListItem>()),
+            setPermissionsAsync: (path, _, _, token) =>
+            {
+                ctsSingle.Cancel();
+                throw new RemoteChmodDispatchUncertainException(path);
+            },
+            log: null,
+            ctsSingle.Token);
+        Assert.True(resSingleUncertain.IsCanceled);
+        Assert.Equal(0, resSingleUncertain.SucceededCount);
+        Assert.Equal(1, resSingleUncertain.UncertainCount);
+        Assert.Equal(0, resSingleUncertain.UnprocessedCount);
+
+        // 3) Pre-dispatch cancel (during probe before SITE CHMOD is sent) -> Uncertain=0, Unprocessed=3!
+        using var ctsPreDispatch = new CancellationTokenSource();
+        var resPre = await FtpTransferEngine.ChangePermissionsCoreAsync(
+            targets3,
+            decimalOctalMode: 644,
+            recursive: false,
+            applyToFiles: true,
+            applyToDirectories: true,
+            listDirectoryAsync: (_, _) => Task.FromResult(Array.Empty<FluentFTP.FtpListItem>()),
+            setPermissionsAsync: (path, _, _, _) =>
+            {
+                ctsPreDispatch.Cancel();
+                throw new RemoteChmodCanceledBeforeDispatchException(path);
+            },
+            log: null,
+            ctsPreDispatch.Token);
+        Assert.True(resPre.IsCanceled);
+        Assert.Equal(0, resPre.SucceededCount);
+        Assert.Equal(0, resPre.UncertainCount);
+        Assert.Equal(3, resPre.UnprocessedCount);
+    }
 }
 

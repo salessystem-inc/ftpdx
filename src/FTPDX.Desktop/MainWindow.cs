@@ -24,7 +24,7 @@ namespace FTPDX.Desktop;
 
 public sealed class MainWindow : Window
 {
-    private const string AppVersion = "1.1.31";
+    private const string AppVersion = "1.1.32";
 
     private readonly FtpTransferEngine _engine = new();
     private readonly AppSettings _settings;
@@ -2000,13 +2000,21 @@ public sealed class MainWindow : Window
 
             if (res.IsCanceled)
             {
+                string uncertainNote = "";
+                if (res.UncertainCount > 0)
+                {
+                    var uList = res.UncertainPaths ?? new List<string>();
+                    string preview = string.Join("\n", uList.Take(5).Select(p => $"  - {p}"));
+                    if (uList.Count > 5) preview += "\n" + T("msg.upload_confirm_more", uList.Count - 5);
+                    uncertainNote = T("chmod.uncertain_note", res.UncertainCount, preview);
+                }
                 string errNote = res.Errors.Count > 0
                     ? "\n\n" + string.Join("\n", res.Errors.Take(4))
                     : "";
                 await DesktopDialogs.ShowMessageAsync(
                     this,
                     T("chmod.title"),
-                    T("chmod.canceled", res.SucceededCount, res.FailedCount, res.UnprocessedCount) + skipNote + errNote,
+                    T("chmod.canceled", res.SucceededCount, res.UncertainCount, res.FailedCount, res.UnprocessedCount) + skipNote + uncertainNote + errNote,
                     _theme,
                     isError: true);
             }
@@ -2031,7 +2039,7 @@ public sealed class MainWindow : Window
         }
         catch (OperationCanceledException)
         {
-            await DesktopDialogs.ShowMessageAsync(this, T("chmod.title"), T("chmod.canceled", 0, 0, targets.Count), _theme, isError: true);
+            await DesktopDialogs.ShowMessageAsync(this, T("chmod.title"), T("chmod.canceled", 0, 0, 0, targets.Count), _theme, isError: true);
             await LoadRemoteDirectoryAsync(basePath);
         }
         catch (Exception ex)

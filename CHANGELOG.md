@@ -1,3 +1,19 @@
+## [v1.1.32] - 2026-12-12 (CHMOD P2 全 4 件修正: 適用直前の対象単体最新確認、SFTP 一時通信エラー非キャッシュ＆再接続回復、再接続後のキャッシュ自動再開、送信済み・応答未確認項目の「結果未確認」分離表示)
+
+### Fixed & Improved (P2: 全 4 件完了)
+- **【P2-01】一括 CHMOD の効率 ($O(N)$) を維持したまま、適用直前に対象単体の最新種別と特殊権限を直接確認 (`src/FTPDX.Core/RemoteStorageClients.cs`)**:
+  - **FTP/FTPS**: `ProbeFtpSingleTargetFreshCoreAsync()` を新設。通常ファイルには対象単体への `LIST`（1 行応答の O(1) 転送）を優先試行し、ディレクトリや単項目 `LIST` 非対応時はキャッシュをバイパスして親の最新 `LIST` を再取得。操作中に追加された sticky bit (`1755`) やシンボリックリンク差し替えを確実に捕捉。
+  - **SFTP**: `InspectAndVerifyFreshTargetForChmodCoreAsync()` を新設。親ディレクトリまでの祖先経路はキャッシュ付き `READDIR` で O(1) 検証しつつ、更新直前の最終対象は単項目 `GetAsync` で最新属性（最新 sticky/setuid/setgid 含む）と正規パス一致を確認し、途中でリンクへ差し替わった場合や壊れたリンクに変わった場合も確実に検知・スキップ。
+- **【P2-02】SFTP / FTP の一時的な列挙エラーをキャッシュに残さず、自動再接続＆リトライ対象へ修正 (`src/FTPDX.Core/RemoteStorageClients.cs`)**:
+  - `InspectPathSegmentsWithoutFollowingAsync` および `ProbeFtpEntryForChmodCoreAsync` で正常取得結果のみをキャッシュし、`CommunicationError` 等の一時障害を後続項目へ固定しないよう修正。
+  - `SftpRemoteStorageClient.SetPermissionsAsync` で `CommunicationError` / `Ambiguous` が `RemoteProtocolRejectionException("550")` に誤分類される分岐順を修正し、`IOException` として自動再接続・再試行が正常発動するよう改善。
+- **【P2-03】自動再接続後に新しいクライアントインスタンス上で CHMOD キャッシュを確実に再開 (`FtpTransferEngine.cs`, `RemoteStorageClients.cs`)**:
+  - `ChangePermissionsAsync` の再接続ヘルパー `ReconnectAndRenewChmodScopeAsync()` で旧クライアントのスコープを破棄し、新クライアントで `BeginChmodOperationScope()` を即座に再開始（`ResetChmodOperationScopeCache()` 単独呼出時も `null` ならキャッシュを新規作成）。
+- **【P2-04】CHMOD 中断時に「送信前（未処理）」と「送信済み・応答未確認（結果未確認）」を厳密分離して表示 (`FtpTransferEngine.cs`, `RemoteStorageClients.cs`, `MainForm.cs`, `MainWindow.cs`, `LocalizationManager.cs`, `lang/*.json`)**:
+  - `RemoteChmodCanceledBeforeDispatchException` / `RemoteChmodDispatchUncertainException` および `RemoteChmodResult.UncertainCount` / `UncertainPaths` を新設。
+  - プローブ中の中断は「未処理」、`SITE CHMOD` / `SetAttributes` 実行中の中断は「結果未確認（送信済みの可能性あり）」へ正確に分類し、Windows・Avalonia 両 UI の中断ダイアログへ件数と対象パス一覧を明示表示。
+- **【自動回帰テスト拡充】P2-01（FTP/SFTP の途中 sticky bit 変更・リンク差し替え検知と親キャッシュ維持）、P2-02（SFTP 一時通信エラー非キャッシュ＆回復）、P2-03（再接続後新クライアントでのキャッシュ再開）、P2-04（応答待ち中断の `UncertainCount=1` 分離 vs 送信前中断の `UnprocessedCount` 分離）の 5 件の `[Fact]` テストを追加（計 454 実行ケース：3 OS Core 418 ケース ＋ Windows 36 ケース）**。
+
 ## [v1.1.31] - 2026-12-12 (CHMOD P2 全 4 件修正: FTP フラグなし LIST によるリンク＆最新特殊権限検証、SFTP 列挙エラーとリンク除外の厳密分離、一括 CHMOD の O(1) キャッシュ最適化＆中断ボタン対応)
 
 ### Fixed & Improved (P2: 全 4 件完了)

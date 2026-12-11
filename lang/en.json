@@ -2,7 +2,7 @@
   "code": "en",
   "name": "English",
   "author": "salessystem-inc",
-  "version": "1.1.31",
+  "version": "1.1.32",
   "strings": {
     "app.title": "FTPDX {0} — Lightweight Resilient Parallel FTP/FTPS Client",
     "app.about_title": "About FTPDX",
@@ -502,6 +502,7 @@
     "chmod.skipped_symlinks_note": "\n({0} symbolic link(s) were skipped for safety)",
     "chmod.only_symlinks": "All selected items are symbolic links and were excluded from CHMOD for safety.",
     "chmod.running": "Changing permissions (CHMOD)... Click Cancel to stop",
-    "chmod.canceled": "Permission update was canceled ({0} applied, {1} failed, at least {2} unprocessed)."
+    "chmod.canceled": "Permission update was canceled ({0} applied, {1} uncertain, {2} failed, at least {3} unprocessed).",
+    "chmod.uncertain_note": "\n\n[Uncertain / Possibly Applied ({0} item(s))]\nCancellation occurred while waiting for the server reply after sending the request. Please refresh and verify:\n{1}"
   }
 }
