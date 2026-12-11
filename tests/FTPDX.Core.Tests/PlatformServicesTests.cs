@@ -4436,7 +4436,8 @@ public sealed class PlatformServicesTests : IDisposable
         Assert.Equal(74, wide.TypeWidth);
         Assert.Equal(900 - (92 + 138 + 74), wide.NameWidth);
 
-        // 2) When a filename is wider than the remaining area (e.g. 640px on a 700px pane), Name expands to show the full filename!
+        // 2) v1.1.28: When a filename is wider than the remaining area (e.g. 640px on a 700px pane),
+        //    Name MUST stay fitted to remaining pane width (700 - 287 = 413) so Size/Modified/Type stay visible without horizontal scroll!
         var longName = PaneColumnLayoutCalculator.Compute(
             availablePaneWidth: 700,
             measuredNameWidth: 640,
@@ -4447,7 +4448,8 @@ public sealed class PlatformServicesTests : IDisposable
             minSizeWidth: 76,
             minModifiedWidth: 122,
             minTypeWidth: 68);
-        Assert.Equal(640, longName.NameWidth);
+        Assert.Equal(700 - (85 + 130 + 72), longName.NameWidth);
+        Assert.Equal(700, longName.NameWidth + longName.SizeWidth + longName.ModifiedWidth + longName.TypeWidth);
 
         // 3) Wide CJK characters estimate wider than ASCII characters
         double asciiW = PaneColumnLayoutCalculator.EstimateDisplayPixelWidth("file.txt");
@@ -4692,7 +4694,9 @@ public sealed class PlatformServicesTests : IDisposable
         Assert.Equal(122, narrow.ModifiedWidth);
         Assert.Equal(68, narrow.TypeWidth);
 
-        var capped = PaneColumnLayoutCalculator.Compute(
+        // v1.1.28: Even with a 5000px filename on a 600px pane, Name fits strictly within remaining viewport width (600 - 280 = 320)
+        // so all auxiliary columns remain visible without horizontal scrollbar overflow!
+        var fitted = PaneColumnLayoutCalculator.Compute(
             availablePaneWidth: 600,
             measuredNameWidth: 5000,
             measuredSizeWidth: 80,
@@ -4703,7 +4707,8 @@ public sealed class PlatformServicesTests : IDisposable
             minModifiedWidth: 122,
             minTypeWidth: 68,
             maxNameExpansionWidth: 1200);
-        Assert.Equal(1200, capped.NameWidth);
+        Assert.Equal(600 - (80 + 130 + 70), fitted.NameWidth);
+        Assert.Equal(600, fitted.NameWidth + fitted.SizeWidth + fitted.ModifiedWidth + fitted.TypeWidth);
     }
 
     [Fact]
@@ -4940,6 +4945,247 @@ public sealed class PlatformServicesTests : IDisposable
             Assert.Contains("%5C", encodedVal);
             Assert.Equal(Path.GetFullPath(bsFullPath), Uri.UnescapeDataString(encodedVal));
         }
+    }
+
+    [Fact]
+    public void RemotePermissionHelper_ParsesOctalSymbolicAndListItemsAndRejectsInvalidModes()
+    {
+        // v1.1.27: Octal parsing (3-digit & leading-zero 4-digit), symbolic parsing, and invalid rejection
+        Assert.True(RemotePermissionHelper.TryParseOctalMode("755", out var p755));
+        Assert.Equal(755, p755.DecimalOctalMode);
+        Assert.Equal("755", p755.OctalText);
+        Assert.Equal("rwxr-xr-x", p755.SymbolicText);
+        Assert.Equal("755 (rwxr-xr-x)", p755.FormatDisplay());
+        Assert.True(p755.OwnerRead && p755.OwnerWrite && p755.OwnerExecute);
+        Assert.True(p755.GroupRead && !p755.GroupWrite && p755.GroupExecute);
+        Assert.True(p755.OthersRead && !p755.OthersWrite && p755.OthersExecute);
+
+        Assert.True(RemotePermissionHelper.TryParseOctalMode("0644", out var p644));
+        Assert.Equal("644 (rw-r--r--)", p644.FormatDisplay());
+
+        Assert.True(RemotePermissionHelper.TryParseOctalMode("000", out var p000));
+        Assert.Equal("000 (---------)", p000.FormatDisplay());
+
+        // Reject invalid octal digits (8/9), wrong lengths, negative/non-numeric
+        Assert.False(RemotePermissionHelper.TryParseOctalMode("789", out _));
+        Assert.False(RemotePermissionHelper.TryParseOctalMode("800", out _));
+        Assert.False(RemotePermissionHelper.TryParseOctalMode("75", out _));
+        Assert.False(RemotePermissionHelper.TryParseOctalMode("1755", out _));
+        Assert.False(RemotePermissionHelper.TryParseOctalMode("-755", out _));
+        Assert.False(RemotePermissionHelper.TryParseOctalMode("abc", out _));
+        Assert.False(RemotePermissionHelper.TryFromDecimalOctal(789, out _));
+        Assert.False(RemotePermissionHelper.TryFromDecimalOctal(-1, out _));
+
+        // Symbolic parsing (9-char, 10-char with type prefix, setuid/sticky bits)
+        Assert.True(RemotePermissionHelper.TryParseSymbolicMode("drwxr-xr-x", out var sDir));
+        Assert.Equal(755, sDir.DecimalOctalMode);
+        Assert.True(RemotePermissionHelper.TryParseSymbolicMode("-rw-------", out var s600));
+        Assert.Equal(600, s600.DecimalOctalMode);
+        Assert.True(RemotePermissionHelper.TryParseSymbolicMode("---------", out var s000));
+        Assert.Equal(0, s000.DecimalOctalMode);
+        Assert.True(RemotePermissionHelper.TryParseSymbolicMode("rwsr-xr-t", out var sSpecial));
+        Assert.Equal(755, sSpecial.DecimalOctalMode);
+        Assert.False(RemotePermissionHelper.TryParseSymbolicMode("invalid", out _));
+
+        // FtpListItem extraction (RawPermissions, Chmod fallback, and unknown empty case)
+        var fromRaw = new FluentFTP.FtpListItem { RawPermissions = "rw-r--r--", Chmod = 0 };
+        Assert.Equal("644 (rw-r--r--)", RemotePermissionHelper.FormatListItemPermissions(fromRaw));
+        Assert.Equal(644, RemotePermissionHelper.GetSortKey(fromRaw));
+
+        var fromChmod = new FluentFTP.FtpListItem { RawPermissions = "", Chmod = 700 };
+        Assert.Equal("700 (rwx------)", RemotePermissionHelper.FormatListItemPermissions(fromChmod));
+        Assert.Equal(700, RemotePermissionHelper.GetSortKey(fromChmod));
+
+        var unknown = new FluentFTP.FtpListItem { RawPermissions = "", Chmod = 0 };
+        Assert.Equal("", RemotePermissionHelper.FormatListItemPermissions(unknown));
+        Assert.Equal(-1, RemotePermissionHelper.GetSortKey(unknown));
+    }
+
+    [Fact]
+    public async Task FtpTransferEngine_ChangePermissionsCore_AppliesNonRecursiveAndRecursiveWithScopeSymlinkSkipAndCycleProtection()
+    {
+        // v1.1.27:
+        // 1) Non-recursive applies strictly to the selected target(s) without listing subdirectories.
+        // 2) Recursive walks nested subdirectories, skips symlinks (never follows or chmods links),
+        //    and respects applyToFiles / applyToDirectories scope filters cleanly!
+        var tree = new Dictionary<string, FluentFTP.FtpListItem[]>(StringComparer.Ordinal)
+        {
+            ["/app"] = new[]
+            {
+                new FluentFTP.FtpListItem { Name = "index.php", FullName = "/app/index.php", Type = FluentFTP.FtpObjectType.File },
+                new FluentFTP.FtpListItem { Name = "sub", FullName = "/app/sub", Type = FluentFTP.FtpObjectType.Directory },
+                new FluentFTP.FtpListItem { Name = "link_etc", FullName = "/app/link_etc", Type = FluentFTP.FtpObjectType.Link }
+            },
+            ["/app/sub"] = new[]
+            {
+                new FluentFTP.FtpListItem { Name = "config.php", FullName = "/app/sub/config.php", Type = FluentFTP.FtpObjectType.File }
+            }
+        };
+
+        var targetDir = new[] { new RemoteSelectionTarget("/app", "app", IsDirectory: true, Size: 0) };
+
+        // Case 1: Non-recursive -> ONLY /app is updated, zero listings issued!
+        var nonRecCalls = new List<(string Path, int Mode)>();
+        int listCalls = 0;
+        var resNonRec = await FtpTransferEngine.ChangePermissionsCoreAsync(
+            targetDir,
+            decimalOctalMode: 755,
+            recursive: false,
+            applyToFiles: true,
+            applyToDirectories: true,
+            listDirectoryAsync: (d, _) => { listCalls++; return Task.FromResult(tree.GetValueOrDefault(d, Array.Empty<FluentFTP.FtpListItem>())); },
+            setPermissionsAsync: (p, m, _) => { nonRecCalls.Add((p, m)); return Task.CompletedTask; },
+            log: null,
+            CancellationToken.None);
+        Assert.Equal(0, listCalls);
+        Assert.Equal(1, resNonRec.SucceededCount);
+        Assert.Equal(0, resNonRec.FailedCount);
+        Assert.Single(nonRecCalls);
+        Assert.Equal(("/app", 755), nonRecCalls[0]);
+
+        // Case 2: Recursive files-only -> ONLY /app/index.php and /app/sub/config.php are chmod'd to 644; symlink skipped!
+        var filesOnlyCalls = new List<(string Path, int Mode)>();
+        var resFiles = await FtpTransferEngine.ChangePermissionsCoreAsync(
+            targetDir,
+            decimalOctalMode: 644,
+            recursive: true,
+            applyToFiles: true,
+            applyToDirectories: false,
+            listDirectoryAsync: (d, _) => Task.FromResult(tree.GetValueOrDefault(d, Array.Empty<FluentFTP.FtpListItem>())),
+            setPermissionsAsync: (p, m, _) => { filesOnlyCalls.Add((p, m)); return Task.CompletedTask; },
+            log: null,
+            CancellationToken.None);
+        Assert.Equal(2, resFiles.SucceededCount);
+        Assert.Equal(0, resFiles.FailedCount);
+        Assert.Equal(1, resFiles.SkippedSymlinkCount);
+        Assert.Contains(("/app/index.php", 644), filesOnlyCalls);
+        Assert.Contains(("/app/sub/config.php", 644), filesOnlyCalls);
+        Assert.DoesNotContain(filesOnlyCalls, x => x.Path == "/app" || x.Path == "/app/sub" || x.Path == "/app/link_etc");
+
+        // Case 3: Recursive directories-only -> ONLY /app and /app/sub are chmod'd to 755!
+        var dirsOnlyCalls = new List<(string Path, int Mode)>();
+        var resDirs = await FtpTransferEngine.ChangePermissionsCoreAsync(
+            targetDir,
+            decimalOctalMode: 755,
+            recursive: true,
+            applyToFiles: false,
+            applyToDirectories: true,
+            listDirectoryAsync: (d, _) => Task.FromResult(tree.GetValueOrDefault(d, Array.Empty<FluentFTP.FtpListItem>())),
+            setPermissionsAsync: (p, m, _) => { dirsOnlyCalls.Add((p, m)); return Task.CompletedTask; },
+            log: null,
+            CancellationToken.None);
+        Assert.Equal(2, resDirs.SucceededCount);
+        Assert.Equal(1, resDirs.SkippedSymlinkCount);
+        Assert.Contains(("/app", 755), dirsOnlyCalls);
+        Assert.Contains(("/app/sub", 755), dirsOnlyCalls);
+        Assert.DoesNotContain(dirsOnlyCalls, x => x.Path.EndsWith(".php", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task FtpTransferEngine_ChangePermissionsCore_BlocksRootDirectoryAndCollectsPerItemErrorsWithoutAborting()
+    {
+        // v1.1.27: Root "/" MUST be blocked; invalid modes MUST throw; per-file errors MUST be collected without aborting siblings.
+        var targets = new[]
+        {
+            new RemoteSelectionTarget("/", "", IsDirectory: true, Size: 0),
+            new RemoteSelectionTarget("/site/a.php", "a.php", IsDirectory: false, Size: 10),
+            new RemoteSelectionTarget("/site/b.php", "b.php", IsDirectory: false, Size: 20)
+        };
+
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(async () =>
+            await FtpTransferEngine.ChangePermissionsCoreAsync(
+                targets,
+                decimalOctalMode: 888,
+                recursive: false,
+                applyToFiles: true,
+                applyToDirectories: true,
+                listDirectoryAsync: (_, _) => Task.FromResult(Array.Empty<FluentFTP.FtpListItem>()),
+                setPermissionsAsync: (_, _, _) => Task.CompletedTask,
+                log: null,
+                CancellationToken.None));
+
+        var succeededPaths = new List<string>();
+        var res = await FtpTransferEngine.ChangePermissionsCoreAsync(
+            targets,
+            decimalOctalMode: 644,
+            recursive: false,
+            applyToFiles: true,
+            applyToDirectories: true,
+            listDirectoryAsync: (_, _) => Task.FromResult(Array.Empty<FluentFTP.FtpListItem>()),
+            setPermissionsAsync: (p, _, _) =>
+            {
+                if (p == "/site/a.php") throw new IOException("550 Operation not permitted");
+                succeededPaths.Add(p);
+                return Task.CompletedTask;
+            },
+            log: null,
+            CancellationToken.None);
+
+        Assert.Equal(1, res.SucceededCount);
+        Assert.Equal(2, res.FailedCount); // "/" blocked + "/site/a.php" failed
+        Assert.Single(succeededPaths);
+        Assert.Equal("/site/b.php", succeededPaths[0]);
+        Assert.DoesNotContain("/", succeededPaths);
+    }
+
+    [Fact]
+    public void PaneColumnLayoutCalculator_SupportsFiveColumnRemoteLayoutWithPermissionsColumn()
+    {
+        // v1.1.27: 5-column remote pane reserves exact space for Permissions column and gives remaining maximum width to Name!
+        var w = PaneColumnLayoutCalculator.Compute(
+            availablePaneWidth: 960,
+            measuredNameWidth: 200,
+            measuredSizeWidth: 90,
+            measuredModifiedWidth: 136,
+            measuredTypeWidth: 74,
+            minNameWidth: 160,
+            minSizeWidth: 76,
+            minModifiedWidth: 122,
+            minTypeWidth: 68,
+            maxNameExpansionWidth: 1200,
+            measuredPermissionsWidth: 124,
+            minPermissionsWidth: 96);
+
+        Assert.Equal(124, w.PermissionsWidth);
+        Assert.Equal(960 - (90 + 136 + 74 + 124), w.NameWidth);
+    }
+
+    [Fact]
+    public void PaneColumnLayoutCalculator_PrioritizesAllColumnsVisibleInsideViewportEvenWithVeryLongFilenames()
+    {
+        // v1.1.28: Both 4-column local pane and 5-column remote pane MUST keep every auxiliary column visible
+        // inside the pane width even when filenames are extremely long (no default horizontal overflow!).
+        var local = PaneColumnLayoutCalculator.Compute(
+            availablePaneWidth: 640,
+            measuredNameWidth: 1400,
+            measuredSizeWidth: 88,
+            measuredModifiedWidth: 136,
+            measuredTypeWidth: 72,
+            minNameWidth: 120,
+            minSizeWidth: 76,
+            minModifiedWidth: 122,
+            minTypeWidth: 68);
+        Assert.Equal(88, local.SizeWidth);
+        Assert.Equal(136, local.ModifiedWidth);
+        Assert.Equal(72, local.TypeWidth);
+        Assert.Equal(640 - (88 + 136 + 72), local.NameWidth);
+        Assert.Equal(640, local.NameWidth + local.SizeWidth + local.ModifiedWidth + local.TypeWidth);
+
+        var remote = PaneColumnLayoutCalculator.Compute(
+            availablePaneWidth: 720,
+            measuredNameWidth: 1800,
+            measuredSizeWidth: 88,
+            measuredModifiedWidth: 136,
+            measuredTypeWidth: 72,
+            minNameWidth: 120,
+            minSizeWidth: 76,
+            minModifiedWidth: 122,
+            minTypeWidth: 68,
+            measuredPermissionsWidth: 126,
+            minPermissionsWidth: 96);
+        Assert.Equal(126, remote.PermissionsWidth);
+        Assert.Equal(720 - (88 + 136 + 72 + 126), remote.NameWidth);
+        Assert.Equal(720, remote.NameWidth + remote.SizeWidth + remote.ModifiedWidth + remote.TypeWidth + remote.PermissionsWidth);
     }
 }
 

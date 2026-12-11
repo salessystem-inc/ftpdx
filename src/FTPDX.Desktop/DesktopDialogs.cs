@@ -1039,4 +1039,205 @@ internal static class DesktopDialogs
         dlg.Content = root;
         return await dlg.ShowDialog<bool>(owner);
     }
+
+    public sealed record ChmodDialogOptions(
+        RemotePermissions Permissions,
+        bool Recursive,
+        bool ApplyToFiles,
+        bool ApplyToDirectories);
+
+    public static async Task<ChmodDialogOptions?> ShowChmodDialogAsync(
+        Window owner,
+        string targetSummary,
+        string currentPermLabel,
+        string connectionDisplay,
+        RemotePermissions initialPerms,
+        bool allowRecursive,
+        DesktopTheme theme)
+    {
+        var dlg = CreateBaseDialog(T("chmod.title"), 500, allowRecursive ? 420 : 340, theme, resizable: false);
+        var root = new DockPanel { Margin = new Thickness(16) };
+
+        var btnPanel = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            HorizontalAlignment = HorizontalAlignment.Right,
+            Spacing = 8,
+            Margin = new Thickness(0, 12, 0, 0)
+        };
+        var btnCancel = MakeButton(T("common.cancel"), theme);
+        var btnOk = MakeButton(T("common.ok"), theme, theme.AccentPrimary);
+        btnPanel.Children.Add(btnCancel);
+        btnPanel.Children.Add(btnOk);
+        DockPanel.SetDock(btnPanel, Dock.Bottom);
+        root.Children.Add(btnPanel);
+
+        var body = new StackPanel { Spacing = 10 };
+        body.Children.Add(new TextBlock
+        {
+            Text = $"{targetSummary}\n{T("chmod.current", currentPermLabel)}\n[{connectionDisplay}]",
+            TextWrapping = TextWrapping.Wrap
+        });
+
+        var grid = new Grid
+        {
+            ColumnDefinitions = ColumnDefinitions.Parse("*,Auto,Auto,Auto"),
+            RowDefinitions = RowDefinitions.Parse("Auto,Auto,Auto,Auto")
+        };
+
+        TextBlock MakeHdr(string text) => new() { Text = text, FontWeight = FontWeight.SemiBold, FontSize = 11, Margin = new Thickness(6, 2) };
+        TextBlock MakeRowLbl(string text) => new() { Text = text, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 3, 12, 3) };
+        CheckBox MakeChk(bool init) => new() { IsChecked = init, HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(8, 2) };
+
+        var hR = MakeHdr(T("chmod.read")); Grid.SetColumn(hR, 1); Grid.SetRow(hR, 0);
+        var hW = MakeHdr(T("chmod.write")); Grid.SetColumn(hW, 2); Grid.SetRow(hW, 0);
+        var hX = MakeHdr(T("chmod.exec")); Grid.SetColumn(hX, 3); Grid.SetRow(hX, 0);
+        grid.Children.Add(hR); grid.Children.Add(hW); grid.Children.Add(hX);
+
+        var chkOR = MakeChk(initialPerms.OwnerRead);
+        var chkOW = MakeChk(initialPerms.OwnerWrite);
+        var chkOX = MakeChk(initialPerms.OwnerExecute);
+        var chkGR = MakeChk(initialPerms.GroupRead);
+        var chkGW = MakeChk(initialPerms.GroupWrite);
+        var chkGX = MakeChk(initialPerms.GroupExecute);
+        var chkTR = MakeChk(initialPerms.OthersRead);
+        var chkTW = MakeChk(initialPerms.OthersWrite);
+        var chkTX = MakeChk(initialPerms.OthersExecute);
+
+        void AddRow(int r, string label, CheckBox cR, CheckBox cW, CheckBox cX)
+        {
+            var lbl = MakeRowLbl(label);
+            Grid.SetColumn(lbl, 0); Grid.SetRow(lbl, r);
+            Grid.SetColumn(cR, 1); Grid.SetRow(cR, r);
+            Grid.SetColumn(cW, 2); Grid.SetRow(cW, r);
+            Grid.SetColumn(cX, 3); Grid.SetRow(cX, r);
+            grid.Children.Add(lbl); grid.Children.Add(cR); grid.Children.Add(cW); grid.Children.Add(cX);
+        }
+
+        AddRow(1, T("chmod.owner"), chkOR, chkOW, chkOX);
+        AddRow(2, T("chmod.group"), chkGR, chkGW, chkGX);
+        AddRow(3, T("chmod.others"), chkTR, chkTW, chkTX);
+        body.Children.Add(grid);
+
+        var txtMode = new TextBox
+        {
+            Text = initialPerms.OctalText,
+            MaxLength = 4,
+            Width = 76,
+            FontFamily = new FontFamily("Consolas, Menlo, monospace"),
+            FontWeight = FontWeight.Bold
+        };
+        var lblSym = new TextBlock
+        {
+            Text = initialPerms.SymbolicText,
+            VerticalAlignment = VerticalAlignment.Center,
+            FontFamily = new FontFamily("Consolas, Menlo, monospace"),
+            FontWeight = FontWeight.Bold
+        };
+        var numRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        numRow.Children.Add(new TextBlock { Text = T("chmod.numeric_label"), VerticalAlignment = VerticalAlignment.Center });
+        numRow.Children.Add(txtMode);
+        numRow.Children.Add(lblSym);
+        body.Children.Add(numRow);
+
+        bool syncing = false;
+        void ApplyPerms(RemotePermissions p, bool updateText)
+        {
+            syncing = true;
+            try
+            {
+                chkOR.IsChecked = p.OwnerRead; chkOW.IsChecked = p.OwnerWrite; chkOX.IsChecked = p.OwnerExecute;
+                chkGR.IsChecked = p.GroupRead; chkGW.IsChecked = p.GroupWrite; chkGX.IsChecked = p.GroupExecute;
+                chkTR.IsChecked = p.OthersRead; chkTW.IsChecked = p.OthersWrite; chkTX.IsChecked = p.OthersExecute;
+                if (updateText) txtMode.Text = p.OctalText;
+                lblSym.Text = p.SymbolicText;
+            }
+            finally { syncing = false; }
+        }
+
+        void SyncFromCheckboxes()
+        {
+            if (syncing) return;
+            var p = RemotePermissions.FromFlags(
+                chkOR.IsChecked == true, chkOW.IsChecked == true, chkOX.IsChecked == true,
+                chkGR.IsChecked == true, chkGW.IsChecked == true, chkGX.IsChecked == true,
+                chkTR.IsChecked == true, chkTW.IsChecked == true, chkTX.IsChecked == true);
+            ApplyPerms(p, updateText: true);
+        }
+
+        foreach (var c in new[] { chkOR, chkOW, chkOX, chkGR, chkGW, chkGX, chkTR, chkTW, chkTX })
+        {
+            c.IsCheckedChanged += (_, _) => SyncFromCheckboxes();
+        }
+        txtMode.TextChanged += (_, _) =>
+        {
+            if (syncing) return;
+            if (RemotePermissionHelper.TryParseOctalMode(txtMode.Text, out var parsed))
+            {
+                ApplyPerms(parsed, updateText: false);
+            }
+            else
+            {
+                lblSym.Text = "---";
+            }
+        };
+
+        var presetRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
+        presetRow.Children.Add(new TextBlock { Text = T("chmod.presets_label"), VerticalAlignment = VerticalAlignment.Center });
+        foreach (string preset in new[] { "755", "644", "600", "700" })
+        {
+            var pb = MakeButton(preset, theme);
+            string captured = preset;
+            pb.Click += (_, _) =>
+            {
+                if (RemotePermissionHelper.TryParseOctalMode(captured, out var p))
+                    ApplyPerms(p, updateText: true);
+            };
+            presetRow.Children.Add(pb);
+        }
+        body.Children.Add(presetRow);
+
+        var chkRecursive = new CheckBox
+        {
+            Content = T("chmod.recursive"),
+            IsChecked = false,
+            IsEnabled = allowRecursive,
+            IsVisible = allowRecursive
+        };
+        var radAll = new RadioButton { Content = T("chmod.scope_all"), IsChecked = true, IsEnabled = false, GroupName = "ChmodScope" };
+        var radFiles = new RadioButton { Content = T("chmod.scope_files"), IsEnabled = false, GroupName = "ChmodScope" };
+        var radDirs = new RadioButton { Content = T("chmod.scope_dirs"), IsEnabled = false, GroupName = "ChmodScope" };
+        var scopeRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10, Margin = new Thickness(18, 0, 0, 0), IsVisible = allowRecursive };
+        scopeRow.Children.Add(radAll);
+        scopeRow.Children.Add(radFiles);
+        scopeRow.Children.Add(radDirs);
+        chkRecursive.IsCheckedChanged += (_, _) =>
+        {
+            bool en = chkRecursive.IsChecked == true;
+            radAll.IsEnabled = en;
+            radFiles.IsEnabled = en;
+            radDirs.IsEnabled = en;
+        };
+        body.Children.Add(chkRecursive);
+        body.Children.Add(scopeRow);
+
+        root.Children.Add(body);
+
+        btnCancel.Click += (_, _) => dlg.Close(null);
+        btnOk.Click += async (_, _) =>
+        {
+            if (!RemotePermissionHelper.TryParseOctalMode(txtMode.Text, out var parsed))
+            {
+                await ShowMessageAsync(dlg, T("chmod.title"), T("chmod.invalid_mode"), theme, isError: true);
+                return;
+            }
+            bool rec = allowRecursive && chkRecursive.IsChecked == true;
+            bool applyFiles = !rec || radAll.IsChecked == true || radFiles.IsChecked == true;
+            bool applyDirs = !rec || radAll.IsChecked == true || radDirs.IsChecked == true;
+            dlg.Close(new ChmodDialogOptions(parsed, rec, applyFiles, applyDirs));
+        };
+
+        dlg.Content = root;
+        return await dlg.ShowDialog<ChmodDialogOptions?>(owner);
+    }
 }

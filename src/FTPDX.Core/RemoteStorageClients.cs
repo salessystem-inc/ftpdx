@@ -334,6 +334,7 @@ public record UnsupportedRemoteEntry(string RawKey, bool IsDirectoryPrefix, stri
 internal interface IRemoteStorageClient : IAsyncDisposable
 {
     bool IsConnected { get; }
+    bool SupportsChmod { get; }
     string EstablishedProtocolSummary { get; }
     FtpEncryptionMode? EstablishedFtpEncryptionMode { get; }
     IReadOnlyList<UnsupportedRemoteEntry> LastListingUnsupportedEntries => Array.Empty<UnsupportedRemoteEntry>();
@@ -357,6 +358,7 @@ internal interface IRemoteStorageClient : IAsyncDisposable
     Task DeleteFileAsync(string remotePath, CancellationToken ct);
     Task DeleteDirectoryAsync(string remotePath, CancellationToken ct);
     Task RenameAsync(string oldRemotePath, string newRemotePath, CancellationToken ct, bool? isDirectory = null);
+    Task SetPermissionsAsync(string remotePath, int decimalOctalMode, CancellationToken ct);
     Task<FtpStatus> UploadFileAsync(string localPath, string remotePath, bool createRemoteDir, IProgress<FtpProgress>? progress, CancellationToken ct);
     Task<FtpStatus> DownloadFileAsync(string localPath, string remotePath, IProgress<FtpProgress>? progress, CancellationToken ct);
 
@@ -940,6 +942,7 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
     }
 
     public bool IsConnected => InnerClient.IsConnected;
+    public bool SupportsChmod => true;
     public string EstablishedProtocolSummary => $"{InnerClient.Config.EncryptionMode} / {InnerClient.Config.DataConnectionType}";
     public FtpEncryptionMode? EstablishedFtpEncryptionMode => InnerClient.Config.EncryptionMode;
 
@@ -998,6 +1001,22 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
     public Task RenameAsync(string oldRemotePath, string newRemotePath, CancellationToken ct, bool? isDirectory = null)
         => InnerClient.Rename(oldRemotePath, newRemotePath, ct);
 
+    public async Task SetPermissionsAsync(string remotePath, int decimalOctalMode, CancellationToken ct)
+    {
+        string exact = FtpTransferEngine.ValidateExactRemotePath(remotePath);
+        if (!RemotePermissionHelper.TryFromDecimalOctal(decimalOctalMode, out var perms))
+        {
+            throw new ArgumentOutOfRangeException(nameof(decimalOctalMode), "パーミッションは 000〜777 の有効な 8 進数で指定してください。");
+        }
+        var reply = await InnerClient.Execute($"SITE CHMOD {perms.OctalText} {exact}", ct);
+        if (!reply.Success)
+        {
+            throw new RemoteProtocolRejectionException(
+                reply.Code ?? "550",
+                $"パーミッション変更 (SITE CHMOD {perms.OctalText}) に失敗しました: {reply.Code} {reply.Message}");
+        }
+    }
+
     public Task<FtpStatus> UploadFileAsync(string localPath, string remotePath, bool createRemoteDir, IProgress<FtpProgress>? progress, CancellationToken ct)
         => InnerClient.UploadFile(localPath, remotePath, FtpRemoteExists.Overwrite, createRemoteDir, FtpVerify.None, progress, ct);
 
@@ -1031,6 +1050,7 @@ internal sealed class SftpRemoteStorageClient : IRemoteStorageClient
     }
 
     public bool IsConnected => _client?.IsConnected == true;
+    public bool SupportsChmod => true;
     public string EstablishedProtocolSummary => "SFTP (SSH)";
     public FtpEncryptionMode? EstablishedFtpEncryptionMode => null;
 
@@ -1194,13 +1214,19 @@ internal sealed class SftpRemoteStorageClient : IRemoteStorageClient
             var objType = f.IsSymbolicLink
                 ? FtpObjectType.Link
                 : (f.IsDirectory ? FtpObjectType.Directory : FtpObjectType.File);
+            var perms = RemotePermissions.FromFlags(
+                f.OwnerCanRead, f.OwnerCanWrite, f.OwnerCanExecute,
+                f.GroupCanRead, f.GroupCanWrite, f.GroupCanExecute,
+                f.OthersCanRead, f.OthersCanWrite, f.OthersCanExecute);
             items.Add(new FtpListItem
             {
                 Name = f.Name,
                 FullName = fullPath,
                 Type = objType,
                 Size = objType == FtpObjectType.Directory ? 0 : f.Length,
-                Modified = f.LastWriteTime
+                Modified = f.LastWriteTime,
+                Chmod = perms.DecimalOctalMode,
+                RawPermissions = perms.SymbolicText
             });
         }
         return items.ToArray();
@@ -1365,6 +1391,28 @@ internal sealed class SftpRemoteStorageClient : IRemoteStorageClient
         catch (SftpPermissionDeniedException permEx)
         {
             throw new RemoteProtocolRejectionException("550", $"SFTP リネーム権限がありません: {oldRemotePath} -> {newRemotePath} ({permEx.Message})", permEx);
+        }
+    }
+
+    public async Task SetPermissionsAsync(string remotePath, int decimalOctalMode, CancellationToken ct)
+    {
+        var c = RequireClient();
+        string exact = FtpTransferEngine.ValidateExactRemotePath(remotePath);
+        if (!RemotePermissionHelper.TryFromDecimalOctal(decimalOctalMode, out var perms))
+        {
+            throw new ArgumentOutOfRangeException(nameof(decimalOctalMode), "パーミッションは 000〜777 の有効な 8 進数で指定してください。");
+        }
+        try
+        {
+            await Task.Run(() => c.ChangePermissions(exact, (short)perms.DecimalOctalMode), ct);
+        }
+        catch (SftpPermissionDeniedException permEx)
+        {
+            throw new RemoteProtocolRejectionException("550", $"SFTP パーミッション変更権限がありません: {exact} ({permEx.Message})", permEx);
+        }
+        catch (SftpPathNotFoundException notFoundEx)
+        {
+            throw new RemoteProtocolRejectionException("550", $"対象が見つかりません: {exact} ({notFoundEx.Message})", notFoundEx);
         }
     }
 
@@ -1680,7 +1728,11 @@ internal sealed class WebDavRemoteStorageClient : IRemoteStorageClient
     }
 
     public bool IsConnected => _connected && _http != null;
+    public bool SupportsChmod => false;
     public string EstablishedProtocolSummary => _useHttps ? "WebDAV (HTTPS)" : "WebDAV (HTTP)";
+
+    public Task SetPermissionsAsync(string remotePath, int decimalOctalMode, CancellationToken ct)
+        => throw new NotSupportedException("WebDAV プロトコルは UNIX パーミッション変更 (CHMOD) に対応していません。");
     public FtpEncryptionMode? EstablishedFtpEncryptionMode => null;
 
     public static string NormalizeWebDavBasePath(string? rawBasePath)
@@ -2248,7 +2300,7 @@ internal sealed class WebDavRemoteStorageClient : IRemoteStorageClient
     private HttpRequestMessage CreateRequest(HttpMethod method, Uri uri)
     {
         var req = new HttpRequestMessage(method, uri);
-        req.Headers.UserAgent.ParseAdd("FTPDX/1.1.26");
+        req.Headers.UserAgent.ParseAdd("FTPDX/1.1.28");
         if (_sendPreemptiveBasicAuth && (!string.IsNullOrEmpty(_info.User) || !string.IsNullOrEmpty(_info.Password)))
         {
             string rawCreds = $"{_info.User ?? ""}:{_info.Password ?? ""}";
@@ -2904,6 +2956,9 @@ internal sealed class S3RemoteStorageClient : IRemoteStorageClient
     }
 
     public bool IsConnected => _connected && _http != null;
+    public bool SupportsChmod => false;
+    public Task SetPermissionsAsync(string remotePath, int decimalOctalMode, CancellationToken ct)
+        => throw new NotSupportedException("Amazon S3 プロトコルは UNIX パーミッション変更 (CHMOD) に対応していません。");
     public string EstablishedProtocolSummary => string.IsNullOrEmpty(_configuredBucket)
         ? $"Amazon S3 ({_region})"
         : $"Amazon S3 ({_region} / {_configuredBucket})";
@@ -3252,7 +3307,7 @@ internal sealed class S3RemoteStorageClient : IRemoteStorageClient
         var http = _http ?? throw new IOException("Amazon S3 に接続されていません。");
         var (uri, canonicalPath) = BuildS3RequestTarget(_endpointHost, _info.Port, _useHttps, bucket, key, _info.S3ForcePathStyle, queryParams);
         using var req = new HttpRequestMessage(method, uri);
-        req.Headers.UserAgent.ParseAdd("FTPDX/1.1.26");
+        req.Headers.UserAgent.ParseAdd("FTPDX/1.1.28");
         if (content != null) req.Content = content;
 
         S3SigV4Signer.SignRequest(
@@ -3853,7 +3908,7 @@ internal sealed class S3RemoteStorageClient : IRemoteStorageClient
             async (content, tok) =>
             {
                 using var req = new HttpRequestMessage(HttpMethod.Put, uri);
-                req.Headers.UserAgent.ParseAdd("FTPDX/1.1.26");
+                req.Headers.UserAgent.ParseAdd("FTPDX/1.1.28");
                 req.Content = content;
                 S3SigV4Signer.SignRequest(
                     req,

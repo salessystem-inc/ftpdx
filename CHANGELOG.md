@@ -1,3 +1,30 @@
+## [v1.1.28] - 2026-12-11 (UI 改善: 長いファイル名でも全カラムを画面内に収める項目優先レイアウト＆手動ドラッグ幅保持・ツールチップ表示)
+
+### Fixed & Improved
+- **【左右ファイル一覧の項目表示優先化】長いファイル名があっても横スクロールで「サイズ・更新日時・種類・属性」が画面外へ押し出されないよう修正 (`PlatformServices.cs`, `MainForm.cs`, `MainWindow.cs`)**:
+  - `PaneColumnLayoutCalculator.Compute()` で、補助列（サイズ・更新日時・種類・属性）を文字切れゼロの最適幅に確保したうえで、名前列には **ペイン表示幅の残り領域のみ** を割り当てるよう変更（長いファイル名によって既定で横スクロールが発生し他項目が見えなくなる問題を解消）。
+  - WinForms 版（`MainForm.cs`）では `SizeChanged` 時に `ClientSize.Width` が変化した場合のみ自動再調整するよう改善し、**1 行目の列ヘッダー境界をドラッグして名前列を手動で広げた際に横スクロールバー出現で幅が元に戻ってしまう現象を防止**。あわせて `ShowItemToolTips = true`＋各行への `ToolTipText` 設定により、省略された長いファイル名もマウスホバーで全文確認可能化。
+  - Avalonia 版（`MainWindow.cs`）でも左右リストの横スクロールを無効化し、すべての項目列を常に画面内へ収めるよう統一。
+- **【自動回帰テスト更新・拡充】4 列ローカル・5 列リモート双方で極長ファイル名があっても全列合計がペイン幅内に収まることを検証するテストを更新・追加（計 435 実行ケース：3 OS Core 399 ケース ＋ Windows 36 ケース）**。
+
+## [v1.1.27] - 2026-12-11 (新機能: サーバー側ファイルのパーミッション（属性）表示・変更 (CHMOD) を WinForms / Avalonia 両版および FTP/FTPS/SFTP へ実装)
+
+### New Features
+- **【リモート一覧への「属性」列追加 ＆ ソート／自動幅最適化対応】(`MainForm.cs`, `MainWindow.cs`, `PaneItems.cs`, `ThemeManager.cs`, `PlatformServices.cs`, `RemoteStorageClients.cs`)**:
+  - WinForms 版・Avalonia 版双方のサーバー側ファイル一覧へ **「属性 (Permissions)」列** を追加し、`755 (rwxr-xr-x)` 形式で 8 進数とシンボリック権限を一覧表示。
+  - SFTP (`SftpRemoteStorageClient.GetListingAsync`) でも `ISftpFile` の Owner/Group/Others 権限から `Chmod` / `RawPermissions` を自動構築して FTP/FTPS と同一形式で表示。
+  - 数値順ソートおよび 5 列構成でのペイン最大幅自動計算に対応。
+- **【パーミッション変更 (CHMOD) コア＆プロトコル対応】(`src/FTPDX.Core/FtpTransferEngine.cs`, `src/FTPDX.Core/RemoteStorageClients.cs`)**:
+  - `RemotePermissions` / `RemotePermissionHelper`（`000`〜`777` 8 進数・先頭 `0` 付き 4 桁・シンボリック表記の相互解析・検証）および `FtpTransferEngine.ChangePermissionsAsync` / `ChangePermissionsCoreAsync` を新設。
+  - **FTP / FTPS**: `SITE CHMOD <mode> <path>` による属性変更を実装。
+  - **SFTP**: `SftpClient.ChangePermissions` による属性変更を実装。
+  - **WebDAV / Amazon S3**: `SupportsChmod = false` とし、UI メニューを自動無効化（直接呼出時は `NotSupportedException`）。
+  - 単一選択・複数チェック選択・サブフォルダ再帰適用（すべて／ファイルのみ／フォルダのみ）に対応し、再帰実行時はルート `/` 拒否・循環パス防止・シンボリックリンク除外（リンク先への誤変更防止）を徹底。
+- **【CHMOD 設定ダイアログ ＆ 右クリックメニュー】(`MainForm.cs`, `DesktopDialogs.cs`, `MainWindow.cs`, `LocalizationManager.cs`, `lang/*.json`)**:
+  - リモート一覧の右クリックメニューに **「属性変更 (CHMOD)...」** を追加。
+  - 所有者・グループ・その他の **3×3 チェックボックス**、**3 桁 8 進数入力（双方向即時連動）**、**シンボリック即時プレビュー**、**プリセットボタン (`755` / `644` / `600` / `700`)**、およびフォルダ選択時の **再帰適用・対象スコープ切替** を備えた専用ダイアログを Windows / Avalonia 両版へ実装。適用前にセッション一致を確認し、完了後はリモート一覧を自動更新。
+- **【自動回帰テスト拡充】パーミッション解析・検証、非再帰／再帰（ファイルのみ・フォルダのみ・シンボリックリンク除外）、ルート `/` 拒否・エラー集約、5 列カラム幅計算の 4 件の `[Fact]` テストを `PlatformServicesTests.cs` へ追加（計 434 実行ケース：3 OS Core 398 ケース ＋ Windows 36 ケース）**。
+
 ## [v1.1.26] - 2026-12-11 (P1 1件＋P2 3件 全修正: FTPS認証後の無断平文フォールバック防止・一覧完了応答の厳格検証・Linuxごみ箱権限0700/0600保護＆バックスラッシュ復元修正)
 
 ### Security & Critical Fixes (P1: 1件修正)

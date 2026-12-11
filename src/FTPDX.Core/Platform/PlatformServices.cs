@@ -3283,7 +3283,12 @@ public sealed class DefaultRecycleBinService : IRecycleBinService
 /// </summary>
 public static class PaneColumnLayoutCalculator
 {
-    public readonly record struct PaneColumnWidths(int NameWidth, int SizeWidth, int ModifiedWidth, int TypeWidth);
+    public readonly record struct PaneColumnWidths(
+        int NameWidth,
+        int SizeWidth,
+        int ModifiedWidth,
+        int TypeWidth,
+        int PermissionsWidth = 0);
 
     public static PaneColumnWidths Compute(
         int availablePaneWidth,
@@ -3295,20 +3300,24 @@ public static class PaneColumnLayoutCalculator
         int minSizeWidth,
         int minModifiedWidth,
         int minTypeWidth,
-        int maxNameExpansionWidth = 1200)
+        int maxNameExpansionWidth = 1200,
+        int measuredPermissionsWidth = 0,
+        int minPermissionsWidth = 0)
     {
         int wSize = Math.Max(minSizeWidth, measuredSizeWidth);
         int wMod = Math.Max(minModifiedWidth, measuredModifiedWidth);
         int wType = Math.Max(minTypeWidth, measuredTypeWidth);
+        int wPerm = (minPermissionsWidth > 0 || measuredPermissionsWidth > 0)
+            ? Math.Max(minPermissionsWidth, measuredPermissionsWidth)
+            : 0;
 
-        int auxTotal = wSize + wMod + wType;
-        int remainingForName = Math.Max(minNameWidth, availablePaneWidth - auxTotal);
+        int auxTotal = wSize + wMod + wType + wPerm;
+        // v1.1.28: すべての項目（サイズ・更新日時・種類・属性）が画面内に収まる表示を最優先とし、
+        // 名前列にはペイン表示幅から補助列を引いた残り幅だけを割り当てる（長いファイル名でも横スクロールを発生させない）。
+        // ファイル名が省略された場合は、ヘッダー境界のドラッグでユーザーが任意に広げられる。
+        int wName = Math.Max(minNameWidth, availablePaneWidth - auxTotal);
 
-        // ペインの残り最大領域を使いつつ、長いファイル名がある場合は文字数に応じて必要幅まで拡張する
-        int cappedMeasuredName = Math.Min(Math.Max(minNameWidth, measuredNameWidth), Math.Max(remainingForName, maxNameExpansionWidth));
-        int wName = Math.Max(remainingForName, cappedMeasuredName);
-
-        return new PaneColumnWidths(wName, wSize, wMod, wType);
+        return new PaneColumnWidths(wName, wSize, wMod, wType, wPerm);
     }
 
     public static double EstimateDisplayPixelWidth(string? text, double asciiCharPx = 7.4, double wideCharPx = 13.0, double horizontalPaddingPx = 22.0)

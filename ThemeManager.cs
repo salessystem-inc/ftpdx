@@ -440,6 +440,12 @@ public class FileListSorter : IComparer
             DateTime dy = ly.SubItems.Count > 2 && ly.SubItems[2].Tag is DateTime b ? b : DateTime.MinValue;
             result = dx.CompareTo(dy);
         }
+        else if (SortColumn == 4)
+        {
+            int px = lx.SubItems.Count > 4 && lx.SubItems[4].Tag is int a ? a : -1;
+            int py = ly.SubItems.Count > 4 && ly.SubItems[4].Tag is int b ? b : -1;
+            result = px.CompareTo(py);
+        }
         else
         {
             string tx = SortColumn < lx.SubItems.Count ? lx.SubItems[SortColumn].Text : "";

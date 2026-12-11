@@ -15,7 +15,7 @@ namespace FTPDX;
 
 public class MainForm : Form
 {
-    private const string AppVersion = "v1.1.26";
+    private const string AppVersion = "v1.1.28";
 
     private readonly FtpTransferEngine _engine = new();
     private CancellationTokenSource? _transferCts;
@@ -162,7 +162,7 @@ public class MainForm : Form
     private readonly Button _btnDisconnect;
     private readonly Label _lblConnBadge = new() { AutoSize = true, Anchor = AnchorStyles.Left };
 
-    // v1.1.26: プロトコル専用オプションバー（FTP/FTPS時は非表示、SFTP/WebDAV/S3選択時のみ表示）
+    // v1.1.28: プロトコル専用オプションバー（FTP/FTPS時は非表示、SFTP/WebDAV/S3選択時のみ表示）
     private FlowLayoutPanel _protocolBar = null!;
     private Label _lblSftpKey = null!;
     private readonly TextBox _txtSftpKeyPath = new() { Width = 240, Anchor = AnchorStyles.Left };
@@ -211,6 +211,8 @@ public class MainForm : Form
     private readonly Button _btnLocalSelectAll;
     private readonly Button _btnLocalClearSelection;
     private bool _isAdjustingColumns;
+    private int _lastLocalClientWidth;
+    private int _lastRemoteClientWidth;
     private readonly Label _lblLocalSummary = new() { AutoSize = true, Margin = new Padding(4, 3, 4, 3) };
     private readonly BufferedListView _lvLocal = new()
     {
@@ -218,6 +220,7 @@ public class MainForm : Form
         CheckBoxes = true,
         FullRowSelect = true,
         HideSelection = false,
+        ShowItemToolTips = true,
         Dock = DockStyle.Fill,
         AllowDrop = true,
         BorderStyle = BorderStyle.FixedSingle
@@ -240,6 +243,7 @@ public class MainForm : Form
         CheckBoxes = true,
         FullRowSelect = true,
         HideSelection = false,
+        ShowItemToolTips = true,
         Dock = DockStyle.Fill,
         AllowDrop = true,
         BorderStyle = BorderStyle.FixedSingle
@@ -256,6 +260,7 @@ public class MainForm : Form
     private ToolStripMenuItem _ctxRemoteClearSelection = null!;
     private ToolStripMenuItem _ctxRemoteMkdir = null!;
     private ToolStripMenuItem _ctxRemoteRename = null!;
+    private ToolStripMenuItem _ctxRemoteChmod = null!;
     private ToolStripMenuItem _ctxRemoteDelete = null!;
     private ToolStripMenuItem _ctxRemoteCopyPath = null!;
     private ToolStripMenuItem _ctxRemoteRefresh = null!;
@@ -812,7 +817,7 @@ public class MainForm : Form
         _lblConnBadge.Margin = new Padding(10, 4, 8, 4);
         _themedChecks.Add(_chkAllowInvalidCert);
 
-        // 1.5段目 (v1.1.26): プロトコル専用オプションバー（SFTP / WebDAV / Amazon S3 選択時のみ展開）
+        // 1.5段目 (v1.1.28): プロトコル専用オプションバー（SFTP / WebDAV / Amazon S3 選択時のみ展開）
         _protocolBar = new FlowLayoutPanel
         {
             Dock = DockStyle.Top,
@@ -990,6 +995,7 @@ public class MainForm : Form
         _lvRemote.Columns.Add("", 95, HorizontalAlignment.Right);
         _lvRemote.Columns.Add("", 140);
         _lvRemote.Columns.Add("", 80);
+        _lvRemote.Columns.Add("", 120);
 
         remotePane.Controls.Add(_lvRemote);
         remotePane.Controls.Add(remoteFooter);
@@ -1111,6 +1117,7 @@ public class MainForm : Form
         _ctxRemoteClearSelection = new ToolStripMenuItem("", null, (_, _) => ClearRemotePaneSelection());
         _ctxRemoteMkdir = new ToolStripMenuItem("", null, async (_, _) => await CreateRemoteDirectoryPromptAsync());
         _ctxRemoteRename = new ToolStripMenuItem("", null, async (_, _) => await RenameSelectedRemoteItemAsync());
+        _ctxRemoteChmod = new ToolStripMenuItem("", null, async (_, _) => await ChangeSelectedRemotePermissionsAsync());
         _ctxRemoteDelete = new ToolStripMenuItem("", null, async (_, _) => await DeleteSelectedRemoteItemAsync());
         _ctxRemoteCopyPath = new ToolStripMenuItem("", null, (_, _) =>
         {
@@ -1125,7 +1132,7 @@ public class MainForm : Form
         {
             _ctxRemoteDownload, _ctxRemoteClearSelection,
             new ToolStripSeparator(),
-            _ctxRemoteMkdir, _ctxRemoteRename, _ctxRemoteDelete,
+            _ctxRemoteMkdir, _ctxRemoteRename, _ctxRemoteChmod, _ctxRemoteDelete,
             new ToolStripSeparator(),
             _ctxRemoteCopyPath, _ctxRemoteRefresh
         });
@@ -1312,6 +1319,7 @@ public class MainForm : Form
         _lvRemote.Columns[1].Text = T("col.size");
         _lvRemote.Columns[2].Text = T("col.modified");
         _lvRemote.Columns[3].Text = T("col.type");
+        _lvRemote.Columns[4].Text = T("col.permissions");
 
         // 下部タブ＆ステータスバー
         _tabLog.Text = T("tab.log");
@@ -1341,6 +1349,7 @@ public class MainForm : Form
         _ctxRemoteClearSelection.Text = T("ctx.clear_selection");
         _ctxRemoteMkdir.Text = T("ctx.remote.mkdir");
         _ctxRemoteRename.Text = T("ctx.remote.rename");
+        _ctxRemoteChmod.Text = T("ctx.remote.chmod");
         _ctxRemoteDelete.Text = T("ctx.remote.delete");
         _ctxRemoteCopyPath.Text = T("ctx.remote.copy_path");
         _ctxRemoteRefresh.Text = T("ctx.refresh");
@@ -1365,7 +1374,7 @@ public class MainForm : Form
         _toolTip.SetToolTip(_btnExportIni, T("tip.export_ini"));
         _toolTip.SetToolTip(_cmbEncryption, T("tip.encryption"));
         _toolTip.SetToolTip(_txtLocalPath, T("tip.local_path"));
-        _toolTip.SetToolTip(_lvLocal, T("tip.local_list"));
+        _toolTip.SetToolTip(_lblLocalTitle, T("tip.local_list"));
 
         // 表示済みリストの「種類」列テキストも即時翻訳反映し、カラム幅を再最適化
         RetranslateListViewTypeLabels(_lvLocal);
@@ -1585,7 +1594,7 @@ public class MainForm : Form
         ThemeManager.StyleButton(_btnUploadBackupBrowse, _theme);
         ThemeManager.StyleButton(_btnUploadBackupOpen, _theme);
 
-        // v1.1.26: サーバー側旧ファイル自動保存 UI 状態同期
+        // v1.1.28: サーバー側旧ファイル自動保存 UI 状態同期
         var archMode = GetSelectedRemoteArchiveMode();
         bool isTrashMode = archMode == RemoteOldFileArchiveMode.MoveToTrashDir;
         bool remoteReady = IsRemoteViewBoundToActiveSession();
@@ -2014,7 +2023,7 @@ public class MainForm : Form
     }
 
     /// <summary>
-    /// P1-01 / P2-02 (v1.1.26): Web公開フォルダにおける旧ファイル（.bak / 公開ルート内ごみ箱）の情報漏洩・意図しない実行リスクを
+    /// P1-01 / P2-02 (v1.1.28): Web公開フォルダにおける旧ファイル（.bak / 公開ルート内ごみ箱）の情報漏洩・意図しない実行リスクを
     /// FTP接続先(ResourceKey)・退避先パス（大文字小文字区別）単位で明示確認し、異なるサーバーへ確認結果を引き継がない。
     /// </summary>
     private bool EnsureRemoteArchiveSecurityAcknowledged(
@@ -2269,7 +2278,7 @@ public class MainForm : Form
                 try
                 {
                     string normTrash = FtpTransferEngine.ValidateAndNormalizeRemoteArchiveTrashDir(txtTrash.Text);
-                    // v1.1.26: ごみ箱フォルダ自体を閲覧中に設定画面を開いた場合でも誤ってエラー扱いにならないよう、
+                    // v1.1.28: ごみ箱フォルダ自体を閲覧中に設定画面を開いた場合でも誤ってエラー扱いにならないよう、
                     // プレビュー用のサンプルパスのみ退避フォルダ外のパスへ自動フォールバックする
                     string previewSample = sampleRemoteFile;
                     if (FtpTransferEngine.IsRemotePathUnderDirectory(previewSample, normTrash) ||
@@ -2638,6 +2647,7 @@ public class MainForm : Form
         if (_ctxLocalDelete != null) _ctxLocalDelete.Enabled = !busy && hasLocalAnySelection;
         if (_ctxRemoteDownload != null) _ctxRemoteDownload.Enabled = canDownload;
         if (_ctxRemoteClearSelection != null) _ctxRemoteClearSelection.Enabled = _btnRemoteClearSelection.Enabled;
+        if (_ctxRemoteChmod != null) _ctxRemoteChmod.Enabled = !busy && remoteViewReady && _engine.SupportsRemoteChmod && hasRemoteAnySelection;
 
         _txtSftpKeyPath.Enabled = canEditConnection;
         _btnSftpKeyBrowse.Enabled = canEditConnection;
@@ -2693,8 +2703,16 @@ public class MainForm : Form
             AdjustFileListColumns(_lvLocal);
             AdjustFileListColumns(_lvRemote);
         };
-        _lvLocal.SizeChanged += (_, _) => AdjustFileListColumns(_lvLocal);
-        _lvRemote.SizeChanged += (_, _) => AdjustFileListColumns(_lvRemote);
+        // v1.1.28: ユーザーがヘッダー境界をドラッグして横スクロールが発生した際は ClientSize.Height のみ変化するため、
+        // ClientSize.Width が変化したとき（ウィンドウ／スプリッタのリサイズや縦スクロールバー出現時）だけ自動再調整する
+        _lvLocal.SizeChanged += (_, _) =>
+        {
+            if (_lvLocal.ClientSize.Width != _lastLocalClientWidth) AdjustFileListColumns(_lvLocal);
+        };
+        _lvRemote.SizeChanged += (_, _) =>
+        {
+            if (_lvRemote.ClientSize.Width != _lastRemoteClientWidth) AdjustFileListColumns(_lvRemote);
+        };
 
         DpiChanged += (_, _) =>
         {
@@ -3362,7 +3380,7 @@ public class MainForm : Form
     }
 
     /// <summary>
-    /// v1.1.26: 左右ファイル一覧の各列をヘッダー・表示項目の実文字幅から自動計測し、
+    /// v1.1.28: 左右ファイル一覧の各列をヘッダー・表示項目の実文字幅から自動計測し、
     /// 補助列（サイズ・更新日時・種類）を文字切れゼロに保ちつつペイン最大幅を使って名前列を表示する。
     /// </summary>
     private void AdjustFileListColumns(ListView? lv)
@@ -3389,10 +3407,12 @@ public class MainForm : Form
                 return TextRenderer.MeasureText(text, lv.Font, Size.Empty, TextFormatFlags.NoPadding | TextFormatFlags.SingleLine).Width;
             }
 
+            bool hasPermCol = lv.Columns.Count >= 5;
             int wName = Measure(lv.Columns[0].Text) + padHeader;
             int wSize = Measure(lv.Columns[1].Text) + padHeader;
             int wMod = Measure(lv.Columns[2].Text) + padHeader;
             int wType = Measure(lv.Columns[3].Text) + padHeader;
+            int wPerm = hasPermCol ? Measure(lv.Columns[4].Text) + padHeader : 0;
 
             int limit = Math.Min(lv.Items.Count, 500);
             for (int i = 0; i < limit; i++)
@@ -3416,20 +3436,30 @@ public class MainForm : Form
                     int tp = Measure(item.SubItems[3].Text) + padCell;
                     if (tp > wType) wType = tp;
                 }
+                if (hasPermCol && item.SubItems.Count > 4)
+                {
+                    int pm = Measure(item.SubItems[4].Text) + padCell;
+                    if (pm > wPerm) wPerm = pm;
+                }
             }
 
-            int reserveScroll = Scale(4);
+            int reserveScroll = Scale(6);
             var widths = PaneColumnLayoutCalculator.Compute(
                 availablePaneWidth: Math.Max(120, clientW - reserveScroll),
                 measuredNameWidth: wName,
                 measuredSizeWidth: wSize,
                 measuredModifiedWidth: wMod,
                 measuredTypeWidth: wType,
-                minNameWidth: Scale(160),
+                minNameWidth: Scale(120),
                 minSizeWidth: Scale(76),
                 minModifiedWidth: Scale(122),
                 minTypeWidth: Scale(68),
-                maxNameExpansionWidth: Scale(1200));
+                maxNameExpansionWidth: Scale(1200),
+                measuredPermissionsWidth: wPerm,
+                minPermissionsWidth: hasPermCol ? Scale(96) : 0);
+
+            if (ReferenceEquals(lv, _lvLocal)) _lastLocalClientWidth = clientW;
+            else if (ReferenceEquals(lv, _lvRemote)) _lastRemoteClientWidth = clientW;
 
             lv.BeginUpdate();
             try
@@ -3438,6 +3468,7 @@ public class MainForm : Form
                 if (lv.Columns[1].Width != widths.SizeWidth) lv.Columns[1].Width = widths.SizeWidth;
                 if (lv.Columns[2].Width != widths.ModifiedWidth) lv.Columns[2].Width = widths.ModifiedWidth;
                 if (lv.Columns[3].Width != widths.TypeWidth) lv.Columns[3].Width = widths.TypeWidth;
+                if (hasPermCol && lv.Columns[4].Width != widths.PermissionsWidth) lv.Columns[4].Width = widths.PermissionsWidth;
             }
             finally
             {
@@ -3469,7 +3500,7 @@ public class MainForm : Form
     }
 
     /// <summary>
-    /// v1.1.26: ローカルペインでチェックまたは選択されたファイル・フォルダを確認ダイアログのうえで Windows のゴミ箱へ移動する。
+    /// v1.1.28: ローカルペインでチェックまたは選択されたファイル・フォルダを確認ダイアログのうえで Windows のゴミ箱へ移動する。
     /// 完全削除は一切行わず、復旧しやすいゴミ箱移動のみを実施する。
     /// </summary>
     private void DeleteSelectedLocalItemsToRecycleBin()
@@ -3614,12 +3645,16 @@ public class MainForm : Form
             : T("summary.count", dirs, files);
     }
 
-    private static ListViewItem CreateParentListItem()
+    private static ListViewItem CreateParentListItem(bool includePermissionsColumn = false)
     {
         var lvi = new ListViewItem("..", 0) { Tag = ParentDirectorySentinel.Instance };
         lvi.SubItems.Add(new ListViewItem.ListViewSubItem(lvi, "") { Tag = 0L });
         lvi.SubItems.Add(new ListViewItem.ListViewSubItem(lvi, "") { Tag = DateTime.MinValue });
         lvi.SubItems.Add(new ListViewItem.ListViewSubItem(lvi, T("type.parent")) { Tag = false });
+        if (includePermissionsColumn)
+        {
+            lvi.SubItems.Add(new ListViewItem.ListViewSubItem(lvi, "") { Tag = -1 });
+        }
         return lvi;
     }
 
@@ -3651,7 +3686,7 @@ public class MainForm : Form
             {
                 try
                 {
-                    var lvi = new ListViewItem(dir.Name, 1) { Tag = dir.FullName };
+                    var lvi = new ListViewItem(dir.Name, 1) { Tag = dir.FullName, ToolTipText = dir.Name };
                     lvi.SubItems.Add(new ListViewItem.ListViewSubItem(lvi, "") { Tag = 0L });
                     lvi.SubItems.Add(new ListViewItem.ListViewSubItem(lvi, dir.LastWriteTime.ToString("yyyy-MM-dd HH:mm")) { Tag = dir.LastWriteTime });
                     lvi.SubItems.Add(new ListViewItem.ListViewSubItem(lvi, folderLabel) { Tag = true });
@@ -3663,7 +3698,7 @@ public class MainForm : Form
             {
                 try
                 {
-                    var lvi = new ListViewItem(file.Name, 2) { Tag = file.FullName };
+                    var lvi = new ListViewItem(file.Name, 2) { Tag = file.FullName, ToolTipText = file.Name };
                     lvi.SubItems.Add(new ListViewItem.ListViewSubItem(lvi, FormatBytes(file.Length)) { Tag = file.Length });
                     lvi.SubItems.Add(new ListViewItem.ListViewSubItem(lvi, file.LastWriteTime.ToString("yyyy-MM-dd HH:mm")) { Tag = file.LastWriteTime });
                     lvi.SubItems.Add(new ListViewItem.ListViewSubItem(lvi, fileLabel) { Tag = false });
@@ -3863,16 +3898,17 @@ public class MainForm : Form
 
         if (_currentRemotePath != "/")
         {
-            listItems.Add(CreateParentListItem());
+            listItems.Add(CreateParentListItem(includePermissionsColumn: true));
         }
 
         foreach (var item in filtered)
         {
             bool isDir = item.Type == FtpObjectType.Directory;
-            var lvi = new ListViewItem(item.Name, isDir ? 1 : 2) { Tag = item };
+            var lvi = new ListViewItem(item.Name, isDir ? 1 : 2) { Tag = item, ToolTipText = item.Name };
             lvi.SubItems.Add(new ListViewItem.ListViewSubItem(lvi, isDir ? "" : FormatBytes(item.Size)) { Tag = isDir ? 0L : item.Size });
             lvi.SubItems.Add(new ListViewItem.ListViewSubItem(lvi, item.Modified.ToString("yyyy-MM-dd HH:mm")) { Tag = item.Modified });
             lvi.SubItems.Add(new ListViewItem.ListViewSubItem(lvi, isDir ? folderLabel : fileLabel) { Tag = isDir });
+            lvi.SubItems.Add(new ListViewItem.ListViewSubItem(lvi, RemotePermissionHelper.FormatListItemPermissions(item)) { Tag = RemotePermissionHelper.GetSortKey(item) });
             listItems.Add(lvi);
         }
 
@@ -5769,6 +5805,378 @@ public class MainForm : Form
         }
     }
 
+    private List<FtpListItem> GetRemoteChmodTargetItems()
+    {
+        var result = new List<FtpListItem>();
+        foreach (ListViewItem? lvi in _lvRemote.Items)
+        {
+            if (lvi != null && lvi.Checked && lvi.Tag is FtpListItem item)
+            {
+                result.Add(item);
+            }
+        }
+        if (result.Count > 0) return result;
+
+        foreach (ListViewItem? lvi in _lvRemote.SelectedItems)
+        {
+            if (lvi != null && lvi.Tag is FtpListItem item)
+            {
+                result.Add(item);
+            }
+        }
+        return result;
+    }
+
+    private async Task ChangeSelectedRemotePermissionsAsync()
+    {
+        if (!IsRemoteViewBoundToActiveSession() || _isTransferring || _isRecoveryOperationRunning || _isRemoteMutationRunning) return;
+        if (!_engine.SupportsRemoteChmod)
+        {
+            MessageBox.Show(this, T("chmod.not_supported"), T("chmod.title"), MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+
+        var items = GetRemoteChmodTargetItems();
+        if (items.Count == 0) return;
+
+        string reqSession = _engine.ActiveSessionId;
+        string reloadPath = _remoteLoadedPath;
+        bool hasDirectory = items.Any(x => x.Type == FtpObjectType.Directory);
+        RemotePermissions initialPerms = items.Count == 1 && RemotePermissionHelper.TryExtractFromFtpListItem(items[0], out var parsedInitial)
+            ? parsedInitial
+            : (hasDirectory && items.Count == 1 ? new RemotePermissions(7, 5, 5) : new RemotePermissions(6, 4, 4));
+        string currentLabel = items.Count == 1 && RemotePermissionHelper.TryExtractFromFtpListItem(items[0], out var curP)
+            ? curP.FormatDisplay()
+            : T("chmod.unknown");
+        string targetSummary = items.Count == 1
+            ? T("chmod.target_single", items[0].FullName)
+            : T("chmod.target_multi", items.Count);
+
+        var choice = ShowChmodDialog(targetSummary, currentLabel, initialPerms, hasDirectory);
+        if (choice == null) return;
+
+        if (!IsRemoteViewBoundToActiveSession() || !string.Equals(reqSession, _engine.ActiveSessionId, StringComparison.Ordinal))
+        {
+            MessageBox.Show(this, T("msg.session_changed_abort"), "FTPDX", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return;
+        }
+
+        var targets = items
+            .Select(x => new RemoteSelectionTarget(x.FullName, x.Name, x.Type == FtpObjectType.Directory, x.Size))
+            .ToList();
+
+        _isRemoteMutationRunning = true;
+        SyncActionMenuStates();
+        try
+        {
+            var res = await _engine.ChangePermissionsAsync(
+                targets,
+                choice.Value.Permissions.DecimalOctalMode,
+                choice.Value.Recursive,
+                choice.Value.ApplyToFiles,
+                choice.Value.ApplyToDirectories,
+                EnqueueLog,
+                CancellationToken.None);
+
+            await LoadRemoteDirectoryAsync(reloadPath);
+
+            if (res.FailedCount == 0)
+            {
+                EnqueueLog($"CHMOD complete: {choice.Value.Permissions.FormatDisplay()} ({res.SucceededCount} item(s))");
+                MessageBox.Show(
+                    this,
+                    T("chmod.done", choice.Value.Permissions.OctalText, choice.Value.Permissions.SymbolicText, res.SucceededCount),
+                    T("chmod.title"),
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Information);
+            }
+            else
+            {
+                string errDetail = string.Join(Environment.NewLine, res.Errors.Take(6));
+                if (res.Errors.Count > 6) errDetail += Environment.NewLine + T("msg.upload_confirm_more", res.Errors.Count - 6);
+                string msg = res.SucceededCount > 0
+                    ? T("chmod.partial", res.SucceededCount, res.FailedCount, errDetail)
+                    : T("chmod.failed", errDetail);
+                MessageBox.Show(this, msg, T("chmod.title"), MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, T("chmod.failed", ex.Message), T("chmod.title"), MessageBoxButtons.OK, MessageBoxIcon.Error);
+            await LoadRemoteDirectoryAsync(reloadPath);
+        }
+        finally
+        {
+            _isRemoteMutationRunning = false;
+            SyncActionMenuStates();
+        }
+    }
+
+    private (RemotePermissions Permissions, bool Recursive, bool ApplyToFiles, bool ApplyToDirectories)? ShowChmodDialog(
+        string targetSummary,
+        string currentPermLabel,
+        RemotePermissions initialPerms,
+        bool allowRecursive)
+    {
+        using var form = new Form
+        {
+            Text = T("chmod.title"),
+            AutoScaleMode = AutoScaleMode.Dpi,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            MinimumSize = new Size(470, 0),
+            FormBorderStyle = FormBorderStyle.FixedDialog,
+            StartPosition = FormStartPosition.CenterParent,
+            MaximizeBox = false,
+            MinimizeBox = false,
+            BackColor = _theme.BgPanel,
+            ForeColor = _theme.TextPrimary,
+            Font = Font,
+            Padding = new Padding(14)
+        };
+
+        var root = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            ColumnCount = 1,
+            RowCount = 7
+        };
+        root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        for (int r = 0; r < 7; r++) root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+
+        var lblTarget = new Label
+        {
+            Text = $"{targetSummary}\n{T("chmod.current", currentPermLabel)}\n[{_engine.ActiveConnectionDisplay}]",
+            AutoSize = true,
+            MaximumSize = new Size(440, 0),
+            ForeColor = _theme.TextPrimary,
+            Margin = new Padding(0, 0, 0, 10)
+        };
+
+        var grid = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            ColumnCount = 4,
+            RowCount = 4,
+            Margin = new Padding(0, 0, 0, 10)
+        };
+        grid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 37));
+        grid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 21));
+        grid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 21));
+        grid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 21));
+        for (int r = 0; r < 4; r++) grid.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+
+        Label MakeHdr(string text) => new() { Text = text, AutoSize = true, ForeColor = _theme.TextSecondary, Font = new Font(Font, FontStyle.Bold), Margin = new Padding(4, 3, 4, 4) };
+        Label MakeRowLbl(string text) => new() { Text = text, AutoSize = true, ForeColor = _theme.TextPrimary, Margin = new Padding(4, 5, 8, 4) };
+        CheckBox MakePermChk(bool init) => new() { AutoSize = true, Checked = init, ForeColor = _theme.TextPrimary, Margin = new Padding(8, 3, 4, 3) };
+
+        grid.Controls.Add(MakeHdr(""), 0, 0);
+        grid.Controls.Add(MakeHdr(T("chmod.read")), 1, 0);
+        grid.Controls.Add(MakeHdr(T("chmod.write")), 2, 0);
+        grid.Controls.Add(MakeHdr(T("chmod.exec")), 3, 0);
+
+        var chkOR = MakePermChk(initialPerms.OwnerRead);
+        var chkOW = MakePermChk(initialPerms.OwnerWrite);
+        var chkOX = MakePermChk(initialPerms.OwnerExecute);
+        var chkGR = MakePermChk(initialPerms.GroupRead);
+        var chkGW = MakePermChk(initialPerms.GroupWrite);
+        var chkGX = MakePermChk(initialPerms.GroupExecute);
+        var chkTR = MakePermChk(initialPerms.OthersRead);
+        var chkTW = MakePermChk(initialPerms.OthersWrite);
+        var chkTX = MakePermChk(initialPerms.OthersExecute);
+
+        grid.Controls.Add(MakeRowLbl(T("chmod.owner")), 0, 1);
+        grid.Controls.Add(chkOR, 1, 1);
+        grid.Controls.Add(chkOW, 2, 1);
+        grid.Controls.Add(chkOX, 3, 1);
+
+        grid.Controls.Add(MakeRowLbl(T("chmod.group")), 0, 2);
+        grid.Controls.Add(chkGR, 1, 2);
+        grid.Controls.Add(chkGW, 2, 2);
+        grid.Controls.Add(chkGX, 3, 2);
+
+        grid.Controls.Add(MakeRowLbl(T("chmod.others")), 0, 3);
+        grid.Controls.Add(chkTR, 1, 3);
+        grid.Controls.Add(chkTW, 2, 3);
+        grid.Controls.Add(chkTX, 3, 3);
+
+        var numRow = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            Margin = new Padding(0, 0, 0, 8)
+        };
+        var lblNum = new Label { Text = T("chmod.numeric_label"), AutoSize = true, ForeColor = _theme.TextPrimary, Margin = new Padding(0, 5, 8, 0) };
+        var txtMode = new TextBox
+        {
+            Text = initialPerms.OctalText,
+            MaxLength = 4,
+            Width = 72,
+            BackColor = _theme.BgInput,
+            ForeColor = _theme.TextPrimary,
+            Font = new Font("Consolas", 10f, FontStyle.Bold),
+            Margin = new Padding(0, 1, 10, 0)
+        };
+        var lblSym = new Label
+        {
+            Text = initialPerms.SymbolicText,
+            AutoSize = true,
+            ForeColor = _theme.AccentPrimary,
+            Font = new Font("Consolas", 10f, FontStyle.Bold),
+            Margin = new Padding(0, 5, 0, 0)
+        };
+        numRow.Controls.Add(lblNum);
+        numRow.Controls.Add(txtMode);
+        numRow.Controls.Add(lblSym);
+
+        var presetRow = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            Margin = new Padding(0, 0, 0, 10)
+        };
+        presetRow.Controls.Add(new Label { Text = T("chmod.presets_label"), AutoSize = true, ForeColor = _theme.TextSecondary, Margin = new Padding(0, 5, 6, 0) });
+
+        bool syncing = false;
+        void ApplyPermsToControls(RemotePermissions p, bool updateText)
+        {
+            syncing = true;
+            try
+            {
+                chkOR.Checked = p.OwnerRead; chkOW.Checked = p.OwnerWrite; chkOX.Checked = p.OwnerExecute;
+                chkGR.Checked = p.GroupRead; chkGW.Checked = p.GroupWrite; chkGX.Checked = p.GroupExecute;
+                chkTR.Checked = p.OthersRead; chkTW.Checked = p.OthersWrite; chkTX.Checked = p.OthersExecute;
+                if (updateText) txtMode.Text = p.OctalText;
+                lblSym.Text = p.SymbolicText;
+            }
+            finally { syncing = false; }
+        }
+
+        void SyncFromCheckboxes()
+        {
+            if (syncing) return;
+            var p = RemotePermissions.FromFlags(
+                chkOR.Checked, chkOW.Checked, chkOX.Checked,
+                chkGR.Checked, chkGW.Checked, chkGX.Checked,
+                chkTR.Checked, chkTW.Checked, chkTX.Checked);
+            ApplyPermsToControls(p, updateText: true);
+        }
+
+        foreach (var c in new[] { chkOR, chkOW, chkOX, chkGR, chkGW, chkGX, chkTR, chkTW, chkTX })
+        {
+            c.CheckedChanged += (_, _) => SyncFromCheckboxes();
+        }
+        txtMode.TextChanged += (_, _) =>
+        {
+            if (syncing) return;
+            if (RemotePermissionHelper.TryParseOctalMode(txtMode.Text, out var parsed))
+            {
+                ApplyPermsToControls(parsed, updateText: false);
+            }
+            else
+            {
+                lblSym.Text = "---";
+            }
+        };
+
+        foreach (string preset in new[] { "755", "644", "600", "700" })
+        {
+            var pBtn = CreateButton(preset, padH: 8);
+            ThemeManager.StyleButton(pBtn, _theme);
+            string captured = preset;
+            pBtn.Click += (_, _) =>
+            {
+                if (RemotePermissionHelper.TryParseOctalMode(captured, out var p))
+                    ApplyPermsToControls(p, updateText: true);
+            };
+            presetRow.Controls.Add(pBtn);
+        }
+
+        var chkRecursive = new CheckBox
+        {
+            Text = T("chmod.recursive"),
+            AutoSize = true,
+            Checked = false,
+            Enabled = allowRecursive,
+            Visible = allowRecursive,
+            ForeColor = _theme.TextPrimary,
+            Margin = new Padding(0, 0, 0, 4)
+        };
+
+        var scopeRow = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            Visible = allowRecursive,
+            Margin = new Padding(16, 0, 0, 10)
+        };
+        var radAll = new RadioButton { Text = T("chmod.scope_all"), AutoSize = true, Checked = true, Enabled = false, ForeColor = _theme.TextPrimary };
+        var radFiles = new RadioButton { Text = T("chmod.scope_files"), AutoSize = true, Enabled = false, ForeColor = _theme.TextPrimary };
+        var radDirs = new RadioButton { Text = T("chmod.scope_dirs"), AutoSize = true, Enabled = false, ForeColor = _theme.TextPrimary };
+        scopeRow.Controls.AddRange(new Control[] { radAll, radFiles, radDirs });
+        chkRecursive.CheckedChanged += (_, _) =>
+        {
+            bool en = chkRecursive.Checked;
+            radAll.Enabled = en;
+            radFiles.Enabled = en;
+            radDirs.Enabled = en;
+        };
+
+        RemotePermissions confirmedPerms = initialPerms;
+        var btnPanel = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            FlowDirection = FlowDirection.RightToLeft,
+            Margin = Padding.Empty
+        };
+        var ok = CreateButton(T("common.ok"), bold: true, padH: 14);
+        ok.Click += (_, _) =>
+        {
+            if (!RemotePermissionHelper.TryParseOctalMode(txtMode.Text, out var parsed))
+            {
+                MessageBox.Show(form, T("chmod.invalid_mode"), T("chmod.title"), MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                txtMode.Focus();
+                return;
+            }
+            confirmedPerms = parsed;
+            form.DialogResult = DialogResult.OK;
+            form.Close();
+        };
+        var cancel = CreateButton(T("common.cancel"), padH: 12);
+        cancel.DialogResult = DialogResult.Cancel;
+        ThemeManager.StyleButton(ok, _theme, _theme.AccentPrimary);
+        ThemeManager.StyleButton(cancel, _theme);
+        btnPanel.Controls.Add(cancel);
+        btnPanel.Controls.Add(ok);
+
+        root.Controls.Add(lblTarget, 0, 0);
+        root.Controls.Add(grid, 0, 1);
+        root.Controls.Add(numRow, 0, 2);
+        root.Controls.Add(presetRow, 0, 3);
+        root.Controls.Add(chkRecursive, 0, 4);
+        root.Controls.Add(scopeRow, 0, 5);
+        root.Controls.Add(btnPanel, 0, 6);
+
+        form.Controls.Add(root);
+        form.AcceptButton = ok;
+        form.CancelButton = cancel;
+
+        if (form.ShowDialog(this) != DialogResult.OK) return null;
+        bool recursive = allowRecursive && chkRecursive.Checked;
+        bool applyFiles = !recursive || radAll.Checked || radFiles.Checked;
+        bool applyDirs = !recursive || radAll.Checked || radDirs.Checked;
+        return (confirmedPerms, recursive, applyFiles, applyDirs);
+    }
+
     private async Task DeleteSelectedRemoteItemAsync()
     {
         if (!IsRemoteViewBoundToActiveSession() || _isTransferring || _isRecoveryOperationRunning || _isRemoteMutationRunning || _lvRemote.SelectedItems.Count == 0) return;
@@ -6447,7 +6855,7 @@ public class MainForm : Form
             return;
         }
 
-        // P1-01 (v1.1.26): FFFTP の全設定暗号化 INI (EncryptedOptions / EncryptAll=1) は検出時点で確実に中止し、保存・全置換へ進ませない
+        // P1-01 (v1.1.28): FFFTP の全設定暗号化 INI (EncryptedOptions / EncryptAll=1) は検出時点で確実に中止し、保存・全置換へ進ませない
         if (preview.IsEncryptedAllSettings)
         {
             EnqueueLog("INI import blocked: unsupported FFFTP EncryptedOptions / EncryptAll=1 INI detected.");
@@ -6484,7 +6892,7 @@ public class MainForm : Form
                 retryAttempt++;
             }
 
-            // P2-04 (v1.1.26): 全設定暗号化 INI 等で 1 件も復号できなかった場合は既存ブックマークを保護して安全中止する
+            // P2-04 (v1.1.28): 全設定暗号化 INI 等で 1 件も復号できなかった場合は既存ブックマークを保護して安全中止する
             if (res.Bookmarks.Count == 0 && res.PasswordUndecryptedCount > 0)
             {
                 EnqueueLog("INI import aborted: 0 host entries could be decrypted from EncryptedOptions INI.");
@@ -6492,7 +6900,7 @@ public class MainForm : Form
                 return;
             }
 
-            // P2-04 (v1.1.26): 未復号ホストがある場合は保存前に該当ホスト一覧を示して続行確認し、同名既存パスワードを保護する
+            // P2-04 (v1.1.28): 未復号ホストがある場合は保存前に該当ホスト一覧を示して続行確認し、同名既存パスワードを保護する
             if (res.PasswordUndecryptedCount > 0)
             {
                 var listSb = new StringBuilder();
@@ -6794,7 +7202,7 @@ public class MainForm : Form
         void SyncExportPassInputs()
         {
             txtMaster.Enabled = chkPass.Checked;
-            // P2-01 (v1.1.26): 未入力だけでなく公開既定固定鍵 ("DefaultPassword") の手入力時も互換モード明示同意を必須化
+            // P2-01 (v1.1.28): 未入力だけでなく公開既定固定鍵 ("DefaultPassword") の手入力時も互換モード明示同意を必須化
             bool usesDefaultWeak = FfftpIniMigrator.IsDefaultWeakMasterPassword(txtMaster.Text);
             chkCompatWeak.Enabled = chkPass.Checked && usesDefaultWeak;
             if (!chkPass.Checked || !usesDefaultWeak)
@@ -6832,7 +7240,7 @@ public class MainForm : Form
                 }
                 else
                 {
-                    // P2-02 (v1.1.26): FFFTP 標準画面で復元可能なマスターパスワード条件を事前検証
+                    // P2-02 (v1.1.28): FFFTP 標準画面で復元可能なマスターパスワード条件を事前検証
                     var pwErr = FfftpIniMigrator.ValidateExportMasterPassword(txtMaster.Text);
                     if (pwErr == FfftpIniMigrator.ExportMasterPasswordValidationError.LeadingOrTrailingAsciiSpace)
                     {
@@ -6870,7 +7278,7 @@ public class MainForm : Form
         form.CancelButton = cancel;
 
         if (form.ShowDialog(this) != DialogResult.OK) return null;
-        // P2-03 (v1.1.26): パスワード除外時は無効化された入力欄に残った独自マスターを渡さない
+        // P2-03 (v1.1.28): パスワード除外時は無効化された入力欄に残った独自マスターを渡さない
         return (chkPass.Checked, chkPass.Checked ? txtMaster.Text : "", chkPass.Checked && chkCompatWeak.Checked);
     }
 

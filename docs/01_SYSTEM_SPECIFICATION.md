@@ -5,7 +5,7 @@
 # FTPDX システム全体仕様書
 
 - **プロダクト名**: FTPDX
-- **バージョン**: v1.1.26
+- **バージョン**: v1.1.28
 - **作成者**: salessystem-inc
 - **公式サイト**: https://ftpdx.jp/
 - **リポジトリ**: https://github.com/salessystem-inc/ftpdx
@@ -38,7 +38,7 @@
 | 多言語アーキテクチャ | 組込 `ja` / `en` + 外部 JSON 言語パック (`lang\*.json` / `%AppData%\FTPDX\lang\*.json`) |
 | ビルド方式 | `.bat` 1回実行による OS自動判別・.NET 10 SDK自動導入・単一 `.exe` 生成 |
 | CI/CD 自動配布 | GitHub Actions (`windows-latest`) による自動ビルド・タグリリース |
-| 配布形態 | ポータブル版（`dist\FTPDX.exe` / `dist-standalone\FTPDX.exe`）および Windows インストーラー版（`dist-installer\FTPDX_Setup_v1.1.26.exe` / `dist-installer-standalone\FTPDX_Setup_v1.1.26_standalone.exe`） |
+| 配布形態 | ポータブル版（`dist\FTPDX.exe` / `dist-standalone\FTPDX.exe`）および Windows インストーラー版（`dist-installer\FTPDX_Setup_v1.1.28.exe` / `dist-installer-standalone\FTPDX_Setup_v1.1.28_standalone.exe`） |
 
 ---
 
@@ -147,7 +147,7 @@ ftpdx/
   "code": "ko",
   "name": "한국어",
   "author": "Contributor Name",
-  "version": "1.1.26",
+  "version": "1.1.28",
   "strings": {
     "menu.conn": "연결(&C)"
   }

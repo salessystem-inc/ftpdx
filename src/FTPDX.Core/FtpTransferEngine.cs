@@ -41,6 +41,164 @@ public record FtpConnectionInfo(
 
 public record RemoteSelectionTarget(string FullName, string Name, bool IsDirectory, long Size);
 
+public readonly record struct RemotePermissions(int Owner, int Group, int Others)
+{
+    public bool OwnerRead => (Owner & 4) != 0;
+    public bool OwnerWrite => (Owner & 2) != 0;
+    public bool OwnerExecute => (Owner & 1) != 0;
+    public bool GroupRead => (Group & 4) != 0;
+    public bool GroupWrite => (Group & 2) != 0;
+    public bool GroupExecute => (Group & 1) != 0;
+    public bool OthersRead => (Others & 4) != 0;
+    public bool OthersWrite => (Others & 2) != 0;
+    public bool OthersExecute => (Others & 1) != 0;
+
+    public int DecimalOctalMode => Owner * 100 + Group * 10 + Others;
+    public string OctalText => $"{Owner}{Group}{Others}";
+    public string SymbolicText => RemotePermissionHelper.FormatSymbolic(Owner, Group, Others);
+    public string FormatDisplay() => $"{OctalText} ({SymbolicText})";
+
+    public static RemotePermissions FromFlags(
+        bool ownerRead, bool ownerWrite, bool ownerExecute,
+        bool groupRead, bool groupWrite, bool groupExecute,
+        bool othersRead, bool othersWrite, bool othersExecute)
+        => new(
+            (ownerRead ? 4 : 0) | (ownerWrite ? 2 : 0) | (ownerExecute ? 1 : 0),
+            (groupRead ? 4 : 0) | (groupWrite ? 2 : 0) | (groupExecute ? 1 : 0),
+            (othersRead ? 4 : 0) | (othersWrite ? 2 : 0) | (othersExecute ? 1 : 0));
+}
+
+public sealed record RemoteChmodResult(
+    int SucceededCount,
+    int FailedCount,
+    int SkippedSymlinkCount,
+    List<string> Errors);
+
+/// <summary>
+/// v1.1.27: サーバー側ファイルの UNIX パーミッション (000〜777) の解析・書式化・妥当性検証を担う共通ヘルパー。
+/// </summary>
+public static class RemotePermissionHelper
+{
+    public static string FormatSymbolic(int owner, int group, int others)
+    {
+        static void WriteTriad(Span<char> dest, int bits)
+        {
+            dest[0] = (bits & 4) != 0 ? 'r' : '-';
+            dest[1] = (bits & 2) != 0 ? 'w' : '-';
+            dest[2] = (bits & 1) != 0 ? 'x' : '-';
+        }
+        Span<char> buf = stackalloc char[9];
+        WriteTriad(buf.Slice(0, 3), owner);
+        WriteTriad(buf.Slice(3, 3), group);
+        WriteTriad(buf.Slice(6, 3), others);
+        return new string(buf);
+    }
+
+    public static bool TryFromDecimalOctal(int decimalOctalMode, out RemotePermissions permissions)
+    {
+        permissions = default;
+        if (decimalOctalMode < 0 || decimalOctalMode > 777) return false;
+        int owner = decimalOctalMode / 100;
+        int group = (decimalOctalMode / 10) % 10;
+        int others = decimalOctalMode % 10;
+        if (owner > 7 || group > 7 || others > 7) return false;
+        permissions = new RemotePermissions(owner, group, others);
+        return true;
+    }
+
+    /// <summary>
+    /// "755", "0755", "644", "0600" 等の 3 桁（または先頭 0 付きの 4 桁）8 進パーミッション文字列を厳密解析する。
+    /// </summary>
+    public static bool TryParseOctalMode(string? input, out RemotePermissions permissions)
+    {
+        permissions = default;
+        if (string.IsNullOrWhiteSpace(input)) return false;
+        string s = input.Trim();
+        if (s.Length == 4 && s[0] == '0')
+        {
+            s = s[1..];
+        }
+        if (s.Length != 3) return false;
+        if (s[0] < '0' || s[0] > '7' || s[1] < '0' || s[1] > '7' || s[2] < '0' || s[2] > '7')
+        {
+            return false;
+        }
+        permissions = new RemotePermissions(s[0] - '0', s[1] - '0', s[2] - '0');
+        return true;
+    }
+
+    /// <summary>
+    /// "rwxr-xr-x", "-rw-r--r--", "drwxr-xr-x", "rwsr-xr-t" 等のシンボリック権限表記を解析する。
+    /// </summary>
+    public static bool TryParseSymbolicMode(string? raw, out RemotePermissions permissions)
+    {
+        permissions = default;
+        if (string.IsNullOrWhiteSpace(raw)) return false;
+        string s = raw.Trim();
+        if (s.Length == 10 && s[0] is '-' or 'd' or 'l' or 'c' or 'b' or 'p' or 's')
+        {
+            s = s[1..];
+        }
+        if (s.Length < 9) return false;
+        if (s.Length > 9) s = s[..9];
+
+        static bool TryParseTriad(ReadOnlySpan<char> t, out int bits)
+        {
+            bits = 0;
+            if (t[0] == 'r') bits |= 4;
+            else if (t[0] != '-') return false;
+
+            if (t[1] == 'w') bits |= 2;
+            else if (t[1] != '-') return false;
+
+            if (t[2] is 'x' or 's' or 't') bits |= 1;
+            else if (t[2] is not ('-' or 'S' or 'T')) return false;
+
+            return true;
+        }
+
+        var span = s.AsSpan();
+        if (!TryParseTriad(span.Slice(0, 3), out int o) ||
+            !TryParseTriad(span.Slice(3, 3), out int g) ||
+            !TryParseTriad(span.Slice(6, 3), out int ot))
+        {
+            return false;
+        }
+
+        permissions = new RemotePermissions(o, g, ot);
+        return true;
+    }
+
+    public static bool TryExtractFromFtpListItem(FtpListItem? item, out RemotePermissions permissions)
+    {
+        permissions = default;
+        if (item == null) return false;
+
+        if (TryParseSymbolicMode(item.RawPermissions, out permissions))
+        {
+            return true;
+        }
+
+        if (item.Chmod > 0)
+        {
+            int low3 = item.Chmod % 1000;
+            if (TryFromDecimalOctal(low3, out permissions))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    public static string FormatListItemPermissions(FtpListItem? item)
+        => TryExtractFromFtpListItem(item, out var perms) ? perms.FormatDisplay() : "";
+
+    public static int GetSortKey(FtpListItem? item)
+        => TryExtractFromFtpListItem(item, out var perms) ? perms.DecimalOctalMode : -1;
+}
+
+
 public record LocalSelectionTarget(string LocalPath, bool IsDirectory, bool IsTypeUnknown = false);
 
 public record ResolvedUnknownLocalTargetInfo(string LocalPath, bool IsDirectory, int FileCount, long TotalBytes, int ScanErrorCount = 0);
@@ -4169,6 +4327,7 @@ public class FtpTransferEngine : IAsyncDisposable
     private long _globalThrottleUntilTicks;
 
     public bool IsConfigured => _connInfo != null;
+    public bool SupportsRemoteChmod => _browseClient?.SupportsChmod == true;
     public bool IsConnected => _browseClient?.IsConnected == true;
     public FtpConnectionInfo? ActiveConnectionInfo => _connInfo;
     public string ActiveSessionId => _activeSessionId;
@@ -6819,6 +6978,245 @@ public class FtpTransferEngine : IAsyncDisposable
         {
             try { UploadRecoveryJournal.RemoveStrict(opLock.Id); } catch { UploadRecoveryJournal.UnmarkActiveInProcess(opLock.Id); }
         }
+    }
+
+    /// <summary>
+    /// v1.1.27: サーバー上のファイル・フォルダのパーミッション (000〜777) を変更する（FTP/FTPS の SITE CHMOD および SFTP 対応）。
+    /// 再帰適用時はシンボリックリンク先へ絶対に辿らず、循環パスを防止したうえで安全に適用する。
+    /// </summary>
+    public async Task<RemoteChmodResult> ChangePermissionsAsync(
+        IReadOnlyList<RemoteSelectionTarget> targets,
+        int decimalOctalMode,
+        bool recursive,
+        bool applyToFiles,
+        bool applyToDirectories,
+        Action<string> log,
+        CancellationToken ct)
+    {
+        if (_connInfo == null) throw new InvalidOperationException("サーバーに接続してください。");
+        if (!RemotePermissionHelper.TryFromDecimalOctal(decimalOctalMode, out var perms))
+        {
+            throw new ArgumentOutOfRangeException(nameof(decimalOctalMode), "パーミッションは 000〜777 の有効な 8 進数で指定してください。");
+        }
+        if (targets == null || targets.Count == 0)
+        {
+            return new RemoteChmodResult(0, 0, 0, new List<string>());
+        }
+
+        return await ExecuteBrowseMutationLockedAsync(async (_, reconnect) =>
+        {
+            if (_browseClient == null || !_browseClient.SupportsChmod)
+            {
+                throw new NotSupportedException("現在の接続プロトコル（WebDAV / Amazon S3 等）は UNIX パーミッション変更 (CHMOD) に対応していません。");
+            }
+
+            return await ChangePermissionsCoreAsync(
+                targets,
+                perms.DecimalOctalMode,
+                recursive,
+                applyToFiles,
+                applyToDirectories,
+                listDirectoryAsync: async (dirPath, token) =>
+                {
+                    try
+                    {
+                        return await _browseClient!.GetListingAsync(dirPath, FtpListOption.Auto, token);
+                    }
+                    catch (OperationCanceledException) when (token.IsCancellationRequested)
+                    {
+                        throw;
+                    }
+                    catch (Exception ex) when (!IsFtpProtocolRejection(ex))
+                    {
+                        await reconnect(token);
+                        return await _browseClient!.GetListingAsync(dirPath, FtpListOption.Auto, token);
+                    }
+                },
+                setPermissionsAsync: async (remotePath, mode, token) =>
+                {
+                    try
+                    {
+                        await _browseClient!.SetPermissionsAsync(remotePath, mode, token);
+                    }
+                    catch (OperationCanceledException) when (token.IsCancellationRequested)
+                    {
+                        throw;
+                    }
+                    catch (Exception ex) when (!IsFtpProtocolRejection(ex) && ex is not NotSupportedException)
+                    {
+                        await reconnect(token);
+                        await _browseClient!.SetPermissionsAsync(remotePath, mode, token);
+                    }
+                },
+                log,
+                ct);
+        }, ct);
+    }
+
+    internal static async Task<RemoteChmodResult> ChangePermissionsCoreAsync(
+        IReadOnlyList<RemoteSelectionTarget> targets,
+        int decimalOctalMode,
+        bool recursive,
+        bool applyToFiles,
+        bool applyToDirectories,
+        Func<string, CancellationToken, Task<FtpListItem[]>> listDirectoryAsync,
+        Func<string, int, CancellationToken, Task> setPermissionsAsync,
+        Action<string>? log,
+        CancellationToken ct)
+    {
+        if (!RemotePermissionHelper.TryFromDecimalOctal(decimalOctalMode, out var perms))
+        {
+            throw new ArgumentOutOfRangeException(nameof(decimalOctalMode), "パーミッションは 000〜777 の有効な 8 進数で指定してください。");
+        }
+
+        int succeeded = 0;
+        int failed = 0;
+        int skippedSymlinks = 0;
+        var errors = new List<string>();
+        var appliedPaths = new HashSet<string>(StringComparer.Ordinal);
+        var visitedDirs = new HashSet<string>(StringComparer.Ordinal);
+
+        async Task ApplySingleAsync(string path, bool isDir)
+        {
+            if (isDir && !applyToDirectories) return;
+            if (!isDir && !applyToFiles) return;
+            if (!appliedPaths.Add(path)) return;
+
+            try
+            {
+                await setPermissionsAsync(path, perms.DecimalOctalMode, ct);
+                succeeded++;
+                log?.Invoke($"[CHMOD] {perms.OctalText} ({perms.SymbolicText}) -> {path}");
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                failed++;
+                errors.Add($"{path}: {ex.Message}");
+                log?.Invoke($"[CHMOD Error] {path}: {ex.Message}");
+            }
+        }
+
+        async Task WalkRecursiveAsync(string rootDir)
+        {
+            var stack = new Stack<string>();
+            if (visitedDirs.Add(rootDir)) stack.Push(rootDir);
+
+            while (stack.Count > 0)
+            {
+                ct.ThrowIfCancellationRequested();
+                string dir = stack.Pop();
+                FtpListItem[] children;
+                try
+                {
+                    children = await listDirectoryAsync(dir, ct);
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    failed++;
+                    errors.Add($"{dir}: {ex.Message}");
+                    log?.Invoke($"[CHMOD Scan Error] {dir}: {ex.Message}");
+                    continue;
+                }
+
+                foreach (var child in children)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    if (child == null || child.Name is "." or "..") continue;
+
+                    string childPath = string.IsNullOrWhiteSpace(child.FullName)
+                        ? (dir == "/" ? "/" + child.Name : dir.TrimEnd('/') + "/" + child.Name)
+                        : child.FullName;
+
+                    try
+                    {
+                        childPath = ValidateExactRemotePath(childPath);
+                    }
+                    catch (Exception ex)
+                    {
+                        failed++;
+                        errors.Add($"{childPath}: {ex.Message}");
+                        continue;
+                    }
+
+                    // 再帰 CHMOD ではシンボリックリンクを絶対に辿らず、リンク先への誤適用を防ぐ
+                    if (child.Type == FtpObjectType.Link)
+                    {
+                        skippedSymlinks++;
+                        log?.Invoke($"[CHMOD Skip Symlink] {childPath}");
+                        continue;
+                    }
+
+                    bool childIsDir = child.Type == FtpObjectType.Directory;
+                    await ApplySingleAsync(childPath, childIsDir);
+                    if (childIsDir && visitedDirs.Add(childPath))
+                    {
+                        stack.Push(childPath);
+                    }
+                }
+            }
+        }
+
+        foreach (var t in targets)
+        {
+            ct.ThrowIfCancellationRequested();
+            string exact;
+            try
+            {
+                exact = ValidateExactRemotePath(t.FullName);
+            }
+            catch (Exception ex)
+            {
+                failed++;
+                errors.Add($"{t.FullName}: {ex.Message}");
+                continue;
+            }
+
+            if (exact == "/")
+            {
+                failed++;
+                errors.Add("/: ルートディレクトリ (/) のパーミッション変更は安全のためブロックしました。");
+                continue;
+            }
+
+            if (!recursive)
+            {
+                if (!appliedPaths.Add(exact)) continue;
+                try
+                {
+                    await setPermissionsAsync(exact, perms.DecimalOctalMode, ct);
+                    succeeded++;
+                    log?.Invoke($"[CHMOD] {perms.OctalText} ({perms.SymbolicText}) -> {exact}");
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    failed++;
+                    errors.Add($"{exact}: {ex.Message}");
+                    log?.Invoke($"[CHMOD Error] {exact}: {ex.Message}");
+                }
+            }
+            else
+            {
+                await ApplySingleAsync(exact, t.IsDirectory);
+                if (t.IsDirectory)
+                {
+                    await WalkRecursiveAsync(exact);
+                }
+            }
+        }
+
+        return new RemoteChmodResult(succeeded, failed, skippedSymlinks, errors);
     }
 
     /// <summary>

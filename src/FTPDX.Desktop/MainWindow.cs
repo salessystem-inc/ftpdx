@@ -24,7 +24,7 @@ namespace FTPDX.Desktop;
 
 public sealed class MainWindow : Window
 {
-    private const string AppVersion = "1.1.26";
+    private const string AppVersion = "1.1.28";
 
     private readonly FtpTransferEngine _engine = new();
     private readonly AppSettings _settings;
@@ -155,6 +155,7 @@ public sealed class MainWindow : Window
     private MenuItem _ctxRemoteDownload = null!;
     private MenuItem _ctxRemoteClearSel = null!;
     private MenuItem _ctxRemoteRename = null!;
+    private MenuItem _ctxRemoteChmod = null!;
     private MenuItem _ctxRemoteDelete = null!;
     private MenuItem _ctxRemoteCopyPath = null!;
     private MenuItem _ctxRemoteMkdir = null!;
@@ -676,6 +677,7 @@ public sealed class MainWindow : Window
                 return g;
             })
         };
+        ScrollViewer.SetHorizontalScrollBarVisibility(_lvLocal, ScrollBarVisibility.Disabled);
         _lvLocal.SelectionChanged += (_, _) => UpdateActionButtons();
         _lvLocal.KeyDown += async (_, e) =>
         {
@@ -766,7 +768,7 @@ public sealed class MainWindow : Window
         DockPanel.SetDock(nav, Dock.Top);
         dock.Children.Add(nav);
 
-        var colHdr = BuildColumnHeaderRow(col => SortRemoteBy(col), _remoteColWidths);
+        var colHdr = BuildColumnHeaderRow(col => SortRemoteBy(col), _remoteColWidths, includePermissionsColumn: true);
         DockPanel.SetDock(colHdr, Dock.Top);
         dock.Children.Add(colHdr);
 
@@ -780,7 +782,7 @@ public sealed class MainWindow : Window
             ItemTemplate = new FuncDataTemplate<RemotePaneItem>((item, _) =>
             {
                 if (item == null) return new TextBlock();
-                var g = new Grid { ColumnDefinitions = ColumnDefinitions.Parse("28,*,Auto,Auto,Auto") };
+                var g = new Grid { ColumnDefinitions = ColumnDefinitions.Parse("28,*,Auto,Auto,Auto,Auto") };
                 var chk = new CheckBox
                 {
                     IsVisible = item.CanCheck,
@@ -814,11 +816,21 @@ public sealed class MainWindow : Window
                     Margin = new Thickness(6, 0, 2, 0),
                     [!Layoutable.WidthProperty] = new Binding(nameof(PaneColumnWidthsState.ModifiedWidth)) { Source = _remoteColWidths }
                 };
-                Grid.SetColumn(chk, 0); Grid.SetColumn(name, 1); Grid.SetColumn(type, 2); Grid.SetColumn(size, 3); Grid.SetColumn(mod, 4);
-                g.Children.Add(chk); g.Children.Add(name); g.Children.Add(type); g.Children.Add(size); g.Children.Add(mod);
+                var perm = new TextBlock
+                {
+                    Text = item.PermissionsText,
+                    VerticalAlignment = VerticalAlignment.Center,
+                    FontFamily = new FontFamily("Consolas, Menlo, monospace"),
+                    FontSize = 11,
+                    Margin = new Thickness(6, 0, 2, 0),
+                    [!Layoutable.WidthProperty] = new Binding(nameof(PaneColumnWidthsState.PermissionsWidth)) { Source = _remoteColWidths }
+                };
+                Grid.SetColumn(chk, 0); Grid.SetColumn(name, 1); Grid.SetColumn(type, 2); Grid.SetColumn(size, 3); Grid.SetColumn(mod, 4); Grid.SetColumn(perm, 5);
+                g.Children.Add(chk); g.Children.Add(name); g.Children.Add(type); g.Children.Add(size); g.Children.Add(mod); g.Children.Add(perm);
                 return g;
             })
         };
+        ScrollViewer.SetHorizontalScrollBarVisibility(_lvRemote, ScrollBarVisibility.Disabled);
         _lvRemote.SelectionChanged += (_, _) => UpdateActionButtons();
         _lvRemote.KeyDown += async (_, e) =>
         {
@@ -845,6 +857,7 @@ public sealed class MainWindow : Window
         _ctxRemoteDownload = MakeMenuItem("ctx.remote.download", async () => await StartDownloadAsync());
         _ctxRemoteClearSel = MakeMenuItem("ctx.clear_selection", ClearRemoteSelection);
         _ctxRemoteRename = MakeMenuItem("ctx.remote.rename", async () => await RenameSelectedRemoteItemAsync());
+        _ctxRemoteChmod = MakeMenuItem("ctx.remote.chmod", async () => await ChangeSelectedRemotePermissionsAsync());
         _ctxRemoteDelete = MakeMenuItem("ctx.remote.delete", async () => await DeleteSelectedRemoteItemAsync());
         _ctxRemoteCopyPath = MakeMenuItem("ctx.remote.copy_path", async () => await CopySelectedRemotePathAsync());
         _ctxRemoteMkdir = MakeMenuItem("ctx.remote.mkdir", async () => await CreateRemoteFolderAsync());
@@ -854,6 +867,7 @@ public sealed class MainWindow : Window
         remoteCtx.Items.Add(_ctxRemoteClearSel);
         remoteCtx.Items.Add(new Separator());
         remoteCtx.Items.Add(_ctxRemoteRename);
+        remoteCtx.Items.Add(_ctxRemoteChmod);
         remoteCtx.Items.Add(_ctxRemoteDelete);
         remoteCtx.Items.Add(_ctxRemoteCopyPath);
         remoteCtx.Items.Add(new Separator());
@@ -869,7 +883,7 @@ public sealed class MainWindow : Window
         return new Border { BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(4), Child = dock };
     }
 
-    private Border BuildColumnHeaderRow(Action<string> onSortColumn, PaneColumnWidthsState widths)
+    private Border BuildColumnHeaderRow(Action<string> onSortColumn, PaneColumnWidthsState widths, bool includePermissionsColumn = false)
     {
         Button MakeHeaderBtn(string text, string colKey, HorizontalAlignment align = HorizontalAlignment.Left)
         {
@@ -887,7 +901,10 @@ public sealed class MainWindow : Window
             return b;
         }
 
-        var g = new Grid { ColumnDefinitions = ColumnDefinitions.Parse("28,*,Auto,Auto,Auto") };
+        var g = new Grid
+        {
+            ColumnDefinitions = ColumnDefinitions.Parse(includePermissionsColumn ? "28,*,Auto,Auto,Auto,Auto" : "28,*,Auto,Auto,Auto")
+        };
         var h1 = MakeHeaderBtn(T("col.name"), "name");
         var h2 = MakeHeaderBtn(T("col.type"), "type");
         h2.Margin = new Thickness(4, 0);
@@ -904,6 +921,17 @@ public sealed class MainWindow : Window
         h4[!Layoutable.WidthProperty] = new Binding(nameof(PaneColumnWidthsState.ModifiedWidth)) { Source = widths };
         Grid.SetColumn(h1, 1); Grid.SetColumn(h2, 2); Grid.SetColumn(h3, 3); Grid.SetColumn(h4, 4);
         g.Children.Add(h1); g.Children.Add(h2); g.Children.Add(h3); g.Children.Add(h4);
+
+        if (includePermissionsColumn)
+        {
+            var h5 = MakeHeaderBtn(T("col.permissions"), "permissions");
+            h5.Margin = new Thickness(6, 0, 2, 0);
+            h5[!Layoutable.WidthProperty] = new Binding(nameof(PaneColumnWidthsState.PermissionsWidth)) { Source = widths };
+            _columnHeaderButtons.Add((h5, "col.permissions"));
+            Grid.SetColumn(h5, 5);
+            g.Children.Add(h5);
+        }
+
         return new Border { Padding = new Thickness(8, 2), BorderThickness = new Thickness(0, 1, 0, 1), Child = g };
     }
 
@@ -1075,6 +1103,7 @@ public sealed class MainWindow : Window
         if (_ctxRemoteDownload != null) _ctxRemoteDownload.Header = T("ctx.remote.download");
         if (_ctxRemoteClearSel != null) _ctxRemoteClearSel.Header = T("ctx.clear_selection");
         if (_ctxRemoteRename != null) _ctxRemoteRename.Header = T("ctx.remote.rename");
+        if (_ctxRemoteChmod != null) _ctxRemoteChmod.Header = T("ctx.remote.chmod");
         if (_ctxRemoteDelete != null) _ctxRemoteDelete.Header = T("ctx.remote.delete");
         if (_ctxRemoteCopyPath != null) _ctxRemoteCopyPath.Header = T("ctx.remote.copy_path");
         if (_ctxRemoteMkdir != null) _ctxRemoteMkdir.Header = T("ctx.remote.mkdir");
@@ -1739,6 +1768,8 @@ public sealed class MainWindow : Window
             ("modified", false) => src.OrderByDescending(x => x.Modified).ThenBy(x => x.Name, StringComparer.OrdinalIgnoreCase),
             ("type", true) => src.OrderBy(x => x.Type).ThenBy(x => x.Name, StringComparer.OrdinalIgnoreCase),
             ("type", false) => src.OrderByDescending(x => x.Type).ThenBy(x => x.Name, StringComparer.OrdinalIgnoreCase),
+            ("permissions", true) => src.OrderBy(x => RemotePermissionHelper.GetSortKey(x)).ThenBy(x => x.Name, StringComparer.OrdinalIgnoreCase),
+            ("permissions", false) => src.OrderByDescending(x => RemotePermissionHelper.GetSortKey(x)).ThenBy(x => x.Name, StringComparer.OrdinalIgnoreCase),
             (_, false) => src.OrderByDescending(x => x.Name, StringComparer.OrdinalIgnoreCase),
             _ => src.OrderBy(x => x.Name, StringComparer.OrdinalIgnoreCase)
         };
@@ -1832,6 +1863,100 @@ public sealed class MainWindow : Window
         catch (Exception ex)
         {
             await DesktopDialogs.ShowMessageAsync(this, T("app.err_title"), ex.Message, _theme, isError: true);
+        }
+        finally
+        {
+            _isRemoteMutationRunning = false;
+            UpdateActionButtons();
+        }
+    }
+
+    private async Task ChangeSelectedRemotePermissionsAsync()
+    {
+        if (!CanStartRemoteTransferOrMutation()) return;
+        if (!_engine.SupportsRemoteChmod)
+        {
+            await DesktopDialogs.ShowMessageAsync(this, T("chmod.title"), T("chmod.not_supported"), _theme);
+            return;
+        }
+
+        var checkedRows = _remoteItems.Where(x => x.IsChecked && !x.IsParent).ToList();
+        var targetRows = checkedRows.Count > 0
+            ? checkedRows
+            : (_lvRemote.SelectedItem is RemotePaneItem sel && !sel.IsParent ? new List<RemotePaneItem> { sel } : new List<RemotePaneItem>());
+        if (targetRows.Count == 0) return;
+
+        string targetSession = _engine.ActiveSessionId;
+        string basePath = _remoteLoadedPath;
+        bool hasDir = targetRows.Any(x => x.IsDirectory);
+        RemotePermissions initialPerms = targetRows.Count == 1 && RemotePermissionHelper.TryExtractFromFtpListItem(targetRows[0].SourceItem, out var parsedInit)
+            ? parsedInit
+            : (hasDir && targetRows.Count == 1 ? new RemotePermissions(7, 5, 5) : new RemotePermissions(6, 4, 4));
+        string currentLabel = targetRows.Count == 1 && RemotePermissionHelper.TryExtractFromFtpListItem(targetRows[0].SourceItem, out var curP)
+            ? curP.FormatDisplay()
+            : T("chmod.unknown");
+        string targetSummary = targetRows.Count == 1
+            ? T("chmod.target_single", targetRows[0].FullName)
+            : T("chmod.target_multi", targetRows.Count);
+
+        var choice = await DesktopDialogs.ShowChmodDialogAsync(
+            this,
+            targetSummary,
+            currentLabel,
+            _engine.ActiveConnectionDisplay,
+            initialPerms,
+            hasDir,
+            _theme);
+        if (choice == null) return;
+
+        if (!TransferSessionGuard.CanProceedWithConfirmedTarget(IsRemoteViewBoundToActiveSession(), targetSession, _engine.ActiveSessionId, basePath, _remoteLoadedPath))
+        {
+            await DesktopDialogs.ShowMessageAsync(this, "FTPDX", T("msg.session_changed_abort"), _theme);
+            return;
+        }
+
+        var targets = targetRows
+            .Select(x => new RemoteSelectionTarget(x.FullName, x.Name, x.IsDirectory, x.Size))
+            .ToList();
+
+        _isRemoteMutationRunning = true;
+        UpdateActionButtons();
+        try
+        {
+            var res = await _engine.ChangePermissionsAsync(
+                targets,
+                choice.Permissions.DecimalOctalMode,
+                choice.Recursive,
+                choice.ApplyToFiles,
+                choice.ApplyToDirectories,
+                EnqueueLog,
+                CancellationToken.None);
+
+            await LoadRemoteDirectoryAsync(basePath);
+
+            if (res.FailedCount == 0)
+            {
+                EnqueueLog($"CHMOD complete: {choice.Permissions.FormatDisplay()} ({res.SucceededCount} item(s))");
+                await DesktopDialogs.ShowMessageAsync(
+                    this,
+                    T("chmod.title"),
+                    T("chmod.done", choice.Permissions.OctalText, choice.Permissions.SymbolicText, res.SucceededCount),
+                    _theme);
+            }
+            else
+            {
+                string errDetail = string.Join("\n", res.Errors.Take(6));
+                if (res.Errors.Count > 6) errDetail += "\n" + T("msg.upload_confirm_more", res.Errors.Count - 6);
+                string msg = res.SucceededCount > 0
+                    ? T("chmod.partial", res.SucceededCount, res.FailedCount, errDetail)
+                    : T("chmod.failed", errDetail);
+                await DesktopDialogs.ShowMessageAsync(this, T("chmod.title"), msg, _theme, isError: true);
+            }
+        }
+        catch (Exception ex)
+        {
+            await DesktopDialogs.ShowMessageAsync(this, T("chmod.title"), T("chmod.failed", ex.Message), _theme, isError: true);
+            await LoadRemoteDirectoryAsync(basePath);
         }
         finally
         {
@@ -2725,6 +2850,7 @@ public sealed class MainWindow : Window
         if (_ctxRemoteDownload != null) _ctxRemoteDownload.IsEnabled = remoteBound && !busy && remoteChecked > 0 && localChecked == 0;
         if (_ctxRemoteClearSel != null) _ctxRemoteClearSel.IsEnabled = remoteChecked > 0 || _lvRemote.SelectedItem != null;
         if (_ctxRemoteRename != null) _ctxRemoteRename.IsEnabled = remoteBound && !busy && hasRemoteSel;
+        if (_ctxRemoteChmod != null) _ctxRemoteChmod.IsEnabled = remoteBound && !busy && _engine.SupportsRemoteChmod && (remoteChecked > 0 || hasRemoteSel);
         if (_ctxRemoteDelete != null) _ctxRemoteDelete.IsEnabled = remoteBound && !busy && hasRemoteSel;
         if (_ctxRemoteCopyPath != null) _ctxRemoteCopyPath.IsEnabled = hasRemoteSel;
         if (_ctxRemoteMkdir != null) _ctxRemoteMkdir.IsEnabled = remoteBound && !busy;
@@ -2813,7 +2939,8 @@ public sealed class MainWindow : Window
             T("col.type"),
             T("col.size"),
             T("col.modified"),
-            _remoteItems.Select(x => (x.TypeLabel, x.SizeText, x.ModifiedText)));
+            T("col.permissions"),
+            _remoteItems.Select(x => (x.TypeLabel, x.SizeText, x.ModifiedText, x.PermissionsText)));
 
     private void ClearLocalSelection()
     {

@@ -1,3 +1,18 @@
+## [v1.1.28] - 2026-12-11 (UI Fix: Prioritize Keeping All Columns Visible Inside Viewport on Long Filenames + Preserve Manual Header Drag & Item Tooltips)
+
+### Fixed & Improved
+- **[Viewport-Priority Column Layout]** Updated `PaneColumnLayoutCalculator.Compute()` so auxiliary columns (`Size`, `Modified`, `Type`, `Permissions`) always fit cleanly inside the visible pane and `Name` takes strictly the remaining viewport width instead of expanding past the pane and pushing other columns off-screen (`PlatformServices.cs`).
+- **[Preserve Manual Column Resize & Full-Name Tooltips]** In WinForms (`MainForm.cs`), guarded `SizeChanged` auto-fit on `ClientSize.Width` changes so manually dragging the column header divider wider (even when it introduces a horizontal scrollbar) never snaps back; also enabled `ShowItemToolTips = true` with per-item full-name tooltips. In Avalonia (`MainWindow.cs`), disabled horizontal scrollbars on `_lvLocal` / `_lvRemote` so auxiliary columns always remain visible.
+- **[Tests]** Updated and added column-layout regression tests verifying 4-column local and 5-column remote panes fit strictly inside the viewport even with very long filenames (435 total cases: 399 Core on 3 OSes + 36 Windows).
+
+## [v1.1.27] - 2026-12-11 (New Feature: Server-Side File Permissions Display & CHMOD Dialog for FTP/FTPS/SFTP on WinForms & Avalonia)
+
+### New Features
+- **[Permissions Column & 5-Column Auto-Fit]** Added a sortable `Permissions` column (`755 (rwxr-xr-x)`) to the remote file pane on both WinForms and Avalonia, populated `Chmod`/`RawPermissions` in `SftpRemoteStorageClient.GetListingAsync`, and extended `PaneColumnLayoutCalculator` / `PaneColumnWidthsState` for 5-column dynamic sizing (`MainForm.cs`, `MainWindow.cs`, `PaneItems.cs`, `ThemeManager.cs`, `PlatformServices.cs`, `RemoteStorageClients.cs`).
+- **[CHMOD Engine & Protocol Support]** Added `RemotePermissions`, `RemotePermissionHelper`, and `FtpTransferEngine.ChangePermissionsAsync` supporting `SITE CHMOD` on FTP/FTPS and `ChangePermissions` on SFTP (with `SupportsChmod = false` on WebDAV/S3), single/multi-item selection, and safe recursive application (all / files only / folders only, skipping symlinks, blocking `/`, and preventing directory cycles).
+- **[CHMOD Dialog & Context Menu]** Added "Change Permissions (CHMOD)..." to the remote context menu with a dedicated dialog on both WinForms and Avalonia featuring a 3x3 Owner/Group/Others matrix, bidirectional 3-digit octal input (`000`-`777`), live symbolic preview, quick presets (`755`, `644`, `600`, `700`), recursive scope controls, session guard, and automatic remote list refresh (`MainForm.cs`, `DesktopDialogs.cs`, `MainWindow.cs`, `LocalizationManager.cs`, `lang/*.json`).
+- **[Tests]** Added 4 `[Fact]` tests in `PlatformServicesTests.cs` covering permission parsing, recursive scope & symlink safety, root-block & per-item error collection, and 5-column layout calculation (434 total cases: 398 Core on 3 OSes + 36 Windows).
+
 ## [v1.1.26] - 2026-12-11 (P1 + All 3 P2 Fixes: Block Silent Post-Auth Plaintext Fallback, Strict Listing Reply Validation, 0700/0600 Linux Trash Permissions & Backslash Restore Path Fix)
 
 ### Security & Critical Fixes (P1)
