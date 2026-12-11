@@ -2,7 +2,7 @@
   "code": "en",
   "name": "English",
   "author": "salessystem-inc",
-  "version": "1.1.22",
+  "version": "1.1.25",
   "strings": {
     "app.title": "FTPDX {0} — Lightweight Resilient Parallel FTP/FTPS Client",
     "app.about_title": "About FTPDX",
@@ -108,7 +108,7 @@
     "status.progress": "Progress: {0:N0} / {1:N0}  (Done: {2:N0}, Skipped: {3:N0}, Failed: {4:N0}) | Transferred: {5}{6}",
     "status.speed": " | Speed: {0}/s",
     "status.local_dnd": "Local folder set (DL target / UP source): {0}",
-    "status.hint": "Ctrl+B: Search Bookmarks | F5: Refresh | BackSpace: Up | Delete: Delete | Left D&D: Set Folder | Right D&D: Upload",
+    "status.hint": "Ctrl+B: Search Bookmarks | F5: Refresh | Esc: Clear Selection | BackSpace: Up | Delete: Delete | Left D&D: Set Folder | Right D&D: Upload",
     "tab.log": "Transfer Log",
     "tab.failed": "Failed ({0})",
     "btn.clear_log": "Clear Log",
@@ -460,6 +460,14 @@
     "ini.encrypted_all_abort": "Could not decrypt any host entries from this 'Encrypt all settings' (EncryptedOptions) INI because the master password did not match.\nImport was canceled without modifying your existing bookmarks.",
     "ini.dlg_export_master_edge_space": "FFFTP's standard password dialog trims leading and trailing ASCII spaces, so a master password starting or ending with an ASCII space cannot be restored in FFFTP.\nPlease remove leading/trailing spaces and try again.",
     "ini.dlg_export_master_too_long": "FFFTP's standard password dialog supports up to 128 UTF-8 bytes for the master password (current input: {0} bytes).\nPlease enter a master password within 128 UTF-8 bytes.",
-    "ini.dlg_export_default_key_typed": "\"DefaultPassword\" is FFFTP's publicly known default fixed key.\nPlease enter a custom secret master password, or explicitly check the FFFTP default-key compatibility option below to proceed."
+    "ini.dlg_export_default_key_typed": "\"DefaultPassword\" is FFFTP's publicly known default fixed key.\nPlease enter a custom secret master password, or explicitly check the FFFTP default-key compatibility option below to proceed.",
+    "pane.clear_selection": "Deselect",
+    "ctx.clear_selection": "Clear Selection (Esc)",
+    "ctx.local.delete": "Delete (Move to Recycle Bin)... (Delete)",
+    "msg.local_delete_title": "Confirm Local Delete (Move to Recycle Bin)",
+    "msg.local_delete_confirm_single": "Are you sure you want to delete this item from your local PC (move it to the Recycle Bin)?\n\n{0}",
+    "msg.local_delete_confirm_multi": "Are you sure you want to delete {0} selected items from your local PC (move them to the Recycle Bin)?\n\n{1}",
+    "msg.local_delete_failed": "Failed to move item to the Recycle Bin:\n{0}",
+    "msg.local_delete_partial": "Moved {0} item(s) to the Recycle Bin ({1} failed):\n{2}"
   }
 }

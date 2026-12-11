@@ -343,7 +343,8 @@ internal interface IRemoteStorageClient : IAsyncDisposable
         FtpProfile? cachedProfile,
         CancellationToken ct,
         FtpEncryptionMode? lockedEncryptionMode = null,
-        Func<SftpHostKeyPromptInfo, bool>? confirmSftpHostKey = null);
+        Func<SftpHostKeyPromptInfo, bool>? confirmSftpHostKey = null,
+        Action<string>? log = null);
 
     Task SendKeepAliveAsync(CancellationToken ct);
     Task<FtpListItem[]> GetListingAsync(string remotePath, FtpListOption options, CancellationToken ct);
@@ -930,7 +931,7 @@ internal sealed class ProgressStreamContent : HttpContent
 
 internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
 {
-    public AsyncFtpClient InnerClient { get; }
+    public AsyncFtpClient InnerClient { get; private set; }
 
     public FtpRemoteStorageClient(FtpConnectionInfo info)
     {
@@ -938,16 +939,26 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
     }
 
     public bool IsConnected => InnerClient.IsConnected;
-    public string EstablishedProtocolSummary => InnerClient.Config.EncryptionMode.ToString();
+    public string EstablishedProtocolSummary => $"{InnerClient.Config.EncryptionMode} / {InnerClient.Config.DataConnectionType}";
     public FtpEncryptionMode? EstablishedFtpEncryptionMode => InnerClient.Config.EncryptionMode;
 
-    public Task<FtpProfile?> ConnectAsync(
+    public async Task<FtpProfile?> ConnectAsync(
         FtpConnectionInfo info,
         FtpProfile? cachedProfile,
         CancellationToken ct,
         FtpEncryptionMode? lockedEncryptionMode = null,
-        Func<SftpHostKeyPromptInfo, bool>? confirmSftpHostKey = null)
-        => FtpTransferEngine.ConnectRawFtpClientAsync(InnerClient, info, cachedProfile, ct, lockedEncryptionMode);
+        Func<SftpHostKeyPromptInfo, bool>? confirmSftpHostKey = null,
+        Action<string>? log = null)
+    {
+        var (activeClient, profile) = await FtpTransferEngine.ConnectRawFtpClientWithFreshAutoAsync(
+            InnerClient, info, cachedProfile, ct, lockedEncryptionMode, log);
+        if (!ReferenceEquals(activeClient, InnerClient))
+        {
+            try { await InnerClient.DisposeAsync(); } catch { }
+            InnerClient = activeClient;
+        }
+        return profile;
+    }
 
     public async Task SendKeepAliveAsync(CancellationToken ct)
     {
@@ -1096,7 +1107,8 @@ internal sealed class SftpRemoteStorageClient : IRemoteStorageClient
         FtpProfile? cachedProfile,
         CancellationToken ct,
         FtpEncryptionMode? lockedEncryptionMode = null,
-        Func<SftpHostKeyPromptInfo, bool>? confirmSftpHostKey = null)
+        Func<SftpHostKeyPromptInfo, bool>? confirmSftpHostKey = null,
+        Action<string>? log = null)
     {
         DisposeInner();
 
@@ -2233,7 +2245,7 @@ internal sealed class WebDavRemoteStorageClient : IRemoteStorageClient
     private HttpRequestMessage CreateRequest(HttpMethod method, Uri uri)
     {
         var req = new HttpRequestMessage(method, uri);
-        req.Headers.UserAgent.ParseAdd("FTPDX/1.1.22");
+        req.Headers.UserAgent.ParseAdd("FTPDX/1.1.25");
         if (_sendPreemptiveBasicAuth && (!string.IsNullOrEmpty(_info.User) || !string.IsNullOrEmpty(_info.Password)))
         {
             string rawCreds = $"{_info.User ?? ""}:{_info.Password ?? ""}";
@@ -2274,7 +2286,8 @@ internal sealed class WebDavRemoteStorageClient : IRemoteStorageClient
         FtpProfile? cachedProfile,
         CancellationToken ct,
         FtpEncryptionMode? lockedEncryptionMode = null,
-        Func<SftpHostKeyPromptInfo, bool>? confirmSftpHostKey = null)
+        Func<SftpHostKeyPromptInfo, bool>? confirmSftpHostKey = null,
+        Action<string>? log = null)
     {
         _http?.Dispose();
         _connected = false;
@@ -3235,7 +3248,7 @@ internal sealed class S3RemoteStorageClient : IRemoteStorageClient
         var http = _http ?? throw new IOException("Amazon S3 に接続されていません。");
         var (uri, canonicalPath) = BuildS3RequestTarget(_endpointHost, _info.Port, _useHttps, bucket, key, _info.S3ForcePathStyle, queryParams);
         using var req = new HttpRequestMessage(method, uri);
-        req.Headers.UserAgent.ParseAdd("FTPDX/1.1.22");
+        req.Headers.UserAgent.ParseAdd("FTPDX/1.1.25");
         if (content != null) req.Content = content;
 
         S3SigV4Signer.SignRequest(
@@ -3339,7 +3352,8 @@ internal sealed class S3RemoteStorageClient : IRemoteStorageClient
         FtpProfile? cachedProfile,
         CancellationToken ct,
         FtpEncryptionMode? lockedEncryptionMode = null,
-        Func<SftpHostKeyPromptInfo, bool>? confirmSftpHostKey = null)
+        Func<SftpHostKeyPromptInfo, bool>? confirmSftpHostKey = null,
+        Action<string>? log = null)
     {
         _http?.Dispose();
         _connected = false;
@@ -3834,7 +3848,7 @@ internal sealed class S3RemoteStorageClient : IRemoteStorageClient
             async (content, tok) =>
             {
                 using var req = new HttpRequestMessage(HttpMethod.Put, uri);
-                req.Headers.UserAgent.ParseAdd("FTPDX/1.1.22");
+                req.Headers.UserAgent.ParseAdd("FTPDX/1.1.25");
                 req.Content = content;
                 S3SigV4Signer.SignRequest(
                     req,

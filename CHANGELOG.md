@@ -1,3 +1,46 @@
+## [v1.1.25] - 2026-12-11 (v1.1.24 精査・堅牢化: ごみ箱移動のネイティブ構造体・非対応ドライブ保護、自動接続の候補別クリーン再生成＆高速プローブ、Avalonia 列・メニュー動的同期)
+
+### Hardening & Bug Fixes
+- **【ごみ箱移動の安全性・確実性強化】Windows `SHFileOperationW` のダブル NUL バッファ明示確保と非対応ドライブ事前拒否 (`src/FTPDX.Core/Platform/PlatformServices.cs`)**:
+  - `SHFILEOPSTRUCTW64` / `SHFILEOPSTRUCTW32` の `pFrom` を `string` から `IntPtr` へ変更し、`Marshal.AllocHGlobal` で UTF-16LE＋ダブル NUL (`\0\0`) を確実に渡すよう修正（.NET 文字列マーシャリングによるダブル NUL 切り捨てリスクを根絶）。
+  - `ValidateWindowsRecycleBinPreconditions()` を新設し、UNC パス・ワイルドカード (`*`, `?`)・固定ドライブ以外（USB リムーバブル・ネットワーク・光学ドライブ等）を事前拒否するとともに、`FOF_NOERRORUI` を外して `FOF_WANTNUKEWARNING` を確実に有効化。
+  - macOS (`osascript`) / Linux (`gio trash`) 呼び出し時の `stdout`/`stderr` 非同期ドレインとタイムアウト時強制終了を追加し、パイプ満杯デッドロックを解消。また既にごみ箱ディレクトリ自身・配下にある項目の移動を拒否。
+- **【自動接続 (`Auto`) の状態汚染排除・高速化・透明性向上】候補ごとに新規 `AsyncFtpClient` を生成して検証 (`FtpTransferEngine.cs`, `RemoteStorageClients.cs`)**:
+  - `FtpRemoteStorageClient` の内部クライアント差し替えおよび `SelectWorkingAutoResourceAsync` / `ConnectRawFtpClientWithFreshAutoAsync` を新設。FTPS で失敗したクライアントを次候補へ使い回さず即座に破棄し、候補ごとに真っさらな `AsyncFtpClient` で接続＋`PWD`＋`GetListing` を検証。
+  - 自動接続プローブ中のみ短めのタイムアウト（接続 6 秒 / 読取・データ 8 秒）を適用し、確定後に通常タイムアウト（10 秒 / 30 秒）へ復元することで、FTPS データチャネルが応答しないサーバーでの待機時間を大幅に短縮。
+  - 採用したデータ接続方式 (`DataConnectionType`) をワーカー接続へも明示反映し、自動接続の試行・確定ログを転送ログへ詳細出力。
+- **【UI/UX 仕上げ】WinForms / Avalonia 両版のカラム・コンテキストメニュー・削除確認を統一強化 (`MainForm.cs`, `src/FTPDX.Desktop/MainWindow.cs`)**:
+  - Avalonia 版で列ヘッダーボタンとローカル／リモートコンテキストメニューの言語切替時リアルタイム再翻訳、および `ContextMenu.Opening` 時の有効/無効状態同期を追加。
+  - WinForms 版でテーマ・DPI 変更時にも `AdjustFileListColumns` を再実行。両 UI のローカル削除確認ダイアログでフォルダ種別 (`[フォルダ]`) および単一削除時のフルパスを明示。
+- **【自動回帰テスト拡充】Windows ごみ箱ダブル NUL・ドライブ種別事前検証、ごみ箱内パス拒否、自動接続の候補別クライアント破棄＆ログ出力、狭小・極大ペイン幅境界の 4 件の `[Fact]` テストを追加（計 426 実行ケース：3 OS Core 390 ケース ＋ Windows 36 ケース）**。
+
+## [v1.1.24] - 2026-12-11 (実機 UX・接続安定性 4 点改善: 左右カラム幅の自動最適化・自動接続のフォルダ一覧確認つき最適選択・選択一括解除・ローカルファイルのごみ箱移動)
+
+### New Features & UX Improvements
+- **【1. 左右ファイル一覧のカラム幅自動最適化】ペイン最大幅＋文字幅に応じた動的カラムレイアウトを実装 (`PlatformServices.cs`, `MainForm.cs`, `PaneItems.cs`, `MainWindow.cs`)**:
+  - `PaneColumnLayoutCalculator` を新設。WinForms 版では `TextRenderer.MeasureText` によるヘッダー・表示項目の実測幅から補助列（サイズ・更新日時・種類）を文字切れゼロに保ちつつペインの残り最大領域を名前列へ自動配分（長いファイル名は文字数に応じて自動拡張、フォルダ読込・スプリッタ移動・ウィンドウリサイズ・言語切替・DPI 変更時に即時追従）。
+  - Avalonia 版でも `PaneColumnWidthsState` によりヘッダーと全行の列幅を文字数に応じて動的同期し、名前列が最大領域を使うよう改善。
+- **【2. 自動選択 (`Auto`) 接続の最適化】フォルダ一覧取得まで動作する接続方式を自動選択 (`src/FTPDX.Core/FtpTransferEngine.cs`)**:
+  - `BuildAutoConnectCandidates()` / `SelectWorkingAutoCandidateAsync()` を新設し、自動選択時はログインだけでなく `PWD`＋ディレクトリ一覧取得（データチャネル＆操作権限）まで実際に成功した方式のみを採用（ポート 21 等は `Explicit FTPS (AutoPassive)` → `Explicit FTPS (PASV)` → `Plain FTP (AutoPassive)` → `Plain FTP (PASV)`、ポート 990 は `Implicit FTPS` 優先）。
+  - 制御チャネルだけ FTPS で通ってフォルダ表示ができないサーバーで FTPS に固定される現象を解消しつつ、FTPS 上で明確な認証エラー (`530`) が出た場合は平文へパスワードを流さず即座に停止する安全制御を維持。
+- **【3. ファイル選択の一括解除】ツールバー・右クリックメニュー・`Esc` キーに対応 (`MainForm.cs`, `MainWindow.cs`, `LocalizationManager.cs`, `lang/*.json`)**:
+  - ローカル・リモート両ペインのツールバーに「選択解除」ボタン、右クリックメニューに「選択をすべて解除 (Esc)」を追加し、チェック状態および行選択をワンクリックまたは `Esc` キーで一括解除可能化。
+- **【4. ローカルファイルの右クリック削除（確認ダイアログ＋ごみ箱移動）】完全削除せず復旧可能な OS ごみ箱へ移動 (`PlatformServices.cs`, `MainForm.cs`, `MainWindow.cs`, `LocalizationManager.cs`, `lang/*.json`)**:
+  - `IRecycleBinService` / `DefaultRecycleBinService` (`PlatformServices.RecycleBin`) を新設（Windows は 64/32bit 対応 `SHFileOperationW` `FOF_ALLOWUNDO`、macOS は Finder Trash / `~/.Trash`、Linux は `gio trash` / FreeDesktop XDG Trash `.trashinfo` 生成。ごみ箱非対応の UNC パスや移動失敗時に完全削除へフォールバックしない安全設計）。
+  - ローカル一覧の右クリックメニュー（および `Delete` キー）から「ローカルPCからこのファイルを削除します（ゴミ箱に移動します）がよろしいですか？」の確認ダイアログを経てごみ箱へ移動し、一覧を即時更新。
+- **【自動回帰テスト拡充】カラム幅計算・自動接続フォールバック＆`530`保護・ごみ箱移動＆衝突回避＆安全拒否の 4 件の `[Fact]` テストを `PlatformServicesTests.cs` へ追加（計 422 実行ケース：3 OS Core 386 ケース ＋ Windows 36 ケース）**。
+
+## [v1.1.23] - 2026-12-11 (P2 全 2 件修正: 途中欠損 INI の宣言件数・必須項目検証による保存前中止 + 汎用 INI の 0C 始まり平文 16 進パスワード保護)
+
+### Fixed & Improved (P2: 全 2 件完了)
+- **【P2-01】途中で切れた INI の取り込みを保存前に検出・中止し、既存の接続パスワードやブックマークの消失を防止 (`src/FTPDX.Core/FfftpIniMigrator.cs`)**:
+  - `ValidateIniCompletenessOrThrow()` を新設し、`InspectIniFile()`・`ImportFromIni()` の双方で検証を実行。
+  - FTPDX が出力した INI (`Generator=FTPDX ...`) について、宣言件数 (`SetNum` / `HostCount`) の一致・連続セクション (`Host0..HostN-1`)・各ホストに必ず出力される必須項目（`Set`/`Level`, `HostName`, `HostAdrs`, `UserName`, `Password`/`PassWord`, `LocalDir`, `RemoteDir`, `Port`, 暗号化フラグ, `FTPDX_Encryption`, `FTPDX_AllowInvalidCert`, `FTPDX_EnableFolderFilter`, `FTPDX_FilterFolder`, `FTPDX_Workers`, バージョン別必須項目）・不完全行 (`HasMalformedNonEmptyLine`) を検証し、欠落時は `InvalidDataException` で即座に中止（1 件出力が `Password=` 直前で切れたケースや 2 件出力の 2 件目欠落も確実に遮断）。
+  - 公式 FFFTP INI でも `[FFFTP\Options]` の `SetNum` に対してホストセクション数が不足している場合は途中欠損として安全中止。
+- **【P2-02】暗号化ヘッダーのない汎用 INI で `0C` 始まりの平文 16 進パスワードが破損扱いされる回帰を修正 (`src/FTPDX.Core/FfftpIniMigrator.cs`)**:
+  - `LooksLikeCorruptedEncryptedPassword()` を明示的な区切り構造（`0C<16桁以上HexIV>:...`, `0C:...`, `0A:...`, `0B:...`）の検出へ絞り込み、`0C` と 16 進文字の並びだけ（例: 16 桁の平文パスワード `0C0123456789ABCD`）は暗号化ヘッダーのない汎用 INI では平文として復元するよう修正（FTPDX 出力 INI・暗号化ヘッダー付き INI では `IsEncryptedPasswordDocument()` によりコロンなし欠損も引き続き厳密拒否）。
+- **【自動回帰テスト拡充】P2-01（2 件・1 件 FTPDX バックアップの `Password=` 直前欠損・2 件目欠落・行途中欠損・公式 `SetNum` 不足の全パターン中止と既存ブックマーク保護）および P2-02（汎用 INI での `0C` 始まり 16 桁平文復元 vs 暗号化ヘッダー付き INI での拒否）の 2 件の `[Fact]` テストを `PlatformServicesTests.cs` へ追加（計 418 実行ケース：3 OS Core 382 ケース ＋ Windows 36 ケース）**。
+
 ## [v1.1.22] - 2026-12-11 (P2-01 修正: 破損・途中欠損した暗号化パスワード欄を未復号として扱い、既存ブックマークの保存済みパスワード上書きを防止)
 
 ### Fixed & Improved (P2-01 完了)

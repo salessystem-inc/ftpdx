@@ -24,7 +24,7 @@ namespace FTPDX.Desktop;
 
 public sealed class MainWindow : Window
 {
-    private const string AppVersion = "1.1.22";
+    private const string AppVersion = "1.1.25";
 
     private readonly FtpTransferEngine _engine = new();
     private readonly AppSettings _settings;
@@ -143,9 +143,28 @@ public sealed class MainWindow : Window
     private Button _btnThemeDark = null!;
     private ComboBox _cmbLanguage = null!;
 
+    private readonly PaneColumnWidthsState _localColWidths = new();
+    private readonly PaneColumnWidthsState _remoteColWidths = new();
+    private readonly List<(Button Btn, string Key)> _columnHeaderButtons = new();
+    private MenuItem _ctxLocalUpload = null!;
+    private MenuItem _ctxLocalClearSel = null!;
+    private MenuItem _ctxLocalDelete = null!;
+    private MenuItem _ctxLocalMkdir = null!;
+    private MenuItem _ctxLocalExplorer = null!;
+    private MenuItem _ctxLocalRefresh = null!;
+    private MenuItem _ctxRemoteDownload = null!;
+    private MenuItem _ctxRemoteClearSel = null!;
+    private MenuItem _ctxRemoteRename = null!;
+    private MenuItem _ctxRemoteDelete = null!;
+    private MenuItem _ctxRemoteCopyPath = null!;
+    private MenuItem _ctxRemoteMkdir = null!;
+    private MenuItem _ctxRemoteRefresh = null!;
+
     // Local pane controls
     private TextBlock _lblLocalBanner = null!;
     private TextBox _txtLocalPath = null!;
+    private Button _btnLocalSelAll = null!;
+    private Button _btnLocalClearSel = null!;
     private ListBox _lvLocal = null!;
     private TextBlock _lblLocalSummary = null!;
 
@@ -153,6 +172,8 @@ public sealed class MainWindow : Window
     private TextBlock _lblRemoteBanner = null!;
     private TextBox _txtRemotePath = null!;
     private TextBox _txtRemoteSearch = null!;
+    private Button _btnRemoteSelAll = null!;
+    private Button _btnRemoteClearSel = null!;
     private ListBox _lvRemote = null!;
     private TextBlock _lblRemoteSummary = null!;
 
@@ -569,7 +590,8 @@ public sealed class MainWindow : Window
 
         var nav = new DockPanel { LastChildFill = true, Margin = new Thickness(4) };
         var btnUp = CreateToolbarBtn(T("pane.up"), NavigateLocalUp);
-        var btnSelAll = CreateToolbarBtn(T("pane.select_all"), ToggleSelectAllLocal);
+        _btnLocalSelAll = CreateToolbarBtn(T("pane.select_all"), ToggleSelectAllLocal);
+        _btnLocalClearSel = CreateToolbarBtn(T("pane.clear_selection"), ClearLocalSelection);
         var btnBrowse = CreateToolbarBtn(T("pane.browse"), async () => await BrowseLocalDirAsync());
         var btnMkdir = CreateToolbarBtn(T("pane.new_folder"), async () => await CreateLocalFolderAsync());
         var btnRef = CreateToolbarBtn(T("pane.refresh"), () => LoadLocalDirectory(_currentLocalDir));
@@ -577,7 +599,8 @@ public sealed class MainWindow : Window
         ToolTip.SetTip(btnOpen, T("menu.view.open_explorer"));
 
         var rightNav = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 4, Margin = new Thickness(4, 0, 0, 0) };
-        rightNav.Children.Add(btnSelAll);
+        rightNav.Children.Add(_btnLocalSelAll);
+        rightNav.Children.Add(_btnLocalClearSel);
         rightNav.Children.Add(btnBrowse);
         rightNav.Children.Add(btnMkdir);
         rightNav.Children.Add(btnRef);
@@ -600,7 +623,7 @@ public sealed class MainWindow : Window
         DockPanel.SetDock(nav, Dock.Top);
         dock.Children.Add(nav);
 
-        var colHdr = BuildColumnHeaderRow(col => SortLocalBy(col));
+        var colHdr = BuildColumnHeaderRow(col => SortLocalBy(col), _localColWidths);
         DockPanel.SetDock(colHdr, Dock.Top);
         dock.Children.Add(colHdr);
 
@@ -614,7 +637,7 @@ public sealed class MainWindow : Window
             ItemTemplate = new FuncDataTemplate<LocalPaneItem>((item, _) =>
             {
                 if (item == null) return new TextBlock();
-                var g = new Grid { ColumnDefinitions = ColumnDefinitions.Parse("28,*,70,85,125") };
+                var g = new Grid { ColumnDefinitions = ColumnDefinitions.Parse("28,*,Auto,Auto,Auto") };
                 var chk = new CheckBox
                 {
                     IsVisible = item.CanCheck,
@@ -622,13 +645,50 @@ public sealed class MainWindow : Window
                     [!ToggleButton.IsCheckedProperty] = new Binding(nameof(LocalPaneItem.IsChecked), BindingMode.TwoWay)
                 };
                 var name = new TextBlock { Text = $"{item.IconGlyph} {item.Name}", VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis };
-                var type = new TextBlock { Text = item.TypeLabel, VerticalAlignment = VerticalAlignment.Center, FontSize = 11, Margin = new Thickness(4, 0) };
-                var size = new TextBlock { Text = item.SizeText, VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Right, FontSize = 11, Margin = new Thickness(4, 0) };
-                var mod = new TextBlock { Text = item.ModifiedText, VerticalAlignment = VerticalAlignment.Center, FontSize = 11, Margin = new Thickness(6, 0, 2, 0) };
+                ToolTip.SetTip(name, item.Name);
+                var type = new TextBlock
+                {
+                    Text = item.TypeLabel,
+                    VerticalAlignment = VerticalAlignment.Center,
+                    FontSize = 11,
+                    Margin = new Thickness(4, 0),
+                    [!Layoutable.WidthProperty] = new Binding(nameof(PaneColumnWidthsState.TypeWidth)) { Source = _localColWidths }
+                };
+                var size = new TextBlock
+                {
+                    Text = item.SizeText,
+                    VerticalAlignment = VerticalAlignment.Center,
+                    TextAlignment = TextAlignment.Right,
+                    FontSize = 11,
+                    Margin = new Thickness(4, 0),
+                    [!Layoutable.WidthProperty] = new Binding(nameof(PaneColumnWidthsState.SizeWidth)) { Source = _localColWidths }
+                };
+                var mod = new TextBlock
+                {
+                    Text = item.ModifiedText,
+                    VerticalAlignment = VerticalAlignment.Center,
+                    FontSize = 11,
+                    Margin = new Thickness(6, 0, 2, 0),
+                    [!Layoutable.WidthProperty] = new Binding(nameof(PaneColumnWidthsState.ModifiedWidth)) { Source = _localColWidths }
+                };
                 Grid.SetColumn(chk, 0); Grid.SetColumn(name, 1); Grid.SetColumn(type, 2); Grid.SetColumn(size, 3); Grid.SetColumn(mod, 4);
                 g.Children.Add(chk); g.Children.Add(name); g.Children.Add(type); g.Children.Add(size); g.Children.Add(mod);
                 return g;
             })
+        };
+        _lvLocal.SelectionChanged += (_, _) => UpdateActionButtons();
+        _lvLocal.KeyDown += async (_, e) =>
+        {
+            if (e.Key == Key.Escape)
+            {
+                e.Handled = true;
+                ClearLocalSelection();
+            }
+            else if (e.Key == Key.Delete)
+            {
+                e.Handled = true;
+                await DeleteSelectedLocalItemsToRecycleBinAsync();
+            }
         };
         _lvLocal.DoubleTapped += (_, _) =>
         {
@@ -639,10 +699,21 @@ public sealed class MainWindow : Window
         };
 
         var localCtx = new ContextMenu();
-        localCtx.Items.Add(MakeMenuItem("ctx.local.upload", async () => await StartUploadAsync()));
-        localCtx.Items.Add(MakeMenuItem("ctx.local.mkdir", async () => await CreateLocalFolderAsync()));
-        localCtx.Items.Add(MakeMenuItem("ctx.local.explorer", () => OpenInOsFileManager(_currentLocalDir)));
-        localCtx.Items.Add(MakeMenuItem("ctx.refresh", () => LoadLocalDirectory(_currentLocalDir)));
+        _ctxLocalUpload = MakeMenuItem("ctx.local.upload", async () => await StartUploadAsync());
+        _ctxLocalClearSel = MakeMenuItem("ctx.clear_selection", ClearLocalSelection);
+        _ctxLocalDelete = MakeMenuItem("ctx.local.delete", async () => await DeleteSelectedLocalItemsToRecycleBinAsync());
+        _ctxLocalMkdir = MakeMenuItem("ctx.local.mkdir", async () => await CreateLocalFolderAsync());
+        _ctxLocalExplorer = MakeMenuItem("ctx.local.explorer", () => OpenInOsFileManager(_currentLocalDir));
+        _ctxLocalRefresh = MakeMenuItem("ctx.refresh", () => LoadLocalDirectory(_currentLocalDir));
+        localCtx.Opening += (_, _) => UpdateContextMenuStates();
+        localCtx.Items.Add(_ctxLocalUpload);
+        localCtx.Items.Add(_ctxLocalClearSel);
+        localCtx.Items.Add(new Separator());
+        localCtx.Items.Add(_ctxLocalDelete);
+        localCtx.Items.Add(new Separator());
+        localCtx.Items.Add(_ctxLocalMkdir);
+        localCtx.Items.Add(_ctxLocalExplorer);
+        localCtx.Items.Add(_ctxLocalRefresh);
         _lvLocal.ContextMenu = localCtx;
 
         DragDrop.SetAllowDrop(_lvLocal, true);
@@ -664,14 +735,16 @@ public sealed class MainWindow : Window
 
         var nav = new DockPanel { LastChildFill = true, Margin = new Thickness(4) };
         var btnUp = CreateToolbarBtn(T("pane.up"), async () => await NavigateRemoteUpAsync());
-        var btnSelAll = CreateToolbarBtn(T("pane.select_all"), ToggleSelectAllRemote);
+        _btnRemoteSelAll = CreateToolbarBtn(T("pane.select_all"), ToggleSelectAllRemote);
+        _btnRemoteClearSel = CreateToolbarBtn(T("pane.clear_selection"), ClearRemoteSelection);
         var btnMkdir = CreateToolbarBtn(T("pane.new_folder"), async () => await CreateRemoteFolderAsync());
         var btnRef = CreateToolbarBtn(T("pane.refresh"), async () => await LoadRemoteDirectoryAsync(_currentRemotePath));
         _txtRemoteSearch = new TextBox { Width = 120, Watermark = T("pane.remote_search_ph") };
         _txtRemoteSearch.TextChanged += (_, _) => RenderRemoteItems();
 
         var rightNav = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 4, Margin = new Thickness(4, 0, 0, 0) };
-        rightNav.Children.Add(btnSelAll);
+        rightNav.Children.Add(_btnRemoteSelAll);
+        rightNav.Children.Add(_btnRemoteClearSel);
         rightNav.Children.Add(_txtRemoteSearch);
         rightNav.Children.Add(btnMkdir);
         rightNav.Children.Add(btnRef);
@@ -693,7 +766,7 @@ public sealed class MainWindow : Window
         DockPanel.SetDock(nav, Dock.Top);
         dock.Children.Add(nav);
 
-        var colHdr = BuildColumnHeaderRow(col => SortRemoteBy(col));
+        var colHdr = BuildColumnHeaderRow(col => SortRemoteBy(col), _remoteColWidths);
         DockPanel.SetDock(colHdr, Dock.Top);
         dock.Children.Add(colHdr);
 
@@ -707,7 +780,7 @@ public sealed class MainWindow : Window
             ItemTemplate = new FuncDataTemplate<RemotePaneItem>((item, _) =>
             {
                 if (item == null) return new TextBlock();
-                var g = new Grid { ColumnDefinitions = ColumnDefinitions.Parse("28,*,70,85,125") };
+                var g = new Grid { ColumnDefinitions = ColumnDefinitions.Parse("28,*,Auto,Auto,Auto") };
                 var chk = new CheckBox
                 {
                     IsVisible = item.CanCheck,
@@ -715,13 +788,50 @@ public sealed class MainWindow : Window
                     [!ToggleButton.IsCheckedProperty] = new Binding(nameof(RemotePaneItem.IsChecked), BindingMode.TwoWay)
                 };
                 var name = new TextBlock { Text = $"{item.IconGlyph} {item.Name}", VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis };
-                var type = new TextBlock { Text = item.TypeLabel, VerticalAlignment = VerticalAlignment.Center, FontSize = 11, Margin = new Thickness(4, 0) };
-                var size = new TextBlock { Text = item.SizeText, VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Right, FontSize = 11, Margin = new Thickness(4, 0) };
-                var mod = new TextBlock { Text = item.ModifiedText, VerticalAlignment = VerticalAlignment.Center, FontSize = 11, Margin = new Thickness(6, 0, 2, 0) };
+                ToolTip.SetTip(name, item.Name);
+                var type = new TextBlock
+                {
+                    Text = item.TypeLabel,
+                    VerticalAlignment = VerticalAlignment.Center,
+                    FontSize = 11,
+                    Margin = new Thickness(4, 0),
+                    [!Layoutable.WidthProperty] = new Binding(nameof(PaneColumnWidthsState.TypeWidth)) { Source = _remoteColWidths }
+                };
+                var size = new TextBlock
+                {
+                    Text = item.SizeText,
+                    VerticalAlignment = VerticalAlignment.Center,
+                    TextAlignment = TextAlignment.Right,
+                    FontSize = 11,
+                    Margin = new Thickness(4, 0),
+                    [!Layoutable.WidthProperty] = new Binding(nameof(PaneColumnWidthsState.SizeWidth)) { Source = _remoteColWidths }
+                };
+                var mod = new TextBlock
+                {
+                    Text = item.ModifiedText,
+                    VerticalAlignment = VerticalAlignment.Center,
+                    FontSize = 11,
+                    Margin = new Thickness(6, 0, 2, 0),
+                    [!Layoutable.WidthProperty] = new Binding(nameof(PaneColumnWidthsState.ModifiedWidth)) { Source = _remoteColWidths }
+                };
                 Grid.SetColumn(chk, 0); Grid.SetColumn(name, 1); Grid.SetColumn(type, 2); Grid.SetColumn(size, 3); Grid.SetColumn(mod, 4);
                 g.Children.Add(chk); g.Children.Add(name); g.Children.Add(type); g.Children.Add(size); g.Children.Add(mod);
                 return g;
             })
+        };
+        _lvRemote.SelectionChanged += (_, _) => UpdateActionButtons();
+        _lvRemote.KeyDown += async (_, e) =>
+        {
+            if (e.Key == Key.Escape)
+            {
+                e.Handled = true;
+                ClearRemoteSelection();
+            }
+            else if (e.Key == Key.Delete)
+            {
+                e.Handled = true;
+                await DeleteSelectedRemoteItemAsync();
+            }
         };
         _lvRemote.DoubleTapped += async (_, _) =>
         {
@@ -732,13 +842,23 @@ public sealed class MainWindow : Window
         };
 
         var remoteCtx = new ContextMenu();
-        remoteCtx.Items.Add(MakeMenuItem("ctx.remote.download", async () => await StartDownloadAsync()));
-        remoteCtx.Items.Add(MakeMenuItem("ctx.remote.rename", async () => await RenameSelectedRemoteItemAsync()));
-        remoteCtx.Items.Add(MakeMenuItem("ctx.remote.delete", async () => await DeleteSelectedRemoteItemAsync()));
-        remoteCtx.Items.Add(MakeMenuItem("ctx.remote.copy_path", async () => await CopySelectedRemotePathAsync()));
+        _ctxRemoteDownload = MakeMenuItem("ctx.remote.download", async () => await StartDownloadAsync());
+        _ctxRemoteClearSel = MakeMenuItem("ctx.clear_selection", ClearRemoteSelection);
+        _ctxRemoteRename = MakeMenuItem("ctx.remote.rename", async () => await RenameSelectedRemoteItemAsync());
+        _ctxRemoteDelete = MakeMenuItem("ctx.remote.delete", async () => await DeleteSelectedRemoteItemAsync());
+        _ctxRemoteCopyPath = MakeMenuItem("ctx.remote.copy_path", async () => await CopySelectedRemotePathAsync());
+        _ctxRemoteMkdir = MakeMenuItem("ctx.remote.mkdir", async () => await CreateRemoteFolderAsync());
+        _ctxRemoteRefresh = MakeMenuItem("ctx.refresh", async () => await LoadRemoteDirectoryAsync(_currentRemotePath));
+        remoteCtx.Opening += (_, _) => UpdateContextMenuStates();
+        remoteCtx.Items.Add(_ctxRemoteDownload);
+        remoteCtx.Items.Add(_ctxRemoteClearSel);
         remoteCtx.Items.Add(new Separator());
-        remoteCtx.Items.Add(MakeMenuItem("ctx.remote.mkdir", async () => await CreateRemoteFolderAsync()));
-        remoteCtx.Items.Add(MakeMenuItem("ctx.refresh", async () => await LoadRemoteDirectoryAsync(_currentRemotePath)));
+        remoteCtx.Items.Add(_ctxRemoteRename);
+        remoteCtx.Items.Add(_ctxRemoteDelete);
+        remoteCtx.Items.Add(_ctxRemoteCopyPath);
+        remoteCtx.Items.Add(new Separator());
+        remoteCtx.Items.Add(_ctxRemoteMkdir);
+        remoteCtx.Items.Add(_ctxRemoteRefresh);
         _lvRemote.ContextMenu = remoteCtx;
 
         DragDrop.SetAllowDrop(_lvRemote, true);
@@ -749,7 +869,7 @@ public sealed class MainWindow : Window
         return new Border { BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(4), Child = dock };
     }
 
-    private Border BuildColumnHeaderRow(Action<string> onSortColumn)
+    private Border BuildColumnHeaderRow(Action<string> onSortColumn, PaneColumnWidthsState widths)
     {
         Button MakeHeaderBtn(string text, string colKey, HorizontalAlignment align = HorizontalAlignment.Left)
         {
@@ -767,11 +887,21 @@ public sealed class MainWindow : Window
             return b;
         }
 
-        var g = new Grid { ColumnDefinitions = ColumnDefinitions.Parse("28,*,70,85,125") };
+        var g = new Grid { ColumnDefinitions = ColumnDefinitions.Parse("28,*,Auto,Auto,Auto") };
         var h1 = MakeHeaderBtn(T("col.name"), "name");
         var h2 = MakeHeaderBtn(T("col.type"), "type");
+        h2.Margin = new Thickness(4, 0);
+        h2[!Layoutable.WidthProperty] = new Binding(nameof(PaneColumnWidthsState.TypeWidth)) { Source = widths };
         var h3 = MakeHeaderBtn(T("col.size"), "size", HorizontalAlignment.Right);
+        h3.Margin = new Thickness(4, 0);
+        h3[!Layoutable.WidthProperty] = new Binding(nameof(PaneColumnWidthsState.SizeWidth)) { Source = widths };
         var h4 = MakeHeaderBtn(T("col.modified"), "modified");
+        _columnHeaderButtons.Add((h1, "col.name"));
+        _columnHeaderButtons.Add((h2, "col.type"));
+        _columnHeaderButtons.Add((h3, "col.size"));
+        _columnHeaderButtons.Add((h4, "col.modified"));
+        h4.Margin = new Thickness(6, 0, 2, 0);
+        h4[!Layoutable.WidthProperty] = new Binding(nameof(PaneColumnWidthsState.ModifiedWidth)) { Source = widths };
         Grid.SetColumn(h1, 1); Grid.SetColumn(h2, 2); Grid.SetColumn(h3, 3); Grid.SetColumn(h4, 4);
         g.Children.Add(h1); g.Children.Add(h2); g.Children.Add(h3); g.Children.Add(h4);
         return new Border { Padding = new Thickness(8, 2), BorderThickness = new Thickness(0, 1, 0, 1), Child = g };
@@ -931,6 +1061,26 @@ public sealed class MainWindow : Window
         _btnPendingRecovery.Content = T("menu.cmd.pending_recovery");
         _btnRetryFailed.Content = T("btn.retry_failed");
         _lblStatusHint.Text = T("status.hint");
+        if (_btnLocalSelAll != null) _btnLocalSelAll.Content = T("pane.select_all");
+        if (_btnLocalClearSel != null) _btnLocalClearSel.Content = T("pane.clear_selection");
+        if (_btnRemoteSelAll != null) _btnRemoteSelAll.Content = T("pane.select_all");
+        if (_btnRemoteClearSel != null) _btnRemoteClearSel.Content = T("pane.clear_selection");
+        foreach (var (hdrBtn, key) in _columnHeaderButtons) hdrBtn.Content = T(key);
+        if (_ctxLocalUpload != null) _ctxLocalUpload.Header = T("ctx.local.upload");
+        if (_ctxLocalClearSel != null) _ctxLocalClearSel.Header = T("ctx.clear_selection");
+        if (_ctxLocalDelete != null) _ctxLocalDelete.Header = T("ctx.local.delete");
+        if (_ctxLocalMkdir != null) _ctxLocalMkdir.Header = T("ctx.local.mkdir");
+        if (_ctxLocalExplorer != null) _ctxLocalExplorer.Header = T("ctx.local.explorer");
+        if (_ctxLocalRefresh != null) _ctxLocalRefresh.Header = T("ctx.refresh");
+        if (_ctxRemoteDownload != null) _ctxRemoteDownload.Header = T("ctx.remote.download");
+        if (_ctxRemoteClearSel != null) _ctxRemoteClearSel.Header = T("ctx.clear_selection");
+        if (_ctxRemoteRename != null) _ctxRemoteRename.Header = T("ctx.remote.rename");
+        if (_ctxRemoteDelete != null) _ctxRemoteDelete.Header = T("ctx.remote.delete");
+        if (_ctxRemoteCopyPath != null) _ctxRemoteCopyPath.Header = T("ctx.remote.copy_path");
+        if (_ctxRemoteMkdir != null) _ctxRemoteMkdir.Header = T("ctx.remote.mkdir");
+        if (_ctxRemoteRefresh != null) _ctxRemoteRefresh.Header = T("ctx.refresh");
+        RecalculateLocalColumnWidths();
+        RecalculateRemoteColumnWidths();
         OnProtocolChanged();
         UpdateActionButtons();
         UpdateLocalSummary();
@@ -1448,6 +1598,7 @@ public sealed class MainWindow : Window
                 _localItems.Add(item);
             }
 
+            RecalculateLocalColumnWidths();
             UpdateLocalSummary();
             UpdateActionButtons();
         }
@@ -1601,6 +1752,7 @@ public sealed class MainWindow : Window
             _remoteItems.Add(row);
         }
 
+        RecalculateRemoteColumnWidths();
         UpdateRemoteSummary();
         UpdateActionButtons();
     }
@@ -2521,6 +2673,8 @@ public sealed class MainWindow : Window
         if (_nativeDisconnect != null) _nativeDisconnect.IsEnabled = canDisconnect;
         int localChecked = _localItems.Count(x => x.IsChecked);
         int remoteChecked = _remoteItems.Count(x => x.IsChecked);
+        if (_btnLocalClearSel != null) _btnLocalClearSel.IsEnabled = localChecked > 0 || _lvLocal.SelectedItem != null;
+        if (_btnRemoteClearSel != null) _btnRemoteClearSel.IsEnabled = remoteChecked > 0 || _lvRemote.SelectedItem != null;
 
         // P1-01 / P2-09 (v1.1.2): リモート一覧確定かつ排他選択時のみ UP / DL / Preview を有効化
         _btnUpload.IsEnabled = remoteBound && !busy && localChecked > 0 && remoteChecked == 0;
@@ -2544,6 +2698,27 @@ public sealed class MainWindow : Window
         {
             _btnDownload.Content = T("action.download");
         }
+        UpdateContextMenuStates();
+    }
+
+    private void UpdateContextMenuStates()
+    {
+        bool busy = IsAnyOperationBusy;
+        bool remoteBound = IsRemoteViewBoundToActiveSession() && !IsConnectionTransitioning;
+        int localChecked = _localItems.Count(x => x.IsChecked);
+        int remoteChecked = _remoteItems.Count(x => x.IsChecked);
+        bool hasLocalSelectable = localChecked > 0 || (_lvLocal.SelectedItem is LocalPaneItem ls && !ls.IsParent);
+        bool hasRemoteSel = _lvRemote.SelectedItem is RemotePaneItem rs && !rs.IsParent;
+
+        if (_ctxLocalUpload != null) _ctxLocalUpload.IsEnabled = remoteBound && !busy && localChecked > 0 && remoteChecked == 0;
+        if (_ctxLocalClearSel != null) _ctxLocalClearSel.IsEnabled = localChecked > 0 || _lvLocal.SelectedItem != null;
+        if (_ctxLocalDelete != null) _ctxLocalDelete.IsEnabled = !busy && hasLocalSelectable;
+        if (_ctxRemoteDownload != null) _ctxRemoteDownload.IsEnabled = remoteBound && !busy && remoteChecked > 0 && localChecked == 0;
+        if (_ctxRemoteClearSel != null) _ctxRemoteClearSel.IsEnabled = remoteChecked > 0 || _lvRemote.SelectedItem != null;
+        if (_ctxRemoteRename != null) _ctxRemoteRename.IsEnabled = remoteBound && !busy && hasRemoteSel;
+        if (_ctxRemoteDelete != null) _ctxRemoteDelete.IsEnabled = remoteBound && !busy && hasRemoteSel;
+        if (_ctxRemoteCopyPath != null) _ctxRemoteCopyPath.IsEnabled = hasRemoteSel;
+        if (_ctxRemoteMkdir != null) _ctxRemoteMkdir.IsEnabled = remoteBound && !busy;
     }
 
     private void EnqueueLog(string msg)
@@ -2614,6 +2789,105 @@ public sealed class MainWindow : Window
         finally
         {
             _suppressItemCheckEvents = false;
+        }
+    }
+
+    private void RecalculateLocalColumnWidths()
+        => _localColWidths.Recalculate(
+            T("col.type"),
+            T("col.size"),
+            T("col.modified"),
+            _localItems.Select(x => (x.TypeLabel, x.SizeText, x.ModifiedText)));
+
+    private void RecalculateRemoteColumnWidths()
+        => _remoteColWidths.Recalculate(
+            T("col.type"),
+            T("col.size"),
+            T("col.modified"),
+            _remoteItems.Select(x => (x.TypeLabel, x.SizeText, x.ModifiedText)));
+
+    private void ClearLocalSelection()
+    {
+        UncheckAllLocalItemsSilently();
+        _lvLocal.SelectedItem = null;
+        UpdateLocalSummary();
+        UpdateActionButtons();
+    }
+
+    private void ClearRemoteSelection()
+    {
+        UncheckAllRemoteItemsSilently();
+        _lvRemote.SelectedItem = null;
+        UpdateRemoteSummary();
+        UpdateActionButtons();
+    }
+
+    private async Task DeleteSelectedLocalItemsToRecycleBinAsync()
+    {
+        if (IsAnyOperationBusy) return;
+        var targets = GetCheckedLocalTargets();
+        if (targets.Count == 0 && _lvLocal.SelectedItem is LocalPaneItem sel && !sel.IsParent)
+        {
+            targets.Add(new LocalSelectionTarget(sel.FullPath, sel.IsDirectory));
+        }
+        if (targets.Count == 0) return;
+
+        string confirmText;
+        string FormatLocalDeleteLabel(LocalSelectionTarget item)
+        {
+            string name = Path.GetFileName(item.LocalPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+            if (string.IsNullOrWhiteSpace(name)) name = item.LocalPath;
+            return item.IsDirectory ? $"[{T("type.folder")}] {name}" : name;
+        }
+
+        if (targets.Count == 1)
+        {
+            string label = FormatLocalDeleteLabel(targets[0]);
+            confirmText = T("msg.local_delete_confirm_single", $"{label}\n({targets[0].LocalPath})");
+        }
+        else
+        {
+            var sb = new StringBuilder();
+            foreach (var item in targets.Take(8))
+            {
+                sb.AppendLine($"  - {FormatLocalDeleteLabel(item)}");
+            }
+            if (targets.Count > 8) sb.AppendLine(T("msg.upload_confirm_more", targets.Count - 8));
+            confirmText = T("msg.local_delete_confirm_multi", targets.Count, sb.ToString().TrimEnd());
+        }
+
+        if (!await DesktopDialogs.ShowConfirmAsync(this, T("msg.local_delete_title"), confirmText, _theme, dangerAccent: true))
+        {
+            return;
+        }
+
+        int moved = 0;
+        var errors = new List<string>();
+        foreach (var item in targets)
+        {
+            try
+            {
+                PlatformServices.RecycleBin.MoveToRecycleBin(item.LocalPath);
+                moved++;
+                EnqueueLog($"[Local Recycle Bin] Moved to Trash: {item.LocalPath}");
+            }
+            catch (Exception ex)
+            {
+                errors.Add($"{Path.GetFileName(item.LocalPath)}: {ex.Message}");
+                EnqueueLog($"[Local Recycle Bin Error] {item.LocalPath} - {ex.Message}");
+            }
+        }
+
+        LoadLocalDirectory(_currentLocalDir);
+
+        if (errors.Count > 0)
+        {
+            string errDetail = string.Join("\n", errors.Take(5));
+            if (errors.Count > 5) errDetail += "\n" + T("msg.upload_confirm_more", errors.Count - 5);
+            string errMsg = moved > 0
+                ? T("msg.local_delete_partial", moved, errors.Count, errDetail)
+                : T("msg.local_delete_failed", errDetail);
+            await DesktopDialogs.ShowMessageAsync(this, T("msg.local_delete_title"), errMsg, _theme, isError: true);
         }
     }
 

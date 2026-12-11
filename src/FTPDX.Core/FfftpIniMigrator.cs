@@ -38,7 +38,7 @@ public static class FfftpIniMigrator
 {
     public const string DefaultMasterPassword = "DefaultPassword";
     public const int MaxFfftpMasterPasswordUtf8Bytes = 128;
-    private const string GeneratorVersion = "1.1.22";
+    private const string GeneratorVersion = "1.1.25";
 
     /// <summary>
     /// P2-01 (v1.1.20): 未入力または FFFTP の公開既定固定鍵 ("DefaultPassword") の手入力かを判定する。
@@ -107,6 +107,9 @@ public static class FfftpIniMigrator
             return new IniPreviewSummary(0, 0, 0, encName, IsEncryptedAllSettings: true);
         }
 
+        // P2-01 (v1.1.23): 途中で切れた INI（宣言件数不足・必須項目欠落・不完全行）を保存前に検出して中止する
+        ValidateIniCompletenessOrThrow(doc);
+
         bool isEncryptedPasswordDoc = IsEncryptedPasswordDocument(doc);
         int hosts = 0;
         int groups = 0;
@@ -174,6 +177,9 @@ public static class FfftpIniMigrator
             throw new NotSupportedException(
                 "FFFTP の「マスターパスワードで全設定を暗号化する」形式 (EncryptedOptions / EncryptAll=1) の INI ファイルには現在対応していません。既存ブックマーク保護のため取り込みを中止しました。FFFTP 側で全設定暗号化を一時解除して INI を再保存してから取り込んでください。");
         }
+
+        // P2-01 (v1.1.23): 途中で切れた INI（宣言件数不足・必須項目欠落・不完全行）を取り込み前に検証し、既存設定の消失・上書きを防ぐ
+        ValidateIniCompletenessOrThrow(doc);
 
         // P2-02 (v1.1.13): [FFFTP] / [FFFTP\Options] の Version に従ってバイトエスケープの文字コードを決定
         bool preferUtf8Escapes = doc.IniVersion == 0 || doc.IniVersion >= 1980;
@@ -1064,6 +1070,7 @@ public static class FfftpIniMigrator
         public bool HasExplicitEncryptAll { get; set; }
         public Version? FtpdxGeneratorVersion { get; set; }
         public bool IsLegacyUnescapedFtpdxIni => FtpdxGeneratorVersion != null && FtpdxGeneratorVersion < new Version(1, 1, 14);
+        public bool HasMalformedNonEmptyLine { get; set; }
     }
 
     private static bool Is0CEncryptedField(string? raw)
@@ -1138,7 +1145,11 @@ public static class FfftpIniMigrator
             if (current == null) continue;
 
             int eq = line.IndexOf('=');
-            if (eq <= 0) continue;
+            if (eq <= 0)
+            {
+                doc.HasMalformedNonEmptyLine = true;
+                continue;
+            }
 
             string key = UnquoteIniValue(line[..eq].Trim());
             string val = UnquoteIniValue(line[(eq + 1)..].Trim());
@@ -1232,6 +1243,141 @@ public static class FfftpIniMigrator
             }
         }
         return false;
+    }
+
+    /// <summary>
+    /// P2-01 (v1.1.23): 途中で切れた INI ファイルを取り込んで既存の接続パスワードやブックマークを消失させないよう、
+    /// ・FTPDX が出力した INI (`Generator=FTPDX ...`) では、宣言件数 (`SetNum`/`HostCount`)・連続セクション (`Host0..HostN-1`)・
+    ///   各ホストに必ず出力する必須項目・バージョン別必須ヘッダー・不完全行の有無を厳密に検証する。
+    /// ・公式 FFFTP INI でも `[FFFTP\Options]` に `SetNum`/`HostCount` が明記されていて実際のセクション数が不足している場合は途中で切れたファイルとして中止する。
+    /// </summary>
+    private static void ValidateIniCompletenessOrThrow(ParsedIniDocument doc)
+    {
+        bool hasSetNum = doc.OptionsSection.TryGetValue("SetNum", out string? rawSetNum) && !string.IsNullOrWhiteSpace(rawSetNum);
+        bool hasHostCount = doc.OptionsSection.TryGetValue("HostCount", out string? rawHostCount) && !string.IsNullOrWhiteSpace(rawHostCount);
+
+        int setNum = 0;
+        bool validSetNum = hasSetNum && int.TryParse(rawSetNum!.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out setNum) && setNum >= 0;
+        int hostCount = 0;
+        bool validHostCount = hasHostCount && int.TryParse(rawHostCount!.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out hostCount) && hostCount >= 0;
+
+        if (doc.FtpdxGeneratorVersion != null)
+        {
+            if (doc.HasMalformedNonEmptyLine)
+            {
+                throw new InvalidDataException(
+                    "FTPDX 互換 INI ファイルが途中で切れているか、不完全な行が含まれているため取り込みを中止しました。完全なバックアップファイルを選択してください。");
+            }
+
+            if (doc.FtpdxGeneratorVersion >= new Version(1, 1, 18))
+            {
+                string[] requiredRootKeys = { "Version", "CredentialSalt", "CredentialCheck", "EncryptAll", "EncryptAllDetector", "EncryptAllChecksum" };
+                foreach (string rk in requiredRootKeys)
+                {
+                    if (!doc.RootSection.TryGetValue(rk, out string? rv) || string.IsNullOrWhiteSpace(rv))
+                    {
+                        throw new InvalidDataException(
+                            $"FTPDX 互換 INI のヘッダー必須項目 ({rk}) が欠落しているため、ファイル途中欠損として取り込みを中止しました。");
+                    }
+                }
+            }
+
+            if ((hasSetNum && !validSetNum) || (hasHostCount && !validHostCount))
+            {
+                throw new InvalidDataException(
+                    "FTPDX 互換 INI のホスト宣言件数 (SetNum / HostCount) が不正なため取り込みを中止しました。");
+            }
+
+            if (!validSetNum && !validHostCount)
+            {
+                throw new InvalidDataException(
+                    "FTPDX 互換 INI の [FFFTP\\Options] にホスト宣言件数 (SetNum / HostCount) が存在しないため、ファイル途中欠損として取り込みを中止しました。");
+            }
+
+            if (validSetNum && validHostCount && setNum != hostCount)
+            {
+                throw new InvalidDataException(
+                    $"FTPDX 互換 INI の宣言件数が一致しません (SetNum={setNum}, HostCount={hostCount})。破損ファイルとして取り込みを中止しました。");
+            }
+
+            int declaredCount = validHostCount ? hostCount : setNum;
+            if (declaredCount <= 0 || doc.HostSections.Count != declaredCount)
+            {
+                throw new InvalidDataException(
+                    $"FTPDX 互換 INI のホスト件数が宣言値と一致しません (宣言: {declaredCount} 件, 検出: {doc.HostSections.Count} 件)。ファイルが途中で切れているため取り込みを中止しました。");
+            }
+
+            for (int i = 0; i < doc.HostSections.Count; i++)
+            {
+                var (idx, kv, _) = doc.HostSections[i];
+                if (idx != i)
+                {
+                    throw new InvalidDataException(
+                        $"FTPDX 互換 INI のホスト番号が不連続です (期待: Host{i}, 実際: Host{idx})。ファイル途中欠損として取り込みを中止しました。");
+                }
+
+                static bool HasNonEmptyKey(Dictionary<string, string> map, string key)
+                {
+                    return map.TryGetValue(key, out string? v) && !string.IsNullOrWhiteSpace(v);
+                }
+
+                static bool HasValidIntKeyInRange(Dictionary<string, string> map, string key, int minVal, int maxVal)
+                {
+                    if (!map.TryGetValue(key, out string? v) || string.IsNullOrWhiteSpace(v)) return false;
+                    return int.TryParse(v.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsed) &&
+                           parsed >= minVal && parsed <= maxVal;
+                }
+
+                // FTPDX の ExportToIni が各ホストへ必ず書き出す必須項目をすべて検証
+                bool hasRequiredKeys =
+                    (kv.ContainsKey("Set") || kv.ContainsKey("Level")) &&
+                    HasNonEmptyKey(kv, "HostName") &&
+                    HasNonEmptyKey(kv, "HostAdrs") &&
+                    kv.ContainsKey("UserName") &&
+                    (kv.ContainsKey("Password") || kv.ContainsKey("PassWord")) &&
+                    kv.ContainsKey("LocalDir") &&
+                    HasNonEmptyKey(kv, "RemoteDir") &&
+                    HasValidIntKeyInRange(kv, "Port", 1, 65535) &&
+                    kv.ContainsKey("UseNoEncryption") &&
+                    kv.ContainsKey("UseFTPES") &&
+                    kv.ContainsKey("UseFTPIS") &&
+                    kv.ContainsKey("UseSFTP") &&
+                    HasNonEmptyKey(kv, "FTPDX_Encryption") &&
+                    kv.ContainsKey("FTPDX_AllowInvalidCert") &&
+                    kv.ContainsKey("FTPDX_EnableFolderFilter") &&
+                    kv.ContainsKey("FTPDX_FilterFolder") &&
+                    HasValidIntKeyInRange(kv, "FTPDX_Workers", 1, 16);
+
+                if (hasRequiredKeys && doc.FtpdxGeneratorVersion >= new Version(1, 1, 13))
+                {
+                    hasRequiredKeys =
+                        kv.ContainsKey("NoEncryption") &&
+                        kv.ContainsKey("FTPES") &&
+                        kv.ContainsKey("FTPIS") &&
+                        kv.ContainsKey("SFTP");
+                }
+
+                if (hasRequiredKeys && doc.FtpdxGeneratorVersion >= new Version(1, 1, 15))
+                {
+                    hasRequiredKeys = kv.ContainsKey("Anonymous");
+                }
+
+                if (!hasRequiredKeys)
+                {
+                    throw new InvalidDataException(
+                        $"FTPDX 互換 INI の Host{i} に必須項目が欠落しています。ファイルが途中で切れているか破損しているため、既存設定保護のため取り込みを中止しました。");
+                }
+            }
+            return;
+        }
+
+        // 公式 FFFTP INI でも [FFFTP\Options] の SetNum / HostCount に対してホストセクション数が不足していれば途中欠損として安全中止
+        int officialDeclared = validSetNum ? setNum : (validHostCount ? hostCount : 0);
+        if (officialDeclared > 0 && doc.HostSections.Count < officialDeclared)
+        {
+            throw new InvalidDataException(
+                $"INI ファイルのホスト件数が宣言値より不足しています (宣言: {officialDeclared} 件, 検出: {doc.HostSections.Count} 件)。ファイルが途中で切れているため取り込みを中止しました。");
+        }
     }
 
     private static (bool IsGroup, int Depth) ParseHierarchyLevel(Dictionary<string, string> kv)
@@ -1745,9 +1891,11 @@ public static class FfftpIniMigrator
     }
 
     /// <summary>
-    /// P2-01 (v1.1.22): 暗号化ヘッダーを持たない汎用 INI や単体復号でも、途中で欠けた・破損した FFFTP 暗号化欄
-    /// （例: 0C{IV}:{欠損暗号文}, 0C{欠損IV}, 0C:{...}, 0A:{...}, 0B:{...}）を平文パスワードと誤認しないよう検出する。
-    /// 一方で "0Apple" や "0C_my_pass" のような一般的な平文パスワードは誤検知しない。
+    /// P2-01 (v1.1.22) / P2-02 (v1.1.23): 暗号化ヘッダーを持たない汎用 INI や単体復号で、
+    /// 明示的な区切り構造（`0C{IV}:{欠損暗号文}`, `0C:{...}`, `0A:{...}`, `0B:{...}`）を持つ破損暗号化欄を検出する。
+    /// 一方で、`0C` と 16 進文字だけの並び（例: 16 桁の平文パスワード "0C0123456789ABCD"）は
+    /// 暗号化ヘッダーがない汎用 INI では平文と区別できないため、破損とは誤判定せず平文として維持する
+    /// （FTPDX 出力 INI や暗号化ヘッダー付き INI では `IsEncryptedPasswordDocument` によりコロンなし欠損も厳密拒否される）。
     /// </summary>
     internal static bool LooksLikeCorruptedEncryptedPassword(string? raw)
     {
@@ -1776,23 +1924,23 @@ public static class FfftpIniMigrator
             if (colon >= 0)
             {
                 string ivPart = body[..colon].Trim();
-                // 0C<hexIV>:<truncated_or_corrupt_cipher> / 0C<hexIV>:
-                return ivPart.Length >= 4 && IsAllAsciiHex(ivPart);
+                // 明示的なコロン区切り構造を持つ 0C<16桁以上HexIV>:<欠損または破損暗号文> / 0C<Base64-16B-IV>:<欠損>
+                if (ivPart.Length >= 16 && IsAllAsciiHex(ivPart))
+                    return true;
+                if (TryDecodeHexOrBase64(ivPart, out byte[] ivBytes) && ivBytes.Length == 16)
+                    return true;
             }
-            // コロン到達前に途中で切れた IV あるいは欠損コロンなし 0C (例: 0C6ab6f5d392ad889b)
-            return body.Length >= 8 && IsAllAsciiHex(body);
+            return false;
         }
 
         if (s.StartsWith("0B", StringComparison.OrdinalIgnoreCase))
         {
-            if (s[2] == ':') return true;
-            return s.Length >= 10 && IsAllAsciiHex(s[2..]);
+            return s[2] == ':';
         }
 
         if (s.StartsWith("0A", StringComparison.OrdinalIgnoreCase))
         {
-            if (s[2] == ':') return true;
-            return s.Length >= 10 && IsAllAsciiHex(s[2..]);
+            return s[2] == ':';
         }
 
         return false;

@@ -65,6 +65,11 @@ public interface IStartupManager
     void SetStartupEnabled(bool enabled);
 }
 
+public interface IRecycleBinService
+{
+    void MoveToRecycleBin(string path);
+}
+
 /// <summary>
 /// v1.0.0: Windows / macOS / Linux のプラットフォーム固有処理を集約するサービスロケータ。
 /// Windows 環境では v0.9.9 と 100% 同一の挙動（%APPDATA%\FTPDX・名前付きMutex・DPAPI・レジストリ自動起動）を維持し、
@@ -77,6 +82,7 @@ public static class PlatformServices
     private static ISecretProtector _secretProtector = CreateDefaultSecretProtector();
     private static IPlatformPathService _pathService = new DefaultPlatformPathService();
     private static IStartupManager _startupManager = CreateDefaultStartupManager();
+    private static IRecycleBinService _recycleBin = new DefaultRecycleBinService();
 
     public static IAppDataPathProvider AppDataPaths
     {
@@ -106,6 +112,12 @@ public static class PlatformServices
     {
         get => _startupManager;
         set => _startupManager = value ?? throw new ArgumentNullException(nameof(value));
+    }
+
+    public static IRecycleBinService RecycleBin
+    {
+        get => _recycleBin;
+        set => _recycleBin = value ?? throw new ArgumentNullException(nameof(value));
     }
 
     internal static ICrossProcessLock CreateDefaultCrossProcessLock()
@@ -2702,4 +2714,441 @@ internal sealed class NoOpStartupManager : IStartupManager
     public bool IsStartupEnabled() => false;
     public void SetStartupEnabled(bool enabled)
         => throw new PlatformNotSupportedException("Startup manager is not registered for the current platform.");
+}
+
+/// <summary>
+/// v1.1.24 / v1.1.25: OS 標準のごみ箱（Windows Recycle Bin / macOS Trash / Linux XDG Trash）へ
+/// ファイル・フォルダを安全に移動するサービス。ごみ箱へ移動できない場合は完全削除へフォールバックせず例外を送出する。
+/// </summary>
+public sealed class DefaultRecycleBinService : IRecycleBinService
+{
+    internal string? TrashDirectoryOverrideForTest { get; set; }
+
+    internal static bool IsPathEqualOrUnder(string candidateFullPath, string baseFullPath)
+    {
+        if (string.IsNullOrWhiteSpace(candidateFullPath) || string.IsNullOrWhiteSpace(baseFullPath))
+            return false;
+        string c = Path.GetFullPath(candidateFullPath).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        string b = Path.GetFullPath(baseFullPath).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        var cmp = OperatingSystem.IsWindows() || OperatingSystem.IsMacOS()
+            ? StringComparison.OrdinalIgnoreCase
+            : StringComparison.Ordinal;
+        if (string.Equals(c, b, cmp)) return true;
+        return c.StartsWith(b + Path.DirectorySeparatorChar, cmp);
+    }
+
+    internal static void ValidateWindowsRecycleBinPreconditions(string fullPath, DriveType? driveTypeOverride = null)
+    {
+        if (fullPath.StartsWith(@"\\", StringComparison.Ordinal))
+        {
+            throw new IOException("ネットワーク共有パスは Windows のゴミ箱に対応していないため、安全のため移動を中止しました。");
+        }
+        if (fullPath.IndexOfAny(new[] { '*', '?' }) >= 0)
+        {
+            throw new ArgumentException("ワイルドカード文字を含むパスはゴミ箱移動できません。", nameof(fullPath));
+        }
+
+        DriveType dt;
+        if (driveTypeOverride.HasValue)
+        {
+            dt = driveTypeOverride.Value;
+        }
+        else
+        {
+            string? root = Path.GetPathRoot(fullPath);
+            if (string.IsNullOrWhiteSpace(root))
+                throw new IOException($"ドライブ情報を取得できないためゴミ箱移動を中止しました: {fullPath}");
+            dt = new DriveInfo(root).DriveType;
+        }
+
+        if (dt != DriveType.Fixed)
+        {
+            throw new IOException($"対象ドライブ ({dt}) は Windows のゴミ箱に対応していない可能性があるため、完全削除を防ぐため移動を中止しました。");
+        }
+    }
+
+    internal static byte[] BuildWindowsDoubleNullUtf16Bytes(string fullPath)
+        => Encoding.Unicode.GetBytes(fullPath + "\0\0");
+
+    public void MoveToRecycleBin(string path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+            throw new ArgumentException("削除対象のパスが空です。", nameof(path));
+        if (path.Any(char.IsControl))
+            throw new ArgumentException("削除対象のパスに無効な制御文字が含まれています。", nameof(path));
+        if (path.IndexOfAny(new[] { '*', '?' }) >= 0)
+            throw new ArgumentException("削除対象のパスにワイルドカード文字が含まれています。", nameof(path));
+
+        string fullPath = Path.GetFullPath(path).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        if (string.IsNullOrEmpty(fullPath))
+            throw new ArgumentException("削除対象のパスが不正です。", nameof(path));
+
+        string? root = Path.GetPathRoot(fullPath);
+        if (!string.IsNullOrEmpty(root) &&
+            string.Equals(
+                fullPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
+                root.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
+                StringComparison.OrdinalIgnoreCase))
+        {
+            throw new InvalidOperationException("ルートディレクトリはゴミ箱へ移動できません。");
+        }
+
+        bool isFile = File.Exists(fullPath);
+        bool isDir = Directory.Exists(fullPath);
+        if (!isFile && !isDir)
+        {
+            throw new FileNotFoundException($"対象が見つかりません: {fullPath}", fullPath);
+        }
+
+        if (!string.IsNullOrWhiteSpace(TrashDirectoryOverrideForTest))
+        {
+            MoveToXdgTrashDirectory(fullPath, TrashDirectoryOverrideForTest!);
+            return;
+        }
+
+        if (OperatingSystem.IsWindows())
+        {
+            MoveToWindowsRecycleBin(fullPath);
+        }
+        else if (OperatingSystem.IsMacOS())
+        {
+            MoveToMacOsTrash(fullPath);
+        }
+        else
+        {
+            MoveToLinuxTrash(fullPath);
+        }
+    }
+
+    private const uint FO_DELETE = 0x0003;
+    private const ushort FOF_SILENT = 0x0004;
+    private const ushort FOF_NOCONFIRMATION = 0x0010;
+    private const ushort FOF_ALLOWUNDO = 0x0040;
+    private const ushort FOF_WANTNUKEWARNING = 0x4000;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct SHFILEOPSTRUCTW64
+    {
+        public IntPtr hwnd;
+        public uint wFunc;
+        public IntPtr pFrom;
+        public IntPtr pTo;
+        public ushort fFlags;
+        [MarshalAs(UnmanagedType.Bool)]
+        public bool fAnyOperationsAborted;
+        public IntPtr hNameMappings;
+        public IntPtr lpszProgressTitle;
+    }
+
+    [StructLayout(LayoutKind.Sequential, Pack = 1)]
+    private struct SHFILEOPSTRUCTW32
+    {
+        public IntPtr hwnd;
+        public uint wFunc;
+        public IntPtr pFrom;
+        public IntPtr pTo;
+        public ushort fFlags;
+        [MarshalAs(UnmanagedType.Bool)]
+        public bool fAnyOperationsAborted;
+        public IntPtr hNameMappings;
+        public IntPtr lpszProgressTitle;
+    }
+
+    [DllImport("shell32.dll", EntryPoint = "SHFileOperationW", CharSet = CharSet.Unicode)]
+    private static extern int SHFileOperation64(ref SHFILEOPSTRUCTW64 lpFileOp);
+
+    [DllImport("shell32.dll", EntryPoint = "SHFileOperationW", CharSet = CharSet.Unicode)]
+    private static extern int SHFileOperation32(ref SHFILEOPSTRUCTW32 lpFileOp);
+
+    private static void MoveToWindowsRecycleBin(string fullPath)
+    {
+        // v1.1.25: UNC パス・リムーバブル/ネットワークドライブ・ワイルドカードを事前拒否し、完全削除を防止
+        ValidateWindowsRecycleBinPreconditions(fullPath);
+
+        // FOF_NOERRORUI を外して FOF_WANTNUKEWARNING を有効化することで、万一ドライブのごみ箱が無効または容量超過でも無言完全削除させない
+        ushort flags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_WANTNUKEWARNING;
+        byte[] doubleNullBytes = BuildWindowsDoubleNullUtf16Bytes(fullPath);
+        IntPtr pFromMem = Marshal.AllocHGlobal(doubleNullBytes.Length);
+        int res;
+        bool aborted;
+
+        try
+        {
+            Marshal.Copy(doubleNullBytes, 0, pFromMem, doubleNullBytes.Length);
+
+            if (IntPtr.Size == 8)
+            {
+                var op = new SHFILEOPSTRUCTW64
+                {
+                    hwnd = IntPtr.Zero,
+                    wFunc = FO_DELETE,
+                    pFrom = pFromMem,
+                    pTo = IntPtr.Zero,
+                    fFlags = flags,
+                    hNameMappings = IntPtr.Zero,
+                    lpszProgressTitle = IntPtr.Zero
+                };
+                res = SHFileOperation64(ref op);
+                aborted = op.fAnyOperationsAborted;
+            }
+            else
+            {
+                var op = new SHFILEOPSTRUCTW32
+                {
+                    hwnd = IntPtr.Zero,
+                    wFunc = FO_DELETE,
+                    pFrom = pFromMem,
+                    pTo = IntPtr.Zero,
+                    fFlags = flags,
+                    hNameMappings = IntPtr.Zero,
+                    lpszProgressTitle = IntPtr.Zero
+                };
+                res = SHFileOperation32(ref op);
+                aborted = op.fAnyOperationsAborted;
+            }
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(pFromMem);
+        }
+
+        if (res != 0 || aborted)
+        {
+            throw new IOException($"Windows のゴミ箱への移動に失敗または中止されました (code=0x{res:X}, aborted={aborted}): {fullPath}");
+        }
+        if (File.Exists(fullPath) || Directory.Exists(fullPath))
+        {
+            throw new IOException($"ゴミ箱への移動後も対象が残存しています: {fullPath}");
+        }
+    }
+
+    private static bool TryRunExternalTrashCommand(string fileName, IReadOnlyList<string> args, int timeoutMs = 10000)
+    {
+        try
+        {
+            var psi = new ProcessStartInfo(fileName)
+            {
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                CreateNoWindow = true
+            };
+            foreach (string arg in args) psi.ArgumentList.Add(arg);
+
+            using var proc = Process.Start(psi);
+            if (proc == null) return false;
+
+            // v1.1.25: stdout / stderr パイプ満杯によるデッドロックを防ぐため非同期で読み捨て、タイムアウト時は確実終了する
+            var outTask = proc.StandardOutput.ReadToEndAsync();
+            var errTask = proc.StandardError.ReadToEndAsync();
+            if (!proc.WaitForExit(timeoutMs))
+            {
+                try { proc.Kill(entireProcessTree: true); } catch { }
+                return false;
+            }
+            try { Task.WaitAll(new Task[] { outTask, errTask }, 1000); } catch { }
+            return proc.ExitCode == 0;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static void MoveToMacOsTrash(string fullPath)
+    {
+        string trashDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".Trash");
+        if (IsPathEqualOrUnder(fullPath, trashDir))
+        {
+            throw new InvalidOperationException("既にゴミ箱内にある項目は移動できません。");
+        }
+
+        if (TryRunExternalTrashCommand(
+                "osascript",
+                new[]
+                {
+                    "-e",
+                    "on run argv\nset p to POSIX file (item 1 of argv)\ntell application \"Finder\" to delete p\nend run",
+                    "--",
+                    fullPath
+                }) &&
+            !File.Exists(fullPath) && !Directory.Exists(fullPath))
+        {
+            return;
+        }
+
+        Directory.CreateDirectory(trashDir);
+        string dest = AllocateUniqueTrashPath(trashDir, Path.GetFileName(fullPath));
+        MoveFileOrDirectoryWithoutPermanentDelete(fullPath, dest);
+    }
+
+    private static void MoveToLinuxTrash(string fullPath)
+    {
+        string xdgData = Environment.GetEnvironmentVariable("XDG_DATA_HOME") ?? "";
+        string trashRoot = !string.IsNullOrWhiteSpace(xdgData)
+            ? Path.Combine(xdgData, "Trash")
+            : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".local", "share", "Trash");
+        if (IsPathEqualOrUnder(fullPath, trashRoot))
+        {
+            throw new InvalidOperationException("既にゴミ箱内にある項目は移動できません。");
+        }
+
+        if (TryRunExternalTrashCommand("gio", new[] { "trash", "--", fullPath }) &&
+            !File.Exists(fullPath) && !Directory.Exists(fullPath))
+        {
+            return;
+        }
+
+        MoveToXdgTrashDirectory(fullPath, trashRoot);
+    }
+
+    internal static void MoveToXdgTrashDirectory(string fullPath, string trashRoot)
+    {
+        if (IsPathEqualOrUnder(fullPath, trashRoot))
+        {
+            throw new InvalidOperationException("ゴミ箱ディレクトリ自身またはゴミ箱内の項目は移動できません。");
+        }
+
+        string filesDir = Path.Combine(trashRoot, "files");
+        string infoDir = Path.Combine(trashRoot, "info");
+        Directory.CreateDirectory(filesDir);
+        Directory.CreateDirectory(infoDir);
+
+        string baseName = Path.GetFileName(fullPath);
+        if (string.IsNullOrWhiteSpace(baseName)) baseName = "item";
+
+        string destPath = "";
+        string infoPath = "";
+        string stem = Path.GetFileNameWithoutExtension(baseName);
+        string ext = Path.GetExtension(baseName);
+
+        for (int attempt = 0; attempt < 10000; attempt++)
+        {
+            string candidateName = attempt == 0
+                ? baseName
+                : (string.IsNullOrEmpty(ext) ? $"{baseName}_{attempt}" : $"{stem}_{attempt}{ext}");
+            string candFile = Path.Combine(filesDir, candidateName);
+            string candInfo = Path.Combine(infoDir, candidateName + ".trashinfo");
+
+            if (File.Exists(candFile) || Directory.Exists(candFile) || File.Exists(candInfo))
+                continue;
+
+            try
+            {
+                string encodedPath = string.Join(
+                    "/",
+                    fullPath.Replace('\\', '/').Split('/').Select(Uri.EscapeDataString));
+                string infoContent =
+                    "[Trash Info]\n" +
+                    $"Path={encodedPath}\n" +
+                    $"DeletionDate={DateTime.Now:yyyy-MM-ddTHH:mm:ss}\n";
+
+                using (var fs = new FileStream(candInfo, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                using (var sw = new StreamWriter(fs, new UTF8Encoding(false)))
+                {
+                    sw.Write(infoContent);
+                }
+                destPath = candFile;
+                infoPath = candInfo;
+                break;
+            }
+            catch (IOException)
+            {
+                continue;
+            }
+        }
+
+        if (string.IsNullOrEmpty(destPath))
+        {
+            throw new IOException($"ゴミ箱内の保存先名を確保できませんでした: {trashRoot}");
+        }
+
+        try
+        {
+            MoveFileOrDirectoryWithoutPermanentDelete(fullPath, destPath);
+        }
+        catch
+        {
+            try { if (File.Exists(infoPath)) File.Delete(infoPath); } catch { }
+            throw;
+        }
+    }
+
+    private static string AllocateUniqueTrashPath(string trashDir, string baseName)
+    {
+        if (string.IsNullOrWhiteSpace(baseName)) baseName = "item";
+        string stem = Path.GetFileNameWithoutExtension(baseName);
+        string ext = Path.GetExtension(baseName);
+        for (int attempt = 0; attempt < 10000; attempt++)
+        {
+            string candidate = attempt == 0
+                ? baseName
+                : (string.IsNullOrEmpty(ext) ? $"{baseName}_{attempt}" : $"{stem}_{attempt}{ext}");
+            string full = Path.Combine(trashDir, candidate);
+            if (!File.Exists(full) && !Directory.Exists(full)) return full;
+        }
+        return Path.Combine(trashDir, $"{baseName}_{Guid.NewGuid():N}");
+    }
+
+    private static void MoveFileOrDirectoryWithoutPermanentDelete(string srcPath, string destPath)
+    {
+        if (Directory.Exists(srcPath))
+        {
+            Directory.Move(srcPath, destPath);
+        }
+        else if (File.Exists(srcPath))
+        {
+            File.Move(srcPath, destPath);
+        }
+        else
+        {
+            throw new FileNotFoundException($"対象が見つかりません: {srcPath}", srcPath);
+        }
+    }
+}
+/// <summary>
+/// v1.1.24: 左右ファイル一覧ペインの各カラム幅を文字幅・ペイン幅に応じて自動計算する共通ヘルパー。
+/// 補助列（サイズ・更新日時・種類）を文字切れしない最適幅に収め、残りの最大幅を名前列へ配分する。
+/// </summary>
+public static class PaneColumnLayoutCalculator
+{
+    public readonly record struct PaneColumnWidths(int NameWidth, int SizeWidth, int ModifiedWidth, int TypeWidth);
+
+    public static PaneColumnWidths Compute(
+        int availablePaneWidth,
+        int measuredNameWidth,
+        int measuredSizeWidth,
+        int measuredModifiedWidth,
+        int measuredTypeWidth,
+        int minNameWidth,
+        int minSizeWidth,
+        int minModifiedWidth,
+        int minTypeWidth,
+        int maxNameExpansionWidth = 1200)
+    {
+        int wSize = Math.Max(minSizeWidth, measuredSizeWidth);
+        int wMod = Math.Max(minModifiedWidth, measuredModifiedWidth);
+        int wType = Math.Max(minTypeWidth, measuredTypeWidth);
+
+        int auxTotal = wSize + wMod + wType;
+        int remainingForName = Math.Max(minNameWidth, availablePaneWidth - auxTotal);
+
+        // ペインの残り最大領域を使いつつ、長いファイル名がある場合は文字数に応じて必要幅まで拡張する
+        int cappedMeasuredName = Math.Min(Math.Max(minNameWidth, measuredNameWidth), Math.Max(remainingForName, maxNameExpansionWidth));
+        int wName = Math.Max(remainingForName, cappedMeasuredName);
+
+        return new PaneColumnWidths(wName, wSize, wMod, wType);
+    }
+
+    public static double EstimateDisplayPixelWidth(string? text, double asciiCharPx = 7.4, double wideCharPx = 13.0, double horizontalPaddingPx = 22.0)
+    {
+        if (string.IsNullOrEmpty(text)) return horizontalPaddingPx;
+        double total = horizontalPaddingPx;
+        foreach (Rune r in text.EnumerateRunes())
+        {
+            bool isWide = r.Value >= 0x1100;
+            total += isWide ? wideCharPx : asciiCharPx;
+        }
+        return Math.Ceiling(total);
+    }
 }

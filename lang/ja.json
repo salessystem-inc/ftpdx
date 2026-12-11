@@ -2,7 +2,7 @@
   "code": "ja",
   "name": "日本語",
   "author": "salessystem-inc",
-  "version": "1.1.22",
+  "version": "1.1.25",
   "strings": {
     "app.title": "FTPDX {0} — 軽量・高耐久 並列FTP/FTPSクライアント",
     "app.about_title": "FTPDX バージョン情報",
@@ -108,7 +108,7 @@
     "status.progress": "進捗: {0:N0} / {1:N0}  (成功: {2:N0}, スキップ: {3:N0}, 失敗: {4:N0}) | 転送量: {5}{6}",
     "status.speed": " | 速度: {0}/s",
     "status.local_dnd": "ローカルフォルダを指定しました (DL先 / UP元): {0}",
-    "status.hint": "Ctrl+B: ブックマーク検索 | F5: 更新 | BackSpace: 親フォルダ | Delete: 削除 | 左D&D: フォルダ指定 | 右D&D: 即UP",
+    "status.hint": "Ctrl+B: ブックマーク検索 | F5: 更新 | Esc: 選択解除 | BackSpace: 親フォルダ | Delete: 削除 | 左D&D: フォルダ指定 | 右D&D: 即UP",
     "tab.log": "転送ログ",
     "tab.failed": "失敗リスト ({0})",
     "btn.clear_log": "ログ消去",
@@ -460,6 +460,14 @@
     "ini.encrypted_all_abort": "全設定暗号化 INI (EncryptedOptions) のマスターパスワードが一致しなかったため、ホスト設定を 1 件も復号できませんでした。\n既存のブックマークは変更せずに取り込みを中止しました。",
     "ini.dlg_export_master_edge_space": "FFFTP の標準入力画面はマスターパスワード前後の半角空白を除去するため、先頭または末尾に半角空白を含むマスターパスワードは指定できません。\n前後の半角空白を取り除いてから再度お試しください。",
     "ini.dlg_export_master_too_long": "FFFTP の標準入力画面で復元できるマスターパスワードの上限は UTF-8 で 128 バイトまでです（現在 {0} バイト）。\n128 バイト以内に収まるマスターパスワードを指定してください。",
-    "ini.dlg_export_default_key_typed": "\"DefaultPassword\" は FFFTP の公開既定固定鍵であり、第三者にも知られている鍵です。\nこのまま出力する場合は別の独自マスターパスワードを入力するか、下の「FFFTP既定鍵互換モード」に明示的にチェックを入れてください。"
+    "ini.dlg_export_default_key_typed": "\"DefaultPassword\" は FFFTP の公開既定固定鍵であり、第三者にも知られている鍵です。\nこのまま出力する場合は別の独自マスターパスワードを入力するか、下の「FFFTP既定鍵互換モード」に明示的にチェックを入れてください。",
+    "pane.clear_selection": "選択解除",
+    "ctx.clear_selection": "選択をすべて解除 (Esc)",
+    "ctx.local.delete": "削除（ゴミ箱へ移動）... (Delete)",
+    "msg.local_delete_title": "ローカル削除の確認（ゴミ箱へ移動）",
+    "msg.local_delete_confirm_single": "ローカルPCからこのファイルを削除します（ゴミ箱に移動します）がよろしいですか？\n\n{0}",
+    "msg.local_delete_confirm_multi": "ローカルPCから選択した {0} 件を削除します（ゴミ箱に移動します）がよろしいですか？\n\n{1}",
+    "msg.local_delete_failed": "ゴミ箱への移動に失敗しました:\n{0}",
+    "msg.local_delete_partial": "{0} 件をゴミ箱へ移動しました（失敗: {1} 件）:\n{2}"
   }
 }

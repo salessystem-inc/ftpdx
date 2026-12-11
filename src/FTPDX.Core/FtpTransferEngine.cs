@@ -4479,15 +4479,189 @@ public class FtpTransferEngine : IAsyncDisposable
         FtpProfile? cachedProfile,
         CancellationToken ct,
         FtpEncryptionMode? lockedEncryptionMode = null,
-        Func<SftpHostKeyPromptInfo, bool>? confirmSftpHostKey = null)
-        => client.ConnectAsync(info, cachedProfile, ct, lockedEncryptionMode, confirmSftpHostKey);
+        Func<SftpHostKeyPromptInfo, bool>? confirmSftpHostKey = null,
+        Action<string>? log = null)
+        => client.ConnectAsync(info, cachedProfile, ct, lockedEncryptionMode, confirmSftpHostKey, log);
+
+    internal readonly record struct AutoFtpAttemptCandidate(
+        FtpEncryptionMode EncryptionMode,
+        FtpDataConnectionType DataConnectionType,
+        string Label);
+
+    /// <summary>
+    /// v1.1.24: 自動選択 (EncryptionOption.Auto) 時の接続候補順序を生成する。
+    /// ポート 990 は Implicit FTPS 優先、標準ポート 21 等は Explicit FTPS (AutoPassive -> PASV) を先に検証し、
+    /// データチャネル（フォルダ一覧取得）まで正常動作しない場合のみ Plain FTP (AutoPassive -> PASV) へフォールバックする。
+    /// </summary>
+    internal static IReadOnlyList<AutoFtpAttemptCandidate> BuildAutoConnectCandidates(int port)
+    {
+        if (port == 990)
+        {
+            return new[]
+            {
+                new AutoFtpAttemptCandidate(FtpEncryptionMode.Implicit, FtpDataConnectionType.AutoPassive, "Implicit FTPS (AutoPassive)"),
+                new AutoFtpAttemptCandidate(FtpEncryptionMode.Implicit, FtpDataConnectionType.PASV, "Implicit FTPS (PASV)"),
+                new AutoFtpAttemptCandidate(FtpEncryptionMode.Explicit, FtpDataConnectionType.AutoPassive, "Explicit FTPS (AutoPassive)"),
+                new AutoFtpAttemptCandidate(FtpEncryptionMode.Explicit, FtpDataConnectionType.PASV, "Explicit FTPS (PASV)"),
+                new AutoFtpAttemptCandidate(FtpEncryptionMode.None, FtpDataConnectionType.AutoPassive, "Plain FTP (AutoPassive)"),
+                new AutoFtpAttemptCandidate(FtpEncryptionMode.None, FtpDataConnectionType.PASV, "Plain FTP (PASV)")
+            };
+        }
+
+        var list = new List<AutoFtpAttemptCandidate>
+        {
+            new(FtpEncryptionMode.Explicit, FtpDataConnectionType.AutoPassive, "Explicit FTPS (AutoPassive)"),
+            new(FtpEncryptionMode.Explicit, FtpDataConnectionType.PASV, "Explicit FTPS (PASV)"),
+            new(FtpEncryptionMode.None, FtpDataConnectionType.AutoPassive, "Plain FTP (AutoPassive)"),
+            new(FtpEncryptionMode.None, FtpDataConnectionType.PASV, "Plain FTP (PASV)")
+        };
+
+        if (port != 21)
+        {
+            list.Add(new AutoFtpAttemptCandidate(FtpEncryptionMode.Implicit, FtpDataConnectionType.AutoPassive, "Implicit FTPS (AutoPassive)"));
+        }
+
+        return list;
+    }
+
+    /// <summary>
+    /// v1.1.24: 明確な認証失敗 (FTP 530 / ユーザー名・パスワード不一致) かを判定する。
+    /// 暗号化セッション上で明確に認証拒否された場合は、パスワードを平文 FTP へ流さず即座にエラー停止する。
+    /// </summary>
+    internal static bool IsDefinitiveFtpAuthenticationFailure(Exception ex)
+    {
+        for (Exception? cur = ex; cur != null; cur = cur.InnerException)
+        {
+            if (cur is FtpAuthenticationException authEx)
+            {
+                string code = (authEx.CompletionCode ?? "").Trim();
+                if (code == "530") return true;
+                string m = authEx.Message ?? "";
+                if (m.Contains("530", StringComparison.Ordinal) ||
+                    m.Contains("Login incorrect", StringComparison.OrdinalIgnoreCase) ||
+                    m.Contains("Authentication failed", StringComparison.OrdinalIgnoreCase) ||
+                    m.Contains("Invalid credentials", StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+            if (cur is FtpCommandException cmdEx && string.Equals((cmdEx.CompletionCode ?? "").Trim(), "530", StringComparison.Ordinal))
+            {
+                string m = cmdEx.Message ?? "";
+                // TLS 強制サーバーで平文ログイン時に返る 530 ("Non-anonymous sessions must use encryption" 等) は認証失敗ではなくポリシー拒否
+                bool isTlsPolicyOnly =
+                    m.Contains("TLS", StringComparison.OrdinalIgnoreCase) ||
+                    m.Contains("SSL", StringComparison.OrdinalIgnoreCase) ||
+                    m.Contains("encrypt", StringComparison.OrdinalIgnoreCase) ||
+                    m.Contains("secure", StringComparison.OrdinalIgnoreCase);
+                if (!isTlsPolicyOnly) return true;
+            }
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// v1.1.24: 候補リストを順に試行し、「ログイン」だけでなく「フォルダ一覧の取得（データチャネル＆操作権限）」まで
+    /// 実際に成功した最適な接続方式を選択する共通コア。
+    /// </summary>
+    internal static async Task<AutoFtpAttemptCandidate> SelectWorkingAutoCandidateAsync(
+        IReadOnlyList<AutoFtpAttemptCandidate> candidates,
+        Func<AutoFtpAttemptCandidate, CancellationToken, Task> tryConnectAndVerifyListingAsync,
+        CancellationToken ct,
+        Action<string>? log = null)
+    {
+        var (_, selected) = await SelectWorkingAutoResourceAsync(
+            candidates,
+            async (cand, token) =>
+            {
+                await tryConnectAndVerifyListingAsync(cand, token);
+                return cand;
+            },
+            disposeFailedResourceAsync: null,
+            ct,
+            log);
+        return selected;
+    }
+
+    /// <summary>
+    /// v1.1.25: 候補ごとに独立したクライアントインスタンスを生成・検証し、
+    /// 「ログイン」と「フォルダ一覧の取得（データチャネル＆操作権限）」まで実際に成功した
+    /// 真っさらな接続インスタンスと最適な接続方式を返す共通コア。
+    /// 失敗した候補のインスタンスは即座に破棄し、前の試行の TLS / 内部状態汚染を完全に防ぐ。
+    /// </summary>
+    internal static async Task<(TResource Resource, AutoFtpAttemptCandidate Selected)> SelectWorkingAutoResourceAsync<TResource>(
+        IReadOnlyList<AutoFtpAttemptCandidate> candidates,
+        Func<AutoFtpAttemptCandidate, CancellationToken, Task<TResource>> tryConnectAndVerifyListingAsync,
+        Func<TResource, Task>? disposeFailedResourceAsync,
+        CancellationToken ct,
+        Action<string>? log = null)
+    {
+        var failures = new List<string>(candidates.Count);
+        Exception? lastEx = null;
+
+        foreach (var cand in candidates)
+        {
+            ct.ThrowIfCancellationRequested();
+            try
+            {
+                TResource resource = await tryConnectAndVerifyListingAsync(cand, ct);
+                log?.Invoke($"[自動接続] 最適な接続方式を確定しました: {cand.Label}");
+                return (resource, cand);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                if (cand.EncryptionMode != FtpEncryptionMode.None && IsDefinitiveFtpAuthenticationFailure(ex))
+                {
+                    log?.Invoke($"[自動接続] {cand.Label} で認証拒否 (530) を検出したため安全に中断しました。");
+                    throw;
+                }
+                lastEx = ex;
+                failures.Add($"{cand.Label}: {ex.Message}");
+                log?.Invoke($"[自動接続] {cand.Label} では接続／一覧取得に失敗したため次候補を試行します: {ex.Message}");
+            }
+        }
+
+        string detail = failures.Count > 0 ? string.Join(" / ", failures) : "利用可能な接続方式がありません。";
+        throw new IOException($"自動接続ですべての方式（FTPS / FTP・データチャネル一覧確認）に失敗しました: {detail}", lastEx);
+    }
 
     internal static async Task<FtpProfile?> ConnectRawFtpClientAsync(
         AsyncFtpClient client,
         FtpConnectionInfo info,
         FtpProfile? cachedProfile,
         CancellationToken ct,
-        FtpEncryptionMode? lockedEncryptionMode = null)
+        FtpEncryptionMode? lockedEncryptionMode = null,
+        Action<string>? log = null)
+    {
+        var (activeClient, profile) = await ConnectRawFtpClientWithFreshAutoAsync(
+            client, info, cachedProfile, ct, lockedEncryptionMode, log);
+        if (!ReferenceEquals(activeClient, client))
+        {
+            try { await activeClient.DisposeAsync(); } catch { }
+            if (profile != null)
+            {
+                client.LoadProfile(profile);
+                client.Config.DataConnectionType = profile.DataConnection;
+                client.Config.RetryAttempts = 0;
+                client.Config.SslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13;
+                client.Config.ValidateAnyCertificate = info.AllowInvalidCert;
+                await client.Connect(ct);
+            }
+        }
+        return profile;
+    }
+
+    internal static async Task<(AsyncFtpClient Client, FtpProfile? Profile)> ConnectRawFtpClientWithFreshAutoAsync(
+        AsyncFtpClient initialClient,
+        FtpConnectionInfo info,
+        FtpProfile? cachedProfile,
+        CancellationToken ct,
+        FtpEncryptionMode? lockedEncryptionMode = null,
+        Action<string>? log = null)
     {
         bool requireEncrypted = lockedEncryptionMode is FtpEncryptionMode.Explicit or FtpEncryptionMode.Implicit;
 
@@ -4495,20 +4669,25 @@ public class FtpTransferEngine : IAsyncDisposable
         {
             try
             {
-                client.LoadProfile(cachedProfile);
-                client.Config.RetryAttempts = 0;
-                client.Config.SslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13;
-                client.Config.ValidateAnyCertificate = info.AllowInvalidCert;
+                initialClient.LoadProfile(cachedProfile);
+                initialClient.Config.DataConnectionType = cachedProfile.DataConnection;
+                initialClient.Config.RetryAttempts = 0;
+                initialClient.Config.SslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13;
+                initialClient.Config.ValidateAnyCertificate = info.AllowInvalidCert;
                 if (requireEncrypted)
                 {
-                    client.Config.EncryptionMode = lockedEncryptionMode!.Value;
+                    initialClient.Config.EncryptionMode = lockedEncryptionMode!.Value;
                 }
-                await client.Connect(ct);
-                if (requireEncrypted && client.Config.EncryptionMode == FtpEncryptionMode.None)
+                else if (lockedEncryptionMode == FtpEncryptionMode.None)
+                {
+                    initialClient.Config.EncryptionMode = FtpEncryptionMode.None;
+                }
+                await initialClient.Connect(ct);
+                if (requireEncrypted && initialClient.Config.EncryptionMode == FtpEncryptionMode.None)
                 {
                     throw new IOException("TLS/FTPS セッションからの平文ダウングレードをブロックしました。");
                 }
-                return cachedProfile;
+                return (initialClient, cachedProfile);
             }
             catch (OperationCanceledException)
             {
@@ -4516,30 +4695,103 @@ public class FtpTransferEngine : IAsyncDisposable
             }
             catch
             {
-                if (requireEncrypted || info.Encryption != EncryptionOption.Auto) throw;
+                if (requireEncrypted || lockedEncryptionMode.HasValue || info.Encryption != EncryptionOption.Auto) throw;
             }
         }
 
         if (requireEncrypted)
         {
-            client.Config.EncryptionMode = lockedEncryptionMode!.Value;
-            client.Config.SslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13;
-            client.Config.ValidateAnyCertificate = info.AllowInvalidCert;
-            await client.Connect(ct);
-            if (client.Config.EncryptionMode == FtpEncryptionMode.None)
+            initialClient.Config.EncryptionMode = lockedEncryptionMode!.Value;
+            initialClient.Config.SslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13;
+            initialClient.Config.ValidateAnyCertificate = info.AllowInvalidCert;
+            await initialClient.Connect(ct);
+            if (initialClient.Config.EncryptionMode == FtpEncryptionMode.None)
             {
                 throw new IOException("TLS/FTPS セッションからの平文ダウングレードをブロックしました。");
             }
-            return null;
+            return (initialClient, null);
+        }
+
+        if (lockedEncryptionMode == FtpEncryptionMode.None)
+        {
+            initialClient.Config.EncryptionMode = FtpEncryptionMode.None;
+            if (cachedProfile != null)
+            {
+                initialClient.Config.DataConnectionType = cachedProfile.DataConnection;
+            }
+            initialClient.Config.RetryAttempts = 0;
+            await initialClient.Connect(ct);
+            return (initialClient, null);
         }
 
         if (info.Encryption == EncryptionOption.Auto)
         {
-            return await client.AutoConnect(ct);
+            // v1.1.25: 候補ごとに新しい AsyncFtpClient インスタンスを生成し、短めのプローブタイムアウトで
+            // 「ログイン」＋「カレントフォルダ確認 (PWD)」＋「一覧取得 (GetListing)」まで通る方式を確定する。
+            // 失敗インスタンスは即座に破棄し、前の試行（壊れた FTPS 等）の内部状態汚染を完全に排除する。
+            var candidates = BuildAutoConnectCandidates(info.Port);
+            var (winningClient, selected) = await SelectWorkingAutoResourceAsync(
+                candidates,
+                async (cand, token) =>
+                {
+                    var probeClient = CreateRawFtpClient(info);
+                    try
+                    {
+                        probeClient.Config.EncryptionMode = cand.EncryptionMode;
+                        probeClient.Config.DataConnectionType = cand.DataConnectionType;
+                        probeClient.Config.RetryAttempts = 0;
+                        probeClient.Config.SslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13;
+                        probeClient.Config.ValidateAnyCertificate = info.AllowInvalidCert;
+                        // プローブ時は応答性向上のため短めのタイムアウトを適用し、確定後に通常値へ戻す
+                        probeClient.Config.ConnectTimeout = 6000;
+                        probeClient.Config.ReadTimeout = 8000;
+                        probeClient.Config.DataConnectionConnectTimeout = 6000;
+                        probeClient.Config.DataConnectionReadTimeout = 8000;
+
+                        await probeClient.Connect(token);
+
+                        string workingDir = "/";
+                        try
+                        {
+                            string pwd = await probeClient.GetWorkingDirectory(token);
+                            if (!string.IsNullOrWhiteSpace(pwd)) workingDir = pwd;
+                        }
+                        catch { }
+
+                        _ = await probeClient.GetListing(workingDir, FtpListOption.Auto, token);
+
+                        // 一覧取得まで成功したため通常運用タイムアウトへ復元
+                        probeClient.Config.ConnectTimeout = 10000;
+                        probeClient.Config.ReadTimeout = 30000;
+                        probeClient.Config.DataConnectionConnectTimeout = 10000;
+                        probeClient.Config.DataConnectionReadTimeout = 30000;
+                        return probeClient;
+                    }
+                    catch
+                    {
+                        try { await probeClient.DisposeAsync(); } catch { }
+                        throw;
+                    }
+                },
+                disposeFailedResourceAsync: async c => { try { await c.DisposeAsync(); } catch { } },
+                ct,
+                log);
+
+            var profile = new FtpProfile
+            {
+                Host = info.Host,
+                Credentials = winningClient.Credentials,
+                Encryption = selected.EncryptionMode,
+                Protocols = SslProtocols.Tls12 | SslProtocols.Tls13,
+                DataConnection = selected.DataConnectionType,
+                Encoding = winningClient.Encoding,
+                RetryAttempts = 0
+            };
+            return (winningClient, profile);
         }
 
-        await client.Connect(ct);
-        return null;
+        await initialClient.Connect(ct);
+        return (initialClient, null);
     }
 
     public async Task ConnectAsync(
@@ -4559,7 +4811,7 @@ public class FtpTransferEngine : IAsyncDisposable
         {
             ConnectionStateChanged?.Invoke("Connecting");
             _browseClient = CreateClient(info);
-            _negotiatedProfile = await ConnectClientAsync(_browseClient, info, null, ct, null, confirmSftpHostKey);
+            _negotiatedProfile = await ConnectClientAsync(_browseClient, info, null, ct, null, confirmSftpHostKey, log);
             _establishedEncryptionMode = _browseClient.EstablishedFtpEncryptionMode;
             ConnectionStateChanged?.Invoke("Connected");
             log($"接続成功: {FormatConnectionDisplay(info)} ({_browseClient.EstablishedProtocolSummary})");

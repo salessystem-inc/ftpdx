@@ -1,3 +1,29 @@
+## [v1.1.25] - 2026-12-11 (v1.1.24 Audit Hardening: Native IntPtr Double-NUL Recycle Bin Safety, Clean Per-Candidate Auto-Connect Probing & Avalonia Dynamic Sync)
+
+### Hardening & Bug Fixes
+- **[Recycle Bin Hardening]** Switched `SHFILEOPSTRUCTW` `pFrom` to explicit `IntPtr` UTF-16LE double-NUL buffers via `Marshal.AllocHGlobal`, added `ValidateWindowsRecycleBinPreconditions()` to reject non-Fixed drives (USB/Network/CDRom), UNC paths, and wildcards before calling `shell32`, kept `FOF_WANTNUKEWARNING` effective without `FOF_NOERRORUI`, drained stdout/stderr asynchronously with timeout kill for `osascript`/`gio trash`, and rejected paths already inside Trash (`PlatformServices.cs`).
+- **[Smart Auto-Connect Hardening]** Allocated a fresh `AsyncFtpClient` per candidate via `SelectWorkingAutoResourceAsync` / `ConnectRawFtpClientWithFreshAutoAsync` so failed FTPS attempts never pollute subsequent candidates, used shorter probe timeouts (6s connect / 8s read & data) restored to 10s/30s upon selection, explicitly applied `cachedProfile.DataConnection` on workers, and logged negotiation decisions (`FtpTransferEngine.cs`, `RemoteStorageClients.cs`).
+- **[UI/UX Polish]** Added dynamic language re-translation for Avalonia column headers and context menus plus `ContextMenu.Opening` enable-state synchronization (`MainWindow.cs`), re-adjusted WinForms columns on theme change (`MainForm.cs`), and displayed folder markers & full paths in single-item local delete confirmations on both UIs.
+- **[Tests]** Added 4 `[Fact]` tests in `PlatformServicesTests.cs` covering Windows double-NUL/drive preconditions, in-Trash path rejection, fresh-client Auto-Connect disposal/logging, and narrow/oversized column calculator bounds (426 total cases: 390 Core on 3 OSes + 36 Windows).
+
+## [v1.1.24] - 2026-12-11 (Real-Device UX & Reliability Improvements: Auto-Fit Pane Columns, Listing-Verified Smart Auto-Connect, Clear Selection & Local Delete to Recycle Bin)
+
+### New Features & UX Improvements
+- **[1. Auto-Fit Pane Columns]** Added `PaneColumnLayoutCalculator` and dynamic column auto-sizing in both WinForms (`MainForm.cs`) and Avalonia (`MainWindow.cs`, `PaneItems.cs`) so auxiliary columns fit their header and cell text without clipping while the Name column uses maximum available pane width and expands cleanly for long filenames.
+- **[2. Listing-Verified Smart Auto-Connect]** Replaced raw FluentFTP `AutoConnect()` in `EncryptionOption.Auto` with `BuildAutoConnectCandidates()` / `SelectWorkingAutoCandidateAsync()` (`FtpTransferEngine.cs`), verifying both login and working-directory listing (`PWD` + `GetListing`) so servers whose FTPS data channel fails do not get stuck in a broken FTPS mode, while stopping immediately on definitive FTPS authentication errors (`530`) without leaking credentials to plaintext FTP.
+- **[3. One-Click Clear Selection]** Added toolbar "Deselect" buttons, context-menu "Clear Selection (Esc)" items, and `Esc` keyboard shortcuts on both local and remote panes across WinForms and Avalonia.
+- **[4. Local Right-Click Delete to OS Recycle Bin / Trash]** Added `PlatformServices.RecycleBin` (`DefaultRecycleBinService` supporting Windows `SHFileOperationW` `FOF_ALLOWUNDO`, macOS Trash, and Linux `gio trash` / XDG Trash with `.trashinfo` metadata, never falling back to permanent deletion) plus right-click menu / `Delete` key confirmation dialogs on both UIs.
+- **[Tests]** Added 4 `[Fact]` tests in `PlatformServicesTests.cs` covering column layout math, smart Auto-Connect fallback and 530 auth guard, and Recycle Bin move/collision/safety checks (422 total cases: 386 Core on 3 OSes + 36 Windows).
+
+## [v1.1.23] - 2026-12-11 (All 2 P2 Fixes: Truncated INI Completeness Validation Before Save & Generic INI Plaintext 0C-Hex Restoration)
+
+### Fixed & Improved
+- **[P2-01] Added strict completeness validation for truncated INIs in both `InspectIniFile` and `ImportFromIni` (`FfftpIniMigrator.cs`)**:
+  - Added `ValidateIniCompletenessOrThrow()` verifying declared host counts (`SetNum`/`HostCount`), contiguous `Host0..Host{N-1}` sections, malformed/truncated non-`=` lines, version-specific required header keys, and all mandatory per-host keys for FTPDX-generated INIs (plus insufficient host count vs `SetNum` for official FFFTP INIs), throwing `InvalidDataException` before save/merge/replace-all can ever overwrite existing passwords or bookmarks.
+- **[P2-02] Fixed false-positive corruption classification on generic headerless INI plaintext hex passwords starting with `0C` (`FfftpIniMigrator.cs`)**:
+  - Scoped `LooksLikeCorruptedEncryptedPassword()` to explicit colon-delimited structures (`0C<16+ hex IV>:...`, `0C:...`, `0A:...`, `0B:...`), preserving 16-char hex plaintext passwords like `0C0123456789ABCD` in generic INIs while continuing to reject them inside encrypted-header INIs via `IsEncryptedPasswordDocument()`.
+- **[Tests]** Added 2 `[Fact]` tests in `PlatformServicesTests.cs` covering P2-01 and P2-02 (418 total cases: 382 Core on 3 OSes + 36 Windows).
+
 ## [v1.1.22] - 2026-12-11 (P2-01 Fix: Treat Corrupted/Truncated Encrypted Password Fields as Undecrypted to Protect Existing Saved Passwords)
 
 ### Fixed & Improved

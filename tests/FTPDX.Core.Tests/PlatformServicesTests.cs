@@ -3502,9 +3502,13 @@ public sealed class PlatformServicesTests : IDisposable
         File.WriteAllText(
             legacyWithGen,
             "[FFFTP]\r\nVersion=5800\r\nGenerator=FTPDX 1.1.13\r\n" +
-            "[FFFTP\\Options]\r\nSetNum=2\r\n" +
-            "[FFFTP\\Options\\Host0]\r\nSet=0\r\nHostName=Legacy5C\r\nHostAdrs=h0.example.jp\r\nUserName=u\r\nLocalDir=C:\\5C-work\r\n" +
-            "[FFFTP\\Options\\Host1]\r\nSet=0\r\nHostName=Legacy2026\r\nHostAdrs=h1.example.jp\r\nUserName=u\r\nLocalDir=C:\\2026\r\n",
+            "[FFFTP\\Options]\r\nSetNum=2\r\nHostCount=2\r\n" +
+            "[FFFTP\\Options\\Host0]\r\nSet=0\r\nHostName=Legacy5C\r\nHostAdrs=h0.example.jp\r\nUserName=u\r\nPassword=\r\nLocalDir=C:\\5C-work\r\nRemoteDir=/\r\nPort=21\r\n" +
+            "NoEncryption=1\r\nFTPES=0\r\nFTPIS=0\r\nSFTP=0\r\nUseNoEncryption=1\r\nUseFTPES=0\r\nUseFTPIS=0\r\nUseSFTP=0\r\n" +
+            "FTPDX_Encryption=PlainFtp\r\nFTPDX_AllowInvalidCert=0\r\nFTPDX_EnableFolderFilter=0\r\nFTPDX_FilterFolder=\r\nFTPDX_Workers=5\r\n" +
+            "[FFFTP\\Options\\Host1]\r\nSet=0\r\nHostName=Legacy2026\r\nHostAdrs=h1.example.jp\r\nUserName=u\r\nPassword=\r\nLocalDir=C:\\2026\r\nRemoteDir=/\r\nPort=21\r\n" +
+            "NoEncryption=1\r\nFTPES=0\r\nFTPIS=0\r\nSFTP=0\r\nUseNoEncryption=1\r\nUseFTPES=0\r\nUseFTPIS=0\r\nUseSFTP=0\r\n" +
+            "FTPDX_Encryption=PlainFtp\r\nFTPDX_AllowInvalidCert=0\r\nFTPDX_EnableFolderFilter=0\r\nFTPDX_FilterFolder=\r\nFTPDX_Workers=5\r\n",
             new UTF8Encoding(false));
 
         var impGen = FfftpIniMigrator.ImportFromIni(legacyWithGen);
@@ -4242,7 +4246,8 @@ public sealed class PlatformServicesTests : IDisposable
         Assert.False(FfftpIniMigrator.LooksLikeCorruptedEncryptedPassword("0C_my_pass"));
         Assert.True(FfftpIniMigrator.LooksLikeCorruptedEncryptedPassword("0C0123456789ABCDEF0123456789ABCDEF:E61F"));
         Assert.True(FfftpIniMigrator.LooksLikeCorruptedEncryptedPassword("0C0123456789ABCDEF0123456789ABCDEF:"));
-        Assert.True(FfftpIniMigrator.LooksLikeCorruptedEncryptedPassword("0C0123456789ABCDEF"));
+        Assert.False(FfftpIniMigrator.LooksLikeCorruptedEncryptedPassword("0C0123456789ABCD"));
+        Assert.False(FfftpIniMigrator.LooksLikeCorruptedEncryptedPassword("0C0123456789ABCDEF"));
         Assert.True(FfftpIniMigrator.LooksLikeCorruptedEncryptedPassword("0C:1234"));
         Assert.True(FfftpIniMigrator.LooksLikeCorruptedEncryptedPassword("0A:123"));
         Assert.True(FfftpIniMigrator.LooksLikeCorruptedEncryptedPassword("0B:123"));
@@ -4272,6 +4277,425 @@ public sealed class PlatformServicesTests : IDisposable
         Assert.Equal("MyPlainPass123", res.Bookmarks[0].Password);
         Assert.Equal("0Apple", res.Bookmarks[1].Password);
         Assert.Equal("", res.Bookmarks[2].Password);
+    }
+
+    [Fact]
+    public void FfftpIniMigrator_TruncatedIniMidFile_AbortsBeforeImportAndNeverErasesExistingBookmarksOrPasswords()
+    {
+        // P2-01 (v1.1.23):
+        // 1) A 2-host FTPDX backup truncated right before Host0's Password value (or after Host0 before Host1)
+        //    MUST throw InvalidDataException in BOTH InspectIniFile and ImportFromIni, so neither Merge nor ReplaceAll can run!
+        // 2) A 1-host FTPDX backup truncated right at `Password=` (where declared count == parsed count == 1,
+        //    but mandatory host keys after Password are missing) MUST ALSO throw InvalidDataException!
+        // 3) An official FFFTP INI with SetNum=2 truncated to 1 host MUST ALSO throw InvalidDataException!
+        string bmDir = Path.Combine(_tempRoot, "p201_v1123_truncated_ini_guard");
+        Directory.CreateDirectory(bmDir);
+        string? prevDir = BookmarkManager.DirectoryOverride;
+        BookmarkManager.DirectoryOverride = bmDir;
+        try
+        {
+            var host0 = new FtpBookmark { Name = "HostZero", Host = "h0.example.jp", Port = 21, User = "u0", Encryption = EncryptionOption.ExplicitFtps, InitialRemoteDir = "/h0" };
+            host0.Password = "SecretHost0#2026";
+            var host1 = new FtpBookmark { Name = "HostOne", Host = "h1.example.jp", Port = 21, User = "u1", Encryption = EncryptionOption.ExplicitFtps, InitialRemoteDir = "/h1" };
+            host1.Password = "SecretHost1#2026";
+            BookmarkManager.Save(new List<FtpBookmark> { host0, host1 });
+
+            // Export full 2-host FTPDX INI
+            string full2Path = Path.Combine(_tempRoot, "p201_v1123_full2.ini");
+            FfftpIniMigrator.ExportToIni(full2Path, new[] { host0, host1 }, includePasswords: true, masterPassword: "TruncMaster#23");
+            string full2Text = File.ReadAllText(full2Path, Encoding.UTF8);
+
+            // Sanity: full 2-host INI imports cleanly with both passwords
+            var ok2 = FfftpIniMigrator.ImportFromIni(full2Path, masterPassword: "TruncMaster#23");
+            Assert.Equal(2, ok2.Bookmarks.Count);
+            Assert.Equal("SecretHost0#2026", ok2.Bookmarks[0].Password);
+            Assert.Equal("SecretHost1#2026", ok2.Bookmarks[1].Password);
+
+            // Truncation A: 2-host INI cut right at Host0's `Password=` (before value)
+            int pw0Eq = full2Text.IndexOf("Password=0C", StringComparison.Ordinal);
+            Assert.True(pw0Eq > 0);
+            string trunc2AtPwPath = Path.Combine(_tempRoot, "p201_v1123_trunc2_at_pw.ini");
+            File.WriteAllText(trunc2AtPwPath, full2Text[..(pw0Eq + "Password=".Length)], new UTF8Encoding(false));
+            Assert.Throws<InvalidDataException>(() => FfftpIniMigrator.InspectIniFile(trunc2AtPwPath));
+            Assert.Throws<InvalidDataException>(() => FfftpIniMigrator.ImportFromIni(trunc2AtPwPath, masterPassword: "TruncMaster#23"));
+
+            // Truncation B: 2-host INI cut right before Host1 (Host0 complete, Host1 missing)
+            int h1Start = full2Text.IndexOf("[FFFTP\\Options\\Host1]", StringComparison.Ordinal);
+            Assert.True(h1Start > 0);
+            string trunc2BeforeH1Path = Path.Combine(_tempRoot, "p201_v1123_trunc2_before_h1.ini");
+            File.WriteAllText(trunc2BeforeH1Path, full2Text[..h1Start], new UTF8Encoding(false));
+            Assert.Throws<InvalidDataException>(() => FfftpIniMigrator.InspectIniFile(trunc2BeforeH1Path));
+            Assert.Throws<InvalidDataException>(() => FfftpIniMigrator.ImportFromIni(trunc2BeforeH1Path, masterPassword: "TruncMaster#23"));
+
+            // Truncation C: 1-host FTPDX INI cut right at Host0's `Password=` (declared=1, parsed=1, missing LocalDir..FTPDX_Workers!)
+            string full1Path = Path.Combine(_tempRoot, "p201_v1123_full1.ini");
+            FfftpIniMigrator.ExportToIni(full1Path, new[] { host0 }, includePasswords: true, masterPassword: "TruncMaster#23");
+            string full1Text = File.ReadAllText(full1Path, Encoding.UTF8);
+            int pw1Eq = full1Text.IndexOf("Password=0C", StringComparison.Ordinal);
+            string trunc1AtPwPath = Path.Combine(_tempRoot, "p201_v1123_trunc1_at_pw.ini");
+            File.WriteAllText(trunc1AtPwPath, full1Text[..(pw1Eq + "Password=".Length)], new UTF8Encoding(false));
+            Assert.Throws<InvalidDataException>(() => FfftpIniMigrator.InspectIniFile(trunc1AtPwPath));
+            Assert.Throws<InvalidDataException>(() => FfftpIniMigrator.ImportFromIni(trunc1AtPwPath, masterPassword: "TruncMaster#23"));
+
+            // Truncation D: 1-host FTPDX INI cut mid-line on `FTPDX_Workers`
+            int workersIdx = full1Text.IndexOf("FTPDX_Workers=", StringComparison.Ordinal);
+            Assert.True(workersIdx > 0);
+            string trunc1MidKeyPath = Path.Combine(_tempRoot, "p201_v1123_trunc1_mid_workers.ini");
+            File.WriteAllText(trunc1MidKeyPath, full1Text[..(workersIdx + 8)], new UTF8Encoding(false));
+            Assert.Throws<InvalidDataException>(() => FfftpIniMigrator.InspectIniFile(trunc1MidKeyPath));
+            Assert.Throws<InvalidDataException>(() => FfftpIniMigrator.ImportFromIni(trunc1MidKeyPath, masterPassword: "TruncMaster#23"));
+
+            // Truncation E: Official FFFTP INI (no Generator=FTPDX) declaring SetNum=2 but truncated after Host0
+            string truncOfficialPath = Path.Combine(_tempRoot, "p201_v1123_trunc_official_setnum2.ini");
+            File.WriteAllText(
+                truncOfficialPath,
+                "[FFFTP]\r\nVersion=5800\r\n[FFFTP\\Options]\r\nSetNum=2\r\n" +
+                "[FFFTP\\Options\\Host0]\r\nSet=0\r\nHostName=OnlyOne\r\nHostAdrs=only.example.jp\r\nUserName=u\r\n",
+                new UTF8Encoding(false));
+            Assert.Throws<InvalidDataException>(() => FfftpIniMigrator.InspectIniFile(truncOfficialPath));
+            Assert.Throws<InvalidDataException>(() => FfftpIniMigrator.ImportFromIni(truncOfficialPath));
+
+            // Existing bookmarks in BookmarkManager MUST remain completely untouched!
+            var saved = BookmarkManager.Load();
+            Assert.Equal(2, saved.Count);
+            Assert.Equal("SecretHost0#2026", saved[0].Password);
+            Assert.Equal("SecretHost1#2026", saved[1].Password);
+        }
+        finally
+        {
+            BookmarkManager.DirectoryOverride = prevDir;
+        }
+    }
+
+    [Fact]
+    public void FfftpIniMigrator_GenericHeaderlessIni_Preserves16CharHexPlaintextStartingWith0C_WhileEncryptedIniStillRejectsIt()
+    {
+        // P2-02 (v1.1.23):
+        // 1) In a generic INI WITHOUT encryption headers, a 16-digit hex plaintext password starting with "0C"
+        //    (e.g. "0C0123456789ABCD") MUST be imported as plaintext (NOT misclassified as a corrupted 0C token!).
+        // 2) In an INI WITH FFFTP/FTPDX encryption headers, the exact same truncated 16-digit "0C0123456789ABCD"
+        //    MUST STILL be rejected as undecrypted!
+        const string hex16StartingWith0C = "0C0123456789ABCD";
+        const string hex16Control = "1D0123456789ABCD";
+
+        string genericIni = Path.Combine(_tempRoot, "p202_v1123_generic_hex0c.ini");
+        File.WriteAllText(
+            genericIni,
+            "[Host0]\r\nHostName=Hex0CPlain\r\nHostAdrs=h0.example.jp\r\nUserName=u0\r\n" +
+            $"Password={hex16StartingWith0C}\r\n" +
+            "[Host1]\r\nHostName=Hex1DControl\r\nHostAdrs=h1.example.jp\r\nUserName=u1\r\n" +
+            $"Password={hex16Control}\r\n",
+            new UTF8Encoding(false));
+
+        var previewGen = FfftpIniMigrator.InspectIniFile(genericIni);
+        Assert.Equal(2, previewGen.HostCount);
+        Assert.Equal(0, previewGen.EncryptedPasswordCount);
+
+        var resGen = FfftpIniMigrator.ImportFromIni(genericIni);
+        Assert.Equal(2, resGen.Bookmarks.Count);
+        Assert.Equal(0, resGen.PasswordUndecryptedCount);
+        Assert.Equal(hex16StartingWith0C, resGen.Bookmarks[0].Password);
+        Assert.Equal(hex16Control, resGen.Bookmarks[1].Password);
+
+        // Same 16-char "0C0123456789ABCD" inside an INI with official encryption headers -> STILL treated as corrupted/undecrypted!
+        string encDocIni = Path.Combine(_tempRoot, "p202_v1123_encdoc_hex0c_rejected.ini");
+        string check = FfftpIniMigrator.ComputeOfficialCredentialCheck("DefaultPassword", 54321u);
+        File.WriteAllText(
+            encDocIni,
+            "[FFFTP]\r\nVersion=5800\r\nCredentialSalt=54321\r\n" +
+            $"CredentialCheck={check}\r\nEncryptAll=0\r\n" +
+            "[FFFTP\\Options]\r\nSetNum=1\r\n" +
+            "[FFFTP\\Options\\Host0]\r\nSet=0\r\nHostName=CorruptInEncDoc\r\nHostAdrs=enc.example.jp\r\nUserName=u\r\n" +
+            $"Password={hex16StartingWith0C}\r\n",
+            new UTF8Encoding(false));
+
+        var resEnc = FfftpIniMigrator.ImportFromIni(encDocIni);
+        Assert.Single(resEnc.Bookmarks);
+        Assert.Equal(0, resEnc.PasswordDecryptedCount);
+        Assert.Equal(1, resEnc.PasswordUndecryptedCount);
+        Assert.Equal("", resEnc.Bookmarks[0].Password);
+    }
+
+    [Fact]
+    public void PaneColumnLayoutCalculator_UsesMaximumAvailableWidthAndExpandsForLongNamesWithoutClippingHeaders()
+    {
+        // v1.1.24 Feature 1:
+        // 1) On a wide pane (900px), auxiliary columns fit their text cleanly and Name consumes ALL remaining pane width (no dead gap!).
+        var wide = PaneColumnLayoutCalculator.Compute(
+            availablePaneWidth: 900,
+            measuredNameWidth: 210,
+            measuredSizeWidth: 92,
+            measuredModifiedWidth: 138,
+            measuredTypeWidth: 74,
+            minNameWidth: 160,
+            minSizeWidth: 76,
+            minModifiedWidth: 122,
+            minTypeWidth: 68);
+        Assert.Equal(92, wide.SizeWidth);
+        Assert.Equal(138, wide.ModifiedWidth);
+        Assert.Equal(74, wide.TypeWidth);
+        Assert.Equal(900 - (92 + 138 + 74), wide.NameWidth);
+
+        // 2) When a filename is wider than the remaining area (e.g. 640px on a 700px pane), Name expands to show the full filename!
+        var longName = PaneColumnLayoutCalculator.Compute(
+            availablePaneWidth: 700,
+            measuredNameWidth: 640,
+            measuredSizeWidth: 85,
+            measuredModifiedWidth: 130,
+            measuredTypeWidth: 72,
+            minNameWidth: 160,
+            minSizeWidth: 76,
+            minModifiedWidth: 122,
+            minTypeWidth: 68);
+        Assert.Equal(640, longName.NameWidth);
+
+        // 3) Wide CJK characters estimate wider than ASCII characters
+        double asciiW = PaneColumnLayoutCalculator.EstimateDisplayPixelWidth("file.txt");
+        double jpW = PaneColumnLayoutCalculator.EstimateDisplayPixelWidth("日本語ファイル名");
+        Assert.True(jpW > asciiW);
+    }
+
+    [Fact]
+    public async Task FtpTransferEngine_SmartAutoConnect_FallsBackWhenFtpsListingFails_AndStopsOnDefinitiveAuthError()
+    {
+        // v1.1.24 Feature 2:
+        // 1) Candidate order: port 21 starts with Explicit FTPS (AutoPassive -> PASV) then Plain FTP (no hanging Implicit on port 21);
+        //    port 990 starts with Implicit FTPS.
+        var p21 = FtpTransferEngine.BuildAutoConnectCandidates(21);
+        Assert.Equal(FluentFTP.FtpEncryptionMode.Explicit, p21[0].EncryptionMode);
+        Assert.Equal(FluentFTP.FtpDataConnectionType.AutoPassive, p21[0].DataConnectionType);
+        Assert.Equal(FluentFTP.FtpEncryptionMode.Explicit, p21[1].EncryptionMode);
+        Assert.Equal(FluentFTP.FtpDataConnectionType.PASV, p21[1].DataConnectionType);
+        Assert.Equal(FluentFTP.FtpEncryptionMode.None, p21[2].EncryptionMode);
+        Assert.DoesNotContain(p21, c => c.EncryptionMode == FluentFTP.FtpEncryptionMode.Implicit);
+
+        var p990 = FtpTransferEngine.BuildAutoConnectCandidates(990);
+        Assert.Equal(FluentFTP.FtpEncryptionMode.Implicit, p990[0].EncryptionMode);
+
+        // 2) Server accepts FTPS control channel, but data-channel listing fails under Explicit FTPS -> MUST automatically fall back to Plain FTP!
+        var triedBrokenFtps = new List<string>();
+        var selectedPlain = await FtpTransferEngine.SelectWorkingAutoCandidateAsync(
+            p21,
+            (cand, _) =>
+            {
+                triedBrokenFtps.Add(cand.Label);
+                if (cand.EncryptionMode != FluentFTP.FtpEncryptionMode.None)
+                {
+                    throw new IOException("FTPS data connection TLS session resumption failed during LIST");
+                }
+                return Task.CompletedTask;
+            },
+            CancellationToken.None);
+
+        Assert.Equal(FluentFTP.FtpEncryptionMode.None, selectedPlain.EncryptionMode);
+        Assert.Equal(FluentFTP.FtpDataConnectionType.AutoPassive, selectedPlain.DataConnectionType);
+        Assert.Equal(3, triedBrokenFtps.Count); // Explicit AutoPassive -> Explicit PASV -> Plain AutoPassive (succeeded!)
+
+        // 3) Server works on Explicit FTPS (PASV) after AutoPassive fails -> picks Explicit FTPS (PASV), NEVER downgrading unnecessarily!
+        var selectedFtpsPasv = await FtpTransferEngine.SelectWorkingAutoCandidateAsync(
+            p21,
+            (cand, _) =>
+            {
+                if (cand.EncryptionMode == FluentFTP.FtpEncryptionMode.Explicit &&
+                    cand.DataConnectionType == FluentFTP.FtpDataConnectionType.PASV)
+                {
+                    return Task.CompletedTask;
+                }
+                throw new IOException("EPSV blocked by firewall");
+            },
+            CancellationToken.None);
+        Assert.Equal(FluentFTP.FtpEncryptionMode.Explicit, selectedFtpsPasv.EncryptionMode);
+        Assert.Equal(FluentFTP.FtpDataConnectionType.PASV, selectedFtpsPasv.DataConnectionType);
+
+        // 4) Definitive FTP 530 authentication failure over FTPS MUST stop immediately (NEVER leak password over Plain FTP)!
+        var triedAuthFail = new List<FluentFTP.FtpEncryptionMode>();
+        await Assert.ThrowsAsync<FluentFTP.Exceptions.FtpAuthenticationException>(async () =>
+            await FtpTransferEngine.SelectWorkingAutoCandidateAsync(
+                p21,
+                (cand, _) =>
+                {
+                    triedAuthFail.Add(cand.EncryptionMode);
+                    throw new FluentFTP.Exceptions.FtpAuthenticationException("530", "Login incorrect.");
+                },
+                CancellationToken.None));
+        Assert.Single(triedAuthFail);
+        Assert.Equal(FluentFTP.FtpEncryptionMode.Explicit, triedAuthFail[0]);
+    }
+
+    [Fact]
+    public void DefaultRecycleBinService_MovesFilesAndDirectoriesToTrashWithRecoveryMetadataAndCollisionHandling()
+    {
+        // v1.1.24 Feature 4: Moving files & folders to Trash MUST preserve them with valid .trashinfo metadata
+        // and handle duplicate filenames without overwriting or permanently deleting anything!
+        string workDir = Path.Combine(_tempRoot, "v1124_trash_work");
+        string trashDir = Path.Combine(_tempRoot, "v1124_trash_store");
+        Directory.CreateDirectory(workDir);
+
+        var service = new DefaultRecycleBinService { TrashDirectoryOverrideForTest = trashDir };
+
+        // 1) Move a file to Trash
+        string f1 = Path.Combine(workDir, "レポート 2026.txt");
+        File.WriteAllText(f1, "important-data-1", Encoding.UTF8);
+        service.MoveToRecycleBin(f1);
+
+        Assert.False(File.Exists(f1));
+        string trashedFile1 = Path.Combine(trashDir, "files", "レポート 2026.txt");
+        string infoFile1 = Path.Combine(trashDir, "info", "レポート 2026.txt.trashinfo");
+        Assert.True(File.Exists(trashedFile1));
+        Assert.True(File.Exists(infoFile1));
+        Assert.Equal("important-data-1", File.ReadAllText(trashedFile1, Encoding.UTF8));
+        string infoText = File.ReadAllText(infoFile1, Encoding.UTF8);
+        Assert.Contains("[Trash Info]", infoText);
+        Assert.Contains("Path=", infoText);
+        Assert.Contains("DeletionDate=", infoText);
+
+        // 2) Move a second file with the SAME name -> MUST create unique collision name (NOT overwrite first!)
+        File.WriteAllText(f1, "important-data-2", Encoding.UTF8);
+        service.MoveToRecycleBin(f1);
+        Assert.False(File.Exists(f1));
+        string trashedFile2 = Path.Combine(trashDir, "files", "レポート 2026_1.txt");
+        Assert.True(File.Exists(trashedFile2));
+        Assert.Equal("important-data-1", File.ReadAllText(trashedFile1, Encoding.UTF8));
+        Assert.Equal("important-data-2", File.ReadAllText(trashedFile2, Encoding.UTF8));
+
+        // 3) Move a non-empty directory to Trash
+        string subDir = Path.Combine(workDir, "folder_to_trash");
+        Directory.CreateDirectory(subDir);
+        File.WriteAllText(Path.Combine(subDir, "inside.txt"), "keep-me", Encoding.UTF8);
+        service.MoveToRecycleBin(subDir);
+        Assert.False(Directory.Exists(subDir));
+        Assert.Equal("keep-me", File.ReadAllText(Path.Combine(trashDir, "files", "folder_to_trash", "inside.txt"), Encoding.UTF8));
+    }
+
+    [Fact]
+    public void DefaultRecycleBinService_RejectsMissingPathsRootDirectoriesAndControlChars()
+    {
+        // v1.1.24 Feature 4 safety checks
+        string trashDir = Path.Combine(_tempRoot, "v1124_trash_reject");
+        var service = new DefaultRecycleBinService { TrashDirectoryOverrideForTest = trashDir };
+
+        Assert.Throws<ArgumentException>(() => service.MoveToRecycleBin(""));
+        Assert.Throws<ArgumentException>(() => service.MoveToRecycleBin("bad\u0007path.txt"));
+        Assert.Throws<FileNotFoundException>(() => service.MoveToRecycleBin(Path.Combine(_tempRoot, "nonexistent_file_12345.txt")));
+
+        string? root = Path.GetPathRoot(_tempRoot);
+        if (!string.IsNullOrEmpty(root))
+        {
+            Assert.Throws<InvalidOperationException>(() => service.MoveToRecycleBin(root));
+        }
+    }
+
+    [Fact]
+    public void DefaultRecycleBinService_WindowsPreconditionsAndDoubleNullBuffer_RejectsUncRemovableAndWildcards()
+    {
+        // v1.1.25: Verify Windows SHFileOperationW double-NUL UTF-16LE buffer has exact 4 trailing zero bytes
+        // and non-Fixed drives / UNC paths / wildcards are rejected before calling shell32.
+        byte[] buf = DefaultRecycleBinService.BuildWindowsDoubleNullUtf16Bytes(@"C:\Test\file.txt");
+        Assert.Equal(Encoding.Unicode.GetByteCount(@"C:\Test\file.txt") + 4, buf.Length);
+        Assert.Equal(0, buf[^1]);
+        Assert.Equal(0, buf[^2]);
+        Assert.Equal(0, buf[^3]);
+        Assert.Equal(0, buf[^4]);
+
+        // Fixed drive path is allowed
+        DefaultRecycleBinService.ValidateWindowsRecycleBinPreconditions(@"C:\Users\demo\report.txt", DriveType.Fixed);
+
+        // UNC, wildcards, Removable (USB), Network, CDRom MUST be rejected to avoid silent permanent deletion!
+        Assert.Throws<IOException>(() => DefaultRecycleBinService.ValidateWindowsRecycleBinPreconditions(@"\\fileserver\share\report.txt", DriveType.Fixed));
+        Assert.Throws<ArgumentException>(() => DefaultRecycleBinService.ValidateWindowsRecycleBinPreconditions(@"C:\Users\demo\*.txt", DriveType.Fixed));
+        Assert.Throws<ArgumentException>(() => DefaultRecycleBinService.ValidateWindowsRecycleBinPreconditions(@"C:\Users\demo\a?.txt", DriveType.Fixed));
+        Assert.Throws<IOException>(() => DefaultRecycleBinService.ValidateWindowsRecycleBinPreconditions(@"E:\usb\report.txt", DriveType.Removable));
+        Assert.Throws<IOException>(() => DefaultRecycleBinService.ValidateWindowsRecycleBinPreconditions(@"Z:\mapped\report.txt", DriveType.Network));
+        Assert.Throws<IOException>(() => DefaultRecycleBinService.ValidateWindowsRecycleBinPreconditions(@"D:\disc\file.txt", DriveType.CDRom));
+    }
+
+    [Fact]
+    public void DefaultRecycleBinService_RejectsPathsAlreadyInsideTrashDirectory()
+    {
+        // v1.1.25: Moving the Trash directory itself or a file already inside Trash MUST be rejected!
+        string trashDir = Path.Combine(_tempRoot, "v1125_self_trash_guard");
+        string filesDir = Path.Combine(trashDir, "files");
+        Directory.CreateDirectory(filesDir);
+        string insideTrash = Path.Combine(filesDir, "already_trashed.txt");
+        File.WriteAllText(insideTrash, "keep", Encoding.UTF8);
+
+        var svc = new DefaultRecycleBinService { TrashDirectoryOverrideForTest = trashDir };
+        Assert.Throws<InvalidOperationException>(() => svc.MoveToRecycleBin(trashDir));
+        Assert.Throws<InvalidOperationException>(() => svc.MoveToRecycleBin(insideTrash));
+        Assert.True(File.Exists(insideTrash));
+    }
+
+    [Fact]
+    public async Task FtpTransferEngine_SmartAutoResourceSelection_DisposesFailedClientsAndReturnsFreshWinningInstanceWithLogs()
+    {
+        // v1.1.25: Verify each Auto-Connect candidate gets an isolated fresh client instance,
+        // failed instances are disposed cleanly (zero state pollution), and logs record the negotiation!
+        var candidates = FtpTransferEngine.BuildAutoConnectCandidates(21);
+        var createdIds = new List<int>();
+        var disposedIds = new List<int>();
+        var logs = new List<string>();
+        int nextId = 0;
+
+        var (winnerId, selected) = await FtpTransferEngine.SelectWorkingAutoResourceAsync(
+            candidates,
+            (cand, _) =>
+            {
+                int id = ++nextId;
+                createdIds.Add(id);
+                if (cand.EncryptionMode != FluentFTP.FtpEncryptionMode.None)
+                {
+                    disposedIds.Add(id);
+                    throw new IOException("TLS data channel blocked");
+                }
+                return Task.FromResult(id);
+            },
+            disposeFailedResourceAsync: id =>
+            {
+                disposedIds.Add(id);
+                return Task.CompletedTask;
+            },
+            CancellationToken.None,
+            msg => logs.Add(msg));
+
+        Assert.Equal(3, createdIds.Count);
+        Assert.Equal(new[] { 1, 2 }, disposedIds);
+        Assert.Equal(3, winnerId);
+        Assert.Equal(FluentFTP.FtpEncryptionMode.None, selected.EncryptionMode);
+        Assert.Equal(3, logs.Count);
+        Assert.Contains("最適な接続方式を確定", logs[^1]);
+    }
+
+    [Fact]
+    public void PaneColumnLayoutCalculator_HandlesNarrowZeroAndOversizedFilenameInputsSafely()
+    {
+        // v1.1.25: Narrow/zero panes MUST still respect column minimums, and extraordinarily long filenames MUST cap cleanly!
+        var narrow = PaneColumnLayoutCalculator.Compute(
+            availablePaneWidth: 0,
+            measuredNameWidth: 40,
+            measuredSizeWidth: 20,
+            measuredModifiedWidth: 20,
+            measuredTypeWidth: 20,
+            minNameWidth: 160,
+            minSizeWidth: 76,
+            minModifiedWidth: 122,
+            minTypeWidth: 68);
+        Assert.Equal(160, narrow.NameWidth);
+        Assert.Equal(76, narrow.SizeWidth);
+        Assert.Equal(122, narrow.ModifiedWidth);
+        Assert.Equal(68, narrow.TypeWidth);
+
+        var capped = PaneColumnLayoutCalculator.Compute(
+            availablePaneWidth: 600,
+            measuredNameWidth: 5000,
+            measuredSizeWidth: 80,
+            measuredModifiedWidth: 130,
+            measuredTypeWidth: 70,
+            minNameWidth: 160,
+            minSizeWidth: 76,
+            minModifiedWidth: 122,
+            minTypeWidth: 68,
+            maxNameExpansionWidth: 1200);
+        Assert.Equal(1200, capped.NameWidth);
     }
 }
 

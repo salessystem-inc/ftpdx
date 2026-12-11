@@ -15,7 +15,7 @@ namespace FTPDX;
 
 public class MainForm : Form
 {
-    private const string AppVersion = "v1.1.22";
+    private const string AppVersion = "v1.1.25";
 
     private readonly FtpTransferEngine _engine = new();
     private CancellationTokenSource? _transferCts;
@@ -162,7 +162,7 @@ public class MainForm : Form
     private readonly Button _btnDisconnect;
     private readonly Label _lblConnBadge = new() { AutoSize = true, Anchor = AnchorStyles.Left };
 
-    // v1.1.22: プロトコル専用オプションバー（FTP/FTPS時は非表示、SFTP/WebDAV/S3選択時のみ表示）
+    // v1.1.25: プロトコル専用オプションバー（FTP/FTPS時は非表示、SFTP/WebDAV/S3選択時のみ表示）
     private FlowLayoutPanel _protocolBar = null!;
     private Label _lblSftpKey = null!;
     private readonly TextBox _txtSftpKeyPath = new() { Width = 240, Anchor = AnchorStyles.Left };
@@ -209,6 +209,8 @@ public class MainForm : Form
     private readonly Button _btnLocalBrowse;
     private readonly Button _btnLocalRefresh;
     private readonly Button _btnLocalSelectAll;
+    private readonly Button _btnLocalClearSelection;
+    private bool _isAdjustingColumns;
     private readonly Label _lblLocalSummary = new() { AutoSize = true, Margin = new Padding(4, 3, 4, 3) };
     private readonly BufferedListView _lvLocal = new()
     {
@@ -230,6 +232,7 @@ public class MainForm : Form
     private readonly Button _btnRemoteRefresh;
     private readonly Button _btnRemoteNewDir;
     private readonly Button _btnRemoteSelectAll;
+    private readonly Button _btnRemoteClearSelection;
     private readonly Label _lblRemoteSummary = new() { AutoSize = true, Margin = new Padding(4, 3, 4, 3) };
     private readonly BufferedListView _lvRemote = new()
     {
@@ -244,10 +247,13 @@ public class MainForm : Form
 
     // コンテキストメニュー項目（動的言語切替用）
     private ToolStripMenuItem _ctxLocalUpload = null!;
+    private ToolStripMenuItem _ctxLocalClearSelection = null!;
+    private ToolStripMenuItem _ctxLocalDelete = null!;
     private ToolStripMenuItem _ctxLocalExplorer = null!;
     private ToolStripMenuItem _ctxLocalMkdir = null!;
     private ToolStripMenuItem _ctxLocalRefresh = null!;
     private ToolStripMenuItem _ctxRemoteDownload = null!;
+    private ToolStripMenuItem _ctxRemoteClearSelection = null!;
     private ToolStripMenuItem _ctxRemoteMkdir = null!;
     private ToolStripMenuItem _ctxRemoteRename = null!;
     private ToolStripMenuItem _ctxRemoteDelete = null!;
@@ -338,11 +344,13 @@ public class MainForm : Form
         _btnLocalBrowse = CreateButton(T("pane.browse"), padH: 7);
         _btnLocalRefresh = CreateButton(T("pane.refresh"), padH: 7);
         _btnLocalSelectAll = CreateButton(T("pane.select_all"), padH: 7);
+        _btnLocalClearSelection = CreateButton(T("pane.clear_selection"), padH: 7);
 
         _btnRemoteUp = CreateButton(T("pane.up"), padH: 7);
         _btnRemoteRefresh = CreateButton(T("pane.refresh"), padH: 7);
         _btnRemoteNewDir = CreateButton(T("pane.new_folder"), padH: 7);
         _btnRemoteSelectAll = CreateButton(T("pane.select_all"), padH: 7);
+        _btnRemoteClearSelection = CreateButton(T("pane.clear_selection"), padH: 7);
 
         _btnRetryFailed = CreateButton(T("btn.retry_failed"), bold: true, padH: 10);
         _btnRetryFailed.Enabled = false;
@@ -804,7 +812,7 @@ public class MainForm : Form
         _lblConnBadge.Margin = new Padding(10, 4, 8, 4);
         _themedChecks.Add(_chkAllowInvalidCert);
 
-        // 1.5段目 (v1.1.22): プロトコル専用オプションバー（SFTP / WebDAV / Amazon S3 選択時のみ展開）
+        // 1.5段目 (v1.1.25): プロトコル専用オプションバー（SFTP / WebDAV / Amazon S3 選択時のみ展開）
         _protocolBar = new FlowLayoutPanel
         {
             Dock = DockStyle.Top,
@@ -886,7 +894,7 @@ public class MainForm : Form
             Dock = DockStyle.Top,
             AutoSize = true,
             AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            ColumnCount = 5,
+            ColumnCount = 6,
             RowCount = 1,
             Padding = new Padding(0, 4, 0, 4)
         };
@@ -896,11 +904,13 @@ public class MainForm : Form
         localToolbar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         localToolbar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         localToolbar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        localToolbar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         localToolbar.Controls.Add(_txtLocalPath, 0, 0);
         localToolbar.Controls.Add(_btnLocalUp, 1, 0);
         localToolbar.Controls.Add(_btnLocalBrowse, 2, 0);
         localToolbar.Controls.Add(_btnLocalRefresh, 3, 0);
         localToolbar.Controls.Add(_btnLocalSelectAll, 4, 0);
+        localToolbar.Controls.Add(_btnLocalClearSelection, 5, 0);
 
         var localFooter = new FlowLayoutPanel
         {
@@ -945,12 +955,13 @@ public class MainForm : Form
             Dock = DockStyle.Top,
             AutoSize = true,
             AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            ColumnCount = 6,
+            ColumnCount = 7,
             RowCount = 1,
             Padding = new Padding(0, 4, 0, 4)
         };
         remoteToolbar.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         remoteToolbar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        remoteToolbar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         remoteToolbar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         remoteToolbar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         remoteToolbar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
@@ -962,6 +973,7 @@ public class MainForm : Form
         remoteToolbar.Controls.Add(_btnRemoteRefresh, 3, 0);
         remoteToolbar.Controls.Add(_btnRemoteNewDir, 4, 0);
         remoteToolbar.Controls.Add(_btnRemoteSelectAll, 5, 0);
+        remoteToolbar.Controls.Add(_btnRemoteClearSelection, 6, 0);
 
         var remoteFooter = new FlowLayoutPanel
         {
@@ -1067,8 +1079,8 @@ public class MainForm : Form
             _btnSaveBookmark, _btnDeleteBookmark, _btnImportIni, _btnExportIni, _btnTogglePass, _btnDisconnect,
             _btnSftpKeyBrowse, _btnSftpKeyClear, _btnSftpKnownHosts,
             _btnPreview, _btnUploadBackupBrowse, _btnUploadBackupOpen,
-            _btnLocalUp, _btnLocalBrowse, _btnLocalRefresh, _btnLocalSelectAll,
-            _btnRemoteUp, _btnRemoteRefresh, _btnRemoteNewDir, _btnRemoteSelectAll, _btnClearLog
+            _btnLocalUp, _btnLocalBrowse, _btnLocalRefresh, _btnLocalSelectAll, _btnLocalClearSelection,
+            _btnRemoteUp, _btnRemoteRefresh, _btnRemoteNewDir, _btnRemoteSelectAll, _btnRemoteClearSelection, _btnClearLog
         });
 
         ResumeLayout(performLayout: true);
@@ -1078,19 +1090,25 @@ public class MainForm : Form
     {
         var localMenu = new ContextMenuStrip();
         _ctxLocalUpload = new ToolStripMenuItem("", null, async (_, _) => await StartUploadFromLocalPaneAsync());
+        _ctxLocalClearSelection = new ToolStripMenuItem("", null, (_, _) => ClearLocalPaneSelection());
+        _ctxLocalDelete = new ToolStripMenuItem("", null, (_, _) => DeleteSelectedLocalItemsToRecycleBin());
         _ctxLocalExplorer = new ToolStripMenuItem("", null, (_, _) => OpenLocalInExplorer());
         _ctxLocalMkdir = new ToolStripMenuItem("", null, (_, _) => CreateLocalDirectoryPrompt());
         _ctxLocalRefresh = new ToolStripMenuItem("", null, (_, _) => LoadLocalDirectory(_currentLocalPath));
+        localMenu.Opening += (_, _) => SyncActionMenuStates();
         localMenu.Items.AddRange(new ToolStripItem[]
         {
-            _ctxLocalUpload, _ctxLocalExplorer, _ctxLocalMkdir,
+            _ctxLocalUpload, _ctxLocalClearSelection,
             new ToolStripSeparator(),
-            _ctxLocalRefresh
+            _ctxLocalDelete,
+            new ToolStripSeparator(),
+            _ctxLocalExplorer, _ctxLocalMkdir, _ctxLocalRefresh
         });
         _lvLocal.ContextMenuStrip = localMenu;
 
         var remoteMenu = new ContextMenuStrip();
         _ctxRemoteDownload = new ToolStripMenuItem("", null, async (_, _) => await StartDownloadAsync());
+        _ctxRemoteClearSelection = new ToolStripMenuItem("", null, (_, _) => ClearRemotePaneSelection());
         _ctxRemoteMkdir = new ToolStripMenuItem("", null, async (_, _) => await CreateRemoteDirectoryPromptAsync());
         _ctxRemoteRename = new ToolStripMenuItem("", null, async (_, _) => await RenameSelectedRemoteItemAsync());
         _ctxRemoteDelete = new ToolStripMenuItem("", null, async (_, _) => await DeleteSelectedRemoteItemAsync());
@@ -1102,9 +1120,12 @@ public class MainForm : Form
             }
         });
         _ctxRemoteRefresh = new ToolStripMenuItem("", null, async (_, _) => await LoadRemoteDirectoryAsync(_currentRemotePath));
+        remoteMenu.Opening += (_, _) => SyncActionMenuStates();
         remoteMenu.Items.AddRange(new ToolStripItem[]
         {
-            _ctxRemoteDownload, _ctxRemoteMkdir, _ctxRemoteRename, _ctxRemoteDelete,
+            _ctxRemoteDownload, _ctxRemoteClearSelection,
+            new ToolStripSeparator(),
+            _ctxRemoteMkdir, _ctxRemoteRename, _ctxRemoteDelete,
             new ToolStripSeparator(),
             _ctxRemoteCopyPath, _ctxRemoteRefresh
         });
@@ -1270,6 +1291,7 @@ public class MainForm : Form
         _btnLocalBrowse.Text = T("pane.browse");
         _btnLocalRefresh.Text = T("pane.refresh");
         _btnLocalSelectAll.Text = T("pane.select_all");
+        _btnLocalClearSelection.Text = T("pane.clear_selection");
 
         _lblRemoteTitle.Text = T("pane.remote_title");
         _lblRemoteSub.Text = T("pane.remote_sub");
@@ -1278,6 +1300,7 @@ public class MainForm : Form
         _btnRemoteRefresh.Text = T("pane.refresh");
         _btnRemoteNewDir.Text = T("pane.new_folder");
         _btnRemoteSelectAll.Text = T("pane.select_all");
+        _btnRemoteClearSelection.Text = T("pane.clear_selection");
 
         // 列ヘッダ
         _lvLocal.Columns[0].Text = T("col.name");
@@ -1308,11 +1331,14 @@ public class MainForm : Form
 
         // コンテキストメニュー
         _ctxLocalUpload.Text = T("ctx.local.upload");
+        _ctxLocalClearSelection.Text = T("ctx.clear_selection");
+        _ctxLocalDelete.Text = T("ctx.local.delete");
         _ctxLocalExplorer.Text = T("ctx.local.explorer");
         _ctxLocalMkdir.Text = T("ctx.local.mkdir");
         _ctxLocalRefresh.Text = T("ctx.refresh");
 
         _ctxRemoteDownload.Text = T("ctx.remote.download");
+        _ctxRemoteClearSelection.Text = T("ctx.clear_selection");
         _ctxRemoteMkdir.Text = T("ctx.remote.mkdir");
         _ctxRemoteRename.Text = T("ctx.remote.rename");
         _ctxRemoteDelete.Text = T("ctx.remote.delete");
@@ -1341,9 +1367,11 @@ public class MainForm : Form
         _toolTip.SetToolTip(_txtLocalPath, T("tip.local_path"));
         _toolTip.SetToolTip(_lvLocal, T("tip.local_list"));
 
-        // 表示済みリストの「種類」列テキストも即時翻訳反映
+        // 表示済みリストの「種類」列テキストも即時翻訳反映し、カラム幅を再最適化
         RetranslateListViewTypeLabels(_lvLocal);
         RetranslateListViewTypeLabels(_lvRemote);
+        AdjustFileListColumns(_lvLocal);
+        AdjustFileListColumns(_lvRemote);
 
         UpdateLocalSummary();
         UpdateRemoteSummary();
@@ -1502,6 +1530,8 @@ public class MainForm : Form
         UpdateBookmarkCountIndicator(_cmbBookmarks.Items.Count, !string.IsNullOrWhiteSpace(_txtBookmarkSearch.Text));
         UpdateConnectionBadge(_engine.IsConnected ? "Connected" : _lastConnectionState);
         SyncActionMenuStates();
+        AdjustFileListColumns(_lvLocal);
+        AdjustFileListColumns(_lvRemote);
     }
 
     private static void ApplyMenuItemColors(ToolStripItemCollection items, Color foreColor)
@@ -1555,7 +1585,7 @@ public class MainForm : Form
         ThemeManager.StyleButton(_btnUploadBackupBrowse, _theme);
         ThemeManager.StyleButton(_btnUploadBackupOpen, _theme);
 
-        // v1.1.22: サーバー側旧ファイル自動保存 UI 状態同期
+        // v1.1.25: サーバー側旧ファイル自動保存 UI 状態同期
         var archMode = GetSelectedRemoteArchiveMode();
         bool isTrashMode = archMode == RemoteOldFileArchiveMode.MoveToTrashDir;
         bool remoteReady = IsRemoteViewBoundToActiveSession();
@@ -1963,7 +1993,7 @@ public class MainForm : Form
     }
 
     /// <summary>
-    /// P1-01 / P2-02 (v1.1.22): Web公開フォルダにおける旧ファイル（.bak / 公開ルート内ごみ箱）の情報漏洩・意図しない実行リスクを
+    /// P1-01 / P2-02 (v1.1.25): Web公開フォルダにおける旧ファイル（.bak / 公開ルート内ごみ箱）の情報漏洩・意図しない実行リスクを
     /// FTP接続先(ResourceKey)・退避先パス（大文字小文字区別）単位で明示確認し、異なるサーバーへ確認結果を引き継がない。
     /// </summary>
     private bool EnsureRemoteArchiveSecurityAcknowledged(
@@ -2218,7 +2248,7 @@ public class MainForm : Form
                 try
                 {
                     string normTrash = FtpTransferEngine.ValidateAndNormalizeRemoteArchiveTrashDir(txtTrash.Text);
-                    // v1.1.22: ごみ箱フォルダ自体を閲覧中に設定画面を開いた場合でも誤ってエラー扱いにならないよう、
+                    // v1.1.25: ごみ箱フォルダ自体を閲覧中に設定画面を開いた場合でも誤ってエラー扱いにならないよう、
                     // プレビュー用のサンプルパスのみ退避フォルダ外のパスへ自動フォールバックする
                     string previewSample = sampleRemoteFile;
                     if (FtpTransferEngine.IsRemotePathUnderDirectory(previewSample, normTrash) ||
@@ -2577,8 +2607,16 @@ public class MainForm : Form
         _miCmdMkdir.Enabled = !busy && remoteViewReady;
         if (_miCmdPendingRecovery != null) _miCmdPendingRecovery.Enabled = !busy && configured;
 
+        bool hasLocalAnySelection = localChecked > 0 || HasSelectableHighlight(_lvLocal);
+        bool hasRemoteAnySelection = remoteChecked > 0 || HasSelectableHighlight(_lvRemote);
+        _btnLocalClearSelection.Enabled = localChecked > 0 || _lvLocal.SelectedItems.Count > 0;
+        _btnRemoteClearSelection.Enabled = remoteChecked > 0 || _lvRemote.SelectedItems.Count > 0;
+
         if (_ctxLocalUpload != null) _ctxLocalUpload.Enabled = canUpload;
+        if (_ctxLocalClearSelection != null) _ctxLocalClearSelection.Enabled = _btnLocalClearSelection.Enabled;
+        if (_ctxLocalDelete != null) _ctxLocalDelete.Enabled = !busy && hasLocalAnySelection;
         if (_ctxRemoteDownload != null) _ctxRemoteDownload.Enabled = canDownload;
+        if (_ctxRemoteClearSelection != null) _ctxRemoteClearSelection.Enabled = _btnRemoteClearSelection.Enabled;
 
         _txtSftpKeyPath.Enabled = canEditConnection;
         _btnSftpKeyBrowse.Enabled = canEditConnection;
@@ -2625,9 +2663,24 @@ public class MainForm : Form
         {
             ConfigureSplitContainerSafe(_mainSplit, 180, 150, 0.64);
             ConfigureSplitContainerSafe(_paneSplit, 240, 240, 0.50);
+            AdjustFileListColumns(_lvLocal);
+            AdjustFileListColumns(_lvRemote);
         };
 
-        DpiChanged += (_, _) => ApplyTheme(_theme);
+        _paneSplit.SplitterMoved += (_, _) =>
+        {
+            AdjustFileListColumns(_lvLocal);
+            AdjustFileListColumns(_lvRemote);
+        };
+        _lvLocal.SizeChanged += (_, _) => AdjustFileListColumns(_lvLocal);
+        _lvRemote.SizeChanged += (_, _) => AdjustFileListColumns(_lvRemote);
+
+        DpiChanged += (_, _) =>
+        {
+            ApplyTheme(_theme);
+            AdjustFileListColumns(_lvLocal);
+            AdjustFileListColumns(_lvRemote);
+        };
 
         // キーボードショートカット (Ctrl+B: ブックマーク検索 / F5: 更新 / BackSpace: 親フォルダ / Delete: リモート削除)
         KeyDown += async (_, e) =>
@@ -2663,6 +2716,24 @@ public class MainForm : Form
                     e.Handled = true;
                     await NavigateRemoteUpAsync();
                 }
+            }
+            else if (e.KeyCode == Keys.Escape)
+            {
+                if (_lvLocal.Focused)
+                {
+                    e.Handled = true;
+                    ClearLocalPaneSelection();
+                }
+                else if (_lvRemote.Focused)
+                {
+                    e.Handled = true;
+                    ClearRemotePaneSelection();
+                }
+            }
+            else if (e.KeyCode == Keys.Delete && _lvLocal.Focused)
+            {
+                e.Handled = true;
+                DeleteSelectedLocalItemsToRecycleBin();
             }
             else if (e.KeyCode == Keys.Delete && _lvRemote.Focused && _lvRemote.SelectedItems.Count > 0)
             {
@@ -2873,6 +2944,8 @@ public class MainForm : Form
             UpdateLocalSummary();
             SyncActionMenuStates();
         };
+        _btnLocalClearSelection.Click += (_, _) => ClearLocalPaneSelection();
+        _lvLocal.SelectedIndexChanged += (_, _) => SyncActionMenuStates();
         _txtLocalPath.KeyDown += (_, e) =>
         {
             if (e.KeyCode == Keys.Enter)
@@ -2933,6 +3006,8 @@ public class MainForm : Form
             UpdateRemoteSummary();
             SyncActionMenuStates();
         };
+        _btnRemoteClearSelection.Click += (_, _) => ClearRemotePaneSelection();
+        _lvRemote.SelectedIndexChanged += (_, _) => SyncActionMenuStates();
         _txtRemotePath.KeyDown += async (_, e) =>
         {
             if (e.KeyCode == Keys.Enter)
@@ -3220,6 +3295,234 @@ public class MainForm : Form
         AppSettingsManager.Save(_settings);
     }
 
+    private static bool HasSelectableHighlight(ListView? lv)
+    {
+        if (lv == null || lv.IsDisposed) return false;
+        foreach (ListViewItem? item in lv.SelectedItems)
+        {
+            if (item != null && !ReferenceEquals(item.Tag, ParentDirectorySentinel.Instance))
+                return true;
+        }
+        return false;
+    }
+
+    private void ClearPaneSelection(ListView lv)
+    {
+        if (lv == null || lv.IsDisposed) return;
+        _suppressCheckSummary = true;
+        lv.BeginUpdate();
+        try
+        {
+            foreach (ListViewItem? item in lv.Items)
+            {
+                if (item != null && item.Checked) item.Checked = false;
+            }
+            lv.SelectedItems.Clear();
+        }
+        finally
+        {
+            lv.EndUpdate();
+            _suppressCheckSummary = false;
+        }
+    }
+
+    private void ClearLocalPaneSelection()
+    {
+        ClearPaneSelection(_lvLocal);
+        UpdateLocalSummary();
+        SyncActionMenuStates();
+    }
+
+    private void ClearRemotePaneSelection()
+    {
+        ClearPaneSelection(_lvRemote);
+        UpdateRemoteSummary();
+        SyncActionMenuStates();
+    }
+
+    /// <summary>
+    /// v1.1.25: 左右ファイル一覧の各列をヘッダー・表示項目の実文字幅から自動計測し、
+    /// 補助列（サイズ・更新日時・種類）を文字切れゼロに保ちつつペイン最大幅を使って名前列を表示する。
+    /// </summary>
+    private void AdjustFileListColumns(ListView? lv)
+    {
+        if (lv == null || lv.IsDisposed || !lv.IsHandleCreated || lv.Columns.Count < 4) return;
+        if (_isAdjustingColumns) return;
+
+        int clientW = lv.ClientSize.Width;
+        if (clientW < 120) return;
+
+        _isAdjustingColumns = true;
+        try
+        {
+            float dpiScale = Math.Max(1.0f, lv.DeviceDpi / 96.0f);
+            int Scale(int px) => (int)Math.Ceiling(px * dpiScale);
+
+            int padCell = Scale(22);
+            int padHeader = Scale(26);
+            int namePrefix = Scale(46); // チェックボックス + アイコン + 余白
+
+            int Measure(string text)
+            {
+                if (string.IsNullOrEmpty(text)) return 0;
+                return TextRenderer.MeasureText(text, lv.Font, Size.Empty, TextFormatFlags.NoPadding | TextFormatFlags.SingleLine).Width;
+            }
+
+            int wName = Measure(lv.Columns[0].Text) + padHeader;
+            int wSize = Measure(lv.Columns[1].Text) + padHeader;
+            int wMod = Measure(lv.Columns[2].Text) + padHeader;
+            int wType = Measure(lv.Columns[3].Text) + padHeader;
+
+            int limit = Math.Min(lv.Items.Count, 500);
+            for (int i = 0; i < limit; i++)
+            {
+                var item = lv.Items[i];
+                if (item == null) continue;
+                int nm = Measure(item.Text) + namePrefix;
+                if (nm > wName) wName = nm;
+                if (item.SubItems.Count > 1)
+                {
+                    int sz = Measure(item.SubItems[1].Text) + padCell;
+                    if (sz > wSize) wSize = sz;
+                }
+                if (item.SubItems.Count > 2)
+                {
+                    int md = Measure(item.SubItems[2].Text) + padCell;
+                    if (md > wMod) wMod = md;
+                }
+                if (item.SubItems.Count > 3)
+                {
+                    int tp = Measure(item.SubItems[3].Text) + padCell;
+                    if (tp > wType) wType = tp;
+                }
+            }
+
+            int reserveScroll = Scale(4);
+            var widths = PaneColumnLayoutCalculator.Compute(
+                availablePaneWidth: Math.Max(120, clientW - reserveScroll),
+                measuredNameWidth: wName,
+                measuredSizeWidth: wSize,
+                measuredModifiedWidth: wMod,
+                measuredTypeWidth: wType,
+                minNameWidth: Scale(160),
+                minSizeWidth: Scale(76),
+                minModifiedWidth: Scale(122),
+                minTypeWidth: Scale(68),
+                maxNameExpansionWidth: Scale(1200));
+
+            lv.BeginUpdate();
+            try
+            {
+                if (lv.Columns[0].Width != widths.NameWidth) lv.Columns[0].Width = widths.NameWidth;
+                if (lv.Columns[1].Width != widths.SizeWidth) lv.Columns[1].Width = widths.SizeWidth;
+                if (lv.Columns[2].Width != widths.ModifiedWidth) lv.Columns[2].Width = widths.ModifiedWidth;
+                if (lv.Columns[3].Width != widths.TypeWidth) lv.Columns[3].Width = widths.TypeWidth;
+            }
+            finally
+            {
+                lv.EndUpdate();
+            }
+        }
+        catch { }
+        finally
+        {
+            _isAdjustingColumns = false;
+        }
+    }
+
+    private List<LocalSelectionTarget> GetLocalDeleteTargets()
+    {
+        var checkedTargets = GetCheckedLocalTargets();
+        if (checkedTargets.Length > 0) return checkedTargets.ToList();
+
+        var selected = new List<LocalSelectionTarget>();
+        foreach (ListViewItem? lvi in _lvLocal.SelectedItems)
+        {
+            if (lvi != null && lvi.Tag is string path)
+            {
+                bool isDir = lvi.SubItems.Count > 3 && lvi.SubItems[3].Tag is true;
+                selected.Add(new LocalSelectionTarget(path, isDir));
+            }
+        }
+        return selected;
+    }
+
+    /// <summary>
+    /// v1.1.25: ローカルペインでチェックまたは選択されたファイル・フォルダを確認ダイアログのうえで Windows のゴミ箱へ移動する。
+    /// 完全削除は一切行わず、復旧しやすいゴミ箱移動のみを実施する。
+    /// </summary>
+    private void DeleteSelectedLocalItemsToRecycleBin()
+    {
+        if (_isTransferring || _isConnecting || _isRecoveryOperationRunning || _isRemoteMutationRunning) return;
+        var targets = GetLocalDeleteTargets();
+        if (targets.Count == 0) return;
+
+        string confirmText;
+        string FormatLocalDeleteLabel(LocalSelectionTarget item)
+        {
+            string name = Path.GetFileName(item.LocalPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+            if (string.IsNullOrWhiteSpace(name)) name = item.LocalPath;
+            return item.IsDirectory ? $"[{T("type.folder")}] {name}" : name;
+        }
+
+        if (targets.Count == 1)
+        {
+            string label = FormatLocalDeleteLabel(targets[0]);
+            confirmText = T("msg.local_delete_confirm_single", $"{label}\n({targets[0].LocalPath})");
+        }
+        else
+        {
+            var sb = new StringBuilder();
+            foreach (var item in targets.Take(8))
+            {
+                sb.AppendLine($"  - {FormatLocalDeleteLabel(item)}");
+            }
+            if (targets.Count > 8)
+            {
+                sb.AppendLine(T("msg.upload_confirm_more", targets.Count - 8));
+            }
+            confirmText = T("msg.local_delete_confirm_multi", targets.Count, sb.ToString().TrimEnd());
+        }
+
+        var dr = MessageBox.Show(
+            this,
+            confirmText,
+            T("msg.local_delete_title"),
+            MessageBoxButtons.YesNo,
+            MessageBoxIcon.Warning,
+            MessageBoxDefaultButton.Button2);
+        if (dr != DialogResult.Yes) return;
+
+        int moved = 0;
+        var errors = new List<string>();
+        foreach (var item in targets)
+        {
+            try
+            {
+                PlatformServices.RecycleBin.MoveToRecycleBin(item.LocalPath);
+                moved++;
+                EnqueueLog($"[Local Recycle Bin] Moved to Recycle Bin: {item.LocalPath}");
+            }
+            catch (Exception ex)
+            {
+                errors.Add($"{Path.GetFileName(item.LocalPath)}: {ex.Message}");
+                EnqueueLog($"[Local Recycle Bin Error] {item.LocalPath} - {ex.Message}");
+            }
+        }
+
+        LoadLocalDirectory(_currentLocalPath);
+
+        if (errors.Count > 0)
+        {
+            string errDetail = string.Join(Environment.NewLine, errors.Take(5));
+            if (errors.Count > 5) errDetail += Environment.NewLine + T("msg.upload_confirm_more", errors.Count - 5);
+            string errMsg = moved > 0
+                ? T("msg.local_delete_partial", moved, errors.Count, errDetail)
+                : T("msg.local_delete_failed", errDetail);
+            MessageBox.Show(this, errMsg, T("msg.local_delete_title"), MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
+    }
+
     private void ToggleSelectAll(ListView lv)
     {
         var selectable = lv.Items.Cast<ListViewItem>()
@@ -3362,6 +3665,7 @@ public class MainForm : Form
                 _lvLocal.EndUpdate();
                 _suppressCheckSummary = false;
             }
+            AdjustFileListColumns(_lvLocal);
             UpdateLocalSummary();
             SyncActionMenuStates();
         }
@@ -3565,6 +3869,7 @@ public class MainForm : Form
             _lvRemote.EndUpdate();
             _suppressCheckSummary = false;
         }
+        AdjustFileListColumns(_lvRemote);
         UpdateRemoteSummary();
         SyncActionMenuStates();
     }
@@ -6121,7 +6426,7 @@ public class MainForm : Form
             return;
         }
 
-        // P1-01 (v1.1.22): FFFTP の全設定暗号化 INI (EncryptedOptions / EncryptAll=1) は検出時点で確実に中止し、保存・全置換へ進ませない
+        // P1-01 (v1.1.25): FFFTP の全設定暗号化 INI (EncryptedOptions / EncryptAll=1) は検出時点で確実に中止し、保存・全置換へ進ませない
         if (preview.IsEncryptedAllSettings)
         {
             EnqueueLog("INI import blocked: unsupported FFFTP EncryptedOptions / EncryptAll=1 INI detected.");
@@ -6158,7 +6463,7 @@ public class MainForm : Form
                 retryAttempt++;
             }
 
-            // P2-04 (v1.1.22): 全設定暗号化 INI 等で 1 件も復号できなかった場合は既存ブックマークを保護して安全中止する
+            // P2-04 (v1.1.25): 全設定暗号化 INI 等で 1 件も復号できなかった場合は既存ブックマークを保護して安全中止する
             if (res.Bookmarks.Count == 0 && res.PasswordUndecryptedCount > 0)
             {
                 EnqueueLog("INI import aborted: 0 host entries could be decrypted from EncryptedOptions INI.");
@@ -6166,7 +6471,7 @@ public class MainForm : Form
                 return;
             }
 
-            // P2-04 (v1.1.22): 未復号ホストがある場合は保存前に該当ホスト一覧を示して続行確認し、同名既存パスワードを保護する
+            // P2-04 (v1.1.25): 未復号ホストがある場合は保存前に該当ホスト一覧を示して続行確認し、同名既存パスワードを保護する
             if (res.PasswordUndecryptedCount > 0)
             {
                 var listSb = new StringBuilder();
@@ -6468,7 +6773,7 @@ public class MainForm : Form
         void SyncExportPassInputs()
         {
             txtMaster.Enabled = chkPass.Checked;
-            // P2-01 (v1.1.22): 未入力だけでなく公開既定固定鍵 ("DefaultPassword") の手入力時も互換モード明示同意を必須化
+            // P2-01 (v1.1.25): 未入力だけでなく公開既定固定鍵 ("DefaultPassword") の手入力時も互換モード明示同意を必須化
             bool usesDefaultWeak = FfftpIniMigrator.IsDefaultWeakMasterPassword(txtMaster.Text);
             chkCompatWeak.Enabled = chkPass.Checked && usesDefaultWeak;
             if (!chkPass.Checked || !usesDefaultWeak)
@@ -6506,7 +6811,7 @@ public class MainForm : Form
                 }
                 else
                 {
-                    // P2-02 (v1.1.22): FFFTP 標準画面で復元可能なマスターパスワード条件を事前検証
+                    // P2-02 (v1.1.25): FFFTP 標準画面で復元可能なマスターパスワード条件を事前検証
                     var pwErr = FfftpIniMigrator.ValidateExportMasterPassword(txtMaster.Text);
                     if (pwErr == FfftpIniMigrator.ExportMasterPasswordValidationError.LeadingOrTrailingAsciiSpace)
                     {
@@ -6544,7 +6849,7 @@ public class MainForm : Form
         form.CancelButton = cancel;
 
         if (form.ShowDialog(this) != DialogResult.OK) return null;
-        // P2-03 (v1.1.22): パスワード除外時は無効化された入力欄に残った独自マスターを渡さない
+        // P2-03 (v1.1.25): パスワード除外時は無効化された入力欄に残った独自マスターを渡さない
         return (chkPass.Checked, chkPass.Checked ? txtMaster.Text : "", chkPass.Checked && chkCompatWeak.Checked);
     }
 
