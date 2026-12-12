@@ -7430,8 +7430,8 @@ public sealed class PlatformServicesTests : IDisposable
         string iniPath = Path.Combine(_tempRoot, "v120_ffftp_auto_ui.ini");
         File.WriteAllText(
             iniPath,
-            "[FFFTP\\Host\\0]\r\nSet=0\r\nHostName=TestSite\r\nHostAdrs=ftp.example.jp\r\nUserName=alice\r\nPort=21\r\nNoEncryption=0\r\nFTPES=1\r\n",
-            Encoding.UTF8);
+            "[FFFTP]\r\nVersion=5800\r\n[FFFTP\\Options]\r\nSetNum=1\r\n[FFFTP\\Options\\Host0]\r\nSet=0\r\nHostName=TestSite\r\nHostAdrs=ftp.example.jp\r\nUserName=alice\r\nPort=21\r\nNoEncryption=0\r\nFTPES=1\r\nFTPIS=0\r\n",
+            new UTF8Encoding(false));
 
         var imported = FfftpIniMigrator.ImportFromIni(iniPath);
         Assert.Single(imported.Bookmarks);
