@@ -24,7 +24,7 @@ namespace FTPDX.Desktop;
 
 public sealed class MainWindow : Window
 {
-    private const string AppVersion = "1.2.2";
+    private const string AppVersion = "1.2.3";
 
     private readonly FtpTransferEngine _engine = new();
     private readonly AppSettings _settings;
@@ -2252,10 +2252,16 @@ public sealed class MainWindow : Window
         var displayItems = FtpTransferEngine.FormatUploadConfirmDisplayItems(
             targets,
             T("msg.upload_type_unknown_tag"),
-            out int sameDestConflicts);
+            out int sameDestConflicts,
+            out string[] conflictDetails);
         string targetListPreview = string.Join("\n", displayItems.Take(8).Select(d => "  - " + d));
         if (displayItems.Length > 8) targetListPreview += $"\n  ... (+{displayItems.Length - 8})";
-        if (sameDestConflicts > 0) targetListPreview += T("msg.upload_confirm_same_dest_warn", sameDestConflicts);
+        if (sameDestConflicts > 0)
+        {
+            string detailBlock = string.Join("\n", conflictDetails.Take(8));
+            if (conflictDetails.Length > 8) detailBlock += $"\n  ... (+{conflictDetails.Length - 8})";
+            targetListPreview += T("msg.upload_confirm_same_dest_warn", sameDestConflicts, detailBlock);
+        }
         if (!await DesktopDialogs.ShowConfirmAsync(this, T("action.upload"), $"{_engine.ActiveConnectionDisplay} {confirmedRemoteTarget}\n\n{targetListPreview}", _theme))
         {
             return;
@@ -2444,7 +2450,7 @@ public sealed class MainWindow : Window
     private async Task RetryFailedAsync()
     {
         if (!CanStartRemoteTransferOrMutation()) return;
-        var retryable = _failedItems.Where(f => f.Job.Kind != TransferJobKind.UnsupportedRemoteEntry).ToList();
+        var retryable = _failedItems.Where(f => f.Job.Kind is not (TransferJobKind.UnsupportedRemoteEntry or TransferJobKind.UploadConflict)).ToList();
         if (retryable.Count == 0) return;
 
         bool hasUploads = retryable.Any(f => f.Job.IsUpload);
@@ -2968,7 +2974,7 @@ public sealed class MainWindow : Window
         _btnOpenBackupDir.IsEnabled = !string.IsNullOrWhiteSpace(_txtUploadBackupDir.Text) && Directory.Exists(_txtUploadBackupDir.Text.Trim());
 
         bool hasRetryable = remoteBound && !busy &&
-            _failedItems.Any(f => f.Job.Kind != TransferJobKind.UnsupportedRemoteEntry) &&
+            _failedItems.Any(f => f.Job.Kind is not (TransferJobKind.UnsupportedRemoteEntry or TransferJobKind.UploadConflict)) &&
             _failedItems.All(f => !string.IsNullOrEmpty(f.SiteKey) && string.Equals(f.SiteKey, _engine.ActiveSiteKey, StringComparison.Ordinal));
         _btnRetryFailed.IsEnabled = hasRetryable;
 

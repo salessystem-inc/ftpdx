@@ -15,7 +15,7 @@ namespace FTPDX;
 
 public class MainForm : Form
 {
-    private const string AppVersion = "v1.2.2";
+    private const string AppVersion = "v1.2.3";
 
     private readonly FtpTransferEngine _engine = new();
     private CancellationTokenSource? _transferCts;
@@ -2625,7 +2625,7 @@ public class MainForm : Form
         _btnImportIni.Enabled = !busy && !configured;
         _btnDisconnect.Enabled = !busy && (connected || configured);
         bool hasMatchingFailed = configured && _failedItems.Count > 0 &&
-            _failedItems.Any(f => f.Job.Kind != TransferJobKind.UnsupportedRemoteEntry) &&
+            _failedItems.Any(f => f.Job.Kind is not (TransferJobKind.UnsupportedRemoteEntry or TransferJobKind.UploadConflict)) &&
             _failedItems.All(f => !string.IsNullOrEmpty(f.SiteKey) && string.Equals(f.SiteKey, _engine.ActiveSiteKey, StringComparison.Ordinal));
         _btnRetryFailed.Enabled = !busy && hasMatchingFailed;
         _btnCancel.Enabled = _isTransferring || _remoteMutationCts != null;
@@ -4077,10 +4077,16 @@ public class MainForm : Form
         var displayItems = FtpTransferEngine.FormatUploadConfirmDisplayItems(
             localTargets,
             T("msg.upload_type_unknown_tag"),
-            out int sameDestConflicts);
-        string conflictWarn = sameDestConflicts > 0
-            ? T("msg.upload_confirm_same_dest_warn", sameDestConflicts)
-            : "";
+            out int sameDestConflicts,
+            out string[] conflictDetails);
+        string conflictWarn = "";
+        if (sameDestConflicts > 0)
+        {
+            string detailBlock = string.Join(Environment.NewLine, conflictDetails.Take(8));
+            if (conflictDetails.Length > 8)
+                detailBlock += Environment.NewLine + T("msg.upload_confirm_more", conflictDetails.Length - 8);
+            conflictWarn = T("msg.upload_confirm_same_dest_warn", sameDestConflicts, detailBlock);
+        }
         return ConfirmUpload(displayItems, explicitRemotePath, preformattedDisplayNames: true, extraWarningText: conflictWarn);
     }
 
@@ -5089,7 +5095,10 @@ public class MainForm : Form
             return;
         }
 
-        var retrySnapshot = new List<FailedTransferItem>(_failedItems);
+        var retrySnapshot = _failedItems
+            .Where(f => f.Job.Kind is not (TransferJobKind.UnsupportedRemoteEntry or TransferJobKind.UploadConflict))
+            .ToList();
+        if (retrySnapshot.Count == 0) return;
         bool hasUpload = retrySnapshot.Any(f => f.Job.IsUpload);
         bool hasDirScan = retrySnapshot.Any(f => f.Job.Kind is TransferJobKind.DirectoryScan or TransferJobKind.MissingLocalPath);
         UploadBackupConfig? backupConfig = null;
@@ -6615,7 +6624,7 @@ public class MainForm : Form
         _failedItems = failures;
         var items = failures.Select(f =>
         {
-            string dirTag = (f.Job.IsUpload ? "UP" : "DL") + (f.Job.Kind == TransferJobKind.DirectoryScan ? "-DIR" : (f.Job.Kind == TransferJobKind.UnsupportedRemoteEntry ? "-UNSUP" : ""));
+            string dirTag = (f.Job.IsUpload ? "UP" : "DL") + (f.Job.Kind == TransferJobKind.DirectoryScan ? "-DIR" : (f.Job.Kind == TransferJobKind.UnsupportedRemoteEntry ? "-UNSUP" : (f.Job.Kind == TransferJobKind.UploadConflict ? "-CONFLICT" : "")));
             var lvi = new ListViewItem(dirTag);
             lvi.SubItems.Add(f.Job.RemotePath);
             lvi.SubItems.Add(LogSanitizer.Sanitize(f.ErrorMessage));

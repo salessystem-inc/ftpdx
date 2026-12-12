@@ -1,3 +1,17 @@
+## [v1.2.3] - 2026-12-12 (All 2 P1 + All 5 P2 v1.2.2 Review Fixes + CS8604 Clean Build: Pre-Swap & Pre-Delete Local Backup Re-Verification, Strict Same-Named Folder Exclusion, Non-Retryable UploadConflict, Distinguishing Parent Hierarchy & Conflict Details, Disconnect Temp-Unlock Uncertainty & Unified MLSD/LIST Fallback)
+
+### Security & Critical Fixes (P1)
+- **[P1-01] Re-verified local backup integrity immediately before final rename and before deleting staged `oldRemote` (`FtpTransferEngine.cs`)**: Added `VerifyLocalBackupStillIntactBeforeSwap` and `ReconcileBackupSummaryWithLiveFiles()`, re-backing up from `oldRemote` if the local copy was modified/deleted during final checks, preserving `oldRemote` under `ManualReviewRequired` if post-swap recovery fails, and reporting only intact local backups in `BackedUpCount`.
+- **[P1-02] Excluded entire conflicting 2nd same-named folders during preview and upload (`FtpTransferEngine.cs`)**: Added `TryRegisterTopLevelUploadDestinationOrRecordConflict()` so selecting `one/assets` and `two/assets` uploads only `one/assets` and never enumerates or uploads unique files from `two/assets`.
+
+### Fixed & Improved (P2)
+- **[P2-01] Excluded conflict-skipped items from batch "Retry Failed" (`FtpTransferEngine.cs`, `MainForm.cs`, `MainWindow.cs`, `PaneItems.cs`)**: Added `TransferJobKind.UploadConflict` (rendered with `-CONFLICT` tag) and excluded it from `PartitionRetryItemsWithUnsupported()` and UI retry triggers so batch retries never overwrite adopted files.
+- **[P2-02] Distinguished same-named parent folders and always displayed conflicts past item #8 in upload confirmation (`FtpTransferEngine.cs`, `MainForm.cs`, `MainWindow.cs`, `LocalizationManager.cs`, `lang/*.json`)**: Computed the minimum distinguishing ancestor path (e.g. `one/data/info.txt` vs `two/data/info.txt`) and surfaced explicit `[Adopted]` / `[Conflict - Skipped]` lines in the confirmation dialog.
+- **[P2-03] Reported `UncertainCount` when recursive CHMOD temporary unlock encounters disconnect + reconnect failure (`FtpTransferEngine.cs`)**: Treated non-protocol-rejection unlock exceptions as uncertain dispatches, attempting verification/restore and recording `UncertainPaths` when unverified.
+- **[P2-04] Propagated `550`/`501`/`553` fallback errors over `MLSD` `502` so new subfolder uploads climb to parent directory listing (`FtpTransferEngine.cs`)**.
+- **[P2-05] Unified `MLST`-advertised and legacy FTP `LIST -a` empty-reply fallback to plain `LIST` (`FtpTransferEngine.cs`)**: Cross-checked empty `LIST -a` against plain `LIST` regardless of `MLST` advertisement so visible temp files verify and swap cleanly.
+- **[Tests & Warnings]** Fixed `CS8604` in `PlatformServicesTests.cs` and added 6 `[Fact]` tests covering P1-01, P1-02, and P2-01 through P2-05 (499 total cases: 462 Core on 3 OSes + 37 Windows).
+
 ## [v1.2.2] - 2026-12-12 (All 2 P1 + All 4 P2 v1.2.1 Review Fixes: Post-SHA-256 Local Backup Re-Check, Trailing-Space Safe D&D, In-Flight Temp-Unlock Restore, Same-Destination Conflict Reporting, 501 Ancestor Check & Legacy Plain-LIST Upload Fallback)
 
 ### Security & Critical Fixes (P1)

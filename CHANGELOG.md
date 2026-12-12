@@ -1,3 +1,25 @@
+## [v1.2.3] - 2026-12-12 (v1.2.2 徹底レビュー P1 2件＋P2 5件 全 7 件修正＋CS8604 警告解消: 最終切替前・旧版削除前のローカル退避再検証、同名フォルダ一括送信の 2 番目以降完全除外、競合除外項目の一括再試行遮断、親階層自動遡及表示＆競合詳細常時表示、一時解除切断時の未確認計上、MLSD 502＋LIST 550 新規フォルダ対応＆MLST 通知時空 LIST -a フォールバック統一)
+
+### Security & Critical Fixes (P1: 全 2 件完了)
+- **【P1-01】バックアップ照合後の最終確認待ち・切替直後にローカル退避ファイルが改変・削除されてもサーバー上の旧版を失わないよう保護 (`src/FTPDX.Core/FtpTransferEngine.cs`)**:
+  - `SafeUploadRemoteOps.VerifyLocalBackupStillIntactBeforeSwap` を新設し、最終リネーム（`tempRemote -> remotePath`）直前およびサーバー上の旧退避ファイル削除（`DeleteOldAndVerifyGoneAsync`）直前の双方でローカル控えの SHA-256 整合を再検証。
+  - 最終切替前に控えが失われていれば `oldRemote` から再退避（失敗時は `oldRemote -> remotePath` へ自動ロールバック）、切替後に控えが失われ再退避不能だった場合はサーバー上の `oldRemote` を絶対に削除せず `ManualReviewRequired` として保護・案内。あわせて `ReconcileBackupSummaryWithLiveFiles()` により実際に健全な控えの件数のみを `BackedUpCount` へ反映。
+- **【P1-02】同名フォルダの一括送信で確認画面が「先頭項目のみ送信」と予告した 2 番目以降のフォルダ配下も送信されていた問題を解消 (`src/FTPDX.Core/FtpTransferEngine.cs`)**:
+  - `TryRegisterTopLevelUploadDestinationOrRecordConflict()` を新設し、`BuildUploadPreviewAsync` と `UploadPathsAsync` の双方で最上位の同名フォルダ（例：`one/assets` と `two/assets`）が競合した場合、2 番目以降のフォルダは配下を一切列挙・送信せず `TransferJobKind.UploadConflict` として記録。
+
+### Fixed & Improved (P2: 全 5 件完了 ＋ ビルド警告 0 化)
+- **【P2-01】「失敗ファイルを一括再試行」で同名競合により除外したファイルが再送され採用済みファイルを上書きする問題を解消 (`FtpTransferEngine.cs`, `MainForm.cs`, `src/FTPDX.Desktop/MainWindow.cs`, `src/FTPDX.Desktop/Models/PaneItems.cs`)**:
+  - `TransferJobKind.UploadConflict` を新設し、`PartitionRetryItemsWithUnsupported()` および WinForms / Avalonia 両 UI の一括再試行対象・ボタン活性判定から競合除外項目を除外（失敗リストには `-CONFLICT` タグで明示保持）。
+- **【P2-02】親フォルダ名まで同一の競合（例：`one/data/info.txt` と `two/data/info.txt`）や 9 件目以降の競合を確認画面で確実に判別可能化 (`FtpTransferEngine.cs`, `MainForm.cs`, `src/FTPDX.Desktop/MainWindow.cs`, `LocalizationManager.cs`, `lang/*.json`)**:
+  - `FormatUploadConfirmDisplayItems()` で競合グループ内の全項目が一意に識別できる上位階層まで自動的に遡って表示し、9 件目以降の競合でも採用側 (`[採用・送信]`) と未送信側 (`[競合・未送信]`) の一覧を確認ダイアログへ常時表示（非競合時は従来どおり追加表示なし）。
+- **【P2-03】再帰 CHMOD の一時解除 (`0200 -> 0700`) 直後に通信切断＋再接続失敗が起きた際に `UncertainCount = 0` となる問題を修正 (`src/FTPDX.Core/FtpTransferEngine.cs`)**:
+  - 一時解除の非プロトコル拒否例外（通信断・`421`・タイムアウト等）でも `activeTempUnlocks` へ登録して実状態確認・復元を試み、復元不能・確認不能時は `UncertainCount` / `UncertainPaths` およびエラー詳細へ確実に計上。
+- **【P2-04】`MLSD` が `502`、通常 `LIST` が `550` を返すサーバーで新規フォルダアップロードが親階層確認に進めず中止される問題を修正 (`src/FTPDX.Core/FtpTransferEngine.cs`)**:
+  - `GetFtpListingForExistenceCheckCoreAsync()` で `MLSD` 拒否時のフォールバック失敗例外（`550`/`501`/`553`）を初期の `502` で上書きせず優先送出するよう修正し、上位親階層の一覧確認による不在確定・新規作成へ正しく進行可能化。
+- **【P2-05】`MLST` 対応を通知しつつ `MLSD` 不可・`LIST -a` が空で成功するサーバーで一時ファイル検証が完了しない問題を解消 (`src/FTPDX.Core/FtpTransferEngine.cs`)**:
+  - `GetFtpListingForExistenceCheckCoreAsync()` の `MLST` 通知時と非対応時のフォールバック経路を完全統一し、`MLSD` 拒否後の空 `LIST -a` でも通常 `LIST` と照合して一時ファイル（`._ftpdx_...ftpdxtmp`）を正常検証・切替完了可能化。
+- **【ビルド警告ゼロ化 ＆ 自動回帰テスト拡充】`PlatformServicesTests.cs` の `CS8604` 警告を解消し、P1-01・P1-02・P2-01〜P2-05 の全 7 件を検証する 6 件の `[Fact]` テストを追加（計 499 実行ケース：3 OS Core 462 ケース ＋ Windows 37 ケース）**。
+
 ## [v1.2.2] - 2026-12-12 (v1.2.1 徹底レビュー P1 2件＋P2 4件 全 6 件修正: SHA-256 応答後のローカル退避再検証、D&D 末尾空白保持、一時解除応答待ち中断の復元＆未確認計上、別フォルダ同名衝突の事前警告＆結果報告、501 新規フォルダ＆旧式 FTP LIST -a 非対応時のアップロード完走)
 
 ### Security & Critical Fixes (P1: 全 2 件完了)

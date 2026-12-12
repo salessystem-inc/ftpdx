@@ -7947,9 +7947,11 @@ public sealed class PlatformServicesTests : IDisposable
         Assert.Equal(1, preview.TotalFiles);
         Assert.Equal(fileOne, preview.Jobs[0].LocalPath);
         Assert.Equal(1, preview.ScanErrorCount);
-        Assert.Single(preview.ScanErrors);
-        Assert.Equal(fileTwo, preview.ScanErrors[0].Job.LocalPath);
-        Assert.Contains("/site/info.txt", preview.ScanErrors[0].ErrorMessage);
+        Assert.NotNull(preview.ScanErrors);
+        Assert.Single(preview.ScanErrors!);
+        Assert.Equal(TransferJobKind.UploadConflict, preview.ScanErrors![0].Job.Kind);
+        Assert.Equal(fileTwo, preview.ScanErrors![0].Job.LocalPath);
+        Assert.Contains("/site/info.txt", preview.ScanErrors![0].ErrorMessage);
     }
 
     [Fact]
@@ -7999,6 +8001,307 @@ public sealed class PlatformServicesTests : IDisposable
             Assert.Equal(".ftpdxtmp_abc", items[0].Name);
             Assert.Equal(17L, items[0].Size);
         }
+    }
+
+    [Fact]
+    public async Task SafeUploadCore_LocalBackupTamperedOrDeletedDuringFinalMainCheck_ReBacksUpBeforeSwapOrProtectsStagedOld()
+    {
+        // P1-01 (v1.2.3):
+        // Case 1: After BackupStagedOldBeforeFinalSwapAsync succeeds, local backup is deleted DURING CheckMainExistsAsync (MLST wait)!
+        //         ExecuteSafeUploadCoreAsync MUST detect VerifyLocalBackupStillIntactBeforeSwap()==false right before RenameAsync(temp->main),
+        //         re-run BackupStagedOldBeforeFinalSwapAsync on oldRemote, and only swap once intact!
+        string workDir = Path.Combine(_tempRoot, "v123_p101_finalcheck");
+        Directory.CreateDirectory(workDir);
+        string localSrc = Path.Combine(workDir, "index.html");
+        File.WriteAllText(localSrc, "NEW_CONTENT_16B!", new UTF8Encoding(false));
+        var conn = new FtpConnectionInfo("ftp.example.jp", 21, "deploy", "secret", EncryptionOption.PlainFtp);
+
+        bool localBackupIntact = true;
+        int backupCalls1 = 0;
+        bool staged1 = false;
+        int deleteOldCalls1 = 0;
+
+        var opsRebackupBeforeSwap = new FtpTransferEngine.SafeUploadRemoteOps
+        {
+            GetInitialOriginalSizeAsync = (_, _) => Task.FromResult(16L),
+            UploadTempAsync = (_, _, _) => Task.FromResult(FluentFTP.FtpStatus.Success),
+            VerifyUploadedTempSizeAsync = (_, _, _) => Task.FromResult(16L),
+            CheckMainExistsAsync = (_, _) =>
+            {
+                if (staged1)
+                {
+                    // Simulate local backup deleted DURING final MLST CheckMainExistsAsync wait!
+                    localBackupIntact = false;
+                    return Task.FromResult(RemoteFileExistence.NotFound);
+                }
+                return Task.FromResult(RemoteFileExistence.Exists);
+            },
+            CheckTempExistsAsync = (_, _) => Task.FromResult(RemoteFileExistence.Exists),
+            GetVerifiedRemoteSizeAsync = (_, _) => Task.FromResult(16L),
+            RenameAsync = (src, dst, _) =>
+            {
+                if (src == "/index.html") staged1 = true;
+                return Task.CompletedTask;
+            },
+            VerifyDirectSwapOutcomeAsync = (_, _, _) => Task.FromResult((false, true)),
+            EnsureConnectedAsync = _ => Task.CompletedTask,
+            ConfirmOldStagedAsync = (_, _) => Task.FromResult(OldStageConfirmation.ConfirmedStaged),
+            DeleteOldAndVerifyGoneAsync = (_, _) => { deleteOldCalls1++; return Task.FromResult(true); },
+            TryRollbackOldAsync = (_, _, _) => Task.FromResult(RollbackOutcome.Restored),
+            IsMainConfirmedPresentAsync = _ => Task.FromResult(true),
+            TryDeleteTempWithReconnectAsync = _ => Task.FromResult(true),
+            BackupStagedOldBeforeFinalSwapAsync = (_, _, _) =>
+            {
+                backupCalls1++;
+                localBackupIntact = true;
+                return Task.CompletedTask;
+            },
+            VerifyLocalBackupStillIntactBeforeSwap = () => localBackupIntact
+        };
+
+        var out1 = await FtpTransferEngine.ExecuteSafeUploadCoreAsync(
+            conn, "sess-p101-c1", localSrc, "/index.html", 16L, opsRebackupBeforeSwap, null, _ => { }, CancellationToken.None);
+        Assert.Equal(SafeUploadOutcome.Completed, out1);
+        Assert.Equal(2, backupCalls1); // initial check + re-backup triggered after CheckMainExistsAsync!
+        Assert.Equal(1, deleteOldCalls1);
+
+        // Case 2: Local backup disappears DURING RenameAsync(temp->main), and post-swap re-backup of oldRemote fails ->
+        //         MUST NOT call DeleteOldAndVerifyGoneAsync(oldRemote) so old version A remains safely on server!
+        bool localIntact2 = true;
+        bool staged2 = false;
+        bool swapped2 = false;
+        int deleteOldCalls2 = 0;
+
+        var opsProtectOldAfterSwap = new FtpTransferEngine.SafeUploadRemoteOps
+        {
+            GetInitialOriginalSizeAsync = (_, _) => Task.FromResult(16L),
+            UploadTempAsync = (_, _, _) => Task.FromResult(FluentFTP.FtpStatus.Success),
+            VerifyUploadedTempSizeAsync = (_, _, _) => Task.FromResult(16L),
+            CheckMainExistsAsync = (_, _) => Task.FromResult(staged2 ? RemoteFileExistence.NotFound : RemoteFileExistence.Exists),
+            CheckTempExistsAsync = (_, _) => Task.FromResult(RemoteFileExistence.Exists),
+            GetVerifiedRemoteSizeAsync = (_, _) => Task.FromResult(16L),
+            RenameAsync = (src, dst, _) =>
+            {
+                if (src == "/index.html") staged2 = true;
+                else if (dst == "/index.html")
+                {
+                    swapped2 = true;
+                    // Local backup deleted right during final rename!
+                    localIntact2 = false;
+                }
+                return Task.CompletedTask;
+            },
+            VerifyDirectSwapOutcomeAsync = (_, _, _) => Task.FromResult((false, true)),
+            EnsureConnectedAsync = _ => Task.CompletedTask,
+            ConfirmOldStagedAsync = (_, _) => Task.FromResult(OldStageConfirmation.ConfirmedStaged),
+            DeleteOldAndVerifyGoneAsync = (_, _) => { deleteOldCalls2++; return Task.FromResult(true); },
+            TryRollbackOldAsync = (_, _, _) => Task.FromResult(RollbackOutcome.Restored),
+            IsMainConfirmedPresentAsync = _ => Task.FromResult(true),
+            TryDeleteTempWithReconnectAsync = _ => Task.FromResult(true),
+            BackupStagedOldBeforeFinalSwapAsync = (_, _, _) =>
+            {
+                if (swapped2) throw new IOException("550 Denied downloading oldRemote after swap");
+                return Task.CompletedTask;
+            },
+            VerifyLocalBackupStillIntactBeforeSwap = () => localIntact2
+        };
+
+        await Assert.ThrowsAsync<NonRetryableTransferException>(async () =>
+            await FtpTransferEngine.ExecuteSafeUploadCoreAsync(
+                conn, "sess-p101-c2", localSrc, "/index.html", 16L, opsProtectOldAfterSwap, null, _ => { }, CancellationToken.None));
+        Assert.Equal(0, deleteOldCalls2); // Server copy of oldRemote MUST NOT be deleted!
+
+        // Case 3: ReconcileBackupSummaryWithLiveFiles drops deleted/corrupted local backup from BackedUpCount!
+        string bkMissing = Path.Combine(workDir, "gone.html");
+        var snaps3 = new System.Collections.Concurrent.ConcurrentDictionary<string, BackupFileSnapshot>(StringComparer.Ordinal);
+        snaps3["/index.html"] = new BackupFileSnapshot("/index.html", true, 16, DateTime.UtcNow, bkMissing, "files/index.html", new string('a', 64), false);
+        var rawSummary = new UploadBackupSummary(true, workDir, 1, 1, 0, 0, 16, false, false, false, null, snaps3);
+        var reconciled = FtpTransferEngine.ReconcileBackupSummaryWithLiveFiles(rawSummary);
+        Assert.NotNull(reconciled);
+        Assert.Equal(0, reconciled!.BackedUpCount);
+    }
+
+    [Fact]
+    public async Task FtpTransferEngine_BuildUploadPreview_SameNamedTopLevelFolders_BlocksEntireSecondFolderWithoutSendingUniqueFiles()
+    {
+        // P1-02 (v1.2.3):
+        // Two same-named folders "one/assets" (contains a.txt) and "two/assets" (contains unique b.txt):
+        // Preview MUST include ONLY one/assets/a.txt and record two/assets as UploadConflict (b.txt MUST NEVER be queued!).
+        string root = Path.Combine(_tempRoot, "v123_p102_same_folders");
+        string dir1 = Path.Combine(root, "one", "assets");
+        string dir2 = Path.Combine(root, "two", "assets");
+        Directory.CreateDirectory(dir1);
+        Directory.CreateDirectory(dir2);
+
+        string fileA = Path.Combine(dir1, "a.txt");
+        string fileB = Path.Combine(dir2, "b.txt");
+        File.WriteAllText(fileA, "FROM_ONE_A", new UTF8Encoding(false));
+        File.WriteAllText(fileB, "FROM_TWO_B", new UTF8Encoding(false));
+
+        var targets = FtpTransferEngine.CaptureDroppedLocalPaths(new[] { dir1, dir2 });
+        Assert.Equal(2, targets.Length);
+
+        var preview = await FtpTransferEngine.BuildUploadPreviewAsync(targets, "/site", null, CancellationToken.None);
+        Assert.Equal(1, preview.TotalFiles);
+        Assert.Single(preview.Jobs);
+        Assert.Equal(fileA, preview.Jobs[0].LocalPath);
+        Assert.DoesNotContain(preview.Jobs, j => j.LocalPath == fileB);
+
+        Assert.NotNull(preview.ScanErrors);
+        Assert.Single(preview.ScanErrors!);
+        Assert.Equal(TransferJobKind.UploadConflict, preview.ScanErrors![0].Job.Kind);
+        Assert.Equal(dir2, preview.ScanErrors![0].Job.LocalPath);
+    }
+
+    [Fact]
+    public void FtpTransferEngine_PartitionRetryItemsWithUnsupported_ExcludesUploadConflictFromBatchRetry()
+    {
+        // P2-01 (v1.2.3):
+        // Mix of a genuine network-failed upload ("contact.txt") and a conflict-excluded upload ("two/info.txt"):
+        // PartitionRetryItemsWithUnsupported MUST route ONLY contact.txt to FileItems and keep two/info.txt in UnsupportedItems
+        // so batch "Retry Failed" NEVER overwrites the adopted one/info.txt!
+        var conflictItem = new FailedTransferItem(
+            new TransferJob("/site/info.txt", "/tmp/two/info.txt", 12, IsUpload: true, Kind: TransferJobKind.UploadConflict),
+            "Same destination conflict", DateTime.Now, "s|21|u|0", "s", 21, "u", "sess");
+        var networkFailedItem = new FailedTransferItem(
+            new TransferJob("/site/contact.txt", "/tmp/contact.txt", 24, IsUpload: true, Kind: TransferJobKind.FileTransfer),
+            "Connection reset", DateTime.Now, "s|21|u|0", "s", 21, "u", "sess");
+
+        var (files, dirs, excluded) = FtpTransferEngine.PartitionRetryItemsWithUnsupported(new[] { conflictItem, networkFailedItem });
+        Assert.Single(files);
+        Assert.Equal("/site/contact.txt", files[0].Job.RemotePath);
+        Assert.Empty(dirs);
+        Assert.Single(excluded);
+        Assert.Equal(TransferJobKind.UploadConflict, excluded[0].Job.Kind);
+        Assert.Equal("/tmp/two/info.txt", excluded[0].Job.LocalPath);
+    }
+
+    [Fact]
+    public void FtpTransferEngine_FormatUploadConfirmDisplayItems_DistinguishesSameNamedParentFoldersAndSurfacesConflictsPastEighthItem()
+    {
+        // P2-02 (v1.2.3):
+        // 1) "one/data/info.txt" vs "two/data/info.txt" share the same immediate parent ("data") ->
+        //    MUST climb to 3 segments ("one/data/info.txt" vs "two/data/info.txt") and mark Adopted vs Skipped!
+        var sameParentTargets = new[]
+        {
+            new LocalSelectionTarget(Path.Combine(_tempRoot, "one", "data", "info.txt"), IsDirectory: false),
+            new LocalSelectionTarget(Path.Combine(_tempRoot, "two", "data", "info.txt"), IsDirectory: false)
+        };
+        var disp1 = FtpTransferEngine.FormatUploadConfirmDisplayItems(sameParentTargets, "(unknown)", out int conf1, out string[] details1);
+        Assert.Equal(1, conf1);
+        Assert.Equal(new[] { "one/data/info.txt", "two/data/info.txt" }, disp1);
+        Assert.Equal(2, details1.Length);
+        Assert.Contains("one/data/info.txt", details1[0]);
+        Assert.Contains("two/data/info.txt", details1[1]);
+
+        // Reversing selection order flips which path is listed first (Adopted)!
+        var reversedTargets = new[] { sameParentTargets[1], sameParentTargets[0] };
+        var dispRev = FtpTransferEngine.FormatUploadConfirmDisplayItems(reversedTargets, "(unknown)", out int confRev, out string[] detailsRev);
+        Assert.Equal(1, confRev);
+        Assert.Equal(new[] { "two/data/info.txt", "one/data/info.txt" }, dispRev);
+        Assert.Contains("two/data/info.txt", detailsRev[0]);
+        Assert.Contains("one/data/info.txt", detailsRev[1]);
+
+        // 2) 8 distinct files followed by 2 conflicting items at index 8 & 9 ->
+        //    conflictDetailLines STILL contains both distinguishing paths even though main list truncates at 8!
+        var tenTargets = new List<LocalSelectionTarget>();
+        for (int i = 1; i <= 8; i++)
+        {
+            tenTargets.Add(new LocalSelectionTarget(Path.Combine(_tempRoot, $"f{i}.txt"), IsDirectory: false));
+        }
+        tenTargets.Add(sameParentTargets[0]);
+        tenTargets.Add(sameParentTargets[1]);
+
+        var disp10 = FtpTransferEngine.FormatUploadConfirmDisplayItems(tenTargets, "(unknown)", out int conf10, out string[] details10);
+        Assert.Equal(10, disp10.Length);
+        Assert.Equal(1, conf10);
+        Assert.Equal(2, details10.Length);
+        Assert.Contains("one/data/info.txt", details10[0]);
+        Assert.Contains("two/data/info.txt", details10[1]);
+    }
+
+    [Fact]
+    public async Task FtpTransferEngine_ChangePermissionsCore_DisconnectDuringTempUnlockWithFailedReconnectReportsUncertainCount()
+    {
+        // P2-03 (v1.2.3):
+        // Parent "/locked" (0200) -> temp unlock 0700 is applied by server, then socket drops and reconnect fails (421)
+        // WITHOUT user cancellation!
+        // Because live probe also fails during outage, UncertainCount MUST be 1 and UncertainPaths MUST contain "/locked"!
+        bool serverNowDisconnected = false;
+        var res = await FtpTransferEngine.ChangePermissionsCoreAsync(
+            new[] { new RemoteSelectionTarget("/locked", "locked", IsDirectory: true, Size: 0, KnownSpecialBits: 0, KnownBasicMode: 200) },
+            decimalOctalMode: 750,
+            recursive: true,
+            applyToFiles: false,
+            applyToDirectories: true,
+            listDirectoryAsync: (_, _) => throw new RemoteProtocolRejectionException("550", "550 Permission denied"),
+            setPermissionsWithKindAsync: (path, _, mode, _, _) =>
+            {
+                serverNowDisconnected = true;
+                throw new IOException("421 Service not available, closing control connection");
+            },
+            log: null,
+            CancellationToken.None,
+            probeLivePermissionsAsync: (_, _, _) =>
+            {
+                if (serverNowDisconnected) throw new IOException("421 Reconnect failed");
+                return Task.FromResult<RemotePermissions?>(new RemotePermissions(2, 0, 0, 0));
+            });
+
+        Assert.False(res.IsCanceled);
+        Assert.Equal(0, res.SucceededCount);
+        Assert.Equal(1, res.FailedCount);
+        Assert.Equal(1, res.UncertainCount);
+        Assert.NotNull(res.UncertainPaths);
+        Assert.Contains("/locked", res.UncertainPaths!);
+    }
+
+    [Fact]
+    public async Task FtpTransferEngine_GetFtpListingForExistenceCheckCore_Preserves550OverMlsd502AndChecksPlainListOnEmptyListAWhenMlstSupported()
+    {
+        // P2-04 (v1.2.3):
+        // Server advertises MLST (supportsMlst=true), rejects MLSD with 502, LIST -a with 501, and plain LIST with 550 (missing dir) ->
+        // MUST throw 550 (IsMissingDirectoryListingCode == true), NOT the initial 502!
+        var exP204 = await Assert.ThrowsAsync<RemoteProtocolRejectionException>(async () =>
+            await FtpTransferEngine.GetFtpListingForExistenceCheckCoreAsync(
+                "/site/assets",
+                supportsMlst: true,
+                strictListWithOptionAsync: (_, opt, _) =>
+                {
+                    if (opt == FluentFTP.FtpListOption.Auto)
+                        throw new RemoteProtocolRejectionException("502", "502 MLSD not implemented");
+                    if (opt.HasFlag(FluentFTP.FtpListOption.AllFiles))
+                        throw new RemoteProtocolRejectionException("501", "501 Option -a not supported");
+                    throw new RemoteProtocolRejectionException("550", "550 No such directory");
+                },
+                CancellationToken.None));
+        Assert.Equal("550", exP204.StatusCode);
+        Assert.True(FtpTransferEngine.IsMissingDirectoryListingCode(exP204));
+
+        // P2-05 (v1.2.3):
+        // Server advertises MLST (supportsMlst=true), rejects MLSD with 501/502, returns EMPTY 0 items for LIST -a (success!),
+        // while plain LIST returns the uploaded temp file "._ftpdx_temp.ftpdxtmp" (17 bytes) ->
+        // MUST cross-check plain LIST and return the temp file with usedPlainListFallback == true!
+        var (itemsP205, usedPlain) = await FtpTransferEngine.GetFtpListingForExistenceCheckCoreAsync(
+            "/site/assets",
+            supportsMlst: true,
+            strictListWithOptionAsync: (_, opt, _) =>
+            {
+                if (opt == FluentFTP.FtpListOption.Auto)
+                    throw new RemoteProtocolRejectionException("502", "502 MLSD disabled");
+                if (opt.HasFlag(FluentFTP.FtpListOption.AllFiles))
+                    return Task.FromResult(Array.Empty<FluentFTP.FtpListItem>());
+                return Task.FromResult(new[]
+                {
+                    new FluentFTP.FtpListItem { Name = "._ftpdx_temp.ftpdxtmp", FullName = "/site/assets/._ftpdx_temp.ftpdxtmp", Type = FluentFTP.FtpObjectType.File, Size = 17 }
+                });
+            },
+            CancellationToken.None);
+
+        Assert.True(usedPlain);
+        Assert.Single(itemsP205);
+        Assert.Equal("._ftpdx_temp.ftpdxtmp", itemsP205[0].Name);
+        Assert.Equal(17L, itemsP205[0].Size);
     }
 }
 

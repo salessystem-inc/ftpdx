@@ -430,7 +430,9 @@ public static class LocalizationManager
         ["msg.upload_confirm_title"] = "FTPDX - アップロード確認",
         ["msg.upload_confirm_body"] = "選択したフォルダやファイルを本当にアップロードしますか？\n\n送信先リモート: {0}\n{3}\n対象項目 ({1:N0} 件):\n{2}",
         ["msg.upload_confirm_more"] = "  ...ほか {0:N0} 件",
-        ["msg.upload_confirm_same_dest_warn"] = "\n\n【注意】同じアップロード先ファイル名へ競合する項目が {0} 件あります（先頭項目のみ送信され、競合した別フォルダの項目は未送信エラーとして結果一覧に表示されます）。",
+        ["msg.upload_confirm_same_dest_warn"] = "\n\n【注意】同じアップロード先へ競合する項目が {0} 件あります（先頭項目のみ送信され、競合した別フォルダの項目・配下は送信されず結果一覧へ未送信エラーとして記録されます）:\n{1}",
+        ["msg.upload_conflict_adopted_tag"] = "[採用・送信]",
+        ["msg.upload_conflict_skipped_tag"] = "[競合・未送信]",
         ["msg.upload_type_unknown_tag"] = "[種別未確認]",
         ["msg.confirm_unknown_targets_title"] = "種別未確認だった送信対象の最終確認",
         ["msg.confirm_unknown_targets_body"] = "選択時点で種類を確認できなかった {0} 件の対象が、送信開始時点で以下の実体として検出されました。\n意図しないフォルダ全体送信を防ぐため、送信範囲を確認のうえ続行しますか？\n\n{1}",
@@ -947,7 +949,9 @@ public static class LocalizationManager
         ["msg.upload_confirm_title"] = "FTPDX - Confirm Upload",
         ["msg.upload_confirm_body"] = "Are you sure you want to upload the selected folders and files?\n\nDestination Remote: {0}\n{3}\nSelected Items ({1:N0}):\n{2}",
         ["msg.upload_confirm_more"] = "  ...and {0:N0} more",
-        ["msg.upload_confirm_same_dest_warn"] = "\n\n[Warning] {0} item(s) map to the same remote filename as another selected item (only the first item will be uploaded; conflicting item(s) from other folders will be reported as failed in the results).",
+        ["msg.upload_confirm_same_dest_warn"] = "\n\n[Warning] {0} item(s) conflict on the same remote destination (only the first item will be uploaded; conflicting item(s) and their contents from other folders will NOT be uploaded and will be listed as failed):\n{1}",
+        ["msg.upload_conflict_adopted_tag"] = "[Adopted]",
+        ["msg.upload_conflict_skipped_tag"] = "[Conflict - Skipped]",
         ["msg.upload_type_unknown_tag"] = "[Type Unknown]",
         ["msg.confirm_unknown_targets_title"] = "Confirm Resolved Unknown Upload Targets",
         ["msg.confirm_unknown_targets_body"] = "{0} target(s) whose type could not be verified when selected were resolved as follows.\nTo prevent unintended folder-wide uploads, review the scope before continuing:\n\n{1}",
@@ -1356,7 +1360,7 @@ public static class LocalizationManager
             Code = "xx-XX",
             Name = "Your Language Name",
             Author = "Your Name",
-            Version = "1.2.2",
+            Version = "1.2.3",
             Strings = new Dictionary<string, string>(baseDict, StringComparer.Ordinal)
         };
 

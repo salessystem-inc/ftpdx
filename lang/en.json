@@ -2,7 +2,7 @@
   "code": "en",
   "name": "English",
   "author": "salessystem-inc",
-  "version": "1.2.2",
+  "version": "1.2.3",
   "strings": {
     "app.title": "FTPDX {0} — Lightweight Resilient Parallel FTP/FTPS Client",
     "app.about_title": "About FTPDX",
@@ -516,6 +516,8 @@
     "status.remote_dnd_ready": "Drop to upload into current remote folder: {0}",
     "log.elevated_dnd_hint": "[Info] Running elevated (Administrator); Windows UIPI may block drag-and-drop from a standard Explorer window. Launch FTPDX with normal user privileges for Explorer drag-and-drop.",
     "chmod.unknown_enter_explicit": "Unknown (enter mode explicitly)",
-    "msg.upload_confirm_same_dest_warn": "\n\n[Warning] {0} item(s) map to the same remote filename as another selected item (only the first item will be uploaded; conflicting item(s) from other folders will be reported as failed in the results)."
+    "msg.upload_confirm_same_dest_warn": "\n\n[Warning] {0} item(s) conflict on the same remote destination (only the first item will be uploaded; conflicting item(s) and their contents from other folders will NOT be uploaded and will be listed as failed):\n{1}",
+    "msg.upload_conflict_adopted_tag": "[Adopted]",
+    "msg.upload_conflict_skipped_tag": "[Conflict - Skipped]"
   }
 }

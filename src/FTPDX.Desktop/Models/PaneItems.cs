@@ -115,7 +115,7 @@ public sealed class FailedPaneItem
         DirectionTag = (source.Job.IsUpload ? "UP" : "DL") +
             (source.Job.Kind == TransferJobKind.DirectoryScan
                 ? "-DIR"
-                : (source.Job.Kind == TransferJobKind.UnsupportedRemoteEntry ? "-UNSUP" : ""));
+                : (source.Job.Kind == TransferJobKind.UnsupportedRemoteEntry ? "-UNSUP" : (source.Job.Kind == TransferJobKind.UploadConflict ? "-CONFLICT" : "")));
     }
 }
 
