@@ -6972,9 +6972,9 @@ public sealed class PlatformServicesTests : IDisposable
             },
             VerifyDirectSwapOutcomeAsync = (_, _, _) => Task.FromResult((false, true)),
             EnsureConnectedAsync = _ => Task.CompletedTask,
-            ConfirmOldStagedAsync = (_, _) => Task.FromResult(FtpTransferEngine.OldStageConfirmation.ConfirmedStaged),
+            ConfirmOldStagedAsync = (_, _) => Task.FromResult(OldStageConfirmation.ConfirmedStaged),
             DeleteOldAndVerifyGoneAsync = (_, _) => { events.Add("delete:old"); return Task.FromResult(true); },
-            TryRollbackOldAsync = (_, _, _) => Task.FromResult(FtpTransferEngine.RollbackOutcome.Restored),
+            TryRollbackOldAsync = (_, _, _) => Task.FromResult(RollbackOutcome.Restored),
             IsMainConfirmedPresentAsync = _ => Task.FromResult(true),
             TryDeleteTempWithReconnectAsync = _ => Task.FromResult(true),
             BackupStagedOldBeforeFinalSwapAsync = (stagedOld, liveSz, _) =>
@@ -6988,7 +6988,7 @@ public sealed class PlatformServicesTests : IDisposable
         var outcomeOk = await FtpTransferEngine.ExecuteSafeUploadCoreAsync(
             conn, "sess-p101-ok", localSrc, "/index.html", 16L, opsOk, null, _ => { }, CancellationToken.None);
 
-        Assert.Equal(FtpTransferEngine.SafeUploadOutcome.Completed, outcomeOk);
+        Assert.Equal(SafeUploadOutcome.Completed, outcomeOk);
         Assert.NotNull(capturedStagedPath);
         int idxStage = events.IndexOf("rename:main->old");
         int idxBackup = events.IndexOf("backup:staged_old:16");
@@ -7014,13 +7014,13 @@ public sealed class PlatformServicesTests : IDisposable
             },
             VerifyDirectSwapOutcomeAsync = (_, _, _) => Task.FromResult((false, true)),
             EnsureConnectedAsync = _ => Task.CompletedTask,
-            ConfirmOldStagedAsync = (_, _) => Task.FromResult(FtpTransferEngine.OldStageConfirmation.ConfirmedStaged),
+            ConfirmOldStagedAsync = (_, _) => Task.FromResult(OldStageConfirmation.ConfirmedStaged),
             DeleteOldAndVerifyGoneAsync = (_, _) => Task.FromResult(true),
             TryRollbackOldAsync = (_, _, _) =>
             {
                 rolledBack = true;
                 eventsFail.Add("rollback:old->main");
-                return Task.FromResult(FtpTransferEngine.RollbackOutcome.Restored);
+                return Task.FromResult(RollbackOutcome.Restored);
             },
             IsMainConfirmedPresentAsync = _ => Task.FromResult(true),
             TryDeleteTempWithReconnectAsync = _ => Task.FromResult(true),
@@ -7324,16 +7324,21 @@ public sealed class PlatformServicesTests : IDisposable
         var summary = new UploadBackupSummary(
             Enabled: true,
             SnapshotDirectory: snapDir,
-            FilesDirectory: filesDir,
-            ManifestPath: Path.Combine(snapDir, "manifest.json"),
             CheckedCount: 1,
             BackedUpCount: 1,
             NewFileCount: 0,
+            FailedCount: 0,
             TotalBytes: 16,
+            WasCanceled: false,
+            AuthFailed: false,
+            AbortedUpload: false,
+            AbortReason: null,
             Snapshots: snapshots,
+            ManifestPath: Path.Combine(snapDir, "manifest.json"),
+            FilesDirectory: filesDir,
             ManifestSyncRoot: new object(),
             UsedBackupLocalPaths: usedPaths,
-            DirectoryMapper: new FtpTransferEngine.RemoteDirectoryLocalPathMapper(filesDir));
+            DirectoryMapper: new RemoteDirectoryLocalPathMapper(filesDir));
 
         var conn = new FtpConnectionInfo("127.0.0.1", 21, "user", "pass", EncryptionOption.PlainFtp);
         var fakeClient = new FakeStagedBackupClient("CONTENT_C_16BYTE");
