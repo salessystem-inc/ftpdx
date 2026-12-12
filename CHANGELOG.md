@@ -1,3 +1,30 @@
+## [v1.2.4] - 2026-12-12 (公式アプリアイコン・タイトルバーアイコン・ヘルプ／バージョン情報ロゴ刷新 ＋ v1.2.3 徹底レビュー P1 3件・P2 4件 全 7 件修正)
+
+### Branding & UI Enhancements
+- **【公式アイコン・ロゴ全面反映（Windows / macOS / Linux / インストーラー）】(`assets/`, `FTPDX.csproj`, `installer/FTPDX.Setup.csproj`, `installer/SetupForm.cs`, `src/FTPDX.Desktop/FTPDX.Desktop.csproj`, `MainForm.cs`, `src/FTPDX.Desktop/MainWindow.cs`, `src/FTPDX.Desktop/DesktopDialogs.cs`, `packaging/macos/Info.plist`, `packaging/linux/ftpdx.desktop`, `.github/workflows/build-and-release.yml`)**:
+  - マルチ解像度 `assets/favicon.ico`（16〜256px）および `assets/logo_icon.png` / `logo_lightmode.png` / `logo_darkmode.png` を各実行ファイルへ埋め込みリソースとして組み込み。
+  - Windows 本体 EXE・セットアップ EXE のファイルアイコン（`<ApplicationIcon>`）、WinForms / Avalonia メインウィンドウおよび各子ダイアログのタイトルバーアイコン、macOS `.app` バンドルアイコン（`AppIcon.icns`）、Linux `.deb` / `.desktop` アイコン（`ftpdx.png`）をすべて公式アイコンへ統一。
+  - 「ヘルプ → バージョン情報」「ヘルプ → 使い方ガイド」をライト／ダークテーマに応じた公式 FTPDX ロゴ（`logo_lightmode.png` / `logo_darkmode.png`）＋テキスト表示の専用ダイアログへ刷新。
+
+### Security & Critical Fixes (P1: 全 3 件完了)
+- **【P1-01】アップロード最終サイズ確認・再退避中に他担当者が作成したファイル D が無確認上書きされる問題を解消 (`src/FTPDX.Core/FtpTransferEngine.cs`)**:
+  - `ExecuteSafeUploadCoreAsync` で `EnsureTempReadyBeforeSwapAsync` と再退避を先に完了し、最終リネーム（`RenameAsync(tempRemote, remotePath)`）の直前に `EnsureMainStillAbsentBeforeFinalSwapAsync` を実行する順序へ刷新。待機中に他担当者が配置した新ファイル D を確実に検知して `ManualReviewRequired` で保護停止。
+- **【P1-02】確認画面表示中に送信元を移動した際、「未送信」と表示された競合側が代替送信・再試行される問題を解消 (`src/FTPDX.Core/FtpTransferEngine.cs`)**:
+  - `PartitionApprovedUploadTopTargets()` を新設し、ローカル存在確認やフォルダ探索の前に確認画面と同一順序で最上位の同一宛先競合を事前確定。先頭が移動されても 2 番目以降を代替送信せず、除外側が移動→復元されても `TransferJobKind.UploadConflict` のまま維持。
+- **【P1-03】フォルダ探索中にキャンセルして一括再試行した際、競合除外側が送信される問題を解消 (`src/FTPDX.Core/FtpTransferEngine.cs`)**:
+  - `UploadPathsAsync` で探索開始前に `PartitionApprovedUploadTopTargets()` で除外側を分離するため、どの時点で中断・再試行しても再試行対象は承認済みの先頭項目のみに限定。
+
+### Fixed & Improved (P2: 全 4 件完了)
+- **【P2-01】バックアップ再取得中にサーバー上の一時ファイルが短縮・破損した場合に不完全な内容で公開される問題を解消 (`src/FTPDX.Core/FtpTransferEngine.cs`)**:
+  - 切替前の再退避（`BackupStagedOldBeforeFinalSwapAsync`）実行直後に `EnsureTempReadyBeforeSwapAsync` を再実行し、サイズ不一致時は切替を中止して `oldRemote -> remotePath` へ自動ロールバック。
+- **【P2-02】同名競合が 5 組以上ある場合に 5 組目以降が確認画面で省略される問題を修正 (`MainForm.cs`, `src/FTPDX.Desktop/MainWindow.cs`)**:
+  - Avalonia の確認画面および WinForms のスクロール可能確認ダイアログで `conflictDetails` の 8 件打ち切り（`.Take(8)`）を撤廃し、全競合組の採用側・未送信側を承認前に確認可能化。
+- **【P2-03】「失敗ファイルを一括再試行」後に、再送していない競合項目が失敗一覧から消える問題を修正 (`FtpTransferEngine.cs`, `MainForm.cs`, `src/FTPDX.Desktop/MainWindow.cs`)**:
+  - `MergePreservedNonRetryableAfterRetry()` を新設し、再試行から除外した `UploadConflict` / `UnsupportedRemoteEntry` 項目を再試行後の失敗一覧へ確実に合流保持。
+- **【P2-04】再帰 CHMOD の一時解除 (`SITE CHMOD`) にサーバーから直接 `421` が返った場合に未確認 0 件となる問題を修正 (`RemoteStorageClients.cs`, `FtpTransferEngine.cs`)**:
+  - `FtpRemoteStorageClient.SetPermissionsAsync` で `5xx` の明確な拒否のみを `RemoteProtocolRejectionException` とし、`421` 等の非 `5xx` 応答は結果不確定の `IOException` として送出（`IsFtpProtocolRejection` でも `421` を除外）。実状態再照会・復元、確認不能時の `UncertainCount` / `UncertainPaths` 計上を確実に発動。
+- **【自動回帰テスト拡充】P1-01・P1-02・P1-03・P2-01・P2-03・P2-04 を検証する 6 件の `[Fact]` テストを `PlatformServicesTests.cs` へ追加（計 505 実行ケース：3 OS Core 468 ケース ＋ Windows 37 ケース）**。
+
 ## [v1.2.3] - 2026-12-12 (v1.2.2 徹底レビュー P1 2件＋P2 5件 全 7 件修正＋CS8604 警告解消: 最終切替前・旧版削除前のローカル退避再検証、同名フォルダ一括送信の 2 番目以降完全除外、競合除外項目の一括再試行遮断、親階層自動遡及表示＆競合詳細常時表示、一時解除切断時の未確認計上、MLSD 502＋LIST 550 新規フォルダ対応＆MLST 通知時空 LIST -a フォールバック統一)
 
 ### Security & Critical Fixes (P1: 全 2 件完了)

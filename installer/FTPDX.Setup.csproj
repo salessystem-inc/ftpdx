@@ -6,10 +6,11 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <AssemblyName>FTPDX_Setup</AssemblyName>
+    <ApplicationIcon>..\assets\favicon.ico</ApplicationIcon>
     <RootNamespace>FTPDX.Setup</RootNamespace>
-    <Version>1.2.3</Version>
-    <AssemblyVersion>1.2.3.0</AssemblyVersion>
-    <FileVersion>1.2.3.0</FileVersion>
+    <Version>1.2.4</Version>
+    <AssemblyVersion>1.2.4.0</AssemblyVersion>
+    <FileVersion>1.2.4.0</FileVersion>
     <Product>FTPDX Setup</Product>
     <Authors>salessystem-inc</Authors>
     <Company>salessystem-inc</Company>
@@ -20,6 +21,11 @@
     <WarningsAsErrors>$(WarningsAsErrors);NU1903;NU1904</WarningsAsErrors>
     <TargetLatestRuntimePatch>true</TargetLatestRuntimePatch>
   </PropertyGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Include="..\assets\favicon.ico" LogicalName="FTPDX.Setup.assets.favicon.ico" />
+    <EmbeddedResource Include="..\assets\logo_icon.png" LogicalName="FTPDX.Setup.assets.logo_icon.png" />
+  </ItemGroup>
 
   <ItemGroup Condition="Exists('payload.zip')">
     <EmbeddedResource Include="payload.zip" LogicalName="FTPDX.Setup.payload.zip" />

@@ -95,7 +95,7 @@ jobs:
 
   # =========================================================================
   # Regular CI Jobs (main / PR / fork PR / unsigned manual dispatch)
-  # P2-02 (v1.2.3): Never touch production signing secrets, OIDC tokens, or
+  # P2-02 (v1.2.4): Never touch production signing secrets, OIDC tokens, or
   # REQUIRE_PRODUCTION_SIGNING so normal CI & fork PRs never fail due to
   # tag/environment-scoped signing credentials.
   # =========================================================================
@@ -243,6 +243,18 @@ jobs:
             cp -R "${PUB_DIR}/." "${APP_DIR}/Contents/MacOS/"
             cp ./packaging/macos/Info.plist "${APP_DIR}/Contents/Info.plist"
             cp ./LICENSE ./THIRD_PARTY_NOTICES.md ./README.txt ./README.en.txt "${APP_DIR}/Contents/Resources/"
+            if [[ -f ./assets/logo_icon.png ]]; then
+              ICONSET_DIR="${RUNNER_TEMP}/AppIcon_${ARCH}.iconset"
+              rm -rf "${ICONSET_DIR}"
+              mkdir -p "${ICONSET_DIR}"
+              for SZ in 16 32 128 256 512; do
+                sips -z "${SZ}" "${SZ}" ./assets/logo_icon.png --out "${ICONSET_DIR}/icon_${SZ}x${SZ}.png" >/dev/null
+                SZ2=$((SZ * 2))
+                sips -z "${SZ2}" "${SZ2}" ./assets/logo_icon.png --out "${ICONSET_DIR}/icon_${SZ}x${SZ}@2x.png" >/dev/null
+              done
+              iconutil -c icns "${ICONSET_DIR}" -o "${APP_DIR}/Contents/Resources/AppIcon.icns"
+              rm -rf "${ICONSET_DIR}"
+            fi
             chmod +x "${APP_DIR}/Contents/MacOS/FTPDX"
 
             ln -s /Applications "${STAGE_DIR}/Applications"
@@ -259,7 +271,7 @@ jobs:
 
   # =========================================================================
   # Protected Release Signing Jobs (v* tag push OR explicit workflow_dispatch enable_signing=true)
-  # P2-02 (v1.2.3): Bound strictly to protected GitHub Environment `release`
+  # P2-02 (v1.2.4): Bound strictly to protected GitHub Environment `release`
   # so signing secrets and Azure OIDC tokens are never exposed to PRs or main CI.
   # =========================================================================
   build-windows-release:
@@ -581,7 +593,7 @@ jobs:
           FORCE_MANUAL_SIGNING: ${{ github.event_name == 'workflow_dispatch' && inputs.enable_signing == true }}
         run: |
           set -euo pipefail
-          # P2-03 (v1.2.3): Require ALL 6 Apple signing + notarization secrets together before building any DMG.
+          # P2-03 (v1.2.4): Require ALL 6 Apple signing + notarization secrets together before building any DMG.
           # Partial configuration (e.g. Developer ID cert without notarization credentials) MUST abort immediately
           # so a signed-but-unnotarized DMG can never be created or published.
           MISSING=()
@@ -682,6 +694,18 @@ jobs:
             cp -R "${PUB_DIR}/." "${APP_DIR}/Contents/MacOS/"
             cp ./packaging/macos/Info.plist "${APP_DIR}/Contents/Info.plist"
             cp ./LICENSE ./THIRD_PARTY_NOTICES.md ./README.txt ./README.en.txt "${APP_DIR}/Contents/Resources/"
+            if [[ -f ./assets/logo_icon.png ]]; then
+              ICONSET_DIR="${RUNNER_TEMP}/AppIcon_${ARCH}.iconset"
+              rm -rf "${ICONSET_DIR}"
+              mkdir -p "${ICONSET_DIR}"
+              for SZ in 16 32 128 256 512; do
+                sips -z "${SZ}" "${SZ}" ./assets/logo_icon.png --out "${ICONSET_DIR}/icon_${SZ}x${SZ}.png" >/dev/null
+                SZ2=$((SZ * 2))
+                sips -z "${SZ2}" "${SZ2}" ./assets/logo_icon.png --out "${ICONSET_DIR}/icon_${SZ}x${SZ}@2x.png" >/dev/null
+              done
+              iconutil -c icns "${ICONSET_DIR}" -o "${APP_DIR}/Contents/Resources/AppIcon.icns"
+              rm -rf "${ICONSET_DIR}"
+            fi
             chmod +x "${APP_DIR}/Contents/MacOS/FTPDX"
 
             if [[ "${MAC_SIGN_MODE}" == "signed_notarized" ]]; then
@@ -768,6 +792,7 @@ jobs:
           mkdir -p ./stage-linux-tar/ftpdx
           cp -R ./dist-linux-x64/. ./stage-linux-tar/ftpdx/
           cp ./LICENSE ./THIRD_PARTY_NOTICES.md ./README.txt ./README.en.txt ./packaging/linux/ftpdx.desktop ./stage-linux-tar/ftpdx/
+          cp ./assets/logo_icon.png ./stage-linux-tar/ftpdx/ftpdx.png
           tar -czf ./release-assets/FTPDX-linux-x64.tar.gz -C ./stage-linux-tar ftpdx
 
           # 2. Debian / Ubuntu .deb package with complete runtime + libsecret-tools Depends (P2-05)
@@ -776,14 +801,19 @@ jobs:
           mkdir -p ./stage-linux-deb/opt/ftpdx
           mkdir -p ./stage-linux-deb/usr/bin
           mkdir -p ./stage-linux-deb/usr/share/applications
+          mkdir -p ./stage-linux-deb/usr/share/icons/hicolor/256x256/apps
+          mkdir -p ./stage-linux-deb/usr/share/pixmaps
           cp -R ./dist-linux-x64/. ./stage-linux-deb/opt/ftpdx/
           cp ./LICENSE ./THIRD_PARTY_NOTICES.md ./README.txt ./README.en.txt ./stage-linux-deb/opt/ftpdx/
+          cp ./assets/logo_icon.png ./stage-linux-deb/opt/ftpdx/ftpdx.png
+          cp ./assets/logo_icon.png ./stage-linux-deb/usr/share/icons/hicolor/256x256/apps/ftpdx.png
+          cp ./assets/logo_icon.png ./stage-linux-deb/usr/share/pixmaps/ftpdx.png
           ln -s /opt/ftpdx/FTPDX ./stage-linux-deb/usr/bin/ftpdx
           cp ./packaging/linux/ftpdx.desktop ./stage-linux-deb/usr/share/applications/ftpdx.desktop
 
           printf '%s\n' \
             'Package: ftpdx' \
-            'Version: 1.2.3' \
+            'Version: 1.2.4' \
             'Section: net' \
             'Priority: optional' \
             'Architecture: amd64' \

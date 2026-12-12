@@ -102,6 +102,26 @@ internal static class SetupVisuals
     public static Bitmap CreateBrandEmblem(bool uninstallMode, int size = 48)
     {
         int dim = Math.Clamp(size, 24, 144);
+        if (!uninstallMode)
+        {
+            try
+            {
+                using var s = typeof(SetupVisuals).Assembly.GetManifestResourceStream("FTPDX.Setup.assets.logo_icon.png");
+                if (s != null)
+                {
+                    using var src = Image.FromStream(s);
+                    var embeddedBmp = new Bitmap(dim, dim);
+                    using var eg = Graphics.FromImage(embeddedBmp);
+                    eg.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                    eg.SmoothingMode = SmoothingMode.AntiAlias;
+                    eg.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                    eg.Clear(Color.Transparent);
+                    eg.DrawImage(src, 0, 0, dim, dim);
+                    return embeddedBmp;
+                }
+            }
+            catch { }
+        }
         var bmp = new Bitmap(dim, dim);
         using var g = Graphics.FromImage(bmp);
         g.SmoothingMode = SmoothingMode.AntiAlias;
@@ -286,6 +306,15 @@ internal static class SetupVisuals
 
     public static Icon CreateWindowIcon(bool uninstallMode)
     {
+        if (!uninstallMode)
+        {
+            try
+            {
+                using var s = typeof(SetupVisuals).Assembly.GetManifestResourceStream("FTPDX.Setup.assets.favicon.ico");
+                if (s != null) return new Icon(s);
+            }
+            catch { }
+        }
         using var bmp = CreateBrandEmblem(uninstallMode, 32);
         IntPtr hIcon = bmp.GetHicon();
         try

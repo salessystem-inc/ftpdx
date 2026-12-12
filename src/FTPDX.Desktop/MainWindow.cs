@@ -24,7 +24,7 @@ namespace FTPDX.Desktop;
 
 public sealed class MainWindow : Window
 {
-    private const string AppVersion = "1.2.3";
+    private const string AppVersion = "1.2.4";
 
     private readonly FtpTransferEngine _engine = new();
     private readonly AppSettings _settings;
@@ -225,6 +225,8 @@ public sealed class MainWindow : Window
         MinWidth = 960;
         MinHeight = 620;
         WindowStartupLocation = WindowStartupLocation.CenterScreen;
+        var appIcon = DesktopBranding.LoadWindowIcon();
+        if (appIcon != null) Icon = appIcon;
 
         _engine.ConnectionStateChanged += state => Dispatcher.UIThread.Post(() => UpdateConnectionBadge(state));
 
@@ -365,8 +367,8 @@ public sealed class MainWindow : Window
         mView.Items.Add(MakeMenuItem("menu.view.clear_log", ClearLog));
 
         var mHelp = new MenuItem { Header = CleanMnemonic(T("menu.help")) };
-        mHelp.Items.Add(MakeMenuItem("menu.help.guide", async () => await DesktopDialogs.ShowMessageAsync(this, T("help.title"), T("help.body"), _theme)));
-        mHelp.Items.Add(MakeMenuItem("menu.help.about", async () => await DesktopDialogs.ShowMessageAsync(this, T("app.about_title"), T("app.about_body", $"v{AppVersion}"), _theme)));
+        mHelp.Items.Add(MakeMenuItem("menu.help.guide", async () => await DesktopDialogs.ShowBrandedInfoDialogAsync(this, T("help.title"), T("help.body"), _theme, width: 620, height: 460)));
+        mHelp.Items.Add(MakeMenuItem("menu.help.about", async () => await DesktopDialogs.ShowBrandedInfoDialogAsync(this, T("app.about_title"), T("app.about_body", $"v{AppVersion}"), _theme, width: 540, height: 340)));
 
         menu.Items.Add(mConn);
         menu.Items.Add(mCmd);
@@ -2258,8 +2260,8 @@ public sealed class MainWindow : Window
         if (displayItems.Length > 8) targetListPreview += $"\n  ... (+{displayItems.Length - 8})";
         if (sameDestConflicts > 0)
         {
-            string detailBlock = string.Join("\n", conflictDetails.Take(8));
-            if (conflictDetails.Length > 8) detailBlock += $"\n  ... (+{conflictDetails.Length - 8})";
+            // P2-02 (v1.2.4): スクロール可能な確認ダイアログへ全競合組（採用側・未送信側）を省略せず表示
+            string detailBlock = string.Join("\n", conflictDetails);
             targetListPreview += T("msg.upload_confirm_same_dest_warn", sameDestConflicts, detailBlock);
         }
         if (!await DesktopDialogs.ShowConfirmAsync(this, T("action.upload"), $"{_engine.ActiveConnectionDisplay} {confirmedRemoteTarget}\n\n{targetListPreview}", _theme))
@@ -2450,6 +2452,7 @@ public sealed class MainWindow : Window
     private async Task RetryFailedAsync()
     {
         if (!CanStartRemoteTransferOrMutation()) return;
+        var preservedNonRetryable = _failedItems.Where(f => f.Job.Kind is TransferJobKind.UnsupportedRemoteEntry or TransferJobKind.UploadConflict).ToList();
         var retryable = _failedItems.Where(f => f.Job.Kind is not (TransferJobKind.UnsupportedRemoteEntry or TransferJobKind.UploadConflict)).ToList();
         if (retryable.Count == 0) return;
 
@@ -2500,6 +2503,11 @@ public sealed class MainWindow : Window
                 remoteBaseForManifest: retryRemoteBase,
                 confirmUnknownTargetsAsync: ConfirmResolvedUnknownTargetsOnUiAsync,
                 remoteArchiveConfig: archiveCfg);
+            if (preservedNonRetryable.Count > 0)
+            {
+                var mergedFailures = FtpTransferEngine.MergePreservedNonRetryableAfterRetry(preservedNonRetryable, res.Failures);
+                res = res with { Failures = mergedFailures };
+            }
             ApplyTransferResult(res);
             await RefreshAllAsync();
         });

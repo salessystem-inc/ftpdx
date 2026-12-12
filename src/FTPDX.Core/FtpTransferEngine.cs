@@ -6352,7 +6352,13 @@ public class FtpTransferEngine : IAsyncDisposable
     internal static bool IsFtpProtocolRejection(Exception ex)
     {
         if (FindRemoteAuthenticationException(ex) != null) return true;
-        if (FindRemoteProtocolRejectionException(ex) != null) return true;
+        var rej = FindRemoteProtocolRejectionException(ex);
+        if (rej != null)
+        {
+            // P2-04 (v1.2.4): FTP 421 (サービス終了・制御接続切断) は一時障害／適用不確定であり確定拒否ではない
+            if (string.Equals(rej.StatusCode?.Trim(), "421", StringComparison.Ordinal)) return false;
+            return true;
+        }
         var ftpEx = FindFtpCommandException(ex);
         return ftpEx != null && !string.IsNullOrWhiteSpace(ftpEx.CompletionCode) && ftpEx.CompletionCode.StartsWith('5');
     }
@@ -8570,6 +8576,70 @@ public class FtpTransferEngine : IAsyncDisposable
     /// 同一のリモート先パス（例: /site/assets）へ競合する場合、確認画面の予告どおり先頭項目のみを採用し、
     /// 2 番目以降のフォルダ配下は一切列挙・送信せず TransferJobKind.UploadConflict として記録する。
     /// </summary>
+    /// <summary>
+    /// P1-02 / P1-03 (v1.2.4): 確認画面の採用順 (FormatUploadConfirmDisplayItems) と完全に一致する順序で、
+    /// ローカル存在確認やフォルダ探索を始める「前」に最上位の同一宛先競合を事前確定する。
+    /// ・先頭項目のみを AdoptedTargets へ残し、2 番目以降の同名ファイル／フォルダは即座に TransferJobKind.UploadConflict へ分離する。
+    /// ・これにより、確認画面表示中に先頭／除外側が移動されても除外側が代替送信・再試行されることを構造的に防止し、
+    ///   探索中のどのタイミングでキャンセルしても再試行リストへ除外側が混入しない。
+    /// </summary>
+    internal static (List<LocalSelectionTarget> AdoptedTargets, List<FailedTransferItem> ConflictErrors) PartitionApprovedUploadTopTargets(
+        IReadOnlyList<LocalSelectionTarget> rawTargets,
+        string remoteBaseDir,
+        string siteKey,
+        FtpConnectionInfo? connInfo,
+        string sessionId,
+        Action<string>? log = null)
+    {
+        var adopted = new List<LocalSelectionTarget>();
+        var conflictErrors = new List<FailedTransferItem>();
+        var seenTopDest = new Dictionary<string, string>(StringComparer.Ordinal);
+        string cleanRemoteBase = ValidateExactRemotePath(remoteBaseDir).TrimEnd('/');
+
+        foreach (var t in rawTargets)
+        {
+            if (string.IsNullOrWhiteSpace(t.LocalPath)) continue;
+            string noTrailSep = t.LocalPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            string leaf = Path.GetFileName(noTrailSep);
+            if (string.IsNullOrEmpty(leaf))
+            {
+                adopted.Add(t);
+                continue;
+            }
+            string remDest = $"{cleanRemoteBase}/{leaf}";
+            if (seenTopDest.TryGetValue(remDest, out string? existingLocal))
+            {
+                if (AreSameLocalSourcePath(existingLocal, t.LocalPath))
+                {
+                    continue;
+                }
+                string kindLabel = t.IsDirectory ? "同名フォルダ" : "同名ファイル";
+                string msg = $"同じアップロード先 ({remDest}) へ別場所の{kindLabel}が競合したため、先頭項目のみを採用し送信しませんでした（採用済み: {existingLocal} / 未送信: {t.LocalPath}）";
+                log?.Invoke($"[同一宛先衝突] {msg}");
+                long sz = 0;
+                if (!t.IsDirectory)
+                {
+                    try { if (File.Exists(t.LocalPath)) sz = new FileInfo(t.LocalPath).Length; } catch { }
+                }
+                conflictErrors.Add(new FailedTransferItem(
+                    new TransferJob(remDest, t.LocalPath, Math.Max(0, sz), true, TransferJobKind.UploadConflict, t.IsDirectory ? t.LocalPath : (Path.GetDirectoryName(t.LocalPath) ?? "")),
+                    msg,
+                    DateTime.Now,
+                    siteKey,
+                    connInfo?.Host ?? "",
+                    connInfo?.Port ?? 0,
+                    connInfo?.User ?? "",
+                    sessionId));
+                continue;
+            }
+
+            seenTopDest[remDest] = t.LocalPath;
+            adopted.Add(t);
+        }
+
+        return (adopted, conflictErrors);
+    }
+
     private static bool TryRegisterTopLevelUploadDestinationOrRecordConflict(
         Dictionary<string, string> seenTopLevelRemoteToLocal,
         string remoteDest,
@@ -8998,16 +9068,18 @@ public class FtpTransferEngine : IAsyncDisposable
         FtpConnectionInfo? activeConn = null,
         string activeSessionId = "")
     {
-        var targetList = DeduplicateLocalSelectionTargets(localTargets);
+        var dedupedTargets = DeduplicateLocalSelectionTargets(localTargets);
         return Task.Run(() =>
         {
-            var topEntries = new List<PreviewTopEntry>();
-            var allJobs = new List<TransferJob>();
-            var scanErrors = new List<FailedTransferItem>();
-            var seenRemoteToLocal = new Dictionary<string, string>(StringComparer.Ordinal);
-            var seenTopLevelRemoteToLocal = new Dictionary<string, string>(StringComparer.Ordinal);
             string siteKey = activeConn == null ? "" : BuildSiteKey(activeConn);
             string cleanRemoteBase = ValidateExactRemotePath(remoteBaseDir).TrimEnd('/');
+            var (targetList, preConflicts) = PartitionApprovedUploadTopTargets(
+                dedupedTargets, cleanRemoteBase, siteKey, activeConn, activeSessionId);
+            var topEntries = new List<PreviewTopEntry>();
+            var allJobs = new List<TransferJob>();
+            var scanErrors = new List<FailedTransferItem>(preConflicts);
+            var seenRemoteToLocal = new Dictionary<string, string>(StringComparer.Ordinal);
+            var seenTopLevelRemoteToLocal = new Dictionary<string, string>(StringComparer.Ordinal);
 
             try
             {
@@ -10125,13 +10197,17 @@ public class FtpTransferEngine : IAsyncDisposable
         string sessionId = _activeSessionId;
         string siteKey = BuildSiteKey(connInfoSnapshot);
 
-        var rawTargets = DeduplicateLocalSelectionTargets(localTargets);
+        var dedupedRawTargets = DeduplicateLocalSelectionTargets(localTargets);
+        string preCleanRemoteBase = ValidateExactRemotePath(remoteBaseDir).TrimEnd('/');
+        // P1-02 / P1-03 (v1.2.4): 探索・存在確認・キャンセルの前に最上位の同一宛先競合を確定分離し、
+        // 除外側が代替送信や探索キャンセル後の再試行へ混入することを構造的に根絶する。
+        var (rawTargets, preTopConflicts) = PartitionApprovedUploadTopTargets(
+            dedupedRawTargets, preCleanRemoteBase, siteKey, connInfoSnapshot, sessionId, log);
 
         // P2-06: 種類不明(IsTypeUnknown)のドラッグ＆ドロップ対象は、送信範囲が確定した段階で明示承認を取得してから探索へ進める
-        var preDeferredErrors = new List<FailedTransferItem>();
+        var preDeferredErrors = new List<FailedTransferItem>(preTopConflicts);
         var targetList = new List<LocalSelectionTarget>();
         var unknownEntries = new List<(string LocalPath, string RemotePath)>();
-        string preCleanRemoteBase = ValidateExactRemotePath(remoteBaseDir).TrimEnd('/');
         foreach (var t in rawTargets)
         {
             if (t.IsTypeUnknown)
@@ -10171,7 +10247,7 @@ public class FtpTransferEngine : IAsyncDisposable
                         new TransferJob(remTarget, remP, 0, true, cancelKind, cancelKind == TransferJobKind.DirectoryScan ? remP : (Path.GetDirectoryName(remP) ?? "")),
                         "ローカル探索キャンセルにより未実行", DateTime.Now, siteKey, connInfoSnapshot.Host, connInfoSnapshot.Port, connInfoSnapshot.User, sessionId, IsCanceledIncomplete: true);
                 }).ToList();
-                return new TransferResult(0, 0, 0, WasCanceled: true, AuthFailed: false, new List<FailedTransferItem>(), CanceledCount: canceledAll.Count, ScanErrorCount: 0, CanceledItems: canceledAll);
+                return new TransferResult(0, 0, preDeferredErrors.Count, WasCanceled: true, AuthFailed: false, preDeferredErrors, CanceledCount: canceledAll.Count, ScanErrorCount: preDeferredErrors.Count, CanceledItems: canceledAll);
             }
         }
         var (uniqueJobs, scanErrors, scanCanceled, scanCanceledItems) = await Task.Run(() =>
@@ -10471,6 +10547,37 @@ public class FtpTransferEngine : IAsyncDisposable
     /// P2-01 (v0.9.4): 未対応リモート項目(UnsupportedRemoteEntry)を通常のファイル／フォルダ再探索対象から
     /// 厳密に分離し、再試行時のパス正規化(例: /data// -> /data)による別フォルダへの誤再探索を完全に防止する。
     /// </summary>
+    /// <summary>
+    /// P2-03 (v1.2.4): 一括再試行の完了後、再送対象から除外して保持していた非再試行項目
+    /// （UploadConflict / UnsupportedRemoteEntry）を再試行結果の失敗・キャンセル一覧へ確実に合流保持する。
+    /// </summary>
+    public static List<FailedTransferItem> MergePreservedNonRetryableAfterRetry(
+        IReadOnlyList<FailedTransferItem> preservedNonRetryable,
+        IReadOnlyList<FailedTransferItem>? retryFailures,
+        IReadOnlyList<FailedTransferItem>? retryCanceledItems = null)
+    {
+        var merged = new List<FailedTransferItem>();
+        var seen = new HashSet<(string Remote, string Local, TransferJobKind Kind)>();
+
+        void AddUnique(IEnumerable<FailedTransferItem>? items)
+        {
+            if (items == null) return;
+            foreach (var it in items)
+            {
+                var key = (it.Job.RemotePath ?? "", it.Job.LocalPath ?? "", it.Job.Kind);
+                if (seen.Add(key))
+                {
+                    merged.Add(it);
+                }
+            }
+        }
+
+        AddUnique(retryFailures);
+        AddUnique(retryCanceledItems);
+        AddUnique(preservedNonRetryable);
+        return merged;
+    }
+
     internal static (List<FailedTransferItem> FileItems, List<FailedTransferItem> DirScanItems, List<FailedTransferItem> UnsupportedItems) PartitionRetryItemsWithUnsupported(
         IReadOnlyList<FailedTransferItem> itemsToRetry)
     {
@@ -12822,49 +12929,50 @@ public class FtpTransferEngine : IAsyncDisposable
                     }
                 }
 
-                // P1-02 / P2-04: 旧ファイル退避の有無(stagedOldConfirmed)にかかわらず、TEMP -> MAIN の最終リネーム直前に必ず
-                // 1) MAINが引き続き不存在(NotFound)であることを確認（再出現・ディレクトリ衝突・確認不能時は上書き禁止で保護停止）
-                // 2) 一時ファイルの種類・存在・サイズを再検証（旧ファイル退避済みの場合は安全ロールバックへ接続、未退避の場合は安全停止）
-                var mainBeforeFinalSwap = await ops.CheckMainExistsAsync(remotePath, ct);
-                if (mainBeforeFinalSwap != RemoteFileExistence.NotFound)
+                async Task EnsureMainStillAbsentBeforeFinalSwapAsync(string checkLabel)
                 {
+                    var mainState = await ops.CheckMainExistsAsync(remotePath, ct);
+                    if (mainState == RemoteFileExistence.NotFound) return;
+
                     if (stagedOldConfirmed)
                     {
                         journal.State = UploadJournalState.ManualReviewRequired;
-                        journal.Note = $"旧ファイル退避後の最終切替直前に本ファイルパスで予期しない状態({mainBeforeFinalSwap})を検出したため、上書き・強制ロールバックを行わず全候補(MAIN/OLD/TEMP)を保護しました。";
+                        journal.Note = $"旧ファイル退避後の{checkLabel}直前に本ファイルパスで予期しない状態({mainState})を検出したため、上書き・強制ロールバックを行わず全候補(MAIN/OLD/TEMP)を保護しました。";
                         UploadRecoveryJournal.UpsertStrict(journal);
-                        log($"[要手動確認] 最終切替直前に本ファイルパスの変化を検知したため保護停止しました ({mainBeforeFinalSwap}): {remotePath}");
+                        log($"[要手動確認] {checkLabel}直前に本ファイルパスの変化を検知したため保護停止しました ({mainState}): {remotePath}");
                         throw new NonRetryableTransferException(
                             SafeUploadOutcome.CommitStateUnknown,
-                            $"旧ファイル退避後の最終切替直前に本ファイルパスで予期しない状態({mainBeforeFinalSwap})を検出したため、全候補を保護して停止しました: {remotePath}");
+                            $"旧ファイル退避後の{checkLabel}直前に本ファイルパスで予期しない状態({mainState})を検出したため、全候補を保護して停止しました: {remotePath}");
                     }
 
-                    if (mainBeforeFinalSwap == RemoteFileExistence.DirectoryConflict)
+                    if (mainState == RemoteFileExistence.DirectoryConflict)
                     {
                         explicitUserAbort = true;
                         journal.State = UploadJournalState.TempUploaded;
                         UploadRecoveryJournal.UpsertStrict(journal);
                         throw new NonRetryableTransferException(
                             SafeUploadOutcome.RecoveryRequired,
-                            $"最終切替直前にアップロード先で同名ディレクトリを検出したため切替を中止しました: {remotePath}");
+                            $"{checkLabel}直前にアップロード先で同名ディレクトリを検出したため切替を中止しました: {remotePath}");
                     }
 
                     journal.State = UploadJournalState.ManualReviewRequired;
-                    journal.Note = $"最終切替直前に本ファイルパスで予期しない状態({mainBeforeFinalSwap})を検出したため、無確認上書きを行わず保護停止しました。";
+                    journal.Note = $"{checkLabel}直前に本ファイルパスで予期しない状態({mainState})を検出したため、無確認上書きを行わず保護停止しました。";
                     UploadRecoveryJournal.UpsertStrict(journal);
-                    log($"[要手動確認] 最終切替直前に本ファイルパスの変化を検知したため保護停止しました ({mainBeforeFinalSwap}): {remotePath}");
+                    log($"[要手動確認] {checkLabel}直前に本ファイルパスの変化を検知したため保護停止しました ({mainState}): {remotePath}");
                     throw new NonRetryableTransferException(
-                        mainBeforeFinalSwap == RemoteFileExistence.Exists
+                        mainState == RemoteFileExistence.Exists
                             ? SafeUploadOutcome.RecoveryRequired
                             : SafeUploadOutcome.CommitStateUnknown,
-                        $"最終切替直前に本ファイルパスで予期しない状態({mainBeforeFinalSwap})を検出したため、切替を中止して保護しました: {remotePath}");
+                        $"{checkLabel}直前に本ファイルパスで予期しない状態({mainState})を検出したため、切替を中止して保護しました: {remotePath}");
                 }
 
+                // P1-01 / P2-01 (v1.2.4):
+                // 1) まず一時ファイルの種類・サイズを検証（異常時は自動ロールバックへ接続）
+                // 2) ローカル退避ファイルが改変・消失していれば oldRemote から再退避し、再退避中の一時ファイル変化も再検証 (P2-01)
+                // 3) すべてのネットワーク検証が終わった「直後（RenameAsync 直前）」に MAIN の不在を最終確認し、
+                //    サイズ確認や再退避の待機中に他担当者が作成した新ファイル D の無確認上書きを防止する (P1-01)
                 await EnsureTempReadyBeforeSwapAsync("最終切替", allowRollbackOnFailure: stagedOldConfirmed);
 
-                // P1-01 (v1.2.3): 最終存在確認 (CheckMainExistsAsync) や一時ファイル検証の待機中に
-                // ローカル退避ファイルが変更・削除されていた場合、切替前に隔離済み oldRemote から確実に再退避する。
-                // 再退避に失敗した場合は catch ブロックで oldRemote -> remotePath へ自動ロールバックし旧版を保護する。
                 if (stagedOldConfirmed &&
                     ops.BackupStagedOldBeforeFinalSwapAsync != null &&
                     ops.VerifyLocalBackupStillIntactBeforeSwap != null &&
@@ -12876,6 +12984,26 @@ public class FtpTransferEngine : IAsyncDisposable
                     {
                         throw new IOException($"最終切替直前のローカルバックアップ整合確認に失敗したため切替を中止しました: {remotePath}");
                     }
+                    // P2-01 (v1.2.4): 再退避の間に一時ファイルが短縮・破損していないか切替前に再検証
+                    await EnsureTempReadyBeforeSwapAsync("再退避後・最終切替", allowRollbackOnFailure: stagedOldConfirmed);
+                }
+
+                await EnsureMainStillAbsentBeforeFinalSwapAsync("最終切替");
+
+                // 最終不在確認の応答待ち中にローカル控えが消失・改変された場合も再度保護（その直後に一時ファイル＋MAIN も再確認）
+                if (stagedOldConfirmed &&
+                    ops.BackupStagedOldBeforeFinalSwapAsync != null &&
+                    ops.VerifyLocalBackupStillIntactBeforeSwap != null &&
+                    !ops.VerifyLocalBackupStillIntactBeforeSwap())
+                {
+                    log($"[最終切替前バックアップ再検証] 本ファイル不在確認の待機中にローカル退避ファイルの変更または消失を検知したため再退避します: {remotePath}");
+                    await ops.BackupStagedOldBeforeFinalSwapAsync(oldRemote, journal.OriginalSize, ct);
+                    if (!ops.VerifyLocalBackupStillIntactBeforeSwap())
+                    {
+                        throw new IOException($"最終切替直前のローカルバックアップ整合確認に失敗したため切替を中止しました: {remotePath}");
+                    }
+                    await EnsureTempReadyBeforeSwapAsync("再退避後・最終切替", allowRollbackOnFailure: stagedOldConfirmed);
+                    await EnsureMainStillAbsentBeforeFinalSwapAsync("再退避後・最終切替");
                 }
 
                 if (preserveOldOnServer && !stagedOldConfirmed && journal.State == UploadJournalState.TempUploaded)

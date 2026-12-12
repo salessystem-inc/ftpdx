@@ -12,6 +12,7 @@ using Avalonia.Controls.Primitives;
 using Avalonia.Controls.Templates;
 using Avalonia.Layout;
 using Avalonia.Media;
+using Avalonia.Media.Imaging;
 using Avalonia.Platform.Storage;
 
 namespace FTPDX.Desktop;
@@ -30,13 +31,44 @@ internal sealed record IniImportDialogOptions(bool ReplaceAll, bool IncludeGroup
 internal sealed record IniExportDialogOptions(bool IncludePasswords, string MasterPassword, bool AllowDefaultWeakKey);
 internal sealed record PreviewJobDisplayRow(string Action, string Src, string Dst, string Size);
 
+internal static class DesktopBranding
+{
+    public static WindowIcon? LoadWindowIcon()
+    {
+        try
+        {
+            var asm = typeof(DesktopBranding).Assembly;
+            using var s = asm.GetManifestResourceStream("FTPDX.Desktop.assets.logo_icon.png")
+                       ?? asm.GetManifestResourceStream("FTPDX.Desktop.assets.favicon.ico");
+            if (s != null) return new WindowIcon(s);
+        }
+        catch { }
+        return null;
+    }
+
+    public static Bitmap? LoadLogoBitmap(bool isDark)
+    {
+        string resName = isDark
+            ? "FTPDX.Desktop.assets.logo_darkmode.png"
+            : "FTPDX.Desktop.assets.logo_lightmode.png";
+        try
+        {
+            using var s = typeof(DesktopBranding).Assembly.GetManifestResourceStream(resName);
+            if (s != null) return new Bitmap(s);
+        }
+        catch { }
+        return null;
+    }
+}
+
 internal static class DesktopDialogs
 {
     private static string T(string key) => LocalizationManager.T(key);
     private static string T(string key, params object[] args) => LocalizationManager.T(key, args);
 
     private static Window CreateBaseDialog(string title, double width, double height, DesktopTheme theme, bool resizable = false)
-        => new()
+    {
+        var w = new Window
         {
             Title = title,
             Width = width,
@@ -48,6 +80,10 @@ internal static class DesktopDialogs
             Background = theme.BgPanel,
             Foreground = theme.TextPrimary
         };
+        var icon = DesktopBranding.LoadWindowIcon();
+        if (icon != null) w.Icon = icon;
+        return w;
+    }
 
     private static Button MakeButton(string text, DesktopTheme theme, IBrush? accent = null, double minWidth = 88)
     {
@@ -60,6 +96,53 @@ internal static class DesktopDialogs
         };
         theme.StyleButton(btn, accent);
         return btn;
+    }
+
+    public static async Task ShowBrandedInfoDialogAsync(Window owner, string title, string message, DesktopTheme theme, double width = 560, double height = 360)
+    {
+        using var logoBmp = DesktopBranding.LoadLogoBitmap(theme.IsDark);
+        var dlg = CreateBaseDialog(title, width, height, theme, resizable: true);
+        var root = new DockPanel { Margin = new Thickness(18) };
+
+        if (logoBmp != null)
+        {
+            var logoImg = new Image
+            {
+                Source = logoBmp,
+                Height = 48,
+                Stretch = Stretch.Uniform,
+                HorizontalAlignment = HorizontalAlignment.Left,
+                Margin = new Thickness(0, 0, 0, 12)
+            };
+            DockPanel.SetDock(logoImg, Dock.Top);
+            root.Children.Add(logoImg);
+        }
+
+        var btnPanel = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            HorizontalAlignment = HorizontalAlignment.Right,
+            Spacing = 8,
+            Margin = new Thickness(0, 12, 0, 0)
+        };
+        var btnOk = MakeButton(T("common.ok"), theme, theme.AccentPrimary);
+        btnOk.Click += (_, _) => dlg.Close(true);
+        btnPanel.Children.Add(btnOk);
+        DockPanel.SetDock(btnPanel, Dock.Bottom);
+        root.Children.Add(btnPanel);
+
+        var scroll = new ScrollViewer
+        {
+            Content = new SelectableTextBlock
+            {
+                Text = message,
+                TextWrapping = TextWrapping.Wrap,
+                Foreground = theme.TextPrimary
+            }
+        };
+        root.Children.Add(scroll);
+        dlg.Content = root;
+        await dlg.ShowDialog<bool>(owner);
     }
 
     public static async Task ShowMessageAsync(Window owner, string title, string message, DesktopTheme theme, bool isError = false)

@@ -1,3 +1,20 @@
+## [v1.2.4] - 2026-12-12 (Official App/Title-Bar Icons & Branded Help/About Dialogs + All 3 P1 & 4 P2 v1.2.3 Review Fixes)
+
+### Branding & UI Enhancements
+- **[Official App Icons & Logos across Windows / macOS / Linux / Installer]** Embedded multi-resolution `assets/favicon.ico` (16–256px) and `logo_icon.png` / `logo_lightmode.png` / `logo_darkmode.png` across `FTPDX.csproj`, `installer/FTPDX.Setup.csproj`, and `src/FTPDX.Desktop/FTPDX.Desktop.csproj`. Set EXE icons, main/dialog title-bar icons, macOS `AppIcon.icns`, and Linux `ftpdx.png` desktop icons, and replaced plain About / Quick Help dialogs with themed branded dialogs displaying the light/dark FTPDX logo + text.
+
+### Security & Critical Fixes (P1: All 3 Resolved)
+- **[P1-01] Protected concurrent writes (`D`) created during final temp-size check or backup re-fetch (`FtpTransferEngine.cs`)**: Reordered `ExecuteSafeUploadCoreAsync` so `EnsureTempReadyBeforeSwapAsync` and any backup re-fetch complete before the final `EnsureMainStillAbsentBeforeFinalSwapAsync` check immediately preceding `RenameAsync(tempRemote, remotePath)`.
+- **[P1-02] Prevented excluded conflicting items from replacing a moved primary item (`FtpTransferEngine.cs`)**: Added `PartitionApprovedUploadTopTargets()` upfront before filesystem existence checks in `BuildUploadPreviewAsync` and `UploadPathsAsync` so conflict exclusions (`TransferJobKind.UploadConflict`) stay locked even if either item is moved during confirmation.
+- **[P1-03] Prevented scan cancellation + batch retry from uploading excluded conflicting items (`FtpTransferEngine.cs`)**: Pre-partitioning top-level conflicts before scan guarantees canceled items only come from approved primary targets.
+
+### Fixed & Improved (P2: All 4 Resolved)
+- **[P2-01] Re-verified temp file size after pre-swap backup re-fetch (`FtpTransferEngine.cs`)**: Re-ran `EnsureTempReadyBeforeSwapAsync` after `BackupStagedOldBeforeFinalSwapAsync` so mid-refetch temp truncation triggers automatic rollback instead of publishing truncated content.
+- **[P2-02] Removed `.Take(8)` cap on upload conflict details (`MainForm.cs`, `MainWindow.cs`)**: Displayed all conflict pairs in scrollable confirmation dialogs when 5+ conflicts occur.
+- **[P2-03] Preserved non-retryable conflict/unsupported rows in the Failed list after batch retry (`FtpTransferEngine.cs`, `MainForm.cs`, `MainWindow.cs`)**: Added `MergePreservedNonRetryableAfterRetry()`.
+- **[P2-04] Treated direct FTP `421` replies on `SITE CHMOD` as uncertain (`IOException`) rather than definite rejections (`RemoteStorageClients.cs`, `FtpTransferEngine.cs`)**: Ensured post-421 live verification, restoration, and `UncertainCount` reporting.
+- **[Tests]** Added 6 `[Fact]` tests in `PlatformServicesTests.cs` covering P1-01 through P1-03 and P2-01, P2-03, P2-04 (505 total cases: 468 Core on 3 OSes + 37 Windows).
+
 ## [v1.2.3] - 2026-12-12 (All 2 P1 + All 5 P2 v1.2.2 Review Fixes + CS8604 Clean Build: Pre-Swap & Pre-Delete Local Backup Re-Verification, Strict Same-Named Folder Exclusion, Non-Retryable UploadConflict, Distinguishing Parent Hierarchy & Conflict Details, Disconnect Temp-Unlock Uncertainty & Unified MLSD/LIST Fallback)
 
 ### Security & Critical Fixes (P1)

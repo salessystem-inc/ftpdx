@@ -15,7 +15,7 @@ namespace FTPDX;
 
 public class MainForm : Form
 {
-    private const string AppVersion = "v1.2.3";
+    private const string AppVersion = "v1.2.4";
 
     private readonly FtpTransferEngine _engine = new();
     private CancellationTokenSource? _transferCts;
@@ -23,6 +23,7 @@ public class MainForm : Form
     private UiTheme _theme = ThemeManager.Light;
     private AppSettings _settings = new();
     private readonly ImageList _fileIcons;
+    private readonly Icon? _appIcon;
 
     private string _currentLocalPath = "";
     private string _currentRemotePath = "/";
@@ -310,6 +311,8 @@ public class MainForm : Form
         LocalizationManager.SetLanguage(_settings.LanguageCode);
         _theme = _settings.ThemeName == "Dark" ? ThemeManager.Dark : ThemeManager.Light;
         _fileIcons = ThemeManager.CreateFileIcons();
+        _appIcon = LoadEmbeddedAppIcon();
+        if (_appIcon != null) Icon = _appIcon;
 
         // DPI・フォントに完全追従する AutoSize ボタン群を初期化（文字切れを構造的に防止）
         _btnSaveBookmark = CreateButton(T("bar.save"));
@@ -564,15 +567,7 @@ public class MainForm : Form
 
         _miHelp = new ToolStripMenuItem();
         _miHelpGuide = new ToolStripMenuItem("", null, (_, _) => ShowQuickHelp());
-        _miHelpAbout = new ToolStripMenuItem("", null, (_, _) =>
-        {
-            MessageBox.Show(
-                this,
-                T("app.about_body", AppVersion),
-                T("app.about_title"),
-                MessageBoxButtons.OK,
-                MessageBoxIcon.Information);
-        });
+        _miHelpAbout = new ToolStripMenuItem("", null, (_, _) => ShowAboutDialog());
         _miHelp.DropDownItems.AddRange(new ToolStripItem[] { _miHelpGuide, _miHelpAbout });
 
         // 右寄せボタン（ToolStripのRight配置は追加順が右から左になるため、月 → 太陽 → 区切り → 言語の順に登録）
@@ -3204,6 +3199,7 @@ public class MainForm : Form
             _tsbDarkTheme.Image?.Dispose();
             _tsddLang.Image?.Dispose();
             _fileIcons.Dispose();
+            _appIcon?.Dispose();
         };
     }
 
@@ -3223,15 +3219,132 @@ public class MainForm : Form
         OpenFolderInExplorerSafe(_currentLocalPath);
     }
 
-    private void ShowQuickHelp()
+    private static Icon? LoadEmbeddedAppIcon()
     {
-        MessageBox.Show(
-            this,
-            T("help.body"),
-            T("help.title"),
-            MessageBoxButtons.OK,
-            MessageBoxIcon.Information);
+        try
+        {
+            using var s = typeof(MainForm).Assembly.GetManifestResourceStream("FTPDX.assets.favicon.ico");
+            if (s != null) return new Icon(s);
+        }
+        catch { }
+        try
+        {
+            return Icon.ExtractAssociatedIcon(Application.ExecutablePath);
+        }
+        catch { return null; }
     }
+
+    private static Bitmap? LoadEmbeddedBrandLogo(bool isDark)
+    {
+        string resName = isDark ? "FTPDX.assets.logo_darkmode.png" : "FTPDX.assets.logo_lightmode.png";
+        try
+        {
+            using var s = typeof(MainForm).Assembly.GetManifestResourceStream(resName);
+            if (s != null)
+            {
+                using var img = Image.FromStream(s);
+                return new Bitmap(img);
+            }
+        }
+        catch { }
+        return null;
+    }
+
+    private void ShowBrandedHelpDialog(string title, string bodyText, int width, int height)
+    {
+        using var logoBmp = LoadEmbeddedBrandLogo(string.Equals(_theme.Name, "Dark", StringComparison.OrdinalIgnoreCase));
+        using var dlg = new Form
+        {
+            Text = title,
+            Width = width,
+            Height = height,
+            MinimumSize = new Size(460, 280),
+            StartPosition = FormStartPosition.CenterParent,
+            FormBorderStyle = FormBorderStyle.Sizable,
+            MaximizeBox = false,
+            MinimizeBox = false,
+            ShowIcon = true,
+            BackColor = _theme.BgWindow,
+            ForeColor = _theme.TextPrimary,
+            Font = Font
+        };
+        if (_appIcon != null) dlg.Icon = _appIcon;
+
+        var root = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            ColumnCount = 1,
+            RowCount = 3,
+            Padding = new Padding(16, 14, 16, 12),
+            BackColor = _theme.BgWindow
+        };
+        root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        root.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+
+        if (logoBmp != null)
+        {
+            var logoPanel = new Panel
+            {
+                Dock = DockStyle.Top,
+                Height = 62,
+                Padding = new Padding(0, 0, 0, 10),
+                BackColor = _theme.BgWindow
+            };
+            var pic = new PictureBox
+            {
+                Image = logoBmp,
+                SizeMode = PictureBoxSizeMode.Zoom,
+                Width = 196,
+                Height = 52,
+                Location = new Point(0, 0),
+                BackColor = Color.Transparent
+            };
+            logoPanel.Controls.Add(pic);
+            root.Controls.Add(logoPanel, 0, 0);
+        }
+
+        var txtBody = new TextBox
+        {
+            Dock = DockStyle.Fill,
+            Multiline = true,
+            ReadOnly = true,
+            BorderStyle = BorderStyle.None,
+            ScrollBars = ScrollBars.Vertical,
+            BackColor = _theme.BgWindow,
+            ForeColor = _theme.TextPrimary,
+            Text = bodyText.Replace("\r\n", "\n").Replace("\n", Environment.NewLine),
+            TabStop = false
+        };
+        root.Controls.Add(txtBody, 0, 1);
+
+        var btnPanel = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            FlowDirection = FlowDirection.RightToLeft,
+            Margin = new Padding(0, 10, 0, 0),
+            BackColor = _theme.BgWindow
+        };
+        var btnOk = CreateButton(T("common.ok"), bold: true, padH: 18);
+        btnOk.DialogResult = DialogResult.OK;
+        ThemeManager.StyleButton(btnOk, _theme, _theme.AccentPrimary);
+        btnPanel.Controls.Add(btnOk);
+        root.Controls.Add(btnPanel, 0, 2);
+
+        dlg.Controls.Add(root);
+        dlg.AcceptButton = btnOk;
+        dlg.CancelButton = btnOk;
+        dlg.ShowDialog(this);
+    }
+
+    private void ShowAboutDialog()
+        => ShowBrandedHelpDialog(T("app.about_title"), T("app.about_body", AppVersion), width: 540, height: 340);
+
+    private void ShowQuickHelp()
+        => ShowBrandedHelpDialog(T("help.title"), T("help.body"), width: 620, height: 470);
 
     private void AttachLocalFolderDropTargetRecursive(Control root)
     {
@@ -4082,12 +4195,16 @@ public class MainForm : Form
         string conflictWarn = "";
         if (sameDestConflicts > 0)
         {
-            string detailBlock = string.Join(Environment.NewLine, conflictDetails.Take(8));
-            if (conflictDetails.Length > 8)
-                detailBlock += Environment.NewLine + T("msg.upload_confirm_more", conflictDetails.Length - 8);
+            // P2-02 (v1.2.4): 5 組以上の競合でも全組の採用側・未送信側を省略せず確認できるよう全件を渡す
+            string detailBlock = string.Join(Environment.NewLine, conflictDetails);
             conflictWarn = T("msg.upload_confirm_same_dest_warn", sameDestConflicts, detailBlock);
         }
-        return ConfirmUpload(displayItems, explicitRemotePath, preformattedDisplayNames: true, extraWarningText: conflictWarn);
+        return ConfirmUpload(
+            displayItems,
+            explicitRemotePath,
+            preformattedDisplayNames: true,
+            extraWarningText: conflictWarn,
+            useScrollableDialog: conflictDetails.Length > 8);
     }
 
     private Task<bool> ConfirmResolvedUnknownTargetsAsync(IReadOnlyList<ResolvedUnknownLocalTargetInfo> resolvedTargets)
@@ -4193,7 +4310,7 @@ public class MainForm : Form
         return Task.FromResult(AskOnUi());
     }
 
-    private bool ConfirmUpload(string[] localPaths, string? explicitRemotePath = null, bool preformattedDisplayNames = false, string extraWarningText = "")
+    private bool ConfirmUpload(string[] localPaths, string? explicitRemotePath = null, bool preformattedDisplayNames = false, string extraWarningText = "", bool useScrollableDialog = false)
     {
         var names = preformattedDisplayNames
             ? localPaths.ToList()
@@ -4236,9 +4353,65 @@ public class MainForm : Form
             ? _connectedHostLabel
             : _engine.ActiveConnectionDisplay;
 
+        string fullMessage = T("msg.upload_confirm_body", $"{actualTarget}  {(string.IsNullOrWhiteSpace(explicitRemotePath) ? _currentRemotePath : explicitRemotePath)}", localPaths.Length, sb.ToString().TrimEnd(), backupStatus);
+        if (useScrollableDialog)
+        {
+            using var dlg = new Form
+            {
+                Text = T("msg.upload_confirm_title"),
+                Width = 720,
+                Height = 480,
+                MinimumSize = new Size(520, 320),
+                StartPosition = FormStartPosition.CenterParent,
+                FormBorderStyle = FormBorderStyle.Sizable,
+                MaximizeBox = false,
+                MinimizeBox = false,
+                ShowIcon = true,
+                BackColor = _theme.BgWindow,
+                ForeColor = _theme.TextPrimary,
+                Font = Font
+            };
+            if (_appIcon != null) dlg.Icon = _appIcon;
+
+            var txt = new TextBox
+            {
+                Dock = DockStyle.Fill,
+                Multiline = true,
+                ReadOnly = true,
+                ScrollBars = ScrollBars.Both,
+                WordWrap = false,
+                BackColor = _theme.BgSubPanel,
+                ForeColor = _theme.TextPrimary,
+                Font = new Font("Consolas", 9.5f),
+                Text = fullMessage.Replace("\r\n", "\n").Replace("\n", Environment.NewLine)
+            };
+            var btnPanel = new FlowLayoutPanel
+            {
+                Dock = DockStyle.Bottom,
+                FlowDirection = FlowDirection.RightToLeft,
+                Height = 46,
+                Padding = new Padding(10, 8, 12, 8),
+                BackColor = _theme.BgWindow
+            };
+            var btnCancel = CreateButton(T("common.cancel"), padH: 14);
+            var btnOk = CreateButton(T("common.ok"), bold: true, padH: 14);
+            btnCancel.DialogResult = DialogResult.Cancel;
+            btnOk.DialogResult = DialogResult.OK;
+            ThemeManager.StyleButton(btnCancel, _theme);
+            ThemeManager.StyleButton(btnOk, _theme, _theme.AccentWarning);
+            btnPanel.Controls.Add(btnCancel);
+            btnPanel.Controls.Add(btnOk);
+
+            dlg.Controls.Add(txt);
+            dlg.Controls.Add(btnPanel);
+            dlg.CancelButton = btnCancel;
+            dlg.AcceptButton = btnCancel;
+            return dlg.ShowDialog(this) == DialogResult.OK;
+        }
+
         var dr = MessageBox.Show(
             this,
-            T("msg.upload_confirm_body", $"{actualTarget}  {(string.IsNullOrWhiteSpace(explicitRemotePath) ? _currentRemotePath : explicitRemotePath)}", localPaths.Length, sb.ToString().TrimEnd(), backupStatus),
+            fullMessage,
             T("msg.upload_confirm_title"),
             MessageBoxButtons.OKCancel,
             MessageBoxIcon.Question,
@@ -5095,6 +5268,9 @@ public class MainForm : Form
             return;
         }
 
+        var preservedNonRetryable = _failedItems
+            .Where(f => f.Job.Kind is TransferJobKind.UnsupportedRemoteEntry or TransferJobKind.UploadConflict)
+            .ToList();
         var retrySnapshot = _failedItems
             .Where(f => f.Job.Kind is not (TransferJobKind.UnsupportedRemoteEntry or TransferJobKind.UploadConflict))
             .ToList();
@@ -5147,6 +5323,11 @@ public class MainForm : Form
                 confirmUnknownTargetsAsync: ConfirmResolvedUnknownTargetsAsync,
                 remoteArchiveConfig: remoteArchiveConfig);
 
+            if (preservedNonRetryable.Count > 0)
+            {
+                var mergedFailures = FtpTransferEngine.MergePreservedNonRetryableAfterRetry(preservedNonRetryable, res.Failures);
+                res = res with { Failures = mergedFailures };
+            }
             FinishTransfer(T("msg.label_retry"), res);
             LoadLocalDirectory(_currentLocalPath);
             await LoadRemoteDirectoryAsync(_currentRemotePath);

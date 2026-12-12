@@ -6,10 +6,11 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <AssemblyName>FTPDX</AssemblyName>
+    <ApplicationIcon>assets\favicon.ico</ApplicationIcon>
     <RootNamespace>FTPDX</RootNamespace>
-    <Version>1.2.3</Version>
-    <AssemblyVersion>1.2.3.0</AssemblyVersion>
-    <FileVersion>1.2.3.0</FileVersion>
+    <Version>1.2.4</Version>
+    <AssemblyVersion>1.2.4.0</AssemblyVersion>
+    <FileVersion>1.2.4.0</FileVersion>
     <Product>FTPDX</Product>
     <Authors>salessystem-inc</Authors>
     <Company>salessystem-inc</Company>
@@ -46,6 +47,13 @@
 
   <ItemGroup>
     <ProjectReference Include="src\FTPDX.Core\FTPDX.Core.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Include="assets\favicon.ico" LogicalName="FTPDX.assets.favicon.ico" />
+    <EmbeddedResource Include="assets\logo_icon.png" LogicalName="FTPDX.assets.logo_icon.png" />
+    <EmbeddedResource Include="assets\logo_lightmode.png" LogicalName="FTPDX.assets.logo_lightmode.png" />
+    <EmbeddedResource Include="assets\logo_darkmode.png" LogicalName="FTPDX.assets.logo_darkmode.png" />
   </ItemGroup>
 
   <ItemGroup>
