@@ -1088,6 +1088,22 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
             return list.ToArray();
         }
 
+        static bool IsServer5xxListRejection(Exception ex)
+        {
+            if (FtpTransferEngine.IsFtpProtocolRejection(ex)) return true;
+            if (ex is IOException && !string.IsNullOrEmpty(ex.Message))
+            {
+                // ValidateAutoConnectListingOutcome が FluentFTP 吸収済み 5xx 応答から生成した IOException もフォールバック対象とする
+                int paren = ex.Message.IndexOf("(5", StringComparison.Ordinal);
+                if (paren >= 0 && paren + 3 < ex.Message.Length &&
+                    char.IsDigit(ex.Message[paren + 2]) && char.IsDigit(ex.Message[paren + 3]))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
         if (supportsMlsd)
         {
             try
@@ -1099,7 +1115,7 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
             {
                 throw;
             }
-            catch (Exception ex) when (FtpTransferEngine.IsFtpProtocolRejection(ex))
+            catch (Exception ex) when (IsServer5xxListRejection(ex))
             {
                 // MLSD が拒否されたサーバーでは LIST -a -> LIST へフォールバック
             }
@@ -1114,7 +1130,7 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
         {
             throw;
         }
-        catch (Exception ex) when (FtpTransferEngine.IsFtpProtocolRejection(ex))
+        catch (Exception ex) when (IsServer5xxListRejection(ex))
         {
             var plainItems = await listWithOptionAsync(dirPath, FtpListOption.ForceList, ct);
             onWarning?.Invoke(LocalizationManager.T("chmod.warn_hidden_unverified", dirPath));
@@ -1124,8 +1140,9 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
 
     public Task<FtpListItem[]> GetListingForRecursiveChmodAsync(string remotePath, Action<string>? onWarning, CancellationToken ct)
     {
+        // FluentFTP 52.1.0 では RFC 3659 の MLST / MLSD 双方を FtpCapability.MLST で判定する
         bool supportsMlsd = false;
-        try { supportsMlsd = InnerClient.HasFeature(FtpCapability.MLSD); } catch { }
+        try { supportsMlsd = InnerClient.HasFeature(FtpCapability.MLST); } catch { }
         return GetFtpListingForRecursiveChmodCoreAsync(remotePath, supportsMlsd, GetListingStrictAsync, onWarning, ct);
     }
 

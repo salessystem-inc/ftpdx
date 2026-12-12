@@ -6119,7 +6119,7 @@ public class FtpTransferEngine : IAsyncDisposable
         }
     }
 
-    private static bool IsFtpProtocolRejection(Exception ex)
+    internal static bool IsFtpProtocolRejection(Exception ex)
     {
         if (FindRemoteAuthenticationException(ex) != null) return true;
         if (FindRemoteProtocolRejectionException(ex) != null) return true;
