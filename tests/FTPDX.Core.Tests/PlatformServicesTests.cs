@@ -8019,6 +8019,7 @@ public sealed class PlatformServicesTests : IDisposable
         var conn = new FtpConnectionInfo("ftp.example.jp", 21, "deploy", "secret", EncryptionOption.PlainFtp);
 
         bool localBackupIntact = true;
+        bool deletedOnceDuringMainCheck = false;
         int backupCalls1 = 0;
         bool staged1 = false;
         int deleteOldCalls1 = 0;
@@ -8032,8 +8033,12 @@ public sealed class PlatformServicesTests : IDisposable
             {
                 if (staged1)
                 {
-                    // Simulate local backup deleted DURING final MLST CheckMainExistsAsync wait!
-                    localBackupIntact = false;
+                    // Simulate local backup deleted ONCE during the final MLST CheckMainExistsAsync wait!
+                    if (!deletedOnceDuringMainCheck)
+                    {
+                        deletedOnceDuringMainCheck = true;
+                        localBackupIntact = false;
+                    }
                     return Task.FromResult(RemoteFileExistence.NotFound);
                 }
                 return Task.FromResult(RemoteFileExistence.Exists);
