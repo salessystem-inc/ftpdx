@@ -15,7 +15,7 @@ namespace FTPDX;
 
 public class MainForm : Form
 {
-    private const string AppVersion = "v1.1.36";
+    private const string AppVersion = "v1.2.0";
 
     private readonly FtpTransferEngine _engine = new();
     private CancellationTokenSource? _transferCts;
@@ -163,7 +163,7 @@ public class MainForm : Form
     private readonly Button _btnDisconnect;
     private readonly Label _lblConnBadge = new() { AutoSize = true, Anchor = AnchorStyles.Left };
 
-    // v1.1.36: プロトコル専用オプションバー（FTP/FTPS時は非表示、SFTP/WebDAV/S3選択時のみ表示）
+    // v1.2.0: プロトコル専用オプションバー（FTP/FTPS時は非表示、SFTP/WebDAV/S3選択時のみ表示）
     private FlowLayoutPanel _protocolBar = null!;
     private Label _lblSftpKey = null!;
     private readonly TextBox _txtSftpKeyPath = new() { Width = 240, Anchor = AnchorStyles.Left };
@@ -283,6 +283,8 @@ public class MainForm : Form
     private readonly ToolStripStatusLabel _sslHint = new("") { Spring = false };
 
     private Panel _localPane = null!;
+    private Panel _remotePane = null!;
+    private const string InternalLocalDragFormat = "FTPDX_InternalLocalDrag";
     private SplitContainer _paneSplit = null!;
     private SplitContainer _mainSplit = null!;
     private readonly ToolTip _toolTip = new();
@@ -818,7 +820,7 @@ public class MainForm : Form
         _lblConnBadge.Margin = new Padding(10, 4, 8, 4);
         _themedChecks.Add(_chkAllowInvalidCert);
 
-        // 1.5段目 (v1.1.36): プロトコル専用オプションバー（SFTP / WebDAV / Amazon S3 選択時のみ展開）
+        // 1.5段目 (v1.2.0): プロトコル専用オプションバー（SFTP / WebDAV / Amazon S3 選択時のみ展開）
         _protocolBar = new FlowLayoutPanel
         {
             Dock = DockStyle.Top,
@@ -940,7 +942,8 @@ public class MainForm : Form
         localPane.Controls.Add(localBanner);
 
         // 右ペイン: ホスト (リモート)
-        var remotePane = new Panel { Dock = DockStyle.Fill, Padding = new Padding(3, 4, 6, 4) };
+        var remotePane = new Panel { Dock = DockStyle.Fill, Padding = new Padding(3, 4, 6, 4), AllowDrop = true };
+        _remotePane = remotePane;
         _themedPanels.Add(remotePane);
 
         var remoteBanner = new FlowLayoutPanel
@@ -1595,7 +1598,7 @@ public class MainForm : Form
         ThemeManager.StyleButton(_btnUploadBackupBrowse, _theme);
         ThemeManager.StyleButton(_btnUploadBackupOpen, _theme);
 
-        // v1.1.36: サーバー側旧ファイル自動保存 UI 状態同期
+        // v1.2.0: サーバー側旧ファイル自動保存 UI 状態同期
         var archMode = GetSelectedRemoteArchiveMode();
         bool isTrashMode = archMode == RemoteOldFileArchiveMode.MoveToTrashDir;
         bool remoteReady = IsRemoteViewBoundToActiveSession();
@@ -2024,7 +2027,7 @@ public class MainForm : Form
     }
 
     /// <summary>
-    /// P1-01 / P2-02 (v1.1.36): Web公開フォルダにおける旧ファイル（.bak / 公開ルート内ごみ箱）の情報漏洩・意図しない実行リスクを
+    /// P1-01 / P2-02 (v1.2.0): Web公開フォルダにおける旧ファイル（.bak / 公開ルート内ごみ箱）の情報漏洩・意図しない実行リスクを
     /// FTP接続先(ResourceKey)・退避先パス（大文字小文字区別）単位で明示確認し、異なるサーバーへ確認結果を引き継がない。
     /// </summary>
     private bool EnsureRemoteArchiveSecurityAcknowledged(
@@ -2279,7 +2282,7 @@ public class MainForm : Form
                 try
                 {
                     string normTrash = FtpTransferEngine.ValidateAndNormalizeRemoteArchiveTrashDir(txtTrash.Text);
-                    // v1.1.36: ごみ箱フォルダ自体を閲覧中に設定画面を開いた場合でも誤ってエラー扱いにならないよう、
+                    // v1.2.0: ごみ箱フォルダ自体を閲覧中に設定画面を開いた場合でも誤ってエラー扱いにならないよう、
                     // プレビュー用のサンプルパスのみ退避フォルダ外のパスへ自動フォールバックする
                     string previewSample = sampleRemoteFile;
                     if (FtpTransferEngine.IsRemotePathUnderDirectory(previewSample, normTrash) ||
@@ -2689,6 +2692,10 @@ public class MainForm : Form
         Load += (_, _) =>
         {
             LoadLocalDirectory(_currentLocalPath);
+            if (OperatingSystem.IsWindows() && Environment.IsPrivilegedProcess)
+            {
+                EnqueueLog(T("log.elevated_dnd_hint"));
+            }
         };
 
         Shown += (_, _) =>
@@ -2704,7 +2711,7 @@ public class MainForm : Form
             AdjustFileListColumns(_lvLocal);
             AdjustFileListColumns(_lvRemote);
         };
-        // v1.1.36: ユーザーがヘッダー境界をドラッグして横スクロールが発生した際は ClientSize.Height のみ変化するため、
+        // v1.2.0: ユーザーがヘッダー境界をドラッグして横スクロールが発生した際は ClientSize.Height のみ変化するため、
         // ClientSize.Width が変化したとき（ウィンドウ／スプリッタのリサイズや縦スクロールバー出現時）だけ自動再調整する
         _lvLocal.SizeChanged += (_, _) =>
         {
@@ -2921,6 +2928,14 @@ public class MainForm : Form
         {
             UpdateProtocolOptionsUiState(updateDefaultPort: !_suppressEncryptionPortHint);
         };
+        // v1.2.0: ドロップダウンを閉じた状態での誤マウスホイールによる暗号化方式の意図しない切替を防止
+        _cmbEncryption.MouseWheel += (_, e) =>
+        {
+            if (!_cmbEncryption.DroppedDown && e is HandledMouseEventArgs hme)
+            {
+                hme.Handled = true;
+            }
+        };
         _chkS3UseHttp.CheckedChanged += (_, _) =>
         {
             if (_suppressEncryptionPortHint) return;
@@ -3104,30 +3119,37 @@ public class MainForm : Form
         // 左ペイン全体へのD&D（エクスプローラーからフォルダ指定）
         AttachLocalFolderDropTargetRecursive(_localPane);
 
-        // リモート一覧へのD&Dアップロード
-        _lvRemote.DragEnter += (_, e) =>
+        // v1.2.0: 左ペインから右ペインへのアプリ内ドラッグ＆ドロップアップロード対応（FFFTP 互換）
+        _lvLocal.ItemDrag += (_, e) =>
         {
-            bool canDrop = IsRemoteViewBoundToActiveSession() &&
-                           !_isTransferring && !_isConnecting && !_isRecoveryOperationRunning && !_isRemoteMutationRunning;
-            if (canDrop && e.Data?.GetDataPresent(DataFormats.FileDrop) == true)
-                e.Effect = DragDropEffects.Copy;
-            else
-                e.Effect = DragDropEffects.None;
-        };
-        _lvRemote.DragDrop += (_, e) =>
-        {
-            // P2-02: リモート一覧が有効な接続セッションに紐付いている場合のみドロップを受け付け、
-            // ドロップ時点のセッションIDと転送先パスを固定して渡す
-            if (!IsRemoteViewBoundToActiveSession() || _isTransferring || _isConnecting || _isRecoveryOperationRunning || _isRemoteMutationRunning) return;
-            if (e.Data?.GetData(DataFormats.FileDrop) is string[] paths && paths.Length > 0)
+            if (_isTransferring || _isConnecting || _isRecoveryOperationRunning || _isRemoteMutationRunning) return;
+            var dragPaths = new List<string>();
+            foreach (ListViewItem item in _lvLocal.CheckedItems)
             {
-                // P1-03: ドロップ時点で各パスのファイル／フォルダ種別を固定して保持する
-                var droppedTargets = FtpTransferEngine.CaptureLocalSelectionTargets(paths);
-                string dropSessionId = _engine.ActiveSessionId;
-                string dropRemotePath = _remoteLoadedPath;
-                BeginInvoke(async () => await ExecuteUploadAsync(droppedTargets, dropSessionId, dropRemotePath));
+                if (item.Tag is string p && !string.IsNullOrWhiteSpace(p)) dragPaths.Add(p);
             }
+            if (dragPaths.Count == 0)
+            {
+                foreach (ListViewItem item in _lvLocal.SelectedItems)
+                {
+                    if (item.Tag is string p && !string.IsNullOrWhiteSpace(p)) dragPaths.Add(p);
+                }
+            }
+            if (dragPaths.Count == 0 && e.Item is ListViewItem dragged && dragged.Tag is string dp && !string.IsNullOrWhiteSpace(dp))
+            {
+                dragPaths.Add(dp);
+            }
+            if (dragPaths.Count == 0) return;
+
+            var dataObj = new DataObject();
+            dataObj.SetData(DataFormats.FileDrop, dragPaths.ToArray());
+            dataObj.SetData(InternalLocalDragFormat, true);
+            _lvLocal.DoDragDrop(dataObj, DragDropEffects.Copy);
         };
+
+        // v1.2.0: 右ペイン全体（リモートファイル一覧・余白・バナー・フッター）への
+        // Windows エクスプローラー＆左ペインからの D&D アップロード対応（DragEnter + DragOver + DragDrop）
+        AttachRemoteUploadDropTargetRecursive(_remotePane);
 
         _uiTimer.Tick += (_, _) => FlushUiUpdates();
 
@@ -3211,8 +3233,84 @@ public class MainForm : Form
         }
     }
 
+    private void AttachRemoteUploadDropTargetRecursive(Control root)
+    {
+        // パス入力欄・検索欄のテキスト編集ドラッグは妨げない
+        if (root is not TextBox)
+        {
+            root.AllowDrop = true;
+            root.DragEnter += HandleRemoteUploadDragEnterOrOver;
+            root.DragOver += HandleRemoteUploadDragEnterOrOver;
+            root.DragDrop += HandleRemoteUploadDragDrop;
+        }
+        foreach (Control child in root.Controls)
+        {
+            AttachRemoteUploadDropTargetRecursive(child);
+        }
+    }
+
+    private bool CanAcceptRemoteUploadDrop()
+        => IsRemoteViewBoundToActiveSession() &&
+           !_isTransferring && !_isConnecting && !_isRecoveryOperationRunning && !_isRemoteMutationRunning;
+
+    private static string[]? ExtractDroppedFilePaths(IDataObject? data)
+    {
+        if (data == null) return null;
+        if (data.GetDataPresent(DataFormats.FileDrop))
+        {
+            if (data.GetData(DataFormats.FileDrop) is string[] arr && arr.Length > 0) return arr;
+            if (data.GetData(DataFormats.FileDrop, autoConvert: true) is string[] arr2 && arr2.Length > 0) return arr2;
+        }
+        return null;
+    }
+
+    private void HandleRemoteUploadDragEnterOrOver(object? sender, DragEventArgs e)
+    {
+        if (CanAcceptRemoteUploadDrop() && e.Data?.GetDataPresent(DataFormats.FileDrop) == true)
+        {
+            if ((e.AllowedEffect & DragDropEffects.Copy) != 0) e.Effect = DragDropEffects.Copy;
+            else if ((e.AllowedEffect & DragDropEffects.Move) != 0) e.Effect = DragDropEffects.Move;
+            else if ((e.AllowedEffect & DragDropEffects.Link) != 0) e.Effect = DragDropEffects.Link;
+            else e.Effect = DragDropEffects.Copy;
+
+            if (!string.IsNullOrWhiteSpace(_remoteLoadedPath))
+            {
+                _lblStatus.Text = T("status.remote_dnd_ready", _remoteLoadedPath);
+            }
+        }
+        else
+        {
+            e.Effect = DragDropEffects.None;
+        }
+    }
+
+    private void HandleRemoteUploadDragDrop(object? sender, DragEventArgs e)
+    {
+        if (!CanAcceptRemoteUploadDrop()) return;
+        string[]? paths = ExtractDroppedFilePaths(e.Data);
+        if (paths == null || paths.Length == 0) return;
+
+        // P1-03: ドロップ時点で各パスのファイル／フォルダ種別を固定し、ドロップ先フォルダ・セッションIDも確定する
+        var droppedTargets = FtpTransferEngine.CaptureDroppedLocalPaths(paths);
+        if (droppedTargets.Length == 0) return;
+
+        string dropSessionId = _engine.ActiveSessionId;
+        string dropRemotePath = _remoteLoadedPath;
+        EnqueueLog($"[D&D Upload] {droppedTargets.Length} item(s) dropped -> {dropRemotePath}");
+        BeginInvoke(async () =>
+        {
+            try { Activate(); } catch { }
+            await ExecuteUploadAsync(droppedTargets, dropSessionId, dropRemotePath);
+        });
+    }
+
     private static void HandleLocalFolderDragEnter(object? sender, DragEventArgs e)
     {
+        if (e.Data?.GetDataPresent(InternalLocalDragFormat) == true)
+        {
+            e.Effect = DragDropEffects.None;
+            return;
+        }
         if (e.Data?.GetDataPresent(DataFormats.FileDrop) == true)
         {
             e.Effect = (e.AllowedEffect & DragDropEffects.Link) != 0
@@ -3229,6 +3327,8 @@ public class MainForm : Form
     {
         try
         {
+            if (e.Data?.GetDataPresent(InternalLocalDragFormat) == true)
+                return;
             if (e.Data?.GetData(DataFormats.FileDrop) is not string[] paths || paths.Length == 0)
                 return;
 
@@ -3383,7 +3483,7 @@ public class MainForm : Form
     }
 
     /// <summary>
-    /// v1.1.36: 左右ファイル一覧の各列をヘッダー・表示項目の実文字幅から自動計測し、
+    /// v1.2.0: 左右ファイル一覧の各列をヘッダー・表示項目の実文字幅から自動計測し、
     /// 補助列（サイズ・更新日時・種類）を文字切れゼロに保ちつつペイン最大幅を使って名前列を表示する。
     /// </summary>
     private void AdjustFileListColumns(ListView? lv)
@@ -3503,7 +3603,7 @@ public class MainForm : Form
     }
 
     /// <summary>
-    /// v1.1.36: ローカルペインでチェックまたは選択されたファイル・フォルダを確認ダイアログのうえで Windows のゴミ箱へ移動する。
+    /// v1.2.0: ローカルペインでチェックまたは選択されたファイル・フォルダを確認ダイアログのうえで Windows のゴミ箱へ移動する。
     /// 完全削除は一切行わず、復旧しやすいゴミ箱移動のみを実施する。
     /// </summary>
     private void DeleteSelectedLocalItemsToRecycleBin()
@@ -5842,7 +5942,7 @@ public class MainForm : Form
         var items = GetRemoteChmodTargetItems();
         if (items.Count == 0) return;
 
-        // P2-04 (v1.1.36): 直接選択・チェック混在のシンボリックリンクは安全のため対象から除外し、除外件数を把握する
+        // P2-04 (v1.2.0): 直接選択・チェック混在のシンボリックリンクは安全のため対象から除外し、除外件数を把握する
         int preSkippedSymlinks = items.Count(x => x.Type == FtpObjectType.Link);
         var actionableItems = items.Where(x => x.Type != FtpObjectType.Link).ToList();
         if (actionableItems.Count == 0)
@@ -6081,7 +6181,7 @@ public class MainForm : Form
         grid.Controls.Add(chkTW, 2, 3);
         grid.Controls.Add(chkTX, 3, 3);
 
-        // P2-05 (v1.1.36): 特殊権限 (SetUID / SetGID / Sticky) は既定で対象ごとの既存値を保持し、明示チェック時または 4 桁入力時のみ変更する
+        // P2-05 (v1.2.0): 特殊権限 (SetUID / SetGID / Sticky) は既定で対象ごとの既存値を保持し、明示チェック時または 4 桁入力時のみ変更する
         var chkChangeSpecial = new CheckBox
         {
             Text = T("chmod.change_special"),
@@ -6110,7 +6210,7 @@ public class MainForm : Form
             Margin = new Padding(0, 0, 0, 8)
         };
         var lblNum = new Label { Text = T("chmod.numeric_label"), AutoSize = true, ForeColor = _theme.TextPrimary, Margin = new Padding(0, 5, 8, 0) };
-        // P1-01 (v1.1.36): 「特殊権限も変更する」がオフの間は必ず 3 桁 (BasicOctalText) のみを表示し、
+        // P1-01 (v1.2.0): 「特殊権限も変更する」がオフの間は必ず 3 桁 (BasicOctalText) のみを表示し、
         // 既存の特殊権限は上部の「現在の属性」欄でのみ表示して、意図しない 4 桁上書きを確実に防止する。
         var txtMode = new TextBox
         {
@@ -6850,7 +6950,8 @@ public class MainForm : Form
         try
         {
             _txtHost.Text = b.Host;
-            _cmbEncryption.SelectedIndex = Math.Clamp((int)b.Encryption, 0, Math.Max(0, _cmbEncryption.Items.Count - 1));
+            var uiEncryption = BookmarkManager.ResolveEffectiveUiEncryption(b);
+            _cmbEncryption.SelectedIndex = Math.Clamp((int)uiEncryption, 0, Math.Max(0, _cmbEncryption.Items.Count - 1));
             _numPort.Value = Math.Clamp(b.Port, (int)_numPort.Minimum, (int)_numPort.Maximum);
             _txtUser.Text = b.User;
             _txtPass.Text = b.Password;
@@ -6936,6 +7037,7 @@ public class MainForm : Form
             Port = (int)_numPort.Value,
             User = _txtUser.Text.Trim(),
             Encryption = enc,
+            LockFtpEncryption = enc.IsFtpFamily() && enc != EncryptionOption.Auto,
             AllowInvalidCert = _chkAllowInvalidCert.Checked,
             EnableFolderFilter = _chkEnableFilter.Checked,
             FilterFolder = _txtFilterFolder.Text.Trim(),
@@ -7016,7 +7118,7 @@ public class MainForm : Form
             return;
         }
 
-        // P1-01 (v1.1.36): FFFTP の全設定暗号化 INI (EncryptedOptions / EncryptAll=1) は検出時点で確実に中止し、保存・全置換へ進ませない
+        // P1-01 (v1.2.0): FFFTP の全設定暗号化 INI (EncryptedOptions / EncryptAll=1) は検出時点で確実に中止し、保存・全置換へ進ませない
         if (preview.IsEncryptedAllSettings)
         {
             EnqueueLog("INI import blocked: unsupported FFFTP EncryptedOptions / EncryptAll=1 INI detected.");
@@ -7053,7 +7155,7 @@ public class MainForm : Form
                 retryAttempt++;
             }
 
-            // P2-04 (v1.1.36): 全設定暗号化 INI 等で 1 件も復号できなかった場合は既存ブックマークを保護して安全中止する
+            // P2-04 (v1.2.0): 全設定暗号化 INI 等で 1 件も復号できなかった場合は既存ブックマークを保護して安全中止する
             if (res.Bookmarks.Count == 0 && res.PasswordUndecryptedCount > 0)
             {
                 EnqueueLog("INI import aborted: 0 host entries could be decrypted from EncryptedOptions INI.");
@@ -7061,7 +7163,7 @@ public class MainForm : Form
                 return;
             }
 
-            // P2-04 (v1.1.36): 未復号ホストがある場合は保存前に該当ホスト一覧を示して続行確認し、同名既存パスワードを保護する
+            // P2-04 (v1.2.0): 未復号ホストがある場合は保存前に該当ホスト一覧を示して続行確認し、同名既存パスワードを保護する
             if (res.PasswordUndecryptedCount > 0)
             {
                 var listSb = new StringBuilder();
@@ -7363,7 +7465,7 @@ public class MainForm : Form
         void SyncExportPassInputs()
         {
             txtMaster.Enabled = chkPass.Checked;
-            // P2-01 (v1.1.36): 未入力だけでなく公開既定固定鍵 ("DefaultPassword") の手入力時も互換モード明示同意を必須化
+            // P2-01 (v1.2.0): 未入力だけでなく公開既定固定鍵 ("DefaultPassword") の手入力時も互換モード明示同意を必須化
             bool usesDefaultWeak = FfftpIniMigrator.IsDefaultWeakMasterPassword(txtMaster.Text);
             chkCompatWeak.Enabled = chkPass.Checked && usesDefaultWeak;
             if (!chkPass.Checked || !usesDefaultWeak)
@@ -7401,7 +7503,7 @@ public class MainForm : Form
                 }
                 else
                 {
-                    // P2-02 (v1.1.36): FFFTP 標準画面で復元可能なマスターパスワード条件を事前検証
+                    // P2-02 (v1.2.0): FFFTP 標準画面で復元可能なマスターパスワード条件を事前検証
                     var pwErr = FfftpIniMigrator.ValidateExportMasterPassword(txtMaster.Text);
                     if (pwErr == FfftpIniMigrator.ExportMasterPasswordValidationError.LeadingOrTrailingAsciiSpace)
                     {
@@ -7439,7 +7541,7 @@ public class MainForm : Form
         form.CancelButton = cancel;
 
         if (form.ShowDialog(this) != DialogResult.OK) return null;
-        // P2-03 (v1.1.36): パスワード除外時は無効化された入力欄に残った独自マスターを渡さない
+        // P2-03 (v1.2.0): パスワード除外時は無効化された入力欄に残った独自マスターを渡さない
         return (chkPass.Checked, chkPass.Checked ? txtMaster.Text : "", chkPass.Checked && chkCompatWeak.Checked);
     }
 

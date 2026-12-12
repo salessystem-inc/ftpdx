@@ -8381,6 +8381,30 @@ public class FtpTransferEngine : IAsyncDisposable
     /// P1-03: パス一覧から選択時点のファイル／フォルダ種別をスナップショット化する。
     /// 既に消失していて種類が取得できない場合のみ IsTypeUnknown=true とする。
     /// </summary>
+    /// <summary>
+    /// v1.2.0: エクスプローラーや左ペインからドラッグ＆ドロップされたローカルパス群を正規化・重複除去し、
+    /// アップロード用の LocalSelectionTarget 配列を生成する共通ヘルパー。
+    /// </summary>
+    public static LocalSelectionTarget[] CaptureDroppedLocalPaths(IEnumerable<string>? rawPaths)
+    {
+        if (rawPaths == null) return Array.Empty<LocalSelectionTarget>();
+        var seen = new HashSet<string>(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+        var validPaths = new List<string>();
+        foreach (string? raw in rawPaths)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) continue;
+            string trimmed = raw.Trim();
+            string key;
+            try { key = Path.GetFullPath(trimmed); }
+            catch { key = trimmed; }
+            if (seen.Add(key))
+            {
+                validPaths.Add(trimmed);
+            }
+        }
+        return validPaths.Count == 0 ? Array.Empty<LocalSelectionTarget>() : CaptureLocalSelectionTargets(validPaths);
+    }
+
     public static LocalSelectionTarget[] CaptureLocalSelectionTargets(IEnumerable<string> localPaths)
     {
         var list = new List<LocalSelectionTarget>();

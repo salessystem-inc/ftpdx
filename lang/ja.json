@@ -2,7 +2,7 @@
   "code": "ja",
   "name": "日本語",
   "author": "salessystem-inc",
-  "version": "1.1.36",
+  "version": "1.2.0",
   "strings": {
     "app.title": "FTPDX {0} — 軽量・高耐久 並列FTP/FTPSクライアント",
     "app.about_title": "FTPDX バージョン情報",
@@ -512,6 +512,8 @@
     "chmod.mixed_or_unknown": "混在／不明（変更する値を明示入力してください）",
     "chmod.common_basic_mixed_special": "{0}（基本属性共通・特殊権限混在）",
     "chmod.confirm_remove_dir_exec_title": "フォルダの実行（検索）権限削除の確認",
-    "chmod.confirm_remove_dir_exec_body": "指定されたパーミッション ({0}) にはフォルダの実行／検索権限 (x) が一切含まれていません。\n\n対象フォルダ ({1} 件) へ適用すると、配下のファイルへ移動・アクセスできなくなる可能性があります。\nこのまま実行しますか？（安全な既定は「いいえ」）"
+    "chmod.confirm_remove_dir_exec_body": "指定されたパーミッション ({0}) にはフォルダの実行／検索権限 (x) が一切含まれていません。\n\n対象フォルダ ({1} 件) へ適用すると、配下のファイルへ移動・アクセスできなくなる可能性があります。\nこのまま実行しますか？（安全な既定は「いいえ」）",
+    "status.remote_dnd_ready": "ドロップして現在のリモートフォルダへアップロード: {0}",
+    "log.elevated_dnd_hint": "[案内] 管理者権限で起動中のため、通常権限のエクスプローラーからのドラッグ＆ドロップが Windows の仕様 (UIPI) で制限される場合があります。通常権限で起動するとエクスプローラーからの D&D アップロードが利用できます。"
   }
 }

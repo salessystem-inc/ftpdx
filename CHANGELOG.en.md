@@ -1,3 +1,10 @@
+## [v1.2.0] - 2026-12-12 (UI/UX Improvements: Reliable Windows Explorer & In-App Drag-and-Drop Upload + Always Default FTP Encryption to Auto (Recommended))
+
+### Fixed & Improved
+- **[Windows Explorer & In-App Drag-and-Drop Upload]** Attached recursive `DragEnter` / `DragOver` / `DragDrop` handlers across the entire WinForms right pane (`_remotePane`) and Avalonia remote pane (`Border`), activated the window on drop so confirmation dialogs appear in front of Explorer, added `_lvLocal.ItemDrag` for direct left-to-right pane uploads, and updated the Windows installer (`InstallerEngine.BuildPostInstallLaunchStartInfo` / `SetupForm.cs`) to launch `FTPDX.exe` de-elevated via `explorer.exe` when elevated so Windows UIPI never blocks Explorer drag-and-drop.
+- **[Default FTP Encryption to Auto (Recommended)]** Added `FtpBookmark.LockFtpEncryption` (default `false`) and `BookmarkManager.ResolveEffectiveUiEncryption()` so selecting legacy or FFFTP-imported FTP bookmarks defaults the top Encryption dropdown to `Auto (Recommended)` instead of auto-switching to a non-working FTPS mode unless explicitly locked and saved by the user (preserving SFTP / WebDAV / S3 protocols). Also blocked accidental mouse-wheel changes on closed `_cmbEncryption` in WinForms.
+- **[Tests]** Added 4 `[Fact]` tests covering `ResolveEffectiveUiEncryption`, FFFTP INI import default-to-Auto, `CaptureDroppedLocalPaths`, and de-elevated post-install launch (483 total cases: 446 Core on 3 OSes + 37 Windows).
+
 ## [v1.1.36] - 2026-12-12 (All 2 P1 + All 8 P2 Fixes: Staged Pre-Overwrite SHA-256 Backup & Local Hash Verification, Strict Download Listing with Hidden Files, MDTM UTC Fix, Special-Bit Extraction, Multi-Folder CHMOD Safeguards, Transient 450 Protection, Empty LIST -a Check & Raw MLST O(1) Probe)
 
 ### Security & Critical Fixes (P1)

@@ -14,7 +14,7 @@
 
 A **lightweight, crash-proof, always-connected** cross-platform parallel file transfer client for **Windows, macOS, and Linux** supporting **FTP / FTPS / SFTP / WebDAV / Amazon S3** (built with C# / .NET 10 LTS).
 
-- **Version**: `v1.1.36`
+- **Version**: `v1.2.0`
 - **Author**: [`salessystem-inc`](https://github.com/salessystem-inc)
 - **Official Website**: https://ftpdx.jp/
 - **Repository**: https://github.com/salessystem-inc/ftpdx
@@ -30,7 +30,7 @@ A **lightweight, crash-proof, always-connected** cross-platform parallel file tr
 
 ---
 
-## Key Features (v1.1.36)
+## Key Features (v1.2.0)
 
 | Feature | Description |
 |---|---|
@@ -44,7 +44,7 @@ A **lightweight, crash-proof, always-connected** cross-platform parallel file tr
 | **Selective Folder Extraction Download** | Off and empty by default for general-purpose use. When enabled, separate multiple folder names with `/` (e.g., `data/images`) to extract matching subfolders with loop protection and scan retries. |
 | **OS-Native Encrypted Bookmarks & Prefix Search** | Protects credentials using **Windows DPAPI**, **macOS Keychain (native `Security.framework` P/Invoke)**, or **Linux Secret Service (`libsecret` non-destructive `key_id` storage + headless `0600` key-file fallback)** with AES-256-GCM key-ID binding and safe legacy migration. Includes instant prefix search (`Ctrl+B` / `Cmd+B`) and automatic initial remote folder restore. |
 | **FFFTP-Compatible INI Migration & Custom Languages** | Import and export FFFTP INI (`ffftp.ini`) with explicit cancel-vs-continue confirmation on undecrypted passwords. Switch Japanese / English instantly via the Globe menu or drop/upload custom JSON language packs. |
-| **3-OS Automated Testing & Signing CI/CD** | Runs **479 automated regression tests** across Windows, macOS, and Ubuntu (including real Linux Secret Service E2E under `ja_JP.UTF-8` locale) plus NuGet high-severity vulnerability enforcement (`NU1903`/`NU1904`). Built-in Windows Azure Artifact Signing (OIDC) and macOS Developer ID signing/notarization pipeline. |
+| **3-OS Automated Testing & Signing CI/CD** | Runs **483 automated regression tests** across Windows, macOS, and Ubuntu (including real Linux Secret Service E2E under `ja_JP.UTF-8` locale) plus NuGet high-severity vulnerability enforcement (`NU1903`/`NU1904`). Built-in Windows Azure Artifact Signing (OIDC) and macOS Developer ID signing/notarization pipeline. |
 
 ---
 
@@ -77,7 +77,7 @@ Download prebuilt packages for your OS from [Releases](https://github.com/saless
 2. Double-click `build.bat` (or `build_installer.bat`) — or `build_standalone.bat` for self-contained builds with `.NET 10` bundled.
    - Automatically detects your Windows architecture (`x64` / `arm64` / `x86`), installs `.NET 10 SDK` if missing, and builds **both the Portable EXE and the Windows Setup Installer EXE**.
 3. Run your preferred edition:
-   - **Installer Edition**: `dist-installer\FTPDX_Setup_v1.1.36.exe` (or `dist-installer-standalone\FTPDX_Setup_v1.1.36_standalone.exe`)
+   - **Installer Edition**: `dist-installer\FTPDX_Setup_v1.2.0.exe` (or `dist-installer-standalone\FTPDX_Setup_v1.2.0_standalone.exe`)
    - **Portable Edition**: `dist\FTPDX.exe` (or `dist-standalone\FTPDX.exe`)
 
 ### macOS / Linux (.NET 10 SDK)
@@ -89,7 +89,7 @@ dotnet run --project src/FTPDX.Desktop/FTPDX.Desktop.csproj -c Release
 ```
 
 ### GitHub Actions Automated Releases
-Pushing any `v*` tag (e.g., `v1.1.36`) triggers `.github/workflows/build-and-release.yml` to run all 479 tests across 3 OSes and publish all 8 release assets plus `SHA256SUMS.txt` to [Releases](https://github.com/salessystem-inc/ftpdx/releases). For enabling production code signing (Windows Azure Artifact Signing OIDC / macOS Developer ID + Notarization), see [`docs/en/04_BUILD_AND_RELEASE_GUIDE.md`](./docs/en/04_BUILD_AND_RELEASE_GUIDE.md).
+Pushing any `v*` tag (e.g., `v1.2.0`) triggers `.github/workflows/build-and-release.yml` to run all 483 tests across 3 OSes and publish all 8 release assets plus `SHA256SUMS.txt` to [Releases](https://github.com/salessystem-inc/ftpdx/releases). For enabling production code signing (Windows Azure Artifact Signing OIDC / macOS Developer ID + Notarization), see [`docs/en/04_BUILD_AND_RELEASE_GUIDE.md`](./docs/en/04_BUILD_AND_RELEASE_GUIDE.md).
 
 ---
 

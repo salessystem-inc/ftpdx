@@ -403,7 +403,7 @@ public static class InstallerEngine
         }
     }
     public const string AppName = "FTPDX";
-    public const string AppVersion = "1.1.36";
+    public const string AppVersion = "1.2.0";
     private const int MaxPayloadEntries = 500;
     private const long MaxPayloadUncompressedBytes = 500L * 1024 * 1024; // 500MB
     public const string Publisher = "salessystem-inc";
@@ -2967,6 +2967,41 @@ public static class InstallerEngine
     /// ・パス文字列をコマンドラインへ結合しない（&amp; | ^ ! ) 等のコマンドインジェクション完全防止）
     /// ・空フォルダのみ削除（他ファイルは絶対に削除しない）
     /// </summary>
+    /// <summary>
+    /// v1.2.0: インストール完了後の FTPDX.exe 起動用 ProcessStartInfo を構築する。
+    /// インストーラーが管理者昇格 (UAC) で実行されていた場合、そのまま子プロセスを起動すると
+    /// FTPDX.exe も管理者権限を継承し、通常権限の Windows エクスプローラーからのドラッグ＆ドロップが
+    /// Windows UIPI により遮断されるため、explorer.exe 経由で通常ユーザー権限として起動する。
+    /// </summary>
+    public static ProcessStartInfo BuildPostInstallLaunchStartInfo(
+        string exePath,
+        string installDir,
+        bool isElevated,
+        string? explorerExeOverride = null)
+    {
+        string fullExe = Path.GetFullPath(exePath);
+        if (isElevated)
+        {
+            string explorerExe = !string.IsNullOrWhiteSpace(explorerExeOverride)
+                ? explorerExeOverride!
+                : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe");
+            if (!File.Exists(explorerExe)) explorerExe = "explorer.exe";
+            var psi = new ProcessStartInfo(explorerExe)
+            {
+                UseShellExecute = false,
+                WorkingDirectory = installDir
+            };
+            psi.ArgumentList.Add(fullExe);
+            return psi;
+        }
+
+        return new ProcessStartInfo(fullExe)
+        {
+            WorkingDirectory = installDir,
+            UseShellExecute = true
+        };
+    }
+
     public static void ScheduleSelfCleanupAfterExit(string uninstallerExe, string installDir)
     {
         // P2-04: 一意退避名 (._ftpdx_del_<32hex>.exe) 以外の固定パスに対する遅延削除は安全のため絶対に起動しない

@@ -1041,4 +1041,25 @@ public sealed class WindowsInstallerAndIntegrationTests : IDisposable
         WindowsRegistryStartupManager.Register();
         Assert.IsType<WindowsRegistryStartupManager>(PlatformServices.StartupManager);
     }
+
+    [Fact]
+    public void InstallerEngine_BuildPostInstallLaunchStartInfo_UsesExplorerWhenElevatedToPreserveExplorerDragDrop()
+    {
+        // v1.2.0: When installer runs elevated (UAC), launching FTPDX.exe via explorer.exe avoids
+        // inheriting Administrator integrity (which would cause Windows UIPI to block Explorer drag-and-drop)!
+        string installDir = Path.Combine(_tempRoot, "v120_launch_test");
+        Directory.CreateDirectory(installDir);
+        string exePath = Path.Combine(installDir, "FTPDX.exe");
+
+        var elevatedPsi = InstallerEngine.BuildPostInstallLaunchStartInfo(exePath, installDir, isElevated: true);
+        Assert.False(elevatedPsi.UseShellExecute);
+        Assert.Contains("explorer.exe", elevatedPsi.FileName, StringComparison.OrdinalIgnoreCase);
+        Assert.Single(elevatedPsi.ArgumentList);
+        Assert.Equal(Path.GetFullPath(exePath), elevatedPsi.ArgumentList[0]);
+
+        var normalPsi = InstallerEngine.BuildPostInstallLaunchStartInfo(exePath, installDir, isElevated: false);
+        Assert.True(normalPsi.UseShellExecute);
+        Assert.Equal(Path.GetFullPath(exePath), normalPsi.FileName);
+    }
 }
+

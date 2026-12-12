@@ -1,3 +1,16 @@
+## [v1.2.0] - 2026-12-12 (UI/UX 改善: Windows エクスプローラー＆左ペインからの直接 D&D アップロード完全対応、暗号化選択の「自動 (推奨)」デフォルト徹底＆意図しない FTPS 切替防止)
+
+### Fixed & Improved
+- **【エクスプローラー＆アプリ内 D&D アップロード完全対応（FFFTP 互換）】(`MainForm.cs`, `src/FTPDX.Desktop/MainWindow.cs`, `src/FTPDX.Core/FtpTransferEngine.cs`, `installer/InstallerEngine.cs`, `installer/SetupForm.cs`)**:
+  - WinForms 版（`MainForm.cs`）の右ペイン全体（`_remotePane`・リモートファイル一覧・バナー・フッター）へ `DragEnter` / `DragOver` / `DragDrop` を再帰設定し、開いているリモートフォルダへ Windows エクスプローラーから選択したファイル／フォルダを直接ドラッグ＆ドロップでアップロード可能化。ドロップ時にウィンドウを前面化（`Activate()`）し、確認ダイアログが裏へ隠れる問題を防止。
+  - `_lvLocal` へ `ItemDrag` を実装し、FTPDX 内の左ペインから右ペインへの直接ドラッグ＆ドロップアップロードにも対応。
+  - Avalonia 版（`MainWindow.cs`）でも右ペイン全体（`Border` / `ListBox`）へドロップ受付を拡張。
+  - Windows インストーラー（`InstallerEngine.BuildPostInstallLaunchStartInfo` / `SetupForm.cs`）で管理者権限昇格時の完了後 `FTPDX.exe` 起動を `explorer.exe` 経由の通常権限へ切り替え、Windows UIPI によるエクスプローラー D&D 遮断を根本解消（手動で管理者起動した場合もログへ案内を出力）。
+- **【「暗号化」の自動 (推奨) デフォルト徹底 ＆ 繋がらない FTPS への自動切替防止】(`src/FTPDX.Core/BookmarkManager.cs`, `MainForm.cs`, `src/FTPDX.Desktop/MainWindow.cs`)**:
+  - `FtpBookmark.LockFtpEncryption`（既定 `false`）および `BookmarkManager.ResolveEffectiveUiEncryption()` を新設。FFFTP INI から取り込んだブックマークや既存 FTP 系ブックマークを選択しても、ユーザーが明示的に特定方式で固定保存した場合を除き、上部の「暗号化」欄は常に **`自動 (推奨)`** を選択するよう修正（SFTP / WebDAV / Amazon S3 は従来どおりプロトコルを維持）。
+  - WinForms 版で `_cmbEncryption` がドロップダウン展開されていない状態での誤マウスホイール切替を抑止。
+- **【自動回帰テスト拡充】`ResolveEffectiveUiEncryption`、FFFTP INI 移行後の自動 (推奨) 既定、`CaptureDroppedLocalPaths`、および Windows インストーラーの非昇格起動の 4 件の `[Fact]` テストを追加（計 483 実行ケース：3 OS Core 446 ケース ＋ Windows 37 ケース）**。
+
 ## [v1.1.36] - 2026-12-12 (P1 2件＋P2 8件 全 10 件修正: ローカル自動バックアップの 2 段階隔離＆SHA-256 実内容照合、ダウンロード 550 拒否＆ドット項目対応、MDTM UTC 時刻修正、FTP 特殊権限・複数フォルダ初期値・450 一時障害保護・空 LIST -a 矛盾検知・生 MLST O(1) 照会)
 
 ### Security & Critical Fixes (P1: 全 2 件完了)

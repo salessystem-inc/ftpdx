@@ -24,7 +24,7 @@ namespace FTPDX.Desktop;
 
 public sealed class MainWindow : Window
 {
-    private const string AppVersion = "1.1.36";
+    private const string AppVersion = "1.2.0";
 
     private readonly FtpTransferEngine _engine = new();
     private readonly AppSettings _settings;
@@ -911,7 +911,11 @@ public sealed class MainWindow : Window
         remoteScroll.SizeChanged += (_, e) => _remoteColWidths.UpdateViewportWidth(e.NewSize.Width);
 
         dock.Children.Add(remoteScroll);
-        return new Border { BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(4), Child = dock };
+        var remoteBorder = new Border { BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(4), Child = dock };
+        DragDrop.SetAllowDrop(remoteBorder, true);
+        remoteBorder.AddHandler(DragDrop.DragOverEvent, OnRemotePaneDragOver);
+        remoteBorder.AddHandler(DragDrop.DropEvent, OnRemotePaneDrop);
+        return remoteBorder;
     }
 
     private Border BuildColumnHeaderRow(Action<string> onSortColumn, PaneColumnWidthsState widths, bool includePermissionsColumn = false)
@@ -1294,7 +1298,8 @@ public sealed class MainWindow : Window
         if (idx < 0 || idx >= _filteredBookmarks.Count) return;
 
         var bm = _filteredBookmarks[idx];
-        _cmbProtocol.SelectedIndex = bm.Encryption switch
+        var uiEnc = BookmarkManager.ResolveEffectiveUiEncryption(bm);
+        _cmbProtocol.SelectedIndex = uiEnc switch
         {
             EncryptionOption.PlainFtp => 1,
             EncryptionOption.ExplicitFtps => 2,
@@ -1377,6 +1382,7 @@ public sealed class MainWindow : Window
             Port = info.Port,
             User = info.User,
             Encryption = info.Encryption,
+            LockFtpEncryption = info.Encryption.IsFtpFamily() && info.Encryption != EncryptionOption.Auto,
             AllowInvalidCert = info.AllowInvalidCert,
             EnableFolderFilter = _chkFilter.IsChecked == true,
             FilterFolder = (_txtFilter.Text ?? "").Trim(),
@@ -2837,19 +2843,28 @@ public sealed class MainWindow : Window
 
     private void OnRemotePaneDragOver(object? sender, DragEventArgs e)
     {
-        e.DragEffects = (CanStartRemoteTransferOrMutation() && e.DataTransfer.Contains(DataFormat.File))
-            ? DragDropEffects.Copy
-            : DragDropEffects.None;
+        if (CanStartRemoteTransferOrMutation() && e.DataTransfer.Contains(DataFormat.File))
+        {
+            e.DragEffects = DragDropEffects.Copy;
+            e.Handled = true;
+        }
+        else
+        {
+            e.DragEffects = DragDropEffects.None;
+        }
     }
 
     private async void OnRemotePaneDrop(object? sender, DragEventArgs e)
     {
-        if (!CanStartRemoteTransferOrMutation()) return;
+        if (e.Handled || !CanStartRemoteTransferOrMutation()) return;
         var files = e.DataTransfer.TryGetFiles();
         if (files == null) return;
         var paths = files.Select(f => f.TryGetLocalPath()).Where(p => !string.IsNullOrWhiteSpace(p)).Select(p => p!).ToList();
-        if (paths.Count == 0) return;
-        await StartUploadAsync(FtpTransferEngine.CaptureLocalSelectionTargets(paths));
+        var droppedTargets = FtpTransferEngine.CaptureDroppedLocalPaths(paths);
+        if (droppedTargets.Length == 0) return;
+        e.Handled = true;
+        try { Activate(); } catch { }
+        await StartUploadAsync(droppedTargets);
     }
 
     private void OnGlobalKeyDown(object? sender, KeyEventArgs e)

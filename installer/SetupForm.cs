@@ -1566,13 +1566,24 @@ public class SetupForm : Form
                 {
                     try
                     {
-                        Process.Start(new ProcessStartInfo(exePath)
-                        {
-                            WorkingDirectory = _completedInstallDir,
-                            UseShellExecute = true
-                        });
+                        var launchPsi = InstallerEngine.BuildPostInstallLaunchStartInfo(
+                            exePath,
+                            _completedInstallDir,
+                            Environment.IsPrivilegedProcess);
+                        Process.Start(launchPsi);
                     }
-                    catch { }
+                    catch
+                    {
+                        try
+                        {
+                            Process.Start(new ProcessStartInfo(exePath)
+                            {
+                                WorkingDirectory = _completedInstallDir,
+                                UseShellExecute = true
+                            });
+                        }
+                        catch { }
+                    }
                 }
             }
 

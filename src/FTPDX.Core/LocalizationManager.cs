@@ -272,6 +272,8 @@ public static class LocalizationManager
         ["status.progress"] = "進捗: {0:N0} / {1:N0}  (成功: {2:N0}, スキップ: {3:N0}, 失敗: {4:N0}) | 転送量: {5}{6}",
         ["status.speed"] = " | 速度: {0}/s",
         ["status.local_dnd"] = "ローカルフォルダを指定しました (DL先 / UP元): {0}",
+        ["status.remote_dnd_ready"] = "ドロップして現在のリモートフォルダへアップロード: {0}",
+        ["log.elevated_dnd_hint"] = "[案内] 管理者権限で起動中のため、通常権限のエクスプローラーからのドラッグ＆ドロップが Windows の仕様 (UIPI) で制限される場合があります。通常権限で起動するとエクスプローラーからの D&D アップロードが利用できます。",
         ["status.hint"] = "Ctrl+B: ブックマーク検索 | F5: 更新 | Esc: 選択解除 | BackSpace: 親フォルダ | Delete: 削除 | 左D&D: フォルダ指定 | 右D&D: 即UP",
         ["tab.log"] = "転送ログ",
         ["tab.failed"] = "失敗リスト ({0})",
@@ -785,6 +787,8 @@ public static class LocalizationManager
         ["status.progress"] = "Progress: {0:N0} / {1:N0}  (Done: {2:N0}, Skipped: {3:N0}, Failed: {4:N0}) | Transferred: {5}{6}",
         ["status.speed"] = " | Speed: {0}/s",
         ["status.local_dnd"] = "Local folder set (DL target / UP source): {0}",
+        ["status.remote_dnd_ready"] = "Drop to upload into current remote folder: {0}",
+        ["log.elevated_dnd_hint"] = "[Info] Running elevated (Administrator); Windows UIPI may block drag-and-drop from a standard Explorer window. Launch FTPDX with normal user privileges for Explorer drag-and-drop.",
         ["status.hint"] = "Ctrl+B: Search Bookmarks | F5: Refresh | Esc: Clear Selection | BackSpace: Up | Delete: Delete | Left D&D: Set Folder | Right D&D: Upload",
         ["tab.log"] = "Transfer Log",
         ["tab.failed"] = "Failed ({0})",
@@ -1348,7 +1352,7 @@ public static class LocalizationManager
             Code = "xx-XX",
             Name = "Your Language Name",
             Author = "Your Name",
-            Version = "1.1.36",
+            Version = "1.2.0",
             Strings = new Dictionary<string, string>(baseDict, StringComparer.Ordinal)
         };
 

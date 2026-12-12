@@ -55,6 +55,9 @@ public class FtpBookmark
     public string User { get; set; } = "";
     public string EncryptedPassword { get; set; } = "";
     public EncryptionOption Encryption { get; set; } = EncryptionOption.Auto;
+    // v1.2.0: FTP 系ブックマークでユーザーが明示的に特定方式（FTPS/平文等）へ固定保存した場合のみ true。
+    // FFFTP INI 移行や既定保存 (false) では UI 選択時に常に「自動 (推奨)」を優先し、非対応サーバーへの誤固定による接続失敗を防ぐ。
+    public bool LockFtpEncryption { get; set; } = false;
     public bool AllowInvalidCert { get; set; } = false;
     public bool EnableFolderFilter { get; set; } = false;
     public string FilterFolder { get; set; } = "";
@@ -256,6 +259,7 @@ public static class BookmarkManager
             User = src.User,
             EncryptedPassword = newEncryptedPassword,
             Encryption = src.Encryption,
+            LockFtpEncryption = src.LockFtpEncryption,
             AllowInvalidCert = src.AllowInvalidCert,
             EnableFolderFilter = src.EnableFolderFilter,
             FilterFolder = src.FilterFolder,
@@ -491,6 +495,19 @@ public static class BookmarkManager
     /// ブックマーク一覧を前方一致で高速絞り込みする。
     /// 優先度: (1) 表示名の前方一致 -> (2) FFFTPグループ配下ホスト名の前方一致 -> (3) ホストアドレスの前方一致
     /// </summary>
+    /// <summary>
+    /// v1.2.0: ブックマーク選択時に上部「暗号化」ドロップダウンへ適用する実効方式を解決する。
+    /// ・FTP 系（Auto / PlainFtp / ExplicitFtps / ImplicitFtps）は、ユーザーが明示固定して保存した
+    ///   (LockFtpEncryption == true) 場合を除き常に「自動 (推奨)」(EncryptionOption.Auto) を返す。
+    /// ・SFTP / WebDAV / Amazon S3 は別プロトコルのため保存済みのプロトコルをそのまま維持する。
+    /// </summary>
+    public static EncryptionOption ResolveEffectiveUiEncryption(FtpBookmark? bookmark)
+    {
+        if (bookmark == null) return EncryptionOption.Auto;
+        if (!bookmark.Encryption.IsFtpFamily()) return bookmark.Encryption;
+        return bookmark.LockFtpEncryption ? bookmark.Encryption : EncryptionOption.Auto;
+    }
+
     public static List<FtpBookmark> FilterByPrefix(IEnumerable<FtpBookmark> bookmarks, string? prefix)
     {
         var all = bookmarks as IList<FtpBookmark> ?? bookmarks.ToList();

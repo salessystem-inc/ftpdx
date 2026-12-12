@@ -7394,5 +7394,76 @@ public sealed class PlatformServicesTests : IDisposable
         public Task<long> VerifyFileKindAndSizeAsync(string d, string p, bool m, CancellationToken ct) => Task.FromResult((long)Encoding.UTF8.GetByteCount(_content));
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
+
+    [Fact]
+    public void BookmarkManager_ResolveEffectiveUiEncryption_DefaultsFtpFamilyToAutoUnlessExplicitlyLockedAndPreservesOtherProtocols()
+    {
+        // v1.2.0:
+        // 1) Imported or legacy FTP bookmarks with LockFtpEncryption=false (default) MUST resolve to Auto (推奨)
+        //    so selecting a bookmark never forces a broken FTPS mode onto a plain-FTP server!
+        var legacyFtpes = new FtpBookmark { Name = "Legacy", Host = "ftp.example.jp", Port = 21, Encryption = EncryptionOption.ExplicitFtps, LockFtpEncryption = false };
+        var legacyFtpis = new FtpBookmark { Name = "Legacy990", Host = "ftp.example.jp", Port = 990, Encryption = EncryptionOption.ImplicitFtps, LockFtpEncryption = false };
+        var legacyPlain = new FtpBookmark { Name = "LegacyPlain", Host = "ftp.example.jp", Port = 21, Encryption = EncryptionOption.PlainFtp, LockFtpEncryption = false };
+        Assert.Equal(EncryptionOption.Auto, BookmarkManager.ResolveEffectiveUiEncryption(legacyFtpes));
+        Assert.Equal(EncryptionOption.Auto, BookmarkManager.ResolveEffectiveUiEncryption(legacyFtpis));
+        Assert.Equal(EncryptionOption.Auto, BookmarkManager.ResolveEffectiveUiEncryption(legacyPlain));
+
+        // 2) Explicitly locked FTP bookmark (saved by user with explicit mode) preserves its locked mode
+        var lockedFtpes = new FtpBookmark { Name = "Locked", Host = "secure.example.jp", Port = 21, Encryption = EncryptionOption.ExplicitFtps, LockFtpEncryption = true };
+        var lockedPlain = new FtpBookmark { Name = "LockedPlain", Host = "plain.example.jp", Port = 21, Encryption = EncryptionOption.PlainFtp, LockFtpEncryption = true };
+        Assert.Equal(EncryptionOption.ExplicitFtps, BookmarkManager.ResolveEffectiveUiEncryption(lockedFtpes));
+        Assert.Equal(EncryptionOption.PlainFtp, BookmarkManager.ResolveEffectiveUiEncryption(lockedPlain));
+
+        // 3) Non-FTP protocols (SFTP / WebDAV / Amazon S3) always preserve their protocol regardless of LockFtpEncryption
+        Assert.Equal(EncryptionOption.Sftp, BookmarkManager.ResolveEffectiveUiEncryption(new FtpBookmark { Encryption = EncryptionOption.Sftp }));
+        Assert.Equal(EncryptionOption.WebDavHttps, BookmarkManager.ResolveEffectiveUiEncryption(new FtpBookmark { Encryption = EncryptionOption.WebDavHttps }));
+        Assert.Equal(EncryptionOption.WebDavHttp, BookmarkManager.ResolveEffectiveUiEncryption(new FtpBookmark { Encryption = EncryptionOption.WebDavHttp }));
+        Assert.Equal(EncryptionOption.AmazonS3, BookmarkManager.ResolveEffectiveUiEncryption(new FtpBookmark { Encryption = EncryptionOption.AmazonS3 }));
+        Assert.Equal(EncryptionOption.Auto, BookmarkManager.ResolveEffectiveUiEncryption(null));
+    }
+
+    [Fact]
+    public void FfftpIniMigrator_ImportedFtpsBookmark_DefaultsUiSelectionToAutoRecommended()
+    {
+        // v1.2.0: FFFTP INI imported bookmarks preserve raw Encryption metadata while keeping LockFtpEncryption=false,
+        // so selecting them in the UI defaults cleanly to Auto (推奨) instead of failing on non-FTPS servers!
+        string iniPath = Path.Combine(_tempRoot, "v120_ffftp_auto_ui.ini");
+        File.WriteAllText(
+            iniPath,
+            "[FFFTP\\Host\\0]\r\nSet=0\r\nHostName=TestSite\r\nHostAdrs=ftp.example.jp\r\nUserName=alice\r\nPort=21\r\nNoEncryption=0\r\nFTPES=1\r\n",
+            Encoding.UTF8);
+
+        var imported = FfftpIniMigrator.ImportFromIni(iniPath);
+        Assert.Single(imported.Bookmarks);
+        Assert.Equal(EncryptionOption.ExplicitFtps, imported.Bookmarks[0].Encryption);
+        Assert.False(imported.Bookmarks[0].LockFtpEncryption);
+        Assert.Equal(EncryptionOption.Auto, BookmarkManager.ResolveEffectiveUiEncryption(imported.Bookmarks[0]));
+    }
+
+    [Fact]
+    public void FtpTransferEngine_CaptureDroppedLocalPaths_AcceptsExplorerFilesAndFoldersAndDeduplicates()
+    {
+        // v1.2.0: Dropped paths from Windows Explorer / left pane capture files and folders cleanly,
+        // ignore blank entries, and deduplicate repeated paths!
+        string dropDir = Path.Combine(_tempRoot, "v120_dnd_drop");
+        string subDir = Path.Combine(dropDir, "assets");
+        Directory.CreateDirectory(subDir);
+        string fileA = Path.Combine(dropDir, "index.html");
+        File.WriteAllText(fileA, "<h1>v1.2.0</h1>", new UTF8Encoding(false));
+
+        var captured = FtpTransferEngine.CaptureDroppedLocalPaths(new[]
+        {
+            "",
+            "   ",
+            fileA,
+            fileA, // duplicate
+            subDir
+        });
+
+        Assert.Equal(2, captured.Length);
+        Assert.Contains(captured, t => !t.IsDirectory && string.Equals(Path.GetFullPath(t.LocalPath), Path.GetFullPath(fileA), StringComparison.OrdinalIgnoreCase));
+        Assert.Contains(captured, t => t.IsDirectory && string.Equals(Path.GetFullPath(t.LocalPath), Path.GetFullPath(subDir), StringComparison.OrdinalIgnoreCase));
+        Assert.Empty(FtpTransferEngine.CaptureDroppedLocalPaths(null));
+    }
 }
 
