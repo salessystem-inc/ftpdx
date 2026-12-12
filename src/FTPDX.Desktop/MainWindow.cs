@@ -24,7 +24,7 @@ namespace FTPDX.Desktop;
 
 public sealed class MainWindow : Window
 {
-    private const string AppVersion = "1.1.35";
+    private const string AppVersion = "1.1.36";
 
     private readonly FtpTransferEngine _engine = new();
     private readonly AppSettings _settings;
@@ -1928,13 +1928,9 @@ public sealed class MainWindow : Window
 
         string targetSession = _engine.ActiveSessionId;
         string basePath = _remoteLoadedPath;
-        bool hasDir = actionableRows.Any(x => x.IsDirectory);
-        RemotePermissions initialPerms = actionableRows.Count == 1 && RemotePermissionHelper.TryExtractFromFtpListItem(actionableRows[0].SourceItem, out var parsedInit)
-            ? parsedInit
-            : (hasDir && actionableRows.Count == 1 ? new RemotePermissions(7, 5, 5) : new RemotePermissions(6, 4, 4));
-        string currentLabel = actionableRows.Count == 1 && RemotePermissionHelper.TryExtractFromFtpListItem(actionableRows[0].SourceItem, out var curP)
-            ? curP.FormatDisplay()
-            : T("chmod.unknown");
+        int directoryTargetCount = actionableRows.Count(x => x.IsDirectory);
+        bool hasDir = directoryTargetCount > 0;
+        var initialState = ChmodDialogInputHelper.ResolveInitialDialogState(actionableRows.Select(x => x.SourceItem).ToList());
         string targetSummary = actionableRows.Count == 1
             ? T("chmod.target_single", actionableRows[0].FullName)
             : T("chmod.target_multi", actionableRows.Count);
@@ -1946,10 +1942,10 @@ public sealed class MainWindow : Window
         var choice = await DesktopDialogs.ShowChmodDialogAsync(
             this,
             targetSummary,
-            currentLabel,
+            initialState,
             _engine.ActiveConnectionDisplay,
-            initialPerms,
             hasDir,
+            directoryTargetCount,
             _theme);
         if (choice == null) return;
 
@@ -1962,14 +1958,17 @@ public sealed class MainWindow : Window
         var targets = targetRows
             .Select(x =>
             {
-                int? knownSpecial = RemotePermissionHelper.TryExtractFromFtpListItem(x.SourceItem, out var ep) ? ep.Special : null;
+                bool hasEp = RemotePermissionHelper.TryExtractFromFtpListItem(x.SourceItem, out var ep);
+                int? knownSpecial = hasEp ? ep.Special : null;
+                int? knownBasic = hasEp ? (ep.Owner * 100 + ep.Group * 10 + ep.Others) : null;
                 return new RemoteSelectionTarget(
                     x.FullName,
                     x.Name,
                     x.IsDirectory,
                     x.Size,
                     IsSymlink: x.ObjectType == FtpObjectType.Link,
-                    KnownSpecialBits: knownSpecial);
+                    KnownSpecialBits: knownSpecial,
+                    KnownBasicMode: knownBasic);
             })
             .ToList();
 

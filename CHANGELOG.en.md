@@ -1,3 +1,20 @@
+## [v1.1.36] - 2026-12-12 (All 2 P1 + All 8 P2 Fixes: Staged Pre-Overwrite SHA-256 Backup & Local Hash Verification, Strict Download Listing with Hidden Files, MDTM UTC Fix, Special-Bit Extraction, Multi-Folder CHMOD Safeguards, Transient 450 Protection, Empty LIST -a Check & Raw MLST O(1) Probe)
+
+### Security & Critical Fixes (P1)
+- **[P1-01] Fixed loss of same-second, same-size server edits when local automatic backup is enabled (`FtpTransferEngine.cs`)**: Forced 2-stage staging (`remotePath -> oldRemote`) whenever local backup is enabled on an existing file, and added `VerifyAndBackupStagedOldBeforeFinalSwapAsync()` to download and SHA-256 verify the isolated pre-overwrite file before swapping `tempRemote -> remotePath` (rolling back `oldRemote -> remotePath` on backup failure).
+- **[P1-02] Enforced SHA-256 verification on local backup files before overwrite (`FtpTransferEngine.cs`)**: Updated `IsExistingLocalBackupFileIntact()` to verify actual file SHA-256 against `snap.Sha256` (and reject empty hashes) so same-length tampered/corrupted local backups always trigger re-backup.
+
+### Fixed & Improved (P2)
+- **[P2-01] Stopped treating `550 Permission denied` subdirectory listings as empty folders during browse and download (`FtpTransferEngine.cs`, `RemoteStorageClients.cs`)**: Unified browse and download scan on `GetListingAllEntriesStrictAsync()` throwing `RemoteProtocolRejectionException` on 5xx listing rejections.
+- **[P2-02] Included hidden dot-files and dot-folders in legacy FTP downloads (`FtpTransferEngine.cs`, `RemoteStorageClients.cs`)**: Reused `GetListingAllEntriesStrictAsync()` (`MLSD` -> `LIST -a` -> `LIST` + warning) across browse, download scan, and recursive CHMOD.
+- **[P2-03] Fixed 9-hour JST timestamp shift on overwrite confirmation dialogs (`FtpTransferEngine.cs`, `RemoteStorageClients.cs`, `MainForm.cs`, `DesktopDialogs.cs`)**: Added `NormalizeFtpMdtmToUtc()` to avoid double-subtracting the local timezone offset on `DateTimeKind.Unspecified` MDTM replies, and unified WinForms/Avalonia display via `FormatRemoteModifiedForLocalDisplay()`.
+- **[P2-04] Preserved existing FTP special bits (`SpecialPermissions` / `UNIX.mode=0000..7777`) when extracting item modes (`FtpTransferEngine.cs`)**: Integrated `FtpListItem.SpecialPermissions` and explicit raw `UNIX.mode` (including `0000`) into `RemotePermissionHelper.TryExtractFromFtpListItem()`.
+- **[P2-05] Replaced hardcoded `644` multi-folder CHMOD default with common-mode / explicit-input rules and search-bit removal confirmation (`FtpTransferEngine.cs`, `MainForm.cs`, `DesktopDialogs.cs`, `MainWindow.cs`, `LocalizationManager.cs`, `lang/*.json`)**.
+- **[P2-06] Prevented transient `450` directory listing errors from modifying parent permissions during recursive CHMOD (`FtpTransferEngine.cs`, `MainForm.cs`, `MainWindow.cs`)**: Restricted minimal owner `r+x` temp-unlock strictly to verified permission denials on directories lacking owner `r+x`, restoring original permissions if re-listing still fails.
+- **[P2-07] Detected contradictory empty `LIST -a` responses on legacy FTP servers (`RemoteStorageClients.cs`)**: Cross-checked empty `LIST -a` against plain `LIST`, returning visible items with a hidden-items warning when contradicted.
+- **[P2-08] Eliminated quadratic parent `LIST` fetches on 4-digit `UNIX.mode` FTP servers (`RemoteStorageClients.cs`)**: Added `ParseRawMlstReply()` executing raw `MLST <exactPath>` directly so explicit 4-digit `UNIX.mode=XXXX` servers complete 1,000 sibling folder probes with 0 parent `LIST` calls.
+- **[Tests]** Updated 2 backup integrity tests for SHA-256 and added 10 `[Fact]` tests in `PlatformServicesTests.cs` covering P1-01, P1-02, and P2-01 through P2-08 (479 total cases: 443 Core on 3 OSes + 36 Windows).
+
 ## [v1.1.35] - 2026-12-12 (P1 + All 3 P2 + All 2 P3 Fixes: Prevent Unintended Recursive Special-Bit Overwrite, Post-LIST MLST TOCTOU Check, Hidden Dot-File Recursive CHMOD, O(1) Single-Item MLST Mode & Linear Scan, Post-Listing Cancel Accounting & Localized Type-Mismatch Error)
 
 ### Security & Critical Fixes (P1)

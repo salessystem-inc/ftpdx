@@ -2,7 +2,7 @@
   "code": "en",
   "name": "English",
   "author": "salessystem-inc",
-  "version": "1.1.35",
+  "version": "1.1.36",
   "strings": {
     "app.title": "FTPDX {0} — Lightweight Resilient Parallel FTP/FTPS Client",
     "app.about_title": "About FTPDX",
@@ -508,6 +508,10 @@
     "chmod.special_conflict": "A 4-digit mode is entered while \"Also modify special bits\" is unchecked.\nEnter a 3-digit mode (e.g. 755) to preserve existing special bits, or check \"Also modify special bits\" to modify them explicitly.",
     "chmod.err_type_mismatch": "Aborted because item type changed (expected: {0}, actual: {1})",
     "chmod.warn_hidden_unverified": "{0}: Server rejected LIST -a, so hidden files/folders (dot-files) could not be verified during recursive CHMOD.",
-    "chmod.warnings_note": "\n\n[Warnings ({0})]\n{1}"
+    "chmod.warnings_note": "\n\n[Warnings ({0})]\n{1}",
+    "chmod.mixed_or_unknown": "Mixed / Unknown (enter mode explicitly)",
+    "chmod.common_basic_mixed_special": "{0} (common basic mode; mixed special bits)",
+    "chmod.confirm_remove_dir_exec_title": "Confirm Removing Folder Execute (Search) Permission",
+    "chmod.confirm_remove_dir_exec_body": "The specified permission ({0}) removes all execute/search (x) bits from folders.\n\nApplying this to {1} folder(s) may prevent traversing or accessing items inside them.\nDo you want to continue? (Recommended default: No)"
   }
 }

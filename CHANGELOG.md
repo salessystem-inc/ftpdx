@@ -1,3 +1,31 @@
+## [v1.1.36] - 2026-12-12 (P1 2件＋P2 8件 全 10 件修正: ローカル自動バックアップの 2 段階隔離＆SHA-256 実内容照合、ダウンロード 550 拒否＆ドット項目対応、MDTM UTC 時刻修正、FTP 特殊権限・複数フォルダ初期値・450 一時障害保護・空 LIST -a 矛盾検知・生 MLST O(1) 照会)
+
+### Security & Critical Fixes (P1: 全 2 件完了)
+- **【P1-01】ローカル自動バックアップ有効時に、同一秒・同サイズでの別更新が退避されずに失われる問題を解消 (`src/FTPDX.Core/FtpTransferEngine.cs`)**:
+  - ローカル自動バックアップが有効かつ既存ファイルがある場合、`ExecuteSafeUploadCoreAsync` が直接リネームをスキップして必ず **2 段階退避 (`remotePath -> oldRemote`)** へ進むよう変更。
+  - 新設の `VerifyAndBackupStagedOldBeforeFinalSwapAsync()` により、サーバー上で隔離・固定された直前版 (`oldRemote`) を取得して SHA-256 を検証。初回スナップショットと内容が異なる（同一秒・同サイズ更新含む）場合は別名で退避保存・SHA-256 検証・`manifest.json` 永続化を完了してから切替へ進み、退避失敗時は `oldRemote -> remotePath` へ自動ロールバックして直前版を保護。
+- **【P1-02】ローカル退避ファイルが同サイズの別内容へ変わっても上書きを続行する問題を修正 (`src/FTPDX.Core/FtpTransferEngine.cs`)**:
+  - `IsExistingLocalBackupFileIntact()` を強化し、存在・読取・サイズ確認に加えて実ファイルの SHA-256 と `snap.Sha256` の完全一致（および `snap.Sha256` 非空）を必須検証。不一致や欠損時は再退避を強制。
+
+### Fixed & Improved (P2: 全 8 件完了)
+- **【P2-01】配下フォルダの `550` 一覧取得拒否が空フォルダ扱いされダウンロードが失敗 0 件になる問題を修正 (`FtpTransferEngine.cs`, `RemoteStorageClients.cs`)**:
+  - `ListDirectoryAsync`（閲覧）および `ScanRemoteDirectoryRecursiveAsync`（ダウンロード／プレビュー探索）を厳密応答検証付き一覧取得 (`GetListingAllEntriesStrictAsync`) へ統一し、`ValidateAutoConnectListingOutcome` が 5xx 拒否時に `RemoteProtocolRejectionException` を送出するよう修正。
+- **【P2-02】旧式 FTP でのサイト一式ダウンロードでドットファイル・隠しフォルダが漏れる問題を修正 (`FtpTransferEngine.cs`, `RemoteStorageClients.cs`)**:
+  - 全件列挙（`MLSD` → `LIST -a` → `LIST`＋警告）を `GetListingAllEntriesStrictAsync` として共通化し、閲覧・ダウンロード探索・再帰 CHMOD すべてで隠し項目を取得可能化。
+- **【P2-03】日本時間の上書き確認画面でサーバー更新日時の新旧が 9 時間ずれる問題を修正 (`FtpTransferEngine.cs`, `RemoteStorageClients.cs`, `MainForm.cs`, `DesktopDialogs.cs`)**:
+  - `FtpTransferEngine.NormalizeFtpMdtmToUtc()` を新設し、FluentFTP が `DateTimeKind.Unspecified` で返す MDTM の UTC 時刻へ `.ToUniversalTime()` を掛けて 9 時間二重減算していた不具合を解消。WinForms / Avalonia 両上書き確認ダイアログの表示も `FormatRemoteModifiedForLocalDisplay()` でローカル時刻変換へ統一。
+- **【P2-04】FTP で `MLSD` の `UNIX.mode=2755` 等から特殊権限が落ち、Sticky 追加時に SetGID が消える問題を修正 (`src/FTPDX.Core/FtpTransferEngine.cs`)**:
+  - `RemotePermissionHelper.TryExtractFromFtpListItem()` で `item.SpecialPermissions`（`SetUserID`/`SetGroupID`/`Sticky`）および生行の `UNIX.mode=0000..7777`（明示的な `0000` 含む）を統合抽出するよう修正。
+- **【P2-05】複数フォルダ選択時の CHMOD 初期値が一律 `644` になる問題を修正 (`FtpTransferEngine.cs`, `MainForm.cs`, `DesktopDialogs.cs`, `MainWindow.cs`, `LocalizationManager.cs`, `lang/*.json`)**:
+  - `ChmodDialogInputHelper.ResolveInitialDialogState()` を新設し、複数選択時は全対象の基本権限が同一なら共通値（例：`755`）、混在または不明時は空欄として明示入力を必須化。さらにフォルダの全検索権限 (`x`) を外す指定時は確認ダイアログを表示。
+- **【P2-06】一覧取得の一時障害 (`450`) で親フォルダの権限が先に変更される問題を修正 (`FtpTransferEngine.cs`, `MainForm.cs`, `MainWindow.cs`)**:
+  - `IsDirectoryListingPermissionDenied()` と `RemoteSelectionTarget.KnownBasicMode` を導入し、親権限の一時解除は明確な権限拒否（`550 Permission denied` 等）かつ実際に所有者 `r+x` を欠いている場合のみ最小限 (`owner | 5`) で実行し、再列挙失敗時は元の権限へ復元して結果を報告。
+- **【P2-07】`LIST -a` が空で正常終了した旧式 FTP で可視ファイルまでスキップされる回帰を修正 (`src/FTPDX.Core/RemoteStorageClients.cs`)**:
+  - `LIST -a` が 0 件を返した場合に通常 `LIST` と照合し、通常 `LIST` に項目がある矛盾を検知したら通常 `LIST` の結果を採用しつつ隠し項目未確認の警告を出力。
+- **【P2-08】4 桁 `UNIX.mode` を返す FTP でも 1,000 フォルダ照会で親一覧 100 万行が発生していた問題を解消 (`src/FTPDX.Core/RemoteStorageClients.cs`)**:
+  - `FtpRemoteStorageClient.ParseRawMlstReply()` を新設し、`InnerClient.Execute($"MLST {exactPath}")` の生応答から対象パス一致・種別・リンク・明示 4 桁 `UNIX.mode=XXXX` を直接解析。4 桁応答サーバーでは 1,000 フォルダでも親 `LIST` 0 回で完結。
+- **【自動回帰テスト拡充】P1-01・P1-02・P2-01〜P2-08 の全 10 件を検証する 10 件の `[Fact]` テストを追加（計 479 実行ケース：3 OS Core 443 ケース ＋ Windows 36 ケース）**。
+
 ## [v1.1.35] - 2026-12-12 (P1 1件＋P2 3件＋P3 2件 全修正: CHMOD 特殊権限の意図しない一括上書き防止、FTP 単体照会 TOCTOU 再検証、再帰 CHMOD の隠しファイル対応、MLST 4桁単体照会＋O(1)親照合最適化、一覧受領直後の中断集計修正、英語種別エラー＆パス重複修正)
 
 ### Security & Critical Fixes (P1: 1件修正)

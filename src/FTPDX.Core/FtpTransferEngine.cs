@@ -45,7 +45,8 @@ public record RemoteSelectionTarget(
     bool IsDirectory,
     long Size,
     bool IsSymlink = false,
-    int? KnownSpecialBits = null);
+    int? KnownSpecialBits = null,
+    int? KnownBasicMode = null);
 
 public sealed class RemoteSymlinkSkippedException : Exception
 {
@@ -195,6 +196,106 @@ public static class ChmodDialogInputHelper
         confirmedPerms = new RemotePermissions(parsed.Owner, parsed.Group, parsed.Others, 0);
         return true;
     }
+
+    public sealed record ChmodInitialDialogState(
+        RemotePermissions? InitialPermissions,
+        string InitialEditorText,
+        string CurrentPermissionsLabel,
+        bool RequiresExplicitInput);
+
+    /// <summary>
+    /// P2-05 (v1.1.36): 単一／複数選択時の CHMOD ダイアログ初期状態を算出する。
+    /// ・複数選択時は全対象の基本 3 桁権限が一致する場合のみ共通値を初期表示し、
+    ///   混在または不明時は一律 644 にせず空欄にして明示入力を必須化する。
+    /// </summary>
+    public static ChmodInitialDialogState ResolveInitialDialogState(IReadOnlyList<FtpListItem?> actionableItems)
+    {
+        if (actionableItems == null || actionableItems.Count == 0)
+        {
+            return new ChmodInitialDialogState(null, "", LocalizationManager.T("chmod.unknown"), true);
+        }
+
+        if (actionableItems.Count == 1)
+        {
+            var single = actionableItems[0];
+            if (RemotePermissionHelper.TryExtractFromFtpListItem(single, out var parsedSingle))
+            {
+                return new ChmodInitialDialogState(
+                    parsedSingle,
+                    FormatEditorText(parsedSingle, changeSpecialBits: false),
+                    parsedSingle.FormatDisplay(),
+                    false);
+            }
+            bool isSingleDir = single?.Type == FtpObjectType.Directory;
+            var fallback = isSingleDir ? new RemotePermissions(7, 5, 5) : new RemotePermissions(6, 4, 4);
+            return new ChmodInitialDialogState(
+                fallback,
+                fallback.BasicOctalText,
+                LocalizationManager.T("chmod.unknown"),
+                false);
+        }
+
+        RemotePermissions? first = null;
+        bool allKnown = true;
+        bool sameBasic = true;
+        bool sameSpecial = true;
+
+        foreach (var item in actionableItems)
+        {
+            if (!RemotePermissionHelper.TryExtractFromFtpListItem(item, out var cur))
+            {
+                allKnown = false;
+                break;
+            }
+            if (!first.HasValue)
+            {
+                first = cur;
+            }
+            else
+            {
+                if (cur.Owner != first.Value.Owner || cur.Group != first.Value.Group || cur.Others != first.Value.Others)
+                {
+                    sameBasic = false;
+                    break;
+                }
+                if (cur.Special != first.Value.Special)
+                {
+                    sameSpecial = false;
+                }
+            }
+        }
+
+        if (allKnown && first.HasValue && sameBasic)
+        {
+            var common = sameSpecial
+                ? first.Value
+                : new RemotePermissions(first.Value.Owner, first.Value.Group, first.Value.Others, 0);
+            string label = sameSpecial
+                ? common.FormatDisplay()
+                : LocalizationManager.T("chmod.common_basic_mixed_special", common.BasicOctalText);
+            return new ChmodInitialDialogState(common, common.BasicOctalText, label, false);
+        }
+
+        return new ChmodInitialDialogState(
+            null,
+            "",
+            LocalizationManager.T("chmod.mixed_or_unknown"),
+            true);
+    }
+
+    /// <summary>
+    /// P2-05 (v1.1.36): フォルダへ適用されるパーミッションが全区分の実行／検索権限 (x) を失うかを判定する。
+    /// </summary>
+    public static bool RemovesAllDirectorySearchBits(
+        RemotePermissions perms,
+        bool targetsIncludeDirectory,
+        bool recursive,
+        bool applyToDirectories)
+    {
+        if (!targetsIncludeDirectory) return false;
+        if (recursive && !applyToDirectories) return false;
+        return !perms.OwnerExecute && !perms.GroupExecute && !perms.OthersExecute;
+    }
 }
 
 public sealed record RemoteChmodResult(
@@ -342,6 +443,29 @@ public static class RemotePermissionHelper
         return true;
     }
 
+    internal static bool TryExtractModeFromRawMlstLine(string? rawInput, out RemotePermissions permissions, out bool isFourDigitExplicit)
+    {
+        permissions = default;
+        isFourDigitExplicit = false;
+        if (string.IsNullOrWhiteSpace(rawInput)) return false;
+
+        int idx = rawInput.IndexOf("UNIX.mode=", StringComparison.OrdinalIgnoreCase);
+        if (idx < 0) return false;
+
+        int valStart = idx + "UNIX.mode=".Length;
+        int valEnd = rawInput.IndexOf(';', valStart);
+        int spEnd = rawInput.IndexOf(' ', valStart);
+        if (spEnd >= 0 && (valEnd < 0 || spEnd < valEnd)) valEnd = spEnd;
+        string modeToken = (valEnd >= 0 ? rawInput[valStart..valEnd] : rawInput[valStart..]).Trim();
+
+        if (TryParseOctalMode(modeToken, out permissions, out bool hasExplicitSpecial))
+        {
+            isFourDigitExplicit = hasExplicitSpecial;
+            return true;
+        }
+        return false;
+    }
+
     public static bool TryExtractFromFtpListItem(FtpListItem? item, out RemotePermissions permissions)
     {
         permissions = default;
@@ -352,10 +476,23 @@ public static class RemotePermissionHelper
             return true;
         }
 
-        if (item.Chmod > 0)
+        if (TryExtractModeFromRawMlstLine(item.Input, out permissions, out _))
         {
-            int low4 = item.Chmod % 10000;
-            if (TryFromDecimalOctal(low4, out permissions))
+            return true;
+        }
+
+        // P2-04 (v1.1.36): FluentFTP の MachineListParser は基本 3 桁を Chmod に、特殊ビットを SpecialPermissions に分離格納するため必ず統合する
+        int specialFromFlags =
+            (item.SpecialPermissions.HasFlag(FtpSpecialPermissions.SetUserID) ? 4 : 0) |
+            (item.SpecialPermissions.HasFlag(FtpSpecialPermissions.SetGroupID) ? 2 : 0) |
+            (item.SpecialPermissions.HasFlag(FtpSpecialPermissions.Sticky) ? 1 : 0);
+
+        if (item.Chmod > 0 || specialFromFlags > 0)
+        {
+            int low3 = item.Chmod % 1000;
+            int highSpecial = (item.Chmod / 1000) % 10;
+            int effectiveSpecial = highSpecial > 0 ? highSpecial : specialFromFlags;
+            if (TryFromDecimalOctal(effectiveSpecial * 1000 + low3, out permissions))
             {
                 return true;
             }
@@ -4574,6 +4711,31 @@ public class FtpTransferEngine : IAsyncDisposable
         ? ""
         : FormatConnectionDisplay(_connInfo);
 
+    /// <summary>
+    /// P2-03 (v1.1.36): RFC 3659 §2.3 に従い、FTP の MDTM が返す UTC 時刻 (Kind=Unspecified 含む) を
+    /// 端末タイムゾーン分だけ二重減算せずに正確な UTC (DateTimeKind.Utc) として正規化する。
+    /// </summary>
+    public static DateTime NormalizeFtpMdtmToUtc(DateTime raw)
+    {
+        if (raw <= DateTime.MinValue) return DateTime.MinValue;
+        return raw.Kind switch
+        {
+            DateTimeKind.Utc => raw,
+            DateTimeKind.Local => raw.ToUniversalTime(),
+            _ => DateTime.SpecifyKind(raw, DateTimeKind.Utc)
+        };
+    }
+
+    /// <summary>
+    /// P2-03 (v1.1.36): リモート更新日時 (UTC) を端末のローカル時刻へ統一変換して表示用文字列を生成する（WinForms / Avalonia 共通）。
+    /// </summary>
+    public static string FormatRemoteModifiedForLocalDisplay(DateTime remoteModifiedUtc, string unknownText)
+    {
+        if (remoteModifiedUtc <= DateTime.MinValue) return unknownText;
+        DateTime utc = NormalizeFtpMdtmToUtc(remoteModifiedUtc);
+        return utc.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss");
+    }
+
     public static string FormatConnectionDisplay(FtpConnectionInfo info)
     {
         if (info.Encryption.IsS3())
@@ -5001,7 +5163,10 @@ public class FtpTransferEngine : IAsyncDisposable
         return chronological;
     }
 
-    internal static void ValidateFluentFtpListingClientOutcome(AsyncFtpClient client, int itemCount)
+    internal static void ValidateFluentFtpListingClientOutcome(
+        AsyncFtpClient client,
+        int itemCount,
+        bool throwProtocolRejectionOn5xx = false)
     {
         var chronologicalReplies = NormalizeFluentFtpLastRepliesChronological(client.LastReplies);
         ValidateAutoConnectListingOutcome(
@@ -5009,7 +5174,8 @@ public class FtpTransferEngine : IAsyncDisposable
             client.LastReply.Code,
             client.LastReply.Message,
             itemCount,
-            client.IsConnected);
+            client.IsConnected,
+            throwProtocolRejectionOn5xx);
     }
 
     internal static void ValidateAutoConnectListingOutcome(
@@ -5017,7 +5183,8 @@ public class FtpTransferEngine : IAsyncDisposable
         string? lastReplyCode,
         string? lastReplyMessage,
         int itemCount,
-        bool isConnected)
+        bool isConnected,
+        bool throwProtocolRejectionOn5xx = false)
     {
         if (!isConnected)
         {
@@ -5123,7 +5290,12 @@ public class FtpTransferEngine : IAsyncDisposable
 
         if (lastError.HasValue)
         {
-            throw new IOException($"フォルダ一覧の取得がサーバーから拒否または失敗しました ({lastError.Value.Code} {lastError.Value.Message})。");
+            string errMsg = $"フォルダ一覧の取得がサーバーから拒否または失敗しました ({lastError.Value.Code} {lastError.Value.Message})。";
+            if (throwProtocolRejectionOn5xx && lastError.Value.Code.StartsWith('5'))
+            {
+                throw new RemoteProtocolRejectionException(lastError.Value.Code, errMsg);
+            }
+            throw new IOException(errMsg);
         }
 
         var last = replies[^1];
@@ -6119,6 +6291,52 @@ public class FtpTransferEngine : IAsyncDisposable
         }
     }
 
+    internal static bool IsDirectoryListingPermissionDenied(Exception ex)
+    {
+        for (Exception? cur = ex; cur != null; cur = cur.InnerException)
+        {
+            if (cur is UnauthorizedAccessException) return true;
+            if (cur.GetType().Name.Equals("SftpPermissionDeniedException", StringComparison.Ordinal)) return true;
+            if (cur is RemoteProtocolRejectionException rejEx)
+            {
+                if (!string.Equals(rejEx.StatusCode?.Trim(), "550", StringComparison.Ordinal)) continue;
+                string m = rejEx.Message ?? "";
+                if (m.Contains("denied", StringComparison.OrdinalIgnoreCase) ||
+                    m.Contains("permission", StringComparison.OrdinalIgnoreCase) ||
+                    m.Contains("not allowed", StringComparison.OrdinalIgnoreCase) ||
+                    m.Contains("forbidden", StringComparison.OrdinalIgnoreCase) ||
+                    m.Contains("access", StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+            if (cur is FtpCommandException cmdEx && string.Equals(cmdEx.CompletionCode?.Trim(), "550", StringComparison.Ordinal))
+            {
+                string m = cmdEx.Message ?? "";
+                if (m.Contains("denied", StringComparison.OrdinalIgnoreCase) ||
+                    m.Contains("permission", StringComparison.OrdinalIgnoreCase) ||
+                    m.Contains("not allowed", StringComparison.OrdinalIgnoreCase) ||
+                    m.Contains("forbidden", StringComparison.OrdinalIgnoreCase) ||
+                    m.Contains("access", StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+            if (cur is IOException ioEx && !string.IsNullOrEmpty(ioEx.Message))
+            {
+                string m = ioEx.Message;
+                if (m.Contains("550", StringComparison.Ordinal) &&
+                    (m.Contains("denied", StringComparison.OrdinalIgnoreCase) ||
+                     m.Contains("permission", StringComparison.OrdinalIgnoreCase) ||
+                     m.Contains("forbidden", StringComparison.OrdinalIgnoreCase)))
+                {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     internal static bool IsFtpProtocolRejection(Exception ex)
     {
         if (FindRemoteAuthenticationException(ex) != null) return true;
@@ -6157,7 +6375,7 @@ public class FtpTransferEngine : IAsyncDisposable
         return ExecuteBrowseReadWithAutoReconnectAsync(
             async c =>
             {
-                var items = await c.GetListingAsync(exact, FtpListOption.Auto, ct);
+                var items = await c.GetListingAllEntriesStrictAsync(exact, onWarning: null, ct);
                 LastBrowseUnsupportedEntries = c.LastListingUnsupportedEntries;
                 return items;
             }, ct);
@@ -7636,12 +7854,12 @@ public class FtpTransferEngine : IAsyncDisposable
         (int ConfirmedUnprocessed, int UnscannedDirs) CountRemainingTopTargets(int fromIndex)
             => ComputeCanceledTopTargetCounts(targets, recursive, applyToFiles, applyToDirectories, fromIndex);
 
-        async Task ProcessDirectoryPostOrderAsync(string rootDir, int? rootKnownSpecialBits)
+        async Task ProcessDirectoryPostOrderAsync(string rootDir, int? rootKnownSpecialBits, int? rootKnownBasicMode)
         {
             // 明示スタックによる非再帰後順走査 (expanded == false: 列挙前, expanded == true: 配下処理済み・自身の適用待ち)
-            var stack = new Stack<(string Dir, int? KnownSpecialBits, bool Expanded)>();
+            var stack = new Stack<(string Dir, int? KnownSpecialBits, int? KnownBasicMode, bool Expanded)>();
             if (!visitedDirs.Add(rootDir)) return;
-            stack.Push((rootDir, rootKnownSpecialBits, false));
+            stack.Push((rootDir, rootKnownSpecialBits, rootKnownBasicMode, false));
 
             // P3-02 (v1.1.34): 確認済みの未処理適用対象 (ConfirmedUnprocessed) と未走査フォルダ数 (UnscannedDirs) を厳密分離する
             (int ConfirmedUnprocessed, int UnscannedDirs) CountRemainingStackWork()
@@ -7678,7 +7896,7 @@ public class FtpTransferEngine : IAsyncDisposable
                     throw new RemoteChmodCanceledBeforeDispatchException(stack.Peek().Dir);
                 }
 
-                var (dir, dirKnownSpecial, expanded) = stack.Pop();
+                var (dir, dirKnownSpecial, dirKnownMode, expanded) = stack.Pop();
 
                 if (expanded)
                 {
@@ -7742,26 +7960,43 @@ public class FtpTransferEngine : IAsyncDisposable
                 }
                 catch (Exception listEx)
                 {
-                    // 既に 000 等で読取不可のフォルダへ所有者 r+x (5) を付与する回復ケースのみ、先に親を解除して1回だけ再列挙を試行
-                    bool canUnlockAndRetry = applyToDirectories && (perms.Owner & 5) == 5 && !appliedPaths.Contains(dir);
+                    bool isPermDenied = IsDirectoryListingPermissionDenied(listEx);
+                    int? prevDirMode = dirKnownMode;
+                    bool confirmedMissingOwnerRx = prevDirMode.HasValue && (((prevDirMode.Value / 100) % 10) & 5) != 5;
+                    bool canUnlockAndRetry =
+                        isPermDenied &&
+                        confirmedMissingOwnerRx &&
+                        applyToDirectories &&
+                        (perms.Owner & 5) == 5 &&
+                        !appliedPaths.Contains(dir);
+
                     if (canUnlockAndRetry)
                     {
-                        bool unlocked;
+                        int origOwner = (prevDirMode!.Value / 100) % 10;
+                        int origGroup = (prevDirMode.Value / 10) % 10;
+                        int origOthers = prevDirMode.Value % 10;
+                        int tempUnlockMode = ((origOwner | 5) * 100) + (origGroup * 10) + origOthers;
+                        bool tempUnlocked = false;
                         try
                         {
-                            unlocked = await ApplySingleAsync(dir, isDir: true, dirKnownSpecial, verifySymlinkBeforeApply: false);
-                        }
-                        catch (RemoteChmodDispatchUncertainException)
-                        {
-                            AddRemainingWork(0, (applyToDirectories || applyToFiles) ? 1 : 0);
-                            throw;
+                            await setPermissionsWithKindAsync(dir, true, tempUnlockMode, dirKnownSpecial, ct);
+                            tempUnlocked = true;
+                            log?.Invoke($"[CHMOD Temp Unlock] 読取権限不足の親フォルダを一時解除しました ({tempUnlockMode:D3}): {dir}");
                         }
                         catch (OperationCanceledException) when (ct.IsCancellationRequested)
                         {
                             AddRemainingWork(appliedPaths.Contains(dir) ? 0 : 1, (applyToDirectories || applyToFiles) ? 1 : 0);
                             throw;
                         }
-                        if (unlocked)
+                        catch (Exception unlockEx)
+                        {
+                            failed++;
+                            errors.Add($"{dir} (配下列挙失敗・権限解除不可): {unlockEx.Message}");
+                            log?.Invoke($"[CHMOD Scan Error] {dir}: {unlockEx.Message}");
+                            continue;
+                        }
+
+                        if (tempUnlocked)
                         {
                             try
                             {
@@ -7769,14 +8004,25 @@ public class FtpTransferEngine : IAsyncDisposable
                             }
                             catch (OperationCanceledException) when (ct.IsCancellationRequested)
                             {
-                                AddRemainingWork(0, (applyToDirectories || applyToFiles) ? 1 : 0);
+                                AddRemainingWork(1, (applyToDirectories || applyToFiles) ? 1 : 0);
                                 throw;
                             }
                             catch (Exception retryEx)
                             {
+                                string restoreNote;
+                                try
+                                {
+                                    int restoreDecimal = (dirKnownSpecial ?? 0) * 1000 + (prevDirMode.Value % 1000);
+                                    await setPermissionsWithKindAsync(dir, true, restoreDecimal, dirKnownSpecial, CancellationToken.None);
+                                    restoreNote = $"（元の権限 {prevDirMode.Value % 1000:D3} へ復元済み）";
+                                }
+                                catch (Exception restoreEx)
+                                {
+                                    restoreNote = $"（元の権限 {prevDirMode.Value % 1000:D3} への復元に失敗: {restoreEx.Message}）";
+                                }
                                 failed++;
-                                errors.Add($"{dir} (配下列挙失敗): {retryEx.Message}");
-                                log?.Invoke($"[CHMOD Scan Error] {dir}: {retryEx.Message}");
+                                errors.Add($"{dir} (配下列挙失敗){restoreNote}: {retryEx.Message}");
+                                log?.Invoke($"[CHMOD Scan Error] {dir}{restoreNote}: {retryEx.Message}");
                                 continue;
                             }
                         }
@@ -7797,12 +8043,10 @@ public class FtpTransferEngine : IAsyncDisposable
                 // 親ディレクトリ自身はフォルダ適用対象の場合のみ、配下処理が終わった「後」に変更するよう積む
                 if (applyToDirectories)
                 {
-                    stack.Push((dir, dirKnownSpecial, true));
+                    stack.Push((dir, dirKnownSpecial, dirKnownMode, true));
                 }
 
-                // P3-01 (v1.1.35): 受領済み一覧を先にすべてメモリ上で分類してから中断判定を行うことで、
-                // 一覧取得直後に中断された場合も配下の確認済み未処理ファイル数・未走査フォルダ数を漏れなく計上する。
-                var childDirs = new List<(string Path, int? KnownSpecial)>();
+                var childDirs = new List<(string Path, int? KnownSpecial, int? KnownBasicMode)>();
                 var childFiles = new List<(string Path, int? KnownSpecial)>();
                 var seenChildPaths = new HashSet<string>(StringComparer.Ordinal);
                 foreach (var child in children)
@@ -7834,15 +8078,15 @@ public class FtpTransferEngine : IAsyncDisposable
                         continue;
                     }
 
-                    int? childSpecial = RemotePermissionHelper.TryExtractFromFtpListItem(child, out var childPerms)
-                        ? childPerms.Special
-                        : null;
+                    bool hasChildPerms = RemotePermissionHelper.TryExtractFromFtpListItem(child, out var childPerms);
+                    int? childSpecial = hasChildPerms ? childPerms.Special : null;
+                    int? childBasicMode = hasChildPerms ? (childPerms.Owner * 100 + childPerms.Group * 10 + childPerms.Others) : null;
                     bool childIsDir = child.Type == FtpObjectType.Directory;
                     if (childIsDir)
                     {
                         if (visitedDirs.Add(childPath))
                         {
-                            childDirs.Add((childPath, childSpecial));
+                            childDirs.Add((childPath, childSpecial, childBasicMode));
                         }
                     }
                     else
@@ -7887,7 +8131,7 @@ public class FtpTransferEngine : IAsyncDisposable
 
                 for (int i = childDirs.Count - 1; i >= 0; i--)
                 {
-                    stack.Push((childDirs[i].Path, childDirs[i].KnownSpecial, false));
+                    stack.Push((childDirs[i].Path, childDirs[i].KnownSpecial, childDirs[i].KnownBasicMode, false));
                 }
             }
         }
@@ -7967,7 +8211,7 @@ public class FtpTransferEngine : IAsyncDisposable
                 else if (t.IsDirectory)
                 {
                     enteredRecursiveWalk = true;
-                    await ProcessDirectoryPostOrderAsync(exact, t.KnownSpecialBits);
+                    await ProcessDirectoryPostOrderAsync(exact, t.KnownSpecialBits, t.KnownBasicMode);
                 }
                 else
                 {
@@ -9032,7 +9276,10 @@ public class FtpTransferEngine : IAsyncDisposable
                 {
                     await ConnectClientAsync(clientHolder.Current, connInfo, profile, ct, lockedEncryptionMode);
                 }
-                items = await clientHolder.Current.GetListingAsync(currentPath, FtpListOption.Auto, ct);
+                items = await clientHolder.Current.GetListingAllEntriesStrictAsync(
+                    currentPath,
+                    warnMsg => log($"[探索警告] {warnMsg}"),
+                    ct);
                 unsupportedEntries = clientHolder.Current.LastListingUnsupportedEntries;
                 break;
             }
@@ -10306,7 +10553,7 @@ public class FtpTransferEngine : IAsyncDisposable
         return await VerifyRemoteFileKindAndSizeAsync(client, remoteDir, remotePath, isManagedInternalTempFile: false, ct);
     }
 
-    private static string ComputeFileSha256Strict(string filePath)
+    internal static string ComputeFileSha256Strict(string filePath)
     {
         using var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.Read);
         byte[] hash = SHA256.HashData(fs);
@@ -10994,6 +11241,7 @@ public class FtpTransferEngine : IAsyncDisposable
         public Func<CancellationToken, Task<RemoteFileExistence>>? ConfirmBeforeSwapWithExistenceAsync { get; init; }
         public Action? OnMainConfirmedNotFound { get; init; }
         public Func<long, CancellationToken, Task<(RemoteFileExistence Existence, long VerifiedSize)>>? EnsureBackupMatchesSizeBeforeStagingAsync { get; init; }
+        public Func<string, long, CancellationToken, Task>? BackupStagedOldBeforeFinalSwapAsync { get; init; }
         public required Func<string, string, CancellationToken, Task<FtpStatus>> UploadTempAsync { get; init; }
         public required Func<string, string, CancellationToken, Task<long>> VerifyUploadedTempSizeAsync { get; init; }
         public required Func<string, string, CancellationToken, Task> RenameAsync { get; init; }
@@ -11028,7 +11276,8 @@ public class FtpTransferEngine : IAsyncDisposable
         Func<IRemoteStorageClient, long, CancellationToken, Task<(RemoteFileExistence Existence, long VerifiedSize)>>? ensureBackupMatchesSizeBeforeStagingAsync = null,
         RemoteOldFileArchiveConfig? remoteArchiveConfig = null,
         ConcurrentDictionary<string, byte>? reservedArchiveRemotePaths = null,
-        RemoteArchiveBatchContext? remoteArchiveBatchContext = null)
+        RemoteArchiveBatchContext? remoteArchiveBatchContext = null,
+        Func<IRemoteStorageClient, string, long, CancellationToken, Task>? backupStagedOldBeforeFinalSwapAsync = null)
     {
         var ops = new SafeUploadRemoteOps
         {
@@ -11039,6 +11288,9 @@ public class FtpTransferEngine : IAsyncDisposable
             EnsureBackupMatchesSizeBeforeStagingAsync = ensureBackupMatchesSizeBeforeStagingAsync == null
                 ? null
                 : (liveSize, tok) => ensureBackupMatchesSizeBeforeStagingAsync(client, liveSize, tok),
+            BackupStagedOldBeforeFinalSwapAsync = backupStagedOldBeforeFinalSwapAsync == null
+                ? null
+                : (stagedOldPath, liveSize, tok) => backupStagedOldBeforeFinalSwapAsync(client, stagedOldPath, liveSize, tok),
             GetInitialOriginalSizeAsync = async (rem, tok) =>
             {
                 try { return await client.GetFileSizeAsync(rem, tok); } catch { return -1; }
@@ -11430,9 +11682,9 @@ public class FtpTransferEngine : IAsyncDisposable
             var preDirectMainEx = await RunPreSwapApprovalAndVerifyMainAsync("直接リネーム");
             await EnsureTempReadyBeforeSwapAsync("直接リネーム", allowRollbackOnFailure: false);
 
-            // v0.8.0: サーバー側旧ファイル自動保存が有効で既存ファイルが存在する場合は、
-            // 直接リネームで既存ファイルを消去せず、そのまま 2 段階退避経路（アーカイブ保存）へ進む。
-            bool skipDirectSwapToArchiveOld = preserveOldOnServer && preDirectMainEx == RemoteFileExistence.Exists;
+            bool skipDirectSwapToArchiveOld =
+                (preserveOldOnServer || ops.BackupStagedOldBeforeFinalSwapAsync != null) &&
+                preDirectMainEx == RemoteFileExistence.Exists;
             bool directRenameSucceeded = false;
 
             if (!skipDirectSwapToArchiveOld)
@@ -11862,6 +12114,11 @@ public class FtpTransferEngine : IAsyncDisposable
 
                         journal.State = UploadJournalState.OldStagedConfirmed;
                         UploadRecoveryJournal.UpsertStrict(journal);
+
+                        if (stagedOldConfirmed && ops.BackupStagedOldBeforeFinalSwapAsync != null)
+                        {
+                            await ops.BackupStagedOldBeforeFinalSwapAsync(oldRemote, curOrig, ct);
+                        }
                         }
                     }
                 }
@@ -12415,12 +12672,15 @@ public class FtpTransferEngine : IAsyncDisposable
     {
         if (!snap.RemoteExisted) return true;
         if (string.IsNullOrWhiteSpace(snap.BackupLocalPath)) return false;
+        if (string.IsNullOrWhiteSpace(snap.Sha256)) return false;
         try
         {
             if (!File.Exists(snap.BackupLocalPath)) return false;
             using var fs = new FileStream(snap.BackupLocalPath, FileMode.Open, FileAccess.Read, FileShare.Read);
             if (snap.RemoteSize >= 0 && fs.Length != snap.RemoteSize) return false;
-            return true;
+            byte[] hash = SHA256.HashData(fs);
+            string actualSha = Convert.ToHexString(hash).ToLowerInvariant();
+            return string.Equals(actualSha, snap.Sha256.Trim(), StringComparison.OrdinalIgnoreCase);
         }
         catch
         {
@@ -12646,6 +12906,120 @@ public class FtpTransferEngine : IAsyncDisposable
             throw;
         }
     }
+    internal static async Task VerifyAndBackupStagedOldBeforeFinalSwapAsync(
+        IRemoteStorageClient client,
+        string stagedOldRemotePath,
+        string originalRemotePath,
+        long expectedStagedSize,
+        UploadBackupSummary backupSummary,
+        FtpConnectionInfo connInfo,
+        string remoteBaseDir,
+        Action<string> log,
+        CancellationToken ct)
+    {
+        if (!backupSummary.Enabled) return;
+        if (string.IsNullOrWhiteSpace(backupSummary.SnapshotDirectory))
+        {
+            throw new IOException($"上書き直前の退避先フォルダが未確定のため中止しました: {originalRemotePath}");
+        }
+
+        var snapshots = backupSummary.Snapshots ?? new ConcurrentDictionary<string, BackupFileSnapshot>(StringComparer.Ordinal);
+        snapshots.TryGetValue(originalRemotePath, out var existingSnap);
+
+        string filesDir = string.IsNullOrWhiteSpace(backupSummary.FilesDirectory)
+            ? Path.Combine(backupSummary.SnapshotDirectory, "files")
+            : backupSummary.FilesDirectory;
+        Directory.CreateDirectory(filesDir);
+        ValidateNoReparsePointInPathHierarchy(backupSummary.SnapshotDirectory, filesDir);
+
+        string probeTmpPath = Path.Combine(filesDir, $".ftpdx_bkverify_{Guid.NewGuid():N}.tmp");
+        try
+        {
+            var st = await client.DownloadFileAsync(probeTmpPath, stagedOldRemotePath, null, ct);
+            if (st != FtpStatus.Success)
+            {
+                throw new IOException($"上書き直前版 ({stagedOldRemotePath}) の退避取得に失敗しました ({st}): {originalRemotePath}");
+            }
+
+            long downloadedBytes = new FileInfo(probeTmpPath).Length;
+            if (expectedStagedSize >= 0 && downloadedBytes != expectedStagedSize)
+            {
+                throw new IOException($"上書き直前版の退避サイズ不一致を検知しました (期待: {expectedStagedSize} B / 取得: {downloadedBytes} B): {originalRemotePath}");
+            }
+
+            string liveSha = ComputeFileSha256Strict(probeTmpPath);
+
+            if (existingSnap != null &&
+                existingSnap.RemoteExisted &&
+                string.Equals(existingSnap.Sha256, liveSha, StringComparison.OrdinalIgnoreCase) &&
+                IsExistingLocalBackupFileIntact(existingSnap))
+            {
+                TryDeleteFile(probeTmpPath);
+                return;
+            }
+
+            object syncRoot = backupSummary.ManifestSyncRoot ?? new object();
+            string rebackupDest;
+            lock (syncRoot)
+            {
+                var usedSet = backupSummary.UsedBackupLocalPaths ?? new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                var dirMapper = backupSummary.DirectoryMapper ?? new RemoteDirectoryLocalPathMapper(filesDir);
+                string suffixTag = $".before_overwrite_{DateTime.Now:HHmmss_fff}";
+                rebackupDest = BuildUniqueBackupDestinationPath(filesDir, originalRemotePath, dirMapper, usedSet, log, out _, suffixTag);
+            }
+
+            ValidateNoReparsePointInPathHierarchy(backupSummary.SnapshotDirectory, rebackupDest);
+            string? rebackupDir = Path.GetDirectoryName(rebackupDest);
+            if (!string.IsNullOrEmpty(rebackupDir))
+            {
+                Directory.CreateDirectory(rebackupDir);
+                ValidateNoReparsePointInPathHierarchy(backupSummary.SnapshotDirectory, rebackupDir);
+            }
+
+            File.Move(probeTmpPath, rebackupDest, overwrite: true);
+            string persistedSha = ComputeFileSha256Strict(rebackupDest);
+            if (!string.Equals(persistedSha, liveSha, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new IOException($"再退避後のローカルファイル SHA-256 照合に失敗しました: {rebackupDest}");
+            }
+
+            DateTime stagedModUtc = DateTime.MinValue;
+            try { stagedModUtc = await client.GetModifiedTimeUtcAsync(stagedOldRemotePath, ct); } catch { }
+            if (stagedModUtc <= DateTime.MinValue && existingSnap != null)
+            {
+                stagedModUtc = existingSnap.RemoteModifiedUtc;
+            }
+
+            string relPath = Path.GetRelativePath(backupSummary.SnapshotDirectory, rebackupDest).Replace('\\', '/');
+            var candidateSnap = new BackupFileSnapshot(
+                RemotePath: originalRemotePath,
+                RemoteExisted: true,
+                RemoteSize: downloadedBytes,
+                RemoteModifiedUtc: stagedModUtc,
+                BackupLocalPath: rebackupDest,
+                RelativeBackupPath: relPath,
+                Sha256: persistedSha,
+                RenamedForWindows: true,
+                WasRebackedUpBeforeUpload: true);
+
+            WriteBackupManifestStrict(
+                backupSummary.SnapshotDirectory,
+                connInfo,
+                connInfo.Host,
+                remoteBaseDir,
+                snapshots,
+                syncRoot,
+                pendingCommitEntry: candidateSnap);
+
+            log($"[直前版内容退避] 上書き直前の最新内容 (SHA-256={persistedSha[..12]}..., {downloadedBytes:N0} B) を退避しました: {originalRemotePath} -> {relPath}");
+        }
+        catch
+        {
+            TryDeleteFile(probeTmpPath);
+            throw;
+        }
+    }
+
 
     internal enum JobLifecycleState
     {
@@ -13189,7 +13563,11 @@ public class FtpTransferEngine : IAsyncDisposable
                                             ensureBackupMatchesSizeBeforeStagingAsync: backupSummary is { Enabled: true } ? EnsureBackupBeforeStagingAsync : null,
                                             remoteArchiveConfig: effectiveRemoteArchiveConfig,
                                             reservedArchiveRemotePaths: remoteArchiveBatchContext?.ReservedArchiveRemotePaths,
-                                            remoteArchiveBatchContext: remoteArchiveBatchContext);
+                                            remoteArchiveBatchContext: remoteArchiveBatchContext,
+                                            backupStagedOldBeforeFinalSwapAsync: backupSummary is { Enabled: true }
+                                                ? (c, stagedOld, liveSz, tok) => VerifyAndBackupStagedOldBeforeFinalSwapAsync(
+                                                    c, stagedOld, job.RemotePath, liveSz, backupSummary, connInfoSnapshot, remoteBaseForManifest ?? "/", log, tok)
+                                                : null);
                                     }
                                     catch (UploadSkippedByUserException)
                                     {

@@ -2,7 +2,7 @@
   "code": "ja",
   "name": "日本語",
   "author": "salessystem-inc",
-  "version": "1.1.35",
+  "version": "1.1.36",
   "strings": {
     "app.title": "FTPDX {0} — 軽量・高耐久 並列FTP/FTPSクライアント",
     "app.about_title": "FTPDX バージョン情報",
@@ -508,6 +508,10 @@
     "chmod.special_conflict": "「特殊権限も変更する」がオフの状態で 4 桁の数値が入力されています。\n既存の特殊権限を保持する場合は 3 桁（例: 755）で入力し、特殊権限を変更する場合は「特殊権限も変更する」にチェックを入れてください。",
     "chmod.err_type_mismatch": "種別が変更されたためパーミッション変更を中止しました（期待: {0}, 現在: {1}）",
     "chmod.warn_hidden_unverified": "{0}: サーバーが LIST -a に対応していないため、隠しファイル・隠しフォルダ（ドット始まり）が再帰対象に含まれているか確認できませんでした。",
-    "chmod.warnings_note": "\n\n【注意事項（{0} 件）】\n{1}"
+    "chmod.warnings_note": "\n\n【注意事項（{0} 件）】\n{1}",
+    "chmod.mixed_or_unknown": "混在／不明（変更する値を明示入力してください）",
+    "chmod.common_basic_mixed_special": "{0}（基本属性共通・特殊権限混在）",
+    "chmod.confirm_remove_dir_exec_title": "フォルダの実行（検索）権限削除の確認",
+    "chmod.confirm_remove_dir_exec_body": "指定されたパーミッション ({0}) にはフォルダの実行／検索権限 (x) が一切含まれていません。\n\n対象フォルダ ({1} 件) へ適用すると、配下のファイルへ移動・アクセスできなくなる可能性があります。\nこのまま実行しますか？（安全な既定は「いいえ」）"
   }
 }

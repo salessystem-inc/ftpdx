@@ -5513,9 +5513,10 @@ public sealed class CoreSafetyAndRecoveryTests : IDisposable
         string bkFile = Path.Combine(bkDir, "index.php");
         File.WriteAllText(bkFile, "1234567890", new UTF8Encoding(false));
 
+        string realSha = FtpTransferEngine.ComputeFileSha256Strict(bkFile);
         var validSnap = new BackupFileSnapshot(
             "/index.php", RemoteExisted: true, RemoteSize: 10, RemoteModifiedUtc: DateTime.UtcNow,
-            BackupLocalPath: bkFile, RelativeBackupPath: "index.php", Sha256: new string('a', 64), RenamedForWindows: false);
+            BackupLocalPath: bkFile, RelativeBackupPath: "index.php", Sha256: realSha, RenamedForWindows: false);
         Assert.True(FtpTransferEngine.IsExistingLocalBackupFileIntact(validSnap));
 
         // 1) Size changed / truncated locally -> false (triggers re-backup!)
@@ -5619,7 +5620,8 @@ public sealed class CoreSafetyAndRecoveryTests : IDisposable
 
         string bkFile = Path.Combine(upRoot, "backup_100.bin");
         File.WriteAllText(bkFile, new string('A', 100), new UTF8Encoding(false));
-        var snap100 = new BackupFileSnapshot("/data.bin", RemoteExisted: true, RemoteSize: 100, RemoteModifiedUtc: DateTime.UtcNow, bkFile, "data.bin", new string('a', 64), false);
+        string sha100 = FtpTransferEngine.ComputeFileSha256Strict(bkFile);
+        var snap100 = new BackupFileSnapshot("/data.bin", RemoteExisted: true, RemoteSize: 100, RemoteModifiedUtc: DateTime.UtcNow, bkFile, "data.bin", sha100, false);
         Assert.True(FtpTransferEngine.DoesBackupSnapshotMatchLiveSize(snap100, 100));
         Assert.False(FtpTransferEngine.DoesBackupSnapshotMatchLiveSize(snap100, 200));
         Assert.False(FtpTransferEngine.DoesBackupSnapshotMatchLiveSize(snap100, -1));

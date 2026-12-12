@@ -371,7 +371,7 @@ internal static class DesktopDialogs
         var chkAlways = new CheckBox { Content = T("overwrite.always_check"), Margin = new Thickness(0, 8, 0, 0) };
 
         string remSizeText = info.RemoteSize >= 0 ? ThemePalette.FormatBytes(info.RemoteSize) : T("overwrite.unknown");
-        string remModText = info.RemoteModified != DateTime.MinValue ? info.RemoteModified.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss") : T("overwrite.unknown");
+        string remModText = FtpTransferEngine.FormatRemoteModifiedForLocalDisplay(info.RemoteModified, T("overwrite.unknown"));
 
         var content = new StackPanel { Spacing = 6 };
         content.Children.Add(new TextBlock { Text = T("overwrite.header"), FontWeight = FontWeight.Bold, TextWrapping = TextWrapping.Wrap });
@@ -1047,7 +1047,7 @@ internal static class DesktopDialogs
         bool ApplyToFiles,
         bool ApplyToDirectories);
 
-    public static async Task<ChmodDialogOptions?> ShowChmodDialogAsync(
+    public static Task<ChmodDialogOptions?> ShowChmodDialogAsync(
         Window owner,
         string targetSummary,
         string currentPermLabel,
@@ -1055,7 +1055,30 @@ internal static class DesktopDialogs
         RemotePermissions initialPerms,
         bool allowRecursive,
         DesktopTheme theme)
+        => ShowChmodDialogAsync(
+            owner,
+            targetSummary,
+            new ChmodDialogInputHelper.ChmodInitialDialogState(
+                initialPerms,
+                ChmodDialogInputHelper.FormatEditorText(initialPerms, changeSpecialBits: false),
+                currentPermLabel,
+                false),
+            connectionDisplay,
+            allowRecursive,
+            targetDirectoryCount: allowRecursive ? 1 : 0,
+            theme);
+
+    public static async Task<ChmodDialogOptions?> ShowChmodDialogAsync(
+        Window owner,
+        string targetSummary,
+        ChmodDialogInputHelper.ChmodInitialDialogState initialState,
+        string connectionDisplay,
+        bool allowRecursive,
+        int targetDirectoryCount,
+        DesktopTheme theme)
     {
+        RemotePermissions initialPerms = initialState.InitialPermissions ?? default;
+        string currentPermLabel = initialState.CurrentPermissionsLabel;
         var dlg = CreateBaseDialog(T("chmod.title"), 520, allowRecursive ? 485 : 405, theme, resizable: false);
         var root = new DockPanel { Margin = new Thickness(16) };
 
@@ -1136,7 +1159,7 @@ internal static class DesktopDialogs
         // 既存の特殊権限は上部の「現在の属性」欄でのみ示して意図しない 4 桁一括上書きを完全に防止する。
         var txtMode = new TextBox
         {
-            Text = ChmodDialogInputHelper.FormatEditorText(initialPerms, changeSpecialBits: false),
+            Text = initialState.InitialEditorText,
             MaxLength = 4,
             Width = 76,
             FontFamily = new FontFamily("Consolas, Menlo, monospace"),
@@ -1144,7 +1167,9 @@ internal static class DesktopDialogs
         };
         var lblSym = new TextBlock
         {
-            Text = ChmodDialogInputHelper.FormatPreviewSymbolic(initialPerms, changeSpecialBits: false),
+            Text = initialState.InitialPermissions.HasValue
+                ? ChmodDialogInputHelper.FormatPreviewSymbolic(initialState.InitialPermissions.Value, changeSpecialBits: false)
+                : "---",
             VerticalAlignment = VerticalAlignment.Center,
             FontFamily = new FontFamily("Consolas, Menlo, monospace"),
             FontWeight = FontWeight.Bold
@@ -1290,6 +1315,17 @@ internal static class DesktopDialogs
             bool rec = allowRecursive && chkRecursive.IsChecked == true;
             bool applyFiles = !rec || radAll.IsChecked == true || radFiles.IsChecked == true;
             bool applyDirs = !rec || radAll.IsChecked == true || radDirs.IsChecked == true;
+            if (ChmodDialogInputHelper.RemovesAllDirectorySearchBits(finalPerms, targetDirectoryCount > 0, rec, applyDirs))
+            {
+                string modeLabel = ChmodDialogInputHelper.FormatEditorText(finalPerms, applySpecial);
+                bool proceed = await ShowConfirmAsync(
+                    dlg,
+                    T("chmod.confirm_remove_dir_exec_title"),
+                    T("chmod.confirm_remove_dir_exec_body", modeLabel, targetDirectoryCount),
+                    theme,
+                    dangerAccent: true);
+                if (!proceed) return;
+            }
             dlg.Close(new ChmodDialogOptions(finalPerms, applySpecial, rec, applyFiles, applyDirs));
         };
 

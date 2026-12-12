@@ -354,8 +354,10 @@ internal interface IRemoteStorageClient : IAsyncDisposable
     Task<FtpListItem[]> GetListingAsync(string remotePath, FtpListOption options, CancellationToken ct);
     Task<FtpListItem[]> GetListingStrictAsync(string remotePath, FtpListOption options, CancellationToken ct)
         => GetListingAsync(remotePath, options, ct);
-    Task<FtpListItem[]> GetListingForRecursiveChmodAsync(string remotePath, Action<string>? onWarning, CancellationToken ct)
+    Task<FtpListItem[]> GetListingAllEntriesStrictAsync(string remotePath, Action<string>? onWarning, CancellationToken ct)
         => GetListingStrictAsync(remotePath, FtpListOption.Auto, ct);
+    Task<FtpListItem[]> GetListingForRecursiveChmodAsync(string remotePath, Action<string>? onWarning, CancellationToken ct)
+        => GetListingAllEntriesStrictAsync(remotePath, onWarning, ct);
     Task<bool> IsSymbolicLinkAsync(string remotePath, CancellationToken ct)
         => Task.FromResult(false);
     IDisposable BeginChmodOperationScope() => NoOpDisposable.Instance;
@@ -1057,8 +1059,7 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
     {
         InnerClient.LastReplies?.Clear();
         var items = await InnerClient.GetListing(remotePath, options, ct);
-        // P1-01 (v1.1.30): FluentFTP の LastReplies (newest-first) を古い順へ正規化して検証
-        FtpTransferEngine.ValidateFluentFtpListingClientOutcome(InnerClient, items?.Length ?? 0);
+        FtpTransferEngine.ValidateFluentFtpListingClientOutcome(InnerClient, items?.Length ?? 0, throwProtocolRejectionOn5xx: true);
         return items ?? Array.Empty<FtpListItem>();
     }
 
@@ -1123,8 +1124,28 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
 
         try
         {
-            var allItems = await listWithOptionAsync(dirPath, FtpListOption.ForceList | FtpListOption.AllFiles, ct);
-            return DedupItems(allItems);
+            var allItems = DedupItems(await listWithOptionAsync(dirPath, FtpListOption.ForceList | FtpListOption.AllFiles, ct));
+            if (allItems.Length > 0)
+            {
+                return allItems;
+            }
+
+            try
+            {
+                var plainCheck = DedupItems(await listWithOptionAsync(dirPath, FtpListOption.ForceList, ct));
+                if (plainCheck.Length > 0)
+                {
+                    onWarning?.Invoke(LocalizationManager.T("chmod.warn_hidden_unverified", dirPath));
+                    return plainCheck;
+                }
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch { }
+
+            return allItems;
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
@@ -1138,13 +1159,15 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
         }
     }
 
-    public Task<FtpListItem[]> GetListingForRecursiveChmodAsync(string remotePath, Action<string>? onWarning, CancellationToken ct)
+    public Task<FtpListItem[]> GetListingAllEntriesStrictAsync(string remotePath, Action<string>? onWarning, CancellationToken ct)
     {
-        // FluentFTP 52.1.0 では RFC 3659 の MLST / MLSD 双方を FtpCapability.MLST で判定する
         bool supportsMlsd = false;
         try { supportsMlsd = InnerClient.HasFeature(FtpCapability.MLST); } catch { }
         return GetFtpListingForRecursiveChmodCoreAsync(remotePath, supportsMlsd, GetListingStrictAsync, onWarning, ct);
     }
+
+    public Task<FtpListItem[]> GetListingForRecursiveChmodAsync(string remotePath, Action<string>? onWarning, CancellationToken ct)
+        => GetListingAllEntriesStrictAsync(remotePath, onWarning, ct);
 
     internal static FtpListOption[] BuildFtpChmodProbeOptions(string entryName)
         => entryName.StartsWith('.')
@@ -1643,11 +1666,148 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
         return outcome;
     }
 
+    internal static FtpListItem? ParseRawMlstReply(
+        string requestedExactPath,
+        string? replyCode,
+        string? infoMessages,
+        string? replyMessage)
+    {
+        if (string.IsNullOrWhiteSpace(replyCode) || !replyCode.Trim().StartsWith('2')) return null;
+
+        string leafName = requestedExactPath == "/"
+            ? "/"
+            : requestedExactPath[(requestedExactPath.LastIndexOf('/') + 1)..];
+
+        var candidateLines = new List<string>();
+        if (!string.IsNullOrEmpty(infoMessages))
+        {
+            candidateLines.AddRange(infoMessages.Replace("\r\n", "\n").Split('\n'));
+        }
+        if (!string.IsNullOrEmpty(replyMessage))
+        {
+            candidateLines.AddRange(replyMessage.Replace("\r\n", "\n").Split('\n'));
+        }
+
+        foreach (string rawLine in candidateLines)
+        {
+            if (string.IsNullOrEmpty(rawLine)) continue;
+            if (rawLine[0] != ' ') continue;
+            string body = rawLine[1..];
+            int sepIdx = body.IndexOf(' ');
+            if (sepIdx <= 0) continue;
+
+            string factsPart = body[..sepIdx];
+            if (!factsPart.Contains('=')) continue;
+            string pathPart = body[(sepIdx + 1)..];
+            if (string.IsNullOrEmpty(pathPart)) continue;
+
+            bool pathMatches;
+            if (pathPart.StartsWith('/'))
+            {
+                try
+                {
+                    string normReturned = FtpTransferEngine.ValidateExactRemotePath(pathPart);
+                    pathMatches = string.Equals(normReturned, requestedExactPath, StringComparison.Ordinal);
+                }
+                catch
+                {
+                    pathMatches = false;
+                }
+            }
+            else
+            {
+                pathMatches = !pathPart.Contains('/') && string.Equals(pathPart, leafName, StringComparison.Ordinal);
+            }
+            if (!pathMatches) continue;
+
+            FtpObjectType? parsedType = null;
+            bool isFourDigitUnixMode = false;
+            RemotePermissions parsedPerms = default;
+            bool hasMode = false;
+
+            foreach (string token in factsPart.Split(';', StringSplitOptions.RemoveEmptyEntries))
+            {
+                int eq = token.IndexOf('=');
+                if (eq <= 0) continue;
+                string key = token[..eq].Trim();
+                string val = token[(eq + 1)..].Trim();
+
+                if (key.Equals("type", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (val.Equals("file", StringComparison.OrdinalIgnoreCase))
+                    {
+                        parsedType = FtpObjectType.File;
+                    }
+                    else if (val.Equals("dir", StringComparison.OrdinalIgnoreCase) ||
+                             val.Equals("cdir", StringComparison.OrdinalIgnoreCase) ||
+                             val.Equals("pdir", StringComparison.OrdinalIgnoreCase))
+                    {
+                        parsedType = FtpObjectType.Directory;
+                    }
+                    else if (val.Contains("symlink", StringComparison.OrdinalIgnoreCase) ||
+                             val.Contains("slink", StringComparison.OrdinalIgnoreCase) ||
+                             val.Equals("link", StringComparison.OrdinalIgnoreCase))
+                    {
+                        parsedType = FtpObjectType.Link;
+                    }
+                }
+                else if (key.Equals("UNIX.mode", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (RemotePermissionHelper.TryParseOctalMode(val, out var modePerms, out bool hasExplicitSpecial))
+                    {
+                        parsedPerms = modePerms;
+                        isFourDigitUnixMode = hasExplicitSpecial;
+                        hasMode = true;
+                    }
+                }
+            }
+
+            if (!parsedType.HasValue) continue;
+
+            var item = new FtpListItem
+            {
+                Name = leafName,
+                FullName = requestedExactPath,
+                Type = parsedType.Value
+            };
+
+            if (hasMode && isFourDigitUnixMode)
+            {
+                item.Input = rawLine;
+                item.Chmod = parsedPerms.DecimalOctalMode;
+                item.RawPermissions = parsedPerms.SymbolicText;
+                item.SpecialPermissions =
+                    (parsedPerms.SetUid ? FtpSpecialPermissions.SetUserID : FtpSpecialPermissions.None) |
+                    (parsedPerms.SetGid ? FtpSpecialPermissions.SetGroupID : FtpSpecialPermissions.None) |
+                    (parsedPerms.StickyBit ? FtpSpecialPermissions.Sticky : FtpSpecialPermissions.None);
+            }
+
+            return item;
+        }
+
+        return null;
+    }
+
     private async Task<FtpListItem?> ProbeFtpMlstObjectInfoAsync(string exactPath, CancellationToken ct)
     {
         bool supportsMlst = false;
         try { supportsMlst = InnerClient.HasFeature(FtpCapability.MLST); } catch { }
         if (!supportsMlst) return null;
+
+        try
+        {
+            var reply = await InnerClient.Execute($"MLST {exactPath}", ct);
+            if (reply.Success)
+            {
+                var parsed = ParseRawMlstReply(exactPath, reply.Code, reply.InfoMessages, reply.Message);
+                if (parsed != null) return parsed;
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch { }
 
         try
         {
@@ -1695,7 +1855,7 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
         => InnerClient.GetFileSize(remotePath, -1, ct);
 
     public async Task<DateTime> GetModifiedTimeUtcAsync(string remotePath, CancellationToken ct)
-        => (await InnerClient.GetModifiedTime(remotePath, ct)).ToUniversalTime();
+        => FtpTransferEngine.NormalizeFtpMdtmToUtc(await InnerClient.GetModifiedTime(remotePath, ct));
 
     public Task<bool> CreateDirectoryAsync(string remotePath, bool force, CancellationToken ct)
         => force ? InnerClient.CreateDirectory(remotePath, force: true, ct) : InnerClient.CreateDirectory(remotePath, ct);
@@ -3524,7 +3684,7 @@ internal sealed class WebDavRemoteStorageClient : IRemoteStorageClient
     private HttpRequestMessage CreateRequest(HttpMethod method, Uri uri)
     {
         var req = new HttpRequestMessage(method, uri);
-        req.Headers.UserAgent.ParseAdd("FTPDX/1.1.35");
+        req.Headers.UserAgent.ParseAdd("FTPDX/1.1.36");
         if (_sendPreemptiveBasicAuth && (!string.IsNullOrEmpty(_info.User) || !string.IsNullOrEmpty(_info.Password)))
         {
             string rawCreds = $"{_info.User ?? ""}:{_info.Password ?? ""}";
@@ -4531,7 +4691,7 @@ internal sealed class S3RemoteStorageClient : IRemoteStorageClient
         var http = _http ?? throw new IOException("Amazon S3 に接続されていません。");
         var (uri, canonicalPath) = BuildS3RequestTarget(_endpointHost, _info.Port, _useHttps, bucket, key, _info.S3ForcePathStyle, queryParams);
         using var req = new HttpRequestMessage(method, uri);
-        req.Headers.UserAgent.ParseAdd("FTPDX/1.1.35");
+        req.Headers.UserAgent.ParseAdd("FTPDX/1.1.36");
         if (content != null) req.Content = content;
 
         S3SigV4Signer.SignRequest(
@@ -5132,7 +5292,7 @@ internal sealed class S3RemoteStorageClient : IRemoteStorageClient
             async (content, tok) =>
             {
                 using var req = new HttpRequestMessage(HttpMethod.Put, uri);
-                req.Headers.UserAgent.ParseAdd("FTPDX/1.1.35");
+                req.Headers.UserAgent.ParseAdd("FTPDX/1.1.36");
                 req.Content = content;
                 S3SigV4Signer.SignRequest(
                     req,
