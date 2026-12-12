@@ -1,3 +1,26 @@
+## [v1.1.35] - 2026-12-12 (P1 1件＋P2 3件＋P3 2件 全修正: CHMOD 特殊権限の意図しない一括上書き防止、FTP 単体照会 TOCTOU 再検証、再帰 CHMOD の隠しファイル対応、MLST 4桁単体照会＋O(1)親照合最適化、一覧受領直後の中断集計修正、英語種別エラー＆パス重複修正)
+
+### Security & Critical Fixes (P1: 1件修正)
+- **【P1-01】CHMOD ダイアログで「特殊権限も変更する」がオフのまま 4 桁の特殊権限が配下へ一括上書きされる問題を根本修正 (`FtpTransferEngine.cs`, `MainForm.cs`, `DesktopDialogs.cs`, `LocalizationManager.cs`, `lang/*.json`)**:
+  - 共通コアヘルパー `ChmodDialogInputHelper` を新設し、WinForms / Avalonia 両ダイアログの書式・確定判定を統一。
+  - 「特殊権限も変更する」がオフの間は、初期値が `2755` や `1755` であっても数値欄には必ず 3 桁（`BasicOctalText`：`755`）のみを表示し、現在の特殊権限は上部の「現在の属性」欄でのみ表示。チェックをオンからオフへ戻した際も即座に 3 桁へ復元。
+  - 確定時は `ChmodDialogInputHelper.TryConfirmSelection()` により画面の最終状態を厳密検証し、チェックがオフのまま 4 桁が残る矛盾状態は暗黙に `ApplySpecialBits=true` にせずエラー（`chmod.special_conflict`）で確定を阻止。
+
+### Fixed & Improved (P2: 全 3 件 ＋ P3: 全 2 件 完了)
+- **【P2-01】FTP の単体照会 (`MLST`) と単体 `LIST` の間で対象が同名子ファイル入りフォルダへ変化したケースを検出 (`src/FTPDX.Core/RemoteStorageClients.cs`)**:
+  - FluentFTP の二重名（`/work/box/box`）で一致した場合、単体 `LIST` の直後にも `MLST` で対象自身が依然 `File` であることを再確認し、変化・確認不能時は親一覧の最新確認へフォールバックして種別不一致で安全中止。
+- **【P2-02】MLSD 非対応 FTP サーバーでの再帰 CHMOD で隠しファイル（ドット始まり）が漏れる問題を修正 (`FtpTransferEngine.cs`, `RemoteStorageClients.cs`, `MainForm.cs`, `MainWindow.cs`, `LocalizationManager.cs`, `lang/*.json`)**:
+  - `IRemoteStorageClient.GetListingForRecursiveChmodAsync()` および `FtpRemoteStorageClient.GetFtpListingForRecursiveChmodCoreAsync()` を新設。`MLSD` 対応時は `MLSD`、非対応時は `LIST -a`（`ForceList | AllFiles`）を優先実行して隠しファイル・隠しフォルダを重複なしで確実に走査。
+  - サーバーが `LIST -a` を拒否して通常 `LIST` へフォールバックした場合は、`RemoteChmodResult.Warnings` を通じて両 UI の結果画面へ「隠し項目を確認できなかった」旨の警告を明示表示。
+- **【P2-03】FTP フォルダ一括 CHMOD の大量処理性能を改善 (`src/FTPDX.Core/RemoteStorageClients.cs`)**:
+  - `TryExtractReliableSingleItemMlstProbe()` を新設し、`MLST` が 4 桁 `UNIX.mode=XXXX` または完全なシンボリック権限を返すサーバーでは、ファイルだけでなくディレクトリも単体 `MLST` 1 回（親一覧 0 回）で最新種別・特殊ビットを確定。
+  - 親一覧の再取得が必要なサーバー（`bypassCacheRead: true`）でも全件の辞書再構築を廃止し、対象名のみの O(1) メモリ線形照合＋重複検知＋キャンセル即時応答へ最適化。
+- **【P3-01】一覧受領直後の中断で未処理ファイル数・未走査フォルダ数が 0 件になる集計漏れを修正 (`FtpTransferEngine.cs`, `MainForm.cs`, `MainWindow.cs`)**:
+  - 受領済み配列の分類をメモリ上で完了してから中断判定を行う順序へ変更し、直後中断でも正確な未処理ファイル数と未走査フォルダ数を報告。UI 側の早期中断フォールバックも共通の `ComputeCanceledTopTargetCounts()` へ統一。
+- **【P3-02】英語表示での種別不一致エラーの日本語混在とパス重複を修正 (`FtpTransferEngine.cs`, `RemoteStorageClients.cs`, `LocalizationManager.cs`, `lang/*.json`)**:
+  - 構造化例外 `RemoteTargetKindMismatchException` および日英リソース `chmod.err_type_mismatch` を新設し、英語設定時は完全な英語メッセージで対象パスを 1 回のみ表示。
+- **【自動回帰テスト拡充】P1-01・P2-01・P2-02・P2-03・P3-01・P3-02 の全 6 件を検証する 6 件の `[Fact]` テストを `PlatformServicesTests.cs` へ追加（計 469 実行ケース：3 OS Core 433 ケース ＋ Windows 36 ケース）**。
+
 ## [v1.1.34] - 2026-12-12 (CHMOD P2 全 2 件＋P3 全 2 件 全修正: FTP 特殊権限保持の毎対象最新取得、FTP/SFTP 更新直前のファイル／フォルダ実種別照合、MLST 確認付き通常ファイル単体 LIST 最適化、中断時の未走査フォルダ数分離表示)
 
 ### Fixed & Improved (P2: 全 2 件 ＋ P3: 全 2 件 完了)

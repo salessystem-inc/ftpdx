@@ -1132,9 +1132,11 @@ internal static class DesktopDialogs
         body.Children.Add(chkChangeSpecial);
         body.Children.Add(specialRow);
 
+        // P1-01 (v1.1.35): 「特殊権限も変更する」がオフの間は必ず 3 桁 (BasicOctalText) のみを表示し、
+        // 既存の特殊権限は上部の「現在の属性」欄でのみ示して意図しない 4 桁一括上書きを完全に防止する。
         var txtMode = new TextBox
         {
-            Text = initialPerms.OctalText,
+            Text = ChmodDialogInputHelper.FormatEditorText(initialPerms, changeSpecialBits: false),
             MaxLength = 4,
             Width = 76,
             FontFamily = new FontFamily("Consolas, Menlo, monospace"),
@@ -1142,7 +1144,7 @@ internal static class DesktopDialogs
         };
         var lblSym = new TextBlock
         {
-            Text = initialPerms.SymbolicText,
+            Text = ChmodDialogInputHelper.FormatPreviewSymbolic(initialPerms, changeSpecialBits: false),
             VerticalAlignment = VerticalAlignment.Center,
             FontFamily = new FontFamily("Consolas, Menlo, monospace"),
             FontWeight = FontWeight.Bold
@@ -1168,13 +1170,14 @@ internal static class DesktopDialogs
                     chkSgid.IsChecked = p.SetGid;
                     chkSticky.IsChecked = p.StickyBit;
                 }
+                bool changeSpecial = chkChangeSpecial.IsChecked == true;
                 int previewSpecial = (chkSuid.IsChecked == true ? 4 : 0) | (chkSgid.IsChecked == true ? 2 : 0) | (chkSticky.IsChecked == true ? 1 : 0);
                 var previewPerms = new RemotePermissions(p.Owner, p.Group, p.Others, previewSpecial);
                 if (updateText)
                 {
-                    txtMode.Text = chkChangeSpecial.IsChecked == true ? previewPerms.FourDigitOctalText : previewPerms.OctalText;
+                    txtMode.Text = ChmodDialogInputHelper.FormatEditorText(previewPerms, changeSpecial);
                 }
-                lblSym.Text = previewPerms.SymbolicText;
+                lblSym.Text = ChmodDialogInputHelper.FormatPreviewSymbolic(previewPerms, changeSpecial);
             }
             finally { syncing = false; }
         }
@@ -1268,16 +1271,22 @@ internal static class DesktopDialogs
         btnCancel.Click += (_, _) => dlg.Close(null);
         btnOk.Click += async (_, _) =>
         {
-            if (!RemotePermissionHelper.TryParseOctalMode(txtMode.Text, out var parsed, out bool hasExplicitSpecial))
+            if (!ChmodDialogInputHelper.TryConfirmSelection(
+                    txtMode.Text,
+                    chkChangeSpecial.IsChecked == true,
+                    chkSuid.IsChecked == true,
+                    chkSgid.IsChecked == true,
+                    chkSticky.IsChecked == true,
+                    out var finalPerms,
+                    out bool applySpecial,
+                    out var confirmErr))
             {
-                await ShowMessageAsync(dlg, T("chmod.title"), T("chmod.invalid_mode"), theme, isError: true);
+                string errKey = confirmErr == ChmodConfirmError.SpecialBitsConflict
+                    ? "chmod.special_conflict"
+                    : "chmod.invalid_mode";
+                await ShowMessageAsync(dlg, T("chmod.title"), T(errKey), theme, isError: true);
                 return;
             }
-            bool applySpecial = chkChangeSpecial.IsChecked == true || hasExplicitSpecial;
-            int special = applySpecial
-                ? (hasExplicitSpecial ? parsed.Special : ((chkSuid.IsChecked == true ? 4 : 0) | (chkSgid.IsChecked == true ? 2 : 0) | (chkSticky.IsChecked == true ? 1 : 0)))
-                : 0;
-            var finalPerms = new RemotePermissions(parsed.Owner, parsed.Group, parsed.Others, special);
             bool rec = allowRecursive && chkRecursive.IsChecked == true;
             bool applyFiles = !rec || radAll.IsChecked == true || radFiles.IsChecked == true;
             bool applyDirs = !rec || radAll.IsChecked == true || radDirs.IsChecked == true;

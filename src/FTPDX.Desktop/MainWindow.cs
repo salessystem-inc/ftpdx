@@ -24,7 +24,7 @@ namespace FTPDX.Desktop;
 
 public sealed class MainWindow : Window
 {
-    private const string AppVersion = "1.1.34";
+    private const string AppVersion = "1.1.35";
 
     private readonly FtpTransferEngine _engine = new();
     private readonly AppSettings _settings;
@@ -1994,9 +1994,15 @@ public sealed class MainWindow : Window
             string skipNote = res.SkippedSymlinkCount > 0
                 ? T("chmod.skipped_symlinks_note", res.SkippedSymlinkCount)
                 : "";
-            string shownOctal = choice.ApplySpecialBits
-                ? choice.Permissions.FourDigitOctalText
-                : choice.Permissions.OctalText;
+            string warnNote = "";
+            if (res.Warnings is { Count: > 0 } warnList)
+            {
+                string warnPreview = string.Join("\n", warnList.Take(4).Select(w => $"  - {w}"));
+                if (warnList.Count > 4) warnPreview += "\n" + T("msg.upload_confirm_more", warnList.Count - 4);
+                warnNote = T("chmod.warnings_note", warnList.Count, warnPreview);
+            }
+            string shownOctal = ChmodDialogInputHelper.FormatEditorText(choice.Permissions, choice.ApplySpecialBits);
+            string shownSym = ChmodDialogInputHelper.FormatPreviewSymbolic(choice.Permissions, choice.ApplySpecialBits);
 
             if (res.IsCanceled)
             {
@@ -2017,18 +2023,19 @@ public sealed class MainWindow : Window
                 await DesktopDialogs.ShowMessageAsync(
                     this,
                     T("chmod.title"),
-                    T("chmod.canceled", res.SucceededCount, res.UncertainCount, res.FailedCount, res.UnprocessedCount) + unscannedNote + skipNote + uncertainNote + errNote,
+                    T("chmod.canceled", res.SucceededCount, res.UncertainCount, res.FailedCount, res.UnprocessedCount) + unscannedNote + skipNote + warnNote + uncertainNote + errNote,
                     _theme,
                     isError: true);
             }
             else if (res.FailedCount == 0)
             {
-                EnqueueLog($"CHMOD complete: {shownOctal} ({choice.Permissions.SymbolicText}) ({res.SucceededCount} item(s), skipped symlinks={res.SkippedSymlinkCount})");
+                EnqueueLog($"CHMOD complete: {shownOctal} ({shownSym}) ({res.SucceededCount} item(s), skipped symlinks={res.SkippedSymlinkCount})");
                 await DesktopDialogs.ShowMessageAsync(
                     this,
                     T("chmod.title"),
-                    T("chmod.done", shownOctal, choice.Permissions.SymbolicText, res.SucceededCount) + skipNote,
-                    _theme);
+                    T("chmod.done", shownOctal, shownSym, res.SucceededCount) + skipNote + warnNote,
+                    _theme,
+                    isError: warnNote.Length > 0);
             }
             else
             {
@@ -2036,13 +2043,16 @@ public sealed class MainWindow : Window
                 if (res.Errors.Count > 6) errDetail += "\n" + T("msg.upload_confirm_more", res.Errors.Count - 6);
                 string msg = (res.SucceededCount > 0
                     ? T("chmod.partial", res.SucceededCount, res.FailedCount, errDetail)
-                    : T("chmod.failed", errDetail)) + skipNote;
+                    : T("chmod.failed", errDetail)) + skipNote + warnNote;
                 await DesktopDialogs.ShowMessageAsync(this, T("chmod.title"), msg, _theme, isError: true);
             }
         }
         catch (OperationCanceledException)
         {
-            await DesktopDialogs.ShowMessageAsync(this, T("chmod.title"), T("chmod.canceled", 0, 0, 0, targets.Count), _theme, isError: true);
+            var (remConf, remUnsc) = FtpTransferEngine.ComputeCanceledTopTargetCounts(
+                targets, choice.Recursive, choice.ApplyToFiles, choice.ApplyToDirectories);
+            string unscannedNote = remUnsc > 0 ? T("chmod.unscanned_dirs_note", remUnsc) : "";
+            await DesktopDialogs.ShowMessageAsync(this, T("chmod.title"), T("chmod.canceled", 0, 0, 0, remConf) + unscannedNote, _theme, isError: true);
             await LoadRemoteDirectoryAsync(basePath);
         }
         catch (Exception ex)

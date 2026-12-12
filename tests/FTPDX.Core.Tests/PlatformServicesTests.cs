@@ -6419,7 +6419,7 @@ public sealed class PlatformServicesTests : IDisposable
             probeMlstObjectTypeAsync: (_, _) => Task.FromResult<FluentFTP.FtpObjectType?>(FluentFTP.FtpObjectType.Directory));
         Assert.Equal(FtpRemoteStorageClient.FtpChmodProbeStatus.TypeMismatch, resFileToDir.Status);
         Assert.True(resFileToDir.IsDirectory);
-        Assert.Contains("/app/item", resFileToDir.ErrorMessage ?? "");
+        Assert.False(string.IsNullOrWhiteSpace(resFileToDir.ErrorMessage));
 
         // 2) "Folders only" expected directory "/app/sub" (targetIsDirectory=true), but server swapped it to a File -> TypeMismatch!
         Task<FluentFTP.FtpListItem[]> ListDirSwappedToFile(string path, FluentFTP.FtpListOption opt, CancellationToken _)
@@ -6442,7 +6442,7 @@ public sealed class PlatformServicesTests : IDisposable
             targetIsDirectory: true);
         Assert.Equal(FtpRemoteStorageClient.FtpChmodProbeStatus.TypeMismatch, resDirToFile.Status);
         Assert.False(resDirToFile.IsDirectory);
-        Assert.Contains("/app/sub", resDirToFile.ErrorMessage ?? "");
+        Assert.False(string.IsNullOrWhiteSpace(resDirToFile.ErrorMessage));
     }
 
     [Fact]
@@ -6471,7 +6471,7 @@ public sealed class PlatformServicesTests : IDisposable
             expectedIsDirectory: false);
         Assert.Equal(SftpRemoteStorageClient.SftpNonFollowingInspectStatus.TypeMismatch, st1);
         Assert.Null(entry1);
-        Assert.Contains("/app/target_a", err1 ?? "");
+        Assert.False(string.IsNullOrWhiteSpace(err1));
 
         // 2) Expected directory (true), live GetAsync shows file (false) -> TypeMismatch!
         var (st2, entry2, err2) = await SftpRemoteStorageClient.InspectAndVerifyFreshTargetForChmodCoreAsync(
@@ -6483,7 +6483,7 @@ public sealed class PlatformServicesTests : IDisposable
             expectedIsDirectory: true);
         Assert.Equal(SftpRemoteStorageClient.SftpNonFollowingInspectStatus.TypeMismatch, st2);
         Assert.Null(entry2);
-        Assert.Contains("/app/target_b", err2 ?? "");
+        Assert.False(string.IsNullOrWhiteSpace(err2));
 
         // 3) Matching kind (false == false) -> RegularEntry!
         var (stOk, entryOk, errOk) = await SftpRemoteStorageClient.InspectAndVerifyFreshTargetForChmodCoreAsync(
@@ -6629,6 +6629,308 @@ public sealed class PlatformServicesTests : IDisposable
         Assert.Equal(1, resFirst.SucceededCount);
         Assert.Equal(1, resFirst.UnprocessedCount);
         Assert.Equal(1, resFirst.UnscannedDirectoryCount);
+    }
+
+    [Fact]
+    public void ChmodDialogInputHelper_PreservesIndividualSpecialBitsWhenUncheckedAndRejectsContradictoryFourDigitInput()
+    {
+        // P1-01 (v1.1.35):
+        // 1) Opening CHMOD on a 2755 parent directory MUST initialize the text box to 3 digits ("755"), NEVER "2755"!
+        var p2755 = new RemotePermissions(7, 5, 5, 2);
+        Assert.Equal("755", ChmodDialogInputHelper.FormatEditorText(p2755, changeSpecialBits: false));
+        Assert.Equal("rwxr-xr-x", ChmodDialogInputHelper.FormatPreviewSymbolic(p2755, changeSpecialBits: false));
+
+        // 2) Toggling "Also modify special bits" ON shows 4 digits ("2755"), and toggling OFF returns to 3 digits ("755")!
+        Assert.Equal("2755", ChmodDialogInputHelper.FormatEditorText(p2755, changeSpecialBits: true));
+        Assert.Equal("rwxr-sr-x", ChmodDialogInputHelper.FormatPreviewSymbolic(p2755, changeSpecialBits: true));
+
+        // 3) Confirming with checkbox OFF and 3 digits -> applySpecialBits MUST be false (even if SUID/SGID/Sticky checkboxes hold initial true)!
+        Assert.True(ChmodDialogInputHelper.TryConfirmSelection(
+            modeText: "755",
+            changeSpecialBitsChecked: false,
+            setUidChecked: false,
+            setGidChecked: true,
+            stickyChecked: false,
+            out var confPreserve,
+            out bool applyPreserve,
+            out var errPreserve));
+        Assert.Equal(ChmodConfirmError.None, errPreserve);
+        Assert.False(applyPreserve);
+        Assert.Equal(755, confPreserve.DecimalOctalMode);
+        Assert.Equal(0, confPreserve.Special);
+
+        // 4) Contradictory state (checkbox OFF while 4 digits "2755" or "0755" remain in text box) -> MUST be rejected (SpecialBitsConflict)!
+        Assert.False(ChmodDialogInputHelper.TryConfirmSelection("2755", false, false, true, false, out _, out _, out var errConflict1));
+        Assert.Equal(ChmodConfirmError.SpecialBitsConflict, errConflict1);
+        Assert.False(ChmodDialogInputHelper.TryConfirmSelection("0755", false, false, false, false, out _, out _, out var errConflict2));
+        Assert.Equal(ChmodConfirmError.SpecialBitsConflict, errConflict2);
+
+        // 5) Confirming with checkbox ON and 4 digits -> applySpecialBits == true with exact special bits!
+        Assert.True(ChmodDialogInputHelper.TryConfirmSelection("2755", true, false, true, false, out var confExplicit, out bool applyExplicit, out var errExplicit));
+        Assert.Equal(ChmodConfirmError.None, errExplicit);
+        Assert.True(applyExplicit);
+        Assert.Equal(2755, confExplicit.DecimalOctalMode);
+    }
+
+    [Fact]
+    public async Task FtpRemoteStorageClient_ProbeFtpSingleTargetFreshCore_DetectsMidProbeSwapFromFileToSameNamedChildDirectory()
+    {
+        // P2-01 (v1.1.35):
+        // Simulate exact TOCTOU window:
+        // 1) Pre-LIST MLST sees "/work/box" as File.
+        // 2) Before LIST "/work/box" runs, "/work/box" is replaced by a Directory containing a single child file "/work/box/box".
+        // 3) FluentFTP returns Name="box", FullName="/work/box/box".
+        // 4) Post-LIST MLST re-verification sees Directory -> rejects ambiguous single-item LIST -> falls back to parent LIST "/work" -> returns TypeMismatch!
+        int mlstCallCount = 0;
+        var listPathsCalled = new List<string>();
+
+        Task<FluentFTP.FtpListItem?> FakeMlstAsync(string path, CancellationToken _)
+        {
+            mlstCallCount++;
+            // 1st call (before LIST): File; 2nd call (after ambiguous double-name LIST): swapped to Directory!
+            var t = mlstCallCount == 1 ? FluentFTP.FtpObjectType.File : FluentFTP.FtpObjectType.Directory;
+            return Task.FromResult<FluentFTP.FtpListItem?>(new FluentFTP.FtpListItem { FullName = path, Type = t });
+        }
+
+        Task<FluentFTP.FtpListItem[]> FakeListAsync(string path, FluentFTP.FtpListOption opt, CancellationToken _)
+        {
+            listPathsCalled.Add(path);
+            if (path == "/work/box")
+            {
+                return Task.FromResult(new[]
+                {
+                    new FluentFTP.FtpListItem { Name = "box", FullName = "/work/box/box", Type = FluentFTP.FtpObjectType.File, RawPermissions = "-rw-r--r--", Chmod = 644 }
+                });
+            }
+            if (path == "/work")
+            {
+                return Task.FromResult(new[]
+                {
+                    new FluentFTP.FtpListItem { Name = "box", FullName = "/work/box", Type = FluentFTP.FtpObjectType.Directory, RawPermissions = "drwxr-xr-x", Chmod = 755 }
+                });
+            }
+            return Task.FromResult(Array.Empty<FluentFTP.FtpListItem>());
+        }
+
+        var res = await FtpRemoteStorageClient.ProbeFtpSingleTargetFreshCoreAsync(
+            "/work/box",
+            FakeListAsync,
+            CancellationToken.None,
+            cache: null,
+            targetIsDirectory: false,
+            probeMlstObjectInfoAsync: FakeMlstAsync);
+
+        Assert.Equal(FtpRemoteStorageClient.FtpChmodProbeStatus.TypeMismatch, res.Status);
+        Assert.True(res.IsDirectory);
+        Assert.Equal(2, mlstCallCount);
+        Assert.Contains("/work", listPathsCalled);
+    }
+
+    [Fact]
+    public async Task FtpRemoteStorageClient_GetFtpListingForRecursiveChmodCore_IncludesHiddenDotFilesViaListAAndWarnsWhenListARejected()
+    {
+        // P2-02 (v1.1.35):
+        // 1) Server without MLSD where plain LIST hides ".config" and LIST -a returns both "visible.txt" & ".config" -> MUST return BOTH with 0 warnings!
+        var warningsOk = new List<string>();
+        var itemsWithAll = await FtpRemoteStorageClient.GetFtpListingForRecursiveChmodCoreAsync(
+            "/site",
+            supportsMlsd: false,
+            listWithOptionAsync: (dir, opt, _) =>
+            {
+                if (opt.HasFlag(FluentFTP.FtpListOption.AllFiles))
+                {
+                    return Task.FromResult(new[]
+                    {
+                        new FluentFTP.FtpListItem { Name = "visible.txt", FullName = "/site/visible.txt", Type = FluentFTP.FtpObjectType.File },
+                        new FluentFTP.FtpListItem { Name = ".config", FullName = "/site/.config", Type = FluentFTP.FtpObjectType.File }
+                    });
+                }
+                return Task.FromResult(new[]
+                {
+                    new FluentFTP.FtpListItem { Name = "visible.txt", FullName = "/site/visible.txt", Type = FluentFTP.FtpObjectType.File }
+                });
+            },
+            onWarning: w => warningsOk.Add(w),
+            CancellationToken.None);
+
+        Assert.Equal(2, itemsWithAll.Length);
+        Assert.Contains(itemsWithAll, x => x.Name == ".config");
+        Assert.Empty(warningsOk);
+
+        // 2) Server without MLSD that rejects LIST -a with 550 -> falls back to plain LIST AND emits clear hidden-items warning!
+        var warningsFallback = new List<string>();
+        var itemsFallback = await FtpRemoteStorageClient.GetFtpListingForRecursiveChmodCoreAsync(
+            "/site",
+            supportsMlsd: false,
+            listWithOptionAsync: (dir, opt, _) =>
+            {
+                if (opt.HasFlag(FluentFTP.FtpListOption.AllFiles))
+                {
+                    throw new RemoteProtocolRejectionException("550", "LIST -a not supported");
+                }
+                return Task.FromResult(new[]
+                {
+                    new FluentFTP.FtpListItem { Name = "visible.txt", FullName = "/site/visible.txt", Type = FluentFTP.FtpObjectType.File }
+                });
+            },
+            onWarning: w => warningsFallback.Add(w),
+            CancellationToken.None);
+
+        Assert.Single(itemsFallback);
+        Assert.Single(warningsFallback);
+        Assert.Contains("/site", warningsFallback[0]);
+    }
+
+    [Fact]
+    public async Task FtpRemoteStorageClient_ProbeFtpSingleTargetFreshCore_UsesSingleItemMlstWithFourDigitUnixModeFor1000SiblingDirsWithZeroParentLists()
+    {
+        // P2-03 (v1.1.35):
+        // On servers whose MLST returns 4-digit UNIX.mode (e.g. "type=dir;UNIX.mode=2755;"),
+        // 1,000 sibling directories MUST resolve with ZERO parent LIST calls while still detecting live SetGID changes & symlinks!
+        int parentListCalls = 0;
+        int mlstCalls = 0;
+
+        Task<FluentFTP.FtpListItem[]> FailIfParentListCalled(string path, FluentFTP.FtpListOption opt, CancellationToken _)
+        {
+            parentListCalls++;
+            return Task.FromResult(Array.Empty<FluentFTP.FtpListItem>());
+        }
+
+        Task<FluentFTP.FtpListItem?> FakeMlstWithUnixMode(string path, CancellationToken _)
+        {
+            mlstCalls++;
+            if (path == "/sites/dir_0500")
+            {
+                return Task.FromResult<FluentFTP.FtpListItem?>(new FluentFTP.FtpListItem
+                {
+                    FullName = path,
+                    Type = FluentFTP.FtpObjectType.Directory,
+                    Chmod = 2755,
+                    Input = "type=dir;UNIX.mode=2755; /sites/dir_0500"
+                });
+            }
+            if (path == "/sites/dir_0999")
+            {
+                return Task.FromResult<FluentFTP.FtpListItem?>(new FluentFTP.FtpListItem
+                {
+                    FullName = path,
+                    Type = FluentFTP.FtpObjectType.Link,
+                    Input = "type=OS.unix=symlink;UNIX.mode=0777; /sites/dir_0999"
+                });
+            }
+            return Task.FromResult<FluentFTP.FtpListItem?>(new FluentFTP.FtpListItem
+            {
+                FullName = path,
+                Type = FluentFTP.FtpObjectType.Directory,
+                Chmod = 755,
+                Input = $"type=dir;UNIX.mode=0755; {path}"
+            });
+        }
+
+        for (int i = 0; i < 1000; i++)
+        {
+            string p = $"/sites/dir_{i:D4}";
+            var res = await FtpRemoteStorageClient.ProbeFtpSingleTargetFreshCoreAsync(
+                p,
+                FailIfParentListCalled,
+                CancellationToken.None,
+                cache: null,
+                targetIsDirectory: true,
+                probeMlstObjectInfoAsync: FakeMlstWithUnixMode);
+            if (i == 500)
+            {
+                Assert.Equal(FtpRemoteStorageClient.FtpChmodProbeStatus.RegularEntry, res.Status);
+                Assert.Equal(2, res.LiveSpecialBits); // Live SetGID detected!
+            }
+            else if (i == 999)
+            {
+                Assert.Equal(FtpRemoteStorageClient.FtpChmodProbeStatus.SymbolicLink, res.Status);
+            }
+            else
+            {
+                Assert.Equal(FtpRemoteStorageClient.FtpChmodProbeStatus.RegularEntry, res.Status);
+                Assert.Equal(0, res.LiveSpecialBits);
+            }
+        }
+
+        Assert.Equal(1000, mlstCalls);
+        Assert.Equal(0, parentListCalls); // ZERO parent directory LIST calls across 1,000 directories!
+    }
+
+    [Fact]
+    public async Task FtpTransferEngine_ChangePermissionsCore_CancelRightAfterDirectoryListingReturns_ReportsAllRemainingFilesAndUnscannedSubdirs()
+    {
+        // P3-01 (v1.1.35):
+        // Under "Files only", when cancellation fires right as listDirectoryAsync("/app") returns
+        // (before any file is applied), UnprocessedCount MUST be 2 and UnscannedDirectoryCount MUST be 1 (NOT 0 and 0!).
+        using var cts = new CancellationTokenSource();
+        var res = await FtpTransferEngine.ChangePermissionsCoreAsync(
+            new[] { new RemoteSelectionTarget("/app", "app", IsDirectory: true, Size: 0) },
+            decimalOctalMode: 644,
+            recursive: true,
+            applyToFiles: true,
+            applyToDirectories: false,
+            listDirectoryAsync: (d, _) =>
+            {
+                cts.Cancel(); // Cancel immediately upon returning the directory listing!
+                return Task.FromResult(new[]
+                {
+                    new FluentFTP.FtpListItem { Name = "a.txt", FullName = "/app/a.txt", Type = FluentFTP.FtpObjectType.File },
+                    new FluentFTP.FtpListItem { Name = "b.txt", FullName = "/app/b.txt", Type = FluentFTP.FtpObjectType.File },
+                    new FluentFTP.FtpListItem { Name = "sub", FullName = "/app/sub", Type = FluentFTP.FtpObjectType.Directory }
+                });
+            },
+            setPermissionsAsync: (_, _, _, _) => Task.CompletedTask,
+            log: null,
+            cts.Token);
+
+        Assert.True(res.IsCanceled);
+        Assert.Equal(0, res.SucceededCount);
+        Assert.Equal(2, res.UnprocessedCount);
+        Assert.Equal(1, res.UnscannedDirectoryCount);
+    }
+
+    [Fact]
+    public async Task RemoteTargetKindMismatchException_LocalizesReasonInEnglishAndJapaneseWithoutDuplicatingPath()
+    {
+        // P3-02 (v1.1.35):
+        // Under English locale, type-mismatch error MUST be in English and contain the path ONCE (not twice!).
+        string prevLang = LocalizationManager.CurrentCode;
+        try
+        {
+            LocalizationManager.SetLanguage("en");
+            var resEn = await FtpTransferEngine.ChangePermissionsCoreAsync(
+                new[] { new RemoteSelectionTarget("/work/a.txt", "a.txt", IsDirectory: false, Size: 10) },
+                decimalOctalMode: 644,
+                recursive: false,
+                applyToFiles: true,
+                applyToDirectories: true,
+                listDirectoryAsync: (_, _) => Task.FromResult(Array.Empty<FluentFTP.FtpListItem>()),
+                setPermissionsAsync: (p, _, _, _) => throw new RemoteTargetKindMismatchException(p, expectedIsDirectory: false, actualIsDirectory: true),
+                log: null,
+                CancellationToken.None);
+
+            Assert.Equal(1, resEn.FailedCount);
+            Assert.Single(resEn.Errors);
+            string errEn = resEn.Errors[0];
+            Assert.StartsWith("/work/a.txt: ", errEn);
+            Assert.Contains("File", errEn);
+            Assert.Contains("Folder", errEn);
+            Assert.DoesNotContain("種別", errEn);
+            // Path MUST appear exactly once (no "/work/a.txt: ... (/work/a.txt) ..." duplication!)
+            int firstIdx = errEn.IndexOf("/work/a.txt", StringComparison.Ordinal);
+            int secondIdx = errEn.IndexOf("/work/a.txt", firstIdx + 1, StringComparison.Ordinal);
+            Assert.Equal(-1, secondIdx);
+
+            LocalizationManager.SetLanguage("ja");
+            string jaReason = RemotePermissionHelper.FormatTargetKindMismatchReason(expectedIsDirectory: false, actualIsDirectory: true);
+            Assert.Contains("ファイル", jaReason);
+            Assert.Contains("フォルダ", jaReason);
+        }
+        finally
+        {
+            LocalizationManager.SetLanguage(prevLang);
+        }
     }
 }
 

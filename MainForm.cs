@@ -15,7 +15,7 @@ namespace FTPDX;
 
 public class MainForm : Form
 {
-    private const string AppVersion = "v1.1.34";
+    private const string AppVersion = "v1.1.35";
 
     private readonly FtpTransferEngine _engine = new();
     private CancellationTokenSource? _transferCts;
@@ -163,7 +163,7 @@ public class MainForm : Form
     private readonly Button _btnDisconnect;
     private readonly Label _lblConnBadge = new() { AutoSize = true, Anchor = AnchorStyles.Left };
 
-    // v1.1.34: プロトコル専用オプションバー（FTP/FTPS時は非表示、SFTP/WebDAV/S3選択時のみ表示）
+    // v1.1.35: プロトコル専用オプションバー（FTP/FTPS時は非表示、SFTP/WebDAV/S3選択時のみ表示）
     private FlowLayoutPanel _protocolBar = null!;
     private Label _lblSftpKey = null!;
     private readonly TextBox _txtSftpKeyPath = new() { Width = 240, Anchor = AnchorStyles.Left };
@@ -818,7 +818,7 @@ public class MainForm : Form
         _lblConnBadge.Margin = new Padding(10, 4, 8, 4);
         _themedChecks.Add(_chkAllowInvalidCert);
 
-        // 1.5段目 (v1.1.34): プロトコル専用オプションバー（SFTP / WebDAV / Amazon S3 選択時のみ展開）
+        // 1.5段目 (v1.1.35): プロトコル専用オプションバー（SFTP / WebDAV / Amazon S3 選択時のみ展開）
         _protocolBar = new FlowLayoutPanel
         {
             Dock = DockStyle.Top,
@@ -1595,7 +1595,7 @@ public class MainForm : Form
         ThemeManager.StyleButton(_btnUploadBackupBrowse, _theme);
         ThemeManager.StyleButton(_btnUploadBackupOpen, _theme);
 
-        // v1.1.34: サーバー側旧ファイル自動保存 UI 状態同期
+        // v1.1.35: サーバー側旧ファイル自動保存 UI 状態同期
         var archMode = GetSelectedRemoteArchiveMode();
         bool isTrashMode = archMode == RemoteOldFileArchiveMode.MoveToTrashDir;
         bool remoteReady = IsRemoteViewBoundToActiveSession();
@@ -2024,7 +2024,7 @@ public class MainForm : Form
     }
 
     /// <summary>
-    /// P1-01 / P2-02 (v1.1.34): Web公開フォルダにおける旧ファイル（.bak / 公開ルート内ごみ箱）の情報漏洩・意図しない実行リスクを
+    /// P1-01 / P2-02 (v1.1.35): Web公開フォルダにおける旧ファイル（.bak / 公開ルート内ごみ箱）の情報漏洩・意図しない実行リスクを
     /// FTP接続先(ResourceKey)・退避先パス（大文字小文字区別）単位で明示確認し、異なるサーバーへ確認結果を引き継がない。
     /// </summary>
     private bool EnsureRemoteArchiveSecurityAcknowledged(
@@ -2279,7 +2279,7 @@ public class MainForm : Form
                 try
                 {
                     string normTrash = FtpTransferEngine.ValidateAndNormalizeRemoteArchiveTrashDir(txtTrash.Text);
-                    // v1.1.34: ごみ箱フォルダ自体を閲覧中に設定画面を開いた場合でも誤ってエラー扱いにならないよう、
+                    // v1.1.35: ごみ箱フォルダ自体を閲覧中に設定画面を開いた場合でも誤ってエラー扱いにならないよう、
                     // プレビュー用のサンプルパスのみ退避フォルダ外のパスへ自動フォールバックする
                     string previewSample = sampleRemoteFile;
                     if (FtpTransferEngine.IsRemotePathUnderDirectory(previewSample, normTrash) ||
@@ -2704,7 +2704,7 @@ public class MainForm : Form
             AdjustFileListColumns(_lvLocal);
             AdjustFileListColumns(_lvRemote);
         };
-        // v1.1.34: ユーザーがヘッダー境界をドラッグして横スクロールが発生した際は ClientSize.Height のみ変化するため、
+        // v1.1.35: ユーザーがヘッダー境界をドラッグして横スクロールが発生した際は ClientSize.Height のみ変化するため、
         // ClientSize.Width が変化したとき（ウィンドウ／スプリッタのリサイズや縦スクロールバー出現時）だけ自動再調整する
         _lvLocal.SizeChanged += (_, _) =>
         {
@@ -3383,7 +3383,7 @@ public class MainForm : Form
     }
 
     /// <summary>
-    /// v1.1.34: 左右ファイル一覧の各列をヘッダー・表示項目の実文字幅から自動計測し、
+    /// v1.1.35: 左右ファイル一覧の各列をヘッダー・表示項目の実文字幅から自動計測し、
     /// 補助列（サイズ・更新日時・種類）を文字切れゼロに保ちつつペイン最大幅を使って名前列を表示する。
     /// </summary>
     private void AdjustFileListColumns(ListView? lv)
@@ -3503,7 +3503,7 @@ public class MainForm : Form
     }
 
     /// <summary>
-    /// v1.1.34: ローカルペインでチェックまたは選択されたファイル・フォルダを確認ダイアログのうえで Windows のゴミ箱へ移動する。
+    /// v1.1.35: ローカルペインでチェックまたは選択されたファイル・フォルダを確認ダイアログのうえで Windows のゴミ箱へ移動する。
     /// 完全削除は一切行わず、復旧しやすいゴミ箱移動のみを実施する。
     /// </summary>
     private void DeleteSelectedLocalItemsToRecycleBin()
@@ -5842,7 +5842,7 @@ public class MainForm : Form
         var items = GetRemoteChmodTargetItems();
         if (items.Count == 0) return;
 
-        // P2-04 (v1.1.34): 直接選択・チェック混在のシンボリックリンクは安全のため対象から除外し、除外件数を把握する
+        // P2-04 (v1.1.35): 直接選択・チェック混在のシンボリックリンクは安全のため対象から除外し、除外件数を把握する
         int preSkippedSymlinks = items.Count(x => x.Type == FtpObjectType.Link);
         var actionableItems = items.Where(x => x.Type != FtpObjectType.Link).ToList();
         if (actionableItems.Count == 0)
@@ -5912,9 +5912,15 @@ public class MainForm : Form
             string skipNote = res.SkippedSymlinkCount > 0
                 ? T("chmod.skipped_symlinks_note", res.SkippedSymlinkCount)
                 : "";
-            string shownOctal = choice.Value.ApplySpecialBits
-                ? choice.Value.Permissions.FourDigitOctalText
-                : choice.Value.Permissions.OctalText;
+            string warnNote = "";
+            if (res.Warnings is { Count: > 0 } warnList)
+            {
+                string warnPreview = string.Join(Environment.NewLine, warnList.Take(4).Select(w => $"  - {w}"));
+                if (warnList.Count > 4) warnPreview += Environment.NewLine + T("msg.upload_confirm_more", warnList.Count - 4);
+                warnNote = T("chmod.warnings_note", warnList.Count, warnPreview);
+            }
+            string shownOctal = ChmodDialogInputHelper.FormatEditorText(choice.Value.Permissions, choice.Value.ApplySpecialBits);
+            string shownSym = ChmodDialogInputHelper.FormatPreviewSymbolic(choice.Value.Permissions, choice.Value.ApplySpecialBits);
 
             if (res.IsCanceled)
             {
@@ -5934,20 +5940,20 @@ public class MainForm : Form
                     : "";
                 MessageBox.Show(
                     this,
-                    T("chmod.canceled", res.SucceededCount, res.UncertainCount, res.FailedCount, res.UnprocessedCount) + unscannedNote + skipNote + uncertainNote + errNote,
+                    T("chmod.canceled", res.SucceededCount, res.UncertainCount, res.FailedCount, res.UnprocessedCount) + unscannedNote + skipNote + warnNote + uncertainNote + errNote,
                     T("chmod.title"),
                     MessageBoxButtons.OK,
                     MessageBoxIcon.Warning);
             }
             else if (res.FailedCount == 0)
             {
-                EnqueueLog($"CHMOD complete: {shownOctal} ({choice.Value.Permissions.SymbolicText}) ({res.SucceededCount} item(s), skipped symlinks={res.SkippedSymlinkCount})");
+                EnqueueLog($"CHMOD complete: {shownOctal} ({shownSym}) ({res.SucceededCount} item(s), skipped symlinks={res.SkippedSymlinkCount})");
                 MessageBox.Show(
                     this,
-                    T("chmod.done", shownOctal, choice.Value.Permissions.SymbolicText, res.SucceededCount) + skipNote,
+                    T("chmod.done", shownOctal, shownSym, res.SucceededCount) + skipNote + warnNote,
                     T("chmod.title"),
                     MessageBoxButtons.OK,
-                    MessageBoxIcon.Information);
+                    warnNote.Length > 0 ? MessageBoxIcon.Warning : MessageBoxIcon.Information);
             }
             else
             {
@@ -5955,13 +5961,16 @@ public class MainForm : Form
                 if (res.Errors.Count > 6) errDetail += Environment.NewLine + T("msg.upload_confirm_more", res.Errors.Count - 6);
                 string msg = (res.SucceededCount > 0
                     ? T("chmod.partial", res.SucceededCount, res.FailedCount, errDetail)
-                    : T("chmod.failed", errDetail)) + skipNote;
+                    : T("chmod.failed", errDetail)) + skipNote + warnNote;
                 MessageBox.Show(this, msg, T("chmod.title"), MessageBoxButtons.OK, MessageBoxIcon.Warning);
             }
         }
         catch (OperationCanceledException)
         {
-            MessageBox.Show(this, T("chmod.canceled", 0, 0, 0, targets.Count), T("chmod.title"), MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            var (remConf, remUnsc) = FtpTransferEngine.ComputeCanceledTopTargetCounts(
+                targets, choice.Value.Recursive, choice.Value.ApplyToFiles, choice.Value.ApplyToDirectories);
+            string unscannedNote = remUnsc > 0 ? T("chmod.unscanned_dirs_note", remUnsc) : "";
+            MessageBox.Show(this, T("chmod.canceled", 0, 0, 0, remConf) + unscannedNote, T("chmod.title"), MessageBoxButtons.OK, MessageBoxIcon.Warning);
             await LoadRemoteDirectoryAsync(reloadPath);
         }
         catch (Exception ex)
@@ -6071,7 +6080,7 @@ public class MainForm : Form
         grid.Controls.Add(chkTW, 2, 3);
         grid.Controls.Add(chkTX, 3, 3);
 
-        // P2-05 (v1.1.34): 特殊権限 (SetUID / SetGID / Sticky) は既定で対象ごとの既存値を保持し、明示チェック時または 4 桁入力時のみ変更する
+        // P2-05 (v1.1.35): 特殊権限 (SetUID / SetGID / Sticky) は既定で対象ごとの既存値を保持し、明示チェック時または 4 桁入力時のみ変更する
         var chkChangeSpecial = new CheckBox
         {
             Text = T("chmod.change_special"),
@@ -6100,9 +6109,11 @@ public class MainForm : Form
             Margin = new Padding(0, 0, 0, 8)
         };
         var lblNum = new Label { Text = T("chmod.numeric_label"), AutoSize = true, ForeColor = _theme.TextPrimary, Margin = new Padding(0, 5, 8, 0) };
+        // P1-01 (v1.1.35): 「特殊権限も変更する」がオフの間は必ず 3 桁 (BasicOctalText) のみを表示し、
+        // 既存の特殊権限は上部の「現在の属性」欄でのみ表示して、意図しない 4 桁上書きを確実に防止する。
         var txtMode = new TextBox
         {
-            Text = initialPerms.OctalText,
+            Text = ChmodDialogInputHelper.FormatEditorText(initialPerms, changeSpecialBits: false),
             MaxLength = 4,
             Width = 72,
             BackColor = _theme.BgInput,
@@ -6112,7 +6123,7 @@ public class MainForm : Form
         };
         var lblSym = new Label
         {
-            Text = initialPerms.SymbolicText,
+            Text = ChmodDialogInputHelper.FormatPreviewSymbolic(initialPerms, changeSpecialBits: false),
             AutoSize = true,
             ForeColor = _theme.AccentPrimary,
             Font = new Font("Consolas", 10f, FontStyle.Bold),
@@ -6146,13 +6157,14 @@ public class MainForm : Form
                     chkSgid.Checked = p.SetGid;
                     chkSticky.Checked = p.StickyBit;
                 }
+                bool changeSpecial = chkChangeSpecial.Checked;
                 int previewSpecial = (chkSuid.Checked ? 4 : 0) | (chkSgid.Checked ? 2 : 0) | (chkSticky.Checked ? 1 : 0);
                 var previewPerms = new RemotePermissions(p.Owner, p.Group, p.Others, previewSpecial);
                 if (updateText)
                 {
-                    txtMode.Text = chkChangeSpecial.Checked ? previewPerms.FourDigitOctalText : previewPerms.OctalText;
+                    txtMode.Text = ChmodDialogInputHelper.FormatEditorText(previewPerms, changeSpecial);
                 }
-                lblSym.Text = previewPerms.SymbolicText;
+                lblSym.Text = ChmodDialogInputHelper.FormatPreviewSymbolic(previewPerms, changeSpecial);
             }
             finally { syncing = false; }
         }
@@ -6259,17 +6271,25 @@ public class MainForm : Form
         var ok = CreateButton(T("common.ok"), bold: true, padH: 14);
         ok.Click += (_, _) =>
         {
-            if (!RemotePermissionHelper.TryParseOctalMode(txtMode.Text, out var parsed, out bool hasExplicitSpecial))
+            if (!ChmodDialogInputHelper.TryConfirmSelection(
+                    txtMode.Text,
+                    chkChangeSpecial.Checked,
+                    chkSuid.Checked,
+                    chkSgid.Checked,
+                    chkSticky.Checked,
+                    out var finalPerms,
+                    out bool applySpecial,
+                    out var confirmErr))
             {
-                MessageBox.Show(form, T("chmod.invalid_mode"), T("chmod.title"), MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                string errKey = confirmErr == ChmodConfirmError.SpecialBitsConflict
+                    ? "chmod.special_conflict"
+                    : "chmod.invalid_mode";
+                MessageBox.Show(form, T(errKey), T("chmod.title"), MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 txtMode.Focus();
                 return;
             }
-            confirmedApplySpecial = chkChangeSpecial.Checked || hasExplicitSpecial;
-            int special = confirmedApplySpecial
-                ? (hasExplicitSpecial ? parsed.Special : ((chkSuid.Checked ? 4 : 0) | (chkSgid.Checked ? 2 : 0) | (chkSticky.Checked ? 1 : 0)))
-                : 0;
-            confirmedPerms = new RemotePermissions(parsed.Owner, parsed.Group, parsed.Others, special);
+            confirmedApplySpecial = applySpecial;
+            confirmedPerms = finalPerms;
             form.DialogResult = DialogResult.OK;
             form.Close();
         };
@@ -6979,7 +6999,7 @@ public class MainForm : Form
             return;
         }
 
-        // P1-01 (v1.1.34): FFFTP の全設定暗号化 INI (EncryptedOptions / EncryptAll=1) は検出時点で確実に中止し、保存・全置換へ進ませない
+        // P1-01 (v1.1.35): FFFTP の全設定暗号化 INI (EncryptedOptions / EncryptAll=1) は検出時点で確実に中止し、保存・全置換へ進ませない
         if (preview.IsEncryptedAllSettings)
         {
             EnqueueLog("INI import blocked: unsupported FFFTP EncryptedOptions / EncryptAll=1 INI detected.");
@@ -7016,7 +7036,7 @@ public class MainForm : Form
                 retryAttempt++;
             }
 
-            // P2-04 (v1.1.34): 全設定暗号化 INI 等で 1 件も復号できなかった場合は既存ブックマークを保護して安全中止する
+            // P2-04 (v1.1.35): 全設定暗号化 INI 等で 1 件も復号できなかった場合は既存ブックマークを保護して安全中止する
             if (res.Bookmarks.Count == 0 && res.PasswordUndecryptedCount > 0)
             {
                 EnqueueLog("INI import aborted: 0 host entries could be decrypted from EncryptedOptions INI.");
@@ -7024,7 +7044,7 @@ public class MainForm : Form
                 return;
             }
 
-            // P2-04 (v1.1.34): 未復号ホストがある場合は保存前に該当ホスト一覧を示して続行確認し、同名既存パスワードを保護する
+            // P2-04 (v1.1.35): 未復号ホストがある場合は保存前に該当ホスト一覧を示して続行確認し、同名既存パスワードを保護する
             if (res.PasswordUndecryptedCount > 0)
             {
                 var listSb = new StringBuilder();
@@ -7326,7 +7346,7 @@ public class MainForm : Form
         void SyncExportPassInputs()
         {
             txtMaster.Enabled = chkPass.Checked;
-            // P2-01 (v1.1.34): 未入力だけでなく公開既定固定鍵 ("DefaultPassword") の手入力時も互換モード明示同意を必須化
+            // P2-01 (v1.1.35): 未入力だけでなく公開既定固定鍵 ("DefaultPassword") の手入力時も互換モード明示同意を必須化
             bool usesDefaultWeak = FfftpIniMigrator.IsDefaultWeakMasterPassword(txtMaster.Text);
             chkCompatWeak.Enabled = chkPass.Checked && usesDefaultWeak;
             if (!chkPass.Checked || !usesDefaultWeak)
@@ -7364,7 +7384,7 @@ public class MainForm : Form
                 }
                 else
                 {
-                    // P2-02 (v1.1.34): FFFTP 標準画面で復元可能なマスターパスワード条件を事前検証
+                    // P2-02 (v1.1.35): FFFTP 標準画面で復元可能なマスターパスワード条件を事前検証
                     var pwErr = FfftpIniMigrator.ValidateExportMasterPassword(txtMaster.Text);
                     if (pwErr == FfftpIniMigrator.ExportMasterPasswordValidationError.LeadingOrTrailingAsciiSpace)
                     {
@@ -7402,7 +7422,7 @@ public class MainForm : Form
         form.CancelButton = cancel;
 
         if (form.ShowDialog(this) != DialogResult.OK) return null;
-        // P2-03 (v1.1.34): パスワード除外時は無効化された入力欄に残った独自マスターを渡さない
+        // P2-03 (v1.1.35): パスワード除外時は無効化された入力欄に残った独自マスターを渡さない
         return (chkPass.Checked, chkPass.Checked ? txtMaster.Text : "", chkPass.Checked && chkCompatWeak.Checked);
     }
 

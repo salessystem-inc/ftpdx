@@ -1,3 +1,17 @@
+## [v1.1.35] - 2026-12-12 (P1 + All 3 P2 + All 2 P3 Fixes: Prevent Unintended Recursive Special-Bit Overwrite, Post-LIST MLST TOCTOU Check, Hidden Dot-File Recursive CHMOD, O(1) Single-Item MLST Mode & Linear Scan, Post-Listing Cancel Accounting & Localized Type-Mismatch Error)
+
+### Security & Critical Fixes (P1)
+- **[P1-01] Fixed unintended bulk overwrite of special bits when "Also modify special bits" is unchecked (`FtpTransferEngine.cs`, `MainForm.cs`, `DesktopDialogs.cs`, `LocalizationManager.cs`, `lang/*.json`)**:
+  - Added shared `ChmodDialogInputHelper` used by both WinForms and Avalonia dialogs so the numeric editor always displays 3 digits (`BasicOctalText`) whenever "Also modify special bits" is off (even if the initial target is `2755`), resets back to 3 digits when unchecked, and refuses contradictory 4-digit confirmation with `SpecialBitsConflict` instead of silently forcing `ApplySpecialBits = true`.
+
+### Fixed & Improved (P2 & P3)
+- **[P2-01] Re-verified `MLST` after ambiguous FluentFTP double-name single-item `LIST` (`RemoteStorageClients.cs`)**: When single-item `LIST` matches `/work/box/box`, re-verifies `MLST` after `LIST` and falls back to parent `LIST` if the entry changed to a directory mid-probe.
+- **[P2-02] Included hidden dot-files in recursive FTP CHMOD and warned when `LIST -a` is rejected (`FtpTransferEngine.cs`, `RemoteStorageClients.cs`, `MainForm.cs`, `MainWindow.cs`, `LocalizationManager.cs`, `lang/*.json`)**: Added `GetListingForRecursiveChmodAsync` (`MLSD` -> `LIST -a` -> `LIST` + `RemoteChmodResult.Warnings`) so hidden files are processed when supported and unverified dot-file coverage is surfaced in both UIs when `LIST -a` is rejected.
+- **[P2-03] Improved batch FTP directory CHMOD performance while preserving live special-bit freshness (`RemoteStorageClients.cs`)**: Added `TryExtractReliableSingleItemMlstProbe()` using single-item 4-digit `UNIX.mode` from `MLST` (0 parent `LIST` calls across 1,000 sibling directories) and eliminated full `Dictionary` rebuilds on `bypassCacheRead` parent scans.
+- **[P3-01] Fixed dropped remaining counts when canceling right after directory listing returns (`FtpTransferEngine.cs`, `MainForm.cs`, `MainWindow.cs`)**: Classified already-received directory items in memory before checking cancellation and shared `ComputeCanceledTopTargetCounts()` with both UIs.
+- **[P3-02] Localized type-mismatch CHMOD errors and removed duplicate paths (`FtpTransferEngine.cs`, `RemoteStorageClients.cs`, `LocalizationManager.cs`, `lang/*.json`)**: Added `RemoteTargetKindMismatchException` and `chmod.err_type_mismatch` in JA/EN.
+- **[Tests]** Added 6 `[Fact]` tests in `PlatformServicesTests.cs` covering P1-01, P2-01 through P2-03, P3-01, and P3-02 (469 total cases: 433 Core on 3 OSes + 36 Windows).
+
 ## [v1.1.34] - 2026-12-12 (All 2 P2 + 2 P3 CHMOD Fixes: Per-Target Live FTP Special-Bit Refresh, Live File/Directory Kind Verification on FTP & SFTP, MLST-Confirmed Single-File LIST & Separate Unscanned Directory Count)
 
 ### Fixed & Improved

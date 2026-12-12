@@ -117,6 +117,86 @@ public readonly record struct RemotePermissions(int Owner, int Group, int Others
             (setUid ? 4 : 0) | (setGid ? 2 : 0) | (stickyBit ? 1 : 0));
 }
 
+public sealed class RemoteTargetKindMismatchException : InvalidOperationException
+{
+    public string RemotePath { get; }
+    public bool ExpectedIsDirectory { get; }
+    public bool ActualIsDirectory { get; }
+
+    public RemoteTargetKindMismatchException(string remotePath, bool expectedIsDirectory, bool actualIsDirectory)
+        : base(RemotePermissionHelper.FormatTargetKindMismatchReason(expectedIsDirectory, actualIsDirectory))
+    {
+        RemotePath = remotePath;
+        ExpectedIsDirectory = expectedIsDirectory;
+        ActualIsDirectory = actualIsDirectory;
+    }
+}
+
+public enum ChmodConfirmError
+{
+    None,
+    InvalidMode,
+    SpecialBitsConflict
+}
+
+/// <summary>
+/// P1-01 (v1.1.35): WinForms / Avalonia 両 CHMOD ダイアログの入力書式・確定判定を共通化するヘルパー。
+/// 「特殊権限も変更する」がオフの間は必ず 3 桁 (BasicOctalText) のみを編集欄へ表示し、
+/// 4 桁が残ったまま意図せず ApplySpecialBits=true になる一括上書き事故を防止する。
+/// </summary>
+public static class ChmodDialogInputHelper
+{
+    public static string FormatEditorText(RemotePermissions perms, bool changeSpecialBits)
+        => changeSpecialBits ? perms.FourDigitOctalText : perms.BasicOctalText;
+
+    public static string FormatPreviewSymbolic(RemotePermissions perms, bool changeSpecialBits)
+        => changeSpecialBits
+            ? perms.SymbolicText
+            : RemotePermissionHelper.FormatSymbolic(perms.Owner, perms.Group, perms.Others, 0);
+
+    public static bool TryConfirmSelection(
+        string? modeText,
+        bool changeSpecialBitsChecked,
+        bool setUidChecked,
+        bool setGidChecked,
+        bool stickyChecked,
+        out RemotePermissions confirmedPerms,
+        out bool applySpecialBits,
+        out ChmodConfirmError error)
+    {
+        confirmedPerms = default;
+        applySpecialBits = false;
+        error = ChmodConfirmError.None;
+
+        if (!RemotePermissionHelper.TryParseOctalMode(modeText, out var parsed, out bool hasExplicitSpecial))
+        {
+            error = ChmodConfirmError.InvalidMode;
+            return false;
+        }
+
+        // チェックがオフなのに 4 桁が残っている矛盾状態は、暗黙に上書きへ切り替えずエラーとして確定を止める
+        if (!changeSpecialBitsChecked && hasExplicitSpecial)
+        {
+            error = ChmodConfirmError.SpecialBitsConflict;
+            return false;
+        }
+
+        if (changeSpecialBitsChecked)
+        {
+            applySpecialBits = true;
+            int special = hasExplicitSpecial
+                ? parsed.Special
+                : ((setUidChecked ? 4 : 0) | (setGidChecked ? 2 : 0) | (stickyChecked ? 1 : 0));
+            confirmedPerms = new RemotePermissions(parsed.Owner, parsed.Group, parsed.Others, special);
+            return true;
+        }
+
+        applySpecialBits = false;
+        confirmedPerms = new RemotePermissions(parsed.Owner, parsed.Group, parsed.Others, 0);
+        return true;
+    }
+}
+
 public sealed record RemoteChmodResult(
     int SucceededCount,
     int FailedCount,
@@ -126,7 +206,8 @@ public sealed record RemoteChmodResult(
     int UnprocessedCount = 0,
     int UncertainCount = 0,
     List<string>? UncertainPaths = null,
-    int UnscannedDirectoryCount = 0);
+    int UnscannedDirectoryCount = 0,
+    List<string>? Warnings = null);
 
 /// <summary>
 /// v1.1.27 / v1.1.29: サーバー側ファイルの UNIX パーミッション (000〜777 / 特殊権限付き 0000〜7777) の解析・書式化・妥当性検証を担う共通ヘルパー。
@@ -332,9 +413,18 @@ public static class RemotePermissionHelper
     }
 
     /// <summary>
-    /// P2-02 (v1.1.34): 更新直前にサーバーから確認した実種別 (ファイル / フォルダ) が、
+    /// P3-02 (v1.1.35): 種別不一致エラーの理由文を現在の表示言語 (JA/EN) で生成する（パス重複を防ぐためパス自体は含めない）。
+    /// </summary>
+    public static string FormatTargetKindMismatchReason(bool expectedIsDirectory, bool actualIsDirectory)
+    {
+        string expectedLabel = LocalizationManager.T(expectedIsDirectory ? "type.folder" : "type.file");
+        string actualLabel = LocalizationManager.T(actualIsDirectory ? "type.folder" : "type.file");
+        return LocalizationManager.T("chmod.err_type_mismatch", expectedLabel, actualLabel);
+    }
+
+    /// <summary>
+    /// P2-02 (v1.1.34) / P3-02 (v1.1.35): 更新直前にサーバーから確認した実種別 (ファイル / フォルダ) が、
     /// 選択・適用範囲の期待種別と一致するかを検証する共通ヘルパー。
-    /// 一致しない場合（例: 「ファイルのみ」指定中にファイルがフォルダへ差し替わった場合）はエラーメッセージを返す。
     /// </summary>
     public static string? BuildTargetKindMismatchMessage(string remotePath, bool? expectedIsDirectory, bool actualIsDirectory)
     {
@@ -342,9 +432,7 @@ public static class RemotePermissionHelper
         {
             return null;
         }
-        string expectedLabel = expectedIsDirectory.Value ? "フォルダ" : "ファイル";
-        string actualLabel = actualIsDirectory ? "フォルダ" : "ファイル";
-        return $"対象 ({remotePath}) の種別が変更されたためパーミッション変更を中止しました（期待: {expectedLabel}, 現在: {actualLabel}）。";
+        return FormatTargetKindMismatchReason(expectedIsDirectory.Value, actualIsDirectory);
     }
 }
 
@@ -7255,6 +7343,16 @@ public class FtpTransferEngine : IAsyncDisposable
                 }
             }
 
+            var warnings = new List<string>();
+            void AddWarning(string msg)
+            {
+                if (!string.IsNullOrWhiteSpace(msg) && !warnings.Contains(msg, StringComparer.Ordinal))
+                {
+                    warnings.Add(msg);
+                    log?.Invoke($"[CHMOD Warning] {msg}");
+                }
+            }
+
             try
             {
                 return await ChangePermissionsCoreAsync(
@@ -7267,8 +7365,8 @@ public class FtpTransferEngine : IAsyncDisposable
                     {
                         try
                         {
-                            // P2-03 (v1.1.29): FTP の 550 権限拒否が空配列へ吸収されないよう厳密応答検証付き一覧取得を使用
-                            return await _browseClient!.GetListingStrictAsync(dirPath, FtpListOption.Auto, token);
+                            // P2-02 (v1.1.35): 再帰走査で隠しファイル・隠しフォルダを取りこぼさないよう全件列挙 (MLSD / LIST -a) を使用
+                            return await _browseClient!.GetListingForRecursiveChmodAsync(dirPath, AddWarning, token);
                         }
                         catch (OperationCanceledException) when (token.IsCancellationRequested)
                         {
@@ -7277,7 +7375,7 @@ public class FtpTransferEngine : IAsyncDisposable
                         catch (Exception ex) when (!IsFtpProtocolRejection(ex))
                         {
                             await ReconnectAndRenewChmodScopeAsync(token);
-                            return await _browseClient!.GetListingStrictAsync(dirPath, FtpListOption.Auto, token);
+                            return await _browseClient!.GetListingForRecursiveChmodAsync(dirPath, AddWarning, token);
                         }
                     },
                     setPermissionsWithKindAsync: async (remotePath, isDir, mode, knownSpecial, token) =>
@@ -7322,7 +7420,8 @@ public class FtpTransferEngine : IAsyncDisposable
                             return await _browseClient!.IsSymbolicLinkAsync(remotePath, token);
                         }
                     },
-                    applySpecialBits: applySpecialBits);
+                    applySpecialBits: applySpecialBits,
+                    warnings: warnings);
             }
             finally
             {
@@ -7388,6 +7487,40 @@ public class FtpTransferEngine : IAsyncDisposable
             checkIsSymlinkAsync,
             applySpecialBits);
 
+    /// <summary>
+    /// P3-01 (v1.1.35): 指定インデックス以降のトップレベル対象について、適用範囲に沿った
+    /// 「確認済み未処理件数」と「未走査フォルダ数」を算出する（Core 内部および UI の早期中断フォールバックで共通利用）。
+    /// </summary>
+    public static (int ConfirmedUnprocessed, int UnscannedDirs) ComputeCanceledTopTargetCounts(
+        IReadOnlyList<RemoteSelectionTarget> targets,
+        bool recursive,
+        bool applyToFiles,
+        bool applyToDirectories,
+        int fromIndex = 0)
+    {
+        int confirmed = 0;
+        int unscanned = 0;
+        for (int i = Math.Max(0, fromIndex); i < targets.Count; i++)
+        {
+            var remT = targets[i];
+            if (remT.IsSymlink) continue;
+            if (!recursive)
+            {
+                confirmed++;
+            }
+            else if (remT.IsDirectory)
+            {
+                if (applyToDirectories) confirmed++;
+                if (applyToDirectories || applyToFiles) unscanned++;
+            }
+            else if (applyToFiles)
+            {
+                confirmed++;
+            }
+        }
+        return (confirmed, unscanned);
+    }
+
     internal static async Task<RemoteChmodResult> ChangePermissionsCoreAsync(
         IReadOnlyList<RemoteSelectionTarget> targets,
         int decimalOctalMode,
@@ -7399,7 +7532,8 @@ public class FtpTransferEngine : IAsyncDisposable
         Action<string>? log,
         CancellationToken ct,
         Func<string, CancellationToken, Task<bool>>? checkIsSymlinkAsync = null,
-        bool applySpecialBits = false)
+        bool applySpecialBits = false,
+        List<string>? warnings = null)
     {
         if (!RemotePermissionHelper.TryFromDecimalOctal(decimalOctalMode, out var perms))
         {
@@ -7500,29 +7634,7 @@ public class FtpTransferEngine : IAsyncDisposable
         }
 
         (int ConfirmedUnprocessed, int UnscannedDirs) CountRemainingTopTargets(int fromIndex)
-        {
-            int confirmed = 0;
-            int unscanned = 0;
-            for (int i = Math.Max(0, fromIndex); i < targets.Count; i++)
-            {
-                var remT = targets[i];
-                if (remT.IsSymlink) continue;
-                if (!recursive)
-                {
-                    confirmed++;
-                }
-                else if (remT.IsDirectory)
-                {
-                    if (applyToDirectories) confirmed++;
-                    if (applyToDirectories || applyToFiles) unscanned++;
-                }
-                else if (applyToFiles)
-                {
-                    confirmed++;
-                }
-            }
-            return (confirmed, unscanned);
-        }
+            => ComputeCanceledTopTargetCounts(targets, recursive, applyToFiles, applyToDirectories, fromIndex);
 
         async Task ProcessDirectoryPostOrderAsync(string rootDir, int? rootKnownSpecialBits)
         {
@@ -7688,18 +7800,13 @@ public class FtpTransferEngine : IAsyncDisposable
                     stack.Push((dir, dirKnownSpecial, true));
                 }
 
+                // P3-01 (v1.1.35): 受領済み一覧を先にすべてメモリ上で分類してから中断判定を行うことで、
+                // 一覧取得直後に中断された場合も配下の確認済み未処理ファイル数・未走査フォルダ数を漏れなく計上する。
                 var childDirs = new List<(string Path, int? KnownSpecial)>();
                 var childFiles = new List<(string Path, int? KnownSpecial)>();
+                var seenChildPaths = new HashSet<string>(StringComparer.Ordinal);
                 foreach (var child in children)
                 {
-                    if (ct.IsCancellationRequested)
-                    {
-                        int remFiles = applyToFiles ? childFiles.Count : 0;
-                        int remDirApply = applyToDirectories ? childDirs.Count : 0;
-                        int remDirScan = (applyToDirectories || applyToFiles) ? childDirs.Count : 0;
-                        AddRemainingWork(remFiles + remDirApply, remDirScan);
-                        throw new RemoteChmodCanceledBeforeDispatchException(dir);
-                    }
                     if (child == null || child.Name is "." or "..") continue;
 
                     string childPath = string.IsNullOrWhiteSpace(child.FullName)
@@ -7716,6 +7823,8 @@ public class FtpTransferEngine : IAsyncDisposable
                         errors.Add($"{childPath}: {ex.Message}");
                         continue;
                     }
+
+                    if (!seenChildPaths.Add(childPath)) continue;
 
                     // 再帰 CHMOD ではシンボリックリンクを絶対に辿らず、リンク先への誤適用を防ぐ
                     if (child.Type == FtpObjectType.Link)
@@ -7740,6 +7849,15 @@ public class FtpTransferEngine : IAsyncDisposable
                     {
                         childFiles.Add((childPath, childSpecial));
                     }
+                }
+
+                if (ct.IsCancellationRequested)
+                {
+                    int remFiles = applyToFiles ? childFiles.Count : 0;
+                    int remDirApply = applyToDirectories ? childDirs.Count : 0;
+                    int remDirScan = (applyToDirectories || applyToFiles) ? childDirs.Count : 0;
+                    AddRemainingWork(remFiles + remDirApply, remDirScan);
+                    throw new RemoteChmodCanceledBeforeDispatchException(dir);
                 }
 
                 if (applyToFiles)
@@ -7878,7 +7996,7 @@ public class FtpTransferEngine : IAsyncDisposable
             }
         }
 
-        return new RemoteChmodResult(succeeded, failed, skippedSymlinks, errors, isCanceled, unprocessedCount, uncertainCount, uncertainPaths, unscannedDirectoryCount);
+        return new RemoteChmodResult(succeeded, failed, skippedSymlinks, errors, isCanceled, unprocessedCount, uncertainCount, uncertainPaths, unscannedDirectoryCount, warnings);
     }
 
     /// <summary>

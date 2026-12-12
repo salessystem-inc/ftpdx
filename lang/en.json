@@ -2,7 +2,7 @@
   "code": "en",
   "name": "English",
   "author": "salessystem-inc",
-  "version": "1.1.34",
+  "version": "1.1.35",
   "strings": {
     "app.title": "FTPDX {0} — Lightweight Resilient Parallel FTP/FTPS Client",
     "app.about_title": "About FTPDX",
@@ -486,7 +486,7 @@
     "chmod.exec": "Execute (1)",
     "chmod.numeric_label": "Numeric value (000-777 or 4-digit):",
     "chmod.presets_label": "Presets:",
-    "chmod.recursive": "Apply recursively to subdirectories (symlinks skipped)",
+    "chmod.recursive": "Apply recursively to subdirectories (including hidden files when supported; symlinks skipped)",
     "chmod.scope_all": "Both files and folders",
     "chmod.scope_files": "Files only",
     "chmod.scope_dirs": "Folders only",
@@ -504,6 +504,10 @@
     "chmod.running": "Changing permissions (CHMOD)... Click Cancel to stop",
     "chmod.canceled": "Permission update was canceled ({0} applied, {1} uncertain, {2} failed, {3} confirmed unprocessed).",
     "chmod.uncertain_note": "\n\n[Uncertain / Possibly Applied ({0} item(s))]\nCancellation occurred while waiting for the server reply after sending the request. Please refresh and verify:\n{1}",
-    "chmod.unscanned_dirs_note": "\n(Unscanned folders: {0} — additional unprocessed items may remain inside)"
+    "chmod.unscanned_dirs_note": "\n(Unscanned folders: {0} — additional unprocessed items may remain inside)",
+    "chmod.special_conflict": "A 4-digit mode is entered while \"Also modify special bits\" is unchecked.\nEnter a 3-digit mode (e.g. 755) to preserve existing special bits, or check \"Also modify special bits\" to modify them explicitly.",
+    "chmod.err_type_mismatch": "Aborted because item type changed (expected: {0}, actual: {1})",
+    "chmod.warn_hidden_unverified": "{0}: Server rejected LIST -a, so hidden files/folders (dot-files) could not be verified during recursive CHMOD.",
+    "chmod.warnings_note": "\n\n[Warnings ({0})]\n{1}"
   }
 }
