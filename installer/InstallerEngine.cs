@@ -403,7 +403,7 @@ public static class InstallerEngine
         }
     }
     public const string AppName = "FTPDX";
-    public const string AppVersion = "1.2.1";
+    public const string AppVersion = "1.2.2";
     private const int MaxPayloadEntries = 500;
     private const long MaxPayloadUncompressedBytes = 500L * 1024 * 1024; // 500MB
     public const string Publisher = "salessystem-inc";
@@ -2968,7 +2968,7 @@ public static class InstallerEngine
     /// ・空フォルダのみ削除（他ファイルは絶対に削除しない）
     /// </summary>
     /// <summary>
-    /// v1.2.1: インストール完了後の FTPDX.exe 起動用 ProcessStartInfo を構築する。
+    /// v1.2.2: インストール完了後の FTPDX.exe 起動用 ProcessStartInfo を構築する。
     /// インストーラーが管理者昇格 (UAC) で実行されていた場合、そのまま子プロセスを起動すると
     /// FTPDX.exe も管理者権限を継承し、通常権限の Windows エクスプローラーからのドラッグ＆ドロップが
     /// Windows UIPI により遮断されるため、explorer.exe 経由で通常ユーザー権限として起動する。

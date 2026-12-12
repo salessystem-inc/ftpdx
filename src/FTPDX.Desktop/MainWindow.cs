@@ -24,7 +24,7 @@ namespace FTPDX.Desktop;
 
 public sealed class MainWindow : Window
 {
-    private const string AppVersion = "1.2.1";
+    private const string AppVersion = "1.2.2";
 
     private readonly FtpTransferEngine _engine = new();
     private readonly AppSettings _settings;
@@ -2249,8 +2249,13 @@ public sealed class MainWindow : Window
             return;
         }
 
-        string targetListPreview = string.Join("\n", targets.Take(8).Select(t => "  - " + Path.GetFileName(t.LocalPath)));
-        if (targets.Count > 8) targetListPreview += $"\n  ... (+{targets.Count - 8})";
+        var displayItems = FtpTransferEngine.FormatUploadConfirmDisplayItems(
+            targets,
+            T("msg.upload_type_unknown_tag"),
+            out int sameDestConflicts);
+        string targetListPreview = string.Join("\n", displayItems.Take(8).Select(d => "  - " + d));
+        if (displayItems.Length > 8) targetListPreview += $"\n  ... (+{displayItems.Length - 8})";
+        if (sameDestConflicts > 0) targetListPreview += T("msg.upload_confirm_same_dest_warn", sameDestConflicts);
         if (!await DesktopDialogs.ShowConfirmAsync(this, T("action.upload"), $"{_engine.ActiveConnectionDisplay} {confirmedRemoteTarget}\n\n{targetListPreview}", _theme))
         {
             return;

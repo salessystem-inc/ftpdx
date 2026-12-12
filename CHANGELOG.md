@@ -1,3 +1,24 @@
+## [v1.2.2] - 2026-12-12 (v1.2.1 徹底レビュー P1 2件＋P2 4件 全 6 件修正: SHA-256 応答後のローカル退避再検証、D&D 末尾空白保持、一時解除応答待ち中断の復元＆未確認計上、別フォルダ同名衝突の事前警告＆結果報告、501 新規フォルダ＆旧式 FTP LIST -a 非対応時のアップロード完走)
+
+### Security & Critical Fixes (P1: 全 2 件完了)
+- **【P1-01】サーバー側 SHA-256 の応答待機中にローカル退避ファイルが変更・削除されても再転送を省略して旧版が失われる問題を解消 (`src/FTPDX.Core/FtpTransferEngine.cs`)**:
+  - `VerifyAndBackupStagedOldBeforeFinalSwapAsync()` でサーバーから一致する SHA-256 を受信した直後にも `IsExistingLocalBackupFileIntact()` を再検証し、待機中の改変・削除・読取不能を検知したら再転送省略を取り消して隔離済み直前版 (`stagedOldRemotePath`) を確実に再退避・SHA-256 検証・マニフェスト保存するよう修正。
+- **【P1-02】ドラッグ＆ドロップ時にファイル名・フォルダ名末尾の半角／全角空白 (`\u3000`) が削られて別ファイルが送信される問題を修正 (`src/FTPDX.Core/FtpTransferEngine.cs`)**:
+  - `CaptureDroppedLocalPaths()` の `.Trim()` を廃止し、ドロップされたローカルパスを一切改変せず保持（重複排除はボリュームの大小文字区別に従う `DeduplicateLocalSelectionTargets` へ委譲）。
+
+### Fixed & Improved (P2: 全 4 件完了)
+- **【P2-01】再帰 CHMOD の一時解除 (`0200 -> 0700`) でサーバー適用後・応答待ち中に中断された場合の一時値残存を解消 (`src/FTPDX.Core/FtpTransferEngine.cs`)**:
+  - 一時解除コマンド送信後の応答待ち中断でも `activeTempUnlocks` へ登録して最終後始末（実属性再照会 → `0700` なら `0200` へ復元＆検証）を必ず実行し、復元不能・確認不能時は `UncertainCount` / `UncertainPaths` およびエラー一覧へ正確に計上。
+- **【P2-02】別フォルダの同名ファイル（例：`one/info.txt` と `two/info.txt`）を同時送信した際に片方が警告なしで消える問題を修正 (`FtpTransferEngine.cs`, `MainForm.cs`, `src/FTPDX.Desktop/MainWindow.cs`, `LocalizationManager.cs`, `lang/*.json`)**:
+  - `FormatUploadConfirmDisplayItems()` を新設し、確認ダイアログで同名競合がある場合のみ親フォルダ名付き表示と競合警告を表示（非競合時は操作を増やさない）。
+  - アップロード探索・プレビュー・再探索の全経路で `seenRemoteToLocal` 辞書により「同一ファイルの重複」と「別フォルダ同名ファイルの宛先衝突」を区別し、未採用ファイルをエラー一覧へ明確に記録して受付件数と結果合計を一致化。
+- **【P2-03】未作成フォルダの一覧取得へ `501`（`pyftpdlib` 等）を返す FTP/FTPS で新規フォルダアップロードが失敗する問題を修正 (`src/FTPDX.Core/FtpTransferEngine.cs`)**:
+  - `IsMissingDirectoryListingCode()` により `550` だけでなく `501` / `553` でも参照可能な上位階層の一覧から対象フォルダの不在を確認するよう改善（`501` を一律 `NotFound` と決めつけず上位一覧で確認不能時は安全停止を維持）。
+- **【P2-04】`MLST`/`MLSD` 非対応かつ `LIST -a` を `550`/`501` で拒否する旧式 FTP でアップロードが完了せず一時ファイルが残る問題を修正 (`src/FTPDX.Core/FtpTransferEngine.cs`)**:
+  - `GetFtpListingForExistenceCheckCoreAsync()` を新設し、厳密応答検証（吸収済み `550` を空配列扱いしない）と `LIST -a` → 通常 `LIST` フォールバックを存在確認・ディレクトリ確認・一時ファイルサイズ確認の全経路へ適用。通常 `LIST` に表示されるファイルおよび一時ファイルを確実に検証して切替完了可能化（通常 `LIST` フォールバック時のドットファイル非表示に対する安全側 `Unknown` 保護も維持）。
+- **【操作性改善】Windows 左ペインのアプリ内ドラッグ開始（`_lvLocal.ItemDrag`）で、未チェックの行を掴んでドラッグした場合はチェック済みの別行ではなく実際に掴んだ行をドラッグするよう改善 (`MainForm.cs`)**。
+- **【自動回帰テスト拡充】P1-01・P1-02・P2-01〜P2-04 の全 6 件を検証する 5 件の `[Fact]` テストを追加（計 493 実行ケース：3 OS Core 456 ケース ＋ Windows 37 ケース）**。
+
 ## [v1.2.1] - 2026-12-12 (v1.1.36 徹底レビュー P2 全 4 件修正: 再帰 CHMOD 一時解除の中断／拒否時完全復元＆直前実属性競合検知、属性不明単一選択時の個別照会＆空欄必須入力、サーバー側 SHA-256 照合による自動バックアップ切替時間短縮)
 
 ### Fixed & Improved (P2: 全 4 件完了)

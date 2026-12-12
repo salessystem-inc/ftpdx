@@ -7829,9 +7829,18 @@ public class FtpTransferEngine : IAsyncDisposable
         var errors = new List<string>();
         var appliedPaths = new HashSet<string>(StringComparer.Ordinal);
         var visitedDirs = new HashSet<string>(StringComparer.Ordinal);
-        // P2-01 / P2-02 (v1.2.1): 一時解除した親フォルダの直前実属性と一時適用値を最終確定まで個別追跡し、
-        // 中断・最終適用拒否・再列挙失敗のすべてで子→親の逆順に安全復元する。
-        var activeTempUnlocks = new List<(string Dir, RemotePermissions OriginalPerms, RemotePermissions TempPerms)>();
+        // P2-01 / P2-02 (v1.2.1 / v1.2.2): 一時解除した親フォルダ（応答待ち中断を含む）を最終確定まで個別追跡し、
+        // 中断・最終適用拒否・再列挙失敗のすべてで子→親の逆順に安全復元・検証する。
+        var activeTempUnlocks = new List<(string Dir, RemotePermissions OriginalPerms, RemotePermissions TempPerms, bool FromUncertainDispatch)>();
+
+        void MarkUncertainPathOnce(string path)
+        {
+            if (!uncertainPaths.Contains(path, StringComparer.Ordinal))
+            {
+                uncertainPaths.Add(path);
+                uncertainCount++;
+            }
+        }
 
         void MarkTempUnlockFinalized(string dirPath)
         {
@@ -7847,7 +7856,8 @@ public class FtpTransferEngine : IAsyncDisposable
         async Task<(bool RestoredOk, string StatusNote)> RestoreTempUnlockEntryAsync(
             string dirPath,
             RemotePermissions originalPerms,
-            RemotePermissions tempPerms)
+            RemotePermissions tempPerms,
+            bool fromUncertainDispatch)
         {
             try
             {
@@ -7858,6 +7868,7 @@ public class FtpTransferEngine : IAsyncDisposable
                     {
                         string msg = $"{dirPath}: 一時変更した権限 ({tempPerms.FormatDisplay()}) の現在状態を確認できなかったため、元の権限 ({originalPerms.FormatDisplay()}) への復元を確定できませんでした。一覧を再読込して確認してください。";
                         errors.Add(msg);
+                        MarkUncertainPathOnce(dirPath);
                         log?.Invoke($"[CHMOD Restore Unverified] {msg}");
                         return (false, "（一時権限の現在値を確認できず復元未確定）");
                     }
@@ -7867,12 +7878,28 @@ public class FtpTransferEngine : IAsyncDisposable
                     }
                     if (currentLive.Value != tempPerms)
                     {
-                        // P2-02 (v1.2.1): 一時変更後に他処理が属性を変更していた場合は上書きせず報告する
+                        // 最終適用の中断で既に目標値が適用済みだった場合、または他処理が変更した場合は上書きしない
+                        var expectedFinal = RemotePermissionHelper.ResolveEffectivePermissions(perms, originalPerms.Special, applySpecialBits);
+                        if (currentLive.Value == expectedFinal && uncertainPaths.Contains(dirPath, StringComparer.Ordinal))
+                        {
+                            log?.Invoke($"[CHMOD Final Already Applied] 応答未確認だった親フォルダは既に目標権限 ({expectedFinal.FormatDisplay()}) が適用済みのため復元しません: {dirPath}");
+                            return (true, $"（目標権限 {expectedFinal.BasicOctalText} 適用済み）");
+                        }
                         string msg = $"{dirPath}: 一時変更後に別の権限 ({currentLive.Value.FormatDisplay()}) へ変更されていたため、元の権限 ({originalPerms.FormatDisplay()}) による上書き復元を見送りました。";
                         errors.Add(msg);
+                        if (fromUncertainDispatch) MarkUncertainPathOnce(dirPath);
                         log?.Invoke($"[CHMOD Restore Conflict] {msg}");
                         return (false, $"（他処理により {currentLive.Value.BasicOctalText} へ変更済みのため上書き見送り）");
                     }
+                }
+                else if (fromUncertainDispatch)
+                {
+                    // 実属性プローブ手段がない環境で応答待ち中断された場合は、無確認上書きせず結果未確認として明示報告する
+                    string msg = $"{dirPath}: 一時解除要求 ({tempPerms.FormatDisplay()}) の応答待ち中に中断されたため、現在の権限を確認できませんでした。一覧を再読込して確認してください。";
+                    errors.Add(msg);
+                    MarkUncertainPathOnce(dirPath);
+                    log?.Invoke($"[CHMOD Temp Unlock Uncertain] {msg}");
+                    return (false, "（一時解除の応答待ち中断により状態未確認）");
                 }
 
                 await setPermissionsWithKindAsync(dirPath, true, originalPerms.DecimalOctalMode, originalPerms.Special, CancellationToken.None);
@@ -7885,6 +7912,7 @@ public class FtpTransferEngine : IAsyncDisposable
                         string actualDesc = verifiedAfter.HasValue ? verifiedAfter.Value.FormatDisplay() : "確認不能";
                         string msg = $"{dirPath}: 一時変更した権限を元の権限 ({originalPerms.FormatDisplay()}) へ復元しましたが、復元後の確認結果が一致しませんでした（現在: {actualDesc}）。";
                         errors.Add(msg);
+                        MarkUncertainPathOnce(dirPath);
                         log?.Invoke($"[CHMOD Restore Verify Mismatch] {msg}");
                         return (false, $"（復元後の確認不一致: 現在 {actualDesc}）");
                     }
@@ -7897,6 +7925,7 @@ public class FtpTransferEngine : IAsyncDisposable
             {
                 string msg = $"{dirPath}: 一時変更した権限 ({tempPerms.FormatDisplay()}) を元の権限 ({originalPerms.FormatDisplay()}) へ戻せませんでした: {restoreEx.Message}";
                 errors.Add(msg);
+                MarkUncertainPathOnce(dirPath);
                 log?.Invoke($"[CHMOD Restore Error] {msg}");
                 return (false, $"（元の権限 {originalPerms.BasicOctalText} への復元に失敗: {restoreEx.Message}）");
             }
@@ -7910,7 +7939,7 @@ public class FtpTransferEngine : IAsyncDisposable
                 {
                     var entry = activeTempUnlocks[idx];
                     activeTempUnlocks.RemoveAt(idx);
-                    var (_, note) = await RestoreTempUnlockEntryAsync(entry.Dir, entry.OriginalPerms, entry.TempPerms);
+                    var (_, note) = await RestoreTempUnlockEntryAsync(entry.Dir, entry.OriginalPerms, entry.TempPerms, entry.FromUncertainDispatch);
                     return note;
                 }
             }
@@ -7923,7 +7952,7 @@ public class FtpTransferEngine : IAsyncDisposable
             {
                 var entry = activeTempUnlocks[idx];
                 activeTempUnlocks.RemoveAt(idx);
-                await RestoreTempUnlockEntryAsync(entry.Dir, entry.OriginalPerms, entry.TempPerms);
+                await RestoreTempUnlockEntryAsync(entry.Dir, entry.OriginalPerms, entry.TempPerms, entry.FromUncertainDispatch);
             }
         }
 
@@ -8203,13 +8232,22 @@ public class FtpTransferEngine : IAsyncDisposable
                         {
                             await setPermissionsWithKindAsync(dir, true, tempP.DecimalOctalMode, origP.Special, ct);
                             tempUnlocked = true;
-                            activeTempUnlocks.Add((dir, origP, tempP));
+                            activeTempUnlocks.Add((dir, origP, tempP, FromUncertainDispatch: false));
                             log?.Invoke($"[CHMOD Temp Unlock] 読取権限不足の親フォルダを一時解除しました ({origP.FormatDisplay()} -> {tempP.FormatDisplay()}): {dir}");
                         }
-                        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                        catch (RemoteChmodCanceledBeforeDispatchException)
                         {
                             AddRemainingWork(appliedPaths.Contains(dir) ? 0 : 1, (applyToDirectories || applyToFiles) ? 1 : 0);
                             throw;
+                        }
+                        catch (OperationCanceledException oce) when (ct.IsCancellationRequested)
+                        {
+                            // P2-01 (v1.2.2): 一時解除コマンド送信後の応答待ち中断ではサーバーが tempP を既に適用済みの可能性があるため、
+                            // 必ず activeTempUnlocks に登録して最終後始末で実状態を確認・復元（または結果未確認へ計上）する。
+                            activeTempUnlocks.Add((dir, origP, tempP, FromUncertainDispatch: true));
+                            AddRemainingWork(appliedPaths.Contains(dir) ? 0 : 1, (applyToDirectories || applyToFiles) ? 1 : 0);
+                            log?.Invoke($"[CHMOD Temp Unlock Uncertain] 一時解除 ({tempP.FormatDisplay()}) の応答待ち中に中断されたため実状態を確認・復元します: {dir}");
+                            throw new RemoteChmodDispatchUncertainException(dir, oce);
                         }
                         catch (Exception unlockEx)
                         {
@@ -8467,13 +8505,55 @@ public class FtpTransferEngine : IAsyncDisposable
     /// P2-10 / P2-11: 明示的なスタック走査により、アクセス拒否フォルダ・読取不能ファイル・シンボリックリンクを
     /// 1件もサイレント無視せず正確に列挙・集計する。
     /// </summary>
+    private static bool AreSameLocalSourcePath(string a, string b)
+    {
+        var cmp = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        return string.Equals(a, b, cmp);
+    }
+
+    private static bool TryRegisterUploadDestinationOrRecordConflict(
+        Dictionary<string, string> seenRemoteToLocal,
+        string remoteDest,
+        string localPath,
+        long fileSize,
+        string localBaseDir,
+        string siteKey,
+        FtpConnectionInfo? connInfo,
+        string sessionId,
+        List<FailedTransferItem> errors,
+        Action<string>? log)
+    {
+        if (seenRemoteToLocal.TryGetValue(remoteDest, out string? existingLocal))
+        {
+            if (AreSameLocalSourcePath(existingLocal, localPath))
+            {
+                return false;
+            }
+
+            string msg = $"同じアップロード先 ({remoteDest}) へ別フォルダの同名ファイルが競合したため送信しませんでした（採用済み: {existingLocal} / 未送信: {localPath}）";
+            log?.Invoke($"[同一宛先衝突] {msg}");
+            errors.Add(new FailedTransferItem(
+                new TransferJob(remoteDest, localPath, Math.Max(0, fileSize), true, TransferJobKind.FileTransfer, localBaseDir),
+                msg,
+                DateTime.Now,
+                siteKey,
+                connInfo?.Host ?? "",
+                connInfo?.Port ?? 0,
+                connInfo?.User ?? "",
+                sessionId));
+            return false;
+        }
+        seenRemoteToLocal[remoteDest] = localPath;
+        return true;
+    }
+
     private static void EnumerateLocalDirectoryExplicit(
         string rootDir,
         string remoteDirPrefix,
         string siteKey,
         FtpConnectionInfo? connInfo,
         string sessionId,
-        HashSet<string> seenRemote,
+        Dictionary<string, string> seenRemoteToLocal,
         List<TransferJob> jobs,
         List<FailedTransferItem> scanErrors,
         Action<string>? log,
@@ -8571,7 +8651,8 @@ public class FtpTransferEngine : IAsyncDisposable
                     }
                     var fi = new FileInfo(file);
                     long len = fi.Length;
-                    if (seenRemote.Add(remoteDest))
+                    if (TryRegisterUploadDestinationOrRecordConflict(
+                            seenRemoteToLocal, remoteDest, file, len, rootDir, siteKey, connInfo, sessionId, scanErrors, log))
                     {
                         jobs.Add(new TransferJob(remoteDest, file, len, true, TransferJobKind.FileTransfer, rootDir));
                         dirFileCount++;
@@ -8580,10 +8661,6 @@ public class FtpTransferEngine : IAsyncDisposable
                         {
                             onScanProgress?.Invoke(jobs.Count, curDir);
                         }
-                    }
-                    else
-                    {
-                        log?.Invoke($"[警告] 同一リモートパスへの重複アップロードをスキップしました: {file} -> {remoteDest}");
                     }
                 }
                 catch (Exception ex) when (ex is UnauthorizedAccessException or IOException)
@@ -8605,24 +8682,76 @@ public class FtpTransferEngine : IAsyncDisposable
     /// v1.2.0: エクスプローラーや左ペインからドラッグ＆ドロップされたローカルパス群を正規化・重複除去し、
     /// アップロード用の LocalSelectionTarget 配列を生成する共通ヘルパー。
     /// </summary>
+    /// <summary>
+    /// v1.2.0 / P1-02 (v1.2.2): エクスプローラーや左ペインからドラッグ＆ドロップされたローカルパス群を
+    /// 先頭・末尾の空白（半角スペース／全角スペース \u3000 等）を一切削らずにそのまま保持して取り込む。
+    /// 重複排除はボリュームの大文字・小文字区別を考慮する DeduplicateLocalSelectionTargets へ委譲する。
+    /// </summary>
     public static LocalSelectionTarget[] CaptureDroppedLocalPaths(IEnumerable<string>? rawPaths)
     {
         if (rawPaths == null) return Array.Empty<LocalSelectionTarget>();
-        var seen = new HashSet<string>(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
         var validPaths = new List<string>();
         foreach (string? raw in rawPaths)
         {
             if (string.IsNullOrWhiteSpace(raw)) continue;
-            string trimmed = raw.Trim();
-            string key;
-            try { key = Path.GetFullPath(trimmed); }
-            catch { key = trimmed; }
-            if (seen.Add(key))
-            {
-                validPaths.Add(trimmed);
-            }
+            validPaths.Add(raw);
         }
         return validPaths.Count == 0 ? Array.Empty<LocalSelectionTarget>() : CaptureLocalSelectionTargets(validPaths);
+    }
+
+    /// <summary>
+    /// P2-02 (v1.2.2): アップロード確認ダイアログ用の表示名リストを生成する。
+    /// 同一の葉ファイル名（例: one/info.txt と two/info.txt）が複数含まれる場合のみ
+    /// 親フォルダ名を付加して競合を明示し、競合件数を返す（非競合時は従来どおり葉名のみ表示）。
+    /// </summary>
+    public static string[] FormatUploadConfirmDisplayItems(
+        IReadOnlyList<LocalSelectionTarget> targets,
+        string unknownTypeTag,
+        out int sameDestinationConflictCount)
+    {
+        sameDestinationConflictCount = 0;
+        if (targets == null || targets.Count == 0) return Array.Empty<string>();
+
+        static string ExtractLeaf(string p)
+        {
+            string noTrailSep = p.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            string leaf = Path.GetFileName(noTrailSep);
+            return string.IsNullOrEmpty(leaf) ? p : leaf;
+        }
+
+        static string FormatWithParent(string p, string leaf)
+        {
+            string noTrailSep = p.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            string? parentDir = Path.GetDirectoryName(noTrailSep);
+            string parentLeaf = string.IsNullOrEmpty(parentDir)
+                ? ""
+                : Path.GetFileName(parentDir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+            return string.IsNullOrEmpty(parentLeaf) ? p : $"{parentLeaf}/{leaf}";
+        }
+
+        var leafCounts = new Dictionary<string, int>(StringComparer.Ordinal);
+        var leaves = new string[targets.Count];
+        for (int i = 0; i < targets.Count; i++)
+        {
+            string leaf = ExtractLeaf(targets[i].LocalPath);
+            leaves[i] = leaf;
+            leafCounts[leaf] = leafCounts.GetValueOrDefault(leaf) + 1;
+        }
+
+        var result = new string[targets.Count];
+        var seenCollidingLeaves = new HashSet<string>(StringComparer.Ordinal);
+        for (int i = 0; i < targets.Count; i++)
+        {
+            string leaf = leaves[i];
+            bool collides = leafCounts[leaf] > 1;
+            if (collides && !seenCollidingLeaves.Add(leaf))
+            {
+                sameDestinationConflictCount++;
+            }
+            string baseName = collides ? FormatWithParent(targets[i].LocalPath, leaf) : leaf;
+            result[i] = targets[i].IsTypeUnknown ? $"{baseName} {unknownTypeTag}" : baseName;
+        }
+        return result;
     }
 
     public static LocalSelectionTarget[] CaptureLocalSelectionTargets(IEnumerable<string> localPaths)
@@ -8757,7 +8886,7 @@ public class FtpTransferEngine : IAsyncDisposable
             var topEntries = new List<PreviewTopEntry>();
             var allJobs = new List<TransferJob>();
             var scanErrors = new List<FailedTransferItem>();
-            var seenRemote = new HashSet<string>(StringComparer.Ordinal);
+            var seenRemoteToLocal = new Dictionary<string, string>(StringComparer.Ordinal);
             string siteKey = activeConn == null ? "" : BuildSiteKey(activeConn);
             string cleanRemoteBase = ValidateExactRemotePath(remoteBaseDir).TrimEnd('/');
 
@@ -8816,7 +8945,8 @@ public class FtpTransferEngine : IAsyncDisposable
                         try
                         {
                             var fi = new FileInfo(path);
-                            if (seenRemote.Add(remoteDest))
+                            if (TryRegisterUploadDestinationOrRecordConflict(
+                                    seenRemoteToLocal, remoteDest, path, fi.Length, Path.GetDirectoryName(path) ?? "", siteKey, activeConn, activeSessionId, scanErrors, null))
                             {
                                 allJobs.Add(new TransferJob(remoteDest, path, fi.Length, true, TransferJobKind.FileTransfer, Path.GetDirectoryName(path) ?? ""));
                                 onScanProgress?.Invoke(allJobs.Count, path);
@@ -8853,7 +8983,7 @@ public class FtpTransferEngine : IAsyncDisposable
                         onScanProgress?.Invoke(allJobs.Count, path);
                         EnumerateLocalDirectoryExplicit(
                             path, remoteDirPrefix, siteKey, activeConn, activeSessionId,
-                            seenRemote, allJobs, scanErrors, null, onScanProgress, ct,
+                            seenRemoteToLocal, allJobs, scanErrors, null, onScanProgress, ct,
                             ref dirFileCount, ref dirBytes);
 
                         topEntries.Add(new PreviewTopEntry(
@@ -9685,7 +9815,7 @@ public class FtpTransferEngine : IAsyncDisposable
         {
             var foundList = new List<(string LocalPath, string RemotePath, ResolvedUnknownLocalTargetInfo Info, List<TransferJob> Jobs, List<FailedTransferItem> Errors)>();
             var missingList = new List<FailedTransferItem>();
-            var globalSeenRemote = new HashSet<string>(StringComparer.Ordinal);
+            var globalSeenRemote = new Dictionary<string, string>(StringComparer.Ordinal);
 
             foreach (var (localPath, remotePath) in unknownTargets)
             {
@@ -9748,7 +9878,8 @@ public class FtpTransferEngine : IAsyncDisposable
                         var fi = new FileInfo(localPath);
                         len = Math.Max(0, fi.Length);
                         string exactRem = ValidateExactRemotePath(remotePath);
-                        if (globalSeenRemote.Add(exactRem))
+                        if (TryRegisterUploadDestinationOrRecordConflict(
+                                globalSeenRemote, exactRem, localPath, len, Path.GetDirectoryName(localPath) ?? "", siteKey, connInfo, sessionId, fileErrors, log))
                         {
                             fileJobs.Add(new TransferJob(exactRem, localPath, len, true, TransferJobKind.FileTransfer, Path.GetDirectoryName(localPath) ?? ""));
                             onScanProgress?.Invoke(1, localPath);
@@ -9919,7 +10050,12 @@ public class FtpTransferEngine : IAsyncDisposable
         {
             var jobs = new List<TransferJob>(preApprovedUnknownJobs);
             var errors = new List<FailedTransferItem>(preDeferredErrors);
-            var seenRemote = new HashSet<string>(preApprovedUnknownJobs.Select(j => j.RemotePath), StringComparer.Ordinal);
+            var seenRemoteToLocal = new Dictionary<string, string>(StringComparer.Ordinal);
+            foreach (var pj in preApprovedUnknownJobs)
+            {
+                if (!seenRemoteToLocal.ContainsKey(pj.RemotePath))
+                    seenRemoteToLocal[pj.RemotePath] = pj.LocalPath;
+            }
             string cleanRemoteBase = ValidateExactRemotePath(remoteBaseDir).TrimEnd('/');
             int currentIdx = 0;
 
@@ -9984,7 +10120,8 @@ public class FtpTransferEngine : IAsyncDisposable
                         try
                         {
                             var fi = new FileInfo(path);
-                            if (seenRemote.Add(remoteDest))
+                            if (TryRegisterUploadDestinationOrRecordConflict(
+                                    seenRemoteToLocal, remoteDest, path, fi.Length, Path.GetDirectoryName(path) ?? "", siteKey, connInfoSnapshot, sessionId, errors, log))
                             {
                                 jobs.Add(new TransferJob(remoteDest, path, fi.Length, true, TransferJobKind.FileTransfer, Path.GetDirectoryName(path) ?? ""));
                                 onScanProgress?.Invoke(jobs.Count, path);
@@ -10011,7 +10148,7 @@ public class FtpTransferEngine : IAsyncDisposable
                         onScanProgress?.Invoke(jobs.Count, path);
                         EnumerateLocalDirectoryExplicit(
                             path, remoteDirPrefix, siteKey, connInfoSnapshot, sessionId,
-                            seenRemote, jobs, errors, log, onScanProgress, ct,
+                            seenRemoteToLocal, jobs, errors, log, onScanProgress, ct,
                             ref dirFileCount, ref dirBytes);
                     }
                     else
@@ -10323,7 +10460,12 @@ public class FtpTransferEngine : IAsyncDisposable
         // P2-09 / P2-10 / P2-11: DirectoryScan 失敗ジョブは元の InsideTargetFolder 状態を引き継いでフォルダ探索から再実行
         if (dirScanItems.Count > 0)
         {
-            var seenUploadRemote = new HashSet<string>(expandedJobs.Where(j => j.IsUpload).Select(j => j.RemotePath), StringComparer.Ordinal);
+            var seenUploadRemote = new Dictionary<string, string>(StringComparer.Ordinal);
+            foreach (var ej in expandedJobs.Where(j => j.IsUpload))
+            {
+                if (!seenUploadRemote.ContainsKey(ej.RemotePath))
+                    seenUploadRemote[ej.RemotePath] = ej.LocalPath;
+            }
             var visitedRemoteDirs = new HashSet<string>(StringComparer.Ordinal);
             await using var scanHolder = new DisposableConnectionHolder<IRemoteStorageClient>();
             int currentDirIdx = 0;
@@ -10537,6 +10679,148 @@ public class FtpTransferEngine : IAsyncDisposable
         CancellationToken ct)
         => client.CheckDirectoryExistsStrictlyAsync(remotePath, ct);
 
+    /// <summary>
+    /// P2-03 / P2-04 (v1.2.2): FTP の存在・種類・サイズ確認用の厳密ディレクトリ一覧取得コア。
+    /// ・MLST/MLSD 対応時は Auto (MLSD) を優先し、5xx 拒否時は ForceList | AllFiles -> ForceList へ安全フォールバックする。
+    /// ・MLST/MLSD 非対応の旧式 FTP で LIST -a が 550 / 501 等で拒否された場合（FluentFTP 52.1.0 が 550 を空配列へ吸収する場合含む）は、
+    ///   必ずフラグなしの通常 LIST (ForceList) へフォールバックし、通常一覧に見えるファイルや一時ファイルを確実に確認する。
+    /// ・通常 LIST へフォールバックしたことを usedPlainListFallback=true として返し、ドットファイルの誤 NotFound 判定を防ぐ。
+    /// </summary>
+    internal static async Task<(FtpListItem[] Items, bool UsedPlainListFallback)> GetFtpListingForExistenceCheckCoreAsync(
+        string parentDir,
+        bool supportsMlst,
+        Func<string, FtpListOption, CancellationToken, Task<FtpListItem[]>> strictListWithOptionAsync,
+        CancellationToken ct)
+    {
+        static bool IsServer5xxRejection(Exception ex)
+        {
+            if (IsFtpProtocolRejection(ex)) return true;
+            if (ex is IOException && !string.IsNullOrEmpty(ex.Message))
+            {
+                int paren = ex.Message.IndexOf("(5", StringComparison.Ordinal);
+                if (paren >= 0 && paren + 3 < ex.Message.Length &&
+                    char.IsDigit(ex.Message[paren + 2]) && char.IsDigit(ex.Message[paren + 3]))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        if (supportsMlst)
+        {
+            try
+            {
+                var mlsdItems = await strictListWithOptionAsync(parentDir, FtpListOption.Auto, ct);
+                return (mlsdItems, false);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception mlsdEx) when (IsServer5xxRejection(mlsdEx))
+            {
+                // MLSD が 501/550 等で拒否された場合（未作成ディレクトリへの 501 No such directory 含む）は
+                // LIST -a -> 通常 LIST も試み、すべて 5xx で失敗すれば元の 5xx 例外を上位（親階層確認ループ）へ伝播する
+                try
+                {
+                    var allItems = await strictListWithOptionAsync(parentDir, FtpListOption.ForceList | FtpListOption.AllFiles, ct);
+                    return (allItems, false);
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception allEx) when (IsServer5xxRejection(allEx))
+                {
+                    try
+                    {
+                        var plainItems = await strictListWithOptionAsync(parentDir, FtpListOption.ForceList, ct);
+                        return (plainItems, true);
+                    }
+                    catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                    {
+                        throw;
+                    }
+                    catch
+                    {
+                        throw mlsdEx;
+                    }
+                }
+            }
+        }
+
+        // 旧式 FTP (MLST/MLSD 非対応): LIST -a -> 通常 LIST へフォールバック
+        try
+        {
+            var allItems = await strictListWithOptionAsync(parentDir, FtpListOption.ForceList | FtpListOption.AllFiles, ct);
+            if (allItems.Length > 0)
+            {
+                return (allItems, false);
+            }
+
+            // LIST -a が空で成功した場合も通常 LIST に項目がないか照合（-a をパス扱いする旧式 FTP 対策）
+            try
+            {
+                var plainCheck = await strictListWithOptionAsync(parentDir, FtpListOption.ForceList, ct);
+                if (plainCheck.Length > 0)
+                {
+                    return (plainCheck, true);
+                }
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch { }
+
+            return (allItems, false);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception allEx) when (IsServer5xxRejection(allEx))
+        {
+            var plainItems = await strictListWithOptionAsync(parentDir, FtpListOption.ForceList, ct);
+            return (plainItems, true);
+        }
+    }
+
+    private static async Task<(FtpListItem[] Items, bool UsedPlainListFallback)> GetFtpListingForExistenceCheckAsync(
+        AsyncFtpClient client,
+        string parentDir,
+        bool supportsMlst,
+        CancellationToken ct)
+    {
+        return await GetFtpListingForExistenceCheckCoreAsync(
+            parentDir,
+            supportsMlst,
+            async (dir, opt, token) =>
+            {
+                client.LastReplies?.Clear();
+                var items = await client.GetListing(dir, opt, token);
+                ValidateFluentFtpListingClientOutcome(client, items?.Length ?? 0, throwProtocolRejectionOn5xx: true);
+                return items ?? Array.Empty<FtpListItem>();
+            },
+            ct);
+    }
+
+    internal static bool IsMissingDirectoryListingCode(Exception ex)
+    {
+        var rej = FindRemoteProtocolRejectionException(ex);
+        if (rej != null && rej.StatusCode?.Trim() is "550" or "501" or "553")
+        {
+            return true;
+        }
+        var ftpEx = FindFtpCommandException(ex);
+        if (ftpEx != null && ftpEx.CompletionCode?.Trim() is "550" or "501" or "553")
+        {
+            return true;
+        }
+        return false;
+    }
+
     internal static async Task<RemoteDirectoryExistence> CheckRemoteDirectoryExistsStrictlyFtpAsync(
         AsyncFtpClient client,
         string remotePath,
@@ -10569,7 +10853,9 @@ public class FtpTransferEngine : IAsyncDisposable
 
         try
         {
-            var listing = await client.GetListing(parentDir, FtpListOption.Auto | FtpListOption.AllFiles, ct);
+            bool supportsMlstDir = false;
+            try { supportsMlstDir = client.HasFeature(FtpCapability.MLST); } catch { }
+            var (listing, _) = await GetFtpListingForExistenceCheckAsync(client, parentDir, supportsMlstDir, ct);
             var realEntries = listing.Where(x => x.Name is not ("." or "..")).ToArray();
             var exact = realEntries.FirstOrDefault(x => string.Equals(x.Name, childName, StringComparison.Ordinal));
             if (exact != null)
@@ -10696,8 +10982,7 @@ public class FtpTransferEngine : IAsyncDisposable
             }
             catch (Exception ex)
             {
-                var ftpEx = FindFtpCommandException(ex);
-                if (ftpEx?.CompletionCode != "550")
+                if (!IsMissingDirectoryListingCode(ex))
                 {
                     return RemoteFileExistence.Unknown;
                 }
@@ -10757,8 +11042,9 @@ public class FtpTransferEngine : IAsyncDisposable
 
             try
             {
-                var listing = await client.GetListing(parentDir, FtpListOption.Auto | FtpListOption.AllFiles, ct);
-                var listVerdict = ClassifyRemoteListingEntriesForFile(listing, childName, depth, isManagedInternalTempFile, supportsMlst);
+                var (listing, usedPlainListFallback) = await GetFtpListingForExistenceCheckAsync(client, parentDir, supportsMlst, ct);
+                bool effectiveHasDotVisibility = supportsMlst && !usedPlainListFallback;
+                var listVerdict = ClassifyRemoteListingEntriesForFile(listing, childName, depth, isManagedInternalTempFile, effectiveHasDotVisibility);
                 if (depth == 0)
                 {
                     return ResolveNonMlstFileExistence(listVerdict, directoryExists, sz, fileExists, isManagedInternalTempFile);
@@ -10771,8 +11057,9 @@ public class FtpTransferEngine : IAsyncDisposable
             }
             catch (Exception ex)
             {
-                var ftpEx = FindFtpCommandException(ex);
-                if (parentDir == "/" || ftpEx?.CompletionCode != "550")
+                // P2-03 (v1.2.2): 未作成フォルダへの MLSD/LIST で 501 (pyftpdlib 等) や 550/553 が返った場合は
+                // 即座に NotFound とは決めつけず、参照可能な上位階層の一覧から対象フォルダの不在を確認する。
+                if (parentDir == "/" || !IsMissingDirectoryListingCode(ex))
                 {
                     return RemoteFileExistence.Unknown;
                 }
@@ -11376,7 +11663,9 @@ public class FtpTransferEngine : IAsyncDisposable
         try
         {
             string leafName = remotePath[(remotePath.LastIndexOf('/') + 1)..];
-            var listing = await client.GetListing(remoteDir, FtpListOption.Auto | FtpListOption.AllFiles, ct);
+            bool supportsMlstSz = false;
+            try { supportsMlstSz = client.HasFeature(FtpCapability.MLST); } catch { }
+            var (listing, _) = await GetFtpListingForExistenceCheckAsync(client, remoteDir, supportsMlstSz, ct);
             long listSz = TryExtractTempFileSizeFromListing(listing, leafName);
             if (listSz >= 0) return listSz;
         }
@@ -13193,8 +13482,14 @@ public class FtpTransferEngine : IAsyncDisposable
             if (!string.IsNullOrWhiteSpace(remoteStagedSha) &&
                 string.Equals(remoteStagedSha.Trim(), existingSnap.Sha256.Trim(), StringComparison.OrdinalIgnoreCase))
             {
-                log($"[直前版SHA-256一致] サーバー側 SHA-256 ({remoteStagedSha[..12]}...) とローカル退避ファイルが一致したため再転送を省略して切替します: {originalRemotePath}");
-                return;
+                // P1-01 (v1.2.2): サーバー側 SHA-256 の応答待機中にローカル退避ファイルが変更・削除・読取不能になっていないか
+                // 応答受信直後にも再検証し、不整合があれば再転送省略を取り消して直前版を確実に再退避する。
+                if (IsExistingLocalBackupFileIntact(existingSnap))
+                {
+                    log($"[直前版SHA-256一致] サーバー側 SHA-256 ({remoteStagedSha[..12]}...) とローカル退避ファイルが一致したため再転送を省略して切替します: {originalRemotePath}");
+                    return;
+                }
+                log($"[直前版SHA-256再検証] 応答待機中にローカル退避ファイル ({existingSnap.BackupLocalPath}) の変更または消失を検知したため再退避します: {originalRemotePath}");
             }
         }
 

@@ -15,7 +15,7 @@ namespace FTPDX;
 
 public class MainForm : Form
 {
-    private const string AppVersion = "v1.2.1";
+    private const string AppVersion = "v1.2.2";
 
     private readonly FtpTransferEngine _engine = new();
     private CancellationTokenSource? _transferCts;
@@ -3124,20 +3124,31 @@ public class MainForm : Form
         {
             if (_isTransferring || _isConnecting || _isRecoveryOperationRunning || _isRemoteMutationRunning) return;
             var dragPaths = new List<string>();
-            foreach (ListViewItem item in _lvLocal.CheckedItems)
+            var draggedItem = e.Item as ListViewItem;
+            if (draggedItem != null && draggedItem.Checked)
             {
-                if (item.Tag is string p && !string.IsNullOrWhiteSpace(p)) dragPaths.Add(p);
+                foreach (ListViewItem item in _lvLocal.CheckedItems)
+                {
+                    if (item.Tag is string p && !string.IsNullOrWhiteSpace(p)) dragPaths.Add(p);
+                }
             }
-            if (dragPaths.Count == 0)
+            else if (draggedItem != null && draggedItem.Selected && _lvLocal.SelectedItems.Count > 1)
             {
                 foreach (ListViewItem item in _lvLocal.SelectedItems)
                 {
                     if (item.Tag is string p && !string.IsNullOrWhiteSpace(p)) dragPaths.Add(p);
                 }
             }
-            if (dragPaths.Count == 0 && e.Item is ListViewItem dragged && dragged.Tag is string dp && !string.IsNullOrWhiteSpace(dp))
+            else if (draggedItem != null && draggedItem.Tag is string dp && !string.IsNullOrWhiteSpace(dp))
             {
                 dragPaths.Add(dp);
+            }
+            else
+            {
+                foreach (ListViewItem item in _lvLocal.CheckedItems)
+                {
+                    if (item.Tag is string p && !string.IsNullOrWhiteSpace(p)) dragPaths.Add(p);
+                }
             }
             if (dragPaths.Count == 0) return;
 
@@ -4063,13 +4074,14 @@ public class MainForm : Form
 
     private bool ConfirmUpload(LocalSelectionTarget[] localTargets, string? explicitRemotePath = null)
     {
-        var displayItems = localTargets.Select(t =>
-        {
-            string n = Path.GetFileName(t.LocalPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
-            string baseName = string.IsNullOrWhiteSpace(n) ? t.LocalPath : n;
-            return t.IsTypeUnknown ? $"{baseName} {T("msg.upload_type_unknown_tag")}" : baseName;
-        }).ToArray();
-        return ConfirmUpload(displayItems, explicitRemotePath);
+        var displayItems = FtpTransferEngine.FormatUploadConfirmDisplayItems(
+            localTargets,
+            T("msg.upload_type_unknown_tag"),
+            out int sameDestConflicts);
+        string conflictWarn = sameDestConflicts > 0
+            ? T("msg.upload_confirm_same_dest_warn", sameDestConflicts)
+            : "";
+        return ConfirmUpload(displayItems, explicitRemotePath, preformattedDisplayNames: true, extraWarningText: conflictWarn);
     }
 
     private Task<bool> ConfirmResolvedUnknownTargetsAsync(IReadOnlyList<ResolvedUnknownLocalTargetInfo> resolvedTargets)
@@ -4175,15 +4187,17 @@ public class MainForm : Form
         return Task.FromResult(AskOnUi());
     }
 
-    private bool ConfirmUpload(string[] localPaths, string? explicitRemotePath = null)
+    private bool ConfirmUpload(string[] localPaths, string? explicitRemotePath = null, bool preformattedDisplayNames = false, string extraWarningText = "")
     {
-        var names = localPaths
-            .Select(p =>
-            {
-                string n = Path.GetFileName(p.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
-                return string.IsNullOrWhiteSpace(n) ? p : n;
-            })
-            .ToList();
+        var names = preformattedDisplayNames
+            ? localPaths.ToList()
+            : localPaths
+                .Select(p =>
+                {
+                    string n = Path.GetFileName(p.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+                    return string.IsNullOrEmpty(n) ? p : n;
+                })
+                .ToList();
 
         var sb = new StringBuilder();
         foreach (var n in names.Take(8))
@@ -4193,6 +4207,10 @@ public class MainForm : Form
         if (names.Count > 8)
         {
             sb.AppendLine(T("msg.upload_confirm_more", names.Count - 8));
+        }
+        if (!string.IsNullOrEmpty(extraWarningText))
+        {
+            sb.Append(extraWarningText);
         }
 
         string pcBackupStatus = _chkUploadBackup.Checked

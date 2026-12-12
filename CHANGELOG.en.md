@@ -1,3 +1,17 @@
+## [v1.2.2] - 2026-12-12 (All 2 P1 + All 4 P2 v1.2.1 Review Fixes: Post-SHA-256 Local Backup Re-Check, Trailing-Space Safe D&D, In-Flight Temp-Unlock Restore, Same-Destination Conflict Reporting, 501 Ancestor Check & Legacy Plain-LIST Upload Fallback)
+
+### Security & Critical Fixes (P1)
+- **[P1-01] Re-verified local backup integrity after receiving server SHA-256 reply (`FtpTransferEngine.cs`)**: Re-ran `IsExistingLocalBackupFileIntact()` immediately after `TryGetRemoteFileSha256Async()` returns so local tampering or deletion during the SHA-256 round-trip cancels the fast-path skip and downloads `stagedOldRemotePath` cleanly.
+- **[P1-02] Preserved leading/trailing ASCII and full-width (`\u3000`) spaces in drag-and-drop paths (`FtpTransferEngine.cs`)**: Removed `.Trim()` from `CaptureDroppedLocalPaths()` so trailing-space files and folders are never rewritten to a sibling file without spaces.
+
+### Fixed & Improved (P2)
+- **[P2-01] Tracked and restored in-flight canceled recursive CHMOD temporary unlocks (`FtpTransferEngine.cs`)**: Registered `activeTempUnlocks` with `FromUncertainDispatch=true` on in-flight cancellation, re-probing and restoring `0700 -> 0200` (or incrementing `UncertainCount` and reporting errors if unverified/denied).
+- **[P2-02] Surfaced same-destination upload collisions from different local folders (`FtpTransferEngine.cs`, `MainForm.cs`, `MainWindow.cs`, `LocalizationManager.cs`, `lang/*.json`)**: Added `FormatUploadConfirmDisplayItems()` showing parent folder names and a conflict warning when leaf names collide, and recorded un-adopted conflicting files in `ScanErrors` so total received items equal completed + failed.
+- **[P2-03] Allowed ancestor directory existence verification on `501`/`553` listing replies (`FtpTransferEngine.cs`)**: Added `IsMissingDirectoryListingCode()` so servers like `pyftpdlib` returning `501 No such directory.` on uncreated subfolders verify absence via an accessible parent directory and proceed to create the folder.
+- **[P2-04] Added strict `LIST -a` -> plain `LIST` fallback for FTP existence and temp-file verification (`FtpTransferEngine.cs`)**: Added `GetFtpListingForExistenceCheckCoreAsync()` across `CheckRemoteFileExistsThreeStateFtpAsync`, `CheckRemoteDirectoryExistsStrictlyFtpAsync`, and `VerifyRemoteFileKindAndSizeFtpAsync` so legacy FTP servers rejecting `LIST -a` with `550`/`501` verify visible temp files and complete uploads cleanly.
+- **[UX]** Updated WinForms `_lvLocal.ItemDrag` so dragging an unchecked row uploads the dragged row rather than an unrelated checked row (`MainForm.cs`).
+- **[Tests]** Added 5 `[Fact]` tests in `PlatformServicesTests.cs` covering P1-01, P1-02, and P2-01 through P2-04 (493 total cases: 456 Core on 3 OSes + 37 Windows).
+
 ## [v1.2.1] - 2026-12-12 (All 4 v1.1.36 Review P2 Fixes: Full Temp-Unlock Rollback & Live Conflict Guard, Single-Item Live Permission Probe & Explicit Input on Unknown, and Server-Side SHA-256 Backup Fast-Path)
 
 ### Fixed & Improved (P2: All 4 Resolved)

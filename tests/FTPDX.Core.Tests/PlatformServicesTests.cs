@@ -7366,16 +7366,19 @@ public sealed class PlatformServicesTests : IDisposable
     {
         private readonly string _content;
         private readonly string? _serverSha256;
+        private readonly Action? _onSha256Query;
         public int DownloadCallCount { get; private set; }
         public int Sha256CallCount { get; private set; }
-        public FakeStagedBackupClient(string content, string? serverSha256 = null)
+        public FakeStagedBackupClient(string content, string? serverSha256 = null, Action? onSha256Query = null)
         {
             _content = content;
             _serverSha256 = serverSha256;
+            _onSha256Query = onSha256Query;
         }
         public Task<string?> TryGetRemoteFileSha256Async(string p, CancellationToken ct)
         {
             Sha256CallCount++;
+            _onSha256Query?.Invoke();
             return Task.FromResult(_serverSha256);
         }
         public bool IsConnected => true;
@@ -7713,6 +7716,289 @@ public sealed class PlatformServicesTests : IDisposable
         Assert.Equal(1, mismatchClient.Sha256CallCount);
         Assert.Equal(1, mismatchClient.DownloadCallCount);
         Assert.Equal("CONTENT_C_16BYTE", File.ReadAllText(snapshots["/index.html"].BackupLocalPath, Encoding.UTF8));
+    }
+
+    [Fact]
+    public async Task FtpTransferEngine_VerifyAndBackupStagedOldBeforeFinalSwap_ReBacksUpWhenLocalBackupIsModifiedOrDeletedDuringServerSha256Wait()
+    {
+        // P1-01 (v1.2.2):
+        // Even if local backup is intact BEFORE querying server SHA-256 and server replies with matching SHA-256,
+        // if another process modifies (same-length B) or deletes the local backup DURING the SHA-256 round-trip,
+        // VerifyAndBackupStagedOldBeforeFinalSwapAsync MUST re-verify local backup AFTER receiving the reply,
+        // refuse early skip, download stagedOld (original A), save it under a new unique path, and verify SHA-256!
+        var conn = new FtpConnectionInfo("127.0.0.1", 21, "user", "pass", EncryptionOption.PlainFtp);
+
+        // Case 1: Local backup modified to same-length B during TryGetRemoteFileSha256Async wait
+        string snapDir1 = Path.Combine(_tempRoot, "v122_p101_edit_during_wait");
+        string filesDir1 = Path.Combine(snapDir1, "files");
+        Directory.CreateDirectory(filesDir1);
+        string bk1 = Path.Combine(filesDir1, "index.html");
+        File.WriteAllText(bk1, "ORIGINAL_A_16BYT", new UTF8Encoding(false));
+        string shaA = FtpTransferEngine.ComputeFileSha256Strict(bk1);
+
+        var snaps1 = new System.Collections.Concurrent.ConcurrentDictionary<string, BackupFileSnapshot>(StringComparer.Ordinal);
+        snaps1["/index.html"] = new BackupFileSnapshot("/index.html", true, 16, DateTime.UtcNow, bk1, "files/index.html", shaA, false);
+        var summary1 = new UploadBackupSummary(
+            true, snapDir1, 1, 1, 0, 0, 16, false, false, false, null,
+            snaps1, Path.Combine(snapDir1, "manifest.json"), filesDir1, new object(),
+            new HashSet<string>(StringComparer.OrdinalIgnoreCase) { bk1 },
+            new RemoteDirectoryLocalPathMapper(filesDir1));
+
+        var editClient = new FakeStagedBackupClient(
+            "ORIGINAL_A_16BYT",
+            serverSha256: shaA,
+            onSha256Query: () => File.WriteAllText(bk1, "TAMPERED_B_16BYT", new UTF8Encoding(false)));
+
+        await FtpTransferEngine.VerifyAndBackupStagedOldBeforeFinalSwapAsync(
+            editClient, "/.ftpdxold_1", "/index.html", 16, summary1, conn, "/", _ => { }, CancellationToken.None);
+
+        Assert.Equal(1, editClient.Sha256CallCount);
+        Assert.Equal(1, editClient.DownloadCallCount);
+        var savedSnap1 = snaps1["/index.html"];
+        Assert.NotEqual(bk1, savedSnap1.BackupLocalPath);
+        Assert.True(File.Exists(savedSnap1.BackupLocalPath));
+        Assert.Equal("ORIGINAL_A_16BYT", File.ReadAllText(savedSnap1.BackupLocalPath, Encoding.UTF8));
+        Assert.Equal(shaA, savedSnap1.Sha256);
+
+        // Case 2: Local backup DELETED during TryGetRemoteFileSha256Async wait
+        string snapDir2 = Path.Combine(_tempRoot, "v122_p101_delete_during_wait");
+        string filesDir2 = Path.Combine(snapDir2, "files");
+        Directory.CreateDirectory(filesDir2);
+        string bk2 = Path.Combine(filesDir2, "index.html");
+        File.WriteAllText(bk2, "ORIGINAL_A_16BYT", new UTF8Encoding(false));
+
+        var snaps2 = new System.Collections.Concurrent.ConcurrentDictionary<string, BackupFileSnapshot>(StringComparer.Ordinal);
+        snaps2["/index.html"] = new BackupFileSnapshot("/index.html", true, 16, DateTime.UtcNow, bk2, "files/index.html", shaA, false);
+        var summary2 = new UploadBackupSummary(
+            true, snapDir2, 1, 1, 0, 0, 16, false, false, false, null,
+            snaps2, Path.Combine(snapDir2, "manifest.json"), filesDir2, new object(),
+            new HashSet<string>(StringComparer.OrdinalIgnoreCase) { bk2 },
+            new RemoteDirectoryLocalPathMapper(filesDir2));
+
+        var deleteClient = new FakeStagedBackupClient(
+            "ORIGINAL_A_16BYT",
+            serverSha256: shaA,
+            onSha256Query: () => File.Delete(bk2));
+
+        await FtpTransferEngine.VerifyAndBackupStagedOldBeforeFinalSwapAsync(
+            deleteClient, "/.ftpdxold_2", "/index.html", 16, summary2, conn, "/", _ => { }, CancellationToken.None);
+
+        Assert.Equal(1, deleteClient.Sha256CallCount);
+        Assert.Equal(1, deleteClient.DownloadCallCount);
+        var savedSnap2 = snaps2["/index.html"];
+        Assert.True(File.Exists(savedSnap2.BackupLocalPath));
+        Assert.Equal("ORIGINAL_A_16BYT", File.ReadAllText(savedSnap2.BackupLocalPath, Encoding.UTF8));
+        Assert.Equal(shaA, savedSnap2.Sha256);
+    }
+
+    [Fact]
+    public void FtpTransferEngine_CaptureDroppedLocalPaths_PreservesTrailingFullWidthAndAsciiSpacesWithoutSelectingWrongFile()
+    {
+        // P1-02 (v1.2.2):
+        // Coexisting "案内" (content B) and "案内\u3000" (trailing full-width space, content A):
+        // Dropping ONLY "案内\u3000" MUST preserve the exact path with trailing \u3000 (NEVER trim to "案内"!),
+        // and dropping BOTH MUST keep both items distinct (count == 2)!
+        string root = Path.Combine(_tempRoot, "v122_p102_spaces");
+        Directory.CreateDirectory(root);
+
+        string noSpaceFile = Path.Combine(root, "案内");
+        string fullWidthSpaceFile = Path.Combine(root, "案内\u3000");
+        File.WriteAllText(noSpaceFile, "CONTENT_B_NO_SPACE", new UTF8Encoding(false));
+        File.WriteAllText(fullWidthSpaceFile, "CONTENT_A_FULLWIDTH_SPACE", new UTF8Encoding(false));
+
+        var singleCaptured = FtpTransferEngine.CaptureDroppedLocalPaths(new[] { fullWidthSpaceFile });
+        Assert.Single(singleCaptured);
+        Assert.Equal(fullWidthSpaceFile, singleCaptured[0].LocalPath);
+        Assert.False(singleCaptured[0].IsDirectory);
+        Assert.False(singleCaptured[0].IsTypeUnknown);
+
+        var bothCaptured = FtpTransferEngine.CaptureDroppedLocalPaths(new[] { fullWidthSpaceFile, noSpaceFile });
+        Assert.Equal(2, bothCaptured.Length);
+        Assert.Contains(bothCaptured, x => x.LocalPath == fullWidthSpaceFile);
+        Assert.Contains(bothCaptured, x => x.LocalPath == noSpaceFile);
+
+        // Full-width trailing space folder also preserved cleanly
+        string fullWidthDir = Path.Combine(root, "資料\u3000");
+        Directory.CreateDirectory(fullWidthDir);
+        var dirCaptured = FtpTransferEngine.CaptureDroppedLocalPaths(new[] { fullWidthDir });
+        Assert.Single(dirCaptured);
+        Assert.Equal(fullWidthDir, dirCaptured[0].LocalPath);
+        Assert.True(dirCaptured[0].IsDirectory);
+
+        // On non-Windows (POSIX), ASCII trailing space is also distinct and MUST be preserved!
+        if (!OperatingSystem.IsWindows())
+        {
+            string asciiSpaceFile = Path.Combine(root, "note ");
+            string asciiPlainFile = Path.Combine(root, "note");
+            File.WriteAllText(asciiSpaceFile, "WITH_ASCII_SPACE", new UTF8Encoding(false));
+            File.WriteAllText(asciiPlainFile, "WITHOUT_SPACE", new UTF8Encoding(false));
+
+            var asciiBoth = FtpTransferEngine.CaptureDroppedLocalPaths(new[] { asciiSpaceFile, asciiPlainFile });
+            Assert.Equal(2, asciiBoth.Length);
+            Assert.Contains(asciiBoth, x => x.LocalPath == asciiSpaceFile);
+            Assert.Contains(asciiBoth, x => x.LocalPath == asciiPlainFile);
+        }
+    }
+
+    [Fact]
+    public async Task FtpTransferEngine_ChangePermissionsCore_InFlightCancelDuringTempUnlockRestoresOrReportsUncertain()
+    {
+        // P2-01 (v1.2.2):
+        // Case 1: Server applies temp unlock 0700 to "/locked" (was 0200), then cancel fires BEFORE reply arrives ->
+        //         MUST track "/locked" in activeTempUnlocks, probe live 0700, restore back to 0200, and verify!
+        var liveMode1 = new RemotePermissions(2, 0, 0, 0);
+        using var cts1 = new CancellationTokenSource();
+
+        var resRestored = await FtpTransferEngine.ChangePermissionsCoreAsync(
+            new[] { new RemoteSelectionTarget("/locked", "locked", IsDirectory: true, Size: 0, KnownSpecialBits: 0, KnownBasicMode: 200) },
+            decimalOctalMode: 750,
+            recursive: true,
+            applyToFiles: false,
+            applyToDirectories: true,
+            listDirectoryAsync: (_, _) => throw new RemoteProtocolRejectionException("550", "550 Permission denied"),
+            setPermissionsWithKindAsync: (path, _, mode, _, token) =>
+            {
+                Assert.True(RemotePermissionHelper.TryFromDecimalOctal(mode, out var next));
+                liveMode1 = next; // server applied 0700!
+                if (mode == 700 && token.CanBeCanceled)
+                {
+                    cts1.Cancel();
+                    throw new RemoteChmodDispatchUncertainException(path);
+                }
+                return Task.CompletedTask;
+            },
+            log: null,
+            cts1.Token,
+            probeLivePermissionsAsync: (_, _, _) => Task.FromResult<RemotePermissions?>(liveMode1));
+
+        Assert.True(resRestored.IsCanceled);
+        Assert.Equal(200, liveMode1.DecimalOctalMode); // Restored from 0700 back to 0200!
+        Assert.Equal(0, resRestored.UncertainCount);
+        Assert.Empty(resRestored.Errors);
+
+        // Case 2: Same in-flight cancel, EXCEPT post-cancel restore is rejected by server ->
+        //         MUST report "/locked" in UncertainCount (1), UncertainPaths, and Errors!
+        var liveMode2 = new RemotePermissions(2, 0, 0, 0);
+        using var cts2 = new CancellationTokenSource();
+
+        var resRestoreFailed = await FtpTransferEngine.ChangePermissionsCoreAsync(
+            new[] { new RemoteSelectionTarget("/locked", "locked", IsDirectory: true, Size: 0, KnownSpecialBits: 0, KnownBasicMode: 200) },
+            decimalOctalMode: 750,
+            recursive: true,
+            applyToFiles: false,
+            applyToDirectories: true,
+            listDirectoryAsync: (_, _) => throw new RemoteProtocolRejectionException("550", "550 Permission denied"),
+            setPermissionsWithKindAsync: (path, _, mode, _, token) =>
+            {
+                if (mode == 700)
+                {
+                    liveMode2 = new RemotePermissions(7, 0, 0, 0);
+                    cts2.Cancel();
+                    throw new RemoteChmodDispatchUncertainException(path);
+                }
+                throw new RemoteProtocolRejectionException("550", "550 Restore denied");
+            },
+            log: null,
+            cts2.Token,
+            probeLivePermissionsAsync: (_, _, _) => Task.FromResult<RemotePermissions?>(liveMode2));
+
+        Assert.True(resRestoreFailed.IsCanceled);
+        Assert.Equal(1, resRestoreFailed.UncertainCount);
+        Assert.NotNull(resRestoreFailed.UncertainPaths);
+        Assert.Contains("/locked", resRestoreFailed.UncertainPaths!);
+        Assert.NotEmpty(resRestoreFailed.Errors);
+    }
+
+    [Fact]
+    public async Task FtpTransferEngine_SameLeafFilesFromDifferentFolders_ReportsCollisionInConfirmAndPreviewWithoutSilentDrop()
+    {
+        // P2-02 (v1.2.2):
+        // Two different files "one/info.txt" and "two/info.txt" dropped to the same remote folder "/site":
+        // 1) FormatUploadConfirmDisplayItems MUST show parent folder names ("one/info.txt", "two/info.txt") and conflictCount == 1!
+        // 2) BuildUploadPreviewAsync MUST produce 1 job ("one/info.txt") + 1 ScanError ("two/info.txt" conflict) -> total == 2 (never silently dropped)!
+        string root = Path.Combine(_tempRoot, "v122_p202_sameleaf");
+        string dirOne = Path.Combine(root, "one");
+        string dirTwo = Path.Combine(root, "two");
+        Directory.CreateDirectory(dirOne);
+        Directory.CreateDirectory(dirTwo);
+
+        string fileOne = Path.Combine(dirOne, "info.txt");
+        string fileTwo = Path.Combine(dirTwo, "info.txt");
+        string fileOther = Path.Combine(dirOne, "other.txt");
+        File.WriteAllText(fileOne, "FROM_ONE", new UTF8Encoding(false));
+        File.WriteAllText(fileTwo, "FROM_TWO", new UTF8Encoding(false));
+        File.WriteAllText(fileOther, "OTHER", new UTF8Encoding(false));
+
+        var targets = FtpTransferEngine.CaptureDroppedLocalPaths(new[] { fileOne, fileTwo });
+        Assert.Equal(2, targets.Length);
+
+        var display = FtpTransferEngine.FormatUploadConfirmDisplayItems(targets, "(unknown)", out int conflicts);
+        Assert.Equal(1, conflicts);
+        Assert.Equal(new[] { "one/info.txt", "two/info.txt" }, display);
+
+        // Non-colliding targets keep clean leaf-only display with 0 conflicts
+        var nonColliding = FtpTransferEngine.CaptureDroppedLocalPaths(new[] { fileOne, fileOther });
+        var displayOk = FtpTransferEngine.FormatUploadConfirmDisplayItems(nonColliding, "(unknown)", out int noConflicts);
+        Assert.Equal(0, noConflicts);
+        Assert.Equal(new[] { "info.txt", "other.txt" }, displayOk);
+
+        // BuildUploadPreviewAsync records the second conflicting file in ScanErrors (never silently dropped!)
+        var preview = await FtpTransferEngine.BuildUploadPreviewAsync(targets, "/site", null, CancellationToken.None);
+        Assert.Equal(1, preview.TotalFiles);
+        Assert.Equal(fileOne, preview.Jobs[0].LocalPath);
+        Assert.Equal(1, preview.ScanErrorCount);
+        Assert.Single(preview.ScanErrors);
+        Assert.Equal(fileTwo, preview.ScanErrors[0].Job.LocalPath);
+        Assert.Contains("/site/info.txt", preview.ScanErrors[0].ErrorMessage);
+    }
+
+    [Fact]
+    public async Task FtpTransferEngine_IsMissingDirectoryListingCodeAndExistenceListCore_Handles501NewFolderAndLegacyListAFallback()
+    {
+        // P2-03 & P2-04 (v1.2.2):
+        // 1) IsMissingDirectoryListingCode recognizes 550, 501 (pyftpdlib "501 No such directory."), and 553,
+        //    while rejecting transient 450 or generic 500!
+        Assert.True(FtpTransferEngine.IsMissingDirectoryListingCode(new RemoteProtocolRejectionException("501", "501 No such directory.")));
+        Assert.True(FtpTransferEngine.IsMissingDirectoryListingCode(new RemoteProtocolRejectionException("550", "550 Not found.")));
+        Assert.True(FtpTransferEngine.IsMissingDirectoryListingCode(new RemoteProtocolRejectionException("553", "553 Invalid path.")));
+        Assert.False(FtpTransferEngine.IsMissingDirectoryListingCode(new RemoteProtocolRejectionException("500", "500 Syntax error")));
+        Assert.False(FtpTransferEngine.IsMissingDirectoryListingCode(new IOException("450 Temporarily unavailable")));
+
+        // 2) P2-03: On MLST server where "/site/assets" doesn't exist and MLSD/LIST all return 501,
+        //    GetFtpListingForExistenceCheckCoreAsync propagates the original 501 exception so CheckRemoteFileExistsThreeStateFtpAsync climbs to "/site"!
+        var ex501 = await Assert.ThrowsAsync<RemoteProtocolRejectionException>(async () =>
+            await FtpTransferEngine.GetFtpListingForExistenceCheckCoreAsync(
+                "/site/assets",
+                supportsMlst: true,
+                strictListWithOptionAsync: (_, _, _) => throw new RemoteProtocolRejectionException("501", "501 No such directory."),
+                CancellationToken.None));
+        Assert.Equal("501", ex501.StatusCode);
+
+        // 3) P2-04: On legacy FTP (no MLST/MLSD) where LIST -a returns 550 or 501,
+        //    GetFtpListingForExistenceCheckCoreAsync falls back to plain ForceList and finds visible ".ftpdxtmp_abc" cleanly!
+        foreach (string rejectCode in new[] { "550", "501" })
+        {
+            var (items, usedPlain) = await FtpTransferEngine.GetFtpListingForExistenceCheckCoreAsync(
+                "/site/assets",
+                supportsMlst: false,
+                strictListWithOptionAsync: (dir, opt, _) =>
+                {
+                    if (opt.HasFlag(FluentFTP.FtpListOption.AllFiles))
+                    {
+                        throw new RemoteProtocolRejectionException(rejectCode, $"{rejectCode} LIST -a not supported");
+                    }
+                    return Task.FromResult(new[]
+                    {
+                        new FluentFTP.FtpListItem { Name = ".ftpdxtmp_abc", FullName = "/site/assets/.ftpdxtmp_abc", Type = FluentFTP.FtpObjectType.File, Size = 17 }
+                    });
+                },
+                CancellationToken.None);
+
+            Assert.True(usedPlain);
+            Assert.Single(items);
+            Assert.Equal(".ftpdxtmp_abc", items[0].Name);
+            Assert.Equal(17L, items[0].Size);
+        }
     }
 }
 
