@@ -8635,7 +8635,7 @@ public sealed class PlatformServicesTests : IDisposable
                 if (dAppeared)
                 {
                     promptCount++;
-                    throw new FtpTransferEngine.UploadSkippedByUserException(false);
+                    throw new UploadSkippedByUserException(false);
                 }
                 return Task.FromResult(RemoteFileExistence.NotFound);
             },
@@ -8652,7 +8652,7 @@ public sealed class PlatformServicesTests : IDisposable
             TryDeleteTempWithReconnectAsync = _ => Task.FromResult(true)
         };
 
-        await Assert.ThrowsAsync<FtpTransferEngine.UploadSkippedByUserException>(async () =>
+        await Assert.ThrowsAsync<UploadSkippedByUserException>(async () =>
             await FtpTransferEngine.ExecuteSafeUploadCoreAsync(
                 conn, "sess-v125-p101", localSrc, "/index.html", 15L, ops, null, _ => { }, CancellationToken.None));
 
