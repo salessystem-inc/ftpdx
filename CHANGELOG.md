@@ -1,3 +1,19 @@
+## [v1.2.1] - 2026-12-12 (v1.1.36 徹底レビュー P2 全 4 件修正: 再帰 CHMOD 一時解除の中断／拒否時完全復元＆直前実属性競合検知、属性不明単一選択時の個別照会＆空欄必須入力、サーバー側 SHA-256 照合による自動バックアップ切替時間短縮)
+
+### Fixed & Improved (P2: 全 4 件完了)
+- **【P2-01】再帰 CHMOD の一時解除後に中断・最終適用拒否が起きた際、一時権限が残らないよう完全復元を実装 (`src/FTPDX.Core/FtpTransferEngine.cs`, `src/FTPDX.Core/RemoteStorageClients.cs`)**:
+  - 一時解除に成功した親フォルダを最終確定まで個別追跡 (`activeTempUnlocks`) し、中断・再列挙失敗・最終親適用拒否のいずれの終了経路でも **子→親の逆順** で元の権限へ復元し、復元結果まで検証（復元失敗・確認不能なフォルダのみエラー報告）。
+- **【P2-02】一時解除・復元で古い一覧値を使わず、操作直前の実属性確認と競合ガードを実装 (`src/FTPDX.Core/FtpTransferEngine.cs`, `src/FTPDX.Core/RemoteStorageClients.cs`)**:
+  - `IRemoteStorageClient.TryGetLivePermissionsAsync()` を新設し、一時解除が必要になった対象のみ操作直前の実属性（基本 9bit＋特殊 3bit）をサーバーから直接取得。
+  - 一覧取得時の値と現在の実体が異なる場合（例：一覧 `0260` / 実体 `0200`）や取得不能時は競合として一時解除を保留・再読込案内し、復元直前にも他処理による変更が割り込んでいれば上書きを見送るよう安全化。
+- **【P2-03】単一選択で属性が不明なフォルダ／ファイルに対し、個別照会および空欄必須入力を徹底 (`src/FTPDX.Core/FtpTransferEngine.cs`, `MainForm.cs`, `src/FTPDX.Desktop/MainWindow.cs`, `LocalizationManager.cs`, `lang/*.json`)**:
+  - 単一選択で一覧情報から属性を取得できない場合（`MLSD` で `0000` が欠落した場合等）のみ、CHMOD ダイアログ表示前に `FtpTransferEngine.TryGetLivePermissionsAsync()` で 1 回だけ個別照会して `000 (---------)` を正確に表示。
+  - それでも属性が不明な場合は `755` / `644` を勝手に補完せず、数値欄を空欄 (`RequiresExplicitInput = true`) にして利用者が明示入力またはプリセット選択した値のみを確定可能化。
+- **【P2-04】自動バックアップ有効時の上書きで、サーバー側 SHA-256 照合による再転送省略（切替時間短縮）を実装 (`src/FTPDX.Core/FtpTransferEngine.cs`, `src/FTPDX.Core/RemoteStorageClients.cs`)**:
+  - `IRemoteStorageClient.TryGetRemoteFileSha256Async()` および `FtpRemoteStorageClient.TryParseFtpSha256Reply()`（RFC draft `HASH SHA-256` および `XSHA256` 対応）を新設。
+  - `VerifyAndBackupStagedOldBeforeFinalSwapAsync()` で、ローカル退避ファイルの SHA-256 整合を実ファイル再計算で確認したうえで、サーバー側 `oldRemote` の SHA-256 と完全一致すれば再ダウンロードを省略して即座に `tempRemote -> remotePath` へ切替完了（非対応・不一致時は従来どおり `oldRemote` を退避保全し、失敗時は自動ロールバック）。
+- **【自動回帰テスト拡充】P2-01（中断・最終拒否時の `0700 -> 0200` 復元）、P2-02（選択時 `0260`／実体 `0200` 競合保留および他処理変更 `0755` 非上書き）、P2-03（単一不明時の空欄必須化＆個別照会 `000` 表示）、P2-04（`HASH SHA-256`/`XSHA256` パース＆一致時再ダウンロード 0 回・不一致時内容 C 再退避）の 5 件の `[Fact]` テストを追加（計 488 実行ケース：3 OS Core 451 ケース ＋ Windows 37 ケース）**。
+
 ## [v1.2.0] - 2026-12-12 (UI/UX 改善: Windows エクスプローラー＆左ペインからの直接 D&D アップロード完全対応、暗号化選択の「自動 (推奨)」デフォルト徹底＆意図しない FTPS 切替防止)
 
 ### Fixed & Improved

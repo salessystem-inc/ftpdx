@@ -2,7 +2,7 @@
   <a href="../README.md">日本語</a> | <b>English</b>
 </p>
 
-# FTPDX Documentation Index (v1.2.0)
+# FTPDX Documentation Index (v1.2.1)
 
 Welcome to the FTPDX technical documentation. Every document supports one-click switching between **English** and **日本語** via the switcher at the top right.
 

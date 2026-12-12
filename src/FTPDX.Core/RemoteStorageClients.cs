@@ -371,6 +371,10 @@ internal interface IRemoteStorageClient : IAsyncDisposable
     Task DeleteDirectoryAsync(string remotePath, CancellationToken ct);
     Task RenameAsync(string oldRemotePath, string newRemotePath, CancellationToken ct, bool? isDirectory = null);
     Task SetPermissionsAsync(string remotePath, int decimalOctalMode, bool applySpecialBits, CancellationToken ct, int? knownExistingSpecialBits = null, bool? targetIsDirectory = null);
+    Task<RemotePermissions?> TryGetLivePermissionsAsync(string remotePath, bool? expectedIsDirectory, CancellationToken ct)
+        => Task.FromResult<RemotePermissions?>(null);
+    Task<string?> TryGetRemoteFileSha256Async(string remotePath, CancellationToken ct)
+        => Task.FromResult<string?>(null);
     Task<FtpStatus> UploadFileAsync(string localPath, string remotePath, bool createRemoteDir, IProgress<FtpProgress>? progress, CancellationToken ct);
     Task<FtpStatus> DownloadFileAsync(string localPath, string remotePath, IProgress<FtpProgress>? progress, CancellationToken ct);
 
@@ -961,7 +965,8 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
         FtpChmodProbeStatus Status,
         int? LiveSpecialBits,
         string? ErrorMessage,
-        bool IsDirectory = false);
+        bool IsDirectory = false,
+        RemotePermissions? LivePermissions = null);
 
     internal sealed class FtpChmodDirCache
     {
@@ -997,6 +1002,15 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
         }
     }
 
+    private enum FtpRemoteSha256Support
+    {
+        Unknown = 0,
+        RfcHashSha256 = 1,
+        XSha256 = 2,
+        Unsupported = 3
+    }
+
+    private FtpRemoteSha256Support _remoteSha256Support = FtpRemoteSha256Support.Unknown;
     private FtpChmodDirCache? _activeChmodCache;
     internal bool HasActiveChmodCache => _activeChmodCache != null;
     public AsyncFtpClient InnerClient { get; private set; }
@@ -1266,10 +1280,9 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
                             return new FtpChmodProbeOutcome(FtpChmodProbeStatus.SymbolicLink, null, null);
                         }
                         bool matchedIsDir = matchedItem.Type == FtpObjectType.Directory;
-                        int? matchedSpecial = RemotePermissionHelper.TryExtractFromFtpListItem(matchedItem, out var matchedPerms)
-                            ? matchedPerms.Special
-                            : null;
-                        return new FtpChmodProbeOutcome(FtpChmodProbeStatus.RegularEntry, matchedSpecial, null, IsDirectory: matchedIsDir);
+                        bool hasMatchedPerms = RemotePermissionHelper.TryExtractFromFtpListItem(matchedItem, out var matchedPerms);
+                        int? matchedSpecial = hasMatchedPerms ? matchedPerms.Special : null;
+                        return new FtpChmodProbeOutcome(FtpChmodProbeStatus.RegularEntry, matchedSpecial, null, IsDirectory: matchedIsDir, LivePermissions: hasMatchedPerms ? matchedPerms : null);
                     }
 
                     var map = new Dictionary<string, (int Count, FtpListItem Item)>(StringComparer.Ordinal);
@@ -1342,10 +1355,9 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
             }
 
             bool isDir = found.Item.Type == FtpObjectType.Directory;
-            int? liveSpecial = RemotePermissionHelper.TryExtractFromFtpListItem(found.Item, out var livePerms)
-                ? livePerms.Special
-                : null;
-            return new FtpChmodProbeOutcome(FtpChmodProbeStatus.RegularEntry, liveSpecial, null, IsDirectory: isDir);
+            bool hasLivePerms = RemotePermissionHelper.TryExtractFromFtpListItem(found.Item, out var livePerms);
+            int? liveSpecial = hasLivePerms ? livePerms.Special : null;
+            return new FtpChmodProbeOutcome(FtpChmodProbeStatus.RegularEntry, liveSpecial, null, IsDirectory: isDir, LivePermissions: hasLivePerms ? livePerms : null);
         }
 
         if (anyListSucceeded)
@@ -1531,7 +1543,10 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
                     {
                         return new FtpChmodProbeOutcome(FtpChmodProbeStatus.SymbolicLink, null, null);
                     }
-                    outcome = new FtpChmodProbeOutcome(FtpChmodProbeStatus.RegularEntry, mlstSpecial, null, IsDirectory: mlstIsDir);
+                    RemotePermissions? mlstFullPerms = RemotePermissionHelper.TryExtractFromFtpListItem(mlstObj, out var parsedMlstPerms)
+                        ? parsedMlstPerms
+                        : null;
+                    outcome = new FtpChmodProbeOutcome(FtpChmodProbeStatus.RegularEntry, mlstSpecial, null, IsDirectory: mlstIsDir, LivePermissions: mlstFullPerms);
                     resolvedDirectly = true;
                 }
                 else if (mlstObj != null)
@@ -1624,10 +1639,9 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
 
                         if (postVerifiedFile && only.Type != FtpObjectType.Directory)
                         {
-                            int? liveSpecial = RemotePermissionHelper.TryExtractFromFtpListItem(only, out var livePerms)
-                                ? livePerms.Special
-                                : null;
-                            outcome = new FtpChmodProbeOutcome(FtpChmodProbeStatus.RegularEntry, liveSpecial, null, IsDirectory: false);
+                            bool hasLivePerms = RemotePermissionHelper.TryExtractFromFtpListItem(only, out var livePerms);
+                            int? liveSpecial = hasLivePerms ? livePerms.Special : null;
+                            outcome = new FtpChmodProbeOutcome(FtpChmodProbeStatus.RegularEntry, liveSpecial, null, IsDirectory: false, LivePermissions: hasLivePerms ? livePerms : null);
                             resolvedDirectly = true;
                         }
                     }
@@ -1868,6 +1882,183 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
 
     public Task RenameAsync(string oldRemotePath, string newRemotePath, CancellationToken ct, bool? isDirectory = null)
         => InnerClient.Rename(oldRemotePath, newRemotePath, ct);
+
+    /// <summary>
+    /// P2-01 / P2-02 / P2-03 (v1.2.1): 対象単体の最新の UNIX パーミッション（基本 9bit＋特殊 3bit、0000 含む）を
+    /// キャッシュをバイパスしてサーバーから直接照会する。取得不能・リンク・種別不一致時は null を返す。
+    /// </summary>
+    public async Task<RemotePermissions?> TryGetLivePermissionsAsync(string remotePath, bool? expectedIsDirectory, CancellationToken ct)
+    {
+        try
+        {
+            string exact = FtpTransferEngine.ValidateExactRemotePath(remotePath);
+            if (exact == "/") return null;
+            var probe = await ProbeFtpSingleTargetFreshAsync(exact, expectedIsDirectory, ct);
+            if (probe.Status == FtpChmodProbeStatus.RegularEntry && probe.LivePermissions.HasValue)
+            {
+                return probe.LivePermissions.Value;
+            }
+            return null;
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// P2-04 (v1.2.1): FTP サーバーの HASH (RFC draft-bryan-ftp-hash) または XSHA256 応答から
+    /// 64 文字の SHA-256 16 進ダイジェストを厳密抽出する。
+    /// </summary>
+    internal static bool TryParseFtpSha256Reply(
+        string? replyCode,
+        string? replyMessage,
+        string? infoMessages,
+        out string sha256Hex,
+        bool requireExplicitSha256AlgorithmTag = false)
+    {
+        sha256Hex = "";
+        if (string.IsNullOrWhiteSpace(replyCode) || !replyCode.Trim().StartsWith('2')) return false;
+
+        string combined = string.Join("\n", new[] { replyMessage ?? "", infoMessages ?? "" });
+        if (string.IsNullOrWhiteSpace(combined)) return false;
+
+        if (requireExplicitSha256AlgorithmTag)
+        {
+            // RFC HASH 応答では SHA-256 以外のアルゴリズム（SHA-1 / MD5 / SHA-512 等）を誤受理しない
+            bool mentionsSha256 = combined.Contains("SHA-256", StringComparison.OrdinalIgnoreCase) ||
+                                  combined.Contains("SHA256", StringComparison.OrdinalIgnoreCase);
+            if (!mentionsSha256) return false;
+        }
+
+        // トークン単位でちょうど 64 文字の 16 進数文字列を抽出（65 文字以上の SHA-512 等を部分一致させない）
+        char[] seps = { ' ', '\t', '\r', '\n', ';', ',', '=', '"', '\'', '(', ')' };
+        foreach (string tok in combined.Split(seps, StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (tok.Length != 64) continue;
+            bool allHex = true;
+            for (int i = 0; i < 64; i++)
+            {
+                char ch = tok[i];
+                if (!((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F')))
+                {
+                    allHex = false;
+                    break;
+                }
+            }
+            if (allHex)
+            {
+                sha256Hex = tok.ToLowerInvariant();
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// P2-04 (v1.2.1): サーバー側でファイルの SHA-256 チェックサム（HASH SHA-256 または XSHA256）を
+    /// 制御チャネル経由で取得する。非対応サーバーでは一度だけ判定して以降キャッシュし、null を返す。
+    /// </summary>
+    public async Task<string?> TryGetRemoteFileSha256Async(string remotePath, CancellationToken ct)
+    {
+        if (_remoteSha256Support == FtpRemoteSha256Support.Unsupported) return null;
+
+        string exact;
+        try { exact = FtpTransferEngine.ValidateExactRemotePath(remotePath); }
+        catch { return null; }
+
+        if (_remoteSha256Support == FtpRemoteSha256Support.RfcHashSha256)
+        {
+            try
+            {
+                var r = await InnerClient.Execute($"HASH {exact}", ct);
+                if (TryParseFtpSha256Reply(r.Code, r.Message, r.InfoMessages, out string hex, requireExplicitSha256AlgorithmTag: true))
+                {
+                    return hex;
+                }
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+            catch { }
+            return null;
+        }
+
+        if (_remoteSha256Support == FtpRemoteSha256Support.XSha256)
+        {
+            try
+            {
+                var r = await InnerClient.Execute($"XSHA256 {exact}", ct);
+                if (TryParseFtpSha256Reply(r.Code, r.Message, r.InfoMessages, out string hex, requireExplicitSha256AlgorithmTag: false))
+                {
+                    return hex;
+                }
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+            catch { }
+            return null;
+        }
+
+        // Unknown: 初回のみ RFC HASH (OPTS HASH SHA-256 -> HASH) と XSHA256 を順にプローブし対応状況を記録
+        bool hashCommandRejected = false;
+        try
+        {
+            var optsReply = await InnerClient.Execute("OPTS HASH SHA-256", ct);
+            if (optsReply.Success)
+            {
+                var hashReply = await InnerClient.Execute($"HASH {exact}", ct);
+                if (TryParseFtpSha256Reply(hashReply.Code, hashReply.Message, hashReply.InfoMessages, out string hex, requireExplicitSha256AlgorithmTag: true))
+                {
+                    _remoteSha256Support = FtpRemoteSha256Support.RfcHashSha256;
+                    return hex;
+                }
+                if (!hashReply.Success && hashReply.Code is "500" or "502" or "504")
+                {
+                    hashCommandRejected = true;
+                }
+            }
+            else if (optsReply.Code is "500" or "501" or "502" or "504")
+            {
+                var directHash = await InnerClient.Execute($"HASH {exact}", ct);
+                if (TryParseFtpSha256Reply(directHash.Code, directHash.Message, directHash.InfoMessages, out string hex, requireExplicitSha256AlgorithmTag: true))
+                {
+                    _remoteSha256Support = FtpRemoteSha256Support.RfcHashSha256;
+                    return hex;
+                }
+                if (!directHash.Success && directHash.Code is "500" or "502" or "504")
+                {
+                    hashCommandRejected = true;
+                }
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch { }
+
+        bool xshaRejected = false;
+        try
+        {
+            var xReply = await InnerClient.Execute($"XSHA256 {exact}", ct);
+            if (TryParseFtpSha256Reply(xReply.Code, xReply.Message, xReply.InfoMessages, out string hex, requireExplicitSha256AlgorithmTag: false))
+            {
+                _remoteSha256Support = FtpRemoteSha256Support.XSha256;
+                return hex;
+            }
+            if (!xReply.Success && xReply.Code is "500" or "502" or "504")
+            {
+                xshaRejected = true;
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch { }
+
+        if (hashCommandRejected && xshaRejected)
+        {
+            _remoteSha256Support = FtpRemoteSha256Support.Unsupported;
+        }
+        return null;
+    }
 
     public async Task SetPermissionsAsync(string remotePath, int decimalOctalMode, bool applySpecialBits, CancellationToken ct, int? knownExistingSpecialBits = null, bool? targetIsDirectory = null)
     {
@@ -2714,6 +2905,48 @@ internal sealed class SftpRemoteStorageClient : IRemoteStorageClient
                 throw new RemoteProtocolRejectionException("550", errorMessage ?? $"種別確認失敗: {exact}"),
             _ => throw new IOException(errorMessage ?? $"種別確認失敗: {exact}")
         };
+    }
+
+    public async Task<RemotePermissions?> TryGetLivePermissionsAsync(string remotePath, bool? expectedIsDirectory, CancellationToken ct)
+    {
+        try
+        {
+            var c = RequireClient();
+            string exact = FtpTransferEngine.ValidateExactRemotePath(remotePath);
+            if (exact == "/") return null;
+            var verify = await InspectAndVerifyFreshTargetForChmodCoreAsync<ISftpFile>(
+                exact,
+                (parentDir, token) => ListSftpDirForInspectAsync(c, parentDir, token),
+                async (targetPath, token) =>
+                {
+                    try
+                    {
+                        ISftpFile liveFile = await c.GetAsync(targetPath, token);
+                        return (true, liveFile.IsSymbolicLink, liveFile.IsDirectory, liveFile.FullName, liveFile);
+                    }
+                    catch (SftpPathNotFoundException)
+                    {
+                        return (false, false, false, "", null);
+                    }
+                },
+                ct,
+                _activeChmodCache,
+                expectedIsDirectory: expectedIsDirectory);
+
+            if (verify.Status == SftpNonFollowingInspectStatus.RegularEntry && verify.LiveEntry != null)
+            {
+                return ExtractPermissionsFromSftpAttributes(verify.LiveEntry.Attributes);
+            }
+            return null;
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch
+        {
+            return null;
+        }
     }
 
     public async Task SetPermissionsAsync(string remotePath, int decimalOctalMode, bool applySpecialBits, CancellationToken ct, int? knownExistingSpecialBits = null, bool? targetIsDirectory = null)
@@ -3684,7 +3917,7 @@ internal sealed class WebDavRemoteStorageClient : IRemoteStorageClient
     private HttpRequestMessage CreateRequest(HttpMethod method, Uri uri)
     {
         var req = new HttpRequestMessage(method, uri);
-        req.Headers.UserAgent.ParseAdd("FTPDX/1.2.0");
+        req.Headers.UserAgent.ParseAdd("FTPDX/1.2.1");
         if (_sendPreemptiveBasicAuth && (!string.IsNullOrEmpty(_info.User) || !string.IsNullOrEmpty(_info.Password)))
         {
             string rawCreds = $"{_info.User ?? ""}:{_info.Password ?? ""}";
@@ -4691,7 +4924,7 @@ internal sealed class S3RemoteStorageClient : IRemoteStorageClient
         var http = _http ?? throw new IOException("Amazon S3 に接続されていません。");
         var (uri, canonicalPath) = BuildS3RequestTarget(_endpointHost, _info.Port, _useHttps, bucket, key, _info.S3ForcePathStyle, queryParams);
         using var req = new HttpRequestMessage(method, uri);
-        req.Headers.UserAgent.ParseAdd("FTPDX/1.2.0");
+        req.Headers.UserAgent.ParseAdd("FTPDX/1.2.1");
         if (content != null) req.Content = content;
 
         S3SigV4Signer.SignRequest(
@@ -5292,7 +5525,7 @@ internal sealed class S3RemoteStorageClient : IRemoteStorageClient
             async (content, tok) =>
             {
                 using var req = new HttpRequestMessage(HttpMethod.Put, uri);
-                req.Headers.UserAgent.ParseAdd("FTPDX/1.2.0");
+                req.Headers.UserAgent.ParseAdd("FTPDX/1.2.1");
                 req.Content = content;
                 S3SigV4Signer.SignRequest(
                     req,

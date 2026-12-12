@@ -208,16 +208,27 @@ public static class ChmodDialogInputHelper
     /// ・複数選択時は全対象の基本 3 桁権限が一致する場合のみ共通値を初期表示し、
     ///   混在または不明時は一律 644 にせず空欄にして明示入力を必須化する。
     /// </summary>
-    public static ChmodInitialDialogState ResolveInitialDialogState(IReadOnlyList<FtpListItem?> actionableItems)
+    public static ChmodInitialDialogState ResolveInitialDialogState(
+        IReadOnlyList<FtpListItem?> actionableItems,
+        RemotePermissions? probedSinglePermissions = null)
     {
         if (actionableItems == null || actionableItems.Count == 0)
         {
-            return new ChmodInitialDialogState(null, "", LocalizationManager.T("chmod.unknown"), true);
+            return new ChmodInitialDialogState(null, "", LocalizationManager.T("chmod.unknown_enter_explicit"), true);
         }
 
         if (actionableItems.Count == 1)
         {
             var single = actionableItems[0];
+            if (probedSinglePermissions.HasValue)
+            {
+                var p = probedSinglePermissions.Value;
+                return new ChmodInitialDialogState(
+                    p,
+                    FormatEditorText(p, changeSpecialBits: false),
+                    p.FormatDisplay(),
+                    false);
+            }
             if (RemotePermissionHelper.TryExtractFromFtpListItem(single, out var parsedSingle))
             {
                 return new ChmodInitialDialogState(
@@ -226,13 +237,13 @@ public static class ChmodDialogInputHelper
                     parsedSingle.FormatDisplay(),
                     false);
             }
-            bool isSingleDir = single?.Type == FtpObjectType.Directory;
-            var fallback = isSingleDir ? new RemotePermissions(7, 5, 5) : new RemotePermissions(6, 4, 4);
+            // P2-03 (v1.2.1): 単一選択でも属性が不明な場合は 755 / 644 を勝手に初期入力せず、
+            // 数値欄を空欄にして利用者が明示選択（入力またはプリセット）した値のみを確定可能にする。
             return new ChmodInitialDialogState(
-                fallback,
-                fallback.BasicOctalText,
-                LocalizationManager.T("chmod.unknown"),
-                false);
+                null,
+                "",
+                LocalizationManager.T("chmod.unknown_enter_explicit"),
+                true);
         }
 
         RemotePermissions? first = null;
@@ -7520,6 +7531,38 @@ public class FtpTransferEngine : IAsyncDisposable
     /// v1.1.27: サーバー上のファイル・フォルダのパーミッション (000〜777) を変更する（FTP/FTPS の SITE CHMOD および SFTP 対応）。
     /// 再帰適用時はシンボリックリンク先へ絶対に辿らず、循環パスを防止したうえで安全に適用する。
     /// </summary>
+    /// <summary>
+    /// P2-03 (v1.2.1): 単一選択時の属性不明項目（MLSD で 0000 が欠落したフォルダ等）に対し、
+    /// ダイアログ表示前にサーバーから最新の UNIX パーミッションを 1 回だけ個別照会する。
+    /// </summary>
+    public async Task<RemotePermissions?> TryGetLivePermissionsAsync(string remotePath, bool? expectedIsDirectory, CancellationToken ct)
+    {
+        if (_connInfo == null) return null;
+        string exact;
+        try { exact = ValidateExactRemotePath(remotePath); }
+        catch { return null; }
+        if (exact == "/") return null;
+
+        try
+        {
+            return await ExecuteBrowseReadWithAutoReconnectAsync(
+                async c =>
+                {
+                    if (!c.SupportsChmod) return (RemotePermissions?)null;
+                    return await c.TryGetLivePermissionsAsync(exact, expectedIsDirectory, ct);
+                },
+                ct);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
     public async Task<RemoteChmodResult> ChangePermissionsAsync(
         IReadOnlyList<RemoteSelectionTarget> targets,
         int decimalOctalMode,
@@ -7639,7 +7682,23 @@ public class FtpTransferEngine : IAsyncDisposable
                         }
                     },
                     applySpecialBits: applySpecialBits,
-                    warnings: warnings);
+                    warnings: warnings,
+                    probeLivePermissionsAsync: async (remotePath, expectedIsDir, token) =>
+                    {
+                        try
+                        {
+                            return await _browseClient!.TryGetLivePermissionsAsync(remotePath, expectedIsDir, token);
+                        }
+                        catch (OperationCanceledException) when (token.IsCancellationRequested)
+                        {
+                            throw;
+                        }
+                        catch (Exception ex) when (!IsFtpProtocolRejection(ex))
+                        {
+                            await ReconnectAndRenewChmodScopeAsync(token);
+                            return await _browseClient!.TryGetLivePermissionsAsync(remotePath, expectedIsDir, token);
+                        }
+                    });
             }
             finally
             {
@@ -7751,7 +7810,8 @@ public class FtpTransferEngine : IAsyncDisposable
         CancellationToken ct,
         Func<string, CancellationToken, Task<bool>>? checkIsSymlinkAsync = null,
         bool applySpecialBits = false,
-        List<string>? warnings = null)
+        List<string>? warnings = null,
+        Func<string, bool?, CancellationToken, Task<RemotePermissions?>>? probeLivePermissionsAsync = null)
     {
         if (!RemotePermissionHelper.TryFromDecimalOctal(decimalOctalMode, out var perms))
         {
@@ -7769,6 +7829,103 @@ public class FtpTransferEngine : IAsyncDisposable
         var errors = new List<string>();
         var appliedPaths = new HashSet<string>(StringComparer.Ordinal);
         var visitedDirs = new HashSet<string>(StringComparer.Ordinal);
+        // P2-01 / P2-02 (v1.2.1): 一時解除した親フォルダの直前実属性と一時適用値を最終確定まで個別追跡し、
+        // 中断・最終適用拒否・再列挙失敗のすべてで子→親の逆順に安全復元する。
+        var activeTempUnlocks = new List<(string Dir, RemotePermissions OriginalPerms, RemotePermissions TempPerms)>();
+
+        void MarkTempUnlockFinalized(string dirPath)
+        {
+            for (int idx = activeTempUnlocks.Count - 1; idx >= 0; idx--)
+            {
+                if (string.Equals(activeTempUnlocks[idx].Dir, dirPath, StringComparison.Ordinal))
+                {
+                    activeTempUnlocks.RemoveAt(idx);
+                }
+            }
+        }
+
+        async Task<(bool RestoredOk, string StatusNote)> RestoreTempUnlockEntryAsync(
+            string dirPath,
+            RemotePermissions originalPerms,
+            RemotePermissions tempPerms)
+        {
+            try
+            {
+                if (probeLivePermissionsAsync != null)
+                {
+                    RemotePermissions? currentLive = await probeLivePermissionsAsync(dirPath, true, CancellationToken.None);
+                    if (!currentLive.HasValue)
+                    {
+                        string msg = $"{dirPath}: 一時変更した権限 ({tempPerms.FormatDisplay()}) の現在状態を確認できなかったため、元の権限 ({originalPerms.FormatDisplay()}) への復元を確定できませんでした。一覧を再読込して確認してください。";
+                        errors.Add(msg);
+                        log?.Invoke($"[CHMOD Restore Unverified] {msg}");
+                        return (false, "（一時権限の現在値を確認できず復元未確定）");
+                    }
+                    if (currentLive.Value == originalPerms)
+                    {
+                        return (true, $"（元の権限 {originalPerms.BasicOctalText} を確認済み）");
+                    }
+                    if (currentLive.Value != tempPerms)
+                    {
+                        // P2-02 (v1.2.1): 一時変更後に他処理が属性を変更していた場合は上書きせず報告する
+                        string msg = $"{dirPath}: 一時変更後に別の権限 ({currentLive.Value.FormatDisplay()}) へ変更されていたため、元の権限 ({originalPerms.FormatDisplay()}) による上書き復元を見送りました。";
+                        errors.Add(msg);
+                        log?.Invoke($"[CHMOD Restore Conflict] {msg}");
+                        return (false, $"（他処理により {currentLive.Value.BasicOctalText} へ変更済みのため上書き見送り）");
+                    }
+                }
+
+                await setPermissionsWithKindAsync(dirPath, true, originalPerms.DecimalOctalMode, originalPerms.Special, CancellationToken.None);
+
+                if (probeLivePermissionsAsync != null)
+                {
+                    RemotePermissions? verifiedAfter = await probeLivePermissionsAsync(dirPath, true, CancellationToken.None);
+                    if (!verifiedAfter.HasValue || verifiedAfter.Value != originalPerms)
+                    {
+                        string actualDesc = verifiedAfter.HasValue ? verifiedAfter.Value.FormatDisplay() : "確認不能";
+                        string msg = $"{dirPath}: 一時変更した権限を元の権限 ({originalPerms.FormatDisplay()}) へ復元しましたが、復元後の確認結果が一致しませんでした（現在: {actualDesc}）。";
+                        errors.Add(msg);
+                        log?.Invoke($"[CHMOD Restore Verify Mismatch] {msg}");
+                        return (false, $"（復元後の確認不一致: 現在 {actualDesc}）");
+                    }
+                }
+
+                log?.Invoke($"[CHMOD Temp Unlock Restored] 一時解除した親フォルダを元の権限 ({originalPerms.FormatDisplay()}) へ復元しました: {dirPath}");
+                return (true, $"（元の権限 {originalPerms.BasicOctalText} へ復元済み）");
+            }
+            catch (Exception restoreEx)
+            {
+                string msg = $"{dirPath}: 一時変更した権限 ({tempPerms.FormatDisplay()}) を元の権限 ({originalPerms.FormatDisplay()}) へ戻せませんでした: {restoreEx.Message}";
+                errors.Add(msg);
+                log?.Invoke($"[CHMOD Restore Error] {msg}");
+                return (false, $"（元の権限 {originalPerms.BasicOctalText} への復元に失敗: {restoreEx.Message}）");
+            }
+        }
+
+        async Task<string> RestoreSingleTempUnlockIfActiveAsync(string dirPath)
+        {
+            for (int idx = activeTempUnlocks.Count - 1; idx >= 0; idx--)
+            {
+                if (string.Equals(activeTempUnlocks[idx].Dir, dirPath, StringComparison.Ordinal))
+                {
+                    var entry = activeTempUnlocks[idx];
+                    activeTempUnlocks.RemoveAt(idx);
+                    var (_, note) = await RestoreTempUnlockEntryAsync(entry.Dir, entry.OriginalPerms, entry.TempPerms);
+                    return note;
+                }
+            }
+            return "";
+        }
+
+        async Task RestoreAllRemainingTempUnlocksChildToParentAsync()
+        {
+            for (int idx = activeTempUnlocks.Count - 1; idx >= 0; idx--)
+            {
+                var entry = activeTempUnlocks[idx];
+                activeTempUnlocks.RemoveAt(idx);
+                await RestoreTempUnlockEntryAsync(entry.Dir, entry.OriginalPerms, entry.TempPerms);
+            }
+        }
 
         async Task<bool> ApplySingleAsync(string path, bool isDir, int? knownSpecialBits, bool verifySymlinkBeforeApply, bool bypassScopeFilter = false)
         {
@@ -7903,7 +8060,17 @@ public class FtpTransferEngine : IAsyncDisposable
                     if (!applyToDirectories) continue;
                     try
                     {
-                        await ApplySingleAsync(dir, isDir: true, dirKnownSpecial, verifySymlinkBeforeApply: false);
+                        bool finalApplied = await ApplySingleAsync(dir, isDir: true, dirKnownSpecial, verifySymlinkBeforeApply: false);
+                        if (finalApplied)
+                        {
+                            // 最終値の適用が確定したため一時解除の追跡を解除
+                            MarkTempUnlockFinalized(dir);
+                        }
+                        else
+                        {
+                            // P2-01 (v1.2.1): 最終値の適用がサーバーに拒否・失敗した場合は一時解除した権限を元へ戻す
+                            await RestoreSingleTempUnlockIfActiveAsync(dir);
+                        }
                     }
                     catch (RemoteChmodDispatchUncertainException)
                     {
@@ -7961,27 +8128,83 @@ public class FtpTransferEngine : IAsyncDisposable
                 catch (Exception listEx)
                 {
                     bool isPermDenied = IsDirectoryListingPermissionDenied(listEx);
-                    int? prevDirMode = dirKnownMode;
-                    bool confirmedMissingOwnerRx = prevDirMode.HasValue && (((prevDirMode.Value / 100) % 10) & 5) != 5;
-                    bool canUnlockAndRetry =
+                    bool eligibleForUnlockCheck =
                         isPermDenied &&
-                        confirmedMissingOwnerRx &&
                         applyToDirectories &&
                         (perms.Owner & 5) == 5 &&
                         !appliedPaths.Contains(dir);
 
-                    if (canUnlockAndRetry)
+                    RemotePermissions? verifiedOriginalPerms = null;
+                    string? unlockSkipReason = null;
+
+                    if (eligibleForUnlockCheck)
                     {
-                        int origOwner = (prevDirMode!.Value / 100) % 10;
-                        int origGroup = (prevDirMode.Value / 10) % 10;
-                        int origOthers = prevDirMode.Value % 10;
-                        int tempUnlockMode = ((origOwner | 5) * 100) + (origGroup * 10) + origOthers;
+                        if (probeLivePermissionsAsync != null)
+                        {
+                            // P2-02 (v1.2.1): 一時変更が必要になった対象のみ直前の実属性（特殊ビット含む）をサーバーから直接取得する
+                            RemotePermissions? livePerms;
+                            try
+                            {
+                                livePerms = await probeLivePermissionsAsync(dir, true, ct);
+                            }
+                            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                            {
+                                AddRemainingWork(appliedPaths.Contains(dir) ? 0 : 1, (applyToDirectories || applyToFiles) ? 1 : 0);
+                                throw;
+                            }
+                            catch
+                            {
+                                livePerms = null;
+                            }
+
+                            if (!livePerms.HasValue)
+                            {
+                                unlockSkipReason = "操作直前の実属性を確認できないため一時解除を保留しました（一覧を再読込してください）";
+                            }
+                            else if ((livePerms.Value.Owner & 5) == 5)
+                            {
+                                // 既に所有者 r+x を持っている場合は一時解除の対象外
+                                unlockSkipReason = null;
+                            }
+                            else
+                            {
+                                int liveBasic = livePerms.Value.Owner * 100 + livePerms.Value.Group * 10 + livePerms.Value.Others;
+                                bool basicConflict = dirKnownMode.HasValue && (dirKnownMode.Value % 1000) != liveBasic;
+                                bool specialConflict = dirKnownSpecial.HasValue && dirKnownSpecial.Value != livePerms.Value.Special;
+                                if (basicConflict || specialConflict)
+                                {
+                                    // P2-02 (v1.2.1): 選択当時の値と操作直前の実体が異なる場合は競合とみなし、一時変更も復元上書きも行わない
+                                    string shownOld = dirKnownMode.HasValue
+                                        ? $"{(dirKnownSpecial ?? 0)}{(dirKnownMode.Value % 1000):D3}"
+                                        : "不明";
+                                    unlockSkipReason = $"操作直前に属性が変更されているため一時解除を保留しました（一覧取得時: {shownOld} / 現在: {livePerms.Value.FourDigitOctalText}）。一覧を再読込して確認してください";
+                                }
+                                else
+                                {
+                                    verifiedOriginalPerms = livePerms.Value;
+                                }
+                            }
+                        }
+                        else if (dirKnownMode.HasValue && (((dirKnownMode.Value / 100) % 10) & 5) != 5)
+                        {
+                            int o = (dirKnownMode.Value / 100) % 10;
+                            int g = (dirKnownMode.Value / 10) % 10;
+                            int ot = dirKnownMode.Value % 10;
+                            verifiedOriginalPerms = new RemotePermissions(o, g, ot, dirKnownSpecial ?? 0);
+                        }
+                    }
+
+                    if (verifiedOriginalPerms.HasValue)
+                    {
+                        var origP = verifiedOriginalPerms.Value;
+                        var tempP = new RemotePermissions(origP.Owner | 5, origP.Group, origP.Others, origP.Special);
                         bool tempUnlocked = false;
                         try
                         {
-                            await setPermissionsWithKindAsync(dir, true, tempUnlockMode, dirKnownSpecial, ct);
+                            await setPermissionsWithKindAsync(dir, true, tempP.DecimalOctalMode, origP.Special, ct);
                             tempUnlocked = true;
-                            log?.Invoke($"[CHMOD Temp Unlock] 読取権限不足の親フォルダを一時解除しました ({tempUnlockMode:D3}): {dir}");
+                            activeTempUnlocks.Add((dir, origP, tempP));
+                            log?.Invoke($"[CHMOD Temp Unlock] 読取権限不足の親フォルダを一時解除しました ({origP.FormatDisplay()} -> {tempP.FormatDisplay()}): {dir}");
                         }
                         catch (OperationCanceledException) when (ct.IsCancellationRequested)
                         {
@@ -8004,22 +8227,13 @@ public class FtpTransferEngine : IAsyncDisposable
                             }
                             catch (OperationCanceledException) when (ct.IsCancellationRequested)
                             {
+                                // 外側の最終後始末 (RestoreAllRemainingTempUnlocksChildToParentAsync) で確実に元へ戻す
                                 AddRemainingWork(1, (applyToDirectories || applyToFiles) ? 1 : 0);
                                 throw;
                             }
                             catch (Exception retryEx)
                             {
-                                string restoreNote;
-                                try
-                                {
-                                    int restoreDecimal = (dirKnownSpecial ?? 0) * 1000 + (prevDirMode.Value % 1000);
-                                    await setPermissionsWithKindAsync(dir, true, restoreDecimal, dirKnownSpecial, CancellationToken.None);
-                                    restoreNote = $"（元の権限 {prevDirMode.Value % 1000:D3} へ復元済み）";
-                                }
-                                catch (Exception restoreEx)
-                                {
-                                    restoreNote = $"（元の権限 {prevDirMode.Value % 1000:D3} への復元に失敗: {restoreEx.Message}）";
-                                }
+                                string restoreNote = await RestoreSingleTempUnlockIfActiveAsync(dir);
                                 failed++;
                                 errors.Add($"{dir} (配下列挙失敗){restoreNote}: {retryEx.Message}");
                                 log?.Invoke($"[CHMOD Scan Error] {dir}{restoreNote}: {retryEx.Message}");
@@ -8034,8 +8248,11 @@ public class FtpTransferEngine : IAsyncDisposable
                     else
                     {
                         failed++;
-                        errors.Add($"{dir} (配下列挙失敗): {listEx.Message}");
-                        log?.Invoke($"[CHMOD Scan Error] {dir}: {listEx.Message}");
+                        string detail = string.IsNullOrEmpty(unlockSkipReason)
+                            ? $"{dir} (配下列挙失敗): {listEx.Message}"
+                            : $"{dir} (保留: {unlockSkipReason}): {listEx.Message}";
+                        errors.Add(detail);
+                        log?.Invoke($"[CHMOD Scan Error] {detail}");
                         continue;
                     }
                 }
@@ -8239,6 +8456,9 @@ public class FtpTransferEngine : IAsyncDisposable
                 break;
             }
         }
+
+        // P2-01 (v1.2.1): 中断等で最終適用に到達しなかった一時解除フォルダを子→親の順で確実に復元する
+        await RestoreAllRemainingTempUnlocksChildToParentAsync();
 
         return new RemoteChmodResult(succeeded, failed, skippedSymlinks, errors, isCanceled, unprocessedCount, uncertainCount, uncertainPaths, unscannedDirectoryCount, warnings);
     }
@@ -12949,6 +13169,34 @@ public class FtpTransferEngine : IAsyncDisposable
 
         var snapshots = backupSummary.Snapshots ?? new ConcurrentDictionary<string, BackupFileSnapshot>(StringComparer.Ordinal);
         snapshots.TryGetValue(originalRemotePath, out var existingSnap);
+
+        // P2-04 (v1.2.1): サーバー側が SHA-256 照会 (HASH SHA-256 / XSHA256) に対応しており、
+        // 隔離済み直前版 (stagedOldRemotePath) の SHA-256 が再計算検証済みのローカル退避ファイルと完全一致する場合は、
+        // 同一内容の再ダウンロードを省略して即座に切替へ進み、公開ファイルの不在時間を最小化する。
+        // （サイズ・時刻一致のみでは絶対に省略せず、必ず SHA-256 内容一致を条件とする）
+        if (existingSnap != null &&
+            existingSnap.RemoteExisted &&
+            !string.IsNullOrWhiteSpace(existingSnap.Sha256) &&
+            IsExistingLocalBackupFileIntact(existingSnap))
+        {
+            string? remoteStagedSha = null;
+            try
+            {
+                remoteStagedSha = await client.TryGetRemoteFileSha256Async(stagedOldRemotePath, ct);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch { }
+
+            if (!string.IsNullOrWhiteSpace(remoteStagedSha) &&
+                string.Equals(remoteStagedSha.Trim(), existingSnap.Sha256.Trim(), StringComparison.OrdinalIgnoreCase))
+            {
+                log($"[直前版SHA-256一致] サーバー側 SHA-256 ({remoteStagedSha[..12]}...) とローカル退避ファイルが一致したため再転送を省略して切替します: {originalRemotePath}");
+                return;
+            }
+        }
 
         string filesDir = string.IsNullOrWhiteSpace(backupSummary.FilesDirectory)
             ? Path.Combine(backupSummary.SnapshotDirectory, "files")

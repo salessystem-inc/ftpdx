@@ -15,7 +15,7 @@ namespace FTPDX;
 
 public class MainForm : Form
 {
-    private const string AppVersion = "v1.2.0";
+    private const string AppVersion = "v1.2.1";
 
     private readonly FtpTransferEngine _engine = new();
     private CancellationTokenSource? _transferCts;
@@ -5955,7 +5955,24 @@ public class MainForm : Form
         string reloadPath = _remoteLoadedPath;
         int directoryTargetCount = actionableItems.Count(x => x.Type == FtpObjectType.Directory);
         bool hasDirectory = directoryTargetCount > 0;
-        var initialState = ChmodDialogInputHelper.ResolveInitialDialogState(actionableItems);
+
+        // P2-03 (v1.2.1): 単一選択で一覧情報から属性を取得できない場合（MLSD で 0000 が欠落したフォルダ等）のみ、
+        // ダイアログ表示前にサーバーへ 1 回だけ個別照会して正確な現在属性（000 等）を取得する。
+        RemotePermissions? probedSinglePerms = null;
+        if (actionableItems.Count == 1 && !RemotePermissionHelper.TryExtractFromFtpListItem(actionableItems[0], out _))
+        {
+            probedSinglePerms = await _engine.TryGetLivePermissionsAsync(
+                actionableItems[0].FullName,
+                actionableItems[0].Type == FtpObjectType.Directory,
+                CancellationToken.None);
+            if (!IsRemoteViewBoundToActiveSession() || !string.Equals(reqSession, _engine.ActiveSessionId, StringComparison.Ordinal))
+            {
+                MessageBox.Show(this, T("msg.session_changed_abort"), "FTPDX", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+        }
+
+        var initialState = ChmodDialogInputHelper.ResolveInitialDialogState(actionableItems, probedSinglePerms);
         string targetSummary = actionableItems.Count == 1
             ? T("chmod.target_single", actionableItems[0].FullName)
             : T("chmod.target_multi", actionableItems.Count);
@@ -5977,6 +5994,12 @@ public class MainForm : Form
             .Select(x =>
             {
                 bool hasEp = RemotePermissionHelper.TryExtractFromFtpListItem(x, out var ep);
+                if (!hasEp && probedSinglePerms.HasValue && actionableItems.Count == 1 &&
+                    string.Equals(x.FullName, actionableItems[0].FullName, StringComparison.Ordinal))
+                {
+                    ep = probedSinglePerms.Value;
+                    hasEp = true;
+                }
                 int? knownSpecial = hasEp ? ep.Special : null;
                 int? knownBasic = hasEp ? (ep.Owner * 100 + ep.Group * 10 + ep.Others) : null;
                 return new RemoteSelectionTarget(

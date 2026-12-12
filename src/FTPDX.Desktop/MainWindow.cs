@@ -24,7 +24,7 @@ namespace FTPDX.Desktop;
 
 public sealed class MainWindow : Window
 {
-    private const string AppVersion = "1.2.0";
+    private const string AppVersion = "1.2.1";
 
     private readonly FtpTransferEngine _engine = new();
     private readonly AppSettings _settings;
@@ -1936,7 +1936,24 @@ public sealed class MainWindow : Window
         string basePath = _remoteLoadedPath;
         int directoryTargetCount = actionableRows.Count(x => x.IsDirectory);
         bool hasDir = directoryTargetCount > 0;
-        var initialState = ChmodDialogInputHelper.ResolveInitialDialogState(actionableRows.Select(x => x.SourceItem).ToList());
+
+        // P2-03 (v1.2.1): 単一選択で一覧情報から属性を取得できない場合（MLSD で 0000 が欠落したフォルダ等）のみ、
+        // ダイアログ表示前にサーバーへ 1 回だけ個別照会して正確な現在属性（000 等）を取得する。
+        RemotePermissions? probedSinglePerms = null;
+        if (actionableRows.Count == 1 && !RemotePermissionHelper.TryExtractFromFtpListItem(actionableRows[0].SourceItem, out _))
+        {
+            probedSinglePerms = await _engine.TryGetLivePermissionsAsync(
+                actionableRows[0].FullName,
+                actionableRows[0].IsDirectory,
+                CancellationToken.None);
+            if (!TransferSessionGuard.CanProceedWithConfirmedTarget(IsRemoteViewBoundToActiveSession(), targetSession, _engine.ActiveSessionId, basePath, _remoteLoadedPath))
+            {
+                await DesktopDialogs.ShowMessageAsync(this, "FTPDX", T("msg.session_changed_abort"), _theme);
+                return;
+            }
+        }
+
+        var initialState = ChmodDialogInputHelper.ResolveInitialDialogState(actionableRows.Select(x => x.SourceItem).ToList(), probedSinglePerms);
         string targetSummary = actionableRows.Count == 1
             ? T("chmod.target_single", actionableRows[0].FullName)
             : T("chmod.target_multi", actionableRows.Count);
@@ -1965,6 +1982,12 @@ public sealed class MainWindow : Window
             .Select(x =>
             {
                 bool hasEp = RemotePermissionHelper.TryExtractFromFtpListItem(x.SourceItem, out var ep);
+                if (!hasEp && probedSinglePerms.HasValue && actionableRows.Count == 1 &&
+                    string.Equals(x.FullName, actionableRows[0].FullName, StringComparison.Ordinal))
+                {
+                    ep = probedSinglePerms.Value;
+                    hasEp = true;
+                }
                 int? knownSpecial = hasEp ? ep.Special : null;
                 int? knownBasic = hasEp ? (ep.Owner * 100 + ep.Group * 10 + ep.Others) : null;
                 return new RemoteSelectionTarget(

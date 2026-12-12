@@ -2,7 +2,7 @@
   "code": "en",
   "name": "English",
   "author": "salessystem-inc",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "strings": {
     "app.title": "FTPDX {0} — Lightweight Resilient Parallel FTP/FTPS Client",
     "app.about_title": "About FTPDX",
@@ -514,6 +514,7 @@
     "chmod.confirm_remove_dir_exec_title": "Confirm Removing Folder Execute (Search) Permission",
     "chmod.confirm_remove_dir_exec_body": "The specified permission ({0}) removes all execute/search (x) bits from folders.\n\nApplying this to {1} folder(s) may prevent traversing or accessing items inside them.\nDo you want to continue? (Recommended default: No)",
     "status.remote_dnd_ready": "Drop to upload into current remote folder: {0}",
-    "log.elevated_dnd_hint": "[Info] Running elevated (Administrator); Windows UIPI may block drag-and-drop from a standard Explorer window. Launch FTPDX with normal user privileges for Explorer drag-and-drop."
+    "log.elevated_dnd_hint": "[Info] Running elevated (Administrator); Windows UIPI may block drag-and-drop from a standard Explorer window. Launch FTPDX with normal user privileges for Explorer drag-and-drop.",
+    "chmod.unknown_enter_explicit": "Unknown (enter mode explicitly)"
   }
 }

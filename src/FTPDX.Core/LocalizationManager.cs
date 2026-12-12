@@ -224,6 +224,7 @@ public static class LocalizationManager
         ["chmod.current"] = "現在の属性: {0}",
         ["chmod.unknown"] = "不明",
         ["chmod.mixed_or_unknown"] = "混在／不明（変更する値を明示入力してください）",
+        ["chmod.unknown_enter_explicit"] = "不明（変更する値を明示入力してください）",
         ["chmod.common_basic_mixed_special"] = "{0}（基本属性共通・特殊権限混在）",
         ["chmod.confirm_remove_dir_exec_title"] = "フォルダの実行（検索）権限削除の確認",
         ["chmod.confirm_remove_dir_exec_body"] = "指定されたパーミッション ({0}) にはフォルダの実行／検索権限 (x) が一切含まれていません。\n\n対象フォルダ ({1} 件) へ適用すると、配下のファイルへ移動・アクセスできなくなる可能性があります。\nこのまま実行しますか？（安全な既定は「いいえ」）",
@@ -739,6 +740,7 @@ public static class LocalizationManager
         ["chmod.current"] = "Current: {0}",
         ["chmod.unknown"] = "Unknown",
         ["chmod.mixed_or_unknown"] = "Mixed / Unknown (enter mode explicitly)",
+        ["chmod.unknown_enter_explicit"] = "Unknown (enter mode explicitly)",
         ["chmod.common_basic_mixed_special"] = "{0} (common basic mode; mixed special bits)",
         ["chmod.confirm_remove_dir_exec_title"] = "Confirm Removing Folder Execute (Search) Permission",
         ["chmod.confirm_remove_dir_exec_body"] = "The specified permission ({0}) removes all execute/search (x) bits from folders.\n\nApplying this to {1} folder(s) may prevent traversing or accessing items inside them.\nDo you want to continue? (Recommended default: No)",
@@ -1352,7 +1354,7 @@ public static class LocalizationManager
             Code = "xx-XX",
             Name = "Your Language Name",
             Author = "Your Name",
-            Version = "1.2.0",
+            Version = "1.2.1",
             Strings = new Dictionary<string, string>(baseDict, StringComparer.Ordinal)
         };
 

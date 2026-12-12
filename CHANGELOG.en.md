@@ -1,3 +1,12 @@
+## [v1.2.1] - 2026-12-12 (All 4 v1.1.36 Review P2 Fixes: Full Temp-Unlock Rollback & Live Conflict Guard, Single-Item Live Permission Probe & Explicit Input on Unknown, and Server-Side SHA-256 Backup Fast-Path)
+
+### Fixed & Improved (P2: All 4 Resolved)
+- **[P2-01] Restored temporarily unlocked parent directories on cancellation and final-apply rejection (`FtpTransferEngine.cs`, `RemoteStorageClients.cs`)**: Tracked all active temporary unlocks (`activeTempUnlocks`) until final permissions succeed and restored remaining entries child-to-parent with post-restore verification.
+- **[P2-02] Verified live permissions immediately before temporary unlock and refused stale/concurrent overwrites (`FtpTransferEngine.cs`, `RemoteStorageClients.cs`)**: Added `TryGetLivePermissionsAsync()` to fetch live basic+special permissions before any temporary unlock, aborting with a reload hint if the server mode differs from the listed mode (e.g. `0260` vs `0200`) and skipping overwrite during restore if modified externally.
+- **[P2-03] Probed single unknown items before opening CHMOD and left the numeric box blank when still unknown (`FtpTransferEngine.cs`, `MainForm.cs`, `MainWindow.cs`, `LocalizationManager.cs`, `lang/*.json`)**: Added a single live probe when a lone selected item lacks list permissions (accurately showing `000 (---------)` for `0000` folders) and removed implicit `755`/`644` autofill on truly unknown items.
+- **[P2-04] Shortened overwrite switchover window via server-side SHA-256 verification (`FtpTransferEngine.cs`, `RemoteStorageClients.cs`)**: Added `TryGetRemoteFileSha256Async()` (`OPTS HASH SHA-256` + `HASH` and `XSHA256`) so `VerifyAndBackupStagedOldBeforeFinalSwapAsync()` skips redundant re-downloads when server SHA-256 matches the verified intact local backup, while continuing full download + rollback protection on mismatch or unsupported servers.
+- **[Tests]** Added 5 `[Fact]` tests in `PlatformServicesTests.cs` covering P2-01 through P2-04 (488 total cases: 451 Core on 3 OSes + 37 Windows).
+
 ## [v1.2.0] - 2026-12-12 (UI/UX Improvements: Reliable Windows Explorer & In-App Drag-and-Drop Upload + Always Default FTP Encryption to Auto (Recommended))
 
 ### Fixed & Improved

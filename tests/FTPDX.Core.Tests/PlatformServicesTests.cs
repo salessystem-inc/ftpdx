@@ -7365,7 +7365,19 @@ public sealed class PlatformServicesTests : IDisposable
     private sealed class FakeStagedBackupClient : IRemoteStorageClient
     {
         private readonly string _content;
-        public FakeStagedBackupClient(string content) => _content = content;
+        private readonly string? _serverSha256;
+        public int DownloadCallCount { get; private set; }
+        public int Sha256CallCount { get; private set; }
+        public FakeStagedBackupClient(string content, string? serverSha256 = null)
+        {
+            _content = content;
+            _serverSha256 = serverSha256;
+        }
+        public Task<string?> TryGetRemoteFileSha256Async(string p, CancellationToken ct)
+        {
+            Sha256CallCount++;
+            return Task.FromResult(_serverSha256);
+        }
         public bool IsConnected => true;
         public bool SupportsChmod => false;
         public string EstablishedProtocolSummary => "Fake";
@@ -7385,6 +7397,7 @@ public sealed class PlatformServicesTests : IDisposable
         public Task<FluentFTP.FtpStatus> UploadFileAsync(string l, string r, bool c, IProgress<FluentFTP.FtpProgress>? pr, CancellationToken ct) => Task.FromResult(FluentFTP.FtpStatus.Success);
         public Task<FluentFTP.FtpStatus> DownloadFileAsync(string l, string r, IProgress<FluentFTP.FtpProgress>? pr, CancellationToken ct)
         {
+            DownloadCallCount++;
             File.WriteAllText(l, _content, new UTF8Encoding(false));
             return Task.FromResult(FluentFTP.FtpStatus.Success);
         }
@@ -7464,6 +7477,242 @@ public sealed class PlatformServicesTests : IDisposable
         Assert.Contains(captured, t => !t.IsDirectory && string.Equals(Path.GetFullPath(t.LocalPath), Path.GetFullPath(fileA), StringComparison.OrdinalIgnoreCase));
         Assert.Contains(captured, t => t.IsDirectory && string.Equals(Path.GetFullPath(t.LocalPath), Path.GetFullPath(subDir), StringComparison.OrdinalIgnoreCase));
         Assert.Empty(FtpTransferEngine.CaptureDroppedLocalPaths(null));
+    }
+
+    [Fact]
+    public async Task FtpTransferEngine_ChangePermissionsCore_RestoresTempUnlockedParentOnCancelAndOnFinalApplyRejection()
+    {
+        // P2-01 (v1.2.1):
+        // Parent "/locked" starts at 0200; target is 0750.
+        // 1) Canceled right after temp unlock (0700) during re-listing -> MUST restore "/locked" back to 0200 (never leave 0700 behind!).
+        var liveMode1 = new RemotePermissions(2, 0, 0, 0);
+        using var cts = new CancellationTokenSource();
+        int listCalls1 = 0;
+
+        var resCancel = await FtpTransferEngine.ChangePermissionsCoreAsync(
+            new[] { new RemoteSelectionTarget("/locked", "locked", IsDirectory: true, Size: 0, KnownSpecialBits: 0, KnownBasicMode: 200) },
+            decimalOctalMode: 750,
+            recursive: true,
+            applyToFiles: false,
+            applyToDirectories: true,
+            listDirectoryAsync: (dir, token) =>
+            {
+                listCalls1++;
+                if (listCalls1 == 1) throw new RemoteProtocolRejectionException("550", "550 Permission denied");
+                cts.Cancel();
+                throw new OperationCanceledException(token);
+            },
+            setPermissionsWithKindAsync: (path, _, mode, _, _) =>
+            {
+                Assert.True(RemotePermissionHelper.TryFromDecimalOctal(mode, out var next));
+                liveMode1 = next;
+                return Task.CompletedTask;
+            },
+            log: null,
+            cts.Token,
+            probeLivePermissionsAsync: (_, _, _) => Task.FromResult<RemotePermissions?>(liveMode1));
+
+        Assert.True(resCancel.IsCanceled);
+        Assert.Equal(0, resCancel.SucceededCount);
+        Assert.Equal(200, liveMode1.DecimalOctalMode); // Restored from temporary 0700 back to original 0200!
+        Assert.Empty(resCancel.Errors);
+
+        // 2) Final apply (0750) rejected by server after children succeed -> MUST restore "/locked" from 0700 back to 0200!
+        var liveMode2 = new RemotePermissions(2, 0, 0, 0);
+        int listCalls2 = 0;
+
+        var resFinalReject = await FtpTransferEngine.ChangePermissionsCoreAsync(
+            new[] { new RemoteSelectionTarget("/locked", "locked", IsDirectory: true, Size: 0, KnownSpecialBits: 0, KnownBasicMode: 200) },
+            decimalOctalMode: 750,
+            recursive: true,
+            applyToFiles: false,
+            applyToDirectories: true,
+            listDirectoryAsync: (dir, _) =>
+            {
+                listCalls2++;
+                if (listCalls2 == 1) throw new RemoteProtocolRejectionException("550", "550 Permission denied");
+                return Task.FromResult(Array.Empty<FluentFTP.FtpListItem>());
+            },
+            setPermissionsWithKindAsync: (path, _, mode, _, _) =>
+            {
+                if (mode == 750) throw new RemoteProtocolRejectionException("550", "550 Operation not permitted");
+                Assert.True(RemotePermissionHelper.TryFromDecimalOctal(mode, out var next));
+                liveMode2 = next;
+                return Task.CompletedTask;
+            },
+            log: null,
+            CancellationToken.None,
+            probeLivePermissionsAsync: (_, _, _) => Task.FromResult<RemotePermissions?>(liveMode2));
+
+        Assert.Equal(0, resFinalReject.SucceededCount);
+        Assert.Equal(1, resFinalReject.FailedCount);
+        Assert.Equal(200, liveMode2.DecimalOctalMode); // Restored from temporary 0700 back to original 0200!
+    }
+
+    [Fact]
+    public async Task FtpTransferEngine_ChangePermissionsCore_AbortsTempUnlockOnStaleSelectionConflictAndNeverOverwritesExternalEditDuringRestore()
+    {
+        // P2-02 (v1.2.1):
+        // 1) Stale selection says 0260, but live server attribute right before unlock is 0200 ->
+        //    MUST detect conflict, skip temp unlock (0 chmod calls!), keep server at 0200, and report error!
+        var liveModeConflict = new RemotePermissions(2, 0, 0, 0);
+        var chmodsOnConflict = new List<int>();
+
+        var resConflict = await FtpTransferEngine.ChangePermissionsCoreAsync(
+            new[] { new RemoteSelectionTarget("/locked", "locked", IsDirectory: true, Size: 0, KnownSpecialBits: 0, KnownBasicMode: 260) },
+            decimalOctalMode: 750,
+            recursive: true,
+            applyToFiles: false,
+            applyToDirectories: true,
+            listDirectoryAsync: (_, _) => throw new RemoteProtocolRejectionException("550", "550 Permission denied"),
+            setPermissionsWithKindAsync: (_, _, mode, _, _) => { chmodsOnConflict.Add(mode); return Task.CompletedTask; },
+            log: null,
+            CancellationToken.None,
+            probeLivePermissionsAsync: (_, _, _) => Task.FromResult<RemotePermissions?>(liveModeConflict));
+
+        Assert.Equal(0, resConflict.SucceededCount);
+        Assert.Equal(1, resConflict.FailedCount);
+        Assert.Empty(chmodsOnConflict);
+        Assert.Equal(200, liveModeConflict.DecimalOctalMode);
+
+        // 2) Temp unlock succeeds (0200 -> 0700), then ANOTHER process edits "/locked" to 0755 before re-list fails ->
+        //    Restore MUST notice current live value (0755 != temp 0700) and MUST NOT overwrite 0755 back to 0200!
+        var liveModeExternal = new RemotePermissions(2, 0, 0, 0);
+        var chmodsExternal = new List<int>();
+        int listCalls = 0;
+
+        var resExternal = await FtpTransferEngine.ChangePermissionsCoreAsync(
+            new[] { new RemoteSelectionTarget("/locked", "locked", IsDirectory: true, Size: 0, KnownSpecialBits: 0, KnownBasicMode: 200) },
+            decimalOctalMode: 750,
+            recursive: true,
+            applyToFiles: false,
+            applyToDirectories: true,
+            listDirectoryAsync: (_, _) =>
+            {
+                listCalls++;
+                if (listCalls == 2)
+                {
+                    // Another user concurrently changed permissions to 0755!
+                    liveModeExternal = new RemotePermissions(7, 5, 5, 0);
+                }
+                throw new RemoteProtocolRejectionException("550", "550 Permission denied");
+            },
+            setPermissionsWithKindAsync: (_, _, mode, _, _) =>
+            {
+                chmodsExternal.Add(mode);
+                Assert.True(RemotePermissionHelper.TryFromDecimalOctal(mode, out var next));
+                liveModeExternal = next;
+                return Task.CompletedTask;
+            },
+            log: null,
+            CancellationToken.None,
+            probeLivePermissionsAsync: (_, _, _) => Task.FromResult<RemotePermissions?>(liveModeExternal));
+
+        Assert.Single(chmodsExternal); // Only the initial temp unlock (700); NO overwrite restore to 200!
+        Assert.Equal(700, chmodsExternal[0]);
+        Assert.Equal(755, liveModeExternal.DecimalOctalMode);
+        Assert.Contains(resExternal.Errors, e => e.Contains("0755") || e.Contains("755"));
+    }
+
+    [Fact]
+    public void ChmodDialogInputHelper_SingleUnknownItemRequiresExplicitInputAndProbedZeroDisplays000()
+    {
+        // P2-03 (v1.2.1):
+        // 1) Single folder with unknown permissions (Chmod=0, RawPermissions="", Input="") and no live probe ->
+        //    MUST NOT prefill "755" or "644"! InitialEditorText MUST be "" and RequiresExplicitInput MUST be true!
+        var unknownDir = new FluentFTP.FtpListItem { Name = "secret_dir", Type = FluentFTP.FtpObjectType.Directory, Chmod = 0, RawPermissions = "", Input = "" };
+        var unknownState = ChmodDialogInputHelper.ResolveInitialDialogState(new[] { unknownDir });
+        Assert.True(unknownState.RequiresExplicitInput);
+        Assert.Null(unknownState.InitialPermissions);
+        Assert.Equal("", unknownState.InitialEditorText);
+        Assert.False(ChmodDialogInputHelper.TryConfirmSelection(unknownState.InitialEditorText, false, false, false, false, out _, out _, out var errEmpty));
+        Assert.Equal(ChmodConfirmError.InvalidMode, errEmpty);
+
+        // 2) Same folder after single-item live probe returned 0000 -> displays "000" and "000 (---------)" accurately!
+        var probed000State = ChmodDialogInputHelper.ResolveInitialDialogState(new[] { unknownDir }, probedSinglePermissions: new RemotePermissions(0, 0, 0, 0));
+        Assert.False(probed000State.RequiresExplicitInput);
+        Assert.Equal("000", probed000State.InitialEditorText);
+        Assert.Equal("000 (---------)", probed000State.CurrentPermissionsLabel);
+    }
+
+    [Fact]
+    public void FtpRemoteStorageClient_TryParseFtpSha256Reply_ParsesRfcHashAndXSha256AndRejectsNonSha256()
+    {
+        // P2-04 (v1.2.1): Verify strict SHA-256 parsing for RFC HASH and XSHA256 replies
+        string hex = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+        // 1) RFC draft HASH response ("213 SHA-256 0-0 <64hex> /index.html")
+        Assert.True(FtpRemoteStorageClient.TryParseFtpSha256Reply("213", $"SHA-256 0-0 {hex.ToUpperInvariant()} /index.html", null, out string parsedRfc, requireExplicitSha256AlgorithmTag: true));
+        Assert.Equal(hex, parsedRfc);
+
+        // 2) XSHA256 response ("250 <64hex>")
+        Assert.True(FtpRemoteStorageClient.TryParseFtpSha256Reply("250", hex, null, out string parsedX, requireExplicitSha256AlgorithmTag: false));
+        Assert.Equal(hex, parsedX);
+
+        // 3) Reject non-SHA-256 algorithm on RFC HASH (e.g. SHA-1 / MD5) and reject error codes
+        Assert.False(FtpRemoteStorageClient.TryParseFtpSha256Reply("213", $"SHA-1 0-0 {hex} /index.html", null, out _, requireExplicitSha256AlgorithmTag: true));
+        Assert.False(FtpRemoteStorageClient.TryParseFtpSha256Reply("213", "SHA-256 0-0 da39a3ee5e6b4b0d3255bfef95601890afd80709 /index.html", null, out _, requireExplicitSha256AlgorithmTag: true));
+        Assert.False(FtpRemoteStorageClient.TryParseFtpSha256Reply("502", hex, null, out _, requireExplicitSha256AlgorithmTag: false));
+    }
+
+    [Fact]
+    public async Task FtpTransferEngine_VerifyAndBackupStagedOldBeforeFinalSwap_SkipsRedownloadWhenServerSha256MatchesIntactLocalBackupAndDownloadsOnMismatch()
+    {
+        // P2-04 (v1.2.1):
+        // 1) When server reports SHA-256 matching the verified intact local backup -> DownloadCallCount MUST be 0 (zero redownload delay)!
+        // 2) When server reports a DIFFERENT SHA-256 (same-second, same-size edit C) -> MUST download stagedOld and save C!
+        string snapDir = Path.Combine(_tempRoot, "v121_p204_server_hash");
+        string filesDir = Path.Combine(snapDir, "files");
+        Directory.CreateDirectory(filesDir);
+
+        string initialBk = Path.Combine(filesDir, "index.html");
+        File.WriteAllText(initialBk, "CONTENT_A_16BYTE", new UTF8Encoding(false));
+        string shaA = FtpTransferEngine.ComputeFileSha256Strict(initialBk);
+
+        var snapshots = new System.Collections.Concurrent.ConcurrentDictionary<string, BackupFileSnapshot>(StringComparer.Ordinal);
+        snapshots["/index.html"] = new BackupFileSnapshot(
+            "/index.html", true, 16, new DateTime(2026, 12, 12, 5, 7, 21, DateTimeKind.Utc),
+            initialBk, "files/index.html", shaA, false);
+
+        var usedPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { initialBk };
+        var summary = new UploadBackupSummary(
+            Enabled: true,
+            SnapshotDirectory: snapDir,
+            CheckedCount: 1,
+            BackedUpCount: 1,
+            NewFileCount: 0,
+            FailedCount: 0,
+            TotalBytes: 16,
+            WasCanceled: false,
+            AuthFailed: false,
+            AbortedUpload: false,
+            AbortReason: null,
+            Snapshots: snapshots,
+            ManifestPath: Path.Combine(snapDir, "manifest.json"),
+            FilesDirectory: filesDir,
+            ManifestSyncRoot: new object(),
+            UsedBackupLocalPaths: usedPaths,
+            DirectoryMapper: new RemoteDirectoryLocalPathMapper(filesDir));
+
+        var conn = new FtpConnectionInfo("127.0.0.1", 21, "user", "pass", EncryptionOption.PlainFtp);
+
+        // Case 1: Server SHA-256 == shaA -> skips download completely!
+        var matchingClient = new FakeStagedBackupClient("CONTENT_A_16BYTE", serverSha256: shaA);
+        await FtpTransferEngine.VerifyAndBackupStagedOldBeforeFinalSwapAsync(
+            matchingClient, "/.ftpdxold_staged", "/index.html", 16, summary, conn, "/", _ => { }, CancellationToken.None);
+        Assert.Equal(1, matchingClient.Sha256CallCount);
+        Assert.Equal(0, matchingClient.DownloadCallCount);
+
+        // Case 2: Server SHA-256 differs (content C of same 16B) -> MUST download and preserve C!
+        string tmpC = Path.Combine(_tempRoot, "v121_p204_c.tmp");
+        File.WriteAllText(tmpC, "CONTENT_C_16BYTE", new UTF8Encoding(false));
+        string shaC = FtpTransferEngine.ComputeFileSha256Strict(tmpC);
+        var mismatchClient = new FakeStagedBackupClient("CONTENT_C_16BYTE", serverSha256: shaC);
+        await FtpTransferEngine.VerifyAndBackupStagedOldBeforeFinalSwapAsync(
+            mismatchClient, "/.ftpdxold_staged2", "/index.html", 16, summary, conn, "/", _ => { }, CancellationToken.None);
+        Assert.Equal(1, mismatchClient.Sha256CallCount);
+        Assert.Equal(1, mismatchClient.DownloadCallCount);
+        Assert.Equal("CONTENT_C_16BYTE", File.ReadAllText(snapshots["/index.html"].BackupLocalPath, Encoding.UTF8));
     }
 }
 
