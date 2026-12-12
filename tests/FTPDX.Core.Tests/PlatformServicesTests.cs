@@ -16,10 +16,12 @@ public sealed class PlatformServicesTests : IDisposable
     {
         _tempRoot = Path.Combine(Path.GetTempPath(), $"ftpdx_plat_test_{Guid.NewGuid():N}");
         Directory.CreateDirectory(_tempRoot);
+        UploadRecoveryJournal.JournalDirectoryOverride = Path.Combine(_tempRoot, "journal");
     }
 
     public void Dispose()
     {
+        UploadRecoveryJournal.JournalDirectoryOverride = null;
         DefaultAppDataPathProvider.DirectoryOverrideForTest = null;
         try { if (Directory.Exists(_tempRoot)) Directory.Delete(_tempRoot, recursive: true); } catch { }
     }
