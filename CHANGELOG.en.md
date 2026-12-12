@@ -1,3 +1,19 @@
+## [v1.2.5] - 2026-12-13 (All 3 P1 + All 5 P2 v1.2.4 Review Fixes: Pre-Direct & Post-Hash Concurrent Write Protection, Version-Bound Single Overwrite Approval, Post-Swap Published Size Verification, Pre-Delete Backup Guard, CHMOD 421->550 Uncertainty Tracking & Avalonia Format String Fixes)
+
+### Security & Critical Fixes (P1: All 3 Resolved)
+- **[P1-01] Prevented silent overwrite of concurrent files (`D`) appearing during pre-direct temp size verification (`FtpTransferEngine.cs`)**: Moved `EnsureTempReadyBeforeSwapAsync` ahead of `RunPreSwapApprovalAndVerifyMainAsync` on the direct-rename path so any newly created file triggers overwrite confirmation and backup/archive staging.
+- **[P1-02] Eliminated race window for concurrent file `D` during large local backup SHA-256 verification (`FtpTransferEngine.cs`)**: Removed the redundant slow local hash check between `EnsureMainStillAbsentBeforeFinalSwapAsync` and `RenameAsync(tempRemote, remotePath)` so `EnsureMainStillAbsentBeforeFinalSwapAsync` immediately precedes the rename.
+- **[P1-03] Bound single overwrite approval (`OverwriteOnce`) to the approved file version across automatic retries (`FtpTransferEngine.cs`)**: Added `DoesSingleOverwriteApprovalStillMatch()` verifying remote size and UTC modified timestamp before reusing single approval, forcing re-confirmation whenever the remote file changes.
+
+### Fixed & Improved (P2: All 5 Resolved + Minor Polish)
+- **[P2-01] Verified published file size immediately after rename and rolled back on truncation (`FtpTransferEngine.cs`)**: Added `SafeUploadRemoteOps.VerifyPublishedMainSizeAsync` so a temp file truncated during final checks is quarantined and rolled back to `oldRemote` instead of being published as `Completed`.
+- **[P2-02] Guarded `DeleteFileAsync(oldRemote)` right after pre-delete existence check (`FtpTransferEngine.cs`)**: Added `verifyPreDeleteCondition` / `PreDeleteBackupGuardFailedException` to `TryDeleteManagedFileStrictCoreAsync` so losing the local backup during pre-delete checks aborts deletion, re-backs up `oldRemote`, or preserves `oldRemote` under `ManualReviewRequired`.
+- **[P2-03] Preserved first-attempt CHMOD uncertainty when reconnect retry fails with `550` (`FtpTransferEngine.cs`)**: Added `RemoteChmodPriorAttemptUncertainException` so `421` -> retry `550` still triggers live permission probe, restore, and `UncertainCount` reporting.
+- **[P2-04] Fixed raw `{0:N0}` placeholders in macOS/Linux transfer progress (`src/FTPDX.Desktop/MainWindow.cs`)**: Passed `speed` as the 7th format argument to `status.progress`.
+- **[P2-05] Fixed raw placeholders in macOS/Linux download preview summary (`src/FTPDX.Desktop/DesktopDialogs.cs`)**: Passed `toDownloadCount` as the 5th argument to `preview.summary_download`.
+- **[Polish]** Reconciled `NewFileCount` and `ManifestPath` on late backups in `ReconcileBackupSummaryWithLiveFiles()`, and added exact `256x256` `packaging/linux/ftpdx-256.png` for Linux `.deb` packages.
+- **[Tests]** Added 8 `[Fact]` tests in `PlatformServicesTests.cs` covering P1-01 through P1-03, P2-01 through P2-05, and late backup summary reconciliation (513 total cases: 476 Core on 3 OSes + 37 Windows).
+
 ## [v1.2.4] - 2026-12-12 (Official App/Title-Bar Icons & Branded Help/About Dialogs + All 3 P1 & 4 P2 v1.2.3 Review Fixes)
 
 ### Branding & UI Enhancements

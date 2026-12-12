@@ -24,7 +24,7 @@ namespace FTPDX.Desktop;
 
 public sealed class MainWindow : Window
 {
-    private const string AppVersion = "1.2.4";
+    private const string AppVersion = "1.2.5";
 
     private readonly FtpTransferEngine _engine = new();
     private readonly AppSettings _settings;
@@ -2560,7 +2560,7 @@ public sealed class MainWindow : Window
             double secs = Math.Max(0.2, (DateTime.UtcNow - _transferStartedUtc).TotalSeconds);
             string speed = T("status.speed", ThemePalette.FormatBytes((long)(bytes / secs)));
             int succeeded = Math.Max(0, done - skipped - failed);
-            _lblProgress.Text = T("status.progress", done, total, succeeded, skipped, failed, ThemePalette.FormatBytes(bytes)) + speed;
+            _lblProgress.Text = T("status.progress", done, total, succeeded, skipped, failed, ThemePalette.FormatBytes(bytes), speed);
         });
     }
 

@@ -493,9 +493,10 @@ internal static class DesktopDialogs
 
         string filterLine = !string.IsNullOrEmpty(preview.FilterSummary) ? T("preview.filter_line", preview.FilterSummary) : "";
         string scanWarn = preview.ScanErrorCount > 0 ? T("preview.scan_errors", preview.ScanErrorCount) : "";
+        int toDownloadCount = Math.Max(0, preview.TotalFiles - preview.SkipCount);
         string summaryText = preview.IsUpload
             ? T("preview.summary_upload", preview.DestinationRoot, preview.TopEntries.Count, preview.TotalFiles, ThemePalette.FormatBytes(preview.TotalBytes)) + scanWarn
-            : T("preview.summary_download", preview.DestinationRoot, filterLine, preview.TopEntries.Count, preview.TotalFiles, preview.SkipCount, ThemePalette.FormatBytes(preview.TotalBytes)) + scanWarn;
+            : T("preview.summary_download", preview.DestinationRoot, filterLine, preview.TopEntries.Count, preview.TotalFiles, toDownloadCount, preview.SkipCount, ThemePalette.FormatBytes(preview.TotalBytes)) + scanWarn;
 
         var lblSummary = new TextBlock
         {

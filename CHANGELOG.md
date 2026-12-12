@@ -1,3 +1,27 @@
+## [v1.2.5] - 2026-12-13 (v1.2.4 徹底レビュー P1 3件＋P2 5件 全 8 件修正: 新規直接切替＆大容量バックアップ照合中の同時更新保護、単発上書き承認の版バインド、公開直後サイズ検証＆ロールバック、旧版削除直前ガード、CHMOD 421→550 結果不確定伝播、macOS/Linux 進捗＆ダウンロードプレビュー書式修正)
+
+### Security & Critical Fixes (P1: 全 3 件完了)
+- **【P1-01】新規アップロードの直接切替直前（サイズ照会中）に他担当者が作成した同名ファイル D を無確認・無退避で上書きする問題を解消 (`src/FTPDX.Core/FtpTransferEngine.cs`)**:
+  - `ExecuteSafeUploadCoreAsync` で `EnsureTempReadyBeforeSwapAsync("直接リネーム")` を `RunPreSwapApprovalAndVerifyMainAsync("直接リネーム")` より先へ移動。サイズ照会中に出現した D を確実に検知して個別上書き確認を出し、スキップ時は D を保持、承認時は PC バックアップ／サーバー旧版保存（2 段階退避）へ自動移行。
+- **【P1-02】旧版退避後の大容量ローカル控え照合（96 MiB SHA-256 算出等）中に他担当者が配置した別版 D が消失する問題を解消 (`src/FTPDX.Core/FtpTransferEngine.cs`)**:
+  - `EnsureMainStillAbsentBeforeFinalSwapAsync` と `RenameAsync(tempRemote, remotePath)` の間に挟まっていた重複ローカル SHA-256 照合を除去し、最終不在確認の直後に即座に切替へ進む順序へ統一。大容量照合中に出現した D を最終不在確認で確実に検知し `ManualReviewRequired` で D・旧版・一時ファイルの全候補を保護。
+- **【P1-03】単発の上書き承認 (`OverwriteOnce`) が自動再試行時の更新後の別ファイルにも流用される問題を修正 (`src/FTPDX.Core/FtpTransferEngine.cs`)**:
+  - `DoesSingleOverwriteApprovalStillMatch()` を新設し、`OverwriteOnce` 承認時に確認したリモートサイズおよび UTC 更新日時を保持。自動再試行または転送中に別版へ更新されていた場合は単発承認を失効させて再確認を実施（未変化の再試行および明示的な `AlwaysOverwrite` は従来どおり動作）。
+
+### Fixed & Improved (P2: 全 5 件完了 ＋ 補足改善)
+- **【P2-01】最終の本体名不在確認中に一時ファイルが短縮されても不完全な内容で公開・成功扱いになる問題を解消 (`src/FTPDX.Core/FtpTransferEngine.cs`)**:
+  - `SafeUploadRemoteOps.VerifyPublishedMainSizeAsync` を新設し、リネーム直後・旧版削除前に公開先 `remotePath` の実サイズを期待サイズと照合。不一致時は不完全ファイルを隔離して `oldRemote -> remotePath` へ自動ロールバックし、隔離不能時は `oldRemote` を削除せず `ManualReviewRequired` で保護。
+- **【P2-02】サーバー旧版の削除前存在照会中に PC 控えが消失・改変されてもサーバー旧版が削除される問題を解消 (`src/FTPDX.Core/FtpTransferEngine.cs`)**:
+  - `TryDeleteManagedFileStrictCoreAsync` へ `DeleteFileAsync` 実行直前ガード (`verifyPreDeleteCondition` / `PreDeleteBackupGuardFailedException`) を追加。削除前照会中に PC 控えが失われた場合は削除を実行せず中断し、サーバー上の `oldRemote` から再退避（不能時は `ManualReviewRequired` で旧版を保護）。
+- **【P2-03】再帰 CHMOD の一時解除で 1 回目に `421`、再接続後の 2 回目に `550` を受けた際に一時属性が残っても未確認 0 件になる問題を解消 (`src/FTPDX.Core/FtpTransferEngine.cs`)**:
+  - `RemoteChmodPriorAttemptUncertainException` を新設し、1 回目が `421`／通信断等の結果不確定エラーだった事実を 2 回目拒否後も保持。`ChangePermissionsCoreAsync` で必ず実属性再照会・復元（不能時は `UncertainCount` / `UncertainPaths` 計上）を実行。
+- **【P2-04】macOS・Linux 版（Avalonia）の転送進捗欄に `{0:N0}` 等の書式記号が表示される不具合を修正 (`src/FTPDX.Desktop/MainWindow.cs`)**:
+  - `OnTransferProgress` で `status.progress` の第 7 引数（`{6}`）へ `speed` を正しく渡すよう修正。
+- **【P2-05】macOS・Linux 版（Avalonia）のダウンロードプレビュー概要が書式記号のまま表示される不具合を修正 (`src/FTPDX.Desktop/DesktopDialogs.cs`)**:
+  - `ShowTransferPreviewDialogAsync` で `preview.summary_download` の第 5 引数（転送予定件数 `toDownloadCount`）を正しく渡すよう修正。あわせて全ソース横断の `T(...)` プレースホルダ引数整合チェックを検証スイートへ常設。
+- **【補足改善】`ReconcileBackupSummaryWithLiveFiles` で後発退避時の `NewFileCount`・`ManifestPath` を整合更新し、Linux `.deb` 用の `256x256` アイコン (`packaging/linux/ftpdx-256.png`) を実寸 `256x256` へ最適化**。
+- **【自動回帰テスト拡充】P1-01〜P1-03・P2-01〜P2-05 および後発退避集計を検証する 8 件の `[Fact]` テストを追加（計 513 実行ケース：3 OS Core 476 ケース ＋ Windows 37 ケース）**。
+
 ## [v1.2.4] - 2026-12-12 (公式アプリアイコン・タイトルバーアイコン・ヘルプ／バージョン情報ロゴ刷新 ＋ v1.2.3 徹底レビュー P1 3件・P2 4件 全 7 件修正)
 
 ### Branding & UI Enhancements
