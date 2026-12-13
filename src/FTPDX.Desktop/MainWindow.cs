@@ -3865,7 +3865,7 @@ public sealed class MainWindow : Window
         }
         var (backupOk, backupCfg) = await TryPrepareUploadBackupConfigAsync();
         if (!backupOk) return (false, null, null);
-        if (ctx != null && ctx.RequireUploadBackupOnOverwrite && (backupCfg == null || !backupCfg.Enabled || string.IsNullOrWhiteSpace(backupCfg.BackupRootDir)))
+        if (ctx != null && ctx.RequireUploadBackupOnOverwrite && (backupCfg == null || string.IsNullOrWhiteSpace(backupCfg.RootDirectory)))
         {
             await DesktopDialogs.ShowMessageAsync(this, "FTPDX", T("protect.backup_required_block", $"{ctx.DisplayName} ({ctx.Host})"), _theme, isError: true);
             return (false, null, null);
@@ -3901,7 +3901,7 @@ public sealed class MainWindow : Window
             string srcPreview = string.Join("\n", targets.Take(6).Select(t => $"  • {t.LocalPath}"));
             if (targets.Count > 6) srcPreview += "\n" + T("msg.upload_confirm_more", targets.Count - 6);
             string countNote = previewJobCount.HasValue && previewTotalBytes.HasValue ? T("protect.strict_count_previewed", previewJobCount.Value, ThemePalette.FormatBytes(previewTotalBytes.Value)) : T("protect.strict_count_unscanned");
-            string backupState = backupCfg is { Enabled: true } ? T("msg.upload_confirm_backup_on", backupCfg.BackupRootDir) : T("protect.backup_off_warn");
+            string backupState = backupCfg != null && !string.IsNullOrWhiteSpace(backupCfg.RootDirectory) ? T("msg.upload_confirm_backup_on", backupCfg.RootDirectory) : T("protect.backup_off_warn");
             string body = T("protect.strict_upload_body", envLabel, ctx.DisplayName, ctx.Host, ctx.Encryption.ToString(), ctx.Port, ctx.User, T(ServerProtectionHelper.GetProtectionLevelLocalizationKey(ctx.ProtectionLevel)), targets.Count, srcPreview, targetRemoteDir, countNote, backupState);
             return await DesktopDialogs.ShowStrictUploadConfirmDialogAsync(this, T("protect.strict_upload_title", envLabel), $"⚠ {T("protect.strict_upload_title", envLabel)} — {ctx.DisplayName} ({ctx.Host})", body, T("protect.strict_upload_btn", envLabel), ctx.AccentColorHex, _theme);
         }

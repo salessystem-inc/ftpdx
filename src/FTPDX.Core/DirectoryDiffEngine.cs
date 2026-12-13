@@ -168,20 +168,22 @@ public static class DirectoryDiffEngine
             }
             else
             {
-                if (localList!.Count > 1 || remoteList!.Count > 1)
+                var lList = localList!;
+                var rList = remoteList!;
+                if (lList.Count > 1 || rList.Count > 1)
                 {
                     res = new FileDiffItemResult(
-                        localList[0].Name,
+                        lList[0].Name,
                         FileDiffStatus.Incomparable,
-                        localList[0],
-                        remoteList[0],
+                        lList[0],
+                        rList[0],
                         "case_collision_ambiguous");
                     incomparable++;
                 }
                 else
                 {
-                    var l = localList[0];
-                    var r = remoteList[0];
+                    var l = lList[0];
+                    var r = rList[0];
                     res = CompareSinglePair(l, r, tolSec);
                     switch (res.Status)
                     {

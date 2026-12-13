@@ -4813,7 +4813,7 @@ public class FtpTransferEngine : IAsyncDisposable
                 throw new NonRetryableTransferException(SafeUploadOutcome.RecoveryRequired, $"作業フォルダ保護設定によりアップロードをブロックしました: {wsCheck.ReasonSummary}");
             if (ctx.RequireUploadBackupOnOverwrite)
             {
-                if (backupConfig == null || !backupConfig.Enabled || string.IsNullOrWhiteSpace(backupConfig.BackupRootDir))
+                if (backupConfig == null || string.IsNullOrWhiteSpace(backupConfig.RootDirectory))
                     throw new NonRetryableTransferException(SafeUploadOutcome.RecoveryRequired, $"この接続先 ({ctx.DisplayName}) では上書き時の自動バックアップが必須に設定されています。PC 側自動バックアップを有効にし、有効な保存先フォルダを指定してから実行してください。");
                 if (!backupConfig.AbortOnBackupFailure)
                     throw new NonRetryableTransferException(SafeUploadOutcome.RecoveryRequired, $"この接続先 ({ctx.DisplayName}) ではバックアップ失敗時の安全な転送中断が必須です。");

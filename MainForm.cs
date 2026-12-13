@@ -8401,7 +8401,7 @@ public class MainForm : Form
             return false;
         }
         if (!TryPrepareUploadBackupConfig(out backupConfig)) return false;
-        if (ctx != null && ctx.RequireUploadBackupOnOverwrite && (backupConfig == null || !backupConfig.Enabled || string.IsNullOrWhiteSpace(backupConfig.BackupRootDir)))
+        if (ctx != null && ctx.RequireUploadBackupOnOverwrite && (backupConfig == null || string.IsNullOrWhiteSpace(backupConfig.RootDirectory)))
         {
             MessageBox.Show(this, T("protect.backup_required_block", $"{ctx.DisplayName} ({ctx.Host})"), "FTPDX", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             return false;
@@ -8440,7 +8440,7 @@ public class MainForm : Form
         string srcPreview = string.Join(Environment.NewLine, localTargets.Take(6).Select(t => $"  • {t.LocalPath}"));
         if (localTargets.Length > 6) srcPreview += Environment.NewLine + T("msg.upload_confirm_more", localTargets.Length - 6);
         string countNote = previewJobCount.HasValue && previewTotalBytes.HasValue ? T("protect.strict_count_previewed", previewJobCount.Value, FormatBytes(previewTotalBytes.Value)) : T("protect.strict_count_unscanned");
-        string backupStateText = backupConfig is { Enabled: true } ? T("msg.upload_confirm_backup_on", backupConfig.BackupRootDir) : T("protect.backup_off_warn");
+        string backupStateText = backupConfig != null && !string.IsNullOrWhiteSpace(backupConfig.RootDirectory) ? T("msg.upload_confirm_backup_on", backupConfig.RootDirectory) : T("protect.backup_off_warn");
         string body = T("protect.strict_upload_body", envLabel, ctx.DisplayName, ctx.Host, ctx.Encryption.ToString(), ctx.Port, ctx.User, T(ServerProtectionHelper.GetProtectionLevelLocalizationKey(ctx.ProtectionLevel)), localTargets.Length, srcPreview, targetRemoteDir, countNote, backupStateText);
 
         using var dlg = new Form { Text = T("protect.strict_upload_title", envLabel), AutoScaleMode = AutoScaleMode.Dpi, ClientSize = new Size(620, 440), MinimumSize = new Size(520, 380), FormBorderStyle = FormBorderStyle.FixedDialog, StartPosition = FormStartPosition.CenterParent, MaximizeBox = false, MinimizeBox = false, BackColor = _theme.BgPanel, ForeColor = _theme.TextPrimary, Font = Font, Padding = new Padding(14) };

@@ -13266,7 +13266,7 @@ public sealed class PlatformServicesTests : IDisposable
             v130Bm.Password = "TestPass#1234";
 
             string iniPath = Path.Combine(legacyDir, "v130_export.ini");
-            var exp = FfftpIniMigrator.ExportToIni(new List<FtpBookmark> { v130Bm }, iniPath, includePasswords: true, exportMasterPassword: "StrongMaster#2026");
+            var exp = FfftpIniMigrator.ExportToIni(iniPath, new List<FtpBookmark> { v130Bm }, includePasswords: true, masterPassword: "StrongMaster#2026");
             Assert.Equal(1, exp.ExportedCount);
 
             var imp = FfftpIniMigrator.ImportFromIni(iniPath, "StrongMaster#2026");
