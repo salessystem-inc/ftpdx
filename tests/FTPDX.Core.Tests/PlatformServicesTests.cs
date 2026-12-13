@@ -9044,6 +9044,7 @@ public sealed class PlatformServicesTests : IDisposable
         Assert.Equal(0, deleteOldCalls); // Old A MUST also be preserved!
 
         // Case 2: Shorter concurrent file D (10B, content differs -> VerifyPublishedMatchesLocalPrefixAsync returns false) -> ALSO preserved untouched!
+        const string shorterRemotePath = "/index_shorter_d.html";
         bool staged2 = false;
         bool quarantinedMain2 = false;
         int deleteOldCalls2 = 0;
@@ -9059,8 +9060,8 @@ public sealed class PlatformServicesTests : IDisposable
             VerifyPublishedMatchesLocalPrefixAsync = (_, _, _, _) => Task.FromResult<bool?>(false), // Different content!
             RenameAsync = (src, dst, _) =>
             {
-                if (src == "/index.html" && dst.Contains(".ftpdxold", StringComparison.Ordinal)) staged2 = true;
-                else if (src == "/index.html" && dst.Contains(".ftpdxtmp", StringComparison.Ordinal)) quarantinedMain2 = true;
+                if (src == shorterRemotePath && dst.Contains(".ftpdxold", StringComparison.Ordinal)) staged2 = true;
+                else if (src == shorterRemotePath && dst.Contains(".ftpdxtmp", StringComparison.Ordinal)) quarantinedMain2 = true;
                 return Task.CompletedTask;
             },
             VerifyDirectSwapOutcomeAsync = (_, _, _) => Task.FromResult((false, true)),
@@ -9074,9 +9075,11 @@ public sealed class PlatformServicesTests : IDisposable
             VerifyLocalBackupStillIntactBeforeSwap = () => true
         };
 
-        await Assert.ThrowsAsync<NonRetryableTransferException>(async () =>
+        var ex2 = await Assert.ThrowsAsync<NonRetryableTransferException>(async () =>
             await FtpTransferEngine.ExecuteSafeUploadCoreAsync(
-                conn, "sess-v126-p101-2", localSrc, "/index.html", 15L, opsShorterD, null, _ => { }, CancellationToken.None));
+                conn, "sess-v126-p101-2", localSrc, shorterRemotePath, 15L, opsShorterD, null, _ => { }, CancellationToken.None));
+        Assert.Equal(SafeUploadOutcome.CommitStateUnknown, ex2.Outcome);
+        Assert.True(staged2);
         Assert.False(quarantinedMain2);
         Assert.Equal(0, deleteOldCalls2);
     }
@@ -9172,6 +9175,7 @@ public sealed class PlatformServicesTests : IDisposable
 
         foreach (long negCode in new[] { -1L, -2L })
         {
+            string remoteTarget = $"/index_neg_{Math.Abs(negCode)}.html";
             bool staged = false;
             bool renamedMainAfterSwap = false;
             int deleteOldCalls = 0;
@@ -9187,8 +9191,8 @@ public sealed class PlatformServicesTests : IDisposable
                 VerifyPublishedMainSizeAsync = (_, _) => Task.FromResult(negCode),
                 RenameAsync = (src, dst, _) =>
                 {
-                    if (src == "/index.html" && dst.Contains(".ftpdxold", StringComparison.Ordinal)) staged = true;
-                    else if (src == "/index.html" && dst.Contains(".ftpdxtmp", StringComparison.Ordinal)) renamedMainAfterSwap = true;
+                    if (src == remoteTarget && dst.Contains(".ftpdxold", StringComparison.Ordinal)) staged = true;
+                    else if (src == remoteTarget && dst.Contains(".ftpdxtmp", StringComparison.Ordinal)) renamedMainAfterSwap = true;
                     return Task.CompletedTask;
                 },
                 VerifyDirectSwapOutcomeAsync = (_, _, _) => Task.FromResult((false, true)),
@@ -9204,9 +9208,10 @@ public sealed class PlatformServicesTests : IDisposable
 
             var ex = await Assert.ThrowsAsync<NonRetryableTransferException>(async () =>
                 await FtpTransferEngine.ExecuteSafeUploadCoreAsync(
-                    conn, $"sess-v126-p201-{negCode}", localSrc, "/index.html", 15L, ops, null, _ => { }, CancellationToken.None));
+                    conn, $"sess-v126-p201-{negCode}", localSrc, remoteTarget, 15L, ops, null, _ => { }, CancellationToken.None));
 
             Assert.Equal(SafeUploadOutcome.CommitStateUnknown, ex.Outcome);
+            Assert.True(staged);
             Assert.False(renamedMainAfterSwap);
             Assert.Equal(0, deleteOldCalls);
         }
