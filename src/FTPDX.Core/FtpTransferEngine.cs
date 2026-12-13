@@ -6470,7 +6470,8 @@ public class FtpTransferEngine : IAsyncDisposable
         //    実ファイル格納先 (files/ 配下) の利用者 manifest.json (PWA 用等) と誤認しないよう、
         //    上位の "files" 境界の親ディレクトリ群をすべて収集し、実在かつ正当な FTPDX 管理用 manifest.json のみを候補とする。
         var filesAncestors = new List<string>();
-        var visitedDirs = new HashSet<string>(pathCmp);
+        var pathComparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+        var visitedDirs = new HashSet<string>(pathComparer);
         string? cur = backupDir;
         while (!string.IsNullOrEmpty(cur) && visitedDirs.Add(cur))
         {
