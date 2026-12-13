@@ -1,3 +1,18 @@
+## [v1.2.9] - 2026-12-13 (v1.2.8 徹底レビュー P1 1件＋P2 2件 全 3 件修正: v3→v4→v5 段階移行時のバックアップ保護徹底、最下層 SIZE/LIST・SHA-256 からの一時障害状態一貫伝播、自動復旧バックアップ再取得後の manifest.json 厳密原子更新)
+
+### Security & Critical Fixes (P1: 全 1 件完了)
+- **【P1-01】v1.2.7 (`SchemaVersion=4`) を経由した旧形式ジャーナル (`v3 → v4 → v5`) の段階的移行でバックアップ保護が無効化される問題を解消 (`src/FTPDX.Core/UploadRecoveryJournal.cs`)**:
+  - v1.2.7 の旧形式移行では不明なバックアップ要否が `LocalBackupRequired = false` で記録されていたため、`ConvertV4ToCurrent()` で確実にバックアップ対象外と証明できる `PathOperationLock` のみを `NotRequired` とし、`LocalBackupRequired == false` を含む未解決アップロードエントリは保守的に **`LocalBackupRequirement.Unknown`** として移行するよう修正（旧版の自動削除を防止し `ManualReviewRequired` で保護）。
+
+### Fixed & Improved (P2: 全 2 件完了)
+- **【P2-01】メタデータ取得の最下層（`SIZE`→`LIST` フォールバックおよび `HASH`/`XSHA256` 複数試行）で一時的通信障害 (`TransientError`) の情報が失われる問題を解消 (`src/FTPDX.Core/RemoteStorageClients.cs`, `src/FTPDX.Core/FtpTransferEngine.cs`)**:
+  - `FtpTransferEngine.ProbeFileSizeWithListFallbackCoreAsync()` および `IRemoteStorageClient.ProbeFileSizeWithListFallbackAsync()` を新設し、`ReadLiveOverwriteMetadataAsync()` が例外を握りつぶす `TryGetVerifiedRemoteFileSizeAsync()` ではなく構造化 4 状態プローブを直接使用するよう統一。
+  - `FtpRemoteStorageClient.ProbeFtpSha256CoreAsync()` を新設し、RFC `HASH` と `XSHA256` の複数試行中に発生した `TransientError`（`IOException` / `TimeoutException` / `450` / `421` 等）が後続コマンドの `502` (`Unsupported`) で上書き消失しないよう構造化伝播を徹底（両方式とも明確に `Unsupported` な場合のみキャッシュ）。
+- **【P2-02】自動復旧で PC バックアップをサーバー旧版から再取得した後に `manifest.json` が更新されない問題を解消 (`src/FTPDX.Core/FtpTransferEngine.cs`)**:
+  - `ResolveBackupManifestLocationForRecovery()` および `UpdateBackupManifestAfterAutoRecoveryStrict()` を新設。`TryRecoverLocalBackupFromServerOldDuringAutoRecoveryAsync()` で元の期待 SHA-256 と一致するファイルを取得した直後に、既存の他エントリを保持したまま対象エントリの `relativeBackupPath`・`originalSize`・`sha256`・`recoveredByAutoRecovery` を原子的（一時ファイル→`File.Move`）に更新して再読込照合。
+  - マニフェスト更新・照合に失敗した場合は復元失敗 (`Failed`) として扱い、サーバー上の旧退避ファイルを削除せず `ManualReviewRequired` で保護。
+- **【自動回帰テスト拡充】`v3 → v4 → v5` 段階移行＋旧版保護、`SIZE`/`LIST` フォールバック一時障害伝播、`HASH`/`XSHA256` 一時障害伝播＆キャッシュ整合、自動再取得後の `manifest.json` 整合、マニフェスト更新失敗時の旧版保護、およびメタデータ切替整合の 6 件の `[Fact]` テストを追加（計 538 実行ケース：3 OS Core 501 ケース ＋ Windows 37 ケース）**。
+
 ## [v1.2.8] - 2026-12-13 (v1.2.7 徹底レビュー P1 2件＋P2 2件＋実関数結合テスト拡充: バックアップ要否 3 状態化＆SchemaVersion 5 移行、自動復旧再取得の 3 状態判定＆SHA-256 不一致時旧版保護、新規アップロードの不要な保留解消、メタデータ取得 4 状態分離＆非対応警告表示)
 
 ### Security & Critical Fixes (P1: 全 2 件完了)

@@ -1,3 +1,13 @@
+## [v1.2.9] - 2026-12-13 (All v1.2.8 Review Fixes — P1-01 + P2-01 + P2-02: Conservative V3->V4->V5 Staged Migration, End-to-End Structured Metadata Probe Propagation & Strict Auto-Recovery manifest.json Synchronization)
+
+### Security & Critical Fixes (P1)
+- **[P1-01] Preserved backup protection across staged `v3 -> v4 -> v5` journal migrations (`UploadRecoveryJournal.cs`)**: Updated `ConvertV4ToCurrent()` so only `PathOperationLock` maps to `NotRequired`; upload entries with `LocalBackupRequired == false` in SchemaVersion 4 (which could have been migrated from SchemaVersion 3 by v1.2.7) now conservatively map to `LocalBackupRequirement.Unknown`, preventing automatic deletion of server old versions.
+
+### Fixed & Improved (P2)
+- **[P2-01] Eliminated transient-error loss across lower-level SIZE/LIST and HASH/XSHA256 metadata probes (`RemoteStorageClients.cs`, `FtpTransferEngine.cs`)**: Added `FtpTransferEngine.ProbeFileSizeWithListFallbackCoreAsync()`, `IRemoteStorageClient.ProbeFileSizeWithListFallbackAsync()`, and `FtpRemoteStorageClient.ProbeFtpSha256CoreAsync()` so `TransientError` from any probe step is never masked by a subsequent `502` (`Unsupported`) reply or swallowed catch block.
+- **[P2-02] Synchronized `manifest.json` atomically after auto-recovery PC backup restoration (`FtpTransferEngine.cs`)**: Added `ResolveBackupManifestLocationForRecovery()` and `UpdateBackupManifestAfterAutoRecoveryStrict()` inside `TryRecoverLocalBackupFromServerOldDuringAutoRecoveryAsync()`, updating `relativeBackupPath`, `originalSize`, `sha256`, and `recoveredByAutoRecovery` while preserving sibling entries — and failing closed (preserving server `OldRemotePath` under `ManualReviewRequired`) if manifest update or verification fails.
+- **[Tests]** Added 6 `[Fact]` tests covering `v3->v4->v5` staged migration, SIZE/LIST transient propagation, HASH/XSHA256 transient propagation & caching, manifest synchronization, manifest-failure old-file protection, and fallback status consistency (538 total cases: 501 Core on 3 OSes + 37 Windows).
+
 ## [v1.2.8] - 2026-12-13 (All v1.2.7 Review Fixes — P1-01, P1-02, P2-01, P2-02 + Real-Function Auto-Recovery Tests: 3-State Backup Requirement & SchemaVersion 5, 3-State Backup Recovery Outcome, New-Upload Backup Separation, 4-State Metadata Probe & Explicit Warning)
 
 ### Security & Critical Fixes (P1: All 2 Resolved)

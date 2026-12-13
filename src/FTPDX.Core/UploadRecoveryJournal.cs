@@ -1292,11 +1292,17 @@ internal static class UploadRecoveryJournal
         OwnerSessionId = old.OwnerSessionId,
         UpdatedAtUtc = old.UpdatedAtUtc,
         Note = old.Note,
-        LocalBackupRequirement = old.LocalBackupRequired
-            ? ((!string.IsNullOrWhiteSpace(old.LocalBackupPath) || !string.IsNullOrWhiteSpace(old.LocalBackupSha256))
+        // P1-01 (v1.2.9): v1.2.7 (SchemaVersion=4) は v1.2.6 以前の V3 エントリを LocalBackupRequired=false として
+        // 移行していたため、V4 の false を「バックアップ不要 (NotRequired)」と断定できない。
+        // 確実にバックアップ対象外と証明できる PathOperationLock のみ NotRequired とし、
+        // それ以外の未解決アップロードエントリで Required (パス＋SHA-256 記録済み) と確定できないものはすべて Unknown として旧版を保護する。
+        LocalBackupRequirement = old.State == UploadJournalState.PathOperationLock
+            ? LocalBackupRequirement.NotRequired
+            : (old.LocalBackupRequired &&
+               !string.IsNullOrWhiteSpace(old.LocalBackupPath) &&
+               !string.IsNullOrWhiteSpace(old.LocalBackupSha256)
                 ? LocalBackupRequirement.Required
-                : LocalBackupRequirement.Unknown)
-            : LocalBackupRequirement.NotRequired,
+                : LocalBackupRequirement.Unknown),
         LocalBackupPath = old.LocalBackupPath ?? "",
         LocalBackupSha256 = old.LocalBackupSha256 ?? "",
         LocalBackupSize = old.LocalBackupSize

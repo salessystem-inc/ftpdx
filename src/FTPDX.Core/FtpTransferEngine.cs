@@ -10,6 +10,7 @@ using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Threading.Channels;
 using System.Threading.Tasks;
 using FluentFTP;
@@ -6272,6 +6273,190 @@ public class FtpTransferEngine : IAsyncDisposable
     /// 保存先ディレクトリが不明・リパースポイント検出・サイズ不一致等の場合は一切上書きせず false を返し、
     /// 呼び出し元でサーバー上の旧版を ManualReviewRequired として保護する。
     /// </summary>
+    /// <summary>
+    /// P2-02 (v1.2.9): PC 側バックアップファイルのパスから、対応するスナップショットディレクトリと manifest.json のパスを特定する。
+    /// </summary>
+    internal static (string SnapshotDir, string ManifestPath) ResolveBackupManifestLocationForRecovery(string localBackupPath)
+    {
+        string backupDir = Path.GetDirectoryName(Path.GetFullPath(localBackupPath)) ?? "";
+        if (string.IsNullOrWhiteSpace(backupDir))
+        {
+            throw new IOException($"バックアップ保存先フォルダを特定できません: {localBackupPath}");
+        }
+
+        // 1) 既存の manifest.json を上位階層へ向かって探索（最大 16 階層）
+        string? cur = backupDir;
+        for (int depth = 0; depth < 16 && !string.IsNullOrEmpty(cur); depth++)
+        {
+            string candidate = Path.Combine(cur, "manifest.json");
+            if (File.Exists(candidate))
+            {
+                return (cur, candidate);
+            }
+            cur = Path.GetDirectoryName(cur);
+        }
+
+        // 2) 標準スナップショット構成 ({snapshotDir}/files/...) の files フォルダ親を特定
+        cur = backupDir;
+        for (int depth = 0; depth < 16 && !string.IsNullOrEmpty(cur); depth++)
+        {
+            if (string.Equals(Path.GetFileName(cur), "files", StringComparison.OrdinalIgnoreCase))
+            {
+                string? snapParent = Path.GetDirectoryName(cur);
+                if (!string.IsNullOrWhiteSpace(snapParent))
+                {
+                    return (snapParent, Path.Combine(snapParent, "manifest.json"));
+                }
+            }
+            cur = Path.GetDirectoryName(cur);
+        }
+
+        // 3) フラット構成フォールバック
+        return (backupDir, Path.Combine(backupDir, "manifest.json"));
+    }
+
+    /// <summary>
+    /// P2-02 (v1.2.9): 自動復旧で PC 側バックアップを再取得・SHA-256 検証した直後に、
+    /// 対応する manifest.json の参照先 (relativeBackupPath)・サイズ・SHA-256 を原子的かつ厳密に更新・検証する。
+    /// 更新または検証に失敗した場合は例外を送出し、呼び出し元でサーバー旧版を保護する。
+    /// </summary>
+    internal static string UpdateBackupManifestAfterAutoRecoveryStrict(
+        string originalBackupPath,
+        UploadJournalEntry entry,
+        FtpConnectionInfo info,
+        string recoveredLocalPath,
+        string persistedSha,
+        long downloadedSz)
+    {
+        var (snapshotDir, manifestPath) = ResolveBackupManifestLocationForRecovery(originalBackupPath);
+        Directory.CreateDirectory(snapshotDir);
+        ValidateNoReparsePointFromRoot(snapshotDir);
+        ValidateNoReparsePointInPathHierarchy(snapshotDir, recoveredLocalPath);
+
+        if (Directory.Exists(manifestPath))
+        {
+            throw new IOException($"manifest.json のパスに同名ディレクトリが存在するため更新できません: {manifestPath}");
+        }
+        if (File.Exists(manifestPath))
+        {
+            ValidateNoReparsePointInPathHierarchy(snapshotDir, manifestPath);
+        }
+
+        string newRelPath = Path.GetRelativePath(snapshotDir, recoveredLocalPath).Replace('\\', '/');
+        string recoveredAtUtc = DateTime.UtcNow.ToString("O");
+        string canonicalRemote = entry.RemotePath;
+        string virtualRemote = TryToVirtualRemotePath(info, entry.RemotePath, out var vPath) ? vPath : entry.RemotePath;
+
+        JsonObject rootObj;
+        JsonArray entriesArr;
+
+        if (File.Exists(manifestPath))
+        {
+            string existingJson = File.ReadAllText(manifestPath, Encoding.UTF8);
+            var parsed = JsonNode.Parse(existingJson) as JsonObject;
+            if (parsed == null)
+            {
+                throw new IOException($"既存のバックアップマニフェスト (manifest.json) の形式が不正です: {manifestPath}");
+            }
+            rootObj = parsed;
+            if (rootObj["entries"] is JsonArray existingArr)
+            {
+                entriesArr = existingArr;
+            }
+            else
+            {
+                throw new IOException($"既存のバックアップマニフェスト (manifest.json) に entries 配列が存在しません: {manifestPath}");
+            }
+        }
+        else
+        {
+            entriesArr = new JsonArray();
+            rootObj = new JsonObject
+            {
+                ["schemaVersion"] = 2,
+                ["createdAtUtc"] = recoveredAtUtc,
+                ["host"] = info.Host,
+                ["port"] = info.Port,
+                ["user"] = info.User,
+                ["encryption"] = info.Encryption.ToString(),
+                ["siteLabel"] = info.Host,
+                ["remoteBaseDir"] = "/",
+                ["filesSubdirectory"] = "files",
+                ["entryCount"] = 0,
+                ["entries"] = entriesArr
+            };
+        }
+
+        JsonObject? matchedEntry = null;
+        foreach (var node in entriesArr)
+        {
+            if (node is JsonObject obj)
+            {
+                string rp = obj["remotePath"]?.GetValue<string>() ?? "";
+                if (string.Equals(rp, canonicalRemote, StringComparison.Ordinal) ||
+                    string.Equals(rp, virtualRemote, StringComparison.Ordinal))
+                {
+                    matchedEntry = obj;
+                    break;
+                }
+            }
+        }
+
+        if (matchedEntry != null)
+        {
+            matchedEntry["relativeBackupPath"] = newRelPath;
+            matchedEntry["originalSize"] = downloadedSz;
+            matchedEntry["sha256"] = persistedSha;
+            matchedEntry["wasRebackedUpBeforeUpload"] = true;
+            matchedEntry["recoveredByAutoRecovery"] = true;
+            matchedEntry["recoveredAtUtc"] = recoveredAtUtc;
+        }
+        else
+        {
+            entriesArr.Add(new JsonObject
+            {
+                ["remotePath"] = virtualRemote,
+                ["relativeBackupPath"] = newRelPath,
+                ["originalSize"] = downloadedSz,
+                ["remoteModifiedUtc"] = "",
+                ["sha256"] = persistedSha,
+                ["renamedForWindows"] = true,
+                ["wasRebackedUpBeforeUpload"] = true,
+                ["recoveredByAutoRecovery"] = true,
+                ["recoveredAtUtc"] = recoveredAtUtc
+            });
+        }
+
+        rootObj["entryCount"] = entriesArr.Count;
+        rootObj["updatedAtUtc"] = recoveredAtUtc;
+
+        string serialized = rootObj.ToJsonString(new JsonSerializerOptions { WriteIndented = true });
+        string tmpManifest = BuildIndependentLocalTempPath(manifestPath);
+        try
+        {
+            File.WriteAllText(tmpManifest, serialized, new UTF8Encoding(false));
+            File.Move(tmpManifest, manifestPath, overwrite: true);
+
+            // 永続保存後の整合再検証
+            string verifyJson = File.ReadAllText(manifestPath, Encoding.UTF8);
+            var verifyRoot = JsonNode.Parse(verifyJson) as JsonObject;
+            if (verifyRoot?["entries"] is not JsonArray verifyArr ||
+                !verifyArr.Any(n =>
+                    n is JsonObject o &&
+                    string.Equals(o["relativeBackupPath"]?.GetValue<string>(), newRelPath, StringComparison.Ordinal) &&
+                    string.Equals(o["sha256"]?.GetValue<string>(), persistedSha, StringComparison.OrdinalIgnoreCase)))
+            {
+                throw new IOException($"更新後のバックアップマニフェスト (manifest.json) の再読込照合に失敗しました: {manifestPath}");
+            }
+            return manifestPath;
+        }
+        catch
+        {
+            TryDeleteFile(tmpManifest);
+            throw;
+        }
+    }
+
     internal static async Task<LocalBackupRecoveryResult> TryRecoverLocalBackupFromServerOldDuringAutoRecoveryAsync(
         IRemoteStorageClient client,
         FtpConnectionInfo info,
@@ -6357,10 +6542,16 @@ public class FtpTransferEngine : IAsyncDisposable
                 return new LocalBackupRecoveryResult(LocalBackupRecoveryStatus.Failed, Detail: "復元後ファイルの SHA-256 再検証に失敗しました。");
             }
 
+            // P2-02 (v1.2.9): manifest.json の参照先・SHA-256 更新と再読込照合に成功した後にのみ、
+            // 復旧ジャーナルの LocalBackupPath 更新と MatchedOriginal 返却を行う（マニフェスト更新失敗時はサーバー旧版を保護する）。
+            string originalBackupPath = entry.LocalBackupPath;
+            string updatedManifestPath = UpdateBackupManifestAfterAutoRecoveryStrict(
+                originalBackupPath, entry, info, destPath, persistedSha, downloadedSz);
+
             entry.LocalBackupPath = destPath;
             entry.LocalBackupSize = downloadedSz;
             UploadRecoveryJournal.UpsertStrict(entry);
-            log($"[自動復旧・PCバックアップ再取得完了] サーバー旧版 ({entry.OldRemotePath}) から元の SHA-256 一致を確認して復元しました ({downloadedSz:N0} B): {destPath}");
+            log($"[自動復旧・PCバックアップ再取得完了] サーバー旧版 ({entry.OldRemotePath}) から元の SHA-256 一致を確認し manifest.json ({updatedManifestPath}) も更新しました ({downloadedSz:N0} B): {destPath}");
             return new LocalBackupRecoveryResult(
                 LocalBackupRecoveryStatus.MatchedOriginal,
                 PreservedLocalPath: destPath,
@@ -11414,7 +11605,7 @@ public class FtpTransferEngine : IAsyncDisposable
         }
     }
 
-    private static async Task<(FtpListItem[] Items, bool UsedPlainListFallback)> GetFtpListingForExistenceCheckAsync(
+    internal static async Task<(FtpListItem[] Items, bool UsedPlainListFallback)> GetFtpListingForExistenceCheckAsync(
         AsyncFtpClient client,
         string parentDir,
         bool supportsMlst,
@@ -12301,6 +12492,64 @@ public class FtpTransferEngine : IAsyncDisposable
         bool isManagedInternalTempFile,
         CancellationToken ct)
         => client.VerifyFileKindAndSizeAsync(remoteDir, remotePath, isManagedInternalTempFile, ct);
+
+    /// <summary>
+    /// P2-01 (v1.2.9): SIZE とディレクトリ一覧フォールバックを一貫した 4 状態 (Succeeded / Unsupported / TransientError / Unknown) で
+    /// 集約する構造化サイズプローブコア。
+    /// ・SIZE またはフォールバック一覧のどちらかで一時的通信障害 (TransientError) が発生した場合は、
+    ///   もう一方の Unsupported で上書きせず確実に TransientError を上位へ伝播する。
+    /// </summary>
+    internal static async Task<(long Size, RemoteMetadataProbeStatus Status)> ProbeFileSizeWithListFallbackCoreAsync(
+        Func<CancellationToken, Task<(long Size, RemoteMetadataProbeStatus Status)>> probeSizeAsync,
+        Func<CancellationToken, Task<FtpListItem[]>> listParentDirAsync,
+        string leafName,
+        CancellationToken ct)
+    {
+        var (sz, szStatus) = await probeSizeAsync(ct);
+        if (szStatus == RemoteMetadataProbeStatus.Succeeded && sz >= 0)
+        {
+            return (sz, RemoteMetadataProbeStatus.Succeeded);
+        }
+
+        try
+        {
+            var listing = await listParentDirAsync(ct);
+            var exact = listing?.FirstOrDefault(x => x != null && string.Equals(x.Name, leafName, StringComparison.Ordinal));
+            if (exact != null && exact.Type == FtpObjectType.File)
+            {
+                if (exact.Size >= 0)
+                {
+                    return (exact.Size, RemoteMetadataProbeStatus.Succeeded);
+                }
+                // 通常ファイルは一覧で見つかったが一覧自体がサイズを含まない場合：SIZE の状態を維持（TransientError はそのまま伝播）
+                return (-1L, szStatus == RemoteMetadataProbeStatus.TransientError
+                    ? RemoteMetadataProbeStatus.TransientError
+                    : (szStatus == RemoteMetadataProbeStatus.Unsupported
+                        ? RemoteMetadataProbeStatus.Unsupported
+                        : RemoteMetadataProbeStatus.Unknown));
+            }
+            return (-1L, szStatus == RemoteMetadataProbeStatus.TransientError
+                ? RemoteMetadataProbeStatus.TransientError
+                : RemoteMetadataProbeStatus.Unknown);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception listEx)
+        {
+            var listStatus = ClassifyMetadataProbeException(listEx);
+            if (szStatus == RemoteMetadataProbeStatus.TransientError || listStatus == RemoteMetadataProbeStatus.TransientError)
+            {
+                return (-1L, RemoteMetadataProbeStatus.TransientError);
+            }
+            if (szStatus == RemoteMetadataProbeStatus.Unsupported && listStatus == RemoteMetadataProbeStatus.Unsupported)
+            {
+                return (-1L, RemoteMetadataProbeStatus.Unsupported);
+            }
+            return (-1L, RemoteMetadataProbeStatus.Unknown);
+        }
+    }
 
     internal static async Task<long> VerifyRemoteFileKindAndSizeFtpAsync(
         AsyncFtpClient client,
@@ -15186,30 +15435,9 @@ public class FtpTransferEngine : IAsyncDisposable
 
                     async Task<RemoteOverwriteMetadataSnapshot> ReadLiveOverwriteMetadataAsync(IRemoteStorageClient c, CancellationToken tok)
                     {
-                        var (sz, szStatus) = await c.ProbeFileSizeWithStatusAsync(job.RemotePath, tok);
-                        // P2-01 (v1.2.7) / P2-02 (v1.2.8): SIZE 非対応の旧式 FTP サーバーでは、ディレクトリ一覧経由のサイズ取得へフォールバックする
-                        if (szStatus != RemoteMetadataProbeStatus.Succeeded)
-                        {
-                            try
-                            {
-                                long listVerifiedSz = await TryGetVerifiedRemoteFileSizeAsync(c, job.RemotePath, tok);
-                                if (listVerifiedSz >= 0)
-                                {
-                                    sz = listVerifiedSz;
-                                    szStatus = RemoteMetadataProbeStatus.Succeeded;
-                                }
-                            }
-                            catch (OperationCanceledException) when (tok.IsCancellationRequested) { throw; }
-                            catch (Exception listEx)
-                            {
-                                var listSt = ClassifyMetadataProbeException(listEx);
-                                if (listSt == RemoteMetadataProbeStatus.TransientError)
-                                {
-                                    szStatus = RemoteMetadataProbeStatus.TransientError;
-                                }
-                            }
-                        }
-
+                        // P2-01 (v1.2.9): 最下層の SIZE / LIST フォールバック・MDTM・SHA-256 すべてから構造化 4 状態を一貫取得し、
+                        // 途中の通信障害 (TransientError) が絶対に失われないようにする。
+                        var (sz, szStatus) = await c.ProbeFileSizeWithListFallbackAsync(job.RemotePath, tok);
                         var (mod, modStatus) = await c.ProbeModifiedTimeUtcWithStatusAsync(job.RemotePath, tok);
                         var (sha, shaStatus) = await c.ProbeRemoteFileSha256WithStatusAsync(job.RemotePath, tok);
                         return new RemoteOverwriteMetadataSnapshot(sz, szStatus, mod, modStatus, sha, shaStatus);

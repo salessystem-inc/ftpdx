@@ -388,6 +388,8 @@ internal interface IRemoteStorageClient : IAsyncDisposable
             return (-1L, FtpTransferEngine.ClassifyMetadataProbeException(ex));
         }
     }
+    Task<(long Size, RemoteMetadataProbeStatus Status)> ProbeFileSizeWithListFallbackAsync(string remotePath, CancellationToken ct)
+        => ProbeFileSizeWithStatusAsync(remotePath, ct);
     async Task<(DateTime ModifiedUtc, RemoteMetadataProbeStatus Status)> ProbeModifiedTimeUtcWithStatusAsync(string remotePath, CancellationToken ct)
     {
         try
@@ -1045,7 +1047,7 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
         }
     }
 
-    private enum FtpRemoteSha256Support
+    internal enum FtpRemoteSha256Support
     {
         Unknown = 0,
         RfcHashSha256 = 1,
@@ -1927,6 +1929,29 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
         }
     }
 
+    public Task<(long Size, RemoteMetadataProbeStatus Status)> ProbeFileSizeWithListFallbackAsync(string remotePath, CancellationToken ct)
+    {
+        string exact;
+        try { exact = FtpTransferEngine.ValidateExactRemotePath(remotePath); }
+        catch { return Task.FromResult((-1L, RemoteMetadataProbeStatus.Unknown)); }
+
+        int slash = exact.LastIndexOf('/');
+        string parentDir = slash > 0 ? exact[..slash] : "/";
+        string leafName = slash >= 0 ? exact[(slash + 1)..] : exact;
+        bool supportsMlst = false;
+        try { supportsMlst = InnerClient.HasFeature(FtpCapability.MLST); } catch { }
+
+        return FtpTransferEngine.ProbeFileSizeWithListFallbackCoreAsync(
+            token => ProbeFileSizeWithStatusAsync(exact, token),
+            async token =>
+            {
+                var (items, _) = await FtpTransferEngine.GetFtpListingForExistenceCheckAsync(InnerClient, parentDir, supportsMlst, token);
+                return items;
+            },
+            leafName,
+            ct);
+    }
+
     public async Task<DateTime> GetModifiedTimeUtcAsync(string remotePath, CancellationToken ct)
         => FtpTransferEngine.NormalizeFtpMdtmToUtc(await InnerClient.GetModifiedTime(remotePath, ct));
 
@@ -2035,104 +2060,130 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
     }
 
     /// <summary>
-    /// P2-04 (v1.2.1): サーバー側でファイルの SHA-256 チェックサム（HASH SHA-256 または XSHA256）を
-    /// 制御チャネル経由で取得する。非対応サーバーでは一度だけ判定して以降キャッシュし、null を返す。
+    /// P2-04 (v1.2.1) / P2-01 (v1.2.9): サーバー側 SHA-256 照会 (RFC HASH SHA-256 / XSHA256) の構造化コア。
+    /// ・複数コマンドの試行途中で一時的な通信障害 (TransientError: IOException / TimeoutException / 4xx 等) が発生した場合、
+    ///   後続コマンドの 502 (Unsupported) で一時障害を上書きして失わないよう全試行の状態を集約して返却する。
+    /// ・両方式とも明確に非対応 (Unsupported) と確認できた場合のみ Unsupported をキャッシュする。
+    /// </summary>
+    internal static async Task<(string? Sha256, RemoteMetadataProbeStatus Status, FtpRemoteSha256Support NextSupport)> ProbeFtpSha256CoreAsync(
+        string exactPath,
+        FtpRemoteSha256Support currentSupport,
+        Func<string, CancellationToken, Task<FtpReply>> executeAsync,
+        CancellationToken ct)
+    {
+        if (currentSupport == FtpRemoteSha256Support.Unsupported)
+        {
+            return (null, RemoteMetadataProbeStatus.Unsupported, FtpRemoteSha256Support.Unsupported);
+        }
+
+        if (currentSupport == FtpRemoteSha256Support.RfcHashSha256)
+        {
+            try
+            {
+                var r = await executeAsync($"HASH {exactPath}", ct);
+                if (TryParseFtpSha256Reply(r.Code, r.Message, r.InfoMessages, out string hex, requireExplicitSha256AlgorithmTag: true))
+                {
+                    return (hex, RemoteMetadataProbeStatus.Succeeded, FtpRemoteSha256Support.RfcHashSha256);
+                }
+                return (null, FtpTransferEngine.ClassifyFtpReplyCodeForMetadataProbe(r.Code), FtpRemoteSha256Support.RfcHashSha256);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+            catch (Exception ex)
+            {
+                return (null, FtpTransferEngine.ClassifyMetadataProbeException(ex), FtpRemoteSha256Support.RfcHashSha256);
+            }
+        }
+
+        if (currentSupport == FtpRemoteSha256Support.XSha256)
+        {
+            try
+            {
+                var r = await executeAsync($"XSHA256 {exactPath}", ct);
+                if (TryParseFtpSha256Reply(r.Code, r.Message, r.InfoMessages, out string hex, requireExplicitSha256AlgorithmTag: false))
+                {
+                    return (hex, RemoteMetadataProbeStatus.Succeeded, FtpRemoteSha256Support.XSha256);
+                }
+                return (null, FtpTransferEngine.ClassifyFtpReplyCodeForMetadataProbe(r.Code), FtpRemoteSha256Support.XSha256);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+            catch (Exception ex)
+            {
+                return (null, FtpTransferEngine.ClassifyMetadataProbeException(ex), FtpRemoteSha256Support.XSha256);
+            }
+        }
+
+        // Unknown: RFC HASH (OPTS HASH SHA-256 -> HASH) と XSHA256 を順に試行し、途中の TransientError を絶対に失わない
+        RemoteMetadataProbeStatus rfcStatus = RemoteMetadataProbeStatus.Unknown;
+        try
+        {
+            var optsReply = await executeAsync("OPTS HASH SHA-256", ct);
+            if (optsReply.Success)
+            {
+                var hashReply = await executeAsync($"HASH {exactPath}", ct);
+                if (TryParseFtpSha256Reply(hashReply.Code, hashReply.Message, hashReply.InfoMessages, out string hex, requireExplicitSha256AlgorithmTag: true))
+                {
+                    return (hex, RemoteMetadataProbeStatus.Succeeded, FtpRemoteSha256Support.RfcHashSha256);
+                }
+                rfcStatus = FtpTransferEngine.ClassifyFtpReplyCodeForMetadataProbe(hashReply.Code);
+            }
+            else
+            {
+                var optsStatus = FtpTransferEngine.ClassifyFtpReplyCodeForMetadataProbe(optsReply.Code);
+                if (optsStatus == RemoteMetadataProbeStatus.Unsupported)
+                {
+                    var directHash = await executeAsync($"HASH {exactPath}", ct);
+                    if (TryParseFtpSha256Reply(directHash.Code, directHash.Message, directHash.InfoMessages, out string hex, requireExplicitSha256AlgorithmTag: true))
+                    {
+                        return (hex, RemoteMetadataProbeStatus.Succeeded, FtpRemoteSha256Support.RfcHashSha256);
+                    }
+                    rfcStatus = FtpTransferEngine.ClassifyFtpReplyCodeForMetadataProbe(directHash.Code);
+                }
+                else
+                {
+                    rfcStatus = optsStatus;
+                }
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch (Exception ex)
+        {
+            rfcStatus = FtpTransferEngine.ClassifyMetadataProbeException(ex);
+        }
+
+        RemoteMetadataProbeStatus xshaStatus = RemoteMetadataProbeStatus.Unknown;
+        try
+        {
+            var xReply = await executeAsync($"XSHA256 {exactPath}", ct);
+            if (TryParseFtpSha256Reply(xReply.Code, xReply.Message, xReply.InfoMessages, out string hex, requireExplicitSha256AlgorithmTag: false))
+            {
+                return (hex, RemoteMetadataProbeStatus.Succeeded, FtpRemoteSha256Support.XSha256);
+            }
+            xshaStatus = FtpTransferEngine.ClassifyFtpReplyCodeForMetadataProbe(xReply.Code);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch (Exception ex)
+        {
+            xshaStatus = FtpTransferEngine.ClassifyMetadataProbeException(ex);
+        }
+
+        if (rfcStatus == RemoteMetadataProbeStatus.Unsupported && xshaStatus == RemoteMetadataProbeStatus.Unsupported)
+        {
+            return (null, RemoteMetadataProbeStatus.Unsupported, FtpRemoteSha256Support.Unsupported);
+        }
+        if (rfcStatus == RemoteMetadataProbeStatus.TransientError || xshaStatus == RemoteMetadataProbeStatus.TransientError)
+        {
+            return (null, RemoteMetadataProbeStatus.TransientError, FtpRemoteSha256Support.Unknown);
+        }
+        return (null, RemoteMetadataProbeStatus.Unknown, FtpRemoteSha256Support.Unknown);
+    }
+
+    /// <summary>
+    /// P2-04 (v1.2.1) / P2-01 (v1.2.9): サーバー側でファイルの SHA-256 チェックサム（HASH SHA-256 または XSHA256）を取得する。
     /// </summary>
     public async Task<string?> TryGetRemoteFileSha256Async(string remotePath, CancellationToken ct)
     {
-        if (_remoteSha256Support == FtpRemoteSha256Support.Unsupported) return null;
-
-        string exact;
-        try { exact = FtpTransferEngine.ValidateExactRemotePath(remotePath); }
-        catch { return null; }
-
-        if (_remoteSha256Support == FtpRemoteSha256Support.RfcHashSha256)
-        {
-            try
-            {
-                var r = await InnerClient.Execute($"HASH {exact}", ct);
-                if (TryParseFtpSha256Reply(r.Code, r.Message, r.InfoMessages, out string hex, requireExplicitSha256AlgorithmTag: true))
-                {
-                    return hex;
-                }
-            }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
-            catch { }
-            return null;
-        }
-
-        if (_remoteSha256Support == FtpRemoteSha256Support.XSha256)
-        {
-            try
-            {
-                var r = await InnerClient.Execute($"XSHA256 {exact}", ct);
-                if (TryParseFtpSha256Reply(r.Code, r.Message, r.InfoMessages, out string hex, requireExplicitSha256AlgorithmTag: false))
-                {
-                    return hex;
-                }
-            }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
-            catch { }
-            return null;
-        }
-
-        // Unknown: 初回のみ RFC HASH (OPTS HASH SHA-256 -> HASH) と XSHA256 を順にプローブし対応状況を記録
-        bool hashCommandRejected = false;
-        try
-        {
-            var optsReply = await InnerClient.Execute("OPTS HASH SHA-256", ct);
-            if (optsReply.Success)
-            {
-                var hashReply = await InnerClient.Execute($"HASH {exact}", ct);
-                if (TryParseFtpSha256Reply(hashReply.Code, hashReply.Message, hashReply.InfoMessages, out string hex, requireExplicitSha256AlgorithmTag: true))
-                {
-                    _remoteSha256Support = FtpRemoteSha256Support.RfcHashSha256;
-                    return hex;
-                }
-                if (!hashReply.Success && hashReply.Code is "500" or "502" or "504")
-                {
-                    hashCommandRejected = true;
-                }
-            }
-            else if (optsReply.Code is "500" or "501" or "502" or "504")
-            {
-                var directHash = await InnerClient.Execute($"HASH {exact}", ct);
-                if (TryParseFtpSha256Reply(directHash.Code, directHash.Message, directHash.InfoMessages, out string hex, requireExplicitSha256AlgorithmTag: true))
-                {
-                    _remoteSha256Support = FtpRemoteSha256Support.RfcHashSha256;
-                    return hex;
-                }
-                if (!directHash.Success && directHash.Code is "500" or "502" or "504")
-                {
-                    hashCommandRejected = true;
-                }
-            }
-        }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
-        catch { }
-
-        bool xshaRejected = false;
-        try
-        {
-            var xReply = await InnerClient.Execute($"XSHA256 {exact}", ct);
-            if (TryParseFtpSha256Reply(xReply.Code, xReply.Message, xReply.InfoMessages, out string hex, requireExplicitSha256AlgorithmTag: false))
-            {
-                _remoteSha256Support = FtpRemoteSha256Support.XSha256;
-                return hex;
-            }
-            if (!xReply.Success && xReply.Code is "500" or "502" or "504")
-            {
-                xshaRejected = true;
-            }
-        }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
-        catch { }
-
-        if (hashCommandRejected && xshaRejected)
-        {
-            _remoteSha256Support = FtpRemoteSha256Support.Unsupported;
-        }
-        return null;
+        var (sha, _) = await ProbeRemoteFileSha256WithStatusAsync(remotePath, ct);
+        return sha;
     }
 
     public async Task<(string? Sha256, RemoteMetadataProbeStatus Status)> ProbeRemoteFileSha256WithStatusAsync(string remotePath, CancellationToken ct)
@@ -2141,25 +2192,18 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
         {
             return (null, RemoteMetadataProbeStatus.Unsupported);
         }
-        try
-        {
-            InnerClient.LastReplies?.Clear();
-            string? sha = await TryGetRemoteFileSha256Async(remotePath, ct);
-            if (!string.IsNullOrWhiteSpace(sha))
-            {
-                return (sha, RemoteMetadataProbeStatus.Succeeded);
-            }
-            if (_remoteSha256Support == FtpRemoteSha256Support.Unsupported)
-            {
-                return (null, RemoteMetadataProbeStatus.Unsupported);
-            }
-            return (null, FtpTransferEngine.ClassifyFtpReplyCodeForMetadataProbe(InnerClient.LastReply.Code));
-        }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
-        catch (Exception ex)
-        {
-            return (null, FtpTransferEngine.ClassifyMetadataProbeException(ex));
-        }
+
+        string exact;
+        try { exact = FtpTransferEngine.ValidateExactRemotePath(remotePath); }
+        catch { return (null, RemoteMetadataProbeStatus.Unknown); }
+
+        var (sha, status, nextSupport) = await ProbeFtpSha256CoreAsync(
+            exact,
+            _remoteSha256Support,
+            (cmd, token) => InnerClient.Execute(cmd, token),
+            ct);
+        _remoteSha256Support = nextSupport;
+        return (sha, status);
     }
 
     public async Task SetPermissionsAsync(string remotePath, int decimalOctalMode, bool applySpecialBits, CancellationToken ct, int? knownExistingSpecialBits = null, bool? targetIsDirectory = null)
@@ -4025,7 +4069,7 @@ internal sealed class WebDavRemoteStorageClient : IRemoteStorageClient
     private HttpRequestMessage CreateRequest(HttpMethod method, Uri uri)
     {
         var req = new HttpRequestMessage(method, uri);
-        req.Headers.UserAgent.ParseAdd("FTPDX/1.2.8");
+        req.Headers.UserAgent.ParseAdd("FTPDX/1.2.9");
         if (_sendPreemptiveBasicAuth && (!string.IsNullOrEmpty(_info.User) || !string.IsNullOrEmpty(_info.Password)))
         {
             string rawCreds = $"{_info.User ?? ""}:{_info.Password ?? ""}";
@@ -5032,7 +5076,7 @@ internal sealed class S3RemoteStorageClient : IRemoteStorageClient
         var http = _http ?? throw new IOException("Amazon S3 に接続されていません。");
         var (uri, canonicalPath) = BuildS3RequestTarget(_endpointHost, _info.Port, _useHttps, bucket, key, _info.S3ForcePathStyle, queryParams);
         using var req = new HttpRequestMessage(method, uri);
-        req.Headers.UserAgent.ParseAdd("FTPDX/1.2.8");
+        req.Headers.UserAgent.ParseAdd("FTPDX/1.2.9");
         if (content != null) req.Content = content;
 
         S3SigV4Signer.SignRequest(
@@ -5633,7 +5677,7 @@ internal sealed class S3RemoteStorageClient : IRemoteStorageClient
             async (content, tok) =>
             {
                 using var req = new HttpRequestMessage(HttpMethod.Put, uri);
-                req.Headers.UserAgent.ParseAdd("FTPDX/1.2.8");
+                req.Headers.UserAgent.ParseAdd("FTPDX/1.2.9");
                 req.Content = content;
                 S3SigV4Signer.SignRequest(
                     req,

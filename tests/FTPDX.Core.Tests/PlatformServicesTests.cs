@@ -10095,10 +10095,11 @@ public sealed class PlatformServicesTests : IDisposable
     [Fact]
     public void UploadRecoveryJournal_SchemaVersion4MigratesLosslesslyToSchemaVersion5()
     {
-        // P1-01 (v1.2.8): Verify v1.2.7 SchemaVersion=4 journal migrates cleanly to SchemaVersion=5:
-        // - LocalBackupRequired=true with recorded path/sha -> Required
-        // - LocalBackupRequired=true with empty path/sha -> Unknown (protects old file if present, doesn't block new file!)
-        // - LocalBackupRequired=false -> NotRequired
+        // P1-01 (v1.2.8 / v1.2.9): Verify v1.2.7 SchemaVersion=4 journal migrates conservatively to SchemaVersion=5:
+        // - LocalBackupRequired=true with BOTH path & sha256 -> Required
+        // - LocalBackupRequired=true with missing path/sha256 -> Unknown
+        // - Upload entry with LocalBackupRequired=false -> Unknown (because v1.2.7 migrated legacy V3 entries as false!)
+        // - PathOperationLock -> NotRequired (provably not a file upload)
         string jDir = UploadRecoveryJournal.JournalDirectoryOverride!;
         Directory.CreateDirectory(jDir);
 
@@ -10118,8 +10119,14 @@ public sealed class PlatformServicesTests : IDisposable
             },
             new()
             {
-                Id = "v4-notreq", ResourceKey = "ftp.example.jp|21|u", Host = "ftp.example.jp", Port = 21, User = "u",
-                RemotePath = "/c.html", State = UploadJournalState.Swapped,
+                Id = "v4-false-upload", ResourceKey = "ftp.example.jp|21|u", Host = "ftp.example.jp", Port = 21, User = "u",
+                RemotePath = "/c.html", OldRemotePath = "/._ftpdx_c.ftpdxold", State = UploadJournalState.Swapped,
+                LocalBackupRequired = false
+            },
+            new()
+            {
+                Id = "v4-path-lock", ResourceKey = "ftp.example.jp|21|u", Host = "ftp.example.jp", Port = 21, User = "u",
+                RemotePath = "/d.html", State = UploadJournalState.PathOperationLock,
                 LocalBackupRequired = false
             }
         };
@@ -10142,14 +10149,433 @@ public sealed class PlatformServicesTests : IDisposable
         File.WriteAllText(UploadRecoveryJournal.GenerationSidecarPath, "3", new UTF8Encoding(false));
 
         var loaded = UploadRecoveryJournal.LoadForResourceStrict("ftp.example.jp|21|u");
-        Assert.Equal(3, loaded.Count);
+        Assert.Equal(4, loaded.Count);
         Assert.Equal(LocalBackupRequirement.Required, loaded.Single(e => e.Id == "v4-req").LocalBackupRequirement);
         Assert.Equal(LocalBackupRequirement.Unknown, loaded.Single(e => e.Id == "v4-ambig").LocalBackupRequirement);
-        Assert.Equal(LocalBackupRequirement.NotRequired, loaded.Single(e => e.Id == "v4-notreq").LocalBackupRequirement);
+        Assert.Equal(LocalBackupRequirement.Unknown, loaded.Single(e => e.Id == "v4-false-upload").LocalBackupRequirement);
+        Assert.Equal(LocalBackupRequirement.NotRequired, loaded.Single(e => e.Id == "v4-path-lock").LocalBackupRequirement);
 
         using var migratedDoc = System.Text.Json.JsonDocument.Parse(File.ReadAllText(UploadRecoveryJournal.JournalPath, Encoding.UTF8));
         Assert.Equal(UploadJournalDocument.CurrentSchemaVersion, migratedDoc.RootElement.GetProperty("SchemaVersion").GetInt32());
         Assert.Equal(4L, migratedDoc.RootElement.GetProperty("Generation").GetInt64());
+    }
+
+    [Fact]
+    public async Task UploadRecoveryJournal_StagedMigrationV3ToV4ToV5_PreservesUnknownBackupRequirementAndProtectsServerOld()
+    {
+        // P1-01 (v1.2.9):
+        // Simulate a user who crashed in v1.2.6 (SchemaVersion=3), upgraded to v1.2.7 (which migrated V3->V4 with LocalBackupRequired=false),
+        // and then upgraded to v1.2.9 (SchemaVersion=4 -> SchemaVersion=5)!
+        // Auto-recovery MUST treat the staged-migrated entry as LocalBackupRequirement.Unknown,
+        // NEVER delete OldRemotePath, and escalate to ManualReviewRequired!
+        string jDir = UploadRecoveryJournal.JournalDirectoryOverride!;
+        Directory.CreateDirectory(jDir);
+
+        // Step 1: Original v1.2.6 SchemaVersion=3 entry
+        var v3Entry = new UploadJournalEntryV3
+        {
+            Id = "v126-staged-entry",
+            ResourceKey = "ftp.example.jp|21|deploy",
+            SiteKey = "ftp.example.jp|21|deploy|0",
+            Host = "ftp.example.jp",
+            Port = 21,
+            User = "deploy",
+            RemotePath = "/staged.html",
+            TempRemotePath = "/._ftpdx_t.ftpdxtmp",
+            OldRemotePath = "/._ftpdx_o.ftpdxold",
+            OriginalSize = 16,
+            ExpectedNewSize = 15,
+            State = UploadJournalState.Swapped,
+            UpdatedAtUtc = "2026-12-13T01:00:00Z"
+        };
+
+        // Step 2: Simulate v1.2.7's V3->V4 migration (which set LocalBackupRequired = false!)
+        var v4MigratedEntries = new List<UploadJournalEntryV4>
+        {
+            new()
+            {
+                Id = v3Entry.Id,
+                ResourceKey = v3Entry.ResourceKey,
+                SiteKey = v3Entry.SiteKey,
+                Host = v3Entry.Host,
+                Port = v3Entry.Port,
+                User = v3Entry.User,
+                RemotePath = v3Entry.RemotePath,
+                TempRemotePath = v3Entry.TempRemotePath,
+                OldRemotePath = v3Entry.OldRemotePath,
+                OriginalSize = v3Entry.OriginalSize,
+                ExpectedNewSize = v3Entry.ExpectedNewSize,
+                State = v3Entry.State,
+                UpdatedAtUtc = "2026-12-13T02:00:00Z",
+                LocalBackupRequired = false,
+                LocalBackupPath = "",
+                LocalBackupSha256 = "",
+                LocalBackupSize = -1
+            }
+        };
+
+        string v4Sha = UploadRecoveryJournal.ComputeEntriesSha256(v4MigratedEntries);
+        var opts = new System.Text.Json.JsonSerializerOptions
+        {
+            WriteIndented = true,
+            Converters = { new System.Text.Json.Serialization.JsonStringEnumConverter() }
+        };
+        string v4Json = System.Text.Json.JsonSerializer.Serialize(new
+        {
+            SchemaVersion = 4,
+            Generation = 7L,
+            UpdatedAtUtc = "2026-12-13T02:00:00Z",
+            EntriesSha256 = v4Sha,
+            Entries = v4MigratedEntries
+        }, opts);
+
+        File.WriteAllText(UploadRecoveryJournal.JournalPath, v4Json, new UTF8Encoding(false));
+        File.WriteAllText(UploadRecoveryJournal.GenerationSidecarPath, "7", new UTF8Encoding(false));
+
+        // Step 3: Load in v1.2.9 (V4 -> V5 migration)
+        var loaded = UploadRecoveryJournal.LoadForResourceStrict("ftp.example.jp|21|deploy");
+        Assert.Single(loaded);
+        Assert.Equal(LocalBackupRequirement.Unknown, loaded[0].LocalBackupRequirement);
+        Assert.False(FtpTransferEngine.IsJournalLocalBackupIntact(loaded[0]));
+
+        // Step 4: Run auto-recovery -> MUST protect OldRemotePath and escalate to ManualReviewRequired!
+        int deleteOldCalls = 0;
+        var recOps = new FtpTransferEngine.AutoRecoveryRemoteOps
+        {
+            CheckExistsThreeStateAsync = (p, _, _) => Task.FromResult(
+                p == "/staged.html" || p == "/._ftpdx_o.ftpdxold"
+                    ? RemoteFileExistence.Exists
+                    : RemoteFileExistence.NotFound),
+            GetVerifiedRemoteSizeAsync = (_, _) => Task.FromResult(15L),
+            DeleteFileAsync = (_, _) => { deleteOldCalls++; return Task.CompletedTask; },
+            RenameAsync = (_, _, _) => Task.CompletedTask,
+            EnsureRemoteFileDeletedStrictAsync = (_, _, _, _) => { deleteOldCalls++; return Task.CompletedTask; }
+        };
+
+        bool resolved = await FtpTransferEngine.RecoverSinglePendingUploadCoreAsync(loaded[0], recOps, _ => { }, CancellationToken.None);
+        Assert.False(resolved);
+        Assert.Equal(0, deleteOldCalls);
+        var persisted = UploadRecoveryJournal.LoadForResourceStrict("ftp.example.jp|21|deploy").Single();
+        Assert.Equal(UploadJournalState.ManualReviewRequired, persisted.State);
+    }
+
+    [Fact]
+    public async Task FtpTransferEngine_ProbeFileSizeWithListFallbackCore_PropagatesTransientErrorWithoutDowngradingToUnsupported()
+    {
+        // P2-01 (v1.2.9):
+        // 1) SIZE returns Unsupported (502), then LIST fallback throws transient 450 / IOException -> MUST return TransientError (NOT Unsupported)!
+        var (sz1, st1) = await FtpTransferEngine.ProbeFileSizeWithListFallbackCoreAsync(
+            _ => Task.FromResult((-1L, RemoteMetadataProbeStatus.Unsupported)),
+            _ => throw new IOException("450 Temporarily unavailable"),
+            "index.html",
+            CancellationToken.None);
+        Assert.Equal(-1L, sz1);
+        Assert.Equal(RemoteMetadataProbeStatus.TransientError, st1);
+
+        // 2) SIZE returns TransientError (421), then LIST fallback throws Unsupported (502) -> MUST preserve TransientError!
+        var (sz2, st2) = await FtpTransferEngine.ProbeFileSizeWithListFallbackCoreAsync(
+            _ => Task.FromResult((-1L, RemoteMetadataProbeStatus.TransientError)),
+            _ => throw new RemoteProtocolRejectionException("502", "502 Command not implemented"),
+            "index.html",
+            CancellationToken.None);
+        Assert.Equal(-1L, sz2);
+        Assert.Equal(RemoteMetadataProbeStatus.TransientError, st2);
+
+        // 3) SIZE returns Unsupported (502), LIST fallback returns exact file with Size=128 -> Succeeded(128)!
+        var (sz3, st3) = await FtpTransferEngine.ProbeFileSizeWithListFallbackCoreAsync(
+            _ => Task.FromResult((-1L, RemoteMetadataProbeStatus.Unsupported)),
+            _ => Task.FromResult(new[]
+            {
+                new FluentFTP.FtpListItem { Name = "index.html", Type = FluentFTP.FtpObjectType.File, Size = 128 }
+            }),
+            "index.html",
+            CancellationToken.None);
+        Assert.Equal(128L, sz3);
+        Assert.Equal(RemoteMetadataProbeStatus.Succeeded, st3);
+
+        // 4) SIZE returns Unsupported (502), LIST fallback also returns Unsupported (502) -> Unsupported!
+        var (sz4, st4) = await FtpTransferEngine.ProbeFileSizeWithListFallbackCoreAsync(
+            _ => Task.FromResult((-1L, RemoteMetadataProbeStatus.Unsupported)),
+            _ => throw new RemoteProtocolRejectionException("502", "502 Not supported"),
+            "index.html",
+            CancellationToken.None);
+        Assert.Equal(-1L, sz4);
+        Assert.Equal(RemoteMetadataProbeStatus.Unsupported, st4);
+
+        // 5) SIZE returns Unsupported (502), LIST returns entry with Size=-1 (size omitted by server) -> Unsupported!
+        var (sz5, st5) = await FtpTransferEngine.ProbeFileSizeWithListFallbackCoreAsync(
+            _ => Task.FromResult((-1L, RemoteMetadataProbeStatus.Unsupported)),
+            _ => Task.FromResult(new[]
+            {
+                new FluentFTP.FtpListItem { Name = "index.html", Type = FluentFTP.FtpObjectType.File, Size = -1 }
+            }),
+            "index.html",
+            CancellationToken.None);
+        Assert.Equal(-1L, sz5);
+        Assert.Equal(RemoteMetadataProbeStatus.Unsupported, st5);
+    }
+
+    [Fact]
+    public async Task FtpRemoteStorageClient_ProbeFtpSha256Core_PropagatesTransientErrorAcrossHashAndXSha256AndCachesOnlyWhenBothUnsupported()
+    {
+        // P2-01 (v1.2.9):
+        string validHex = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+        // 1) OPTS HASH throws IOException (transient!), then XSHA256 returns 502 (Unsupported) ->
+        //    MUST return TransientError and MUST NOT cache Unsupported!
+        var (sha1, st1, next1) = await FtpRemoteStorageClient.ProbeFtpSha256CoreAsync(
+            "/index.html",
+            FtpRemoteStorageClient.FtpRemoteSha256Support.Unknown,
+            (cmd, _) =>
+            {
+                if (cmd.StartsWith("OPTS", StringComparison.Ordinal)) throw new IOException("Connection reset");
+                return Task.FromResult(new FluentFTP.FtpReply { Code = "502", Message = "XSHA256 not implemented" });
+            },
+            CancellationToken.None);
+        Assert.Null(sha1);
+        Assert.Equal(RemoteMetadataProbeStatus.TransientError, st1);
+        Assert.Equal(FtpRemoteStorageClient.FtpRemoteSha256Support.Unknown, next1);
+
+        // 2) OPTS HASH returns 200, HASH returns 450 (transient!), then XSHA256 returns 502 ->
+        //    MUST return TransientError and keep Unknown!
+        var (sha2, st2, next2) = await FtpRemoteStorageClient.ProbeFtpSha256CoreAsync(
+            "/index.html",
+            FtpRemoteStorageClient.FtpRemoteSha256Support.Unknown,
+            (cmd, _) =>
+            {
+                if (cmd.StartsWith("OPTS", StringComparison.Ordinal)) return Task.FromResult(new FluentFTP.FtpReply { Code = "200", Message = "SHA-256 selected" });
+                if (cmd.StartsWith("HASH", StringComparison.Ordinal)) return Task.FromResult(new FluentFTP.FtpReply { Code = "450", Message = "Busy" });
+                return Task.FromResult(new FluentFTP.FtpReply { Code = "502", Message = "Not implemented" });
+            },
+            CancellationToken.None);
+        Assert.Null(sha2);
+        Assert.Equal(RemoteMetadataProbeStatus.TransientError, st2);
+        Assert.Equal(FtpRemoteStorageClient.FtpRemoteSha256Support.Unknown, next2);
+
+        // 3) Both HASH (502) and XSHA256 (502) clearly Unsupported -> caches Unsupported!
+        var (sha3, st3, next3) = await FtpRemoteStorageClient.ProbeFtpSha256CoreAsync(
+            "/index.html",
+            FtpRemoteStorageClient.FtpRemoteSha256Support.Unknown,
+            (_, _) => Task.FromResult(new FluentFTP.FtpReply { Code = "502", Message = "Not implemented" }),
+            CancellationToken.None);
+        Assert.Null(sha3);
+        Assert.Equal(RemoteMetadataProbeStatus.Unsupported, st3);
+        Assert.Equal(FtpRemoteStorageClient.FtpRemoteSha256Support.Unsupported, next3);
+
+        // 4) Already cached RfcHashSha256 succeeds, then encounters transient IOException -> returns TransientError & keeps RfcHashSha256!
+        var (sha4, st4, next4) = await FtpRemoteStorageClient.ProbeFtpSha256CoreAsync(
+            "/index.html",
+            FtpRemoteStorageClient.FtpRemoteSha256Support.RfcHashSha256,
+            (_, _) => Task.FromResult(new FluentFTP.FtpReply { Code = "213", Message = $"SHA-256 0-0 {validHex} /index.html" }),
+            CancellationToken.None);
+        Assert.Equal(validHex, sha4);
+        Assert.Equal(RemoteMetadataProbeStatus.Succeeded, st4);
+        Assert.Equal(FtpRemoteStorageClient.FtpRemoteSha256Support.RfcHashSha256, next4);
+
+        var (sha5, st5, next5) = await FtpRemoteStorageClient.ProbeFtpSha256CoreAsync(
+            "/index.html",
+            FtpRemoteStorageClient.FtpRemoteSha256Support.RfcHashSha256,
+            (_, _) => throw new TimeoutException("HASH timed out"),
+            CancellationToken.None);
+        Assert.Null(sha5);
+        Assert.Equal(RemoteMetadataProbeStatus.TransientError, st5);
+        Assert.Equal(FtpRemoteStorageClient.FtpRemoteSha256Support.RfcHashSha256, next5);
+    }
+
+    [Fact]
+    public async Task AutoRecovery_RealTryRecoverLocalBackupFromServerOld_UpdatesManifestJsonAndPreservesSiblingEntries()
+    {
+        // P2-02 (v1.2.9):
+        // Backup snapshot has {snapDir}/manifest.json referencing both "/other.html" and "/index.html" (under {snapDir}/files/).
+        // After "/index.html" local backup is deleted and recovered via TryRecoverLocalBackupFromServerOldDuringAutoRecoveryAsync,
+        // manifest.json MUST update "/index.html"'s relativeBackupPath to the new recovered file while preserving "/other.html" intact!
+        string snapDir = Path.Combine(_tempRoot, "v129_p202_manifest_ok");
+        string filesDir = Path.Combine(snapDir, "files");
+        Directory.CreateDirectory(filesDir);
+
+        string origIndex = Path.Combine(filesDir, "index.html");
+        string otherFile = Path.Combine(filesDir, "other.html");
+        File.WriteAllText(origIndex, "ORIGINAL_A_16BYT", new UTF8Encoding(false));
+        File.WriteAllText(otherFile, "OTHER_FILE_16BYT", new UTF8Encoding(false));
+        string shaA = FtpTransferEngine.ComputeFileSha256Strict(origIndex);
+        string shaOther = FtpTransferEngine.ComputeFileSha256Strict(otherFile);
+
+        string manifestPath = Path.Combine(snapDir, "manifest.json");
+        string initialManifestJson = System.Text.Json.JsonSerializer.Serialize(new
+        {
+            schemaVersion = 2,
+            createdAtUtc = "2026-12-13T00:00:00Z",
+            host = "ftp.example.jp",
+            port = 21,
+            user = "deploy",
+            encryption = "PlainFtp",
+            siteLabel = "ftp.example.jp",
+            remoteBaseDir = "/",
+            filesSubdirectory = "files",
+            entryCount = 2,
+            entries = new[]
+            {
+                new { remotePath = "/index.html", relativeBackupPath = "files/index.html", originalSize = 16L, remoteModifiedUtc = "", sha256 = shaA, renamedForWindows = false, wasRebackedUpBeforeUpload = false },
+                new { remotePath = "/other.html", relativeBackupPath = "files/other.html", originalSize = 16L, remoteModifiedUtc = "", sha256 = shaOther, renamedForWindows = false, wasRebackedUpBeforeUpload = false }
+            }
+        }, new System.Text.Json.JsonSerializerOptions { WriteIndented = true });
+        File.WriteAllText(manifestPath, initialManifestJson, new UTF8Encoding(false));
+
+        // Delete origIndex before crash recovery!
+        File.Delete(origIndex);
+
+        var conn = new FtpConnectionInfo("ftp.example.jp", 21, "deploy", "secret", EncryptionOption.PlainFtp);
+        var entry = new UploadJournalEntry
+        {
+            Id = "v129-manifest-ok",
+            ResourceKey = FtpTransferEngine.BuildResourceKey(conn),
+            SiteKey = FtpTransferEngine.BuildSiteKey(conn),
+            Host = conn.Host,
+            Port = conn.Port,
+            User = conn.User,
+            RemotePath = "/index.html",
+            OldRemotePath = "/._ftpdx_old_m.ftpdxold",
+            OriginalSize = 16,
+            ExpectedNewSize = 15,
+            State = UploadJournalState.Swapped,
+            LocalBackupRequirement = LocalBackupRequirement.Required,
+            LocalBackupPath = origIndex,
+            LocalBackupSha256 = shaA,
+            LocalBackupSize = 16
+        };
+        UploadRecoveryJournal.RegisterNewStrict(entry);
+
+        var matchClient = new FakeStagedBackupClient("ORIGINAL_A_16BYT");
+        int deleteOldCalls = 0;
+        var recOps = new FtpTransferEngine.AutoRecoveryRemoteOps
+        {
+            CheckExistsThreeStateAsync = (p, _, _) => Task.FromResult(
+                p == entry.RemotePath || p == entry.OldRemotePath
+                    ? RemoteFileExistence.Exists
+                    : RemoteFileExistence.NotFound),
+            GetVerifiedRemoteSizeAsync = (_, _) => Task.FromResult(15L),
+            DeleteFileAsync = (_, _) => Task.CompletedTask,
+            RenameAsync = (_, _, _) => Task.CompletedTask,
+            EnsureRemoteFileDeletedStrictAsync = (_, _, _, _) => { deleteOldCalls++; return Task.CompletedTask; },
+            VerifyLocalBackupIntact = FtpTransferEngine.IsJournalLocalBackupIntact,
+            TryRecoverLocalBackupFromOldAsync = (e, tok) =>
+                FtpTransferEngine.TryRecoverLocalBackupFromServerOldDuringAutoRecoveryAsync(matchClient, conn, e, _ => { }, tok)
+        };
+
+        bool resolved = await FtpTransferEngine.RecoverSinglePendingUploadCoreAsync(entry, recOps, _ => { }, CancellationToken.None);
+        Assert.True(resolved);
+        Assert.Equal(1, deleteOldCalls);
+
+        // Verify manifest.json now points to the newly recovered file AND preserves /other.html!
+        using var doc = System.Text.Json.JsonDocument.Parse(File.ReadAllText(manifestPath, Encoding.UTF8));
+        Assert.Equal(2, doc.RootElement.GetProperty("entryCount").GetInt32());
+        var entries = doc.RootElement.GetProperty("entries").EnumerateArray().ToList();
+        var idxEntry = entries.Single(e => e.GetProperty("remotePath").GetString() == "/index.html");
+        string newRel = idxEntry.GetProperty("relativeBackupPath").GetString()!;
+        Assert.StartsWith("files/index.html.recovered_", newRel);
+        Assert.Equal(shaA, idxEntry.GetProperty("sha256").GetString());
+        Assert.True(idxEntry.GetProperty("recoveredByAutoRecovery").GetBoolean());
+        Assert.True(File.Exists(Path.Combine(snapDir, newRel.Replace('/', Path.DirectorySeparatorChar))));
+
+        var othEntry = entries.Single(e => e.GetProperty("remotePath").GetString() == "/other.html");
+        Assert.Equal("files/other.html", othEntry.GetProperty("relativeBackupPath").GetString());
+        Assert.Equal(shaOther, othEntry.GetProperty("sha256").GetString());
+    }
+
+    [Fact]
+    public async Task AutoRecovery_RealTryRecoverLocalBackupFromServerOld_ProtectsServerOldWhenManifestUpdateFails()
+    {
+        // P2-02 (v1.2.9):
+        // If manifest.json is corrupt (unparseable JSON), TryRecoverLocalBackupFromServerOldDuringAutoRecoveryAsync MUST fail
+        // rather than claiming success with a stale manifest, so RecoverSinglePendingUploadCoreAsync keeps OldRemotePath protected!
+        string snapDir = Path.Combine(_tempRoot, "v129_p202_manifest_corrupt");
+        string filesDir = Path.Combine(snapDir, "files");
+        Directory.CreateDirectory(filesDir);
+
+        string origIndex = Path.Combine(filesDir, "index.html");
+        File.WriteAllText(origIndex, "ORIGINAL_A_16BYT", new UTF8Encoding(false));
+        string shaA = FtpTransferEngine.ComputeFileSha256Strict(origIndex);
+        File.Delete(origIndex);
+
+        // Write corrupt manifest.json so manifest update MUST fail!
+        string manifestPath = Path.Combine(snapDir, "manifest.json");
+        File.WriteAllText(manifestPath, "{ CORRUPT_MANIFEST_JSON !!!", new UTF8Encoding(false));
+
+        var conn = new FtpConnectionInfo("ftp.example.jp", 21, "deploy", "secret", EncryptionOption.PlainFtp);
+        var entry = new UploadJournalEntry
+        {
+            Id = "v129-manifest-fail",
+            ResourceKey = FtpTransferEngine.BuildResourceKey(conn),
+            SiteKey = FtpTransferEngine.BuildSiteKey(conn),
+            Host = conn.Host,
+            Port = conn.Port,
+            User = conn.User,
+            RemotePath = "/index.html",
+            OldRemotePath = "/._ftpdx_old_mf.ftpdxold",
+            OriginalSize = 16,
+            ExpectedNewSize = 15,
+            State = UploadJournalState.Swapped,
+            LocalBackupRequirement = LocalBackupRequirement.Required,
+            LocalBackupPath = origIndex,
+            LocalBackupSha256 = shaA,
+            LocalBackupSize = 16
+        };
+        UploadRecoveryJournal.RegisterNewStrict(entry);
+
+        var matchClient = new FakeStagedBackupClient("ORIGINAL_A_16BYT");
+        int deleteOldCalls = 0;
+        var recOps = new FtpTransferEngine.AutoRecoveryRemoteOps
+        {
+            CheckExistsThreeStateAsync = (p, _, _) => Task.FromResult(
+                p == entry.RemotePath || p == entry.OldRemotePath
+                    ? RemoteFileExistence.Exists
+                    : RemoteFileExistence.NotFound),
+            GetVerifiedRemoteSizeAsync = (_, _) => Task.FromResult(15L),
+            DeleteFileAsync = (_, _) => { deleteOldCalls++; return Task.CompletedTask; },
+            RenameAsync = (_, _, _) => Task.CompletedTask,
+            EnsureRemoteFileDeletedStrictAsync = (_, _, _, _) => { deleteOldCalls++; return Task.CompletedTask; },
+            VerifyLocalBackupIntact = FtpTransferEngine.IsJournalLocalBackupIntact,
+            TryRecoverLocalBackupFromOldAsync = (e, tok) =>
+                FtpTransferEngine.TryRecoverLocalBackupFromServerOldDuringAutoRecoveryAsync(matchClient, conn, e, _ => { }, tok)
+        };
+
+        bool resolved = await FtpTransferEngine.RecoverSinglePendingUploadCoreAsync(entry, recOps, _ => { }, CancellationToken.None);
+        Assert.False(resolved);
+        Assert.Equal(0, deleteOldCalls); // Server OldRemotePath MUST remain protected!
+        var persisted = UploadRecoveryJournal.LoadForResourceStrict(entry.ResourceKey).Single(e => e.Id == entry.Id);
+        Assert.Equal(UploadJournalState.ManualReviewRequired, persisted.State);
+    }
+
+    [Fact]
+    public async Task FtpTransferEngine_MetadataFallbackSwitch_MaintainsConsistentStatusAcrossUnsupportedAndTransientChanges()
+    {
+        // P2-01 (v1.2.9):
+        // Verify end-to-end consistency when probing switches from Unsupported -> TransientError or Succeeded:
+        // 1) Initial prompt sees confirmed Unsupported across SIZE/LIST, MDTM, SHA-256
+        // 2) Post-prompt LIST fallback hits transient 450 -> snapshot has HasTransientError=true & IsConfirmedMetadataUnsupported=false
+        // 3) DoesSingleOverwriteApprovalStillMatch MUST return false (never treat transient failure as unsupported)!
+        var (szPre, stPre) = await FtpTransferEngine.ProbeFileSizeWithListFallbackCoreAsync(
+            _ => Task.FromResult((-1L, RemoteMetadataProbeStatus.Unsupported)),
+            _ => throw new RemoteProtocolRejectionException("502", "502 LIST unsupported"),
+            "index.html",
+            CancellationToken.None);
+        var (_, shaStPre, _) = await FtpRemoteStorageClient.ProbeFtpSha256CoreAsync(
+            "/index.html",
+            FtpRemoteStorageClient.FtpRemoteSha256Support.Unknown,
+            (_, _) => Task.FromResult(new FluentFTP.FtpReply { Code = "502", Message = "Not implemented" }),
+            CancellationToken.None);
+        var preSnap = new RemoteOverwriteMetadataSnapshot(szPre, stPre, DateTime.MinValue, RemoteMetadataProbeStatus.Unsupported, null, shaStPre);
+        Assert.True(preSnap.IsConfirmedMetadataUnsupported);
+
+        var (szPost, stPost) = await FtpTransferEngine.ProbeFileSizeWithListFallbackCoreAsync(
+            _ => Task.FromResult((-1L, RemoteMetadataProbeStatus.Unsupported)),
+            _ => throw new IOException("450 Transient LIST error"),
+            "index.html",
+            CancellationToken.None);
+        var postSnap = new RemoteOverwriteMetadataSnapshot(szPost, stPost, DateTime.MinValue, RemoteMetadataProbeStatus.Unsupported, null, RemoteMetadataProbeStatus.Unsupported);
+        Assert.True(postSnap.HasTransientError);
+        Assert.False(postSnap.IsConfirmedMetadataUnsupported);
+        Assert.False(FtpTransferEngine.DoesSingleOverwriteApprovalStillMatch(true, preSnap, postSnap, isRetryAttempt: false, userAcknowledgedMetadataUnsupported: true));
     }
 }
 
