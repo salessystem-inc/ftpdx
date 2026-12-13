@@ -1,3 +1,16 @@
+## [v1.2.15] - 2026-12-14 (v1.2.14 徹底レビュー P2 全 2 件修正: バックアップ最終検証の厳密終了状態区分・再検証上限到達時の保留明示、排他ロック待機中の協調キャンセル＆アップロード完了との状態分離)
+
+### Fixed & Improved (P2: 全 2 件完了)
+- **【P2-01】バックアップ最終検証で並行更新が再検証上限（3 回）に到達した場合や `manifest.json` 読込・ロック失敗時に、古い情報で正常完了してしまう問題を解消 (`src/FTPDX.Core/FtpTransferEngine.cs`)**:
+  - 終了状態列挙型 **`BackupReconciliationStatus`（`NotRun` / `Verified` / `DeferredConcurrentUpdate` / `ManifestReadFailed` / `LockFailed` / `Canceled` / `Incomplete`）** および `UploadBackupSummary.ReconciliationStatus` / `ReconciliationNote` を新設し、`transfer_result.json` および UI 完了通知（WinForms / Avalonia）へも反映。
+  - `TryReadManifestRawUnderShortLock()` で `Found` / `NotFound` / `LockFailed` / `ReadFailed` を厳密区別し、`ParseManifestEntriesUnlocked()` の JSON 解析失敗も `ManifestReadFailed` として分離。
+  - 再検証上限（3 回）到達時に並行更新が継続していた場合は、未確定の古いスナップショットをメモリへ上書き反映せず **`DeferredConcurrentUpdate`** として保留明示。
+- **【P2-02】バックアップ最終検証の排他ロック待機中および最終確定直前のキャンセルが反映されない問題を解消し、アップロード完了状態と最終検証中断状態を明確に分離 (`src/FTPDX.Core/FtpTransferEngine.cs`, `MainForm.cs`, `src/FTPDX.Desktop/MainWindow.cs`, `LocalizationManager.cs`, `lang/*.json`)**:
+  - `ExecuteWithBackupManifestLock()` へ `CancellationToken` を追加し、排他ロック待機中も 50ms 刻みの協調ポーリングで即座にキャンセル中断可能化（最大 15 秒ブロックを解消）。
+  - 最終 `manifest.json` 確認直後・結果確定直前にも `ct.ThrowIfCancellationRequested()` を徹底。
+  - `ApplyPostUploadBackupReconciliationResult()` により、アップロード自体が完了済み（`TransferResult.WasCanceled == false`）の後にバックアップ最終検証のみがキャンセルされた場合でも、アップロード全体をキャンセル扱いへ巻き戻さず、`BackupSummary.ReconciliationStatus = Canceled` として明確に区別。
+- **【自動回帰テスト拡充】再検証上限（3 回）まで並行更新が継続する際の `DeferredConcurrentUpdate` 保留、JSON 破損 (`ManifestReadFailed`)・ロックタイムアウト (`LockFailed`) の区別、排他ロック待機中の即時キャンセル、全ファイル検証後・確定直前のキャンセル、およびアップロード完了と最終検証中断の状態分離を検証する 5 件の `[Fact]` テストを追加（計 569 実行ケース：3 OS Core 532 ケース ＋ Windows 37 ケース）**。
+
 ## [v1.2.14] - 2026-12-14 (v1.2.13 徹底レビュー P2 全 1 件修正: バックアップ最終集計の SHA-256 重複計算撤廃・GUI スレッド完全分離・排他ロック最小化・進捗＆キャンセル対応・並行更新差分再検証 ＋ macOS/Linux 事前バックアップ進捗引数順修正)
 
 ### Fixed & Improved (P2: 全 1 件完了 ＋ 進捗表示改善)

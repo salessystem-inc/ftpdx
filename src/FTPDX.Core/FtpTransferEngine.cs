@@ -660,6 +660,21 @@ public record UploadBackupConfig(
     string SiteLabel,
     bool AbortOnBackupFailure = true);
 
+/// <summary>
+/// P2-01 / P2-02 (v1.2.15): アップロード完了後の PC 側バックアップ最終整合検証の終了状態。
+/// 正常完了・並行更新による再検証保留・読み込み失敗・排他ロック失敗・キャンセル中断・検証未完了を明確に区別する。
+/// </summary>
+public enum BackupReconciliationStatus
+{
+    NotRun = 0,
+    Verified = 1,
+    DeferredConcurrentUpdate = 2,
+    ManifestReadFailed = 3,
+    LockFailed = 4,
+    Canceled = 5,
+    Incomplete = 6
+}
+
 public record UploadBackupSummary(
     bool Enabled,
     string SnapshotDirectory,
@@ -677,7 +692,9 @@ public record UploadBackupSummary(
     string FilesDirectory = "",
     object? ManifestSyncRoot = null,
     HashSet<string>? UsedBackupLocalPaths = null,
-    RemoteDirectoryLocalPathMapper? DirectoryMapper = null);
+    RemoteDirectoryLocalPathMapper? DirectoryMapper = null,
+    BackupReconciliationStatus ReconciliationStatus = BackupReconciliationStatus.NotRun,
+    string? ReconciliationNote = null);
 
 public record TransferResult(
     int Completed,
@@ -6367,16 +6384,53 @@ public class FtpTransferEngine : IAsyncDisposable
     /// 通常アップロード (WriteBackupManifestStrict) と複数スレッド／複数プロセスによる自動復旧 (UpdateBackupManifestAfterAutoRecoveryStrict) の
     /// 双方が共通ロックを使用するため、並行更新時のロストアップデートを構造的に防止する。
     /// </summary>
-    internal static T ExecuteWithBackupManifestLock<T>(string snapshotDir, Func<T> action, TimeSpan? timeoutOverride = null)
+    internal static T ExecuteWithBackupManifestLock<T>(
+        string snapshotDir,
+        Func<T> action,
+        TimeSpan? timeoutOverride = null,
+        CancellationToken ct = default)
     {
         var (lockName, lockDir) = BuildBackupManifestLockIdentity(snapshotDir);
         TimeSpan effectiveTimeout = timeoutOverride ?? BackupManifestLockTimeoutOverrideForTest ?? TimeSpan.FromSeconds(15);
-        return PlatformServices.CrossProcessLock.ExecuteWithLock(
-            lockName,
-            lockDir,
-            effectiveTimeout,
-            $"バックアップマニフェスト ({snapshotDir}) の排他ロックを {effectiveTimeout.TotalSeconds:0.#} 秒以内に取得できませんでした。",
-            action);
+        string timeoutMsg = $"バックアップマニフェスト ({snapshotDir}) の排他ロックを {effectiveTimeout.TotalSeconds:0.#} 秒以内に取得できませんでした。";
+
+        if (!ct.CanBeCanceled)
+        {
+            return PlatformServices.CrossProcessLock.ExecuteWithLock(
+                lockName,
+                lockDir,
+                effectiveTimeout,
+                timeoutMsg,
+                action);
+        }
+
+        // P2-02 (v1.2.15): 排他ロック待機中も最大 50ms 刻みで CancellationToken を監視し、
+        // キャンセル指示時に最大 15 秒待機せず即座に OperationCanceledException で中断する。
+        ct.ThrowIfCancellationRequested();
+        var sw = Stopwatch.StartNew();
+        while (true)
+        {
+            ct.ThrowIfCancellationRequested();
+            TimeSpan remaining = effectiveTimeout - sw.Elapsed;
+            if (remaining <= TimeSpan.Zero)
+            {
+                throw new TimeoutException(timeoutMsg);
+            }
+
+            TimeSpan slice = remaining < TimeSpan.FromMilliseconds(50)
+                ? remaining
+                : TimeSpan.FromMilliseconds(50);
+
+            IDisposable? handle = PlatformServices.CrossProcessLock.TryAcquireHandle(lockName, lockDir, slice);
+            if (handle != null)
+            {
+                using (handle)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    return action();
+                }
+            }
+        }
     }
 
     private static bool TryLoadAuthenticFtpdxManifestObject(string manifestPath, FtpConnectionInfo info, out JsonObject? parsedObj)
@@ -11299,14 +11353,13 @@ public class FtpTransferEngine : IAsyncDisposable
         }
 
         backupSummary = await ReconcileBackupSummaryWithLiveFilesAsync(backupSummary, ct, onBackupProgress, log).ConfigureAwait(false);
+        var finalRes = ApplyPostUploadBackupReconciliationResult(uploadRes, backupSummary);
         if (backupSummary != null)
         {
             var finalSummary = backupSummary;
-            var finalRes = uploadRes with { WasCanceled = uploadRes.WasCanceled || finalSummary.WasCanceled };
             await Task.Run(() => WriteTransferResultMetadata(finalSummary, finalRes, connInfoSnapshot), CancellationToken.None).ConfigureAwait(false);
-            return finalRes with { BackupSummary = finalSummary };
         }
-        return uploadRes with { BackupSummary = backupSummary };
+        return finalRes;
     }
 
     public async Task<TransferResult> ExecutePreparedJobsAsync(
@@ -11368,14 +11421,13 @@ public class FtpTransferEngine : IAsyncDisposable
         }
 
         backupSummary = await ReconcileBackupSummaryWithLiveFilesAsync(backupSummary, ct, onBackupProgress, log).ConfigureAwait(false);
+        var finalRes = ApplyPostUploadBackupReconciliationResult(res, backupSummary);
         if (backupSummary != null)
         {
             var finalSummary = backupSummary;
-            var finalRes = res with { WasCanceled = res.WasCanceled || finalSummary.WasCanceled };
             await Task.Run(() => WriteTransferResultMetadata(finalSummary, finalRes, connInfoSnapshot), CancellationToken.None).ConfigureAwait(false);
-            return finalRes with { BackupSummary = finalSummary };
         }
-        return res with { BackupSummary = backupSummary };
+        return finalRes;
     }
 
     /// <summary>
@@ -11708,14 +11760,13 @@ public class FtpTransferEngine : IAsyncDisposable
         }
 
         backupSummary = await ReconcileBackupSummaryWithLiveFilesAsync(backupSummary, ct, onBackupProgress, log).ConfigureAwait(false);
+        var finalRes = ApplyPostUploadBackupReconciliationResult(res, backupSummary);
         if (backupSummary != null)
         {
             var finalSummary = backupSummary;
-            var finalRes = res with { WasCanceled = res.WasCanceled || finalSummary.WasCanceled };
             await Task.Run(() => WriteTransferResultMetadata(finalSummary, finalRes, connInfoSnapshot), CancellationToken.None).ConfigureAwait(false);
-            return finalRes with { BackupSummary = finalSummary };
         }
-        return res with { BackupSummary = backupSummary };
+        return finalRes;
     }
 
     /// <summary>
@@ -12454,46 +12505,78 @@ public class FtpTransferEngine : IAsyncDisposable
         return true;
     }
 
-    private static (bool Exists, string RawSha256, byte[]? RawBytes) TryReadManifestRawUnderShortLock(
-        string snapshotDir,
-        string manifestPath)
+    internal enum ManifestShortReadStatus
     {
-        if (string.IsNullOrWhiteSpace(snapshotDir) || string.IsNullOrWhiteSpace(manifestPath) || !File.Exists(manifestPath))
+        Found = 0,
+        NotFound = 1,
+        LockFailed = 2,
+        ReadFailed = 3
+    }
+
+    /// <summary>
+    /// P2-01 / P2-02 (v1.2.15): 最小ロック時間で manifest.json を読み込み、
+    /// 「存在 (Found)」「不存在 (NotFound)」「ロック取得失敗 (LockFailed)」「読込失敗 (ReadFailed)」を厳密区別して返す。
+    /// ロック待機中も CancellationToken を伝播し、キャンセル時は OperationCanceledException を送出する。
+    /// </summary>
+    internal static (ManifestShortReadStatus Status, string RawSha256, byte[]? RawBytes, string? ErrorDetail) TryReadManifestRawUnderShortLock(
+        string snapshotDir,
+        string manifestPath,
+        CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (string.IsNullOrWhiteSpace(snapshotDir) || string.IsNullOrWhiteSpace(manifestPath))
         {
-            return (false, "", null);
+            return (ManifestShortReadStatus.NotFound, "", null, null);
+        }
+        if (!Directory.Exists(snapshotDir))
+        {
+            return (ManifestShortReadStatus.NotFound, "", null, null);
         }
 
         try
         {
-            // P2-01 (v1.2.14): クロスプロセス排他ロックの保持時間は manifest.json のバイト読込のみ (<1ms) へ最小化し、
-            // ロック内で JSON 解析や大容量バックアップ実ファイルの SHA-256 計算を一切行わない。
-            byte[]? rawBytes = ExecuteWithBackupManifestLock(snapshotDir, () =>
-                File.Exists(manifestPath) ? File.ReadAllBytes(manifestPath) : null);
+            // P2-01 (v1.2.14) / P2-02 (v1.2.15): 排他ロック保持は manifest.json のバイト読込のみ (<1ms) かつキャンセル対応
+            byte[]? rawBytes = ExecuteWithBackupManifestLock(
+                snapshotDir,
+                () => File.Exists(manifestPath) ? File.ReadAllBytes(manifestPath) : null,
+                ct: ct);
+            ct.ThrowIfCancellationRequested();
             if (rawBytes == null)
             {
-                return (false, "", null);
+                return (ManifestShortReadStatus.NotFound, "", null, null);
             }
             string rawSha = Convert.ToHexString(SHA256.HashData(rawBytes)).ToLowerInvariant();
-            return (true, rawSha, rawBytes);
+            return (ManifestShortReadStatus.Found, rawSha, rawBytes, null);
         }
-        catch
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
-            return (false, "", null);
+            throw;
+        }
+        catch (TimeoutException tex)
+        {
+            return (ManifestShortReadStatus.LockFailed, "", null, tex.Message);
+        }
+        catch (Exception ex)
+        {
+            return (ManifestShortReadStatus.ReadFailed, "", null, ex.Message);
         }
     }
 
-    private static List<(BackupFileSnapshot Snap, bool WasAutoRecovered)> ParseManifestEntriesUnlocked(
+    private static (bool ParseSucceeded, List<(BackupFileSnapshot Snap, bool WasAutoRecovered)> Entries, string? ErrorDetail) ParseManifestEntriesUnlocked(
         string snapshotDir,
         byte[]? rawBytes)
     {
         var result = new List<(BackupFileSnapshot Snap, bool WasAutoRecovered)>();
-        if (rawBytes == null || rawBytes.Length == 0) return result;
+        if (rawBytes == null || rawBytes.Length == 0)
+        {
+            return (false, result, "manifest.json が空です。");
+        }
         try
         {
             string rawJson = Encoding.UTF8.GetString(rawBytes);
             if (JsonNode.Parse(rawJson) is not JsonObject rootObj || rootObj["entries"] is not JsonArray entriesArr)
             {
-                return result;
+                return (false, result, "manifest.json に有効な entries 配列が存在しません。");
             }
             foreach (var node in entriesArr)
             {
@@ -12503,29 +12586,42 @@ public class FtpTransferEngine : IAsyncDisposable
                     result.Add((diskSnap, wasAutoRecovered));
                 }
             }
+            return (true, result, null);
         }
-        catch
+        catch (Exception ex)
         {
+            return (false, result, ex.Message);
         }
-        return result;
     }
 
     /// <summary>
-    /// P1-01 (v1.2.3) / P2-02 (v1.2.13) / P2-01 (v1.2.14):
+    /// P2-02 (v1.2.15): すでに完了したアップロード結果 (uploadRes.WasCanceled) と、
+    /// アップロード完了後に実行されたバックアップ最終検証の中断・保留状態 (reconciledSummary.ReconciliationStatus) を
+    /// 混同せず明確に分離して TransferResult へ反映する。
+    /// </summary>
+    internal static TransferResult ApplyPostUploadBackupReconciliationResult(
+        TransferResult uploadResult,
+        UploadBackupSummary? reconciledSummary)
+    {
+        return uploadResult with { BackupSummary = reconciledSummary };
+    }
+
+    /// <summary>
+    /// P1-01 (v1.2.3) / P2-02 (v1.2.13) / P2-01 (v1.2.14) / P2-01,P2-02 (v1.2.15):
     /// 転送終了時点でディスク上の最新 manifest.json とメモリ上の Snapshots を同期し、
-    /// 実際に健全に存在するローカル退避ファイル数・容量・ManifestPath を一貫集計する非同期版。
+    /// 実際に健全に存在するローカル退避ファイル数・容量・ManifestPath・終了状態 (ReconciliationStatus) を一貫集計する非同期版。
     /// ・Task.Run により GUI スレッドから完全分離して実行し、大容量バックアップ検証中の画面フリーズを防止する。
-    /// ・同一ファイルに対する SHA-256 計算を 1 パス内メモ化キャッシュにより最大 1 回へ削減する（従来の最大 3 回を解消）。
-    /// ・クロスプロセス排他ロックの保持を manifest.json 読込のみ (<1ms) に限定し、検証中に並行更新を検知した場合のみ
-    ///   未検証差分を最大 2 回まで再検証する（キャッシュ済みの無変更ファイルは再計算しない）。
-    /// ・CancellationToken によるチャンク単位の即時中断および進捗通知 (onBackupProgress) に対応する。
+    /// ・同一ファイルに対する SHA-256 計算を 1 パス内メモ化キャッシュにより最大 1 回へ削減する。
+    /// ・排他ロック待機を含め全段階で CancellationToken を監視し、最終確定直前にもキャンセル状態を再確認する。
+    /// ・終了状態を Verified / DeferredConcurrentUpdate / ManifestReadFailed / LockFailed / Canceled / Incomplete で厳密区別する。
     /// </summary>
     internal static Task<UploadBackupSummary?> ReconcileBackupSummaryWithLiveFilesAsync(
         UploadBackupSummary? summary,
         CancellationToken ct = default,
         Action<int, int, int, string>? onBackupProgress = null,
         Action<string>? log = null,
-        Func<string, CancellationToken, string>? computeSha256Override = null)
+        Func<string, CancellationToken, string>? computeSha256Override = null,
+        Action<int>? onBeforePostPassManifestCheckForTest = null)
     {
         if (summary == null || !summary.Enabled || summary.Snapshots == null)
         {
@@ -12533,17 +12629,17 @@ public class FtpTransferEngine : IAsyncDisposable
         }
 
         return Task.Run(() =>
-            ReconcileBackupSummaryWithLiveFilesCore(summary, ct, onBackupProgress, log, computeSha256Override),
+            ReconcileBackupSummaryWithLiveFilesCore(summary, ct, onBackupProgress, log, computeSha256Override, onBeforePostPassManifestCheckForTest),
             CancellationToken.None);
     }
 
     /// <summary>
-    /// 既存単体テスト互換の同期ラッパー（内部は単一パス SHA-256 最適化＋最小ロック実装を共有）。
+    /// 既存単体テスト互換の同期ラッパー（内部は単一パス SHA-256 最適化＋厳密終了状態判定を共有）。
     /// </summary>
     internal static UploadBackupSummary? ReconcileBackupSummaryWithLiveFiles(UploadBackupSummary? summary)
     {
         if (summary == null || !summary.Enabled || summary.Snapshots == null) return summary;
-        return ReconcileBackupSummaryWithLiveFilesCore(summary, CancellationToken.None, null, null, null);
+        return ReconcileBackupSummaryWithLiveFilesCore(summary, CancellationToken.None, null, null, null, null);
     }
 
     private static UploadBackupSummary ReconcileBackupSummaryWithLiveFilesCore(
@@ -12551,7 +12647,8 @@ public class FtpTransferEngine : IAsyncDisposable
         CancellationToken ct,
         Action<int, int, int, string>? onBackupProgress,
         Action<string>? log,
-        Func<string, CancellationToken, string>? computeSha256Override)
+        Func<string, CancellationToken, string>? computeSha256Override,
+        Action<int>? onBeforePostPassManifestCheckForTest)
     {
         var snapshots = summary.Snapshots!;
         string snapshotDir = summary.SnapshotDirectory ?? "";
@@ -12663,20 +12760,56 @@ public class FtpTransferEngine : IAsyncDisposable
         long verifiedIntactBytes = 0;
         int newFileCount = 0;
         bool manifestFileExists = false;
+        BackupReconciliationStatus finalStatus = BackupReconciliationStatus.Incomplete;
+        string? finalNote = null;
 
         try
         {
             ct.ThrowIfCancellationRequested();
 
-            var (hasManifest, manifestSha, manifestRawBytes) = TryReadManifestRawUnderShortLock(snapshotDir, manifestPath);
-            manifestFileExists = hasManifest;
+            var (readStatus, manifestSha, manifestRawBytes, readErr) = TryReadManifestRawUnderShortLock(snapshotDir, manifestPath, ct);
+            ct.ThrowIfCancellationRequested();
+            manifestFileExists = readStatus == ManifestShortReadStatus.Found;
+
+            bool initialManifestReadDegraded = false;
+            if (readStatus == ManifestShortReadStatus.LockFailed)
+            {
+                initialManifestReadDegraded = true;
+                finalStatus = BackupReconciliationStatus.LockFailed;
+                finalNote = $"manifest.json の排他ロック取得に失敗したため最新ディスク情報との照合を完了できませんでした ({readErr})。";
+                log?.Invoke($"[バックアップ最終検証・ロック失敗] {finalNote}");
+            }
+            else if (readStatus == ManifestShortReadStatus.ReadFailed)
+            {
+                initialManifestReadDegraded = true;
+                finalStatus = BackupReconciliationStatus.ManifestReadFailed;
+                finalNote = $"manifest.json の読み込みに失敗したため最新ディスク情報との照合を完了できませんでした ({readErr})。";
+                log?.Invoke($"[バックアップ最終検証・読込失敗] {finalNote}");
+            }
 
             const int maxReconcilePasses = 3; // 初回 1 回 ＋ 並行更新検知時の再検証最大 2 回
             for (int pass = 0; pass < maxReconcilePasses; pass++)
             {
                 ct.ThrowIfCancellationRequested();
 
-                var diskEntries = ParseManifestEntriesUnlocked(snapshotDir, manifestRawBytes);
+                bool manifestParseFailedThisPass = false;
+                string? manifestParseErr = null;
+                List<(BackupFileSnapshot Snap, bool WasAutoRecovered)> diskEntries;
+                if (readStatus == ManifestShortReadStatus.Found)
+                {
+                    var (parseOk, parsedEntries, parseErr) = ParseManifestEntriesUnlocked(snapshotDir, manifestRawBytes);
+                    diskEntries = parsedEntries;
+                    if (!parseOk)
+                    {
+                        manifestParseFailedThisPass = true;
+                        manifestParseErr = parseErr;
+                    }
+                }
+                else
+                {
+                    diskEntries = new List<(BackupFileSnapshot Snap, bool WasAutoRecovered)>();
+                }
+
                 var memCopy = CopyMemorySnapshotsBrief();
                 var diskByRemote = new Dictionary<string, (BackupFileSnapshot Snap, bool WasAutoRecovered)>(StringComparer.Ordinal);
                 foreach (var d in diskEntries)
@@ -12785,34 +12918,102 @@ public class FtpTransferEngine : IAsyncDisposable
                     onBackupProgress?.Invoke(passChecked, passIntact, Math.Max(1, totalCandidates), remotePath);
                 }
 
+                // P2-01 (v1.2.15): 初期読込でロック失敗・読込失敗・JSON 解析失敗があった場合は正常完了 (Verified) にしない
+                if (initialManifestReadDegraded)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    verifiedIntactCount = passIntact;
+                    verifiedIntactBytes = passBytes;
+                    newFileCount = passNew;
+                    break;
+                }
+                if (manifestParseFailedThisPass)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    finalStatus = BackupReconciliationStatus.ManifestReadFailed;
+                    finalNote = $"manifest.json の解析に失敗したため最新ディスク情報との整合を確定できませんでした ({manifestParseErr})。";
+                    log?.Invoke($"[バックアップ最終検証・解析失敗] {finalNote}");
+                    verifiedIntactCount = passIntact;
+                    verifiedIntactBytes = passBytes;
+                    newFileCount = passNew;
+                    break;
+                }
+
+                // テストフック（並行更新や最終確定直前キャンセルの決定的検証用）
+                onBeforePostPassManifestCheckForTest?.Invoke(pass);
+                ct.ThrowIfCancellationRequested();
+
                 // 検証中に別プロセス（自動復旧等）が manifest.json を並行更新していないかを最小ロックで再確認
                 if (!string.IsNullOrWhiteSpace(snapshotDir) && !string.IsNullOrWhiteSpace(manifestPath))
                 {
-                    var (reExists, reSha, reRawBytes) = TryReadManifestRawUnderShortLock(snapshotDir, manifestPath);
-                    manifestFileExists = reExists;
-                    bool manifestChangedConcurrently =
-                        (reExists != hasManifest) ||
-                        (reExists && !string.Equals(reSha, manifestSha, StringComparison.Ordinal));
-                    if (manifestChangedConcurrently && pass + 1 < maxReconcilePasses)
+                    var (reStatus, reSha, reRawBytes, reErr) = TryReadManifestRawUnderShortLock(snapshotDir, manifestPath, ct);
+                    ct.ThrowIfCancellationRequested();
+
+                    if (reStatus == ManifestShortReadStatus.LockFailed)
                     {
-                        log?.Invoke($"[バックアップ最終検証・再照合] 検証中に manifest.json の並行更新を検知したため差分を再確認します (pass {pass + 2}/{maxReconcilePasses})。");
-                        hasManifest = reExists;
-                        manifestSha = reSha;
-                        manifestRawBytes = reRawBytes;
-                        continue;
+                        finalStatus = BackupReconciliationStatus.LockFailed;
+                        finalNote = $"最終確認時の manifest.json 排他ロック取得に失敗したため検証結果を確定できませんでした ({reErr})。";
+                        log?.Invoke($"[バックアップ最終検証・最終確認ロック失敗] {finalNote}");
+                        verifiedIntactCount = passIntact;
+                        verifiedIntactBytes = passBytes;
+                        newFileCount = passNew;
+                        break;
+                    }
+                    if (reStatus == ManifestShortReadStatus.ReadFailed)
+                    {
+                        finalStatus = BackupReconciliationStatus.ManifestReadFailed;
+                        finalNote = $"最終確認時の manifest.json 読み込みに失敗したため検証結果を確定できませんでした ({reErr})。";
+                        log?.Invoke($"[バックアップ最終検証・最終確認読込失敗] {finalNote}");
+                        verifiedIntactCount = passIntact;
+                        verifiedIntactBytes = passBytes;
+                        newFileCount = passNew;
+                        break;
+                    }
+
+                    bool reExists = reStatus == ManifestShortReadStatus.Found;
+                    manifestFileExists = reExists;
+                    bool hadManifest = readStatus == ManifestShortReadStatus.Found;
+                    bool manifestChangedConcurrently =
+                        (reExists != hadManifest) ||
+                        (reExists && !string.Equals(reSha, manifestSha, StringComparison.Ordinal));
+                    if (manifestChangedConcurrently)
+                    {
+                        if (pass + 1 < maxReconcilePasses)
+                        {
+                            log?.Invoke($"[バックアップ最終検証・再照合] 検証中に manifest.json の並行更新を検知したため差分を再確認します (pass {pass + 2}/{maxReconcilePasses})。");
+                            readStatus = reStatus;
+                            manifestSha = reSha;
+                            manifestRawBytes = reRawBytes;
+                            continue;
+                        }
+
+                        // P2-01 (v1.2.15): 再検証上限に到達しても並行更新が継続していた場合は、
+                        // 古い情報で正常完了 (Verified) やメモリ上書きを行わず、DeferredConcurrentUpdate として明示保留する。
+                        finalStatus = BackupReconciliationStatus.DeferredConcurrentUpdate;
+                        finalNote = $"バックアップ最終検証中に manifest.json の並行更新が再検証上限 ({maxReconcilePasses} 回) に達したため、最新情報との整合確認を保留しました。";
+                        log?.Invoke($"[バックアップ最終検証・並行更新保留] {finalNote}");
+                        verifiedIntactCount = passIntact;
+                        verifiedIntactBytes = passBytes;
+                        newFileCount = passNew;
+                        break;
                     }
                 }
 
+                // P2-02 (v1.2.15): 最終結果を確定・反映する直前にも必ずキャンセル状態を再確認する
+                ct.ThrowIfCancellationRequested();
                 CommitAdoptedSnapshotsBrief(adoptedUpdates);
                 verifiedIntactCount = passIntact;
                 verifiedIntactBytes = passBytes;
                 newFileCount = passNew;
+                finalStatus = BackupReconciliationStatus.Verified;
+                finalNote = null;
                 break;
             }
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
-            log?.Invoke($"[バックアップ最終検証中断] キャンセルによりバックアップ最終整合検証を中断しました（中断前確認済み健全: {verifiedIntactCount:N0} 件）。");
+            string cancelNote = $"キャンセルによりバックアップ最終整合検証を中断しました（中断前確認済み健全: {verifiedIntactCount:N0} 件）。";
+            log?.Invoke($"[バックアップ最終検証中断] {cancelNote}");
             string canceledManifest = summary.ManifestPath;
             if (string.IsNullOrWhiteSpace(canceledManifest) && manifestFileExists)
             {
@@ -12823,7 +13024,9 @@ public class FtpTransferEngine : IAsyncDisposable
                 BackedUpCount = verifiedIntactCount,
                 TotalBytes = verifiedIntactBytes,
                 WasCanceled = true,
-                ManifestPath = canceledManifest
+                ManifestPath = canceledManifest,
+                ReconciliationStatus = BackupReconciliationStatus.Canceled,
+                ReconciliationNote = cancelNote
             };
         }
 
@@ -12835,9 +13038,11 @@ public class FtpTransferEngine : IAsyncDisposable
         return summary with
         {
             BackedUpCount = verifiedIntactCount,
-            NewFileCount = Math.Min(summary.NewFileCount, newFileCount),
+            NewFileCount = Math.Min(summary.NewFileCount, newCount),
             TotalBytes = verifiedIntactBytes,
-            ManifestPath = resolvedManifest
+            ManifestPath = resolvedManifest,
+            ReconciliationStatus = finalStatus,
+            ReconciliationNote = finalNote
         };
     }
 
@@ -12868,7 +13073,9 @@ public class FtpTransferEngine : IAsyncDisposable
                     canceled = result.CanceledCount,
                     scanErrors = result.ScanErrorCount,
                     wasCanceled = result.WasCanceled,
-                    authFailed = result.AuthFailed
+                    authFailed = result.AuthFailed,
+                    backupReconciliationStatus = backupSummary.ReconciliationStatus.ToString(),
+                    backupReconciliationNote = backupSummary.ReconciliationNote ?? ""
                 };
                 string json = JsonSerializer.Serialize(payload, new JsonSerializerOptions { WriteIndented = true });
                 string tmpPath = BuildIndependentLocalTempPath(resultPath);

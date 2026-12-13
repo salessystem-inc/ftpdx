@@ -570,6 +570,8 @@ public static class LocalizationManager
         ["backup.aborted_body"] = "アップロード前のサーバーファイル退避に失敗したため、既存ファイルを保護してアップロードを中止しました。\n\n理由:\n{0}",
         ["backup.aborted_status"] = "安全中断: バックアップ失敗のためアップロードを中止しました",
         ["backup.done_suffix"] = " / 事前退避: {0:N0}件",
+        ["backup.reconcile_canceled_suffix"] = " / バックアップ最終検証は中断 (確認済み {0:N0} 件)",
+        ["backup.reconcile_unconfirmed_suffix"] = " / バックアップ最終検証は保留 ({1}: 確認済み {0:N0} 件)",
         ["status.backing_up"] = "事前バックアップ中: {0:N0}/{1:N0} 件確認 (退避済み {2:N0} 件) {3}",
         ["overwrite.title"] = "FTPDX - ファイル上書き確認",
         ["overwrite.header"] = "リモートサーバー上に同名のファイルが既に存在します。上書きしますか？",
@@ -1090,6 +1092,8 @@ public static class LocalizationManager
         ["backup.aborted_body"] = "Pre-upload backup of existing remote files failed, so the upload was aborted to protect server files.\n\nReason:\n{0}",
         ["backup.aborted_status"] = "Safely aborted: pre-upload backup failed",
         ["backup.done_suffix"] = " / Backed up: {0:N0}",
+        ["backup.reconcile_canceled_suffix"] = " / Backup final verification canceled ({0:N0} verified)",
+        ["backup.reconcile_unconfirmed_suffix"] = " / Backup final verification pending ({1}: {0:N0} verified)",
         ["status.backing_up"] = "Pre-upload backup: {0:N0}/{1:N0} checked ({2:N0} saved) {3}",
         ["overwrite.title"] = "FTPDX - Confirm File Overwrite",
         ["overwrite.header"] = "A file with the same name already exists on the remote server. Overwrite it?",
@@ -1364,7 +1368,7 @@ public static class LocalizationManager
             Code = "xx-XX",
             Name = "Your Language Name",
             Author = "Your Name",
-            Version = "1.2.14",
+            Version = "1.2.15",
             Strings = new Dictionary<string, string>(baseDict, StringComparer.Ordinal)
         };
 

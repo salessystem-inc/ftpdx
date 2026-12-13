@@ -24,7 +24,7 @@ namespace FTPDX.Desktop;
 
 public sealed class MainWindow : Window
 {
-    private const string AppVersion = "1.2.14";
+    private const string AppVersion = "1.2.15";
 
     private readonly FtpTransferEngine _engine = new();
     private readonly AppSettings _settings;
@@ -2580,7 +2580,26 @@ public sealed class MainWindow : Window
         foreach (var f in _failedItems) _failedViewItems.Add(new FailedPaneItem(f));
         _tabFailed.Header = T("tab.failed", _failedItems.Count);
         _progressBar.Value = res.WasCanceled ? _progressBar.Value : 100;
-        EnqueueLog($"Transfer finished: Completed={res.Completed}, Skipped={res.Skipped}, Failed={res.Failed}, Canceled={res.CanceledCount}");
+        string bkStatusSuffix = "";
+        if (res.BackupSummary is { Enabled: true } bsum)
+        {
+            if (bsum.ReconciliationStatus == BackupReconciliationStatus.Canceled)
+            {
+                bkStatusSuffix = T("backup.reconcile_canceled_suffix", bsum.BackedUpCount);
+            }
+            else if (bsum.ReconciliationStatus is BackupReconciliationStatus.DeferredConcurrentUpdate
+                     or BackupReconciliationStatus.ManifestReadFailed
+                     or BackupReconciliationStatus.LockFailed
+                     or BackupReconciliationStatus.Incomplete)
+            {
+                bkStatusSuffix = T("backup.reconcile_unconfirmed_suffix", bsum.BackedUpCount, bsum.ReconciliationStatus.ToString());
+            }
+            else if (bsum.BackedUpCount > 0)
+            {
+                bkStatusSuffix = T("backup.done_suffix", bsum.BackedUpCount);
+            }
+        }
+        EnqueueLog($"Transfer finished: Completed={res.Completed}, Skipped={res.Skipped}, Failed={res.Failed}, Canceled={res.CanceledCount}{bkStatusSuffix}");
         UpdateActionButtons();
     }
 

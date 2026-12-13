@@ -15,7 +15,7 @@ namespace FTPDX;
 
 public class MainForm : Form
 {
-    private const string AppVersion = "v1.2.14";
+    private const string AppVersion = "v1.2.15";
 
     private readonly FtpTransferEngine _engine = new();
     private CancellationTokenSource? _transferCts;
@@ -5433,9 +5433,23 @@ public class MainForm : Form
         _progressBar.Value = Math.Clamp(total, _progressBar.Minimum, _progressBar.Maximum);
 
         string doneMsg = T("msg.transfer_done", label, res.Completed, res.Skipped, res.Failed, elapsed);
-        if (res.BackupSummary is { Enabled: true, BackedUpCount: > 0 } bsum)
+        if (res.BackupSummary is { Enabled: true } bsum)
         {
-            doneMsg += T("backup.done_suffix", bsum.BackedUpCount);
+            if (bsum.ReconciliationStatus == BackupReconciliationStatus.Canceled)
+            {
+                doneMsg += T("backup.reconcile_canceled_suffix", bsum.BackedUpCount);
+            }
+            else if (bsum.ReconciliationStatus is BackupReconciliationStatus.DeferredConcurrentUpdate
+                     or BackupReconciliationStatus.ManifestReadFailed
+                     or BackupReconciliationStatus.LockFailed
+                     or BackupReconciliationStatus.Incomplete)
+            {
+                doneMsg += T("backup.reconcile_unconfirmed_suffix", bsum.BackedUpCount, bsum.ReconciliationStatus.ToString());
+            }
+            else if (bsum.BackedUpCount > 0)
+            {
+                doneMsg += T("backup.done_suffix", bsum.BackedUpCount);
+            }
         }
         EnqueueLog($"=== {doneMsg} ===");
         _lblStatus.Text = doneMsg;

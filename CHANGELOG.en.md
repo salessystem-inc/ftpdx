@@ -1,3 +1,14 @@
+## [v1.2.15] - 2026-12-14 (All v1.2.14 Review Fixes — P2-01 + P2-02: Explicit Backup Reconciliation Termination States, Cancellable Manifest Lock Wait & Upload-vs-Reconciliation Cancel Separation)
+
+### Fixed & Improved (P2: All 2 Resolved)
+- **[P2-01] Distinguished normal completion from retry-cap deferral, manifest read/parse failure, and lock failure (`FtpTransferEngine.cs`)**:
+  - Added `BackupReconciliationStatus` (`NotRun`, `Verified`, `DeferredConcurrentUpdate`, `ManifestReadFailed`, `LockFailed`, `Canceled`, `Incomplete`) plus `ReconciliationStatus` and `ReconciliationNote` on `UploadBackupSummary` (also recorded in `transfer_result.json` and surfaced in WinForms/Avalonia UI).
+  - Updated `TryReadManifestRawUnderShortLock()` and `ParseManifestEntriesUnlocked()` to distinguish `NotFound`, `LockFailed`, and `ReadFailed`/parse errors, and ensured hitting the 3-pass concurrent-update cap returns `DeferredConcurrentUpdate` without committing stale snapshots.
+- **[P2-02] Propagated `CancellationToken` through manifest lock waiting and separated upload completion from post-upload verification cancellation (`FtpTransferEngine.cs`, `MainForm.cs`, `MainWindow.cs`, `LocalizationManager.cs`, `lang/*.json`)**:
+  - Added 50ms cooperative cancellation polling to `ExecuteWithBackupManifestLock()` and added pre-commit `ct.ThrowIfCancellationRequested()` checks after the final manifest read.
+  - Added `ApplyPostUploadBackupReconciliationResult()` so canceling post-upload backup reconciliation never retroactively flips a completed `TransferResult.WasCanceled` to `true`, keeping transfer completion and verification cancellation cleanly separated.
+- **[Tests]** Added 5 `[Fact]` tests covering continuous concurrent updates hitting the 3-pass retry cap, `ManifestReadFailed` vs `LockFailed` classification, prompt cancellation during manifest lock wait, cancellation right before final commit, and upload-completion vs verification-cancellation separation (569 total cases: 532 Core on 3 OSes + 37 Windows).
+
 ## [v1.2.14] - 2026-12-14 (v1.2.13 Review P2-01 Fix: Single-Pass Off-UI-Thread Cancellable Backup Reconciliation, Sub-Millisecond Manifest Lock Hold & Concurrent-Update Delta Re-Check)
 
 ### Fixed & Improved (P2: Resolved + Desktop Progress Polish)

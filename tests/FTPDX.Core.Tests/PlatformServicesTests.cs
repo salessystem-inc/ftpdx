@@ -12725,5 +12725,247 @@ public sealed class PlatformServicesTests : IDisposable
         cts.Cancel();
         Assert.Throws<OperationCanceledException>(() => FtpTransferEngine.IsExistingLocalBackupFileIntact(snap, cts.Token));
     }
+
+    [Fact]
+    public async Task ReconcileBackupSummaryWithLiveFilesAsync_ContinuousConcurrentManifestUpdatesHitRetryLimit_ReturnsDeferredConcurrentUpdateWithoutCommittingStale()
+    {
+        // P2-01 (v1.2.15):
+        string snapDir = Path.Combine(_tempRoot, "v1215_p201_retry_cap");
+        string filesDir = Path.Combine(snapDir, "files");
+        Directory.CreateDirectory(filesDir);
+        string manifestPath = Path.Combine(snapDir, "manifest.json");
+        var conn = new FtpConnectionInfo("ftp.example.jp", 21, "deploy", "secret", EncryptionOption.PlainFtp);
+        var syncRoot = new object();
+        var snapshots = new System.Collections.Concurrent.ConcurrentDictionary<string, BackupFileSnapshot>(StringComparer.Ordinal);
+
+        string fA = Path.Combine(filesDir, "a.html");
+        File.WriteAllText(fA, "ORIG_A_16_BYTES!", new UTF8Encoding(false));
+        string shaA = FtpTransferEngine.ComputeFileSha256Strict(fA);
+        snapshots["/a.html"] = new BackupFileSnapshot("/a.html", true, 16, DateTime.UtcNow, fA, "files/a.html", shaA, false);
+        FtpTransferEngine.WriteBackupManifestStrict(snapDir, conn, conn.Host, "/", snapshots, syncRoot);
+
+        var rawSummary = new UploadBackupSummary(
+            Enabled: true, SnapshotDirectory: snapDir, CheckedCount: 1, BackedUpCount: 1,
+            NewFileCount: 0, FailedCount: 0, TotalBytes: 16,
+            WasCanceled: false, AuthFailed: false, AbortedUpload: false, AbortReason: null,
+            Snapshots: snapshots, ManifestPath: manifestPath, FilesDirectory: filesDir, ManifestSyncRoot: syncRoot);
+
+        int hookPassCount = 0;
+        var logs = new List<string>();
+        var reconciled = await FtpTransferEngine.ReconcileBackupSummaryWithLiveFilesAsync(
+            rawSummary,
+            CancellationToken.None,
+            log: m => logs.Add(m),
+            onBeforePostPassManifestCheckForTest: passIdx =>
+            {
+                hookPassCount++;
+                string extraFile = Path.Combine(filesDir, $"conc_{passIdx}.html");
+                File.WriteAllText(extraFile, $"CONC_{passIdx:D2}_16_BYTES", new UTF8Encoding(false));
+                string extraSha = FtpTransferEngine.ComputeFileSha256Strict(extraFile);
+                var entry = new UploadJournalEntry
+                {
+                    Id = $"v1215-cap-{passIdx}",
+                    ResourceKey = FtpTransferEngine.BuildResourceKey(conn),
+                    SiteKey = FtpTransferEngine.BuildSiteKey(conn),
+                    Host = conn.Host,
+                    Port = conn.Port,
+                    User = conn.User,
+                    RemotePath = $"/conc_{passIdx}.html",
+                    LocalBackupRequirement = LocalBackupRequirement.Required,
+                    LocalBackupPath = extraFile,
+                    LocalBackupSha256 = extraSha,
+                    LocalBackupSize = 16,
+                    LocalBackupSnapshotDir = snapDir,
+                    LocalBackupManifestPath = manifestPath
+                };
+                FtpTransferEngine.UpdateBackupManifestAfterAutoRecoveryStrict(extraFile, entry, conn, extraFile, extraSha, 16);
+            });
+
+        Assert.NotNull(reconciled);
+        Assert.Equal(3, hookPassCount);
+        Assert.Equal(BackupReconciliationStatus.DeferredConcurrentUpdate, reconciled!.ReconciliationStatus);
+        Assert.False(string.IsNullOrWhiteSpace(reconciled.ReconciliationNote));
+        Assert.False(reconciled.WasCanceled);
+        Assert.Contains(logs, l => l.Contains("並行更新保留"));
+        Assert.False(snapshots.ContainsKey("/conc_2.html"));
+    }
+
+    [Fact]
+    public async Task ReconcileBackupSummaryWithLiveFilesAsync_DistinguishesManifestParseFailureAndLockFailureFromNotFoundAndVerified()
+    {
+        // P2-01 (v1.2.15):
+        // Case 1: manifest.json is corrupt/unparseable JSON -> ReconciliationStatus == ManifestReadFailed (NOT Verified!)
+        string snapDir1 = Path.Combine(_tempRoot, "v1215_p201_readfail");
+        string filesDir1 = Path.Combine(snapDir1, "files");
+        Directory.CreateDirectory(filesDir1);
+        string f1 = Path.Combine(filesDir1, "a.html");
+        File.WriteAllText(f1, "ORIG_A_16_BYTES!", new UTF8Encoding(false));
+        string sha1 = FtpTransferEngine.ComputeFileSha256Strict(f1);
+        string manifest1 = Path.Combine(snapDir1, "manifest.json");
+        File.WriteAllText(manifest1, "{ NOT_VALID_JSON !!!", new UTF8Encoding(false));
+
+        var snaps1 = new System.Collections.Concurrent.ConcurrentDictionary<string, BackupFileSnapshot>(StringComparer.Ordinal);
+        snaps1["/a.html"] = new BackupFileSnapshot("/a.html", true, 16, DateTime.UtcNow, f1, "files/a.html", sha1, false);
+        var sum1 = new UploadBackupSummary(
+            true, snapDir1, 1, 1, 0, 0, 16, false, false, false, null, snaps1, manifest1, filesDir1);
+
+        var rec1 = await FtpTransferEngine.ReconcileBackupSummaryWithLiveFilesAsync(sum1, CancellationToken.None);
+        Assert.NotNull(rec1);
+        Assert.Equal(BackupReconciliationStatus.ManifestReadFailed, rec1!.ReconciliationStatus);
+        Assert.False(string.IsNullOrWhiteSpace(rec1.ReconciliationNote));
+        Assert.Equal(1, rec1.BackedUpCount);
+
+        // Case 2: Manifest cross-process lock is held past timeout -> ReconciliationStatus == LockFailed (NOT NotFound / NOT Verified!)
+        string snapDir2 = Path.Combine(_tempRoot, "v1215_p201_lockfail");
+        string filesDir2 = Path.Combine(snapDir2, "files");
+        Directory.CreateDirectory(filesDir2);
+        string f2 = Path.Combine(filesDir2, "b.html");
+        File.WriteAllText(f2, "ORIG_B_16_BYTES!", new UTF8Encoding(false));
+        string sha2 = FtpTransferEngine.ComputeFileSha256Strict(f2);
+        string manifest2 = Path.Combine(snapDir2, "manifest.json");
+        var conn = new FtpConnectionInfo("ftp.example.jp", 21, "deploy", "secret", EncryptionOption.PlainFtp);
+        var snaps2 = new System.Collections.Concurrent.ConcurrentDictionary<string, BackupFileSnapshot>(StringComparer.Ordinal);
+        snaps2["/b.html"] = new BackupFileSnapshot("/b.html", true, 16, DateTime.UtcNow, f2, "files/b.html", sha2, false);
+        FtpTransferEngine.WriteBackupManifestStrict(snapDir2, conn, conn.Host, "/", snaps2, new object());
+
+        var (lockName, lockDir) = FtpTransferEngine.BuildBackupManifestLockIdentity(snapDir2);
+        using var held = new ManualResetEventSlim(false);
+        using var release = new ManualResetEventSlim(false);
+        var holder = new Thread(() =>
+        {
+            using var h = PlatformServices.CrossProcessLock.TryAcquireHandle(lockName, lockDir, TimeSpan.FromSeconds(5));
+            Assert.NotNull(h);
+            held.Set();
+            release.Wait(TimeSpan.FromSeconds(5));
+        }) { IsBackground = true };
+        holder.Start();
+        Assert.True(held.Wait(TimeSpan.FromSeconds(3)));
+
+        try
+        {
+            FtpTransferEngine.BackupManifestLockTimeoutOverrideForTest = TimeSpan.FromMilliseconds(120);
+            var sum2 = new UploadBackupSummary(
+                true, snapDir2, 1, 1, 0, 0, 16, false, false, false, null, snaps2, manifest2, filesDir2);
+            var rec2 = await FtpTransferEngine.ReconcileBackupSummaryWithLiveFilesAsync(sum2, CancellationToken.None);
+            Assert.NotNull(rec2);
+            Assert.Equal(BackupReconciliationStatus.LockFailed, rec2!.ReconciliationStatus);
+            Assert.False(string.IsNullOrWhiteSpace(rec2.ReconciliationNote));
+        }
+        finally
+        {
+            FtpTransferEngine.BackupManifestLockTimeoutOverrideForTest = null;
+            release.Set();
+            holder.Join(3000);
+        }
+    }
+
+    [Fact]
+    public async Task ReconcileBackupSummaryWithLiveFilesAsync_CancelsPromptlyWhileWaitingForManifestCrossProcessLock()
+    {
+        // P2-02 (v1.2.15):
+        string snapDir = Path.Combine(_tempRoot, "v1215_p202_lock_cancel");
+        string filesDir = Path.Combine(snapDir, "files");
+        Directory.CreateDirectory(filesDir);
+        string f = Path.Combine(filesDir, "a.html");
+        File.WriteAllText(f, "ORIG_A_16_BYTES!", new UTF8Encoding(false));
+        string sha = FtpTransferEngine.ComputeFileSha256Strict(f);
+        string manifestPath = Path.Combine(snapDir, "manifest.json");
+        var conn = new FtpConnectionInfo("ftp.example.jp", 21, "deploy", "secret", EncryptionOption.PlainFtp);
+        var snaps = new System.Collections.Concurrent.ConcurrentDictionary<string, BackupFileSnapshot>(StringComparer.Ordinal);
+        snaps["/a.html"] = new BackupFileSnapshot("/a.html", true, 16, DateTime.UtcNow, f, "files/a.html", sha, false);
+        FtpTransferEngine.WriteBackupManifestStrict(snapDir, conn, conn.Host, "/", snaps, new object());
+
+        var (lockName, lockDir) = FtpTransferEngine.BuildBackupManifestLockIdentity(snapDir);
+        using var held = new ManualResetEventSlim(false);
+        using var release = new ManualResetEventSlim(false);
+        var holder = new Thread(() =>
+        {
+            using var h = PlatformServices.CrossProcessLock.TryAcquireHandle(lockName, lockDir, TimeSpan.FromSeconds(5));
+            Assert.NotNull(h);
+            held.Set();
+            release.Wait(TimeSpan.FromSeconds(5));
+        }) { IsBackground = true };
+        holder.Start();
+        Assert.True(held.Wait(TimeSpan.FromSeconds(3)));
+
+        try
+        {
+            using var cts = new CancellationTokenSource();
+            cts.CancelAfter(150);
+
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            var rawSummary = new UploadBackupSummary(
+                true, snapDir, 1, 1, 0, 0, 16, false, false, false, null, snaps, manifestPath, filesDir);
+            var reconciled = await FtpTransferEngine.ReconcileBackupSummaryWithLiveFilesAsync(rawSummary, cts.Token);
+            sw.Stop();
+
+            Assert.NotNull(reconciled);
+            Assert.Equal(BackupReconciliationStatus.Canceled, reconciled!.ReconciliationStatus);
+            Assert.True(reconciled.WasCanceled);
+            Assert.True(sw.Elapsed < TimeSpan.FromSeconds(3), $"Lock-wait cancel took too long: {sw.Elapsed.TotalMilliseconds:F0} ms");
+        }
+        finally
+        {
+            release.Set();
+            holder.Join(3000);
+        }
+    }
+
+    [Fact]
+    public async Task ReconcileBackupSummaryWithLiveFilesAsync_CancelRightBeforeFinalCommitAfterAllFilesHashed_ReturnsCanceledNotVerified()
+    {
+        // P2-02 (v1.2.15):
+        string snapDir = Path.Combine(_tempRoot, "v1215_p202_precommit_cancel");
+        string filesDir = Path.Combine(snapDir, "files");
+        Directory.CreateDirectory(filesDir);
+        string f = Path.Combine(filesDir, "a.html");
+        File.WriteAllText(f, "ORIG_A_16_BYTES!", new UTF8Encoding(false));
+        string sha = FtpTransferEngine.ComputeFileSha256Strict(f);
+        string manifestPath = Path.Combine(snapDir, "manifest.json");
+        var conn = new FtpConnectionInfo("ftp.example.jp", 21, "deploy", "secret", EncryptionOption.PlainFtp);
+        var snaps = new System.Collections.Concurrent.ConcurrentDictionary<string, BackupFileSnapshot>(StringComparer.Ordinal);
+        snaps["/a.html"] = new BackupFileSnapshot("/a.html", true, 16, DateTime.UtcNow, f, "files/a.html", sha, false);
+        FtpTransferEngine.WriteBackupManifestStrict(snapDir, conn, conn.Host, "/", snaps, new object());
+
+        var rawSummary = new UploadBackupSummary(
+            true, snapDir, 1, 1, 0, 0, 16, false, false, false, null, snaps, manifestPath, filesDir);
+
+        using var cts = new CancellationTokenSource();
+        var reconciled = await FtpTransferEngine.ReconcileBackupSummaryWithLiveFilesAsync(
+            rawSummary,
+            cts.Token,
+            onBeforePostPassManifestCheckForTest: _ => cts.Cancel());
+
+        Assert.NotNull(reconciled);
+        Assert.Equal(BackupReconciliationStatus.Canceled, reconciled!.ReconciliationStatus);
+        Assert.True(reconciled.WasCanceled);
+        Assert.Equal(1, reconciled.BackedUpCount);
+    }
+
+    [Fact]
+    public void ApplyPostUploadBackupReconciliationResult_PreservesCompletedUploadWhenOnlyPostUploadBackupVerificationIsCanceledOrDeferred()
+    {
+        // P2-02 (v1.2.15):
+        var completedUpload = new TransferResult(
+            Completed: 3, Skipped: 0, Failed: 0, WasCanceled: false, AuthFailed: false, Failures: new List<FailedTransferItem>());
+
+        var canceledReconcileSummary = new UploadBackupSummary(
+            Enabled: true, SnapshotDirectory: "/tmp/snap", CheckedCount: 3, BackedUpCount: 1, NewFileCount: 0, FailedCount: 0,
+            TotalBytes: 16, WasCanceled: true, AuthFailed: false, AbortedUpload: false, AbortReason: null,
+            ReconciliationStatus: BackupReconciliationStatus.Canceled,
+            ReconciliationNote: "キャンセルにより中断");
+
+        var finalCanceled = FtpTransferEngine.ApplyPostUploadBackupReconciliationResult(completedUpload, canceledReconcileSummary);
+        Assert.False(finalCanceled.WasCanceled);
+        Assert.Equal(3, finalCanceled.Completed);
+        Assert.NotNull(finalCanceled.BackupSummary);
+        Assert.Equal(BackupReconciliationStatus.Canceled, finalCanceled.BackupSummary!.ReconciliationStatus);
+        Assert.True(finalCanceled.BackupSummary.WasCanceled);
+
+        var canceledUpload = completedUpload with { WasCanceled = true, CanceledCount = 1 };
+        var finalBothCanceled = FtpTransferEngine.ApplyPostUploadBackupReconciliationResult(canceledUpload, canceledReconcileSummary);
+        Assert.True(finalBothCanceled.WasCanceled);
+        Assert.Equal(BackupReconciliationStatus.Canceled, finalBothCanceled.BackupSummary!.ReconciliationStatus);
+    }
 }
 
