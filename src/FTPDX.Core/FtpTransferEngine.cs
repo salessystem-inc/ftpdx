@@ -6344,13 +6344,54 @@ public class FtpTransferEngine : IAsyncDisposable
         return true;
     }
 
-    private static bool TryValidateExistingFtpdxManifestFile(string manifestPath, FtpConnectionInfo info)
+    internal static TimeSpan? BackupManifestLockTimeoutOverrideForTest { get; set; }
+
+    /// <summary>
+    /// P2-01 (v1.2.11): スナップショットディレクトリ単位のクロスプロセス＆クロススレッド排他ロック識別子を算出する。
+    /// ・ロックファイル自体は AppData（テスト時は JournalDirectoryOverride）配下に配置し、バックアップフォルダを汚さない。
+    /// </summary>
+    internal static (string LockName, string LockDirectory) BuildBackupManifestLockIdentity(string snapshotDir)
     {
+        string fullSnap = Path.GetFullPath(snapshotDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        string canonicalKey = OperatingSystem.IsWindows() ? fullSnap.ToLowerInvariant() : fullSnap;
+        string hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(canonicalKey))).ToLowerInvariant()[..16];
+        string lockName = $"Local\\FTPDX.BackupManifest.{hash}";
+        string lockDir = !string.IsNullOrWhiteSpace(UploadRecoveryJournal.JournalDirectoryOverride)
+            ? UploadRecoveryJournal.JournalDirectoryOverride!
+            : PlatformServices.AppDataPaths.GetAppDataDirectory();
+        return (lockName, lockDir);
+    }
+
+    /// <summary>
+    /// P2-01 (v1.2.11): 同一スナップショットの manifest.json に対する読込・更新・原子的置換・再検証を一体の排他区間で直列化する。
+    /// 通常アップロード (WriteBackupManifestStrict) と複数スレッド／複数プロセスによる自動復旧 (UpdateBackupManifestAfterAutoRecoveryStrict) の
+    /// 双方が共通ロックを使用するため、並行更新時のロストアップデートを構造的に防止する。
+    /// </summary>
+    internal static T ExecuteWithBackupManifestLock<T>(string snapshotDir, Func<T> action, TimeSpan? timeoutOverride = null)
+    {
+        var (lockName, lockDir) = BuildBackupManifestLockIdentity(snapshotDir);
+        TimeSpan effectiveTimeout = timeoutOverride ?? BackupManifestLockTimeoutOverrideForTest ?? TimeSpan.FromSeconds(15);
+        return PlatformServices.CrossProcessLock.ExecuteWithLock(
+            lockName,
+            lockDir,
+            effectiveTimeout,
+            $"バックアップマニフェスト ({snapshotDir}) の排他ロックを {effectiveTimeout.TotalSeconds:0.#} 秒以内に取得できませんでした。",
+            action);
+    }
+
+    private static bool TryLoadAuthenticFtpdxManifestObject(string manifestPath, FtpConnectionInfo info, out JsonObject? parsedObj)
+    {
+        parsedObj = null;
         if (!File.Exists(manifestPath)) return false;
         try
         {
             var parsed = JsonNode.Parse(File.ReadAllText(manifestPath, Encoding.UTF8)) as JsonObject;
-            return IsAuthenticFtpdxBackupManifestObject(parsed, info, out _);
+            if (IsAuthenticFtpdxBackupManifestObject(parsed, info, out _))
+            {
+                parsedObj = parsed;
+                return true;
+            }
+            return false;
         }
         catch
         {
@@ -6358,11 +6399,31 @@ public class FtpTransferEngine : IAsyncDisposable
         }
     }
 
+    private static bool ManifestContainsRemotePath(JsonObject manifestObj, string canonicalRemote, string virtualRemote)
+    {
+        if (manifestObj["entries"] is not JsonArray arr) return false;
+        foreach (var node in arr)
+        {
+            if (node is JsonObject obj)
+            {
+                string rp = obj["remotePath"]?.GetValue<string>() ?? "";
+                if (string.Equals(rp, canonicalRemote, StringComparison.Ordinal) ||
+                    string.Equals(rp, virtualRemote, StringComparison.Ordinal))
+                {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     /// <summary>
-    /// P2-02 (v1.2.9) / P2-01 (v1.2.10): PC 側バックアップファイルの管理用スナップショットディレクトリと manifest.json を特定する。
-    /// 1) 復旧ジャーナルに記録済みの LocalBackupSnapshotDir / LocalBackupManifestPath を最優先で使用し、ファイル名推測に依存しない。
-    /// 2) ジャーナルに未記録の旧エントリ向けフォールバックでも、実ファイル格納先 (files/ 配下) に置かれた
-    ///    利用者 Web サイトの manifest.json (PWA マニフェスト等) は絶対に採用せず、files 境界外の正当な FTPDX 管理用マニフェストのみを識別する。
+    /// P2-02 (v1.2.9) / P2-01 (v1.2.10) / P2-02 (v1.2.11): PC 側バックアップファイルの管理用スナップショットディレクトリと manifest.json を特定する。
+    /// 1) 復旧ジャーナルに記録済みの LocalBackupSnapshotDir / LocalBackupManifestPath を最優先で使用し、推測に依存しない。
+    /// 2) ジャーナルに未記録の旧形式エントリでは、固定 16 階層の上限を撤廃してファイルシステムルートまで循環検知付きで全階層を走査し、
+    ///    実在かつ接続先帰属が一致する正当な FTPDX 管理用 manifest.json のみを確定採用する。
+    /// 3) 正当な管理用 manifest.json を確定できない（存在しない・破損している・複数候補で曖昧）場合は、
+    ///    不確実な推測による別フォルダへの新規作成を一切行わず例外送出してサーバー上の旧版を保護する（フェイルクローズ）。
     /// </summary>
     internal static (string SnapshotDir, string ManifestPath) ResolveBackupManifestLocationForRecovery(
         UploadJournalEntry entry,
@@ -6405,12 +6466,13 @@ public class FtpTransferEngine : IAsyncDisposable
             return (snapDir, expectedManifest);
         }
 
-        // 2) 旧形式エントリ向けフォールバック:
+        // 2) 旧形式エントリ向けフォールバック（階層上限なし・循環検知付きでファイルシステムルートまで走査）:
         //    実ファイル格納先 (files/ 配下) の利用者 manifest.json (PWA 用等) と誤認しないよう、
-        //    上位の "files" 境界ディレクトリ群を収集し、最外郭の正当な FTPDX 管理用 manifest.json を優先採用する。
+        //    上位の "files" 境界の親ディレクトリ群をすべて収集し、実在かつ正当な FTPDX 管理用 manifest.json のみを候補とする。
         var filesAncestors = new List<string>();
+        var visitedDirs = new HashSet<string>(pathCmp);
         string? cur = backupDir;
-        for (int depth = 0; depth < 16 && !string.IsNullOrEmpty(cur); depth++)
+        while (!string.IsNullOrEmpty(cur) && visitedDirs.Add(cur))
         {
             if (string.Equals(Path.GetFileName(cur), "files", StringComparison.OrdinalIgnoreCase))
             {
@@ -6420,34 +6482,66 @@ public class FtpTransferEngine : IAsyncDisposable
                     filesAncestors.Add(parentOfFiles);
                 }
             }
-            cur = Path.GetDirectoryName(cur);
+            string? parent = Path.GetDirectoryName(cur);
+            if (string.IsNullOrEmpty(parent) || string.Equals(parent, cur, pathCmp))
+            {
+                break;
+            }
+            cur = parent;
         }
 
-        // 2a) 外側（上位）から優先して、正当な FTPDX 管理用 manifest.json が実在するスナップショット親を採用
+        string canonicalRemote = entry.RemotePath;
+        string virtualRemote = TryToVirtualRemotePath(info, entry.RemotePath, out var vPath) ? vPath : entry.RemotePath;
+
+        var authenticCandidates = new List<(string SnapDir, string ManifestPath, bool MatchesRemoteEntry)>();
         for (int i = filesAncestors.Count - 1; i >= 0; i--)
         {
             string snapCand = filesAncestors[i];
             string manifestCand = Path.Combine(snapCand, "manifest.json");
-            if (TryValidateExistingFtpdxManifestFile(manifestCand, info))
+            if (TryLoadAuthenticFtpdxManifestObject(manifestCand, info, out var parsedManifest) && parsedManifest != null)
             {
-                return (snapCand, manifestCand);
+                bool matchesRemote = ManifestContainsRemotePath(parsedManifest, canonicalRemote, virtualRemote);
+                authenticCandidates.Add((snapCand, manifestCand, matchesRemote));
             }
         }
 
-        // 2b) 既存 manifest.json がまだ無い／破損している場合は、最外郭の "files" 親（ただし親に利用者ファイルがない位置）を返す
-        if (filesAncestors.Count > 0)
+        // files 境界が見つからないフラット構成でも、backupDir 直下に正当な既存 FTPDX 管理用 manifest.json が実在する場合のみ採用
+        if (authenticCandidates.Count == 0 && filesAncestors.Count == 0)
         {
-            string outermostSnap = filesAncestors[^1];
-            return (outermostSnap, Path.Combine(outermostSnap, "manifest.json"));
+            string flatManifest = Path.Combine(backupDir, "manifest.json");
+            if (!string.Equals(fullBackupPath, Path.GetFullPath(flatManifest), pathCmp) &&
+                TryLoadAuthenticFtpdxManifestObject(flatManifest, info, out var parsedFlat) &&
+                parsedFlat != null)
+            {
+                bool matchesRemote = ManifestContainsRemotePath(parsedFlat, canonicalRemote, virtualRemote);
+                authenticCandidates.Add((backupDir, flatManifest, matchesRemote));
+            }
         }
 
-        // 3) フラット構成（files サブフォルダなし）のフォールバック: backupDir 自体
-        return (backupDir, Path.Combine(backupDir, "manifest.json"));
+        if (authenticCandidates.Count == 1)
+        {
+            return (authenticCandidates[0].SnapDir, authenticCandidates[0].ManifestPath);
+        }
+
+        if (authenticCandidates.Count > 1)
+        {
+            var exactRemoteMatches = authenticCandidates.Where(c => c.MatchesRemoteEntry).ToList();
+            if (exactRemoteMatches.Count == 1)
+            {
+                return (exactRemoteMatches[0].SnapDir, exactRemoteMatches[0].ManifestPath);
+            }
+            throw new IOException($"旧形式バックアップファイル ({fullBackupPath}) の上位に複数の正当な FTPDX manifest.json が存在し帰属先を一意に特定できないため、安全のため自動復旧を保留しました。");
+        }
+
+        // P2-02 (v1.2.11): 正当なスナップショット管理用 manifest.json を確定できない場合は、
+        // 不確実な推測による別フォルダへの新規作成を一切行わず例外送出してサーバー旧版を保護する。
+        throw new IOException($"旧形式の復旧エントリ ({entry.RemotePath}) に対応する正当な FTPDX 管理用 manifest.json を特定できなかったため、推測による新規作成を行わずサーバー上の旧版を保護しました: {fullBackupPath}");
     }
 
     /// <summary>
-    /// P2-02 (v1.2.9) / P2-01 (v1.2.10): 自動復旧で PC 側バックアップを再取得・SHA-256 検証した直後に、
-    /// 対応する管理用 manifest.json の正当性・帰属を検証したうえで参照先 (relativeBackupPath)・サイズ・SHA-256 を原子更新・再照合する。
+    /// P2-02 (v1.2.9) / P2-01 (v1.2.10) / P2-01 (v1.2.11): 自動復旧で PC 側バックアップを再取得・SHA-256 検証した直後に、
+    /// スナップショット単位のクロスプロセス排他ロック下で管理用 manifest.json の正当性・帰属を検証し、
+    /// 参照先 (relativeBackupPath)・サイズ・SHA-256 を読込→更新→原子的置換→再照合まで一体実行する。
     /// 利用者の Web サイト用 manifest.json や別スナップショットのマニフェストは絶対に書き換えず、失敗時は例外送出してサーバー旧版を保護する。
     /// </summary>
     internal static (string SnapshotDir, string ManifestPath) UpdateBackupManifestAfterAutoRecoveryStrict(
@@ -6459,130 +6553,135 @@ public class FtpTransferEngine : IAsyncDisposable
         long downloadedSz)
     {
         var (snapshotDir, manifestPath) = ResolveBackupManifestLocationForRecovery(entry, info, originalBackupPath);
-        Directory.CreateDirectory(snapshotDir);
-        ValidateNoReparsePointFromRoot(snapshotDir);
-        ValidateNoReparsePointInPathHierarchy(snapshotDir, recoveredLocalPath);
 
-        var pathCmp = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
-        if (string.Equals(Path.GetFullPath(recoveredLocalPath), Path.GetFullPath(manifestPath), pathCmp))
+        return ExecuteWithBackupManifestLock(snapshotDir, () =>
         {
-            throw new IOException($"復元ファイルパスと管理用 manifest.json パスが衝突しているため中止しました: {manifestPath}");
-        }
-        if (Directory.Exists(manifestPath))
-        {
-            throw new IOException($"manifest.json のパスに同名ディレクトリが存在するため更新できません: {manifestPath}");
-        }
-        if (File.Exists(manifestPath))
-        {
-            ValidateNoReparsePointInPathHierarchy(snapshotDir, manifestPath);
-        }
+            Directory.CreateDirectory(snapshotDir);
+            ValidateNoReparsePointFromRoot(snapshotDir);
+            ValidateNoReparsePointInPathHierarchy(snapshotDir, recoveredLocalPath);
 
-        string newRelPath = Path.GetRelativePath(snapshotDir, recoveredLocalPath).Replace('\\', '/');
-        string recoveredAtUtc = DateTime.UtcNow.ToString("O");
-        string canonicalRemote = entry.RemotePath;
-        string virtualRemote = TryToVirtualRemotePath(info, entry.RemotePath, out var vPath) ? vPath : entry.RemotePath;
-
-        JsonObject rootObj;
-        JsonArray entriesArr;
-
-        if (File.Exists(manifestPath))
-        {
-            string existingJson = File.ReadAllText(manifestPath, Encoding.UTF8);
-            var parsed = JsonNode.Parse(existingJson) as JsonObject;
-            if (!IsAuthenticFtpdxBackupManifestObject(parsed, info, out string rejectReason))
+            var pathCmp = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+            if (string.Equals(Path.GetFullPath(recoveredLocalPath), Path.GetFullPath(manifestPath), pathCmp))
             {
-                throw new IOException($"管理用バックアップマニフェスト (manifest.json) の正当性または帰属検証に失敗したため更新を中止しました ({rejectReason}): {manifestPath}");
+                throw new IOException($"復元ファイルパスと管理用 manifest.json パスが衝突しているため中止しました: {manifestPath}");
             }
-            rootObj = parsed!;
-            entriesArr = (JsonArray)rootObj["entries"]!;
-        }
-        else
-        {
-            entriesArr = new JsonArray();
-            rootObj = new JsonObject
+            if (Directory.Exists(manifestPath))
             {
-                ["schemaVersion"] = 2,
-                ["createdAtUtc"] = recoveredAtUtc,
-                ["host"] = info.Host,
-                ["port"] = info.Port,
-                ["user"] = info.User,
-                ["encryption"] = info.Encryption.ToString(),
-                ["siteLabel"] = info.Host,
-                ["remoteBaseDir"] = "/",
-                ["filesSubdirectory"] = "files",
-                ["entryCount"] = 0,
-                ["entries"] = entriesArr
-            };
-        }
+                throw new IOException($"manifest.json のパスに同名ディレクトリが存在するため更新できません: {manifestPath}");
+            }
+            if (File.Exists(manifestPath))
+            {
+                ValidateNoReparsePointInPathHierarchy(snapshotDir, manifestPath);
+            }
 
-        JsonObject? matchedEntry = null;
-        foreach (var node in entriesArr)
-        {
-            if (node is JsonObject obj)
+            string newRelPath = Path.GetRelativePath(snapshotDir, recoveredLocalPath).Replace('\\', '/');
+            string recoveredAtUtc = DateTime.UtcNow.ToString("O");
+            string canonicalRemote = entry.RemotePath;
+            string virtualRemote = TryToVirtualRemotePath(info, entry.RemotePath, out var vPath) ? vPath : entry.RemotePath;
+
+            JsonObject rootObj;
+            JsonArray entriesArr;
+
+            if (File.Exists(manifestPath))
             {
-                string rp = obj["remotePath"]?.GetValue<string>() ?? "";
-                if (string.Equals(rp, canonicalRemote, StringComparison.Ordinal) ||
-                    string.Equals(rp, virtualRemote, StringComparison.Ordinal))
+                string existingJson = File.ReadAllText(manifestPath, Encoding.UTF8);
+                var parsed = JsonNode.Parse(existingJson) as JsonObject;
+                if (!IsAuthenticFtpdxBackupManifestObject(parsed, info, out string rejectReason))
                 {
-                    matchedEntry = obj;
-                    break;
+                    throw new IOException($"管理用バックアップマニフェスト (manifest.json) の正当性または帰属検証に失敗したため更新を中止しました ({rejectReason}): {manifestPath}");
+                }
+                rootObj = parsed!;
+                entriesArr = (JsonArray)rootObj["entries"]!;
+            }
+            else
+            {
+                // ここに到達するのはジャーナルに明示的な LocalBackupSnapshotDir / LocalBackupManifestPath が記録されている新形式のみ
+                entriesArr = new JsonArray();
+                rootObj = new JsonObject
+                {
+                    ["schemaVersion"] = 2,
+                    ["createdAtUtc"] = recoveredAtUtc,
+                    ["host"] = info.Host,
+                    ["port"] = info.Port,
+                    ["user"] = info.User,
+                    ["encryption"] = info.Encryption.ToString(),
+                    ["siteLabel"] = info.Host,
+                    ["remoteBaseDir"] = "/",
+                    ["filesSubdirectory"] = "files",
+                    ["entryCount"] = 0,
+                    ["entries"] = entriesArr
+                };
+            }
+
+            JsonObject? matchedEntry = null;
+            foreach (var node in entriesArr)
+            {
+                if (node is JsonObject obj)
+                {
+                    string rp = obj["remotePath"]?.GetValue<string>() ?? "";
+                    if (string.Equals(rp, canonicalRemote, StringComparison.Ordinal) ||
+                        string.Equals(rp, virtualRemote, StringComparison.Ordinal))
+                    {
+                        matchedEntry = obj;
+                        break;
+                    }
                 }
             }
-        }
 
-        if (matchedEntry != null)
-        {
-            matchedEntry["relativeBackupPath"] = newRelPath;
-            matchedEntry["originalSize"] = downloadedSz;
-            matchedEntry["sha256"] = persistedSha;
-            matchedEntry["wasRebackedUpBeforeUpload"] = true;
-            matchedEntry["recoveredByAutoRecovery"] = true;
-            matchedEntry["recoveredAtUtc"] = recoveredAtUtc;
-        }
-        else
-        {
-            entriesArr.Add(new JsonObject
+            if (matchedEntry != null)
             {
-                ["remotePath"] = virtualRemote,
-                ["relativeBackupPath"] = newRelPath,
-                ["originalSize"] = downloadedSz,
-                ["remoteModifiedUtc"] = "",
-                ["sha256"] = persistedSha,
-                ["renamedForWindows"] = true,
-                ["wasRebackedUpBeforeUpload"] = true,
-                ["recoveredByAutoRecovery"] = true,
-                ["recoveredAtUtc"] = recoveredAtUtc
-            });
-        }
-
-        rootObj["entryCount"] = entriesArr.Count;
-        rootObj["updatedAtUtc"] = recoveredAtUtc;
-
-        string serialized = rootObj.ToJsonString(new JsonSerializerOptions { WriteIndented = true });
-        string tmpManifest = BuildIndependentLocalTempPath(manifestPath);
-        try
-        {
-            File.WriteAllText(tmpManifest, serialized, new UTF8Encoding(false));
-            File.Move(tmpManifest, manifestPath, overwrite: true);
-
-            // 永続保存後の整合再検証
-            string verifyJson = File.ReadAllText(manifestPath, Encoding.UTF8);
-            var verifyRoot = JsonNode.Parse(verifyJson) as JsonObject;
-            if (verifyRoot?["entries"] is not JsonArray verifyArr ||
-                !verifyArr.Any(n =>
-                    n is JsonObject o &&
-                    string.Equals(o["relativeBackupPath"]?.GetValue<string>(), newRelPath, StringComparison.Ordinal) &&
-                    string.Equals(o["sha256"]?.GetValue<string>(), persistedSha, StringComparison.OrdinalIgnoreCase)))
-            {
-                throw new IOException($"更新後のバックアップマニフェスト (manifest.json) の再読込照合に失敗しました: {manifestPath}");
+                matchedEntry["relativeBackupPath"] = newRelPath;
+                matchedEntry["originalSize"] = downloadedSz;
+                matchedEntry["sha256"] = persistedSha;
+                matchedEntry["wasRebackedUpBeforeUpload"] = true;
+                matchedEntry["recoveredByAutoRecovery"] = true;
+                matchedEntry["recoveredAtUtc"] = recoveredAtUtc;
             }
-            return (snapshotDir, manifestPath);
-        }
-        catch
-        {
-            TryDeleteFile(tmpManifest);
-            throw;
-        }
+            else
+            {
+                entriesArr.Add(new JsonObject
+                {
+                    ["remotePath"] = virtualRemote,
+                    ["relativeBackupPath"] = newRelPath,
+                    ["originalSize"] = downloadedSz,
+                    ["remoteModifiedUtc"] = "",
+                    ["sha256"] = persistedSha,
+                    ["renamedForWindows"] = true,
+                    ["wasRebackedUpBeforeUpload"] = true,
+                    ["recoveredByAutoRecovery"] = true,
+                    ["recoveredAtUtc"] = recoveredAtUtc
+                });
+            }
+
+            rootObj["entryCount"] = entriesArr.Count;
+            rootObj["updatedAtUtc"] = recoveredAtUtc;
+
+            string serialized = rootObj.ToJsonString(new JsonSerializerOptions { WriteIndented = true });
+            string tmpManifest = BuildIndependentLocalTempPath(manifestPath);
+            try
+            {
+                File.WriteAllText(tmpManifest, serialized, new UTF8Encoding(false));
+                File.Move(tmpManifest, manifestPath, overwrite: true);
+
+                // 永続保存後の整合再検証
+                string verifyJson = File.ReadAllText(manifestPath, Encoding.UTF8);
+                var verifyRoot = JsonNode.Parse(verifyJson) as JsonObject;
+                if (verifyRoot?["entries"] is not JsonArray verifyArr ||
+                    !verifyArr.Any(n =>
+                        n is JsonObject o &&
+                        string.Equals(o["relativeBackupPath"]?.GetValue<string>(), newRelPath, StringComparison.Ordinal) &&
+                        string.Equals(o["sha256"]?.GetValue<string>(), persistedSha, StringComparison.OrdinalIgnoreCase)))
+                {
+                    throw new IOException($"更新後のバックアップマニフェスト (manifest.json) の再読込照合に失敗しました: {manifestPath}");
+                }
+                return (snapshotDir, manifestPath);
+            }
+            catch
+            {
+                TryDeleteFile(tmpManifest);
+                throw;
+            }
+        });
     }
 
     internal static async Task<LocalBackupRecoveryResult> TryRecoverLocalBackupFromServerOldDuringAutoRecoveryAsync(
@@ -12103,8 +12202,13 @@ public class FtpTransferEngine : IAsyncDisposable
             string tmpPath = BuildIndependentLocalTempPath(manifestPath);
             try
             {
-                File.WriteAllText(tmpPath, json, new UTF8Encoding(false));
-                File.Move(tmpPath, manifestPath, overwrite: true);
+                // P2-01 (v1.2.11): 通常転送時のマニフェスト保存も自動復旧と同じクロスプロセス排他ロック下で実行する
+                ExecuteWithBackupManifestLock(snapshotDir, () =>
+                {
+                    File.WriteAllText(tmpPath, json, new UTF8Encoding(false));
+                    File.Move(tmpPath, manifestPath, overwrite: true);
+                    return true;
+                });
                 if (pendingCommitEntry != null)
                 {
                     snapshots[pendingCommitEntry.RemotePath] = pendingCommitEntry;

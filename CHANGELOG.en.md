@@ -1,3 +1,10 @@
+## [v1.2.11] - 2026-12-13 (All v1.2.10 Review Fixes — P2-01 + P2-02: Unified Cross-Process Manifest Locking & Unlimited-Depth Fail-Closed Legacy Snapshot Resolution)
+
+### Fixed & Improved (P2: All 2 Resolved)
+- **[P2-01] Added unified cross-process and cross-thread manifest-level locking (`FtpTransferEngine.cs`)**: Introduced `BuildBackupManifestLockIdentity()` and `ExecuteWithBackupManifestLock()` backed by `PlatformServices.CrossProcessLock` (Named Mutex on Windows, `flock` on macOS/Linux) and wrapped the entire read-validate-merge-atomic-replace-verify sequence in `UpdateBackupManifestAfterAutoRecoveryStrict()` as well as `WriteBackupManifestStrict()`, preventing lost updates under concurrent/multi-process recovery.
+- **[P2-02] Removed the 16-level ancestor cap and eliminated speculative manifest creation for legacy entries (`FtpTransferEngine.cs`)**: Updated `ResolveBackupManifestLocationForRecovery()` to traverse all ancestors up to the filesystem root with cycle detection, accept only a uniquely identified authentic existing FTPDX `manifest.json` when journal snapshot coordinates are absent, and fail closed (preserving server `OldRemotePath` under `ManualReviewRequired`) if ownership cannot be definitively established.
+- **[Tests]** Added 4 `[Fact]` tests covering 8-way concurrent same-snapshot manifest updates, cross-process lock wait & timeout fail-closed behavior, 22-level deep legacy backup recovery alongside a decoy user PWA `manifest.json`, and fail-closed protection when no authentic snapshot manifest exists (548 total cases: 511 Core on 3 OSes + 37 Windows).
+
 ## [v1.2.10] - 2026-12-13 (All v1.2.9 Review Fixes — P1-01 + P2-01 + Comprehensive Recovery Matrix Tests: SchemaVersion 6 Conservative Migration for V1..V5 Including v1.2.8-Migrated V5, Authoritative Snapshot/Manifest Persistence & User PWA manifest.json Separation)
 
 ### Security & Critical Fixes (P1)

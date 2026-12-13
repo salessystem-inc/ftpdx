@@ -1,3 +1,14 @@
+## [v1.2.11] - 2026-12-13 (v1.2.10 徹底レビュー P2 全 2 件修正: マニフェスト単位のクロスプロセス排他制御統一、旧形式バックアップの無制限階層探索＆特定不能時フェイルクローズ保護)
+
+### Fixed & Improved (P2: 全 2 件完了)
+- **【P2-01】複数の自動復旧処理（複数スレッド／複数プロセス）による `manifest.json` 同時更新時のロストアップデートを構造的に防止 (`src/FTPDX.Core/FtpTransferEngine.cs`)**:
+  - `BuildBackupManifestLockIdentity()` および `ExecuteWithBackupManifestLock()`（`PlatformServices.CrossProcessLock` ベース：Windows 名前付き Mutex ／ macOS・Linux `flock`）を新設。
+  - `UpdateBackupManifestAfterAutoRecoveryStrict()` の読込・帰属検証・マージ更新・原子的置換・再読込照合の全体をスナップショット単位のクロスプロセス排他ロックで保護し、通常アップロード側の `WriteBackupManifestStrict()` でも同一ロックを共有するよう統一（ロック取得タイムアウト時はフェイルクローズでサーバー旧版を保護）。
+- **【P2-02】16 階層を超える深いフォルダ構成の旧形式バックアップで管理用 `manifest.json` を特定できない問題、および特定不能時の不確実な推測作成を解消 (`src/FTPDX.Core/FtpTransferEngine.cs`)**:
+  - `ResolveBackupManifestLocationForRecovery()` の固定 16 階層上限を撤廃し、循環検知付きでファイルシステムルートまで全階層を走査するよう改善。
+  - ジャーナルにスナップショット先が未記録の旧形式エントリでは、実在かつ接続先帰属が一致する正当な FTPDX 管理用 `manifest.json` を一意に確定できた場合のみ採用し、特定不能・複数候補競合時は別フォルダへの推測新規作成を一切行わず例外送出（フェイルクローズ）してサーバー上の旧退避ファイルを `ManualReviewRequired` で保護。
+- **【自動回帰テスト拡充】同一スナップショット 8 エントリ同時並行復旧、クロスプロセスロック待機＆タイムアウト時フェイルクローズ、22 階層ネスト＋利用者 PWA `manifest.json` 共存時の旧形式復旧、および正当なマニフェスト不在時の推測禁止＆旧版保護の 4 件の `[Fact]` テストを追加（計 548 実行ケース：3 OS Core 511 ケース ＋ Windows 37 ケース）**。
+
 ## [v1.2.10] - 2026-12-13 (v1.2.9 徹底レビュー P1 1件＋P2 1件＋体系的テスト拡充: SchemaVersion 6 ＆ v1.2.8 移行済み V5 を含む全旧バージョンジャーナルの一括保守保護、スナップショット／管理用 manifest.json の明示永続化＆利用者 PWA manifest.json 非誤認・帰属検証)
 
 ### Security & Critical Fixes (P1: 全 1 件完了)

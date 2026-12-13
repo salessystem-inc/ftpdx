@@ -24,7 +24,7 @@ namespace FTPDX.Desktop;
 
 public sealed class MainWindow : Window
 {
-    private const string AppVersion = "1.2.10";
+    private const string AppVersion = "1.2.11";
 
     private readonly FtpTransferEngine _engine = new();
     private readonly AppSettings _settings;
