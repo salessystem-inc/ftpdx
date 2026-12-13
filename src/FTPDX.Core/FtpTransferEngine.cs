@@ -12628,7 +12628,7 @@ public class FtpTransferEngine : IAsyncDisposable
             return Task.FromResult(summary);
         }
 
-        return Task.Run(() =>
+        return Task.Run<UploadBackupSummary?>(() =>
             ReconcileBackupSummaryWithLiveFilesCore(summary, ct, onBackupProgress, log, computeSha256Override, onBeforePostPassManifestCheckForTest),
             CancellationToken.None);
     }
@@ -13038,7 +13038,7 @@ public class FtpTransferEngine : IAsyncDisposable
         return summary with
         {
             BackedUpCount = verifiedIntactCount,
-            NewFileCount = Math.Min(summary.NewFileCount, newCount),
+            NewFileCount = Math.Min(summary.NewFileCount, newFileCount),
             TotalBytes = verifiedIntactBytes,
             ManifestPath = resolvedManifest,
             ReconciliationStatus = finalStatus,
