@@ -12255,7 +12255,7 @@ public class FtpTransferEngine : IAsyncDisposable
                     connInfo,
                     siteLabel,
                     remoteBaseDir,
-                    mutateManifest: (rootObj, entriesArr, _) =>
+                    mutateManifest: (rootObj, entriesArr, _nowUtc) =>
                     {
                         var diskByRemote = new Dictionary<string, JsonObject>(StringComparer.Ordinal);
                         foreach (var node in entriesArr)
@@ -12315,7 +12315,7 @@ public class FtpTransferEngine : IAsyncDisposable
                         foreach (var kv in diskByRemote.OrderBy(k => k.Key, StringComparer.Ordinal))
                         {
                             sortedArr.Add(kv.Value);
-                            if (TryParseBackupSnapshotFromManifestEntry(snapshotDir, kv.Value, out var parsedSnap, out _))
+                            if (TryParseBackupSnapshotFromManifestEntry(snapshotDir, kv.Value, out var parsedSnap, out bool _))
                             {
                                 mergedForMemory.Add(parsedSnap);
                             }
