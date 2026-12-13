@@ -1,3 +1,18 @@
+## [v1.2.7] - 2026-12-13 (v1.2.6 徹底レビュー P1 1件＋P2 1件＋辞書全項目検証拡充: 異常終了後の自動復旧への PC 側バックアップ健全性確認引き継ぎ・SchemaVersion 4 無損失移行、メタデータ非対応サーバー互換性改善、日英全 515 項目辞書自動回帰テスト化)
+
+### Security & Critical Fixes (P1: 全 1 件完了)
+- **【P1-01】異常終了後の自動復旧へ PC 側バックアップの健全性確認・再取得・旧版保護を一貫引き継ぎ (`src/FTPDX.Core/UploadRecoveryJournal.cs`, `src/FTPDX.Core/FtpTransferEngine.cs`)**:
+  - 永続復旧ジャーナルを **SchemaVersion 4** へ拡張し、`UploadJournalEntry` に `LocalBackupRequired`・`LocalBackupPath`・`LocalBackupSha256`・`LocalBackupSize` を追加（既存の v0.7.8〜v1.2.6 SchemaVersion 3 ジャーナルは固定 DTO `UploadJournalEntryV3` で厳密 SHA-256 検証のうえ無損失自動移行）。
+  - 通常アップロード（`ExecuteSafeUploadCoreAsync`）の各段階（初期登録・退避完了・再退避・`Swapped`・清掃保留）で最新の PC 側バックアップ情報をジャーナルへ同期永続化。
+  - 再接続・再起動後の自動復旧（`RecoverSinglePendingUploadCoreAsync` / `RecoverPendingJournalEntriesAsync`）で、`LocalBackupRequired == true` のエントリについて通常転送と同一基準の SHA-256 整合確認（`IsJournalLocalBackupIntact`）を実施。消失・改変時はサーバー上の旧版から再取得を試み（`TryRecoverLocalBackupFromServerOldDuringAutoRecoveryAsync`）、再取得不能時や削除直前ガード失敗時は旧退避ファイルを絶対に削除せず `ManualReviewRequired` へ保護。
+
+### Fixed & Improved (P2: 全 1 件完了 ＋ テスト拡充)
+- **【P2-01】サイズ・更新日時・SHA-256 を取得できない制限環境で正常な上書き操作まで 3 回確認→安全停止となる互換性問題を解消 (`src/FTPDX.Core/FtpTransferEngine.cs`)**:
+  - `ReadLiveOverwriteMetadataAsync` で `SIZE` 非対応サーバー向けにディレクトリ一覧経由のサイズ取得（`TryGetVerifiedRemoteFileSizeAsync`）へフォールバック。
+  - `DoesSingleOverwriteApprovalStillMatch()` に `allowWhenMetadataUnavailableOnSameAttempt` を追加し、サーバーが一切のメタデータを提供しない環境では「同一試行内で利用者が不明表示を明示承認した直後」に限り続行を許可（自動再試行時およびメタデータ出現・変化時は従来どおり必ず再確認）。あわせて 3 回超過時のエラー文言を「メタデータ取得不能」と「継続的更新」で明確に分離。
+- **【日英辞書全項目の自動回帰テスト化】`LocalizationManager.BuiltInJaStrings` / `BuiltInEnStrings` を公開し、`LocalizationManager_BuiltInJaAndEnDictionaries_HaveIdenticalKeysAndMatchingPlaceholderCounts` で組込辞書および外部 `lang/ja.json`・`lang/en.json` の全 515 項目のキー完全一致・非空・プレースホルダ番号一致・`string.Format` 正常性を自動検証するよう拡張 (`src/FTPDX.Core/LocalizationManager.cs`, `tests/FTPDX.Core.Tests/PlatformServicesTests.cs`)**。
+- **【自動回帰テスト拡充】SchemaVersion 3→4 無損失移行、自動復旧時の PC バックアップ破損保護＆再取得、ジャーナルへのバックアップ情報永続化、およびメタデータ非対応サーバー互換性の 4 件の `[Fact]` テストを追加（計 527 実行ケース：3 OS Core 490 ケース ＋ Windows 37 ケース）**。
+
 ## [v1.2.6] - 2026-12-13 (v1.2.5 徹底レビュー P1 3件＋P2 6件 全 9 件修正: 公開直後の同時更新保護＆先頭バイト一致判定、確認画面表示中の更新再確認、再試行時の SHA-256 内容照合必須化、サイズ照会不能時の誤撤回防止、2 段階退避優先、S3 コピー後サイズ検証、サーバー旧版併用時の PC 控え再取得、macOS/Linux 進捗引数順修正、公開後キャンセル明示)
 
 ### Security & Critical Fixes (P1: 全 3 件完了)

@@ -1125,6 +1125,8 @@ public static class LocalizationManager
     }
 
     public static int TotalKeyCount => BuiltInJa.Count;
+    internal static IReadOnlyDictionary<string, string> BuiltInJaStrings => BuiltInJa;
+    internal static IReadOnlyDictionary<string, string> BuiltInEnStrings => BuiltInEn;
 
     static LocalizationManager()
     {
@@ -1360,7 +1362,7 @@ public static class LocalizationManager
             Code = "xx-XX",
             Name = "Your Language Name",
             Author = "Your Name",
-            Version = "1.2.6",
+            Version = "1.2.7",
             Strings = new Dictionary<string, string>(baseDict, StringComparer.Ordinal)
         };
 

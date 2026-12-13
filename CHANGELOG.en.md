@@ -1,3 +1,12 @@
+## [v1.2.7] - 2026-12-13 (All v1.2.6 Review Fixes — P1-01 + P2-01 + Full 515-Key Dictionary Regression Test: Crash Auto-Recovery PC Backup Integrity & SchemaVersion 4 Migration, Metadata-Restricted Server Overwrite Compatibility)
+
+### Security & Critical Fixes (P1)
+- **[P1-01] Extended PC backup integrity verification and old-file protection to post-crash auto-recovery (`UploadRecoveryJournal.cs`, `FtpTransferEngine.cs`)**: Upgraded the persistent recovery journal to **SchemaVersion 4** (`LocalBackupRequired`, `LocalBackupPath`, `LocalBackupSha256`, `LocalBackupSize`) with frozen `UploadJournalEntryV3` lossless migration, synced backup metadata at every upload state transition, and enforced `IsJournalLocalBackupIntact()` + server-old recovery (`TryRecoverLocalBackupFromServerOldDuringAutoRecoveryAsync`) + pre-delete guard in `RecoverSinglePendingUploadCoreAsync` so server old versions are never deleted without an intact local backup.
+
+### Fixed & Improved (P2 & Tests)
+- **[P2-01] Preserved overwrite compatibility on legacy/restricted servers lacking SIZE/MDTM/SHA-256 metadata (`FtpTransferEngine.cs`)**: Added `LIST`-based size fallback in `ReadLiveOverwriteMetadataAsync`, allowed explicit same-attempt `OverwriteOnce` confirmation to proceed when a server exposes no metadata (while keeping retries and metadata changes strictly re-confirmed), and distinguished unreadable-metadata vs continuous-update error messages.
+- **[Tests]** Expanded `LocalizationManager_BuiltInJaAndEnDictionaries_HaveIdenticalKeysAndMatchingPlaceholderCounts` to validate all 515 built-in and JSON keys (key parity, placeholder index parity, non-empty values, and `string.Format` safety), and added 4 `[Fact]` tests covering SchemaVersion 3->4 migration, auto-recovery backup protection & recovery, journal metadata persistence, and metadata-unavailable server overwrite compatibility (527 total cases: 490 Core on 3 OSes + 37 Windows).
+
 ## [v1.2.6] - 2026-12-13 (All 3 P1 + All 6 P2 v1.2.5 Review Fixes: Post-Swap Prefix Verification & Concurrent-Edit Protection, Live Re-Check After Overwrite Prompt, SHA-256 Retry Approval Binding, Safe Negative-Code Handling, Two-Stage Overwrite Default, S3 Copy Size Check, Server-Archive PC Backup Recovery, Avalonia Progress Arg Order Fix & Post-Publish Cancel Clarity)
 
 ### Security & Critical Fixes (P1: All 3 Resolved)

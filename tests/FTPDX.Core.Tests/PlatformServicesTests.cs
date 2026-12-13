@@ -9466,26 +9466,318 @@ public sealed class PlatformServicesTests : IDisposable
     [Fact]
     public void LocalizationManager_BuiltInJaAndEnDictionaries_HaveIdenticalKeysAndMatchingPlaceholderCounts()
     {
-        // Repository-level regression guard verifying JA and EN built-in resources never drift in placeholder count!
-        string prevLang = LocalizationManager.CurrentCode;
-        try
+        // Section 7 (v1.2.7): Exhaustive regression test covering EVERY SINGLE KEY (515+) across built-in JA/EN dictionaries
+        // AND external lang/ja.json & lang/en.json files (key set parity, non-empty values, exact placeholder index sets, & string.Format safety)!
+        static int[] ExtractPlaceholderIndices(string fmt)
         {
-            LocalizationManager.SetLanguage("ja");
-            string jaProg = LocalizationManager.T("status.progress", 2, 2, 2, 0, 0, "32 B", LocalizationManager.T("status.speed", "64 B"));
-            Assert.Contains("2 / 2", jaProg);
-            Assert.Contains("成功: 2", jaProg);
-            Assert.Contains("失敗: 0", jaProg);
+            var indices = new SortedSet<int>();
+            for (int i = 0; i < fmt.Length; i++)
+            {
+                if (fmt[i] == '{')
+                {
+                    if (i + 1 < fmt.Length && fmt[i + 1] == '{') { i++; continue; }
+                    int end = fmt.IndexOf('}', i + 1);
+                    Assert.True(end > i + 1, $"Unclosed placeholder in format string: {fmt}");
+                    string inner = fmt.Substring(i + 1, end - i - 1);
+                    int sep = inner.IndexOfAny(new[] { ':', ',' });
+                    string numPart = sep >= 0 ? inner.Substring(0, sep) : inner;
+                    Assert.True(int.TryParse(numPart, out int idx) && idx >= 0, $"Invalid placeholder '{inner}' in: {fmt}");
+                    indices.Add(idx);
+                    i = end;
+                }
+                else if (fmt[i] == '}')
+                {
+                    if (i + 1 < fmt.Length && fmt[i + 1] == '}') { i++; continue; }
+                    Assert.Fail($"Unmatched closing brace in format string: {fmt}");
+                }
+            }
+            return indices.ToArray();
+        }
 
-            LocalizationManager.SetLanguage("en");
-            string enProg = LocalizationManager.T("status.progress", 2, 2, 2, 0, 0, "32 B", LocalizationManager.T("status.speed", "64 B"));
-            Assert.Contains("2 / 2", enProg);
-            Assert.Contains("Done: 2", enProg);
-            Assert.Contains("Failed: 0", enProg);
-        }
-        finally
+        var ja = LocalizationManager.BuiltInJaStrings;
+        var en = LocalizationManager.BuiltInEnStrings;
+        Assert.True(ja.Count >= 500, $"Expected >=500 built-in JA keys, got {ja.Count}");
+        Assert.Equal(ja.Count, en.Count);
+
+        var jaKeys = new HashSet<string>(ja.Keys, StringComparer.Ordinal);
+        var enKeys = new HashSet<string>(en.Keys, StringComparer.Ordinal);
+        Assert.True(jaKeys.SetEquals(enKeys),
+            $"Key mismatch: JA-only=[{string.Join(",", jaKeys.Except(enKeys))}], EN-only=[{string.Join(",", enKeys.Except(jaKeys))}]");
+
+        foreach (string key in jaKeys)
         {
-            LocalizationManager.SetLanguage(prevLang);
+            string jv = ja[key];
+            string ev = en[key];
+            Assert.False(string.IsNullOrWhiteSpace(jv), $"Empty JA value for key '{key}'");
+            Assert.False(string.IsNullOrWhiteSpace(ev), $"Empty EN value for key '{key}'");
+
+            int[] jIdx = ExtractPlaceholderIndices(jv);
+            int[] eIdx = ExtractPlaceholderIndices(ev);
+            Assert.Equal(jIdx, eIdx);
+
+            if (jIdx.Length > 0)
+            {
+                object[] dummyArgs = Enumerable.Range(0, jIdx[^1] + 1).Select(n => (object)(n + 1)).ToArray();
+                string formattedJa = string.Format(jv, dummyArgs);
+                string formattedEn = string.Format(ev, dummyArgs);
+                Assert.False(string.IsNullOrEmpty(formattedJa));
+                Assert.False(string.IsNullOrEmpty(formattedEn));
+            }
         }
+
+        // Also validate external lang/ja.json and lang/en.json if present in the repo tree
+        string? dir = AppContext.BaseDirectory;
+        string? repoLangDir = null;
+        for (int up = 0; up < 8 && !string.IsNullOrEmpty(dir); up++)
+        {
+            string cand = Path.Combine(dir, "lang");
+            if (File.Exists(Path.Combine(cand, "ja.json")) && File.Exists(Path.Combine(cand, "en.json")))
+            {
+                repoLangDir = cand;
+                break;
+            }
+            dir = Directory.GetParent(dir)?.FullName;
+        }
+        if (repoLangDir != null)
+        {
+            var jaFile = System.Text.Json.JsonSerializer.Deserialize<LanguageFileModel>(File.ReadAllText(Path.Combine(repoLangDir, "ja.json"), Encoding.UTF8));
+            var enFile = System.Text.Json.JsonSerializer.Deserialize<LanguageFileModel>(File.ReadAllText(Path.Combine(repoLangDir, "en.json"), Encoding.UTF8));
+            Assert.NotNull(jaFile?.Strings);
+            Assert.NotNull(enFile?.Strings);
+            Assert.True(jaKeys.SetEquals(jaFile!.Strings!.Keys));
+            Assert.True(enKeys.SetEquals(enFile!.Strings!.Keys));
+            foreach (string key in jaKeys)
+            {
+                Assert.Equal(ExtractPlaceholderIndices(jaFile.Strings[key]), ExtractPlaceholderIndices(enFile.Strings[key]));
+            }
+        }
+    }
+
+    [Fact]
+    public void UploadRecoveryJournal_SchemaVersion3MigratesLosslesslyToSchemaVersion4WithExactSha256()
+    {
+        // P1-01 (v1.2.7): Authentic v0.7.8–v1.2.6 SchemaVersion=3 recovery journal MUST verify its exact SHA-256
+        // via UploadJournalEntryV3 and migrate losslessly to SchemaVersion=4 (preserving all fields & incrementing generation)!
+        string jDir = UploadRecoveryJournal.JournalDirectoryOverride!;
+        Directory.CreateDirectory(jDir);
+
+        var v3Entries = new List<UploadJournalEntryV3>
+        {
+            new()
+            {
+                Id = "v3-entry-1",
+                ResourceKey = "example.com|21|deploy",
+                SiteKey = "example.com|21|deploy|0",
+                Host = "example.com",
+                Port = 21,
+                User = "deploy",
+                RemotePath = "/index.html",
+                TempRemotePath = "/._ftpdx_t.ftpdxtmp",
+                OldRemotePath = "/._ftpdx_o.ftpdxold",
+                OriginalSize = 16,
+                ExpectedNewSize = 15,
+                State = UploadJournalState.Swapped,
+                UpdatedAtUtc = "2026-12-13T00:00:00Z"
+            }
+        };
+        string v3Sha = UploadRecoveryJournal.ComputeEntriesSha256(v3Entries);
+        var opts = new System.Text.Json.JsonSerializerOptions
+        {
+            WriteIndented = true,
+            Converters = { new System.Text.Json.Serialization.JsonStringEnumConverter() }
+        };
+        string v3Json = System.Text.Json.JsonSerializer.Serialize(new
+        {
+            SchemaVersion = 3,
+            Generation = 4L,
+            UpdatedAtUtc = "2026-12-13T00:00:00Z",
+            EntriesSha256 = v3Sha,
+            Entries = v3Entries
+        }, opts);
+
+        File.WriteAllText(UploadRecoveryJournal.JournalPath, v3Json, new UTF8Encoding(false));
+        File.WriteAllText(UploadRecoveryJournal.GenerationSidecarPath, "4", new UTF8Encoding(false));
+
+        var loaded = UploadRecoveryJournal.LoadForResourceStrict("example.com|21|deploy");
+        Assert.Single(loaded);
+        Assert.Equal("v3-entry-1", loaded[0].Id);
+        Assert.Equal(UploadJournalState.Swapped, loaded[0].State);
+        Assert.False(loaded[0].LocalBackupRequired);
+
+        using var migratedDoc = System.Text.Json.JsonDocument.Parse(File.ReadAllText(UploadRecoveryJournal.JournalPath, Encoding.UTF8));
+        Assert.Equal(UploadJournalDocument.CurrentSchemaVersion, migratedDoc.RootElement.GetProperty("SchemaVersion").GetInt32());
+        Assert.Equal(5L, migratedDoc.RootElement.GetProperty("Generation").GetInt64());
+    }
+
+    [Fact]
+    public async Task AutoRecovery_LocalBackupRequiredAndMissingOrCorrupted_ProtectsServerOldAndRecoversWhenPossible()
+    {
+        // P1-01 (v1.2.7):
+        // Case 1: Crash happened in Swapped state with LocalBackupRequired=true.
+        //         Before restart, PC backup file was tampered to same-size different content B!
+        //         If re-fetch from server oldRemote is unavailable/fails, auto-recovery MUST NOT delete OldRemotePath
+        //         and MUST escalate the journal entry to ManualReviewRequired!
+        string bkDir = Path.Combine(_tempRoot, "v127_p101_autorec");
+        Directory.CreateDirectory(bkDir);
+        string bkFile = Path.Combine(bkDir, "index.html");
+        File.WriteAllText(bkFile, "ORIGINAL_A_16BYT", new UTF8Encoding(false));
+        string shaA = FtpTransferEngine.ComputeFileSha256Strict(bkFile);
+
+        var entryTampered = new UploadJournalEntry
+        {
+            Id = "v127-autorec-tampered",
+            ResourceKey = "ftp.example.jp|21|deploy",
+            SiteKey = "ftp.example.jp|21|deploy|0",
+            Host = "ftp.example.jp",
+            Port = 21,
+            User = "deploy",
+            RemotePath = "/index.html",
+            OldRemotePath = "/._ftpdx_old1.ftpdxold",
+            OriginalSize = 16,
+            ExpectedNewSize = 15,
+            State = UploadJournalState.Swapped,
+            LocalBackupRequired = true,
+            LocalBackupPath = bkFile,
+            LocalBackupSha256 = shaA,
+            LocalBackupSize = 16
+        };
+        UploadRecoveryJournal.RegisterNewStrict(entryTampered);
+
+        // Tamper PC backup to different content B (same 16 bytes)!
+        File.WriteAllText(bkFile, "TAMPERED_B_16BYT", new UTF8Encoding(false));
+
+        int deleteOldCalls1 = 0;
+        var opsFailRecover = new FtpTransferEngine.AutoRecoveryRemoteOps
+        {
+            CheckExistsThreeStateAsync = (p, _, _) => Task.FromResult(
+                p == entryTampered.RemotePath || p == entryTampered.OldRemotePath
+                    ? RemoteFileExistence.Exists
+                    : RemoteFileExistence.NotFound),
+            GetVerifiedRemoteSizeAsync = (_, _) => Task.FromResult(15L),
+            DeleteFileAsync = (_, _) => { deleteOldCalls1++; return Task.CompletedTask; },
+            RenameAsync = (_, _, _) => Task.CompletedTask,
+            EnsureRemoteFileDeletedStrictAsync = (_, _, _, _) => { deleteOldCalls1++; return Task.CompletedTask; },
+            TryRecoverLocalBackupFromOldAsync = (_, _) => Task.FromResult(false)
+        };
+
+        bool resolved1 = await FtpTransferEngine.RecoverSinglePendingUploadCoreAsync(entryTampered, opsFailRecover, _ => { }, CancellationToken.None);
+        Assert.False(resolved1);
+        Assert.Equal(0, deleteOldCalls1);
+        var persisted1 = UploadRecoveryJournal.LoadForResourceStrict(entryTampered.ResourceKey).Single(e => e.Id == entryTampered.Id);
+        Assert.Equal(UploadJournalState.ManualReviewRequired, persisted1.State);
+
+        // Case 2: PC backup was deleted before restart, AND TryRecoverLocalBackupFromOldAsync successfully re-downloads A ->
+        //         Auto-recovery verifies new intact backup and ONLY THEN cleans OldRemotePath!
+        string bkFile2 = Path.Combine(bkDir, "page2.html");
+        var entryRecoverOk = new UploadJournalEntry
+        {
+            Id = "v127-autorec-recover-ok",
+            ResourceKey = "ftp.example.jp|21|deploy",
+            SiteKey = "ftp.example.jp|21|deploy|0",
+            Host = "ftp.example.jp",
+            Port = 21,
+            User = "deploy",
+            RemotePath = "/page2.html",
+            OldRemotePath = "/._ftpdx_old2.ftpdxold",
+            OriginalSize = 16,
+            ExpectedNewSize = 15,
+            State = UploadJournalState.OldCleanupPending,
+            LocalBackupRequired = true,
+            LocalBackupPath = bkFile2,
+            LocalBackupSha256 = shaA,
+            LocalBackupSize = 16
+        };
+        UploadRecoveryJournal.RegisterNewStrict(entryRecoverOk);
+
+        int recoverCalls2 = 0;
+        int deleteOldCalls2 = 0;
+        var opsRecoverOk = new FtpTransferEngine.AutoRecoveryRemoteOps
+        {
+            CheckExistsThreeStateAsync = (p, _, _) => Task.FromResult(
+                p == entryRecoverOk.RemotePath || p == entryRecoverOk.OldRemotePath
+                    ? RemoteFileExistence.Exists
+                    : RemoteFileExistence.NotFound),
+            GetVerifiedRemoteSizeAsync = (_, _) => Task.FromResult(15L),
+            DeleteFileAsync = (_, _) => Task.CompletedTask,
+            RenameAsync = (_, _, _) => Task.CompletedTask,
+            EnsureRemoteFileDeletedStrictAsync = (_, _, _, _) => { deleteOldCalls2++; return Task.CompletedTask; },
+            TryRecoverLocalBackupFromOldAsync = (e, _) =>
+            {
+                recoverCalls2++;
+                File.WriteAllText(bkFile2, "ORIGINAL_A_16BYT", new UTF8Encoding(false));
+                e.LocalBackupPath = bkFile2;
+                e.LocalBackupSha256 = shaA;
+                e.LocalBackupSize = 16;
+                return Task.FromResult(true);
+            }
+        };
+
+        bool resolved2 = await FtpTransferEngine.RecoverSinglePendingUploadCoreAsync(entryRecoverOk, opsRecoverOk, _ => { }, CancellationToken.None);
+        Assert.True(resolved2);
+        Assert.Equal(1, recoverCalls2);
+        Assert.Equal(1, deleteOldCalls2);
+        Assert.True(FtpTransferEngine.IsJournalLocalBackupIntact(entryRecoverOk));
+    }
+
+    [Fact]
+    public async Task SafeUploadCore_PersistsLocalBackupMetadataIntoRecoveryJournalOnCrash()
+    {
+        // P1-01 (v1.2.7):
+        string workDir = Path.Combine(_tempRoot, "v127_p101_journal_persist");
+        Directory.CreateDirectory(workDir);
+        string localSrc = Path.Combine(workDir, "index.html");
+        File.WriteAllText(localSrc, "NEW_WEB_CONTENT", new UTF8Encoding(false));
+        string bkFile = Path.Combine(workDir, "backup_a.html");
+        File.WriteAllText(bkFile, "ORIGINAL_A_16BYT", new UTF8Encoding(false));
+        string shaA = FtpTransferEngine.ComputeFileSha256Strict(bkFile);
+
+        var conn = new FtpConnectionInfo("ftp.example.jp", 21, "deploy", "secret", EncryptionOption.PlainFtp);
+        bool staged = false;
+        var ops = new FtpTransferEngine.SafeUploadRemoteOps
+        {
+            GetInitialOriginalSizeAsync = (_, _) => Task.FromResult(16L),
+            UploadTempAsync = (_, _, _) => Task.FromResult(FluentFTP.FtpStatus.Success),
+            VerifyUploadedTempSizeAsync = (_, _, _) => Task.FromResult(15L),
+            CheckMainExistsAsync = (_, _) => Task.FromResult(staged ? RemoteFileExistence.NotFound : RemoteFileExistence.Exists),
+            CheckTempExistsAsync = (_, _) => Task.FromResult(RemoteFileExistence.Exists),
+            GetVerifiedRemoteSizeAsync = (_, _) => Task.FromResult(16L),
+            VerifyPublishedMainSizeAsync = (_, _) => Task.FromResult(15L),
+            RenameAsync = (src, _, _) => { if (src == "/journal_bk.html") staged = true; return Task.CompletedTask; },
+            VerifyDirectSwapOutcomeAsync = (_, _, _) => Task.FromResult((false, true)),
+            EnsureConnectedAsync = _ => Task.CompletedTask,
+            ConfirmOldStagedAsync = (_, _) => Task.FromResult(OldStageConfirmation.ConfirmedStaged),
+            DeleteOldAndVerifyGoneAsync = (_, _) => Task.FromResult(false),
+            TryRollbackOldAsync = (_, _, _) => Task.FromResult(RollbackOutcome.Restored),
+            IsMainConfirmedPresentAsync = _ => Task.FromResult(true),
+            TryDeleteTempWithReconnectAsync = _ => Task.FromResult(true),
+            BackupStagedOldBeforeFinalSwapAsync = (_, _, _) => Task.CompletedTask,
+            VerifyLocalBackupStillIntactBeforeSwap = () => true,
+            GetCurrentLocalBackupMetadata = () => (true, bkFile, shaA, 16L)
+        };
+
+        var outcome = await FtpTransferEngine.ExecuteSafeUploadCoreAsync(
+            conn, "sess-v127-p101", localSrc, "/journal_bk.html", 15L, ops, null, _ => { }, CancellationToken.None);
+        Assert.Equal(SafeUploadOutcome.Completed, outcome);
+
+        var persisted = UploadRecoveryJournal.LoadForResourceStrict(FtpTransferEngine.BuildResourceKey(conn))
+            .Single(e => e.RemotePath == "/journal_bk.html");
+        Assert.Equal(UploadJournalState.OldCleanupPending, persisted.State);
+        Assert.True(persisted.LocalBackupRequired);
+        Assert.Equal(bkFile, persisted.LocalBackupPath);
+        Assert.Equal(shaA, persisted.LocalBackupSha256);
+        Assert.Equal(16L, persisted.LocalBackupSize);
+        Assert.True(FtpTransferEngine.IsJournalLocalBackupIntact(persisted));
+    }
+
+    [Fact]
+    public void FtpTransferEngine_DoesSingleOverwriteApprovalStillMatch_AllowsMetadataUnavailableOnSameAttemptOnlyAndBlocksRetriesAndMetadataEmergence()
+    {
+        // P2-01 (v1.2.7):
+        Assert.False(FtpTransferEngine.DoesSingleOverwriteApprovalStillMatch(true, -1, DateTime.MinValue, -1, DateTime.MinValue, null, null, isRetryAttempt: false, allowWhenMetadataUnavailableOnSameAttempt: false));
+        Assert.True(FtpTransferEngine.DoesSingleOverwriteApprovalStillMatch(true, -1, DateTime.MinValue, -1, DateTime.MinValue, null, null, isRetryAttempt: false, allowWhenMetadataUnavailableOnSameAttempt: true));
+        Assert.False(FtpTransferEngine.DoesSingleOverwriteApprovalStillMatch(true, -1, DateTime.MinValue, -1, DateTime.MinValue, null, null, isRetryAttempt: true, allowWhenMetadataUnavailableOnSameAttempt: true));
+        Assert.False(FtpTransferEngine.DoesSingleOverwriteApprovalStillMatch(true, -1, DateTime.MinValue, 41, DateTime.MinValue, null, null, isRetryAttempt: false, allowWhenMetadataUnavailableOnSameAttempt: true));
+        Assert.False(FtpTransferEngine.DoesSingleOverwriteApprovalStillMatch(true, 16, DateTime.MinValue, -1, DateTime.MinValue, null, null, isRetryAttempt: false, allowWhenMetadataUnavailableOnSameAttempt: true));
     }
 }
 

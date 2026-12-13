@@ -194,7 +194,7 @@ public sealed class CoreSafetyAndRecoveryTests : IDisposable
         Assert.Equal(1024, loaded[0].ExpectedNewSize);
 
         using var migratedDoc = JsonDocument.Parse(File.ReadAllText(UploadRecoveryJournal.JournalPath, Encoding.UTF8));
-        Assert.Equal(3, migratedDoc.RootElement.GetProperty("SchemaVersion").GetInt32());
+        Assert.Equal(UploadJournalDocument.CurrentSchemaVersion, migratedDoc.RootElement.GetProperty("SchemaVersion").GetInt32());
         Assert.Equal(6L, migratedDoc.RootElement.GetProperty("Generation").GetInt64());
     }
 
@@ -6126,7 +6126,7 @@ public sealed class CoreSafetyAndRecoveryTests : IDisposable
             };
             using var jdoc = JsonDocument.Parse(raw);
             var root = jdoc.RootElement;
-            Assert.Equal(3, root.GetProperty("SchemaVersion").GetInt32());
+            Assert.Equal(UploadJournalDocument.CurrentSchemaVersion, root.GetProperty("SchemaVersion").GetInt32());
             string storedSha = root.GetProperty("EntriesSha256").GetString()!;
             var entries = JsonSerializer.Deserialize<List<UploadJournalEntry>>(root.GetProperty("Entries").GetRawText(), jsonOpts)!;
             string expectedSha = UploadRecoveryJournal.ComputeEntriesSha256(entries);
