@@ -29,6 +29,9 @@ public class AppSettings
     public string AcknowledgedRemoteArchiveTrashDir { get; set; } = "";
     // P2-02 (v0.8.2): 接続先(ResourceKey)・モード・退避先パス(大文字小文字区別)ごとのセキュリティ確認済みスコープ一覧
     public List<string> AcknowledgedRemoteArchiveScopes { get; set; } = new();
+    public bool ShowHiddenFiles { get; set; } = true;
+    public bool EnableDiffHighlight { get; set; } = false;
+    public bool ClearSearchOnDirectoryChange { get; set; } = true;
 }
 
 public static class AppSettingsManager

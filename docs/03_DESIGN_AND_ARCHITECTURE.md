@@ -65,6 +65,9 @@ FTPDX は UI 層、通信・転送エンジン層、永続化・ローカライ�
 
 ## 4. 今後の拡張余地 (Roadmap)
 
-- **SFTP (SSH File Transfer Protocol)**: v1.2.15 は FTP / FTPS 専用。将来的に `SSH.NET` を導入し共通インターフェースで統合可能。
+- **SFTP (SSH File Transfer Protocol)**: v1.3.1 は FTP / FTPS 専用。将来的に `SSH.NET` を導入し共通インターフェースで統合可能。
 - **転送キューの永続化**: 未完了キューの JSON 保存による電源断後レジューム。
 - **コミュニティ言語パック拡充**: `lang/` 配下への多言語 JSON 拡充。
+
+## v1.3.0 アーキテクチャ拡張
+- 差分比較・連動移動・サーバー保護判定をすべて `FTPDX.Core` に集約し、Windows (WinForms) と macOS / Linux (Avalonia UI) 双方から共通利用する設計とし、将来のミラーリング・除外フィルター・CLI・ローカル MCP 連携へ直接転用可能にした。

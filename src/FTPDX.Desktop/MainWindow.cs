@@ -24,7 +24,7 @@ namespace FTPDX.Desktop;
 
 public sealed class MainWindow : Window
 {
-    private const string AppVersion = "1.2.15";
+    private const string AppVersion = "1.3.1";
 
     private readonly FtpTransferEngine _engine = new();
     private readonly AppSettings _settings;
@@ -173,7 +173,35 @@ public sealed class MainWindow : Window
     // Remote pane controls
     private TextBlock _lblRemoteBanner = null!;
     private TextBox _txtRemotePath = null!;
+    private TextBox _txtLocalSearch = null!;
     private TextBox _txtRemoteSearch = null!;
+    private Button _btnSiteProtection = null!;
+    private CheckBox _chkDiffHighlight = null!;
+    private ComboBox _cmbDiffFilter = null!;
+    private CheckBox _chkSyncBrowse = null!;
+    private CheckBox _chkShowHidden = null!;
+    private Border _diffLegendBorder = null!;
+    private WrapPanel _diffLegendPanel = null!;
+
+    private List<LocalPaneItem> _cachedLocalItems = new();
+    private readonly HashSet<string> _checkedLocalPaths = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _checkedRemotePaths = new(StringComparer.Ordinal);
+    private DirectoryDiffResult _currentDiffResult = DirectoryDiffResult.Empty;
+    private int _diffSeq = 0;
+    private bool _suppressDiffEvents = false;
+    private bool _suppressSyncNavigation = false;
+    private bool _suppressSyncToggleEvent = false;
+    private bool _syncOutOfSync = false;
+    private string _syncLocalRoot = "";
+    private string _syncRemoteRoot = "";
+    private ServerEnvironmentKind _editEnv = ServerEnvironmentKind.Unset;
+    private string _editAccentColorHex = "";
+    private ServerProtectionLevel _editProtectionLevel = ServerProtectionLevel.Normal;
+    private bool _editRequireBackupOnOverwrite = false;
+    private bool _editEnableSyncBrowsing = false;
+    private WorkspaceBoundaryMode _editLocalWorkspaceMode = WorkspaceBoundaryMode.Unrestricted;
+    private List<string> _editAllowedLocalWorkspaceDirs = new();
+    private WorkspaceBoundaryMode _editRemoteWorkspaceMode = WorkspaceBoundaryMode.Unrestricted;
     private Button _btnRemoteSelAll = null!;
     private Button _btnRemoteClearSel = null!;
     private ListBox _lvRemote = null!;
@@ -442,10 +470,12 @@ public sealed class MainWindow : Window
 
         var btnSave = CreateToolbarBtn(T("bar.save"), async () => await SaveCurrentBookmarkAsync());
         var btnDel = CreateToolbarBtn(T("bar.delete"), async () => await DeleteSelectedBookmarkAsync());
+        _btnSiteProtection = CreateToolbarBtn(T("action.site_protection"), async () => await OpenSiteProtectionDialogAsync());
         var btnImp = CreateToolbarBtn(T("bar.import_ini"), async () => await ImportIniWorkflowAsync());
         var btnExp = CreateToolbarBtn(T("bar.export_ini"), async () => await ExportIniWorkflowAsync());
         panel.Children.Add(btnSave);
         panel.Children.Add(btnDel);
+        panel.Children.Add(_btnSiteProtection);
         panel.Children.Add(btnImp);
         panel.Children.Add(btnExp);
 
@@ -577,10 +607,77 @@ public sealed class MainWindow : Window
         wrap.Children.Add(_btnOpenTrashDir);
 
         _btnPendingRecovery = CreateToolbarBtn(T("menu.cmd.pending_recovery"), async () => await OpenPendingRecoveryAsync());
-        _btnPendingRecovery.Margin = new Thickness(0, 0, 0, 4);
+        _btnPendingRecovery.Margin = new Thickness(0, 0, 8, 4);
         wrap.Children.Add(_btnPendingRecovery);
 
-        return new Border { Padding = new Thickness(10, 6), BorderThickness = new Thickness(0, 0, 0, 1), Child = wrap };
+        _chkDiffHighlight = new CheckBox { Content = T("action.diff_toggle"), IsChecked = _settings.EnableDiffHighlight, Margin = new Thickness(0, 0, 4, 4) };
+        _cmbDiffFilter = new ComboBox
+        {
+            Width = 120,
+            ItemsSource = new[]
+            {
+                T("action.diff_filter_all"),
+                T("action.diff_filter_diff"),
+                T("action.diff_filter_local"),
+                T("action.diff_filter_remote"),
+                T("action.diff_filter_updated"),
+                T("action.diff_filter_incomparable")
+            },
+            SelectedIndex = 0,
+            IsEnabled = _settings.EnableDiffHighlight,
+            Margin = new Thickness(0, 0, 6, 4)
+        };
+        _chkSyncBrowse = new CheckBox { Content = T("action.sync_browse"), IsChecked = false, Margin = new Thickness(0, 0, 6, 4) };
+        _chkShowHidden = new CheckBox { Content = T("action.show_hidden"), IsChecked = _settings.ShowHiddenFiles, Margin = new Thickness(0, 0, 0, 4) };
+
+        _chkDiffHighlight.IsCheckedChanged += async (_, _) =>
+        {
+            if (_suppressDiffEvents) return;
+            bool on = _chkDiffHighlight.IsChecked == true;
+            _settings.EnableDiffHighlight = on;
+            _cmbDiffFilter.IsEnabled = on;
+            _diffLegendBorder.IsVisible = on;
+            AppSettingsManager.Save(_settings);
+            await RefreshDiffComparisonAsync();
+        };
+        _cmbDiffFilter.SelectionChanged += (_, _) =>
+        {
+            if (_suppressDiffEvents) return;
+            RenderLocalItems();
+            RenderRemoteItems();
+        };
+        _chkSyncBrowse.IsCheckedChanged += (_, _) =>
+        {
+            if (_suppressSyncToggleEvent) return;
+            OnSyncBrowseToggled(_chkSyncBrowse.IsChecked == true);
+        };
+        _chkShowHidden.IsCheckedChanged += async (_, _) =>
+        {
+            _settings.ShowHiddenFiles = _chkShowHidden.IsChecked == true;
+            AppSettingsManager.Save(_settings);
+            RenderLocalItems();
+            RenderRemoteItems();
+            await RefreshDiffComparisonAsync();
+        };
+
+        wrap.Children.Add(_chkDiffHighlight);
+        wrap.Children.Add(_cmbDiffFilter);
+        wrap.Children.Add(_chkSyncBrowse);
+        wrap.Children.Add(_chkShowHidden);
+
+        _diffLegendPanel = new WrapPanel { Orientation = Orientation.Horizontal };
+        _diffLegendBorder = new Border
+        {
+            Padding = new Thickness(4, 3),
+            Margin = new Thickness(0, 4, 0, 0),
+            IsVisible = _settings.EnableDiffHighlight,
+            Child = _diffLegendPanel
+        };
+        var barStack = new StackPanel();
+        barStack.Children.Add(wrap);
+        barStack.Children.Add(_diffLegendBorder);
+
+        return new Border { Padding = new Thickness(10, 6), BorderThickness = new Thickness(0, 0, 0, 1), Child = barStack };
     }
 
     private Border BuildLocalPane()
@@ -602,9 +699,14 @@ public sealed class MainWindow : Window
         var btnOpen = CreateToolbarBtn("📂", () => OpenInOsFileManager(_currentLocalDir));
         ToolTip.SetTip(btnOpen, T("menu.view.open_explorer"));
 
+        _txtLocalSearch = new TextBox { Width = 130, Watermark = T("pane.local_search_ph") };
+        _txtLocalSearch.TextChanged += (_, _) => RenderLocalItems();
+        var btnLocalSearchClr = CreateToolbarBtn(T("pane.search_clear"), () => _txtLocalSearch.Text = "");
         var rightNav = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 4, Margin = new Thickness(4, 0, 0, 0) };
         rightNav.Children.Add(_btnLocalSelAll);
         rightNav.Children.Add(_btnLocalClearSel);
+        rightNav.Children.Add(_txtLocalSearch);
+        rightNav.Children.Add(btnLocalSearchClr);
         rightNav.Children.Add(btnBrowse);
         rightNav.Children.Add(btnMkdir);
         rightNav.Children.Add(btnRef);
@@ -646,11 +748,17 @@ public sealed class MainWindow : Window
                     VerticalAlignment = VerticalAlignment.Center,
                     [!ToggleButton.IsCheckedProperty] = new Binding(nameof(LocalPaneItem.IsChecked), BindingMode.TwoWay)
                 };
-                var name = new TextBlock { Text = $"{item.IconGlyph} {item.Name}", VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis };
-                ToolTip.SetTip(name, item.Name);
+                IBrush rowFg = !string.IsNullOrEmpty(item.DiffForegroundHex) ? new SolidColorBrush(Color.Parse(item.DiffForegroundHex)) : _theme.TextPrimary;
+                if (!string.IsNullOrEmpty(item.DiffBackgroundHex))
+                {
+                    g.Background = new SolidColorBrush(Color.Parse(item.DiffBackgroundHex));
+                }
+                var name = new TextBlock { Text = $"{item.IconGlyph} {item.Name}", Foreground = rowFg, VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis };
+                ToolTip.SetTip(g, item.EffectiveTooltip);
                 var type = new TextBlock
                 {
-                    Text = item.TypeLabel,
+                    Text = item.DisplayTypeLabel,
+                    Foreground = rowFg,
                     VerticalAlignment = VerticalAlignment.Center,
                     FontSize = 11,
                     Margin = new Thickness(4, 0),
@@ -765,7 +873,9 @@ public sealed class MainWindow : Window
         var rightNav = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 4, Margin = new Thickness(4, 0, 0, 0) };
         rightNav.Children.Add(_btnRemoteSelAll);
         rightNav.Children.Add(_btnRemoteClearSel);
+        var btnRemoteSearchClr = CreateToolbarBtn(T("pane.search_clear"), () => _txtRemoteSearch.Text = "");
         rightNav.Children.Add(_txtRemoteSearch);
+        rightNav.Children.Add(btnRemoteSearchClr);
         rightNav.Children.Add(btnMkdir);
         rightNav.Children.Add(btnRef);
 
@@ -805,11 +915,17 @@ public sealed class MainWindow : Window
                     VerticalAlignment = VerticalAlignment.Center,
                     [!ToggleButton.IsCheckedProperty] = new Binding(nameof(RemotePaneItem.IsChecked), BindingMode.TwoWay)
                 };
-                var name = new TextBlock { Text = $"{item.IconGlyph} {item.Name}", VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis };
-                ToolTip.SetTip(name, item.Name);
+                IBrush rowFg = !string.IsNullOrEmpty(item.DiffForegroundHex) ? new SolidColorBrush(Color.Parse(item.DiffForegroundHex)) : _theme.TextPrimary;
+                if (!string.IsNullOrEmpty(item.DiffBackgroundHex))
+                {
+                    g.Background = new SolidColorBrush(Color.Parse(item.DiffBackgroundHex));
+                }
+                var name = new TextBlock { Text = $"{item.IconGlyph} {item.Name}", Foreground = rowFg, VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis };
+                ToolTip.SetTip(g, item.EffectiveTooltip);
                 var type = new TextBlock
                 {
-                    Text = item.TypeLabel,
+                    Text = item.DisplayTypeLabel,
+                    Foreground = rowFg,
                     VerticalAlignment = VerticalAlignment.Center,
                     FontSize = 11,
                     Margin = new Thickness(4, 0),
@@ -1145,6 +1261,29 @@ public sealed class MainWindow : Window
         if (_ctxRemoteCopyPath != null) _ctxRemoteCopyPath.Header = T("ctx.remote.copy_path");
         if (_ctxRemoteMkdir != null) _ctxRemoteMkdir.Header = T("ctx.remote.mkdir");
         if (_ctxRemoteRefresh != null) _ctxRemoteRefresh.Header = T("ctx.refresh");
+        if (_btnSiteProtection != null) _btnSiteProtection.Content = T("action.site_protection");
+        if (_chkDiffHighlight != null) _chkDiffHighlight.Content = T("action.diff_toggle");
+        if (_chkSyncBrowse != null) _chkSyncBrowse.Content = T("action.sync_browse");
+        if (_chkShowHidden != null) _chkShowHidden.Content = T("action.show_hidden");
+        if (_txtLocalSearch != null) _txtLocalSearch.Watermark = T("pane.local_search_ph");
+        if (_txtRemoteSearch != null) _txtRemoteSearch.Watermark = T("pane.remote_search_ph");
+        if (_cmbDiffFilter != null)
+        {
+            int prevDf = Math.Max(0, _cmbDiffFilter.SelectedIndex);
+            _suppressDiffEvents = true;
+            try
+            {
+                _cmbDiffFilter.ItemsSource = new[]
+                {
+                    T("action.diff_filter_all"), T("action.diff_filter_diff"), T("action.diff_filter_local"),
+                    T("action.diff_filter_remote"), T("action.diff_filter_updated"), T("action.diff_filter_incomparable")
+                };
+                _cmbDiffFilter.SelectedIndex = Math.Clamp(prevDf, 0, 5);
+            }
+            finally { _suppressDiffEvents = false; }
+        }
+        RefreshDiffLegendUi();
+        UpdateActiveServerVisualIdentity();
         RecalculateLocalColumnWidths();
         RecalculateRemoteColumnWidths();
         OnProtocolChanged();
@@ -1198,6 +1337,11 @@ public sealed class MainWindow : Window
         _theme.StyleButton(_btnRetryFailed, _theme.AccentWarning);
         _theme.StyleButton(_btnThemeLight, !_theme.IsDark ? _theme.AccentWarning : null);
         _theme.StyleButton(_btnThemeDark, _theme.IsDark ? _theme.AccentPrimary : null);
+        if (_btnSiteProtection != null) _theme.StyleButton(_btnSiteProtection);
+        RefreshDiffLegendUi();
+        UpdateActiveServerVisualIdentity();
+        RenderLocalItems();
+        RenderRemoteItems();
     }
 
     private EncryptionOption GetSelectedProtocol()
@@ -1352,6 +1496,14 @@ public sealed class MainWindow : Window
 
         // P2-03 (v1.1.2): ブックマーク保存済みの初期リモートフォルダを反映（接続直後に開く）
         _txtRemotePath.Text = string.IsNullOrWhiteSpace(bm.InitialRemoteDir) ? "/" : bm.InitialRemoteDir;
+        _editEnv = bm.Environment;
+        _editAccentColorHex = bm.AccentColorHex ?? "";
+        _editProtectionLevel = bm.ProtectionLevel;
+        _editRequireBackupOnOverwrite = bm.RequireUploadBackupOnOverwrite;
+        _editEnableSyncBrowsing = bm.EnableSyncBrowsing;
+        _editLocalWorkspaceMode = bm.LocalWorkspaceMode;
+        _editAllowedLocalWorkspaceDirs = bm.AllowedLocalWorkspaceDirs != null ? new List<string>(bm.AllowedLocalWorkspaceDirs) : new List<string>();
+        _editRemoteWorkspaceMode = bm.RemoteWorkspaceMode;
         _btnRemoteArchive.Content = T("action.remote_archive_label") + " " + FormatArchiveModeShort();
 
         if (!pwDecryptOk || !tokDecryptOk)
@@ -1401,7 +1553,15 @@ public sealed class MainWindow : Window
             S3Bucket = _advancedOptions.S3Bucket,
             S3Region = _advancedOptions.S3Region,
             S3ForcePathStyle = _advancedOptions.S3ForcePathStyle,
-            S3UseHttp = _advancedOptions.S3UseHttp
+            S3UseHttp = _advancedOptions.S3UseHttp,
+            Environment = _editEnv,
+            AccentColorHex = _editAccentColorHex,
+            ProtectionLevel = _editProtectionLevel,
+            RequireUploadBackupOnOverwrite = _editRequireBackupOnOverwrite,
+            EnableSyncBrowsing = _editEnableSyncBrowsing,
+            LocalWorkspaceMode = _editLocalWorkspaceMode,
+            AllowedLocalWorkspaceDirs = new List<string>(_editAllowedLocalWorkspaceDirs),
+            RemoteWorkspaceMode = _editRemoteWorkspaceMode
         };
         try
         {
@@ -1485,6 +1645,7 @@ public sealed class MainWindow : Window
                 _loadedBookmarkEncryptedS3Token = "";
                 _loadedBookmarkS3TokenDecryptOk = true;
             }
+            ResetEditSiteProtectionFields();
             ApplyBookmarkFilter();
             EnqueueLog($"Bookmark deleted: {bm.Name}");
         }
@@ -1541,12 +1702,27 @@ public sealed class MainWindow : Window
                         dangerAccent: true));
 
             await _engine.ConnectAsync(info, EnqueueLog, CancellationToken.None, confirmSftp, confirmPlaintextFallback);
+            var draftBm = BuildCurrentBookmarkDraftForContext(info);
+            var serverCtx = ServerProtectionHelper.BuildActiveServerContext(_engine.ActiveSessionId, info, draftBm);
+            _engine.SetActiveServerContext(serverCtx);
             UpdateConnectionBadge("Connected");
+            UpdateActiveServerVisualIdentity();
             _lblStatusHost.Text = T("conn.ssl_host", _engine.ActiveConnectionDisplay);
 
-            // P2-02 (v1.1.6): 初回フォルダ一覧の取得完了まで _isConnecting 排他を維持する
+            // P2-02 (v1.1.6) & v1.3.1: 初回フォルダ一覧の取得完了後に左右連動起点を確定し、イベント暴発を防止
             string initPath = string.IsNullOrWhiteSpace(_txtRemotePath.Text) ? "/" : _txtRemotePath.Text.Trim();
-            await LoadRemoteDirectoryAsync(initPath, fromUserInput: true, allowDuringInitialConnect: true);
+            await LoadRemoteDirectoryAsync(initPath, fromUserInput: true, allowDuringInitialConnect: true, triggerSync: false);
+            _syncLocalRoot = !string.IsNullOrWhiteSpace(draftBm.LocalDir) && Directory.Exists(draftBm.LocalDir) ? draftBm.LocalDir : _currentLocalDir;
+            _syncRemoteRoot = string.IsNullOrWhiteSpace(_currentRemotePath) ? "/" : FtpTransferEngine.NormalizeRemotePath(_currentRemotePath);
+            _syncOutOfSync = false;
+            _suppressSyncToggleEvent = true;
+            try { _chkSyncBrowse.IsChecked = serverCtx.SyncBrowsingDefaultEnabled; }
+            finally { _suppressSyncToggleEvent = false; }
+            if (serverCtx.SyncBrowsingDefaultEnabled)
+            {
+                EnqueueLog(T("sync.enabled_roots", _syncLocalRoot, _syncRemoteRoot));
+            }
+            await RefreshDiffComparisonAsync();
             connectedAndListed = true;
         }
         catch (Exception ex)
@@ -1590,8 +1766,16 @@ public sealed class MainWindow : Window
         try
         {
             await _engine.DisconnectAsync();
+            _checkedRemotePaths.Clear();
+            _currentDiffResult = DirectoryDiffResult.Empty;
+            _syncOutOfSync = false;
+            _suppressSyncToggleEvent = true;
+            try { _chkSyncBrowse.IsChecked = false; }
+            finally { _suppressSyncToggleEvent = false; }
             InvalidateRemoteView(resetPathInput: true);
             UpdateConnectionBadge("Disconnected");
+            UpdateActiveServerVisualIdentity();
+            RenderLocalItems();
         }
         finally
         {
@@ -1628,61 +1812,112 @@ public sealed class MainWindow : Window
         }
     }
 
-    private void LoadLocalDirectory(string dirPath)
+    private void LoadLocalDirectory(string dirPath, bool triggerSync = true)
     {
         try
         {
             string full = Path.GetFullPath(dirPath);
             if (!Directory.Exists(full)) return;
 
+            bool dirChanged = !string.Equals(_currentLocalDir, full, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
             _currentLocalDir = full;
             _txtLocalPath.Text = full;
             _settings.LastLocalDir = full;
-            _localItems.Clear();
-
-            var parent = Directory.GetParent(full);
-            if (parent != null)
+            if (dirChanged)
             {
-                _localItems.Add(new LocalPaneItem("..", parent.FullName, isDirectory: true, isParent: true, 0, DateTime.MinValue, T("type.parent")));
+                _checkedLocalPaths.Clear();
+                if (_settings.ClearSearchOnDirectoryChange && _txtLocalSearch != null && !string.IsNullOrEmpty(_txtLocalSearch.Text)) _txtLocalSearch.Text = "";
             }
 
             var di = new DirectoryInfo(full);
-            var dirs = di.GetDirectories().Select(d => new LocalPaneItem(d.Name, d.FullName, isDirectory: true, isParent: false, 0, d.LastWriteTime, T("type.folder")));
-            var files = di.GetFiles().Select(f => new LocalPaneItem(f.Name, f.FullName, isDirectory: false, isParent: false, f.Length, f.LastWriteTime, T("type.file")));
-
-            IEnumerable<LocalPaneItem> SortLocal(IEnumerable<LocalPaneItem> src) => (_localSortColumn, _localSortAsc) switch
+            var enumOpts = new EnumerationOptions { IgnoreInaccessible = true, ReturnSpecialDirectories = false, AttributesToSkip = 0 };
+            var cache = new List<LocalPaneItem>();
+            foreach (var d in di.EnumerateDirectories("*", enumOpts))
             {
-                ("size", true) => src.OrderBy(x => x.Size).ThenBy(x => x.Name, StringComparer.OrdinalIgnoreCase),
-                ("size", false) => src.OrderByDescending(x => x.Size).ThenBy(x => x.Name, StringComparer.OrdinalIgnoreCase),
-                ("modified", true) => src.OrderBy(x => x.Modified).ThenBy(x => x.Name, StringComparer.OrdinalIgnoreCase),
-                ("modified", false) => src.OrderByDescending(x => x.Modified).ThenBy(x => x.Name, StringComparer.OrdinalIgnoreCase),
-                ("type", true) => src.OrderBy(x => x.TypeLabel, StringComparer.OrdinalIgnoreCase).ThenBy(x => x.Name, StringComparer.OrdinalIgnoreCase),
-                ("type", false) => src.OrderByDescending(x => x.TypeLabel, StringComparer.OrdinalIgnoreCase).ThenBy(x => x.Name, StringComparer.OrdinalIgnoreCase),
-                (_, false) => src.OrderByDescending(x => x.Name, StringComparer.OrdinalIgnoreCase),
-                _ => src.OrderBy(x => x.Name, StringComparer.OrdinalIgnoreCase)
-            };
-
-            foreach (var item in SortLocal(dirs).Concat(SortLocal(files)))
-            {
-                item.PropertyChanged += (_, _) =>
-                {
-                    if (_suppressItemCheckEvents) return;
-                    if (item.IsChecked) UncheckAllRemoteItemsSilently();
-                    UpdateLocalSummary();
-                    UpdateRemoteSummary();
-                    UpdateActionButtons();
-                };
-                _localItems.Add(item);
+                try { cache.Add(new LocalPaneItem(d.Name, d.FullName, true, false, 0, d.LastWriteTime, T("type.folder"), d.LastWriteTimeUtc, DirectoryDiffEngine.IsHiddenLocalItem(d.Name, d.Attributes))); } catch { }
             }
+            foreach (var f in di.EnumerateFiles("*", enumOpts))
+            {
+                try { cache.Add(new LocalPaneItem(f.Name, f.FullName, false, false, f.Length, f.LastWriteTime, T("type.file"), f.LastWriteTimeUtc, DirectoryDiffEngine.IsHiddenLocalItem(f.Name, f.Attributes))); } catch { }
+            }
+            _cachedLocalItems = cache;
+            if (!dirChanged && _checkedLocalPaths.Count > 0)
+            {
+                var liveSet = new HashSet<string>(cache.Select(x => x.FullPath), OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+                _checkedLocalPaths.IntersectWith(liveSet);
+            }
+            RenderLocalItems();
 
-            RecalculateLocalColumnWidths();
-            UpdateLocalSummary();
-            UpdateActionButtons();
+            if (triggerSync && !_suppressSyncNavigation && _chkSyncBrowse?.IsChecked == true && _engine.IsConfigured) _ = TrySyncRemoteFromLocalAsync(full);
+            else _ = RefreshDiffComparisonAsync();
         }
-        catch (Exception ex)
+        catch (Exception ex) { EnqueueLog($"[Local Error] {ex.Message}"); }
+    }
+
+    private DiffFilterMode GetSelectedDiffFilterMode()
+    {
+        int idx = _cmbDiffFilter?.SelectedIndex ?? 0;
+        return Enum.IsDefined(typeof(DiffFilterMode), idx) ? (DiffFilterMode)idx : DiffFilterMode.All;
+    }
+
+    private void RenderLocalItems()
+    {
+        if (string.IsNullOrWhiteSpace(_currentLocalDir)) return;
+        _localItems.Clear();
+
+        var parent = Directory.GetParent(_currentLocalDir);
+        if (parent != null) _localItems.Add(new LocalPaneItem("..", parent.FullName, true, true, 0, DateTime.MinValue, T("type.parent")));
+
+        string kw = (_txtLocalSearch?.Text ?? "").Trim();
+        bool showHidden = _chkShowHidden?.IsChecked ?? _settings.ShowHiddenFiles;
+        bool diffActive = (_chkDiffHighlight?.IsChecked == true) && !_syncOutOfSync && IsRemoteViewBoundToActiveSession();
+        var diffFilter = GetSelectedDiffFilterMode();
+
+        IEnumerable<LocalPaneItem> SortLocal(IEnumerable<LocalPaneItem> src) => (_localSortColumn, _localSortAsc) switch
         {
-            EnqueueLog($"[Local Error] {ex.Message}");
+            ("size", true) => src.OrderBy(x => x.Size).ThenBy(x => x.Name, StringComparer.OrdinalIgnoreCase),
+            ("size", false) => src.OrderByDescending(x => x.Size).ThenBy(x => x.Name, StringComparer.OrdinalIgnoreCase),
+            ("modified", true) => src.OrderBy(x => x.Modified).ThenBy(x => x.Name, StringComparer.OrdinalIgnoreCase),
+            ("modified", false) => src.OrderByDescending(x => x.Modified).ThenBy(x => x.Name, StringComparer.OrdinalIgnoreCase),
+            ("type", true) => src.OrderBy(x => x.TypeLabel, StringComparer.OrdinalIgnoreCase).ThenBy(x => x.Name, StringComparer.OrdinalIgnoreCase),
+            ("type", false) => src.OrderByDescending(x => x.TypeLabel, StringComparer.OrdinalIgnoreCase).ThenBy(x => x.Name, StringComparer.OrdinalIgnoreCase),
+            (_, false) => src.OrderByDescending(x => x.Name, StringComparer.OrdinalIgnoreCase),
+            _ => src.OrderBy(x => x.Name, StringComparer.OrdinalIgnoreCase)
+        };
+
+        var filtered = _cachedLocalItems.Where(x => showHidden || !x.IsHidden).Where(x => DirectoryDiffEngine.MatchesNameFilter(x.Name, kw));
+        foreach (var src in SortLocal(filtered.Where(x => x.IsDirectory)).Concat(SortLocal(filtered.Where(x => !x.IsDirectory))))
+        {
+            FileDiffItemResult? diff = null;
+            if (diffActive)
+            {
+                _currentDiffResult.LocalByFullPath.TryGetValue(src.FullPath, out diff);
+                if (diff != null && !DirectoryDiffEngine.MatchesDiffFilter(diff.Status, diffFilter)) continue;
+            }
+            var row = new LocalPaneItem(src.Name, src.FullPath, src.IsDirectory, false, src.Size, src.Modified, src.TypeLabel, src.ModifiedUtc, src.IsHidden);
+            if (diffActive && diff != null && diff.Status != FileDiffStatus.Uncompared)
+            {
+                var st = DirectoryDiffEngine.GetVisualStyle(diff.Status, _theme.IsDark);
+                row.DiffBadge = st.BadgeText; row.DiffForegroundHex = st.ForegroundHex; row.DiffBackgroundHex = st.BackgroundHex;
+                row.DiffTooltip = DirectoryDiffEngine.FormatDiffTooltip(src.Name, diff, T);
+            }
+            _suppressItemCheckEvents = true;
+            try { row.IsChecked = _checkedLocalPaths.Contains(src.FullPath); }
+            finally { _suppressItemCheckEvents = false; }
+
+            row.PropertyChanged += (_, _) =>
+            {
+                if (_suppressItemCheckEvents) return;
+                if (row.IsChecked) _checkedLocalPaths.Add(row.FullPath); else _checkedLocalPaths.Remove(row.FullPath);
+                if (row.IsChecked) { _checkedRemotePaths.Clear(); UncheckAllRemoteItemsSilently(); }
+                UpdateLocalSummary(); UpdateRemoteSummary(); UpdateActionButtons();
+            };
+            _localItems.Add(row);
         }
+
+        RecalculateLocalColumnWidths();
+        UpdateLocalSummary();
+        UpdateActionButtons();
     }
 
     private void NavigateLocalUp()
@@ -1726,7 +1961,7 @@ public sealed class MainWindow : Window
         }
     }
 
-    private async Task LoadRemoteDirectoryAsync(string path, bool fromUserInput = false, bool allowDuringInitialConnect = false)
+    private async Task LoadRemoteDirectoryAsync(string path, bool fromUserInput = false, bool allowDuringInitialConnect = false, bool triggerSync = true)
     {
         if (!_engine.IsConfigured || _isDisconnecting || (_isConnecting && !allowDuringInitialConnect)) return;
         int seq = Interlocked.Increment(ref _remoteLoadSeq);
@@ -1745,14 +1980,28 @@ public sealed class MainWindow : Window
                 return;
             }
 
+            bool remoteDirChanged = !string.Equals(_remoteLoadedPath, target, StringComparison.Ordinal);
+            if (remoteDirChanged)
+            {
+                _checkedRemotePaths.Clear();
+                if (_settings.ClearSearchOnDirectoryChange && !string.IsNullOrEmpty(_txtRemoteSearch.Text)) _txtRemoteSearch.Text = "";
+            }
             _cachedRemoteItems = items;
+            if (!remoteDirChanged && _checkedRemotePaths.Count > 0)
+            {
+                var liveRem = new HashSet<string>(items.Where(x => x.Name is not ("." or "..")).Select(x => x.FullName), StringComparer.Ordinal);
+                _checkedRemotePaths.IntersectWith(liveRem);
+            }
             _currentRemotePath = target;
             _remoteLoadedPath = target;
             _remoteLoadedSessionId = reqSession;
             _remoteListValid = true;
             _txtRemotePath.Text = target;
+            UpdateActiveServerVisualIdentity();
             RenderRemoteItems();
             UpdateActionButtons();
+            if (triggerSync && !_suppressSyncNavigation && _chkSyncBrowse?.IsChecked == true) TrySyncLocalFromRemote(target);
+            await RefreshDiffComparisonAsync();
 
             var unsupported = _engine.LastBrowseUnsupportedEntries;
             if (unsupported.Count > 0)
@@ -1794,10 +2043,14 @@ public sealed class MainWindow : Window
             _remoteItems.Add(new RemotePaneItem("..", parentPath, FtpObjectType.Directory, isParent: true, 0, DateTime.MinValue, T("type.parent")));
         }
 
-        string kw = (_txtRemoteSearch.Text ?? "").Trim();
+        string kw = (_txtRemoteSearch?.Text ?? "").Trim();
+        bool showHidden = _chkShowHidden?.IsChecked ?? _settings.ShowHiddenFiles;
+        bool diffActive = (_chkDiffHighlight?.IsChecked == true) && !_syncOutOfSync && IsRemoteViewBoundToActiveSession();
+        var diffFilter = GetSelectedDiffFilterMode();
         var filtered = _cachedRemoteItems
             .Where(x => x.Name is not ("." or ".."))
-            .Where(x => string.IsNullOrEmpty(kw) || x.Name.Contains(kw, StringComparison.OrdinalIgnoreCase));
+            .Where(x => showHidden || !DirectoryDiffEngine.IsHiddenRemoteItem(x.Name))
+            .Where(x => DirectoryDiffEngine.MatchesNameFilter(x.Name, kw));
 
         IEnumerable<FtpListItem> SortRemote(IEnumerable<FtpListItem> src) => (_remoteSortColumn, _remoteSortAsc) switch
         {
@@ -1818,15 +2071,30 @@ public sealed class MainWindow : Window
 
         foreach (var item in sortedDirs.Concat(sortedFiles))
         {
+            FileDiffItemResult? diff = null;
+            if (diffActive)
+            {
+                _currentDiffResult.RemoteByFullPath.TryGetValue(item.FullName, out diff);
+                if (diff != null && !DirectoryDiffEngine.MatchesDiffFilter(diff.Status, diffFilter)) continue;
+            }
             string typeLabel = item.Type == FtpObjectType.Directory ? T("type.folder") : T("type.file");
             var row = new RemotePaneItem(item.Name, item.FullName, item.Type, isParent: false, item.Size, item.Modified, typeLabel, item);
+            if (diffActive && diff != null && diff.Status != FileDiffStatus.Uncompared)
+            {
+                var st = DirectoryDiffEngine.GetVisualStyle(diff.Status, _theme.IsDark);
+                row.DiffBadge = st.BadgeText; row.DiffForegroundHex = st.ForegroundHex; row.DiffBackgroundHex = st.BackgroundHex;
+                row.DiffTooltip = DirectoryDiffEngine.FormatDiffTooltip(item.Name, diff, T);
+            }
+            _suppressItemCheckEvents = true;
+            try { row.IsChecked = _checkedRemotePaths.Contains(item.FullName); }
+            finally { _suppressItemCheckEvents = false; }
+
             row.PropertyChanged += (_, _) =>
             {
                 if (_suppressItemCheckEvents) return;
-                if (row.IsChecked) UncheckAllLocalItemsSilently();
-                UpdateLocalSummary();
-                UpdateRemoteSummary();
-                UpdateActionButtons();
+                if (row.IsChecked) _checkedRemotePaths.Add(row.FullName); else _checkedRemotePaths.Remove(row.FullName);
+                if (row.IsChecked) { _checkedLocalPaths.Clear(); UncheckAllLocalItemsSilently(); }
+                UpdateLocalSummary(); UpdateRemoteSummary(); UpdateActionButtons();
             };
             _remoteItems.Add(row);
         }
@@ -1848,6 +2116,7 @@ public sealed class MainWindow : Window
     private async Task CreateRemoteFolderAsync()
     {
         if (!CanStartRemoteTransferOrMutation()) return;
+        if (!await EnsureRemoteWriteAllowedAndConfirmAsync(T("pane.new_folder"), _remoteLoadedPath)) return;
         string targetSession = _engine.ActiveSessionId;
         string basePath = _remoteLoadedPath;
         string? name = await DesktopDialogs.ShowInputAsync(this, T("ctx.remote.mkdir"), T("pane.new_folder"), "", _theme);
@@ -1880,6 +2149,7 @@ public sealed class MainWindow : Window
     {
         if (!CanStartRemoteTransferOrMutation()) return;
         if (_lvRemote.SelectedItem is not RemotePaneItem sel || sel.IsParent) return;
+        if (!await EnsureRemoteWriteAllowedAndConfirmAsync(T("ctx.remote.rename"), sel.FullName)) return;
         string targetSession = _engine.ActiveSessionId;
         string basePath = _remoteLoadedPath;
         string? newName = await DesktopDialogs.ShowInputAsync(this, T("ctx.remote.rename"), sel.Name, sel.Name, _theme);
@@ -1913,6 +2183,7 @@ public sealed class MainWindow : Window
     private async Task ChangeSelectedRemotePermissionsAsync()
     {
         if (!CanStartRemoteTransferOrMutation()) return;
+        if (!await EnsureRemoteWriteAllowedAndConfirmAsync(T("ctx.remote.chmod"), _remoteLoadedPath)) return;
         if (!_engine.SupportsRemoteChmod)
         {
             await DesktopDialogs.ShowMessageAsync(this, T("chmod.title"), T("chmod.not_supported"), _theme);
@@ -2104,6 +2375,7 @@ public sealed class MainWindow : Window
     {
         if (!CanStartRemoteTransferOrMutation()) return;
         if (_lvRemote.SelectedItem is not RemotePaneItem sel || sel.IsParent) return;
+        if (!await EnsureRemoteWriteAllowedAndConfirmAsync(T("ctx.remote.delete"), sel.FullName)) return;
         string targetSession = _engine.ActiveSessionId;
         string basePath = _remoteLoadedPath;
         if (!await DesktopDialogs.ShowConfirmAsync(this, T("ctx.remote.delete"), $"{sel.FullName}", _theme, dangerAccent: true)) return;
@@ -2141,13 +2413,13 @@ public sealed class MainWindow : Window
     }
 
     private List<LocalSelectionTarget> GetCheckedLocalTargets()
-        => _localItems.Where(x => x.IsChecked && !x.IsParent)
+        => _cachedLocalItems.Where(x => _checkedLocalPaths.Contains(x.FullPath))
             .Select(x => new LocalSelectionTarget(x.FullPath, x.IsDirectory))
             .ToList();
 
     private List<RemoteSelectionTarget> GetCheckedRemoteTargets()
-        => _remoteItems.Where(x => x.IsChecked && !x.IsParent)
-            .Select(x => new RemoteSelectionTarget(x.FullName, x.Name, x.IsDirectory, x.Size))
+        => _cachedRemoteItems.Where(x => x.Name is not ("." or "..") && _checkedRemotePaths.Contains(x.FullName))
+            .Select(x => new RemoteSelectionTarget(x.FullName, x.Name, x.Type == FtpObjectType.Directory, x.Size))
             .ToList();
 
     private async Task<(bool Ok, UploadBackupConfig? Config)> TryPrepareUploadBackupConfigAsync()
@@ -2190,7 +2462,7 @@ public sealed class MainWindow : Window
                 Dispatcher.UIThread.Post(() => PopulateMenuItems(_menuBar));
             },
             ConfirmOverwriteAsync = info => Dispatcher.UIThread.InvokeAsync(() =>
-                DesktopDialogs.ShowUploadOverwriteDialogAsync(this, info, _theme))
+                DesktopDialogs.ShowUploadOverwriteDialogAsync(this, info, _theme, _engine.ActiveServerContext))
         };
 
     private async Task<bool> EnsureRemoteArchiveSecurityAcknowledgedAsync(RemoteOldFileArchiveMode mode, string? trashDir)
@@ -2241,33 +2513,13 @@ public sealed class MainWindow : Window
         string confirmedSessionId = _engine.ActiveSessionId;
         string confirmedRemoteTarget = _remoteLoadedPath;
 
-        // P1-02 (v1.1.2): バックアップ ON 時は保存先を確定・検証できるまで送信を停止
-        var (backupOk, backupCfg) = await TryPrepareUploadBackupConfigAsync();
-        if (!backupOk) return;
+        var (guardOk, backupCfg, planGuard) = await ValidateReadOnlyAndBackupAndWorkspaceForUploadAsync(targets.Select(t => t.LocalPath), confirmedRemoteTarget);
+        if (!guardOk) return;
 
         var archiveCfg = BuildRemoteArchiveConfig();
-        if (archiveCfg != null && !await EnsureRemoteArchiveSecurityAcknowledgedAsync(archiveCfg.Mode, archiveCfg.TrashDirectory))
-        {
-            return;
-        }
+        if (archiveCfg != null && !await EnsureRemoteArchiveSecurityAcknowledgedAsync(archiveCfg.Mode, archiveCfg.TrashDirectory)) return;
 
-        var displayItems = FtpTransferEngine.FormatUploadConfirmDisplayItems(
-            targets,
-            T("msg.upload_type_unknown_tag"),
-            out int sameDestConflicts,
-            out string[] conflictDetails);
-        string targetListPreview = string.Join("\n", displayItems.Take(8).Select(d => "  - " + d));
-        if (displayItems.Length > 8) targetListPreview += $"\n  ... (+{displayItems.Length - 8})";
-        if (sameDestConflicts > 0)
-        {
-            // P2-02 (v1.2.4): スクロール可能な確認ダイアログへ全競合組（採用側・未送信側）を省略せず表示
-            string detailBlock = string.Join("\n", conflictDetails);
-            targetListPreview += T("msg.upload_confirm_same_dest_warn", sameDestConflicts, detailBlock);
-        }
-        if (!await DesktopDialogs.ShowConfirmAsync(this, T("action.upload"), $"{_engine.ActiveConnectionDisplay} {confirmedRemoteTarget}\n\n{targetListPreview}", _theme))
-        {
-            return;
-        }
+        if (!await ConfirmUploadWithProtectionAsync(targets, confirmedRemoteTarget, backupCfg, previewJobCount: null, previewTotalBytes: null)) return;
 
         // P1-01 (v1.1.2): 確認後にセッションまたは表示フォルダが変化していたら送信を安全中止
         if (!TransferSessionGuard.CanProceedWithConfirmedTarget(
@@ -2295,7 +2547,8 @@ public sealed class MainWindow : Window
                 onBackupProgress: (checkedCount, savedCount, totalCount, cur) => UpdateProgressText(T("status.backing_up", checkedCount, totalCount, savedCount, cur)),
                 onScanProgress: (found, cur) => UpdateProgressText(T("status.scanning", found, cur)),
                 confirmUnknownTargetsAsync: ConfirmResolvedUnknownTargetsOnUiAsync,
-                remoteArchiveConfig: archiveCfg);
+                remoteArchiveConfig: archiveCfg,
+                planGuard: planGuard);
             ApplyTransferResult(res);
             await LoadRemoteDirectoryAsync(confirmedRemoteTarget);
         });
@@ -2385,7 +2638,8 @@ public sealed class MainWindow : Window
             preview,
             _chkSkipSame.IsChecked == true,
             _engine.ActiveConnectionInfo,
-            _theme);
+            _theme,
+            _engine.ActiveServerContext);
         if (!runNow) return;
 
         // P1-01 (v1.1.2): プレビュー作成時と実行時で接続セッション・フォルダが一致することを厳密検証
@@ -2402,12 +2656,20 @@ public sealed class MainWindow : Window
 
         UploadBackupConfig? backupCfg = null;
         RemoteOldFileArchiveConfig? archiveCfg = null;
+        UploadTransferPlanGuard? previewPlanGuard = null;
         if (preview.IsUpload)
         {
-            // P1-02 (v1.1.2): プレビュー実行でもバックアップ設定を厳格検証
-            var (backupOk, validatedBackup) = await TryPrepareUploadBackupConfigAsync();
-            if (!backupOk) return;
+            var (guardOk, validatedBackup, builtGuard) = await ValidateReadOnlyAndBackupAndWorkspaceForUploadAsync(
+                preview.Jobs.Select(j => j.LocalPath), preview.DestinationRoot);
+            if (!guardOk) return;
             backupCfg = validatedBackup;
+            previewPlanGuard = builtGuard;
+            if (_engine.ActiveServerContext?.ProtectionLevel == ServerProtectionLevel.StrictConfirm)
+            {
+                var previewTopTargets = preview.TopEntries.Select(e => new LocalSelectionTarget(e.SourcePath, e.IsDirectory)).ToList();
+                if (!await ConfirmUploadWithProtectionAsync(previewTopTargets, preview.DestinationRoot, backupCfg, previewJobCount: preview.TotalFiles, previewTotalBytes: preview.TotalBytes))
+                    return;
+            }
 
             archiveCfg = BuildRemoteArchiveConfig();
             if (archiveCfg != null && !await EnsureRemoteArchiveSecurityAcknowledgedAsync(archiveCfg.Mode, archiveCfg.TrashDirectory))
@@ -2442,7 +2704,8 @@ public sealed class MainWindow : Window
                 localBaseRootDir: _currentLocalDir,
                 remoteBaseForManifest: preview.DestinationRoot,
                 priorScanErrors: preview.ScanErrors,
-                remoteArchiveConfig: archiveCfg);
+                remoteArchiveConfig: archiveCfg,
+                planGuard: previewPlanGuard);
             ApplyTransferResult(res);
             if (preview.IsUpload) await LoadRemoteDirectoryAsync(previewRemoteTarget);
             else LoadLocalDirectory(_currentLocalDir);
@@ -2462,12 +2725,22 @@ public sealed class MainWindow : Window
 
         UploadBackupConfig? backupCfg = null;
         RemoteOldFileArchiveConfig? archiveCfg = null;
+        UploadTransferPlanGuard? retryPlanGuard = null;
         if (hasUploads)
         {
-            // P1-02 (v1.1.2): 再試行でもバックアップ ON + 空欄を必ず停止
-            var (backupOk, validatedBackup) = await TryPrepareUploadBackupConfigAsync();
-            if (!backupOk) return;
+            var (guardOk, validatedBackup, builtGuard) = await ValidateReadOnlyAndBackupAndWorkspaceForUploadAsync(
+                retryable.Where(f => f.Job.IsUpload).Select(f => f.Job.LocalPath), retryRemoteBase);
+            if (!guardOk) return;
             backupCfg = validatedBackup;
+            retryPlanGuard = builtGuard;
+            if (_engine.ActiveServerContext?.ProtectionLevel == ServerProtectionLevel.StrictConfirm)
+            {
+                var retryUpTargets = retryable.Where(f => f.Job.IsUpload).Select(f => f.Job.LocalPath)
+                    .Distinct(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal)
+                    .Select(p => new LocalSelectionTarget(p, Directory.Exists(p))).ToList();
+                if (!await ConfirmUploadWithProtectionAsync(retryUpTargets, retryRemoteBase, backupCfg, previewJobCount: retryUpTargets.Count, previewTotalBytes: null))
+                    return;
+            }
 
             // P2-04 (v1.1.2): 再試行でもサーバー側旧ファイル退避のセキュリティ確認を必ず通す
             archiveCfg = BuildRemoteArchiveConfig();
@@ -2503,7 +2776,8 @@ public sealed class MainWindow : Window
                 localBaseRootDir: _currentLocalDir,
                 remoteBaseForManifest: retryRemoteBase,
                 confirmUnknownTargetsAsync: ConfirmResolvedUnknownTargetsOnUiAsync,
-                remoteArchiveConfig: archiveCfg);
+                remoteArchiveConfig: archiveCfg,
+                planGuard: retryPlanGuard);
             if (preservedNonRetryable.Count > 0)
             {
                 var mergedFailures = FtpTransferEngine.MergePreservedNonRetryableAfterRetry(preservedNonRetryable, res.Failures);
@@ -2562,7 +2836,9 @@ public sealed class MainWindow : Window
             _progressBar.Value = pct;
             double secs = Math.Max(0.2, (DateTime.UtcNow - _transferStartedUtc).TotalSeconds);
             string speed = T("status.speed", ThemePalette.FormatBytes((long)(bytes / secs)));
-            _lblProgress.Text = T("status.progress", done, safeTotal, succeeded, safeSkipped, safeFailed, ThemePalette.FormatBytes(bytes), speed);
+            string progTag = ServerProtectionHelper.FormatCompactSessionTag(_engine.ActiveServerContext, T);
+            string progPrefix = string.IsNullOrEmpty(progTag) ? "" : progTag + " ";
+            _lblProgress.Text = progPrefix + T("status.progress", done, safeTotal, succeeded, safeSkipped, safeFailed, ThemePalette.FormatBytes(bytes), speed);
         });
     }
 
@@ -2599,7 +2875,11 @@ public sealed class MainWindow : Window
                 bkStatusSuffix = T("backup.done_suffix", bsum.BackedUpCount);
             }
         }
-        EnqueueLog($"Transfer finished: Completed={res.Completed}, Skipped={res.Skipped}, Failed={res.Failed}, Canceled={res.CanceledCount}{bkStatusSuffix}");
+        string doneTag = ServerProtectionHelper.FormatCompactSessionTag(_engine.ActiveServerContext, T);
+        string donePrefix = string.IsNullOrEmpty(doneTag) ? "" : doneTag + " ";
+        string finishSummary = $"{donePrefix}Transfer finished: Completed={res.Completed}, Skipped={res.Skipped}, Failed={res.Failed}, Canceled={res.CanceledCount}{bkStatusSuffix}";
+        _lblProgress.Text = finishSummary;
+        EnqueueLog(finishSummary);
         UpdateActionButtons();
     }
 
@@ -2920,6 +3200,13 @@ public sealed class MainWindow : Window
     private async void OnRemotePaneDrop(object? sender, DragEventArgs e)
     {
         if (e.Handled || !CanStartRemoteTransferOrMutation()) return;
+        if (_engine.IsReadOnlySession)
+        {
+            e.Handled = true;
+            var roCtx = _engine.ActiveServerContext!;
+            await DesktopDialogs.ShowMessageAsync(this, "FTPDX", T("protect.readonly_blocked", $"{roCtx.DisplayName} ({roCtx.Host})", T("action.upload")), _theme, isError: true);
+            return;
+        }
         var files = e.DataTransfer.TryGetFiles();
         if (files == null) return;
         var paths = files.Select(f => f.TryGetLocalPath()).Where(p => !string.IsNullOrWhiteSpace(p)).Select(p => p!).ToList();
@@ -2956,21 +3243,31 @@ public sealed class MainWindow : Window
     {
         int dirs = _localItems.Count(x => !x.IsParent && x.IsDirectory);
         int files = _localItems.Count(x => !x.IsParent && !x.IsDirectory);
-        int chkd = _localItems.Count(x => x.IsChecked);
-        _lblLocalSummary.Text = chkd > 0 ? T("summary.count_checked", dirs, files, chkd) : T("summary.count", dirs, files);
+        int visChk = _localItems.Count(x => x.IsChecked);
+        int totalChk = _checkedLocalPaths.Count;
+        int hiddenChk = Math.Max(0, totalChk - visChk);
+        string text = totalChk > 0 ? T("summary.count_checked", dirs, files, totalChk) : T("summary.count", dirs, files);
+        int visTotal = dirs + files;
+        if (_cachedLocalItems.Count != visTotal) text += "  |  " + T("pane.filtered_count", visTotal, _cachedLocalItems.Count);
+        if (hiddenChk > 0) text += T("pane.hidden_checked_warn", hiddenChk);
+        _lblLocalSummary.Text = text;
     }
 
     private void UpdateRemoteSummary()
     {
-        if (!_engine.IsConfigured || !_remoteListValid)
-        {
-            _lblRemoteSummary.Text = T("summary.not_connected");
-            return;
-        }
+        if (!_engine.IsConfigured || !_remoteListValid) { _lblRemoteSummary.Text = T("summary.not_connected"); return; }
         int dirs = _remoteItems.Count(x => !x.IsParent && x.IsDirectory);
         int files = _remoteItems.Count(x => !x.IsParent && !x.IsDirectory);
-        int chkd = _remoteItems.Count(x => x.IsChecked);
-        _lblRemoteSummary.Text = chkd > 0 ? T("summary.count_checked", dirs, files, chkd) : T("summary.count", dirs, files);
+        int visChk = _remoteItems.Count(x => x.IsChecked);
+        int totalChk = _checkedRemotePaths.Count;
+        int hiddenChk = Math.Max(0, totalChk - visChk);
+        int totalRemote = _cachedRemoteItems.Count(x => x.Name is not ("." or ".."));
+        string text = totalChk > 0 ? T("summary.count_checked", dirs, files, totalChk) : T("summary.count", dirs, files);
+        int visTotal = dirs + files;
+        if (totalRemote != visTotal) text += "  |  " + T("pane.filtered_count", visTotal, totalRemote);
+        if (hiddenChk > 0) text += T("pane.hidden_checked_warn", hiddenChk);
+        if (_engine.LastListingHiddenFilesMayBeIncomplete) text += "  " + T("pane.hidden_remote_incomplete");
+        _lblRemoteSummary.Text = text;
     }
 
     private void UpdateActionButtons()
@@ -2988,15 +3285,16 @@ public sealed class MainWindow : Window
         if (_miDisconnect != null) _miDisconnect.IsEnabled = canDisconnect;
         if (_nativeConnect != null) _nativeConnect.IsEnabled = canConnect;
         if (_nativeDisconnect != null) _nativeDisconnect.IsEnabled = canDisconnect;
-        int localChecked = _localItems.Count(x => x.IsChecked);
-        int remoteChecked = _remoteItems.Count(x => x.IsChecked);
+        bool readOnly = _engine.IsReadOnlySession;
+        int localChecked = Math.Max(_localItems.Count(x => x.IsChecked), _checkedLocalPaths.Count);
+        int remoteChecked = Math.Max(_remoteItems.Count(x => x.IsChecked), _checkedRemotePaths.Count);
         if (_btnLocalClearSel != null) _btnLocalClearSel.IsEnabled = localChecked > 0 || _lvLocal.SelectedItem != null;
         if (_btnRemoteClearSel != null) _btnRemoteClearSel.IsEnabled = remoteChecked > 0 || _lvRemote.SelectedItem != null;
+        if (_btnSiteProtection != null) _btnSiteProtection.IsEnabled = !connected && !busy;
 
-        // P1-01 / P2-09 (v1.1.2): リモート一覧確定かつ排他選択時のみ UP / DL / Preview を有効化
-        _btnUpload.IsEnabled = remoteBound && !busy && localChecked > 0 && remoteChecked == 0;
+        _btnUpload.IsEnabled = remoteBound && !busy && !readOnly && localChecked > 0 && remoteChecked == 0;
         _btnDownload.IsEnabled = remoteBound && !busy && remoteChecked > 0 && localChecked == 0;
-        _btnPreview.IsEnabled = remoteBound && !busy && ((localChecked > 0 && remoteChecked == 0) || (remoteChecked > 0 && localChecked == 0));
+        _btnPreview.IsEnabled = remoteBound && !busy && ((!readOnly && localChecked > 0 && remoteChecked == 0) || (remoteChecked > 0 && localChecked == 0));
         _btnCancel.IsEnabled = _isTransferring || _remoteMutationCts != null;
         _btnPendingRecovery.IsEnabled = connected && !busy;
         _btnOpenTrashDir.IsEnabled = remoteBound && !busy;
@@ -3022,21 +3320,22 @@ public sealed class MainWindow : Window
     {
         bool busy = IsAnyOperationBusy;
         bool remoteBound = IsRemoteViewBoundToActiveSession() && !IsConnectionTransitioning;
-        int localChecked = _localItems.Count(x => x.IsChecked);
-        int remoteChecked = _remoteItems.Count(x => x.IsChecked);
+        bool readOnly = _engine.IsReadOnlySession;
+        int localChecked = Math.Max(_localItems.Count(x => x.IsChecked), _checkedLocalPaths.Count);
+        int remoteChecked = Math.Max(_remoteItems.Count(x => x.IsChecked), _checkedRemotePaths.Count);
         bool hasLocalSelectable = localChecked > 0 || (_lvLocal.SelectedItem is LocalPaneItem ls && !ls.IsParent);
         bool hasRemoteSel = _lvRemote.SelectedItem is RemotePaneItem rs && !rs.IsParent;
 
-        if (_ctxLocalUpload != null) _ctxLocalUpload.IsEnabled = remoteBound && !busy && localChecked > 0 && remoteChecked == 0;
+        if (_ctxLocalUpload != null) _ctxLocalUpload.IsEnabled = remoteBound && !busy && !readOnly && localChecked > 0 && remoteChecked == 0;
         if (_ctxLocalClearSel != null) _ctxLocalClearSel.IsEnabled = localChecked > 0 || _lvLocal.SelectedItem != null;
         if (_ctxLocalDelete != null) _ctxLocalDelete.IsEnabled = !busy && hasLocalSelectable;
         if (_ctxRemoteDownload != null) _ctxRemoteDownload.IsEnabled = remoteBound && !busy && remoteChecked > 0 && localChecked == 0;
         if (_ctxRemoteClearSel != null) _ctxRemoteClearSel.IsEnabled = remoteChecked > 0 || _lvRemote.SelectedItem != null;
-        if (_ctxRemoteRename != null) _ctxRemoteRename.IsEnabled = remoteBound && !busy && hasRemoteSel;
-        if (_ctxRemoteChmod != null) _ctxRemoteChmod.IsEnabled = remoteBound && !busy && _engine.SupportsRemoteChmod && (remoteChecked > 0 || hasRemoteSel);
-        if (_ctxRemoteDelete != null) _ctxRemoteDelete.IsEnabled = remoteBound && !busy && hasRemoteSel;
+        if (_ctxRemoteRename != null) _ctxRemoteRename.IsEnabled = remoteBound && !busy && !readOnly && hasRemoteSel;
+        if (_ctxRemoteChmod != null) _ctxRemoteChmod.IsEnabled = remoteBound && !busy && !readOnly && _engine.SupportsRemoteChmod && (remoteChecked > 0 || hasRemoteSel);
+        if (_ctxRemoteDelete != null) _ctxRemoteDelete.IsEnabled = remoteBound && !busy && !readOnly && hasRemoteSel;
         if (_ctxRemoteCopyPath != null) _ctxRemoteCopyPath.IsEnabled = hasRemoteSel;
-        if (_ctxRemoteMkdir != null) _ctxRemoteMkdir.IsEnabled = remoteBound && !busy;
+        if (_ctxRemoteMkdir != null) _ctxRemoteMkdir.IsEnabled = remoteBound && !busy && !readOnly;
     }
 
     private void EnqueueLog(string msg)
@@ -3080,6 +3379,7 @@ public sealed class MainWindow : Window
 
     private void UncheckAllLocalItemsSilently()
     {
+        _checkedLocalPaths.Clear();
         _suppressItemCheckEvents = true;
         try
         {
@@ -3096,6 +3396,7 @@ public sealed class MainWindow : Window
 
     private void UncheckAllRemoteItemsSilently()
     {
+        _checkedRemotePaths.Clear();
         _suppressItemCheckEvents = true;
         try
         {
@@ -3115,7 +3416,7 @@ public sealed class MainWindow : Window
             T("col.type"),
             T("col.size"),
             T("col.modified"),
-            _localItems.Select(x => (x.TypeLabel, x.SizeText, x.ModifiedText)));
+            _localItems.Select(x => (x.DisplayTypeLabel, x.SizeText, x.ModifiedText)));
 
     private void RecalculateRemoteColumnWidths()
         => _remoteColWidths.Recalculate(
@@ -3123,7 +3424,7 @@ public sealed class MainWindow : Window
             T("col.size"),
             T("col.modified"),
             T("col.permissions"),
-            _remoteItems.Select(x => (x.TypeLabel, x.SizeText, x.ModifiedText, x.PermissionsText)));
+            _remoteItems.Select(x => (x.DisplayTypeLabel, x.SizeText, x.ModifiedText, x.PermissionsText)));
 
     private void ClearLocalSelection()
     {
@@ -3218,9 +3519,15 @@ public sealed class MainWindow : Window
         _suppressItemCheckEvents = true;
         try
         {
-            foreach (var item in selectable) item.IsChecked = targetState;
+            foreach (var item in selectable)
+            {
+                item.IsChecked = targetState;
+                if (targetState) _checkedLocalPaths.Add(item.FullPath);
+                else _checkedLocalPaths.Remove(item.FullPath);
+            }
             if (targetState)
             {
+                _checkedRemotePaths.Clear();
                 foreach (var r in _remoteItems) { if (r.IsChecked) r.IsChecked = false; }
             }
         }
@@ -3241,9 +3548,15 @@ public sealed class MainWindow : Window
         _suppressItemCheckEvents = true;
         try
         {
-            foreach (var item in selectable) item.IsChecked = targetState;
+            foreach (var item in selectable)
+            {
+                item.IsChecked = targetState;
+                if (targetState) _checkedRemotePaths.Add(item.FullName);
+                else _checkedRemotePaths.Remove(item.FullName);
+            }
             if (targetState)
             {
+                _checkedLocalPaths.Clear();
                 foreach (var l in _localItems) { if (l.IsChecked) l.IsChecked = false; }
             }
         }
@@ -3260,7 +3573,7 @@ public sealed class MainWindow : Window
     {
         if (_localSortColumn == col) _localSortAsc = !_localSortAsc;
         else { _localSortColumn = col; _localSortAsc = true; }
-        LoadLocalDirectory(_currentLocalDir);
+        RenderLocalItems();
     }
 
     private void SortRemoteBy(string col)
@@ -3358,8 +3671,261 @@ public sealed class MainWindow : Window
         _settings.SkipSameSize = _chkSkipSame.IsChecked == true;
         _settings.EnableUploadBackup = _chkUploadBackup.IsChecked == true;
         _settings.UploadBackupDir = (_txtUploadBackupDir.Text ?? "").Trim();
+        _settings.ShowHiddenFiles = _chkShowHidden?.IsChecked ?? _settings.ShowHiddenFiles;
+        _settings.EnableDiffHighlight = _chkDiffHighlight?.IsChecked ?? _settings.EnableDiffHighlight;
         AppSettingsManager.Save(_settings);
 
         try { await _engine.DisposeAsync(); } catch { }
     }
+
+    private void ResetEditSiteProtectionFields()
+    {
+        _editEnv = ServerEnvironmentKind.Unset;
+        _editAccentColorHex = "";
+        _editProtectionLevel = ServerProtectionLevel.Normal;
+        _editRequireBackupOnOverwrite = false;
+        _editEnableSyncBrowsing = false;
+        _editLocalWorkspaceMode = WorkspaceBoundaryMode.Unrestricted;
+        _editAllowedLocalWorkspaceDirs = new List<string>();
+        _editRemoteWorkspaceMode = WorkspaceBoundaryMode.Unrestricted;
+    }
+
+    private FtpBookmark BuildCurrentBookmarkDraftForContext(FtpConnectionInfo info)
+    {
+        var rawSel = _cmbBookmarks.SelectedIndex >= 0 && _cmbBookmarks.SelectedIndex < _filteredBookmarks.Count
+            ? _filteredBookmarks[_cmbBookmarks.SelectedIndex]
+            : null;
+        var selBm = rawSel != null && string.Equals((rawSel.Host ?? "").Trim(), (info.Host ?? "").Trim(), StringComparison.OrdinalIgnoreCase)
+            ? rawSel
+            : null;
+        return new FtpBookmark
+        {
+            Name = selBm != null && !string.IsNullOrWhiteSpace(selBm.Name) ? selBm.Name.Trim() : info.Host,
+            Host = info.Host, Port = info.Port, User = info.User, Encryption = info.Encryption,
+            LocalDir = selBm != null && !string.IsNullOrWhiteSpace(selBm.LocalDir) ? selBm.LocalDir : _currentLocalDir,
+            InitialRemoteDir = selBm != null && !string.IsNullOrWhiteSpace(selBm.InitialRemoteDir)
+                ? selBm.InitialRemoteDir : (string.IsNullOrWhiteSpace(_txtRemotePath.Text) ? "/" : _txtRemotePath.Text.Trim()),
+            Environment = _editEnv, AccentColorHex = _editAccentColorHex, ProtectionLevel = _editProtectionLevel,
+            RequireUploadBackupOnOverwrite = _editRequireBackupOnOverwrite, EnableSyncBrowsing = _editEnableSyncBrowsing,
+            LocalWorkspaceMode = _editLocalWorkspaceMode, AllowedLocalWorkspaceDirs = new List<string>(_editAllowedLocalWorkspaceDirs),
+            RemoteWorkspaceMode = _editRemoteWorkspaceMode
+        };
+    }
+
+    private void UpdateActiveServerVisualIdentity()
+    {
+        var ctx = _engine.IsConfigured ? _engine.ActiveServerContext : null;
+        if (ctx == null)
+        {
+            Title = $"FTPDX v{AppVersion}";
+            _remoteBannerBorder.BorderThickness = new Thickness(0);
+            _remoteBannerBorder.BorderBrush = _theme.BorderBrush;
+            _lblRemoteBanner.Text = $"{T("pane.remote_title")} {T("pane.remote_sub")}";
+            _lblRemoteBanner.Foreground = _theme.TextPrimary;
+            return;
+        }
+        string badge = ServerProtectionHelper.FormatSessionBadgeText(ctx, T);
+        Title = $"FTPDX v{AppVersion} — {badge}";
+        _lblRemoteBanner.Text = $"{T("pane.remote_title")}  {badge} [{_currentRemotePath}]";
+        if (ServerProtectionHelper.IsValidHexColor(ctx.AccentColorHex))
+        {
+            var accent = new SolidColorBrush(Color.Parse(ctx.AccentColorHex));
+            _remoteBannerBorder.BorderThickness = new Thickness(5, 0, 0, 0);
+            _remoteBannerBorder.BorderBrush = accent;
+            _lblConnBadge.Text = $"● {badge}";
+            _lblConnBadge.Foreground = accent;
+            _lblRemoteBanner.Foreground = accent;
+        }
+        else
+        {
+            _remoteBannerBorder.BorderThickness = new Thickness(0);
+            _remoteBannerBorder.BorderBrush = _theme.BorderBrush;
+            _lblConnBadge.Text = T("conn.connected") + $" ({ctx.DisplayName})";
+            _lblConnBadge.Foreground = _theme.AccentSuccess;
+            _lblRemoteBanner.Foreground = _theme.TextPrimary;
+        }
+    }
+
+    private void RefreshDiffLegendUi()
+    {
+        if (_diffLegendPanel == null) return;
+        _diffLegendPanel.Children.Clear();
+        _diffLegendPanel.Children.Add(new TextBlock { Text = T("diff.legend_title"), FontSize = 11, Foreground = _theme.TextSecondary, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 6, 0) });
+        if (!_engine.IsConfigured) { _diffLegendPanel.Children.Add(new TextBlock { Text = T("diff.not_connected"), FontSize = 11, Foreground = _theme.TextSecondary }); return; }
+        if (_syncOutOfSync) { _diffLegendPanel.Children.Add(new TextBlock { Text = T("diff.paused_sync_mismatch"), FontSize = 11, Foreground = _theme.AccentWarning }); return; }
+        FileDiffStatus[] statuses = { FileDiffStatus.LocalOnly, FileDiffStatus.RemoteOnly, FileDiffStatus.SizeDifferent, FileDiffStatus.ModifiedDifferent, FileDiffStatus.TypeMismatch, FileDiffStatus.SizeAndTimeMatch, FileDiffStatus.Incomparable };
+        foreach (var st in statuses)
+        {
+            var style = DirectoryDiffEngine.GetVisualStyle(st, _theme.IsDark);
+            var fg = !string.IsNullOrEmpty(style.ForegroundHex) ? new SolidColorBrush(Color.Parse(style.ForegroundHex)) : _theme.TextPrimary;
+            var bg = !string.IsNullOrEmpty(style.BackgroundHex) ? new SolidColorBrush(Color.Parse(style.BackgroundHex)) : _theme.BgPanel;
+            _diffLegendPanel.Children.Add(new Border { Background = bg, CornerRadius = new CornerRadius(3), Padding = new Thickness(5, 1), Margin = new Thickness(0, 0, 5, 0), Child = new TextBlock { Text = $"{style.BadgeText} {T(style.LabelKey)}", FontSize = 11, Foreground = fg } });
+        }
+    }
+
+    private async Task RefreshDiffComparisonAsync()
+    {
+        int seq = Interlocked.Increment(ref _diffSeq);
+        if (_chkDiffHighlight?.IsChecked != true || !IsRemoteViewBoundToActiveSession() || _syncOutOfSync)
+        {
+            _currentDiffResult = DirectoryDiffResult.Empty;
+            RefreshDiffLegendUi(); RenderLocalItems(); RenderRemoteItems(); return;
+        }
+        bool showHidden = _chkShowHidden?.IsChecked ?? _settings.ShowHiddenFiles;
+        var localInputs = _cachedLocalItems.Where(x => showHidden || !x.IsHidden).Select(x => new DiffEntryInput(x.Name, x.FullPath, x.IsDirectory, false, x.Size, x.ModifiedUtc, x.ModifiedUtc > DateTime.MinValue, x.IsHidden)).ToList();
+        var remoteInputs = _cachedRemoteItems.Where(x => x.Name is not ("." or "..")).Where(x => showHidden || !DirectoryDiffEngine.IsHiddenRemoteItem(x.Name))
+            .Select(x =>
+            {
+                bool isDir = x.Type == FtpObjectType.Directory;
+                bool isLink = x.Type != FtpObjectType.File && x.Type != FtpObjectType.Directory;
+                DateTime modUtc = FtpTransferEngine.NormalizeFtpMdtmToUtc(x.Modified);
+                return new DiffEntryInput(x.Name, x.FullName, isDir, isLink, isDir ? 0 : x.Size, modUtc, modUtc > DateTime.MinValue, DirectoryDiffEngine.IsHiddenRemoteItem(x.Name));
+            }).ToList();
+        var result = await DirectoryDiffEngine.CompareAsync(localInputs, remoteInputs, caseSensitive: false);
+        if (seq != Volatile.Read(ref _diffSeq)) return;
+        _currentDiffResult = result;
+        RefreshDiffLegendUi(); RenderLocalItems(); RenderRemoteItems();
+    }
+
+    private void OnSyncBrowseToggled(bool enabled)
+    {
+        if (!enabled) { _syncOutOfSync = false; _ = RefreshDiffComparisonAsync(); return; }
+        _syncLocalRoot = _currentLocalDir;
+        _syncRemoteRoot = string.IsNullOrWhiteSpace(_currentRemotePath) ? "/" : _currentRemotePath;
+        _syncOutOfSync = false;
+        EnqueueLog(T("sync.enabled_roots", _syncLocalRoot, _syncRemoteRoot));
+        _ = RefreshDiffComparisonAsync();
+    }
+
+    private async Task TrySyncRemoteFromLocalAsync(string targetLocalDir)
+    {
+        var resolved = SynchronizedBrowsingHelper.TryResolveRemoteFromLocal(_syncLocalRoot, _syncRemoteRoot, targetLocalDir);
+        if (resolved.Status != SyncBrowseResolveStatus.Resolved)
+        {
+            _syncOutOfSync = true; string msg = T("sync.out_of_root", resolved.ErrorMessage ?? targetLocalDir);
+            EnqueueLog(msg); UpdateProgressText(msg); await RefreshDiffComparisonAsync(); return;
+        }
+        try
+        {
+            if (!await _engine.RemoteDirectoryExistsAsync(resolved.TargetPath, CancellationToken.None))
+            {
+                _syncOutOfSync = true; string msg = T("sync.missing_remote", resolved.TargetPath);
+                EnqueueLog(msg); UpdateProgressText(msg); await RefreshDiffComparisonAsync(); return;
+            }
+            _syncOutOfSync = false; _suppressSyncNavigation = true;
+            try { await LoadRemoteDirectoryAsync(resolved.TargetPath, fromUserInput: false, allowDuringInitialConnect: false, triggerSync: false); }
+            finally { _suppressSyncNavigation = false; }
+            await RefreshDiffComparisonAsync();
+        }
+        catch (Exception ex) { _syncOutOfSync = true; EnqueueLog($"[Sync Browse Error] {ex.Message}"); await RefreshDiffComparisonAsync(); }
+    }
+
+    private void TrySyncLocalFromRemote(string targetRemoteDir)
+    {
+        var resolved = SynchronizedBrowsingHelper.TryResolveLocalFromRemote(_syncLocalRoot, _syncRemoteRoot, targetRemoteDir);
+        if (resolved.Status != SyncBrowseResolveStatus.Resolved)
+        {
+            _syncOutOfSync = true; string msg = T("sync.out_of_root", resolved.ErrorMessage ?? targetRemoteDir);
+            EnqueueLog(msg); UpdateProgressText(msg); return;
+        }
+        if (!Directory.Exists(resolved.TargetPath))
+        {
+            _syncOutOfSync = true; string msg = T("sync.missing_local", resolved.TargetPath);
+            EnqueueLog(msg); UpdateProgressText(msg); return;
+        }
+        _syncOutOfSync = false; _suppressSyncNavigation = true;
+        try { LoadLocalDirectory(resolved.TargetPath, triggerSync: false); }
+        finally { _suppressSyncNavigation = false; }
+    }
+
+    private async Task<bool> EnsureRemoteWriteAllowedAndConfirmAsync(string operationLabel, string targetPath)
+    {
+        var ctx = _engine.ActiveServerContext;
+        if (ctx == null) return true;
+        if (ctx.ProtectionLevel == ServerProtectionLevel.ReadOnly)
+        {
+            await DesktopDialogs.ShowMessageAsync(this, "FTPDX", T("protect.readonly_blocked", $"{ctx.DisplayName} ({ctx.Host})", operationLabel), _theme, isError: true);
+            return false;
+        }
+        if (ctx.ProtectionLevel == ServerProtectionLevel.StrictConfirm)
+        {
+            string envText = T(ServerProtectionHelper.GetEnvironmentLocalizationKey(ctx.Environment));
+            return await DesktopDialogs.ShowConfirmAsync(this, T("protect.strict_confirm"), T("protect.strict_mutation_confirm", envText, ctx.DisplayName, ctx.Host, operationLabel, targetPath), _theme, dangerAccent: true);
+        }
+        return true;
+    }
+
+    private async Task<(bool Allowed, UploadBackupConfig? BackupConfig, UploadTransferPlanGuard? PlanGuard)> ValidateReadOnlyAndBackupAndWorkspaceForUploadAsync(IEnumerable<string> localSources, string targetRemoteDir)
+    {
+        var ctx = _engine.ActiveServerContext;
+        if (ctx != null && ctx.ProtectionLevel == ServerProtectionLevel.ReadOnly)
+        {
+            await DesktopDialogs.ShowMessageAsync(this, "FTPDX", T("protect.readonly_blocked", $"{ctx.DisplayName} ({ctx.Host})", T("action.upload")), _theme, isError: true);
+            return (false, null, null);
+        }
+        var (backupOk, backupCfg) = await TryPrepareUploadBackupConfigAsync();
+        if (!backupOk) return (false, null, null);
+        if (ctx != null && ctx.RequireUploadBackupOnOverwrite && (backupCfg == null || !backupCfg.Enabled || string.IsNullOrWhiteSpace(backupCfg.BackupRootDir)))
+        {
+            await DesktopDialogs.ShowMessageAsync(this, "FTPDX", T("protect.backup_required_block", $"{ctx.DisplayName} ({ctx.Host})"), _theme, isError: true);
+            return (false, null, null);
+        }
+        var sourceList = localSources.Where(p => !string.IsNullOrWhiteSpace(p)).ToList();
+        if (ctx != null)
+        {
+            var wsRes = ServerProtectionHelper.ValidateWorkspacePaths(ctx, sourceList, targetRemoteDir);
+            string sampleLines = string.Join("\n", wsRes.OutOfBoundsLocalPaths.Take(5).Select(p => $"  • {p}"));
+            if (wsRes.RemoteOutOfBounds) sampleLines = (string.IsNullOrEmpty(sampleLines) ? "" : sampleLines + "\n") + $"  • Remote: {targetRemoteDir}";
+            if (wsRes.IsBlocked)
+            {
+                await DesktopDialogs.ShowMessageAsync(this, T("protect.ws_blocked_title"), T("protect.ws_blocked_body", ctx.DisplayName, ctx.Host, wsRes.ReasonSummary, sampleLines), _theme, isError: true);
+                return (false, null, null);
+            }
+            if (wsRes.RequiresWarning)
+            {
+                if (!await DesktopDialogs.ShowConfirmAsync(this, T("protect.ws_warn_title"), T("protect.ws_warn_body", ctx.DisplayName, ctx.Host, wsRes.ReasonSummary, sampleLines), _theme, dangerAccent: true))
+                    return (false, null, null);
+            }
+        }
+        var connInfo = _engine.ActiveConnectionInfo ?? BuildConnectionInfoFromUi();
+        var planGuard = ServerProtectionHelper.BuildUploadTransferPlanGuard(_engine.ActiveSessionId, connInfo, ctx, targetRemoteDir, sourceList);
+        return (true, backupCfg, planGuard);
+    }
+
+    private async Task<bool> ConfirmUploadWithProtectionAsync(IReadOnlyList<LocalSelectionTarget> targets, string targetRemoteDir, UploadBackupConfig? backupCfg, int? previewJobCount, long? previewTotalBytes)
+    {
+        var ctx = _engine.ActiveServerContext;
+        if (ctx != null && ctx.ProtectionLevel == ServerProtectionLevel.StrictConfirm)
+        {
+            string envLabel = ctx.Environment == ServerEnvironmentKind.Unset ? T("protect.strict_confirm") : T(ServerProtectionHelper.GetEnvironmentLocalizationKey(ctx.Environment));
+            string srcPreview = string.Join("\n", targets.Take(6).Select(t => $"  • {t.LocalPath}"));
+            if (targets.Count > 6) srcPreview += "\n" + T("msg.upload_confirm_more", targets.Count - 6);
+            string countNote = previewJobCount.HasValue && previewTotalBytes.HasValue ? T("protect.strict_count_previewed", previewJobCount.Value, ThemePalette.FormatBytes(previewTotalBytes.Value)) : T("protect.strict_count_unscanned");
+            string backupState = backupCfg is { Enabled: true } ? T("msg.upload_confirm_backup_on", backupCfg.BackupRootDir) : T("protect.backup_off_warn");
+            string body = T("protect.strict_upload_body", envLabel, ctx.DisplayName, ctx.Host, ctx.Encryption.ToString(), ctx.Port, ctx.User, T(ServerProtectionHelper.GetProtectionLevelLocalizationKey(ctx.ProtectionLevel)), targets.Count, srcPreview, targetRemoteDir, countNote, backupState);
+            return await DesktopDialogs.ShowStrictUploadConfirmDialogAsync(this, T("protect.strict_upload_title", envLabel), $"⚠ {T("protect.strict_upload_title", envLabel)} — {ctx.DisplayName} ({ctx.Host})", body, T("protect.strict_upload_btn", envLabel), ctx.AccentColorHex, _theme);
+        }
+        var displayItems = FtpTransferEngine.FormatUploadConfirmDisplayItems(targets, T("msg.upload_type_unknown_tag"), out int sameDestConflicts, out string[] conflictDetails);
+        string targetListPreview = string.Join("\n", displayItems.Take(8).Select(d => "  - " + d));
+        if (displayItems.Length > 8) targetListPreview += $"\n  ... (+{displayItems.Length - 8})";
+        if (sameDestConflicts > 0) targetListPreview += T("msg.upload_confirm_same_dest_warn", sameDestConflicts, string.Join("\n", conflictDetails));
+        string envBanner = ctx != null ? $"[{ServerProtectionHelper.FormatSessionBadgeText(ctx, T)}]\n" : "";
+        return await DesktopDialogs.ShowConfirmAsync(this, T("action.upload"), $"{envBanner}{_engine.ActiveConnectionDisplay} {targetRemoteDir}\n\n{targetListPreview}", _theme);
+    }
+
+    private async Task OpenSiteProtectionDialogAsync()
+    {
+        if (_engine.IsConfigured || IsAnyOperationBusy) return;
+        string bmLabel = _cmbBookmarks.SelectedIndex >= 0 && _cmbBookmarks.SelectedIndex < _filteredBookmarks.Count
+            ? _filteredBookmarks[_cmbBookmarks.SelectedIndex].Name : ((_txtHost.Text ?? "").Trim() is { Length: > 0 } h ? h : "(New Bookmark)");
+        var cur = new DesktopDialogs.SiteProtectionDialogResult(_editEnv, _editAccentColorHex, _editProtectionLevel, _editRequireBackupOnOverwrite, _editEnableSyncBrowsing, _editLocalWorkspaceMode, new List<string>(_editAllowedLocalWorkspaceDirs), _editRemoteWorkspaceMode);
+        string curRem = string.IsNullOrWhiteSpace(_txtRemotePath.Text) ? "/" : _txtRemotePath.Text.Trim();
+        var updated = await DesktopDialogs.ShowSiteProtectionDialogAsync(this, bmLabel, _currentLocalDir, curRem, cur, _theme);
+        if (updated == null) return;
+        _editEnv = updated.Environment; _editAccentColorHex = updated.AccentColorHex; _editProtectionLevel = updated.ProtectionLevel;
+        _editRequireBackupOnOverwrite = updated.RequireUploadBackupOnOverwrite; _editEnableSyncBrowsing = updated.EnableSyncBrowsing;
+        _editLocalWorkspaceMode = updated.LocalWorkspaceMode; _editAllowedLocalWorkspaceDirs = new List<string>(updated.AllowedLocalWorkspaceDirs);
+        _editRemoteWorkspaceMode = updated.RemoteWorkspaceMode;
+    }
 }
+

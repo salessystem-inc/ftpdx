@@ -65,6 +65,9 @@ FTPDX separates concerns into three clean layers: UI (Presentation), Transfer En
 
 ## 4. Roadmap
 
-- **SFTP (SSH File Transfer Protocol)**: v1.2.15 targets FTP / FTPS; SFTP can be added via `SSH.NET` behind a unified transfer interface.
+- **SFTP (SSH File Transfer Protocol)**: v1.3.1 targets FTP / FTPS; SFTP can be added via `SSH.NET` behind a unified transfer interface.
 - **Persistent Transfer Queue**: Save pending jobs to JSON for cross-restart resumption.
 - **Community Language Packs**: Expand built-in/community JSON packs under `lang/`.
+
+## v1.3.0 Architecture Extensions
+- Centralized diff comparison, synchronized browsing, and server protection policies inside `FTPDX.Core` for identical behavior across Windows (WinForms) and macOS/Linux (Avalonia UI) and reuse in future mirroring, CLI, and local MCP integrations.

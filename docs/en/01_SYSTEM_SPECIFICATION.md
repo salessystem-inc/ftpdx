@@ -5,7 +5,7 @@
 # FTPDX System Specification
 
 - **Product**: FTPDX
-- **Version**: v1.2.15
+- **Version**: v1.3.1
 - **Author**: salessystem-inc
 - **Official Website**: https://ftpdx.jp/
 - **Repository**: https://github.com/salessystem-inc/ftpdx
@@ -38,7 +38,7 @@ Traditional Windows FTP clients (such as FFFTP) frequently encounter operational
 | Localization | Built-in `ja` / `en` + external JSON language packs (`lang\*.json`, `%AppData%\FTPDX\lang\*.json`) |
 | Build Pipeline | Single-click `.bat` with auto OS arch detection, auto `.NET 10 SDK` installation, and single-file `.exe` publish |
 | CI/CD | GitHub Actions (`windows-latest`) automated build & tagged release packaging |
-| Distribution | Portable EXE (`dist\FTPDX.exe`, `dist-standalone\FTPDX.exe`) and native Windows Setup Installer EXE (`dist-installer\FTPDX_Setup_v1.2.15.exe`, `dist-installer-standalone\FTPDX_Setup_v1.2.15_standalone.exe`) |
+| Distribution | Portable EXE (`dist\FTPDX.exe`, `dist-standalone\FTPDX.exe`) and native Windows Setup Installer EXE (`dist-installer\FTPDX_Setup_v1.3.1.exe`, `dist-installer-standalone\FTPDX_Setup_v1.3.1_standalone.exe`) |
 
 ---
 
@@ -145,7 +145,7 @@ All user settings, encrypted bookmarks, and imported language packs are stored a
   "code": "fr",
   "name": "Français",
   "author": "Contributor Name",
-  "version": "1.2.15",
+  "version": "1.3.1",
   "strings": {
     "menu.conn": "&Connexion"
   }
@@ -162,3 +162,8 @@ All user settings, encrypted bookmarks, and imported language packs are stored a
 4. **Path Traversal, Reserved Device & Symlink Defense**: Downloaded paths enforce `Path.GetFullPath` base-directory containment in addition to `.`/`..` stripping and Windows reserved device sanitization. Upload scans skip `FileAttributes.ReparsePoint` to prevent unintended exfiltration or loops through symlinks/junctions.
 5. **TLS 1.2/1.3 Enforcement**: Forces `SslProtocols.Tls12 | SslProtocols.Tls13` (blocking SSL3/TLS 1.0/1.1 downgrade) and logs explicit security warnings for plain FTP or unverified certificates.
 6. **Injection, DoS & CI/CD Hardening**: Blocks CRLF/control characters in hosts, users, and paths; launches `explorer.exe` and `powershell.exe` via absolute system paths with `ArgumentList` and environment variables (zero shell injection / zero `%TEMP%` `.cmd` TOCTOU); enforces size/entry caps on INI (10MB), language JSON (2MB / 2,000 keys), and setup ZIP (500 entries / 500MB); masks credentials in rotating 1MB `error.log`; and separates GitHub Actions `build` (`contents: read`) from tag-only `release` (`contents: write`).
+
+## v1.3.0 Feature Modules
+- `src/FTPDX.Core/DirectoryDiffEngine.cs`: GUI-independent async diff comparison (8 statuses), 6 diff filters, wildcard/Japanese name filtering, hidden-file detection, and accessible Light/Dark styles.
+- `src/FTPDX.Core/SynchronizedBrowsingHelper.cs`: Bi-directional synchronized browsing path resolution across distinct local/remote root folders.
+- `src/FTPDX.Core/ServerProtectionPolicy.cs`: Environment classification, accent colors, protection levels (Normal / StrictConfirm / ReadOnly), 9-point `UploadTransferPlanGuard`, and symlink-aware workspace boundary validation.

@@ -5,7 +5,7 @@
 # FTPDX システム全体仕様書
 
 - **プロダクト名**: FTPDX
-- **バージョン**: v1.2.15
+- **バージョン**: v1.3.1
 - **作成者**: salessystem-inc
 - **公式サイト**: https://ftpdx.jp/
 - **リポジトリ**: https://github.com/salessystem-inc/ftpdx
@@ -38,7 +38,7 @@
 | 多言語アーキテクチャ | 組込 `ja` / `en` + 外部 JSON 言語パック (`lang\*.json` / `%AppData%\FTPDX\lang\*.json`) |
 | ビルド方式 | `.bat` 1回実行による OS自動判別・.NET 10 SDK自動導入・単一 `.exe` 生成 |
 | CI/CD 自動配布 | GitHub Actions (`windows-latest`) による自動ビルド・タグリリース |
-| 配布形態 | ポータブル版（`dist\FTPDX.exe` / `dist-standalone\FTPDX.exe`）および Windows インストーラー版（`dist-installer\FTPDX_Setup_v1.2.15.exe` / `dist-installer-standalone\FTPDX_Setup_v1.2.15_standalone.exe`） |
+| 配布形態 | ポータブル版（`dist\FTPDX.exe` / `dist-standalone\FTPDX.exe`）および Windows インストーラー版（`dist-installer\FTPDX_Setup_v1.3.1.exe` / `dist-installer-standalone\FTPDX_Setup_v1.3.1_standalone.exe`） |
 
 ---
 
@@ -147,7 +147,7 @@ ftpdx/
   "code": "ko",
   "name": "한국어",
   "author": "Contributor Name",
-  "version": "1.2.15",
+  "version": "1.3.1",
   "strings": {
     "menu.conn": "연결(&C)"
   }
@@ -164,3 +164,8 @@ ftpdx/
 4. **パストラバーサル・Windows予約名・リパースポイント防御**: ダウンロード時のローカルパス構築で `.` / `..` 除去、禁止文字置換、Windows 予約デバイス名安全化に加え、`Path.GetFullPath` によるベースフォルダ内厳密包含検証を実施。アップロード走査時は `FileAttributes.ReparsePoint` をスキップしてシンボリックリンク／ジャンクション経由の意図外送信を防止。
 5. **暗号化通信 (FTPS / TLS 1.2+ 強制)**: `SslProtocols.Tls12 | SslProtocols.Tls13` を強制して SSL3/TLS 1.0/1.1 ダウングレードを遮断し、平文FTP・自己証明書許可時にはログへ警告を出力。
 6. **コマンド・CRLF インジェクション＆DoS 防御**: ホスト名・ユーザー名・リモートパスの制御文字（CR/LF/NUL）拒否・除去、`explorer.exe` / `powershell.exe` の絶対パス＋`ArgumentList`／環境変数経由実行、外部 INI (10MB) / 言語 JSON (2MB・2,000キー) / インストーラー ZIP (500件・500MB) の上限検査、および `error.log` 認証情報マスキング＆1MBローテーションを実装。
+
+## v1.3.0 新機能モジュール構成
+- `src/FTPDX.Core/DirectoryDiffEngine.cs`: GUI 非依存のファイル差分比較（8 状態）・絞り込み（6 モード）・ワイルドカード／日本語検索・隠しファイル判定・色覚配慮配色エンジン。
+- `src/FTPDX.Core/SynchronizedBrowsingHelper.cs`: 異なる絶対パス起点間の双方向フォルダ連動解決・範囲外検知ヘルパー。
+- `src/FTPDX.Core/ServerProtectionPolicy.cs`: 環境区分・識別カラー・保護レベル（通常／確認強化／読み取り専用）・9 項目転送計画ガード・シンボリックリンク実体解決対応の作業フォルダ境界検証。

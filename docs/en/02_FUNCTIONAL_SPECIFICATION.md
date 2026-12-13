@@ -113,3 +113,12 @@
 - **Snapshot Layout**: `{BackupRoot}\{BookmarkOrHost}\{yyyyMMdd_HHmmss}_{uniqueId}\files\{RemoteRelativePath} (with `manifest.json` and `transfer_result.json` isolated at the snapshot root)` (automatically disambiguated with milliseconds/sequence on same-second consecutive uploads), protected by `BuildSafeLocalPath` traversal guards and atomic `.ftpdxtmp` writes for safe rollback.
 - **Fail-Safe Guard**: Validates destination path and drive free space (>= 20 MB) beforehand. If any backup download fails or is canceled, the upload is safely aborted before any file on the server is overwritten.
 - **Persistence, Bookmarks & INI Migration**: Saved globally in `settings.json` (`EnableUploadBackup`, `UploadBackupDir`) with optional per-bookmark overrides and `FTPDX_EnableUploadBackup` / `FTPDX_UploadBackupDir` INI export/import support, and displayed clearly in both the upload confirmation dialog and transfer preview.
+
+## v1.3.0 Added Functional Specifications
+1. **Color-Coded File Diff View**: Classifies Local Only, Remote Only, Size Diff, Time Diff, Type Mismatch, Size & Time Match (content unverified), and Incomparable using accessible colors, badges, tooltips, 6 filters, and hidden-checked counters.
+2. **Synchronized Browsing**: Root-relative bi-directional navigation without auto-creating missing folders, automatically pausing diff comparison on misalignment.
+3. **Local File List Filtering**: Instant case-insensitive partial, Japanese, and `*`/`?` wildcard filtering with clear button and filtered/total count.
+4. **Hidden Files Toggle**: Supports Windows `Hidden` attributes and dot-files (`.htaccess`, `.env`, `.git`), incomplete server listing notice, and preview hidden-file count.
+5. **Site Environment & Accent Color**: Production/Staging/Development/Other/Unset tags with customizable colors across connection bar, remote header, window title, preview, and dialogs.
+6. **Important Server Protection**: Normal / Strict Confirmation / Read-Only (enforced in Core), dedicated strict upload dialog, mandatory backup option, and 9-point transfer plan guard.
+7. **Workspace Folder Association**: Multi-root local workspace and remote root boundary modes (Unrestricted / Warn / Block) with canonical symlink resolution.

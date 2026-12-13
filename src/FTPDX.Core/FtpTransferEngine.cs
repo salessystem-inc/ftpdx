@@ -730,7 +730,8 @@ public record TransferPreviewResult(
     bool WasCanceled,
     int ScanErrorCount = 0,
     List<FailedTransferItem>? ScanErrors = null,
-    string ResourceKey = "");
+    string ResourceKey = "",
+    int HiddenFileCount = 0);
 
 internal sealed class SyncProgress<T> : IProgress<T>
 {
@@ -4776,6 +4777,49 @@ public class FtpTransferEngine : IAsyncDisposable
     private FtpProfile? _negotiatedProfile;
     private FtpEncryptionMode? _establishedEncryptionMode;
     private string _activeSessionId = "";
+    private volatile ActiveServerContext? _activeServerContext;
+    public ActiveServerContext? ActiveServerContext => _activeServerContext;
+    public bool IsReadOnlySession => _activeServerContext?.ProtectionLevel == ServerProtectionLevel.ReadOnly;
+    public bool LastListingHiddenFilesMayBeIncomplete { get; private set; }
+
+    public void SetActiveServerContext(ActiveServerContext? context) => _activeServerContext = context;
+
+    internal void EnsureNotReadOnlyOrThrow(string operationName)
+    {
+        var ctx = _activeServerContext;
+        if (ctx != null && ctx.ProtectionLevel == ServerProtectionLevel.ReadOnly)
+            throw new ReadOnlyServerBlockedException(operationName, $"{ctx.DisplayName} ({ctx.Host})");
+    }
+
+    internal void ValidateUploadGuardAndProtectionOrThrow(
+        UploadTransferPlanGuard? planGuard, string targetRemoteDir, IEnumerable<string> localSources,
+        UploadBackupConfig? backupConfig, string operationName = "アップロード")
+    {
+        EnsureNotReadOnlyOrThrow(operationName);
+        var conn = _connInfo ?? throw new InvalidOperationException("サーバーに接続してください。");
+        var ctx = _activeServerContext;
+        var sourceList = localSources.Where(p => !string.IsNullOrWhiteSpace(p)).ToList();
+
+        if (planGuard != null)
+        {
+            var planCheck = ServerProtectionHelper.ValidateTransferPlan(planGuard, _activeSessionId, conn, ctx, targetRemoteDir, sourceList);
+            if (!planCheck.IsValid)
+                throw new NonRetryableTransferException(SafeUploadOutcome.RecoveryRequired, planCheck.MismatchReason ?? "接続先または転送計画が確認時から変更されたため、誤送信防止のため転送を中止しました。");
+        }
+        if (ctx != null)
+        {
+            var wsCheck = ServerProtectionHelper.ValidateWorkspacePaths(ctx, sourceList, targetRemoteDir);
+            if (wsCheck.IsBlocked)
+                throw new NonRetryableTransferException(SafeUploadOutcome.RecoveryRequired, $"作業フォルダ保護設定によりアップロードをブロックしました: {wsCheck.ReasonSummary}");
+            if (ctx.RequireUploadBackupOnOverwrite)
+            {
+                if (backupConfig == null || !backupConfig.Enabled || string.IsNullOrWhiteSpace(backupConfig.BackupRootDir))
+                    throw new NonRetryableTransferException(SafeUploadOutcome.RecoveryRequired, $"この接続先 ({ctx.DisplayName}) では上書き時の自動バックアップが必須に設定されています。PC 側自動バックアップを有効にし、有効な保存先フォルダを指定してから実行してください。");
+                if (!backupConfig.AbortOnBackupFailure)
+                    throw new NonRetryableTransferException(SafeUploadOutcome.RecoveryRequired, $"この接続先 ({ctx.DisplayName}) ではバックアップ失敗時の安全な転送中断が必須です。");
+            }
+        }
+    }
     private IRemoteStorageClient? _browseClient;
     private readonly SemaphoreSlim _browseLock = new(1, 1);
     private CancellationTokenSource? _keepAliveCts;
@@ -5776,6 +5820,8 @@ public class FtpTransferEngine : IAsyncDisposable
         _negotiatedProfile = null;
         _establishedEncryptionMode = null;
         _activeSessionId = Guid.NewGuid().ToString("N");
+        _activeServerContext = ServerProtectionHelper.BuildActiveServerContext(_activeSessionId, info, null);
+        LastListingHiddenFilesMayBeIncomplete = false;
 
         await _browseLock.WaitAsync(ct);
         try
@@ -5809,6 +5855,8 @@ public class FtpTransferEngine : IAsyncDisposable
             _negotiatedProfile = null;
             _establishedEncryptionMode = null;
             _activeSessionId = "";
+            _activeServerContext = null;
+            LastListingHiddenFilesMayBeIncomplete = false;
             if (_browseClient != null)
             {
                 try { await _browseClient.DisposeAsync(); } catch { }
@@ -7229,14 +7277,17 @@ public class FtpTransferEngine : IAsyncDisposable
         return ExecuteBrowseReadWithAutoReconnectAsync(
             async c =>
             {
-                var items = await c.GetListingAllEntriesStrictAsync(exact, onWarning: null, ct);
+                bool hiddenWarn = false;
+                var items = await c.GetListingAllEntriesStrictAsync(exact, onWarning: _ => hiddenWarn = true, ct);
                 LastBrowseUnsupportedEntries = c.LastListingUnsupportedEntries;
+                LastListingHiddenFilesMayBeIncomplete = hiddenWarn;
                 return items;
             }, ct);
     }
 
     public Task<bool> CreateDirectoryAsync(string remotePath, CancellationToken ct)
     {
+        EnsureNotReadOnlyOrThrow("フォルダ作成");
         string exact = ValidateExactRemotePath(remotePath);
         return ExecuteBrowseMutationLockedAsync(
             (_, reconnect) => FtpSafeMutationExecutor.ExecuteCreateDirectoryWithVerificationAsync(
@@ -8309,6 +8360,7 @@ public class FtpTransferEngine : IAsyncDisposable
     /// </summary>
     public async Task RenameAsync(string oldRemotePath, string newRemotePath, CancellationToken ct, bool isDirectory = true)
     {
+        EnsureNotReadOnlyOrThrow("名前変更");
         var info = _connInfo ?? throw new InvalidOperationException("サーバーに接続してください。");
         string oldExact = ValidateExactRemotePath(oldRemotePath);
         string newExact = ValidateExactRemotePath(newRemotePath);
@@ -8352,6 +8404,7 @@ public class FtpTransferEngine : IAsyncDisposable
 
     public async Task DeleteItemAsync(string remotePath, bool isDirectory, CancellationToken ct)
     {
+        EnsureNotReadOnlyOrThrow("削除");
         var info = _connInfo ?? throw new InvalidOperationException("サーバーに接続してください。");
         string exact = ValidateExactRemotePath(remotePath);
 
@@ -8457,6 +8510,7 @@ public class FtpTransferEngine : IAsyncDisposable
         CancellationToken ct,
         bool applySpecialBits = false)
     {
+        EnsureNotReadOnlyOrThrow("パーミッション変更");
         if (_connInfo == null) throw new InvalidOperationException("サーバーに接続してください。");
         if (!RemotePermissionHelper.TryFromDecimalOctal(decimalOctalMode, out var perms))
         {
@@ -10109,6 +10163,7 @@ public class FtpTransferEngine : IAsyncDisposable
             SeparateCaseOnlyUploadCollisions(allJobs, scanErrors, activeConn?.Encryption, siteKey, activeConn, activeSessionId);
 
             long totalBytes = allJobs.Sum(j => Math.Max(0, j.Size));
+            int hiddenUpCount = allJobs.Count(j => DirectoryDiffEngine.IsHiddenLocalPath(j.LocalPath) || DirectoryDiffEngine.IsHiddenRemotePath(j.RemotePath));
             return new TransferPreviewResult(
                 IsUpload: true,
                 DestinationRoot: ValidateExactRemotePath(remoteBaseDir),
@@ -10120,7 +10175,8 @@ public class FtpTransferEngine : IAsyncDisposable
                 TotalBytes: totalBytes,
                 WasCanceled: false,
                 ScanErrorCount: scanErrors.Count,
-                ScanErrors: scanErrors);
+                ScanErrors: scanErrors,
+                HiddenFileCount: hiddenUpCount);
         }, ct);
     }
 
@@ -10328,6 +10384,7 @@ public class FtpTransferEngine : IAsyncDisposable
 
         long totalBytes = allJobs.Sum(j => Math.Max(0, j.Size));
         log($"プレビュー探索完了: 対象 {allJobs.Count:N0} ファイル (スキップ予定: {totalSkip:N0} / 探索エラー: {scanErrors.Count:N0})");
+        int hiddenDlCount = allJobs.Count(j => DirectoryDiffEngine.IsHiddenRemotePath(j.RemotePath));
         return new TransferPreviewResult(
             IsUpload: false,
             DestinationRoot: localBaseDir,
@@ -10340,7 +10397,8 @@ public class FtpTransferEngine : IAsyncDisposable
             WasCanceled: false,
             ScanErrorCount: scanErrors.Count,
             ScanErrors: scanErrors,
-            ResourceKey: previewResourceKey);
+            ResourceKey: previewResourceKey,
+            HiddenFileCount: hiddenDlCount);
     }
 
     /// <summary>
@@ -11057,7 +11115,8 @@ public class FtpTransferEngine : IAsyncDisposable
         Action<int, int, int, string>? onBackupProgress = null,
         Action<int, string>? onScanProgress = null,
         Func<IReadOnlyList<ResolvedUnknownLocalTargetInfo>, Task<bool>>? confirmUnknownTargetsAsync = null,
-        RemoteOldFileArchiveConfig? remoteArchiveConfig = null)
+        RemoteOldFileArchiveConfig? remoteArchiveConfig = null,
+        UploadTransferPlanGuard? planGuard = null)
         => UploadPathsAsync(
             CaptureLocalSelectionTargets(localPaths),
             remoteBaseDir,
@@ -11070,7 +11129,8 @@ public class FtpTransferEngine : IAsyncDisposable
             onBackupProgress,
             onScanProgress,
             confirmUnknownTargetsAsync,
-            remoteArchiveConfig);
+            remoteArchiveConfig,
+            planGuard);
 
     public async Task<TransferResult> UploadPathsAsync(
         IEnumerable<LocalSelectionTarget> localTargets,
@@ -11084,13 +11144,15 @@ public class FtpTransferEngine : IAsyncDisposable
         Action<int, int, int, string>? onBackupProgress = null,
         Action<int, string>? onScanProgress = null,
         Func<IReadOnlyList<ResolvedUnknownLocalTargetInfo>, Task<bool>>? confirmUnknownTargetsAsync = null,
-        RemoteOldFileArchiveConfig? remoteArchiveConfig = null)
+        RemoteOldFileArchiveConfig? remoteArchiveConfig = null,
+        UploadTransferPlanGuard? planGuard = null)
     {
         var connInfoSnapshot = _connInfo ?? throw new InvalidOperationException("サーバーに接続してください。");
         string sessionId = _activeSessionId;
         string siteKey = BuildSiteKey(connInfoSnapshot);
 
         var dedupedRawTargets = DeduplicateLocalSelectionTargets(localTargets);
+        ValidateUploadGuardAndProtectionOrThrow(planGuard, remoteBaseDir, dedupedRawTargets.Select(t => t.LocalPath), backupConfig, "アップロード");
         string preCleanRemoteBase = ValidateExactRemotePath(remoteBaseDir).TrimEnd('/');
         // P1-02 / P1-03 (v1.2.4): 探索・存在確認・キャンセルの前に最上位の同一宛先競合を確定分離し、
         // 除外側が代替送信や探索キャンセル後の再試行へ混入することを構造的に根絶する。
@@ -11318,6 +11380,19 @@ public class FtpTransferEngine : IAsyncDisposable
         // P2-04 (v1.1.3): 送信開始前に同一バッチ内の大文字・小文字衝突を検出・ブロック（S3 以外）
         SeparateCaseOnlyUploadCollisions(uniqueJobs, scanErrors, connInfoSnapshot.Encryption, siteKey, connInfoSnapshot, sessionId, log);
 
+        // v1.3.1: フォルダ展開後の全個別ファイルについても作業フォルダ境界（ネストされたシンボリックリンク脱出含む）を厳密検証
+        if (uniqueJobs.Count > 0 && _activeServerContext != null)
+        {
+            var expandedWsCheck = ServerProtectionHelper.ValidateWorkspacePaths(
+                _activeServerContext, uniqueJobs.Select(j => j.LocalPath), remoteBaseDir);
+            if (expandedWsCheck.IsBlocked)
+            {
+                throw new NonRetryableTransferException(
+                    SafeUploadOutcome.RecoveryRequired,
+                    $"フォルダ配下の展開済みファイルに作業フォルダ範囲外の対象が含まれるためアップロードをブロックしました: {expandedWsCheck.ReasonSummary}");
+            }
+        }
+
         UploadBackupSummary? backupSummary = null;
         if (backupConfig != null && uniqueJobs.Count > 0)
         {
@@ -11375,10 +11450,14 @@ public class FtpTransferEngine : IAsyncDisposable
         string? localBaseRootDir = null,
         string? remoteBaseForManifest = null,
         IReadOnlyList<FailedTransferItem>? priorScanErrors = null,
-        RemoteOldFileArchiveConfig? remoteArchiveConfig = null)
+        RemoteOldFileArchiveConfig? remoteArchiveConfig = null,
+        UploadTransferPlanGuard? planGuard = null)
     {
         var connInfoSnapshot = _connInfo ?? throw new InvalidOperationException("サーバーに接続してください。");
         var list = preparedJobs.ToList();
+        var uploadCheckJobs = list.Where(j => j.IsUpload).ToList();
+        if (uploadCheckJobs.Count > 0)
+            ValidateUploadGuardAndProtectionOrThrow(planGuard, remoteBaseForManifest ?? "/", uploadCheckJobs.Select(j => j.LocalPath), backupConfig, "プレビューからのアップロード");
         var scanErrList = priorScanErrors != null ? new List<FailedTransferItem>(priorScanErrors) : new List<FailedTransferItem>();
         SeparateCaseOnlyUploadCollisions(list, scanErrList, connInfoSnapshot.Encryption, BuildSiteKey(connInfoSnapshot), connInfoSnapshot, _activeSessionId, log);
 
@@ -11543,10 +11622,14 @@ public class FtpTransferEngine : IAsyncDisposable
         string? localBaseRootDir = null,
         string? remoteBaseForManifest = null,
         Func<IReadOnlyList<ResolvedUnknownLocalTargetInfo>, Task<bool>>? confirmUnknownTargetsAsync = null,
-        RemoteOldFileArchiveConfig? remoteArchiveConfig = null)
+        RemoteOldFileArchiveConfig? remoteArchiveConfig = null,
+        UploadTransferPlanGuard? planGuard = null)
     {
         var connInfoSnapshot = _connInfo ?? throw new InvalidOperationException("サーバーに接続してください。");
         string activeSiteKey = ActiveSiteKey;
+        var retryUploadItems = itemsToRetry.Where(f => f.Job.IsUpload && f.Job.Kind is not (TransferJobKind.UnsupportedRemoteEntry or TransferJobKind.UploadConflict)).ToList();
+        if (retryUploadItems.Count > 0)
+            ValidateUploadGuardAndProtectionOrThrow(planGuard, remoteBaseForManifest ?? "/", retryUploadItems.Select(f => f.Job.LocalPath), backupConfig, "失敗アップロードの再試行");
 
         // P1-01: 空 SiteKey および接続先不一致ジョブをエンジン層で確実に拒否
         foreach (var item in itemsToRetry)
@@ -18299,6 +18382,8 @@ public class FtpTransferEngine : IAsyncDisposable
             _negotiatedProfile = null;
             _establishedEncryptionMode = null;
             _activeSessionId = "";
+            _activeServerContext = null;
+            LastListingHiddenFilesMayBeIncomplete = false;
             ConnectionStateChanged?.Invoke("Disconnected");
         }
         finally

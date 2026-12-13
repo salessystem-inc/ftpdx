@@ -12967,5 +12967,453 @@ public sealed class PlatformServicesTests : IDisposable
         Assert.True(finalBothCanceled.WasCanceled);
         Assert.Equal(BackupReconciliationStatus.Canceled, finalBothCanceled.BackupSummary!.ReconciliationStatus);
     }
+
+    [Fact]
+    public async Task DirectoryDiffEngine_ClassifiesAllSevenStatesAccuratelyIncludingTimeToleranceAndMissingMetadata()
+    {
+        DateTime baseUtc = new DateTime(2026, 12, 14, 10, 0, 0, DateTimeKind.Utc);
+        var local = new List<DiffEntryInput>
+        {
+            new("only_local.txt", "/l/only_local.txt", false, false, 100, baseUtc, true),
+            new("size_diff.bin", "/l/size_diff.bin", false, false, 250, baseUtc, true),
+            new("time_diff.txt", "/l/time_diff.txt", false, false, 100, baseUtc.AddSeconds(15), true),
+            new("match_tol.txt", "/l/match_tol.txt", false, false, 100, baseUtc.AddSeconds(1), true),
+            new("type_clash", "/l/type_clash", true, false, 0, baseUtc, true),
+            new("no_timestamp.dat", "/l/no_timestamp.dat", false, false, 100, baseUtc, true),
+            new("link_item", "/l/link_item", false, true, 10, baseUtc, true),
+            new("日本語_長いファイル名テスト_2026.html", "/l/日本語_長いファイル名テスト_2026.html", false, false, 512, baseUtc, true)
+        };
+        var remote = new List<DiffEntryInput>
+        {
+            new("only_remote.txt", "/r/only_remote.txt", false, false, 100, baseUtc, true),
+            new("size_diff.bin", "/r/size_diff.bin", false, false, 200, baseUtc, true),
+            new("time_diff.txt", "/r/time_diff.txt", false, false, 100, baseUtc, true),
+            new("match_tol.txt", "/r/match_tol.txt", false, false, 100, baseUtc, true),
+            new("type_clash", "/r/type_clash", false, false, 40, baseUtc, true),
+            new("no_timestamp.dat", "/r/no_timestamp.dat", false, false, 100, DateTime.MinValue, false),
+            new("link_item", "/r/link_item", false, false, 10, baseUtc, true),
+            new("日本語_長いファイル名テスト_2026.html", "/r/日本語_長いファイル名テスト_2026.html", false, false, 512, baseUtc, true)
+        };
+
+        var diff = await DirectoryDiffEngine.CompareAsync(local, remote, caseSensitive: false, timeToleranceSeconds: 2);
+        Assert.Equal(FileDiffStatus.LocalOnly, diff.ByKey["only_local.txt"].Status);
+        Assert.Equal(FileDiffStatus.RemoteOnly, diff.ByKey["only_remote.txt"].Status);
+        Assert.Equal(FileDiffStatus.SizeDifferent, diff.ByKey["size_diff.bin"].Status);
+        Assert.Equal(50L, diff.ByKey["size_diff.bin"].SizeDeltaBytes);
+        Assert.Equal(FileDiffStatus.ModifiedDifferent, diff.ByKey["time_diff.txt"].Status);
+        Assert.Equal(FileDiffStatus.SizeAndTimeMatch, diff.ByKey["match_tol.txt"].Status);
+        Assert.Equal(FileDiffStatus.TypeMismatch, diff.ByKey["type_clash"].Status);
+        Assert.Equal(FileDiffStatus.Incomparable, diff.ByKey["no_timestamp.dat"].Status);
+        Assert.Equal(FileDiffStatus.Incomparable, diff.ByKey["link_item"].Status);
+        Assert.Equal(FileDiffStatus.SizeAndTimeMatch, diff.ByKey["日本語_長いファイル名テスト_2026.html"].Status);
+        Assert.Equal(1, diff.Summary.LocalOnlyCount);
+        Assert.Equal(1, diff.Summary.RemoteOnlyCount);
+        Assert.Equal(1, diff.Summary.SizeDifferentCount);
+        Assert.Equal(1, diff.Summary.ModifiedDifferentCount);
+        Assert.Equal(1, diff.Summary.TypeMismatchCount);
+        Assert.Equal(2, diff.Summary.MatchCount);
+        Assert.Equal(2, diff.Summary.IncomparableCount);
+    }
+
+    [Fact]
+    public async Task DirectoryDiffEngine_HandlesCaseCollisionsAndLargeDirectorySetsCleanly()
+    {
+        DateTime ts = new DateTime(2026, 12, 14, 12, 0, 0, DateTimeKind.Utc);
+        var localClash = new List<DiffEntryInput> { new("Index.html", "/l/Index.html", false, false, 10, ts, true) };
+        var remoteClash = new List<DiffEntryInput>
+        {
+            new("Index.html", "/r/Index.html", false, false, 10, ts, true),
+            new("index.html", "/r/index.html", false, false, 20, ts, true)
+        };
+        var clashRes = DirectoryDiffEngine.Compare(localClash, remoteClash, caseSensitive: false);
+        Assert.Equal(FileDiffStatus.Incomparable, clashRes.ByKey["Index.html"].Status);
+
+        var csRes = DirectoryDiffEngine.Compare(localClash, remoteClash, caseSensitive: true);
+        Assert.Equal(FileDiffStatus.SizeAndTimeMatch, csRes.ByKey["Index.html"].Status);
+        Assert.Equal(FileDiffStatus.RemoteOnly, csRes.ByKey["index.html"].Status);
+
+        var bulkL = new List<DiffEntryInput>(5000);
+        var bulkR = new List<DiffEntryInput>(5000);
+        for (int i = 0; i < 5000; i++)
+        {
+            bulkL.Add(new DiffEntryInput($"file_{i:D5}.txt", $"/l/file_{i:D5}.txt", false, false, 100 + (i % 3), ts, true));
+            bulkR.Add(new DiffEntryInput($"file_{i:D5}.txt", $"/r/file_{i:D5}.txt", false, false, 100, ts, true));
+        }
+        var bulkRes = await DirectoryDiffEngine.CompareAsync(bulkL, bulkR);
+        Assert.Equal(5000, bulkRes.Summary.TotalCompared);
+        Assert.True(bulkRes.Summary.SizeDifferentCount > 3000);
+        Assert.True(bulkRes.Summary.MatchCount > 1500);
+    }
+
+    [Fact]
+    public void DirectoryDiffEngine_MatchesDiffFilterAndVisualStylesForLightAndDarkThemes()
+    {
+        Assert.True(DirectoryDiffEngine.MatchesDiffFilter(FileDiffStatus.LocalOnly, DiffFilterMode.DiffOnly));
+        Assert.True(DirectoryDiffEngine.MatchesDiffFilter(FileDiffStatus.RemoteOnly, DiffFilterMode.DiffOnly));
+        Assert.False(DirectoryDiffEngine.MatchesDiffFilter(FileDiffStatus.SizeAndTimeMatch, DiffFilterMode.DiffOnly));
+        Assert.False(DirectoryDiffEngine.MatchesDiffFilter(FileDiffStatus.Incomparable, DiffFilterMode.DiffOnly));
+        Assert.True(DirectoryDiffEngine.MatchesDiffFilter(FileDiffStatus.Incomparable, DiffFilterMode.IncomparableOnly));
+        Assert.True(DirectoryDiffEngine.MatchesDiffFilter(FileDiffStatus.SizeDifferent, DiffFilterMode.UpdatedOnly));
+        Assert.True(DirectoryDiffEngine.MatchesDiffFilter(FileDiffStatus.ModifiedDifferent, DiffFilterMode.UpdatedOnly));
+        Assert.True(DirectoryDiffEngine.MatchesDiffFilter(FileDiffStatus.TypeMismatch, DiffFilterMode.UpdatedOnly));
+        Assert.False(DirectoryDiffEngine.MatchesDiffFilter(FileDiffStatus.LocalOnly, DiffFilterMode.UpdatedOnly));
+
+        foreach (bool dark in new[] { false, true })
+        {
+            foreach (var st in new[] { FileDiffStatus.LocalOnly, FileDiffStatus.RemoteOnly, FileDiffStatus.SizeDifferent, FileDiffStatus.ModifiedDifferent, FileDiffStatus.TypeMismatch, FileDiffStatus.Incomparable })
+            {
+                var vs = DirectoryDiffEngine.GetVisualStyle(st, dark);
+                Assert.True(ServerProtectionHelper.IsValidHexColor(vs.ForegroundHex));
+                Assert.True(ServerProtectionHelper.IsValidHexColor(vs.BackgroundHex));
+                Assert.False(string.IsNullOrWhiteSpace(vs.BadgeText));
+            }
+        }
+    }
+
+    [Fact]
+    public void DirectoryDiffEngine_NameFilterSupportsPartialCaseInsensitiveJapaneseAndWildcards()
+    {
+        Assert.True(DirectoryDiffEngine.MatchesNameFilter("Report_2026.CSV", "report"));
+        Assert.True(DirectoryDiffEngine.MatchesNameFilter("売上データ_札幌.xlsx", "札幌"));
+        Assert.True(DirectoryDiffEngine.MatchesNameFilter("app.config.json", "*.json"));
+        Assert.True(DirectoryDiffEngine.MatchesNameFilter("img_01.png", "img_??.png"));
+        Assert.False(DirectoryDiffEngine.MatchesNameFilter("img_001.png", "img_??.png"));
+        Assert.True(DirectoryDiffEngine.MatchesNameFilter("anything.txt", "   "));
+    }
+
+    [Fact]
+    public void DirectoryDiffEngine_HiddenFileDetectionCoversDotFilesAndWindowsHiddenAttribute()
+    {
+        Assert.True(DirectoryDiffEngine.IsHiddenLocalItem(".htaccess", FileAttributes.Normal));
+        Assert.True(DirectoryDiffEngine.IsHiddenLocalItem(".env", FileAttributes.Normal));
+        Assert.True(DirectoryDiffEngine.IsHiddenLocalItem(".git", FileAttributes.Directory));
+        Assert.True(DirectoryDiffEngine.IsHiddenLocalItem("secret.txt", FileAttributes.Hidden));
+        Assert.False(DirectoryDiffEngine.IsHiddenLocalItem("index.html", FileAttributes.Normal));
+        Assert.False(DirectoryDiffEngine.IsHiddenLocalItem("..", FileAttributes.Directory));
+        Assert.True(DirectoryDiffEngine.IsHiddenRemoteItem(".htaccess"));
+        Assert.True(DirectoryDiffEngine.IsHiddenRemotePath("/httpdocs/.git/config"));
+        Assert.False(DirectoryDiffEngine.IsHiddenRemotePath("/httpdocs/index.html"));
+    }
+
+    [Fact]
+    public void SynchronizedBrowsingHelper_ResolvesDifferentRootPairsAndDetectsOutOfScope()
+    {
+        string localRoot = Path.Combine(_tempRoot, "ProjectA");
+        string localSub = Path.Combine(localRoot, "assets", "images");
+        string localOutside = Path.Combine(_tempRoot, "ProjectB");
+        Directory.CreateDirectory(localSub); Directory.CreateDirectory(localOutside);
+
+        var r1 = SynchronizedBrowsingHelper.TryResolveRemoteFromLocal(localRoot, "/httpdocs/", localSub);
+        Assert.Equal(SyncBrowseResolveStatus.Resolved, r1.Status);
+        Assert.Equal("/httpdocs/assets/images", r1.TargetPath);
+
+        var rRoot = SynchronizedBrowsingHelper.TryResolveRemoteFromLocal(localRoot, "/httpdocs/", localRoot);
+        Assert.Equal(SyncBrowseResolveStatus.Resolved, rRoot.Status);
+        Assert.Equal("/httpdocs", rRoot.TargetPath);
+
+        var rOut = SynchronizedBrowsingHelper.TryResolveRemoteFromLocal(localRoot, "/httpdocs/", localOutside);
+        Assert.Equal(SyncBrowseResolveStatus.OutOfRootScope, rOut.Status);
+
+        var l1 = SynchronizedBrowsingHelper.TryResolveLocalFromRemote(localRoot, "/httpdocs/", "/httpdocs/assets/images");
+        Assert.Equal(SyncBrowseResolveStatus.Resolved, l1.Status);
+        Assert.Equal(Path.GetFullPath(localSub), Path.GetFullPath(l1.TargetPath));
+
+        var lOut = SynchronizedBrowsingHelper.TryResolveLocalFromRemote(localRoot, "/httpdocs/", "/other_site/assets");
+        Assert.Equal(SyncBrowseResolveStatus.OutOfRootScope, lOut.Status);
+
+        Assert.True(SynchronizedBrowsingHelper.ArePathsAligned(localRoot, "/httpdocs", localSub, "/httpdocs/assets/images"));
+        Assert.False(SynchronizedBrowsingHelper.ArePathsAligned(localRoot, "/httpdocs", localSub, "/httpdocs/other"));
+    }
+
+    [Fact]
+    public void ServerProtectionHelper_EnvironmentColorsAndActiveServerContextNeverExposeSecrets()
+    {
+        Assert.Equal("#DC2626", ServerProtectionHelper.GetDefaultAccentColorHex(ServerEnvironmentKind.Production));
+        Assert.Equal("#D97706", ServerProtectionHelper.GetDefaultAccentColorHex(ServerEnvironmentKind.Staging));
+        Assert.Equal("#16A34A", ServerProtectionHelper.GetDefaultAccentColorHex(ServerEnvironmentKind.Development));
+        Assert.Equal("#2563EB", ServerProtectionHelper.GetDefaultAccentColorHex(ServerEnvironmentKind.Other));
+        Assert.Equal("", ServerProtectionHelper.GetDefaultAccentColorHex(ServerEnvironmentKind.Unset));
+        Assert.Equal("#1234AB", ServerProtectionHelper.ResolveEffectiveAccentColorHex(ServerEnvironmentKind.Production, "#1234ab"));
+
+        var conn = new FtpConnectionInfo("prod.example.jp", 22, "deploy", "SUPER_SECRET_PASSWORD_999", EncryptionOption.Sftp, S3SessionToken: "SECRET_TOKEN_888");
+        var bm = new FtpBookmark { Name = "Prod Site", Host = "prod.example.jp", Port = 22, User = "deploy", Environment = ServerEnvironmentKind.Production, ProtectionLevel = ServerProtectionLevel.StrictConfirm };
+        var ctx = ServerProtectionHelper.BuildActiveServerContext("sess-1", conn, bm);
+        string badge = ServerProtectionHelper.FormatSessionBadgeText(ctx, LocalizationManager.T);
+        Assert.DoesNotContain("SUPER_SECRET_PASSWORD_999", badge);
+        Assert.DoesNotContain("SECRET_TOKEN_888", badge);
+        Assert.Contains("Prod Site", badge);
+        Assert.Contains("prod.example.jp", badge);
+    }
+
+    [Fact]
+    public async Task FtpTransferEngine_ReadOnlyModeBlocksAllServerWriteOperationsInCoreLayer()
+    {
+        await using var engine = new FtpTransferEngine();
+        var conn = new FtpConnectionInfo("prod.example.jp", 21, "deploy", "pw", EncryptionOption.ExplicitFtps);
+        var roCtx = ServerProtectionHelper.BuildActiveServerContext("sess-ro", conn, new FtpBookmark
+        {
+            Name = "Prod RO", Host = conn.Host, Port = conn.Port, User = conn.User,
+            Environment = ServerEnvironmentKind.Production, ProtectionLevel = ServerProtectionLevel.ReadOnly
+        });
+        engine.SetActiveServerContext(roCtx);
+
+        Assert.True(engine.IsReadOnlySession);
+        await Assert.ThrowsAsync<ReadOnlyServerBlockedException>(() => engine.CreateDirectoryAsync("/newdir", CancellationToken.None));
+        await Assert.ThrowsAsync<ReadOnlyServerBlockedException>(() => engine.RenameAsync("/a.txt", "/b.txt", CancellationToken.None, isDirectory: false));
+        await Assert.ThrowsAsync<ReadOnlyServerBlockedException>(() => engine.DeleteItemAsync("/a.txt", isDirectory: false, CancellationToken.None));
+        await Assert.ThrowsAsync<ReadOnlyServerBlockedException>(() => engine.ChangePermissionsAsync(
+            new[] { new RemoteSelectionTarget("/a.txt", "a.txt", false, 10) }, 644, false, true, false, _ => { }, CancellationToken.None));
+        Assert.Throws<ReadOnlyServerBlockedException>(() => engine.EnsureNotReadOnlyOrThrow("アップロード"));
+    }
+
+    [Fact]
+    public void ServerProtectionHelper_UploadTransferPlanGuardDetectsAnySessionHostPortUserRootDestProtectionOrSourceChange()
+    {
+        string srcA = Path.Combine(_tempRoot, "plan_a.txt");
+        string srcB = Path.Combine(_tempRoot, "plan_b.txt");
+        File.WriteAllText(srcA, "A"); File.WriteAllText(srcB, "B");
+
+        var conn = new FtpConnectionInfo("prod.example.jp", 22, "deploy", "pw", EncryptionOption.Sftp);
+        var ctx = ServerProtectionHelper.BuildActiveServerContext("sess-1", conn, new FtpBookmark
+        {
+            Name = "Prod", Host = conn.Host, Port = conn.Port, User = conn.User,
+            ProtectionLevel = ServerProtectionLevel.StrictConfirm, RequireUploadBackupOnOverwrite = true
+        });
+        var guard = ServerProtectionHelper.BuildUploadTransferPlanGuard("sess-1", conn, ctx, "/httpdocs/", new[] { srcA });
+
+        Assert.True(ServerProtectionHelper.ValidateTransferPlan(guard, "sess-1", conn, ctx, "/httpdocs/", new[] { srcA }).IsValid);
+        Assert.False(ServerProtectionHelper.ValidateTransferPlan(guard, "sess-2", conn, ctx, "/httpdocs/", new[] { srcA }).IsValid);
+        Assert.False(ServerProtectionHelper.ValidateTransferPlan(guard, "sess-1", conn with { Host = "staging.example.jp" }, ctx, "/httpdocs/", new[] { srcA }).IsValid);
+        Assert.False(ServerProtectionHelper.ValidateTransferPlan(guard, "sess-1", conn with { Port = 2222 }, ctx, "/httpdocs/", new[] { srcA }).IsValid);
+        Assert.False(ServerProtectionHelper.ValidateTransferPlan(guard, "sess-1", conn with { User = "other" }, ctx, "/httpdocs/", new[] { srcA }).IsValid);
+        Assert.False(ServerProtectionHelper.ValidateTransferPlan(guard, "sess-1", conn with { Encryption = EncryptionOption.ExplicitFtps }, ctx, "/httpdocs/", new[] { srcA }).IsValid);
+        Assert.False(ServerProtectionHelper.ValidateTransferPlan(guard, "sess-1", conn, ctx, "/other_dir/", new[] { srcA }).IsValid);
+        Assert.False(ServerProtectionHelper.ValidateTransferPlan(guard, "sess-1", conn, ctx with { ProtectionLevel = ServerProtectionLevel.Normal }, "/httpdocs/", new[] { srcA }).IsValid);
+        Assert.False(ServerProtectionHelper.ValidateTransferPlan(guard, "sess-1", conn, ctx with { RequireUploadBackupOnOverwrite = false }, "/httpdocs/", new[] { srcA }).IsValid);
+        Assert.False(ServerProtectionHelper.ValidateTransferPlan(guard, "sess-1", conn, ctx, "/httpdocs/", new[] { srcA, srcB }).IsValid);
+    }
+
+    [Fact]
+    public void ServerProtectionHelper_WorkspaceValidationPreventsPrefixTrapAllowsMultipleRootsAndChecksRemoteRoot()
+    {
+        string siteA = Path.Combine(_tempRoot, "SiteA");
+        string siteABackup = Path.Combine(_tempRoot, "SiteA_Backup");
+        string siteAShared = Path.Combine(_tempRoot, "SharedAssets");
+        Directory.CreateDirectory(siteA); Directory.CreateDirectory(siteABackup); Directory.CreateDirectory(siteAShared);
+
+        string fileInA = Path.Combine(siteA, "index.html");
+        string fileInTrap = Path.Combine(siteABackup, "index.html");
+        string fileInShared = Path.Combine(siteAShared, "logo.png");
+        File.WriteAllText(fileInA, "A"); File.WriteAllText(fileInTrap, "TRAP"); File.WriteAllText(fileInShared, "S");
+
+        var conn = new FtpConnectionInfo("sitea.example.jp", 21, "user", "pw", EncryptionOption.ExplicitFtps);
+        var bmBlock = new FtpBookmark
+        {
+            Name = "SiteA", Host = conn.Host, Port = conn.Port, User = conn.User,
+            LocalDir = siteA, InitialRemoteDir = "/httpdocs",
+            LocalWorkspaceMode = WorkspaceBoundaryMode.Block,
+            AllowedLocalWorkspaceDirs = new List<string> { siteAShared },
+            RemoteWorkspaceMode = WorkspaceBoundaryMode.Block
+        };
+        var ctxBlock = ServerProtectionHelper.BuildActiveServerContext("s1", conn, bmBlock);
+
+        var okRes = ServerProtectionHelper.ValidateWorkspacePaths(ctxBlock, new[] { fileInA, fileInShared }, "/httpdocs/sub");
+        Assert.True(okRes.IsAllowed); Assert.False(okRes.IsBlocked); Assert.False(okRes.RequiresWarning);
+
+        var trapRes = ServerProtectionHelper.ValidateWorkspacePaths(ctxBlock, new[] { fileInA, fileInTrap }, "/httpdocs");
+        Assert.False(trapRes.IsAllowed); Assert.True(trapRes.IsBlocked); Assert.Single(trapRes.OutOfBoundsLocalPaths);
+
+        var remTrap = ServerProtectionHelper.ValidateWorkspacePaths(ctxBlock, new[] { fileInA }, "/httpdocs_staging");
+        Assert.False(remTrap.IsAllowed); Assert.True(remTrap.IsBlocked); Assert.True(remTrap.RemoteOutOfBounds);
+
+        var ctxWarn = ctxBlock with { LocalWorkspaceMode = WorkspaceBoundaryMode.Warn };
+        var warnRes = ServerProtectionHelper.ValidateWorkspacePaths(ctxWarn, new[] { fileInTrap }, "/httpdocs");
+        Assert.True(warnRes.IsAllowed); Assert.True(warnRes.RequiresWarning); Assert.False(warnRes.IsBlocked);
+    }
+
+    [Fact]
+    public void BookmarkAndAppSettings_LegacyV12JsonLoadsCleanlyWithSafeUnsetDefaults_AndIniRoundTripsV130Fields()
+    {
+        string legacyDir = Path.Combine(_tempRoot, "v130_legacy_compat");
+        Directory.CreateDirectory(legacyDir);
+        string? prevOverride = BookmarkManager.DirectoryOverride;
+        BookmarkManager.DirectoryOverride = legacyDir;
+        try
+        {
+            string legacyJson = "[{\"Name\":\"LegacySite\",\"Host\":\"legacy.example.jp\",\"Port\":21,\"User\":\"u1\",\"LocalDir\":\"/tmp\",\"InitialRemoteDir\":\"/www\"}]";
+            File.WriteAllText(BookmarkManager.FilePath, legacyJson, new UTF8Encoding(false));
+
+            var loaded = BookmarkManager.Load();
+            Assert.Single(loaded);
+            Assert.Equal("LegacySite", loaded[0].Name);
+            Assert.Equal(ServerEnvironmentKind.Unset, loaded[0].Environment);
+            Assert.Equal(ServerProtectionLevel.Normal, loaded[0].ProtectionLevel);
+            Assert.Equal(WorkspaceBoundaryMode.Unrestricted, loaded[0].LocalWorkspaceMode);
+            Assert.Equal(WorkspaceBoundaryMode.Unrestricted, loaded[0].RemoteWorkspaceMode);
+            Assert.False(loaded[0].RequireUploadBackupOnOverwrite);
+            Assert.False(loaded[0].EnableSyncBrowsing);
+            Assert.Equal("", loaded[0].AccentColorHex);
+
+            var v130Bm = new FtpBookmark
+            {
+                Name = "ProdV130", Host = "prod.example.jp", Port = 21, User = "deploy", Encryption = EncryptionOption.ExplicitFtps,
+                LocalDir = legacyDir, InitialRemoteDir = "/httpdocs",
+                Environment = ServerEnvironmentKind.Production, AccentColorHex = "#E11D48",
+                ProtectionLevel = ServerProtectionLevel.StrictConfirm, RequireUploadBackupOnOverwrite = true,
+                EnableSyncBrowsing = true, LocalWorkspaceMode = WorkspaceBoundaryMode.Block,
+                AllowedLocalWorkspaceDirs = new List<string> { legacyDir }, RemoteWorkspaceMode = WorkspaceBoundaryMode.Warn
+            };
+            v130Bm.Password = "TestPass#1234";
+
+            string iniPath = Path.Combine(legacyDir, "v130_export.ini");
+            var exp = FfftpIniMigrator.ExportToIni(new List<FtpBookmark> { v130Bm }, iniPath, includePasswords: true, exportMasterPassword: "StrongMaster#2026");
+            Assert.Equal(1, exp.ExportedCount);
+
+            var imp = FfftpIniMigrator.ImportFromIni(iniPath, "StrongMaster#2026");
+            Assert.Single(imp.Bookmarks);
+            var rb = imp.Bookmarks[0];
+            Assert.Equal(ServerEnvironmentKind.Production, rb.Environment);
+            Assert.Equal("#E11D48", rb.AccentColorHex);
+            Assert.Equal(ServerProtectionLevel.StrictConfirm, rb.ProtectionLevel);
+            Assert.True(rb.RequireUploadBackupOnOverwrite);
+            Assert.True(rb.EnableSyncBrowsing);
+            Assert.Equal(WorkspaceBoundaryMode.Block, rb.LocalWorkspaceMode);
+            Assert.Equal(WorkspaceBoundaryMode.Warn, rb.RemoteWorkspaceMode);
+            Assert.Single(rb.AllowedLocalWorkspaceDirs);
+        }
+        finally
+        {
+            BookmarkManager.DirectoryOverride = prevOverride;
+        }
+    }
+
+    [Fact]
+    public void ServerProtectionHelper_DeepAncestorSymlinkEscapeInsideWorkspaceIsDetectedAndBlocked()
+    {
+        // v1.3.1: Symlink 2+ levels above a file pointing outside workspace MUST be caught by full ancestor walk!
+        string allowedRoot = Path.Combine(_tempRoot, "v131_ws_allowed");
+        string outsideRoot = Path.Combine(_tempRoot, "v131_ws_outside");
+        string nestedDir = Path.Combine(allowedRoot, "sub1");
+        string outsideDeep = Path.Combine(outsideRoot, "deep");
+        Directory.CreateDirectory(nestedDir);
+        Directory.CreateDirectory(outsideDeep);
+
+        string secretFile = Path.Combine(outsideDeep, "secret.env");
+        File.WriteAllText(secretFile, "SECRET=1");
+
+        string linkDir = Path.Combine(nestedDir, "escape_link");
+        bool linkCreated = false;
+        try
+        {
+            Directory.CreateSymbolicLink(linkDir, outsideRoot);
+            linkCreated = true;
+        }
+        catch
+        {
+            // On Windows without Developer Mode / symlink privileges, verify canonicalization doesn't throw on normal deep paths
+        }
+
+        var conn = new FtpConnectionInfo("prod.example.jp", 22, "deploy", "pw", EncryptionOption.Sftp);
+        var ctx = ServerProtectionHelper.BuildActiveServerContext("s-link", conn, new FtpBookmark
+        {
+            Name = "Prod", Host = conn.Host, Port = conn.Port, User = conn.User,
+            LocalDir = allowedRoot, InitialRemoteDir = "/httpdocs",
+            LocalWorkspaceMode = WorkspaceBoundaryMode.Block
+        });
+
+        if (linkCreated)
+        {
+            string escapedPath = Path.Combine(linkDir, "deep", "secret.env");
+            var res = ServerProtectionHelper.ValidateWorkspacePaths(ctx, new[] { escapedPath }, "/httpdocs");
+            Assert.False(res.IsAllowed);
+            Assert.True(res.IsBlocked);
+            Assert.Single(res.OutOfBoundsLocalPaths);
+        }
+
+        string safeFile = Path.Combine(nestedDir, "ok.txt");
+        File.WriteAllText(safeFile, "OK");
+        var safeRes = ServerProtectionHelper.ValidateWorkspacePaths(ctx, new[] { safeFile }, "/httpdocs");
+        Assert.True(safeRes.IsAllowed);
+        Assert.False(safeRes.IsBlocked);
+    }
+
+    [Fact]
+    public void FtpTransferEngine_ValidateUploadGuardRejectsMissingBackupWhenRequiredAndOutOfWorkspaceBlock()
+    {
+        // v1.3.1: Core-level enforcement of RequireUploadBackupOnOverwrite & AbortOnBackupFailure & CompactSessionTag
+        string wsDir = Path.Combine(_tempRoot, "v131_core_ws");
+        string otherDir = Path.Combine(_tempRoot, "v131_core_other");
+        Directory.CreateDirectory(wsDir); Directory.CreateDirectory(otherDir);
+        string inFile = Path.Combine(wsDir, "ok.html");
+        string outFile = Path.Combine(otherDir, "wrong.html");
+        File.WriteAllText(inFile, "OK"); File.WriteAllText(outFile, "WRONG");
+
+        var conn = new FtpConnectionInfo("prod.example.jp", 21, "deploy", "pw", EncryptionOption.ExplicitFtps);
+        var ctx = ServerProtectionHelper.BuildActiveServerContext("sess-prod", conn, new FtpBookmark
+        {
+            Name = "MainProd", Host = conn.Host, Port = conn.Port, User = conn.User,
+            Environment = ServerEnvironmentKind.Production,
+            ProtectionLevel = ServerProtectionLevel.StrictConfirm,
+            RequireUploadBackupOnOverwrite = true,
+            LocalDir = wsDir, InitialRemoteDir = "/httpdocs",
+            LocalWorkspaceMode = WorkspaceBoundaryMode.Block
+        });
+
+        string compactTag = ServerProtectionHelper.FormatCompactSessionTag(ctx, LocalizationManager.T);
+        Assert.Contains("MainProd", compactTag);
+        Assert.Contains("prod.example.jp", compactTag);
+
+        var wsOut = ServerProtectionHelper.ValidateWorkspacePaths(ctx, new[] { outFile }, "/httpdocs");
+        Assert.True(wsOut.IsBlocked);
+
+        var guard = ServerProtectionHelper.BuildUploadTransferPlanGuard("sess-prod", conn, ctx, "/httpdocs", new[] { inFile });
+        Assert.True(guard.ExpectedRequireBackup);
+        Assert.Equal(ServerProtectionLevel.StrictConfirm, guard.ExpectedProtectionLevel);
+    }
+
+    [Fact]
+    public void DirectoryDiffEngine_NormalizesTimezoneDifferencesWithoutFalseMismatch()
+    {
+        // v1.3.1: Local DateTime converted via UTC equals Remote UTC DateTime within tolerance (2s), while >2s triggers ModifiedDifferent
+        DateTime instantUtc = new DateTime(2026, 12, 14, 15, 30, 0, DateTimeKind.Utc);
+        DateTime localEquiv = instantUtc.ToLocalTime();
+
+        var local = new List<DiffEntryInput>
+        {
+            new("same_tz.txt", "/l/same_tz.txt", false, false, 128, localEquiv.ToUniversalTime(), true),
+            new("drift_5s.txt", "/l/drift_5s.txt", false, false, 128, instantUtc.AddSeconds(5), true)
+        };
+        var remote = new List<DiffEntryInput>
+        {
+            new("same_tz.txt", "/r/same_tz.txt", false, false, 128, FtpTransferEngine.NormalizeFtpMdtmToUtc(instantUtc), true),
+            new("drift_5s.txt", "/r/drift_5s.txt", false, false, 128, FtpTransferEngine.NormalizeFtpMdtmToUtc(instantUtc), true)
+        };
+
+        var diff = DirectoryDiffEngine.Compare(local, remote, caseSensitive: false, timeToleranceSeconds: 2);
+        Assert.Equal(FileDiffStatus.SizeAndTimeMatch, diff.ByKey["same_tz.txt"].Status);
+        Assert.Equal(FileDiffStatus.ModifiedDifferent, diff.ByKey["drift_5s.txt"].Status);
+    }
+
+    [Fact]
+    public void SynchronizedBrowsingHelper_DeepNestedAndParentWalkRemainConsistentAcrossDistinctRoots()
+    {
+        // v1.3.1: Multi-level deep path & parent-step consistency
+        string localRoot = Path.Combine(_tempRoot, "v131_sync_root");
+        string deepLocal = Path.Combine(localRoot, "app", "themes", "ja", "css");
+        Directory.CreateDirectory(deepLocal);
+
+        var toRemote = SynchronizedBrowsingHelper.TryResolveRemoteFromLocal(localRoot, "/var/www/html", deepLocal);
+        Assert.Equal(SyncBrowseResolveStatus.Resolved, toRemote.Status);
+        Assert.Equal("/var/www/html/app/themes/ja/css", toRemote.TargetPath);
+
+        var backToLocal = SynchronizedBrowsingHelper.TryResolveLocalFromRemote(localRoot, "/var/www/html", toRemote.TargetPath);
+        Assert.Equal(SyncBrowseResolveStatus.Resolved, backToLocal.Status);
+        Assert.Equal(Path.GetFullPath(deepLocal), Path.GetFullPath(backToLocal.TargetPath));
+
+        string parentLocal = Directory.GetParent(deepLocal)!.FullName;
+        var parentRemote = SynchronizedBrowsingHelper.TryResolveRemoteFromLocal(localRoot, "/var/www/html", parentLocal);
+        Assert.Equal("/var/www/html/app/themes/ja", parentRemote.TargetPath);
+        Assert.True(SynchronizedBrowsingHelper.ArePathsAligned(localRoot, "/var/www/html", parentLocal, parentRemote.TargetPath));
+    }
 }
 

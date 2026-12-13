@@ -15,6 +15,14 @@ public sealed class LocalPaneItem : INotifyPropertyChanged
     public long Size { get; }
     public DateTime Modified { get; }
     public string TypeLabel { get; }
+    public DateTime ModifiedUtc { get; }
+    public bool IsHidden { get; }
+    public string DiffBadge { get; set; } = "";
+    public string DiffTooltip { get; set; } = "";
+    public string DiffForegroundHex { get; set; } = "";
+    public string DiffBackgroundHex { get; set; } = "";
+    public string DisplayTypeLabel => string.IsNullOrEmpty(DiffBadge) ? TypeLabel : $"{DiffBadge} {TypeLabel}";
+    public string EffectiveTooltip => string.IsNullOrEmpty(DiffTooltip) ? Name : DiffTooltip;
     public string SizeText => IsParent || IsDirectory ? "" : ThemePalette.FormatBytes(Size);
     public string ModifiedText => IsParent || Modified == DateTime.MinValue ? "" : Modified.ToString("yyyy-MM-dd HH:mm");
     public string IconGlyph => IsParent ? "↩" : (IsDirectory ? "📁" : "📄");
@@ -34,7 +42,7 @@ public sealed class LocalPaneItem : INotifyPropertyChanged
 
     public event PropertyChangedEventHandler? PropertyChanged;
 
-    public LocalPaneItem(string name, string fullPath, bool isDirectory, bool isParent, long size, DateTime modified, string typeLabel)
+    public LocalPaneItem(string name, string fullPath, bool isDirectory, bool isParent, long size, DateTime modified, string typeLabel, DateTime? modifiedUtc = null, bool isHidden = false)
     {
         Name = name;
         FullPath = fullPath;
@@ -42,6 +50,8 @@ public sealed class LocalPaneItem : INotifyPropertyChanged
         IsParent = isParent;
         Size = size;
         Modified = modified;
+        ModifiedUtc = modifiedUtc ?? (modified > DateTime.MinValue ? modified.ToUniversalTime() : DateTime.MinValue);
+        IsHidden = isHidden;
         TypeLabel = typeLabel;
     }
 }
@@ -58,6 +68,12 @@ public sealed class RemotePaneItem : INotifyPropertyChanged
     public long Size { get; }
     public DateTime Modified { get; }
     public string TypeLabel { get; }
+    public string DiffBadge { get; set; } = "";
+    public string DiffTooltip { get; set; } = "";
+    public string DiffForegroundHex { get; set; } = "";
+    public string DiffBackgroundHex { get; set; } = "";
+    public string DisplayTypeLabel => string.IsNullOrEmpty(DiffBadge) ? TypeLabel : $"{DiffBadge} {TypeLabel}";
+    public string EffectiveTooltip => string.IsNullOrEmpty(DiffTooltip) ? Name : DiffTooltip;
     public string SizeText => IsParent || IsDirectory ? "" : ThemePalette.FormatBytes(Size);
     public string ModifiedText => IsParent || Modified == DateTime.MinValue ? "" : Modified.ToString("yyyy-MM-dd HH:mm");
     public string PermissionsText => IsParent ? "" : RemotePermissionHelper.FormatListItemPermissions(SourceItem);

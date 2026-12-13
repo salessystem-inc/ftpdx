@@ -428,7 +428,7 @@ internal static class DesktopDialogs
         await dlg.ShowDialog<bool>(owner);
     }
 
-    public static async Task<UploadOverwriteDecision> ShowUploadOverwriteDialogAsync(Window owner, UploadOverwritePromptInfo info, DesktopTheme theme)
+    public static async Task<UploadOverwriteDecision> ShowUploadOverwriteDialogAsync(Window owner, UploadOverwritePromptInfo info, DesktopTheme theme, ActiveServerContext? serverContext = null)
     {
         var dlg = CreateBaseDialog(T("overwrite.title"), 580, 320, theme, resizable: false);
         var root = new DockPanel { Margin = new Thickness(16) };
@@ -458,6 +458,13 @@ internal static class DesktopDialogs
 
         var content = new StackPanel { Spacing = 6 };
         content.Children.Add(new TextBlock { Text = T("overwrite.header"), FontWeight = FontWeight.Bold, TextWrapping = TextWrapping.Wrap });
+        if (serverContext != null)
+        {
+            IBrush envFg = ServerProtectionHelper.IsValidHexColor(serverContext.AccentColorHex)
+                ? new SolidColorBrush(Color.Parse(serverContext.AccentColorHex))
+                : theme.AccentPrimary;
+            content.Children.Add(new TextBlock { Text = ServerProtectionHelper.FormatSessionBadgeText(serverContext, T), Foreground = envFg, FontWeight = FontWeight.Bold, TextWrapping = TextWrapping.Wrap });
+        }
         content.Children.Add(new TextBlock { Text = T("overwrite.remote_path", info.RemotePath), TextWrapping = TextWrapping.Wrap });
         content.Children.Add(new TextBlock { Text = T("overwrite.local_info", ThemePalette.FormatBytes(info.LocalSize), info.LocalModified.ToString("yyyy-MM-dd HH:mm:ss")), Foreground = theme.TextSecondary });
         content.Children.Add(new TextBlock { Text = T("overwrite.remote_info", remSizeText, remModText), Foreground = theme.TextSecondary });
@@ -484,7 +491,8 @@ internal static class DesktopDialogs
         TransferPreviewResult preview,
         bool skipSameSize,
         FtpConnectionInfo? activeConn,
-        DesktopTheme theme)
+        DesktopTheme theme,
+        ActiveServerContext? serverContext = null)
     {
         var dlg = CreateBaseDialog(
             preview.IsUpload ? T("preview.title_upload") : T("preview.title_download"),
@@ -498,9 +506,11 @@ internal static class DesktopDialogs
         string filterLine = !string.IsNullOrEmpty(preview.FilterSummary) ? T("preview.filter_line", preview.FilterSummary) : "";
         string scanWarn = preview.ScanErrorCount > 0 ? T("preview.scan_errors", preview.ScanErrorCount) : "";
         int toDownloadCount = Math.Max(0, preview.TotalFiles - preview.SkipCount);
-        string summaryText = preview.IsUpload
-            ? T("preview.summary_upload", preview.DestinationRoot, preview.TopEntries.Count, preview.TotalFiles, ThemePalette.FormatBytes(preview.TotalBytes)) + scanWarn
-            : T("preview.summary_download", preview.DestinationRoot, filterLine, preview.TopEntries.Count, preview.TotalFiles, toDownloadCount, preview.SkipCount, ThemePalette.FormatBytes(preview.TotalBytes)) + scanWarn;
+        string envPrefix = serverContext != null ? $"[{ServerProtectionHelper.FormatSessionBadgeText(serverContext, T)}]\n" : "";
+        string hiddenNote = preview.HiddenFileCount > 0 ? T("preview.hidden_notice", preview.HiddenFileCount) : "";
+        string summaryText = envPrefix + (preview.IsUpload
+            ? T("preview.summary_upload", preview.DestinationRoot, preview.TopEntries.Count, preview.TotalFiles, ThemePalette.FormatBytes(preview.TotalBytes)) + hiddenNote + scanWarn
+            : T("preview.summary_download", preview.DestinationRoot, filterLine, preview.TopEntries.Count, preview.TotalFiles, toDownloadCount, preview.SkipCount, ThemePalette.FormatBytes(preview.TotalBytes)) + hiddenNote + scanWarn);
 
         var lblSummary = new TextBlock
         {
@@ -1420,4 +1430,209 @@ internal static class DesktopDialogs
         dlg.Content = root;
         return await dlg.ShowDialog<ChmodDialogOptions?>(owner);
     }
+
+    public sealed record SiteProtectionDialogResult(
+        ServerEnvironmentKind Environment,
+        string AccentColorHex,
+        ServerProtectionLevel ProtectionLevel,
+        bool RequireUploadBackupOnOverwrite,
+        bool EnableSyncBrowsing,
+        WorkspaceBoundaryMode LocalWorkspaceMode,
+        List<string> AllowedLocalWorkspaceDirs,
+        WorkspaceBoundaryMode RemoteWorkspaceMode);
+
+    public static async Task<SiteProtectionDialogResult?> ShowSiteProtectionDialogAsync(
+        Window owner,
+        string bookmarkLabel,
+        string primaryLocalDir,
+        string primaryRemoteDir,
+        SiteProtectionDialogResult current,
+        DesktopTheme theme)
+    {
+        SiteProtectionDialogResult? result = null;
+        var win = CreateBaseDialog(T("site_dlg.title"), 560, 520, theme, resizable: true);
+
+        var root = new DockPanel { Margin = new Thickness(16) };
+        var btnBar = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, Spacing = 8, Margin = new Thickness(0, 12, 0, 0) };
+        var btnCancel = MakeButton(T("common.cancel"), theme);
+        var btnSave = MakeButton(T("site_dlg.save_btn"), theme, theme.AccentPrimary);
+        btnCancel.Click += (_, _) => win.Close();
+
+        var form = new StackPanel { Spacing = 8 };
+        form.Children.Add(new TextBlock { Text = T("site_dlg.header", bookmarkLabel), FontWeight = FontWeight.Bold, TextWrapping = TextWrapping.Wrap });
+
+        var cmbEnv = new ComboBox
+        {
+            ItemsSource = new[] { T("env.unset"), T("env.production"), T("env.staging"), T("env.development"), T("env.other") },
+            SelectedIndex = Math.Clamp((int)current.Environment, 0, 4),
+            HorizontalAlignment = HorizontalAlignment.Stretch
+        };
+        form.Children.Add(new TextBlock { Text = T("site_dlg.env_label") });
+        form.Children.Add(cmbEnv);
+
+        var txtColor = new TextBox { Text = current.AccentColorHex ?? "", Width = 140 };
+        var btnResetColor = MakeButton(T("site_dlg.color_reset"), theme);
+        btnResetColor.Click += (_, _) =>
+        {
+            var env = (ServerEnvironmentKind)Math.Clamp(cmbEnv.SelectedIndex, 0, 4);
+            txtColor.Text = ServerProtectionHelper.GetDefaultAccentColorHex(env);
+        };
+        cmbEnv.SelectionChanged += (_, _) =>
+        {
+            var env = (ServerEnvironmentKind)Math.Clamp(cmbEnv.SelectedIndex, 0, 4);
+            string curC = (txtColor.Text ?? "").Trim();
+            if (string.IsNullOrEmpty(curC) ||
+                Enum.GetValues<ServerEnvironmentKind>().Any(e => string.Equals(ServerProtectionHelper.GetDefaultAccentColorHex(e), curC, StringComparison.OrdinalIgnoreCase)))
+            {
+                txtColor.Text = ServerProtectionHelper.GetDefaultAccentColorHex(env);
+            }
+        };
+        var colorRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        colorRow.Children.Add(txtColor);
+        colorRow.Children.Add(btnResetColor);
+        form.Children.Add(new TextBlock { Text = T("site_dlg.color_label") });
+        form.Children.Add(colorRow);
+
+        var cmbProtect = new ComboBox
+        {
+            ItemsSource = new[] { T("protect.normal"), T("protect.strict_confirm"), T("protect.read_only") },
+            SelectedIndex = Math.Clamp((int)current.ProtectionLevel, 0, 2),
+            HorizontalAlignment = HorizontalAlignment.Stretch
+        };
+        form.Children.Add(new TextBlock { Text = T("site_dlg.protect_label") });
+        form.Children.Add(cmbProtect);
+
+        var chkReqBackup = new CheckBox { Content = T("site_dlg.require_backup"), IsChecked = current.RequireUploadBackupOnOverwrite };
+        var chkSyncDef = new CheckBox { Content = T("site_dlg.sync_default"), IsChecked = current.EnableSyncBrowsing };
+        form.Children.Add(chkReqBackup);
+        form.Children.Add(chkSyncDef);
+
+        var cmbLocalWs = new ComboBox
+        {
+            ItemsSource = new[] { T("ws.unrestricted"), T("ws.warn"), T("ws.block") },
+            SelectedIndex = Math.Clamp((int)current.LocalWorkspaceMode, 0, 2),
+            HorizontalAlignment = HorizontalAlignment.Stretch
+        };
+        form.Children.Add(new TextBlock { Text = T("site_dlg.local_ws_mode") });
+        form.Children.Add(cmbLocalWs);
+        form.Children.Add(new TextBlock { Text = T("site_dlg.local_ws_root_hint", primaryLocalDir), FontSize = 11, Foreground = theme.TextSecondary, TextWrapping = TextWrapping.Wrap });
+
+        var txtExtraDirs = new TextBox
+        {
+            AcceptsReturn = true,
+            Height = 74,
+            Text = string.Join("\n", current.AllowedLocalWorkspaceDirs ?? new List<string>())
+        };
+        form.Children.Add(new TextBlock { Text = T("site_dlg.local_ws_extra") });
+        form.Children.Add(txtExtraDirs);
+
+        var cmbRemoteWs = new ComboBox
+        {
+            ItemsSource = new[] { T("ws.unrestricted"), T("ws.warn"), T("ws.block") },
+            SelectedIndex = Math.Clamp((int)current.RemoteWorkspaceMode, 0, 2),
+            HorizontalAlignment = HorizontalAlignment.Stretch
+        };
+        form.Children.Add(new TextBlock { Text = T("site_dlg.remote_ws_mode") });
+        form.Children.Add(cmbRemoteWs);
+        form.Children.Add(new TextBlock { Text = T("site_dlg.remote_ws_root_hint", primaryRemoteDir), FontSize = 11, Foreground = theme.TextSecondary, TextWrapping = TextWrapping.Wrap });
+
+        var lblErr = new TextBlock { Foreground = theme.AccentDanger, TextWrapping = TextWrapping.Wrap, IsVisible = false };
+        form.Children.Add(lblErr);
+
+        btnSave.Click += (_, _) =>
+        {
+            string cText = (txtColor.Text ?? "").Trim();
+            if (!string.IsNullOrEmpty(cText) && !ServerProtectionHelper.IsValidHexColor(cText))
+            {
+                lblErr.Text = T("site_dlg.invalid_color");
+                lblErr.IsVisible = true;
+                return;
+            }
+            var extraList = (txtExtraDirs.Text ?? "")
+                .Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries)
+                .Select(x => x.Trim())
+                .Where(x => !string.IsNullOrEmpty(x))
+                .Distinct(StringComparer.Ordinal)
+                .ToList();
+            result = new SiteProtectionDialogResult(
+                Environment: (ServerEnvironmentKind)Math.Clamp(cmbEnv.SelectedIndex, 0, 4),
+                AccentColorHex: string.IsNullOrEmpty(cText) ? "" : cText.ToUpperInvariant(),
+                ProtectionLevel: (ServerProtectionLevel)Math.Clamp(cmbProtect.SelectedIndex, 0, 2),
+                RequireUploadBackupOnOverwrite: chkReqBackup.IsChecked == true,
+                EnableSyncBrowsing: chkSyncDef.IsChecked == true,
+                LocalWorkspaceMode: (WorkspaceBoundaryMode)Math.Clamp(cmbLocalWs.SelectedIndex, 0, 2),
+                AllowedLocalWorkspaceDirs: extraList,
+                RemoteWorkspaceMode: (WorkspaceBoundaryMode)Math.Clamp(cmbRemoteWs.SelectedIndex, 0, 2));
+            win.Close();
+        };
+
+        btnBar.Children.Add(btnCancel);
+        btnBar.Children.Add(btnSave);
+        DockPanel.SetDock(btnBar, Dock.Bottom);
+        root.Children.Add(btnBar);
+        root.Children.Add(new ScrollViewer { Content = form });
+        win.Content = root;
+        await win.ShowDialog(owner);
+        return result;
+    }
+
+    public static async Task<bool> ShowStrictUploadConfirmDialogAsync(
+        Window owner,
+        string title,
+        string headerText,
+        string bodyText,
+        string confirmButtonText,
+        string accentHex,
+        DesktopTheme theme)
+    {
+        bool confirmed = false;
+        var win = CreateBaseDialog(title, 620, 440, theme, resizable: true);
+
+        IBrush accentBrush = ServerProtectionHelper.IsValidHexColor(accentHex)
+            ? new SolidColorBrush(Color.Parse(accentHex))
+            : theme.AccentDanger;
+
+        var root = new DockPanel { Margin = new Thickness(14) };
+        var headerBanner = new Border
+        {
+            Background = accentBrush,
+            Padding = new Thickness(12, 8),
+            CornerRadius = new CornerRadius(4),
+            Margin = new Thickness(0, 0, 0, 10),
+            Child = new TextBlock
+            {
+                Text = headerText,
+                Foreground = Brushes.White,
+                FontWeight = FontWeight.Bold,
+                TextWrapping = TextWrapping.Wrap
+            }
+        };
+        DockPanel.SetDock(headerBanner, Dock.Top);
+
+        var btnBar = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, Spacing = 8, Margin = new Thickness(0, 10, 0, 0) };
+        var btnCancel = MakeButton(T("common.cancel"), theme);
+        var btnProceed = MakeButton(confirmButtonText, theme, accentBrush);
+        btnProceed.FontWeight = FontWeight.Bold;
+        btnCancel.Click += (_, _) => win.Close();
+        btnProceed.Click += (_, _) => { confirmed = true; win.Close(); };
+        btnBar.Children.Add(btnCancel);
+        btnBar.Children.Add(btnProceed);
+        DockPanel.SetDock(btnBar, Dock.Bottom);
+
+        var txtBody = new TextBox
+        {
+            Text = bodyText,
+            IsReadOnly = true,
+            AcceptsReturn = true,
+            TextWrapping = TextWrapping.Wrap
+        };
+
+        root.Children.Add(headerBanner);
+        root.Children.Add(btnBar);
+        root.Children.Add(txtBody);
+        win.Content = root;
+        await win.ShowDialog(owner);
+        return confirmed;
+    }
 }
+

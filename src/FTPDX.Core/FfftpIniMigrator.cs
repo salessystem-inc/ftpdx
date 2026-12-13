@@ -38,7 +38,7 @@ public static class FfftpIniMigrator
 {
     public const string DefaultMasterPassword = "DefaultPassword";
     public const int MaxFfftpMasterPasswordUtf8Bytes = 128;
-    private const string GeneratorVersion = "1.2.15";
+    private const string GeneratorVersion = "1.3.1";
 
     /// <summary>
     /// P2-01 (v1.1.20): 未入力または FFFTP の公開既定固定鍵 ("DefaultPassword") の手入力かを判定する。
@@ -372,6 +372,28 @@ public static class FfftpIniMigrator
                 ? ParseBoolFlexible(eub, false)
                 : null;
             string uploadBackupDir = kv.TryGetValue("FTPDX_UploadBackupDir", out string? ubd) ? ubd.Trim() : "";
+            var envKind = Enum.TryParse<ServerEnvironmentKind>(GetVal(kv, "FTPDX_Environment"), ignoreCase: true, out var parsedEnv) && Enum.IsDefined(typeof(ServerEnvironmentKind), parsedEnv)
+                ? parsedEnv : ServerEnvironmentKind.Unset;
+            string rawAccentColor = GetVal(kv, "FTPDX_AccentColor").Trim();
+            string accentColor = ServerProtectionHelper.IsValidHexColor(rawAccentColor) ? rawAccentColor.ToUpperInvariant() : "";
+            var protLevel = Enum.TryParse<ServerProtectionLevel>(GetVal(kv, "FTPDX_ProtectionLevel"), ignoreCase: true, out var parsedProt) && Enum.IsDefined(typeof(ServerProtectionLevel), parsedProt)
+                ? parsedProt : ServerProtectionLevel.Normal;
+            bool reqBackupOnOverwrite = ParseBoolFlexible(GetVal(kv, "FTPDX_RequireBackupOnOverwrite"), false);
+            bool enableSyncBrowse = ParseBoolFlexible(GetVal(kv, "FTPDX_EnableSyncBrowsing"), false);
+            var localWsMode = Enum.TryParse<WorkspaceBoundaryMode>(GetVal(kv, "FTPDX_LocalWorkspaceMode"), ignoreCase: true, out var parsedLws) && Enum.IsDefined(typeof(WorkspaceBoundaryMode), parsedLws)
+                ? parsedLws : WorkspaceBoundaryMode.Unrestricted;
+            var remoteWsMode = Enum.TryParse<WorkspaceBoundaryMode>(GetVal(kv, "FTPDX_RemoteWorkspaceMode"), ignoreCase: true, out var parsedRws) && Enum.IsDefined(typeof(WorkspaceBoundaryMode), parsedRws)
+                ? parsedRws : WorkspaceBoundaryMode.Unrestricted;
+            var allowedLocalDirs = new List<string>();
+            string rawAllowedDirs = GetVal(kv, "FTPDX_AllowedLocalWorkspaceDirs");
+            if (!string.IsNullOrWhiteSpace(rawAllowedDirs))
+            {
+                foreach (var part in rawAllowedDirs.Split('|', StringSplitOptions.RemoveEmptyEntries))
+                {
+                    string decoded = DecodeTextValue(part, isWindowsPath: true).Trim();
+                    if (!string.IsNullOrEmpty(decoded)) allowedLocalDirs.Add(decoded);
+                }
+            }
 
             var bm = new FtpBookmark
             {
@@ -387,7 +409,15 @@ public static class FfftpIniMigrator
                 LocalDir = localDir,
                 InitialRemoteDir = FtpTransferEngine.NormalizeRemotePath(remoteDir),
                 EnableUploadBackup = enableUploadBackup,
-                UploadBackupDir = uploadBackupDir
+                UploadBackupDir = uploadBackupDir,
+                Environment = envKind,
+                AccentColorHex = accentColor,
+                ProtectionLevel = protLevel,
+                RequireUploadBackupOnOverwrite = reqBackupOnOverwrite,
+                EnableSyncBrowsing = enableSyncBrowse,
+                LocalWorkspaceMode = localWsMode,
+                AllowedLocalWorkspaceDirs = allowedLocalDirs,
+                RemoteWorkspaceMode = remoteWsMode
             };
             bm.Password = plainPassword;
 
@@ -574,6 +604,18 @@ public static class FfftpIniMigrator
             {
                 sb.AppendLine($"FTPDX_UploadBackupDir={SanitizeIniValue(b.UploadBackupDir)}");
             }
+            if (b.Environment != ServerEnvironmentKind.Unset) sb.AppendLine($"FTPDX_Environment={b.Environment}");
+            if (ServerProtectionHelper.IsValidHexColor(b.AccentColorHex)) sb.AppendLine($"FTPDX_AccentColor={b.AccentColorHex.Trim().ToUpperInvariant()}");
+            if (b.ProtectionLevel != ServerProtectionLevel.Normal) sb.AppendLine($"FTPDX_ProtectionLevel={b.ProtectionLevel}");
+            if (b.RequireUploadBackupOnOverwrite) sb.AppendLine("FTPDX_RequireBackupOnOverwrite=1");
+            if (b.EnableSyncBrowsing) sb.AppendLine("FTPDX_EnableSyncBrowsing=1");
+            if (b.LocalWorkspaceMode != WorkspaceBoundaryMode.Unrestricted) sb.AppendLine($"FTPDX_LocalWorkspaceMode={b.LocalWorkspaceMode}");
+            if (b.AllowedLocalWorkspaceDirs is { Count: > 0 })
+            {
+                string joined = string.Join("|", b.AllowedLocalWorkspaceDirs.Where(d => !string.IsNullOrWhiteSpace(d)).Select(d => EscapeFfftpIniValue(d.Trim())));
+                if (!string.IsNullOrEmpty(joined)) sb.AppendLine($"FTPDX_AllowedLocalWorkspaceDirs={joined}");
+            }
+            if (b.RemoteWorkspaceMode != WorkspaceBoundaryMode.Unrestricted) sb.AppendLine($"FTPDX_RemoteWorkspaceMode={b.RemoteWorkspaceMode}");
             sb.AppendLine();
         }
 

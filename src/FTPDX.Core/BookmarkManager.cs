@@ -78,6 +78,15 @@ public class FtpBookmark
     public bool S3UseHttp { get; set; } = false;
     public string EncryptedS3SessionToken { get; set; } = "";
 
+    public ServerEnvironmentKind Environment { get; set; } = ServerEnvironmentKind.Unset;
+    public string AccentColorHex { get; set; } = "";
+    public ServerProtectionLevel ProtectionLevel { get; set; } = ServerProtectionLevel.Normal;
+    public bool RequireUploadBackupOnOverwrite { get; set; } = false;
+    public bool EnableSyncBrowsing { get; set; } = false;
+    public WorkspaceBoundaryMode LocalWorkspaceMode { get; set; } = WorkspaceBoundaryMode.Unrestricted;
+    public List<string> AllowedLocalWorkspaceDirs { get; set; } = new();
+    public WorkspaceBoundaryMode RemoteWorkspaceMode { get; set; } = WorkspaceBoundaryMode.Unrestricted;
+
     [JsonIgnore]
     public string Password
     {
@@ -175,6 +184,12 @@ public static class BookmarkManager
                 b.FilterFolder ??= "";
                 b.LocalDir ??= "";
                 b.InitialRemoteDir = string.IsNullOrWhiteSpace(b.InitialRemoteDir) ? "/" : b.InitialRemoteDir;
+                if (!Enum.IsDefined(typeof(ServerEnvironmentKind), b.Environment)) b.Environment = ServerEnvironmentKind.Unset;
+                if (!Enum.IsDefined(typeof(ServerProtectionLevel), b.ProtectionLevel)) b.ProtectionLevel = ServerProtectionLevel.Normal;
+                if (!Enum.IsDefined(typeof(WorkspaceBoundaryMode), b.LocalWorkspaceMode)) b.LocalWorkspaceMode = WorkspaceBoundaryMode.Unrestricted;
+                if (!Enum.IsDefined(typeof(WorkspaceBoundaryMode), b.RemoteWorkspaceMode)) b.RemoteWorkspaceMode = WorkspaceBoundaryMode.Unrestricted;
+                if (b.AccentColorHex == null || (b.AccentColorHex.Length > 0 && !ServerProtectionHelper.IsValidHexColor(b.AccentColorHex))) b.AccentColorHex = "";
+                b.AllowedLocalWorkspaceDirs ??= new List<string>();
                 cleaned.Add(b);
             }
             result = cleaned;
@@ -276,7 +291,15 @@ public static class BookmarkManager
             S3Region = src.S3Region,
             S3ForcePathStyle = src.S3ForcePathStyle,
             S3UseHttp = src.S3UseHttp,
-            EncryptedS3SessionToken = src.EncryptedS3SessionToken
+            EncryptedS3SessionToken = src.EncryptedS3SessionToken,
+            Environment = src.Environment,
+            AccentColorHex = src.AccentColorHex,
+            ProtectionLevel = src.ProtectionLevel,
+            RequireUploadBackupOnOverwrite = src.RequireUploadBackupOnOverwrite,
+            EnableSyncBrowsing = src.EnableSyncBrowsing,
+            LocalWorkspaceMode = src.LocalWorkspaceMode,
+            AllowedLocalWorkspaceDirs = src.AllowedLocalWorkspaceDirs != null ? new List<string>(src.AllowedLocalWorkspaceDirs) : new List<string>(),
+            RemoteWorkspaceMode = src.RemoteWorkspaceMode
         };
 
     private static string AllocateUniqueImportedName(string baseName, IReadOnlyCollection<FtpBookmark> currentList, HashSet<string> reservedNames)

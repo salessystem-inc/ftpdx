@@ -1,3 +1,42 @@
+## [v1.3.1] - 2026-12-14 (v1.3.0 自己徹底監査による P1/P2 全 12 件の不具合修正・保護強化・3 OS UI 仕上げ)
+
+### Fixed & Hardened (P1: 4 件 ＋ P2: 8 件を全件解消)
+- **【P1-01】「全選択」「選択解除」と非表示選択保持セットの同期欠落を修正 (`MainForm.cs`, `src/FTPDX.Desktop/MainWindow.cs`)**:
+  - `ToggleSelectAll` / `ClearPaneSelection` (WinForms) および `ToggleSelectAllLocal` / `ToggleSelectAllRemote` (Avalonia) がイベント抑制中に `_checkedLocalPaths` / `_checkedRemotePaths` を更新していなかった問題を解消し、全選択→アップロード／ダウンロードが確実に動作するよう修正。さらにファイル削除・再読込時の残存パス自動剪定および `GetRemoteChmodTargetItems` の絞り込み時チェック参照にも対応。
+- **【P1-02】左右連動既定 ON ブックマーク接続時の起点フォルダ上書き・誤連動を修正 (`MainForm.cs`, `src/FTPDX.Desktop/MainWindow.cs`)**:
+  - `ConnectAsync` で初期リモートフォルダ取得完了前に `_chkSyncBrowse` のイベントが発火して `_syncRemoteRoot` が `"/"` へ上書きされる問題を解消。`_suppressSyncToggleEvent` を導入し、初回一覧取得完了後に確定済みパスで連動起点を初期化。
+- **【P1-03】多階層シンボリックリンク脱出＆フォルダ展開後ファイルの作業フォルダ境界検証を強化 (`src/FTPDX.Core/ServerProtectionPolicy.cs`, `src/FTPDX.Core/FtpTransferEngine.cs`)**:
+  - `ResolveCanonicalRealPath()` をルート〜末端の全階層セグメント走査へ拡張し、2 階層以上上の親ディレクトリに仕掛けられたシンボリックリンク脱出も確実に検知。さらに `UploadPathsAsync()` でフォルダ展開後の全個別ファイル (`uniqueJobs`) に対しても作業フォルダ境界を Core 層で検証。
+- **【P2 仕上げ（全 8 件）】**:
+  - 読み取り専用モード時の D&D アップロードを UI 層でも即時拒否（`CanAcceptRemoteUploadDrop` / `OnRemotePaneDrop`）。
+  - 確認強化モードを Avalonia プレビュー実行および WinForms / Avalonia の失敗アップロード再試行にも一貫適用。
+  - 通常アップロード確認・転送進捗・転送完了（WinForms / Avalonia 双方）へ接続先識別タグを表示し、要件 7-3 の全 8 箇所を網羅。
+  - Avalonia 版の動的言語切替 (`ApplyLocalizedTexts`)・`SortLocalBy`（ディスク再読込廃止）・列幅計測（`DisplayTypeLabel` 対応）・終了時設定保存 (`ShowHiddenFiles` / `EnableDiffHighlight`) を修正。
+  - ブックマーク削除時の編集中保護設定リセット、および手動ホスト変更時に旧選択ブックマーク名・作業フォルダが誤継承されないようホスト一致検証を追加。
+- **【自動回帰テスト拡充】多階層シンボリックリンク脱出検知・バックアップ必須／コンパクト識別タグ・タイムゾーン差吸収比較・深階層連動整合の 4 件の `[Fact]` テストを追加（計 584 実行ケース：3 OS Core 547 ケース ＋ Windows 37 ケース）**。
+
+## [v1.3.0] - 2026-12-14 (ファイル差分色分け・左右連動移動・ローカル絞り込み・隠しファイル切替・環境区分＆識別カラー・重要サーバー保護＆誤アップロード防止・作業フォルダ関連付けの 7 大機能追加)
+
+### Added (3 OS 共通 Core ＋ Windows WinForms / macOS・Linux Avalonia UI)
+- **【1. ファイルの違いを色分け表示】** (`src/FTPDX.Core/DirectoryDiffEngine.cs`, `MainForm.cs`, `MainWindow.cs`, `PaneItems.cs`):
+  - 既存左右ペインの一覧情報をもとに非同期比較 (`CompareAsync`) を実行し、ローカルのみ（緑）・リモートのみ（紫）・サイズ相違（青）・更新日時相違（オレンジ）・種類相違（赤）・サイズ/日時一致（※内容同一未保証をツールチップ＆凡例で明示）・比較不能（グレー）をライト／ダーク両テーマの色覚配慮配色＋識別バッジで表示。
+  - ツールバーに「差分比較」切替・6 種の差分絞り込み（すべて／差分のみ／ローカルのみ／リモートのみ／更新ファイル／比較不能）・色分け凡例バーを追加。絞り込み中も選択済みチェック状態を保持し、非表示の選択済み件数を明示。
+- **【2. 左右ペインの連動移動】** (`src/FTPDX.Core/SynchronizedBrowsingHelper.cs`, `MainForm.cs`, `MainWindow.cs`):
+  - 異なる絶対パス起点（例：`C:\Website\ProjectA` ↔ `/httpdocs/`）間でサブフォルダ／親フォルダ移動を双方向連動。対応フォルダ未存在時は自動作成せず通知し、対応関係が崩れた場合は差分比較を一時停止。ブックマークごとの既定連動設定を保存可能。
+- **【3. ローカル一覧の絞り込み】** (`DirectoryDiffEngine.MatchesNameFilter`, `MainForm.cs`, `MainWindow.cs`):
+  - ローカルペインへ入力同時絞り込み（部分一致・大文字小文字無視・日本語・`*`/`?` ワイルドカード）・クリアボタン (`×`)・表示件数／全件数表示を追加し、リモート側検索と UI/UX を統一。
+- **【4. 隠しファイルの表示切り替え】** (`DirectoryDiffEngine.IsHiddenLocalItem/RemoteItem`, `FtpTransferEngine.cs`, `MainForm.cs`, `MainWindow.cs`):
+  - Windows の `Hidden` 属性および全 OS のドット始まりファイル（`.htaccess`, `.env`, `.git` 等）の表示切替に対応。サーバー仕様により隠し一覧が不完全な場合の注記表示、および転送プレビューでの隠しファイル含み件数 (`HiddenFileCount`) 明示を追加。
+- **【5. 接続先の環境区分・カラー設定】** (`src/FTPDX.Core/ServerProtectionPolicy.cs`, `BookmarkManager.cs`, `FfftpIniMigrator.cs`, `MainForm.cs`, `MainWindow.cs`, `DesktopDialogs.cs`):
+  - 本番環境（赤）・テスト環境（オレンジ）・開発環境（緑）・その他（青）・未設定（標準）の環境区分と任意 `#RRGGBB` カラーをブックマークごとに保存（既存ブックマークは未設定を維持）。実接続セッション確定情報のみに基づき、接続バー・リモートペインアクセント帯・ウィンドウタイトル・プレビュー・アップロード／上書き確認画面へ機密情報なしで表示し、切断時に確実に解除。
+- **【6. 重要サーバーの保護設定・誤アップロード防止】** (`ServerProtectionPolicy.cs`, `FtpTransferEngine.cs`, `MainForm.cs`, `MainWindow.cs`, `DesktopDialogs.cs`):
+  - 通常／確認強化／読み取り専用の 3 保護レベルを追加。読み取り専用モードは GUI 無効化に加え、Core エンジン層でもアップロード・作成・改名・削除・パーミッション変更のすべてを `ReadOnlyServerBlockedException` で拒否。
+  - 確認強化モードでは接続先環境名入りの専用確認ダイアログ（アクション明示ボタン・未探索時は推測件数非表示・バックアップ OFF 警告）を表示し、重要サーバーでの「上書き時 PC 側自動バックアップ必須」設定にも対応。
+  - セッション・ホスト・方式・ポート・ユーザー・ルート/バケット・転送先・保護設定・送信元の 9 項目を紐付ける `UploadTransferPlanGuard` を通常アップロード・プレビュー実行・再試行・D&D の全経路へ適用。
+- **【7. 接続先ごとのローカル作業フォルダ関連付け・不一致警告】** (`ServerProtectionHelper.ValidateWorkspacePaths`, `BookmarkManager.cs`, `MainForm.cs`, `MainWindow.cs`, `DesktopDialogs.cs`):
+  - ブックマークの初期ローカルフォルダ＋追加許可フォルダ一覧、およびリモート起点フォルダに対し「制限なし／警告／禁止」を設定可能。前方一致トラップ（`SiteA` vs `SiteA_Backup`）やシンボリックリンク先脱出を防止する厳密検証を Core 層へ実装。
+- **【互換性＆自動回帰テスト拡充】** 旧形式 `bookmarks.json` / `settings.json` の完全後方互換、FFFTP 互換 INI での v1.3.0 設定エクスポート／インポート往復対応、および全 7 機能を網羅する 11 件の `[Fact]` テストを追加（計 580 実行ケース：3 OS Core 543 ケース ＋ Windows 37 ケース）。
+
 ## [v1.2.15] - 2026-12-14 (v1.2.14 徹底レビュー P2 全 2 件修正: バックアップ最終検証の厳密終了状態区分・再検証上限到達時の保留明示、排他ロック待機中の協調キャンセル＆アップロード完了との状態分離)
 
 ### Fixed & Improved (P2: 全 2 件完了)
