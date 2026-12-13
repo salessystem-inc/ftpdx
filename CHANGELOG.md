@@ -1,3 +1,21 @@
+## [v1.2.8] - 2026-12-13 (v1.2.7 徹底レビュー P1 2件＋P2 2件＋実関数結合テスト拡充: バックアップ要否 3 状態化＆SchemaVersion 5 移行、自動復旧再取得の 3 状態判定＆SHA-256 不一致時旧版保護、新規アップロードの不要な保留解消、メタデータ取得 4 状態分離＆非対応警告表示)
+
+### Security & Critical Fixes (P1: 全 2 件完了)
+- **【P1-01】旧バージョンからの復旧ジャーナル移行時にバックアップ保護が無効化される問題を解消 (`src/FTPDX.Core/UploadRecoveryJournal.cs`, `src/FTPDX.Core/FtpTransferEngine.cs`)**:
+  - PC 側バックアップ要否を 3 状態列挙型 **`LocalBackupRequirement`（`Unknown` / `NotRequired` / `Required`）** へ拡張し、永続復旧ジャーナルを **SchemaVersion 5** へ更新（v1.2.7 の `SchemaVersion 4` 向けに固定 DTO `UploadJournalEntryV4` を追加し、V2 / V3 / V4 / 旧配列すべてを厳密 SHA-256 検証のうえ無損失移行）。
+  - `SchemaVersion <= 3` および旧配列から移行された未解決エントリは一律 **`Unknown`** として扱い、自動復旧時にサーバー上の旧退避ファイルを自動削除せず `ManualReviewRequired` で旧版保全を最優先。
+- **【P1-02】自動復旧でサーバー旧版の SHA-256 が元の期待値と一致しない場合でも「復元成功」として処理されていた問題を修正 (`src/FTPDX.Core/FtpTransferEngine.cs`)**:
+  - `LocalBackupRecoveryStatus`（`MatchedOriginal` / `PreservedDifferentVersion` / `Failed`）および `LocalBackupRecoveryResult` を新設。
+  - `TryRecoverLocalBackupFromServerOldDuringAutoRecoveryAsync()` でダウンロードした旧版の SHA-256（またはサイズ）が元の期待値と一致しない場合は、`.different_version_...` として別名保全しつつも **元の期待 `LocalBackupSha256`・パス・サイズを上書きせず** `PreservedDifferentVersion` を返却。`RecoverSinglePendingUploadCoreAsync` は `MatchedOriginal` かつ健全性検証成功時のみ旧退避ファイル削除を許可し、別版時はサーバー旧版も削除せず `ManualReviewRequired` で保護。
+
+### Fixed & Improved (P2: 全 2 件完了 ＋ テスト強化)
+- **【P2-01】PC バックアップ有効時の新規アップロードで存在しない旧版のバックアップを要求する問題を解消 (`src/FTPDX.Core/FtpTransferEngine.cs`)**:
+  - 「バックアップ機能が有効であること」と「対象ファイルに退避すべき既存ファイルが存在すること」を分離。新規アップロードでは `LocalBackupRequirement.NotRequired` を永続化し、公開切替後に異常終了しても自動復旧が不要な `ManualReviewRequired` にならず正常完了するよう修正。
+- **【P2-02】メタデータ非対応サーバーと一時的な取得障害・不明状態を厳密分離し、非対応時は確認画面で明示警告を表示 (`RemoteStorageClients.cs`, `FtpTransferEngine.cs`, `MainForm.cs`, `src/FTPDX.Desktop/DesktopDialogs.cs`, `LocalizationManager.cs`, `lang/*.json`)**:
+  - 4 状態列挙型 **`RemoteMetadataProbeStatus`（`Succeeded` / `Unsupported` / `TransientError` / `Unknown`）** および `RemoteOverwriteMetadataSnapshot` を新設し、`IRemoteStorageClient` / `FtpRemoteStorageClient` に状態付きプローブメソッドを実装。
+  - サーバーが全メタデータに恒久非対応（`IsConfirmedMetadataUnsupported`）な場合に限り、WinForms・Avalonia 双方の上書き確認ダイアログへ警告文（`overwrite.no_metadata_warn`）を表示したうえで同一試行の明示承認を許可。一時障害（`450`/`421`/タイムアウト等）や `Unknown` 時は絶対に安全確認を緩和せず再試行／再確認へ接続。
+- **【自動回帰テスト拡充・実関数結合検証】外部 `lang/*.json` の存在を必須検証へ厳格化し、実関数 `TryRecoverLocalBackupFromServerOldDuringAutoRecoveryAsync` を直接検証する結合テスト（SHA-256 一致・不一致別版保全・破損失敗）、旧形式移行 `Unknown` 保護、新規アップロード自動復旧、4 状態メタデータ判定、および SchemaVersion 4→5 移行の 5 件の `[Fact]` テストを追加（計 532 実行ケース：3 OS Core 495 ケース ＋ Windows 37 ケース）**。
+
 ## [v1.2.7] - 2026-12-13 (v1.2.6 徹底レビュー P1 1件＋P2 1件＋辞書全項目検証拡充: 異常終了後の自動復旧への PC 側バックアップ健全性確認引き継ぎ・SchemaVersion 4 無損失移行、メタデータ非対応サーバー互換性改善、日英全 515 項目辞書自動回帰テスト化)
 
 ### Security & Critical Fixes (P1: 全 1 件完了)

@@ -461,6 +461,10 @@ internal static class DesktopDialogs
         content.Children.Add(new TextBlock { Text = T("overwrite.remote_path", info.RemotePath), TextWrapping = TextWrapping.Wrap });
         content.Children.Add(new TextBlock { Text = T("overwrite.local_info", ThemePalette.FormatBytes(info.LocalSize), info.LocalModified.ToString("yyyy-MM-dd HH:mm:ss")), Foreground = theme.TextSecondary });
         content.Children.Add(new TextBlock { Text = T("overwrite.remote_info", remSizeText, remModText), Foreground = theme.TextSecondary });
+        if (info.MetadataUnavailableWarning)
+        {
+            content.Children.Add(new TextBlock { Text = T("overwrite.no_metadata_warn"), Foreground = theme.AccentWarning, FontSize = 11, TextWrapping = TextWrapping.Wrap });
+        }
         content.Children.Add(chkAlways);
         content.Children.Add(new TextBlock { Text = T("overwrite.always_hint"), FontSize = 11, Foreground = theme.TextSecondary, TextWrapping = TextWrapping.Wrap });
         root.Children.Add(content);

@@ -738,13 +738,68 @@ public enum UploadOverwriteDecision
     CancelTransfer
 }
 
+/// <summary>
+/// P2-02 (v1.2.8): リモートファイルのメタデータ（サイズ・更新日時・SHA-256）取得結果の 4 状態。
+/// サーバー非対応 (Unsupported) と一時的通信障害 (TransientError) および原因不明 (Unknown) を厳密区別する。
+/// </summary>
+public enum RemoteMetadataProbeStatus
+{
+    Succeeded = 0,
+    Unsupported = 1,
+    TransientError = 2,
+    Unknown = 3
+}
+
+internal sealed record RemoteOverwriteMetadataSnapshot(
+    long Size,
+    RemoteMetadataProbeStatus SizeStatus,
+    DateTime ModifiedUtc,
+    RemoteMetadataProbeStatus ModifiedStatus,
+    string? Sha256,
+    RemoteMetadataProbeStatus Sha256Status)
+{
+    public bool HasAnyMetadata =>
+        SizeStatus == RemoteMetadataProbeStatus.Succeeded ||
+        ModifiedStatus == RemoteMetadataProbeStatus.Succeeded ||
+        Sha256Status == RemoteMetadataProbeStatus.Succeeded;
+
+    public bool IsConfirmedMetadataUnsupported =>
+        !HasAnyMetadata &&
+        SizeStatus == RemoteMetadataProbeStatus.Unsupported &&
+        ModifiedStatus == RemoteMetadataProbeStatus.Unsupported &&
+        Sha256Status == RemoteMetadataProbeStatus.Unsupported;
+
+    public bool HasTransientError =>
+        SizeStatus == RemoteMetadataProbeStatus.TransientError ||
+        ModifiedStatus == RemoteMetadataProbeStatus.TransientError ||
+        Sha256Status == RemoteMetadataProbeStatus.TransientError;
+}
+
+/// <summary>
+/// P1-02 (v1.2.8): 自動復旧時のサーバー旧版からの PC バックアップ再取得結果の 3 状態。
+/// </summary>
+internal enum LocalBackupRecoveryStatus
+{
+    MatchedOriginal = 0,
+    PreservedDifferentVersion = 1,
+    Failed = 2
+}
+
+internal sealed record LocalBackupRecoveryResult(
+    LocalBackupRecoveryStatus Status,
+    string PreservedLocalPath = "",
+    string ActualSha256 = "",
+    long ActualSize = -1,
+    string Detail = "");
+
 public record UploadOverwritePromptInfo(
     string RemotePath,
     string LocalPath,
     long LocalSize,
     DateTime LocalModified,
     long RemoteSize,
-    DateTime RemoteModified);
+    DateTime RemoteModified,
+    bool MetadataUnavailableWarning = false);
 
 public sealed class UploadOverwritePolicy
 {
@@ -5765,16 +5820,20 @@ public class FtpTransferEngine : IAsyncDisposable
         public required Func<string, string, CancellationToken, Task> RenameAsync { get; init; }
         public required Func<string, string, bool, CancellationToken, Task> EnsureRemoteFileDeletedStrictAsync { get; init; }
         public Func<UploadJournalEntry, bool>? VerifyLocalBackupIntact { get; init; }
-        public Func<UploadJournalEntry, CancellationToken, Task<bool>>? TryRecoverLocalBackupFromOldAsync { get; init; }
+        public Func<UploadJournalEntry, CancellationToken, Task<LocalBackupRecoveryResult>>? TryRecoverLocalBackupFromOldAsync { get; init; }
     }
 
     /// <summary>
-    /// P1-01 (v1.2.7): 永続復旧ジャーナルに記録された PC 側自動バックアップの健全性（存在・読取・サイズ・SHA-256 一致）を
-    /// 通常アップロード時と同じ基準 (IsExistingLocalBackupFileIntact) で厳密検証する。
+    /// P1-01 (v1.2.7 / v1.2.8): 永続復旧ジャーナルに記録された PC 側自動バックアップの健全性を 3 状態基準で厳密検証する。
+    /// ・NotRequired: バックアップ不要のため true。
+    /// ・Unknown: 旧形式移行等で要否不明のため false（旧版保全優先）。
+    /// ・Required: 実ファイルの存在・読取・サイズ・SHA-256 一致を IsExistingLocalBackupFileIntact で検証。
     /// </summary>
     internal static bool IsJournalLocalBackupIntact(UploadJournalEntry entry)
     {
-        if (entry == null || !entry.LocalBackupRequired) return true;
+        if (entry == null) return true;
+        if (entry.LocalBackupRequirement == LocalBackupRequirement.NotRequired) return true;
+        if (entry.LocalBackupRequirement == LocalBackupRequirement.Unknown) return false;
         if (string.IsNullOrWhiteSpace(entry.LocalBackupPath) || string.IsNullOrWhiteSpace(entry.LocalBackupSha256))
         {
             return false;
@@ -5954,7 +6013,7 @@ public class FtpTransferEngine : IAsyncDisposable
 
                     mainStateConfirmed = true;
                     bool CheckRecoveryLocalBackupIntact()
-                        => !entry.LocalBackupRequired ||
+                        => entry.LocalBackupRequirement == LocalBackupRequirement.NotRequired ||
                            (ops.VerifyLocalBackupIntact != null
                                ? ops.VerifyLocalBackupIntact(entry)
                                : IsJournalLocalBackupIntact(entry));
@@ -5963,17 +6022,30 @@ public class FtpTransferEngine : IAsyncDisposable
                     {
                         bool isInternalOldTemp = IsManagedInternalOldTempPath(entry.RemotePath, entry.OldRemotePath);
 
-                        // P1-01 (v1.2.7): PC 側バックアップ必須のアップロードが異常終了した場合、
-                        // 自動復旧でも通常転送と同一基準で PC 側控えの SHA-256 整合を検証する。
-                        // 消失・改変・未記録ならサーバー上の旧版から再取得を試み、確定できない場合は旧版を絶対に削除せず ManualReviewRequired で保護する。
-                        if (entry.LocalBackupRequired && !CheckRecoveryLocalBackupIntact())
+                        // P1-01 (v1.2.8): 旧形式からの移行等でバックアップ要否が Unknown の場合は、
+                        // 「不要」と断定せず旧版保全を最優先して手動確認待ちへ保護する。
+                        if (entry.LocalBackupRequirement == LocalBackupRequirement.Unknown)
                         {
-                            bool recoveredLocal = false;
+                            entry.State = UploadJournalState.ManualReviewRequired;
+                            entry.Note = isInternalOldTemp
+                                ? $"旧形式からの移行等により PC 側バックアップ要否を確定できないため、サーバー上の旧退避ファイル ({entry.OldRemotePath}) を削除せず保護しました。「コマンド → 復旧保留の確認・解決...」から確認・保存してください。"
+                                : $"サーバー側旧ファイル ({entry.OldRemotePath}) は保持されていますが、PC 側バックアップ要否を確定できないため手動確認待ちとしました。";
+                            UploadRecoveryJournal.UpsertStrict(entry);
+                            log($"[自動復旧保留・要否不明保護] {entry.RemotePath}: {entry.Note}");
+                            return false;
+                        }
+
+                        // P1-01 / P1-02 (v1.2.7 / v1.2.8): PC 側バックアップ必須 (Required) の場合は、
+                        // 元の期待 SHA-256 と完全一致する復元 (MatchedOriginal) を確認できた場合のみ旧退避ファイルの削除を許可する。
+                        // 別版 (PreservedDifferentVersion) または失敗 (Failed) は元の期待ハッシュを保持したままサーバー旧版を保護する。
+                        if (entry.LocalBackupRequirement == LocalBackupRequirement.Required && !CheckRecoveryLocalBackupIntact())
+                        {
+                            LocalBackupRecoveryResult recoverRes = new(LocalBackupRecoveryStatus.Failed);
                             if (ops.TryRecoverLocalBackupFromOldAsync != null)
                             {
                                 try
                                 {
-                                    recoveredLocal = await ops.TryRecoverLocalBackupFromOldAsync(entry, ct) && CheckRecoveryLocalBackupIntact();
+                                    recoverRes = await ops.TryRecoverLocalBackupFromOldAsync(entry, ct);
                                 }
                                 catch (OperationCanceledException) when (ct.IsCancellationRequested)
                                 {
@@ -5982,16 +6054,30 @@ public class FtpTransferEngine : IAsyncDisposable
                                 catch (Exception rbEx)
                                 {
                                     log($"[自動復旧・PCバックアップ再取得失敗] {entry.RemotePath}: {rbEx.Message}");
-                                    recoveredLocal = false;
+                                    recoverRes = new(LocalBackupRecoveryStatus.Failed, Detail: rbEx.Message);
                                 }
                             }
 
-                            if (!recoveredLocal)
+                            bool matchedAndIntact =
+                                recoverRes.Status == LocalBackupRecoveryStatus.MatchedOriginal &&
+                                CheckRecoveryLocalBackupIntact();
+
+                            if (!matchedAndIntact)
                             {
                                 entry.State = UploadJournalState.ManualReviewRequired;
-                                entry.Note = isInternalOldTemp
-                                    ? $"自動復旧時に PC 側バックアップの健全性（ファイル存在・SHA-256 一致）を確認できなかったため、サーバー上の旧退避ファイル ({entry.OldRemotePath}) を削除せず保護しました。「コマンド → 復旧保留の確認・解決...」から確認・保存してください。"
-                                    : $"サーバー側旧ファイル ({entry.OldRemotePath}) は保持されていますが、自動復旧時に PC 側バックアップの健全性を確認できなかったため手動確認待ちとしました。";
+                                if (recoverRes.Status == LocalBackupRecoveryStatus.PreservedDifferentVersion)
+                                {
+                                    entry.Note =
+                                        $"サーバー旧版 ({entry.OldRemotePath}) を別名 ({recoverRes.PreservedLocalPath}) へ保全しましたが、" +
+                                        $"元の期待 SHA-256 と一致しなかったため正常復元とみなさず、サーバー上の旧版 ({entry.OldRemotePath}) も削除せず保護しました。" +
+                                        "「コマンド → 復旧保留の確認・解決...」から内容を確認してください。";
+                                }
+                                else
+                                {
+                                    entry.Note = isInternalOldTemp
+                                        ? $"自動復旧時に PC 側バックアップの健全性（ファイル存在・SHA-256 一致）を確認できなかったため、サーバー上の旧退避ファイル ({entry.OldRemotePath}) を削除せず保護しました。「コマンド → 復旧保留の確認・解決...」から確認・保存してください。"
+                                        : $"サーバー側旧ファイル ({entry.OldRemotePath}) は保持されていますが、自動復旧時に PC 側バックアップの健全性を確認できなかったため手動確認待ちとしました。";
+                                }
                                 UploadRecoveryJournal.UpsertStrict(entry);
                                 log($"[自動復旧保留・旧版保護] {entry.RemotePath}: {entry.Note}");
                                 return false;
@@ -6025,12 +6111,20 @@ public class FtpTransferEngine : IAsyncDisposable
                     }
                     else
                     {
-                        if (entry.LocalBackupRequired && !CheckRecoveryLocalBackupIntact())
+                        if (entry.LocalBackupRequirement == LocalBackupRequirement.Required && !CheckRecoveryLocalBackupIntact())
                         {
                             entry.State = UploadJournalState.ManualReviewRequired;
                             entry.Note = "切替済みですが、サーバー上に旧退避ファイルが残っておらず PC 側バックアップの健全性（存在・SHA-256 一致）も確認できなかったため手動確認待ちとして通知しました。";
                             UploadRecoveryJournal.UpsertStrict(entry);
                             log($"[自動復旧保留・バックアップ要確認] {entry.RemotePath}: {entry.Note}");
+                            return false;
+                        }
+                        if (entry.LocalBackupRequirement == LocalBackupRequirement.Unknown && entry.OriginalSize >= 0)
+                        {
+                            entry.State = UploadJournalState.ManualReviewRequired;
+                            entry.Note = "旧形式からの移行エントリ（既存ファイルあり）でサーバー上に旧退避ファイルが残っておらず、PC 側バックアップ要否を確認できないため手動確認待ちとして保護しました。";
+                            UploadRecoveryJournal.UpsertStrict(entry);
+                            log($"[自動復旧保留・要否不明通知] {entry.RemotePath}: {entry.Note}");
                             return false;
                         }
                         oldStateResolved = true;
@@ -6178,26 +6272,26 @@ public class FtpTransferEngine : IAsyncDisposable
     /// 保存先ディレクトリが不明・リパースポイント検出・サイズ不一致等の場合は一切上書きせず false を返し、
     /// 呼び出し元でサーバー上の旧版を ManualReviewRequired として保護する。
     /// </summary>
-    internal static async Task<bool> TryRecoverLocalBackupFromServerOldDuringAutoRecoveryAsync(
+    internal static async Task<LocalBackupRecoveryResult> TryRecoverLocalBackupFromServerOldDuringAutoRecoveryAsync(
         IRemoteStorageClient client,
         FtpConnectionInfo info,
         UploadJournalEntry entry,
         Action<string> log,
         CancellationToken ct)
     {
-        if (entry == null || !entry.LocalBackupRequired || string.IsNullOrWhiteSpace(entry.OldRemotePath))
+        if (entry == null || entry.LocalBackupRequirement != LocalBackupRequirement.Required || string.IsNullOrWhiteSpace(entry.OldRemotePath))
         {
-            return false;
+            return new LocalBackupRecoveryResult(LocalBackupRecoveryStatus.Failed, Detail: "バックアップ再取得の前提条件を満たしていません。");
         }
         if (string.IsNullOrWhiteSpace(entry.LocalBackupPath))
         {
-            return false;
+            return new LocalBackupRecoveryResult(LocalBackupRecoveryStatus.Failed, Detail: "PC 側バックアップ保存先パスが記録されていません。");
         }
 
         string? backupDir = Path.GetDirectoryName(entry.LocalBackupPath);
         if (string.IsNullOrWhiteSpace(backupDir))
         {
-            return false;
+            return new LocalBackupRecoveryResult(LocalBackupRecoveryStatus.Failed, Detail: "PC 側バックアップ保存先フォルダを特定できません。");
         }
 
         string tmpPath = "";
@@ -6208,7 +6302,7 @@ public class FtpTransferEngine : IAsyncDisposable
 
             string fileName = Path.GetFileName(entry.LocalBackupPath);
             if (string.IsNullOrWhiteSpace(fileName)) fileName = "recovered_old.bin";
-            string destPath = Path.Combine(backupDir, $"{fileName}.recovered_{DateTime.Now:yyyyMMdd_HHmmss_fff}");
+            string stamp = DateTime.Now.ToString("yyyyMMdd_HHmmss_fff");
             tmpPath = Path.Combine(backupDir, $".ftpdx_autorec_bk_{Guid.NewGuid():N}.tmp");
 
             string oldClientPath = ResolveClientPathOrThrow(info, entry.OldRemotePath);
@@ -6216,39 +6310,62 @@ public class FtpTransferEngine : IAsyncDisposable
             if (st != FtpStatus.Success || !File.Exists(tmpPath))
             {
                 TryDeleteFile(tmpPath);
-                return false;
+                return new LocalBackupRecoveryResult(LocalBackupRecoveryStatus.Failed, Detail: $"サーバー旧版のダウンロードに失敗しました ({st})。");
             }
 
             long downloadedSz = new FileInfo(tmpPath).Length;
             long expectedSz = entry.LocalBackupSize >= 0 ? entry.LocalBackupSize : entry.OriginalSize;
-            if (expectedSz >= 0 && downloadedSz != expectedSz)
-            {
-                TryDeleteFile(tmpPath);
-                return false;
-            }
-
             string sha = ComputeFileSha256Strict(tmpPath);
-            if (!string.IsNullOrWhiteSpace(entry.LocalBackupSha256) &&
-                !string.Equals(sha, entry.LocalBackupSha256.Trim(), StringComparison.OrdinalIgnoreCase))
+
+            bool hasExpectedSha = !string.IsNullOrWhiteSpace(entry.LocalBackupSha256);
+            bool matchesOriginalSha = hasExpectedSha &&
+                                      string.Equals(sha, entry.LocalBackupSha256.Trim(), StringComparison.OrdinalIgnoreCase);
+            bool matchesExpectedSize = expectedSz < 0 || downloadedSz == expectedSz;
+
+            // P1-02 (v1.2.8): 元の期待 SHA-256 または期待サイズと一致しない場合は「復元成功」とみなさず、
+            // 元の期待ハッシュ・パス・サイズを一切上書きしないまま別名ファイルとして保全し、PreservedDifferentVersion を返す。
+            if (!matchesOriginalSha || !matchesExpectedSize)
             {
-                log($"[自動復旧・PCバックアップ再取得] サーバー旧版 ({entry.OldRemotePath}) の内容ハッシュが前回記録と異なるため別名で保全しました (SHA-256={sha[..12]}...): {destPath}");
+                string diffDest = Path.Combine(backupDir, $"{fileName}.different_version_{stamp}");
+                ValidateNoReparsePointFromRoot(backupDir);
+                File.Move(tmpPath, diffDest, overwrite: true);
+                string persistedDiffSha = ComputeFileSha256Strict(diffDest);
+                if (!string.Equals(persistedDiffSha, sha, StringComparison.OrdinalIgnoreCase))
+                {
+                    TryDeleteFile(diffDest);
+                    return new LocalBackupRecoveryResult(LocalBackupRecoveryStatus.Failed, Detail: "別版保全ファイルの SHA-256 再検証に失敗しました。");
+                }
+
+                string expectedDesc = hasExpectedSha ? entry.LocalBackupSha256[..Math.Min(12, entry.LocalBackupSha256.Length)] : "(未記録)";
+                string detail = $"サーバー旧版 ({entry.OldRemotePath}) の SHA-256 ({persistedDiffSha[..12]}..., {downloadedSz:N0} B) が元の期待値 ({expectedDesc}..., {expectedSz} B) と一致しなかったため別名で保全しました: {diffDest}";
+                log($"[自動復旧・別版保全・要手動確認] {detail}");
+                return new LocalBackupRecoveryResult(
+                    LocalBackupRecoveryStatus.PreservedDifferentVersion,
+                    PreservedLocalPath: diffDest,
+                    ActualSha256: persistedDiffSha,
+                    ActualSize: downloadedSz,
+                    Detail: detail);
             }
 
+            string destPath = Path.Combine(backupDir, $"{fileName}.recovered_{stamp}");
             ValidateNoReparsePointFromRoot(backupDir);
             File.Move(tmpPath, destPath, overwrite: true);
             string persistedSha = ComputeFileSha256Strict(destPath);
-            if (!string.Equals(persistedSha, sha, StringComparison.OrdinalIgnoreCase))
+            if (!string.Equals(persistedSha, entry.LocalBackupSha256.Trim(), StringComparison.OrdinalIgnoreCase))
             {
                 TryDeleteFile(destPath);
-                return false;
+                return new LocalBackupRecoveryResult(LocalBackupRecoveryStatus.Failed, Detail: "復元後ファイルの SHA-256 再検証に失敗しました。");
             }
 
             entry.LocalBackupPath = destPath;
-            entry.LocalBackupSha256 = persistedSha;
             entry.LocalBackupSize = downloadedSz;
             UploadRecoveryJournal.UpsertStrict(entry);
-            log($"[自動復旧・PCバックアップ再取得完了] サーバー旧版 ({entry.OldRemotePath}) から PC バックアップを復元しました ({downloadedSz:N0} B): {destPath}");
-            return true;
+            log($"[自動復旧・PCバックアップ再取得完了] サーバー旧版 ({entry.OldRemotePath}) から元の SHA-256 一致を確認して復元しました ({downloadedSz:N0} B): {destPath}");
+            return new LocalBackupRecoveryResult(
+                LocalBackupRecoveryStatus.MatchedOriginal,
+                PreservedLocalPath: destPath,
+                ActualSha256: persistedSha,
+                ActualSize: downloadedSz);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
@@ -6259,7 +6376,7 @@ public class FtpTransferEngine : IAsyncDisposable
         {
             TryDeleteFile(tmpPath);
             log($"[自動復旧・PCバックアップ再取得エラー] {entry.RemotePath}: {ex.Message}");
-            return false;
+            return new LocalBackupRecoveryResult(LocalBackupRecoveryStatus.Failed, Detail: ex.Message);
         }
     }
 
@@ -6342,7 +6459,7 @@ public class FtpTransferEngine : IAsyncDisposable
                                 desc,
                                 token,
                                 isManagedInternalTempFile: isInternal,
-                                verifyPreDeleteCondition: (entry.LocalBackupRequired && string.Equals(path, entry.OldRemotePath, StringComparison.Ordinal))
+                                verifyPreDeleteCondition: (entry.LocalBackupRequirement != LocalBackupRequirement.NotRequired && string.Equals(path, entry.OldRemotePath, StringComparison.Ordinal))
                                     ? () => IsJournalLocalBackupIntact(entry)
                                     : null),
                         VerifyLocalBackupIntact = IsJournalLocalBackupIntact,
@@ -12324,7 +12441,7 @@ public class FtpTransferEngine : IAsyncDisposable
         public Func<long, CancellationToken, Task<(RemoteFileExistence Existence, long VerifiedSize)>>? EnsureBackupMatchesSizeBeforeStagingAsync { get; init; }
         public Func<string, long, CancellationToken, Task>? BackupStagedOldBeforeFinalSwapAsync { get; init; }
         public Func<bool>? VerifyLocalBackupStillIntactBeforeSwap { get; init; }
-        public Func<(bool Required, string BackupLocalPath, string Sha256, long Size)>? GetCurrentLocalBackupMetadata { get; init; }
+        public Func<(LocalBackupRequirement Requirement, string BackupLocalPath, string Sha256, long Size)>? GetCurrentLocalBackupMetadata { get; init; }
         public Func<string, CancellationToken, Task<long>>? VerifyPublishedMainSizeAsync { get; init; }
         public Func<string, string, long, CancellationToken, Task<bool?>>? VerifyPublishedMatchesLocalPrefixAsync { get; init; }
         public Func<CancellationToken, Task<bool>>? VerifyApprovedExistingVersionStillMatchesAsync { get; init; }
@@ -12432,7 +12549,7 @@ public class FtpTransferEngine : IAsyncDisposable
         Func<IRemoteStorageClient, string, long, CancellationToken, Task>? backupStagedOldBeforeFinalSwapAsync = null,
         Func<bool>? verifyLocalBackupStillIntactBeforeSwap = null,
         Func<IRemoteStorageClient, CancellationToken, Task<bool>>? verifyApprovedExistingVersionStillMatchesAsync = null,
-        Func<(bool Required, string BackupLocalPath, string Sha256, long Size)>? getCurrentLocalBackupMetadata = null)
+        Func<(LocalBackupRequirement Requirement, string BackupLocalPath, string Sha256, long Size)>? getCurrentLocalBackupMetadata = null)
     {
         var ops = new SafeUploadRemoteOps
         {
@@ -12695,23 +12812,31 @@ public class FtpTransferEngine : IAsyncDisposable
             State = UploadJournalState.TempUploadPending
         };
 
-        void SyncLocalBackupMetadataToJournal()
+        void SyncLocalBackupMetadataToJournal(bool existingFileStaged = false)
         {
             if (ops.GetCurrentLocalBackupMetadata != null)
             {
                 var (req, bkPath, bkSha, bkSz) = ops.GetCurrentLocalBackupMetadata();
-                journal.LocalBackupRequired = req;
+                // P2-01 (v1.2.8): バックアップ有効でも新規アップロード（既存ファイル未退避かつ既存スナップショットなし）は
+                // NotRequired のまま保持し、既存ファイルを退避 (existingFileStaged == true) した場合のみ Required へ昇格する。
+                journal.LocalBackupRequirement = (existingFileStaged && ops.BackupStagedOldBeforeFinalSwapAsync != null)
+                    ? LocalBackupRequirement.Required
+                    : req;
                 journal.LocalBackupPath = bkPath ?? "";
                 journal.LocalBackupSha256 = bkSha ?? "";
                 journal.LocalBackupSize = bkSz;
             }
-            else if (ops.BackupStagedOldBeforeFinalSwapAsync != null)
+            else if (existingFileStaged && ops.BackupStagedOldBeforeFinalSwapAsync != null)
             {
-                journal.LocalBackupRequired = true;
+                journal.LocalBackupRequirement = LocalBackupRequirement.Required;
+            }
+            else
+            {
+                journal.LocalBackupRequirement = LocalBackupRequirement.NotRequired;
             }
         }
 
-        SyncLocalBackupMetadataToJournal();
+        SyncLocalBackupMetadataToJournal(existingFileStaged: false);
         UploadRecoveryJournal.RegisterNewStrict(journal);
         bool needsTempCleanup = true;
         bool journalRemoved = false;
@@ -12955,8 +13080,18 @@ public class FtpTransferEngine : IAsyncDisposable
 
             if (directRenameSucceeded)
             {
-                // P2-06 (v1.2.6): 公開切替自体は既に完了しているため即座に Swapped を記録し、
-                // 公開後確認中のキャンセルを「未公開の中断」と明確に区別する。
+                // P2-06 (v1.2.6) / P2-01 (v1.2.8): 新規アップロードの直接切替では退避すべき旧版が存在しないため NotRequired を確定してから Swapped を記録する
+                if (preDirectMainEx == RemoteFileExistence.NotFound)
+                {
+                    journal.LocalBackupRequirement = LocalBackupRequirement.NotRequired;
+                    journal.LocalBackupPath = "";
+                    journal.LocalBackupSha256 = "";
+                    journal.LocalBackupSize = -1;
+                }
+                else
+                {
+                    SyncLocalBackupMetadataToJournal(existingFileStaged: false);
+                }
                 journal.State = UploadJournalState.Swapped;
                 UploadRecoveryJournal.UpsertStrict(journal);
 
@@ -13403,14 +13538,14 @@ public class FtpTransferEngine : IAsyncDisposable
                             }
                         }
 
-                        SyncLocalBackupMetadataToJournal();
+                        SyncLocalBackupMetadataToJournal(existingFileStaged: stagedOldConfirmed);
                         journal.State = UploadJournalState.OldStagedConfirmed;
                         UploadRecoveryJournal.UpsertStrict(journal);
 
                         if (stagedOldConfirmed && ops.BackupStagedOldBeforeFinalSwapAsync != null)
                         {
                             await ops.BackupStagedOldBeforeFinalSwapAsync(oldRemote, curOrig, ct);
-                            SyncLocalBackupMetadataToJournal();
+                            SyncLocalBackupMetadataToJournal(existingFileStaged: true);
                             UploadRecoveryJournal.UpsertStrict(journal);
                         }
                         }
@@ -13515,8 +13650,8 @@ public class FtpTransferEngine : IAsyncDisposable
                     }
                 }
 
-                // P2-06 (v1.2.6) / P1-01 (v1.2.7): 最終リネーム直後に最新の PC バックアップ情報ごと Swapped を永続記録する
-                SyncLocalBackupMetadataToJournal();
+                // P2-06 (v1.2.6) / P1-01 (v1.2.7) / P2-01 (v1.2.8): 最終リネーム直後に最新の PC バックアップ情報ごと Swapped を永続記録する
+                SyncLocalBackupMetadataToJournal(existingFileStaged: stagedOldConfirmed);
                 journal.State = UploadJournalState.Swapped;
                 UploadRecoveryJournal.UpsertStrict(journal);
 
@@ -13625,7 +13760,7 @@ public class FtpTransferEngine : IAsyncDisposable
                         try
                         {
                             await ops.BackupStagedOldBeforeFinalSwapAsync(oldRemote, journal.OriginalSize, CancellationToken.None);
-                            SyncLocalBackupMetadataToJournal();
+                            SyncLocalBackupMetadataToJournal(existingFileStaged: true);
                             UploadRecoveryJournal.UpsertStrict(journal);
                             recoveredLocalBackup = ops.VerifyLocalBackupStillIntactBeforeSwap();
                         }
@@ -14148,6 +14283,114 @@ public class FtpTransferEngine : IAsyncDisposable
     /// P1-03 (v1.2.5): 単発の上書き承認 (OverwriteOnce) が、自動再試行時点でも同じ版に対して有効かを判定する。
     /// ・承認時に表示したサイズまたは更新日時と現在値が異なる場合、あるいは現在メタデータを確認できない場合は false を返し再確認を強制する。
     /// </summary>
+    /// <summary>
+    /// P2-02 (v1.2.8): FTP の応答コードからメタデータ取得失敗の原因を
+    /// 「非対応 (Unsupported)」「一時障害 (TransientError)」「不明 (Unknown)」の 3 状態へ分類する。
+    /// </summary>
+    internal static RemoteMetadataProbeStatus ClassifyFtpReplyCodeForMetadataProbe(string? replyCode)
+    {
+        string code = (replyCode ?? "").Trim();
+        if (code is "500" or "501" or "502" or "504")
+        {
+            return RemoteMetadataProbeStatus.Unsupported;
+        }
+        if (code.StartsWith('4'))
+        {
+            return RemoteMetadataProbeStatus.TransientError;
+        }
+        return RemoteMetadataProbeStatus.Unknown;
+    }
+
+    /// <summary>
+    /// P2-02 (v1.2.8): メタデータ取得例外から「非対応」「一時障害」「不明」を厳密分類する。
+    /// </summary>
+    internal static RemoteMetadataProbeStatus ClassifyMetadataProbeException(Exception ex)
+    {
+        if (ex is NotSupportedException)
+        {
+            return RemoteMetadataProbeStatus.Unsupported;
+        }
+        var rej = FindRemoteProtocolRejectionException(ex);
+        if (rej != null)
+        {
+            return ClassifyFtpReplyCodeForMetadataProbe(rej.StatusCode);
+        }
+        var ftpEx = FindFtpCommandException(ex);
+        if (ftpEx != null)
+        {
+            return ClassifyFtpReplyCodeForMetadataProbe(ftpEx.CompletionCode);
+        }
+        if (ex is IOException or TimeoutException)
+        {
+            return RemoteMetadataProbeStatus.TransientError;
+        }
+        return RemoteMetadataProbeStatus.Unknown;
+    }
+
+    /// <summary>
+    /// P2-02 (v1.2.8): 構造化メタデータスナップショットに基づく単発上書き承認の一致判定。
+    /// ・サーバーが SIZE / MDTM / SHA-256 のすべてに恒久非対応 (IsConfirmedMetadataUnsupported) かつ
+    ///   利用者が「メタデータ確認不能」の警告を見て明示承認した同一試行直後に限り続行を許可する。
+    /// ・一時障害 (TransientError) や原因不明 (Unknown) の場合は絶対に安全確認を緩和せず false を返す。
+    /// ・自動再試行時 (isRetryAttempt == true) は SHA-256 一致がない限り必ず false を返し再確認を必須化する。
+    /// </summary>
+    internal static bool DoesSingleOverwriteApprovalStillMatch(
+        bool hasSingleApproval,
+        RemoteOverwriteMetadataSnapshot? approved,
+        RemoteOverwriteMetadataSnapshot? live,
+        bool isRetryAttempt,
+        bool userAcknowledgedMetadataUnsupported)
+    {
+        if (!hasSingleApproval || approved == null || live == null) return false;
+        if (approved.HasTransientError || live.HasTransientError) return false;
+
+        if (approved.Sha256Status == RemoteMetadataProbeStatus.Succeeded)
+        {
+            return live.Sha256Status == RemoteMetadataProbeStatus.Succeeded &&
+                   !string.IsNullOrWhiteSpace(approved.Sha256) &&
+                   !string.IsNullOrWhiteSpace(live.Sha256) &&
+                   string.Equals(approved.Sha256.Trim(), live.Sha256.Trim(), StringComparison.OrdinalIgnoreCase) &&
+                   (approved.SizeStatus != RemoteMetadataProbeStatus.Succeeded || (live.SizeStatus == RemoteMetadataProbeStatus.Succeeded && live.Size == approved.Size)) &&
+                   (approved.ModifiedStatus != RemoteMetadataProbeStatus.Succeeded || (live.ModifiedStatus == RemoteMetadataProbeStatus.Succeeded && live.ModifiedUtc == approved.ModifiedUtc));
+        }
+
+        if (isRetryAttempt)
+        {
+            return false;
+        }
+
+        if (!approved.HasAnyMetadata)
+        {
+            return userAcknowledgedMetadataUnsupported &&
+                   approved.IsConfirmedMetadataUnsupported &&
+                   live.IsConfirmedMetadataUnsupported;
+        }
+
+        if (approved.SizeStatus == RemoteMetadataProbeStatus.Succeeded &&
+            (live.SizeStatus != RemoteMetadataProbeStatus.Succeeded || live.Size != approved.Size))
+        {
+            return false;
+        }
+        if (approved.ModifiedStatus == RemoteMetadataProbeStatus.Succeeded &&
+            (live.ModifiedStatus != RemoteMetadataProbeStatus.Succeeded || live.ModifiedUtc != approved.ModifiedUtc))
+        {
+            return false;
+        }
+        if (approved.SizeStatus != RemoteMetadataProbeStatus.Succeeded && live.SizeStatus == RemoteMetadataProbeStatus.Succeeded)
+        {
+            return false;
+        }
+        if (approved.ModifiedStatus != RemoteMetadataProbeStatus.Succeeded && live.ModifiedStatus == RemoteMetadataProbeStatus.Succeeded)
+        {
+            return false;
+        }
+        if (live.Sha256Status == RemoteMetadataProbeStatus.Succeeded)
+        {
+            return false;
+        }
+        return true;
+    }
+
     internal static bool DoesSingleOverwriteApprovalStillMatch(
         bool hasSingleApproval,
         long approvedRemoteSize,
@@ -14924,44 +15167,52 @@ public class FtpTransferEngine : IAsyncDisposable
                     await WaitIfGloballyThrottledAsync(authErrorCts.Token);
 
                     bool wasSkipped = false;
-                    // P2-07 / P1-02 / P1-03 (v1.2.5 / v1.2.6): 単発の上書き承認は「承認時に画面へ表示した版 (サイズ・更新日時・SHA-256・試行回)」に厳密紐づけ、
-                    // 確認画面の表示中・最終照会中・自動再試行時に別版へ更新されていた場合は古い承認を無効化して再確認する。
+                    // P2-07 / P1-02 / P1-03 / P2-02 (v1.2.5〜v1.2.8): 単発の上書き承認は「承認時に画面へ表示した版 (構造化メタデータスナップショット・試行回・非対応明示確認)」に厳密紐づけ、
+                    // サーバー非対応 (Unsupported) と一時障害 (TransientError)・不明 (Unknown) を厳密区別する。
                     bool approvedForExistingOverwrite = false;
-                    long approvedRemoteSize = -1;
-                    DateTime approvedRemoteModUtc = DateTime.MinValue;
-                    string? approvedRemoteSha256 = null;
+                    RemoteOverwriteMetadataSnapshot? approvedMetadata = null;
+                    bool approvedWithNoMetadataWarning = false;
                     int approvedAttemptNumber = -1;
                     int currentUploadAttempt = 0;
                     void InvalidateSingleOverwriteApproval()
                     {
                         approvedForExistingOverwrite = false;
-                        approvedRemoteSize = -1;
-                        approvedRemoteModUtc = DateTime.MinValue;
-                        approvedRemoteSha256 = null;
+                        approvedMetadata = null;
+                        approvedWithNoMetadataWarning = false;
                         approvedAttemptNumber = -1;
                     }
                     long actualBytes = Math.Max(0, job.Size);
                     long reportedStreamBytes = 0;
 
-                    async Task<(long Size, DateTime ModUtc, string? Sha256)> ReadLiveOverwriteMetadataAsync(IRemoteStorageClient c, CancellationToken tok)
+                    async Task<RemoteOverwriteMetadataSnapshot> ReadLiveOverwriteMetadataAsync(IRemoteStorageClient c, CancellationToken tok)
                     {
-                        long sz = -1;
-                        DateTime mod = DateTime.MinValue;
-                        string? sha = null;
-                        try { sz = await c.GetFileSizeAsync(job.RemotePath, tok); } catch { }
-                        // P2-01 (v1.2.7): SIZE コマンド非対応の旧式 FTP サーバーでは、ディレクトリ一覧 (LIST/MLSD) 経由のサイズ取得へフォールバックする
-                        if (sz < 0)
+                        var (sz, szStatus) = await c.ProbeFileSizeWithStatusAsync(job.RemotePath, tok);
+                        // P2-01 (v1.2.7) / P2-02 (v1.2.8): SIZE 非対応の旧式 FTP サーバーでは、ディレクトリ一覧経由のサイズ取得へフォールバックする
+                        if (szStatus != RemoteMetadataProbeStatus.Succeeded)
                         {
                             try
                             {
                                 long listVerifiedSz = await TryGetVerifiedRemoteFileSizeAsync(c, job.RemotePath, tok);
-                                if (listVerifiedSz >= 0) sz = listVerifiedSz;
+                                if (listVerifiedSz >= 0)
+                                {
+                                    sz = listVerifiedSz;
+                                    szStatus = RemoteMetadataProbeStatus.Succeeded;
+                                }
                             }
-                            catch { }
+                            catch (OperationCanceledException) when (tok.IsCancellationRequested) { throw; }
+                            catch (Exception listEx)
+                            {
+                                var listSt = ClassifyMetadataProbeException(listEx);
+                                if (listSt == RemoteMetadataProbeStatus.TransientError)
+                                {
+                                    szStatus = RemoteMetadataProbeStatus.TransientError;
+                                }
+                            }
                         }
-                        try { mod = await c.GetModifiedTimeUtcAsync(job.RemotePath, tok); } catch { }
-                        try { sha = await c.TryGetRemoteFileSha256Async(job.RemotePath, tok); } catch { }
-                        return (sz, mod, sha);
+
+                        var (mod, modStatus) = await c.ProbeModifiedTimeUtcWithStatusAsync(job.RemotePath, tok);
+                        var (sha, shaStatus) = await c.ProbeRemoteFileSha256WithStatusAsync(job.RemotePath, tok);
+                        return new RemoteOverwriteMetadataSnapshot(sz, szStatus, mod, modStatus, sha, shaStatus);
                     }
 
                     async Task<bool> VerifyApprovedExistingVersionStillMatchesOnClientAsync(IRemoteStorageClient c, CancellationToken tok)
@@ -14970,20 +15221,20 @@ public class FtpTransferEngine : IAsyncDisposable
                         {
                             return true;
                         }
-                        if (!approvedForExistingOverwrite) return false;
+                        if (!approvedForExistingOverwrite || approvedMetadata == null) return false;
 
-                        var (liveSz, liveMod, liveSha) = await ReadLiveOverwriteMetadataAsync(c, tok);
+                        var liveMeta = await ReadLiveOverwriteMetadataAsync(c, tok);
+                        if (liveMeta.HasTransientError)
+                        {
+                            throw new IOException($"切替直前のリモートメタデータ確認中に一時的な通信障害が発生しました: {job.RemotePath}");
+                        }
                         bool isRetrySinceApproval = approvedAttemptNumber >= 0 && currentUploadAttempt > approvedAttemptNumber;
                         return DoesSingleOverwriteApprovalStillMatch(
                             approvedForExistingOverwrite,
-                            approvedRemoteSize,
-                            approvedRemoteModUtc,
-                            liveSz,
-                            liveMod,
-                            approvedRemoteSha256,
-                            liveSha,
+                            approvedMetadata,
+                            liveMeta,
                             isRetryAttempt: isRetrySinceApproval,
-                            allowWhenMetadataUnavailableOnSameAttempt: !isRetrySinceApproval);
+                            userAcknowledgedMetadataUnsupported: approvedWithNoMetadataWarning);
                     }
 
                     async Task<(bool Proceed, RemoteFileExistence ObservedExistence)> ConfirmOverwriteIfExistsAsync(IRemoteStorageClient c, CancellationToken tok)
@@ -15020,27 +15271,28 @@ public class FtpTransferEngine : IAsyncDisposable
                                 return (true, existence);
                             }
 
-                            var (remoteSize, remoteMod, remoteSha) = await ReadLiveOverwriteMetadataAsync(c, tok);
+                            var liveMeta = await ReadLiveOverwriteMetadataAsync(c, tok);
+                            // P2-02 (v1.2.8): 一時的な通信障害 (TransientError) でメタデータが取得できない場合は、
+                            // 非対応サーバー扱いへ緩和せずリトライ可能な IOException として再接続・再試行へ回す。
+                            if (liveMeta.HasTransientError && !liveMeta.HasAnyMetadata)
+                            {
+                                throw new IOException($"上書き確認用のリモートメタデータ取得で一時的な通信障害が発生しました: {job.RemotePath}");
+                            }
 
-                            if (approvedForExistingOverwrite)
+                            if (approvedForExistingOverwrite && approvedMetadata != null)
                             {
                                 bool isRetrySinceApproval = approvedAttemptNumber >= 0 && currentUploadAttempt > approvedAttemptNumber;
                                 if (DoesSingleOverwriteApprovalStillMatch(
                                         approvedForExistingOverwrite,
-                                        approvedRemoteSize,
-                                        approvedRemoteModUtc,
-                                        remoteSize,
-                                        remoteMod,
-                                        approvedRemoteSha256,
-                                        remoteSha,
+                                        approvedMetadata,
+                                        liveMeta,
                                         isRetryAttempt: isRetrySinceApproval,
-                                        allowWhenMetadataUnavailableOnSameAttempt: !isRetrySinceApproval))
+                                        userAcknowledgedMetadataUnsupported: approvedWithNoMetadataWarning))
                                 {
                                     return (true, existence);
                                 }
 
-                                // P1-03 (v1.2.5 / v1.2.6): 単発承認後に版が変化した、または自動再試行時に内容一致を証明できないため再確認する
-                                log($"[上書き再確認] 単発承認後の更新または再試行時の版確認が必要なため再確認します (承認時={approvedRemoteSize} B / 現在={remoteSize} B): {job.RemotePath}");
+                                log($"[上書き再確認] 単発承認後の更新または再試行時の版確認が必要なため再確認します (承認時={approvedMetadata.Size} B / 現在={liveMeta.Size} B): {job.RemotePath}");
                                 InvalidateSingleOverwriteApproval();
                             }
 
@@ -15050,14 +15302,16 @@ public class FtpTransferEngine : IAsyncDisposable
                                 return (false, existence);
                             }
 
+                            bool showNoMetadataWarning = liveMeta.IsConfirmedMetadataUnsupported;
                             var localInfo = new FileInfo(job.LocalPath);
                             var promptInfo = new UploadOverwritePromptInfo(
                                 RemotePath: job.RemotePath,
                                 LocalPath: job.LocalPath,
                                 LocalSize: localInfo.Length,
                                 LocalModified: localInfo.LastWriteTime,
-                                RemoteSize: remoteSize,
-                                RemoteModified: remoteMod);
+                                RemoteSize: liveMeta.Size,
+                                RemoteModified: liveMeta.ModifiedUtc,
+                                MetadataUnavailableWarning: showNoMetadataWarning);
 
                             UploadOverwriteDecision decision;
                             await overwritePromptLock.WaitAsync(tok);
@@ -15068,9 +15322,8 @@ public class FtpTransferEngine : IAsyncDisposable
                                 if (overwritePolicy.AlwaysOverwrite)
                                 {
                                     approvedForExistingOverwrite = true;
-                                    approvedRemoteSize = remoteSize;
-                                    approvedRemoteModUtc = remoteMod;
-                                    approvedRemoteSha256 = remoteSha;
+                                    approvedMetadata = liveMeta;
+                                    approvedWithNoMetadataWarning = showNoMetadataWarning;
                                     approvedAttemptNumber = currentUploadAttempt;
                                     return (true, existence);
                                 }
@@ -15086,9 +15339,8 @@ public class FtpTransferEngine : IAsyncDisposable
                                     overwritePolicy.AlwaysOverwrite = true;
                                     overwritePolicy.OnAlwaysOverwriteEnabled?.Invoke();
                                     approvedForExistingOverwrite = true;
-                                    approvedRemoteSize = remoteSize;
-                                    approvedRemoteModUtc = remoteMod;
-                                    approvedRemoteSha256 = remoteSha;
+                                    approvedMetadata = liveMeta;
+                                    approvedWithNoMetadataWarning = showNoMetadataWarning;
                                     approvedAttemptNumber = currentUploadAttempt;
                                     return (true, existence);
                                 }
@@ -15115,8 +15367,7 @@ public class FtpTransferEngine : IAsyncDisposable
                                 overwritePromptLock.Release();
                             }
 
-                            // P1-02 (v1.2.6): ユーザーが「上書き」を選んだ直後に、確認画面の表示中にサーバー側が
-                            // 別の版へ更新されていないかを即座に再検証し、変化していれば新しい情報で再確認する。
+                            // P1-02 (v1.2.6) / P2-02 (v1.2.8): ユーザーが「上書き」を選んだ直後にリモート状態を再検証する。
                             var postEx = await CheckRemoteFileExistsThreeStateAsync(c, job.RemotePath, tok);
                             if (postEx == RemoteFileExistence.DirectoryConflict)
                             {
@@ -15136,47 +15387,45 @@ public class FtpTransferEngine : IAsyncDisposable
                                 return (true, RemoteFileExistence.NotFound);
                             }
 
-                            var (postSize, postMod, postSha) = await ReadLiveOverwriteMetadataAsync(c, tok);
-                            bool metadataUnavailableBoth =
-                                remoteSize < 0 && remoteMod <= DateTime.MinValue && string.IsNullOrWhiteSpace(remoteSha) &&
-                                postSize < 0 && postMod <= DateTime.MinValue && string.IsNullOrWhiteSpace(postSha);
+                            var postMeta = await ReadLiveOverwriteMetadataAsync(c, tok);
+                            if (postMeta.HasTransientError)
+                            {
+                                throw new IOException($"上書き確認直後のメタデータ再検証で一時的な通信障害が発生しました: {job.RemotePath}");
+                            }
+
                             bool stillSameAfterPrompt = DoesSingleOverwriteApprovalStillMatch(
                                 hasSingleApproval: true,
-                                approvedRemoteSize: remoteSize,
-                                approvedRemoteModifiedUtc: remoteMod,
-                                liveRemoteSize: postSize,
-                                liveRemoteModifiedUtc: postMod,
-                                approvedRemoteSha256: remoteSha,
-                                liveRemoteSha256: postSha,
+                                approved: liveMeta,
+                                live: postMeta,
                                 isRetryAttempt: false,
-                                allowWhenMetadataUnavailableOnSameAttempt: true);
+                                userAcknowledgedMetadataUnsupported: showNoMetadataWarning);
                             if (stillSameAfterPrompt)
                             {
-                                if (metadataUnavailableBoth)
+                                if (showNoMetadataWarning && postMeta.IsConfirmedMetadataUnsupported)
                                 {
-                                    log($"[上書き承認・メタデータ非対応サーバー] サーバーがサイズ・更新日時・SHA-256 を提供しないため、今回の明示承認をそのまま適用します（自動再試行時は再確認します）: {job.RemotePath}");
+                                    log($"[上書き承認・メタデータ非対応サーバー] メタデータ非提供警告を確認のうえ明示承認されたため続行します（自動再試行時は再確認します）: {job.RemotePath}");
                                 }
                                 approvedForExistingOverwrite = true;
-                                approvedRemoteSize = postSize;
-                                approvedRemoteModUtc = postMod;
-                                approvedRemoteSha256 = postSha;
+                                approvedMetadata = postMeta;
+                                approvedWithNoMetadataWarning = showNoMetadataWarning;
                                 approvedAttemptNumber = currentUploadAttempt;
                                 return (true, RemoteFileExistence.Exists);
                             }
 
-                            bool metadataBecameUnreadable =
-                                (remoteSize >= 0 && postSize < 0) ||
-                                (remoteMod > DateTime.MinValue && postMod <= DateTime.MinValue) ||
-                                (!string.IsNullOrWhiteSpace(remoteSha) && string.IsNullOrWhiteSpace(postSha));
-                            if (metadataBecameUnreadable)
+                            if (!postMeta.HasAnyMetadata && !postMeta.IsConfirmedMetadataUnsupported)
+                            {
+                                lastMismatchStopReason = $"上書き確認直後にリモートメタデータの取得状態が不明となったため（非対応と確定できないため）、安全のため上書きを中止しました: {job.RemotePath}";
+                                log($"[上書き再確認・メタデータ状態不明] 承認後のメタデータ状態が不明 (Size={postMeta.SizeStatus}, Mod={postMeta.ModifiedStatus}, Sha={postMeta.Sha256Status}) のため再確認します: {job.RemotePath}");
+                            }
+                            else if (liveMeta.HasAnyMetadata && !postMeta.HasAnyMetadata)
                             {
                                 lastMismatchStopReason = $"上書き確認直後にリモートファイルのメタデータ（サイズ／更新日時／SHA-256）を取得できなくなり同一性を検証できないため、安全のため上書きを中止しました: {job.RemotePath}";
-                                log($"[上書き再確認・メタデータ取得不能] 承認後にメタデータを再取得できなかったため再確認します (表示時={remoteSize} B -> 現在={postSize} B): {job.RemotePath}");
+                                log($"[上書き再確認・メタデータ取得不能] 承認後にメタデータを再取得できなかったため再確認します (表示時={liveMeta.Size} B -> 現在={postMeta.Size} B): {job.RemotePath}");
                             }
                             else
                             {
-                                lastMismatchStopReason = $"上書き確認中にリモートファイルが継続的に更新されたため安全のため上書きを中止しました (確認時={remoteSize} B -> 現在={postSize} B): {job.RemotePath}";
-                                log($"[上書き再確認] 確認画面の表示中にリモートファイルが更新されたため再確認します (表示時={remoteSize} B -> 現在={postSize} B): {job.RemotePath}");
+                                lastMismatchStopReason = $"上書き確認中にリモートファイルが継続的に更新されたため安全のため上書きを中止しました (確認時={liveMeta.Size} B -> 現在={postMeta.Size} B): {job.RemotePath}";
+                                log($"[上書き再確認] 確認画面の表示中にリモートファイルが更新されたため再確認します (表示時={liveMeta.Size} B -> 現在={postMeta.Size} B): {job.RemotePath}");
                             }
                             InvalidateSingleOverwriteApproval();
                         }
@@ -15316,9 +15565,10 @@ public class FtpTransferEngine : IAsyncDisposable
                                                         backupSummary.Snapshots.TryGetValue(job.RemotePath, out var latestSnap) &&
                                                         latestSnap.RemoteExisted)
                                                     {
-                                                        return (true, latestSnap.BackupLocalPath ?? "", latestSnap.Sha256 ?? "", latestSnap.RemoteSize);
+                                                        return (LocalBackupRequirement.Required, latestSnap.BackupLocalPath ?? "", latestSnap.Sha256 ?? "", latestSnap.RemoteSize);
                                                     }
-                                                    return (true, "", "", -1L);
+                                                    // P2-01 (v1.2.8): 既存ファイルが存在しない新規アップロードではバックアップ不要 (NotRequired) を返す
+                                                    return (LocalBackupRequirement.NotRequired, "", "", -1L);
                                                 }
                                                 : null);
                                     }

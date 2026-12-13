@@ -579,6 +579,7 @@ public static class LocalizationManager
         ["overwrite.unknown"] = "不明",
         ["overwrite.always_check"] = "今後確認なしで上書きする",
         ["overwrite.always_hint"] = "※チェックを入れると以降の確認を省略します（メニュー「コマンド → アップロード時に上書き確認する」からいつでも元に戻せます）。",
+        ["overwrite.no_metadata_warn"] = "※ このサーバーはサイズ・更新日時・ハッシュの取得に対応していないため、確認画面の表示中や直前に発生した別更新を自動検知できません。内容を十分確認のうえ選択してください。",
         ["overwrite.btn_overwrite"] = "上書き",
         ["overwrite.btn_skip"] = "スキップ",
         ["overwrite.btn_skip_all"] = "すべてスキップ",
@@ -1098,6 +1099,7 @@ public static class LocalizationManager
         ["overwrite.unknown"] = "Unknown",
         ["overwrite.always_check"] = "Overwrite without asking in the future",
         ["overwrite.always_hint"] = "* When checked, future uploads will overwrite without prompting (you can re-enable confirmation anytime via Commands → Confirm Before Overwriting on Upload).",
+        ["overwrite.no_metadata_warn"] = "* This server does not provide file size, modified timestamp, or hash metadata, so concurrent updates during confirmation cannot be auto-detected. Verify carefully before proceeding.",
         ["overwrite.btn_overwrite"] = "Overwrite",
         ["overwrite.btn_skip"] = "Skip",
         ["overwrite.btn_skip_all"] = "Skip All",
@@ -1362,7 +1364,7 @@ public static class LocalizationManager
             Code = "xx-XX",
             Name = "Your Language Name",
             Author = "Your Name",
-            Version = "1.2.7",
+            Version = "1.2.8",
             Strings = new Dictionary<string, string>(baseDict, StringComparer.Ordinal)
         };
 

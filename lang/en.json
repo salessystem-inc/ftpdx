@@ -2,7 +2,7 @@
   "code": "en",
   "name": "English",
   "author": "salessystem-inc",
-  "version": "1.2.7",
+  "version": "1.2.8",
   "strings": {
     "app.title": "FTPDX {0} — Lightweight Resilient Parallel FTP/FTPS Client",
     "app.about_title": "About FTPDX",
@@ -518,6 +518,7 @@
     "chmod.unknown_enter_explicit": "Unknown (enter mode explicitly)",
     "msg.upload_confirm_same_dest_warn": "\n\n[Warning] {0} item(s) conflict on the same remote destination (only the first item will be uploaded; conflicting item(s) and their contents from other folders will NOT be uploaded and will be listed as failed):\n{1}",
     "msg.upload_conflict_adopted_tag": "[Adopted]",
-    "msg.upload_conflict_skipped_tag": "[Conflict - Skipped]"
+    "msg.upload_conflict_skipped_tag": "[Conflict - Skipped]",
+    "overwrite.no_metadata_warn": "* This server does not provide file size, modified timestamp, or hash metadata, so concurrent updates during confirmation cannot be auto-detected. Verify carefully before proceeding."
   }
 }

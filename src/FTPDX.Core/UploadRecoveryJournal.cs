@@ -167,12 +167,23 @@ internal sealed class UploadJournalEntryV3
 }
 
 /// <summary>
-/// 現行 SchemaVersion=4 (v1.2.7+) の復旧ジャーナルエントリ。
-/// ・PC 側自動バックアップの必須フラグ・保存先パス・SHA-256・サイズを永続保持し、
-///   異常終了後の再接続・自動復旧でも通常転送と同一のバックアップ健全性検証・旧版保護を一貫実行する。
-/// ・今後プロパティを追加する際は必ず CurrentSchemaVersion を上げ、旧バージョンの固定 DTO を残すこと。
+/// P1-01 / P2-01 (v1.2.8): 復旧ジャーナル上の PC 側バックアップ要否を表す 3 状態。
+/// ・Unknown: 旧形式 (SchemaVersion &lt;= 3 等) からの移行など要否を断定できない状態（旧版の保全を最優先し自動削除しない）。
+/// ・NotRequired: バックアップ機能無効、または上書きすべき既存ファイルが存在しない新規アップロード。
+/// ・Required: PC 側バックアップ有効かつ上書き対象ファイルが存在するアップロード（SHA-256 健全性を確認できるまで旧版削除禁止）。
 /// </summary>
-public sealed class UploadJournalEntry
+[JsonConverter(typeof(JsonStringEnumConverter))]
+public enum LocalBackupRequirement
+{
+    Unknown = 0,
+    NotRequired = 1,
+    Required = 2
+}
+
+/// <summary>
+/// P1-01 (v1.2.8): v1.2.7 SchemaVersion=4 専用の固定 DTO（当時の正確なプロパティ定義・順序で SHA-256 を検証して SchemaVersion=5 へ無損失移行するため）。
+/// </summary>
+internal sealed class UploadJournalEntryV4
 {
     public string Id { get; set; } = "";
     public string ResourceKey { get; set; } = "";
@@ -202,9 +213,52 @@ public sealed class UploadJournalEntry
     public long LocalBackupSize { get; set; } = -1;
 }
 
+/// <summary>
+/// 現行 SchemaVersion=5 (v1.2.8+) の復旧ジャーナルエントリ。
+/// ・PC 側自動バックアップ要否を 3 状態 (Unknown / NotRequired / Required) で永続保持し、
+///   旧形式移行時の誤解除や新規アップロード時の不要な保留を根絶する。
+/// ・今後プロパティを追加する際は必ず CurrentSchemaVersion を上げ、旧バージョンの固定 DTO を残すこと。
+/// </summary>
+public sealed class UploadJournalEntry
+{
+    public string Id { get; set; } = "";
+    public string ResourceKey { get; set; } = "";
+    public string SiteKey { get; set; } = "";
+    public string Host { get; set; } = "";
+    public int Port { get; set; }
+    public string User { get; set; } = "";
+    public string RemotePath { get; set; } = "";
+    public string SecondaryRemotePath { get; set; } = "";
+    public bool RemotePathIsDirectory { get; set; }
+    public string TempRemotePath { get; set; } = "";
+    public string OldRemotePath { get; set; } = "";
+    public string StagedCurrentMainRemotePath { get; set; } = "";
+    public List<string> StagedCurrentMainHistory { get; set; } = new();
+    public long OriginalSize { get; set; } = -1;
+    public long ExpectedNewSize { get; set; } = -1;
+    public UploadJournalState State { get; set; }
+    public string OwnerInstanceId { get; set; } = "";
+    public int OwnerProcessId { get; set; }
+    public long OwnerProcessStartUtcTicks { get; set; }
+    public string OwnerSessionId { get; set; } = "";
+    public string UpdatedAtUtc { get; set; } = "";
+    public string Note { get; set; } = "";
+    public LocalBackupRequirement LocalBackupRequirement { get; set; } = LocalBackupRequirement.NotRequired;
+    public string LocalBackupPath { get; set; } = "";
+    public string LocalBackupSha256 { get; set; } = "";
+    public long LocalBackupSize { get; set; } = -1;
+
+    [JsonIgnore]
+    public bool LocalBackupRequired
+    {
+        get => LocalBackupRequirement == LocalBackupRequirement.Required;
+        set => LocalBackupRequirement = value ? LocalBackupRequirement.Required : LocalBackupRequirement.NotRequired;
+    }
+}
+
 public sealed class UploadJournalDocument
 {
-    public const int CurrentSchemaVersion = 4;
+    public const int CurrentSchemaVersion = 5;
 
     public int SchemaVersion { get; set; } = CurrentSchemaVersion;
     public long Generation { get; set; }
@@ -1175,7 +1229,11 @@ internal static class UploadRecoveryJournal
         OwnerProcessStartUtcTicks = old.OwnerProcessStartUtcTicks,
         OwnerSessionId = old.OwnerSessionId,
         UpdatedAtUtc = old.UpdatedAtUtc,
-        Note = old.Note
+        Note = old.Note,
+        LocalBackupRequirement = LocalBackupRequirement.Unknown,
+        LocalBackupPath = "",
+        LocalBackupSha256 = "",
+        LocalBackupSize = -1
     };
 
     private static UploadJournalEntry ConvertV3ToCurrent(UploadJournalEntryV3 old) => new()
@@ -1202,10 +1260,46 @@ internal static class UploadRecoveryJournal
         OwnerSessionId = old.OwnerSessionId,
         UpdatedAtUtc = old.UpdatedAtUtc,
         Note = old.Note,
-        LocalBackupRequired = false,
+        // P1-01 (v1.2.8): SchemaVersion 3 以前は PC 側バックアップ要否を保持しないため、
+        // 「不要」と断定せず Unknown として旧版の保全を最優先する。
+        LocalBackupRequirement = LocalBackupRequirement.Unknown,
         LocalBackupPath = "",
         LocalBackupSha256 = "",
         LocalBackupSize = -1
+    };
+
+    private static UploadJournalEntry ConvertV4ToCurrent(UploadJournalEntryV4 old) => new()
+    {
+        Id = old.Id,
+        ResourceKey = old.ResourceKey,
+        SiteKey = old.SiteKey,
+        Host = old.Host,
+        Port = old.Port,
+        User = old.User,
+        RemotePath = old.RemotePath,
+        SecondaryRemotePath = old.SecondaryRemotePath,
+        RemotePathIsDirectory = old.RemotePathIsDirectory,
+        TempRemotePath = old.TempRemotePath,
+        OldRemotePath = old.OldRemotePath,
+        StagedCurrentMainRemotePath = old.StagedCurrentMainRemotePath ?? "",
+        StagedCurrentMainHistory = old.StagedCurrentMainHistory != null ? new List<string>(old.StagedCurrentMainHistory) : new List<string>(),
+        OriginalSize = old.OriginalSize,
+        ExpectedNewSize = old.ExpectedNewSize,
+        State = old.State,
+        OwnerInstanceId = old.OwnerInstanceId,
+        OwnerProcessId = old.OwnerProcessId,
+        OwnerProcessStartUtcTicks = old.OwnerProcessStartUtcTicks,
+        OwnerSessionId = old.OwnerSessionId,
+        UpdatedAtUtc = old.UpdatedAtUtc,
+        Note = old.Note,
+        LocalBackupRequirement = old.LocalBackupRequired
+            ? ((!string.IsNullOrWhiteSpace(old.LocalBackupPath) || !string.IsNullOrWhiteSpace(old.LocalBackupSha256))
+                ? LocalBackupRequirement.Required
+                : LocalBackupRequirement.Unknown)
+            : LocalBackupRequirement.NotRequired,
+        LocalBackupPath = old.LocalBackupPath ?? "",
+        LocalBackupSha256 = old.LocalBackupSha256 ?? "",
+        LocalBackupSize = old.LocalBackupSize
     };
 
     private static UploadJournalEntry ConvertV2_077ToCurrent(UploadJournalEntryV2_077 old) => new()
@@ -1231,7 +1325,11 @@ internal static class UploadRecoveryJournal
         OwnerProcessStartUtcTicks = old.OwnerProcessStartUtcTicks,
         OwnerSessionId = old.OwnerSessionId,
         UpdatedAtUtc = old.UpdatedAtUtc,
-        Note = old.Note
+        Note = old.Note,
+        LocalBackupRequirement = LocalBackupRequirement.Unknown,
+        LocalBackupPath = "",
+        LocalBackupSha256 = "",
+        LocalBackupSize = -1
     };
 
     private static JournalParseKind TryParseJournalFile(string path, out UploadJournalDocument doc)
@@ -1275,7 +1373,9 @@ internal static class UploadRecoveryJournal
 
                     foreach (var e in parsedEntries)
                     {
-                        if (e == null || !Enum.IsDefined(typeof(UploadJournalState), e.State))
+                        if (e == null ||
+                            !Enum.IsDefined(typeof(UploadJournalState), e.State) ||
+                            !Enum.IsDefined(typeof(LocalBackupRequirement), e.LocalBackupRequirement))
                             return JournalParseKind.Invalid;
                         e.StagedCurrentMainHistory ??= new List<string>();
                     }
@@ -1311,7 +1411,44 @@ internal static class UploadRecoveryJournal
                     return migratedLegacyMultiProtocol ? JournalParseKind.OlderVersionedSchema : JournalParseKind.CurrentSchema;
                 }
 
-                // P1-01 (v1.2.7): SchemaVersion 3 (v0.7.8〜v1.2.6) の正確な旧モデル SHA-256 検証＆無損失移行
+                // P1-01 (v1.2.8): SchemaVersion 4 (v1.2.7) の正確な旧モデル SHA-256 検証＆無損失移行
+                if (schemaVer == 4)
+                {
+                    var v4Entries = JsonSerializer.Deserialize<List<UploadJournalEntryV4>>(entriesRaw, JsonOpts);
+                    if (v4Entries != null && v4Entries.All(e => e != null && Enum.IsDefined(typeof(UploadJournalState), e.State)))
+                    {
+                        foreach (var e4 in v4Entries) e4.StagedCurrentMainHistory ??= new List<string>();
+                        string hV4 = ComputeEntriesSha256(v4Entries);
+                        if (string.Equals(storedHash, hV4, StringComparison.OrdinalIgnoreCase))
+                        {
+                            var migrated = v4Entries.Select(ConvertV4ToCurrent).ToList();
+                            foreach (var e in migrated)
+                            {
+                                if (string.IsNullOrWhiteSpace(e.ResourceKey))
+                                {
+                                    EnsureHostFieldsFromStructuredResourceKey(e);
+                                    e.ResourceKey = ResolvePersistedCompatibleResourceKey(e);
+                                }
+                                else
+                                {
+                                    MigrateLegacyV090MultiProtocolEntryInPlace(e);
+                                }
+                            }
+                            doc = new UploadJournalDocument
+                            {
+                                SchemaVersion = UploadJournalDocument.CurrentSchemaVersion,
+                                Generation = gen,
+                                UpdatedAtUtc = DateTime.UtcNow.ToString("O"),
+                                EntriesSha256 = ComputeEntriesSha256(migrated),
+                                Entries = migrated
+                            };
+                            return JournalParseKind.OlderVersionedSchema;
+                        }
+                    }
+                    return JournalParseKind.Invalid;
+                }
+
+                // P1-01 (v1.2.7 / v1.2.8): SchemaVersion 3 (v0.7.8〜v1.2.6) の正確な旧モデル SHA-256 検証＆無損失移行
                 if (schemaVer == 3)
                 {
                     var v3Entries = JsonSerializer.Deserialize<List<UploadJournalEntryV3>>(entriesRaw, JsonOpts);
@@ -1416,6 +1553,7 @@ internal static class UploadRecoveryJournal
                     if (entry == null) return JournalParseKind.Invalid;
                     EnsureHostFieldsFromStructuredResourceKey(entry); entry.ResourceKey = ResolvePersistedCompatibleResourceKey(entry);
                     entry.StagedCurrentMainHistory ??= new List<string>();
+                    entry.LocalBackupRequirement = LocalBackupRequirement.Unknown;
 
                     if (hasOwnerFields && stateIsNumeric)
                     {

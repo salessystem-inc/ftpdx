@@ -375,6 +375,49 @@ internal interface IRemoteStorageClient : IAsyncDisposable
         => Task.FromResult<RemotePermissions?>(null);
     Task<string?> TryGetRemoteFileSha256Async(string remotePath, CancellationToken ct)
         => Task.FromResult<string?>(null);
+    async Task<(long Size, RemoteMetadataProbeStatus Status)> ProbeFileSizeWithStatusAsync(string remotePath, CancellationToken ct)
+    {
+        try
+        {
+            long sz = await GetFileSizeAsync(remotePath, ct);
+            return sz >= 0 ? (sz, RemoteMetadataProbeStatus.Succeeded) : (-1L, RemoteMetadataProbeStatus.Unknown);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch (Exception ex)
+        {
+            return (-1L, FtpTransferEngine.ClassifyMetadataProbeException(ex));
+        }
+    }
+    async Task<(DateTime ModifiedUtc, RemoteMetadataProbeStatus Status)> ProbeModifiedTimeUtcWithStatusAsync(string remotePath, CancellationToken ct)
+    {
+        try
+        {
+            DateTime mod = await GetModifiedTimeUtcAsync(remotePath, ct);
+            return mod > DateTime.MinValue
+                ? (mod, RemoteMetadataProbeStatus.Succeeded)
+                : (DateTime.MinValue, RemoteMetadataProbeStatus.Unknown);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch (Exception ex)
+        {
+            return (DateTime.MinValue, FtpTransferEngine.ClassifyMetadataProbeException(ex));
+        }
+    }
+    async Task<(string? Sha256, RemoteMetadataProbeStatus Status)> ProbeRemoteFileSha256WithStatusAsync(string remotePath, CancellationToken ct)
+    {
+        try
+        {
+            string? sha = await TryGetRemoteFileSha256Async(remotePath, ct);
+            return !string.IsNullOrWhiteSpace(sha)
+                ? (sha, RemoteMetadataProbeStatus.Succeeded)
+                : (null, RemoteMetadataProbeStatus.Unsupported);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch (Exception ex)
+        {
+            return (null, FtpTransferEngine.ClassifyMetadataProbeException(ex));
+        }
+    }
     Task<FtpStatus> UploadFileAsync(string localPath, string remotePath, bool createRemoteDir, IProgress<FtpProgress>? progress, CancellationToken ct);
     Task<FtpStatus> DownloadFileAsync(string localPath, string remotePath, IProgress<FtpProgress>? progress, CancellationToken ct);
 
@@ -1868,8 +1911,40 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
     public Task<long> GetFileSizeAsync(string remotePath, CancellationToken ct)
         => InnerClient.GetFileSize(remotePath, -1, ct);
 
+    public async Task<(long Size, RemoteMetadataProbeStatus Status)> ProbeFileSizeWithStatusAsync(string remotePath, CancellationToken ct)
+    {
+        try
+        {
+            InnerClient.LastReplies?.Clear();
+            long sz = await InnerClient.GetFileSize(remotePath, -1, ct);
+            if (sz >= 0) return (sz, RemoteMetadataProbeStatus.Succeeded);
+            return (-1L, FtpTransferEngine.ClassifyFtpReplyCodeForMetadataProbe(InnerClient.LastReply?.Code));
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch (Exception ex)
+        {
+            return (-1L, FtpTransferEngine.ClassifyMetadataProbeException(ex));
+        }
+    }
+
     public async Task<DateTime> GetModifiedTimeUtcAsync(string remotePath, CancellationToken ct)
         => FtpTransferEngine.NormalizeFtpMdtmToUtc(await InnerClient.GetModifiedTime(remotePath, ct));
+
+    public async Task<(DateTime ModifiedUtc, RemoteMetadataProbeStatus Status)> ProbeModifiedTimeUtcWithStatusAsync(string remotePath, CancellationToken ct)
+    {
+        try
+        {
+            InnerClient.LastReplies?.Clear();
+            DateTime mod = FtpTransferEngine.NormalizeFtpMdtmToUtc(await InnerClient.GetModifiedTime(remotePath, ct));
+            if (mod > DateTime.MinValue) return (mod, RemoteMetadataProbeStatus.Succeeded);
+            return (DateTime.MinValue, FtpTransferEngine.ClassifyFtpReplyCodeForMetadataProbe(InnerClient.LastReply?.Code));
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch (Exception ex)
+        {
+            return (DateTime.MinValue, FtpTransferEngine.ClassifyMetadataProbeException(ex));
+        }
+    }
 
     public Task<bool> CreateDirectoryAsync(string remotePath, bool force, CancellationToken ct)
         => force ? InnerClient.CreateDirectory(remotePath, force: true, ct) : InnerClient.CreateDirectory(remotePath, ct);
@@ -2058,6 +2133,33 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
             _remoteSha256Support = FtpRemoteSha256Support.Unsupported;
         }
         return null;
+    }
+
+    public async Task<(string? Sha256, RemoteMetadataProbeStatus Status)> ProbeRemoteFileSha256WithStatusAsync(string remotePath, CancellationToken ct)
+    {
+        if (_remoteSha256Support == FtpRemoteSha256Support.Unsupported)
+        {
+            return (null, RemoteMetadataProbeStatus.Unsupported);
+        }
+        try
+        {
+            InnerClient.LastReplies?.Clear();
+            string? sha = await TryGetRemoteFileSha256Async(remotePath, ct);
+            if (!string.IsNullOrWhiteSpace(sha))
+            {
+                return (sha, RemoteMetadataProbeStatus.Succeeded);
+            }
+            if (_remoteSha256Support == FtpRemoteSha256Support.Unsupported)
+            {
+                return (null, RemoteMetadataProbeStatus.Unsupported);
+            }
+            return (null, FtpTransferEngine.ClassifyFtpReplyCodeForMetadataProbe(InnerClient.LastReply?.Code));
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch (Exception ex)
+        {
+            return (null, FtpTransferEngine.ClassifyMetadataProbeException(ex));
+        }
     }
 
     public async Task SetPermissionsAsync(string remotePath, int decimalOctalMode, bool applySpecialBits, CancellationToken ct, int? knownExistingSpecialBits = null, bool? targetIsDirectory = null)
@@ -3923,7 +4025,7 @@ internal sealed class WebDavRemoteStorageClient : IRemoteStorageClient
     private HttpRequestMessage CreateRequest(HttpMethod method, Uri uri)
     {
         var req = new HttpRequestMessage(method, uri);
-        req.Headers.UserAgent.ParseAdd("FTPDX/1.2.7");
+        req.Headers.UserAgent.ParseAdd("FTPDX/1.2.8");
         if (_sendPreemptiveBasicAuth && (!string.IsNullOrEmpty(_info.User) || !string.IsNullOrEmpty(_info.Password)))
         {
             string rawCreds = $"{_info.User ?? ""}:{_info.Password ?? ""}";
@@ -4930,7 +5032,7 @@ internal sealed class S3RemoteStorageClient : IRemoteStorageClient
         var http = _http ?? throw new IOException("Amazon S3 に接続されていません。");
         var (uri, canonicalPath) = BuildS3RequestTarget(_endpointHost, _info.Port, _useHttps, bucket, key, _info.S3ForcePathStyle, queryParams);
         using var req = new HttpRequestMessage(method, uri);
-        req.Headers.UserAgent.ParseAdd("FTPDX/1.2.7");
+        req.Headers.UserAgent.ParseAdd("FTPDX/1.2.8");
         if (content != null) req.Content = content;
 
         S3SigV4Signer.SignRequest(
@@ -5531,7 +5633,7 @@ internal sealed class S3RemoteStorageClient : IRemoteStorageClient
             async (content, tok) =>
             {
                 using var req = new HttpRequestMessage(HttpMethod.Put, uri);
-                req.Headers.UserAgent.ParseAdd("FTPDX/1.2.7");
+                req.Headers.UserAgent.ParseAdd("FTPDX/1.2.8");
                 req.Content = content;
                 S3SigV4Signer.SignRequest(
                     req,

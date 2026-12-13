@@ -15,7 +15,7 @@ namespace FTPDX;
 
 public class MainForm : Form
 {
-    private const string AppVersion = "v1.2.7";
+    private const string AppVersion = "v1.2.8";
 
     private readonly FtpTransferEngine _engine = new();
     private CancellationTokenSource? _transferCts;
@@ -4646,8 +4646,19 @@ public class MainForm : Form
             AutoSize = true,
             MaximumSize = new Size(510, 0),
             ForeColor = _theme.TextSecondary,
-            Margin = new Padding(0, 0, 0, 0)
+            Margin = new Padding(0, 0, 0, info.MetadataUnavailableWarning ? 4 : 0)
         });
+        if (info.MetadataUnavailableWarning)
+        {
+            detailBox.Controls.Add(new Label
+            {
+                Text = T("overwrite.no_metadata_warn"),
+                AutoSize = true,
+                MaximumSize = new Size(510, 0),
+                ForeColor = _theme.AccentWarning,
+                Margin = new Padding(0, 2, 0, 0)
+            });
+        }
 
         var chkAlways = new CheckBox
         {
