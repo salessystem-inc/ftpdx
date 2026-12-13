@@ -1,3 +1,14 @@
+## [v1.2.14] - 2026-12-14 (v1.2.13 Review P2-01 Fix: Single-Pass Off-UI-Thread Cancellable Backup Reconciliation, Sub-Millisecond Manifest Lock Hold & Concurrent-Update Delta Re-Check)
+
+### Fixed & Improved (P2: Resolved + Desktop Progress Polish)
+- **[P2-01] Eliminated redundant 3x SHA-256 hashing, GUI-thread blocking, and long lock holds during post-transfer backup reconciliation (`FtpTransferEngine.cs`)**:
+  - Added `ReconcileBackupSummaryWithLiveFilesAsync()` (offloaded via `Task.Run`) and 256 KB chunked `ComputeFileSha256Cancellable()`, wiring all upload entry points (`UploadPathsAsync`, `ExecutePreparedJobsAsync`, `RetryFailedItemsAsync`) asynchronously off the GUI thread.
+  - Added single-pass SHA-256 memoization keyed by `(normalizedPath, length, lastWriteUtcTicks)` so each backup file is hashed **at most once** across manifest sync, memory sync, and final tallying.
+  - Minimized cross-process manifest lock hold time to raw `manifest.json` reads only (`<1ms`), running all file SHA-256 verification completely unlocked and performing up to 2 bounded delta re-check passes only if `manifest.json` changes concurrently.
+  - Added `onBackupProgress` reporting and cooperative `CancellationToken` cancellation (reporting only verified intact backups on cancel).
+- **[Desktop UI Polish]** Fixed swapped `savedCount` / `totalCount` arguments in Avalonia `onBackupProgress` callbacks and wired `onBackupProgress` in `MainWindow.RetryFailedAsync` (`src/FTPDX.Desktop/MainWindow.cs`).
+- **[Tests]** Added 5 `[Fact]` tests covering 1x-per-file SHA-256 verification on multi-MB backups, non-blocking execution off a simulated GUI `SynchronizationContext`, prompt mid-verification cancellation, concurrent auto-recovery during unlocked hashing with delta re-verification, and `CancellationToken` enforcement in `IsExistingLocalBackupFileIntact` (564 total cases: 527 Core on 3 OSes + 37 Windows).
+
 ## [v1.2.13] - 2026-12-14 (All v1.2.12 Review Fixes — P2-01 + P2-02: UTF-8 Byte-Bounded Directory Sanitization & 3-Way Disk/Memory/Summary Backup Consistency)
 
 ### Fixed & Improved (P2: All 2 Resolved)

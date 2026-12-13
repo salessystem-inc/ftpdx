@@ -11298,8 +11298,14 @@ public class FtpTransferEngine : IAsyncDisposable
             };
         }
 
-        backupSummary = ReconcileBackupSummaryWithLiveFiles(backupSummary);
-        WriteTransferResultMetadata(backupSummary, uploadRes, connInfoSnapshot);
+        backupSummary = await ReconcileBackupSummaryWithLiveFilesAsync(backupSummary, ct, onBackupProgress, log).ConfigureAwait(false);
+        if (backupSummary != null)
+        {
+            var finalSummary = backupSummary;
+            var finalRes = uploadRes with { WasCanceled = uploadRes.WasCanceled || finalSummary.WasCanceled };
+            await Task.Run(() => WriteTransferResultMetadata(finalSummary, finalRes, connInfoSnapshot), CancellationToken.None).ConfigureAwait(false);
+            return finalRes with { BackupSummary = finalSummary };
+        }
         return uploadRes with { BackupSummary = backupSummary };
     }
 
@@ -11361,8 +11367,14 @@ public class FtpTransferEngine : IAsyncDisposable
             };
         }
 
-        backupSummary = ReconcileBackupSummaryWithLiveFiles(backupSummary);
-        WriteTransferResultMetadata(backupSummary, res, connInfoSnapshot);
+        backupSummary = await ReconcileBackupSummaryWithLiveFilesAsync(backupSummary, ct, onBackupProgress, log).ConfigureAwait(false);
+        if (backupSummary != null)
+        {
+            var finalSummary = backupSummary;
+            var finalRes = res with { WasCanceled = res.WasCanceled || finalSummary.WasCanceled };
+            await Task.Run(() => WriteTransferResultMetadata(finalSummary, finalRes, connInfoSnapshot), CancellationToken.None).ConfigureAwait(false);
+            return finalRes with { BackupSummary = finalSummary };
+        }
         return res with { BackupSummary = backupSummary };
     }
 
@@ -11695,8 +11707,14 @@ public class FtpTransferEngine : IAsyncDisposable
             };
         }
 
-        backupSummary = ReconcileBackupSummaryWithLiveFiles(backupSummary);
-        WriteTransferResultMetadata(backupSummary, res, connInfoSnapshot);
+        backupSummary = await ReconcileBackupSummaryWithLiveFilesAsync(backupSummary, ct, onBackupProgress, log).ConfigureAwait(false);
+        if (backupSummary != null)
+        {
+            var finalSummary = backupSummary;
+            var finalRes = res with { WasCanceled = res.WasCanceled || finalSummary.WasCanceled };
+            await Task.Run(() => WriteTransferResultMetadata(finalSummary, finalRes, connInfoSnapshot), CancellationToken.None).ConfigureAwait(false);
+            return finalRes with { BackupSummary = finalSummary };
+        }
         return res with { BackupSummary = backupSummary };
     }
 
@@ -12436,111 +12454,389 @@ public class FtpTransferEngine : IAsyncDisposable
         return true;
     }
 
-    private static void SyncSnapshotsWithOnDiskManifestForReconcile(UploadBackupSummary summary)
+    private static (bool Exists, string RawSha256, byte[]? RawBytes) TryReadManifestRawUnderShortLock(
+        string snapshotDir,
+        string manifestPath)
     {
-        if (summary.Snapshots == null || string.IsNullOrWhiteSpace(summary.SnapshotDirectory)) return;
-        string manifestPath = !string.IsNullOrWhiteSpace(summary.ManifestPath)
-            ? summary.ManifestPath
-            : Path.Combine(summary.SnapshotDirectory, "manifest.json");
-        if (!File.Exists(manifestPath)) return;
-
-        void ReadAndMergeLocked()
+        if (string.IsNullOrWhiteSpace(snapshotDir) || string.IsNullOrWhiteSpace(manifestPath) || !File.Exists(manifestPath))
         {
-            ExecuteWithBackupManifestLock(summary.SnapshotDirectory, () =>
-            {
-                if (!File.Exists(manifestPath)) return false;
-                string rawJson = File.ReadAllText(manifestPath, Encoding.UTF8);
-                if (JsonNode.Parse(rawJson) is not JsonObject rootObj || rootObj["entries"] is not JsonArray entriesArr)
-                {
-                    return false;
-                }
-
-                foreach (var node in entriesArr)
-                {
-                    if (node is not JsonObject entryObj) continue;
-                    if (!TryParseBackupSnapshotFromManifestEntry(summary.SnapshotDirectory, entryObj, out var diskSnap, out bool wasAutoRecovered))
-                    {
-                        continue;
-                    }
-                    if (!IsExistingLocalBackupFileIntact(diskSnap))
-                    {
-                        continue;
-                    }
-
-                    if (!summary.Snapshots.TryGetValue(diskSnap.RemotePath, out var curSnap))
-                    {
-                        summary.Snapshots[diskSnap.RemotePath] = diskSnap;
-                    }
-                    else if (wasAutoRecovered ||
-                             !curSnap.RemoteExisted ||
-                             !IsExistingLocalBackupFileIntact(curSnap) ||
-                             !string.Equals(curSnap.RelativeBackupPath, diskSnap.RelativeBackupPath, StringComparison.Ordinal))
-                    {
-                        summary.Snapshots[diskSnap.RemotePath] = diskSnap;
-                    }
-                }
-                return true;
-            });
+            return (false, "", null);
         }
 
         try
+        {
+            // P2-01 (v1.2.14): クロスプロセス排他ロックの保持時間は manifest.json のバイト読込のみ (<1ms) へ最小化し、
+            // ロック内で JSON 解析や大容量バックアップ実ファイルの SHA-256 計算を一切行わない。
+            byte[]? rawBytes = ExecuteWithBackupManifestLock(snapshotDir, () =>
+                File.Exists(manifestPath) ? File.ReadAllBytes(manifestPath) : null);
+            if (rawBytes == null)
+            {
+                return (false, "", null);
+            }
+            string rawSha = Convert.ToHexString(SHA256.HashData(rawBytes)).ToLowerInvariant();
+            return (true, rawSha, rawBytes);
+        }
+        catch
+        {
+            return (false, "", null);
+        }
+    }
+
+    private static List<(BackupFileSnapshot Snap, bool WasAutoRecovered)> ParseManifestEntriesUnlocked(
+        string snapshotDir,
+        byte[]? rawBytes)
+    {
+        var result = new List<(BackupFileSnapshot Snap, bool WasAutoRecovered)>();
+        if (rawBytes == null || rawBytes.Length == 0) return result;
+        try
+        {
+            string rawJson = Encoding.UTF8.GetString(rawBytes);
+            if (JsonNode.Parse(rawJson) is not JsonObject rootObj || rootObj["entries"] is not JsonArray entriesArr)
+            {
+                return result;
+            }
+            foreach (var node in entriesArr)
+            {
+                if (node is not JsonObject entryObj) continue;
+                if (TryParseBackupSnapshotFromManifestEntry(snapshotDir, entryObj, out var diskSnap, out bool wasAutoRecovered))
+                {
+                    result.Add((diskSnap, wasAutoRecovered));
+                }
+            }
+        }
+        catch
+        {
+        }
+        return result;
+    }
+
+    /// <summary>
+    /// P1-01 (v1.2.3) / P2-02 (v1.2.13) / P2-01 (v1.2.14):
+    /// 転送終了時点でディスク上の最新 manifest.json とメモリ上の Snapshots を同期し、
+    /// 実際に健全に存在するローカル退避ファイル数・容量・ManifestPath を一貫集計する非同期版。
+    /// ・Task.Run により GUI スレッドから完全分離して実行し、大容量バックアップ検証中の画面フリーズを防止する。
+    /// ・同一ファイルに対する SHA-256 計算を 1 パス内メモ化キャッシュにより最大 1 回へ削減する（従来の最大 3 回を解消）。
+    /// ・クロスプロセス排他ロックの保持を manifest.json 読込のみ (<1ms) に限定し、検証中に並行更新を検知した場合のみ
+    ///   未検証差分を最大 2 回まで再検証する（キャッシュ済みの無変更ファイルは再計算しない）。
+    /// ・CancellationToken によるチャンク単位の即時中断および進捗通知 (onBackupProgress) に対応する。
+    /// </summary>
+    internal static Task<UploadBackupSummary?> ReconcileBackupSummaryWithLiveFilesAsync(
+        UploadBackupSummary? summary,
+        CancellationToken ct = default,
+        Action<int, int, int, string>? onBackupProgress = null,
+        Action<string>? log = null,
+        Func<string, CancellationToken, string>? computeSha256Override = null)
+    {
+        if (summary == null || !summary.Enabled || summary.Snapshots == null)
+        {
+            return Task.FromResult(summary);
+        }
+
+        return Task.Run(() =>
+            ReconcileBackupSummaryWithLiveFilesCore(summary, ct, onBackupProgress, log, computeSha256Override),
+            CancellationToken.None);
+    }
+
+    /// <summary>
+    /// 既存単体テスト互換の同期ラッパー（内部は単一パス SHA-256 最適化＋最小ロック実装を共有）。
+    /// </summary>
+    internal static UploadBackupSummary? ReconcileBackupSummaryWithLiveFiles(UploadBackupSummary? summary)
+    {
+        if (summary == null || !summary.Enabled || summary.Snapshots == null) return summary;
+        return ReconcileBackupSummaryWithLiveFilesCore(summary, CancellationToken.None, null, null, null);
+    }
+
+    private static UploadBackupSummary ReconcileBackupSummaryWithLiveFilesCore(
+        UploadBackupSummary summary,
+        CancellationToken ct,
+        Action<int, int, int, string>? onBackupProgress,
+        Action<string>? log,
+        Func<string, CancellationToken, string>? computeSha256Override)
+    {
+        var snapshots = summary.Snapshots!;
+        string snapshotDir = summary.SnapshotDirectory ?? "";
+        string manifestPath = !string.IsNullOrWhiteSpace(summary.ManifestPath)
+            ? summary.ManifestPath
+            : (!string.IsNullOrWhiteSpace(snapshotDir) ? Path.Combine(snapshotDir, "manifest.json") : "");
+
+        // 同一物理ファイル (正規化パス, バイト長, UTC 更新時刻ティック) -> 算出済み SHA-256 のメモ化キャッシュ
+        var fileHashCache = new Dictionary<(string KeyPath, long Length, long LastWriteUtcTicks), string>();
+
+        bool VerifySnapshotIntactMemoized(BackupFileSnapshot snap, CancellationToken token)
+        {
+            if (!snap.RemoteExisted) return true;
+            if (string.IsNullOrWhiteSpace(snap.BackupLocalPath) || string.IsNullOrWhiteSpace(snap.Sha256))
+            {
+                return false;
+            }
+            token.ThrowIfCancellationRequested();
+
+            try
+            {
+                string fullPath = Path.GetFullPath(snap.BackupLocalPath);
+                var fi = new FileInfo(fullPath);
+                if (!fi.Exists) return false;
+                if (snap.RemoteSize >= 0 && fi.Length != snap.RemoteSize) return false;
+
+                string keyPath = OperatingSystem.IsWindows() ? fullPath.ToLowerInvariant() : fullPath;
+                long lenBefore = fi.Length;
+                long mtimeBefore = fi.LastWriteTimeUtc.Ticks;
+
+                if (fileHashCache.TryGetValue((keyPath, lenBefore, mtimeBefore), out string? cachedSha))
+                {
+                    return string.Equals(cachedSha, snap.Sha256.Trim(), StringComparison.OrdinalIgnoreCase);
+                }
+
+                string actualSha;
+                long actualLen;
+                long actualMtime;
+                if (computeSha256Override != null)
+                {
+                    actualSha = computeSha256Override(fullPath, token);
+                    fi.Refresh();
+                    if (!fi.Exists) return false;
+                    actualLen = fi.Length;
+                    actualMtime = fi.LastWriteTimeUtc.Ticks;
+                    if (snap.RemoteSize >= 0 && actualLen != snap.RemoteSize) return false;
+                }
+                else
+                {
+                    using var fs = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.Read);
+                    actualLen = fs.Length;
+                    if (snap.RemoteSize >= 0 && actualLen != snap.RemoteSize) return false;
+                    actualSha = ComputeFileSha256Cancellable(fs, token);
+                    actualMtime = File.GetLastWriteTimeUtc(fullPath).Ticks;
+                }
+
+                fileHashCache[(keyPath, actualLen, actualMtime)] = actualSha;
+                if (actualLen == lenBefore && actualMtime == mtimeBefore)
+                {
+                    fileHashCache[(keyPath, lenBefore, mtimeBefore)] = actualSha;
+                }
+                return string.Equals(actualSha, snap.Sha256.Trim(), StringComparison.OrdinalIgnoreCase);
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        Dictionary<string, BackupFileSnapshot> CopyMemorySnapshotsBrief()
         {
             if (summary.ManifestSyncRoot != null)
             {
                 lock (summary.ManifestSyncRoot)
                 {
-                    ReadAndMergeLocked();
+                    return new Dictionary<string, BackupFileSnapshot>(snapshots, StringComparer.Ordinal);
+                }
+            }
+            return new Dictionary<string, BackupFileSnapshot>(snapshots, StringComparer.Ordinal);
+        }
+
+        void CommitAdoptedSnapshotsBrief(Dictionary<string, BackupFileSnapshot> adoptedUpdates)
+        {
+            if (adoptedUpdates.Count == 0) return;
+            if (summary.ManifestSyncRoot != null)
+            {
+                lock (summary.ManifestSyncRoot)
+                {
+                    foreach (var kv in adoptedUpdates)
+                    {
+                        snapshots[kv.Key] = kv.Value;
+                    }
                 }
             }
             else
             {
-                ReadAndMergeLocked();
+                foreach (var kv in adoptedUpdates)
+                {
+                    snapshots[kv.Key] = kv.Value;
+                }
             }
         }
-        catch
-        {
-            // マニフェスト読込不可時は既存のメモリ上 snapshots の実ファイル検証へフォールバックする
-        }
-    }
 
-    /// <summary>
-    /// P1-01 (v1.2.3) / P2-02 (v1.2.13): 転送終了時点でディスク上の最新 manifest.json とメモリ上の Snapshots を同期したうえで、
-    /// 実際に健全に存在するローカル退避ファイル数・容量・ManifestPath を一貫集計する。
-    /// 自動復旧や他プロセスにより別パスへ復元された最新バックアップも漏れなくメモリと集計結果へ反映し、
-    /// 逆に消失・改変されたままの控えが「退避完了」と誤報告されることも防止する。
-    /// </summary>
-    internal static UploadBackupSummary? ReconcileBackupSummaryWithLiveFiles(UploadBackupSummary? summary)
-    {
-        if (summary == null || !summary.Enabled || summary.Snapshots == null) return summary;
-        SyncSnapshotsWithOnDiskManifestForReconcile(summary);
+        int verifiedIntactCount = 0;
+        long verifiedIntactBytes = 0;
+        int newFileCount = 0;
+        bool manifestFileExists = false;
 
-        int intactCount = 0;
-        long intactBytes = 0;
-        foreach (var snap in summary.Snapshots.Values)
+        try
         {
-            if (!snap.RemoteExisted) continue;
-            if (IsExistingLocalBackupFileIntact(snap))
+            ct.ThrowIfCancellationRequested();
+
+            var (hasManifest, manifestSha, manifestRawBytes) = TryReadManifestRawUnderShortLock(snapshotDir, manifestPath);
+            manifestFileExists = hasManifest;
+
+            const int maxReconcilePasses = 3; // 初回 1 回 ＋ 並行更新検知時の再検証最大 2 回
+            for (int pass = 0; pass < maxReconcilePasses; pass++)
             {
-                intactCount++;
-                intactBytes += Math.Max(0, snap.RemoteSize);
+                ct.ThrowIfCancellationRequested();
+
+                var diskEntries = ParseManifestEntriesUnlocked(snapshotDir, manifestRawBytes);
+                var memCopy = CopyMemorySnapshotsBrief();
+                var diskByRemote = new Dictionary<string, (BackupFileSnapshot Snap, bool WasAutoRecovered)>(StringComparer.Ordinal);
+                foreach (var d in diskEntries)
+                {
+                    diskByRemote[d.Snap.RemotePath] = d;
+                }
+
+                var allRemotePaths = new HashSet<string>(memCopy.Keys, StringComparer.Ordinal);
+                foreach (var rp in diskByRemote.Keys) allRemotePaths.Add(rp);
+
+                var orderedRemotes = allRemotePaths.OrderBy(p => p, StringComparer.Ordinal).ToList();
+                int totalCandidates = orderedRemotes.Count(rp =>
+                    (diskByRemote.ContainsKey(rp)) ||
+                    (memCopy.TryGetValue(rp, out var ms) && ms.RemoteExisted));
+
+                var adoptedUpdates = new Dictionary<string, BackupFileSnapshot>(StringComparer.Ordinal);
+                int passChecked = 0;
+                int passIntact = 0;
+                long passBytes = 0;
+                int passNew = 0;
+
+                foreach (string remotePath in orderedRemotes)
+                {
+                    ct.ThrowIfCancellationRequested();
+
+                    bool hasDisk = diskByRemote.TryGetValue(remotePath, out var diskItem);
+                    bool hasMem = memCopy.TryGetValue(remotePath, out var memSnap);
+
+                    if (!hasDisk && hasMem && !memSnap!.RemoteExisted)
+                    {
+                        passNew++;
+                        continue;
+                    }
+
+                    BackupFileSnapshot? winner = null;
+                    bool winnerIntact = false;
+
+                    if (hasDisk)
+                    {
+                        bool preferDisk =
+                            !hasMem ||
+                            !memSnap!.RemoteExisted ||
+                            diskItem.WasAutoRecovered ||
+                            !string.Equals(memSnap.RelativeBackupPath, diskItem.Snap.RelativeBackupPath, StringComparison.Ordinal);
+
+                        if (preferDisk)
+                        {
+                            if (VerifySnapshotIntactMemoized(diskItem.Snap, ct))
+                            {
+                                winner = diskItem.Snap;
+                                winnerIntact = true;
+                                adoptedUpdates[remotePath] = diskItem.Snap;
+                            }
+                            else if (hasMem && memSnap!.RemoteExisted && VerifySnapshotIntactMemoized(memSnap, ct))
+                            {
+                                winner = memSnap;
+                                winnerIntact = true;
+                            }
+                            else
+                            {
+                                winner = hasMem ? memSnap : diskItem.Snap;
+                                winnerIntact = false;
+                            }
+                        }
+                        else
+                        {
+                            // メモリ側とディスク側が同一相対パスを指している: 1 回の SHA-256 計算で両方を確定
+                            if (VerifySnapshotIntactMemoized(diskItem.Snap, ct))
+                            {
+                                winner = diskItem.Snap;
+                                winnerIntact = true;
+                                if (!string.Equals(memSnap!.Sha256, diskItem.Snap.Sha256, StringComparison.OrdinalIgnoreCase))
+                                {
+                                    adoptedUpdates[remotePath] = diskItem.Snap;
+                                }
+                            }
+                            else if (!string.Equals(memSnap!.Sha256, diskItem.Snap.Sha256, StringComparison.OrdinalIgnoreCase) &&
+                                     VerifySnapshotIntactMemoized(memSnap, ct))
+                            {
+                                winner = memSnap;
+                                winnerIntact = true;
+                            }
+                            else
+                            {
+                                winner = memSnap;
+                                winnerIntact = false;
+                            }
+                        }
+                    }
+                    else if (hasMem && memSnap!.RemoteExisted)
+                    {
+                        winner = memSnap;
+                        winnerIntact = VerifySnapshotIntactMemoized(memSnap, ct);
+                    }
+
+                    passChecked++;
+                    if (winnerIntact && winner != null)
+                    {
+                        passIntact++;
+                        passBytes += Math.Max(0, winner.RemoteSize);
+                    }
+
+                    verifiedIntactCount = passIntact;
+                    verifiedIntactBytes = passBytes;
+                    newFileCount = passNew;
+                    onBackupProgress?.Invoke(passChecked, passIntact, Math.Max(1, totalCandidates), remotePath);
+                }
+
+                // 検証中に別プロセス（自動復旧等）が manifest.json を並行更新していないかを最小ロックで再確認
+                if (!string.IsNullOrWhiteSpace(snapshotDir) && !string.IsNullOrWhiteSpace(manifestPath))
+                {
+                    var (reExists, reSha, reRawBytes) = TryReadManifestRawUnderShortLock(snapshotDir, manifestPath);
+                    manifestFileExists = reExists;
+                    bool manifestChangedConcurrently =
+                        (reExists != hasManifest) ||
+                        (reExists && !string.Equals(reSha, manifestSha, StringComparison.Ordinal));
+                    if (manifestChangedConcurrently && pass + 1 < maxReconcilePasses)
+                    {
+                        log?.Invoke($"[バックアップ最終検証・再照合] 検証中に manifest.json の並行更新を検知したため差分を再確認します (pass {pass + 2}/{maxReconcilePasses})。");
+                        hasManifest = reExists;
+                        manifestSha = reSha;
+                        manifestRawBytes = reRawBytes;
+                        continue;
+                    }
+                }
+
+                CommitAdoptedSnapshotsBrief(adoptedUpdates);
+                verifiedIntactCount = passIntact;
+                verifiedIntactBytes = passBytes;
+                newFileCount = passNew;
+                break;
             }
         }
-        int newCount = 0;
-        foreach (var snap in summary.Snapshots.Values)
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
-            if (!snap.RemoteExisted) newCount++;
+            log?.Invoke($"[バックアップ最終検証中断] キャンセルによりバックアップ最終整合検証を中断しました（中断前確認済み健全: {verifiedIntactCount:N0} 件）。");
+            string canceledManifest = summary.ManifestPath;
+            if (string.IsNullOrWhiteSpace(canceledManifest) && manifestFileExists)
+            {
+                canceledManifest = manifestPath;
+            }
+            return summary with
+            {
+                BackedUpCount = verifiedIntactCount,
+                TotalBytes = verifiedIntactBytes,
+                WasCanceled = true,
+                ManifestPath = canceledManifest
+            };
         }
+
         string resolvedManifest = summary.ManifestPath;
-        if (intactCount > 0 && string.IsNullOrWhiteSpace(resolvedManifest) && !string.IsNullOrWhiteSpace(summary.SnapshotDirectory))
+        if (verifiedIntactCount > 0 && string.IsNullOrWhiteSpace(resolvedManifest) && !string.IsNullOrWhiteSpace(manifestPath) && (manifestFileExists || File.Exists(manifestPath)))
         {
-            string candidateManifest = Path.Combine(summary.SnapshotDirectory, "manifest.json");
-            if (File.Exists(candidateManifest)) resolvedManifest = candidateManifest;
+            resolvedManifest = manifestPath;
         }
         return summary with
         {
-            BackedUpCount = intactCount,
-            NewFileCount = Math.Min(summary.NewFileCount, newCount),
-            TotalBytes = intactBytes,
+            BackedUpCount = verifiedIntactCount,
+            NewFileCount = Math.Min(summary.NewFileCount, newFileCount),
+            TotalBytes = verifiedIntactBytes,
             ManifestPath = resolvedManifest
         };
     }
@@ -15237,19 +15533,41 @@ public class FtpTransferEngine : IAsyncDisposable
         return true;
     }
 
-    internal static bool IsExistingLocalBackupFileIntact(BackupFileSnapshot snap)
+    /// <summary>
+    /// P2-01 (v1.2.14): 256 KB チャンク単位で CancellationToken を監視しながらファイルの SHA-256 を算出する。
+    /// 大容量バックアップ検証中でもミリ秒単位で安全中断可能。
+    /// </summary>
+    internal static string ComputeFileSha256Cancellable(FileStream fs, CancellationToken ct)
+    {
+        using var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        byte[] buffer = new byte[262144];
+        int read;
+        while ((read = fs.Read(buffer, 0, buffer.Length)) > 0)
+        {
+            ct.ThrowIfCancellationRequested();
+            hasher.AppendData(buffer, 0, read);
+        }
+        ct.ThrowIfCancellationRequested();
+        return Convert.ToHexString(hasher.GetHashAndReset()).ToLowerInvariant();
+    }
+
+    internal static bool IsExistingLocalBackupFileIntact(BackupFileSnapshot snap, CancellationToken ct = default)
     {
         if (!snap.RemoteExisted) return true;
         if (string.IsNullOrWhiteSpace(snap.BackupLocalPath)) return false;
         if (string.IsNullOrWhiteSpace(snap.Sha256)) return false;
+        ct.ThrowIfCancellationRequested();
         try
         {
             if (!File.Exists(snap.BackupLocalPath)) return false;
             using var fs = new FileStream(snap.BackupLocalPath, FileMode.Open, FileAccess.Read, FileShare.Read);
             if (snap.RemoteSize >= 0 && fs.Length != snap.RemoteSize) return false;
-            byte[] hash = SHA256.HashData(fs);
-            string actualSha = Convert.ToHexString(hash).ToLowerInvariant();
+            string actualSha = ComputeFileSha256Cancellable(fs, ct);
             return string.Equals(actualSha, snap.Sha256.Trim(), StringComparison.OrdinalIgnoreCase);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
         }
         catch
         {

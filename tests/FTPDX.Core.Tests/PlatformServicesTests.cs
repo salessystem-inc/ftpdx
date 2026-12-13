@@ -12384,5 +12384,346 @@ public sealed class PlatformServicesTests : IDisposable
         Assert.Equal(Path.GetFullPath(recA.PreservedLocalPath), Path.GetFullPath(snapshots["/a.html"].BackupLocalPath));
         Assert.True(FtpTransferEngine.IsExistingLocalBackupFileIntact(snapshots["/a.html"]));
     }
+
+    [Fact]
+    public async Task ReconcileBackupSummaryWithLiveFilesAsync_ComputesSha256AtMostOncePerFile_AcrossLargeMultiFileBackup()
+    {
+        // P2-01 (v1.2.14):
+        // Create 6 multi-megabyte backup files (6 x 1 MiB = 6 MiB total) present in BOTH manifest.json and in-memory snapshots,
+        // plus 1 auto-recovered file whose path changed on disk ->
+        // ReconcileBackupSummaryWithLiveFilesAsync MUST compute SHA-256 EXACTLY ONCE per file (never 2x/3x!),
+        // emit progress updates, and report accurate BackedUpCount=6 & TotalBytes=6 MiB!
+        string snapDir = Path.Combine(_tempRoot, "v1214_p201_single_hash");
+        string filesDir = Path.Combine(snapDir, "files");
+        Directory.CreateDirectory(filesDir);
+        string manifestPath = Path.Combine(snapDir, "manifest.json");
+        var conn = new FtpConnectionInfo("ftp.example.jp", 21, "deploy", "secret", EncryptionOption.PlainFtp);
+        var syncRoot = new object();
+        var snapshots = new System.Collections.Concurrent.ConcurrentDictionary<string, BackupFileSnapshot>(StringComparer.Ordinal);
+
+        const int fileCount = 6;
+        const int fileSize = 1024 * 1024; // 1 MiB each
+        var payload = new byte[fileSize];
+        for (int i = 0; i < fileCount; i++)
+        {
+            Array.Fill(payload, (byte)(0x41 + i));
+            string fPath = Path.Combine(filesDir, $"large_{i}.bin");
+            File.WriteAllBytes(fPath, payload);
+            string sha = FtpTransferEngine.ComputeFileSha256Strict(fPath);
+            snapshots[$"/large_{i}.bin"] = new BackupFileSnapshot(
+                $"/large_{i}.bin", true, fileSize, DateTime.UtcNow, fPath, $"files/large_{i}.bin", sha, false);
+        }
+        FtpTransferEngine.WriteBackupManifestStrict(snapDir, conn, conn.Host, "/", snapshots, syncRoot);
+
+        // Simulate auto-recovery on /large_0.bin (moves to a new .recovered_* file on disk while in-memory snapshots still points to deleted large_0.bin)
+        string oldLarge0 = snapshots["/large_0.bin"].BackupLocalPath;
+        string sha0 = snapshots["/large_0.bin"].Sha256;
+        string recLarge0 = Path.Combine(filesDir, "large_0.bin.recovered_20261214_010000_000");
+        File.Move(oldLarge0, recLarge0);
+        var entry0 = new UploadJournalEntry
+        {
+            Id = "v1214-large-0",
+            ResourceKey = FtpTransferEngine.BuildResourceKey(conn),
+            SiteKey = FtpTransferEngine.BuildSiteKey(conn),
+            Host = conn.Host,
+            Port = conn.Port,
+            User = conn.User,
+            RemotePath = "/large_0.bin",
+            LocalBackupRequirement = LocalBackupRequirement.Required,
+            LocalBackupPath = oldLarge0,
+            LocalBackupSha256 = sha0,
+            LocalBackupSize = fileSize,
+            LocalBackupSnapshotDir = snapDir,
+            LocalBackupManifestPath = manifestPath
+        };
+        FtpTransferEngine.UpdateBackupManifestAfterAutoRecoveryStrict(oldLarge0, entry0, conn, recLarge0, sha0, fileSize);
+
+        var rawSummary = new UploadBackupSummary(
+            Enabled: true, SnapshotDirectory: snapDir, CheckedCount: fileCount, BackedUpCount: fileCount,
+            NewFileCount: 0, FailedCount: 0, TotalBytes: (long)fileCount * fileSize,
+            WasCanceled: false, AuthFailed: false, AbortedUpload: false, AbortReason: null,
+            Snapshots: snapshots, ManifestPath: manifestPath, FilesDirectory: filesDir, ManifestSyncRoot: syncRoot);
+
+        var hashCallsByFile = new System.Collections.Concurrent.ConcurrentDictionary<string, int>(StringComparer.Ordinal);
+        var progressEvents = new List<(int Checked, int Intact, int Total, string Path)>();
+
+        var reconciled = await FtpTransferEngine.ReconcileBackupSummaryWithLiveFilesAsync(
+            rawSummary,
+            CancellationToken.None,
+            onBackupProgress: (chk, saved, tot, p) => progressEvents.Add((chk, saved, tot, p)),
+            computeSha256Override: (fullPath, tok) =>
+            {
+                hashCallsByFile.AddOrUpdate(fullPath, 1, (_, prev) => prev + 1);
+                using var fs = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.Read);
+                return FtpTransferEngine.ComputeFileSha256Cancellable(fs, tok);
+            });
+
+        Assert.NotNull(reconciled);
+        Assert.False(reconciled!.WasCanceled);
+        Assert.Equal(fileCount, reconciled.BackedUpCount);
+        Assert.Equal((long)fileCount * fileSize, reconciled.TotalBytes);
+
+        // CRITICAL P2-01 assertion: EVERY file hashed EXACTLY ONCE (zero 2x/3x duplicate hashing)!
+        Assert.Equal(fileCount, hashCallsByFile.Count);
+        Assert.All(hashCallsByFile.Values, calls => Assert.Equal(1, calls));
+        Assert.Equal(fileCount, progressEvents.Count);
+        Assert.Equal((fileCount, fileCount, fileCount), (progressEvents[^1].Checked, progressEvents[^1].Intact, progressEvents[^1].Total));
+        Assert.Equal(Path.GetFullPath(recLarge0), Path.GetFullPath(snapshots["/large_0.bin"].BackupLocalPath));
+    }
+
+    private sealed class RecordingSingleThreadSyncContext : SynchronizationContext
+    {
+        public override void Post(SendOrPostCallback d, object? state) => ThreadPool.QueueUserWorkItem(_ => d(state));
+    }
+
+    [Fact]
+    public async Task ReconcileBackupSummaryWithLiveFilesAsync_RunsOffCallerGuiThread_DoesNotBlockCallerThread()
+    {
+        // P2-01 (v1.2.14):
+        // Simulate a GUI thread with a custom SynchronizationContext installed.
+        // Calling ReconcileBackupSummaryWithLiveFilesAsync MUST execute file hashing on a background thread
+        // (different ManagedThreadId from the caller thread), keeping the GUI thread completely unblocked!
+        string snapDir = Path.Combine(_tempRoot, "v1214_p201_off_ui");
+        string filesDir = Path.Combine(snapDir, "files");
+        Directory.CreateDirectory(filesDir);
+        string manifestPath = Path.Combine(snapDir, "manifest.json");
+        var conn = new FtpConnectionInfo("ftp.example.jp", 21, "deploy", "secret", EncryptionOption.PlainFtp);
+        var syncRoot = new object();
+        var snapshots = new System.Collections.Concurrent.ConcurrentDictionary<string, BackupFileSnapshot>(StringComparer.Ordinal);
+
+        string fPath = Path.Combine(filesDir, "ui_test.html");
+        File.WriteAllText(fPath, "UI_RESPONSIVE_16", new UTF8Encoding(false));
+        string sha = FtpTransferEngine.ComputeFileSha256Strict(fPath);
+        snapshots["/ui_test.html"] = new BackupFileSnapshot("/ui_test.html", true, 16, DateTime.UtcNow, fPath, "files/ui_test.html", sha, false);
+        FtpTransferEngine.WriteBackupManifestStrict(snapDir, conn, conn.Host, "/", snapshots, syncRoot);
+
+        var rawSummary = new UploadBackupSummary(
+            Enabled: true, SnapshotDirectory: snapDir, CheckedCount: 1, BackedUpCount: 1,
+            NewFileCount: 0, FailedCount: 0, TotalBytes: 16,
+            WasCanceled: false, AuthFailed: false, AbortedUpload: false, AbortReason: null,
+            Snapshots: snapshots, ManifestPath: manifestPath, FilesDirectory: filesDir, ManifestSyncRoot: syncRoot);
+
+        int callerThreadId = Environment.CurrentManagedThreadId;
+        int hashWorkerThreadId = -1;
+        using var hashEntered = new ManualResetEventSlim(false);
+        using var allowFinish = new ManualResetEventSlim(false);
+
+        var prevCtx = SynchronizationContext.Current;
+        SynchronizationContext.SetSynchronizationContext(new RecordingSingleThreadSyncContext());
+        try
+        {
+            Task<UploadBackupSummary?> reconcileTask = FtpTransferEngine.ReconcileBackupSummaryWithLiveFilesAsync(
+                rawSummary,
+                CancellationToken.None,
+                computeSha256Override: (fullPath, tok) =>
+                {
+                    hashWorkerThreadId = Environment.CurrentManagedThreadId;
+                    hashEntered.Set();
+                    Assert.True(allowFinish.Wait(TimeSpan.FromSeconds(5)));
+                    using var fs = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.Read);
+                    return FtpTransferEngine.ComputeFileSha256Cancellable(fs, tok);
+                });
+
+            // Caller ("GUI") thread MUST remain free while hashing is paused in background!
+            Assert.True(hashEntered.Wait(TimeSpan.FromSeconds(5)));
+            Assert.False(reconcileTask.IsCompleted);
+            allowFinish.Set();
+
+            var reconciled = await reconcileTask;
+            Assert.NotNull(reconciled);
+            Assert.Equal(1, reconciled!.BackedUpCount);
+            Assert.NotEqual(-1, hashWorkerThreadId);
+            Assert.NotEqual(callerThreadId, hashWorkerThreadId);
+        }
+        finally
+        {
+            SynchronizationContext.SetSynchronizationContext(prevCtx);
+        }
+    }
+
+    [Fact]
+    public async Task ReconcileBackupSummaryWithLiveFilesAsync_CancelsPromptlyMidVerification_AndReportsOnlyVerifiedIntactCount()
+    {
+        // P2-01 (v1.2.14):
+        // 5 backup files exist. Cancel the CancellationToken during verification of file #2 ->
+        // MUST abort promptly WITHOUT hashing files #3..#5, return WasCanceled=true, and report BackedUpCount=1 (only verified file #1)!
+        string snapDir = Path.Combine(_tempRoot, "v1214_p201_cancel");
+        string filesDir = Path.Combine(snapDir, "files");
+        Directory.CreateDirectory(filesDir);
+        string manifestPath = Path.Combine(snapDir, "manifest.json");
+        var conn = new FtpConnectionInfo("ftp.example.jp", 21, "deploy", "secret", EncryptionOption.PlainFtp);
+        var syncRoot = new object();
+        var snapshots = new System.Collections.Concurrent.ConcurrentDictionary<string, BackupFileSnapshot>(StringComparer.Ordinal);
+
+        for (int i = 0; i < 5; i++)
+        {
+            string f = Path.Combine(filesDir, $"c_{i}.html");
+            File.WriteAllText(f, $"CANCEL_FILE_{i:D2}!!", new UTF8Encoding(false));
+            string sha = FtpTransferEngine.ComputeFileSha256Strict(f);
+            snapshots[$"/c_{i}.html"] = new BackupFileSnapshot($"/c_{i}.html", true, 16, DateTime.UtcNow, f, $"files/c_{i}.html", sha, false);
+        }
+        FtpTransferEngine.WriteBackupManifestStrict(snapDir, conn, conn.Host, "/", snapshots, syncRoot);
+
+        var rawSummary = new UploadBackupSummary(
+            Enabled: true, SnapshotDirectory: snapDir, CheckedCount: 5, BackedUpCount: 5,
+            NewFileCount: 0, FailedCount: 0, TotalBytes: 80,
+            WasCanceled: false, AuthFailed: false, AbortedUpload: false, AbortReason: null,
+            Snapshots: snapshots, ManifestPath: manifestPath, FilesDirectory: filesDir, ManifestSyncRoot: syncRoot);
+
+        using var cts = new CancellationTokenSource();
+        int hashInvocations = 0;
+        var logs = new List<string>();
+
+        var reconciled = await FtpTransferEngine.ReconcileBackupSummaryWithLiveFilesAsync(
+            rawSummary,
+            cts.Token,
+            log: msg => logs.Add(msg),
+            computeSha256Override: (fullPath, tok) =>
+            {
+                int n = Interlocked.Increment(ref hashInvocations);
+                if (n == 2)
+                {
+                    cts.Cancel();
+                    tok.ThrowIfCancellationRequested();
+                }
+                using var fs = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.Read);
+                return FtpTransferEngine.ComputeFileSha256Cancellable(fs, tok);
+            });
+
+        Assert.NotNull(reconciled);
+        Assert.True(reconciled!.WasCanceled);
+        Assert.Equal(2, hashInvocations); // Stopped right at file #2; files #3..#5 NEVER hashed!
+        Assert.Equal(1, reconciled.BackedUpCount);
+        Assert.Equal(16L, reconciled.TotalBytes);
+        Assert.Contains(logs, l => l.Contains("バックアップ最終検証中断"));
+    }
+
+    [Fact]
+    public async Task ReconcileBackupSummaryWithLiveFilesAsync_ReleasesManifestLockDuringHashingAndReVerifiesConcurrentAutoRecovery()
+    {
+        // P2-01 (v1.2.14):
+        // While ReconcileBackupSummaryWithLiveFilesAsync is hashing file #1 ("/a.html"), a concurrent auto-recovery
+        // runs on the SAME snapshot for file #2 ("/b.html") and updates manifest.json!
+        // Proves:
+        // 1) Cross-process manifest lock is NOT held during SHA-256 hashing -> concurrent auto-recovery succeeds immediately without timeout!
+        // 2) Reconcile detects the concurrent manifest.json update, re-checks ONLY the changed entry (/b.html) without re-hashing unchanged /a.html,
+        //    and returns BackedUpCount=2 with snapshots["/b.html"] pointing to the newly recovered file!
+        string snapDir = Path.Combine(_tempRoot, "v1214_p201_concurrent_rec");
+        string filesDir = Path.Combine(snapDir, "files");
+        Directory.CreateDirectory(filesDir);
+        string manifestPath = Path.Combine(snapDir, "manifest.json");
+        var conn = new FtpConnectionInfo("ftp.example.jp", 21, "deploy", "secret", EncryptionOption.PlainFtp);
+        var syncRoot = new object();
+        var snapshots = new System.Collections.Concurrent.ConcurrentDictionary<string, BackupFileSnapshot>(StringComparer.Ordinal);
+
+        string origA = Path.Combine(filesDir, "a.html");
+        string origB = Path.Combine(filesDir, "b.html");
+        File.WriteAllText(origA, "ORIG_A_16_BYTES!", new UTF8Encoding(false));
+        File.WriteAllText(origB, "ORIG_B_16_BYTES!", new UTF8Encoding(false));
+        string shaA = FtpTransferEngine.ComputeFileSha256Strict(origA);
+        string shaB = FtpTransferEngine.ComputeFileSha256Strict(origB);
+
+        snapshots["/a.html"] = new BackupFileSnapshot("/a.html", true, 16, DateTime.UtcNow, origA, "files/a.html", shaA, false);
+        snapshots["/b.html"] = new BackupFileSnapshot("/b.html", true, 16, DateTime.UtcNow, origB, "files/b.html", shaB, false);
+        FtpTransferEngine.WriteBackupManifestStrict(snapDir, conn, conn.Host, "/", snapshots, syncRoot);
+
+        // Delete origB before reconciliation starts (auto-recovery will recover it WHILE /a.html is being hashed!)
+        File.Delete(origB);
+        var entryB = new UploadJournalEntry
+        {
+            Id = "v1214-conc-rec-b",
+            ResourceKey = FtpTransferEngine.BuildResourceKey(conn),
+            SiteKey = FtpTransferEngine.BuildSiteKey(conn),
+            Host = conn.Host,
+            Port = conn.Port,
+            User = conn.User,
+            RemotePath = "/b.html",
+            OldRemotePath = "/._ftpdx_old_b14.ftpdxold",
+            OriginalSize = 16,
+            ExpectedNewSize = 15,
+            State = UploadJournalState.Swapped,
+            LocalBackupRequirement = LocalBackupRequirement.Required,
+            LocalBackupPath = origB,
+            LocalBackupSha256 = shaB,
+            LocalBackupSize = 16,
+            LocalBackupSnapshotDir = snapDir,
+            LocalBackupManifestPath = manifestPath
+        };
+        UploadRecoveryJournal.RegisterNewStrict(entryB);
+
+        var rawSummary = new UploadBackupSummary(
+            Enabled: true, SnapshotDirectory: snapDir, CheckedCount: 2, BackedUpCount: 2,
+            NewFileCount: 0, FailedCount: 0, TotalBytes: 32,
+            WasCanceled: false, AuthFailed: false, AbortedUpload: false, AbortReason: null,
+            Snapshots: snapshots, ManifestPath: manifestPath, FilesDirectory: filesDir, ManifestSyncRoot: syncRoot);
+
+        int aHashCount = 0;
+        int bRecoveredHashCount = 0;
+        bool triggeredConcurrentRecovery = false;
+        string? recoveredBPath = null;
+        var logs = new List<string>();
+
+        var reconciled = await FtpTransferEngine.ReconcileBackupSummaryWithLiveFilesAsync(
+            rawSummary,
+            CancellationToken.None,
+            log: msg => logs.Add(msg),
+            computeSha256Override: (fullPath, tok) =>
+            {
+                if (string.Equals(Path.GetFullPath(fullPath), Path.GetFullPath(origA), StringComparison.OrdinalIgnoreCase))
+                {
+                    Interlocked.Increment(ref aHashCount);
+                    if (!triggeredConcurrentRecovery)
+                    {
+                        triggeredConcurrentRecovery = true;
+                        // Run real auto-recovery on ANOTHER thread while reconciliation is actively hashing /a.html!
+                        // If Reconcile held the cross-process manifest lock, this would deadlock/timeout!
+                        var recTask = Task.Run(async () =>
+                            await FtpTransferEngine.TryRecoverLocalBackupFromServerOldDuringAutoRecoveryAsync(
+                                new FakeStagedBackupClient("ORIG_B_16_BYTES!"), conn, entryB, _ => { }, CancellationToken.None));
+                        Assert.True(recTask.Wait(TimeSpan.FromSeconds(5)), "Concurrent auto-recovery was blocked by manifest lock during SHA-256 hashing!");
+                        var recRes = recTask.Result;
+                        Assert.Equal(LocalBackupRecoveryStatus.MatchedOriginal, recRes.Status);
+                        recoveredBPath = recRes.PreservedLocalPath;
+                    }
+                }
+                else
+                {
+                    Interlocked.Increment(ref bRecoveredHashCount);
+                }
+
+                using var fs = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.Read);
+                return FtpTransferEngine.ComputeFileSha256Cancellable(fs, tok);
+            });
+
+        Assert.NotNull(reconciled);
+        Assert.Equal(2, reconciled!.BackedUpCount);
+        Assert.Equal(32L, reconciled.TotalBytes);
+        Assert.NotNull(recoveredBPath);
+        Assert.Equal(Path.GetFullPath(recoveredBPath!), Path.GetFullPath(snapshots["/b.html"].BackupLocalPath));
+        // /a.html MUST STILL have been hashed ONLY ONCE (re-check pass hits cache for unchanged /a.html)!
+        Assert.Equal(1, aHashCount);
+        Assert.Equal(1, bRecoveredHashCount);
+        Assert.Contains(logs, l => l.Contains("並行更新を検知"));
+    }
+
+    [Fact]
+    public void IsExistingLocalBackupFileIntact_WithCanceledToken_ThrowsOperationCanceledException()
+    {
+        // P2-01 (v1.2.14): Verify streaming SHA-256 helper & IsExistingLocalBackupFileIntact honor CancellationToken
+        string dir = Path.Combine(_tempRoot, "v1214_p201_ct_intact");
+        Directory.CreateDirectory(dir);
+        string f = Path.Combine(dir, "big.bin");
+        byte[] data = new byte[600_000];
+        Array.Fill(data, (byte)0x55);
+        File.WriteAllBytes(f, data);
+        string sha = FtpTransferEngine.ComputeFileSha256Strict(f);
+
+        var snap = new BackupFileSnapshot("/big.bin", true, data.Length, DateTime.UtcNow, f, "files/big.bin", sha, false);
+        Assert.True(FtpTransferEngine.IsExistingLocalBackupFileIntact(snap, CancellationToken.None));
+
+        using var cts = new CancellationTokenSource();
+        cts.Cancel();
+        Assert.Throws<OperationCanceledException>(() => FtpTransferEngine.IsExistingLocalBackupFileIntact(snap, cts.Token));
+    }
 }
 

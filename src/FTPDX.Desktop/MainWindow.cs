@@ -24,7 +24,7 @@ namespace FTPDX.Desktop;
 
 public sealed class MainWindow : Window
 {
-    private const string AppVersion = "1.2.13";
+    private const string AppVersion = "1.2.14";
 
     private readonly FtpTransferEngine _engine = new();
     private readonly AppSettings _settings;
@@ -2292,7 +2292,7 @@ public sealed class MainWindow : Window
                 OnTransferProgress,
                 ct,
                 backupConfig: backupCfg,
-                onBackupProgress: (done, total, backed, cur) => UpdateProgressText(T("status.backing_up", done, total, backed, cur)),
+                onBackupProgress: (checkedCount, savedCount, totalCount, cur) => UpdateProgressText(T("status.backing_up", checkedCount, totalCount, savedCount, cur)),
                 onScanProgress: (found, cur) => UpdateProgressText(T("status.scanning", found, cur)),
                 confirmUnknownTargetsAsync: ConfirmResolvedUnknownTargetsOnUiAsync,
                 remoteArchiveConfig: archiveCfg);
@@ -2438,7 +2438,7 @@ public sealed class MainWindow : Window
                 OnTransferProgress,
                 ct,
                 backupConfig: backupCfg,
-                onBackupProgress: (done, total, backed, cur) => UpdateProgressText(T("status.backing_up", done, total, backed, cur)),
+                onBackupProgress: (checkedCount, savedCount, totalCount, cur) => UpdateProgressText(T("status.backing_up", checkedCount, totalCount, savedCount, cur)),
                 localBaseRootDir: _currentLocalDir,
                 remoteBaseForManifest: preview.DestinationRoot,
                 priorScanErrors: preview.ScanErrors,
@@ -2499,6 +2499,7 @@ public sealed class MainWindow : Window
                 OnTransferProgress,
                 ct,
                 backupConfig: backupCfg,
+                onBackupProgress: (checkedCount, savedCount, totalCount, cur) => UpdateProgressText(T("status.backing_up", checkedCount, totalCount, savedCount, cur)),
                 localBaseRootDir: _currentLocalDir,
                 remoteBaseForManifest: retryRemoteBase,
                 confirmUnknownTargetsAsync: ConfirmResolvedUnknownTargetsOnUiAsync,

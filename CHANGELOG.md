@@ -1,3 +1,14 @@
+## [v1.2.14] - 2026-12-14 (v1.2.13 徹底レビュー P2 全 1 件修正: バックアップ最終集計の SHA-256 重複計算撤廃・GUI スレッド完全分離・排他ロック最小化・進捗＆キャンセル対応・並行更新差分再検証 ＋ macOS/Linux 事前バックアップ進捗引数順修正)
+
+### Fixed & Improved (P2: 全 1 件完了 ＋ 進捗表示改善)
+- **【P2-01】大容量バックアップ時の転送完了集計で発生していた SHA-256 の重複計算（最大 3 回）・GUI スレッド同期ブロック・排他ロック長時間保持・キャンセル非対応を全面解消 (`src/FTPDX.Core/FtpTransferEngine.cs`)**:
+  - `ReconcileBackupSummaryWithLiveFilesAsync()` および 256 KB チャンク単位のキャンセル対応ハッシュ関数 `ComputeFileSha256Cancellable()` を新設し、`UploadPathsAsync`・`ExecutePreparedJobsAsync`・`RetryFailedItemsAsync` のすべてでバックグラウンドスレッド (`Task.Run`) へ完全移譲。
+  - 同一物理ファイル `(正規化パス, バイト長, UTC 更新時刻)` に対する SHA-256 メモ化キャッシュを導入し、ディスク `manifest.json` 照合・メモリ同期・最終件数集計を通じて **1 ファイルあたり最大 1 回** のハッシュ計算へ削減（10 GB 転送時の読込量を 30 GB → 10 GB へ 1/3 化）。
+  - クロスプロセス排他ロックの保持を `manifest.json` のバイト読込のみ (`<1ms`) へ最小化し、全ファイル検証はロック外で実行。検証後に `manifest.json` の SHA-256 が並行更新されていた場合のみ、未検証の差分ファイルだけを追加再検証（最大 2 回、キャッシュ済み無変更ファイルは再計算なし）。
+  - 最終検証中も `onBackupProgress` で進捗を通知し、`CancellationToken` による即時中断時は検証済み健全件数のみを正確に返却。
+- **【macOS・Linux 進捗表示改善】Avalonia 版 (`src/FTPDX.Desktop/MainWindow.cs`) の `onBackupProgress` コールバック引数順 `(checkedCount, savedCount, totalCount, cur)` を `status.backing_up` の書式順へ整合修正し、`RetryFailedAsync` にも `onBackupProgress` を接続**。
+- **【自動回帰テスト拡充】大容量複数ファイルの 1 回限定 SHA-256 検証、カスタム `SynchronizationContext` 下での GUI スレッド非ブロック検証、検証途中の即時キャンセル＆確認済み件数報告、検証中の並行自動復旧（ロック非保持＋差分再検証＋無変更ファイル再計算ゼロ）、およびチャンク単位キャンセル検証の 5 件の `[Fact]` テストを追加（計 564 実行ケース：3 OS Core 527 ケース ＋ Windows 37 ケース）**。
+
 ## [v1.2.13] - 2026-12-14 (v1.2.12 徹底レビュー P2 全 2 件修正: 長い日本語フォルダ名変換の UTF-8 バイト長制限統一、ディスク manifest.json・メモリ snapshots・最終退避集計の 3 者間整合統一)
 
 ### Fixed & Improved (P2: 全 2 件完了)
