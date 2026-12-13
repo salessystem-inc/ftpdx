@@ -12144,5 +12144,245 @@ public sealed class PlatformServicesTests : IDisposable
 
         Assert.Empty(Directory.GetFiles(filesDir, ".ftpdx_autorec_bk_*.tmp"));
     }
+
+    [Fact]
+    public void SanitizeWindowsSegmentWithHash_LongJapaneseDirectoryNames_RespectsUtf8ByteAndUtf16LimitsAndAvoidsCollisions()
+    {
+        // P2-01 (v1.2.13):
+        // 83 Japanese characters + invalid ':' = 250 UTF-8 bytes. Previously appending "_<8hex>" produced 259 UTF-8 bytes (ENAMETOOLONG on Linux/macOS)!
+        // Must now be strictly <= 240 UTF-8 bytes AND <= 240 UTF-16 chars, deterministic, and distinct for two different long names!
+        char[] invalidChars = PlatformServices.PathService.GetPortableInvalidFileNameChars();
+        string rawDirA = new string('あ', 82) + ":A"; // 248 UTF-8 bytes with invalid ':'
+        string rawDirB = new string('あ', 82) + ":B"; // 248 UTF-8 bytes with invalid ':'
+        string rawDirNoInvalid = new string('漢', 84); // 252 UTF-8 bytes without invalid chars (exceeds 240 UTF-8 byte limit!)
+
+        string sanA = FtpTransferEngine.SanitizeWindowsSegmentWithHash(rawDirA, invalidChars, preserveExtension: false);
+        string sanA2 = FtpTransferEngine.SanitizeWindowsSegmentWithHash(rawDirA, invalidChars, preserveExtension: false);
+        string sanB = FtpTransferEngine.SanitizeWindowsSegmentWithHash(rawDirB, invalidChars, preserveExtension: false);
+        string sanNoInv = FtpTransferEngine.SanitizeWindowsSegmentWithHash(rawDirNoInvalid, invalidChars, preserveExtension: false);
+
+        Assert.Equal(sanA, sanA2);
+        Assert.NotEqual(sanA, sanB);
+        foreach (string s in new[] { sanA, sanB, sanNoInv })
+        {
+            Assert.True(s.Length <= 240, $"Sanitized dir exceeded 240 chars: {s.Length}");
+            Assert.True(Encoding.UTF8.GetByteCount(s) <= 240, $"Sanitized dir exceeded 240 UTF-8 bytes: {Encoding.UTF8.GetByteCount(s)}");
+            Assert.DoesNotContain(':', s);
+        }
+
+        // Verify actual filesystem directory creation succeeds on current OS!
+        string testParent = Path.Combine(_tempRoot, "v1213_p201_dirs");
+        Directory.CreateDirectory(testParent);
+        foreach (string s in new[] { sanA, sanB, sanNoInv })
+        {
+            string full = Path.Combine(testParent, s);
+            Directory.CreateDirectory(full);
+            Assert.True(Directory.Exists(full));
+        }
+    }
+
+    [Fact]
+    public void BuildSafeLocalPath_DownloadIntoLongJapaneseDirectoryWithInvalidChar_CreatesDirectoryAndFileCleanlyOnFilesystem()
+    {
+        // P2-01 (v1.2.13):
+        // Normal download target inside a 250-byte Japanese directory name containing invalid ':'
+        // MUST transform safely to <= 240 UTF-8 bytes and actually allow Directory.CreateDirectory + File.WriteAllText!
+        string dlRoot = Path.Combine(_tempRoot, "v1213_p201_dl");
+        Directory.CreateDirectory(dlRoot);
+        string longJpDir = new string('日', 82) + ":folder"; // 253 UTF-8 bytes
+        string remotePath = $"/{longJpDir}/report.html";
+
+        string localDest = FtpTransferEngine.BuildSafeLocalPath(dlRoot, remotePath, out bool wasTransformed);
+        Assert.True(wasTransformed);
+
+        string parentDir = Path.GetDirectoryName(localDest)!;
+        string dirLeaf = Path.GetFileName(parentDir);
+        Assert.True(dirLeaf.Length <= 240);
+        Assert.True(Encoding.UTF8.GetByteCount(dirLeaf) <= 240, $"Download dir leaf exceeded 240 UTF-8 bytes: {Encoding.UTF8.GetByteCount(dirLeaf)}");
+
+        Directory.CreateDirectory(parentDir);
+        File.WriteAllText(localDest, "DOWNLOADED_OK", new UTF8Encoding(false));
+        Assert.True(File.Exists(localDest));
+        Assert.Equal("DOWNLOADED_OK", File.ReadAllText(localDest, Encoding.UTF8));
+    }
+
+    [Fact]
+    public void BuildUniqueBackupDestinationPath_PreUploadBackupIntoLongJapaneseDirectory_CreatesDirectoryAndBackupFileCleanly()
+    {
+        // P2-01 (v1.2.13):
+        // Pre-upload backup destination inside a long Japanese directory name (with invalid '?' and 250+ UTF-8 bytes)
+        // MUST map through RemoteDirectoryLocalPathMapper within <= 240 UTF-8 bytes and create the backup file cleanly!
+        string filesDir = Path.Combine(_tempRoot, "v1213_p201_bk", "files");
+        Directory.CreateDirectory(filesDir);
+        var dirMapper = new RemoteDirectoryLocalPathMapper(filesDir);
+        var usedPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        string longJpDir = new string('本', 82) + "?sub"; // 250 UTF-8 bytes
+        string remotePath = $"/{longJpDir}/index.html";
+
+        string bkDest = FtpTransferEngine.BuildUniqueBackupDestinationPath(
+            filesDir, remotePath, dirMapper, usedPaths, null, out bool renamedForWindows);
+        Assert.True(renamedForWindows);
+
+        string bkParent = Path.GetDirectoryName(bkDest)!;
+        string bkDirLeaf = Path.GetFileName(bkParent);
+        Assert.True(bkDirLeaf.Length <= 240);
+        Assert.True(Encoding.UTF8.GetByteCount(bkDirLeaf) <= 240, $"Backup dir leaf exceeded 240 UTF-8 bytes: {Encoding.UTF8.GetByteCount(bkDirLeaf)}");
+
+        Directory.CreateDirectory(bkParent);
+        File.WriteAllText(bkDest, "PRE_BACKUP_16BYT", new UTF8Encoding(false));
+        Assert.True(File.Exists(bkDest));
+        Assert.Equal("PRE_BACKUP_16BYT", File.ReadAllText(bkDest, Encoding.UTF8));
+    }
+
+    [Fact]
+    public async Task WriteBackupManifestStrict_SyncsAutoRecoveredDiskEntriesBackIntoInMemorySnapshots()
+    {
+        // P2-02 (v1.2.13):
+        // After auto-recovery recovers "/a.html" to "files/a.html.recovered_..." on disk (while in-memory snapshots["/a.html"] still points to deleted "files/a.html"),
+        // calling WriteBackupManifestStrict for "/b.html" MUST sync "/a.html"'s latest recovered path & metadata back into the in-memory `snapshots` dictionary!
+        string snapDir = Path.Combine(_tempRoot, "v1213_p202_sync_mem");
+        string filesDir = Path.Combine(snapDir, "files");
+        Directory.CreateDirectory(filesDir);
+        string manifestPath = Path.Combine(snapDir, "manifest.json");
+        var conn = new FtpConnectionInfo("ftp.example.jp", 21, "deploy", "secret", EncryptionOption.PlainFtp);
+        var syncRoot = new object();
+        var snapshots = new System.Collections.Concurrent.ConcurrentDictionary<string, BackupFileSnapshot>(StringComparer.Ordinal);
+
+        string origA = Path.Combine(filesDir, "a.html");
+        string origB = Path.Combine(filesDir, "b.html");
+        File.WriteAllText(origA, "ORIG_A_16_BYTES!", new UTF8Encoding(false));
+        File.WriteAllText(origB, "ORIG_B_16_BYTES!", new UTF8Encoding(false));
+        string shaA = FtpTransferEngine.ComputeFileSha256Strict(origA);
+        string shaB = FtpTransferEngine.ComputeFileSha256Strict(origB);
+
+        snapshots["/a.html"] = new BackupFileSnapshot("/a.html", true, 16, DateTime.UtcNow, origA, "files/a.html", shaA, false);
+        snapshots["/b.html"] = new BackupFileSnapshot("/b.html", true, 16, DateTime.UtcNow, origB, "files/b.html", shaB, false);
+        FtpTransferEngine.WriteBackupManifestStrict(snapDir, conn, conn.Host, "/", snapshots, syncRoot);
+
+        // Delete origA and recover via auto-recovery on disk (in-memory snapshots["/a.html"] is now stale!)
+        File.Delete(origA);
+        var entryA = new UploadJournalEntry
+        {
+            Id = "v1213-sync-mem-a",
+            ResourceKey = FtpTransferEngine.BuildResourceKey(conn),
+            SiteKey = FtpTransferEngine.BuildSiteKey(conn),
+            Host = conn.Host,
+            Port = conn.Port,
+            User = conn.User,
+            RemotePath = "/a.html",
+            OldRemotePath = "/._ftpdx_old_sm.ftpdxold",
+            OriginalSize = 16,
+            ExpectedNewSize = 15,
+            State = UploadJournalState.Swapped,
+            LocalBackupRequirement = LocalBackupRequirement.Required,
+            LocalBackupPath = origA,
+            LocalBackupSha256 = shaA,
+            LocalBackupSize = 16,
+            LocalBackupSnapshotDir = snapDir,
+            LocalBackupManifestPath = manifestPath
+        };
+        UploadRecoveryJournal.RegisterNewStrict(entryA);
+        var recA = await FtpTransferEngine.TryRecoverLocalBackupFromServerOldDuringAutoRecoveryAsync(
+            new FakeStagedBackupClient("ORIG_A_16_BYTES!"), conn, entryA, _ => { }, CancellationToken.None);
+        Assert.Equal(LocalBackupRecoveryStatus.MatchedOriginal, recA.Status);
+
+        // Commit /b.html re-backup via WriteBackupManifestStrict
+        string rebackupB = Path.Combine(filesDir, "b.html.before_overwrite_120000_000");
+        File.WriteAllText(rebackupB, "REBACKUP_B_16BYT", new UTF8Encoding(false));
+        string shaB2 = FtpTransferEngine.ComputeFileSha256Strict(rebackupB);
+        var snapB2 = new BackupFileSnapshot("/b.html", true, 16, DateTime.UtcNow, rebackupB, "files/b.html.before_overwrite_120000_000", shaB2, true, WasRebackedUpBeforeUpload: true);
+        FtpTransferEngine.WriteBackupManifestStrict(snapDir, conn, conn.Host, "/", snapshots, syncRoot, pendingCommitEntry: snapB2);
+
+        // In-memory snapshots["/a.html"] MUST now point to the recovered file on disk AND be intact!
+        var memA = snapshots["/a.html"];
+        Assert.Equal(Path.GetFullPath(recA.PreservedLocalPath), Path.GetFullPath(memA.BackupLocalPath));
+        Assert.StartsWith("files/a.html.recovered_", memA.RelativeBackupPath);
+        Assert.Equal(shaA, memA.Sha256);
+        Assert.True(FtpTransferEngine.IsExistingLocalBackupFileIntact(memA));
+        Assert.Equal(Path.GetFullPath(rebackupB), Path.GetFullPath(snapshots["/b.html"].BackupLocalPath));
+    }
+
+    [Fact]
+    public async Task ReconcileBackupSummaryWithLiveFiles_ReconcilesWithOnDiskAutoRecoveredManifestAndReportsAccurateCountAndBytes()
+    {
+        // P2-02 (v1.2.13):
+        // Even if NO further WriteBackupManifestStrict ran after auto-recovery updated manifest.json on disk,
+        // ReconcileBackupSummaryWithLiveFiles MUST read the locked on-disk manifest.json, update stale summary.Snapshots["/a.html"],
+        // and accurately report BackedUpCount=2 and TotalBytes=48 (16 + 32)!
+        string snapDir = Path.Combine(_tempRoot, "v1213_p202_reconcile");
+        string filesDir = Path.Combine(snapDir, "files");
+        Directory.CreateDirectory(filesDir);
+        string manifestPath = Path.Combine(snapDir, "manifest.json");
+        var conn = new FtpConnectionInfo("ftp.example.jp", 21, "deploy", "secret", EncryptionOption.PlainFtp);
+        var syncRoot = new object();
+        var snapshots = new System.Collections.Concurrent.ConcurrentDictionary<string, BackupFileSnapshot>(StringComparer.Ordinal);
+
+        string origA = Path.Combine(filesDir, "a.html");
+        string origB = Path.Combine(filesDir, "b.html");
+        File.WriteAllText(origA, "ORIG_A_16_BYTES!", new UTF8Encoding(false));                 // 16 bytes
+        File.WriteAllText(origB, "ORIG_B_32_BYTES_0123456789ABCDEF", new UTF8Encoding(false)); // 32 bytes
+        string shaA = FtpTransferEngine.ComputeFileSha256Strict(origA);
+        string shaB = FtpTransferEngine.ComputeFileSha256Strict(origB);
+
+        snapshots["/a.html"] = new BackupFileSnapshot("/a.html", true, 16, DateTime.UtcNow, origA, "files/a.html", shaA, false);
+        snapshots["/b.html"] = new BackupFileSnapshot("/b.html", true, 32, DateTime.UtcNow, origB, "files/b.html", shaB, false);
+        FtpTransferEngine.WriteBackupManifestStrict(snapDir, conn, conn.Host, "/", snapshots, syncRoot);
+
+        // Delete origA and recover via auto-recovery WITHOUT calling WriteBackupManifestStrict afterward!
+        File.Delete(origA);
+        var entryA = new UploadJournalEntry
+        {
+            Id = "v1213-reconcile-a",
+            ResourceKey = FtpTransferEngine.BuildResourceKey(conn),
+            SiteKey = FtpTransferEngine.BuildSiteKey(conn),
+            Host = conn.Host,
+            Port = conn.Port,
+            User = conn.User,
+            RemotePath = "/a.html",
+            OldRemotePath = "/._ftpdx_old_rec_a.ftpdxold",
+            OriginalSize = 16,
+            ExpectedNewSize = 15,
+            State = UploadJournalState.Swapped,
+            LocalBackupRequirement = LocalBackupRequirement.Required,
+            LocalBackupPath = origA,
+            LocalBackupSha256 = shaA,
+            LocalBackupSize = 16,
+            LocalBackupSnapshotDir = snapDir,
+            LocalBackupManifestPath = manifestPath
+        };
+        UploadRecoveryJournal.RegisterNewStrict(entryA);
+        var recA = await FtpTransferEngine.TryRecoverLocalBackupFromServerOldDuringAutoRecoveryAsync(
+            new FakeStagedBackupClient("ORIG_A_16_BYTES!"), conn, entryA, _ => { }, CancellationToken.None);
+        Assert.Equal(LocalBackupRecoveryStatus.MatchedOriginal, recA.Status);
+
+        // Pre-condition check: in-memory snapshots["/a.html"] is STILL pointing at deleted origA!
+        Assert.False(FtpTransferEngine.IsExistingLocalBackupFileIntact(snapshots["/a.html"]));
+
+        var rawSummary = new UploadBackupSummary(
+            Enabled: true,
+            SnapshotDirectory: snapDir,
+            CheckedCount: 2,
+            BackedUpCount: 2,
+            NewFileCount: 0,
+            FailedCount: 0,
+            TotalBytes: 48,
+            WasCanceled: false,
+            AuthFailed: false,
+            AbortedUpload: false,
+            AbortReason: null,
+            Snapshots: snapshots,
+            ManifestPath: manifestPath,
+            FilesDirectory: filesDir,
+            ManifestSyncRoot: syncRoot);
+
+        var reconciled = FtpTransferEngine.ReconcileBackupSummaryWithLiveFiles(rawSummary);
+        Assert.NotNull(reconciled);
+        Assert.Equal(2, reconciled!.BackedUpCount);
+        Assert.Equal(48L, reconciled.TotalBytes);
+        Assert.Equal(manifestPath, reconciled.ManifestPath);
+        Assert.Equal(Path.GetFullPath(recA.PreservedLocalPath), Path.GetFullPath(snapshots["/a.html"].BackupLocalPath));
+        Assert.True(FtpTransferEngine.IsExistingLocalBackupFileIntact(snapshots["/a.html"]));
+    }
 }
 

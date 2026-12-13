@@ -12243,10 +12243,12 @@ public class FtpTransferEngine : IAsyncDisposable
             static bool IsDiskEntryAutoRecovered(JsonObject diskObj)
                 => diskObj["recoveredByAutoRecovery"] is JsonValue bv && bv.TryGetValue(out bool b) && b;
 
+            List<BackupFileSnapshot>? persistedMergedSnapshots = null;
             try
             {
-                // P2-01 (v1.2.12): 通常アップロード側も自動復旧側と同一の MutateBackupManifestLockedStrict へ統一し、
-                // ロック内でディスク上の最新 manifest.json を読み込み、他プロセス・自動復旧の更新内容を絶対に失わずに統合保存・再検証する。
+                // P2-01 (v1.2.12) / P2-02 (v1.2.13): 通常アップロード側も自動復旧側と同一の MutateBackupManifestLockedStrict へ統一し、
+                // ロック内でディスク上の最新 manifest.json を読み込み、他プロセス・自動復旧の更新内容を絶対に失わずに統合保存・再検証したうえで、
+                // 統合済みの最新スナップショット情報をメモリ上の snapshots 辞書へも一貫反映する。
                 MutateBackupManifestLockedStrict(
                     snapshotDir,
                     manifestPath,
@@ -12309,11 +12311,17 @@ public class FtpTransferEngine : IAsyncDisposable
                         }
 
                         var sortedArr = new JsonArray();
+                        var mergedForMemory = new List<BackupFileSnapshot>(diskByRemote.Count);
                         foreach (var kv in diskByRemote.OrderBy(k => k.Key, StringComparer.Ordinal))
                         {
                             sortedArr.Add(kv.Value);
+                            if (TryParseBackupSnapshotFromManifestEntry(snapshotDir, kv.Value, out var parsedSnap, out _))
+                            {
+                                mergedForMemory.Add(parsedSnap);
+                            }
                         }
                         rootObj["entries"] = sortedArr;
+                        persistedMergedSnapshots = mergedForMemory;
                     },
                     verifyPersistedEntries: verifyArr =>
                     {
@@ -12331,6 +12339,14 @@ public class FtpTransferEngine : IAsyncDisposable
                         return backedEntries.All(e => verifiedRemotes.Contains(e.RemotePath));
                     });
 
+                // P2-02 (v1.2.13): ディスクへ確定保存・再検証された最新の統合エントリ群をメモリ上の snapshots へ同期反映する
+                if (persistedMergedSnapshots != null)
+                {
+                    foreach (var synced in persistedMergedSnapshots)
+                    {
+                        snapshots[synced.RemotePath] = synced;
+                    }
+                }
                 if (pendingCommitEntry != null)
                 {
                     snapshots[pendingCommitEntry.RemotePath] = pendingCommitEntry;
@@ -12351,12 +12367,153 @@ public class FtpTransferEngine : IAsyncDisposable
     }
 
     /// <summary>
-    /// P1-01 (v1.2.3): 転送終了時点で実際に健全に存在するローカル退避ファイル数のみを BackedUpCount へ反映し、
-    /// 消失・改変された控えが「退避完了 1 件」と誤報告されないようにする。
+    /// P2-02 (v1.2.13): manifest.json の 1 エントリ (JsonObject) からメモリ管理用の BackupFileSnapshot を安全に復元する。
+    /// スナップショットディレクトリ外を指す相対パス (パストラバーサル) や必須項目欠落は拒否する。
+    /// </summary>
+    internal static bool TryParseBackupSnapshotFromManifestEntry(
+        string snapshotDir,
+        JsonObject? entryObj,
+        out BackupFileSnapshot snapshot,
+        out bool recoveredByAutoRecovery)
+    {
+        snapshot = null!;
+        recoveredByAutoRecovery = false;
+        if (entryObj == null || string.IsNullOrWhiteSpace(snapshotDir)) return false;
+
+        string? remotePath = entryObj["remotePath"] is JsonValue rpv && rpv.TryGetValue(out string? rps) ? rps : null;
+        string? relPath = entryObj["relativeBackupPath"] is JsonValue relv && relv.TryGetValue(out string? rels) ? rels : null;
+        string? sha = entryObj["sha256"] is JsonValue shav && shav.TryGetValue(out string? shas) ? shas : null;
+        if (string.IsNullOrWhiteSpace(remotePath) || string.IsNullOrWhiteSpace(relPath) || string.IsNullOrWhiteSpace(sha))
+        {
+            return false;
+        }
+
+        string fullSnapDir = Path.GetFullPath(snapshotDir);
+        string fullLocalPath;
+        try
+        {
+            fullLocalPath = Path.GetFullPath(Path.Combine(fullSnapDir, relPath.Replace('/', Path.DirectorySeparatorChar)));
+        }
+        catch
+        {
+            return false;
+        }
+        if (!IsPathUnderDirectory(fullLocalPath, fullSnapDir))
+        {
+            return false;
+        }
+
+        long origSize = entryObj["originalSize"] is JsonValue szv && szv.TryGetValue(out long lsz) ? lsz : -1L;
+        DateTime modUtc = DateTime.MinValue;
+        if (entryObj["remoteModifiedUtc"] is JsonValue mv && mv.TryGetValue(out string? ms) && !string.IsNullOrWhiteSpace(ms))
+        {
+            if (DateTime.TryParse(ms, System.Globalization.CultureInfo.InvariantCulture,
+                System.Globalization.DateTimeStyles.AdjustToUniversal | System.Globalization.DateTimeStyles.AssumeUniversal,
+                out var parsedDt))
+            {
+                modUtc = parsedDt;
+            }
+        }
+        static bool ReadJsonBool(JsonObject obj, string propName)
+        {
+            if (obj[propName] is JsonValue jv && jv.TryGetValue(out bool bv)) return bv;
+            return false;
+        }
+        bool renamedWin = ReadJsonBool(entryObj, "renamedForWindows");
+        bool wasRebacked = ReadJsonBool(entryObj, "wasRebackedUpBeforeUpload");
+        recoveredByAutoRecovery = ReadJsonBool(entryObj, "recoveredByAutoRecovery");
+
+        snapshot = new BackupFileSnapshot(
+            RemotePath: remotePath,
+            RemoteExisted: true,
+            RemoteSize: origSize,
+            RemoteModifiedUtc: modUtc,
+            BackupLocalPath: fullLocalPath,
+            RelativeBackupPath: relPath.Replace('\\', '/'),
+            Sha256: sha,
+            RenamedForWindows: renamedWin,
+            WasRebackedUpBeforeUpload: wasRebacked || recoveredByAutoRecovery);
+        return true;
+    }
+
+    private static void SyncSnapshotsWithOnDiskManifestForReconcile(UploadBackupSummary summary)
+    {
+        if (summary.Snapshots == null || string.IsNullOrWhiteSpace(summary.SnapshotDirectory)) return;
+        string manifestPath = !string.IsNullOrWhiteSpace(summary.ManifestPath)
+            ? summary.ManifestPath
+            : Path.Combine(summary.SnapshotDirectory, "manifest.json");
+        if (!File.Exists(manifestPath)) return;
+
+        void ReadAndMergeLocked()
+        {
+            ExecuteWithBackupManifestLock(summary.SnapshotDirectory, () =>
+            {
+                if (!File.Exists(manifestPath)) return false;
+                string rawJson = File.ReadAllText(manifestPath, Encoding.UTF8);
+                if (JsonNode.Parse(rawJson) is not JsonObject rootObj || rootObj["entries"] is not JsonArray entriesArr)
+                {
+                    return false;
+                }
+
+                foreach (var node in entriesArr)
+                {
+                    if (node is not JsonObject entryObj) continue;
+                    if (!TryParseBackupSnapshotFromManifestEntry(summary.SnapshotDirectory, entryObj, out var diskSnap, out bool wasAutoRecovered))
+                    {
+                        continue;
+                    }
+                    if (!IsExistingLocalBackupFileIntact(diskSnap))
+                    {
+                        continue;
+                    }
+
+                    if (!summary.Snapshots.TryGetValue(diskSnap.RemotePath, out var curSnap))
+                    {
+                        summary.Snapshots[diskSnap.RemotePath] = diskSnap;
+                    }
+                    else if (wasAutoRecovered ||
+                             !curSnap.RemoteExisted ||
+                             !IsExistingLocalBackupFileIntact(curSnap) ||
+                             !string.Equals(curSnap.RelativeBackupPath, diskSnap.RelativeBackupPath, StringComparison.Ordinal))
+                    {
+                        summary.Snapshots[diskSnap.RemotePath] = diskSnap;
+                    }
+                }
+                return true;
+            });
+        }
+
+        try
+        {
+            if (summary.ManifestSyncRoot != null)
+            {
+                lock (summary.ManifestSyncRoot)
+                {
+                    ReadAndMergeLocked();
+                }
+            }
+            else
+            {
+                ReadAndMergeLocked();
+            }
+        }
+        catch
+        {
+            // マニフェスト読込不可時は既存のメモリ上 snapshots の実ファイル検証へフォールバックする
+        }
+    }
+
+    /// <summary>
+    /// P1-01 (v1.2.3) / P2-02 (v1.2.13): 転送終了時点でディスク上の最新 manifest.json とメモリ上の Snapshots を同期したうえで、
+    /// 実際に健全に存在するローカル退避ファイル数・容量・ManifestPath を一貫集計する。
+    /// 自動復旧や他プロセスにより別パスへ復元された最新バックアップも漏れなくメモリと集計結果へ反映し、
+    /// 逆に消失・改変されたままの控えが「退避完了」と誤報告されることも防止する。
     /// </summary>
     internal static UploadBackupSummary? ReconcileBackupSummaryWithLiveFiles(UploadBackupSummary? summary)
     {
         if (summary == null || !summary.Enabled || summary.Snapshots == null) return summary;
+        SyncSnapshotsWithOnDiskManifestForReconcile(summary);
+
         int intactCount = 0;
         long intactBytes = 0;
         foreach (var snap in summary.Snapshots.Values)
@@ -12490,7 +12647,7 @@ public class FtpTransferEngine : IAsyncDisposable
         }
 
         string rawSite = string.IsNullOrWhiteSpace(config.SiteLabel) ? connInfoSnapshot.Host : config.SiteLabel.Trim();
-        string safeSite = SanitizeWindowsSegment(rawSite, PlatformServices.PathService.GetPortableInvalidFileNameChars());
+        string safeSite = SanitizeWindowsSegmentWithHash(rawSite, PlatformServices.PathService.GetPortableInvalidFileNameChars(), preserveExtension: false);
         // P1-06: 複数プロセス同時起動でもバックアップ保存先が衝突しないよう転送単位の一意ID(8桁GUID)を付与
         string timestamp = DateTime.Now.ToString("yyyyMMdd_HHmmss");
         string uniqueId = Guid.NewGuid().ToString("N")[..8];
@@ -17510,10 +17667,17 @@ public class FtpTransferEngine : IAsyncDisposable
         return $"{prefixTag}{stem}{ext}";
     }
 
+    /// <summary>
+    /// P2-01 (v1.2.13): ファイル名・フォルダ名双方で Windows 互換文字置換および
+    /// UTF-16 文字数上限 (240) / UTF-8 バイト長上限 (240) を共通の境界関数で一貫保証する。
+    /// ・文字変換または長さ制限が発生した場合は元名の決定論的ハッシュ (_{hash}) を付与し、
+    ///   長い日本語フォルダ名・ファイル名でも Linux/macOS/Windows の 255 バイト／文字上限を超過せず衝突も防止する。
+    /// </summary>
     internal static string SanitizeWindowsSegmentWithHash(string rawSegment, char[] invalidChars, bool preserveExtension)
     {
         string sanitized = SanitizeWindowsSegment(rawSegment, invalidChars);
-        if (string.Equals(sanitized, rawSegment, StringComparison.Ordinal))
+        bool exceedsLengthLimit = sanitized.Length > 240 || Encoding.UTF8.GetByteCount(sanitized) > 240;
+        if (string.Equals(sanitized, rawSegment, StringComparison.Ordinal) && !exceedsLengthLimit)
         {
             return sanitized;
         }
@@ -17523,10 +17687,7 @@ public class FtpTransferEngine : IAsyncDisposable
         {
             return BuildBoundedFileNameWithSuffix(sanitized, $"_{hash}");
         }
-        int maxStem = Math.Max(1, 240 - (hash.Length + 1));
-        string trimmed = sanitized.Length > maxStem ? sanitized[..maxStem].TrimEnd(' ', '.') : sanitized;
-        if (string.IsNullOrEmpty(trimmed)) trimmed = "_";
-        return $"{trimmed}_{hash}";
+        return BuildBoundedDirectoryNameWithSuffix(sanitized, $"_{hash}");
     }
 
     /// <summary>
@@ -17545,9 +17706,10 @@ public class FtpTransferEngine : IAsyncDisposable
     public static string BuildBackupPreviewFolder(string rootDir, string siteLabel)
     {
         if (string.IsNullOrWhiteSpace(rootDir)) return "";
-        string safeSite = SanitizeWindowsSegment(
+        string safeSite = SanitizeWindowsSegmentWithHash(
             string.IsNullOrWhiteSpace(siteLabel) ? "site" : siteLabel.Trim(),
-            PlatformServices.PathService.GetPortableInvalidFileNameChars());
+            PlatformServices.PathService.GetPortableInvalidFileNameChars(),
+            preserveExtension: false);
         return Path.Combine(rootDir.Trim(), safeSite, "YYYYMMDD_HHMMSS_<id>", "files");
     }
 

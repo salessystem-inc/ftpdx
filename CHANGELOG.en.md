@@ -1,3 +1,10 @@
+## [v1.2.13] - 2026-12-14 (All v1.2.12 Review Fixes — P2-01 + P2-02: UTF-8 Byte-Bounded Directory Sanitization & 3-Way Disk/Memory/Summary Backup Consistency)
+
+### Fixed & Improved (P2: All 2 Resolved)
+- **[P2-01] Applied UTF-8 byte & UTF-16 char limits uniformly to directory name sanitization (`FtpTransferEngine.cs`)**: Routed the directory branch of `SanitizeWindowsSegmentWithHash()` through `BuildBoundedDirectoryNameWithSuffix()` (bounded to <= 240 UTF-16 chars and <= 240 UTF-8 bytes), bounded segments exceeding 240 UTF-8 bytes even without invalid characters, and applied the same helper to backup site folder names (`safeSite`).
+- **[P2-02] Synchronized on-disk `manifest.json`, in-memory `snapshots`, and final `UploadBackupSummary` counts (`FtpTransferEngine.cs`)**: Added `TryParseBackupSnapshotFromManifestEntry()` and `SyncSnapshotsWithOnDiskManifestForReconcile()` so `WriteBackupManifestStrict()` syncs merged on-disk entries back into `snapshots`, and `ReconcileBackupSummaryWithLiveFiles()` reconciles against the locked on-disk `manifest.json` before reporting `BackedUpCount`, `TotalBytes`, and `ManifestPath`.
+- **[Tests]** Added 5 `[Fact]` tests covering long Japanese directory sanitization, downloading into a long Japanese directory, pre-upload backup into a long Japanese directory, post-auto-recovery in-memory `snapshots` sync, and `ReconcileBackupSummaryWithLiveFiles()` count/byte accuracy after auto-recovery (559 total cases: 522 Core on 3 OSes + 37 Windows).
+
 ## [v1.2.12] - 2026-12-14 (All v1.2.11 Review Fixes — P2-01 + P2-02 + True 2-Process Integration Test: Unified Locked Read-Merge-Verify Manifest Engine & UTF-8/UTF-16 Bounded Auto-Recovery Filenames)
 
 ### Fixed & Improved (P2: All 2 Resolved)

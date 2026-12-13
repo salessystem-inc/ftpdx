@@ -1,3 +1,15 @@
+## [v1.2.13] - 2026-12-14 (v1.2.12 徹底レビュー P2 全 2 件修正: 長い日本語フォルダ名変換の UTF-8 バイト長制限統一、ディスク manifest.json・メモリ snapshots・最終退避集計の 3 者間整合統一)
+
+### Fixed & Improved (P2: 全 2 件完了)
+- **【P2-01】長い日本語フォルダ名の互換変換処理に UTF-8 バイト長制限を適用し、ダウンロード・事前バックアップでの `File name too long` を根絶 (`src/FTPDX.Core/FtpTransferEngine.cs`)**:
+  - `SanitizeWindowsSegmentWithHash()` のフォルダ名分岐（`preserveExtension == false`）を従来の UTF-16 文字数切り詰めから共通関数 `BuildBoundedDirectoryNameWithSuffix()` へ統一し、UTF-16 文字数上限 (240) と UTF-8 バイト長上限 (240) の双方をサロゲートペア非分断で保証。
+  - 無効文字を含まない 240 バイト超の長いフォルダ名・ファイル名にも決定論的ハッシュ付き切り詰めを適用し、バックアップのサイト別フォルダ名（`safeSite`）にも統一適用。
+- **【P2-02】自動復旧後の最新バックアップ情報をディスク `manifest.json`・メモリ `snapshots`・最終退避集計の 3 者間で完全統一 (`src/FTPDX.Core/FtpTransferEngine.cs`)**:
+  - `TryParseBackupSnapshotFromManifestEntry()` および `SyncSnapshotsWithOnDiskManifestForReconcile()` を新設。
+  - `WriteBackupManifestStrict()` で `MutateBackupManifestLockedStrict()` の統合保存・再検証が成功した直後に、自動復旧や他プロセスにより更新された最新エントリ群をメモリ上の `snapshots` 辞書へ一貫同期。
+  - `ReconcileBackupSummaryWithLiveFiles()` でもクロスプロセス排他ロック下で最新の `manifest.json` と `summary.Snapshots` を同期したうえで `BackedUpCount`・`TotalBytes`・`ManifestPath` を集計するよう統一。
+- **【自動回帰テスト拡充】長い日本語フォルダ名の互換変換＆衝突回避、長い日本語フォルダ内への通常ダウンロード、長い日本語フォルダ内への事前バックアップ、自動復旧後の `WriteBackupManifestStrict` メモリ同期整合、および `ReconcileBackupSummaryWithLiveFiles` の自動復旧後件数・容量集計の 5 件の `[Fact]` テストを追加（計 559 実行ケース：3 OS Core 522 ケース ＋ Windows 37 ケース）**。
+
 ## [v1.2.12] - 2026-12-14 (v1.2.11 徹底レビュー P2 全 2 件修正＋実 2 プロセス結合テスト拡充: 通常転送・自動復旧の manifest.json 統合更新エンジン統一、UTF-8 バイト長＆UTF-16 文字長対応の長いファイル名自動復旧・別版保全)
 
 ### Fixed & Improved (P2: 全 2 件完了)
