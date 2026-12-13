@@ -1,3 +1,28 @@
+## [v1.2.6] - 2026-12-13 (v1.2.5 徹底レビュー P1 3件＋P2 6件 全 9 件修正: 公開直後の同時更新保護＆先頭バイト一致判定、確認画面表示中の更新再確認、再試行時の SHA-256 内容照合必須化、サイズ照会不能時の誤撤回防止、2 段階退避優先、S3 コピー後サイズ検証、サーバー旧版併用時の PC 控え再取得、macOS/Linux 進捗引数順修正、公開後キャンセル明示)
+
+### Security & Critical Fixes (P1: 全 3 件完了)
+- **【P1-01】公開直後に別担当者が保存した正当な版 D を、不完全ファイルと誤認して改名・自動削除してしまう問題を解消 (`src/FTPDX.Core/FtpTransferEngine.cs`)**:
+  - `VerifyRemoteFileMatchesLocalPrefixAsync()` を新設。公開後サイズが期待より大きい場合 (`publishedSize > expectedLocalSize`)、または期待より短くても送信元の先頭バイト列と一致しない（別内容の D）場合は、絶対に公開先を改名・削除せず、`oldRemote`（旧版 A）も保持したまま `ManualReviewRequired` で競合を通知。送信元の先頭プレフィックスとバイト単位で一致した短縮ファイルのみ隔離・ロールバック。
+- **【P1-02】上書き確認画面の表示中や直後の確認待ちにリモートファイルが別版へ更新された際、表示していない版をそのまま上書きする問題を解消 (`src/FTPDX.Core/FtpTransferEngine.cs`)**:
+  - `ConfirmOverwriteIfExistsAsync` でユーザーが `OverwriteOnce` を選んだ直後にリモートメタデータ（サイズ・更新日時・SHA-256）を再照合し、表示中から変化していれば新しい情報で再確認するよう修正。さらに `SafeUploadRemoteOps.VerifyApprovedExistingVersionStillMatchesAsync` により `RunPreSwapApprovalAndVerifyMainAsync` でも最終存在確認後に承認済み版の同一性を再検証。
+- **【P1-03】同じ秒・同じサイズで更新された別内容（または更新時刻欠落サーバー）に対して、自動再試行が単発承認 (`OverwriteOnce`) を流用する問題を解消 (`src/FTPDX.Core/FtpTransferEngine.cs`)**:
+  - `DoesSingleOverwriteApprovalStillMatch()` を強化し、`approvedRemoteSha256` と `approvedAttemptNumber` を追跡。自動再試行 (`isRetryAttempt == true`) ではサーバー側 SHA-256 で内容一致を証明できる場合のみ単発承認を再利用し、SHA-256 非対応（秒精度・時刻欠落）や内容不一致時は必ず再確認を実施。
+
+### Fixed & Improved (P2: 全 6 件完了)
+- **【P2-01】公開後のサイズ／種別照会が一時エラー (`-1` / `-2`) または別フォルダ化となった際、良品撤回や他者のフォルダ改名を行う問題を解消 (`src/FTPDX.Core/FtpTransferEngine.cs`)**:
+  - `publishedSize < 0` を実サイズ不一致と明確に分離し、現在の公開先を一切改名・削除せず `oldRemote` も保持して `ManualReviewRequired` で検証保留。
+- **【P2-02】PC／サーバー控えともに無効な直接切替で不完全なファイルが公開され旧版も失われる問題を解消 (`src/FTPDX.Core/FtpTransferEngine.cs`)**:
+  - `SafeUploadRemoteOps.PreferTwoStageOverwriteStaging` を新設し、S3 以外の既存ファイル上書きでは 2 段階退避 (`MAIN -> OLD`) を優先して短縮検知時に旧版へロールバック可能化。元の既存ファイルがない新規送信で短縮が確定した場合も、公開先から不完全ファイルを撤去し既存ファイル不在の旨を明示。
+- **【P2-03】Amazon S3 でコピー後の移動元削除に失敗 (`RemoteRenameCopySucceededDeleteFailedException`) した際、短縮コピーでも `Completed` を返していた問題を修正 (`src/FTPDX.Core/FtpTransferEngine.cs`)**:
+  - `copyDelEx.VerifiedDestinationSize` を直接切替・2 段階切替の双方で `expectedLocalSize` と必ず照合し、不一致時は完了扱いにせず `ManualReviewRequired` / ロールバックへ接続。
+- **【P2-04】サーバー側旧版保存を併用している場合に、消失・改変した PC 側バックアップが再取得されない問題を修正 (`src/FTPDX.Core/FtpTransferEngine.cs`)**:
+  - `EnsureLocalBackupIntactOrProtectOldAsync` を `preserveOldOnServer == true` の経路でも実行し、消失した PC 控えを保存済み `oldRemote` から自動再取得（再取得不能時は未完了を通知）。
+- **【P2-05】macOS・Linux 版（Avalonia）で転送成功 2 件が「失敗 2 件」と表示される不具合を修正 (`src/FTPDX.Desktop/MainWindow.cs`, `src/FTPDX.Core/FtpTransferEngine.cs`)**:
+  - `MainWindow.OnTransferProgress` の引数順を Core の通知順 `(completed, skipped, failed, total, bytes)` へ修正し、共通計算ヘルパー `FtpTransferEngine.ComputeTransferProgressMetrics()` を導入。
+- **【P2-06】公開切替完了後のサイズ確認中にキャンセルした際、公開済みファイルに「キャンセルにより転送中断（未完了）」と表示される問題を修正 (`src/FTPDX.Core/FtpTransferEngine.cs`)**:
+  - `RenameAsync` 成功直後に `journal.State = Swapped` を永続記録し、後続のサイズ確認中キャンセルは `CommitStateUnknown`（「公開切替済み・確認中断（反映済みの可能性あり）」）として通常の未公開中断と明確に区別。
+- **【自動回帰テスト拡充】P1-01〜P1-03・P2-01〜P2-06 の全 9 件および日英辞書整合を検証する 10 件の `[Fact]` テストを `PlatformServicesTests.cs` へ追加（計 523 実行ケース：3 OS Core 486 ケース ＋ Windows 37 ケース）**。
+
 ## [v1.2.5] - 2026-12-13 (v1.2.4 徹底レビュー P1 3件＋P2 5件 全 8 件修正: 新規直接切替＆大容量バックアップ照合中の同時更新保護、単発上書き承認の版バインド、公開直後サイズ検証＆ロールバック、旧版削除直前ガード、CHMOD 421→550 結果不確定伝播、macOS/Linux 進捗＆ダウンロードプレビュー書式修正)
 
 ### Security & Critical Fixes (P1: 全 3 件完了)

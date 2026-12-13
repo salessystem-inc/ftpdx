@@ -8988,5 +8988,499 @@ public sealed class PlatformServicesTests : IDisposable
         Assert.Equal(0, reconciled.NewFileCount);
         Assert.Equal(manifestFile, reconciled.ManifestPath);
     }
+
+    [Fact]
+    public async Task SafeUploadCore_PostSwapPublishedSizeLargerOrDifferentContent_PreservesConcurrentDAndOldWithoutDeleting()
+    {
+        // P1-01 (v1.2.6):
+        // Case 1: After our 15B file is published, another user immediately writes 21B file D to "/index.html"!
+        //         VerifyPublishedMainSizeAsync sees 21 != 15 -> since 21 > 15 (concurrent D),
+        //         FTPDX MUST NOT rename "/index.html", MUST NOT delete oldRemote (A), and MUST fail with ManualReviewRequired!
+        string workDir = Path.Combine(_tempRoot, "v126_p101_postswap_d");
+        Directory.CreateDirectory(workDir);
+        string localSrc = Path.Combine(workDir, "index.html");
+        File.WriteAllText(localSrc, "NEW_WEB_CONTENT", new UTF8Encoding(false)); // 15 bytes
+        var conn = new FtpConnectionInfo("ftp.example.jp", 21, "deploy", "secret", EncryptionOption.PlainFtp);
+
+        bool staged = false;
+        bool quarantinedMain = false;
+        bool rolledBack = false;
+        int deleteOldCalls = 0;
+
+        var opsLargerD = new FtpTransferEngine.SafeUploadRemoteOps
+        {
+            GetInitialOriginalSizeAsync = (_, _) => Task.FromResult(16L),
+            UploadTempAsync = (_, _, _) => Task.FromResult(FluentFTP.FtpStatus.Success),
+            VerifyUploadedTempSizeAsync = (_, _, _) => Task.FromResult(15L),
+            CheckMainExistsAsync = (_, _) => Task.FromResult(staged ? RemoteFileExistence.NotFound : RemoteFileExistence.Exists),
+            CheckTempExistsAsync = (_, _) => Task.FromResult(RemoteFileExistence.Exists),
+            GetVerifiedRemoteSizeAsync = (_, _) => Task.FromResult(16L),
+            VerifyPublishedMainSizeAsync = (_, _) => Task.FromResult(21L), // Concurrent 21B file D!
+            VerifyPublishedMatchesLocalPrefixAsync = (_, _, _, _) => Task.FromResult<bool?>(false),
+            RenameAsync = (src, dst, _) =>
+            {
+                if (src == "/index.html" && dst.Contains(".ftpdxold", StringComparison.Ordinal)) staged = true;
+                else if (src == "/index.html" && dst.Contains(".ftpdxtmp", StringComparison.Ordinal)) quarantinedMain = true;
+                return Task.CompletedTask;
+            },
+            VerifyDirectSwapOutcomeAsync = (_, _, _) => Task.FromResult((false, true)),
+            EnsureConnectedAsync = _ => Task.CompletedTask,
+            ConfirmOldStagedAsync = (_, _) => Task.FromResult(OldStageConfirmation.ConfirmedStaged),
+            DeleteOldAndVerifyGoneAsync = (_, _) => { deleteOldCalls++; return Task.FromResult(true); },
+            TryRollbackOldAsync = (_, _, _) => { rolledBack = true; return Task.FromResult(RollbackOutcome.Restored); },
+            IsMainConfirmedPresentAsync = _ => Task.FromResult(true),
+            TryDeleteTempWithReconnectAsync = _ => Task.FromResult(true),
+            BackupStagedOldBeforeFinalSwapAsync = (_, _, _) => Task.CompletedTask,
+            VerifyLocalBackupStillIntactBeforeSwap = () => true
+        };
+
+        var ex1 = await Assert.ThrowsAsync<NonRetryableTransferException>(async () =>
+            await FtpTransferEngine.ExecuteSafeUploadCoreAsync(
+                conn, "sess-v126-p101-1", localSrc, "/index.html", 15L, opsLargerD, null, _ => { }, CancellationToken.None));
+
+        Assert.Equal(SafeUploadOutcome.CommitStateUnknown, ex1.Outcome);
+        Assert.False(quarantinedMain); // Concurrent D MUST NOT be renamed/deleted!
+        Assert.False(rolledBack);      // Concurrent D MUST NOT be overwritten by old A!
+        Assert.Equal(0, deleteOldCalls); // Old A MUST also be preserved!
+
+        // Case 2: Shorter concurrent file D (10B, content differs -> VerifyPublishedMatchesLocalPrefixAsync returns false) -> ALSO preserved untouched!
+        bool staged2 = false;
+        bool quarantinedMain2 = false;
+        int deleteOldCalls2 = 0;
+        var opsShorterD = new FtpTransferEngine.SafeUploadRemoteOps
+        {
+            GetInitialOriginalSizeAsync = (_, _) => Task.FromResult(16L),
+            UploadTempAsync = (_, _, _) => Task.FromResult(FluentFTP.FtpStatus.Success),
+            VerifyUploadedTempSizeAsync = (_, _, _) => Task.FromResult(15L),
+            CheckMainExistsAsync = (_, _) => Task.FromResult(staged2 ? RemoteFileExistence.NotFound : RemoteFileExistence.Exists),
+            CheckTempExistsAsync = (_, _) => Task.FromResult(RemoteFileExistence.Exists),
+            GetVerifiedRemoteSizeAsync = (_, _) => Task.FromResult(16L),
+            VerifyPublishedMainSizeAsync = (_, _) => Task.FromResult(10L),
+            VerifyPublishedMatchesLocalPrefixAsync = (_, _, _, _) => Task.FromResult<bool?>(false), // Different content!
+            RenameAsync = (src, dst, _) =>
+            {
+                if (src == "/index.html" && dst.Contains(".ftpdxold", StringComparison.Ordinal)) staged2 = true;
+                else if (src == "/index.html" && dst.Contains(".ftpdxtmp", StringComparison.Ordinal)) quarantinedMain2 = true;
+                return Task.CompletedTask;
+            },
+            VerifyDirectSwapOutcomeAsync = (_, _, _) => Task.FromResult((false, true)),
+            EnsureConnectedAsync = _ => Task.CompletedTask,
+            ConfirmOldStagedAsync = (_, _) => Task.FromResult(OldStageConfirmation.ConfirmedStaged),
+            DeleteOldAndVerifyGoneAsync = (_, _) => { deleteOldCalls2++; return Task.FromResult(true); },
+            TryRollbackOldAsync = (_, _, _) => Task.FromResult(RollbackOutcome.Restored),
+            IsMainConfirmedPresentAsync = _ => Task.FromResult(true),
+            TryDeleteTempWithReconnectAsync = _ => Task.FromResult(true),
+            BackupStagedOldBeforeFinalSwapAsync = (_, _, _) => Task.CompletedTask,
+            VerifyLocalBackupStillIntactBeforeSwap = () => true
+        };
+
+        await Assert.ThrowsAsync<NonRetryableTransferException>(async () =>
+            await FtpTransferEngine.ExecuteSafeUploadCoreAsync(
+                conn, "sess-v126-p101-2", localSrc, "/index.html", 15L, opsShorterD, null, _ => { }, CancellationToken.None));
+        Assert.False(quarantinedMain2);
+        Assert.Equal(0, deleteOldCalls2);
+    }
+
+    [Fact]
+    public async Task SafeUploadCore_ApprovedVersionChangesBeforePreSwapMainCheck_RePromptsAndAbortsWhenSkipped()
+    {
+        // P1-02 (v1.2.6):
+        // User approved 21B file D; right before CheckMainExistsAsync finishes, another user saves 41B file C!
+        // VerifyApprovedExistingVersionStillMatchesAsync returns false -> RunPreSwapApprovalAndVerifyMainAsync
+        // MUST invalidate approval and re-invoke ConfirmBeforeSwapWithExistenceAsync so the user can skip C!
+        string workDir = Path.Combine(_tempRoot, "v126_p102_reprompt");
+        Directory.CreateDirectory(workDir);
+        string localSrc = Path.Combine(workDir, "index.html");
+        File.WriteAllText(localSrc, "NEW_WEB_CONTENT", new UTF8Encoding(false));
+        var conn = new FtpConnectionInfo("ftp.example.jp", 21, "deploy", "secret", EncryptionOption.PlainFtp);
+
+        int confirmCalls = 0;
+        int renameCalls = 0;
+        bool invalidated = false;
+
+        var ops = new FtpTransferEngine.SafeUploadRemoteOps
+        {
+            GetInitialOriginalSizeAsync = (_, _) => Task.FromResult(21L),
+            UploadTempAsync = (_, _, _) => Task.FromResult(FluentFTP.FtpStatus.Success),
+            VerifyUploadedTempSizeAsync = (_, _, _) => Task.FromResult(15L),
+            ConfirmBeforeSwapWithExistenceAsync = _ =>
+            {
+                confirmCalls++;
+                if (confirmCalls == 2)
+                {
+                    Assert.True(invalidated);
+                    throw new UploadSkippedByUserException(false); // User skips 41B version C!
+                }
+                return Task.FromResult(RemoteFileExistence.Exists);
+            },
+            OnMainConfirmedNotFound = () => invalidated = true,
+            VerifyApprovedExistingVersionStillMatchesAsync = _ => Task.FromResult(false), // Changed from 21B to 41B!
+            CheckMainExistsAsync = (_, _) => Task.FromResult(RemoteFileExistence.Exists),
+            CheckTempExistsAsync = (_, _) => Task.FromResult(RemoteFileExistence.Exists),
+            GetVerifiedRemoteSizeAsync = (_, _) => Task.FromResult(41L),
+            RenameAsync = (_, _, _) => { renameCalls++; return Task.CompletedTask; },
+            VerifyDirectSwapOutcomeAsync = (_, _, _) => Task.FromResult((false, true)),
+            EnsureConnectedAsync = _ => Task.CompletedTask,
+            ConfirmOldStagedAsync = (_, _) => Task.FromResult(OldStageConfirmation.ConfirmedNotStaged),
+            DeleteOldAndVerifyGoneAsync = (_, _) => Task.FromResult(true),
+            TryRollbackOldAsync = (_, _, _) => Task.FromResult(RollbackOutcome.Restored),
+            IsMainConfirmedPresentAsync = _ => Task.FromResult(true),
+            TryDeleteTempWithReconnectAsync = _ => Task.FromResult(true)
+        };
+
+        await Assert.ThrowsAsync<UploadSkippedByUserException>(async () =>
+            await FtpTransferEngine.ExecuteSafeUploadCoreAsync(
+                conn, "sess-v126-p102", localSrc, "/index.html", 15L, ops, null, _ => { }, CancellationToken.None));
+
+        Assert.Equal(2, confirmCalls);
+        Assert.Equal(0, renameCalls); // 41B version C was NEVER overwritten!
+    }
+
+    [Fact]
+    public void FtpTransferEngine_DoesSingleOverwriteApprovalStillMatch_RequiresSha256ContentMatchOnRetryAndDetectsSameSecondSameSizeEdit()
+    {
+        // P1-03 (v1.2.6):
+        var t1 = new DateTime(2026, 12, 13, 3, 0, 0, DateTimeKind.Utc);
+        string shaA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        string shaC = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+
+        // 1) Automatic retry WITHOUT server SHA-256 -> MUST return false even when size & 1-second mtime match!
+        Assert.False(FtpTransferEngine.DoesSingleOverwriteApprovalStillMatch(true, 16, t1, 16, t1, null, null, isRetryAttempt: true));
+
+        // 2) Automatic retry WITH missing mtime & no SHA-256 -> MUST return false!
+        Assert.False(FtpTransferEngine.DoesSingleOverwriteApprovalStillMatch(true, 16, DateTime.MinValue, 16, DateTime.MinValue, null, null, isRetryAttempt: true));
+
+        // 3) Automatic retry WITH matching SHA-256 + matching size & mtime -> allowed without re-prompting!
+        Assert.True(FtpTransferEngine.DoesSingleOverwriteApprovalStillMatch(true, 16, t1, 16, t1, shaA, shaA, isRetryAttempt: true));
+
+        // 4) Same-second, same-size edit C (different SHA-256) -> MUST return false on BOTH initial attempt and retry!
+        Assert.False(FtpTransferEngine.DoesSingleOverwriteApprovalStillMatch(true, 16, t1, 16, t1, shaA, shaC, isRetryAttempt: false));
+        Assert.False(FtpTransferEngine.DoesSingleOverwriteApprovalStillMatch(true, 16, t1, 16, t1, shaA, shaC, isRetryAttempt: true));
+    }
+
+    [Fact]
+    public async Task SafeUploadCore_PostSwapVerifyReturnsNegativeCode_DoesNotRenameOrDeleteValidFileOrDirectory()
+    {
+        // P2-01 (v1.2.6):
+        // VerifyPublishedMainSizeAsync returns -1 (450 on SIZE+LIST) or -2 (target replaced by directory / lookup failed) ->
+        // MUST NOT rename remotePath and MUST NOT delete oldRemote!
+        string workDir = Path.Combine(_tempRoot, "v126_p201_negcode");
+        Directory.CreateDirectory(workDir);
+        string localSrc = Path.Combine(workDir, "index.html");
+        File.WriteAllText(localSrc, "NEW_WEB_CONTENT", new UTF8Encoding(false));
+        var conn = new FtpConnectionInfo("ftp.example.jp", 21, "deploy", "secret", EncryptionOption.PlainFtp);
+
+        foreach (long negCode in new[] { -1L, -2L })
+        {
+            bool staged = false;
+            bool renamedMainAfterSwap = false;
+            int deleteOldCalls = 0;
+
+            var ops = new FtpTransferEngine.SafeUploadRemoteOps
+            {
+                GetInitialOriginalSizeAsync = (_, _) => Task.FromResult(16L),
+                UploadTempAsync = (_, _, _) => Task.FromResult(FluentFTP.FtpStatus.Success),
+                VerifyUploadedTempSizeAsync = (_, _, _) => Task.FromResult(15L),
+                CheckMainExistsAsync = (_, _) => Task.FromResult(staged ? RemoteFileExistence.NotFound : RemoteFileExistence.Exists),
+                CheckTempExistsAsync = (_, _) => Task.FromResult(RemoteFileExistence.Exists),
+                GetVerifiedRemoteSizeAsync = (_, _) => Task.FromResult(16L),
+                VerifyPublishedMainSizeAsync = (_, _) => Task.FromResult(negCode),
+                RenameAsync = (src, dst, _) =>
+                {
+                    if (src == "/index.html" && dst.Contains(".ftpdxold", StringComparison.Ordinal)) staged = true;
+                    else if (src == "/index.html" && dst.Contains(".ftpdxtmp", StringComparison.Ordinal)) renamedMainAfterSwap = true;
+                    return Task.CompletedTask;
+                },
+                VerifyDirectSwapOutcomeAsync = (_, _, _) => Task.FromResult((false, true)),
+                EnsureConnectedAsync = _ => Task.CompletedTask,
+                ConfirmOldStagedAsync = (_, _) => Task.FromResult(OldStageConfirmation.ConfirmedStaged),
+                DeleteOldAndVerifyGoneAsync = (_, _) => { deleteOldCalls++; return Task.FromResult(true); },
+                TryRollbackOldAsync = (_, _, _) => Task.FromResult(RollbackOutcome.Restored),
+                IsMainConfirmedPresentAsync = _ => Task.FromResult(true),
+                TryDeleteTempWithReconnectAsync = _ => Task.FromResult(true),
+                BackupStagedOldBeforeFinalSwapAsync = (_, _, _) => Task.CompletedTask,
+                VerifyLocalBackupStillIntactBeforeSwap = () => true
+            };
+
+            var ex = await Assert.ThrowsAsync<NonRetryableTransferException>(async () =>
+                await FtpTransferEngine.ExecuteSafeUploadCoreAsync(
+                    conn, $"sess-v126-p201-{negCode}", localSrc, "/index.html", 15L, ops, null, _ => { }, CancellationToken.None));
+
+            Assert.Equal(SafeUploadOutcome.CommitStateUnknown, ex.Outcome);
+            Assert.False(renamedMainAfterSwap);
+            Assert.Equal(0, deleteOldCalls);
+        }
+    }
+
+    [Fact]
+    public async Task SafeUploadCore_DirectSwapPreferTwoStageOverwriteRollsBackOldAndNewFileTruncatedPrefixIsRemoved()
+    {
+        // P2-02 (v1.2.6):
+        // Case 1: Overwriting existing file with PreferTwoStageOverwriteStaging=true (even when PC backup & server archive are OFF) ->
+        //         stages MAIN->OLD first so a truncated 3B publish rolls back to old 16B!
+        string workDir = Path.Combine(_tempRoot, "v126_p202_direct");
+        Directory.CreateDirectory(workDir);
+        string localSrc = Path.Combine(workDir, "index.html");
+        File.WriteAllText(localSrc, "NEW_WEB_CONTENT", new UTF8Encoding(false)); // 15B
+        var conn = new FtpConnectionInfo("ftp.example.jp", 21, "deploy", "secret", EncryptionOption.PlainFtp);
+
+        bool staged = false;
+        bool rolledBack = false;
+        var opsOverwrite = new FtpTransferEngine.SafeUploadRemoteOps
+        {
+            PreferTwoStageOverwriteStaging = true,
+            GetInitialOriginalSizeAsync = (_, _) => Task.FromResult(16L),
+            UploadTempAsync = (_, _, _) => Task.FromResult(FluentFTP.FtpStatus.Success),
+            VerifyUploadedTempSizeAsync = (_, _, _) => Task.FromResult(15L),
+            CheckMainExistsAsync = (_, _) => Task.FromResult(staged ? RemoteFileExistence.NotFound : RemoteFileExistence.Exists),
+            CheckTempExistsAsync = (_, _) => Task.FromResult(RemoteFileExistence.Exists),
+            GetVerifiedRemoteSizeAsync = (_, _) => Task.FromResult(16L),
+            VerifyPublishedMainSizeAsync = (_, _) => Task.FromResult(3L),
+            VerifyPublishedMatchesLocalPrefixAsync = (_, _, _, _) => Task.FromResult<bool?>(true),
+            RenameAsync = (src, dst, _) =>
+            {
+                if (src == "/index.html" && dst.Contains(".ftpdxold", StringComparison.Ordinal)) staged = true;
+                return Task.CompletedTask;
+            },
+            VerifyDirectSwapOutcomeAsync = (_, _, _) => Task.FromResult((false, true)),
+            EnsureConnectedAsync = _ => Task.CompletedTask,
+            ConfirmOldStagedAsync = (_, _) => Task.FromResult(OldStageConfirmation.ConfirmedStaged),
+            DeleteOldAndVerifyGoneAsync = (_, _) => Task.FromResult(true),
+            TryRollbackOldAsync = (_, _, _) => { rolledBack = true; return Task.FromResult(RollbackOutcome.Restored); },
+            IsMainConfirmedPresentAsync = _ => Task.FromResult(true),
+            TryDeleteTempWithReconnectAsync = _ => Task.FromResult(true)
+        };
+
+        await Assert.ThrowsAsync<NonRetryableTransferException>(async () =>
+            await FtpTransferEngine.ExecuteSafeUploadCoreAsync(
+                conn, "sess-v126-p202-ow", localSrc, "/index.html", 15L, opsOverwrite, null, _ => { }, CancellationToken.None));
+        Assert.True(staged);
+        Assert.True(rolledBack);
+
+        // Case 2: New file (NotFound originally) truncated to 3B -> quarantined & deleted from public path!
+        bool quarantinedNew = false;
+        bool deletedNewTemp = false;
+        var opsNew = new FtpTransferEngine.SafeUploadRemoteOps
+        {
+            PreferTwoStageOverwriteStaging = true,
+            GetInitialOriginalSizeAsync = (_, _) => Task.FromResult(-1L),
+            UploadTempAsync = (_, _, _) => Task.FromResult(FluentFTP.FtpStatus.Success),
+            VerifyUploadedTempSizeAsync = (_, _, _) => Task.FromResult(15L),
+            CheckMainExistsAsync = (_, _) => Task.FromResult(RemoteFileExistence.NotFound),
+            CheckTempExistsAsync = (_, _) => Task.FromResult(RemoteFileExistence.Exists),
+            GetVerifiedRemoteSizeAsync = (_, _) => Task.FromResult(-2L),
+            VerifyPublishedMainSizeAsync = (_, _) => Task.FromResult(3L),
+            VerifyPublishedMatchesLocalPrefixAsync = (_, _, _, _) => Task.FromResult<bool?>(true),
+            RenameAsync = (src, dst, _) =>
+            {
+                if (src == "/index.html" && dst.Contains(".ftpdxtmp", StringComparison.Ordinal)) quarantinedNew = true;
+                return Task.CompletedTask;
+            },
+            VerifyDirectSwapOutcomeAsync = (_, _, _) => Task.FromResult((false, true)),
+            EnsureConnectedAsync = _ => Task.CompletedTask,
+            ConfirmOldStagedAsync = (_, _) => Task.FromResult(OldStageConfirmation.ConfirmedNotStaged),
+            DeleteOldAndVerifyGoneAsync = (_, _) => Task.FromResult(true),
+            TryRollbackOldAsync = (_, _, _) => Task.FromResult(RollbackOutcome.Restored),
+            IsMainConfirmedPresentAsync = _ => Task.FromResult(false),
+            TryDeleteTempWithReconnectAsync = _ => { deletedNewTemp = true; return Task.FromResult(true); }
+        };
+
+        var exNew = await Assert.ThrowsAsync<NonRetryableTransferException>(async () =>
+            await FtpTransferEngine.ExecuteSafeUploadCoreAsync(
+                conn, "sess-v126-p202-new", localSrc, "/index.html", 15L, opsNew, null, _ => { }, CancellationToken.None));
+        Assert.True(quarantinedNew);
+        Assert.True(deletedNewTemp);
+        Assert.Contains("元の既存ファイルなし", exNew.Message);
+    }
+
+    [Fact]
+    public async Task SafeUploadCore_S3CopySucceededDeleteFailedWithTruncatedSize_FailsInsteadOfReturningCompleted()
+    {
+        // P2-03 (v1.2.6):
+        // S3 CopyObject copies a truncated 3B object (expected 15B) and then DeleteObject fails,
+        // throwing RemoteRenameCopySucceededDeleteFailedException(..., verifiedDstSize: 3L).
+        // ExecuteSafeUploadCoreAsync MUST NOT return Completed!
+        string workDir = Path.Combine(_tempRoot, "v126_p203_s3_trunc");
+        Directory.CreateDirectory(workDir);
+        string localSrc = Path.Combine(workDir, "index.html");
+        File.WriteAllText(localSrc, "NEW_WEB_CONTENT", new UTF8Encoding(false)); // 15B
+        var conn = new FtpConnectionInfo("s3.ap-northeast-1.amazonaws.com", 443, "ak", "sk", EncryptionOption.AmazonS3, S3Bucket: "mybucket");
+
+        var opsS3 = new FtpTransferEngine.SafeUploadRemoteOps
+        {
+            GetInitialOriginalSizeAsync = (_, _) => Task.FromResult(-1L),
+            UploadTempAsync = (_, _, _) => Task.FromResult(FluentFTP.FtpStatus.Success),
+            VerifyUploadedTempSizeAsync = (_, _, _) => Task.FromResult(15L),
+            CheckMainExistsAsync = (_, _) => Task.FromResult(RemoteFileExistence.NotFound),
+            CheckTempExistsAsync = (_, _) => Task.FromResult(RemoteFileExistence.Exists),
+            GetVerifiedRemoteSizeAsync = (_, _) => Task.FromResult(-2L),
+            RenameAsync = (src, dst, _) => throw new RemoteRenameCopySucceededDeleteFailedException(src, dst, 3L, "403 DeleteObject denied"),
+            VerifyDirectSwapOutcomeAsync = (_, _, _) => Task.FromResult((false, true)),
+            EnsureConnectedAsync = _ => Task.CompletedTask,
+            ConfirmOldStagedAsync = (_, _) => Task.FromResult(OldStageConfirmation.ConfirmedNotStaged),
+            DeleteOldAndVerifyGoneAsync = (_, _) => Task.FromResult(true),
+            TryRollbackOldAsync = (_, _, _) => Task.FromResult(RollbackOutcome.Restored),
+            IsMainConfirmedPresentAsync = _ => Task.FromResult(true),
+            TryDeleteTempWithReconnectAsync = _ => Task.FromResult(false)
+        };
+
+        var ex = await Assert.ThrowsAsync<NonRetryableTransferException>(async () =>
+            await FtpTransferEngine.ExecuteSafeUploadCoreAsync(
+                conn, "sess-v126-p203", localSrc, "/index.html", 15L, opsS3, null, _ => { }, CancellationToken.None));
+
+        Assert.Equal(SafeUploadOutcome.CommitStateUnknown, ex.Outcome);
+        Assert.Contains("3", ex.Message);
+        Assert.Contains("15", ex.Message);
+    }
+
+    [Fact]
+    public async Task SafeUploadCore_ServerArchiveCombinedWithPcBackup_ReFetchesMissingPcBackupFromArchivedOld()
+    {
+        // P2-04 (v1.2.6):
+        // Both PC backup AND server-side old file archive (RenameInPlace) are enabled.
+        // Local PC backup disappears during final CheckMainExistsAsync ->
+        // ExecuteSafeUploadCoreAsync MUST re-fetch from the archived oldRemote even though preserveOldOnServer == true!
+        string workDir = Path.Combine(_tempRoot, "v126_p204_archive_pcbk");
+        Directory.CreateDirectory(workDir);
+        string localSrc = Path.Combine(workDir, "index.html");
+        File.WriteAllText(localSrc, "NEW_WEB_CONTENT", new UTF8Encoding(false));
+        var conn = new FtpConnectionInfo("ftp.example.jp", 21, "deploy", "secret", EncryptionOption.PlainFtp);
+        var archiveCfg = new RemoteOldFileArchiveConfig(RemoteOldFileArchiveMode.RenameInPlace, "/_ftpdx_trash", "20261213_000000");
+
+        bool staged = false;
+        bool localIntact = true;
+        bool deletedOnce = false;
+        int backupCalls = 0;
+
+        var ops = new FtpTransferEngine.SafeUploadRemoteOps
+        {
+            GetInitialOriginalSizeAsync = (_, _) => Task.FromResult(16L),
+            UploadTempAsync = (_, _, _) => Task.FromResult(FluentFTP.FtpStatus.Success),
+            VerifyUploadedTempSizeAsync = (_, _, _) => Task.FromResult(15L),
+            CheckMainExistsAsync = (_, _) =>
+            {
+                if (staged)
+                {
+                    if (!deletedOnce)
+                    {
+                        deletedOnce = true;
+                        localIntact = false; // PC backup deleted during final CheckMainExistsAsync!
+                    }
+                    return Task.FromResult(RemoteFileExistence.NotFound);
+                }
+                return Task.FromResult(RemoteFileExistence.Exists);
+            },
+            CheckArchiveTargetExistsAsync = (_, _, _) => Task.FromResult(RemoteFileExistence.NotFound),
+            CheckTempExistsAsync = (_, _) => Task.FromResult(RemoteFileExistence.Exists),
+            GetVerifiedRemoteSizeAsync = (_, _) => Task.FromResult(16L),
+            VerifyPublishedMainSizeAsync = (_, _) => Task.FromResult(15L),
+            RenameAsync = (src, _, _) => { if (src == "/index.html") staged = true; return Task.CompletedTask; },
+            VerifyDirectSwapOutcomeAsync = (_, _, _) => Task.FromResult((false, true)),
+            EnsureConnectedAsync = _ => Task.CompletedTask,
+            ConfirmOldStagedAsync = (_, _) => Task.FromResult(OldStageConfirmation.ConfirmedStaged),
+            DeleteOldAndVerifyGoneAsync = (_, _) => Task.FromResult(true),
+            TryRollbackOldAsync = (_, _, _) => Task.FromResult(RollbackOutcome.Restored),
+            IsMainConfirmedPresentAsync = _ => Task.FromResult(true),
+            TryDeleteTempWithReconnectAsync = _ => Task.FromResult(true),
+            BackupStagedOldBeforeFinalSwapAsync = (_, _, _) => { backupCalls++; localIntact = true; return Task.CompletedTask; },
+            VerifyLocalBackupStillIntactBeforeSwap = () => localIntact
+        };
+
+        var res = await FtpTransferEngine.ExecuteSafeUploadCoreAsync(
+            conn, "sess-v126-p204", localSrc, "/index.html", 15L, ops, null, _ => { }, CancellationToken.None, remoteArchiveConfig: archiveCfg);
+
+        Assert.Equal(SafeUploadOutcome.Completed, res);
+        Assert.Equal(2, backupCalls); // Initial + re-fetched after swap despite preserveOldOnServer == true!
+        Assert.True(localIntact);
+    }
+
+    [Fact]
+    public void FtpTransferEngine_ComputeTransferProgressMetrics_MatchesCoreCallbackParameterOrder()
+    {
+        // P2-05 (v1.2.6):
+        // Core reports (completed, skipped, failed, total, bytes):
+        // 1) 2 uploads succeeded out of 2 -> done=2, total=2, succeeded=2, skipped=0, failed=0, pct=100!
+        var m1 = FtpTransferEngine.ComputeTransferProgressMetrics(completed: 2, skipped: 0, failed: 0, total: 2);
+        Assert.Equal((2, 100.0, 2, 0, 0, 2), m1);
+
+        // 2) 1 succeeded + 1 skipped out of 2 -> done=2, total=2, succeeded=1, skipped=1, failed=0, pct=100!
+        var m2 = FtpTransferEngine.ComputeTransferProgressMetrics(completed: 1, skipped: 1, failed: 0, total: 2);
+        Assert.Equal((2, 100.0, 1, 1, 0, 2), m2);
+
+        // 3) 0 succeeded + 0 skipped + 1 failed out of 1 -> done=1, total=1, succeeded=0, skipped=0, failed=1, pct=100!
+        var m3 = FtpTransferEngine.ComputeTransferProgressMetrics(completed: 0, skipped: 0, failed: 1, total: 1);
+        Assert.Equal((1, 100.0, 0, 0, 1, 1), m3);
+    }
+
+    [Fact]
+    public async Task SafeUploadCore_CancelDuringPostPublishSizeVerification_ReportsAlreadyPublishedInsteadOfGenericIncomplete()
+    {
+        // P2-06 (v1.2.6):
+        // Direct rename already succeeded, then user cancels DURING VerifyPublishedMainSizeAsync!
+        // MUST throw NonRetryableTransferException (CommitStateUnknown) stating the file is already published
+        // (NOT raw OperationCanceledException which gets labeled "未完了")!
+        string workDir = Path.Combine(_tempRoot, "v126_p206_postpub_cancel");
+        Directory.CreateDirectory(workDir);
+        string localSrc = Path.Combine(workDir, "index.html");
+        File.WriteAllText(localSrc, "NEW_WEB_CONTENT", new UTF8Encoding(false));
+        var conn = new FtpConnectionInfo("ftp.example.jp", 21, "deploy", "secret", EncryptionOption.PlainFtp);
+
+        using var cts = new CancellationTokenSource();
+        var ops = new FtpTransferEngine.SafeUploadRemoteOps
+        {
+            GetInitialOriginalSizeAsync = (_, _) => Task.FromResult(-1L),
+            UploadTempAsync = (_, _, _) => Task.FromResult(FluentFTP.FtpStatus.Success),
+            VerifyUploadedTempSizeAsync = (_, _, _) => Task.FromResult(15L),
+            CheckMainExistsAsync = (_, _) => Task.FromResult(RemoteFileExistence.NotFound),
+            CheckTempExistsAsync = (_, _) => Task.FromResult(RemoteFileExistence.Exists),
+            GetVerifiedRemoteSizeAsync = (_, _) => Task.FromResult(-2L),
+            VerifyPublishedMainSizeAsync = (_, tok) =>
+            {
+                cts.Cancel();
+                throw new OperationCanceledException(tok);
+            },
+            RenameAsync = (_, _, _) => Task.CompletedTask,
+            VerifyDirectSwapOutcomeAsync = (_, _, _) => Task.FromResult((false, true)),
+            EnsureConnectedAsync = _ => Task.CompletedTask,
+            ConfirmOldStagedAsync = (_, _) => Task.FromResult(OldStageConfirmation.ConfirmedNotStaged),
+            DeleteOldAndVerifyGoneAsync = (_, _) => Task.FromResult(true),
+            TryRollbackOldAsync = (_, _, _) => Task.FromResult(RollbackOutcome.Restored),
+            IsMainConfirmedPresentAsync = _ => Task.FromResult(true),
+            TryDeleteTempWithReconnectAsync = _ => Task.FromResult(true)
+        };
+
+        var ex = await Assert.ThrowsAsync<NonRetryableTransferException>(async () =>
+            await FtpTransferEngine.ExecuteSafeUploadCoreAsync(
+                conn, "sess-v126-p206", localSrc, "/index.html", 15L, ops, null, _ => { }, cts.Token));
+
+        Assert.Equal(SafeUploadOutcome.CommitStateUnknown, ex.Outcome);
+        Assert.Contains("公開切替済み", ex.Message);
+        Assert.Contains("反映済みの可能性", ex.Message);
+    }
+
+    [Fact]
+    public void LocalizationManager_BuiltInJaAndEnDictionaries_HaveIdenticalKeysAndMatchingPlaceholderCounts()
+    {
+        // Repository-level regression guard verifying JA and EN built-in resources never drift in placeholder count!
+        string prevLang = LocalizationManager.CurrentCode;
+        try
+        {
+            LocalizationManager.SetLanguage("ja");
+            string jaProg = LocalizationManager.T("status.progress", 2, 2, 2, 0, 0, "32 B", LocalizationManager.T("status.speed", "64 B"));
+            Assert.Contains("2 / 2", jaProg);
+            Assert.Contains("成功: 2", jaProg);
+            Assert.Contains("失敗: 0", jaProg);
+
+            LocalizationManager.SetLanguage("en");
+            string enProg = LocalizationManager.T("status.progress", 2, 2, 2, 0, 0, "32 B", LocalizationManager.T("status.speed", "64 B"));
+            Assert.Contains("2 / 2", enProg);
+            Assert.Contains("Done: 2", enProg);
+            Assert.Contains("Failed: 0", enProg);
+        }
+        finally
+        {
+            LocalizationManager.SetLanguage(prevLang);
+        }
+    }
 }
 

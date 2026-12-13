@@ -1,3 +1,19 @@
+## [v1.2.6] - 2026-12-13 (All 3 P1 + All 6 P2 v1.2.5 Review Fixes: Post-Swap Prefix Verification & Concurrent-Edit Protection, Live Re-Check After Overwrite Prompt, SHA-256 Retry Approval Binding, Safe Negative-Code Handling, Two-Stage Overwrite Default, S3 Copy Size Check, Server-Archive PC Backup Recovery, Avalonia Progress Arg Order Fix & Post-Publish Cancel Clarity)
+
+### Security & Critical Fixes (P1: All 3 Resolved)
+- **[P1-01] Stopped renaming or deleting concurrent writes (`D`) published right after swap (`FtpTransferEngine.cs`)**: Added `VerifyRemoteFileMatchesLocalPrefixAsync()`. Only a confirmed truncated prefix (`0 < publishedSize < expectedLocalSize` matching local source bytes) is quarantined and rolled back; larger or non-matching files (`D`) and `oldRemote` (`A`) are both preserved under `ManualReviewRequired`.
+- **[P1-02] Re-verified remote version immediately after single overwrite approval and before swap (`FtpTransferEngine.cs`)**: Re-checked remote size/mtime/SHA-256 right after `OverwriteOnce` inside `ConfirmOverwriteIfExistsAsync` (re-prompting if updated while the dialog was open) and added `VerifyApprovedExistingVersionStillMatchesAsync` to `RunPreSwapApprovalAndVerifyMainAsync`.
+- **[P1-03] Prevented automatic retries from reusing `OverwriteOnce` on same-second same-size edits or missing-mtime servers (`FtpTransferEngine.cs`)**: Upgraded `DoesSingleOverwriteApprovalStillMatch()` to require matching server SHA-256 on retries (`isRetryAttempt == true`) and detect content changes via SHA-256 whenever available.
+
+### Fixed & Improved (P2: All 6 Resolved)
+- **[P2-01] Preserved valid published files and replaced directories when post-swap verification returns `< 0` (`FtpTransferEngine.cs`)**: Separated lookup failures (`-1`/`-2`) from size mismatches so neither `remotePath` nor `oldRemote` is renamed or deleted.
+- **[P2-02] Preferred 2-stage staging for existing-file overwrites and removed confirmed truncated new files (`FtpTransferEngine.cs`)**: Added `PreferTwoStageOverwriteStaging = !connInfo.Encryption.IsS3()` so overwrites retain rollback capability even without backups, and removed confirmed truncated new files on direct swap.
+- **[P2-03] Verified `VerifiedDestinationSize` on S3 copy-succeeded/delete-failed exceptions (`FtpTransferEngine.cs`)**: Prevented truncated S3 copies from returning `Completed` when source temp cleanup fails.
+- **[P2-04] Re-fetched missing PC backups from archived `oldRemote` even when server-side archiving is also enabled (`FtpTransferEngine.cs`)**.
+- **[P2-05] Fixed swapped progress callback parameters in Avalonia (`MainWindow.cs`, `FtpTransferEngine.cs`)**: Aligned `OnTransferProgress` with `(completed, skipped, failed, total, bytes)` via shared `ComputeTransferProgressMetrics()`.
+- **[P2-06] Distinguished post-publish verification cancellation from pre-publish incomplete cancellation (`FtpTransferEngine.cs`)**: Persisted `Swapped` right after rename and reported `CommitStateUnknown` ("already published; verification canceled") instead of generic incomplete.
+- **[Tests]** Added 10 `[Fact]` tests in `PlatformServicesTests.cs` covering all 9 fixes and JA/EN dictionary consistency (523 total cases: 486 Core on 3 OSes + 37 Windows).
+
 ## [v1.2.5] - 2026-12-13 (All 3 P1 + All 5 P2 v1.2.4 Review Fixes: Pre-Direct & Post-Hash Concurrent Write Protection, Version-Bound Single Overwrite Approval, Post-Swap Published Size Verification, Pre-Delete Backup Guard, CHMOD 421->550 Uncertainty Tracking & Avalonia Format String Fixes)
 
 ### Security & Critical Fixes (P1: All 3 Resolved)

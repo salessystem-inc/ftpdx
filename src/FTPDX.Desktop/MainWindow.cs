@@ -24,7 +24,7 @@ namespace FTPDX.Desktop;
 
 public sealed class MainWindow : Window
 {
-    private const string AppVersion = "1.2.5";
+    private const string AppVersion = "1.2.6";
 
     private readonly FtpTransferEngine _engine = new();
     private readonly AppSettings _settings;
@@ -2551,16 +2551,17 @@ public sealed class MainWindow : Window
         try { _remoteMutationCts?.Cancel(); } catch { }
     }
 
-    private void OnTransferProgress(int done, int total, int skipped, int failed, long bytes)
+    private void OnTransferProgress(int completed, int skipped, int failed, int total, long bytes)
     {
         Dispatcher.UIThread.Post(() =>
         {
-            double pct = total > 0 ? Math.Clamp(done * 100.0 / total, 0, 100) : 0;
+            // P2-05 (v1.2.6): Core の通知順 (completed, skipped, failed, total, bytes) と厳密一致させる
+            var (done, pct, succeeded, safeSkipped, safeFailed, safeTotal) =
+                FtpTransferEngine.ComputeTransferProgressMetrics(completed, skipped, failed, total);
             _progressBar.Value = pct;
             double secs = Math.Max(0.2, (DateTime.UtcNow - _transferStartedUtc).TotalSeconds);
             string speed = T("status.speed", ThemePalette.FormatBytes((long)(bytes / secs)));
-            int succeeded = Math.Max(0, done - skipped - failed);
-            _lblProgress.Text = T("status.progress", done, total, succeeded, skipped, failed, ThemePalette.FormatBytes(bytes), speed);
+            _lblProgress.Text = T("status.progress", done, safeTotal, succeeded, safeSkipped, safeFailed, ThemePalette.FormatBytes(bytes), speed);
         });
     }
 
