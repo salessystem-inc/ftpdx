@@ -1,3 +1,12 @@
+## [v1.2.10] - 2026-12-13 (All v1.2.9 Review Fixes — P1-01 + P2-01 + Comprehensive Recovery Matrix Tests: SchemaVersion 6 Conservative Migration for V1..V5 Including v1.2.8-Migrated V5, Authoritative Snapshot/Manifest Persistence & User PWA manifest.json Separation)
+
+### Security & Critical Fixes (P1)
+- **[P1-01] Applied conservative backup protection uniformly across all legacy journals including v1.2.8-migrated SchemaVersion 5 entries (`UploadRecoveryJournal.cs`)**: Added frozen `UploadJournalEntryV5` DTO and bumped the journal to **SchemaVersion 6**. Every legacy conversion (`Array`, `V2_076`, `V2_077`, `V3`, `V4`, `V5`) now maps only `PathOperationLock` to `NotRequired` and verified path+SHA-256 entries to `Required`, upgrading any ambiguous upload entry (including v1.2.8-migrated `V5.NotRequired`) to `LocalBackupRequirement.Unknown` so server old versions remain protected.
+
+### Fixed & Improved (P2)
+- **[P2-01] Eliminated filename-based guessing for backup `manifest.json` and validated snapshot ownership (`UploadRecoveryJournal.cs`, `FtpTransferEngine.cs`)**: Added `LocalBackupSnapshotDir` and `LocalBackupManifestPath` to `UploadJournalEntry` (SchemaVersion 6) and wired `GetCurrentLocalBackupSnapshotLocation` from `UploadBackupSummary`. Added `IsAuthenticFtpdxBackupManifestObject()` checking `schemaVersion`, `filesSubdirectory`, `entries`, `host`, `port`, `user`, and `encryption` so user website PWA `manifest.json` files inside `files/` and manifests belonging to other hosts/snapshots are never confused with or overwritten as backup management manifests.
+- **[Tests]** Added 6 `[Fact]` tests covering v1.2.8-migrated V5->V6 protection, V1..V5 systematic migration parity, user PWA `manifest.json` separation (both explicit & fallback paths), foreign-host manifest rejection, crash-between-manifest-and-journal idempotency, and multi-file recovery within one snapshot (544 total cases: 507 Core on 3 OSes + 37 Windows).
+
 ## [v1.2.9] - 2026-12-13 (All v1.2.8 Review Fixes — P1-01 + P2-01 + P2-02: Conservative V3->V4->V5 Staged Migration, End-to-End Structured Metadata Probe Propagation & Strict Auto-Recovery manifest.json Synchronization)
 
 ### Security & Critical Fixes (P1)

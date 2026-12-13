@@ -1,3 +1,16 @@
+## [v1.2.10] - 2026-12-13 (v1.2.9 徹底レビュー P1 1件＋P2 1件＋体系的テスト拡充: SchemaVersion 6 ＆ v1.2.8 移行済み V5 を含む全旧バージョンジャーナルの一括保守保護、スナップショット／管理用 manifest.json の明示永続化＆利用者 PWA manifest.json 非誤認・帰属検証)
+
+### Security & Critical Fixes (P1: 全 1 件完了)
+- **【P1-01】v1.2.8 で既に `SchemaVersion=5` へ移行済みの未解決ジャーナルを含む、すべての旧バージョン由来ジャーナルへバックアップ保護を一貫適用 (`src/FTPDX.Core/UploadRecoveryJournal.cs`)**:
+  - `UploadJournalEntryV5` 固定 DTO を追加し、永続復旧ジャーナルを **SchemaVersion 6** へ更新。
+  - `ConvertV5ToCurrent()` を含む全旧バージョン移行（旧配列・V2_076・V2_077・V3・V4・V5）で統一の保守ルールを適用：`PathOperationLock` のみ `NotRequired`、パス＋SHA-256 記録済みの `Required` のみ `Required` とし、v1.2.8 で誤って `NotRequired` へ移行済みだった V5 エントリを含む由来不確定の未解決アップロードは一律 **`LocalBackupRequirement.Unknown`** としてサーバー旧版を保護。
+
+### Fixed & Improved (P2: 全 1 件完了)
+- **【P2-01】バックアップ実ファイル内の利用者 `manifest.json`（PWA マニフェスト等）と FTPDX 管理用 `manifest.json` の誤認を構造的に防止し、スナップショット帰属検証を追加 (`src/FTPDX.Core/UploadRecoveryJournal.cs`, `src/FTPDX.Core/FtpTransferEngine.cs`)**:
+  - `UploadJournalEntry`（SchemaVersion 6）に **`LocalBackupSnapshotDir`** および **`LocalBackupManifestPath`** を追加し、アップロード時に確定したスナップショットディレクトリ・管理用マニフェストパスを直接永続化（ファイル名推測への依存を解消）。
+  - `IsAuthenticFtpdxBackupManifestObject()` を新設し、`schemaVersion`・`filesSubdirectory == "files"`・`entries`・`host`・`port`・`user`・`encryption` の一致を厳密検証。旧エントリ向けフォールバックでも `files/` 配下の利用者 `manifest.json` を一切採用せず、別ホスト／別ユーザーの管理用マニフェストへの誤更新もブロックしてサーバー旧版を保護。
+- **【自動回帰テスト拡充】v1.2.8 移行済み V5→V6 保護、全旧スキーマ（未バージョン配列・V2_076・V2_077・V3・V4・V5）一括整合検証、利用者 PWA `manifest.json` 共存時の識別（明示パス・旧フォールバック双方）、別ホスト／別ユーザーのマニフェスト拒否、マニフェスト更新〜ジャーナル更新間の異常終了再実行冪等性、および同一スナップショット内複数バックアップ復旧整合の 6 件の `[Fact]` テストを追加（計 544 実行ケース：3 OS Core 507 ケース ＋ Windows 37 ケース）**。
+
 ## [v1.2.9] - 2026-12-13 (v1.2.8 徹底レビュー P1 1件＋P2 2件 全 3 件修正: v3→v4→v5 段階移行時のバックアップ保護徹底、最下層 SIZE/LIST・SHA-256 からの一時障害状態一貫伝播、自動復旧バックアップ再取得後の manifest.json 厳密原子更新)
 
 ### Security & Critical Fixes (P1: 全 1 件完了)

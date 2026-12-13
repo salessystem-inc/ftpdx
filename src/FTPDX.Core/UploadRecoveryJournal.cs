@@ -214,9 +214,44 @@ internal sealed class UploadJournalEntryV4
 }
 
 /// <summary>
-/// 現行 SchemaVersion=5 (v1.2.8+) の復旧ジャーナルエントリ。
-/// ・PC 側自動バックアップ要否を 3 状態 (Unknown / NotRequired / Required) で永続保持し、
-///   旧形式移行時の誤解除や新規アップロード時の不要な保留を根絶する。
+/// P1-01 (v1.2.10): v1.2.8〜v1.2.9 SchemaVersion=5 専用の固定 DTO（当時の正確なプロパティ定義・順序で SHA-256 を検証して SchemaVersion=6 へ無損失移行するため）。
+/// </summary>
+internal sealed class UploadJournalEntryV5
+{
+    public string Id { get; set; } = "";
+    public string ResourceKey { get; set; } = "";
+    public string SiteKey { get; set; } = "";
+    public string Host { get; set; } = "";
+    public int Port { get; set; }
+    public string User { get; set; } = "";
+    public string RemotePath { get; set; } = "";
+    public string SecondaryRemotePath { get; set; } = "";
+    public bool RemotePathIsDirectory { get; set; }
+    public string TempRemotePath { get; set; } = "";
+    public string OldRemotePath { get; set; } = "";
+    public string StagedCurrentMainRemotePath { get; set; } = "";
+    public List<string> StagedCurrentMainHistory { get; set; } = new();
+    public long OriginalSize { get; set; } = -1;
+    public long ExpectedNewSize { get; set; } = -1;
+    public UploadJournalState State { get; set; }
+    public string OwnerInstanceId { get; set; } = "";
+    public int OwnerProcessId { get; set; }
+    public long OwnerProcessStartUtcTicks { get; set; }
+    public string OwnerSessionId { get; set; } = "";
+    public string UpdatedAtUtc { get; set; } = "";
+    public string Note { get; set; } = "";
+    public LocalBackupRequirement LocalBackupRequirement { get; set; } = LocalBackupRequirement.NotRequired;
+    public string LocalBackupPath { get; set; } = "";
+    public string LocalBackupSha256 { get; set; } = "";
+    public long LocalBackupSize { get; set; } = -1;
+}
+
+/// <summary>
+/// 現行 SchemaVersion=6 (v1.2.10+) の復旧ジャーナルエントリ。
+/// ・PC 側自動バックアップ要否 (Unknown / NotRequired / Required) に加え、バックアップ作成時に確定した
+///   スナップショットディレクトリ (LocalBackupSnapshotDir) および管理用マニフェストパス (LocalBackupManifestPath) を永続保持する。
+/// ・SchemaVersion &lt;= 5 および旧未バージョン配列から移行された未解決アップロードエントリは、
+///   由来が確定できないものを一貫して Unknown へ保守移行し、v1.2.8 経由の移行済み V5 を含め旧版保護を徹底する。
 /// ・今後プロパティを追加する際は必ず CurrentSchemaVersion を上げ、旧バージョンの固定 DTO を残すこと。
 /// </summary>
 public sealed class UploadJournalEntry
@@ -247,6 +282,8 @@ public sealed class UploadJournalEntry
     public string LocalBackupPath { get; set; } = "";
     public string LocalBackupSha256 { get; set; } = "";
     public long LocalBackupSize { get; set; } = -1;
+    public string LocalBackupSnapshotDir { get; set; } = "";
+    public string LocalBackupManifestPath { get; set; } = "";
 
     [JsonIgnore]
     public bool LocalBackupRequired
@@ -258,7 +295,7 @@ public sealed class UploadJournalEntry
 
 public sealed class UploadJournalDocument
 {
-    public const int CurrentSchemaVersion = 5;
+    public const int CurrentSchemaVersion = 6;
 
     public int SchemaVersion { get; set; } = CurrentSchemaVersion;
     public long Generation { get; set; }
@@ -1230,10 +1267,14 @@ internal static class UploadRecoveryJournal
         OwnerSessionId = old.OwnerSessionId,
         UpdatedAtUtc = old.UpdatedAtUtc,
         Note = old.Note,
-        LocalBackupRequirement = LocalBackupRequirement.Unknown,
+        LocalBackupRequirement = old.State == UploadJournalState.PathOperationLock
+            ? LocalBackupRequirement.NotRequired
+            : LocalBackupRequirement.Unknown,
         LocalBackupPath = "",
         LocalBackupSha256 = "",
-        LocalBackupSize = -1
+        LocalBackupSize = -1,
+        LocalBackupSnapshotDir = "",
+        LocalBackupManifestPath = ""
     };
 
     private static UploadJournalEntry ConvertV3ToCurrent(UploadJournalEntryV3 old) => new()
@@ -1260,12 +1301,58 @@ internal static class UploadRecoveryJournal
         OwnerSessionId = old.OwnerSessionId,
         UpdatedAtUtc = old.UpdatedAtUtc,
         Note = old.Note,
-        // P1-01 (v1.2.8): SchemaVersion 3 以前は PC 側バックアップ要否を保持しないため、
-        // 「不要」と断定せず Unknown として旧版の保全を最優先する。
-        LocalBackupRequirement = LocalBackupRequirement.Unknown,
+        // P1-01 (v1.2.8 / v1.2.10): SchemaVersion 3 以前は PC 側バックアップ要否を保持しないため、
+        // PathOperationLock を除き「不要」と断定せず Unknown として旧版の保全を最優先する。
+        LocalBackupRequirement = old.State == UploadJournalState.PathOperationLock
+            ? LocalBackupRequirement.NotRequired
+            : LocalBackupRequirement.Unknown,
         LocalBackupPath = "",
         LocalBackupSha256 = "",
-        LocalBackupSize = -1
+        LocalBackupSize = -1,
+        LocalBackupSnapshotDir = "",
+        LocalBackupManifestPath = ""
+    };
+
+    private static UploadJournalEntry ConvertV5ToCurrent(UploadJournalEntryV5 old) => new()
+    {
+        Id = old.Id,
+        ResourceKey = old.ResourceKey,
+        SiteKey = old.SiteKey,
+        Host = old.Host,
+        Port = old.Port,
+        User = old.User,
+        RemotePath = old.RemotePath,
+        SecondaryRemotePath = old.SecondaryRemotePath,
+        RemotePathIsDirectory = old.RemotePathIsDirectory,
+        TempRemotePath = old.TempRemotePath,
+        OldRemotePath = old.OldRemotePath,
+        StagedCurrentMainRemotePath = old.StagedCurrentMainRemotePath ?? "",
+        StagedCurrentMainHistory = old.StagedCurrentMainHistory != null ? new List<string>(old.StagedCurrentMainHistory) : new List<string>(),
+        OriginalSize = old.OriginalSize,
+        ExpectedNewSize = old.ExpectedNewSize,
+        State = old.State,
+        OwnerInstanceId = old.OwnerInstanceId,
+        OwnerProcessId = old.OwnerProcessId,
+        OwnerProcessStartUtcTicks = old.OwnerProcessStartUtcTicks,
+        OwnerSessionId = old.OwnerSessionId,
+        UpdatedAtUtc = old.UpdatedAtUtc,
+        Note = old.Note,
+        // P1-01 (v1.2.10): v1.2.8 (SchemaVersion=5) は v1.2.7 経由の旧 V3 エントリを LocalBackupRequirement.NotRequired へ
+        // 移行していたため、V5 の NotRequired を「バックアップ不要」と断定できない。
+        // 確実にバックアップ対象外と証明できる PathOperationLock のみ NotRequired、
+        // パス＋SHA-256 記録済みの Required のみ Required とし、由来を断定できない未解決アップロードエントリは一律 Unknown として保護する。
+        LocalBackupRequirement = old.State == UploadJournalState.PathOperationLock
+            ? LocalBackupRequirement.NotRequired
+            : (old.LocalBackupRequirement == LocalBackupRequirement.Required &&
+               !string.IsNullOrWhiteSpace(old.LocalBackupPath) &&
+               !string.IsNullOrWhiteSpace(old.LocalBackupSha256)
+                ? LocalBackupRequirement.Required
+                : LocalBackupRequirement.Unknown),
+        LocalBackupPath = old.LocalBackupPath ?? "",
+        LocalBackupSha256 = old.LocalBackupSha256 ?? "",
+        LocalBackupSize = old.LocalBackupSize,
+        LocalBackupSnapshotDir = "",
+        LocalBackupManifestPath = ""
     };
 
     private static UploadJournalEntry ConvertV4ToCurrent(UploadJournalEntryV4 old) => new()
@@ -1305,7 +1392,9 @@ internal static class UploadRecoveryJournal
                 : LocalBackupRequirement.Unknown),
         LocalBackupPath = old.LocalBackupPath ?? "",
         LocalBackupSha256 = old.LocalBackupSha256 ?? "",
-        LocalBackupSize = old.LocalBackupSize
+        LocalBackupSize = old.LocalBackupSize,
+        LocalBackupSnapshotDir = "",
+        LocalBackupManifestPath = ""
     };
 
     private static UploadJournalEntry ConvertV2_077ToCurrent(UploadJournalEntryV2_077 old) => new()
@@ -1332,10 +1421,14 @@ internal static class UploadRecoveryJournal
         OwnerSessionId = old.OwnerSessionId,
         UpdatedAtUtc = old.UpdatedAtUtc,
         Note = old.Note,
-        LocalBackupRequirement = LocalBackupRequirement.Unknown,
+        LocalBackupRequirement = old.State == UploadJournalState.PathOperationLock
+            ? LocalBackupRequirement.NotRequired
+            : LocalBackupRequirement.Unknown,
         LocalBackupPath = "",
         LocalBackupSha256 = "",
-        LocalBackupSize = -1
+        LocalBackupSize = -1,
+        LocalBackupSnapshotDir = "",
+        LocalBackupManifestPath = ""
     };
 
     private static JournalParseKind TryParseJournalFile(string path, out UploadJournalDocument doc)
@@ -1384,6 +1477,10 @@ internal static class UploadRecoveryJournal
                             !Enum.IsDefined(typeof(LocalBackupRequirement), e.LocalBackupRequirement))
                             return JournalParseKind.Invalid;
                         e.StagedCurrentMainHistory ??= new List<string>();
+                        e.LocalBackupPath ??= "";
+                        e.LocalBackupSha256 ??= "";
+                        e.LocalBackupSnapshotDir ??= "";
+                        e.LocalBackupManifestPath ??= "";
                     }
 
                     string expectedHash = ComputeEntriesSha256(parsedEntries);
@@ -1417,7 +1514,47 @@ internal static class UploadRecoveryJournal
                     return migratedLegacyMultiProtocol ? JournalParseKind.OlderVersionedSchema : JournalParseKind.CurrentSchema;
                 }
 
-                // P1-01 (v1.2.8): SchemaVersion 4 (v1.2.7) の正確な旧モデル SHA-256 検証＆無損失移行
+                // P1-01 (v1.2.10): SchemaVersion 5 (v1.2.8 / v1.2.9) の正確な旧モデル SHA-256 検証＆無損失保守移行
+                if (schemaVer == 5)
+                {
+                    var v5Entries = JsonSerializer.Deserialize<List<UploadJournalEntryV5>>(entriesRaw, JsonOpts);
+                    if (v5Entries != null && v5Entries.All(e =>
+                            e != null &&
+                            Enum.IsDefined(typeof(UploadJournalState), e.State) &&
+                            Enum.IsDefined(typeof(LocalBackupRequirement), e.LocalBackupRequirement)))
+                    {
+                        foreach (var e5 in v5Entries) e5.StagedCurrentMainHistory ??= new List<string>();
+                        string hV5 = ComputeEntriesSha256(v5Entries);
+                        if (string.Equals(storedHash, hV5, StringComparison.OrdinalIgnoreCase))
+                        {
+                            var migrated = v5Entries.Select(ConvertV5ToCurrent).ToList();
+                            foreach (var e in migrated)
+                            {
+                                if (string.IsNullOrWhiteSpace(e.ResourceKey))
+                                {
+                                    EnsureHostFieldsFromStructuredResourceKey(e);
+                                    e.ResourceKey = ResolvePersistedCompatibleResourceKey(e);
+                                }
+                                else
+                                {
+                                    MigrateLegacyV090MultiProtocolEntryInPlace(e);
+                                }
+                            }
+                            doc = new UploadJournalDocument
+                            {
+                                SchemaVersion = UploadJournalDocument.CurrentSchemaVersion,
+                                Generation = gen,
+                                UpdatedAtUtc = DateTime.UtcNow.ToString("O"),
+                                EntriesSha256 = ComputeEntriesSha256(migrated),
+                                Entries = migrated
+                            };
+                            return JournalParseKind.OlderVersionedSchema;
+                        }
+                    }
+                    return JournalParseKind.Invalid;
+                }
+
+                // P1-01 (v1.2.8 / v1.2.9): SchemaVersion 4 (v1.2.7) の正確な旧モデル SHA-256 検証＆無損失保守移行
                 if (schemaVer == 4)
                 {
                     var v4Entries = JsonSerializer.Deserialize<List<UploadJournalEntryV4>>(entriesRaw, JsonOpts);
