@@ -1,3 +1,14 @@
+## [v1.2.12] - 2026-12-14 (v1.2.11 徹底レビュー P2 全 2 件修正＋実 2 プロセス結合テスト拡充: 通常転送・自動復旧の manifest.json 統合更新エンジン統一、UTF-8 バイト長＆UTF-16 文字長対応の長いファイル名自動復旧・別版保全)
+
+### Fixed & Improved (P2: 全 2 件完了)
+- **【P2-01】通常転送 (`WriteBackupManifestStrict`) と自動復旧 (`UpdateBackupManifestAfterAutoRecoveryStrict`) の間で `manifest.json` の更新内容が失われる可能性を構造的に解消 (`src/FTPDX.Core/FtpTransferEngine.cs`)**:
+  - 共通の統合更新エンジン **`MutateBackupManifestLockedStrict()`** を新設し、通常転送・自動復旧の双方を「クロスプロセス排他ロック取得 → ディスク上の最新 `manifest.json` 読込 → 帰属検証 → 差分マージ統合 → 一時ファイル原子置換 → ロック内再読込照合」の単一経路へ統一。
+  - 通常転送側でも、他プロセスや自動復旧が既に復元済みの健全なエントリ（`recoveredByAutoRecovery == true`）やディスク上の別エントリをメモリ上の古い `snapshots` で巻き戻さず確実に保持。
+- **【P2-02】長いファイル名（半角英数字 240 バイト・日本語マルチバイト UTF-8 239 バイト等）のバックアップ自動復元および別版保全が `File name too long` で失敗する問題を解消 (`src/FTPDX.Core/FtpTransferEngine.cs`)**:
+  - `TruncateStringToUtf16AndUtf8Limits()` を新設し、`BuildBoundedFileNameWithSuffix()`・`BuildBoundedDirectoryNameWithSuffix()`・`BuildBoundedFileNameWithPrefix()` のすべてで **UTF-16 文字数上限 (240)** と **UTF-8 バイト長上限 (240)** の双方をサロゲートペア非分断で厳密制限するよう強化（切り詰め時は元ファイル名の 8 桁ハッシュを自動付与して衝突を防止）。
+  - `TryRecoverLocalBackupFromServerOldDuringAutoRecoveryAsync()` の `.recovered_*` および `.different_version_*` の双方で `BuildBoundedFileNameWithSuffix(..., preserveExtension: false)` を使用するよう統一。
+- **【自動回帰テスト拡充・実 2 プロセス結合検証】通常転送＋自動復旧の混合並行更新＆古いメモリ巻き戻し防止、独立した 2 つの OS プロセス (`dotnet vstest`) による同一 `manifest.json` 同時更新検証（異なる PID を確認）、240 バイト ASCII ファイル名自動復旧、239 バイト日本語ファイル名自動復旧、および長ファイル名の別版保全テストの 6 件の `[Fact]` を追加（計 554 実行ケース：3 OS Core 517 ケース ＋ Windows 37 ケース）**。
+
 ## [v1.2.11] - 2026-12-13 (v1.2.10 徹底レビュー P2 全 2 件修正: マニフェスト単位のクロスプロセス排他制御統一、旧形式バックアップの無制限階層探索＆特定不能時フェイルクローズ保護)
 
 ### Fixed & Improved (P2: 全 2 件完了)

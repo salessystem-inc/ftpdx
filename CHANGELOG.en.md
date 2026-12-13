@@ -1,3 +1,10 @@
+## [v1.2.12] - 2026-12-14 (All v1.2.11 Review Fixes — P2-01 + P2-02 + True 2-Process Integration Test: Unified Locked Read-Merge-Verify Manifest Engine & UTF-8/UTF-16 Bounded Auto-Recovery Filenames)
+
+### Fixed & Improved (P2: All 2 Resolved)
+- **[P2-01] Unified normal backup and auto-recovery `manifest.json` updates under a single read-merge-write-verify engine (`FtpTransferEngine.cs`)**: Added `MutateBackupManifestLockedStrict()` and refactored both `WriteBackupManifestStrict()` and `UpdateBackupManifestAfterAutoRecoveryStrict()` to read the latest on-disk manifest inside `ExecuteWithBackupManifestLock()`, merge updates without clobbering concurrent or auto-recovered entries, atomically replace, and re-read verify inside the lock.
+- **[P2-02] Bounded auto-recovery and alternate-version filenames by both UTF-16 char count and UTF-8 byte length (`FtpTransferEngine.cs`)**: Added surrogate-safe `TruncateStringToUtf16AndUtf8Limits()` inside `BuildBoundedFileNameWithSuffix()` (and directory/prefix helpers) with an 8-hex hash suffix on truncation, and routed both `.recovered_*` and `.different_version_*` paths in `TryRecoverLocalBackupFromServerOldDuringAutoRecoveryAsync()` through it so 240-byte ASCII and multi-byte Japanese filenames never trigger `ENAMETOOLONG`.
+- **[Tests]** Added 6 `[Fact]` tests covering mixed concurrent normal + auto-recovery manifest updates, a true independent 2-OS-process (`dotnet vstest`, distinct PIDs) concurrent manifest integration test, 240-byte ASCII auto-recovery, 239-byte Japanese UTF-8 auto-recovery, and long-filename alternate-version preservation (554 total cases: 517 Core on 3 OSes + 37 Windows).
+
 ## [v1.2.11] - 2026-12-13 (All v1.2.10 Review Fixes — P2-01 + P2-02: Unified Cross-Process Manifest Locking & Unlimited-Depth Fail-Closed Legacy Snapshot Resolution)
 
 ### Fixed & Improved (P2: All 2 Resolved)

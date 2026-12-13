@@ -15,7 +15,7 @@ namespace FTPDX;
 
 public class MainForm : Form
 {
-    private const string AppVersion = "v1.2.11";
+    private const string AppVersion = "v1.2.12";
 
     private readonly FtpTransferEngine _engine = new();
     private CancellationTokenSource? _transferCts;

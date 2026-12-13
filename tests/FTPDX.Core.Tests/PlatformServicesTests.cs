@@ -11534,5 +11534,615 @@ public sealed class PlatformServicesTests : IDisposable
             Assert.Equal(UploadJournalState.ManualReviewRequired, persisted.State);
         }
     }
+
+    [Fact]
+    public async Task BackupManifest_ConcurrentNormalWriteAndAutoRecovery_PreservesBothUpdatesWithoutLostUpdates()
+    {
+        // P2-01 (v1.2.12):
+        // Part A (Stale in-memory snapshots vs concurrent auto-recovery on disk):
+        //   Batch has /a.html and /b.html. Auto-recovery recovers /a.html on disk (recoveredByAutoRecovery=true).
+        //   Normal upload then commits pendingCommitEntry=/b.html while its in-memory snapshots["/a.html"] still points to old files/a.html ->
+        //   WriteBackupManifestStrict MUST merge with latest disk manifest and preserve /a.html's recovered path while updating /b.html!
+        // Part B (8-way mixed concurrent execution: 4 normal WriteBackupManifestStrict + 4 auto-recovery TryRecoverLocalBackupFromServerOldDuringAutoRecoveryAsync):
+        //   ALL 8 updates MUST appear in final manifest.json with ZERO lost updates!
+        string snapDir = Path.Combine(_tempRoot, "v1212_p201_mixed");
+        string filesDir = Path.Combine(snapDir, "files");
+        Directory.CreateDirectory(filesDir);
+        string manifestPath = Path.Combine(snapDir, "manifest.json");
+        var conn = new FtpConnectionInfo("ftp.example.jp", 21, "deploy", "secret", EncryptionOption.PlainFtp);
+        var syncRoot = new object();
+
+        var snapshots = new System.Collections.Concurrent.ConcurrentDictionary<string, BackupFileSnapshot>(StringComparer.Ordinal);
+        string origA = Path.Combine(filesDir, "a.html");
+        string origB = Path.Combine(filesDir, "b.html");
+        File.WriteAllText(origA, "ORIG_A_16_BYTES!", new UTF8Encoding(false));
+        File.WriteAllText(origB, "ORIG_B_16_BYTES!", new UTF8Encoding(false));
+        string shaA = FtpTransferEngine.ComputeFileSha256Strict(origA);
+        string shaB = FtpTransferEngine.ComputeFileSha256Strict(origB);
+
+        snapshots["/a.html"] = new BackupFileSnapshot("/a.html", true, 16, DateTime.UtcNow, origA, "files/a.html", shaA, false);
+        snapshots["/b.html"] = new BackupFileSnapshot("/b.html", true, 16, DateTime.UtcNow, origB, "files/b.html", shaB, false);
+        FtpTransferEngine.WriteBackupManifestStrict(snapDir, conn, conn.Host, "/", snapshots, syncRoot);
+
+        // Simulate /a.html deleted & recovered by auto-recovery on disk (while in-memory snapshots["/a.html"] is stale!)
+        File.Delete(origA);
+        var entryA = new UploadJournalEntry
+        {
+            Id = "v1212-mixed-a",
+            ResourceKey = FtpTransferEngine.BuildResourceKey(conn),
+            SiteKey = FtpTransferEngine.BuildSiteKey(conn),
+            Host = conn.Host,
+            Port = conn.Port,
+            User = conn.User,
+            RemotePath = "/a.html",
+            OldRemotePath = "/._ftpdx_old_a.ftpdxold",
+            OriginalSize = 16,
+            ExpectedNewSize = 15,
+            State = UploadJournalState.Swapped,
+            LocalBackupRequirement = LocalBackupRequirement.Required,
+            LocalBackupPath = origA,
+            LocalBackupSha256 = shaA,
+            LocalBackupSize = 16,
+            LocalBackupSnapshotDir = snapDir,
+            LocalBackupManifestPath = manifestPath
+        };
+        UploadRecoveryJournal.RegisterNewStrict(entryA);
+        var recA = await FtpTransferEngine.TryRecoverLocalBackupFromServerOldDuringAutoRecoveryAsync(
+            new FakeStagedBackupClient("ORIG_A_16_BYTES!"), conn, entryA, _ => { }, CancellationToken.None);
+        Assert.Equal(LocalBackupRecoveryStatus.MatchedOriginal, recA.Status);
+
+        // Now normal upload re-backs up /b.html with a new file & commits via WriteBackupManifestStrict!
+        string rebackupB = Path.Combine(filesDir, "b.html.before_overwrite_120000_000");
+        File.WriteAllText(rebackupB, "REBACKUP_B_16BYT", new UTF8Encoding(false));
+        string shaB2 = FtpTransferEngine.ComputeFileSha256Strict(rebackupB);
+        var newSnapB = new BackupFileSnapshot("/b.html", true, 16, DateTime.UtcNow, rebackupB, "files/b.html.before_overwrite_120000_000", shaB2, true, WasRebackedUpBeforeUpload: true);
+        FtpTransferEngine.WriteBackupManifestStrict(snapDir, conn, conn.Host, "/", snapshots, syncRoot, pendingCommitEntry: newSnapB);
+
+        using (var docPartA = System.Text.Json.JsonDocument.Parse(File.ReadAllText(manifestPath, Encoding.UTF8)))
+        {
+            var arr = docPartA.RootElement.GetProperty("entries").EnumerateArray().ToList();
+            Assert.Equal(2, arr.Count);
+            var jsonA = arr.Single(x => x.GetProperty("remotePath").GetString() == "/a.html");
+            var jsonB = arr.Single(x => x.GetProperty("remotePath").GetString() == "/b.html");
+            // /a.html's auto-recovered path MUST NOT be rolled back to stale files/a.html!
+            Assert.StartsWith("files/a.html.recovered_", jsonA.GetProperty("relativeBackupPath").GetString()!);
+            Assert.True(jsonA.GetProperty("recoveredByAutoRecovery").GetBoolean());
+            Assert.Equal("files/b.html.before_overwrite_120000_000", jsonB.GetProperty("relativeBackupPath").GetString());
+            Assert.Equal(shaB2, jsonB.GetProperty("sha256").GetString());
+        }
+
+        // Part B: 4 normal writes + 4 auto-recoveries executing simultaneously on the SAME manifest.json!
+        var normalSnaps = new BackupFileSnapshot[4];
+        var recEntries = new UploadJournalEntry[4];
+        var recContents = new string[4];
+        var recShas = new string[4];
+        for (int i = 0; i < 4; i++)
+        {
+            string nf = Path.Combine(filesDir, $"norm_{i}.html.before_overwrite_120001_00{i}");
+            File.WriteAllText(nf, $"NORMAL_DATA_{i:D2}!!", new UTF8Encoding(false));
+            string nsha = FtpTransferEngine.ComputeFileSha256Strict(nf);
+            normalSnaps[i] = new BackupFileSnapshot($"/norm_{i}.html", true, 16, DateTime.UtcNow, nf, $"files/norm_{i}.html.before_overwrite_120001_00{i}", nsha, true, WasRebackedUpBeforeUpload: true);
+
+            recContents[i] = $"RECOV_DATA_{i:D2}!!!";
+            string rf = Path.Combine(filesDir, $"rec_{i}.html");
+            File.WriteAllText(rf, recContents[i], new UTF8Encoding(false));
+            recShas[i] = FtpTransferEngine.ComputeFileSha256Strict(rf);
+            File.Delete(rf);
+            recEntries[i] = new UploadJournalEntry
+            {
+                Id = $"v1212-conc-rec-{i}",
+                ResourceKey = FtpTransferEngine.BuildResourceKey(conn),
+                SiteKey = FtpTransferEngine.BuildSiteKey(conn),
+                Host = conn.Host,
+                Port = conn.Port,
+                User = conn.User,
+                RemotePath = $"/rec_{i}.html",
+                OldRemotePath = $"/._ftpdx_old_rec_{i}.ftpdxold",
+                OriginalSize = 16,
+                ExpectedNewSize = 15,
+                State = UploadJournalState.Swapped,
+                LocalBackupRequirement = LocalBackupRequirement.Required,
+                LocalBackupPath = rf,
+                LocalBackupSha256 = recShas[i],
+                LocalBackupSize = 16,
+                LocalBackupSnapshotDir = snapDir,
+                LocalBackupManifestPath = manifestPath
+            };
+            UploadRecoveryJournal.RegisterNewStrict(recEntries[i]);
+        }
+
+        using var gate = new ManualResetEventSlim(false);
+        var mixedTasks = new List<Task>();
+        for (int i = 0; i < 4; i++)
+        {
+            int idx = i;
+            mixedTasks.Add(Task.Run(() =>
+            {
+                gate.Wait();
+                FtpTransferEngine.WriteBackupManifestStrict(snapDir, conn, conn.Host, "/", snapshots, syncRoot, pendingCommitEntry: normalSnaps[idx]);
+            }));
+            mixedTasks.Add(Task.Run(async () =>
+            {
+                gate.Wait();
+                var r = await FtpTransferEngine.TryRecoverLocalBackupFromServerOldDuringAutoRecoveryAsync(
+                    new FakeStagedBackupClient(recContents[idx]), conn, recEntries[idx], _ => { }, CancellationToken.None);
+                Assert.Equal(LocalBackupRecoveryStatus.MatchedOriginal, r.Status);
+            }));
+        }
+
+        gate.Set();
+        await Task.WhenAll(mixedTasks);
+
+        using var docFinal = System.Text.Json.JsonDocument.Parse(File.ReadAllText(manifestPath, Encoding.UTF8));
+        var finalEntries = docFinal.RootElement.GetProperty("entries").EnumerateArray().ToList();
+        Assert.Equal(10, finalEntries.Count); // /a.html + /b.html + 4 norm + 4 rec!
+        Assert.Equal(10, docFinal.RootElement.GetProperty("entryCount").GetInt32());
+        for (int i = 0; i < 4; i++)
+        {
+            var ne = finalEntries.Single(x => x.GetProperty("remotePath").GetString() == $"/norm_{i}.html");
+            Assert.Equal(normalSnaps[i].Sha256, ne.GetProperty("sha256").GetString());
+            var re = finalEntries.Single(x => x.GetProperty("remotePath").GetString() == $"/rec_{i}.html");
+            Assert.StartsWith($"files/rec_{i}.html.recovered_", re.GetProperty("relativeBackupPath").GetString()!);
+            Assert.Equal(recShas[i], re.GetProperty("sha256").GetString());
+        }
+    }
+
+    private sealed class TwoProcessManifestChildSpec
+    {
+        public string Mode { get; set; } = ""; // "normal" or "recovery"
+        public string SnapshotDir { get; set; } = "";
+        public string ManifestPath { get; set; } = "";
+        public string SharedJournalDir { get; set; } = "";
+        public string ReadyFile { get; set; } = "";
+        public string StartGateFile { get; set; } = "";
+        public string ResultFile { get; set; } = "";
+        public int Count { get; set; } = 4;
+    }
+
+    [Fact]
+    public async Task BackupManifest_IndependentChildProcessWorker_ExecutesWhenConfigured()
+    {
+        // Dual-purpose [Fact]:
+        // 1) In normal test runs (FTPDX_V1212_CHILD_SPEC unset): validates deterministic lock identity naming.
+        // 2) When spawned as an independent OS child process by BackupManifest_TwoIndependentOsProcesses_ConcurrentNormalAndRecoveryUpdates_PreserveAllEntries:
+        //    executes real normal or auto-recovery manifest updates in its own OS process!
+        string? specPath = Environment.GetEnvironmentVariable("FTPDX_V1212_CHILD_SPEC");
+        if (string.IsNullOrWhiteSpace(specPath))
+        {
+            string snap = Path.Combine(_tempRoot, "lock_id_sanity");
+            var (name1, dir1) = FtpTransferEngine.BuildBackupManifestLockIdentity(snap);
+            var (name2, dir2) = FtpTransferEngine.BuildBackupManifestLockIdentity(snap + Path.DirectorySeparatorChar);
+            Assert.Equal(name1, name2);
+            Assert.Equal(dir1, dir2);
+            Assert.StartsWith("Local\\FTPDX.BackupManifest.", name1);
+            return;
+        }
+
+        var spec = System.Text.Json.JsonSerializer.Deserialize<TwoProcessManifestChildSpec>(File.ReadAllText(specPath, Encoding.UTF8))!;
+        UploadRecoveryJournal.JournalDirectoryOverride = spec.SharedJournalDir;
+        var conn = new FtpConnectionInfo("ftp.example.jp", 21, "deploy", "secret", EncryptionOption.PlainFtp);
+        string filesDir = Path.Combine(spec.SnapshotDir, "files");
+
+        // Signal readiness and wait for parent start gate so both OS processes collide simultaneously!
+        File.WriteAllText(spec.ReadyFile, Environment.ProcessId.ToString(), new UTF8Encoding(false));
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        while (!File.Exists(spec.StartGateFile) && sw.Elapsed < TimeSpan.FromSeconds(20))
+        {
+            await Task.Delay(15);
+        }
+
+        if (spec.Mode == "normal")
+        {
+            var snapshots = new System.Collections.Concurrent.ConcurrentDictionary<string, BackupFileSnapshot>(StringComparer.Ordinal);
+            var syncRoot = new object();
+            for (int i = 0; i < spec.Count; i++)
+            {
+                string f = Path.Combine(filesDir, $"p1_norm_{i}.html");
+                File.WriteAllText(f, $"P1_NORM_DATA_{i:D2}!", new UTF8Encoding(false));
+                string sha = FtpTransferEngine.ComputeFileSha256Strict(f);
+                var snap = new BackupFileSnapshot($"/p1_norm_{i}.html", true, 16, DateTime.UtcNow, f, $"files/p1_norm_{i}.html", sha, false);
+                FtpTransferEngine.WriteBackupManifestStrict(spec.SnapshotDir, conn, conn.Host, "/", snapshots, syncRoot, pendingCommitEntry: snap);
+            }
+        }
+        else if (spec.Mode == "recovery")
+        {
+            for (int i = 0; i < spec.Count; i++)
+            {
+                string content = $"P2_RECV_DATA_{i:D2}!";
+                string origPath = Path.Combine(filesDir, $"p2_rec_{i}.html");
+                string sha = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(content))).ToLowerInvariant();
+                var entry = new UploadJournalEntry
+                {
+                    Id = $"v1212-xproc-rec-{i}",
+                    ResourceKey = FtpTransferEngine.BuildResourceKey(conn),
+                    SiteKey = FtpTransferEngine.BuildSiteKey(conn),
+                    Host = conn.Host,
+                    Port = conn.Port,
+                    User = conn.User,
+                    RemotePath = $"/p2_rec_{i}.html",
+                    OldRemotePath = $"/._ftpdx_old_p2_{i}.ftpdxold",
+                    OriginalSize = 16,
+                    ExpectedNewSize = 15,
+                    State = UploadJournalState.Swapped,
+                    LocalBackupRequirement = LocalBackupRequirement.Required,
+                    LocalBackupPath = origPath,
+                    LocalBackupSha256 = sha,
+                    LocalBackupSize = 16,
+                    LocalBackupSnapshotDir = spec.SnapshotDir,
+                    LocalBackupManifestPath = spec.ManifestPath
+                };
+                UploadRecoveryJournal.RegisterNewStrict(entry);
+                var res = await FtpTransferEngine.TryRecoverLocalBackupFromServerOldDuringAutoRecoveryAsync(
+                    new FakeStagedBackupClient(content), conn, entry, _ => { }, CancellationToken.None);
+                Assert.Equal(LocalBackupRecoveryStatus.MatchedOriginal, res.Status);
+            }
+        }
+        else
+        {
+            Assert.Fail($"Unknown child worker mode: {spec.Mode}");
+        }
+
+        File.WriteAllText(spec.ResultFile, Environment.ProcessId.ToString(), new UTF8Encoding(false));
+    }
+
+    private static string ResolveDotnetExecutableForChildProcessTest()
+    {
+        string? hostPath = Environment.GetEnvironmentVariable("DOTNET_HOST_PATH");
+        if (!string.IsNullOrWhiteSpace(hostPath) && File.Exists(hostPath)) return hostPath;
+
+        string? dotnetRoot = Environment.GetEnvironmentVariable("DOTNET_ROOT");
+        if (!string.IsNullOrWhiteSpace(dotnetRoot))
+        {
+            string cand = Path.Combine(dotnetRoot, OperatingSystem.IsWindows() ? "dotnet.exe" : "dotnet");
+            if (File.Exists(cand)) return cand;
+        }
+
+        string? curProc = Environment.ProcessPath;
+        if (!string.IsNullOrWhiteSpace(curProc) &&
+            Path.GetFileNameWithoutExtension(curProc).Equals("dotnet", StringComparison.OrdinalIgnoreCase) &&
+            File.Exists(curProc))
+        {
+            return curProc;
+        }
+
+        return OperatingSystem.IsWindows() ? "dotnet.exe" : "dotnet";
+    }
+
+    [Fact]
+    public async Task BackupManifest_TwoIndependentOsProcesses_ConcurrentNormalAndRecoveryUpdates_PreserveAllEntries()
+    {
+        // P2-01 & Section 6 (v1.2.12):
+        // True 2-process cross-process integration test!
+        // Spawns TWO genuinely independent OS processes (verified by distinct PIDs) via `dotnet vstest`:
+        // - Child Process 1 performs 4 normal WriteBackupManifestStrict updates
+        // - Child Process 2 performs 4 auto-recovery TryRecoverLocalBackupFromServerOldDuringAutoRecoveryAsync updates
+        // Both target the EXACT SAME manifest.json simultaneously and MUST preserve all 8 entries with zero lost updates!
+        string snapDir = Path.Combine(_tempRoot, "v1212_two_proc_snap");
+        string filesDir = Path.Combine(snapDir, "files");
+        Directory.CreateDirectory(filesDir);
+        string manifestPath = Path.Combine(snapDir, "manifest.json");
+        string sharedJournalDir = Path.Combine(_tempRoot, "v1212_two_proc_journal");
+        Directory.CreateDirectory(sharedJournalDir);
+
+        var conn = new FtpConnectionInfo("ftp.example.jp", 21, "deploy", "secret", EncryptionOption.PlainFtp);
+        File.WriteAllText(manifestPath, System.Text.Json.JsonSerializer.Serialize(new
+        {
+            schemaVersion = 2,
+            createdAtUtc = "2026-12-13T00:00:00Z",
+            host = conn.Host,
+            port = conn.Port,
+            user = conn.User,
+            encryption = conn.Encryption.ToString(),
+            siteLabel = conn.Host,
+            remoteBaseDir = "/",
+            filesSubdirectory = "files",
+            entryCount = 0,
+            entries = Array.Empty<object>()
+        }, new System.Text.Json.JsonSerializerOptions { WriteIndented = true }), new UTF8Encoding(false));
+
+        string gateFile = Path.Combine(_tempRoot, "start.gate");
+        string ready1 = Path.Combine(_tempRoot, "p1.ready");
+        string ready2 = Path.Combine(_tempRoot, "p2.ready");
+        string res1 = Path.Combine(_tempRoot, "p1.pid");
+        string res2 = Path.Combine(_tempRoot, "p2.pid");
+        string spec1Path = Path.Combine(_tempRoot, "spec1.json");
+        string spec2Path = Path.Combine(_tempRoot, "spec2.json");
+
+        File.WriteAllText(spec1Path, System.Text.Json.JsonSerializer.Serialize(new TwoProcessManifestChildSpec
+        {
+            Mode = "normal", SnapshotDir = snapDir, ManifestPath = manifestPath, SharedJournalDir = sharedJournalDir,
+            ReadyFile = ready1, StartGateFile = gateFile, ResultFile = res1, Count = 4
+        }), new UTF8Encoding(false));
+        File.WriteAllText(spec2Path, System.Text.Json.JsonSerializer.Serialize(new TwoProcessManifestChildSpec
+        {
+            Mode = "recovery", SnapshotDir = snapDir, ManifestPath = manifestPath, SharedJournalDir = sharedJournalDir,
+            ReadyFile = ready2, StartGateFile = gateFile, ResultFile = res2, Count = 4
+        }), new UTF8Encoding(false));
+
+        string dotnetExe = ResolveDotnetExecutableForChildProcessTest();
+        string testDll = typeof(PlatformServicesTests).Assembly.Location;
+        Assert.True(File.Exists(testDll), $"Test assembly not found: {testDll}");
+
+        System.Diagnostics.Process StartChild(string specFile, string resultsDir)
+        {
+            Directory.CreateDirectory(resultsDir);
+            var psi = new System.Diagnostics.ProcessStartInfo(dotnetExe)
+            {
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                CreateNoWindow = true
+            };
+            psi.ArgumentList.Add("vstest");
+            psi.ArgumentList.Add(testDll);
+            psi.ArgumentList.Add("--TestCaseFilter:FullyQualifiedName~BackupManifest_IndependentChildProcessWorker_ExecutesWhenConfigured");
+            psi.ArgumentList.Add("--logger:console;verbosity=minimal");
+            psi.ArgumentList.Add($"--ResultsDirectory:{resultsDir}");
+            psi.Environment["FTPDX_V1212_CHILD_SPEC"] = specFile;
+            return System.Diagnostics.Process.Start(psi) ?? throw new InvalidOperationException("Failed to start child dotnet vstest process.");
+        }
+
+        using var p1 = StartChild(spec1Path, Path.Combine(_tempRoot, "vstest_res_1"));
+        using var p2 = StartChild(spec2Path, Path.Combine(_tempRoot, "vstest_res_2"));
+
+        var out1Task = p1.StandardOutput.ReadToEndAsync();
+        var err1Task = p1.StandardError.ReadToEndAsync();
+        var out2Task = p2.StandardOutput.ReadToEndAsync();
+        var err2Task = p2.StandardError.ReadToEndAsync();
+
+        var waitReady = System.Diagnostics.Stopwatch.StartNew();
+        while ((!File.Exists(ready1) || !File.Exists(ready2)) && waitReady.Elapsed < TimeSpan.FromSeconds(45))
+        {
+            if (p1.HasExited && p1.ExitCode != 0) break;
+            if (p2.HasExited && p2.ExitCode != 0) break;
+            await Task.Delay(30);
+        }
+
+        // Release both independent OS processes simultaneously!
+        File.WriteAllText(gateFile, "GO", new UTF8Encoding(false));
+
+        bool exited1 = p1.WaitForExit(60_000);
+        bool exited2 = p2.WaitForExit(60_000);
+        string o1 = await out1Task;
+        string e1 = await err1Task;
+        string o2 = await out2Task;
+        string e2 = await err2Task;
+
+        Assert.True(exited1, $"Child process 1 timed out. stdout={o1}\nstderr={e1}");
+        Assert.True(exited2, $"Child process 2 timed out. stdout={o2}\nstderr={e2}");
+        Assert.True(p1.ExitCode == 0, $"Child process 1 failed (exit={p1.ExitCode}). stdout={o1}\nstderr={e1}");
+        Assert.True(p2.ExitCode == 0, $"Child process 2 failed (exit={p2.ExitCode}). stdout={o2}\nstderr={e2}");
+
+        Assert.True(File.Exists(res1));
+        Assert.True(File.Exists(res2));
+        int pid1 = int.Parse(File.ReadAllText(res1, Encoding.UTF8).Trim());
+        int pid2 = int.Parse(File.ReadAllText(res2, Encoding.UTF8).Trim());
+        Assert.NotEqual(Environment.ProcessId, pid1);
+        Assert.NotEqual(Environment.ProcessId, pid2);
+        Assert.NotEqual(pid1, pid2);
+
+        using var doc = System.Text.Json.JsonDocument.Parse(File.ReadAllText(manifestPath, Encoding.UTF8));
+        Assert.Equal(8, doc.RootElement.GetProperty("entryCount").GetInt32());
+        var entries = doc.RootElement.GetProperty("entries").EnumerateArray().ToList();
+        Assert.Equal(8, entries.Count);
+        for (int i = 0; i < 4; i++)
+        {
+            Assert.Contains(entries, x => x.GetProperty("remotePath").GetString() == $"/p1_norm_{i}.html");
+            var recEntry = entries.Single(x => x.GetProperty("remotePath").GetString() == $"/p2_rec_{i}.html");
+            Assert.True(recEntry.GetProperty("recoveredByAutoRecovery").GetBoolean());
+            Assert.StartsWith($"files/p2_rec_{i}.html.recovered_", recEntry.GetProperty("relativeBackupPath").GetString()!);
+        }
+    }
+
+    [Fact]
+    public async Task AutoRecovery_LongAsciiFileName_RecoversWithinFilesystemLimitsAndUpdatesManifest()
+    {
+        // P2-02 (v1.2.12):
+        // 240-byte ASCII filename (235 'a' + ".html") + ".recovered_yyyyMMdd_HHmmss_fff" (30 bytes) = 270 bytes (> 255 NAME_MAX!)
+        // TryRecoverLocalBackupFromServerOldDuringAutoRecoveryAsync MUST bound the recovered filename <= 240 chars & <= 240 UTF-8 bytes,
+        // save it cleanly on disk, and update manifest.json!
+        string snapDir = Path.Combine(_tempRoot, "v1212_p202_ascii");
+        string filesDir = Path.Combine(snapDir, "files");
+        Directory.CreateDirectory(filesDir);
+        string manifestPath = Path.Combine(snapDir, "manifest.json");
+        var conn = new FtpConnectionInfo("ftp.example.jp", 21, "deploy", "secret", EncryptionOption.PlainFtp);
+
+        string longAsciiName = new string('a', 235) + ".html"; // 240 ASCII bytes
+        Assert.Equal(240, Encoding.UTF8.GetByteCount(longAsciiName));
+        string origPath = Path.Combine(filesDir, longAsciiName);
+        File.WriteAllText(origPath, "LONG_ASCII_16BYT", new UTF8Encoding(false));
+        string sha = FtpTransferEngine.ComputeFileSha256Strict(origPath);
+        File.Delete(origPath);
+
+        string remotePath = "/" + longAsciiName;
+        File.WriteAllText(manifestPath, System.Text.Json.JsonSerializer.Serialize(new
+        {
+            schemaVersion = 2,
+            createdAtUtc = "2026-12-13T00:00:00Z",
+            host = conn.Host,
+            port = conn.Port,
+            user = conn.User,
+            encryption = conn.Encryption.ToString(),
+            siteLabel = conn.Host,
+            remoteBaseDir = "/",
+            filesSubdirectory = "files",
+            entryCount = 1,
+            entries = new[]
+            {
+                new { remotePath = remotePath, relativeBackupPath = $"files/{longAsciiName}", originalSize = 16L, remoteModifiedUtc = "", sha256 = sha, renamedForWindows = false, wasRebackedUpBeforeUpload = false }
+            }
+        }, new System.Text.Json.JsonSerializerOptions { WriteIndented = true }), new UTF8Encoding(false));
+
+        var entry = new UploadJournalEntry
+        {
+            Id = "v1212-long-ascii",
+            ResourceKey = FtpTransferEngine.BuildResourceKey(conn),
+            SiteKey = FtpTransferEngine.BuildSiteKey(conn),
+            Host = conn.Host,
+            Port = conn.Port,
+            User = conn.User,
+            RemotePath = remotePath,
+            OldRemotePath = "/._ftpdx_old_la.ftpdxold",
+            OriginalSize = 16,
+            ExpectedNewSize = 15,
+            State = UploadJournalState.Swapped,
+            LocalBackupRequirement = LocalBackupRequirement.Required,
+            LocalBackupPath = origPath,
+            LocalBackupSha256 = sha,
+            LocalBackupSize = 16,
+            LocalBackupSnapshotDir = snapDir,
+            LocalBackupManifestPath = manifestPath
+        };
+        UploadRecoveryJournal.RegisterNewStrict(entry);
+
+        var res = await FtpTransferEngine.TryRecoverLocalBackupFromServerOldDuringAutoRecoveryAsync(
+            new FakeStagedBackupClient("LONG_ASCII_16BYT"), conn, entry, _ => { }, CancellationToken.None);
+
+        Assert.Equal(LocalBackupRecoveryStatus.MatchedOriginal, res.Status);
+        string recoveredFileName = Path.GetFileName(res.PreservedLocalPath);
+        Assert.True(recoveredFileName.Length <= 240, $"Recovered ASCII name too long: {recoveredFileName.Length} chars");
+        Assert.True(Encoding.UTF8.GetByteCount(recoveredFileName) <= 240, $"Recovered ASCII UTF-8 bytes too long: {Encoding.UTF8.GetByteCount(recoveredFileName)}");
+        Assert.Contains(".recovered_", recoveredFileName);
+        Assert.True(File.Exists(res.PreservedLocalPath));
+        Assert.Equal("LONG_ASCII_16BYT", File.ReadAllText(res.PreservedLocalPath, Encoding.UTF8));
+        Assert.True(FtpTransferEngine.IsJournalLocalBackupIntact(entry));
+    }
+
+    [Fact]
+    public async Task AutoRecovery_LongJapaneseMultibyteFileName_RecoversWithinUtf8ByteLimitsAndUpdatesManifest()
+    {
+        // P2-02 (v1.2.12):
+        // 78 Japanese kanji/kana (78 * 3 = 234 UTF-8 bytes) + ".html" (5 bytes) = 239 UTF-8 bytes (only 83 UTF-16 chars!).
+        // Without UTF-8 byte bounding, appending ".recovered_yyyyMMdd_HHmmss_fff" (30 bytes) produces 269 UTF-8 bytes -> ENAMETOOLONG on Linux/macOS!
+        // MUST bound UTF-8 bytes <= 240 AND UTF-16 chars <= 240, recover cleanly, and update manifest.json!
+        string snapDir = Path.Combine(_tempRoot, "v1212_p202_jp");
+        string filesDir = Path.Combine(snapDir, "files");
+        Directory.CreateDirectory(filesDir);
+        string manifestPath = Path.Combine(snapDir, "manifest.json");
+        var conn = new FtpConnectionInfo("ftp.example.jp", 21, "deploy", "secret", EncryptionOption.PlainFtp);
+
+        string longJpName = new string('あ', 78) + ".html"; // 83 UTF-16 chars, 239 UTF-8 bytes
+        Assert.Equal(239, Encoding.UTF8.GetByteCount(longJpName));
+        string origPath = Path.Combine(filesDir, longJpName);
+        File.WriteAllText(origPath, "LONG_JAPAN_16BYT", new UTF8Encoding(false));
+        string sha = FtpTransferEngine.ComputeFileSha256Strict(origPath);
+        File.Delete(origPath);
+
+        string remotePath = "/" + longJpName;
+        File.WriteAllText(manifestPath, System.Text.Json.JsonSerializer.Serialize(new
+        {
+            schemaVersion = 2,
+            createdAtUtc = "2026-12-13T00:00:00Z",
+            host = conn.Host,
+            port = conn.Port,
+            user = conn.User,
+            encryption = conn.Encryption.ToString(),
+            siteLabel = conn.Host,
+            remoteBaseDir = "/",
+            filesSubdirectory = "files",
+            entryCount = 1,
+            entries = new[]
+            {
+                new { remotePath = remotePath, relativeBackupPath = $"files/{longJpName}", originalSize = 16L, remoteModifiedUtc = "", sha256 = sha, renamedForWindows = false, wasRebackedUpBeforeUpload = false }
+            }
+        }, new System.Text.Json.JsonSerializerOptions { WriteIndented = true }), new UTF8Encoding(false));
+
+        var entry = new UploadJournalEntry
+        {
+            Id = "v1212-long-jp",
+            ResourceKey = FtpTransferEngine.BuildResourceKey(conn),
+            SiteKey = FtpTransferEngine.BuildSiteKey(conn),
+            Host = conn.Host,
+            Port = conn.Port,
+            User = conn.User,
+            RemotePath = remotePath,
+            OldRemotePath = "/._ftpdx_old_ljp.ftpdxold",
+            OriginalSize = 16,
+            ExpectedNewSize = 15,
+            State = UploadJournalState.Swapped,
+            LocalBackupRequirement = LocalBackupRequirement.Required,
+            LocalBackupPath = origPath,
+            LocalBackupSha256 = sha,
+            LocalBackupSize = 16,
+            LocalBackupSnapshotDir = snapDir,
+            LocalBackupManifestPath = manifestPath
+        };
+        UploadRecoveryJournal.RegisterNewStrict(entry);
+
+        var res = await FtpTransferEngine.TryRecoverLocalBackupFromServerOldDuringAutoRecoveryAsync(
+            new FakeStagedBackupClient("LONG_JAPAN_16BYT"), conn, entry, _ => { }, CancellationToken.None);
+
+        Assert.Equal(LocalBackupRecoveryStatus.MatchedOriginal, res.Status);
+        string recoveredFileName = Path.GetFileName(res.PreservedLocalPath);
+        Assert.True(recoveredFileName.Length <= 240);
+        Assert.True(Encoding.UTF8.GetByteCount(recoveredFileName) <= 240, $"Recovered JP UTF-8 bytes exceeded 240: {Encoding.UTF8.GetByteCount(recoveredFileName)}");
+        Assert.Contains(".recovered_", recoveredFileName);
+        Assert.True(File.Exists(res.PreservedLocalPath));
+        Assert.Equal("LONG_JAPAN_16BYT", File.ReadAllText(res.PreservedLocalPath, Encoding.UTF8));
+
+        using var doc = System.Text.Json.JsonDocument.Parse(File.ReadAllText(manifestPath, Encoding.UTF8));
+        var updatedEntry = doc.RootElement.GetProperty("entries").EnumerateArray().Single();
+        Assert.Equal($"files/{recoveredFileName}", updatedEntry.GetProperty("relativeBackupPath").GetString());
+        Assert.Equal(sha, updatedEntry.GetProperty("sha256").GetString());
+    }
+
+    [Fact]
+    public async Task AutoRecovery_LongAsciiAndJapaneseFileNames_DifferentVersionPreservationRespectsFilesystemLimits()
+    {
+        // P2-02 (v1.2.12):
+        // When server OldRemotePath contains a DIFFERENT SHA-256 for BOTH a 240-byte ASCII name and a 239-byte Japanese name,
+        // PreservedDifferentVersion MUST save the alternate version cleanly within <= 240 UTF-8 bytes & <= 240 UTF-16 chars,
+        // keep original LocalBackupSha256 untouched, and leave zero .tmp files!
+        string snapDir = Path.Combine(_tempRoot, "v1212_p202_diff_long");
+        string filesDir = Path.Combine(snapDir, "files");
+        Directory.CreateDirectory(filesDir);
+        var conn = new FtpConnectionInfo("ftp.example.jp", 21, "deploy", "secret", EncryptionOption.PlainFtp);
+        string expectedShaA = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes("ORIGINAL_A_16BYT"))).ToLowerInvariant();
+
+        string[] longNames =
+        {
+            new string('b', 235) + ".html", // 240 ASCII bytes
+            new string('漢', 78) + ".html"  // 239 UTF-8 bytes
+        };
+
+        foreach (string longName in longNames)
+        {
+            string origPath = Path.Combine(filesDir, longName);
+            var entry = new UploadJournalEntry
+            {
+                Id = $"v1212-diff-{longName.Length}",
+                ResourceKey = FtpTransferEngine.BuildResourceKey(conn),
+                SiteKey = FtpTransferEngine.BuildSiteKey(conn),
+                Host = conn.Host,
+                Port = conn.Port,
+                User = conn.User,
+                RemotePath = "/" + longName,
+                OldRemotePath = $"/._ftpdx_old_dl_{longName.Length}.ftpdxold",
+                OriginalSize = 16,
+                ExpectedNewSize = 15,
+                State = UploadJournalState.Swapped,
+                LocalBackupRequirement = LocalBackupRequirement.Required,
+                LocalBackupPath = origPath,
+                LocalBackupSha256 = expectedShaA,
+                LocalBackupSize = 16,
+                LocalBackupSnapshotDir = snapDir,
+                LocalBackupManifestPath = Path.Combine(snapDir, "manifest.json")
+            };
+
+            var res = await FtpTransferEngine.TryRecoverLocalBackupFromServerOldDuringAutoRecoveryAsync(
+                new FakeStagedBackupClient("DIFFERENT_C_16BT"), conn, entry, _ => { }, CancellationToken.None);
+
+            Assert.Equal(LocalBackupRecoveryStatus.PreservedDifferentVersion, res.Status);
+            string diffFileName = Path.GetFileName(res.PreservedLocalPath);
+            Assert.True(diffFileName.Length <= 240);
+            Assert.True(Encoding.UTF8.GetByteCount(diffFileName) <= 240, $"Diff file UTF-8 bytes exceeded 240: {Encoding.UTF8.GetByteCount(diffFileName)}");
+            Assert.Contains(".different_version_", diffFileName);
+            Assert.True(File.Exists(res.PreservedLocalPath));
+            Assert.Equal("DIFFERENT_C_16BT", File.ReadAllText(res.PreservedLocalPath, Encoding.UTF8));
+            Assert.Equal(expectedShaA, entry.LocalBackupSha256); // Original expected hash preserved!
+        }
+
+        Assert.Empty(Directory.GetFiles(filesDir, ".ftpdx_autorec_bk_*.tmp"));
+    }
 }
 
