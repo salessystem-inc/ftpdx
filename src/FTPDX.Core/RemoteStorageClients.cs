@@ -1918,7 +1918,7 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
             InnerClient.LastReplies?.Clear();
             long sz = await InnerClient.GetFileSize(remotePath, -1, ct);
             if (sz >= 0) return (sz, RemoteMetadataProbeStatus.Succeeded);
-            return (-1L, FtpTransferEngine.ClassifyFtpReplyCodeForMetadataProbe(InnerClient.LastReply?.Code));
+            return (-1L, FtpTransferEngine.ClassifyFtpReplyCodeForMetadataProbe(InnerClient.LastReply.Code));
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch (Exception ex)
@@ -1937,7 +1937,7 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
             InnerClient.LastReplies?.Clear();
             DateTime mod = FtpTransferEngine.NormalizeFtpMdtmToUtc(await InnerClient.GetModifiedTime(remotePath, ct));
             if (mod > DateTime.MinValue) return (mod, RemoteMetadataProbeStatus.Succeeded);
-            return (DateTime.MinValue, FtpTransferEngine.ClassifyFtpReplyCodeForMetadataProbe(InnerClient.LastReply?.Code));
+            return (DateTime.MinValue, FtpTransferEngine.ClassifyFtpReplyCodeForMetadataProbe(InnerClient.LastReply.Code));
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch (Exception ex)
@@ -2153,7 +2153,7 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
             {
                 return (null, RemoteMetadataProbeStatus.Unsupported);
             }
-            return (null, FtpTransferEngine.ClassifyFtpReplyCodeForMetadataProbe(InnerClient.LastReply?.Code));
+            return (null, FtpTransferEngine.ClassifyFtpReplyCodeForMetadataProbe(InnerClient.LastReply.Code));
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch (Exception ex)
