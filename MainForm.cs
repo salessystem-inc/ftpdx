@@ -15,7 +15,7 @@ namespace FTPDX;
 
 public class MainForm : Form
 {
-    private const string AppVersion = "v1.4.3";
+    private const string AppVersion = "v1.4.4";
 
     private readonly FtpTransferEngine _engine = new();
     private CancellationTokenSource? _transferCts;
@@ -339,7 +339,8 @@ public class MainForm : Form
     private readonly TabPage _tabLog = new();
     private readonly TabPage _tabFailed = new();
     private readonly TextBox _txtLog = new() { Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical, Dock = DockStyle.Fill, Font = new Font("Consolas", 9f), BorderStyle = BorderStyle.None };
-    private readonly BufferedListView _lvFailed = new() { View = View.Details, FullRowSelect = true, Dock = DockStyle.Fill, BorderStyle = BorderStyle.None };
+    private readonly BufferedListView _lvFailed = new() { View = View.Details, FullRowSelect = true, ShowItemToolTips = true, Dock = DockStyle.Fill, BorderStyle = BorderStyle.None };
+    private int _lastFailedClientWidth = -1;
     private readonly Button _btnRetryFailed;
     private readonly Button _btnClearLog;
 
@@ -1519,6 +1520,7 @@ public class MainForm : Form
         RetranslateListViewTypeLabels(_lvRemote);
         AdjustFileListColumns(_lvLocal);
         AdjustFileListColumns(_lvRemote);
+        AdjustFailedListColumns();
 
         UpdateLocalSummary();
         UpdateRemoteSummary();
@@ -1689,6 +1691,7 @@ public class MainForm : Form
         SyncActionMenuStates();
         AdjustFileListColumns(_lvLocal);
         AdjustFileListColumns(_lvRemote);
+        AdjustFailedListColumns();
     }
 
     private static void ApplyMenuItemColors(ToolStripItemCollection items, Color foreColor)
@@ -2863,6 +2866,7 @@ public class MainForm : Form
             ConfigureSplitContainerSafe(_paneSplit, 240, 240, 0.50);
             AdjustFileListColumns(_lvLocal);
             AdjustFileListColumns(_lvRemote);
+            AdjustFailedListColumns();
         };
 
         _mainSplit.SplitterMoved += (_, _) =>
@@ -2888,6 +2892,15 @@ public class MainForm : Form
         {
             if (_lvRemote.ClientSize.Width != _lastRemoteClientWidth) AdjustFileListColumns(_lvRemote);
         };
+        _lvFailed.SizeChanged += (_, _) =>
+        {
+            if (_lvFailed.ClientSize.Width != _lastFailedClientWidth) AdjustFailedListColumns();
+        };
+        _bottomTabs.SelectedIndexChanged += (_, _) =>
+        {
+            if (_bottomTabs.SelectedTab == _tabFailed) AdjustFailedListColumns();
+        };
+        _lvFailed.DoubleClick += (_, _) => ShowSelectedFailedItemDetailDialog();
 
         DpiChanged += (_, _) =>
         {
@@ -7216,9 +7229,14 @@ public class MainForm : Form
         var items = failures.Select(f =>
         {
             string dirTag = (f.Job.IsUpload ? "UP" : "DL") + (f.Job.Kind == TransferJobKind.DirectoryScan ? "-DIR" : (f.Job.Kind == TransferJobKind.UnsupportedRemoteEntry ? "-UNSUP" : (f.Job.Kind == TransferJobKind.UploadConflict ? "-CONFLICT" : "")));
-            var lvi = new ListViewItem(dirTag);
+            string cleanErr = LogSanitizer.Sanitize(f.ErrorMessage);
+            var lvi = new ListViewItem(dirTag)
+            {
+                Tag = f,
+                ToolTipText = $"[{dirTag}] {f.FailedAt:yyyy-MM-dd HH:mm:ss}{Environment.NewLine}{f.Job.RemotePath}{Environment.NewLine}{cleanErr}"
+            };
             lvi.SubItems.Add(f.Job.RemotePath);
-            lvi.SubItems.Add(LogSanitizer.Sanitize(f.ErrorMessage));
+            lvi.SubItems.Add(cleanErr);
             lvi.SubItems.Add(f.FailedAt.ToString("HH:mm:ss"));
             return lvi;
         }).ToArray();
@@ -7229,7 +7247,124 @@ public class MainForm : Form
         _lvFailed.EndUpdate();
 
         _tabFailed.Text = T("tab.failed", failures.Count);
+        AdjustFailedListColumns();
+        UpdateFailedAlertBadgeUi();
         SyncActionMenuStates();
+    }
+
+    private void AdjustFailedListColumns()
+    {
+        if (_lvFailed == null || _lvFailed.IsDisposed || !_lvFailed.IsHandleCreated || _lvFailed.Columns.Count < 4) return;
+        if (_isAdjustingColumns) return;
+        int clientW = _lvFailed.ClientSize.Width;
+        if (clientW < 120) return;
+
+        _isAdjustingColumns = true;
+        try
+        {
+            float dpiScale = Math.Max(1.0f, _lvFailed.DeviceDpi / 96.0f);
+            int padCell = (int)Math.Ceiling(20 * dpiScale);
+            int padHeader = (int)Math.Ceiling(24 * dpiScale);
+
+            int Measure(string text)
+            {
+                if (string.IsNullOrEmpty(text)) return 0;
+                return TextRenderer.MeasureText(text, _lvFailed.Font, Size.Empty, TextFormatFlags.NoPadding | TextFormatFlags.SingleLine).Width;
+            }
+
+            int mDir = Measure(_lvFailed.Columns[0].Text) + padHeader;
+            int mPath = Measure(_lvFailed.Columns[1].Text) + padHeader;
+            int mErr = Measure(_lvFailed.Columns[2].Text) + padHeader;
+            int mTime = Math.Max(Measure(_lvFailed.Columns[3].Text) + padHeader, Measure("00:00:00") + padCell);
+
+            int limit = Math.Min(_lvFailed.Items.Count, 500);
+            for (int i = 0; i < limit; i++)
+            {
+                var item = _lvFailed.Items[i];
+                if (item == null) continue;
+                int wd = Measure(item.Text) + padCell;
+                if (wd > mDir) mDir = wd;
+                if (item.SubItems.Count > 1)
+                {
+                    int wp = Measure(item.SubItems[1].Text) + padCell;
+                    if (wp > mPath) mPath = wp;
+                }
+                if (item.SubItems.Count > 2)
+                {
+                    int we = Measure(item.SubItems[2].Text) + padCell;
+                    if (we > mErr) mErr = we;
+                }
+                if (item.SubItems.Count > 3)
+                {
+                    int wt = Measure(item.SubItems[3].Text) + padCell;
+                    if (wt > mTime) mTime = wt;
+                }
+            }
+
+            var (wDir, wPath, wErr, wTime) = ServerProtectionHelper.ComputeFailedListColumnWidths(
+                clientW, mDir, mPath, mErr, mTime, dpiScale);
+
+            _lvFailed.BeginUpdate();
+            try
+            {
+                _lvFailed.Columns[0].Width = wDir;
+                _lvFailed.Columns[1].Width = wPath;
+                _lvFailed.Columns[2].Width = wErr;
+                _lvFailed.Columns[3].Width = wTime;
+            }
+            finally
+            {
+                _lvFailed.EndUpdate();
+            }
+            _lastFailedClientWidth = _lvFailed.ClientSize.Width;
+        }
+        finally
+        {
+            _isAdjustingColumns = false;
+        }
+    }
+
+    private void ShowSelectedFailedItemDetailDialog()
+    {
+        if (_lvFailed.SelectedItems.Count == 0 || _lvFailed.SelectedItems[0].Tag is not FailedTransferItem f) return;
+        string cleanErr = LogSanitizer.Sanitize(f.ErrorMessage);
+        string detailText = $"Direction : {(f.Job.IsUpload ? "UP" : "DL")} ({f.Job.Kind}){Environment.NewLine}" +
+                            $"Time      : {f.FailedAt:yyyy-MM-dd HH:mm:ss}{Environment.NewLine}" +
+                            $"Local     : {f.Job.LocalPath}{Environment.NewLine}" +
+                            $"Remote    : {f.Job.RemotePath}{Environment.NewLine}{Environment.NewLine}" +
+                            $"Error:{Environment.NewLine}{cleanErr}";
+        using var dlg = new Form
+        {
+            Text = T("fail.detail_title"),
+            AutoScaleMode = AutoScaleMode.Dpi,
+            ClientSize = new Size(640, 320),
+            MinimumSize = new Size(460, 240),
+            FormBorderStyle = FormBorderStyle.Sizable,
+            StartPosition = FormStartPosition.CenterParent,
+            BackColor = _theme.BgPanel,
+            ForeColor = _theme.TextPrimary,
+            Font = Font,
+            Padding = new Padding(12)
+        };
+        var txt = new TextBox
+        {
+            Dock = DockStyle.Fill,
+            Multiline = true,
+            ReadOnly = true,
+            ScrollBars = ScrollBars.Both,
+            WordWrap = true,
+            Text = detailText,
+            BackColor = _theme.BgInput,
+            ForeColor = _theme.TextPrimary,
+            BorderStyle = BorderStyle.FixedSingle
+        };
+        var bar = new FlowLayoutPanel { Dock = DockStyle.Bottom, Height = 42, FlowDirection = FlowDirection.RightToLeft, Padding = new Padding(0, 8, 0, 0) };
+        var btnClose = CreateButton(T("common.close"), padH: 14); btnClose.DialogResult = DialogResult.OK; ThemeManager.StyleButton(btnClose, _theme);
+        var btnCopy = CreateButton(T("fail.copy_btn"), padH: 14); ThemeManager.StyleButton(btnCopy, _theme, _theme.AccentPrimary);
+        btnCopy.Click += (_, _) => { try { Clipboard.SetText(detailText); _lblStatus.Text = T("fail.copied_status"); } catch { } };
+        bar.Controls.Add(btnClose); bar.Controls.Add(btnCopy);
+        dlg.Controls.Add(txt); dlg.Controls.Add(bar); dlg.CancelButton = btnClose;
+        dlg.ShowDialog(this);
     }
 
     private void SetTransferUiState(bool running, bool scanning, bool previewScanning = false)

@@ -683,6 +683,9 @@ public static class LocalizationManager
         ["ui.session_backup_required"] = "バックアップ必須",
         ["ui.session_pending_recovery"] = "⚠ 未解決復旧: {0:N0} 件",
         ["ui.session_pending_recovery_error"] = "⚠ 復旧状態の確認不可",
+        ["fail.detail_title"] = "失敗詳細",
+        ["fail.copy_btn"] = "コピー",
+        ["fail.copied_status"] = "失敗詳細をクリップボードへコピーしました。",
         ["ui.failed_badge_alert"] = "⚠ 失敗: {0:N0} 件",
         ["ui.unsaved_protection_tip"] = "環境・保護設定に未保存の変更があります。「保存」でブックマークへ保存してください。",
         ["ui.security_flag_cert"] = "⚠ 証明書検証スキップ",
@@ -1335,6 +1338,9 @@ public static class LocalizationManager
         ["ui.session_backup_required"] = "Backup Required",
         ["ui.session_pending_recovery"] = "⚠ Pending Recovery: {0:N0}",
         ["ui.session_pending_recovery_error"] = "⚠ Recovery Status Unavailable",
+        ["fail.detail_title"] = "Transfer Failure Details",
+        ["fail.copy_btn"] = "Copy",
+        ["fail.copied_status"] = "Failure details copied to clipboard.",
         ["ui.failed_badge_alert"] = "⚠ Failed: {0:N0}",
         ["ui.unsaved_protection_tip"] = "Site Env/Protection settings have unsaved changes. Click Save to persist to the bookmark.",
         ["ui.security_flag_cert"] = "⚠ Cert Check Disabled",
@@ -1628,7 +1634,7 @@ public static class LocalizationManager
             Code = "xx-XX",
             Name = "Your Language Name",
             Author = "Your Name",
-            Version = "1.4.3",
+            Version = "1.4.4",
             Strings = new Dictionary<string, string>(baseDict, StringComparer.Ordinal)
         };
 

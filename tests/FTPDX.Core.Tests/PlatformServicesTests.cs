@@ -14276,5 +14276,139 @@ public sealed class PlatformServicesTests : IDisposable
         int distSmallWindow = ServerProtectionHelper.ComputeRestoredBottomSplitterDistance(totalHeight: 700, splitterWidth: 5, savedBottomHeight: 550);
         Assert.True(distSmallWindow >= 160 && distSmallWindow <= 700 - 5 - 100);
     }
+
+    [Fact]
+    public void FtpTransferEngine_450MissingOrEmptyDetectionRecognizesProFtpdResponsesAndRejectsTransientOrPermissionErrors()
+    {
+        // v1.4.4: ProFTPD (Plesk) returns "450 No files found" / "450 /path: No such file or directory" for new/empty dirs!
+        Assert.True(FtpTransferEngine.IsUnambiguousMissingOrEmpty450Message("No files found"));
+        Assert.True(FtpTransferEngine.IsUnambiguousMissingOrEmpty450Message("/httpdocs/features: No such file or directory"));
+        Assert.True(FtpTransferEngine.IsUnambiguousMissingOrEmpty450Message("'/website_source/tests' cannot be listed"));
+        Assert.True(FtpTransferEngine.IsMissingDirectoryListingCode(new RemoteProtocolRejectionException("450", "450 No files found")));
+
+        Assert.False(FtpTransferEngine.IsUnambiguousMissingOrEmpty450Message("Temporarily unavailable"));
+        Assert.False(FtpTransferEngine.IsUnambiguousMissingOrEmpty450Message("Permission denied"));
+        Assert.False(FtpTransferEngine.IsUnambiguousMissingOrEmpty450Message("File busy"));
+        Assert.False(FtpTransferEngine.IsMissingDirectoryListingCode(new RemoteProtocolRejectionException("450", "450 Temporarily unavailable")));
+
+        var rej = Assert.Throws<RemoteProtocolRejectionException>(() =>
+            FtpTransferEngine.ValidateAutoConnectListingOutcome(
+                new[] { ("150", "Opening ASCII mode data connection"), ("450", "No files found") },
+                "450", "No files found", itemCount: 0, isConnected: true, throwProtocolRejectionOn5xx: true));
+        Assert.Equal("450", rej.StatusCode);
+        Assert.True(FtpTransferEngine.IsMissingDirectoryListingCode(rej));
+    }
+
+    [Fact]
+    public async Task CheckRemoteFileExistsThreeStateFtpCoreAsync_ReturnsNotFoundForNewFolderAndExistingEmptyFolderOnProFtpd()
+    {
+        // v1.4.4: Reproduces Plesk/ProFTPD failure!
+        var stNewFolder = await FtpTransferEngine.CheckRemoteFileExistsThreeStateFtpCoreAsync(
+            "/httpdocs/en/docs/compare-folders/index.html",
+            supportsMlst: true,
+            isManagedInternalTempFile: false,
+            getObjectInfoAsync: (_, _) => Task.FromResult<FluentFTP.FtpListItem?>(null),
+            directoryExistsAsync: (_, _) => Task.FromResult(false),
+            fileExistsAsync: (_, _) => throw new RemoteProtocolRejectionException("450", "450 No files found"),
+            getFileSizeAsync: (_, _) => Task.FromResult(-1L),
+            listParentForExistenceAsync: (dir, _, _) =>
+            {
+                if (dir == "/httpdocs/en/docs/compare-folders")
+                    throw new RemoteProtocolRejectionException("450", "450 No files found");
+                if (dir == "/httpdocs/en/docs")
+                    return Task.FromResult((new[] { new FluentFTP.FtpListItem { Name = "existing.html", Type = FluentFTP.FtpObjectType.File } }, false));
+                throw new InvalidOperationException("Unexpected dir " + dir);
+            },
+            CancellationToken.None);
+        Assert.Equal(RemoteFileExistence.NotFound, stNewFolder);
+
+        var stEmptyExisting = await FtpTransferEngine.CheckRemoteFileExistsThreeStateFtpCoreAsync(
+            "/website_source/tests/catalog.php",
+            supportsMlst: true,
+            isManagedInternalTempFile: false,
+            getObjectInfoAsync: (_, _) => Task.FromResult<FluentFTP.FtpListItem?>(null),
+            directoryExistsAsync: (_, _) => Task.FromResult(false),
+            fileExistsAsync: (_, _) => Task.FromResult(false),
+            getFileSizeAsync: (_, _) => Task.FromResult(-1L),
+            listParentForExistenceAsync: (dir, _, _) =>
+            {
+                if (dir == "/website_source/tests")
+                    throw new RemoteProtocolRejectionException("450", "450 No files found");
+                if (dir == "/website_source")
+                    return Task.FromResult((new[] { new FluentFTP.FtpListItem { Name = "tests", Type = FluentFTP.FtpObjectType.Directory } }, false));
+                throw new InvalidOperationException("Unexpected dir " + dir);
+            },
+            CancellationToken.None);
+        Assert.Equal(RemoteFileExistence.NotFound, stEmptyExisting);
+    }
+
+    [Fact]
+    public async Task CheckRemoteFileExistsThreeStateFtpCoreAsync_HandlesConcurrentFolderCreationRaceAndStillBlocksSymlinks()
+    {
+        // v1.4.4:
+        int childListCalls = 0;
+        var stRace = await FtpTransferEngine.CheckRemoteFileExistsThreeStateFtpCoreAsync(
+            "/httpdocs/features/index.php",
+            supportsMlst: true,
+            isManagedInternalTempFile: false,
+            getObjectInfoAsync: (_, _) => Task.FromResult<FluentFTP.FtpListItem?>(null),
+            directoryExistsAsync: (_, _) => Task.FromResult(false),
+            fileExistsAsync: (_, _) => Task.FromResult(false),
+            getFileSizeAsync: (_, _) => Task.FromResult(-1L),
+            listParentForExistenceAsync: (dir, _, _) =>
+            {
+                if (dir == "/httpdocs/features")
+                {
+                    childListCalls++;
+                    if (childListCalls == 1)
+                        throw new RemoteProtocolRejectionException("550", "550 No such file or directory");
+                    return Task.FromResult((Array.Empty<FluentFTP.FtpListItem>(), false));
+                }
+                if (dir == "/httpdocs")
+                    return Task.FromResult((new[] { new FluentFTP.FtpListItem { Name = "features", Type = FluentFTP.FtpObjectType.Directory } }, false));
+                throw new InvalidOperationException("Unexpected dir " + dir);
+            },
+            CancellationToken.None);
+        Assert.Equal(RemoteFileExistence.NotFound, stRace);
+        Assert.Equal(2, childListCalls);
+
+        var stSymlink = await FtpTransferEngine.CheckRemoteFileExistsThreeStateFtpCoreAsync(
+            "/httpdocs/features/index.php",
+            supportsMlst: true,
+            isManagedInternalTempFile: false,
+            getObjectInfoAsync: (_, _) => Task.FromResult<FluentFTP.FtpListItem?>(null),
+            directoryExistsAsync: (_, _) => Task.FromResult(false),
+            fileExistsAsync: (_, _) => Task.FromResult(false),
+            getFileSizeAsync: (_, _) => Task.FromResult(-1L),
+            listParentForExistenceAsync: (dir, _, _) =>
+            {
+                if (dir == "/httpdocs/features")
+                    throw new RemoteProtocolRejectionException("450", "450 No files found");
+                if (dir == "/httpdocs")
+                    return Task.FromResult((new[] { new FluentFTP.FtpListItem { Name = "features", Type = FluentFTP.FtpObjectType.Link } }, false));
+                throw new InvalidOperationException("Unexpected dir " + dir);
+            },
+            CancellationToken.None);
+        Assert.Equal(RemoteFileExistence.Unknown, stSymlink);
+    }
+
+    [Fact]
+    public void ServerProtectionHelper_ComputeFailedListColumnWidthsFitsPathAndErrorCleanlyWithoutManualResize()
+    {
+        // v1.4.4:
+        var (wDir, wPath, wErr, wTime) = ServerProtectionHelper.ComputeFailedListColumnWidths(
+            clientWidth: 1400, measuredDirWidth: 50, measuredPathWidth: 340, measuredErrorWidth: 760, measuredTimeWidth: 82, dpiScale: 1.0f);
+        Assert.True(wDir >= 52);
+        Assert.True(wPath >= 340);
+        Assert.True(wErr >= 760);
+        Assert.True(wTime >= 82);
+        Assert.Equal(1400 - 6, wDir + wPath + wErr + wTime);
+
+        var (nDir, nPath, nErr, nTime) = ServerProtectionHelper.ComputeFailedListColumnWidths(
+            clientWidth: 800, measuredDirWidth: 52, measuredPathWidth: 320, measuredErrorWidth: 850, measuredTimeWidth: 82, dpiScale: 1.0f);
+        Assert.True(nPath >= 220);
+        Assert.True(nErr >= 850);
+        Assert.True(nDir >= 52 && nTime >= 78);
+    }
 }
 

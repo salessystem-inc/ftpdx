@@ -1,3 +1,15 @@
+## [v1.4.4] - 2026-12-14 (Fixed New File / New Folder Upload Failures on ProFTPD & Parallel Uploads + Auto-Sized Failed Transfer List with Full-Detail View)
+
+### Fixed & Improved
+- **Fixed New File & New Folder Uploads (`FtpTransferEngine.cs`)**:
+  - Recognized unambiguous ProFTPD/Plesk `450 No files found` / `450 ... No such file or directory` listing responses while strictly rejecting permission errors and transient `450 Temporarily unavailable` responses.
+  - Allowed protocol rejections from `GetObjectInfo` / `FileExists` on non-existent parent directories to fall through to authoritative parent-directory listing verification instead of aborting immediately as `Unknown`.
+  - Handled concurrent parallel folder-creation races by re-verifying once when the parent entry is confirmed as a real directory (preserving full symlink and file-conflict protection).
+- **Improved Failed List Readability (`MainForm.cs`, `MainWindow.cs`, `ServerProtectionPolicy.cs`, `LocalizationManager.cs`, `lang/*.json`)**:
+  - Added automatic DPI-aware column sizing (`AdjustFailedListColumns` / `ComputeFailedListColumnWidths`) on Windows and proportional headers on macOS/Linux so remote paths and error messages display cleanly without manual header dragging.
+  - Added full-text row tooltips and double-click failure detail dialogs (with Copy button).
+- **[Tests]** Added 4 `[Fact]` tests covering ProFTPD 450 classification, new/empty folder existence checks, concurrent mkdir races vs symlink safety, and failed-list column auto-sizing (617 total cases: 580 Core on 3 OSes + 37 Windows).
+
 ## [v1.4.3] - 2026-12-14 (All 3 v1.4.2 Review P2 Fixes: Fully Async Recovery Checks Across Connect & Dialogs, Mathematical WCAG >= 4.5:1 Contrast for All 24-bit Colors & Unified 100–600 Bottom-Log Height Bounds)
 
 ### Fixed & Hardened

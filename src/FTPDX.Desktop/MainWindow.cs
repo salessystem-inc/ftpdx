@@ -24,7 +24,7 @@ namespace FTPDX.Desktop;
 
 public sealed class MainWindow : Window
 {
-    private const string AppVersion = "1.4.3";
+    private const string AppVersion = "1.4.4";
 
     private readonly FtpTransferEngine _engine = new();
     private readonly AppSettings _settings;
@@ -1124,24 +1124,43 @@ public sealed class MainWindow : Window
         _btnRetryFailed.Margin = new Thickness(4);
         _btnRetryFailed.IsEnabled = false;
         DockPanel.SetDock(_btnRetryFailed, Dock.Right);
+        var failHdrGrid = new Grid { ColumnDefinitions = ColumnDefinitions.Parse("56,2*,3*,72"), Margin = new Thickness(10, 2, 10, 2) };
+        var fh0 = new TextBlock { Text = T("col.fail_dir"), FontWeight = FontWeight.SemiBold, FontSize = 11 };
+        var fh1 = new TextBlock { Text = T("col.fail_path"), FontWeight = FontWeight.SemiBold, FontSize = 11, Margin = new Thickness(4, 0) };
+        var fh2 = new TextBlock { Text = T("col.fail_err"), FontWeight = FontWeight.SemiBold, FontSize = 11, Margin = new Thickness(4, 0) };
+        var fh3 = new TextBlock { Text = T("col.fail_time"), FontWeight = FontWeight.SemiBold, FontSize = 11, HorizontalAlignment = HorizontalAlignment.Right };
+        Grid.SetColumn(fh0, 0); Grid.SetColumn(fh1, 1); Grid.SetColumn(fh2, 2); Grid.SetColumn(fh3, 3);
+        failHdrGrid.Children.Add(fh0); failHdrGrid.Children.Add(fh1); failHdrGrid.Children.Add(fh2); failHdrGrid.Children.Add(fh3);
+
+        var failBodyDock = new DockPanel { LastChildFill = true };
+        DockPanel.SetDock(failHdrGrid, Dock.Top);
+
         _lvFailed = new ListBox
         {
             ItemsSource = _failedViewItems,
             ItemTemplate = new FuncDataTemplate<FailedPaneItem>((f, _) =>
             {
                 if (f == null) return new TextBlock();
-                var g = new Grid { ColumnDefinitions = ColumnDefinitions.Parse("80,260,*,70") };
-                var c0 = new TextBlock { Text = f.DirectionTag, FontWeight = FontWeight.Bold, FontSize = 11 };
-                var c1 = new TextBlock { Text = f.RemotePath, Margin = new Thickness(4, 0), TextTrimming = TextTrimming.CharacterEllipsis, FontSize = 11 };
-                var c2 = new TextBlock { Text = f.ErrorMessage, Margin = new Thickness(4, 0), TextTrimming = TextTrimming.CharacterEllipsis, FontSize = 11 };
-                var c3 = new TextBlock { Text = f.TimeText, HorizontalAlignment = HorizontalAlignment.Right, FontSize = 11 };
+                var g = new Grid { ColumnDefinitions = ColumnDefinitions.Parse("56,2*,3*,72") };
+                var c0 = new TextBlock { Text = f.DirectionTag, FontWeight = FontWeight.Bold, FontSize = 11, VerticalAlignment = VerticalAlignment.Center };
+                var c1 = new TextBlock { Text = f.RemotePath, Margin = new Thickness(4, 0), TextTrimming = TextTrimming.CharacterEllipsis, FontSize = 11, VerticalAlignment = VerticalAlignment.Center };
+                var c2 = new TextBlock { Text = f.ErrorMessage, Margin = new Thickness(4, 0), TextTrimming = TextTrimming.CharacterEllipsis, FontSize = 11, VerticalAlignment = VerticalAlignment.Center };
+                var c3 = new TextBlock { Text = f.TimeText, HorizontalAlignment = HorizontalAlignment.Right, FontSize = 11, VerticalAlignment = VerticalAlignment.Center };
                 Grid.SetColumn(c0, 0); Grid.SetColumn(c1, 1); Grid.SetColumn(c2, 2); Grid.SetColumn(c3, 3);
                 g.Children.Add(c0); g.Children.Add(c1); g.Children.Add(c2); g.Children.Add(c3);
+                ToolTip.SetTip(g, $"[{f.DirectionTag}] {f.TimeText}\n{f.RemotePath}\n\n{f.ErrorMessage}");
                 return g;
             })
         };
+        _lvFailed.DoubleTapped += async (_, _) =>
+        {
+            if (_lvFailed.SelectedItem is not FailedPaneItem f) return;
+            await DesktopDialogs.ShowMessageAsync(this, T("fail.detail_title"), $"[{f.DirectionTag}] {f.TimeText}\n{f.RemotePath}\n\n{f.ErrorMessage}", _theme);
+        };
+        failBodyDock.Children.Add(failHdrGrid);
+        failBodyDock.Children.Add(_lvFailed);
         failDock.Children.Add(_btnRetryFailed);
-        failDock.Children.Add(_lvFailed);
+        failDock.Children.Add(failBodyDock);
 
         _bottomTabs = new TabControl { IsVisible = !_isBottomLogCollapsed };
         _tabLog = new TabItem { Header = T("tab.log"), Content = logDock };

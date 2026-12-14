@@ -210,6 +210,56 @@ public static class ServerProtectionHelper
         return Math.Max(minScaled, measured);
     }
 
+    /// <summary>
+    /// v1.4.4: 失敗リストの 4 列（方向・リモートパス・エラー内容・時刻）を文字切れなしで見やすく自動配分する。
+    /// ・全列がビューポート幅内に収まる場合は、リモートパスとエラー内容を実測幅以上で余白配分し、省略 (...) をゼロにする。
+    /// ・ビューポート幅を超える場合も、リモートパスとエラー内容の双方に十分な視認幅を確保する。
+    /// </summary>
+    public static (int DirWidth, int PathWidth, int ErrorWidth, int TimeWidth) ComputeFailedListColumnWidths(
+        int clientWidth,
+        int measuredDirWidth,
+        int measuredPathWidth,
+        int measuredErrorWidth,
+        int measuredTimeWidth,
+        float dpiScale)
+    {
+        float scale = Math.Clamp(dpiScale, 1.0f, 3.0f);
+        int S(int px) => (int)Math.Ceiling(px * scale);
+
+        int wDir = Math.Max(S(52), measuredDirWidth);
+        int wTime = Math.Max(S(78), measuredTimeWidth);
+        int minPath = S(220);
+        int minErr = S(320);
+
+        int avail = Math.Max(S(400), clientWidth - S(6));
+        int remaining = Math.Max(minPath + minErr, avail - wDir - wTime);
+
+        int desiredPath = Math.Max(minPath, measuredPathWidth);
+        int desiredErr = Math.Max(minErr, measuredErrorWidth);
+
+        int wPath;
+        int wErr;
+        if (desiredPath + desiredErr <= remaining)
+        {
+            // 全項目が画面内に収まる: リモートパスを実測幅で確保し、残りをエラー内容へ充てて右端まで綺麗に埋める
+            wPath = desiredPath;
+            wErr = remaining - wPath;
+        }
+        else
+        {
+            // 画面幅を超える場合: パスは自然な幅（最大で残り幅の 42% または最小幅以上）とし、エラー内容は全文幅を確保
+            int maxPathCap = Math.Max(minPath, (int)(remaining * 0.42));
+            wPath = Math.Min(desiredPath, maxPathCap);
+            if (desiredPath <= maxPathCap + S(60))
+            {
+                wPath = desiredPath;
+            }
+            wErr = Math.Max(desiredErr, Math.Max(minErr, remaining - wPath));
+        }
+
+        return (wDir, wPath, wErr, wTime);
+    }
+
     public static string GetDefaultAccentColorHex(ServerEnvironmentKind env) => env switch
     {
         ServerEnvironmentKind.Production => "#DC2626",
