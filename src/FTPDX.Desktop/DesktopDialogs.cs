@@ -702,7 +702,7 @@ internal static class DesktopDialogs
         List<UploadJournalEntry> initialEntries;
         try
         {
-            initialEntries = engine.GetPendingRecoveryEntries();
+            initialEntries = await engine.GetPendingRecoveryEntriesAsync();
         }
         catch (Exception ex)
         {
@@ -813,13 +813,21 @@ internal static class DesktopDialogs
             btnClose.IsEnabled = !busy;
         }
 
-        void ReloadEntries()
+        async Task ReloadEntriesAsync()
         {
             entries.Clear();
             candidates.Clear();
             lastStatus = null;
-            foreach (var e in engine.GetPendingRecoveryEntries()) entries.Add(e);
-            if (entries.Count > 0) lvEntries.SelectedIndex = 0;
+            try
+            {
+                var latest = await engine.GetPendingRecoveryEntriesAsync();
+                foreach (var e in latest) entries.Add(e);
+                if (entries.Count > 0) lvEntries.SelectedIndex = 0;
+            }
+            catch (Exception ex)
+            {
+                await ShowMessageAsync(dlg, T("recovery.title"), T("recovery.load_err", ex.Message), theme, isError: true);
+            }
             RefreshButtons();
         }
 
@@ -885,7 +893,7 @@ internal static class DesktopDialogs
             try
             {
                 await engine.ResolveRecoveryRestoreCandidateAsync(lastStatus.Entry.Id, cand.RemotePath, cand.Kind, log, CancellationToken.None, lastStatus.Entry.UpdatedAtUtc, BuildExpectedMeta());
-                ReloadEntries();
+                await ReloadEntriesAsync();
             }
             catch (Exception ex) { await ShowMessageAsync(dlg, T("recovery.title"), ex.Message, theme, isError: true); }
             finally { busy = false; RefreshButtons(); }
@@ -899,7 +907,7 @@ internal static class DesktopDialogs
             try
             {
                 await engine.ResolveRecoveryDeleteSingleCandidateAsync(lastStatus.Entry.Id, cand.RemotePath, log, CancellationToken.None, lastStatus.Entry.UpdatedAtUtc, BuildExpectedMeta());
-                ReloadEntries();
+                await ReloadEntriesAsync();
             }
             catch (Exception ex) { await ShowMessageAsync(dlg, T("recovery.title"), ex.Message, theme, isError: true); }
             finally { busy = false; RefreshButtons(); }
@@ -915,7 +923,7 @@ internal static class DesktopDialogs
             try
             {
                 await engine.ResolveRecoveryKeepMainAsync(lastStatus.Entry.Id, auxPaths, log, CancellationToken.None, lastStatus.Entry.UpdatedAtUtc, BuildExpectedMeta());
-                ReloadEntries();
+                await ReloadEntriesAsync();
             }
             catch (Exception ex) { await ShowMessageAsync(dlg, T("recovery.title"), ex.Message, theme, isError: true); }
             finally { busy = false; RefreshButtons(); }
@@ -929,7 +937,7 @@ internal static class DesktopDialogs
             try
             {
                 await engine.ResolveRecoveryKeepAllUnlockAsync(lastStatus.Entry.Id, log, CancellationToken.None, lastStatus.Entry.UpdatedAtUtc, BuildExpectedMeta());
-                ReloadEntries();
+                await ReloadEntriesAsync();
             }
             catch (Exception ex) { await ShowMessageAsync(dlg, T("recovery.title"), ex.Message, theme, isError: true); }
             finally { busy = false; RefreshButtons(); }
@@ -943,7 +951,7 @@ internal static class DesktopDialogs
             try
             {
                 await engine.ResolveRecoveryCloseWhenAllGoneAsync(lastStatus.Entry.Id, log, CancellationToken.None, lastStatus.Entry.UpdatedAtUtc, BuildExpectedMeta());
-                ReloadEntries();
+                await ReloadEntriesAsync();
             }
             catch (Exception ex) { await ShowMessageAsync(dlg, T("recovery.title"), ex.Message, theme, isError: true); }
             finally { busy = false; RefreshButtons(); }
@@ -1631,6 +1639,7 @@ internal static class DesktopDialogs
         var btnBar = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, Spacing = 8, Margin = new Thickness(0, 10, 0, 0) };
         var btnCancel = MakeButton(T("common.cancel"), theme);
         var btnProceed = MakeButton(confirmButtonText, theme, accentBrush);
+        btnProceed.Foreground = headerFg;
         btnProceed.FontWeight = FontWeight.Bold;
         btnCancel.Click += (_, _) => win.Close();
         btnProceed.Click += (_, _) => { confirmed = true; win.Close(); };

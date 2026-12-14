@@ -153,14 +153,20 @@ public static class ServerProtectionHelper
     }
 
     /// <summary>
-    /// P2-04 (v1.4.2): 任意の背景色 (#RRGGBB) に対して常に WCAG 4.5:1 以上を確保する前景色 (#FFFFFF または #111827) を返す。
+    /// P2-04 (v1.4.2) / P2-02 (v1.4.3):
+    /// 任意の 24bit 背景色 (#RRGGBB) に対して常に WCAG 2.1 AA 基準 (4.5:1 以上) を保証する前景色を返す。
+    /// 白 (#FFFFFF) と濃紺 (#111827) のいずれも 4.5:1 未満となる中間色（例: #777777, #7B7B7B, #808080）では
+    /// 黒 (#000000) を候補に加えて、数学的保証 (min >= sqrt(21) ≈ 4.58:1) を満たす色を選択する。
     /// </summary>
     public static string SelectReadableForegroundHex(string? backgroundHex)
     {
         if (!IsValidHexColor(backgroundHex)) return "#FFFFFF";
         double whiteContrast = ComputeContrastRatio(backgroundHex!, "#FFFFFF");
         double darkContrast = ComputeContrastRatio(backgroundHex!, "#111827");
-        return whiteContrast >= darkContrast ? "#FFFFFF" : "#111827";
+        if (whiteContrast >= 4.5 && whiteContrast >= darkContrast) return "#FFFFFF";
+        if (darkContrast >= 4.5) return "#111827";
+        double blackContrast = ComputeContrastRatio(backgroundHex!, "#000000");
+        return whiteContrast >= blackContrast ? "#FFFFFF" : "#000000";
     }
 
     /// <summary>

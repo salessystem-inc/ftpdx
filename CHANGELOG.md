@@ -1,3 +1,16 @@
+## [v1.4.3] - 2026-12-14 (v1.4.2 徹底レビュー P2 全 3 件の完全修正: 接続後＆復旧画面の完全非同期化・全 24bit カラー WCAG 4.5:1 コントラスト保証・下部ログ高さ 100～600 許容範囲の 3 OS 統一)
+
+### Fixed & Hardened (P2: 全 3 件完了)
+- **【P2-01】接続直後の復旧確認と復旧ダイアログの読込・再読込を完全非同期化 (`FtpTransferEngine.cs`, `MainForm.cs`, `MainWindow.cs`, `DesktopDialogs.cs`)**:
+  - `GetPendingRecoveryEntriesAsync()` を新設し、GUI スレッドからの同期 `GetPendingRecoveryEntries()` 呼び出しを WinForms / Avalonia 双方から完全に排除（0 箇所）。
+  - 接続完了後は `RefreshPendingRecoveryBadgeAsync()` の戻り値を接続後確認プロンプトとバッジ表示で共用し、macOS / Linux での未捕捉例外リスクも解消（取得失敗時は `Failed` 状態としてログ＆赤色バッジで明示）。
+- **【P2-02】任意 24bit 環境カラーに対する確認画面の WCAG 4.5:1 以上コントラスト完全保証 (`ServerProtectionPolicy.cs`, `MainForm.cs`, `DesktopDialogs.cs`)**:
+  - `SelectReadableForegroundHex()` で `#FFFFFF` / `#111827` の双方が 4.5:1 未満となる中間色（`#777777` / `#7B7B7B` / `#808080` 等）で黒 (`#000000`) を選択するフォールバックを追加し、全 16,777,216 色で 4.58:1 以上を数学的に保証。
+  - 重要サーバー確認ダイアログのヘッダー帯だけでなく実行ボタンの文字色にも同一の高コントラスト前景色を適用。
+- **【P2-03】下部ログ領域の高さ (`BottomPanelHeight`) の許容範囲 (100～600) を 3 OS 共通定数へ統一 (`AppSettings.cs`, `MainForm.cs`, `MainWindow.cs`)**:
+  - `AppSettings.NormalizeBottomPanelHeight()`（`MinBottomPanelHeight = 100`, `MaxBottomPanelHeight = 600`）を新設し、読込・保存・折りたたみ・展開のすべての経路で統一。プログラム側からのビューポート制限適用時は `_suppressBottomSplitterTracking` により利用者の希望高さ（例: 550）を上書きしない設計へ改善。
+- **【自動回帰テスト拡充】非同期復旧取得・全 256 階調グレースケール＆中間色 WCAG 網羅検証・ログ高さ 100～600 保存復元検証の 3 件の `[Fact]` テストを追加（計 613 実行ケース：3 OS Core 576 ケース ＋ Windows 37 ケース）**。
+
 ## [v1.4.2] - 2026-12-14 (v1.4.1 徹底レビュー P2 全 4 件の完全修正: 未保存保護マークの厳格管理・復旧件数確認の非同期化＆異常区別・Windows ログ領域高さ復元＆高 DPI 対応・接続先ストリップ固定配置＆高コントラスト保証)
 
 ### Fixed & Hardened (P2: 全 4 件完了)

@@ -1,3 +1,11 @@
+## [v1.4.3] - 2026-12-14 (All 3 v1.4.2 Review P2 Fixes: Fully Async Recovery Checks Across Connect & Dialogs, Mathematical WCAG >= 4.5:1 Contrast for All 24-bit Colors & Unified 100–600 Bottom-Log Height Bounds)
+
+### Fixed & Hardened
+- **[P2-01] Eliminated all remaining synchronous recovery-journal reads on GUI threads (`FtpTransferEngine.cs`, `MainForm.cs`, `MainWindow.cs`, `DesktopDialogs.cs`)**: Added `GetPendingRecoveryEntriesAsync()`, reused a single awaited `RefreshPendingRecoveryBadgeAsync()` result for both the badge and post-connect prompt (preventing unhandled exceptions on macOS/Linux), and converted recovery dialog initial load and reloads to async on all 3 OSes.
+- **[P2-02] Guaranteed WCAG >= 4.5:1 contrast across all 24-bit accent colors (`ServerProtectionPolicy.cs`, `MainForm.cs`, `DesktopDialogs.cs`)**: Extended `SelectReadableForegroundHex()` with pure black (`#000000`) fallback for mid-tone backgrounds (`#777777`, `#7B7B7B`, `#808080`) and applied the computed foreground to both strict confirmation headers and primary confirm buttons.
+- **[P2-03] Unified `BottomPanelHeight` bounds (100–600) across load, save, collapse, and restore (`AppSettings.cs`, `MainForm.cs`, `MainWindow.cs`)**: Added `AppSettings.NormalizeBottomPanelHeight()` and `_suppressBottomSplitterTracking` so user preferences (e.g. `550`) are preserved across restarts independently of temporary viewport clamping.
+- **[Tests]** Added 3 `[Fact]` tests including an exhaustive 256-level grayscale + mid-tone WCAG sweep (613 total cases: 576 Core on 3 OSes + 37 Windows).
+
 ## [v1.4.2] - 2026-12-14 (All 4 v1.4.1 Review P2 Fixes: Strict Unsaved-State Tracking, Async Non-Blocking Recovery Badge, Windows Bottom-Log Height Restoration & High-Contrast Fixed-Action Session Strip)
 
 ### Fixed & Hardened

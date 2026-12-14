@@ -5900,7 +5900,7 @@ public class FtpTransferEngine : IAsyncDisposable
         // P1-02 (v1.3.2): 読み取り専用モードではサーバーを変更する自動復旧を保留し、ジャーナルは削除せず安全に保持する
         if (ShouldDeferAutoRecoveryForContext(_activeServerContext))
         {
-            var deferredPending = GetPendingRecoveryEntries();
+            var deferredPending = await GetPendingRecoveryEntriesAsync(ct);
             if (deferredPending.Count > 0)
             {
                 LastConnectDeferredAutoRecoveryDueToReadOnly = true;
@@ -7418,6 +7418,16 @@ public class FtpTransferEngine : IAsyncDisposable
             }
         }, ct);
     }
+
+    /// <summary>
+    /// P2-01 (v1.4.3): GUI スレッドを排他ロック待機でブロックせずに未解決復旧ジャーナル一覧を非同期取得する。
+    /// </summary>
+    public Task<List<UploadJournalEntry>> GetPendingRecoveryEntriesAsync(CancellationToken ct = default)
+        => Task.Run(() =>
+        {
+            ct.ThrowIfCancellationRequested();
+            return GetPendingRecoveryEntries();
+        }, ct);
 
     public List<UploadJournalEntry> GetPendingRecoveryEntries()
     {

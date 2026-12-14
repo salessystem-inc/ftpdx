@@ -14202,5 +14202,79 @@ public sealed class PlatformServicesTests : IDisposable
         Assert.Contains(longHost, badge);
         Assert.DoesNotContain("TOP_SECRET_PW", badge);
     }
+
+    [Fact]
+    public async Task FtpTransferEngine_GetPendingRecoveryEntriesAsync_RunsOffCallerGuiThreadAndReturnsEmptyWhenDisconnected()
+    {
+        // P2-01 (v1.4.3): Verify GetPendingRecoveryEntriesAsync executes off caller thread without blocking UI SynchronizationContext
+        int callerThreadId = Environment.CurrentManagedThreadId;
+        int workerThreadId = -1;
+        await using var engine = new FtpTransferEngine();
+
+        var prevCtx = SynchronizationContext.Current;
+        SynchronizationContext.SetSynchronizationContext(new RecordingSingleThreadSyncContext());
+        try
+        {
+            var list = await engine.GetPendingRecoveryEntriesAsync();
+            Assert.Empty(list);
+
+            var check = await FtpTransferEngine.EvaluatePendingRecoveryBadgeAsync(() =>
+            {
+                workerThreadId = Environment.CurrentManagedThreadId;
+                return engine.GetPendingRecoveryEntries().Count;
+            });
+            Assert.Equal(PendingRecoveryCheckStatus.Loaded, check.Status);
+            Assert.Equal(0, check.Count);
+            Assert.NotEqual(-1, workerThreadId);
+            Assert.NotEqual(callerThreadId, workerThreadId);
+        }
+        finally
+        {
+            SynchronizationContext.SetSynchronizationContext(prevCtx);
+        }
+    }
+
+    [Fact]
+    public void ServerProtectionHelper_SelectReadableForegroundHexGuaranteesWcag45AcrossEntire256GrayScaleAndMidTones()
+    {
+        // P2-02 (v1.4.3): Exhaustively verify ALL 256 grayscale colors (including #777777, #7B7B7B, #808080)
+        // AND saturated mid-tones ALWAYS achieve WCAG >= 4.5:1!
+        for (int v = 0; v <= 255; v++)
+        {
+            string bg = $"#{v:X2}{v:X2}{v:X2}";
+            string fg = ServerProtectionHelper.SelectReadableForegroundHex(bg);
+            double ratio = ServerProtectionHelper.ComputeContrastRatio(bg, fg);
+            Assert.True(ratio >= 4.5, $"WCAG contrast failed for {bg}: fg={fg}, ratio={ratio:F3}");
+        }
+
+        foreach (string mid in new[] { "#777777", "#7B7B7B", "#808080", "#888888", "#767676", "#FF8000", "#0088AA", "#AA44CC" })
+        {
+            string fg = ServerProtectionHelper.SelectReadableForegroundHex(mid);
+            double ratio = ServerProtectionHelper.ComputeContrastRatio(mid, fg);
+            Assert.True(ratio >= 4.5, $"Mid-tone WCAG contrast failed for {mid}: fg={fg}, ratio={ratio:F3}");
+        }
+        // Specifically confirm #7B7B7B falls back to #000000 (4.96:1) since neither #FFFFFF (4.23) nor #111827 (4.19) meets 4.5:1
+        Assert.Equal("#000000", ServerProtectionHelper.SelectReadableForegroundHex("#7B7B7B"));
+    }
+
+    [Fact]
+    public void AppSettings_NormalizeBottomPanelHeightPreservesFull100To600RangeWithoutShrinkingOnReload()
+    {
+        // P2-03 (v1.4.3): Value 550 saved on large monitor MUST remain 550 on reload (NOT truncated to 500!),
+        // value 100 MUST remain 100 (NOT bumped to 110!), and invalid <=0 defaults to 190!
+        Assert.Equal(550, AppSettings.NormalizeBottomPanelHeight(550));
+        Assert.Equal(600, AppSettings.NormalizeBottomPanelHeight(600));
+        Assert.Equal(600, AppSettings.NormalizeBottomPanelHeight(900));
+        Assert.Equal(100, AppSettings.NormalizeBottomPanelHeight(100));
+        Assert.Equal(100, AppSettings.NormalizeBottomPanelHeight(40));
+        Assert.Equal(AppSettings.DefaultBottomPanelHeight, AppSettings.NormalizeBottomPanelHeight(0));
+        Assert.Equal(AppSettings.DefaultBottomPanelHeight, AppSettings.NormalizeBottomPanelHeight(-50));
+
+        // Verify viewport clamping on a small 700px window still computes valid splitter without altering the 550 preference
+        int distLargeMonitor = ServerProtectionHelper.ComputeRestoredBottomSplitterDistance(totalHeight: 1200, splitterWidth: 5, savedBottomHeight: 550);
+        Assert.Equal(1200 - 5 - 550, distLargeMonitor);
+        int distSmallWindow = ServerProtectionHelper.ComputeRestoredBottomSplitterDistance(totalHeight: 700, splitterWidth: 5, savedBottomHeight: 550);
+        Assert.True(distSmallWindow >= 160 && distSmallWindow <= 700 - 5 - 100);
+    }
 }
 

@@ -36,7 +36,17 @@ public class AppSettings
     public bool ExpandTransferSettings { get; set; } = false;
     public bool CollapseBottomLogPanel { get; set; } = false;
     public bool ExpandDiffLegendDetails { get; set; } = false;
-    public int BottomPanelHeight { get; set; } = 190;
+    public const int DefaultBottomPanelHeight = 190;
+    public const int MinBottomPanelHeight = 100;
+    public const int MaxBottomPanelHeight = 600;
+
+    public int BottomPanelHeight { get; set; } = DefaultBottomPanelHeight;
+
+    /// <summary>
+    /// P2-03 (v1.4.3): 下部ログ領域の保存・復元・折りたたみ時で共通使用する正規化範囲 (100～600)。
+    /// </summary>
+    public static int NormalizeBottomPanelHeight(int value)
+        => Math.Clamp(value <= 0 ? DefaultBottomPanelHeight : value, MinBottomPanelHeight, MaxBottomPanelHeight);
 }
 
 public static class AppSettingsManager
@@ -101,7 +111,7 @@ public static class AppSettingsManager
             {
                 loaded.AcknowledgedRemoteArchiveScopes = new List<string>();
             }
-            loaded.BottomPanelHeight = Math.Clamp(loaded.BottomPanelHeight <= 0 ? 190 : loaded.BottomPanelHeight, 100, 600);
+            loaded.BottomPanelHeight = AppSettings.NormalizeBottomPanelHeight(loaded.BottomPanelHeight);
             return loaded;
         }
         catch

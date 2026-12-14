@@ -24,7 +24,7 @@ namespace FTPDX.Desktop;
 
 public sealed class MainWindow : Window
 {
-    private const string AppVersion = "1.4.2";
+    private const string AppVersion = "1.4.3";
 
     private readonly FtpTransferEngine _engine = new();
     private readonly AppSettings _settings;
@@ -229,7 +229,7 @@ public sealed class MainWindow : Window
     private Button _btnToggleBottomLog = null!;
     private Button _btnFailedAlertBadge = null!;
     private bool _isBottomLogCollapsed = false;
-    private double _savedBottomPanelHeight = 190;
+    private double _savedBottomPanelHeight = AppSettings.DefaultBottomPanelHeight;
     private Button _btnRemoteSelAll = null!;
     private Button _btnRemoteClearSel = null!;
     private ListBox _lvRemote = null!;
@@ -311,7 +311,7 @@ public sealed class MainWindow : Window
         _rootDock.Children.Add(_bookmarkBar);
 
         _isBottomLogCollapsed = _settings.CollapseBottomLogPanel;
-        _savedBottomPanelHeight = Math.Clamp(_settings.BottomPanelHeight <= 0 ? 190 : _settings.BottomPanelHeight, 110, 500);
+        _savedBottomPanelHeight = AppSettings.NormalizeBottomPanelHeight(_settings.BottomPanelHeight);
 
         _connBar = BuildConnectionBar();
         DockPanel.SetDock(_connBar, Dock.Top);
@@ -1752,7 +1752,6 @@ public sealed class MainWindow : Window
                 EnqueueLog(T("sync.enabled_roots", _syncLocalRoot, _syncRemoteRoot));
             }
             await RefreshDiffComparisonAsync();
-            _ = RefreshPendingRecoveryBadgeAsync();
             connectedAndListed = true;
         }
         catch (Exception ex)
@@ -1772,12 +1771,17 @@ public sealed class MainWindow : Window
 
         if (connectedAndListed && !IsAnyOperationBusy && _engine.IsConfigured)
         {
-            var pending = _engine.GetPendingRecoveryEntries();
-            if (pending.Count > 0)
+            // P2-01 (v1.4.3): 接続後確認とバッジ表示で同一の非同期取得結果を共用し、失敗時も未処理例外にせず Failed バッジ＋ログで通知
+            var recState = await RefreshPendingRecoveryBadgeAsync();
+            if (recState.Status == PendingRecoveryCheckStatus.Failed)
+            {
+                EnqueueLog($"[Recovery Check Error] {recState.ErrorMessage}");
+            }
+            else if (recState.Status == PendingRecoveryCheckStatus.Loaded && recState.Count > 0)
             {
                 string recPrompt = _engine.IsReadOnlySession
-                    ? T("recovery.connect_readonly_deferred", pending.Count, _engine.ActiveConnectionDisplay)
-                    : T("recovery.connect_prompt", pending.Count, _engine.ActiveConnectionDisplay);
+                    ? T("recovery.connect_readonly_deferred", recState.Count, _engine.ActiveConnectionDisplay)
+                    : T("recovery.connect_prompt", recState.Count, _engine.ActiveConnectionDisplay);
                 bool openNow = await DesktopDialogs.ShowConfirmAsync(
                     this,
                     T("recovery.title"),
@@ -3737,9 +3741,9 @@ public sealed class MainWindow : Window
         _settings.CollapseBottomLogPanel = _isBottomLogCollapsed;
         if (!_isBottomLogCollapsed && _mainVerticalGrid != null && _mainVerticalGrid.RowDefinitions.Count >= 3 && _mainVerticalGrid.RowDefinitions[2].ActualHeight > 60)
         {
-            _savedBottomPanelHeight = Math.Clamp(_mainVerticalGrid.RowDefinitions[2].ActualHeight, 110, 500);
+            _savedBottomPanelHeight = AppSettings.NormalizeBottomPanelHeight((int)Math.Round(_mainVerticalGrid.RowDefinitions[2].ActualHeight));
         }
-        _settings.BottomPanelHeight = Math.Clamp((int)_savedBottomPanelHeight, 100, 600);
+        _settings.BottomPanelHeight = AppSettings.NormalizeBottomPanelHeight((int)Math.Round(_savedBottomPanelHeight));
         AppSettingsManager.Save(_settings);
 
         try { await _engine.DisposeAsync(); } catch { }
@@ -3797,14 +3801,14 @@ public sealed class MainWindow : Window
     {
         if (_mainVerticalGrid == null || _bottomTabs == null) return;
         if (collapsed && !_isBottomLogCollapsed && _mainVerticalGrid.RowDefinitions.Count >= 3 && _mainVerticalGrid.RowDefinitions[2].ActualHeight > 60)
-            _savedBottomPanelHeight = Math.Clamp(_mainVerticalGrid.RowDefinitions[2].ActualHeight, 110, 500);
+            _savedBottomPanelHeight = AppSettings.NormalizeBottomPanelHeight((int)Math.Round(_mainVerticalGrid.RowDefinitions[2].ActualHeight));
         _isBottomLogCollapsed = collapsed;
         _settings.CollapseBottomLogPanel = collapsed;
         _bottomTabs.IsVisible = !collapsed;
         if (_bottomRowSplitter != null) _bottomRowSplitter.IsVisible = !collapsed;
         if (_btnToggleBottomLog != null) _btnToggleBottomLog.Content = collapsed ? T("ui.log_toggle_show") : T("ui.log_toggle_hide");
         _mainVerticalGrid.RowDefinitions = RowDefinitions.Parse(collapsed ? "*,0,Auto" : $"*,6,{(int)_savedBottomPanelHeight}");
-        if (persist) { _settings.BottomPanelHeight = (int)_savedBottomPanelHeight; AppSettingsManager.Save(_settings); }
+        if (persist) { _settings.BottomPanelHeight = AppSettings.NormalizeBottomPanelHeight((int)Math.Round(_savedBottomPanelHeight)); AppSettingsManager.Save(_settings); }
     }
 
     private void UpdateFailedAlertBadgeUi()
@@ -3856,21 +3860,22 @@ public sealed class MainWindow : Window
         };
     }
 
-    private async Task RefreshPendingRecoveryBadgeAsync()
+    private async Task<PendingRecoveryBadgeState> RefreshPendingRecoveryBadgeAsync()
     {
         int seq = Interlocked.Increment(ref _pendingRecoveryCheckSeq);
         if (!_engine.IsConfigured)
         {
             _cachedPendingRecoveryState = new PendingRecoveryBadgeState(PendingRecoveryCheckStatus.Unknown, 0);
             RenderPendingRecoveryBadgeUi();
-            return;
+            return _cachedPendingRecoveryState;
         }
         string expectedSession = _engine.ActiveSessionId;
         var state = await _engine.CheckPendingRecoveryBadgeAsync();
         if (seq != Volatile.Read(ref _pendingRecoveryCheckSeq) || !string.Equals(expectedSession, _engine.ActiveSessionId, StringComparison.Ordinal))
-            return;
+            return new PendingRecoveryBadgeState(PendingRecoveryCheckStatus.Unknown, 0);
         _cachedPendingRecoveryState = state;
         RenderPendingRecoveryBadgeUi();
+        return state;
     }
 
     private void RenderPendingRecoveryBadgeUi()

@@ -15,7 +15,7 @@ namespace FTPDX;
 
 public class MainForm : Form
 {
-    private const string AppVersion = "v1.4.2";
+    private const string AppVersion = "v1.4.3";
 
     private readonly FtpTransferEngine _engine = new();
     private CancellationTokenSource? _transferCts;
@@ -296,7 +296,8 @@ public class MainForm : Form
     private ToolStripMenuItem _miViewTransferSettings = null!;
     private ToolStripMenuItem _miViewBottomLog = null!;
     private bool _isBottomLogCollapsed = false;
-    private int _savedBottomPanelHeight = 190;
+    private bool _suppressBottomSplitterTracking = false;
+    private int _savedBottomPanelHeight = AppSettings.DefaultBottomPanelHeight;
     private readonly Button _btnRemoteUp;
     private readonly Button _btnRemoteRefresh;
     private readonly Button _btnRemoteNewDir;
@@ -436,7 +437,7 @@ public class MainForm : Form
         _chkDiffHighlight.Checked = _settings.EnableDiffHighlight;
         _chkShowHidden.Checked = _settings.ShowHiddenFiles;
         _isBottomLogCollapsed = _settings.CollapseBottomLogPanel;
-        _savedBottomPanelHeight = Math.Clamp(_settings.BottomPanelHeight, 110, 500);
+        _savedBottomPanelHeight = AppSettings.NormalizeBottomPanelHeight(_settings.BottomPanelHeight);
         _btnRetryFailed = CreateButton(T("btn.retry_failed"), bold: true, padH: 10);
         _btnRetryFailed.Enabled = false;
         _btnClearLog = CreateButton(T("btn.clear_log"), padH: 8);
@@ -2866,9 +2867,9 @@ public class MainForm : Form
 
         _mainSplit.SplitterMoved += (_, _) =>
         {
-            if (!_isBottomLogCollapsed && _mainSplit.Height > 120)
+            if (!_suppressBottomSplitterTracking && !_isBottomLogCollapsed && _mainSplit.Height > 120)
             {
-                _savedBottomPanelHeight = Math.Clamp(_mainSplit.Height - _mainSplit.SplitterDistance - _mainSplit.SplitterWidth, 100, 600);
+                _savedBottomPanelHeight = AppSettings.NormalizeBottomPanelHeight(_mainSplit.Height - _mainSplit.SplitterDistance - _mainSplit.SplitterWidth);
             }
         };
 
@@ -3790,9 +3791,7 @@ public class MainForm : Form
         _settings.EnableDiffHighlight = _chkDiffHighlight.Checked;
         _settings.ExpandTransferSettings = _transferSettingsPanel != null && _transferSettingsPanel.Visible;
         _settings.CollapseBottomLogPanel = _isBottomLogCollapsed;
-        if (!_isBottomLogCollapsed && _mainSplit != null && _mainSplit.Height > 120)
-            _savedBottomPanelHeight = Math.Clamp(_mainSplit.Height - _mainSplit.SplitterDistance - _mainSplit.SplitterWidth, 100, 600);
-        _settings.BottomPanelHeight = Math.Clamp(_savedBottomPanelHeight, 100, 600);
+        _settings.BottomPanelHeight = AppSettings.NormalizeBottomPanelHeight(_savedBottomPanelHeight);
         AppSettingsManager.Save(_settings);
     }
 
@@ -4310,33 +4309,29 @@ public class MainForm : Form
                 EnqueueLog(T("sync.enabled_roots", _syncLocalRoot, _syncRemoteRoot));
             }
             await RefreshDiffComparisonAsync();
-            _ = RefreshPendingRecoveryBadgeAsync();
 
-            // P2-12: 接続先サーバーに手動確認待ち・未解決の復旧ジャーナルが残っていればユーザーへ案内
-            try
+            // P2-12 & P2-01 (v1.4.3): 接続後の未解決復旧確認と件数バッジで同一の非同期取得結果を共用し、GUI スレッドでの同期ロック待機を完全排除
+            var recState = await RefreshPendingRecoveryBadgeAsync();
+            if (recState.Status == PendingRecoveryCheckStatus.Failed)
             {
-                var remainingRecovery = _engine.GetPendingRecoveryEntries();
-                if (remainingRecovery.Count > 0)
-                {
-                    string recPromptText = _engine.IsReadOnlySession
-                        ? T("recovery.connect_readonly_deferred", remainingRecovery.Count, _engine.ActiveConnectionDisplay)
-                        : T("recovery.connect_prompt", remainingRecovery.Count, _engine.ActiveConnectionDisplay);
-                    var drRec = MessageBox.Show(
-                        this,
-                        recPromptText,
-                        T("recovery.title"),
-                        MessageBoxButtons.YesNo,
-                        MessageBoxIcon.Warning,
-                        MessageBoxDefaultButton.Button1);
-                    if (drRec == DialogResult.Yes)
-                    {
-                        await ShowPendingRecoveryDialogAsync();
-                    }
-                }
+                EnqueueLog($"[Recovery Check Error] {recState.ErrorMessage}");
             }
-            catch (Exception recEx)
+            else if (recState.Status == PendingRecoveryCheckStatus.Loaded && recState.Count > 0)
             {
-                EnqueueLog($"[Recovery Check Error] {recEx.Message}");
+                string recPromptText = _engine.IsReadOnlySession
+                    ? T("recovery.connect_readonly_deferred", recState.Count, _engine.ActiveConnectionDisplay)
+                    : T("recovery.connect_prompt", recState.Count, _engine.ActiveConnectionDisplay);
+                var drRec = MessageBox.Show(
+                    this,
+                    recPromptText,
+                    T("recovery.title"),
+                    MessageBoxButtons.YesNo,
+                    MessageBoxIcon.Warning,
+                    MessageBoxDefaultButton.Button1);
+                if (drRec == DialogResult.Yes)
+                {
+                    await ShowPendingRecoveryDialogAsync();
+                }
             }
         }
         catch (Exception ex)
@@ -5840,7 +5835,7 @@ public class MainForm : Form
         List<UploadJournalEntry> entries;
         try
         {
-            entries = _engine.GetPendingRecoveryEntries();
+            entries = await _engine.GetPendingRecoveryEntriesAsync();
         }
         catch (Exception ex)
         {
@@ -6062,12 +6057,11 @@ public class MainForm : Form
             if (lvCandidates.Items.Count > 0) lvCandidates.Items[0].Selected = true;
         }
 
-        void ReloadList()
+        void PopulateEntriesToList(IReadOnlyList<UploadJournalEntry> latest)
         {
             currentLiveStatus = null;
             lvCandidates.Items.Clear();
             lv.Items.Clear();
-            var latest = _engine.GetPendingRecoveryEntries();
             foreach (var e in latest)
             {
                 var lvi = new ListViewItem(e.RemotePath) { Tag = e };
@@ -6080,6 +6074,13 @@ public class MainForm : Form
             if (lv.Items.Count > 0) lv.Items[0].Selected = true;
             else txtDetail.Text = T("recovery.none");
             SyncRecoveryActionButtons();
+        }
+
+        async Task ReloadListAsync()
+        {
+            var latest = await _engine.GetPendingRecoveryEntriesAsync();
+            if (form.IsDisposed) return;
+            PopulateEntriesToList(latest);
         }
 
         lv.SelectedIndexChanged += (_, _) =>
@@ -6161,17 +6162,18 @@ public class MainForm : Form
             }
         };
 
-        void InvalidateAndRefreshAfterRecoveryFailure()
+        async Task InvalidateAndRefreshAfterRecoveryFailureAsync()
         {
             currentLiveStatus = null;
             if (form.IsDisposed) return;
             lvCandidates.Items.Clear();
             try
             {
-                ReloadList();
+                await ReloadListAsync();
             }
             catch (Exception reloadEx)
             {
+                if (form.IsDisposed) return;
                 lvCandidates.Items.Clear();
                 txtDetail.Text = T("recovery.load_err", reloadEx.Message);
                 SyncRecoveryActionButtons();
@@ -6213,12 +6215,12 @@ public class MainForm : Form
             try
             {
                 await _engine.ResolveRecoveryRestoreCandidateAsync(e.Id, cand.Kind, cand.RemotePath, EnqueueLog, CancellationToken.None, expectedUpdated, expectedMeta);
-                if (!form.IsDisposed) ReloadList();
+                if (!form.IsDisposed) await ReloadListAsync();
                 await LoadRemoteDirectoryAsync(_currentRemotePath);
             }
             catch (Exception ex)
             {
-                InvalidateAndRefreshAfterRecoveryFailure();
+                await InvalidateAndRefreshAfterRecoveryFailureAsync();
                 MessageBox.Show(form, ex.Message, T("recovery.title"), MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
             finally
@@ -6246,12 +6248,12 @@ public class MainForm : Form
             try
             {
                 await _engine.ResolveRecoveryDeleteSingleCandidateAsync(e.Id, cand.RemotePath, EnqueueLog, CancellationToken.None, expectedUpdated, expectedMeta);
-                if (!form.IsDisposed) ReloadList();
+                if (!form.IsDisposed) await ReloadListAsync();
                 await LoadRemoteDirectoryAsync(_currentRemotePath);
             }
             catch (Exception ex)
             {
-                InvalidateAndRefreshAfterRecoveryFailure();
+                await InvalidateAndRefreshAfterRecoveryFailureAsync();
                 MessageBox.Show(form, ex.Message, T("recovery.title"), MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
             finally
@@ -6288,12 +6290,12 @@ public class MainForm : Form
             try
             {
                 await _engine.ResolveRecoveryKeepMainAsync(e.Id, auxToDelete, EnqueueLog, CancellationToken.None, expectedUpdated, expectedMeta);
-                if (!form.IsDisposed) ReloadList();
+                if (!form.IsDisposed) await ReloadListAsync();
                 await LoadRemoteDirectoryAsync(_currentRemotePath);
             }
             catch (Exception ex)
             {
-                InvalidateAndRefreshAfterRecoveryFailure();
+                await InvalidateAndRefreshAfterRecoveryFailureAsync();
                 MessageBox.Show(form, ex.Message, T("recovery.title"), MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
             finally
@@ -6320,12 +6322,12 @@ public class MainForm : Form
             try
             {
                 await _engine.ResolveRecoveryKeepAllUnlockAsync(e.Id, EnqueueLog, CancellationToken.None, expectedUpdated, expectedMeta);
-                if (!form.IsDisposed) ReloadList();
+                if (!form.IsDisposed) await ReloadListAsync();
                 await LoadRemoteDirectoryAsync(_currentRemotePath);
             }
             catch (Exception ex)
             {
-                InvalidateAndRefreshAfterRecoveryFailure();
+                await InvalidateAndRefreshAfterRecoveryFailureAsync();
                 MessageBox.Show(form, ex.Message, T("recovery.title"), MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
             finally
@@ -6351,12 +6353,12 @@ public class MainForm : Form
             try
             {
                 await _engine.ResolveRecoveryCloseWhenAllGoneAsync(e.Id, EnqueueLog, CancellationToken.None, expectedUpdated);
-                if (!form.IsDisposed) ReloadList();
+                if (!form.IsDisposed) await ReloadListAsync();
                 await LoadRemoteDirectoryAsync(_currentRemotePath);
             }
             catch (Exception ex)
             {
-                InvalidateAndRefreshAfterRecoveryFailure();
+                await InvalidateAndRefreshAfterRecoveryFailureAsync();
                 MessageBox.Show(form, ex.Message, T("recovery.title"), MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
             finally
@@ -6371,7 +6373,7 @@ public class MainForm : Form
         form.Controls.Add(txtDetail);
         form.Controls.Add(btnBar);
         form.Controls.Add(lblDesc);
-        ReloadList();
+        PopulateEntriesToList(entries);
         form.ShowDialog(this);
         await RefreshPendingRecoveryBadgeAsync();
     }
@@ -8380,6 +8382,7 @@ public class MainForm : Form
     private void ApplySavedBottomPanelHeight()
     {
         if (_mainSplit == null || _isBottomLogCollapsed) return;
+        _suppressBottomSplitterTracking = true;
         try
         {
             int totalH = _mainSplit.Height;
@@ -8388,28 +8391,29 @@ public class MainForm : Form
 
             int maxAllowedMin = Math.Max(25, (totalH - sw) / 3);
             int p1Min = Math.Min(160, maxAllowedMin);
-            int p2Min = Math.Min(110, maxAllowedMin);
+            int p2Min = Math.Min(AppSettings.MinBottomPanelHeight, maxAllowedMin);
             _mainSplit.FixedPanel = FixedPanel.None;
             _mainSplit.Panel1MinSize = 0;
             _mainSplit.Panel2MinSize = 0;
-            int dist = ServerProtectionHelper.ComputeRestoredBottomSplitterDistance(totalH, sw, _savedBottomPanelHeight, p1Min, p2Min);
+            int dist = ServerProtectionHelper.ComputeRestoredBottomSplitterDistance(
+                totalH, sw, AppSettings.NormalizeBottomPanelHeight(_savedBottomPanelHeight), p1Min, p2Min);
             _mainSplit.SplitterDistance = dist;
             _mainSplit.Panel1MinSize = p1Min;
             _mainSplit.Panel2MinSize = p2Min;
         }
         catch { }
+        finally { _suppressBottomSplitterTracking = false; }
     }
 
     private void SetBottomLogCollapsed(bool collapsed, bool persist)
     {
         if (_mainSplit == null || _bottomTabs == null) return;
-        if (collapsed && !_isBottomLogCollapsed && _mainSplit.Height > 120)
-            _savedBottomPanelHeight = Math.Clamp(_mainSplit.Height - _mainSplit.SplitterDistance - _mainSplit.SplitterWidth, 100, 600);
         _isBottomLogCollapsed = collapsed;
         _settings.CollapseBottomLogPanel = collapsed;
         _bottomTabs.Visible = !collapsed;
         if (_btnToggleBottomLog != null) _btnToggleBottomLog.Text = collapsed ? T("ui.log_toggle_show") : T("ui.log_toggle_hide");
         if (_miViewBottomLog != null) _miViewBottomLog.Checked = !collapsed;
+        _suppressBottomSplitterTracking = true;
         try
         {
             int totalH = _mainSplit.Height;
@@ -8432,7 +8436,8 @@ public class MainForm : Form
             }
         }
         catch { }
-        if (persist) { _settings.BottomPanelHeight = Math.Clamp(_savedBottomPanelHeight, 100, 600); AppSettingsManager.Save(_settings); }
+        finally { _suppressBottomSplitterTracking = false; }
+        if (persist) { _settings.BottomPanelHeight = AppSettings.NormalizeBottomPanelHeight(_savedBottomPanelHeight); AppSettingsManager.Save(_settings); }
     }
 
     private void UpdateFailedAlertBadgeUi()
@@ -8447,21 +8452,22 @@ public class MainForm : Form
         }
     }
 
-    private async Task RefreshPendingRecoveryBadgeAsync()
+    private async Task<PendingRecoveryBadgeState> RefreshPendingRecoveryBadgeAsync()
     {
         int seq = Interlocked.Increment(ref _pendingRecoveryCheckSeq);
         if (!_engine.IsConfigured)
         {
             _cachedPendingRecoveryState = new PendingRecoveryBadgeState(PendingRecoveryCheckStatus.Unknown, 0);
             RenderPendingRecoveryBadgeUi();
-            return;
+            return _cachedPendingRecoveryState;
         }
         string expectedSession = _engine.ActiveSessionId;
         var state = await _engine.CheckPendingRecoveryBadgeAsync();
         if (IsDisposed || seq != Volatile.Read(ref _pendingRecoveryCheckSeq) || !string.Equals(expectedSession, _engine.ActiveSessionId, StringComparison.Ordinal))
-            return;
+            return new PendingRecoveryBadgeState(PendingRecoveryCheckStatus.Unknown, 0);
         _cachedPendingRecoveryState = state;
         RenderPendingRecoveryBadgeUi();
+        return state;
     }
 
     private void RenderPendingRecoveryBadgeUi()
@@ -8785,7 +8791,7 @@ public class MainForm : Form
         var txtBody = new TextBox { Dock = DockStyle.Fill, Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical, Text = body.Replace("\n", Environment.NewLine), BackColor = _theme.BgInput, ForeColor = _theme.TextPrimary, BorderStyle = BorderStyle.FixedSingle };
         var footer = new FlowLayoutPanel { Dock = DockStyle.Bottom, Height = 44, FlowDirection = FlowDirection.RightToLeft, Padding = new Padding(0, 8, 0, 0) };
         var btnCancel = CreateButton(T("common.cancel"), padH: 14); btnCancel.DialogResult = DialogResult.Cancel; ThemeManager.StyleButton(btnCancel, _theme);
-        var btnProceed = CreateButton(T("protect.strict_upload_btn", envLabel), bold: true, padH: 14); btnProceed.DialogResult = DialogResult.OK; ThemeManager.StyleButton(btnProceed, _theme, headerAccent);
+        var btnProceed = CreateButton(T("protect.strict_upload_btn", envLabel), bold: true, padH: 14); btnProceed.DialogResult = DialogResult.OK; ThemeManager.StyleButton(btnProceed, _theme, headerAccent); btnProceed.ForeColor = hdrFg;
         footer.Controls.Add(btnCancel); footer.Controls.Add(btnProceed);
         dlg.Controls.Add(txtBody); dlg.Controls.Add(footer); dlg.Controls.Add(headerBar); dlg.CancelButton = btnCancel;
         return dlg.ShowDialog(this) == DialogResult.OK;
