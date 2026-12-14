@@ -105,11 +105,18 @@ public static class DirectoryDiffEngine
     /// 自動判定時は接続方式およびサーバー OS 種別 (SYST 等) から安全側へ推定するとともに、
     /// 推定であるか確定であるか (IsEstimated) を明示返却する。
     /// </summary>
+    /// <summary>
+    /// P2-03 (v1.4.0): Amazon S3 のオブジェクトキーは仕様上つねに大文字・小文字を区別するため、
+    /// 利用者の明示設定より優先して常に CaseSensitive=true / IsEstimated=false を強制する。
+    /// </summary>
     public static CaseSensitivityResolution ResolveCaseSensitivityDetailed(
         FilenameCaseSensitivityMode mode,
         FtpConnectionInfo? connInfo,
         string? serverSystemType = null)
     {
+        if (connInfo != null && connInfo.Encryption.IsS3())
+            return new CaseSensitivityResolution(CaseSensitive: true, IsEstimated: false, ReasonCode: "s3_always_case_sensitive");
+
         if (mode == FilenameCaseSensitivityMode.CaseSensitive)
             return new CaseSensitivityResolution(CaseSensitive: true, IsEstimated: false, ReasonCode: "explicit_case_sensitive");
         if (mode == FilenameCaseSensitivityMode.CaseInsensitive)
@@ -117,8 +124,6 @@ public static class DirectoryDiffEngine
 
         if (connInfo == null)
             return new CaseSensitivityResolution(CaseSensitive: true, IsEstimated: true, ReasonCode: "unknown_estimated_case_sensitive");
-        if (connInfo.Encryption.IsS3())
-            return new CaseSensitivityResolution(CaseSensitive: true, IsEstimated: false, ReasonCode: "s3_always_case_sensitive");
         if (connInfo.Encryption.IsSftp())
             return new CaseSensitivityResolution(CaseSensitive: true, IsEstimated: true, ReasonCode: "sftp_estimated_case_sensitive");
         if (connInfo.Encryption.IsWebDav())

@@ -24,7 +24,7 @@ namespace FTPDX.Desktop;
 
 public sealed class MainWindow : Window
 {
-    private const string AppVersion = "1.3.3";
+    private const string AppVersion = "1.4.1";
 
     private readonly FtpTransferEngine _engine = new();
     private readonly AppSettings _settings;
@@ -204,6 +204,29 @@ public sealed class MainWindow : Window
     private WorkspaceBoundaryMode _editRemoteWorkspaceMode = WorkspaceBoundaryMode.Unrestricted;
     private string _editRemoteWorkspaceRoot = "";
     private FilenameCaseSensitivityMode _editFilenameCaseSensitivity = FilenameCaseSensitivityMode.Auto;
+    private bool _hasUnsavedSiteProtectionChanges = false;
+
+    private Button _btnBookmarkManage = null!;
+    private MenuItem _miBmManageDelete = null!;
+    private MenuItem _miBmManageImport = null!;
+    private MenuItem _miBmManageExport = null!;
+    private TextBlock _lblSecurityFlags = null!;
+    private Border _sessionStripBorder = null!;
+    private TextBlock _lblSessionStripMain = null!;
+    private Button _btnSessionPendingRecovery = null!;
+    private Button _btnTransferSettingsToggle = null!;
+    private TextBlock _lblTransferSummary = null!;
+    private Border _transferSettingsBorder = null!;
+    private Border _viewCompareBar = null!;
+    private Button _btnDiffLegendToggle = null!;
+    private TextBlock _lblDiffCompactSummary = null!;
+    private Grid _mainVerticalGrid = null!;
+    private GridSplitter _bottomRowSplitter = null!;
+    private TabControl _bottomTabs = null!;
+    private Button _btnToggleBottomLog = null!;
+    private Button _btnFailedAlertBadge = null!;
+    private bool _isBottomLogCollapsed = false;
+    private double _savedBottomPanelHeight = 190;
     private Button _btnRemoteSelAll = null!;
     private Button _btnRemoteClearSel = null!;
     private ListBox _lvRemote = null!;
@@ -284,50 +307,43 @@ public sealed class MainWindow : Window
         DockPanel.SetDock(_bookmarkBar, Dock.Top);
         _rootDock.Children.Add(_bookmarkBar);
 
-        // 3. Connection Bar
+        _isBottomLogCollapsed = _settings.CollapseBottomLogPanel;
+        _savedBottomPanelHeight = Math.Clamp(_settings.BottomPanelHeight <= 0 ? 190 : _settings.BottomPanelHeight, 110, 500);
+
         _connBar = BuildConnectionBar();
         DockPanel.SetDock(_connBar, Dock.Top);
         _rootDock.Children.Add(_connBar);
 
-        // 4. Action Bar
+        _sessionStripBorder = BuildSessionStrip();
+        DockPanel.SetDock(_sessionStripBorder, Dock.Top);
+        _rootDock.Children.Add(_sessionStripBorder);
+
         _actionBar = BuildActionBar();
         DockPanel.SetDock(_actionBar, Dock.Top);
         _rootDock.Children.Add(_actionBar);
 
-        // 5. Status Bar (bottom)
         _statusBar = BuildStatusBar();
         DockPanel.SetDock(_statusBar, Dock.Bottom);
         _rootDock.Children.Add(_statusBar);
 
-        // 6. Main vertical split: Top = Dual Panes, Bottom = Progress + Log/Failed Tabs
-        var mainGrid = new Grid
+        _mainVerticalGrid = new Grid
         {
-            RowDefinitions = RowDefinitions.Parse("*,6,210"),
-            Margin = new Thickness(8, 6, 8, 4)
+            RowDefinitions = RowDefinitions.Parse(_isBottomLogCollapsed ? "*,0,Auto" : $"*,6,{(int)_savedBottomPanelHeight}"),
+            Margin = new Thickness(8, 5, 8, 4)
         };
 
         var dualPanes = new Grid { ColumnDefinitions = ColumnDefinitions.Parse("*,6,*") };
         var localPane = BuildLocalPane();
         var paneSplitter = new GridSplitter { ResizeDirection = GridResizeDirection.Columns, Background = Brushes.Transparent };
         var remotePane = BuildRemotePane();
-        Grid.SetColumn(localPane, 0);
-        Grid.SetColumn(paneSplitter, 1);
-        Grid.SetColumn(remotePane, 2);
-        dualPanes.Children.Add(localPane);
-        dualPanes.Children.Add(paneSplitter);
-        dualPanes.Children.Add(remotePane);
+        Grid.SetColumn(localPane, 0); Grid.SetColumn(paneSplitter, 1); Grid.SetColumn(remotePane, 2);
+        dualPanes.Children.Add(localPane); dualPanes.Children.Add(paneSplitter); dualPanes.Children.Add(remotePane);
 
-        var rowSplitter = new GridSplitter { ResizeDirection = GridResizeDirection.Rows, Background = Brushes.Transparent };
+        _bottomRowSplitter = new GridSplitter { ResizeDirection = GridResizeDirection.Rows, Background = Brushes.Transparent, IsVisible = !_isBottomLogCollapsed };
         var bottomPanel = BuildBottomPanel();
-
-        Grid.SetRow(dualPanes, 0);
-        Grid.SetRow(rowSplitter, 1);
-        Grid.SetRow(bottomPanel, 2);
-        mainGrid.Children.Add(dualPanes);
-        mainGrid.Children.Add(rowSplitter);
-        mainGrid.Children.Add(bottomPanel);
-
-        _rootDock.Children.Add(mainGrid);
+        Grid.SetRow(dualPanes, 0); Grid.SetRow(_bottomRowSplitter, 1); Grid.SetRow(bottomPanel, 2);
+        _mainVerticalGrid.Children.Add(dualPanes); _mainVerticalGrid.Children.Add(_bottomRowSplitter); _mainVerticalGrid.Children.Add(bottomPanel);
+        _rootDock.Children.Add(_mainVerticalGrid);
         Content = _rootDock;
 
         // Global shortcuts
@@ -394,6 +410,9 @@ public sealed class MainWindow : Window
         var miStartup = new MenuItem { Header = startupPrefix + CleanMnemonic(T("menu.view.run_at_startup")) };
         miStartup.Click += async (_, _) => await ToggleStartupAsync();
         mView.Items.Add(miStartup);
+        mView.Items.Add(MakeMenuItem("menu.view.transfer_settings", () => SetTransferSettingsExpanded(!_settings.ExpandTransferSettings, persist: true)));
+        mView.Items.Add(MakeMenuItem("menu.view.bottom_log", () => SetBottomLogCollapsed(!_isBottomLogCollapsed, persist: true)));
+        mView.Items.Add(new Separator());
         mView.Items.Add(MakeMenuItem("menu.view.clear_log", ClearLog));
 
         var mHelp = new MenuItem { Header = CleanMnemonic(T("menu.help")) };
@@ -471,15 +490,19 @@ public sealed class MainWindow : Window
         panel.Children.Add(_lblBookmarkCount);
 
         var btnSave = CreateToolbarBtn(T("bar.save"), async () => await SaveCurrentBookmarkAsync());
-        var btnDel = CreateToolbarBtn(T("bar.delete"), async () => await DeleteSelectedBookmarkAsync());
         _btnSiteProtection = CreateToolbarBtn(T("action.site_protection"), async () => await OpenSiteProtectionDialogAsync());
-        var btnImp = CreateToolbarBtn(T("bar.import_ini"), async () => await ImportIniWorkflowAsync());
-        var btnExp = CreateToolbarBtn(T("bar.export_ini"), async () => await ExportIniWorkflowAsync());
+        var manageMenu = new MenuFlyout();
+        _miBmManageDelete = MakeMenuItem("bar.delete", async () => await DeleteSelectedBookmarkAsync());
+        _miBmManageImport = MakeMenuItem("bar.import_ini", async () => await ImportIniWorkflowAsync());
+        _miBmManageExport = MakeMenuItem("bar.export_ini", async () => await ExportIniWorkflowAsync());
+        manageMenu.Items.Add(_miBmManageDelete);
+        manageMenu.Items.Add(new Separator());
+        manageMenu.Items.Add(_miBmManageImport);
+        manageMenu.Items.Add(_miBmManageExport);
+        _btnBookmarkManage = new Button { Content = T("ui.bm_manage"), Padding = new Thickness(8, 4), Flyout = manageMenu };
         panel.Children.Add(btnSave);
-        panel.Children.Add(btnDel);
         panel.Children.Add(_btnSiteProtection);
-        panel.Children.Add(btnImp);
-        panel.Children.Add(btnExp);
+        panel.Children.Add(_btnBookmarkManage);
 
         // Right-aligned theme & language controls
         _btnThemeLight = CreateToolbarBtn("☀", () => SwitchTheme("Light"));
@@ -533,6 +556,8 @@ public sealed class MainWindow : Window
         _btnPassToggle = CreateToolbarBtn(T("bar.pass_show"), TogglePasswordVisibility);
         _btnPassToggle.Margin = new Thickness(0, 0, 6, 4);
         _chkAllowInvalidCert = new CheckBox { Content = T("bar.allow_cert"), Margin = new Thickness(0, 0, 8, 4), VerticalAlignment = VerticalAlignment.Center };
+        _chkAllowInvalidCert.IsCheckedChanged += (_, _) => UpdateConnectionSecurityFlagsUi();
+        _lblSecurityFlags = new TextBlock { VerticalAlignment = VerticalAlignment.Center, FontSize = 11, Margin = new Thickness(6, 0, 0, 4), IsVisible = false };
 
         _btnProtoAdvanced = CreateToolbarBtn(T("action.remote_archive_settings"), async () => await OpenProtocolAdvancedAsync());
         _btnProtoAdvanced.Margin = new Thickness(0, 0, 6, 4);
@@ -556,130 +581,110 @@ public sealed class MainWindow : Window
         wrap.Children.Add(_btnConnect);
         wrap.Children.Add(_btnDisconnect);
         wrap.Children.Add(_lblConnBadge);
+        wrap.Children.Add(_lblSecurityFlags);
 
-        return new Border { Padding = new Thickness(10, 6), BorderThickness = new Thickness(0, 0, 0, 1), Child = wrap };
+        return new Border { Padding = new Thickness(10, 5), BorderThickness = new Thickness(0, 0, 0, 1), Child = wrap };
+    }
+
+    private Border BuildSessionStrip()
+    {
+        var row = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10, VerticalAlignment = VerticalAlignment.Center };
+        _lblSessionStripMain = new TextBlock { FontWeight = FontWeight.SemiBold, VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis };
+        _btnSessionPendingRecovery = CreateToolbarBtn("", async () => await OpenPendingRecoveryAsync());
+        _btnSessionPendingRecovery.IsVisible = false;
+        row.Children.Add(_lblSessionStripMain);
+        row.Children.Add(_btnSessionPendingRecovery);
+        return new Border { Padding = new Thickness(10, 4), BorderThickness = new Thickness(5, 0, 0, 1), IsVisible = false, Child = row };
     }
 
     private Border BuildActionBar()
     {
-        var wrap = new WrapPanel { Orientation = Orientation.Horizontal };
-
+        var primaryWrap = new WrapPanel { Orientation = Orientation.Horizontal };
         _btnUpload = CreateToolbarBtn(T("action.upload"), async () => await StartUploadAsync());
         _btnDownload = CreateToolbarBtn(T("action.download"), async () => await StartDownloadAsync());
         _btnPreview = CreateToolbarBtn(T("action.preview"), async () => await StartPreviewAsync());
         _btnCancel = CreateToolbarBtn(T("action.cancel"), CancelTransfer);
         _btnCancel.IsEnabled = false;
+        foreach (var b in new[] { _btnUpload, _btnDownload, _btnPreview, _btnCancel }) { b.Margin = new Thickness(0, 0, 6, 3); primaryWrap.Children.Add(b); }
 
-        foreach (var b in new[] { _btnUpload, _btnDownload, _btnPreview, _btnCancel })
-        {
-            b.Margin = new Thickness(0, 0, 6, 4);
-            wrap.Children.Add(b);
-        }
+        _btnTransferSettingsToggle = CreateToolbarBtn(_settings.ExpandTransferSettings ? T("ui.transfer_settings_hide") : T("ui.transfer_settings_show"), () => SetTransferSettingsExpanded(!_settings.ExpandTransferSettings, persist: true));
+        _btnTransferSettingsToggle.Margin = new Thickness(8, 0, 8, 3);
+        primaryWrap.Children.Add(_btnTransferSettingsToggle);
 
-        wrap.Children.Add(new TextBlock { Text = T("action.workers"), VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(6, 0, 4, 4) });
-        _nudWorkers = new NumericUpDown { Width = 70, Minimum = 1, Maximum = 16, Value = Math.Clamp(_settings.DefaultWorkers, 1, 16), Increment = 1, FormatString = "0", Margin = new Thickness(0, 0, 8, 4) };
-        wrap.Children.Add(_nudWorkers);
+        _lblTransferSummary = new TextBlock { VerticalAlignment = VerticalAlignment.Center, FontSize = 11, Margin = new Thickness(2, 0, 6, 3) };
+        var summaryBtn = new Button { Background = Brushes.Transparent, BorderThickness = new Thickness(0), Padding = new Thickness(2, 1), Content = _lblTransferSummary };
+        summaryBtn.Click += (_, _) => SetTransferSettingsExpanded(!_settings.ExpandTransferSettings, persist: true);
+        primaryWrap.Children.Add(summaryBtn);
 
-        _chkFilter = new CheckBox { Content = T("action.filter_check"), IsChecked = _settings.EnableFolderFilter, Margin = new Thickness(0, 0, 4, 4) };
-        _txtFilter = new TextBox { Width = 130, Text = _settings.LastFilterFolders, Watermark = T("action.filter_ph"), Margin = new Thickness(0, 0, 8, 4) };
-        _chkFilter.IsCheckedChanged += (_, _) => UpdateActionButtons();
-        _txtFilter.TextChanged += (_, _) => UpdateActionButtons();
-        wrap.Children.Add(_chkFilter);
-        wrap.Children.Add(_txtFilter);
+        var settingsWrap = new WrapPanel { Orientation = Orientation.Horizontal };
+        settingsWrap.Children.Add(new TextBlock { Text = T("action.workers"), VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 4, 3) });
+        _nudWorkers = new NumericUpDown { Width = 70, Minimum = 1, Maximum = 16, Value = Math.Clamp(_settings.DefaultWorkers, 1, 16), Increment = 1, FormatString = "0", Margin = new Thickness(0, 0, 8, 3) };
+        _nudWorkers.ValueChanged += (_, _) => UpdateTransferSettingsSummary();
+        settingsWrap.Children.Add(_nudWorkers);
 
-        _chkSkipSame = new CheckBox { Content = T("action.skip_same_size"), IsChecked = _settings.SkipSameSize, Margin = new Thickness(0, 0, 8, 4) };
-        wrap.Children.Add(_chkSkipSame);
+        _chkFilter = new CheckBox { Content = T("action.filter_check"), IsChecked = _settings.EnableFolderFilter, Margin = new Thickness(0, 0, 4, 3) };
+        _txtFilter = new TextBox { Width = 130, Text = _settings.LastFilterFolders, Watermark = T("action.filter_ph"), Margin = new Thickness(0, 0, 8, 3) };
+        _chkFilter.IsCheckedChanged += (_, _) => { UpdateActionButtons(); UpdateTransferSettingsSummary(); };
+        _txtFilter.TextChanged += (_, _) => { UpdateActionButtons(); UpdateTransferSettingsSummary(); };
+        settingsWrap.Children.Add(_chkFilter); settingsWrap.Children.Add(_txtFilter);
 
-        _chkUploadBackup = new CheckBox { Content = T("action.backup_check"), IsChecked = _settings.EnableUploadBackup, Margin = new Thickness(0, 0, 4, 4) };
-        _txtUploadBackupDir = new TextBox { Width = 140, Text = _settings.UploadBackupDir, Watermark = T("action.backup_ph"), Margin = new Thickness(0, 0, 4, 4) };
-        var btnBrowseBackup = CreateToolbarBtn(T("action.backup_browse"), async () => await BrowseUploadBackupDirAsync());
-        btnBrowseBackup.Margin = new Thickness(0, 0, 4, 4);
-        _btnOpenBackupDir = CreateToolbarBtn(T("action.backup_open"), OpenUploadBackupFolder);
-        _btnOpenBackupDir.Margin = new Thickness(0, 0, 8, 4);
-        wrap.Children.Add(_chkUploadBackup);
-        wrap.Children.Add(_txtUploadBackupDir);
-        wrap.Children.Add(btnBrowseBackup);
-        wrap.Children.Add(_btnOpenBackupDir);
+        _chkSkipSame = new CheckBox { Content = T("action.skip_same_size"), IsChecked = _settings.SkipSameSize, Margin = new Thickness(0, 0, 8, 3) };
+        _chkSkipSame.IsCheckedChanged += (_, _) => UpdateTransferSettingsSummary();
+        settingsWrap.Children.Add(_chkSkipSame);
 
-        _btnRemoteArchive = CreateToolbarBtn(T("action.remote_archive_label") + " " + FormatArchiveModeShort(), async () => await OpenRemoteArchiveSettingsAsync());
-        _btnRemoteArchive.Margin = new Thickness(0, 0, 4, 4);
-        _btnOpenTrashDir = CreateToolbarBtn(T("action.remote_archive_open_trash"), async () => await OpenRemoteArchiveTrashFolderAsync());
-        _btnOpenTrashDir.Margin = new Thickness(0, 0, 6, 4);
-        wrap.Children.Add(_btnRemoteArchive);
-        wrap.Children.Add(_btnOpenTrashDir);
+        _chkUploadBackup = new CheckBox { Content = T("action.backup_check"), IsChecked = _settings.EnableUploadBackup, Margin = new Thickness(0, 0, 4, 3) };
+        _txtUploadBackupDir = new TextBox { Width = 140, Text = _settings.UploadBackupDir, Watermark = T("action.backup_ph"), Margin = new Thickness(0, 0, 4, 3) };
+        _chkUploadBackup.IsCheckedChanged += (_, _) => UpdateTransferSettingsSummary();
+        _txtUploadBackupDir.TextChanged += (_, _) => { UpdateActionButtons(); UpdateTransferSettingsSummary(); };
+        var btnBrowseBackup = CreateToolbarBtn(T("action.backup_browse"), async () => await BrowseUploadBackupDirAsync()); btnBrowseBackup.Margin = new Thickness(0, 0, 4, 3);
+        _btnOpenBackupDir = CreateToolbarBtn(T("action.backup_open"), OpenUploadBackupFolder); _btnOpenBackupDir.Margin = new Thickness(0, 0, 8, 3);
+        settingsWrap.Children.Add(_chkUploadBackup); settingsWrap.Children.Add(_txtUploadBackupDir); settingsWrap.Children.Add(btnBrowseBackup); settingsWrap.Children.Add(_btnOpenBackupDir);
 
-        _btnPendingRecovery = CreateToolbarBtn(T("menu.cmd.pending_recovery"), async () => await OpenPendingRecoveryAsync());
-        _btnPendingRecovery.Margin = new Thickness(0, 0, 8, 4);
-        wrap.Children.Add(_btnPendingRecovery);
+        _btnRemoteArchive = CreateToolbarBtn(T("action.remote_archive_label") + " " + FormatArchiveModeShort(), async () => await OpenRemoteArchiveSettingsAsync()); _btnRemoteArchive.Margin = new Thickness(0, 0, 4, 3);
+        _btnOpenTrashDir = CreateToolbarBtn(T("action.remote_archive_open_trash"), async () => await OpenRemoteArchiveTrashFolderAsync()); _btnOpenTrashDir.Margin = new Thickness(0, 0, 6, 3);
+        _btnPendingRecovery = CreateToolbarBtn(T("menu.cmd.pending_recovery"), async () => await OpenPendingRecoveryAsync()); _btnPendingRecovery.Margin = new Thickness(0, 0, 0, 3);
+        settingsWrap.Children.Add(_btnRemoteArchive); settingsWrap.Children.Add(_btnOpenTrashDir); settingsWrap.Children.Add(_btnPendingRecovery);
 
-        _chkDiffHighlight = new CheckBox { Content = T("action.diff_toggle"), IsChecked = _settings.EnableDiffHighlight, Margin = new Thickness(0, 0, 4, 4) };
-        _cmbDiffFilter = new ComboBox
-        {
-            Width = 120,
-            ItemsSource = new[]
-            {
-                T("action.diff_filter_all"),
-                T("action.diff_filter_diff"),
-                T("action.diff_filter_local"),
-                T("action.diff_filter_remote"),
-                T("action.diff_filter_updated"),
-                T("action.diff_filter_incomparable")
-            },
-            SelectedIndex = 0,
-            IsEnabled = _settings.EnableDiffHighlight,
-            Margin = new Thickness(0, 0, 6, 4)
-        };
-        _chkSyncBrowse = new CheckBox { Content = T("action.sync_browse"), IsChecked = false, Margin = new Thickness(0, 0, 6, 4) };
-        _chkShowHidden = new CheckBox { Content = T("action.show_hidden"), IsChecked = _settings.ShowHiddenFiles, Margin = new Thickness(0, 0, 0, 4) };
+        _transferSettingsBorder = new Border { Padding = new Thickness(6, 4), Margin = new Thickness(0, 3, 0, 2), CornerRadius = new CornerRadius(3), BorderThickness = new Thickness(1), IsVisible = _settings.ExpandTransferSettings, Child = settingsWrap };
+
+        var viewWrap = new WrapPanel { Orientation = Orientation.Horizontal };
+        _chkDiffHighlight = new CheckBox { Content = T("action.diff_toggle"), IsChecked = _settings.EnableDiffHighlight, Margin = new Thickness(0, 0, 4, 2) };
+        _cmbDiffFilter = new ComboBox { Width = 120, ItemsSource = new[] { T("action.diff_filter_all"), T("action.diff_filter_diff"), T("action.diff_filter_local"), T("action.diff_filter_remote"), T("action.diff_filter_updated"), T("action.diff_filter_incomparable") }, SelectedIndex = 0, IsEnabled = _settings.EnableDiffHighlight, IsVisible = _settings.EnableDiffHighlight, Margin = new Thickness(0, 0, 6, 2) };
+        _chkSyncBrowse = new CheckBox { Content = T("action.sync_browse"), IsChecked = false, Margin = new Thickness(0, 0, 6, 2) };
+        _chkShowHidden = new CheckBox { Content = T("action.show_hidden"), IsChecked = _settings.ShowHiddenFiles, Margin = new Thickness(0, 0, 6, 2) };
+        _btnDiffLegendToggle = CreateToolbarBtn(_settings.ExpandDiffLegendDetails ? T("ui.legend_toggle_hide") : T("ui.legend_toggle_show"), () => SetDiffLegendDetailsExpanded(!_settings.ExpandDiffLegendDetails, persist: true));
+        _btnDiffLegendToggle.IsVisible = _settings.EnableDiffHighlight; _btnDiffLegendToggle.Margin = new Thickness(0, 0, 6, 2);
+        _lblDiffCompactSummary = new TextBlock { VerticalAlignment = VerticalAlignment.Center, FontSize = 11, Margin = new Thickness(4, 0, 0, 2) };
 
         _chkDiffHighlight.IsCheckedChanged += async (_, _) =>
         {
             if (_suppressDiffEvents) return;
             bool on = _chkDiffHighlight.IsChecked == true;
             _settings.EnableDiffHighlight = on;
-            _cmbDiffFilter.IsEnabled = on;
-            _diffLegendBorder.IsVisible = on;
+            _cmbDiffFilter.IsEnabled = on; _cmbDiffFilter.IsVisible = on;
+            _btnDiffLegendToggle.IsVisible = on;
+            _diffLegendBorder.IsVisible = on && _settings.ExpandDiffLegendDetails;
             AppSettingsManager.Save(_settings);
             await RefreshDiffComparisonAsync();
         };
-        _cmbDiffFilter.SelectionChanged += (_, _) =>
-        {
-            if (_suppressDiffEvents) return;
-            RenderLocalItems();
-            RenderRemoteItems();
-        };
-        _chkSyncBrowse.IsCheckedChanged += (_, _) =>
-        {
-            if (_suppressSyncToggleEvent) return;
-            OnSyncBrowseToggled(_chkSyncBrowse.IsChecked == true);
-        };
+        _cmbDiffFilter.SelectionChanged += (_, _) => { if (_suppressDiffEvents) return; RenderLocalItems(); RenderRemoteItems(); };
+        _chkSyncBrowse.IsCheckedChanged += (_, _) => { if (_suppressSyncToggleEvent) return; OnSyncBrowseToggled(_chkSyncBrowse.IsChecked == true); };
         _chkShowHidden.IsCheckedChanged += async (_, _) =>
         {
             _settings.ShowHiddenFiles = _chkShowHidden.IsChecked == true;
             AppSettingsManager.Save(_settings);
-            RenderLocalItems();
-            RenderRemoteItems();
+            RenderLocalItems(); RenderRemoteItems();
             await RefreshDiffComparisonAsync();
         };
 
-        wrap.Children.Add(_chkDiffHighlight);
-        wrap.Children.Add(_cmbDiffFilter);
-        wrap.Children.Add(_chkSyncBrowse);
-        wrap.Children.Add(_chkShowHidden);
+        viewWrap.Children.Add(_chkDiffHighlight); viewWrap.Children.Add(_cmbDiffFilter); viewWrap.Children.Add(_chkSyncBrowse); viewWrap.Children.Add(_chkShowHidden); viewWrap.Children.Add(_btnDiffLegendToggle); viewWrap.Children.Add(_lblDiffCompactSummary);
+        _viewCompareBar = new Border { Padding = new Thickness(0, 3, 0, 0), Child = viewWrap };
 
         _diffLegendPanel = new WrapPanel { Orientation = Orientation.Horizontal };
-        _diffLegendBorder = new Border
-        {
-            Padding = new Thickness(4, 3),
-            Margin = new Thickness(0, 4, 0, 0),
-            IsVisible = _settings.EnableDiffHighlight,
-            Child = _diffLegendPanel
-        };
+        _diffLegendBorder = new Border { Padding = new Thickness(4, 2), Margin = new Thickness(0, 2, 0, 0), IsVisible = _settings.EnableDiffHighlight && _settings.ExpandDiffLegendDetails, Child = _diffLegendPanel };
         var barStack = new StackPanel();
-        barStack.Children.Add(wrap);
-        barStack.Children.Add(_diffLegendBorder);
-
-        return new Border { Padding = new Thickness(10, 6), BorderThickness = new Thickness(0, 0, 0, 1), Child = barStack };
+        barStack.Children.Add(primaryWrap); barStack.Children.Add(_transferSettingsBorder); barStack.Children.Add(_viewCompareBar); barStack.Children.Add(_diffLegendBorder);
+        return new Border { Padding = new Thickness(10, 5), BorderThickness = new Thickness(0, 0, 0, 1), Child = barStack };
     }
 
     private Border BuildLocalPane()
@@ -691,45 +696,33 @@ public sealed class MainWindow : Window
         DockPanel.SetDock(_localBannerBorder, Dock.Top);
         dock.Children.Add(_localBannerBorder);
 
-        var nav = new DockPanel { LastChildFill = true, Margin = new Thickness(4) };
-        var btnUp = CreateToolbarBtn(T("pane.up"), NavigateLocalUp);
-        _btnLocalSelAll = CreateToolbarBtn(T("pane.select_all"), ToggleSelectAllLocal);
-        _btnLocalClearSel = CreateToolbarBtn(T("pane.clear_selection"), ClearLocalSelection);
+        var navStack = new StackPanel { Spacing = 3, Margin = new Thickness(4) };
+        var pathRow = new DockPanel { LastChildFill = true };
+        var btnUp = CreateToolbarBtn(T("pane.up"), NavigateLocalUp); btnUp.Margin = new Thickness(0, 0, 4, 0); DockPanel.SetDock(btnUp, Dock.Left);
         var btnBrowse = CreateToolbarBtn(T("pane.browse"), async () => await BrowseLocalDirAsync());
         var btnMkdir = CreateToolbarBtn(T("pane.new_folder"), async () => await CreateLocalFolderAsync());
         var btnRef = CreateToolbarBtn(T("pane.refresh"), () => LoadLocalDirectory(_currentLocalDir));
-        var btnOpen = CreateToolbarBtn("📂", () => OpenInOsFileManager(_currentLocalDir));
-        ToolTip.SetTip(btnOpen, T("menu.view.open_explorer"));
-
-        _txtLocalSearch = new TextBox { Width = 130, Watermark = T("pane.local_search_ph") };
-        _txtLocalSearch.TextChanged += (_, _) => RenderLocalItems();
-        var btnLocalSearchClr = CreateToolbarBtn(T("pane.search_clear"), () => _txtLocalSearch.Text = "");
-        var rightNav = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 4, Margin = new Thickness(4, 0, 0, 0) };
-        rightNav.Children.Add(_btnLocalSelAll);
-        rightNav.Children.Add(_btnLocalClearSel);
-        rightNav.Children.Add(_txtLocalSearch);
-        rightNav.Children.Add(btnLocalSearchClr);
-        rightNav.Children.Add(btnBrowse);
-        rightNav.Children.Add(btnMkdir);
-        rightNav.Children.Add(btnRef);
-        rightNav.Children.Add(btnOpen);
-
-        DockPanel.SetDock(btnUp, Dock.Left);
-        btnUp.Margin = new Thickness(0, 0, 4, 0);
-        DockPanel.SetDock(rightNav, Dock.Right);
+        var btnOpen = CreateToolbarBtn("📂", () => OpenInOsFileManager(_currentLocalDir)); ToolTip.SetTip(btnOpen, T("menu.view.open_explorer"));
+        var pathRight = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 4, Margin = new Thickness(4, 0, 0, 0) };
+        pathRight.Children.Add(btnBrowse); pathRight.Children.Add(btnMkdir); pathRight.Children.Add(btnRef); pathRight.Children.Add(btnOpen);
+        DockPanel.SetDock(pathRight, Dock.Right);
         _txtLocalPath = new TextBox();
-        _txtLocalPath.KeyDown += (_, e) =>
-        {
-            if (e.Key == Key.Enter && !string.IsNullOrWhiteSpace(_txtLocalPath.Text))
-            {
-                LoadLocalDirectory(_txtLocalPath.Text.Trim());
-            }
-        };
-        nav.Children.Add(btnUp);
-        nav.Children.Add(rightNav);
-        nav.Children.Add(_txtLocalPath);
-        DockPanel.SetDock(nav, Dock.Top);
-        dock.Children.Add(nav);
+        _txtLocalPath.KeyDown += (_, e) => { if (e.Key == Key.Enter && !string.IsNullOrWhiteSpace(_txtLocalPath.Text)) LoadLocalDirectory(_txtLocalPath.Text.Trim()); };
+        pathRow.Children.Add(btnUp); pathRow.Children.Add(pathRight); pathRow.Children.Add(_txtLocalPath);
+
+        var searchRow = new DockPanel { LastChildFill = true };
+        _btnLocalSelAll = CreateToolbarBtn(T("pane.select_all"), ToggleSelectAllLocal);
+        _btnLocalClearSel = CreateToolbarBtn(T("pane.clear_selection"), ClearLocalSelection);
+        var btnLocalSearchClr = CreateToolbarBtn(T("pane.search_clear"), () => _txtLocalSearch.Text = "");
+        var searchRight = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 4, Margin = new Thickness(4, 0, 0, 0) };
+        searchRight.Children.Add(btnLocalSearchClr); searchRight.Children.Add(_btnLocalSelAll); searchRight.Children.Add(_btnLocalClearSel);
+        DockPanel.SetDock(searchRight, Dock.Right);
+        _txtLocalSearch = new TextBox { Watermark = T("pane.local_search_ph") };
+        _txtLocalSearch.TextChanged += (_, _) => RenderLocalItems();
+        searchRow.Children.Add(searchRight); searchRow.Children.Add(_txtLocalSearch);
+
+        navStack.Children.Add(pathRow); navStack.Children.Add(searchRow);
+        DockPanel.SetDock(navStack, Dock.Top); dock.Children.Add(navStack);
 
         var colHdr = BuildColumnHeaderRow(col => SortLocalBy(col), _localColWidths);
 
@@ -863,40 +856,31 @@ public sealed class MainWindow : Window
         DockPanel.SetDock(_remoteBannerBorder, Dock.Top);
         dock.Children.Add(_remoteBannerBorder);
 
-        var nav = new DockPanel { LastChildFill = true, Margin = new Thickness(4) };
-        var btnUp = CreateToolbarBtn(T("pane.up"), async () => await NavigateRemoteUpAsync());
-        _btnRemoteSelAll = CreateToolbarBtn(T("pane.select_all"), ToggleSelectAllRemote);
-        _btnRemoteClearSel = CreateToolbarBtn(T("pane.clear_selection"), ClearRemoteSelection);
+        var navStack = new StackPanel { Spacing = 3, Margin = new Thickness(4) };
+        var pathRow = new DockPanel { LastChildFill = true };
+        var btnUp = CreateToolbarBtn(T("pane.up"), async () => await NavigateRemoteUpAsync()); btnUp.Margin = new Thickness(0, 0, 4, 0); DockPanel.SetDock(btnUp, Dock.Left);
         var btnMkdir = CreateToolbarBtn(T("pane.new_folder"), async () => await CreateRemoteFolderAsync());
         var btnRef = CreateToolbarBtn(T("pane.refresh"), async () => await LoadRemoteDirectoryAsync(_currentRemotePath));
-        _txtRemoteSearch = new TextBox { Width = 120, Watermark = T("pane.remote_search_ph") };
-        _txtRemoteSearch.TextChanged += (_, _) => RenderRemoteItems();
-
-        var rightNav = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 4, Margin = new Thickness(4, 0, 0, 0) };
-        rightNav.Children.Add(_btnRemoteSelAll);
-        rightNav.Children.Add(_btnRemoteClearSel);
-        var btnRemoteSearchClr = CreateToolbarBtn(T("pane.search_clear"), () => _txtRemoteSearch.Text = "");
-        rightNav.Children.Add(_txtRemoteSearch);
-        rightNav.Children.Add(btnRemoteSearchClr);
-        rightNav.Children.Add(btnMkdir);
-        rightNav.Children.Add(btnRef);
-
-        DockPanel.SetDock(btnUp, Dock.Left);
-        btnUp.Margin = new Thickness(0, 0, 4, 0);
-        DockPanel.SetDock(rightNav, Dock.Right);
+        var pathRight = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 4, Margin = new Thickness(4, 0, 0, 0) };
+        pathRight.Children.Add(btnMkdir); pathRight.Children.Add(btnRef);
+        DockPanel.SetDock(pathRight, Dock.Right);
         _txtRemotePath = new TextBox { Text = "/" };
-        _txtRemotePath.KeyDown += async (_, e) =>
-        {
-            if (e.Key == Key.Enter && !string.IsNullOrWhiteSpace(_txtRemotePath.Text))
-            {
-                await LoadRemoteDirectoryAsync(_txtRemotePath.Text.Trim(), fromUserInput: true);
-            }
-        };
-        nav.Children.Add(btnUp);
-        nav.Children.Add(rightNav);
-        nav.Children.Add(_txtRemotePath);
-        DockPanel.SetDock(nav, Dock.Top);
-        dock.Children.Add(nav);
+        _txtRemotePath.KeyDown += async (_, e) => { if (e.Key == Key.Enter && !string.IsNullOrWhiteSpace(_txtRemotePath.Text)) await LoadRemoteDirectoryAsync(_txtRemotePath.Text.Trim(), fromUserInput: true); };
+        pathRow.Children.Add(btnUp); pathRow.Children.Add(pathRight); pathRow.Children.Add(_txtRemotePath);
+
+        var searchRow = new DockPanel { LastChildFill = true };
+        _btnRemoteSelAll = CreateToolbarBtn(T("pane.select_all"), ToggleSelectAllRemote);
+        _btnRemoteClearSel = CreateToolbarBtn(T("pane.clear_selection"), ClearRemoteSelection);
+        var btnRemoteSearchClr = CreateToolbarBtn(T("pane.search_clear"), () => _txtRemoteSearch.Text = "");
+        var searchRight = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 4, Margin = new Thickness(4, 0, 0, 0) };
+        searchRight.Children.Add(btnRemoteSearchClr); searchRight.Children.Add(_btnRemoteSelAll); searchRight.Children.Add(_btnRemoteClearSel);
+        DockPanel.SetDock(searchRight, Dock.Right);
+        _txtRemoteSearch = new TextBox { Watermark = T("pane.remote_search_ph") };
+        _txtRemoteSearch.TextChanged += (_, _) => RenderRemoteItems();
+        searchRow.Children.Add(searchRight); searchRow.Children.Add(_txtRemoteSearch);
+
+        navStack.Children.Add(pathRow); navStack.Children.Add(searchRow);
+        DockPanel.SetDock(navStack, Dock.Top); dock.Children.Add(navStack);
 
         var colHdr = BuildColumnHeaderRow(col => SortRemoteBy(col), _remoteColWidths, includePermissionsColumn: true);
 
@@ -1095,13 +1079,16 @@ public sealed class MainWindow : Window
         var dock = new DockPanel { LastChildFill = true };
 
         var progRow = new DockPanel { LastChildFill = true, Margin = new Thickness(6, 4) };
-        _progressBar = new ProgressBar { Minimum = 0, Maximum = 100, Value = 0, Width = 220, Height = 14, Margin = new Thickness(0, 0, 10, 0) };
+        _progressBar = new ProgressBar { Minimum = 0, Maximum = 100, Value = 0, Width = 200, Height = 14, Margin = new Thickness(0, 0, 10, 0) };
         _lblProgress = new TextBlock { Text = T("status.ready"), VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis };
-        DockPanel.SetDock(_progressBar, Dock.Left);
-        progRow.Children.Add(_progressBar);
-        progRow.Children.Add(_lblProgress);
-        DockPanel.SetDock(progRow, Dock.Top);
-        dock.Children.Add(progRow);
+        _btnFailedAlertBadge = CreateToolbarBtn("", () => { SetBottomLogCollapsed(false, persist: true); _bottomTabs.SelectedItem = _tabFailed; });
+        _btnFailedAlertBadge.IsVisible = false;
+        _btnToggleBottomLog = CreateToolbarBtn(_isBottomLogCollapsed ? T("ui.log_toggle_show") : T("ui.log_toggle_hide"), () => SetBottomLogCollapsed(!_isBottomLogCollapsed, persist: true));
+        var progRight = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, Margin = new Thickness(6, 0, 0, 0) };
+        progRight.Children.Add(_btnFailedAlertBadge); progRight.Children.Add(_btnToggleBottomLog);
+        DockPanel.SetDock(_progressBar, Dock.Left); DockPanel.SetDock(progRight, Dock.Right);
+        progRow.Children.Add(_progressBar); progRow.Children.Add(progRight); progRow.Children.Add(_lblProgress);
+        DockPanel.SetDock(progRow, Dock.Top); dock.Children.Add(progRow);
 
         var logDock = new DockPanel { LastChildFill = true };
         var btnClearLog = CreateToolbarBtn(T("btn.clear_log"), ClearLog);
@@ -1145,13 +1132,13 @@ public sealed class MainWindow : Window
         failDock.Children.Add(_btnRetryFailed);
         failDock.Children.Add(_lvFailed);
 
-        var tabs = new TabControl();
+        _bottomTabs = new TabControl { IsVisible = !_isBottomLogCollapsed };
         _tabLog = new TabItem { Header = T("tab.log"), Content = logDock };
         _tabFailed = new TabItem { Header = T("tab.failed", 0), Content = failDock };
-        tabs.Items.Add(_tabLog);
-        tabs.Items.Add(_tabFailed);
+        _bottomTabs.Items.Add(_tabLog);
+        _bottomTabs.Items.Add(_tabFailed);
 
-        dock.Children.Add(tabs);
+        dock.Children.Add(_bottomTabs);
         return new Border { BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(4), Child = dock };
     }
 
@@ -1263,7 +1250,16 @@ public sealed class MainWindow : Window
         if (_ctxRemoteCopyPath != null) _ctxRemoteCopyPath.Header = T("ctx.remote.copy_path");
         if (_ctxRemoteMkdir != null) _ctxRemoteMkdir.Header = T("ctx.remote.mkdir");
         if (_ctxRemoteRefresh != null) _ctxRemoteRefresh.Header = T("ctx.refresh");
-        if (_btnSiteProtection != null) _btnSiteProtection.Content = T("action.site_protection");
+        UpdateSiteProtectionButtonLabel();
+        if (_btnBookmarkManage != null) _btnBookmarkManage.Content = T("ui.bm_manage");
+        if (_miBmManageDelete != null) _miBmManageDelete.Header = CleanMnemonic(T("bar.delete"));
+        if (_miBmManageImport != null) _miBmManageImport.Header = CleanMnemonic(T("bar.import_ini"));
+        if (_miBmManageExport != null) _miBmManageExport.Header = CleanMnemonic(T("bar.export_ini"));
+        if (_btnTransferSettingsToggle != null) _btnTransferSettingsToggle.Content = _settings.ExpandTransferSettings ? T("ui.transfer_settings_hide") : T("ui.transfer_settings_show");
+        if (_btnDiffLegendToggle != null) _btnDiffLegendToggle.Content = _settings.ExpandDiffLegendDetails ? T("ui.legend_toggle_hide") : T("ui.legend_toggle_show");
+        if (_btnToggleBottomLog != null) _btnToggleBottomLog.Content = _isBottomLogCollapsed ? T("ui.log_toggle_show") : T("ui.log_toggle_hide");
+        UpdateTransferSettingsSummary();
+        UpdateConnectionSecurityFlagsUi();
         if (_chkDiffHighlight != null) _chkDiffHighlight.Content = T("action.diff_toggle");
         if (_chkSyncBrowse != null) _chkSyncBrowse.Content = T("action.sync_browse");
         if (_chkShowHidden != null) _chkShowHidden.Content = T("action.show_hidden");
@@ -1340,6 +1336,15 @@ public sealed class MainWindow : Window
         _theme.StyleButton(_btnThemeLight, !_theme.IsDark ? _theme.AccentWarning : null);
         _theme.StyleButton(_btnThemeDark, _theme.IsDark ? _theme.AccentPrimary : null);
         if (_btnSiteProtection != null) _theme.StyleButton(_btnSiteProtection);
+        if (_btnBookmarkManage != null) _theme.StyleButton(_btnBookmarkManage);
+        if (_btnTransferSettingsToggle != null) _theme.StyleButton(_btnTransferSettingsToggle);
+        if (_btnDiffLegendToggle != null) _theme.StyleButton(_btnDiffLegendToggle);
+        if (_btnToggleBottomLog != null) _theme.StyleButton(_btnToggleBottomLog);
+        if (_transferSettingsBorder != null) { _transferSettingsBorder.Background = _theme.BgSubPanel; _transferSettingsBorder.BorderBrush = _theme.BorderBrush; }
+        if (_sessionStripBorder != null) _sessionStripBorder.Background = _theme.BgPaneBanner;
+        UpdateTransferSettingsSummary();
+        UpdateConnectionSecurityFlagsUi();
+        UpdateFailedAlertBadgeUi();
         RefreshDiffLegendUi();
         UpdateActiveServerVisualIdentity();
         RenderLocalItems();
@@ -1383,6 +1388,7 @@ public sealed class MainWindow : Window
             _ => T("bar.pass_ph")
         };
         _chkAllowInvalidCert.Content = proto == EncryptionOption.Sftp ? T("bar.allow_sftp_hostkey") : T("bar.allow_cert");
+        UpdateConnectionSecurityFlagsUi();
     }
 
     private FtpConnectionInfo BuildConnectionInfoFromUi()
@@ -1508,6 +1514,10 @@ public sealed class MainWindow : Window
         _editRemoteWorkspaceMode = bm.RemoteWorkspaceMode;
         _editRemoteWorkspaceRoot = bm.RemoteWorkspaceRoot ?? "";
         _editFilenameCaseSensitivity = bm.FilenameCaseSensitivity;
+        _hasUnsavedSiteProtectionChanges = false;
+        UpdateSiteProtectionButtonLabel();
+        UpdateConnectionSecurityFlagsUi();
+        UpdateTransferSettingsSummary();
         _btnRemoteArchive.Content = T("action.remote_archive_label") + " " + FormatArchiveModeShort();
 
         if (!pwDecryptOk || !tokDecryptOk)
@@ -1567,7 +1577,8 @@ public sealed class MainWindow : Window
             AllowedLocalWorkspaceDirs = new List<string>(_editAllowedLocalWorkspaceDirs),
             RemoteWorkspaceMode = _editRemoteWorkspaceMode,
             RemoteWorkspaceRoot = _editRemoteWorkspaceRoot,
-            FilenameCaseSensitivity = _editFilenameCaseSensitivity
+            FilenameCaseSensitivity = _editFilenameCaseSensitivity,
+            WorkspaceRootsExplicitlyConfigured = true
         };
         try
         {
@@ -1590,6 +1601,8 @@ public sealed class MainWindow : Window
                 _loadedBookmarkS3TokenDecryptOk);
 
             _bookmarks = BookmarkManager.UpsertAtomic(bm);
+            _hasUnsavedSiteProtectionChanges = false;
+            UpdateSiteProtectionButtonLabel();
             bool keptUndecryptedPw = !_loadedBookmarkPasswordDecryptOk &&
                                      string.IsNullOrEmpty(info.Password) &&
                                      string.Equals(bm.EncryptedPassword, _loadedBookmarkEncryptedPassword, StringComparison.Ordinal);
@@ -2866,6 +2879,7 @@ public sealed class MainWindow : Window
         _failedViewItems.Clear();
         foreach (var f in _failedItems) _failedViewItems.Add(new FailedPaneItem(f));
         _tabFailed.Header = T("tab.failed", _failedItems.Count);
+        UpdateFailedAlertBadgeUi();
         _progressBar.Value = res.WasCanceled ? _progressBar.Value : 100;
         string bkStatusSuffix = "";
         if (res.BackupSummary is { Enabled: true } bsum)
@@ -2877,6 +2891,10 @@ public sealed class MainWindow : Window
             else if (bsum.ReconciliationStatus == BackupReconciliationStatus.BackupIntegrityFailed)
             {
                 bkStatusSuffix = T("backup.reconcile_integrity_failed_suffix", bsum.BackedUpCount, bsum.CorruptedOrMissingCount);
+            }
+            else if (bsum.ReconciliationStatus == BackupReconciliationStatus.ManifestMismatch)
+            {
+                bkStatusSuffix = T("backup.reconcile_manifest_mismatch_suffix", bsum.BackedUpCount, bsum.MismatchedManifestEntryCount);
             }
             else if (bsum.ReconciliationStatus == BackupReconciliationStatus.ManifestIncomplete)
             {
@@ -2919,6 +2937,7 @@ public sealed class MainWindow : Window
         _settings.RemoteArchiveTrashDir = updated.TrashDir;
         AppSettingsManager.Save(_settings);
         _btnRemoteArchive.Content = T("action.remote_archive_label") + " " + FormatArchiveModeShort();
+        UpdateTransferSettingsSummary();
     }
 
     private async Task OpenPendingRecoveryAsync()
@@ -2937,6 +2956,7 @@ public sealed class MainWindow : Window
         finally
         {
             _isRecoveryOperationRunning = false;
+            UpdateActiveServerVisualIdentity();
             UpdateActionButtons();
         }
     }
@@ -3311,6 +3331,10 @@ public sealed class MainWindow : Window
         if (_btnLocalClearSel != null) _btnLocalClearSel.IsEnabled = localChecked > 0 || _lvLocal.SelectedItem != null;
         if (_btnRemoteClearSel != null) _btnRemoteClearSel.IsEnabled = remoteChecked > 0 || _lvRemote.SelectedItem != null;
         if (_btnSiteProtection != null) _btnSiteProtection.IsEnabled = !connected && !busy;
+        if (_miBmManageDelete != null) _miBmManageDelete.IsEnabled = !connected && !busy && _cmbBookmarks.SelectedIndex >= 0;
+        if (_miBmManageImport != null) _miBmManageImport.IsEnabled = !connected && !busy;
+        if (_miBmManageExport != null) _miBmManageExport.IsEnabled = !busy;
+        if (_btnSessionPendingRecovery != null) _btnSessionPendingRecovery.IsEnabled = connected && !busy;
 
         _btnUpload.IsEnabled = remoteBound && !busy && !readOnly && localChecked > 0 && remoteChecked == 0;
         _btnDownload.IsEnabled = remoteBound && !busy && remoteChecked > 0 && localChecked == 0;
@@ -3693,9 +3717,90 @@ public sealed class MainWindow : Window
         _settings.UploadBackupDir = (_txtUploadBackupDir.Text ?? "").Trim();
         _settings.ShowHiddenFiles = _chkShowHidden?.IsChecked ?? _settings.ShowHiddenFiles;
         _settings.EnableDiffHighlight = _chkDiffHighlight?.IsChecked ?? _settings.EnableDiffHighlight;
+        _settings.ExpandTransferSettings = _transferSettingsBorder?.IsVisible ?? _settings.ExpandTransferSettings;
+        _settings.CollapseBottomLogPanel = _isBottomLogCollapsed;
+        if (!_isBottomLogCollapsed && _mainVerticalGrid != null && _mainVerticalGrid.RowDefinitions.Count >= 3 && _mainVerticalGrid.RowDefinitions[2].ActualHeight > 60)
+        {
+            _savedBottomPanelHeight = Math.Clamp(_mainVerticalGrid.RowDefinitions[2].ActualHeight, 110, 500);
+        }
+        _settings.BottomPanelHeight = Math.Clamp((int)_savedBottomPanelHeight, 100, 600);
         AppSettingsManager.Save(_settings);
 
         try { await _engine.DisposeAsync(); } catch { }
+    }
+
+    private void UpdateSiteProtectionButtonLabel()
+    {
+        if (_btnSiteProtection == null) return;
+        string baseTxt = T("action.site_protection");
+        _btnSiteProtection.Content = _hasUnsavedSiteProtectionChanges ? baseTxt + " *" : baseTxt;
+        ToolTip.SetTip(_btnSiteProtection, _hasUnsavedSiteProtectionChanges ? T("ui.unsaved_protection_tip") : baseTxt);
+    }
+
+    private void UpdateConnectionSecurityFlagsUi()
+    {
+        if (_lblSecurityFlags == null) return;
+        var proto = GetSelectedProtocol();
+        var flags = new List<string>();
+        if (_chkAllowInvalidCert?.IsChecked == true) flags.Add(T("ui.security_flag_cert"));
+        if (proto == EncryptionOption.WebDavHttp || (proto.IsS3() && _advancedOptions.S3UseHttp)) flags.Add(T("ui.security_flag_http"));
+        if (proto.IsSftp() && !string.IsNullOrWhiteSpace(_advancedOptions.SftpPrivateKeyPath)) flags.Add(T("ui.security_flag_key"));
+        _lblSecurityFlags.Text = string.Join("  ", flags);
+        _lblSecurityFlags.IsVisible = flags.Count > 0;
+        _lblSecurityFlags.Foreground = flags.Any(f => f.Contains("⚠")) ? _theme.AccentWarning : _theme.TextSecondary;
+    }
+
+    private void UpdateTransferSettingsSummary()
+    {
+        if (_lblTransferSummary == null) return;
+        var (text, hasWarn) = ServerProtectionHelper.FormatTransferSettingsSummary(
+            _chkUploadBackup?.IsChecked == true, (_txtUploadBackupDir?.Text ?? "").Trim(), (int)(_nudWorkers?.Value ?? 5),
+            _chkSkipSame?.IsChecked == true, _chkFilter?.IsChecked == true, (_txtFilter?.Text ?? "").Trim(),
+            _settings.RemoteOldFileArchiveMode, _engine.IsConfigured ? _engine.ActiveServerContext : null, T);
+        _lblTransferSummary.Text = text;
+        _lblTransferSummary.Foreground = hasWarn ? _theme.AccentDanger : _theme.TextSecondary;
+    }
+
+    private void SetTransferSettingsExpanded(bool expanded, bool persist)
+    {
+        _settings.ExpandTransferSettings = expanded;
+        if (_transferSettingsBorder != null) _transferSettingsBorder.IsVisible = expanded;
+        if (_btnTransferSettingsToggle != null) _btnTransferSettingsToggle.Content = expanded ? T("ui.transfer_settings_hide") : T("ui.transfer_settings_show");
+        if (persist) AppSettingsManager.Save(_settings);
+    }
+
+    private void SetDiffLegendDetailsExpanded(bool expanded, bool persist)
+    {
+        _settings.ExpandDiffLegendDetails = expanded;
+        if (_diffLegendBorder != null) _diffLegendBorder.IsVisible = (_chkDiffHighlight?.IsChecked == true) && expanded;
+        if (_btnDiffLegendToggle != null) _btnDiffLegendToggle.Content = expanded ? T("ui.legend_toggle_hide") : T("ui.legend_toggle_show");
+        if (persist) AppSettingsManager.Save(_settings);
+    }
+
+    private void SetBottomLogCollapsed(bool collapsed, bool persist)
+    {
+        if (_mainVerticalGrid == null || _bottomTabs == null) return;
+        if (collapsed && !_isBottomLogCollapsed && _mainVerticalGrid.RowDefinitions.Count >= 3 && _mainVerticalGrid.RowDefinitions[2].ActualHeight > 60)
+            _savedBottomPanelHeight = Math.Clamp(_mainVerticalGrid.RowDefinitions[2].ActualHeight, 110, 500);
+        _isBottomLogCollapsed = collapsed;
+        _settings.CollapseBottomLogPanel = collapsed;
+        _bottomTabs.IsVisible = !collapsed;
+        if (_bottomRowSplitter != null) _bottomRowSplitter.IsVisible = !collapsed;
+        if (_btnToggleBottomLog != null) _btnToggleBottomLog.Content = collapsed ? T("ui.log_toggle_show") : T("ui.log_toggle_hide");
+        _mainVerticalGrid.RowDefinitions = RowDefinitions.Parse(collapsed ? "*,0,Auto" : $"*,6,{(int)_savedBottomPanelHeight}");
+        if (persist) { _settings.BottomPanelHeight = (int)_savedBottomPanelHeight; AppSettingsManager.Save(_settings); }
+    }
+
+    private void UpdateFailedAlertBadgeUi()
+    {
+        if (_btnFailedAlertBadge == null) return;
+        int cnt = _failedItems.Count;
+        _btnFailedAlertBadge.IsVisible = cnt > 0;
+        if (cnt > 0)
+        {
+            _btnFailedAlertBadge.Content = T("ui.failed_badge_alert", cnt);
+            _theme.StyleButton(_btnFailedAlertBadge, _theme.AccentDanger);
+        }
     }
 
     private void ResetEditSiteProtectionFields()
@@ -3710,29 +3815,27 @@ public sealed class MainWindow : Window
         _editRemoteWorkspaceMode = WorkspaceBoundaryMode.Unrestricted;
         _editRemoteWorkspaceRoot = "";
         _editFilenameCaseSensitivity = FilenameCaseSensitivityMode.Auto;
+        _hasUnsavedSiteProtectionChanges = false;
+        UpdateSiteProtectionButtonLabel();
     }
 
     private FtpBookmark BuildCurrentBookmarkDraftForContext(FtpConnectionInfo info)
     {
-        var rawSel = _cmbBookmarks.SelectedIndex >= 0 && _cmbBookmarks.SelectedIndex < _filteredBookmarks.Count
-            ? _filteredBookmarks[_cmbBookmarks.SelectedIndex]
-            : null;
-        var selBm = rawSel != null && string.Equals((rawSel.Host ?? "").Trim(), (info.Host ?? "").Trim(), StringComparison.OrdinalIgnoreCase)
-            ? rawSel
-            : null;
+        var rawSel = _cmbBookmarks.SelectedIndex >= 0 && _cmbBookmarks.SelectedIndex < _filteredBookmarks.Count ? _filteredBookmarks[_cmbBookmarks.SelectedIndex] : null;
+        var selBm = rawSel != null && string.Equals((rawSel.Host ?? "").Trim(), (info.Host ?? "").Trim(), StringComparison.OrdinalIgnoreCase) ? rawSel : null;
         return new FtpBookmark
         {
             Name = selBm != null && !string.IsNullOrWhiteSpace(selBm.Name) ? selBm.Name.Trim() : info.Host,
             Host = info.Host, Port = info.Port, User = info.User, Encryption = info.Encryption,
             LocalDir = selBm != null && !string.IsNullOrWhiteSpace(selBm.LocalDir) ? selBm.LocalDir : _currentLocalDir,
-            InitialRemoteDir = selBm != null && !string.IsNullOrWhiteSpace(selBm.InitialRemoteDir)
-                ? selBm.InitialRemoteDir : (string.IsNullOrWhiteSpace(_txtRemotePath.Text) ? "/" : _txtRemotePath.Text.Trim()),
+            InitialRemoteDir = selBm != null && !string.IsNullOrWhiteSpace(selBm.InitialRemoteDir) ? selBm.InitialRemoteDir : (string.IsNullOrWhiteSpace(_txtRemotePath.Text) ? "/" : _txtRemotePath.Text.Trim()),
             Environment = _editEnv, AccentColorHex = _editAccentColorHex, ProtectionLevel = _editProtectionLevel,
             RequireUploadBackupOnOverwrite = _editRequireBackupOnOverwrite, EnableSyncBrowsing = _editEnableSyncBrowsing,
             LocalWorkspaceMode = _editLocalWorkspaceMode, AllowedLocalWorkspaceDirs = new List<string>(_editAllowedLocalWorkspaceDirs),
             RemoteWorkspaceMode = _editRemoteWorkspaceMode,
             RemoteWorkspaceRoot = _editRemoteWorkspaceRoot,
-            FilenameCaseSensitivity = _editFilenameCaseSensitivity
+            FilenameCaseSensitivity = _editFilenameCaseSensitivity,
+            WorkspaceRootsExplicitlyConfigured = true
         };
     }
 
@@ -3742,18 +3845,40 @@ public sealed class MainWindow : Window
         if (ctx == null)
         {
             Title = $"FTPDX v{AppVersion}";
+            if (_sessionStripBorder != null) _sessionStripBorder.IsVisible = false;
             _remoteBannerBorder.BorderThickness = new Thickness(0);
             _remoteBannerBorder.BorderBrush = _theme.BorderBrush;
             _lblRemoteBanner.Text = $"{T("pane.remote_title")} {T("pane.remote_sub")}";
             _lblRemoteBanner.Foreground = _theme.TextPrimary;
+            UpdateTransferSettingsSummary();
             return;
         }
         string badge = ServerProtectionHelper.FormatSessionBadgeText(ctx, T);
         Title = $"FTPDX v{AppVersion} — {badge}";
         _lblRemoteBanner.Text = $"{T("pane.remote_title")}  {badge} [{_currentRemotePath}]";
+
+        var stripParts = new List<string> { badge, $"[{ctx.Encryption}]", $"Path: {_currentRemotePath}" };
+        if (ctx.RequireUploadBackupOnOverwrite) stripParts.Add($"🛡 {T("ui.session_backup_required")}");
+        if (_lblSessionStripMain != null) _lblSessionStripMain.Text = string.Join("   |   ", stripParts);
+        if (_sessionStripBorder != null) _sessionStripBorder.IsVisible = true;
+
+        int pendingCount = 0;
+        try { pendingCount = _engine.GetPendingRecoveryEntries().Count; } catch { }
+        if (_btnSessionPendingRecovery != null)
+        {
+            _btnSessionPendingRecovery.IsVisible = pendingCount > 0;
+            if (pendingCount > 0)
+            {
+                _btnSessionPendingRecovery.Content = T("ui.session_pending_recovery", pendingCount);
+                _theme.StyleButton(_btnSessionPendingRecovery, _theme.AccentWarning);
+            }
+        }
+
         if (ServerProtectionHelper.IsValidHexColor(ctx.AccentColorHex))
         {
             var accent = new SolidColorBrush(Color.Parse(ctx.AccentColorHex));
+            if (_sessionStripBorder != null) _sessionStripBorder.BorderBrush = accent;
+            if (_lblSessionStripMain != null) _lblSessionStripMain.Foreground = accent;
             _remoteBannerBorder.BorderThickness = new Thickness(5, 0, 0, 0);
             _remoteBannerBorder.BorderBrush = accent;
             _lblConnBadge.Text = $"● {badge}";
@@ -3762,17 +3887,44 @@ public sealed class MainWindow : Window
         }
         else
         {
+            if (_sessionStripBorder != null) _sessionStripBorder.BorderBrush = _theme.AccentSuccess;
+            if (_lblSessionStripMain != null) _lblSessionStripMain.Foreground = _theme.TextPrimary;
             _remoteBannerBorder.BorderThickness = new Thickness(0);
             _remoteBannerBorder.BorderBrush = _theme.BorderBrush;
             _lblConnBadge.Text = T("conn.connected") + $" ({ctx.DisplayName})";
             _lblConnBadge.Foreground = _theme.AccentSuccess;
             _lblRemoteBanner.Foreground = _theme.TextPrimary;
         }
+        UpdateTransferSettingsSummary();
     }
 
     private void RefreshDiffLegendUi()
     {
+        if (_lblDiffCompactSummary != null)
+        {
+            if (_chkDiffHighlight?.IsChecked != true) { _lblDiffCompactSummary.Text = ""; _lblDiffCompactSummary.IsVisible = false; }
+            else if (!_engine.IsConfigured) { _lblDiffCompactSummary.Text = T("diff.not_connected"); _lblDiffCompactSummary.Foreground = _theme.TextSecondary; _lblDiffCompactSummary.IsVisible = true; }
+            else if (_syncOutOfSync) { _lblDiffCompactSummary.Text = T("diff.paused_sync_mismatch"); _lblDiffCompactSummary.Foreground = _theme.AccentWarning; _lblDiffCompactSummary.IsVisible = true; }
+            else
+            {
+                var s = _currentDiffResult.Summary;
+                var caseRes = DirectoryDiffEngine.ResolveCaseSensitivityDetailed(
+                    _engine.ActiveServerContext?.FilenameCaseSensitivity ?? FilenameCaseSensitivityMode.Auto,
+                    _engine.ActiveConnectionInfo, _engine.ActiveServerSystemType);
+                string caseBadge = T(caseRes.CaseSensitive ? "diff.case_badge_sensitive" : "diff.case_badge_insensitive")
+                    + (caseRes.IsEstimated ? T("diff.case_badge_estimated_suffix") : "");
+                int updatedCnt = s.SizeDifferentCount + s.ModifiedDifferentCount + s.TypeMismatchCount;
+                string compact = $"[+L] {s.LocalOnlyCount}  [+R] {s.RemoteOnlyCount}  [≠] {updatedCnt}  [=] {s.MatchCount}";
+                if (s.IncomparableCount > 0) compact += $"  [?] {s.IncomparableCount}";
+                compact += $"  |  {caseBadge}";
+                _lblDiffCompactSummary.Text = compact;
+                _lblDiffCompactSummary.Foreground = (caseRes.IsEstimated || s.IncomparableCount > 0) ? _theme.AccentWarning : _theme.TextSecondary;
+                _lblDiffCompactSummary.IsVisible = true;
+            }
+        }
+
         if (_diffLegendPanel == null) return;
+        if (_diffLegendBorder != null) _diffLegendBorder.IsVisible = (_chkDiffHighlight?.IsChecked == true) && _settings.ExpandDiffLegendDetails;
         _diffLegendPanel.Children.Clear();
         _diffLegendPanel.Children.Add(new TextBlock { Text = T("diff.legend_title"), FontSize = 11, Foreground = _theme.TextSecondary, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 6, 0) });
         if (!_engine.IsConfigured) { _diffLegendPanel.Children.Add(new TextBlock { Text = T("diff.not_connected"), FontSize = 11, Foreground = _theme.TextSecondary }); return; }
@@ -3785,19 +3937,16 @@ public sealed class MainWindow : Window
             var bg = !string.IsNullOrEmpty(style.BackgroundHex) ? new SolidColorBrush(Color.Parse(style.BackgroundHex)) : _theme.BgPanel;
             _diffLegendPanel.Children.Add(new Border { Background = bg, CornerRadius = new CornerRadius(3), Padding = new Thickness(5, 1), Margin = new Thickness(0, 0, 5, 0), Child = new TextBlock { Text = $"{style.BadgeText} {T(style.LabelKey)}", FontSize = 11, Foreground = fg } });
         }
-        var caseRes = DirectoryDiffEngine.ResolveCaseSensitivityDetailed(
+        var caseRes2 = DirectoryDiffEngine.ResolveCaseSensitivityDetailed(
             _engine.ActiveServerContext?.FilenameCaseSensitivity ?? FilenameCaseSensitivityMode.Auto,
-            _engine.ActiveConnectionInfo,
-            _engine.ActiveServerSystemType);
-        string caseBadge = T(caseRes.CaseSensitive ? "diff.case_badge_sensitive" : "diff.case_badge_insensitive")
-            + (caseRes.IsEstimated ? T("diff.case_badge_estimated_suffix") : "");
+            _engine.ActiveConnectionInfo, _engine.ActiveServerSystemType);
+        string caseBadge2 = T(caseRes2.CaseSensitive ? "diff.case_badge_sensitive" : "diff.case_badge_insensitive")
+            + (caseRes2.IsEstimated ? T("diff.case_badge_estimated_suffix") : "");
         _diffLegendPanel.Children.Add(new TextBlock
         {
-            Text = $"| {caseBadge}",
-            FontSize = 11,
-            Foreground = caseRes.IsEstimated ? _theme.AccentWarning : _theme.TextSecondary,
-            VerticalAlignment = VerticalAlignment.Center,
-            Margin = new Thickness(6, 0, 0, 0)
+            Text = $"| {caseBadge2}", FontSize = 11,
+            Foreground = caseRes2.IsEstimated ? _theme.AccentWarning : _theme.TextSecondary,
+            VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(6, 0, 0, 0)
         });
     }
 
@@ -3971,16 +4120,20 @@ public sealed class MainWindow : Window
         if (_engine.IsConfigured || IsAnyOperationBusy) return;
         string bmLabel = _cmbBookmarks.SelectedIndex >= 0 && _cmbBookmarks.SelectedIndex < _filteredBookmarks.Count
             ? _filteredBookmarks[_cmbBookmarks.SelectedIndex].Name : ((_txtHost.Text ?? "").Trim() is { Length: > 0 } h ? h : "(New Bookmark)");
+        bool isS3 = GetSelectedProtocol().IsS3();
         var cur = new DesktopDialogs.SiteProtectionDialogResult(_editEnv, _editAccentColorHex, _editProtectionLevel, _editRequireBackupOnOverwrite, _editEnableSyncBrowsing, _editLocalWorkspaceMode, new List<string>(_editAllowedLocalWorkspaceDirs), _editRemoteWorkspaceMode, _editRemoteWorkspaceRoot, _editFilenameCaseSensitivity);
         string curRem = string.IsNullOrWhiteSpace(_txtRemotePath.Text) ? "/" : _txtRemotePath.Text.Trim();
-        var updated = await DesktopDialogs.ShowSiteProtectionDialogAsync(this, bmLabel, _currentLocalDir, curRem, cur, _theme);
+        var updated = await DesktopDialogs.ShowSiteProtectionDialogAsync(this, bmLabel, _currentLocalDir, curRem, cur, _theme, isAmazonS3: isS3);
         if (updated == null) return;
         _editEnv = updated.Environment; _editAccentColorHex = updated.AccentColorHex; _editProtectionLevel = updated.ProtectionLevel;
         _editRequireBackupOnOverwrite = updated.RequireUploadBackupOnOverwrite; _editEnableSyncBrowsing = updated.EnableSyncBrowsing;
         _editLocalWorkspaceMode = updated.LocalWorkspaceMode; _editAllowedLocalWorkspaceDirs = new List<string>(updated.AllowedLocalWorkspaceDirs);
         _editRemoteWorkspaceMode = updated.RemoteWorkspaceMode;
         _editRemoteWorkspaceRoot = updated.RemoteWorkspaceRoot;
-        _editFilenameCaseSensitivity = updated.FilenameCaseSensitivity;
+        _editFilenameCaseSensitivity = isS3 ? FilenameCaseSensitivityMode.CaseSensitive : updated.FilenameCaseSensitivity;
+        _hasUnsavedSiteProtectionChanges = !updated.SaveBookmarkImmediately;
+        UpdateSiteProtectionButtonLabel();
+        if (updated.SaveBookmarkImmediately) await SaveCurrentBookmarkAsync();
     }
 }
 

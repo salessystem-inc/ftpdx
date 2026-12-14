@@ -32,6 +32,11 @@ public class AppSettings
     public bool ShowHiddenFiles { get; set; } = true;
     public bool EnableDiffHighlight { get; set; } = false;
     public bool ClearSearchOnDirectoryChange { get; set; } = true;
+    // v1.4.0: UI/UX レイアウト状態の保持
+    public bool ExpandTransferSettings { get; set; } = false;
+    public bool CollapseBottomLogPanel { get; set; } = false;
+    public bool ExpandDiffLegendDetails { get; set; } = false;
+    public int BottomPanelHeight { get; set; } = 190;
 }
 
 public static class AppSettingsManager
@@ -96,6 +101,7 @@ public static class AppSettingsManager
             {
                 loaded.AcknowledgedRemoteArchiveScopes = new List<string>();
             }
+            loaded.BottomPanelHeight = Math.Clamp(loaded.BottomPanelHeight <= 0 ? 190 : loaded.BottomPanelHeight, 100, 600);
             return loaded;
         }
         catch

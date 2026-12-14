@@ -13840,5 +13840,244 @@ public sealed class PlatformServicesTests : IDisposable
         Assert.Equal(FileDiffStatus.SizeAndTimeMatch, diffWinSftp.ByKey["Index.php"].Status);
         Assert.False(diffWinSftp.Summary.IsCaseSensitivityEstimated);
     }
+
+    [Fact]
+    public async Task ReconcileBackupSummaryWithLiveFilesAsync_DetectsManifestMismatchWhenDiskEntryContradictsIntactMemoryFile()
+    {
+        // P2-01 (v1.4.0):
+        string snapDir = Path.Combine(_tempRoot, "v140_p201_manifest_mismatch");
+        string filesDir = Path.Combine(snapDir, "files");
+        Directory.CreateDirectory(filesDir);
+        string fMain = Path.Combine(filesDir, "index.php");
+        File.WriteAllText(fMain, "INTACT_FILE_16B!", new UTF8Encoding(false));
+        string realSha = FtpTransferEngine.ComputeFileSha256Strict(fMain);
+
+        string manifestPath = Path.Combine(snapDir, "manifest.json");
+        string wrongSha = new string('0', 64);
+        string mismatchJson = "{\"entries\":[{\"remotePath\":\"/index.php\",\"relativeBackupPath\":\"files/index.php\",\"remoteSize\":16,\"sha256\":\"" + wrongSha + "\"}]}";
+        File.WriteAllText(manifestPath, mismatchJson, new UTF8Encoding(false));
+
+        var memSnaps = new System.Collections.Concurrent.ConcurrentDictionary<string, BackupFileSnapshot>(StringComparer.Ordinal);
+        memSnaps["/index.php"] = new BackupFileSnapshot("/index.php", true, 16, DateTime.UtcNow, fMain, "files/index.php", realSha, false);
+
+        var sum = new UploadBackupSummary(true, snapDir, 1, 1, 0, 0, 16, false, false, false, null, memSnaps, manifestPath, filesDir);
+        var rec = await FtpTransferEngine.ReconcileBackupSummaryWithLiveFilesAsync(sum, CancellationToken.None);
+
+        Assert.NotNull(rec);
+        Assert.Equal(BackupReconciliationStatus.ManifestMismatch, rec!.ReconciliationStatus);
+        Assert.Equal(1, rec.BackedUpCount);
+        Assert.Equal(0, rec.CorruptedOrMissingCount);
+        Assert.Equal(1, rec.MismatchedManifestEntryCount);
+        Assert.False(string.IsNullOrWhiteSpace(rec.ReconciliationNote));
+    }
+
+    [Fact]
+    public void BookmarkWorkspaceMigration_LocksProtectedRootsIndependentlyOfSubsequentInitialFolderEdits()
+    {
+        // P2-02 (v1.4.0):
+        string dir = Path.Combine(_tempRoot, "v140_p202_migration");
+        string origLocal = Path.Combine(dir, "OrigProject");
+        string otherLocal = Path.Combine(dir, "OtherProject");
+        Directory.CreateDirectory(origLocal);
+        Directory.CreateDirectory(otherLocal);
+        string origFile = Path.Combine(origLocal, "index.html");
+        string otherFile = Path.Combine(otherLocal, "wrong.html");
+        File.WriteAllText(origFile, "OK");
+        File.WriteAllText(otherFile, "WRONG");
+
+        string? prevOverride = BookmarkManager.DirectoryOverride;
+        BookmarkManager.DirectoryOverride = dir;
+        try
+        {
+            string legacyJson = "[{\"Name\":\"LegacyProtected\",\"Host\":\"prod.example.jp\",\"Port\":22,\"User\":\"deploy\"," +
+                "\"LocalDir\":" + System.Text.Json.JsonSerializer.Serialize(origLocal) + "," +
+                "\"InitialRemoteDir\":\"/httpdocs\"," +
+                "\"LocalWorkspaceMode\":\"Block\",\"RemoteWorkspaceMode\":\"Block\"}]";
+            File.WriteAllText(BookmarkManager.FilePath, legacyJson, new UTF8Encoding(false));
+
+            var loaded = BookmarkManager.Load();
+            Assert.Single(loaded);
+            var bm = loaded[0];
+            Assert.True(bm.WorkspaceRootsExplicitlyConfigured);
+            Assert.Contains(origLocal, bm.AllowedLocalWorkspaceDirs);
+            Assert.Equal("/httpdocs", bm.RemoteWorkspaceRoot);
+
+            bm.LocalDir = otherLocal;
+            bm.InitialRemoteDir = "/admin";
+
+            var conn = new FtpConnectionInfo(bm.Host, bm.Port, bm.User, "pw", EncryptionOption.Sftp);
+            var ctx = ServerProtectionHelper.BuildActiveServerContext("s-mig", conn, bm);
+
+            Assert.True(ServerProtectionHelper.ValidateWorkspacePaths(ctx, new[] { origFile }, "/httpdocs/sub").IsAllowed);
+            Assert.True(ServerProtectionHelper.ValidateWorkspacePaths(ctx, new[] { otherFile }, "/httpdocs").IsBlocked);
+            Assert.True(ServerProtectionHelper.ValidateWorkspacePaths(ctx, new[] { origFile }, "/admin").IsBlocked);
+        }
+        finally
+        {
+            BookmarkManager.DirectoryOverride = prevOverride;
+        }
+    }
+
+    [Fact]
+    public void DirectoryDiffEngine_AmazonS3AlwaysEnforcesCaseSensitiveComparisonEvenWhenBookmarkRequestsCaseInsensitive()
+    {
+        // P2-03 (v1.4.0):
+        var s3Conn = new FtpConnectionInfo("s3.amazonaws.com", 443, "key", "secret", EncryptionOption.AmazonS3, S3Bucket: "prod-bucket");
+        var res = DirectoryDiffEngine.ResolveCaseSensitivityDetailed(FilenameCaseSensitivityMode.CaseInsensitive, s3Conn);
+        Assert.True(res.CaseSensitive);
+        Assert.False(res.IsEstimated);
+        Assert.Equal("s3_always_case_sensitive", res.ReasonCode);
+
+        DateTime ts = new DateTime(2026, 12, 14, 12, 0, 0, DateTimeKind.Utc);
+        var diff = DirectoryDiffEngine.Compare(
+            new[] { new DiffEntryInput("Index.php", "/l/Index.php", false, false, 2048, ts, true) },
+            new[] { new DiffEntryInput("index.php", "/r/index.php", false, false, 2048, ts, true) },
+            caseSensitive: res.CaseSensitive,
+            isCaseSensitivityEstimated: res.IsEstimated);
+        Assert.Equal(FileDiffStatus.LocalOnly, diff.ByKey["Index.php"].Status);
+        Assert.Equal(FileDiffStatus.RemoteOnly, diff.ByKey["index.php"].Status);
+        Assert.Equal(0, diff.Summary.MatchCount);
+    }
+
+    [Fact]
+    public void ServerProtectionHelper_FormatTransferSettingsSummaryReflectsBackupConflictsFiltersWorkersAndArchiveMode()
+    {
+        // v1.4.0 UI/UX:
+        var conn = new FtpConnectionInfo("prod.example.jp", 22, "deploy", "pw", EncryptionOption.Sftp);
+        var prodReqBkCtx = ServerProtectionHelper.BuildActiveServerContext("s1", conn, new FtpBookmark
+        {
+            Name = "Prod", Host = conn.Host, RequireUploadBackupOnOverwrite = true
+        });
+
+        var (warnText, hasWarn) = ServerProtectionHelper.FormatTransferSettingsSummary(
+            uploadBackupEnabled: false, uploadBackupDir: "", workers: 5, skipSameSize: true,
+            folderFilterEnabled: true, filterFolders: "css/js", archiveMode: RemoteOldFileArchiveMode.MoveToTrashDir,
+            activeCtx: prodReqBkCtx, LocalizationManager.T);
+        Assert.True(hasWarn);
+        Assert.Contains("5", warnText);
+        Assert.Contains("css/js", warnText);
+
+        var (okText, okWarn) = ServerProtectionHelper.FormatTransferSettingsSummary(
+            uploadBackupEnabled: true, uploadBackupDir: _tempRoot, workers: 8, skipSameSize: false,
+            folderFilterEnabled: false, filterFolders: "", archiveMode: RemoteOldFileArchiveMode.Off,
+            activeCtx: prodReqBkCtx, LocalizationManager.T);
+        Assert.False(okWarn);
+        Assert.Contains("8", okText);
+    }
+
+    [Fact]
+    public void AppSettings_PersistsAndRestoresV140UiLayoutStatesWithLegacyBackwardCompatibility()
+    {
+        // v1.4.0 UI/UX:
+        string legacyJson = "{\"SettingsVersion\":3,\"ThemeName\":\"Dark\",\"LanguageCode\":\"en\",\"EnableUploadBackup\":true,\"UploadBackupDir\":\"/tmp/bk\"}";
+        var parsedLegacy = System.Text.Json.JsonSerializer.Deserialize<AppSettings>(legacyJson);
+        Assert.NotNull(parsedLegacy);
+        Assert.True(parsedLegacy!.EnableUploadBackup);
+        Assert.Equal("/tmp/bk", parsedLegacy.UploadBackupDir);
+        Assert.False(parsedLegacy.ExpandTransferSettings);
+        Assert.False(parsedLegacy.CollapseBottomLogPanel);
+        Assert.False(parsedLegacy.ExpandDiffLegendDetails);
+        Assert.Equal(190, parsedLegacy.BottomPanelHeight);
+
+        parsedLegacy.ExpandTransferSettings = true;
+        parsedLegacy.CollapseBottomLogPanel = true;
+        parsedLegacy.ExpandDiffLegendDetails = true;
+        parsedLegacy.BottomPanelHeight = 240;
+        string saved = System.Text.Json.JsonSerializer.Serialize(parsedLegacy);
+        var restored = System.Text.Json.JsonSerializer.Deserialize<AppSettings>(saved);
+        Assert.NotNull(restored);
+        Assert.True(restored!.ExpandTransferSettings);
+        Assert.True(restored.CollapseBottomLogPanel);
+        Assert.True(restored.ExpandDiffLegendDetails);
+        Assert.Equal(240, restored.BottomPanelHeight);
+    }
+
+    [Fact]
+    public async Task ReconcileBackupSummaryWithLiveFilesAsync_DetectsManifestRelativePathMismatchWhenMemoryFileIntact()
+    {
+        // P2-01 (v1.4.1): Disk manifest points to a non-existent relativeBackupPath while memory snapshot's physical file IS intact -> ManifestMismatch!
+        string snapDir = Path.Combine(_tempRoot, "v141_p201_path_mismatch");
+        string filesDir = Path.Combine(snapDir, "files");
+        Directory.CreateDirectory(filesDir);
+        string fMain = Path.Combine(filesDir, "style.css");
+        File.WriteAllText(fMain, "CSS_CONTENT_16B!", new UTF8Encoding(false));
+        string realSha = FtpTransferEngine.ComputeFileSha256Strict(fMain);
+
+        string manifestPath = Path.Combine(snapDir, "manifest.json");
+        string wrongPathJson = "{\"entries\":[{\"remotePath\":\"/style.css\",\"relativeBackupPath\":\"files/wrong_name.css\",\"remoteSize\":16,\"sha256\":\"" + realSha + "\"}]}";
+        File.WriteAllText(manifestPath, wrongPathJson, new UTF8Encoding(false));
+
+        var memSnaps = new System.Collections.Concurrent.ConcurrentDictionary<string, BackupFileSnapshot>(StringComparer.Ordinal);
+        memSnaps["/style.css"] = new BackupFileSnapshot("/style.css", true, 16, DateTime.UtcNow, fMain, "files/style.css", realSha, false);
+
+        var sum = new UploadBackupSummary(true, snapDir, 1, 1, 0, 0, 16, false, false, false, null, memSnaps, manifestPath, filesDir);
+        var rec = await FtpTransferEngine.ReconcileBackupSummaryWithLiveFilesAsync(sum, CancellationToken.None);
+
+        Assert.NotNull(rec);
+        Assert.Equal(BackupReconciliationStatus.ManifestMismatch, rec!.ReconciliationStatus);
+        Assert.Equal(1, rec.BackedUpCount);
+        Assert.Equal(1, rec.MismatchedManifestEntryCount);
+    }
+
+    [Fact]
+    public void BookmarkManager_SubsequentNormalSavePreservesExplicitWorkspaceRootsWithoutReImportingLegacyLocalDir()
+    {
+        // P2-02 (v1.4.1): End-to-end persistence via UpsertAtomic & Load verifies migrated protected roots survive normal bookmark saves
+        string dir = Path.Combine(_tempRoot, "v141_p202_upsert");
+        string origLocal = Path.Combine(dir, "SiteOrig");
+        string newLocal = Path.Combine(dir, "SiteOther");
+        Directory.CreateDirectory(origLocal); Directory.CreateDirectory(newLocal);
+        string origFile = Path.Combine(origLocal, "a.html");
+        string newFile = Path.Combine(newLocal, "b.html");
+        File.WriteAllText(origFile, "A"); File.WriteAllText(newFile, "B");
+
+        string? prevOverride = BookmarkManager.DirectoryOverride;
+        BookmarkManager.DirectoryOverride = dir;
+        try
+        {
+            string legacyJson = "[{\"Name\":\"ProdSite\",\"Host\":\"prod.example.jp\",\"Port\":22,\"User\":\"deploy\"," +
+                "\"LocalDir\":" + System.Text.Json.JsonSerializer.Serialize(origLocal) + "," +
+                "\"InitialRemoteDir\":\"/www/prod\",\"LocalWorkspaceMode\":\"Block\",\"RemoteWorkspaceMode\":\"Block\"}]";
+            File.WriteAllText(BookmarkManager.FilePath, legacyJson, new UTF8Encoding(false));
+
+            var firstLoad = BookmarkManager.Load();
+            Assert.Single(firstLoad);
+            var edited = firstLoad[0];
+            edited.LocalDir = newLocal;
+            edited.InitialRemoteDir = "/www/other";
+            BookmarkManager.UpsertAtomic(edited);
+
+            var secondLoad = BookmarkManager.Load();
+            Assert.Single(secondLoad);
+            var persisted = secondLoad[0];
+            Assert.True(persisted.WorkspaceRootsExplicitlyConfigured);
+            Assert.Equal("/www/prod", persisted.RemoteWorkspaceRoot);
+            Assert.Contains(origLocal, persisted.AllowedLocalWorkspaceDirs);
+            Assert.DoesNotContain(newLocal, persisted.AllowedLocalWorkspaceDirs);
+
+            var conn = new FtpConnectionInfo(persisted.Host, persisted.Port, persisted.User, "pw", EncryptionOption.Sftp);
+            var ctx = ServerProtectionHelper.BuildActiveServerContext("s-rt", conn, persisted);
+            Assert.True(ServerProtectionHelper.ValidateWorkspacePaths(ctx, new[] { origFile }, "/www/prod/sub").IsAllowed);
+            Assert.True(ServerProtectionHelper.ValidateWorkspacePaths(ctx, new[] { newFile }, "/www/prod").IsBlocked);
+            Assert.True(ServerProtectionHelper.ValidateWorkspacePaths(ctx, new[] { origFile }, "/www/other").IsBlocked);
+        }
+        finally
+        {
+            BookmarkManager.DirectoryOverride = prevOverride;
+        }
+    }
+
+    [Fact]
+    public void ServerProtectionHelper_FormatTransferSettingsSummaryShowsArchiveModesAndMissingDirWarning()
+    {
+        // v1.4.1 UI/UX: Backup ON with empty dir triggers HasCriticalWarning; Rename archive & long filter truncation formatted cleanly
+        var (text1, warn1) = ServerProtectionHelper.FormatTransferSettingsSummary(
+            uploadBackupEnabled: true, uploadBackupDir: "", workers: 4, skipSameSize: true,
+            folderFilterEnabled: true, filterFolders: "very_long_folder_name_0123456789_abc",
+            archiveMode: RemoteOldFileArchiveMode.RenameInPlace, activeCtx: null, LocalizationManager.T);
+        Assert.True(warn1);
+        Assert.Contains("4", text1);
+        Assert.Contains("…", text1);
+    }
 }
 

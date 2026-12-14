@@ -90,6 +90,8 @@ public class FtpBookmark
     public string RemoteWorkspaceRoot { get; set; } = "";
     // P2-03 (v1.3.3): 差分比較時のファイル名大文字・小文字比較ルール（既定: Auto）
     public FilenameCaseSensitivityMode FilenameCaseSensitivity { get; set; } = FilenameCaseSensitivityMode.Auto;
+    // P2-02 (v1.4.0): 移行済み・明示設定済みの保護範囲を初期フォルダ変更から完全独立させるフラグ
+    public bool WorkspaceRootsExplicitlyConfigured { get; set; } = false;
 
     [JsonIgnore]
     public string Password
@@ -200,6 +202,22 @@ public static class BookmarkManager
                     .Select(d => d.Trim())
                     .Distinct(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal)
                     .ToList();
+                if (!b.WorkspaceRootsExplicitlyConfigured)
+                {
+                    if (b.LocalWorkspaceMode != WorkspaceBoundaryMode.Unrestricted && !string.IsNullOrWhiteSpace(b.LocalDir))
+                    {
+                        string legacyLocal = b.LocalDir.Trim();
+                        var cmp = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+                        if (!b.AllowedLocalWorkspaceDirs.Any(d => string.Equals(d, legacyLocal, cmp)))
+                            b.AllowedLocalWorkspaceDirs.Insert(0, legacyLocal);
+                    }
+                    if (b.RemoteWorkspaceMode != WorkspaceBoundaryMode.Unrestricted && string.IsNullOrWhiteSpace(b.RemoteWorkspaceRoot))
+                    {
+                        string normInit = FtpTransferEngine.NormalizeRemotePath(b.InitialRemoteDir);
+                        if (normInit != "/") b.RemoteWorkspaceRoot = normInit;
+                    }
+                    b.WorkspaceRootsExplicitlyConfigured = true;
+                }
                 cleaned.Add(b);
             }
             result = cleaned;
@@ -311,7 +329,8 @@ public static class BookmarkManager
             AllowedLocalWorkspaceDirs = src.AllowedLocalWorkspaceDirs != null ? new List<string>(src.AllowedLocalWorkspaceDirs) : new List<string>(),
             RemoteWorkspaceMode = src.RemoteWorkspaceMode,
             RemoteWorkspaceRoot = src.RemoteWorkspaceRoot ?? "",
-            FilenameCaseSensitivity = src.FilenameCaseSensitivity
+            FilenameCaseSensitivity = src.FilenameCaseSensitivity,
+            WorkspaceRootsExplicitlyConfigured = src.WorkspaceRootsExplicitlyConfigured
         };
 
     private static string AllocateUniqueImportedName(string baseName, IReadOnlyCollection<FtpBookmark> currentList, HashSet<string> reservedNames)

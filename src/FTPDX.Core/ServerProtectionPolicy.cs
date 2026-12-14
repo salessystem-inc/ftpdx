@@ -164,6 +164,41 @@ public static class ServerProtectionHelper
         return string.Join(" ", parts);
     }
 
+    public static (string SummaryText, bool HasCriticalWarning) FormatTransferSettingsSummary(
+        bool uploadBackupEnabled,
+        string? uploadBackupDir,
+        int workers,
+        bool skipSameSize,
+        bool folderFilterEnabled,
+        string? filterFolders,
+        RemoteOldFileArchiveMode archiveMode,
+        ActiveServerContext? activeCtx,
+        Func<string, string> t)
+    {
+        bool backupValid = uploadBackupEnabled && !string.IsNullOrWhiteSpace(uploadBackupDir);
+        bool backupConflict = activeCtx?.RequireUploadBackupOnOverwrite == true && !backupValid;
+
+        var parts = new List<string>();
+        if (backupConflict) parts.Add(t("ui.summary_backup_required_warn"));
+        else if (uploadBackupEnabled) parts.Add(string.IsNullOrWhiteSpace(uploadBackupDir) ? t("ui.summary_backup_no_dir") : t("ui.summary_backup_on"));
+        else parts.Add(t("ui.summary_backup_off"));
+
+        parts.Add(t("ui.summary_workers", workers));
+        parts.Add(t(skipSameSize ? "ui.summary_skip_same_on" : "ui.summary_skip_same_off"));
+
+        if (folderFilterEnabled)
+        {
+            string flt = string.IsNullOrWhiteSpace(filterFolders) ? "*" : filterFolders.Trim();
+            if (flt.Length > 24) flt = flt[..23] + "…";
+            parts.Add(t("ui.summary_filter_on", flt));
+        }
+
+        if (archiveMode == RemoteOldFileArchiveMode.RenameInPlace) parts.Add(t("ui.summary_archive_rename"));
+        else if (archiveMode == RemoteOldFileArchiveMode.MoveToTrashDir) parts.Add(t("ui.summary_archive_trash"));
+
+        return (string.Join("  |  ", parts), backupConflict || (uploadBackupEnabled && string.IsNullOrWhiteSpace(uploadBackupDir)));
+    }
+
     public static string FormatCompactSessionTag(ActiveServerContext? ctx, Func<string, string> t)
     {
         if (ctx == null) return "";
@@ -184,10 +219,14 @@ public static class ServerProtectionHelper
         var remoteWsMode = bookmark != null && Enum.IsDefined(typeof(WorkspaceBoundaryMode), bookmark.RemoteWorkspaceMode)
             ? bookmark.RemoteWorkspaceMode : WorkspaceBoundaryMode.Unrestricted;
 
+        // P2-02 (v1.4.0): 移行済み・明示設定済みブックマークでは AllowedLocalWorkspaceDirs / RemoteWorkspaceRoot のみを保護範囲とする
         var localRoots = new List<string>();
         if (bookmark != null)
         {
-            if (!string.IsNullOrWhiteSpace(bookmark.LocalDir)) localRoots.Add(bookmark.LocalDir.Trim());
+            if (!bookmark.WorkspaceRootsExplicitlyConfigured && !string.IsNullOrWhiteSpace(bookmark.LocalDir))
+            {
+                localRoots.Add(bookmark.LocalDir.Trim());
+            }
             if (bookmark.AllowedLocalWorkspaceDirs != null)
             {
                 foreach (var dir in bookmark.AllowedLocalWorkspaceDirs)
@@ -202,7 +241,6 @@ public static class ServerProtectionHelper
             }
         }
 
-        // P2-02 (v1.3.3): リモート起点フォルダの「未設定 ("")」と「明示的なルート許可 ("/")」を厳密区別する。
         string remoteRoot = "";
         if (bookmark != null)
         {
@@ -210,13 +248,10 @@ public static class ServerProtectionHelper
             {
                 remoteRoot = FtpTransferEngine.NormalizeRemotePath(bookmark.RemoteWorkspaceRoot);
             }
-            else if (!string.IsNullOrWhiteSpace(bookmark.InitialRemoteDir))
+            else if (!bookmark.WorkspaceRootsExplicitlyConfigured && !string.IsNullOrWhiteSpace(bookmark.InitialRemoteDir))
             {
                 string normInit = FtpTransferEngine.NormalizeRemotePath(bookmark.InitialRemoteDir);
-                if (normInit != "/")
-                {
-                    remoteRoot = normInit;
-                }
+                if (normInit != "/") remoteRoot = normInit;
             }
         }
         var filenameCaseMode = bookmark != null && Enum.IsDefined(typeof(FilenameCaseSensitivityMode), bookmark.FilenameCaseSensitivity)

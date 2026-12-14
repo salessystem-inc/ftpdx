@@ -15,7 +15,7 @@ namespace FTPDX;
 
 public class MainForm : Form
 {
-    private const string AppVersion = "v1.3.3";
+    private const string AppVersion = "v1.4.1";
 
     private readonly FtpTransferEngine _engine = new();
     private CancellationTokenSource? _transferCts;
@@ -145,9 +145,6 @@ public class MainForm : Form
     };
     private readonly Label _lblBookmarkCount = new() { Text = "", AutoSize = true, Anchor = AnchorStyles.Left, Margin = new Padding(2, 4, 4, 4) };
     private readonly Button _btnSaveBookmark;
-    private readonly Button _btnDeleteBookmark;
-    private readonly Button _btnImportIni;
-    private readonly Button _btnExportIni;
     private Label _lblHost = null!;
     private readonly TextBox _txtHost = new() { Width = 195, Anchor = AnchorStyles.Left };
     private Label _lblPort = null!;
@@ -272,6 +269,30 @@ public class MainForm : Form
     private WorkspaceBoundaryMode _editRemoteWorkspaceMode = WorkspaceBoundaryMode.Unrestricted;
     private string _editRemoteWorkspaceRoot = "";
     private FilenameCaseSensitivityMode _editFilenameCaseSensitivity = FilenameCaseSensitivityMode.Auto;
+    private bool _hasUnsavedSiteProtectionChanges = false;
+
+    private readonly Button _btnBookmarkManage;
+    private readonly ContextMenuStrip _bmManageMenu = new();
+    private ToolStripMenuItem _miBmManageDelete = null!;
+    private ToolStripMenuItem _miBmManageImport = null!;
+    private ToolStripMenuItem _miBmManageExport = null!;
+    private readonly Label _lblSecurityFlags = new() { AutoSize = true, Margin = new Padding(6, 5, 4, 4) };
+    private Panel _sessionStripHost = null!;
+    private Panel _sessionStripAccent = null!;
+    private FlowLayoutPanel _sessionStripPanel = null!;
+    private Label _lblSessionStripMain = null!;
+    private Button _btnSessionPendingRecovery = null!;
+    private readonly Button _btnTransferSettingsToggle;
+    private Label _lblTransferSummary = null!;
+    private FlowLayoutPanel _transferSettingsPanel = null!;
+    private readonly Button _btnDiffLegendToggle;
+    private Label _lblDiffCompactSummary = null!;
+    private readonly Button _btnToggleBottomLog;
+    private readonly Button _btnFailedAlertBadge;
+    private ToolStripMenuItem _miViewTransferSettings = null!;
+    private ToolStripMenuItem _miViewBottomLog = null!;
+    private bool _isBottomLogCollapsed = false;
+    private int _savedBottomPanelHeight = 190;
     private readonly Button _btnRemoteUp;
     private readonly Button _btnRemoteRefresh;
     private readonly Button _btnRemoteNewDir;
@@ -355,9 +376,6 @@ public class MainForm : Form
 
         // DPI・フォントに完全追従する AutoSize ボタン群を初期化（文字切れを構造的に防止）
         _btnSaveBookmark = CreateButton(T("bar.save"));
-        _btnDeleteBookmark = CreateButton(T("bar.delete"));
-        _btnImportIni = CreateButton(T("bar.import_ini"), padH: 8);
-        _btnExportIni = CreateButton(T("bar.export_ini"), padH: 8);
         _btnTogglePass = CreateButton(T("bar.pass_show"));
         _btnConnect = CreateButton(T("bar.connect"), bold: true);
         _btnDisconnect = CreateButton(T("bar.disconnect"));
@@ -405,8 +423,16 @@ public class MainForm : Form
         _btnLocalSearchClear = CreateButton("×", padH: 5);
         _btnRemoteSearchClear = CreateButton("×", padH: 5);
         _btnSiteProtection = CreateButton(T("action.site_protection"), padH: 7);
+        _btnBookmarkManage = CreateButton(T("ui.bm_manage"), padH: 8);
+        _btnTransferSettingsToggle = CreateButton(T("ui.transfer_settings_show"), padH: 8);
+        _btnDiffLegendToggle = CreateButton(T("ui.legend_toggle_show"), padH: 7);
+        _btnToggleBottomLog = CreateButton(T("ui.log_toggle_hide"), padH: 7);
+        _btnFailedAlertBadge = CreateButton("", bold: true, padH: 7);
+        _btnFailedAlertBadge.Visible = false;
         _chkDiffHighlight.Checked = _settings.EnableDiffHighlight;
         _chkShowHidden.Checked = _settings.ShowHiddenFiles;
+        _isBottomLogCollapsed = _settings.CollapseBottomLogPanel;
+        _savedBottomPanelHeight = Math.Clamp(_settings.BottomPanelHeight, 110, 500);
         _btnRetryFailed = CreateButton(T("btn.retry_failed"), bold: true, padH: 10);
         _btnRetryFailed.Enabled = false;
         _btnClearLog = CreateButton(T("btn.clear_log"), padH: 8);
@@ -582,6 +608,10 @@ public class MainForm : Form
         _miViewSyncBrowse.Click += (_, _) => _chkSyncBrowse.Checked = !_chkSyncBrowse.Checked;
         _miViewShowHidden = new ToolStripMenuItem { CheckOnClick = false, Checked = _settings.ShowHiddenFiles };
         _miViewShowHidden.Click += (_, _) => _chkShowHidden.Checked = !_chkShowHidden.Checked;
+        _miViewTransferSettings = new ToolStripMenuItem { CheckOnClick = false, Checked = _settings.ExpandTransferSettings };
+        _miViewTransferSettings.Click += (_, _) => SetTransferSettingsExpanded(!_settings.ExpandTransferSettings, persist: true);
+        _miViewBottomLog = new ToolStripMenuItem { CheckOnClick = false, Checked = !_settings.CollapseBottomLogPanel };
+        _miViewBottomLog.Click += (_, _) => SetBottomLogCollapsed(!_isBottomLogCollapsed, persist: true);
         _miViewThemeLight = new ToolStripMenuItem("", null, (_, _) => SwitchTheme(ThemeManager.Light));
         _miViewThemeDark = new ToolStripMenuItem("", null, (_, _) => SwitchTheme(ThemeManager.Dark));
         _miViewRunAtStartup = new ToolStripMenuItem
@@ -609,6 +639,7 @@ public class MainForm : Form
             _miViewRefreshAll, _miViewOpenExplorer,
             new ToolStripSeparator(),
             _miViewDiffToggle, _miViewSyncBrowse, _miViewShowHidden,
+            _miViewTransferSettings, _miViewBottomLog,
             new ToolStripSeparator(),
             _miViewThemeLight, _miViewThemeDark,
             new ToolStripSeparator(),
@@ -834,50 +865,37 @@ public class MainForm : Form
     {
         SuspendLayout();
 
-        // 1段目: ブックマーク＆接続設定バー
-        var bookmarkBar = new FlowLayoutPanel
+        _miBmManageDelete = new ToolStripMenuItem("", null, (_, _) => DeleteSelectedBookmark());
+        _miBmManageImport = new ToolStripMenuItem("", null, (_, _) => ImportFromIniWorkflow());
+        _miBmManageExport = new ToolStripMenuItem("", null, (_, _) => ExportToIniWorkflow());
+        _bmManageMenu.Opening += (_, _) =>
         {
-            Dock = DockStyle.Top,
-            AutoSize = true,
-            AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            Padding = new Padding(8, 5, 8, 4),
-            WrapContents = true
+            bool busy = _isTransferring || _isConnecting || _isRecoveryOperationRunning || _isRemoteMutationRunning;
+            bool configured = _engine.IsConfigured;
+            _miBmManageDelete.Enabled = !busy && !configured && _cmbBookmarks.SelectedItem is FtpBookmark;
+            _miBmManageImport.Enabled = !busy && !configured;
+            _miBmManageExport.Enabled = !busy;
         };
+        _bmManageMenu.Items.AddRange(new ToolStripItem[] { _miBmManageDelete, new ToolStripSeparator(), _miBmManageImport, _miBmManageExport });
+
+        var bookmarkBar = new FlowLayoutPanel { Dock = DockStyle.Top, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Padding = new Padding(8, 4, 8, 3), WrapContents = true };
         _themedPanels.Add(bookmarkBar);
-        _lblBookmark = CreateLabel("", new Padding(0, 4, 4, 4));
-        _lblHost = CreateLabel("", new Padding(2, 4, 2, 4));
-        _lblPort = CreateLabel("");
-        _lblUser = CreateLabel("");
-        _lblPass = CreateLabel("");
-        _lblEncryption = CreateLabel("");
-        bookmarkBar.Controls.AddRange(new Control[]
-        {
-            _lblBookmark,
-            _txtBookmarkSearch, _cmbBookmarks, _lblBookmarkCount, _btnSaveBookmark, _btnDeleteBookmark, _btnSiteProtection, _btnImportIni, _btnExportIni,
-            CreateSeparator(),
-            _lblHost, _txtHost,
-            _lblPort, _numPort,
-            _lblUser, _txtUser,
-            _lblPass, _txtPass, _btnTogglePass,
-            _lblEncryption, _cmbEncryption,
-            _chkAllowInvalidCert,
-            _btnConnect, _btnDisconnect,
-            _lblConnBadge
-        });
-        _chkAllowInvalidCert.Margin = new Padding(6, 4, 6, 4);
-        _lblConnBadge.Margin = new Padding(10, 4, 8, 4);
+        _lblBookmark = CreateLabel("", new Padding(0, 5, 4, 4));
+        bookmarkBar.Controls.AddRange(new Control[] { _lblBookmark, _txtBookmarkSearch, _cmbBookmarks, _lblBookmarkCount, _btnSaveBookmark, _btnSiteProtection, _btnBookmarkManage });
+
+        var connBar = new FlowLayoutPanel { Dock = DockStyle.Top, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Padding = new Padding(8, 3, 8, 4), WrapContents = true };
+        _themedPanels.Add(connBar);
+        _lblHost = CreateLabel("", new Padding(2, 5, 2, 4));
+        _lblPort = CreateLabel("", new Padding(6, 5, 2, 4));
+        _lblUser = CreateLabel("", new Padding(6, 5, 2, 4));
+        _lblPass = CreateLabel("", new Padding(6, 5, 2, 4));
+        _lblEncryption = CreateLabel("", new Padding(6, 5, 2, 4));
+        connBar.Controls.AddRange(new Control[] { _lblEncryption, _cmbEncryption, _lblHost, _txtHost, _lblPort, _numPort, _lblUser, _txtUser, _lblPass, _txtPass, _btnTogglePass, _chkAllowInvalidCert, _btnConnect, _btnDisconnect, _lblConnBadge, _lblSecurityFlags });
+        _chkAllowInvalidCert.Margin = new Padding(6, 5, 6, 4);
+        _lblConnBadge.Margin = new Padding(8, 5, 4, 4);
         _themedChecks.Add(_chkAllowInvalidCert);
 
-        // 1.5段目 (v1.2.0): プロトコル専用オプションバー（SFTP / WebDAV / Amazon S3 選択時のみ展開）
-        _protocolBar = new FlowLayoutPanel
-        {
-            Dock = DockStyle.Top,
-            AutoSize = true,
-            AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            Padding = new Padding(8, 3, 8, 4),
-            WrapContents = true,
-            Visible = false
-        };
+        _protocolBar = new FlowLayoutPanel { Dock = DockStyle.Top, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Padding = new Padding(8, 2, 8, 4), WrapContents = true, Visible = false };
         _themedPanels.Add(_protocolBar);
         _lblSftpKey = CreateLabel("", new Padding(2, 4, 2, 4));
         _lblWebDavBase = CreateLabel("", new Padding(2, 4, 2, 4));
@@ -889,62 +907,51 @@ public class MainForm : Form
         _chkS3UseHttp.Margin = new Padding(4, 4, 4, 4);
         _themedChecks.Add(_chkS3ForcePathStyle);
         _themedChecks.Add(_chkS3UseHttp);
-        _protocolBar.Controls.AddRange(new Control[]
-        {
-            _lblSftpKey, _txtSftpKeyPath, _btnSftpKeyBrowse, _btnSftpKeyClear, _btnSftpKnownHosts,
-            _lblWebDavBase, _txtWebDavBasePath, _lblWebDavHint,
-            _lblS3Bucket, _txtS3Bucket, _lblS3Region, _cmbS3Region, _chkS3ForcePathStyle, _chkS3UseHttp, _lblS3Token, _txtS3SessionToken
-        });
+        _protocolBar.Controls.AddRange(new Control[] { _lblSftpKey, _txtSftpKeyPath, _btnSftpKeyBrowse, _btnSftpKeyClear, _btnSftpKnownHosts, _lblWebDavBase, _txtWebDavBasePath, _lblWebDavHint, _lblS3Bucket, _txtS3Bucket, _lblS3Region, _cmbS3Region, _chkS3ForcePathStyle, _chkS3UseHttp, _lblS3Token, _txtS3SessionToken });
 
-        // 2段目: FFFTPライク転送・抽出バー
-        var actionBar = new FlowLayoutPanel
-        {
-            Dock = DockStyle.Top,
-            AutoSize = true,
-            AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            Padding = new Padding(8, 5, 8, 5),
-            WrapContents = true
-        };
+        _sessionStripHost = new Panel { Dock = DockStyle.Top, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Visible = false };
+        _sessionStripAccent = new Panel { Dock = DockStyle.Left, Width = 6 };
+        _sessionStripPanel = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Padding = new Padding(8, 4, 8, 4), WrapContents = true };
+        _themedBannerPanels.Add(_sessionStripPanel);
+        _lblSessionStripMain = new Label { AutoSize = true, Margin = new Padding(2, 3, 10, 2), Font = new Font(Font, FontStyle.Bold) };
+        _btnSessionPendingRecovery = CreateButton("", bold: true, padH: 8);
+        _btnSessionPendingRecovery.Visible = false;
+        _sessionStripPanel.Controls.AddRange(new Control[] { _lblSessionStripMain, _btnSessionPendingRecovery });
+        _sessionStripHost.Controls.Add(_sessionStripPanel);
+        _sessionStripHost.Controls.Add(_sessionStripAccent);
+
+        var actionBar = new FlowLayoutPanel { Dock = DockStyle.Top, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Padding = new Padding(8, 4, 8, 4), WrapContents = true };
         _themedSubPanels.Add(actionBar);
-        _chkEnableFilter.Margin = new Padding(4, 4, 4, 4);
+        _lblTransferSummary = new Label { AutoSize = true, Margin = new Padding(6, 6, 6, 4), Cursor = Cursors.Hand };
+        actionBar.Controls.AddRange(new Control[] { _btnUpload, _btnDownload, _btnPreview, _btnCancel, CreateSeparator(), _btnTransferSettingsToggle, _lblTransferSummary });
+
+        _transferSettingsPanel = new FlowLayoutPanel { Dock = DockStyle.Top, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Padding = new Padding(10, 4, 10, 4), WrapContents = true, Visible = _settings.ExpandTransferSettings };
+        _themedPanels.Add(_transferSettingsPanel);
+        _chkEnableFilter.Margin = new Padding(2, 4, 4, 4);
         _chkSkipSameSize.Margin = new Padding(8, 4, 4, 4);
         _chkUploadBackup.Margin = new Padding(4, 4, 4, 4);
-        _chkDiffHighlight.Margin = new Padding(4, 4, 2, 4);
-        _chkSyncBrowse.Margin = new Padding(6, 4, 4, 4);
-        _chkShowHidden.Margin = new Padding(6, 4, 4, 4);
-        _cmbDiffFilter.Margin = new Padding(2, 2, 4, 2);
         _themedChecks.Add(_chkEnableFilter);
         _themedChecks.Add(_chkSkipSameSize);
         _themedChecks.Add(_chkUploadBackup);
+        _lblWorkers = CreateLabel("", new Padding(8, 4, 2, 4));
+        _lblRemoteArchive = CreateLabel("", new Padding(4, 4, 2, 4));
+        _transferSettingsPanel.Controls.AddRange(new Control[] { _chkEnableFilter, _txtFilterFolder, _lblWorkers, _numWorkers, _chkSkipSameSize, CreateSeparator(), _chkUploadBackup, _txtUploadBackupDir, _btnUploadBackupBrowse, _btnUploadBackupOpen, CreateSeparator(), _lblRemoteArchive, _cmbRemoteArchiveMode, _txtRemoteArchiveTrashDir, _btnRemoteArchiveSettings, _btnOpenRemoteTrash });
+
+        var viewCompareBar = new FlowLayoutPanel { Dock = DockStyle.Top, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Padding = new Padding(8, 3, 8, 3), WrapContents = true };
+        _themedSubPanels.Add(viewCompareBar);
+        _chkDiffHighlight.Margin = new Padding(2, 4, 4, 4);
+        _cmbDiffFilter.Margin = new Padding(2, 2, 6, 2);
+        _cmbDiffFilter.Visible = _chkDiffHighlight.Checked;
+        _chkSyncBrowse.Margin = new Padding(6, 4, 6, 4);
+        _chkShowHidden.Margin = new Padding(4, 4, 6, 4);
+        _btnDiffLegendToggle.Visible = _chkDiffHighlight.Checked;
+        _lblDiffCompactSummary = new Label { AutoSize = true, Margin = new Padding(6, 5, 4, 2) };
         _themedChecks.Add(_chkDiffHighlight);
         _themedChecks.Add(_chkSyncBrowse);
         _themedChecks.Add(_chkShowHidden);
-        _lblWorkers = CreateLabel("", new Padding(10, 4, 2, 4));
-        _lblRemoteArchive = CreateLabel("", new Padding(4, 4, 2, 4));
-        actionBar.Controls.AddRange(new Control[]
-        {
-            _btnUpload, _btnDownload, _btnCancel,
-            CreateSeparator(),
-            _chkEnableFilter, _txtFilterFolder,
-            _lblWorkers, _numWorkers,
-            _chkSkipSameSize, _btnPreview,
-            CreateSeparator(),
-            _chkUploadBackup, _txtUploadBackupDir, _btnUploadBackupBrowse, _btnUploadBackupOpen,
-            CreateSeparator(),
-            _lblRemoteArchive, _cmbRemoteArchiveMode, _txtRemoteArchiveTrashDir, _btnRemoteArchiveSettings, _btnOpenRemoteTrash,
-            CreateSeparator(),
-            _chkDiffHighlight, _cmbDiffFilter, _chkSyncBrowse, _chkShowHidden
-        });
+        viewCompareBar.Controls.AddRange(new Control[] { _chkDiffHighlight, _cmbDiffFilter, _chkSyncBrowse, _chkShowHidden, _btnDiffLegendToggle, _lblDiffCompactSummary });
 
-        _diffLegendBar = new FlowLayoutPanel
-        {
-            Dock = DockStyle.Top,
-            AutoSize = true,
-            AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            Padding = new Padding(10, 3, 10, 3),
-            WrapContents = true,
-            Visible = _chkDiffHighlight.Checked
-        };
+        _diffLegendBar = new FlowLayoutPanel { Dock = DockStyle.Top, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Padding = new Padding(10, 2, 10, 3), WrapContents = true, Visible = _chkDiffHighlight.Checked && _settings.ExpandDiffLegendDetails };
         _themedSubPanels.Add(_diffLegendBar);
         _lblDiffLegend = CreateLabel("", new Padding(0, 2, 8, 2));
         _diffLegendBar.Controls.Add(_lblDiffLegend);
@@ -967,26 +974,19 @@ public class MainForm : Form
         _lblLocalSub = CreateLabel("", new Padding(4, 2, 0, 2));
         localBanner.Controls.AddRange(new Control[] { _lblLocalTitle, _lblLocalSub });
 
-        var localToolbar = new TableLayoutPanel
-        {
-            Dock = DockStyle.Top,
-            AutoSize = true,
-            AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            ColumnCount = 8,
-            RowCount = 1,
-            Padding = new Padding(0, 4, 0, 4)
-        };
-        localToolbar.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        var localToolbar = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, ColumnCount = 1, RowCount = 2, Padding = new Padding(0, 3, 0, 3) };
         localToolbar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        for (int c = 0; c < 7; c++) localToolbar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        localToolbar.Controls.Add(_txtLocalPath, 0, 0);
-        localToolbar.Controls.Add(_txtLocalSearch, 1, 0);
-        localToolbar.Controls.Add(_btnLocalSearchClear, 2, 0);
-        localToolbar.Controls.Add(_btnLocalUp, 3, 0);
-        localToolbar.Controls.Add(_btnLocalBrowse, 4, 0);
-        localToolbar.Controls.Add(_btnLocalRefresh, 5, 0);
-        localToolbar.Controls.Add(_btnLocalSelectAll, 6, 0);
-        localToolbar.Controls.Add(_btnLocalClearSelection, 7, 0);
+        localToolbar.RowStyles.Add(new RowStyle(SizeType.AutoSize)); localToolbar.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        var localPathRow = new TableLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, ColumnCount = 4, RowCount = 1, Margin = new Padding(0, 0, 0, 2) };
+        localPathRow.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        localPathRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize)); localPathRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100)); localPathRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize)); localPathRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        localPathRow.Controls.Add(_btnLocalUp, 0, 0); localPathRow.Controls.Add(_txtLocalPath, 1, 0); localPathRow.Controls.Add(_btnLocalBrowse, 2, 0); localPathRow.Controls.Add(_btnLocalRefresh, 3, 0);
+        var localSearchRow = new TableLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, ColumnCount = 4, RowCount = 1, Margin = new Padding(0) };
+        localSearchRow.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        localSearchRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100)); localSearchRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize)); localSearchRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize)); localSearchRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        _txtLocalSearch.Dock = DockStyle.Fill;
+        localSearchRow.Controls.Add(_txtLocalSearch, 0, 0); localSearchRow.Controls.Add(_btnLocalSearchClear, 1, 0); localSearchRow.Controls.Add(_btnLocalSelectAll, 2, 0); localSearchRow.Controls.Add(_btnLocalClearSelection, 3, 0);
+        localToolbar.Controls.Add(localPathRow, 0, 0); localToolbar.Controls.Add(localSearchRow, 0, 1);
 
         var localFooter = new FlowLayoutPanel
         {
@@ -1037,26 +1037,19 @@ public class MainForm : Form
         remoteBannerHost.Controls.Add(remoteBanner);
         remoteBannerHost.Controls.Add(_remoteAccentStripe);
 
-        var remoteToolbar = new TableLayoutPanel
-        {
-            Dock = DockStyle.Top,
-            AutoSize = true,
-            AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            ColumnCount = 8,
-            RowCount = 1,
-            Padding = new Padding(0, 4, 0, 4)
-        };
-        remoteToolbar.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        var remoteToolbar = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, ColumnCount = 1, RowCount = 2, Padding = new Padding(0, 3, 0, 3) };
         remoteToolbar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        for (int c = 0; c < 7; c++) remoteToolbar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        remoteToolbar.Controls.Add(_txtRemotePath, 0, 0);
-        remoteToolbar.Controls.Add(_txtRemoteSearch, 1, 0);
-        remoteToolbar.Controls.Add(_btnRemoteSearchClear, 2, 0);
-        remoteToolbar.Controls.Add(_btnRemoteUp, 3, 0);
-        remoteToolbar.Controls.Add(_btnRemoteRefresh, 4, 0);
-        remoteToolbar.Controls.Add(_btnRemoteNewDir, 5, 0);
-        remoteToolbar.Controls.Add(_btnRemoteSelectAll, 6, 0);
-        remoteToolbar.Controls.Add(_btnRemoteClearSelection, 7, 0);
+        remoteToolbar.RowStyles.Add(new RowStyle(SizeType.AutoSize)); remoteToolbar.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        var remotePathRow = new TableLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, ColumnCount = 4, RowCount = 1, Margin = new Padding(0, 0, 0, 2) };
+        remotePathRow.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        remotePathRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize)); remotePathRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100)); remotePathRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize)); remotePathRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        remotePathRow.Controls.Add(_btnRemoteUp, 0, 0); remotePathRow.Controls.Add(_txtRemotePath, 1, 0); remotePathRow.Controls.Add(_btnRemoteNewDir, 2, 0); remotePathRow.Controls.Add(_btnRemoteRefresh, 3, 0);
+        var remoteSearchRow = new TableLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, ColumnCount = 4, RowCount = 1, Margin = new Padding(0) };
+        remoteSearchRow.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        remoteSearchRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100)); remoteSearchRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize)); remoteSearchRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize)); remoteSearchRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        _txtRemoteSearch.Dock = DockStyle.Fill;
+        remoteSearchRow.Controls.Add(_txtRemoteSearch, 0, 0); remoteSearchRow.Controls.Add(_btnRemoteSearchClear, 1, 0); remoteSearchRow.Controls.Add(_btnRemoteSelectAll, 2, 0); remoteSearchRow.Controls.Add(_btnRemoteClearSelection, 3, 0);
+        remoteToolbar.Controls.Add(remotePathRow, 0, 0); remoteToolbar.Controls.Add(remoteSearchRow, 0, 1);
 
         var remoteFooter = new FlowLayoutPanel
         {
@@ -1089,18 +1082,12 @@ public class MainForm : Form
         _paneSplit.Panel1.Controls.Add(localPane);
         _paneSplit.Panel2.Controls.Add(remotePane);
 
-        // 下部: 進捗バー＋ステータス行＋ログ／失敗リストタブ
-        var statusRow = new FlowLayoutPanel
-        {
-            Dock = DockStyle.Top,
-            AutoSize = true,
-            AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            Padding = new Padding(4, 3, 4, 3),
-            WrapContents = true
-        };
-        _themedPanels.Add(statusRow);
-        _themedPrimaryLabels.Add(_lblStatus);
-        statusRow.Controls.Add(_lblStatus);
+        var statusRow = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, ColumnCount = 3, RowCount = 1, Padding = new Padding(4, 2, 4, 2) };
+        statusRow.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        statusRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100)); statusRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize)); statusRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        _themedPanels.Add(statusRow); _themedPrimaryLabels.Add(_lblStatus);
+        _lblStatus.Margin = new Padding(2, 5, 6, 3);
+        statusRow.Controls.Add(_lblStatus, 0, 0); statusRow.Controls.Add(_btnFailedAlertBadge, 1, 0); statusRow.Controls.Add(_btnToggleBottomLog, 2, 0);
 
         var logToolbar = new FlowLayoutPanel
         {
@@ -1153,15 +1140,20 @@ public class MainForm : Form
 
         Controls.Add(_mainSplit);
         Controls.Add(_diffLegendBar);
+        Controls.Add(viewCompareBar);
+        Controls.Add(_transferSettingsPanel);
         Controls.Add(actionBar);
+        Controls.Add(_sessionStripHost);
         Controls.Add(_protocolBar);
+        Controls.Add(connBar);
         Controls.Add(bookmarkBar);
         Controls.Add(_menuStrip);
         Controls.Add(_statusStrip);
 
         _neutralButtons.AddRange(new[]
         {
-            _btnSaveBookmark, _btnDeleteBookmark, _btnSiteProtection, _btnImportIni, _btnExportIni, _btnTogglePass, _btnDisconnect,
+            _btnSaveBookmark, _btnSiteProtection, _btnBookmarkManage, _btnTogglePass, _btnDisconnect,
+            _btnTransferSettingsToggle, _btnDiffLegendToggle, _btnToggleBottomLog,
             _btnLocalSearchClear, _btnRemoteSearchClear,
             _btnSftpKeyBrowse, _btnSftpKeyClear, _btnSftpKnownHosts,
             _btnPreview, _btnUploadBackupBrowse, _btnUploadBackupOpen,
@@ -1277,9 +1269,6 @@ public class MainForm : Form
         _lblBookmark.Text = T("bar.bookmark");
         _txtBookmarkSearch.PlaceholderText = T("bar.bookmark_search_ph");
         _btnSaveBookmark.Text = T("bar.save");
-        _btnDeleteBookmark.Text = T("bar.delete");
-        _btnImportIni.Text = T("bar.import_ini");
-        _btnExportIni.Text = T("bar.export_ini");
         _lblHost.Text = T("bar.host");
         _txtHost.PlaceholderText = T("bar.host_ph");
         _lblPort.Text = T("bar.port");
@@ -1389,11 +1378,22 @@ public class MainForm : Form
         _chkDiffHighlight.Text = T("action.diff_toggle");
         _chkSyncBrowse.Text = T("action.sync_browse");
         _chkShowHidden.Text = T("action.show_hidden");
-        _btnSiteProtection.Text = T("action.site_protection");
+        UpdateSiteProtectionButtonLabel();
+        _btnBookmarkManage.Text = T("ui.bm_manage");
+        if (_miBmManageDelete != null) _miBmManageDelete.Text = T("bar.delete");
+        if (_miBmManageImport != null) _miBmManageImport.Text = T("bar.import_ini");
+        if (_miBmManageExport != null) _miBmManageExport.Text = T("bar.export_ini");
+        _btnTransferSettingsToggle.Text = _settings.ExpandTransferSettings ? T("ui.transfer_settings_hide") : T("ui.transfer_settings_show");
+        _btnDiffLegendToggle.Text = _settings.ExpandDiffLegendDetails ? T("ui.legend_toggle_hide") : T("ui.legend_toggle_show");
+        _btnToggleBottomLog.Text = _isBottomLogCollapsed ? T("ui.log_toggle_show") : T("ui.log_toggle_hide");
         if (_miConnSiteProtection != null) _miConnSiteProtection.Text = T("menu.conn.site_protection");
         if (_miViewDiffToggle != null) _miViewDiffToggle.Text = T("menu.view.diff_toggle");
         if (_miViewSyncBrowse != null) _miViewSyncBrowse.Text = T("menu.view.sync_browse");
         if (_miViewShowHidden != null) _miViewShowHidden.Text = T("menu.view.show_hidden");
+        if (_miViewTransferSettings != null) _miViewTransferSettings.Text = T("menu.view.transfer_settings");
+        if (_miViewBottomLog != null) _miViewBottomLog.Text = T("menu.view.bottom_log");
+        UpdateTransferSettingsSummary();
+        UpdateConnectionSecurityFlagsUi();
         int prevDiffIdx = Math.Max(0, _cmbDiffFilter.SelectedIndex);
         _suppressDiffEvents = true;
         try
@@ -1434,6 +1434,7 @@ public class MainForm : Form
         // 下部タブ＆ステータスバー
         _tabLog.Text = T("tab.log");
         _tabFailed.Text = T("tab.failed", _failedItems.Count);
+        UpdateFailedAlertBadgeUi();
         _btnClearLog.Text = T("btn.clear_log");
         _btnRetryFailed.Text = T("btn.retry_failed");
         _lvFailed.Columns[0].Text = T("col.fail_dir");
@@ -1480,8 +1481,6 @@ public class MainForm : Form
         _toolTip.SetToolTip(_txtBookmarkSearch, T("tip.bm_search"));
         _toolTip.SetToolTip(_cmbBookmarks, T("tip.bm_combo"));
         _toolTip.SetToolTip(_btnSaveBookmark, T("tip.bm_save"));
-        _toolTip.SetToolTip(_btnImportIni, T("tip.import_ini"));
-        _toolTip.SetToolTip(_btnExportIni, T("tip.export_ini"));
         _toolTip.SetToolTip(_cmbEncryption, T("tip.encryption"));
         _toolTip.SetToolTip(_txtLocalPath, T("tip.local_path"));
         _toolTip.SetToolTip(_lblLocalTitle, T("tip.local_list"));
@@ -1646,8 +1645,15 @@ public class MainForm : Form
         ThemeManager.StyleButton(_btnCancel, t, t.AccentDanger);
         ThemeManager.StyleButton(_btnRetryFailed, t, t.AccentPrimary);
 
+        _bmManageMenu.Renderer = new ToolStripProfessionalRenderer(new ThemeColorTable(t));
+        _bmManageMenu.BackColor = t.BgPanel;
+        _bmManageMenu.ForeColor = t.TextPrimary;
+        ApplyMenuItemColors(_bmManageMenu.Items, t.TextPrimary);
         UpdateBookmarkCountIndicator(_cmbBookmarks.Items.Count, !string.IsNullOrWhiteSpace(_txtBookmarkSearch.Text));
         UpdateConnectionBadge(_engine.IsConnected ? "Connected" : _lastConnectionState);
+        UpdateConnectionSecurityFlagsUi();
+        UpdateTransferSettingsSummary();
+        UpdateFailedAlertBadgeUi();
         RefreshDiffLegendUi();
         RenderLocalList();
         RenderRemoteList();
@@ -1678,6 +1684,7 @@ public class MainForm : Form
         _btnDownload.Text = enabled && !string.IsNullOrEmpty(filterLabel)
             ? T("action.download_filtered", filterLabel)
             : T("action.download");
+        UpdateTransferSettingsSummary();
     }
 
     private RemoteOldFileArchiveMode GetSelectedRemoteArchiveMode()
@@ -1719,6 +1726,7 @@ public class MainForm : Form
         if (_miCmdOpenRemoteTrash != null) _miCmdOpenRemoteTrash.Enabled = _btnOpenRemoteTrash.Enabled;
         ThemeManager.StyleButton(_btnRemoteArchiveSettings, _theme);
         ThemeManager.StyleButton(_btnOpenRemoteTrash, _theme);
+        UpdateTransferSettingsSummary();
     }
 
     private bool TryPrepareRemoteArchiveConfig(out RemoteOldFileArchiveConfig? remoteArchiveConfig, string? targetRemoteRoot = null)
@@ -1935,6 +1943,7 @@ public class MainForm : Form
         {
             _protocolBar.ResumeLayout(true);
         }
+        UpdateConnectionSecurityFlagsUi();
     }
 
     private void BrowseSftpPrivateKey()
@@ -2734,7 +2743,6 @@ public class MainForm : Form
         _chkAllowInvalidCert.Enabled = canEditConnection;
 
         _btnConnect.Enabled = !busy && !configured;
-        _btnImportIni.Enabled = !busy && !configured;
         _btnDisconnect.Enabled = !busy && (connected || configured);
         bool hasMatchingFailed = configured && _failedItems.Count > 0 &&
             _failedItems.Any(f => f.Job.Kind is not (TransferJobKind.UnsupportedRemoteEntry or TransferJobKind.UploadConflict)) &&
@@ -2756,6 +2764,7 @@ public class MainForm : Form
         if (_miConnSiteProtection != null) _miConnSiteProtection.Enabled = !busy && !configured;
         _cmbDiffFilter.Enabled = _chkDiffHighlight.Checked;
         if (_miCmdPendingRecovery != null) _miCmdPendingRecovery.Enabled = !busy && configured;
+        if (_btnSessionPendingRecovery != null) _btnSessionPendingRecovery.Enabled = !busy && configured;
 
         bool hasLocalAnySelection = localChecked > 0 || HasSelectableHighlight(_lvLocal);
         bool hasRemoteAnySelection = remoteChecked > 0 || HasSelectableHighlight(_lvRemote);
@@ -2798,7 +2807,8 @@ public class MainForm : Form
     {
         ThemeManager.StyleButton(_btnConnect, _theme, _theme.AccentPrimary);
         ThemeManager.StyleButton(_btnDisconnect, _theme);
-        ThemeManager.StyleButton(_btnImportIni, _theme);
+        ThemeManager.StyleButton(_btnBookmarkManage, _theme);
+        ThemeManager.StyleButton(_btnSiteProtection, _theme);
         ThemeManager.StyleButton(_btnUpload, _theme, _theme.AccentSuccess);
         ThemeManager.StyleButton(_btnDownload, _theme, _theme.AccentPrimary);
         ThemeManager.StyleButton(_btnCancel, _theme, _theme.AccentDanger);
@@ -2820,6 +2830,7 @@ public class MainForm : Form
         Shown += (_, _) =>
         {
             ConfigureSplitContainerSafe(_mainSplit, 180, 150, 0.64);
+            if (_isBottomLogCollapsed) SetBottomLogCollapsed(true, persist: false);
             ConfigureSplitContainerSafe(_paneSplit, 240, 240, 0.50);
             AdjustFileListColumns(_lvLocal);
             AdjustFileListColumns(_lvRemote);
@@ -2956,9 +2967,6 @@ public class MainForm : Form
             }
         };
         _btnSaveBookmark.Click += (_, _) => SaveCurrentBookmark();
-        _btnDeleteBookmark.Click += (_, _) => DeleteSelectedBookmark();
-        _btnImportIni.Click += (_, _) => ImportFromIniWorkflow();
-        _btnExportIni.Click += (_, _) => ExportToIniWorkflow();
         _btnConnect.Click += async (_, _) => await ConnectAsync();
         _btnDisconnect.Click += async (_, _) => await DisconnectAsync();
 
@@ -3208,13 +3216,27 @@ public class MainForm : Form
             if (e.KeyCode == Keys.Escape) { e.SuppressKeyPress = true; _txtRemoteSearch.Clear(); }
         };
         _btnSiteProtection.Click += (_, _) => ShowSiteProtectionDialog();
+        _btnBookmarkManage.Click += (_, _) => _bmManageMenu.Show(_btnBookmarkManage, new Point(0, _btnBookmarkManage.Height));
+        _btnTransferSettingsToggle.Click += (_, _) => SetTransferSettingsExpanded(!_transferSettingsPanel.Visible, persist: true);
+        _lblTransferSummary.Click += (_, _) => SetTransferSettingsExpanded(!_transferSettingsPanel.Visible, persist: true);
+        _btnDiffLegendToggle.Click += (_, _) => SetDiffLegendDetailsExpanded(!_settings.ExpandDiffLegendDetails, persist: true);
+        _btnToggleBottomLog.Click += (_, _) => SetBottomLogCollapsed(!_isBottomLogCollapsed, persist: true);
+        _btnFailedAlertBadge.Click += (_, _) => { SetBottomLogCollapsed(false, persist: true); _bottomTabs.SelectedTab = _tabFailed; };
+        _btnSessionPendingRecovery.Click += async (_, _) => await ShowPendingRecoveryDialogAsync();
+        _numWorkers.ValueChanged += (_, _) => UpdateTransferSettingsSummary();
+        _chkSkipSameSize.CheckedChanged += (_, _) => UpdateTransferSettingsSummary();
+        _chkAllowInvalidCert.CheckedChanged += (_, _) => UpdateConnectionSecurityFlagsUi();
+        _chkS3UseHttp.CheckedChanged += (_, _) => UpdateConnectionSecurityFlagsUi();
+        _txtSftpKeyPath.TextChanged += (_, _) => UpdateConnectionSecurityFlagsUi();
         _chkDiffHighlight.CheckedChanged += async (_, _) =>
         {
             if (_suppressDiffEvents) return;
             _settings.EnableDiffHighlight = _chkDiffHighlight.Checked;
             if (_miViewDiffToggle != null) _miViewDiffToggle.Checked = _chkDiffHighlight.Checked;
-            _diffLegendBar.Visible = _chkDiffHighlight.Checked;
+            _cmbDiffFilter.Visible = _chkDiffHighlight.Checked;
             _cmbDiffFilter.Enabled = _chkDiffHighlight.Checked;
+            _btnDiffLegendToggle.Visible = _chkDiffHighlight.Checked;
+            _diffLegendBar.Visible = _chkDiffHighlight.Checked && _settings.ExpandDiffLegendDetails;
             AppSettingsManager.Save(_settings);
             await RefreshDiffComparisonAsync();
         };
@@ -3730,6 +3752,10 @@ public class MainForm : Form
         _settings.RemoteArchiveTrashDir = GetCurrentRemoteArchiveTrashDirOrDefault();
         _settings.ShowHiddenFiles = _chkShowHidden.Checked;
         _settings.EnableDiffHighlight = _chkDiffHighlight.Checked;
+        _settings.ExpandTransferSettings = _transferSettingsPanel != null && _transferSettingsPanel.Visible;
+        _settings.CollapseBottomLogPanel = _isBottomLogCollapsed;
+        if (!_isBottomLogCollapsed && _mainSplit != null && _mainSplit.Height > 120)
+            _settings.BottomPanelHeight = Math.Clamp(_mainSplit.Height - _mainSplit.SplitterDistance - _mainSplit.SplitterWidth, 100, 600);
         AppSettingsManager.Save(_settings);
     }
 
@@ -5740,6 +5766,10 @@ public class MainForm : Form
             {
                 doneMsg += T("backup.reconcile_integrity_failed_suffix", bsum.BackedUpCount, bsum.CorruptedOrMissingCount);
             }
+            else if (bsum.ReconciliationStatus == BackupReconciliationStatus.ManifestMismatch)
+            {
+                doneMsg += T("backup.reconcile_manifest_mismatch_suffix", bsum.BackedUpCount, bsum.MismatchedManifestEntryCount);
+            }
             else if (bsum.ReconciliationStatus == BackupReconciliationStatus.ManifestIncomplete)
             {
                 doneMsg += T("backup.reconcile_manifest_incomplete_suffix", bsum.BackedUpCount, bsum.MissingManifestEntryCount);
@@ -6302,6 +6332,7 @@ public class MainForm : Form
         form.Controls.Add(lblDesc);
         ReloadList();
         form.ShowDialog(this);
+        UpdateActiveServerVisualIdentity();
         await Task.CompletedTask;
     }
 
@@ -7590,6 +7621,9 @@ public class MainForm : Form
             _editRemoteWorkspaceMode = b.RemoteWorkspaceMode;
             _editRemoteWorkspaceRoot = b.RemoteWorkspaceRoot ?? "";
             _editFilenameCaseSensitivity = b.FilenameCaseSensitivity;
+            _hasUnsavedSiteProtectionChanges = false;
+            UpdateSiteProtectionButtonLabel();
+            UpdateConnectionSecurityFlagsUi();
             UpdateFilterUiState();
             UpdateUploadBackupUiState();
         }
@@ -7641,7 +7675,8 @@ public class MainForm : Form
             AllowedLocalWorkspaceDirs = new List<string>(_editAllowedLocalWorkspaceDirs),
             RemoteWorkspaceMode = _editRemoteWorkspaceMode,
             RemoteWorkspaceRoot = _editRemoteWorkspaceRoot,
-            FilenameCaseSensitivity = _editFilenameCaseSensitivity
+            FilenameCaseSensitivity = _editFilenameCaseSensitivity,
+            WorkspaceRootsExplicitlyConfigured = true
         };
         updatedItem.Password = _txtPass.Text;
         updatedItem.S3SessionToken = _txtS3SessionToken.Text.Trim();
@@ -7649,6 +7684,8 @@ public class MainForm : Form
         try
         {
             _bookmarks = BookmarkManager.UpsertAtomic(updatedItem);
+            _hasUnsavedSiteProtectionChanges = false;
+            UpdateSiteProtectionButtonLabel();
             RefreshBookmarkCombo(name);
             EnqueueLog($"Bookmark saved (DPAPI, atomic merge): {name}");
         }
@@ -8220,6 +8257,8 @@ public class MainForm : Form
         _editRemoteWorkspaceMode = WorkspaceBoundaryMode.Unrestricted;
         _editRemoteWorkspaceRoot = "";
         _editFilenameCaseSensitivity = FilenameCaseSensitivityMode.Auto;
+        _hasUnsavedSiteProtectionChanges = false;
+        UpdateSiteProtectionButtonLabel();
     }
 
     private FtpBookmark BuildCurrentBookmarkDraftForContext()
@@ -8244,8 +8283,106 @@ public class MainForm : Form
             LocalWorkspaceMode = _editLocalWorkspaceMode, AllowedLocalWorkspaceDirs = new List<string>(_editAllowedLocalWorkspaceDirs),
             RemoteWorkspaceMode = _editRemoteWorkspaceMode,
             RemoteWorkspaceRoot = _editRemoteWorkspaceRoot,
-            FilenameCaseSensitivity = _editFilenameCaseSensitivity
+            FilenameCaseSensitivity = _editFilenameCaseSensitivity,
+            WorkspaceRootsExplicitlyConfigured = true
         };
+    }
+
+    private void UpdateSiteProtectionButtonLabel()
+    {
+        if (_btnSiteProtection == null) return;
+        string baseTxt = T("action.site_protection");
+        _btnSiteProtection.Text = _hasUnsavedSiteProtectionChanges ? baseTxt + " *" : baseTxt;
+        _toolTip.SetToolTip(_btnSiteProtection, _hasUnsavedSiteProtectionChanges ? T("ui.unsaved_protection_tip") : baseTxt);
+    }
+
+    private void UpdateConnectionSecurityFlagsUi()
+    {
+        if (_lblSecurityFlags == null) return;
+        var enc = GetSelectedEncryptionOption();
+        var flags = new List<string>();
+        if (_chkAllowInvalidCert.Checked) flags.Add(T("ui.security_flag_cert"));
+        if (enc == EncryptionOption.WebDavHttp || (enc.IsS3() && _chkS3UseHttp.Checked)) flags.Add(T("ui.security_flag_http"));
+        if (enc.IsSftp() && !string.IsNullOrWhiteSpace(_txtSftpKeyPath.Text)) flags.Add(T("ui.security_flag_key"));
+        _lblSecurityFlags.Text = string.Join("  ", flags);
+        _lblSecurityFlags.Visible = flags.Count > 0;
+        _lblSecurityFlags.ForeColor = flags.Any(f => f.Contains("⚠")) ? _theme.AccentWarning : _theme.TextSecondary;
+    }
+
+    private void UpdateTransferSettingsSummary()
+    {
+        if (_lblTransferSummary == null) return;
+        var (text, hasWarn) = ServerProtectionHelper.FormatTransferSettingsSummary(
+            _chkUploadBackup.Checked, _txtUploadBackupDir.Text.Trim(), (int)_numWorkers.Value,
+            _chkSkipSameSize.Checked, _chkEnableFilter.Checked, _txtFilterFolder.Text.Trim(),
+            GetSelectedRemoteArchiveMode(), _engine.IsConfigured ? _engine.ActiveServerContext : null, T);
+        _lblTransferSummary.Text = text;
+        _lblTransferSummary.ForeColor = hasWarn ? _theme.AccentDanger : _theme.TextSecondary;
+    }
+
+    private void SetTransferSettingsExpanded(bool expanded, bool persist)
+    {
+        _settings.ExpandTransferSettings = expanded;
+        if (_transferSettingsPanel != null) _transferSettingsPanel.Visible = expanded;
+        if (_btnTransferSettingsToggle != null) _btnTransferSettingsToggle.Text = expanded ? T("ui.transfer_settings_hide") : T("ui.transfer_settings_show");
+        if (_miViewTransferSettings != null) _miViewTransferSettings.Checked = expanded;
+        if (persist) AppSettingsManager.Save(_settings);
+    }
+
+    private void SetDiffLegendDetailsExpanded(bool expanded, bool persist)
+    {
+        _settings.ExpandDiffLegendDetails = expanded;
+        if (_diffLegendBar != null) _diffLegendBar.Visible = _chkDiffHighlight.Checked && expanded;
+        if (_btnDiffLegendToggle != null) _btnDiffLegendToggle.Text = expanded ? T("ui.legend_toggle_hide") : T("ui.legend_toggle_show");
+        if (persist) AppSettingsManager.Save(_settings);
+    }
+
+    private void SetBottomLogCollapsed(bool collapsed, bool persist)
+    {
+        if (_mainSplit == null || _bottomTabs == null) return;
+        if (collapsed && !_isBottomLogCollapsed && _mainSplit.Height > 120)
+            _savedBottomPanelHeight = Math.Clamp(_mainSplit.Height - _mainSplit.SplitterDistance - _mainSplit.SplitterWidth, 110, 500);
+        _isBottomLogCollapsed = collapsed;
+        _settings.CollapseBottomLogPanel = collapsed;
+        _bottomTabs.Visible = !collapsed;
+        if (_btnToggleBottomLog != null) _btnToggleBottomLog.Text = collapsed ? T("ui.log_toggle_show") : T("ui.log_toggle_hide");
+        if (_miViewBottomLog != null) _miViewBottomLog.Checked = !collapsed;
+        try
+        {
+            int totalH = _mainSplit.Height;
+            int sw = _mainSplit.SplitterWidth;
+            if (totalH > sw + 80)
+            {
+                if (collapsed)
+                {
+                    int headerH = 44;
+                    _mainSplit.FixedPanel = FixedPanel.Panel2;
+                    _mainSplit.Panel2MinSize = Math.Min(headerH, totalH / 3);
+                    _mainSplit.SplitterDistance = Math.Clamp(totalH - sw - headerH, 80, totalH - sw - _mainSplit.Panel2MinSize);
+                }
+                else
+                {
+                    _mainSplit.FixedPanel = FixedPanel.None;
+                    int targetH = Math.Clamp(_savedBottomPanelHeight, 120, Math.Max(140, totalH / 2));
+                    _mainSplit.Panel2MinSize = Math.Min(120, totalH / 3);
+                    _mainSplit.SplitterDistance = Math.Clamp(totalH - sw - targetH, 120, totalH - sw - _mainSplit.Panel2MinSize);
+                }
+            }
+        }
+        catch { }
+        if (persist) { _settings.BottomPanelHeight = _savedBottomPanelHeight; AppSettingsManager.Save(_settings); }
+    }
+
+    private void UpdateFailedAlertBadgeUi()
+    {
+        if (_btnFailedAlertBadge == null) return;
+        int failCount = _failedItems.Count;
+        _btnFailedAlertBadge.Visible = failCount > 0;
+        if (failCount > 0)
+        {
+            _btnFailedAlertBadge.Text = T("ui.failed_badge_alert", failCount);
+            ThemeManager.StyleButton(_btnFailedAlertBadge, _theme, _theme.AccentDanger);
+        }
     }
 
     private void UpdateActiveServerVisualIdentity()
@@ -8254,18 +8391,40 @@ public class MainForm : Form
         if (ctx == null)
         {
             Text = $"FTPDX {AppVersion}";
+            if (_sessionStripHost != null) _sessionStripHost.Visible = false;
             if (_remoteAccentStripe != null) _remoteAccentStripe.Visible = false;
             if (_remoteBannerPanel != null) _remoteBannerPanel.BackColor = _theme.BgPaneBanner;
             _lblRemoteSub.Text = T("pane.remote_sub");
             _lblRemoteSub.ForeColor = _theme.TextSecondary;
+            UpdateTransferSettingsSummary();
             return;
         }
         string badgeText = ServerProtectionHelper.FormatSessionBadgeText(ctx, T);
         Text = $"FTPDX {AppVersion} — {badgeText}";
         _lblRemoteSub.Text = $"{badgeText} [{_currentRemotePath}]";
+
+        var stripParts = new List<string> { badgeText, $"[{ctx.Encryption}]", $"Path: {_currentRemotePath}" };
+        if (ctx.RequireUploadBackupOnOverwrite) stripParts.Add($"🛡 {T("ui.session_backup_required")}");
+        if (_lblSessionStripMain != null) _lblSessionStripMain.Text = string.Join("   |   ", stripParts);
+        if (_sessionStripHost != null) _sessionStripHost.Visible = true;
+
+        int pendingCount = 0;
+        try { pendingCount = _engine.GetPendingRecoveryEntries().Count; } catch { }
+        if (_btnSessionPendingRecovery != null)
+        {
+            _btnSessionPendingRecovery.Visible = pendingCount > 0;
+            if (pendingCount > 0)
+            {
+                _btnSessionPendingRecovery.Text = T("ui.session_pending_recovery", pendingCount);
+                ThemeManager.StyleButton(_btnSessionPendingRecovery, _theme, _theme.AccentWarning);
+            }
+        }
+
         if (ServerProtectionHelper.IsValidHexColor(ctx.AccentColorHex))
         {
             Color accent = ColorTranslator.FromHtml(ctx.AccentColorHex);
+            if (_sessionStripAccent != null) _sessionStripAccent.BackColor = accent;
+            if (_lblSessionStripMain != null) _lblSessionStripMain.ForeColor = accent;
             if (_remoteAccentStripe != null) { _remoteAccentStripe.BackColor = accent; _remoteAccentStripe.Visible = true; }
             _lblConnBadge.Text = $"● {badgeText}";
             _lblConnBadge.ForeColor = accent;
@@ -8273,16 +8432,43 @@ public class MainForm : Form
         }
         else
         {
+            if (_sessionStripAccent != null) _sessionStripAccent.BackColor = _theme.AccentSuccess;
+            if (_lblSessionStripMain != null) _lblSessionStripMain.ForeColor = _theme.TextPrimary;
             if (_remoteAccentStripe != null) _remoteAccentStripe.Visible = false;
             _lblConnBadge.Text = T("conn.connected") + $" ({ctx.DisplayName})";
             _lblConnBadge.ForeColor = _theme.AccentSuccess;
             _lblRemoteSub.ForeColor = _theme.TextSecondary;
         }
+        UpdateTransferSettingsSummary();
     }
 
     private void RefreshDiffLegendUi()
     {
+        if (_lblDiffCompactSummary != null)
+        {
+            if (!_chkDiffHighlight.Checked) { _lblDiffCompactSummary.Text = ""; _lblDiffCompactSummary.Visible = false; }
+            else if (!_engine.IsConfigured) { _lblDiffCompactSummary.Text = T("diff.not_connected"); _lblDiffCompactSummary.ForeColor = _theme.TextSecondary; _lblDiffCompactSummary.Visible = true; }
+            else if (_syncOutOfSync) { _lblDiffCompactSummary.Text = T("diff.paused_sync_mismatch"); _lblDiffCompactSummary.ForeColor = _theme.AccentWarning; _lblDiffCompactSummary.Visible = true; }
+            else
+            {
+                var s = _currentDiffResult.Summary;
+                var caseRes = DirectoryDiffEngine.ResolveCaseSensitivityDetailed(
+                    _engine.ActiveServerContext?.FilenameCaseSensitivity ?? FilenameCaseSensitivityMode.Auto,
+                    _engine.ActiveConnectionInfo, _engine.ActiveServerSystemType);
+                string caseBadge = T(caseRes.CaseSensitive ? "diff.case_badge_sensitive" : "diff.case_badge_insensitive")
+                    + (caseRes.IsEstimated ? T("diff.case_badge_estimated_suffix") : "");
+                int updatedCnt = s.SizeDifferentCount + s.ModifiedDifferentCount + s.TypeMismatchCount;
+                string compact = $"[+L] {s.LocalOnlyCount}  [+R] {s.RemoteOnlyCount}  [≠] {updatedCnt}  [=] {s.MatchCount}";
+                if (s.IncomparableCount > 0) compact += $"  [?] {s.IncomparableCount}";
+                compact += $"  |  {caseBadge}";
+                _lblDiffCompactSummary.Text = compact;
+                _lblDiffCompactSummary.ForeColor = (caseRes.IsEstimated || s.IncomparableCount > 0) ? _theme.AccentWarning : _theme.TextSecondary;
+                _lblDiffCompactSummary.Visible = true;
+            }
+        }
+
         if (_diffLegendBar == null) return;
+        _diffLegendBar.Visible = _chkDiffHighlight.Checked && _settings.ExpandDiffLegendDetails;
         _diffLegendBar.SuspendLayout();
         try
         {
@@ -8290,16 +8476,8 @@ public class MainForm : Form
             _lblDiffLegend.Text = T("diff.legend_title");
             _lblDiffLegend.ForeColor = _theme.TextSecondary;
             _diffLegendBar.Controls.Add(_lblDiffLegend);
-            if (!_engine.IsConfigured)
-            {
-                _diffLegendBar.Controls.Add(new Label { Text = T("diff.not_connected"), AutoSize = true, ForeColor = _theme.TextSecondary, Margin = new Padding(4, 2, 8, 2) });
-                return;
-            }
-            if (_syncOutOfSync)
-            {
-                _diffLegendBar.Controls.Add(new Label { Text = T("diff.paused_sync_mismatch"), AutoSize = true, ForeColor = _theme.AccentWarning, Margin = new Padding(4, 2, 8, 2) });
-                return;
-            }
+            if (!_engine.IsConfigured) { _diffLegendBar.Controls.Add(new Label { Text = T("diff.not_connected"), AutoSize = true, ForeColor = _theme.TextSecondary, Margin = new Padding(4, 2, 8, 2) }); return; }
+            if (_syncOutOfSync) { _diffLegendBar.Controls.Add(new Label { Text = T("diff.paused_sync_mismatch"), AutoSize = true, ForeColor = _theme.AccentWarning, Margin = new Padding(4, 2, 8, 2) }); return; }
             FileDiffStatus[] statuses = { FileDiffStatus.LocalOnly, FileDiffStatus.RemoteOnly, FileDiffStatus.SizeDifferent, FileDiffStatus.ModifiedDifferent, FileDiffStatus.TypeMismatch, FileDiffStatus.SizeAndTimeMatch, FileDiffStatus.Incomparable };
             foreach (var st in statuses)
             {
@@ -8314,14 +8492,12 @@ public class MainForm : Form
             }
             var caseRes = DirectoryDiffEngine.ResolveCaseSensitivityDetailed(
                 _engine.ActiveServerContext?.FilenameCaseSensitivity ?? FilenameCaseSensitivityMode.Auto,
-                _engine.ActiveConnectionInfo,
-                _engine.ActiveServerSystemType);
+                _engine.ActiveConnectionInfo, _engine.ActiveServerSystemType);
             string caseBadge = T(caseRes.CaseSensitive ? "diff.case_badge_sensitive" : "diff.case_badge_insensitive")
                 + (caseRes.IsEstimated ? T("diff.case_badge_estimated_suffix") : "");
             _diffLegendBar.Controls.Add(new Label
             {
-                Text = $"| {caseBadge}",
-                AutoSize = true, Padding = new Padding(4, 1, 4, 1), Margin = new Padding(4, 1, 4, 1),
+                Text = $"| {caseBadge}", AutoSize = true, Padding = new Padding(4, 1, 4, 1), Margin = new Padding(4, 1, 4, 1),
                 ForeColor = caseRes.IsEstimated ? _theme.AccentWarning : _theme.TextSecondary
             });
         }
@@ -8513,103 +8689,190 @@ public class MainForm : Form
         if (_isTransferring || _engine.IsConfigured) return;
         string bmLabel = !string.IsNullOrWhiteSpace(_cmbBookmarks.Text) ? _cmbBookmarks.Text.Trim() : _txtHost.Text.Trim();
         if (string.IsNullOrWhiteSpace(bmLabel)) bmLabel = "(New Bookmark)";
+        bool isS3Selected = GetSelectedEncryptionOption().IsS3();
 
-        using var dlg = new Form { Text = T("site_dlg.title"), AutoScaleMode = AutoScaleMode.Dpi, ClientSize = new Size(560, 470), MinimumSize = new Size(500, 430), FormBorderStyle = FormBorderStyle.FixedDialog, StartPosition = FormStartPosition.CenterParent, MaximizeBox = false, MinimizeBox = false, BackColor = _theme.BgPanel, ForeColor = _theme.TextPrimary, Font = Font, Padding = new Padding(14) };
-        var root = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, AutoScroll = true };
-        root.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        using var dlg = new Form
+        {
+            Text = T("site_dlg.title"),
+            AutoScaleMode = AutoScaleMode.Dpi,
+            ClientSize = new Size(600, 440),
+            MinimumSize = new Size(540, 400),
+            FormBorderStyle = FormBorderStyle.FixedDialog,
+            StartPosition = FormStartPosition.CenterParent,
+            MaximizeBox = false,
+            MinimizeBox = false,
+            BackColor = _theme.BgPanel,
+            ForeColor = _theme.TextPrimary,
+            Font = Font,
+            Padding = new Padding(12)
+        };
 
-        var lblHdr = new Label { Text = T("site_dlg.header", bmLabel), AutoSize = true, Font = new Font(Font, FontStyle.Bold), Margin = new Padding(0, 0, 0, 10) };
-        root.Controls.Add(lblHdr, 0, 0); root.SetColumnSpan(lblHdr, 2);
+        var lblHdr = new Label { Text = T("site_dlg.header", bmLabel), Dock = DockStyle.Top, AutoSize = true, Font = new Font(Font, FontStyle.Bold), Padding = new Padding(0, 0, 0, 8) };
+        var tabs = new TabControl { Dock = DockStyle.Fill };
 
-        var cmbEnv = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Dock = DockStyle.Fill };
+        var tabEnv = new TabPage(T("site_dlg.tab_env")) { BackColor = _theme.BgPanel, ForeColor = _theme.TextPrimary, Padding = new Padding(12) };
+        var tblEnv = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, AutoScroll = true };
+        tblEnv.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize)); tblEnv.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        var cmbEnv = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Dock = DockStyle.Fill, BackColor = _theme.BgInput, ForeColor = _theme.TextPrimary };
         cmbEnv.Items.AddRange(new object[] { T("env.unset"), T("env.production"), T("env.staging"), T("env.development"), T("env.other") });
         cmbEnv.SelectedIndex = Math.Clamp((int)_editEnv, 0, 4);
-        root.Controls.Add(CreateLabel(T("site_dlg.env_label")), 0, 1); root.Controls.Add(cmbEnv, 1, 1);
+        tblEnv.Controls.Add(CreateLabel(T("site_dlg.env_label")), 0, 0); tblEnv.Controls.Add(cmbEnv, 1, 0);
 
         var colorPanel = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, WrapContents = false };
-        var txtColor = new TextBox { Width = 110, Text = _editAccentColorHex };
+        var txtColor = new TextBox { Width = 110, Text = _editAccentColorHex, BackColor = _theme.BgInput, ForeColor = _theme.TextPrimary };
+        var colorSwatch = new Panel { Width = 24, Height = 24, BorderStyle = BorderStyle.FixedSingle, Margin = new Padding(4, 2, 4, 2) };
+        void RefreshSwatch()
+        {
+            string eff = ServerProtectionHelper.ResolveEffectiveAccentColorHex((ServerEnvironmentKind)Math.Clamp(cmbEnv.SelectedIndex, 0, 4), txtColor.Text);
+            colorSwatch.BackColor = ServerProtectionHelper.IsValidHexColor(eff) ? ColorTranslator.FromHtml(eff) : _theme.BgSubPanel;
+        }
         var btnPickColor = CreateButton("...", padH: 8); var btnResetColor = CreateButton(T("site_dlg.color_reset"), padH: 8);
         ThemeManager.StyleButton(btnPickColor, _theme); ThemeManager.StyleButton(btnResetColor, _theme);
         btnPickColor.Click += (_, _) =>
         {
             using var cd = new ColorDialog();
             if (ServerProtectionHelper.IsValidHexColor(txtColor.Text)) cd.Color = ColorTranslator.FromHtml(txtColor.Text.Trim());
-            if (cd.ShowDialog(dlg) == DialogResult.OK) txtColor.Text = $"#{cd.Color.R:X2}{cd.Color.G:X2}{cd.Color.B:X2}";
+            if (cd.ShowDialog(dlg) == DialogResult.OK) { txtColor.Text = $"#{cd.Color.R:X2}{cd.Color.G:X2}{cd.Color.B:X2}"; RefreshSwatch(); }
         };
-        btnResetColor.Click += (_, _) => txtColor.Text = ServerProtectionHelper.GetDefaultAccentColorHex((ServerEnvironmentKind)Math.Clamp(cmbEnv.SelectedIndex, 0, 4));
+        btnResetColor.Click += (_, _) => { txtColor.Text = ServerProtectionHelper.GetDefaultAccentColorHex((ServerEnvironmentKind)Math.Clamp(cmbEnv.SelectedIndex, 0, 4)); RefreshSwatch(); };
+        txtColor.TextChanged += (_, _) => RefreshSwatch();
         cmbEnv.SelectedIndexChanged += (_, _) =>
         {
             var chosenEnv = (ServerEnvironmentKind)Math.Clamp(cmbEnv.SelectedIndex, 0, 4);
             if (string.IsNullOrWhiteSpace(txtColor.Text) || Enum.GetValues<ServerEnvironmentKind>().Any(e => string.Equals(ServerProtectionHelper.GetDefaultAccentColorHex(e), txtColor.Text.Trim(), StringComparison.OrdinalIgnoreCase)))
                 txtColor.Text = ServerProtectionHelper.GetDefaultAccentColorHex(chosenEnv);
+            RefreshSwatch();
         };
-        colorPanel.Controls.AddRange(new Control[] { txtColor, btnPickColor, btnResetColor });
-        root.Controls.Add(CreateLabel(T("site_dlg.color_label")), 0, 2); root.Controls.Add(colorPanel, 1, 2);
+        RefreshSwatch();
+        colorPanel.Controls.AddRange(new Control[] { txtColor, colorSwatch, btnPickColor, btnResetColor });
+        tblEnv.Controls.Add(CreateLabel(T("site_dlg.color_label")), 0, 1); tblEnv.Controls.Add(colorPanel, 1, 1);
+        tabEnv.Controls.Add(tblEnv);
 
-        var cmbProtect = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Dock = DockStyle.Fill };
+        var tabProtect = new TabPage(T("site_dlg.tab_protect")) { BackColor = _theme.BgPanel, ForeColor = _theme.TextPrimary, Padding = new Padding(12) };
+        var tblProt = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, AutoScroll = true };
+        tblProt.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize)); tblProt.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        var cmbProtect = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Dock = DockStyle.Fill, BackColor = _theme.BgInput, ForeColor = _theme.TextPrimary };
         cmbProtect.Items.AddRange(new object[] { T("protect.normal"), T("protect.strict_confirm"), T("protect.read_only") });
         cmbProtect.SelectedIndex = Math.Clamp((int)_editProtectionLevel, 0, 2);
-        root.Controls.Add(CreateLabel(T("site_dlg.protect_label")), 0, 3); root.Controls.Add(cmbProtect, 1, 3);
+        tblProt.Controls.Add(CreateLabel(T("site_dlg.protect_label")), 0, 0); tblProt.Controls.Add(cmbProtect, 1, 0);
+        var chkReqBk = new CheckBox { Text = T("site_dlg.require_backup"), AutoSize = true, Checked = _editRequireBackupOnOverwrite, Margin = new Padding(0, 10, 0, 8) };
+        tblProt.Controls.Add(chkReqBk, 0, 1); tblProt.SetColumnSpan(chkReqBk, 2);
+        var lblProtNote = new Label { Text = T("site_dlg.protect_notice"), AutoSize = true, MaximumSize = new Size(520, 0), ForeColor = _theme.TextSecondary, Margin = new Padding(0, 6, 0, 0) };
+        tblProt.Controls.Add(lblProtNote, 0, 2); tblProt.SetColumnSpan(lblProtNote, 2);
+        tabProtect.Controls.Add(tblProt);
 
-        var chkReqBk = new CheckBox { Text = T("site_dlg.require_backup"), AutoSize = true, Checked = _editRequireBackupOnOverwrite, Margin = new Padding(0, 6, 0, 4) };
-        root.Controls.Add(chkReqBk, 0, 4); root.SetColumnSpan(chkReqBk, 2);
-        var chkSyncDef = new CheckBox { Text = T("site_dlg.sync_default"), AutoSize = true, Checked = _editEnableSyncBrowsing, Margin = new Padding(0, 2, 0, 8) };
-        root.Controls.Add(chkSyncDef, 0, 5); root.SetColumnSpan(chkSyncDef, 2);
-
-        var cmbLocalWs = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Dock = DockStyle.Fill };
+        var tabWs = new TabPage(T("site_dlg.tab_workspace")) { BackColor = _theme.BgPanel, ForeColor = _theme.TextPrimary, Padding = new Padding(12) };
+        var tblWs = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, AutoScroll = true };
+        tblWs.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize)); tblWs.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        var cmbLocalWs = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Dock = DockStyle.Fill, BackColor = _theme.BgInput, ForeColor = _theme.TextPrimary };
         cmbLocalWs.Items.AddRange(new object[] { T("ws.unrestricted"), T("ws.warn"), T("ws.block") });
         cmbLocalWs.SelectedIndex = Math.Clamp((int)_editLocalWorkspaceMode, 0, 2);
-        root.Controls.Add(CreateLabel(T("site_dlg.local_ws_mode")), 0, 6); root.Controls.Add(cmbLocalWs, 1, 6);
+        tblWs.Controls.Add(CreateLabel(T("site_dlg.local_ws_mode")), 0, 0); tblWs.Controls.Add(cmbLocalWs, 1, 0);
 
-        var lblLocalHint = new Label { Text = T("site_dlg.local_ws_root_hint", _currentLocalPath), AutoSize = true, ForeColor = _theme.TextSecondary, Margin = new Padding(0, 2, 0, 4) };
-        root.Controls.Add(lblLocalHint, 0, 7); root.SetColumnSpan(lblLocalHint, 2);
-        var lblExtra = CreateLabel(T("site_dlg.local_ws_extra"));
-        root.Controls.Add(lblExtra, 0, 8); root.SetColumnSpan(lblExtra, 2);
-        var txtExtraDirs = new TextBox { Multiline = true, ScrollBars = ScrollBars.Vertical, Height = 76, Dock = DockStyle.Fill, Text = string.Join(Environment.NewLine, _editAllowedLocalWorkspaceDirs), BackColor = _theme.BgInput, ForeColor = _theme.TextPrimary };
-        root.Controls.Add(txtExtraDirs, 0, 9); root.SetColumnSpan(txtExtraDirs, 2);
+        var lstLocalDirs = new ListBox { Height = 92, Dock = DockStyle.Fill, BackColor = _theme.BgList, ForeColor = _theme.TextPrimary };
+        foreach (var d in _editAllowedLocalWorkspaceDirs) if (!string.IsNullOrWhiteSpace(d)) lstLocalDirs.Items.Add(d.Trim());
+        var lblWsDirs = CreateLabel(T("site_dlg.local_ws_extra"));
+        tblWs.Controls.Add(lblWsDirs, 0, 1); tblWs.SetColumnSpan(lblWsDirs, 2);
+        tblWs.Controls.Add(lstLocalDirs, 0, 2); tblWs.SetColumnSpan(lstLocalDirs, 2);
 
-        var cmbRemoteWs = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Dock = DockStyle.Fill };
+        var wsBtnBar = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, WrapContents = true };
+        var btnAddCurrentLocal = CreateButton(T("site_dlg.add_current_local_btn"), padH: 8);
+        var btnAddWsDir = CreateButton(T("site_dlg.add_folder_btn"), padH: 8);
+        var btnRemWsDir = CreateButton(T("site_dlg.remove_folder_btn"), padH: 8);
+        ThemeManager.StyleButton(btnAddCurrentLocal, _theme); ThemeManager.StyleButton(btnAddWsDir, _theme); ThemeManager.StyleButton(btnRemWsDir, _theme);
+        btnAddCurrentLocal.Click += (_, _) =>
+        {
+            if (!string.IsNullOrWhiteSpace(_currentLocalPath))
+            {
+                string curL = _currentLocalPath.Trim();
+                if (!lstLocalDirs.Items.Cast<string>().Any(x => string.Equals(x, curL, StringComparison.OrdinalIgnoreCase)))
+                    lstLocalDirs.Items.Add(curL);
+            }
+        };
+        btnAddWsDir.Click += (_, _) =>
+        {
+            using var fbd = new FolderBrowserDialog { InitialDirectory = Directory.Exists(_currentLocalPath) ? _currentLocalPath : Environment.GetFolderPath(Environment.SpecialFolder.UserProfile) };
+            if (fbd.ShowDialog(dlg) == DialogResult.OK && !string.IsNullOrWhiteSpace(fbd.SelectedPath))
+            {
+                string picked = fbd.SelectedPath.Trim();
+                if (!lstLocalDirs.Items.Cast<string>().Any(x => string.Equals(x, picked, StringComparison.OrdinalIgnoreCase)))
+                    lstLocalDirs.Items.Add(picked);
+            }
+        };
+        btnRemWsDir.Click += (_, _) => { if (lstLocalDirs.SelectedIndex >= 0) lstLocalDirs.Items.RemoveAt(lstLocalDirs.SelectedIndex); };
+        wsBtnBar.Controls.AddRange(new Control[] { btnAddCurrentLocal, btnAddWsDir, btnRemWsDir });
+        tblWs.Controls.Add(wsBtnBar, 0, 3); tblWs.SetColumnSpan(wsBtnBar, 2);
+
+        var cmbRemoteWs = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Dock = DockStyle.Fill, BackColor = _theme.BgInput, ForeColor = _theme.TextPrimary };
         cmbRemoteWs.Items.AddRange(new object[] { T("ws.unrestricted"), T("ws.warn"), T("ws.block") });
         cmbRemoteWs.SelectedIndex = Math.Clamp((int)_editRemoteWorkspaceMode, 0, 2);
-        root.Controls.Add(CreateLabel(T("site_dlg.remote_ws_mode")), 0, 10); root.Controls.Add(cmbRemoteWs, 1, 10);
+        tblWs.Controls.Add(CreateLabel(T("site_dlg.remote_ws_mode")), 0, 4); tblWs.Controls.Add(cmbRemoteWs, 1, 4);
 
         var lblRemRoot = CreateLabel(T("site_dlg.remote_ws_root_label"));
-        root.Controls.Add(lblRemRoot, 0, 11); root.SetColumnSpan(lblRemRoot, 2);
+        tblWs.Controls.Add(lblRemRoot, 0, 5); tblWs.SetColumnSpan(lblRemRoot, 2);
+        var remRootRow = new TableLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, ColumnCount = 2, RowCount = 1 };
+        remRootRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100)); remRootRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        remRootRow.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         var txtRemoteWsRoot = new TextBox { Dock = DockStyle.Fill, Text = _editRemoteWorkspaceRoot, BackColor = _theme.BgInput, ForeColor = _theme.TextPrimary };
-        root.Controls.Add(txtRemoteWsRoot, 0, 12); root.SetColumnSpan(txtRemoteWsRoot, 2);
+        var btnSetCurRem = CreateButton(T("site_dlg.set_current_remote_btn"), padH: 8);
+        ThemeManager.StyleButton(btnSetCurRem, _theme);
+        btnSetCurRem.Click += (_, _) =>
+        {
+            string curR = string.IsNullOrWhiteSpace(_txtRemotePath.Text) ? "/" : _txtRemotePath.Text.Trim();
+            txtRemoteWsRoot.Text = FtpTransferEngine.NormalizeRemotePath(curR);
+        };
+        remRootRow.Controls.Add(txtRemoteWsRoot, 0, 0); remRootRow.Controls.Add(btnSetCurRem, 1, 0);
+        tblWs.Controls.Add(remRootRow, 0, 6); tblWs.SetColumnSpan(remRootRow, 2);
+        tabWs.Controls.Add(tblWs);
 
-        var cmbCaseMode = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Dock = DockStyle.Fill };
+        var tabCmp = new TabPage(T("site_dlg.tab_compare")) { BackColor = _theme.BgPanel, ForeColor = _theme.TextPrimary, Padding = new Padding(12) };
+        var tblCmp = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, AutoScroll = true };
+        tblCmp.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize)); tblCmp.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        var chkSyncDef = new CheckBox { Text = T("site_dlg.sync_default"), AutoSize = true, Checked = _editEnableSyncBrowsing, Margin = new Padding(0, 4, 0, 10) };
+        tblCmp.Controls.Add(chkSyncDef, 0, 0); tblCmp.SetColumnSpan(chkSyncDef, 2);
+
+        var cmbCaseMode = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Dock = DockStyle.Fill, Enabled = !isS3Selected, BackColor = _theme.BgInput, ForeColor = _theme.TextPrimary };
         cmbCaseMode.Items.AddRange(new object[] { T("case_mode.auto"), T("case_mode.sensitive"), T("case_mode.insensitive") });
-        cmbCaseMode.SelectedIndex = Math.Clamp((int)_editFilenameCaseSensitivity, 0, 2);
-        root.Controls.Add(CreateLabel(T("site_dlg.case_mode_label")), 0, 13); root.Controls.Add(cmbCaseMode, 1, 13);
+        cmbCaseMode.SelectedIndex = isS3Selected ? (int)FilenameCaseSensitivityMode.CaseSensitive : Math.Clamp((int)_editFilenameCaseSensitivity, 0, 2);
+        tblCmp.Controls.Add(CreateLabel(T("site_dlg.case_mode_label")), 0, 1); tblCmp.Controls.Add(cmbCaseMode, 1, 1);
+        if (isS3Selected)
+        {
+            var lblS3Note = new Label { Text = T("site_dlg.s3_case_locked_note"), AutoSize = true, MaximumSize = new Size(520, 0), ForeColor = _theme.AccentWarning, Margin = new Padding(0, 6, 0, 0) };
+            tblCmp.Controls.Add(lblS3Note, 0, 2); tblCmp.SetColumnSpan(lblS3Note, 2);
+        }
+        tabCmp.Controls.Add(tblCmp);
 
-        var footer = new FlowLayoutPanel { Dock = DockStyle.Bottom, Height = 42, FlowDirection = FlowDirection.RightToLeft, Padding = new Padding(0, 6, 0, 0) };
-        var btnCancel = CreateButton(T("common.cancel"), padH: 14); btnCancel.DialogResult = DialogResult.Cancel; ThemeManager.StyleButton(btnCancel, _theme);
-        var btnOk = CreateButton(T("site_dlg.save_btn"), bold: true, padH: 14); ThemeManager.StyleButton(btnOk, _theme, _theme.AccentPrimary);
-        btnOk.Click += (_, _) =>
+        tabs.TabPages.AddRange(new[] { tabEnv, tabProtect, tabWs, tabCmp });
+
+        var footer = new FlowLayoutPanel { Dock = DockStyle.Bottom, Height = 44, FlowDirection = FlowDirection.RightToLeft, Padding = new Padding(0, 8, 0, 0) };
+        var btnCancel = CreateButton(T("common.cancel"), padH: 12); btnCancel.DialogResult = DialogResult.Cancel; ThemeManager.StyleButton(btnCancel, _theme);
+        var btnApplyOnly = CreateButton(T("site_dlg.apply_unsaved_btn"), padH: 10); ThemeManager.StyleButton(btnApplyOnly, _theme);
+        var btnApplySave = CreateButton(T("site_dlg.apply_and_save_btn"), bold: true, padH: 12); ThemeManager.StyleButton(btnApplySave, _theme, _theme.AccentPrimary);
+
+        bool TryValidateAndCommit(bool saveNow)
         {
             string cText = txtColor.Text.Trim();
             if (!string.IsNullOrEmpty(cText) && !ServerProtectionHelper.IsValidHexColor(cText))
             {
+                tabs.SelectedTab = tabEnv;
                 MessageBox.Show(dlg, T("site_dlg.invalid_color"), "FTPDX", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                return;
+                return false;
             }
             var chosenLocalWsMode = (WorkspaceBoundaryMode)Math.Clamp(cmbLocalWs.SelectedIndex, 0, 2);
             var chosenRemoteWsMode = (WorkspaceBoundaryMode)Math.Clamp(cmbRemoteWs.SelectedIndex, 0, 2);
-            var parsedExtras = txtExtraDirs.Text.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries).Select(x => x.Trim()).Where(x => !string.IsNullOrEmpty(x)).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
-            var candidateRoots = new List<string>(parsedExtras);
-            if (!string.IsNullOrWhiteSpace(_currentLocalPath)) candidateRoots.Insert(0, _currentLocalPath);
+            var parsedDirs = lstLocalDirs.Items.Cast<string>().Select(x => x.Trim()).Where(x => !string.IsNullOrEmpty(x)).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
             string enteredRemoteWsRoot = txtRemoteWsRoot.Text.Trim();
-            if (chosenLocalWsMode != WorkspaceBoundaryMode.Unrestricted && !ServerProtectionHelper.HasValidLocalWorkspaceRoots(candidateRoots))
+            if (chosenLocalWsMode != WorkspaceBoundaryMode.Unrestricted && !ServerProtectionHelper.HasValidLocalWorkspaceRoots(parsedDirs))
             {
+                tabs.SelectedTab = tabWs;
                 MessageBox.Show(dlg, T("site_dlg.workspace_root_required"), "FTPDX", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                return;
+                return false;
             }
             if (chosenRemoteWsMode != WorkspaceBoundaryMode.Unrestricted && string.IsNullOrWhiteSpace(enteredRemoteWsRoot))
             {
+                tabs.SelectedTab = tabWs;
                 MessageBox.Show(dlg, T("site_dlg.remote_ws_root_required"), "FTPDX", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                return;
+                return false;
             }
             _editEnv = (ServerEnvironmentKind)Math.Clamp(cmbEnv.SelectedIndex, 0, 4);
             _editAccentColorHex = string.IsNullOrEmpty(cText) ? "" : cText.ToUpperInvariant();
@@ -8617,15 +8880,22 @@ public class MainForm : Form
             _editRequireBackupOnOverwrite = chkReqBk.Checked;
             _editEnableSyncBrowsing = chkSyncDef.Checked;
             _editLocalWorkspaceMode = chosenLocalWsMode;
-            _editAllowedLocalWorkspaceDirs = parsedExtras;
+            _editAllowedLocalWorkspaceDirs = parsedDirs;
             _editRemoteWorkspaceMode = chosenRemoteWsMode;
             _editRemoteWorkspaceRoot = string.IsNullOrWhiteSpace(enteredRemoteWsRoot) ? "" : FtpTransferEngine.NormalizeRemotePath(enteredRemoteWsRoot);
-            _editFilenameCaseSensitivity = (FilenameCaseSensitivityMode)Math.Clamp(cmbCaseMode.SelectedIndex, 0, 2);
+            _editFilenameCaseSensitivity = isS3Selected ? FilenameCaseSensitivityMode.CaseSensitive : (FilenameCaseSensitivityMode)Math.Clamp(cmbCaseMode.SelectedIndex, 0, 2);
+            _hasUnsavedSiteProtectionChanges = !saveNow;
+            UpdateSiteProtectionButtonLabel();
             dlg.DialogResult = DialogResult.OK;
             dlg.Close();
-        };
-        footer.Controls.Add(btnCancel); footer.Controls.Add(btnOk);
-        dlg.Controls.Add(root); dlg.Controls.Add(footer); dlg.CancelButton = btnCancel;
+            if (saveNow) SaveCurrentBookmark();
+            return true;
+        }
+
+        btnApplyOnly.Click += (_, _) => TryValidateAndCommit(saveNow: false);
+        btnApplySave.Click += (_, _) => TryValidateAndCommit(saveNow: true);
+        footer.Controls.Add(btnCancel); footer.Controls.Add(btnApplyOnly); footer.Controls.Add(btnApplySave);
+        dlg.Controls.Add(tabs); dlg.Controls.Add(footer); dlg.Controls.Add(lblHdr); dlg.CancelButton = btnCancel;
         dlg.ShowDialog(this);
     }
 }

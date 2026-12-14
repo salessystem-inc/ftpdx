@@ -675,7 +675,8 @@ public enum BackupReconciliationStatus
     Incomplete = 6,
     ManifestMissing = 7,
     BackupIntegrityFailed = 8,
-    ManifestIncomplete = 9
+    ManifestIncomplete = 9,
+    ManifestMismatch = 10
 }
 
 public record UploadBackupSummary(
@@ -699,7 +700,8 @@ public record UploadBackupSummary(
     BackupReconciliationStatus ReconciliationStatus = BackupReconciliationStatus.NotRun,
     string? ReconciliationNote = null,
     int CorruptedOrMissingCount = 0,
-    int MissingManifestEntryCount = 0);
+    int MissingManifestEntryCount = 0,
+    int MismatchedManifestEntryCount = 0);
 
 public record TransferResult(
     int Completed,
@@ -12919,6 +12921,7 @@ public class FtpTransferEngine : IAsyncDisposable
         int verifiedIntactCount = 0;
         int verifiedCorruptedCount = 0;
         int verifiedMissingManifestEntries = 0;
+        int verifiedMismatchedManifestEntries = 0;
         long verifiedIntactBytes = 0;
         int newFileCount = 0;
         bool manifestFileExists = false;
@@ -12992,6 +12995,7 @@ public class FtpTransferEngine : IAsyncDisposable
                 int passIntact = 0;
                 int passCorrupted = 0;
                 int passMissingManifestEntries = 0;
+                int passMismatchedManifestEntries = 0;
                 long passBytes = 0;
                 int passNew = 0;
 
@@ -13029,6 +13033,7 @@ public class FtpTransferEngine : IAsyncDisposable
                             }
                             else if (hasMem && memSnap!.RemoteExisted && VerifySnapshotIntactMemoized(memSnap, ct))
                             {
+                                passMismatchedManifestEntries++;
                                 winner = memSnap;
                                 winnerIntact = true;
                             }
@@ -13053,6 +13058,7 @@ public class FtpTransferEngine : IAsyncDisposable
                             else if (!string.Equals(memSnap!.Sha256, diskItem.Snap.Sha256, StringComparison.OrdinalIgnoreCase) &&
                                      VerifySnapshotIntactMemoized(memSnap, ct))
                             {
+                                passMismatchedManifestEntries++;
                                 winner = memSnap;
                                 winnerIntact = true;
                             }
@@ -13088,6 +13094,7 @@ public class FtpTransferEngine : IAsyncDisposable
                     verifiedIntactCount = passIntact;
                     verifiedCorruptedCount = passCorrupted;
                     verifiedMissingManifestEntries = passMissingManifestEntries;
+                    verifiedMismatchedManifestEntries = passMismatchedManifestEntries;
                     verifiedIntactBytes = passBytes;
                     newFileCount = passNew;
                     onBackupProgress?.Invoke(passChecked, passIntact, Math.Max(1, totalCandidates), remotePath);
@@ -13100,6 +13107,7 @@ public class FtpTransferEngine : IAsyncDisposable
                     verifiedIntactCount = passIntact;
                     verifiedCorruptedCount = passCorrupted;
                     verifiedMissingManifestEntries = passMissingManifestEntries;
+                    verifiedMismatchedManifestEntries = passMismatchedManifestEntries;
                     verifiedIntactBytes = passBytes;
                     newFileCount = passNew;
                     break;
@@ -13113,6 +13121,7 @@ public class FtpTransferEngine : IAsyncDisposable
                     verifiedIntactCount = passIntact;
                     verifiedCorruptedCount = passCorrupted;
                     verifiedMissingManifestEntries = passMissingManifestEntries;
+                    verifiedMismatchedManifestEntries = passMismatchedManifestEntries;
                     verifiedIntactBytes = passBytes;
                     newFileCount = passNew;
                     break;
@@ -13184,11 +13193,10 @@ public class FtpTransferEngine : IAsyncDisposable
                 verifiedIntactCount = passIntact;
                 verifiedCorruptedCount = passCorrupted;
                 verifiedMissingManifestEntries = passMissingManifestEntries;
+                verifiedMismatchedManifestEntries = passMismatchedManifestEntries;
                 verifiedIntactBytes = passBytes;
                 newFileCount = passNew;
 
-                // P2-03 / P2-04 (v1.3.2) & P2-01 (v1.3.3):
-                // 管理ファイル消失・実ファイル異常・正常管理エントリ欠落をそれぞれ Verified と厳密区別する
                 bool manifestExpected = totalCandidates > 0 || summary.BackedUpCount > 0 || !string.IsNullOrWhiteSpace(summary.ManifestPath);
                 if (!manifestFileExists && manifestExpected)
                 {
@@ -13201,9 +13209,18 @@ public class FtpTransferEngine : IAsyncDisposable
                 else if (passCorrupted > 0)
                 {
                     finalStatus = BackupReconciliationStatus.BackupIntegrityFailed;
-                    string missingPart = passMissingManifestEntries > 0 ? $"、管理エントリ欠落 {passMissingManifestEntries:N0} 件" : "";
-                    finalNote = $"バックアップ実ファイルの検証で {passCorrupted:N0} 件の欠損または SHA-256 不一致{missingPart}を検出しました（健全確認済み: {passIntact:N0} 件）。";
+                    string extraManifestIssue = "";
+                    if (passMismatchedManifestEntries > 0) extraManifestIssue += $"、管理情報不一致 {passMismatchedManifestEntries:N0} 件";
+                    if (passMissingManifestEntries > 0) extraManifestIssue += $"、管理エントリ欠落 {passMissingManifestEntries:N0} 件";
+                    finalNote = $"バックアップ実ファイルの検証で {passCorrupted:N0} 件の欠損または SHA-256 不一致{extraManifestIssue}を検出しました（健全確認済み: {passIntact:N0} 件）。";
                     log?.Invoke($"[バックアップ最終検証・整合性異常] {finalNote}");
+                }
+                else if (passMismatchedManifestEntries > 0)
+                {
+                    finalStatus = BackupReconciliationStatus.ManifestMismatch;
+                    string missingSuffix = passMissingManifestEntries > 0 ? $"（欠落 {passMissingManifestEntries:N0} 件併発）" : "";
+                    finalNote = $"バックアップ実ファイルは {passIntact:N0} 件健全ですが、manifest.json の記録と実ファイルの不一致を {passMismatchedManifestEntries:N0} 件検出しました{missingSuffix}。";
+                    log?.Invoke($"[バックアップ最終検証・管理情報不一致] {finalNote}");
                 }
                 else if (passMissingManifestEntries > 0)
                 {
@@ -13237,7 +13254,8 @@ public class FtpTransferEngine : IAsyncDisposable
                 ReconciliationStatus = BackupReconciliationStatus.Canceled,
                 ReconciliationNote = cancelNote,
                 CorruptedOrMissingCount = verifiedCorruptedCount,
-                MissingManifestEntryCount = verifiedMissingManifestEntries
+                MissingManifestEntryCount = verifiedMissingManifestEntries,
+                MismatchedManifestEntryCount = verifiedMismatchedManifestEntries
             };
         }
 
@@ -13255,7 +13273,8 @@ public class FtpTransferEngine : IAsyncDisposable
             ReconciliationStatus = finalStatus,
             ReconciliationNote = finalNote,
             CorruptedOrMissingCount = verifiedCorruptedCount,
-            MissingManifestEntryCount = verifiedMissingManifestEntries
+            MissingManifestEntryCount = verifiedMissingManifestEntries,
+            MismatchedManifestEntryCount = verifiedMismatchedManifestEntries
         };
     }
 
@@ -13290,7 +13309,8 @@ public class FtpTransferEngine : IAsyncDisposable
                     backupReconciliationStatus = backupSummary.ReconciliationStatus.ToString(),
                     backupReconciliationNote = backupSummary.ReconciliationNote ?? "",
                     backupCorruptedOrMissingCount = backupSummary.CorruptedOrMissingCount,
-                    backupMissingManifestEntryCount = backupSummary.MissingManifestEntryCount
+                    backupMissingManifestEntryCount = backupSummary.MissingManifestEntryCount,
+                    backupMismatchedManifestEntryCount = backupSummary.MismatchedManifestEntryCount
                 };
                 string json = JsonSerializer.Serialize(payload, new JsonSerializerOptions { WriteIndented = true });
                 string tmpPath = BuildIndependentLocalTempPath(resultPath);

@@ -1,3 +1,30 @@
+## [v1.4.1] - 2026-12-14 (v1.4.0 Deep Audit Polish — 6 Fixes Across Resource Cleanup, Flyout Localization/Locking, Live Status Sync, Collapsible Log Resize & Dark Mode Dialog Polish)
+
+### Fixed & Polished
+- **[P1-01] Removed unparented legacy WinForms bookmark buttons & themed Manage menu (`MainForm.cs`)**: Removed orphaned `_btnDeleteBookmark`, `_btnImportIni`, and `_btnExportIni` controls and applied `ThemeColorTable` plus immediate v1.4.0 label/badge restyling inside `ApplyTheme()`.
+- **[P1-02] Synced Avalonia `Manage ▾` flyout language & enabled states (`MainWindow.cs`)**: Promoted `_miBmManageDelete`, `_miBmManageImport`, and `_miBmManageExport` to fields, re-translating them in `ApplyLocalizedTexts()` and locking Delete/Import while connected or busy.
+- **[P1-03] Live UI synchronization after protocol, archive, and recovery changes (`MainForm.cs`, `MainWindow.cs`)**: Refreshed security flags on protocol switches, refreshed the compact transfer summary after Avalonia remote archive changes, and updated/disabled the session-strip pending recovery button after dialog completion and during busy operations.
+- **[P2-01] Collapsible bottom log resize stability & live height persistence (`MainForm.cs`, `MainWindow.cs`)**: Locked `_mainSplit.FixedPanel = FixedPanel.Panel2` while collapsed in WinForms and captured live `RowDefinitions[2].ActualHeight` on Avalonia window close.
+- **[P2-02] 4-Tab Site Protection dialog Dark Mode polish & 1-click workspace buttons (`MainForm.cs`, `DesktopDialogs.cs`, `LocalizationManager.cs`, `lang/*.json`)**: Styled WinForms ComboBoxes for Dark Mode and added `Add Current Local Folder` and `Use Current Remote Path` helper buttons on all 3 OSes.
+- **[Tests]** Added 3 `[Fact]` tests covering manifest relative-path mismatch, `UpsertAtomic` workspace root isolation persistence, and transfer summary edge cases (604 total cases: 567 Core on 3 OSes + 37 Windows).
+
+## [v1.4.0] - 2026-12-14 (3-OS Desktop UI/UX Redesign + All 3 v1.3.3 Review P2 Fixes)
+
+### UI/UX Improvements (Windows WinForms & macOS/Linux Avalonia UI — 100% Feature Parity Preserved)
+- **Organized Bookmark & Connection Bars**: Grouped Delete / INI Import / INI Export into a compact `Manage ▾` menu while keeping search, selection, Save, and Site Env/Protection always visible; separated Connection Bar with live security indicators (disabled cert check, plaintext HTTP, SSH key).
+- **Active Session & Protection Strip**: Dedicated compact bar shown only while connected, displaying live session bookmark/environment/host/protocol/protection/backup-required state, current remote path, and instant Pending Recovery button.
+- **Streamlined Transfer Toolbar & Collapsible Transfer Settings**: Kept Upload / Download / Preview / Cancel front and center while grouping detailed options (filters, workers, skip-same-size, backup dir, remote archive) into a toggleable panel with persisted expand/collapse state and an always-visible clickable summary that warns on backup-required conflicts.
+- **View/Compare Bar & Compact Diff Summary**: Placed Diff / Filter / Sync Browse / Show Hidden / Legend toggle right above the dual panes with a 1-line compact diff summary (including estimated case-mode warnings) and expandable full legend.
+- **Unified 2-Row Dual-Pane Toolbars**: Symmetrical Path row (Up + full-width Path + Folder action + Refresh) and Search/Selection row (Search + Clear + Select All + Clear Selection) on both Local and Remote panes.
+- **Collapsible Bottom Log & Failed Alert Badge**: Collapsible Log/Failed tabs with persisted state/height while keeping progress bar, status text, and red Failed count badge always visible.
+- **4-Tab Site Env & Protection Dialog**: Grouped into `A. Environment & Color`, `B. Server Protection`, `C. Workspace Limits` (folder picker add/remove list), and `D. Compare & Browsing` (Amazon S3 case-sensitive lock), with explicit `Apply to Form (Unsaved)` vs `Apply & Save Bookmark` actions and `*` unsaved indicator.
+
+### Fixed & Hardened (All 3 v1.3.3 Review P2 Items)
+- **[P2-01] Manifest Entry Mismatch Detection (`FtpTransferEngine.cs`, `MainForm.cs`, `MainWindow.cs`)**: Added `BackupReconciliationStatus.ManifestMismatch` and `MismatchedManifestEntryCount` so fallback to an intact in-memory file never masks a mismatched disk `manifest.json` as `Verified`.
+- **[P2-02] Independent Protected Workspace Roots (`BookmarkManager.cs`, `FfftpIniMigrator.cs`, `ServerProtectionPolicy.cs`, `MainForm.cs`, `MainWindow.cs`)**: Added `WorkspaceRootsExplicitlyConfigured` one-time migration so subsequent edits to initial Local/Remote folders never alter protected boundaries.
+- **[P2-03] Enforced Case-Sensitive Diff on Amazon S3 (`DirectoryDiffEngine.cs`, `MainForm.cs`, `DesktopDialogs.cs`, `MainWindow.cs`)**: Prioritized S3 case sensitivity ahead of per-bookmark overrides and locked the UI option for S3 bookmarks.
+- **[Tests]** Added 5 `[Fact]` tests covering all 3 P2 fixes, transfer settings summary warnings, and v1.4.0 UI layout settings compatibility (601 total cases: 564 Core on 3 OSes + 37 Windows).
+
 ## [v1.3.3] - 2026-12-14 (All 3 v1.3.2 Review P2 Fixes: Manifest Entry-Omission Detection, Distinct Unset vs Explicit `/` Remote Workspace Root & Per-Bookmark Case-Sensitivity Rules with Estimated Badge)
 
 ### Fixed & Hardened

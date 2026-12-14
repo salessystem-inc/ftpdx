@@ -38,7 +38,7 @@ public static class FfftpIniMigrator
 {
     public const string DefaultMasterPassword = "DefaultPassword";
     public const int MaxFfftpMasterPasswordUtf8Bytes = 128;
-    private const string GeneratorVersion = "1.3.3";
+    private const string GeneratorVersion = "1.4.1";
 
     /// <summary>
     /// P2-01 (v1.1.20): 未入力または FFFTP の公開既定固定鍵 ("DefaultPassword") の手入力かを判定する。
@@ -399,6 +399,21 @@ public static class FfftpIniMigrator
                 }
             }
 
+            bool explicitWs = ParseBoolFlexible(GetVal(kv, "FTPDX_WorkspaceRootsExplicit"), false);
+            if (!explicitWs)
+            {
+                if (localWsMode != WorkspaceBoundaryMode.Unrestricted && !string.IsNullOrWhiteSpace(localDir))
+                {
+                    var cmp = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+                    if (!allowedLocalDirs.Any(d => string.Equals(d, localDir.Trim(), cmp)))
+                        allowedLocalDirs.Insert(0, localDir.Trim());
+                }
+                if (remoteWsMode != WorkspaceBoundaryMode.Unrestricted && string.IsNullOrWhiteSpace(remoteWsRoot))
+                {
+                    string normInit = FtpTransferEngine.NormalizeRemotePath(remoteDir);
+                    if (normInit != "/") remoteWsRoot = normInit;
+                }
+            }
             var bm = new FtpBookmark
             {
                 Name = uniqueName,
@@ -423,7 +438,8 @@ public static class FfftpIniMigrator
                 AllowedLocalWorkspaceDirs = allowedLocalDirs,
                 RemoteWorkspaceMode = remoteWsMode,
                 RemoteWorkspaceRoot = remoteWsRoot,
-                FilenameCaseSensitivity = filenameCaseMode
+                FilenameCaseSensitivity = filenameCaseMode,
+                WorkspaceRootsExplicitlyConfigured = true
             };
             bm.Password = plainPassword;
 
@@ -624,6 +640,7 @@ public static class FfftpIniMigrator
             if (b.RemoteWorkspaceMode != WorkspaceBoundaryMode.Unrestricted) sb.AppendLine($"FTPDX_RemoteWorkspaceMode={b.RemoteWorkspaceMode}");
             if (!string.IsNullOrWhiteSpace(b.RemoteWorkspaceRoot)) sb.AppendLine($"FTPDX_RemoteWorkspaceRoot={EscapeFfftpIniValue(FtpTransferEngine.NormalizeRemotePath(b.RemoteWorkspaceRoot))}");
             if (b.FilenameCaseSensitivity != FilenameCaseSensitivityMode.Auto) sb.AppendLine($"FTPDX_FilenameCaseSensitivity={b.FilenameCaseSensitivity}");
+            if (b.WorkspaceRootsExplicitlyConfigured) sb.AppendLine("FTPDX_WorkspaceRootsExplicit=1");
             sb.AppendLine();
         }
 
