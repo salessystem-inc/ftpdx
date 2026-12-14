@@ -14556,16 +14556,16 @@ public sealed class PlatformServicesTests : IDisposable
     {
         // v1.5.0:
         Assert.Equal(5, TransferConcurrencyPolicy.DefaultWorkers);
-        Assert.Equal(16, TransferConcurrencyPolicy.GetMaxWorkersForProtocol(EncryptionOption.Auto));
-        Assert.Equal(16, TransferConcurrencyPolicy.GetMaxWorkersForProtocol(EncryptionOption.ExplicitFtps));
-        Assert.Equal(16, TransferConcurrencyPolicy.GetMaxWorkersForProtocol(EncryptionOption.Sftp));
-        Assert.Equal(32, TransferConcurrencyPolicy.GetMaxWorkersForProtocol(EncryptionOption.AmazonS3));
-        Assert.Equal(32, TransferConcurrencyPolicy.GetMaxWorkersForProtocol(EncryptionOption.WebDavHttps));
-        Assert.Equal(32, TransferConcurrencyPolicy.GetMaxWorkersForProtocol(EncryptionOption.WebDavHttp));
+        Assert.Equal(32, TransferConcurrencyPolicy.GetMaxWorkersForProtocol(EncryptionOption.Auto));
+        Assert.Equal(32, TransferConcurrencyPolicy.GetMaxWorkersForProtocol(EncryptionOption.ExplicitFtps));
+        Assert.Equal(32, TransferConcurrencyPolicy.GetMaxWorkersForProtocol(EncryptionOption.Sftp));
+        Assert.Equal(64, TransferConcurrencyPolicy.GetMaxWorkersForProtocol(EncryptionOption.AmazonS3));
+        Assert.Equal(64, TransferConcurrencyPolicy.GetMaxWorkersForProtocol(EncryptionOption.WebDavHttps));
+        Assert.Equal(64, TransferConcurrencyPolicy.GetMaxWorkersForProtocol(EncryptionOption.WebDavHttp));
 
-        Assert.Equal(16, TransferConcurrencyPolicy.ClampWorkersForProtocol(32, EncryptionOption.ExplicitFtps));
-        Assert.Equal(32, TransferConcurrencyPolicy.ClampWorkersForProtocol(32, EncryptionOption.AmazonS3));
-        Assert.Equal(32, TransferConcurrencyPolicy.ClampWorkersForProtocol(64, EncryptionOption.WebDavHttps));
+        Assert.Equal(32, TransferConcurrencyPolicy.ClampWorkersForProtocol(48, EncryptionOption.ExplicitFtps));
+        Assert.Equal(64, TransferConcurrencyPolicy.ClampWorkersForProtocol(64, EncryptionOption.AmazonS3));
+        Assert.Equal(64, TransferConcurrencyPolicy.ClampWorkersForProtocol(96, EncryptionOption.WebDavHttps));
 
         Assert.False(TransferConcurrencyPolicy.ShouldWarnHighConcurrency(10, EncryptionOption.ExplicitFtps));
         Assert.True(TransferConcurrencyPolicy.ShouldWarnHighConcurrency(11, EncryptionOption.ExplicitFtps));
@@ -14588,7 +14588,7 @@ public sealed class PlatformServicesTests : IDisposable
             utcNowProvider: () => fakeNow);
 
         Assert.Equal(5, ftpTurbo.CurrentLimit);
-        Assert.Equal(16, ftpTurbo.ProtocolMax);
+        Assert.Equal(32, ftpTurbo.ProtocolMax);
         Assert.False(ftpTurbo.HasLearnedCap);
 
         for (int i = 0; i < 5; i++) Assert.False(ftpTurbo.RecordSuccess().Increased);
@@ -14624,7 +14624,7 @@ public sealed class PlatformServicesTests : IDisposable
             EncryptionOption.AmazonS3, totalJobs: 500,
             minRampIntervalOverride: TimeSpan.Zero,
             utcNowProvider: () => fakeNow);
-        Assert.Equal(32, s3Turbo.ProtocolMax);
+        Assert.Equal(64, s3Turbo.ProtocolMax);
         for (int i = 0; i < 4; i++) s3Turbo.RecordSuccess();
         Assert.Equal(7, s3Turbo.CurrentLimit);
     }
@@ -14730,13 +14730,13 @@ public sealed class PlatformServicesTests : IDisposable
             false, "", 5, true, false, "", RemoteOldFileArchiveMode.Off, null, LocalizationManager.T,
             autoTurboEnabled: true, selectedEncryption: EncryptionOption.ExplicitFtps);
         Assert.False(warnTurbo);
-        Assert.Contains("16", turboFtp);
+        Assert.Contains("32", turboFtp);
 
         var (turboS3, warnS3) = ServerProtectionHelper.FormatTransferSettingsSummary(
             false, "", 5, true, false, "", RemoteOldFileArchiveMode.Off, null, LocalizationManager.T,
             autoTurboEnabled: true, selectedEncryption: EncryptionOption.AmazonS3);
         Assert.False(warnS3);
-        Assert.Contains("32", turboS3);
+        Assert.Contains("64", turboS3);
 
         var (highFtp, warnHighFtp) = ServerProtectionHelper.FormatTransferSettingsSummary(
             false, "", 12, true, false, "", RemoteOldFileArchiveMode.Off, null, LocalizationManager.T,
@@ -14945,13 +14945,13 @@ public sealed class PlatformServicesTests : IDisposable
     public void AppSettings_UpgradeFromV14PreservesManualWorkersWhileFreshInstallEnablesAutoTurbo()
     {
         // P2-05 (v1.5.1):
-        // 1) Fresh install defaults to SettingsVersion=4, DefaultWorkers=5, EnableAutoTurboConcurrency=true
+        // 1) Fresh install defaults to SettingsVersion=5, DefaultWorkers=5, EnableAutoTurboConcurrency=true
         var fresh = new AppSettings();
-        Assert.Equal(4, fresh.SettingsVersion);
+        Assert.Equal(5, fresh.SettingsVersion);
         Assert.Equal(5, fresh.DefaultWorkers);
         Assert.True(fresh.EnableAutoTurboConcurrency);
 
-        // 2) Existing v1.4.x user with manual DefaultWorkers=3 (no EnableAutoTurboConcurrency in JSON)
+        // 2) Existing v1.4.x user with custom manual DefaultWorkers=3 (no EnableAutoTurboConcurrency in JSON)
         //    MUST keep EnableAutoTurboConcurrency=false and DefaultWorkers=3 after upgrade!
         const string legacyV14Json = """
         {
@@ -14963,7 +14963,7 @@ public sealed class PlatformServicesTests : IDisposable
         }
         """;
         var migrated = AppSettingsManager.DeserializeWithMigration(legacyV14Json);
-        Assert.Equal(4, migrated.SettingsVersion);
+        Assert.Equal(5, migrated.SettingsVersion);
         Assert.Equal(3, migrated.DefaultWorkers);
         Assert.False(migrated.EnableAutoTurboConcurrency);
         Assert.Equal(240, migrated.BottomPanelHeight);
@@ -15262,7 +15262,7 @@ public sealed class PlatformServicesTests : IDisposable
         Assert.False(t1.ShouldPersistLearnedCap);
         Assert.False(ctrlTemp.HasLearnedCap);
         Assert.Equal(7, ctrlTemp.CurrentLimit);
-        Assert.Equal(16, ctrlTemp.EffectiveCeiling);
+        Assert.Equal(32, ctrlTemp.EffectiveCeiling);
 
         // After recovery (6 successes), ramps right back up to 8!
         for (int i = 0; i < 6; i++)
@@ -15565,7 +15565,7 @@ public sealed class PlatformServicesTests : IDisposable
         var ctrl = new AutoTurboConcurrencyController(EncryptionOption.ExplicitFtps, totalJobs: 2, initialWorkersOverride: 1);
         int disposedCount = 0;
 
-        Task<ManagedWorkerPoolSummary> poolTask = AutoTurboConcurrencyController.RunManagedWorkerPoolWithSlotAsync<int, object>(
+        Task<ManagedWorkerPoolSummary> poolTask = Task.Run(() => AutoTurboConcurrencyController.RunManagedWorkerPoolWithSlotAsync<int, object>(
             jobReader: ch.Reader,
             totalJobCount: 2,
             fixedMaxWorkers: 1,
@@ -15580,7 +15580,7 @@ public sealed class PlatformServicesTests : IDisposable
             onRampUp: null,
             ct: CancellationToken.None,
             initialStaggerMs: 0,
-            maxReplacementSpawns: 1);
+            maxReplacementSpawns: 1));
 
         var finished = await Task.WhenAny(poolTask, Task.Delay(TimeSpan.FromSeconds(5)));
         Assert.Same(poolTask, finished); // Proves ZERO infinite loop!
@@ -15782,6 +15782,209 @@ public sealed class PlatformServicesTests : IDisposable
             TransferConcurrencyPolicy.ClassifyConcurrencyError(new RemoteProtocolRejectionException("421", "421 Maximum number of simultaneous sessions exceeded")));
         Assert.Equal(ConcurrencyErrorSeverity.ConfirmedServerLimit,
             TransferConcurrencyPolicy.ClassifyConcurrencyError(new RemoteProtocolRejectionException("429", "429 Rate limit exceeded")));
+    }
+
+    [Fact]
+    public void BuildCompletedUploadBackupSummary_PreservesFailedAndUncheckedCountsWhenContinuingAfterBackupFailure()
+    {
+        // P2-01 (v1.5.5):
+        var logs1 = new List<string>();
+        var sum1 = FtpTransferEngine.BuildCompletedUploadBackupSummary(
+            snapshotDir: Path.Combine(_tempRoot, "snap1"),
+            filesDir: Path.Combine(_tempRoot, "snap1", "files"),
+            manifestPath: Path.Combine(_tempRoot, "snap1", "manifest.json"),
+            totalTargets: 1000,
+            finalChecked: 950,
+            finalBacked: 800,
+            finalNew: 150,
+            finalFailed: 50,
+            finalBytes: 1_048_576,
+            firstFailureReason: "/httpdocs/locked.php: 550 Permission denied",
+            snapshots: null,
+            manifestSyncRoot: null,
+            usedBackupPaths: null,
+            backupDirMapper: null,
+            log: m => logs1.Add(m));
+        Assert.False(sum1.AbortedUpload);
+        Assert.Equal(800, sum1.BackedUpCount);
+        Assert.Equal(150, sum1.NewFileCount);
+        Assert.Equal(50, sum1.FailedCount);
+        Assert.Contains(logs1, m => m.Contains("一部失敗あり") && m.Contains("50"));
+
+        var logs2 = new List<string>();
+        var sum2 = FtpTransferEngine.BuildCompletedUploadBackupSummary(
+            snapshotDir: Path.Combine(_tempRoot, "snap2"),
+            filesDir: Path.Combine(_tempRoot, "snap2", "files"),
+            manifestPath: "",
+            totalTargets: 15,
+            finalChecked: 10,
+            finalBacked: 0,
+            finalNew: 10,
+            finalFailed: 3,
+            finalBytes: 0,
+            firstFailureReason: "/httpdocs/err.php: timeout",
+            snapshots: null,
+            manifestSyncRoot: null,
+            usedBackupPaths: null,
+            backupDirMapper: null,
+            log: m => logs2.Add(m));
+        Assert.False(sum2.AbortedUpload);
+        Assert.Equal(0, sum2.BackedUpCount);
+        Assert.Equal(5, sum2.FailedCount);
+        Assert.DoesNotContain(logs2, m => m.Contains("既存ファイルはありませんでした"));
+        Assert.Contains(logs2, m => m.Contains("一部確認失敗") && m.Contains("5"));
+    }
+
+    [Fact]
+    public async Task ExecuteWithRetryDetailedAsync_HonorsGlobalThrottleDeadlineBeforeConnectedHttp429And503Retries()
+    {
+        // P2-02 (v1.5.5):
+        await using var engine = new FtpTransferEngine();
+        int actionCalls = 0;
+        int globalThrottleWaits = 0;
+
+        var res = await engine.ExecuteWithRetryDetailedAsync(
+            action: _ =>
+            {
+                actionCalls++;
+                if (actionCalls == 1) throw new RemoteProtocolRejectionException("429", "429 SlowDown");
+                if (actionCalls == 2) throw new RemoteProtocolRejectionException("503", "503 Service Unavailable");
+                return Task.CompletedTask;
+            },
+            reconnect: _ => throw new InvalidOperationException("Connected HTTP client should not need reconnect here"),
+            targetName: "/bucket/file.dat",
+            log: _ => { },
+            ct: CancellationToken.None,
+            retryDelayOverrideMs: 0,
+            waitIfGloballyThrottledAsync: _ => { globalThrottleWaits++; return Task.CompletedTask; },
+            isClientConnected: () => true);
+
+        Assert.True(res.Success);
+        Assert.Equal(3, actionCalls);
+        Assert.Equal(2, globalThrottleWaits);
+    }
+
+    [Fact]
+    public async Task ManagedWorkerPool_PrioritizesSecurityRejectionOverEarlierWorkerExceptionAndWritesMetadataJson()
+    {
+        // P2-03 (v1.5.5):
+        var ch = System.Threading.Channels.Channel.CreateUnbounded<int>();
+        ch.Writer.TryWrite(1);
+        ch.Writer.TryWrite(2);
+        ch.Writer.Complete();
+
+        var ctrl = new AutoTurboConcurrencyController(EncryptionOption.Sftp, totalJobs: 2, initialWorkersOverride: 2);
+        using var worker0Threw = new ManualResetEventSlim(false);
+        using var cts = new CancellationTokenSource();
+
+        var summary = await AutoTurboConcurrencyController.RunManagedWorkerPoolWithSlotAsync<int, object>(
+            jobReader: ch.Reader,
+            totalJobCount: 2,
+            fixedMaxWorkers: 2,
+            controller: ctrl,
+            waitIfGloballyThrottledAsync: null,
+            connectWorkerAsync: (_, _, _) => Task.FromResult(new WorkerConnectResult<object>(WorkerConnectOutcomeKind.Succeeded, new object())),
+            disposeClientAsync: (_, _) => ValueTask.CompletedTask,
+            processJobAsync: async (wid, slot, job, tok) =>
+            {
+                if (job == 1)
+                {
+                    worker0Threw.Set();
+                    throw new InvalidOperationException("Generic worker parser exception");
+                }
+                await Task.Run(() => worker0Threw.Wait(TimeSpan.FromSeconds(5), tok), tok);
+                await Task.Delay(15, tok);
+                return new WorkerJobResult<object>(
+                    slot.Current, false, false,
+                    IsSecurityRejected: true,
+                    SecurityRejectedMessage: "SSH host key mismatch detected on reconnect");
+            },
+            onAuthFatal: null,
+            onSecurityRejected: _ => cts.Cancel(),
+            onRampUp: null,
+            ct: cts.Token,
+            initialStaggerMs: 0);
+
+        Assert.True(summary.SecurityRejected);
+        Assert.Single(summary.UnexpectedExceptions);
+        Assert.Equal("SSH host key mismatch detected on reconnect", summary.SecurityRejectedMessage);
+        Assert.Equal("Generic worker parser exception", summary.UnexpectedExceptionMessage);
+        Assert.Equal("SSH host key mismatch detected on reconnect", summary.FatalErrorMessage);
+
+        var conn = new FtpConnectionInfo("prod.example.jp", 22, "deploy", "pw", EncryptionOption.Sftp);
+        var bkSum = new UploadBackupSummary(true, _tempRoot, CheckedCount: 10, BackedUpCount: 7, NewFileCount: 1, FailedCount: 2, TotalBytes: 4096, WasCanceled: false, AuthFailed: false, AbortedUpload: false, AbortReason: null);
+        var tr = new TransferResult(
+            Completed: 0, Skipped: 0, Failed: 2, WasCanceled: false, AuthFailed: false,
+            Failures: new List<FailedTransferItem>(),
+            BackupSummary: bkSum,
+            SecurityRejected: true,
+            FatalAbortReason: summary.FatalErrorMessage,
+            UnexpectedWorkerExceptionCount: 1);
+
+        string json = FtpTransferEngine.BuildTransferResultMetadataJson(bkSum, tr, conn);
+        using var doc = System.Text.Json.JsonDocument.Parse(json);
+        Assert.True(doc.RootElement.GetProperty("securityRejected").GetBoolean());
+        Assert.Equal("SSH host key mismatch detected on reconnect", doc.RootElement.GetProperty("fatalAbortReason").GetString());
+        Assert.Equal(1, doc.RootElement.GetProperty("unexpectedWorkerExceptionCount").GetInt32());
+        Assert.Equal(2, doc.RootElement.GetProperty("backupFailedCount").GetInt32());
+        Assert.Equal(7, doc.RootElement.GetProperty("backupBackedUpCount").GetInt32());
+    }
+
+    [Fact]
+    public void FfftpIniMigrator_PreservesUpTo32WorkersForFtpSftpAnd64WorkersForS3WebDav()
+    {
+        // v1.5.5:
+        var bookmarks = new List<FtpBookmark>
+        {
+            new() { Name = "FtpFast", Host = "ftp.example.jp", Port = 21, User = "u", Encryption = EncryptionOption.ExplicitFtps, Workers = 32 },
+            new() { Name = "S3Fast", Host = "s3.amazonaws.com", Port = 443, User = "k", Encryption = EncryptionOption.AmazonS3, S3Bucket = "b", Workers = 64 }
+        };
+        string iniPath = Path.Combine(_tempRoot, "v155_workers.ini");
+        FfftpIniMigrator.ExportToIniFile(bookmarks, iniPath, includePasswords: false);
+        var imported = FfftpIniMigrator.ImportFromIniFile(iniPath, includeGroupPrefix: false);
+
+        var ftpBm = imported.Bookmarks.Single(b => b.Name == "FtpFast");
+        var s3Bm = imported.Bookmarks.Single(b => b.Name == "S3Fast");
+        Assert.Equal(32, ftpBm.Workers);
+        Assert.Equal(64, s3Bm.Workers);
+    }
+
+    [Fact]
+    public void AppSettings_V155MigrationEnablesAutoTurboByDefaultForUntouchedUsersWhilePreservingExplicitOffOrCustomWorkers()
+    {
+        // v1.5.5:
+        const string v154UntouchedJson = """
+        {
+          "SettingsVersion": 4,
+          "DefaultWorkers": 5,
+          "EnableAutoTurboConcurrency": false
+        }
+        """;
+        var migDefault = AppSettingsManager.DeserializeWithMigration(v154UntouchedJson);
+        Assert.Equal(5, migDefault.SettingsVersion);
+        Assert.True(migDefault.EnableAutoTurboConcurrency);
+
+        const string explicitOffJson = """
+        {
+          "SettingsVersion": 5,
+          "DefaultWorkers": 5,
+          "EnableAutoTurboConcurrency": false,
+          "UserExplicitlyConfiguredAutoTurbo": true
+        }
+        """;
+        var explicitOff = AppSettingsManager.DeserializeWithMigration(explicitOffJson);
+        Assert.False(explicitOff.EnableAutoTurboConcurrency);
+        Assert.True(explicitOff.UserExplicitlyConfiguredAutoTurbo);
+
+        const string legacyCustomJson = """
+        {
+          "SettingsVersion": 3,
+          "DefaultWorkers": 2
+        }
+        """;
+        var legacyCustom = AppSettingsManager.DeserializeWithMigration(legacyCustomJson);
+        Assert.False(legacyCustom.EnableAutoTurboConcurrency);
+        Assert.Equal(2, legacyCustom.DefaultWorkers);
     }
 }
 

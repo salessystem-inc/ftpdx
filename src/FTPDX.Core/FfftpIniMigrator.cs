@@ -38,7 +38,7 @@ public static class FfftpIniMigrator
 {
     public const string DefaultMasterPassword = "DefaultPassword";
     public const int MaxFfftpMasterPasswordUtf8Bytes = 128;
-    private const string GeneratorVersion = "1.5.4";
+    private const string GeneratorVersion = "1.5.5";
 
     /// <summary>
     /// P2-01 (v1.1.20): 未入力または FFFTP の公開既定固定鍵 ("DefaultPassword") の手入力かを判定する。
@@ -367,7 +367,7 @@ public static class FfftpIniMigrator
             bool allowInvalidCert = ParseBoolFlexible(GetVal(kv, "FTPDX_AllowInvalidCert"), false);
             bool enableFilter = ParseBoolFlexible(GetVal(kv, "FTPDX_EnableFolderFilter"), false);
             string filterFolder = kv.TryGetValue("FTPDX_FilterFolder", out string? ff) ? ff.Trim() : "";
-            int workers = Math.Clamp(ParseIntFlexible(GetVal(kv, "FTPDX_Workers"), 5), 1, 16);
+            int workers = TransferConcurrencyPolicy.ClampWorkersForProtocol(ParseIntFlexible(GetVal(kv, "FTPDX_Workers"), TransferConcurrencyPolicy.DefaultWorkers), encryption);
             bool? enableUploadBackup = kv.TryGetValue("FTPDX_EnableUploadBackup", out string? eub) && !string.IsNullOrWhiteSpace(eub)
                 ? ParseBoolFlexible(eub, false)
                 : null;
@@ -617,7 +617,7 @@ public static class FfftpIniMigrator
             sb.AppendLine($"FTPDX_AllowInvalidCert={(b.AllowInvalidCert ? 1 : 0)}");
             sb.AppendLine($"FTPDX_EnableFolderFilter={(b.EnableFolderFilter ? 1 : 0)}");
             sb.AppendLine($"FTPDX_FilterFolder={SanitizeIniValue(b.FilterFolder)}");
-            sb.AppendLine($"FTPDX_Workers={Math.Clamp(b.Workers, 1, 16)}");
+            sb.AppendLine($"FTPDX_Workers={TransferConcurrencyPolicy.ClampWorkersForProtocol(b.Workers, b.Encryption)}");
             if (b.EnableUploadBackup.HasValue)
             {
                 sb.AppendLine($"FTPDX_EnableUploadBackup={(b.EnableUploadBackup.Value ? 1 : 0)}");

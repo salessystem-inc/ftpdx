@@ -15,7 +15,7 @@
 **大量ファイルを、もっと速く、もっと安全に。**  
 接続先に応じて並列数を自動最適化する **Auto-Turbo** と、上書き前の **自動バックアップ＆重要サーバー保護** を両立した、クロスプラットフォーム並列ファイル転送クライアント（**Windows / macOS / Linux** 対応・**FTP / FTPS / SFTP / WebDAV / Amazon S3** 対応・C# / .NET 10 LTS）。
 
-- **Version**: `v1.5.4`
+- **Version**: `v1.5.5`
 - **Author**: [`salessystem-inc`](https://github.com/salessystem-inc)
 - **公式サイト (Official Website)**: https://ftpdx.jp/
 - **Repository**: https://github.com/salessystem-inc/ftpdx
@@ -31,11 +31,11 @@
 
 ---
 
-## 主な機能（v1.5.4 最新版）
+## 主な機能（v1.5.5 最新版）
 
 | 機能 | 概要 |
 |---|---|
-| **⚡ Auto-Turbo（自動最適並列）＆プロトコル別最大並列** | 安全な **5 並列** から開始し、エラーなく転送が続けば段階的に自動加速（**FTP / FTPS / SFTP: 最大 16 並列**、HTTP 並列に強い **Amazon S3 / WebDAV: 最大 32 並列**）。`421` / `429` / `503`・接続制限を検知した瞬間にサーバー別の安全上限を自動学習して減速（TTL 有効期限付き・メニューから手動リセット可）。手動設定で 11 以上にする際の警告や、既存ユーザーの手動並列設定を維持する安全なアップグレード移行にも対応。 |
+| **⚡ Auto-Turbo（自動最適並列）＆プロトコル別最大並列** | 安全な **5 並列** から開始し、エラーなく転送が続けば段階的に自動加速（**FTP / FTPS / SFTP: 最大 32 並列**、HTTP 並列に強い **Amazon S3 / WebDAV: 最大 64 並列**）。`421` / `429` / `503`・接続制限を検知した瞬間にサーバー別の安全上限を自動学習して減速（TTL 有効期限付き・メニューから手動リセット可）。手動設定で 11 以上にする際の警告や、既存ユーザーの手動並列設定を維持する安全なアップグレード移行にも対応。 |
 | **大量小ファイルの高速化（親フォルダキャッシュ＆事前一括作成）** | アップロード開始時に親フォルダ一覧を浅い順で 1 回事前キャッシュし、未作成の新規フォルダを事前一括作成することで、`MLST` / `LIST` / `SIZE` の重複往復を大幅削減。既存ファイル・同名ディレクトリ・シンボリックリンク・大小文字衝突・可視性未確認ドットファイルはキャッシュ省略せず、コミット直前のライブ検証とファイル保全を 100% 維持。 |
 | **5 プロトコル統合対応** | **FTP（平文）**・**FTPS（自動判別 / Explicit / Implicit、TLS 1.2/1.3 強制・ポート 990 補助・ProFTPD 空フォルダ応答対応）**・**SFTP（SSH.NET・ホスト鍵指紋確認・秘密鍵認証）**・**WebDAV（HTTP/HTTPS・ベースパス指定）**・**Amazon S3（署名付き API・リージョン・Path-Style・セッショントークン・大文字小文字区別比較）** を単一 UI で切り替え利用可能。 |
 | **重要サーバー保護（環境区分・読み取り専用・作業フォルダ制限）** | ブックマークごとに **本番 / ステージング / 検証 / 開発** の環境区分・カスタムカラー帯（WCAG 4.5:1 以上コントラスト保証）・**読み取り専用モード**・**上書き時バックアップ必須**・**確認強化ダイアログ**・**ローカル／リモート作業フォルダ制限** を 4 タブ画面で設定可能。接続先ストリップと未解決復旧バッジで安全状態を常時可視化。 |
@@ -44,7 +44,7 @@
 | **高耐久リトライ・切れない接続＆失敗リスト詳細** | 30 秒ごとの Keep-Alive（`NOOP`）＋自動強制再接続、エラーコード別指数バックオフ＋ジッター、専用 `.ftpdxtmp` アトミック保存、同サイズ差分スキップ、所有権マップ保護、**キャンセル時の一括再試行回収**、自動列幅調整（手動幅保持対応）・全文ツールチップ・ダブルクリック詳細コピー付きの失敗リストを搭載。 |
 | **洗礼された FFFTP ライク 2 ペイン UI（3 OS 共通）** | 共通コア `FTPDX.Core`（.NET 10 LTS）上に **Windows 10/11** は高 DPI ネイティブ WinForms、**macOS 14+（Apple Silicon / Intel）**・**Linux (x64)** は Avalonia UI 11.3.23 で実装。折りたたみ可能な転送設定（要約表示付き）と下部ログ領域（高さ復元・高 DPI 対応）、最上位階層ベースの **転送プレビュー**、ドラッグ＆ドロップ、ライト／ダーク切替を完備。 |
 | **OS ネイティブ暗号化ブックマーク＆FFFTP INI 移行** | **Windows DPAPI**・**macOS Keychain**・**Linux Secret Service (`libsecret`)** ＋ AES-256-GCM で認証情報を安全保管。前方一致検索（`Ctrl+B` / `Cmd+B`）、FFFTP INI（`ffftp.ini`）入出力、日本語／English 即時切替＆外部 JSON 言語追加に対応。 |
-| **3 OS 自動回帰テスト＆配布パイプライン** | Windows・macOS・Ubuntu で計 **650 件の自動回帰テスト**（Core 613 件 × 3 OS ＋ Linux 実 Secret Service 結合 2 件 ＋ Windows 固有 37 件）と NuGet 脆弱性監査（`NU1903`/`NU1904`）を毎ビルド実行。 |
+| **3 OS 自動回帰テスト＆配布パイプライン** | Windows・macOS・Ubuntu で計 **655 件の自動回帰テスト**（Core 618 件 × 3 OS ＋ Linux 実 Secret Service 結合 2 件 ＋ Windows 固有 37 件）と NuGet 脆弱性監査（`NU1903`/`NU1904`）を毎ビルド実行。 |
 
 ---
 
@@ -77,7 +77,7 @@
 2. `build.bat`（または `build_installer.bat`）をダブルクリックします（`.NET` 未導入の別 PC 向け完全単体版は `build_standalone.bat`）。
    - 実行 OS のアーキテクチャ（`x64` / `arm64` / `x86`）を自動判別し、.NET 10 SDK が未導入なら自動でインストールしたうえで、**ポータブル版 EXE とインストールセットアップ EXE の両方**を自動生成します。
 3. 用途に合わせて起動します:
-   - **インストールして使う場合**: `dist-installer\FTPDX_Setup_v1.5.4.exe`（完全単体版は `dist-installer-standalone\FTPDX_Setup_v1.5.4_standalone.exe`）
+   - **インストールして使う場合**: `dist-installer\FTPDX_Setup_v1.5.5.exe`（完全単体版は `dist-installer-standalone\FTPDX_Setup_v1.5.5_standalone.exe`）
    - **ポータブル起動する場合**: `dist\FTPDX.exe`（完全単体版は `dist-standalone\FTPDX.exe`）
 
 ### macOS / Linux（.NET 10 SDK）
@@ -89,7 +89,7 @@ dotnet run --project src/FTPDX.Desktop/FTPDX.Desktop.csproj -c Release
 ```
 
 ### GitHub Actions 自動リリース
-`v*` 形式のタグ（例: `v1.5.4`）をプッシュすると、`.github/workflows/build-and-release.yml` が自動実行され、3 OS 全テスト合格後に Windows 4 種・macOS 2 種・Linux 2 種の全 8 アセットと `SHA256SUMS.txt` が [Releases](https://github.com/salessystem-inc/ftpdx/releases) へ自動公開されます。本番コード署名（Windows: Azure Artifact Signing OIDC / macOS: Developer ID ＋ 公証）の有効化手順は [`docs/04_BUILD_AND_RELEASE_GUIDE.md`](./docs/04_BUILD_AND_RELEASE_GUIDE.md) を参照してください。
+`v*` 形式のタグ（例: `v1.5.5`）をプッシュすると、`.github/workflows/build-and-release.yml` が自動実行され、3 OS 全テスト合格後に Windows 4 種・macOS 2 種・Linux 2 種の全 8 アセットと `SHA256SUMS.txt` が [Releases](https://github.com/salessystem-inc/ftpdx/releases) へ自動公開されます。本番コード署名（Windows: Azure Artifact Signing OIDC / macOS: Developer ID ＋ 公証）の有効化手順は [`docs/04_BUILD_AND_RELEASE_GUIDE.md`](./docs/04_BUILD_AND_RELEASE_GUIDE.md) を参照してください。
 
 ---
 

@@ -8,7 +8,7 @@ namespace FTPDX;
 
 public class AppSettings
 {
-    public const int CurrentSettingsVersion = 4;
+    public const int CurrentSettingsVersion = 5;
 
     public int SettingsVersion { get; set; } = CurrentSettingsVersion;
     public string ThemeName { get; set; } = "Light";
@@ -19,8 +19,10 @@ public class AppSettings
     public bool EnableFolderFilter { get; set; } = false;
     public string LastFilterFolders { get; set; } = "";
     public int DefaultWorkers { get; set; } = TransferConcurrencyPolicy.DefaultWorkers;
-    // v1.5.0: 自動最適並列（Auto-Turbo）モード — 既定 ON（5 並列開始→自動昇格・421/429 上限学習）
+    // v1.5.0 / v1.5.5: 自動最適並列（Auto-Turbo）モード — 既定 ON（5 並列開始→自動昇格・421/429 上限学習）
     public bool EnableAutoTurboConcurrency { get; set; } = true;
+    // v1.5.5: ユーザーが GUI 上で Auto-Turbo の ON/OFF を明示的に選択したかを記録するフラグ
+    public bool UserExplicitlyConfiguredAutoTurbo { get; set; } = false;
     public bool SkipSameSize { get; set; } = true;
     public bool AlwaysOverwriteOnUpload { get; set; } = false;
     public bool EnableUploadBackup { get; set; } = false;
@@ -83,6 +85,7 @@ public static class AppSettingsManager
     public static AppSettings DeserializeWithMigration(string json)
     {
         bool hasExplicitAutoTurbo = false;
+        bool hasExplicitUserAutoTurboFlag = false;
         bool hasExplicitSettingsVersion = false;
         try
         {
@@ -93,6 +96,8 @@ public static class AppSettingsManager
                 {
                     if (string.Equals(prop.Name, nameof(AppSettings.EnableAutoTurboConcurrency), StringComparison.OrdinalIgnoreCase))
                         hasExplicitAutoTurbo = true;
+                    if (string.Equals(prop.Name, nameof(AppSettings.UserExplicitlyConfiguredAutoTurbo), StringComparison.OrdinalIgnoreCase))
+                        hasExplicitUserAutoTurboFlag = true;
                     if (string.Equals(prop.Name, nameof(AppSettings.SettingsVersion), StringComparison.OrdinalIgnoreCase))
                         hasExplicitSettingsVersion = true;
                 }
@@ -119,11 +124,24 @@ public static class AppSettingsManager
             }
         }
 
-        // P2-05 (v1.5.1): v1.4.x 以前からのアップデートで EnableAutoTurboConcurrency が未指定だった場合、
-        // 既存ユーザーの手動並列設定を壊さず維持する
-        if (!hasExplicitAutoTurbo && (!hasExplicitSettingsVersion || loaded.SettingsVersion < 4))
+        // P2-05 (v1.5.1) / v1.5.5:
+        // ・新規インストールおよび既定並列数 (5) のまま未変更の既存環境では Auto-Turbo を既定 ON とする。
+        // ・v1.4.x 以前から手動で既定以外の並列数 (例: 3並列) を意図設定していた既存環境では手動設定を維持する。
+        // ・GUI でユーザーが明示的に ON/OFF を切り替えた場合 (UserExplicitlyConfiguredAutoTurbo=true) は常にその選択を尊重する。
+        if (!loaded.UserExplicitlyConfiguredAutoTurbo && (!hasExplicitSettingsVersion || loaded.SettingsVersion < 5))
         {
-            loaded.EnableAutoTurboConcurrency = false;
+            if (loaded.DefaultWorkers == TransferConcurrencyPolicy.DefaultWorkers)
+            {
+                loaded.EnableAutoTurboConcurrency = true;
+            }
+            else if (!hasExplicitAutoTurbo && (!hasExplicitSettingsVersion || loaded.SettingsVersion < 4))
+            {
+                loaded.EnableAutoTurboConcurrency = false;
+            }
+        }
+        else if (hasExplicitUserAutoTurboFlag && loaded.UserExplicitlyConfiguredAutoTurbo)
+        {
+            // 明示選択済み値をそのまま保持
         }
 
         loaded.SettingsVersion = AppSettings.CurrentSettingsVersion;

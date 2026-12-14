@@ -1,3 +1,23 @@
+## [v1.5.5] - 2026-12-15 (実機テスト反映: 最大並列 32/64 開放＆Auto-Turbo 既定 ON 移行 ＋ v1.5.4 徹底レビュー P2 全 3 件の完全修正)
+
+### Added & Tuned (実機フィードバック反映)
+- **プロトコル別最大並列数の大幅拡張 (`TransferPerformanceEngine.cs`, `FfftpIniMigrator.cs`, `LocalizationManager.cs`, `lang/*.json`, `README*.md`)**:
+  - 通常プロトコル（**FTP / FTPS / SFTP**）の最大並列数を **16 → 32 並列** へ引き上げ（既定 5 並列・11 以上高並列警告は維持）。
+  - HTTP 並列に強い **WebDAV / Amazon S3** の最大並列数を **32 → 64 並列** へ引き上げ。
+  - FFFTP INI インポート／エクスポートの並列数クランプもプロトコル別上限（32 / 64）へ対応。
+- **Auto-Turbo 既定 ON の自然な適用 (`AppSettings.cs`, `MainForm.cs`, `MainWindow.cs`)**:
+  - `SettingsVersion = 5` および `UserExplicitlyConfiguredAutoTurbo` フラグを導入。新規インストールおよび既定並列数（5）のまま未変更だった既存環境では Auto-Turbo を既定 ON とし、GUI で明示的に OFF を選んだユーザーや v1.4.x 以前で既定以外の手動並列数（例: 2〜3 並列）を設定していた環境の設定は引き続き保護。
+
+### Fixed & Hardened (v1.5.4 レビュー P2 全 3 件完了)
+- **【P2-01】事前バックアップの失敗・未確認件数が最終結果で 0 へ戻る不具合を修正 (`FtpTransferEngine.cs`)**:
+  - `BuildCompletedUploadBackupSummary()` を新設。バックアップ失敗時の継続設定が有効な場合も `FailedCount = Math.Max(finalFailed, total - finalChecked)` を正確に保持し、確認失敗・未確認が残っている場合に「サーバー上に既存ファイルはありませんでした」と誤ログ出力しないよう修正。
+- **【P2-02】HTTP 系（S3 / WebDAV）の接続済み 429 / 503 再試行でも最新のグローバル待機期限を必ず尊重 (`FtpTransferEngine.cs`)**:
+  - `ExecuteWithRetryDetailedAsync()` で `attempt > 0` の全再試行（接続済み HTTP クライアントの 429 / 503 再試行を含む）の直前に `waitIfGloballyThrottledAsync(ct)` を必須実行するよう統一。
+- **【P2-03】競合する異常終了理由の個別保持・優先度解決および `transfer_result.json` への完全記録 (`TransferPerformanceEngine.cs`, `FtpTransferEngine.cs`)**:
+  - `ManagedWorkerPoolSummary` に `AuthFailureMessage` / `SecurityRejectedMessage` / `UnexpectedExceptionMessage` / `ReplacementLimitMessage` を個別保持し、`ResolvePrioritizedReason()`（認証失敗 ＞ セキュリティ拒否 ＞ ワーカー異常 ＞ 補充上限）で一貫解決。
+  - `BuildTransferResultMetadataJson()`（`transfer_result.json`）へ `securityRejected` / `fatalAbortReason` / `unexpectedWorkerExceptionCount` / `backupCheckedCount` / `backupBackedUpCount` / `backupNewFileCount` / `backupFailedCount` をすべて記録。
+- **【自動回帰テスト拡充】P2 全 3 件・32/64 並列 INI 往復・v1.5.5 Auto-Turbo マイグレーションの 5 件の `[Fact]` テストを追加し、P1-01 無限ループ回帰テストのタイムアウト耐性も強化（計 655 実行ケース：3 OS Core 618 ケース ＋ Windows 37 ケース）**。
+
 ## [v1.5.4] - 2026-12-15 (v1.5.3 徹底レビュー P1 1 件 ＋ P2 全 4 件の完全修正: 共通ワーカープールの 4 不変条件［必ず終了・取りこぼしゼロ・解放完了まで枠保持・全接続経路の制限遵守］を確立)
 
 ### Fixed & Hardened (P1: 1 件 ＋ P2: 全 4 件完了)

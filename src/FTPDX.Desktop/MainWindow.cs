@@ -24,7 +24,7 @@ namespace FTPDX.Desktop;
 
 public sealed class MainWindow : Window
 {
-    private const string AppVersion = "1.5.4";
+    private const string AppVersion = "1.5.5";
 
     private readonly FtpTransferEngine _engine = new();
     private readonly AppSettings _settings;
@@ -671,6 +671,7 @@ public sealed class MainWindow : Window
         {
             bool turboOn = _chkAutoTurbo.IsChecked == true;
             _settings.EnableAutoTurboConcurrency = turboOn;
+            _settings.UserExplicitlyConfiguredAutoTurbo = true;
             _nudWorkers.IsEnabled = !turboOn && !_isTransferring;
             AppSettingsManager.Save(_settings);
             UpdateTransferSettingsSummary();

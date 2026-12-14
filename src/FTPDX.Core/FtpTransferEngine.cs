@@ -13717,6 +13717,41 @@ public class FtpTransferEngine : IAsyncDisposable
         };
     }
 
+    internal static string BuildTransferResultMetadataJson(
+        UploadBackupSummary backupSummary,
+        TransferResult result,
+        FtpConnectionInfo connInfo)
+    {
+        var payload = new
+        {
+            recordedAtUtc = DateTime.UtcNow.ToString("O"),
+            host = connInfo.Host,
+            port = connInfo.Port,
+            user = connInfo.User,
+            encryption = connInfo.Encryption.ToString(),
+            completed = result.Completed,
+            skipped = result.Skipped,
+            failed = result.Failed,
+            canceled = result.CanceledCount,
+            scanErrors = result.ScanErrorCount,
+            wasCanceled = result.WasCanceled,
+            authFailed = result.AuthFailed,
+            securityRejected = result.SecurityRejected,
+            fatalAbortReason = result.FatalAbortReason ?? "",
+            unexpectedWorkerExceptionCount = result.UnexpectedWorkerExceptionCount,
+            backupCheckedCount = backupSummary.CheckedCount,
+            backupBackedUpCount = backupSummary.BackedUpCount,
+            backupNewFileCount = backupSummary.NewFileCount,
+            backupFailedCount = backupSummary.FailedCount,
+            backupReconciliationStatus = backupSummary.ReconciliationStatus.ToString(),
+            backupReconciliationNote = backupSummary.ReconciliationNote ?? "",
+            backupCorruptedOrMissingCount = backupSummary.CorruptedOrMissingCount,
+            backupMissingManifestEntryCount = backupSummary.MissingManifestEntryCount,
+            backupMismatchedManifestEntryCount = backupSummary.MismatchedManifestEntryCount
+        };
+        return JsonSerializer.Serialize(payload, new JsonSerializerOptions { WriteIndented = true });
+    }
+
     private static void WriteTransferResultMetadata(
         UploadBackupSummary? backupSummary,
         TransferResult result,
@@ -13731,27 +13766,7 @@ public class FtpTransferEngine : IAsyncDisposable
             lock (syncRoot)
             {
                 string resultPath = Path.Combine(backupSummary.SnapshotDirectory, "transfer_result.json");
-                var payload = new
-                {
-                    recordedAtUtc = DateTime.UtcNow.ToString("O"),
-                    host = connInfo.Host,
-                    port = connInfo.Port,
-                    user = connInfo.User,
-                    encryption = connInfo.Encryption.ToString(),
-                    completed = result.Completed,
-                    skipped = result.Skipped,
-                    failed = result.Failed,
-                    canceled = result.CanceledCount,
-                    scanErrors = result.ScanErrorCount,
-                    wasCanceled = result.WasCanceled,
-                    authFailed = result.AuthFailed,
-                    backupReconciliationStatus = backupSummary.ReconciliationStatus.ToString(),
-                    backupReconciliationNote = backupSummary.ReconciliationNote ?? "",
-                    backupCorruptedOrMissingCount = backupSummary.CorruptedOrMissingCount,
-                    backupMissingManifestEntryCount = backupSummary.MissingManifestEntryCount,
-                    backupMismatchedManifestEntryCount = backupSummary.MismatchedManifestEntryCount
-                };
-                string json = JsonSerializer.Serialize(payload, new JsonSerializerOptions { WriteIndented = true });
+                string json = BuildTransferResultMetadataJson(backupSummary, result, connInfo);
                 string tmpPath = BuildIndependentLocalTempPath(resultPath);
                 File.WriteAllText(tmpPath, json, new UTF8Encoding(false));
                 File.Move(tmpPath, resultPath, overwrite: true);
@@ -14187,8 +14202,9 @@ public class FtpTransferEngine : IAsyncDisposable
 
         if (backupPoolSummary.SecurityRejected)
         {
-            string reason = !string.IsNullOrWhiteSpace(backupPoolSummary.FatalErrorMessage)
-                ? $"セキュリティ検証拒否のためバックアップおよびアップロードを安全停止しました: {backupPoolSummary.FatalErrorMessage}"
+            string? secDetail = backupPoolSummary.SecurityRejectedMessage ?? backupPoolSummary.FatalErrorMessage;
+            string reason = !string.IsNullOrWhiteSpace(secDetail)
+                ? $"セキュリティ検証拒否のためバックアップおよびアップロードを安全停止しました: {secDetail}"
                 : "セキュリティ検証拒否のためバックアップおよびアップロードを安全停止しました";
             log($"[バックアップ失敗・セキュリティ安全中断] {reason}");
             return new UploadBackupSummary(
@@ -14222,19 +14238,77 @@ public class FtpTransferEngine : IAsyncDisposable
                 ManifestSyncRoot: manifestSyncRoot, UsedBackupLocalPaths: usedBackupPaths, DirectoryMapper: backupDirMapper);
         }
 
+        return BuildCompletedUploadBackupSummary(
+            snapshotDir,
+            filesDir,
+            manifestPath,
+            total,
+            finalChecked,
+            finalBacked,
+            finalNew,
+            finalFailed,
+            finalBytes,
+            firstFailureReason,
+            snapshots,
+            manifestSyncRoot,
+            usedBackupPaths,
+            backupDirMapper,
+            log);
+    }
+
+    /// <summary>
+    /// P2-01 (v1.5.5): バックアップ失敗時の継続設定が有効な場合でも、実際の失敗件数・未確認件数 (total - finalChecked) を
+    /// 0 へ上書きせず正確に保持し、未確認・失敗が残っている場合に「既存ファイルなし」と誤案内しない。
+    /// </summary>
+    internal static UploadBackupSummary BuildCompletedUploadBackupSummary(
+        string snapshotDir,
+        string filesDir,
+        string manifestPath,
+        int totalTargets,
+        int finalChecked,
+        int finalBacked,
+        int finalNew,
+        int finalFailed,
+        long finalBytes,
+        string? firstFailureReason,
+        ConcurrentDictionary<string, BackupFileSnapshot>? snapshots,
+        object? manifestSyncRoot,
+        HashSet<string>? usedBackupPaths,
+        RemoteDirectoryLocalPathMapper? backupDirMapper,
+        Action<string> log)
+    {
+        int unverifiedCount = Math.Max(0, totalTargets - finalChecked);
+        int effectiveFailedCount = Math.Max(finalFailed, unverifiedCount);
+
         if (finalBacked == 0)
         {
-            log($"[バックアップ完了] サーバー上に既存ファイルはありませんでした (新規 {finalNew:N0} 件のため退避フォルダ作成なし)");
+            if (effectiveFailedCount > 0)
+            {
+                string detail = string.IsNullOrWhiteSpace(firstFailureReason) ? "" : $" ({firstFailureReason})";
+                log($"[バックアップ完了・一部確認失敗] 退避成功 0 件 / 新規確認 {finalNew:N0} 件 / 確認・退避失敗 {effectiveFailedCount:N0} 件{detail}（継続設定によりアップロードへ進みます）");
+            }
+            else
+            {
+                log($"[バックアップ完了] サーバー上に既存ファイルはありませんでした (新規 {finalNew:N0} 件のため退避フォルダ作成なし)");
+            }
             return new UploadBackupSummary(
-                true, snapshotDir, finalChecked, 0, finalNew, 0, 0,
+                true, snapshotDir, finalChecked, 0, finalNew, effectiveFailedCount, 0,
                 WasCanceled: false, AuthFailed: false, AbortedUpload: false, AbortReason: null,
                 Snapshots: snapshots, ManifestPath: "", FilesDirectory: filesDir,
                 ManifestSyncRoot: manifestSyncRoot, UsedBackupLocalPaths: usedBackupPaths, DirectoryMapper: backupDirMapper);
         }
 
-        log($"[バックアップ完了] {finalBacked:N0} ファイル ({finalBytes:N0} bytes) を退避しました -> {filesDir} (manifest.json 保存確認済み)");
+        if (effectiveFailedCount > 0)
+        {
+            string detail = string.IsNullOrWhiteSpace(firstFailureReason) ? "" : $" ({firstFailureReason})";
+            log($"[バックアップ完了・一部失敗あり] {finalBacked:N0} ファイル ({finalBytes:N0} bytes) を退避 / 確認・退避失敗 {effectiveFailedCount:N0} 件{detail} -> {filesDir} (manifest.json 保存確認済み)");
+        }
+        else
+        {
+            log($"[バックアップ完了] {finalBacked:N0} ファイル ({finalBytes:N0} bytes) を退避しました -> {filesDir} (manifest.json 保存確認済み)");
+        }
         return new UploadBackupSummary(
-            true, snapshotDir, finalChecked, finalBacked, finalNew, 0, finalBytes,
+            true, snapshotDir, finalChecked, finalBacked, finalNew, effectiveFailedCount, finalBytes,
             WasCanceled: false, AuthFailed: false, AbortedUpload: false, AbortReason: null,
             Snapshots: snapshots, ManifestPath: manifestPath, FilesDirectory: filesDir,
             ManifestSyncRoot: manifestSyncRoot, UsedBackupLocalPaths: usedBackupPaths, DirectoryMapper: backupDirMapper);
@@ -18475,6 +18549,13 @@ public class FtpTransferEngine : IAsyncDisposable
                     if (recBackoff > 0) await Task.Delay(recBackoff, ct);
                     continue;
                 }
+            }
+
+            // P2-02 (v1.5.5): 再接続の有無にかかわらず、接続済み HTTP (S3/WebDAV) の 429/503 再試行を含む
+            // すべての再試行直前に最新の共有グローバル待機期限を必ず確認する
+            if (attempt > 0 && waitIfGloballyThrottledAsync != null)
+            {
+                await waitIfGloballyThrottledAsync(ct);
             }
 
             try

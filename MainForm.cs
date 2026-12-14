@@ -15,7 +15,7 @@ namespace FTPDX;
 
 public class MainForm : Form
 {
-    private const string AppVersion = "v1.5.4";
+    private const string AppVersion = "v1.5.5";
 
     private readonly FtpTransferEngine _engine = new();
     private CancellationTokenSource? _transferCts;
@@ -3321,6 +3321,7 @@ public class MainForm : Form
         _chkAutoTurbo.CheckedChanged += (_, _) =>
         {
             _settings.EnableAutoTurboConcurrency = _chkAutoTurbo.Checked;
+            _settings.UserExplicitlyConfiguredAutoTurbo = true;
             _numWorkers.Enabled = !_chkAutoTurbo.Checked && !_isTransferring;
             AppSettingsManager.Save(_settings);
             UpdateTransferSettingsSummary();

@@ -1,3 +1,15 @@
+## [v1.5.5] - 2026-12-15 (Real-World Tuning: 32/64 Max Concurrency & Auto-Turbo Default ON + All 3 v1.5.4 Review P2 Fixes)
+
+### Added & Tuned
+- **Higher Protocol Concurrency Ceilings (`TransferPerformanceEngine.cs`, `FfftpIniMigrator.cs`, `LocalizationManager.cs`, `lang/*.json`, `README*.md`)**: Raised max parallel workers from 16 → **32** for FTP/FTPS/SFTP and from 32 → **64** for WebDAV/Amazon S3 (keeping default 5 workers and 11+ manual high-concurrency warnings). Updated INI import/export clamping to match protocol limits.
+- **Auto-Turbo Default ON Migration (`AppSettings.cs`, `MainForm.cs`, `MainWindow.cs`)**: Bumped `CurrentSettingsVersion = 5` and added `UserExplicitlyConfiguredAutoTurbo` so fresh installs and existing untouched-default (`DefaultWorkers == 5`) installations default to Auto-Turbo ON, while honoring explicit UI toggles and preserving legacy custom manual worker counts.
+
+### Fixed & Hardened
+- **[P2-01] Preserved pre-upload backup failure/unverified counts (`FtpTransferEngine.cs`)**: Added `BuildCompletedUploadBackupSummary()` so continuing after backup failure never zeroes `UploadBackupSummary.FailedCount` and never logs "no existing files" when checks failed or remained unverified.
+- **[P2-02] Unified global throttle waits across connected HTTP 429/503 retries (`FtpTransferEngine.cs`)**: Enforced `waitIfGloballyThrottledAsync(ct)` before every retry attempt (`attempt > 0`) in `ExecuteWithRetryDetailedAsync()`, including connected S3/WebDAV retries.
+- **[P2-03] Individual prioritized termination reasons & `transfer_result.json` recording (`TransferPerformanceEngine.cs`, `FtpTransferEngine.cs`)**: Tracked `AuthFailureMessage`, `SecurityRejectedMessage`, `UnexpectedExceptionMessage`, and `ReplacementLimitMessage` separately with `ResolvePrioritizedReason()` (Auth > Security > WorkerException > ReplacementLimit), and persisted `securityRejected`, `fatalAbortReason`, `unexpectedWorkerExceptionCount`, and `backupFailedCount` into `transfer_result.json`.
+- **[Tests]** Added 5 `[Fact]` tests and hardened the P1-01 bounded-time termination test with `Task.Run` (655 total cases: 618 Core on 3 OSes + 37 Windows).
+
 ## [v1.5.4] - 2026-12-15 (All v1.5.3 Review P1 + 4 P2 Fixes: Enforcing the 4 Managed Worker Pool Invariants — Guaranteed Termination, Zero Dropped Jobs, Slot Held Through Disconnect & Unified Rate-Limit Gating)
 
 ### Fixed & Hardened

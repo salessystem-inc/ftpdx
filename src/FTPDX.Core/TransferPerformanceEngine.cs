@@ -115,9 +115,34 @@ public sealed record ManagedWorkerPoolSummary(
     string? FatalErrorMessage = null,
     IReadOnlyList<Exception>? UnexpectedWorkerExceptions = null,
     int RemainingRequeuedJobs = 0,
-    bool ReplacementLimitReached = false)
+    bool ReplacementLimitReached = false,
+    string? AuthFailureMessage = null,
+    string? SecurityRejectedMessage = null,
+    string? UnexpectedExceptionMessage = null,
+    string? ReplacementLimitMessage = null)
 {
     public IReadOnlyList<Exception> UnexpectedExceptions => UnexpectedWorkerExceptions ?? Array.Empty<Exception>();
+
+    /// <summary>
+    /// P2-03 (v1.5.5): 複数の異常終了理由が競合した場合でも、重要度順
+    /// (認証失敗 &gt; セキュリティ検証拒否 &gt; 予期しないワーカー例外 &gt; 補充上限到達) で一貫した主理由を返す。
+    /// </summary>
+    public static string? ResolvePrioritizedReason(
+        bool authFailed,
+        string? authFailureMessage,
+        bool securityRejected,
+        string? securityRejectedMessage,
+        int unexpectedExceptionCount,
+        string? unexpectedExceptionMessage,
+        bool replacementLimitReached,
+        string? replacementLimitMessage)
+    {
+        if (authFailed && !string.IsNullOrWhiteSpace(authFailureMessage)) return authFailureMessage;
+        if (securityRejected && !string.IsNullOrWhiteSpace(securityRejectedMessage)) return securityRejectedMessage;
+        if (unexpectedExceptionCount > 0 && !string.IsNullOrWhiteSpace(unexpectedExceptionMessage)) return unexpectedExceptionMessage;
+        if (replacementLimitReached && !string.IsNullOrWhiteSpace(replacementLimitMessage)) return replacementLimitMessage;
+        return authFailureMessage ?? securityRejectedMessage ?? unexpectedExceptionMessage ?? replacementLimitMessage;
+    }
 }
 
 internal sealed record RetryExecutionResult(
@@ -135,8 +160,8 @@ public static class TransferConcurrencyPolicy
     public const int DefaultWorkers = 5;
     public const int AutoTurboInitialWorkers = 5;
     public const int HighConcurrencyWarningThreshold = 11;
-    public const int MaxWorkersFtpAndSftp = 16;
-    public const int MaxWorkersHttpCloud = 32;
+    public const int MaxWorkersFtpAndSftp = 32;
+    public const int MaxWorkersHttpCloud = 64;
 
     private static readonly Regex Code421WordRegex = new(@"(?:^|\s|\()421(?:\s|:|-|$)", RegexOptions.Compiled);
     private static readonly Regex Code503WordRegex = new(@"(?:^|\s|\()503(?:\s|:|-|$)", RegexOptions.Compiled);
@@ -736,7 +761,10 @@ public sealed class AutoTurboConcurrencyController
         int authFailedFlag = 0;
         int securityRejectedFlag = 0;
         bool replacementLimitReached = false;
-        string? fatalError = null;
+        string? authFailureMessage = null;
+        string? securityRejectedMessage = null;
+        string? unexpectedExceptionMessage = null;
+        string? replacementLimitMessage = null;
         var unexpectedExceptions = new ConcurrentBag<Exception>();
         var poolLock = new object();
         var tasks = new List<Task>();
@@ -808,7 +836,7 @@ public sealed class AutoTurboConcurrencyController
 
                     if (connectRes.Outcome == WorkerConnectOutcomeKind.AuthenticationFailed)
                     {
-                        Interlocked.CompareExchange(ref fatalError, connectRes.ErrorMessage, null);
+                        Interlocked.CompareExchange(ref authFailureMessage, connectRes.ErrorMessage ?? "認証に失敗しました。", null);
                         if (Interlocked.Exchange(ref authFailedFlag, 1) == 0)
                         {
                             onAuthFatal?.Invoke(connectRes.ErrorMessage ?? "認証に失敗しました。");
@@ -817,7 +845,7 @@ public sealed class AutoTurboConcurrencyController
                     }
                     if (connectRes.Outcome == WorkerConnectOutcomeKind.SecurityRejected)
                     {
-                        Interlocked.CompareExchange(ref fatalError, connectRes.ErrorMessage, null);
+                        Interlocked.CompareExchange(ref securityRejectedMessage, connectRes.ErrorMessage ?? "セキュリティ検証により接続が拒否されました。", null);
                         if (Interlocked.Exchange(ref securityRejectedFlag, 1) == 0)
                         {
                             onSecurityRejected?.Invoke(connectRes.ErrorMessage ?? "セキュリティ検証により接続が拒否されました。");
@@ -897,7 +925,7 @@ public sealed class AutoTurboConcurrencyController
 
                     if (jobRes.IsAuthFatal)
                     {
-                        Interlocked.CompareExchange(ref fatalError, jobRes.AuthFatalMessage, null);
+                        Interlocked.CompareExchange(ref authFailureMessage, jobRes.AuthFatalMessage ?? "認証エラー(530)を検知しました。", null);
                         if (Interlocked.Exchange(ref authFailedFlag, 1) == 0)
                         {
                             onAuthFatal?.Invoke(jobRes.AuthFatalMessage ?? "認証エラー(530)を検知しました。");
@@ -907,7 +935,7 @@ public sealed class AutoTurboConcurrencyController
 
                     if (jobRes.IsSecurityRejected)
                     {
-                        Interlocked.CompareExchange(ref fatalError, jobRes.SecurityRejectedMessage, null);
+                        Interlocked.CompareExchange(ref securityRejectedMessage, jobRes.SecurityRejectedMessage ?? "セキュリティ検証により接続が拒否されました。", null);
                         if (Interlocked.Exchange(ref securityRejectedFlag, 1) == 0)
                         {
                             onSecurityRejected?.Invoke(jobRes.SecurityRejectedMessage ?? "セキュリティ検証により接続が拒否されました。");
@@ -933,9 +961,9 @@ public sealed class AutoTurboConcurrencyController
             catch (OperationCanceledException) { }
             catch (Exception ex)
             {
-                // P2-06 (v1.5.3): 予期しないワーカー例外を構造化回収し、プール全体や未完了ジョブ回収を破綻させない
+                // P2-06 (v1.5.3) / P2-03 (v1.5.5): 予期しないワーカー例外を専用スロットへ構造化回収
                 unexpectedExceptions.Add(ex);
-                Interlocked.CompareExchange(ref fatalError, ex.Message, null);
+                Interlocked.CompareExchange(ref unexpectedExceptionMessage, ex.Message, null);
                 onUnexpectedWorkerException?.Invoke(wid, ex);
             }
             finally
@@ -982,7 +1010,7 @@ public sealed class AutoTurboConcurrencyController
                         continue;
                     }
                     Interlocked.CompareExchange(
-                        ref fatalError,
+                        ref replacementLimitMessage,
                         "ワーカーの補充上限に達したため、残りの再配分ジョブを未完了として安全終了しました。",
                         null);
                     break;
@@ -1000,10 +1028,19 @@ public sealed class AutoTurboConcurrencyController
                 catch (Exception ex)
                 {
                     unexpectedExceptions.Add(ex);
-                    Interlocked.CompareExchange(ref fatalError, ex.Message, null);
+                    Interlocked.CompareExchange(ref unexpectedExceptionMessage, ex.Message, null);
                 }
             }
         }
+
+        bool finalAuthFailed = Volatile.Read(ref authFailedFlag) != 0;
+        bool finalSecRejected = Volatile.Read(ref securityRejectedFlag) != 0;
+        var finalUnexpected = unexpectedExceptions.ToList();
+        string? primaryReason = ManagedWorkerPoolSummary.ResolvePrioritizedReason(
+            finalAuthFailed, authFailureMessage,
+            finalSecRejected, securityRejectedMessage,
+            finalUnexpected.Count, unexpectedExceptionMessage,
+            replacementLimitReached, replacementLimitMessage);
 
         return new ManagedWorkerPoolSummary(
             EverConnectedWorkers: Volatile.Read(ref everConnectedWorkers),
@@ -1011,12 +1048,16 @@ public sealed class AutoTurboConcurrencyController
             ReplacementSpawns: replacementSpawns,
             AbortedBeforeConnectCount: Volatile.Read(ref abortedBeforeConnect),
             MaxConcurrentActive: Volatile.Read(ref maxConcurrentActive),
-            AuthFailed: Volatile.Read(ref authFailedFlag) != 0,
-            SecurityRejected: Volatile.Read(ref securityRejectedFlag) != 0,
-            FatalErrorMessage: fatalError,
-            UnexpectedWorkerExceptions: unexpectedExceptions.ToList(),
+            AuthFailed: finalAuthFailed,
+            SecurityRejected: finalSecRejected,
+            FatalErrorMessage: primaryReason,
+            UnexpectedWorkerExceptions: finalUnexpected,
             RemainingRequeuedJobs: requeue.Count,
-            ReplacementLimitReached: replacementLimitReached);
+            ReplacementLimitReached: replacementLimitReached,
+            AuthFailureMessage: authFailureMessage,
+            SecurityRejectedMessage: securityRejectedMessage,
+            UnexpectedExceptionMessage: unexpectedExceptionMessage,
+            ReplacementLimitMessage: replacementLimitMessage);
     }
 
     /// <summary>
