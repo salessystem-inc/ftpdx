@@ -15271,5 +15271,282 @@ public sealed class PlatformServicesTests : IDisposable
         }
         Assert.Equal(8, ctrlTemp.CurrentLimit);
     }
+
+    [Fact]
+    public async Task ManagedWorkerPool_DisposesReconnectedClientEvenWhenCanceledMidJob()
+    {
+        // P2-01 (v1.5.3): Worker connects Client A -> reconnect replaces with Client B inside WorkerClientSlot ->
+        // Cancellation occurs BEFORE processJobAsync returns -> BOTH Client A and Client B MUST be disposed!
+        var disposedClients = new ConcurrentBag<string>();
+        var ch = System.Threading.Channels.Channel.CreateUnbounded<int>();
+        ch.Writer.TryWrite(1);
+        ch.Writer.Complete();
+
+        using var cts = new CancellationTokenSource();
+        var ctrl = new AutoTurboConcurrencyController(EncryptionOption.ExplicitFtps, totalJobs: 1, initialWorkersOverride: 1);
+
+        var summary = await AutoTurboConcurrencyController.RunManagedWorkerPoolWithSlotAsync<int, string>(
+            jobReader: ch.Reader,
+            totalJobCount: 1,
+            fixedMaxWorkers: 1,
+            controller: ctrl,
+            waitIfGloballyThrottledAsync: null,
+            connectWorkerAsync: (_, _, _) => Task.FromResult(new WorkerConnectResult<string>(WorkerConnectOutcomeKind.Succeeded, "ClientA")),
+            disposeClientAsync: (c, _) => { disposedClients.Add(c); return ValueTask.CompletedTask; },
+            processJobAsync: async (_, slot, _, tok) =>
+            {
+                await slot.DisposeCurrentAsync();
+                await slot.ReplaceAsync("ClientB");
+                cts.Cancel();
+                tok.ThrowIfCancellationRequested();
+                return new WorkerJobResult<string>(slot.Current, false, false);
+            },
+            onAuthFatal: null,
+            onSecurityRejected: null,
+            onRampUp: null,
+            ct: cts.Token,
+            initialStaggerMs: 0);
+
+        Assert.Contains("ClientA", disposedClients);
+        Assert.Contains("ClientB", disposedClients);
+        Assert.Equal(0, ctrl.ActiveWorkerCount);
+        Assert.Equal(0, ctrl.InFlightWorkerCount);
+    }
+
+    [Fact]
+    public async Task ManagedWorkerPool_PropagatesReconnectSecurityRejectionToStopEntirePool()
+    {
+        // P2-02 (v1.5.3): Reconnect encounters TLS certificate / host-key mismatch ->
+        // ExecuteWithRetryDetailedAsync returns IsSecurityRejected=true -> RunManagedWorkerPoolWithSlotAsync stops entire pool!
+        await using var engine = new FtpTransferEngine();
+        var retryRes = await engine.ExecuteWithRetryDetailedAsync(
+            action: _ => throw new IOException("Dropped socket"),
+            reconnect: _ => throw new System.Security.Authentication.AuthenticationException("TLS certificate mismatch"),
+            targetName: "/httpdocs/index.php",
+            log: _ => { },
+            ct: CancellationToken.None,
+            retryDelayOverrideMs: 0);
+
+        Assert.False(retryRes.Success);
+        Assert.False(retryRes.IsAuthFatal);
+        Assert.True(retryRes.IsSecurityRejected);
+
+        var ch = System.Threading.Channels.Channel.CreateUnbounded<int>();
+        for (int i = 0; i < 10; i++) ch.Writer.TryWrite(i);
+        ch.Writer.Complete();
+        var ctrl = new AutoTurboConcurrencyController(EncryptionOption.ExplicitFtps, totalJobs: 10, initialWorkersOverride: 2);
+        using var cts = new CancellationTokenSource();
+        int processedCount = 0;
+        string? secMsg = null;
+
+        var summary = await AutoTurboConcurrencyController.RunManagedWorkerPoolWithSlotAsync<int, object>(
+            jobReader: ch.Reader,
+            totalJobCount: 10,
+            fixedMaxWorkers: 2,
+            controller: ctrl,
+            waitIfGloballyThrottledAsync: null,
+            connectWorkerAsync: (_, _, _) => Task.FromResult(new WorkerConnectResult<object>(WorkerConnectOutcomeKind.Succeeded, new object())),
+            disposeClientAsync: (_, _) => ValueTask.CompletedTask,
+            processJobAsync: (_, slot, _, _) =>
+            {
+                Interlocked.Increment(ref processedCount);
+                return Task.FromResult(new WorkerJobResult<object>(slot.Current, false, false, IsSecurityRejected: true, SecurityRejectedMessage: "Host key changed"));
+            },
+            onAuthFatal: null,
+            onSecurityRejected: msg => { secMsg = msg; cts.Cancel(); },
+            onRampUp: null,
+            ct: cts.Token,
+            initialStaggerMs: 0);
+
+        Assert.True(summary.SecurityRejected);
+        Assert.Equal("Host key changed", secMsg);
+        Assert.True(processedCount <= 2);
+    }
+
+    [Fact]
+    public async Task ManagedWorkerPool_HoldsConnectionSlotUntilClientDisposeCompletes()
+    {
+        // P2-03 (v1.5.3): Verify controller.InFlightWorkerCount remains >= 1 DURING disposeClientAsync,
+        // and drops to 0 ONLY AFTER disposeClientAsync completes!
+        var ch = System.Threading.Channels.Channel.CreateUnbounded<int>();
+        ch.Writer.TryWrite(1);
+        ch.Writer.Complete();
+
+        var ctrl = new AutoTurboConcurrencyController(EncryptionOption.ExplicitFtps, totalJobs: 1, initialWorkersOverride: 1);
+        int inFlightDuringDispose = -1;
+
+        await AutoTurboConcurrencyController.RunManagedWorkerPoolWithSlotAsync<int, object>(
+            jobReader: ch.Reader,
+            totalJobCount: 1,
+            fixedMaxWorkers: 1,
+            controller: ctrl,
+            waitIfGloballyThrottledAsync: null,
+            connectWorkerAsync: (_, _, _) => Task.FromResult(new WorkerConnectResult<object>(WorkerConnectOutcomeKind.Succeeded, new object())),
+            disposeClientAsync: async (_, tok) =>
+            {
+                inFlightDuringDispose = ctrl.InFlightWorkerCount;
+                await Task.Delay(10, tok);
+            },
+            processJobAsync: (_, slot, _, _) => Task.FromResult(new WorkerJobResult<object>(slot.Current, true, false)),
+            onAuthFatal: null,
+            onSecurityRejected: null,
+            onRampUp: null,
+            ct: CancellationToken.None,
+            initialStaggerMs: 0);
+
+        Assert.Equal(1, inFlightDuringDispose);
+        Assert.Equal(0, ctrl.InFlightWorkerCount);
+    }
+
+    [Fact]
+    public async Task WaitIfGloballyThrottledCoreAsync_ContinuesWaitingWhenDeadlineIsExtendedMidDelay()
+    {
+        // P2-03 (v1.5.3): Another worker extends _globalThrottleUntilTicks while the first worker is waiting ->
+        // WaitIfGloballyThrottledCoreAsync MUST loop and honor the extended deadline!
+        DateTime fakeNow = new DateTime(2026, 12, 15, 0, 0, 0, DateTimeKind.Utc);
+        long untilTicks = fakeNow.AddSeconds(2).Ticks;
+        int delayCalls = 0;
+
+        await FtpTransferEngine.WaitIfGloballyThrottledCoreAsync(
+            getUntilTicks: () => Volatile.Read(ref untilTicks),
+            utcNowProvider: () => fakeNow,
+            delayAsync: (span, _) =>
+            {
+                delayCalls++;
+                fakeNow = fakeNow.Add(span);
+                if (delayCalls == 1)
+                {
+                    // Simulate sibling worker extending global throttle by +3 seconds mid-wait!
+                    Volatile.Write(ref untilTicks, fakeNow.AddSeconds(3).Ticks);
+                }
+                return Task.CompletedTask;
+            },
+            CancellationToken.None);
+
+        Assert.Equal(2, delayCalls);
+        Assert.True(fakeNow.Ticks >= untilTicks);
+    }
+
+    [Fact]
+    public void AutoTurboConcurrencyController_LowersExistingLearnedCapWhenConfirmedLimitFollowsTemporaryCongestionInCoalesceWindow()
+    {
+        // P2-04 (v1.5.3): Already holding learned cap = 8 -> TemporaryCongestion drops current limit 8 -> 7 ->
+        // Within 2s coalesce window, ConfirmedServerLimit arrives -> EffectiveCeiling MUST drop from 8 -> 7 and ShouldPersistLearnedCap=true!
+        DateTime fakeNow = new DateTime(2026, 12, 15, 0, 10, 0, DateTimeKind.Utc);
+        var ctrl = new AutoTurboConcurrencyController(
+            EncryptionOption.ExplicitFtps, totalJobs: 200,
+            learnedSiteCap: 8,
+            initialWorkersOverride: 8,
+            minRampIntervalOverride: TimeSpan.Zero,
+            utcNowProvider: () => fakeNow,
+            throttleCoalesceWindowOverride: TimeSpan.FromSeconds(2));
+
+        Assert.True(ctrl.HasLearnedCap);
+        Assert.Equal(8, ctrl.EffectiveCeiling);
+        Assert.Equal(8, ctrl.CurrentLimit);
+
+        var tempRes = ctrl.RecordThrottleSignal(ConcurrencyErrorSeverity.TemporaryCongestion, activeWorkerCountHint: 8);
+        Assert.True(tempRes.Applied);
+        Assert.False(tempRes.ShouldPersistLearnedCap);
+        Assert.Equal(7, ctrl.CurrentLimit);
+        Assert.Equal(8, ctrl.EffectiveCeiling);
+
+        // 200ms later (inside 2s coalesce window), confirmed server limit arrives!
+        fakeNow = fakeNow.AddMilliseconds(200);
+        var confRes = ctrl.RecordThrottleSignal(ConcurrencyErrorSeverity.ConfirmedServerLimit, activeWorkerCountHint: 7);
+        Assert.True(confRes.Applied);
+        Assert.True(confRes.Coalesced);
+        Assert.True(confRes.ShouldPersistLearnedCap);
+        Assert.Equal(7, ctrl.EffectiveCeiling);
+        Assert.Equal(7, ctrl.CurrentLimit);
+
+        // Must NOT ramp back up to 8!
+        for (int i = 0; i < 20; i++)
+        {
+            fakeNow = fakeNow.AddSeconds(1);
+            Assert.False(ctrl.RecordSuccess().Increased);
+        }
+        Assert.Equal(7, ctrl.CurrentLimit);
+    }
+
+    [Fact]
+    public void TransferConcurrencyPolicy_SeparatesGeneric421ServiceDownAndLocalSocketExhaustionFromConfirmedServerCap()
+    {
+        // P2-05 (v1.5.3):
+        // 1) Generic FTP 421 service shutdown / idle timeout -> TemporaryCongestion (NOT ConfirmedServerLimit!)
+        Assert.Equal(ConcurrencyErrorSeverity.TemporaryCongestion,
+            TransferConcurrencyPolicy.ClassifyConcurrencyError(new RemoteProtocolRejectionException("421", "421 Service not available, shutting down")));
+        Assert.Equal(ConcurrencyErrorSeverity.TemporaryCongestion,
+            TransferConcurrencyPolicy.ClassifyConcurrencyError(new IOException("421 Idle timeout, closing control connection")));
+
+        // 2) Local client socket exhaustion -> ClientResourceExhaustion (NOT ConfirmedServerLimit!)
+        Assert.Equal(ConcurrencyErrorSeverity.ClientResourceExhaustion,
+            TransferConcurrencyPolicy.ClassifyConcurrencyError(new System.Net.Sockets.SocketException((int)System.Net.Sockets.SocketError.TooManyOpenSockets)));
+        Assert.Equal(ConcurrencyErrorSeverity.ClientResourceExhaustion,
+            TransferConcurrencyPolicy.ClassifyConcurrencyError(new IOException("Too many open files")));
+
+        // 3) Socket ConnectionRefused -> TemporaryCongestion (NOT ConfirmedServerLimit!)
+        Assert.Equal(ConcurrencyErrorSeverity.TemporaryCongestion,
+            TransferConcurrencyPolicy.ClassifyConcurrencyError(new System.Net.Sockets.SocketException((int)System.Net.Sockets.SocketError.ConnectionRefused)));
+
+        // 4) Filename/port containing digits "421" or "503" MUST NOT trigger false throttle!
+        Assert.Equal(ConcurrencyErrorSeverity.None,
+            TransferConcurrencyPolicy.ClassifyConcurrencyError(new IOException("Failed to open /httpdocs/item_4210_5032.png")));
+
+        // 5) Confirmed per-IP / rate limits remain ConfirmedServerLimit!
+        Assert.Equal(ConcurrencyErrorSeverity.ConfirmedServerLimit,
+            TransferConcurrencyPolicy.ClassifyConcurrencyError(new RemoteProtocolRejectionException("421", "421 Too many connections from this IP")));
+        Assert.Equal(ConcurrencyErrorSeverity.ConfirmedServerLimit,
+            TransferConcurrencyPolicy.ClassifyConcurrencyError(new RemoteProtocolRejectionException("429", "429 Too Many Requests")));
+
+        // 6) ClientResourceExhaustion temporarily slows down without persisting to server cap cache!
+        var ctrl = new AutoTurboConcurrencyController(EncryptionOption.ExplicitFtps, totalJobs: 100, initialWorkersOverride: 6);
+        var localBackoff = ctrl.RecordThrottleSignal(ConcurrencyErrorSeverity.ClientResourceExhaustion, activeWorkerCountHint: 6);
+        Assert.True(localBackoff.Applied);
+        Assert.False(localBackoff.ShouldPersistLearnedCap);
+        Assert.False(ctrl.HasLearnedCap);
+        Assert.Equal(5, ctrl.CurrentLimit);
+    }
+
+    [Fact]
+    public async Task ManagedWorkerPool_CollectsUnexpectedWorkerExceptionsCleanlyWithoutDroppingUnfinishedJobs()
+    {
+        // P2-06 (v1.5.3): A worker throws an unexpected InvalidOperationException (even immediately before loop checks) ->
+        // RunManagedWorkerPoolWithSlotAsync MUST NOT crash out; it captures the exception in UnexpectedExceptions and disposes the client!
+        var ch = System.Threading.Channels.Channel.CreateUnbounded<int>();
+        ch.Writer.TryWrite(1);
+        ch.Writer.TryWrite(2);
+        ch.Writer.Complete();
+
+        var ctrl = new AutoTurboConcurrencyController(EncryptionOption.ExplicitFtps, totalJobs: 2, initialWorkersOverride: 2);
+        int disposedCount = 0;
+        int callbackCount = 0;
+
+        var summary = await AutoTurboConcurrencyController.RunManagedWorkerPoolWithSlotAsync<int, object>(
+            jobReader: ch.Reader,
+            totalJobCount: 2,
+            fixedMaxWorkers: 2,
+            controller: ctrl,
+            waitIfGloballyThrottledAsync: null,
+            connectWorkerAsync: (_, _, _) => Task.FromResult(new WorkerConnectResult<object>(WorkerConnectOutcomeKind.Succeeded, new object())),
+            disposeClientAsync: (_, _) => { Interlocked.Increment(ref disposedCount); return ValueTask.CompletedTask; },
+            processJobAsync: (wid, slot, job, _) =>
+            {
+                if (job == 1) throw new InvalidOperationException("Simulated unexpected bug in worker");
+                return Task.FromResult(new WorkerJobResult<object>(slot.Current, true, false));
+            },
+            onAuthFatal: null,
+            onSecurityRejected: null,
+            onRampUp: null,
+            ct: CancellationToken.None,
+            initialStaggerMs: 0,
+            onUnexpectedWorkerException: (_, _) => Interlocked.Increment(ref callbackCount));
+
+        Assert.Single(summary.UnexpectedExceptions);
+        Assert.IsType<InvalidOperationException>(summary.UnexpectedExceptions[0]);
+        Assert.Equal(1, callbackCount);
+        Assert.Equal(summary.EverConnectedWorkers, disposedCount);
+        Assert.Equal(0, ctrl.InFlightWorkerCount);
+    }
 }
 

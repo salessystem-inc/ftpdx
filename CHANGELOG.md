@@ -1,3 +1,23 @@
+## [v1.5.3] - 2026-12-15 (v1.5.2 徹底レビュー P2 全 6 件の完全修正: 接続ライフサイクル一元管理・終了結果の構造化＆例外回収・Auto-Turbo 学習精度の厳格化)
+
+### Fixed & Hardened (P2: 全 6 件完了)
+- **【P2-01】接続クライアント所有権の一元管理による再接続後キャンセル時の解放漏れ根絶 (`TransferPerformanceEngine.cs`, `FtpTransferEngine.cs`)**:
+  - 共通ワーカープール所有の `WorkerClientSlot<TClient>` を新設し、再接続で生成した新クライアントを即座にスロットへ登録。正常終了・失敗・キャンセル・予期しない例外のいずれでも最新クライアントが 100% 確実に解放される構造へ刷新。
+- **【P2-02】再接続時のセキュリティ拒否をワーカープール全体の安全停止へ統一伝播 (`TransferPerformanceEngine.cs`, `FtpTransferEngine.cs`)**:
+  - `RetryExecutionResult`（`IsSecurityRejected` / `AbortedByLimitForRequeue`）と `ExecuteWithRetryDetailedAsync()`、`WorkerJobResult.IsSecurityRejected` を新設。転送・バックアップ途中の再接続で TLS 証明書不一致やホスト鍵拒否が発生した場合も、初期接続時と同様にワーカープール全体を即座に安全停止。
+- **【P2-03】切断完了までの接続枠保持・再接続前上限確認（安全再キュー）・延長対応グローバルスロットル待機 (`TransferPerformanceEngine.cs`, `FtpTransferEngine.cs`)**:
+  - `RunManagedWorkerPoolWithSlotAsync()` の `finally` で `clientSlot.DisposeCurrentAsync()` の完了後にのみ `MarkWorkerExited()` を呼ぶよう順序を厳格化。
+  - 再接続開始前にもグローバルスロットル待機と `TryRetireIfExcessWorker()` を検証し、上限縮小で余剰となったワーカーは新規接続を開かずにジョブを他ワーカーへ安全再配分 (`RequeueJob`)。
+  - `WaitIfGloballyThrottledCoreAsync()` をループ化し、待機中に他ワーカーが延長したスロットル期限も確実に尊重。
+- **【P2-04】既存学習上限がある状態での新たな確定上限反映を修正 (`TransferPerformanceEngine.cs`)**:
+  - クールダウン窓内の `RecordThrottleSignal()` で `_hasLearnedCap` の有無ではなく「現在の安全上限 (`_effectiveCeiling`) より低い確定制限か否か」を判定するよう修正（例: 学習上限 8 → 一時減速 7 → 直後の確定制限で上限を確実に 7 へ更新）。
+- **【P2-05】汎用 FTP 421 サービス停止・ローカルソケット枯渇・接続拒否の誤学習を排除 (`TransferPerformanceEngine.cs`, `FtpTransferEngine.cs`)**:
+  - `ConcurrencyErrorSeverity.ClientResourceExhaustion` を追加し、`SocketError.TooManyOpenSockets` 等をサーバー上限から分離。
+  - FTP `421` のうち明確な同時接続・レート制限文言のみを `ConfirmedServerLimit` とし、`421 Service not available` / `Idle timeout` や `ConnectionRefused` / `503` は `TemporaryCongestion` へ分類。ファイル名中の数字誤爆を防ぐ単語境界判定も導入。
+- **【P2-06】ワーカーの予期しない例外の全件回収と未完了ジョブ保全 (`TransferPerformanceEngine.cs`, `FtpTransferEngine.cs`)**:
+  - `RunManagedWorkerPoolWithSlotAsync()` 内で全ワーカーの予期しない例外を構造化回収 (`UnexpectedExceptions`) し、`!t.IsCompleted` フィルタを廃止して全ワーカータスクを順次確実に回収。`CollectUnfinishedJobsWithSafetyFlags()` による未完了ジョブ回収が常に実行されるよう保証。
+- **【自動回帰テスト拡充】レビュー推奨の全 7 観点（再接続後キャンセル解放・再接続セキュリティ拒否全体停止・切断完了までの枠保持・スロットル期限延長ループ・既存学習上限 8→7 更新・汎用 421/ローカル枯渇分離・予期しないワーカー例外回収）の `[Fact]` テストを追加（計 645 実行ケース：3 OS Core 608 ケース ＋ Windows 37 ケース）**。
+
 ## [v1.5.2] - 2026-12-14 (v1.5.1 徹底レビュー P2 全 4 件の完全修正 ＋ 通常転送・バックアップ共通ワーカープール統合)
 
 ### Fixed & Hardened (P2: 全 4 件 ＋ 本番ワーカープール統合完了)

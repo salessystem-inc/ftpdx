@@ -1,3 +1,14 @@
+## [v1.5.3] - 2026-12-15 (All 6 v1.5.2 Review P2 Fixes: Unified Client Ownership & Slot Lifecycle, Structured Security-Stop & Worker Exception Recovery, and Refined Auto-Turbo Cap Classification)
+
+### Fixed & Hardened
+- **[P2-01] Unified connection client ownership (`WorkerClientSlot<TClient>`) (`TransferPerformanceEngine.cs`, `FtpTransferEngine.cs`)**: Pool-owned client slots register newly created reconnect clients immediately so normal completion, errors, and mid-job cancellations always dispose the latest client without resource leaks.
+- **[P2-02] Unified pool-wide stop on mid-transfer reconnect security rejections (`TransferPerformanceEngine.cs`, `FtpTransferEngine.cs`)**: Added `RetryExecutionResult`, `ExecuteWithRetryDetailedAsync()`, and `WorkerJobResult.IsSecurityRejected` so TLS/host-key rejections during reconnect trigger the same pool-wide safety stop as initial connect rejections.
+- **[P2-03] Full connection-slot lifecycle through disconnect + pre-reconnect limit check + extended global throttle loop (`TransferPerformanceEngine.cs`, `FtpTransferEngine.cs`)**: Held worker slots until `DisposeCurrentAsync()` finishes, checked limits & requeued jobs cleanly before excess reconnects, and converted `WaitIfGloballyThrottledCoreAsync()` into a loop honoring mid-wait deadline extensions.
+- **[P2-04] Accurate learned-cap tightening inside coalesce windows (`TransferPerformanceEngine.cs`)**: Updated `RecordThrottleSignal()` to check `!_hasLearnedCap || _currentLimit < _effectiveCeiling` so confirmed limits following temporary slowdowns tighten existing higher learned caps (e.g., 8 → 7).
+- **[P2-05] Refined concurrency error classification (`TransferPerformanceEngine.cs`, `FtpTransferEngine.cs`)**: Added `ConcurrencyErrorSeverity.ClientResourceExhaustion` (e.g., `TooManyOpenSockets`), reclassified generic FTP `421 Service not available` / idle timeouts and `ConnectionRefused` as `TemporaryCongestion`, and used word-boundary matching to avoid false positives on filenames/ports.
+- **[P2-06] Deterministic worker exception harvesting (`TransferPerformanceEngine.cs`, `FtpTransferEngine.cs`)**: Captured all unexpected worker exceptions in `ManagedWorkerPoolSummary.UnexpectedExceptions` and awaited all spawned tasks sequentially so unfinished job collection never gets bypassed.
+- **[Tests]** Added all 7 recommended `[Fact]` tests (645 total cases: 608 Core on 3 OSes + 37 Windows).
+
 ## [v1.5.2] - 2026-12-14 (All 4 v1.5.1 Review P2 Fixes + Unified Production Managed Worker Pool Across Transfer, Backup & Tests)
 
 ### Fixed & Hardened
