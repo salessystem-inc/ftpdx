@@ -14549,5 +14549,196 @@ public sealed class PlatformServicesTests : IDisposable
         Assert.Equal(PendingRecoveryCheckStatus.Loaded, st3.Status);
         Assert.Equal(0, st3.Count);
     }
+
+    [Fact]
+    public void TransferConcurrencyPolicy_Enforces16MaxForFtpSftpAnd32MaxForS3WebDavWith11PlusWarningAndThrottleDetection()
+    {
+        // v1.5.0:
+        Assert.Equal(5, TransferConcurrencyPolicy.DefaultWorkers);
+        Assert.Equal(16, TransferConcurrencyPolicy.GetMaxWorkersForProtocol(EncryptionOption.Auto));
+        Assert.Equal(16, TransferConcurrencyPolicy.GetMaxWorkersForProtocol(EncryptionOption.ExplicitFtps));
+        Assert.Equal(16, TransferConcurrencyPolicy.GetMaxWorkersForProtocol(EncryptionOption.Sftp));
+        Assert.Equal(32, TransferConcurrencyPolicy.GetMaxWorkersForProtocol(EncryptionOption.AmazonS3));
+        Assert.Equal(32, TransferConcurrencyPolicy.GetMaxWorkersForProtocol(EncryptionOption.WebDavHttps));
+        Assert.Equal(32, TransferConcurrencyPolicy.GetMaxWorkersForProtocol(EncryptionOption.WebDavHttp));
+
+        Assert.Equal(16, TransferConcurrencyPolicy.ClampWorkersForProtocol(32, EncryptionOption.ExplicitFtps));
+        Assert.Equal(32, TransferConcurrencyPolicy.ClampWorkersForProtocol(32, EncryptionOption.AmazonS3));
+        Assert.Equal(32, TransferConcurrencyPolicy.ClampWorkersForProtocol(64, EncryptionOption.WebDavHttps));
+
+        Assert.False(TransferConcurrencyPolicy.ShouldWarnHighConcurrency(10, EncryptionOption.ExplicitFtps));
+        Assert.True(TransferConcurrencyPolicy.ShouldWarnHighConcurrency(11, EncryptionOption.ExplicitFtps));
+        Assert.True(TransferConcurrencyPolicy.ShouldWarnHighConcurrency(11, EncryptionOption.AmazonS3));
+
+        Assert.True(TransferConcurrencyPolicy.IsThrottleOrConnectionLimitError(new RemoteProtocolRejectionException("421", "421 Too many connections from this IP")));
+        Assert.True(TransferConcurrencyPolicy.IsThrottleOrConnectionLimitError(new RemoteProtocolRejectionException("429", "429 SlowDown")));
+        Assert.True(TransferConcurrencyPolicy.IsThrottleOrConnectionLimitError(new IOException("MaxStartups limit reached")));
+        Assert.False(TransferConcurrencyPolicy.IsThrottleOrConnectionLimitError(new FileNotFoundException("Missing local file")));
+    }
+
+    [Fact]
+    public void AutoTurboConcurrencyController_RampsUpSafelyAndLearnsCapImmediatelyOn421Or429Throttle()
+    {
+        // v1.5.0:
+        DateTime fakeNow = new DateTime(2026, 12, 14, 21, 0, 0, DateTimeKind.Utc);
+        var ftpTurbo = new AutoTurboConcurrencyController(
+            EncryptionOption.ExplicitFtps, totalJobs: 200,
+            minRampIntervalOverride: TimeSpan.FromMilliseconds(100),
+            utcNowProvider: () => fakeNow);
+
+        Assert.Equal(5, ftpTurbo.CurrentLimit);
+        Assert.Equal(16, ftpTurbo.ProtocolMax);
+        Assert.False(ftpTurbo.HasLearnedCap);
+
+        for (int i = 0; i < 5; i++) Assert.False(ftpTurbo.RecordSuccess().Increased);
+        fakeNow = fakeNow.AddMilliseconds(200);
+        var (inc1, lim1) = ftpTurbo.RecordSuccess();
+        Assert.True(inc1);
+        Assert.Equal(6, lim1);
+
+        for (int i = 0; i < 6; i++) { fakeNow = fakeNow.AddMilliseconds(50); ftpTurbo.RecordSuccess(); }
+        Assert.Equal(7, ftpTurbo.CurrentLimit);
+        Assert.Equal(7, ftpTurbo.PeakLimitReached);
+
+        var (dec, prev, newSafe) = ftpTurbo.RecordThrottleOrConnectionLimit(activeWorkerCountHint: 7);
+        Assert.True(dec);
+        Assert.Equal(7, prev);
+        Assert.Equal(6, newSafe);
+        Assert.True(ftpTurbo.HasLearnedCap);
+        Assert.Equal(6, ftpTurbo.EffectiveCeiling);
+        Assert.True(ftpTurbo.ShouldWorkerRetire(6));
+        Assert.False(ftpTurbo.ShouldWorkerRetire(5));
+
+        for (int i = 0; i < 20; i++)
+        {
+            fakeNow = fakeNow.AddSeconds(1);
+            Assert.False(ftpTurbo.RecordSuccess().Increased);
+        }
+        Assert.Equal(6, ftpTurbo.CurrentLimit);
+
+        var s3Turbo = new AutoTurboConcurrencyController(
+            EncryptionOption.AmazonS3, totalJobs: 500,
+            minRampIntervalOverride: TimeSpan.Zero,
+            utcNowProvider: () => fakeNow);
+        Assert.Equal(32, s3Turbo.ProtocolMax);
+        for (int i = 0; i < 4; i++) s3Turbo.RecordSuccess();
+        Assert.Equal(7, s3Turbo.CurrentLimit);
+    }
+
+    [Fact]
+    public void LearnedSiteConcurrencyCache_PersistsLowestSafeCapPerSiteAndAppliesToSubsequentAutoTurboRuns()
+    {
+        // v1.5.0:
+        var cache = new LearnedSiteConcurrencyCache();
+        Assert.False(cache.TryGetLearnedCap("ftp://host:21|u", out _));
+        cache.RecordLearnedCap("ftp://host:21|u", 8);
+        Assert.True(cache.TryGetLearnedCap("ftp://host:21|u", out int cap1));
+        Assert.Equal(8, cap1);
+
+        cache.RecordLearnedCap("ftp://host:21|u", 4);
+        cache.RecordLearnedCap("ftp://host:21|u", 10);
+        Assert.True(cache.TryGetLearnedCap("ftp://host:21|u", out int cap2));
+        Assert.Equal(4, cap2);
+
+        var nextRun = new AutoTurboConcurrencyController(EncryptionOption.ExplicitFtps, totalJobs: 100, learnedSiteCap: cap2);
+        Assert.Equal(4, nextRun.CurrentLimit);
+        Assert.Equal(4, nextRun.EffectiveCeiling);
+        Assert.True(nextRun.HasLearnedCap);
+    }
+
+    [Fact]
+    public async Task UploadBatchOptimizationContext_PreScanSkipsNestedQueriesUnderAbsentParentAndGuardsExistingFilesSymlinksAndDotfiles()
+    {
+        // v1.5.0:
+        var jobs = new List<TransferJob>
+        {
+            new("/httpdocs/existing.html", "a", 10, true, TransferJobKind.FileTransfer),
+            new("/httpdocs/brandnew.html", "b", 10, true, TransferJobKind.FileTransfer),
+            new("/httpdocs/.htaccess", "c", 10, true, TransferJobKind.FileTransfer),
+            new("/httpdocs/newdir/a.js", "d", 10, true, TransferJobKind.FileTransfer),
+            new("/httpdocs/newdir/sub/b.js", "e", 10, true, TransferJobKind.FileTransfer),
+            new("/httpdocs/linkdir/c.js", "f", 10, true, TransferJobKind.FileTransfer),
+        };
+        var orderedDirs = UploadBatchOptimizationContext.ExtractOrderedUniqueParentDirectories(jobs);
+        var probedDirs = new List<string>();
+        var ctx = new UploadBatchOptimizationContext();
+
+        await ctx.PreScanParentDirectoriesCoreAsync(
+            orderedDirs,
+            (dir, _) =>
+            {
+                probedDirs.Add(dir);
+                if (dir == "/httpdocs")
+                {
+                    return Task.FromResult((true, false, new[]
+                    {
+                        new FluentFTP.FtpListItem { Name = "existing.html", Type = FluentFTP.FtpObjectType.File },
+                        new FluentFTP.FtpListItem { Name = "linkdir", Type = FluentFTP.FtpObjectType.Link }
+                    }, false));
+                }
+                return Task.FromResult((false, false, Array.Empty<FluentFTP.FtpListItem>(), false));
+            },
+            CancellationToken.None);
+
+        Assert.Contains("/httpdocs", probedDirs);
+        Assert.DoesNotContain("/httpdocs/newdir", probedDirs);
+        Assert.DoesNotContain("/httpdocs/newdir/sub", probedDirs);
+
+        Assert.False(ctx.TryGetGuaranteedNotFoundFromCache("/httpdocs/existing.html", false));
+        Assert.False(ctx.TryGetGuaranteedNotFoundFromCache("/httpdocs/EXISTING.HTML", false));
+        Assert.False(ctx.TryGetGuaranteedNotFoundFromCache("/httpdocs/.htaccess", false));
+        Assert.False(ctx.TryGetGuaranteedNotFoundFromCache("/httpdocs/linkdir/c.js", false));
+        Assert.True(ctx.TryGetGuaranteedNotFoundFromCache("/httpdocs/brandnew.html", false));
+        Assert.True(ctx.TryGetGuaranteedNotFoundFromCache("/httpdocs/newdir/a.js", false));
+        Assert.True(ctx.TryGetGuaranteedNotFoundFromCache("/httpdocs/newdir/sub/b.js", false));
+    }
+
+    [Fact]
+    public async Task UploadBatchOptimizationContext_PreCreateMissingDirectoriesMarksCreatedFoldersAndInvalidatesSafely()
+    {
+        // v1.5.0:
+        var ctx = new UploadBatchOptimizationContext();
+        ctx.StoreConfirmedAbsentDirectory("/httpdocs/new1");
+        ctx.StoreConfirmedAbsentDirectory("/httpdocs/new1/sub");
+
+        var createdCalls = new List<string>();
+        int createdCount = await ctx.PreCreateMissingDirectoriesCoreAsync(
+            new[] { "/httpdocs/new1", "/httpdocs/new1/sub" },
+            (dir, _) => { createdCalls.Add(dir); return Task.FromResult(true); },
+            CancellationToken.None);
+
+        Assert.Equal(2, createdCount);
+        Assert.Equal(new[] { "/httpdocs/new1", "/httpdocs/new1/sub" }, createdCalls);
+        Assert.True(ctx.IsDirectoryEnsured("/httpdocs/new1"));
+        Assert.True(ctx.IsDirectoryEnsured("/httpdocs/new1/sub"));
+        Assert.True(ctx.TryGetGuaranteedNotFoundFromCache("/httpdocs/new1/sub/file.txt", false));
+
+        ctx.InvalidateDirectory("/httpdocs/new1/sub");
+        Assert.False(ctx.IsDirectoryEnsured("/httpdocs/new1/sub"));
+        Assert.False(ctx.TryGetGuaranteedNotFoundFromCache("/httpdocs/new1/sub/file.txt", false));
+    }
+
+    [Fact]
+    public void ServerProtectionHelper_FormatTransferSettingsSummaryShowsAutoTurboAndHighConcurrencyWarning()
+    {
+        // v1.5.0:
+        var (turboFtp, warnTurbo) = ServerProtectionHelper.FormatTransferSettingsSummary(
+            false, "", 5, true, false, "", RemoteOldFileArchiveMode.Off, null, LocalizationManager.T,
+            autoTurboEnabled: true, selectedEncryption: EncryptionOption.ExplicitFtps);
+        Assert.False(warnTurbo);
+        Assert.Contains("16", turboFtp);
+
+        var (turboS3, warnS3) = ServerProtectionHelper.FormatTransferSettingsSummary(
+            false, "", 5, true, false, "", RemoteOldFileArchiveMode.Off, null, LocalizationManager.T,
+            autoTurboEnabled: true, selectedEncryption: EncryptionOption.AmazonS3);
+        Assert.False(warnS3);
+        Assert.Contains("32", turboS3);
+
+        var (highFtp, warnHighFtp) = ServerProtectionHelper.FormatTransferSettingsSummary(
+            false, "", 12, true, false, "", RemoteOldFileArchiveMode.Off, null, LocalizationManager.T,
+            autoTurboEnabled: false, selectedEncryption: EncryptionOption.ExplicitFtps);
+        Assert.True(warnHighFtp);
+        Assert.Contains("12", highFtp);
+    }
 }
 

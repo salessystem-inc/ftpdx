@@ -320,10 +320,15 @@ public static class ServerProtectionHelper
         string? filterFolders,
         RemoteOldFileArchiveMode archiveMode,
         ActiveServerContext? activeCtx,
-        Func<string, string> t)
+        Func<string, string> t,
+        bool autoTurboEnabled = false,
+        EncryptionOption? selectedEncryption = null)
     {
         bool backupValid = uploadBackupEnabled && !string.IsNullOrWhiteSpace(uploadBackupDir);
         bool backupConflict = activeCtx?.RequireUploadBackupOnOverwrite == true && !backupValid;
+        var effEnc = activeCtx?.Encryption ?? selectedEncryption ?? EncryptionOption.Auto;
+        int protoMax = TransferConcurrencyPolicy.GetMaxWorkersForProtocol(effEnc);
+        bool highWorkersWarn = !autoTurboEnabled && TransferConcurrencyPolicy.ShouldWarnHighConcurrency(workers, effEnc);
 
         var parts = new List<string>();
         if (backupConflict) parts.Add(t("ui.summary_backup_required_warn"));
@@ -336,7 +341,9 @@ public static class ServerProtectionHelper
             catch { return template; }
         }
 
-        parts.Add(SafeFmt(t("ui.summary_workers"), workers));
+        if (autoTurboEnabled) parts.Add(SafeFmt(t("ui.summary_auto_turbo"), protoMax));
+        else if (highWorkersWarn) parts.Add(SafeFmt(t("ui.summary_workers_high_warn"), workers));
+        else parts.Add(SafeFmt(t("ui.summary_workers"), workers));
         parts.Add(t(skipSameSize ? "ui.summary_skip_same_on" : "ui.summary_skip_same_off"));
 
         if (folderFilterEnabled)
@@ -349,7 +356,7 @@ public static class ServerProtectionHelper
         if (archiveMode == RemoteOldFileArchiveMode.RenameInPlace) parts.Add(t("ui.summary_archive_rename"));
         else if (archiveMode == RemoteOldFileArchiveMode.MoveToTrashDir) parts.Add(t("ui.summary_archive_trash"));
 
-        return (string.Join("  |  ", parts), backupConflict || (uploadBackupEnabled && string.IsNullOrWhiteSpace(uploadBackupDir)));
+        return (string.Join("  |  ", parts), backupConflict || (uploadBackupEnabled && string.IsNullOrWhiteSpace(uploadBackupDir)) || (highWorkersWarn && !TransferConcurrencyPolicy.IsHttpHighConcurrencyProtocol(effEnc)));
     }
 
     public static string FormatCompactSessionTag(ActiveServerContext? ctx, Func<string, string> t)

@@ -2,7 +2,7 @@
   "code": "ja",
   "name": "日本語",
   "author": "salessystem-inc",
-  "version": "1.4.5",
+  "version": "1.5.0",
   "strings": {
     "app.title": "FTPDX {0} — 軽量・高耐久 並列FTP/FTPSクライアント",
     "app.about_title": "FTPDX バージョン情報",
@@ -654,6 +654,16 @@
     "ui.session_pending_recovery_error": "⚠ 復旧状態の確認不可",
     "fail.detail_title": "失敗詳細",
     "fail.copy_btn": "コピー",
-    "fail.copied_status": "失敗詳細をクリップボードへコピーしました。"
+    "fail.copied_status": "失敗詳細をクリップボードへコピーしました。",
+    "action.auto_turbo": "⚡ Auto-Turbo (自動最適並列)",
+    "tip.auto_turbo": "5 並列から開始し、エラーがなければ段階的に最大並列数（FTP/SFTP: 16、S3/WebDAV: 32）まで自動高速化します。421 や接続制限を検知した瞬間にそのサーバーの安全上限を自動学習して安定稼働へ切り替えます。",
+    "ui.summary_auto_turbo": "⚡ Auto-Turbo (最大{0})",
+    "ui.summary_workers_high_warn": "⚠ 並列: {0} (高並列注意)",
+    "warn.high_workers_title": "高並列設定の注意",
+    "warn.high_workers_ftp": "並列数を {0}（11 以上）に設定しようとしています。\n\n多くの FTP / FTPS / SFTP サーバー（共用サーバー・ProFTPD・OpenSSH 等）は同一 IP からの同時接続上限が 5〜10 本に制限されており、高並列接続を行うと 421 エラーや Fail2ban による一時 IP ブロックが発生する可能性があります。\n\n通常のサーバーでは「⚡ Auto-Turbo（自動最適並列）」の利用を推奨します。このまま {0} 並列に設定しますか？",
+    "warn.high_workers_http": "並列数を {0}（11 以上）に設定しようとしています。\n\nAmazon S3 / WebDAV は最大 32 並列の高速転送に対応していますが、サーバーや回線によっては 429 レート制限・帯域圧迫が生じる場合があります。\n\nこのまま {0} 並列に設定しますか？",
+    "tip.workers_dynamic": "同時転送ワーカー数（FTP/FTPS/SFTP: 最大 16、Amazon S3/WebDAV: 最大 32。11 以上はサーバー負荷・制限に注意）",
+    "status.auto_turbo_active": "⚡ Auto-Turbo: {0}並列",
+    "status.auto_turbo_learned": "⚡ Auto-Turbo: {0}並列 (上限学習済)"
   }
 }

@@ -15,7 +15,7 @@ namespace FTPDX;
 
 public class MainForm : Form
 {
-    private const string AppVersion = "v1.4.5";
+    private const string AppVersion = "v1.5.0";
 
     private readonly FtpTransferEngine _engine = new();
     private CancellationTokenSource? _transferCts;
@@ -187,7 +187,10 @@ public class MainForm : Form
     private readonly CheckBox _chkEnableFilter = new() { AutoSize = true, Checked = false, Anchor = AnchorStyles.Left };
     private readonly TextBox _txtFilterFolder = new() { Text = "", Width = 145, Anchor = AnchorStyles.Left };
     private Label _lblWorkers = null!;
-    private readonly NumericUpDown _numWorkers = new() { Minimum = 1, Maximum = 16, Value = 5, Width = 64, Anchor = AnchorStyles.Left };
+    private readonly NumericUpDown _numWorkers = new() { Minimum = 1, Maximum = TransferConcurrencyPolicy.MaxWorkersFtpAndSftp, Value = TransferConcurrencyPolicy.DefaultWorkers, Width = 64, Anchor = AnchorStyles.Left };
+    private readonly CheckBox _chkAutoTurbo = new() { AutoSize = true, Checked = true };
+    private int _lastConfirmedWorkers = TransferConcurrencyPolicy.DefaultWorkers;
+    private bool _suppressWorkersWarn = false;
     private readonly CheckBox _chkSkipSameSize = new() { AutoSize = true, Checked = true, Anchor = AnchorStyles.Left };
     private readonly Button _btnPreview;
     private readonly CheckBox _chkUploadBackup = new() { AutoSize = true, Checked = false, Anchor = AnchorStyles.Left };
@@ -461,7 +464,17 @@ public class MainForm : Form
 
         _chkEnableFilter.Checked = _settings.EnableFolderFilter;
         _txtFilterFolder.Text = _settings.LastFilterFolders;
-        _numWorkers.Value = Math.Clamp(_settings.DefaultWorkers, 1, 16);
+        _suppressWorkersWarn = true;
+        try
+        {
+            _chkAutoTurbo.Checked = _settings.EnableAutoTurboConcurrency;
+            int initMax = TransferConcurrencyPolicy.GetMaxWorkersForProtocol(GetSelectedEncryptionOption());
+            _numWorkers.Maximum = initMax;
+            _numWorkers.Value = Math.Clamp(_settings.DefaultWorkers, 1, initMax);
+            _lastConfirmedWorkers = (int)_numWorkers.Value;
+            _numWorkers.Enabled = !_chkAutoTurbo.Checked;
+        }
+        finally { _suppressWorkersWarn = false; }
         _chkSkipSameSize.Checked = _settings.SkipSameSize;
         _chkUploadBackup.Checked = _settings.EnableUploadBackup;
         _txtUploadBackupDir.Text = _settings.UploadBackupDir;
@@ -959,14 +972,16 @@ public class MainForm : Form
         _transferSettingsPanel = new FlowLayoutPanel { Dock = DockStyle.Top, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Padding = new Padding(10, 4, 10, 4), WrapContents = true, Visible = _settings.ExpandTransferSettings };
         _themedPanels.Add(_transferSettingsPanel);
         _chkEnableFilter.Margin = new Padding(2, 4, 4, 4);
+        _chkAutoTurbo.Margin = new Padding(8, 4, 4, 4);
         _chkSkipSameSize.Margin = new Padding(8, 4, 4, 4);
+        _themedChecks.Add(_chkAutoTurbo);
         _chkUploadBackup.Margin = new Padding(4, 4, 4, 4);
         _themedChecks.Add(_chkEnableFilter);
         _themedChecks.Add(_chkSkipSameSize);
         _themedChecks.Add(_chkUploadBackup);
         _lblWorkers = CreateLabel("", new Padding(8, 4, 2, 4));
         _lblRemoteArchive = CreateLabel("", new Padding(4, 4, 2, 4));
-        _transferSettingsPanel.Controls.AddRange(new Control[] { _chkEnableFilter, _txtFilterFolder, _lblWorkers, _numWorkers, _chkSkipSameSize, CreateSeparator(), _chkUploadBackup, _txtUploadBackupDir, _btnUploadBackupBrowse, _btnUploadBackupOpen, CreateSeparator(), _lblRemoteArchive, _cmbRemoteArchiveMode, _txtRemoteArchiveTrashDir, _btnRemoteArchiveSettings, _btnOpenRemoteTrash });
+        _transferSettingsPanel.Controls.AddRange(new Control[] { _chkEnableFilter, _txtFilterFolder, _chkAutoTurbo, _lblWorkers, _numWorkers, _chkSkipSameSize, CreateSeparator(), _chkUploadBackup, _txtUploadBackupDir, _btnUploadBackupBrowse, _btnUploadBackupOpen, CreateSeparator(), _lblRemoteArchive, _cmbRemoteArchiveMode, _txtRemoteArchiveTrashDir, _btnRemoteArchiveSettings, _btnOpenRemoteTrash });
 
         var viewCompareBar = new FlowLayoutPanel { Dock = DockStyle.Top, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Padding = new Padding(8, 3, 8, 3), WrapContents = true };
         _themedSubPanels.Add(viewCompareBar);
@@ -1499,7 +1514,9 @@ public class MainForm : Form
         // ツールチップ
         _toolTip.SetToolTip(_chkEnableFilter, T("tip.filter_check"));
         _toolTip.SetToolTip(_txtFilterFolder, T("tip.filter_text"));
-        _toolTip.SetToolTip(_numWorkers, T("tip.workers"));
+        _chkAutoTurbo.Text = T("action.auto_turbo");
+        _toolTip.SetToolTip(_chkAutoTurbo, T("tip.auto_turbo"));
+        _toolTip.SetToolTip(_numWorkers, T("tip.workers_dynamic"));
         _toolTip.SetToolTip(_chkSkipSameSize, T("tip.skip_same"));
         _toolTip.SetToolTip(_btnPreview, T("tip.preview"));
         _toolTip.SetToolTip(_chkUploadBackup, T("tip.backup_check"));
@@ -1976,7 +1993,23 @@ public class MainForm : Form
         {
             _protocolBar.ResumeLayout(true);
         }
+        SyncWorkersMaxForProtocol(enc);
         UpdateConnectionSecurityFlagsUi();
+        UpdateTransferSettingsSummary();
+    }
+
+    private void SyncWorkersMaxForProtocol(EncryptionOption enc)
+    {
+        int newMax = TransferConcurrencyPolicy.GetMaxWorkersForProtocol(enc);
+        _suppressWorkersWarn = true;
+        try
+        {
+            if ((int)_numWorkers.Value > newMax) _numWorkers.Value = newMax;
+            _numWorkers.Maximum = newMax;
+            _lastConfirmedWorkers = Math.Min(_lastConfirmedWorkers, newMax);
+            _numWorkers.Enabled = !_chkAutoTurbo.Checked && !_isTransferring;
+        }
+        finally { _suppressWorkersWarn = false; }
     }
 
     private void BrowseSftpPrivateKey()
@@ -3275,7 +3308,57 @@ public class MainForm : Form
         _btnToggleBottomLog.Click += (_, _) => SetBottomLogCollapsed(!_isBottomLogCollapsed, persist: true);
         _btnFailedAlertBadge.Click += (_, _) => { SetBottomLogCollapsed(false, persist: true); _bottomTabs.SelectedTab = _tabFailed; };
         _btnSessionPendingRecovery.Click += async (_, _) => await ShowPendingRecoveryDialogAsync();
-        _numWorkers.ValueChanged += (_, _) => UpdateTransferSettingsSummary();
+        _chkAutoTurbo.CheckedChanged += (_, _) =>
+        {
+            _settings.EnableAutoTurboConcurrency = _chkAutoTurbo.Checked;
+            _numWorkers.Enabled = !_chkAutoTurbo.Checked && !_isTransferring;
+            AppSettingsManager.Save(_settings);
+            UpdateTransferSettingsSummary();
+        };
+        _numWorkers.ValueChanged += (_, _) =>
+        {
+            if (_suppressWorkersWarn) return;
+            int requested = (int)_numWorkers.Value;
+            var enc = GetSelectedEncryptionOption();
+            if (requested >= TransferConcurrencyPolicy.HighConcurrencyWarningThreshold &&
+                _lastConfirmedWorkers < TransferConcurrencyPolicy.HighConcurrencyWarningThreshold)
+            {
+                string warnKey = TransferConcurrencyPolicy.IsHttpHighConcurrencyProtocol(enc)
+                    ? "warn.high_workers_http"
+                    : "warn.high_workers_ftp";
+                var dr = MessageBox.Show(
+                    this,
+                    T(warnKey, requested),
+                    T("warn.high_workers_title"),
+                    MessageBoxButtons.YesNo,
+                    MessageBoxIcon.Warning,
+                    MessageBoxDefaultButton.Button2);
+                if (dr != DialogResult.Yes)
+                {
+                    _suppressWorkersWarn = true;
+                    try { _numWorkers.Value = Math.Clamp(_lastConfirmedWorkers, (int)_numWorkers.Minimum, (int)_numWorkers.Maximum); }
+                    finally { _suppressWorkersWarn = false; }
+                    UpdateTransferSettingsSummary();
+                    return;
+                }
+            }
+            _lastConfirmedWorkers = requested;
+            UpdateTransferSettingsSummary();
+        };
+        _engine.AutoTurboStatusChanged += statusText =>
+        {
+            if (IsDisposed) return;
+            try
+            {
+                BeginInvoke(() =>
+                {
+                    if (IsDisposed) return;
+                    if (!string.IsNullOrEmpty(statusText)) _sslHint.Text = statusText;
+                    else _sslHint.Text = T("status.hint");
+                });
+            }
+            catch { }
+        };
         _chkSkipSameSize.CheckedChanged += (_, _) => UpdateTransferSettingsSummary();
         _chkAllowInvalidCert.CheckedChanged += (_, _) => UpdateConnectionSecurityFlagsUi();
         _chkS3UseHttp.CheckedChanged += (_, _) => UpdateConnectionSecurityFlagsUi();
@@ -3797,6 +3880,7 @@ public class MainForm : Form
         _settings.EnableFolderFilter = _chkEnableFilter.Checked;
         _settings.LastFilterFolders = _txtFilterFolder.Text.Trim();
         _settings.DefaultWorkers = (int)_numWorkers.Value;
+        _settings.EnableAutoTurboConcurrency = _chkAutoTurbo.Checked;
         _settings.SkipSameSize = _chkSkipSameSize.Checked;
         _settings.EnableUploadBackup = _chkUploadBackup.Checked;
         _settings.UploadBackupDir = _txtUploadBackupDir.Text.Trim();
@@ -5158,7 +5242,8 @@ public class MainForm : Form
                 remoteBaseForManifest: effectiveRemoteRoot,
                 priorScanErrors: priorScanErrors,
                 remoteArchiveConfig: remoteArchiveConfig,
-                planGuard: planGuard);
+                planGuard: planGuard,
+                enableAutoTurbo: _chkAutoTurbo.Checked);
 
             FinishTransfer(T("msg.label_upload"), res);
             await LoadRemoteDirectoryAsync(_currentRemotePath);
@@ -5200,7 +5285,8 @@ public class MainForm : Form
                 UpdateProgressCounters,
                 _transferCts.Token,
                 localBaseRootDir: _currentLocalPath,
-                priorScanErrors: priorScanErrors);
+                priorScanErrors: priorScanErrors,
+                enableAutoTurbo: _chkAutoTurbo.Checked);
 
             FinishTransfer(T("msg.label_download"), res);
             LoadLocalDirectory(_currentLocalPath);
@@ -5502,7 +5588,8 @@ public class MainForm : Form
                 EnqueueLog,
                 UpdateScanCounters,
                 UpdateProgressCounters,
-                _transferCts.Token);
+                _transferCts.Token,
+                enableAutoTurbo: _chkAutoTurbo.Checked);
 
             FinishTransfer(T("msg.label_download"), res);
             LoadLocalDirectory(_currentLocalPath);
@@ -5594,7 +5681,8 @@ public class MainForm : Form
                 UpdateScanCounters,
                 confirmUnknownTargetsAsync: ConfirmResolvedUnknownTargetsAsync,
                 remoteArchiveConfig: remoteArchiveConfig,
-                planGuard: planGuard);
+                planGuard: planGuard,
+                enableAutoTurbo: _chkAutoTurbo.Checked);
 
             FinishTransfer(T("msg.label_upload"), res);
             await LoadRemoteDirectoryAsync(targetRemotePath);
@@ -5703,7 +5791,8 @@ public class MainForm : Form
                 remoteBaseForManifest: _currentRemotePath,
                 confirmUnknownTargetsAsync: ConfirmResolvedUnknownTargetsAsync,
                 remoteArchiveConfig: remoteArchiveConfig,
-                planGuard: retryPlanGuard);
+                planGuard: retryPlanGuard,
+                enableAutoTurbo: _chkAutoTurbo.Checked);
 
             if (preservedNonRetryable.Count > 0)
             {
@@ -7747,7 +7836,14 @@ public class MainForm : Form
             UpdateProtocolOptionsUiState(updateDefaultPort: false);
             _chkEnableFilter.Checked = b.EnableFolderFilter;
             _txtFilterFolder.Text = b.FilterFolder;
-            _numWorkers.Value = Math.Clamp(b.Workers, (int)_numWorkers.Minimum, (int)_numWorkers.Maximum);
+            SyncWorkersMaxForProtocol(b.Encryption);
+            _suppressWorkersWarn = true;
+            try
+            {
+                _numWorkers.Value = Math.Clamp(b.Workers, (int)_numWorkers.Minimum, (int)_numWorkers.Maximum);
+                _lastConfirmedWorkers = (int)_numWorkers.Value;
+            }
+            finally { _suppressWorkersWarn = false; }
             if (!string.IsNullOrWhiteSpace(b.LocalDir) && Directory.Exists(b.LocalDir))
             {
                 string targetLocal = Path.GetFullPath(b.LocalDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
@@ -8495,7 +8591,8 @@ public class MainForm : Form
         var (text, hasWarn) = ServerProtectionHelper.FormatTransferSettingsSummary(
             _chkUploadBackup.Checked, _txtUploadBackupDir.Text.Trim(), (int)_numWorkers.Value,
             _chkSkipSameSize.Checked, _chkEnableFilter.Checked, _txtFilterFolder.Text.Trim(),
-            GetSelectedRemoteArchiveMode(), _engine.IsConfigured ? _engine.ActiveServerContext : null, T);
+            GetSelectedRemoteArchiveMode(), _engine.IsConfigured ? _engine.ActiveServerContext : null, T,
+            autoTurboEnabled: _chkAutoTurbo.Checked, selectedEncryption: GetSelectedEncryptionOption());
         _lblTransferSummary.Text = text;
         _lblTransferSummary.ForeColor = hasWarn ? _theme.AccentDanger : _theme.TextSecondary;
     }

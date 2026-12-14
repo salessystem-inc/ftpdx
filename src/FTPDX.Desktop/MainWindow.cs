@@ -24,7 +24,7 @@ namespace FTPDX.Desktop;
 
 public sealed class MainWindow : Window
 {
-    private const string AppVersion = "1.4.5";
+    private const string AppVersion = "1.5.0";
 
     private readonly FtpTransferEngine _engine = new();
     private readonly AppSettings _settings;
@@ -240,7 +240,10 @@ public sealed class MainWindow : Window
     private Button _btnDownload = null!;
     private Button _btnPreview = null!;
     private Button _btnCancel = null!;
+    private CheckBox _chkAutoTurbo = null!;
     private NumericUpDown _nudWorkers = null!;
+    private int _lastConfirmedWorkers = TransferConcurrencyPolicy.DefaultWorkers;
+    private bool _suppressWorkersWarn = false;
     private CheckBox _chkFilter = null!;
     private TextBox _txtFilter = null!;
     private CheckBox _chkSkipSame = null!;
@@ -628,9 +631,66 @@ public sealed class MainWindow : Window
         primaryWrap.Children.Add(summaryBtn);
 
         var settingsWrap = new WrapPanel { Orientation = Orientation.Horizontal };
+        _chkAutoTurbo = new CheckBox { Content = T("action.auto_turbo"), IsChecked = _settings.EnableAutoTurboConcurrency, Margin = new Thickness(0, 0, 8, 3), VerticalAlignment = VerticalAlignment.Center };
+        ToolTip.SetTip(_chkAutoTurbo, T("tip.auto_turbo"));
+        settingsWrap.Children.Add(_chkAutoTurbo);
+
         settingsWrap.Children.Add(new TextBlock { Text = T("action.workers"), VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 4, 3) });
-        _nudWorkers = new NumericUpDown { Width = 70, Minimum = 1, Maximum = 16, Value = Math.Clamp(_settings.DefaultWorkers, 1, 16), Increment = 1, FormatString = "0", Margin = new Thickness(0, 0, 8, 3) };
-        _nudWorkers.ValueChanged += (_, _) => UpdateTransferSettingsSummary();
+        int initMaxW = TransferConcurrencyPolicy.GetMaxWorkersForProtocol(GetSelectedProtocol());
+        int initValW = Math.Clamp(_settings.DefaultWorkers, 1, initMaxW);
+        _lastConfirmedWorkers = initValW;
+        _nudWorkers = new NumericUpDown
+        {
+            Width = 70,
+            Minimum = 1,
+            Maximum = initMaxW,
+            Value = initValW,
+            Increment = 1,
+            FormatString = "0",
+            IsEnabled = !_settings.EnableAutoTurboConcurrency,
+            Margin = new Thickness(0, 0, 8, 3)
+        };
+        ToolTip.SetTip(_nudWorkers, T("tip.workers_dynamic"));
+        _chkAutoTurbo.IsCheckedChanged += (_, _) =>
+        {
+            bool turboOn = _chkAutoTurbo.IsChecked == true;
+            _settings.EnableAutoTurboConcurrency = turboOn;
+            _nudWorkers.IsEnabled = !turboOn && !_isTransferring;
+            AppSettingsManager.Save(_settings);
+            UpdateTransferSettingsSummary();
+        };
+        _nudWorkers.ValueChanged += async (_, _) =>
+        {
+            if (_suppressWorkersWarn) return;
+            int requested = (int)(_nudWorkers.Value ?? TransferConcurrencyPolicy.DefaultWorkers);
+            var proto = GetSelectedProtocol();
+            if (requested >= TransferConcurrencyPolicy.HighConcurrencyWarningThreshold &&
+                _lastConfirmedWorkers < TransferConcurrencyPolicy.HighConcurrencyWarningThreshold)
+            {
+                string warnKey = TransferConcurrencyPolicy.IsHttpHighConcurrencyProtocol(proto)
+                    ? "warn.high_workers_http"
+                    : "warn.high_workers_ftp";
+                bool ok = await DesktopDialogs.ShowConfirmAsync(this, T("warn.high_workers_title"), T(warnKey, requested), _theme, dangerAccent: true);
+                if (!ok)
+                {
+                    _suppressWorkersWarn = true;
+                    try { _nudWorkers.Value = Math.Clamp(_lastConfirmedWorkers, 1, (int)_nudWorkers.Maximum); }
+                    finally { _suppressWorkersWarn = false; }
+                    UpdateTransferSettingsSummary();
+                    return;
+                }
+            }
+            _lastConfirmedWorkers = requested;
+            UpdateTransferSettingsSummary();
+        };
+        _engine.AutoTurboStatusChanged += statusText =>
+        {
+            Dispatcher.UIThread.Post(() =>
+            {
+                if (_lblStatusHint != null)
+                    _lblStatusHint.Text = !string.IsNullOrEmpty(statusText) ? statusText : T("status.hint");
+            });
+        };
         settingsWrap.Children.Add(_nudWorkers);
 
         _chkFilter = new CheckBox { Content = T("action.filter_check"), IsChecked = _settings.EnableFolderFilter, Margin = new Thickness(0, 0, 4, 3) };
@@ -1293,6 +1353,12 @@ public sealed class MainWindow : Window
         if (_btnTransferSettingsToggle != null) _btnTransferSettingsToggle.Content = _settings.ExpandTransferSettings ? T("ui.transfer_settings_hide") : T("ui.transfer_settings_show");
         if (_btnDiffLegendToggle != null) _btnDiffLegendToggle.Content = _settings.ExpandDiffLegendDetails ? T("ui.legend_toggle_hide") : T("ui.legend_toggle_show");
         if (_btnToggleBottomLog != null) _btnToggleBottomLog.Content = _isBottomLogCollapsed ? T("ui.log_toggle_show") : T("ui.log_toggle_hide");
+        if (_chkAutoTurbo != null)
+        {
+            _chkAutoTurbo.Content = T("action.auto_turbo");
+            ToolTip.SetTip(_chkAutoTurbo, T("tip.auto_turbo"));
+        }
+        if (_nudWorkers != null) ToolTip.SetTip(_nudWorkers, T("tip.workers_dynamic"));
         UpdateTransferSettingsSummary();
         UpdateConnectionSecurityFlagsUi();
         if (_chkDiffHighlight != null) _chkDiffHighlight.Content = T("action.diff_toggle");
@@ -1423,7 +1489,24 @@ public sealed class MainWindow : Window
             _ => T("bar.pass_ph")
         };
         _chkAllowInvalidCert.Content = proto == EncryptionOption.Sftp ? T("bar.allow_sftp_hostkey") : T("bar.allow_cert");
+        SyncWorkersMaxForProtocol(proto);
         UpdateConnectionSecurityFlagsUi();
+        UpdateTransferSettingsSummary();
+    }
+
+    private void SyncWorkersMaxForProtocol(EncryptionOption proto)
+    {
+        if (_nudWorkers == null) return;
+        int newMax = TransferConcurrencyPolicy.GetMaxWorkersForProtocol(proto);
+        _suppressWorkersWarn = true;
+        try
+        {
+            if ((int)(_nudWorkers.Value ?? 5) > newMax) _nudWorkers.Value = newMax;
+            _nudWorkers.Maximum = newMax;
+            _lastConfirmedWorkers = Math.Min(_lastConfirmedWorkers, newMax);
+            _nudWorkers.IsEnabled = (_chkAutoTurbo?.IsChecked != true) && !_isTransferring;
+        }
+        finally { _suppressWorkersWarn = false; }
     }
 
     private FtpConnectionInfo BuildConnectionInfoFromUi()
@@ -1515,7 +1598,15 @@ public sealed class MainWindow : Window
 
         _txtPass.Text = decPw;
         _chkAllowInvalidCert.IsChecked = bm.AllowInvalidCert;
-        _nudWorkers.Value = Math.Clamp(bm.Workers, 1, 16);
+        SyncWorkersMaxForProtocol(bm.Encryption);
+        _suppressWorkersWarn = true;
+        try
+        {
+            int wVal = TransferConcurrencyPolicy.ClampWorkersForProtocol(bm.Workers, bm.Encryption);
+            _nudWorkers.Value = wVal;
+            _lastConfirmedWorkers = wVal;
+        }
+        finally { _suppressWorkersWarn = false; }
         _chkFilter.IsChecked = bm.EnableFolderFilter;
         _txtFilter.Text = bm.FilterFolder;
         if (bm.EnableUploadBackup.HasValue) _chkUploadBackup.IsChecked = bm.EnableUploadBackup.Value;
@@ -2611,7 +2702,8 @@ public sealed class MainWindow : Window
                 onScanProgress: (found, cur) => UpdateProgressText(T("status.scanning", found, cur)),
                 confirmUnknownTargetsAsync: ConfirmResolvedUnknownTargetsOnUiAsync,
                 remoteArchiveConfig: archiveCfg,
-                planGuard: planGuard);
+                planGuard: planGuard,
+                enableAutoTurbo: _chkAutoTurbo?.IsChecked == true);
             ApplyTransferResult(res);
             await LoadRemoteDirectoryAsync(confirmedRemoteTarget);
         });
@@ -2635,7 +2727,8 @@ public sealed class MainWindow : Window
                 EnqueueLog,
                 (found, cur) => UpdateProgressText(T("status.scanning", found, cur)),
                 OnTransferProgress,
-                ct);
+                ct,
+                enableAutoTurbo: _chkAutoTurbo?.IsChecked == true);
             ApplyTransferResult(res);
             LoadLocalDirectory(_currentLocalDir);
         });
@@ -2768,7 +2861,8 @@ public sealed class MainWindow : Window
                 remoteBaseForManifest: preview.DestinationRoot,
                 priorScanErrors: preview.ScanErrors,
                 remoteArchiveConfig: archiveCfg,
-                planGuard: previewPlanGuard);
+                planGuard: previewPlanGuard,
+                enableAutoTurbo: _chkAutoTurbo?.IsChecked == true);
             ApplyTransferResult(res);
             if (preview.IsUpload) await LoadRemoteDirectoryAsync(previewRemoteTarget);
             else LoadLocalDirectory(_currentLocalDir);
@@ -2843,7 +2937,8 @@ public sealed class MainWindow : Window
                 remoteBaseForManifest: retryRemoteBase,
                 confirmUnknownTargetsAsync: ConfirmResolvedUnknownTargetsOnUiAsync,
                 remoteArchiveConfig: archiveCfg,
-                planGuard: retryPlanGuard);
+                planGuard: retryPlanGuard,
+                enableAutoTurbo: _chkAutoTurbo?.IsChecked == true);
             if (preservedNonRetryable.Count > 0)
             {
                 var mergedFailures = FtpTransferEngine.MergePreservedNonRetryableAfterRetry(preservedNonRetryable, res.Failures);
@@ -3753,7 +3848,8 @@ public sealed class MainWindow : Window
 
         _settings.WindowWidth = (int)Math.Clamp(Width, 960, 3840);
         _settings.WindowHeight = (int)Math.Clamp(Height, 620, 2160);
-        _settings.DefaultWorkers = Math.Clamp((int)(_nudWorkers.Value ?? 5), 1, 16);
+        _settings.DefaultWorkers = TransferConcurrencyPolicy.ClampWorkersForProtocol((int)(_nudWorkers.Value ?? 5), GetSelectedProtocol());
+        _settings.EnableAutoTurboConcurrency = _chkAutoTurbo?.IsChecked ?? _settings.EnableAutoTurboConcurrency;
         _settings.EnableFolderFilter = _chkFilter.IsChecked == true;
         _settings.LastFilterFolders = (_txtFilter.Text ?? "").Trim();
         _settings.SkipSameSize = _chkSkipSame.IsChecked == true;
@@ -3800,7 +3896,8 @@ public sealed class MainWindow : Window
         var (text, hasWarn) = ServerProtectionHelper.FormatTransferSettingsSummary(
             _chkUploadBackup?.IsChecked == true, (_txtUploadBackupDir?.Text ?? "").Trim(), (int)(_nudWorkers?.Value ?? 5),
             _chkSkipSame?.IsChecked == true, _chkFilter?.IsChecked == true, (_txtFilter?.Text ?? "").Trim(),
-            _settings.RemoteOldFileArchiveMode, _engine.IsConfigured ? _engine.ActiveServerContext : null, T);
+            _settings.RemoteOldFileArchiveMode, _engine.IsConfigured ? _engine.ActiveServerContext : null, T,
+            autoTurboEnabled: _chkAutoTurbo?.IsChecked == true, selectedEncryption: GetSelectedProtocol());
         _lblTransferSummary.Text = text;
         _lblTransferSummary.Foreground = hasWarn ? _theme.AccentDanger : _theme.TextSecondary;
     }

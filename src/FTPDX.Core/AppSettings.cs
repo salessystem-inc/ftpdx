@@ -18,7 +18,9 @@ public class AppSettings
     public string LastLocalDir { get; set; } = "";
     public bool EnableFolderFilter { get; set; } = false;
     public string LastFilterFolders { get; set; } = "";
-    public int DefaultWorkers { get; set; } = 5;
+    public int DefaultWorkers { get; set; } = TransferConcurrencyPolicy.DefaultWorkers;
+    // v1.5.0: 自動最適並列（Auto-Turbo）モード — 既定 ON（5 並列開始→自動昇格・421/429 上限学習）
+    public bool EnableAutoTurboConcurrency { get; set; } = true;
     public bool SkipSameSize { get; set; } = true;
     public bool AlwaysOverwriteOnUpload { get; set; } = false;
     public bool EnableUploadBackup { get; set; } = false;
@@ -111,6 +113,7 @@ public static class AppSettingsManager
             {
                 loaded.AcknowledgedRemoteArchiveScopes = new List<string>();
             }
+            loaded.DefaultWorkers = Math.Clamp(loaded.DefaultWorkers <= 0 ? TransferConcurrencyPolicy.DefaultWorkers : loaded.DefaultWorkers, 1, TransferConcurrencyPolicy.MaxWorkersHttpCloud);
             loaded.BottomPanelHeight = AppSettings.NormalizeBottomPanelHeight(loaded.BottomPanelHeight);
             return loaded;
         }

@@ -1,3 +1,16 @@
+## [v1.5.0] - 2026-12-14 (High-Speed Safe Upload Architecture: Auto-Turbo Adaptive Concurrency, Batch Parent Listing Cache & Upfront Folder Pre-Creation, 32-Worker S3/WebDAV Support & 11+ Concurrency Warnings)
+
+### Added & Performance (Zero Compromise on File Integrity & Atomic Safety)
+- **⚡ Auto-Turbo (Adaptive Parallel) Mode (`TransferPerformanceEngine.cs`, `FtpTransferEngine.cs`, `AppSettings.cs`, `MainForm.cs`, `MainWindow.cs`)**:
+  - Starts safely at 5 workers and ramps up automatically on consecutive successes toward the protocol ceiling (**16** for FTP/FTPS/SFTP, **32** for Amazon S3 / WebDAV).
+  - On the first `421` / `429` / `503` / `MaxStartups` or connection refusal, immediately learns and caches the per-site safe maximum (`LearnedSiteConcurrencyCache`) and retires excess workers cleanly after completing in-flight files.
+- **Protocol-Aware Concurrency Limits & 11+ Confirmation Warning (`TransferConcurrencyPolicy`, `MainForm.cs`, `MainWindow.cs`)**:
+  - Keeps default workers at **5**, maintains max **16** for FTP/FTPS/SFTP, raises max to **32** for Amazon S3 / WebDAV, and warns users whenever manually setting **11+** workers.
+- **Batch Parent Directory Cache & Upfront Missing Folder Pre-Creation (`UploadBatchOptimizationContext`, `FtpTransferEngine.cs`)**:
+  - Pre-scans unique parent directories shallow-to-deep once per upload batch and pre-creates missing directories upfront so workers avoid redundant `MLST`/`LIST`/`SIZE` and `createRemoteDir` round-trips (with instant cache invalidation fallback if a folder disappears mid-batch).
+  - **100% Integrity Preserved**: Existing files, directory conflicts, symlinks, case-collisions, and unverified dotfiles are never skipped from live verification, and commit-time `BeforeCommitSwapAsync` / `CheckMainExistsAsync`, pre-upload backups, and recovery journals remain strictly enforced.
+- **[Tests]** Added 6 `[Fact]` tests covering protocol limits, Auto-Turbo ramp-up & throttle learning, per-site cap cache, batch parent-cache safety guards, upfront mkdir & invalidation, and UI summary badges (627 total cases: 590 Core on 3 OSes + 37 Windows).
+
 ## [v1.4.5] - 2026-12-14 (All 3 v1.4.4 Review P2 Fixes + 2 P3 Improvements: Unified 6-State FTP Response Policy, ProFTPD Empty-Dir Consistency Across Connect/Browse, Resilient Read-Only Connect & 3-OS Failure Details)
 
 ### Fixed & Hardened

@@ -189,6 +189,7 @@ public static class BookmarkManager
                 b.EncryptedPassword ??= "";
                 b.FilterFolder ??= "";
                 b.LocalDir ??= "";
+                b.Workers = TransferConcurrencyPolicy.ClampWorkersForProtocol(b.Workers, b.Encryption);
                 b.InitialRemoteDir = string.IsNullOrWhiteSpace(b.InitialRemoteDir) ? "/" : b.InitialRemoteDir;
                 if (!Enum.IsDefined(typeof(ServerEnvironmentKind), b.Environment)) b.Environment = ServerEnvironmentKind.Unset;
                 if (!Enum.IsDefined(typeof(ServerProtectionLevel), b.ProtectionLevel)) b.ProtectionLevel = ServerProtectionLevel.Normal;
