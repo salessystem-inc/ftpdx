@@ -183,14 +183,20 @@ public static class ServerProtectionHelper
         else if (uploadBackupEnabled) parts.Add(string.IsNullOrWhiteSpace(uploadBackupDir) ? t("ui.summary_backup_no_dir") : t("ui.summary_backup_on"));
         else parts.Add(t("ui.summary_backup_off"));
 
-        parts.Add(t("ui.summary_workers", workers));
+        static string SafeFmt(string template, object arg)
+        {
+            try { return string.Format(template, arg); }
+            catch { return template; }
+        }
+
+        parts.Add(SafeFmt(t("ui.summary_workers"), workers));
         parts.Add(t(skipSameSize ? "ui.summary_skip_same_on" : "ui.summary_skip_same_off"));
 
         if (folderFilterEnabled)
         {
             string flt = string.IsNullOrWhiteSpace(filterFolders) ? "*" : filterFolders.Trim();
             if (flt.Length > 24) flt = flt[..23] + "…";
-            parts.Add(t("ui.summary_filter_on", flt));
+            parts.Add(SafeFmt(t("ui.summary_filter_on"), flt));
         }
 
         if (archiveMode == RemoteOldFileArchiveMode.RenameInPlace) parts.Add(t("ui.summary_archive_rename"));
@@ -555,7 +561,7 @@ public static class ServerProtectionHelper
         if (missingLocalConfig)
             reasons.Add("ローカル作業フォルダ制限が有効ですが許可済み作業フォルダが未登録です");
         else if (outOfBoundsLocal.Count > 0)
-            reasons.Add($"ローカル作業フォルダ ({string.Join(", ", ctx.LocalWorkspaceRoots)}) の範囲外: {outOfBoundsLocal.Count} 件");
+            reasons.Add($"ローカル作業フォルダ ({string.Join(", ", ctx.LocalWorkspaceRoots ?? Array.Empty<string>())}) の範囲外: {outOfBoundsLocal.Count} 件");
 
         if (missingRemoteConfig)
             reasons.Add("リモート起点フォルダ制限が有効ですがリモート起点フォルダが未設定です");

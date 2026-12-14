@@ -1645,7 +1645,7 @@ public class MainForm : Form
         ThemeManager.StyleButton(_btnCancel, t, t.AccentDanger);
         ThemeManager.StyleButton(_btnRetryFailed, t, t.AccentPrimary);
 
-        _bmManageMenu.Renderer = new ToolStripProfessionalRenderer(new ThemeColorTable(t));
+        _bmManageMenu.Renderer = menuRenderer;
         _bmManageMenu.BackColor = t.BgPanel;
         _bmManageMenu.ForeColor = t.TextPrimary;
         ApplyMenuItemColors(_bmManageMenu.Items, t.TextPrimary);
@@ -8791,7 +8791,7 @@ public class MainForm : Form
         };
         btnAddWsDir.Click += (_, _) =>
         {
-            using var fbd = new FolderBrowserDialog { InitialDirectory = Directory.Exists(_currentLocalPath) ? _currentLocalPath : Environment.GetFolderPath(Environment.SpecialFolder.UserProfile) };
+            using var fbd = new FolderBrowserDialog { SelectedPath = Directory.Exists(_currentLocalPath) ? _currentLocalPath : Environment.GetFolderPath(Environment.SpecialFolder.UserProfile) };
             if (fbd.ShowDialog(dlg) == DialogResult.OK && !string.IsNullOrWhiteSpace(fbd.SelectedPath))
             {
                 string picked = fbd.SelectedPath.Trim();
