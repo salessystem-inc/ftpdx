@@ -1126,9 +1126,13 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
     public async Task<FtpListItem[]> GetListingStrictAsync(string remotePath, FtpListOption options, CancellationToken ct)
     {
         InnerClient.LastReplies?.Clear();
-        var items = await InnerClient.GetListing(remotePath, options, ct);
-        FtpTransferEngine.ValidateFluentFtpListingClientOutcome(InnerClient, items?.Length ?? 0, throwProtocolRejectionOn5xx: true);
-        return items ?? Array.Empty<FtpListItem>();
+        var items = await InnerClient.GetListing(remotePath, options, ct) ?? Array.Empty<FtpListItem>();
+        return await FtpTransferEngine.ValidateAndFinalizeFtpListingOutcomeAsync(
+            remotePath,
+            items,
+            () => FtpTransferEngine.ValidateFluentFtpListingClientOutcome(InnerClient, items.Length, throwProtocolRejectionOn5xx: true),
+            (dir, tok) => InnerClient.DirectoryExists(dir, tok),
+            ct);
     }
 
     /// <summary>
@@ -4078,7 +4082,7 @@ internal sealed class WebDavRemoteStorageClient : IRemoteStorageClient
     private HttpRequestMessage CreateRequest(HttpMethod method, Uri uri)
     {
         var req = new HttpRequestMessage(method, uri);
-        req.Headers.UserAgent.ParseAdd("FTPDX/1.4.4");
+        req.Headers.UserAgent.ParseAdd("FTPDX/1.4.5");
         if (_sendPreemptiveBasicAuth && (!string.IsNullOrEmpty(_info.User) || !string.IsNullOrEmpty(_info.Password)))
         {
             string rawCreds = $"{_info.User ?? ""}:{_info.Password ?? ""}";
@@ -5085,7 +5089,7 @@ internal sealed class S3RemoteStorageClient : IRemoteStorageClient
         var http = _http ?? throw new IOException("Amazon S3 に接続されていません。");
         var (uri, canonicalPath) = BuildS3RequestTarget(_endpointHost, _info.Port, _useHttps, bucket, key, _info.S3ForcePathStyle, queryParams);
         using var req = new HttpRequestMessage(method, uri);
-        req.Headers.UserAgent.ParseAdd("FTPDX/1.4.4");
+        req.Headers.UserAgent.ParseAdd("FTPDX/1.4.5");
         if (content != null) req.Content = content;
 
         S3SigV4Signer.SignRequest(
@@ -5686,7 +5690,7 @@ internal sealed class S3RemoteStorageClient : IRemoteStorageClient
             async (content, tok) =>
             {
                 using var req = new HttpRequestMessage(HttpMethod.Put, uri);
-                req.Headers.UserAgent.ParseAdd("FTPDX/1.4.4");
+                req.Headers.UserAgent.ParseAdd("FTPDX/1.4.5");
                 req.Content = content;
                 S3SigV4Signer.SignRequest(
                     req,

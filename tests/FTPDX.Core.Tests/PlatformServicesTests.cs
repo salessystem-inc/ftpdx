@@ -14283,7 +14283,8 @@ public sealed class PlatformServicesTests : IDisposable
         // v1.4.4: ProFTPD (Plesk) returns "450 No files found" / "450 /path: No such file or directory" for new/empty dirs!
         Assert.True(FtpTransferEngine.IsUnambiguousMissingOrEmpty450Message("No files found"));
         Assert.True(FtpTransferEngine.IsUnambiguousMissingOrEmpty450Message("/httpdocs/features: No such file or directory"));
-        Assert.True(FtpTransferEngine.IsUnambiguousMissingOrEmpty450Message("'/website_source/tests' cannot be listed"));
+        // P2-01 (v1.4.5): Ambiguous "cannot be listed" MUST NOT be treated as guaranteed path absence!
+        Assert.False(FtpTransferEngine.IsUnambiguousMissingOrEmpty450Message("'/website_source/tests' cannot be listed"));
         Assert.True(FtpTransferEngine.IsMissingDirectoryListingCode(new RemoteProtocolRejectionException("450", "450 No files found")));
 
         Assert.False(FtpTransferEngine.IsUnambiguousMissingOrEmpty450Message("Temporarily unavailable"));
@@ -14409,6 +14410,144 @@ public sealed class PlatformServicesTests : IDisposable
         Assert.True(nPath >= 220);
         Assert.True(nErr >= 850);
         Assert.True(nDir >= 52 && nTime >= 78);
+    }
+
+    [Fact]
+    public void FtpTransferEngine_ClassifyFtpListingResponseSeparatesEmptyMissingPermissionUnsupportedAndTransient()
+    {
+        // P2-01 (v1.4.5): Unified 6-state classification policy
+        Assert.Equal(FtpListingResponseCategory.EmptyDirectory, FtpTransferEngine.ClassifyFtpListingResponse("550", "No files found."));
+        Assert.Equal(FtpListingResponseCategory.EmptyDirectory, FtpTransferEngine.ClassifyFtpListingResponse("450", "No files found"));
+        Assert.Equal(FtpListingResponseCategory.PathNotFound, FtpTransferEngine.ClassifyFtpListingResponse("550", "/httpdocs/newdir: No such file or directory"));
+        Assert.Equal(FtpListingResponseCategory.PathNotFound, FtpTransferEngine.ClassifyFtpListingResponse("501", "501 No such directory."));
+        Assert.Equal(FtpListingResponseCategory.PathNotFound, FtpTransferEngine.ClassifyFtpListingResponse("450", "/httpdocs/newdir: No such file or directory"));
+        Assert.Equal(FtpListingResponseCategory.PermissionOrAccessDenied, FtpTransferEngine.ClassifyFtpListingResponse("550", "Permission denied."));
+        Assert.Equal(FtpListingResponseCategory.PermissionOrAccessDenied, FtpTransferEngine.ClassifyFtpListingResponse("550", "Failed to open directory."));
+        Assert.Equal(FtpListingResponseCategory.UnsupportedOrSyntax, FtpTransferEngine.ClassifyFtpListingResponse("502", "MLSD not implemented"));
+        Assert.Equal(FtpListingResponseCategory.UnsupportedOrSyntax, FtpTransferEngine.ClassifyFtpListingResponse("501", "Option -a not supported"));
+        Assert.Equal(FtpListingResponseCategory.TransientOrServerError, FtpTransferEngine.ClassifyFtpListingResponse("450", "Temporarily unavailable"));
+        Assert.Equal(FtpListingResponseCategory.TransientOrServerError, FtpTransferEngine.ClassifyFtpListingResponse("425", "Can't open data connection."));
+        Assert.Equal(FtpListingResponseCategory.Unknown, FtpTransferEngine.ClassifyFtpListingResponse("450", "'/dir' cannot be listed"));
+
+        // IsMissingDirectoryListingCode MUST reject Permission denied & Unsupported syntax!
+        Assert.False(FtpTransferEngine.IsMissingDirectoryListingCode(new RemoteProtocolRejectionException("550", "550 Permission denied.")));
+        Assert.False(FtpTransferEngine.IsMissingDirectoryListingCode(new RemoteProtocolRejectionException("550", "550 Failed to open directory.")));
+        Assert.False(FtpTransferEngine.IsMissingDirectoryListingCode(new RemoteProtocolRejectionException("501", "501 Option -a not supported")));
+    }
+
+    [Fact]
+    public async Task CheckRemoteDirectoryExistsStrictlyFtpCoreAsync_ReturnsUnknownOnPermissionDeniedAndNotFoundOnlyWhenVerifiedMissing()
+    {
+        // P2-01 (v1.4.5):
+        // Case 1: Parent dir throws 550 Permission denied -> MUST return Unknown (NEVER NotFound!)
+        var stPerm = await FtpTransferEngine.CheckRemoteDirectoryExistsStrictlyFtpCoreAsync(
+            "/restricted/sub",
+            supportsMlst: true,
+            directoryExistsAsync: (_, _) => Task.FromResult(false),
+            fileExistsAsync: (_, _) => Task.FromResult(false),
+            listParentForExistenceAsync: (_, _, _) => throw new RemoteProtocolRejectionException("550", "550 Permission denied."),
+            CancellationToken.None);
+        Assert.Equal(RemoteDirectoryExistence.Unknown, stPerm);
+
+        // Case 2: Parent dir does not exist (550 No such directory) AND upper dir listing confirms parent absent -> NotFound!
+        var stMissing = await FtpTransferEngine.CheckRemoteDirectoryExistsStrictlyFtpCoreAsync(
+            "/httpdocs/new_parent/child",
+            supportsMlst: true,
+            directoryExistsAsync: (_, _) => Task.FromResult(false),
+            fileExistsAsync: (_, _) => Task.FromResult(false),
+            listParentForExistenceAsync: (dir, _, _) =>
+            {
+                if (dir == "/httpdocs/new_parent")
+                    throw new RemoteProtocolRejectionException("550", "550 No such directory");
+                if (dir == "/httpdocs")
+                    return Task.FromResult((new[] { new FluentFTP.FtpListItem { Name = "index.html", Type = FluentFTP.FtpObjectType.File } }, false));
+                throw new InvalidOperationException("Unexpected dir " + dir);
+            },
+            CancellationToken.None);
+        Assert.Equal(RemoteDirectoryExistence.NotFound, stMissing);
+
+        // Case 3: Parent dir returns ProFTPD "450 No files found" AND DirectoryExists(parent)==true -> NotFound!
+        var stEmptyParent = await FtpTransferEngine.CheckRemoteDirectoryExistsStrictlyFtpCoreAsync(
+            "/httpdocs/empty_dir/child",
+            supportsMlst: true,
+            directoryExistsAsync: (p, _) => Task.FromResult(p == "/httpdocs/empty_dir"),
+            fileExistsAsync: (_, _) => Task.FromResult(false),
+            listParentForExistenceAsync: (_, _, _) => throw new RemoteProtocolRejectionException("450", "450 No files found"),
+            CancellationToken.None);
+        Assert.Equal(RemoteDirectoryExistence.NotFound, stEmptyParent);
+    }
+
+    [Fact]
+    public async Task ValidateAndFinalizeFtpListingOutcomeAsync_AcceptsProFtpdEmptyDir450OnlyWhenDirectoryExists()
+    {
+        // P2-02 (v1.4.5): Unified Connect / Browse / Chmod ProFTPD empty directory handling!
+        // 1) Existing empty directory returning "450 No files found" -> DirectoryExists==true -> returns empty array cleanly!
+        var emptyOk = await FtpTransferEngine.ValidateAndFinalizeFtpListingOutcomeAsync(
+            "/httpdocs/empty",
+            Array.Empty<FluentFTP.FtpListItem>(),
+            () => FtpTransferEngine.ValidateAutoConnectListingOutcome(
+                new[] { ("150", "Opening ASCII mode data connection"), ("450", "No files found") },
+                "450", "No files found", itemCount: 0, isConnected: true, throwProtocolRejectionOn5xx: true),
+            (_, _) => Task.FromResult(true),
+            CancellationToken.None);
+        Assert.Empty(emptyOk);
+
+        // 2) Non-existent directory returning "450 No files found" -> DirectoryExists==false -> MUST throw!
+        await Assert.ThrowsAsync<RemoteProtocolRejectionException>(() =>
+            FtpTransferEngine.ValidateAndFinalizeFtpListingOutcomeAsync(
+                "/httpdocs/missing",
+                Array.Empty<FluentFTP.FtpListItem>(),
+                () => FtpTransferEngine.ValidateAutoConnectListingOutcome(
+                    new[] { ("150", "Opening ASCII mode data connection"), ("450", "No files found") },
+                    "450", "No files found", itemCount: 0, isConnected: true, throwProtocolRejectionOn5xx: true),
+                (_, _) => Task.FromResult(false),
+                CancellationToken.None));
+
+        // 3) Permission denied 550 MUST STILL throw even if DirectoryExists==true!
+        await Assert.ThrowsAsync<RemoteProtocolRejectionException>(() =>
+            FtpTransferEngine.ValidateAndFinalizeFtpListingOutcomeAsync(
+                "/httpdocs/secret",
+                Array.Empty<FluentFTP.FtpListItem>(),
+                () => FtpTransferEngine.ValidateAutoConnectListingOutcome(
+                    new[] { ("550", "Permission denied.") },
+                    "550", "Permission denied.", itemCount: 0, isConnected: true, throwProtocolRejectionOn5xx: true),
+                (_, _) => Task.FromResult(true),
+                CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task EvaluateReadOnlyConnectRecoveryDeferralAsync_PreservesConnectionAndReportsFailedWhenJournalCheckThrows()
+    {
+        // P2-03 (v1.4.5):
+        // 1) When recovery journal check throws or returns Failed in Read-Only mode, MUST NOT throw out of ConnectAsync!
+        //    Returns (Deferred=true, State.Status=Failed) and logs warning so Read-Only connection & KeepAlive stay consistent!
+        var logs = new List<string>();
+        var (def1, st1) = await FtpTransferEngine.EvaluateReadOnlyConnectRecoveryDeferralAsync(
+            _ => throw new TimeoutException("Journal lock timeout"),
+            m => logs.Add(m),
+            CancellationToken.None);
+        Assert.True(def1);
+        Assert.Equal(PendingRecoveryCheckStatus.Failed, st1.Status);
+        Assert.Contains("Journal lock timeout", st1.ErrorMessage);
+        Assert.NotEmpty(logs);
+
+        // 2) When Loaded with Count > 0 -> Deferred=true, Loaded
+        var (def2, st2) = await FtpTransferEngine.EvaluateReadOnlyConnectRecoveryDeferralAsync(
+            _ => Task.FromResult(new PendingRecoveryBadgeState(PendingRecoveryCheckStatus.Loaded, 2)),
+            m => logs.Add(m),
+            CancellationToken.None);
+        Assert.True(def2);
+        Assert.Equal(PendingRecoveryCheckStatus.Loaded, st2.Status);
+        Assert.Equal(2, st2.Count);
+
+        // 3) When Loaded with Count == 0 -> Deferred=false, Loaded
+        var (def3, st3) = await FtpTransferEngine.EvaluateReadOnlyConnectRecoveryDeferralAsync(
+            _ => Task.FromResult(new PendingRecoveryBadgeState(PendingRecoveryCheckStatus.Loaded, 0)),
+            m => logs.Add(m),
+            CancellationToken.None);
+        Assert.False(def3);
+        Assert.Equal(PendingRecoveryCheckStatus.Loaded, st3.Status);
+        Assert.Equal(0, st3.Count);
     }
 }
 

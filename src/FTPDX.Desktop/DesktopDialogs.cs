@@ -1602,6 +1602,54 @@ internal static class DesktopDialogs
         return result;
     }
 
+    public static async Task ShowTransferFailureDetailDialogAsync(
+        Window owner,
+        string detailText,
+        DesktopTheme theme,
+        Action? onCopied = null)
+    {
+        var win = CreateBaseDialog(T("fail.detail_title"), 640, 340, theme, resizable: true);
+        var root = new DockPanel { Margin = new Thickness(14) };
+
+        var btnBar = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, Spacing = 8, Margin = new Thickness(0, 10, 0, 0) };
+        var btnCopy = MakeButton(T("fail.copy_btn"), theme, theme.AccentPrimary);
+        var btnClose = MakeButton(T("common.close"), theme);
+        btnCopy.Click += async (_, _) =>
+        {
+            try
+            {
+                var top = TopLevel.GetTopLevel(win);
+                if (top?.Clipboard != null)
+                {
+                    await top.Clipboard.SetTextAsync(detailText);
+                    onCopied?.Invoke();
+                }
+            }
+            catch { }
+        };
+        btnClose.Click += (_, _) => win.Close();
+        btnBar.Children.Add(btnCopy);
+        btnBar.Children.Add(btnClose);
+        DockPanel.SetDock(btnBar, Dock.Bottom);
+
+        var txt = new TextBox
+        {
+            Text = detailText,
+            IsReadOnly = true,
+            AcceptsReturn = true,
+            TextWrapping = TextWrapping.Wrap,
+            Background = theme.BgInput,
+            Foreground = theme.TextPrimary,
+            BorderBrush = theme.BorderBrush
+        };
+        ScrollViewer.SetVerticalScrollBarVisibility(txt, ScrollBarVisibility.Auto);
+
+        root.Children.Add(btnBar);
+        root.Children.Add(txt);
+        win.Content = root;
+        await win.ShowDialog(owner);
+    }
+
     public static async Task<bool> ShowStrictUploadConfirmDialogAsync(
         Window owner,
         string title,

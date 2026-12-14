@@ -879,6 +879,16 @@ internal sealed class DisposableConnectionHolder<T> : IAsyncDisposable where T :
 /// P1-01 / P1-02: 変更系 FTP 操作（削除・改名・フォルダ作成）を無条件再実行せず、
 /// 通信異常時は再接続のうえ実状態を3状態検証して安全に成否／結果不明を判定する共通ヘルパー。
 /// </summary>
+internal enum FtpListingResponseCategory
+{
+    Unknown = 0,
+    EmptyDirectory = 1,
+    PathNotFound = 2,
+    PermissionOrAccessDenied = 3,
+    UnsupportedOrSyntax = 4,
+    TransientOrServerError = 5
+}
+
 public enum RemoteDirectoryExistence
 {
     DirectoryExists,
@@ -4789,6 +4799,7 @@ public class FtpTransferEngine : IAsyncDisposable
     public bool IsReadOnlySession => _activeServerContext?.ProtectionLevel == ServerProtectionLevel.ReadOnly;
     public bool LastListingHiddenFilesMayBeIncomplete { get; private set; }
     public bool LastConnectDeferredAutoRecoveryDueToReadOnly { get; private set; }
+    public PendingRecoveryBadgeState LastConnectRecoveryCheckState { get; private set; } = new(PendingRecoveryCheckStatus.Unknown, 0);
     public string? ActiveServerSystemType => _browseClient?.ServerSystemType;
 
     public void SetActiveServerContext(ActiveServerContext? context) => _activeServerContext = context;
@@ -5464,9 +5475,10 @@ public class FtpTransferEngine : IAsyncDisposable
         if (lastError.HasValue)
         {
             string errMsg = $"フォルダ一覧の取得がサーバーから拒否または失敗しました ({lastError.Value.Code} {lastError.Value.Message})。";
+            var cat = ClassifyFtpListingResponse(lastError.Value.Code, lastError.Value.Message);
             if (throwProtocolRejectionOn5xx &&
                 (lastError.Value.Code.StartsWith('5') ||
-                 (lastError.Value.Code == "450" && IsUnambiguousMissingOrEmpty450Message(lastError.Value.Message))))
+                 (lastError.Value.Code == "450" && cat is FtpListingResponseCategory.EmptyDirectory or FtpListingResponseCategory.PathNotFound)))
             {
                 throw new RemoteProtocolRejectionException(lastError.Value.Code, errMsg);
             }
@@ -5501,54 +5513,162 @@ public class FtpTransferEngine : IAsyncDisposable
     }
 
     /// <summary>
-    /// v1.4.4: ProFTPD (Plesk 等) が未作成フォルダや空フォルダへの LIST / LIST -a で返す
-    /// "450 No files found" / "450 ...: No such file or directory" 等の明確な不在・空応答のみを判定する。
-    /// 権限不足・一時障害 ("450 Temporarily unavailable" / busy / timeout 等) は必ず false として安全停止を維持する。
+    /// P2-01 / P2-02 (v1.4.5): FTP サーバーのディレクトリ一覧・存在照会応答を
+    /// 「空フォルダ」「パス不在」「権限・アクセス拒否」「非対応・構文エラー」「一時障害」「判定不能」の 6 状態へ統一分類する。
+    /// ・権限拒否 (550 Permission denied / Failed to open directory 等) や曖昧な文言 ("cannot be listed") を
+    ///   決して「パス不在」や「空フォルダ」へ誤分類しない。
     /// </summary>
-    internal static bool IsUnambiguousMissingOrEmpty450Message(string? message)
+    internal static FtpListingResponseCategory ClassifyFtpListingResponse(string? code, string? message)
     {
-        if (string.IsNullOrWhiteSpace(message)) return false;
-        string m = message.Trim();
-        string[] rejectKeywords =
+        string c = (code ?? "").Trim();
+        string m = (message ?? "").Trim();
+        if (c.Length == 0) return FtpListingResponseCategory.Unknown;
+
+        // 1. 権限・アクセス拒否は最優先で検出し、絶対に不在や空フォルダ扱いしない
+        string[] permissionKeywords =
         {
             "permission", "denied", "access", "forbidden", "not allowed", "unauthorized",
+            "cannot open", "can't open", "failed to open", "not permitted"
+        };
+        foreach (string pk in permissionKeywords)
+        {
+            if (m.Contains(pk, StringComparison.OrdinalIgnoreCase))
+                return FtpListingResponseCategory.PermissionOrAccessDenied;
+        }
+
+        // 2. 一時障害・接続異常・ロック・制限
+        if (c is "421" or "425" or "426" or "451" or "452")
+            return FtpListingResponseCategory.TransientOrServerError;
+
+        string[] transientKeywords =
+        {
             "temporar", "busy", "locked", "timeout", "timed out", "too many", "limit",
             "quota", "try again", "unavailable", "aborted", "reset", "closed", "broken"
         };
-        foreach (string rk in rejectKeywords)
+        if (c.StartsWith('4'))
         {
-            if (m.Contains(rk, StringComparison.OrdinalIgnoreCase)) return false;
+            foreach (string tk in transientKeywords)
+            {
+                if (m.Contains(tk, StringComparison.OrdinalIgnoreCase))
+                    return FtpListingResponseCategory.TransientOrServerError;
+            }
         }
-        return m.Contains("no files found", StringComparison.OrdinalIgnoreCase) ||
-               m.Contains("no such file", StringComparison.OrdinalIgnoreCase) ||
-               m.Contains("no such directory", StringComparison.OrdinalIgnoreCase) ||
-               m.Contains("not found", StringComparison.OrdinalIgnoreCase) ||
-               m.Contains("doesn't exist", StringComparison.OrdinalIgnoreCase) ||
-               m.Contains("does not exist", StringComparison.OrdinalIgnoreCase) ||
-               m.Contains("cannot find", StringComparison.OrdinalIgnoreCase) ||
-               m.Contains("can't find", StringComparison.OrdinalIgnoreCase) ||
-               m.Contains("cannot be listed", StringComparison.OrdinalIgnoreCase) ||
-               m.Contains("empty directory", StringComparison.OrdinalIgnoreCase) ||
-               m.Contains("no files in directory", StringComparison.OrdinalIgnoreCase) ||
-               m.Equals("no files", StringComparison.OrdinalIgnoreCase) ||
-               m.Equals("no files.", StringComparison.OrdinalIgnoreCase);
+
+        // 3. コマンド非対応・オプション非対応・構文エラー
+        if (c is "500" or "502" or "504")
+            return FtpListingResponseCategory.UnsupportedOrSyntax;
+
+        string[] unsupportedKeywords =
+        {
+            "not implemented", "not supported", "not recognized", "unknown command",
+            "syntax error", "invalid option", "unrecognized option"
+        };
+        foreach (string uk in unsupportedKeywords)
+        {
+            if (m.Contains(uk, StringComparison.OrdinalIgnoreCase))
+                return FtpListingResponseCategory.UnsupportedOrSyntax;
+        }
+
+        // 4. 明確な空ディレクトリ応答 (550 / ProFTPD 450)
+        if (c is "550" or "450")
+        {
+            // Wrap されたエラー文 ("... (450 No files found)。") にも対応するため、括弧内や文末の文言を抽出判定
+            bool hasNoFilesMsg =
+                IsUnambiguousEmptyDirectory550Message(m) ||
+                (!m.Contains("no such file", StringComparison.OrdinalIgnoreCase) &&
+                 !m.Contains("no such directory", StringComparison.OrdinalIgnoreCase) &&
+                 !m.Contains("not found", StringComparison.OrdinalIgnoreCase) &&
+                 !m.Contains("does not exist", StringComparison.OrdinalIgnoreCase) &&
+                 !m.Contains("doesn't exist", StringComparison.OrdinalIgnoreCase) &&
+                 (m.Contains("no files found", StringComparison.OrdinalIgnoreCase) ||
+                  m.Contains("empty directory", StringComparison.OrdinalIgnoreCase) ||
+                  m.Contains("no files in directory", StringComparison.OrdinalIgnoreCase)));
+            if (hasNoFilesMsg)
+                return FtpListingResponseCategory.EmptyDirectory;
+        }
+
+        // 5. 明確なパス不在応答 (550 / 501 / 553 / ProFTPD 450) — 曖昧な "cannot be listed" は除外
+        if (c is "550" or "501" or "553" or "450")
+        {
+            bool explicitMissing =
+                m.Contains("no such file", StringComparison.OrdinalIgnoreCase) ||
+                m.Contains("no such directory", StringComparison.OrdinalIgnoreCase) ||
+                m.Contains("not found", StringComparison.OrdinalIgnoreCase) ||
+                m.Contains("doesn't exist", StringComparison.OrdinalIgnoreCase) ||
+                m.Contains("does not exist", StringComparison.OrdinalIgnoreCase) ||
+                m.Contains("cannot find", StringComparison.OrdinalIgnoreCase) ||
+                m.Contains("can't find", StringComparison.OrdinalIgnoreCase) ||
+                m.Contains("invalid path", StringComparison.OrdinalIgnoreCase) ||
+                m.Contains("invalid directory", StringComparison.OrdinalIgnoreCase) ||
+                m.Contains("file unavailable", StringComparison.OrdinalIgnoreCase);
+            if (explicitMissing)
+                return FtpListingResponseCategory.PathNotFound;
+        }
+
+        return FtpListingResponseCategory.Unknown;
     }
 
-    internal static bool IsUnambiguousEmptyList450Exception(Exception ex)
+    internal static FtpListingResponseCategory ClassifyFtpListingException(Exception ex)
     {
         var rej = FindRemoteProtocolRejectionException(ex);
-        if (rej != null && string.Equals(rej.StatusCode?.Trim(), "450", StringComparison.Ordinal))
-        {
-            return IsUnambiguousEmptyDirectory550Message(rej.Message) ||
-                   (rej.Message.Contains("no files found", StringComparison.OrdinalIgnoreCase) && IsUnambiguousMissingOrEmpty450Message(rej.Message));
-        }
+        if (rej != null)
+            return ClassifyFtpListingResponse(rej.StatusCode, rej.Message);
+
         var ftpEx = FindFtpCommandException(ex);
-        if (ftpEx != null && string.Equals(ftpEx.CompletionCode?.Trim(), "450", StringComparison.Ordinal))
+        if (ftpEx != null)
+            return ClassifyFtpListingResponse(ftpEx.CompletionCode, ftpEx.Message);
+
+        return FtpListingResponseCategory.Unknown;
+    }
+
+    internal static bool IsUnambiguousMissingOrEmpty450Message(string? message)
+        => ClassifyFtpListingResponse("450", message) is FtpListingResponseCategory.EmptyDirectory or FtpListingResponseCategory.PathNotFound;
+
+    internal static bool IsUnambiguousEmptyList450Exception(Exception ex)
+        => ClassifyFtpListingException(ex) == FtpListingResponseCategory.EmptyDirectory &&
+           (string.Equals(FindRemoteProtocolRejectionException(ex)?.StatusCode?.Trim(), "450", StringComparison.Ordinal) ||
+            string.Equals(FindFtpCommandException(ex)?.CompletionCode?.Trim(), "450", StringComparison.Ordinal));
+
+    /// <summary>
+    /// P2-02 (v1.4.5): 接続時初期確認・通常閲覧・再帰 CHMOD 等の共通一覧検証ヘルパー。
+    /// ProFTPD 等が既存の空フォルダに対して "450 No files found" 等を返した場合、
+    /// DirectoryExists(remotePath) で実在フォルダであることを厳格確認できた場合のみ正常な空一覧として受理し、
+    /// 不在フォルダや権限拒否では引き続き例外を送出する。
+    /// </summary>
+    internal static async Task<FtpListItem[]> ValidateAndFinalizeFtpListingOutcomeAsync(
+        string remotePath,
+        FtpListItem[] items,
+        Action validateListingOutcome,
+        Func<string, CancellationToken, Task<bool>> verifyDirectoryExistsAsync,
+        CancellationToken ct)
+    {
+        try
         {
-            return IsUnambiguousEmptyDirectory550Message(ftpEx.Message) ||
-                   (ftpEx.Message.Contains("no files found", StringComparison.OrdinalIgnoreCase) && IsUnambiguousMissingOrEmpty450Message(ftpEx.Message));
+            validateListingOutcome();
+            return items;
         }
-        return false;
+        catch (Exception ex) when (items.Length == 0 && ClassifyFtpListingException(ex) == FtpListingResponseCategory.EmptyDirectory)
+        {
+            bool dirExists = false;
+            try
+            {
+                dirExists = await verifyDirectoryExistsAsync(remotePath, ct);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch
+            {
+                dirExists = false;
+            }
+
+            if (dirExists)
+            {
+                return Array.Empty<FtpListItem>();
+            }
+            throw;
+        }
     }
 
     /// <summary>
@@ -5850,12 +5970,16 @@ public class FtpTransferEngine : IAsyncDisposable
                     }
                     catch { }
 
-                    // P2-01 (v1.1.26): GetListing 実行中に受け取った応答列だけを厳格検査できるよう直前にクリア
+                    // P2-01 (v1.1.26) / P2-02 (v1.4.5): GetListing 実行中に受け取った応答列だけを厳格検査し、
+                    // ProFTPD の既存空フォルダ 450 応答は DirectoryExists で実在確認できた場合のみ正常な空一覧として受理する
                     probeClient.LastReplies?.Clear();
-                    var items = await probeClient.GetListing(workingDir, FtpListOption.Auto, token);
-
-                    // P1-01 (v1.1.30): FluentFTP の LastReplies (newest-first) を古い順へ正規化して検証
-                    ValidateFluentFtpListingClientOutcome(probeClient, items?.Length ?? 0);
+                    var items = await probeClient.GetListing(workingDir, FtpListOption.Auto, token) ?? Array.Empty<FtpListItem>();
+                    await ValidateAndFinalizeFtpListingOutcomeAsync(
+                        workingDir,
+                        items,
+                        () => ValidateFluentFtpListingClientOutcome(probeClient, items.Length, throwProtocolRejectionOn5xx: true),
+                        (dir, tok) => probeClient.DirectoryExists(dir, tok),
+                        token);
 
                     // 完了応答まで確認できたため通常運用タイムアウトへ復元
                     probeClient.Config.ConnectTimeout = 10000;
@@ -5902,6 +6026,7 @@ public class FtpTransferEngine : IAsyncDisposable
         _activeServerContext = ServerProtectionHelper.BuildActiveServerContext(_activeSessionId, info, activeBookmark);
         LastListingHiddenFilesMayBeIncomplete = false;
         LastConnectDeferredAutoRecoveryDueToReadOnly = false;
+        LastConnectRecoveryCheckState = new PendingRecoveryBadgeState(PendingRecoveryCheckStatus.Unknown, 0);
 
         await _browseLock.WaitAsync(ct);
         try
@@ -5950,15 +6075,14 @@ public class FtpTransferEngine : IAsyncDisposable
             _browseLock.Release();
         }
 
-        // P1-02 (v1.3.2): 読み取り専用モードではサーバーを変更する自動復旧を保留し、ジャーナルは削除せず安全に保持する
+        // P1-02 (v1.3.2) / P2-03 (v1.4.5):
+        // 読み取り専用モードではサーバーを変更する自動復旧を保留し、復旧ジャーナル取得に失敗した場合も
+        // 未処理例外で接続状態や KeepAlive を不整合にせず、読み取り専用接続と安全保護を正しく維持したまま Failed 状態を記録・通知する。
         if (ShouldDeferAutoRecoveryForContext(_activeServerContext))
         {
-            var deferredPending = await GetPendingRecoveryEntriesAsync(ct);
-            if (deferredPending.Count > 0)
-            {
-                LastConnectDeferredAutoRecoveryDueToReadOnly = true;
-                log($"[読み取り専用保護・自動復旧保留] 読み取り専用モードのため、未解決の復旧ジャーナル {deferredPending.Count:N0} 件に対する自動復旧（サーバー変更）を保留しました。ジャーナルは削除せず安全に保持しています。");
-            }
+            var (deferred, recState) = await EvaluateReadOnlyConnectRecoveryDeferralAsync(CheckPendingRecoveryBadgeAsync, log, ct);
+            LastConnectDeferredAutoRecoveryDueToReadOnly = deferred;
+            LastConnectRecoveryCheckState = recState;
         }
         else
         {
@@ -7447,6 +7571,45 @@ public class FtpTransferEngine : IAsyncDisposable
             return Task.FromResult(new PendingRecoveryBadgeState(PendingRecoveryCheckStatus.Unknown, 0));
 
         return EvaluatePendingRecoveryBadgeAsync(() => GetPendingRecoveryEntries().Count, ct);
+    }
+
+    /// <summary>
+    /// P2-03 (v1.4.5): 読み取り専用接続時の復旧ジャーナル確認を安全に実行する。
+    /// 取得失敗 (Failed) や例外時も接続状態・KeepAlive・読み取り専用保護を破壊せず、
+    /// Deferred=true かつ Failed 状態を返して GUI バッジへ確実に伝える。
+    /// </summary>
+    internal static async Task<(bool Deferred, PendingRecoveryBadgeState State)> EvaluateReadOnlyConnectRecoveryDeferralAsync(
+        Func<CancellationToken, Task<PendingRecoveryBadgeState>> checkBadgeAsync,
+        Action<string> log,
+        CancellationToken ct)
+    {
+        PendingRecoveryBadgeState state;
+        try
+        {
+            state = await checkBadgeAsync(ct);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            state = new PendingRecoveryBadgeState(PendingRecoveryCheckStatus.Failed, 0, ex.Message);
+        }
+
+        if (state.Status == PendingRecoveryCheckStatus.Failed)
+        {
+            log($"[読み取り専用保護・復旧状態確認不可] 復旧ジャーナルの読み込みに失敗したため自動復旧を保留しました（読み取り専用接続・変更禁止は維持されます）: {state.ErrorMessage}");
+            return (true, state);
+        }
+
+        if (state.Status == PendingRecoveryCheckStatus.Loaded && state.Count > 0)
+        {
+            log($"[読み取り専用保護・自動復旧保留] 読み取り専用モードのため、未解決の復旧ジャーナル {state.Count:N0} 件に対する自動復旧（サーバー変更）を保留しました。ジャーナルは削除せず安全に保持しています。");
+            return (true, state);
+        }
+
+        return (false, state);
     }
 
     internal static Task<PendingRecoveryBadgeState> EvaluatePendingRecoveryBadgeAsync(
@@ -12179,6 +12342,9 @@ public class FtpTransferEngine : IAsyncDisposable
             {
                 // P2-04 (v1.2.3): MLSD が 502 (機能非対応) でも後続の通常 LIST / LIST -a がパス不在コード (550/501/553) を
                 // 返している場合はパス不在コードを優先送出し、親階層の一覧確認へ正しく進める。
+                if (ClassifyFtpListingException(plainEx) == FtpListingResponseCategory.PermissionOrAccessDenied) throw;
+                if (ClassifyFtpListingException(allEx) == FtpListingResponseCategory.PermissionOrAccessDenied) throw allEx;
+                if (priorMlsdEx != null && ClassifyFtpListingException(priorMlsdEx) == FtpListingResponseCategory.PermissionOrAccessDenied) throw priorMlsdEx;
                 if (IsMissingDirectoryListingCode(plainEx)) throw;
                 if (IsMissingDirectoryListingCode(allEx)) throw allEx;
                 if (priorMlsdEx != null && IsMissingDirectoryListingCode(priorMlsdEx)) throw priorMlsdEx;
@@ -12207,82 +12373,115 @@ public class FtpTransferEngine : IAsyncDisposable
     }
 
     internal static bool IsMissingDirectoryListingCode(Exception ex)
-    {
-        var rej = FindRemoteProtocolRejectionException(ex);
-        if (rej != null)
-        {
-            string? code = rej.StatusCode?.Trim();
-            if (code is "550" or "501" or "553") return true;
-            if (code == "450" && IsUnambiguousMissingOrEmpty450Message(rej.Message)) return true;
-        }
-        var ftpEx = FindFtpCommandException(ex);
-        if (ftpEx != null)
-        {
-            string? code = ftpEx.CompletionCode?.Trim();
-            if (code is "550" or "501" or "553") return true;
-            if (code == "450" && IsUnambiguousMissingOrEmpty450Message(ftpEx.Message)) return true;
-        }
-        return false;
-    }
+        => ClassifyFtpListingException(ex) is FtpListingResponseCategory.PathNotFound or FtpListingResponseCategory.EmptyDirectory;
 
-    internal static async Task<RemoteDirectoryExistence> CheckRemoteDirectoryExistsStrictlyFtpAsync(
-        AsyncFtpClient client,
+    /// <summary>
+    /// P2-01 (v1.4.5): ディレクトリ存在確認の厳密判定コア。
+    /// ・親ディレクトリ一覧が権限拒否・構文エラー・一時障害の場合は絶対に NotFound とみなさず Unknown を返す。
+    /// ・親ディレクトリが不在 (PathNotFound) の場合は上位階層へ遡って親自体の不在を実一覧で確認してから NotFound を確定する。
+    /// ・親ディレクトリが既存空フォルダ (EmptyDirectory かつ DirectoryExists(parentDir)==true) の場合は安全に NotFound を確定する。
+    /// ・シンボリックリンク (Link) は親・対象ともに Unknown として安全停止を維持する。
+    /// </summary>
+    internal static async Task<RemoteDirectoryExistence> CheckRemoteDirectoryExistsStrictlyFtpCoreAsync(
         string remotePath,
+        bool supportsMlst,
+        Func<string, CancellationToken, Task<bool>> directoryExistsAsync,
+        Func<string, CancellationToken, Task<bool>> fileExistsAsync,
+        Func<string, bool, CancellationToken, Task<(FtpListItem[] Items, bool UsedPlainListFallback)>> listParentForExistenceAsync,
         CancellationToken ct)
     {
         try
         {
-            if (await client.DirectoryExists(remotePath, ct))
-            {
+            if (await directoryExistsAsync(remotePath, ct))
                 return RemoteDirectoryExistence.DirectoryExists;
-            }
         }
-        catch (OperationCanceledException) { throw; }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch { return RemoteDirectoryExistence.Unknown; }
 
         try
         {
-            if (await client.FileExists(remotePath, ct))
-            {
+            if (await fileExistsAsync(remotePath, ct))
                 return RemoteDirectoryExistence.FileConflict;
-            }
         }
-        catch (OperationCanceledException) { throw; }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch (Exception ex) when (IsMissingDirectoryListingCode(ex) || IsFtpProtocolRejection(ex))
+        {
+            // 未作成親フォルダ配下での FileExists プロトコル拒否は後続の一覧検証へ委ねる
+        }
         catch { return RemoteDirectoryExistence.Unknown; }
 
-        int lastSlash = remotePath.LastIndexOf('/');
-        string parentDir = lastSlash > 0 ? remotePath[..lastSlash] : "/";
-        string childName = lastSlash >= 0 ? remotePath[(lastSlash + 1)..] : remotePath;
-        if (string.IsNullOrEmpty(childName)) return RemoteDirectoryExistence.DirectoryExists;
+        if (remotePath == "/") return RemoteDirectoryExistence.DirectoryExists;
 
-        try
+        string currentTarget = remotePath;
+        for (int depth = 0; depth < 32; depth++)
         {
-            bool supportsMlstDir = false;
-            try { supportsMlstDir = client.HasFeature(FtpCapability.MLST); } catch { }
-            var (listing, _) = await GetFtpListingForExistenceCheckAsync(client, parentDir, supportsMlstDir, ct);
-            var realEntries = listing.Where(x => x.Name is not ("." or "..")).ToArray();
-            var exact = realEntries.FirstOrDefault(x => string.Equals(x.Name, childName, StringComparison.Ordinal));
-            if (exact != null)
+            int lastSlash = currentTarget.LastIndexOf('/');
+            string parentDir = lastSlash > 0 ? currentTarget[..lastSlash] : "/";
+            string childName = lastSlash >= 0 ? currentTarget[(lastSlash + 1)..] : currentTarget;
+            if (string.IsNullOrEmpty(childName)) return RemoteDirectoryExistence.DirectoryExists;
+
+            try
             {
-                return exact.Type == FtpObjectType.Directory
-                    ? RemoteDirectoryExistence.DirectoryExists
-                    : RemoteDirectoryExistence.FileConflict;
+                var (listing, _) = await listParentForExistenceAsync(parentDir, supportsMlst, ct);
+                var realEntries = listing.Where(x => x.Name is not ("." or "..")).ToArray();
+                var exact = realEntries.FirstOrDefault(x => string.Equals(x.Name, childName, StringComparison.Ordinal));
+                if (exact != null)
+                {
+                    if (depth == 0)
+                    {
+                        return exact.Type switch
+                        {
+                            FtpObjectType.Directory => RemoteDirectoryExistence.DirectoryExists,
+                            FtpObjectType.File => RemoteDirectoryExistence.FileConflict,
+                            _ => RemoteDirectoryExistence.Unknown
+                        };
+                    }
+                    // 上位階層に親が存在するのに先ほど一覧取得に失敗した -> 矛盾・権限異常の可能性があるため安全側 Unknown
+                    return RemoteDirectoryExistence.Unknown;
+                }
+                if (realEntries.Any(x => string.Equals(x.Name, childName, StringComparison.OrdinalIgnoreCase)))
+                {
+                    return RemoteDirectoryExistence.Unknown;
+                }
+                return RemoteDirectoryExistence.NotFound;
             }
-            if (realEntries.Any(x => string.Equals(x.Name, childName, StringComparison.OrdinalIgnoreCase)))
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+            catch (Exception ex)
             {
-                return RemoteDirectoryExistence.Unknown;
+                var cat = ClassifyFtpListingException(ex);
+                if (cat == FtpListingResponseCategory.EmptyDirectory)
+                {
+                    bool parentActuallyExists = false;
+                    try { parentActuallyExists = await directoryExistsAsync(parentDir, ct); } catch { }
+                    if (parentActuallyExists)
+                    {
+                        return RemoteDirectoryExistence.NotFound;
+                    }
+                }
+                if (parentDir == "/" || cat is not (FtpListingResponseCategory.PathNotFound or FtpListingResponseCategory.EmptyDirectory))
+                {
+                    return RemoteDirectoryExistence.Unknown;
+                }
+                currentTarget = parentDir;
             }
-            return RemoteDirectoryExistence.NotFound;
         }
-        catch (OperationCanceledException) { throw; }
-        catch (Exception ex) when (parentDir != "/" && IsMissingDirectoryListingCode(ex))
-        {
-            return RemoteDirectoryExistence.NotFound;
-        }
-        catch
-        {
-            return RemoteDirectoryExistence.Unknown;
-        }
+        return RemoteDirectoryExistence.Unknown;
+    }
+
+    internal static Task<RemoteDirectoryExistence> CheckRemoteDirectoryExistsStrictlyFtpAsync(
+        AsyncFtpClient client,
+        string remotePath,
+        CancellationToken ct)
+    {
+        bool supportsMlstDir = false;
+        try { supportsMlstDir = client.HasFeature(FtpCapability.MLST); } catch { }
+        return CheckRemoteDirectoryExistsStrictlyFtpCoreAsync(
+            remotePath,
+            supportsMlstDir,
+            directoryExistsAsync: (p, tok) => client.DirectoryExists(p, tok),
+            fileExistsAsync: (p, tok) => client.FileExists(p, tok),
+            listParentForExistenceAsync: (dir, mlst, tok) => GetFtpListingForExistenceCheckAsync(client, dir, mlst, tok),
+            ct);
     }
 
     /// <summary>
@@ -18721,6 +18920,7 @@ public class FtpTransferEngine : IAsyncDisposable
             _activeServerContext = null;
             LastListingHiddenFilesMayBeIncomplete = false;
             LastConnectDeferredAutoRecoveryDueToReadOnly = false;
+            LastConnectRecoveryCheckState = new PendingRecoveryBadgeState(PendingRecoveryCheckStatus.Unknown, 0);
             ConnectionStateChanged?.Invoke("Disconnected");
         }
         finally

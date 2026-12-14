@@ -15,7 +15,7 @@ namespace FTPDX;
 
 public class MainForm : Form
 {
-    private const string AppVersion = "v1.4.4";
+    private const string AppVersion = "v1.4.5";
 
     private readonly FtpTransferEngine _engine = new();
     private CancellationTokenSource? _transferCts;
@@ -341,6 +341,7 @@ public class MainForm : Form
     private readonly TextBox _txtLog = new() { Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical, Dock = DockStyle.Fill, Font = new Font("Consolas", 9f), BorderStyle = BorderStyle.None };
     private readonly BufferedListView _lvFailed = new() { View = View.Details, FullRowSelect = true, ShowItemToolTips = true, Dock = DockStyle.Fill, BorderStyle = BorderStyle.None };
     private int _lastFailedClientWidth = -1;
+    private bool _failedColumnsManuallyResized = false;
     private readonly Button _btnRetryFailed;
     private readonly Button _btnClearLog;
 
@@ -2900,6 +2901,7 @@ public class MainForm : Form
         {
             if (_bottomTabs.SelectedTab == _tabFailed) AdjustFailedListColumns();
         };
+        _lvFailed.ColumnWidthChanged += (_, _) => { if (!_isAdjustingColumns) _failedColumnsManuallyResized = true; };
         _lvFailed.DoubleClick += (_, _) => ShowSelectedFailedItemDetailDialog();
 
         DpiChanged += (_, _) =>
@@ -7252,10 +7254,11 @@ public class MainForm : Form
         SyncActionMenuStates();
     }
 
-    private void AdjustFailedListColumns()
+    private void AdjustFailedListColumns(bool forceAutoFit = false)
     {
         if (_lvFailed == null || _lvFailed.IsDisposed || !_lvFailed.IsHandleCreated || _lvFailed.Columns.Count < 4) return;
         if (_isAdjustingColumns) return;
+        if (!forceAutoFit && _failedColumnsManuallyResized) return;
         int clientW = _lvFailed.ClientSize.Width;
         if (clientW < 120) return;
 

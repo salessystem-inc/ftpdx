@@ -1,3 +1,12 @@
+## [v1.4.5] - 2026-12-14 (All 3 v1.4.4 Review P2 Fixes + 2 P3 Improvements: Unified 6-State FTP Response Policy, ProFTPD Empty-Dir Consistency Across Connect/Browse, Resilient Read-Only Connect & 3-OS Failure Details)
+
+### Fixed & Hardened
+- **[P2-01] Unified 6-state FTP listing/path response policy (`FtpTransferEngine.cs`)**: Added `FtpListingResponseCategory` and `ClassifyFtpListingResponse()` so `550 Permission denied`, `550 Failed to open directory`, `501 Option -a not supported`, and ambiguous `cannot be listed` are never misclassified as `PathNotFound`. Upgraded `CheckRemoteDirectoryExistsStrictlyFtpCoreAsync()` to verify missing ancestors via upper directory listings rather than blindly returning `NotFound`.
+- **[P2-02] Unified ProFTPD empty-directory (`450 No files found`) handling across Connect, Browse, and Recursive CHMOD (`FtpTransferEngine.cs`, `RemoteStorageClients.cs`)**: Added `ValidateAndFinalizeFtpListingOutcomeAsync()` verifying `DirectoryExists` before accepting `450` empty directory listings, while preserving errors for non-existent paths and permission denials.
+- **[P2-03] Prevented Core/GUI connection-state mismatch on Read-Only recovery check failures (`FtpTransferEngine.cs`)**: Added `EvaluateReadOnlyConnectRecoveryDeferralAsync()` and `LastConnectRecoveryCheckState` so journal read failures during Read-Only connect never skip KeepAlive or leave inconsistent connection state.
+- **[P3 Polish]** Added `LocalPath` and a dedicated Copy button (`ShowTransferFailureDetailDialogAsync`) to macOS/Linux failure details for 3-OS parity, and preserved manually dragged column widths on Windows `_lvFailed` (`MainForm.cs`, `PaneItems.cs`, `DesktopDialogs.cs`, `MainWindow.cs`).
+- **[Tests]** Added 4 `[Fact]` tests covering 6-state FTP classification, strict directory existence checks, ProFTPD empty-dir listing finalization, and Read-Only connect recovery failure resilience (621 total cases: 584 Core on 3 OSes + 37 Windows).
+
 ## [v1.4.4] - 2026-12-14 (Fixed New File / New Folder Upload Failures on ProFTPD & Parallel Uploads + Auto-Sized Failed Transfer List with Full-Detail View)
 
 ### Fixed & Improved

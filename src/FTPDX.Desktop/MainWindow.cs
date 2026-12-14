@@ -24,7 +24,7 @@ namespace FTPDX.Desktop;
 
 public sealed class MainWindow : Window
 {
-    private const string AppVersion = "1.4.4";
+    private const string AppVersion = "1.4.5";
 
     private readonly FtpTransferEngine _engine = new();
     private readonly AppSettings _settings;
@@ -1155,7 +1155,12 @@ public sealed class MainWindow : Window
         _lvFailed.DoubleTapped += async (_, _) =>
         {
             if (_lvFailed.SelectedItem is not FailedPaneItem f) return;
-            await DesktopDialogs.ShowMessageAsync(this, T("fail.detail_title"), $"[{f.DirectionTag}] {f.TimeText}\n{f.RemotePath}\n\n{f.ErrorMessage}", _theme);
+            string detail = $"Direction : {f.DirectionTag} ({f.JobKind})\n" +
+                            $"Time      : {f.FullTimeText}\n" +
+                            $"Local     : {f.LocalPath}\n" +
+                            $"Remote    : {f.RemotePath}\n\n" +
+                            $"Error:\n{f.ErrorMessage}";
+            await DesktopDialogs.ShowTransferFailureDetailDialogAsync(this, detail, _theme, () => _lblProgress.Text = T("fail.copied_status"));
         };
         failBodyDock.Children.Add(failHdrGrid);
         failBodyDock.Children.Add(_lvFailed);

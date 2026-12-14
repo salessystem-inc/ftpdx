@@ -121,9 +121,12 @@ public sealed class FailedPaneItem
 {
     public FailedTransferItem Source { get; }
     public string DirectionTag { get; }
+    public string LocalPath => Source.Job.LocalPath;
     public string RemotePath => Source.Job.RemotePath;
-    public string ErrorMessage => Source.ErrorMessage;
+    public TransferJobKind JobKind => Source.Job.Kind;
+    public string ErrorMessage => LogSanitizer.Sanitize(Source.ErrorMessage);
     public string TimeText => Source.FailedAt.ToString("HH:mm:ss");
+    public string FullTimeText => Source.FailedAt.ToString("yyyy-MM-dd HH:mm:ss");
 
     public FailedPaneItem(FailedTransferItem source)
     {

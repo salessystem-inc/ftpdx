@@ -1,3 +1,19 @@
+## [v1.4.5] - 2026-12-14 (v1.4.4 徹底レビュー P2 全 3 件 ＋ P3 改善 2 件の完全修正: FTP 応答 6 状態統一分類・ProFTPD 空フォルダ対応の接続/閲覧統一・読み取り専用接続時の復旧失敗耐性・3 OS 失敗詳細統一＆手動列幅維持)
+
+### Fixed & Hardened (P2: 全 3 件 ＋ P3: 2 件完了)
+- **【P2-01】FTP 応答の 6 状態統一分類とディレクトリ存在確認の厳密化 (`FtpTransferEngine.cs`)**:
+  - `FtpListingResponseCategory`（`EmptyDirectory` / `PathNotFound` / `PermissionOrAccessDenied` / `UnsupportedOrSyntax` / `TransientOrServerError` / `Unknown`）と `ClassifyFtpListingResponse()` を新設。
+  - `550 Permission denied` / `550 Failed to open directory` / `501 Option -a not supported` / 曖昧な `"cannot be listed"` を決して `PathNotFound` や `EmptyDirectory` へ誤分類しないよう厳格化。
+  - `CheckRemoteDirectoryExistsStrictlyFtpCoreAsync()` を新設し、親ディレクトリが不在の場合も上位階層の一覧確認（または既存空フォルダ確認）で確定できた場合のみ `NotFound` とし、権限拒否・シンボリックリンク・矛盾時は安全側 `Unknown` を維持。
+- **【P2-02】ProFTPD 空フォルダ応答 (`450 No files found` 等) の対応を接続・通常閲覧・再帰 CHMOD 全体へ統一 (`FtpTransferEngine.cs`, `RemoteStorageClients.cs`)**:
+  - 共通ヘルパー `ValidateAndFinalizeFtpListingOutcomeAsync()` を新設し、`ConnectClientAsync` の初期フォルダ検証および `FtpRemoteStorageClient.GetListingStrictAsync`（通常閲覧・全件取得・再帰 CHMOD）の双方へ統一適用。`DirectoryExists` で実在フォルダと確認できた場合のみ正常な空一覧として受理し、不在フォルダや権限拒否は確実にエラーを維持。
+- **【P2-03】読み取り専用接続時の復旧ジャーナル取得失敗による接続状態不整合を解消 (`FtpTransferEngine.cs`)**:
+  - `EvaluateReadOnlyConnectRecoveryDeferralAsync()` と `LastConnectRecoveryCheckState` を新設。読み取り専用接続時に復旧ジャーナル取得が失敗しても未処理例外で `ConnectAsync` を中断せず、読み取り専用保護と KeepAlive を正常維持したまま `Failed` 状態を記録・通知。
+- **【P3 改善】3 OS の失敗詳細ダイアログ統一＆Windows 失敗リストの手動列幅維持 (`MainForm.cs`, `PaneItems.cs`, `DesktopDialogs.cs`, `MainWindow.cs`)**:
+  - macOS / Linux 版の失敗詳細ダイアログにローカルパス表示・専用「コピー」ボタン（`ShowTransferFailureDetailDialogAsync`）を追加し Windows 版と機能統一。
+  - Windows 版でユーザーが失敗リストの列境界を手動ドラッグした後は、タブ切替や再描画で手動幅がリセットされないよう `_failedColumnsManuallyResized` で保持。
+- **【自動回帰テスト拡充】FTP 6 状態分類・ディレクトリ厳密確認（権限拒否 vs 不在 vs 空親）・ProFTPD 接続/閲覧共通ヘルパー・読み取り専用接続時の復旧取得失敗耐性の 4 件の `[Fact]` テストを追加（計 621 実行ケース：3 OS Core 584 ケース ＋ Windows 37 ケース）**。
+
 ## [v1.4.4] - 2026-12-14 (新規ファイル・新規フォルダのアップロード失敗修正［ProFTPD 450・並列フォルダ作成競合・プロトコルフォールバック］＆ 失敗リスト自動列幅調整・詳細表示)
 
 ### Fixed & Improved
