@@ -38,7 +38,7 @@ public static class FfftpIniMigrator
 {
     public const string DefaultMasterPassword = "DefaultPassword";
     public const int MaxFfftpMasterPasswordUtf8Bytes = 128;
-    private const string GeneratorVersion = "1.3.2";
+    private const string GeneratorVersion = "1.3.3";
 
     /// <summary>
     /// P2-01 (v1.1.20): 未入力または FFFTP の公開既定固定鍵 ("DefaultPassword") の手入力かを判定する。
@@ -384,6 +384,10 @@ public static class FfftpIniMigrator
                 ? parsedLws : WorkspaceBoundaryMode.Unrestricted;
             var remoteWsMode = Enum.TryParse<WorkspaceBoundaryMode>(GetVal(kv, "FTPDX_RemoteWorkspaceMode"), ignoreCase: true, out var parsedRws) && Enum.IsDefined(typeof(WorkspaceBoundaryMode), parsedRws)
                 ? parsedRws : WorkspaceBoundaryMode.Unrestricted;
+            string rawRemoteWsRoot = DecodeTextValue(GetVal(kv, "FTPDX_RemoteWorkspaceRoot"), isWindowsPath: false).Trim();
+            string remoteWsRoot = string.IsNullOrWhiteSpace(rawRemoteWsRoot) ? "" : FtpTransferEngine.NormalizeRemotePath(rawRemoteWsRoot);
+            var filenameCaseMode = Enum.TryParse<FilenameCaseSensitivityMode>(GetVal(kv, "FTPDX_FilenameCaseSensitivity"), ignoreCase: true, out var parsedFcs) && Enum.IsDefined(typeof(FilenameCaseSensitivityMode), parsedFcs)
+                ? parsedFcs : FilenameCaseSensitivityMode.Auto;
             var allowedLocalDirs = new List<string>();
             string rawAllowedDirs = GetVal(kv, "FTPDX_AllowedLocalWorkspaceDirs");
             if (!string.IsNullOrWhiteSpace(rawAllowedDirs))
@@ -417,7 +421,9 @@ public static class FfftpIniMigrator
                 EnableSyncBrowsing = enableSyncBrowse,
                 LocalWorkspaceMode = localWsMode,
                 AllowedLocalWorkspaceDirs = allowedLocalDirs,
-                RemoteWorkspaceMode = remoteWsMode
+                RemoteWorkspaceMode = remoteWsMode,
+                RemoteWorkspaceRoot = remoteWsRoot,
+                FilenameCaseSensitivity = filenameCaseMode
             };
             bm.Password = plainPassword;
 
@@ -616,6 +622,8 @@ public static class FfftpIniMigrator
                 if (!string.IsNullOrEmpty(joined)) sb.AppendLine($"FTPDX_AllowedLocalWorkspaceDirs={joined}");
             }
             if (b.RemoteWorkspaceMode != WorkspaceBoundaryMode.Unrestricted) sb.AppendLine($"FTPDX_RemoteWorkspaceMode={b.RemoteWorkspaceMode}");
+            if (!string.IsNullOrWhiteSpace(b.RemoteWorkspaceRoot)) sb.AppendLine($"FTPDX_RemoteWorkspaceRoot={EscapeFfftpIniValue(FtpTransferEngine.NormalizeRemotePath(b.RemoteWorkspaceRoot))}");
+            if (b.FilenameCaseSensitivity != FilenameCaseSensitivityMode.Auto) sb.AppendLine($"FTPDX_FilenameCaseSensitivity={b.FilenameCaseSensitivity}");
             sb.AppendLine();
         }
 

@@ -1440,7 +1440,9 @@ internal static class DesktopDialogs
         bool EnableSyncBrowsing,
         WorkspaceBoundaryMode LocalWorkspaceMode,
         List<string> AllowedLocalWorkspaceDirs,
-        WorkspaceBoundaryMode RemoteWorkspaceMode);
+        WorkspaceBoundaryMode RemoteWorkspaceMode,
+        string RemoteWorkspaceRoot = "",
+        FilenameCaseSensitivityMode FilenameCaseSensitivity = FilenameCaseSensitivityMode.Auto);
 
     public static async Task<SiteProtectionDialogResult?> ShowSiteProtectionDialogAsync(
         Window owner,
@@ -1535,7 +1537,19 @@ internal static class DesktopDialogs
         };
         form.Children.Add(new TextBlock { Text = T("site_dlg.remote_ws_mode") });
         form.Children.Add(cmbRemoteWs);
-        form.Children.Add(new TextBlock { Text = T("site_dlg.remote_ws_root_hint", primaryRemoteDir), FontSize = 11, Foreground = theme.TextSecondary, TextWrapping = TextWrapping.Wrap });
+
+        var txtRemoteWsRoot = new TextBox { Text = current.RemoteWorkspaceRoot ?? "" };
+        form.Children.Add(new TextBlock { Text = T("site_dlg.remote_ws_root_label"), TextWrapping = TextWrapping.Wrap });
+        form.Children.Add(txtRemoteWsRoot);
+
+        var cmbCaseMode = new ComboBox
+        {
+            ItemsSource = new[] { T("case_mode.auto"), T("case_mode.sensitive"), T("case_mode.insensitive") },
+            SelectedIndex = Math.Clamp((int)current.FilenameCaseSensitivity, 0, 2),
+            HorizontalAlignment = HorizontalAlignment.Stretch
+        };
+        form.Children.Add(new TextBlock { Text = T("site_dlg.case_mode_label") });
+        form.Children.Add(cmbCaseMode);
 
         var lblErr = new TextBlock { Foreground = theme.AccentDanger, TextWrapping = TextWrapping.Wrap, IsVisible = false };
         form.Children.Add(lblErr);
@@ -1559,10 +1573,16 @@ internal static class DesktopDialogs
             var chosenRemoteWsMode = (WorkspaceBoundaryMode)Math.Clamp(cmbRemoteWs.SelectedIndex, 0, 2);
             var allCandidateRoots = new List<string>(extraList);
             if (!string.IsNullOrWhiteSpace(primaryLocalDir)) allCandidateRoots.Insert(0, primaryLocalDir);
-            var (wsCfgOk, _) = ServerProtectionHelper.ValidateWorkspaceConfiguration(chosenLocalWsMode, allCandidateRoots, chosenRemoteWsMode, primaryRemoteDir);
-            if (!wsCfgOk)
+            string enteredRemoteWsRoot = (txtRemoteWsRoot.Text ?? "").Trim();
+            if (chosenLocalWsMode != WorkspaceBoundaryMode.Unrestricted && !ServerProtectionHelper.HasValidLocalWorkspaceRoots(allCandidateRoots))
             {
                 lblErr.Text = T("site_dlg.workspace_root_required");
+                lblErr.IsVisible = true;
+                return;
+            }
+            if (chosenRemoteWsMode != WorkspaceBoundaryMode.Unrestricted && string.IsNullOrWhiteSpace(enteredRemoteWsRoot))
+            {
+                lblErr.Text = T("site_dlg.remote_ws_root_required");
                 lblErr.IsVisible = true;
                 return;
             }
@@ -1572,9 +1592,11 @@ internal static class DesktopDialogs
                 ProtectionLevel: (ServerProtectionLevel)Math.Clamp(cmbProtect.SelectedIndex, 0, 2),
                 RequireUploadBackupOnOverwrite: chkReqBackup.IsChecked == true,
                 EnableSyncBrowsing: chkSyncDef.IsChecked == true,
-                LocalWorkspaceMode: (WorkspaceBoundaryMode)Math.Clamp(cmbLocalWs.SelectedIndex, 0, 2),
+                LocalWorkspaceMode: chosenLocalWsMode,
                 AllowedLocalWorkspaceDirs: extraList,
-                RemoteWorkspaceMode: (WorkspaceBoundaryMode)Math.Clamp(cmbRemoteWs.SelectedIndex, 0, 2));
+                RemoteWorkspaceMode: chosenRemoteWsMode,
+                RemoteWorkspaceRoot: string.IsNullOrWhiteSpace(enteredRemoteWsRoot) ? "" : FtpTransferEngine.NormalizeRemotePath(enteredRemoteWsRoot),
+                FilenameCaseSensitivity: (FilenameCaseSensitivityMode)Math.Clamp(cmbCaseMode.SelectedIndex, 0, 2));
             win.Close();
         };
 

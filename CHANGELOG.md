@@ -1,3 +1,17 @@
+## [v1.3.3] - 2026-12-14 (v1.3.2 徹底レビュー P2 全 3 件の完全修正: マニフェスト管理エントリ欠落検知・リモート起点フォルダ未設定と明示ルート許可の分離・接続先別ファイル名大文字小文字比較ルール設定＆推定表示)
+
+### Fixed & Hardened (P2: 全 3 件完了)
+- **【P2-01】バックアップ管理ファイル (`manifest.json`) の正常エントリ欠落を実ファイル健全性と分離して検出 (`FtpTransferEngine.cs`, `MainForm.cs`, `MainWindow.cs`, `LocalizationManager.cs`, `lang/*.json`)**:
+  - `BackupReconciliationStatus.ManifestIncomplete` および `UploadBackupSummary.MissingManifestEntryCount`（`transfer_result.json` 記録含む）を新設。
+  - 実ファイルがすべて健全であっても、メモリ上でバックアップ済みのファイルに対応する管理エントリが `manifest.json` から欠落している場合は `Verified` にせず `ManifestIncomplete` として両 OS の完了表示へ明示通知。
+- **【P2-02】リモート起点フォルダの「未設定」と「明示的なルート (`/`) 許可」を厳密分離 (`BookmarkManager.cs`, `ServerProtectionPolicy.cs`, `FfftpIniMigrator.cs`, `MainForm.cs`, `MainWindow.cs`, `DesktopDialogs.cs`)**:
+  - ブックマークに接続開始位置 (`InitialRemoteDir`) とは独立した保護専用プロパティ **`RemoteWorkspaceRoot`**（既定値 `""`＝未設定）を追加し、INI エクスポート／インポート (`FTPDX_RemoteWorkspaceRoot`) および設定画面の専用入力欄へ対応。
+  - 保護レベルが「警告／禁止」で `RemoteWorkspaceRoot` 未設定の場合は Fail-Closed で警告／ブロックし、利用者が明示的に `"/"` を指定した場合のみルート配下を許可。
+- **【P2-03】接続先ごとのファイル名大文字・小文字比較ルール選択と推定表示 (`DirectoryDiffEngine.cs`, `BookmarkManager.cs`, `ServerProtectionPolicy.cs`, `FfftpIniMigrator.cs`, `MainForm.cs`, `MainWindow.cs`, `DesktopDialogs.cs`)**:
+  - `FilenameCaseSensitivityMode`（`Auto` 自動判定（推奨）／`CaseSensitive` 区別する／`CaseInsensitive` 区別しない）をブックマーク・保護設定ダイアログ・INI 移行 (`FTPDX_FilenameCaseSensitivity`) へ追加。
+  - `DirectoryDiffEngine.ResolveCaseSensitivityDetailed()` により確定／推定 (`IsEstimated`) を判別し、自動判定時は安全側を維持しつつ差分凡例バーへ比較ルールと「（推定）」表示を明示。
+- **【自動回帰テスト拡充】マニフェスト正常エントリ欠落検知・リモート起点未設定 vs 明示 `/` 分離・INI 往復互換・接続先別大文字小文字オーバーライド＆推定判定の 4 件の `[Fact]` テストを追加（計 596 実行ケース：3 OS Core 559 ケース ＋ Windows 37 ケース）**。
+
 ## [v1.3.2] - 2026-12-14 (v1.3.1 徹底レビュー P1 全 2 件・P2 全 4 件の完全修正: 再試行実転送先統一・読み取り専用復旧保護・作業フォルダ未登録 Fail-Closed・大文字小文字差分比較・バックアップ管理情報＆実ファイル異常検出)
 
 ### Fixed & Hardened (P1: 全 2 件 ＋ P2: 全 4 件完了)

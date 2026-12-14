@@ -674,7 +674,8 @@ public enum BackupReconciliationStatus
     Canceled = 5,
     Incomplete = 6,
     ManifestMissing = 7,
-    BackupIntegrityFailed = 8
+    BackupIntegrityFailed = 8,
+    ManifestIncomplete = 9
 }
 
 public record UploadBackupSummary(
@@ -697,7 +698,8 @@ public record UploadBackupSummary(
     RemoteDirectoryLocalPathMapper? DirectoryMapper = null,
     BackupReconciliationStatus ReconciliationStatus = BackupReconciliationStatus.NotRun,
     string? ReconciliationNote = null,
-    int CorruptedOrMissingCount = 0);
+    int CorruptedOrMissingCount = 0,
+    int MissingManifestEntryCount = 0);
 
 public record TransferResult(
     int Completed,
@@ -12916,6 +12918,7 @@ public class FtpTransferEngine : IAsyncDisposable
 
         int verifiedIntactCount = 0;
         int verifiedCorruptedCount = 0;
+        int verifiedMissingManifestEntries = 0;
         long verifiedIntactBytes = 0;
         int newFileCount = 0;
         bool manifestFileExists = false;
@@ -12988,6 +12991,7 @@ public class FtpTransferEngine : IAsyncDisposable
                 int passChecked = 0;
                 int passIntact = 0;
                 int passCorrupted = 0;
+                int passMissingManifestEntries = 0;
                 long passBytes = 0;
                 int passNew = 0;
 
@@ -13061,6 +13065,11 @@ public class FtpTransferEngine : IAsyncDisposable
                     }
                     else if (hasMem && memSnap!.RemoteExisted)
                     {
+                        // P2-01 (v1.3.3): 実ファイルの健全性検証と、ディスク上 manifest.json のエントリ完全性を分離して検証する
+                        if (manifestFileExists)
+                        {
+                            passMissingManifestEntries++;
+                        }
                         winner = memSnap;
                         winnerIntact = VerifySnapshotIntactMemoized(memSnap, ct);
                     }
@@ -13078,6 +13087,7 @@ public class FtpTransferEngine : IAsyncDisposable
 
                     verifiedIntactCount = passIntact;
                     verifiedCorruptedCount = passCorrupted;
+                    verifiedMissingManifestEntries = passMissingManifestEntries;
                     verifiedIntactBytes = passBytes;
                     newFileCount = passNew;
                     onBackupProgress?.Invoke(passChecked, passIntact, Math.Max(1, totalCandidates), remotePath);
@@ -13089,6 +13099,7 @@ public class FtpTransferEngine : IAsyncDisposable
                     ct.ThrowIfCancellationRequested();
                     verifiedIntactCount = passIntact;
                     verifiedCorruptedCount = passCorrupted;
+                    verifiedMissingManifestEntries = passMissingManifestEntries;
                     verifiedIntactBytes = passBytes;
                     newFileCount = passNew;
                     break;
@@ -13101,6 +13112,7 @@ public class FtpTransferEngine : IAsyncDisposable
                     log?.Invoke($"[バックアップ最終検証・解析失敗] {finalNote}");
                     verifiedIntactCount = passIntact;
                     verifiedCorruptedCount = passCorrupted;
+                    verifiedMissingManifestEntries = passMissingManifestEntries;
                     verifiedIntactBytes = passBytes;
                     newFileCount = passNew;
                     break;
@@ -13171,10 +13183,12 @@ public class FtpTransferEngine : IAsyncDisposable
                 CommitAdoptedSnapshotsBrief(adoptedUpdates);
                 verifiedIntactCount = passIntact;
                 verifiedCorruptedCount = passCorrupted;
+                verifiedMissingManifestEntries = passMissingManifestEntries;
                 verifiedIntactBytes = passBytes;
                 newFileCount = passNew;
 
-                // P2-03 / P2-04 (v1.3.2): 管理ファイル消失（バックアップ対象あり時）および実ファイル異常を Verified と厳密区別する
+                // P2-03 / P2-04 (v1.3.2) & P2-01 (v1.3.3):
+                // 管理ファイル消失・実ファイル異常・正常管理エントリ欠落をそれぞれ Verified と厳密区別する
                 bool manifestExpected = totalCandidates > 0 || summary.BackedUpCount > 0 || !string.IsNullOrWhiteSpace(summary.ManifestPath);
                 if (!manifestFileExists && manifestExpected)
                 {
@@ -13187,8 +13201,15 @@ public class FtpTransferEngine : IAsyncDisposable
                 else if (passCorrupted > 0)
                 {
                     finalStatus = BackupReconciliationStatus.BackupIntegrityFailed;
-                    finalNote = $"バックアップ実ファイルの検証で {passCorrupted:N0} 件の欠損または SHA-256 不一致を検出しました（健全確認済み: {passIntact:N0} 件）。";
+                    string missingPart = passMissingManifestEntries > 0 ? $"、管理エントリ欠落 {passMissingManifestEntries:N0} 件" : "";
+                    finalNote = $"バックアップ実ファイルの検証で {passCorrupted:N0} 件の欠損または SHA-256 不一致{missingPart}を検出しました（健全確認済み: {passIntact:N0} 件）。";
                     log?.Invoke($"[バックアップ最終検証・整合性異常] {finalNote}");
+                }
+                else if (passMissingManifestEntries > 0)
+                {
+                    finalStatus = BackupReconciliationStatus.ManifestIncomplete;
+                    finalNote = $"バックアップ実ファイルは {passIntact:N0} 件健全ですが、manifest.json から {passMissingManifestEntries:N0} 件の管理エントリが欠落しています。";
+                    log?.Invoke($"[バックアップ最終検証・管理情報欠落] {finalNote}");
                 }
                 else
                 {
@@ -13215,7 +13236,8 @@ public class FtpTransferEngine : IAsyncDisposable
                 ManifestPath = canceledManifest,
                 ReconciliationStatus = BackupReconciliationStatus.Canceled,
                 ReconciliationNote = cancelNote,
-                CorruptedOrMissingCount = verifiedCorruptedCount
+                CorruptedOrMissingCount = verifiedCorruptedCount,
+                MissingManifestEntryCount = verifiedMissingManifestEntries
             };
         }
 
@@ -13232,7 +13254,8 @@ public class FtpTransferEngine : IAsyncDisposable
             ManifestPath = resolvedManifest,
             ReconciliationStatus = finalStatus,
             ReconciliationNote = finalNote,
-            CorruptedOrMissingCount = verifiedCorruptedCount
+            CorruptedOrMissingCount = verifiedCorruptedCount,
+            MissingManifestEntryCount = verifiedMissingManifestEntries
         };
     }
 
@@ -13266,7 +13289,8 @@ public class FtpTransferEngine : IAsyncDisposable
                     authFailed = result.AuthFailed,
                     backupReconciliationStatus = backupSummary.ReconciliationStatus.ToString(),
                     backupReconciliationNote = backupSummary.ReconciliationNote ?? "",
-                    backupCorruptedOrMissingCount = backupSummary.CorruptedOrMissingCount
+                    backupCorruptedOrMissingCount = backupSummary.CorruptedOrMissingCount,
+                    backupMissingManifestEntryCount = backupSummary.MissingManifestEntryCount
                 };
                 string json = JsonSerializer.Serialize(payload, new JsonSerializerOptions { WriteIndented = true });
                 string tmpPath = BuildIndependentLocalTempPath(resultPath);

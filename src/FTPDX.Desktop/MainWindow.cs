@@ -24,7 +24,7 @@ namespace FTPDX.Desktop;
 
 public sealed class MainWindow : Window
 {
-    private const string AppVersion = "1.3.2";
+    private const string AppVersion = "1.3.3";
 
     private readonly FtpTransferEngine _engine = new();
     private readonly AppSettings _settings;
@@ -202,6 +202,8 @@ public sealed class MainWindow : Window
     private WorkspaceBoundaryMode _editLocalWorkspaceMode = WorkspaceBoundaryMode.Unrestricted;
     private List<string> _editAllowedLocalWorkspaceDirs = new();
     private WorkspaceBoundaryMode _editRemoteWorkspaceMode = WorkspaceBoundaryMode.Unrestricted;
+    private string _editRemoteWorkspaceRoot = "";
+    private FilenameCaseSensitivityMode _editFilenameCaseSensitivity = FilenameCaseSensitivityMode.Auto;
     private Button _btnRemoteSelAll = null!;
     private Button _btnRemoteClearSel = null!;
     private ListBox _lvRemote = null!;
@@ -1504,6 +1506,8 @@ public sealed class MainWindow : Window
         _editLocalWorkspaceMode = bm.LocalWorkspaceMode;
         _editAllowedLocalWorkspaceDirs = bm.AllowedLocalWorkspaceDirs != null ? new List<string>(bm.AllowedLocalWorkspaceDirs) : new List<string>();
         _editRemoteWorkspaceMode = bm.RemoteWorkspaceMode;
+        _editRemoteWorkspaceRoot = bm.RemoteWorkspaceRoot ?? "";
+        _editFilenameCaseSensitivity = bm.FilenameCaseSensitivity;
         _btnRemoteArchive.Content = T("action.remote_archive_label") + " " + FormatArchiveModeShort();
 
         if (!pwDecryptOk || !tokDecryptOk)
@@ -1561,7 +1565,9 @@ public sealed class MainWindow : Window
             EnableSyncBrowsing = _editEnableSyncBrowsing,
             LocalWorkspaceMode = _editLocalWorkspaceMode,
             AllowedLocalWorkspaceDirs = new List<string>(_editAllowedLocalWorkspaceDirs),
-            RemoteWorkspaceMode = _editRemoteWorkspaceMode
+            RemoteWorkspaceMode = _editRemoteWorkspaceMode,
+            RemoteWorkspaceRoot = _editRemoteWorkspaceRoot,
+            FilenameCaseSensitivity = _editFilenameCaseSensitivity
         };
         try
         {
@@ -2872,6 +2878,10 @@ public sealed class MainWindow : Window
             {
                 bkStatusSuffix = T("backup.reconcile_integrity_failed_suffix", bsum.BackedUpCount, bsum.CorruptedOrMissingCount);
             }
+            else if (bsum.ReconciliationStatus == BackupReconciliationStatus.ManifestIncomplete)
+            {
+                bkStatusSuffix = T("backup.reconcile_manifest_incomplete_suffix", bsum.BackedUpCount, bsum.MissingManifestEntryCount);
+            }
             else if (bsum.ReconciliationStatus is BackupReconciliationStatus.DeferredConcurrentUpdate
                      or BackupReconciliationStatus.ManifestReadFailed
                      or BackupReconciliationStatus.ManifestMissing
@@ -3698,6 +3708,8 @@ public sealed class MainWindow : Window
         _editLocalWorkspaceMode = WorkspaceBoundaryMode.Unrestricted;
         _editAllowedLocalWorkspaceDirs = new List<string>();
         _editRemoteWorkspaceMode = WorkspaceBoundaryMode.Unrestricted;
+        _editRemoteWorkspaceRoot = "";
+        _editFilenameCaseSensitivity = FilenameCaseSensitivityMode.Auto;
     }
 
     private FtpBookmark BuildCurrentBookmarkDraftForContext(FtpConnectionInfo info)
@@ -3718,7 +3730,9 @@ public sealed class MainWindow : Window
             Environment = _editEnv, AccentColorHex = _editAccentColorHex, ProtectionLevel = _editProtectionLevel,
             RequireUploadBackupOnOverwrite = _editRequireBackupOnOverwrite, EnableSyncBrowsing = _editEnableSyncBrowsing,
             LocalWorkspaceMode = _editLocalWorkspaceMode, AllowedLocalWorkspaceDirs = new List<string>(_editAllowedLocalWorkspaceDirs),
-            RemoteWorkspaceMode = _editRemoteWorkspaceMode
+            RemoteWorkspaceMode = _editRemoteWorkspaceMode,
+            RemoteWorkspaceRoot = _editRemoteWorkspaceRoot,
+            FilenameCaseSensitivity = _editFilenameCaseSensitivity
         };
     }
 
@@ -3771,6 +3785,20 @@ public sealed class MainWindow : Window
             var bg = !string.IsNullOrEmpty(style.BackgroundHex) ? new SolidColorBrush(Color.Parse(style.BackgroundHex)) : _theme.BgPanel;
             _diffLegendPanel.Children.Add(new Border { Background = bg, CornerRadius = new CornerRadius(3), Padding = new Thickness(5, 1), Margin = new Thickness(0, 0, 5, 0), Child = new TextBlock { Text = $"{style.BadgeText} {T(style.LabelKey)}", FontSize = 11, Foreground = fg } });
         }
+        var caseRes = DirectoryDiffEngine.ResolveCaseSensitivityDetailed(
+            _engine.ActiveServerContext?.FilenameCaseSensitivity ?? FilenameCaseSensitivityMode.Auto,
+            _engine.ActiveConnectionInfo,
+            _engine.ActiveServerSystemType);
+        string caseBadge = T(caseRes.CaseSensitive ? "diff.case_badge_sensitive" : "diff.case_badge_insensitive")
+            + (caseRes.IsEstimated ? T("diff.case_badge_estimated_suffix") : "");
+        _diffLegendPanel.Children.Add(new TextBlock
+        {
+            Text = $"| {caseBadge}",
+            FontSize = 11,
+            Foreground = caseRes.IsEstimated ? _theme.AccentWarning : _theme.TextSecondary,
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(6, 0, 0, 0)
+        });
     }
 
     private async Task RefreshDiffComparisonAsync()
@@ -3791,8 +3819,12 @@ public sealed class MainWindow : Window
                 DateTime modUtc = FtpTransferEngine.NormalizeFtpMdtmToUtc(x.Modified);
                 return new DiffEntryInput(x.Name, x.FullName, isDir, isLink, isDir ? 0 : x.Size, modUtc, modUtc > DateTime.MinValue, DirectoryDiffEngine.IsHiddenRemoteItem(x.Name));
             }).ToList();
-        bool caseSensitive = DirectoryDiffEngine.ResolveCaseSensitivity(_engine.ActiveConnectionInfo, _engine.ActiveServerSystemType);
-        var result = await DirectoryDiffEngine.CompareAsync(localInputs, remoteInputs, caseSensitive: caseSensitive);
+        var caseRes = DirectoryDiffEngine.ResolveCaseSensitivityDetailed(
+            _engine.ActiveServerContext?.FilenameCaseSensitivity ?? FilenameCaseSensitivityMode.Auto,
+            _engine.ActiveConnectionInfo,
+            _engine.ActiveServerSystemType);
+        var result = await DirectoryDiffEngine.CompareAsync(
+            localInputs, remoteInputs, caseSensitive: caseRes.CaseSensitive, isCaseSensitivityEstimated: caseRes.IsEstimated);
         if (seq != Volatile.Read(ref _diffSeq)) return;
         _currentDiffResult = result;
         RefreshDiffLegendUi(); RenderLocalItems(); RenderRemoteItems();
@@ -3939,7 +3971,7 @@ public sealed class MainWindow : Window
         if (_engine.IsConfigured || IsAnyOperationBusy) return;
         string bmLabel = _cmbBookmarks.SelectedIndex >= 0 && _cmbBookmarks.SelectedIndex < _filteredBookmarks.Count
             ? _filteredBookmarks[_cmbBookmarks.SelectedIndex].Name : ((_txtHost.Text ?? "").Trim() is { Length: > 0 } h ? h : "(New Bookmark)");
-        var cur = new DesktopDialogs.SiteProtectionDialogResult(_editEnv, _editAccentColorHex, _editProtectionLevel, _editRequireBackupOnOverwrite, _editEnableSyncBrowsing, _editLocalWorkspaceMode, new List<string>(_editAllowedLocalWorkspaceDirs), _editRemoteWorkspaceMode);
+        var cur = new DesktopDialogs.SiteProtectionDialogResult(_editEnv, _editAccentColorHex, _editProtectionLevel, _editRequireBackupOnOverwrite, _editEnableSyncBrowsing, _editLocalWorkspaceMode, new List<string>(_editAllowedLocalWorkspaceDirs), _editRemoteWorkspaceMode, _editRemoteWorkspaceRoot, _editFilenameCaseSensitivity);
         string curRem = string.IsNullOrWhiteSpace(_txtRemotePath.Text) ? "/" : _txtRemotePath.Text.Trim();
         var updated = await DesktopDialogs.ShowSiteProtectionDialogAsync(this, bmLabel, _currentLocalDir, curRem, cur, _theme);
         if (updated == null) return;
@@ -3947,6 +3979,8 @@ public sealed class MainWindow : Window
         _editRequireBackupOnOverwrite = updated.RequireUploadBackupOnOverwrite; _editEnableSyncBrowsing = updated.EnableSyncBrowsing;
         _editLocalWorkspaceMode = updated.LocalWorkspaceMode; _editAllowedLocalWorkspaceDirs = new List<string>(updated.AllowedLocalWorkspaceDirs);
         _editRemoteWorkspaceMode = updated.RemoteWorkspaceMode;
+        _editRemoteWorkspaceRoot = updated.RemoteWorkspaceRoot;
+        _editFilenameCaseSensitivity = updated.FilenameCaseSensitivity;
     }
 }
 

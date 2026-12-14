@@ -1,3 +1,11 @@
+## [v1.3.3] - 2026-12-14 (All 3 v1.3.2 Review P2 Fixes: Manifest Entry-Omission Detection, Distinct Unset vs Explicit `/` Remote Workspace Root & Per-Bookmark Case-Sensitivity Rules with Estimated Badge)
+
+### Fixed & Hardened
+- **[P2-01] Separated backup file integrity from manifest entry completeness (`FtpTransferEngine.cs`, `MainForm.cs`, `MainWindow.cs`, `LocalizationManager.cs`, `lang/*.json`)**: Added `BackupReconciliationStatus.ManifestIncomplete` and `UploadBackupSummary.MissingManifestEntryCount` (persisted in `transfer_result.json`) so omitted manifest entries are never reported as `Verified` even when physical backup files are intact.
+- **[P2-02] Distinguished unset remote workspace root from explicit `/` root permission (`BookmarkManager.cs`, `ServerProtectionPolicy.cs`, `FfftpIniMigrator.cs`, `MainForm.cs`, `MainWindow.cs`, `DesktopDialogs.cs`)**: Added dedicated `FtpBookmark.RemoteWorkspaceRoot` (blank = unset, `"/"` = explicit root allowed) separate from `InitialRemoteDir`, with INI round-trip support (`FTPDX_RemoteWorkspaceRoot`) and fail-closed Warn/Block enforcement.
+- **[P2-03] Per-bookmark filename case-sensitivity mode & estimated indicator (`DirectoryDiffEngine.cs`, `BookmarkManager.cs`, `ServerProtectionPolicy.cs`, `FfftpIniMigrator.cs`, `MainForm.cs`, `MainWindow.cs`, `DesktopDialogs.cs`)**: Added `FilenameCaseSensitivityMode` (`Auto` / `CaseSensitive` / `CaseInsensitive`) to bookmarks, settings dialogs, and INI migration (`FTPDX_FilenameCaseSensitivity`), plus `ResolveCaseSensitivityDetailed()` displaying `(Estimated)` in the diff legend whenever auto-inferred.
+- **[Tests]** Added 4 `[Fact]` tests covering missing valid manifest entries, unset vs explicit `/` remote workspace root, INI round-trip preservation, and per-bookmark case-sensitivity overrides (596 total cases: 559 Core on 3 OSes + 37 Windows).
+
 ## [v1.3.2] - 2026-12-14 (All v1.3.1 Review Fixes — 2 P1 + 4 P2 Resolved: Unified Retry Destinations, Read-Only Recovery Enforcement, Fail-Closed Workspace Guard, Server-Aware Case-Sensitive Diff & Strict Backup Anomaly Reporting)
 
 ### Fixed & Hardened

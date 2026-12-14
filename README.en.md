@@ -14,7 +14,7 @@
 
 A **lightweight, crash-proof, always-connected** cross-platform parallel file transfer client for **Windows, macOS, and Linux** supporting **FTP / FTPS / SFTP / WebDAV / Amazon S3** (built with C# / .NET 10 LTS).
 
-- **Version**: `v1.3.2`
+- **Version**: `v1.3.3`
 - **Author**: [`salessystem-inc`](https://github.com/salessystem-inc)
 - **Official Website**: https://ftpdx.jp/
 - **Repository**: https://github.com/salessystem-inc/ftpdx
@@ -30,12 +30,12 @@ A **lightweight, crash-proof, always-connected** cross-platform parallel file tr
 
 ---
 
-## Key Features (v1.3.2)
+## Key Features (v1.3.3)
 
 | Feature | Description |
 |---|---|
 | **5 Protocols in One Client** | Supports **FTP (Plain)**, **FTPS (Auto / Explicit / Implicit, TLS 1.2/1.3 enforced, port 990 hint)**, **SFTP (SSH.NET, host-key fingerprint prompt, private key auth)**, **WebDAV (HTTP/HTTPS, custom base path)**, and **Amazon S3 (signed API, region, path-style, session token, unsupported-key protection)**. |
-| **3-OS Cross-Platform Architecture** | Built on shared `FTPDX.Core` (.NET 10 LTS) with native High-DPI WinForms on **Windows 10/11** and Avalonia UI 11.3.23 on **macOS 14+ (Apple Silicon / Intel)** and **Linux (x64)**. |
+| **3-OS Cross-Platform Architecture** | Built on shared `FTPDX.Core` (.NET 10 LTS) with native High-DPI WinForms on **Windows 10/11** and Avalonia UI 11.3.33 on **macOS 14+ (Apple Silicon / Intel)** and **Linux (x64)**. |
 | **High-Speed Parallel Worker Pool & Keep-Alive** | Channel-based worker pool (1–16 concurrent connections) reusing connections and negotiated profiles, paired with 30-second `NOOP` keep-alive and automatic forced reconnect on TCP half-open drops. |
 | **Automatic Pre-Upload Remote Backup (Local)** | Automatically downloads existing server files in parallel before overwriting (`BackupRoot\Site\YYYYMMDD_HHMMSS\remote-path`). Aborts safely if destination is unset, backup fails, or disk space is low; supports per-bookmark settings. |
 | **Server-Side Old File Archiving & Recovery Journal** | Archives overwritten remote files on the server (**in-place timestamp rename** or **move to remote trash folder**) with per-site security acknowledgement and a **Recovery Journal** UI for safe rollback or pending recovery resolution. |
@@ -44,7 +44,7 @@ A **lightweight, crash-proof, always-connected** cross-platform parallel file tr
 | **Selective Folder Extraction Download** | Off and empty by default for general-purpose use. When enabled, separate multiple folder names with `/` (e.g., `data/images`) to extract matching subfolders with loop protection and scan retries. |
 | **OS-Native Encrypted Bookmarks & Prefix Search** | Protects credentials using **Windows DPAPI**, **macOS Keychain (native `Security.framework` P/Invoke)**, or **Linux Secret Service (`libsecret` non-destructive `key_id` storage + headless `0600` key-file fallback)** with AES-256-GCM key-ID binding and safe legacy migration. Includes instant prefix search (`Ctrl+B` / `Cmd+B`) and automatic initial remote folder restore. |
 | **FFFTP-Compatible INI Migration & Custom Languages** | Import and export FFFTP INI (`ffftp.ini`) with explicit cancel-vs-continue confirmation on undecrypted passwords. Switch Japanese / English instantly via the Globe menu or drop/upload custom JSON language packs. |
-| **3-OS Automated Testing & Signing CI/CD** | Runs **592 automated regression tests** across Windows, macOS, and Ubuntu (including real Linux Secret Service E2E under `ja_JP.UTF-8` locale) plus NuGet high-severity vulnerability enforcement (`NU1903`/`NU1904`). Built-in Windows Azure Artifact Signing (OIDC) and macOS Developer ID signing/notarization pipeline. |
+| **3-OS Automated Testing & Signing CI/CD** | Runs **596 automated regression tests** across Windows, macOS, and Ubuntu (including real Linux Secret Service E2E under `ja_JP.UTF-8` locale) plus NuGet high-severity vulnerability enforcement (`NU1903`/`NU1904`). Built-in Windows Azure Artifact Signing (OIDC) and macOS Developer ID signing/notarization pipeline. |
 
 ---
 
@@ -56,8 +56,8 @@ Download prebuilt packages for your OS from [Releases](https://github.com/saless
 |---|---|---|
 | **Windows 10 / 11 (x64)** | `FTPDX-Setup-win-x64-standalone.exe`<br>`FTPDX-win-x64-standalone.zip` | **Standalone (Recommended)**: Bundles `.NET 10 LTS` (no separate runtime needed). Setup EXE supports Desktop/Start Menu shortcuts, Launch at Windows Startup, and clean uninstall (no admin rights required). |
 | **Windows 10 / 11 (x64)** | `FTPDX-Setup-win-x64-light.exe`<br>`FTPDX-win-x64-light.zip` | **Lightweight**: Smallest download; requires **`.NET 10 Desktop Runtime 10.0.15` or later** ([Official Download](https://dotnet.microsoft.com/download/dotnet/10.0)). |
-| **macOS 14 (Sonoma) or later** | `FTPDX-macos-arm64.dmg` (Apple Silicon)<br>`FTPDX-macos-x64.dmg` (Intel) | **Self-Contained `.app` (Avalonia UI 11.3.23)**: Open the `.dmg` and drag `FTPDX.app` into `Applications`. |
-| **Linux (x64)** | `FTPDX-linux-x64.deb` (Debian / Ubuntu)<br>`FTPDX-linux-x64.tar.gz` (Portable) | **Self-Contained (Avalonia UI 11.3.23)**: Install `.deb` via `sudo apt install ./FTPDX-linux-x64.deb` (launch via menu or `ftpdx`), or run portable via `tar -xzf FTPDX-linux-x64.tar.gz && ./ftpdx/FTPDX`. |
+| **macOS 14 (Sonoma) or later** | `FTPDX-macos-arm64.dmg` (Apple Silicon)<br>`FTPDX-macos-x64.dmg` (Intel) | **Self-Contained `.app` (Avalonia UI 11.3.33)**: Open the `.dmg` and drag `FTPDX.app` into `Applications`. |
+| **Linux (x64)** | `FTPDX-linux-x64.deb` (Debian / Ubuntu)<br>`FTPDX-linux-x64.tar.gz` (Portable) | **Self-Contained (Avalonia UI 11.3.33)**: Install `.deb` via `sudo apt install ./FTPDX-linux-x64.deb` (launch via menu or `ftpdx`), or run portable via `tar -xzf FTPDX-linux-x64.tar.gz && ./ftpdx/FTPDX`. |
 
 - **User Data Location**:
   - **Windows**: `%APPDATA%\FTPDX`
@@ -77,7 +77,7 @@ Download prebuilt packages for your OS from [Releases](https://github.com/saless
 2. Double-click `build.bat` (or `build_installer.bat`) — or `build_standalone.bat` for self-contained builds with `.NET 10` bundled.
    - Automatically detects your Windows architecture (`x64` / `arm64` / `x86`), installs `.NET 10 SDK` if missing, and builds **both the Portable EXE and the Windows Setup Installer EXE**.
 3. Run your preferred edition:
-   - **Installer Edition**: `dist-installer\FTPDX_Setup_v1.3.2.exe` (or `dist-installer-standalone\FTPDX_Setup_v1.3.2_standalone.exe`)
+   - **Installer Edition**: `dist-installer\FTPDX_Setup_v1.3.3.exe` (or `dist-installer-standalone\FTPDX_Setup_v1.3.3_standalone.exe`)
    - **Portable Edition**: `dist\FTPDX.exe` (or `dist-standalone\FTPDX.exe`)
 
 ### macOS / Linux (.NET 10 SDK)
@@ -89,7 +89,7 @@ dotnet run --project src/FTPDX.Desktop/FTPDX.Desktop.csproj -c Release
 ```
 
 ### GitHub Actions Automated Releases
-Pushing any `v*` tag (e.g., `v1.3.2`) triggers `.github/workflows/build-and-release.yml` to run all 592 tests across 3 OSes and publish all 8 release assets plus `SHA256SUMS.txt` to [Releases](https://github.com/salessystem-inc/ftpdx/releases). For enabling production code signing (Windows Azure Artifact Signing OIDC / macOS Developer ID + Notarization), see [`docs/en/04_BUILD_AND_RELEASE_GUIDE.md`](./docs/en/04_BUILD_AND_RELEASE_GUIDE.md).
+Pushing any `v*` tag (e.g., `v1.3.3`) triggers `.github/workflows/build-and-release.yml` to run all 596 tests across 3 OSes and publish all 8 release assets plus `SHA256SUMS.txt` to [Releases](https://github.com/salessystem-inc/ftpdx/releases). For enabling production code signing (Windows Azure Artifact Signing OIDC / macOS Developer ID + Notarization), see [`docs/en/04_BUILD_AND_RELEASE_GUIDE.md`](./docs/en/04_BUILD_AND_RELEASE_GUIDE.md).
 
 ---
 

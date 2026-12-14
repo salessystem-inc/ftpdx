@@ -13664,5 +13664,181 @@ public sealed class PlatformServicesTests : IDisposable
         Assert.Equal(1, reconciled.CorruptedOrMissingCount);
         Assert.False(string.IsNullOrWhiteSpace(reconciled.ReconciliationNote));
     }
+
+    [Fact]
+    public async Task ReconcileBackupSummaryWithLiveFilesAsync_DetectsMissingValidEntryInManifestEvenWhenPhysicalFilesAreIntact()
+    {
+        // P2-01 (v1.3.3):
+        string snapDir = Path.Combine(_tempRoot, "v133_p201_missing_entry");
+        string filesDir = Path.Combine(snapDir, "files");
+        Directory.CreateDirectory(filesDir);
+        string fIndex = Path.Combine(filesDir, "index.php");
+        string fConfig = Path.Combine(filesDir, "config.php");
+        string fStyle = Path.Combine(filesDir, "style.css");
+        File.WriteAllText(fIndex, "INDEX_CONTENT_16", new UTF8Encoding(false));
+        File.WriteAllText(fConfig, "CONFIG_CONTENT16", new UTF8Encoding(false));
+        File.WriteAllText(fStyle, "STYLE_CONTENT_16", new UTF8Encoding(false));
+
+        string shaIndex = FtpTransferEngine.ComputeFileSha256Strict(fIndex);
+        string shaConfig = FtpTransferEngine.ComputeFileSha256Strict(fConfig);
+        string shaStyle = FtpTransferEngine.ComputeFileSha256Strict(fStyle);
+
+        var conn = new FtpConnectionInfo("prod.example.jp", 21, "deploy", "pw", EncryptionOption.ExplicitFtps);
+        var partialSnapsForDisk = new System.Collections.Concurrent.ConcurrentDictionary<string, BackupFileSnapshot>(StringComparer.Ordinal);
+        partialSnapsForDisk["/index.php"] = new BackupFileSnapshot("/index.php", true, 16, DateTime.UtcNow, fIndex, "files/index.php", shaIndex, false);
+        partialSnapsForDisk["/style.css"] = new BackupFileSnapshot("/style.css", true, 16, DateTime.UtcNow, fStyle, "files/style.css", shaStyle, false);
+        FtpTransferEngine.WriteBackupManifestStrict(snapDir, conn, conn.Host, "/", partialSnapsForDisk, new object());
+
+        var memSnaps = new System.Collections.Concurrent.ConcurrentDictionary<string, BackupFileSnapshot>(StringComparer.Ordinal);
+        memSnaps["/index.php"] = partialSnapsForDisk["/index.php"];
+        memSnaps["/config.php"] = new BackupFileSnapshot("/config.php", true, 16, DateTime.UtcNow, fConfig, "files/config.php", shaConfig, false);
+        memSnaps["/style.css"] = partialSnapsForDisk["/style.css"];
+
+        var sum = new UploadBackupSummary(true, snapDir, 3, 3, 0, 0, 48, false, false, false, null, memSnaps, Path.Combine(snapDir, "manifest.json"), filesDir);
+        var rec = await FtpTransferEngine.ReconcileBackupSummaryWithLiveFilesAsync(sum, CancellationToken.None);
+
+        Assert.NotNull(rec);
+        Assert.Equal(BackupReconciliationStatus.ManifestIncomplete, rec!.ReconciliationStatus);
+        Assert.Equal(3, rec.BackedUpCount);
+        Assert.Equal(0, rec.CorruptedOrMissingCount);
+        Assert.Equal(1, rec.MissingManifestEntryCount);
+        Assert.False(string.IsNullOrWhiteSpace(rec.ReconciliationNote));
+    }
+
+    [Fact]
+    public void ServerProtectionHelper_DistinguishesUnsetRemoteWorkspaceRootFromExplicitRootSlashAcrossAllModes()
+    {
+        // P2-02 (v1.3.3):
+        string localFile = Path.Combine(_tempRoot, "v133_p202_test.txt");
+        File.WriteAllText(localFile, "DATA");
+        var conn = new FtpConnectionInfo("prod.example.jp", 22, "deploy", "pw", EncryptionOption.Sftp);
+
+        var ctxUnrestricted = ServerProtectionHelper.BuildActiveServerContext("s1", conn, new FtpBookmark
+        {
+            Name = "Unrestricted", Host = conn.Host, InitialRemoteDir = "/",
+            RemoteWorkspaceMode = WorkspaceBoundaryMode.Unrestricted, RemoteWorkspaceRoot = ""
+        });
+        var resUnrestricted = ServerProtectionHelper.ValidateWorkspacePaths(ctxUnrestricted, new[] { localFile }, "/anything");
+        Assert.True(resUnrestricted.IsAllowed);
+        Assert.False(resUnrestricted.RequiresWarning);
+        Assert.False(resUnrestricted.IsBlocked);
+
+        var ctxWarnUnset = ServerProtectionHelper.BuildActiveServerContext("s2", conn, new FtpBookmark
+        {
+            Name = "WarnUnset", Host = conn.Host, InitialRemoteDir = "/",
+            RemoteWorkspaceMode = WorkspaceBoundaryMode.Warn, RemoteWorkspaceRoot = ""
+        });
+        var resWarnUnset = ServerProtectionHelper.ValidateWorkspacePaths(ctxWarnUnset, new[] { localFile }, "/anything");
+        Assert.True(resWarnUnset.IsAllowed);
+        Assert.True(resWarnUnset.RequiresWarning);
+        Assert.True(resWarnUnset.MissingRemoteWorkspaceConfig);
+
+        var ctxBlockUnset = ServerProtectionHelper.BuildActiveServerContext("s3", conn, new FtpBookmark
+        {
+            Name = "BlockUnset", Host = conn.Host, InitialRemoteDir = "/",
+            RemoteWorkspaceMode = WorkspaceBoundaryMode.Block, RemoteWorkspaceRoot = ""
+        });
+        var resBlockUnset = ServerProtectionHelper.ValidateWorkspacePaths(ctxBlockUnset, new[] { localFile }, "/anything");
+        Assert.False(resBlockUnset.IsAllowed);
+        Assert.True(resBlockUnset.IsBlocked);
+        Assert.True(resBlockUnset.MissingRemoteWorkspaceConfig);
+
+        var ctxExplicitRoot = ServerProtectionHelper.BuildActiveServerContext("s4", conn, new FtpBookmark
+        {
+            Name = "ExplicitRoot", Host = conn.Host, InitialRemoteDir = "/",
+            RemoteWorkspaceMode = WorkspaceBoundaryMode.Block, RemoteWorkspaceRoot = "/"
+        });
+        var resExplicitRoot = ServerProtectionHelper.ValidateWorkspacePaths(ctxExplicitRoot, new[] { localFile }, "/any/sub");
+        Assert.True(resExplicitRoot.IsAllowed);
+        Assert.False(resExplicitRoot.IsBlocked);
+        Assert.False(resExplicitRoot.MissingRemoteWorkspaceConfig);
+
+        var ctxHttpdocs = ServerProtectionHelper.BuildActiveServerContext("s5", conn, new FtpBookmark
+        {
+            Name = "Httpdocs", Host = conn.Host, InitialRemoteDir = "/",
+            RemoteWorkspaceMode = WorkspaceBoundaryMode.Block, RemoteWorkspaceRoot = "/httpdocs"
+        });
+        Assert.True(ServerProtectionHelper.ValidateWorkspacePaths(ctxHttpdocs, new[] { localFile }, "/httpdocs/sub").IsAllowed);
+        Assert.True(ServerProtectionHelper.ValidateWorkspacePaths(ctxHttpdocs, new[] { localFile }, "/other").IsBlocked);
+    }
+
+    [Fact]
+    public void IniImportExport_PreservesUnsetVsExplicitRemoteWorkspaceRootAndFilenameCaseSensitivity()
+    {
+        // P2-02 & P2-03 (v1.3.3):
+        string dir = Path.Combine(_tempRoot, "v133_ini_roundtrip");
+        Directory.CreateDirectory(dir);
+
+        var bmUnsetBlock = new FtpBookmark
+        {
+            Name = "UnsetRemoteBlock", Host = "unset.example.jp", Port = 21, User = "u1", Encryption = EncryptionOption.ExplicitFtps,
+            InitialRemoteDir = "/", RemoteWorkspaceMode = WorkspaceBoundaryMode.Block, RemoteWorkspaceRoot = "",
+            FilenameCaseSensitivity = FilenameCaseSensitivityMode.CaseInsensitive
+        };
+        bmUnsetBlock.Password = "Pw#123456";
+
+        var bmExplicitSlash = new FtpBookmark
+        {
+            Name = "ExplicitRootSlash", Host = "slash.example.jp", Port = 21, User = "u2", Encryption = EncryptionOption.ExplicitFtps,
+            InitialRemoteDir = "/", RemoteWorkspaceMode = WorkspaceBoundaryMode.Block, RemoteWorkspaceRoot = "/",
+            FilenameCaseSensitivity = FilenameCaseSensitivityMode.CaseSensitive
+        };
+        bmExplicitSlash.Password = "Pw#123456";
+
+        string iniPath = Path.Combine(dir, "v133.ini");
+        var exp = FfftpIniMigrator.ExportToIni(iniPath, new List<FtpBookmark> { bmUnsetBlock, bmExplicitSlash }, includePasswords: true, masterPassword: "StrongMaster#2026");
+        Assert.Equal(2, exp.ExportedCount);
+
+        var imp = FfftpIniMigrator.ImportFromIni(iniPath, "StrongMaster#2026");
+        Assert.Equal(2, imp.Bookmarks.Count);
+
+        var rUnset = imp.Bookmarks.Single(b => b.Name == "UnsetRemoteBlock");
+        Assert.Equal("", rUnset.RemoteWorkspaceRoot);
+        Assert.Equal(WorkspaceBoundaryMode.Block, rUnset.RemoteWorkspaceMode);
+        Assert.Equal(FilenameCaseSensitivityMode.CaseInsensitive, rUnset.FilenameCaseSensitivity);
+
+        var rSlash = imp.Bookmarks.Single(b => b.Name == "ExplicitRootSlash");
+        Assert.Equal("/", rSlash.RemoteWorkspaceRoot);
+        Assert.Equal(WorkspaceBoundaryMode.Block, rSlash.RemoteWorkspaceMode);
+        Assert.Equal(FilenameCaseSensitivityMode.CaseSensitive, rSlash.FilenameCaseSensitivity);
+    }
+
+    [Fact]
+    public void DirectoryDiffEngine_ResolveCaseSensitivityDetailedHonorsPerBookmarkOverridesAndMarksAutoAsEstimated()
+    {
+        // P2-03 (v1.3.3):
+        var sftpConn = new FtpConnectionInfo("win-sftp.example.jp", 22, "u", "p", EncryptionOption.Sftp);
+        var winFtpConn = new FtpConnectionInfo("win-ftp.example.jp", 21, "u", "p", EncryptionOption.ExplicitFtps);
+        var s3Conn = new FtpConnectionInfo("s3.amazonaws.com", 443, "k", "s", EncryptionOption.AmazonS3);
+
+        var sftpAuto = DirectoryDiffEngine.ResolveCaseSensitivityDetailed(FilenameCaseSensitivityMode.Auto, sftpConn);
+        Assert.True(sftpAuto.CaseSensitive);
+        Assert.True(sftpAuto.IsEstimated);
+
+        var sftpWinOverride = DirectoryDiffEngine.ResolveCaseSensitivityDetailed(FilenameCaseSensitivityMode.CaseInsensitive, sftpConn);
+        Assert.False(sftpWinOverride.CaseSensitive);
+        Assert.False(sftpWinOverride.IsEstimated);
+
+        var ftpWinAuto = DirectoryDiffEngine.ResolveCaseSensitivityDetailed(FilenameCaseSensitivityMode.Auto, winFtpConn, "Windows_NT");
+        Assert.False(ftpWinAuto.CaseSensitive);
+        Assert.True(ftpWinAuto.IsEstimated);
+
+        var ftpWinExplicitCs = DirectoryDiffEngine.ResolveCaseSensitivityDetailed(FilenameCaseSensitivityMode.CaseSensitive, winFtpConn, "Windows_NT");
+        Assert.True(ftpWinExplicitCs.CaseSensitive);
+        Assert.False(ftpWinExplicitCs.IsEstimated);
+
+        var s3Auto = DirectoryDiffEngine.ResolveCaseSensitivityDetailed(FilenameCaseSensitivityMode.Auto, s3Conn);
+        Assert.True(s3Auto.CaseSensitive);
+        Assert.False(s3Auto.IsEstimated);
+
+        DateTime ts = new DateTime(2026, 12, 14, 10, 0, 0, DateTimeKind.Utc);
+        var diffWinSftp = DirectoryDiffEngine.Compare(
+            new[] { new DiffEntryInput("Index.php", "/l/Index.php", false, false, 2048, ts, true) },
+            new[] { new DiffEntryInput("index.php", "/r/index.php", false, false, 2048, ts, true) },
+            caseSensitive: sftpWinOverride.CaseSensitive,
+            isCaseSensitivityEstimated: sftpWinOverride.IsEstimated);
+        Assert.Equal(FileDiffStatus.SizeAndTimeMatch, diffWinSftp.ByKey["Index.php"].Status);
+        Assert.False(diffWinSftp.Summary.IsCaseSensitivityEstimated);
+    }
 }
 

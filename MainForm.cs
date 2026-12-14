@@ -15,7 +15,7 @@ namespace FTPDX;
 
 public class MainForm : Form
 {
-    private const string AppVersion = "v1.3.2";
+    private const string AppVersion = "v1.3.3";
 
     private readonly FtpTransferEngine _engine = new();
     private CancellationTokenSource? _transferCts;
@@ -270,6 +270,8 @@ public class MainForm : Form
     private WorkspaceBoundaryMode _editLocalWorkspaceMode = WorkspaceBoundaryMode.Unrestricted;
     private List<string> _editAllowedLocalWorkspaceDirs = new();
     private WorkspaceBoundaryMode _editRemoteWorkspaceMode = WorkspaceBoundaryMode.Unrestricted;
+    private string _editRemoteWorkspaceRoot = "";
+    private FilenameCaseSensitivityMode _editFilenameCaseSensitivity = FilenameCaseSensitivityMode.Auto;
     private readonly Button _btnRemoteUp;
     private readonly Button _btnRemoteRefresh;
     private readonly Button _btnRemoteNewDir;
@@ -5738,6 +5740,10 @@ public class MainForm : Form
             {
                 doneMsg += T("backup.reconcile_integrity_failed_suffix", bsum.BackedUpCount, bsum.CorruptedOrMissingCount);
             }
+            else if (bsum.ReconciliationStatus == BackupReconciliationStatus.ManifestIncomplete)
+            {
+                doneMsg += T("backup.reconcile_manifest_incomplete_suffix", bsum.BackedUpCount, bsum.MissingManifestEntryCount);
+            }
             else if (bsum.ReconciliationStatus is BackupReconciliationStatus.DeferredConcurrentUpdate
                      or BackupReconciliationStatus.ManifestReadFailed
                      or BackupReconciliationStatus.ManifestMissing
@@ -7582,6 +7588,8 @@ public class MainForm : Form
             _editLocalWorkspaceMode = b.LocalWorkspaceMode;
             _editAllowedLocalWorkspaceDirs = b.AllowedLocalWorkspaceDirs != null ? new List<string>(b.AllowedLocalWorkspaceDirs) : new List<string>();
             _editRemoteWorkspaceMode = b.RemoteWorkspaceMode;
+            _editRemoteWorkspaceRoot = b.RemoteWorkspaceRoot ?? "";
+            _editFilenameCaseSensitivity = b.FilenameCaseSensitivity;
             UpdateFilterUiState();
             UpdateUploadBackupUiState();
         }
@@ -7631,7 +7639,9 @@ public class MainForm : Form
             EnableSyncBrowsing = _editEnableSyncBrowsing,
             LocalWorkspaceMode = _editLocalWorkspaceMode,
             AllowedLocalWorkspaceDirs = new List<string>(_editAllowedLocalWorkspaceDirs),
-            RemoteWorkspaceMode = _editRemoteWorkspaceMode
+            RemoteWorkspaceMode = _editRemoteWorkspaceMode,
+            RemoteWorkspaceRoot = _editRemoteWorkspaceRoot,
+            FilenameCaseSensitivity = _editFilenameCaseSensitivity
         };
         updatedItem.Password = _txtPass.Text;
         updatedItem.S3SessionToken = _txtS3SessionToken.Text.Trim();
@@ -8208,6 +8218,8 @@ public class MainForm : Form
         _editLocalWorkspaceMode = WorkspaceBoundaryMode.Unrestricted;
         _editAllowedLocalWorkspaceDirs = new List<string>();
         _editRemoteWorkspaceMode = WorkspaceBoundaryMode.Unrestricted;
+        _editRemoteWorkspaceRoot = "";
+        _editFilenameCaseSensitivity = FilenameCaseSensitivityMode.Auto;
     }
 
     private FtpBookmark BuildCurrentBookmarkDraftForContext()
@@ -8230,7 +8242,9 @@ public class MainForm : Form
             Environment = _editEnv, AccentColorHex = _editAccentColorHex, ProtectionLevel = _editProtectionLevel,
             RequireUploadBackupOnOverwrite = _editRequireBackupOnOverwrite, EnableSyncBrowsing = _editEnableSyncBrowsing,
             LocalWorkspaceMode = _editLocalWorkspaceMode, AllowedLocalWorkspaceDirs = new List<string>(_editAllowedLocalWorkspaceDirs),
-            RemoteWorkspaceMode = _editRemoteWorkspaceMode
+            RemoteWorkspaceMode = _editRemoteWorkspaceMode,
+            RemoteWorkspaceRoot = _editRemoteWorkspaceRoot,
+            FilenameCaseSensitivity = _editFilenameCaseSensitivity
         };
     }
 
@@ -8298,6 +8312,18 @@ public class MainForm : Form
                     BackColor = string.IsNullOrEmpty(style.BackgroundHex) ? _theme.BgPanel : ColorTranslator.FromHtml(style.BackgroundHex)
                 });
             }
+            var caseRes = DirectoryDiffEngine.ResolveCaseSensitivityDetailed(
+                _engine.ActiveServerContext?.FilenameCaseSensitivity ?? FilenameCaseSensitivityMode.Auto,
+                _engine.ActiveConnectionInfo,
+                _engine.ActiveServerSystemType);
+            string caseBadge = T(caseRes.CaseSensitive ? "diff.case_badge_sensitive" : "diff.case_badge_insensitive")
+                + (caseRes.IsEstimated ? T("diff.case_badge_estimated_suffix") : "");
+            _diffLegendBar.Controls.Add(new Label
+            {
+                Text = $"| {caseBadge}",
+                AutoSize = true, Padding = new Padding(4, 1, 4, 1), Margin = new Padding(4, 1, 4, 1),
+                ForeColor = caseRes.IsEstimated ? _theme.AccentWarning : _theme.TextSecondary
+            });
         }
         finally { _diffLegendBar.ResumeLayout(); }
     }
@@ -8324,8 +8350,12 @@ public class MainForm : Form
                 DateTime modUtc = FtpTransferEngine.NormalizeFtpMdtmToUtc(x.Modified);
                 return new DiffEntryInput(x.Name, x.FullName, isDir, isLink, isDir ? 0 : x.Size, modUtc, modUtc > DateTime.MinValue, DirectoryDiffEngine.IsHiddenRemoteItem(x.Name));
             }).ToList();
-        bool caseSensitive = DirectoryDiffEngine.ResolveCaseSensitivity(_engine.ActiveConnectionInfo, _engine.ActiveServerSystemType);
-        var result = await DirectoryDiffEngine.CompareAsync(localInputs, remoteInputs, caseSensitive: caseSensitive);
+        var caseRes = DirectoryDiffEngine.ResolveCaseSensitivityDetailed(
+            _engine.ActiveServerContext?.FilenameCaseSensitivity ?? FilenameCaseSensitivityMode.Auto,
+            _engine.ActiveConnectionInfo,
+            _engine.ActiveServerSystemType);
+        var result = await DirectoryDiffEngine.CompareAsync(
+            localInputs, remoteInputs, caseSensitive: caseRes.CaseSensitive, isCaseSensitivityEstimated: caseRes.IsEstimated);
         if (IsDisposed || seq != Volatile.Read(ref _diffSeq)) return;
         _currentDiffResult = result;
         RefreshDiffLegendUi();
@@ -8543,9 +8573,16 @@ public class MainForm : Form
         cmbRemoteWs.Items.AddRange(new object[] { T("ws.unrestricted"), T("ws.warn"), T("ws.block") });
         cmbRemoteWs.SelectedIndex = Math.Clamp((int)_editRemoteWorkspaceMode, 0, 2);
         root.Controls.Add(CreateLabel(T("site_dlg.remote_ws_mode")), 0, 10); root.Controls.Add(cmbRemoteWs, 1, 10);
-        string curRemRoot = string.IsNullOrWhiteSpace(_txtRemotePath.Text) ? "/" : _txtRemotePath.Text.Trim();
-        var lblRemoteHint = new Label { Text = T("site_dlg.remote_ws_root_hint", curRemRoot), AutoSize = true, ForeColor = _theme.TextSecondary, Margin = new Padding(0, 2, 0, 8) };
-        root.Controls.Add(lblRemoteHint, 0, 11); root.SetColumnSpan(lblRemoteHint, 2);
+
+        var lblRemRoot = CreateLabel(T("site_dlg.remote_ws_root_label"));
+        root.Controls.Add(lblRemRoot, 0, 11); root.SetColumnSpan(lblRemRoot, 2);
+        var txtRemoteWsRoot = new TextBox { Dock = DockStyle.Fill, Text = _editRemoteWorkspaceRoot, BackColor = _theme.BgInput, ForeColor = _theme.TextPrimary };
+        root.Controls.Add(txtRemoteWsRoot, 0, 12); root.SetColumnSpan(txtRemoteWsRoot, 2);
+
+        var cmbCaseMode = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Dock = DockStyle.Fill };
+        cmbCaseMode.Items.AddRange(new object[] { T("case_mode.auto"), T("case_mode.sensitive"), T("case_mode.insensitive") });
+        cmbCaseMode.SelectedIndex = Math.Clamp((int)_editFilenameCaseSensitivity, 0, 2);
+        root.Controls.Add(CreateLabel(T("site_dlg.case_mode_label")), 0, 13); root.Controls.Add(cmbCaseMode, 1, 13);
 
         var footer = new FlowLayoutPanel { Dock = DockStyle.Bottom, Height = 42, FlowDirection = FlowDirection.RightToLeft, Padding = new Padding(0, 6, 0, 0) };
         var btnCancel = CreateButton(T("common.cancel"), padH: 14); btnCancel.DialogResult = DialogResult.Cancel; ThemeManager.StyleButton(btnCancel, _theme);
@@ -8559,13 +8596,19 @@ public class MainForm : Form
                 return;
             }
             var chosenLocalWsMode = (WorkspaceBoundaryMode)Math.Clamp(cmbLocalWs.SelectedIndex, 0, 2);
+            var chosenRemoteWsMode = (WorkspaceBoundaryMode)Math.Clamp(cmbRemoteWs.SelectedIndex, 0, 2);
             var parsedExtras = txtExtraDirs.Text.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries).Select(x => x.Trim()).Where(x => !string.IsNullOrEmpty(x)).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
             var candidateRoots = new List<string>(parsedExtras);
             if (!string.IsNullOrWhiteSpace(_currentLocalPath)) candidateRoots.Insert(0, _currentLocalPath);
-            var (wsCfgOk, _) = ServerProtectionHelper.ValidateWorkspaceConfiguration(chosenLocalWsMode, candidateRoots, (WorkspaceBoundaryMode)Math.Clamp(cmbRemoteWs.SelectedIndex, 0, 2), curRemRoot);
-            if (!wsCfgOk)
+            string enteredRemoteWsRoot = txtRemoteWsRoot.Text.Trim();
+            if (chosenLocalWsMode != WorkspaceBoundaryMode.Unrestricted && !ServerProtectionHelper.HasValidLocalWorkspaceRoots(candidateRoots))
             {
                 MessageBox.Show(dlg, T("site_dlg.workspace_root_required"), "FTPDX", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            if (chosenRemoteWsMode != WorkspaceBoundaryMode.Unrestricted && string.IsNullOrWhiteSpace(enteredRemoteWsRoot))
+            {
+                MessageBox.Show(dlg, T("site_dlg.remote_ws_root_required"), "FTPDX", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
             _editEnv = (ServerEnvironmentKind)Math.Clamp(cmbEnv.SelectedIndex, 0, 4);
@@ -8573,9 +8616,11 @@ public class MainForm : Form
             _editProtectionLevel = (ServerProtectionLevel)Math.Clamp(cmbProtect.SelectedIndex, 0, 2);
             _editRequireBackupOnOverwrite = chkReqBk.Checked;
             _editEnableSyncBrowsing = chkSyncDef.Checked;
-            _editLocalWorkspaceMode = (WorkspaceBoundaryMode)Math.Clamp(cmbLocalWs.SelectedIndex, 0, 2);
-            _editAllowedLocalWorkspaceDirs = txtExtraDirs.Text.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries).Select(x => x.Trim()).Where(x => !string.IsNullOrEmpty(x)).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
-            _editRemoteWorkspaceMode = (WorkspaceBoundaryMode)Math.Clamp(cmbRemoteWs.SelectedIndex, 0, 2);
+            _editLocalWorkspaceMode = chosenLocalWsMode;
+            _editAllowedLocalWorkspaceDirs = parsedExtras;
+            _editRemoteWorkspaceMode = chosenRemoteWsMode;
+            _editRemoteWorkspaceRoot = string.IsNullOrWhiteSpace(enteredRemoteWsRoot) ? "" : FtpTransferEngine.NormalizeRemotePath(enteredRemoteWsRoot);
+            _editFilenameCaseSensitivity = (FilenameCaseSensitivityMode)Math.Clamp(cmbCaseMode.SelectedIndex, 0, 2);
             dlg.DialogResult = DialogResult.OK;
             dlg.Close();
         };

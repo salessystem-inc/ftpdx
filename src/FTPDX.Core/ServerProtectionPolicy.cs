@@ -63,7 +63,8 @@ public sealed record ActiveServerContext(
     string User,
     EncryptionOption Encryption,
     string S3Bucket = "",
-    string WebDavBasePath = "/")
+    string WebDavBasePath = "/",
+    FilenameCaseSensitivityMode FilenameCaseSensitivity = FilenameCaseSensitivityMode.Auto)
 {
     public string DisplayName => string.IsNullOrWhiteSpace(BookmarkName) ? Host : BookmarkName;
 
@@ -201,8 +202,26 @@ public static class ServerProtectionHelper
             }
         }
 
-        string remoteRoot = bookmark != null && !string.IsNullOrWhiteSpace(bookmark.InitialRemoteDir)
-            ? FtpTransferEngine.NormalizeRemotePath(bookmark.InitialRemoteDir) : "/";
+        // P2-02 (v1.3.3): リモート起点フォルダの「未設定 ("")」と「明示的なルート許可 ("/")」を厳密区別する。
+        string remoteRoot = "";
+        if (bookmark != null)
+        {
+            if (!string.IsNullOrWhiteSpace(bookmark.RemoteWorkspaceRoot))
+            {
+                remoteRoot = FtpTransferEngine.NormalizeRemotePath(bookmark.RemoteWorkspaceRoot);
+            }
+            else if (!string.IsNullOrWhiteSpace(bookmark.InitialRemoteDir))
+            {
+                string normInit = FtpTransferEngine.NormalizeRemotePath(bookmark.InitialRemoteDir);
+                if (normInit != "/")
+                {
+                    remoteRoot = normInit;
+                }
+            }
+        }
+        var filenameCaseMode = bookmark != null && Enum.IsDefined(typeof(FilenameCaseSensitivityMode), bookmark.FilenameCaseSensitivity)
+            ? bookmark.FilenameCaseSensitivity
+            : FilenameCaseSensitivityMode.Auto;
 
         return new ActiveServerContext(
             SessionId: sessionId,
@@ -221,7 +240,8 @@ public static class ServerProtectionHelper
             User: connInfo.User,
             Encryption: connInfo.Encryption,
             S3Bucket: connInfo.S3Bucket ?? "",
-            WebDavBasePath: connInfo.WebDavBasePath ?? "/");
+            WebDavBasePath: connInfo.WebDavBasePath ?? "/",
+            FilenameCaseSensitivity: filenameCaseMode);
     }
 
     /// <summary>

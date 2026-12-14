@@ -2,11 +2,25 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 
 namespace FTPDX;
+
+[JsonConverter(typeof(JsonStringEnumConverter))]
+public enum FilenameCaseSensitivityMode
+{
+    Auto = 0,
+    CaseSensitive = 1,
+    CaseInsensitive = 2
+}
+
+public sealed record CaseSensitivityResolution(
+    bool CaseSensitive,
+    bool IsEstimated,
+    string ReasonCode);
 
 public enum FileDiffStatus
 {
@@ -59,7 +73,8 @@ public sealed record DirectoryDiffSummary(
     int IncomparableCount,
     int TotalCompared,
     bool CaseSensitive,
-    int TimeToleranceSeconds);
+    int TimeToleranceSeconds,
+    bool IsCaseSensitivityEstimated = false);
 
 public sealed record DirectoryDiffResult(
     IReadOnlyDictionary<string, FileDiffItemResult> ByKey,
@@ -85,36 +100,54 @@ public static class DirectoryDiffEngine
     public const int DefaultTimeToleranceSeconds = 2;
 
     /// <summary>
-    /// P2-02 (v1.3.2): 接続方式およびサーバー OS 種別 (SYST 等) に応じて差分比較の大文字・小文字区別ルールを決定する。
-    /// ・Amazon S3 / SFTP / WebDAV: 常に大文字・小文字を区別 (true)。
-    /// ・FTP / FTPS: Windows / IIS 系と明示判別できる場合のみ false、それ以外（Linux / UNIX / 判別不能）は安全側として true（区別する）。
+    /// P2-02 (v1.3.2) / P2-03 (v1.3.3):
+    /// ブックマーク個別の明示設定（自動判定／区別する／区別しない）を最優先し、
+    /// 自動判定時は接続方式およびサーバー OS 種別 (SYST 等) から安全側へ推定するとともに、
+    /// 推定であるか確定であるか (IsEstimated) を明示返却する。
     /// </summary>
-    public static bool ResolveCaseSensitivity(FtpConnectionInfo? connInfo, string? serverSystemType = null)
+    public static CaseSensitivityResolution ResolveCaseSensitivityDetailed(
+        FilenameCaseSensitivityMode mode,
+        FtpConnectionInfo? connInfo,
+        string? serverSystemType = null)
     {
-        if (connInfo == null) return true;
-        if (connInfo.Encryption.IsS3() || connInfo.Encryption.IsSftp() || connInfo.Encryption.IsWebDav())
-        {
-            return true;
-        }
+        if (mode == FilenameCaseSensitivityMode.CaseSensitive)
+            return new CaseSensitivityResolution(CaseSensitive: true, IsEstimated: false, ReasonCode: "explicit_case_sensitive");
+        if (mode == FilenameCaseSensitivityMode.CaseInsensitive)
+            return new CaseSensitivityResolution(CaseSensitive: false, IsEstimated: false, ReasonCode: "explicit_case_insensitive");
+
+        if (connInfo == null)
+            return new CaseSensitivityResolution(CaseSensitive: true, IsEstimated: true, ReasonCode: "unknown_estimated_case_sensitive");
+        if (connInfo.Encryption.IsS3())
+            return new CaseSensitivityResolution(CaseSensitive: true, IsEstimated: false, ReasonCode: "s3_always_case_sensitive");
+        if (connInfo.Encryption.IsSftp())
+            return new CaseSensitivityResolution(CaseSensitive: true, IsEstimated: true, ReasonCode: "sftp_estimated_case_sensitive");
+        if (connInfo.Encryption.IsWebDav())
+            return new CaseSensitivityResolution(CaseSensitive: true, IsEstimated: true, ReasonCode: "webdav_estimated_case_sensitive");
+
         if (!string.IsNullOrWhiteSpace(serverSystemType))
         {
             string upper = serverSystemType.ToUpperInvariant();
             bool looksWindows = (upper.Contains("WINDOWS") || upper.Contains("WIN32") || upper.Contains("WINNT") || upper.Contains("IIS")) &&
                                 !upper.Contains("UNIX") && !upper.Contains("LINUX");
-            if (looksWindows) return false;
+            if (looksWindows)
+                return new CaseSensitivityResolution(CaseSensitive: false, IsEstimated: true, ReasonCode: "ftp_syst_windows_estimated");
         }
-        return true;
+        return new CaseSensitivityResolution(CaseSensitive: true, IsEstimated: true, ReasonCode: "ftp_estimated_case_sensitive");
     }
+
+    public static bool ResolveCaseSensitivity(FtpConnectionInfo? connInfo, string? serverSystemType = null)
+        => ResolveCaseSensitivityDetailed(FilenameCaseSensitivityMode.Auto, connInfo, serverSystemType).CaseSensitive;
 
     public static Task<DirectoryDiffResult> CompareAsync(
         IReadOnlyList<DiffEntryInput> localEntries,
         IReadOnlyList<DiffEntryInput> remoteEntries,
         bool caseSensitive = false,
         int timeToleranceSeconds = DefaultTimeToleranceSeconds,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        bool isCaseSensitivityEstimated = false)
     {
         return Task.Run(
-            () => Compare(localEntries, remoteEntries, caseSensitive, timeToleranceSeconds, ct),
+            () => Compare(localEntries, remoteEntries, caseSensitive, timeToleranceSeconds, ct, isCaseSensitivityEstimated),
             ct);
     }
 
@@ -123,7 +156,8 @@ public static class DirectoryDiffEngine
         IReadOnlyList<DiffEntryInput> remoteEntries,
         bool caseSensitive = false,
         int timeToleranceSeconds = DefaultTimeToleranceSeconds,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        bool isCaseSensitivityEstimated = false)
     {
         var cmp = caseSensitive ? StringComparer.Ordinal : StringComparer.OrdinalIgnoreCase;
         int tolSec = Math.Max(0, timeToleranceSeconds);
@@ -245,7 +279,8 @@ public static class DirectoryDiffEngine
             IncomparableCount: incomparable,
             TotalCompared: allKeys.Count,
             CaseSensitive: caseSensitive,
-            TimeToleranceSeconds: tolSec);
+            TimeToleranceSeconds: tolSec,
+            IsCaseSensitivityEstimated: isCaseSensitivityEstimated);
 
         return new DirectoryDiffResult(byKey, localByFullPath, remoteByFullPath, summary);
     }

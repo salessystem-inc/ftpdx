@@ -1,5 +1,5 @@
 ================================================================================
-  FTPDX v1.3.2 - User Manual (English)
+  FTPDX v1.3.3 - User Manual (English)
   Japanese Manual: README.txt
   Lightweight, Resilient Cross-Platform Parallel File Transfer Client
   (Windows / macOS / Linux | FTP / FTPS / SFTP / WebDAV / Amazon S3)
@@ -8,7 +8,7 @@
 1. About FTPDX
 --------------------------------------------------------------------------------
 FTPDX is a lightweight, high-speed, .NET 10 LTS file transfer client for
-Windows (WinForms), macOS 14+ and Linux (Avalonia UI 11.3.23), designed to
+Windows (WinForms), macOS 14+ and Linux (Avalonia UI 11.3.33), designed to
 handle tens of thousands of files smoothly without freezing or dropping idle
 connections.
 
@@ -53,13 +53,13 @@ Build Steps (Builds BOTH Portable EXE and Setup Installer EXE):
        and installs the matching SDK before building.
   3. Both editions are generated:
      - Portable Edition (No Install): dist\FTPDX.exe
-     - Installer Edition (Setup)    : dist-installer\FTPDX_Setup_v1.3.2.exe
+     - Installer Edition (Setup)    : dist-installer\FTPDX_Setup_v1.3.3.exe
 
   * Lightweight Windows editions require .NET 10 Desktop Runtime 10.0.15 or later.
   * For self-contained builds that run on PCs without .NET installed, run
     "build_standalone.bat" to produce:
      - Standalone Portable : dist-standalone\FTPDX.exe
-     - Standalone Installer: dist-installer-standalone\FTPDX_Setup_v1.3.2_standalone.exe
+     - Standalone Installer: dist-installer-standalone\FTPDX_Setup_v1.3.3_standalone.exe
 
 Installer Options & Safe Uninstall:
   - Running the Setup EXE lets you choose install folder (default:
