@@ -1564,7 +1564,7 @@ internal static class DesktopDialogs
             if (!string.IsNullOrEmpty(cText) && !ServerProtectionHelper.IsValidHexColor(cText)) { tabs.SelectedItem = tabEnv; lblErr.Text = T("site_dlg.invalid_color"); lblErr.IsVisible = true; return; }
             var chosenLocalWsMode = (WorkspaceBoundaryMode)Math.Clamp(cmbLocalWs.SelectedIndex, 0, 2);
             var chosenRemoteWsMode = (WorkspaceBoundaryMode)Math.Clamp(cmbRemoteWs.SelectedIndex, 0, 2);
-            var parsedDirs = dirList.Select(x => x.Trim()).Where(x => !string.IsNullOrEmpty(x)).Distinct(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparison.Ordinal).ToList();
+            var parsedDirs = dirList.Select(x => x.Trim()).Where(x => !string.IsNullOrEmpty(x)).Distinct(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal).ToList();
             string enteredRemoteWsRoot = (txtRemoteWsRoot.Text ?? "").Trim();
             if (chosenLocalWsMode != WorkspaceBoundaryMode.Unrestricted && !ServerProtectionHelper.HasValidLocalWorkspaceRoots(parsedDirs)) { tabs.SelectedItem = tabWs; lblErr.Text = T("site_dlg.workspace_root_required"); lblErr.IsVisible = true; return; }
             if (chosenRemoteWsMode != WorkspaceBoundaryMode.Unrestricted && string.IsNullOrWhiteSpace(enteredRemoteWsRoot)) { tabs.SelectedItem = tabWs; lblErr.Text = T("site_dlg.remote_ws_root_required"); lblErr.IsVisible = true; return; }

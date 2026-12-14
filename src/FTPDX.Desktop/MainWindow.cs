@@ -3821,12 +3821,13 @@ public sealed class MainWindow : Window
 
     private FtpBookmark BuildCurrentBookmarkDraftForContext(FtpConnectionInfo info)
     {
+        string safeHost = (info.Host ?? "").Trim();
         var rawSel = _cmbBookmarks.SelectedIndex >= 0 && _cmbBookmarks.SelectedIndex < _filteredBookmarks.Count ? _filteredBookmarks[_cmbBookmarks.SelectedIndex] : null;
-        var selBm = rawSel != null && string.Equals((rawSel.Host ?? "").Trim(), (info.Host ?? "").Trim(), StringComparison.OrdinalIgnoreCase) ? rawSel : null;
+        var selBm = rawSel != null && string.Equals((rawSel.Host ?? "").Trim(), safeHost, StringComparison.OrdinalIgnoreCase) ? rawSel : null;
         return new FtpBookmark
         {
-            Name = selBm != null && !string.IsNullOrWhiteSpace(selBm.Name) ? selBm.Name.Trim() : info.Host,
-            Host = info.Host, Port = info.Port, User = info.User, Encryption = info.Encryption,
+            Name = selBm != null && !string.IsNullOrWhiteSpace(selBm.Name) ? selBm.Name.Trim() : safeHost,
+            Host = safeHost, Port = info.Port, User = info.User ?? "", Encryption = info.Encryption,
             LocalDir = selBm != null && !string.IsNullOrWhiteSpace(selBm.LocalDir) ? selBm.LocalDir : _currentLocalDir,
             InitialRemoteDir = selBm != null && !string.IsNullOrWhiteSpace(selBm.InitialRemoteDir) ? selBm.InitialRemoteDir : (string.IsNullOrWhiteSpace(_txtRemotePath.Text) ? "/" : _txtRemotePath.Text.Trim()),
             Environment = _editEnv, AccentColorHex = _editAccentColorHex, ProtectionLevel = _editProtectionLevel,
