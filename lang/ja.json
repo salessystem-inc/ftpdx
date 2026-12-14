@@ -2,7 +2,7 @@
   "code": "ja",
   "name": "日本語",
   "author": "salessystem-inc",
-  "version": "1.4.1",
+  "version": "1.4.2",
   "strings": {
     "app.title": "FTPDX {0} — 軽量・高耐久 並列FTP/FTPSクライアント",
     "app.about_title": "FTPDX バージョン情報",
@@ -650,6 +650,7 @@
     "site_dlg.apply_and_save_btn": "反映してブックマーク保存",
     "site_dlg.protect_notice": "・確認強化モード: アップロード・削除・改名・権限変更の前に環境名入り専用確認を表示します。\n・読み取り専用モード: GUI 操作と Core エンジンの双方でサーバー変更を完全拒否し、自動復旧も保留します。",
     "site_dlg.add_current_local_btn": "現在のローカルフォルダを追加",
-    "site_dlg.set_current_remote_btn": "現在のリモートパスをセット"
+    "site_dlg.set_current_remote_btn": "現在のリモートパスをセット",
+    "ui.session_pending_recovery_error": "⚠ 復旧状態の確認不可"
   }
 }

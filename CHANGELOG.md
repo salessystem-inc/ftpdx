@@ -1,3 +1,18 @@
+## [v1.4.2] - 2026-12-14 (v1.4.1 徹底レビュー P2 全 4 件の完全修正: 未保存保護マークの厳格管理・復旧件数確認の非同期化＆異常区別・Windows ログ領域高さ復元＆高 DPI 対応・接続先ストリップ固定配置＆高コントラスト保証)
+
+### Fixed & Hardened (P2: 全 4 件完了)
+- **【P2-01】環境・保護設定の保存中断・失敗時に未保存マーク (`*`) を確実に維持 (`MainForm.cs`, `src/FTPDX.Desktop/MainWindow.cs`, `ServerProtectionPolicy.cs`)**:
+  - 「反映してブックマーク保存」選択時も一旦未保存状態 (`_hasUnsavedSiteProtectionChanges = true`) を立て、実際の `BookmarkManager.UpsertAtomic()` 成功後のみ解除するよう修正。ホスト未入力・macOS/Linux のブックマーク名入力キャンセル・保存例外発生時は未保存マークが維持され、保存済み誤認を防止。
+- **【P2-02】復旧ジャーナル確認を GUI スレッドから完全非同期化＆取得失敗を 0 件と区別 (`FtpTransferEngine.cs`, `ServerProtectionPolicy.cs`, `MainForm.cs`, `MainWindow.cs`, `LocalizationManager.cs`, `lang/*.json`)**:
+  - `CheckPendingRecoveryBadgeAsync()` / `PendingRecoveryBadgeState` (`Unknown` / `Loaded` / `Failed`) を新設し、バックグラウンドスレッドで実行。通常のフォルダ移動・テーマ切替・一覧更新では同期ロック取得を行わずキャッシュ状態のみを描画。
+  - ロックタイムアウトや読込失敗時は「⚠ 復旧状態の確認不可」ボタンを表示して正常な 0 件と明確に区別。
+- **【P2-03】Windows 版起動時の下部ログ領域高さ復元と高 DPI 折りたたみ対応 (`MainForm.cs`, `ServerProtectionPolicy.cs`)**:
+  - `ComputeRestoredBottomSplitterDistance()` および `ComputeCollapsedBottomHeaderHeight()` を新設。Windows 版起動時に固定比率 `0.64` ではなく保存済みの `BottomPanelHeight` を復元し、ドラッグ調整した高さも即時保存。さらに折りたたみ時の高さを実測高さ＋DPI スケール基準で算出するよう改善。
+- **【P2-04】長い接続先表示でも復旧ボタンが押し出されない構造＆任意環境カラーのコントラスト保証 (`MainForm.cs`, `MainWindow.cs`, `DesktopDialogs.cs`, `ServerProtectionPolicy.cs`)**:
+  - WinForms は 3 列 `TableLayoutPanel`（ドット＋`AutoEllipsis` 可変幅ラベル＋固定右端ボタン）、Avalonia は `DockPanel`（左ドット＋右固定ボタン＋省略付きテキスト＋全文ツールチップ）へ改修し、長いホスト名・パスでも復旧ボタンを常時確保。
+  - 任意環境カラーはアクセント帯と識別ドットのみに使用し、重要文字はテーマ高コントラスト色を保証。確認強化ダイアログのヘッダー文字色も WCAG 2.1 相対輝度計算 (`SelectReadableForegroundHex`) により任意背景色で常時 4.5:1 以上を確保。
+- **【自動回帰テスト拡充】レビュー推奨の 6 件の `[Fact]` テスト（未保存維持・非同期バックグラウンド実行・取得失敗 vs 0 件区別・ログ高さ復元＆高 DPI 計算・WCAG コントラスト保証・長ホスト名セッション整形）を追加（計 610 実行ケース：3 OS Core 573 ケース ＋ Windows 37 ケース）**。
+
 ## [v1.4.1] - 2026-12-14 (v1.4.0 自己徹底監査による UI/UX・テーマ・リソース管理・状態同期の全 6 件仕上げ修正)
 
 ### Fixed & Polished (WinForms / Avalonia 双方の細部監査修正)

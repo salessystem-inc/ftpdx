@@ -106,12 +106,103 @@ public sealed record TransferPlanValidationResult(
     bool IsValid,
     string? MismatchReason);
 
+public enum PendingRecoveryCheckStatus
+{
+    Unknown = 0,
+    Loaded = 1,
+    Failed = 2
+}
+
+public sealed record PendingRecoveryBadgeState(
+    PendingRecoveryCheckStatus Status,
+    int Count,
+    string? ErrorMessage = null);
+
 public static class ServerProtectionHelper
 {
     private static readonly Regex HexColorRegex = new(@"^#[0-9A-Fa-f]{6}$", RegexOptions.Compiled);
 
     public static bool IsValidHexColor(string? hex)
         => !string.IsNullOrWhiteSpace(hex) && HexColorRegex.IsMatch(hex.Trim());
+
+    /// <summary>
+    /// P2-04 (v1.4.2): WCAG 2.1 準拠の相対輝度を計算する（任意 #RRGGBB 環境カラー上の文字可読性保証用）。
+    /// </summary>
+    public static double ComputeRelativeLuminance(string hexColor)
+    {
+        if (!IsValidHexColor(hexColor)) return 0.0;
+        string s = hexColor.Trim();
+        int r = Convert.ToInt32(s.Substring(1, 2), 16);
+        int g = Convert.ToInt32(s.Substring(3, 2), 16);
+        int b = Convert.ToInt32(s.Substring(5, 2), 16);
+        static double Linearize(int c)
+        {
+            double v = c / 255.0;
+            return v <= 0.03928 ? v / 12.92 : Math.Pow((v + 0.055) / 1.055, 2.4);
+        }
+        return 0.2126 * Linearize(r) + 0.7152 * Linearize(g) + 0.0722 * Linearize(b);
+    }
+
+    public static double ComputeContrastRatio(string hexColor1, string hexColor2)
+    {
+        double l1 = ComputeRelativeLuminance(hexColor1);
+        double l2 = ComputeRelativeLuminance(hexColor2);
+        double lighter = Math.Max(l1, l2);
+        double darker = Math.Min(l1, l2);
+        return (lighter + 0.05) / (darker + 0.05);
+    }
+
+    /// <summary>
+    /// P2-04 (v1.4.2): 任意の背景色 (#RRGGBB) に対して常に WCAG 4.5:1 以上を確保する前景色 (#FFFFFF または #111827) を返す。
+    /// </summary>
+    public static string SelectReadableForegroundHex(string? backgroundHex)
+    {
+        if (!IsValidHexColor(backgroundHex)) return "#FFFFFF";
+        double whiteContrast = ComputeContrastRatio(backgroundHex!, "#FFFFFF");
+        double darkContrast = ComputeContrastRatio(backgroundHex!, "#111827");
+        return whiteContrast >= darkContrast ? "#FFFFFF" : "#111827";
+    }
+
+    /// <summary>
+    /// P2-01 (v1.4.2): 環境・保護設定の適用後、実際の永続保存が成功した場合のみ未保存フラグを解除する。
+    /// </summary>
+    public static bool ResolveUnsavedFlagAfterBookmarkSave(bool currentUnsavedFlag, bool bookmarkPersistSucceeded)
+        => bookmarkPersistSucceeded ? false : currentUnsavedFlag;
+
+    /// <summary>
+    /// P2-03 (v1.4.2): 保存済み下部ログ領域の高さから、現在ウィンドウ高さ・最小領域制約を満たす SplitterDistance を決定論的に算出する。
+    /// </summary>
+    public static int ComputeRestoredBottomSplitterDistance(
+        int totalHeight,
+        int splitterWidth,
+        int savedBottomHeight,
+        int minTopHeight = 160,
+        int minBottomHeight = 110)
+    {
+        int safeSw = Math.Max(0, splitterWidth);
+        if (totalHeight <= safeSw + 40) return Math.Max(0, totalHeight / 2);
+
+        int maxAllowedMin = Math.Max(25, (totalHeight - safeSw) / 3);
+        int effMinTop = Math.Min(Math.Max(25, minTopHeight), maxAllowedMin);
+        int effMinBottom = Math.Min(Math.Max(25, minBottomHeight), maxAllowedMin);
+
+        int clampedBottom = Math.Clamp(savedBottomHeight, effMinBottom, Math.Max(effMinBottom, totalHeight - safeSw - effMinTop));
+        int desiredDist = totalHeight - safeSw - clampedBottom;
+        int maxDist = totalHeight - safeSw - effMinBottom;
+        return Math.Clamp(desiredDist, effMinTop, Math.Max(effMinTop, maxDist));
+    }
+
+    /// <summary>
+    /// P2-03 (v1.4.2): 高 DPI 環境 (125% / 150% / 200%) でも進捗バーとステータス行・操作ボタンが途切れない折りたたみ時高さを算出する。
+    /// </summary>
+    public static int ComputeCollapsedBottomHeaderHeight(int progressBarHeight, int statusRowHeight, float dpiScale)
+    {
+        float safeScale = Math.Clamp(dpiScale, 1.0f, 3.0f);
+        int padding = (int)Math.Ceiling(8 * safeScale);
+        int minScaled = (int)Math.Ceiling(46 * safeScale);
+        int measured = Math.Max(0, progressBarHeight) + Math.Max(0, statusRowHeight) + padding;
+        return Math.Max(minScaled, measured);
+    }
 
     public static string GetDefaultAccentColorHex(ServerEnvironmentKind env) => env switch
     {

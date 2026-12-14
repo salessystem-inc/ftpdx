@@ -1,3 +1,12 @@
+## [v1.4.2] - 2026-12-14 (All 4 v1.4.1 Review P2 Fixes: Strict Unsaved-State Tracking, Async Non-Blocking Recovery Badge, Windows Bottom-Log Height Restoration & High-Contrast Fixed-Action Session Strip)
+
+### Fixed & Hardened
+- **[P2-01] Preserved unsaved protection indicator (`*`) on canceled or failed bookmark saves (`MainForm.cs`, `MainWindow.cs`, `ServerProtectionPolicy.cs`)**: Always marks settings unsaved before persistence and clears `_hasUnsavedSiteProtectionChanges` strictly after `BookmarkManager.UpsertAtomic()` succeeds.
+- **[P2-02] Async non-blocking pending recovery badge with distinct failure status (`FtpTransferEngine.cs`, `ServerProtectionPolicy.cs`, `MainForm.cs`, `MainWindow.cs`, `LocalizationManager.cs`, `lang/*.json`)**: Added `CheckPendingRecoveryBadgeAsync()` and `PendingRecoveryBadgeState` (`Unknown`/`Loaded`/`Failed`) so normal navigation and theme updates never block the GUI thread on cross-process recovery journal locks, surfacing `⚠ Recovery Status Unavailable` distinctly from zero pending items.
+- **[P2-03] Restored saved bottom log height on Windows & DPI-scaled collapsed header (`MainForm.cs`, `ServerProtectionPolicy.cs`)**: Added `ComputeRestoredBottomSplitterDistance()` and `ComputeCollapsedBottomHeaderHeight()`, restoring `BottomPanelHeight` on startup (instead of fixed 0.64 ratio) and scaling collapsed header height cleanly at 125%–200% DPI.
+- **[P2-04] Overflow-safe session strip & WCAG-guaranteed text contrast (`MainForm.cs`, `MainWindow.cs`, `DesktopDialogs.cs`, `ServerProtectionPolicy.cs`)**: Rebuilt the session strip using a 3-column `TableLayoutPanel` (WinForms) and `DockPanel` (Avalonia) with ellipsized text + full tooltips so the Pending Recovery button is never pushed off-screen; confined custom accent colors to stripes/dots while using theme foreground text and `SelectReadableForegroundHex()` (>= 4.5:1 WCAG contrast) for strict confirmation banners.
+- **[Tests]** Added all 6 recommended `[Fact]` tests (610 total cases: 573 Core on 3 OSes + 37 Windows).
+
 ## [v1.4.1] - 2026-12-14 (v1.4.0 Deep Audit Polish — 6 Fixes Across Resource Cleanup, Flyout Localization/Locking, Live Status Sync, Collapsible Log Resize & Dark Mode Dialog Polish)
 
 ### Fixed & Polished

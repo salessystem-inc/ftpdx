@@ -7384,6 +7384,41 @@ public class FtpTransferEngine : IAsyncDisposable
         List<string> ExistingStagedCurrentHistory,
         List<RecoveryCandidateItem> Candidates);
 
+    /// <summary>
+    /// P2-02 (v1.4.2): GUI スレッドをブロックせずにバックグラウンドスレッドで未解決復旧件数を取得し、
+    /// 取得成功 (Loaded) と排他ロックタイムアウト・破損等の取得失敗 (Failed) を明確に区別して返す。
+    /// </summary>
+    public Task<PendingRecoveryBadgeState> CheckPendingRecoveryBadgeAsync(CancellationToken ct = default)
+    {
+        if (!IsConfigured)
+            return Task.FromResult(new PendingRecoveryBadgeState(PendingRecoveryCheckStatus.Unknown, 0));
+
+        return EvaluatePendingRecoveryBadgeAsync(() => GetPendingRecoveryEntries().Count, ct);
+    }
+
+    internal static Task<PendingRecoveryBadgeState> EvaluatePendingRecoveryBadgeAsync(
+        Func<int> loadPendingCount,
+        CancellationToken ct = default)
+    {
+        return Task.Run(() =>
+        {
+            ct.ThrowIfCancellationRequested();
+            try
+            {
+                int count = Math.Max(0, loadPendingCount());
+                return new PendingRecoveryBadgeState(PendingRecoveryCheckStatus.Loaded, count);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                return new PendingRecoveryBadgeState(PendingRecoveryCheckStatus.Failed, 0, ex.Message);
+            }
+        }, ct);
+    }
+
     public List<UploadJournalEntry> GetPendingRecoveryEntries()
     {
         var info = _connInfo;

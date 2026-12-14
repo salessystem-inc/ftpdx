@@ -24,7 +24,7 @@ namespace FTPDX.Desktop;
 
 public sealed class MainWindow : Window
 {
-    private const string AppVersion = "1.4.1";
+    private const string AppVersion = "1.4.2";
 
     private readonly FtpTransferEngine _engine = new();
     private readonly AppSettings _settings;
@@ -212,8 +212,11 @@ public sealed class MainWindow : Window
     private MenuItem _miBmManageExport = null!;
     private TextBlock _lblSecurityFlags = null!;
     private Border _sessionStripBorder = null!;
+    private Border _sessionAccentDot = null!;
     private TextBlock _lblSessionStripMain = null!;
     private Button _btnSessionPendingRecovery = null!;
+    private PendingRecoveryBadgeState _cachedPendingRecoveryState = new(PendingRecoveryCheckStatus.Unknown, 0);
+    private int _pendingRecoveryCheckSeq = 0;
     private Button _btnTransferSettingsToggle = null!;
     private TextBlock _lblTransferSummary = null!;
     private Border _transferSettingsBorder = null!;
@@ -588,13 +591,21 @@ public sealed class MainWindow : Window
 
     private Border BuildSessionStrip()
     {
-        var row = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10, VerticalAlignment = VerticalAlignment.Center };
-        _lblSessionStripMain = new TextBlock { FontWeight = FontWeight.SemiBold, VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis };
+        var dock = new DockPanel { LastChildFill = true };
+        _sessionAccentDot = new Border { Width = 10, Height = 10, CornerRadius = new CornerRadius(5), VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 8, 0) };
+        DockPanel.SetDock(_sessionAccentDot, Dock.Left);
+
         _btnSessionPendingRecovery = CreateToolbarBtn("", async () => await OpenPendingRecoveryAsync());
         _btnSessionPendingRecovery.IsVisible = false;
-        row.Children.Add(_lblSessionStripMain);
-        row.Children.Add(_btnSessionPendingRecovery);
-        return new Border { Padding = new Thickness(10, 4), BorderThickness = new Thickness(5, 0, 0, 1), IsVisible = false, Child = row };
+        _btnSessionPendingRecovery.Margin = new Thickness(10, 0, 0, 0);
+        DockPanel.SetDock(_btnSessionPendingRecovery, Dock.Right);
+
+        _lblSessionStripMain = new TextBlock { FontWeight = FontWeight.SemiBold, VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis };
+
+        dock.Children.Add(_sessionAccentDot);
+        dock.Children.Add(_btnSessionPendingRecovery);
+        dock.Children.Add(_lblSessionStripMain);
+        return new Border { Padding = new Thickness(10, 4), BorderThickness = new Thickness(5, 0, 0, 1), IsVisible = false, Child = dock };
     }
 
     private Border BuildActionBar()
@@ -1741,6 +1752,7 @@ public sealed class MainWindow : Window
                 EnqueueLog(T("sync.enabled_roots", _syncLocalRoot, _syncRemoteRoot));
             }
             await RefreshDiffComparisonAsync();
+            _ = RefreshPendingRecoveryBadgeAsync();
             connectedAndListed = true;
         }
         catch (Exception ex)
@@ -1789,6 +1801,8 @@ public sealed class MainWindow : Window
             await _engine.DisconnectAsync();
             _checkedRemotePaths.Clear();
             _currentDiffResult = DirectoryDiffResult.Empty;
+            Interlocked.Increment(ref _pendingRecoveryCheckSeq);
+            _cachedPendingRecoveryState = new PendingRecoveryBadgeState(PendingRecoveryCheckStatus.Unknown, 0);
             _syncOutOfSync = false;
             _suppressSyncToggleEvent = true;
             try { _chkSyncBrowse.IsChecked = false; }
@@ -2918,6 +2932,7 @@ public sealed class MainWindow : Window
         string finishSummary = $"{donePrefix}Transfer finished: Completed={res.Completed}, Skipped={res.Skipped}, Failed={res.Failed}, Canceled={res.CanceledCount}{bkStatusSuffix}";
         _lblProgress.Text = finishSummary;
         EnqueueLog(finishSummary);
+        if (_engine.IsConfigured) _ = RefreshPendingRecoveryBadgeAsync();
         UpdateActionButtons();
     }
 
@@ -2956,6 +2971,7 @@ public sealed class MainWindow : Window
         finally
         {
             _isRecoveryOperationRunning = false;
+            await RefreshPendingRecoveryBadgeAsync();
             UpdateActiveServerVisualIdentity();
             UpdateActionButtons();
         }
@@ -3840,6 +3856,52 @@ public sealed class MainWindow : Window
         };
     }
 
+    private async Task RefreshPendingRecoveryBadgeAsync()
+    {
+        int seq = Interlocked.Increment(ref _pendingRecoveryCheckSeq);
+        if (!_engine.IsConfigured)
+        {
+            _cachedPendingRecoveryState = new PendingRecoveryBadgeState(PendingRecoveryCheckStatus.Unknown, 0);
+            RenderPendingRecoveryBadgeUi();
+            return;
+        }
+        string expectedSession = _engine.ActiveSessionId;
+        var state = await _engine.CheckPendingRecoveryBadgeAsync();
+        if (seq != Volatile.Read(ref _pendingRecoveryCheckSeq) || !string.Equals(expectedSession, _engine.ActiveSessionId, StringComparison.Ordinal))
+            return;
+        _cachedPendingRecoveryState = state;
+        RenderPendingRecoveryBadgeUi();
+    }
+
+    private void RenderPendingRecoveryBadgeUi()
+    {
+        if (_btnSessionPendingRecovery == null) return;
+        if (!_engine.IsConfigured)
+        {
+            _btnSessionPendingRecovery.IsVisible = false;
+            return;
+        }
+        var st = _cachedPendingRecoveryState;
+        if (st.Status == PendingRecoveryCheckStatus.Failed)
+        {
+            _btnSessionPendingRecovery.IsVisible = true;
+            _btnSessionPendingRecovery.Content = T("ui.session_pending_recovery_error");
+            ToolTip.SetTip(_btnSessionPendingRecovery, st.ErrorMessage ?? T("ui.session_pending_recovery_error"));
+            _theme.StyleButton(_btnSessionPendingRecovery, _theme.AccentDanger);
+        }
+        else if (st.Status == PendingRecoveryCheckStatus.Loaded && st.Count > 0)
+        {
+            _btnSessionPendingRecovery.IsVisible = true;
+            _btnSessionPendingRecovery.Content = T("ui.session_pending_recovery", st.Count);
+            ToolTip.SetTip(_btnSessionPendingRecovery, T("ui.session_pending_recovery", st.Count));
+            _theme.StyleButton(_btnSessionPendingRecovery, _theme.AccentWarning);
+        }
+        else
+        {
+            _btnSessionPendingRecovery.IsVisible = false;
+        }
+    }
+
     private void UpdateActiveServerVisualIdentity()
     {
         var ctx = _engine.IsConfigured ? _engine.ActiveServerContext : null;
@@ -3851,6 +3913,7 @@ public sealed class MainWindow : Window
             _remoteBannerBorder.BorderBrush = _theme.BorderBrush;
             _lblRemoteBanner.Text = $"{T("pane.remote_title")} {T("pane.remote_sub")}";
             _lblRemoteBanner.Foreground = _theme.TextPrimary;
+            RenderPendingRecoveryBadgeUi();
             UpdateTransferSettingsSummary();
             return;
         }
@@ -3860,36 +3923,32 @@ public sealed class MainWindow : Window
 
         var stripParts = new List<string> { badge, $"[{ctx.Encryption}]", $"Path: {_currentRemotePath}" };
         if (ctx.RequireUploadBackupOnOverwrite) stripParts.Add($"🛡 {T("ui.session_backup_required")}");
-        if (_lblSessionStripMain != null) _lblSessionStripMain.Text = string.Join("   |   ", stripParts);
+        string fullStrip = string.Join("   |   ", stripParts);
+        if (_lblSessionStripMain != null)
+        {
+            _lblSessionStripMain.Text = fullStrip;
+            _lblSessionStripMain.Foreground = _theme.TextPrimary;
+            ToolTip.SetTip(_lblSessionStripMain, fullStrip);
+        }
         if (_sessionStripBorder != null) _sessionStripBorder.IsVisible = true;
 
-        int pendingCount = 0;
-        try { pendingCount = _engine.GetPendingRecoveryEntries().Count; } catch { }
-        if (_btnSessionPendingRecovery != null)
-        {
-            _btnSessionPendingRecovery.IsVisible = pendingCount > 0;
-            if (pendingCount > 0)
-            {
-                _btnSessionPendingRecovery.Content = T("ui.session_pending_recovery", pendingCount);
-                _theme.StyleButton(_btnSessionPendingRecovery, _theme.AccentWarning);
-            }
-        }
+        RenderPendingRecoveryBadgeUi();
 
         if (ServerProtectionHelper.IsValidHexColor(ctx.AccentColorHex))
         {
             var accent = new SolidColorBrush(Color.Parse(ctx.AccentColorHex));
             if (_sessionStripBorder != null) _sessionStripBorder.BorderBrush = accent;
-            if (_lblSessionStripMain != null) _lblSessionStripMain.Foreground = accent;
+            if (_sessionAccentDot != null) _sessionAccentDot.Background = accent;
             _remoteBannerBorder.BorderThickness = new Thickness(5, 0, 0, 0);
             _remoteBannerBorder.BorderBrush = accent;
             _lblConnBadge.Text = $"● {badge}";
-            _lblConnBadge.Foreground = accent;
-            _lblRemoteBanner.Foreground = accent;
+            _lblConnBadge.Foreground = _theme.TextPrimary;
+            _lblRemoteBanner.Foreground = _theme.TextPrimary;
         }
         else
         {
             if (_sessionStripBorder != null) _sessionStripBorder.BorderBrush = _theme.AccentSuccess;
-            if (_lblSessionStripMain != null) _lblSessionStripMain.Foreground = _theme.TextPrimary;
+            if (_sessionAccentDot != null) _sessionAccentDot.Background = _theme.AccentSuccess;
             _remoteBannerBorder.BorderThickness = new Thickness(0);
             _remoteBannerBorder.BorderBrush = _theme.BorderBrush;
             _lblConnBadge.Text = T("conn.connected") + $" ({ctx.DisplayName})";
@@ -4132,7 +4191,7 @@ public sealed class MainWindow : Window
         _editRemoteWorkspaceMode = updated.RemoteWorkspaceMode;
         _editRemoteWorkspaceRoot = updated.RemoteWorkspaceRoot;
         _editFilenameCaseSensitivity = isS3 ? FilenameCaseSensitivityMode.CaseSensitive : updated.FilenameCaseSensitivity;
-        _hasUnsavedSiteProtectionChanges = !updated.SaveBookmarkImmediately;
+        _hasUnsavedSiteProtectionChanges = true;
         UpdateSiteProtectionButtonLabel();
         if (updated.SaveBookmarkImmediately) await SaveCurrentBookmarkAsync();
     }

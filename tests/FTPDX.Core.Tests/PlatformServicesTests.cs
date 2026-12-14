@@ -14079,5 +14079,128 @@ public sealed class PlatformServicesTests : IDisposable
         Assert.Contains("4", text1);
         Assert.Contains("…", text1);
     }
+
+    [Fact]
+    public void ServerProtectionHelper_UnsavedFlagRemainsTrueWhenBookmarkPersistIsCanceledOrFails()
+    {
+        // P2-01 (v1.4.2):
+        Assert.True(ServerProtectionHelper.ResolveUnsavedFlagAfterBookmarkSave(currentUnsavedFlag: true, bookmarkPersistSucceeded: false));
+        Assert.False(ServerProtectionHelper.ResolveUnsavedFlagAfterBookmarkSave(currentUnsavedFlag: true, bookmarkPersistSucceeded: true));
+        Assert.False(ServerProtectionHelper.ResolveUnsavedFlagAfterBookmarkSave(currentUnsavedFlag: false, bookmarkPersistSucceeded: false));
+    }
+
+    [Fact]
+    public async Task FtpTransferEngine_EvaluatePendingRecoveryBadgeAsync_RunsOffCallerGuiThreadWithoutBlocking()
+    {
+        // P2-02 (v1.4.2):
+        int callerThreadId = Environment.CurrentManagedThreadId;
+        int workerThreadId = -1;
+        using var entered = new ManualResetEventSlim(false);
+        using var allowFinish = new ManualResetEventSlim(false);
+
+        var prevCtx = SynchronizationContext.Current;
+        SynchronizationContext.SetSynchronizationContext(new RecordingSingleThreadSyncContext());
+        try
+        {
+            Task<PendingRecoveryBadgeState> task = FtpTransferEngine.EvaluatePendingRecoveryBadgeAsync(() =>
+            {
+                workerThreadId = Environment.CurrentManagedThreadId;
+                entered.Set();
+                Assert.True(allowFinish.Wait(TimeSpan.FromSeconds(5)));
+                return 3;
+            });
+
+            Assert.True(entered.Wait(TimeSpan.FromSeconds(5)));
+            Assert.False(task.IsCompleted);
+            allowFinish.Set();
+
+            var state = await task;
+            Assert.Equal(PendingRecoveryCheckStatus.Loaded, state.Status);
+            Assert.Equal(3, state.Count);
+            Assert.NotEqual(-1, workerThreadId);
+            Assert.NotEqual(callerThreadId, workerThreadId);
+        }
+        finally
+        {
+            SynchronizationContext.SetSynchronizationContext(prevCtx);
+        }
+    }
+
+    [Fact]
+    public async Task FtpTransferEngine_EvaluatePendingRecoveryBadgeAsync_DistinguishesCheckFailureFromZeroPending()
+    {
+        // P2-02 (v1.4.2):
+        var failedState = await FtpTransferEngine.EvaluatePendingRecoveryBadgeAsync(
+            () => throw new TimeoutException("Recovery journal lock timed out"));
+        Assert.Equal(PendingRecoveryCheckStatus.Failed, failedState.Status);
+        Assert.Equal(0, failedState.Count);
+        Assert.False(string.IsNullOrWhiteSpace(failedState.ErrorMessage));
+
+        var zeroState = await FtpTransferEngine.EvaluatePendingRecoveryBadgeAsync(() => 0);
+        Assert.Equal(PendingRecoveryCheckStatus.Loaded, zeroState.Status);
+        Assert.Equal(0, zeroState.Count);
+        Assert.Null(zeroState.ErrorMessage);
+    }
+
+    [Fact]
+    public void ServerProtectionHelper_BottomSplitDistanceRestoresSavedHeightAndScalesCollapsedHeightForHighDpi()
+    {
+        // P2-03 (v1.4.2):
+        int totalH = 900;
+        int sw = 5;
+        int saved280 = 280;
+        int dist280 = ServerProtectionHelper.ComputeRestoredBottomSplitterDistance(totalH, sw, saved280);
+        Assert.Equal(totalH - sw - saved280, dist280);
+
+        int distClampedSmall = ServerProtectionHelper.ComputeRestoredBottomSplitterDistance(totalH, sw, savedBottomHeight: 40, minTopHeight: 160, minBottomHeight: 110);
+        Assert.Equal(totalH - sw - 110, distClampedSmall);
+
+        int distClampedLarge = ServerProtectionHelper.ComputeRestoredBottomSplitterDistance(totalH, sw, savedBottomHeight: 850, minTopHeight: 160, minBottomHeight: 110);
+        Assert.Equal(160, distClampedLarge);
+
+        int h100 = ServerProtectionHelper.ComputeCollapsedBottomHeaderHeight(14, 28, dpiScale: 1.0f);
+        int h150 = ServerProtectionHelper.ComputeCollapsedBottomHeaderHeight(21, 42, dpiScale: 1.5f);
+        int h200 = ServerProtectionHelper.ComputeCollapsedBottomHeaderHeight(28, 56, dpiScale: 2.0f);
+        Assert.True(h100 >= 46);
+        Assert.True(h150 >= 75);
+        Assert.True(h200 >= 100);
+        Assert.True(h200 > h150 && h150 > h100);
+    }
+
+    [Fact]
+    public void ServerProtectionHelper_SelectReadableForegroundHexGuaranteesWcagContrastForAnyArbitraryAccentColor()
+    {
+        // P2-04 (v1.4.2):
+        string[] testBgColors = { "#FFFF00", "#FFFFFF", "#000000", "#0A1030", "#DC2626", "#D97706", "#16A34A", "#2563EB", "#FACC15", "#00FFFF", "#E5E7EB" };
+        foreach (string bg in testBgColors)
+        {
+            string fg = ServerProtectionHelper.SelectReadableForegroundHex(bg);
+            double ratio = ServerProtectionHelper.ComputeContrastRatio(bg, fg);
+            Assert.True(ratio >= 4.5, $"Contrast ratio too low for bg={bg}, fg={fg}: {ratio:F2}");
+        }
+        Assert.Equal("#111827", ServerProtectionHelper.SelectReadableForegroundHex("#FFFF00"));
+        Assert.Equal("#FFFFFF", ServerProtectionHelper.SelectReadableForegroundHex("#0A1030"));
+    }
+
+    [Fact]
+    public void ServerProtectionHelper_LongHostAndPathSessionFormattingPreservesAllCriticalIdentifiersWithoutSecrets()
+    {
+        // P2-04 (v1.4.2):
+        string longHost = "very-long-production-cluster-node-01.ap-northeast-1.enterprise.example.co.jp";
+        string longBm = "【本番】コーポレート公式サイト＆EC基盤メインサーバー環境";
+        var conn = new FtpConnectionInfo(longHost, 22, "enterprise_deploy_svc", "TOP_SECRET_PW", EncryptionOption.Sftp);
+        var ctx = ServerProtectionHelper.BuildActiveServerContext("sess-long", conn, new FtpBookmark
+        {
+            Name = longBm, Host = longHost, Port = 22, User = "enterprise_deploy_svc",
+            Environment = ServerEnvironmentKind.Production,
+            AccentColorHex = "#FFFF00",
+            ProtectionLevel = ServerProtectionLevel.StrictConfirm,
+            RequireUploadBackupOnOverwrite = true
+        });
+        string badge = ServerProtectionHelper.FormatSessionBadgeText(ctx, LocalizationManager.T);
+        Assert.Contains(longBm, badge);
+        Assert.Contains(longHost, badge);
+        Assert.DoesNotContain("TOP_SECRET_PW", badge);
+    }
 }
 

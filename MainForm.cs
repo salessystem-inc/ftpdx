@@ -15,7 +15,7 @@ namespace FTPDX;
 
 public class MainForm : Form
 {
-    private const string AppVersion = "v1.4.1";
+    private const string AppVersion = "v1.4.2";
 
     private readonly FtpTransferEngine _engine = new();
     private CancellationTokenSource? _transferCts;
@@ -279,9 +279,13 @@ public class MainForm : Form
     private readonly Label _lblSecurityFlags = new() { AutoSize = true, Margin = new Padding(6, 5, 4, 4) };
     private Panel _sessionStripHost = null!;
     private Panel _sessionStripAccent = null!;
-    private FlowLayoutPanel _sessionStripPanel = null!;
+    private TableLayoutPanel _sessionStripPanel = null!;
+    private Label _lblSessionStripDot = null!;
     private Label _lblSessionStripMain = null!;
     private Button _btnSessionPendingRecovery = null!;
+    private TableLayoutPanel _statusRow = null!;
+    private PendingRecoveryBadgeState _cachedPendingRecoveryState = new(PendingRecoveryCheckStatus.Unknown, 0);
+    private int _pendingRecoveryCheckSeq = 0;
     private readonly Button _btnTransferSettingsToggle;
     private Label _lblTransferSummary = null!;
     private FlowLayoutPanel _transferSettingsPanel = null!;
@@ -911,12 +915,36 @@ public class MainForm : Form
 
         _sessionStripHost = new Panel { Dock = DockStyle.Top, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Visible = false };
         _sessionStripAccent = new Panel { Dock = DockStyle.Left, Width = 6 };
-        _sessionStripPanel = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Padding = new Padding(8, 4, 8, 4), WrapContents = true };
+        _sessionStripPanel = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            ColumnCount = 3,
+            RowCount = 1,
+            Padding = new Padding(8, 3, 8, 3)
+        };
+        _sessionStripPanel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        _sessionStripPanel.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        _sessionStripPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        _sessionStripPanel.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         _themedBannerPanels.Add(_sessionStripPanel);
-        _lblSessionStripMain = new Label { AutoSize = true, Margin = new Padding(2, 3, 10, 2), Font = new Font(Font, FontStyle.Bold) };
+        _lblSessionStripDot = new Label { Text = "●", AutoSize = true, Margin = new Padding(0, 4, 4, 2), Font = new Font(Font, FontStyle.Bold) };
+        _lblSessionStripMain = new Label
+        {
+            AutoSize = false,
+            AutoEllipsis = true,
+            Dock = DockStyle.Fill,
+            Height = 24,
+            TextAlign = ContentAlignment.MiddleLeft,
+            Margin = new Padding(2, 1, 8, 1),
+            Font = new Font(Font, FontStyle.Bold)
+        };
         _btnSessionPendingRecovery = CreateButton("", bold: true, padH: 8);
         _btnSessionPendingRecovery.Visible = false;
-        _sessionStripPanel.Controls.AddRange(new Control[] { _lblSessionStripMain, _btnSessionPendingRecovery });
+        _sessionStripPanel.Controls.Add(_lblSessionStripDot, 0, 0);
+        _sessionStripPanel.Controls.Add(_lblSessionStripMain, 1, 0);
+        _sessionStripPanel.Controls.Add(_btnSessionPendingRecovery, 2, 0);
         _sessionStripHost.Controls.Add(_sessionStripPanel);
         _sessionStripHost.Controls.Add(_sessionStripAccent);
 
@@ -1082,12 +1110,12 @@ public class MainForm : Form
         _paneSplit.Panel1.Controls.Add(localPane);
         _paneSplit.Panel2.Controls.Add(remotePane);
 
-        var statusRow = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, ColumnCount = 3, RowCount = 1, Padding = new Padding(4, 2, 4, 2) };
-        statusRow.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        statusRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100)); statusRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize)); statusRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        _themedPanels.Add(statusRow); _themedPrimaryLabels.Add(_lblStatus);
+        _statusRow = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, ColumnCount = 3, RowCount = 1, Padding = new Padding(4, 2, 4, 2) };
+        _statusRow.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        _statusRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100)); _statusRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize)); _statusRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        _themedPanels.Add(_statusRow); _themedPrimaryLabels.Add(_lblStatus);
         _lblStatus.Margin = new Padding(2, 5, 6, 3);
-        statusRow.Controls.Add(_lblStatus, 0, 0); statusRow.Controls.Add(_btnFailedAlertBadge, 1, 0); statusRow.Controls.Add(_btnToggleBottomLog, 2, 0);
+        _statusRow.Controls.Add(_lblStatus, 0, 0); _statusRow.Controls.Add(_btnFailedAlertBadge, 1, 0); _statusRow.Controls.Add(_btnToggleBottomLog, 2, 0);
 
         var logToolbar = new FlowLayoutPanel
         {
@@ -1124,7 +1152,7 @@ public class MainForm : Form
         var bottomContainer = new Panel { Dock = DockStyle.Fill };
         _themedPanels.Add(bottomContainer);
         bottomContainer.Controls.Add(_bottomTabs);
-        bottomContainer.Controls.Add(statusRow);
+        bottomContainer.Controls.Add(_statusRow);
         bottomContainer.Controls.Add(_progressBar);
 
         _mainSplit = new SplitContainer
@@ -2829,11 +2857,19 @@ public class MainForm : Form
 
         Shown += (_, _) =>
         {
-            ConfigureSplitContainerSafe(_mainSplit, 180, 150, 0.64);
             if (_isBottomLogCollapsed) SetBottomLogCollapsed(true, persist: false);
+            else ApplySavedBottomPanelHeight();
             ConfigureSplitContainerSafe(_paneSplit, 240, 240, 0.50);
             AdjustFileListColumns(_lvLocal);
             AdjustFileListColumns(_lvRemote);
+        };
+
+        _mainSplit.SplitterMoved += (_, _) =>
+        {
+            if (!_isBottomLogCollapsed && _mainSplit.Height > 120)
+            {
+                _savedBottomPanelHeight = Math.Clamp(_mainSplit.Height - _mainSplit.SplitterDistance - _mainSplit.SplitterWidth, 100, 600);
+            }
         };
 
         _paneSplit.SplitterMoved += (_, _) =>
@@ -3755,7 +3791,8 @@ public class MainForm : Form
         _settings.ExpandTransferSettings = _transferSettingsPanel != null && _transferSettingsPanel.Visible;
         _settings.CollapseBottomLogPanel = _isBottomLogCollapsed;
         if (!_isBottomLogCollapsed && _mainSplit != null && _mainSplit.Height > 120)
-            _settings.BottomPanelHeight = Math.Clamp(_mainSplit.Height - _mainSplit.SplitterDistance - _mainSplit.SplitterWidth, 100, 600);
+            _savedBottomPanelHeight = Math.Clamp(_mainSplit.Height - _mainSplit.SplitterDistance - _mainSplit.SplitterWidth, 100, 600);
+        _settings.BottomPanelHeight = Math.Clamp(_savedBottomPanelHeight, 100, 600);
         AppSettingsManager.Save(_settings);
     }
 
@@ -4273,6 +4310,7 @@ public class MainForm : Form
                 EnqueueLog(T("sync.enabled_roots", _syncLocalRoot, _syncRemoteRoot));
             }
             await RefreshDiffComparisonAsync();
+            _ = RefreshPendingRecoveryBadgeAsync();
 
             // P2-12: 接続先サーバーに手動確認待ち・未解決の復旧ジャーナルが残っていればユーザーへ案内
             try
@@ -4332,6 +4370,8 @@ public class MainForm : Form
         _connectedBookmarkName = "";
         _checkedRemotePaths.Clear();
         _currentDiffResult = DirectoryDiffResult.Empty;
+        Interlocked.Increment(ref _pendingRecoveryCheckSeq);
+        _cachedPendingRecoveryState = new PendingRecoveryBadgeState(PendingRecoveryCheckStatus.Unknown, 0);
         _syncOutOfSync = false;
         _suppressSyncToggleEvent = true;
         try { _chkSyncBrowse.Checked = false; if (_miViewSyncBrowse != null) _miViewSyncBrowse.Checked = false; }
@@ -5789,6 +5829,7 @@ public class MainForm : Form
         }
         EnqueueLog($"=== {doneMsg} ===");
         _lblStatus.Text = doneMsg;
+        if (_engine.IsConfigured) _ = RefreshPendingRecoveryBadgeAsync();
     }
 
     // --- P1-04 / P2-06 / P2-07 / P2-12: 候補ファイル単位の復旧保留確認・解決ダイアログ ---
@@ -6332,8 +6373,7 @@ public class MainForm : Form
         form.Controls.Add(lblDesc);
         ReloadList();
         form.ShowDialog(this);
-        UpdateActiveServerVisualIdentity();
-        await Task.CompletedTask;
+        await RefreshPendingRecoveryBadgeAsync();
     }
 
     // --- フォルダ作成・リネーム・削除 ---
@@ -8337,11 +8377,34 @@ public class MainForm : Form
         if (persist) AppSettingsManager.Save(_settings);
     }
 
+    private void ApplySavedBottomPanelHeight()
+    {
+        if (_mainSplit == null || _isBottomLogCollapsed) return;
+        try
+        {
+            int totalH = _mainSplit.Height;
+            int sw = _mainSplit.SplitterWidth;
+            if (totalH <= sw + 80) return;
+
+            int maxAllowedMin = Math.Max(25, (totalH - sw) / 3);
+            int p1Min = Math.Min(160, maxAllowedMin);
+            int p2Min = Math.Min(110, maxAllowedMin);
+            _mainSplit.FixedPanel = FixedPanel.None;
+            _mainSplit.Panel1MinSize = 0;
+            _mainSplit.Panel2MinSize = 0;
+            int dist = ServerProtectionHelper.ComputeRestoredBottomSplitterDistance(totalH, sw, _savedBottomPanelHeight, p1Min, p2Min);
+            _mainSplit.SplitterDistance = dist;
+            _mainSplit.Panel1MinSize = p1Min;
+            _mainSplit.Panel2MinSize = p2Min;
+        }
+        catch { }
+    }
+
     private void SetBottomLogCollapsed(bool collapsed, bool persist)
     {
         if (_mainSplit == null || _bottomTabs == null) return;
         if (collapsed && !_isBottomLogCollapsed && _mainSplit.Height > 120)
-            _savedBottomPanelHeight = Math.Clamp(_mainSplit.Height - _mainSplit.SplitterDistance - _mainSplit.SplitterWidth, 110, 500);
+            _savedBottomPanelHeight = Math.Clamp(_mainSplit.Height - _mainSplit.SplitterDistance - _mainSplit.SplitterWidth, 100, 600);
         _isBottomLogCollapsed = collapsed;
         _settings.CollapseBottomLogPanel = collapsed;
         _bottomTabs.Visible = !collapsed;
@@ -8355,22 +8418,21 @@ public class MainForm : Form
             {
                 if (collapsed)
                 {
-                    int headerH = 44;
+                    float dpiScale = Math.Max(1.0f, DeviceDpi / 96.0f);
+                    int headerH = ServerProtectionHelper.ComputeCollapsedBottomHeaderHeight(
+                        _progressBar?.Height ?? 14, _statusRow?.Height ?? 28, dpiScale);
                     _mainSplit.FixedPanel = FixedPanel.Panel2;
                     _mainSplit.Panel2MinSize = Math.Min(headerH, totalH / 3);
                     _mainSplit.SplitterDistance = Math.Clamp(totalH - sw - headerH, 80, totalH - sw - _mainSplit.Panel2MinSize);
                 }
                 else
                 {
-                    _mainSplit.FixedPanel = FixedPanel.None;
-                    int targetH = Math.Clamp(_savedBottomPanelHeight, 120, Math.Max(140, totalH / 2));
-                    _mainSplit.Panel2MinSize = Math.Min(120, totalH / 3);
-                    _mainSplit.SplitterDistance = Math.Clamp(totalH - sw - targetH, 120, totalH - sw - _mainSplit.Panel2MinSize);
+                    ApplySavedBottomPanelHeight();
                 }
             }
         }
         catch { }
-        if (persist) { _settings.BottomPanelHeight = _savedBottomPanelHeight; AppSettingsManager.Save(_settings); }
+        if (persist) { _settings.BottomPanelHeight = Math.Clamp(_savedBottomPanelHeight, 100, 600); AppSettingsManager.Save(_settings); }
     }
 
     private void UpdateFailedAlertBadgeUi()
@@ -8385,6 +8447,52 @@ public class MainForm : Form
         }
     }
 
+    private async Task RefreshPendingRecoveryBadgeAsync()
+    {
+        int seq = Interlocked.Increment(ref _pendingRecoveryCheckSeq);
+        if (!_engine.IsConfigured)
+        {
+            _cachedPendingRecoveryState = new PendingRecoveryBadgeState(PendingRecoveryCheckStatus.Unknown, 0);
+            RenderPendingRecoveryBadgeUi();
+            return;
+        }
+        string expectedSession = _engine.ActiveSessionId;
+        var state = await _engine.CheckPendingRecoveryBadgeAsync();
+        if (IsDisposed || seq != Volatile.Read(ref _pendingRecoveryCheckSeq) || !string.Equals(expectedSession, _engine.ActiveSessionId, StringComparison.Ordinal))
+            return;
+        _cachedPendingRecoveryState = state;
+        RenderPendingRecoveryBadgeUi();
+    }
+
+    private void RenderPendingRecoveryBadgeUi()
+    {
+        if (_btnSessionPendingRecovery == null) return;
+        if (!_engine.IsConfigured)
+        {
+            _btnSessionPendingRecovery.Visible = false;
+            return;
+        }
+        var st = _cachedPendingRecoveryState;
+        if (st.Status == PendingRecoveryCheckStatus.Failed)
+        {
+            _btnSessionPendingRecovery.Visible = true;
+            _btnSessionPendingRecovery.Text = T("ui.session_pending_recovery_error");
+            _toolTip.SetToolTip(_btnSessionPendingRecovery, st.ErrorMessage ?? T("ui.session_pending_recovery_error"));
+            ThemeManager.StyleButton(_btnSessionPendingRecovery, _theme, _theme.AccentDanger);
+        }
+        else if (st.Status == PendingRecoveryCheckStatus.Loaded && st.Count > 0)
+        {
+            _btnSessionPendingRecovery.Visible = true;
+            _btnSessionPendingRecovery.Text = T("ui.session_pending_recovery", st.Count);
+            _toolTip.SetToolTip(_btnSessionPendingRecovery, _btnSessionPendingRecovery.Text);
+            ThemeManager.StyleButton(_btnSessionPendingRecovery, _theme, _theme.AccentWarning);
+        }
+        else
+        {
+            _btnSessionPendingRecovery.Visible = false;
+        }
+    }
+
     private void UpdateActiveServerVisualIdentity()
     {
         var ctx = _engine.IsConfigured ? _engine.ActiveServerContext : null;
@@ -8396,6 +8504,7 @@ public class MainForm : Form
             if (_remoteBannerPanel != null) _remoteBannerPanel.BackColor = _theme.BgPaneBanner;
             _lblRemoteSub.Text = T("pane.remote_sub");
             _lblRemoteSub.ForeColor = _theme.TextSecondary;
+            RenderPendingRecoveryBadgeUi();
             UpdateTransferSettingsSummary();
             return;
         }
@@ -8405,35 +8514,31 @@ public class MainForm : Form
 
         var stripParts = new List<string> { badgeText, $"[{ctx.Encryption}]", $"Path: {_currentRemotePath}" };
         if (ctx.RequireUploadBackupOnOverwrite) stripParts.Add($"🛡 {T("ui.session_backup_required")}");
-        if (_lblSessionStripMain != null) _lblSessionStripMain.Text = string.Join("   |   ", stripParts);
+        string fullStripText = string.Join("   |   ", stripParts);
+        if (_lblSessionStripMain != null)
+        {
+            _lblSessionStripMain.Text = fullStripText;
+            _lblSessionStripMain.ForeColor = _theme.TextPrimary;
+            _toolTip.SetToolTip(_lblSessionStripMain, fullStripText);
+        }
         if (_sessionStripHost != null) _sessionStripHost.Visible = true;
 
-        int pendingCount = 0;
-        try { pendingCount = _engine.GetPendingRecoveryEntries().Count; } catch { }
-        if (_btnSessionPendingRecovery != null)
-        {
-            _btnSessionPendingRecovery.Visible = pendingCount > 0;
-            if (pendingCount > 0)
-            {
-                _btnSessionPendingRecovery.Text = T("ui.session_pending_recovery", pendingCount);
-                ThemeManager.StyleButton(_btnSessionPendingRecovery, _theme, _theme.AccentWarning);
-            }
-        }
+        RenderPendingRecoveryBadgeUi();
 
         if (ServerProtectionHelper.IsValidHexColor(ctx.AccentColorHex))
         {
             Color accent = ColorTranslator.FromHtml(ctx.AccentColorHex);
             if (_sessionStripAccent != null) _sessionStripAccent.BackColor = accent;
-            if (_lblSessionStripMain != null) _lblSessionStripMain.ForeColor = accent;
+            if (_lblSessionStripDot != null) _lblSessionStripDot.ForeColor = accent;
             if (_remoteAccentStripe != null) { _remoteAccentStripe.BackColor = accent; _remoteAccentStripe.Visible = true; }
             _lblConnBadge.Text = $"● {badgeText}";
-            _lblConnBadge.ForeColor = accent;
-            _lblRemoteSub.ForeColor = accent;
+            _lblConnBadge.ForeColor = _theme.TextPrimary;
+            _lblRemoteSub.ForeColor = _theme.TextPrimary;
         }
         else
         {
             if (_sessionStripAccent != null) _sessionStripAccent.BackColor = _theme.AccentSuccess;
-            if (_lblSessionStripMain != null) _lblSessionStripMain.ForeColor = _theme.TextPrimary;
+            if (_lblSessionStripDot != null) _lblSessionStripDot.ForeColor = _theme.AccentSuccess;
             if (_remoteAccentStripe != null) _remoteAccentStripe.Visible = false;
             _lblConnBadge.Text = T("conn.connected") + $" ({ctx.DisplayName})";
             _lblConnBadge.ForeColor = _theme.AccentSuccess;
@@ -8674,7 +8779,9 @@ public class MainForm : Form
         using var dlg = new Form { Text = T("protect.strict_upload_title", envLabel), AutoScaleMode = AutoScaleMode.Dpi, ClientSize = new Size(620, 440), MinimumSize = new Size(520, 380), FormBorderStyle = FormBorderStyle.FixedDialog, StartPosition = FormStartPosition.CenterParent, MaximizeBox = false, MinimizeBox = false, BackColor = _theme.BgPanel, ForeColor = _theme.TextPrimary, Font = Font, Padding = new Padding(14) };
         Color headerAccent = ServerProtectionHelper.IsValidHexColor(ctx.AccentColorHex) ? ColorTranslator.FromHtml(ctx.AccentColorHex) : _theme.AccentDanger;
         var headerBar = new Panel { Dock = DockStyle.Top, Height = 36, BackColor = headerAccent, Padding = new Padding(10, 6, 10, 6) };
-        headerBar.Controls.Add(new Label { Text = $"⚠ {T("protect.strict_upload_title", envLabel)} — {ctx.DisplayName} ({ctx.Host})", Dock = DockStyle.Fill, ForeColor = Color.White, Font = new Font(Font, FontStyle.Bold), TextAlign = ContentAlignment.MiddleLeft });
+        string hdrBgHex = ServerProtectionHelper.IsValidHexColor(ctx.AccentColorHex) ? ctx.AccentColorHex : $"#{headerAccent.R:X2}{headerAccent.G:X2}{headerAccent.B:X2}";
+        Color hdrFg = ColorTranslator.FromHtml(ServerProtectionHelper.SelectReadableForegroundHex(hdrBgHex));
+        headerBar.Controls.Add(new Label { Text = $"⚠ {T("protect.strict_upload_title", envLabel)} — {ctx.DisplayName} ({ctx.Host})", Dock = DockStyle.Fill, ForeColor = hdrFg, Font = new Font(Font, FontStyle.Bold), TextAlign = ContentAlignment.MiddleLeft });
         var txtBody = new TextBox { Dock = DockStyle.Fill, Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical, Text = body.Replace("\n", Environment.NewLine), BackColor = _theme.BgInput, ForeColor = _theme.TextPrimary, BorderStyle = BorderStyle.FixedSingle };
         var footer = new FlowLayoutPanel { Dock = DockStyle.Bottom, Height = 44, FlowDirection = FlowDirection.RightToLeft, Padding = new Padding(0, 8, 0, 0) };
         var btnCancel = CreateButton(T("common.cancel"), padH: 14); btnCancel.DialogResult = DialogResult.Cancel; ThemeManager.StyleButton(btnCancel, _theme);
@@ -8884,7 +8991,7 @@ public class MainForm : Form
             _editRemoteWorkspaceMode = chosenRemoteWsMode;
             _editRemoteWorkspaceRoot = string.IsNullOrWhiteSpace(enteredRemoteWsRoot) ? "" : FtpTransferEngine.NormalizeRemotePath(enteredRemoteWsRoot);
             _editFilenameCaseSensitivity = isS3Selected ? FilenameCaseSensitivityMode.CaseSensitive : (FilenameCaseSensitivityMode)Math.Clamp(cmbCaseMode.SelectedIndex, 0, 2);
-            _hasUnsavedSiteProtectionChanges = !saveNow;
+            _hasUnsavedSiteProtectionChanges = true;
             UpdateSiteProtectionButtonLabel();
             dlg.DialogResult = DialogResult.OK;
             dlg.Close();

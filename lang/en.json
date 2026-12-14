@@ -2,7 +2,7 @@
   "code": "en",
   "name": "English",
   "author": "salessystem-inc",
-  "version": "1.4.1",
+  "version": "1.4.2",
   "strings": {
     "app.title": "FTPDX {0} — Lightweight Resilient Parallel FTP/FTPS Client",
     "app.about_title": "About FTPDX",
@@ -650,6 +650,7 @@
     "site_dlg.apply_and_save_btn": "Apply & Save Bookmark",
     "site_dlg.protect_notice": "• Strict Confirmation: Shows a dedicated environment-tagged dialog before uploads and remote mutations.\n• Read-Only Mode: Blocks all server modifications in both UI and Core engine, and defers auto-recovery.",
     "site_dlg.add_current_local_btn": "Add Current Local Folder",
-    "site_dlg.set_current_remote_btn": "Use Current Remote Path"
+    "site_dlg.set_current_remote_btn": "Use Current Remote Path",
+    "ui.session_pending_recovery_error": "⚠ Recovery Status Unavailable"
   }
 }

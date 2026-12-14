@@ -1611,6 +1611,7 @@ internal static class DesktopDialogs
             : theme.AccentDanger;
 
         var root = new DockPanel { Margin = new Thickness(14) };
+        IBrush headerFg = new SolidColorBrush(Color.Parse(ServerProtectionHelper.SelectReadableForegroundHex(accentHex)));
         var headerBanner = new Border
         {
             Background = accentBrush,
@@ -1620,7 +1621,7 @@ internal static class DesktopDialogs
             Child = new TextBlock
             {
                 Text = headerText,
-                Foreground = Brushes.White,
+                Foreground = headerFg,
                 FontWeight = FontWeight.Bold,
                 TextWrapping = TextWrapping.Wrap
             }
