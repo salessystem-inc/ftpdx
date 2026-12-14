@@ -8,7 +8,7 @@ namespace FTPDX;
 
 public class AppSettings
 {
-    public const int CurrentSettingsVersion = 3;
+    public const int CurrentSettingsVersion = 4;
 
     public int SettingsVersion { get; set; } = CurrentSettingsVersion;
     public string ThemeName { get; set; } = "Light";
@@ -65,62 +65,100 @@ public static class AppSettingsManager
         {
             if (!File.Exists(FilePath)) return new AppSettings();
             string json = ReadAllTextShared(FilePath);
-            var loaded = JsonSerializer.Deserialize<AppSettings>(json) ?? new AppSettings();
-
-            // v0.1.3以前（Dark既定）からの移行時は既定テーマをLightに更新
-            if (loaded.SettingsVersion < 2)
-            {
-                loaded.ThemeName = "Light";
-            }
-
-            // v0.4.x以前（抽出ON＋"data"既定）から移行時は、未変更の既定値ならOFF・空欄へ移行
-            if (loaded.SettingsVersion < 3)
-            {
-                if (loaded.EnableFolderFilter &&
-                    string.Equals(loaded.LastFilterFolders?.Trim(), "data", StringComparison.OrdinalIgnoreCase))
-                {
-                    loaded.EnableFolderFilter = false;
-                    loaded.LastFilterFolders = "";
-                }
-                loaded.SettingsVersion = AppSettings.CurrentSettingsVersion;
-            }
-
-            if (string.IsNullOrWhiteSpace(loaded.LanguageCode))
-            {
-                loaded.LanguageCode = "ja";
-            }
-            if (loaded.LastFilterFolders == null)
-            {
-                loaded.LastFilterFolders = "";
-            }
-            if (loaded.UploadBackupDir == null)
-            {
-                loaded.UploadBackupDir = "";
-            }
-            if (!Enum.IsDefined(typeof(RemoteOldFileArchiveMode), loaded.RemoteOldFileArchiveMode))
-            {
-                loaded.RemoteOldFileArchiveMode = RemoteOldFileArchiveMode.Off;
-            }
-            if (string.IsNullOrWhiteSpace(loaded.RemoteArchiveTrashDir))
-            {
-                loaded.RemoteArchiveTrashDir = FtpTransferEngine.DefaultRemoteArchiveTrashDir;
-            }
-            if (loaded.AcknowledgedRemoteArchiveTrashDir == null)
-            {
-                loaded.AcknowledgedRemoteArchiveTrashDir = "";
-            }
-            if (loaded.AcknowledgedRemoteArchiveScopes == null)
-            {
-                loaded.AcknowledgedRemoteArchiveScopes = new List<string>();
-            }
-            loaded.DefaultWorkers = Math.Clamp(loaded.DefaultWorkers <= 0 ? TransferConcurrencyPolicy.DefaultWorkers : loaded.DefaultWorkers, 1, TransferConcurrencyPolicy.MaxWorkersHttpCloud);
-            loaded.BottomPanelHeight = AppSettings.NormalizeBottomPanelHeight(loaded.BottomPanelHeight);
-            return loaded;
+            return DeserializeWithMigration(json);
         }
         catch
         {
             return new AppSettings();
         }
+    }
+
+    /// <summary>
+    /// P2-05 (v1.5.1): 設定 JSON のデシリアライズおよびバージョン間マイグレーション。
+    /// ・新規インストール (!File.Exists) では EnableAutoTurboConcurrency = true（既定 ON）。
+    /// ・v1.4.x 以前 (SettingsVersion &lt; 4 かつ EnableAutoTurboConcurrency 未記載) からのアップデート時は、
+    ///   既存ユーザーが意図的に調整していた手動並列数 (DefaultWorkers) を勝手に上書きしないよう
+    ///   EnableAutoTurboConcurrency = false を維持する。
+    /// </summary>
+    public static AppSettings DeserializeWithMigration(string json)
+    {
+        bool hasExplicitAutoTurbo = false;
+        bool hasExplicitSettingsVersion = false;
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            if (doc.RootElement.ValueKind == JsonValueKind.Object)
+            {
+                foreach (var prop in doc.RootElement.EnumerateObject())
+                {
+                    if (string.Equals(prop.Name, nameof(AppSettings.EnableAutoTurboConcurrency), StringComparison.OrdinalIgnoreCase))
+                        hasExplicitAutoTurbo = true;
+                    if (string.Equals(prop.Name, nameof(AppSettings.SettingsVersion), StringComparison.OrdinalIgnoreCase))
+                        hasExplicitSettingsVersion = true;
+                }
+            }
+        }
+        catch { }
+
+        var loaded = JsonSerializer.Deserialize<AppSettings>(json) ?? new AppSettings();
+
+        // v0.1.3以前（Dark既定）からの移行時は既定テーマをLightに更新
+        if (loaded.SettingsVersion < 2)
+        {
+            loaded.ThemeName = "Light";
+        }
+
+        // v0.4.x以前（抽出ON＋"data"既定）から移行時は、未変更の既定値ならOFF・空欄へ移行
+        if (loaded.SettingsVersion < 3)
+        {
+            if (loaded.EnableFolderFilter &&
+                string.Equals(loaded.LastFilterFolders?.Trim(), "data", StringComparison.OrdinalIgnoreCase))
+            {
+                loaded.EnableFolderFilter = false;
+                loaded.LastFilterFolders = "";
+            }
+        }
+
+        // P2-05 (v1.5.1): v1.4.x 以前からのアップデートで EnableAutoTurboConcurrency が未指定だった場合、
+        // 既存ユーザーの手動並列設定を壊さず維持する
+        if (!hasExplicitAutoTurbo && (!hasExplicitSettingsVersion || loaded.SettingsVersion < 4))
+        {
+            loaded.EnableAutoTurboConcurrency = false;
+        }
+
+        loaded.SettingsVersion = AppSettings.CurrentSettingsVersion;
+
+        if (string.IsNullOrWhiteSpace(loaded.LanguageCode))
+        {
+            loaded.LanguageCode = "ja";
+        }
+        if (loaded.LastFilterFolders == null)
+        {
+            loaded.LastFilterFolders = "";
+        }
+        if (loaded.UploadBackupDir == null)
+        {
+            loaded.UploadBackupDir = "";
+        }
+        if (!Enum.IsDefined(typeof(RemoteOldFileArchiveMode), loaded.RemoteOldFileArchiveMode))
+        {
+            loaded.RemoteOldFileArchiveMode = RemoteOldFileArchiveMode.Off;
+        }
+        if (string.IsNullOrWhiteSpace(loaded.RemoteArchiveTrashDir))
+        {
+            loaded.RemoteArchiveTrashDir = FtpTransferEngine.DefaultRemoteArchiveTrashDir;
+        }
+        if (loaded.AcknowledgedRemoteArchiveTrashDir == null)
+        {
+            loaded.AcknowledgedRemoteArchiveTrashDir = "";
+        }
+        if (loaded.AcknowledgedRemoteArchiveScopes == null)
+        {
+            loaded.AcknowledgedRemoteArchiveScopes = new List<string>();
+        }
+        loaded.DefaultWorkers = Math.Clamp(loaded.DefaultWorkers <= 0 ? TransferConcurrencyPolicy.DefaultWorkers : loaded.DefaultWorkers, 1, TransferConcurrencyPolicy.MaxWorkersHttpCloud);
+        loaded.BottomPanelHeight = AppSettings.NormalizeBottomPanelHeight(loaded.BottomPanelHeight);
+        return loaded;
     }
 
     public static void Save(AppSettings settings)

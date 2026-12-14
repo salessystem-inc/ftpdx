@@ -24,7 +24,7 @@ namespace FTPDX.Desktop;
 
 public sealed class MainWindow : Window
 {
-    private const string AppVersion = "1.5.0";
+    private const string AppVersion = "1.5.1";
 
     private readonly FtpTransferEngine _engine = new();
     private readonly AppSettings _settings;
@@ -401,6 +401,13 @@ public sealed class MainWindow : Window
         mCmd.Items.Add(MakeMenuItem("menu.cmd.remote_archive_settings", async () => await OpenRemoteArchiveSettingsAsync()));
         mCmd.Items.Add(MakeMenuItem("menu.cmd.remote_archive_open_trash", async () => await OpenRemoteArchiveTrashFolderAsync()));
         mCmd.Items.Add(MakeMenuItem("menu.cmd.pending_recovery", async () => await OpenPendingRecoveryAsync()));
+        mCmd.Items.Add(new Separator());
+        mCmd.Items.Add(MakeMenuItem("menu.cmd.reset_auto_turbo_cap", () =>
+        {
+            _engine.ResetLearnedConcurrencyCaps();
+            EnqueueLog("[⚡ Auto-Turbo] サーバー別の学習済み並列上限キャッシュをリセットしました。");
+            UpdateProgressText(T("status.auto_turbo_cap_reset"));
+        }));
 
         var mView = new MenuItem { Header = CleanMnemonic(T("menu.view")) };
         mView.Items.Add(MakeMenuItem("menu.view.refresh_all", async () => await RefreshAllAsync()));
@@ -461,7 +468,16 @@ public sealed class MainWindow : Window
         mCmd.Menu.Items.Add(iDl);
         mCmd.Menu.Items.Add(iPr);
         mCmd.Menu.Items.Add(new NativeMenuItemSeparator());
+        var iResetTurbo = new NativeMenuItem(CleanMnemonic(T("menu.cmd.reset_auto_turbo_cap")));
+        iResetTurbo.Click += (_, _) =>
+        {
+            _engine.ResetLearnedConcurrencyCaps();
+            EnqueueLog("[⚡ Auto-Turbo] サーバー別の学習済み並列上限キャッシュをリセットしました。");
+            UpdateProgressText(T("status.auto_turbo_cap_reset"));
+        };
         mCmd.Menu.Items.Add(iRec);
+        mCmd.Menu.Items.Add(new NativeMenuItemSeparator());
+        mCmd.Menu.Items.Add(iResetTurbo);
         nm.Items.Add(mCmd);
 
         NativeMenu.SetMenu(this, nm);

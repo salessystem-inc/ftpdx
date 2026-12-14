@@ -1,3 +1,21 @@
+## [v1.5.1] - 2026-12-14 (v1.5.0 徹底レビュー P2 全 5 件の完全修正: Auto-Turbo 稼働状態ベース縮退・全経路接続制限即時検知・学習済み上限活用＆TTL/手動リセット・前処理キャンセル回収・旧版設定マイグレーション ＋ README 全面刷新)
+
+### Fixed & Hardened (P2: 全 5 件完了)
+- **【P2-01】Auto-Turbo 縮退時に稼働中の正常ワーカーまで終了する不具合を解消 (`TransferPerformanceEngine.cs`, `FtpTransferEngine.cs`)**:
+  - 縮退判定をワーカー番号 (`workerIndex >= limit`) から **実稼働ワーカー集合 (`_activeWorkerIds` / `TryRetireIfExcessWorker`)** 基準へ刷新。初期接続失敗で欠番が生じても正常ワーカーが必要数だけ維持され、未処理ジョブを残さず完走（不足時の安全補充対応）。
+- **【P2-02】接続制限の即時検知・上限学習を初期接続・通常転送・事前バックアップ・最終リトライの全経路へ統一 (`FtpTransferEngine.cs`)**:
+  - `ConnectWorkerWithRetryCoreAsync()` で 1 回目の `421` / `429` / `MaxStartups` 接続制限を即座に通知し余剰リトライを打ち切る一方、通常の通信タイムアウト等では誤学習しないよう分離。
+  - `ExecuteWithRetryAsync()` で最終リトライ失敗時も接続制限を通知し、`BackupExistingRemoteFilesBeforeUploadAsync()` にも Auto-Turbo 制御と制限通知を統一適用。
+- **【P2-03】学習済み並列上限 (例: 12 並列) の範囲内加速を許可＋TTL 有効期限 (30 分) ＆GUI リセットメニュー追加 (`TransferPerformanceEngine.cs`, `MainForm.cs`, `MainWindow.cs`, `LocalizationManager.cs`, `lang/*.json`)**:
+  - `AutoTurboConcurrencyController.RecordSuccess()` で `_hasLearnedCap` による無条件停止を撤廃し、次回以降も 5 並列から学習済み上限（`_effectiveCeiling`）まで安全に自動加速（上限超過は禁止）。
+  - `LearnedSiteConcurrencyCache` へ既定 30 分の有効期限 (TTL) を追加し、3 OS のコマンドメニューに「⚡ Auto-Turbo 学習上限をリセット」を新設。
+- **【P2-04】親フォルダ事前スキャン・新規フォルダ事前作成中のキャンセルを `CanceledItems` 再試行リストへ確実に回収 (`FtpTransferEngine.cs`)**:
+  - 共通ヘルパー `BuildPreTransferCanceledResult()` を新設し、`UploadPathsAsync` / `ExecutePreparedJobsAsync` / `RetryFailedItemsAsync` / `ExecuteJobsAsync` すべての前処理キャンセルで既存バックアップや作成済みフォルダを破壊せず全未実行ジョブを再試行可能として返却。
+- **【P2-05】既存ユーザーの手動並列設定を保護する設定マイグレーション (`AppSettings.cs`)**:
+  - `SettingsVersion = 4` と `DeserializeWithMigration()` を導入。新規インストールは Auto-Turbo 既定 ON のまま、v1.4.x 以前からのアップデート時は既存ユーザーの手動 `DefaultWorkers` を勝手に Auto-Turbo へ切り替えず確実に維持。
+- **【ドキュメント刷新】GitHub トップ `README.md` / `README.en.md` を v1.5.1 の全最新機能（Auto-Turbo・16/32 並列・親フォルダキャッシュ＆事前作成・重要サーバー保護・差分比較・連動移動・UI/UX 刷新）へ全面更新**。
+- **【自動回帰テスト拡充】実マルチワーカープール結合テスト・接続制限即時検知＆最終試行通知・学習上限 12 加速＆TTL 失効・前処理キャンセル回収・v1.4.x アップグレード互換の 6 件の `[Fact]` テストを追加（計 633 実行ケース：3 OS Core 596 ケース ＋ Windows 37 ケース）**。
+
 ## [v1.5.0] - 2026-12-14 (最高速＆安全アップロード世代: Auto-Turbo 自動最適並列エンジン・親フォルダ一覧キャッシュ＆新規フォルダ事前一括作成・S3/WebDAV 32 並列開放＆11 以上高並列警告)
 
 ### Added & Performance (ファイル保全・安全性を一切犠牲にしない高速化アーキテクチャ)

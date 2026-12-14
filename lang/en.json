@@ -2,7 +2,7 @@
   "code": "en",
   "name": "English",
   "author": "salessystem-inc",
-  "version": "1.5.0",
+  "version": "1.5.1",
   "strings": {
     "app.title": "FTPDX {0} — Lightweight Resilient Parallel FTP/FTPS Client",
     "app.about_title": "About FTPDX",
@@ -664,6 +664,8 @@
     "warn.high_workers_http": "You are setting parallel workers to {0} (11 or higher).\n\nAmazon S3 / WebDAV supports up to 32 parallel transfers, though high concurrency may still trigger HTTP 429 rate limits or saturate bandwidth.\n\nContinue setting {0} workers?",
     "tip.workers_dynamic": "Parallel transfer workers (FTP/FTPS/SFTP: max 16; Amazon S3/WebDAV: max 32; 11+ requires caution for server limits)",
     "status.auto_turbo_active": "⚡ Auto-Turbo: {0}x",
-    "status.auto_turbo_learned": "⚡ Auto-Turbo: {0}x (Learned Cap)"
+    "status.auto_turbo_learned": "⚡ Auto-Turbo: {0}x (Learned Cap)",
+    "menu.cmd.reset_auto_turbo_cap": "⚡ Reset Auto-Turbo Learned Caps(&T)",
+    "status.auto_turbo_cap_reset": "Auto-Turbo learned per-server concurrency caps have been reset."
   }
 }

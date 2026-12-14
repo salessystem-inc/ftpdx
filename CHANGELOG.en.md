@@ -1,3 +1,14 @@
+## [v1.5.1] - 2026-12-14 (All 5 v1.5.0 Review P2 Fixes: Active-Worker Auto-Turbo Backoff, Unified Immediate Throttle Detection, Learned-Cap Ramp-Up + TTL/Menu Reset, Pre-Transfer Cancel Recovery, Upgrade Compatibility & README Refresh)
+
+### Fixed & Hardened
+- **[P2-01] Active-worker-based Auto-Turbo retirement (`TransferPerformanceEngine.cs`, `FtpTransferEngine.cs`)**: Replaced worker-index retirement with atomic active-worker tracking (`TryRetireIfExcessWorker`, `TryBeginWorkerConnect`, `ComputeWorkersToSpawn`) so failed early connects never cause healthy workers to retire down to 0 or leave orphaned jobs.
+- **[P2-02] Unified immediate throttle/connection-limit detection (`FtpTransferEngine.cs`)**: Updated `ConnectWorkerWithRetryCoreAsync`, `ExecuteWithRetryAsync` (including final retry attempts for 421/429/503), and `BackupExistingRemoteFilesBeforeUploadAsync` so real server limits trigger immediate backoff while plain transient timeouts do not falsely lower caps.
+- **[P2-03] Learned-cap ramp-up up to ceiling + 30-minute TTL + GUI reset menu (`TransferPerformanceEngine.cs`, `MainForm.cs`, `MainWindow.cs`, `LocalizationManager.cs`, `lang/*.json`)**: Allowed Auto-Turbo to ramp from 5 up to learned caps (e.g., 12) without ever exceeding them, added TTL expiry for recovery re-evaluation, and exposed **Reset Auto-Turbo Learned Caps** in the Command menu on all 3 OSes.
+- **[P2-04] Full cancellation recovery during PreScan & PreCreate (`FtpTransferEngine.cs`)**: Added `BuildPreTransferCanceledResult()` across `UploadPathsAsync`, `ExecutePreparedJobsAsync`, `RetryFailedItemsAsync`, and `ExecuteJobsAsync` so canceling during upfront scan/mkdir returns all pending jobs in `CanceledItems` without deleting backups or already-created folders.
+- **[P2-05] Upgrade-safe settings migration (`AppSettings.cs`)**: Bumped `CurrentSettingsVersion` to `4` and added `DeserializeWithMigration()` so upgrades from v1.4.x preserve existing users' manual `DefaultWorkers` (`EnableAutoTurboConcurrency = false`), while fresh installs default to Auto-Turbo ON.
+- **[Docs]** Updated GitHub top `README.md` and `README.en.md` to showcase v1.5.1 capabilities.
+- **[Tests]** Added 6 `[Fact]` tests including a real multi-worker pool integration test (633 total cases: 596 Core on 3 OSes + 37 Windows).
+
 ## [v1.5.0] - 2026-12-14 (High-Speed Safe Upload Architecture: Auto-Turbo Adaptive Concurrency, Batch Parent Listing Cache & Upfront Folder Pre-Creation, 32-Worker S3/WebDAV Support & 11+ Concurrency Warnings)
 
 ### Added & Performance (Zero Compromise on File Integrity & Atomic Safety)

@@ -696,6 +696,8 @@ public static class LocalizationManager
         ["tip.workers_dynamic"] = "同時転送ワーカー数（FTP/FTPS/SFTP: 最大 16、Amazon S3/WebDAV: 最大 32。11 以上はサーバー負荷・制限に注意）",
         ["status.auto_turbo_active"] = "⚡ Auto-Turbo: {0}並列",
         ["status.auto_turbo_learned"] = "⚡ Auto-Turbo: {0}並列 (上限学習済)",
+        ["menu.cmd.reset_auto_turbo_cap"] = "⚡ Auto-Turbo 学習上限をリセット(&T)",
+        ["status.auto_turbo_cap_reset"] = "Auto-Turbo のサーバー別学習済み並列上限をリセットしました。",
         ["ui.failed_badge_alert"] = "⚠ 失敗: {0:N0} 件",
         ["ui.unsaved_protection_tip"] = "環境・保護設定に未保存の変更があります。「保存」でブックマークへ保存してください。",
         ["ui.security_flag_cert"] = "⚠ 証明書検証スキップ",
@@ -1361,6 +1363,8 @@ public static class LocalizationManager
         ["tip.workers_dynamic"] = "Parallel transfer workers (FTP/FTPS/SFTP: max 16; Amazon S3/WebDAV: max 32; 11+ requires caution for server limits)",
         ["status.auto_turbo_active"] = "⚡ Auto-Turbo: {0}x",
         ["status.auto_turbo_learned"] = "⚡ Auto-Turbo: {0}x (Learned Cap)",
+        ["menu.cmd.reset_auto_turbo_cap"] = "⚡ Reset Auto-Turbo Learned Caps(&T)",
+        ["status.auto_turbo_cap_reset"] = "Auto-Turbo learned per-server concurrency caps have been reset.",
         ["ui.failed_badge_alert"] = "⚠ Failed: {0:N0}",
         ["ui.unsaved_protection_tip"] = "Site Env/Protection settings have unsaved changes. Click Save to persist to the bookmark.",
         ["ui.security_flag_cert"] = "⚠ Cert Check Disabled",
@@ -1654,7 +1658,7 @@ public static class LocalizationManager
             Code = "xx-XX",
             Name = "Your Language Name",
             Author = "Your Name",
-            Version = "1.5.0",
+            Version = "1.5.1",
             Strings = new Dictionary<string, string>(baseDict, StringComparer.Ordinal)
         };
 

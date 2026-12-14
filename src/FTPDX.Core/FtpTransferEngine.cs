@@ -11713,9 +11713,17 @@ public class FtpTransferEngine : IAsyncDisposable
             }
         }
 
-        var batchOptCtx = uniqueJobs.Count > 1
-            ? await PrepareUploadBatchOptimizationPreScanAsync(uniqueJobs, connInfoSnapshot, _negotiatedProfile, _establishedEncryptionMode, log, ct)
-            : null;
+        UploadBatchOptimizationContext? batchOptCtx;
+        try
+        {
+            batchOptCtx = uniqueJobs.Count > 1
+                ? await PrepareUploadBatchOptimizationPreScanAsync(uniqueJobs, connInfoSnapshot, _negotiatedProfile, _establishedEncryptionMode, log, ct)
+                : null;
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            return BuildPreTransferCanceledResult(uniqueJobs, scanErrors, backupSummary: null, "親フォルダ事前確認キャンセルにより未実行", siteKey, connInfoSnapshot, sessionId);
+        }
 
         UploadBackupSummary? backupSummary = null;
         if (backupConfig != null && uniqueJobs.Count > 0)
@@ -11787,9 +11795,17 @@ public class FtpTransferEngine : IAsyncDisposable
         SeparateCaseOnlyUploadCollisions(list, scanErrList, connInfoSnapshot.Encryption, BuildSiteKey(connInfoSnapshot), connInfoSnapshot, _activeSessionId, log);
 
         var uploadJobsForOpt = list.Where(j => j.IsUpload).ToList();
-        var batchOptCtx = uploadJobsForOpt.Count > 1
-            ? await PrepareUploadBatchOptimizationPreScanAsync(uploadJobsForOpt, connInfoSnapshot, _negotiatedProfile, _establishedEncryptionMode, log, ct)
-            : null;
+        UploadBatchOptimizationContext? batchOptCtx;
+        try
+        {
+            batchOptCtx = uploadJobsForOpt.Count > 1
+                ? await PrepareUploadBatchOptimizationPreScanAsync(uploadJobsForOpt, connInfoSnapshot, _negotiatedProfile, _establishedEncryptionMode, log, ct)
+                : null;
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            return BuildPreTransferCanceledResult(list, scanErrList, backupSummary: null, "親フォルダ事前確認キャンセルにより未実行", BuildSiteKey(connInfoSnapshot), connInfoSnapshot, _activeSessionId);
+        }
 
         UploadBackupSummary? backupSummary = null;
         if (backupConfig != null)
@@ -12161,9 +12177,17 @@ public class FtpTransferEngine : IAsyncDisposable
         finalJobs.AddRange(upJobs);
         finalJobs.AddRange(dlJobs);
 
-        var batchOptCtx = upJobs.Count > 1
-            ? await PrepareUploadBatchOptimizationPreScanAsync(upJobs, connInfoSnapshot, _negotiatedProfile, _establishedEncryptionMode, log, ct)
-            : null;
+        UploadBatchOptimizationContext? batchOptCtx;
+        try
+        {
+            batchOptCtx = upJobs.Count > 1
+                ? await PrepareUploadBatchOptimizationPreScanAsync(upJobs, connInfoSnapshot, _negotiatedProfile, _establishedEncryptionMode, log, ct)
+                : null;
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            return BuildPreTransferCanceledResult(finalJobs, scanErrors, backupSummary: null, "親フォルダ事前確認キャンセルにより未実行", activeSiteKey, connInfoSnapshot, _activeSessionId);
+        }
 
         UploadBackupSummary? backupSummary = null;
         if (backupConfig != null && upJobs.Count > 0)
@@ -13856,36 +13880,61 @@ public class FtpTransferEngine : IAsyncDisposable
         int failedCount = 0;
         long totalBytes = 0;
         int activeWorkers = 0;
+        int everConnectedBackupWorkers = 0;
         int authFailedFlag = 0;
         string? firstFailureReason = null;
 
+        string backupSiteKey = BuildSiteKey(connInfoSnapshot);
         int backupMaxCap = TransferConcurrencyPolicy.GetMaxWorkersForProtocol(connInfoSnapshot.Encryption);
-        int requestedBackupWorkers = enableAutoTurbo
-            ? (_learnedConcurrencyCache.TryGetLearnedCap(BuildSiteKey(connInfoSnapshot), out int lCap)
-                ? Math.Min(TransferConcurrencyPolicy.AutoTurboInitialWorkers, lCap)
-                : TransferConcurrencyPolicy.AutoTurboInitialWorkers)
-            : Math.Clamp(maxConcurrency, 1, backupMaxCap);
-        int workerCount = Math.Min(Math.Clamp(requestedBackupWorkers, 1, backupMaxCap), total);
+        int? backupLearnedCap = _learnedConcurrencyCache.TryGetLearnedCap(backupSiteKey, out int bCap) ? bCap : null;
+        AutoTurboConcurrencyController? backupTurbo = enableAutoTurbo
+            ? new AutoTurboConcurrencyController(connInfoSnapshot.Encryption, total, learnedSiteCap: backupLearnedCap)
+            : null;
+        int workerCount = backupTurbo != null
+            ? backupTurbo.CurrentLimit
+            : Math.Min(Math.Clamp(maxConcurrency, 1, backupMaxCap), total);
         using var backupCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+
+        void NotifyBackupThrottle(string reason)
+        {
+            if (backupTurbo == null) return;
+            int liveCount = backupTurbo.ActiveWorkerCount > 0 ? backupTurbo.ActiveWorkerCount : Volatile.Read(ref activeWorkers);
+            var (changed, prevLim, newSafe) = backupTurbo.RecordThrottleOrConnectionLimit(liveCount);
+            _learnedConcurrencyCache.RecordLearnedCap(backupSiteKey, newSafe);
+            if (changed)
+            {
+                log($"[⚡ Auto-Turbo バックアップ上限学習] {reason} を検知したため並列数を {prevLim} → {newSafe} へ即時減速しました。");
+            }
+        }
 
         var workers = Enumerable.Range(0, workerCount).Select(workerIdx => Task.Run(async () =>
         {
             IRemoteStorageClient? workerClient = null;
+            bool counted = false;
+            if (backupTurbo != null && !backupTurbo.TryBeginWorkerConnect(workerIdx)) return;
             try
             {
                 if (workerIdx > 0) await Task.Delay(workerIdx * 80, backupCts.Token);
 
-                workerClient = await ConnectWorkerWithRetryAsync(connInfoSnapshot, profileSnapshot, lockedEnc, workerIdx, log, backupCts.Token);
+                workerClient = await ConnectWorkerWithRetryAsync(
+                    connInfoSnapshot, profileSnapshot, lockedEnc, workerIdx, log, backupCts.Token,
+                    onThrottleDetected: NotifyBackupThrottle,
+                    shouldAbortOnThrottle: backupTurbo != null ? () => backupTurbo.ShouldAbortConnectingWorker(workerIdx) : null);
                 if (workerClient == null)
                 {
                     log($"[警告] バックアップ用ワーカー#{workerIdx + 1} の初期接続に失敗しました");
                     return;
                 }
 
+                backupTurbo?.MarkWorkerConnected(workerIdx);
                 Interlocked.Increment(ref activeWorkers);
+                Interlocked.Increment(ref everConnectedBackupWorkers);
+                counted = true;
 
-                await foreach (var target in channel.Reader.ReadAllAsync(backupCts.Token))
+                while (await channel.Reader.WaitToReadAsync(backupCts.Token))
                 {
+                    if (backupTurbo != null && backupTurbo.TryRetireIfExcessWorker(workerIdx)) break;
+                    if (!channel.Reader.TryRead(out var target)) continue;
                     await WaitIfGloballyThrottledAsync(backupCts.Token);
 
                     bool didBackup = false;
@@ -14007,7 +14056,8 @@ public class FtpTransferEngine : IAsyncDisposable
                         },
                         $"[Backup] {target.RemotePath}",
                         log,
-                        backupCts.Token);
+                        backupCts.Token,
+                        onThrottleDetected: NotifyBackupThrottle);
 
                     if (success)
                     {
@@ -14047,6 +14097,8 @@ public class FtpTransferEngine : IAsyncDisposable
             catch (OperationCanceledException) { }
             finally
             {
+                if (counted) Interlocked.Decrement(ref activeWorkers);
+                backupTurbo?.MarkWorkerExited(workerIdx);
                 if (workerClient != null)
                 {
                     try { await workerClient.DisposeAsync(); } catch { }
@@ -14106,7 +14158,7 @@ public class FtpTransferEngine : IAsyncDisposable
                 ManifestSyncRoot: manifestSyncRoot, UsedBackupLocalPaths: usedBackupPaths, DirectoryMapper: backupDirMapper);
         }
 
-        if (Volatile.Read(ref activeWorkers) == 0)
+        if (Volatile.Read(ref everConnectedBackupWorkers) == 0)
         {
             const string reason = "バックアップ用のサーバー接続を確立できなかったためアップロードを中止しました";
             log($"[バックアップ失敗・安全中断] {reason}");
@@ -17148,6 +17200,46 @@ public class FtpTransferEngine : IAsyncDisposable
         finally { if (mkdirClient != null) try { await mkdirClient.DisposeAsync(); } catch { } }
     }
 
+    internal static TransferResult BuildPreTransferCanceledResult(
+        IReadOnlyList<TransferJob> jobs,
+        IReadOnlyList<FailedTransferItem>? priorScanErrors,
+        UploadBackupSummary? backupSummary,
+        string cancelReason,
+        string siteKey,
+        FtpConnectionInfo connInfo,
+        string sessionId)
+    {
+        bool[] preCancelFlags = CaptureInitialNonOverwriteFlags(jobs);
+        var canceledAll = jobs.Select((j, idx) =>
+        {
+            var safeJob = (!j.IsUpload && preCancelFlags[idx] && !j.RequireNonOverwriteOnRetry)
+                ? j with { RequireNonOverwriteOnRetry = true }
+                : j;
+            return new FailedTransferItem(
+                safeJob,
+                cancelReason,
+                DateTime.Now,
+                siteKey,
+                connInfo.Host,
+                connInfo.Port,
+                connInfo.User,
+                sessionId,
+                IsCanceledIncomplete: true);
+        }).ToList();
+        var errs = priorScanErrors != null ? new List<FailedTransferItem>(priorScanErrors) : new List<FailedTransferItem>();
+        return new TransferResult(
+            Completed: 0,
+            Skipped: 0,
+            Failed: errs.Count,
+            WasCanceled: true,
+            AuthFailed: false,
+            Failures: errs,
+            BackupSummary: backupSummary,
+            CanceledCount: canceledAll.Count,
+            ScanErrorCount: errs.Count,
+            CanceledItems: canceledAll);
+    }
+
     private async Task<TransferResult> ExecuteJobsAsync(
         List<TransferJob> jobs,
         int maxConcurrency,
@@ -17221,10 +17313,22 @@ public class FtpTransferEngine : IAsyncDisposable
         var uploadJobsInBatch = jobs.Where(j => j.IsUpload).ToList();
         if (uploadJobsInBatch.Count > 1 && !connInfoSnapshot.Encryption.IsS3())
         {
-            uploadBatchOptCtx ??= await PrepareUploadBatchOptimizationPreScanAsync(uploadJobsInBatch, connInfoSnapshot, profileSnapshot, lockedEnc, log, ct);
-            if (uploadBatchOptCtx != null)
+            try
             {
-                await PreCreateMissingUploadDirectoriesAsync(uploadJobsInBatch, uploadBatchOptCtx, connInfoSnapshot, profileSnapshot, lockedEnc, log, ct);
+                uploadBatchOptCtx ??= await PrepareUploadBatchOptimizationPreScanAsync(uploadJobsInBatch, connInfoSnapshot, profileSnapshot, lockedEnc, log, ct);
+                if (uploadBatchOptCtx != null)
+                {
+                    await PreCreateMissingUploadDirectoriesAsync(uploadJobsInBatch, uploadBatchOptCtx, connInfoSnapshot, profileSnapshot, lockedEnc, log, ct);
+                }
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                int createdSoFar = uploadBatchOptCtx?.PreCreatedDirCount ?? 0;
+                if (createdSoFar > 0)
+                {
+                    log($"[キャンセル] フォルダ事前作成中にキャンセルされました（既に作成済みの {createdSoFar:N0} フォルダおよび既存ファイルは保護・維持されます）。");
+                }
+                return BuildPreTransferCanceledResult(jobs, null, backupSummary, "事前準備（親フォルダ確認・事前作成）キャンセルにより未実行", siteKey, connInfoSnapshot, sessionId);
             }
         }
 
@@ -17276,11 +17380,15 @@ public class FtpTransferEngine : IAsyncDisposable
         var workerPoolLock = new object();
         var workerTasks = new List<Task>();
         int spawnedWorkers = 0;
+        int replacementSpawns = 0;
+        const int maxReplacementSpawns = 8;
+        int remainingQueuedJobs = total;
 
         void NotifyAutoTurboThrottle(string reason)
         {
             if (turboController == null) return;
-            var (changed, prevLim, newSafe) = turboController.RecordThrottleOrConnectionLimit(Volatile.Read(ref activeWorkers));
+            int liveCount = turboController.ActiveWorkerCount > 0 ? turboController.ActiveWorkerCount : Volatile.Read(ref activeWorkers);
+            var (changed, prevLim, newSafe) = turboController.RecordThrottleOrConnectionLimit(liveCount);
             _learnedConcurrencyCache.RecordLearnedCap(siteKey, newSafe);
             if (changed)
             {
@@ -17296,24 +17404,42 @@ public class FtpTransferEngine : IAsyncDisposable
             try
             {
                 if (initialBatch && workerIdx > 0) await Task.Delay(workerIdx * 80, authErrorCts.Token);
-                if (turboController != null && turboController.ShouldWorkerRetire(workerIdx)) return;
 
-                workerClient = await ConnectWorkerWithRetryAsync(connInfoSnapshot, profileSnapshot, lockedEnc, workerIdx, log, authErrorCts.Token);
+                workerClient = await ConnectWorkerWithRetryAsync(
+                    connInfoSnapshot, profileSnapshot, lockedEnc, workerIdx, log, authErrorCts.Token,
+                    onThrottleDetected: NotifyAutoTurboThrottle,
+                    shouldAbortOnThrottle: turboController != null ? () => turboController.ShouldAbortConnectingWorker(workerIdx) : null);
                 if (workerClient == null)
                 {
                     log($"[警告] ワーカー#{workerIdx + 1} の初期接続に失敗したため縮退運転します");
-                    NotifyAutoTurboThrottle($"ワーカー#{workerIdx + 1} 初期接続制限");
+                    turboController?.MarkWorkerExited(workerIdx);
+                    if (turboController != null && !authErrorCts.IsCancellationRequested)
+                    {
+                        lock (workerPoolLock)
+                        {
+                            int need = turboController.ComputeWorkersToSpawn(Volatile.Read(ref remainingQueuedJobs));
+                            for (int r = 0; r < need && replacementSpawns < maxReplacementSpawns; r++)
+                            {
+                                replacementSpawns++;
+                                int replIdx = spawnedWorkers++;
+                                if (turboController.TryBeginWorkerConnect(replIdx))
+                                    workerTasks.Add(SpawnWorkerTask(replIdx, initialBatch: false));
+                            }
+                        }
+                    }
                     return;
                 }
 
+                turboController?.MarkWorkerConnected(workerIdx);
                 Interlocked.Increment(ref activeWorkers);
                 Interlocked.Increment(ref everConnectedWorkers);
                 countedActive = true;
 
                 while (await channel.Reader.WaitToReadAsync(authErrorCts.Token))
                 {
-                    if (turboController != null && turboController.ShouldWorkerRetire(workerIdx)) break;
+                    if (turboController != null && turboController.TryRetireIfExcessWorker(workerIdx)) break;
                     if (!channel.Reader.TryRead(out var item)) continue;
+                    Interlocked.Decrement(ref remainingQueuedJobs);
                     int jobIndex = item.Index;
                     var job = item.Job;
                     jobStates[jobIndex] = JobLifecycleState.InProgress;
@@ -17863,10 +17989,12 @@ public class FtpTransferEngine : IAsyncDisposable
                                 {
                                     lock (workerPoolLock)
                                     {
-                                        while (spawnedWorkers < newLim && !authErrorCts.IsCancellationRequested)
+                                        int toAdd = turboController.ComputeWorkersToSpawn(Volatile.Read(ref remainingQueuedJobs));
+                                        for (int a = 0; a < toAdd && !authErrorCts.IsCancellationRequested; a++)
                                         {
                                             int nextIdx = spawnedWorkers++;
-                                            workerTasks.Add(SpawnWorkerTask(nextIdx, initialBatch: false));
+                                            if (turboController.TryBeginWorkerConnect(nextIdx))
+                                                workerTasks.Add(SpawnWorkerTask(nextIdx, initialBatch: false));
                                         }
                                     }
                                     log($"[⚡ Auto-Turbo 加速] 安定転送を確認したため並列数を {newLim} 並列へ引き上げました。");
@@ -17913,6 +18041,7 @@ public class FtpTransferEngine : IAsyncDisposable
             finally
             {
                 if (countedActive) Interlocked.Decrement(ref activeWorkers);
+                turboController?.MarkWorkerExited(workerIdx);
                 if (workerClient != null)
                 {
                     try { await workerClient.DisposeAsync(); } catch { }
@@ -17925,6 +18054,7 @@ public class FtpTransferEngine : IAsyncDisposable
             for (int wi = 0; wi < initialWorkerCount; wi++)
             {
                 int idx = spawnedWorkers++;
+                if (turboController != null && !turboController.TryBeginWorkerConnect(idx)) break;
                 workerTasks.Add(SpawnWorkerTask(idx, initialBatch: true));
             }
         }
@@ -17982,41 +18112,81 @@ public class FtpTransferEngine : IAsyncDisposable
             CanceledItems: canceledItems);
     }
 
-    private static async Task<IRemoteStorageClient?> ConnectWorkerWithRetryAsync(
-        FtpConnectionInfo info,
-        FtpProfile? cachedProfile,
-        FtpEncryptionMode? lockedEncryptionMode,
+    internal static async Task<TClient?> ConnectWorkerWithRetryCoreAsync<TClient>(
         int workerIdx,
+        Func<int, CancellationToken, Task<TClient>> connectAttemptAsync,
         Action<string> log,
-        CancellationToken ct)
+        CancellationToken ct,
+        Action<string>? onThrottleDetected = null,
+        Func<bool>? shouldAbortOnThrottle = null,
+        int retryBaseDelayMs = 700) where TClient : class
     {
         for (int attempt = 0; attempt < 3; attempt++)
         {
-            IRemoteStorageClient? client = null;
             try
             {
-                client = CreateClient(info);
-                await ConnectClientAsync(client, info, attempt == 0 ? cachedProfile : null, ct, lockedEncryptionMode);
-                return client;
+                return await connectAttemptAsync(attempt, ct);
             }
-            catch (OperationCanceledException)
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
-                if (client != null) try { await client.DisposeAsync(); } catch { }
                 throw;
             }
             catch (Exception ex)
             {
-                if (client != null) try { await client.DisposeAsync(); } catch { }
+                bool isThrottle = TransferConcurrencyPolicy.IsThrottleOrConnectionLimitError(ex);
+                if (isThrottle)
+                {
+                    onThrottleDetected?.Invoke($"ワーカー#{workerIdx + 1} 接続制限 ({ex.Message})");
+                    if (shouldAbortOnThrottle?.Invoke() == true)
+                    {
+                        log($"[ワーカー#{workerIdx + 1}] 接続制限を即時検知したため追加接続を中止しました: {ex.Message}");
+                        return null;
+                    }
+                }
                 if (attempt == 2)
                 {
                     log($"[ワーカー#{workerIdx + 1}] 接続失敗: {ex.Message}");
                     return null;
                 }
-                await Task.Delay(700 * (attempt + 1), ct);
+                if (retryBaseDelayMs > 0)
+                {
+                    await Task.Delay(retryBaseDelayMs * (attempt + 1), ct);
+                }
             }
         }
         return null;
     }
+
+    private static Task<IRemoteStorageClient?> ConnectWorkerWithRetryAsync(
+        FtpConnectionInfo info,
+        FtpProfile? cachedProfile,
+        FtpEncryptionMode? lockedEncryptionMode,
+        int workerIdx,
+        Action<string> log,
+        CancellationToken ct,
+        Action<string>? onThrottleDetected = null,
+        Func<bool>? shouldAbortOnThrottle = null)
+        => ConnectWorkerWithRetryCoreAsync<IRemoteStorageClient>(
+            workerIdx,
+            async (attempt, token) =>
+            {
+                IRemoteStorageClient? client = null;
+                try
+                {
+                    client = CreateClient(info);
+                    await ConnectClientAsync(client, info, attempt == 0 ? cachedProfile : null, token, lockedEncryptionMode);
+                    return client;
+                }
+                catch
+                {
+                    if (client != null) try { await client.DisposeAsync(); } catch { }
+                    throw;
+                }
+            },
+            log,
+            ct,
+            onThrottleDetected,
+            shouldAbortOnThrottle);
 
     private async Task WaitIfGloballyThrottledAsync(CancellationToken ct)
     {
@@ -18075,14 +18245,17 @@ public class FtpTransferEngine : IAsyncDisposable
                 if (remoteRejEx != null)
                 {
                     string sc = (remoteRejEx.StatusCode ?? "").Trim();
-                    if (sc is "429" or "503" && attempt < maxRetries)
+                    if (sc is "429" or "503")
                     {
                         onThrottleDetected?.Invoke($"HTTP {sc} レート制限");
-                        int rateDelay = 1500 * (1 << attempt) + Random.Shared.Next(150, 600);
-                        TriggerGlobalThrottle(Math.Min(rateDelay, 8000));
-                        log($"[HTTP {sc} レート制限・スロットリング] {targetName} ({rateDelay}ms待機)");
-                        await Task.Delay(rateDelay, ct);
-                        continue;
+                        if (attempt < maxRetries)
+                        {
+                            int rateDelay = 1500 * (1 << attempt) + Random.Shared.Next(150, 600);
+                            TriggerGlobalThrottle(Math.Min(rateDelay, 8000));
+                            log($"[HTTP {sc} レート制限・スロットリング] {targetName} ({rateDelay}ms待機)");
+                            await Task.Delay(rateDelay, ct);
+                            continue;
+                        }
                     }
                     log($"[失敗・サーバー拒否 ({remoteRejEx.StatusCode})] {targetName}: {remoteRejEx.Message}");
                     return (false, remoteRejEx.Message, false);
@@ -18117,6 +18290,10 @@ public class FtpTransferEngine : IAsyncDisposable
 
                 if (attempt == maxRetries)
                 {
+                    if (code == "421" || TransferConcurrencyPolicy.IsThrottleOrConnectionLimitError(ex))
+                    {
+                        onThrottleDetected?.Invoke(code == "421" ? "FTP 421 接続制限 (最終試行)" : "接続数・レート制限 (最終試行)");
+                    }
                     log($"[失敗] {targetName}: {lastError}");
                     return (false, lastError, false);
                 }

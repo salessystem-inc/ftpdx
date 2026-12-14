@@ -14606,8 +14606,11 @@ public sealed class PlatformServicesTests : IDisposable
         Assert.Equal(6, newSafe);
         Assert.True(ftpTurbo.HasLearnedCap);
         Assert.Equal(6, ftpTurbo.EffectiveCeiling);
-        Assert.True(ftpTurbo.ShouldWorkerRetire(6));
-        Assert.False(ftpTurbo.ShouldWorkerRetire(5));
+        // P2-01 (v1.5.1): Verify active-worker-based retirement (register 7 active workers -> only 1 retires to reach limit 6!)
+        for (int w = 0; w < 7; w++) ftpTurbo.MarkWorkerConnected(w);
+        Assert.True(ftpTurbo.TryRetireIfExcessWorker(6));
+        Assert.False(ftpTurbo.TryRetireIfExcessWorker(5));
+        Assert.Equal(6, ftpTurbo.ActiveWorkerCount);
 
         for (int i = 0; i < 20; i++)
         {
@@ -14739,6 +14742,233 @@ public sealed class PlatformServicesTests : IDisposable
             autoTurboEnabled: false, selectedEncryption: EncryptionOption.ExplicitFtps);
         Assert.True(warnHighFtp);
         Assert.Contains("12", highFtp);
+    }
+
+    [Fact]
+    public async Task AutoTurboWorkerPool_KeepsHealthyWorkersAliveWhenEarlyWorkersFailToConnectAndLimitShrinks()
+    {
+        // P2-01 (v1.5.1): Real multi-worker pool integration test!
+        // Workers #0 & #1 fail to connect; #2, #3, #4 connect (3 active).
+        // Throttle shrinks limit from 5 -> 2.
+        // Old index-based retirement retired ALL #2, #3, #4 (leaving 0 workers & orphaned jobs!).
+        // New active-worker-based retirement MUST retire ONLY 1 excess worker, keeping 2 healthy workers to finish 100% of 20 jobs!
+        var controller = new AutoTurboConcurrencyController(
+            EncryptionOption.ExplicitFtps, totalJobs: 20,
+            initialWorkersOverride: 5,
+            minRampIntervalOverride: TimeSpan.FromMinutes(10));
+
+        var jobs = Enumerable.Range(1, 20).ToList();
+        int throttleTriggered = 0;
+        var (completed, maxActive, _) = await AutoTurboConcurrencyController.RunElasticWorkerPoolCoreAsync(
+            jobs,
+            controller,
+            connectWorkerAsync: async (wid, tok) =>
+            {
+                await Task.Delay(10, tok);
+                if (wid == 0 || wid == 1) return false; // First two workers fail to connect (gap in IDs!)
+                return true;
+            },
+            processJobAsync: async (wid, job, tok) =>
+            {
+                await Task.Delay(8, tok);
+                if (Interlocked.Exchange(ref throttleTriggered, 1) == 0)
+                {
+                    // Shrink limit from 5 down to 2 while #2, #3, #4 are active!
+                    controller.RecordThrottleOrConnectionLimit(activeWorkerCountHint: 3);
+                }
+                return true;
+            },
+            CancellationToken.None,
+            maxReplacementSpawns: 0);
+
+        Assert.Equal(20, completed);
+        Assert.Equal(2, controller.CurrentLimit);
+        Assert.True(maxActive >= 2);
+    }
+
+    [Fact]
+    public async Task ConnectWorkerWithRetryCore_DetectsConnectionLimitImmediatelyOnAttempt0AndIgnoresPlainTransientTimeout()
+    {
+        // P2-02 (v1.5.1):
+        // 1) Attempt 0 hits "421 Too many connections" -> onThrottleDetected fires IMMEDIATELY on attempt 0
+        //    and shouldAbortOnThrottle()==true stops hammering the server (1 attempt total, NOT 3!).
+        int attempts421 = 0;
+        int throttleCalls = 0;
+        var c1 = await FtpTransferEngine.ConnectWorkerWithRetryCoreAsync<object>(
+            workerIdx: 4,
+            connectAttemptAsync: (_, _) =>
+            {
+                attempts421++;
+                throw new RemoteProtocolRejectionException("421", "421 Too many connections from this IP");
+            },
+            log: _ => { },
+            CancellationToken.None,
+            onThrottleDetected: _ => throttleCalls++,
+            shouldAbortOnThrottle: () => true,
+            retryBaseDelayMs: 0);
+        Assert.Null(c1);
+        Assert.Equal(1, attempts421);
+        Assert.Equal(1, throttleCalls);
+
+        // 2) Plain network DNS/timeout failure (NOT a connection limit) -> MUST NOT trigger false throttle learning!
+        int attemptsNet = 0;
+        int throttleCallsNet = 0;
+        var c2 = await FtpTransferEngine.ConnectWorkerWithRetryCoreAsync<object>(
+            workerIdx: 2,
+            connectAttemptAsync: (_, _) =>
+            {
+                attemptsNet++;
+                throw new TimeoutException("Temporary socket read timeout");
+            },
+            log: _ => { },
+            CancellationToken.None,
+            onThrottleDetected: _ => throttleCallsNet++,
+            shouldAbortOnThrottle: () => true,
+            retryBaseDelayMs: 0);
+        Assert.Null(c2);
+        Assert.Equal(3, attemptsNet);
+        Assert.Equal(0, throttleCallsNet);
+    }
+
+    [Fact]
+    public async Task ExecuteWithRetryAsync_NotifiesThrottleEvenOnFinalRetryAttemptForHttp429()
+    {
+        // P2-02 (v1.5.1): Even when HTTP 429 fails on the final retry, onThrottleDetected MUST still be invoked!
+        await using var engine = new FtpTransferEngine();
+        int throttleHits = 0;
+        int attempts = 0;
+        using var cts = new CancellationTokenSource();
+        var (ok, err, isAuth) = await engine.ExecuteWithRetryAsync(
+            action: _ =>
+            {
+                attempts++;
+                if (attempts >= 2)
+                {
+                    // Cancel after verifying throttle hit on attempt 1 so test stays fast (< 2s)
+                    cts.Cancel();
+                }
+                throw new RemoteProtocolRejectionException("429", "429 Too Many Requests");
+            },
+            reconnect: _ => Task.CompletedTask,
+            targetName: "/bucket/obj.bin",
+            log: _ => { },
+            ct: cts.Token,
+            onThrottleDetected: _ => throttleHits++);
+
+        Assert.False(ok);
+        Assert.False(isAuth);
+        Assert.True(throttleHits >= 1);
+    }
+
+    [Fact]
+    public void AutoTurboAndLearnedCache_RampsUpToLearnedCap12AndExpiresStaleCapsAfterTtl()
+    {
+        // P2-03 (v1.5.1):
+        // 1) Learned cap = 12 -> next run starts safely at 5, ramps 5 -> 6 -> ... -> 12, and NEVER exceeds 12!
+        DateTime fakeNow = new DateTime(2026, 12, 14, 22, 0, 0, DateTimeKind.Utc);
+        var turbo = new AutoTurboConcurrencyController(
+            EncryptionOption.ExplicitFtps, totalJobs: 300,
+            learnedSiteCap: 12,
+            minRampIntervalOverride: TimeSpan.Zero,
+            utcNowProvider: () => fakeNow);
+
+        Assert.Equal(5, turbo.CurrentLimit);
+        Assert.Equal(12, turbo.EffectiveCeiling);
+        Assert.True(turbo.HasLearnedCap);
+
+        for (int i = 0; i < 60; i++)
+        {
+            fakeNow = fakeNow.AddSeconds(1);
+            turbo.RecordSuccess();
+        }
+        Assert.Equal(12, turbo.CurrentLimit);
+        Assert.Equal(12, turbo.PeakLimitReached);
+
+        // Additional successes MUST NOT exceed learned cap 12
+        for (int i = 0; i < 20; i++)
+        {
+            fakeNow = fakeNow.AddSeconds(1);
+            Assert.False(turbo.RecordSuccess().Increased);
+        }
+        Assert.Equal(12, turbo.CurrentLimit);
+
+        // 2) LearnedSiteConcurrencyCache expires entries after TTL so server recovery can be re-evaluated!
+        var cache = new LearnedSiteConcurrencyCache(ttl: TimeSpan.FromMinutes(30), utcNowProvider: () => fakeNow);
+        cache.RecordLearnedCap("ftp://server:21|u", 8);
+        Assert.True(cache.TryGetLearnedCap("ftp://server:21|u", out int activeCap));
+        Assert.Equal(8, activeCap);
+
+        fakeNow = fakeNow.AddMinutes(31);
+        Assert.False(cache.TryGetLearnedCap("ftp://server:21|u", out _));
+    }
+
+    [Fact]
+    public void FtpTransferEngine_BuildPreTransferCanceledResultPreservesAllJobsForRetryAndBackupSummary()
+    {
+        // P2-04 (v1.5.1): Canceling during PreScan or PreCreate MUST return WasCanceled=true with 100% of jobs in CanceledItems!
+        var conn = new FtpConnectionInfo("example.com", 21, "user", "pw", EncryptionOption.ExplicitFtps);
+        var jobs = new List<TransferJob>
+        {
+            new("/httpdocs/a.html", Path.Combine(_tempRoot, "a.html"), 128, true, TransferJobKind.FileTransfer),
+            new("/httpdocs/sub/b.html", Path.Combine(_tempRoot, "b.html"), 256, true, TransferJobKind.FileTransfer)
+        };
+        var backupSnap = new UploadBackupSummary(true, Path.Combine(_tempRoot, "bk"), 2, 1, 1, 0, 128, false, false, false, "");
+
+        var res = FtpTransferEngine.BuildPreTransferCanceledResult(
+            jobs,
+            priorScanErrors: null,
+            backupSummary: backupSnap,
+            cancelReason: "親フォルダ事前確認キャンセルにより未実行",
+            siteKey: "ftp://example.com:21|user",
+            connInfo: conn,
+            sessionId: "sess-151");
+
+        Assert.True(res.WasCanceled);
+        Assert.False(res.AuthFailed);
+        Assert.Equal(2, res.CanceledCount);
+        Assert.Equal(2, res.CanceledItems.Count);
+        Assert.All(res.CanceledItems, ci => Assert.True(ci.IsCanceledIncomplete));
+        Assert.Same(backupSnap, res.BackupSummary);
+    }
+
+    [Fact]
+    public void AppSettings_UpgradeFromV14PreservesManualWorkersWhileFreshInstallEnablesAutoTurbo()
+    {
+        // P2-05 (v1.5.1):
+        // 1) Fresh install defaults to SettingsVersion=4, DefaultWorkers=5, EnableAutoTurboConcurrency=true
+        var fresh = new AppSettings();
+        Assert.Equal(4, fresh.SettingsVersion);
+        Assert.Equal(5, fresh.DefaultWorkers);
+        Assert.True(fresh.EnableAutoTurboConcurrency);
+
+        // 2) Existing v1.4.x user with manual DefaultWorkers=3 (no EnableAutoTurboConcurrency in JSON)
+        //    MUST keep EnableAutoTurboConcurrency=false and DefaultWorkers=3 after upgrade!
+        const string legacyV14Json = """
+        {
+          "SettingsVersion": 3,
+          "ThemeName": "Dark",
+          "LanguageCode": "ja",
+          "DefaultWorkers": 3,
+          "BottomPanelHeight": 240
+        }
+        """;
+        var migrated = AppSettingsManager.DeserializeWithMigration(legacyV14Json);
+        Assert.Equal(4, migrated.SettingsVersion);
+        Assert.Equal(3, migrated.DefaultWorkers);
+        Assert.False(migrated.EnableAutoTurboConcurrency);
+        Assert.Equal(240, migrated.BottomPanelHeight);
+
+        // 3) Explicit v1.5.x JSON with EnableAutoTurboConcurrency=true preserves true!
+        const string explicitV15Json = """
+        {
+          "SettingsVersion": 4,
+          "DefaultWorkers": 5,
+          "EnableAutoTurboConcurrency": true
+        }
+        """;
+        var explicitLoaded = AppSettingsManager.DeserializeWithMigration(explicitV15Json);
+        Assert.True(explicitLoaded.EnableAutoTurboConcurrency);
+        Assert.Equal(5, explicitLoaded.DefaultWorkers);
     }
 }
 

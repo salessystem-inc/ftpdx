@@ -15,7 +15,7 @@ namespace FTPDX;
 
 public class MainForm : Form
 {
-    private const string AppVersion = "v1.5.0";
+    private const string AppVersion = "v1.5.1";
 
     private readonly FtpTransferEngine _engine = new();
     private CancellationTokenSource? _transferCts;
@@ -114,6 +114,7 @@ public class MainForm : Form
     private ToolStripMenuItem _miCmdRemoteArchiveSettings = null!;
     private ToolStripMenuItem _miCmdOpenRemoteTrash = null!;
     private ToolStripMenuItem _miCmdPendingRecovery = null!;
+    private ToolStripMenuItem _miCmdResetAutoTurboCap = null!;
 
     private ToolStripMenuItem _miView = null!;
     private ToolStripMenuItem _miViewRefreshAll = null!;
@@ -597,6 +598,12 @@ public class MainForm : Form
         _miCmdRemoteArchiveSettings = new ToolStripMenuItem("", null, (_, _) => ShowRemoteArchiveSettingsDialog());
         _miCmdOpenRemoteTrash = new ToolStripMenuItem("", null, async (_, _) => await OpenRemoteArchiveTrashDirAsync());
         _miCmdPendingRecovery = new ToolStripMenuItem("", null, async (_, _) => await ShowPendingRecoveryDialogAsync());
+        _miCmdResetAutoTurboCap = new ToolStripMenuItem("", null, (_, _) =>
+        {
+            _engine.ResetLearnedConcurrencyCaps();
+            EnqueueLog("[⚡ Auto-Turbo] サーバー別の学習済み並列上限キャッシュをリセットしました。");
+            _lblStatus.Text = T("status.auto_turbo_cap_reset");
+        });
 
         _miCmd.DropDownItems.AddRange(new ToolStripItem[]
         {
@@ -612,7 +619,9 @@ public class MainForm : Form
             _miCmdRemoteArchiveSettings,
             _miCmdOpenRemoteTrash,
             new ToolStripSeparator(),
-            _miCmdPendingRecovery
+            _miCmdPendingRecovery,
+            new ToolStripSeparator(),
+            _miCmdResetAutoTurboCap
         });
 
         _miView = new ToolStripMenuItem();
@@ -1293,6 +1302,7 @@ public class MainForm : Form
         _miCmdRemoteArchiveSettings.Text = T("menu.cmd.remote_archive_settings");
         _miCmdOpenRemoteTrash.Text = T("menu.cmd.remote_archive_open_trash");
         _miCmdPendingRecovery.Text = T("menu.cmd.pending_recovery");
+        _miCmdResetAutoTurboCap.Text = T("menu.cmd.reset_auto_turbo_cap");
 
         _miView.Text = T("menu.view");
         _miViewRefreshAll.Text = T("menu.view.refresh_all");

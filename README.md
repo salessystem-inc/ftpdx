@@ -12,9 +12,10 @@
 [![Protocols](https://img.shields.io/badge/Protocols-FTP%20%7C%20FTPS%20%7C%20SFTP%20%7C%20WebDAV%20%7C%20S3-0EA5E9)]()
 [![Website](https://img.shields.io/badge/Website-ftpdx.jp-10B981)](https://ftpdx.jp/)
 
-**軽量・落ちない・切れない** を追求したクロスプラットフォーム並列ファイル転送クライアント（**Windows / macOS / Linux** 対応・**FTP / FTPS / SFTP / WebDAV / Amazon S3** 対応・C# / .NET 10 LTS）。
+**大量ファイルを、もっと速く、もっと安全に。**  
+接続先に応じて並列数を自動最適化する **Auto-Turbo** と、上書き前の **自動バックアップ＆重要サーバー保護** を両立した、クロスプラットフォーム並列ファイル転送クライアント（**Windows / macOS / Linux** 対応・**FTP / FTPS / SFTP / WebDAV / Amazon S3** 対応・C# / .NET 10 LTS）。
 
-- **Version**: `v1.5.0`
+- **Version**: `v1.5.1`
 - **Author**: [`salessystem-inc`](https://github.com/salessystem-inc)
 - **公式サイト (Official Website)**: https://ftpdx.jp/
 - **Repository**: https://github.com/salessystem-inc/ftpdx
@@ -30,21 +31,20 @@
 
 ---
 
-## 主な機能（v1.5.0 最新版）
+## 主な機能（v1.5.1 最新版）
 
 | 機能 | 概要 |
 |---|---|
-| **5 プロトコル統合対応** | **FTP（平文）**・**FTPS（自動判別 / Explicit / Implicit、TLS 1.2/1.3 強制・ポート 990 補助）**・**SFTP（SSH.NET・ホスト鍵指紋確認・秘密鍵認証）**・**WebDAV（HTTP/HTTPS・ベースパス指定）**・**Amazon S3（署名付き API・リージョン・Path-Style・セッショントークン・未対応キー保護）** を単一 UI で切り替え利用可能。 |
-| **3 OS クロスプラットフォーム** | 共通コア `FTPDX.Core`（.NET 10 LTS）上に、**Windows 10/11** は高 DPI ネイティブ WinForms、**macOS 14 (Sonoma) 以降（Apple Silicon / Intel）**・**Linux (x64)** は Avalonia UI 11.3.23 で実装。 |
-| **高速並列ワーカープール＆切れない接続** | 1〜16 並列で接続と交渉済みプロファイルを使い回すチャネル型ワーカープール。30 秒ごとの Keep-Alive（`NOOP`）と TCP ハーフオープン切断検知時の自動強制再接続を搭載。 |
-| **アップロード前自動バックアップ（ローカル退避）** | 事前にローカル保存先を指定しておくと、アップロード直前にサーバー側の既存ファイルだけを並列退避（`保存先\サイト名\日時\リモート構造`）。保存先未設定・退避失敗・容量不足時は上書きせずに安全中断。ブックマーク個別設定にも対応。 |
-| **サーバー側旧ファイル自動退避＆復旧ジャーナル** | 上書き前にサーバー側で既存ファイルを自動退避（**インプレース改名退避**／**指定ゴミ箱フォルダ移動**）。サイト別セキュリティ確認ダイアログと **復旧ジャーナル** により、異常終了後のロールバックや保留復旧も UI から安全に実行可能。 |
-| **高耐久リトライ＆安全保存・衝突回避** | エラーコード別の指数バックオフ＋ジッター、`421` 動的スロットリング、専用 `.ftpdxtmp` アトミック保存、同サイズ差分スキップ、所有権マップによる既存ファイル保護＆衝突分離、大小文字違いファイルの送信先衝突ブロック（S3 除く）、失敗ファイル一括再試行を搭載。 |
-| **誤操作防止＆FFFTP ライク 2 ペイン UI** | 左チェックで UP のみ有効・右チェックで DL のみ有効の排他制御、最上位階層ベースの **転送プレビュー**（確認時と実行時の接続セッション／フォルダ厳密照合付き）、FFFTP 互換の **アップロード上書き確認**（「今後確認なしで上書きする」＋メニューからの再有効化トグル）、リモート変更・復旧中の終了ガード、ドラッグ＆ドロップ対応、太陽／月アイコンでのライト／ダーク切替。 |
-| **特定フォルダ一括抽出 DL** | 既定は全件転送の汎用設計。抽出 ON 時は `/` などファイル名に使えない記号で複数フォルダを指定可能（例: `data/images`）。探索リトライ＆循環保護付き。 |
-| **OS ネイティブ暗号化ブックマーク＆前方一致検索** | **Windows DPAPI**、**macOS Keychain（`Security.framework` ネイティブ API 直接連携）**、**Linux Secret Service（`libsecret`・非破壊 `key_id` 管理＋ヘッドレス 0600 鍵ファイルフォールバック）** と AES-256-GCM（鍵 ID 紐付け・旧版安全移行）で認証情報を保護。大量ブックマークの前方一致検索（`Ctrl+B` / `Cmd+B`）、初期リモートフォルダ復元にも対応。 |
-| **FFFTP 互換 INI 移行＆多言語 JSON 追加** | FFFTP の INI 設定ファイル（`ffftp.ini`）からのインポート／エクスポートに対応（マスターパスワード再入力キャンセル時の安全確認付き）。上部メニューの **地球アイコン** から日本語／English を即時切替、外部 JSON 言語ファイルの追加にも対応。 |
-| **3 OS 自動テスト＆配布・署名パイプライン** | Windows・macOS・Ubuntu で計 **627 件の自動回帰テスト**（Ubuntu 日本語ロケール＋実 Secret Service 結合テスト含む）と NuGet 高重大度脆弱性監査（`NU1903`/`NU1904` ブロック）を毎ビルド実行。Windows（Azure Artifact Signing OIDC）・macOS（Developer ID 署名・公証）パイプライン内蔵。 |
+| **⚡ Auto-Turbo（自動最適並列）＆プロトコル別最大並列** | 安全な **5 並列** から開始し、エラーなく転送が続けば段階的に自動加速（**FTP / FTPS / SFTP: 最大 16 並列**、HTTP 並列に強い **Amazon S3 / WebDAV: 最大 32 並列**）。`421` / `429` / `503`・接続制限を検知した瞬間にサーバー別の安全上限を自動学習して減速（TTL 有効期限付き・メニューから手動リセット可）。手動設定で 11 以上にする際の警告や、既存ユーザーの手動並列設定を維持する安全なアップグレード移行にも対応。 |
+| **大量小ファイルの高速化（親フォルダキャッシュ＆事前一括作成）** | アップロード開始時に親フォルダ一覧を浅い順で 1 回事前キャッシュし、未作成の新規フォルダを事前一括作成することで、`MLST` / `LIST` / `SIZE` の重複往復を大幅削減。既存ファイル・同名ディレクトリ・シンボリックリンク・大小文字衝突・可視性未確認ドットファイルはキャッシュ省略せず、コミット直前のライブ検証とファイル保全を 100% 維持。 |
+| **5 プロトコル統合対応** | **FTP（平文）**・**FTPS（自動判別 / Explicit / Implicit、TLS 1.2/1.3 強制・ポート 990 補助・ProFTPD 空フォルダ応答対応）**・**SFTP（SSH.NET・ホスト鍵指紋確認・秘密鍵認証）**・**WebDAV（HTTP/HTTPS・ベースパス指定）**・**Amazon S3（署名付き API・リージョン・Path-Style・セッショントークン・大文字小文字区別比較）** を単一 UI で切り替え利用可能。 |
+| **重要サーバー保護（環境区分・読み取り専用・作業フォルダ制限）** | ブックマークごとに **本番 / ステージング / 検証 / 開発** の環境区分・カスタムカラー帯（WCAG 4.5:1 以上コントラスト保証）・**読み取り専用モード**・**上書き時バックアップ必須**・**確認強化ダイアログ**・**ローカル／リモート作業フォルダ制限** を 4 タブ画面で設定可能。接続先ストリップと未解決復旧バッジで安全状態を常時可視化。 |
+| **ディレクトリ差分ハイライト比較＆左右フォルダ連動移動** | 左右ペインのファイル差分（新規・更新・サイズ差・比較不可）を色分けハイライト表示＆フィルタ抽出。さらに **左右フォルダ連動移動（Synchronized Browsing）** により片方の移動に追従して反対側も自動移動。 |
+| **アップロード前自動バックアップ＆サーバー側退避・復旧ジャーナル** | 上書き直前にサーバー側の既存ファイルをローカルへ自動並列退避（`manifest.json` 整合検証付き）＋サーバー側での旧ファイル自動退避（インプレース改名／退避フォルダ移動）。**復旧ジャーナル** と専用 UI により異常終了後のロールバック・保留復旧も安全に実行可能。 |
+| **高耐久リトライ・切れない接続＆失敗リスト詳細** | 30 秒ごとの Keep-Alive（`NOOP`）＋自動強制再接続、エラーコード別指数バックオフ＋ジッター、専用 `.ftpdxtmp` アトミック保存、同サイズ差分スキップ、所有権マップ保護、**キャンセル時の一括再試行回収**、自動列幅調整（手動幅保持対応）・全文ツールチップ・ダブルクリック詳細コピー付きの失敗リストを搭載。 |
+| **洗礼された FFFTP ライク 2 ペイン UI（3 OS 共通）** | 共通コア `FTPDX.Core`（.NET 10 LTS）上に **Windows 10/11** は高 DPI ネイティブ WinForms、**macOS 14+（Apple Silicon / Intel）**・**Linux (x64)** は Avalonia UI 11.3.23 で実装。折りたたみ可能な転送設定（要約表示付き）と下部ログ領域（高さ復元・高 DPI 対応）、最上位階層ベースの **転送プレビュー**、ドラッグ＆ドロップ、ライト／ダーク切替を完備。 |
+| **OS ネイティブ暗号化ブックマーク＆FFFTP INI 移行** | **Windows DPAPI**・**macOS Keychain**・**Linux Secret Service (`libsecret`)** ＋ AES-256-GCM で認証情報を安全保管。前方一致検索（`Ctrl+B` / `Cmd+B`）、FFFTP INI（`ffftp.ini`）入出力、日本語／English 即時切替＆外部 JSON 言語追加に対応。 |
+| **3 OS 自動回帰テスト＆配布パイプライン** | Windows・macOS・Ubuntu で計 **633 件の自動回帰テスト**（Core 596 件 × 3 OS ＋ Linux 実 Secret Service 結合 2 件 ＋ Windows 固有 37 件）と NuGet 脆弱性監査（`NU1903`/`NU1904`）を毎ビルド実行。 |
 
 ---
 
@@ -77,7 +77,7 @@
 2. `build.bat`（または `build_installer.bat`）をダブルクリックします（`.NET` 未導入の別 PC 向け完全単体版は `build_standalone.bat`）。
    - 実行 OS のアーキテクチャ（`x64` / `arm64` / `x86`）を自動判別し、.NET 10 SDK が未導入なら自動でインストールしたうえで、**ポータブル版 EXE とインストールセットアップ EXE の両方**を自動生成します。
 3. 用途に合わせて起動します:
-   - **インストールして使う場合**: `dist-installer\FTPDX_Setup_v1.5.0.exe`（完全単体版は `dist-installer-standalone\FTPDX_Setup_v1.5.0_standalone.exe`）
+   - **インストールして使う場合**: `dist-installer\FTPDX_Setup_v1.5.1.exe`（完全単体版は `dist-installer-standalone\FTPDX_Setup_v1.5.1_standalone.exe`）
    - **ポータブル起動する場合**: `dist\FTPDX.exe`（完全単体版は `dist-standalone\FTPDX.exe`）
 
 ### macOS / Linux（.NET 10 SDK）
@@ -89,7 +89,7 @@ dotnet run --project src/FTPDX.Desktop/FTPDX.Desktop.csproj -c Release
 ```
 
 ### GitHub Actions 自動リリース
-`v*` 形式のタグ（例: `v1.5.0`）をプッシュすると、`.github/workflows/build-and-release.yml` が自動実行され、3 OS 全テスト合格後に Windows 4 種・macOS 2 種・Linux 2 種の全 8 アセットと `SHA256SUMS.txt` が [Releases](https://github.com/salessystem-inc/ftpdx/releases) へ自動公開されます。本番コード署名（Windows: Azure Artifact Signing OIDC / macOS: Developer ID ＋ 公証）の有効化手順は [`docs/04_BUILD_AND_RELEASE_GUIDE.md`](./docs/04_BUILD_AND_RELEASE_GUIDE.md) を参照してください。
+`v*` 形式のタグ（例: `v1.5.1`）をプッシュすると、`.github/workflows/build-and-release.yml` が自動実行され、3 OS 全テスト合格後に Windows 4 種・macOS 2 種・Linux 2 種の全 8 アセットと `SHA256SUMS.txt` が [Releases](https://github.com/salessystem-inc/ftpdx/releases) へ自動公開されます。本番コード署名（Windows: Azure Artifact Signing OIDC / macOS: Developer ID ＋ 公証）の有効化手順は [`docs/04_BUILD_AND_RELEASE_GUIDE.md`](./docs/04_BUILD_AND_RELEASE_GUIDE.md) を参照してください。
 
 ---
 

@@ -2,7 +2,7 @@
   "code": "ja",
   "name": "日本語",
   "author": "salessystem-inc",
-  "version": "1.5.0",
+  "version": "1.5.1",
   "strings": {
     "app.title": "FTPDX {0} — 軽量・高耐久 並列FTP/FTPSクライアント",
     "app.about_title": "FTPDX バージョン情報",
@@ -664,6 +664,8 @@
     "warn.high_workers_http": "並列数を {0}（11 以上）に設定しようとしています。\n\nAmazon S3 / WebDAV は最大 32 並列の高速転送に対応していますが、サーバーや回線によっては 429 レート制限・帯域圧迫が生じる場合があります。\n\nこのまま {0} 並列に設定しますか？",
     "tip.workers_dynamic": "同時転送ワーカー数（FTP/FTPS/SFTP: 最大 16、Amazon S3/WebDAV: 最大 32。11 以上はサーバー負荷・制限に注意）",
     "status.auto_turbo_active": "⚡ Auto-Turbo: {0}並列",
-    "status.auto_turbo_learned": "⚡ Auto-Turbo: {0}並列 (上限学習済)"
+    "status.auto_turbo_learned": "⚡ Auto-Turbo: {0}並列 (上限学習済)",
+    "menu.cmd.reset_auto_turbo_cap": "⚡ Auto-Turbo 学習上限をリセット(&T)",
+    "status.auto_turbo_cap_reset": "Auto-Turbo のサーバー別学習済み並列上限をリセットしました。"
   }
 }

@@ -12,9 +12,10 @@
 [![Protocols](https://img.shields.io/badge/Protocols-FTP%20%7C%20FTPS%20%7C%20SFTP%20%7C%20WebDAV%20%7C%20S3-0EA5E9)]()
 [![Website](https://img.shields.io/badge/Website-ftpdx.jp-10B981)](https://ftpdx.jp/)
 
-A **lightweight, crash-proof, always-connected** cross-platform parallel file transfer client for **Windows, macOS, and Linux** supporting **FTP / FTPS / SFTP / WebDAV / Amazon S3** (built with C# / .NET 10 LTS).
+**Move massive file batches faster—and safer.**  
+A cross-platform parallel file transfer client (**Windows / macOS / Linux**) supporting **FTP / FTPS / SFTP / WebDAV / Amazon S3** (C# / .NET 10 LTS), combining **Auto-Turbo adaptive concurrency** with **pre-upload backups and production server protection**.
 
-- **Version**: `v1.5.0`
+- **Version**: `v1.5.1`
 - **Author**: [`salessystem-inc`](https://github.com/salessystem-inc)
 - **Official Website**: https://ftpdx.jp/
 - **Repository**: https://github.com/salessystem-inc/ftpdx
@@ -30,21 +31,20 @@ A **lightweight, crash-proof, always-connected** cross-platform parallel file tr
 
 ---
 
-## Key Features (v1.5.0)
+## Key Features (v1.5.1)
 
 | Feature | Description |
 |---|---|
-| **5 Protocols in One Client** | Supports **FTP (Plain)**, **FTPS (Auto / Explicit / Implicit, TLS 1.2/1.3 enforced, port 990 hint)**, **SFTP (SSH.NET, host-key fingerprint prompt, private key auth)**, **WebDAV (HTTP/HTTPS, custom base path)**, and **Amazon S3 (signed API, region, path-style, session token, unsupported-key protection)**. |
-| **3-OS Cross-Platform Architecture** | Built on shared `FTPDX.Core` (.NET 10 LTS) with native High-DPI WinForms on **Windows 10/11** and Avalonia UI 11.3.23 on **macOS 14+ (Apple Silicon / Intel)** and **Linux (x64)**. |
-| **High-Speed Parallel Worker Pool & Keep-Alive** | Channel-based worker pool (1–16 concurrent connections) reusing connections and negotiated profiles, paired with 30-second `NOOP` keep-alive and automatic forced reconnect on TCP half-open drops. |
-| **Automatic Pre-Upload Remote Backup (Local)** | Automatically downloads existing server files in parallel before overwriting (`BackupRoot\Site\YYYYMMDD_HHMMSS\remote-path`). Aborts safely if destination is unset, backup fails, or disk space is low; supports per-bookmark settings. |
-| **Server-Side Old File Archiving & Recovery Journal** | Archives overwritten remote files on the server (**in-place timestamp rename** or **move to remote trash folder**) with per-site security acknowledgement and a **Recovery Journal** UI for safe rollback or pending recovery resolution. |
-| **Resilient Retry, Atomic Save & Collision Defense** | Error-code-aware exponential backoff with jitter, dynamic `421` throttling, atomic `.ftpdxtmp` downloads, same-size skip, ownership-map protection for existing local files, case-only upload collision blocking (non-S3), and one-click batch retry. |
-| **Mistake-Proof FFFTP-Style 2-Pane UI** | Exclusive check gating (Local = Upload only / Remote = Download only), top-level **Transfer Preview** with strict confirmation-to-execution session & path binding, FFFTP-style **Upload Overwrite Confirmation** (with "Always overwrite" and menu toggle to re-enable), close guards during remote mutations/recovery, drag-and-drop support, and Sun/Moon theme buttons. |
-| **Selective Folder Extraction Download** | Off and empty by default for general-purpose use. When enabled, separate multiple folder names with `/` (e.g., `data/images`) to extract matching subfolders with loop protection and scan retries. |
-| **OS-Native Encrypted Bookmarks & Prefix Search** | Protects credentials using **Windows DPAPI**, **macOS Keychain (native `Security.framework` P/Invoke)**, or **Linux Secret Service (`libsecret` non-destructive `key_id` storage + headless `0600` key-file fallback)** with AES-256-GCM key-ID binding and safe legacy migration. Includes instant prefix search (`Ctrl+B` / `Cmd+B`) and automatic initial remote folder restore. |
-| **FFFTP-Compatible INI Migration & Custom Languages** | Import and export FFFTP INI (`ffftp.ini`) with explicit cancel-vs-continue confirmation on undecrypted passwords. Switch Japanese / English instantly via the Globe menu or drop/upload custom JSON language packs. |
-| **3-OS Automated Testing & Signing CI/CD** | Runs **627 automated regression tests** across Windows, macOS, and Ubuntu (including real Linux Secret Service E2E under `ja_JP.UTF-8` locale) plus NuGet high-severity vulnerability enforcement (`NU1903`/`NU1904`). Built-in Windows Azure Artifact Signing (OIDC) and macOS Developer ID signing/notarization pipeline. |
+| **⚡ Auto-Turbo Adaptive Concurrency & Protocol Ceilings** | Starts safely at **5 workers** and ramps up automatically on clean transfers (**FTP / FTPS / SFTP: up to 16 workers**; HTTP-parallel **Amazon S3 / WebDAV: up to 32 workers**). Immediately learns and caches per-server safe caps on `421` / `429` / `503` or connection limits (with TTL expiration and a menu action to reset caps). Includes 11+ manual high-concurrency warnings and preserves existing users' manual worker counts on upgrade. |
+| **High-Speed Small-File Batches (Parent Cache & Upfront Mkdir)** | Pre-scans unique parent folders once shallow-to-deep and pre-creates missing directories upfront to cut redundant `MLST` / `LIST` / `SIZE` round-trips. Existing files, directory conflicts, symlinks, case-collisions, and unverified dotfiles are never skipped from live verification—keeping commit-time safety 100% intact. |
+| **5 Protocols in One Client** | Supports **FTP (Plain)**, **FTPS (Auto / Explicit / Implicit, TLS 1.2/1.3 enforced, port 990 hint, ProFTPD empty-folder handling)**, **SFTP (SSH.NET, host-key fingerprint prompt, private key auth)**, **WebDAV (HTTP/HTTPS, custom base path)**, and **Amazon S3 (signed API, region, path-style, session token, case-sensitive diffing)**. |
+| **Production Server Protection** | Configure per-bookmark **Production / Staging / Test / Dev** labels, custom accent color bars (WCAG >= 4.5:1 guaranteed), **Read-Only mode**, **mandatory pre-upload backup**, **strict upload confirmation**, and **local/remote workspace boundaries** in a 4-tab dialog. Always-visible session strip & async pending-recovery badge. |
+| **Directory Diff Highlighting & Synchronized Browsing** | Highlights and filters new, modified, size-mismatch, and incomparable files across local and remote panes, paired with **Synchronized Browsing** that mirrors directory navigation across both panes automatically. |
+| **Pre-Upload Local Backup, Server Archiving & Recovery Journal** | Downloads overwritten remote files to local backup storage in parallel before uploading (with `manifest.json` verification), plus optional server-side archiving (in-place rename or remote trash folder) and a **Recovery Journal** UI for safe rollback/recovery. |
+| **Resilient Retry, Keep-Alive & Detailed Failure List** | 30-second `NOOP` keep-alive with forced reconnect, error-code exponential backoff with jitter, atomic `.ftpdxtmp` transfers, same-size skip, ownership-map local file protection, full cancellation recovery into retry lists, and an auto-sized failed list (preserving manual column drags) with full tooltips & copyable details on all 3 OSes. |
+| **Refined FFFTP-Style 2-Pane UI (3 OSes)** | Shared `FTPDX.Core` (.NET 10 LTS) powering High-DPI WinForms on **Windows 10/11** and Avalonia UI 11.3.23 on **macOS 14+ (Apple Silicon / Intel)** & **Linux (x64)**. Features collapsible transfer settings (with live summary), collapsible bottom log panel (height persistence & High-DPI safe), top-level **Transfer Preview**, drag-and-drop, and Light/Dark themes. |
+| **OS-Native Encrypted Bookmarks & FFFTP INI Migration** | Protects credentials via **Windows DPAPI**, **macOS Keychain**, or **Linux Secret Service (`libsecret`)** + AES-256-GCM. Instant prefix search (`Ctrl+B` / `Cmd+B`), FFFTP INI (`ffftp.ini`) import/export, Japanese/English instant toggle, and custom JSON language packs. |
+| **3-OS Automated Testing & CI/CD** | Runs **633 automated regression tests** across Windows, macOS, and Ubuntu (596 Core × 3 OSes + 2 real Linux Secret Service E2E + 37 Windows-specific) with NuGet vulnerability blocking (`NU1903`/`NU1904`). |
 
 ---
 
@@ -77,7 +77,7 @@ Download prebuilt packages for your OS from [Releases](https://github.com/saless
 2. Double-click `build.bat` (or `build_installer.bat`) — or `build_standalone.bat` for self-contained builds with `.NET 10` bundled.
    - Automatically detects your Windows architecture (`x64` / `arm64` / `x86`), installs `.NET 10 SDK` if missing, and builds **both the Portable EXE and the Windows Setup Installer EXE**.
 3. Run your preferred edition:
-   - **Installer Edition**: `dist-installer\FTPDX_Setup_v1.5.0.exe` (or `dist-installer-standalone\FTPDX_Setup_v1.5.0_standalone.exe`)
+   - **Installer Edition**: `dist-installer\FTPDX_Setup_v1.5.1.exe` (or `dist-installer-standalone\FTPDX_Setup_v1.5.1_standalone.exe`)
    - **Portable Edition**: `dist\FTPDX.exe` (or `dist-standalone\FTPDX.exe`)
 
 ### macOS / Linux (.NET 10 SDK)
@@ -89,7 +89,7 @@ dotnet run --project src/FTPDX.Desktop/FTPDX.Desktop.csproj -c Release
 ```
 
 ### GitHub Actions Automated Releases
-Pushing any `v*` tag (e.g., `v1.5.0`) triggers `.github/workflows/build-and-release.yml` to run all 627 tests across 3 OSes and publish all 8 release assets plus `SHA256SUMS.txt` to [Releases](https://github.com/salessystem-inc/ftpdx/releases). For enabling production code signing (Windows Azure Artifact Signing OIDC / macOS Developer ID + Notarization), see [`docs/en/04_BUILD_AND_RELEASE_GUIDE.md`](./docs/en/04_BUILD_AND_RELEASE_GUIDE.md).
+Pushing any `v*` tag (e.g., `v1.5.1`) triggers `.github/workflows/build-and-release.yml` to run all 633 tests across 3 OSes and publish all 8 release assets plus `SHA256SUMS.txt` to [Releases](https://github.com/salessystem-inc/ftpdx/releases). For enabling production code signing (Windows Azure Artifact Signing OIDC / macOS Developer ID + Notarization), see [`docs/en/04_BUILD_AND_RELEASE_GUIDE.md`](./docs/en/04_BUILD_AND_RELEASE_GUIDE.md).
 
 ---
 
