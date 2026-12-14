@@ -13917,7 +13917,8 @@ public class FtpTransferEngine : IAsyncDisposable
                 connInfoSnapshot, profileSnapshot, lockedEnc, workerIdx, log, tok,
                 onThrottleDetected: NotifyBackupThrottle,
                 shouldAbortOnThrottle: backupTurbo != null ? () => backupTurbo.ShouldAbortConnectingWorker(workerIdx) : null,
-                waitIfThrottledAsync: WaitIfGloballyThrottledAsync),
+                waitIfThrottledAsync: WaitIfGloballyThrottledAsync,
+                shouldAbortBeforeAttempt: backupTurbo != null ? () => backupTurbo.TryCancelConnectingIfExcess(workerIdx) : null),
             disposeClientAsync: (c, _) => c.DisposeAsync(),
             processJobAsync: async (workerIdx, workerClient, target, tok) =>
             {
@@ -17403,7 +17404,8 @@ public class FtpTransferEngine : IAsyncDisposable
                 connInfoSnapshot, profileSnapshot, lockedEnc, workerIdx, log, tok,
                 onThrottleDetected: NotifyAutoTurboThrottle,
                 shouldAbortOnThrottle: turboController != null ? () => turboController.ShouldAbortConnectingWorker(workerIdx) : null,
-                waitIfThrottledAsync: WaitIfGloballyThrottledAsync),
+                waitIfThrottledAsync: WaitIfGloballyThrottledAsync,
+                shouldAbortBeforeAttempt: turboController != null ? () => turboController.TryCancelConnectingIfExcess(workerIdx) : null),
             disposeClientAsync: (c, _) => c.DisposeAsync(),
             processJobAsync: async (workerIdx, workerClient, item, tok) =>
             {
@@ -18068,7 +18070,8 @@ public class FtpTransferEngine : IAsyncDisposable
         Action<string, ConcurrencyErrorSeverity>? onThrottleDetected = null,
         Func<bool>? shouldAbortOnThrottle = null,
         Func<CancellationToken, Task>? waitIfThrottledAsync = null,
-        int retryBaseDelayMs = 700) where TClient : class
+        int retryBaseDelayMs = 700,
+        Func<bool>? shouldAbortBeforeAttempt = null) where TClient : class
     {
         for (int attempt = 0; attempt < 3; attempt++)
         {
@@ -18084,7 +18087,7 @@ public class FtpTransferEngine : IAsyncDisposable
                 }
             }
 
-            if (shouldAbortOnThrottle?.Invoke() == true)
+            if (shouldAbortBeforeAttempt?.Invoke() == true)
             {
                 log($"[ワーカー#{workerIdx + 1}] 並列上限の縮小により接続開始前に待機枠を解放しました");
                 return new WorkerConnectResult<TClient>(WorkerConnectOutcomeKind.AbortedByLimit, null, "並列上限縮小により接続中止");
@@ -18179,7 +18182,8 @@ public class FtpTransferEngine : IAsyncDisposable
         CancellationToken ct,
         Action<string, ConcurrencyErrorSeverity>? onThrottleDetected = null,
         Func<bool>? shouldAbortOnThrottle = null,
-        Func<CancellationToken, Task>? waitIfThrottledAsync = null)
+        Func<CancellationToken, Task>? waitIfThrottledAsync = null,
+        Func<bool>? shouldAbortBeforeAttempt = null)
         => ConnectWorkerWithRetryStructuredCoreAsync<IRemoteStorageClient>(
             workerIdx,
             async (attempt, token) =>
@@ -18201,7 +18205,8 @@ public class FtpTransferEngine : IAsyncDisposable
             ct,
             onThrottleDetected,
             shouldAbortOnThrottle,
-            waitIfThrottledAsync);
+            waitIfThrottledAsync,
+            shouldAbortBeforeAttempt: shouldAbortBeforeAttempt);
 
     private async Task WaitIfGloballyThrottledAsync(CancellationToken ct)
     {
