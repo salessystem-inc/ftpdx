@@ -15,7 +15,7 @@ namespace FTPDX;
 
 public class MainForm : Form
 {
-    private const string AppVersion = "v1.3.1";
+    private const string AppVersion = "v1.3.2";
 
     private readonly FtpTransferEngine _engine = new();
     private CancellationTokenSource? _transferCts;
@@ -4209,10 +4209,9 @@ public class MainForm : Form
             _connectedBookmarkName = _cmbBookmarks.SelectedItem is FtpBookmark activeBm && !string.IsNullOrWhiteSpace(activeBm.Name)
                 ? activeBm.Name.Trim()
                 : info.Host;
-            await _engine.ConnectAsync(info, EnqueueLog, CancellationToken.None, ConfirmSftpHostKeyOnUi, ConfirmPlaintextFallbackOnUiAsync);
             var activeBookmarkForCtx = BuildCurrentBookmarkDraftForContext();
-            var serverCtx = ServerProtectionHelper.BuildActiveServerContext(_engine.ActiveSessionId, info, activeBookmarkForCtx);
-            _engine.SetActiveServerContext(serverCtx);
+            await _engine.ConnectAsync(info, EnqueueLog, CancellationToken.None, ConfirmSftpHostKeyOnUi, ConfirmPlaintextFallbackOnUiAsync, activeBookmark: activeBookmarkForCtx);
+            var serverCtx = _engine.ActiveServerContext ?? ServerProtectionHelper.BuildActiveServerContext(_engine.ActiveSessionId, info, activeBookmarkForCtx);
             UpdateActiveServerVisualIdentity();
 
             // P1-01: 接続先サイト固有の失敗リストを復元（別サーバーの失敗ジョブを混在させない）
@@ -4253,9 +4252,12 @@ public class MainForm : Form
                 var remainingRecovery = _engine.GetPendingRecoveryEntries();
                 if (remainingRecovery.Count > 0)
                 {
+                    string recPromptText = _engine.IsReadOnlySession
+                        ? T("recovery.connect_readonly_deferred", remainingRecovery.Count, _engine.ActiveConnectionDisplay)
+                        : T("recovery.connect_prompt", remainingRecovery.Count, _engine.ActiveConnectionDisplay);
                     var drRec = MessageBox.Show(
                         this,
-                        T("recovery.connect_prompt", remainingRecovery.Count, _engine.ActiveConnectionDisplay),
+                        recPromptText,
                         T("recovery.title"),
                         MessageBoxButtons.YesNo,
                         MessageBoxIcon.Warning,
@@ -5571,13 +5573,16 @@ public class MainForm : Form
         UploadTransferPlanGuard? retryPlanGuard = null;
         if (hasUpload)
         {
-            var retryUploadPaths = retrySnapshot.Where(f => f.Job.IsUpload).Select(f => f.Job.LocalPath).ToList();
-            if (!ValidateReadOnlyAndBackupAndWorkspaceForUpload(retryUploadPaths, _currentRemotePath, out backupConfig, out retryPlanGuard)) return;
+            var retryUploadJobs = retrySnapshot.Where(f => f.Job.IsUpload).Select(f => f.Job).ToList();
+            var retryUploadPaths = retryUploadJobs.Select(j => j.LocalPath).ToList();
+            var actualRetryRemoteDirs = ServerProtectionHelper.ExtractDistinctRemoteDestinationDirectories(retryUploadJobs);
+            if (!ValidateReadOnlyAndBackupAndWorkspaceForUploadMultiRemote(retryUploadPaths, actualRetryRemoteDirs, out backupConfig, out retryPlanGuard)) return;
             if (_engine.ActiveServerContext?.ProtectionLevel == ServerProtectionLevel.StrictConfirm)
             {
                 var retryTargets = retryUploadPaths.Distinct(StringComparer.OrdinalIgnoreCase)
                     .Select(p => new LocalSelectionTarget(p, Directory.Exists(p))).ToArray();
-                if (!ConfirmUploadWithProtection(retryTargets, _currentRemotePath, backupConfig, previewJobCount: retryUploadPaths.Count, previewTotalBytes: null))
+                string actualDestSummary = ServerProtectionHelper.FormatRetryDestinationsSummary(actualRetryRemoteDirs);
+                if (!ConfirmUploadWithProtection(retryTargets, actualDestSummary, backupConfig, previewJobCount: retryUploadJobs.Count, previewTotalBytes: null))
                     return;
             }
         }
@@ -5729,8 +5734,13 @@ public class MainForm : Form
             {
                 doneMsg += T("backup.reconcile_canceled_suffix", bsum.BackedUpCount);
             }
+            else if (bsum.ReconciliationStatus == BackupReconciliationStatus.BackupIntegrityFailed)
+            {
+                doneMsg += T("backup.reconcile_integrity_failed_suffix", bsum.BackedUpCount, bsum.CorruptedOrMissingCount);
+            }
             else if (bsum.ReconciliationStatus is BackupReconciliationStatus.DeferredConcurrentUpdate
                      or BackupReconciliationStatus.ManifestReadFailed
+                     or BackupReconciliationStatus.ManifestMissing
                      or BackupReconciliationStatus.LockFailed
                      or BackupReconciliationStatus.Incomplete)
             {
@@ -5782,7 +5792,7 @@ public class MainForm : Form
 
         var lblDesc = new Label
         {
-            Text = T("recovery.desc"),
+            Text = _engine.IsReadOnlySession ? (T("recovery.readonly_banner") + Environment.NewLine + T("recovery.desc")) : T("recovery.desc"),
             Dock = DockStyle.Top,
             AutoSize = true,
             MaximumSize = new Size(880, 0),
@@ -5911,17 +5921,18 @@ public class MainForm : Form
                 selCand.Kind != "MAIN" &&
                 selCand.Existence == RemoteFileExistence.Exists;
 
+            bool roMode = _engine.IsReadOnlySession;
             btnInspect.Enabled = !dialogBusy && hasSel;
             btnDownloadCand.Enabled = !dialogBusy && anyExists;
-            btnRestoreSelected.Enabled = canRestoreSelected;
-            btnDeleteSelected.Enabled = canDeleteSelected;
-            btnKeepMain.Enabled = !dialogBusy && st != null &&
+            btnRestoreSelected.Enabled = !roMode && canRestoreSelected;
+            btnDeleteSelected.Enabled = !roMode && canDeleteSelected;
+            btnKeepMain.Enabled = !roMode && !dialogBusy && st != null &&
                 st.MainExistence == RemoteFileExistence.Exists &&
                 !anyUnknown;
-            btnKeepAllUnlock.Enabled = !dialogBusy && st != null &&
+            btnKeepAllUnlock.Enabled = !roMode && !dialogBusy && st != null &&
                 st.MainExistence == RemoteFileExistence.Exists;
             // P2-07: 本ファイルおよび全補助候補がすべて確実に NotFound（Exists/Unknown ゼロ）の場合のみロック解除を許可
-            btnFinishEmptyRecovery.Enabled = !dialogBusy && st != null &&
+            btnFinishEmptyRecovery.Enabled = !roMode && !dialogBusy && st != null &&
                 st.MainExistence == RemoteFileExistence.NotFound &&
                 !anyExists &&
                 !anyUnknown;
@@ -8313,7 +8324,8 @@ public class MainForm : Form
                 DateTime modUtc = FtpTransferEngine.NormalizeFtpMdtmToUtc(x.Modified);
                 return new DiffEntryInput(x.Name, x.FullName, isDir, isLink, isDir ? 0 : x.Size, modUtc, modUtc > DateTime.MinValue, DirectoryDiffEngine.IsHiddenRemoteItem(x.Name));
             }).ToList();
-        var result = await DirectoryDiffEngine.CompareAsync(localInputs, remoteInputs, caseSensitive: false);
+        bool caseSensitive = DirectoryDiffEngine.ResolveCaseSensitivity(_engine.ActiveConnectionInfo, _engine.ActiveServerSystemType);
+        var result = await DirectoryDiffEngine.CompareAsync(localInputs, remoteInputs, caseSensitive: caseSensitive);
         if (IsDisposed || seq != Volatile.Read(ref _diffSeq)) return;
         _currentDiffResult = result;
         RefreshDiffLegendUi();
@@ -8392,6 +8404,9 @@ public class MainForm : Form
     }
 
     private bool ValidateReadOnlyAndBackupAndWorkspaceForUpload(IEnumerable<string> localSources, string targetRemoteDir, out UploadBackupConfig? backupConfig, out UploadTransferPlanGuard? planGuard)
+        => ValidateReadOnlyAndBackupAndWorkspaceForUploadMultiRemote(localSources, new[] { targetRemoteDir }, out backupConfig, out planGuard);
+
+    private bool ValidateReadOnlyAndBackupAndWorkspaceForUploadMultiRemote(IEnumerable<string> localSources, IEnumerable<string> targetRemoteDirs, out UploadBackupConfig? backupConfig, out UploadTransferPlanGuard? planGuard)
     {
         backupConfig = null; planGuard = null;
         var ctx = _engine.ActiveServerContext;
@@ -8407,11 +8422,18 @@ public class MainForm : Form
             return false;
         }
         var sourceList = localSources.Where(p => !string.IsNullOrWhiteSpace(p)).ToList();
+        var remoteDirList = targetRemoteDirs.Where(p => !string.IsNullOrWhiteSpace(p)).Select(FtpTransferEngine.NormalizeRemotePath).Distinct(StringComparer.Ordinal).ToList();
+        if (remoteDirList.Count == 0) remoteDirList.Add("/");
         if (ctx != null)
         {
-            var wsRes = ServerProtectionHelper.ValidateWorkspacePaths(ctx, sourceList, targetRemoteDir);
+            var wsRes = ServerProtectionHelper.ValidateWorkspacePaths(ctx, sourceList, remoteDirList);
             string sampleLines = string.Join(Environment.NewLine, wsRes.OutOfBoundsLocalPaths.Take(5).Select(p => $"  • {p}"));
-            if (wsRes.RemoteOutOfBounds) sampleLines = (string.IsNullOrEmpty(sampleLines) ? "" : sampleLines + Environment.NewLine) + $"  • Remote: {targetRemoteDir}";
+            if (wsRes.RemoteOutOfBounds)
+            {
+                var badRemotes = wsRes.OutOfBoundsRemotePaths is { Count: > 0 } ? wsRes.OutOfBoundsRemotePaths : remoteDirList;
+                string remSample = string.Join(Environment.NewLine, badRemotes.Take(5).Select(r => $"  • Remote: {r}"));
+                sampleLines = (string.IsNullOrEmpty(sampleLines) ? "" : sampleLines + Environment.NewLine) + remSample;
+            }
             if (wsRes.IsBlocked)
             {
                 MessageBox.Show(this, T("protect.ws_blocked_body", ctx.DisplayName, ctx.Host, wsRes.ReasonSummary, sampleLines), T("protect.ws_blocked_title"), MessageBoxButtons.OK, MessageBoxIcon.Error);
@@ -8427,7 +8449,7 @@ public class MainForm : Form
         {
             connInfo = connInfo with { Host = _engine.ActiveServerContext.Host, Port = _engine.ActiveServerContext.Port, User = _engine.ActiveServerContext.User, Encryption = _engine.ActiveServerContext.Encryption, S3Bucket = _engine.ActiveServerContext.S3Bucket, WebDavBasePath = _engine.ActiveServerContext.WebDavBasePath };
         }
-        planGuard = ServerProtectionHelper.BuildUploadTransferPlanGuard(_engine.ActiveSessionId, connInfo, ctx, targetRemoteDir, sourceList);
+        planGuard = ServerProtectionHelper.BuildUploadTransferPlanGuard(_engine.ActiveSessionId, connInfo, ctx, remoteDirList, sourceList);
         return true;
     }
 
@@ -8534,6 +8556,16 @@ public class MainForm : Form
             if (!string.IsNullOrEmpty(cText) && !ServerProtectionHelper.IsValidHexColor(cText))
             {
                 MessageBox.Show(dlg, T("site_dlg.invalid_color"), "FTPDX", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            var chosenLocalWsMode = (WorkspaceBoundaryMode)Math.Clamp(cmbLocalWs.SelectedIndex, 0, 2);
+            var parsedExtras = txtExtraDirs.Text.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries).Select(x => x.Trim()).Where(x => !string.IsNullOrEmpty(x)).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+            var candidateRoots = new List<string>(parsedExtras);
+            if (!string.IsNullOrWhiteSpace(_currentLocalPath)) candidateRoots.Insert(0, _currentLocalPath);
+            var (wsCfgOk, _) = ServerProtectionHelper.ValidateWorkspaceConfiguration(chosenLocalWsMode, candidateRoots, (WorkspaceBoundaryMode)Math.Clamp(cmbRemoteWs.SelectedIndex, 0, 2), curRemRoot);
+            if (!wsCfgOk)
+            {
+                MessageBox.Show(dlg, T("site_dlg.workspace_root_required"), "FTPDX", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
             _editEnv = (ServerEnvironmentKind)Math.Clamp(cmbEnv.SelectedIndex, 0, 4);

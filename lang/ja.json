@@ -2,7 +2,7 @@
   "code": "ja",
   "name": "日本語",
   "author": "salessystem-inc",
-  "version": "1.3.1",
+  "version": "1.3.2",
   "strings": {
     "app.title": "FTPDX {0} — 軽量・高耐久 並列FTP/FTPSクライアント",
     "app.about_title": "FTPDX バージョン情報",
@@ -597,6 +597,10 @@
     "menu.view.diff_toggle": "ファイルの差分比較を表示",
     "menu.view.sync_browse": "左右ペインの連動移動",
     "menu.view.show_hidden": "隠しファイル・フォルダを表示",
-    "msg.upload_confirm_backup_on": "PC 側自動バックアップ: ON（保存先: {0}）"
+    "msg.upload_confirm_backup_on": "PC 側自動バックアップ: ON（保存先: {0}）",
+    "backup.reconcile_integrity_failed_suffix": " / ⚠ バックアップ異常検出 (異常 {1:N0} 件 / 健全 {0:N0} 件)",
+    "recovery.connect_readonly_deferred": "この接続先 ({1}) は「読み取り専用モード」のため、未解決の復旧ジャーナル {0:N0} 件に対する自動復旧（サーバー変更）を保留しました（ジャーナルは安全に保持されています）。\n\n閲覧・ローカルへの退避ダウンロードのみ可能な確認ダイアログを開きますか？",
+    "recovery.readonly_banner": "🔒 読み取り専用モード: サーバーを変更する復旧操作は無効化されています（状態確認・ローカルへのダウンロードのみ可能）。",
+    "site_dlg.workspace_root_required": "作業フォルダ制限を「警告」または「禁止」にする場合は、主作業フォルダまたは追加の許可フォルダを1件以上設定してください。"
   }
 }

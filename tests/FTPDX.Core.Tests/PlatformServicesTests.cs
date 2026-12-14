@@ -13415,5 +13415,254 @@ public sealed class PlatformServicesTests : IDisposable
         Assert.Equal("/var/www/html/app/themes/ja", parentRemote.TargetPath);
         Assert.True(SynchronizedBrowsingHelper.ArePathsAligned(localRoot, "/var/www/html", parentLocal, parentRemote.TargetPath));
     }
+
+    [Fact]
+    public void RetryDestinationExtractionAndPlanGuard_UsesActualJobRemoteDestinationsInsteadOfCurrentRemotePane()
+    {
+        // P1-01 (v1.3.2):
+        // Failed jobs targeting /httpdocs/sub1/a.html and /httpdocs/sub2 (DirectoryScan) MUST be validated against their ACTUAL destinations,
+        // NOT the user's currently viewed pane folder (/other_folder)!
+        string f1 = Path.Combine(_tempRoot, "v132_retry_a.html");
+        string f2 = Path.Combine(_tempRoot, "v132_retry_dir");
+        File.WriteAllText(f1, "A");
+        Directory.CreateDirectory(f2);
+
+        var job1 = new TransferJob("/httpdocs/sub1/a.html", f1, 1, true, TransferJobKind.FileTransfer, _tempRoot);
+        var job2 = new TransferJob("/httpdocs/sub2", f2, 0, true, TransferJobKind.DirectoryScan, f2);
+        var actualDirs = ServerProtectionHelper.ExtractDistinctRemoteDestinationDirectories(new[] { job1, job2 });
+
+        Assert.Equal(2, actualDirs.Count);
+        Assert.Contains("/httpdocs/sub1", actualDirs);
+        Assert.Contains("/httpdocs/sub2", actualDirs);
+
+        var conn = new FtpConnectionInfo("prod.example.jp", 22, "deploy", "pw", EncryptionOption.Sftp);
+        var ctx = ServerProtectionHelper.BuildActiveServerContext("sess-r1", conn, new FtpBookmark
+        {
+            Name = "Prod", Host = conn.Host, Port = conn.Port, User = conn.User,
+            InitialRemoteDir = "/httpdocs", RemoteWorkspaceMode = WorkspaceBoundaryMode.Block
+        });
+
+        // Plan confirmed for /other_folder MUST NOT pass validation for actual job dirs!
+        var wrongPaneGuard = ServerProtectionHelper.BuildUploadTransferPlanGuard("sess-r1", conn, ctx, "/other_folder", new[] { f1, f2 });
+        Assert.False(ServerProtectionHelper.ValidateTransferPlan(wrongPaneGuard, "sess-r1", conn, ctx, actualDirs, new[] { f1, f2 }).IsValid);
+
+        // Plan confirmed for actual job dirs MUST pass!
+        var rightGuard = ServerProtectionHelper.BuildUploadTransferPlanGuard("sess-r1", conn, ctx, actualDirs, new[] { f1, f2 });
+        Assert.True(ServerProtectionHelper.ValidateTransferPlan(rightGuard, "sess-r1", conn, ctx, actualDirs, new[] { f1, f2 }).IsValid);
+
+        string summary = ServerProtectionHelper.FormatRetryDestinationsSummary(actualDirs);
+        Assert.Contains("/httpdocs/sub1", summary);
+        Assert.Contains("/httpdocs/sub2", summary);
+    }
+
+    [Fact]
+    public void WorkspaceValidationMultiRemote_BlocksRetryIfAnyTargetFolderIsOutsideRemoteWorkspaceRoot()
+    {
+        // P1-01 (v1.3.2): Multi-folder retry where 1 folder is inside /httpdocs and 1 is outside (/admin) MUST be blocked!
+        string srcDir = Path.Combine(_tempRoot, "v132_multi_ws");
+        Directory.CreateDirectory(srcDir);
+        string f1 = Path.Combine(srcDir, "ok.html");
+        File.WriteAllText(f1, "OK");
+
+        var conn = new FtpConnectionInfo("prod.example.jp", 21, "deploy", "pw", EncryptionOption.ExplicitFtps);
+        var ctx = ServerProtectionHelper.BuildActiveServerContext("sess-m1", conn, new FtpBookmark
+        {
+            Name = "Prod", Host = conn.Host, Port = conn.Port, User = conn.User,
+            LocalDir = srcDir, InitialRemoteDir = "/httpdocs",
+            LocalWorkspaceMode = WorkspaceBoundaryMode.Block,
+            RemoteWorkspaceMode = WorkspaceBoundaryMode.Block
+        });
+
+        var allInside = ServerProtectionHelper.ValidateWorkspacePaths(ctx, new[] { f1 }, new[] { "/httpdocs/a", "/httpdocs/b" });
+        Assert.True(allInside.IsAllowed);
+        Assert.False(allInside.IsBlocked);
+
+        var partialOutside = ServerProtectionHelper.ValidateWorkspacePaths(ctx, new[] { f1 }, new[] { "/httpdocs/a", "/admin/secret" });
+        Assert.False(partialOutside.IsAllowed);
+        Assert.True(partialOutside.IsBlocked);
+        Assert.True(partialOutside.RemoteOutOfBounds);
+        Assert.NotNull(partialOutside.OutOfBoundsRemotePaths);
+        Assert.Contains("/admin/secret", partialOutside.OutOfBoundsRemotePaths!);
+    }
+
+    [Fact]
+    public void ReadOnlyProtectionPolicy_DefersAutoRecoveryOnConnectWithoutDeletingJournal()
+    {
+        // P1-02 (v1.3.2): Verify ReadOnly context causes auto-recovery deferral while Normal / StrictConfirm proceed
+        var conn = new FtpConnectionInfo("prod.example.jp", 22, "deploy", "pw", EncryptionOption.Sftp);
+        var roCtx = ServerProtectionHelper.BuildActiveServerContext("s-ro", conn, new FtpBookmark { Name = "RO", Host = conn.Host, ProtectionLevel = ServerProtectionLevel.ReadOnly });
+        var strictCtx = ServerProtectionHelper.BuildActiveServerContext("s-st", conn, new FtpBookmark { Name = "ST", Host = conn.Host, ProtectionLevel = ServerProtectionLevel.StrictConfirm });
+        var normCtx = ServerProtectionHelper.BuildActiveServerContext("s-nm", conn, new FtpBookmark { Name = "NM", Host = conn.Host, ProtectionLevel = ServerProtectionLevel.Normal });
+
+        Assert.True(FtpTransferEngine.ShouldDeferAutoRecoveryForContext(roCtx));
+        Assert.False(FtpTransferEngine.ShouldDeferAutoRecoveryForContext(strictCtx));
+        Assert.False(FtpTransferEngine.ShouldDeferAutoRecoveryForContext(normCtx));
+        Assert.False(FtpTransferEngine.ShouldDeferAutoRecoveryForContext(null));
+    }
+
+    [Fact]
+    public async Task FtpTransferEngine_ReadOnlyModeBlocksAllFiveManualRecoveryMutatingApisInCore()
+    {
+        // P1-02 (v1.3.2): All 5 server/journal-mutating manual recovery APIs MUST throw ReadOnlyServerBlockedException!
+        await using var engine = new FtpTransferEngine();
+        var conn = new FtpConnectionInfo("prod.example.jp", 22, "deploy", "pw", EncryptionOption.Sftp);
+        var roCtx = ServerProtectionHelper.BuildActiveServerContext("s-ro-rec", conn, new FtpBookmark
+        {
+            Name = "Prod RO", Host = conn.Host, Port = conn.Port, User = conn.User,
+            ProtectionLevel = ServerProtectionLevel.ReadOnly
+        });
+        engine.SetActiveServerContext(roCtx);
+
+        await Assert.ThrowsAsync<ReadOnlyServerBlockedException>(() =>
+            engine.ResolveRecoveryRestoreCandidateAsync("entry-1", "/a.old", "OLD", _ => { }, CancellationToken.None));
+        await Assert.ThrowsAsync<ReadOnlyServerBlockedException>(() =>
+            engine.ResolveRecoveryDeleteSingleCandidateAsync("entry-1", "/a.old", _ => { }, CancellationToken.None));
+        await Assert.ThrowsAsync<ReadOnlyServerBlockedException>(() =>
+            engine.ResolveRecoveryKeepMainAsync("entry-1", new[] { "/a.old" }, _ => { }, CancellationToken.None));
+        await Assert.ThrowsAsync<ReadOnlyServerBlockedException>(() =>
+            engine.ResolveRecoveryKeepAllUnlockAsync("entry-1", _ => { }, CancellationToken.None));
+        await Assert.ThrowsAsync<ReadOnlyServerBlockedException>(() =>
+            engine.ResolveRecoveryCloseWhenAllGoneAsync("entry-1", _ => { }, CancellationToken.None));
+    }
+
+    [Fact]
+    public void ServerProtectionHelper_EmptyWorkspaceRootsWithBlockOrWarnFailsClosedInsteadOfUnrestricted()
+    {
+        // P2-01 (v1.3.2): Block + empty LocalWorkspaceRoots MUST BLOCK (never act as Unrestricted!),
+        // and Warn + empty LocalWorkspaceRoots MUST WARN, and ValidateWorkspaceConfiguration MUST reject it!
+        string anyFile = Path.Combine(_tempRoot, "v132_empty_ws.txt");
+        File.WriteAllText(anyFile, "DATA");
+
+        var (cfgValidBlock, _) = ServerProtectionHelper.ValidateWorkspaceConfiguration(WorkspaceBoundaryMode.Block, Array.Empty<string>(), WorkspaceBoundaryMode.Unrestricted, "/");
+        Assert.False(cfgValidBlock);
+        var (cfgValidWarn, _) = ServerProtectionHelper.ValidateWorkspaceConfiguration(WorkspaceBoundaryMode.Warn, new[] { "   " }, WorkspaceBoundaryMode.Unrestricted, "/");
+        Assert.False(cfgValidWarn);
+        var (cfgValidOk, _) = ServerProtectionHelper.ValidateWorkspaceConfiguration(WorkspaceBoundaryMode.Unrestricted, Array.Empty<string>(), WorkspaceBoundaryMode.Unrestricted, "/");
+        Assert.True(cfgValidOk);
+
+        var conn = new FtpConnectionInfo("prod.example.jp", 21, "deploy", "pw", EncryptionOption.ExplicitFtps);
+        var ctxBlockEmpty = ServerProtectionHelper.BuildActiveServerContext("s-e1", conn, new FtpBookmark
+        {
+            Name = "Prod", Host = conn.Host, Port = conn.Port, User = conn.User,
+            LocalDir = "", AllowedLocalWorkspaceDirs = new List<string>(),
+            LocalWorkspaceMode = WorkspaceBoundaryMode.Block
+        });
+        var blockRes = ServerProtectionHelper.ValidateWorkspacePaths(ctxBlockEmpty, new[] { anyFile }, "/httpdocs");
+        Assert.False(blockRes.IsAllowed);
+        Assert.True(blockRes.IsBlocked);
+        Assert.True(blockRes.MissingLocalWorkspaceConfig);
+
+        var ctxWarnEmpty = ctxBlockEmpty with { LocalWorkspaceMode = WorkspaceBoundaryMode.Warn };
+        var warnRes = ServerProtectionHelper.ValidateWorkspacePaths(ctxWarnEmpty, new[] { anyFile }, "/httpdocs");
+        Assert.True(warnRes.IsAllowed);
+        Assert.True(warnRes.RequiresWarning);
+        Assert.True(warnRes.MissingLocalWorkspaceConfig);
+    }
+
+    [Fact]
+    public void DirectoryDiffEngine_ResolveCaseSensitivitySeparatesCaseOnLinuxSftpWebDavS3AndAllowsWindowsFtp()
+    {
+        // P2-02 (v1.3.2): S3, SFTP, WebDAV, Linux/unknown FTP -> caseSensitive = true; explicit Windows FTP -> false!
+        Assert.True(DirectoryDiffEngine.ResolveCaseSensitivity(new FtpConnectionInfo("s3.amazonaws.com", 443, "k", "s", EncryptionOption.AmazonS3)));
+        Assert.True(DirectoryDiffEngine.ResolveCaseSensitivity(new FtpConnectionInfo("sftp.example.jp", 22, "u", "p", EncryptionOption.Sftp)));
+        Assert.True(DirectoryDiffEngine.ResolveCaseSensitivity(new FtpConnectionInfo("dav.example.jp", 443, "u", "p", EncryptionOption.WebDavHttps)));
+        Assert.True(DirectoryDiffEngine.ResolveCaseSensitivity(new FtpConnectionInfo("ftp.example.jp", 21, "u", "p", EncryptionOption.ExplicitFtps), "UNIX Type: L8"));
+        Assert.True(DirectoryDiffEngine.ResolveCaseSensitivity(new FtpConnectionInfo("ftp.example.jp", 21, "u", "p", EncryptionOption.ExplicitFtps), null));
+        Assert.False(DirectoryDiffEngine.ResolveCaseSensitivity(new FtpConnectionInfo("winftp.example.jp", 21, "u", "p", EncryptionOption.ExplicitFtps), "Windows_NT"));
+
+        // Verify Index.php vs index.php on Linux/S3 is NOT falsely reported as SizeAndTimeMatch!
+        DateTime ts = new DateTime(2026, 12, 14, 10, 0, 0, DateTimeKind.Utc);
+        bool cs = DirectoryDiffEngine.ResolveCaseSensitivity(new FtpConnectionInfo("ftp.example.jp", 21, "u", "p", EncryptionOption.ExplicitFtps), "UNIX Type: L8");
+        var diff = DirectoryDiffEngine.Compare(
+            new[] { new DiffEntryInput("Index.php", "/l/Index.php", false, false, 2048, ts, true) },
+            new[] { new DiffEntryInput("index.php", "/r/index.php", false, false, 2048, ts, true) },
+            caseSensitive: cs);
+        Assert.Equal(FileDiffStatus.LocalOnly, diff.ByKey["Index.php"].Status);
+        Assert.Equal(FileDiffStatus.RemoteOnly, diff.ByKey["index.php"].Status);
+        Assert.Equal(0, diff.Summary.MatchCount);
+    }
+
+    [Fact]
+    public async Task ReconcileBackupSummaryWithLiveFilesAsync_DetectsMissingManifestWhenBackupsExistAndPartialCorruptManifestEntries()
+    {
+        // P2-03 (v1.3.2):
+        // Case 1: Backed-up file exists in memory/disk, but manifest.json is MISSING -> ManifestMissing (NEVER Verified!)
+        string snapMissing = Path.Combine(_tempRoot, "v132_p203_missing_manifest");
+        string filesMissing = Path.Combine(snapMissing, "files");
+        Directory.CreateDirectory(filesMissing);
+        string f1 = Path.Combine(filesMissing, "a.html");
+        File.WriteAllText(f1, "ORIG_A_16_BYTES!", new UTF8Encoding(false));
+        string sha1 = FtpTransferEngine.ComputeFileSha256Strict(f1);
+        var snaps1 = new System.Collections.Concurrent.ConcurrentDictionary<string, BackupFileSnapshot>(StringComparer.Ordinal);
+        snaps1["/a.html"] = new BackupFileSnapshot("/a.html", true, 16, DateTime.UtcNow, f1, "files/a.html", sha1, false);
+        var sum1 = new UploadBackupSummary(true, snapMissing, 1, 1, 0, 0, 16, false, false, false, null, snaps1, Path.Combine(snapMissing, "manifest.json"), filesMissing);
+
+        var recMissing = await FtpTransferEngine.ReconcileBackupSummaryWithLiveFilesAsync(sum1, CancellationToken.None);
+        Assert.NotNull(recMissing);
+        Assert.Equal(BackupReconciliationStatus.ManifestMissing, recMissing!.ReconciliationStatus);
+        Assert.Equal(1, recMissing.BackedUpCount);
+
+        // Case 2: New-files-only upload (RemoteExisted == false, BackedUpCount == 0, ManifestPath == "") without manifest.json -> Verified!
+        string snapNewOnly = Path.Combine(_tempRoot, "v132_p203_new_only");
+        Directory.CreateDirectory(snapNewOnly);
+        var snapsNew = new System.Collections.Concurrent.ConcurrentDictionary<string, BackupFileSnapshot>(StringComparer.Ordinal);
+        snapsNew["/brand_new.html"] = new BackupFileSnapshot("/brand_new.html", false, 0, DateTime.MinValue, "", "", "", false);
+        var sumNew = new UploadBackupSummary(true, snapNewOnly, 1, 0, 1, 0, 0, false, false, false, null, snapsNew, "", Path.Combine(snapNewOnly, "files"));
+        var recNew = await FtpTransferEngine.ReconcileBackupSummaryWithLiveFilesAsync(sumNew, CancellationToken.None);
+        Assert.NotNull(recNew);
+        Assert.Equal(BackupReconciliationStatus.Verified, recNew!.ReconciliationStatus);
+
+        // Case 3: manifest.json has 1 valid entry + 1 corrupt/unparseable entry -> ManifestReadFailed (NEVER Verified!)
+        string snapPartial = Path.Combine(_tempRoot, "v132_p203_partial_corrupt");
+        string filesPartial = Path.Combine(snapPartial, "files");
+        Directory.CreateDirectory(filesPartial);
+        string f2 = Path.Combine(filesPartial, "b.html");
+        File.WriteAllText(f2, "ORIG_B_16_BYTES!", new UTF8Encoding(false));
+        string sha2 = FtpTransferEngine.ComputeFileSha256Strict(f2);
+        string partialManifest = Path.Combine(snapPartial, "manifest.json");
+        string partialJson = "{\"entries\":[{\"remotePath\":\"/b.html\",\"relativeBackupPath\":\"files/b.html\",\"remoteSize\":16,\"sha256\":\"" + sha2 + "\"},{\"remotePath\":\"\"}]}";
+        File.WriteAllText(partialManifest, partialJson, new UTF8Encoding(false));
+        var snaps2 = new System.Collections.Concurrent.ConcurrentDictionary<string, BackupFileSnapshot>(StringComparer.Ordinal);
+        snaps2["/b.html"] = new BackupFileSnapshot("/b.html", true, 16, DateTime.UtcNow, f2, "files/b.html", sha2, false);
+        var sum2 = new UploadBackupSummary(true, snapPartial, 1, 1, 0, 0, 16, false, false, false, null, snaps2, partialManifest, filesPartial);
+        var recPartial = await FtpTransferEngine.ReconcileBackupSummaryWithLiveFilesAsync(sum2, CancellationToken.None);
+        Assert.NotNull(recPartial);
+        Assert.Equal(BackupReconciliationStatus.ManifestReadFailed, recPartial!.ReconciliationStatus);
+        Assert.False(string.IsNullOrWhiteSpace(recPartial.ReconciliationNote));
+    }
+
+    [Fact]
+    public async Task ReconcileBackupSummaryWithLiveFilesAsync_ReportsBackupIntegrityFailedAndCountWhenBackupFileIsMissingOrTampered()
+    {
+        // P2-04 (v1.3.2):
+        // 2 files backed up; 1 file is tampered/corrupted on disk -> MUST return BackupIntegrityFailed with BackedUpCount=1 & CorruptedOrMissingCount=1 (NEVER Verified!)
+        string snapDir = Path.Combine(_tempRoot, "v132_p204_tampered");
+        string filesDir = Path.Combine(snapDir, "files");
+        Directory.CreateDirectory(filesDir);
+        string fGood = Path.Combine(filesDir, "good.html");
+        string fBad = Path.Combine(filesDir, "bad.html");
+        File.WriteAllText(fGood, "GOOD_CONTENT_16!", new UTF8Encoding(false));
+        File.WriteAllText(fBad, "ORIG_CONTENT_16!", new UTF8Encoding(false));
+        string shaGood = FtpTransferEngine.ComputeFileSha256Strict(fGood);
+        string shaBad = FtpTransferEngine.ComputeFileSha256Strict(fBad);
+
+        var conn = new FtpConnectionInfo("prod.example.jp", 21, "deploy", "pw", EncryptionOption.ExplicitFtps);
+        var snaps = new System.Collections.Concurrent.ConcurrentDictionary<string, BackupFileSnapshot>(StringComparer.Ordinal);
+        snaps["/good.html"] = new BackupFileSnapshot("/good.html", true, 16, DateTime.UtcNow, fGood, "files/good.html", shaGood, false);
+        snaps["/bad.html"] = new BackupFileSnapshot("/bad.html", true, 16, DateTime.UtcNow, fBad, "files/bad.html", shaBad, false);
+        FtpTransferEngine.WriteBackupManifestStrict(snapDir, conn, conn.Host, "/", snaps, new object());
+
+        // Tamper with fBad after backup!
+        File.WriteAllText(fBad, "TAMPERED_BYTE16!", new UTF8Encoding(false));
+
+        var sum = new UploadBackupSummary(true, snapDir, 2, 2, 0, 0, 32, false, false, false, null, snaps, Path.Combine(snapDir, "manifest.json"), filesDir);
+        var reconciled = await FtpTransferEngine.ReconcileBackupSummaryWithLiveFilesAsync(sum, CancellationToken.None);
+
+        Assert.NotNull(reconciled);
+        Assert.Equal(BackupReconciliationStatus.BackupIntegrityFailed, reconciled!.ReconciliationStatus);
+        Assert.Equal(1, reconciled.BackedUpCount);
+        Assert.Equal(1, reconciled.CorruptedOrMissingCount);
+        Assert.False(string.IsNullOrWhiteSpace(reconciled.ReconciliationNote));
+    }
 }
 

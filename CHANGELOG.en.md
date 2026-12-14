@@ -1,3 +1,13 @@
+## [v1.3.2] - 2026-12-14 (All v1.3.1 Review Fixes — 2 P1 + 4 P2 Resolved: Unified Retry Destinations, Read-Only Recovery Enforcement, Fail-Closed Workspace Guard, Server-Aware Case-Sensitive Diff & Strict Backup Anomaly Reporting)
+
+### Fixed & Hardened
+- **[P1-01] Unified retry upload confirmation & protection with actual failed-job remote destinations (`ServerProtectionPolicy.cs`, `FtpTransferEngine.cs`, `MainForm.cs`, `MainWindow.cs`)**: Extracted actual remote destination directories from failed jobs (including multi-folder retries) and validated all of them across UI confirmation, `UploadTransferPlanGuard.ExpectedRemoteDestinations`, multi-remote `ValidateWorkspacePaths`, and `RetryFailedItemsAsync`.
+- **[P1-02] Enforced Read-Only mode uniformly across auto-recovery and manual recovery (`FtpTransferEngine.cs`, `MainForm.cs`, `MainWindow.cs`, `DesktopDialogs.cs`)**: Bound `activeBookmark` protection inside `ConnectAsync` before auto-recovery, deferred server-mutating auto-recovery in Read-Only mode while safely preserving journals, enforced `ReadOnlyServerBlockedException` on all 5 mutating manual recovery APIs, and disabled mutating recovery UI buttons in Read-Only mode.
+- **[P2-01] Made empty workspace roots fail-closed (`ServerProtectionPolicy.cs`, `BookmarkManager.cs`, `MainForm.cs`, `DesktopDialogs.cs`)**: Blocked/warned in Core when `LocalWorkspaceMode` is `Block`/`Warn` with no configured workspace roots and prevented saving incomplete rules in the settings dialog.
+- **[P2-02] Server-aware case-sensitive diff comparison (`DirectoryDiffEngine.cs`, `RemoteStorageClients.cs`, `FtpTransferEngine.cs`, `MainForm.cs`, `MainWindow.cs`)**: Added `DirectoryDiffEngine.ResolveCaseSensitivity()` so S3, SFTP, WebDAV, and Linux/unknown FTP servers compare case-sensitively instead of falsely marking `Index.php` and `index.php` as matching.
+- **[P2-03 / P2-04] Strict backup manifest and file-integrity anomaly detection (`FtpTransferEngine.cs`, `MainForm.cs`, `MainWindow.cs`, `LocalizationManager.cs`, `lang/*.json`)**: Added `BackupReconciliationStatus.ManifestMissing` and `BackupIntegrityFailed` plus `UploadBackupSummary.CorruptedOrMissingCount`, flagged partial corrupt manifest entries as `ManifestReadFailed`, distinguished missing manifests when backups exist from new-files-only uploads, and surfaced backup file anomalies clearly in UI and `transfer_result.json`.
+- **[Tests]** Added all 8 recommended `[Fact]` tests (592 total cases: 555 Core on 3 OSes + 37 Windows).
+
 ## [v1.3.1] - 2026-12-14 (Deep Audit Hardening — 12 P1/P2 Fixes Across Select-All Sync, Sync-Browse Init, Multi-Level Symlink Workspace Guard & 3-OS UI Polish)
 
 ### Fixed & Hardened

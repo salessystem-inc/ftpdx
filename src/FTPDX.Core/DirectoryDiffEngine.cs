@@ -84,6 +84,28 @@ public static class DirectoryDiffEngine
 {
     public const int DefaultTimeToleranceSeconds = 2;
 
+    /// <summary>
+    /// P2-02 (v1.3.2): 接続方式およびサーバー OS 種別 (SYST 等) に応じて差分比較の大文字・小文字区別ルールを決定する。
+    /// ・Amazon S3 / SFTP / WebDAV: 常に大文字・小文字を区別 (true)。
+    /// ・FTP / FTPS: Windows / IIS 系と明示判別できる場合のみ false、それ以外（Linux / UNIX / 判別不能）は安全側として true（区別する）。
+    /// </summary>
+    public static bool ResolveCaseSensitivity(FtpConnectionInfo? connInfo, string? serverSystemType = null)
+    {
+        if (connInfo == null) return true;
+        if (connInfo.Encryption.IsS3() || connInfo.Encryption.IsSftp() || connInfo.Encryption.IsWebDav())
+        {
+            return true;
+        }
+        if (!string.IsNullOrWhiteSpace(serverSystemType))
+        {
+            string upper = serverSystemType.ToUpperInvariant();
+            bool looksWindows = (upper.Contains("WINDOWS") || upper.Contains("WIN32") || upper.Contains("WINNT") || upper.Contains("IIS")) &&
+                                !upper.Contains("UNIX") && !upper.Contains("LINUX");
+            if (looksWindows) return false;
+        }
+        return true;
+    }
+
     public static Task<DirectoryDiffResult> CompareAsync(
         IReadOnlyList<DiffEntryInput> localEntries,
         IReadOnlyList<DiffEntryInput> remoteEntries,

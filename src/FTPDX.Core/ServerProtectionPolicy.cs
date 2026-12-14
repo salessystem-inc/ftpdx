@@ -87,7 +87,8 @@ public sealed record UploadTransferPlanGuard(
     string ExpectedRemoteDestination,
     ServerProtectionLevel ExpectedProtectionLevel,
     bool ExpectedRequireBackup,
-    IReadOnlyList<string> ExpectedLocalSources);
+    IReadOnlyList<string> ExpectedLocalSources,
+    IReadOnlyList<string>? ExpectedRemoteDestinations = null);
 
 public sealed record WorkspaceValidationResult(
     bool IsAllowed,
@@ -95,7 +96,10 @@ public sealed record WorkspaceValidationResult(
     bool IsBlocked,
     IReadOnlyList<string> OutOfBoundsLocalPaths,
     bool RemoteOutOfBounds,
-    string ReasonSummary);
+    string ReasonSummary,
+    IReadOnlyList<string>? OutOfBoundsRemotePaths = null,
+    bool MissingLocalWorkspaceConfig = false,
+    bool MissingRemoteWorkspaceConfig = false);
 
 public sealed record TransferPlanValidationResult(
     bool IsValid,
@@ -220,14 +224,82 @@ public static class ServerProtectionHelper
             WebDavBasePath: connInfo.WebDavBasePath ?? "/");
     }
 
+    /// <summary>
+    /// P1-01 (v1.3.2): 失敗ジョブから実際の転送先リモートディレクトリを正確に抽出する。
+    /// DirectoryScan はジョブ自体がリモートフォルダ、ファイル系ジョブは親ディレクトリを返す。
+    /// </summary>
+    public static string ExtractRemoteDestinationDirectory(TransferJob job)
+    {
+        if (job == null || string.IsNullOrWhiteSpace(job.RemotePath)) return "/";
+        string norm = FtpTransferEngine.NormalizeRemotePath(job.RemotePath);
+        if (job.Kind == TransferJobKind.DirectoryScan) return norm;
+        string trimmed = norm.TrimEnd('/');
+        int idx = trimmed.LastIndexOf('/');
+        return idx <= 0 ? "/" : trimmed[..idx];
+    }
+
+    public static List<string> ExtractDistinctRemoteDestinationDirectories(IEnumerable<TransferJob> uploadJobs)
+    {
+        return uploadJobs
+            .Where(j => j != null && j.IsUpload)
+            .Select(ExtractRemoteDestinationDirectory)
+            .Distinct(StringComparer.Ordinal)
+            .OrderBy(p => p, StringComparer.Ordinal)
+            .ToList();
+    }
+
+    public static string FormatRetryDestinationsSummary(IReadOnlyList<string> remoteDirs)
+    {
+        if (remoteDirs == null || remoteDirs.Count == 0) return "/";
+        if (remoteDirs.Count == 1) return remoteDirs[0];
+        var preview = remoteDirs.Take(6).Select(d => $"  • {d}");
+        string extra = remoteDirs.Count > 6 ? $"\n  ... (+{remoteDirs.Count - 6})" : "";
+        return $"({remoteDirs.Count} フォルダ)\n{string.Join("\n", preview)}{extra}";
+    }
+
+    public static bool HasValidLocalWorkspaceRoots(IEnumerable<string>? roots)
+        => roots != null && roots.Any(r => !string.IsNullOrWhiteSpace(r));
+
+    public static (bool IsValid, string? ErrorMessage) ValidateWorkspaceConfiguration(
+        WorkspaceBoundaryMode localMode,
+        IEnumerable<string>? localRoots,
+        WorkspaceBoundaryMode remoteMode,
+        string? remoteRoot)
+    {
+        if (localMode != WorkspaceBoundaryMode.Unrestricted && !HasValidLocalWorkspaceRoots(localRoots))
+        {
+            return (false, "ローカル作業フォルダ制限を「警告」または「禁止」に設定する場合は、1件以上の許可済みローカル作業フォルダを設定してください。");
+        }
+        if (remoteMode != WorkspaceBoundaryMode.Unrestricted && string.IsNullOrWhiteSpace(remoteRoot))
+        {
+            return (false, "リモート起点フォルダ制限を「警告」または「禁止」に設定する場合は、リモート起点フォルダを指定してください。");
+        }
+        return (true, null);
+    }
+
     public static UploadTransferPlanGuard BuildUploadTransferPlanGuard(
         string sessionId, FtpConnectionInfo connInfo, ActiveServerContext? ctx, string targetRemoteDir, IEnumerable<string> localSources)
+    {
+        string normDest = FtpTransferEngine.NormalizeRemotePath(targetRemoteDir);
+        return BuildUploadTransferPlanGuard(sessionId, connInfo, ctx, new[] { normDest }, localSources);
+    }
+
+    public static UploadTransferPlanGuard BuildUploadTransferPlanGuard(
+        string sessionId, FtpConnectionInfo connInfo, ActiveServerContext? ctx, IEnumerable<string> targetRemoteDirs, IEnumerable<string> localSources)
     {
         var normalizedSources = localSources
             .Where(p => !string.IsNullOrWhiteSpace(p))
             .Select(p => { try { return Path.GetFullPath(p); } catch { return p; } })
             .Distinct(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal)
             .ToList();
+
+        var normalizedDests = targetRemoteDirs
+            .Where(p => !string.IsNullOrWhiteSpace(p))
+            .Select(FtpTransferEngine.NormalizeRemotePath)
+            .Distinct(StringComparer.Ordinal)
+            .OrderBy(p => p, StringComparer.Ordinal)
+            .ToList();
+        if (normalizedDests.Count == 0) normalizedDests.Add("/");
 
         return new UploadTransferPlanGuard(
             ExpectedSessionId: sessionId ?? "",
@@ -238,15 +310,23 @@ public static class ServerProtectionHelper
             ExpectedPort: connInfo.Port,
             ExpectedUser: connInfo.User ?? "",
             ExpectedRemoteRootOrBucket: BuildRemoteRootOrBucket(connInfo),
-            ExpectedRemoteDestination: FtpTransferEngine.NormalizeRemotePath(targetRemoteDir),
+            ExpectedRemoteDestination: normalizedDests[0],
             ExpectedProtectionLevel: ctx?.ProtectionLevel ?? ServerProtectionLevel.Normal,
             ExpectedRequireBackup: ctx?.RequireUploadBackupOnOverwrite == true,
-            ExpectedLocalSources: normalizedSources);
+            ExpectedLocalSources: normalizedSources,
+            ExpectedRemoteDestinations: normalizedDests);
     }
 
     public static TransferPlanValidationResult ValidateTransferPlan(
         UploadTransferPlanGuard plan, string activeSessionId, FtpConnectionInfo? activeConn,
         ActiveServerContext? activeCtx, string currentRemoteDestination, IEnumerable<string>? actualLocalSources = null)
+    {
+        return ValidateTransferPlan(plan, activeSessionId, activeConn, activeCtx, new[] { currentRemoteDestination }, actualLocalSources);
+    }
+
+    public static TransferPlanValidationResult ValidateTransferPlan(
+        UploadTransferPlanGuard plan, string activeSessionId, FtpConnectionInfo? activeConn,
+        ActiveServerContext? activeCtx, IEnumerable<string> actualRemoteDestinations, IEnumerable<string>? actualLocalSources = null)
     {
         if (activeConn == null || string.IsNullOrWhiteSpace(activeSessionId))
             return new TransferPlanValidationResult(false, "サーバーへのアクティブな接続が失われています。再接続後にやり直してください。");
@@ -267,9 +347,26 @@ public static class ServerProtectionHelper
             return new TransferPlanValidationResult(false, "接続先サイト識別子が確認時と一致しないため転送を中止しました。");
         if (!string.Equals(plan.ExpectedResourceKey, FtpTransferEngine.BuildResourceKey(activeConn), StringComparison.Ordinal))
             return new TransferPlanValidationResult(false, "接続先リソース識別子が確認時と一致しないため転送を中止しました。");
-        string normCurrentDest = FtpTransferEngine.NormalizeRemotePath(currentRemoteDestination);
-        if (!string.Equals(plan.ExpectedRemoteDestination, normCurrentDest, StringComparison.Ordinal))
-            return new TransferPlanValidationResult(false, $"リモート転送先フォルダが変更されました（確認時: {plan.ExpectedRemoteDestination} / 現在: {normCurrentDest}）。");
+
+        var expectedDestSet = new HashSet<string>(StringComparer.Ordinal);
+        if (plan.ExpectedRemoteDestinations is { Count: > 0 })
+        {
+            foreach (var d in plan.ExpectedRemoteDestinations) expectedDestSet.Add(FtpTransferEngine.NormalizeRemotePath(d));
+        }
+        else
+        {
+            expectedDestSet.Add(FtpTransferEngine.NormalizeRemotePath(plan.ExpectedRemoteDestination));
+        }
+
+        foreach (var rawActualDest in actualRemoteDestinations)
+        {
+            string normActual = FtpTransferEngine.NormalizeRemotePath(rawActualDest);
+            if (!expectedDestSet.Contains(normActual))
+            {
+                return new TransferPlanValidationResult(false, $"リモート転送先フォルダが確認時と一致しません（確認時: {string.Join(", ", expectedDestSet)} / 実行対象: {normActual}）。");
+            }
+        }
+
         var currentProtect = activeCtx?.ProtectionLevel ?? ServerProtectionLevel.Normal;
         if (currentProtect != plan.ExpectedProtectionLevel)
             return new TransferPlanValidationResult(false, $"サーバー保護設定が変更されました（確認時: {plan.ExpectedProtectionLevel} / 現在: {currentProtect}）。");
@@ -294,69 +391,125 @@ public static class ServerProtectionHelper
     public static WorkspaceValidationResult ValidateWorkspacePaths(
         ActiveServerContext? ctx, IEnumerable<string> localPaths, string targetRemoteDir)
     {
-        if (ctx == null)
-            return new WorkspaceValidationResult(true, false, false, Array.Empty<string>(), false, "");
+        return ValidateWorkspacePaths(ctx, localPaths, new[] { targetRemoteDir });
+    }
 
+    /// <summary>
+    /// P1-01 / P2-01 (v1.3.2):
+    /// ・複数リモート転送先（再試行ジョブ等）をすべて検証する。
+    /// ・LocalWorkspaceMode が Warn/Block なのに許可済みローカル作業フォルダが未登録（0件）の場合は
+    ///   決して Unrestricted 扱いへフォールバックせず Fail-Closed でブロック／警告する。
+    /// </summary>
+    public static WorkspaceValidationResult ValidateWorkspacePaths(
+        ActiveServerContext? ctx, IEnumerable<string> localPaths, IEnumerable<string> targetRemoteDirs)
+    {
+        if (ctx == null)
+            return new WorkspaceValidationResult(true, false, false, Array.Empty<string>(), false, "", Array.Empty<string>());
+
+        var localList = localPaths.Where(p => !string.IsNullOrWhiteSpace(p)).ToList();
         var outOfBoundsLocal = new List<string>();
-        bool checkLocal = ctx.LocalWorkspaceMode != WorkspaceBoundaryMode.Unrestricted && ctx.LocalWorkspaceRoots.Count > 0;
-        if (checkLocal)
+        bool missingLocalConfig = false;
+
+        if (ctx.LocalWorkspaceMode != WorkspaceBoundaryMode.Unrestricted)
         {
             var resolvedRoots = new List<(string FullPath, string RealPath)>();
-            foreach (var rawRoot in ctx.LocalWorkspaceRoots)
+            if (ctx.LocalWorkspaceRoots != null)
             {
-                if (string.IsNullOrWhiteSpace(rawRoot)) continue;
-                try
+                foreach (var rawRoot in ctx.LocalWorkspaceRoots)
                 {
-                    string fullRoot = NormalizeLocalDirectoryPath(rawRoot);
-                    resolvedRoots.Add((fullRoot, ResolveCanonicalRealPath(fullRoot)));
+                    if (string.IsNullOrWhiteSpace(rawRoot)) continue;
+                    try
+                    {
+                        string fullRoot = NormalizeLocalDirectoryPath(rawRoot);
+                        resolvedRoots.Add((fullRoot, ResolveCanonicalRealPath(fullRoot)));
+                    }
+                    catch { }
                 }
-                catch { }
             }
 
-            foreach (var rawLocal in localPaths)
+            if (resolvedRoots.Count == 0)
             {
-                if (string.IsNullOrWhiteSpace(rawLocal)) continue;
-                bool insideAny = false;
-                try
+                // P2-01 (v1.3.2): 作業フォルダ制限が有効にもかかわらず許可フォルダが未登録 -> Fail-Closed!
+                missingLocalConfig = true;
+                outOfBoundsLocal.AddRange(localList);
+            }
+            else
+            {
+                foreach (var rawLocal in localList)
                 {
-                    string fullCandidate = NormalizeLocalDirectoryPath(rawLocal);
-                    string realCandidate = ResolveCanonicalRealPath(fullCandidate);
-                    foreach (var (fullRoot, realRoot) in resolvedRoots)
+                    bool insideAny = false;
+                    try
                     {
-                        if (IsLocalPathUnderRootStrict(fullCandidate, fullRoot) && IsLocalPathUnderRootStrict(realCandidate, realRoot))
+                        string fullCandidate = NormalizeLocalDirectoryPath(rawLocal);
+                        string realCandidate = ResolveCanonicalRealPath(fullCandidate);
+                        foreach (var (fullRoot, realRoot) in resolvedRoots)
                         {
-                            insideAny = true;
-                            break;
+                            if (IsLocalPathUnderRootStrict(fullCandidate, fullRoot) && IsLocalPathUnderRootStrict(realCandidate, realRoot))
+                            {
+                                insideAny = true;
+                                break;
+                            }
+                        }
+                    }
+                    catch { insideAny = false; }
+                    if (!insideAny) outOfBoundsLocal.Add(rawLocal);
+                }
+            }
+        }
+
+        var outOfBoundsRemotes = new List<string>();
+        bool missingRemoteConfig = false;
+        if (ctx.RemoteWorkspaceMode != WorkspaceBoundaryMode.Unrestricted)
+        {
+            if (string.IsNullOrWhiteSpace(ctx.RemoteWorkspaceRoot))
+            {
+                missingRemoteConfig = true;
+                foreach (var rawDest in targetRemoteDirs)
+                {
+                    if (!string.IsNullOrWhiteSpace(rawDest)) outOfBoundsRemotes.Add(FtpTransferEngine.NormalizeRemotePath(rawDest));
+                }
+            }
+            else
+            {
+                string normRoot = FtpTransferEngine.NormalizeRemotePath(ctx.RemoteWorkspaceRoot);
+                if (normRoot != "/")
+                {
+                    foreach (var rawDest in targetRemoteDirs)
+                    {
+                        string normDest = FtpTransferEngine.NormalizeRemotePath(rawDest);
+                        if (!FtpTransferEngine.IsRemotePathUnderDirectory(normDest, normRoot))
+                        {
+                            if (!outOfBoundsRemotes.Contains(normDest, StringComparer.Ordinal))
+                                outOfBoundsRemotes.Add(normDest);
                         }
                     }
                 }
-                catch { insideAny = false; }
-                if (!insideAny) outOfBoundsLocal.Add(rawLocal);
             }
         }
 
-        bool remoteOutOfBounds = false;
-        if (ctx.RemoteWorkspaceMode != WorkspaceBoundaryMode.Unrestricted && !string.IsNullOrWhiteSpace(ctx.RemoteWorkspaceRoot))
-        {
-            string normRoot = FtpTransferEngine.NormalizeRemotePath(ctx.RemoteWorkspaceRoot);
-            string normDest = FtpTransferEngine.NormalizeRemotePath(targetRemoteDir);
-            if (normRoot != "/" && !FtpTransferEngine.IsRemotePathUnderDirectory(normDest, normRoot))
-                remoteOutOfBounds = true;
-        }
+        bool remoteOutOfBounds = outOfBoundsRemotes.Count > 0 || missingRemoteConfig;
+        bool localViolation = outOfBoundsLocal.Count > 0 || missingLocalConfig;
 
-        bool isBlocked = (outOfBoundsLocal.Count > 0 && ctx.LocalWorkspaceMode == WorkspaceBoundaryMode.Block)
+        bool isBlocked = (localViolation && ctx.LocalWorkspaceMode == WorkspaceBoundaryMode.Block)
                       || (remoteOutOfBounds && ctx.RemoteWorkspaceMode == WorkspaceBoundaryMode.Block);
         bool requiresWarning = !isBlocked && (
-            (outOfBoundsLocal.Count > 0 && ctx.LocalWorkspaceMode == WorkspaceBoundaryMode.Warn) ||
+            (localViolation && ctx.LocalWorkspaceMode == WorkspaceBoundaryMode.Warn) ||
             (remoteOutOfBounds && ctx.RemoteWorkspaceMode == WorkspaceBoundaryMode.Warn));
 
         var reasons = new List<string>();
-        if (outOfBoundsLocal.Count > 0)
+        if (missingLocalConfig)
+            reasons.Add("ローカル作業フォルダ制限が有効ですが許可済み作業フォルダが未登録です");
+        else if (outOfBoundsLocal.Count > 0)
             reasons.Add($"ローカル作業フォルダ ({string.Join(", ", ctx.LocalWorkspaceRoots)}) の範囲外: {outOfBoundsLocal.Count} 件");
-        if (remoteOutOfBounds)
-            reasons.Add($"リモート起点フォルダ ({ctx.RemoteWorkspaceRoot}) の範囲外: {targetRemoteDir}");
 
-        return new WorkspaceValidationResult(!isBlocked, requiresWarning, isBlocked, outOfBoundsLocal, remoteOutOfBounds, string.Join(" / ", reasons));
+        if (missingRemoteConfig)
+            reasons.Add("リモート起点フォルダ制限が有効ですがリモート起点フォルダが未設定です");
+        else if (outOfBoundsRemotes.Count > 0)
+            reasons.Add($"リモート起点フォルダ ({ctx.RemoteWorkspaceRoot}) の範囲外: {string.Join(", ", outOfBoundsRemotes.Take(4))}");
+
+        return new WorkspaceValidationResult(
+            !isBlocked, requiresWarning, isBlocked, outOfBoundsLocal, remoteOutOfBounds,
+            string.Join(" / ", reasons), outOfBoundsRemotes, missingLocalConfig, missingRemoteConfig);
     }
 
     private static string NormalizeLocalDirectoryPath(string rawPath)

@@ -802,13 +802,14 @@ internal static class DesktopDialogs
             bool isAuxExists = selCand != null && selCand.Kind != "MAIN" && selCand.Existence == RemoteFileExistence.Exists;
             bool allGone = inspected && lastStatus!.Candidates.All(c => c.Existence == RemoteFileExistence.NotFound);
 
+            bool roMode = engine.IsReadOnlySession;
             btnInspect.IsEnabled = !busy && hasEntry;
             btnDownload.IsEnabled = !busy && inspected && lastStatus!.Candidates.Any(c => c.Existence == RemoteFileExistence.Exists);
-            btnRestore.IsEnabled = !busy && inspected && isAuxExists;
-            btnDeleteOne.IsEnabled = !busy && inspected && isAuxExists;
-            btnKeepMain.IsEnabled = !busy && inspected && lastStatus!.MainExistence == RemoteFileExistence.Exists;
-            btnKeepAll.IsEnabled = !busy && inspected;
-            btnCloseGone.IsEnabled = !busy && allGone;
+            btnRestore.IsEnabled = !roMode && !busy && inspected && isAuxExists;
+            btnDeleteOne.IsEnabled = !roMode && !busy && inspected && isAuxExists;
+            btnKeepMain.IsEnabled = !roMode && !busy && inspected && lastStatus!.MainExistence == RemoteFileExistence.Exists;
+            btnKeepAll.IsEnabled = !roMode && !busy && inspected;
+            btnCloseGone.IsEnabled = !roMode && !busy && allGone;
             btnClose.IsEnabled = !busy;
         }
 
@@ -1554,6 +1555,17 @@ internal static class DesktopDialogs
                 .Where(x => !string.IsNullOrEmpty(x))
                 .Distinct(StringComparer.Ordinal)
                 .ToList();
+            var chosenLocalWsMode = (WorkspaceBoundaryMode)Math.Clamp(cmbLocalWs.SelectedIndex, 0, 2);
+            var chosenRemoteWsMode = (WorkspaceBoundaryMode)Math.Clamp(cmbRemoteWs.SelectedIndex, 0, 2);
+            var allCandidateRoots = new List<string>(extraList);
+            if (!string.IsNullOrWhiteSpace(primaryLocalDir)) allCandidateRoots.Insert(0, primaryLocalDir);
+            var (wsCfgOk, _) = ServerProtectionHelper.ValidateWorkspaceConfiguration(chosenLocalWsMode, allCandidateRoots, chosenRemoteWsMode, primaryRemoteDir);
+            if (!wsCfgOk)
+            {
+                lblErr.Text = T("site_dlg.workspace_root_required");
+                lblErr.IsVisible = true;
+                return;
+            }
             result = new SiteProtectionDialogResult(
                 Environment: (ServerEnvironmentKind)Math.Clamp(cmbEnv.SelectedIndex, 0, 4),
                 AccentColorHex: string.IsNullOrEmpty(cText) ? "" : cText.ToUpperInvariant(),

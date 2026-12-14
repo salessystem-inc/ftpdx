@@ -24,7 +24,7 @@ namespace FTPDX.Desktop;
 
 public sealed class MainWindow : Window
 {
-    private const string AppVersion = "1.3.1";
+    private const string AppVersion = "1.3.2";
 
     private readonly FtpTransferEngine _engine = new();
     private readonly AppSettings _settings;
@@ -1701,10 +1701,9 @@ public sealed class MainWindow : Window
                         _theme,
                         dangerAccent: true));
 
-            await _engine.ConnectAsync(info, EnqueueLog, CancellationToken.None, confirmSftp, confirmPlaintextFallback);
             var draftBm = BuildCurrentBookmarkDraftForContext(info);
-            var serverCtx = ServerProtectionHelper.BuildActiveServerContext(_engine.ActiveSessionId, info, draftBm);
-            _engine.SetActiveServerContext(serverCtx);
+            await _engine.ConnectAsync(info, EnqueueLog, CancellationToken.None, confirmSftp, confirmPlaintextFallback, activeBookmark: draftBm);
+            var serverCtx = _engine.ActiveServerContext ?? ServerProtectionHelper.BuildActiveServerContext(_engine.ActiveSessionId, info, draftBm);
             UpdateConnectionBadge("Connected");
             UpdateActiveServerVisualIdentity();
             _lblStatusHost.Text = T("conn.ssl_host", _engine.ActiveConnectionDisplay);
@@ -1745,10 +1744,13 @@ public sealed class MainWindow : Window
             var pending = _engine.GetPendingRecoveryEntries();
             if (pending.Count > 0)
             {
+                string recPrompt = _engine.IsReadOnlySession
+                    ? T("recovery.connect_readonly_deferred", pending.Count, _engine.ActiveConnectionDisplay)
+                    : T("recovery.connect_prompt", pending.Count, _engine.ActiveConnectionDisplay);
                 bool openNow = await DesktopDialogs.ShowConfirmAsync(
                     this,
                     T("recovery.title"),
-                    T("recovery.connect_prompt", pending.Count, _engine.ActiveConnectionDisplay),
+                    recPrompt,
                     _theme);
                 if (openNow)
                 {
@@ -2728,17 +2730,20 @@ public sealed class MainWindow : Window
         UploadTransferPlanGuard? retryPlanGuard = null;
         if (hasUploads)
         {
-            var (guardOk, validatedBackup, builtGuard) = await ValidateReadOnlyAndBackupAndWorkspaceForUploadAsync(
-                retryable.Where(f => f.Job.IsUpload).Select(f => f.Job.LocalPath), retryRemoteBase);
+            var retryUploadJobs = retryable.Where(f => f.Job.IsUpload).Select(f => f.Job).ToList();
+            var actualRetryRemoteDirs = ServerProtectionHelper.ExtractDistinctRemoteDestinationDirectories(retryUploadJobs);
+            var (guardOk, validatedBackup, builtGuard) = await ValidateReadOnlyAndBackupAndWorkspaceForUploadMultiRemoteAsync(
+                retryUploadJobs.Select(j => j.LocalPath), actualRetryRemoteDirs);
             if (!guardOk) return;
             backupCfg = validatedBackup;
             retryPlanGuard = builtGuard;
             if (_engine.ActiveServerContext?.ProtectionLevel == ServerProtectionLevel.StrictConfirm)
             {
-                var retryUpTargets = retryable.Where(f => f.Job.IsUpload).Select(f => f.Job.LocalPath)
+                var retryUpTargets = retryUploadJobs.Select(j => j.LocalPath)
                     .Distinct(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal)
                     .Select(p => new LocalSelectionTarget(p, Directory.Exists(p))).ToList();
-                if (!await ConfirmUploadWithProtectionAsync(retryUpTargets, retryRemoteBase, backupCfg, previewJobCount: retryUpTargets.Count, previewTotalBytes: null))
+                string actualDestSummary = ServerProtectionHelper.FormatRetryDestinationsSummary(actualRetryRemoteDirs);
+                if (!await ConfirmUploadWithProtectionAsync(retryUpTargets, actualDestSummary, backupCfg, previewJobCount: retryUploadJobs.Count, previewTotalBytes: null))
                     return;
             }
 
@@ -2863,8 +2868,13 @@ public sealed class MainWindow : Window
             {
                 bkStatusSuffix = T("backup.reconcile_canceled_suffix", bsum.BackedUpCount);
             }
+            else if (bsum.ReconciliationStatus == BackupReconciliationStatus.BackupIntegrityFailed)
+            {
+                bkStatusSuffix = T("backup.reconcile_integrity_failed_suffix", bsum.BackedUpCount, bsum.CorruptedOrMissingCount);
+            }
             else if (bsum.ReconciliationStatus is BackupReconciliationStatus.DeferredConcurrentUpdate
                      or BackupReconciliationStatus.ManifestReadFailed
+                     or BackupReconciliationStatus.ManifestMissing
                      or BackupReconciliationStatus.LockFailed
                      or BackupReconciliationStatus.Incomplete)
             {
@@ -3781,7 +3791,8 @@ public sealed class MainWindow : Window
                 DateTime modUtc = FtpTransferEngine.NormalizeFtpMdtmToUtc(x.Modified);
                 return new DiffEntryInput(x.Name, x.FullName, isDir, isLink, isDir ? 0 : x.Size, modUtc, modUtc > DateTime.MinValue, DirectoryDiffEngine.IsHiddenRemoteItem(x.Name));
             }).ToList();
-        var result = await DirectoryDiffEngine.CompareAsync(localInputs, remoteInputs, caseSensitive: false);
+        bool caseSensitive = DirectoryDiffEngine.ResolveCaseSensitivity(_engine.ActiveConnectionInfo, _engine.ActiveServerSystemType);
+        var result = await DirectoryDiffEngine.CompareAsync(localInputs, remoteInputs, caseSensitive: caseSensitive);
         if (seq != Volatile.Read(ref _diffSeq)) return;
         _currentDiffResult = result;
         RefreshDiffLegendUi(); RenderLocalItems(); RenderRemoteItems();
@@ -3855,7 +3866,10 @@ public sealed class MainWindow : Window
         return true;
     }
 
-    private async Task<(bool Allowed, UploadBackupConfig? BackupConfig, UploadTransferPlanGuard? PlanGuard)> ValidateReadOnlyAndBackupAndWorkspaceForUploadAsync(IEnumerable<string> localSources, string targetRemoteDir)
+    private Task<(bool Allowed, UploadBackupConfig? BackupConfig, UploadTransferPlanGuard? PlanGuard)> ValidateReadOnlyAndBackupAndWorkspaceForUploadAsync(IEnumerable<string> localSources, string targetRemoteDir)
+        => ValidateReadOnlyAndBackupAndWorkspaceForUploadMultiRemoteAsync(localSources, new[] { targetRemoteDir });
+
+    private async Task<(bool Allowed, UploadBackupConfig? BackupConfig, UploadTransferPlanGuard? PlanGuard)> ValidateReadOnlyAndBackupAndWorkspaceForUploadMultiRemoteAsync(IEnumerable<string> localSources, IEnumerable<string> targetRemoteDirs)
     {
         var ctx = _engine.ActiveServerContext;
         if (ctx != null && ctx.ProtectionLevel == ServerProtectionLevel.ReadOnly)
@@ -3871,11 +3885,18 @@ public sealed class MainWindow : Window
             return (false, null, null);
         }
         var sourceList = localSources.Where(p => !string.IsNullOrWhiteSpace(p)).ToList();
+        var remoteDirList = targetRemoteDirs.Where(p => !string.IsNullOrWhiteSpace(p)).Select(FtpTransferEngine.NormalizeRemotePath).Distinct(StringComparer.Ordinal).ToList();
+        if (remoteDirList.Count == 0) remoteDirList.Add("/");
         if (ctx != null)
         {
-            var wsRes = ServerProtectionHelper.ValidateWorkspacePaths(ctx, sourceList, targetRemoteDir);
+            var wsRes = ServerProtectionHelper.ValidateWorkspacePaths(ctx, sourceList, remoteDirList);
             string sampleLines = string.Join("\n", wsRes.OutOfBoundsLocalPaths.Take(5).Select(p => $"  • {p}"));
-            if (wsRes.RemoteOutOfBounds) sampleLines = (string.IsNullOrEmpty(sampleLines) ? "" : sampleLines + "\n") + $"  • Remote: {targetRemoteDir}";
+            if (wsRes.RemoteOutOfBounds)
+            {
+                var badRemotes = wsRes.OutOfBoundsRemotePaths is { Count: > 0 } ? wsRes.OutOfBoundsRemotePaths : remoteDirList;
+                string remSample = string.Join("\n", badRemotes.Take(5).Select(r => $"  • Remote: {r}"));
+                sampleLines = (string.IsNullOrEmpty(sampleLines) ? "" : sampleLines + "\n") + remSample;
+            }
             if (wsRes.IsBlocked)
             {
                 await DesktopDialogs.ShowMessageAsync(this, T("protect.ws_blocked_title"), T("protect.ws_blocked_body", ctx.DisplayName, ctx.Host, wsRes.ReasonSummary, sampleLines), _theme, isError: true);
@@ -3888,7 +3909,7 @@ public sealed class MainWindow : Window
             }
         }
         var connInfo = _engine.ActiveConnectionInfo ?? BuildConnectionInfoFromUi();
-        var planGuard = ServerProtectionHelper.BuildUploadTransferPlanGuard(_engine.ActiveSessionId, connInfo, ctx, targetRemoteDir, sourceList);
+        var planGuard = ServerProtectionHelper.BuildUploadTransferPlanGuard(_engine.ActiveSessionId, connInfo, ctx, remoteDirList, sourceList);
         return (true, backupCfg, planGuard);
     }
 

@@ -1,3 +1,21 @@
+## [v1.3.2] - 2026-12-14 (v1.3.1 徹底レビュー P1 全 2 件・P2 全 4 件の完全修正: 再試行実転送先統一・読み取り専用復旧保護・作業フォルダ未登録 Fail-Closed・大文字小文字差分比較・バックアップ管理情報＆実ファイル異常検出)
+
+### Fixed & Hardened (P1: 全 2 件 ＋ P2: 全 4 件完了)
+- **【P1-01】失敗アップロードの再試行時に、確認画面・保護検証と実際の転送先ジョブを完全統一 (`ServerProtectionPolicy.cs`, `FtpTransferEngine.cs`, `MainForm.cs`, `MainWindow.cs`)**:
+  - `ExtractDistinctRemoteDestinationDirectories()` により失敗ジョブ自身が保持する実転送先フォルダ（複数フォルダ含む）を唯一の正しい情報源として抽出し、`UploadTransferPlanGuard.ExpectedRemoteDestinations`・複数リモート先対応 `ValidateWorkspacePaths`・確認強化ダイアログ・Core `RetryFailedItemsAsync`（展開前後双方）のすべてで一致検証。
+- **【P1-02】読み取り専用モードを接続時の自動復旧・手動復旧のすべてへ統一適用 (`FtpTransferEngine.cs`, `MainForm.cs`, `MainWindow.cs`, `DesktopDialogs.cs`)**:
+  - `ConnectAsync` に `activeBookmark` 引数を追加し、接続確立および自動復旧より前に `ActiveServerContext` を適用。
+  - 読み取り専用モードではサーバーを変更する自動復旧を保留し、復旧ジャーナルを削除せず安全に保持したうえでユーザーへ通知。
+  - 5 つのサーバー／ジャーナル変更系手動復旧 API すべてに Core 層 `ReadOnlyServerBlockedException` チェックを統一実装し、両 OS の復旧ダイアログでも変更ボタンを無効化（状態確認・ローカル退避ダウンロードは引き続き利用可能）。
+- **【P2-01】作業フォルダ未登録時の保護設定を Fail-Closed 化 (`ServerProtectionPolicy.cs`, `BookmarkManager.cs`, `MainForm.cs`, `DesktopDialogs.cs`)**:
+  - `LocalWorkspaceMode` が `Block` / `Warn` なのに許可済み作業フォルダが未登録の場合は `Unrestricted` 扱いへ逃がさず、Core 層で確実にブロック／警告。設定ダイアログ保存時にも未登録を検出して保存を防止。
+- **【P2-02】接続方式とサーバー OS に応じた大文字・小文字区別の差分比較へ修正 (`DirectoryDiffEngine.cs`, `RemoteStorageClients.cs`, `FtpTransferEngine.cs`, `MainForm.cs`, `MainWindow.cs`)**:
+  - `DirectoryDiffEngine.ResolveCaseSensitivity()` を新設し、Amazon S3・SFTP・WebDAV・Linux/UNIX/種別不明 FTP サーバーでは大文字・小文字を区別（Windows FTP 明示判別時のみ非区別）して `Index.php` / `index.php` の誤一致を解消。
+- **【P2-03 / P2-04】バックアップ管理情報の消失・部分破損およびバックアップ実ファイル異常の厳密検出と通知 (`FtpTransferEngine.cs`, `MainForm.cs`, `MainWindow.cs`, `LocalizationManager.cs`, `lang/*.json`)**:
+  - `BackupReconciliationStatus` に **`ManifestMissing`** および **`BackupIntegrityFailed`** を新設し、`UploadBackupSummary.CorruptedOrMissingCount`（`transfer_result.json` 記録含む）を追加。
+  - `ParseManifestEntriesUnlocked()` で部分破損エントリを検出して `ManifestReadFailed` へ分類し、バックアップ対象があるのに `manifest.json` が無い場合は `ManifestMissing`（新規ファイルのみの場合は正常 `Verified`）、実ファイルの欠損・SHA-256 異常が 1 件でもあれば `BackupIntegrityFailed` として両 OS の完了通知へ明示。
+- **【自動回帰テスト拡充】レビュー推奨の 8 件の `[Fact]` テスト（再試行実転送先・複数フォルダ再試行保護・読み取り専用自動復旧保留・読み取り専用手動復旧 5 API 拒否・作業フォルダ未登録 Fail-Closed・大文字小文字比較解決・マニフェスト消失＆部分破損・実ファイル改ざん検知）を追加（計 592 実行ケース：3 OS Core 555 ケース ＋ Windows 37 ケース）**。
+
 ## [v1.3.1] - 2026-12-14 (v1.3.0 自己徹底監査による P1/P2 全 12 件の不具合修正・保護強化・3 OS UI 仕上げ)
 
 ### Fixed & Hardened (P1: 4 件 ＋ P2: 8 件を全件解消)

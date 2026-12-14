@@ -648,6 +648,10 @@ public static class LocalizationManager
         ["menu.view.diff_toggle"] = "ファイルの差分比較を表示",
         ["menu.view.sync_browse"] = "左右ペインの連動移動",
         ["menu.view.show_hidden"] = "隠しファイル・フォルダを表示",
+        ["backup.reconcile_integrity_failed_suffix"] = " / ⚠ バックアップ異常検出 (異常 {1:N0} 件 / 健全 {0:N0} 件)",
+        ["recovery.connect_readonly_deferred"] = "この接続先 ({1}) は「読み取り専用モード」のため、未解決の復旧ジャーナル {0:N0} 件に対する自動復旧（サーバー変更）を保留しました（ジャーナルは安全に保持されています）。\n\n閲覧・ローカルへの退避ダウンロードのみ可能な確認ダイアログを開きますか？",
+        ["recovery.readonly_banner"] = "🔒 読み取り専用モード: サーバーを変更する復旧操作は無効化されています（状態確認・ローカルへのダウンロードのみ可能）。",
+        ["site_dlg.workspace_root_required"] = "作業フォルダ制限を「警告」または「禁止」にする場合は、主作業フォルダまたは追加の許可フォルダを1件以上設定してください。",
         ["status.backing_up"] = "事前バックアップ中: {0:N0}/{1:N0} 件確認 (退避済み {2:N0} 件) {3}",
         ["overwrite.title"] = "FTPDX - ファイル上書き確認",
         ["overwrite.header"] = "リモートサーバー上に同名のファイルが既に存在します。上書きしますか？",
@@ -1246,6 +1250,10 @@ public static class LocalizationManager
         ["menu.view.diff_toggle"] = "Show File Diff Comparison",
         ["menu.view.sync_browse"] = "Synchronized Browsing",
         ["menu.view.show_hidden"] = "Show Hidden Files & Folders",
+        ["backup.reconcile_integrity_failed_suffix"] = " / ⚠ Backup anomaly detected ({1:N0} missing/corrupted, {0:N0} intact)",
+        ["recovery.connect_readonly_deferred"] = "This connection ({1}) is in Read-Only mode, so automatic recovery for {0:N0} pending recovery journal entry(ies) was deferred (journals remain safely preserved).\n\nOpen the recovery dialog for read-only inspection and local download?",
+        ["recovery.readonly_banner"] = "🔒 Read-Only Mode: Server-modifying recovery actions are disabled (inspection and local download only).",
+        ["site_dlg.workspace_root_required"] = "Configure at least one allowed local workspace folder when Local Workspace Restriction is set to Warn or Block.",
         ["status.backing_up"] = "Pre-upload backup: {0:N0}/{1:N0} checked ({2:N0} saved) {3}",
         ["overwrite.title"] = "FTPDX - Confirm File Overwrite",
         ["overwrite.header"] = "A file with the same name already exists on the remote server. Overwrite it?",
@@ -1520,7 +1528,7 @@ public static class LocalizationManager
             Code = "xx-XX",
             Name = "Your Language Name",
             Author = "Your Name",
-            Version = "1.3.1",
+            Version = "1.3.2",
             Strings = new Dictionary<string, string>(baseDict, StringComparer.Ordinal)
         };
 

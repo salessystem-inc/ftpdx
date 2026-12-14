@@ -189,7 +189,11 @@ public static class BookmarkManager
                 if (!Enum.IsDefined(typeof(WorkspaceBoundaryMode), b.LocalWorkspaceMode)) b.LocalWorkspaceMode = WorkspaceBoundaryMode.Unrestricted;
                 if (!Enum.IsDefined(typeof(WorkspaceBoundaryMode), b.RemoteWorkspaceMode)) b.RemoteWorkspaceMode = WorkspaceBoundaryMode.Unrestricted;
                 if (b.AccentColorHex == null || (b.AccentColorHex.Length > 0 && !ServerProtectionHelper.IsValidHexColor(b.AccentColorHex))) b.AccentColorHex = "";
-                b.AllowedLocalWorkspaceDirs ??= new List<string>();
+                b.AllowedLocalWorkspaceDirs = (b.AllowedLocalWorkspaceDirs ?? new List<string>())
+                    .Where(d => !string.IsNullOrWhiteSpace(d))
+                    .Select(d => d.Trim())
+                    .Distinct(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal)
+                    .ToList();
                 cleaned.Add(b);
             }
             result = cleaned;
