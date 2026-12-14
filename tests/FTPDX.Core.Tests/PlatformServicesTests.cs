@@ -15934,19 +15934,47 @@ public sealed class PlatformServicesTests : IDisposable
     public void FfftpIniMigrator_PreservesUpTo32WorkersForFtpSftpAnd64WorkersForS3WebDav()
     {
         // v1.5.5:
+        // 1) FFFTP-compatible INI only exports FTP/FTPS (IsFtpFamily) and skips non-FTP (S3/WebDAV/SFTP) by design ->
+        //    Verify FTP/FTPS preserves up to 32 workers through INI export/import and S3 is reported as skipped!
         var bookmarks = new List<FtpBookmark>
         {
             new() { Name = "FtpFast", Host = "ftp.example.jp", Port = 21, User = "u", Encryption = EncryptionOption.ExplicitFtps, Workers = 32 },
-            new() { Name = "S3Fast", Host = "s3.amazonaws.com", Port = 443, User = "k", Encryption = EncryptionOption.AmazonS3, S3Bucket = "b", Workers = 64 }
+            new() { Name = "FtpPlainFast", Host = "plain.example.jp", Port = 21, User = "u", Encryption = EncryptionOption.PlainFtp, Workers = 24 },
+            new() { Name = "S3Fast", Host = "s3.amazonaws.com", Port = 443, User = "k", Encryption = EncryptionOption.AmazonS3, S3Bucket = "b", Workers = 64 },
+            new() { Name = "WebDavFast", Host = "dav.example.jp", Port = 443, User = "u", Encryption = EncryptionOption.WebDavHttps, Workers = 64 },
+            new() { Name = "SftpOver", Host = "sftp.example.jp", Port = 22, User = "u", Encryption = EncryptionOption.Sftp, Workers = 48 },
+            new() { Name = "S3Over", Host = "s3.amazonaws.com", Port = 443, User = "k", Encryption = EncryptionOption.AmazonS3, S3Bucket = "b2", Workers = 96 }
         };
         string iniPath = Path.Combine(_tempRoot, "v155_workers.ini");
-        FfftpIniMigrator.ExportToIni(iniPath, bookmarks, includePasswords: false);
-        var imported = FfftpIniMigrator.ImportFromIni(iniPath, masterPassword: null, includeGroupPrefix: false);
+        var expRes = FfftpIniMigrator.ExportToIni(iniPath, bookmarks, includePasswords: false);
+        Assert.Equal(2, expRes.ExportedCount);
+        Assert.Equal(4, expRes.SkippedNonFtpCount);
 
-        var ftpBm = imported.Bookmarks.Single(b => b.Name == "FtpFast");
-        var s3Bm = imported.Bookmarks.Single(b => b.Name == "S3Fast");
-        Assert.Equal(32, ftpBm.Workers);
-        Assert.Equal(64, s3Bm.Workers);
+        var imported = FfftpIniMigrator.ImportFromIni(iniPath, masterPassword: null, includeGroupPrefix: false);
+        Assert.Equal(2, imported.Bookmarks.Count);
+        Assert.Equal(32, imported.Bookmarks.Single(b => b.Name == "FtpFast").Workers);
+        Assert.Equal(24, imported.Bookmarks.Single(b => b.Name == "FtpPlainFast").Workers);
+
+        // 2) BookmarkManager JSON round-trip preserves up to 32 workers for FTP/SFTP and up to 64 workers for S3/WebDAV (clamping overflows)!
+        string bmDir = Path.Combine(_tempRoot, "v155_bm_workers_32_64");
+        Directory.CreateDirectory(bmDir);
+        string? prevDir = BookmarkManager.DirectoryOverride;
+        BookmarkManager.DirectoryOverride = bmDir;
+        try
+        {
+            BookmarkManager.Save(bookmarks);
+            var loaded = BookmarkManager.Load();
+            Assert.Equal(32, loaded.Single(b => b.Name == "FtpFast").Workers);
+            Assert.Equal(24, loaded.Single(b => b.Name == "FtpPlainFast").Workers);
+            Assert.Equal(64, loaded.Single(b => b.Name == "S3Fast").Workers);
+            Assert.Equal(64, loaded.Single(b => b.Name == "WebDavFast").Workers);
+            Assert.Equal(32, loaded.Single(b => b.Name == "SftpOver").Workers);
+            Assert.Equal(64, loaded.Single(b => b.Name == "S3Over").Workers);
+        }
+        finally
+        {
+            BookmarkManager.DirectoryOverride = prevDir;
+        }
     }
 
     [Fact]
