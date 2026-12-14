@@ -713,7 +713,10 @@ public record TransferResult(
     UploadBackupSummary? BackupSummary = null,
     int CanceledCount = 0,
     int ScanErrorCount = 0,
-    List<FailedTransferItem>? CanceledItems = null);
+    List<FailedTransferItem>? CanceledItems = null,
+    bool SecurityRejected = false,
+    string? FatalAbortReason = null,
+    int UnexpectedWorkerExceptionCount = 0);
 
 public record PreviewTopEntry(
     string TopName,
@@ -13935,10 +13938,7 @@ public class FtpTransferEngine : IAsyncDisposable
                             var workerClient = clientSlot.Current;
                             if (workerClient == null || !workerClient.IsConnected)
                             {
-                                await clientSlot.DisposeCurrentAsync();
-                                workerClient = CreateClient(connInfoSnapshot);
-                                await clientSlot.ReplaceAsync(workerClient);
-                                await ConnectClientAsync(workerClient, connInfoSnapshot, profileSnapshot, token, lockedEnc);
+                                throw new IOException("バックアップ用ワーカー接続が切断されているため、共通再接続管理へ委譲します。");
                             }
 
                             RemoteFileExistence existence;
@@ -14055,7 +14055,8 @@ public class FtpTransferEngine : IAsyncDisposable
                             else backupTurbo.MarkWorkerConnected(workerIdx);
                         },
                         waitIfGloballyThrottledAsync: WaitIfGloballyThrottledAsync,
-                        shouldAbortReconnectForLimit: backupTurbo != null ? () => backupTurbo.TryRetireIfExcessWorker(workerIdx) : null);
+                        shouldAbortReconnectForLimit: backupTurbo != null ? () => backupTurbo.TryRetireIfExcessWorker(workerIdx) : null,
+                        isClientConnected: () => clientSlot.Current?.IsConnected == true);
 
                     bool success = retryRes.Success;
                     string? lastErr = retryRes.LastError;
@@ -14184,9 +14185,24 @@ public class FtpTransferEngine : IAsyncDisposable
                 ManifestSyncRoot: manifestSyncRoot, UsedBackupLocalPaths: usedBackupPaths, DirectoryMapper: backupDirMapper);
         }
 
+        if (backupPoolSummary.SecurityRejected)
+        {
+            string reason = !string.IsNullOrWhiteSpace(backupPoolSummary.FatalErrorMessage)
+                ? $"セキュリティ検証拒否のためバックアップおよびアップロードを安全停止しました: {backupPoolSummary.FatalErrorMessage}"
+                : "セキュリティ検証拒否のためバックアップおよびアップロードを安全停止しました";
+            log($"[バックアップ失敗・セキュリティ安全中断] {reason}");
+            return new UploadBackupSummary(
+                true, finalBacked > 0 ? snapshotDir : "", finalChecked, finalBacked, finalNew, Math.Max(1, Math.Max(finalFailed, total - finalChecked)), finalBytes,
+                WasCanceled: false, AuthFailed: false, AbortedUpload: true, AbortReason: reason,
+                Snapshots: snapshots, ManifestPath: manifestPath, FilesDirectory: filesDir,
+                ManifestSyncRoot: manifestSyncRoot, UsedBackupLocalPaths: usedBackupPaths, DirectoryMapper: backupDirMapper);
+        }
+
         if (Volatile.Read(ref everConnectedBackupWorkers) == 0)
         {
-            const string reason = "バックアップ用のサーバー接続を確立できなかったためアップロードを中止しました";
+            string reason = !string.IsNullOrWhiteSpace(backupPoolSummary.FatalErrorMessage)
+                ? $"バックアップ用のサーバー接続を確立できなかったためアップロードを中止しました ({backupPoolSummary.FatalErrorMessage})"
+                : "バックアップ用のサーバー接続を確立できなかったためアップロードを中止しました";
             log($"[バックアップ失敗・安全中断] {reason}");
             return new UploadBackupSummary(
                 true, "", finalChecked, finalBacked, finalNew, total, finalBytes,
@@ -17065,7 +17081,10 @@ public class FtpTransferEngine : IAsyncDisposable
         FtpConnectionInfo connInfo,
         string sessionId,
         List<FailedTransferItem> canceledItems,
-        ConcurrentBag<FailedTransferItem> failures)
+        ConcurrentBag<FailedTransferItem> failures,
+        bool securityRejected = false,
+        string? fatalAbortReason = null,
+        int unexpectedExceptionCount = 0)
     {
         int newlyFailed = 0;
         for (int i = 0; i < jobs.Count; i++)
@@ -17096,11 +17115,35 @@ public class FtpTransferEngine : IAsyncDisposable
                 }
                 else
                 {
-                    string reason = authFailed
-                        ? "530: 認証エラーのため転送中止"
-                        : (activeWorkersCount == 0
-                            ? "サーバーへのワーカー接続を確立できませんでした"
-                            : "転送中断のため未完了");
+                    string reason;
+                    if (authFailed)
+                    {
+                        reason = "530: 認証エラーのため転送中止";
+                    }
+                    else if (securityRejected)
+                    {
+                        reason = !string.IsNullOrWhiteSpace(fatalAbortReason)
+                            ? $"セキュリティ検証拒否のため安全停止: {fatalAbortReason}"
+                            : "セキュリティ検証拒否のため安全停止";
+                    }
+                    else if (unexpectedExceptionCount > 0)
+                    {
+                        reason = !string.IsNullOrWhiteSpace(fatalAbortReason)
+                            ? $"ワーカー異常終了のため転送中断: {fatalAbortReason}"
+                            : "ワーカー異常終了のため転送中断";
+                    }
+                    else if (!string.IsNullOrWhiteSpace(fatalAbortReason))
+                    {
+                        reason = fatalAbortReason;
+                    }
+                    else if (activeWorkersCount == 0)
+                    {
+                        reason = "サーバーへのワーカー接続を確立できませんでした";
+                    }
+                    else
+                    {
+                        reason = "転送中断のため未完了";
+                    }
                     jobStates[i] = JobLifecycleState.Failed;
                     newlyFailed++;
                     failures.Add(new FailedTransferItem(
@@ -17707,10 +17750,7 @@ public class FtpTransferEngine : IAsyncDisposable
                             var workerClient = clientSlot.Current;
                             if (workerClient == null || !workerClient.IsConnected)
                             {
-                                await clientSlot.DisposeCurrentAsync();
-                                workerClient = CreateClient(connInfoSnapshot);
-                                await clientSlot.ReplaceAsync(workerClient);
-                                await ConnectClientAsync(workerClient, connInfoSnapshot, profileSnapshot, token, lockedEnc);
+                                throw new IOException("ワーカー接続が切断されているため、共通再接続管理へ委譲します。");
                             }
 
                             var streamProgress = new SyncProgress<FtpProgress>(p =>
@@ -17974,7 +18014,8 @@ public class FtpTransferEngine : IAsyncDisposable
                             else turboController.MarkWorkerConnected(workerIdx);
                         },
                         waitIfGloballyThrottledAsync: WaitIfGloballyThrottledAsync,
-                        shouldAbortReconnectForLimit: turboController != null ? () => turboController.TryRetireIfExcessWorker(workerIdx) : null);
+                        shouldAbortReconnectForLimit: turboController != null ? () => turboController.TryRetireIfExcessWorker(workerIdx) : null,
+                        isClientConnected: () => clientSlot.Current?.IsConnected == true);
 
                     bool success = retryRes.Success;
                     string? lastErr = retryRes.LastError;
@@ -18097,7 +18138,10 @@ public class FtpTransferEngine : IAsyncDisposable
             connInfoSnapshot,
             sessionId,
             canceledItems,
-            failures);
+            failures,
+            securityRejected: transferPoolSummary.SecurityRejected,
+            fatalAbortReason: transferPoolSummary.FatalErrorMessage,
+            unexpectedExceptionCount: transferPoolSummary.UnexpectedExceptions.Count);
         if (extraFailed > 0) Interlocked.Add(ref failed, extraFailed);
 
         ReportProgressNow();
@@ -18110,7 +18154,10 @@ public class FtpTransferEngine : IAsyncDisposable
             AuthFailed: authFailed,
             Failures: failures.ToList(),
             CanceledCount: canceledItems.Count,
-            CanceledItems: canceledItems);
+            CanceledItems: canceledItems,
+            SecurityRejected: transferPoolSummary.SecurityRejected,
+            FatalAbortReason: transferPoolSummary.FatalErrorMessage,
+            UnexpectedWorkerExceptionCount: transferPoolSummary.UnexpectedExceptions.Count);
     }
 
     /// <summary>
@@ -18337,7 +18384,8 @@ public class FtpTransferEngine : IAsyncDisposable
         Action<string, ConcurrencyErrorSeverity>? onThrottleDetectedWithSeverity = null,
         Action<bool>? onReconnectStateChanged = null,
         Func<CancellationToken, Task>? waitIfGloballyThrottledAsync = null,
-        Func<bool>? shouldAbortReconnectForLimit = null)
+        Func<bool>? shouldAbortReconnectForLimit = null,
+        Func<bool>? isClientConnected = null)
     {
         void EmitThrottle(string reason, ConcurrencyErrorSeverity severity)
         {
@@ -18350,8 +18398,85 @@ public class FtpTransferEngine : IAsyncDisposable
         string? lastError = null;
         bool isCurrentlyReconnecting = false;
 
+        async Task<(bool Connected, RetryExecutionResult? TerminalResult, string? ReconnectError)> RunManagedReconnectStepAsync(int currentAttempt)
+        {
+            if (waitIfGloballyThrottledAsync != null) await waitIfGloballyThrottledAsync(ct);
+
+            if (shouldAbortReconnectForLimit?.Invoke() == true)
+            {
+                log($"[再接続中止・並列縮退] {targetName}: 並列上限縮小により余剰ワーカーを安全退出させ、他ワーカーへジョブを引き継ぎます。");
+                return (false, new RetryExecutionResult(false, "並列上限縮小により他ワーカーへ再配分", IsAuthFatal: false, IsSecurityRejected: false, AbortedByLimitForRequeue: true), null);
+            }
+
+            isCurrentlyReconnecting = true;
+            onReconnectStateChanged?.Invoke(true);
+            try
+            {
+                await reconnect(ct);
+                isCurrentlyReconnecting = false;
+                onReconnectStateChanged?.Invoke(false);
+                return (true, null, null);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception recEx)
+            {
+                var recAuth = FindRemoteAuthenticationException(recEx);
+                if (recAuth != null || IsDefinitiveFtpAuthenticationFailure(recEx))
+                {
+                    string msg = recAuth?.Message ?? recEx.Message;
+                    log($"[再接続・認証失敗] {targetName}: {msg}");
+                    return (false, new RetryExecutionResult(false, msg, IsAuthFatal: true), msg);
+                }
+                if (TransferConcurrencyPolicy.IsSecurityRejectionConnectError(recEx))
+                {
+                    log($"[再接続・セキュリティ拒否] {targetName}: {recEx.Message}");
+                    return (false, new RetryExecutionResult(false, recEx.Message, IsAuthFatal: false, IsSecurityRejected: true), recEx.Message);
+                }
+                var recSev = TransferConcurrencyPolicy.ClassifyConcurrencyError(recEx);
+                if (recSev != ConcurrencyErrorSeverity.None)
+                {
+                    EmitThrottle($"再接続時の接続制限 ({recEx.Message})", recSev);
+                    if (!retryDelayOverrideMs.HasValue || retryDelayOverrideMs.Value > 0)
+                    {
+                        TriggerGlobalThrottle(retryDelayOverrideMs.HasValue ? Math.Max(0, retryDelayOverrideMs.Value) : 3000);
+                    }
+                    log($"[再接続・接続制限検知] {targetName}: {recEx.Message}");
+                }
+                else
+                {
+                    log($"[再接続一時失敗] {targetName}: {recEx.Message}");
+                }
+                return (false, null, recEx.Message);
+            }
+        }
+
         for (int attempt = 0; attempt <= maxRetries; attempt++)
         {
+            // P2-02 (v1.5.4): 試行開始時に未接続状態であれば、直接接続せず必ず共通の再接続パイプライン
+            // （最新グローバル待機期限・最新並列上限確認・再接続中状態管理・認証/セキュリティ/制限分類）を通す
+            if (isClientConnected != null && !isClientConnected())
+            {
+                var (reconnected, terminal, recErr) = await RunManagedReconnectStepAsync(attempt);
+                if (terminal != null) return terminal;
+                if (!reconnected)
+                {
+                    lastError = recErr ?? lastError ?? "サーバーへの再接続に失敗しました";
+                    if (attempt == maxRetries)
+                    {
+                        log($"[失敗・再接続不能] {targetName}: {lastError}");
+                        return new RetryExecutionResult(false, lastError, IsAuthFatal: false);
+                    }
+                    int recBackoff = retryDelayOverrideMs.HasValue
+                        ? Math.Max(0, retryDelayOverrideMs.Value)
+                        : 1000 * (1 << attempt) + Random.Shared.Next(150, 650);
+                    if (recBackoff > 0) await Task.Delay(recBackoff, ct);
+                    continue;
+                }
+            }
+
             try
             {
                 await action(ct);
@@ -18462,57 +18587,9 @@ public class FtpTransferEngine : IAsyncDisposable
                 }
 
                 if (delayMs > 0) await Task.Delay(delayMs, ct);
-                if (waitIfGloballyThrottledAsync != null) await waitIfGloballyThrottledAsync(ct);
-
-                // P2-03 (v1.5.3): 再接続開始前に最新の並列上限を再確認し、縮退で余剰となったワーカーは新規接続を開かずにジョブを引き継ぐ
-                if (shouldAbortReconnectForLimit?.Invoke() == true)
-                {
-                    log($"[再接続中止・並列縮退] {targetName}: 並列上限縮小により余剰ワーカーを安全退出させ、他ワーカーへジョブを引き継ぎます。");
-                    return new RetryExecutionResult(false, "並列上限縮小により他ワーカーへ再配分", IsAuthFatal: false, IsSecurityRejected: false, AbortedByLimitForRequeue: true);
-                }
-
-                // P2-02 (v1.5.2/v1.5.3): 再接続中状態を追跡し、再接続時の認証失敗・セキュリティ拒否・接続制限を確実に伝播する
-                isCurrentlyReconnecting = true;
-                onReconnectStateChanged?.Invoke(true);
-                try
-                {
-                    await reconnect(ct);
-                    isCurrentlyReconnecting = false;
-                    onReconnectStateChanged?.Invoke(false);
-                }
-                catch (OperationCanceledException) when (ct.IsCancellationRequested)
-                {
-                    throw;
-                }
-                catch (Exception recEx)
-                {
-                    var recAuth = FindRemoteAuthenticationException(recEx);
-                    if (recAuth != null || IsDefinitiveFtpAuthenticationFailure(recEx))
-                    {
-                        string msg = recAuth?.Message ?? recEx.Message;
-                        log($"[再接続・認証失敗] {targetName}: {msg}");
-                        return new RetryExecutionResult(false, msg, IsAuthFatal: true);
-                    }
-                    if (TransferConcurrencyPolicy.IsSecurityRejectionConnectError(recEx))
-                    {
-                        log($"[再接続・セキュリティ拒否] {targetName}: {recEx.Message}");
-                        return new RetryExecutionResult(false, recEx.Message, IsAuthFatal: false, IsSecurityRejected: true);
-                    }
-                    var recSev = TransferConcurrencyPolicy.ClassifyConcurrencyError(recEx);
-                    if (recSev != ConcurrencyErrorSeverity.None)
-                    {
-                        EmitThrottle($"再接続時の接続制限 ({recEx.Message})", recSev);
-                        if (!retryDelayOverrideMs.HasValue || retryDelayOverrideMs.Value > 0)
-                        {
-                            TriggerGlobalThrottle(retryDelayOverrideMs.HasValue ? Math.Max(0, retryDelayOverrideMs.Value) : 3000);
-                        }
-                        log($"[再接続・接続制限検知] {targetName}: {recEx.Message}");
-                    }
-                    else
-                    {
-                        log($"[再接続一時失敗] {targetName}: {recEx.Message}");
-                    }
-                }
+                var (_, postRecTerminal, postRecErr) = await RunManagedReconnectStepAsync(attempt);
+                if (postRecTerminal != null) return postRecTerminal;
+                if (!string.IsNullOrWhiteSpace(postRecErr)) lastError = postRecErr;
             }
         }
 

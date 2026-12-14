@@ -15549,5 +15549,239 @@ public sealed class PlatformServicesTests : IDisposable
         Assert.Equal(summary.EverConnectedWorkers, disposedCount);
         Assert.Equal(0, ctrl.InFlightWorkerCount);
     }
+
+    [Fact]
+    public async Task ManagedWorkerPool_TerminatesInBoundedTimeWithoutInfiniteLoopWhenReplacementLimitIsReachedOnRequeuedJobs()
+    {
+        // P1-01 (v1.5.4): Reproduces the EXACT infinite-loop condition!
+        // Worker requeues a job (e.g. reconnect aborted by limit shrink), active workers drop to 0,
+        // and maxReplacementSpawns (1) is exhausted -> MUST terminate cleanly in bounded time (< 3s)
+        // with ReplacementLimitReached=true, RemainingRequeuedJobs > 0, and non-empty FatalErrorMessage!
+        var ch = System.Threading.Channels.Channel.CreateUnbounded<int>();
+        ch.Writer.TryWrite(101);
+        ch.Writer.TryWrite(102);
+        ch.Writer.Complete();
+
+        var ctrl = new AutoTurboConcurrencyController(EncryptionOption.ExplicitFtps, totalJobs: 2, initialWorkersOverride: 1);
+        int disposedCount = 0;
+
+        Task<ManagedWorkerPoolSummary> poolTask = AutoTurboConcurrencyController.RunManagedWorkerPoolWithSlotAsync<int, object>(
+            jobReader: ch.Reader,
+            totalJobCount: 2,
+            fixedMaxWorkers: 1,
+            controller: ctrl,
+            waitIfGloballyThrottledAsync: null,
+            connectWorkerAsync: (_, _, _) => Task.FromResult(new WorkerConnectResult<object>(WorkerConnectOutcomeKind.Succeeded, new object())),
+            disposeClientAsync: (_, _) => { Interlocked.Increment(ref disposedCount); return ValueTask.CompletedTask; },
+            processJobAsync: (_, slot, _, _) =>
+                Task.FromResult(new WorkerJobResult<object>(slot.Current, CompletedForRampUp: false, IsAuthFatal: false, RequeueJob: true)),
+            onAuthFatal: null,
+            onSecurityRejected: null,
+            onRampUp: null,
+            ct: CancellationToken.None,
+            initialStaggerMs: 0,
+            maxReplacementSpawns: 1);
+
+        var finished = await Task.WhenAny(poolTask, Task.Delay(TimeSpan.FromSeconds(5)));
+        Assert.Same(poolTask, finished); // Proves ZERO infinite loop!
+
+        var summary = await poolTask;
+        Assert.True(summary.ReplacementLimitReached);
+        Assert.True(summary.RemainingRequeuedJobs >= 1);
+        Assert.False(string.IsNullOrWhiteSpace(summary.FatalErrorMessage));
+        Assert.Equal(summary.EverConnectedWorkers, disposedCount);
+        Assert.Equal(0, ctrl.InFlightWorkerCount);
+    }
+
+    [Fact]
+    public async Task ManagedWorkerPool_HoldsConnectionSlotThroughDisposeWhenExcessWorkersRetireUnderShrink()
+    {
+        // P2-01 (v1.5.4): 3 active workers shrink to 2 -> the 1 retiring worker MUST remain counted in
+        // RetiringWorkerCount & InFlightWorkerCount DURING disposeClientAsync (preventing premature slot reuse),
+        // and release the slot ONLY AFTER disposeClientAsync finishes!
+        var ch = System.Threading.Channels.Channel.CreateUnbounded<int>();
+        for (int i = 0; i < 6; i++) ch.Writer.TryWrite(i);
+        ch.Writer.Complete();
+
+        var ctrl = new AutoTurboConcurrencyController(
+            EncryptionOption.ExplicitFtps, totalJobs: 6,
+            initialWorkersOverride: 3,
+            minRampIntervalOverride: TimeSpan.FromMinutes(10),
+            throttleCoalesceWindowOverride: TimeSpan.Zero);
+
+        using var allThreeConnected = new CountdownEvent(3);
+        int shrunk = 0;
+        int sawRetiringSlotHeldDuringDispose = 0;
+
+        await AutoTurboConcurrencyController.RunManagedWorkerPoolWithSlotAsync<int, object>(
+            jobReader: ch.Reader,
+            totalJobCount: 6,
+            fixedMaxWorkers: 3,
+            controller: ctrl,
+            waitIfGloballyThrottledAsync: null,
+            connectWorkerAsync: async (_, _, tok) =>
+            {
+                await Task.Delay(5, tok);
+                return new WorkerConnectResult<object>(WorkerConnectOutcomeKind.Succeeded, new object());
+            },
+            disposeClientAsync: async (_, tok) =>
+            {
+                if (ctrl.RetiringWorkerCount > 0 && ctrl.InFlightWorkerCount >= ctrl.ActiveWorkerCount + ctrl.RetiringWorkerCount)
+                {
+                    Interlocked.Increment(ref sawRetiringSlotHeldDuringDispose);
+                }
+                await Task.Delay(25, tok);
+            },
+            processJobAsync: async (_, slot, _, tok) =>
+            {
+                if (allThreeConnected.CurrentCount > 0)
+                {
+                    try { allThreeConnected.Signal(); } catch { }
+                }
+                await Task.Delay(10, tok);
+                if (Interlocked.Exchange(ref shrunk, 1) == 0)
+                {
+                    ctrl.RecordThrottleSignal(ConcurrencyErrorSeverity.ConfirmedServerLimit, activeWorkerCountHint: 3);
+                }
+                return new WorkerJobResult<object>(slot.Current, CompletedForRampUp: false, IsAuthFatal: false);
+            },
+            onAuthFatal: null,
+            onSecurityRejected: null,
+            onRampUp: null,
+            ct: CancellationToken.None,
+            initialStaggerMs: 0);
+
+        Assert.True(sawRetiringSlotHeldDuringDispose >= 1);
+        Assert.Equal(0, ctrl.RetiringWorkerCount);
+        Assert.Equal(0, ctrl.InFlightWorkerCount);
+    }
+
+    [Fact]
+    public async Task ExecuteWithRetryDetailedAsync_EnforcesThrottleWaitAndLimitCheckWhenRecoveringFromDisconnectedState()
+    {
+        // P2-02 (v1.5.4): When reconnect failed on attempt 0 leaving client disconnected, attempt 1 MUST NOT
+        // invoke action directly; it MUST run RunManagedReconnectStepAsync (checking global throttle wait AND limit shrink)!
+        await using var engine = new FtpTransferEngine();
+        bool clientConnected = false;
+        int throttleWaits = 0;
+        int limitChecks = 0;
+        int actionCalls = 0;
+        int reconnectCalls = 0;
+
+        // Case 1: Limit shrunk -> aborts before opening socket and returns AbortedByLimitForRequeue=true!
+        var resAbort = await engine.ExecuteWithRetryDetailedAsync(
+            action: _ => { actionCalls++; return Task.CompletedTask; },
+            reconnect: _ => { reconnectCalls++; clientConnected = true; return Task.CompletedTask; },
+            targetName: "/httpdocs/file.php",
+            log: _ => { },
+            ct: CancellationToken.None,
+            retryDelayOverrideMs: 0,
+            waitIfGloballyThrottledAsync: _ => { throttleWaits++; return Task.CompletedTask; },
+            shouldAbortReconnectForLimit: () => { limitChecks++; return true; },
+            isClientConnected: () => clientConnected);
+
+        Assert.False(resAbort.Success);
+        Assert.True(resAbort.AbortedByLimitForRequeue);
+        Assert.Equal(1, throttleWaits);
+        Assert.Equal(1, limitChecks);
+        Assert.Equal(0, reconnectCalls);
+        Assert.Equal(0, actionCalls);
+
+        // Case 2: Reconnect succeeds on attempt 1 after failing on attempt 0 -> waits throttle & checks limit on BOTH attempts!
+        throttleWaits = 0;
+        limitChecks = 0;
+        reconnectCalls = 0;
+        actionCalls = 0;
+        clientConnected = false;
+        var resRecover = await engine.ExecuteWithRetryDetailedAsync(
+            action: _ => { actionCalls++; return Task.CompletedTask; },
+            reconnect: _ =>
+            {
+                reconnectCalls++;
+                if (reconnectCalls == 1) throw new IOException("Reconnect glitch #1");
+                clientConnected = true;
+                return Task.CompletedTask;
+            },
+            targetName: "/httpdocs/file2.php",
+            log: _ => { },
+            ct: CancellationToken.None,
+            retryDelayOverrideMs: 0,
+            waitIfGloballyThrottledAsync: _ => { throttleWaits++; return Task.CompletedTask; },
+            shouldAbortReconnectForLimit: () => { limitChecks++; return false; },
+            isClientConnected: () => clientConnected);
+
+        Assert.True(resRecover.Success);
+        Assert.Equal(2, reconnectCalls);
+        Assert.Equal(2, throttleWaits);
+        Assert.Equal(2, limitChecks);
+        Assert.Equal(1, actionCalls);
+    }
+
+    [Fact]
+    public void CollectUnfinishedJobsWithSafetyFlags_PropagatesSecurityRejectionWorkerExceptionAndReplacementLimitReasons()
+    {
+        // P2-03 & P1-01 (v1.5.4): Unfinished jobs MUST receive explicit structured reasons instead of generic failure text!
+        var conn = new FtpConnectionInfo("prod.example.jp", 22, "deploy", "pw", EncryptionOption.Sftp);
+        var jobs = new List<TransferJob>
+        {
+            new("/httpdocs/a.php", Path.Combine(_tempRoot, "a.php"), 100, true, TransferJobKind.FileTransfer)
+        };
+
+        // 1) SecurityRejected reason
+        var states1 = new Dictionary<int, JobLifecycleState> { [0] = JobLifecycleState.Pending };
+        var fail1 = new ConcurrentBag<FailedTransferItem>();
+        int added1 = FtpTransferEngine.CollectUnfinishedJobsWithSafetyFlags(
+            jobs, states1, new[] { false }, wasCanceled: false, authFailed: false, activeWorkersCount: 0,
+            "sftp://prod.example.jp:22|deploy", conn, "s1", new List<FailedTransferItem>(), fail1,
+            securityRejected: true, fatalAbortReason: "SSH host key fingerprint mismatch");
+        Assert.Equal(1, added1);
+        Assert.Contains("セキュリティ検証拒否", fail1.Single().ErrorMessage);
+        Assert.Contains("SSH host key fingerprint mismatch", fail1.Single().ErrorMessage);
+
+        // 2) Unexpected worker exception reason
+        var states2 = new Dictionary<int, JobLifecycleState> { [0] = JobLifecycleState.InProgress };
+        var fail2 = new ConcurrentBag<FailedTransferItem>();
+        int added2 = FtpTransferEngine.CollectUnfinishedJobsWithSafetyFlags(
+            jobs, states2, new[] { false }, wasCanceled: false, authFailed: false, activeWorkersCount: 2,
+            "sftp://prod.example.jp:22|deploy", conn, "s2", new List<FailedTransferItem>(), fail2,
+            securityRejected: false, fatalAbortReason: "NullReferenceException in parser", unexpectedExceptionCount: 1);
+        Assert.Equal(1, added2);
+        Assert.Contains("ワーカー異常終了", fail2.Single().ErrorMessage);
+        Assert.Contains("NullReferenceException in parser", fail2.Single().ErrorMessage);
+
+        // 3) Replacement limit reached (requeued job preserved as Failed with explicit reason!)
+        var states3 = new Dictionary<int, JobLifecycleState> { [0] = JobLifecycleState.Pending };
+        var fail3 = new ConcurrentBag<FailedTransferItem>();
+        int added3 = FtpTransferEngine.CollectUnfinishedJobsWithSafetyFlags(
+            jobs, states3, new[] { false }, wasCanceled: false, authFailed: false, activeWorkersCount: 1,
+            "sftp://prod.example.jp:22|deploy", conn, "s3", new List<FailedTransferItem>(), fail3,
+            securityRejected: false, fatalAbortReason: "ワーカーの補充上限に達したため、残りの再配分ジョブを未完了として安全終了しました。");
+        Assert.Equal(1, added3);
+        Assert.Contains("補充上限", fail3.Single().ErrorMessage);
+    }
+
+    [Fact]
+    public void TransferConcurrencyPolicy_DoesNotMisclassifyFileCountQuotaOrDiskLimitsAsServerConcurrencyCap()
+    {
+        // P2-04 (v1.5.4): Non-concurrency resource limits MUST classify as None (NEVER ConfirmedServerLimit!)
+        Assert.Equal(ConcurrencyErrorSeverity.None,
+            TransferConcurrencyPolicy.ClassifyConcurrencyError(new IOException("550 Maximum number of files in directory exceeded")));
+        Assert.Equal(ConcurrencyErrorSeverity.None,
+            TransferConcurrencyPolicy.ClassifyConcurrencyError(new RemoteProtocolRejectionException("552", "552 Disk quota exceeded: maximum number of objects reached")));
+        Assert.Equal(ConcurrencyErrorSeverity.None,
+            TransferConcurrencyPolicy.ClassifyConcurrencyError(new RemoteProtocolRejectionException("452", "452 Insufficient storage space")));
+        Assert.Equal(ConcurrencyErrorSeverity.None,
+            TransferConcurrencyPolicy.ClassifyConcurrencyError(new IOException("Maximum number of retries exceeded")));
+        Assert.Equal(ConcurrencyErrorSeverity.None,
+            TransferConcurrencyPolicy.ClassifyConcurrencyError(new RemoteProtocolRejectionException("550", "550 File size limit exceeded")));
+
+        // Genuine server concurrency limits STILL classify strictly as ConfirmedServerLimit!
+        Assert.Equal(ConcurrencyErrorSeverity.ConfirmedServerLimit,
+            TransferConcurrencyPolicy.ClassifyConcurrencyError(new RemoteProtocolRejectionException("421", "421 Maximum number of connections (8) from your IP reached")));
+        Assert.Equal(ConcurrencyErrorSeverity.ConfirmedServerLimit,
+            TransferConcurrencyPolicy.ClassifyConcurrencyError(new RemoteProtocolRejectionException("421", "421 Maximum number of simultaneous sessions exceeded")));
+        Assert.Equal(ConcurrencyErrorSeverity.ConfirmedServerLimit,
+            TransferConcurrencyPolicy.ClassifyConcurrencyError(new RemoteProtocolRejectionException("429", "429 Rate limit exceeded")));
+    }
 }
 

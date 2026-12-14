@@ -2,7 +2,7 @@
   "code": "en",
   "name": "English",
   "author": "salessystem-inc",
-  "version": "1.5.3",
+  "version": "1.5.4",
   "strings": {
     "app.title": "FTPDX {0} — Lightweight Resilient Parallel FTP/FTPS Client",
     "app.about_title": "About FTPDX",
@@ -666,6 +666,8 @@
     "status.auto_turbo_active": "⚡ Auto-Turbo: {0}x",
     "status.auto_turbo_learned": "⚡ Auto-Turbo: {0}x (Learned Cap)",
     "menu.cmd.reset_auto_turbo_cap": "⚡ Reset Auto-Turbo Learned Caps(&T)",
-    "status.auto_turbo_cap_reset": "Auto-Turbo learned per-server concurrency caps have been reset."
+    "status.auto_turbo_cap_reset": "Auto-Turbo learned per-server concurrency caps have been reset.",
+    "msg.transfer_security_stopped": "{0} stopped safely due to security verification rejection (incomplete: {1:N0}): {2}",
+    "msg.transfer_worker_abort_suffix": " / ⚠ Aborted: {0}"
   }
 }

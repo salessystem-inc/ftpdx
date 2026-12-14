@@ -113,7 +113,9 @@ public sealed record ManagedWorkerPoolSummary(
     bool AuthFailed,
     bool SecurityRejected,
     string? FatalErrorMessage = null,
-    IReadOnlyList<Exception>? UnexpectedWorkerExceptions = null)
+    IReadOnlyList<Exception>? UnexpectedWorkerExceptions = null,
+    int RemainingRequeuedJobs = 0,
+    bool ReplacementLimitReached = false)
 {
     public IReadOnlyList<Exception> UnexpectedExceptions => UnexpectedWorkerExceptions ?? Array.Empty<Exception>();
 }
@@ -191,23 +193,30 @@ public static class TransferConcurrencyPolicy
             {
                 string code = (ftpEx.CompletionCode ?? "").Trim();
                 string fm = (ftpEx.Message ?? "").Trim();
-                if (ContainsConfirmedServerLimitKeyword(fm))
+                // P2-04 (v1.5.4): 550/552/452 等のファイル操作・ディスク容量エラーは並列制限へ誤分類しない
+                bool isNonConcurrencyCode = code is "550" or "552" or "553" or "452";
+                if (!isNonConcurrencyCode && !IsNonConcurrencyResourceLimitMessage(fm) && ContainsConfirmedServerLimitKeyword(fm))
                 {
                     return ConcurrencyErrorSeverity.ConfirmedServerLimit;
                 }
                 if (code == "421")
                 {
-                    // P2-05 (v1.5.3): FTP 421 全般（例: "421 Service not available" / "421 Idle timeout" / "421 Shutting down"）は
-                    // 同時接続制限と断定せず TemporaryCongestion として扱い、サーバー上限の誤学習を防ぐ
                     best = Merge(best, ConcurrencyErrorSeverity.TemporaryCongestion);
                 }
+                cur = cur.InnerException;
+                continue;
             }
 
             if (cur is RemoteProtocolRejectionException rejEx)
             {
                 string sc = (rejEx.StatusCode ?? "").Trim();
                 string rm = (rejEx.Message ?? "").Trim();
-                if (sc == "429" || ContainsConfirmedServerLimitKeyword(rm))
+                bool isNonConcurrencyStatus = sc is "400" or "401" or "403" or "404" or "409" or "413" or "550" or "552" or "553" or "452";
+                if (sc == "429")
+                {
+                    return ConcurrencyErrorSeverity.ConfirmedServerLimit;
+                }
+                if (!isNonConcurrencyStatus && !IsNonConcurrencyResourceLimitMessage(rm) && ContainsConfirmedServerLimitKeyword(rm))
                 {
                     return ConcurrencyErrorSeverity.ConfirmedServerLimit;
                 }
@@ -215,10 +224,12 @@ public static class TransferConcurrencyPolicy
                 {
                     best = Merge(best, ConcurrencyErrorSeverity.TemporaryCongestion);
                 }
-                else if (ContainsTemporaryCongestionKeyword(rm))
+                else if (!isNonConcurrencyStatus && !IsNonConcurrencyResourceLimitMessage(rm) && ContainsTemporaryCongestionKeyword(rm))
                 {
                     best = Merge(best, ConcurrencyErrorSeverity.TemporaryCongestion);
                 }
+                cur = cur.InnerException;
+                continue;
             }
 
             if (!string.IsNullOrWhiteSpace(cur.Message))
@@ -227,6 +238,10 @@ public static class TransferConcurrencyPolicy
                 if (ContainsClientResourceExhaustionKeyword(msg))
                 {
                     best = Merge(best, ConcurrencyErrorSeverity.ClientResourceExhaustion);
+                }
+                else if (IsNonConcurrencyResourceLimitMessage(msg))
+                {
+                    // ファイル数上限・ディスク容量・クォータ超過等は並列制限と無関係のためスキップ
                 }
                 else if (ContainsConfirmedServerLimitKeyword(msg))
                 {
@@ -284,19 +299,49 @@ public static class TransferConcurrencyPolicy
                m.Contains("no buffer space available", StringComparison.OrdinalIgnoreCase);
     }
 
+    private static bool IsNonConcurrencyResourceLimitMessage(string? message)
+    {
+        if (string.IsNullOrWhiteSpace(message)) return false;
+        string m = message.Trim();
+        return m.Contains("maximum number of files", StringComparison.OrdinalIgnoreCase) ||
+               m.Contains("maximum number of directories", StringComparison.OrdinalIgnoreCase) ||
+               m.Contains("maximum number of folders", StringComparison.OrdinalIgnoreCase) ||
+               m.Contains("maximum number of objects", StringComparison.OrdinalIgnoreCase) ||
+               m.Contains("maximum number of entries", StringComparison.OrdinalIgnoreCase) ||
+               m.Contains("maximum number of items", StringComparison.OrdinalIgnoreCase) ||
+               m.Contains("maximum number of retries", StringComparison.OrdinalIgnoreCase) ||
+               m.Contains("maximum number of parts", StringComparison.OrdinalIgnoreCase) ||
+               m.Contains("disk quota", StringComparison.OrdinalIgnoreCase) ||
+               m.Contains("quota exceeded", StringComparison.OrdinalIgnoreCase) ||
+               m.Contains("storage quota", StringComparison.OrdinalIgnoreCase) ||
+               m.Contains("no space left", StringComparison.OrdinalIgnoreCase) ||
+               m.Contains("file size limit", StringComparison.OrdinalIgnoreCase) ||
+               m.Contains("inode limit", StringComparison.OrdinalIgnoreCase);
+    }
+
     private static bool ContainsConfirmedServerLimitKeyword(string? message)
     {
         if (string.IsNullOrWhiteSpace(message)) return false;
         string m = message.Trim();
+        if (IsNonConcurrencyResourceLimitMessage(m)) return false;
         return m.Contains("too many connections", StringComparison.OrdinalIgnoreCase) ||
                m.Contains("too many users", StringComparison.OrdinalIgnoreCase) ||
+               m.Contains("too many logins", StringComparison.OrdinalIgnoreCase) ||
+               m.Contains("too many sessions", StringComparison.OrdinalIgnoreCase) ||
                m.Contains("max connections", StringComparison.OrdinalIgnoreCase) ||
-               m.Contains("maximum number of", StringComparison.OrdinalIgnoreCase) ||
+               m.Contains("maximum number of connections", StringComparison.OrdinalIgnoreCase) ||
+               m.Contains("maximum number of clients", StringComparison.OrdinalIgnoreCase) ||
+               m.Contains("maximum number of users", StringComparison.OrdinalIgnoreCase) ||
+               m.Contains("maximum number of simultaneous", StringComparison.OrdinalIgnoreCase) ||
+               m.Contains("maximum number of logins", StringComparison.OrdinalIgnoreCase) ||
+               m.Contains("maximum number of sessions", StringComparison.OrdinalIgnoreCase) ||
                m.Contains("max clients", StringComparison.OrdinalIgnoreCase) ||
                m.Contains("simultaneous connections", StringComparison.OrdinalIgnoreCase) ||
                m.Contains("connections from this ip", StringComparison.OrdinalIgnoreCase) ||
                m.Contains("connections from your ip", StringComparison.OrdinalIgnoreCase) ||
                m.Contains("rate limit", StringComparison.OrdinalIgnoreCase) ||
+               m.Contains("rate-limit", StringComparison.OrdinalIgnoreCase) ||
+               m.Contains("ratelimit", StringComparison.OrdinalIgnoreCase) ||
                m.Contains("slow down", StringComparison.OrdinalIgnoreCase) ||
                m.Contains("slowdown", StringComparison.OrdinalIgnoreCase) ||
                m.Contains("too many requests", StringComparison.OrdinalIgnoreCase) ||
@@ -399,6 +444,7 @@ public sealed class AutoTurboConcurrencyController
     private readonly HashSet<int> _connectingWorkerIds = new();
     private readonly HashSet<int> _activeWorkerIds = new();
     private readonly HashSet<int> _reconnectingWorkerIds = new();
+    private readonly HashSet<int> _retiringWorkerIds = new();
 
     private int _currentLimit;
     private int _effectiveCeiling;
@@ -457,15 +503,17 @@ public sealed class AutoTurboConcurrencyController
     public int ActiveWorkerCount { get { lock (_sync) return _activeWorkerIds.Count; } }
     public int ConnectingWorkerCount { get { lock (_sync) return _connectingWorkerIds.Count; } }
     public int ReconnectingWorkerCount { get { lock (_sync) return _reconnectingWorkerIds.Count; } }
-    public int InFlightWorkerCount { get { lock (_sync) return _activeWorkerIds.Count + _connectingWorkerIds.Count + _reconnectingWorkerIds.Count; } }
+    public int RetiringWorkerCount { get { lock (_sync) return _retiringWorkerIds.Count; } }
+    public int InFlightWorkerCount { get { lock (_sync) return _activeWorkerIds.Count + _connectingWorkerIds.Count + _reconnectingWorkerIds.Count + _retiringWorkerIds.Count; } }
     public int ProtocolMax => _protocolMax;
 
     public bool TryBeginWorkerConnect(int workerId)
     {
         lock (_sync)
         {
-            if (_activeWorkerIds.Count + _connectingWorkerIds.Count + _reconnectingWorkerIds.Count >= _currentLimit)
+            if (_activeWorkerIds.Count + _connectingWorkerIds.Count + _reconnectingWorkerIds.Count + _retiringWorkerIds.Count >= _currentLimit)
                 return false;
+            _retiringWorkerIds.Remove(workerId);
             _connectingWorkerIds.Add(workerId);
             return true;
         }
@@ -476,7 +524,7 @@ public sealed class AutoTurboConcurrencyController
         lock (_sync)
         {
             if (!_connectingWorkerIds.Contains(workerId)) return false;
-            int totalInFlight = _activeWorkerIds.Count + _connectingWorkerIds.Count + _reconnectingWorkerIds.Count;
+            int totalInFlight = _activeWorkerIds.Count + _connectingWorkerIds.Count + _reconnectingWorkerIds.Count + _retiringWorkerIds.Count;
             if (totalInFlight <= _currentLimit) return false;
             _connectingWorkerIds.Remove(workerId);
             return true;
@@ -489,6 +537,7 @@ public sealed class AutoTurboConcurrencyController
         {
             _connectingWorkerIds.Remove(workerId);
             _reconnectingWorkerIds.Remove(workerId);
+            _retiringWorkerIds.Remove(workerId);
             _activeWorkerIds.Add(workerId);
         }
     }
@@ -499,6 +548,7 @@ public sealed class AutoTurboConcurrencyController
         {
             _activeWorkerIds.Remove(workerId);
             _connectingWorkerIds.Remove(workerId);
+            _retiringWorkerIds.Remove(workerId);
             _reconnectingWorkerIds.Add(workerId);
         }
     }
@@ -510,6 +560,7 @@ public sealed class AutoTurboConcurrencyController
             _connectingWorkerIds.Remove(workerId);
             _activeWorkerIds.Remove(workerId);
             _reconnectingWorkerIds.Remove(workerId);
+            _retiringWorkerIds.Remove(workerId);
         }
     }
 
@@ -517,12 +568,16 @@ public sealed class AutoTurboConcurrencyController
     {
         lock (_sync)
         {
-            int othersInFlight = _activeWorkerIds.Count + _connectingWorkerIds.Count + _reconnectingWorkerIds.Count
+            int othersInFlight = _activeWorkerIds.Count + _connectingWorkerIds.Count + _reconnectingWorkerIds.Count + _retiringWorkerIds.Count
                 - (_connectingWorkerIds.Contains(workerId) ? 1 : 0);
             return othersInFlight >= _currentLimit;
         }
     }
 
+    /// <summary>
+    /// P2-01 (v1.5.4): 縮退決定時に _activeWorkerIds / _reconnectingWorkerIds から _retiringWorkerIds へ移管し、
+    /// 実際のクライアント切断・解放が完了して MarkWorkerExited() が呼ばれるまで InFlightWorkerCount (接続枠) を確実に保持する。
+    /// </summary>
     public bool TryRetireIfExcessWorker(int workerId)
     {
         lock (_sync)
@@ -533,6 +588,7 @@ public sealed class AutoTurboConcurrencyController
             if (liveOrReconn <= _currentLimit || liveOrReconn <= 1) return false;
             _activeWorkerIds.Remove(workerId);
             _reconnectingWorkerIds.Remove(workerId);
+            _retiringWorkerIds.Add(workerId);
             return true;
         }
     }
@@ -543,7 +599,7 @@ public sealed class AutoTurboConcurrencyController
         {
             if (remainingPendingJobs <= 0) return 0;
             int target = Math.Min(_currentLimit, remainingPendingJobs);
-            int inFlight = _activeWorkerIds.Count + _connectingWorkerIds.Count + _reconnectingWorkerIds.Count;
+            int inFlight = _activeWorkerIds.Count + _connectingWorkerIds.Count + _reconnectingWorkerIds.Count + _retiringWorkerIds.Count;
             return Math.Max(0, target - inFlight);
         }
     }
@@ -679,20 +735,26 @@ public sealed class AutoTurboConcurrencyController
         int abortedBeforeConnect = 0;
         int authFailedFlag = 0;
         int securityRejectedFlag = 0;
+        bool replacementLimitReached = false;
         string? fatalError = null;
         var unexpectedExceptions = new ConcurrentBag<Exception>();
         var poolLock = new object();
         var tasks = new List<Task>();
 
-        void SpawnAdditionalLocked(int count, bool isReplacement, bool initialBatch)
+        int SpawnAdditionalLocked(int count, bool isReplacement, bool initialBatch)
         {
+            int spawnedNow = 0;
             for (int i = 0; i < count; i++)
             {
                 if (ct.IsCancellationRequested || Volatile.Read(ref authFailedFlag) != 0 || Volatile.Read(ref securityRejectedFlag) != 0)
                     break;
                 if (isReplacement)
                 {
-                    if (replacementSpawns >= maxReplacementSpawns) break;
+                    if (replacementSpawns >= maxReplacementSpawns)
+                    {
+                        replacementLimitReached = true;
+                        break;
+                    }
                     replacementSpawns++;
                 }
                 int wid = spawnedTotal++;
@@ -703,7 +765,9 @@ public sealed class AutoTurboConcurrencyController
                     break;
                 }
                 tasks.Add(RunWorkerAsync(wid, initialBatch));
+                spawnedNow++;
             }
+            return spawnedNow;
         }
 
         async Task RunWorkerAsync(int wid, bool initialBatch)
@@ -911,9 +975,17 @@ public sealed class AutoTurboConcurrencyController
                          Volatile.Read(ref everConnectedWorkers) > 0 &&
                          Volatile.Read(ref currentActive) == 0)
                 {
-                    // 再接続縮退で再キューされたジョブが残っている場合は 1 ワーカーで確実に完走させる
-                    SpawnAdditionalLocked(1, isReplacement: true, initialBatch: false);
-                    continue;
+                    // P1-01 (v1.5.4): 実際に補充タスクを生成できた場合のみ継続し、補充上限到達等で 0 件なら無限ループせず安全終了する
+                    int spawned = SpawnAdditionalLocked(1, isReplacement: true, initialBatch: false);
+                    if (spawned > 0)
+                    {
+                        continue;
+                    }
+                    Interlocked.CompareExchange(
+                        ref fatalError,
+                        "ワーカーの補充上限に達したため、残りの再配分ジョブを未完了として安全終了しました。",
+                        null);
+                    break;
                 }
                 else
                 {
@@ -942,7 +1014,9 @@ public sealed class AutoTurboConcurrencyController
             AuthFailed: Volatile.Read(ref authFailedFlag) != 0,
             SecurityRejected: Volatile.Read(ref securityRejectedFlag) != 0,
             FatalErrorMessage: fatalError,
-            UnexpectedWorkerExceptions: unexpectedExceptions.ToList());
+            UnexpectedWorkerExceptions: unexpectedExceptions.ToList(),
+            RemainingRequeuedJobs: requeue.Count,
+            ReplacementLimitReached: replacementLimitReached);
     }
 
     /// <summary>

@@ -15,7 +15,7 @@ namespace FTPDX;
 
 public class MainForm : Form
 {
-    private const string AppVersion = "v1.5.3";
+    private const string AppVersion = "v1.5.4";
 
     private readonly FtpTransferEngine _engine = new();
     private CancellationTokenSource? _transferCts;
@@ -5886,6 +5886,14 @@ public class MainForm : Form
             return;
         }
 
+        if (res.SecurityRejected)
+        {
+            string msg = T("msg.transfer_security_stopped", label, res.Failed, LogSanitizer.Sanitize(res.FatalAbortReason ?? ""));
+            EnqueueLog($"=== {msg} ===");
+            _lblStatus.Text = msg;
+            return;
+        }
+
         int total = res.Completed + res.Skipped + res.Failed;
         if (total == 0)
         {
@@ -5905,6 +5913,10 @@ public class MainForm : Form
         string siteTag = ServerProtectionHelper.FormatCompactSessionTag(_engine.ActiveServerContext, T);
         string sitePrefix = string.IsNullOrEmpty(siteTag) ? "" : siteTag + " ";
         string doneMsg = sitePrefix + T("msg.transfer_done", label, res.Completed, res.Skipped, res.Failed, elapsed);
+        if (res.UnexpectedWorkerExceptionCount > 0 || !string.IsNullOrWhiteSpace(res.FatalAbortReason))
+        {
+            doneMsg += T("msg.transfer_worker_abort_suffix", LogSanitizer.Sanitize(res.FatalAbortReason ?? $"{res.UnexpectedWorkerExceptionCount} worker error(s)"));
+        }
         if (res.BackupSummary is { Enabled: true } bsum)
         {
             if (bsum.ReconciliationStatus == BackupReconciliationStatus.Canceled)

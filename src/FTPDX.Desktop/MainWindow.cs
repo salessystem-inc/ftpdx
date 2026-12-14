@@ -24,7 +24,7 @@ namespace FTPDX.Desktop;
 
 public sealed class MainWindow : Window
 {
-    private const string AppVersion = "1.5.3";
+    private const string AppVersion = "1.5.4";
 
     private readonly FtpTransferEngine _engine = new();
     private readonly AppSettings _settings;
@@ -3068,7 +3068,16 @@ public sealed class MainWindow : Window
         }
         string doneTag = ServerProtectionHelper.FormatCompactSessionTag(_engine.ActiveServerContext, T);
         string donePrefix = string.IsNullOrEmpty(doneTag) ? "" : doneTag + " ";
-        string finishSummary = $"{donePrefix}Transfer finished: Completed={res.Completed}, Skipped={res.Skipped}, Failed={res.Failed}, Canceled={res.CanceledCount}{bkStatusSuffix}";
+        string abortSuffix = "";
+        if (res.SecurityRejected)
+        {
+            abortSuffix = " | " + T("msg.transfer_security_stopped", "Transfer", res.Failed, LogSanitizer.Sanitize(res.FatalAbortReason ?? ""));
+        }
+        else if (res.UnexpectedWorkerExceptionCount > 0 || !string.IsNullOrWhiteSpace(res.FatalAbortReason))
+        {
+            abortSuffix = T("msg.transfer_worker_abort_suffix", LogSanitizer.Sanitize(res.FatalAbortReason ?? $"{res.UnexpectedWorkerExceptionCount} worker error(s)"));
+        }
+        string finishSummary = $"{donePrefix}Transfer finished: Completed={res.Completed}, Skipped={res.Skipped}, Failed={res.Failed}, Canceled={res.CanceledCount}{bkStatusSuffix}{abortSuffix}";
         _lblProgress.Text = finishSummary;
         EnqueueLog(finishSummary);
         if (_engine.IsConfigured) _ = RefreshPendingRecoveryBadgeAsync();

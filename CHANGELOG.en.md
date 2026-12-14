@@ -1,3 +1,13 @@
+## [v1.5.4] - 2026-12-15 (All v1.5.3 Review P1 + 4 P2 Fixes: Enforcing the 4 Managed Worker Pool Invariants — Guaranteed Termination, Zero Dropped Jobs, Slot Held Through Disconnect & Unified Rate-Limit Gating)
+
+### Fixed & Hardened
+- **[P1-01] Eliminated potential infinite loop when replacement worker cap is reached (`TransferPerformanceEngine.cs`)**: Updated `SpawnAdditionalLocked()` to return the actual spawned count and break cleanly when 0 workers can be spawned for remaining requeued jobs (`ReplacementLimitReached = true`, `RemainingRequeuedJobs`), ensuring unfinished jobs flow into failure collection deterministically.
+- **[P2-01] Held connection slots for retiring workers until disconnect completes (`TransferPerformanceEngine.cs`)**: Added `_retiringWorkerIds` (`RetiringWorkerCount`) included in `InFlightWorkerCount` so `TryRetireIfExcessWorker()` keeps holding the server slot until `clientSlot.DisposeCurrentAsync()` finishes and `MarkWorkerExited()` runs.
+- **[P2-02] Eliminated ad-hoc reconnect bypasses (`FtpTransferEngine.cs`)**: Removed direct `ConnectClientAsync()` paths inside transfer/backup actions and routed all disconnected-client recoveries through `ExecuteWithRetryDetailedAsync()`'s unified `RunManagedReconnectStepAsync()` (`isClientConnected` + global throttle wait + latest limit check).
+- **[P2-03] Propagated security rejections, worker exceptions, and fatal abort reasons to final results and UI (`FtpTransferEngine.cs`, `MainForm.cs`, `MainWindow.cs`, `LocalizationManager.cs`, `lang/*.json`)**: Extended `TransferResult` (`SecurityRejected`, `FatalAbortReason`, `UnexpectedWorkerExceptionCount`) and `CollectUnfinishedJobsWithSafetyFlags()` so users see exact stop reasons instead of generic failure text.
+- **[P2-04] Prevented false server-cap learning on non-concurrency limits (`TransferPerformanceEngine.cs`)**: Replaced overly broad `"maximum number of"` matching with connection/session-specific phrases plus `IsNonConcurrencyResourceLimitMessage()` and protocol status guards (`550`/`552`/`452`/`413`).
+- **[Tests]** Added 5 `[Fact]` tests including a bounded-time termination test for P1-01 (650 total cases: 613 Core on 3 OSes + 37 Windows).
+
 ## [v1.5.3] - 2026-12-15 (All 6 v1.5.2 Review P2 Fixes: Unified Client Ownership & Slot Lifecycle, Structured Security-Stop & Worker Exception Recovery, and Refined Auto-Turbo Cap Classification)
 
 ### Fixed & Hardened

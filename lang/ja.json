@@ -2,7 +2,7 @@
   "code": "ja",
   "name": "日本語",
   "author": "salessystem-inc",
-  "version": "1.5.3",
+  "version": "1.5.4",
   "strings": {
     "app.title": "FTPDX {0} — 軽量・高耐久 並列FTP/FTPSクライアント",
     "app.about_title": "FTPDX バージョン情報",
@@ -666,6 +666,8 @@
     "status.auto_turbo_active": "⚡ Auto-Turbo: {0}並列",
     "status.auto_turbo_learned": "⚡ Auto-Turbo: {0}並列 (上限学習済)",
     "menu.cmd.reset_auto_turbo_cap": "⚡ Auto-Turbo 学習上限をリセット(&T)",
-    "status.auto_turbo_cap_reset": "Auto-Turbo のサーバー別学習済み並列上限をリセットしました。"
+    "status.auto_turbo_cap_reset": "Auto-Turbo のサーバー別学習済み並列上限をリセットしました。",
+    "msg.transfer_security_stopped": "{0}をセキュリティ検証拒否のため安全停止しました（未完了: {1:N0} 件）: {2}",
+    "msg.transfer_worker_abort_suffix": " / ⚠ 異常終了: {0}"
   }
 }

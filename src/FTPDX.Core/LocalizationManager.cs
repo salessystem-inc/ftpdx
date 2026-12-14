@@ -698,6 +698,8 @@ public static class LocalizationManager
         ["status.auto_turbo_learned"] = "⚡ Auto-Turbo: {0}並列 (上限学習済)",
         ["menu.cmd.reset_auto_turbo_cap"] = "⚡ Auto-Turbo 学習上限をリセット(&T)",
         ["status.auto_turbo_cap_reset"] = "Auto-Turbo のサーバー別学習済み並列上限をリセットしました。",
+        ["msg.transfer_security_stopped"] = "{0}をセキュリティ検証拒否のため安全停止しました（未完了: {1:N0} 件）: {2}",
+        ["msg.transfer_worker_abort_suffix"] = " / ⚠ 異常終了: {0}",
         ["ui.failed_badge_alert"] = "⚠ 失敗: {0:N0} 件",
         ["ui.unsaved_protection_tip"] = "環境・保護設定に未保存の変更があります。「保存」でブックマークへ保存してください。",
         ["ui.security_flag_cert"] = "⚠ 証明書検証スキップ",
@@ -1365,6 +1367,8 @@ public static class LocalizationManager
         ["status.auto_turbo_learned"] = "⚡ Auto-Turbo: {0}x (Learned Cap)",
         ["menu.cmd.reset_auto_turbo_cap"] = "⚡ Reset Auto-Turbo Learned Caps(&T)",
         ["status.auto_turbo_cap_reset"] = "Auto-Turbo learned per-server concurrency caps have been reset.",
+        ["msg.transfer_security_stopped"] = "{0} stopped safely due to security verification rejection (incomplete: {1:N0}): {2}",
+        ["msg.transfer_worker_abort_suffix"] = " / ⚠ Aborted: {0}",
         ["ui.failed_badge_alert"] = "⚠ Failed: {0:N0}",
         ["ui.unsaved_protection_tip"] = "Site Env/Protection settings have unsaved changes. Click Save to persist to the bookmark.",
         ["ui.security_flag_cert"] = "⚠ Cert Check Disabled",
@@ -1658,7 +1662,7 @@ public static class LocalizationManager
             Code = "xx-XX",
             Name = "Your Language Name",
             Author = "Your Name",
-            Version = "1.5.3",
+            Version = "1.5.4",
             Strings = new Dictionary<string, string>(baseDict, StringComparer.Ordinal)
         };
 

@@ -1,3 +1,18 @@
+## [v1.5.4] - 2026-12-15 (v1.5.3 徹底レビュー P1 1 件 ＋ P2 全 4 件の完全修正: 共通ワーカープールの 4 不変条件［必ず終了・取りこぼしゼロ・解放完了まで枠保持・全接続経路の制限遵守］を確立)
+
+### Fixed & Hardened (P1: 1 件 ＋ P2: 全 4 件完了)
+- **【P1-01】ワーカー補充上限到達時の無限ループを根絶 (`TransferPerformanceEngine.cs`)**:
+  - `SpawnAdditionalLocked()` が実際に起動したワーカー数を返すよう変更し、再キュー済みジョブが残って稼働ワーカー 0 件となった際に補充上限で 0 台しか起動できなかった場合は即座に安全終了 (`ReplacementLimitReached = true`, `RemainingRequeuedJobs` 記録) して従来の未完了ジョブ回収へ確実に引き継ぐよう修正。
+- **【P2-01】縮退決定済みワーカーの接続枠を切断完了まで確実に保持 (`TransferPerformanceEngine.cs`)**:
+  - `AutoTurboConcurrencyController` に `_retiringWorkerIds` (`RetiringWorkerCount`) を新設。`TryRetireIfExcessWorker()` で稼働集合から縮退中集合へ移管し、`clientSlot.DisposeCurrentAsync()` 完了後の `MarkWorkerExited()` まで `InFlightWorkerCount`（接続枠）を解放しない構造へ厳格化。
+- **【P2-02】未接続状態からの復帰接続を共通再接続パイプラインへ完全統一 (`FtpTransferEngine.cs`)**:
+  - `BackupExistingRemoteFilesBeforeUploadAsync()` および `ExecuteJobsAsync()` 内の直接 `ConnectClientAsync()` バイパス経路を廃止し、`ExecuteWithRetryDetailedAsync()` 内の `RunManagedReconnectStepAsync()`＋`isClientConnected` ゲートへ一元化。すべての接続復帰で最新のグローバル待機期限と並列上限確認を必須適用。
+- **【P2-03】セキュリティ拒否・ワーカー異常終了・補充上限到達の具体的理由を最終転送結果と両 OS の画面表示へ反映 (`FtpTransferEngine.cs`, `MainForm.cs`, `MainWindow.cs`, `LocalizationManager.cs`, `lang/*.json`)**:
+  - `TransferResult` に `SecurityRejected` / `FatalAbortReason` / `UnexpectedWorkerExceptionCount` を追加し、`CollectUnfinishedJobsWithSafetyFlags()`・バックアップ中断判定・両 OS の完了ステータス／ログへ明確に伝播。
+- **【P2-04】ファイル数上限・ディスク容量・クォータ超過等の非並列エラーの誤学習を防止 (`TransferPerformanceEngine.cs`)**:
+  - 広すぎた `"maximum number of"` 一致を同時接続・セッション固有文言へ絞り込み、`IsNonConcurrencyResourceLimitMessage()` とステータスコード (`550`/`552`/`452`/`413` 等) ガードを導入してファイル操作エラーによる並列上限キャッシュ汚染を根絶。
+- **【自動回帰テスト拡充】P1-01 有限時間終了（タイムアウト検証付き）・縮退ワーカー切断中の枠保持・未接続状態からの共通再接続ゲート・安全停止／異常終了／補充上限の失敗リスト反映・非並列リソース上限エラー分類の 5 件の `[Fact]` テストを追加（計 650 実行ケース：3 OS Core 613 ケース ＋ Windows 37 ケース）**。
+
 ## [v1.5.3] - 2026-12-15 (v1.5.2 徹底レビュー P2 全 6 件の完全修正: 接続ライフサイクル一元管理・終了結果の構造化＆例外回収・Auto-Turbo 学習精度の厳格化)
 
 ### Fixed & Hardened (P2: 全 6 件完了)
