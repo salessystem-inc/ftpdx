@@ -15940,8 +15940,8 @@ public sealed class PlatformServicesTests : IDisposable
             new() { Name = "S3Fast", Host = "s3.amazonaws.com", Port = 443, User = "k", Encryption = EncryptionOption.AmazonS3, S3Bucket = "b", Workers = 64 }
         };
         string iniPath = Path.Combine(_tempRoot, "v155_workers.ini");
-        FfftpIniMigrator.ExportToIniFile(bookmarks, iniPath, includePasswords: false);
-        var imported = FfftpIniMigrator.ImportFromIniFile(iniPath, includeGroupPrefix: false);
+        FfftpIniMigrator.ExportToIni(iniPath, bookmarks, includePasswords: false);
+        var imported = FfftpIniMigrator.ImportFromIni(iniPath, masterPassword: null, includeGroupPrefix: false);
 
         var ftpBm = imported.Bookmarks.Single(b => b.Name == "FtpFast");
         var s3Bm = imported.Bookmarks.Single(b => b.Name == "S3Fast");
