@@ -15728,7 +15728,7 @@ public sealed class PlatformServicesTests : IDisposable
         };
 
         // 1) SecurityRejected reason
-        var states1 = new Dictionary<int, JobLifecycleState> { [0] = JobLifecycleState.Pending };
+        var states1 = new Dictionary<int, FtpTransferEngine.JobLifecycleState> { [0] = FtpTransferEngine.JobLifecycleState.Pending };
         var fail1 = new ConcurrentBag<FailedTransferItem>();
         int added1 = FtpTransferEngine.CollectUnfinishedJobsWithSafetyFlags(
             jobs, states1, new[] { false }, wasCanceled: false, authFailed: false, activeWorkersCount: 0,
@@ -15739,7 +15739,7 @@ public sealed class PlatformServicesTests : IDisposable
         Assert.Contains("SSH host key fingerprint mismatch", fail1.Single().ErrorMessage);
 
         // 2) Unexpected worker exception reason
-        var states2 = new Dictionary<int, JobLifecycleState> { [0] = JobLifecycleState.InProgress };
+        var states2 = new Dictionary<int, FtpTransferEngine.JobLifecycleState> { [0] = FtpTransferEngine.JobLifecycleState.InProgress };
         var fail2 = new ConcurrentBag<FailedTransferItem>();
         int added2 = FtpTransferEngine.CollectUnfinishedJobsWithSafetyFlags(
             jobs, states2, new[] { false }, wasCanceled: false, authFailed: false, activeWorkersCount: 2,
@@ -15750,7 +15750,7 @@ public sealed class PlatformServicesTests : IDisposable
         Assert.Contains("NullReferenceException in parser", fail2.Single().ErrorMessage);
 
         // 3) Replacement limit reached (requeued job preserved as Failed with explicit reason!)
-        var states3 = new Dictionary<int, JobLifecycleState> { [0] = JobLifecycleState.Pending };
+        var states3 = new Dictionary<int, FtpTransferEngine.JobLifecycleState> { [0] = FtpTransferEngine.JobLifecycleState.Pending };
         var fail3 = new ConcurrentBag<FailedTransferItem>();
         int added3 = FtpTransferEngine.CollectUnfinishedJobsWithSafetyFlags(
             jobs, states3, new[] { false }, wasCanceled: false, authFailed: false, activeWorkersCount: 1,
