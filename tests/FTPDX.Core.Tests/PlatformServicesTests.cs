@@ -14833,31 +14833,39 @@ public sealed class PlatformServicesTests : IDisposable
     [Fact]
     public async Task ExecuteWithRetryAsync_NotifiesThrottleEvenOnFinalRetryAttemptForHttp429()
     {
-        // P2-02 (v1.5.1): Even when HTTP 429 fails on the final retry, onThrottleDetected MUST still be invoked!
+        // P2-02 (v1.5.1): Verify ALL 5 attempts (0..4, including final retry attempt == maxRetries) invoke onThrottleDetected
+        // for BOTH HTTP 429 and FTP 421/connection-limit errors!
         await using var engine = new FtpTransferEngine();
-        int throttleHits = 0;
-        int attempts = 0;
-        using var cts = new CancellationTokenSource();
-        var (ok, err, isAuth) = await engine.ExecuteWithRetryAsync(
-            action: _ =>
-            {
-                attempts++;
-                if (attempts >= 2)
-                {
-                    // Cancel after verifying throttle hit on attempt 1 so test stays fast (< 2s)
-                    cts.Cancel();
-                }
-                throw new RemoteProtocolRejectionException("429", "429 Too Many Requests");
-            },
+
+        int httpThrottleHits = 0;
+        var (ok429, err429, isAuth429) = await engine.ExecuteWithRetryAsync(
+            action: _ => throw new RemoteProtocolRejectionException("429", "429 Too Many Requests"),
             reconnect: _ => Task.CompletedTask,
             targetName: "/bucket/obj.bin",
             log: _ => { },
-            ct: cts.Token,
-            onThrottleDetected: _ => throttleHits++);
+            ct: CancellationToken.None,
+            onThrottleDetected: _ => httpThrottleHits++,
+            retryDelayOverrideMs: 0);
 
-        Assert.False(ok);
-        Assert.False(isAuth);
-        Assert.True(throttleHits >= 1);
+        Assert.False(ok429);
+        Assert.False(isAuth429);
+        Assert.NotNull(err429);
+        Assert.Equal(5, httpThrottleHits);
+
+        int ftpThrottleHits = 0;
+        var (ok421, err421, isAuth421) = await engine.ExecuteWithRetryAsync(
+            action: _ => throw new IOException("421 Too many connections from this IP"),
+            reconnect: _ => Task.CompletedTask,
+            targetName: "/httpdocs/index.html",
+            log: _ => { },
+            ct: CancellationToken.None,
+            onThrottleDetected: _ => ftpThrottleHits++,
+            retryDelayOverrideMs: 0);
+
+        Assert.False(ok421);
+        Assert.False(isAuth421);
+        Assert.NotNull(err421);
+        Assert.Equal(5, ftpThrottleHits);
     }
 
     [Fact]
@@ -14926,7 +14934,8 @@ public sealed class PlatformServicesTests : IDisposable
         Assert.True(res.WasCanceled);
         Assert.False(res.AuthFailed);
         Assert.Equal(2, res.CanceledCount);
-        Assert.Equal(2, res.CanceledItems.Count);
+        Assert.NotNull(res.CanceledItems);
+        Assert.Equal(2, res.CanceledItems!.Count);
         Assert.All(res.CanceledItems, ci => Assert.True(ci.IsCanceledIncomplete));
         Assert.Same(backupSnap, res.BackupSummary);
     }

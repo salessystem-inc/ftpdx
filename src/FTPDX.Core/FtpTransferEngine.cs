@@ -18217,7 +18217,8 @@ public class FtpTransferEngine : IAsyncDisposable
         string targetName,
         Action<string> log,
         CancellationToken ct,
-        Action<string>? onThrottleDetected = null)
+        Action<string>? onThrottleDetected = null,
+        int? retryDelayOverrideMs = null)
     {
         const int maxRetries = 4;
         string? lastError = null;
@@ -18250,10 +18251,15 @@ public class FtpTransferEngine : IAsyncDisposable
                         onThrottleDetected?.Invoke($"HTTP {sc} レート制限");
                         if (attempt < maxRetries)
                         {
-                            int rateDelay = 1500 * (1 << attempt) + Random.Shared.Next(150, 600);
-                            TriggerGlobalThrottle(Math.Min(rateDelay, 8000));
+                            int rateDelay = retryDelayOverrideMs.HasValue
+                                ? Math.Max(0, retryDelayOverrideMs.Value)
+                                : 1500 * (1 << attempt) + Random.Shared.Next(150, 600);
+                            if (rateDelay > 0)
+                            {
+                                TriggerGlobalThrottle(Math.Min(rateDelay, 8000));
+                            }
                             log($"[HTTP {sc} レート制限・スロットリング] {targetName} ({rateDelay}ms待機)");
-                            await Task.Delay(rateDelay, ct);
+                            if (rateDelay > 0) await Task.Delay(rateDelay, ct);
                             continue;
                         }
                     }
@@ -18299,12 +18305,14 @@ public class FtpTransferEngine : IAsyncDisposable
                 }
 
                 int baseMs = code == "421" ? 3000 : 1000;
-                int delayMs = baseMs * (1 << attempt) + Random.Shared.Next(150, 650);
+                int delayMs = retryDelayOverrideMs.HasValue
+                    ? Math.Max(0, retryDelayOverrideMs.Value)
+                    : baseMs * (1 << attempt) + Random.Shared.Next(150, 650);
 
                 if (code == "421" || TransferConcurrencyPolicy.IsThrottleOrConnectionLimitError(ex))
                 {
                     onThrottleDetected?.Invoke(code == "421" ? "FTP 421 接続制限" : "接続数・レート制限");
-                    TriggerGlobalThrottle(Math.Min(delayMs, 8000));
+                    if (delayMs > 0) TriggerGlobalThrottle(Math.Min(delayMs, 8000));
                     log($"[接続制限・スロットリング] {targetName} ({delayMs}ms待機) - {lastError}");
                 }
                 else
@@ -18312,7 +18320,7 @@ public class FtpTransferEngine : IAsyncDisposable
                     log($"[リトライ {attempt + 1}/{maxRetries}] {targetName} ({delayMs}ms待機) - {lastError}");
                 }
 
-                await Task.Delay(delayMs, ct);
+                if (delayMs > 0) await Task.Delay(delayMs, ct);
                 try { await reconnect(ct); } catch { }
             }
         }
