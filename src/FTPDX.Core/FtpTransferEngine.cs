@@ -5524,7 +5524,15 @@ public class FtpTransferEngine : IAsyncDisposable
         string m = (message ?? "").Trim();
         if (c.Length == 0) return FtpListingResponseCategory.Unknown;
 
-        // 1. 権限・アクセス拒否は最優先で検出し、絶対に不在や空フォルダ扱いしない
+        // 1. データ接続・一時障害コード (421/425/426/451/452) は "425 Can't open data connection." 等を誤って権限拒否にしないよう最優先判定
+        if (c is "421" or "425" or "426" or "451" or "452")
+            return FtpListingResponseCategory.TransientOrServerError;
+
+        if (m.Contains("data connection", StringComparison.OrdinalIgnoreCase) ||
+            m.Contains("data channel", StringComparison.OrdinalIgnoreCase))
+            return FtpListingResponseCategory.TransientOrServerError;
+
+        // 2. 権限・アクセス拒否は不在・空フォルダより優先検出し、絶対に不在や空フォルダ扱いしない
         string[] permissionKeywords =
         {
             "permission", "denied", "access", "forbidden", "not allowed", "unauthorized",
@@ -5535,10 +5543,6 @@ public class FtpTransferEngine : IAsyncDisposable
             if (m.Contains(pk, StringComparison.OrdinalIgnoreCase))
                 return FtpListingResponseCategory.PermissionOrAccessDenied;
         }
-
-        // 2. 一時障害・接続異常・ロック・制限
-        if (c is "421" or "425" or "426" or "451" or "452")
-            return FtpListingResponseCategory.TransientOrServerError;
 
         string[] transientKeywords =
         {
