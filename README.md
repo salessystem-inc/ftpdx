@@ -35,7 +35,7 @@
 | 機能 | 概要 |
 |---|---|
 | **5 プロトコル統合対応** | **FTP（平文）**・**FTPS（自動判別 / Explicit / Implicit、TLS 1.2/1.3 強制・ポート 990 補助）**・**SFTP（SSH.NET・ホスト鍵指紋確認・秘密鍵認証）**・**WebDAV（HTTP/HTTPS・ベースパス指定）**・**Amazon S3（署名付き API・リージョン・Path-Style・セッショントークン・未対応キー保護）** を単一 UI で切り替え利用可能。 |
-| **3 OS クロスプラットフォーム** | 共通コア `FTPDX.Core`（.NET 10 LTS）上に、**Windows 10/11** は高 DPI ネイティブ WinForms、**macOS 14 (Sonoma) 以降（Apple Silicon / Intel）**・**Linux (x64)** は Avalonia UI 11.3.33 で実装。 |
+| **3 OS クロスプラットフォーム** | 共通コア `FTPDX.Core`（.NET 10 LTS）上に、**Windows 10/11** は高 DPI ネイティブ WinForms、**macOS 14 (Sonoma) 以降（Apple Silicon / Intel）**・**Linux (x64)** は Avalonia UI 11.3.23 で実装。 |
 | **高速並列ワーカープール＆切れない接続** | 1〜16 並列で接続と交渉済みプロファイルを使い回すチャネル型ワーカープール。30 秒ごとの Keep-Alive（`NOOP`）と TCP ハーフオープン切断検知時の自動強制再接続を搭載。 |
 | **アップロード前自動バックアップ（ローカル退避）** | 事前にローカル保存先を指定しておくと、アップロード直前にサーバー側の既存ファイルだけを並列退避（`保存先\サイト名\日時\リモート構造`）。保存先未設定・退避失敗・容量不足時は上書きせずに安全中断。ブックマーク個別設定にも対応。 |
 | **サーバー側旧ファイル自動退避＆復旧ジャーナル** | 上書き前にサーバー側で既存ファイルを自動退避（**インプレース改名退避**／**指定ゴミ箱フォルダ移動**）。サイト別セキュリティ確認ダイアログと **復旧ジャーナル** により、異常終了後のロールバックや保留復旧も UI から安全に実行可能。 |
@@ -56,8 +56,8 @@
 |---|---|---|
 | **Windows 10 / 11 (x64)** | `FTPDX-Setup-win-x64-standalone.exe`<br>`FTPDX-win-x64-standalone.zip` | **完全単体版（推奨）**: `.NET 10 LTS` ランタイム同梱のため追加インストール不要。セットアップ EXE はデスクトップ／スタートメニューショートカット・Windows 起動時自動起動・安全なアンインストーラーに対応（管理者権限不要）。 |
 | **Windows 10 / 11 (x64)** | `FTPDX-Setup-win-x64-light.exe`<br>`FTPDX-win-x64-light.zip` | **軽量版**: ファイルサイズ最小。実行 PC に **`.NET 10 Desktop Runtime 10.0.15` 以降**（[公式ダウンロード](https://dotnet.microsoft.com/download/dotnet/10.0)）が必要。 |
-| **macOS 14 (Sonoma) 以降** | `FTPDX-macos-arm64.dmg`（Apple Silicon）<br>`FTPDX-macos-x64.dmg`（Intel） | **自己完結型 `.app`（Avalonia UI 11.3.33）**: DMG を開いて `FTPDX.app` を `Applications` フォルダへドラッグして起動。 |
-| **Linux (x64)** | `FTPDX-linux-x64.deb`（Debian / Ubuntu）<br>`FTPDX-linux-x64.tar.gz`（ポータブル） | **自己完結型（Avalonia UI 11.3.33）**: `.deb` は `sudo apt install ./FTPDX-linux-x64.deb`（起動はアプリ一覧または `ftpdx`）、ポータブル版は `tar -xzf FTPDX-linux-x64.tar.gz && ./ftpdx/FTPDX`。 |
+| **macOS 14 (Sonoma) 以降** | `FTPDX-macos-arm64.dmg`（Apple Silicon）<br>`FTPDX-macos-x64.dmg`（Intel） | **自己完結型 `.app`（Avalonia UI 11.3.23）**: DMG を開いて `FTPDX.app` を `Applications` フォルダへドラッグして起動。 |
+| **Linux (x64)** | `FTPDX-linux-x64.deb`（Debian / Ubuntu）<br>`FTPDX-linux-x64.tar.gz`（ポータブル） | **自己完結型（Avalonia UI 11.3.23）**: `.deb` は `sudo apt install ./FTPDX-linux-x64.deb`（起動はアプリ一覧または `ftpdx`）、ポータブル版は `tar -xzf FTPDX-linux-x64.tar.gz && ./ftpdx/FTPDX`。 |
 
 - **設定・ブックマーク保存先**:
   - **Windows**: `%APPDATA%\FTPDX`

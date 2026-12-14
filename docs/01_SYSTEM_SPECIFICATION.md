@@ -31,7 +31,7 @@
 | 項目 | 仕様 |
 |---|---|
 | 開発言語 | C# 14 (.NET 10 LTS) |
-| フレームワーク | .NET 10 LTS (`net10.0-windows` WinForms / `net10.0` Avalonia UI 11.3.33 for macOS 14+ & Linux) |
+| フレームワーク | .NET 10 LTS (`net10.0-windows` WinForms / `net10.0` Avalonia UI 11.3.23 for macOS 14+ & Linux) |
 | FTP/FTPS 通信ライブラリ | FluentFTP 52.1.0 |
 | パスワード暗号化 | `System.Security.Cryptography.ProtectedData` 8.0.0 (Windows DPAPI) / FFFTP互換 AES-256-CBC (0C) |
 | 文字コードサポート | UTF-8 + `System.Text.Encoding.CodePages` 8.0.0 (Shift_JIS 等レガシー対応) |

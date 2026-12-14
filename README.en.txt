@@ -8,7 +8,7 @@
 1. About FTPDX
 --------------------------------------------------------------------------------
 FTPDX is a lightweight, high-speed, .NET 10 LTS file transfer client for
-Windows (WinForms), macOS 14+ and Linux (Avalonia UI 11.3.33), designed to
+Windows (WinForms), macOS 14+ and Linux (Avalonia UI 11.3.23), designed to
 handle tens of thousands of files smoothly without freezing or dropping idle
 connections.
 

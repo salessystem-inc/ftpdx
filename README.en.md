@@ -35,7 +35,7 @@ A **lightweight, crash-proof, always-connected** cross-platform parallel file tr
 | Feature | Description |
 |---|---|
 | **5 Protocols in One Client** | Supports **FTP (Plain)**, **FTPS (Auto / Explicit / Implicit, TLS 1.2/1.3 enforced, port 990 hint)**, **SFTP (SSH.NET, host-key fingerprint prompt, private key auth)**, **WebDAV (HTTP/HTTPS, custom base path)**, and **Amazon S3 (signed API, region, path-style, session token, unsupported-key protection)**. |
-| **3-OS Cross-Platform Architecture** | Built on shared `FTPDX.Core` (.NET 10 LTS) with native High-DPI WinForms on **Windows 10/11** and Avalonia UI 11.3.33 on **macOS 14+ (Apple Silicon / Intel)** and **Linux (x64)**. |
+| **3-OS Cross-Platform Architecture** | Built on shared `FTPDX.Core` (.NET 10 LTS) with native High-DPI WinForms on **Windows 10/11** and Avalonia UI 11.3.23 on **macOS 14+ (Apple Silicon / Intel)** and **Linux (x64)**. |
 | **High-Speed Parallel Worker Pool & Keep-Alive** | Channel-based worker pool (1–16 concurrent connections) reusing connections and negotiated profiles, paired with 30-second `NOOP` keep-alive and automatic forced reconnect on TCP half-open drops. |
 | **Automatic Pre-Upload Remote Backup (Local)** | Automatically downloads existing server files in parallel before overwriting (`BackupRoot\Site\YYYYMMDD_HHMMSS\remote-path`). Aborts safely if destination is unset, backup fails, or disk space is low; supports per-bookmark settings. |
 | **Server-Side Old File Archiving & Recovery Journal** | Archives overwritten remote files on the server (**in-place timestamp rename** or **move to remote trash folder**) with per-site security acknowledgement and a **Recovery Journal** UI for safe rollback or pending recovery resolution. |
@@ -56,8 +56,8 @@ Download prebuilt packages for your OS from [Releases](https://github.com/saless
 |---|---|---|
 | **Windows 10 / 11 (x64)** | `FTPDX-Setup-win-x64-standalone.exe`<br>`FTPDX-win-x64-standalone.zip` | **Standalone (Recommended)**: Bundles `.NET 10 LTS` (no separate runtime needed). Setup EXE supports Desktop/Start Menu shortcuts, Launch at Windows Startup, and clean uninstall (no admin rights required). |
 | **Windows 10 / 11 (x64)** | `FTPDX-Setup-win-x64-light.exe`<br>`FTPDX-win-x64-light.zip` | **Lightweight**: Smallest download; requires **`.NET 10 Desktop Runtime 10.0.15` or later** ([Official Download](https://dotnet.microsoft.com/download/dotnet/10.0)). |
-| **macOS 14 (Sonoma) or later** | `FTPDX-macos-arm64.dmg` (Apple Silicon)<br>`FTPDX-macos-x64.dmg` (Intel) | **Self-Contained `.app` (Avalonia UI 11.3.33)**: Open the `.dmg` and drag `FTPDX.app` into `Applications`. |
-| **Linux (x64)** | `FTPDX-linux-x64.deb` (Debian / Ubuntu)<br>`FTPDX-linux-x64.tar.gz` (Portable) | **Self-Contained (Avalonia UI 11.3.33)**: Install `.deb` via `sudo apt install ./FTPDX-linux-x64.deb` (launch via menu or `ftpdx`), or run portable via `tar -xzf FTPDX-linux-x64.tar.gz && ./ftpdx/FTPDX`. |
+| **macOS 14 (Sonoma) or later** | `FTPDX-macos-arm64.dmg` (Apple Silicon)<br>`FTPDX-macos-x64.dmg` (Intel) | **Self-Contained `.app` (Avalonia UI 11.3.23)**: Open the `.dmg` and drag `FTPDX.app` into `Applications`. |
+| **Linux (x64)** | `FTPDX-linux-x64.deb` (Debian / Ubuntu)<br>`FTPDX-linux-x64.tar.gz` (Portable) | **Self-Contained (Avalonia UI 11.3.23)**: Install `.deb` via `sudo apt install ./FTPDX-linux-x64.deb` (launch via menu or `ftpdx`), or run portable via `tar -xzf FTPDX-linux-x64.tar.gz && ./ftpdx/FTPDX`. |
 
 - **User Data Location**:
   - **Windows**: `%APPDATA%\FTPDX`

@@ -31,7 +31,7 @@ Traditional Windows FTP clients (such as FFFTP) frequently encounter operational
 | Category | Specification |
 |---|---|
 | Language | C# 14 (.NET 10 LTS) |
-| UI Framework | .NET 10 LTS (`net10.0-windows` WinForms / `net10.0` Avalonia UI 11.3.33 for macOS 14+ & Linux) |
+| UI Framework | .NET 10 LTS (`net10.0-windows` WinForms / `net10.0` Avalonia UI 11.3.23 for macOS 14+ & Linux) |
 | FTP/FTPS Engine | FluentFTP 52.1.0 |
 | Credential Encryption | `System.Security.Cryptography.ProtectedData` 8.0.0 (Windows DPAPI) / FFFTP-compatible AES-256-CBC (0C) |
 | Character Encodings | UTF-8 + `System.Text.Encoding.CodePages` 8.0.0 (Shift_JIS / CP932 support) |
