@@ -18529,10 +18529,13 @@ public class FtpTransferEngine : IAsyncDisposable
 
         for (int attempt = 0; attempt <= maxRetries; attempt++)
         {
+            bool waitedThrottleOnThisAttempt = false;
+
             // P2-02 (v1.5.4): 試行開始時に未接続状態であれば、直接接続せず必ず共通の再接続パイプライン
             // （最新グローバル待機期限・最新並列上限確認・再接続中状態管理・認証/セキュリティ/制限分類）を通す
             if (isClientConnected != null && !isClientConnected())
             {
+                waitedThrottleOnThisAttempt = true;
                 var (reconnected, terminal, recErr) = await RunManagedReconnectStepAsync(attempt);
                 if (terminal != null) return terminal;
                 if (!reconnected)
@@ -18552,8 +18555,8 @@ public class FtpTransferEngine : IAsyncDisposable
             }
 
             // P2-02 (v1.5.5): 再接続の有無にかかわらず、接続済み HTTP (S3/WebDAV) の 429/503 再試行を含む
-            // すべての再試行直前に最新の共有グローバル待機期限を必ず確認する
-            if (attempt > 0 && waitIfGloballyThrottledAsync != null)
+            // すべての再試行直前に最新の共有グローバル待機期限を必ず確認する（同一試行内での重複待機は回避）
+            if (attempt > 0 && !waitedThrottleOnThisAttempt && waitIfGloballyThrottledAsync != null)
             {
                 await waitIfGloballyThrottledAsync(ct);
             }

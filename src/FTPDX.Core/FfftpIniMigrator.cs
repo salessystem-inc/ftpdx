@@ -1396,6 +1396,11 @@ public static class FfftpIniMigrator
                 }
 
                 // FTPDX の ExportToIni が各ホストへ必ず書き出す必須項目をすべて検証
+                int maxAllowedWorkers =
+                    kv.TryGetValue("FTPDX_Encryption", out string? rawEnc) &&
+                    Enum.TryParse<EncryptionOption>(rawEnc?.Trim(), ignoreCase: true, out var parsedEnc)
+                        ? TransferConcurrencyPolicy.GetMaxWorkersForProtocol(parsedEnc)
+                        : TransferConcurrencyPolicy.MaxWorkersHttpCloud;
                 bool hasRequiredKeys =
                     (kv.ContainsKey("Set") || kv.ContainsKey("Level")) &&
                     HasNonEmptyKey(kv, "HostName") &&
@@ -1413,7 +1418,7 @@ public static class FfftpIniMigrator
                     kv.ContainsKey("FTPDX_AllowInvalidCert") &&
                     kv.ContainsKey("FTPDX_EnableFolderFilter") &&
                     kv.ContainsKey("FTPDX_FilterFolder") &&
-                    HasValidIntKeyInRange(kv, "FTPDX_Workers", 1, 16);
+                    HasValidIntKeyInRange(kv, "FTPDX_Workers", 1, maxAllowedWorkers);
 
                 if (hasRequiredKeys && doc.FtpdxGeneratorVersion >= new Version(1, 1, 13))
                 {
