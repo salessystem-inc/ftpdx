@@ -50,7 +50,12 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          sudo apt-get update
+          for f in /etc/apt/sources.list.d/*; do
+            if [[ -f "${f}" ]] && grep -q 'packages\.microsoft\.com' "${f}" 2>/dev/null; then
+              sudo rm -f "${f}"
+            fi
+          done
+          sudo apt-get update -o Acquire::Retries=3
           sudo apt-get install -y libsecret-tools gnome-keyring dbus-bin locales language-pack-ja language-pack-ja-base
           sudo locale-gen ja_JP.UTF-8
 
@@ -829,7 +834,12 @@ jobs:
           test -s ./release-assets/FTPDX-linux-x64.tar.gz
 
           # 3. Clean install verification via apt-get, secret-tool presence check, and strict ldd check
-          sudo apt-get update
+          for f in /etc/apt/sources.list.d/*; do
+            if [[ -f "${f}" ]] && grep -q 'packages\.microsoft\.com' "${f}" 2>/dev/null; then
+              sudo rm -f "${f}"
+            fi
+          done
+          sudo apt-get update -o Acquire::Retries=3
           sudo apt-get install -y ./release-assets/FTPDX-linux-x64.deb
           test -x /usr/bin/ftpdx
           command -v secret-tool
