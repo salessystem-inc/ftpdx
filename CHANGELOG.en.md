@@ -1,3 +1,12 @@
+## [v1.5.2] - 2026-12-14 (All 4 v1.5.1 Review P2 Fixes + Unified Production Managed Worker Pool Across Transfer, Backup & Tests)
+
+### Fixed & Hardened
+- **[P2-01] Pre-connect limit re-check for reserved workers (`TransferPerformanceEngine.cs`, `FtpTransferEngine.cs`)**: Added `TryCancelConnectingIfExcess()` and global throttle waits before opening sockets or retrying connects so workers reserved prior to a limit shrink abort cleanly without opening superfluous connections.
+- **[P2-02] Unified reconnect error classification & reconnecting-state tracking (`FtpTransferEngine.cs`, `TransferPerformanceEngine.cs`)**: Replaced swallowed `reconnect(ct)` catches in `ExecuteWithRetryAsync` with full auth-fatal, security-rejection, and throttle propagation, plus `MarkWorkerReconnecting()` / `MarkWorkerConnected()` state tracking.
+- **[P2-03] Structured connect outcomes preventing retries/replenishment on auth or security errors (`TransferPerformanceEngine.cs`, `FtpTransferEngine.cs`)**: Introduced `WorkerConnectOutcomeKind` and `ConnectWorkerWithRetryStructuredCoreAsync()` so `AuthenticationFailed` and `SecurityRejected` stop retries immediately on attempt 0 and never spawn replacement workers.
+- **[P2-04] Separated temporary congestion from confirmed server caps + burst coalescing (`TransferPerformanceEngine.cs`, `FtpTransferEngine.cs`)**: Introduced `ConcurrencyErrorSeverity` (`ConfirmedServerLimit` vs `TemporaryCongestion`) and a 2-second coalesce window in `RecordThrottleSignal()` so transient `ConnectionReset`/`503` glitches do not poison the 30-minute site cap cache and simultaneous multi-worker waves step down only once.
+- **[Architecture & Tests]** Unified `ExecuteJobsAsync`, `BackupExistingRemoteFilesBeforeUploadAsync` (now also supporting safe Auto-Turbo ramp-up on actual backups), and regression tests onto the single production `RunManagedWorkerPoolAsync` engine, adding 5 `[Fact]` tests (638 total cases: 601 Core on 3 OSes + 37 Windows).
+
 ## [v1.5.1] - 2026-12-14 (All 5 v1.5.0 Review P2 Fixes: Active-Worker Auto-Turbo Backoff, Unified Immediate Throttle Detection, Learned-Cap Ramp-Up + TTL/Menu Reset, Pre-Transfer Cancel Recovery, Upgrade Compatibility & README Refresh)
 
 ### Fixed & Hardened

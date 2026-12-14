@@ -5,7 +5,9 @@ using System.IO;
 using System.Linq;
 using System.Net;
 using System.Net.Sockets;
+using System.Security.Authentication;
 using System.Threading;
+using System.Threading.Channels;
 using System.Threading.Tasks;
 using FluentFTP;
 using FluentFTP.Exceptions;
@@ -13,10 +15,65 @@ using FluentFTP.Exceptions;
 namespace FTPDX;
 
 /// <summary>
-/// v1.5.0: プロトコル別の並列数上限・高並列警告閾値・接続制限エラー判定を一元管理するポリシー。
-/// ・デフォルト並列数は 5 を維持。
-/// ・FTP / FTPS / SFTP の最大並列数は 16（11 以上でサーバー接続制限・IP ブロック注意警告）。
-/// ・HTTP 並列に強い Amazon S3 / WebDAV の最大並列数は 32（11 以上でレート制限注意警告）。
+/// P2-04 (v1.5.2): 接続数・レート制限エラーと一時的な通信混雑を分離するための分類。
+/// ・ConfirmedServerLimit: サーバー固有の同時接続上限・レート制限（30 分 TTL の学習キャッシュへ永続記憶）
+/// ・TemporaryCongestion: 一時的なソケット切断・503 等（現バッチのみ一時減速し、学習キャッシュは汚染しない）
+/// </summary>
+public enum ConcurrencyErrorSeverity
+{
+    None = 0,
+    TemporaryCongestion = 1,
+    ConfirmedServerLimit = 2
+}
+
+/// <summary>
+/// P2-03 (v1.5.2): ワーカー初期接続の構造化結果種別。
+/// 認証失敗・セキュリティ拒否・上限縮小中止ではワーカー再試行および自動補充を即時停止する。
+/// </summary>
+public enum WorkerConnectOutcomeKind
+{
+    Succeeded = 0,
+    AuthenticationFailed = 1,
+    SecurityRejected = 2,
+    ConcurrencyLimited = 3,
+    AbortedByLimit = 4,
+    TransientFailed = 5,
+    Canceled = 6
+}
+
+public sealed record WorkerConnectResult<TClient>(
+    WorkerConnectOutcomeKind Outcome,
+    TClient? Client = default,
+    string? ErrorMessage = null) where TClient : class
+{
+    public bool IsSucceeded => Outcome == WorkerConnectOutcomeKind.Succeeded && Client != null;
+}
+
+public sealed record ThrottleAdjustmentResult(
+    bool Applied,
+    int PreviousLimit,
+    int NewLimit,
+    bool ShouldPersistLearnedCap,
+    bool Coalesced);
+
+public sealed record WorkerJobResult<TClient>(
+    TClient UpdatedClient,
+    bool CompletedForRampUp,
+    bool IsAuthFatal,
+    string? AuthFatalMessage = null) where TClient : class;
+
+public sealed record ManagedWorkerPoolSummary(
+    int EverConnectedWorkers,
+    int SpawnedTotal,
+    int ReplacementSpawns,
+    int AbortedBeforeConnectCount,
+    int MaxConcurrentActive,
+    bool AuthFailed,
+    bool SecurityRejected,
+    string? FatalErrorMessage = null);
+
+/// <summary>
+/// v1.5.0 / v1.5.2: プロトコル別の並列数上限・高並列警告閾値・接続制限＆セキュリティ拒否分類を一元管理するポリシー。
 /// </summary>
 public static class TransferConcurrencyPolicy
 {
@@ -38,29 +95,83 @@ public static class TransferConcurrencyPolicy
     public static bool ShouldWarnHighConcurrency(int workers, EncryptionOption encryption)
         => workers >= HighConcurrencyWarningThreshold;
 
-    public static bool IsThrottleOrConnectionLimitError(Exception? ex)
+    /// <summary>
+    /// P2-04 (v1.5.2): サーバー固有の明確な接続数・レート制限 (ConfirmedServerLimit) と
+    /// 一時的な通信混雑 (TemporaryCongestion) を厳密に区別して分類する。
+    /// </summary>
+    public static ConcurrencyErrorSeverity ClassifyConcurrencyError(Exception? ex)
     {
+        ConcurrencyErrorSeverity highest = ConcurrencyErrorSeverity.None;
         Exception? cur = ex;
         while (cur != null)
         {
             if (cur is FtpCommandException ftpEx)
             {
                 string code = (ftpEx.CompletionCode ?? "").Trim();
-                if (code == "421") return true;
-                if (ContainsRateLimitKeyword(ftpEx.Message)) return true;
+                if (code == "421") return ConcurrencyErrorSeverity.ConfirmedServerLimit;
+                if (ContainsConfirmedServerLimitKeyword(ftpEx.Message)) return ConcurrencyErrorSeverity.ConfirmedServerLimit;
+                if (ContainsTemporaryCongestionKeyword(ftpEx.Message)) highest = ConcurrencyErrorSeverity.TemporaryCongestion;
             }
             if (cur is RemoteProtocolRejectionException rejEx)
             {
                 string sc = (rejEx.StatusCode ?? "").Trim();
-                if (sc is "421" or "429" or "503") return true;
-                if (ContainsRateLimitKeyword(rejEx.Message)) return true;
+                if (sc is "421" or "429") return ConcurrencyErrorSeverity.ConfirmedServerLimit;
+                if (sc == "503")
+                {
+                    if (ContainsConfirmedServerLimitKeyword(rejEx.Message)) return ConcurrencyErrorSeverity.ConfirmedServerLimit;
+                    highest = ConcurrencyErrorSeverity.TemporaryCongestion;
+                }
+                else if (ContainsConfirmedServerLimitKeyword(rejEx.Message))
+                {
+                    return ConcurrencyErrorSeverity.ConfirmedServerLimit;
+                }
+                else if (ContainsTemporaryCongestionKeyword(rejEx.Message))
+                {
+                    highest = ConcurrencyErrorSeverity.TemporaryCongestion;
+                }
             }
             if (cur is SocketException sockEx)
             {
-                if (sockEx.SocketErrorCode is SocketError.ConnectionRefused or SocketError.ConnectionReset or SocketError.TooManyOpenSockets)
-                    return true;
+                if (sockEx.SocketErrorCode is SocketError.ConnectionRefused or SocketError.TooManyOpenSockets)
+                    return ConcurrencyErrorSeverity.ConfirmedServerLimit;
+                if (sockEx.SocketErrorCode == SocketError.ConnectionReset)
+                    highest = ConcurrencyErrorSeverity.TemporaryCongestion;
             }
-            if (!string.IsNullOrWhiteSpace(cur.Message) && ContainsRateLimitKeyword(cur.Message))
+            if (!string.IsNullOrWhiteSpace(cur.Message))
+            {
+                if (ContainsConfirmedServerLimitKeyword(cur.Message))
+                    return ConcurrencyErrorSeverity.ConfirmedServerLimit;
+                if (ContainsTemporaryCongestionKeyword(cur.Message))
+                    highest = ConcurrencyErrorSeverity.TemporaryCongestion;
+            }
+            cur = cur.InnerException;
+        }
+        return highest;
+    }
+
+    public static bool IsThrottleOrConnectionLimitError(Exception? ex)
+        => ClassifyConcurrencyError(ex) != ConcurrencyErrorSeverity.None;
+
+    /// <summary>
+    /// P2-03 (v1.5.2): ホスト鍵不一致・TLS 証明書検証失敗・安全停止例外など、
+    /// ワーカー再試行や自動補充を行ってはならないセキュリティ拒否エラーを判定する。
+    /// </summary>
+    public static bool IsSecurityRejectionConnectError(Exception? ex)
+    {
+        Exception? cur = ex;
+        while (cur != null)
+        {
+            if (cur is AuthenticationException || cur is NonRetryableTransferException)
+                return true;
+
+            string m = (cur.Message ?? "").Trim();
+            if (m.Length > 0 &&
+                (m.Contains("host key", StringComparison.OrdinalIgnoreCase) ||
+                 m.Contains("ホスト鍵", StringComparison.Ordinal) ||
+                 m.Contains("fingerprint", StringComparison.OrdinalIgnoreCase) ||
+                 m.Contains("certificate", StringComparison.OrdinalIgnoreCase) ||
+                 m.Contains("証明書", StringComparison.Ordinal) ||
+                 m.Contains("平文 FTP", StringComparison.OrdinalIgnoreCase)))
             {
                 return true;
             }
@@ -69,7 +180,7 @@ public static class TransferConcurrencyPolicy
         return false;
     }
 
-    private static bool ContainsRateLimitKeyword(string? message)
+    private static bool ContainsConfirmedServerLimitKeyword(string? message)
     {
         if (string.IsNullOrWhiteSpace(message)) return false;
         string m = message.Trim();
@@ -83,8 +194,15 @@ public static class TransferConcurrencyPolicy
                m.Contains("slowdown", StringComparison.OrdinalIgnoreCase) ||
                m.Contains("too many requests", StringComparison.OrdinalIgnoreCase) ||
                m.Contains("maxstartups", StringComparison.OrdinalIgnoreCase) ||
-               m.Contains("connection limit", StringComparison.OrdinalIgnoreCase) ||
-               m.Contains("service unavailable", StringComparison.OrdinalIgnoreCase);
+               m.Contains("connection limit", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool ContainsTemporaryCongestionKeyword(string? message)
+    {
+        if (string.IsNullOrWhiteSpace(message)) return false;
+        string m = message.Trim();
+        return m.Contains("service unavailable", StringComparison.OrdinalIgnoreCase) ||
+               m.Contains("503", StringComparison.Ordinal);
     }
 }
 
@@ -151,24 +269,27 @@ public sealed class LearnedSiteConcurrencyCache
 }
 
 /// <summary>
-/// v1.5.0 / P2-01 & P2-03 (v1.5.1) 看板機能「自動最適並列（Auto-Turbo）」コントローラー。
-/// ・5 並列（学習済み上限が 5 未満ならその上限）から開始し、エラーなく連続成功すれば学習済み上限
-///   （例: 12 並列）またはプロトコル最大（FTP/SFTP: 16、S3/WebDAV: 32）まで段階的に自動加速する。
-/// ・421 / 429 / 503 / 接続制限を検知した瞬間に安全上限を自動学習して即時減速する。
-/// ・縮退時はワーカー番号ではなく「現在稼働中の正常ワーカー集合 (_activeWorkerIds)」を基準に
-///   超過分だけを原子的に退出させ、欠番発生時でも正常ワーカーが 0 になる事故を構造的に防止する。
+/// v1.5.0 / v1.5.1 / v1.5.2 看板機能「自動最適並列（Auto-Turbo）」コントローラー＆本番共通ワーカープール制御。
+/// ・P2-01 (v1.5.2): 接続予約・接続開始前再確認 (TryCancelConnectingIfExcess)・再接続中管理 (_reconnectingWorkerIds)・
+///   稼働中縮退・切断完了までを一貫管理し、上限縮小後に余剰予約ワーカーが不要な接続を開始しない。
+/// ・P2-04 (v1.5.2): ConfirmedServerLimit と TemporaryCongestion を分離し、同一障害の重複通知を
+///   クールダウン窓 (_throttleCoalesceWindow) で 1 回へ集約して過剰な縮退（8→7→6→5→4）を防止する。
 /// </summary>
 public sealed class AutoTurboConcurrencyController
 {
+    public static readonly TimeSpan DefaultThrottleCoalesceWindow = TimeSpan.FromSeconds(2);
+
     private readonly object _sync = new();
     private readonly Func<DateTime> _utcNowProvider;
     private readonly int _protocolMax;
     private readonly int _rampUpSuccessThreshold;
     private readonly int _rampUpStep;
     private readonly TimeSpan _minRampInterval;
+    private readonly TimeSpan _throttleCoalesceWindow;
 
     private readonly HashSet<int> _connectingWorkerIds = new();
     private readonly HashSet<int> _activeWorkerIds = new();
+    private readonly HashSet<int> _reconnectingWorkerIds = new();
 
     private int _currentLimit;
     private int _effectiveCeiling;
@@ -176,7 +297,9 @@ public sealed class AutoTurboConcurrencyController
     private bool _hasLearnedCap;
     private int _peakLimitReached;
     private int _throttleEvents;
+    private int _coalescedThrottleEvents;
     private DateTime _lastAdjustUtc;
+    private DateTime? _lastThrottleAppliedUtc;
 
     public AutoTurboConcurrencyController(
         EncryptionOption encryption,
@@ -185,7 +308,8 @@ public sealed class AutoTurboConcurrencyController
         int? initialWorkersOverride = null,
         int? maxCeilingOverride = null,
         TimeSpan? minRampIntervalOverride = null,
-        Func<DateTime>? utcNowProvider = null)
+        Func<DateTime>? utcNowProvider = null,
+        TimeSpan? throttleCoalesceWindowOverride = null)
     {
         _utcNowProvider = utcNowProvider ?? (() => DateTime.UtcNow);
         bool isHttpCloud = TransferConcurrencyPolicy.IsHttpHighConcurrencyProtocol(encryption);
@@ -211,6 +335,7 @@ public sealed class AutoTurboConcurrencyController
         _rampUpSuccessThreshold = isHttpCloud ? 4 : 6;
         _rampUpStep = isHttpCloud ? 2 : 1;
         _minRampInterval = minRampIntervalOverride ?? TimeSpan.FromMilliseconds(400);
+        _throttleCoalesceWindow = throttleCoalesceWindowOverride ?? DefaultThrottleCoalesceWindow;
         _lastAdjustUtc = _utcNowProvider();
     }
 
@@ -219,21 +344,39 @@ public sealed class AutoTurboConcurrencyController
     public bool HasLearnedCap { get { lock (_sync) return _hasLearnedCap; } }
     public int PeakLimitReached { get { lock (_sync) return _peakLimitReached; } }
     public int ThrottleEvents { get { lock (_sync) return _throttleEvents; } }
+    public int CoalescedThrottleEvents { get { lock (_sync) return _coalescedThrottleEvents; } }
     public int ActiveWorkerCount { get { lock (_sync) return _activeWorkerIds.Count; } }
     public int ConnectingWorkerCount { get { lock (_sync) return _connectingWorkerIds.Count; } }
-    public int InFlightWorkerCount { get { lock (_sync) return _activeWorkerIds.Count + _connectingWorkerIds.Count; } }
+    public int ReconnectingWorkerCount { get { lock (_sync) return _reconnectingWorkerIds.Count; } }
+    public int InFlightWorkerCount { get { lock (_sync) return _activeWorkerIds.Count + _connectingWorkerIds.Count + _reconnectingWorkerIds.Count; } }
     public int ProtocolMax => _protocolMax;
 
     /// <summary>
-    /// P2-01 (v1.5.1): 初期接続スロットを原子確保する。現在の稼働＋接続試行数が上限以上なら false を返す。
+    /// P2-01 (v1.5.1/v1.5.2): 初期接続スロットを原子確保する。現在の稼働＋接続試行＋再接続数が上限以上なら false を返す。
     /// </summary>
     public bool TryBeginWorkerConnect(int workerId)
     {
         lock (_sync)
         {
-            if (_activeWorkerIds.Count + _connectingWorkerIds.Count >= _currentLimit)
+            if (_activeWorkerIds.Count + _connectingWorkerIds.Count + _reconnectingWorkerIds.Count >= _currentLimit)
                 return false;
             _connectingWorkerIds.Add(workerId);
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// P2-01 (v1.5.2): 予約済みの接続待ちワーカーが実際の接続開始前（遅延待機・スロットル待機後）に最新上限を再確認する。
+    /// 上限縮小により余剰となっていれば原子的に予約を解除し true（接続中止）を返す。
+    /// </summary>
+    public bool TryCancelConnectingIfExcess(int workerId)
+    {
+        lock (_sync)
+        {
+            if (!_connectingWorkerIds.Contains(workerId)) return false;
+            int totalInFlight = _activeWorkerIds.Count + _connectingWorkerIds.Count + _reconnectingWorkerIds.Count;
+            if (totalInFlight <= _currentLimit) return false;
+            _connectingWorkerIds.Remove(workerId);
             return true;
         }
     }
@@ -243,7 +386,21 @@ public sealed class AutoTurboConcurrencyController
         lock (_sync)
         {
             _connectingWorkerIds.Remove(workerId);
+            _reconnectingWorkerIds.Remove(workerId);
             _activeWorkerIds.Add(workerId);
+        }
+    }
+
+    /// <summary>
+    /// P2-02 (v1.5.2): 転送失敗後の再接続中は稼働ワーカー集合から分離し、再接続中集合で追跡する。
+    /// </summary>
+    public void MarkWorkerReconnecting(int workerId)
+    {
+        lock (_sync)
+        {
+            _activeWorkerIds.Remove(workerId);
+            _connectingWorkerIds.Remove(workerId);
+            _reconnectingWorkerIds.Add(workerId);
         }
     }
 
@@ -253,46 +410,41 @@ public sealed class AutoTurboConcurrencyController
         {
             _connectingWorkerIds.Remove(workerId);
             _activeWorkerIds.Remove(workerId);
+            _reconnectingWorkerIds.Remove(workerId);
         }
     }
 
-    /// <summary>
-    /// P2-01 (v1.5.1): 接続試行中に上限縮小が起きた際、すでに他ワーカーが稼働中または上限超過ならリトライを即時打ち切るか判定する。
-    /// </summary>
     public bool ShouldAbortConnectingWorker(int workerId)
     {
         lock (_sync)
         {
-            int othersInFlight = _activeWorkerIds.Count + _connectingWorkerIds.Count - (_connectingWorkerIds.Contains(workerId) ? 1 : 0);
+            int othersInFlight = _activeWorkerIds.Count + _connectingWorkerIds.Count + _reconnectingWorkerIds.Count
+                - (_connectingWorkerIds.Contains(workerId) ? 1 : 0);
             return othersInFlight >= _currentLimit;
         }
     }
 
-    /// <summary>
-    /// P2-01 (v1.5.1): ワーカー番号ではなく「現在稼働中の正常ワーカー数」を基準に、超過分だけを原子的に 1 台ずつ退出させる。
-    /// 稼働中ワーカー数が上限以下（または残り 1 台）なら絶対に退出させない。
-    /// </summary>
     public bool TryRetireIfExcessWorker(int workerId)
     {
         lock (_sync)
         {
-            if (!_activeWorkerIds.Contains(workerId)) return false;
-            if (_activeWorkerIds.Count <= _currentLimit || _activeWorkerIds.Count <= 1) return false;
+            bool tracked = _activeWorkerIds.Contains(workerId) || _reconnectingWorkerIds.Contains(workerId);
+            if (!tracked) return false;
+            int liveOrReconn = _activeWorkerIds.Count + _reconnectingWorkerIds.Count;
+            if (liveOrReconn <= _currentLimit || liveOrReconn <= 1) return false;
             _activeWorkerIds.Remove(workerId);
+            _reconnectingWorkerIds.Remove(workerId);
             return true;
         }
     }
 
-    /// <summary>
-    /// P2-01 (v1.5.1): 未処理ジョブが残っている間に不足しているワーカー数を返す（欠番・初期接続失敗からの補充にも対応）。
-    /// </summary>
     public int ComputeWorkersToSpawn(int remainingPendingJobs)
     {
         lock (_sync)
         {
             if (remainingPendingJobs <= 0) return 0;
             int target = Math.Min(_currentLimit, remainingPendingJobs);
-            int inFlight = _activeWorkerIds.Count + _connectingWorkerIds.Count;
+            int inFlight = _activeWorkerIds.Count + _connectingWorkerIds.Count + _reconnectingWorkerIds.Count;
             return Math.Max(0, target - inFlight);
         }
     }
@@ -302,7 +454,6 @@ public sealed class AutoTurboConcurrencyController
         lock (_sync)
         {
             _consecutiveSuccesses++;
-            // P2-03 (v1.5.1): 学習済み上限 (_effectiveCeiling) までは安全に自動加速を許可し、上限は絶対に超えない
             if (_currentLimit >= _effectiveCeiling) return (false, _currentLimit);
             if (_consecutiveSuccesses < _rampUpSuccessThreshold) return (false, _currentLimit);
 
@@ -320,10 +471,43 @@ public sealed class AutoTurboConcurrencyController
         }
     }
 
-    public (bool DecreasedOrLearned, int PreviousLimit, int NewSafeLimit) RecordThrottleOrConnectionLimit(int? activeWorkerCountHint = null)
+    /// <summary>
+    /// P2-04 (v1.5.2): 重複バースト集約付き・重大度分離型の並列減速＆上限学習コア。
+    /// ・同一クールダウン窓内の複数ワーカーからの重複通知は 1 回へ集約し、過剰な連続縮小 (8→7→6→5→4) を防ぐ。
+    /// ・ConfirmedServerLimit は _effectiveCeiling も引き下げ、ShouldPersistLearnedCap=true で学習キャッシュ保存を指示する。
+    /// ・TemporaryCongestion は現バッチの _currentLimit のみ 1 段階一時減速し、ShouldPersistLearnedCap=false として
+    ///   30 分キャッシュへの誤学習を防ぎ、回復後の再加速を許可する。
+    /// </summary>
+    public ThrottleAdjustmentResult RecordThrottleSignal(
+        ConcurrencyErrorSeverity severity,
+        int? activeWorkerCountHint = null)
     {
         lock (_sync)
         {
+            if (severity == ConcurrencyErrorSeverity.None)
+            {
+                return new ThrottleAdjustmentResult(false, _currentLimit, _currentLimit, false, false);
+            }
+
+            DateTime now = _utcNowProvider();
+            bool inCoalesceWindow = _lastThrottleAppliedUtc.HasValue &&
+                                    _throttleCoalesceWindow > TimeSpan.Zero &&
+                                    (now - _lastThrottleAppliedUtc.Value) < _throttleCoalesceWindow;
+
+            if (inCoalesceWindow)
+            {
+                _coalescedThrottleEvents++;
+                _consecutiveSuccesses = 0;
+                // 一時混雑の直後に明確なサーバー制限が来た場合のみ、追加減速せずに現在値を学習上限として確定昇格する
+                if (severity == ConcurrencyErrorSeverity.ConfirmedServerLimit && !_hasLearnedCap)
+                {
+                    _effectiveCeiling = Math.Min(_effectiveCeiling, _currentLimit);
+                    _hasLearnedCap = true;
+                    return new ThrottleAdjustmentResult(true, _currentLimit, _currentLimit, ShouldPersistLearnedCap: true, Coalesced: true);
+                }
+                return new ThrottleAdjustmentResult(false, _currentLimit, _currentLimit, ShouldPersistLearnedCap: false, Coalesced: true);
+            }
+
             _throttleEvents++;
             _consecutiveSuccesses = 0;
             int prev = _currentLimit;
@@ -332,22 +516,259 @@ public sealed class AutoTurboConcurrencyController
                 ? Math.Min(_currentLimit, activeWorkerCountHint.Value)
                 : Math.Min(_currentLimit, tracked);
 
-            int backoffStep = observed >= 10 ? 2 : 1;
+            int backoffStep = severity == ConcurrencyErrorSeverity.ConfirmedServerLimit && observed >= 10 ? 2 : 1;
             int newSafe = observed <= 1 ? 1 : Math.Max(1, observed - backoffStep);
-            bool changed = !_hasLearnedCap || newSafe < _currentLimit || newSafe < _effectiveCeiling;
 
-            _currentLimit = Math.Min(_currentLimit, newSafe);
-            _effectiveCeiling = Math.Min(_effectiveCeiling, _currentLimit);
-            _hasLearnedCap = true;
-            _lastAdjustUtc = _utcNowProvider();
-            return (changed, prev, _currentLimit);
+            _lastThrottleAppliedUtc = now;
+            _lastAdjustUtc = now;
+
+            if (severity == ConcurrencyErrorSeverity.ConfirmedServerLimit)
+            {
+                bool changed = !_hasLearnedCap || newSafe < _currentLimit || newSafe < _effectiveCeiling;
+                _currentLimit = Math.Min(_currentLimit, newSafe);
+                _effectiveCeiling = Math.Min(_effectiveCeiling, _currentLimit);
+                _hasLearnedCap = true;
+                return new ThrottleAdjustmentResult(changed, prev, _currentLimit, ShouldPersistLearnedCap: true, Coalesced: false);
+            }
+            else
+            {
+                // TemporaryCongestion: 現バッチのみ一時減速し、_effectiveCeiling と学習キャッシュは汚さない
+                bool changed = newSafe < _currentLimit;
+                _currentLimit = Math.Min(_currentLimit, newSafe);
+                return new ThrottleAdjustmentResult(changed, prev, _currentLimit, ShouldPersistLearnedCap: false, Coalesced: false);
+            }
         }
     }
 
+    public (bool DecreasedOrLearned, int PreviousLimit, int NewSafeLimit) RecordThrottleOrConnectionLimit(int? activeWorkerCountHint = null)
+    {
+        var r = RecordThrottleSignal(ConcurrencyErrorSeverity.ConfirmedServerLimit, activeWorkerCountHint);
+        return (r.Applied, r.PreviousLimit, r.NewLimit);
+    }
+
     /// <summary>
-    /// テスト可能なワーカープール結合協調コア (P2-01 / P2-02 結合検証用)。
-    /// 一部のワーカー初期接続が失敗し、かつ並列上限が縮小されても、稼働中の正常ワーカーだけを上限数維持して
-    /// 未処理ジョブを残さず完走することを保証する。
+    /// v1.5.2 本番共通ワーカープール協調エンジン（ExecuteJobsAsync / BackupExistingRemoteFilesBeforeUploadAsync / 回帰テストで完全共用）。
+    /// ・P2-01: 遅延・スロットル待機後に TryCancelConnectingIfExcess を再検証して余剰接続を未然防止。
+    /// ・P2-02: 再接続状態と稼働状態を分離管理。
+    /// ・P2-03: AuthenticationFailed / SecurityRejected では自動補充・再試行を即時停止。
+    /// </summary>
+    internal static async Task<ManagedWorkerPoolSummary> RunManagedWorkerPoolAsync<TJob, TClient>(
+        ChannelReader<TJob> jobReader,
+        int totalJobCount,
+        int fixedMaxWorkers,
+        AutoTurboConcurrencyController? controller,
+        Func<CancellationToken, Task>? waitIfGloballyThrottledAsync,
+        Func<int, bool, CancellationToken, Task<WorkerConnectResult<TClient>>> connectWorkerAsync,
+        Func<TClient, CancellationToken, ValueTask> disposeClientAsync,
+        Func<int, TClient, TJob, CancellationToken, Task<WorkerJobResult<TClient>>> processJobAsync,
+        Action<string>? onAuthFatal,
+        Action<string>? onSecurityRejected,
+        Action<int>? onRampUp,
+        CancellationToken ct,
+        int initialStaggerMs = 80,
+        int maxReplacementSpawns = 8) where TClient : class
+    {
+        int remainingJobs = totalJobCount;
+        int everConnectedWorkers = 0;
+        int currentActive = 0;
+        int maxConcurrentActive = 0;
+        int spawnedTotal = 0;
+        int replacementSpawns = 0;
+        int abortedBeforeConnect = 0;
+        int authFailedFlag = 0;
+        int securityRejectedFlag = 0;
+        string? fatalError = null;
+        var poolLock = new object();
+        var tasks = new List<Task>();
+
+        void SpawnAdditionalLocked(int count, bool isReplacement, bool initialBatch)
+        {
+            for (int i = 0; i < count; i++)
+            {
+                if (ct.IsCancellationRequested || Volatile.Read(ref authFailedFlag) != 0 || Volatile.Read(ref securityRejectedFlag) != 0)
+                    break;
+                if (isReplacement)
+                {
+                    if (replacementSpawns >= maxReplacementSpawns) break;
+                    replacementSpawns++;
+                }
+                int wid = spawnedTotal++;
+                if (controller != null && !controller.TryBeginWorkerConnect(wid))
+                {
+                    spawnedTotal--;
+                    if (isReplacement) replacementSpawns--;
+                    break;
+                }
+                tasks.Add(RunWorkerAsync(wid, initialBatch));
+            }
+        }
+
+        async Task RunWorkerAsync(int wid, bool initialBatch)
+        {
+            TClient? client = null;
+            bool countedActive = false;
+            try
+            {
+                if (initialBatch && wid > 0 && initialStaggerMs > 0)
+                {
+                    await Task.Delay(wid * initialStaggerMs, ct);
+                }
+                if (waitIfGloballyThrottledAsync != null)
+                {
+                    await waitIfGloballyThrottledAsync(ct);
+                }
+
+                // P2-01 (v1.5.2): 接続開始直前に最新並列上限を再確認し、縮退で余剰になった予約接続を中止する
+                if (controller != null && controller.TryCancelConnectingIfExcess(wid))
+                {
+                    Interlocked.Increment(ref abortedBeforeConnect);
+                    return;
+                }
+                if (ct.IsCancellationRequested || Volatile.Read(ref authFailedFlag) != 0 || Volatile.Read(ref securityRejectedFlag) != 0)
+                {
+                    return;
+                }
+
+                var connectRes = await connectWorkerAsync(wid, initialBatch, ct);
+                if (!connectRes.IsSucceeded || connectRes.Client == null)
+                {
+                    controller?.MarkWorkerExited(wid);
+                    if (connectRes.Outcome == WorkerConnectOutcomeKind.AuthenticationFailed)
+                    {
+                        Interlocked.CompareExchange(ref fatalError, connectRes.ErrorMessage, null);
+                        if (Interlocked.Exchange(ref authFailedFlag, 1) == 0)
+                        {
+                            onAuthFatal?.Invoke(connectRes.ErrorMessage ?? "認証に失敗しました。");
+                        }
+                        return;
+                    }
+                    if (connectRes.Outcome == WorkerConnectOutcomeKind.SecurityRejected)
+                    {
+                        Interlocked.CompareExchange(ref fatalError, connectRes.ErrorMessage, null);
+                        if (Interlocked.Exchange(ref securityRejectedFlag, 1) == 0)
+                        {
+                            onSecurityRejected?.Invoke(connectRes.ErrorMessage ?? "セキュリティ検証により接続が拒否されました。");
+                        }
+                        return;
+                    }
+                    if (connectRes.Outcome == WorkerConnectOutcomeKind.AbortedByLimit)
+                    {
+                        Interlocked.Increment(ref abortedBeforeConnect);
+                        return;
+                    }
+                    // TransientFailed のみ上限内で有界補充を行う（ConcurrencyLimited / Canceled では補充しない）
+                    if (connectRes.Outcome == WorkerConnectOutcomeKind.TransientFailed &&
+                        controller != null &&
+                        !ct.IsCancellationRequested &&
+                        Volatile.Read(ref authFailedFlag) == 0 &&
+                        Volatile.Read(ref securityRejectedFlag) == 0)
+                    {
+                        lock (poolLock)
+                        {
+                            int need = controller.ComputeWorkersToSpawn(Volatile.Read(ref remainingJobs));
+                            if (need > 0) SpawnAdditionalLocked(need, isReplacement: true, initialBatch: false);
+                        }
+                    }
+                    return;
+                }
+
+                client = connectRes.Client;
+                controller?.MarkWorkerConnected(wid);
+                Interlocked.Increment(ref everConnectedWorkers);
+                countedActive = true;
+                int nowAct = Interlocked.Increment(ref currentActive);
+                int prevMax;
+                do
+                {
+                    prevMax = Volatile.Read(ref maxConcurrentActive);
+                    if (nowAct <= prevMax) break;
+                } while (Interlocked.CompareExchange(ref maxConcurrentActive, nowAct, prevMax) != prevMax);
+
+                while (await jobReader.WaitToReadAsync(ct))
+                {
+                    if (Volatile.Read(ref authFailedFlag) != 0 || Volatile.Read(ref securityRejectedFlag) != 0)
+                        break;
+                    if (controller != null && controller.TryRetireIfExcessWorker(wid))
+                        break;
+                    if (!jobReader.TryRead(out var job))
+                        continue;
+
+                    Interlocked.Decrement(ref remainingJobs);
+                    if (waitIfGloballyThrottledAsync != null)
+                    {
+                        await waitIfGloballyThrottledAsync(ct);
+                    }
+
+                    var jobRes = await processJobAsync(wid, client, job, ct);
+                    client = jobRes.UpdatedClient;
+
+                    if (jobRes.IsAuthFatal)
+                    {
+                        Interlocked.CompareExchange(ref fatalError, jobRes.AuthFatalMessage, null);
+                        if (Interlocked.Exchange(ref authFailedFlag, 1) == 0)
+                        {
+                            onAuthFatal?.Invoke(jobRes.AuthFatalMessage ?? "認証エラー(530)を検知しました。");
+                        }
+                        break;
+                    }
+
+                    if (jobRes.CompletedForRampUp && controller != null)
+                    {
+                        var (increased, newLim) = controller.RecordSuccess();
+                        if (increased)
+                        {
+                            lock (poolLock)
+                            {
+                                int toAdd = controller.ComputeWorkersToSpawn(Volatile.Read(ref remainingJobs));
+                                if (toAdd > 0) SpawnAdditionalLocked(toAdd, isReplacement: false, initialBatch: false);
+                            }
+                            onRampUp?.Invoke(newLim);
+                        }
+                    }
+                }
+            }
+            catch (OperationCanceledException) { }
+            finally
+            {
+                if (countedActive) Interlocked.Decrement(ref currentActive);
+                controller?.MarkWorkerExited(wid);
+                if (client != null)
+                {
+                    try { await disposeClientAsync(client, CancellationToken.None); } catch { }
+                }
+            }
+        }
+
+        int initialCount = controller != null
+            ? Math.Min(controller.CurrentLimit, Math.Max(1, totalJobCount))
+            : Math.Min(Math.Max(1, fixedMaxWorkers), Math.Max(1, totalJobCount));
+
+        lock (poolLock)
+        {
+            SpawnAdditionalLocked(initialCount, isReplacement: false, initialBatch: true);
+        }
+
+        while (true)
+        {
+            Task[] snapshot;
+            lock (poolLock) snapshot = tasks.Where(t => !t.IsCompleted).ToArray();
+            if (snapshot.Length == 0) break;
+            await Task.WhenAll(snapshot);
+        }
+
+        return new ManagedWorkerPoolSummary(
+            EverConnectedWorkers: Volatile.Read(ref everConnectedWorkers),
+            SpawnedTotal: spawnedTotal,
+            ReplacementSpawns: replacementSpawns,
+            AbortedBeforeConnectCount: Volatile.Read(ref abortedBeforeConnect),
+            MaxConcurrentActive: Volatile.Read(ref maxConcurrentActive),
+            AuthFailed: Volatile.Read(ref authFailedFlag) != 0,
+            SecurityRejected: Volatile.Read(ref securityRejectedFlag) != 0,
+            FatalErrorMessage: fatalError);
+    }
+
+    /// <summary>
+    /// 既存テスト互換の簡易ラッパー（内部で本番同一の RunManagedWorkerPoolAsync を直接実行する）。
     /// </summary>
     internal static async Task<(int Completed, int MaxConcurrentActive, int SpawnedTotal)> RunElasticWorkerPoolCoreAsync<TJob>(
         IReadOnlyList<TJob> jobs,
@@ -357,96 +778,39 @@ public sealed class AutoTurboConcurrencyController
         CancellationToken ct,
         int maxReplacementSpawns = 8)
     {
-        var queue = new ConcurrentQueue<TJob>(jobs);
-        int remaining = jobs.Count;
+        var ch = Channel.CreateUnbounded<TJob>(new UnboundedChannelOptions { SingleWriter = true });
+        foreach (var j in jobs) ch.Writer.TryWrite(j);
+        ch.Writer.Complete();
+
         int completed = 0;
-        int currentActive = 0;
-        int maxConcurrentActive = 0;
-        int nextWorkerId = 0;
-        int replacementSpawns = 0;
-        var poolLock = new object();
-        var tasks = new List<Task>();
-
-        void EnsureDesiredWorkersLocked(bool isReplacement = false)
-        {
-            int rem = Volatile.Read(ref remaining);
-            int needed = controller.ComputeWorkersToSpawn(rem);
-            for (int i = 0; i < needed; i++)
+        var summary = await RunManagedWorkerPoolAsync<TJob, object>(
+            jobReader: ch.Reader,
+            totalJobCount: jobs.Count,
+            fixedMaxWorkers: controller.CurrentLimit,
+            controller: controller,
+            waitIfGloballyThrottledAsync: null,
+            connectWorkerAsync: async (wid, _, tok) =>
             {
-                if (isReplacement)
-                {
-                    if (replacementSpawns >= maxReplacementSpawns) break;
-                    replacementSpawns++;
-                }
-                int wid = nextWorkerId++;
-                if (!controller.TryBeginWorkerConnect(wid)) break;
-                tasks.Add(RunWorkerAsync(wid));
-            }
-        }
-
-        async Task RunWorkerAsync(int wid)
-        {
-            bool connected = false;
-            try
+                bool ok = await connectWorkerAsync(wid, tok);
+                return ok
+                    ? new WorkerConnectResult<object>(WorkerConnectOutcomeKind.Succeeded, new object())
+                    : new WorkerConnectResult<object>(WorkerConnectOutcomeKind.TransientFailed, null, "Simulated connect failure");
+            },
+            disposeClientAsync: (_, _) => ValueTask.CompletedTask,
+            processJobAsync: async (wid, client, job, tok) =>
             {
-                if (ct.IsCancellationRequested) return;
-                connected = await connectWorkerAsync(wid, ct);
-                if (!connected)
-                {
-                    controller.MarkWorkerExited(wid);
-                    lock (poolLock) EnsureDesiredWorkersLocked(isReplacement: true);
-                    return;
-                }
+                bool ok = await processJobAsync(wid, job, tok);
+                if (ok) Interlocked.Increment(ref completed);
+                return new WorkerJobResult<object>(client, CompletedForRampUp: ok, IsAuthFatal: false);
+            },
+            onAuthFatal: null,
+            onSecurityRejected: null,
+            onRampUp: null,
+            ct: ct,
+            initialStaggerMs: 0,
+            maxReplacementSpawns: maxReplacementSpawns);
 
-                controller.MarkWorkerConnected(wid);
-                int nowAct = Interlocked.Increment(ref currentActive);
-                int prevMax;
-                do
-                {
-                    prevMax = Volatile.Read(ref maxConcurrentActive);
-                    if (nowAct <= prevMax) break;
-                } while (Interlocked.CompareExchange(ref maxConcurrentActive, nowAct, prevMax) != prevMax);
-
-                while (!ct.IsCancellationRequested)
-                {
-                    if (controller.TryRetireIfExcessWorker(wid))
-                    {
-                        break;
-                    }
-                    if (!queue.TryDequeue(out var job))
-                    {
-                        break;
-                    }
-                    bool ok = await processJobAsync(wid, job, ct);
-                    Interlocked.Decrement(ref remaining);
-                    if (ok)
-                    {
-                        Interlocked.Increment(ref completed);
-                        var (increased, _) = controller.RecordSuccess();
-                        if (increased)
-                        {
-                            lock (poolLock) EnsureDesiredWorkersLocked();
-                        }
-                    }
-                }
-            }
-            finally
-            {
-                if (connected) Interlocked.Decrement(ref currentActive);
-                controller.MarkWorkerExited(wid);
-            }
-        }
-
-        lock (poolLock) EnsureDesiredWorkersLocked();
-        while (true)
-        {
-            Task[] pending;
-            lock (poolLock) pending = tasks.Where(t => !t.IsCompleted).ToArray();
-            if (pending.Length == 0) break;
-            await Task.WhenAll(pending);
-        }
-
-        return (Volatile.Read(ref completed), Volatile.Read(ref maxConcurrentActive), nextWorkerId);
+        return (Volatile.Read(ref completed), summary.MaxConcurrentActive, summary.SpawnedTotal);
     }
 }
 

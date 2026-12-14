@@ -1,3 +1,18 @@
+## [v1.5.2] - 2026-12-14 (v1.5.1 徹底レビュー P2 全 4 件の完全修正 ＋ 通常転送・バックアップ共通ワーカープール統合)
+
+### Fixed & Hardened (P2: 全 4 件 ＋ 本番ワーカープール統合完了)
+- **【P2-01】並列上限縮小後の予約済み接続待ちワーカーを接続開始前に自動中止 (`TransferPerformanceEngine.cs`, `FtpTransferEngine.cs`)**:
+  - `AutoTurboConcurrencyController.TryCancelConnectingIfExcess()` を新設し、スタッガー待機・グローバルスロットル待機・再試行前のすべてのタイミングで最新上限を再検証。上限縮小により余剰となった予約ワーカーはソケット接続自体を開かずに安全退出。
+- **【P2-02】転送・バックアップ途中の再接続エラー分類・制限通知・再接続中状態の厳密管理 (`FtpTransferEngine.cs`, `TransferPerformanceEngine.cs`)**:
+  - `ExecuteWithRetryAsync()` の `reconnect(ct)` 例外握りつぶしを廃止し、再接続時の認証失敗 (530)・セキュリティ拒否・接続制限 (`421`/`429`/`503`) を確実に分類・通知。
+  - 再接続中は `MarkWorkerReconnecting()` により稼働ワーカー集合 (`_activeWorkerIds`) から分離管理し、接続復帰後に `MarkWorkerConnected()` で戻す一貫ライフサイクルを確立。
+- **【P2-03】初期接続結果の構造化による認証エラー・セキュリティ拒否時の再試行＆補充即時停止 (`TransferPerformanceEngine.cs`, `FtpTransferEngine.cs`)**:
+  - `WorkerConnectOutcomeKind` (`Succeeded` / `AuthenticationFailed` / `SecurityRejected` / `ConcurrencyLimited` / `AbortedByLimit` / `TransientFailed` / `Canceled`) と `ConnectWorkerWithRetryStructuredCoreAsync()` を新設。認証失敗やホスト鍵・TLS 証明書拒否では 1 回目で即座に再試行・ワーカー補充を停止し全転送を安全中止。
+- **【P2-04】一時混雑とサーバー固有上限の分離＆重複バースト通知の集約 (`TransferPerformanceEngine.cs`, `FtpTransferEngine.cs`)**:
+  - `ConcurrencyErrorSeverity` (`ConfirmedServerLimit` vs `TemporaryCongestion`) を導入。`SocketError.ConnectionReset` や `503 Service Unavailable` 等の一時混雑は現バッチの一時減速に留めて 30 分学習キャッシュを汚染せず、回復後の再加速を許可。
+  - 同一クールダウン窓（既定 2 秒）内に複数ワーカーから同時到達した制限通知を 1 回へ集約 (`RecordThrottleSignal`) し、過剰な連続縮退（8→7→6→5→4）を根絶。
+- **【共通ワーカープール統合＆テスト強化】通常転送 (`ExecuteJobsAsync`)・事前バックアップ (`BackupExistingRemoteFilesBeforeUploadAsync`)・回帰テストのすべてが同一の本番エンジン `RunManagedWorkerPoolAsync` を使用する構成へ統一（バックアップの安全な動的加速にも対応）し、5 件の新規 `[Fact]` テスト（予約中止・再接続 421/530 伝播・認証＆セキュリティ無補充停止・一時障害補充完走・バースト集約＆一時混雑分離）を追加（計 638 実行ケース：3 OS Core 601 ケース ＋ Windows 37 ケース）**。
+
 ## [v1.5.1] - 2026-12-14 (v1.5.0 徹底レビュー P2 全 5 件の完全修正: Auto-Turbo 稼働状態ベース縮退・全経路接続制限即時検知・学習済み上限活用＆TTL/手動リセット・前処理キャンセル回収・旧版設定マイグレーション ＋ README 全面刷新)
 
 ### Fixed & Hardened (P2: 全 5 件完了)

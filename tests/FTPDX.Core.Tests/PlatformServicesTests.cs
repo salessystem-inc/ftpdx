@@ -14979,5 +14979,297 @@ public sealed class PlatformServicesTests : IDisposable
         Assert.True(explicitLoaded.EnableAutoTurboConcurrency);
         Assert.Equal(5, explicitLoaded.DefaultWorkers);
     }
+
+    [Fact]
+    public async Task ManagedWorkerPool_CancelsReservedConnectingWorkersBeforeOpeningSocketWhenLimitShrinks()
+    {
+        // P2-01 (v1.5.2): Start with 5 reserved workers. Workers #0 and #1 connect first, then a 421 shrinks limit to 2
+        // BEFORE workers #2, #3, #4 finish their stagger/wait -> workers #2, #3, #4 MUST cancel via TryCancelConnectingIfExcess
+        // and NEVER invoke connectWorkerAsync!
+        var controller = new AutoTurboConcurrencyController(
+            EncryptionOption.ExplicitFtps, totalJobs: 10,
+            initialWorkersOverride: 5,
+            minRampIntervalOverride: TimeSpan.FromMinutes(10),
+            throttleCoalesceWindowOverride: TimeSpan.Zero);
+
+        var ch = System.Threading.Channels.Channel.CreateUnbounded<int>();
+        for (int i = 0; i < 10; i++) ch.Writer.TryWrite(i);
+        ch.Writer.Complete();
+
+        int actualConnectCalls = 0;
+        int completedJobs = 0;
+        using var twoConnected = new ManualResetEventSlim(false);
+        using var shrunkReady = new ManualResetEventSlim(false);
+
+        var summary = await AutoTurboConcurrencyController.RunManagedWorkerPoolAsync<int, object>(
+            jobReader: ch.Reader,
+            totalJobCount: 10,
+            fixedMaxWorkers: 5,
+            controller: controller,
+            waitIfGloballyThrottledAsync: async tok =>
+            {
+                // Hold workers #2, #3, #4 briefly until #0 and #1 connect and shrink limit to 2
+                if (Volatile.Read(ref actualConnectCalls) >= 2 && !shrunkReady.IsSet)
+                {
+                    await Task.Run(() => shrunkReady.Wait(TimeSpan.FromSeconds(5), tok), tok);
+                }
+            },
+            connectWorkerAsync: async (wid, _, tok) =>
+            {
+                int n = Interlocked.Increment(ref actualConnectCalls);
+                if (n == 2)
+                {
+                    // Shrink limit from 5 -> 2 while #2, #3, #4 are waiting in reserved connecting state!
+                    controller.RecordThrottleSignal(ConcurrencyErrorSeverity.ConfirmedServerLimit, activeWorkerCountHint: 3);
+                    shrunkReady.Set();
+                }
+                await Task.Delay(5, tok);
+                return new WorkerConnectResult<object>(WorkerConnectOutcomeKind.Succeeded, new object());
+            },
+            disposeClientAsync: (_, _) => ValueTask.CompletedTask,
+            processJobAsync: async (_, client, _, tok) =>
+            {
+                await Task.Delay(5, tok);
+                Interlocked.Increment(ref completedJobs);
+                return new WorkerJobResult<object>(client, CompletedForRampUp: false, IsAuthFatal: false);
+            },
+            onAuthFatal: null,
+            onSecurityRejected: null,
+            onRampUp: null,
+            ct: CancellationToken.None,
+            initialStaggerMs: 25,
+            maxReplacementSpawns: 0);
+
+        Assert.Equal(10, completedJobs);
+        Assert.Equal(2, controller.CurrentLimit);
+        Assert.True(summary.AbortedBeforeConnectCount >= 1);
+        Assert.True(actualConnectCalls < 5, $"Expected reserved workers to abort before connect, but connect called {actualConnectCalls} times.");
+    }
+
+    [Fact]
+    public async Task ExecuteWithRetryAsync_PropagatesReconnect421ThrottleAuthFatalAndReconnectingState()
+    {
+        // P2-02 (v1.5.2):
+        // 1) Reconnect throws 421 Too many connections -> MUST invoke onThrottleDetectedWithSeverity(ConfirmedServerLimit)
+        //    AND transition onReconnectStateChanged(true -> false on recovery)!
+        await using var engine = new FtpTransferEngine();
+        int actionAttempt = 0;
+        int reconnectAttempt = 0;
+        var reconnectStates = new List<bool>();
+        var severities = new List<ConcurrencyErrorSeverity>();
+
+        var (ok1, _, isAuth1) = await engine.ExecuteWithRetryAsync(
+            action: _ =>
+            {
+                actionAttempt++;
+                if (actionAttempt == 1) throw new IOException("Dropped socket");
+                return Task.CompletedTask;
+            },
+            reconnect: _ =>
+            {
+                reconnectAttempt++;
+                if (reconnectAttempt == 1)
+                    throw new RemoteProtocolRejectionException("421", "421 Too many connections");
+                return Task.CompletedTask;
+            },
+            targetName: "/httpdocs/app.js",
+            log: _ => { },
+            ct: CancellationToken.None,
+            retryDelayOverrideMs: 0,
+            onThrottleDetectedWithSeverity: (_, sev) => severities.Add(sev),
+            onReconnectStateChanged: st => reconnectStates.Add(st));
+
+        Assert.True(ok1);
+        Assert.False(isAuth1);
+        Assert.Contains(ConcurrencyErrorSeverity.ConfirmedServerLimit, severities);
+        Assert.Contains(true, reconnectStates);
+        Assert.False(reconnectStates[^1]);
+
+        // 2) Reconnect throws 530 Auth failure -> MUST abort immediately with IsAuthFatal=true!
+        var (ok2, err2, isAuth2) = await engine.ExecuteWithRetryAsync(
+            action: _ => throw new IOException("Transient drop"),
+            reconnect: _ => throw new RemoteAuthenticationException("530 Login incorrect"),
+            targetName: "/httpdocs/app.js",
+            log: _ => { },
+            ct: CancellationToken.None,
+            retryDelayOverrideMs: 0);
+
+        Assert.False(ok2);
+        Assert.True(isAuth2);
+        Assert.Contains("530", err2);
+    }
+
+    [Fact]
+    public async Task ManagedWorkerPool_StopsImmediatelyWithoutReplenishmentOnAuthFailureOrSecurityRejection()
+    {
+        // P2-03 (v1.5.2):
+        // 1) Initial connect returns AuthenticationFailed -> 0 retries, 0 replacement spawns, AuthFailed=true!
+        int authAttempts = 0;
+        var authRes = await FtpTransferEngine.ConnectWorkerWithRetryStructuredCoreAsync<object>(
+            workerIdx: 0,
+            connectAttemptAsync: (_, _) =>
+            {
+                authAttempts++;
+                throw new RemoteAuthenticationException("530 Login incorrect");
+            },
+            log: _ => { },
+            CancellationToken.None,
+            retryBaseDelayMs: 0);
+        Assert.Equal(WorkerConnectOutcomeKind.AuthenticationFailed, authRes.Outcome);
+        Assert.Equal(1, authAttempts);
+
+        // 2) Security rejection (host key mismatch / cert error) -> 0 retries, SecurityRejected!
+        int secAttempts = 0;
+        var secRes = await FtpTransferEngine.ConnectWorkerWithRetryStructuredCoreAsync<object>(
+            workerIdx: 0,
+            connectAttemptAsync: (_, _) =>
+            {
+                secAttempts++;
+                throw new System.Security.Authentication.AuthenticationException("TLS certificate validation failed");
+            },
+            log: _ => { },
+            CancellationToken.None,
+            retryBaseDelayMs: 0);
+        Assert.Equal(WorkerConnectOutcomeKind.SecurityRejected, secRes.Outcome);
+        Assert.Equal(1, secAttempts);
+
+        // 3) Pool with AuthenticationFailed MUST NOT spawn any replacement workers even with maxReplacementSpawns=8!
+        var ch = System.Threading.Channels.Channel.CreateUnbounded<int>();
+        for (int i = 0; i < 5; i++) ch.Writer.TryWrite(i);
+        ch.Writer.Complete();
+        var ctrl = new AutoTurboConcurrencyController(EncryptionOption.ExplicitFtps, totalJobs: 5, initialWorkersOverride: 2);
+        using var cts = new CancellationTokenSource();
+
+        var summary = await AutoTurboConcurrencyController.RunManagedWorkerPoolAsync<int, object>(
+            jobReader: ch.Reader,
+            totalJobCount: 5,
+            fixedMaxWorkers: 2,
+            controller: ctrl,
+            waitIfGloballyThrottledAsync: null,
+            connectWorkerAsync: (_, _, _) => Task.FromResult(new WorkerConnectResult<object>(WorkerConnectOutcomeKind.AuthenticationFailed, null, "530 Login incorrect")),
+            disposeClientAsync: (_, _) => ValueTask.CompletedTask,
+            processJobAsync: (_, c, _, _) => Task.FromResult(new WorkerJobResult<object>(c, false, false)),
+            onAuthFatal: _ => cts.Cancel(),
+            onSecurityRejected: null,
+            onRampUp: null,
+            ct: cts.Token,
+            initialStaggerMs: 0,
+            maxReplacementSpawns: 8);
+
+        Assert.True(summary.AuthFailed);
+        Assert.Equal(0, summary.ReplacementSpawns);
+        Assert.Equal(0, summary.EverConnectedWorkers);
+    }
+
+    [Fact]
+    public async Task ManagedWorkerPool_ReplenishesWorkersOnTransientConnectFailureAndCompletesAllJobs()
+    {
+        // P2-01 + Review Test Quality (v1.5.2): Exercise actual production RunManagedWorkerPoolAsync replacement spawn path (maxReplacementSpawns > 0)!
+        var ch = System.Threading.Channels.Channel.CreateUnbounded<int>();
+        for (int i = 0; i < 12; i++) ch.Writer.TryWrite(i);
+        ch.Writer.Complete();
+
+        var ctrl = new AutoTurboConcurrencyController(EncryptionOption.ExplicitFtps, totalJobs: 12, initialWorkersOverride: 2);
+        int completed = 0;
+
+        var summary = await AutoTurboConcurrencyController.RunManagedWorkerPoolAsync<int, object>(
+            jobReader: ch.Reader,
+            totalJobCount: 12,
+            fixedMaxWorkers: 2,
+            controller: ctrl,
+            waitIfGloballyThrottledAsync: null,
+            connectWorkerAsync: (wid, _, _) =>
+            {
+                // First two initial workers (#0 and #1) fail transiently -> replacement workers (#2, #3) connect & complete all 12 jobs!
+                if (wid < 2)
+                    return Task.FromResult(new WorkerConnectResult<object>(WorkerConnectOutcomeKind.TransientFailed, null, "Temporary DNS glitch"));
+                return Task.FromResult(new WorkerConnectResult<object>(WorkerConnectOutcomeKind.Succeeded, new object()));
+            },
+            disposeClientAsync: (_, _) => ValueTask.CompletedTask,
+            processJobAsync: async (_, client, _, tok) =>
+            {
+                await Task.Delay(3, tok);
+                Interlocked.Increment(ref completed);
+                return new WorkerJobResult<object>(client, CompletedForRampUp: true, IsAuthFatal: false);
+            },
+            onAuthFatal: null,
+            onSecurityRejected: null,
+            onRampUp: null,
+            ct: CancellationToken.None,
+            initialStaggerMs: 0,
+            maxReplacementSpawns: 4);
+
+        Assert.Equal(12, completed);
+        Assert.True(summary.ReplacementSpawns >= 1);
+        Assert.True(summary.EverConnectedWorkers >= 1);
+        Assert.False(summary.AuthFailed);
+    }
+
+    [Fact]
+    public void AutoTurboConcurrencyController_CoalescesSimultaneousBurstThrottlesAndSeparatesTemporaryCongestionFromLearnedCap()
+    {
+        // P2-04 (v1.5.2):
+        // 1) ClassifyConcurrencyError separates ConfirmedServerLimit (421/429/MaxStartups) from TemporaryCongestion (ConnectionReset/503)
+        Assert.Equal(ConcurrencyErrorSeverity.ConfirmedServerLimit,
+            TransferConcurrencyPolicy.ClassifyConcurrencyError(new RemoteProtocolRejectionException("421", "421 Too many connections")));
+        Assert.Equal(ConcurrencyErrorSeverity.ConfirmedServerLimit,
+            TransferConcurrencyPolicy.ClassifyConcurrencyError(new RemoteProtocolRejectionException("429", "429 Too Many Requests")));
+        Assert.Equal(ConcurrencyErrorSeverity.TemporaryCongestion,
+            TransferConcurrencyPolicy.ClassifyConcurrencyError(new System.Net.Sockets.SocketException((int)System.Net.Sockets.SocketError.ConnectionReset)));
+        Assert.Equal(ConcurrencyErrorSeverity.TemporaryCongestion,
+            TransferConcurrencyPolicy.ClassifyConcurrencyError(new RemoteProtocolRejectionException("503", "503 Service Unavailable")));
+
+        // 2) 4 simultaneous 421 notifications within coalesce window from 8 active workers -> ONLY steps 8 -> 7 ONCE (NOT 8 -> 7 -> 6 -> 5 -> 4)!
+        DateTime fakeNow = new DateTime(2026, 12, 14, 23, 30, 0, DateTimeKind.Utc);
+        var ctrl = new AutoTurboConcurrencyController(
+            EncryptionOption.ExplicitFtps, totalJobs: 200,
+            initialWorkersOverride: 8,
+            minRampIntervalOverride: TimeSpan.Zero,
+            utcNowProvider: () => fakeNow,
+            throttleCoalesceWindowOverride: TimeSpan.FromSeconds(2));
+
+        var r1 = ctrl.RecordThrottleSignal(ConcurrencyErrorSeverity.ConfirmedServerLimit, activeWorkerCountHint: 8);
+        Assert.True(r1.Applied);
+        Assert.False(r1.Coalesced);
+        Assert.True(r1.ShouldPersistLearnedCap);
+        Assert.Equal(7, r1.NewLimit);
+
+        // 3 sibling workers report the same wave 100ms later -> coalesced, limit stays 7!
+        for (int i = 0; i < 3; i++)
+        {
+            fakeNow = fakeNow.AddMilliseconds(100);
+            var dup = ctrl.RecordThrottleSignal(ConcurrencyErrorSeverity.ConfirmedServerLimit, activeWorkerCountHint: 8);
+            Assert.True(dup.Coalesced);
+            Assert.False(dup.Applied);
+            Assert.Equal(7, dup.NewLimit);
+        }
+        Assert.Equal(7, ctrl.CurrentLimit);
+        Assert.Equal(1, ctrl.ThrottleEvents);
+        Assert.Equal(3, ctrl.CoalescedThrottleEvents);
+
+        // 3) TemporaryCongestion (ConnectionReset / 503) slows down current batch (8 -> 7) WITHOUT setting HasLearnedCap or ShouldPersistLearnedCap,
+        //    and allows safe recovery back up to 8 once healthy transfers resume!
+        var ctrlTemp = new AutoTurboConcurrencyController(
+            EncryptionOption.ExplicitFtps, totalJobs: 200,
+            initialWorkersOverride: 8,
+            minRampIntervalOverride: TimeSpan.Zero,
+            utcNowProvider: () => fakeNow,
+            throttleCoalesceWindowOverride: TimeSpan.FromSeconds(2));
+
+        var t1 = ctrlTemp.RecordThrottleSignal(ConcurrencyErrorSeverity.TemporaryCongestion, activeWorkerCountHint: 8);
+        Assert.True(t1.Applied);
+        Assert.False(t1.ShouldPersistLearnedCap);
+        Assert.False(ctrlTemp.HasLearnedCap);
+        Assert.Equal(7, ctrlTemp.CurrentLimit);
+        Assert.Equal(16, ctrlTemp.EffectiveCeiling);
+
+        // After recovery (6 successes), ramps right back up to 8!
+        for (int i = 0; i < 6; i++)
+        {
+            fakeNow = fakeNow.AddSeconds(1);
+            ctrlTemp.RecordSuccess();
+        }
+        Assert.Equal(8, ctrlTemp.CurrentLimit);
+    }
 }
 
