@@ -2,7 +2,7 @@
   "code": "ja",
   "name": "日本語",
   "author": "salessystem-inc",
-  "version": "1.6.2",
+  "version": "1.6.3",
   "strings": {
     "app.title": "FTPDX {0} — 軽量・高耐久 並列FTP/FTPSクライアント",
     "app.about_title": "FTPDX バージョン情報",
@@ -696,6 +696,7 @@
     "menu.view.detailed_perf_log": "詳細性能計測ログを表示(&P)",
     "status.detailed_perf_log_changed": "詳細性能計測ログ: {0}",
     "perf.canceled_files": "キャンセル",
-    "perf.worker_subphases": "ワーカー累積内訳"
+    "perf.worker_subphases": "ワーカー累積内訳",
+    "perf.scan_errors": "内 探索エラー"
   }
 }

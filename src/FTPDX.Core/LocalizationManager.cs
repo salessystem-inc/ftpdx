@@ -728,6 +728,7 @@ public static class LocalizationManager
         ["status.detailed_perf_log_changed"] = "詳細性能計測ログ: {0}",
         ["perf.canceled_files"] = "キャンセル",
         ["perf.worker_subphases"] = "ワーカー累積内訳",
+        ["perf.scan_errors"] = "内 探索エラー",
         ["ui.failed_badge_alert"] = "⚠ 失敗: {0:N0} 件",
         ["ui.unsaved_protection_tip"] = "環境・保護設定に未保存の変更があります。「保存」でブックマークへ保存してください。",
         ["ui.security_flag_cert"] = "⚠ 証明書検証スキップ",
@@ -1425,6 +1426,7 @@ public static class LocalizationManager
         ["status.detailed_perf_log_changed"] = "Detailed performance log: {0}",
         ["perf.canceled_files"] = "Canceled",
         ["perf.worker_subphases"] = "Worker Accumulated Sub-Phases",
+        ["perf.scan_errors"] = "incl. scan errors",
         ["ui.failed_badge_alert"] = "⚠ Failed: {0:N0}",
         ["ui.unsaved_protection_tip"] = "Site Env/Protection settings have unsaved changes. Click Save to persist to the bookmark.",
         ["ui.security_flag_cert"] = "⚠ Cert Check Disabled",
@@ -1718,7 +1720,7 @@ public static class LocalizationManager
             Code = "xx-XX",
             Name = "Your Language Name",
             Author = "Your Name",
-            Version = "1.6.2",
+            Version = "1.6.3",
             Strings = new Dictionary<string, string>(baseDict, StringComparer.Ordinal)
         };
 

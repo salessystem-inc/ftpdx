@@ -2,7 +2,7 @@
   "code": "en",
   "name": "English",
   "author": "salessystem-inc",
-  "version": "1.6.2",
+  "version": "1.6.3",
   "strings": {
     "app.title": "FTPDX {0} — Lightweight Resilient Parallel FTP/FTPS Client",
     "app.about_title": "About FTPDX",
@@ -696,6 +696,7 @@
     "menu.view.detailed_perf_log": "Show Detailed Performance Log(&P)",
     "status.detailed_perf_log_changed": "Detailed performance log: {0}",
     "perf.canceled_files": "Canceled",
-    "perf.worker_subphases": "Worker Accumulated Sub-Phases"
+    "perf.worker_subphases": "Worker Accumulated Sub-Phases",
+    "perf.scan_errors": "incl. scan errors"
   }
 }

@@ -146,43 +146,168 @@ public sealed record ManagedWorkerPoolSummary(
 }
 
 /// <summary>
-/// P2-06 &amp; P2-01 (v1.6.2): 手動並列・Auto-Turbo 双方でワーカープールの実稼働数・接続中数・最大実稼働数を正確に観測し、
-/// 大容量ファイル転送中の定期 Auto-Turbo 2.0 評価トリガーも安全に提供するランタイムカウンター。
+/// P2-02 (v1.6.3): 共通ワーカープールにおける 3 段階並列数調整（提案 → 安全判定 → 確定）の橋渡しレコード。
+/// 最適化エンジンは安全判定が許可を返した後にのみ内部状態・ログ・画面表示を確定する。
+/// </summary>
+public sealed record ManagedThroughputProposal(
+    bool HasAdjustmentRequest,
+    int RequestedTargetWorkers,
+    bool RequiresLimitChange,
+    Action<bool, int>? OnSafetyOutcome);
+
+/// <summary>
+/// P2-06 (v1.6.2) / P2-03 (v1.6.3): 手動並列・Auto-Turbo 双方でワーカーの厳密な状態別人数を追跡するランタイムカウンター。
+/// ・ConnectingWorkers: 初期接続試行中
+/// ・ActiveWorkers (ConnectedHealthyWorkers): 接続済み正常稼働中（再接続中・縮退切断中を厳密除外）
+/// ・ProcessingWorkers: 実際にジョブ処理を実行中（再接続中・待機中・切断中を厳密除外）
+/// ・ReconnectingWorkers: 転送途中の再接続処理中
+/// ・DisconnectingWorkers: 終了／縮退決定後のクライアント切断・解放処理中
 /// </summary>
 public sealed class WorkerPoolRuntimeCounters
 {
-    private int _activeWorkers;
-    private int _connectingWorkers;
+    private readonly object _sync = new();
+    private readonly HashSet<int> _connectingIds = new();
+    private readonly HashSet<int> _activeHealthyIds = new();
+    private readonly HashSet<int> _inJobIds = new();
+    private readonly HashSet<int> _reconnectingIds = new();
+    private readonly HashSet<int> _disconnectingIds = new();
     private int _maxConcurrentActive;
+    private int _maxConcurrentProcessing;
     private Action? _throughputEvalTrigger;
 
-    public int ActiveWorkers => Volatile.Read(ref _activeWorkers);
-    public int ConnectingWorkers => Volatile.Read(ref _connectingWorkers);
-    public int MaxConcurrentActive => Volatile.Read(ref _maxConcurrentActive);
-
-    internal void IncrementConnecting() => Interlocked.Increment(ref _connectingWorkers);
-    internal void DecrementConnecting()
+    public int ConnectingWorkers { get { lock (_sync) return _connectingIds.Count; } }
+    public int ActiveWorkers { get { lock (_sync) return _activeHealthyIds.Count; } }
+    public int ProcessingWorkers
     {
-        int v = Interlocked.Decrement(ref _connectingWorkers);
-        if (v < 0) Interlocked.CompareExchange(ref _connectingWorkers, 0, v);
-    }
-
-    internal int IncrementActive()
-    {
-        int now = Interlocked.Increment(ref _activeWorkers);
-        int prevMax;
-        do
+        get
         {
-            prevMax = Volatile.Read(ref _maxConcurrentActive);
-            if (now <= prevMax) break;
-        } while (Interlocked.CompareExchange(ref _maxConcurrentActive, now, prevMax) != prevMax);
-        return now;
+            lock (_sync)
+            {
+                int count = 0;
+                foreach (int wid in _inJobIds)
+                {
+                    if (_activeHealthyIds.Contains(wid)) count++;
+                }
+                return count;
+            }
+        }
+    }
+    public int ReconnectingWorkers { get { lock (_sync) return _reconnectingIds.Count; } }
+    public int DisconnectingWorkers { get { lock (_sync) return _disconnectingIds.Count; } }
+    public int SlotHoldingWorkers { get { lock (_sync) return _connectingIds.Count + _activeHealthyIds.Count + _reconnectingIds.Count + _disconnectingIds.Count; } }
+    public int MaxConcurrentActive { get { lock (_sync) return _maxConcurrentActive; } }
+    public int MaxConcurrentProcessing { get { lock (_sync) return _maxConcurrentProcessing; } }
+
+    internal void MarkConnecting(int wid)
+    {
+        lock (_sync)
+        {
+            _disconnectingIds.Remove(wid);
+            _reconnectingIds.Remove(wid);
+            _connectingIds.Add(wid);
+        }
     }
 
-    internal void DecrementActive()
+    internal void MarkConnectFinished(int wid)
     {
-        int v = Interlocked.Decrement(ref _activeWorkers);
-        if (v < 0) Interlocked.CompareExchange(ref _activeWorkers, 0, v);
+        lock (_sync)
+        {
+            _connectingIds.Remove(wid);
+        }
+    }
+
+    internal int MarkConnectedHealthy(int wid)
+    {
+        lock (_sync)
+        {
+            _connectingIds.Remove(wid);
+            _reconnectingIds.Remove(wid);
+            _disconnectingIds.Remove(wid);
+            _activeHealthyIds.Add(wid);
+            if (_activeHealthyIds.Count > _maxConcurrentActive)
+                _maxConcurrentActive = _activeHealthyIds.Count;
+            UpdateMaxProcessingUnlocked();
+            return _activeHealthyIds.Count;
+        }
+    }
+
+    internal void MarkJobStarted(int wid)
+    {
+        lock (_sync)
+        {
+            _inJobIds.Add(wid);
+            UpdateMaxProcessingUnlocked();
+        }
+    }
+
+    internal void MarkJobEnded(int wid)
+    {
+        lock (_sync)
+        {
+            _inJobIds.Remove(wid);
+        }
+    }
+
+    /// <summary>
+    /// P2-03 (v1.6.3): 再接続中は ActiveWorkers / ProcessingWorkers の両方から即時除外し、復帰後に復元する。
+    /// </summary>
+    public void MarkReconnecting(int wid, bool isReconnecting)
+    {
+        lock (_sync)
+        {
+            if (_disconnectingIds.Contains(wid)) return;
+            if (isReconnecting)
+            {
+                _activeHealthyIds.Remove(wid);
+                _reconnectingIds.Add(wid);
+            }
+            else
+            {
+                _reconnectingIds.Remove(wid);
+                _activeHealthyIds.Add(wid);
+                if (_activeHealthyIds.Count > _maxConcurrentActive)
+                    _maxConcurrentActive = _activeHealthyIds.Count;
+                UpdateMaxProcessingUnlocked();
+            }
+        }
+    }
+
+    /// <summary>
+    /// P2-03 (v1.6.3): 終了または縮退決定後のクライアント切断・解放開始前に呼び出し、
+    /// 実稼働数から即時除外しつつ切断中カウント (DisconnectingWorkers) で追跡する。
+    /// </summary>
+    internal void MarkDisconnecting(int wid)
+    {
+        lock (_sync)
+        {
+            _connectingIds.Remove(wid);
+            _activeHealthyIds.Remove(wid);
+            _inJobIds.Remove(wid);
+            _reconnectingIds.Remove(wid);
+            _disconnectingIds.Add(wid);
+        }
+    }
+
+    internal void MarkExited(int wid)
+    {
+        lock (_sync)
+        {
+            _connectingIds.Remove(wid);
+            _activeHealthyIds.Remove(wid);
+            _inJobIds.Remove(wid);
+            _reconnectingIds.Remove(wid);
+            _disconnectingIds.Remove(wid);
+        }
+    }
+
+    private void UpdateMaxProcessingUnlocked()
+    {
+        int p = 0;
+        foreach (int wid in _inJobIds)
+        {
+            if (_activeHealthyIds.Contains(wid)) p++;
+        }
+        if (p > _maxConcurrentProcessing) _maxConcurrentProcessing = p;
     }
 
     internal void SetThroughputEvalTrigger(Action? trigger)
@@ -859,7 +984,8 @@ public sealed class AutoTurboConcurrencyController
         Func<int, int, int, int?>? onJobCompletedEvaluateThroughput = null,
         WorkerPoolRuntimeCounters? runtimeCounters = null,
         Func<bool>? isGlobalThrottleActive = null,
-        Action<TimeSpan>? onWorkerConnectDuration = null) where TClient : class
+        Action<TimeSpan>? onWorkerConnectDuration = null,
+        Func<int, int, int, ManagedThroughputProposal?>? onEvaluateThroughputProposal = null) where TClient : class
     {
         var requeue = new ConcurrentQueue<TJob>();
         int remainingJobs = totalJobCount;
@@ -886,7 +1012,55 @@ public sealed class AutoTurboConcurrencyController
             if (controller == null || ct.IsCancellationRequested || Volatile.Read(ref authFailedFlag) != 0 || Volatile.Read(ref securityRejectedFlag) != 0)
                 return;
             int remSnapshot = Volatile.Read(ref remainingJobs);
-            if (onJobCompletedEvaluateThroughput != null)
+            if (onEvaluateThroughputProposal != null)
+            {
+                if (Interlocked.CompareExchange(ref throughputEvalBusy, 1, 0) != 0) return;
+                try
+                {
+                    // P2-02 & P2-03 (v1.6.3): 3 段階プロトコル（提案 → 安全判定 → 確定）
+                    long epochBefore = controller.SafetyEpoch;
+                    int actNow = runtimeCounters != null
+                        ? Math.Max(runtimeCounters.ProcessingWorkers, runtimeCounters.ActiveWorkers)
+                        : controller.ActiveWorkerCount;
+                    var proposal = onEvaluateThroughputProposal(controller.CurrentLimit, actNow, remSnapshot);
+                    if (proposal != null)
+                    {
+                        if (!proposal.HasAdjustmentRequest)
+                        {
+                            proposal.OnSafetyOutcome?.Invoke(true, controller.CurrentLimit);
+                        }
+                        else if (!proposal.RequiresLimitChange)
+                        {
+                            bool globalThrottled = isGlobalThrottleActive?.Invoke() == true;
+                            bool stillSafe = controller.SafetyEpoch == epochBefore && !globalThrottled;
+                            proposal.OnSafetyOutcome?.Invoke(stillSafe, controller.CurrentLimit);
+                        }
+                        else
+                        {
+                            bool globalThrottled = isGlobalThrottleActive?.Invoke() == true;
+                            var (changed, prevLim, appliedLim) = controller.TryApplyThroughputAdjustment(
+                                proposal.RequestedTargetWorkers,
+                                expectedSafetyEpoch: epochBefore,
+                                isGlobalThrottleActive: globalThrottled);
+                            if (changed && appliedLim > prevLim)
+                            {
+                                lock (poolLock)
+                                {
+                                    int toAdd = controller.ComputeWorkersToSpawn(remSnapshot);
+                                    if (toAdd > 0) SpawnAdditionalLocked(toAdd, isReplacement: false, initialBatch: false);
+                                }
+                                onRampUp?.Invoke(appliedLim);
+                            }
+                            proposal.OnSafetyOutcome?.Invoke(changed, appliedLim);
+                        }
+                    }
+                }
+                finally
+                {
+                    Interlocked.Exchange(ref throughputEvalBusy, 0);
+                }
+            }
+            else if (onJobCompletedEvaluateThroughput != null)
             {
                 if (Interlocked.CompareExchange(ref throughputEvalBusy, 1, 0) != 0) return;
                 try
@@ -932,7 +1106,7 @@ public sealed class AutoTurboConcurrencyController
             }
         }
 
-        if (runtimeCounters != null && controller != null && onJobCompletedEvaluateThroughput != null)
+        if (runtimeCounters != null && controller != null && (onEvaluateThroughputProposal != null || onJobCompletedEvaluateThroughput != null))
         {
             runtimeCounters.SetThroughputEvalTrigger(() => TryEvaluateAndApplyThroughput(allowLegacySuccessRamp: false));
         }
@@ -991,7 +1165,7 @@ public sealed class AutoTurboConcurrencyController
                     return;
                 }
 
-                runtimeCounters?.IncrementConnecting();
+                runtimeCounters?.MarkConnecting(wid);
                 var connectSw = System.Diagnostics.Stopwatch.StartNew();
                 WorkerConnectResult<TClient> connectRes;
                 try
@@ -1001,7 +1175,7 @@ public sealed class AutoTurboConcurrencyController
                 finally
                 {
                     connectSw.Stop();
-                    runtimeCounters?.DecrementConnecting();
+                    runtimeCounters?.MarkConnectFinished(wid);
                     if (connectSw.Elapsed > TimeSpan.Zero) onWorkerConnectDuration?.Invoke(connectSw.Elapsed);
                 }
                 if (!connectRes.IsSucceeded || connectRes.Client == null)
@@ -1056,7 +1230,7 @@ public sealed class AutoTurboConcurrencyController
                 controller?.MarkWorkerConnected(wid);
                 Interlocked.Increment(ref everConnectedWorkers);
                 countedActive = true;
-                runtimeCounters?.IncrementActive();
+                runtimeCounters?.MarkConnectedHealthy(wid);
                 int nowAct = Interlocked.Increment(ref currentActive);
                 int prevMax;
                 do
@@ -1091,7 +1265,16 @@ public sealed class AutoTurboConcurrencyController
                         await waitIfGloballyThrottledAsync(ct);
                     }
 
-                    var jobRes = await processJobAsync(wid, clientSlot, job, ct);
+                    runtimeCounters?.MarkJobStarted(wid);
+                    WorkerJobResult<TClient> jobRes;
+                    try
+                    {
+                        jobRes = await processJobAsync(wid, clientSlot, job, ct);
+                    }
+                    finally
+                    {
+                        runtimeCounters?.MarkJobEnded(wid);
+                    }
                     if (jobRes.UpdatedClient != null && !ReferenceEquals(jobRes.UpdatedClient, clientSlot.Current))
                     {
                         await clientSlot.ReplaceAsync(jobRes.UpdatedClient, CancellationToken.None);
@@ -1140,13 +1323,15 @@ public sealed class AutoTurboConcurrencyController
             }
             finally
             {
-                // P2-01 & P2-03 (v1.5.3): クライアントの切断・解放が完全に終わるまで接続枠 (MarkWorkerExited) を解放しない
+                // P2-03 (v1.6.3): 切断・解放処理へ入った瞬間に実稼働数 (ActiveWorkers/ProcessingWorkers) から即時除外し、
+                // 一方でサーバー接続枠 (controller.MarkWorkerExited) はクライアント切断完了まで確実に保持する
+                runtimeCounters?.MarkDisconnecting(wid);
                 await clientSlot.DisposeCurrentAsync(CancellationToken.None);
                 if (countedActive)
                 {
                     Interlocked.Decrement(ref currentActive);
-                    runtimeCounters?.DecrementActive();
                 }
+                runtimeCounters?.MarkExited(wid);
                 controller?.MarkWorkerExited(wid);
             }
         }

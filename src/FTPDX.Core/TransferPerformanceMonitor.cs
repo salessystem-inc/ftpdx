@@ -3,6 +3,7 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
+using System.IO;
 using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
@@ -63,14 +64,55 @@ public sealed record AutoTurboSpeedDecision(
     double WindowFilesPerSec,
     double? DeltaPercent,
     string? LogMessage,
-    bool IsDetailedLogOnly = false);
+    bool IsDetailedLogOnly = false,
+    bool WindowConsumed = false);
+
+/// <summary>
+/// P2-01 &amp; P2-02 (v1.6.3): 3 段階並列数調整（提案 → 安全判定 → 確定）の第 1 段階出力。
+/// 安全コントローラーの許可が確定するまで、最適化エンジンの状態遷移・ログ出力を保留する。
+/// </summary>
+public sealed record ThroughputAdjustmentProposal(
+    AutoTurboSpeedAction Action,
+    int ProposedTargetWorkers,
+    AutoTurboPhaseState ProposedPhaseState,
+    double WindowMBps,
+    double WindowFilesPerSec,
+    double? DeltaPercent,
+    string? LogMessage,
+    bool IsDetailedLogOnly,
+    bool WindowConsumed,
+    double EvaluationElapsedSec,
+    bool RequiresLimitChange,
+    bool CommitStateChangeOnApproval,
+    bool UpdateBaselineOnCommit,
+    double CandidateBaselineMBps,
+    double CandidateBaselineFilesPerSec,
+    FileSizeBucket CandidateBaselineBucket,
+    bool UpdateBestOnCommit,
+    int? CandidateBestWorkers,
+    double CandidateBestScore,
+    double CandidateBestMBps,
+    double CandidateBestFilesPerSec,
+    FileSizeBucket CandidateBestBucket,
+    bool NextIsProbingDown,
+    int NextPreDownProbeWorkers,
+    double NextPreDownProbeScore,
+    double NextPreDownProbeMBps,
+    double NextPreDownProbeFilesPerSec,
+    int NextConsecutiveDegradations,
+    bool UpdateLastChangeElapsedOnCommit,
+    int? ReplaceConfirmedSampleWorkers = null,
+    double ReplaceConfirmedSampleMBps = 0,
+    double ReplaceConfirmedSampleFilesPerSec = 0,
+    FileSizeBucket ReplaceConfirmedSampleBucket = FileSizeBucket.Small);
 
 public sealed record PerformanceWindowObservation(
     FileSizeBucket DominantBucket,
     int MinActiveWorkers,
     double AverageActiveWorkers,
     int ActiveSampleCount,
-    int CompletedFilesInWindow);
+    int CompletedFilesInWindow,
+    int MaxActiveWorkers = 0);
 
 public sealed record TransferLiveMetricsSnapshot(
     TimeSpan Elapsed,
@@ -92,7 +134,8 @@ public sealed record TransferLiveMetricsSnapshot(
     int RetryCount,
     int ThrottleHitCount,
     AutoTurboPhaseState TurboState,
-    string CompressionStatus);
+    string CompressionStatus,
+    int ProcessingWorkers = 0);
 
 public sealed record TransferPerformanceReport(
     DateTime StartedAtUtc,
@@ -133,14 +176,15 @@ public sealed record TransferPerformanceReport(
     int CanceledFiles = 0,
     long DiscardedBytes = 0,
     string? SpeedImprovementBasis = null,
-    IReadOnlyDictionary<TransferPhaseKind, TimeSpan>? WorkerSubPhaseDurations = null)
+    IReadOnlyDictionary<TransferPhaseKind, TimeSpan>? WorkerSubPhaseDurations = null,
+    int ScanErrorCount = 0)
 {
     public IReadOnlyDictionary<TransferPhaseKind, TimeSpan> SubPhaseAccumulatedDurations
         => WorkerSubPhaseDurations ?? new Dictionary<TransferPhaseKind, TimeSpan>();
 
     /// <summary>
-    /// v1.6.1 / P2-05 (v1.6.2): 転送後に実行される工程（BackupReconciliation / ResultSave 等）の実時間をレポートへ統合し、
-    /// 総所要時間・平均速度・フェーズ内訳の一貫性を保つ。
+    /// v1.6.1 / P2-05 (v1.6.3): 転送後に実行される工程（BackupReconciliation 等）の実時間をレポート確定前に統合する。
+    /// 確定後の JSON 保存時間自体はレポートの総所要時間を事後書き換えしないことで、JSON・CSV・画面ログの完全一致を保証する。
     /// </summary>
     public TransferPerformanceReport WithPostPhaseDuration(TransferPhaseKind phase, TimeSpan duration)
     {
@@ -158,6 +202,26 @@ public sealed record TransferPerformanceReport(
             AverageMBps = nextAvgMBps,
             AverageFilesPerSec = nextAvgFps,
             PhaseWallDurations = nextPhases
+        };
+    }
+
+    /// <summary>
+    /// P2-06 (v1.6.3): 探索段階の失敗件数を最終レポートの ScanErrorCount と総 FailedFiles へ一貫反映する。
+    /// </summary>
+    public TransferPerformanceReport WithScanErrors(int scanErrorCount)
+    {
+        if (scanErrorCount <= 0) return this;
+        int added = Math.Max(0, scanErrorCount - ScanErrorCount);
+        if (added == 0) return this;
+        int nextFailed = FailedFiles + added;
+        int nextTotal = Math.Max(TotalJobs, CompletedFiles + SkippedFiles + nextFailed + CanceledFiles);
+        double nextFailRate = (nextFailed * 100.0) / Math.Max(1, CompletedFiles + nextFailed);
+        return this with
+        {
+            TotalJobs = nextTotal,
+            FailedFiles = nextFailed,
+            ScanErrorCount = scanErrorCount,
+            FailureRatePercent = nextFailRate
         };
     }
 
@@ -180,8 +244,9 @@ public sealed record TransferPerformanceReport(
         var sb = new StringBuilder();
         sb.AppendLine(L("perf.report_header", "===== 転送性能レポート ====="));
         sb.AppendLine($"{L("perf.total_time", "総所要時間")}：{FmtDur(TotalWallDuration)} ({TotalWallDuration.TotalSeconds:0.00}s)");
+        string scanErrSuffix = ScanErrorCount > 0 ? $" ({L("perf.scan_errors", "内 探索エラー")}：{ScanErrorCount:N0})" : "";
         string cancelSuffix = CanceledFiles > 0 ? $" / {L("perf.canceled_files", "キャンセル")}：{CanceledFiles:N0}" : "";
-        sb.AppendLine($"{L("perf.completed_files", "転送成功")}：{CompletedFiles:N0} / {L("perf.skipped_files", "スキップ")}：{SkippedFiles:N0} / {L("perf.failed_files", "転送失敗")}：{FailedFiles:N0}{cancelSuffix}");
+        sb.AppendLine($"{L("perf.completed_files", "転送成功")}：{CompletedFiles:N0} / {L("perf.skipped_files", "スキップ")}：{SkippedFiles:N0} / {L("perf.failed_files", "転送失敗")}：{FailedFiles:N0}{scanErrSuffix}{cancelSuffix}");
         sb.AppendLine($"{L("perf.total_bytes", "転送データ量")}：{ThemePalette.FormatBytes(TransferredBytes)}");
         sb.AppendLine($"{L("perf.avg_speed", "平均転送速度")}：{AverageMBps:0.00} MB/s ({L("perf.peak_speed", "最大観測")}：{PeakObservedMBps:0.00} MB/s)");
         sb.AppendLine($"{L("perf.avg_fps", "平均処理速度")}：{AverageFilesPerSec:0.00} files/s ({L("perf.peak_fps", "最大観測")}：{PeakObservedFilesPerSec:0.00} files/s)");
@@ -214,10 +279,9 @@ public sealed record TransferPerformanceReport(
             TimeSpan mkdirDur = PhaseWallDurations.TryGetValue(TransferPhaseKind.UpfrontMkdir, out var mk) ? mk : TimeSpan.Zero;
             TimeSpan txDur = PhaseWallDurations.TryGetValue(TransferPhaseKind.FileTransfer, out var tx) ? tx : TimeSpan.Zero;
             TimeSpan reconDur = PhaseWallDurations.TryGetValue(TransferPhaseKind.BackupReconciliation, out var rc) ? rc : TimeSpan.Zero;
-            TimeSpan saveDur = PhaseWallDurations.TryGetValue(TransferPhaseKind.ResultSave, out var sv) ? sv : TimeSpan.Zero;
-            TimeSpan measuredSum = scanDur + jobBuildDur + preScanDur + bkDur + mkdirDur + txDur + reconDur + saveDur;
+            TimeSpan measuredSum = scanDur + jobBuildDur + preScanDur + bkDur + mkdirDur + txDur + reconDur;
             TimeSpan otherDur = TotalWallDuration > measuredSum ? TotalWallDuration - measuredSum : TimeSpan.Zero;
-            sb.AppendLine($"{L("perf.phases", "工程別内訳")}：Scan={scanDur.TotalSeconds:0.0}s / JobBuild={jobBuildDur.TotalSeconds:0.0}s / PreScan={preScanDur.TotalSeconds:0.0}s / Backup={bkDur.TotalSeconds:0.0}s / Mkdir={mkdirDur.TotalSeconds:0.0}s / Transfer={txDur.TotalSeconds:0.0}s / Verify={reconDur.TotalSeconds:0.0}s / Save={saveDur.TotalSeconds:0.0}s / Other={otherDur.TotalSeconds:0.0}s");
+            sb.AppendLine($"{L("perf.phases", "工程別内訳")}：Scan={scanDur.TotalSeconds:0.0}s / JobBuild={jobBuildDur.TotalSeconds:0.0}s / PreScan={preScanDur.TotalSeconds:0.0}s / Backup={bkDur.TotalSeconds:0.0}s / Mkdir={mkdirDur.TotalSeconds:0.0}s / Transfer={txDur.TotalSeconds:0.0}s / Verify={reconDur.TotalSeconds:0.0}s / Other={otherDur.TotalSeconds:0.0}s");
         }
 
         if (WorkerSubPhaseDurations is { Count: > 0 })
@@ -249,6 +313,7 @@ public sealed record TransferPerformanceReport(
             completedFiles = CompletedFiles,
             skippedFiles = SkippedFiles,
             failedFiles = FailedFiles,
+            scanErrorCount = ScanErrorCount,
             canceledFiles = CanceledFiles,
             transferredBytes = TransferredBytes,
             retriedBytes = RetriedBytes,
@@ -291,7 +356,7 @@ public sealed record TransferPerformanceReport(
                 : v;
         }
         var sb = new StringBuilder();
-        sb.AppendLine("StartedAtUtc,FinishedAtUtc,TotalWallSeconds,Protocol,Direction,AutoTurbo,Backup,TotalJobs,Completed,Skipped,Failed,Canceled,TransferredBytes,RetriedBytes,DiscardedBytes,AvgMBps,PeakMBps,AvgFilesPerSec,PeakFilesPerSec,InitialWorkers,MaxActiveWorkers,FinalTargetWorkers,OptimalWorkers,ImprovementPercent,ImprovementBasis,Retries,Reconnects,ThrottleHits,DominantSizeBucket");
+        sb.AppendLine("StartedAtUtc,FinishedAtUtc,TotalWallSeconds,Protocol,Direction,AutoTurbo,Backup,TotalJobs,Completed,Skipped,Failed,ScanErrors,Canceled,TransferredBytes,RetriedBytes,DiscardedBytes,AvgMBps,PeakMBps,AvgFilesPerSec,PeakFilesPerSec,InitialWorkers,MaxActiveWorkers,FinalTargetWorkers,OptimalWorkers,ImprovementPercent,ImprovementBasis,Retries,Reconnects,ThrottleHits,DominantSizeBucket");
         sb.AppendLine(string.Join(",",
             Esc(StartedAtUtc.ToString("O")),
             Esc(FinishedAtUtc.ToString("O")),
@@ -304,6 +369,7 @@ public sealed record TransferPerformanceReport(
             CompletedFiles.ToString(CultureInfo.InvariantCulture),
             SkippedFiles.ToString(CultureInfo.InvariantCulture),
             FailedFiles.ToString(CultureInfo.InvariantCulture),
+            ScanErrorCount.ToString(CultureInfo.InvariantCulture),
             CanceledFiles.ToString(CultureInfo.InvariantCulture),
             TransferredBytes.ToString(CultureInfo.InvariantCulture),
             RetriedBytes.ToString(CultureInfo.InvariantCulture),
@@ -327,9 +393,7 @@ public sealed record TransferPerformanceReport(
 }
 
 /// <summary>
-/// v1.6.0 / v1.6.2: 軽量・単調クロックベースの転送性能計測エンジン。
-/// ・全 11 工程の実時間／ワーカー累積内訳、固定長リングバッファによる瞬間／移動平均／最大速度（MB/s &amp; files/s）、
-///   評価区間単位のサイズ区分＆実稼働並列数サンプル、RetriedBytes / DiscardedBytes 分離を低負荷で集約する。
+/// v1.6.0〜v1.6.3: 軽量・単調クロックベースの転送性能計測エンジン。
 /// </summary>
 public sealed class TransferPerformanceMonitor
 {
@@ -354,7 +418,7 @@ public sealed class TransferPerformanceMonitor
         [FileSizeBucket.Large] = 0,
         [FileSizeBucket.Huge] = 0
     };
-    // P2-02 (v1.6.2): 評価ウィンドウ単位のローカルサイズ区分＆実稼働並列数サンプル
+    // P2-01 (v1.6.3): 評価ウィンドウ単位のローカルサイズ区分＆最小／最大／平均実稼働並列数サンプル
     private readonly Dictionary<FileSizeBucket, int> _windowBucketCounts = new()
     {
         [FileSizeBucket.Small] = 0,
@@ -363,6 +427,7 @@ public sealed class TransferPerformanceMonitor
         [FileSizeBucket.Huge] = 0
     };
     private int _windowMinActiveWorkers = int.MaxValue;
+    private int _windowMaxActiveWorkers;
     private long _windowActiveSampleSum;
     private int _windowActiveSampleCount;
     private int _windowCompletedFiles;
@@ -440,6 +505,11 @@ public sealed class TransferPerformanceMonitor
     public double PeakObservedMBps { get { lock (_sync) return _peakMBps; } }
     public double PeakObservedFilesPerSec { get { lock (_sync) return _peakFilesPerSec; } }
 
+    public IReadOnlyDictionary<TransferPhaseKind, TimeSpan> SnapshotPhaseDurations()
+    {
+        lock (_sync) return new Dictionary<TransferPhaseKind, TimeSpan>(_phaseDurations);
+    }
+
     public void SetCompressionSummary(string summary)
     {
         if (!string.IsNullOrWhiteSpace(summary))
@@ -490,10 +560,6 @@ public sealed class TransferPerformanceMonitor
         }
     }
 
-    /// <summary>
-    /// P2-05 (v1.6.2): 並行ワーカー内部の工程（ServerConnect / CommitAndSwap）は累積時間として別枠集計し、
-    /// 総実時間 (TotalWallDuration) との矛盾を構造的に防止する。
-    /// </summary>
     public void AddWorkerSubPhaseDuration(TransferPhaseKind phase, TimeSpan duration)
     {
         if (duration <= TimeSpan.Zero) return;
@@ -586,25 +652,26 @@ public sealed class TransferPerformanceMonitor
         lock (_sync)
         {
             if (activeWorkers < _windowMinActiveWorkers) _windowMinActiveWorkers = activeWorkers;
+            if (activeWorkers > _windowMaxActiveWorkers) _windowMaxActiveWorkers = activeWorkers;
             _windowActiveSampleSum += activeWorkers;
             _windowActiveSampleCount++;
         }
     }
 
     /// <summary>
-    /// P2-02 (v1.6.2): 現在の評価ウィンドウ内だけで観測されたファイルサイズ構成と実稼働並列数を返し、
-    /// resetAfterCapture=true なら次ウィンドウ向けにローカル集計をリセットする。
+    /// P2-01 (v1.6.3): 現在の評価ウィンドウ内だけで観測されたファイルサイズ構成と最小／最大／平均実稼働並列数を返し、
+    /// resetAfterCapture=true で次ウィンドウ向けにローカル集計を完全リセットする。
     /// </summary>
     public PerformanceWindowObservation CaptureWindowObservation(int currentActiveWorkers, bool resetAfterCapture)
     {
         lock (_sync)
         {
-            int minAct = _windowActiveSampleCount > 0
-                ? Math.Min(_windowMinActiveWorkers, Math.Max(0, currentActiveWorkers))
-                : Math.Max(0, currentActiveWorkers);
+            int curAct = Math.Max(0, currentActiveWorkers);
+            int minAct = _windowActiveSampleCount > 0 ? Math.Min(_windowMinActiveWorkers, curAct) : curAct;
+            int maxAct = _windowActiveSampleCount > 0 ? Math.Max(_windowMaxActiveWorkers, curAct) : curAct;
             double avgAct = _windowActiveSampleCount > 0
                 ? (double)_windowActiveSampleSum / _windowActiveSampleCount
-                : Math.Max(0, currentActiveWorkers);
+                : curAct;
             int samples = _windowActiveSampleCount;
             int winFiles = _windowCompletedFiles;
 
@@ -630,12 +697,13 @@ public sealed class TransferPerformanceMonitor
                 _windowBucketCounts[FileSizeBucket.Large] = 0;
                 _windowBucketCounts[FileSizeBucket.Huge] = 0;
                 _windowCompletedFiles = 0;
-                _windowMinActiveWorkers = currentActiveWorkers > 0 ? currentActiveWorkers : int.MaxValue;
-                _windowActiveSampleSum = currentActiveWorkers > 0 ? currentActiveWorkers : 0;
-                _windowActiveSampleCount = currentActiveWorkers > 0 ? 1 : 0;
+                _windowMinActiveWorkers = curAct > 0 ? curAct : int.MaxValue;
+                _windowMaxActiveWorkers = curAct;
+                _windowActiveSampleSum = curAct;
+                _windowActiveSampleCount = curAct > 0 ? 1 : 0;
             }
 
-            return new PerformanceWindowObservation(winDom, minAct, avgAct, samples, winFiles);
+            return new PerformanceWindowObservation(winDom, minAct, avgAct, samples, winFiles, maxAct);
         }
     }
 
@@ -660,9 +728,11 @@ public sealed class TransferPerformanceMonitor
         int connectingWorkers,
         int reconnectingWorkers,
         int retiringWorkers,
-        AutoTurboPhaseState turboState)
+        AutoTurboPhaseState turboState,
+        int processingWorkers = -1)
     {
-        RecordActiveWorkersSample(activeWorkers);
+        int effectiveSample = processingWorkers >= 0 ? Math.Max(processingWorkers, activeWorkers) : activeWorkers;
+        RecordActiveWorkersSample(effectiveSample);
         SampleProcessMemorySafe();
 
         TimeSpan elapsed = _elapsedProvider();
@@ -727,7 +797,8 @@ public sealed class TransferPerformanceMonitor
                 RetryCount: Volatile.Read(ref _retryCount),
                 ThrottleHitCount: Volatile.Read(ref _throttleHitCount),
                 TurboState: turboState,
-                CompressionStatus: _compressionSummary);
+                CompressionStatus: _compressionSummary,
+                ProcessingWorkers: processingWorkers >= 0 ? processingWorkers : activeWorkers);
         }
     }
 
@@ -759,7 +830,8 @@ public sealed class TransferPerformanceMonitor
         long? transferredBytesOverride = null,
         int? maxActiveWorkersOverride = null,
         int? canceledOverride = null,
-        string? speedImprovementBasis = null)
+        string? speedImprovementBasis = null,
+        int scanErrorCount = 0)
     {
         SampleProcessMemorySafe();
         TimeSpan monitorElapsed = _elapsedProvider();
@@ -774,7 +846,9 @@ public sealed class TransferPerformanceMonitor
 
         int comp = completedOverride ?? Volatile.Read(ref _completedFiles);
         int skip = skippedOverride ?? Volatile.Read(ref _skippedFiles);
-        int fail = failedOverride ?? Volatile.Read(ref _failedFiles);
+        int baseFail = failedOverride ?? Volatile.Read(ref _failedFiles);
+        int safeScanErr = Math.Max(0, scanErrorCount);
+        int totalFail = baseFail + safeScanErr;
         int canc = canceledOverride ?? Volatile.Read(ref _canceledFiles);
         long bytes = transferredBytesOverride ?? Interlocked.Read(ref _transferredBytes);
         int maxAct = Math.Max(maxActiveWorkersOverride ?? 0, Volatile.Read(ref _maxActiveWorkers));
@@ -785,9 +859,9 @@ public sealed class TransferPerformanceMonitor
 
         double avgMBps = wall.TotalSeconds > 0.001 ? bytes / (1024.0 * 1024.0) / secs : 0.0;
         double avgFps = wall.TotalSeconds > 0.001 ? comp / secs : 0.0;
-        int attemptedTotal = Math.Max(1, comp + fail);
-        double failRate = (fail * 100.0) / attemptedTotal;
-        double retryRate = (retries * 100.0) / Math.Max(1, comp + fail + skip);
+        int attemptedTotal = Math.Max(1, comp + totalFail);
+        double failRate = (totalFail * 100.0) / attemptedTotal;
+        double retryRate = (retries * 100.0) / Math.Max(1, comp + baseFail + skip);
 
         lock (_sync)
         {
@@ -801,10 +875,10 @@ public sealed class TransferPerformanceMonitor
                 Direction: _direction,
                 AutoTurboEnabled: _autoTurboEnabled,
                 BackupEnabled: _backupEnabled,
-                TotalJobs: Math.Max(_totalJobs, comp + skip + fail + canc),
+                TotalJobs: Math.Max(_totalJobs, comp + skip + totalFail + canc),
                 CompletedFiles: comp,
                 SkippedFiles: skip,
-                FailedFiles: fail,
+                FailedFiles: totalFail,
                 TransferredBytes: bytes,
                 AverageMBps: avgMBps,
                 PeakObservedMBps: peakMB,
@@ -832,14 +906,14 @@ public sealed class TransferPerformanceMonitor
                 CanceledFiles: canc,
                 DiscardedBytes: Interlocked.Read(ref _discardedBytes),
                 SpeedImprovementBasis: speedImprovementBasis,
-                WorkerSubPhaseDurations: new Dictionary<TransferPhaseKind, TimeSpan>(_workerSubPhaseDurations));
+                WorkerSubPhaseDurations: new Dictionary<TransferPhaseKind, TimeSpan>(_workerSubPhaseDurations),
+                ScanErrorCount: safeScanErr);
         }
     }
 }
 
 /// <summary>
 /// v1.6.0: ローカル専用・サーバー別性能学習プロファイルキャッシュ（認証情報一切非保持・TTL 60分）。
-/// 安全上限 (LearnedSiteConcurrencyCache) とは厳密に分離管理する。
 /// </summary>
 public sealed record SitePerformanceProfile(
     string SiteKey,
@@ -905,10 +979,10 @@ public sealed class SitePerformanceProfileCache
 }
 
 /// <summary>
-/// v1.6.0 / v1.6.2 Auto-Turbo 2.0: 実効転送速度（MB/s &amp; files/s）ベースの双方向自動並列最適化エンジン。
-/// ・P2-01 (v1.6.2): 加速方向だけでなく、最適化完了後の環境変化・速度低下時により少ない並列数へ探索 (ProbeDown) 可能。
-/// ・P2-02 (v1.6.2): 評価区間全体の実稼働並列数 (windowMinActiveWorkers / windowAvgActiveWorkers) と区間ローカルの
-///   ファイルサイズ区分を検証し、サーバー制限減速時も未計測の並列数へ旧速度値を流用しない。
+/// v1.6.0〜v1.6.3 Auto-Turbo 2.0: 実効転送速度（MB/s &amp; files/s）ベースの双方向自動並列最適化エンジン。
+/// ・P2-01 (v1.6.3): 全評価区間で WindowConsumed を返しモニターと 100% 同期リセット。縮退完了前（実稼働 > 目標）も除外。
+/// ・P2-02 (v1.6.3): ProposeWindowAdjustment() → 安全判定 → CommitProposalOutcome() の 3 段階分離により、
+///   安全制御で変更が拒否された場合に内部状態やログが乖離する不具合を構造的に根絶。
 /// </summary>
 public sealed class ThroughputAutoTurboOptimizer
 {
@@ -939,7 +1013,6 @@ public sealed class ThroughputAutoTurboOptimizer
     private double _bestFilesPerSec;
     private FileSizeBucket _bestBucket;
     private int _consecutiveDegradations;
-    // P2-01 (v1.6.2): 下方向探索（環境変化による低並列最適化）用の直前参照値
     private bool _isProbingDown;
     private int _preDownProbeWorkers;
     private double _preDownProbeScore;
@@ -971,6 +1044,7 @@ public sealed class ThroughputAutoTurboOptimizer
     public int? BestWorkers { get { lock (_sync) return _bestWorkers; } }
     public double? BaselineMBps { get { lock (_sync) return _hasBaseline ? _baselineMBps : null; } }
     public double? BestMBps { get { lock (_sync) return _bestWorkers.HasValue ? _bestMBps : null; } }
+    public bool IsProbingDown { get { lock (_sync) return _isProbingDown; } }
     public string? SpeedImprovementBasis
     {
         get
@@ -998,10 +1072,6 @@ public sealed class ThroughputAutoTurboOptimizer
         }
     }
 
-    /// <summary>
-    /// P2-02 (v1.6.2): サーバー制限による安全減速時に、safeLimit を超える古い計測サンプルを破棄し、
-    /// safeLimit 以下の実測サンプルがあればそれを復元、なければ未確定として再計測する（未計測並列数へ旧速度値を流用しない）。
-    /// </summary>
     public void NotifyServerThrottleOrSafetyBackoff(double currentElapsedSec, int safeLimit)
     {
         lock (_sync)
@@ -1096,10 +1166,52 @@ public sealed class ThroughputAutoTurboOptimizer
         };
     }
 
+    private ThroughputAdjustmentProposal NoOpProposal(
+        int curWorkers,
+        AutoTurboPhaseState phase,
+        double elapsedSec,
+        bool windowConsumed,
+        double mbps = 0,
+        double fps = 0,
+        double? deltaPct = null,
+        string? logMessage = null,
+        bool detailedOnly = false)
+        => new(
+            Action: AutoTurboSpeedAction.None,
+            ProposedTargetWorkers: curWorkers,
+            ProposedPhaseState: phase,
+            WindowMBps: mbps,
+            WindowFilesPerSec: fps,
+            DeltaPercent: deltaPct,
+            LogMessage: logMessage,
+            IsDetailedLogOnly: detailedOnly,
+            WindowConsumed: windowConsumed,
+            EvaluationElapsedSec: elapsedSec,
+            RequiresLimitChange: false,
+            CommitStateChangeOnApproval: false,
+            UpdateBaselineOnCommit: false,
+            CandidateBaselineMBps: _baselineMBps,
+            CandidateBaselineFilesPerSec: _baselineFilesPerSec,
+            CandidateBaselineBucket: _baselineBucket,
+            UpdateBestOnCommit: false,
+            CandidateBestWorkers: _bestWorkers,
+            CandidateBestScore: _bestScore,
+            CandidateBestMBps: _bestMBps,
+            CandidateBestFilesPerSec: _bestFilesPerSec,
+            CandidateBestBucket: _bestBucket,
+            NextIsProbingDown: _isProbingDown,
+            NextPreDownProbeWorkers: _preDownProbeWorkers,
+            NextPreDownProbeScore: _preDownProbeScore,
+            NextPreDownProbeMBps: _preDownProbeMBps,
+            NextPreDownProbeFilesPerSec: _preDownProbeFilesPerSec,
+            NextConsecutiveDegradations: _consecutiveDegradations,
+            UpdateLastChangeElapsedOnCommit: false);
+
     /// <summary>
-    /// 定期的に呼び出して実効速度ウィンドウを評価し、加速・減速・下方向探索・最適固定の判断を返す。
+    /// Stage 1 (提案): 評価区間を計測し、並列数調整案を生成する。
+    /// 安全判定が完了するまで _phaseState・_lastChangeElapsedSec・_isProbingDown 等の探索状態は変更しない。
     /// </summary>
-    public AutoTurboSpeedDecision EvaluateWindow(
+    public ThroughputAdjustmentProposal ProposeWindowAdjustment(
         double elapsedSeconds,
         long totalBytes,
         int completedFiles,
@@ -1110,7 +1222,8 @@ public sealed class ThroughputAutoTurboOptimizer
         int remainingPendingJobs,
         FileSizeBucket dominantBucket,
         int? windowMinActiveWorkers = null,
-        double? windowAvgActiveWorkers = null)
+        double? windowAvgActiveWorkers = null,
+        int? windowMaxActiveWorkers = null)
     {
         lock (_sync)
         {
@@ -1119,7 +1232,7 @@ public sealed class ThroughputAutoTurboOptimizer
                 _lastSampleElapsedSec = elapsedSeconds;
                 _lastSampleBytes = totalBytes;
                 _lastSampleFiles = completedFiles;
-                return new AutoTurboSpeedDecision(AutoTurboSpeedAction.None, currentTargetWorkers, _phaseState, 0, 0, null, null);
+                return NoOpProposal(currentTargetWorkers, _phaseState, elapsedSeconds, windowConsumed: true);
             }
 
             if (_lastChangeElapsedSec > 0 && (elapsedSeconds - _lastChangeElapsedSec) < _stabilizationDelay.TotalSeconds)
@@ -1127,13 +1240,13 @@ public sealed class ThroughputAutoTurboOptimizer
                 _lastSampleElapsedSec = elapsedSeconds;
                 _lastSampleBytes = totalBytes;
                 _lastSampleFiles = completedFiles;
-                return new AutoTurboSpeedDecision(AutoTurboSpeedAction.None, currentTargetWorkers, _phaseState, 0, 0, null, null);
+                return NoOpProposal(currentTargetWorkers, _phaseState, elapsedSeconds, windowConsumed: true);
             }
 
             double dt = elapsedSeconds - _lastSampleElapsedSec;
             if (dt < _windowDuration.TotalSeconds)
             {
-                return new AutoTurboSpeedDecision(AutoTurboSpeedAction.None, currentTargetWorkers, _phaseState, 0, 0, null, null);
+                return NoOpProposal(currentTargetWorkers, _phaseState, elapsedSeconds, windowConsumed: false);
             }
 
             long deltaBytes = Math.Max(0, totalBytes - _lastSampleBytes);
@@ -1144,23 +1257,34 @@ public sealed class ThroughputAutoTurboOptimizer
 
             if (deltaBytes == 0 && deltaFiles == 0)
             {
-                return new AutoTurboSpeedDecision(AutoTurboSpeedAction.None, currentTargetWorkers, _phaseState, 0, 0, null, null);
+                return NoOpProposal(currentTargetWorkers, _phaseState, elapsedSeconds, windowConsumed: true);
             }
 
-            // P2-02 (v1.6.2): 評価区間全体を通して目標並列数に到達していたかを検証（終了瞬間だけでなく区間最小／平均も判定）
+            // P2-01 (v1.6.3): 下限（増速後の立ち上がり完了）と上限（減速後の縮退完了）の両面で実稼働並列数が目標と一致しているか検証
             int requiredActive = Math.Min(currentTargetWorkers, Math.Max(1, remainingPendingJobs + actualActiveWorkers));
             bool sustainedTarget = actualActiveWorkers >= requiredActive;
             if (sustainedTarget && windowMinActiveWorkers.HasValue && windowMinActiveWorkers.Value < requiredActive)
             {
-                // 接続立ち上げ途中で区間最小が目標未満だった場合、区間平均も 85% 未満なら確定サンプルにしない
                 if (!windowAvgActiveWorkers.HasValue || windowAvgActiveWorkers.Value < requiredActive * 0.85)
+                {
+                    sustainedTarget = false;
+                }
+            }
+            if (sustainedTarget && actualActiveWorkers > currentTargetWorkers)
+            {
+                // 12 → 9 並列へ減速指示した直後、まだ 12 ワーカーが処理中なら 9 並列の速度として採用しない
+                sustainedTarget = false;
+            }
+            if (sustainedTarget && windowMaxActiveWorkers.HasValue && windowMaxActiveWorkers.Value > currentTargetWorkers)
+            {
+                if (!windowAvgActiveWorkers.HasValue || windowAvgActiveWorkers.Value > currentTargetWorkers * 1.15)
                 {
                     sustainedTarget = false;
                 }
             }
             if (!sustainedTarget)
             {
-                return new AutoTurboSpeedDecision(AutoTurboSpeedAction.None, currentTargetWorkers, AutoTurboPhaseState.Measuring, 0, 0, null, null);
+                return NoOpProposal(currentTargetWorkers, AutoTurboPhaseState.Measuring, elapsedSeconds, windowConsumed: true);
             }
 
             double rawMbps = deltaBytes / (1024.0 * 1024.0) / dt;
@@ -1171,7 +1295,6 @@ public sealed class ThroughputAutoTurboOptimizer
             double fps = rawFps;
             double score = rawScore;
 
-            // 下方向探索中 (_isProbingDown) は、劣化前の古い移動平均ではなく「現在の新環境での純粋な速度」で比較する
             if (!_isProbingDown && _confirmedByWorkers.TryGetValue(currentTargetWorkers, out var prevSample) && prevSample.SizeBucket == dominantBucket)
             {
                 int wc = Math.Min(prevSample.WindowCount + 1, 6);
@@ -1190,6 +1313,7 @@ public sealed class ThroughputAutoTurboOptimizer
             // 初回確定ベースライン計測
             if (!_hasBaseline || !_bestWorkers.HasValue)
             {
+                // ベースライン自体は観測事実なので即時確定し、増速提案だけ安全判定へ回す
                 _hasBaseline = true;
                 _baselineMBps = mbps;
                 _baselineFilesPerSec = fps;
@@ -1203,22 +1327,33 @@ public sealed class ThroughputAutoTurboOptimizer
 
                 if (remainingPendingJobs < _minRemainingJobsToProbe || currentTargetWorkers >= effectiveSafetyCeiling)
                 {
-                    _phaseState = AutoTurboPhaseState.Optimized;
-                    return new AutoTurboSpeedDecision(
-                        AutoTurboSpeedAction.LockOptimal, currentTargetWorkers, _phaseState, mbps, fps, 0,
-                        $"[速度計測] {currentTargetWorkers}並列 / {mbps:0.00} MB/s / {fps:0.0} files/s（安全上限・残件数の範囲で最適維持）");
+                    return new ThroughputAdjustmentProposal(
+                        AutoTurboSpeedAction.LockOptimal, currentTargetWorkers, AutoTurboPhaseState.Optimized,
+                        mbps, fps, 0,
+                        $"[速度計測] {currentTargetWorkers}並列 / {mbps:0.00} MB/s / {fps:0.0} files/s（安全上限・残件数の範囲で最適維持）",
+                        IsDetailedLogOnly: false, WindowConsumed: true, EvaluationElapsedSec: elapsedSeconds,
+                        RequiresLimitChange: false, CommitStateChangeOnApproval: true,
+                        UpdateBaselineOnCommit: false, _baselineMBps, _baselineFilesPerSec, _baselineBucket,
+                        UpdateBestOnCommit: false, _bestWorkers, _bestScore, _bestMBps, _bestFilesPerSec, _bestBucket,
+                        NextIsProbingDown: false, _preDownProbeWorkers, _preDownProbeScore, _preDownProbeMBps, _preDownProbeFilesPerSec,
+                        NextConsecutiveDegradations: 0, UpdateLastChangeElapsedOnCommit: false);
                 }
 
                 int probeNext = ComputeNextStepSize(currentTargetWorkers, effectiveSafetyCeiling);
                 if (probeNext > currentTargetWorkers)
                 {
-                    _phaseState = AutoTurboPhaseState.RampingUp;
-                    _lastChangeElapsedSec = elapsedSeconds;
-                    return new AutoTurboSpeedDecision(
-                        AutoTurboSpeedAction.RampUp, probeNext, _phaseState, mbps, fps, null,
-                        $"[速度計測] {currentTargetWorkers}並列：{mbps:0.00} MB/s / {fps:0.0} files/s → [⚡ 自動加速] {currentTargetWorkers} → {probeNext}並列");
+                    return new ThroughputAdjustmentProposal(
+                        AutoTurboSpeedAction.RampUp, probeNext, AutoTurboPhaseState.RampingUp,
+                        mbps, fps, null,
+                        $"[速度計測] {currentTargetWorkers}並列：{mbps:0.00} MB/s / {fps:0.0} files/s → [⚡ 自動加速] {currentTargetWorkers} → {probeNext}並列",
+                        IsDetailedLogOnly: false, WindowConsumed: true, EvaluationElapsedSec: elapsedSeconds,
+                        RequiresLimitChange: true, CommitStateChangeOnApproval: true,
+                        UpdateBaselineOnCommit: false, _baselineMBps, _baselineFilesPerSec, _baselineBucket,
+                        UpdateBestOnCommit: false, _bestWorkers, _bestScore, _bestMBps, _bestFilesPerSec, _bestBucket,
+                        NextIsProbingDown: false, _preDownProbeWorkers, _preDownProbeScore, _preDownProbeMBps, _preDownProbeFilesPerSec,
+                        NextConsecutiveDegradations: 0, UpdateLastChangeElapsedOnCommit: true);
                 }
-                return new AutoTurboSpeedDecision(AutoTurboSpeedAction.None, currentTargetWorkers, _phaseState, mbps, fps, null, null);
+                return NoOpProposal(currentTargetWorkers, _phaseState, elapsedSeconds, windowConsumed: true, mbps, fps);
             }
 
             // サイズ区分変化時は新区分ベースラインへ再基準化
@@ -1231,13 +1366,13 @@ public sealed class ThroughputAutoTurboOptimizer
                 _bestBucket = dominantBucket;
                 _consecutiveDegradations = 0;
                 _isProbingDown = false;
-                return new AutoTurboSpeedDecision(
-                    AutoTurboSpeedAction.None, currentTargetWorkers, AutoTurboPhaseState.Measuring, mbps, fps, null,
+                return NoOpProposal(
+                    currentTargetWorkers, AutoTurboPhaseState.Measuring, elapsedSeconds, windowConsumed: true, mbps, fps, null,
                     $"[性能再基準化] ファイルサイズ構成変化 ({dominantBucket}) を検知したため {currentTargetWorkers}並列 ({mbps:0.00} MB/s / {fps:0.0} files/s) を新基準として継続計測",
-                    IsDetailedLogOnly: true);
+                    detailedOnly: true);
             }
 
-            // P2-01 (v1.6.2): 下方向探索 (_isProbingDown) の結果判定
+            // P2-01 (v1.6.2/v1.6.3): 下方向探索 (_isProbingDown) の結果判定
             if (_isProbingDown)
             {
                 double vsDegradedRatio = _preDownProbeScore > 0.0001 ? (score - _preDownProbeScore) / _preDownProbeScore : 0.0;
@@ -1245,72 +1380,67 @@ public sealed class ThroughputAutoTurboOptimizer
 
                 if (vsDegradedRatio >= _rampUpImproveThreshold)
                 {
-                    // より少ない並列数の方が高速！新しい最適候補として採用し、さらに低並列が速いか継続探索可能
-                    _bestWorkers = currentTargetWorkers;
-                    _bestScore = score;
-                    _bestMBps = mbps;
-                    _bestFilesPerSec = fps;
-                    _consecutiveDegradations = 0;
-
                     if (currentTargetWorkers > 1 && remainingPendingJobs >= Math.Max(_minRemainingJobsToProbe, currentTargetWorkers))
                     {
                         int nextLower = ComputeLowerProbeStep(currentTargetWorkers);
                         if (nextLower < currentTargetWorkers)
                         {
-                            _preDownProbeWorkers = currentTargetWorkers;
-                            _preDownProbeScore = score;
-                            _preDownProbeMBps = mbps;
-                            _preDownProbeFilesPerSec = fps;
-                            _phaseState = AutoTurboPhaseState.BackingOff;
-                            _lastChangeElapsedSec = elapsedSeconds;
-                            return new AutoTurboSpeedDecision(
-                                AutoTurboSpeedAction.ProbeDown, nextLower, _phaseState, mbps, fps, vsDegradedPct,
-                                $"[低並列で速度改善] {currentTargetWorkers}並列：{mbps:0.00} MB/s (+{vsDegradedPct:0.0}%) → [自動減速探索] {currentTargetWorkers} → {nextLower}並列");
+                            return new ThroughputAdjustmentProposal(
+                                AutoTurboSpeedAction.ProbeDown, nextLower, AutoTurboPhaseState.BackingOff,
+                                mbps, fps, vsDegradedPct,
+                                $"[低並列で速度改善] {currentTargetWorkers}並列：{mbps:0.00} MB/s (+{vsDegradedPct:0.0}%) → [自動減速探索] {currentTargetWorkers} → {nextLower}並列",
+                                IsDetailedLogOnly: false, WindowConsumed: true, EvaluationElapsedSec: elapsedSeconds,
+                                RequiresLimitChange: true, CommitStateChangeOnApproval: true,
+                                UpdateBaselineOnCommit: false, _baselineMBps, _baselineFilesPerSec, _baselineBucket,
+                                UpdateBestOnCommit: true, currentTargetWorkers, score, mbps, fps, dominantBucket,
+                                NextIsProbingDown: true, currentTargetWorkers, score, mbps, fps,
+                                NextConsecutiveDegradations: 0, UpdateLastChangeElapsedOnCommit: true);
                         }
                     }
 
-                    _isProbingDown = false;
-                    _phaseState = AutoTurboPhaseState.Optimized;
-                    _lastChangeElapsedSec = elapsedSeconds;
-                    return new AutoTurboSpeedDecision(
-                        AutoTurboSpeedAction.LockOptimal, currentTargetWorkers, _phaseState, mbps, fps, vsDegradedPct,
-                        $"[最適化完了] 環境変化に追従し {currentTargetWorkers}並列 ({mbps:0.00} MB/s) へ最適化");
+                    return new ThroughputAdjustmentProposal(
+                        AutoTurboSpeedAction.LockOptimal, currentTargetWorkers, AutoTurboPhaseState.Optimized,
+                        mbps, fps, vsDegradedPct,
+                        $"[最適化完了] 環境変化に追従し {currentTargetWorkers}並列 ({mbps:0.00} MB/s) へ最適化",
+                        IsDetailedLogOnly: false, WindowConsumed: true, EvaluationElapsedSec: elapsedSeconds,
+                        RequiresLimitChange: false, CommitStateChangeOnApproval: true,
+                        UpdateBaselineOnCommit: false, _baselineMBps, _baselineFilesPerSec, _baselineBucket,
+                        UpdateBestOnCommit: true, currentTargetWorkers, score, mbps, fps, dominantBucket,
+                        NextIsProbingDown: false, _preDownProbeWorkers, _preDownProbeScore, _preDownProbeMBps, _preDownProbeFilesPerSec,
+                        NextConsecutiveDegradations: 0, UpdateLastChangeElapsedOnCommit: true);
                 }
                 else if (vsDegradedRatio >= -_stepDownDropThreshold)
                 {
-                    // 同等速度を少ない接続数で維持できたため、低負荷な現在値で確定
-                    _isProbingDown = false;
-                    _bestWorkers = currentTargetWorkers;
-                    _bestScore = score;
-                    _bestMBps = mbps;
-                    _bestFilesPerSec = fps;
-                    _phaseState = AutoTurboPhaseState.Optimized;
-                    _lastChangeElapsedSec = elapsedSeconds;
-                    return new AutoTurboSpeedDecision(
-                        AutoTurboSpeedAction.LockOptimal, currentTargetWorkers, _phaseState, mbps, fps, vsDegradedPct,
-                        $"[最適化完了] {currentTargetWorkers}並列で安定 ({mbps:0.00} MB/s) — 省接続で最適維持");
+                    return new ThroughputAdjustmentProposal(
+                        AutoTurboSpeedAction.LockOptimal, currentTargetWorkers, AutoTurboPhaseState.Optimized,
+                        mbps, fps, vsDegradedPct,
+                        $"[最適化完了] {currentTargetWorkers}並列で安定 ({mbps:0.00} MB/s) — 省接続で最適維持",
+                        IsDetailedLogOnly: false, WindowConsumed: true, EvaluationElapsedSec: elapsedSeconds,
+                        RequiresLimitChange: false, CommitStateChangeOnApproval: true,
+                        UpdateBaselineOnCommit: false, _baselineMBps, _baselineFilesPerSec, _baselineBucket,
+                        UpdateBestOnCommit: true, currentTargetWorkers, score, mbps, fps, dominantBucket,
+                        NextIsProbingDown: false, _preDownProbeWorkers, _preDownProbeScore, _preDownProbeMBps, _preDownProbeFilesPerSec,
+                        NextConsecutiveDegradations: 0, UpdateLastChangeElapsedOnCommit: true);
                 }
                 else
                 {
-                    // 下げすぎでさらに遅くなった -> 直前の並列数へ復帰し、現在の新環境速度をベースライン更新して振動を防ぐ
                     int restoreTo = Math.Min(_preDownProbeWorkers, effectiveSafetyCeiling);
-                    _isProbingDown = false;
-                    _bestWorkers = restoreTo;
-                    _bestScore = _preDownProbeScore;
-                    _bestMBps = _preDownProbeMBps;
-                    _bestFilesPerSec = _preDownProbeFilesPerSec;
-                    _phaseState = AutoTurboPhaseState.Optimized;
-                    _lastChangeElapsedSec = elapsedSeconds;
-                    return new AutoTurboSpeedDecision(
-                        AutoTurboSpeedAction.RampUp, restoreTo, _phaseState, mbps, fps, vsDegradedPct,
-                        $"[下方向探索終了] {currentTargetWorkers}並列で低下 ({vsDegradedPct:0.0}%) → 最適の {restoreTo}並列へ復帰");
+                    return new ThroughputAdjustmentProposal(
+                        AutoTurboSpeedAction.RampUp, restoreTo, AutoTurboPhaseState.Optimized,
+                        mbps, fps, vsDegradedPct,
+                        $"[下方向探索終了] {currentTargetWorkers}並列で低下 ({vsDegradedPct:0.0}%) → 最適の {restoreTo}並列へ復帰",
+                        IsDetailedLogOnly: false, WindowConsumed: true, EvaluationElapsedSec: elapsedSeconds,
+                        RequiresLimitChange: restoreTo != currentTargetWorkers, CommitStateChangeOnApproval: true,
+                        UpdateBaselineOnCommit: false, _baselineMBps, _baselineFilesPerSec, _baselineBucket,
+                        UpdateBestOnCommit: true, restoreTo, _preDownProbeScore, _preDownProbeMBps, _preDownProbeFilesPerSec, dominantBucket,
+                        NextIsProbingDown: false, _preDownProbeWorkers, _preDownProbeScore, _preDownProbeMBps, _preDownProbeFilesPerSec,
+                        NextConsecutiveDegradations: 0, UpdateLastChangeElapsedOnCommit: true);
                 }
             }
 
-            // 転送終了間際は不要な並列探索を行わない
             if (remainingPendingJobs < Math.Max(_minRemainingJobsToProbe, currentTargetWorkers))
             {
-                return new AutoTurboSpeedDecision(AutoTurboSpeedAction.None, currentTargetWorkers, _phaseState, mbps, fps, null, null);
+                return NoOpProposal(currentTargetWorkers, _phaseState, elapsedSeconds, windowConsumed: true, mbps, fps);
             }
 
             double deltaRatio = _bestScore > 0.0001 ? (score - _bestScore) / _bestScore : 0.0;
@@ -1330,22 +1460,32 @@ public sealed class ThroughputAutoTurboOptimizer
                     int nextUp = ComputeNextStepSize(currentTargetWorkers, effectiveSafetyCeiling);
                     if (nextUp > currentTargetWorkers)
                     {
-                        _phaseState = AutoTurboPhaseState.RampingUp;
-                        _lastChangeElapsedSec = elapsedSeconds;
-                        return new AutoTurboSpeedDecision(
-                            AutoTurboSpeedAction.RampUp, nextUp, _phaseState, mbps, fps, deltaPct,
-                            $"[速度向上] {currentTargetWorkers}並列：{mbps:0.00} MB/s / {fps:0.0} files/s (+{deltaPct:0.0}%) → [⚡ 自動加速] {currentTargetWorkers} → {nextUp}並列");
+                        return new ThroughputAdjustmentProposal(
+                            AutoTurboSpeedAction.RampUp, nextUp, AutoTurboPhaseState.RampingUp,
+                            mbps, fps, deltaPct,
+                            $"[速度向上] {currentTargetWorkers}並列：{mbps:0.00} MB/s / {fps:0.0} files/s (+{deltaPct:0.0}%) → [⚡ 自動加速] {currentTargetWorkers} → {nextUp}並列",
+                            IsDetailedLogOnly: false, WindowConsumed: true, EvaluationElapsedSec: elapsedSeconds,
+                            RequiresLimitChange: true, CommitStateChangeOnApproval: true,
+                            UpdateBaselineOnCommit: false, _baselineMBps, _baselineFilesPerSec, _baselineBucket,
+                            UpdateBestOnCommit: false, _bestWorkers, _bestScore, _bestMBps, _bestFilesPerSec, _bestBucket,
+                            NextIsProbingDown: false, _preDownProbeWorkers, _preDownProbeScore, _preDownProbeMBps, _preDownProbeFilesPerSec,
+                            NextConsecutiveDegradations: 0, UpdateLastChangeElapsedOnCommit: true);
                     }
                 }
 
-                _phaseState = AutoTurboPhaseState.Optimized;
-                return new AutoTurboSpeedDecision(
-                    AutoTurboSpeedAction.LockOptimal, currentTargetWorkers, _phaseState, mbps, fps, deltaPct,
-                    $"[最適化完了] {currentTargetWorkers}並列 / {mbps:0.00} MB/s / {fps:0.0} files/s (+{deltaPct:0.0}%)");
+                return new ThroughputAdjustmentProposal(
+                    AutoTurboSpeedAction.LockOptimal, currentTargetWorkers, AutoTurboPhaseState.Optimized,
+                    mbps, fps, deltaPct,
+                    $"[最適化完了] {currentTargetWorkers}並列 / {mbps:0.00} MB/s / {fps:0.0} files/s (+{deltaPct:0.0}%)",
+                    IsDetailedLogOnly: false, WindowConsumed: true, EvaluationElapsedSec: elapsedSeconds,
+                    RequiresLimitChange: false, CommitStateChangeOnApproval: true,
+                    UpdateBaselineOnCommit: false, _baselineMBps, _baselineFilesPerSec, _baselineBucket,
+                    UpdateBestOnCommit: false, _bestWorkers, _bestScore, _bestMBps, _bestFilesPerSec, _bestBucket,
+                    NextIsProbingDown: false, _preDownProbeWorkers, _preDownProbeScore, _preDownProbeMBps, _preDownProbeFilesPerSec,
+                    NextConsecutiveDegradations: 0, UpdateLastChangeElapsedOnCommit: false);
             }
 
             // 2) 明確な速度低下（-10% 以上）
-            // v1.6.2: 最適化済み状態での急激な環境悪化が過去の移動平均で隠れないよう、現在ウィンドウ生値 (rawScore) の低下率も併用する
             double rawDeltaRatio = _bestScore > 0.0001 ? (rawScore - _bestScore) / _bestScore : 0.0;
             double effectiveDropRatio = _phaseState == AutoTurboPhaseState.Optimized ? Math.Min(deltaRatio, rawDeltaRatio) : deltaRatio;
             if (effectiveDropRatio <= -_stepDownDropThreshold)
@@ -1354,63 +1494,78 @@ public sealed class ThroughputAutoTurboOptimizer
                 bool triggerStepDown = _consecutiveDegradations >= 2 || effectiveDropRatio <= -(_stepDownDropThreshold * 1.5);
                 if (triggerStepDown)
                 {
-                    _consecutiveDegradations = 0;
-                    // 2a) 増速後に低下 -> 既知の最適並列数へ即時復帰
                     if (currentTargetWorkers > _bestWorkers.Value)
                     {
                         int rollbackTo = Math.Min(_bestWorkers.Value, effectiveSafetyCeiling);
-                        _phaseState = AutoTurboPhaseState.BackingOff;
-                        _lastChangeElapsedSec = elapsedSeconds;
-                        return new AutoTurboSpeedDecision(
-                            AutoTurboSpeedAction.StepDownToBest, rollbackTo, _phaseState, mbps, fps, deltaPct,
-                            $"[速度低下] {currentTargetWorkers}並列：{mbps:0.00} MB/s ({deltaPct:0.0}%) → [自動減速] {currentTargetWorkers} → {rollbackTo}並列（最適候補へ復帰）");
+                        return new ThroughputAdjustmentProposal(
+                            AutoTurboSpeedAction.StepDownToBest, rollbackTo, AutoTurboPhaseState.BackingOff,
+                            mbps, fps, deltaPct,
+                            $"[速度低下] {currentTargetWorkers}並列：{mbps:0.00} MB/s ({deltaPct:0.0}%) → [自動減速] {currentTargetWorkers} → {rollbackTo}並列（最適候補へ復帰）",
+                            IsDetailedLogOnly: false, WindowConsumed: true, EvaluationElapsedSec: elapsedSeconds,
+                            RequiresLimitChange: rollbackTo != currentTargetWorkers, CommitStateChangeOnApproval: true,
+                            UpdateBaselineOnCommit: false, _baselineMBps, _baselineFilesPerSec, _baselineBucket,
+                            UpdateBestOnCommit: false, _bestWorkers, _bestScore, _bestMBps, _bestFilesPerSec, _bestBucket,
+                            NextIsProbingDown: false, _preDownProbeWorkers, _preDownProbeScore, _preDownProbeMBps, _preDownProbeFilesPerSec,
+                            NextConsecutiveDegradations: 0, UpdateLastChangeElapsedOnCommit: true);
                     }
-                    // 2b) P2-01 (v1.6.2): 最適化済み並列数（またはそれ以下）で環境悪化により速度低下 -> より少ない並列数を探索！
-                    // 劣化前の古い移動平均ではなく「現在の劣化環境での実測値 (rawScore/rawMbps)」を基準に低並列と公正比較する
                     if (currentTargetWorkers > 1)
                     {
                         int lowerTarget = ComputeLowerProbeStep(currentTargetWorkers);
                         if (lowerTarget < currentTargetWorkers)
                         {
-                            _isProbingDown = true;
-                            _preDownProbeWorkers = currentTargetWorkers;
-                            _preDownProbeScore = rawScore;
-                            _preDownProbeMBps = rawMbps;
-                            _preDownProbeFilesPerSec = rawFps;
-                            _confirmedByWorkers[currentTargetWorkers] = new ConcurrencySample(currentTargetWorkers, rawMbps, rawFps, dominantBucket, 1);
-                            _phaseState = AutoTurboPhaseState.BackingOff;
-                            _lastChangeElapsedSec = elapsedSeconds;
                             double dropLogPct = rawDeltaRatio * 100.0;
-                            return new AutoTurboSpeedDecision(
-                                AutoTurboSpeedAction.ProbeDown, lowerTarget, _phaseState, rawMbps, rawFps, dropLogPct,
-                                $"[環境変化・速度低下] {currentTargetWorkers}並列：{rawMbps:0.00} MB/s ({dropLogPct:0.0}%) → [自動減速探索] {currentTargetWorkers} → {lowerTarget}並列");
+                            return new ThroughputAdjustmentProposal(
+                                AutoTurboSpeedAction.ProbeDown, lowerTarget, AutoTurboPhaseState.BackingOff,
+                                rawMbps, rawFps, dropLogPct,
+                                $"[環境変化・速度低下] {currentTargetWorkers}並列：{rawMbps:0.00} MB/s ({dropLogPct:0.0}%) → [自動減速探索] {currentTargetWorkers} → {lowerTarget}並列",
+                                IsDetailedLogOnly: false, WindowConsumed: true, EvaluationElapsedSec: elapsedSeconds,
+                                RequiresLimitChange: true, CommitStateChangeOnApproval: true,
+                                UpdateBaselineOnCommit: false, _baselineMBps, _baselineFilesPerSec, _baselineBucket,
+                                UpdateBestOnCommit: false, _bestWorkers, _bestScore, _bestMBps, _bestFilesPerSec, _bestBucket,
+                                NextIsProbingDown: true, currentTargetWorkers, rawScore, rawMbps, rawFps,
+                                NextConsecutiveDegradations: 0, UpdateLastChangeElapsedOnCommit: true,
+                                ReplaceConfirmedSampleWorkers: currentTargetWorkers,
+                                ReplaceConfirmedSampleMBps: rawMbps,
+                                ReplaceConfirmedSampleFilesPerSec: rawFps,
+                                ReplaceConfirmedSampleBucket: dominantBucket);
                         }
                     }
                 }
-                return new AutoTurboSpeedDecision(AutoTurboSpeedAction.None, currentTargetWorkers, _phaseState, mbps, fps, deltaPct, null);
+                return NoOpProposal(currentTargetWorkers, _phaseState, elapsedSeconds, windowConsumed: true, mbps, fps, deltaPct);
             }
 
-            // 3) 速度変化が飽和（-10%〜+5%）、または減速 (BackingOff) / スロットル (Throttled) 後に最適並列で安定化
+            // 3) 速度変化が飽和（-10%〜+5%）、または減速・スロットル後に最適並列で安定化
             _consecutiveDegradations = 0;
             if (_phaseState is AutoTurboPhaseState.RampingUp or AutoTurboPhaseState.BackingOff or AutoTurboPhaseState.Throttled)
             {
                 int targetBest = _bestWorkers.Value < currentTargetWorkers
                     ? _bestWorkers.Value
                     : currentTargetWorkers;
-                _phaseState = AutoTurboPhaseState.Optimized;
-                _lastChangeElapsedSec = elapsedSeconds;
                 if (targetBest < currentTargetWorkers)
                 {
-                    return new AutoTurboSpeedDecision(
-                        AutoTurboSpeedAction.StepDownToBest, targetBest, _phaseState, mbps, fps, deltaPct,
-                        $"[最適化完了] {currentTargetWorkers}並列で速度飽和 ({deltaPct:+0.0;-0.0;0.0}%) → 効率最良の {targetBest}並列 ({_bestMBps:0.00} MB/s) へ固定");
+                    return new ThroughputAdjustmentProposal(
+                        AutoTurboSpeedAction.StepDownToBest, targetBest, AutoTurboPhaseState.Optimized,
+                        mbps, fps, deltaPct,
+                        $"[最適化完了] {currentTargetWorkers}並列で速度飽和 ({deltaPct:+0.0;-0.0;0.0}%) → 効率最良の {targetBest}並列 ({_bestMBps:0.00} MB/s) へ固定",
+                        IsDetailedLogOnly: false, WindowConsumed: true, EvaluationElapsedSec: elapsedSeconds,
+                        RequiresLimitChange: true, CommitStateChangeOnApproval: true,
+                        UpdateBaselineOnCommit: false, _baselineMBps, _baselineFilesPerSec, _baselineBucket,
+                        UpdateBestOnCommit: false, _bestWorkers, _bestScore, _bestMBps, _bestFilesPerSec, _bestBucket,
+                        NextIsProbingDown: false, _preDownProbeWorkers, _preDownProbeScore, _preDownProbeMBps, _preDownProbeFilesPerSec,
+                        NextConsecutiveDegradations: 0, UpdateLastChangeElapsedOnCommit: true);
                 }
-                return new AutoTurboSpeedDecision(
-                    AutoTurboSpeedAction.LockOptimal, currentTargetWorkers, _phaseState, mbps, fps, deltaPct,
-                    $"[最適化完了] {currentTargetWorkers}並列 / {mbps:0.00} MB/s / {fps:0.0} files/s");
+                return new ThroughputAdjustmentProposal(
+                    AutoTurboSpeedAction.LockOptimal, currentTargetWorkers, AutoTurboPhaseState.Optimized,
+                    mbps, fps, deltaPct,
+                    $"[最適化完了] {currentTargetWorkers}並列 / {mbps:0.00} MB/s / {fps:0.0} files/s",
+                    IsDetailedLogOnly: false, WindowConsumed: true, EvaluationElapsedSec: elapsedSeconds,
+                    RequiresLimitChange: false, CommitStateChangeOnApproval: true,
+                    UpdateBaselineOnCommit: false, _baselineMBps, _baselineFilesPerSec, _baselineBucket,
+                    UpdateBestOnCommit: false, _bestWorkers, _bestScore, _bestMBps, _bestFilesPerSec, _bestBucket,
+                    NextIsProbingDown: false, _preDownProbeWorkers, _preDownProbeScore, _preDownProbeMBps, _preDownProbeFilesPerSec,
+                    NextConsecutiveDegradations: 0, UpdateLastChangeElapsedOnCommit: true);
             }
 
-            // 最適固定後、一定時間経過して安全上限に余裕があれば再評価を 1 回許可
             if (_phaseState == AutoTurboPhaseState.Optimized &&
                 !hasConfirmedServerCap &&
                 currentTargetWorkers < effectiveSafetyCeiling &&
@@ -1419,24 +1574,137 @@ public sealed class ThroughputAutoTurboOptimizer
                 int reprobe = ComputeNextStepSize(currentTargetWorkers, effectiveSafetyCeiling);
                 if (reprobe > currentTargetWorkers)
                 {
-                    _phaseState = AutoTurboPhaseState.RampingUp;
-                    _lastChangeElapsedSec = elapsedSeconds;
-                    return new AutoTurboSpeedDecision(
-                        AutoTurboSpeedAction.RampUp, reprobe, _phaseState, mbps, fps, deltaPct,
-                        $"[再評価] 通信環境安定を確認したため {currentTargetWorkers} → {reprobe}並列 を安全再検証");
+                    return new ThroughputAdjustmentProposal(
+                        AutoTurboSpeedAction.RampUp, reprobe, AutoTurboPhaseState.RampingUp,
+                        mbps, fps, deltaPct,
+                        $"[再評価] 通信環境安定を確認したため {currentTargetWorkers} → {reprobe}並列 を安全再検証",
+                        IsDetailedLogOnly: false, WindowConsumed: true, EvaluationElapsedSec: elapsedSeconds,
+                        RequiresLimitChange: true, CommitStateChangeOnApproval: true,
+                        UpdateBaselineOnCommit: false, _baselineMBps, _baselineFilesPerSec, _baselineBucket,
+                        UpdateBestOnCommit: false, _bestWorkers, _bestScore, _bestMBps, _bestFilesPerSec, _bestBucket,
+                        NextIsProbingDown: false, _preDownProbeWorkers, _preDownProbeScore, _preDownProbeMBps, _preDownProbeFilesPerSec,
+                        NextConsecutiveDegradations: 0, UpdateLastChangeElapsedOnCommit: true);
                 }
             }
 
-            return new AutoTurboSpeedDecision(AutoTurboSpeedAction.None, currentTargetWorkers, _phaseState, mbps, fps, deltaPct, null);
+            return NoOpProposal(currentTargetWorkers, _phaseState, elapsedSeconds, windowConsumed: true, mbps, fps, deltaPct);
         }
+    }
+
+    /// <summary>
+    /// Stage 3 (確定): 安全判定の結果を受け取り、許可された場合のみ内部状態遷移とログ出力を確定する。
+    /// 安全制御で拒否された場合は内部状態を一切進めず、誤った自動加速ログも返さない。
+    /// </summary>
+    public AutoTurboSpeedDecision CommitProposalOutcome(
+        ThroughputAdjustmentProposal proposal,
+        bool safetyApproved,
+        int appliedLimit)
+    {
+        lock (_sync)
+        {
+            if (proposal.Action == AutoTurboSpeedAction.None)
+            {
+                return new AutoTurboSpeedDecision(
+                    AutoTurboSpeedAction.None, appliedLimit, _phaseState,
+                    proposal.WindowMBps, proposal.WindowFilesPerSec, proposal.DeltaPercent,
+                    proposal.LogMessage, proposal.IsDetailedLogOnly, proposal.WindowConsumed);
+            }
+
+            if (!safetyApproved)
+            {
+                // P2-02 (v1.6.3): 安全制御で拒否された提案は状態を進めず、自動加速ログも出さない
+                return new AutoTurboSpeedDecision(
+                    AutoTurboSpeedAction.None, appliedLimit, _phaseState,
+                    proposal.WindowMBps, proposal.WindowFilesPerSec, proposal.DeltaPercent,
+                    LogMessage: $"[安全制御優先] 並列数調整提案 ({proposal.Action} → {proposal.ProposedTargetWorkers}並列) を安全状態のため保留し、{appliedLimit}並列を維持しました",
+                    IsDetailedLogOnly: true,
+                    WindowConsumed: proposal.WindowConsumed);
+            }
+
+            if (proposal.CommitStateChangeOnApproval)
+            {
+                if (proposal.UpdateBaselineOnCommit)
+                {
+                    _hasBaseline = true;
+                    _baselineMBps = proposal.CandidateBaselineMBps;
+                    _baselineFilesPerSec = proposal.CandidateBaselineFilesPerSec;
+                    _baselineBucket = proposal.CandidateBaselineBucket;
+                }
+                if (proposal.UpdateBestOnCommit)
+                {
+                    _bestWorkers = proposal.CandidateBestWorkers;
+                    _bestScore = proposal.CandidateBestScore;
+                    _bestMBps = proposal.CandidateBestMBps;
+                    _bestFilesPerSec = proposal.CandidateBestFilesPerSec;
+                    _bestBucket = proposal.CandidateBestBucket;
+                }
+                if (proposal.ReplaceConfirmedSampleWorkers.HasValue)
+                {
+                    int w = proposal.ReplaceConfirmedSampleWorkers.Value;
+                    _confirmedByWorkers[w] = new ConcurrencySample(
+                        w,
+                        proposal.ReplaceConfirmedSampleMBps,
+                        proposal.ReplaceConfirmedSampleFilesPerSec,
+                        proposal.ReplaceConfirmedSampleBucket,
+                        1);
+                }
+
+                _phaseState = proposal.ProposedPhaseState;
+                _isProbingDown = proposal.NextIsProbingDown;
+                _preDownProbeWorkers = proposal.NextPreDownProbeWorkers;
+                _preDownProbeScore = proposal.NextPreDownProbeScore;
+                _preDownProbeMBps = proposal.NextPreDownProbeMBps;
+                _preDownProbeFilesPerSec = proposal.NextPreDownProbeFilesPerSec;
+                _consecutiveDegradations = proposal.NextConsecutiveDegradations;
+                if (proposal.UpdateLastChangeElapsedOnCommit)
+                {
+                    _lastChangeElapsedSec = proposal.EvaluationElapsedSec;
+                }
+            }
+
+            return new AutoTurboSpeedDecision(
+                proposal.Action,
+                appliedLimit,
+                _phaseState,
+                proposal.WindowMBps,
+                proposal.WindowFilesPerSec,
+                proposal.DeltaPercent,
+                proposal.LogMessage,
+                proposal.IsDetailedLogOnly,
+                proposal.WindowConsumed);
+        }
+    }
+
+    /// <summary>
+    /// 既存単体テスト互換の 1 ステップ評価ラッパー（内部で Propose → Commit を実行する）。
+    /// </summary>
+    public AutoTurboSpeedDecision EvaluateWindow(
+        double elapsedSeconds,
+        long totalBytes,
+        int completedFiles,
+        int currentTargetWorkers,
+        int actualActiveWorkers,
+        int effectiveSafetyCeiling,
+        bool hasConfirmedServerCap,
+        int remainingPendingJobs,
+        FileSizeBucket dominantBucket,
+        int? windowMinActiveWorkers = null,
+        double? windowAvgActiveWorkers = null,
+        int? windowMaxActiveWorkers = null)
+    {
+        var proposal = ProposeWindowAdjustment(
+            elapsedSeconds, totalBytes, completedFiles, currentTargetWorkers, actualActiveWorkers,
+            effectiveSafetyCeiling, hasConfirmedServerCap, remainingPendingJobs, dominantBucket,
+            windowMinActiveWorkers, windowAvgActiveWorkers, windowMaxActiveWorkers);
+        return CommitProposalOutcome(proposal, safetyApproved: true, appliedLimit: proposal.ProposedTargetWorkers);
     }
 }
 
 /// <summary>
-/// v1.6.0 / P2-07 (v1.6.2): 開発者向け・再現可能な模擬転送ベンチマークハーネス（本番 Auto-Turbo 2.0 最適化エンジン直結版）。
-/// ・模擬環境ベンチマークであることを IsSimulatedBenchmark=true で明示し、実サーバー測定とは明確に区別する。
-/// ・ThroughputAutoTurboOptimizer + AutoTurboConcurrencyController + RunManagedWorkerPoolWithSlotAsync の
-///   本番同一パイプラインを実際に実行し、VerifyPayloadSha256 有効時は全ジョブのバイト列 SHA-256 一致も検証する。
+/// v1.6.0 / P2-07 (v1.6.3): 開発者向け・再現可能な模擬転送ベンチマークハーネス。
+/// ・本番同一の 3 段階 Auto-Turbo 2.0 (Propose → SafetyGate → Commit) ＋ RunManagedWorkerPoolWithSlotAsync を実行。
+/// ・模擬メモリコピー検証 (SimulatedBufferSha256Verified) と実ディスク一時ファイル保存＋原子リネーム＋SHA-256 検証
+///   (RealDiskFileSha256Verified) を明確に分離し、実際の並列数推移 (RampUpCount / StepDownCount / ConcurrencyHistory) を記録する。
 /// </summary>
 public sealed record BenchmarkScenarioSpec(
     string Name,
@@ -1447,7 +1715,9 @@ public sealed record BenchmarkScenarioSpec(
     int SimulatedServerLimit,
     int BaseLatencyMs,
     bool VerifyPayloadSha256 = true,
-    int EvaluationWindowMs = 60);
+    int EvaluationWindowMs = 60,
+    bool VerifyRealTempFileRoundTrip = false,
+    string? TempVerificationDirectory = null);
 
 public sealed record BenchmarkRunMetrics(
     string ModeLabel,
@@ -1462,7 +1732,13 @@ public sealed record BenchmarkRunMetrics(
     bool IsSimulatedBenchmark = true,
     bool UsedAutoTurbo2Optimizer = false,
     int OptimizerDecisionsCount = 0,
-    bool PayloadSha256Verified = false);
+    bool PayloadSha256Verified = false,
+    int RampUpCount = 0,
+    int StepDownCount = 0,
+    int FinalTargetWorkers = 0,
+    IReadOnlyList<int>? ConcurrencyHistory = null,
+    bool SimulatedBufferSha256Verified = false,
+    bool RealDiskFileSha256Verified = false);
 
 public static class TransferBenchmarkHarness
 {
@@ -1479,14 +1755,14 @@ public static class TransferBenchmarkHarness
 
         var runtimeCounters = new WorkerPoolRuntimeCounters();
         var ctrl = enableAutoTurbo
-            ? new AutoTurboConcurrencyController(spec.Protocol, spec.FileCount, minRampIntervalOverride: TimeSpan.Zero, throttleCoalesceWindowOverride: TimeSpan.FromMilliseconds(50))
+            ? new AutoTurboConcurrencyController(spec.Protocol, spec.FileCount, minRampIntervalOverride: TimeSpan.Zero, throttleCoalesceWindowOverride: TimeSpan.FromMilliseconds(40))
             : null;
         var monitor = new TransferPerformanceMonitor(spec.Protocol.ToString(), "Upload", enableAutoTurbo, backupEnabled: false, spec.FileCount, ctrl?.CurrentLimit ?? fixedWorkers);
         var optimizer = enableAutoTurbo
             ? new ThroughputAutoTurboOptimizer(
                 spec.Protocol,
-                windowDuration: TimeSpan.FromMilliseconds(Math.Max(20, spec.EvaluationWindowMs)),
-                stabilizationDelay: TimeSpan.FromMilliseconds(Math.Max(10, spec.EvaluationWindowMs / 2)),
+                windowDuration: TimeSpan.FromMilliseconds(Math.Max(15, spec.EvaluationWindowMs)),
+                stabilizationDelay: TimeSpan.FromMilliseconds(Math.Max(5, spec.EvaluationWindowMs / 3)),
                 reevaluationInterval: TimeSpan.FromSeconds(10),
                 minRemainingJobsToProbe: 2)
             : null;
@@ -1495,112 +1771,188 @@ public static class TransferBenchmarkHarness
         int failed = 0;
         int shaMismatchCount = 0;
         int optimizerDecisions = 0;
+        int rampUpCount = 0;
+        int stepDownCount = 0;
+        var concurrencyHistory = new List<int> { ctrl?.CurrentLimit ?? fixedWorkers };
+        var historyLock = new object();
 
         int payloadSampleLen = (int)Math.Min(Math.Max(64L, spec.FileSizeBytes), 4096L);
-
-        var summary = await AutoTurboConcurrencyController.RunManagedWorkerPoolWithSlotAsync<int, object>(
-            jobReader: ch.Reader,
-            totalJobCount: spec.FileCount,
-            fixedMaxWorkers: fixedWorkers,
-            controller: ctrl,
-            waitIfGloballyThrottledAsync: null,
-            connectWorkerAsync: (_, _, _) => Task.FromResult(new WorkerConnectResult<object>(WorkerConnectOutcomeKind.Succeeded, new object())),
-            disposeClientAsync: (_, _) => ValueTask.CompletedTask,
-            processJobAsync: async (_, slot, jobIdx, tok) =>
+        string? diskDir = null;
+        bool createdTempDiskDir = false;
+        if (spec.VerifyRealTempFileRoundTrip)
+        {
+            diskDir = !string.IsNullOrWhiteSpace(spec.TempVerificationDirectory)
+                ? spec.TempVerificationDirectory
+                : Path.Combine(Path.GetTempPath(), $"ftpdx_bench_{Guid.NewGuid():N}");
+            if (!Directory.Exists(diskDir))
             {
-                int act = Math.Max(1, runtimeCounters.ActiveWorkers);
-                if (spec.SimulatedServerLimit > 0 && act > spec.SimulatedServerLimit && ctrl != null)
-                {
-                    var adj = ctrl.RecordThrottleSignal(ConcurrencyErrorSeverity.ConfirmedServerLimit, act);
-                    optimizer?.NotifyServerThrottleOrSafetyBackoff(monitor.Elapsed.TotalSeconds, adj.NewLimit);
-                    monitor.RecordThrottleHit();
-                }
+                Directory.CreateDirectory(diskDir);
+                createdTempDiskDir = true;
+            }
+        }
 
-                if (spec.VerifyPayloadSha256)
+        try
+        {
+            var summary = await AutoTurboConcurrencyController.RunManagedWorkerPoolWithSlotAsync<int, object>(
+                jobReader: ch.Reader,
+                totalJobCount: spec.FileCount,
+                fixedMaxWorkers: fixedWorkers,
+                controller: ctrl,
+                waitIfGloballyThrottledAsync: null,
+                connectWorkerAsync: (_, _, _) => Task.FromResult(new WorkerConnectResult<object>(WorkerConnectOutcomeKind.Succeeded, new object())),
+                disposeClientAsync: (_, _) => ValueTask.CompletedTask,
+                processJobAsync: async (_, slot, jobIdx, tok) =>
                 {
-                    byte[] src = new byte[payloadSampleLen];
-                    byte seed = (byte)(jobIdx & 0xFF);
-                    for (int k = 0; k < src.Length; k++) src[k] = (byte)(seed ^ (k * 31));
-                    byte[] dst = new byte[payloadSampleLen];
-                    Buffer.BlockCopy(src, 0, dst, 0, src.Length);
-                    byte[] h1 = SHA256.HashData(src);
-                    byte[] h2 = SHA256.HashData(dst);
-                    if (!h1.AsSpan().SequenceEqual(h2))
+                    int act = Math.Max(1, runtimeCounters.ProcessingWorkers);
+                    if (spec.SimulatedServerLimit > 0 && act > spec.SimulatedServerLimit && ctrl != null)
                     {
-                        Interlocked.Increment(ref shaMismatchCount);
-                        Interlocked.Increment(ref failed);
-                        return new WorkerJobResult<object>(slot.Current, CompletedForRampUp: false, IsAuthFatal: false);
+                        var adj = ctrl.RecordThrottleSignal(ConcurrencyErrorSeverity.ConfirmedServerLimit, act);
+                        optimizer?.NotifyServerThrottleOrSafetyBackoff(monitor.Elapsed.TotalSeconds, adj.NewLimit);
+                        monitor.RecordThrottleHit();
                     }
-                }
 
-                int penaltyMs = act > spec.SimulatedOptimalConcurrency ? (act - spec.SimulatedOptimalConcurrency) * 3 : 0;
-                int waitMs = Math.Max(0, spec.BaseLatencyMs + penaltyMs);
-                if (waitMs > 0) await Task.Delay(waitMs, tok);
-                Interlocked.Increment(ref completed);
-                monitor.RecordFileCompleted(spec.FileSizeBytes);
-                monitor.RecordActiveWorkersSample(act);
-                return new WorkerJobResult<object>(slot.Current, CompletedForRampUp: true, IsAuthFatal: false);
-            },
-            onAuthFatal: null,
-            onSecurityRejected: null,
-            onRampUp: null,
-            ct: ct,
-            initialStaggerMs: 0,
-            onJobCompletedEvaluateThroughput: (ctrl != null && optimizer != null)
-                ? (curLimit, actWorkers, remJobs) =>
-                {
-                    var winObs = monitor.CaptureWindowObservation(actWorkers, resetAfterCapture: false);
-                    var decision = optimizer.EvaluateWindow(
-                        elapsedSeconds: monitor.Elapsed.TotalSeconds,
-                        totalBytes: monitor.TransferredBytes,
-                        completedFiles: Volatile.Read(ref completed),
-                        currentTargetWorkers: curLimit,
-                        actualActiveWorkers: actWorkers,
-                        effectiveSafetyCeiling: ctrl.EffectiveCeiling,
-                        hasConfirmedServerCap: ctrl.HasLearnedCap,
-                        remainingPendingJobs: remJobs,
-                        dominantBucket: winObs.DominantBucket,
-                        windowMinActiveWorkers: winObs.MinActiveWorkers,
-                        windowAvgActiveWorkers: winObs.AverageActiveWorkers);
-                    if (decision.Action != AutoTurboSpeedAction.None)
+                    if (spec.VerifyPayloadSha256 || spec.VerifyRealTempFileRoundTrip)
                     {
-                        monitor.CaptureWindowObservation(actWorkers, resetAfterCapture: true);
-                        Interlocked.Increment(ref optimizerDecisions);
-                        return decision.TargetWorkers;
+                        byte[] src = new byte[payloadSampleLen];
+                        byte seed = (byte)(jobIdx & 0xFF);
+                        for (int k = 0; k < src.Length; k++) src[k] = (byte)(seed ^ (k * 31));
+                        byte[] hSrc = SHA256.HashData(src);
+
+                        if (spec.VerifyRealTempFileRoundTrip && diskDir != null)
+                        {
+                            string tmpPath = Path.Combine(diskDir, $"job_{jobIdx}_{Guid.NewGuid():N}.ftpdxtmp");
+                            string finalPath = Path.Combine(diskDir, $"job_{jobIdx}.bin");
+                            await File.WriteAllBytesAsync(tmpPath, src, tok);
+                            File.Move(tmpPath, finalPath, overwrite: true);
+                            byte[] readBack = await File.ReadAllBytesAsync(finalPath, tok);
+                            byte[] hDisk = SHA256.HashData(readBack);
+                            try { File.Delete(finalPath); } catch { }
+                            if (!hSrc.AsSpan().SequenceEqual(hDisk))
+                            {
+                                Interlocked.Increment(ref shaMismatchCount);
+                                Interlocked.Increment(ref failed);
+                                return new WorkerJobResult<object>(slot.Current, CompletedForRampUp: false, IsAuthFatal: false);
+                            }
+                        }
+                        else
+                        {
+                            byte[] dst = new byte[payloadSampleLen];
+                            Buffer.BlockCopy(src, 0, dst, 0, src.Length);
+                            byte[] hDst = SHA256.HashData(dst);
+                            if (!hSrc.AsSpan().SequenceEqual(hDst))
+                            {
+                                Interlocked.Increment(ref shaMismatchCount);
+                                Interlocked.Increment(ref failed);
+                                return new WorkerJobResult<object>(slot.Current, CompletedForRampUp: false, IsAuthFatal: false);
+                            }
+                        }
                     }
-                    return (int?)null;
-                }
-                : null,
-            runtimeCounters: runtimeCounters);
 
-        var report = monitor.BuildFinalReport(
-            finalTargetWorkers: ctrl?.CurrentLimit ?? fixedWorkers,
-            optimalWorkersCandidate: optimizer?.BestWorkers ?? ctrl?.CurrentLimit,
-            baselineInitialMBps: optimizer?.BaselineMBps,
-            optimalMBps: optimizer?.BestMBps,
-            speedImprovementPercent: optimizer?.ComputeComparableImprovementPercent(),
-            completedOverride: completed,
-            skippedOverride: 0,
-            failedOverride: failed,
-            transferredBytesOverride: completed * spec.FileSizeBytes,
-            maxActiveWorkersOverride: Math.Max(summary.MaxConcurrentActive, runtimeCounters.MaxConcurrentActive),
-            speedImprovementBasis: optimizer?.SpeedImprovementBasis);
+                    int penaltyMs = act > spec.SimulatedOptimalConcurrency
+                        ? (act - spec.SimulatedOptimalConcurrency) * Math.Max(4, spec.BaseLatencyMs)
+                        : 0;
+                    int waitMs = Math.Max(0, spec.BaseLatencyMs + penaltyMs);
+                    if (waitMs > 0) await Task.Delay(waitMs, tok);
+                    Interlocked.Increment(ref completed);
+                    monitor.RecordFileCompleted(spec.FileSizeBytes);
+                    monitor.RecordActiveWorkersSample(act);
+                    return new WorkerJobResult<object>(slot.Current, CompletedForRampUp: true, IsAuthFatal: false);
+                },
+                onAuthFatal: null,
+                onSecurityRejected: null,
+                onRampUp: null,
+                ct: ct,
+                initialStaggerMs: 0,
+                runtimeCounters: runtimeCounters,
+                onEvaluateThroughputProposal: (ctrl != null && optimizer != null)
+                    ? (curLimit, actWorkers, remJobs) =>
+                    {
+                        var winObs = monitor.CaptureWindowObservation(actWorkers, resetAfterCapture: false);
+                        var proposal = optimizer.ProposeWindowAdjustment(
+                            elapsedSeconds: monitor.Elapsed.TotalSeconds,
+                            totalBytes: monitor.TransferredBytes,
+                            completedFiles: Volatile.Read(ref completed),
+                            currentTargetWorkers: curLimit,
+                            actualActiveWorkers: actWorkers,
+                            effectiveSafetyCeiling: ctrl.EffectiveCeiling,
+                            hasConfirmedServerCap: ctrl.HasLearnedCap,
+                            remainingPendingJobs: remJobs,
+                            dominantBucket: winObs.DominantBucket,
+                            windowMinActiveWorkers: winObs.MinActiveWorkers,
+                            windowAvgActiveWorkers: winObs.AverageActiveWorkers,
+                            windowMaxActiveWorkers: winObs.MaxActiveWorkers);
+                        if (proposal.WindowConsumed)
+                        {
+                            monitor.CaptureWindowObservation(actWorkers, resetAfterCapture: true);
+                        }
+                        return new ManagedThroughputProposal(
+                            HasAdjustmentRequest: proposal.Action != AutoTurboSpeedAction.None,
+                            RequestedTargetWorkers: proposal.ProposedTargetWorkers,
+                            RequiresLimitChange: proposal.RequiresLimitChange,
+                            OnSafetyOutcome: (approved, appliedLim) =>
+                            {
+                                var finalDec = optimizer.CommitProposalOutcome(proposal, approved, appliedLim);
+                                if (finalDec.Action != AutoTurboSpeedAction.None)
+                                {
+                                    Interlocked.Increment(ref optimizerDecisions);
+                                    if (finalDec.Action == AutoTurboSpeedAction.RampUp) Interlocked.Increment(ref rampUpCount);
+                                    else if (finalDec.Action is AutoTurboSpeedAction.StepDownToBest or AutoTurboSpeedAction.ProbeDown)
+                                        Interlocked.Increment(ref stepDownCount);
+                                    lock (historyLock)
+                                    {
+                                        if (concurrencyHistory.Count == 0 || concurrencyHistory[^1] != appliedLim)
+                                            concurrencyHistory.Add(appliedLim);
+                                    }
+                                }
+                            });
+                    }
+                    : null);
 
-        bool payloadOk = spec.VerifyPayloadSha256 && Volatile.Read(ref shaMismatchCount) == 0 && completed == spec.FileCount;
+            int finalTarget = ctrl?.CurrentLimit ?? fixedWorkers;
+            var report = monitor.BuildFinalReport(
+                finalTargetWorkers: finalTarget,
+                optimalWorkersCandidate: optimizer?.BestWorkers ?? finalTarget,
+                baselineInitialMBps: optimizer?.BaselineMBps,
+                optimalMBps: optimizer?.BestMBps,
+                speedImprovementPercent: optimizer?.ComputeComparableImprovementPercent(),
+                completedOverride: completed,
+                skippedOverride: 0,
+                failedOverride: failed,
+                transferredBytesOverride: completed * spec.FileSizeBytes,
+                maxActiveWorkersOverride: Math.Max(summary.MaxConcurrentActive, runtimeCounters.MaxConcurrentActive),
+                speedImprovementBasis: optimizer?.SpeedImprovementBasis);
 
-        return new BenchmarkRunMetrics(
-            ModeLabel: enableAutoTurbo ? "Auto-Turbo 2.0 (Simulated)" : $"Fixed {fixedWorkers}x (Simulated)",
-            Duration: report.TotalWallDuration,
-            AverageMBps: report.AverageMBps,
-            AverageFilesPerSec: report.AverageFilesPerSec,
-            CompletedFiles: report.CompletedFiles,
-            FailedFiles: report.FailedFiles,
-            MaxActiveWorkers: report.MaxActiveWorkers,
-            OptimalWorkersDetected: report.OptimalWorkersCandidate,
-            IntegrityVerified: report.CompletedFiles == spec.FileCount && report.FailedFiles == 0 && Volatile.Read(ref shaMismatchCount) == 0 && !summary.UnexpectedExceptions.Any(),
-            IsSimulatedBenchmark: true,
-            UsedAutoTurbo2Optimizer: optimizer != null,
-            OptimizerDecisionsCount: Volatile.Read(ref optimizerDecisions),
-            PayloadSha256Verified: payloadOk);
+            bool allClean = report.CompletedFiles == spec.FileCount && report.FailedFiles == 0 && Volatile.Read(ref shaMismatchCount) == 0 && !summary.UnexpectedExceptions.Any();
+            bool diskShaOk = spec.VerifyRealTempFileRoundTrip && allClean;
+            bool bufShaOk = !spec.VerifyRealTempFileRoundTrip && spec.VerifyPayloadSha256 && allClean;
+
+            return new BenchmarkRunMetrics(
+                ModeLabel: enableAutoTurbo ? "Auto-Turbo 2.0 (Simulated)" : $"Fixed {fixedWorkers}x (Simulated)",
+                Duration: report.TotalWallDuration,
+                AverageMBps: report.AverageMBps,
+                AverageFilesPerSec: report.AverageFilesPerSec,
+                CompletedFiles: report.CompletedFiles,
+                FailedFiles: report.FailedFiles,
+                MaxActiveWorkers: report.MaxActiveWorkers,
+                OptimalWorkersDetected: report.OptimalWorkersCandidate,
+                IntegrityVerified: allClean,
+                IsSimulatedBenchmark: true,
+                UsedAutoTurbo2Optimizer: optimizer != null,
+                OptimizerDecisionsCount: Volatile.Read(ref optimizerDecisions),
+                PayloadSha256Verified: diskShaOk || bufShaOk,
+                RampUpCount: Volatile.Read(ref rampUpCount),
+                StepDownCount: Volatile.Read(ref stepDownCount),
+                FinalTargetWorkers: finalTarget,
+                ConcurrencyHistory: concurrencyHistory,
+                SimulatedBufferSha256Verified: bufShaOk,
+                RealDiskFileSha256Verified: diskShaOk);
+        }
+        finally
+        {
+            if (createdTempDiskDir && diskDir != null && Directory.Exists(diskDir))
+            {
+                try { Directory.Delete(diskDir, recursive: true); } catch { }
+            }
+        }
     }
 }

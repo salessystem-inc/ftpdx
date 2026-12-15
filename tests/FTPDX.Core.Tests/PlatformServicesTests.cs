@@ -16753,5 +16753,279 @@ public sealed class PlatformServicesTests : IDisposable
         Assert.True(fixedRes.IntegrityVerified);
         Assert.Equal(60, fixedRes.CompletedFiles);
     }
+
+    [Fact]
+    public void ThroughputAutoTurboOptimizer_ConsumesAndResetsWindowStatsOnNoOpAndRejectsUnfinishedScaleDownWindow()
+    {
+        // P2-01 (v1.6.3):
+        // 1) Even when a window results in Action==None (e.g. steady state), WindowConsumed MUST be true so monitor resets its local stats!
+        // 2) After scaling down 12 -> 9, while 12 workers are still finishing long jobs (actualActive=12 > target=9 or maxActive=12 > 9),
+        //    optimizer MUST NOT adopt that window as 9-worker performance!
+        var opt = new ThroughputAutoTurboOptimizer(
+            EncryptionOption.ExplicitFtps,
+            windowDuration: TimeSpan.FromSeconds(3),
+            stabilizationDelay: TimeSpan.Zero,
+            minRemainingJobsToProbe: 5);
+
+        var pInit = opt.ProposeWindowAdjustment(0.5, 0, 0, 12, 12, 32, false, 500, FileSizeBucket.Large);
+        Assert.True(pInit.WindowConsumed);
+
+        // First window establishes 12w baseline -> proposes RampUp -> we simulate manual steady check next
+        var pBase = opt.ProposeWindowAdjustment(4.0, (long)(42.0 * 1024 * 1024), 20, 12, 12, 32, false, 480, FileSizeBucket.Large, 12, 12.0, 12);
+        Assert.True(pBase.WindowConsumed);
+
+        // Next window with 12w still active when target was lowered to 9 -> MUST be rejected (Action==None, WindowConsumed==true)!
+        var pUnfinishedShrink = opt.ProposeWindowAdjustment(8.0, (long)(90.0 * 1024 * 1024), 45, currentTargetWorkers: 9, actualActiveWorkers: 12, effectiveSafetyCeiling: 32, hasConfirmedServerCap: false, remainingPendingJobs: 455, dominantBucket: FileSizeBucket.Large, windowMinActiveWorkers: 9, windowAvgActiveWorkers: 11.5, windowMaxActiveWorkers: 12);
+        Assert.Equal(AutoTurboSpeedAction.None, pUnfinishedShrink.Action);
+        Assert.True(pUnfinishedShrink.WindowConsumed);
+        Assert.Equal(12, opt.BestWorkers); // Still 12, NOT misattributed to 9!
+
+        // Monitor tracks WindowMaxActiveWorkers accurately and resets on resetAfterCapture=true
+        var mon = new TransferPerformanceMonitor("ExplicitFtps", "Upload", true, false, 50, 12, () => TimeSpan.FromSeconds(5));
+        mon.RecordActiveWorkersSample(12);
+        mon.RecordActiveWorkersSample(9);
+        var obs = mon.CaptureWindowObservation(9, resetAfterCapture: true);
+        Assert.Equal(12, obs.MaxActiveWorkers);
+        Assert.Equal(9, obs.MinActiveWorkers);
+        var obsAfterReset = mon.CaptureWindowObservation(9, resetAfterCapture: false);
+        Assert.Equal(9, obsAfterReset.MaxActiveWorkers);
+    }
+
+    [Fact]
+    public async Task ManagedWorkerPool_3StageProposalDoesNotLogOrMutateOptimizerStateWhenSafetyGateRejectsRampUp()
+    {
+        // P2-02 (v1.6.3):
+        // Optimizer proposes 5 -> 8 RampUp, but controller is in temporary backoff cooldown ->
+        // Safety gate rejects the change -> CommitProposalOutcome MUST NOT emit RampUp log and MUST keep PhaseState unchanged!
+        DateTime fakeNow = new DateTime(2026, 12, 15, 15, 0, 0, DateTimeKind.Utc);
+        var ctrl = new AutoTurboConcurrencyController(
+            EncryptionOption.ExplicitFtps, totalJobs: 50,
+            initialWorkersOverride: 6,
+            utcNowProvider: () => fakeNow,
+            throttleCoalesceWindowOverride: TimeSpan.FromSeconds(5));
+
+        // Trigger temporary congestion (6 -> 5) putting controller into 10s cooldown!
+        var tAdj = ctrl.RecordThrottleSignal(ConcurrencyErrorSeverity.TemporaryCongestion, activeWorkerCountHint: 6);
+        Assert.Equal(5, tAdj.NewLimit);
+        Assert.True(ctrl.IsInTemporaryBackoffCooldown);
+
+        var opt = new ThroughputAutoTurboOptimizer(
+            EncryptionOption.ExplicitFtps,
+            windowDuration: TimeSpan.FromSeconds(3),
+            stabilizationDelay: TimeSpan.Zero,
+            minRemainingJobsToProbe: 2);
+
+        // Prime initial timestamp & propose RampUp 5 -> 8
+        opt.ProposeWindowAdjustment(0.5, 0, 0, 5, 5, 32, false, 40, FileSizeBucket.Large);
+        var logs = new List<string>();
+        var ch = System.Threading.Channels.Channel.CreateUnbounded<int>();
+        ch.Writer.TryWrite(1);
+        ch.Writer.Complete();
+
+        await AutoTurboConcurrencyController.RunManagedWorkerPoolWithSlotAsync<int, object>(
+            jobReader: ch.Reader,
+            totalJobCount: 1,
+            fixedMaxWorkers: 5,
+            controller: ctrl,
+            waitIfGloballyThrottledAsync: null,
+            connectWorkerAsync: (_, _, _) => Task.FromResult(new WorkerConnectResult<object>(WorkerConnectOutcomeKind.Succeeded, new object())),
+            disposeClientAsync: (_, _) => ValueTask.CompletedTask,
+            processJobAsync: (_, slot, _, _) => Task.FromResult(new WorkerJobResult<object>(slot.Current, CompletedForRampUp: true, IsAuthFatal: false)),
+            onAuthFatal: null,
+            onSecurityRejected: null,
+            onRampUp: _ => logs.Add("UNEXPECTED_RAMP_UP"),
+            ct: CancellationToken.None,
+            initialStaggerMs: 0,
+            onEvaluateThroughputProposal: (curLim, actW, _) =>
+            {
+                var prop = opt.ProposeWindowAdjustment(4.5, 35L * 1024 * 1024, 15, curLim, curLim, ctrl.EffectiveCeiling, ctrl.HasLearnedCap, 40, FileSizeBucket.Large);
+                Assert.Equal(AutoTurboSpeedAction.RampUp, prop.Action);
+                return new ManagedThroughputProposal(
+                    HasAdjustmentRequest: prop.Action != AutoTurboSpeedAction.None,
+                    RequestedTargetWorkers: prop.ProposedTargetWorkers,
+                    RequiresLimitChange: prop.RequiresLimitChange,
+                    OnSafetyOutcome: (approved, appliedLim) =>
+                    {
+                        var dec = opt.CommitProposalOutcome(prop, approved, appliedLim);
+                        if (!string.IsNullOrWhiteSpace(dec.LogMessage) && !dec.IsDetailedLogOnly)
+                            logs.Add(dec.LogMessage);
+                    });
+            });
+
+        Assert.Equal(5, ctrl.CurrentLimit);
+        Assert.NotEqual(AutoTurboPhaseState.RampingUp, opt.PhaseState);
+        Assert.DoesNotContain(logs, l => l.Contains("自動加速") || l.Contains("UNEXPECTED_RAMP_UP"));
+    }
+
+    [Fact]
+    public async Task WorkerPoolRuntimeCounters_ExcludesReconnectingAndDisconnectingWorkersFromActiveAndProcessingCounts()
+    {
+        // P2-03 (v1.6.3):
+        // 1) During reconnecting (MarkReconnecting(wid, true)), ActiveWorkers & ProcessingWorkers drop to 0 while ReconnectingWorkers == 1!
+        // 2) During client dispose (MarkDisconnecting before DisposeCurrentAsync), ActiveWorkers & ProcessingWorkers are ALREADY 0
+        //    while DisconnectingWorkers == 1 and controller STILL holds the server connection slot!
+        var counters = new WorkerPoolRuntimeCounters();
+        var ctrl = new AutoTurboConcurrencyController(EncryptionOption.ExplicitFtps, totalJobs: 1, initialWorkersOverride: 1);
+        var ch = System.Threading.Channels.Channel.CreateUnbounded<int>();
+        ch.Writer.TryWrite(1);
+        ch.Writer.Complete();
+
+        int activeDuringJob = -1, procDuringJob = -1;
+        int activeDuringReconnect = -1, procDuringReconnect = -1, reconnDuringReconnect = -1;
+        int activeDuringDispose = -1, discDuringDispose = -1, ctrlSlotDuringDispose = -1;
+
+        await AutoTurboConcurrencyController.RunManagedWorkerPoolWithSlotAsync<int, object>(
+            jobReader: ch.Reader,
+            totalJobCount: 1,
+            fixedMaxWorkers: 1,
+            controller: ctrl,
+            waitIfGloballyThrottledAsync: null,
+            connectWorkerAsync: (_, _, _) => Task.FromResult(new WorkerConnectResult<object>(WorkerConnectOutcomeKind.Succeeded, new object())),
+            disposeClientAsync: async (_, tok) =>
+            {
+                activeDuringDispose = counters.ActiveWorkers;
+                discDuringDispose = counters.DisconnectingWorkers;
+                ctrlSlotDuringDispose = ctrl.InFlightWorkerCount;
+                await Task.Delay(5, tok);
+            },
+            processJobAsync: (wid, slot, _, _) =>
+            {
+                activeDuringJob = counters.ActiveWorkers;
+                procDuringJob = counters.ProcessingWorkers;
+
+                counters.MarkReconnecting(wid, true);
+                activeDuringReconnect = counters.ActiveWorkers;
+                procDuringReconnect = counters.ProcessingWorkers;
+                reconnDuringReconnect = counters.ReconnectingWorkers;
+
+                counters.MarkReconnecting(wid, false);
+                return Task.FromResult(new WorkerJobResult<object>(slot.Current, true, false));
+            },
+            onAuthFatal: null,
+            onSecurityRejected: null,
+            onRampUp: null,
+            ct: CancellationToken.None,
+            initialStaggerMs: 0,
+            runtimeCounters: counters);
+
+        Assert.Equal(1, activeDuringJob);
+        Assert.Equal(1, procDuringJob);
+        Assert.Equal(0, activeDuringReconnect);
+        Assert.Equal(0, procDuringReconnect);
+        Assert.Equal(1, reconnDuringReconnect);
+        Assert.Equal(0, activeDuringDispose);
+        Assert.Equal(1, discDuringDispose);
+        Assert.Equal(1, ctrlSlotDuringDispose);
+        Assert.Equal(0, counters.SlotHoldingWorkers);
+    }
+
+    [Fact]
+    public void TransferPerformanceReport_MatchesIdenticallyBetweenTextLogJsonCsvAndTransferResultMetadata()
+    {
+        // P2-05 & P2-06 (v1.6.3):
+        // Finalized report MUST NOT drift after JSON save; JSON metadata includes full phaseWallSeconds & workerSubPhaseSeconds;
+        // ScanErrorCount is reflected consistently in FailedFiles, text log, JSON, and CSV!
+        TimeSpan fakeElapsed = TimeSpan.FromSeconds(10);
+        var mon = new TransferPerformanceMonitor("ExplicitFtps", "Download", true, true, 100, 5, () => fakeElapsed);
+        mon.AddPriorPhaseDurations(new Dictionary<TransferPhaseKind, TimeSpan>
+        {
+            [TransferPhaseKind.RemoteScan] = TimeSpan.FromSeconds(2),
+            [TransferPhaseKind.JobBuild] = TimeSpan.FromSeconds(0.5)
+        });
+        mon.AddPhaseDuration(TransferPhaseKind.FileTransfer, TimeSpan.FromSeconds(10));
+        mon.AddWorkerSubPhaseDuration(TransferPhaseKind.ServerConnect, TimeSpan.FromSeconds(1.2));
+        mon.AddWorkerSubPhaseDuration(TransferPhaseKind.CommitAndSwap, TimeSpan.FromSeconds(0.8));
+        for (int i = 0; i < 90; i++) mon.RecordFileCompleted(64 * 1024);
+
+        var frozenReport = mon.BuildFinalReport(
+            finalTargetWorkers: 8,
+            optimalWorkersCandidate: 8,
+            completedOverride: 90,
+            skippedOverride: 0,
+            failedOverride: 0,
+            transferredBytesOverride: 90L * 64 * 1024,
+            maxActiveWorkersOverride: 8,
+            scanErrorCount: 10);
+
+        Assert.Equal(10, frozenReport.ScanErrorCount);
+        Assert.Equal(10, frozenReport.FailedFiles); // Transfer failed (0) + Scan errors (10) = 10!
+        Assert.Equal(TimeSpan.FromSeconds(12.5), frozenReport.TotalWallDuration);
+
+        var conn = new FtpConnectionInfo("example.com", 21, "u", "p", EncryptionOption.ExplicitFtps);
+        var bk = new UploadBackupSummary(true, _tempRoot, 90, 0, 90, 0, 0, false, false, false, null);
+        var tr = new TransferResult(90, 0, 10, false, false, new List<FailedTransferItem>(), bk, ScanErrorCount: 10, PerformanceReport: frozenReport);
+
+        string metaJson = FtpTransferEngine.BuildTransferResultMetadataJson(bk, tr, conn);
+        string textLog = frozenReport.FormatTextReport(LocalizationManager.T);
+        string reportJson = frozenReport.ToJson();
+        string reportCsv = frozenReport.ToCsv();
+
+        using var metaDoc = System.Text.Json.JsonDocument.Parse(metaJson);
+        using var repDoc = System.Text.Json.JsonDocument.Parse(reportJson);
+
+        Assert.Equal(
+            repDoc.RootElement.GetProperty("totalWallSeconds").GetDouble(),
+            metaDoc.RootElement.GetProperty("performanceTotalSeconds").GetDouble());
+        Assert.Equal(
+            repDoc.RootElement.GetProperty("averageMBps").GetDouble(),
+            metaDoc.RootElement.GetProperty("performanceAverageMBps").GetDouble());
+        Assert.Equal(10, metaDoc.RootElement.GetProperty("performanceScanErrorCount").GetInt32());
+        Assert.Equal(2.0, metaDoc.RootElement.GetProperty("performancePhaseWallSeconds").GetProperty("RemoteScan").GetDouble());
+        Assert.Equal(1.2, metaDoc.RootElement.GetProperty("performanceWorkerSubPhaseSeconds").GetProperty("ServerConnect").GetDouble());
+        Assert.Contains("12.50s", textLog);
+        Assert.Contains("10", textLog);
+        Assert.Contains(",10,", reportCsv);
+    }
+
+    [Fact]
+    public void BuildScanCanceledPerformanceReport_GeneratesFreshReportWithScanDurationAndCounts()
+    {
+        // P2-06 (v1.6.3): Canceling during LocalScan or RemoteScan produces a valid fresh PerformanceReport!
+        var conn = new FtpConnectionInfo("example.com", 22, "u", "p", EncryptionOption.Sftp);
+        var prior = new Dictionary<TransferPhaseKind, TimeSpan>
+        {
+            [TransferPhaseKind.LocalScan] = TimeSpan.FromSeconds(3.2)
+        };
+        var rep = FtpTransferEngine.BuildScanCanceledPerformanceReport(conn, "Upload", enableAutoTurbo: true, prior, scanErrorCount: 2, canceledCount: 45);
+        Assert.Equal(TimeSpan.FromSeconds(3.2), rep.TotalWallDuration);
+        Assert.Equal(2, rep.ScanErrorCount);
+        Assert.Equal(2, rep.FailedFiles);
+        Assert.Equal(45, rep.CanceledFiles);
+        Assert.Equal(0, rep.CompletedFiles);
+        Assert.Equal(TimeSpan.FromSeconds(3.2), rep.PhaseWallDurations[TransferPhaseKind.LocalScan]);
+    }
+
+    [Fact]
+    public async Task TransferBenchmarkHarness_ExecutesRealOptimizerConcurrencyTransitionsAndRealDiskTempFileSha256()
+    {
+        // P2-07 (v1.6.3): Verify benchmark harness actually executes Auto-Turbo 2.0 transitions (OptimizerDecisionsCount >= 1,
+        // RampUpCount >= 1) AND performs real disk temp-file write + atomic rename + SHA-256 verification!
+        string benchDir = Path.Combine(_tempRoot, "v163_bench_disk_verify");
+        var spec = new BenchmarkScenarioSpec(
+            Name: "AutoTurbo2TransitionsAndDiskSha256",
+            Protocol: EncryptionOption.ExplicitFtps,
+            FileCount: 120,
+            FileSizeBytes: 32768,
+            SimulatedOptimalConcurrency: 8,
+            SimulatedServerLimit: 16,
+            BaseLatencyMs: 6,
+            VerifyPayloadSha256: true,
+            EvaluationWindowMs: 20,
+            VerifyRealTempFileRoundTrip: true,
+            TempVerificationDirectory: benchDir);
+
+        var res = await TransferBenchmarkHarness.RunControlledPoolBenchmarkAsync(spec, enableAutoTurbo: true, fixedWorkers: 5);
+        Assert.True(res.IsSimulatedBenchmark);
+        Assert.True(res.UsedAutoTurbo2Optimizer);
+        Assert.True(res.RealDiskFileSha256Verified);
+        Assert.False(res.SimulatedBufferSha256Verified);
+        Assert.True(res.IntegrityVerified);
+        Assert.Equal(120, res.CompletedFiles);
+        Assert.Equal(0, res.FailedFiles);
+        Assert.True(res.OptimizerDecisionsCount >= 1, $"Expected >= 1 Auto-Turbo 2.0 decision, got {res.OptimizerDecisionsCount}");
+        Assert.True(res.RampUpCount >= 1, $"Expected >= 1 RampUp transition, got {res.RampUpCount}");
+        Assert.NotNull(res.ConcurrencyHistory);
+        Assert.True(res.ConcurrencyHistory!.Count >= 2, $"Expected actual concurrency changes, history=[{string.Join(",", res.ConcurrencyHistory)}]");
+    }
 }
 

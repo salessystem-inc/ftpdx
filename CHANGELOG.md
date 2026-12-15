@@ -1,3 +1,23 @@
+## [v1.6.3] - 2026-12-15 (v1.6.2 徹底レビュー P2 全 7 件の完全修正: 3 段階並列数調整［提案→安全判定→確定］・厳密状態別ワーカー計測・バックアップ長時間進捗評価・性能レポート全出力完全一致・探索キャンセル/失敗統合・本番 Auto-Turbo 2.0＋実ディスク検証ベンチマーク)
+
+### Fixed & Hardened (P2: 全 7 件完了 — 3 領域の整合性を完全確立)
+- **【P2-01】評価区間とローカル集計区間の完全同期＆縮退完了前ウィンドウの除外 (`TransferPerformanceMonitor.cs`, `FtpTransferEngine.cs`)**:
+  - `ThroughputAdjustmentProposal.WindowConsumed` を新設し、調整なし (`Action == None`) や安定化待機を含めウィンドウ消費時は必ずモニターの区間サイズ構成・実稼働並列数集計を同期リセット。
+  - `PerformanceWindowObservation` に `MaxActiveWorkers` を追加し、12→9 並列への減速直後に 12 ワーカーが残存稼働中のウィンドウを 9 並列性能として誤学習しない上限検証を追加。
+- **【P2-02】3 段階プロトコル（提案 → 安全判定 → 確定）による状態・ログ・実並列数の完全一致 (`TransferPerformanceMonitor.cs`, `TransferPerformanceEngine.cs`, `FtpTransferEngine.cs`)**:
+  - `ProposeWindowAdjustment()` → `controller.TryApplyThroughputAdjustment()` → `CommitProposalOutcome()` の 3 段階へ分離。安全制御（`SafetyEpoch`・クールダウン・グローバル待機）で変更が拒否された場合、最適化エンジンの状態遷移や自動加速ログを一切発生させない構造へ刷新。
+- **【P2-03】再接続中・縮退切断中ワーカーを実稼働数から厳密分離 (`TransferPerformanceEngine.cs`, `FtpTransferEngine.cs`)**:
+  - `WorkerPoolRuntimeCounters` をワーカー ID ベースの厳密状態集合（`ConnectingWorkers` / `ActiveWorkers` / `ProcessingWorkers` / `ReconnectingWorkers` / `DisconnectingWorkers`）へ刷新。再接続中およびクライアント切断処理開始直後に実稼働数から即時除外（サーバー接続枠は切断完了まで保持）。
+- **【P2-04】事前バックアップへのライブ進捗コールバック・定期 Auto-Turbo 2.0 評価・再試行/再接続/待機計測の完全統合 (`FtpTransferEngine.cs`)**:
+  - `BackupExistingRemoteFilesBeforeUploadAsync()` の `DownloadFileAsync` へ `SyncProgress<FtpProgress>` を接続し、大容量バックアップ中も約 1 秒間隔で Auto-Turbo 2.0 定期評価を実行。`WaitBackupGlobalThrottleTrackedAsync`・`onRetryAttempt`・`onReconnectAttempt`・`MarkReconnecting`・`CommitAndSwap` 計測も通常転送と完全統一。
+- **【P2-05】性能レポート確定時点の凍結による JSON / CSV / 画面ログの完全一致＋全工程内訳の JSON 保存 (`FtpTransferEngine.cs`, `TransferPerformanceMonitor.cs`)**:
+  - `FinalizeUploadPostTransferAsync()` で `BackupReconciliation` 完了後にレポートを凍結し、`transfer_result.json` 保存後に総所要時間を事後改変しないよう修正。`BuildTransferResultMetadataJson()` へ `performancePhaseWallSeconds`・`performanceWorkerSubPhaseSeconds`・`performanceScanErrorCount`・`performanceCanceledFiles` を完全記録。
+- **【P2-06】探索キャンセル・探索失敗・フォルダ事前作成キャンセルの性能レポート統合 (`FtpTransferEngine.cs`, `TransferPerformanceMonitor.cs`)**:
+  - `BuildScanCanceledPerformanceReport()` および `TransferPerformanceReport.ScanErrorCount` / `WithScanErrors()` を新設。ローカル探索・リモート探索・不明対象・フォルダ事前作成キャンセルの全経路で当該転送のレポートを生成して `LastTransferPerformanceReport` を更新し、探索エラー件数もレポートへ一貫反映。
+- **【P2-07】ベンチマークハーネスの 3 段階 Auto-Turbo 2.0 遷移追跡＆実ディスク一時ファイル保存 SHA-256 検証 (`TransferPerformanceMonitor.cs`)**:
+  - `BenchmarkRunMetrics` に `RampUpCount` / `StepDownCount` / `FinalTargetWorkers` / `ConcurrencyHistory` / `SimulatedBufferSha256Verified` / `RealDiskFileSha256Verified` を追加し、模擬メモリ比較と実ディスク一時ファイル＋原子リネーム＋SHA-256 検証を明確に区別。
+- **【自動回帰テスト拡充】P2 全 7 件（無調整区間リセット＆縮退未完了除外・安全拒否時の無ログ/状態不変・再接続中＆切断中の実稼働数 0・JSON/CSV/ログ完全一致＆探索エラー統合・探索キャンセルレポート・実 Auto-Turbo 2.0 遷移＆実ディスク SHA-256 検証）の 6 件の `[Fact]` テストを追加（計 677 実行ケース：3 OS Core 640 ケース ＋ Windows 37 ケース）**。
+
 ## [v1.6.2] - 2026-12-15 (v1.6.1 徹底レビュー P2 全 7 件の完全修正: Auto-Turbo 2.0 双方向探索・区間ローカル計測・SafetyEpoch 競合根絶・事前バックアップ Auto-Turbo 2.0 対応・全 11 工程計測＆ログ/保存完全一致・実稼働数＆キャンセル廃棄量分離・本番 Auto-Turbo 2.0 ベンチマーク直結)
 
 ### Fixed & Hardened (P2: 全 7 件完了)
