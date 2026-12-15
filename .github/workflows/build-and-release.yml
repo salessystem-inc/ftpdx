@@ -264,7 +264,25 @@ jobs:
 
             ln -s /Applications "${STAGE_DIR}/Applications"
             DMG_PATH="./release-assets/FTPDX-macos-${ARCH}.dmg"
-            hdiutil create -volname "FTPDX" -srcfolder "${STAGE_DIR}" -ov -format UDZO "${DMG_PATH}"
+            DMG_CREATED=0
+            for ATTEMPT in 1 2 3 4 5; do
+              rm -f "${DMG_PATH}"
+              if hdiutil create -volname "FTPDX" -srcfolder "${STAGE_DIR}" -ov -format UDZO "${DMG_PATH}"; then
+                DMG_CREATED=1
+                break
+              fi
+              echo "hdiutil create failed on attempt ${ATTEMPT}/5 (transient Resource busy); retrying after backoff..."
+              for STALE_VOL in /Volumes/FTPDX*; do
+                if [[ -d "${STALE_VOL}" ]]; then
+                  hdiutil detach "${STALE_VOL}" -force || true
+                fi
+              done
+              sleep $((ATTEMPT * 4))
+            done
+            if [[ "${DMG_CREATED}" -ne 1 ]]; then
+              echo "::error::Failed to create ${DMG_PATH} after 5 attempts."
+              exit 1
+            fi
             test -s "${DMG_PATH}"
           done
 
@@ -724,7 +742,25 @@ jobs:
 
             ln -s /Applications "${STAGE_DIR}/Applications"
             DMG_PATH="./release-assets/FTPDX-macos-${ARCH}.dmg"
-            hdiutil create -volname "FTPDX" -srcfolder "${STAGE_DIR}" -ov -format UDZO "${DMG_PATH}"
+            DMG_CREATED=0
+            for ATTEMPT in 1 2 3 4 5; do
+              rm -f "${DMG_PATH}"
+              if hdiutil create -volname "FTPDX" -srcfolder "${STAGE_DIR}" -ov -format UDZO "${DMG_PATH}"; then
+                DMG_CREATED=1
+                break
+              fi
+              echo "hdiutil create failed on attempt ${ATTEMPT}/5 (transient Resource busy); retrying after backoff..."
+              for STALE_VOL in /Volumes/FTPDX*; do
+                if [[ -d "${STALE_VOL}" ]]; then
+                  hdiutil detach "${STALE_VOL}" -force || true
+                fi
+              done
+              sleep $((ATTEMPT * 4))
+            done
+            if [[ "${DMG_CREATED}" -ne 1 ]]; then
+              echo "::error::Failed to create ${DMG_PATH} after 5 attempts."
+              exit 1
+            fi
             test -s "${DMG_PATH}"
 
             if [[ "${MAC_SIGN_MODE}" == "signed_notarized" ]]; then
