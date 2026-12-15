@@ -17622,6 +17622,28 @@ public sealed class PlatformServicesTests : IDisposable
                                 break;
                         }
                         string reqText = System.Text.Encoding.ASCII.GetString(headerBuf.ToArray());
+                        // Drain HTTP request body (Content-Length) before responding & closing socket so Winsock never sends TCP RST
+                        int reqBodyLen = 0;
+                        foreach (string hLine in reqText.Split("\r\n"))
+                        {
+                            if (hLine.StartsWith("Content-Length:", StringComparison.OrdinalIgnoreCase) &&
+                                int.TryParse(hLine["Content-Length:".Length..].Trim(), out int parsedCl) && parsedCl > 0)
+                            {
+                                reqBodyLen = parsedCl;
+                                break;
+                            }
+                        }
+                        if (reqBodyLen > 0)
+                        {
+                            var drainBuf = new byte[Math.Min(reqBodyLen, 4096)];
+                            int rem = reqBodyLen;
+                            while (rem > 0)
+                            {
+                                int dr = await ns.ReadAsync(drainBuf, 0, Math.Min(rem, drainBuf.Length), serverCts.Token);
+                                if (dr <= 0) break;
+                                rem -= dr;
+                            }
+                        }
                         string firstLine = reqText.Split("\r\n")[0];
                         bool hasGzipAccept = reqText.Contains("Accept-Encoding:", StringComparison.OrdinalIgnoreCase) &&
                                              reqText.Contains("gzip", StringComparison.OrdinalIgnoreCase);
@@ -17676,6 +17698,7 @@ public sealed class PlatformServicesTests : IDisposable
                         if (body.Length > 0)
                             await ns.WriteAsync(body, 0, body.Length, serverCts.Token);
                         await ns.FlushAsync(serverCts.Token);
+                        try { tcp.Client.Shutdown(System.Net.Sockets.SocketShutdown.Send); } catch { }
                     }
                 }, serverCts.Token);
             }
@@ -17992,6 +18015,28 @@ public sealed class PlatformServicesTests : IDisposable
                                 break;
                         }
                         string reqText = System.Text.Encoding.ASCII.GetString(headerBuf.ToArray());
+                        // Drain HTTP request body (Content-Length) before responding & closing socket so Winsock never sends TCP RST
+                        int reqBodyLen = 0;
+                        foreach (string hLine in reqText.Split("\r\n"))
+                        {
+                            if (hLine.StartsWith("Content-Length:", StringComparison.OrdinalIgnoreCase) &&
+                                int.TryParse(hLine["Content-Length:".Length..].Trim(), out int parsedCl) && parsedCl > 0)
+                            {
+                                reqBodyLen = parsedCl;
+                                break;
+                            }
+                        }
+                        if (reqBodyLen > 0)
+                        {
+                            var drainBuf = new byte[Math.Min(reqBodyLen, 4096)];
+                            int rem = reqBodyLen;
+                            while (rem > 0)
+                            {
+                                int dr = await ns.ReadAsync(drainBuf, 0, Math.Min(rem, drainBuf.Length), serverCts.Token);
+                                if (dr <= 0) break;
+                                rem -= dr;
+                            }
+                        }
                         string firstLine = reqText.Split("\r\n")[0];
                         bool acceptsDeflate = reqText.Contains("Accept-Encoding:", StringComparison.OrdinalIgnoreCase) &&
                                               reqText.Contains("deflate", StringComparison.OrdinalIgnoreCase);
@@ -18043,6 +18088,7 @@ public sealed class PlatformServicesTests : IDisposable
                         await ns.WriteAsync(headBytes, 0, headBytes.Length, serverCts.Token);
                         if (body.Length > 0) await ns.WriteAsync(body, 0, body.Length, serverCts.Token);
                         await ns.FlushAsync(serverCts.Token);
+                        try { tcp.Client.Shutdown(System.Net.Sockets.SocketShutdown.Send); } catch { }
                     }
                 }, serverCts.Token);
             }
