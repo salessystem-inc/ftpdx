@@ -663,24 +663,35 @@ internal static class HttpStreamTransferHelper
         CancellationToken ct,
         TimeSpan? idleReadTimeoutOverride = null,
         bool allowTransparentDecompression = false,
-        Action<string, long, long>? onCompressionStatsObserved = null)
+        Action<string, long, long>? onCompressionStatsObserved = null,
+        long expectedPlaintextSize = -1)
     {
         TimeSpan idleTimeout = idleReadTimeoutOverride is { } ov && ov > TimeSpan.Zero ? ov : EffectiveIdleReadTimeout;
 
-        // P2-07 (v1.7.1): 圧縮対象ファイルへの GET であり、かつ実際のレスポンス Content-Encoding が gzip/deflate の場合のみ透過展開する。
-        // 非圧縮対象 (.gz/.zip 等) には Accept-Encoding も透過展開も一切適用せず、生バイト列を 100% そのまま保存する。
+        // P2-07 (v1.7.1) & P2-06 (v1.7.3):
+        // ・圧縮対象ファイルへの GET であり、かつ実際のレスポンス Content-Encoding が gzip / deflate の場合のみ透過展開する。
+        // ・サポート外のエンコーディング (br/zstd/複数値等) が返された場合は未展開の圧縮表現を元ファイルとして保存しないよう例外送出する。
         string detectedEncoding = "none";
-        if (allowTransparentDecompression && response.Content.Headers.ContentEncoding.Count == 1)
+        if (allowTransparentDecompression && response.Content.Headers.ContentEncoding.Count > 0)
         {
+            if (response.Content.Headers.ContentEncoding.Count > 1)
+            {
+                throw new InvalidDataException($"多重 HTTP Content-Encoding は安全のため自動展開の対象外です ({string.Join(",", response.Content.Headers.ContentEncoding)}): {remotePath}");
+            }
             string enc = response.Content.Headers.ContentEncoding.First().Trim().ToLowerInvariant();
             if (enc is "gzip" or "deflate")
             {
                 detectedEncoding = enc;
             }
+            else if (!string.IsNullOrEmpty(enc) && enc != "identity")
+            {
+                throw new InvalidDataException($"未対応の HTTP Content-Encoding ({enc}) のため展開せずにフォールバックします: {remotePath}");
+            }
         }
         bool decompressNow = detectedEncoding is "gzip" or "deflate";
-        // 圧縮応答時の Content-Length は圧縮後サイズのため、元ファイル基準の進捗計算が 100% 超過しないよう -1 (未知) 扱いとする
-        long totalLen = decompressNow ? -1 : (response.Content.Headers.ContentLength ?? -1);
+        long wireContentLength = response.Content.Headers.ContentLength ?? -1;
+        // 圧縮応答時の HTTP Content-Length は圧縮後サイズのため、元ファイル基準の進捗計算には既知の元ファイルサイズを用いる
+        long totalLen = decompressNow ? expectedPlaintextSize : (wireContentLength >= 0 ? wireContentLength : expectedPlaintextSize);
 
         Stream rawNetStream;
         using (var streamCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
@@ -727,6 +738,18 @@ internal static class HttpStreamTransferHelper
             {
                 await readStream.DisposeAsync();
             }
+        }
+
+        // P2-06 (v1.7.3): 圧縮通信時の受信ワイヤーサイズと、展開後の元ファイルサイズの双方を独立検証
+        if (decompressNow && wireContentLength >= 0 && countingWireStream.BytesRead != wireContentLength)
+        {
+            throw new IOException(
+                $"{protocolLabel} 圧縮レスポンスの受信サイズが HTTP Content-Length と一致しません ({remotePath}, 受信: {countingWireStream.BytesRead:N0} B / 期待値: {wireContentLength:N0} B)。");
+        }
+        if (expectedPlaintextSize >= 0 && plaintextBytes != expectedPlaintextSize)
+        {
+            throw new IOException(
+                $"{protocolLabel} ダウンロード後のファイルサイズが元ファイルサイズと一致しません ({remotePath}, 保存: {plaintextBytes:N0} B / 元サイズ: {expectedPlaintextSize:N0} B)。");
         }
 
         // P2-03 (v1.7.2): 圧縮対象・非圧縮対象にかかわらずすべての実ダウンロードを通知し、混在転送の学習漏れを根絶
@@ -4265,7 +4288,7 @@ internal sealed class WebDavRemoteStorageClient : IRemoteStorageClient
     private HttpRequestMessage CreateRequest(HttpMethod method, Uri uri)
     {
         var req = new HttpRequestMessage(method, uri);
-        req.Headers.UserAgent.ParseAdd("FTPDX/1.7.2");
+        req.Headers.UserAgent.ParseAdd("FTPDX/1.7.3");
         if (_sendPreemptiveBasicAuth && (!string.IsNullOrEmpty(_info.User) || !string.IsNullOrEmpty(_info.Password)))
         {
             string rawCreds = $"{_info.User ?? ""}:{_info.Password ?? ""}";
@@ -4696,9 +4719,21 @@ internal sealed class WebDavRemoteStorageClient : IRemoteStorageClient
         return FtpStatus.Success;
     }
 
-    public async Task<FtpStatus> DownloadFileAsync(
+    public Task<FtpStatus> DownloadFileAsync(
         string localPath,
         string remotePath,
+        IProgress<FtpProgress>? progress,
+        CancellationToken ct)
+        => DownloadFileCoreAsync(localPath, remotePath, expectedPlaintextSize: -1, progress, ct);
+
+    /// <summary>
+    /// P2-06 (v1.7.3): 既知の元ファイルサイズ（および未知かつ圧縮有効時の PROPFIND getcontentlength）を用いて、
+    /// HTTP 圧縮展開後の保存バイト列の完全性を厳密検証する WebDAV ダウンロード。
+    /// </summary>
+    public async Task<FtpStatus> DownloadFileCoreAsync(
+        string localPath,
+        string remotePath,
+        long expectedPlaintextSize,
         IProgress<FtpProgress>? progress,
         CancellationToken ct)
     {
@@ -4706,7 +4741,6 @@ internal sealed class WebDavRemoteStorageClient : IRemoteStorageClient
         string exact = FtpTransferEngine.ValidateExactRemotePath(remotePath);
         Uri uri = BuildWebDavUri(_info.Host, _info.Port, _useHttps, _basePath, exact, trailingSlash: false);
 
-        // P2-08 (v1.7.2): ランタイム性能ガードで圧縮解除された場合、既存 WebDAV クライアントでも次ファイルから即座に通常 GET へ移行
         bool compressionAllowedNow = IsDownloadCompressionCurrentlyAllowed();
         if (!compressionAllowedNow && _preferDownloadCompression && !_localCompressionFallbackTriggered &&
             Interlocked.Exchange(ref _appliedStandardSwitchNotified, 1) == 0)
@@ -4715,6 +4749,17 @@ internal sealed class WebDavRemoteStorageClient : IRemoteStorageClient
         }
 
         bool requestFileCompression = compressionAllowedNow && TransferCompressionPolicy.IsLikelyCompressiblePath(exact);
+        long resolvedExpectedSize = expectedPlaintextSize;
+        if (resolvedExpectedSize < 0 && requestFileCompression)
+        {
+            try
+            {
+                long probed = await VerifyFileKindAndSizeAsync("/", exact, isManagedInternalTempFile: false, ct);
+                if (probed >= 0) resolvedExpectedSize = probed;
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+            catch { }
+        }
 
         for (int attempt = 0; attempt < 2; attempt++)
         {
@@ -4755,12 +4800,12 @@ internal sealed class WebDavRemoteStorageClient : IRemoteStorageClient
                             _onDownloadCompressionObserved?.Invoke(enc, wireBytes, plainBytes);
                         }
                         _onDownloadCompressionObservedDetailed?.Invoke(enc, wireBytes, plainBytes, useCompThisPass);
-                    });
+                    },
+                    expectedPlaintextSize: resolvedExpectedSize);
                 return FtpStatus.Success;
             }
             catch (InvalidDataException compEx) when (useCompThisPass && attempt == 0)
             {
-                // P2-02 (v1.7.2): gzip / deflate 展開エラー時は不完全な出力を削除し、非圧縮 GET で安全にフォールバック取得
                 try { if (File.Exists(localPath)) File.Delete(localPath); } catch { }
                 _localCompressionFallbackTriggered = true;
                 _onCompressionFallback?.Invoke($"WebDAV 圧縮レスポンス展開失敗のため通常転送へ安全フォールバック ({compEx.Message})");
@@ -5323,7 +5368,7 @@ internal sealed class S3RemoteStorageClient : IRemoteStorageClient
         var http = _http ?? throw new IOException("Amazon S3 に接続されていません。");
         var (uri, canonicalPath) = BuildS3RequestTarget(_endpointHost, _info.Port, _useHttps, bucket, key, _info.S3ForcePathStyle, queryParams);
         using var req = new HttpRequestMessage(method, uri);
-        req.Headers.UserAgent.ParseAdd("FTPDX/1.7.2");
+        req.Headers.UserAgent.ParseAdd("FTPDX/1.7.3");
         if (content != null) req.Content = content;
 
         S3SigV4Signer.SignRequest(
@@ -5924,7 +5969,7 @@ internal sealed class S3RemoteStorageClient : IRemoteStorageClient
             async (content, tok) =>
             {
                 using var req = new HttpRequestMessage(HttpMethod.Put, uri);
-                req.Headers.UserAgent.ParseAdd("FTPDX/1.7.2");
+                req.Headers.UserAgent.ParseAdd("FTPDX/1.7.3");
                 req.Content = content;
                 S3SigV4Signer.SignRequest(
                     req,

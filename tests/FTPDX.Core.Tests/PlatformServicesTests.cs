@@ -18186,5 +18186,264 @@ public sealed class PlatformServicesTests : IDisposable
         Assert.True(rep.CompressionTelemetry.CompressionApplied);
         Assert.Equal("zlib@openssh.com", rep.CompressionTelemetry.Algorithm);
     }
+
+    [Fact]
+    public async Task ManagedWorkerPool_RoutesSftpCompressionDisableReconnectThroughUnifiedRetryAndPoolCounters()
+    {
+        // P2-01 & P2-08 (v1.7.3):
+        // End-to-end worker-pool integration test verifying that when compression is disabled mid-batch,
+        // existing compressed workers switch to standard connections through ExecuteWithRetryDetailedAsync's
+        // unified reconnect pipeline (PoolCounters.MarkReconnecting, AutoTurboController.MarkWorkerReconnecting,
+        // waitIfGloballyThrottledAsync, and AppliedStandardSwitchCount) at a safe file boundary!
+        await using var engine = new FtpTransferEngine();
+        var counters = new WorkerPoolRuntimeCounters();
+        var ctrl = new AutoTurboConcurrencyController(EncryptionOption.Sftp, totalJobs: 4, initialWorkersOverride: 1);
+        var dec = new TransferCompressionDecision(true, true, TransferCompressionStatus.NegotiatedActive, "zlib@openssh.com", "test", 0.9, 1024 * 1024);
+        var tracker = new TransferCompressionRuntimeTracker(
+            dec, EncryptionOption.Sftp, "Upload", "sftp://pool-switch:22|u",
+            uncompressedBaselineMBps: 20.0,
+            uncompressedBaselineBucket: FileSizeBucket.Large,
+            uncompressedBaselineWorkers: 1,
+            defaultBucket: FileSizeBucket.Large);
+
+        var ch = System.Threading.Channels.Channel.CreateUnbounded<int>();
+        ch.Writer.TryWrite(1);
+        ch.Writer.TryWrite(2);
+        ch.Writer.Complete();
+
+        bool currentCompressed = true;
+        int reconnectCount = 0;
+        int throttleWaitChecks = 0;
+        int reconnectingSeenDuringSwitch = 0;
+        var executedOnCompressed = new List<bool>();
+
+        await AutoTurboConcurrencyController.RunManagedWorkerPoolWithSlotAsync<int, string>(
+            jobReader: ch.Reader,
+            totalJobCount: 2,
+            fixedMaxWorkers: 1,
+            controller: ctrl,
+            waitIfGloballyThrottledAsync: null,
+            connectWorkerAsync: (wid, _, _) =>
+            {
+                tracker.ObserveSftpConnectionNegotiated(compressionWasRequested: true, isCompressionActive: true, "zlib@openssh.com", wid);
+                return Task.FromResult(new WorkerConnectResult<string>(WorkerConnectOutcomeKind.Succeeded, "CONN_COMP"));
+            },
+            disposeClientAsync: (_, _) => ValueTask.CompletedTask,
+            processJobAsync: async (wid, slot, jobId, tok) =>
+            {
+                var res = await engine.ExecuteWithRetryDetailedAsync(
+                    action: _ =>
+                    {
+                        executedOnCompressed.Add(currentCompressed);
+                        if (jobId == 1)
+                        {
+                            // 2 consecutive degraded windows (5 MB/s < 20 MB/s * 0.85) trigger runtime compression disable!
+                            Assert.False(tracker.EvaluateMeasuredPerformance(10.0, 5.0, AutoTurboPhaseState.Optimized, out _, FileSizeBucket.Large, 1));
+                            Assert.True(tracker.EvaluateMeasuredPerformance(15.0, 5.0, AutoTurboPhaseState.Optimized, out _, FileSizeBucket.Large, 1));
+                        }
+                        return Task.CompletedTask;
+                    },
+                    reconnect: _ =>
+                    {
+                        Interlocked.Increment(ref reconnectCount);
+                        if (counters.ReconnectingWorkers == 1 && ctrl.ReconnectingWorkerCount == 1)
+                        {
+                            Interlocked.Increment(ref reconnectingSeenDuringSwitch);
+                        }
+                        currentCompressed = false;
+                        slot.Replace("CONN_PLAIN");
+                        tracker.ObserveSftpConnectionNegotiated(compressionWasRequested: false, isCompressionActive: false, "none", wid);
+                        return Task.CompletedTask;
+                    },
+                    targetName: $"job_{jobId}",
+                    log: _ => { },
+                    ct: tok,
+                    onReconnectStateChanged: isRec =>
+                    {
+                        counters.MarkReconnecting(wid, isRec);
+                        if (isRec) ctrl.MarkWorkerReconnecting(wid);
+                        else ctrl.MarkWorkerConnected(wid);
+                    },
+                    waitIfGloballyThrottledAsync: _ =>
+                    {
+                        Interlocked.Increment(ref throttleWaitChecks);
+                        return Task.CompletedTask;
+                    },
+                    shouldAbortReconnectForLimit: () => ctrl.TryRetireIfExcessWorker(wid),
+                    isClientConnected: () => true,
+                    shouldReconnectForModeSwitch: () => currentCompressed && !tracker.ShouldUseCompressionForNewConnection(),
+                    onModeSwitchReconnectCompleted: () => tracker.RecordAppliedStandardSwitch(wid));
+
+                return new WorkerJobResult<string>(slot.Current, CompletedForRampUp: res.Success, IsAuthFatal: false);
+            },
+            onAuthFatal: null,
+            onSecurityRejected: null,
+            onRampUp: null,
+            ct: CancellationToken.None,
+            initialStaggerMs: 0,
+            runtimeCounters: counters);
+
+        Assert.Equal(new[] { true, false }, executedOnCompressed);
+        Assert.Equal(1, reconnectCount);
+        Assert.Equal(1, reconnectingSeenDuringSwitch);
+        Assert.True(throttleWaitChecks >= 1);
+        Assert.Equal(1, tracker.DisableDecisionCount);
+        Assert.Equal(1, tracker.AppliedStandardSwitchCount);
+        Assert.Equal(0, tracker.ActiveCompressedWorkers);
+    }
+
+    [Fact]
+    public void SiteCompressionCapabilityCache_PreventsCrossConcurrencyMiscomparisonAndEvaluatesSmallFilesByFilesPerSec()
+    {
+        // P2-02 (v1.7.3):
+        DateTime fakeNow = new DateTime(2026, 12, 15, 18, 0, 0, DateTimeKind.Utc);
+        var cache = new SiteCompressionCapabilityCache(TimeSpan.FromMinutes(30), () => fakeNow);
+        string site = "sftp://worker-match:22|u";
+
+        cache.RecordMeasuredThroughput(site, EncryptionOption.Sftp, "Upload", FileSizeBucket.Small, compressionActive: false, measuredMBps: 0.40, measuredFilesPerSec: 20.0, workers: 12);
+
+        Assert.False(cache.TryGetComparableUncompressedBaseline(site, EncryptionOption.Sftp, "Upload", FileSizeBucket.Small, targetWorkers: 5, out _));
+
+        Assert.True(cache.TryGetComparableUncompressedBaseline(site, EncryptionOption.Sftp, "Upload", FileSizeBucket.Small, targetWorkers: 12, out var base12));
+        Assert.Equal(12, base12.Workers);
+        Assert.Equal(20.0, base12.FilesPerSec);
+
+        cache.RecordMeasuredThroughput(site, EncryptionOption.Sftp, "Upload", FileSizeBucket.Small, compressionActive: true, measuredMBps: 0.50, measuredFilesPerSec: 10.0, workers: 12);
+        Assert.True(cache.ShouldAvoidCompression(site, EncryptionOption.Sftp, out _, direction: "Upload", bucket: FileSizeBucket.Small, targetWorkers: 12));
+        Assert.False(cache.ShouldAvoidCompression(site, EncryptionOption.Sftp, out _, direction: "Upload", bucket: FileSizeBucket.Small, targetWorkers: 5));
+
+        fakeNow = fakeNow.AddMinutes(31);
+        Assert.False(cache.ShouldAvoidCompression(site, EncryptionOption.Sftp, out _, direction: "Upload", bucket: FileSizeBucket.Small, targetWorkers: 12));
+    }
+
+    [Fact]
+    public void TransferCompressionRuntimeTracker_PersistsManualModeLearningAndResetsDegradationStreakOnSkippedOrShiftedWindows()
+    {
+        // P2-03 & P2-04 (v1.7.3):
+        var cache = new SiteCompressionCapabilityCache();
+        string site = "sftp://manual-learn:22|u";
+
+        var decOff = new TransferCompressionDecision(false, false, TransferCompressionStatus.Disabled, "none", "OFF", 0, 0);
+        var uncompTracker = new TransferCompressionRuntimeTracker(decOff, EncryptionOption.Sftp, "Upload", site, cache, defaultBucket: FileSizeBucket.Large);
+        uncompTracker.EvaluateMeasuredPerformance(5.0, 22.0, AutoTurboPhaseState.Manual, out _, FileSizeBucket.Large, 6, windowWasSustained: true, measuredWindowFilesPerSec: 10.0, windowDurationSec: 5.0);
+        uncompTracker.RecordFinalThroughputForLearning(FileSizeBucket.Large, 22.0, 10.0, 6);
+        Assert.True(cache.TryGetComparableUncompressedBaseline(site, EncryptionOption.Sftp, "Upload", FileSizeBucket.Large, 6, out var savedUncomp));
+        Assert.Equal(22.0, savedUncomp.MBps);
+        Assert.Equal(6, savedUncomp.Workers);
+
+        var decOn = new TransferCompressionDecision(true, true, TransferCompressionStatus.NegotiatedActive, "zlib@openssh.com", "test", 0.9, 10 * 1024 * 1024);
+        var compTracker = new TransferCompressionRuntimeTracker(
+            decOn, EncryptionOption.Sftp, "Upload", site, cache,
+            uncompressedBaselineMBps: savedUncomp.MBps,
+            uncompressedBaselineBucket: FileSizeBucket.Large,
+            uncompressedBaselineWorkers: 6,
+            defaultBucket: FileSizeBucket.Large);
+        compTracker.ObserveSftpConnectionNegotiated(true, true, "zlib@openssh.com", workerId: 0);
+
+        Assert.False(compTracker.EvaluateMeasuredPerformance(5.0, 12.0, AutoTurboPhaseState.Manual, out _, FileSizeBucket.Large, 6));
+        Assert.Equal(1, compTracker.ConsecutiveDegradationCount);
+
+        Assert.False(compTracker.EvaluateMeasuredPerformance(10.0, 12.0, AutoTurboPhaseState.Manual, out _, FileSizeBucket.Large, 6, windowWasSustained: false));
+        Assert.Equal(0, compTracker.ConsecutiveDegradationCount);
+
+        Assert.False(compTracker.EvaluateMeasuredPerformance(15.0, 12.0, AutoTurboPhaseState.Manual, out _, FileSizeBucket.Large, 6));
+        Assert.Equal(1, compTracker.ConsecutiveDegradationCount);
+        Assert.False(compTracker.EvaluateMeasuredPerformance(20.0, 12.0, AutoTurboPhaseState.Manual, out _, FileSizeBucket.Large, 10));
+        Assert.Equal(0, compTracker.ConsecutiveDegradationCount);
+        Assert.True(compTracker.ShouldUseCompressionForNewConnection());
+
+        Assert.False(compTracker.EvaluateMeasuredPerformance(25.0, 12.0, AutoTurboPhaseState.Manual, out _, FileSizeBucket.Large, 6));
+        Assert.True(compTracker.EvaluateMeasuredPerformance(30.0, 12.0, AutoTurboPhaseState.Manual, out _, FileSizeBucket.Large, 6));
+        Assert.False(compTracker.ShouldUseCompressionForNewConnection());
+    }
+
+    [Fact]
+    public void ThroughputAutoTurboOptimizer_ResetsBaselineAndPausesProbingDuringCompressionModeTransition()
+    {
+        // P2-05 (v1.7.3):
+        var opt = new ThroughputAutoTurboOptimizer(EncryptionOption.Sftp, windowDuration: TimeSpan.FromSeconds(3), stabilizationDelay: TimeSpan.FromSeconds(1));
+        opt.EvaluateWindow(0.5, 0, 0, 8, 8, 32, false, 500, FileSizeBucket.Large);
+        opt.EvaluateWindow(4.0, (long)(63.0 * 1024 * 1024), 30, 8, 8, 32, false, 470, FileSizeBucket.Large); // 18 MB/s compressed
+        Assert.Equal(8, opt.BestWorkers);
+        Assert.True(opt.BestMBps > 17.0);
+
+        opt.NotifyCompressionModeChanged(5.0, transitionInProgress: true);
+        Assert.Null(opt.BestWorkers);
+        Assert.Null(opt.BestMBps);
+        var pDuringTrans = opt.ProposeWindowAdjustment(9.0, (long)(90.0 * 1024 * 1024), 45, 8, 8, 32, false, 455, FileSizeBucket.Large);
+        Assert.Equal(AutoTurboSpeedAction.None, pDuringTrans.Action);
+        Assert.False(pDuringTrans.WindowWasSustained);
+
+        // Transition completes -> sync fresh anchor at t=10.5s, then 3.5s @ 10 MB/s uncompressed -> establishes new 10 MB/s baseline & probes upward!
+        opt.NotifyCompressionModeChanged(10.0, transitionInProgress: false);
+        opt.EvaluateWindow(10.5, (long)(100.0 * 1024 * 1024), 50, 8, 8, 32, false, 450, FileSizeBucket.Large);
+        var dFreshBase = opt.EvaluateWindow(14.0, (long)(135.0 * 1024 * 1024), 68, 8, 8, 32, false, 432, FileSizeBucket.Large);
+        Assert.Equal(AutoTurboSpeedAction.RampUp, dFreshBase.Action);
+        Assert.Equal(8, opt.BestWorkers);
+        Assert.True(opt.BestMBps > 9.5 && opt.BestMBps < 10.5, $"Expected fresh ~10 MB/s baseline, got {opt.BestMBps:0.00}");
+    }
+
+    [Fact]
+    public async Task WebDavRemoteStorageClient_RejectsTruncatedCompressedDownloadAgainstExpectedPlaintextSize()
+    {
+        // P2-06 (v1.7.3):
+        byte[] fullPlain = System.Text.Encoding.UTF8.GetBytes("EXPECTED_FULL_200_BYTE_DOCUMENT_" + new string('A', 168));
+        byte[] truncatedPlain = fullPlain[..80];
+        byte[] truncatedGzip;
+        using (var ms = new MemoryStream())
+        {
+            using (var gz = new System.IO.Compression.GZipStream(ms, System.IO.Compression.CompressionLevel.Optimal, leaveOpen: true))
+                gz.Write(truncatedPlain, 0, truncatedPlain.Length);
+            truncatedGzip = ms.ToArray();
+        }
+
+        using var listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+        listener.Start();
+        int port = ((System.Net.IPEndPoint)listener.LocalEndpoint).Port;
+        using var serverCts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+
+        Task serverLoop = Task.Run(async () =>
+        {
+            while (!serverCts.IsCancellationRequested)
+            {
+                System.Net.Sockets.TcpClient? tcp = null;
+                try { tcp = await listener.AcceptTcpClientAsync(serverCts.Token); }
+                catch { break; }
+                using (tcp)
+                using (var ns = tcp.GetStream())
+                {
+                    var buf = new byte[4096];
+                    _ = await ns.ReadAsync(buf, 0, buf.Length, serverCts.Token);
+                    string req = System.Text.Encoding.ASCII.GetString(buf);
+                    bool isPropfind = req.StartsWith("PROPFIND ", StringComparison.OrdinalIgnoreCase);
+                    byte[] body = isPropfind
+                        ? System.Text.Encoding.UTF8.GetBytes("<?xml version=\"1.0\" encoding=\"utf-8\"?><d:multistatus xmlns:d=\"DAV:\"><d:response><d:href>/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>")
+                        : truncatedGzip;
+                    string status = isPropfind ? "HTTP/1.1 207 Multi-Status" : "HTTP/1.1 200 OK";
+                    string encHdr = isPropfind ? "" : "Content-Encoding: gzip\r\n";
+                    string head = $"{status}\r\n{encHdr}Content-Length: {body.Length}\r\nConnection: close\r\n\r\n";
+                    await ns.WriteAsync(System.Text.Encoding.ASCII.GetBytes(head), serverCts.Token);
+                    await ns.WriteAsync(body, serverCts.Token);
+                }
+            }
+        });
+
+        try
+        {
+            var conn = new FtpConnectionInfo("127.0.0.1", port, "", "", EncryptionOption.WebDavHttp);
+            string outFile = Path.Combine(_tempRoot, "v173_truncated_check.html");
+            await using var dav = new WebDavRemoteStorageClient(conn, preferDownloadCompression: true);
+            await dav.ConnectAsync(conn, null, CancellationToken.None);
+
+            await Assert.ThrowsAsync<IOException>(async () =>
+                await dav.DownloadFileCoreAsync(outFile, "/site/truncated.html", expectedPlaintextSize: fullPlain.Length, null, CancellationToken.None));
+        }
+        finally
+        {
+            serverCts.Cancel();
+            try { listener.Stop(); } catch { }
+            try { await serverLoop; } catch { }
+        }
+    }
 }
 

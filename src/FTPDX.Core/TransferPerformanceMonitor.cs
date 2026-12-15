@@ -1384,6 +1384,7 @@ public sealed class ThroughputAutoTurboOptimizer
     private double _lastChangeElapsedSec;
     private double _lastOptimizedLockedElapsedSec;
     private int _optimizationChangeCount;
+    private bool _compressionTransitionInProgress;
     private bool _hasBaseline;
     private double _baselineMBps;
     private double _baselineFilesPerSec;
@@ -1462,7 +1463,39 @@ public sealed class ThroughputAutoTurboOptimizer
     {
         lock (_sync)
         {
-            return _lastChangeElapsedSec > 0 && (currentElapsedSec - _lastChangeElapsedSec) < _stabilizationDelay.TotalSeconds;
+            return _compressionTransitionInProgress ||
+                   (_lastChangeElapsedSec > 0 && (currentElapsedSec - _lastChangeElapsedSec) < _stabilizationDelay.TotalSeconds);
+        }
+    }
+
+    /// <summary>
+    /// P2-05 (v1.7.3): 圧縮モード切替（圧縮 -> 通常転送）の移行開始・完了を通知する。
+    /// ・inProgress=true の間は移行混在サンプルを純粋な性能評価から除外。
+    /// ・モード切替完了時は古い圧縮時のベースライン・最適値キャッシュ・継続低下カウントをクリアし、
+    ///   新しい通信条件で公平に評価基準を再確立する（サーバー制限による安全上限は維持）。
+    /// </summary>
+    public void NotifyCompressionModeChanged(double currentElapsedSec, bool transitionInProgress = false)
+    {
+        lock (_sync)
+        {
+            _compressionTransitionInProgress = transitionInProgress;
+            _hasBaseline = false;
+            _baselineMBps = 0;
+            _baselineFilesPerSec = 0;
+            _bestWorkers = null;
+            _bestScore = 0;
+            _bestMBps = 0;
+            _bestFilesPerSec = 0;
+            _confirmedByWorkers.Clear();
+            _consecutiveDegradations = 0;
+            _isProbingDown = false;
+            _pendingBaselineSyncAfterThrottle = true;
+            _lastChangeElapsedSec = currentElapsedSec;
+            _lastOptimizedLockedElapsedSec = 0;
+            if (_phaseState != AutoTurboPhaseState.Throttled)
+            {
+                _phaseState = AutoTurboPhaseState.Measuring;
+            }
         }
     }
 
@@ -1739,12 +1772,12 @@ public sealed class ThroughputAutoTurboOptimizer
                 return NoOpProposal(currentTargetWorkers, _phaseState, elapsedSeconds, windowConsumed: true);
             }
 
-            if (_lastChangeElapsedSec > 0 && (elapsedSeconds - _lastChangeElapsedSec) < _stabilizationDelay.TotalSeconds)
+            if (_compressionTransitionInProgress || (_lastChangeElapsedSec > 0 && (elapsedSeconds - _lastChangeElapsedSec) < _stabilizationDelay.TotalSeconds))
             {
                 _lastSampleElapsedSec = elapsedSeconds;
                 _lastSampleBytes = totalBytes;
                 _lastSampleFiles = completedFiles;
-                return NoOpProposal(currentTargetWorkers, _phaseState, elapsedSeconds, windowConsumed: true);
+                return NoOpProposal(currentTargetWorkers, _phaseState, elapsedSeconds, windowConsumed: true, windowWasSustained: false);
             }
 
             double dt = elapsedSeconds - _lastSampleElapsedSec;

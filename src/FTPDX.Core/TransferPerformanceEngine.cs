@@ -175,10 +175,12 @@ public sealed class WorkerPoolRuntimeCounters
     private int _maxConcurrentProcessing;
     private Action? _throughputEvalTrigger;
     private Action<int>? _onProcessingWorkersChanged;
+    private Action<int>? _onWorkerExited;
 
-    public WorkerPoolRuntimeCounters(Action<int>? onProcessingWorkersChanged = null)
+    public WorkerPoolRuntimeCounters(Action<int>? onProcessingWorkersChanged = null, Action<int>? onWorkerExited = null)
     {
         _onProcessingWorkersChanged = onProcessingWorkersChanged;
+        _onWorkerExited = onWorkerExited;
     }
 
     internal void SetProcessingWorkersChangedHandler(Action<int>? handler)
@@ -334,6 +336,7 @@ public sealed class WorkerPoolRuntimeCounters
             procCount = CountProcessingUnlocked();
         }
         NotifyProcessingChanged(procCount);
+        Volatile.Read(ref _onWorkerExited)?.Invoke(wid);
     }
 
     internal void SetThroughputEvalTrigger(Action? trigger)

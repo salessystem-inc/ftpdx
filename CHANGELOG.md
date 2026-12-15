@@ -1,3 +1,20 @@
+## [v1.7.3] - 2026-12-15 (v1.7.2 徹底レビュー P2 全 6 件の完全修正: SFTP 圧縮解除再接続の共通再接続管理統合・同等並列数＆指標一致の圧縮比較キャッシュ・手動並列時の圧縮性能学習保存・評価対象外/条件変化時の連続低下リセット・圧縮切替後の Auto-Turbo 基準再確立・WebDAV 圧縮ダウンロードの元サイズ＆エンコーディング完全性検証)
+
+### Fixed & Hardened (P2: 全 6 件完了 — 新機能追加なし・UI 変更なし・結合テスト拡充)
+- **【P2-01】SFTP 圧縮解除時の再接続を共通再接続管理 (`ExecuteWithRetryDetailedAsync`) へ完全統合 (`FtpTransferEngine.cs`)**:
+  - 個別切断・再確立コードを廃止し、`shouldReconnectForModeSwitch` と `onModeSwitchReconnectCompleted` により従来の `RunManagedReconnectStepAsync` を経由（再接続中ワーカー状態更新・最新並列上限確認と余剰縮退・グローバル待機・再接続回数計測を通常転送・バックアップ双方で統一）。
+- **【P2-02】圧縮・非圧縮の比較キャッシュへ並列数・MB/s・files/s・個別 TTL を保持し同等条件のみで厳密比較 (`TransferCompressionEngine.cs`, `FtpTransferEngine.cs`)**:
+  - `ThroughputComparisonEntry` に `Workers`・`CompressedFilesPerSec`・`UncompressedFilesPerSec` とそれぞれの計測時刻を保存し、`AreWorkersComparable()`（完全一致または ±1 / ±15% 以内）を満たす有効期限内のベースラインのみを比較。小容量（`Small`）は `files/s`、それ以外は `MB/s` で評価。
+- **【P2-03】Auto-Turbo OFF（手動並列）時も通常転送・バックアップの圧縮／非圧縮実測性能を独立学習保存 (`TransferCompressionEngine.cs`, `FtpTransferEngine.cs`)**:
+  - `RecordFinalThroughputForLearning()` の呼び出しを `throughputOptimizer != null` から分離し、有効定常ウィンドウの重み付き平均（`MB/s`・`files/s`・並列数・サイズ区分）を `Auto-Turbo ON/OFF` 双方で `SiteCompressionCapabilityCache` へ保存。
+- **【P2-04】評価対象外ウィンドウや条件変化時に連続性能低下カウント (`_consecutiveDegradations`) を確実にリセット (`TransferCompressionEngine.cs`)**:
+  - 持続性不足・並列数変更・安全制御中・Auto-Turbo 探索中のウィンドウ、および前回評価時からサイズ区分または並列数が変化した場合に `_consecutiveDegradations = 0` へリセットし、同一条件の連続低下のみで圧縮解除を実行。
+- **【P2-05】圧縮切替移行中の Auto-Turbo 探索保留と切替後の評価基準再確立 (`TransferPerformanceMonitor.cs`, `TransferCompressionEngine.cs`, `FtpTransferEngine.cs`)**:
+  - `ThroughputAutoTurboOptimizer.NotifyCompressionModeChanged()` および `IsTransitioningCompression` を導入し、既存圧縮ワーカーの移行中は通常の性能探索を保留、移行完了後は古い圧縮ベースラインをクリアして新しい通常通信条件で評価基準を再確立（サーバー制限時の安全減速は従来どおり即時実行）。
+- **【P2-06】WebDAV 圧縮ダウンロードの未対応エンコーディング拒否・ワイヤー長＆展開後元ファイルサイズ完全性検証 (`RemoteStorageClients.cs`, `FtpTransferEngine.cs`)**:
+  - `CopyResponseBodyWithIdleReadTimeoutAsync()` で多重／未対応 `Content-Encoding` を拒否し、圧縮時のワイヤー受信サイズと展開後の元ファイルサイズ（`DownloadFileCoreAsync` へ渡す既知サイズまたは `PROPFIND getcontentlength`）を検証。不一致時は一時ファイルを削除して既存ファイルを保護。
+- **【自動回帰テスト・ワーカープール結合テスト拡充】実ワーカープール経由の SFTP 圧縮解除＆統一再接続検証・異並列数誤比較防止＆小容量 `files/s` 評価・手動並列時の学習保存＆連続低下リセット・圧縮切替後の Auto-Turbo 基準再確立・WebDAV 圧縮サイズ切り詰め検出の 5 件の `[Fact]` テストを追加（計 706 実行ケース：3 OS Core 669 ケース ＋ Windows 37 ケース）**。
+
 ## [v1.7.2] - 2026-12-15 (v1.7.1 徹底レビュー P2 全 8 件の完全修正: PreScan 中断時接続解放保証・WebDAV RFC 1950 deflate［ZLibStream］＆破損時フォールバック・WebDAV 全実転送観測による混在学習精度・手動並列 Auto-Compression 最適化・並列/圧縮非競合評価・条件別圧縮回避分離・単調シーケンス番号による並行テレメトリー順序保証・既存接続のファイル境界通常転送移行)
 
 ### Fixed & Hardened (P2: 全 8 件完了 — 新機能追加なし・UI 変更なし・安定性＆整合性に集中)
