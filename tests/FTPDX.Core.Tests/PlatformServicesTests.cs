@@ -19282,7 +19282,7 @@ public sealed class PlatformServicesTests : IDisposable
 
         fakeSec = 2.0;
         mon.RecordBytesProgress(40L * 1024 * 1024);
-        mon.RecordFileCompleted(40L * 1024 * 1024, alreadyReportedBytes: 40L * 1024 * 1024);
+        mon.RecordFileCompleted(40L * 1024 * 1024, alreadyStreamedBytes: 40L * 1024 * 1024);
 
         // Compression changes at t=2.5s WITHOUT any evaluation callback firing during stabilization!
         fakeSec = 2.5;
