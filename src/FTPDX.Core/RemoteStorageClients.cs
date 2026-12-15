@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.IO.Compression;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
@@ -618,6 +619,41 @@ internal static class HttpStreamTransferHelper
         }
     }
 
+    private sealed class CountingReadStream : Stream
+    {
+        private readonly Stream _inner;
+        private long _bytesRead;
+        public CountingReadStream(Stream inner) => _inner = inner;
+        public long BytesRead => Interlocked.Read(ref _bytesRead);
+        public override bool CanRead => _inner.CanRead;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => _inner.Length;
+        public override long Position { get => _inner.Position; set => throw new NotSupportedException(); }
+        public override void Flush() => _inner.Flush();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            int n = _inner.Read(buffer, offset, count);
+            if (n > 0) Interlocked.Add(ref _bytesRead, n);
+            return n;
+        }
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            int n = await _inner.ReadAsync(buffer, cancellationToken);
+            if (n > 0) Interlocked.Add(ref _bytesRead, n);
+            return n;
+        }
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) _inner.Dispose();
+            base.Dispose(disposing);
+        }
+        public override ValueTask DisposeAsync() => _inner.DisposeAsync();
+    }
+
     public static async Task<long> CopyResponseBodyWithIdleReadTimeoutAsync(
         HttpResponseMessage response,
         string localPath,
@@ -625,18 +661,34 @@ internal static class HttpStreamTransferHelper
         IProgress<FtpProgress>? progress,
         string protocolLabel,
         CancellationToken ct,
-        TimeSpan? idleReadTimeoutOverride = null)
+        TimeSpan? idleReadTimeoutOverride = null,
+        bool allowTransparentDecompression = false,
+        Action<string, long, long>? onCompressionStatsObserved = null)
     {
         TimeSpan idleTimeout = idleReadTimeoutOverride is { } ov && ov > TimeSpan.Zero ? ov : EffectiveIdleReadTimeout;
-        long totalLen = response.Content.Headers.ContentLength ?? -1;
 
-        Stream netStream;
+        // P2-07 (v1.7.1): 圧縮対象ファイルへの GET であり、かつ実際のレスポンス Content-Encoding が gzip/deflate の場合のみ透過展開する。
+        // 非圧縮対象 (.gz/.zip 等) には Accept-Encoding も透過展開も一切適用せず、生バイト列を 100% そのまま保存する。
+        string detectedEncoding = "none";
+        if (allowTransparentDecompression && response.Content.Headers.ContentEncoding.Count == 1)
+        {
+            string enc = response.Content.Headers.ContentEncoding.First().Trim().ToLowerInvariant();
+            if (enc is "gzip" or "deflate")
+            {
+                detectedEncoding = enc;
+            }
+        }
+        bool decompressNow = detectedEncoding is "gzip" or "deflate";
+        // 圧縮応答時の Content-Length は圧縮後サイズのため、元ファイル基準の進捗計算が 100% 超過しないよう -1 (未知) 扱いとする
+        long totalLen = decompressNow ? -1 : (response.Content.Headers.ContentLength ?? -1);
+
+        Stream rawNetStream;
         using (var streamCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
         {
             streamCts.CancelAfter(idleTimeout);
             try
             {
-                netStream = await response.Content.ReadAsStreamAsync(streamCts.Token);
+                rawNetStream = await response.Content.ReadAsStreamAsync(streamCts.Token);
             }
             catch (OperationCanceledException ex) when (!ct.IsCancellationRequested)
             {
@@ -653,12 +705,34 @@ internal static class HttpStreamTransferHelper
             }
         }
 
-        await using (netStream)
-        using (var localStream = new FileStream(localPath, FileMode.Create, FileAccess.Write, FileShare.None, 65536, useAsync: true))
+        await using var countingWireStream = new CountingReadStream(rawNetStream);
+        Stream readStream = detectedEncoding switch
         {
-            return await CopyStreamWithIdleReadTimeoutAsync(
-                netStream, localStream, totalLen, localPath, remotePath, progress, idleTimeout, protocolLabel, ct);
+            "gzip" => new GZipStream(countingWireStream, CompressionMode.Decompress, leaveOpen: true),
+            "deflate" => new DeflateStream(countingWireStream, CompressionMode.Decompress, leaveOpen: true),
+            _ => countingWireStream
+        };
+
+        long plaintextBytes;
+        try
+        {
+            using var localStream = new FileStream(localPath, FileMode.Create, FileAccess.Write, FileShare.None, 65536, useAsync: true);
+            plaintextBytes = await CopyStreamWithIdleReadTimeoutAsync(
+                readStream, localStream, totalLen, localPath, remotePath, progress, idleTimeout, protocolLabel, ct);
         }
+        finally
+        {
+            if (!ReferenceEquals(readStream, countingWireStream))
+            {
+                await readStream.DisposeAsync();
+            }
+        }
+
+        if (allowTransparentDecompression)
+        {
+            onCompressionStatsObserved?.Invoke(detectedEncoding, countingWireStream.BytesRead, plaintextBytes);
+        }
+        return plaintextBytes;
     }
 
     internal static async Task<long> CopyStreamWithIdleReadTimeoutAsync(
@@ -3572,27 +3646,36 @@ internal sealed class WebDavRemoteStorageClient : IRemoteStorageClient
     private readonly string _basePath;
     private readonly bool _useHttps;
     private readonly bool _preferDownloadCompression;
+    private readonly Action<string, long, long>? _onDownloadCompressionObserved;
     private HttpClient? _http;
     private bool _connected;
-    private bool _observedDownloadCompression;
+    private string _observedDownloadEncoding = "none";
+    private long _lastDownloadWireBytes;
+    private long _lastDownloadPlaintextBytes;
     private bool _sendPreemptiveBasicAuth;
     private IReadOnlyList<UnsupportedRemoteEntry> _lastListingUnsupportedEntries = Array.Empty<UnsupportedRemoteEntry>();
 
     public IReadOnlyList<UnsupportedRemoteEntry> LastListingUnsupportedEntries => _lastListingUnsupportedEntries;
 
-    public WebDavRemoteStorageClient(FtpConnectionInfo info, bool preferDownloadCompression = false)
+    public WebDavRemoteStorageClient(
+        FtpConnectionInfo info,
+        bool preferDownloadCompression = false,
+        Action<string, long, long>? onDownloadCompressionObserved = null)
     {
         _info = info;
         _useHttps = info.Encryption != EncryptionOption.WebDavHttp;
         _basePath = NormalizeWebDavBasePath(info.WebDavBasePath);
         _preferDownloadCompression = preferDownloadCompression;
+        _onDownloadCompressionObserved = onDownloadCompressionObserved;
     }
 
     public bool IsConnected => _connected && _http != null;
     public bool SupportsChmod => false;
     public string EstablishedProtocolSummary => _useHttps ? "WebDAV (HTTPS)" : "WebDAV (HTTP)";
-    public bool IsCompressionActive => _preferDownloadCompression && _observedDownloadCompression;
-    public string NegotiatedCompressionAlgorithm => IsCompressionActive ? "http-gzip/deflate" : "none";
+    public bool IsCompressionActive => _preferDownloadCompression && !string.Equals(_observedDownloadEncoding, "none", StringComparison.OrdinalIgnoreCase);
+    public string NegotiatedCompressionAlgorithm => IsCompressionActive ? $"http-{_observedDownloadEncoding}" : "none";
+    internal long LastDownloadWireBytes => Interlocked.Read(ref _lastDownloadWireBytes);
+    internal long LastDownloadPlaintextBytes => Interlocked.Read(ref _lastDownloadPlaintextBytes);
 
     public Task SetPermissionsAsync(string remotePath, int decimalOctalMode, bool applySpecialBits, CancellationToken ct, int? knownExistingSpecialBits = null, bool? targetIsDirectory = null)
         => throw new NotSupportedException("WebDAV プロトコルは UNIX パーミッション変更 (CHMOD) に対応していません。");
@@ -4125,7 +4208,8 @@ internal sealed class WebDavRemoteStorageClient : IRemoteStorageClient
             PooledConnectionLifetime = TimeSpan.FromMinutes(5),
             AllowAutoRedirect = false,
             PreAuthenticate = true,
-            AutomaticDecompression = _preferDownloadCompression ? (DecompressionMethods.GZip | DecompressionMethods.Deflate) : DecompressionMethods.None,
+            // P2-07 (v1.7.1): HttpClient 全体への自動展開は常に OFF とし、圧縮適性ファイルの GET のみ明示的にストリーミング展開する
+            AutomaticDecompression = DecompressionMethods.None,
             SslOptions = new System.Net.Security.SslClientAuthenticationOptions
             {
                 EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
@@ -4163,7 +4247,7 @@ internal sealed class WebDavRemoteStorageClient : IRemoteStorageClient
     private HttpRequestMessage CreateRequest(HttpMethod method, Uri uri)
     {
         var req = new HttpRequestMessage(method, uri);
-        req.Headers.UserAgent.ParseAdd("FTPDX/1.7.0");
+        req.Headers.UserAgent.ParseAdd("FTPDX/1.7.1");
         if (_sendPreemptiveBasicAuth && (!string.IsNullOrEmpty(_info.User) || !string.IsNullOrEmpty(_info.Password)))
         {
             string rawCreds = $"{_info.User ?? ""}:{_info.Password ?? ""}";
@@ -4605,7 +4689,8 @@ internal sealed class WebDavRemoteStorageClient : IRemoteStorageClient
         Uri uri = BuildWebDavUri(_info.Host, _info.Port, _useHttps, _basePath, exact, trailingSlash: false);
 
         using var req = CreateRequest(HttpMethod.Get, uri);
-        if (_preferDownloadCompression && TransferCompressionPolicy.IsLikelyCompressiblePath(exact))
+        bool requestFileCompression = _preferDownloadCompression && TransferCompressionPolicy.IsLikelyCompressiblePath(exact);
+        if (requestFileCompression)
         {
             req.Headers.AcceptEncoding.ParseAdd("gzip");
             req.Headers.AcceptEncoding.ParseAdd("deflate");
@@ -4616,14 +4701,25 @@ internal sealed class WebDavRemoteStorageClient : IRemoteStorageClient
             "WebDAV",
             ct);
         ThrowIfAuthOrRejection(resp, exact);
-        if (_preferDownloadCompression &&
-            (resp.Content.Headers.ContentEncoding.Any() || resp.Headers.Vary.Any(v => v.Contains("Accept-Encoding", StringComparison.OrdinalIgnoreCase))))
-        {
-            _observedDownloadCompression = true;
-        }
 
         await HttpStreamTransferHelper.CopyResponseBodyWithIdleReadTimeoutAsync(
-            resp, localPath, exact, progress, "WebDAV", ct);
+            resp,
+            localPath,
+            exact,
+            progress,
+            "WebDAV",
+            ct,
+            allowTransparentDecompression: requestFileCompression,
+            onCompressionStatsObserved: (enc, wireBytes, plainBytes) =>
+            {
+                Interlocked.Exchange(ref _lastDownloadWireBytes, wireBytes);
+                Interlocked.Exchange(ref _lastDownloadPlaintextBytes, plainBytes);
+                if (!string.Equals(enc, "none", StringComparison.OrdinalIgnoreCase))
+                {
+                    _observedDownloadEncoding = enc;
+                }
+                _onDownloadCompressionObserved?.Invoke(enc, wireBytes, plainBytes);
+            });
         return FtpStatus.Success;
     }
 
@@ -5180,7 +5276,7 @@ internal sealed class S3RemoteStorageClient : IRemoteStorageClient
         var http = _http ?? throw new IOException("Amazon S3 に接続されていません。");
         var (uri, canonicalPath) = BuildS3RequestTarget(_endpointHost, _info.Port, _useHttps, bucket, key, _info.S3ForcePathStyle, queryParams);
         using var req = new HttpRequestMessage(method, uri);
-        req.Headers.UserAgent.ParseAdd("FTPDX/1.7.0");
+        req.Headers.UserAgent.ParseAdd("FTPDX/1.7.1");
         if (content != null) req.Content = content;
 
         S3SigV4Signer.SignRequest(
@@ -5781,7 +5877,7 @@ internal sealed class S3RemoteStorageClient : IRemoteStorageClient
             async (content, tok) =>
             {
                 using var req = new HttpRequestMessage(HttpMethod.Put, uri);
-                req.Headers.UserAgent.ParseAdd("FTPDX/1.7.0");
+                req.Headers.UserAgent.ParseAdd("FTPDX/1.7.1");
                 req.Content = content;
                 S3SigV4Signer.SignRequest(
                     req,

@@ -5240,11 +5240,12 @@ public class FtpTransferEngine : IAsyncDisposable
         FtpConnectionInfo info,
         bool preferCompression = false,
         bool preferDownloadCompression = false,
-        Action<string>? onCompressionFallback = null)
+        Action<string>? onCompressionFallback = null,
+        Action<string, long, long>? onDownloadCompressionObserved = null)
     {
         ValidateConnectionInfo(info);
         if (info.Encryption.IsSftp()) return new SftpRemoteStorageClient(info, preferCompression, onCompressionFallback);
-        if (info.Encryption.IsWebDav()) return new WebDavRemoteStorageClient(info, preferDownloadCompression);
+        if (info.Encryption.IsWebDav()) return new WebDavRemoteStorageClient(info, preferDownloadCompression, onDownloadCompressionObserved);
         if (info.Encryption.IsS3()) return new S3RemoteStorageClient(info);
         return new FtpRemoteStorageClient(info);
     }
@@ -14166,23 +14167,30 @@ public class FtpTransferEngine : IAsyncDisposable
         var backupPoolCounters = new WorkerPoolRuntimeCounters(proc => backupPerfMonitor.RecordProcessingWorkersChanged(proc));
         var backupCompDecision = TransferCompressionPolicy.EvaluateBatchCompression(
             EnableAutoCompression, connInfoSnapshot.Encryption, "Backup", uploadJobs, _siteCompressionCache, backupSiteKey);
-        int backupCompFallbackCount = 0;
-        int backupCompNegotiatedActive = 0;
-        string backupNegotiatedAlg = "none";
-        backupPerfMonitor.SetCompressionTelemetry(new TransferCompressionTelemetry(
-            SettingEnabled: backupCompDecision.SettingEnabled,
-            CompressionApplied: false,
-            Status: backupCompDecision.AttemptCompression ? TransferCompressionStatus.NegotiatedActive : backupCompDecision.Status,
-            Algorithm: backupCompDecision.AttemptCompression ? backupCompDecision.RequestedAlgorithm : "none",
-            Reason: backupCompDecision.Reason,
-            FallbackCount: 0,
-            MeasurementAccuracy: "NegotiationStatusOnly (元データ量基準)"));
+
+        FileSizeBucket estBkBucket = uploadJobs.Count > 0
+            ? TransferPerformanceMonitor.ClassifyFileSize(uploadJobs.Sum(j => Math.Max(0, j.Size)) / Math.Max(1, uploadJobs.Count))
+            : FileSizeBucket.Small;
+        // P2-02 (v1.7.1): 圧縮学習プロファイルは実際に圧縮対応が確認済みのサイトでのみ参照し、未確認サイトへ誤適用しない
+        bool bkConfirmedComp = backupCompDecision.AttemptCompression &&
+                               _siteCompressionCache.IsConfirmedCompressionSupported(backupSiteKey, connInfoSnapshot.Encryption);
+        double? bkUncompBaselineMBps = _sitePerformanceProfileCache.TryGetProfile(backupSiteKey, "Backup", true, estBkBucket, out var bkUncompProf, compressionActive: false)
+            ? bkUncompProf.AverageMBps
+            : null;
+        var backupCompTracker = new TransferCompressionRuntimeTracker(
+            backupCompDecision,
+            connInfoSnapshot.Encryption,
+            "Backup",
+            backupSiteKey,
+            _siteCompressionCache,
+            onTelemetryChanged: tel => backupPerfMonitor.SetCompressionTelemetry(tel),
+            log: msg => log($"[バックアップ]{msg}"),
+            uncompressedBaselineMBps: bkUncompBaselineMBps);
 
         int? backupLearnedOptimalHint = null;
         if (backupTurbo != null && uploadJobs.Count > 0)
         {
-            var estBkBucket = TransferPerformanceMonitor.ClassifyFileSize(uploadJobs.Sum(j => Math.Max(0, j.Size)) / Math.Max(1, uploadJobs.Count));
-            if (_sitePerformanceProfileCache.TryGetProfile(backupSiteKey, "Backup", true, estBkBucket, out var savedBkProf, compressionActive: backupCompDecision.AttemptCompression))
+            if (_sitePerformanceProfileCache.TryGetProfile(backupSiteKey, "Backup", true, estBkBucket, out var savedBkProf, compressionActive: bkConfirmedComp))
             {
                 backupLearnedOptimalHint = Math.Min(savedBkProf.OptimalWorkers, backupTurbo.EffectiveCeiling);
                 log($"[⚡ バックアップ性能学習参照] 前回のバックアップ最適候補 {backupLearnedOptimalHint.Value}並列 ({savedBkProf.AverageMBps:0.00} MB/s) を参考に 5並列から安全加速します。");
@@ -14237,36 +14245,15 @@ public class FtpTransferEngine : IAsyncDisposable
                 shouldAbortOnThrottle: backupTurbo != null ? () => backupTurbo.ShouldAbortConnectingWorker(workerIdx) : null,
                 waitIfThrottledAsync: WaitBackupGlobalThrottleTrackedAsync,
                 shouldAbortBeforeAttempt: backupTurbo != null ? () => backupTurbo.TryCancelConnectingIfExcess(workerIdx) : null,
-                preferCompression: backupCompDecision.AttemptCompression && connInfoSnapshot.Encryption.IsSftp(),
-                preferDownloadCompression: backupCompDecision.AttemptCompression && connInfoSnapshot.Encryption.IsWebDav(),
-                onCompressionFallback: reason =>
-                {
-                    Interlocked.Increment(ref backupCompFallbackCount);
-                    _siteCompressionCache.RecordCompressionFallback(backupSiteKey, connInfoSnapshot.Encryption, reason);
-                    backupPerfMonitor.SetCompressionTelemetry(new TransferCompressionTelemetry(
-                        true, false, TransferCompressionStatus.FallbackToStandard, "none", reason,
-                        Volatile.Read(ref backupCompFallbackCount), "NegotiationStatusOnly (元データ量基準)"));
-                },
+                shouldPreferCompression: () => backupCompTracker.ShouldUseCompressionForNewConnection() && connInfoSnapshot.Encryption.IsSftp(),
+                shouldPreferDownloadCompression: () => backupCompTracker.ShouldUseCompressionForNewConnection() && connInfoSnapshot.Encryption.IsWebDav(),
+                onCompressionFallback: reason => backupCompTracker.RecordFallback(reason),
+                onDownloadCompressionObserved: (enc, wireB, plainB) => backupCompTracker.ObserveWebDavDownloadTransfer(enc, wireB, plainB),
                 onConnectedClient: cli =>
                 {
-                    if (!backupCompDecision.AttemptCompression) return;
                     if (connInfoSnapshot.Encryption.IsSftp())
                     {
-                        _siteCompressionCache.RecordNegotiatedSuccess(backupSiteKey, connInfoSnapshot.Encryption, cli.NegotiatedCompressionAlgorithm);
-                        if (cli.IsCompressionActive)
-                        {
-                            Interlocked.Exchange(ref backupCompNegotiatedActive, 1);
-                            backupNegotiatedAlg = cli.NegotiatedCompressionAlgorithm;
-                            backupPerfMonitor.SetCompressionTelemetry(new TransferCompressionTelemetry(
-                                true, true, TransferCompressionStatus.NegotiatedActive, backupNegotiatedAlg, "SFTP 透過圧縮成立",
-                                Volatile.Read(ref backupCompFallbackCount), "NegotiationStatusOnly (元データ量基準)"));
-                        }
-                        else if (Volatile.Read(ref backupCompNegotiatedActive) == 0)
-                        {
-                            backupPerfMonitor.SetCompressionTelemetry(new TransferCompressionTelemetry(
-                                true, false, TransferCompressionStatus.ServerUnsupported, "none", "サーバー非対応 (none)",
-                                Volatile.Read(ref backupCompFallbackCount), "NegotiationStatusOnly (元データ量基準)"));
-                        }
+                        backupCompTracker.ObserveSftpConnectionNegotiated(cli.IsCompressionActive, cli.NegotiatedCompressionAlgorithm);
                     }
                 }),
             disposeClientAsync: (c, _) => c.DisposeAsync(),
@@ -14428,13 +14415,19 @@ public class FtpTransferEngine : IAsyncDisposable
                         async token =>
                         {
                             await clientSlot.DisposeCurrentAsync();
-                            bool useBkComp = backupCompDecision.AttemptCompression && Volatile.Read(ref backupCompFallbackCount) == 0;
+                            bool useBkComp = backupCompTracker.ShouldUseCompressionForNewConnection();
                             var fresh = CreateClient(
                                 connInfoSnapshot,
                                 preferCompression: useBkComp && connInfoSnapshot.Encryption.IsSftp(),
-                                preferDownloadCompression: useBkComp && connInfoSnapshot.Encryption.IsWebDav());
+                                preferDownloadCompression: useBkComp && connInfoSnapshot.Encryption.IsWebDav(),
+                                onCompressionFallback: reason => backupCompTracker.RecordFallback(reason),
+                                onDownloadCompressionObserved: (enc, wireB, plainB) => backupCompTracker.ObserveWebDavDownloadTransfer(enc, wireB, plainB));
                             await clientSlot.ReplaceAsync(fresh);
                             await ConnectClientAsync(fresh, connInfoSnapshot, profileSnapshot, token, lockedEnc, log: log);
+                            if (connInfoSnapshot.Encryption.IsSftp())
+                            {
+                                backupCompTracker.ObserveSftpConnectionNegotiated(fresh.IsCompressionActive, fresh.NegotiatedCompressionAlgorithm);
+                            }
                         },
                         $"[Backup] {target.RemotePath}",
                         log,
@@ -14583,6 +14576,11 @@ public class FtpTransferEngine : IAsyncDisposable
                     }
                     var proposal = backupThroughputOptimizer.ProposeFromAtomicWindow(
                         atomicWin, curLimit, backupTurbo.EffectiveCeiling, backupTurbo.HasLearnedCap, remJobs);
+                    if (atomicWin.DurationSec > 0.1 && atomicWin.DeltaBytes > 0)
+                    {
+                        double bkWinMBps = atomicWin.DeltaBytes / (1024.0 * 1024.0) / atomicWin.DurationSec;
+                        backupCompTracker.EvaluateMeasuredPerformance(atomicWin.EndElapsedSec, bkWinMBps, backupThroughputOptimizer.PhaseState, out _);
+                    }
                     return new ManagedThroughputProposal(
                         HasAdjustmentRequest: proposal.Action != AutoTurboSpeedAction.None,
                         RequestedTargetWorkers: proposal.ProposedTargetWorkers,
@@ -14625,14 +14623,17 @@ public class FtpTransferEngine : IAsyncDisposable
             speedImprovementBasis: backupThroughputOptimizer?.SpeedImprovementBasis,
             optimizationChangeCount: backupThroughputOptimizer?.OptimizationChangeCount ?? 0);
 
-        // P2-06 (v1.6.4): 最適候補が得られた同一条件の (Bucket, OptimalWorkers, OptimalMBps, OptimalFps, ValidWindows) のみを保存
+        // P2-02 & P2-04 (v1.7.1): 純粋な圧縮/非圧縮状態のときのみ性能学習プロファイル＆圧縮比較キャッシュへ保存（混在 Mixed は除外）
+        CompressionLearningState bkLearnState = backupCompTracker.LearningState;
         if (backupThroughputOptimizer != null &&
+            bkLearnState != CompressionLearningState.Mixed &&
             backupThroughputOptimizer.TryGetBestProfileSnapshot(out var bkBestBucket, out int bkBestW, out double bkBestMb, out double bkBestFps, out int bkSamples) &&
             finalBacked >= 5 &&
             !wasCanceled &&
             !authFailed &&
             !backupPoolSummary.SecurityRejected)
         {
+            bool bkPureComp = bkLearnState == CompressionLearningState.PureCompressed;
             _sitePerformanceProfileCache.RecordProfile(new SitePerformanceProfile(
                 SiteKey: backupSiteKey,
                 Protocol: connInfoSnapshot.Encryption,
@@ -14644,7 +14645,8 @@ public class FtpTransferEngine : IAsyncDisposable
                 AverageFilesPerSec: bkBestFps,
                 ConfidenceSamples: bkSamples,
                 MeasuredAtUtc: DateTime.UtcNow,
-                CompressionActive: Volatile.Read(ref backupCompNegotiatedActive) != 0));
+                CompressionActive: bkPureComp));
+            backupCompTracker.RecordFinalThroughputForLearning(bkBestBucket, bkBestMb);
         }
 
         // P2-08: マニフェスト保存失敗時は例外を握りつぶさず、安全中断とする
@@ -17757,9 +17759,10 @@ public class FtpTransferEngine : IAsyncDisposable
         var ftpMlstFlags = new List<bool>(desiredWorkers);
         try
         {
-            for (int wi = 0; wi < desiredWorkers; wi++)
+            // v1.7.1: 事前スキャン用クライアント（最大 4 本）の接続確立自体も 50ms ずらしで並列実行しハンドシェイク待ちを削減
+            var connectTasks = Enumerable.Range(0, desiredWorkers).Select(async wi =>
             {
-                ct.ThrowIfCancellationRequested();
+                if (wi > 0) await Task.Delay(wi * 50, ct);
                 IRemoteStorageClient? c = null;
                 try
                 {
@@ -17770,21 +17773,35 @@ public class FtpTransferEngine : IAsyncDisposable
                     {
                         try { mlst = ftpScanClient.InnerClient.HasFeature(FtpCapability.MLST); } catch { }
                     }
-                    scanClients.Add(c);
-                    ftpMlstFlags.Add(mlst);
+                    return (Client: (IRemoteStorageClient?)c, Mlst: mlst, Error: (Exception?)null);
                 }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested)
                 {
                     if (c != null) try { await c.DisposeAsync(); } catch { }
                     throw;
                 }
-                catch
+                catch (Exception ex)
                 {
                     if (c != null) try { await c.DisposeAsync(); } catch { }
-                    if (scanClients.Count == 0) throw;
-                    break; // 既に確立済みの接続数だけで安全に並列続行
+                    return (Client: (IRemoteStorageClient?)null, Mlst: false, Error: (Exception?)ex);
+                }
+            }).ToArray();
+
+            var connResults = await Task.WhenAll(connectTasks);
+            Exception? firstErr = null;
+            foreach (var r in connResults)
+            {
+                if (r.Client != null)
+                {
+                    scanClients.Add(r.Client);
+                    ftpMlstFlags.Add(r.Mlst);
+                }
+                else if (firstErr == null && r.Error != null)
+                {
+                    firstErr = r.Error;
                 }
             }
+            if (scanClients.Count == 0 && firstErr != null) throw firstErr;
 
             if (scanClients.Count == 0) return optCtx;
 
@@ -18026,24 +18043,29 @@ public class FtpTransferEngine : IAsyncDisposable
 
         var compDecision = TransferCompressionPolicy.EvaluateBatchCompression(
             EnableAutoCompression, connInfoSnapshot.Encryption, directionLabel, jobs, _siteCompressionCache, siteKey);
-        int compFallbackCount = 0;
-        int compNegotiatedActive = 0;
-        int compLogEmitted = 0;
-        string negotiatedCompAlg = "none";
-        perfMonitor.SetCompressionTelemetry(new TransferCompressionTelemetry(
-            SettingEnabled: compDecision.SettingEnabled,
-            CompressionApplied: false,
-            Status: compDecision.AttemptCompression ? TransferCompressionStatus.NegotiatedActive : compDecision.Status,
-            Algorithm: compDecision.AttemptCompression ? compDecision.RequestedAlgorithm : "none",
-            Reason: compDecision.Reason,
-            FallbackCount: 0,
-            MeasurementAccuracy: "NegotiationStatusOnly (元データ量基準)"));
+
+        FileSizeBucket estBucket = jobs.Count > 0
+            ? TransferPerformanceMonitor.ClassifyFileSize(jobs.Sum(j => Math.Max(0, j.Size)) / Math.Max(1, jobs.Count))
+            : FileSizeBucket.Small;
+        bool confirmedCompForSite = compDecision.AttemptCompression &&
+                                    _siteCompressionCache.IsConfirmedCompressionSupported(siteKey, connInfoSnapshot.Encryption);
+        double? uncompBaselineMBps = _sitePerformanceProfileCache.TryGetProfile(siteKey, directionLabel, backupSummary is { Enabled: true }, estBucket, out var uncompProf, compressionActive: false)
+            ? uncompProf.AverageMBps
+            : null;
+        var compTracker = new TransferCompressionRuntimeTracker(
+            compDecision,
+            connInfoSnapshot.Encryption,
+            directionLabel,
+            siteKey,
+            _siteCompressionCache,
+            onTelemetryChanged: tel => perfMonitor.SetCompressionTelemetry(tel),
+            log: log,
+            uncompressedBaselineMBps: uncompBaselineMBps);
 
         int? learnedOptimalHint = null;
         if (turboController != null && jobs.Count > 0)
         {
-            var estBucket = TransferPerformanceMonitor.ClassifyFileSize(jobs.Sum(j => Math.Max(0, j.Size)) / Math.Max(1, jobs.Count));
-            if (_sitePerformanceProfileCache.TryGetProfile(siteKey, directionLabel, backupSummary is { Enabled: true }, estBucket, out var savedProf, compressionActive: compDecision.AttemptCompression))
+            if (_sitePerformanceProfileCache.TryGetProfile(siteKey, directionLabel, backupSummary is { Enabled: true }, estBucket, out var savedProf, compressionActive: confirmedCompForSite))
             {
                 learnedOptimalHint = Math.Min(savedProf.OptimalWorkers, turboController.EffectiveCeiling);
                 log($"[⚡ 性能学習プロファイル参照] 前回の最適候補 {learnedOptimalHint.Value}並列 ({savedProf.AverageMBps:0.00} MB/s / {savedProf.AverageFilesPerSec:0.0} files/s) を参考に 5並列から安全加速します。");
@@ -18235,40 +18257,15 @@ public class FtpTransferEngine : IAsyncDisposable
                 shouldAbortOnThrottle: turboController != null ? () => turboController.ShouldAbortConnectingWorker(workerIdx) : null,
                 waitIfThrottledAsync: WaitGlobalThrottleTrackedAsync,
                 shouldAbortBeforeAttempt: turboController != null ? () => turboController.TryCancelConnectingIfExcess(workerIdx) : null,
-                preferCompression: compDecision.AttemptCompression && connInfoSnapshot.Encryption.IsSftp(),
-                preferDownloadCompression: compDecision.AttemptCompression && connInfoSnapshot.Encryption.IsWebDav() && string.Equals(directionLabel, "Download", StringComparison.OrdinalIgnoreCase),
-                onCompressionFallback: reason =>
-                {
-                    Interlocked.Increment(ref compFallbackCount);
-                    _siteCompressionCache.RecordCompressionFallback(siteKey, connInfoSnapshot.Encryption, reason);
-                    perfMonitor.SetCompressionTelemetry(new TransferCompressionTelemetry(
-                        true, false, TransferCompressionStatus.FallbackToStandard, "none", reason,
-                        Volatile.Read(ref compFallbackCount), "NegotiationStatusOnly (元データ量基準)"));
-                },
+                shouldPreferCompression: () => compTracker.ShouldUseCompressionForNewConnection() && connInfoSnapshot.Encryption.IsSftp(),
+                shouldPreferDownloadCompression: () => compTracker.ShouldUseCompressionForNewConnection() && connInfoSnapshot.Encryption.IsWebDav() && string.Equals(directionLabel, "Download", StringComparison.OrdinalIgnoreCase),
+                onCompressionFallback: reason => compTracker.RecordFallback(reason),
+                onDownloadCompressionObserved: (enc, wireB, plainB) => compTracker.ObserveWebDavDownloadTransfer(enc, wireB, plainB),
                 onConnectedClient: cli =>
                 {
-                    if (!compDecision.AttemptCompression) return;
                     if (connInfoSnapshot.Encryption.IsSftp())
                     {
-                        _siteCompressionCache.RecordNegotiatedSuccess(siteKey, connInfoSnapshot.Encryption, cli.NegotiatedCompressionAlgorithm);
-                        if (cli.IsCompressionActive)
-                        {
-                            Interlocked.Exchange(ref compNegotiatedActive, 1);
-                            negotiatedCompAlg = cli.NegotiatedCompressionAlgorithm;
-                            perfMonitor.SetCompressionTelemetry(new TransferCompressionTelemetry(
-                                true, true, TransferCompressionStatus.NegotiatedActive, negotiatedCompAlg, "SFTP 透過圧縮成立",
-                                Volatile.Read(ref compFallbackCount), "NegotiationStatusOnly (元データ量基準)"));
-                            if (Interlocked.Exchange(ref compLogEmitted, 1) == 0)
-                            {
-                                log($"[⚡ Auto-Compression 有効] SFTP 透過圧縮 ({negotiatedCompAlg}) を適用して通信量を削減します（保存ファイル内容の変更なし）。");
-                            }
-                        }
-                        else if (Volatile.Read(ref compNegotiatedActive) == 0)
-                        {
-                            perfMonitor.SetCompressionTelemetry(new TransferCompressionTelemetry(
-                                true, false, TransferCompressionStatus.ServerUnsupported, "none", "サーバー非対応 (none)",
-                                Volatile.Read(ref compFallbackCount), "NegotiationStatusOnly (元データ量基準)"));
-                        }
+                        compTracker.ObserveSftpConnectionNegotiated(cli.IsCompressionActive, cli.NegotiatedCompressionAlgorithm);
                     }
                 }),
             disposeClientAsync: (c, _) => c.DisposeAsync(),
@@ -18808,13 +18805,19 @@ public class FtpTransferEngine : IAsyncDisposable
                         async token =>
                         {
                             await clientSlot.DisposeCurrentAsync();
-                            bool useComp = compDecision.AttemptCompression && Volatile.Read(ref compFallbackCount) == 0;
+                            bool useComp = compTracker.ShouldUseCompressionForNewConnection();
                             var fresh = CreateClient(
                                 connInfoSnapshot,
                                 preferCompression: useComp && connInfoSnapshot.Encryption.IsSftp(),
-                                preferDownloadCompression: useComp && connInfoSnapshot.Encryption.IsWebDav() && string.Equals(directionLabel, "Download", StringComparison.OrdinalIgnoreCase));
+                                preferDownloadCompression: useComp && connInfoSnapshot.Encryption.IsWebDav() && string.Equals(directionLabel, "Download", StringComparison.OrdinalIgnoreCase),
+                                onCompressionFallback: reason => compTracker.RecordFallback(reason),
+                                onDownloadCompressionObserved: (enc, wireB, plainB) => compTracker.ObserveWebDavDownloadTransfer(enc, wireB, plainB));
                             await clientSlot.ReplaceAsync(fresh);
                             await ConnectClientAsync(fresh, connInfoSnapshot, profileSnapshot, token, lockedEnc, log: log);
+                            if (connInfoSnapshot.Encryption.IsSftp())
+                            {
+                                compTracker.ObserveSftpConnectionNegotiated(fresh.IsCompressionActive, fresh.NegotiatedCompressionAlgorithm);
+                            }
                         },
                         job.RemotePath,
                         log,
@@ -18978,6 +18981,11 @@ public class FtpTransferEngine : IAsyncDisposable
                     }
                     var proposal = throughputOptimizer.ProposeFromAtomicWindow(
                         atomicWin, curLimit, turboController.EffectiveCeiling, turboController.HasLearnedCap, remJobs);
+                    if (atomicWin.DurationSec > 0.1 && atomicWin.DeltaBytes > 0)
+                    {
+                        double winMBps = atomicWin.DeltaBytes / (1024.0 * 1024.0) / atomicWin.DurationSec;
+                        compTracker.EvaluateMeasuredPerformance(atomicWin.EndElapsedSec, winMBps, throughputOptimizer.PhaseState, out _);
+                    }
                     return new ManagedThroughputProposal(
                         HasAdjustmentRequest: proposal.Action != AutoTurboSpeedAction.None,
                         RequestedTargetWorkers: proposal.ProposedTargetWorkers,
@@ -19055,12 +19063,15 @@ public class FtpTransferEngine : IAsyncDisposable
             optimizationChangeCount: throughputOptimizer?.OptimizationChangeCount ?? 0);
 
         LastTransferPerformanceReport = finalPerfReport;
-        // P2-06 (v1.6.4): 最適候補が得られた同一条件の (Bucket, OptimalWorkers, OptimalMBps, OptimalFps, ValidWindows) のみを保存
+        // P2-02 & P2-04 (v1.7.1): 純粋な圧縮/非圧縮状態のときのみ性能学習プロファイル＆圧縮比較キャッシュへ保存（混在 Mixed は除外）
+        CompressionLearningState txLearnState = compTracker.LearningState;
         if (throughputOptimizer != null &&
+            txLearnState != CompressionLearningState.Mixed &&
             throughputOptimizer.TryGetBestProfileSnapshot(out var bestProfBucket, out int bestProfW, out double bestProfMb, out double bestProfFps, out int bestProfWindows) &&
             finalPerfReport.CompletedFiles >= 10 &&
             !wasCanceled && !authFailed && !transferPoolSummary.SecurityRejected)
         {
+            bool txPureComp = txLearnState == CompressionLearningState.PureCompressed;
             _sitePerformanceProfileCache.RecordProfile(new SitePerformanceProfile(
                 SiteKey: siteKey,
                 Protocol: connInfoSnapshot.Encryption,
@@ -19072,7 +19083,8 @@ public class FtpTransferEngine : IAsyncDisposable
                 AverageFilesPerSec: bestProfFps,
                 ConfidenceSamples: bestProfWindows,
                 MeasuredAtUtc: DateTime.UtcNow,
-                CompressionActive: Volatile.Read(ref compNegotiatedActive) != 0));
+                CompressionActive: txPureComp));
+            compTracker.RecordFinalThroughputForLearning(bestProfBucket, bestProfMb);
         }
 
         if (!deferPerformanceReportLog && total > 0)
@@ -19224,9 +19236,10 @@ public class FtpTransferEngine : IAsyncDisposable
         Func<bool>? shouldAbortOnThrottle = null,
         Func<CancellationToken, Task>? waitIfThrottledAsync = null,
         Func<bool>? shouldAbortBeforeAttempt = null,
-        bool preferCompression = false,
-        bool preferDownloadCompression = false,
+        Func<bool>? shouldPreferCompression = null,
+        Func<bool>? shouldPreferDownloadCompression = null,
         Action<string>? onCompressionFallback = null,
+        Action<string, long, long>? onDownloadCompressionObserved = null,
         Action<IRemoteStorageClient>? onConnectedClient = null)
         => ConnectWorkerWithRetryStructuredCoreAsync<IRemoteStorageClient>(
             workerIdx,
@@ -19235,7 +19248,9 @@ public class FtpTransferEngine : IAsyncDisposable
                 IRemoteStorageClient? client = null;
                 try
                 {
-                    client = CreateClient(info, preferCompression, preferDownloadCompression, onCompressionFallback);
+                    bool useSftpComp = shouldPreferCompression?.Invoke() == true;
+                    bool useDavComp = shouldPreferDownloadCompression?.Invoke() == true;
+                    client = CreateClient(info, useSftpComp, useDavComp, onCompressionFallback, onDownloadCompressionObserved);
                     await ConnectClientAsync(client, info, attempt == 0 ? cachedProfile : null, token, lockedEncryptionMode, log: log);
                     onConnectedClient?.Invoke(client);
                     return client;

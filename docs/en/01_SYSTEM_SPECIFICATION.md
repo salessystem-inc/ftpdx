@@ -5,7 +5,7 @@
 # FTPDX System Specification
 
 - **Product**: FTPDX
-- **Version**: v1.7.0
+- **Version**: v1.7.1
 - **Author**: salessystem-inc
 - **Official Website**: https://ftpdx.jp/
 - **Repository**: https://github.com/salessystem-inc/ftpdx
@@ -38,7 +38,7 @@ Traditional Windows FTP clients (such as FFFTP) frequently encounter operational
 | Localization | Built-in `ja` / `en` + external JSON language packs (`lang\*.json`, `%AppData%\FTPDX\lang\*.json`) |
 | Build Pipeline | Single-click `.bat` with auto OS arch detection, auto `.NET 10 SDK` installation, and single-file `.exe` publish |
 | CI/CD | GitHub Actions (`windows-latest`) automated build & tagged release packaging |
-| Distribution | Portable EXE (`dist\FTPDX.exe`, `dist-standalone\FTPDX.exe`) and native Windows Setup Installer EXE (`dist-installer\FTPDX_Setup_v1.7.0.exe`, `dist-installer-standalone\FTPDX_Setup_v1.7.0_standalone.exe`) |
+| Distribution | Portable EXE (`dist\FTPDX.exe`, `dist-standalone\FTPDX.exe`) and native Windows Setup Installer EXE (`dist-installer\FTPDX_Setup_v1.7.1.exe`, `dist-installer-standalone\FTPDX_Setup_v1.7.1_standalone.exe`) |
 
 ---
 
@@ -145,7 +145,7 @@ All user settings, encrypted bookmarks, and imported language packs are stored a
   "code": "fr",
   "name": "Français",
   "author": "Contributor Name",
-  "version": "1.7.0",
+  "version": "1.7.1",
   "strings": {
     "menu.conn": "&Connexion"
   }
@@ -168,12 +168,13 @@ All user settings, encrypted bookmarks, and imported language packs are stored a
 - `src/FTPDX.Core/SynchronizedBrowsingHelper.cs`: Bi-directional synchronized browsing path resolution across distinct local/remote root folders.
 - `src/FTPDX.Core/ServerProtectionPolicy.cs`: Environment classification, accent colors, protection levels (Normal / StrictConfirm / ReadOnly), 9-point `UploadTransferPlanGuard`, and symlink-aware workspace boundary validation.
 
-## Auto-Compression & v1.7.0 Performance Architecture
+## Auto-Compression & v1.7.1 Performance Architecture
 
 - **Overview (Default ON)**: Transparently compresses transfer traffic only on compatible servers/protocols without altering stored filenames, extensions, sizes, or SHA-256 hashes, requiring zero server software installation or configuration changes.
 - **Protocol Matrix**:
   - **SFTP**: Supported (SSH.NET delayed post-auth `zlib@openssh.com` preferred, `zlib` secondary, automatic `none` / fallback with 60-minute TTL cache).
-  - **WebDAV Download**: Supported (transparent HTTP `gzip`/`deflate` response decompression on compressible `GET` downloads only; uploads stay uncompressed to guarantee exact stored bytes).
+  - **WebDAV Download**: Supported (`HttpClient.AutomaticDecompression` stays `None` globally; only compressible `GET` downloads send `Accept-Encoding: gzip, deflate` and stream-decompress verified `Content-Encoding` responses while counting exact wire vs. plaintext bytes; `.gz`/`.zip` archives and all uploads remain untouched raw bytes).
+  - **Adaptive Runtime Performance Guard**: Evaluates measured throughput, CPU usage (>=85%), and measured wire savings (<5%) during steady states (never competing with Auto-Turbo 2.0 ramping), automatically switching future connections to standard transfer after 2 consecutive degraded windows and caching the comparison for 60 minutes.
   - **FTP / FTPS**: Standard transfer maintained because `FluentFTP 52.1.0` does not natively support `MODE Z` compressed data streams.
   - **Amazon S3**: Standard transfer maintained to preserve object `Content-Encoding` and metadata integrity.
 - **Auto-Turbo 2.0 Anti-Oscillation & Parallel PreScan**: Adds a 25-second optimized hold window, 3-consecutive-window sustained-drop gating before downward probing, queue-tail concurrency locking, explicit metric basis logging (`files/s` vs `MB/s`), and safe depth-level parallel parent-directory pre-scanning (up to 4 workers).

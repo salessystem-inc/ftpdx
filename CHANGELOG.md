@@ -1,3 +1,25 @@
+## [v1.7.1] - 2026-12-15 (v1.7.0 徹底レビュー P2 全 7 件の完全修正: WebDAV 厳密ファイル単位透過圧縮＆実測テレメトリー統合・純粋/混在圧縮学習分離・再接続時圧縮状態共通化・実測性能/CPU 負荷による Auto-Compression 自動最適化・Auto-Turbo 最大/最小稼働数厳密検証＆全経路終盤ロック・PreScan 並列ハンドシェイク)
+
+### Fixed & Hardened (P2: 全 7 件完了 ＋ PreScan 接続並列化)
+- **【P2-01】WebDAV ダウンロードの圧縮適用状態・実測通信量を性能レポート・ログ・JSON・性能学習へ一貫反映 (`TransferCompressionEngine.cs`, `RemoteStorageClients.cs`, `FtpTransferEngine.cs`)**:
+  - `TransferCompressionRuntimeTracker` を新設し、WebDAV ダウンロードの実測圧縮エンコーディング (`http-gzip` / `http-deflate`)・実測圧縮通信量 (`MeasuredCompressedWireBytes`)・元データ量 (`MeasuredOriginalBytes`)・通信量削減率を通常転送および事前バックアップ双方の性能レポート・ログ・`transfer_result.json` へ一貫反映。
+- **【P2-02】圧縮時・非圧縮時の性能学習混在を根絶 (`TransferCompressionEngine.cs`, `FtpTransferEngine.cs`)**:
+  - 読み込み時は `SiteCompressionCapabilityCache.IsConfirmedCompressionSupported()` により実際に圧縮対応が確認済みのサイトでのみ圧縮プロファイルを参照。
+  - 保存時は `CompressionLearningState`（`PureCompressed` / `PureUncompressed` / `Mixed`）で分類し、再接続フォールバックや動的切替で圧縮・非圧縮が混在した転送 (`Mixed`) は学習キャッシュへの汚染を防ぐため確実に除外。
+- **【P2-03】初回接続と再接続の圧縮状態・フォールバック計測・キャッシュ更新を完全共通化 (`FtpTransferEngine.cs`, `TransferCompressionEngine.cs`)**:
+  - 通常転送・事前バックアップ双方の初回接続と再接続が同一の `TransferCompressionRuntimeTracker` 経由で `ShouldUseCompressionForNewConnection()`・`RecordFallback()`・`ObserveSftpConnectionNegotiated()`・`ObserveWebDavDownloadTransfer()` を実行。
+- **【P2-04】Auto-Compression へ実測性能・CPU 負荷による動的自動解除と均等ストライド大量サンプリングを実装 (`TransferCompressionEngine.cs`, `FtpTransferEngine.cs`)**:
+  - 4,000 件超の大量転送でも先頭だけでなくキュー全体を均等ストライドサンプリングして圧縮適性を偏りなく判定。
+  - `EvaluateMeasuredPerformance()` により、Auto-Turbo 2.0 の探索と競合しない定常状態 (`Optimized` / `Manual`) で非圧縮実績比 -15% 以上の速度低下・プロセス CPU 負荷 85% 以上・実測圧縮削減率 5% 未満が 2 連続ウィンドウ続いた場合、以降の接続を自動で通常転送へ切り替え (`DisabledByPerformanceGuard`)、サイト別比較キャッシュ（TTL 60 分）へ学習。
+- **【P2-05】Auto-Turbo 2.0 の実処理ワーカー数上限・下限・時間加重平均検証を厳密化 (`TransferPerformanceMonitor.cs`)**:
+  - `windowMaxActiveWorkers` および `windowMinActiveWorkers` を実際に適用し、減速途中の最大超過（例: 目標 9 に対し最大 12）や増速途中の最小未達（60% 未満）が混在した区間を確実に除外。
+- **【P2-06】転送終盤の探索抑制を初期探索・上方向探索・下方向探索の全経路へ統一適用 (`TransferPerformanceMonitor.cs`)**:
+  - 統一 `isQueueTail` 判定により、初期ベースライン確立時や下方向探索中に転送終盤へ移行した場合も追加の並列変更を行わず安全に `LockOptimal` へ収束（サーバー制限時の安全減速は従来どおり即時実行）。
+- **【P2-07】WebDAV の HTTP 自動展開をクライアント全体 OFF へ変更し、圧縮適性 GET のみ厳密ストリーミング展開 (`RemoteStorageClients.cs`, `docs/01_SYSTEM_SPECIFICATION.md`)**:
+  - `SocketsHttpHandler.AutomaticDecompression = DecompressionMethods.None` を常時維持し、圧縮適性ファイルの `GET` のみ明示的に `Accept-Encoding` を付与して実 `Content-Encoding` (`gzip`/`deflate`) を `GZipStream` / `DeflateStream` でストリーミング展開。`.gz`/`.zip` 等は一切展開せず生バイト列を 100% そのまま保存。
+- **【PreScan 追加高速化】`PrepareUploadBatchOptimizationPreScanAsync()` の事前スキャン用複数接続（最大 4 本）の確立自体も 50ms ずらしで並列化 (`FtpTransferEngine.cs`)**。
+- **【自動回帰テスト・実通信結合テスト・500 ファイルベンチマーク拡充】実ループバック HTTP WebDAV サーバー結合テスト（`gzip` HTML と生 `.gz` の SHA-256 検証）・混在学習除外＆再接続フォールバック・均等ストライド＆実測動的自動解除・厳密ワーカー上下限＆全経路終盤ロック・500 ファイル/18 MB ベンチマークの 5 件の `[Fact]` テストを追加（計 696 実行ケース：3 OS Core 659 ケース ＋ Windows 37 ケース）**。
+
 ## [v1.7.0] - 2026-12-15 (Auto-Compression［通信時自動圧縮・既定 ON］＋実環境ログ分析に基づく Auto-Turbo 2.0 過剰振動根絶＆親フォルダ事前スキャン最大 4 並列化)
 
 ### Added & Improved (安定性維持・内部高速化メイン・シンプル UI)

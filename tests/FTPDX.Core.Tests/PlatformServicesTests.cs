@@ -17556,5 +17556,342 @@ public sealed class PlatformServicesTests : IDisposable
         Assert.True(doc.RootElement.GetProperty("compression").GetProperty("compressionApplied").GetBoolean());
         Assert.Equal("zlib@openssh.com", doc.RootElement.GetProperty("compression").GetProperty("algorithm").GetString());
     }
+
+    [Fact]
+    public async Task WebDavRemoteStorageClient_RealLoopbackHttpServerVerifiesGzipDownloadSha256AndNeverDecompressesGzArchive()
+    {
+        // P2-01 & P2-07 (v1.7.1): Real loopback HTTP WebDAV server integration test!
+        // 1) /site/index.html (compressible): when preferDownloadCompression=true, client sends Accept-Encoding: gzip/deflate,
+        //    streams & decompresses gzip response, reports exact wireBytes < plaintextBytes into TransferCompressionRuntimeTracker,
+        //    and produces 100% identical SHA-256 as uncompressed download!
+        // 2) /site/archive.gz (already compressed): client MUST NOT send Accept-Encoding: gzip and MUST preserve exact raw .gz bytes!
+        string htmlText = string.Concat(Enumerable.Repeat("<html><body><h1>FTPDX v1.7.1 Auto-Compression Integrity Test</h1><p>Repeating content for high gzip ratio.</p></body></html>\n", 300));
+        byte[] htmlPlainBytes = System.Text.Encoding.UTF8.GetBytes(htmlText);
+        byte[] htmlGzipBytes;
+        using (var ms = new MemoryStream())
+        {
+            using (var gz = new System.IO.Compression.GZipStream(ms, System.IO.Compression.CompressionLevel.Optimal, leaveOpen: true))
+                gz.Write(htmlPlainBytes, 0, htmlPlainBytes.Length);
+            htmlGzipBytes = ms.ToArray();
+        }
+        Assert.True(htmlGzipBytes.Length < htmlPlainBytes.Length / 4);
+
+        // Real .gz binary archive file (stored on server as .gz)
+        byte[] archiveRawGzBytes;
+        using (var ms = new MemoryStream())
+        {
+            using (var gz = new System.IO.Compression.GZipStream(ms, System.IO.Compression.CompressionLevel.Optimal, leaveOpen: true))
+            {
+                byte[] inner = System.Text.Encoding.UTF8.GetBytes("ORIGINAL_STORED_GZ_ARCHIVE_PAYLOAD_MUST_STAY_COMPRESSED_ON_DISK");
+                gz.Write(inner, 0, inner.Length);
+            }
+            archiveRawGzBytes = ms.ToArray();
+        }
+
+        bool sawAcceptEncodingOnGz = false;
+        using var listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+        listener.Start();
+        int port = ((System.Net.IPEndPoint)listener.LocalEndpoint).Port;
+        using var serverCts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+
+        Task serverLoop = Task.Run(async () =>
+        {
+            while (!serverCts.IsCancellationRequested)
+            {
+                System.Net.Sockets.TcpClient? tcp = null;
+                try
+                {
+                    tcp = await listener.AcceptTcpClientAsync(serverCts.Token);
+                }
+                catch { break; }
+
+                _ = Task.Run(async () =>
+                {
+                    using (tcp)
+                    using (var ns = tcp.GetStream())
+                    {
+                        var headerBuf = new List<byte>(1024);
+                        var single = new byte[1];
+                        while (headerBuf.Count < 8192)
+                        {
+                            int r = await ns.ReadAsync(single, 0, 1, serverCts.Token);
+                            if (r <= 0) break;
+                            headerBuf.Add(single[0]);
+                            int len = headerBuf.Count;
+                            if (len >= 4 && headerBuf[len - 4] == '\r' && headerBuf[len - 3] == '\n' && headerBuf[len - 2] == '\r' && headerBuf[len - 1] == '\n')
+                                break;
+                        }
+                        string reqText = System.Text.Encoding.ASCII.GetString(headerBuf.ToArray());
+                        string firstLine = reqText.Split("\r\n")[0];
+                        bool hasGzipAccept = reqText.Contains("Accept-Encoding:", StringComparison.OrdinalIgnoreCase) &&
+                                             reqText.Contains("gzip", StringComparison.OrdinalIgnoreCase);
+
+                        byte[] body;
+                        string extraHeaders = "";
+                        string statusLine = "HTTP/1.1 200 OK";
+
+                        if (firstLine.StartsWith("PROPFIND ", StringComparison.OrdinalIgnoreCase))
+                        {
+                            statusLine = "HTTP/1.1 207 Multi-Status";
+                            body = System.Text.Encoding.UTF8.GetBytes("<?xml version=\"1.0\" encoding=\"utf-8\"?><d:multistatus xmlns:d=\"DAV:\"><d:response><d:href>/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>");
+                            extraHeaders = "Content-Type: application/xml\r\n";
+                        }
+                        else if (firstLine.Contains("/site/archive.gz", StringComparison.Ordinal))
+                        {
+                            if (hasGzipAccept) sawAcceptEncodingOnGz = true;
+                            body = archiveRawGzBytes;
+                            // Intentionally mimic misconfigured server sending Content-Encoding: gzip on .gz file!
+                            // Because client does NOT allow transparent decompression on .gz, raw bytes MUST be preserved verbatim!
+                            extraHeaders = "Content-Type: application/gzip\r\nContent-Encoding: gzip\r\n";
+                        }
+                        else if (firstLine.Contains("/site/index.html", StringComparison.Ordinal))
+                        {
+                            if (hasGzipAccept)
+                            {
+                                body = htmlGzipBytes;
+                                extraHeaders = "Content-Type: text/html\r\nContent-Encoding: gzip\r\n";
+                            }
+                            else
+                            {
+                                body = htmlPlainBytes;
+                                extraHeaders = "Content-Type: text/html\r\n";
+                            }
+                        }
+                        else
+                        {
+                            statusLine = "HTTP/1.1 404 Not Found";
+                            body = Array.Empty<byte>();
+                        }
+
+                        string respHead = $"{statusLine}\r\n{extraHeaders}Content-Length: {body.Length}\r\nConnection: close\r\n\r\n";
+                        byte[] headBytes = System.Text.Encoding.ASCII.GetBytes(respHead);
+                        await ns.WriteAsync(headBytes, 0, headBytes.Length, serverCts.Token);
+                        if (body.Length > 0)
+                            await ns.WriteAsync(body, 0, body.Length, serverCts.Token);
+                        await ns.FlushAsync(serverCts.Token);
+                    }
+                }, serverCts.Token);
+            }
+        });
+
+        try
+        {
+            var conn = new FtpConnectionInfo("127.0.0.1", port, "", "", EncryptionOption.WebDavHttp);
+            var siteCache = new SiteCompressionCapabilityCache();
+            var decision = new TransferCompressionDecision(true, true, TransferCompressionStatus.NegotiatedActive, "http-gzip/deflate", "test", 1.0, htmlPlainBytes.Length);
+            TransferCompressionTelemetry? lastTel = null;
+            var tracker = new TransferCompressionRuntimeTracker(
+                decision, EncryptionOption.WebDavHttp, "Download", "webdav://127.0.0.1",
+                siteCache, tel => lastTel = tel);
+
+            string htmlCompPath = Path.Combine(_tempRoot, "v171_dav_index_comp.html");
+            string htmlPlainPath = Path.Combine(_tempRoot, "v171_dav_index_plain.html");
+            string gzPath = Path.Combine(_tempRoot, "v171_dav_archive.gz");
+
+            await using (var davComp = new WebDavRemoteStorageClient(conn, preferDownloadCompression: true, onDownloadCompressionObserved: (enc, w, p) => tracker.ObserveWebDavDownloadTransfer(enc, w, p)))
+            {
+                await davComp.ConnectAsync(conn, null, CancellationToken.None);
+                var st1 = await davComp.DownloadFileAsync(htmlCompPath, "/site/index.html", null, CancellationToken.None);
+                Assert.Equal(FluentFTP.FtpStatus.Success, st1);
+                Assert.True(davComp.IsCompressionActive);
+                Assert.Equal("http-gzip", davComp.NegotiatedCompressionAlgorithm);
+                Assert.Equal(htmlGzipBytes.Length, davComp.LastDownloadWireBytes);
+                Assert.Equal(htmlPlainBytes.Length, davComp.LastDownloadPlaintextBytes);
+
+                var stGz = await davComp.DownloadFileAsync(gzPath, "/site/archive.gz", null, CancellationToken.None);
+                Assert.Equal(FluentFTP.FtpStatus.Success, stGz);
+            }
+
+            await using (var davOff = new WebDavRemoteStorageClient(conn, preferDownloadCompression: false))
+            {
+                await davOff.ConnectAsync(conn, null, CancellationToken.None);
+                var st2 = await davOff.DownloadFileAsync(htmlPlainPath, "/site/index.html", null, CancellationToken.None);
+                Assert.Equal(FluentFTP.FtpStatus.Success, st2);
+                Assert.False(davOff.IsCompressionActive);
+            }
+
+            // SHA-256 of compressed vs uncompressed HTML download MUST match original 100%!
+            string expectedHtmlSha = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(htmlPlainBytes));
+            Assert.Equal(expectedHtmlSha, Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(htmlCompPath))));
+            Assert.Equal(expectedHtmlSha, Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(htmlPlainPath))));
+
+            // .gz archive MUST NOT have sent Accept-Encoding: gzip and MUST retain exact original .gz SHA-256!
+            Assert.False(sawAcceptEncodingOnGz);
+            string expectedGzSha = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(archiveRawGzBytes));
+            Assert.Equal(expectedGzSha, Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(gzPath))));
+
+            // Tracker & telemetry reflect real WebDAV compression + exact measured wire/original bytes!
+            Assert.NotNull(lastTel);
+            Assert.True(lastTel!.CompressionApplied);
+            Assert.Equal("http-gzip", lastTel.Algorithm);
+            Assert.Equal(htmlGzipBytes.Length, lastTel.MeasuredCompressedWireBytes);
+            Assert.Equal(htmlPlainBytes.Length, lastTel.MeasuredOriginalBytes);
+            Assert.True(lastTel.MeasuredSavingsPercent > 70.0);
+            Assert.True(siteCache.IsConfirmedCompressionSupported("webdav://127.0.0.1", EncryptionOption.WebDavHttp));
+        }
+        finally
+        {
+            serverCts.Cancel();
+            try { listener.Stop(); } catch { }
+            try { await serverLoop; } catch { }
+        }
+    }
+
+    [Fact]
+    public void TransferCompressionRuntimeTracker_DetectsMixedStateOnReconnectFallbackAndExcludesFromLearningCache()
+    {
+        // P2-02 & P2-03 (v1.7.1):
+        // 1) Initial worker negotiates zlib@openssh.com -> PureCompressed.
+        // 2) Later reconnect encounters fallback -> transitions to Mixed, disables compression on future connections,
+        //    and RecordFinalThroughputForLearning MUST NOT pollute compressed/uncompressed throughput cache!
+        var cache = new SiteCompressionCapabilityCache();
+        Assert.False(cache.IsConfirmedCompressionSupported("sftp://h:22|u", EncryptionOption.Sftp));
+
+        var dec = new TransferCompressionDecision(true, true, TransferCompressionStatus.NegotiatedActive, "zlib@openssh.com", "test", 0.9, 1024 * 1024);
+        var tracker = new TransferCompressionRuntimeTracker(dec, EncryptionOption.Sftp, "Upload", "sftp://h:22|u", cache);
+
+        tracker.ObserveSftpConnectionNegotiated(true, "zlib@openssh.com");
+        Assert.Equal(CompressionLearningState.PureCompressed, tracker.LearningState);
+        Assert.True(tracker.ShouldUseCompressionForNewConnection());
+        Assert.True(cache.IsConfirmedCompressionSupported("sftp://h:22|u", EncryptionOption.Sftp));
+
+        // Reconnect fallback occurs!
+        tracker.RecordFallback("Reconnect compression handshake error");
+        Assert.Equal(CompressionLearningState.Mixed, tracker.LearningState);
+        Assert.False(tracker.ShouldUseCompressionForNewConnection());
+        Assert.Equal(1, tracker.FallbackCount);
+
+        // Mixed transfer MUST NOT record throughput into learning cache
+        tracker.RecordFinalThroughputForLearning(FileSizeBucket.Large, 10.0);
+        Assert.False(cache.IsConfirmedCompressionSupported("sftp://h:22|u", EncryptionOption.Sftp));
+    }
+
+    [Fact]
+    public void TransferCompressionEngine_UsesStratifiedLargeQueueSamplingAndDisablesCompressionOnMeasuredDegradationWithoutCompetingWithAutoTurbo()
+    {
+        // P2-04 (v1.7.1):
+        // 1) 6,000-file queue where first 2,000 are .jpg (incompressible) and last 4,000 are .html (compressible) ->
+        //    Stratified stride sampling MUST detect ~66% compressible and enable compression (old first-2000 cutoff missed it!).
+        var jobs = new List<TransferJob>(6000);
+        for (int i = 0; i < 2000; i++)
+            jobs.Add(new($"/img/p{i}.jpg", $"/tmp/p{i}.jpg", 10 * 1024, true, TransferJobKind.FileTransfer));
+        for (int i = 0; i < 4000; i++)
+            jobs.Add(new($"/pages/p{i}.html", $"/tmp/p{i}.html", 10 * 1024, true, TransferJobKind.FileTransfer));
+
+        var largeDecision = TransferCompressionPolicy.EvaluateBatchCompression(true, EncryptionOption.Sftp, "Upload", jobs);
+        Assert.True(largeDecision.AttemptCompression);
+        Assert.True(largeDecision.CompressibleByteRatio > 0.60);
+
+        // 2) Runtime adaptive compression guard:
+        //    - While Auto-Turbo is RampingUp, MUST NOT switch (zero conflict!)
+        //    - Once Auto-Turbo is Optimized, 2 consecutive windows slower than uncompressed baseline (12 MB/s vs 20 MB/s)
+        //      OR high CPU (>= 85%) MUST switch future connections to standard transfer & persist into SiteCompressionCapabilityCache!
+        var cache = new SiteCompressionCapabilityCache();
+        double fakeCpu = 25.0;
+        var tracker = new TransferCompressionRuntimeTracker(
+            largeDecision, EncryptionOption.Sftp, "Upload", "sftp://fastlan:22|u",
+            cache, uncompressedBaselineMBps: 20.0, cpuUsagePercentProvider: () => fakeCpu);
+        tracker.ObserveSftpConnectionNegotiated(true, "zlib@openssh.com");
+
+        // During RampingUp -> ignored even when slow!
+        Assert.False(tracker.EvaluateMeasuredPerformance(5.0, 12.0, AutoTurboPhaseState.RampingUp, out _));
+        Assert.True(tracker.ShouldUseCompressionForNewConnection());
+
+        // In Optimized: 1st degraded window (hysteresis) -> still active; 2nd consecutive degraded window -> switches OFF!
+        Assert.False(tracker.EvaluateMeasuredPerformance(10.0, 12.0, AutoTurboPhaseState.Optimized, out _));
+        Assert.True(tracker.ShouldUseCompressionForNewConnection());
+
+        Assert.True(tracker.EvaluateMeasuredPerformance(15.0, 12.0, AutoTurboPhaseState.Optimized, out string? reason));
+        Assert.False(string.IsNullOrWhiteSpace(reason));
+        Assert.False(tracker.ShouldUseCompressionForNewConnection());
+        Assert.Equal(1, tracker.RuntimeSwitchCount);
+        Assert.Equal(TransferCompressionStatus.DisabledByPerformanceGuard, tracker.BuildTelemetrySnapshot().Status);
+
+        // Next transfer on same site respects measured throughput learning!
+        var nextDecision = TransferCompressionPolicy.EvaluateBatchCompression(true, EncryptionOption.Sftp, "Upload", jobs, cache, "sftp://fastlan:22|u");
+        Assert.False(nextDecision.AttemptCompression);
+    }
+
+    [Fact]
+    public void ThroughputAutoTurboOptimizer_EnforcesStrictMaxAndMinWorkerBoundsAndUniversalQueueTailLock()
+    {
+        // P2-05 (v1.7.1): Strict max & min active-worker sustainability verification!
+        var optBounds = new ThroughputAutoTurboOptimizer(EncryptionOption.ExplicitFtps, windowDuration: TimeSpan.FromSeconds(3), stabilizationDelay: TimeSpan.Zero);
+        optBounds.ProposeWindowAdjustment(0.5, 0, 0, 9, 9, 32, false, 300, FileSizeBucket.Large);
+
+        // Upper-bound violation: target=9, actual=9, avg=9.4 (within 1.08), BUT windowMaxActiveWorkers=12 (unfinished scale-down!) -> MUST REJECT!
+        var pMaxViolation = optBounds.ProposeWindowAdjustment(4.0, 30L * 1024 * 1024, 15, currentTargetWorkers: 9, actualActiveWorkers: 9, effectiveSafetyCeiling: 32, hasConfirmedServerCap: false, remainingPendingJobs: 285, dominantBucket: FileSizeBucket.Large, windowMinActiveWorkers: 9, windowAvgActiveWorkers: 9.4, windowMaxActiveWorkers: 12);
+        Assert.Equal(AutoTurboSpeedAction.None, pMaxViolation.Action);
+        Assert.Null(optBounds.BestWorkers);
+
+        // Lower-bound violation: target=12, actual=12, avg=10.5 (>= 85%), BUT windowMinActiveWorkers=5 (< 60% floor 8 -> ramp-up bleed!) -> MUST REJECT!
+        var pMinViolation = optBounds.ProposeWindowAdjustment(8.0, 60L * 1024 * 1024, 30, currentTargetWorkers: 12, actualActiveWorkers: 12, effectiveSafetyCeiling: 32, hasConfirmedServerCap: false, remainingPendingJobs: 270, dominantBucket: FileSizeBucket.Large, windowMinActiveWorkers: 5, windowAvgActiveWorkers: 10.5, windowMaxActiveWorkers: 12);
+        Assert.Equal(AutoTurboSpeedAction.None, pMinViolation.Action);
+        Assert.Null(optBounds.BestWorkers);
+
+        // Clean sustained window: target=12, actual=12, min=11, avg=11.8, max=12 -> ACCEPTED!
+        var pClean = optBounds.ProposeWindowAdjustment(12.0, 100L * 1024 * 1024, 50, currentTargetWorkers: 12, actualActiveWorkers: 12, effectiveSafetyCeiling: 32, hasConfirmedServerCap: false, remainingPendingJobs: 250, dominantBucket: FileSizeBucket.Large, windowMinActiveWorkers: 11, windowAvgActiveWorkers: 11.8, windowMaxActiveWorkers: 12);
+        Assert.Equal(AutoTurboSpeedAction.RampUp, pClean.Action);
+        Assert.Equal(12, optBounds.BestWorkers);
+
+        // P2-06 (v1.7.1): Queue-tail lock applies to INITIAL baseline AND DOWNWARD probing!
+        // 1) Initial baseline when remainingPendingJobs=10 < target(8)*tailMultiplier(2)=16 -> MUST LockOptimal (NEVER RampUp)!
+        var optInitTail = ThroughputAutoTurboOptimizer.CreateForProduction(EncryptionOption.PlainFtp);
+        optInitTail.EvaluateWindow(0.5, 0, 0, 8, 8, 32, false, 18, FileSizeBucket.Small);
+        var dInitTail = optInitTail.EvaluateWindow(6.0, 100_000, 8, 8, 8, 32, false, remainingPendingJobs: 10, FileSizeBucket.Small);
+        Assert.Equal(AutoTurboSpeedAction.LockOptimal, dInitTail.Action);
+        Assert.Equal(8, dInitTail.TargetWorkers);
+
+        // 2) Downward probing entering queue tail -> converges cleanly with LockOptimal (no further ProbeDown / RampUp)!
+        var optDownTail = new ThroughputAutoTurboOptimizer(
+            EncryptionOption.ExplicitFtps,
+            windowDuration: TimeSpan.FromSeconds(3),
+            stabilizationDelay: TimeSpan.Zero,
+            minRemainingJobsToProbe: 5,
+            queueTailLockMultiplier: 2);
+        optDownTail.EvaluateWindow(0.5, 0, 0, 12, 12, 32, false, 200, FileSizeBucket.Large);
+        optDownTail.EvaluateWindow(4.0, (long)(63.0 * 1024 * 1024), 30, 12, 12, 32, false, 170, FileSizeBucket.Large); // 18 MB/s -> ramps 12 -> 16
+        optDownTail.EvaluateWindow(8.0, (long)(108.0 * 1024 * 1024), 50, 16, 16, 32, false, 150, FileSizeBucket.Large); // steps back 16 -> 12
+        optDownTail.EvaluateWindow(12.0, (long)(171.0 * 1024 * 1024), 80, 12, 12, 32, false, 120, FileSizeBucket.Large); // Optimized at 12
+        var dPd = optDownTail.EvaluateWindow(16.0, (long)(195.0 * 1024 * 1024), 90, 12, 12, 32, false, 110, FileSizeBucket.Large); // ProbeDown 12 -> 9
+        Assert.Equal(AutoTurboSpeedAction.ProbeDown, dPd.Action);
+        Assert.True(optDownTail.IsProbingDown);
+
+        // Now queue reaches tail (remaining=12 < 9*2=18) -> MUST LockOptimal at 9 instead of further probing!
+        var dTailStop = optDownTail.EvaluateWindow(20.0, (long)(235.0 * 1024 * 1024), 108, 9, 9, 32, false, remainingPendingJobs: 12, FileSizeBucket.Large);
+        Assert.Equal(AutoTurboSpeedAction.LockOptimal, dTailStop.Action);
+        Assert.Equal(9, dTailStop.TargetWorkers);
+        Assert.False(optDownTail.IsProbingDown);
+    }
+
+    [Fact]
+    public async Task TransferBenchmarkHarness_Completes500File18MBWebsiteUpdateScenarioWithFullIntegrity()
+    {
+        // v1.7.1: Controlled 500-file / ~18 MB website-update benchmark (Auto-Turbo 2.0 vs Fixed 12x)
+        var spec = new BenchmarkScenarioSpec(
+            Name: "WebsiteUpdate500Files18MB",
+            Protocol: EncryptionOption.PlainFtp,
+            FileCount: 500,
+            FileSizeBytes: 36 * 1024, // 500 * 36 KB ≈ 18 MB
+            SimulatedOptimalConcurrency: 12,
+            SimulatedServerLimit: 24,
+            BaseLatencyMs: 2,
+            VerifyPayloadSha256: true,
+            EvaluationWindowMs: 25);
+
+        var autoRes = await TransferBenchmarkHarness.RunControlledPoolBenchmarkAsync(spec, enableAutoTurbo: true, fixedWorkers: 5);
+        var fixed12Res = await TransferBenchmarkHarness.RunControlledPoolBenchmarkAsync(spec, enableAutoTurbo: false, fixedWorkers: 12);
+
+        Assert.True(autoRes.JobsAllCompleted);
+        Assert.True(autoRes.IntegrityVerified);
+        Assert.True(autoRes.UsedAutoTurbo2Optimizer);
+        Assert.Equal(500, autoRes.CompletedFiles);
+        Assert.Equal(0, autoRes.FailedFiles);
+
+        Assert.True(fixed12Res.JobsAllCompleted);
+        Assert.True(fixed12Res.IntegrityVerified);
+        Assert.Equal(500, fixed12Res.CompletedFiles);
+        Assert.Equal(0, fixed12Res.FailedFiles);
+    }
 }
 

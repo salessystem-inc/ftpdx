@@ -5,7 +5,7 @@
 # FTPDX システム全体仕様書
 
 - **プロダクト名**: FTPDX
-- **バージョン**: v1.7.0
+- **バージョン**: v1.7.1
 - **作成者**: salessystem-inc
 - **公式サイト**: https://ftpdx.jp/
 - **リポジトリ**: https://github.com/salessystem-inc/ftpdx
@@ -38,7 +38,7 @@
 | 多言語アーキテクチャ | 組込 `ja` / `en` + 外部 JSON 言語パック (`lang\*.json` / `%AppData%\FTPDX\lang\*.json`) |
 | ビルド方式 | `.bat` 1回実行による OS自動判別・.NET 10 SDK自動導入・単一 `.exe` 生成 |
 | CI/CD 自動配布 | GitHub Actions (`windows-latest`) による自動ビルド・タグリリース |
-| 配布形態 | ポータブル版（`dist\FTPDX.exe` / `dist-standalone\FTPDX.exe`）および Windows インストーラー版（`dist-installer\FTPDX_Setup_v1.7.0.exe` / `dist-installer-standalone\FTPDX_Setup_v1.7.0_standalone.exe`） |
+| 配布形態 | ポータブル版（`dist\FTPDX.exe` / `dist-standalone\FTPDX.exe`）および Windows インストーラー版（`dist-installer\FTPDX_Setup_v1.7.1.exe` / `dist-installer-standalone\FTPDX_Setup_v1.7.1_standalone.exe`） |
 
 ---
 
@@ -147,7 +147,7 @@ ftpdx/
   "code": "ko",
   "name": "한국어",
   "author": "Contributor Name",
-  "version": "1.7.0",
+  "version": "1.7.1",
   "strings": {
     "menu.conn": "연결(&C)"
   }
@@ -170,12 +170,13 @@ ftpdx/
 - `src/FTPDX.Core/SynchronizedBrowsingHelper.cs`: 異なる絶対パス起点間の双方向フォルダ連動解決・範囲外検知ヘルパー。
 - `src/FTPDX.Core/ServerProtectionPolicy.cs`: 環境区分・識別カラー・保護レベル（通常／確認強化／読み取り専用）・9 項目転送計画ガード・シンボリックリンク実体解決対応の作業フォルダ境界検証。
 
-## Auto-Compression（通信時自動圧縮）＆ v1.7.0 高速化仕様
+## Auto-Compression（通信時自動圧縮）＆ v1.7.1 高速化仕様
 
 - **概要（既定 ON）**: 対応するサーバー・プロトコルとの通信経路上のみでデータを透過的に自動圧縮し、サーバーやローカル PC に保存されるファイルの内容・拡張子・サイズ・SHA-256 ハッシュを一切変更せずに通信量を削減します（サーバー側への追加ソフト設置・設定変更不要）。
 - **プロトコル別対応状況**:
   - **SFTP**: 対応（`SSH.NET` 標準の認証後遅延圧縮 `zlib@openssh.com` 優先、`zlib` 次点、非対応サーバーは自動 `none`、接続異常時は自動フォールバック＋60 分 TTL キャッシュ）。
-  - **WebDAV ダウンロード**: 対応（圧縮適性ファイルの `GET` レスポンスのみ HTTP 標準の `gzip` / `deflate` 透過展開。アップロードは保存内容保護のため非圧縮固定）。
+  - **WebDAV ダウンロード**: 対応（`HttpClient` 全体の自動展開は常に OFF とし、圧縮適性ファイルの `GET` のみ明示的に `Accept-Encoding: gzip, deflate` を付与して実 `Content-Encoding` 応答をストリーミング展開＋実測通信量を記録。`.gz`/`.zip` 等およびアップロードは非圧縮・生バイト列そのまま保持）。
+  - **実測性能による動的最適化**: Auto-Turbo 2.0 と競合しない定常状態で、非圧縮実績比の速度低下・高 CPU 負荷（85% 以上）・実測削減率 5% 未満が 2 連続観測された場合に以降の接続を自動で通常転送へ切り替え、サイト別比較キャッシュ（TTL 60 分）へ学習。
   - **FTP / FTPS**: `FluentFTP 52.1.0` が `MODE Z` データストリーム透過圧縮に未対応のため安全に通常転送を維持。
   - **Amazon S3**: オブジェクト表現（`Content-Encoding`）改変防止のため対象外・通常転送を維持。
 - **Auto-Turbo 2.0 安定化 ＆ PreScan 並列化**: 最適化確定後の 25 秒最低維持時間・3 連続持続低下でのみ下方向再探索・キュー終盤ロック・評価指標明示 (`files/s` / `MB/s`)・親フォルダ事前スキャンの深さ階層別最大 4 並列化を統合しています。

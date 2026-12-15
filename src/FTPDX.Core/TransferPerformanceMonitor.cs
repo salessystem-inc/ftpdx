@@ -1773,24 +1773,35 @@ public sealed class ThroughputAutoTurboOptimizer
             return NoOpProposal(currentTargetWorkers, _phaseState, elapsedSeconds, windowConsumed: true);
         }
 
-        // P2-01 & P2-02 (v1.6.3/v1.6.4): 実処理ワーカー数の下限・上限・時間加重平均のすべてが目標並列数と整合しているか検証
+        // P2-05 (v1.7.1): 計測区間内の最大・最小・時間加重平均のすべてを用いて、
+        // 増速立ち上げ途中や減速縮退途中など異なる並列数が混在した区間を厳密に除外する
         int requiredActive = Math.Min(currentTargetWorkers, Math.Max(1, remainingPendingJobs + actualProcessingWorkers));
         bool sustainedTarget;
         if (windowAvgActiveWorkers.HasValue)
         {
-            // 時間加重平均が目標の 85%〜115% の範囲にあり、かつ現在処理中数が目標超過（縮退未完了）でなければ確定サンプル採用
-            sustainedTarget =
+            // 上限検証: 終了時点の実処理数が目標以内、かつ区間最大が目標を大幅に超過（縮退未完了）していないこと
+            bool upperOk =
                 actualProcessingWorkers <= currentTargetWorkers &&
+                windowAvgActiveWorkers.Value <= currentTargetWorkers * 1.08 &&
+                (!windowMaxActiveWorkers.HasValue ||
+                 windowMaxActiveWorkers.Value <= currentTargetWorkers ||
+                 (windowMaxActiveWorkers.Value <= currentTargetWorkers + 1 && windowAvgActiveWorkers.Value <= currentTargetWorkers * 1.03));
+
+            // 下限検証: 時間加重平均が目標の 85% 以上であり、かつ区間最小が立ち上げ過渡期レベル（60%未満や 0）に落ちていないこと
+            int minFloor = requiredActive <= 1 ? 1 : Math.Max(1, (int)Math.Ceiling(requiredActive * 0.60));
+            bool lowerOk =
                 windowAvgActiveWorkers.Value >= requiredActive * 0.85 &&
-                windowAvgActiveWorkers.Value <= currentTargetWorkers * 1.15;
-            if (sustainedTarget && windowMinActiveWorkers.HasValue && windowMinActiveWorkers.Value < requiredActive && windowAvgActiveWorkers.Value < requiredActive * 0.85)
-            {
-                sustainedTarget = false;
-            }
+                (!windowMinActiveWorkers.HasValue || windowMinActiveWorkers.Value >= minFloor);
+
+            sustainedTarget = upperOk && lowerOk;
         }
         else
         {
-            sustainedTarget = actualProcessingWorkers >= requiredActive && actualProcessingWorkers <= currentTargetWorkers;
+            sustainedTarget =
+                actualProcessingWorkers >= requiredActive &&
+                actualProcessingWorkers <= currentTargetWorkers &&
+                (!windowMaxActiveWorkers.HasValue || windowMaxActiveWorkers.Value <= currentTargetWorkers) &&
+                (!windowMinActiveWorkers.HasValue || windowMinActiveWorkers.Value >= requiredActive);
         }
         if (!sustainedTarget)
         {
@@ -1831,6 +1842,9 @@ public sealed class ThroughputAutoTurboOptimizer
             _confirmedByWorkers[currentTargetWorkers] = new ConcurrencySample(currentTargetWorkers, mbps, fps, dominantBucket, 1);
         }
 
+        int queueTailThreshold = Math.Max(_minRemainingJobsToProbe, currentTargetWorkers * _queueTailLockMultiplier);
+        bool isQueueTail = remainingPendingJobs < queueTailThreshold;
+
         if (!_hasBaseline || !_bestWorkers.HasValue)
         {
             _hasBaseline = true;
@@ -1844,7 +1858,8 @@ public sealed class ThroughputAutoTurboOptimizer
             _bestBucket = dominantBucket;
             _isProbingDown = false;
 
-            if (remainingPendingJobs < _minRemainingJobsToProbe || currentTargetWorkers >= effectiveSafetyCeiling)
+            // P2-06 (v1.7.1): 初期探索でもキュー終盤 (isQueueTail) は追加接続を行わず現在値で収束する
+            if (isQueueTail || currentTargetWorkers >= effectiveSafetyCeiling)
             {
                 return new ThroughputAdjustmentProposal(
                     AutoTurboSpeedAction.LockOptimal, currentTargetWorkers, AutoTurboPhaseState.Optimized,
@@ -1895,9 +1910,30 @@ public sealed class ThroughputAutoTurboOptimizer
             double vsDegradedRatio = _preDownProbeScore > 0.0001 ? (score - _preDownProbeScore) / _preDownProbeScore : 0.0;
             double vsDegradedPct = vsDegradedRatio * 100.0;
 
+            // P2-06 (v1.7.1): 下方向探索中に転送終盤へ入った場合は追加の減速／復帰を行わず現在並列数で安全収束する
+            if (isQueueTail)
+            {
+                bool keepCurrentAsBest = vsDegradedRatio >= -_stepDownDropThreshold;
+                return new ThroughputAdjustmentProposal(
+                    AutoTurboSpeedAction.LockOptimal, currentTargetWorkers, AutoTurboPhaseState.Optimized,
+                    mbps, fps, vsDegradedPct,
+                    $"[終盤収束] 残件数 {remainingPendingJobs:N0} 件のため下方向探索を終了し {currentTargetWorkers}並列 ({mbps:0.00} MB/s) で完了まで維持",
+                    IsDetailedLogOnly: false, WindowConsumed: true, EvaluationElapsedSec: elapsedSeconds,
+                    RequiresLimitChange: false, CommitStateChangeOnApproval: true,
+                    UpdateBaselineOnCommit: false, _baselineMBps, _baselineFilesPerSec, _baselineBucket,
+                    UpdateBestOnCommit: keepCurrentAsBest,
+                    CandidateBestWorkers: keepCurrentAsBest ? currentTargetWorkers : _bestWorkers,
+                    CandidateBestScore: keepCurrentAsBest ? score : _bestScore,
+                    CandidateBestMBps: keepCurrentAsBest ? mbps : _bestMBps,
+                    CandidateBestFilesPerSec: keepCurrentAsBest ? fps : _bestFilesPerSec,
+                    CandidateBestBucket: keepCurrentAsBest ? dominantBucket : _bestBucket,
+                    NextIsProbingDown: false, _preDownProbeWorkers, _preDownProbeScore, _preDownProbeMBps, _preDownProbeFilesPerSec,
+                    NextConsecutiveDegradations: 0, UpdateLastChangeElapsedOnCommit: true);
+            }
+
             if (vsDegradedRatio >= _rampUpImproveThreshold)
             {
-                if (currentTargetWorkers > 1 && remainingPendingJobs >= Math.Max(_minRemainingJobsToProbe, currentTargetWorkers))
+                if (currentTargetWorkers > 1 && !isQueueTail)
                 {
                     int nextLower = ComputeLowerProbeStep(currentTargetWorkers);
                     if (nextLower < currentTargetWorkers)
@@ -1955,7 +1991,7 @@ public sealed class ThroughputAutoTurboOptimizer
             }
         }
 
-        if (remainingPendingJobs < Math.Max(_minRemainingJobsToProbe, currentTargetWorkers * _queueTailLockMultiplier))
+        if (isQueueTail)
         {
             return NoOpProposal(currentTargetWorkers, _phaseState, elapsedSeconds, windowConsumed: true, mbps, fps);
         }
