@@ -16014,5 +16014,428 @@ public sealed class PlatformServicesTests : IDisposable
         Assert.False(legacyCustom.EnableAutoTurboConcurrency);
         Assert.Equal(2, legacyCustom.DefaultWorkers);
     }
+
+    [Fact]
+    public void ServerProtectionHelper_FormatBackupFinalStatusSuffixDisplaysFailedCountEvenWhenReconciliationIsVerified()
+    {
+        // P2-02 (v1.6.0): Even when post-upload reconciliation of backed-up files is Verified,
+        // non-zero BackupSummary.FailedCount MUST still be displayed prominently in the final status!
+        var bsumWithFail = new UploadBackupSummary(
+            Enabled: true,
+            SnapshotDirectory: _tempRoot,
+            CheckedCount: 950,
+            BackedUpCount: 800,
+            NewFileCount: 150,
+            FailedCount: 50,
+            TotalBytes: 2_000_000,
+            WasCanceled: false,
+            AuthFailed: false,
+            AbortedUpload: false,
+            AbortReason: null,
+            ReconciliationStatus: BackupReconciliationStatus.Verified);
+
+        string suffix = ServerProtectionHelper.FormatBackupFinalStatusSuffix(bsumWithFail, LocalizationManager.T);
+        Assert.Contains("800", suffix);
+        Assert.Contains("50", suffix);
+        Assert.Contains("150", suffix);
+
+        // When FailedCount == 0 and BackedUpCount == 800, no failure suffix appears
+        var bsumClean = bsumWithFail with { FailedCount = 0 };
+        string cleanSuffix = ServerProtectionHelper.FormatBackupFinalStatusSuffix(bsumClean, LocalizationManager.T);
+        Assert.Contains("800", cleanSuffix);
+        Assert.DoesNotContain("50", cleanSuffix);
+    }
+
+    [Fact]
+    public async Task FinalizeBackupAbortedOrCanceledUploadResultAsync_PropagatesSecurityRejectionAndWritesTransferResultJson()
+    {
+        // P2-03 (v1.6.0):
+        // 1) Pre-upload backup security rejection -> propagates SecurityRejected=true, FatalAbortReason,
+        //    UnexpectedWorkerExceptionCount, AND writes transfer_result.json into SnapshotDirectory!
+        string snapDir = Path.Combine(_tempRoot, "v160_p203_bk_abort");
+        Directory.CreateDirectory(snapDir);
+        var conn = new FtpConnectionInfo("prod.example.jp", 22, "deploy", "pw", EncryptionOption.Sftp);
+        var jobs = new List<TransferJob>
+        {
+            new("/httpdocs/index.php", Path.Combine(_tempRoot, "index.php"), 1024, true, TransferJobKind.FileTransfer)
+        };
+        var abortedBk = new UploadBackupSummary(
+            Enabled: true,
+            SnapshotDirectory: snapDir,
+            CheckedCount: 0,
+            BackedUpCount: 0,
+            NewFileCount: 0,
+            FailedCount: 1,
+            TotalBytes: 0,
+            WasCanceled: false,
+            AuthFailed: false,
+            AbortedUpload: true,
+            AbortReason: "SSH host key fingerprint mismatch during backup",
+            SecurityRejected: true,
+            UnexpectedWorkerExceptionCount: 1);
+
+        var resAbort = await FtpTransferEngine.FinalizeBackupAbortedOrCanceledUploadResultAsync(
+            jobs, new List<FailedTransferItem>(), abortedBk, "sftp://prod.example.jp:22|deploy", conn, "sess-160");
+
+        Assert.True(resAbort.SecurityRejected);
+        Assert.False(resAbort.AuthFailed);
+        Assert.False(resAbort.WasCanceled);
+        Assert.Equal("SSH host key fingerprint mismatch during backup", resAbort.FatalAbortReason);
+        Assert.Equal(1, resAbort.UnexpectedWorkerExceptionCount);
+        Assert.Equal(1, resAbort.Failed);
+
+        string metaPath = Path.Combine(snapDir, "transfer_result.json");
+        Assert.True(File.Exists(metaPath));
+        using (var doc = System.Text.Json.JsonDocument.Parse(File.ReadAllText(metaPath)))
+        {
+            Assert.True(doc.RootElement.GetProperty("securityRejected").GetBoolean());
+            Assert.Equal("SSH host key fingerprint mismatch during backup", doc.RootElement.GetProperty("fatalAbortReason").GetString());
+            Assert.Equal(1, doc.RootElement.GetProperty("unexpectedWorkerExceptionCount").GetInt32());
+            Assert.Equal(1, doc.RootElement.GetProperty("backupFailedCount").GetInt32());
+        }
+
+        // 2) Pre-upload backup cancellation -> WasCanceled=true, CanceledItems preserved, AND transfer_result.json written!
+        string snapCancelDir = Path.Combine(_tempRoot, "v160_p203_bk_cancel");
+        Directory.CreateDirectory(snapCancelDir);
+        var canceledBk = abortedBk with { SnapshotDirectory = snapCancelDir, WasCanceled = true, SecurityRejected = false, AbortReason = "キャンセルされました" };
+        var resCancel = await FtpTransferEngine.FinalizeBackupAbortedOrCanceledUploadResultAsync(
+            jobs, new List<FailedTransferItem>(), canceledBk, "sftp://prod.example.jp:22|deploy", conn, "sess-160");
+
+        Assert.True(resCancel.WasCanceled);
+        Assert.Equal(1, resCancel.CanceledCount);
+        Assert.NotNull(resCancel.CanceledItems);
+        Assert.Single(resCancel.CanceledItems!);
+        Assert.True(File.Exists(Path.Combine(snapCancelDir, "transfer_result.json")));
+    }
+
+    [Fact]
+    public void TransferPerformanceMonitor_MeasuresPhasesThroughputSizeBucketsAndFormatsJsonCsvReportsAccurately()
+    {
+        // v1.6.0: Deterministic mock-clock verification of phase timing, MB/s, files/s, size buckets, & report formatting!
+        TimeSpan fakeElapsed = TimeSpan.Zero;
+        var mon = new TransferPerformanceMonitor(
+            protocolName: "ExplicitFtps",
+            direction: "Upload",
+            autoTurboEnabled: true,
+            backupEnabled: true,
+            totalJobs: 10,
+            initialWorkers: 5,
+            elapsedProvider: () => fakeElapsed,
+            startedAtUtc: new DateTime(2026, 12, 15, 5, 0, 0, DateTimeKind.Utc));
+
+        using (mon.MeasurePhase(TransferPhaseKind.ParentPreScan))
+        {
+            fakeElapsed += TimeSpan.FromSeconds(1);
+        }
+        using (mon.MeasurePhase(TransferPhaseKind.PreUploadBackup))
+        {
+            fakeElapsed += TimeSpan.FromSeconds(2);
+        }
+        using (mon.MeasurePhase(TransferPhaseKind.FileTransfer))
+        {
+            for (int i = 0; i < 8; i++)
+            {
+                fakeElapsed += TimeSpan.FromSeconds(0.5);
+                mon.RecordFileCompleted(2L * 1024 * 1024); // 2 MB -> Large bucket
+                mon.RecordActiveWorkersSample(12);
+                mon.CaptureLiveSnapshot(12, 12, 0, 0, 0, AutoTurboPhaseState.Optimized);
+            }
+        }
+        mon.RecordFileSkipped();
+        mon.RecordFileFailed();
+        mon.RecordRetry();
+        mon.RecordReconnect();
+        mon.RecordThrottleHit(TimeSpan.FromSeconds(1.5));
+
+        var report = mon.BuildFinalReport(
+            finalTargetWorkers: 12,
+            optimalWorkersCandidate: 12,
+            baselineInitialMBps: 2.0,
+            optimalMBps: 4.0,
+            speedImprovementPercent: 100.0);
+
+        Assert.Equal(TimeSpan.FromSeconds(7), report.TotalWallDuration);
+        Assert.Equal(8, report.CompletedFiles);
+        Assert.Equal(1, report.SkippedFiles);
+        Assert.Equal(1, report.FailedFiles);
+        Assert.Equal(16L * 1024 * 1024, report.TransferredBytes);
+        Assert.Equal(FileSizeBucket.Large, report.DominantSizeBucket);
+        Assert.Equal(12, report.MaxActiveWorkers);
+        Assert.Equal(12, report.OptimalWorkersCandidate);
+        Assert.Equal(1, report.RetryCount);
+        Assert.Equal(1, report.ReconnectCount);
+        Assert.Equal(1, report.ThrottleHitCount);
+        Assert.Equal(TimeSpan.FromSeconds(1), report.PhaseWallDurations[TransferPhaseKind.ParentPreScan]);
+        Assert.Equal(TimeSpan.FromSeconds(2), report.PhaseWallDurations[TransferPhaseKind.PreUploadBackup]);
+        Assert.Equal(TimeSpan.FromSeconds(4), report.PhaseWallDurations[TransferPhaseKind.FileTransfer]);
+
+        string text = report.FormatTextReport(LocalizationManager.T);
+        Assert.Contains("12", text);
+        Assert.Contains("+100.0%", text);
+
+        string json = report.ToJson();
+        using var doc = System.Text.Json.JsonDocument.Parse(json);
+        Assert.Equal(8, doc.RootElement.GetProperty("completedFiles").GetInt32());
+        Assert.Equal(12, doc.RootElement.GetProperty("optimalWorkersCandidate").GetInt32());
+
+        string csv = report.ToCsv();
+        Assert.Contains("ExplicitFtps", csv);
+        Assert.Contains("Large", csv);
+    }
+
+    [Fact]
+    public void ThroughputAutoTurboOptimizer_RampsUpOnImprovementStepsDownOnDegradationAndPreventsOscillationAndSizeBucketConfusion()
+    {
+        // v1.6.0 Auto-Turbo 2.0: Deterministic speed-curve verification!
+        // Optimal speed is at 12 workers (18 MB/s). At 16 workers speed drops to 13 MB/s (-27.8%) -> steps back to 12!
+        var opt = new ThroughputAutoTurboOptimizer(
+            EncryptionOption.ExplicitFtps,
+            windowDuration: TimeSpan.FromSeconds(3),
+            stabilizationDelay: TimeSpan.FromSeconds(1),
+            reevaluationInterval: TimeSpan.FromSeconds(60),
+            rampUpImproveThreshold: 0.05,
+            stepDownDropThreshold: 0.10,
+            minRemainingJobsToProbe: 5);
+
+        // Init anchor at t=0.5s
+        var d0 = opt.EvaluateWindow(0.5, 0, 0, currentTargetWorkers: 5, actualActiveWorkers: 5, effectiveSafetyCeiling: 32, hasConfirmedServerCap: false, remainingPendingJobs: 500, dominantBucket: FileSizeBucket.Large);
+        Assert.Equal(AutoTurboSpeedAction.None, d0.Action);
+
+        // Window 1 (t=4.0s, dt=3.5s): 5 workers @ 8 MB/s (28 MB) -> baseline established -> probes 5 -> 8!
+        long b1 = (long)(28.0 * 1024 * 1024);
+        var d1 = opt.EvaluateWindow(4.0, b1, 14, currentTargetWorkers: 5, actualActiveWorkers: 5, effectiveSafetyCeiling: 32, hasConfirmedServerCap: false, remainingPendingJobs: 486, dominantBucket: FileSizeBucket.Large);
+        Assert.Equal(AutoTurboSpeedAction.RampUp, d1.Action);
+        Assert.Equal(8, d1.TargetWorkers);
+
+        // While active workers haven't caught up to target 8 yet (only 6 active) -> MUST NOT learn premature speed!
+        var dPartial = opt.EvaluateWindow(8.5, b1 + (long)(10.0 * 1024 * 1024), 20, currentTargetWorkers: 8, actualActiveWorkers: 6, effectiveSafetyCeiling: 32, hasConfirmedServerCap: false, remainingPendingJobs: 480, dominantBucket: FileSizeBucket.Large);
+        Assert.Equal(AutoTurboSpeedAction.None, dPartial.Action);
+
+        // Window 2 (t=12.0s, dt=3.5s): 8 workers active @ 14 MB/s (+75%) -> ramps 8 -> 12!
+        long b2 = b1 + (long)(10.0 * 1024 * 1024) + (long)(49.0 * 1024 * 1024);
+        var d2 = opt.EvaluateWindow(12.0, b2, 44, currentTargetWorkers: 8, actualActiveWorkers: 8, effectiveSafetyCeiling: 32, hasConfirmedServerCap: false, remainingPendingJobs: 456, dominantBucket: FileSizeBucket.Large);
+        Assert.Equal(AutoTurboSpeedAction.RampUp, d2.Action);
+        Assert.Equal(12, d2.TargetWorkers);
+
+        // Window 3 (t=16.0s, dt=4.0s): 12 workers active @ 18 MB/s -> ramps 12 -> 16!
+        long b3 = b2 + (long)(72.0 * 1024 * 1024);
+        var d3 = opt.EvaluateWindow(16.0, b3, 80, currentTargetWorkers: 12, actualActiveWorkers: 12, effectiveSafetyCeiling: 32, hasConfirmedServerCap: false, remainingPendingJobs: 420, dominantBucket: FileSizeBucket.Large);
+        Assert.Equal(AutoTurboSpeedAction.RampUp, d3.Action);
+        Assert.Equal(16, d3.TargetWorkers);
+        Assert.Equal(12, opt.BestWorkers);
+
+        // Window 4 (t=20.0s, dt=4.0s): 16 workers drops to 13 MB/s (-27.8%) -> steps back down to 12!
+        long b4 = b3 + (long)(52.0 * 1024 * 1024);
+        var d4 = opt.EvaluateWindow(20.0, b4, 106, currentTargetWorkers: 16, actualActiveWorkers: 16, effectiveSafetyCeiling: 32, hasConfirmedServerCap: false, remainingPendingJobs: 394, dominantBucket: FileSizeBucket.Large);
+        Assert.Equal(AutoTurboSpeedAction.StepDownToBest, d4.Action);
+        Assert.Equal(12, d4.TargetWorkers);
+        Assert.Equal(AutoTurboPhaseState.BackingOff, d4.PhaseState);
+
+        // Size bucket suddenly switches from Large -> Small: MUST re-baseline instead of wrongly comparing Large MB/s against Small MB/s!
+        long b5 = b4 + (long)(2.0 * 1024 * 1024);
+        var dBucketShift = opt.EvaluateWindow(25.0, b5, 306, currentTargetWorkers: 12, actualActiveWorkers: 12, effectiveSafetyCeiling: 32, hasConfirmedServerCap: false, remainingPendingJobs: 194, dominantBucket: FileSizeBucket.Small);
+        Assert.Equal(AutoTurboSpeedAction.None, dBucketShift.Action);
+        Assert.Equal(12, dBucketShift.TargetWorkers);
+    }
+
+    [Fact]
+    public void AutoTurboConcurrencyController_TryApplyThroughputAdjustmentNeverExceedsEffectiveSafetyCeiling()
+    {
+        // v1.6.0: Safety ceiling (e.g. learned server cap = 8) strictly outranks throughput optimization requests (e.g. 16)!
+        DateTime fakeNow = new DateTime(2026, 12, 15, 5, 30, 0, DateTimeKind.Utc);
+        var ctrl = new AutoTurboConcurrencyController(
+            EncryptionOption.ExplicitFtps, totalJobs: 500,
+            learnedSiteCap: 8,
+            utcNowProvider: () => fakeNow);
+
+        var (changed1, prev1, applied1) = ctrl.TryApplyThroughputAdjustment(16);
+        Assert.True(changed1);
+        Assert.Equal(5, prev1);
+        Assert.Equal(8, applied1); // Clamped strictly to safety ceiling 8!
+
+        // Stepping down for better speed (8 -> 6) is allowed without lowering safety ceiling 8
+        var (changed2, prev2, applied2) = ctrl.TryApplyThroughputAdjustment(6);
+        Assert.True(changed2);
+        Assert.Equal(8, prev2);
+        Assert.Equal(6, applied2);
+        Assert.Equal(8, ctrl.EffectiveCeiling);
+
+        // SitePerformanceProfileCache stores & expires after TTL cleanly without credentials
+        var profCache = new SitePerformanceProfileCache(ttl: TimeSpan.FromMinutes(60), utcNowProvider: () => fakeNow);
+        profCache.RecordProfile(new SitePerformanceProfile("ftp://h:21|u", EncryptionOption.ExplicitFtps, "Upload", false, FileSizeBucket.Small, 12, 15.5, 180.0, 1000, fakeNow));
+        Assert.True(profCache.TryGetProfile("ftp://h:21|u", "Upload", false, FileSizeBucket.Small, out var prof));
+        Assert.Equal(12, prof.OptimalWorkers);
+
+        fakeNow = fakeNow.AddMinutes(61);
+        Assert.False(profCache.TryGetProfile("ftp://h:21|u", "Upload", false, FileSizeBucket.Small, out _));
+    }
+
+    [Fact]
+    public async Task TransferBenchmarkHarness_RunsControlledAutoTurbo2PoolBenchmarkWithFullIntegrity()
+    {
+        // v1.6.0: Exercise developer benchmark harness end-to-end on real RunManagedWorkerPoolWithSlotAsync!
+        var spec = new BenchmarkScenarioSpec(
+            Name: "SmallBatch40",
+            Protocol: EncryptionOption.ExplicitFtps,
+            FileCount: 40,
+            FileSizeBytes: 8192,
+            SimulatedOptimalConcurrency: 8,
+            SimulatedServerLimit: 10,
+            BaseLatencyMs: 2);
+
+        var autoMetrics = await TransferBenchmarkHarness.RunControlledPoolBenchmarkAsync(spec, enableAutoTurbo: true, fixedWorkers: 5);
+        var fixedMetrics = await TransferBenchmarkHarness.RunControlledPoolBenchmarkAsync(spec, enableAutoTurbo: false, fixedWorkers: 5);
+
+        Assert.True(autoMetrics.IntegrityVerified);
+        Assert.Equal(40, autoMetrics.CompletedFiles);
+        Assert.Equal(0, autoMetrics.FailedFiles);
+        Assert.True(autoMetrics.MaxActiveWorkers >= 1);
+
+        Assert.True(fixedMetrics.IntegrityVerified);
+        Assert.Equal(40, fixedMetrics.CompletedFiles);
+        Assert.Equal(0, fixedMetrics.FailedFiles);
+    }
+
+    [Fact]
+    public void ThroughputAutoTurboOptimizer_SettlesFromBackingOffToOptimizedAndResetsBaselineDuringStabilization()
+    {
+        // v1.6.1:
+        // 1) Stabilization delay after concurrency change resets transient byte/time baseline so old-worker bytes don't pollute the next window!
+        // 2) After BackingOff to best workers (12), once throughput stabilizes at 12 workers, phase MUST transition BackingOff -> Optimized!
+        var opt = new ThroughputAutoTurboOptimizer(
+            EncryptionOption.ExplicitFtps,
+            windowDuration: TimeSpan.FromSeconds(3),
+            stabilizationDelay: TimeSpan.FromSeconds(2),
+            reevaluationInterval: TimeSpan.FromSeconds(60),
+            rampUpImproveThreshold: 0.05,
+            stepDownDropThreshold: 0.10,
+            minRemainingJobsToProbe: 5);
+
+        opt.EvaluateWindow(0.5, 0, 0, 5, 5, 32, false, 500, FileSizeBucket.Large);
+        long b1 = (long)(30.0 * 1024 * 1024); // 5w @ ~8.57 MB/s -> ramps 5 -> 8 at t=4.0
+        var d1 = opt.EvaluateWindow(4.0, b1, 15, 5, 5, 32, false, 485, FileSizeBucket.Large);
+        Assert.Equal(AutoTurboSpeedAction.RampUp, d1.Action);
+        Assert.Equal(8, d1.TargetWorkers);
+
+        // At t=5.0 (within 2s stabilization delay after t=4.0), transient spike of 100 MB MUST be discarded as stabilization baseline reset!
+        long bTransient = b1 + (long)(100.0 * 1024 * 1024);
+        var dStab = opt.EvaluateWindow(5.0, bTransient, 65, 8, 8, 32, false, 435, FileSizeBucket.Large);
+        Assert.Equal(AutoTurboSpeedAction.None, dStab.Action);
+
+        // At t=8.5 (3.5s after stabilization reset at t=5.0), 8w actually delivers only 14 MB (4 MB/s, far below 8.57 MB/s!) ->
+        // Proves transient 100 MB did NOT pollute the window! Immediately backs off 8 -> 5!
+        long bSlow = bTransient + (long)(14.0 * 1024 * 1024);
+        var dBack = opt.EvaluateWindow(8.5, bSlow, 72, 8, 8, 32, false, 428, FileSizeBucket.Large);
+        Assert.Equal(AutoTurboSpeedAction.StepDownToBest, dBack.Action);
+        Assert.Equal(5, dBack.TargetWorkers);
+        Assert.Equal(AutoTurboPhaseState.BackingOff, dBack.PhaseState);
+
+        // At t=10.0 (stabilization reset after backoff at t=8.5)
+        long bPostBack = bSlow + (long)(12.0 * 1024 * 1024);
+        opt.EvaluateWindow(10.0, bPostBack, 78, 5, 5, 32, false, 422, FileSizeBucket.Large);
+
+        // At t=13.5 (3.5s at 5w delivering ~8.57 MB/s again -> stable within -10%..+5%) -> MUST transition BackingOff -> Optimized!
+        long bSettled = bPostBack + (long)(30.0 * 1024 * 1024);
+        var dOpt = opt.EvaluateWindow(13.5, bSettled, 93, 5, 5, 32, false, 407, FileSizeBucket.Large);
+        Assert.Equal(AutoTurboSpeedAction.LockOptimal, dOpt.Action);
+        Assert.Equal(AutoTurboPhaseState.Optimized, dOpt.PhaseState);
+        Assert.Equal(AutoTurboPhaseState.Optimized, opt.PhaseState);
+    }
+
+    [Fact]
+    public void TransferPerformanceMonitor_TracksRetriedBytesPriorPhasesAndPostPhaseReconciliationConsistently()
+    {
+        // v1.6.1: Verify retry byte deduction + RetriedBytes tracking + prior sequential phases + WithPostPhaseDuration!
+        TimeSpan fakeElapsed = TimeSpan.Zero;
+        var mon = new TransferPerformanceMonitor(
+            "Sftp", "Upload", autoTurboEnabled: true, backupEnabled: true, totalJobs: 2, initialWorkers: 5,
+            elapsedProvider: () => fakeElapsed,
+            startedAtUtc: new DateTime(2026, 12, 15, 6, 0, 0, DateTimeKind.Utc));
+
+        mon.AddPriorPhaseDurations(new Dictionary<TransferPhaseKind, TimeSpan>
+        {
+            [TransferPhaseKind.LocalScan] = TimeSpan.FromSeconds(1),
+            [TransferPhaseKind.PreUploadBackup] = TimeSpan.FromSeconds(3)
+        });
+
+        // Simulate partial stream of 512KB that retries and then succeeds with 1MB
+        fakeElapsed += TimeSpan.FromSeconds(2);
+        mon.RecordBytesProgress(512 * 1024);
+        mon.RecordBytesProgress(-(512 * 1024));
+        mon.RecordRetriedBytes(512 * 1024);
+        mon.RecordRetry();
+        mon.RecordReconnect();
+        mon.RecordThrottleWait(TimeSpan.FromSeconds(1.2));
+        mon.RecordFileCompleted(1024 * 1024);
+
+        Assert.Equal(1024 * 1024, mon.TransferredBytes);
+        Assert.Equal(512 * 1024, mon.RetriedBytes);
+
+        var baseReport = mon.BuildFinalReport(finalTargetWorkers: 8);
+        // TotalWallDuration = monitorElapsed(2s) + LocalScan(1s) + PreUploadBackup(3s) = 6s
+        Assert.Equal(TimeSpan.FromSeconds(6), baseReport.TotalWallDuration);
+        Assert.Equal(512 * 1024, baseReport.RetriedBytes);
+        Assert.Equal(1, baseReport.RetryCount);
+        Assert.Equal(1, baseReport.ReconnectCount);
+        Assert.Equal(TimeSpan.FromSeconds(1.2), baseReport.TotalGlobalThrottleWait);
+
+        // Add post-upload BackupReconciliation (+2s) -> TotalWallDuration becomes 8s!
+        var finalReport = baseReport.WithPostPhaseDuration(TransferPhaseKind.BackupReconciliation, TimeSpan.FromSeconds(2));
+        Assert.Equal(TimeSpan.FromSeconds(8), finalReport.TotalWallDuration);
+        Assert.Equal(TimeSpan.FromSeconds(2), finalReport.PhaseWallDurations[TransferPhaseKind.BackupReconciliation]);
+        Assert.Contains("RetryBytes=", finalReport.FormatTextReport(LocalizationManager.T));
+        using var doc = System.Text.Json.JsonDocument.Parse(finalReport.ToJson());
+        Assert.Equal(512 * 1024, doc.RootElement.GetProperty("retriedBytes").GetInt64());
+    }
+
+    [Fact]
+    public async Task ExecuteWithRetryDetailedAsync_InvokesRetryAndReconnectTelemetryCallbacksOnTransientFailure()
+    {
+        // v1.6.1: Verify ExecuteWithRetryDetailedAsync fires onRetryAttempt and onReconnectAttempt accurately!
+        await using var engine = new FtpTransferEngine();
+        int actionCalls = 0;
+        int retryHits = 0;
+        int reconnectHits = 0;
+
+        var res = await engine.ExecuteWithRetryDetailedAsync(
+            action: _ =>
+            {
+                actionCalls++;
+                if (actionCalls <= 2) throw new IOException("Transient drop");
+                return Task.CompletedTask;
+            },
+            reconnect: _ => Task.CompletedTask,
+            targetName: "/httpdocs/data.bin",
+            log: _ => { },
+            ct: CancellationToken.None,
+            retryDelayOverrideMs: 0,
+            onRetryAttempt: () => retryHits++,
+            onReconnectAttempt: () => reconnectHits++);
+
+        Assert.True(res.Success);
+        Assert.Equal(3, actionCalls);
+        Assert.Equal(2, retryHits);
+        Assert.Equal(2, reconnectHits);
+    }
+
+    [Fact]
+    public void ThroughputAutoTurboOptimizer_LearnedOptimalHintGuidesRampUpWithoutExceedingSafetyCeiling()
+    {
+        // v1.6.1: Previous learned optimal hint = 20, but current safety ceiling = 10 ->
+        // Must NEVER jump above safety ceiling 10, while guiding step size smoothly toward safe ceiling!
+        var opt = new ThroughputAutoTurboOptimizer(
+            EncryptionOption.ExplicitFtps,
+            windowDuration: TimeSpan.FromSeconds(3),
+            stabilizationDelay: TimeSpan.Zero,
+            learnedOptimalHint: 20);
+
+        opt.EvaluateWindow(0.5, 0, 0, 5, 5, effectiveSafetyCeiling: 10, hasConfirmedServerCap: true, remainingPendingJobs: 200, dominantBucket: FileSizeBucket.Large);
+        var d1 = opt.EvaluateWindow(4.0, (long)(35.0 * 1024 * 1024), 10, 5, 5, effectiveSafetyCeiling: 10, hasConfirmedServerCap: true, remainingPendingJobs: 190, dominantBucket: FileSizeBucket.Large);
+        Assert.Equal(AutoTurboSpeedAction.RampUp, d1.Action);
+        Assert.True(d1.TargetWorkers > 5 && d1.TargetWorkers <= 10);
+
+        var d2 = opt.EvaluateWindow(7.5, (long)(90.0 * 1024 * 1024), 30, d1.TargetWorkers, d1.TargetWorkers, effectiveSafetyCeiling: 10, hasConfirmedServerCap: true, remainingPendingJobs: 170, dominantBucket: FileSizeBucket.Large);
+        Assert.True(d2.TargetWorkers <= 10);
+    }
 }
 

@@ -720,6 +720,28 @@ public sealed class AutoTurboConcurrencyController
         }
     }
 
+    /// <summary>
+    /// v1.6.0 Auto-Turbo 2.0: 実効速度最適化エンジンからの並列数変更要求を適用する。
+    /// 安全制御（キャンセル・サーバー上限 _effectiveCeiling・プロトコル上限）より下位であり、
+    /// 絶対に _effectiveCeiling を超える並列数へは引き上げない。
+    /// </summary>
+    public (bool Changed, int PreviousLimit, int AppliedLimit) TryApplyThroughputAdjustment(int desiredWorkers)
+    {
+        lock (_sync)
+        {
+            int clamped = Math.Clamp(desiredWorkers, 1, _effectiveCeiling);
+            if (clamped == _currentLimit)
+                return (false, _currentLimit, _currentLimit);
+
+            int prev = _currentLimit;
+            _currentLimit = clamped;
+            if (_currentLimit > _peakLimitReached) _peakLimitReached = _currentLimit;
+            _consecutiveSuccesses = 0;
+            _lastAdjustUtc = _utcNowProvider();
+            return (true, prev, _currentLimit);
+        }
+    }
+
     public (bool DecreasedOrLearned, int PreviousLimit, int NewSafeLimit) RecordThrottleOrConnectionLimit(int? activeWorkerCountHint = null)
     {
         var r = RecordThrottleSignal(ConcurrencyErrorSeverity.ConfirmedServerLimit, activeWorkerCountHint);
@@ -748,7 +770,8 @@ public sealed class AutoTurboConcurrencyController
         CancellationToken ct,
         int initialStaggerMs = 80,
         int maxReplacementSpawns = 8,
-        Action<int, Exception>? onUnexpectedWorkerException = null) where TClient : class
+        Action<int, Exception>? onUnexpectedWorkerException = null,
+        Func<int, int, int, int?>? onJobCompletedEvaluateThroughput = null) where TClient : class
     {
         var requeue = new ConcurrentQueue<TJob>();
         int remainingJobs = totalJobCount;
@@ -945,15 +968,33 @@ public sealed class AutoTurboConcurrencyController
 
                     if (jobRes.CompletedForRampUp && controller != null)
                     {
-                        var (increased, newLim) = controller.RecordSuccess();
-                        if (increased)
+                        int remSnapshot = Volatile.Read(ref remainingJobs);
+                        int? throughputTarget = onJobCompletedEvaluateThroughput?.Invoke(controller.CurrentLimit, controller.ActiveWorkerCount, remSnapshot);
+                        if (throughputTarget.HasValue)
                         {
-                            lock (poolLock)
+                            var (changed, prevLim, appliedLim) = controller.TryApplyThroughputAdjustment(throughputTarget.Value);
+                            if (changed && appliedLim > prevLim)
                             {
-                                int toAdd = controller.ComputeWorkersToSpawn(Volatile.Read(ref remainingJobs));
-                                if (toAdd > 0) SpawnAdditionalLocked(toAdd, isReplacement: false, initialBatch: false);
+                                lock (poolLock)
+                                {
+                                    int toAdd = controller.ComputeWorkersToSpawn(remSnapshot);
+                                    if (toAdd > 0) SpawnAdditionalLocked(toAdd, isReplacement: false, initialBatch: false);
+                                }
+                                onRampUp?.Invoke(appliedLim);
                             }
-                            onRampUp?.Invoke(newLim);
+                        }
+                        else if (onJobCompletedEvaluateThroughput == null)
+                        {
+                            var (increased, newLim) = controller.RecordSuccess();
+                            if (increased)
+                            {
+                                lock (poolLock)
+                                {
+                                    int toAdd = controller.ComputeWorkersToSpawn(remSnapshot);
+                                    if (toAdd > 0) SpawnAdditionalLocked(toAdd, isReplacement: false, initialBatch: false);
+                                }
+                                onRampUp?.Invoke(newLim);
+                            }
                         }
                     }
                 }

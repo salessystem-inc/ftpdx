@@ -1,3 +1,25 @@
+## [v1.6.1] - 2026-12-15 (Comprehensive v1.6.0 Deep Audit Hardening: Auto-Turbo 2.0 State Transitions & Stabilization Reset, End-to-End Phase/Retry/Reconnect Telemetry, Live Metrics Across All Modes, 3-OS Detailed Log Toggle & Zero CS0414 Warnings)
+
+### Fixed & Hardened
+- **Auto-Turbo 2.0 State & Transient Isolation (`TransferPerformanceMonitor.cs`)**: Fixed `BackingOff`/`Throttled` settling cleanly into `Optimized` once throughput stabilizes, properly reset sample baselines during stabilization delays to prevent old-worker byte bleed, removed 2 write-only fields (zero CS0414 warnings), and connected `SitePerformanceProfileCache` hints safely within server caps.
+- **Full End-to-End Phase, Retry, Reconnect, Throttle-Wait & Retried-Bytes Telemetry (`TransferPerformanceMonitor.cs`, `FtpTransferEngine.cs`)**: Wired `LocalScan`, `RemoteScan`, `ParentPreScan`, `PreUploadBackup`, and post-upload `BackupReconciliation` (`WithPostPhaseDuration`) into `TransferPerformanceReport`; eliminated byte double-counting on retries/skips/failures while tracking `RetriedBytes`, `RetryCount`, `ReconnectCount`, and `TotalGlobalThrottleWait`.
+- **Live Metrics & Status Reset Order (`FtpTransferEngine.cs`, `MainForm.cs`, `MainWindow.cs`)**: Emitted throttled live speed/files-per-sec snapshots during both Auto-Turbo and manual parallel modes, fixed final status-bar hint reset ordering, and eliminated duplicate ramp-up log lines.
+- **3-OS Menu & UI Parity (`MainForm.cs`, `MainWindow.cs`, `LocalizationManager.cs`, `lang/*.json`)**: Wired the **Show Detailed Performance Log** menu toggle to `AppSettings.EnableDetailedPerformanceLog` across all 3 OSes, added **Export Last Performance Report** to macOS `NativeMenu`, stripped `(&R)`/`(&P)` mnemonics cleanly, and unified `TopLevel.StorageProvider` usage.
+- **[Tests]** Added 4 deterministic `[Fact]` tests (665 total cases: 628 Core on 3 OSes + 37 Windows).
+
+## [v1.6.0] - 2026-12-15 (Next-Gen High-Speed Architecture: Transfer Performance Monitor, Auto-Turbo 2.0 Throughput Optimization, Live Optimization Logs & Performance Reports + All Remaining v1.5.5 Review P2 Fixes)
+
+### Added (v1.6.0 Performance Monitor & Auto-Turbo 2.0)
+- **Transfer Performance Measurement Engine (`TransferPerformanceMonitor`, `TransferPerformanceMonitor.cs`, `FtpTransferEngine.cs`)**: Low-overhead monotonic-clock telemetry tracking instant/moving-average/peak **MB/s** & **files/s**, 11-phase wall-clock breakdown, file-size buckets (`Small`/`Medium`/`Large`/`Huge`), active/peak workers, retry/failure/throttle rates, and working-set memory.
+- **Auto-Turbo 2.0 Throughput Optimizer (`ThroughputAutoTurboOptimizer`, `TransferPerformanceEngine.cs`, `FtpTransferEngine.cs`)**: Layered strictly below all safety controls (Cancel > Auth/Security > Server Limits > Protocol Ceilings 32/64), automatically ramping up on sustained improvement (+5%) and gracefully stepping down to the best concurrency on degradation (-10%) with size-bucket isolation, hysteresis, stabilization delays, and real-time optimization logs.
+- **Per-Site Performance Profile Cache, Completion Performance Report & Local JSON/CSV Export (`MainForm.cs`, `MainWindow.cs`, `LocalizationManager.cs`, `lang/*.json`)**: Displays compact live speed/files-per-sec/workers/Auto-Turbo state during transfers, emits `===== Transfer Performance Report =====` on completion, and lets users export reports locally as JSON or CSV.
+- **Developer Benchmark Harness (`TransferBenchmarkHarness`)**: Reproducible in-Core harness comparing fixed concurrency vs Auto-Turbo 2.0 on the production managed worker pool.
+
+### Fixed & Hardened (All Remaining v1.5.5 Review P2 Fixes — Auto-Turbo Default ON Preserved)
+- **[P2-02] Surfaced backup failed/unverified counts on final UI across all 3 OSes (`ServerProtectionPolicy.cs`, `MainForm.cs`, `MainWindow.cs`)**: Added shared `FormatBackupFinalStatusSuffix()` displaying `BackupSummary.FailedCount` independently of post-upload reconciliation status.
+- **[P2-03] Unified pre-upload backup abort/cancel finalization & `transfer_result.json` recording (`FtpTransferEngine.cs`, `MainWindow.cs`)**: Added `SecurityRejected` / `UnexpectedWorkerExceptionCount` to `UploadBackupSummary` and routed all 3 upload entry points through `FinalizeBackupAbortedOrCanceledUploadResultAsync()`, writing `transfer_result.json` on aborts/cancels and unifying macOS/Linux abort display with Windows.
+- **[Tests]** Added 6 deterministic `[Fact]` tests covering P2-02, P2-03, performance measurement, Auto-Turbo 2.0 speed optimization, safety-ceiling precedence, and the benchmark harness (661 total cases: 624 Core on 3 OSes + 37 Windows).
+
 ## [v1.5.5] - 2026-12-15 (Real-World Tuning: 32/64 Max Concurrency & Auto-Turbo Default ON + All 3 v1.5.4 Review P2 Fixes)
 
 ### Added & Tuned

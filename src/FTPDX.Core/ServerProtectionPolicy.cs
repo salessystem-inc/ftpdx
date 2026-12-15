@@ -215,6 +215,58 @@ public static class ServerProtectionHelper
     /// ・全列がビューポート幅内に収まる場合は、リモートパスとエラー内容を実測幅以上で余白配分し、省略 (...) をゼロにする。
     /// ・ビューポート幅を超える場合も、リモートパスとエラー内容の双方に十分な視認幅を確保する。
     /// </summary>
+    /// <summary>
+    /// P2-02 (v1.6.0): Windows・macOS・Linux 共通の最終バックアップステータス表示整形。
+    /// 転送結果・バックアップ実行結果（成功／新規／失敗・未確認）・バックアップ整合性検証結果を独立して表示し、
+    /// FailedCount &gt; 0 の場合は ReconciliationStatus が Verified であっても必ず失敗・未確認件数を明示する。
+    /// </summary>
+    public static string FormatBackupFinalStatusSuffix(UploadBackupSummary? bsum, Func<string, string> t)
+    {
+        if (bsum is not { Enabled: true }) return "";
+        static string SafeFmt(string tpl, params object[] args)
+        {
+            try { return string.Format(tpl, args); }
+            catch { return tpl; }
+        }
+
+        var sb = new System.Text.StringBuilder();
+        if (bsum.ReconciliationStatus == BackupReconciliationStatus.Canceled)
+        {
+            sb.Append(SafeFmt(t("backup.reconcile_canceled_suffix"), bsum.BackedUpCount));
+        }
+        else if (bsum.ReconciliationStatus == BackupReconciliationStatus.BackupIntegrityFailed)
+        {
+            sb.Append(SafeFmt(t("backup.reconcile_integrity_failed_suffix"), bsum.BackedUpCount, bsum.CorruptedOrMissingCount));
+        }
+        else if (bsum.ReconciliationStatus == BackupReconciliationStatus.ManifestMismatch)
+        {
+            sb.Append(SafeFmt(t("backup.reconcile_manifest_mismatch_suffix"), bsum.BackedUpCount, bsum.MismatchedManifestEntryCount));
+        }
+        else if (bsum.ReconciliationStatus == BackupReconciliationStatus.ManifestIncomplete)
+        {
+            sb.Append(SafeFmt(t("backup.reconcile_manifest_incomplete_suffix"), bsum.BackedUpCount, bsum.MissingManifestEntryCount));
+        }
+        else if (bsum.ReconciliationStatus is BackupReconciliationStatus.DeferredConcurrentUpdate
+                 or BackupReconciliationStatus.ManifestReadFailed
+                 or BackupReconciliationStatus.ManifestMissing
+                 or BackupReconciliationStatus.LockFailed
+                 or BackupReconciliationStatus.Incomplete)
+        {
+            sb.Append(SafeFmt(t("backup.reconcile_unconfirmed_suffix"), bsum.BackedUpCount, bsum.ReconciliationStatus.ToString()));
+        }
+        else if (bsum.BackedUpCount > 0)
+        {
+            sb.Append(SafeFmt(t("backup.done_suffix"), bsum.BackedUpCount));
+        }
+
+        if (bsum.FailedCount > 0)
+        {
+            sb.Append(SafeFmt(t("backup.failed_count_suffix"), bsum.FailedCount, bsum.NewFileCount));
+        }
+
+        return sb.ToString();
+    }
+
     public static (int DirWidth, int PathWidth, int ErrorWidth, int TimeWidth) ComputeFailedListColumnWidths(
         int clientWidth,
         int measuredDirWidth,

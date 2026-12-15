@@ -24,7 +24,7 @@ namespace FTPDX.Desktop;
 
 public sealed class MainWindow : Window
 {
-    private const string AppVersion = "1.5.5";
+    private const string AppVersion = "1.6.1";
 
     private readonly FtpTransferEngine _engine = new();
     private readonly AppSettings _settings;
@@ -276,6 +276,7 @@ public sealed class MainWindow : Window
     public MainWindow(AppSettings settings)
     {
         _settings = settings;
+        _engine.EnableDetailedPerformanceLog = _settings.EnableDetailedPerformanceLog;
         _theme = DesktopTheme.FromName(settings.ThemeName);
         _theme.ApplyToApplication();
 
@@ -408,6 +409,7 @@ public sealed class MainWindow : Window
             EnqueueLog("[⚡ Auto-Turbo] サーバー別の学習済み並列上限キャッシュをリセットしました。");
             UpdateProgressText(T("status.auto_turbo_cap_reset"));
         }));
+        mCmd.Items.Add(MakeMenuItem("menu.cmd.export_perf_report", async () => await ExportLastPerformanceReportAsync()));
 
         var mView = new MenuItem { Header = CleanMnemonic(T("menu.view")) };
         mView.Items.Add(MakeMenuItem("menu.view.refresh_all", async () => await RefreshAllAsync()));
@@ -426,6 +428,17 @@ public sealed class MainWindow : Window
         mView.Items.Add(MakeMenuItem("menu.view.transfer_settings", () => SetTransferSettingsExpanded(!_settings.ExpandTransferSettings, persist: true)));
         mView.Items.Add(MakeMenuItem("menu.view.bottom_log", () => SetBottomLogCollapsed(!_isBottomLogCollapsed, persist: true)));
         mView.Items.Add(new Separator());
+        string perfLogPrefix = _settings.EnableDetailedPerformanceLog ? "✓ " : "";
+        var miDetailedPerf = new MenuItem { Header = perfLogPrefix + CleanMnemonic(T("menu.view.detailed_perf_log")) };
+        miDetailedPerf.Click += (_, _) =>
+        {
+            _settings.EnableDetailedPerformanceLog = !_settings.EnableDetailedPerformanceLog;
+            _engine.EnableDetailedPerformanceLog = _settings.EnableDetailedPerformanceLog;
+            AppSettingsManager.Save(_settings);
+            PopulateMenuItems(_menuBar);
+            UpdateProgressText(T("status.detailed_perf_log_changed", _settings.EnableDetailedPerformanceLog ? "ON" : "OFF"));
+        };
+        mView.Items.Add(miDetailedPerf);
         mView.Items.Add(MakeMenuItem("menu.view.clear_log", ClearLog));
 
         var mHelp = new MenuItem { Header = CleanMnemonic(T("menu.help")) };
@@ -477,7 +490,10 @@ public sealed class MainWindow : Window
         };
         mCmd.Menu.Items.Add(iRec);
         mCmd.Menu.Items.Add(new NativeMenuItemSeparator());
+        var iExportPerf = new NativeMenuItem(CleanMnemonic(T("menu.cmd.export_perf_report")));
+        iExportPerf.Click += async (_, _) => await ExportLastPerformanceReportAsync();
         mCmd.Menu.Items.Add(iResetTurbo);
+        mCmd.Menu.Items.Add(iExportPerf);
         nm.Items.Add(mCmd);
 
         NativeMenu.SetMenu(this, nm);
@@ -492,7 +508,8 @@ public sealed class MainWindow : Window
 
     private static string CleanMnemonic(string s)
         => s.Replace("(&C)", "").Replace("(&M)", "").Replace("(&V)", "").Replace("(&H)", "")
-            .Replace("(&X)", "").Replace("(&K)", "").Replace("(&S)", "").Replace("(&T)", "").Replace("&", "");
+            .Replace("(&X)", "").Replace("(&K)", "").Replace("(&S)", "").Replace("(&T)", "")
+            .Replace("(&R)", "").Replace("(&P)", "").Replace("&", "");
 
     private Border BuildBookmarkBar()
     {
@@ -706,6 +723,14 @@ public sealed class MainWindow : Window
             {
                 if (_lblStatusHint != null)
                     _lblStatusHint.Text = !string.IsNullOrEmpty(statusText) ? statusText : T("status.hint");
+            });
+        };
+        _engine.LivePerformanceMetricsUpdated += snap =>
+        {
+            Dispatcher.UIThread.Post(() =>
+            {
+                if (_lblStatusHint != null && _isTransferring)
+                    _lblStatusHint.Text = $"⚡ {snap.TurboState} | {snap.ActiveWorkers}/{snap.TargetWorkers}x | {snap.MovingAverageMBps:0.00} MB/s | {snap.InstantFilesPerSec:0.0} files/s";
             });
         };
         settingsWrap.Children.Add(_nudWorkers);
@@ -3035,40 +3060,25 @@ public sealed class MainWindow : Window
         _tabFailed.Header = T("tab.failed", _failedItems.Count);
         UpdateFailedAlertBadgeUi();
         _progressBar.Value = res.WasCanceled ? _progressBar.Value : 100;
-        string bkStatusSuffix = "";
-        if (res.BackupSummary is { Enabled: true } bsum)
-        {
-            if (bsum.ReconciliationStatus == BackupReconciliationStatus.Canceled)
-            {
-                bkStatusSuffix = T("backup.reconcile_canceled_suffix", bsum.BackedUpCount);
-            }
-            else if (bsum.ReconciliationStatus == BackupReconciliationStatus.BackupIntegrityFailed)
-            {
-                bkStatusSuffix = T("backup.reconcile_integrity_failed_suffix", bsum.BackedUpCount, bsum.CorruptedOrMissingCount);
-            }
-            else if (bsum.ReconciliationStatus == BackupReconciliationStatus.ManifestMismatch)
-            {
-                bkStatusSuffix = T("backup.reconcile_manifest_mismatch_suffix", bsum.BackedUpCount, bsum.MismatchedManifestEntryCount);
-            }
-            else if (bsum.ReconciliationStatus == BackupReconciliationStatus.ManifestIncomplete)
-            {
-                bkStatusSuffix = T("backup.reconcile_manifest_incomplete_suffix", bsum.BackedUpCount, bsum.MissingManifestEntryCount);
-            }
-            else if (bsum.ReconciliationStatus is BackupReconciliationStatus.DeferredConcurrentUpdate
-                     or BackupReconciliationStatus.ManifestReadFailed
-                     or BackupReconciliationStatus.ManifestMissing
-                     or BackupReconciliationStatus.LockFailed
-                     or BackupReconciliationStatus.Incomplete)
-            {
-                bkStatusSuffix = T("backup.reconcile_unconfirmed_suffix", bsum.BackedUpCount, bsum.ReconciliationStatus.ToString());
-            }
-            else if (bsum.BackedUpCount > 0)
-            {
-                bkStatusSuffix = T("backup.done_suffix", bsum.BackedUpCount);
-            }
-        }
         string doneTag = ServerProtectionHelper.FormatCompactSessionTag(_engine.ActiveServerContext, T);
         string donePrefix = string.IsNullOrEmpty(doneTag) ? "" : doneTag + " ";
+
+        // P2-03 (v1.6.0): Windows 版と同様に、事前バックアップ安全中断の理由を明示表示する
+        if (res.BackupSummary is { AbortedUpload: true, WasCanceled: false } abortedBackup)
+        {
+            _progressBar.Value = 0;
+            string reasonSafe = LogSanitizer.Sanitize(abortedBackup.AbortReason ?? res.FatalAbortReason ?? "Unknown error");
+            string abortLine = $"{donePrefix}{T("backup.aborted_status")} ({reasonSafe})";
+            _lblProgress.Text = abortLine;
+            if (_lblStatusHint != null) _lblStatusHint.Text = T("status.hint");
+            EnqueueLog($"=== {abortLine} ===");
+            _ = ShowBackupAbortedAlertSafeAsync(reasonSafe);
+            if (_engine.IsConfigured) _ = RefreshPendingRecoveryBadgeAsync();
+            UpdateActionButtons();
+            return;
+        }
+
+        string bkStatusSuffix = ServerProtectionHelper.FormatBackupFinalStatusSuffix(res.BackupSummary, T);
         string abortSuffix = "";
         if (res.SecurityRejected)
         {
@@ -3080,9 +3090,54 @@ public sealed class MainWindow : Window
         }
         string finishSummary = $"{donePrefix}Transfer finished: Completed={res.Completed}, Skipped={res.Skipped}, Failed={res.Failed}, Canceled={res.CanceledCount}{bkStatusSuffix}{abortSuffix}";
         _lblProgress.Text = finishSummary;
+        if (_lblStatusHint != null) _lblStatusHint.Text = T("status.hint");
         EnqueueLog(finishSummary);
         if (_engine.IsConfigured) _ = RefreshPendingRecoveryBadgeAsync();
         UpdateActionButtons();
+    }
+
+    private async Task ShowBackupAbortedAlertSafeAsync(string reason)
+    {
+        try
+        {
+            await DesktopDialogs.ShowMessageAsync(this, T("backup.aborted_title"), T("backup.aborted_body", reason), _theme, isError: true);
+        }
+        catch { }
+    }
+
+    private async Task ExportLastPerformanceReportAsync()
+    {
+        var report = _engine.LastTransferPerformanceReport;
+        if (report == null)
+        {
+            await DesktopDialogs.ShowMessageAsync(this, "FTPDX", T("perf.export_none"), _theme);
+            return;
+        }
+        try
+        {
+            var top = TopLevel.GetTopLevel(this);
+            if (top?.StorageProvider == null) return;
+            var savedFile = await top.StorageProvider.SaveFilePickerAsync(new FilePickerSaveOptions
+            {
+                Title = CleanMnemonic(T("menu.cmd.export_perf_report")),
+                SuggestedFileName = $"ftpdx_perf_{DateTime.Now:yyyyMMdd_HHmmss}.json",
+                FileTypeChoices = new[]
+                {
+                    new FilePickerFileType("JSON") { Patterns = new[] { "*.json" } },
+                    new FilePickerFileType("CSV") { Patterns = new[] { "*.csv" } }
+                }
+            });
+            string? path = savedFile?.TryGetLocalPath();
+            if (string.IsNullOrWhiteSpace(path)) return;
+            bool isCsv = path.EndsWith(".csv", StringComparison.OrdinalIgnoreCase);
+            File.WriteAllText(path, isCsv ? report.ToCsv() : report.ToJson(), new UTF8Encoding(false));
+            UpdateProgressText(T("perf.export_done", path));
+            EnqueueLog($"[Performance Report Exported] {path}");
+        }
+        catch (Exception ex)
+        {
+            await DesktopDialogs.ShowMessageAsync(this, T("app.err_title"), ex.Message, _theme, isError: true);
+        }
     }
 
     private async Task OpenRemoteArchiveSettingsAsync()

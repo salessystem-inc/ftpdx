@@ -23,6 +23,8 @@ public class AppSettings
     public bool EnableAutoTurboConcurrency { get; set; } = true;
     // v1.5.5: ユーザーが GUI 上で Auto-Turbo の ON/OFF を明示的に選択したかを記録するフラグ
     public bool UserExplicitlyConfiguredAutoTurbo { get; set; } = false;
+    // v1.6.0: Auto-Turbo 2.0 詳細計測ログの表示 ON/OFF
+    public bool EnableDetailedPerformanceLog { get; set; } = false;
     public bool SkipSameSize { get; set; } = true;
     public bool AlwaysOverwriteOnUpload { get; set; } = false;
     public bool EnableUploadBackup { get; set; } = false;

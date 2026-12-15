@@ -1,3 +1,44 @@
+## [v1.6.1] - 2026-12-15 (v1.6.0 徹底自己監査による全面強化: Auto-Turbo 2.0 状態遷移＆過渡期リセット・全 11 工程実測統合・Retry/Reconnect/重複通信量計測・3 OS 詳細性能ログ＆macOS メニュー完備・CS0414 警告 0 件化)
+
+### Fixed & Hardened (v1.6.0 監査で検出した全 10 項目の修正)
+- **Auto-Turbo 2.0 状態遷移＆過渡期リセットの厳密化 (`TransferPerformanceMonitor.cs`)**:
+  - 速度低下による自動減速 (`BackingOff`) またはスロットル (`Throttled`) 後に最適並列数で速度が安定した際、確実に `Optimized` 状態へ確定遷移するよう修正（`BackingOff` 張り付き不具合を解消）。
+  - 並列数変更直後の安定化待機期間（`_stabilizationDelay`）中はサンプル基点を最新値へリセットし、旧並列数の過渡期バイト数が次ウィンドウの評価を汚染しないよう修正。
+  - 書き込み専用の未使用フィールド 2 件（`_consecutiveImprovements`, `_lastEvaluatedWorkers`）を除去し、コンパイル警告（CS0414）ゼロを保証。
+  - 過去の信頼できる性能学習プロファイル (`SitePerformanceProfileCache`) がある場合、5 並列開始＆安全上限厳守を維持しつつ段階加速のステップを効率的に誘導するよう接続。
+- **全工程の実時間計測＆Retry / Reconnect / ThrottleWait / 重複通信量 (`RetriedBytes`) の完全配線 (`TransferPerformanceMonitor.cs`, `FtpTransferEngine.cs`)**:
+  - `UploadPathsAsync` / `DownloadFilteredAsync` / `ExecutePreparedJobsAsync` / `RetryFailedItemsAsync` で先行工程（`LocalScan` / `RemoteScan` / `ParentPreScan` / `PreUploadBackup`）および後続工程（`BackupReconciliation`）の実時間を計測・統合（`WithPostPhaseDuration`）し、レポートと `transfer_result.json` の全工程内訳が実測どおりに記録されるよう修正。
+  - リトライ・スキップ・失敗・縮退再キュー時のバイト数二重計上を解消し、`RetriedBytes`（重複通信量）・`RetryCount`・`ReconnectCount`・`TotalGlobalThrottleWait` をすべて実測接続。
+- **ライブ性能表示の全モード対応・終了時ステータスバー復元・重複加速ログ解消 (`FtpTransferEngine.cs`, `MainForm.cs`, `MainWindow.cs`)**:
+  - `ReportProgressNow()` から 350ms 間引きでライブ速度・`files/s` を配信し、手動並列モードや大容量単一ファイル転送中でもリアルタイム表示に対応。
+  - `EmitLivePerformanceSnapshotThrottled(force: true)` の後に `AutoTurboStatusChanged?.Invoke("")` を呼び出し、さらに両 OS の転送完了処理でもステータスバーのヒント文を確実に初期状態へ復元。
+  - Auto-Turbo 2.0 稼働時の重複加速ログを解消。
+- **3 OS UI・メニュー統一 (`MainForm.cs`, `MainWindow.cs`, `LocalizationManager.cs`, `lang/*.json`)**:
+  - 3 OS の「表示」メニューへ「詳細性能計測ログを表示」トグルを追加し、`AppSettings.EnableDetailedPerformanceLog` とエンジンへ双方向接続。
+  - macOS `NativeMenu` へ「直近の転送性能レポートを保存」を追加し、`CleanMnemonic()` へ `(&R)`・`(&P)` を追加してニーモニック残留を解消。`ExportLastPerformanceReportAsync()` の `StorageProvider` 取得とバックアップ中断警告表示も安全化。
+- **【自動回帰テスト拡充】BackingOff→Optimized 遷移＆過渡期リセット・RetriedBytes＆前後工程統合・Retry/Reconnect 計測フック・性能学習ヒント安全上限厳守の 4 件の `[Fact]` テストを追加（計 665 実行ケース：3 OS Core 628 ケース ＋ Windows 37 ケース）**。
+
+## [v1.6.0] - 2026-12-15 (次世代高速転送基盤: 転送性能計測エンジン・Auto-Turbo 2.0 実効速度最適化・最適化ログ＆転送性能レポート・ベンチマーク基盤 ＋ v1.5.5 レビュー残 P2 全 2 件修正)
+
+### Added (v1.6.0 転送性能計測エンジン & Auto-Turbo 2.0)
+- **転送性能計測エンジン `TransferPerformanceMonitor` を新設 (`src/FTPDX.Core/TransferPerformanceMonitor.cs`, `FtpTransferEngine.cs`)**:
+  - 単調クロック＆固定長リングバッファにより、瞬間／移動平均／平均／最大転送速度（**MB/s** & **files/s**）、全 11 工程の実時間内訳、サイズ区分（Small / Medium / Large / Huge）、実稼働ワーカー数・最大稼働数、再試行率・失敗率・スロットル待機時間・メモリ使用量を低負荷で計測。
+- **Auto-Turbo 2.0（実効速度ベース自動加速・減速・最適固定）を実装 (`ThroughputAutoTurboOptimizer`, `TransferPerformanceEngine.cs`, `FtpTransferEngine.cs`)**:
+  - 既存の安全制御（キャンセル ＞ 認証／セキュリティ ＞ サーバー制限 ＞ プロトコル上限 32/64）の下位レイヤーとして動作し、安全上限を絶対に超えずに実効速度（小容量は `files/s` 重視、大容量は `MB/s` 重視）が最大化する並列数を自動探索。
+  - 実稼働ワーカー数が目標に到達した区間のみを採用し、ファイルサイズ区分変化時の誤学習防止・ヒステリシス（+5% 加速／-10% 減速）・安定化待機・転送終盤の不要探索抑制を搭載。
+  - 速度低下検知時は進行中ファイルを中断せず最適候補へ安全縮退。最適化過程は `[速度計測]` `[⚡ 自動加速]` `[速度向上]` `[速度低下]` `[自動減速]` `[最適化完了]` としてリアルタイムにログ出力。
+- **サーバー別性能プロファイルキャッシュ (`SitePerformanceProfileCache`)・完了時「転送性能レポート」＆ JSON / CSV ローカル保存 (`MainForm.cs`, `MainWindow.cs`, `LocalizationManager.cs`, `lang/*.json`)**:
+  - 転送中はステータスバーへコンパクトな実効速度・`files/s`・稼働並列数・Auto-Turbo 状態を表示。
+  - 完了時に `===== 転送性能レポート =====` をログ出力し、コマンドメニューの「📊 直近の転送性能レポートを保存」からローカルへ JSON / CSV 保存可能（外部送信なし）。
+- **開発者向け再現ベンチマークハーネス (`TransferBenchmarkHarness`) を Core へ新設**。
+
+### Fixed & Hardened (v1.5.5 徹底レビュー残 P2 全 2 件完了 — Auto-Turbo 既定 ON 仕様は厳守)
+- **【P2-02】バックアップの失敗・未確認件数を Windows・macOS・Linux すべての最終画面へ明示表示 (`ServerProtectionPolicy.cs`, `MainForm.cs`, `MainWindow.cs`)**:
+  - 共通ヘルパー `ServerProtectionHelper.FormatBackupFinalStatusSuffix()` を新設。`ReconciliationStatus == Verified` の場合でも `BackupSummary.FailedCount > 0` であれば失敗・未確認件数と新規件数を独立して最終ステータスへ表示。
+- **【P2-03】事前バックアップ中の安全停止・キャンセル時の結果引き継ぎと `transfer_result.json` 保存を全経路へ統一 (`FtpTransferEngine.cs`, `MainWindow.cs`)**:
+  - `UploadBackupSummary` に `SecurityRejected` / `UnexpectedWorkerExceptionCount` を追加し、共通集約 `FinalizeBackupAbortedOrCanceledUploadResultAsync()` を `UploadPathsAsync` / `ExecutePreparedJobsAsync` / `RetryFailedItemsAsync` のすべてへ適用。保存先が存在する場合は中断・キャンセル時も `transfer_result.json` を確実に記録し、macOS / Linux 版でもバックアップ中断理由を Windows 版と統一表示。
+- **【自動回帰テスト拡充】P2-02・P2-03・性能計測エンジン・Auto-Turbo 2.0 加速/減速/サイズ変化耐性・安全上限優先＆性能プロファイル TTL・ベンチマークハーネス結合の 6 件の `[Fact]` テストを追加（計 661 実行ケース：3 OS Core 624 ケース ＋ Windows 37 ケース）**。
+
 ## [v1.5.5] - 2026-12-15 (実機テスト反映: 最大並列 32/64 開放＆Auto-Turbo 既定 ON 移行 ＋ v1.5.4 徹底レビュー P2 全 3 件の完全修正)
 
 ### Added & Tuned (実機フィードバック反映)

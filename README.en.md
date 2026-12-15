@@ -15,7 +15,7 @@
 **Move massive file batches faster—and safer.**  
 A cross-platform parallel file transfer client (**Windows / macOS / Linux**) supporting **FTP / FTPS / SFTP / WebDAV / Amazon S3** (C# / .NET 10 LTS), combining **Auto-Turbo adaptive concurrency** with **pre-upload backups and production server protection**.
 
-- **Version**: `v1.5.5`
+- **Version**: `v1.6.1`
 - **Author**: [`salessystem-inc`](https://github.com/salessystem-inc)
 - **Official Website**: https://ftpdx.jp/
 - **Repository**: https://github.com/salessystem-inc/ftpdx
@@ -31,11 +31,11 @@ A cross-platform parallel file transfer client (**Windows / macOS / Linux**) sup
 
 ---
 
-## Key Features (v1.5.5)
+## Key Features (v1.6.1)
 
 | Feature | Description |
 |---|---|
-| **⚡ Auto-Turbo Adaptive Concurrency & Protocol Ceilings** | Starts safely at **5 workers** and ramps up automatically on clean transfers (**FTP / FTPS / SFTP: up to 32 workers**; HTTP-parallel **Amazon S3 / WebDAV: up to 64 workers**). Immediately learns and caches per-server safe caps on `421` / `429` / `503` or connection limits (with TTL expiration and a menu action to reset caps). Includes 11+ manual high-concurrency warnings and preserves existing users' manual worker counts on upgrade. |
+| **⚡ Auto-Turbo 2.0 (Throughput-Driven Adaptive Concurrency) & Performance Reports** | Starts safely at **5 workers** and dynamically optimizes concurrency using live **MB/s** and **files/s** throughput windows with file-size bucket awareness (**FTP / FTPS / SFTP: up to 32 workers**; HTTP-parallel **Amazon S3 / WebDAV: up to 64 workers**), stepping down automatically when throughput degrades and generating a phase-breakdown **Transfer Performance Report** (exportable locally as JSON/CSV). Immediately learns and caches per-server safe caps on `421` / `429` / `503` or connection limits (with TTL expiration and a menu action to reset caps). Includes 11+ manual high-concurrency warnings and preserves existing users' manual worker counts on upgrade. |
 | **High-Speed Small-File Batches (Parent Cache & Upfront Mkdir)** | Pre-scans unique parent folders once shallow-to-deep and pre-creates missing directories upfront to cut redundant `MLST` / `LIST` / `SIZE` round-trips. Existing files, directory conflicts, symlinks, case-collisions, and unverified dotfiles are never skipped from live verification—keeping commit-time safety 100% intact. |
 | **5 Protocols in One Client** | Supports **FTP (Plain)**, **FTPS (Auto / Explicit / Implicit, TLS 1.2/1.3 enforced, port 990 hint, ProFTPD empty-folder handling)**, **SFTP (SSH.NET, host-key fingerprint prompt, private key auth)**, **WebDAV (HTTP/HTTPS, custom base path)**, and **Amazon S3 (signed API, region, path-style, session token, case-sensitive diffing)**. |
 | **Production Server Protection** | Configure per-bookmark **Production / Staging / Test / Dev** labels, custom accent color bars (WCAG >= 4.5:1 guaranteed), **Read-Only mode**, **mandatory pre-upload backup**, **strict upload confirmation**, and **local/remote workspace boundaries** in a 4-tab dialog. Always-visible session strip & async pending-recovery badge. |
@@ -44,7 +44,7 @@ A cross-platform parallel file transfer client (**Windows / macOS / Linux**) sup
 | **Resilient Retry, Keep-Alive & Detailed Failure List** | 30-second `NOOP` keep-alive with forced reconnect, error-code exponential backoff with jitter, atomic `.ftpdxtmp` transfers, same-size skip, ownership-map local file protection, full cancellation recovery into retry lists, and an auto-sized failed list (preserving manual column drags) with full tooltips & copyable details on all 3 OSes. |
 | **Refined FFFTP-Style 2-Pane UI (3 OSes)** | Shared `FTPDX.Core` (.NET 10 LTS) powering High-DPI WinForms on **Windows 10/11** and Avalonia UI 11.3.23 on **macOS 14+ (Apple Silicon / Intel)** & **Linux (x64)**. Features collapsible transfer settings (with live summary), collapsible bottom log panel (height persistence & High-DPI safe), top-level **Transfer Preview**, drag-and-drop, and Light/Dark themes. |
 | **OS-Native Encrypted Bookmarks & FFFTP INI Migration** | Protects credentials via **Windows DPAPI**, **macOS Keychain**, or **Linux Secret Service (`libsecret`)** + AES-256-GCM. Instant prefix search (`Ctrl+B` / `Cmd+B`), FFFTP INI (`ffftp.ini`) import/export, Japanese/English instant toggle, and custom JSON language packs. |
-| **3-OS Automated Testing & CI/CD** | Runs **655 automated regression tests** across Windows, macOS, and Ubuntu (618 Core × 3 OSes + 2 real Linux Secret Service E2E + 37 Windows-specific) with NuGet vulnerability blocking (`NU1903`/`NU1904`). |
+| **3-OS Automated Testing & CI/CD** | Runs **665 automated regression tests** across Windows, macOS, and Ubuntu (628 Core × 3 OSes + 2 real Linux Secret Service E2E + 37 Windows-specific) with NuGet vulnerability blocking (`NU1903`/`NU1904`). |
 
 ---
 
@@ -77,7 +77,7 @@ Download prebuilt packages for your OS from [Releases](https://github.com/saless
 2. Double-click `build.bat` (or `build_installer.bat`) — or `build_standalone.bat` for self-contained builds with `.NET 10` bundled.
    - Automatically detects your Windows architecture (`x64` / `arm64` / `x86`), installs `.NET 10 SDK` if missing, and builds **both the Portable EXE and the Windows Setup Installer EXE**.
 3. Run your preferred edition:
-   - **Installer Edition**: `dist-installer\FTPDX_Setup_v1.5.5.exe` (or `dist-installer-standalone\FTPDX_Setup_v1.5.5_standalone.exe`)
+   - **Installer Edition**: `dist-installer\FTPDX_Setup_v1.6.1.exe` (or `dist-installer-standalone\FTPDX_Setup_v1.6.1_standalone.exe`)
    - **Portable Edition**: `dist\FTPDX.exe` (or `dist-standalone\FTPDX.exe`)
 
 ### macOS / Linux (.NET 10 SDK)
@@ -89,7 +89,7 @@ dotnet run --project src/FTPDX.Desktop/FTPDX.Desktop.csproj -c Release
 ```
 
 ### GitHub Actions Automated Releases
-Pushing any `v*` tag (e.g., `v1.5.5`) triggers `.github/workflows/build-and-release.yml` to run all 655 tests across 3 OSes and publish all 8 release assets plus `SHA256SUMS.txt` to [Releases](https://github.com/salessystem-inc/ftpdx/releases). For enabling production code signing (Windows Azure Artifact Signing OIDC / macOS Developer ID + Notarization), see [`docs/en/04_BUILD_AND_RELEASE_GUIDE.md`](./docs/en/04_BUILD_AND_RELEASE_GUIDE.md).
+Pushing any `v*` tag (e.g., `v1.6.1`) triggers `.github/workflows/build-and-release.yml` to run all 665 tests across 3 OSes and publish all 8 release assets plus `SHA256SUMS.txt` to [Releases](https://github.com/salessystem-inc/ftpdx/releases). For enabling production code signing (Windows Azure Artifact Signing OIDC / macOS Developer ID + Notarization), see [`docs/en/04_BUILD_AND_RELEASE_GUIDE.md`](./docs/en/04_BUILD_AND_RELEASE_GUIDE.md).
 
 ---
 

@@ -15,7 +15,7 @@ namespace FTPDX;
 
 public class MainForm : Form
 {
-    private const string AppVersion = "v1.5.5";
+    private const string AppVersion = "v1.6.1";
 
     private readonly FtpTransferEngine _engine = new();
     private CancellationTokenSource? _transferCts;
@@ -115,6 +115,7 @@ public class MainForm : Form
     private ToolStripMenuItem _miCmdOpenRemoteTrash = null!;
     private ToolStripMenuItem _miCmdPendingRecovery = null!;
     private ToolStripMenuItem _miCmdResetAutoTurboCap = null!;
+    private ToolStripMenuItem _miCmdExportPerfReport = null!;
 
     private ToolStripMenuItem _miView = null!;
     private ToolStripMenuItem _miViewRefreshAll = null!;
@@ -122,6 +123,7 @@ public class MainForm : Form
     private ToolStripMenuItem _miViewThemeLight = null!;
     private ToolStripMenuItem _miViewThemeDark = null!;
     private ToolStripMenuItem _miViewRunAtStartup = null!;
+    private ToolStripMenuItem _miViewDetailedPerfLog = null!;
     private ToolStripMenuItem _miViewClearLog = null!;
 
     private ToolStripMenuItem _miHelp = null!;
@@ -469,6 +471,7 @@ public class MainForm : Form
         try
         {
             _chkAutoTurbo.Checked = _settings.EnableAutoTurboConcurrency;
+            _engine.EnableDetailedPerformanceLog = _settings.EnableDetailedPerformanceLog;
             int initMax = TransferConcurrencyPolicy.GetMaxWorkersForProtocol(GetSelectedEncryptionOption());
             _numWorkers.Maximum = initMax;
             _numWorkers.Value = Math.Clamp(_settings.DefaultWorkers, 1, initMax);
@@ -604,6 +607,7 @@ public class MainForm : Form
             EnqueueLog("[⚡ Auto-Turbo] サーバー別の学習済み並列上限キャッシュをリセットしました。");
             _lblStatus.Text = T("status.auto_turbo_cap_reset");
         });
+        _miCmdExportPerfReport = new ToolStripMenuItem("", null, (_, _) => ExportLastPerformanceReport());
 
         _miCmd.DropDownItems.AddRange(new ToolStripItem[]
         {
@@ -621,7 +625,8 @@ public class MainForm : Form
             new ToolStripSeparator(),
             _miCmdPendingRecovery,
             new ToolStripSeparator(),
-            _miCmdResetAutoTurboCap
+            _miCmdResetAutoTurboCap,
+            _miCmdExportPerfReport
         });
 
         _miView = new ToolStripMenuItem();
@@ -661,6 +666,14 @@ public class MainForm : Form
                 MessageBox.Show(this, T("msg.startup_err", ex.Message), T("app.err_title"), MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
         };
+        _miViewDetailedPerfLog = new ToolStripMenuItem("", null, (_, _) =>
+        {
+            _settings.EnableDetailedPerformanceLog = _miViewDetailedPerfLog.Checked;
+            _engine.EnableDetailedPerformanceLog = _settings.EnableDetailedPerformanceLog;
+            AppSettingsManager.Save(_settings);
+            _lblStatus.Text = T("status.detailed_perf_log_changed", _settings.EnableDetailedPerformanceLog ? "ON" : "OFF");
+        })
+        { CheckOnClick = true, Checked = _settings.EnableDetailedPerformanceLog };
         _miViewClearLog = new ToolStripMenuItem("", null, (_, _) => _txtLog.Clear());
 
         _miView.DropDownItems.AddRange(new ToolStripItem[]
@@ -674,6 +687,7 @@ public class MainForm : Form
             new ToolStripSeparator(),
             _miViewRunAtStartup,
             new ToolStripSeparator(),
+            _miViewDetailedPerfLog,
             _miViewClearLog
         });
         _miView.DropDownOpening += (_, _) => _miViewRunAtStartup.Checked = StartupManager.IsStartupEnabled();
@@ -1303,6 +1317,7 @@ public class MainForm : Form
         _miCmdOpenRemoteTrash.Text = T("menu.cmd.remote_archive_open_trash");
         _miCmdPendingRecovery.Text = T("menu.cmd.pending_recovery");
         _miCmdResetAutoTurboCap.Text = T("menu.cmd.reset_auto_turbo_cap");
+        _miCmdExportPerfReport.Text = T("menu.cmd.export_perf_report");
 
         _miView.Text = T("menu.view");
         _miViewRefreshAll.Text = T("menu.view.refresh_all");
@@ -1311,6 +1326,8 @@ public class MainForm : Form
         _miViewThemeDark.Text = T("menu.view.theme_dark");
         _miViewRunAtStartup.Text = T("menu.view.run_at_startup");
         _miViewRunAtStartup.Checked = StartupManager.IsStartupEnabled();
+        _miViewDetailedPerfLog.Text = T("menu.view.detailed_perf_log");
+        _miViewDetailedPerfLog.Checked = _settings.EnableDetailedPerformanceLog;
         _miViewClearLog.Text = T("menu.view.clear_log");
 
         _miHelp.Text = T("menu.help");
@@ -3366,6 +3383,19 @@ public class MainForm : Form
                     if (IsDisposed) return;
                     if (!string.IsNullOrEmpty(statusText)) _sslHint.Text = statusText;
                     else _sslHint.Text = T("status.hint");
+                });
+            }
+            catch { }
+        };
+        _engine.LivePerformanceMetricsUpdated += snap =>
+        {
+            if (IsDisposed) return;
+            try
+            {
+                BeginInvoke(() =>
+                {
+                    if (IsDisposed || !_isTransferring) return;
+                    _sslHint.Text = $"⚡ {snap.TurboState} | {snap.ActiveWorkers}/{snap.TargetWorkers}x | {snap.MovingAverageMBps:0.00} MB/s | {snap.InstantFilesPerSec:0.0} files/s";
                 });
             }
             catch { }
@@ -5918,40 +5948,39 @@ public class MainForm : Form
         {
             doneMsg += T("msg.transfer_worker_abort_suffix", LogSanitizer.Sanitize(res.FatalAbortReason ?? $"{res.UnexpectedWorkerExceptionCount} worker error(s)"));
         }
-        if (res.BackupSummary is { Enabled: true } bsum)
-        {
-            if (bsum.ReconciliationStatus == BackupReconciliationStatus.Canceled)
-            {
-                doneMsg += T("backup.reconcile_canceled_suffix", bsum.BackedUpCount);
-            }
-            else if (bsum.ReconciliationStatus == BackupReconciliationStatus.BackupIntegrityFailed)
-            {
-                doneMsg += T("backup.reconcile_integrity_failed_suffix", bsum.BackedUpCount, bsum.CorruptedOrMissingCount);
-            }
-            else if (bsum.ReconciliationStatus == BackupReconciliationStatus.ManifestMismatch)
-            {
-                doneMsg += T("backup.reconcile_manifest_mismatch_suffix", bsum.BackedUpCount, bsum.MismatchedManifestEntryCount);
-            }
-            else if (bsum.ReconciliationStatus == BackupReconciliationStatus.ManifestIncomplete)
-            {
-                doneMsg += T("backup.reconcile_manifest_incomplete_suffix", bsum.BackedUpCount, bsum.MissingManifestEntryCount);
-            }
-            else if (bsum.ReconciliationStatus is BackupReconciliationStatus.DeferredConcurrentUpdate
-                     or BackupReconciliationStatus.ManifestReadFailed
-                     or BackupReconciliationStatus.ManifestMissing
-                     or BackupReconciliationStatus.LockFailed
-                     or BackupReconciliationStatus.Incomplete)
-            {
-                doneMsg += T("backup.reconcile_unconfirmed_suffix", bsum.BackedUpCount, bsum.ReconciliationStatus.ToString());
-            }
-            else if (bsum.BackedUpCount > 0)
-            {
-                doneMsg += T("backup.done_suffix", bsum.BackedUpCount);
-            }
-        }
+        doneMsg += ServerProtectionHelper.FormatBackupFinalStatusSuffix(res.BackupSummary, T);
         EnqueueLog($"=== {doneMsg} ===");
         _lblStatus.Text = doneMsg;
+        _sslHint.Text = T("status.hint");
         if (_engine.IsConfigured) _ = RefreshPendingRecoveryBadgeAsync();
+    }
+
+    private void ExportLastPerformanceReport()
+    {
+        var report = _engine.LastTransferPerformanceReport;
+        if (report == null)
+        {
+            MessageBox.Show(this, T("perf.export_none"), "FTPDX", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+        using var sfd = new SaveFileDialog
+        {
+            Title = T("menu.cmd.export_perf_report"),
+            Filter = "JSON (*.json)|*.json|CSV (*.csv)|*.csv",
+            FileName = $"ftpdx_perf_{DateTime.Now:yyyyMMdd_HHmmss}.json"
+        };
+        if (sfd.ShowDialog(this) != DialogResult.OK || string.IsNullOrWhiteSpace(sfd.FileName)) return;
+        try
+        {
+            bool isCsv = sfd.FileName.EndsWith(".csv", StringComparison.OrdinalIgnoreCase);
+            File.WriteAllText(sfd.FileName, isCsv ? report.ToCsv() : report.ToJson(), new UTF8Encoding(false));
+            _lblStatus.Text = T("perf.export_done", sfd.FileName);
+            EnqueueLog($"[Performance Report Exported] {sfd.FileName}");
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, ex.Message, "FTPDX", MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
     }
 
     // --- P1-04 / P2-06 / P2-07 / P2-12: 候補ファイル単位の復旧保留確認・解決ダイアログ ---
