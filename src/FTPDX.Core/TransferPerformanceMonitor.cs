@@ -805,20 +805,22 @@ public sealed class TransferPerformanceMonitor
     public void RecordBytesProgress(long deltaBytes)
     {
         if (deltaBytes == 0) return;
-        long next = Interlocked.Add(ref _transferredBytes, deltaBytes);
-        if (next < 0)
+        // P2-02 (v1.7.10) & P2-01 (v1.7.11):
+        // 進捗表示用 (_transferredBytes) と性能計測用 (_measuredThroughputBytes) を分離しつつ、
+        // 単一ロック (_sync) 内で更新することでウィンドウ切り替え境界におけるバイト欠落・重複や
+        // リトライ巻き戻しフラグの所属区間ズレを構造的に根絶する。
+        lock (_sync)
         {
-            Interlocked.CompareExchange(ref _transferredBytes, 0, next);
-        }
-        // P2-02 (v1.7.10): 進捗表示用 (_transferredBytes) と性能計測用 (_measuredThroughputBytes) を分離。
-        // 巻き戻し (deltaBytes < 0) は性能計測用バイト数を減算せず、当該ウィンドウに巻き戻し発生フラグを記録する。
-        if (deltaBytes > 0)
-        {
-            Interlocked.Add(ref _measuredThroughputBytes, deltaBytes);
-        }
-        else
-        {
-            lock (_sync)
+            long next = Interlocked.Add(ref _transferredBytes, deltaBytes);
+            if (next < 0)
+            {
+                Interlocked.CompareExchange(ref _transferredBytes, 0, next);
+            }
+            if (deltaBytes > 0)
+            {
+                Interlocked.Add(ref _measuredThroughputBytes, deltaBytes);
+            }
+            else
             {
                 _windowHadRetryOrRollback = true;
             }
@@ -1116,6 +1118,7 @@ public sealed class TransferPerformanceMonitor
     private void ResetWindowStateUnlocked(
         double nowSec,
         long nowBytes,
+        long nowMeasuredBytes,
         int nowFiles,
         int? currentProcessingWorkers,
         long? nextStartProcessingSeq = null)
@@ -1123,7 +1126,7 @@ public sealed class TransferPerformanceMonitor
         _atomicWindowInitialized = true;
         _atomicWindowStartSec = nowSec;
         _atomicWindowStartBytes = nowBytes;
-        _atomicWindowStartMeasuredBytes = Interlocked.Read(ref _measuredThroughputBytes);
+        _atomicWindowStartMeasuredBytes = nowMeasuredBytes;
         _atomicWindowStartFiles = nowFiles;
         _windowHadRetryOrRollback = false;
         _windowBucketCounts[FileSizeBucket.Small] = 0;
@@ -1197,8 +1200,9 @@ public sealed class TransferPerformanceMonitor
         lock (_sync)
         {
             long nowBytes = Interlocked.Read(ref _transferredBytes);
+            long nowMeasuredBytes = Interlocked.Read(ref _measuredThroughputBytes);
             int nowFiles = Volatile.Read(ref _completedFiles);
-            ResetWindowStateUnlocked(nowSec, nowBytes, nowFiles, currentProcessingWorkers, currentProcessingSequence);
+            ResetWindowStateUnlocked(nowSec, nowBytes, nowMeasuredBytes, nowFiles, currentProcessingWorkers, currentProcessingSequence);
         }
     }
 
@@ -1216,8 +1220,9 @@ public sealed class TransferPerformanceMonitor
             var live = captureLiveProcessingSnapshot();
             double resetSec = live.ElapsedSec >= 0.0 ? Math.Max(nowSec, live.ElapsedSec) : nowSec;
             long nowBytes = Interlocked.Read(ref _transferredBytes);
+            long nowMeasuredBytes = Interlocked.Read(ref _measuredThroughputBytes);
             int nowFiles = Volatile.Read(ref _completedFiles);
-            ResetWindowStateUnlocked(resetSec, nowBytes, nowFiles, Math.Max(0, live.ProcessingWorkers), live.Sequence > 0 ? live.Sequence : (long?)null);
+            ResetWindowStateUnlocked(resetSec, nowBytes, nowMeasuredBytes, nowFiles, Math.Max(0, live.ProcessingWorkers), live.Sequence > 0 ? live.Sequence : (long?)null);
         }
     }
 
@@ -1240,9 +1245,10 @@ public sealed class TransferPerformanceMonitor
                 _currentCompressionEpoch++;
             }
             long nowBytes = Interlocked.Read(ref _transferredBytes);
+            long nowMeasuredBytes = Interlocked.Read(ref _measuredThroughputBytes);
             int nowFiles = Volatile.Read(ref _completedFiles);
             int? preservedWorkers = currentProcessingWorkers ?? (_hasLatestProcessingWorkers ? _latestProcessingWorkers : (int?)null);
-            ResetWindowStateUnlocked(nowSec, nowBytes, nowFiles, preservedWorkers, currentProcessingSequence);
+            ResetWindowStateUnlocked(nowSec, nowBytes, nowMeasuredBytes, nowFiles, preservedWorkers, currentProcessingSequence);
         }
     }
 
@@ -1311,6 +1317,7 @@ public sealed class TransferPerformanceMonitor
             }
 
             long nowBytes = Interlocked.Read(ref _transferredBytes);
+            long nowMeasuredBytes = Interlocked.Read(ref _measuredThroughputBytes);
             int nowFiles = Volatile.Read(ref _completedFiles);
             long endEpoch = expectedCompressionEpoch.HasValue
                 ? Math.Max(_currentCompressionEpoch, expectedCompressionEpoch.Value)
@@ -1319,7 +1326,7 @@ public sealed class TransferPerformanceMonitor
             if (!_atomicWindowInitialized || forceResetOnly)
             {
                 _currentCompressionEpoch = endEpoch;
-                ResetWindowStateUnlocked(nowSec, nowBytes, nowFiles, curProc, effectiveExpectedSeq);
+                ResetWindowStateUnlocked(nowSec, nowBytes, nowMeasuredBytes, nowFiles, curProc, effectiveExpectedSeq);
                 snapshot = default!;
                 return false;
             }
@@ -1331,7 +1338,7 @@ public sealed class TransferPerformanceMonitor
                 if (startEpoch != endEpoch)
                 {
                     _currentCompressionEpoch = endEpoch;
-                    ResetWindowStateUnlocked(nowSec, nowBytes, nowFiles, curProc, effectiveExpectedSeq);
+                    ResetWindowStateUnlocked(nowSec, nowBytes, nowMeasuredBytes, nowFiles, curProc, effectiveExpectedSeq);
                 }
                 snapshot = default!;
                 return false;
@@ -1350,7 +1357,6 @@ public sealed class TransferPerformanceMonitor
                 out bool hasConsistentHistory,
                 out long maxSeqInWindow);
 
-            long nowMeasuredBytes = Interlocked.Read(ref _measuredThroughputBytes);
             long deltaBytes = Math.Max(0, nowMeasuredBytes - _atomicWindowStartMeasuredBytes);
             int deltaFiles = Math.Max(0, nowFiles - _atomicWindowStartFiles);
             bool hadRetryOrRollback = _windowHadRetryOrRollback;
@@ -1378,15 +1384,16 @@ public sealed class TransferPerformanceMonitor
                 HasConsistentWorkerHistory: hasConsistentHistory,
                 HasRetryOrRollbackInWindow: hadRetryOrRollback);
 
-            // 同一ロック内で即座に次ウィンドウ基点へロールオーバー（シーケンスとワーカー数の同一時点ペアを厳守）
+            // P2-01 (v1.7.11): 同一ロック内で前区間の終了値 nowMeasuredBytes をそのまま次区間の開始値へ引き継ぎ、
+            // 境界でのバイト欠落・重複ゼロを厳格に保証する
             _currentCompressionEpoch = endEpoch;
             if (effectiveExpectedSeq.HasValue && effectiveExpectedSeq.Value > maxSeqInWindow)
             {
-                ResetWindowStateUnlocked(nowSec, nowBytes, nowFiles, curProc, effectiveExpectedSeq.Value);
+                ResetWindowStateUnlocked(nowSec, nowBytes, nowMeasuredBytes, nowFiles, curProc, effectiveExpectedSeq.Value);
             }
             else
             {
-                ResetWindowStateUnlocked(nowSec, nowBytes, nowFiles, endProc, maxSeqInWindow > 0 ? maxSeqInWindow : (long?)null);
+                ResetWindowStateUnlocked(nowSec, nowBytes, nowMeasuredBytes, nowFiles, endProc, maxSeqInWindow > 0 ? maxSeqInWindow : (long?)null);
             }
             return true;
         }
@@ -1416,8 +1423,9 @@ public sealed class TransferPerformanceMonitor
             if (resetAfterCapture)
             {
                 long nowBytes = Interlocked.Read(ref _transferredBytes);
+                long nowMeasuredBytes = Interlocked.Read(ref _measuredThroughputBytes);
                 int nowFiles = Volatile.Read(ref _completedFiles);
-                ResetWindowStateUnlocked(nowSec, nowBytes, nowFiles, curAct, maxSeq > 0 ? maxSeq : (long?)null);
+                ResetWindowStateUnlocked(nowSec, nowBytes, nowMeasuredBytes, nowFiles, curAct, maxSeq > 0 ? maxSeq : (long?)null);
             }
 
             return new PerformanceWindowObservation(winDom, minAct, avgAct, samples, winFiles, maxAct);
@@ -1892,6 +1900,34 @@ public sealed class ThroughputAutoTurboOptimizer
                 _phaseState = AutoTurboPhaseState.Measuring;
             }
             return true;
+        }
+    }
+
+    /// <summary>
+    /// P2-02 (v1.7.11): 確定済み性能サンプル (_confirmedByWorkers) のスナップショットを取得する（検証・診断用）。
+    /// </summary>
+    internal bool TryGetConfirmedSampleForWorkers(
+        int workers,
+        out double mbps,
+        out double filesPerSec,
+        out FileSizeBucket bucket,
+        out int windowCount)
+    {
+        lock (_sync)
+        {
+            if (_confirmedByWorkers.TryGetValue(workers, out var s))
+            {
+                mbps = s.MBps;
+                filesPerSec = s.FilesPerSec;
+                bucket = s.SizeBucket;
+                windowCount = s.WindowCount;
+                return true;
+            }
+            mbps = 0;
+            filesPerSec = 0;
+            bucket = FileSizeBucket.Small;
+            windowCount = 0;
+            return false;
         }
     }
 
@@ -2439,11 +2475,12 @@ public sealed class ThroughputAutoTurboOptimizer
             double vsDegradedRatio = _preDownProbeScore > 0.0001 ? (score - _preDownProbeScore) / _preDownProbeScore : 0.0;
             double vsDegradedPct = vsDegradedRatio * 100.0;
 
-            // P2-06 (v1.7.1): 下方向探索中に転送終盤へ入った場合は追加の減速／復帰を行わず現在並列数で安全収束する
+            // P2-06 (v1.7.1) & P2-02 (v1.7.11): 下方向探索の各分岐すべてに AttachCandidateSample を適用し、
+            // 承認時のみ _confirmedByWorkers へ確定保存（棄却時は非保存）する
             if (isQueueTail)
             {
                 bool keepCurrentAsBest = vsDegradedRatio >= -_stepDownDropThreshold;
-                return new ThroughputAdjustmentProposal(
+                return AttachCandidateSample(new ThroughputAdjustmentProposal(
                     AutoTurboSpeedAction.LockOptimal, currentTargetWorkers, AutoTurboPhaseState.Optimized,
                     mbps, fps, vsDegradedPct,
                     $"[終盤収束] 残件数 {remainingPendingJobs:N0} 件のため下方向探索を終了し {currentTargetWorkers}並列 ({mbps:0.00} MB/s) で完了まで維持",
@@ -2457,7 +2494,7 @@ public sealed class ThroughputAutoTurboOptimizer
                     CandidateBestFilesPerSec: keepCurrentAsBest ? fps : _bestFilesPerSec,
                     CandidateBestBucket: keepCurrentAsBest ? dominantBucket : _bestBucket,
                     NextIsProbingDown: false, _preDownProbeWorkers, _preDownProbeScore, _preDownProbeMBps, _preDownProbeFilesPerSec,
-                    NextConsecutiveDegradations: 0, UpdateLastChangeElapsedOnCommit: true);
+                    NextConsecutiveDegradations: 0, UpdateLastChangeElapsedOnCommit: true));
             }
 
             if (vsDegradedRatio >= _rampUpImproveThreshold)
@@ -2467,7 +2504,7 @@ public sealed class ThroughputAutoTurboOptimizer
                     int nextLower = ComputeLowerProbeStep(currentTargetWorkers);
                     if (nextLower < currentTargetWorkers)
                     {
-                        return new ThroughputAdjustmentProposal(
+                        return AttachCandidateSample(new ThroughputAdjustmentProposal(
                             AutoTurboSpeedAction.ProbeDown, nextLower, AutoTurboPhaseState.BackingOff,
                             mbps, fps, vsDegradedPct,
                             $"[低並列で速度改善] {currentTargetWorkers}並列：{mbps:0.00} MB/s (+{vsDegradedPct:0.0}%) → [自動減速探索] {currentTargetWorkers} → {nextLower}並列",
@@ -2476,11 +2513,11 @@ public sealed class ThroughputAutoTurboOptimizer
                             UpdateBaselineOnCommit: false, _baselineMBps, _baselineFilesPerSec, _baselineBucket,
                             UpdateBestOnCommit: true, currentTargetWorkers, score, mbps, fps, dominantBucket,
                             NextIsProbingDown: true, currentTargetWorkers, score, mbps, fps,
-                            NextConsecutiveDegradations: 0, UpdateLastChangeElapsedOnCommit: true);
+                            NextConsecutiveDegradations: 0, UpdateLastChangeElapsedOnCommit: true));
                     }
                 }
 
-                return new ThroughputAdjustmentProposal(
+                return AttachCandidateSample(new ThroughputAdjustmentProposal(
                     AutoTurboSpeedAction.LockOptimal, currentTargetWorkers, AutoTurboPhaseState.Optimized,
                     mbps, fps, vsDegradedPct,
                     $"[最適化完了] 環境変化に追従し {currentTargetWorkers}並列 ({mbps:0.00} MB/s) へ最適化",
@@ -2489,11 +2526,11 @@ public sealed class ThroughputAutoTurboOptimizer
                     UpdateBaselineOnCommit: false, _baselineMBps, _baselineFilesPerSec, _baselineBucket,
                     UpdateBestOnCommit: true, currentTargetWorkers, score, mbps, fps, dominantBucket,
                     NextIsProbingDown: false, _preDownProbeWorkers, _preDownProbeScore, _preDownProbeMBps, _preDownProbeFilesPerSec,
-                    NextConsecutiveDegradations: 0, UpdateLastChangeElapsedOnCommit: true);
+                    NextConsecutiveDegradations: 0, UpdateLastChangeElapsedOnCommit: true));
             }
             else if (vsDegradedRatio >= -_stepDownDropThreshold)
             {
-                return new ThroughputAdjustmentProposal(
+                return AttachCandidateSample(new ThroughputAdjustmentProposal(
                     AutoTurboSpeedAction.LockOptimal, currentTargetWorkers, AutoTurboPhaseState.Optimized,
                     mbps, fps, vsDegradedPct,
                     $"[最適化完了] {currentTargetWorkers}並列で安定 ({mbps:0.00} MB/s) — 省接続で最適維持",
@@ -2502,12 +2539,12 @@ public sealed class ThroughputAutoTurboOptimizer
                     UpdateBaselineOnCommit: false, _baselineMBps, _baselineFilesPerSec, _baselineBucket,
                     UpdateBestOnCommit: true, currentTargetWorkers, score, mbps, fps, dominantBucket,
                     NextIsProbingDown: false, _preDownProbeWorkers, _preDownProbeScore, _preDownProbeMBps, _preDownProbeFilesPerSec,
-                    NextConsecutiveDegradations: 0, UpdateLastChangeElapsedOnCommit: true);
+                    NextConsecutiveDegradations: 0, UpdateLastChangeElapsedOnCommit: true));
             }
             else
             {
                 int restoreTo = Math.Min(_preDownProbeWorkers, effectiveSafetyCeiling);
-                return new ThroughputAdjustmentProposal(
+                return AttachCandidateSample(new ThroughputAdjustmentProposal(
                     AutoTurboSpeedAction.RampUp, restoreTo, AutoTurboPhaseState.Optimized,
                     mbps, fps, vsDegradedPct,
                     $"[下方向探索終了] {currentTargetWorkers}並列で低下 ({vsDegradedPct:0.0}%) → 最適の {restoreTo}並列へ復帰",
@@ -2516,7 +2553,7 @@ public sealed class ThroughputAutoTurboOptimizer
                     UpdateBaselineOnCommit: false, _baselineMBps, _baselineFilesPerSec, _baselineBucket,
                     UpdateBestOnCommit: true, restoreTo, _preDownProbeScore, _preDownProbeMBps, _preDownProbeFilesPerSec, dominantBucket,
                     NextIsProbingDown: false, _preDownProbeWorkers, _preDownProbeScore, _preDownProbeMBps, _preDownProbeFilesPerSec,
-                    NextConsecutiveDegradations: 0, UpdateLastChangeElapsedOnCommit: true);
+                    NextConsecutiveDegradations: 0, UpdateLastChangeElapsedOnCommit: true));
             }
         }
 

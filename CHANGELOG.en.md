@@ -1,3 +1,13 @@
+## [v1.7.11] - 2026-12-16 (Both v1.7.10 Review P2 Fixes: Zero-Gap Throughput Byte Handoff Across Window Rollovers & Restored Confirmed Sample Persistence on Approved Downward Probes)
+
+### Fixed & Hardened (Both P2 Items Resolved — Zero New Features, Zero UI Changes, Zero Broad Refactoring)
+- **[P2-01] Zero-gap measured-byte handoff and atomic retry-flag alignment across window boundaries (`TransferPerformanceMonitor.cs`)**:
+  - Synchronized `RecordBytesProgress()` updates to `_transferredBytes`, `_measuredThroughputBytes`, and `_windowHadRetryOrRollback` inside `_sync` so retry/rollback flags and throughput bytes align atomically with window boundaries.
+  - Passed `nowMeasuredBytes` directly into `ResetWindowStateUnlocked()` so the exact end value of window $N$ becomes the start value of window $N+1$ with zero dropped or double-counted bytes under high concurrency.
+- **[P2-02] Restored confirmed performance sample attachment across all downward-probe branches (`TransferPerformanceMonitor.cs`)**:
+  - Wrapped all 5 return paths inside `if (_isProbingDown)` (continued downward improvement, optimal lock, steady lock, rollback restore, and queue-tail convergence) with `AttachCandidateSample()`, preserving confirmed `_confirmedByWorkers` samples on approval while still leaving learning untouched on rejection.
+- **[Tests]** Added 4 deterministic `[Fact]` tests covering concurrent 4-thread byte conservation across window rollovers, retry/rollback boundary alignment, confirmed sample persistence across all approved downward-probe branches, and zero sample mutation on rejected downward-probe proposals (740 total cases: 703 Core on 3 OSes + 37 Windows).
+
 ## [v1.7.10] - 2026-12-16 (Both v1.7.9 Review P2 Fixes: Side-Effect-Free Proposal Generation for Clean Rejection, and Separated Progress vs. Throughput Accounting with Retry/Rollback Window Exclusion)
 
 ### Fixed & Hardened (Both P2 Items Resolved — Zero New Features, Zero UI Changes, Zero Broad Refactoring)

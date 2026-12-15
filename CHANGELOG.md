@@ -1,3 +1,13 @@
+## [v1.7.11] - 2026-12-16 (v1.7.10 徹底レビュー P2 全 2 件の限定・完全修正: 性能計測区間境界での転送バイト数欠落・重複ゼロ保証およびリトライフラグ整合化・減速探索全経路の承認時性能学習サンプル保存復旧)
+
+### Fixed & Hardened (P2: 全 2 件完了 — 新機能追加なし・UI 変更なし・大規模リファクタリングなし)
+- **【P2-01】性能計測区間の切り替え境界における転送バイト数欠落・重複を根絶 (`TransferPerformanceMonitor.cs`)**:
+  - `RecordBytesProgress()` による進捗用 `_transferredBytes`・性能計測用 `_measuredThroughputBytes`・巻き戻しフラグ `_windowHadRetryOrRollback` の更新を単一ロック `_sync` 内に統一し、リトライ巻き戻しフラグと転送量の区間所属を原子的に一致させた。
+  - `ResetWindowStateUnlocked()` へ `nowMeasuredBytes` を明示引き継ぎするよう変更し、`TryConsumeAtomicPerformanceWindow()` で読み取った前区間の終了値を再取得なしでそのまま次区間の開始値へ引き継ぐことで、高速並列転送時の境界バイト欠落・重複を構造的に防止。
+- **【P2-02】減速探索 (`_isProbingDown`) の全 5 分岐へ性能学習候補 (`AttachCandidateSample`) を適用し、承認時の確定済みサンプル保存を完全復旧 (`TransferPerformanceMonitor.cs`)**:
+  - 減速探索中の改善継続 (`ProbeDown`)・最適化確定 (`LockOptimal`)・安定確定 (`LockOptimal`)・元並列数復帰 (`RampUp`)・終盤収束 (`LockOptimal`) の全経路に `AttachCandidateSample()` を適用し、承認時のみ `_confirmedByWorkers` へ保存（棄却時は非保存）するよう整合化。
+- **【決定論的並行・回帰テスト拡充】4 並列プロデューサー同時加算＋連続ウィンドウロールオーバーでの総バイト数 100% 一致検証・リトライ巻き戻し境界のバイト保存＆フラグ分離検証・減速探索全分岐の承認時 `_confirmedByWorkers` 保存検証・減速探索提案棄却時の非保存検証の 4 件の `[Fact]` テストを追加（計 740 実行ケース：3 OS Core 703 ケース ＋ Windows 37 ケース）**。
+
 ## [v1.7.10] - 2026-12-16 (v1.7.9 徹底レビュー P2 全 2 件の限定・完全修正: 提案生成段階の副作用排除による棄却時学習汚染の根絶・進捗用転送量と性能計測用転送量の分離およびリトライ/巻き戻し汚染ウィンドウの評価・学習除外)
 
 ### Fixed & Hardened (P2: 全 2 件完了 — 新機能追加なし・UI 変更なし・大規模リファクタリングなし)

@@ -20039,5 +20039,213 @@ public sealed class PlatformServicesTests : IDisposable
         Assert.True(wRec.HasRetryOrRollbackInWindow);
         Assert.False(ThroughputAutoTurboOptimizer.IsManualLearningWindowSustained(8, wRec, remainingPendingJobs: 80));
     }
+
+    [Fact]
+    public async Task TransferPerformanceMonitor_PreservesExactTotalMeasuredBytesAcrossConcurrentWindowRollovers()
+    {
+        // P2-01 (v1.7.11):
+        // Multiple worker threads continuously call RecordBytesProgress(+chunk) while another loop consumes
+        // consecutive atomic performance windows! Because _measuredThroughputBytes is updated under _sync
+        // and handed off from previous window end -> next window start with zero re-read gap,
+        // the sum of DeltaBytes across all windows MUST equal the exact total bytes added (0 lost, 0 double-counted)!
+        long fakeTicks = 0;
+        var mon = new TransferPerformanceMonitor("Sftp", "Upload", true, false, 1000, 8, () => TimeSpan.FromMilliseconds(Interlocked.Read(ref fakeTicks)));
+        Assert.False(mon.TryConsumeAtomicPerformanceWindow(TimeSpan.FromMilliseconds(10), 8, forceResetOnly: false, out _));
+
+        const int workerThreads = 4;
+        const int chunksPerWorker = 2500;
+        const long chunkBytes = 1024;
+        long expectedTotalBytes = workerThreads * chunksPerWorker * chunkBytes;
+        long summedWindowBytes = 0;
+        int windowsConsumed = 0;
+        using var doneCts = new CancellationTokenSource();
+
+        var consumer = Task.Run(() =>
+        {
+            while (!doneCts.IsCancellationRequested)
+            {
+                Interlocked.Add(ref fakeTicks, 20);
+                if (mon.TryConsumeAtomicPerformanceWindow(TimeSpan.FromMilliseconds(10), 8, forceResetOnly: false, out var win))
+                {
+                    Interlocked.Add(ref summedWindowBytes, win.DeltaBytes);
+                    Interlocked.Increment(ref windowsConsumed);
+                }
+                Thread.Yield();
+            }
+        });
+
+        var producers = Enumerable.Range(0, workerThreads).Select(_ => Task.Run(() =>
+        {
+            for (int i = 0; i < chunksPerWorker; i++)
+            {
+                mon.RecordBytesProgress(chunkBytes);
+            }
+        })).ToArray();
+
+        await Task.WhenAll(producers);
+        doneCts.Cancel();
+        await consumer;
+
+        // Consume final tail window to collect any bytes produced after consumer stopped
+        Interlocked.Add(ref fakeTicks, 50);
+        if (mon.TryConsumeAtomicPerformanceWindow(TimeSpan.FromMilliseconds(10), 8, forceResetOnly: false, out var tailWin))
+        {
+            summedWindowBytes += tailWin.DeltaBytes;
+            windowsConsumed++;
+        }
+
+        Assert.True(windowsConsumed >= 1);
+        Assert.Equal(expectedTotalBytes, mon.TransferredBytes);
+        Assert.Equal(expectedTotalBytes, summedWindowBytes);
+    }
+
+    [Fact]
+    public void TransferPerformanceMonitor_SynchronizesRetryRollbackFlagAndMeasuredBytesAtWindowBoundaries()
+    {
+        // P2-01 (v1.7.11):
+        // Verify that bytes added before/after a retry rollback stay 100% conserved across consecutive windows
+        // AND the retry rollback flag belongs strictly to the window where the rollback occurred!
+        double fakeSec = 0.0;
+        var mon = new TransferPerformanceMonitor("Sftp", "Upload", false, false, 100, 8, () => TimeSpan.FromSeconds(fakeSec));
+        Assert.False(mon.TryConsumeAtomicPerformanceWindow(TimeSpan.FromSeconds(3), 8, forceResetOnly: false, out _));
+
+        // Window 1 (0..4s): clean 40 MB
+        fakeSec = 4.0;
+        mon.RecordBytesProgress(40L * 1024 * 1024);
+        Assert.True(mon.TryConsumeAtomicPerformanceWindow(TimeSpan.FromSeconds(3), 8, forceResetOnly: false, out var w1));
+        Assert.False(w1.HasRetryOrRollbackInWindow);
+        Assert.Equal(40L * 1024 * 1024, w1.DeltaBytes);
+
+        // Window 2 (4..8s): rollback -40 MB + retry + re-transfer 40 MB + 20 MB new = 60 MB measured throughput, progress = 60 MB!
+        fakeSec = 5.0;
+        mon.RecordRetry();
+        mon.RecordBytesProgress(-(40L * 1024 * 1024));
+        mon.RecordRetriedBytes(40L * 1024 * 1024);
+        fakeSec = 8.0;
+        mon.RecordBytesProgress(60L * 1024 * 1024);
+        Assert.True(mon.TryConsumeAtomicPerformanceWindow(TimeSpan.FromSeconds(3), 8, forceResetOnly: false, out var w2));
+        Assert.True(w2.HasRetryOrRollbackInWindow);
+        Assert.Equal(60L * 1024 * 1024, w2.DeltaBytes);
+        Assert.Equal(60L * 1024 * 1024, mon.TransferredBytes);
+
+        // Window 3 (8..12s): clean 30 MB -> retry flag reset cleanly, exact byte conservation (40 + 60 + 30 = 130 MB measured)!
+        fakeSec = 12.0;
+        mon.RecordBytesProgress(30L * 1024 * 1024);
+        Assert.True(mon.TryConsumeAtomicPerformanceWindow(TimeSpan.FromSeconds(3), 8, forceResetOnly: false, out var w3));
+        Assert.False(w3.HasRetryOrRollbackInWindow);
+        Assert.Equal(30L * 1024 * 1024, w3.DeltaBytes);
+        Assert.Equal(90L * 1024 * 1024, mon.TransferredBytes);
+        Assert.Equal(130L * 1024 * 1024, w1.DeltaBytes + w2.DeltaBytes + w3.DeltaBytes);
+    }
+
+    [Fact]
+    public void ThroughputAutoTurboOptimizer_SavesConfirmedSamplesAcrossAllApprovedDownwardProbeBranches()
+    {
+        // P2-02 (v1.7.11):
+        // Verify that ALL approved branches inside if (_isProbingDown) save fresh confirmed samples into _confirmedByWorkers!
+        // Branch A: Improvement -> ProbeDown (9w @ 12 MB/s) AND Stable -> LockOptimal (7w @ 12.1 MB/s)
+        var opt1 = new ThroughputAutoTurboOptimizer(
+            EncryptionOption.Sftp,
+            windowDuration: TimeSpan.FromSeconds(3),
+            stabilizationDelay: TimeSpan.Zero,
+            rampUpImproveThreshold: 0.05,
+            stepDownDropThreshold: 0.10,
+            minRemainingJobsToProbe: 5);
+
+        opt1.EvaluateWindow(0.5, 0, 0, 12, 12, 32, false, 500, FileSizeBucket.Large);
+        opt1.EvaluateWindow(4.0, (long)(63.0 * 1024 * 1024), 30, 12, 12, 32, false, 470, FileSizeBucket.Large); // 18 MB/s @ 12w -> ramps 12->16
+        opt1.EvaluateWindow(8.0, (long)(115.0 * 1024 * 1024), 50, 16, 16, 32, false, 450, FileSizeBucket.Large); // 13 MB/s @ 16w -> step down to 12
+        opt1.EvaluateWindow(12.0, (long)(187.0 * 1024 * 1024), 80, 12, 12, 32, false, 420, FileSizeBucket.Large); // 18 MB/s @ 12w -> Optimized
+        var dStartDown = opt1.EvaluateWindow(16.0, (long)(219.0 * 1024 * 1024), 92, 12, 12, 32, false, 408, FileSizeBucket.Large); // 8 MB/s -> ProbeDown 12->9
+        Assert.Equal(AutoTurboSpeedAction.ProbeDown, dStartDown.Action);
+        Assert.Equal(9, dStartDown.TargetWorkers);
+
+        // 9w delivers 12 MB/s (+50% vs 8 MB/s) -> ProbeDown 9->7 AND MUST save _confirmedByWorkers[9] ≈ 12 MB/s!
+        var dDownImprove = opt1.EvaluateWindow(20.0, (long)(267.0 * 1024 * 1024), 112, 9, 9, 32, false, 388, FileSizeBucket.Large);
+        Assert.Equal(AutoTurboSpeedAction.ProbeDown, dDownImprove.Action);
+        Assert.Equal(7, dDownImprove.TargetWorkers);
+        Assert.True(opt1.TryGetConfirmedSampleForWorkers(9, out double mb9, out _, out var b9, out int wc9));
+        Assert.Equal(FileSizeBucket.Large, b9);
+        Assert.True(mb9 > 11.5 && mb9 < 12.5, $"Expected ~12 MB/s confirmed for 9w, got {mb9:0.00}");
+        Assert.Equal(1, wc9);
+
+        // 7w delivers 12.1 MB/s (stable within -10%..+5%) -> LockOptimal at 7w AND MUST save _confirmedByWorkers[7] ≈ 12.1 MB/s!
+        var dDownStable = opt1.EvaluateWindow(24.0, (long)(315.4 * 1024 * 1024), 132, 7, 7, 32, false, 368, FileSizeBucket.Large);
+        Assert.Equal(AutoTurboSpeedAction.LockOptimal, dDownStable.Action);
+        Assert.Equal(7, dDownStable.TargetWorkers);
+        Assert.True(opt1.TryGetConfirmedSampleForWorkers(7, out double mb7, out _, out var b7, out int wc7));
+        Assert.Equal(FileSizeBucket.Large, b7);
+        Assert.True(mb7 > 11.6 && mb7 < 12.6, $"Expected ~12.1 MB/s confirmed for 7w, got {mb7:0.00}");
+        Assert.Equal(1, wc7);
+
+        // Branch B: Degraded -> Restore to preDownProbeWorkers (5w @ 6 MB/s < 8 MB/s -> restore 9w) AND save _confirmedByWorkers[5]!
+        var opt2 = new ThroughputAutoTurboOptimizer(
+            EncryptionOption.Sftp,
+            windowDuration: TimeSpan.FromSeconds(3),
+            stabilizationDelay: TimeSpan.Zero,
+            minRemainingJobsToProbe: 5,
+            queueTailLockMultiplier: 2);
+        opt2.EvaluateWindow(0.5, 0, 0, 12, 12, 32, false, 200, FileSizeBucket.Large);
+        opt2.EvaluateWindow(4.0, (long)(63.0 * 1024 * 1024), 30, 12, 12, 32, false, 170, FileSizeBucket.Large);
+        opt2.EvaluateWindow(8.0, (long)(108.0 * 1024 * 1024), 50, 16, 16, 32, false, 150, FileSizeBucket.Large);
+        opt2.EvaluateWindow(12.0, (long)(180.0 * 1024 * 1024), 80, 12, 12, 32, false, 120, FileSizeBucket.Large);
+        var dStartDown2 = opt2.EvaluateWindow(16.0, (long)(212.0 * 1024 * 1024), 92, 12, 12, 32, false, 108, FileSizeBucket.Large); // 8 MB/s -> ProbeDown 12->9
+        Assert.Equal(AutoTurboSpeedAction.ProbeDown, dStartDown2.Action);
+        // 9w drops to 5 MB/s (20 MB / 4s) -> RampUp restore to 12w AND saves _confirmedByWorkers[9] ≈ 5 MB/s!
+        var dRestore = opt2.EvaluateWindow(20.0, (long)(232.0 * 1024 * 1024), 100, 9, 9, 32, false, 100, FileSizeBucket.Large);
+        Assert.Equal(AutoTurboSpeedAction.RampUp, dRestore.Action);
+        Assert.Equal(12, dRestore.TargetWorkers);
+        Assert.True(opt2.TryGetConfirmedSampleForWorkers(9, out double mb9Low, out _, out _, out _));
+        Assert.True(mb9Low > 4.5 && mb9Low < 5.5, $"Expected ~5 MB/s confirmed for degraded 9w, got {mb9Low:0.00}");
+
+        // Branch C: Queue-tail convergence during downward probe -> LockOptimal AND saves _confirmedByWorkers[9]!
+        var opt3 = new ThroughputAutoTurboOptimizer(
+            EncryptionOption.Sftp,
+            windowDuration: TimeSpan.FromSeconds(3),
+            stabilizationDelay: TimeSpan.Zero,
+            minRemainingJobsToProbe: 5,
+            queueTailLockMultiplier: 2);
+        opt3.EvaluateWindow(0.5, 0, 0, 12, 12, 32, false, 200, FileSizeBucket.Large);
+        opt3.EvaluateWindow(4.0, (long)(63.0 * 1024 * 1024), 30, 12, 12, 32, false, 170, FileSizeBucket.Large);
+        opt3.EvaluateWindow(8.0, (long)(108.0 * 1024 * 1024), 50, 16, 16, 32, false, 150, FileSizeBucket.Large);
+        opt3.EvaluateWindow(12.0, (long)(180.0 * 1024 * 1024), 80, 12, 12, 32, false, 120, FileSizeBucket.Large);
+        opt3.EvaluateWindow(16.0, (long)(212.0 * 1024 * 1024), 92, 12, 12, 32, false, 108, FileSizeBucket.Large); // ProbeDown 12->9
+        var dTail = opt3.EvaluateWindow(20.0, (long)(252.0 * 1024 * 1024), 108, 9, 9, 32, false, remainingPendingJobs: 10, FileSizeBucket.Large); // 10 MB/s @ tail
+        Assert.Equal(AutoTurboSpeedAction.LockOptimal, dTail.Action);
+        Assert.True(opt3.TryGetConfirmedSampleForWorkers(9, out double mb9Tail, out _, out _, out _));
+        Assert.True(mb9Tail > 9.5 && mb9Tail < 10.5, $"Expected ~10 MB/s confirmed for tail 9w, got {mb9Tail:0.00}");
+    }
+
+    [Fact]
+    public void ThroughputAutoTurboOptimizer_DoesNotSaveConfirmedSampleWhenDownwardProbeProposalIsRejected()
+    {
+        // P2-02 (v1.7.11):
+        // When a downward-probe proposal is rejected (safetyApproved=false or SafetyEpoch mismatch),
+        // _confirmedByWorkers MUST NOT be mutated for the probed lower worker count!
+        var opt = new ThroughputAutoTurboOptimizer(
+            EncryptionOption.Sftp,
+            windowDuration: TimeSpan.FromSeconds(3),
+            stabilizationDelay: TimeSpan.Zero,
+            minRemainingJobsToProbe: 5);
+
+        opt.EvaluateWindow(0.5, 0, 0, 12, 12, 32, false, 300, FileSizeBucket.Large);
+        opt.EvaluateWindow(4.0, (long)(63.0 * 1024 * 1024), 30, 12, 12, 32, false, 270, FileSizeBucket.Large);
+        opt.EvaluateWindow(8.0, (long)(108.0 * 1024 * 1024), 50, 16, 16, 32, false, 250, FileSizeBucket.Large);
+        opt.EvaluateWindow(12.0, (long)(180.0 * 1024 * 1024), 80, 12, 12, 32, false, 220, FileSizeBucket.Large);
+        var dStartDown = opt.EvaluateWindow(16.0, (long)(212.0 * 1024 * 1024), 92, 12, 12, 32, false, 208, FileSizeBucket.Large); // ProbeDown 12->9
+        Assert.Equal(AutoTurboSpeedAction.ProbeDown, dStartDown.Action);
+        Assert.False(opt.TryGetConfirmedSampleForWorkers(9, out _, out _, out _, out _));
+
+        // Propose downward-probe improvement at 9w, then reject via SafetyEpoch advance!
+        var downProp = opt.ProposeWindowAdjustment(20.0, (long)(260.0 * 1024 * 1024), 112, 9, 9, 32, false, 188, FileSizeBucket.Large);
+        Assert.Equal(AutoTurboSpeedAction.ProbeDown, downProp.Action);
+        Assert.False(opt.TryGetConfirmedSampleForWorkers(9, out _, out _, out _, out _));
+
+        opt.NotifyServerThrottleOrSafetyBackoff(20.1, safeLimit: 9, currentTotalBytes: (long)(260.0 * 1024 * 1024), currentCompletedFiles: 112, safetyEpoch: 1);
+        var rejected = opt.CommitProposalOutcome(downProp, safetyApproved: true, appliedLimit: 7);
+        Assert.Equal(AutoTurboSpeedAction.None, rejected.Action);
+        // Rejected downward-probe sample MUST NOT have been written to _confirmedByWorkers[9]!
+        Assert.False(opt.TryGetConfirmedSampleForWorkers(9, out _, out _, out _, out _));
+    }
 }
 
