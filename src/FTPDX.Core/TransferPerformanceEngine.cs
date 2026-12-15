@@ -174,18 +174,30 @@ public sealed class WorkerPoolRuntimeCounters
     private readonly HashSet<int> _disconnectingIds = new();
     private int _maxConcurrentActive;
     private int _maxConcurrentProcessing;
+    private long _processingChangeSequence;
+    private readonly Func<TimeSpan>? _elapsedProvider;
     private Action? _throughputEvalTrigger;
     private Action<int>? _onProcessingWorkersChanged;
+    private Action<long, double, int>? _onProcessingWorkersChangedSequenced;
     private Action<int>? _onWorkerExited;
 
-    public WorkerPoolRuntimeCounters(Action<int>? onProcessingWorkersChanged = null, Action<int>? onWorkerExited = null)
+    public WorkerPoolRuntimeCounters(
+        Action<int>? onProcessingWorkersChanged = null,
+        Action<int>? onWorkerExited = null,
+        Func<TimeSpan>? elapsedProvider = null,
+        Action<long, double, int>? onProcessingWorkersChangedSequenced = null)
     {
         _onProcessingWorkersChanged = onProcessingWorkersChanged;
         _onWorkerExited = onWorkerExited;
+        _elapsedProvider = elapsedProvider;
+        _onProcessingWorkersChangedSequenced = onProcessingWorkersChangedSequenced;
     }
 
     internal void SetProcessingWorkersChangedHandler(Action<int>? handler)
         => Interlocked.Exchange(ref _onProcessingWorkersChanged, handler);
+
+    internal void SetProcessingWorkersChangedSequencedHandler(Action<long, double, int>? handler)
+        => Interlocked.Exchange(ref _onProcessingWorkersChangedSequenced, handler);
 
     public int ConnectingWorkers { get { lock (_sync) return _connectingIds.Count; } }
     public int ActiveWorkers { get { lock (_sync) return _activeHealthyIds.Count; } }
@@ -239,13 +251,24 @@ public sealed class WorkerPoolRuntimeCounters
         return p;
     }
 
-    private void NotifyProcessingChanged(int count)
-        => Volatile.Read(ref _onProcessingWorkersChanged)?.Invoke(count);
+    private (long Seq, double ElapsedSec, int ProcCount) CaptureProcessingTransitionUnlocked()
+    {
+        int procCount = CountProcessingUnlocked();
+        long seq = ++_processingChangeSequence;
+        double elapsedSec = _elapsedProvider != null ? Math.Max(0.0, _elapsedProvider().TotalSeconds) : -1.0;
+        return (seq, elapsedSec, procCount);
+    }
+
+    private void NotifyProcessingChanged((long Seq, double ElapsedSec, int ProcCount) ev)
+    {
+        Volatile.Read(ref _onProcessingWorkersChangedSequenced)?.Invoke(ev.Seq, ev.ElapsedSec, ev.ProcCount);
+        Volatile.Read(ref _onProcessingWorkersChanged)?.Invoke(ev.ProcCount);
+    }
 
     internal int MarkConnectedHealthy(int wid)
     {
         int activeCount;
-        int procCount;
+        (long Seq, double ElapsedSec, int ProcCount) ev;
         lock (_sync)
         {
             _connectingIds.Remove(wid);
@@ -254,41 +277,42 @@ public sealed class WorkerPoolRuntimeCounters
             _activeHealthyIds.Add(wid);
             if (_activeHealthyIds.Count > _maxConcurrentActive)
                 _maxConcurrentActive = _activeHealthyIds.Count;
-            procCount = CountProcessingUnlocked();
+            ev = CaptureProcessingTransitionUnlocked();
             activeCount = _activeHealthyIds.Count;
         }
-        NotifyProcessingChanged(procCount);
+        NotifyProcessingChanged(ev);
         return activeCount;
     }
 
     internal void MarkJobStarted(int wid)
     {
-        int procCount;
+        (long Seq, double ElapsedSec, int ProcCount) ev;
         lock (_sync)
         {
             _inJobIds.Add(wid);
-            procCount = CountProcessingUnlocked();
+            ev = CaptureProcessingTransitionUnlocked();
         }
-        NotifyProcessingChanged(procCount);
+        NotifyProcessingChanged(ev);
     }
 
     internal void MarkJobEnded(int wid)
     {
-        int procCount;
+        (long Seq, double ElapsedSec, int ProcCount) ev;
         lock (_sync)
         {
             _inJobIds.Remove(wid);
-            procCount = CountProcessingUnlocked();
+            ev = CaptureProcessingTransitionUnlocked();
         }
-        NotifyProcessingChanged(procCount);
+        NotifyProcessingChanged(ev);
     }
 
     /// <summary>
-    /// P2-03 (v1.6.3) / P2-02 (v1.6.4): 再接続中は ActiveWorkers / ProcessingWorkers の両方から即時除外し、復帰後に復元する。
+    /// P2-03 (v1.6.3) / P2-02 (v1.6.4) / P2-02 (v1.7.7): 再接続中は ActiveWorkers / ProcessingWorkers の両方から即時除外し、
+    /// ロック内で採番した単調増加シーケンスと変化時刻付きで性能モニターへ通知する。
     /// </summary>
     public void MarkReconnecting(int wid, bool isReconnecting)
     {
-        int procCount;
+        (long Seq, double ElapsedSec, int ProcCount) ev;
         lock (_sync)
         {
             if (_disconnectingIds.Contains(wid)) return;
@@ -304,14 +328,14 @@ public sealed class WorkerPoolRuntimeCounters
                 if (_activeHealthyIds.Count > _maxConcurrentActive)
                     _maxConcurrentActive = _activeHealthyIds.Count;
             }
-            procCount = CountProcessingUnlocked();
+            ev = CaptureProcessingTransitionUnlocked();
         }
-        NotifyProcessingChanged(procCount);
+        NotifyProcessingChanged(ev);
     }
 
     internal void MarkDisconnecting(int wid)
     {
-        int procCount;
+        (long Seq, double ElapsedSec, int ProcCount) ev;
         lock (_sync)
         {
             _connectingIds.Remove(wid);
@@ -319,14 +343,14 @@ public sealed class WorkerPoolRuntimeCounters
             _inJobIds.Remove(wid);
             _reconnectingIds.Remove(wid);
             _disconnectingIds.Add(wid);
-            procCount = CountProcessingUnlocked();
+            ev = CaptureProcessingTransitionUnlocked();
         }
-        NotifyProcessingChanged(procCount);
+        NotifyProcessingChanged(ev);
     }
 
     internal void MarkExited(int wid)
     {
-        int procCount;
+        (long Seq, double ElapsedSec, int ProcCount) ev;
         lock (_sync)
         {
             _connectingIds.Remove(wid);
@@ -334,9 +358,9 @@ public sealed class WorkerPoolRuntimeCounters
             _inJobIds.Remove(wid);
             _reconnectingIds.Remove(wid);
             _disconnectingIds.Remove(wid);
-            procCount = CountProcessingUnlocked();
+            ev = CaptureProcessingTransitionUnlocked();
         }
-        NotifyProcessingChanged(procCount);
+        NotifyProcessingChanged(ev);
         Volatile.Read(ref _onWorkerExited)?.Invoke(wid);
     }
 
@@ -958,6 +982,55 @@ public sealed class AutoTurboConcurrencyController
         return (r.Changed, r.PreviousLimit, r.AppliedLimit);
     }
 
+    internal readonly record struct ThroughputAdjustmentRollbackToken(
+        bool Changed,
+        int PreviousLimit,
+        int AppliedLimit,
+        long AppliedSafetyEpoch,
+        int PreviousPeakLimitReached,
+        DateTime PreviousLastAdjustUtc);
+
+    internal ThroughputAdjustmentRollbackToken TryApplyThroughputAdjustmentWithRollbackToken(
+        int desiredWorkers,
+        long? expectedSafetyEpoch = null,
+        bool isGlobalThrottleActive = false,
+        Func<bool>? verifyContextStillValid = null)
+    {
+        lock (_sync)
+        {
+            if (expectedSafetyEpoch.HasValue && expectedSafetyEpoch.Value != _safetyEpoch)
+            {
+                return new(false, _currentLimit, _currentLimit, _safetyEpoch, _peakLimitReached, _lastAdjustUtc);
+            }
+            // P2-01 (v1.7.6 / v1.7.7): 並列上限変更の直前（ロック内）で圧縮状態世代等のコンテキスト整合性を照合
+            if (verifyContextStillValid != null && !verifyContextStillValid())
+            {
+                return new(false, _currentLimit, _currentLimit, _safetyEpoch, _peakLimitReached, _lastAdjustUtc);
+            }
+
+            int clamped = Math.Clamp(desiredWorkers, 1, _effectiveCeiling);
+            if (clamped > _currentLimit)
+            {
+                if (isGlobalThrottleActive || _utcNowProvider() < _temporaryBackoffCooldownUntilUtc)
+                {
+                    return new(false, _currentLimit, _currentLimit, _safetyEpoch, _peakLimitReached, _lastAdjustUtc);
+                }
+            }
+
+            if (clamped == _currentLimit)
+                return new(false, _currentLimit, _currentLimit, _safetyEpoch, _peakLimitReached, _lastAdjustUtc);
+
+            int prev = _currentLimit;
+            int prevPeak = _peakLimitReached;
+            DateTime prevAdjustUtc = _lastAdjustUtc;
+            _currentLimit = clamped;
+            if (_currentLimit > _peakLimitReached) _peakLimitReached = _currentLimit;
+            _consecutiveSuccesses = 0;
+            _lastAdjustUtc = _utcNowProvider();
+            return new(true, prev, _currentLimit, _safetyEpoch, prevPeak, prevAdjustUtc);
+        }
+    }
+
     /// <summary>
     /// P2-03 (v1.6.4): 適用時点の安全世代番号 (AppliedSafetyEpoch) を併せて返し、
     /// 適用後のワーカー起動中に別ワーカーから安全減速が発生した場合でも確実に古い確定処理を棄却できるようにする。
@@ -968,45 +1041,21 @@ public sealed class AutoTurboConcurrencyController
         bool isGlobalThrottleActive = false,
         Func<bool>? verifyContextStillValid = null)
     {
-        lock (_sync)
-        {
-            if (expectedSafetyEpoch.HasValue && expectedSafetyEpoch.Value != _safetyEpoch)
-            {
-                return (false, _currentLimit, _currentLimit, _safetyEpoch);
-            }
-            // P2-01 (v1.7.6): 並列上限変更の直前（ロック内）で圧縮状態世代等のコンテキスト整合性を照合し、
-            // 古い提案による実並列上限の変更を未然に防止する
-            if (verifyContextStillValid != null && !verifyContextStillValid())
-            {
-                return (false, _currentLimit, _currentLimit, _safetyEpoch);
-            }
-
-            int clamped = Math.Clamp(desiredWorkers, 1, _effectiveCeiling);
-            if (clamped > _currentLimit)
-            {
-                if (isGlobalThrottleActive || _utcNowProvider() < _temporaryBackoffCooldownUntilUtc)
-                {
-                    return (false, _currentLimit, _currentLimit, _safetyEpoch);
-                }
-            }
-
-            if (clamped == _currentLimit)
-                return (false, _currentLimit, _currentLimit, _safetyEpoch);
-
-            int prev = _currentLimit;
-            _currentLimit = clamped;
-            if (_currentLimit > _peakLimitReached) _peakLimitReached = _currentLimit;
-            _consecutiveSuccesses = 0;
-            _lastAdjustUtc = _utcNowProvider();
-            return (true, prev, _currentLimit, _safetyEpoch);
-        }
+        var tok = TryApplyThroughputAdjustmentWithRollbackToken(desiredWorkers, expectedSafetyEpoch, isGlobalThrottleActive, verifyContextStillValid);
+        return (tok.Changed, tok.PreviousLimit, tok.AppliedLimit, tok.AppliedSafetyEpoch);
     }
 
     /// <summary>
-    /// P2-01 (v1.7.6): 並列上限適用直後・ワーカー追加前に圧縮状態世代が変化していた場合、
-    /// SafetyEpoch と CurrentLimit が未変化（緊急安全減速が入っていない）場合に限り安全に元の上限へ巻き戻す。
+    /// P2-01 (v1.7.6 / v1.7.7): 並列上限適用後（ワーカー追加中・最終確定直前含む）に圧縮状態世代が変化していた場合、
+    /// SafetyEpoch と CurrentLimit が未変化（緊急安全減速が入っていない）場合に限り、
+    /// _currentLimit・_peakLimitReached・_lastAdjustUtc を一貫して元状態へ安全ロールバックする。
     /// </summary>
-    public bool TryRollbackStaleThroughputAdjustment(long expectedSafetyEpoch, int expectedAppliedLimit, int rollbackToLimit)
+    public bool TryRollbackStaleThroughputAdjustment(
+        long expectedSafetyEpoch,
+        int expectedAppliedLimit,
+        int rollbackToLimit,
+        int? previousPeakLimitReached = null,
+        DateTime? previousLastAdjustUtc = null)
     {
         lock (_sync)
         {
@@ -1015,6 +1064,14 @@ public sealed class AutoTurboConcurrencyController
                 return false;
             }
             _currentLimit = Math.Clamp(rollbackToLimit, 1, _effectiveCeiling);
+            if (previousPeakLimitReached.HasValue && _peakLimitReached == expectedAppliedLimit)
+            {
+                _peakLimitReached = Math.Max(previousPeakLimitReached.Value, _currentLimit);
+            }
+            if (previousLastAdjustUtc.HasValue)
+            {
+                _lastAdjustUtc = previousLastAdjustUtc.Value;
+            }
             return true;
         }
     }
@@ -1148,18 +1205,36 @@ public sealed class AutoTurboConcurrencyController
                         else
                         {
                             bool globalThrottled = isGlobalThrottleActive?.Invoke() == true;
-                            var (changed, prevLim, appliedLim, appliedEpoch) = controller.TryApplyThroughputAdjustmentWithEpoch(
+                            var applyTok = controller.TryApplyThroughputAdjustmentWithRollbackToken(
                                 proposal.RequestedTargetWorkers,
                                 expectedSafetyEpoch: epochBefore,
                                 isGlobalThrottleActive: globalThrottled,
                                 verifyContextStillValid: proposal.IsContextStillValid);
+                            bool changed = applyTok.Changed;
+                            int prevLim = applyTok.PreviousLimit;
+                            int appliedLim = applyTok.AppliedLimit;
+                            long appliedEpoch = applyTok.AppliedSafetyEpoch;
+                            bool rolledBack = false;
+
+                            void RollbackIfStaleAndNoUrgentBackoff()
+                            {
+                                if (!changed || rolledBack) return;
+                                rolledBack = true;
+                                controller.TryRollbackStaleThroughputAdjustment(
+                                    appliedEpoch,
+                                    appliedLim,
+                                    prevLim,
+                                    applyTok.PreviousPeakLimitReached,
+                                    applyTok.PreviousLastAdjustUtc);
+                            }
+
                             bool contextAfterApply = proposal.IsContextStillValid?.Invoke() ?? true;
                             bool stillConsistent = changed && contextAfterApply && controller.IsSafetyStateStillMatching(appliedEpoch, appliedLim);
                             if (changed && !contextAfterApply)
                             {
-                                // 適用直後に圧縮状態世代が変化していた場合は、緊急安全減速が入っていない場合に限り上限変更を即時ロールバック
-                                controller.TryRollbackStaleThroughputAdjustment(appliedEpoch, appliedLim, prevLim);
+                                RollbackIfStaleAndNoUrgentBackoff();
                             }
+
                             if (stillConsistent && appliedLim > prevLim)
                             {
                                 bool spawned = false;
@@ -1174,19 +1249,38 @@ public sealed class AutoTurboConcurrencyController
                                             SpawnAdditionalLocked(toAdd, isReplacement: false, initialBatch: false);
                                             spawned = true;
                                         }
+                                        // P2-01 (v1.7.7): ワーカー追加処理中に圧縮世代が変化した場合も即座にロールバック（余剰ワーカーは安全縮退）
+                                        if (!(proposal.IsContextStillValid?.Invoke() ?? true))
+                                        {
+                                            RollbackIfStaleAndNoUrgentBackoff();
+                                            stillConsistent = false;
+                                        }
                                     }
                                     else if (!contextInsideLock)
                                     {
-                                        controller.TryRollbackStaleThroughputAdjustment(appliedEpoch, appliedLim, prevLim);
+                                        RollbackIfStaleAndNoUrgentBackoff();
+                                        stillConsistent = false;
                                     }
                                 }
-                                stillConsistent = (proposal.IsContextStillValid?.Invoke() ?? true) && controller.IsSafetyStateStillMatching(appliedEpoch, appliedLim);
+                                bool contextAfterSpawn = proposal.IsContextStillValid?.Invoke() ?? true;
+                                if (!contextAfterSpawn)
+                                {
+                                    RollbackIfStaleAndNoUrgentBackoff();
+                                }
+                                stillConsistent = stillConsistent && contextAfterSpawn && controller.IsSafetyStateStillMatching(appliedEpoch, appliedLim);
                                 if (stillConsistent && spawned)
                                 {
                                     onRampUp?.Invoke(appliedLim);
                                 }
                             }
-                            stillConsistent = stillConsistent && (proposal.IsContextStillValid?.Invoke() ?? true) && controller.IsSafetyStateStillMatching(appliedEpoch, appliedLim);
+
+                            // P2-01 (v1.7.7): 最終確定直前（減速・加速双方）でも圧縮世代変化時は必ずロールバックしてから提案棄却
+                            bool contextBeforeCommit = proposal.IsContextStillValid?.Invoke() ?? true;
+                            if (!contextBeforeCommit)
+                            {
+                                RollbackIfStaleAndNoUrgentBackoff();
+                            }
+                            stillConsistent = stillConsistent && contextBeforeCommit && controller.IsSafetyStateStillMatching(appliedEpoch, appliedLim);
                             proposal.OnSafetyOutcome?.Invoke(stillConsistent, stillConsistent ? appliedLim : controller.CurrentLimit);
                         }
                     }

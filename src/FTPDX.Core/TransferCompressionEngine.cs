@@ -1048,7 +1048,8 @@ public sealed class TransferCompressionRuntimeTracker
         bool parallelAdjustmentOccurred = false,
         bool safetyThrottleOrCooldownActive = false,
         double measuredWindowFilesPerSec = 0.0,
-        double windowDurationSec = 5.0)
+        double windowDurationSec = 5.0,
+        long? expectedCompressionEpoch = null)
     {
         switchReason = null;
         TransferCompressionTelemetry? updatedSnap = null;
@@ -1056,6 +1057,15 @@ public sealed class TransferCompressionRuntimeTracker
 
         lock (_sync)
         {
+            // v1.7.7 追加確認事項: ロック内で期待圧縮世代と移行状態を原子再確認し、
+            // 呼び出し直前の状態変化による旧世代データの評価・学習混入を完全に遮断する
+            if ((expectedCompressionEpoch.HasValue && expectedCompressionEpoch.Value != _compressionEpoch) ||
+                (_hasActiveTransition && HasPendingCompressedWorkUnlocked()))
+            {
+                _consecutiveDegradations = 0;
+                return false;
+            }
+
             if (!windowWasSustained || parallelAdjustmentOccurred || safetyThrottleOrCooldownActive ||
                 turboPhaseState is not (AutoTurboPhaseState.Optimized or AutoTurboPhaseState.Manual))
             {

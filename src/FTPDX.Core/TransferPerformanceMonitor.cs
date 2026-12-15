@@ -566,6 +566,8 @@ public sealed class TransferPerformanceMonitor
     private long _windowActiveSampleSum;
     private int _windowActiveSampleCount;
     private int _windowCompletedFiles;
+    private bool _windowHasObservedProcessingWorkers;
+    private long _lastProcessingEventSeq;
     private long _currentCompressionEpoch;
     private long _windowStartCompressionEpoch;
 
@@ -848,20 +850,66 @@ public sealed class TransferPerformanceMonitor
     private void IntegrateProcessingWorkersUnlocked(double nowSec, int newProcessingWorkers)
     {
         int clamped = Math.Max(0, newProcessingWorkers);
-        if (nowSec > _windowLastProcTimestampSec)
+        double effectiveSec = Math.Max(_windowLastProcTimestampSec, Math.Max(0.0, nowSec));
+        if (effectiveSec > _windowLastProcTimestampSec)
         {
-            double dt = nowSec - _windowLastProcTimestampSec;
+            double dt = effectiveSec - _windowLastProcTimestampSec;
             _windowProcWeightedSum += _windowCurrentProcWorkers * dt;
             _windowProcWeightedDurationSec += dt;
-            _windowLastProcTimestampSec = nowSec;
+            _windowLastProcTimestampSec = effectiveSec;
         }
         _windowCurrentProcWorkers = clamped;
-        if (clamped > 0)
+        // P2-03 (v1.7.7): 未計測状態 (!_windowHasObservedProcessingWorkers) と実測 0 を明確に区別し、
+        // 実測ワーカー数 0 も最小値集計へ正確に反映する（一時停止・立ち上げ途中・終了途中の誤定常化を防止）
+        if (!_windowHasObservedProcessingWorkers)
+        {
+            _windowHasObservedProcessingWorkers = true;
+            _windowMinActiveWorkers = clamped;
+            _windowMaxActiveWorkers = clamped;
+        }
+        else
         {
             if (clamped < _windowMinActiveWorkers) _windowMinActiveWorkers = clamped;
             if (clamped > _windowMaxActiveWorkers) _windowMaxActiveWorkers = clamped;
-            _windowActiveSampleSum += clamped;
-            _windowActiveSampleCount++;
+        }
+        _windowActiveSampleSum += clamped;
+        _windowActiveSampleCount++;
+    }
+
+    private void UpdatePeakActiveWorkersAtomic(int safe)
+    {
+        if (safe <= 0) return;
+        int prev;
+        do
+        {
+            prev = Volatile.Read(ref _maxActiveWorkers);
+            if (safe <= prev) break;
+        } while (Interlocked.CompareExchange(ref _maxActiveWorkers, safe, prev) != prev);
+    }
+
+    /// <summary>
+    /// P2-02 (v1.7.7): WorkerPoolRuntimeCounters のロック内で採番された単調増加シーケンス番号および
+    /// 実際の状態変化時刻を用いて実処理ワーカー数を記録する。
+    /// 並行スレッド間の通知順序逆転 (sequence &lt;= _lastProcessingEventSeq) を確実に拒否し、
+    /// 時間加重平均・最大・最小・終了時点の実稼働数を正確に保護する。
+    /// </summary>
+    public bool RecordProcessingWorkersChangedSequenced(long sequence, double observedElapsedSec, int processingWorkers)
+    {
+        int safe = Math.Max(0, processingWorkers);
+        double fallbackNowSec = observedElapsedSec >= 0.0 ? observedElapsedSec : Math.Max(0.0, _elapsedProvider().TotalSeconds);
+        lock (_sync)
+        {
+            if (sequence > 0)
+            {
+                if (sequence <= _lastProcessingEventSeq)
+                {
+                    return false;
+                }
+                _lastProcessingEventSeq = sequence;
+            }
+            UpdatePeakActiveWorkersAtomic(safe);
+            IntegrateProcessingWorkersUnlocked(fallbackNowSec, safe);
+            return true;
         }
     }
 
@@ -871,16 +919,7 @@ public sealed class TransferPerformanceMonitor
     public void RecordProcessingWorkersChanged(int processingWorkers)
     {
         int safe = Math.Max(0, processingWorkers);
-        if (safe > 0)
-        {
-            int prev;
-            do
-            {
-                prev = Volatile.Read(ref _maxActiveWorkers);
-                if (safe <= prev) break;
-            } while (Interlocked.CompareExchange(ref _maxActiveWorkers, safe, prev) != prev);
-        }
-
+        UpdatePeakActiveWorkersAtomic(safe);
         double nowSec = Math.Max(0.0, _elapsedProvider().TotalSeconds);
         lock (_sync)
         {
@@ -891,9 +930,8 @@ public sealed class TransferPerformanceMonitor
     public void RecordActiveWorkersSample(int activeWorkers)
         => RecordProcessingWorkersChanged(activeWorkers);
 
-    private void ResetWindowStateUnlocked(double nowSec, long nowBytes, int nowFiles, int currentProcessingWorkers)
+    private void ResetWindowStateUnlocked(double nowSec, long nowBytes, int nowFiles, int? currentProcessingWorkers)
     {
-        int cur = Math.Max(0, currentProcessingWorkers);
         _atomicWindowInitialized = true;
         _atomicWindowStartSec = nowSec;
         _atomicWindowStartBytes = nowBytes;
@@ -904,13 +942,27 @@ public sealed class TransferPerformanceMonitor
         _windowBucketCounts[FileSizeBucket.Huge] = 0;
         _windowCompletedFiles = 0;
         _windowLastProcTimestampSec = nowSec;
-        _windowCurrentProcWorkers = cur;
         _windowProcWeightedSum = 0.0;
         _windowProcWeightedDurationSec = 0.0;
-        _windowMinActiveWorkers = cur > 0 ? cur : int.MaxValue;
-        _windowMaxActiveWorkers = cur;
-        _windowActiveSampleSum = cur;
-        _windowActiveSampleCount = cur > 0 ? 1 : 0;
+        if (currentProcessingWorkers.HasValue)
+        {
+            int cur = Math.Max(0, currentProcessingWorkers.Value);
+            _windowCurrentProcWorkers = cur;
+            _windowHasObservedProcessingWorkers = true;
+            _windowMinActiveWorkers = cur;
+            _windowMaxActiveWorkers = cur;
+            _windowActiveSampleSum = cur;
+            _windowActiveSampleCount = 1;
+        }
+        else
+        {
+            _windowCurrentProcWorkers = 0;
+            _windowHasObservedProcessingWorkers = false;
+            _windowMinActiveWorkers = int.MaxValue;
+            _windowMaxActiveWorkers = 0;
+            _windowActiveSampleSum = 0;
+            _windowActiveSampleCount = 0;
+        }
         _windowStartCompressionEpoch = _currentCompressionEpoch;
     }
 
@@ -933,7 +985,7 @@ public sealed class TransferPerformanceMonitor
     /// P2-02 (v1.7.6): 圧縮状態世代が変化した時点で即座に旧世代の計測ウィンドウを無効化・リセットする。
     /// 安定化待機中に評価コールバックが一度も発火しなかった場合でも、旧圧縮状態のデータが新状態へ混入しないことを保証する。
     /// </summary>
-    public void NotifyCompressionEpochChanged(long compressionEpoch, int currentProcessingWorkers = 0)
+    public void NotifyCompressionEpochChanged(long compressionEpoch, int? currentProcessingWorkers = null)
     {
         double nowSec = Math.Max(0.0, _elapsedProvider().TotalSeconds);
         lock (_sync)
@@ -949,7 +1001,8 @@ public sealed class TransferPerformanceMonitor
             }
             long nowBytes = Interlocked.Read(ref _transferredBytes);
             int nowFiles = Volatile.Read(ref _completedFiles);
-            ResetWindowStateUnlocked(nowSec, nowBytes, nowFiles, currentProcessingWorkers);
+            int? preservedWorkers = currentProcessingWorkers ?? (_windowHasObservedProcessingWorkers ? _windowCurrentProcWorkers : (int?)null);
+            ResetWindowStateUnlocked(nowSec, nowBytes, nowFiles, preservedWorkers);
         }
     }
 
@@ -1034,8 +1087,9 @@ public sealed class TransferPerformanceMonitor
             long deltaBytes = Math.Max(0, nowBytes - _atomicWindowStartBytes);
             int deltaFiles = Math.Max(0, nowFiles - _atomicWindowStartFiles);
             FileSizeBucket domBucket = ResolveCurrentWindowDominantBucketUnlocked();
-            int minProc = _windowMinActiveWorkers == int.MaxValue ? curProc : Math.Min(_windowMinActiveWorkers, curProc > 0 ? curProc : _windowMinActiveWorkers);
-            int maxProc = Math.Max(_windowMaxActiveWorkers, curProc);
+            // P2-03 (v1.7.7): 実測 0 を除外せずそのまま最小値として報告する（未計測時のみ curProc を採用）
+            int minProc = _windowHasObservedProcessingWorkers ? Math.Min(_windowMinActiveWorkers, curProc) : curProc;
+            int maxProc = _windowHasObservedProcessingWorkers ? Math.Max(_windowMaxActiveWorkers, curProc) : curProc;
             double twAvgProc = _windowProcWeightedDurationSec > 0.0001
                 ? _windowProcWeightedSum / _windowProcWeightedDurationSec
                 : curProc;
@@ -1074,8 +1128,8 @@ public sealed class TransferPerformanceMonitor
         {
             int curAct = Math.Max(0, currentActiveWorkers);
             IntegrateProcessingWorkersUnlocked(nowSec, curAct);
-            int minAct = _windowMinActiveWorkers == int.MaxValue ? curAct : Math.Min(_windowMinActiveWorkers, curAct);
-            int maxAct = Math.Max(_windowMaxActiveWorkers, curAct);
+            int minAct = _windowHasObservedProcessingWorkers ? Math.Min(_windowMinActiveWorkers, curAct) : curAct;
+            int maxAct = _windowHasObservedProcessingWorkers ? Math.Max(_windowMaxActiveWorkers, curAct) : curAct;
             double avgAct = _windowProcWeightedDurationSec > 0.0001
                 ? _windowProcWeightedSum / _windowProcWeightedDurationSec
                 : (_windowActiveSampleCount > 0 ? (double)_windowActiveSampleSum / _windowActiveSampleCount : curAct);

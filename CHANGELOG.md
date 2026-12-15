@@ -1,3 +1,18 @@
+## [v1.7.7] - 2026-12-15 (v1.7.6 徹底レビュー P2 全 3 件＋追加確認事項の完全修正: ワーカー追加中・確定直前の並列上限＆ピーク並列数ロールバック完全化・単調増加シーケンス＆実変化時刻付きワーカー数通知・未計測と実測 0 の厳密分離による最小値集計精度向上・圧縮評価ロック内での圧縮世代再検証)
+
+### Fixed & Hardened (P2: 全 3 件完了 ＋ 追加確認事項対応 — 新機能追加なし・UI 変更なし)
+- **【P2-01】ワーカー追加中・最終確定直前の圧縮世代変化でも並列上限・ピーク並列数・最終調整時刻を漏れなくロールバック (`TransferPerformanceEngine.cs`)**:
+  - `ThroughputAdjustmentRollbackToken` を導入し、並列上限適用前・適用直後・追加前・追加中・追加後・最終確定直前の全段階で `IsContextStillValid` を照合。
+  - 圧縮世代変化時は緊急安全減速 (`SafetyEpoch`) が介在していない場合に限り `_currentLimit`・`_peakLimitReached`・`_lastAdjustUtc` を一貫復元し、`onRampUp` の誤発火や余剰接続の残存を防止。
+- **【P2-02】実稼働ワーカー数通知へ単調増加シーケンス番号とロック内実変化時刻を導入し通知順序逆転を根絶 (`TransferPerformanceEngine.cs`, `TransferPerformanceMonitor.cs`, `FtpTransferEngine.cs`)**:
+  - `WorkerPoolRuntimeCounters` のロック内で `_processingChangeSequence` と実経過時刻 (`_elapsedProvider`) を原子取得し、`TransferPerformanceMonitor.RecordProcessingWorkersChangedSequenced()` へ通知。
+  - 遅延到着した古い通知 (`sequence <= _lastProcessingEventSeq`) を確実に棄却し、通常転送・事前バックアップ・自動並列・手動並列すべてで時間加重平均・最大・最小・終了時実稼働数の正確性を保証。
+- **【P2-03】未計測状態と実測ワーカー数 0 を厳密分離し、一時停止・立ち上げ途中の実測 0 を最小値集計へ正確に反映 (`TransferPerformanceMonitor.cs`)**:
+  - `_windowHasObservedProcessingWorkers` フラグを導入し、`IntegrateProcessingWorkersUnlocked()` および `TryConsumeAtomicPerformanceWindow()` で実測 0 を最小値から除外しない構造へ修正。
+  - `NotifyCompressionEpochChanged()` でも未計測時や稼働中ワーカー数を保持し、偽の 0 を混入させないよう整合。
+- **【追加確認事項】`TransferCompressionRuntimeTracker.EvaluateMeasuredPerformance()` へ `expectedCompressionEpoch` を追加し、ロック内で圧縮世代一致と非移行状態を原子再検証 (`TransferCompressionEngine.cs`, `FtpTransferEngine.cs`)**。
+- **【エンドツーエンド結合・競合テスト拡充】ワーカー追加中の圧縮世代変化による上限＆ピーク並列数ロールバック・シーケンス逆転ワーカー通知の拒否・実 `TransferPerformanceMonitor` での 0.5 秒停止（平均 10.8 / 最小 0）の定常除外＆未計測識別・実 `WorkerPoolRuntimeCounters` → `TransferPerformanceMonitor` → `EvaluateMeasuredPerformance` → 学習キャッシュ保存の一貫結合テストの 4 件の `[Fact]` テストを追加（計 725 実行ケース：3 OS Core 688 ケース ＋ Windows 37 ケース）**。
+
 ## [v1.7.6] - 2026-12-15 (v1.7.5 徹底レビュー P2 全 3 件の完全修正: 実並列上限変更・ワーカー追加前の圧縮世代照合＆安全ロールバック・性能計測ウィンドウ本体への CompressionEpoch 紐付け＆即座リセット・手動並列定常判定の Auto-Turbo 基準統一)
 
 ### Fixed & Hardened (P2: 全 3 件完了 — 新機能追加なし・UI 変更なし・CompressionEpoch を計測区間〜実並列適用まで貫通)

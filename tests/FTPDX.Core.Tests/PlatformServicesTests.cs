@@ -19350,5 +19350,203 @@ public sealed class PlatformServicesTests : IDisposable
         // True steady 12-worker window with ample remaining jobs & consistent epoch -> ACCEPTED!
         Assert.True(ThroughputAutoTurboOptimizer.IsManualLearningWindowSustained(12, steadyWin, remainingPendingJobs: 50));
     }
+
+    [Fact]
+    public async Task ManagedWorkerPool_RollsBackLimitAndPeakWhenCompressionEpochChangesDuringOrAfterWorkerSpawn()
+    {
+        // P2-01 (v1.7.7):
+        // End-to-end ManagedWorkerPool test simulating CompressionEpoch changing AFTER limit was applied (5 -> 8)
+        // and DURING/AFTER spawning additional workers (before final commit):
+        // Assert:
+        // 1) controller.CurrentLimit is rolled back to 5!
+        // 2) controller.PeakLimitReached is ALSO restored to 5 (no stale 8 pollution)!
+        // 3) onRampUp is NOT invoked!
+        // 4) OnSafetyOutcome receives approved=false and appliedLim=5!
+        var ctrl = new AutoTurboConcurrencyController(EncryptionOption.Sftp, totalJobs: 30, initialWorkersOverride: 5);
+        var opt = new ThroughputAutoTurboOptimizer(EncryptionOption.Sftp, windowDuration: TimeSpan.FromSeconds(3), stabilizationDelay: TimeSpan.Zero, minRemainingJobsToProbe: 2);
+        opt.ProposeWindowAdjustment(0.5, 0, 0, 5, 5, 32, false, 30, FileSizeBucket.Large);
+
+        var ch = System.Threading.Channels.Channel.CreateUnbounded<int>();
+        for (int i = 0; i < 6; i++) ch.Writer.TryWrite(i);
+        ch.Writer.Complete();
+
+        int rampUpFired = 0;
+        int proposalGenerated = 0;
+        int contextChecks = 0;
+        int staleOutcomeCount = 0;
+
+        await AutoTurboConcurrencyController.RunManagedWorkerPoolWithSlotAsync<int, object>(
+            jobReader: ch.Reader,
+            totalJobCount: 6,
+            fixedMaxWorkers: 5,
+            controller: ctrl,
+            waitIfGloballyThrottledAsync: null,
+            connectWorkerAsync: (_, _, _) => Task.FromResult(new WorkerConnectResult<object>(WorkerConnectOutcomeKind.Succeeded, new object())),
+            disposeClientAsync: (_, _) => ValueTask.CompletedTask,
+            processJobAsync: (_, slot, _, _) => Task.FromResult(new WorkerJobResult<object>(slot.Current, CompletedForRampUp: true, IsAuthFatal: false)),
+            onAuthFatal: null,
+            onSecurityRejected: null,
+            onRampUp: _ => Interlocked.Increment(ref rampUpFired),
+            ct: CancellationToken.None,
+            initialStaggerMs: 0,
+            onEvaluateThroughputProposal: (curLim, actW, rem) =>
+            {
+                if (Interlocked.Exchange(ref proposalGenerated, 1) != 0) return null;
+                var prop = opt.ProposeWindowAdjustment(4.5, 35L * 1024 * 1024, 15, curLim, curLim, ctrl.EffectiveCeiling, ctrl.HasLearnedCap, 30, FileSizeBucket.Large);
+                Assert.Equal(AutoTurboSpeedAction.RampUp, prop.Action);
+                Assert.Equal(8, prop.ProposedTargetWorkers);
+
+                return new ManagedThroughputProposal(
+                    HasAdjustmentRequest: true,
+                    RequestedTargetWorkers: prop.ProposedTargetWorkers,
+                    RequiresLimitChange: true,
+                    OnSafetyOutcome: (approved, appliedLim) =>
+                    {
+                        Assert.False(approved);
+                        Assert.Equal(5, appliedLim);
+                        var dec = opt.CommitProposalOutcome(prop, approved, appliedLim);
+                        Assert.Equal(AutoTurboSpeedAction.None, dec.Action);
+                        Interlocked.Increment(ref staleOutcomeCount);
+                    },
+                    // Succeeds on initial check (1), in-lock pre-apply check (2), post-apply check (3), pre-spawn lock check (4),
+                    // then FAILS on mid-spawn check (5) — proving mid-spawn epoch change triggers full rollback of limit AND peak!
+                    IsContextStillValid: () =>
+                    {
+                        int n = Interlocked.Increment(ref contextChecks);
+                        if (n == 5)
+                        {
+                            opt.NotifyCompressionModeChanged(4.7, transitionInProgress: true, compressionEpoch: 1);
+                        }
+                        return opt.CompressionEpoch == prop.CompressionEpochAtProposal && !opt.IsCompressionTransitionInProgress;
+                    });
+            });
+
+        Assert.Equal(1, proposalGenerated);
+        Assert.Equal(1, staleOutcomeCount);
+        Assert.Equal(0, rampUpFired);
+        Assert.Equal(5, ctrl.CurrentLimit);      // Rolled back cleanly from 8 -> 5!
+        Assert.Equal(5, ctrl.PeakLimitReached);  // PeakLimitReached ALSO restored to 5!
+    }
+
+    [Fact]
+    public void TransferPerformanceMonitor_RejectsOutOfOrderSequencedProcessingWorkerNotificationsAndUsesEventTimestamp()
+    {
+        // P2-02 (v1.7.7):
+        // Simulate concurrent workers updating WorkerPoolRuntimeCounters:
+        // Event seq=1 at t=0.0s (proc=12), Event seq=3 at t=2.0s (proc=12) arrives BEFORE delayed stale Event seq=2 at t=1.0s (proc=4)!
+        // Monitor MUST reject stale seq=2 so neither CurrentProcessingWorkers nor MinProcessingWorkers nor TimeWeightedAverage is corrupted!
+        double fakeSec = 0.0;
+        var mon = new TransferPerformanceMonitor("Sftp", "Upload", false, false, 100, 12, () => TimeSpan.FromSeconds(fakeSec));
+        Assert.False(mon.TryConsumeAtomicPerformanceWindow(TimeSpan.FromSeconds(3), currentProcessingWorkers: 12, forceResetOnly: false, out _));
+
+        // Seq=1 @ t=0.0s -> 12 workers
+        Assert.True(mon.RecordProcessingWorkersChangedSequenced(sequence: 1, observedElapsedSec: 0.0, processingWorkers: 12));
+        // Seq=3 @ t=2.0s -> 12 workers arrives FIRST
+        Assert.True(mon.RecordProcessingWorkersChangedSequenced(sequence: 3, observedElapsedSec: 2.0, processingWorkers: 12));
+        // Stale Seq=2 @ t=1.0s -> 4 workers arrives LATE -> MUST be rejected!
+        Assert.False(mon.RecordProcessingWorkersChangedSequenced(sequence: 2, observedElapsedSec: 1.0, processingWorkers: 4));
+
+        fakeSec = 4.0;
+        mon.RecordBytesProgress(20L * 1024 * 1024);
+        Assert.True(mon.TryConsumeAtomicPerformanceWindow(TimeSpan.FromSeconds(3), currentProcessingWorkers: 12, forceResetOnly: false, out var win));
+        Assert.Equal(12, win.MinProcessingWorkers);
+        Assert.Equal(12, win.MaxProcessingWorkers);
+        Assert.True(Math.Abs(win.TimeWeightedAverageProcessingWorkers - 12.0) < 0.01,
+            $"Expected pure 12.0 average without stale seq=2 bleed, got {win.TimeWeightedAverageProcessingWorkers:0.000}");
+    }
+
+    [Fact]
+    public void TransferPerformanceMonitor_AccuratelyRecordsObservedZeroWorkersInMinAndDistinguishesFromUnmeasuredState()
+    {
+        // P2-03 (v1.7.7):
+        // End-to-end test using REAL WorkerPoolRuntimeCounters -> TransferPerformanceMonitor -> IsManualLearningWindowSustained!
+        // Scenario from review: 12 workers run for 4.5s, pause to 0 workers for 0.5s, then resume 12 workers at 5.0s.
+        // Time-weighted average = 10.8 (>= 85% of 12), End = 12, Max = 12,
+        // BUT real MinProcessingWorkers MUST be 0 (NOT 12!), so IsManualLearningWindowSustained MUST REJECT it!
+        double fakeSec = 0.0;
+        var mon = new TransferPerformanceMonitor("Sftp", "Upload", false, false, 100, 12, () => TimeSpan.FromSeconds(fakeSec));
+
+        // 1) Distinguish unmeasured state on fresh monitor:
+        //    After NotifyCompressionEpochChanged(1) before any worker is observed, first real observation of 12 sets Min=12 (NOT 0!).
+        mon.NotifyCompressionEpochChanged(compressionEpoch: 1);
+        Assert.True(mon.RecordProcessingWorkersChangedSequenced(sequence: 1, observedElapsedSec: 0.0, processingWorkers: 12));
+        fakeSec = 4.0;
+        mon.RecordBytesProgress(20L * 1024 * 1024);
+        Assert.True(mon.TryConsumeAtomicPerformanceWindow(TimeSpan.FromSeconds(3.5), currentProcessingWorkers: 12, forceResetOnly: false, out var cleanWin, expectedCompressionEpoch: 1));
+        Assert.Equal(12, cleanWin.MinProcessingWorkers);
+        Assert.True(ThroughputAutoTurboOptimizer.IsManualLearningWindowSustained(12, cleanWin, remainingPendingJobs: 80));
+
+        // 2) Now simulate 4.5s @ 12 workers, then drop to 0 workers for 0.5s, then back to 12 workers!
+        fakeSec = 8.5; // 4.5s elapsed since rollover at t=4.0
+        Assert.True(mon.RecordProcessingWorkersChangedSequenced(sequence: 2, observedElapsedSec: 8.5, processingWorkers: 0));
+        fakeSec = 9.0; // 0.5s at 0 workers -> total 5.0s window!
+        Assert.True(mon.RecordProcessingWorkersChangedSequenced(sequence: 3, observedElapsedSec: 9.0, processingWorkers: 12));
+        mon.RecordBytesProgress(20L * 1024 * 1024);
+
+        Assert.True(mon.TryConsumeAtomicPerformanceWindow(TimeSpan.FromSeconds(4.5), currentProcessingWorkers: 12, forceResetOnly: false, out var pausedWin, expectedCompressionEpoch: 1));
+        Assert.Equal(0, pausedWin.MinProcessingWorkers);
+        Assert.Equal(12, pausedWin.MaxProcessingWorkers);
+        Assert.True(pausedWin.TimeWeightedAverageProcessingWorkers > 10.5 && pausedWin.TimeWeightedAverageProcessingWorkers < 11.1,
+            $"Expected ~10.8 weighted average, got {pausedWin.TimeWeightedAverageProcessingWorkers:0.00}");
+
+        // Despite 10.8 avg and 12 end, MinProcessingWorkers==0 MUST reject BOTH manual learning AND Auto-Turbo!
+        Assert.False(ThroughputAutoTurboOptimizer.IsManualLearningWindowSustained(12, pausedWin, remainingPendingJobs: 60));
+        Assert.False(ThroughputAutoTurboOptimizer.IsProcessingWindowSustained(
+            12, pausedWin.CurrentProcessingWorkers, 60,
+            pausedWin.MinProcessingWorkers, pausedWin.TimeWeightedAverageProcessingWorkers, pausedWin.MaxProcessingWorkers));
+    }
+
+    [Fact]
+    public void WorkerPoolRuntimeCounters_EndToEndSequencedPipelineFeedsMonitorSustainedCheckAndLearningCache()
+    {
+        // P2-02 & P2-03 & Additional Confirmation (v1.7.7):
+        // End-to-end integration from real WorkerPoolRuntimeCounters transitions -> TransferPerformanceMonitor ->
+        // IsManualLearningWindowSustained -> TransferCompressionRuntimeTracker (with in-lock expectedCompressionEpoch) -> SiteCompressionCapabilityCache!
+        double fakeSec = 0.0;
+        var mon = new TransferPerformanceMonitor("Sftp", "Upload", false, false, 100, 2, () => TimeSpan.FromSeconds(fakeSec));
+        var counters = new WorkerPoolRuntimeCounters(
+            elapsedProvider: () => mon.Elapsed,
+            onProcessingWorkersChangedSequenced: (seq, sec, proc) => mon.RecordProcessingWorkersChangedSequenced(seq, sec, proc));
+
+        var cache = new SiteCompressionCapabilityCache();
+        string site = "sftp://e2e-seq:22|u";
+        var decOff = TransferCompressionPolicy.EvaluateBatchCompression(false, EncryptionOption.Sftp, "Upload", Array.Empty<TransferJob>(), cache, site, targetWorkers: 2);
+        var tracker = new TransferCompressionRuntimeTracker(decOff, EncryptionOption.Sftp, "Upload", site, cache, defaultBucket: FileSizeBucket.Large);
+
+        // Start 2 healthy workers processing jobs at t=0.0s
+        counters.MarkConnectedHealthy(0);
+        counters.MarkConnectedHealthy(1);
+        counters.MarkJobStarted(0);
+        counters.MarkJobStarted(1);
+        Assert.False(mon.TryConsumeAtomicPerformanceWindow(TimeSpan.FromSeconds(3), counters.ProcessingWorkers, forceResetOnly: false, out _, expectedCompressionEpoch: 0));
+
+        // Steady 4.0s at 2 processing workers transferring 24 MB (6 MB/s)
+        fakeSec = 4.0;
+        mon.RecordBytesProgress(24L * 1024 * 1024);
+        mon.RecordFileCompleted(24L * 1024 * 1024, alreadyStreamedBytes: 24L * 1024 * 1024);
+
+        Assert.True(mon.TryConsumeAtomicPerformanceWindow(TimeSpan.FromSeconds(3), counters.ProcessingWorkers, forceResetOnly: false, out var steadyWin, expectedCompressionEpoch: 0));
+        Assert.Equal(2, steadyWin.MinProcessingWorkers);
+        Assert.Equal(2, steadyWin.MaxProcessingWorkers);
+        Assert.True(ThroughputAutoTurboOptimizer.IsManualLearningWindowSustained(2, steadyWin, remainingPendingJobs: 50));
+
+        // Mismatched expectedCompressionEpoch inside EvaluateMeasuredPerformance MUST be rejected atomically!
+        Assert.False(tracker.EvaluateMeasuredPerformance(
+            steadyWin.EndElapsedSec, 6.0, AutoTurboPhaseState.Manual, out _,
+            FileSizeBucket.Large, 2, windowWasSustained: true, windowDurationSec: steadyWin.DurationSec,
+            expectedCompressionEpoch: 99));
+        Assert.Equal(0, tracker.SteadyWindowSampleCount);
+
+        // Matching expectedCompressionEpoch=0 records steady uncompressed baseline cleanly!
+        tracker.EvaluateMeasuredPerformance(
+            steadyWin.EndElapsedSec, 6.0, AutoTurboPhaseState.Manual, out _,
+            FileSizeBucket.Large, 2, windowWasSustained: true, windowDurationSec: steadyWin.DurationSec,
+            expectedCompressionEpoch: steadyWin.EndCompressionEpoch);
+        Assert.Equal(1, tracker.SteadyWindowSampleCount);
+        Assert.True(tracker.RecordSteadyThroughputForLearning());
+        Assert.True(cache.TryGetComparableUncompressedBaseline(site, EncryptionOption.Sftp, "Upload", FileSizeBucket.Large, 2, out var saved));
+        Assert.True(Math.Abs(saved.MBps - 6.0) < 0.01);
+        Assert.Equal(2, saved.Workers);
+    }
 }
 

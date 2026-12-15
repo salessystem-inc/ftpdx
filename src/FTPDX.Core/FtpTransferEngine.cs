@@ -14250,8 +14250,10 @@ public class FtpTransferEngine : IAsyncDisposable
             });
 
         var backupPoolCounters = new WorkerPoolRuntimeCounters(
-            proc => backupPerfMonitor.RecordProcessingWorkersChanged(proc),
-            exitedWid => backupCompTracker.MarkWorkerExited(exitedWid));
+            onProcessingWorkersChanged: null,
+            onWorkerExited: exitedWid => backupCompTracker.MarkWorkerExited(exitedWid),
+            elapsedProvider: () => backupPerfMonitor.Elapsed,
+            onProcessingWorkersChangedSequenced: (seq, sec, proc) => backupPerfMonitor.RecordProcessingWorkersChangedSequenced(seq, sec, proc));
 
         void NotifyBackupThrottle(string reason, ConcurrencyErrorSeverity severity)
         {
@@ -14713,7 +14715,8 @@ public class FtpTransferEngine : IAsyncDisposable
                                     parallelAdjustmentOccurred: finalDec.Action != AutoTurboSpeedAction.None,
                                     safetyThrottleOrCooldownActive: safetyActive,
                                     measuredWindowFilesPerSec: bkWinFps,
-                                    windowDurationSec: atomicWin.DurationSec);
+                                    windowDurationSec: atomicWin.DurationSec,
+                                    expectedCompressionEpoch: atomicWin.EndCompressionEpoch);
                             }
                             else
                             {
@@ -14749,7 +14752,8 @@ public class FtpTransferEngine : IAsyncDisposable
                             windowWasSustained: sustained, parallelAdjustmentOccurred: false,
                             safetyThrottleOrCooldownActive: safetyActive,
                             measuredWindowFilesPerSec: bkWinFps,
-                            windowDurationSec: manWin.DurationSec);
+                            windowDurationSec: manWin.DurationSec,
+                            expectedCompressionEpoch: manWin.EndCompressionEpoch);
                     }
                     else
                     {
@@ -18430,8 +18434,10 @@ public class FtpTransferEngine : IAsyncDisposable
         using var authErrorCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
 
         var poolCounters = new WorkerPoolRuntimeCounters(
-            proc => perfMonitor.RecordProcessingWorkersChanged(proc),
-            exitedWid => compTracker.MarkWorkerExited(exitedWid));
+            onProcessingWorkersChanged: null,
+            onWorkerExited: exitedWid => compTracker.MarkWorkerExited(exitedWid),
+            elapsedProvider: () => perfMonitor.Elapsed,
+            onProcessingWorkersChangedSequenced: (seq, sec, proc) => perfMonitor.RecordProcessingWorkersChangedSequenced(seq, sec, proc));
         long lastLiveEmitTicks = 0;
         long lastPeriodicEvalTicks = 0;
         void EmitLivePerformanceSnapshotThrottled(bool force = false)
@@ -19352,7 +19358,8 @@ public class FtpTransferEngine : IAsyncDisposable
                                     parallelAdjustmentOccurred: finalDec.Action != AutoTurboSpeedAction.None,
                                     safetyThrottleOrCooldownActive: safetyActive,
                                     measuredWindowFilesPerSec: winFps,
-                                    windowDurationSec: atomicWin.DurationSec);
+                                    windowDurationSec: atomicWin.DurationSec,
+                                    expectedCompressionEpoch: atomicWin.EndCompressionEpoch);
                             }
                             else
                             {
@@ -19388,7 +19395,8 @@ public class FtpTransferEngine : IAsyncDisposable
                             windowWasSustained: sustained, parallelAdjustmentOccurred: false,
                             safetyThrottleOrCooldownActive: safetyActive,
                             measuredWindowFilesPerSec: winFps,
-                            windowDurationSec: manWin.DurationSec);
+                            windowDurationSec: manWin.DurationSec,
+                            expectedCompressionEpoch: manWin.EndCompressionEpoch);
                     }
                     else
                     {
