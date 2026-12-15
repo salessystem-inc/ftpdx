@@ -14681,6 +14681,7 @@ public class FtpTransferEngine : IAsyncDisposable
                     bool IsBkContextConsistent() =>
                         atomicWin.HasConsistentCompressionEpoch &&
                         atomicWin.HasConsistentWorkerHistory &&
+                        !atomicWin.HasRetryOrRollbackInWindow &&
                         !backupCompTracker.IsTransitioningCompression &&
                         backupCompTracker.CompressionEpoch == proposal.CompressionEpochAtProposal &&
                         backupThroughputOptimizer.CompressionEpoch == proposal.CompressionEpochAtProposal &&
@@ -14751,7 +14752,7 @@ public class FtpTransferEngine : IAsyncDisposable
                     {
                         return;
                     }
-                    bool epochConsistent = manWin.HasConsistentCompressionEpoch && manWin.HasConsistentWorkerHistory && manWin.EndCompressionEpoch == backupCompTracker.CompressionEpoch && !backupCompTracker.IsTransitioningCompression;
+                    bool epochConsistent = manWin.HasConsistentCompressionEpoch && manWin.HasConsistentWorkerHistory && !manWin.HasRetryOrRollbackInWindow && manWin.EndCompressionEpoch == backupCompTracker.CompressionEpoch && !backupCompTracker.IsTransitioningCompression;
                     if (epochConsistent && manWin.DurationSec > 0.1 && (manWin.DeltaBytes > 0 || manWin.DeltaFiles > 0))
                     {
                         double bkWinMBps = manWin.DeltaBytes / (1024.0 * 1024.0) / manWin.DurationSec;
@@ -19331,6 +19332,7 @@ public class FtpTransferEngine : IAsyncDisposable
                     bool IsTxContextConsistent() =>
                         atomicWin.HasConsistentCompressionEpoch &&
                         atomicWin.HasConsistentWorkerHistory &&
+                        !atomicWin.HasRetryOrRollbackInWindow &&
                         !compTracker.IsTransitioningCompression &&
                         compTracker.CompressionEpoch == proposal.CompressionEpochAtProposal &&
                         throughputOptimizer.CompressionEpoch == proposal.CompressionEpochAtProposal &&
@@ -19408,7 +19410,7 @@ public class FtpTransferEngine : IAsyncDisposable
                     {
                         return;
                     }
-                    bool epochConsistent = manWin.HasConsistentCompressionEpoch && manWin.HasConsistentWorkerHistory && manWin.EndCompressionEpoch == compTracker.CompressionEpoch && !compTracker.IsTransitioningCompression;
+                    bool epochConsistent = manWin.HasConsistentCompressionEpoch && manWin.HasConsistentWorkerHistory && !manWin.HasRetryOrRollbackInWindow && manWin.EndCompressionEpoch == compTracker.CompressionEpoch && !compTracker.IsTransitioningCompression;
                     if (epochConsistent && manWin.DurationSec > 0.1 && (manWin.DeltaBytes > 0 || manWin.DeltaFiles > 0))
                     {
                         double winMBps = manWin.DeltaBytes / (1024.0 * 1024.0) / manWin.DurationSec;

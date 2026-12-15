@@ -16770,9 +16770,10 @@ public sealed class PlatformServicesTests : IDisposable
         var pInit = opt.ProposeWindowAdjustment(0.5, 0, 0, 12, 12, 32, false, 500, FileSizeBucket.Large);
         Assert.True(pInit.WindowConsumed);
 
-        // First window establishes 12w baseline -> proposes RampUp -> we simulate manual steady check next
+        // First window establishes 12w baseline -> proposes RampUp -> commit so baseline/best are confirmed
         var pBase = opt.ProposeWindowAdjustment(4.0, (long)(42.0 * 1024 * 1024), 20, 12, 12, 32, false, 480, FileSizeBucket.Large, 12, 12.0, 12);
         Assert.True(pBase.WindowConsumed);
+        opt.CommitProposalOutcome(pBase, safetyApproved: true, appliedLimit: pBase.ProposedTargetWorkers);
 
         // Next window with 12w still active when target was lowered to 9 -> MUST be rejected (Action==None, WindowConsumed==true)!
         var pUnfinishedShrink = opt.ProposeWindowAdjustment(8.0, (long)(90.0 * 1024 * 1024), 45, currentTargetWorkers: 9, actualActiveWorkers: 12, effectiveSafetyCeiling: 32, hasConfirmedServerCap: false, remainingPendingJobs: 455, dominantBucket: FileSizeBucket.Large, windowMinActiveWorkers: 9, windowAvgActiveWorkers: 11.5, windowMaxActiveWorkers: 12);
@@ -17862,6 +17863,8 @@ public sealed class PlatformServicesTests : IDisposable
         // Clean sustained window: target=12, actual=12, min=11, avg=11.8, max=12 -> ACCEPTED!
         var pClean = optBounds.ProposeWindowAdjustment(12.0, 100L * 1024 * 1024, 50, currentTargetWorkers: 12, actualActiveWorkers: 12, effectiveSafetyCeiling: 32, hasConfirmedServerCap: false, remainingPendingJobs: 250, dominantBucket: FileSizeBucket.Large, windowMinActiveWorkers: 11, windowAvgActiveWorkers: 11.8, windowMaxActiveWorkers: 12);
         Assert.Equal(AutoTurboSpeedAction.RampUp, pClean.Action);
+        Assert.Null(optBounds.BestWorkers); // P2-01 (v1.7.10): Not mutated before CommitProposalOutcome!
+        optBounds.CommitProposalOutcome(pClean, safetyApproved: true, appliedLimit: pClean.ProposedTargetWorkers);
         Assert.Equal(12, optBounds.BestWorkers);
 
         // P2-06 (v1.7.1): Queue-tail lock applies to INITIAL baseline AND DOWNWARD probing!
@@ -19897,6 +19900,144 @@ public sealed class PlatformServicesTests : IDisposable
         var dec = opt.CommitProposalOutcome(prop, safetyApproved: true, appliedLimit: 9);
         Assert.Equal(AutoTurboSpeedAction.None, dec.Action);
         Assert.Equal(AutoTurboPhaseState.Throttled, opt.PhaseState);
+    }
+
+    [Fact]
+    public void ThroughputAutoTurboOptimizer_LeavesAllLearningDataUntouchedWhenProposalIsRejectedBySafetyOrCompressionEpoch()
+    {
+        // P2-01 (v1.7.10):
+        // 1) Initial window proposal rejected by SafetyEpoch advance ->
+        //    BestWorkers, BestMBps, BaselineMBps, and TryGetBestProfileSnapshot MUST ALL remain empty/unpopulated!
+        var optSafety = new ThroughputAutoTurboOptimizer(EncryptionOption.Sftp, windowDuration: TimeSpan.FromSeconds(3), stabilizationDelay: TimeSpan.Zero);
+        optSafety.ProposeWindowAdjustment(0.5, 0, 0, 6, 6, 32, false, 100, FileSizeBucket.Large);
+        var prop1 = optSafety.ProposeWindowAdjustment(4.0, 42L * 1024 * 1024, 20, 6, 6, 32, false, 80, FileSizeBucket.Large);
+        Assert.Equal(AutoTurboSpeedAction.RampUp, prop1.Action);
+        // Before CommitProposalOutcome, NO learning data may be mutated!
+        Assert.Null(optSafety.BestWorkers);
+        Assert.Null(optSafety.BaselineMBps);
+        Assert.False(optSafety.TryGetBestProfileSnapshot(out _, out _, out _, out _, out _));
+
+        // Safety event advances SafetyEpoch without changing limit -> Commit rejects proposal -> learning remains empty!
+        optSafety.NotifyServerThrottleOrSafetyBackoff(4.1, safeLimit: 6, currentTotalBytes: 42L * 1024 * 1024, currentCompletedFiles: 20, safetyEpoch: 1);
+        var dec1 = optSafety.CommitProposalOutcome(prop1, safetyApproved: true, appliedLimit: 6);
+        Assert.Equal(AutoTurboSpeedAction.None, dec1.Action);
+        Assert.Null(optSafety.BestWorkers);
+        Assert.Null(optSafety.BaselineMBps);
+        Assert.False(optSafety.TryGetBestProfileSnapshot(out _, out _, out _, out _, out _));
+
+        // 2) Size-bucket rebase (Action == None) rejected by CompressionEpoch change ->
+        //    Existing confirmed Large-bucket BestWorkers MUST NOT be overwritten by rejected Medium-bucket rebase!
+        var optComp = new ThroughputAutoTurboOptimizer(EncryptionOption.Sftp, windowDuration: TimeSpan.FromSeconds(3), stabilizationDelay: TimeSpan.Zero);
+        optComp.EvaluateWindow(0.5, 0, 0, 8, 8, 32, false, 200, FileSizeBucket.Large);
+        optComp.EvaluateWindow(4.0, 56L * 1024 * 1024, 25, 8, 8, 32, false, 175, FileSizeBucket.Large); // 16 MB/s @ 8w Large
+        Assert.Equal(8, optComp.BestWorkers);
+        Assert.True(optComp.TryGetBestProfileSnapshot(out var beforeBucket, out int beforeW, out _, out _, out _));
+        Assert.Equal(FileSizeBucket.Large, beforeBucket);
+        Assert.Equal(8, beforeW);
+
+        // Propose Medium-bucket rebase (Action == None), then reject via verifyStillCurrentSafetyState=false
+        var rebaseProp = optComp.ProposeWindowAdjustment(8.0, 70L * 1024 * 1024, 40, 8, 8, 32, false, 160, FileSizeBucket.Medium);
+        Assert.Equal(AutoTurboSpeedAction.None, rebaseProp.Action);
+        var rejRebase = optComp.CommitProposalOutcome(rebaseProp, safetyApproved: false, appliedLimit: 8);
+        Assert.Equal(AutoTurboSpeedAction.None, rejRebase.Action);
+        // Original Large-bucket optimal profile MUST remain intact!
+        Assert.True(optComp.TryGetBestProfileSnapshot(out var afterBucket, out int afterW, out _, out _, out _));
+        Assert.Equal(FileSizeBucket.Large, afterBucket);
+        Assert.Equal(8, afterW);
+    }
+
+    [Fact]
+    public void ThroughputAutoTurboOptimizer_CommitsNonAdjustmentSteadyLearningWhenApproved()
+    {
+        // P2-01 (v1.7.10):
+        // Valid non-adjustment window (e.g. steady speed within deadband, Action == None, approved == true)
+        // MUST still update _confirmedByWorkers moving average and preserve normal learning!
+        var opt = new ThroughputAutoTurboOptimizer(EncryptionOption.Sftp, windowDuration: TimeSpan.FromSeconds(3), stabilizationDelay: TimeSpan.Zero);
+        opt.EvaluateWindow(0.5, 0, 0, 8, 8, 8, false, 200, FileSizeBucket.Large);
+        // Window 1: 10 MB/s @ 8w (LockOptimal at ceiling 8)
+        var d1 = opt.EvaluateWindow(4.0, 35L * 1024 * 1024, 15, 8, 8, 8, false, 185, FileSizeBucket.Large);
+        Assert.Equal(AutoTurboSpeedAction.LockOptimal, d1.Action);
+        // Window 2: 10.2 MB/s @ 8w (Action == None, steady hold) -> approved commit increments ConfidenceSamples!
+        var p2 = opt.ProposeWindowAdjustment(8.0, 75L * 1024 * 1024, 30, 8, 8, 8, false, 170, FileSizeBucket.Large);
+        Assert.Equal(AutoTurboSpeedAction.None, p2.Action);
+        opt.CommitProposalOutcome(p2, safetyApproved: true, appliedLimit: 8);
+        Assert.True(opt.TryGetBestProfileSnapshot(out _, out int bestW, out _, out _, out int samples));
+        Assert.Equal(8, bestW);
+        Assert.True(samples >= 2, $"Expected steady non-adjustment window to increment samples >= 2, got {samples}");
+    }
+
+    [Fact]
+    public void TransferPerformanceMonitor_SeparatesProgressRollbackFromThroughputAndExcludesRetryContaminatedWindows()
+    {
+        // P2-02 (v1.7.10):
+        // Exact cross-window retry rollback scenario from v1.7.9 review:
+        // - Window 1 (0..5s): transfers 80 MB (16.0 MB/s).
+        // - Window 2 (5..10s): retry rolls back -80 MB on progress display (RecordBytesProgress(-80MB) + RecordRetriedBytes(80MB) + RecordRetry()),
+        //   then re-transfers 80 MB!
+        // Assert:
+        // 1) Progress display _transferredBytes is exact 80 MB (NOT 160 MB double-counted!).
+        // 2) Window 2 DeltaBytes is 80 MB (NOT 0 MB!), AND HasRetryOrRollbackInWindow == true!
+        // 3) Both Auto-Turbo (ProposeFromAtomicWindow) AND Manual learning (IsManualLearningWindowSustained) EXCLUDE Window 2!
+        // 4) Window 3 (10..15s) with clean 80 MB transfer has HasRetryOrRollbackInWindow == false and IS accepted cleanly!
+        double fakeSec = 0.0;
+        var mon = new TransferPerformanceMonitor("Sftp", "Upload", true, false, 100, 8, () => TimeSpan.FromSeconds(fakeSec));
+        Assert.False(mon.TryConsumeAtomicPerformanceWindow(TimeSpan.FromSeconds(4), 8, forceResetOnly: false, out _));
+
+        // Window 1: 80 MB transferred cleanly
+        fakeSec = 5.0;
+        mon.RecordBytesProgress(80L * 1024 * 1024);
+        Assert.True(mon.TryConsumeAtomicPerformanceWindow(TimeSpan.FromSeconds(4), 8, forceResetOnly: false, out var w1));
+        Assert.False(w1.HasRetryOrRollbackInWindow);
+        Assert.Equal(80L * 1024 * 1024, w1.DeltaBytes);
+
+        // Window 2: in-place retry rolls back -80 MB from Window 1, then re-transfers 80 MB!
+        fakeSec = 6.0;
+        mon.RecordRetry();
+        mon.RecordBytesProgress(-(80L * 1024 * 1024));
+        mon.RecordRetriedBytes(80L * 1024 * 1024);
+        fakeSec = 10.0;
+        mon.RecordBytesProgress(80L * 1024 * 1024);
+
+        // Progress display total bytes MUST still be exactly 80 MB (no double-counting!)
+        Assert.Equal(80L * 1024 * 1024, mon.TransferredBytes);
+
+        Assert.True(mon.TryConsumeAtomicPerformanceWindow(TimeSpan.FromSeconds(4), 8, forceResetOnly: false, out var w2));
+        Assert.True(w2.HasRetryOrRollbackInWindow);
+        Assert.Equal(80L * 1024 * 1024, w2.DeltaBytes); // Measured throughput NOT distorted to 0 MB!
+
+        // Both Auto-Turbo and Manual learning MUST exclude retry-contaminated Window 2!
+        var opt = new ThroughputAutoTurboOptimizer(EncryptionOption.Sftp, windowDuration: TimeSpan.FromSeconds(4), stabilizationDelay: TimeSpan.Zero);
+        var p2 = opt.ProposeFromAtomicWindow(w2, 8, 32, false, 80);
+        Assert.Equal(AutoTurboSpeedAction.None, p2.Action);
+        Assert.False(p2.WindowWasSustained);
+        Assert.False(ThroughputAutoTurboOptimizer.IsManualLearningWindowSustained(8, w2, remainingPendingJobs: 80));
+
+        // Window 3: clean 80 MB transfer after retry succeeded -> HasRetryOrRollbackInWindow == false -> ACCEPTED!
+        fakeSec = 15.0;
+        mon.RecordBytesProgress(80L * 1024 * 1024);
+        Assert.True(mon.TryConsumeAtomicPerformanceWindow(TimeSpan.FromSeconds(4), 8, forceResetOnly: false, out var w3));
+        Assert.False(w3.HasRetryOrRollbackInWindow);
+        Assert.Equal(80L * 1024 * 1024, w3.DeltaBytes);
+        Assert.True(ThroughputAutoTurboOptimizer.IsManualLearningWindowSustained(8, w3, remainingPendingJobs: 70));
+    }
+
+    [Fact]
+    public void TransferPerformanceMonitor_MarksReconnectInWindowAsContaminatedForLearning()
+    {
+        // P2-02 (v1.7.10):
+        // Reconnect-backed retry (RecordReconnect) inside a window MUST also set HasRetryOrRollbackInWindow == true!
+        double fakeSec = 0.0;
+        var mon = new TransferPerformanceMonitor("Sftp", "Upload", true, false, 100, 8, () => TimeSpan.FromSeconds(fakeSec));
+        Assert.False(mon.TryConsumeAtomicPerformanceWindow(TimeSpan.FromSeconds(3), 8, forceResetOnly: false, out _));
+
+        fakeSec = 2.0;
+        mon.RecordReconnect();
+        fakeSec = 4.0;
+        mon.RecordBytesProgress(20L * 1024 * 1024);
+
+        Assert.True(mon.TryConsumeAtomicPerformanceWindow(TimeSpan.FromSeconds(3), 8, forceResetOnly: false, out var wRec));
+        Assert.True(wRec.HasRetryOrRollbackInWindow);
+        Assert.False(ThroughputAutoTurboOptimizer.IsManualLearningWindowSustained(8, wRec, remainingPendingJobs: 80));
     }
 }
 

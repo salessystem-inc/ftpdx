@@ -1,3 +1,14 @@
+## [v1.7.10] - 2026-12-16 (v1.7.9 徹底レビュー P2 全 2 件の限定・完全修正: 提案生成段階の副作用排除による棄却時学習汚染の根絶・進捗用転送量と性能計測用転送量の分離およびリトライ/巻き戻し汚染ウィンドウの評価・学習除外)
+
+### Fixed & Hardened (P2: 全 2 件完了 — 新機能追加なし・UI 変更なし・大規模リファクタリングなし)
+- **【P2-01】提案棄却時に生成段階で更新した性能学習データが残存する問題を根絶 (`TransferPerformanceMonitor.cs`)**:
+  - `EvaluateWindowBodyUnlocked()` から `_confirmedByWorkers`・`_hasBaseline`・`_baseline*`・`_best*`・`_consecutiveDegradations`・`_isProbingDown` への直接書き込みを完全撤去し、すべて候補データ（`CandidateSample*` 等）として `ThroughputAdjustmentProposal` へ保持する純粋構造へ刷新。
+  - `CommitProposalOutcome()` で `CompressionEpoch`・`SafetyEpoch`・`safetyApproved` がすべて承認された場合のみ学習データを確定反映し、棄却された計測値がサイト別性能キャッシュへ残存する経路を遮断（並列変更を伴わない有効な定常ウィンドウの正常な学習更新は維持）。
+- **【P2-02】進捗表示用転送量と性能評価用転送量を分離し、リトライ・巻き戻し・再接続を含む計測区間を評価・学習から除外 (`TransferPerformanceMonitor.cs`, `FtpTransferEngine.cs`)**:
+  - `TransferPerformanceMonitor` に進捗表示用の `_transferredBytes` とは独立した単調増加の性能計測用カウンタ `_measuredThroughputBytes` とウィンドウ汚染フラグ `_windowHadRetryOrRollback` を導入。
+  - 負の `RecordBytesProgress`（巻き戻し）・`RecordRetriedBytes`・`RecordDiscardedBytes`・`RecordRetry`・`RecordReconnect` が発生したウィンドウへ `AtomicPerformanceWindowSnapshot.HasRetryOrRollbackInWindow = true` を刻印し、通常転送・事前バックアップ双方の Auto-Turbo 2.0 および Auto-Compression の評価・学習から確実に除外（進捗表示・最終転送量・再転送量・成功/失敗件数の集計は完全維持）。
+- **【決定論的回帰テスト拡充】安全世代・圧縮世代変化による提案棄却時の学習データ無汚染検証・並列変更なしの正常定常学習検証・計測区間を跨ぐ -80MB 巻き戻しリトライでの進捗正確性＆評価除外＆次区間復帰検証・再接続リトライのウィンドウ汚染検出の 4 件の `[Fact]` テストを追加（計 736 実行ケース：3 OS Core 699 ケース ＋ Windows 37 ケース）**。
+
 ## [v1.7.9] - 2026-12-16 (v1.7.8 徹底レビュー P2 全 2 件の限定・完全修正: 計測区間リセット・確定時のシーケンス＆ワーカー数不可分ペア保証およびライブスナップショット原子取得・最終確定時の SafetyEpoch 一致照合)
 
 ### Fixed & Hardened (P2: 全 2 件完了 — 新機能追加なし・UI 変更なし・大規模リファクタリングなし)

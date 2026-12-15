@@ -1,3 +1,14 @@
+## [v1.7.10] - 2026-12-16 (Both v1.7.9 Review P2 Fixes: Side-Effect-Free Proposal Generation for Clean Rejection, and Separated Progress vs. Throughput Accounting with Retry/Rollback Window Exclusion)
+
+### Fixed & Hardened (Both P2 Items Resolved — Zero New Features, Zero UI Changes, Zero Broad Refactoring)
+- **[P2-01] Pure side-effect-free proposal generation (`TransferPerformanceMonitor.cs`)**:
+  - Removed all direct mutations of `_confirmedByWorkers`, `_hasBaseline`, `_baseline*`, `_best*`, `_consecutiveDegradations`, and `_isProbingDown` from `EvaluateWindowBodyUnlocked()`, carrying them as candidate fields (`CandidateSample*`) on `ThroughputAdjustmentProposal` and applying them exclusively in `CommitProposalOutcome()` once approved with matching `CompressionEpoch` and `SafetyEpoch`.
+  - Preserved normal learning updates for valid non-adjustment (`Action == None`) steady windows.
+- **[P2-02] Separated progress rollback from throughput measurement & retry-window exclusion (`TransferPerformanceMonitor.cs`, `FtpTransferEngine.cs`)**:
+  - Added monotonic `_measuredThroughputBytes` independent of display `_transferredBytes` and tracked `_windowHadRetryOrRollback` on `RecordBytesProgress(< 0)`, `RecordRetriedBytes`, `RecordDiscardedBytes`, `RecordRetry`, and `RecordReconnect`.
+  - Excluded windows with `AtomicPerformanceWindowSnapshot.HasRetryOrRollbackInWindow == true` from both Auto-Turbo and Auto-Compression evaluation/learning across normal transfers and backups while preserving exact progress and final report totals.
+- **[Tests]** Added 4 deterministic `[Fact]` tests covering zero learning mutation on safety/compression proposal rejection, valid non-adjustment steady learning, cross-window `-80 MB` retry rollback separation & exclusion + clean next-window recovery, and reconnect window contamination (736 total cases: 699 Core on 3 OSes + 37 Windows).
+
 ## [v1.7.9] - 2026-12-16 (Both v1.7.8 Review P2 Fixes: Indivisible Sequence/Worker Snapshot Pairs at Window Reset & Close, and End-to-End SafetyEpoch Validation in Final Proposal Commit)
 
 ### Fixed & Hardened (Both P2 Items Resolved — Zero New Features, Zero UI Changes, Zero Broad Refactoring)
