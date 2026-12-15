@@ -2775,7 +2775,8 @@ public sealed class ThroughputAutoTurboOptimizer
                 {
                     _lastChangeElapsedSec = proposal.EvaluationElapsedSec;
                 }
-                if (_phaseState == AutoTurboPhaseState.Optimized)
+                // v1.7.10: Action == None の定常・低下観測ウィンドウでは 25 秒維持タイマーを上書きしない
+                if (proposal.Action != AutoTurboSpeedAction.None && _phaseState == AutoTurboPhaseState.Optimized)
                 {
                     _lastOptimizedLockedElapsedSec = proposal.EvaluationElapsedSec;
                 }
