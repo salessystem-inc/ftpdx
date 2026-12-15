@@ -1,3 +1,15 @@
+## [v1.7.9] - 2026-12-16 (v1.7.8 徹底レビュー P2 全 2 件の限定・完全修正: 計測区間リセット・確定時のシーケンス＆ワーカー数不可分ペア保証およびライブスナップショット原子取得・最終確定時の SafetyEpoch 一致照合)
+
+### Fixed & Hardened (P2: 全 2 件完了 — 新機能追加なし・UI 変更なし・大規模リファクタリングなし)
+- **【P2-01】性能計測区間のリセット・確定時におけるシーケンス番号と実稼働ワーカー数のスナップショット不整合を根絶 (`TransferPerformanceMonitor.cs`, `TransferPerformanceEngine.cs`, `FtpTransferEngine.cs`)**:
+  - `WorkerPoolRuntimeCounters.CaptureProcessingSnapshotWithTimestamp()` を新設し、`(Sequence, ElapsedSec, ProcessingWorkers)` を単一ロック内で同一時点の不可分な組として取得。
+  - `TransferPerformanceMonitor.ResetWindowStateUnlocked()` を修正し、モニターが既に新しいシーケンスを受信済み (`callerSeq < _latestProcessingSeq`) の場合は古いワーカー数引数を破棄して最新ペア `(_latestProcessingSeq, _latestProcessingWorkers)` を厳守（`seq=101` と古い `12並列` のような不整合混在を構造的に禁止）。
+  - `TryConsumeAtomicPerformanceWindow()` および `ResetPerformanceWindowBaselineFromLiveSnapshot()` でモニターロック内からライブスナップショットを直接取得し、スナップショット取得からウィンドウ確定・リセットまでの間の未通知状態変化を確実に検出して保守的に `HasConsistentWorkerHistory = false` として評価・学習から除外（通常転送・事前バックアップ、自動・手動並列のすべてへ適用）。
+- **【P2-02】最終確定処理 (`CommitProposalOutcome`) における `SafetyEpoch` 一致照合を通常転送・事前バックアップ双方へ徹底 (`TransferPerformanceMonitor.cs`, `FtpTransferEngine.cs`)**:
+  - `ThroughputAdjustmentProposal` へ `SafetyEpochAtProposal`、`ThroughputAutoTurboOptimizer` へ `_lastAppliedSafetyEpoch` を追加し、`NotifyServerThrottleOrSafetyBackoff()` および `CommitProposalOutcome()` で安全世代を厳密照合。
+  - 通常転送・事前バックアップ双方の `IsTxContextConsistent()` / `IsBkContextConsistent()` および `verifyStillCurrentSafetyState` で `CurrentLimit` だけでなく `SafetyEpoch == safetyEpochAtProposal` を照合し、並列上限が変わらない集約スロットル等の安全イベントでも古い最適化提案を確実に棄却。
+- **【決定論的回帰テスト拡充】古いスナップショットリセット時の最新ペア保護・ウィンドウ確定時の未到着状態変化検出＆次ウィンドウ正常ロールオーバー・並列上限不変で `SafetyEpoch` のみ進んだ場合の提案棄却（ワーカープール経由およびオプティマイザー単体）の 4 件の `[Fact]` テストを追加（計 732 実行ケース：3 OS Core 695 ケース ＋ Windows 37 ケース）**。
+
 ## [v1.7.8] - 2026-12-16 (v1.7.7 徹底レビュー P2 全 2 件の限定・完全修正: 時系列ワーカー稼働履歴の順序復元＆欠番ウィンドウ除外・最終確定棄却結果のワーカープール還流と即時ロールバック)
 
 ### Fixed & Hardened (P2: 全 2 件完了 — 新機能追加なし・UI 変更なし・大規模リファクタリングなし)

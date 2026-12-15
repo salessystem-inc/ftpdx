@@ -235,6 +235,19 @@ public sealed class WorkerPoolRuntimeCounters
         }
     }
 
+    /// <summary>
+    /// P2-01 (v1.7.9): シーケンス番号・観測時刻・実処理ワーカー数を単一ロック内で同一時点の組として原子取得する。
+    /// </summary>
+    public (long Sequence, double ElapsedSec, int ProcessingWorkers) CaptureProcessingSnapshotWithTimestamp()
+    {
+        lock (_sync)
+        {
+            int proc = CountProcessingUnlocked();
+            double sec = _elapsedProvider != null ? Math.Max(0.0, _elapsedProvider().TotalSeconds) : -1.0;
+            return (_processingChangeSequence, sec, proc);
+        }
+    }
+
     internal void MarkConnecting(int wid)
     {
         lock (_sync)

@@ -14259,15 +14259,15 @@ public class FtpTransferEngine : IAsyncDisposable
         {
             backupPerfMonitor.RecordThrottleHit();
             if (severity == ConcurrencyErrorSeverity.None) return;
-            var (bkThSeq, bkThProc) = backupPoolCounters.CaptureProcessingSnapshot();
-            backupPerfMonitor.ResetPerformanceWindowBaseline(bkThProc, bkThSeq);
+            backupPerfMonitor.ResetPerformanceWindowBaselineFromLiveSnapshot(backupPoolCounters.CaptureProcessingSnapshotWithTimestamp);
             backupCompTracker.NotifyNonEvaluatedWindowReset();
             if (backupTurbo == null) return;
             int liveCount = backupPoolCounters.ProcessingWorkers > 0 ? backupPoolCounters.ProcessingWorkers : (backupPoolCounters.ActiveWorkers > 0 ? backupPoolCounters.ActiveWorkers : backupTurbo.CurrentLimit);
             var adj = backupTurbo.RecordThrottleSignal(severity, liveCount);
             backupThroughputOptimizer?.NotifyServerThrottleOrSafetyBackoff(
                 backupPerfMonitor.Elapsed.TotalSeconds, adj.NewLimit,
-                Interlocked.Read(ref totalBytes), Volatile.Read(ref backedUpCount));
+                Interlocked.Read(ref totalBytes), Volatile.Read(ref backedUpCount),
+                safetyEpoch: backupTurbo.SafetyEpoch);
             if (adj.ShouldPersistLearnedCap)
             {
                 _learnedConcurrencyCache.RecordLearnedCap(backupSiteKey, adj.NewLimit);
@@ -14522,8 +14522,7 @@ public class FtpTransferEngine : IAsyncDisposable
                             backupPoolCounters.MarkReconnecting(workerIdx, isReconnecting);
                             if (backupTurbo == null)
                             {
-                                var (bkRecSeq, bkRecProc) = backupPoolCounters.CaptureProcessingSnapshot();
-                                backupPerfMonitor.ResetPerformanceWindowBaseline(bkRecProc, bkRecSeq);
+                                backupPerfMonitor.ResetPerformanceWindowBaselineFromLiveSnapshot(backupPoolCounters.CaptureProcessingSnapshotWithTimestamp);
                                 backupCompTracker.NotifyNonEvaluatedWindowReset();
                                 return;
                             }
@@ -14669,10 +14668,11 @@ public class FtpTransferEngine : IAsyncDisposable
                         backupCompTracker.NotifyNonEvaluatedWindowReset();
                     }
                     long bkCompEpochNow = backupCompTracker.CompressionEpoch;
-                    var (bkProcSeqNow, bkProcSnapNow) = backupPoolCounters.CaptureProcessingSnapshot();
+                    long bkSafetyEpochAtProposal = backupTurbo.SafetyEpoch;
                     if (!backupPerfMonitor.TryConsumeAtomicPerformanceWindow(
-                        backupThroughputOptimizer.WindowDuration, bkProcSnapNow, forceResetOnly: inStab, out var atomicWin,
-                        expectedCompressionEpoch: bkCompEpochNow, expectedProcessingSequence: bkProcSeqNow))
+                        backupThroughputOptimizer.WindowDuration, procWorkers, forceResetOnly: inStab, out var atomicWin,
+                        expectedCompressionEpoch: bkCompEpochNow,
+                        captureLiveProcessingSnapshot: backupPoolCounters.CaptureProcessingSnapshotWithTimestamp))
                     {
                         return null;
                     }
@@ -14683,7 +14683,8 @@ public class FtpTransferEngine : IAsyncDisposable
                         atomicWin.HasConsistentWorkerHistory &&
                         !backupCompTracker.IsTransitioningCompression &&
                         backupCompTracker.CompressionEpoch == proposal.CompressionEpochAtProposal &&
-                        backupThroughputOptimizer.CompressionEpoch == proposal.CompressionEpochAtProposal;
+                        backupThroughputOptimizer.CompressionEpoch == proposal.CompressionEpochAtProposal &&
+                        backupTurbo.SafetyEpoch == bkSafetyEpochAtProposal;
 
                     return new ManagedThroughputProposal(
                         HasAdjustmentRequest: proposal.Action != AutoTurboSpeedAction.None,
@@ -14696,7 +14697,8 @@ public class FtpTransferEngine : IAsyncDisposable
                             var finalDec = backupThroughputOptimizer.CommitProposalOutcome(
                                 proposal, approved, appliedLim,
                                 verifyStillCurrentSafetyState: () =>
-                                    (!approved || backupTurbo.CurrentLimit == appliedLim) &&
+                                    backupTurbo.SafetyEpoch == bkSafetyEpochAtProposal &&
+                                    (!approved || backupTurbo.IsSafetyStateStillMatching(bkSafetyEpochAtProposal, appliedLim)) &&
                                     IsBkContextConsistent());
                             if (!string.IsNullOrWhiteSpace(finalDec.LogMessage) && (!finalDec.IsDetailedLogOnly || EnableDetailedPerformanceLog))
                             {
@@ -14738,14 +14740,14 @@ public class FtpTransferEngine : IAsyncDisposable
                 {
                     bool bkTrans = backupCompTracker.IsTransitioningCompression;
                     long bkCompEpochNow = backupCompTracker.CompressionEpoch;
-                    var (bkProcSeqNow, bkProcSnapNow) = backupPoolCounters.CaptureProcessingSnapshot();
                     if (bkTrans)
                     {
                         backupCompTracker.NotifyNonEvaluatedWindowReset();
                     }
                     if (!backupPerfMonitor.TryConsumeAtomicPerformanceWindow(
-                        TimeSpan.FromSeconds(5.0), bkProcSnapNow, forceResetOnly: bkTrans, out var manWin,
-                        expectedCompressionEpoch: bkCompEpochNow, expectedProcessingSequence: bkProcSeqNow))
+                        TimeSpan.FromSeconds(5.0), procWorkers, forceResetOnly: bkTrans, out var manWin,
+                        expectedCompressionEpoch: bkCompEpochNow,
+                        captureLiveProcessingSnapshot: backupPoolCounters.CaptureProcessingSnapshotWithTimestamp))
                     {
                         return;
                     }
@@ -18513,15 +18515,15 @@ public class FtpTransferEngine : IAsyncDisposable
         {
             perfMonitor.RecordThrottleHit();
             if (severity == ConcurrencyErrorSeverity.None) return;
-            var (txThSeq, txThProc) = poolCounters.CaptureProcessingSnapshot();
-            perfMonitor.ResetPerformanceWindowBaseline(txThProc, txThSeq);
+            perfMonitor.ResetPerformanceWindowBaselineFromLiveSnapshot(poolCounters.CaptureProcessingSnapshotWithTimestamp);
             compTracker.NotifyNonEvaluatedWindowReset();
             if (turboController == null) return;
             int liveCount = poolCounters.ProcessingWorkers > 0 ? poolCounters.ProcessingWorkers : (poolCounters.ActiveWorkers > 0 ? poolCounters.ActiveWorkers : turboController.CurrentLimit);
             var adj = turboController.RecordThrottleSignal(severity, liveCount);
             throughputOptimizer?.NotifyServerThrottleOrSafetyBackoff(
                 perfMonitor.Elapsed.TotalSeconds, adj.NewLimit,
-                Interlocked.Read(ref totalBytes), Volatile.Read(ref completed));
+                Interlocked.Read(ref totalBytes), Volatile.Read(ref completed),
+                safetyEpoch: turboController.SafetyEpoch);
             if (adj.ShouldPersistLearnedCap)
             {
                 _learnedConcurrencyCache.RecordLearnedCap(siteKey, adj.NewLimit);
@@ -19154,8 +19156,7 @@ public class FtpTransferEngine : IAsyncDisposable
                             poolCounters.MarkReconnecting(workerIdx, isReconnecting);
                             if (turboController == null)
                             {
-                                var (txRecSeq, txRecProc) = poolCounters.CaptureProcessingSnapshot();
-                                perfMonitor.ResetPerformanceWindowBaseline(txRecProc, txRecSeq);
+                                perfMonitor.ResetPerformanceWindowBaselineFromLiveSnapshot(poolCounters.CaptureProcessingSnapshotWithTimestamp);
                                 compTracker.NotifyNonEvaluatedWindowReset();
                                 return;
                             }
@@ -19317,10 +19318,11 @@ public class FtpTransferEngine : IAsyncDisposable
                         compTracker.NotifyNonEvaluatedWindowReset();
                     }
                     long txCompEpochNow = compTracker.CompressionEpoch;
-                    var (txProcSeqNow, txProcSnapNow) = poolCounters.CaptureProcessingSnapshot();
+                    long txSafetyEpochAtProposal = turboController.SafetyEpoch;
                     if (!perfMonitor.TryConsumeAtomicPerformanceWindow(
-                        throughputOptimizer.WindowDuration, txProcSnapNow, forceResetOnly: inStab, out var atomicWin,
-                        expectedCompressionEpoch: txCompEpochNow, expectedProcessingSequence: txProcSeqNow))
+                        throughputOptimizer.WindowDuration, procWorkers, forceResetOnly: inStab, out var atomicWin,
+                        expectedCompressionEpoch: txCompEpochNow,
+                        captureLiveProcessingSnapshot: poolCounters.CaptureProcessingSnapshotWithTimestamp))
                     {
                         return null;
                     }
@@ -19331,7 +19333,8 @@ public class FtpTransferEngine : IAsyncDisposable
                         atomicWin.HasConsistentWorkerHistory &&
                         !compTracker.IsTransitioningCompression &&
                         compTracker.CompressionEpoch == proposal.CompressionEpochAtProposal &&
-                        throughputOptimizer.CompressionEpoch == proposal.CompressionEpochAtProposal;
+                        throughputOptimizer.CompressionEpoch == proposal.CompressionEpochAtProposal &&
+                        turboController.SafetyEpoch == txSafetyEpochAtProposal;
 
                     return new ManagedThroughputProposal(
                         HasAdjustmentRequest: proposal.Action != AutoTurboSpeedAction.None,
@@ -19344,7 +19347,8 @@ public class FtpTransferEngine : IAsyncDisposable
                             var finalDec = throughputOptimizer.CommitProposalOutcome(
                                 proposal, approved, appliedLim,
                                 verifyStillCurrentSafetyState: () =>
-                                    (!approved || turboController.CurrentLimit == appliedLim) &&
+                                    turboController.SafetyEpoch == txSafetyEpochAtProposal &&
+                                    (!approved || turboController.IsSafetyStateStillMatching(txSafetyEpochAtProposal, appliedLim)) &&
                                     IsTxContextConsistent());
                             if (!string.IsNullOrWhiteSpace(finalDec.LogMessage) && (!finalDec.IsDetailedLogOnly || EnableDetailedPerformanceLog))
                             {
@@ -19393,14 +19397,14 @@ public class FtpTransferEngine : IAsyncDisposable
                 {
                     bool txTrans = compTracker.IsTransitioningCompression;
                     long txCompEpochNow = compTracker.CompressionEpoch;
-                    var (txProcSeqNow, txProcSnapNow) = poolCounters.CaptureProcessingSnapshot();
                     if (txTrans)
                     {
                         compTracker.NotifyNonEvaluatedWindowReset();
                     }
                     if (!perfMonitor.TryConsumeAtomicPerformanceWindow(
-                        TimeSpan.FromSeconds(5.0), txProcSnapNow, forceResetOnly: txTrans, out var manWin,
-                        expectedCompressionEpoch: txCompEpochNow, expectedProcessingSequence: txProcSeqNow))
+                        TimeSpan.FromSeconds(5.0), procWorkers, forceResetOnly: txTrans, out var manWin,
+                        expectedCompressionEpoch: txCompEpochNow,
+                        captureLiveProcessingSnapshot: poolCounters.CaptureProcessingSnapshotWithTimestamp))
                     {
                         return;
                     }

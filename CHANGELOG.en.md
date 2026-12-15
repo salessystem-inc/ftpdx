@@ -1,3 +1,14 @@
+## [v1.7.9] - 2026-12-16 (Both v1.7.8 Review P2 Fixes: Indivisible Sequence/Worker Snapshot Pairs at Window Reset & Close, and End-to-End SafetyEpoch Validation in Final Proposal Commit)
+
+### Fixed & Hardened (Both P2 Items Resolved — Zero New Features, Zero UI Changes, Zero Broad Refactoring)
+- **[P2-01] Atomic `(Sequence, ElapsedSec, ProcessingWorkers)` consistency across window reset and close (`TransferPerformanceMonitor.cs`, `TransferPerformanceEngine.cs`, `FtpTransferEngine.cs`)**:
+  - Added `WorkerPoolRuntimeCounters.CaptureProcessingSnapshotWithTimestamp()` and `TransferPerformanceMonitor.ResetPerformanceWindowBaselineFromLiveSnapshot()`.
+  - Hardened `ResetWindowStateUnlocked()` so a stale caller snapshot (`callerSeq < _latestProcessingSeq`) never pairs old worker counts with a newer sequence number.
+  - Captured live processing snapshots inside monitor `_sync` during `TryConsumeAtomicPerformanceWindow()` across normal/backup and auto/manual paths, immediately detecting unarrived transitions (`HasConsistentWorkerHistory = false`) and rolling over cleanly to a consistent next-window start pair.
+- **[P2-02] Consistent `SafetyEpoch` validation through final `CommitProposalOutcome()` (`TransferPerformanceMonitor.cs`, `FtpTransferEngine.cs`)**:
+  - Added `SafetyEpochAtProposal` and `_lastAppliedSafetyEpoch` to `ThroughputAutoTurboOptimizer` and verified `SafetyEpoch == safetyEpochAtProposal` inside both `IsTxContextConsistent()` / `IsBkContextConsistent()` and `verifyStillCurrentSafetyState` so safety events that leave `CurrentLimit` unchanged (e.g., coalesced throttles) still reject stale optimization proposals.
+- **[Tests]** Added 4 deterministic `[Fact]` tests covering stale-snapshot reset protection, in-lock live-snapshot unarrived-transition detection + clean next-window rollover, coalesced-throttle `SafetyEpoch`-only rejection in `ManagedWorkerPool`, and standalone optimizer `SafetyEpochAtProposal` rejection (732 total cases: 695 Core on 3 OSes + 37 Windows).
+
 ## [v1.7.8] - 2026-12-16 (Both v1.7.7 Review P2 Fixes: Exact Chronological Worker-History Replay & Gap Invalidation, and Post-Commit Rejection Rollback Feedback)
 
 ### Fixed & Hardened (Both P2 Items Resolved — Zero New Features, Zero UI Changes, Zero Broad Refactoring)
