@@ -175,10 +175,10 @@ public sealed record TransferPerformanceReport(
         if (SpeedImprovementPercent.HasValue)
         {
             string sign = SpeedImprovementPercent.Value >= 0 ? "+" : "";
-            sb.AppendLine($"{L("perf.improvement", "初期計測比改善率")}：{sign}{SpeedImprovementPercent.Value:0.1}%");
+            sb.AppendLine($"{L("perf.improvement", "初期計測比改善率")}：{sign}{SpeedImprovementPercent.Value:0.0}%");
         }
         string retryBytesNote = RetriedBytes > 0 ? $" / RetryBytes={ThemePalette.FormatBytes(RetriedBytes)}" : "";
-        sb.AppendLine($"{L("perf.stability", "再試行・安定性")}：Retry={RetryCount:N0} ({RetryRatePercent:0.1}%){retryBytesNote} / Reconnect={ReconnectCount:N0} / Throttle={ThrottleHitCount:N0} / FailRate={FailureRatePercent:0.1}%");
+        sb.AppendLine($"{L("perf.stability", "再試行・安定性")}：Retry={RetryCount:N0} ({RetryRatePercent:0.0}%){retryBytesNote} / Reconnect={ReconnectCount:N0} / Throttle={ThrottleHitCount:N0} / FailRate={FailureRatePercent:0.0}%");
         if (!string.IsNullOrWhiteSpace(CompressionSummary))
         {
             sb.AppendLine($"{L("perf.compression", "転送時圧縮")}：{CompressionSummary}");
@@ -1038,14 +1038,14 @@ public sealed class ThroughputAutoTurboOptimizer
                         _lastChangeElapsedSec = elapsedSeconds;
                         return new AutoTurboSpeedDecision(
                             AutoTurboSpeedAction.RampUp, nextUp, _phaseState, mbps, fps, deltaPct,
-                            $"[速度向上] {currentTargetWorkers}並列：{mbps:0.00} MB/s / {fps:0.0} files/s (+{deltaPct:0.1}%) → [⚡ 自動加速] {currentTargetWorkers} → {nextUp}並列");
+                            $"[速度向上] {currentTargetWorkers}並列：{mbps:0.00} MB/s / {fps:0.0} files/s (+{deltaPct:0.0}%) → [⚡ 自動加速] {currentTargetWorkers} → {nextUp}並列");
                     }
                 }
 
                 _phaseState = AutoTurboPhaseState.Optimized;
                 return new AutoTurboSpeedDecision(
                     AutoTurboSpeedAction.LockOptimal, currentTargetWorkers, _phaseState, mbps, fps, deltaPct,
-                    $"[最適化完了] {currentTargetWorkers}並列 / {mbps:0.00} MB/s / {fps:0.0} files/s (+{deltaPct:0.1}%)");
+                    $"[最適化完了] {currentTargetWorkers}並列 / {mbps:0.00} MB/s / {fps:0.0} files/s (+{deltaPct:0.0}%)");
             }
 
             // 2) 並列増設による明確な速度低下（-10% 以上） -> ヒステリシス判定後に最適並列へ安全減速
@@ -1061,7 +1061,7 @@ public sealed class ThroughputAutoTurboOptimizer
                     _consecutiveDegradations = 0;
                     return new AutoTurboSpeedDecision(
                         AutoTurboSpeedAction.StepDownToBest, rollbackTo, _phaseState, mbps, fps, deltaPct,
-                        $"[速度低下] {currentTargetWorkers}並列：{mbps:0.00} MB/s ({deltaPct:0.1}%) → [自動減速] {currentTargetWorkers} → {rollbackTo}並列（最適候補へ復帰）");
+                        $"[速度低下] {currentTargetWorkers}並列：{mbps:0.00} MB/s ({deltaPct:0.0}%) → [自動減速] {currentTargetWorkers} → {rollbackTo}並列（最適候補へ復帰）");
                 }
                 return new AutoTurboSpeedDecision(AutoTurboSpeedAction.None, currentTargetWorkers, _phaseState, mbps, fps, deltaPct, null);
             }
@@ -1079,7 +1079,7 @@ public sealed class ThroughputAutoTurboOptimizer
                 {
                     return new AutoTurboSpeedDecision(
                         AutoTurboSpeedAction.StepDownToBest, targetBest, _phaseState, mbps, fps, deltaPct,
-                        $"[最適化完了] {currentTargetWorkers}並列で速度飽和 ({deltaPct:+0.1;-0.1;0.0}%) → 効率最良の {targetBest}並列 ({_bestMBps:0.00} MB/s) へ固定");
+                        $"[最適化完了] {currentTargetWorkers}並列で速度飽和 ({deltaPct:+0.0;-0.0;0.0}%) → 効率最良の {targetBest}並列 ({_bestMBps:0.00} MB/s) へ固定");
                 }
                 return new AutoTurboSpeedDecision(
                     AutoTurboSpeedAction.LockOptimal, currentTargetWorkers, _phaseState, mbps, fps, deltaPct,
