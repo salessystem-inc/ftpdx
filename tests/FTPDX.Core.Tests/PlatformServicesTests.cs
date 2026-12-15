@@ -18243,7 +18243,7 @@ public sealed class PlatformServicesTests : IDisposable
                         }
                         return Task.CompletedTask;
                     },
-                    reconnect: _ =>
+                    reconnect: async _ =>
                     {
                         Interlocked.Increment(ref reconnectCount);
                         if (counters.ReconnectingWorkers == 1 && ctrl.ReconnectingWorkerCount == 1)
@@ -18251,9 +18251,8 @@ public sealed class PlatformServicesTests : IDisposable
                             Interlocked.Increment(ref reconnectingSeenDuringSwitch);
                         }
                         currentCompressed = false;
-                        slot.Replace("CONN_PLAIN");
+                        await slot.ReplaceAsync("CONN_PLAIN");
                         tracker.ObserveSftpConnectionNegotiated(compressionWasRequested: false, isCompressionActive: false, "none", wid);
-                        return Task.CompletedTask;
                     },
                     targetName: $"job_{jobId}",
                     log: _ => { },

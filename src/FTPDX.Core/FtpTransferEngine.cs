@@ -14185,11 +14185,23 @@ public class FtpTransferEngine : IAsyncDisposable
         bool bkConfirmedComp = backupCompDecision.AttemptCompression &&
                                _siteCompressionCache.IsConfirmedCompressionSupported(backupSiteKey, connInfoSnapshot.Encryption);
         // P2-02 (v1.7.3): 同等並列数の有効な非圧縮実測ベースライン（MB/s・files/s・並列数）を優先参照
-        bool hasBkCompBase = _siteCompressionCache.TryGetComparableUncompressedBaseline(
-            backupSiteKey, connInfoSnapshot.Encryption, "Backup", estBkBucket, initialBackupWorkers, out var bkCompBase);
-        bool hasBkProfBase = !hasBkCompBase && _sitePerformanceProfileCache.TryGetProfile(backupSiteKey, "Backup", true, estBkBucket, out var bkUncompProf, compressionActive: false)
-            && SiteCompressionCapabilityCache.AreWorkersComparable(bkUncompProf.OptimalWorkers, initialBackupWorkers);
-        bkUncompProf ??= null!;
+        double? bkBaseMBps = null;
+        double? bkBaseFps = null;
+        int? bkBaseWorkers = null;
+        if (_siteCompressionCache.TryGetComparableUncompressedBaseline(
+                backupSiteKey, connInfoSnapshot.Encryption, "Backup", estBkBucket, initialBackupWorkers, out var bkCompBase))
+        {
+            bkBaseMBps = bkCompBase.MBps;
+            bkBaseFps = bkCompBase.FilesPerSec;
+            bkBaseWorkers = bkCompBase.Workers;
+        }
+        else if (_sitePerformanceProfileCache.TryGetProfile(backupSiteKey, "Backup", true, estBkBucket, out var bkUncompProf, compressionActive: false) &&
+                 SiteCompressionCapabilityCache.AreWorkersComparable(bkUncompProf.OptimalWorkers, initialBackupWorkers))
+        {
+            bkBaseMBps = bkUncompProf.AverageMBps;
+            bkBaseFps = bkUncompProf.AverageFilesPerSec;
+            bkBaseWorkers = bkUncompProf.OptimalWorkers;
+        }
 
         var backupCompTracker = new TransferCompressionRuntimeTracker(
             backupCompDecision,
@@ -14199,11 +14211,11 @@ public class FtpTransferEngine : IAsyncDisposable
             _siteCompressionCache,
             onTelemetryChanged: tel => backupPerfMonitor.SetCompressionTelemetry(tel),
             log: msg => log($"[バックアップ]{msg}"),
-            uncompressedBaselineMBps: hasBkCompBase ? bkCompBase.MBps : (hasBkProfBase ? bkUncompProf.AverageMBps : null),
+            uncompressedBaselineMBps: bkBaseMBps,
             uncompressedBaselineBucket: estBkBucket,
-            uncompressedBaselineWorkers: hasBkCompBase ? bkCompBase.Workers : (hasBkProfBase ? bkUncompProf.OptimalWorkers : null),
+            uncompressedBaselineWorkers: bkBaseWorkers,
             defaultBucket: estBkBucket,
-            uncompressedBaselineFilesPerSec: hasBkCompBase ? bkCompBase.FilesPerSec : (hasBkProfBase ? bkUncompProf.AverageFilesPerSec : null));
+            uncompressedBaselineFilesPerSec: bkBaseFps);
 
         int? backupLearnedOptimalHint = null;
         if (backupTurbo != null && uploadJobs.Count > 0)
@@ -18224,11 +18236,23 @@ public class FtpTransferEngine : IAsyncDisposable
         bool confirmedCompForSite = compDecision.AttemptCompression &&
                                     _siteCompressionCache.IsConfirmedCompressionSupported(siteKey, connInfoSnapshot.Encryption);
         // P2-02 (v1.7.3): 同等並列数の有効な非圧縮実測ベースライン（MB/s・files/s・並列数）を優先参照
-        bool hasCompBase = _siteCompressionCache.TryGetComparableUncompressedBaseline(
-            siteKey, connInfoSnapshot.Encryption, directionLabel, estBucket, initialStartWorkers, out var txCompBase);
-        bool hasProfBase = !hasCompBase && _sitePerformanceProfileCache.TryGetProfile(siteKey, directionLabel, backupSummary is { Enabled: true }, estBucket, out var uncompProf, compressionActive: false)
-            && SiteCompressionCapabilityCache.AreWorkersComparable(uncompProf.OptimalWorkers, initialStartWorkers);
-        uncompProf ??= null!;
+        double? txBaseMBps = null;
+        double? txBaseFps = null;
+        int? txBaseWorkers = null;
+        if (_siteCompressionCache.TryGetComparableUncompressedBaseline(
+                siteKey, connInfoSnapshot.Encryption, directionLabel, estBucket, initialStartWorkers, out var txCompBase))
+        {
+            txBaseMBps = txCompBase.MBps;
+            txBaseFps = txCompBase.FilesPerSec;
+            txBaseWorkers = txCompBase.Workers;
+        }
+        else if (_sitePerformanceProfileCache.TryGetProfile(siteKey, directionLabel, backupSummary is { Enabled: true }, estBucket, out var uncompProf, compressionActive: false) &&
+                 SiteCompressionCapabilityCache.AreWorkersComparable(uncompProf.OptimalWorkers, initialStartWorkers))
+        {
+            txBaseMBps = uncompProf.AverageMBps;
+            txBaseFps = uncompProf.AverageFilesPerSec;
+            txBaseWorkers = uncompProf.OptimalWorkers;
+        }
 
         var compTracker = new TransferCompressionRuntimeTracker(
             compDecision,
@@ -18238,11 +18262,11 @@ public class FtpTransferEngine : IAsyncDisposable
             _siteCompressionCache,
             onTelemetryChanged: tel => perfMonitor.SetCompressionTelemetry(tel),
             log: log,
-            uncompressedBaselineMBps: hasCompBase ? txCompBase.MBps : (hasProfBase ? uncompProf.AverageMBps : null),
+            uncompressedBaselineMBps: txBaseMBps,
             uncompressedBaselineBucket: estBucket,
-            uncompressedBaselineWorkers: hasCompBase ? txCompBase.Workers : (hasProfBase ? uncompProf.OptimalWorkers : null),
+            uncompressedBaselineWorkers: txBaseWorkers,
             defaultBucket: estBucket,
-            uncompressedBaselineFilesPerSec: hasCompBase ? txCompBase.FilesPerSec : (hasProfBase ? uncompProf.AverageFilesPerSec : null));
+            uncompressedBaselineFilesPerSec: txBaseFps);
 
         int? learnedOptimalHint = null;
         if (turboController != null && jobs.Count > 0)

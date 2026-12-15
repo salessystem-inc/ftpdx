@@ -1730,6 +1730,10 @@ public sealed class ThroughputAutoTurboOptimizer
             _lastSampleBytes = window.EndBytes;
             _lastSampleFiles = window.EndCompletedFiles;
             _pendingBaselineSyncAfterThrottle = false;
+            if (_compressionTransitionInProgress)
+            {
+                return NoOpProposal(currentTargetWorkers, _phaseState, window.EndElapsedSec, windowConsumed: true, windowWasSustained: false);
+            }
             return EvaluateWindowBodyUnlocked(
                 elapsedSeconds: window.EndElapsedSec,
                 dt: window.DurationSec,
@@ -1763,16 +1767,25 @@ public sealed class ThroughputAutoTurboOptimizer
     {
         lock (_sync)
         {
+            if (_compressionTransitionInProgress)
+            {
+                _pendingBaselineSyncAfterThrottle = false;
+                _lastSampleElapsedSec = elapsedSeconds;
+                _lastSampleBytes = totalBytes;
+                _lastSampleFiles = completedFiles;
+                return NoOpProposal(currentTargetWorkers, _phaseState, elapsedSeconds, windowConsumed: true, windowWasSustained: false);
+            }
+
             if (_pendingBaselineSyncAfterThrottle || (_lastSampleElapsedSec <= 0 && _lastSampleBytes == 0 && _lastSampleFiles == 0))
             {
                 _pendingBaselineSyncAfterThrottle = false;
                 _lastSampleElapsedSec = elapsedSeconds;
                 _lastSampleBytes = totalBytes;
                 _lastSampleFiles = completedFiles;
-                return NoOpProposal(currentTargetWorkers, _phaseState, elapsedSeconds, windowConsumed: true);
+                return NoOpProposal(currentTargetWorkers, _phaseState, elapsedSeconds, windowConsumed: true, windowWasSustained: false);
             }
 
-            if (_compressionTransitionInProgress || (_lastChangeElapsedSec > 0 && (elapsedSeconds - _lastChangeElapsedSec) < _stabilizationDelay.TotalSeconds))
+            if (_lastChangeElapsedSec > 0 && (elapsedSeconds - _lastChangeElapsedSec) < _stabilizationDelay.TotalSeconds)
             {
                 _lastSampleElapsedSec = elapsedSeconds;
                 _lastSampleBytes = totalBytes;
