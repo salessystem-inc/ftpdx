@@ -1,3 +1,26 @@
+## [v1.6.2] - 2026-12-15 (v1.6.1 徹底レビュー P2 全 7 件の完全修正: Auto-Turbo 2.0 双方向探索・区間ローカル計測・SafetyEpoch 競合根絶・事前バックアップ Auto-Turbo 2.0 対応・全 11 工程計測＆ログ/保存完全一致・実稼働数＆キャンセル廃棄量分離・本番 Auto-Turbo 2.0 ベンチマーク直結)
+
+### Fixed & Hardened (P2: 全 7 件完了)
+- **【P2-01】最適化完了後の環境変化に伴う低並列方向への再探索 (`ProbeDown`) ＋大容量ファイル転送中の定期速度評価 (`TransferPerformanceMonitor.cs`, `TransferPerformanceEngine.cs`, `FtpTransferEngine.cs`)**:
+  - `ThroughputAutoTurboOptimizer` に下方向探索 (`AutoTurboSpeedAction.ProbeDown`) を追加。最適化完了後に通信環境が悪化した場合、現在より少ない並列数へ探索し、低並列の方が高速なら新最適値へ追従（下げすぎで低下した場合は直前の並列数へ復帰して振動を防止）。
+  - `WorkerPoolRuntimeCounters.RequestThroughputEvaluation()` により、大容量ファイルの長尺転送中でも約 1 秒間隔の進捗通知から定期的な Auto-Turbo 2.0 評価を実行。
+- **【P2-02】評価区間ローカルのサイズ区分・区間実稼働並列数検証＆サーバー制限時の旧速度値流用防止 (`TransferPerformanceMonitor.cs`, `FtpTransferEngine.cs`)**:
+  - `TransferPerformanceMonitor.CaptureWindowObservation()` により、累積件数ではなく「現在ウィンドウ内のみのファイルサイズ構成」と「ウィンドウ内の最小／平均実稼働並列数」を一体サンプルとして評価し、立ち上げ途中の未達サンプルを除外。
+  - `NotifyServerThrottleOrSafetyBackoff()` で `safeLimit` 超のサンプルを破棄し、未計測の並列数へ高並列時の `BestMBps` が残る不整合を解消。
+- **【P2-03】単調増加 `SafetyEpoch` と一時減速クールダウンによる性能最適化と安全制御の競合根絶 (`TransferPerformanceEngine.cs`, `FtpTransferEngine.cs`)**:
+  - `AutoTurboConcurrencyController` に `SafetyEpoch` および `IsInTemporaryBackoffCooldown` を導入。`TryApplyThroughputAdjustment()` 適用直前にエポック一致・グローバル待機・一時減速クールダウンを原子検証し、評価途中で安全減速が発生した古い性能判断を確実に破棄。
+- **【P2-04】事前バックアップへの独立 Auto-Turbo 2.0 実効速度最適化の全面適用 (`FtpTransferEngine.cs`)**:
+  - `BackupExistingRemoteFilesBeforeUploadAsync()` に独立した `TransferPerformanceMonitor`・`ThroughputAutoTurboOptimizer`・`WorkerPoolRuntimeCounters` および `Direction = "Backup"` の独立性能学習プロファイルを導入。
+- **【P2-05】全 11 工程の計測完備・ログ／保存レポートの完全一致・早期中断時のレポート更新 (`TransferPerformanceMonitor.cs`, `FtpTransferEngine.cs`)**:
+  - `JobBuild`・`ResultSave` を実時間フェーズとして計測し、並行ワーカー内部の `ServerConnect`・`CommitAndSwap` を独立したワーカー累積内訳 (`WorkerSubPhaseDurations`) として計測（`TotalWallDuration` との矛盾を防止）。
+  - 共通集約 `FinalizeUploadPostTransferAsync()` により、`BackupReconciliation` 完了後に単一の確定レポートをログ・`LastTransferPerformanceReport`・`TransferResult`・`transfer_result.json` へ一括反映。早期中断・キャンセル時も当該転送のレポートを生成して前回レポートの残留を解消。
+- **【P2-06】手動モード含む全モードの実稼働並列数計測・キャンセル廃棄量 (`DiscardedBytes`) 分離・`CanceledFiles` ＆改善率基準 (`MB/s` / `files/s`) 明示 (`TransferPerformanceEngine.cs`, `TransferPerformanceMonitor.cs`, `FtpTransferEngine.cs`)**:
+  - `WorkerPoolRuntimeCounters` により手動並列モードでも設定並列数ではなく実際の接続稼働数・接続中数・最大実稼働数を正確に計測。
+  - ストリーム転送中のキャンセルおよび最終失敗で廃棄された途中バイトを `totalBytes` / `perfMonitor` から確実に減算して `DiscardedBytes` へ分離計上し、`RetriedBytes`（再試行重複量）と明確に区別。
+- **【P2-07】開発者ベンチマークハーネスへの本番 Auto-Turbo 2.0 直結＆SHA-256 ペイロード整合性検証 (`TransferPerformanceMonitor.cs`)**:
+  - `TransferBenchmarkHarness.RunControlledPoolBenchmarkAsync()` で実際に `ThroughputAutoTurboOptimizer` と `WorkerPoolRuntimeCounters` を稼働させ、`VerifyPayloadSha256` による実バイト列ハッシュ一致検証と `IsSimulatedBenchmark = true` の明示を追加。
+- **【自動回帰テスト拡充】P2 全 7 件（下方向探索・ウィンドウローカル計測＆スロットル時クリア・SafetyEpoch 競合破棄・手動モード実稼働数＆定期評価・早期中断レポート＆ワーカーサブフェーズ分離・本番 Auto-Turbo 2.0 ベンチマーク＆SHA-256 検証）の 6 件の `[Fact]` テストを追加（計 671 実行ケース：3 OS Core 634 ケース ＋ Windows 37 ケース）**。
+
 ## [v1.6.1] - 2026-12-15 (v1.6.0 徹底自己監査による全面強化: Auto-Turbo 2.0 状態遷移＆過渡期リセット・全 11 工程実測統合・Retry/Reconnect/重複通信量計測・3 OS 詳細性能ログ＆macOS メニュー完備・CS0414 警告 0 件化)
 
 ### Fixed & Hardened (v1.6.0 監査で検出した全 10 項目の修正)

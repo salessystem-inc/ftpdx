@@ -145,6 +145,56 @@ public sealed record ManagedWorkerPoolSummary(
     }
 }
 
+/// <summary>
+/// P2-06 &amp; P2-01 (v1.6.2): 手動並列・Auto-Turbo 双方でワーカープールの実稼働数・接続中数・最大実稼働数を正確に観測し、
+/// 大容量ファイル転送中の定期 Auto-Turbo 2.0 評価トリガーも安全に提供するランタイムカウンター。
+/// </summary>
+public sealed class WorkerPoolRuntimeCounters
+{
+    private int _activeWorkers;
+    private int _connectingWorkers;
+    private int _maxConcurrentActive;
+    private Action? _throughputEvalTrigger;
+
+    public int ActiveWorkers => Volatile.Read(ref _activeWorkers);
+    public int ConnectingWorkers => Volatile.Read(ref _connectingWorkers);
+    public int MaxConcurrentActive => Volatile.Read(ref _maxConcurrentActive);
+
+    internal void IncrementConnecting() => Interlocked.Increment(ref _connectingWorkers);
+    internal void DecrementConnecting()
+    {
+        int v = Interlocked.Decrement(ref _connectingWorkers);
+        if (v < 0) Interlocked.CompareExchange(ref _connectingWorkers, 0, v);
+    }
+
+    internal int IncrementActive()
+    {
+        int now = Interlocked.Increment(ref _activeWorkers);
+        int prevMax;
+        do
+        {
+            prevMax = Volatile.Read(ref _maxConcurrentActive);
+            if (now <= prevMax) break;
+        } while (Interlocked.CompareExchange(ref _maxConcurrentActive, now, prevMax) != prevMax);
+        return now;
+    }
+
+    internal void DecrementActive()
+    {
+        int v = Interlocked.Decrement(ref _activeWorkers);
+        if (v < 0) Interlocked.CompareExchange(ref _activeWorkers, 0, v);
+    }
+
+    internal void SetThroughputEvalTrigger(Action? trigger)
+        => Interlocked.Exchange(ref _throughputEvalTrigger, trigger);
+
+    /// <summary>
+    /// 長時間の大容量ファイル転送中にも定期的な Auto-Turbo 2.0 速度評価を実行する。
+    /// </summary>
+    public void RequestThroughputEvaluation()
+        => Volatile.Read(ref _throughputEvalTrigger)?.Invoke();
+}
+
 internal sealed record RetryExecutionResult(
     bool Success,
     string? LastError,
@@ -478,8 +528,10 @@ public sealed class AutoTurboConcurrencyController
     private int _peakLimitReached;
     private int _throttleEvents;
     private int _coalescedThrottleEvents;
+    private long _safetyEpoch;
     private DateTime _lastAdjustUtc;
     private DateTime? _lastThrottleAppliedUtc;
+    private DateTime _temporaryBackoffCooldownUntilUtc = DateTime.MinValue;
 
     public AutoTurboConcurrencyController(
         EncryptionOption encryption,
@@ -525,6 +577,8 @@ public sealed class AutoTurboConcurrencyController
     public int PeakLimitReached { get { lock (_sync) return _peakLimitReached; } }
     public int ThrottleEvents { get { lock (_sync) return _throttleEvents; } }
     public int CoalescedThrottleEvents { get { lock (_sync) return _coalescedThrottleEvents; } }
+    public long SafetyEpoch { get { lock (_sync) return _safetyEpoch; } }
+    public bool IsInTemporaryBackoffCooldown { get { lock (_sync) return _utcNowProvider() < _temporaryBackoffCooldownUntilUtc; } }
     public int ActiveWorkerCount { get { lock (_sync) return _activeWorkerIds.Count; } }
     public int ConnectingWorkerCount { get { lock (_sync) return _connectingWorkerIds.Count; } }
     public int ReconnectingWorkerCount { get { lock (_sync) return _reconnectingWorkerIds.Count; } }
@@ -677,7 +731,7 @@ public sealed class AutoTurboConcurrencyController
             {
                 _coalescedThrottleEvents++;
                 _consecutiveSuccesses = 0;
-                // P2-04 (v1.5.3): 既存学習上限の有無ではなく、現在の安全上限 (_effectiveCeiling) より低い確定制限か否かで判定する
+                _safetyEpoch++;
                 if (severity == ConcurrencyErrorSeverity.ConfirmedServerLimit && (!_hasLearnedCap || _currentLimit < _effectiveCeiling))
                 {
                     int prevCeil = _effectiveCeiling;
@@ -690,6 +744,7 @@ public sealed class AutoTurboConcurrencyController
 
             _throttleEvents++;
             _consecutiveSuccesses = 0;
+            _safetyEpoch++;
             int prev = _currentLimit;
             int tracked = _activeWorkerIds.Count > 0 ? _activeWorkerIds.Count : _currentLimit;
             int observed = activeWorkerCountHint.HasValue && activeWorkerCountHint.Value >= 1
@@ -708,13 +763,21 @@ public sealed class AutoTurboConcurrencyController
                 _currentLimit = Math.Min(_currentLimit, newSafe);
                 _effectiveCeiling = Math.Min(_effectiveCeiling, _currentLimit);
                 _hasLearnedCap = true;
+                if (_throttleCoalesceWindow > TimeSpan.Zero)
+                {
+                    _temporaryBackoffCooldownUntilUtc = now + _throttleCoalesceWindow;
+                }
                 return new ThrottleAdjustmentResult(changed, prev, _currentLimit, ShouldPersistLearnedCap: true, Coalesced: false);
             }
             else
             {
-                // TemporaryCongestion / ClientResourceExhaustion: 現バッチのみ一時減速し、サーバー上限キャッシュは汚染しない
+                // TemporaryCongestion / ClientResourceExhaustion: 現バッチのみ一時減速＋クールダウン保護
                 bool changed = newSafe < _currentLimit;
                 _currentLimit = Math.Min(_currentLimit, newSafe);
+                if (_throttleCoalesceWindow > TimeSpan.Zero)
+                {
+                    _temporaryBackoffCooldownUntilUtc = now + TimeSpan.FromTicks(_throttleCoalesceWindow.Ticks * 2);
+                }
                 return new ThrottleAdjustmentResult(changed, prev, _currentLimit, ShouldPersistLearnedCap: false, Coalesced: false);
             }
         }
@@ -725,11 +788,33 @@ public sealed class AutoTurboConcurrencyController
     /// 安全制御（キャンセル・サーバー上限 _effectiveCeiling・プロトコル上限）より下位であり、
     /// 絶対に _effectiveCeiling を超える並列数へは引き上げない。
     /// </summary>
-    public (bool Changed, int PreviousLimit, int AppliedLimit) TryApplyThroughputAdjustment(int desiredWorkers)
+    /// <summary>
+    /// v1.6.0 / P2-03 (v1.6.2): 実効速度最適化エンジンからの並列数変更要求を適用する。
+    /// ・expectedSafetyEpoch が現在値と不一致なら、評価途中に安全減速が発生しているため古い性能判断を破棄する。
+    /// ・グローバル待機中または一時減速クールダウン中の加速要求は安全制御を優先して拒否する。
+    /// ・絶対に _effectiveCeiling を超えない。
+    /// </summary>
+    public (bool Changed, int PreviousLimit, int AppliedLimit) TryApplyThroughputAdjustment(
+        int desiredWorkers,
+        long? expectedSafetyEpoch = null,
+        bool isGlobalThrottleActive = false)
     {
         lock (_sync)
         {
+            if (expectedSafetyEpoch.HasValue && expectedSafetyEpoch.Value != _safetyEpoch)
+            {
+                return (false, _currentLimit, _currentLimit);
+            }
+
             int clamped = Math.Clamp(desiredWorkers, 1, _effectiveCeiling);
+            if (clamped > _currentLimit)
+            {
+                if (isGlobalThrottleActive || _utcNowProvider() < _temporaryBackoffCooldownUntilUtc)
+                {
+                    return (false, _currentLimit, _currentLimit);
+                }
+            }
+
             if (clamped == _currentLimit)
                 return (false, _currentLimit, _currentLimit);
 
@@ -771,7 +856,10 @@ public sealed class AutoTurboConcurrencyController
         int initialStaggerMs = 80,
         int maxReplacementSpawns = 8,
         Action<int, Exception>? onUnexpectedWorkerException = null,
-        Func<int, int, int, int?>? onJobCompletedEvaluateThroughput = null) where TClient : class
+        Func<int, int, int, int?>? onJobCompletedEvaluateThroughput = null,
+        WorkerPoolRuntimeCounters? runtimeCounters = null,
+        Func<bool>? isGlobalThrottleActive = null,
+        Action<TimeSpan>? onWorkerConnectDuration = null) where TClient : class
     {
         var requeue = new ConcurrentQueue<TJob>();
         int remainingJobs = totalJobCount;
@@ -791,6 +879,63 @@ public sealed class AutoTurboConcurrencyController
         var unexpectedExceptions = new ConcurrentBag<Exception>();
         var poolLock = new object();
         var tasks = new List<Task>();
+        int throughputEvalBusy = 0;
+
+        void TryEvaluateAndApplyThroughput(bool allowLegacySuccessRamp)
+        {
+            if (controller == null || ct.IsCancellationRequested || Volatile.Read(ref authFailedFlag) != 0 || Volatile.Read(ref securityRejectedFlag) != 0)
+                return;
+            int remSnapshot = Volatile.Read(ref remainingJobs);
+            if (onJobCompletedEvaluateThroughput != null)
+            {
+                if (Interlocked.CompareExchange(ref throughputEvalBusy, 1, 0) != 0) return;
+                try
+                {
+                    long epochBefore = controller.SafetyEpoch;
+                    int actNow = runtimeCounters != null ? runtimeCounters.ActiveWorkers : controller.ActiveWorkerCount;
+                    int? throughputTarget = onJobCompletedEvaluateThroughput(controller.CurrentLimit, actNow, remSnapshot);
+                    if (throughputTarget.HasValue)
+                    {
+                        bool globalThrottled = isGlobalThrottleActive?.Invoke() == true;
+                        var (changed, prevLim, appliedLim) = controller.TryApplyThroughputAdjustment(
+                            throughputTarget.Value,
+                            expectedSafetyEpoch: epochBefore,
+                            isGlobalThrottleActive: globalThrottled);
+                        if (changed && appliedLim > prevLim)
+                        {
+                            lock (poolLock)
+                            {
+                                int toAdd = controller.ComputeWorkersToSpawn(remSnapshot);
+                                if (toAdd > 0) SpawnAdditionalLocked(toAdd, isReplacement: false, initialBatch: false);
+                            }
+                            onRampUp?.Invoke(appliedLim);
+                        }
+                    }
+                }
+                finally
+                {
+                    Interlocked.Exchange(ref throughputEvalBusy, 0);
+                }
+            }
+            else if (allowLegacySuccessRamp)
+            {
+                var (increased, newLim) = controller.RecordSuccess();
+                if (increased)
+                {
+                    lock (poolLock)
+                    {
+                        int toAdd = controller.ComputeWorkersToSpawn(remSnapshot);
+                        if (toAdd > 0) SpawnAdditionalLocked(toAdd, isReplacement: false, initialBatch: false);
+                    }
+                    onRampUp?.Invoke(newLim);
+                }
+            }
+        }
+
+        if (runtimeCounters != null && controller != null && onJobCompletedEvaluateThroughput != null)
+        {
+            runtimeCounters.SetThroughputEvalTrigger(() => TryEvaluateAndApplyThroughput(allowLegacySuccessRamp: false));
+        }
 
         int SpawnAdditionalLocked(int count, bool isReplacement, bool initialBatch)
         {
@@ -846,7 +991,19 @@ public sealed class AutoTurboConcurrencyController
                     return;
                 }
 
-                var connectRes = await connectWorkerAsync(wid, initialBatch, ct);
+                runtimeCounters?.IncrementConnecting();
+                var connectSw = System.Diagnostics.Stopwatch.StartNew();
+                WorkerConnectResult<TClient> connectRes;
+                try
+                {
+                    connectRes = await connectWorkerAsync(wid, initialBatch, ct);
+                }
+                finally
+                {
+                    connectSw.Stop();
+                    runtimeCounters?.DecrementConnecting();
+                    if (connectSw.Elapsed > TimeSpan.Zero) onWorkerConnectDuration?.Invoke(connectSw.Elapsed);
+                }
                 if (!connectRes.IsSucceeded || connectRes.Client == null)
                 {
                     // 念のため失敗結果にクライアントが乗っていた場合も安全解放してから枠を返す
@@ -899,6 +1056,7 @@ public sealed class AutoTurboConcurrencyController
                 controller?.MarkWorkerConnected(wid);
                 Interlocked.Increment(ref everConnectedWorkers);
                 countedActive = true;
+                runtimeCounters?.IncrementActive();
                 int nowAct = Interlocked.Increment(ref currentActive);
                 int prevMax;
                 do
@@ -968,34 +1126,7 @@ public sealed class AutoTurboConcurrencyController
 
                     if (jobRes.CompletedForRampUp && controller != null)
                     {
-                        int remSnapshot = Volatile.Read(ref remainingJobs);
-                        int? throughputTarget = onJobCompletedEvaluateThroughput?.Invoke(controller.CurrentLimit, controller.ActiveWorkerCount, remSnapshot);
-                        if (throughputTarget.HasValue)
-                        {
-                            var (changed, prevLim, appliedLim) = controller.TryApplyThroughputAdjustment(throughputTarget.Value);
-                            if (changed && appliedLim > prevLim)
-                            {
-                                lock (poolLock)
-                                {
-                                    int toAdd = controller.ComputeWorkersToSpawn(remSnapshot);
-                                    if (toAdd > 0) SpawnAdditionalLocked(toAdd, isReplacement: false, initialBatch: false);
-                                }
-                                onRampUp?.Invoke(appliedLim);
-                            }
-                        }
-                        else if (onJobCompletedEvaluateThroughput == null)
-                        {
-                            var (increased, newLim) = controller.RecordSuccess();
-                            if (increased)
-                            {
-                                lock (poolLock)
-                                {
-                                    int toAdd = controller.ComputeWorkersToSpawn(remSnapshot);
-                                    if (toAdd > 0) SpawnAdditionalLocked(toAdd, isReplacement: false, initialBatch: false);
-                                }
-                                onRampUp?.Invoke(newLim);
-                            }
-                        }
+                        TryEvaluateAndApplyThroughput(allowLegacySuccessRamp: true);
                     }
                 }
             }
@@ -1011,7 +1142,11 @@ public sealed class AutoTurboConcurrencyController
             {
                 // P2-01 & P2-03 (v1.5.3): クライアントの切断・解放が完全に終わるまで接続枠 (MarkWorkerExited) を解放しない
                 await clientSlot.DisposeCurrentAsync(CancellationToken.None);
-                if (countedActive) Interlocked.Decrement(ref currentActive);
+                if (countedActive)
+                {
+                    Interlocked.Decrement(ref currentActive);
+                    runtimeCounters?.DecrementActive();
+                }
                 controller?.MarkWorkerExited(wid);
             }
         }
@@ -1074,6 +1209,7 @@ public sealed class AutoTurboConcurrencyController
             }
         }
 
+        runtimeCounters?.SetThroughputEvalTrigger(null);
         bool finalAuthFailed = Volatile.Read(ref authFailedFlag) != 0;
         bool finalSecRejected = Volatile.Read(ref securityRejectedFlag) != 0;
         var finalUnexpected = unexpectedExceptions.ToList();
