@@ -14259,7 +14259,8 @@ public class FtpTransferEngine : IAsyncDisposable
         {
             backupPerfMonitor.RecordThrottleHit();
             if (severity == ConcurrencyErrorSeverity.None) return;
-            backupPerfMonitor.ResetPerformanceWindowBaseline(backupPoolCounters.ProcessingWorkers);
+            var (bkThSeq, bkThProc) = backupPoolCounters.CaptureProcessingSnapshot();
+            backupPerfMonitor.ResetPerformanceWindowBaseline(bkThProc, bkThSeq);
             backupCompTracker.NotifyNonEvaluatedWindowReset();
             if (backupTurbo == null) return;
             int liveCount = backupPoolCounters.ProcessingWorkers > 0 ? backupPoolCounters.ProcessingWorkers : (backupPoolCounters.ActiveWorkers > 0 ? backupPoolCounters.ActiveWorkers : backupTurbo.CurrentLimit);
@@ -14419,7 +14420,6 @@ public class FtpTransferEngine : IAsyncDisposable
                                     {
                                         Interlocked.Add(ref totalBytes, delta);
                                         backupPerfMonitor.RecordBytesProgress(delta);
-                                        backupPerfMonitor.RecordActiveWorkersSample(backupPoolCounters.ProcessingWorkers);
                                         if (backupTurbo == null || backupThroughputOptimizer != null)
                                         {
                                             long nowT = DateTime.UtcNow.Ticks;
@@ -14522,7 +14522,8 @@ public class FtpTransferEngine : IAsyncDisposable
                             backupPoolCounters.MarkReconnecting(workerIdx, isReconnecting);
                             if (backupTurbo == null)
                             {
-                                backupPerfMonitor.ResetPerformanceWindowBaseline(backupPoolCounters.ProcessingWorkers);
+                                var (bkRecSeq, bkRecProc) = backupPoolCounters.CaptureProcessingSnapshot();
+                                backupPerfMonitor.ResetPerformanceWindowBaseline(bkRecProc, bkRecSeq);
                                 backupCompTracker.NotifyNonEvaluatedWindowReset();
                                 return;
                             }
@@ -14583,7 +14584,6 @@ public class FtpTransferEngine : IAsyncDisposable
                             if (remBkBytes > 0) Interlocked.Add(ref totalBytes, remBkBytes);
                             Interlocked.Increment(ref backedUpCount);
                             backupPerfMonitor.RecordFileCompleted(backedBytes, alreadyRep);
-                            backupPerfMonitor.RecordActiveWorkersSample(backupPoolCounters.ProcessingWorkers);
                         }
                         else
                         {
@@ -14669,7 +14669,10 @@ public class FtpTransferEngine : IAsyncDisposable
                         backupCompTracker.NotifyNonEvaluatedWindowReset();
                     }
                     long bkCompEpochNow = backupCompTracker.CompressionEpoch;
-                    if (!backupPerfMonitor.TryConsumeAtomicPerformanceWindow(backupThroughputOptimizer.WindowDuration, procWorkers, forceResetOnly: inStab, out var atomicWin, expectedCompressionEpoch: bkCompEpochNow))
+                    var (bkProcSeqNow, bkProcSnapNow) = backupPoolCounters.CaptureProcessingSnapshot();
+                    if (!backupPerfMonitor.TryConsumeAtomicPerformanceWindow(
+                        backupThroughputOptimizer.WindowDuration, bkProcSnapNow, forceResetOnly: inStab, out var atomicWin,
+                        expectedCompressionEpoch: bkCompEpochNow, expectedProcessingSequence: bkProcSeqNow))
                     {
                         return null;
                     }
@@ -14677,6 +14680,7 @@ public class FtpTransferEngine : IAsyncDisposable
                         atomicWin, curLimit, backupTurbo.EffectiveCeiling, backupTurbo.HasLearnedCap, remJobs);
                     bool IsBkContextConsistent() =>
                         atomicWin.HasConsistentCompressionEpoch &&
+                        atomicWin.HasConsistentWorkerHistory &&
                         !backupCompTracker.IsTransitioningCompression &&
                         backupCompTracker.CompressionEpoch == proposal.CompressionEpochAtProposal &&
                         backupThroughputOptimizer.CompressionEpoch == proposal.CompressionEpochAtProposal;
@@ -14685,7 +14689,9 @@ public class FtpTransferEngine : IAsyncDisposable
                         HasAdjustmentRequest: proposal.Action != AutoTurboSpeedAction.None,
                         RequestedTargetWorkers: proposal.ProposedTargetWorkers,
                         RequiresLimitChange: proposal.RequiresLimitChange,
-                        OnSafetyOutcome: (approved, appliedLim) =>
+                        OnSafetyOutcome: null,
+                        IsContextStillValid: IsBkContextConsistent,
+                        OnSafetyOutcomeWithCommitResult: (approved, appliedLim) =>
                         {
                             var finalDec = backupThroughputOptimizer.CommitProposalOutcome(
                                 proposal, approved, appliedLim,
@@ -14697,7 +14703,8 @@ public class FtpTransferEngine : IAsyncDisposable
                                 log($"[バックアップ]{finalDec.LogMessage}");
                             }
                             bool staleProposalRejected = proposal.Action != AutoTurboSpeedAction.None && finalDec.Action == AutoTurboSpeedAction.None;
-                            if (!staleProposalRejected && IsBkContextConsistent() &&
+                            bool committed = approved && !staleProposalRejected;
+                            if (committed && IsBkContextConsistent() &&
                                 atomicWin.DurationSec > 0.1 && (atomicWin.DeltaBytes > 0 || atomicWin.DeltaFiles > 0))
                             {
                                 double bkWinMBps = atomicWin.DeltaBytes / (1024.0 * 1024.0) / atomicWin.DurationSec;
@@ -14722,8 +14729,8 @@ public class FtpTransferEngine : IAsyncDisposable
                             {
                                 backupCompTracker.NotifyNonEvaluatedWindowReset();
                             }
-                        },
-                        IsContextStillValid: IsBkContextConsistent);
+                            return committed;
+                        });
                 }
                 : null,
             onEvaluateManualCompressionWithRemaining: (backupTurbo == null)
@@ -14731,15 +14738,18 @@ public class FtpTransferEngine : IAsyncDisposable
                 {
                     bool bkTrans = backupCompTracker.IsTransitioningCompression;
                     long bkCompEpochNow = backupCompTracker.CompressionEpoch;
+                    var (bkProcSeqNow, bkProcSnapNow) = backupPoolCounters.CaptureProcessingSnapshot();
                     if (bkTrans)
                     {
                         backupCompTracker.NotifyNonEvaluatedWindowReset();
                     }
-                    if (!backupPerfMonitor.TryConsumeAtomicPerformanceWindow(TimeSpan.FromSeconds(5.0), procWorkers, forceResetOnly: bkTrans, out var manWin, expectedCompressionEpoch: bkCompEpochNow))
+                    if (!backupPerfMonitor.TryConsumeAtomicPerformanceWindow(
+                        TimeSpan.FromSeconds(5.0), bkProcSnapNow, forceResetOnly: bkTrans, out var manWin,
+                        expectedCompressionEpoch: bkCompEpochNow, expectedProcessingSequence: bkProcSeqNow))
                     {
                         return;
                     }
-                    bool epochConsistent = manWin.HasConsistentCompressionEpoch && manWin.EndCompressionEpoch == backupCompTracker.CompressionEpoch && !backupCompTracker.IsTransitioningCompression;
+                    bool epochConsistent = manWin.HasConsistentCompressionEpoch && manWin.HasConsistentWorkerHistory && manWin.EndCompressionEpoch == backupCompTracker.CompressionEpoch && !backupCompTracker.IsTransitioningCompression;
                     if (epochConsistent && manWin.DurationSec > 0.1 && (manWin.DeltaBytes > 0 || manWin.DeltaFiles > 0))
                     {
                         double bkWinMBps = manWin.DeltaBytes / (1024.0 * 1024.0) / manWin.DurationSec;
@@ -18503,7 +18513,8 @@ public class FtpTransferEngine : IAsyncDisposable
         {
             perfMonitor.RecordThrottleHit();
             if (severity == ConcurrencyErrorSeverity.None) return;
-            perfMonitor.ResetPerformanceWindowBaseline(poolCounters.ProcessingWorkers);
+            var (txThSeq, txThProc) = poolCounters.CaptureProcessingSnapshot();
+            perfMonitor.ResetPerformanceWindowBaseline(txThProc, txThSeq);
             compTracker.NotifyNonEvaluatedWindowReset();
             if (turboController == null) return;
             int liveCount = poolCounters.ProcessingWorkers > 0 ? poolCounters.ProcessingWorkers : (poolCounters.ActiveWorkers > 0 ? poolCounters.ActiveWorkers : turboController.CurrentLimit);
@@ -19143,7 +19154,8 @@ public class FtpTransferEngine : IAsyncDisposable
                             poolCounters.MarkReconnecting(workerIdx, isReconnecting);
                             if (turboController == null)
                             {
-                                perfMonitor.ResetPerformanceWindowBaseline(poolCounters.ProcessingWorkers);
+                                var (txRecSeq, txRecProc) = poolCounters.CaptureProcessingSnapshot();
+                                perfMonitor.ResetPerformanceWindowBaseline(txRecProc, txRecSeq);
                                 compTracker.NotifyNonEvaluatedWindowReset();
                                 return;
                             }
@@ -19305,7 +19317,10 @@ public class FtpTransferEngine : IAsyncDisposable
                         compTracker.NotifyNonEvaluatedWindowReset();
                     }
                     long txCompEpochNow = compTracker.CompressionEpoch;
-                    if (!perfMonitor.TryConsumeAtomicPerformanceWindow(throughputOptimizer.WindowDuration, procWorkers, forceResetOnly: inStab, out var atomicWin, expectedCompressionEpoch: txCompEpochNow))
+                    var (txProcSeqNow, txProcSnapNow) = poolCounters.CaptureProcessingSnapshot();
+                    if (!perfMonitor.TryConsumeAtomicPerformanceWindow(
+                        throughputOptimizer.WindowDuration, txProcSnapNow, forceResetOnly: inStab, out var atomicWin,
+                        expectedCompressionEpoch: txCompEpochNow, expectedProcessingSequence: txProcSeqNow))
                     {
                         return null;
                     }
@@ -19313,6 +19328,7 @@ public class FtpTransferEngine : IAsyncDisposable
                         atomicWin, curLimit, turboController.EffectiveCeiling, turboController.HasLearnedCap, remJobs);
                     bool IsTxContextConsistent() =>
                         atomicWin.HasConsistentCompressionEpoch &&
+                        atomicWin.HasConsistentWorkerHistory &&
                         !compTracker.IsTransitioningCompression &&
                         compTracker.CompressionEpoch == proposal.CompressionEpochAtProposal &&
                         throughputOptimizer.CompressionEpoch == proposal.CompressionEpochAtProposal;
@@ -19321,7 +19337,9 @@ public class FtpTransferEngine : IAsyncDisposable
                         HasAdjustmentRequest: proposal.Action != AutoTurboSpeedAction.None,
                         RequestedTargetWorkers: proposal.ProposedTargetWorkers,
                         RequiresLimitChange: proposal.RequiresLimitChange,
-                        OnSafetyOutcome: (approved, appliedLim) =>
+                        OnSafetyOutcome: null,
+                        IsContextStillValid: IsTxContextConsistent,
+                        OnSafetyOutcomeWithCommitResult: (approved, appliedLim) =>
                         {
                             var finalDec = throughputOptimizer.CommitProposalOutcome(
                                 proposal, approved, appliedLim,
@@ -19340,7 +19358,8 @@ public class FtpTransferEngine : IAsyncDisposable
                                 AutoTurboStatusChanged?.Invoke(LocalizationManager.T(badgeKey, finalDec.TargetWorkers));
                             }
                             bool staleProposalRejected = proposal.Action != AutoTurboSpeedAction.None && finalDec.Action == AutoTurboSpeedAction.None;
-                            if (!staleProposalRejected && IsTxContextConsistent() &&
+                            bool committed = approved && !staleProposalRejected;
+                            if (committed && IsTxContextConsistent() &&
                                 atomicWin.DurationSec > 0.1 && (atomicWin.DeltaBytes > 0 || atomicWin.DeltaFiles > 0))
                             {
                                 double winMBps = atomicWin.DeltaBytes / (1024.0 * 1024.0) / atomicWin.DurationSec;
@@ -19365,8 +19384,8 @@ public class FtpTransferEngine : IAsyncDisposable
                             {
                                 compTracker.NotifyNonEvaluatedWindowReset();
                             }
-                        },
-                        IsContextStillValid: IsTxContextConsistent);
+                            return committed;
+                        });
                 }
                 : null,
             onEvaluateManualCompressionWithRemaining: (turboController == null)
@@ -19374,15 +19393,18 @@ public class FtpTransferEngine : IAsyncDisposable
                 {
                     bool txTrans = compTracker.IsTransitioningCompression;
                     long txCompEpochNow = compTracker.CompressionEpoch;
+                    var (txProcSeqNow, txProcSnapNow) = poolCounters.CaptureProcessingSnapshot();
                     if (txTrans)
                     {
                         compTracker.NotifyNonEvaluatedWindowReset();
                     }
-                    if (!perfMonitor.TryConsumeAtomicPerformanceWindow(TimeSpan.FromSeconds(5.0), procWorkers, forceResetOnly: txTrans, out var manWin, expectedCompressionEpoch: txCompEpochNow))
+                    if (!perfMonitor.TryConsumeAtomicPerformanceWindow(
+                        TimeSpan.FromSeconds(5.0), txProcSnapNow, forceResetOnly: txTrans, out var manWin,
+                        expectedCompressionEpoch: txCompEpochNow, expectedProcessingSequence: txProcSeqNow))
                     {
                         return;
                     }
-                    bool epochConsistent = manWin.HasConsistentCompressionEpoch && manWin.EndCompressionEpoch == compTracker.CompressionEpoch && !compTracker.IsTransitioningCompression;
+                    bool epochConsistent = manWin.HasConsistentCompressionEpoch && manWin.HasConsistentWorkerHistory && manWin.EndCompressionEpoch == compTracker.CompressionEpoch && !compTracker.IsTransitioningCompression;
                     if (epochConsistent && manWin.DurationSec > 0.1 && (manWin.DeltaBytes > 0 || manWin.DeltaFiles > 0))
                     {
                         double winMBps = manWin.DeltaBytes / (1024.0 * 1024.0) / manWin.DurationSec;

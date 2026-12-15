@@ -1,3 +1,15 @@
+## [v1.7.8] - 2026-12-16 (v1.7.7 徹底レビュー P2 全 2 件の限定・完全修正: 時系列ワーカー稼働履歴の順序復元＆欠番ウィンドウ除外・最終確定棄却結果のワーカープール還流と即時ロールバック)
+
+### Fixed & Hardened (P2: 全 2 件完了 — 新機能追加なし・UI 変更なし・大規模リファクタリングなし)
+- **【P2-01】通知順序逆転時のワーカー稼働履歴消失を根絶し、欠番・未到着ウィンドウを確実に除外 (`TransferPerformanceMonitor.cs`, `TransferPerformanceEngine.cs`, `FtpTransferEngine.cs`, `PlatformServicesTests.cs`)**:
+  - `TransferPerformanceMonitor` で最新状態 (`_latestProcessingWorkers`) とウィンドウ内時系列イベント履歴 (`_windowProcessingEvents`) を分離管理。同一ウィンドウ内で順序逆転到着したイベント（例: `seq=1 (0s, 12w)` → `seq=3 (2s, 12w)` → `seq=2 (1s, 4w)`）を破棄せずシーケンス順へ復元し、真の最小値 `4`・時間加重平均 `10.0`・終了時 `12` を正確に算出。
+  - シーケンス欠番（例: `seq=2` 未到着）や `WorkerPoolRuntimeCounters.CaptureProcessingSnapshot()` との未到着差分があるウィンドウは `AtomicPerformanceWindowSnapshot.HasConsistentWorkerHistory = false` として Auto-Turbo 2.0 および Auto-Compression の双方の評価・学習から確実に除外。
+  - シーケンス通知稼働中のポーリング由来非シーケンス更新による履歴汚染を遮断し、既存テストの期待値も真の計算値（最小 4・平均 10.0）へ是正。
+- **【P2-02】オプティマイザー最終確定処理 (`CommitProposalOutcome`) で提案が棄却された場合もワーカープール側で即座にロールバック (`TransferPerformanceEngine.cs`, `FtpTransferEngine.cs`)**:
+  - `ManagedThroughputProposal` へ確定結果を返す `OnSafetyOutcomeWithCommitResult` を追加し、通常転送・事前バックアップ双方の `CommitProposalOutcome()` 棄却結果を `RunManagedWorkerPoolWithSlotAsync()` へ還流。
+  - 最終確定で棄却された場合は緊急安全減速 (`SafetyEpoch`) を上書きしない条件で `_currentLimit`・`_peakLimitReached`・`_lastAdjustUtc` を即座にロールバックし、`onRampUp` 通知も確定成功後のみ実行するよう統一。
+- **【決定論的回帰テスト拡充】順序逆転時の正確な時系列復元（最小 4・平均 10.0）検証への是正に加え、シーケンス欠番＆未到着通知のウィンドウ無効化・最終確定処理内での棄却時ロールバック＆ピーク復元・確定棄却と緊急安全減速の同時競合保護の 3 件の `[Fact]` テストを追加（計 728 実行ケース：3 OS Core 691 ケース ＋ Windows 37 ケース）**。
+
 ## [v1.7.7] - 2026-12-15 (v1.7.6 徹底レビュー P2 全 3 件＋追加確認事項の完全修正: ワーカー追加中・確定直前の並列上限＆ピーク並列数ロールバック完全化・単調増加シーケンス＆実変化時刻付きワーカー数通知・未計測と実測 0 の厳密分離による最小値集計精度向上・圧縮評価ロック内での圧縮世代再検証)
 
 ### Fixed & Hardened (P2: 全 3 件完了 ＋ 追加確認事項対応 — 新機能追加なし・UI 変更なし)

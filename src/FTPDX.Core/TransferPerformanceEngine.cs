@@ -154,7 +154,8 @@ public sealed record ManagedThroughputProposal(
     int RequestedTargetWorkers,
     bool RequiresLimitChange,
     Action<bool, int>? OnSafetyOutcome,
-    Func<bool>? IsContextStillValid = null);
+    Func<bool>? IsContextStillValid = null,
+    Func<bool, int, bool>? OnSafetyOutcomeWithCommitResult = null);
 
 /// <summary>
 /// P2-06 (v1.6.2) / P2-03 (v1.6.3): 手動並列・Auto-Turbo 双方でワーカーの厳密な状態別人数を追跡するランタイムカウンター。
@@ -221,6 +222,18 @@ public sealed class WorkerPoolRuntimeCounters
     public int SlotHoldingWorkers { get { lock (_sync) return _connectingIds.Count + _activeHealthyIds.Count + _reconnectingIds.Count + _disconnectingIds.Count; } }
     public int MaxConcurrentActive { get { lock (_sync) return _maxConcurrentActive; } }
     public int MaxConcurrentProcessing { get { lock (_sync) return _maxConcurrentProcessing; } }
+
+    /// <summary>
+    /// P2-01 (v1.7.8): 現在のシーケンス番号と実処理ワーカー数を単一ロック内で原子スナップショット取得する。
+    /// 性能モニターのウィンドウ確定時に未到着通知の有無を厳密検証するために使用する。
+    /// </summary>
+    public (long Sequence, int ProcessingWorkers) CaptureProcessingSnapshot()
+    {
+        lock (_sync)
+        {
+            return (_processingChangeSequence, CountProcessingUnlocked());
+        }
+    }
 
     internal void MarkConnecting(int wid)
     {
@@ -1186,21 +1199,31 @@ public sealed class AutoTurboConcurrencyController
                     var proposal = onEvaluateThroughputProposal(controller.CurrentLimit, procNow, remSnapshot);
                     if (proposal != null)
                     {
+                        bool InvokeOutcome(bool approvedArg, int limitArg)
+                        {
+                            if (proposal.OnSafetyOutcomeWithCommitResult != null)
+                            {
+                                return proposal.OnSafetyOutcomeWithCommitResult(approvedArg, limitArg);
+                            }
+                            proposal.OnSafetyOutcome?.Invoke(approvedArg, limitArg);
+                            return approvedArg;
+                        }
+
                         bool contextStillValid = proposal.IsContextStillValid?.Invoke() ?? true;
                         if (!proposal.HasAdjustmentRequest)
                         {
                             bool stillSafe = controller.SafetyEpoch == epochBefore && contextStillValid;
-                            proposal.OnSafetyOutcome?.Invoke(stillSafe, controller.CurrentLimit);
+                            InvokeOutcome(stillSafe, controller.CurrentLimit);
                         }
                         else if (!proposal.RequiresLimitChange)
                         {
                             bool globalThrottled = isGlobalThrottleActive?.Invoke() == true;
                             bool stillSafe = controller.SafetyEpoch == epochBefore && !globalThrottled && contextStillValid;
-                            proposal.OnSafetyOutcome?.Invoke(stillSafe, controller.CurrentLimit);
+                            InvokeOutcome(stillSafe, controller.CurrentLimit);
                         }
                         else if (!contextStillValid)
                         {
-                            proposal.OnSafetyOutcome?.Invoke(false, controller.CurrentLimit);
+                            InvokeOutcome(false, controller.CurrentLimit);
                         }
                         else
                         {
@@ -1215,6 +1238,7 @@ public sealed class AutoTurboConcurrencyController
                             int appliedLim = applyTok.AppliedLimit;
                             long appliedEpoch = applyTok.AppliedSafetyEpoch;
                             bool rolledBack = false;
+                            bool spawned = false;
 
                             void RollbackIfStaleAndNoUrgentBackoff()
                             {
@@ -1237,7 +1261,6 @@ public sealed class AutoTurboConcurrencyController
 
                             if (stillConsistent && appliedLim > prevLim)
                             {
-                                bool spawned = false;
                                 lock (poolLock)
                                 {
                                     bool contextInsideLock = proposal.IsContextStillValid?.Invoke() ?? true;
@@ -1249,7 +1272,6 @@ public sealed class AutoTurboConcurrencyController
                                             SpawnAdditionalLocked(toAdd, isReplacement: false, initialBatch: false);
                                             spawned = true;
                                         }
-                                        // P2-01 (v1.7.7): ワーカー追加処理中に圧縮世代が変化した場合も即座にロールバック（余剰ワーカーは安全縮退）
                                         if (!(proposal.IsContextStillValid?.Invoke() ?? true))
                                         {
                                             RollbackIfStaleAndNoUrgentBackoff();
@@ -1268,20 +1290,26 @@ public sealed class AutoTurboConcurrencyController
                                     RollbackIfStaleAndNoUrgentBackoff();
                                 }
                                 stillConsistent = stillConsistent && contextAfterSpawn && controller.IsSafetyStateStillMatching(appliedEpoch, appliedLim);
-                                if (stillConsistent && spawned)
-                                {
-                                    onRampUp?.Invoke(appliedLim);
-                                }
                             }
 
-                            // P2-01 (v1.7.7): 最終確定直前（減速・加速双方）でも圧縮世代変化時は必ずロールバックしてから提案棄却
                             bool contextBeforeCommit = proposal.IsContextStillValid?.Invoke() ?? true;
                             if (!contextBeforeCommit)
                             {
                                 RollbackIfStaleAndNoUrgentBackoff();
                             }
                             stillConsistent = stillConsistent && contextBeforeCommit && controller.IsSafetyStateStillMatching(appliedEpoch, appliedLim);
-                            proposal.OnSafetyOutcome?.Invoke(stillConsistent, stillConsistent ? appliedLim : controller.CurrentLimit);
+
+                            // P2-02 (v1.7.8): オプティマイザー内部の最終確定結果 (committed) を受け取り、
+                            // 最終確定処理で提案が棄却された場合も即座に並列上限・ピーク値を安全ロールバックする
+                            bool committed = InvokeOutcome(stillConsistent, stillConsistent ? appliedLim : controller.CurrentLimit);
+                            if (changed && (!stillConsistent || !committed))
+                            {
+                                RollbackIfStaleAndNoUrgentBackoff();
+                            }
+                            else if (stillConsistent && committed && spawned)
+                            {
+                                onRampUp?.Invoke(appliedLim);
+                            }
                         }
                     }
                 }

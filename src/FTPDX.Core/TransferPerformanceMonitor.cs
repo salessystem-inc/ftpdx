@@ -115,7 +115,8 @@ public sealed record AtomicPerformanceWindowSnapshot(
     int CompletedFilesInWindow,
     int InFlightJobCount,
     long StartCompressionEpoch = 0,
-    long EndCompressionEpoch = 0)
+    long EndCompressionEpoch = 0,
+    bool HasConsistentWorkerHistory = true)
 {
     public bool HasConsistentCompressionEpoch => StartCompressionEpoch == EndCompressionEpoch;
 }
@@ -552,22 +553,24 @@ public sealed class TransferPerformanceMonitor
     };
     private int _inFlightJobCount;
 
-    // P2-01 & P2-02 (v1.6.4): 単一ロック管理の原子的評価ウィンドウ＋時間加重実処理ワーカー数積分
+    private readonly record struct ProcessingWorkerHistoryEvent(long Sequence, double ElapsedSec, int Workers);
+
+    // P2-01 & P2-02 (v1.6.4) / P2-01 (v1.7.8):
+    // 単一ロック管理の原子的評価ウィンドウ＋シーケンス順の時系列ワーカー稼働履歴再生エンジン
     private bool _atomicWindowInitialized;
     private double _atomicWindowStartSec;
     private long _atomicWindowStartBytes;
     private int _atomicWindowStartFiles;
-    private double _windowLastProcTimestampSec;
-    private int _windowCurrentProcWorkers;
-    private double _windowProcWeightedSum;
-    private double _windowProcWeightedDurationSec;
-    private int _windowMinActiveWorkers = int.MaxValue;
-    private int _windowMaxActiveWorkers;
-    private long _windowActiveSampleSum;
-    private int _windowActiveSampleCount;
+    private readonly List<ProcessingWorkerHistoryEvent> _windowProcessingEvents = new();
+    private readonly HashSet<long> _windowSeenProcessingSeqs = new();
     private int _windowCompletedFiles;
-    private bool _windowHasObservedProcessingWorkers;
-    private long _lastProcessingEventSeq;
+    private bool _windowHasStartWorkers;
+    private int _windowStartWorkers;
+    private long _windowStartProcessingSeq;
+    private bool _windowSawLatePastEvent;
+    private long _latestProcessingSeq;
+    private int _latestProcessingWorkers;
+    private bool _hasLatestProcessingWorkers;
     private long _currentCompressionEpoch;
     private long _windowStartCompressionEpoch;
 
@@ -632,7 +635,7 @@ public sealed class TransferPerformanceMonitor
         }
 
         double initSec = Math.Max(0.0, _elapsedProvider().TotalSeconds);
-        _windowLastProcTimestampSec = initSec;
+        _atomicWindowStartSec = initSec;
         _ring.Enqueue(new WindowPoint(initSec, 0, 0));
         SampleProcessMemorySafe();
     }
@@ -847,35 +850,6 @@ public sealed class TransferPerformanceMonitor
         }
     }
 
-    private void IntegrateProcessingWorkersUnlocked(double nowSec, int newProcessingWorkers)
-    {
-        int clamped = Math.Max(0, newProcessingWorkers);
-        double effectiveSec = Math.Max(_windowLastProcTimestampSec, Math.Max(0.0, nowSec));
-        if (effectiveSec > _windowLastProcTimestampSec)
-        {
-            double dt = effectiveSec - _windowLastProcTimestampSec;
-            _windowProcWeightedSum += _windowCurrentProcWorkers * dt;
-            _windowProcWeightedDurationSec += dt;
-            _windowLastProcTimestampSec = effectiveSec;
-        }
-        _windowCurrentProcWorkers = clamped;
-        // P2-03 (v1.7.7): 未計測状態 (!_windowHasObservedProcessingWorkers) と実測 0 を明確に区別し、
-        // 実測ワーカー数 0 も最小値集計へ正確に反映する（一時停止・立ち上げ途中・終了途中の誤定常化を防止）
-        if (!_windowHasObservedProcessingWorkers)
-        {
-            _windowHasObservedProcessingWorkers = true;
-            _windowMinActiveWorkers = clamped;
-            _windowMaxActiveWorkers = clamped;
-        }
-        else
-        {
-            if (clamped < _windowMinActiveWorkers) _windowMinActiveWorkers = clamped;
-            if (clamped > _windowMaxActiveWorkers) _windowMaxActiveWorkers = clamped;
-        }
-        _windowActiveSampleSum += clamped;
-        _windowActiveSampleCount++;
-    }
-
     private void UpdatePeakActiveWorkersAtomic(int safe)
     {
         if (safe <= 0) return;
@@ -888,33 +862,61 @@ public sealed class TransferPerformanceMonitor
     }
 
     /// <summary>
-    /// P2-02 (v1.7.7): WorkerPoolRuntimeCounters のロック内で採番された単調増加シーケンス番号および
-    /// 実際の状態変化時刻を用いて実処理ワーカー数を記録する。
-    /// 並行スレッド間の通知順序逆転 (sequence &lt;= _lastProcessingEventSeq) を確実に拒否し、
-    /// 時間加重平均・最大・最小・終了時点の実稼働数を正確に保護する。
+    /// P2-01 (v1.7.8): 最新状態の管理と時系列ワーカー稼働履歴を分離する。
+    /// ・最新状態 (_latestProcessingWorkers) は sequence &gt; _latestProcessingSeq のときのみ更新（古い通知による上書きゼロ）。
+    /// ・現在ウィンドウ内の順序逆転到着 (例: seq=1, seq=3 の後に seq=2 が到着) は破棄せず履歴バッファへ保持し、
+    ///   ウィンドウ確定時にシーケンス順へソートして真の最小値・最大値・時間加重平均を正確に再現する。
+    /// ・すでに確定済みウィンドウの過去シーケンス (sequence &lt;= _windowStartProcessingSeq) が現在ウィンドウ内時刻で遅延到着した場合は
+    ///   保守的に _windowSawLatePastEvent を立てて当該ウィンドウを評価・学習から除外する。
     /// </summary>
     public bool RecordProcessingWorkersChangedSequenced(long sequence, double observedElapsedSec, int processingWorkers)
     {
         int safe = Math.Max(0, processingWorkers);
-        double fallbackNowSec = observedElapsedSec >= 0.0 ? observedElapsedSec : Math.Max(0.0, _elapsedProvider().TotalSeconds);
+        double eventSec = observedElapsedSec >= 0.0 ? observedElapsedSec : Math.Max(0.0, _elapsedProvider().TotalSeconds);
         lock (_sync)
         {
+            UpdatePeakActiveWorkersAtomic(safe);
             if (sequence > 0)
             {
-                if (sequence <= _lastProcessingEventSeq)
+                if (sequence > _latestProcessingSeq)
+                {
+                    _latestProcessingSeq = sequence;
+                    _latestProcessingWorkers = safe;
+                    _hasLatestProcessingWorkers = true;
+                }
+
+                if (sequence <= _windowStartProcessingSeq)
+                {
+                    if (_atomicWindowInitialized && eventSec > _atomicWindowStartSec)
+                    {
+                        _windowSawLatePastEvent = true;
+                    }
+                    return false;
+                }
+
+                if (!_windowSeenProcessingSeqs.Add(sequence))
                 {
                     return false;
                 }
-                _lastProcessingEventSeq = sequence;
+
+                _windowProcessingEvents.Add(new ProcessingWorkerHistoryEvent(sequence, eventSec, safe));
+                return true;
             }
-            UpdatePeakActiveWorkersAtomic(safe);
-            IntegrateProcessingWorkersUnlocked(fallbackNowSec, safe);
+
+            // 非シーケンス呼び出し互換（シーケンスイベント未稼働時のみ履歴追加）
+            if (_latestProcessingSeq == 0)
+            {
+                _latestProcessingWorkers = safe;
+                _hasLatestProcessingWorkers = true;
+                _windowProcessingEvents.Add(new ProcessingWorkerHistoryEvent(0, eventSec, safe));
+            }
             return true;
         }
     }
 
     /// <summary>
-    /// P2-02 (v1.6.4): 実処理中ワーカー数の変化を時間加重積分へ反映する。
+    /// P2-02 (v1.6.4) / P2-01 (v1.7.8): 実処理中ワーカー数の変化を記録する。
+    /// シーケンス付き通知が稼働中の場合はポーリング由来の非シーケンス値で時系列履歴を汚染しない。
     /// </summary>
     public void RecordProcessingWorkersChanged(int processingWorkers)
     {
@@ -923,14 +925,143 @@ public sealed class TransferPerformanceMonitor
         double nowSec = Math.Max(0.0, _elapsedProvider().TotalSeconds);
         lock (_sync)
         {
-            IntegrateProcessingWorkersUnlocked(nowSec, safe);
+            if (_latestProcessingSeq > 0) return;
+            _latestProcessingWorkers = safe;
+            _hasLatestProcessingWorkers = true;
+            _windowProcessingEvents.Add(new ProcessingWorkerHistoryEvent(0, nowSec, safe));
         }
     }
 
     public void RecordActiveWorkersSample(int activeWorkers)
         => RecordProcessingWorkersChanged(activeWorkers);
 
-    private void ResetWindowStateUnlocked(double nowSec, long nowBytes, int nowFiles, int? currentProcessingWorkers)
+    private void ReplayWindowProcessingHistoryUnlocked(
+        double windowStartSec,
+        double windowEndSec,
+        int fallbackCurrentWorkers,
+        long? expectedProcessingSequence,
+        out int minProc,
+        out int maxProc,
+        out int endProc,
+        out double twAvgProc,
+        out int sampleCount,
+        out bool hasConsistentHistory,
+        out long maxSeqInWindow)
+    {
+        hasConsistentHistory = !_windowSawLatePastEvent;
+        maxSeqInWindow = _windowStartProcessingSeq;
+
+        var events = _windowProcessingEvents.Count > 1
+            ? new List<ProcessingWorkerHistoryEvent>(_windowProcessingEvents)
+            : _windowProcessingEvents;
+        if (_windowProcessingEvents.Count > 1)
+        {
+            events.Sort((a, b) =>
+            {
+                if (a.Sequence > 0 && b.Sequence > 0)
+                {
+                    int c = a.Sequence.CompareTo(b.Sequence);
+                    if (c != 0) return c;
+                }
+                return a.ElapsedSec.CompareTo(b.ElapsedSec);
+            });
+        }
+
+        // シーケンス連続性検証（欠番ギャップまたは未到着通知がある場合は保守的に履歴不整合とする）
+        bool hasAnySequenced = _latestProcessingSeq > 0 || (expectedProcessingSequence.HasValue && expectedProcessingSequence.Value > 0);
+        long prevSeq = _windowStartProcessingSeq;
+        for (int i = 0; i < events.Count; i++)
+        {
+            long s = events[i].Sequence;
+            if (s > 0)
+            {
+                hasAnySequenced = true;
+                if (s != prevSeq + 1)
+                {
+                    hasConsistentHistory = false;
+                }
+                prevSeq = s;
+                if (s > maxSeqInWindow) maxSeqInWindow = s;
+            }
+        }
+        if (expectedProcessingSequence.HasValue && expectedProcessingSequence.Value > maxSeqInWindow)
+        {
+            hasConsistentHistory = false;
+        }
+
+        // 時系列リプレイによる厳密な時間加重平均・最小・最大・終了時実稼働数の算出
+        double cursorSec = windowStartSec;
+        bool hasObserved = _windowHasStartWorkers;
+        int curWorkers = _windowHasStartWorkers ? _windowStartWorkers : Math.Max(0, fallbackCurrentWorkers);
+        int minW = hasObserved ? curWorkers : int.MaxValue;
+        int maxW = hasObserved ? curWorkers : 0;
+        double weightedSum = 0.0;
+        double weightedDur = 0.0;
+        int samples = hasObserved ? 1 : 0;
+
+        for (int i = 0; i < events.Count; i++)
+        {
+            var ev = events[i];
+            double evSec = Math.Clamp(ev.ElapsedSec, cursorSec, Math.Max(cursorSec, windowEndSec));
+            if (hasObserved && evSec > cursorSec)
+            {
+                double dtSeg = evSec - cursorSec;
+                weightedSum += curWorkers * dtSeg;
+                weightedDur += dtSeg;
+            }
+            cursorSec = evSec;
+            curWorkers = ev.Workers;
+            if (!hasObserved)
+            {
+                hasObserved = true;
+                minW = curWorkers;
+                maxW = curWorkers;
+            }
+            else
+            {
+                if (curWorkers < minW) minW = curWorkers;
+                if (curWorkers > maxW) maxW = curWorkers;
+            }
+            samples++;
+        }
+
+        if (!hasObserved)
+        {
+            curWorkers = Math.Max(0, fallbackCurrentWorkers);
+            minW = curWorkers;
+            maxW = curWorkers;
+            samples = 1;
+        }
+
+        if (windowEndSec > cursorSec)
+        {
+            double dtTail = windowEndSec - cursorSec;
+            weightedSum += curWorkers * dtTail;
+            weightedDur += dtTail;
+        }
+
+        // 非シーケンス互換経路のみ、ウィンドウ終了時の引数ワーカー数を反映（シーケンス稼働中は履歴上の最新状態を保護）
+        if (!hasAnySequenced)
+        {
+            int fb = Math.Max(0, fallbackCurrentWorkers);
+            if (fb < minW) minW = fb;
+            if (fb > maxW) maxW = fb;
+            curWorkers = fb;
+        }
+
+        endProc = curWorkers;
+        minProc = minW == int.MaxValue ? curWorkers : minW;
+        maxProc = maxW;
+        twAvgProc = weightedDur > 0.0001 ? weightedSum / weightedDur : endProc;
+        sampleCount = samples;
+    }
+
+    private void ResetWindowStateUnlocked(
+        double nowSec,
+        long nowBytes,
+        int nowFiles,
+        int? currentProcessingWorkers,
+        long? nextStartProcessingSeq = null)
     {
         _atomicWindowInitialized = true;
         _atomicWindowStartSec = nowSec;
@@ -941,51 +1072,57 @@ public sealed class TransferPerformanceMonitor
         _windowBucketCounts[FileSizeBucket.Large] = 0;
         _windowBucketCounts[FileSizeBucket.Huge] = 0;
         _windowCompletedFiles = 0;
-        _windowLastProcTimestampSec = nowSec;
-        _windowProcWeightedSum = 0.0;
-        _windowProcWeightedDurationSec = 0.0;
+        _windowProcessingEvents.Clear();
+        _windowSeenProcessingSeqs.Clear();
+        _windowSawLatePastEvent = false;
+
+        if (nextStartProcessingSeq.HasValue && nextStartProcessingSeq.Value > _latestProcessingSeq)
+        {
+            _latestProcessingSeq = nextStartProcessingSeq.Value;
+        }
+        _windowStartProcessingSeq = nextStartProcessingSeq.HasValue
+            ? Math.Max(_latestProcessingSeq, nextStartProcessingSeq.Value)
+            : _latestProcessingSeq;
+
         if (currentProcessingWorkers.HasValue)
         {
             int cur = Math.Max(0, currentProcessingWorkers.Value);
-            _windowCurrentProcWorkers = cur;
-            _windowHasObservedProcessingWorkers = true;
-            _windowMinActiveWorkers = cur;
-            _windowMaxActiveWorkers = cur;
-            _windowActiveSampleSum = cur;
-            _windowActiveSampleCount = 1;
+            _windowHasStartWorkers = true;
+            _windowStartWorkers = cur;
+            if (_latestProcessingSeq == 0 || nextStartProcessingSeq.HasValue)
+            {
+                _latestProcessingWorkers = cur;
+                _hasLatestProcessingWorkers = true;
+            }
         }
         else
         {
-            _windowCurrentProcWorkers = 0;
-            _windowHasObservedProcessingWorkers = false;
-            _windowMinActiveWorkers = int.MaxValue;
-            _windowMaxActiveWorkers = 0;
-            _windowActiveSampleSum = 0;
-            _windowActiveSampleCount = 0;
+            _windowHasStartWorkers = false;
+            _windowStartWorkers = 0;
         }
         _windowStartCompressionEpoch = _currentCompressionEpoch;
     }
 
     /// <summary>
-    /// P2-01 (v1.6.4): サーバー制限による減速直後や安定化待機中に、評価区間の基準値（時刻・バイト・件数・集計）を
+    /// P2-01 (v1.6.4) / P2-01 (v1.7.8): サーバー制限による減速直後や安定化待機中に、評価区間の基準値（時刻・バイト・件数・集計・シーケンス）を
     /// 単一ロック内で原子的に最新値へリセットし、減速前のデータ混入を完全に防止する。
     /// </summary>
-    public void ResetPerformanceWindowBaseline(int currentProcessingWorkers)
+    public void ResetPerformanceWindowBaseline(int currentProcessingWorkers, long? currentProcessingSequence = null)
     {
         double nowSec = Math.Max(0.0, _elapsedProvider().TotalSeconds);
         lock (_sync)
         {
             long nowBytes = Interlocked.Read(ref _transferredBytes);
             int nowFiles = Volatile.Read(ref _completedFiles);
-            ResetWindowStateUnlocked(nowSec, nowBytes, nowFiles, currentProcessingWorkers);
+            ResetWindowStateUnlocked(nowSec, nowBytes, nowFiles, currentProcessingWorkers, currentProcessingSequence);
         }
     }
 
     /// <summary>
-    /// P2-02 (v1.7.6): 圧縮状態世代が変化した時点で即座に旧世代の計測ウィンドウを無効化・リセットする。
-    /// 安定化待機中に評価コールバックが一度も発火しなかった場合でも、旧圧縮状態のデータが新状態へ混入しないことを保証する。
+    /// P2-02 (v1.7.6) / P2-01 (v1.7.8): 圧縮状態世代が変化した時点で即座に旧世代の計測ウィンドウを無効化・リセットする。
+    /// 未計測状態と実稼働状態を厳密維持し、偽の 0 混入を防止する。
     /// </summary>
-    public void NotifyCompressionEpochChanged(long compressionEpoch, int? currentProcessingWorkers = null)
+    public void NotifyCompressionEpochChanged(long compressionEpoch, int? currentProcessingWorkers = null, long? currentProcessingSequence = null)
     {
         double nowSec = Math.Max(0.0, _elapsedProvider().TotalSeconds);
         lock (_sync)
@@ -1001,8 +1138,8 @@ public sealed class TransferPerformanceMonitor
             }
             long nowBytes = Interlocked.Read(ref _transferredBytes);
             int nowFiles = Volatile.Read(ref _completedFiles);
-            int? preservedWorkers = currentProcessingWorkers ?? (_windowHasObservedProcessingWorkers ? _windowCurrentProcWorkers : (int?)null);
-            ResetWindowStateUnlocked(nowSec, nowBytes, nowFiles, preservedWorkers);
+            int? preservedWorkers = currentProcessingWorkers ?? (_hasLatestProcessingWorkers ? _latestProcessingWorkers : (int?)null);
+            ResetWindowStateUnlocked(nowSec, nowBytes, nowFiles, preservedWorkers, currentProcessingSequence);
         }
     }
 
@@ -1047,7 +1184,8 @@ public sealed class TransferPerformanceMonitor
         int currentProcessingWorkers,
         bool forceResetOnly,
         out AtomicPerformanceWindowSnapshot snapshot,
-        long? expectedCompressionEpoch = null)
+        long? expectedCompressionEpoch = null,
+        long? expectedProcessingSequence = null)
     {
         double nowSec = Math.Max(0.0, _elapsedProvider().TotalSeconds);
         int curProc = Math.Max(0, currentProcessingWorkers);
@@ -1063,36 +1201,40 @@ public sealed class TransferPerformanceMonitor
             if (!_atomicWindowInitialized || forceResetOnly)
             {
                 _currentCompressionEpoch = endEpoch;
-                ResetWindowStateUnlocked(nowSec, nowBytes, nowFiles, curProc);
+                ResetWindowStateUnlocked(nowSec, nowBytes, nowFiles, curProc, expectedProcessingSequence);
                 snapshot = default!;
                 return false;
             }
 
             long startEpoch = _windowStartCompressionEpoch;
-            IntegrateProcessingWorkersUnlocked(nowSec, curProc);
-
             double dt = nowSec - _atomicWindowStartSec;
             if (dt < minWindowDuration.TotalSeconds)
             {
                 if (startEpoch != endEpoch)
                 {
-                    // 最小区間到達前でも圧縮世代が変化していれば即座に旧世代データを破棄して新世代で開始
                     _currentCompressionEpoch = endEpoch;
-                    ResetWindowStateUnlocked(nowSec, nowBytes, nowFiles, curProc);
+                    ResetWindowStateUnlocked(nowSec, nowBytes, nowFiles, curProc, expectedProcessingSequence);
                 }
                 snapshot = default!;
                 return false;
             }
 
+            ReplayWindowProcessingHistoryUnlocked(
+                _atomicWindowStartSec,
+                nowSec,
+                curProc,
+                expectedProcessingSequence,
+                out int minProc,
+                out int maxProc,
+                out int endProc,
+                out double twAvgProc,
+                out _,
+                out bool hasConsistentHistory,
+                out long maxSeqInWindow);
+
             long deltaBytes = Math.Max(0, nowBytes - _atomicWindowStartBytes);
             int deltaFiles = Math.Max(0, nowFiles - _atomicWindowStartFiles);
             FileSizeBucket domBucket = ResolveCurrentWindowDominantBucketUnlocked();
-            // P2-03 (v1.7.7): 実測 0 を除外せずそのまま最小値として報告する（未計測時のみ curProc を採用）
-            int minProc = _windowHasObservedProcessingWorkers ? Math.Min(_windowMinActiveWorkers, curProc) : curProc;
-            int maxProc = _windowHasObservedProcessingWorkers ? Math.Max(_windowMaxActiveWorkers, curProc) : curProc;
-            double twAvgProc = _windowProcWeightedDurationSec > 0.0001
-                ? _windowProcWeightedSum / _windowProcWeightedDurationSec
-                : curProc;
 
             snapshot = new AtomicPerformanceWindowSnapshot(
                 StartElapsedSec: _atomicWindowStartSec,
@@ -1105,18 +1247,25 @@ public sealed class TransferPerformanceMonitor
                 EndCompletedFiles: nowFiles,
                 DeltaFiles: deltaFiles,
                 DominantBucket: domBucket,
-                CurrentProcessingWorkers: curProc,
+                CurrentProcessingWorkers: endProc,
                 MinProcessingWorkers: minProc,
                 MaxProcessingWorkers: maxProc,
                 TimeWeightedAverageProcessingWorkers: twAvgProc,
                 CompletedFilesInWindow: _windowCompletedFiles,
                 InFlightJobCount: _inFlightJobCount,
                 StartCompressionEpoch: startEpoch,
-                EndCompressionEpoch: endEpoch);
+                EndCompressionEpoch: endEpoch,
+                HasConsistentWorkerHistory: hasConsistentHistory);
 
             // 同一ロック内で即座に次ウィンドウ基点へロールオーバー（取りこぼし・二重計上ゼロ）
             _currentCompressionEpoch = endEpoch;
-            ResetWindowStateUnlocked(nowSec, nowBytes, nowFiles, curProc);
+            long nextSeq = expectedProcessingSequence.HasValue
+                ? Math.Max(maxSeqInWindow, expectedProcessingSequence.Value)
+                : maxSeqInWindow;
+            int nextStartWorkers = (expectedProcessingSequence.HasValue && expectedProcessingSequence.Value > maxSeqInWindow)
+                ? curProc
+                : endProc;
+            ResetWindowStateUnlocked(nowSec, nowBytes, nowFiles, nextStartWorkers, nextSeq > 0 ? nextSeq : (long?)null);
             return true;
         }
     }
@@ -1127,13 +1276,18 @@ public sealed class TransferPerformanceMonitor
         lock (_sync)
         {
             int curAct = Math.Max(0, currentActiveWorkers);
-            IntegrateProcessingWorkersUnlocked(nowSec, curAct);
-            int minAct = _windowHasObservedProcessingWorkers ? Math.Min(_windowMinActiveWorkers, curAct) : curAct;
-            int maxAct = _windowHasObservedProcessingWorkers ? Math.Max(_windowMaxActiveWorkers, curAct) : curAct;
-            double avgAct = _windowProcWeightedDurationSec > 0.0001
-                ? _windowProcWeightedSum / _windowProcWeightedDurationSec
-                : (_windowActiveSampleCount > 0 ? (double)_windowActiveSampleSum / _windowActiveSampleCount : curAct);
-            int samples = _windowActiveSampleCount;
+            ReplayWindowProcessingHistoryUnlocked(
+                _atomicWindowStartSec,
+                nowSec,
+                curAct,
+                expectedProcessingSequence: null,
+                out int minAct,
+                out int maxAct,
+                out _,
+                out double avgAct,
+                out int samples,
+                out _,
+                out long maxSeq);
             int winFiles = _windowCompletedFiles;
             FileSizeBucket winDom = ResolveCurrentWindowDominantBucketUnlocked();
 
@@ -1141,7 +1295,7 @@ public sealed class TransferPerformanceMonitor
             {
                 long nowBytes = Interlocked.Read(ref _transferredBytes);
                 int nowFiles = Volatile.Read(ref _completedFiles);
-                ResetWindowStateUnlocked(nowSec, nowBytes, nowFiles, curAct);
+                ResetWindowStateUnlocked(nowSec, nowBytes, nowFiles, curAct, maxSeq > 0 ? maxSeq : (long?)null);
             }
 
             return new PerformanceWindowObservation(winDom, minAct, avgAct, samples, winFiles, maxAct);
@@ -1851,6 +2005,7 @@ public sealed class ThroughputAutoTurboOptimizer
             _pendingBaselineSyncAfterThrottle = false;
             if (_compressionTransitionInProgress ||
                 !window.HasConsistentCompressionEpoch ||
+                !window.HasConsistentWorkerHistory ||
                 window.EndCompressionEpoch != _lastAppliedCompressionEpoch)
             {
                 return NoOpProposal(currentTargetWorkers, _phaseState, window.EndElapsedSec, windowConsumed: true, windowWasSustained: false)
@@ -1983,7 +2138,7 @@ public sealed class ThroughputAutoTurboOptimizer
         int remainingPendingJobs)
     {
         if (window == null || manualTargetWorkers < 1 || window.DurationSec <= 0.1) return false;
-        if (!window.HasConsistentCompressionEpoch) return false;
+        if (!window.HasConsistentCompressionEpoch || !window.HasConsistentWorkerHistory) return false;
         if (remainingPendingJobs < manualTargetWorkers) return false;
         if (!IsProcessingWindowSustained(
                 manualTargetWorkers,
@@ -2564,7 +2719,9 @@ public static class TransferBenchmarkHarness
         var monitor = new TransferPerformanceMonitor(
             spec.Protocol.ToString(), "Upload", enableAutoTurbo, backupEnabled: false,
             spec.FileCount, ctrl?.CurrentLimit ?? fixedWorkers, sessionClock: sessionClock);
-        var runtimeCounters = new WorkerPoolRuntimeCounters(proc => monitor.RecordProcessingWorkersChanged(proc));
+        var runtimeCounters = new WorkerPoolRuntimeCounters(
+            elapsedProvider: () => monitor.Elapsed,
+            onProcessingWorkersChangedSequenced: (seq, sec, proc) => monitor.RecordProcessingWorkersChangedSequenced(seq, sec, proc));
         var optimizer = enableAutoTurbo
             ? new ThroughputAutoTurboOptimizer(
                 spec.Protocol,

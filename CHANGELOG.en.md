@@ -1,3 +1,14 @@
+## [v1.7.8] - 2026-12-16 (Both v1.7.7 Review P2 Fixes: Exact Chronological Worker-History Replay & Gap Invalidation, and Post-Commit Rejection Rollback Feedback)
+
+### Fixed & Hardened (Both P2 Items Resolved — Zero New Features, Zero UI Changes, Zero Broad Refactoring)
+- **[P2-01] Exact chronological worker-history reconstruction & gap invalidation (`TransferPerformanceMonitor.cs`, `TransferPerformanceEngine.cs`, `FtpTransferEngine.cs`, `PlatformServicesTests.cs`)**:
+  - Separated latest-state tracking (`_latestProcessingWorkers`) from per-window chronological event replay (`_windowProcessingEvents`), so out-of-order events within the window (e.g., `seq=1 @ 0s (12w)`, `seq=3 @ 2s (12w)`, `seq=2 @ 1s (4w)`) reconstruct the true `Min=4` and time-weighted `Avg=10.0` while keeping `End=12`.
+  - Added `WorkerPoolRuntimeCounters.CaptureProcessingSnapshot()` and `AtomicPerformanceWindowSnapshot.HasConsistentWorkerHistory` so any sequence gap or unarrived transition excludes the window from both Auto-Turbo and Auto-Compression evaluation/learning.
+  - Prevented unsequenced polling samples from polluting active sequenced histories and corrected the out-of-order test expectations to the true mathematical values (`Min=4`, `Avg=10.0`).
+- **[P2-02] Rollback feedback when `CommitProposalOutcome()` rejects a proposal (`TransferPerformanceEngine.cs`, `FtpTransferEngine.cs`)**:
+  - Added `ManagedThroughputProposal.OnSafetyOutcomeWithCommitResult` so `RunManagedWorkerPoolWithSlotAsync()` receives the final optimizer commit result for both normal transfers and backups, immediately rolling back `_currentLimit`, `_peakLimitReached`, and `_lastAdjustUtc` (without overriding urgent safety caps) and suppressing `onRampUp` whenever `CommitProposalOutcome()` rejects.
+- **[Tests]** Updated the out-of-order history test to verify exact `Min=4, Avg=10.0, End=12` and added 3 deterministic `[Fact]` tests covering sequence-gap / unarrived-event invalidation, post-pool-check commit rejection rollback, and commit rejection racing with urgent safety backoff (728 total cases: 691 Core on 3 OSes + 37 Windows).
+
 ## [v1.7.7] - 2026-12-15 (All 3 v1.7.6 Review P2 Fixes + Additional Hardening: Full Mid-Spawn/Pre-Commit Concurrency & Peak Rollback, Monotonically Sequenced & Timestamped Processing-Worker Notifications, Accurate Observed-Zero Minimum Tracking vs. Unmeasured State, and In-Lock CompressionEpoch Validation in EvaluateMeasuredPerformance)
 
 ### Fixed & Hardened (All 3 P2 Items + Additional Check Resolved — Zero New Features, Zero UI Changes)
