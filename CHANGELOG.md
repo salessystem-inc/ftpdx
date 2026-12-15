@@ -1,3 +1,22 @@
+## [v1.7.4] - 2026-12-15 (v1.7.3 徹底レビュー P2 全 6 件の完全修正: 圧縮切替の統一状態遷移管理・再接続失敗リトライ横断の移行完了保証・並列数別圧縮回避＆ステータス分離・有効定常区間限定＆失敗ゼロ学習・評価対象外ウィンドウ明示リセット・WebDAV サイズ未知時の保守的通常転送)
+
+### Fixed & Hardened (P2: 全 6 件完了 — 新機能追加なし・UI 変更なし・状態遷移を単一管理へ統合)
+- **【P2-01】圧縮解除時の初回再接続失敗→再試行成功でも移行完了通知・実切替回数・Auto-Turbo 移行完了を 100% 保証 (`FtpTransferEngine.cs`)**:
+  - `ExecuteWithRetryDetailedAsync()` にリトライループ横断の `modeSwitchPending` 状態を導入し、初回再接続で旧圧縮接続を切断後に一時失敗した場合も、次回以降の通常再接続成功時に確実に `onModeSwitchReconnectCompleted()` を発火（通常転送・バックアップ双方）。
+- **【P2-02】圧縮フォールバック（SFTP 接続/再接続失敗・WebDAV 展開失敗）を含む全経路の圧縮状態遷移を単一管理へ統合 (`TransferCompressionEngine.cs`, `FtpTransferEngine.cs`)**:
+  - `TransferCompressionRuntimeTracker` へ統一コールバック `onCompressionModeTransitionChanged(bool transitionInProgress)` を新設。実測性能低下・`RecordFallback()`・`RecordAppliedStandardSwitch()`・`ObserveSftpConnectionNegotiated()`・`MarkWorkerExited()` の全経路が単一ロック配下で状態遷移し、Auto-Turbo 2.0 へ漏れなく移行開始／基準初期化を通知。
+- **【P2-03】性能低下による圧縮回避キャッシュへ並列数を追加し、`ServerUnsupported` と `AvoidedByPerformanceHistory` を明確に分離 (`TransferCompressionEngine.cs`)**:
+  - `_conditionAvoidance` を `(サイト, プロトコル, 方向, サイズ区分, 並列数)` 単位へ分離し、`AreWorkersComparable()` を満たす同等並列数の条件のみへ適用（例: 20 並列の CPU 負荷回避が 5 並列へ波及しない）。
+  - `TransferCompressionStatus.AvoidedByPerformanceHistory` を新設し、サーバー非対応と性能学習による回避をレポート・JSON で明確に区別。
+- **【P2-04】無効な性能計測値（定常ウィンドウ 0 件の全体平均値・未計測手動並列数・部分失敗あり）の学習保存を厳禁化 (`TransferCompressionEngine.cs`, `FtpTransferEngine.cs`)**:
+  - `RecordSteadyThroughputForLearning()` を新設し、有効な定常ウィンドウが 1 件以上存在しない場合は代替値（`finalPerfReport.AverageMBps` 等）を保存しない。
+  - 通常転送・バックアップ双方で `FailedFiles == 0`・`CanceledFiles == 0` を学習保存の必須条件に追加し、手動並列モードも時間加重実処理ワーカー数で記録。
+- **【P2-05】転送量ゼロ・安定化待機・スロットル発生時の連続低下カウントリセット漏れを根絶 (`TransferCompressionEngine.cs`, `FtpTransferEngine.cs`)**:
+  - `NotifyNonEvaluatedWindowReset()` を新設し、安定化待機 (`inStab`)・転送量ゼロ区間・サーバー制限スロットル発生時に明示的に `_consecutiveDegradations = 0` へリセット。
+- **【P2-06】WebDAV ダウンロードで `PROPFIND` によっても元ファイルサイズが確認できない場合は保守的に通常（非圧縮）GET を選択 (`RemoteStorageClients.cs`)**:
+  - `DownloadFileCoreAsync()` で `resolvedExpectedSize < 0` のまま確定できない場合、展開後の完全性サイズ検証ができないため `Accept-Encoding` を付与せず通常の非圧縮 `GET` で安全に取得。
+- **【自動回帰テスト・状態遷移統合テスト拡充】圧縮解除の初回再接続失敗→再試行成功での移行完了検証・WebDAV フォールバック時の Auto-Turbo 基準初期化・並列数別圧縮回避＆ステータス分離・定常ウィンドウ 0 件学習拒否＆非評価ウィンドウリセット・元サイズ未知 WebDAV の保守的通常 GET の 5 件の `[Fact]` テストを追加（計 711 実行ケース：3 OS Core 674 ケース ＋ Windows 37 ケース）**。
+
 ## [v1.7.3] - 2026-12-15 (v1.7.2 徹底レビュー P2 全 6 件の完全修正: SFTP 圧縮解除再接続の共通再接続管理統合・同等並列数＆指標一致の圧縮比較キャッシュ・手動並列時の圧縮性能学習保存・評価対象外/条件変化時の連続低下リセット・圧縮切替後の Auto-Turbo 基準再確立・WebDAV 圧縮ダウンロードの元サイズ＆エンコーディング完全性検証)
 
 ### Fixed & Hardened (P2: 全 6 件完了 — 新機能追加なし・UI 変更なし・結合テスト拡充)

@@ -16,7 +16,8 @@ public enum TransferCompressionStatus
     ServerUnsupported = 3,
     ProtocolUnsupported = 4,
     FallbackToStandard = 5,
-    DisabledByPerformanceGuard = 6
+    DisabledByPerformanceGuard = 6,
+    AvoidedByPerformanceHistory = 7
 }
 
 /// <summary>
@@ -73,6 +74,10 @@ public sealed record TransferCompressionTelemetry(
             string appliedNote = AppliedStandardSwitchCount > 0 ? $" / 実切替 {AppliedStandardSwitchCount}件" : "";
             return $"通常転送 (実測性能自動解除: {Reason}{appliedNote})";
         }
+        if (Status == TransferCompressionStatus.AvoidedByPerformanceHistory)
+        {
+            return $"通常転送 (性能学習により通常転送優先: {Reason})";
+        }
         if (CompressionApplied && !string.IsNullOrWhiteSpace(Algorithm) && !string.Equals(Algorithm, "none", StringComparison.OrdinalIgnoreCase))
         {
             if (MeasuredSavingsPercent is { } sav && MeasuredOriginalBytes is > 0 && MeasuredCompressedWireBytes is >= 0)
@@ -125,10 +130,10 @@ public sealed record CompressionConditionBaseline(
     DateTime MeasuredAtUtc);
 
 /// <summary>
-/// v1.7.0〜v1.7.3: ローカル専用のサイト別圧縮対応・条件別性能学習キャッシュ（認証情報一切非保持・TTL 60分）。
-/// ・P2-02 (v1.7.3): 測定時の並列数 (Workers)・MB/s・files/s・個別計測時刻 (CompressedUpdatedAtUtc / UncompressedUpdatedAtUtc) を保持し、
-///   同等並列数・同サイズ区分・有効期限内の実測値同士のみを比較する。小容量 (Small) は files/s、それ以外は MB/s で評価する。
-/// ・P2-06 (v1.7.2): サーバー自体の圧縮対応能力と、特定条件での性能回避を厳密分離する。
+/// v1.7.0〜v1.7.4: ローカル専用のサイト別圧縮対応・条件別性能学習キャッシュ（認証情報一切非保持・TTL 60分）。
+/// ・P2-03 (v1.7.4): 性能低下による圧縮回避 (_conditionAvoidance) にも測定時の並列数 (Workers) を含め、
+///   同等並列数 (AreWorkersComparable) の条件のみへ適用し、サーバー非対応 (ServerUnsupported) と
+///   性能学習による回避 (AvoidedByPerformanceHistory) を明確に分離して返す。
 /// </summary>
 public sealed class SiteCompressionCapabilityCache
 {
@@ -142,6 +147,7 @@ public sealed class SiteCompressionCapabilityCache
         DateTime RecordedAtUtc);
 
     private sealed record ConditionAvoidanceEntry(
+        int Workers,
         string Reason,
         DateTime RecordedAtUtc);
 
@@ -196,10 +202,6 @@ public sealed class SiteCompressionCapabilityCache
         return found.ConfirmedSupported && !found.ServerUnavailableOrFailed;
     }
 
-    /// <summary>
-    /// P2-02 (v1.7.3): 指定した (サイト, プロトコル, 方向, サイズ区分, 並列数) と同等条件で有効期限内の
-    /// 非圧縮ベースライン実測値を取得する（並列数が異なる過去計測値は返さない）。
-    /// </summary>
     public bool TryGetComparableUncompressedBaseline(
         string? siteKey,
         EncryptionOption protocol,
@@ -266,11 +268,27 @@ public sealed class SiteCompressionCapabilityCache
         string? direction = null,
         FileSizeBucket? bucket = null,
         int? targetWorkers = null)
+        => ShouldAvoidCompressionWithStatus(siteKey, protocol, out reason, out _, direction, bucket, targetWorkers);
+
+    /// <summary>
+    /// P2-03 (v1.7.4): サーバー非対応 (ServerUnsupported) と特定条件での性能低下回避 (AvoidedByPerformanceHistory) を
+    /// 厳密に区別し、かつ性能低下回避・比較キャッシュの双方で並列数条件 (targetWorkers) の一致を検証する。
+    /// </summary>
+    public bool ShouldAvoidCompressionWithStatus(
+        string? siteKey,
+        EncryptionOption protocol,
+        out string? reason,
+        out TransferCompressionStatus avoidanceStatus,
+        string? direction = null,
+        FileSizeBucket? bucket = null,
+        int? targetWorkers = null)
     {
         reason = null;
+        avoidanceStatus = TransferCompressionStatus.NegotiatedActive;
         if (string.IsNullOrWhiteSpace(siteKey)) return false;
         DateTime now = _utcNowProvider();
 
+        // 1. サーバー自体が圧縮非対応またはハンドシェイク失敗した場合
         string srvKey = BuildServerKey(siteKey, protocol);
         if (_serverCapabilities.TryGetValue(srvKey, out var srv))
         {
@@ -281,27 +299,33 @@ public sealed class SiteCompressionCapabilityCache
             else if (srv.ServerUnavailableOrFailed)
             {
                 reason = srv.Reason;
+                avoidanceStatus = TransferCompressionStatus.ServerUnsupported;
                 return true;
             }
         }
 
+        // 2. 特定の転送条件 (方向・サイズ区分・同等並列数) でのみ性能低下による回避を判定
         if (!string.IsNullOrWhiteSpace(direction) && bucket.HasValue)
         {
-            string condKey = BuildConditionKey(siteKey, protocol, direction, bucket.Value);
-            if (_conditionAvoidance.TryGetValue(condKey, out var avoid))
+            string prefix = BuildConditionKey(siteKey, protocol, direction, bucket.Value) + "|w=";
+            foreach (var kv in _conditionAvoidance)
             {
+                if (!kv.Key.StartsWith(prefix, StringComparison.Ordinal)) continue;
+                var avoid = kv.Value;
                 if (now - avoid.RecordedAtUtc > _ttl)
                 {
-                    _conditionAvoidance.TryRemove(condKey, out _);
+                    _conditionAvoidance.TryRemove(kv.Key, out _);
+                    continue;
                 }
-                else
+                if (targetWorkers.HasValue && !AreWorkersComparable(avoid.Workers, targetWorkers.Value))
                 {
-                    reason = avoid.Reason;
-                    return true;
+                    continue;
                 }
+                reason = avoid.Reason;
+                avoidanceStatus = TransferCompressionStatus.AvoidedByPerformanceHistory;
+                return true;
             }
 
-            string prefix = condKey + "|w=";
             foreach (var kv in _throughputByCondition)
             {
                 if (!kv.Key.StartsWith(prefix, StringComparison.Ordinal)) continue;
@@ -318,6 +342,7 @@ public sealed class SiteCompressionCapabilityCache
                         perf.CompressedFilesPerSec.Value < perf.UncompressedFilesPerSec.Value * 0.90)
                     {
                         reason = $"実測学習により通常転送が高速 ({perf.Workers}並列: 圧縮 {perf.CompressedFilesPerSec.Value:0.0} files/s < 通常 {perf.UncompressedFilesPerSec.Value:0.0} files/s)";
+                        avoidanceStatus = TransferCompressionStatus.AvoidedByPerformanceHistory;
                         return true;
                     }
                 }
@@ -327,6 +352,7 @@ public sealed class SiteCompressionCapabilityCache
                         perf.CompressedMBps.Value < perf.UncompressedMBps.Value * 0.90)
                     {
                         reason = $"実測学習により通常転送が高速 ({perf.Workers}並列: 圧縮 {perf.CompressedMBps.Value:0.00} MB/s < 通常 {perf.UncompressedMBps.Value:0.00} MB/s)";
+                        avoidanceStatus = TransferCompressionStatus.AvoidedByPerformanceHistory;
                         return true;
                     }
                 }
@@ -358,16 +384,23 @@ public sealed class SiteCompressionCapabilityCache
             RecordedAtUtc: _utcNowProvider());
     }
 
+    /// <summary>
+    /// P2-03 (v1.7.4): 性能低下による圧縮回避を (サイト, プロトコル, 方向, サイズ区分, 並列数) 単位で保存し、
+    /// 異なる並列数での転送条件へ波及させない。
+    /// </summary>
     public void RecordPerformanceDegradation(
         string? siteKey,
         EncryptionOption protocol,
         string direction,
         FileSizeBucket bucket,
-        string reason)
+        string reason,
+        int workers = 1)
     {
         if (string.IsNullOrWhiteSpace(siteKey) || string.IsNullOrWhiteSpace(direction)) return;
-        string condKey = BuildConditionKey(siteKey, protocol, direction, bucket);
+        int normWorkers = Math.Max(1, workers);
+        string condKey = BuildWorkerConditionKey(siteKey, protocol, direction, bucket, normWorkers);
         _conditionAvoidance[condKey] = new ConditionAvoidanceEntry(
+            Workers: normWorkers,
             Reason: string.IsNullOrWhiteSpace(reason) ? "実測性能低下により通常転送優先" : reason.Trim(),
             RecordedAtUtc: _utcNowProvider());
     }
@@ -449,11 +482,11 @@ public sealed class SiteCompressionCapabilityCache
 }
 
 /// <summary>
-/// P2-01..P2-08 (v1.7.1〜v1.7.3):
-/// ・P2-02: 同等並列数・同サイズ区分・有効期限内の実測ベースライン（Small=files/s、Large/Medium/Huge=MB/s）を比較。
-/// ・P2-03: Auto-Turbo ON/OFF に関わらず有効定常ウィンドウの圧縮・非圧縮実績を蓄積し学習保存。
-/// ・P2-04: 評価対象外ウィンドウ・並列数変更・安全制御・サイズ区分/並列数変化時に _consecutiveDegradations を即座にリセット。
-/// ・P2-05 &amp; P2-08: ワーカー単位のアクティブ圧縮接続数を追跡し、圧縮解除決定〜全ワーカー移行完了までの移行期間を正確に通知。
+/// P2-01..P2-06 (v1.7.4 統一状態遷移管理版):
+/// ・圧縮解除（実測性能低下・接続/ネゴシエーション失敗・WebDAV展開フォールバック）と移行完了（全圧縮ワーカーの通常移行・退出）を
+///   単一のロック配下で状態遷移管理し、onCompressionModeTransitionChanged(bool transitionInProgress) 経由で Auto-Turbo 2.0 へ漏れなく通知する。
+/// ・P2-04: 有効な定常計測ウィンドウが 1 件も無い場合、転送全体平均値を学習データとして保存しない。
+/// ・P2-05: NotifyNonEvaluatedWindowReset() により転送量ゼロ・安定化待機・スロットル発生時も確実に連続低下カウントをリセットする。
 /// </summary>
 public sealed class TransferCompressionRuntimeTracker
 {
@@ -464,6 +497,7 @@ public sealed class TransferCompressionRuntimeTracker
     private readonly string _siteKey;
     private readonly SiteCompressionCapabilityCache? _siteCache;
     private readonly Action<TransferCompressionTelemetry>? _onTelemetryChanged;
+    private readonly Action<bool>? _onCompressionModeTransitionChanged;
     private readonly Action<string>? _log;
     private readonly Func<double>? _cpuUsagePercentProvider;
     private readonly double? _uncompressedBaselineMBps;
@@ -480,6 +514,7 @@ public sealed class TransferCompressionRuntimeTracker
     private int _disableDecisionCount;
     private int _appliedStandardSwitchCount;
     private bool _runtimeDisabledForFutureConnections;
+    private bool _hasActiveTransition;
     private string _activeAlgorithm = "none";
     private string _currentReason;
     private TransferCompressionStatus _currentStatus;
@@ -515,7 +550,8 @@ public sealed class TransferCompressionRuntimeTracker
         FileSizeBucket? uncompressedBaselineBucket = null,
         int? uncompressedBaselineWorkers = null,
         FileSizeBucket defaultBucket = FileSizeBucket.Small,
-        double? uncompressedBaselineFilesPerSec = null)
+        double? uncompressedBaselineFilesPerSec = null,
+        Action<bool>? onCompressionModeTransitionChanged = null)
     {
         _initialDecision = initialDecision;
         _encryption = encryption;
@@ -523,6 +559,7 @@ public sealed class TransferCompressionRuntimeTracker
         _siteKey = siteKey ?? "";
         _siteCache = siteCache;
         _onTelemetryChanged = onTelemetryChanged;
+        _onCompressionModeTransitionChanged = onCompressionModeTransitionChanged;
         _log = log;
         _uncompressedBaselineMBps = uncompressedBaselineMBps is > 0.001 ? uncompressedBaselineMBps : null;
         _uncompressedBaselineFilesPerSec = uncompressedBaselineFilesPerSec is > 0.01 ? uncompressedBaselineFilesPerSec : null;
@@ -561,12 +598,13 @@ public sealed class TransferCompressionRuntimeTracker
         {
             lock (_sync)
             {
-                return _runtimeDisabledForFutureConnections && _activeCompressedWorkerIds.Count > 0;
+                return _hasActiveTransition && _activeCompressedWorkerIds.Count > 0;
             }
         }
     }
 
     public int ActiveCompressedWorkers { get { lock (_sync) return _activeCompressedWorkerIds.Count; } }
+    public int SteadyWindowSampleCount { get { lock (_sync) return _steadyWindowSamples; } }
 
     public CompressionLearningState LearningState
     {
@@ -628,11 +666,69 @@ public sealed class TransferCompressionRuntimeTracker
         lock (_sync) return BuildTelemetrySnapshotUnlocked(incrementSequence: false);
     }
 
-    public void MarkWorkerExited(int workerId)
+    /// <summary>
+    /// P2-01 &amp; P2-02 (v1.7.4): 圧縮解除（性能低下・フォールバック等）の統一状態遷移開始ヘルパー。
+    /// 戻り値: null = 通知不要 / true = 移行開始 (inProgress) / false = 即時移行完了 (基準再確立)
+    /// </summary>
+    private bool? EnterDisabledTransitionUnlocked(bool emitEvenWithoutActiveCompressedWorkers)
+    {
+        bool wasDisabled = _runtimeDisabledForFutureConnections;
+        _runtimeDisabledForFutureConnections = true;
+        _consecutiveDegradations = 0;
+
+        if (_activeCompressedWorkerIds.Count > 0)
+        {
+            bool notifyStart = !_hasActiveTransition;
+            _hasActiveTransition = true;
+            return notifyStart ? true : (bool?)null;
+        }
+
+        _hasActiveTransition = false;
+        if (!wasDisabled || emitEvenWithoutActiveCompressedWorkers)
+        {
+            return false;
+        }
+        return null;
+    }
+
+    /// <summary>
+    /// P2-01 &amp; P2-02 (v1.7.4): 圧縮ワーカーの通常移行・退出時に全圧縮ワーカー解消を検知し、移行完了通知を発火する。
+    /// </summary>
+    private bool TryCompleteActiveTransitionUnlocked()
+    {
+        if (_hasActiveTransition && _activeCompressedWorkerIds.Count == 0)
+        {
+            _hasActiveTransition = false;
+            return true;
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// P2-05 (v1.7.4): 転送量ゼロ・安定化待機・スロットル発生など評価対象外ウィンドウ通過時に
+    /// 連続低下カウントを確実にリセットする明示通知。
+    /// </summary>
+    public void NotifyNonEvaluatedWindowReset()
     {
         lock (_sync)
         {
-            _activeCompressedWorkerIds.Remove(workerId);
+            _consecutiveDegradations = 0;
+        }
+    }
+
+    public void MarkWorkerExited(int workerId)
+    {
+        bool notifyTransitionComplete = false;
+        lock (_sync)
+        {
+            if (_activeCompressedWorkerIds.Remove(workerId))
+            {
+                notifyTransitionComplete = TryCompleteActiveTransitionUnlocked();
+            }
+        }
+        if (notifyTransitionComplete)
+        {
+            _onCompressionModeTransitionChanged?.Invoke(false);
         }
     }
 
@@ -640,15 +736,20 @@ public sealed class TransferCompressionRuntimeTracker
     {
         TransferCompressionTelemetry snap;
         string? emitMsg = null;
+        bool notifyTransitionComplete = false;
         lock (_sync)
         {
             string normAlg = string.IsNullOrWhiteSpace(algorithm) ? "none" : algorithm.Trim();
             if (workerId >= 0)
             {
                 if (isCompressionActive && !string.Equals(normAlg, "none", StringComparison.OrdinalIgnoreCase))
+                {
                     _activeCompressedWorkerIds.Add(workerId);
-                else
-                    _activeCompressedWorkerIds.Remove(workerId);
+                }
+                else if (_activeCompressedWorkerIds.Remove(workerId))
+                {
+                    notifyTransitionComplete = TryCompleteActiveTransitionUnlocked();
+                }
             }
 
             if (!compressionWasRequested)
@@ -690,6 +791,7 @@ public sealed class TransferCompressionRuntimeTracker
             }
         }
         _onTelemetryChanged?.Invoke(snap);
+        if (notifyTransitionComplete) _onCompressionModeTransitionChanged?.Invoke(false);
         if (emitMsg != null) _log?.Invoke(emitMsg);
     }
 
@@ -751,34 +853,48 @@ public sealed class TransferCompressionRuntimeTracker
         if (emitMsg != null) _log?.Invoke(emitMsg);
     }
 
+    /// <summary>
+    /// P2-02 (v1.7.4): 圧縮接続失敗・再接続失敗・WebDAV展開失敗など全フォールバック経路でも、
+    /// 統一状態遷移を通じて Auto-Turbo 2.0 へ移行開始／基準初期化を確実に通知する。
+    /// </summary>
     public void RecordFallback(string reason, int workerId = -1)
     {
         TransferCompressionTelemetry snap;
+        bool? transitionEvent;
         lock (_sync)
         {
             if (workerId >= 0) _activeCompressedWorkerIds.Remove(workerId);
             _fallbackCount++;
             _uncompressedObservations++;
-            _runtimeDisabledForFutureConnections = true;
-            _consecutiveDegradations = 0;
             _currentStatus = TransferCompressionStatus.FallbackToStandard;
             _currentReason = string.IsNullOrWhiteSpace(reason) ? "圧縮ネゴシエーション失敗" : reason.Trim();
             _siteCache?.RecordCompressionFallback(_siteKey, _encryption, _currentReason);
+            transitionEvent = EnterDisabledTransitionUnlocked(emitEvenWithoutActiveCompressedWorkers: _compressedObservations > 0 || _fallbackCount == 1);
             snap = BuildTelemetrySnapshotUnlocked(incrementSequence: true);
         }
         _onTelemetryChanged?.Invoke(snap);
+        if (transitionEvent.HasValue)
+        {
+            _onCompressionModeTransitionChanged?.Invoke(transitionEvent.Value);
+        }
     }
 
     public void RecordAppliedStandardSwitch(int workerId = -1)
     {
         TransferCompressionTelemetry snap;
+        bool notifyTransitionComplete = false;
         lock (_sync)
         {
             if (workerId >= 0) _activeCompressedWorkerIds.Remove(workerId);
             _appliedStandardSwitchCount++;
+            notifyTransitionComplete = TryCompleteActiveTransitionUnlocked();
             snap = BuildTelemetrySnapshotUnlocked(incrementSequence: true);
         }
         _onTelemetryChanged?.Invoke(snap);
+        if (notifyTransitionComplete)
+        {
+            _onCompressionModeTransitionChanged?.Invoke(false);
+        }
     }
 
     private double SampleProcessCpuPercentUnlocked(double elapsedSeconds)
@@ -826,6 +942,7 @@ public sealed class TransferCompressionRuntimeTracker
     {
         switchReason = null;
         TransferCompressionTelemetry? updatedSnap = null;
+        bool? transitionEvent = null;
 
         lock (_sync)
         {
@@ -916,28 +1033,29 @@ public sealed class TransferCompressionRuntimeTracker
                 return false;
             }
 
-            _consecutiveDegradations = 0;
-            _runtimeDisabledForFutureConnections = true;
             _disableDecisionCount++;
             _currentStatus = TransferCompressionStatus.DisabledByPerformanceGuard;
             _currentReason = reasonCandidate;
-            _siteCache?.RecordPerformanceDegradation(_siteKey, _encryption, _direction, evalBucket, reasonCandidate);
+            // P2-03 (v1.7.4): 測定時の並列数 (evalWorkers) を含めて条件別回避キャッシュへ保存
+            _siteCache?.RecordPerformanceDegradation(_siteKey, _encryption, _direction, evalBucket, reasonCandidate, evalWorkers);
+            transitionEvent = EnterDisabledTransitionUnlocked(emitEvenWithoutActiveCompressedWorkers: true);
             switchReason = reasonCandidate;
             updatedSnap = BuildTelemetrySnapshotUnlocked(incrementSequence: true);
         }
 
         if (updatedSnap != null) _onTelemetryChanged?.Invoke(updatedSnap);
+        if (transitionEvent.HasValue) _onCompressionModeTransitionChanged?.Invoke(transitionEvent.Value);
         if (switchReason != null) _log?.Invoke($"[Auto-Compression 実測自動解除] {switchReason}（次ファイル境界から通常転送へ順次移行します）。");
         return switchReason != null;
     }
 
-    public void RecordFinalThroughputForLearning(
-        FileSizeBucket fallbackBucket,
-        double fallbackMBps,
-        double fallbackFilesPerSec = 0.0,
-        int fallbackWorkers = 1)
+    /// <summary>
+    /// P2-04 (v1.7.4): 有効な定常計測ウィンドウが 1 件以上存在し、かつ純粋な圧縮／非圧縮で完了した場合のみ学習保存する。
+    /// 転送全体平均値や未計測並列数を代替保存しないことで学習データの信頼性を保証する。
+    /// </summary>
+    public bool RecordSteadyThroughputForLearning()
     {
-        if (_siteCache == null) return;
+        if (_siteCache == null) return false;
         CompressionLearningState state;
         FileSizeBucket learnBucket;
         int learnWorkers;
@@ -947,32 +1065,47 @@ public sealed class TransferCompressionRuntimeTracker
         lock (_sync)
         {
             state = ComputeLearningStateUnlocked();
-            if (state == CompressionLearningState.Mixed) return;
+            if (state == CompressionLearningState.Mixed) return false;
+            if (_steadyWindowSamples <= 0 || _steadyTotalWeightSec <= 0.1) return false;
 
-            if (_steadyWindowSamples > 0 && _steadyTotalWeightSec > 0.1)
-            {
-                learnBucket = _steadyLastBucket;
-                learnWorkers = _steadyLastWorkers;
-                learnMBps = _steadyWeightedMBpsSum / _steadyTotalWeightSec;
-                learnFps = _steadyWeightedFpsSum / _steadyTotalWeightSec;
-            }
-            else
-            {
-                learnBucket = fallbackBucket;
-                learnWorkers = Math.Max(1, fallbackWorkers);
-                learnMBps = fallbackMBps;
-                learnFps = fallbackFilesPerSec;
-            }
+            learnBucket = _steadyLastBucket;
+            learnWorkers = Math.Max(1, _steadyLastWorkers);
+            learnMBps = _steadyWeightedMBpsSum / _steadyTotalWeightSec;
+            learnFps = _steadyWeightedFpsSum / _steadyTotalWeightSec;
         }
 
-        if (learnMBps <= 0.001 && learnFps <= 0.01) return;
+        if (learnMBps <= 0.001 && learnFps <= 0.01) return false;
         bool compressed = state == CompressionLearningState.PureCompressed;
         _siteCache.RecordMeasuredThroughput(_siteKey, _encryption, _direction, learnBucket, compressed, learnMBps, learnFps, learnWorkers);
+        return true;
+    }
+
+    /// <summary>
+    /// 後方互換オーバーロード: 既定では有効な定常ウィンドウが存在しない場合に代替値保存を行わない (allowFallbackWhenNoSteadyWindow=false)。
+    /// Auto-Turbo の確定済みスナップショット (validSampleWindows >= 1) からのみ明示的に allowFallbackWhenNoSteadyWindow=true を許可する。
+    /// </summary>
+    public bool RecordFinalThroughputForLearning(
+        FileSizeBucket fallbackBucket,
+        double fallbackMBps,
+        double fallbackFilesPerSec = 0.0,
+        int fallbackWorkers = 1,
+        bool allowFallbackWhenNoSteadyWindow = false)
+    {
+        if (RecordSteadyThroughputForLearning()) return true;
+        if (!allowFallbackWhenNoSteadyWindow || _siteCache == null) return false;
+
+        CompressionLearningState state = LearningState;
+        if (state == CompressionLearningState.Mixed) return false;
+        if (fallbackMBps <= 0.001 && fallbackFilesPerSec <= 0.01) return false;
+
+        bool compressed = state == CompressionLearningState.PureCompressed;
+        _siteCache.RecordMeasuredThroughput(_siteKey, _encryption, _direction, fallbackBucket, compressed, fallbackMBps, fallbackFilesPerSec, Math.Max(1, fallbackWorkers));
+        return true;
     }
 }
 
 /// <summary>
-/// v1.7.0〜v1.7.3 Auto-Compression 自動判定エンジン。
+/// v1.7.0〜v1.7.4 Auto-Compression 自動判定エンジン。
 /// </summary>
 public static class TransferCompressionPolicy
 {
@@ -1142,14 +1275,14 @@ public static class TransferCompressionPolicy
             ? TransferPerformanceMonitor.ClassifyFileSize(totalKnownBytes / sampledCount)
             : FileSizeBucket.Small;
 
-        if (cache != null && cache.ShouldAvoidCompression(siteKey, encryption, out string? cachedReason, direction, estBucket, targetWorkers))
+        if (cache != null && cache.ShouldAvoidCompressionWithStatus(siteKey, encryption, out string? cachedReason, out var avoidanceStatus, direction, estBucket, targetWorkers))
         {
             return new TransferCompressionDecision(
                 SettingEnabled: true,
                 AttemptCompression: false,
-                Status: TransferCompressionStatus.ServerUnsupported,
+                Status: avoidanceStatus,
                 RequestedAlgorithm: "none",
-                Reason: cachedReason ?? "サーバー非対応キャッシュ",
+                Reason: cachedReason ?? (avoidanceStatus == TransferCompressionStatus.AvoidedByPerformanceHistory ? "性能学習により通常転送を優先" : "サーバー非対応キャッシュ"),
                 CompressibleByteRatio: 0,
                 TotalEvaluatedBytes: totalKnownBytes);
         }

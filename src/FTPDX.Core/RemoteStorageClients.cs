@@ -4288,7 +4288,7 @@ internal sealed class WebDavRemoteStorageClient : IRemoteStorageClient
     private HttpRequestMessage CreateRequest(HttpMethod method, Uri uri)
     {
         var req = new HttpRequestMessage(method, uri);
-        req.Headers.UserAgent.ParseAdd("FTPDX/1.7.3");
+        req.Headers.UserAgent.ParseAdd("FTPDX/1.7.4");
         if (_sendPreemptiveBasicAuth && (!string.IsNullOrEmpty(_info.User) || !string.IsNullOrEmpty(_info.Password)))
         {
             string rawCreds = $"{_info.User ?? ""}:{_info.Password ?? ""}";
@@ -4759,6 +4759,12 @@ internal sealed class WebDavRemoteStorageClient : IRemoteStorageClient
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
             catch { }
+        }
+        // P2-06 (v1.7.4): 展開後の元ファイルサイズを事前確認できない場合は安全側へ倒し、
+        // 透過 HTTP 圧縮を要求せず通常の非圧縮 GET でダウンロードして完全性を保証する
+        if (requestFileCompression && resolvedExpectedSize < 0)
+        {
+            requestFileCompression = false;
         }
 
         for (int attempt = 0; attempt < 2; attempt++)
@@ -5368,7 +5374,7 @@ internal sealed class S3RemoteStorageClient : IRemoteStorageClient
         var http = _http ?? throw new IOException("Amazon S3 に接続されていません。");
         var (uri, canonicalPath) = BuildS3RequestTarget(_endpointHost, _info.Port, _useHttps, bucket, key, _info.S3ForcePathStyle, queryParams);
         using var req = new HttpRequestMessage(method, uri);
-        req.Headers.UserAgent.ParseAdd("FTPDX/1.7.3");
+        req.Headers.UserAgent.ParseAdd("FTPDX/1.7.4");
         if (content != null) req.Content = content;
 
         S3SigV4Signer.SignRequest(
@@ -5969,7 +5975,7 @@ internal sealed class S3RemoteStorageClient : IRemoteStorageClient
             async (content, tok) =>
             {
                 using var req = new HttpRequestMessage(HttpMethod.Put, uri);
-                req.Headers.UserAgent.ParseAdd("FTPDX/1.7.3");
+                req.Headers.UserAgent.ParseAdd("FTPDX/1.7.4");
                 req.Content = content;
                 S3SigV4Signer.SignRequest(
                     req,

@@ -17633,7 +17633,14 @@ public sealed class PlatformServicesTests : IDisposable
                         if (firstLine.StartsWith("PROPFIND ", StringComparison.OrdinalIgnoreCase))
                         {
                             statusLine = "HTTP/1.1 207 Multi-Status";
-                            body = System.Text.Encoding.UTF8.GetBytes("<?xml version=\"1.0\" encoding=\"utf-8\"?><d:multistatus xmlns:d=\"DAV:\"><d:response><d:href>/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>");
+                            if (firstLine.Contains("/site/index.html", StringComparison.Ordinal))
+                            {
+                                body = System.Text.Encoding.UTF8.GetBytes($"<?xml version=\"1.0\" encoding=\"utf-8\"?><d:multistatus xmlns:d=\"DAV:\"><d:response><d:href>/site/index.html</d:href><d:propstat><d:prop><d:resourcetype/><d:getcontentlength>{htmlPlainBytes.Length}</d:getcontentlength></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>");
+                            }
+                            else
+                            {
+                                body = System.Text.Encoding.UTF8.GetBytes("<?xml version=\"1.0\" encoding=\"utf-8\"?><d:multistatus xmlns:d=\"DAV:\"><d:response><d:href>/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>");
+                            }
                             extraHeaders = "Content-Type: application/xml\r\n";
                         }
                         else if (firstLine.Contains("/site/archive.gz", StringComparison.Ordinal))
@@ -17996,7 +18003,18 @@ public sealed class PlatformServicesTests : IDisposable
                         if (firstLine.StartsWith("PROPFIND ", StringComparison.OrdinalIgnoreCase))
                         {
                             statusLine = "HTTP/1.1 207 Multi-Status";
-                            body = System.Text.Encoding.UTF8.GetBytes("<?xml version=\"1.0\" encoding=\"utf-8\"?><d:multistatus xmlns:d=\"DAV:\"><d:response><d:href>/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>");
+                            if (firstLine.Contains("/site/doc.txt", StringComparison.Ordinal))
+                            {
+                                body = System.Text.Encoding.UTF8.GetBytes($"<?xml version=\"1.0\" encoding=\"utf-8\"?><d:multistatus xmlns:d=\"DAV:\"><d:response><d:href>/site/doc.txt</d:href><d:propstat><d:prop><d:resourcetype/><d:getcontentlength>{docPlain.Length}</d:getcontentlength></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>");
+                            }
+                            else if (firstLine.Contains("/site/broken.txt", StringComparison.Ordinal))
+                            {
+                                body = System.Text.Encoding.UTF8.GetBytes($"<?xml version=\"1.0\" encoding=\"utf-8\"?><d:multistatus xmlns:d=\"DAV:\"><d:response><d:href>/site/broken.txt</d:href><d:propstat><d:prop><d:resourcetype/><d:getcontentlength>{brokenPlain.Length}</d:getcontentlength></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>");
+                            }
+                            else
+                            {
+                                body = System.Text.Encoding.UTF8.GetBytes("<?xml version=\"1.0\" encoding=\"utf-8\"?><d:multistatus xmlns:d=\"DAV:\"><d:response><d:href>/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>");
+                            }
                             extraHeaders = "Content-Type: application/xml\r\n";
                         }
                         else if (firstLine.Contains("/site/doc.txt", StringComparison.Ordinal))
@@ -18437,6 +18455,252 @@ public sealed class PlatformServicesTests : IDisposable
 
             await Assert.ThrowsAsync<IOException>(async () =>
                 await dav.DownloadFileCoreAsync(outFile, "/site/truncated.html", expectedPlaintextSize: fullPlain.Length, null, CancellationToken.None));
+        }
+        finally
+        {
+            serverCts.Cancel();
+            try { listener.Stop(); } catch { }
+            try { await serverLoop; } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task ExecuteWithRetryDetailedAsync_PersistsModeSwitchPendingAcrossFailedReconnectAndCompletesAutoTurboTransition()
+    {
+        // P2-01 (v1.7.4):
+        // 1) Worker starts connected & compressed (workerId=0).
+        // 2) Compression is disabled -> tracker starts Auto-Turbo transition (transitionInProgress=true).
+        // 3) Mode-switch reconnect attempt 0 disconnects old client and THROWS IOException (client is now disconnected!).
+        // 4) Mode-switch reconnect attempt 1 succeeds on standard connection ->
+        //    EVEN THOUGH shouldReconnectForModeSwitch() is now false (client was disconnected!),
+        //    persistent modeSwitchPending MUST STILL invoke onModeSwitchReconnectCompleted(),
+        //    incrementing AppliedStandardSwitchCount AND completing Auto-Turbo transition (transitionInProgress=false)!
+        await using var engine = new FtpTransferEngine();
+        var opt = new ThroughputAutoTurboOptimizer(EncryptionOption.Sftp, windowDuration: TimeSpan.FromSeconds(3), stabilizationDelay: TimeSpan.FromSeconds(1));
+        opt.EvaluateWindow(0.5, 0, 0, 4, 4, 32, false, 100, FileSizeBucket.Large);
+        opt.EvaluateWindow(4.0, (long)(42.0 * 1024 * 1024), 20, 4, 4, 32, false, 80, FileSizeBucket.Large);
+        Assert.Equal(4, opt.BestWorkers);
+
+        var transitionEvents = new List<bool>();
+        var dec = new TransferCompressionDecision(true, true, TransferCompressionStatus.NegotiatedActive, "zlib@openssh.com", "test", 0.9, 1024 * 1024);
+        var tracker = new TransferCompressionRuntimeTracker(
+            dec, EncryptionOption.Sftp, "Upload", "sftp://retry-switch:22|u",
+            uncompressedBaselineMBps: 20.0,
+            uncompressedBaselineBucket: FileSizeBucket.Large,
+            uncompressedBaselineWorkers: 4,
+            defaultBucket: FileSizeBucket.Large,
+            onCompressionModeTransitionChanged: inProg =>
+            {
+                transitionEvents.Add(inProg);
+                opt.NotifyCompressionModeChanged(6.0, transitionInProgress: inProg);
+            });
+
+        tracker.ObserveSftpConnectionNegotiated(true, true, "zlib@openssh.com", workerId: 0);
+        Assert.False(tracker.EvaluateMeasuredPerformance(5.0, 8.0, AutoTurboPhaseState.Optimized, out _, FileSizeBucket.Large, 4));
+        Assert.True(tracker.EvaluateMeasuredPerformance(10.0, 8.0, AutoTurboPhaseState.Optimized, out _, FileSizeBucket.Large, 4));
+        Assert.True(tracker.IsTransitioningCompression);
+        Assert.Equal(new[] { true }, transitionEvents);
+        Assert.Null(opt.BestWorkers); // Baseline cleared on transition start!
+
+        bool connected = true;
+        bool compressed = true;
+        int reconnectAttempt = 0;
+
+        var res = await engine.ExecuteWithRetryDetailedAsync(
+            action: actTok =>
+            {
+                actTok.ThrowIfCancellationRequested();
+                Assert.True(connected);
+                Assert.False(compressed);
+                return Task.CompletedTask;
+            },
+            reconnect: recTok =>
+            {
+                recTok.ThrowIfCancellationRequested();
+                reconnectAttempt++;
+                if (reconnectAttempt == 1)
+                {
+                    // First mode-switch reconnect drops old compressed client and fails!
+                    connected = false;
+                    compressed = false;
+                    throw new IOException("Transient reconnect failure during mode switch");
+                }
+                connected = true;
+                compressed = false;
+                tracker.ObserveSftpConnectionNegotiated(false, false, "none", workerId: 0);
+                return Task.CompletedTask;
+            },
+            targetName: "retry_switch_file.txt",
+            log: _ => { },
+            ct: CancellationToken.None,
+            retryDelayOverrideMs: 0,
+            isClientConnected: () => connected,
+            shouldReconnectForModeSwitch: () => connected && compressed && !tracker.ShouldUseCompressionForNewConnection(),
+            onModeSwitchReconnectCompleted: () => tracker.RecordAppliedStandardSwitch(workerId: 0));
+
+        Assert.True(res.Success);
+        Assert.Equal(2, reconnectAttempt);
+        Assert.Equal(1, tracker.AppliedStandardSwitchCount);
+        Assert.False(tracker.IsTransitioningCompression);
+        Assert.Equal(new[] { true, false }, transitionEvents);
+    }
+
+    [Fact]
+    public void TransferCompressionRuntimeTracker_FallbackNotifiesAutoTurboTransitionAndResetsBaseline()
+    {
+        // P2-02 (v1.7.4):
+        // Both SFTP connect/reconnect fallback AND WebDAV decompression fallback MUST trigger
+        // onCompressionModeTransitionChanged so Auto-Turbo clears old compressed baselines cleanly!
+        var opt = new ThroughputAutoTurboOptimizer(EncryptionOption.WebDavHttps, windowDuration: TimeSpan.FromSeconds(3), stabilizationDelay: TimeSpan.FromSeconds(1));
+        opt.EvaluateWindow(0.5, 0, 0, 8, 8, 64, false, 200, FileSizeBucket.Large);
+        opt.EvaluateWindow(4.0, (long)(56.0 * 1024 * 1024), 25, 8, 8, 64, false, 175, FileSizeBucket.Large);
+        Assert.Equal(8, opt.BestWorkers);
+
+        var transitions = new List<bool>();
+        var dec = new TransferCompressionDecision(true, true, TransferCompressionStatus.NegotiatedActive, "http-gzip/deflate", "test", 0.9, 1024 * 1024);
+        var tracker = new TransferCompressionRuntimeTracker(
+            dec, EncryptionOption.WebDavHttps, "Download", "webdav://fb:443",
+            onCompressionModeTransitionChanged: inProg =>
+            {
+                transitions.Add(inProg);
+                opt.NotifyCompressionModeChanged(5.0, transitionInProgress: inProg);
+            });
+
+        tracker.ObserveWebDavDownloadTransfer("gzip", wireBytes: 5000, plaintextBytes: 25000, compressionWasRequested: true);
+        // WebDAV decompression fallback happens -> MUST immediately fire transition complete (false) & reset Auto-Turbo baseline!
+        tracker.RecordFallback("WebDAV gzip decompression failed");
+
+        Assert.Single(transitions);
+        Assert.False(transitions[0]);
+        Assert.Null(opt.BestWorkers);
+        Assert.Null(opt.BestMBps);
+    }
+
+    [Fact]
+    public void SiteCompressionCapabilityCache_ScopesPerformanceAvoidanceByWorkerCountAndSeparatesStatusFromServerUnsupported()
+    {
+        // P2-03 (v1.7.4):
+        // 1) Performance degradation recorded at 20 workers avoids compression at 20w with AvoidedByPerformanceHistory
+        //    (NOT ServerUnsupported!), while 5 workers on the SAME site/direction/bucket STILL attempts compression!
+        var cache = new SiteCompressionCapabilityCache();
+        string site = "sftp://cpu-bound:22|u";
+        var jobs = new List<TransferJob>
+        {
+            new("/app/a.html", "/tmp/a.html", 64 * 1024, true, TransferJobKind.FileTransfer),
+            new("/app/b.js", "/tmp/b.js", 64 * 1024, true, TransferJobKind.FileTransfer)
+        };
+
+        cache.RecordNegotiatedSuccess(site, EncryptionOption.Sftp, "zlib@openssh.com");
+        cache.RecordPerformanceDegradation(site, EncryptionOption.Sftp, "Upload", FileSizeBucket.Medium, "高 CPU 負荷 (92.0%)", workers: 20);
+
+        // At 20 workers -> avoided with distinct AvoidedByPerformanceHistory status!
+        var dec20 = TransferCompressionPolicy.EvaluateBatchCompression(true, EncryptionOption.Sftp, "Upload", jobs, cache, site, targetWorkers: 20);
+        Assert.False(dec20.AttemptCompression);
+        Assert.Equal(TransferCompressionStatus.AvoidedByPerformanceHistory, dec20.Status);
+
+        // At 5 workers -> NOT affected by 20-worker CPU degradation!
+        var dec5 = TransferCompressionPolicy.EvaluateBatchCompression(true, EncryptionOption.Sftp, "Upload", jobs, cache, site, targetWorkers: 5);
+        Assert.True(dec5.AttemptCompression);
+        Assert.Equal(TransferCompressionStatus.NegotiatedActive, dec5.Status);
+        Assert.True(cache.IsConfirmedCompressionSupported(site, EncryptionOption.Sftp));
+    }
+
+    [Fact]
+    public void TransferCompressionRuntimeTracker_RefusesFallbackLearningWhenNoSteadyWindowAndResetsStreakOnNonEvaluatedWindows()
+    {
+        // P2-04 & P2-05 (v1.7.4):
+        // 1) If zero steady windows were recorded, RecordSteadyThroughputForLearning() and default RecordFinalThroughputForLearning()
+        //    MUST return false and NOT pollute SiteCompressionCapabilityCache with overall report averages!
+        var cache = new SiteCompressionCapabilityCache();
+        string site = "sftp://strict-learn:22|u";
+        var decOff = new TransferCompressionDecision(false, false, TransferCompressionStatus.Disabled, "none", "OFF", 0, 0);
+        var noSteadyTracker = new TransferCompressionRuntimeTracker(decOff, EncryptionOption.Sftp, "Upload", site, cache, defaultBucket: FileSizeBucket.Large);
+
+        Assert.Equal(0, noSteadyTracker.SteadyWindowSampleCount);
+        Assert.False(noSteadyTracker.RecordSteadyThroughputForLearning());
+        Assert.False(noSteadyTracker.RecordFinalThroughputForLearning(FileSizeBucket.Large, 15.0, 5.0, 8));
+        Assert.False(cache.TryGetComparableUncompressedBaseline(site, EncryptionOption.Sftp, "Upload", FileSizeBucket.Large, 8, out _));
+
+        // 2) P2-05: NotifyNonEvaluatedWindowReset() (called on zero-byte window / stabilization delay / throttle)
+        //    MUST reset consecutive degradation streak to 0!
+        var decOn = new TransferCompressionDecision(true, true, TransferCompressionStatus.NegotiatedActive, "zlib@openssh.com", "test", 0.9, 1024 * 1024);
+        var compTracker = new TransferCompressionRuntimeTracker(
+            decOn, EncryptionOption.Sftp, "Upload", site, cache,
+            uncompressedBaselineMBps: 20.0,
+            uncompressedBaselineBucket: FileSizeBucket.Large,
+            uncompressedBaselineWorkers: 8,
+            defaultBucket: FileSizeBucket.Large);
+        compTracker.ObserveSftpConnectionNegotiated(true, true, "zlib@openssh.com", workerId: 0);
+
+        Assert.False(compTracker.EvaluateMeasuredPerformance(5.0, 10.0, AutoTurboPhaseState.Optimized, out _, FileSizeBucket.Large, 8));
+        Assert.Equal(1, compTracker.ConsecutiveDegradationCount);
+
+        // Zero-transfer or stabilization window occurs -> explicit reset!
+        compTracker.NotifyNonEvaluatedWindowReset();
+        Assert.Equal(0, compTracker.ConsecutiveDegradationCount);
+
+        // Next degraded window starts fresh at count=1 (does NOT trigger disable prematurely!)
+        Assert.False(compTracker.EvaluateMeasuredPerformance(15.0, 10.0, AutoTurboPhaseState.Optimized, out _, FileSizeBucket.Large, 8));
+        Assert.Equal(1, compTracker.ConsecutiveDegradationCount);
+        Assert.True(compTracker.ShouldUseCompressionForNewConnection());
+    }
+
+    [Fact]
+    public async Task WebDavRemoteStorageClient_FallsBackToStandardUncompressedGetWhenPlaintextSizeIsUnknown()
+    {
+        // P2-06 (v1.7.4):
+        // When a WebDAV server omits <d:getcontentlength> on PROPFIND (so expectedPlaintextSize remains unknown),
+        // DownloadFileAsync MUST conservatively omit Accept-Encoding and perform standard uncompressed GET
+        // instead of accepting an unverified compressed stream!
+        byte[] plainBytes = System.Text.Encoding.UTF8.GetBytes("<html><body>UNKNOWN_SIZE_CONSERVATIVE_UNCOMPRESSED_TEST</body></html>");
+        bool sawAcceptEncodingOnGet = false;
+
+        using var listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+        listener.Start();
+        int port = ((System.Net.IPEndPoint)listener.LocalEndpoint).Port;
+        using var serverCts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+
+        Task serverLoop = Task.Run(async () =>
+        {
+            while (!serverCts.IsCancellationRequested)
+            {
+                System.Net.Sockets.TcpClient? tcp = null;
+                try { tcp = await listener.AcceptTcpClientAsync(serverCts.Token); }
+                catch { break; }
+                using (tcp)
+                using (var ns = tcp.GetStream())
+                {
+                    var buf = new byte[4096];
+                    int n = await ns.ReadAsync(buf, 0, buf.Length, serverCts.Token);
+                    string req = System.Text.Encoding.ASCII.GetString(buf, 0, Math.Max(0, n));
+                    bool isPropfind = req.StartsWith("PROPFIND ", StringComparison.OrdinalIgnoreCase);
+                    if (!isPropfind && req.Contains("Accept-Encoding:", StringComparison.OrdinalIgnoreCase))
+                    {
+                        sawAcceptEncodingOnGet = true;
+                    }
+                    byte[] body = isPropfind
+                        ? System.Text.Encoding.UTF8.GetBytes("<?xml version=\"1.0\" encoding=\"utf-8\"?><d:multistatus xmlns:d=\"DAV:\"><d:response><d:href>/site/unknown_len.html</d:href><d:propstat><d:prop><d:resourcetype/></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>")
+                        : plainBytes;
+                    string status = isPropfind ? "HTTP/1.1 207 Multi-Status" : "HTTP/1.1 200 OK";
+                    string head = $"{status}\r\nContent-Length: {body.Length}\r\nConnection: close\r\n\r\n";
+                    await ns.WriteAsync(System.Text.Encoding.ASCII.GetBytes(head), serverCts.Token);
+                    await ns.WriteAsync(body, serverCts.Token);
+                }
+            }
+        });
+
+        try
+        {
+            var conn = new FtpConnectionInfo("127.0.0.1", port, "", "", EncryptionOption.WebDavHttp);
+            string outFile = Path.Combine(_tempRoot, "v174_unknown_len.html");
+            await using var dav = new WebDavRemoteStorageClient(conn, preferDownloadCompression: true);
+            await dav.ConnectAsync(conn, null, CancellationToken.None);
+
+            var st = await dav.DownloadFileAsync(outFile, "/site/unknown_len.html", null, CancellationToken.None);
+            Assert.Equal(FluentFTP.FtpStatus.Success, st);
+            Assert.False(sawAcceptEncodingOnGet); // Conservative standard GET used!
+            Assert.False(dav.IsCompressionActive);
+            Assert.Equal(plainBytes, File.ReadAllBytes(outFile));
         }
         finally
         {

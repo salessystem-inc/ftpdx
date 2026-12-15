@@ -14203,20 +14203,6 @@ public class FtpTransferEngine : IAsyncDisposable
             bkBaseWorkers = bkUncompProf.OptimalWorkers;
         }
 
-        var backupCompTracker = new TransferCompressionRuntimeTracker(
-            backupCompDecision,
-            connInfoSnapshot.Encryption,
-            "Backup",
-            backupSiteKey,
-            _siteCompressionCache,
-            onTelemetryChanged: tel => backupPerfMonitor.SetCompressionTelemetry(tel),
-            log: msg => log($"[バックアップ]{msg}"),
-            uncompressedBaselineMBps: bkBaseMBps,
-            uncompressedBaselineBucket: estBkBucket,
-            uncompressedBaselineWorkers: bkBaseWorkers,
-            defaultBucket: estBkBucket,
-            uncompressedBaselineFilesPerSec: bkBaseFps);
-
         int? backupLearnedOptimalHint = null;
         if (backupTurbo != null && uploadJobs.Count > 0)
         {
@@ -14229,17 +14215,27 @@ public class FtpTransferEngine : IAsyncDisposable
         ThroughputAutoTurboOptimizer? backupThroughputOptimizer = backupTurbo != null
             ? ThroughputAutoTurboOptimizer.CreateForProduction(connInfoSnapshot.Encryption, learnedOptimalHint: backupLearnedOptimalHint)
             : null;
+
+        // P2-01 & P2-02 (v1.7.4): 圧縮解除・フォールバック・移行完了の全状態遷移を単一コールバックへ統一接続
+        var backupCompTracker = new TransferCompressionRuntimeTracker(
+            backupCompDecision,
+            connInfoSnapshot.Encryption,
+            "Backup",
+            backupSiteKey,
+            _siteCompressionCache,
+            onTelemetryChanged: tel => backupPerfMonitor.SetCompressionTelemetry(tel),
+            log: msg => log($"[バックアップ]{msg}"),
+            uncompressedBaselineMBps: bkBaseMBps,
+            uncompressedBaselineBucket: estBkBucket,
+            uncompressedBaselineWorkers: bkBaseWorkers,
+            defaultBucket: estBkBucket,
+            uncompressedBaselineFilesPerSec: bkBaseFps,
+            onCompressionModeTransitionChanged: inProg =>
+                backupThroughputOptimizer?.NotifyCompressionModeChanged(backupPerfMonitor.Elapsed.TotalSeconds, transitionInProgress: inProg));
+
         var backupPoolCounters = new WorkerPoolRuntimeCounters(
             proc => backupPerfMonitor.RecordProcessingWorkersChanged(proc),
-            exitedWid =>
-            {
-                bool wasTrans = backupCompTracker.IsTransitioningCompression;
-                backupCompTracker.MarkWorkerExited(exitedWid);
-                if (wasTrans && !backupCompTracker.IsTransitioningCompression)
-                {
-                    backupThroughputOptimizer?.NotifyCompressionModeChanged(backupPerfMonitor.Elapsed.TotalSeconds, transitionInProgress: false);
-                }
-            });
+            exitedWid => backupCompTracker.MarkWorkerExited(exitedWid));
 
         void NotifyBackupThrottle(string reason, ConcurrencyErrorSeverity severity)
         {
@@ -14251,6 +14247,7 @@ public class FtpTransferEngine : IAsyncDisposable
                 backupPerfMonitor.Elapsed.TotalSeconds, adj.NewLimit,
                 Interlocked.Read(ref totalBytes), Volatile.Read(ref backedUpCount));
             backupPerfMonitor.ResetPerformanceWindowBaseline(backupPoolCounters.ProcessingWorkers);
+            backupCompTracker.NotifyNonEvaluatedWindowReset();
             if (adj.ShouldPersistLearnedCap)
             {
                 _learnedConcurrencyCache.RecordLearnedCap(backupSiteKey, adj.NewLimit);
@@ -14493,14 +14490,7 @@ public class FtpTransferEngine : IAsyncDisposable
                             connInfoSnapshot.Encryption.IsSftp() &&
                             clientSlot.Current is { IsConnected: true, IsCompressionActive: true } &&
                             !backupCompTracker.ShouldUseCompressionForNewConnection(),
-                        onModeSwitchReconnectCompleted: () =>
-                        {
-                            backupCompTracker.RecordAppliedStandardSwitch(workerIdx);
-                            if (!backupCompTracker.IsTransitioningCompression)
-                            {
-                                backupThroughputOptimizer?.NotifyCompressionModeChanged(backupPerfMonitor.Elapsed.TotalSeconds, transitionInProgress: false);
-                            }
-                        });
+                        onModeSwitchReconnectCompleted: () => backupCompTracker.RecordAppliedStandardSwitch(workerIdx));
                     }
                     catch (OperationCanceledException)
                     {
@@ -14626,6 +14616,10 @@ public class FtpTransferEngine : IAsyncDisposable
                 ? (curLimit, procWorkers, remJobs) =>
                 {
                     bool inStab = backupThroughputOptimizer.IsInStabilizationDelay(backupPerfMonitor.Elapsed.TotalSeconds);
+                    if (inStab)
+                    {
+                        backupCompTracker.NotifyNonEvaluatedWindowReset();
+                    }
                     if (!backupPerfMonitor.TryConsumeAtomicPerformanceWindow(backupThroughputOptimizer.WindowDuration, procWorkers, forceResetOnly: inStab, out var atomicWin))
                     {
                         return null;
@@ -14645,14 +14639,14 @@ public class FtpTransferEngine : IAsyncDisposable
                             {
                                 log($"[バックアップ]{finalDec.LogMessage}");
                             }
-                            // P2-02..P2-05 (v1.7.3): 並列最適化確定後に、持続済み・並列変更なし・安全制御なし・Optimized 状態でのみ圧縮評価
+                            // P2-05 (v1.7.4): 転送量ゼロ等の評価不能ウィンドウも明示リセットし連続判定の持ち越しを防止
                             if (atomicWin.DurationSec > 0.1 && (atomicWin.DeltaBytes > 0 || atomicWin.DeltaFiles > 0))
                             {
                                 double bkWinMBps = atomicWin.DeltaBytes / (1024.0 * 1024.0) / atomicWin.DurationSec;
                                 double bkWinFps = atomicWin.DeltaFiles / atomicWin.DurationSec;
                                 bool safetyActive = !approved || backupTurbo.IsInTemporaryBackoffCooldown ||
                                                     Interlocked.Read(ref _globalThrottleUntilTicks) > DateTime.UtcNow.Ticks;
-                                if (backupCompTracker.EvaluateMeasuredPerformance(
+                                backupCompTracker.EvaluateMeasuredPerformance(
                                     atomicWin.EndElapsedSec,
                                     bkWinMBps,
                                     finalDec.PhaseState,
@@ -14663,12 +14657,11 @@ public class FtpTransferEngine : IAsyncDisposable
                                     parallelAdjustmentOccurred: finalDec.Action != AutoTurboSpeedAction.None,
                                     safetyThrottleOrCooldownActive: safetyActive,
                                     measuredWindowFilesPerSec: bkWinFps,
-                                    windowDurationSec: atomicWin.DurationSec))
-                                {
-                                    backupThroughputOptimizer.NotifyCompressionModeChanged(
-                                        atomicWin.EndElapsedSec,
-                                        transitionInProgress: backupCompTracker.IsTransitioningCompression);
-                                }
+                                    windowDurationSec: atomicWin.DurationSec);
+                            }
+                            else
+                            {
+                                backupCompTracker.NotifyNonEvaluatedWindowReset();
                             }
                         });
                 }
@@ -14686,13 +14679,18 @@ public class FtpTransferEngine : IAsyncDisposable
                         double bkWinFps = manWin.DeltaFiles / manWin.DurationSec;
                         bool safetyActive = Interlocked.Read(ref _globalThrottleUntilTicks) > DateTime.UtcNow.Ticks;
                         bool sustained = procWorkers > 0 && manWin.TimeWeightedAverageProcessingWorkers >= Math.Max(1, manualLimit) * 0.60;
+                        int measuredWorkers = Math.Clamp((int)Math.Round(manWin.TimeWeightedAverageProcessingWorkers), 1, Math.Max(1, manualLimit));
                         backupCompTracker.EvaluateMeasuredPerformance(
                             manWin.EndElapsedSec, bkWinMBps, AutoTurboPhaseState.Manual, out _,
-                            currentBucket: manWin.DominantBucket, currentWorkers: manualLimit,
+                            currentBucket: manWin.DominantBucket, currentWorkers: measuredWorkers,
                             windowWasSustained: sustained, parallelAdjustmentOccurred: false,
                             safetyThrottleOrCooldownActive: safetyActive,
                             measuredWindowFilesPerSec: bkWinFps,
                             windowDurationSec: manWin.DurationSec);
+                    }
+                    else
+                    {
+                        backupCompTracker.NotifyNonEvaluatedWindowReset();
                     }
                 }
                 : null);
@@ -14725,11 +14723,10 @@ public class FtpTransferEngine : IAsyncDisposable
             speedImprovementBasis: backupThroughputOptimizer?.SpeedImprovementBasis,
             optimizationChangeCount: backupThroughputOptimizer?.OptimizationChangeCount ?? 0);
 
-        // P2-02 & P2-03 (v1.7.3):
-        // 1) Auto-Turbo 最適並列学習 (Auto-Turbo ON 時)
-        // 2) Auto-Compression 比較性能学習 (Auto-Turbo ON/OFF 独立・純粋圧縮/非圧縮のみ保存・混在 Mixed は除外)
+        // P2-04 (v1.7.4): 失敗ゼロ・キャンセルゼロ・純粋圧縮/非圧縮状態かつ有効定常計測区間が存在する場合のみ学習保存
+        // （転送全体の平均値や未計測の fixedBackupWorkers を代替保存しない）
         CompressionLearningState bkLearnState = backupCompTracker.LearningState;
-        bool bkCleanFinished = finalBacked >= 5 && !wasCanceled && !authFailed && !backupPoolSummary.SecurityRejected;
+        bool bkCleanFinished = finalBacked >= 5 && finalFailed == 0 && !wasCanceled && !authFailed && !backupPoolSummary.SecurityRejected;
         if (bkCleanFinished && bkLearnState != CompressionLearningState.Mixed)
         {
             if (backupThroughputOptimizer != null &&
@@ -14748,15 +14745,11 @@ public class FtpTransferEngine : IAsyncDisposable
                     ConfidenceSamples: bkSamples,
                     MeasuredAtUtc: DateTime.UtcNow,
                     CompressionActive: bkPureComp));
-                backupCompTracker.RecordFinalThroughputForLearning(bkBestBucket, bkBestMb, bkBestFps, bkBestW);
+                backupCompTracker.RecordFinalThroughputForLearning(bkBestBucket, bkBestMb, bkBestFps, bkBestW, allowFallbackWhenNoSteadyWindow: bkSamples >= 1);
             }
             else
             {
-                backupCompTracker.RecordFinalThroughputForLearning(
-                    bkPerfReport.DominantSizeBucket,
-                    bkPerfReport.AverageMBps,
-                    bkPerfReport.AverageFilesPerSec,
-                    fixedBackupWorkers);
+                backupCompTracker.RecordSteadyThroughputForLearning();
             }
         }
 
@@ -18254,20 +18247,6 @@ public class FtpTransferEngine : IAsyncDisposable
             txBaseWorkers = uncompProf.OptimalWorkers;
         }
 
-        var compTracker = new TransferCompressionRuntimeTracker(
-            compDecision,
-            connInfoSnapshot.Encryption,
-            directionLabel,
-            siteKey,
-            _siteCompressionCache,
-            onTelemetryChanged: tel => perfMonitor.SetCompressionTelemetry(tel),
-            log: log,
-            uncompressedBaselineMBps: txBaseMBps,
-            uncompressedBaselineBucket: estBucket,
-            uncompressedBaselineWorkers: txBaseWorkers,
-            defaultBucket: estBucket,
-            uncompressedBaselineFilesPerSec: txBaseFps);
-
         int? learnedOptimalHint = null;
         if (turboController != null && jobs.Count > 0)
         {
@@ -18280,6 +18259,23 @@ public class FtpTransferEngine : IAsyncDisposable
         ThroughputAutoTurboOptimizer? throughputOptimizer = turboController != null
             ? ThroughputAutoTurboOptimizer.CreateForProduction(connInfoSnapshot.Encryption, learnedOptimalHint: learnedOptimalHint)
             : null;
+
+        // P2-01 & P2-02 (v1.7.4): 圧縮解除・フォールバック・移行完了の全状態遷移を単一コールバックへ統一接続
+        var compTracker = new TransferCompressionRuntimeTracker(
+            compDecision,
+            connInfoSnapshot.Encryption,
+            directionLabel,
+            siteKey,
+            _siteCompressionCache,
+            onTelemetryChanged: tel => perfMonitor.SetCompressionTelemetry(tel),
+            log: log,
+            uncompressedBaselineMBps: txBaseMBps,
+            uncompressedBaselineBucket: estBucket,
+            uncompressedBaselineWorkers: txBaseWorkers,
+            defaultBucket: estBucket,
+            uncompressedBaselineFilesPerSec: txBaseFps,
+            onCompressionModeTransitionChanged: inProg =>
+                throughputOptimizer?.NotifyCompressionModeChanged(perfMonitor.Elapsed.TotalSeconds, transitionInProgress: inProg));
         log($"[性能計測開始] 転送対象 {total:N0} ファイル ({directionLabel} / {connInfoSnapshot.Encryption})");
 
         var uploadJobsInBatch = jobs.Where(j => j.IsUpload).ToList();
@@ -18360,15 +18356,7 @@ public class FtpTransferEngine : IAsyncDisposable
 
         var poolCounters = new WorkerPoolRuntimeCounters(
             proc => perfMonitor.RecordProcessingWorkersChanged(proc),
-            exitedWid =>
-            {
-                bool wasTrans = compTracker.IsTransitioningCompression;
-                compTracker.MarkWorkerExited(exitedWid);
-                if (wasTrans && !compTracker.IsTransitioningCompression)
-                {
-                    throughputOptimizer?.NotifyCompressionModeChanged(perfMonitor.Elapsed.TotalSeconds, transitionInProgress: false);
-                }
-            });
+            exitedWid => compTracker.MarkWorkerExited(exitedWid));
         long lastLiveEmitTicks = 0;
         long lastPeriodicEvalTicks = 0;
         void EmitLivePerformanceSnapshotThrottled(bool force = false)
@@ -18440,6 +18428,7 @@ public class FtpTransferEngine : IAsyncDisposable
                 perfMonitor.Elapsed.TotalSeconds, adj.NewLimit,
                 Interlocked.Read(ref totalBytes), Volatile.Read(ref completed));
             perfMonitor.ResetPerformanceWindowBaseline(poolCounters.ProcessingWorkers);
+            compTracker.NotifyNonEvaluatedWindowReset();
             if (adj.ShouldPersistLearnedCap)
             {
                 _learnedConcurrencyCache.RecordLearnedCap(siteKey, adj.NewLimit);
@@ -19059,14 +19048,7 @@ public class FtpTransferEngine : IAsyncDisposable
                             connInfoSnapshot.Encryption.IsSftp() &&
                             clientSlot.Current is { IsConnected: true, IsCompressionActive: true } &&
                             !compTracker.ShouldUseCompressionForNewConnection(),
-                        onModeSwitchReconnectCompleted: () =>
-                        {
-                            compTracker.RecordAppliedStandardSwitch(workerIdx);
-                            if (!compTracker.IsTransitioningCompression)
-                            {
-                                throughputOptimizer?.NotifyCompressionModeChanged(perfMonitor.Elapsed.TotalSeconds, transitionInProgress: false);
-                            }
-                        });
+                        onModeSwitchReconnectCompleted: () => compTracker.RecordAppliedStandardSwitch(workerIdx));
                     }
                     catch (OperationCanceledException)
                     {
@@ -19207,6 +19189,10 @@ public class FtpTransferEngine : IAsyncDisposable
                 ? (curLimit, procWorkers, remJobs) =>
                 {
                     bool inStab = throughputOptimizer.IsInStabilizationDelay(perfMonitor.Elapsed.TotalSeconds);
+                    if (inStab)
+                    {
+                        compTracker.NotifyNonEvaluatedWindowReset();
+                    }
                     if (!perfMonitor.TryConsumeAtomicPerformanceWindow(throughputOptimizer.WindowDuration, procWorkers, forceResetOnly: inStab, out var atomicWin))
                     {
                         return null;
@@ -19233,14 +19219,14 @@ public class FtpTransferEngine : IAsyncDisposable
                                     : "status.auto_turbo_active";
                                 AutoTurboStatusChanged?.Invoke(LocalizationManager.T(badgeKey, finalDec.TargetWorkers));
                             }
-                            // P2-02..P2-05 (v1.7.3): 並列最適化確定後に、持続済み・並列変更なし・安全制御なし・Optimized 状態でのみ圧縮評価
+                            // P2-05 (v1.7.4): 転送量ゼロ等の評価不能ウィンドウも明示リセットし連続判定の持ち越しを防止
                             if (atomicWin.DurationSec > 0.1 && (atomicWin.DeltaBytes > 0 || atomicWin.DeltaFiles > 0))
                             {
                                 double winMBps = atomicWin.DeltaBytes / (1024.0 * 1024.0) / atomicWin.DurationSec;
                                 double winFps = atomicWin.DeltaFiles / atomicWin.DurationSec;
                                 bool safetyActive = !approved || turboController.IsInTemporaryBackoffCooldown ||
                                                     Interlocked.Read(ref _globalThrottleUntilTicks) > DateTime.UtcNow.Ticks;
-                                if (compTracker.EvaluateMeasuredPerformance(
+                                compTracker.EvaluateMeasuredPerformance(
                                     atomicWin.EndElapsedSec,
                                     winMBps,
                                     finalDec.PhaseState,
@@ -19251,12 +19237,11 @@ public class FtpTransferEngine : IAsyncDisposable
                                     parallelAdjustmentOccurred: finalDec.Action != AutoTurboSpeedAction.None,
                                     safetyThrottleOrCooldownActive: safetyActive,
                                     measuredWindowFilesPerSec: winFps,
-                                    windowDurationSec: atomicWin.DurationSec))
-                                {
-                                    throughputOptimizer.NotifyCompressionModeChanged(
-                                        atomicWin.EndElapsedSec,
-                                        transitionInProgress: compTracker.IsTransitioningCompression);
-                                }
+                                    windowDurationSec: atomicWin.DurationSec);
+                            }
+                            else
+                            {
+                                compTracker.NotifyNonEvaluatedWindowReset();
                             }
                         });
                 }
@@ -19274,13 +19259,18 @@ public class FtpTransferEngine : IAsyncDisposable
                         double winFps = manWin.DeltaFiles / manWin.DurationSec;
                         bool safetyActive = Interlocked.Read(ref _globalThrottleUntilTicks) > DateTime.UtcNow.Ticks;
                         bool sustained = procWorkers > 0 && manWin.TimeWeightedAverageProcessingWorkers >= Math.Max(1, manualLimit) * 0.60;
+                        int measuredWorkers = Math.Clamp((int)Math.Round(manWin.TimeWeightedAverageProcessingWorkers), 1, Math.Max(1, manualLimit));
                         compTracker.EvaluateMeasuredPerformance(
                             manWin.EndElapsedSec, winMBps, AutoTurboPhaseState.Manual, out _,
-                            currentBucket: manWin.DominantBucket, currentWorkers: manualLimit,
+                            currentBucket: manWin.DominantBucket, currentWorkers: measuredWorkers,
                             windowWasSustained: sustained, parallelAdjustmentOccurred: false,
                             safetyThrottleOrCooldownActive: safetyActive,
                             measuredWindowFilesPerSec: winFps,
                             windowDurationSec: manWin.DurationSec);
+                    }
+                    else
+                    {
+                        compTracker.NotifyNonEvaluatedWindowReset();
                     }
                 }
                 : null);
@@ -19340,11 +19330,13 @@ public class FtpTransferEngine : IAsyncDisposable
             optimizationChangeCount: throughputOptimizer?.OptimizationChangeCount ?? 0);
 
         LastTransferPerformanceReport = finalPerfReport;
-        // P2-02 & P2-03 (v1.7.3):
-        // 1) Auto-Turbo 最適並列学習 (Auto-Turbo ON 時)
-        // 2) Auto-Compression 比較性能学習 (Auto-Turbo ON/OFF 独立・純粋圧縮/非圧縮のみ保存・混在 Mixed は除外)
+        // P2-04 (v1.7.4): 失敗ゼロ・キャンセルゼロ・純粋圧縮/非圧縮状態かつ有効定常計測区間が存在する場合のみ学習保存
+        // （転送全体の平均値や未計測の fixedManualWorkers を代替保存しない）
         CompressionLearningState txLearnState = compTracker.LearningState;
-        bool txCleanFinished = finalPerfReport.CompletedFiles >= 5 && !wasCanceled && !authFailed && !transferPoolSummary.SecurityRejected;
+        bool txCleanFinished = finalPerfReport.CompletedFiles >= 5 &&
+                               finalPerfReport.FailedFiles == 0 &&
+                               finalPerfReport.CanceledFiles == 0 &&
+                               !wasCanceled && !authFailed && !transferPoolSummary.SecurityRejected;
         if (txCleanFinished && txLearnState != CompressionLearningState.Mixed)
         {
             if (throughputOptimizer != null &&
@@ -19363,15 +19355,11 @@ public class FtpTransferEngine : IAsyncDisposable
                     ConfidenceSamples: bestProfWindows,
                     MeasuredAtUtc: DateTime.UtcNow,
                     CompressionActive: txPureComp));
-                compTracker.RecordFinalThroughputForLearning(bestProfBucket, bestProfMb, bestProfFps, bestProfW);
+                compTracker.RecordFinalThroughputForLearning(bestProfBucket, bestProfMb, bestProfFps, bestProfW, allowFallbackWhenNoSteadyWindow: bestProfWindows >= 1);
             }
             else
             {
-                compTracker.RecordFinalThroughputForLearning(
-                    finalPerfReport.DominantSizeBucket,
-                    finalPerfReport.AverageMBps,
-                    finalPerfReport.AverageFilesPerSec,
-                    fixedManualWorkers);
+                compTracker.RecordSteadyThroughputForLearning();
             }
         }
 
@@ -19709,15 +19697,20 @@ public class FtpTransferEngine : IAsyncDisposable
             }
         }
 
+        // P2-01 (v1.7.4): 圧縮解除による再接続要求を単一試行ではなく接続切り替え処理全体の状態として保持する。
+        // 初回再接続に失敗して未接続状態へ遷移した後、次回再試行で通常接続に成功した場合も移行完了通知を確実に発火させる。
+        bool modeSwitchPending = false;
         for (int attempt = 0; attempt <= maxRetries; attempt++)
         {
             if (attempt > 0) onRetryAttempt?.Invoke();
             bool waitedThrottleOnThisAttempt = false;
 
-            // P2-02 (v1.5.4): 試行開始時に未接続状態であれば、直接接続せず必ず共通の再接続パイプライン
-            // （最新グローバル待機期限・最新並列上限確認・再接続中状態管理・認証/セキュリティ/制限分類）を通す
-            bool needModeSwitch = shouldReconnectForModeSwitch?.Invoke() == true;
-            if ((isClientConnected != null && !isClientConnected()) || needModeSwitch)
+            if (!modeSwitchPending && shouldReconnectForModeSwitch?.Invoke() == true)
+            {
+                modeSwitchPending = true;
+            }
+            // P2-02 (v1.5.4): 試行開始時に未接続状態またはモード切替保留中であれば、必ず共通の再接続パイプラインを通す
+            if ((isClientConnected != null && !isClientConnected()) || modeSwitchPending)
             {
                 waitedThrottleOnThisAttempt = true;
                 var (reconnected, terminal, recErr) = await RunManagedReconnectStepAsync(attempt);
@@ -19736,8 +19729,9 @@ public class FtpTransferEngine : IAsyncDisposable
                     if (recBackoff > 0) await Task.Delay(recBackoff, ct);
                     continue;
                 }
-                if (needModeSwitch)
+                if (modeSwitchPending)
                 {
+                    modeSwitchPending = false;
                     onModeSwitchReconnectCompleted?.Invoke();
                 }
             }
