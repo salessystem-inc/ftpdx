@@ -328,6 +328,7 @@ public sealed class TransferPerformanceMonitor
     private double _peakMBps;
     private double _peakFilesPerSec;
     private long _peakWorkingSetBytes;
+    private TimeSpan _priorSequentialWallDuration = TimeSpan.Zero;
     private string _compressionSummary = "OFF (通常転送)";
 
     public TransferPerformanceMonitor(
@@ -427,9 +428,14 @@ public sealed class TransferPerformanceMonitor
     public void AddPriorPhaseDurations(IReadOnlyDictionary<TransferPhaseKind, TimeSpan>? priorPhases)
     {
         if (priorPhases == null || priorPhases.Count == 0) return;
-        foreach (var kv in priorPhases)
+        lock (_sync)
         {
-            if (kv.Value > TimeSpan.Zero) AddPhaseDuration(kv.Key, kv.Value);
+            foreach (var kv in priorPhases)
+            {
+                if (kv.Value <= TimeSpan.Zero) continue;
+                _phaseDurations[kv.Key] = _phaseDurations.TryGetValue(kv.Key, out var prev) ? prev + kv.Value : kv.Value;
+                _priorSequentialWallDuration += kv.Value;
+            }
         }
     }
 
@@ -613,12 +619,10 @@ public sealed class TransferPerformanceMonitor
         SampleProcessMemorySafe();
         TimeSpan monitorElapsed = _elapsedProvider();
         if (monitorElapsed < TimeSpan.Zero) monitorElapsed = TimeSpan.Zero;
-        TimeSpan priorSequential = TimeSpan.Zero;
+        TimeSpan priorSequential;
         lock (_sync)
         {
-            if (_phaseDurations.TryGetValue(TransferPhaseKind.LocalScan, out var ls)) priorSequential += ls;
-            if (_phaseDurations.TryGetValue(TransferPhaseKind.RemoteScan, out var rs)) priorSequential += rs;
-            if (_phaseDurations.TryGetValue(TransferPhaseKind.PreUploadBackup, out var bk)) priorSequential += bk;
+            priorSequential = _priorSequentialWallDuration;
         }
         TimeSpan wall = monitorElapsed + priorSequential;
         double secs = Math.Max(0.001, wall.TotalSeconds);
