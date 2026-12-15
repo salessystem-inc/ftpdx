@@ -2,7 +2,7 @@
   "code": "ja",
   "name": "日本語",
   "author": "salessystem-inc",
-  "version": "1.6.3",
+  "version": "1.7.0",
   "strings": {
     "app.title": "FTPDX {0} — 軽量・高耐久 並列FTP/FTPSクライアント",
     "app.about_title": "FTPDX バージョン情報",
@@ -697,6 +697,10 @@
     "status.detailed_perf_log_changed": "詳細性能計測ログ: {0}",
     "perf.canceled_files": "キャンセル",
     "perf.worker_subphases": "ワーカー累積内訳",
-    "perf.scan_errors": "内 探索エラー"
+    "perf.scan_errors": "内 探索エラー",
+    "perf.backup_perf": "事前バックアップ性能",
+    "action.auto_compression": "Auto-Compression",
+    "tip.auto_compression": "対応するサーバーとの通信時にデータを自動圧縮し、通信量の削減と転送速度の向上を図ります。サーバーやローカルPCに保存されるファイルの内容・形式は変更されません。圧縮に対応していない場合や、圧縮による速度向上が見込めない場合は通常の転送を行います。",
+    "perf.opt_changes": "並列変更回数"
   }
 }

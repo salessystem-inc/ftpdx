@@ -2,7 +2,7 @@
   "code": "en",
   "name": "English",
   "author": "salessystem-inc",
-  "version": "1.6.3",
+  "version": "1.7.0",
   "strings": {
     "app.title": "FTPDX {0} — Lightweight Resilient Parallel FTP/FTPS Client",
     "app.about_title": "About FTPDX",
@@ -697,6 +697,10 @@
     "status.detailed_perf_log_changed": "Detailed performance log: {0}",
     "perf.canceled_files": "Canceled",
     "perf.worker_subphases": "Worker Accumulated Sub-Phases",
-    "perf.scan_errors": "incl. scan errors"
+    "perf.scan_errors": "incl. scan errors",
+    "perf.backup_perf": "Pre-Upload Backup Performance",
+    "action.auto_compression": "Auto-Compression",
+    "tip.auto_compression": "Automatically compresses data during transfers with compatible servers to reduce network traffic and improve transfer performance. The content and format of files stored on the server or local computer remain unchanged. Standard transfers are used when compression is unsupported or is not expected to improve performance.",
+    "perf.opt_changes": "Concurrency Changes"
   }
 }

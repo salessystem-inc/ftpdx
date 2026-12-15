@@ -174,6 +174,15 @@ public sealed class WorkerPoolRuntimeCounters
     private int _maxConcurrentActive;
     private int _maxConcurrentProcessing;
     private Action? _throughputEvalTrigger;
+    private Action<int>? _onProcessingWorkersChanged;
+
+    public WorkerPoolRuntimeCounters(Action<int>? onProcessingWorkersChanged = null)
+    {
+        _onProcessingWorkersChanged = onProcessingWorkersChanged;
+    }
+
+    internal void SetProcessingWorkersChangedHandler(Action<int>? handler)
+        => Interlocked.Exchange(ref _onProcessingWorkersChanged, handler);
 
     public int ConnectingWorkers { get { lock (_sync) return _connectingIds.Count; } }
     public int ActiveWorkers { get { lock (_sync) return _activeHealthyIds.Count; } }
@@ -216,8 +225,24 @@ public sealed class WorkerPoolRuntimeCounters
         }
     }
 
+    private int CountProcessingUnlocked()
+    {
+        int p = 0;
+        foreach (int wid in _inJobIds)
+        {
+            if (_activeHealthyIds.Contains(wid)) p++;
+        }
+        if (p > _maxConcurrentProcessing) _maxConcurrentProcessing = p;
+        return p;
+    }
+
+    private void NotifyProcessingChanged(int count)
+        => Volatile.Read(ref _onProcessingWorkersChanged)?.Invoke(count);
+
     internal int MarkConnectedHealthy(int wid)
     {
+        int activeCount;
+        int procCount;
         lock (_sync)
         {
             _connectingIds.Remove(wid);
@@ -226,33 +251,41 @@ public sealed class WorkerPoolRuntimeCounters
             _activeHealthyIds.Add(wid);
             if (_activeHealthyIds.Count > _maxConcurrentActive)
                 _maxConcurrentActive = _activeHealthyIds.Count;
-            UpdateMaxProcessingUnlocked();
-            return _activeHealthyIds.Count;
+            procCount = CountProcessingUnlocked();
+            activeCount = _activeHealthyIds.Count;
         }
+        NotifyProcessingChanged(procCount);
+        return activeCount;
     }
 
     internal void MarkJobStarted(int wid)
     {
+        int procCount;
         lock (_sync)
         {
             _inJobIds.Add(wid);
-            UpdateMaxProcessingUnlocked();
+            procCount = CountProcessingUnlocked();
         }
+        NotifyProcessingChanged(procCount);
     }
 
     internal void MarkJobEnded(int wid)
     {
+        int procCount;
         lock (_sync)
         {
             _inJobIds.Remove(wid);
+            procCount = CountProcessingUnlocked();
         }
+        NotifyProcessingChanged(procCount);
     }
 
     /// <summary>
-    /// P2-03 (v1.6.3): 再接続中は ActiveWorkers / ProcessingWorkers の両方から即時除外し、復帰後に復元する。
+    /// P2-03 (v1.6.3) / P2-02 (v1.6.4): 再接続中は ActiveWorkers / ProcessingWorkers の両方から即時除外し、復帰後に復元する。
     /// </summary>
     public void MarkReconnecting(int wid, bool isReconnecting)
     {
+        int procCount;
         lock (_sync)
         {
             if (_disconnectingIds.Contains(wid)) return;
@@ -267,17 +300,15 @@ public sealed class WorkerPoolRuntimeCounters
                 _activeHealthyIds.Add(wid);
                 if (_activeHealthyIds.Count > _maxConcurrentActive)
                     _maxConcurrentActive = _activeHealthyIds.Count;
-                UpdateMaxProcessingUnlocked();
             }
+            procCount = CountProcessingUnlocked();
         }
+        NotifyProcessingChanged(procCount);
     }
 
-    /// <summary>
-    /// P2-03 (v1.6.3): 終了または縮退決定後のクライアント切断・解放開始前に呼び出し、
-    /// 実稼働数から即時除外しつつ切断中カウント (DisconnectingWorkers) で追跡する。
-    /// </summary>
     internal void MarkDisconnecting(int wid)
     {
+        int procCount;
         lock (_sync)
         {
             _connectingIds.Remove(wid);
@@ -285,11 +316,14 @@ public sealed class WorkerPoolRuntimeCounters
             _inJobIds.Remove(wid);
             _reconnectingIds.Remove(wid);
             _disconnectingIds.Add(wid);
+            procCount = CountProcessingUnlocked();
         }
+        NotifyProcessingChanged(procCount);
     }
 
     internal void MarkExited(int wid)
     {
+        int procCount;
         lock (_sync)
         {
             _connectingIds.Remove(wid);
@@ -297,17 +331,9 @@ public sealed class WorkerPoolRuntimeCounters
             _inJobIds.Remove(wid);
             _reconnectingIds.Remove(wid);
             _disconnectingIds.Remove(wid);
+            procCount = CountProcessingUnlocked();
         }
-    }
-
-    private void UpdateMaxProcessingUnlocked()
-    {
-        int p = 0;
-        foreach (int wid in _inJobIds)
-        {
-            if (_activeHealthyIds.Contains(wid)) p++;
-        }
-        if (p > _maxConcurrentProcessing) _maxConcurrentProcessing = p;
+        NotifyProcessingChanged(procCount);
     }
 
     internal void SetThroughputEvalTrigger(Action? trigger)
@@ -924,11 +950,24 @@ public sealed class AutoTurboConcurrencyController
         long? expectedSafetyEpoch = null,
         bool isGlobalThrottleActive = false)
     {
+        var r = TryApplyThroughputAdjustmentWithEpoch(desiredWorkers, expectedSafetyEpoch, isGlobalThrottleActive);
+        return (r.Changed, r.PreviousLimit, r.AppliedLimit);
+    }
+
+    /// <summary>
+    /// P2-03 (v1.6.4): 適用時点の安全世代番号 (AppliedSafetyEpoch) を併せて返し、
+    /// 適用後のワーカー起動中に別ワーカーから安全減速が発生した場合でも確実に古い確定処理を棄却できるようにする。
+    /// </summary>
+    public (bool Changed, int PreviousLimit, int AppliedLimit, long AppliedSafetyEpoch) TryApplyThroughputAdjustmentWithEpoch(
+        int desiredWorkers,
+        long? expectedSafetyEpoch = null,
+        bool isGlobalThrottleActive = false)
+    {
         lock (_sync)
         {
             if (expectedSafetyEpoch.HasValue && expectedSafetyEpoch.Value != _safetyEpoch)
             {
-                return (false, _currentLimit, _currentLimit);
+                return (false, _currentLimit, _currentLimit, _safetyEpoch);
             }
 
             int clamped = Math.Clamp(desiredWorkers, 1, _effectiveCeiling);
@@ -936,19 +975,30 @@ public sealed class AutoTurboConcurrencyController
             {
                 if (isGlobalThrottleActive || _utcNowProvider() < _temporaryBackoffCooldownUntilUtc)
                 {
-                    return (false, _currentLimit, _currentLimit);
+                    return (false, _currentLimit, _currentLimit, _safetyEpoch);
                 }
             }
 
             if (clamped == _currentLimit)
-                return (false, _currentLimit, _currentLimit);
+                return (false, _currentLimit, _currentLimit, _safetyEpoch);
 
             int prev = _currentLimit;
             _currentLimit = clamped;
             if (_currentLimit > _peakLimitReached) _peakLimitReached = _currentLimit;
             _consecutiveSuccesses = 0;
             _lastAdjustUtc = _utcNowProvider();
-            return (true, prev, _currentLimit);
+            return (true, prev, _currentLimit, _safetyEpoch);
+        }
+    }
+
+    /// <summary>
+    /// P2-03 (v1.6.4): 適用後の確定直前に、最新の安全世代と現在並列数が適用結果と依然一致しているかを原子照合する。
+    /// </summary>
+    public bool IsSafetyStateStillMatching(long expectedSafetyEpoch, int expectedLimit)
+    {
+        lock (_sync)
+        {
+            return _safetyEpoch == expectedSafetyEpoch && _currentLimit == expectedLimit;
         }
     }
 
@@ -1017,17 +1067,21 @@ public sealed class AutoTurboConcurrencyController
                 if (Interlocked.CompareExchange(ref throughputEvalBusy, 1, 0) != 0) return;
                 try
                 {
-                    // P2-02 & P2-03 (v1.6.3): 3 段階プロトコル（提案 → 安全判定 → 確定）
+                    // P2-02 & P2-03 (v1.6.3/v1.6.4):
+                    // 1) 実処理並列数 (ProcessingWorkers) を優先使用し、待機中ワーカーの混同を排除する。
+                    // 2) 安全判定・ワーカー追加後に再度 SafetyEpoch と CurrentLimit を照合し、
+                    //    途中に別ワーカーから安全減速が入っていた場合は古い加速判断を棄却する。
                     long epochBefore = controller.SafetyEpoch;
-                    int actNow = runtimeCounters != null
-                        ? Math.Max(runtimeCounters.ProcessingWorkers, runtimeCounters.ActiveWorkers)
+                    int procNow = runtimeCounters != null
+                        ? runtimeCounters.ProcessingWorkers
                         : controller.ActiveWorkerCount;
-                    var proposal = onEvaluateThroughputProposal(controller.CurrentLimit, actNow, remSnapshot);
+                    var proposal = onEvaluateThroughputProposal(controller.CurrentLimit, procNow, remSnapshot);
                     if (proposal != null)
                     {
                         if (!proposal.HasAdjustmentRequest)
                         {
-                            proposal.OnSafetyOutcome?.Invoke(true, controller.CurrentLimit);
+                            bool stillSafe = controller.SafetyEpoch == epochBefore;
+                            proposal.OnSafetyOutcome?.Invoke(stillSafe, controller.CurrentLimit);
                         }
                         else if (!proposal.RequiresLimitChange)
                         {
@@ -1038,20 +1092,29 @@ public sealed class AutoTurboConcurrencyController
                         else
                         {
                             bool globalThrottled = isGlobalThrottleActive?.Invoke() == true;
-                            var (changed, prevLim, appliedLim) = controller.TryApplyThroughputAdjustment(
+                            var (changed, prevLim, appliedLim, appliedEpoch) = controller.TryApplyThroughputAdjustmentWithEpoch(
                                 proposal.RequestedTargetWorkers,
                                 expectedSafetyEpoch: epochBefore,
                                 isGlobalThrottleActive: globalThrottled);
-                            if (changed && appliedLim > prevLim)
+                            bool stillConsistent = changed && controller.IsSafetyStateStillMatching(appliedEpoch, appliedLim);
+                            if (stillConsistent && appliedLim > prevLim)
                             {
                                 lock (poolLock)
                                 {
-                                    int toAdd = controller.ComputeWorkersToSpawn(remSnapshot);
-                                    if (toAdd > 0) SpawnAdditionalLocked(toAdd, isReplacement: false, initialBatch: false);
+                                    if (controller.IsSafetyStateStillMatching(appliedEpoch, appliedLim))
+                                    {
+                                        int toAdd = controller.ComputeWorkersToSpawn(remSnapshot);
+                                        if (toAdd > 0) SpawnAdditionalLocked(toAdd, isReplacement: false, initialBatch: false);
+                                    }
                                 }
-                                onRampUp?.Invoke(appliedLim);
+                                stillConsistent = controller.IsSafetyStateStillMatching(appliedEpoch, appliedLim);
+                                if (stillConsistent)
+                                {
+                                    onRampUp?.Invoke(appliedLim);
+                                }
                             }
-                            proposal.OnSafetyOutcome?.Invoke(changed, appliedLim);
+                            stillConsistent = stillConsistent && controller.IsSafetyStateStillMatching(appliedEpoch, appliedLim);
+                            proposal.OnSafetyOutcome?.Invoke(stillConsistent, stillConsistent ? appliedLim : controller.CurrentLimit);
                         }
                     }
                 }
@@ -1267,9 +1330,17 @@ public sealed class AutoTurboConcurrencyController
 
                     runtimeCounters?.MarkJobStarted(wid);
                     WorkerJobResult<TClient> jobRes;
+                    bool shouldEvalOnCompletion = false;
                     try
                     {
                         jobRes = await processJobAsync(wid, clientSlot, job, ct);
+                        shouldEvalOnCompletion = jobRes.CompletedForRampUp && !jobRes.RequeueJob && !jobRes.IsAuthFatal && !jobRes.IsSecurityRejected;
+                        if (shouldEvalOnCompletion && controller != null)
+                        {
+                            // P2-02 (v1.6.4): ワーカーがジョブ完了直後の処理中カウントを維持した状態で評価する
+                            // （MarkJobEnded 後に評価すると常に Target-1 扱いになり加速評価が阻害されるため）
+                            TryEvaluateAndApplyThroughput(allowLegacySuccessRamp: true);
+                        }
                     }
                     finally
                     {
@@ -1307,10 +1378,7 @@ public sealed class AutoTurboConcurrencyController
                         break;
                     }
 
-                    if (jobRes.CompletedForRampUp && controller != null)
-                    {
-                        TryEvaluateAndApplyThroughput(allowLegacySuccessRamp: true);
-                    }
+                    // 完了時の並列最適化評価は MarkJobEnded(wid) の直前で実行済み
                 }
             }
             catch (OperationCanceledException) { }
@@ -1710,6 +1778,116 @@ internal sealed class UploadBatchOptimizationContext
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
             catch { }
             finally { sem.Release(); }
+        }
+    }
+
+    /// <summary>
+    /// v1.7.0: 親フォルダ事前確認（PreScan）の深さ階層別・安全並列化エンジン。
+    /// ・浅い階層から順に処理するため、親フォルダが NotFound と確定した配下の全サブフォルダは
+    ///   サーバーへ一切問い合わせず即時スキップできる（81 フォルダ直列 31.2s -> 最大 4 並列で大幅短縮）。
+    /// ・同一階層内の独立フォルダ群のみを並列スキャンし、クライアント接続の安全性と排他キャッシュ整合性を完全維持する。
+    /// </summary>
+    public async Task PreScanParentDirectoriesParallelByDepthCoreAsync(
+        IReadOnlyList<string> orderedDirs,
+        int maxParallelism,
+        Func<int, string, CancellationToken, Task<(bool Exists, bool ConfirmedAbsent, FtpListItem[] Items, bool HasDotVisibility)>> probeDirectoryByWorkerAsync,
+        CancellationToken ct)
+    {
+        if (orderedDirs == null || orderedDirs.Count == 0) return;
+        int workers = Math.Clamp(maxParallelism, 1, 8);
+        if (workers == 1)
+        {
+            await PreScanParentDirectoriesCoreAsync(orderedDirs, (dir, tok) => probeDirectoryByWorkerAsync(0, dir, tok), ct);
+            return;
+        }
+
+        var depthGroups = orderedDirs
+            .Select(d => FtpTransferEngine.NormalizeRemotePath(d))
+            .Distinct(StringComparer.Ordinal)
+            .GroupBy(d => d == "/" ? 0 : d.Count(c => c == '/'))
+            .OrderBy(g => g.Key);
+
+        foreach (var group in depthGroups)
+        {
+            ct.ThrowIfCancellationRequested();
+            var toProbe = new List<string>();
+            foreach (string norm in group)
+            {
+                if (_dirCache.ContainsKey(norm)) continue;
+                if (norm != "/")
+                {
+                    int slash = norm.LastIndexOf('/');
+                    string grandParent = slash > 0 ? norm[..slash] : "/";
+                    string dirLeaf = norm[(slash + 1)..];
+                    if (_dirCache.TryGetValue(grandParent, out var gpSnap))
+                    {
+                        if (!gpSnap.DirectoryExists)
+                        {
+                            StoreConfirmedAbsentDirectory(norm);
+                            continue;
+                        }
+                        if (!gpSnap.ExactEntries.ContainsKey(dirLeaf) &&
+                            !gpSnap.CaseInsensitiveNames.Contains(dirLeaf) &&
+                            (!dirLeaf.StartsWith('.') || gpSnap.HasDotVisibility))
+                        {
+                            StoreConfirmedAbsentDirectory(norm);
+                            continue;
+                        }
+                        if (gpSnap.ExactEntries.TryGetValue(dirLeaf, out var existingEntry) &&
+                            existingEntry.Type != FtpObjectType.Directory)
+                        {
+                            continue;
+                        }
+                    }
+                }
+                toProbe.Add(norm);
+            }
+
+            if (toProbe.Count == 0) continue;
+            int levelWorkers = Math.Min(workers, toProbe.Count);
+            if (levelWorkers <= 1)
+            {
+                foreach (string norm in toProbe)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    try
+                    {
+                        var (exists, confirmedAbsent, items, hasDotVisibility) = await probeDirectoryByWorkerAsync(0, norm, ct);
+                        if (exists) StoreExistingDirectoryListing(norm, items, hasDotVisibility);
+                        else if (confirmedAbsent) StoreConfirmedAbsentDirectory(norm);
+                    }
+                    catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+                    catch { }
+                }
+                continue;
+            }
+
+            var queue = new ConcurrentQueue<string>(toProbe);
+            var levelTasks = new Task[levelWorkers];
+            for (int wi = 0; wi < levelWorkers; wi++)
+            {
+                int capturedWorkerId = wi;
+                levelTasks[wi] = Task.Run(async () =>
+                {
+                    while (queue.TryDequeue(out string? norm))
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        var sem = _dirLocks.GetOrAdd(norm, _ => new SemaphoreSlim(1, 1));
+                        await sem.WaitAsync(ct);
+                        try
+                        {
+                            if (_dirCache.ContainsKey(norm)) continue;
+                            var (exists, confirmedAbsent, items, hasDotVisibility) = await probeDirectoryByWorkerAsync(capturedWorkerId, norm, ct);
+                            if (exists) StoreExistingDirectoryListing(norm, items, hasDotVisibility);
+                            else if (confirmedAbsent) StoreConfirmedAbsentDirectory(norm);
+                        }
+                        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+                        catch { }
+                        finally { sem.Release(); }
+                    }
+                }, ct);
+            }
+            await Task.WhenAll(levelTasks);
         }
     }
 

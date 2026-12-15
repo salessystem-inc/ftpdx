@@ -729,6 +729,10 @@ public static class LocalizationManager
         ["perf.canceled_files"] = "キャンセル",
         ["perf.worker_subphases"] = "ワーカー累積内訳",
         ["perf.scan_errors"] = "内 探索エラー",
+        ["perf.backup_perf"] = "事前バックアップ性能",
+        ["action.auto_compression"] = "Auto-Compression",
+        ["tip.auto_compression"] = "対応するサーバーとの通信時にデータを自動圧縮し、通信量の削減と転送速度の向上を図ります。サーバーやローカルPCに保存されるファイルの内容・形式は変更されません。圧縮に対応していない場合や、圧縮による速度向上が見込めない場合は通常の転送を行います。",
+        ["perf.opt_changes"] = "並列変更回数",
         ["ui.failed_badge_alert"] = "⚠ 失敗: {0:N0} 件",
         ["ui.unsaved_protection_tip"] = "環境・保護設定に未保存の変更があります。「保存」でブックマークへ保存してください。",
         ["ui.security_flag_cert"] = "⚠ 証明書検証スキップ",
@@ -1427,6 +1431,10 @@ public static class LocalizationManager
         ["perf.canceled_files"] = "Canceled",
         ["perf.worker_subphases"] = "Worker Accumulated Sub-Phases",
         ["perf.scan_errors"] = "incl. scan errors",
+        ["perf.backup_perf"] = "Pre-Upload Backup Performance",
+        ["action.auto_compression"] = "Auto-Compression",
+        ["tip.auto_compression"] = "Automatically compresses data during transfers with compatible servers to reduce network traffic and improve transfer performance. The content and format of files stored on the server or local computer remain unchanged. Standard transfers are used when compression is unsupported or is not expected to improve performance.",
+        ["perf.opt_changes"] = "Concurrency Changes",
         ["ui.failed_badge_alert"] = "⚠ Failed: {0:N0}",
         ["ui.unsaved_protection_tip"] = "Site Env/Protection settings have unsaved changes. Click Save to persist to the bookmark.",
         ["ui.security_flag_cert"] = "⚠ Cert Check Disabled",
@@ -1720,7 +1728,7 @@ public static class LocalizationManager
             Code = "xx-XX",
             Name = "Your Language Name",
             Author = "Your Name",
-            Version = "1.6.3",
+            Version = "1.7.0",
             Strings = new Dictionary<string, string>(baseDict, StringComparer.Ordinal)
         };
 

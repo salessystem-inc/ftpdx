@@ -340,6 +340,8 @@ internal interface IRemoteStorageClient : IAsyncDisposable
     string EstablishedProtocolSummary { get; }
     FtpEncryptionMode? EstablishedFtpEncryptionMode { get; }
     string? ServerSystemType => null;
+    bool IsCompressionActive => false;
+    string NegotiatedCompressionAlgorithm => "none";
     IReadOnlyList<UnsupportedRemoteEntry> LastListingUnsupportedEntries => Array.Empty<UnsupportedRemoteEntry>();
 
     Task<FtpProfile?> ConnectAsync(
@@ -2325,7 +2327,10 @@ internal sealed class SftpRemoteStorageClient : IRemoteStorageClient
     }
 
     private readonly FtpConnectionInfo _info;
+    private readonly bool _preferCompression;
+    private readonly Action<string>? _onCompressionFallback;
     private SftpClient? _client;
+    private string _negotiatedCompression = "none";
     private readonly List<IDisposable> _authDisposables = new();
     private SftpDirectoryLookupCache<ISftpFile>? _activeChmodCache;
     internal bool HasActiveChmodCache => _activeChmodCache != null;
@@ -2343,17 +2348,24 @@ internal sealed class SftpRemoteStorageClient : IRemoteStorageClient
         else _activeChmodCache.Clear();
     }
 
-    public SftpRemoteStorageClient(FtpConnectionInfo info)
+    public SftpRemoteStorageClient(
+        FtpConnectionInfo info,
+        bool preferCompression = false,
+        Action<string>? onCompressionFallback = null)
     {
         _info = info;
+        _preferCompression = preferCompression;
+        _onCompressionFallback = onCompressionFallback;
     }
 
     public bool IsConnected => _client?.IsConnected == true;
     public bool SupportsChmod => true;
-    public string EstablishedProtocolSummary => "SFTP (SSH)";
+    public string EstablishedProtocolSummary => IsCompressionActive ? $"SFTP (SSH / {_negotiatedCompression})" : "SFTP (SSH)";
     public FtpEncryptionMode? EstablishedFtpEncryptionMode => null;
+    public bool IsCompressionActive => !string.IsNullOrWhiteSpace(_negotiatedCompression) && !string.Equals(_negotiatedCompression, "none", StringComparison.OrdinalIgnoreCase);
+    public string NegotiatedCompressionAlgorithm => _negotiatedCompression;
 
-    private ConnectionInfo BuildSshConnectionInfo()
+    private ConnectionInfo BuildSshConnectionInfo(bool enableCompressionPreference)
     {
         var authMethods = new List<AuthenticationMethod>();
         string user = _info.User ?? "";
@@ -2417,10 +2429,54 @@ internal sealed class SftpRemoteStorageClient : IRemoteStorageClient
             authMethods.Add(kbAuth);
         }
 
-        return new ConnectionInfo(_info.Host.Trim(), _info.Port, user, authMethods.ToArray())
+        var conn = new ConnectionInfo(_info.Host.Trim(), _info.Port, user, authMethods.ToArray())
         {
             Timeout = TimeSpan.FromSeconds(15)
         };
+        ConfigureSshCompressionAlgorithms(conn, enableCompressionPreference);
+        return conn;
+    }
+
+    /// <summary>
+    /// v1.7.0 Auto-Compression: SSH.NET 標準の CompressionAlgorithms を安全に並び替える。
+    /// ・有効時: 認証後遅延圧縮 (zlib@openssh.com) を最優先、次点 zlib、フォールバック none。
+    /// ・無効時: none のみ残して不要な圧縮ネゴシエーションを完全抑止。
+    /// </summary>
+    internal static void ConfigureSshCompressionAlgorithms(ConnectionInfo conn, bool preferCompression)
+    {
+        if (conn == null || conn.CompressionAlgorithms == null || conn.CompressionAlgorithms.Count == 0) return;
+        var existing = conn.CompressionAlgorithms.ToList();
+        if (!preferCompression)
+        {
+            foreach (var kv in existing)
+            {
+                if (!string.Equals(kv.Key, "none", StringComparison.OrdinalIgnoreCase))
+                {
+                    conn.CompressionAlgorithms.Remove(kv.Key);
+                }
+            }
+            return;
+        }
+
+        conn.CompressionAlgorithms.Clear();
+        foreach (string preferredName in new[] { "zlib@openssh.com", "zlib", "none" })
+        {
+            foreach (var kv in existing)
+            {
+                if (string.Equals(kv.Key, preferredName, StringComparison.OrdinalIgnoreCase) &&
+                    !conn.CompressionAlgorithms.ContainsKey(kv.Key))
+                {
+                    conn.CompressionAlgorithms.Add(kv.Key, kv.Value);
+                }
+            }
+        }
+        foreach (var kv in existing)
+        {
+            if (!conn.CompressionAlgorithms.ContainsKey(kv.Key))
+            {
+                conn.CompressionAlgorithms.Add(kv.Key, kv.Value);
+            }
+        }
     }
 
     public async Task<FtpProfile?> ConnectAsync(
@@ -2434,11 +2490,14 @@ internal sealed class SftpRemoteStorageClient : IRemoteStorageClient
     {
         DisposeInner();
 
+        bool tryCompressed = _preferCompression;
+        for (int compPass = 0; compPass < 2; compPass++)
+        {
         SftpClient? sftp = null;
         string hostKeyRejectReason = "";
         try
         {
-            var sshConn = BuildSshConnectionInfo();
+            var sshConn = BuildSshConnectionInfo(tryCompressed);
             sftp = new SftpClient(sshConn)
             {
                 OperationTimeout = TimeSpan.FromSeconds(30),
@@ -2470,6 +2529,11 @@ internal sealed class SftpRemoteStorageClient : IRemoteStorageClient
 
             await sftp.ConnectAsync(ct);
             _client = sftp;
+            string c2s = sftp.ConnectionInfo.CurrentClientCompressionAlgorithm ?? "none";
+            string s2c = sftp.ConnectionInfo.CurrentServerCompressionAlgorithm ?? "none";
+            bool activeC2S = !string.Equals(c2s, "none", StringComparison.OrdinalIgnoreCase);
+            bool activeS2C = !string.Equals(s2c, "none", StringComparison.OrdinalIgnoreCase);
+            _negotiatedCompression = activeC2S ? c2s : (activeS2C ? s2c : "none");
             return null;
         }
         catch (SshAuthenticationException authEx)
@@ -2477,6 +2541,16 @@ internal sealed class SftpRemoteStorageClient : IRemoteStorageClient
             try { sftp?.Dispose(); } catch { }
             DisposeInner();
             throw new RemoteAuthenticationException($"SFTP 認証に失敗しました: {authEx.Message}", authEx);
+        }
+        catch (Exception ex) when (tryCompressed && compPass == 0 && string.IsNullOrEmpty(hostKeyRejectReason) && ex is SshConnectionException or SshException)
+        {
+            try { sftp?.Dispose(); } catch { }
+            DisposeInner();
+            tryCompressed = false;
+            _negotiatedCompression = "none";
+            _onCompressionFallback?.Invoke($"SFTP 圧縮ネゴシエーション失敗のため通常接続へ自動フォールバック ({ex.Message})");
+            log?.Invoke($"[Auto-Compression フォールバック] SFTP 圧縮接続に失敗したため通常接続 (none) で安全に再接続します: {ex.Message}");
+            continue;
         }
         catch (Exception ex)
         {
@@ -2488,6 +2562,8 @@ internal sealed class SftpRemoteStorageClient : IRemoteStorageClient
             }
             throw;
         }
+        }
+        throw new IOException("SFTP 接続を確立できませんでした。");
     }
 
     private SftpClient RequireClient()
@@ -3495,23 +3571,28 @@ internal sealed class WebDavRemoteStorageClient : IRemoteStorageClient
     private readonly FtpConnectionInfo _info;
     private readonly string _basePath;
     private readonly bool _useHttps;
+    private readonly bool _preferDownloadCompression;
     private HttpClient? _http;
     private bool _connected;
+    private bool _observedDownloadCompression;
     private bool _sendPreemptiveBasicAuth;
     private IReadOnlyList<UnsupportedRemoteEntry> _lastListingUnsupportedEntries = Array.Empty<UnsupportedRemoteEntry>();
 
     public IReadOnlyList<UnsupportedRemoteEntry> LastListingUnsupportedEntries => _lastListingUnsupportedEntries;
 
-    public WebDavRemoteStorageClient(FtpConnectionInfo info)
+    public WebDavRemoteStorageClient(FtpConnectionInfo info, bool preferDownloadCompression = false)
     {
         _info = info;
         _useHttps = info.Encryption != EncryptionOption.WebDavHttp;
         _basePath = NormalizeWebDavBasePath(info.WebDavBasePath);
+        _preferDownloadCompression = preferDownloadCompression;
     }
 
     public bool IsConnected => _connected && _http != null;
     public bool SupportsChmod => false;
     public string EstablishedProtocolSummary => _useHttps ? "WebDAV (HTTPS)" : "WebDAV (HTTP)";
+    public bool IsCompressionActive => _preferDownloadCompression && _observedDownloadCompression;
+    public string NegotiatedCompressionAlgorithm => IsCompressionActive ? "http-gzip/deflate" : "none";
 
     public Task SetPermissionsAsync(string remotePath, int decimalOctalMode, bool applySpecialBits, CancellationToken ct, int? knownExistingSpecialBits = null, bool? targetIsDirectory = null)
         => throw new NotSupportedException("WebDAV プロトコルは UNIX パーミッション変更 (CHMOD) に対応していません。");
@@ -4044,7 +4125,7 @@ internal sealed class WebDavRemoteStorageClient : IRemoteStorageClient
             PooledConnectionLifetime = TimeSpan.FromMinutes(5),
             AllowAutoRedirect = false,
             PreAuthenticate = true,
-            AutomaticDecompression = DecompressionMethods.None,
+            AutomaticDecompression = _preferDownloadCompression ? (DecompressionMethods.GZip | DecompressionMethods.Deflate) : DecompressionMethods.None,
             SslOptions = new System.Net.Security.SslClientAuthenticationOptions
             {
                 EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
@@ -4082,7 +4163,7 @@ internal sealed class WebDavRemoteStorageClient : IRemoteStorageClient
     private HttpRequestMessage CreateRequest(HttpMethod method, Uri uri)
     {
         var req = new HttpRequestMessage(method, uri);
-        req.Headers.UserAgent.ParseAdd("FTPDX/1.6.3");
+        req.Headers.UserAgent.ParseAdd("FTPDX/1.7.0");
         if (_sendPreemptiveBasicAuth && (!string.IsNullOrEmpty(_info.User) || !string.IsNullOrEmpty(_info.Password)))
         {
             string rawCreds = $"{_info.User ?? ""}:{_info.Password ?? ""}";
@@ -4524,12 +4605,22 @@ internal sealed class WebDavRemoteStorageClient : IRemoteStorageClient
         Uri uri = BuildWebDavUri(_info.Host, _info.Port, _useHttps, _basePath, exact, trailingSlash: false);
 
         using var req = CreateRequest(HttpMethod.Get, uri);
+        if (_preferDownloadCompression && TransferCompressionPolicy.IsLikelyCompressiblePath(exact))
+        {
+            req.Headers.AcceptEncoding.ParseAdd("gzip");
+            req.Headers.AcceptEncoding.ParseAdd("deflate");
+        }
         using var resp = await HttpStreamTransferHelper.SendHeadersWithIdleTimeoutAsync(
             tok => http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, tok),
             exact,
             "WebDAV",
             ct);
         ThrowIfAuthOrRejection(resp, exact);
+        if (_preferDownloadCompression &&
+            (resp.Content.Headers.ContentEncoding.Any() || resp.Headers.Vary.Any(v => v.Contains("Accept-Encoding", StringComparison.OrdinalIgnoreCase))))
+        {
+            _observedDownloadCompression = true;
+        }
 
         await HttpStreamTransferHelper.CopyResponseBodyWithIdleReadTimeoutAsync(
             resp, localPath, exact, progress, "WebDAV", ct);
@@ -5089,7 +5180,7 @@ internal sealed class S3RemoteStorageClient : IRemoteStorageClient
         var http = _http ?? throw new IOException("Amazon S3 に接続されていません。");
         var (uri, canonicalPath) = BuildS3RequestTarget(_endpointHost, _info.Port, _useHttps, bucket, key, _info.S3ForcePathStyle, queryParams);
         using var req = new HttpRequestMessage(method, uri);
-        req.Headers.UserAgent.ParseAdd("FTPDX/1.6.3");
+        req.Headers.UserAgent.ParseAdd("FTPDX/1.7.0");
         if (content != null) req.Content = content;
 
         S3SigV4Signer.SignRequest(
@@ -5690,7 +5781,7 @@ internal sealed class S3RemoteStorageClient : IRemoteStorageClient
             async (content, tok) =>
             {
                 using var req = new HttpRequestMessage(HttpMethod.Put, uri);
-                req.Headers.UserAgent.ParseAdd("FTPDX/1.6.3");
+                req.Headers.UserAgent.ParseAdd("FTPDX/1.7.0");
                 req.Content = content;
                 S3SigV4Signer.SignRequest(
                     req,

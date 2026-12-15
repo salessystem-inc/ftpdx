@@ -703,7 +703,8 @@ public record UploadBackupSummary(
     int MissingManifestEntryCount = 0,
     int MismatchedManifestEntryCount = 0,
     bool SecurityRejected = false,
-    int UnexpectedWorkerExceptionCount = 0);
+    int UnexpectedWorkerExceptionCount = 0,
+    TransferPerformanceReport? PerformanceReport = null);
 
 public record TransferResult(
     int Completed,
@@ -4872,8 +4873,10 @@ public class FtpTransferEngine : IAsyncDisposable
     private long _globalThrottleUntilTicks;
     private readonly LearnedSiteConcurrencyCache _learnedConcurrencyCache = new();
     private readonly SitePerformanceProfileCache _sitePerformanceProfileCache = new();
+    private readonly SiteCompressionCapabilityCache _siteCompressionCache = new();
     public TransferPerformanceReport? LastTransferPerformanceReport { get; private set; }
     public bool EnableDetailedPerformanceLog { get; set; } = false;
+    public bool EnableAutoCompression { get; set; } = true;
     public event Action<string>? AutoTurboStatusChanged;
     public event Action<TransferLiveMetricsSnapshot>? LivePerformanceMetricsUpdated;
     public int? GetLearnedSiteConcurrencyCap(string siteKey)
@@ -4882,6 +4885,7 @@ public class FtpTransferEngine : IAsyncDisposable
     {
         _learnedConcurrencyCache.Clear(siteKey);
         _sitePerformanceProfileCache.Clear(siteKey);
+        _siteCompressionCache.Clear(siteKey);
     }
 
     public bool IsConfigured => _connInfo != null;
@@ -5232,11 +5236,15 @@ public class FtpTransferEngine : IAsyncDisposable
         return client;
     }
 
-    private static IRemoteStorageClient CreateClient(FtpConnectionInfo info)
+    private static IRemoteStorageClient CreateClient(
+        FtpConnectionInfo info,
+        bool preferCompression = false,
+        bool preferDownloadCompression = false,
+        Action<string>? onCompressionFallback = null)
     {
         ValidateConnectionInfo(info);
-        if (info.Encryption.IsSftp()) return new SftpRemoteStorageClient(info);
-        if (info.Encryption.IsWebDav()) return new WebDavRemoteStorageClient(info);
+        if (info.Encryption.IsSftp()) return new SftpRemoteStorageClient(info, preferCompression, onCompressionFallback);
+        if (info.Encryption.IsWebDav()) return new WebDavRemoteStorageClient(info, preferDownloadCompression);
         if (info.Encryption.IsS3()) return new S3RemoteStorageClient(info);
         return new FtpRemoteStorageClient(info);
     }
@@ -10914,6 +10922,7 @@ public class FtpTransferEngine : IAsyncDisposable
         var scanErrors = new List<FailedTransferItem>();
         var visitedDirs = new HashSet<string>(StringComparer.Ordinal);
         int processedTargetIdx = 0;
+        var sessionClock = new TransferSessionClock();
         var priorPhases = new Dictionary<TransferPhaseKind, TimeSpan>();
         var scanSw = Stopwatch.StartNew();
 
@@ -11016,7 +11025,7 @@ public class FtpTransferEngine : IAsyncDisposable
                 }
                 scanSw.Stop();
                 if (scanSw.Elapsed > TimeSpan.Zero) priorPhases[TransferPhaseKind.RemoteScan] = scanSw.Elapsed;
-                var scanCancelReport = BuildScanCanceledPerformanceReport(connSnapshot, "Download", enableAutoTurbo, priorPhases, scanErrors.Count, canceled.Count);
+                var scanCancelReport = BuildScanCanceledPerformanceReport(connSnapshot, "Download", enableAutoTurbo, priorPhases, scanErrors.Count, canceled.Count, sessionClock: sessionClock);
                 LastTransferPerformanceReport = scanCancelReport;
                 return new TransferResult(
                     0, 0, scanErrors.Count, WasCanceled: true, AuthFailed: false, scanErrors,
@@ -11035,7 +11044,8 @@ public class FtpTransferEngine : IAsyncDisposable
         var dlRes = await ExecuteJobsAsync(
             uniqueJobs, maxConcurrency, skipSameSize, overwritePolicy: null, log, onProgress, ct,
             localBaseRootDir: localBaseDir, enableAutoTurbo: enableAutoTurbo,
-            priorPhaseDurations: priorPhases, priorScanErrorCount: scanErrors.Count);
+            priorPhaseDurations: priorPhases, priorScanErrorCount: scanErrors.Count,
+            sessionClock: sessionClock);
         if (scanErrors.Count > 0)
         {
             var mergedFailures = new List<FailedTransferItem>(scanErrors.Count + dlRes.Failures.Count);
@@ -11559,6 +11569,7 @@ public class FtpTransferEngine : IAsyncDisposable
                 return new TransferResult(0, 0, preDeferredErrors.Count, WasCanceled: true, AuthFailed: false, preDeferredErrors, CanceledCount: canceledAll.Count, ScanErrorCount: preDeferredErrors.Count, CanceledItems: canceledAll, FatalAbortReason: "ローカル探索キャンセルにより未実行", PerformanceReport: unkCancelReport);
             }
         }
+        var sessionClock = new TransferSessionClock();
         var priorPhases = new Dictionary<TransferPhaseKind, TimeSpan>();
         var localScanSw = Stopwatch.StartNew();
         var (uniqueJobs, scanErrors, scanCanceled, scanCanceledItems) = await Task.Run(() =>
@@ -11732,7 +11743,7 @@ public class FtpTransferEngine : IAsyncDisposable
         {
             localScanSw.Stop();
             if (localScanSw.Elapsed > TimeSpan.Zero) priorPhases[TransferPhaseKind.LocalScan] = localScanSw.Elapsed;
-            var localCancelReport = BuildScanCanceledPerformanceReport(connInfoSnapshot, "Upload", enableAutoTurbo, priorPhases, scanErrors.Count, scanCanceledItems.Count);
+            var localCancelReport = BuildScanCanceledPerformanceReport(connInfoSnapshot, "Upload", enableAutoTurbo, priorPhases, scanErrors.Count, scanCanceledItems.Count, sessionClock: sessionClock);
             LastTransferPerformanceReport = localCancelReport;
             return new TransferResult(0, 0, scanErrors.Count, WasCanceled: true, AuthFailed: false, scanErrors, CanceledCount: scanCanceledItems.Count, ScanErrorCount: scanErrors.Count, CanceledItems: scanCanceledItems, FatalAbortReason: "ローカル探索キャンセルにより未実行", PerformanceReport: localCancelReport);
         }
@@ -11757,9 +11768,9 @@ public class FtpTransferEngine : IAsyncDisposable
         if (localScanSw.Elapsed > TimeSpan.Zero) priorPhases[TransferPhaseKind.LocalScan] = localScanSw.Elapsed;
 
         UploadBatchOptimizationContext? batchOptCtx;
+        var preScanSw = Stopwatch.StartNew();
         try
         {
-            var preScanSw = Stopwatch.StartNew();
             batchOptCtx = uniqueJobs.Count > 1
                 ? await PrepareUploadBatchOptimizationPreScanAsync(uniqueJobs, connInfoSnapshot, _negotiatedProfile, _establishedEncryptionMode, log, ct)
                 : null;
@@ -11768,7 +11779,9 @@ public class FtpTransferEngine : IAsyncDisposable
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
-            var preCancel = BuildPreTransferCanceledResult(uniqueJobs, scanErrors, backupSummary: null, "親フォルダ事前確認キャンセルにより未実行", siteKey, connInfoSnapshot, sessionId, priorPhaseDurations: priorPhases, enableAutoTurbo: enableAutoTurbo);
+            preScanSw.Stop();
+            if (uniqueJobs.Count > 1 && preScanSw.Elapsed > TimeSpan.Zero) priorPhases[TransferPhaseKind.ParentPreScan] = preScanSw.Elapsed;
+            var preCancel = BuildPreTransferCanceledResult(uniqueJobs, scanErrors, backupSummary: null, "親フォルダ事前確認キャンセルにより未実行", siteKey, connInfoSnapshot, sessionId, priorPhaseDurations: priorPhases, enableAutoTurbo: enableAutoTurbo, sessionClock: sessionClock);
             LastTransferPerformanceReport = preCancel.PerformanceReport;
             return preCancel;
         }
@@ -11786,12 +11799,12 @@ public class FtpTransferEngine : IAsyncDisposable
                 return await FinalizeBackupAbortedOrCanceledUploadResultAsync(
                     uniqueJobs, scanErrors, backupSummary, siteKey, connInfoSnapshot, sessionId,
                     priorPhaseDurations: priorPhases, enableAutoTurbo: enableAutoTurbo, initialWorkers: maxConcurrency,
-                    onReportBuilt: r => LastTransferPerformanceReport = r).ConfigureAwait(false);
+                    onReportBuilt: r => LastTransferPerformanceReport = r, sessionClock: sessionClock).ConfigureAwait(false);
             }
         }
 
         log($"アップロード開始: {uniqueJobs.Count:N0} ファイル -> {remoteBaseDir}");
-        var uploadRes = await ExecuteJobsAsync(uniqueJobs, maxConcurrency, skipSameSize: false, overwritePolicy, log, onProgress, ct, backupSummary: backupSummary, remoteBaseForManifest: remoteBaseDir, remoteArchiveConfig: remoteArchiveConfig, enableAutoTurbo: enableAutoTurbo, uploadBatchOptCtx: batchOptCtx, priorPhaseDurations: priorPhases, deferPerformanceReportLog: true, priorScanErrorCount: scanErrors.Count);
+        var uploadRes = await ExecuteJobsAsync(uniqueJobs, maxConcurrency, skipSameSize: false, overwritePolicy, log, onProgress, ct, backupSummary: backupSummary, remoteBaseForManifest: remoteBaseDir, remoteArchiveConfig: remoteArchiveConfig, enableAutoTurbo: enableAutoTurbo, uploadBatchOptCtx: batchOptCtx, priorPhaseDurations: priorPhases, deferPerformanceReportLog: true, priorScanErrorCount: scanErrors.Count, sessionClock: sessionClock);
         if (scanErrors.Count > 0)
         {
             var mergedFailures = new List<FailedTransferItem>(scanErrors.Count + uploadRes.Failures.Count);
@@ -11830,6 +11843,7 @@ public class FtpTransferEngine : IAsyncDisposable
         var uploadCheckJobs = list.Where(j => j.IsUpload).ToList();
         if (uploadCheckJobs.Count > 0)
             ValidateUploadGuardAndProtectionOrThrow(planGuard, remoteBaseForManifest ?? "/", uploadCheckJobs.Select(j => j.LocalPath), backupConfig, "プレビューからのアップロード");
+        var sessionClock = new TransferSessionClock();
         var priorPhases = new Dictionary<TransferPhaseKind, TimeSpan>();
         var jobBuildSw = Stopwatch.StartNew();
         var scanErrList = priorScanErrors != null ? new List<FailedTransferItem>(priorScanErrors) : new List<FailedTransferItem>();
@@ -11839,9 +11853,9 @@ public class FtpTransferEngine : IAsyncDisposable
 
         var uploadJobsForOpt = list.Where(j => j.IsUpload).ToList();
         UploadBatchOptimizationContext? batchOptCtx;
+        var preScanSw = Stopwatch.StartNew();
         try
         {
-            var preScanSw = Stopwatch.StartNew();
             batchOptCtx = uploadJobsForOpt.Count > 1
                 ? await PrepareUploadBatchOptimizationPreScanAsync(uploadJobsForOpt, connInfoSnapshot, _negotiatedProfile, _establishedEncryptionMode, log, ct)
                 : null;
@@ -11850,7 +11864,9 @@ public class FtpTransferEngine : IAsyncDisposable
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
-            var preCancel = BuildPreTransferCanceledResult(list, scanErrList, backupSummary: null, "親フォルダ事前確認キャンセルにより未実行", BuildSiteKey(connInfoSnapshot), connInfoSnapshot, _activeSessionId, priorPhaseDurations: priorPhases, enableAutoTurbo: enableAutoTurbo);
+            preScanSw.Stop();
+            if (uploadJobsForOpt.Count > 1 && preScanSw.Elapsed > TimeSpan.Zero) priorPhases[TransferPhaseKind.ParentPreScan] = preScanSw.Elapsed;
+            var preCancel = BuildPreTransferCanceledResult(list, scanErrList, backupSummary: null, "親フォルダ事前確認キャンセルにより未実行", BuildSiteKey(connInfoSnapshot), connInfoSnapshot, _activeSessionId, priorPhaseDurations: priorPhases, enableAutoTurbo: enableAutoTurbo, sessionClock: sessionClock);
             LastTransferPerformanceReport = preCancel.PerformanceReport;
             return preCancel;
         }
@@ -11871,13 +11887,13 @@ public class FtpTransferEngine : IAsyncDisposable
                     return await FinalizeBackupAbortedOrCanceledUploadResultAsync(
                         list, scanErrList, backupSummary, BuildSiteKey(connInfoSnapshot), connInfoSnapshot, _activeSessionId,
                         priorPhaseDurations: priorPhases, enableAutoTurbo: enableAutoTurbo, initialWorkers: maxConcurrency,
-                        onReportBuilt: r => LastTransferPerformanceReport = r).ConfigureAwait(false);
+                        onReportBuilt: r => LastTransferPerformanceReport = r, sessionClock: sessionClock).ConfigureAwait(false);
                 }
             }
         }
 
         log($"プレビュー済みジョブの転送を開始: {list.Count:N0} ファイル");
-        var res = await ExecuteJobsAsync(list, maxConcurrency, skipSameSize, overwritePolicy, log, onProgress, ct, localBaseRootDir, backupSummary, remoteBaseForManifest, remoteArchiveConfig, enableAutoTurbo: enableAutoTurbo, uploadBatchOptCtx: batchOptCtx, priorPhaseDurations: priorPhases, deferPerformanceReportLog: true, priorScanErrorCount: scanErrList.Count);
+        var res = await ExecuteJobsAsync(list, maxConcurrency, skipSameSize, overwritePolicy, log, onProgress, ct, localBaseRootDir, backupSummary, remoteBaseForManifest, remoteArchiveConfig, enableAutoTurbo: enableAutoTurbo, uploadBatchOptCtx: batchOptCtx, priorPhaseDurations: priorPhases, deferPerformanceReportLog: true, priorScanErrorCount: scanErrList.Count, sessionClock: sessionClock);
         if (scanErrList.Count > 0)
         {
             var merged = new List<FailedTransferItem>(scanErrList.Count + res.Failures.Count);
@@ -12216,11 +12232,12 @@ public class FtpTransferEngine : IAsyncDisposable
         finalJobs.AddRange(upJobs);
         finalJobs.AddRange(dlJobs);
 
+        var sessionClock = new TransferSessionClock();
         var priorPhases = new Dictionary<TransferPhaseKind, TimeSpan>();
         UploadBatchOptimizationContext? batchOptCtx;
+        var preScanSw = Stopwatch.StartNew();
         try
         {
-            var preScanSw = Stopwatch.StartNew();
             batchOptCtx = upJobs.Count > 1
                 ? await PrepareUploadBatchOptimizationPreScanAsync(upJobs, connInfoSnapshot, _negotiatedProfile, _establishedEncryptionMode, log, ct)
                 : null;
@@ -12229,7 +12246,9 @@ public class FtpTransferEngine : IAsyncDisposable
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
-            var preCancel = BuildPreTransferCanceledResult(finalJobs, scanErrors, backupSummary: null, "親フォルダ事前確認キャンセルにより未実行", activeSiteKey, connInfoSnapshot, _activeSessionId, priorPhaseDurations: priorPhases, enableAutoTurbo: enableAutoTurbo);
+            preScanSw.Stop();
+            if (upJobs.Count > 1 && preScanSw.Elapsed > TimeSpan.Zero) priorPhases[TransferPhaseKind.ParentPreScan] = preScanSw.Elapsed;
+            var preCancel = BuildPreTransferCanceledResult(finalJobs, scanErrors, backupSummary: null, "親フォルダ事前確認キャンセルにより未実行", activeSiteKey, connInfoSnapshot, _activeSessionId, priorPhaseDurations: priorPhases, enableAutoTurbo: enableAutoTurbo, sessionClock: sessionClock);
             LastTransferPerformanceReport = preCancel.PerformanceReport;
             return preCancel;
         }
@@ -12247,12 +12266,12 @@ public class FtpTransferEngine : IAsyncDisposable
                 return await FinalizeBackupAbortedOrCanceledUploadResultAsync(
                     finalJobs, scanErrors, backupSummary, activeSiteKey, connInfoSnapshot, _activeSessionId,
                     priorPhaseDurations: priorPhases, enableAutoTurbo: enableAutoTurbo, initialWorkers: maxConcurrency,
-                    onReportBuilt: r => LastTransferPerformanceReport = r).ConfigureAwait(false);
+                    onReportBuilt: r => LastTransferPerformanceReport = r, sessionClock: sessionClock).ConfigureAwait(false);
             }
         }
 
         log($"失敗／未完了ジョブの再試行を開始: {finalJobs.Count:N0} ファイル (再探索エラー: {scanErrors.Count:N0} 件)");
-        var res = await ExecuteJobsAsync(finalJobs, maxConcurrency, skipSameSize, overwritePolicy, log, onProgress, ct, localBaseRootDir, backupSummary, remoteBaseForManifest, remoteArchiveConfig, enableAutoTurbo: enableAutoTurbo, uploadBatchOptCtx: batchOptCtx, priorPhaseDurations: priorPhases, deferPerformanceReportLog: true, priorScanErrorCount: scanErrors.Count);
+        var res = await ExecuteJobsAsync(finalJobs, maxConcurrency, skipSameSize, overwritePolicy, log, onProgress, ct, localBaseRootDir, backupSummary, remoteBaseForManifest, remoteArchiveConfig, enableAutoTurbo: enableAutoTurbo, uploadBatchOptCtx: batchOptCtx, priorPhaseDurations: priorPhases, deferPerformanceReportLog: true, priorScanErrorCount: scanErrors.Count, sessionClock: sessionClock);
         if (scanErrors.Count > 0)
         {
             var merged = new List<FailedTransferItem>(scanErrors.Count + res.Failures.Count);
@@ -12292,7 +12311,8 @@ public class FtpTransferEngine : IAsyncDisposable
         bool enableAutoTurbo,
         IReadOnlyDictionary<TransferPhaseKind, TimeSpan>? priorPhaseDurations,
         int scanErrorCount,
-        int canceledCount)
+        int canceledCount,
+        TransferSessionClock? sessionClock = null)
     {
         var mon = new TransferPerformanceMonitor(
             protocolName: connInfo.Encryption.ToString(),
@@ -12301,7 +12321,8 @@ public class FtpTransferEngine : IAsyncDisposable
             backupEnabled: false,
             totalJobs: scanErrorCount + canceledCount,
             initialWorkers: TransferConcurrencyPolicy.DefaultWorkers,
-            elapsedProvider: () => TimeSpan.Zero);
+            elapsedProvider: sessionClock == null ? () => TimeSpan.Zero : null,
+            sessionClock: sessionClock);
         mon.AddPriorPhaseDurations(priorPhaseDurations);
         return mon.BuildFinalReport(
             finalTargetWorkers: TransferConcurrencyPolicy.DefaultWorkers,
@@ -12377,7 +12398,8 @@ public class FtpTransferEngine : IAsyncDisposable
         IReadOnlyDictionary<TransferPhaseKind, TimeSpan>? priorPhaseDurations = null,
         bool enableAutoTurbo = false,
         int initialWorkers = TransferConcurrencyPolicy.DefaultWorkers,
-        Action<TransferPerformanceReport>? onReportBuilt = null)
+        Action<TransferPerformanceReport>? onReportBuilt = null,
+        TransferSessionClock? sessionClock = null)
     {
         TransferResult result;
         var scanErrCopy = new List<FailedTransferItem>(priorScanErrors);
@@ -12426,7 +12448,8 @@ public class FtpTransferEngine : IAsyncDisposable
             backupEnabled: backupSummary.Enabled,
             totalJobs: unexecutedJobs.Count,
             initialWorkers: Math.Max(1, initialWorkers),
-            elapsedProvider: () => TimeSpan.Zero);
+            elapsedProvider: sessionClock == null ? () => TimeSpan.Zero : null,
+            sessionClock: sessionClock);
         abortMon.AddPriorPhaseDurations(priorPhaseDurations);
         int nonScanFailed = Math.Max(0, result.Failed - result.ScanErrorCount);
         var abortReport = abortMon.BuildFinalReport(
@@ -12437,7 +12460,8 @@ public class FtpTransferEngine : IAsyncDisposable
             transferredBytesOverride: 0,
             maxActiveWorkersOverride: 0,
             canceledOverride: result.CanceledCount,
-            scanErrorCount: result.ScanErrorCount);
+            scanErrorCount: result.ScanErrorCount,
+            backupPerformanceReport: backupSummary.PerformanceReport);
         result = result with { PerformanceReport = abortReport };
 
         if (!string.IsNullOrWhiteSpace(backupSummary.SnapshotDirectory) && Directory.Exists(backupSummary.SnapshotDirectory))
@@ -13966,7 +13990,11 @@ public class FtpTransferEngine : IAsyncDisposable
             performanceScanErrorCount = result.PerformanceReport?.ScanErrorCount,
             performanceCanceledFiles = result.PerformanceReport?.CanceledFiles,
             performancePhaseWallSeconds = result.PerformanceReport?.PhaseWallDurations.ToDictionary(kv => kv.Key.ToString(), kv => Math.Round(kv.Value.TotalSeconds, 3)),
-            performanceWorkerSubPhaseSeconds = result.PerformanceReport?.SubPhaseAccumulatedDurations.ToDictionary(kv => kv.Key.ToString(), kv => Math.Round(kv.Value.TotalSeconds, 3))
+            performanceWorkerSubPhaseSeconds = result.PerformanceReport?.SubPhaseAccumulatedDurations.ToDictionary(kv => kv.Key.ToString(), kv => Math.Round(kv.Value.TotalSeconds, 3)),
+            performanceOptimizationChangeCount = result.PerformanceReport?.OptimizationChangeCount,
+            performanceCompressionSummary = result.PerformanceReport?.CompressionSummary ?? "",
+            performanceCompression = result.PerformanceReport?.CompressionTelemetry?.ToJsonObject(),
+            backupPerformance = result.PerformanceReport?.BuildBackupPerformanceJsonObject() ?? backupSummary.PerformanceReport?.BuildBackupPerformanceJsonObject()
         };
         return JsonSerializer.Serialize(payload, new JsonSerializerOptions { WriteIndented = true });
     }
@@ -14128,7 +14156,6 @@ public class FtpTransferEngine : IAsyncDisposable
         int fixedBackupWorkers = Math.Min(Math.Clamp(maxConcurrency, 1, backupMaxCap), total);
         using var backupCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
 
-        var backupPoolCounters = new WorkerPoolRuntimeCounters();
         var backupPerfMonitor = new TransferPerformanceMonitor(
             protocolName: connInfoSnapshot.Encryption.ToString(),
             direction: "Backup",
@@ -14136,27 +14163,45 @@ public class FtpTransferEngine : IAsyncDisposable
             backupEnabled: true,
             totalJobs: total,
             initialWorkers: backupTurbo?.CurrentLimit ?? fixedBackupWorkers);
+        var backupPoolCounters = new WorkerPoolRuntimeCounters(proc => backupPerfMonitor.RecordProcessingWorkersChanged(proc));
+        var backupCompDecision = TransferCompressionPolicy.EvaluateBatchCompression(
+            EnableAutoCompression, connInfoSnapshot.Encryption, "Backup", uploadJobs, _siteCompressionCache, backupSiteKey);
+        int backupCompFallbackCount = 0;
+        int backupCompNegotiatedActive = 0;
+        string backupNegotiatedAlg = "none";
+        backupPerfMonitor.SetCompressionTelemetry(new TransferCompressionTelemetry(
+            SettingEnabled: backupCompDecision.SettingEnabled,
+            CompressionApplied: false,
+            Status: backupCompDecision.AttemptCompression ? TransferCompressionStatus.NegotiatedActive : backupCompDecision.Status,
+            Algorithm: backupCompDecision.AttemptCompression ? backupCompDecision.RequestedAlgorithm : "none",
+            Reason: backupCompDecision.Reason,
+            FallbackCount: 0,
+            MeasurementAccuracy: "NegotiationStatusOnly (元データ量基準)"));
+
         int? backupLearnedOptimalHint = null;
         if (backupTurbo != null && uploadJobs.Count > 0)
         {
             var estBkBucket = TransferPerformanceMonitor.ClassifyFileSize(uploadJobs.Sum(j => Math.Max(0, j.Size)) / Math.Max(1, uploadJobs.Count));
-            if (_sitePerformanceProfileCache.TryGetProfile(backupSiteKey, "Backup", true, estBkBucket, out var savedBkProf))
+            if (_sitePerformanceProfileCache.TryGetProfile(backupSiteKey, "Backup", true, estBkBucket, out var savedBkProf, compressionActive: backupCompDecision.AttemptCompression))
             {
                 backupLearnedOptimalHint = Math.Min(savedBkProf.OptimalWorkers, backupTurbo.EffectiveCeiling);
                 log($"[⚡ バックアップ性能学習参照] 前回のバックアップ最適候補 {backupLearnedOptimalHint.Value}並列 ({savedBkProf.AverageMBps:0.00} MB/s) を参考に 5並列から安全加速します。");
             }
         }
         ThroughputAutoTurboOptimizer? backupThroughputOptimizer = backupTurbo != null
-            ? new ThroughputAutoTurboOptimizer(connInfoSnapshot.Encryption, learnedOptimalHint: backupLearnedOptimalHint)
+            ? ThroughputAutoTurboOptimizer.CreateForProduction(connInfoSnapshot.Encryption, learnedOptimalHint: backupLearnedOptimalHint)
             : null;
 
         void NotifyBackupThrottle(string reason, ConcurrencyErrorSeverity severity)
         {
             backupPerfMonitor.RecordThrottleHit();
             if (backupTurbo == null || severity == ConcurrencyErrorSeverity.None) return;
-            int liveCount = backupPoolCounters.ActiveWorkers > 0 ? backupPoolCounters.ActiveWorkers : (backupTurbo.ActiveWorkerCount > 0 ? backupTurbo.ActiveWorkerCount : backupTurbo.CurrentLimit);
+            int liveCount = backupPoolCounters.ProcessingWorkers > 0 ? backupPoolCounters.ProcessingWorkers : (backupPoolCounters.ActiveWorkers > 0 ? backupPoolCounters.ActiveWorkers : backupTurbo.CurrentLimit);
             var adj = backupTurbo.RecordThrottleSignal(severity, liveCount);
-            backupThroughputOptimizer?.NotifyServerThrottleOrSafetyBackoff(backupPerfMonitor.Elapsed.TotalSeconds, adj.NewLimit);
+            backupThroughputOptimizer?.NotifyServerThrottleOrSafetyBackoff(
+                backupPerfMonitor.Elapsed.TotalSeconds, adj.NewLimit,
+                Interlocked.Read(ref totalBytes), Volatile.Read(ref backedUpCount));
+            backupPerfMonitor.ResetPerformanceWindowBaseline(backupPoolCounters.ProcessingWorkers);
             if (adj.ShouldPersistLearnedCap)
             {
                 _learnedConcurrencyCache.RecordLearnedCap(backupSiteKey, adj.NewLimit);
@@ -14191,7 +14236,39 @@ public class FtpTransferEngine : IAsyncDisposable
                 onThrottleDetected: NotifyBackupThrottle,
                 shouldAbortOnThrottle: backupTurbo != null ? () => backupTurbo.ShouldAbortConnectingWorker(workerIdx) : null,
                 waitIfThrottledAsync: WaitBackupGlobalThrottleTrackedAsync,
-                shouldAbortBeforeAttempt: backupTurbo != null ? () => backupTurbo.TryCancelConnectingIfExcess(workerIdx) : null),
+                shouldAbortBeforeAttempt: backupTurbo != null ? () => backupTurbo.TryCancelConnectingIfExcess(workerIdx) : null,
+                preferCompression: backupCompDecision.AttemptCompression && connInfoSnapshot.Encryption.IsSftp(),
+                preferDownloadCompression: backupCompDecision.AttemptCompression && connInfoSnapshot.Encryption.IsWebDav(),
+                onCompressionFallback: reason =>
+                {
+                    Interlocked.Increment(ref backupCompFallbackCount);
+                    _siteCompressionCache.RecordCompressionFallback(backupSiteKey, connInfoSnapshot.Encryption, reason);
+                    backupPerfMonitor.SetCompressionTelemetry(new TransferCompressionTelemetry(
+                        true, false, TransferCompressionStatus.FallbackToStandard, "none", reason,
+                        Volatile.Read(ref backupCompFallbackCount), "NegotiationStatusOnly (元データ量基準)"));
+                },
+                onConnectedClient: cli =>
+                {
+                    if (!backupCompDecision.AttemptCompression) return;
+                    if (connInfoSnapshot.Encryption.IsSftp())
+                    {
+                        _siteCompressionCache.RecordNegotiatedSuccess(backupSiteKey, connInfoSnapshot.Encryption, cli.NegotiatedCompressionAlgorithm);
+                        if (cli.IsCompressionActive)
+                        {
+                            Interlocked.Exchange(ref backupCompNegotiatedActive, 1);
+                            backupNegotiatedAlg = cli.NegotiatedCompressionAlgorithm;
+                            backupPerfMonitor.SetCompressionTelemetry(new TransferCompressionTelemetry(
+                                true, true, TransferCompressionStatus.NegotiatedActive, backupNegotiatedAlg, "SFTP 透過圧縮成立",
+                                Volatile.Read(ref backupCompFallbackCount), "NegotiationStatusOnly (元データ量基準)"));
+                        }
+                        else if (Volatile.Read(ref backupCompNegotiatedActive) == 0)
+                        {
+                            backupPerfMonitor.SetCompressionTelemetry(new TransferCompressionTelemetry(
+                                true, false, TransferCompressionStatus.ServerUnsupported, "none", "サーバー非対応 (none)",
+                                Volatile.Read(ref backupCompFallbackCount), "NegotiationStatusOnly (元データ量基準)"));
+                        }
+                    }
+                }),
             disposeClientAsync: (c, _) => c.DisposeAsync(),
             processJobAsync: async (workerIdx, clientSlot, target, tok) =>
             {
@@ -14351,9 +14428,13 @@ public class FtpTransferEngine : IAsyncDisposable
                         async token =>
                         {
                             await clientSlot.DisposeCurrentAsync();
-                            var fresh = CreateClient(connInfoSnapshot);
+                            bool useBkComp = backupCompDecision.AttemptCompression && Volatile.Read(ref backupCompFallbackCount) == 0;
+                            var fresh = CreateClient(
+                                connInfoSnapshot,
+                                preferCompression: useBkComp && connInfoSnapshot.Encryption.IsSftp(),
+                                preferDownloadCompression: useBkComp && connInfoSnapshot.Encryption.IsWebDav());
                             await clientSlot.ReplaceAsync(fresh);
-                            await ConnectClientAsync(fresh, connInfoSnapshot, profileSnapshot, token, lockedEnc);
+                            await ConnectClientAsync(fresh, connInfoSnapshot, profileSnapshot, token, lockedEnc, log: log);
                         },
                         $"[Backup] {target.RemotePath}",
                         log,
@@ -14493,33 +14574,24 @@ public class FtpTransferEngine : IAsyncDisposable
             isGlobalThrottleActive: () => Interlocked.Read(ref _globalThrottleUntilTicks) > DateTime.UtcNow.Ticks,
             onWorkerConnectDuration: dur => backupPerfMonitor.AddWorkerSubPhaseDuration(TransferPhaseKind.ServerConnect, dur),
             onEvaluateThroughputProposal: (backupTurbo != null && backupThroughputOptimizer != null)
-                ? (curLimit, actWorkers, remJobs) =>
+                ? (curLimit, procWorkers, remJobs) =>
                 {
-                    var winObs = backupPerfMonitor.CaptureWindowObservation(actWorkers, resetAfterCapture: false);
-                    var proposal = backupThroughputOptimizer.ProposeWindowAdjustment(
-                        elapsedSeconds: backupPerfMonitor.Elapsed.TotalSeconds,
-                        totalBytes: Interlocked.Read(ref totalBytes),
-                        completedFiles: Volatile.Read(ref backedUpCount),
-                        currentTargetWorkers: curLimit,
-                        actualActiveWorkers: actWorkers,
-                        effectiveSafetyCeiling: backupTurbo.EffectiveCeiling,
-                        hasConfirmedServerCap: backupTurbo.HasLearnedCap,
-                        remainingPendingJobs: remJobs,
-                        dominantBucket: winObs.DominantBucket,
-                        windowMinActiveWorkers: winObs.MinActiveWorkers,
-                        windowAvgActiveWorkers: winObs.AverageActiveWorkers,
-                        windowMaxActiveWorkers: winObs.MaxActiveWorkers);
-                    if (proposal.WindowConsumed)
+                    bool inStab = backupThroughputOptimizer.IsInStabilizationDelay(backupPerfMonitor.Elapsed.TotalSeconds);
+                    if (!backupPerfMonitor.TryConsumeAtomicPerformanceWindow(backupThroughputOptimizer.WindowDuration, procWorkers, forceResetOnly: inStab, out var atomicWin))
                     {
-                        backupPerfMonitor.CaptureWindowObservation(actWorkers, resetAfterCapture: true);
+                        return null;
                     }
+                    var proposal = backupThroughputOptimizer.ProposeFromAtomicWindow(
+                        atomicWin, curLimit, backupTurbo.EffectiveCeiling, backupTurbo.HasLearnedCap, remJobs);
                     return new ManagedThroughputProposal(
                         HasAdjustmentRequest: proposal.Action != AutoTurboSpeedAction.None,
                         RequestedTargetWorkers: proposal.ProposedTargetWorkers,
                         RequiresLimitChange: proposal.RequiresLimitChange,
                         OnSafetyOutcome: (approved, appliedLim) =>
                         {
-                            var finalDec = backupThroughputOptimizer.CommitProposalOutcome(proposal, approved, appliedLim);
+                            var finalDec = backupThroughputOptimizer.CommitProposalOutcome(
+                                proposal, approved, appliedLim,
+                                verifyStillCurrentSafetyState: () => !approved || backupTurbo.CurrentLimit == appliedLim);
                             if (!string.IsNullOrWhiteSpace(finalDec.LogMessage) && (!finalDec.IsDetailedLogOnly || EnableDetailedPerformanceLog))
                             {
                                 log($"[バックアップ]{finalDec.LogMessage}");
@@ -14527,31 +14599,6 @@ public class FtpTransferEngine : IAsyncDisposable
                         });
                 }
                 : null);
-
-        if (backupThroughputOptimizer is { BestWorkers: { } bestBkW } &&
-            Volatile.Read(ref backedUpCount) >= 5 &&
-            !ct.IsCancellationRequested &&
-            Volatile.Read(ref authFailedFlag) == 0 &&
-            !backupPoolSummary.SecurityRejected)
-        {
-            var bkReport = backupPerfMonitor.BuildFinalReport(
-                finalTargetWorkers: backupTurbo?.CurrentLimit ?? fixedBackupWorkers,
-                optimalWorkersCandidate: bestBkW,
-                completedOverride: Volatile.Read(ref backedUpCount),
-                transferredBytesOverride: Interlocked.Read(ref totalBytes),
-                maxActiveWorkersOverride: Math.Max(backupPoolSummary.MaxConcurrentActive, backupPoolCounters.MaxConcurrentActive));
-            _sitePerformanceProfileCache.RecordProfile(new SitePerformanceProfile(
-                SiteKey: backupSiteKey,
-                Protocol: connInfoSnapshot.Encryption,
-                Direction: "Backup",
-                BackupEnabled: true,
-                DominantSizeBucket: bkReport.DominantSizeBucket,
-                OptimalWorkers: bestBkW,
-                AverageMBps: bkReport.AverageMBps,
-                AverageFilesPerSec: bkReport.AverageFilesPerSec,
-                ConfidenceSamples: bkReport.CompletedFiles,
-                MeasuredAtUtc: DateTime.UtcNow));
-        }
 
         int everConnectedBackupWorkers = backupPoolSummary.EverConnectedWorkers;
         bool wasCanceled = ct.IsCancellationRequested;
@@ -14561,6 +14608,44 @@ public class FtpTransferEngine : IAsyncDisposable
         int finalNew = Volatile.Read(ref newFileCount);
         int finalFailed = Volatile.Read(ref failedCount);
         long finalBytes = Interlocked.Read(ref totalBytes);
+
+        // P2-04 (v1.6.4): バックアップ専用の詳細性能レポートを必ず生成し、UploadBackupSummary 経由で最終レポートへ引き継ぐ
+        var bkPerfReport = backupPerfMonitor.BuildFinalReport(
+            finalTargetWorkers: backupTurbo?.CurrentLimit ?? fixedBackupWorkers,
+            optimalWorkersCandidate: backupThroughputOptimizer?.BestWorkers,
+            baselineInitialMBps: backupThroughputOptimizer?.BaselineMBps,
+            optimalMBps: backupThroughputOptimizer?.BestMBps,
+            speedImprovementPercent: backupThroughputOptimizer?.ComputeComparableImprovementPercent(),
+            completedOverride: finalBacked,
+            skippedOverride: finalNew,
+            failedOverride: finalFailed,
+            transferredBytesOverride: finalBytes,
+            maxActiveWorkersOverride: Math.Max(backupPoolSummary.MaxConcurrentActive, backupPoolCounters.MaxConcurrentActive),
+            canceledOverride: wasCanceled ? Math.Max(0, total - finalChecked - finalFailed) : 0,
+            speedImprovementBasis: backupThroughputOptimizer?.SpeedImprovementBasis,
+            optimizationChangeCount: backupThroughputOptimizer?.OptimizationChangeCount ?? 0);
+
+        // P2-06 (v1.6.4): 最適候補が得られた同一条件の (Bucket, OptimalWorkers, OptimalMBps, OptimalFps, ValidWindows) のみを保存
+        if (backupThroughputOptimizer != null &&
+            backupThroughputOptimizer.TryGetBestProfileSnapshot(out var bkBestBucket, out int bkBestW, out double bkBestMb, out double bkBestFps, out int bkSamples) &&
+            finalBacked >= 5 &&
+            !wasCanceled &&
+            !authFailed &&
+            !backupPoolSummary.SecurityRejected)
+        {
+            _sitePerformanceProfileCache.RecordProfile(new SitePerformanceProfile(
+                SiteKey: backupSiteKey,
+                Protocol: connInfoSnapshot.Encryption,
+                Direction: "Backup",
+                BackupEnabled: true,
+                DominantSizeBucket: bkBestBucket,
+                OptimalWorkers: bkBestW,
+                AverageMBps: bkBestMb,
+                AverageFilesPerSec: bkBestFps,
+                ConfidenceSamples: bkSamples,
+                MeasuredAtUtc: DateTime.UtcNow,
+                CompressionActive: Volatile.Read(ref backupCompNegotiatedActive) != 0));
+        }
 
         // P2-08: マニフェスト保存失敗時は例外を握りつぶさず、安全中断とする
         string manifestPath = "";
@@ -14579,7 +14664,8 @@ public class FtpTransferEngine : IAsyncDisposable
                     true, snapshotDir, finalChecked, finalBacked, finalNew, Math.Max(1, finalFailed), finalBytes,
                     WasCanceled: false, AuthFailed: false, AbortedUpload: true, AbortReason: reason,
                     Snapshots: snapshots, ManifestPath: "", FilesDirectory: filesDir,
-                    ManifestSyncRoot: manifestSyncRoot, UsedBackupLocalPaths: usedBackupPaths, DirectoryMapper: backupDirMapper);
+                    ManifestSyncRoot: manifestSyncRoot, UsedBackupLocalPaths: usedBackupPaths, DirectoryMapper: backupDirMapper,
+                    PerformanceReport: bkPerfReport);
             }
         }
 
@@ -14590,7 +14676,8 @@ public class FtpTransferEngine : IAsyncDisposable
                 true, finalBacked > 0 ? snapshotDir : "", finalChecked, finalBacked, finalNew, finalFailed, finalBytes,
                 WasCanceled: true, AuthFailed: false, AbortedUpload: true, AbortReason: "キャンセルされました",
                 Snapshots: snapshots, ManifestPath: manifestPath, FilesDirectory: filesDir,
-                ManifestSyncRoot: manifestSyncRoot, UsedBackupLocalPaths: usedBackupPaths, DirectoryMapper: backupDirMapper);
+                ManifestSyncRoot: manifestSyncRoot, UsedBackupLocalPaths: usedBackupPaths, DirectoryMapper: backupDirMapper,
+                PerformanceReport: bkPerfReport);
         }
 
         if (authFailed)
@@ -14601,7 +14688,8 @@ public class FtpTransferEngine : IAsyncDisposable
                 true, finalBacked > 0 ? snapshotDir : "", finalChecked, finalBacked, finalNew, Math.Max(1, finalFailed), finalBytes,
                 WasCanceled: false, AuthFailed: true, AbortedUpload: true, AbortReason: reason,
                 Snapshots: snapshots, ManifestPath: manifestPath, FilesDirectory: filesDir,
-                ManifestSyncRoot: manifestSyncRoot, UsedBackupLocalPaths: usedBackupPaths, DirectoryMapper: backupDirMapper);
+                ManifestSyncRoot: manifestSyncRoot, UsedBackupLocalPaths: usedBackupPaths, DirectoryMapper: backupDirMapper,
+                PerformanceReport: bkPerfReport);
         }
 
         if (backupPoolSummary.SecurityRejected)
@@ -14617,7 +14705,8 @@ public class FtpTransferEngine : IAsyncDisposable
                 Snapshots: snapshots, ManifestPath: manifestPath, FilesDirectory: filesDir,
                 ManifestSyncRoot: manifestSyncRoot, UsedBackupLocalPaths: usedBackupPaths, DirectoryMapper: backupDirMapper,
                 SecurityRejected: true,
-                UnexpectedWorkerExceptionCount: backupPoolSummary.UnexpectedExceptions.Count);
+                UnexpectedWorkerExceptionCount: backupPoolSummary.UnexpectedExceptions.Count,
+                PerformanceReport: bkPerfReport);
         }
 
         if (Volatile.Read(ref everConnectedBackupWorkers) == 0)
@@ -14630,7 +14719,8 @@ public class FtpTransferEngine : IAsyncDisposable
                 true, "", finalChecked, finalBacked, finalNew, total, finalBytes,
                 WasCanceled: false, AuthFailed: false, AbortedUpload: true, AbortReason: reason,
                 Snapshots: snapshots, ManifestPath: manifestPath, FilesDirectory: filesDir,
-                ManifestSyncRoot: manifestSyncRoot, UsedBackupLocalPaths: usedBackupPaths, DirectoryMapper: backupDirMapper);
+                ManifestSyncRoot: manifestSyncRoot, UsedBackupLocalPaths: usedBackupPaths, DirectoryMapper: backupDirMapper,
+                PerformanceReport: bkPerfReport);
         }
 
         if ((finalFailed > 0 || finalChecked < total) && config.AbortOnBackupFailure)
@@ -14643,7 +14733,8 @@ public class FtpTransferEngine : IAsyncDisposable
                 Snapshots: snapshots, ManifestPath: manifestPath, FilesDirectory: filesDir,
                 ManifestSyncRoot: manifestSyncRoot, UsedBackupLocalPaths: usedBackupPaths, DirectoryMapper: backupDirMapper,
                 SecurityRejected: false,
-                UnexpectedWorkerExceptionCount: backupPoolSummary.UnexpectedExceptions.Count);
+                UnexpectedWorkerExceptionCount: backupPoolSummary.UnexpectedExceptions.Count,
+                PerformanceReport: bkPerfReport);
         }
 
         return BuildCompletedUploadBackupSummary(
@@ -14661,7 +14752,7 @@ public class FtpTransferEngine : IAsyncDisposable
             manifestSyncRoot,
             usedBackupPaths,
             backupDirMapper,
-            log);
+            log) with { PerformanceReport = bkPerfReport };
     }
 
     /// <summary>
@@ -17649,7 +17740,8 @@ public class FtpTransferEngine : IAsyncDisposable
         FtpProfile? profile,
         FtpEncryptionMode? lockedEnc,
         Action<string> log,
-        CancellationToken ct)
+        CancellationToken ct,
+        int maxParallelPreScanWorkers = 4)
     {
         if (uploadJobs.Count <= 1 || connInfo.Encryption.IsS3()) return null;
         var optCtx = new UploadBatchOptimizationContext();
@@ -17658,21 +17750,52 @@ public class FtpTransferEngine : IAsyncDisposable
         if (directDirs.Contains("/") && !orderedDirs.Contains("/")) orderedDirs.Insert(0, "/");
         if (orderedDirs.Count == 0) return optCtx;
 
-        IRemoteStorageClient? scanClient = null;
+        // v1.7.0: 親フォルダが 4 件以上あるバッチでは最大 4 並列で深さ階層別 PreScan を実行し、
+        // 81 フォルダ直列 31.2s のような事前スキャン待ち時間を大幅短縮（接続失敗時は残余接続または単一接続へ安全フォールバック）
+        int desiredWorkers = orderedDirs.Count >= 4 ? Math.Clamp(maxParallelPreScanWorkers, 1, 4) : 1;
+        var scanClients = new List<IRemoteStorageClient>(desiredWorkers);
+        var ftpMlstFlags = new List<bool>(desiredWorkers);
         try
         {
-            scanClient = CreateClient(connInfo);
-            await ConnectClientAsync(scanClient, connInfo, profile, ct, lockedEnc);
-            bool ftpSupportsMlst = false;
-            if (connInfo.Encryption.IsFtpFamily() && scanClient is FtpRemoteStorageClient ftpScanClient)
+            for (int wi = 0; wi < desiredWorkers; wi++)
             {
-                try { ftpSupportsMlst = ftpScanClient.InnerClient.HasFeature(FtpCapability.MLST); } catch { }
+                ct.ThrowIfCancellationRequested();
+                IRemoteStorageClient? c = null;
+                try
+                {
+                    c = CreateClient(connInfo);
+                    await ConnectClientAsync(c, connInfo, profile, ct, lockedEnc);
+                    bool mlst = false;
+                    if (connInfo.Encryption.IsFtpFamily() && c is FtpRemoteStorageClient ftpScanClient)
+                    {
+                        try { mlst = ftpScanClient.InnerClient.HasFeature(FtpCapability.MLST); } catch { }
+                    }
+                    scanClients.Add(c);
+                    ftpMlstFlags.Add(mlst);
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    if (c != null) try { await c.DisposeAsync(); } catch { }
+                    throw;
+                }
+                catch
+                {
+                    if (c != null) try { await c.DisposeAsync(); } catch { }
+                    if (scanClients.Count == 0) throw;
+                    break; // 既に確立済みの接続数だけで安全に並列続行
+                }
             }
 
-            await optCtx.PreScanParentDirectoriesCoreAsync(
+            if (scanClients.Count == 0) return optCtx;
+
+            await optCtx.PreScanParentDirectoriesParallelByDepthCoreAsync(
                 orderedDirs,
-                async (dir, token) =>
+                scanClients.Count,
+                async (workerIdx, dir, token) =>
                 {
+                    int idx = workerIdx % scanClients.Count;
+                    var scanClient = scanClients[idx];
+                    bool ftpSupportsMlst = ftpMlstFlags[idx];
                     if (scanClient is FtpRemoteStorageClient ftpClient)
                     {
                         try
@@ -17714,7 +17837,13 @@ public class FtpTransferEngine : IAsyncDisposable
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch (Exception ex) { log($"[高速化・事前スキャンフォールバック] 通常検証モードで継続します ({ex.Message})"); }
-        finally { if (scanClient != null) try { await scanClient.DisposeAsync(); } catch { } }
+        finally
+        {
+            foreach (var c in scanClients)
+            {
+                try { await c.DisposeAsync(); } catch { }
+            }
+        }
         return optCtx;
     }
 
@@ -17760,7 +17889,8 @@ public class FtpTransferEngine : IAsyncDisposable
         FtpConnectionInfo connInfo,
         string sessionId,
         IReadOnlyDictionary<TransferPhaseKind, TimeSpan>? priorPhaseDurations = null,
-        bool enableAutoTurbo = false)
+        bool enableAutoTurbo = false,
+        TransferSessionClock? sessionClock = null)
     {
         bool[] preCancelFlags = CaptureInitialNonOverwriteFlags(jobs);
         var canceledAll = jobs.Select((j, idx) =>
@@ -17787,16 +17917,19 @@ public class FtpTransferEngine : IAsyncDisposable
             backupEnabled: backupSummary is { Enabled: true },
             totalJobs: jobs.Count,
             initialWorkers: TransferConcurrencyPolicy.DefaultWorkers,
-            elapsedProvider: () => TimeSpan.Zero);
+            elapsedProvider: sessionClock == null ? () => TimeSpan.Zero : null,
+            sessionClock: sessionClock);
         cancelMon.AddPriorPhaseDurations(priorPhaseDurations);
         var cancelReport = cancelMon.BuildFinalReport(
             finalTargetWorkers: TransferConcurrencyPolicy.DefaultWorkers,
             completedOverride: 0,
             skippedOverride: 0,
-            failedOverride: errs.Count,
+            failedOverride: 0,
             transferredBytesOverride: 0,
             maxActiveWorkersOverride: 0,
-            canceledOverride: canceledAll.Count);
+            canceledOverride: canceledAll.Count,
+            scanErrorCount: errs.Count,
+            backupPerformanceReport: backupSummary?.PerformanceReport);
         return new TransferResult(
             Completed: 0,
             Skipped: 0,
@@ -17828,7 +17961,8 @@ public class FtpTransferEngine : IAsyncDisposable
         UploadBatchOptimizationContext? uploadBatchOptCtx = null,
         IReadOnlyDictionary<TransferPhaseKind, TimeSpan>? priorPhaseDurations = null,
         bool deferPerformanceReportLog = false,
-        int priorScanErrorCount = 0)
+        int priorScanErrorCount = 0,
+        TransferSessionClock? sessionClock = null)
     {
         var connInfoSnapshot = _connInfo ?? throw new InvalidOperationException("サーバーに接続してください。");
         var profileSnapshot = _negotiatedProfile;
@@ -17840,16 +17974,16 @@ public class FtpTransferEngine : IAsyncDisposable
         onProgress(0, 0, 0, total, 0);
         if (total == 0)
         {
-            var zeroMon = new TransferPerformanceMonitor(connInfoSnapshot.Encryption.ToString(), "Transfer", enableAutoTurbo, backupSummary is { Enabled: true }, 0, 1, elapsedProvider: () => TimeSpan.Zero);
+            var zeroMon = new TransferPerformanceMonitor(connInfoSnapshot.Encryption.ToString(), "Transfer", enableAutoTurbo, backupSummary is { Enabled: true }, 0, 1, elapsedProvider: sessionClock == null ? () => TimeSpan.Zero : null, sessionClock: sessionClock);
             zeroMon.AddPriorPhaseDurations(priorPhaseDurations);
-            var zeroRep = zeroMon.BuildFinalReport(1, completedOverride: 0, skippedOverride: 0, failedOverride: 0, transferredBytesOverride: 0, maxActiveWorkersOverride: 0);
+            var zeroRep = zeroMon.BuildFinalReport(1, completedOverride: 0, skippedOverride: 0, failedOverride: 0, transferredBytesOverride: 0, maxActiveWorkersOverride: 0, scanErrorCount: priorScanErrorCount, backupPerformanceReport: backupSummary?.PerformanceReport);
             LastTransferPerformanceReport = zeroRep;
             return new TransferResult(0, 0, 0, WasCanceled: false, AuthFailed: false, new List<FailedTransferItem>(), PerformanceReport: zeroRep);
         }
 
         if (ct.IsCancellationRequested)
         {
-            var preCancelRes = BuildPreTransferCanceledResult(jobs, null, backupSummary, "キャンセルにより未実行", siteKey, connInfoSnapshot, sessionId, priorPhaseDurations: priorPhaseDurations, enableAutoTurbo: enableAutoTurbo);
+            var preCancelRes = BuildPreTransferCanceledResult(jobs, null, backupSummary, "キャンセルにより未実行", siteKey, connInfoSnapshot, sessionId, priorPhaseDurations: priorPhaseDurations, enableAutoTurbo: enableAutoTurbo, sessionClock: sessionClock);
             LastTransferPerformanceReport = preCancelRes.PerformanceReport;
             return preCancelRes;
         }
@@ -17886,21 +18020,37 @@ public class FtpTransferEngine : IAsyncDisposable
             autoTurboEnabled: enableAutoTurbo,
             backupEnabled: backupSummary is { Enabled: true },
             totalJobs: total,
-            initialWorkers: initialStartWorkers);
+            initialWorkers: initialStartWorkers,
+            sessionClock: sessionClock);
         perfMonitor.AddPriorPhaseDurations(priorPhaseDurations);
+
+        var compDecision = TransferCompressionPolicy.EvaluateBatchCompression(
+            EnableAutoCompression, connInfoSnapshot.Encryption, directionLabel, jobs, _siteCompressionCache, siteKey);
+        int compFallbackCount = 0;
+        int compNegotiatedActive = 0;
+        int compLogEmitted = 0;
+        string negotiatedCompAlg = "none";
+        perfMonitor.SetCompressionTelemetry(new TransferCompressionTelemetry(
+            SettingEnabled: compDecision.SettingEnabled,
+            CompressionApplied: false,
+            Status: compDecision.AttemptCompression ? TransferCompressionStatus.NegotiatedActive : compDecision.Status,
+            Algorithm: compDecision.AttemptCompression ? compDecision.RequestedAlgorithm : "none",
+            Reason: compDecision.Reason,
+            FallbackCount: 0,
+            MeasurementAccuracy: "NegotiationStatusOnly (元データ量基準)"));
 
         int? learnedOptimalHint = null;
         if (turboController != null && jobs.Count > 0)
         {
             var estBucket = TransferPerformanceMonitor.ClassifyFileSize(jobs.Sum(j => Math.Max(0, j.Size)) / Math.Max(1, jobs.Count));
-            if (_sitePerformanceProfileCache.TryGetProfile(siteKey, directionLabel, backupSummary is { Enabled: true }, estBucket, out var savedProf))
+            if (_sitePerformanceProfileCache.TryGetProfile(siteKey, directionLabel, backupSummary is { Enabled: true }, estBucket, out var savedProf, compressionActive: compDecision.AttemptCompression))
             {
                 learnedOptimalHint = Math.Min(savedProf.OptimalWorkers, turboController.EffectiveCeiling);
                 log($"[⚡ 性能学習プロファイル参照] 前回の最適候補 {learnedOptimalHint.Value}並列 ({savedProf.AverageMBps:0.00} MB/s / {savedProf.AverageFilesPerSec:0.0} files/s) を参考に 5並列から安全加速します。");
             }
         }
         ThroughputAutoTurboOptimizer? throughputOptimizer = turboController != null
-            ? new ThroughputAutoTurboOptimizer(connInfoSnapshot.Encryption, learnedOptimalHint: learnedOptimalHint)
+            ? ThroughputAutoTurboOptimizer.CreateForProduction(connInfoSnapshot.Encryption, learnedOptimalHint: learnedOptimalHint)
             : null;
         log($"[性能計測開始] 転送対象 {total:N0} ファイル ({directionLabel} / {connInfoSnapshot.Encryption})");
 
@@ -17935,7 +18085,7 @@ public class FtpTransferEngine : IAsyncDisposable
                 var mkdirCancelRes = BuildPreTransferCanceledResult(
                     jobs, null, backupSummary, "事前準備（親フォルダ確認・事前作成）キャンセルにより未実行",
                     siteKey, connInfoSnapshot, sessionId,
-                    priorPhaseDurations: mkdirCancelPhases, enableAutoTurbo: enableAutoTurbo);
+                    priorPhaseDurations: mkdirCancelPhases, enableAutoTurbo: enableAutoTurbo, sessionClock: sessionClock);
                 if (mkdirCancelRes.PerformanceReport != null && priorScanErrorCount > 0)
                 {
                     mkdirCancelRes = mkdirCancelRes with { PerformanceReport = mkdirCancelRes.PerformanceReport.WithScanErrors(priorScanErrorCount) };
@@ -17980,7 +18130,7 @@ public class FtpTransferEngine : IAsyncDisposable
         using var overwritePromptLock = new SemaphoreSlim(1, 1);
         using var authErrorCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
 
-        var poolCounters = new WorkerPoolRuntimeCounters();
+        var poolCounters = new WorkerPoolRuntimeCounters(proc => perfMonitor.RecordProcessingWorkersChanged(proc));
         long lastLiveEmitTicks = 0;
         long lastPeriodicEvalTicks = 0;
         void EmitLivePerformanceSnapshotThrottled(bool force = false)
@@ -18046,9 +18196,12 @@ public class FtpTransferEngine : IAsyncDisposable
         {
             perfMonitor.RecordThrottleHit();
             if (turboController == null || severity == ConcurrencyErrorSeverity.None) return;
-            int liveCount = turboController.ActiveWorkerCount > 0 ? turboController.ActiveWorkerCount : turboController.CurrentLimit;
+            int liveCount = poolCounters.ProcessingWorkers > 0 ? poolCounters.ProcessingWorkers : (poolCounters.ActiveWorkers > 0 ? poolCounters.ActiveWorkers : turboController.CurrentLimit);
             var adj = turboController.RecordThrottleSignal(severity, liveCount);
-            throughputOptimizer?.NotifyServerThrottleOrSafetyBackoff(perfMonitor.Elapsed.TotalSeconds, adj.NewLimit);
+            throughputOptimizer?.NotifyServerThrottleOrSafetyBackoff(
+                perfMonitor.Elapsed.TotalSeconds, adj.NewLimit,
+                Interlocked.Read(ref totalBytes), Volatile.Read(ref completed));
+            perfMonitor.ResetPerformanceWindowBaseline(poolCounters.ProcessingWorkers);
             if (adj.ShouldPersistLearnedCap)
             {
                 _learnedConcurrencyCache.RecordLearnedCap(siteKey, adj.NewLimit);
@@ -18081,13 +18234,53 @@ public class FtpTransferEngine : IAsyncDisposable
                 onThrottleDetected: NotifyAutoTurboThrottle,
                 shouldAbortOnThrottle: turboController != null ? () => turboController.ShouldAbortConnectingWorker(workerIdx) : null,
                 waitIfThrottledAsync: WaitGlobalThrottleTrackedAsync,
-                shouldAbortBeforeAttempt: turboController != null ? () => turboController.TryCancelConnectingIfExcess(workerIdx) : null),
+                shouldAbortBeforeAttempt: turboController != null ? () => turboController.TryCancelConnectingIfExcess(workerIdx) : null,
+                preferCompression: compDecision.AttemptCompression && connInfoSnapshot.Encryption.IsSftp(),
+                preferDownloadCompression: compDecision.AttemptCompression && connInfoSnapshot.Encryption.IsWebDav() && string.Equals(directionLabel, "Download", StringComparison.OrdinalIgnoreCase),
+                onCompressionFallback: reason =>
+                {
+                    Interlocked.Increment(ref compFallbackCount);
+                    _siteCompressionCache.RecordCompressionFallback(siteKey, connInfoSnapshot.Encryption, reason);
+                    perfMonitor.SetCompressionTelemetry(new TransferCompressionTelemetry(
+                        true, false, TransferCompressionStatus.FallbackToStandard, "none", reason,
+                        Volatile.Read(ref compFallbackCount), "NegotiationStatusOnly (元データ量基準)"));
+                },
+                onConnectedClient: cli =>
+                {
+                    if (!compDecision.AttemptCompression) return;
+                    if (connInfoSnapshot.Encryption.IsSftp())
+                    {
+                        _siteCompressionCache.RecordNegotiatedSuccess(siteKey, connInfoSnapshot.Encryption, cli.NegotiatedCompressionAlgorithm);
+                        if (cli.IsCompressionActive)
+                        {
+                            Interlocked.Exchange(ref compNegotiatedActive, 1);
+                            negotiatedCompAlg = cli.NegotiatedCompressionAlgorithm;
+                            perfMonitor.SetCompressionTelemetry(new TransferCompressionTelemetry(
+                                true, true, TransferCompressionStatus.NegotiatedActive, negotiatedCompAlg, "SFTP 透過圧縮成立",
+                                Volatile.Read(ref compFallbackCount), "NegotiationStatusOnly (元データ量基準)"));
+                            if (Interlocked.Exchange(ref compLogEmitted, 1) == 0)
+                            {
+                                log($"[⚡ Auto-Compression 有効] SFTP 透過圧縮 ({negotiatedCompAlg}) を適用して通信量を削減します（保存ファイル内容の変更なし）。");
+                            }
+                        }
+                        else if (Volatile.Read(ref compNegotiatedActive) == 0)
+                        {
+                            perfMonitor.SetCompressionTelemetry(new TransferCompressionTelemetry(
+                                true, false, TransferCompressionStatus.ServerUnsupported, "none", "サーバー非対応 (none)",
+                                Volatile.Read(ref compFallbackCount), "NegotiationStatusOnly (元データ量基準)"));
+                        }
+                    }
+                }),
             disposeClientAsync: (c, _) => c.DisposeAsync(),
             processJobAsync: async (workerIdx, clientSlot, item, tok) =>
             {
                     int jobIndex = item.Index;
                     var job = item.Job;
                     jobStates[jobIndex] = JobLifecycleState.InProgress;
+                    long expectedJobBytes = Math.Max(0, job.Size);
+                    perfMonitor.RecordJobStarted(expectedJobBytes);
+                    try
+                    {
 
                     bool wasSkipped = false;
                     // P2-07 / P1-02 / P1-03 / P2-02 (v1.2.5〜v1.2.8): 単発の上書き承認は「承認時に画面へ表示した版 (構造化メタデータスナップショット・試行回・非対応明示確認)」に厳密紐づけ、
@@ -18615,9 +18808,13 @@ public class FtpTransferEngine : IAsyncDisposable
                         async token =>
                         {
                             await clientSlot.DisposeCurrentAsync();
-                            var fresh = CreateClient(connInfoSnapshot);
+                            bool useComp = compDecision.AttemptCompression && Volatile.Read(ref compFallbackCount) == 0;
+                            var fresh = CreateClient(
+                                connInfoSnapshot,
+                                preferCompression: useComp && connInfoSnapshot.Encryption.IsSftp(),
+                                preferDownloadCompression: useComp && connInfoSnapshot.Encryption.IsWebDav() && string.Equals(directionLabel, "Download", StringComparison.OrdinalIgnoreCase));
                             await clientSlot.ReplaceAsync(fresh);
-                            await ConnectClientAsync(fresh, connInfoSnapshot, profileSnapshot, token, lockedEnc);
+                            await ConnectClientAsync(fresh, connInfoSnapshot, profileSnapshot, token, lockedEnc, log: log);
                         },
                         job.RemotePath,
                         log,
@@ -18736,6 +18933,11 @@ public class FtpTransferEngine : IAsyncDisposable
                         AuthFatalMessage: lastErr,
                         IsSecurityRejected: isSecurityRejected,
                         SecurityRejectedMessage: isSecurityRejected ? lastErr : null);
+                    }
+                    finally
+                    {
+                        perfMonitor.RecordJobEnded(expectedJobBytes);
+                    }
             },
             onAuthFatal: msg =>
             {
@@ -18767,33 +18969,24 @@ public class FtpTransferEngine : IAsyncDisposable
             isGlobalThrottleActive: () => Interlocked.Read(ref _globalThrottleUntilTicks) > DateTime.UtcNow.Ticks,
             onWorkerConnectDuration: dur => perfMonitor.AddWorkerSubPhaseDuration(TransferPhaseKind.ServerConnect, dur),
             onEvaluateThroughputProposal: (turboController != null && throughputOptimizer != null)
-                ? (curLimit, actWorkers, remJobs) =>
+                ? (curLimit, procWorkers, remJobs) =>
                 {
-                    var winObs = perfMonitor.CaptureWindowObservation(actWorkers, resetAfterCapture: false);
-                    var proposal = throughputOptimizer.ProposeWindowAdjustment(
-                        elapsedSeconds: perfMonitor.Elapsed.TotalSeconds,
-                        totalBytes: Interlocked.Read(ref totalBytes),
-                        completedFiles: Volatile.Read(ref completed),
-                        currentTargetWorkers: curLimit,
-                        actualActiveWorkers: actWorkers,
-                        effectiveSafetyCeiling: turboController.EffectiveCeiling,
-                        hasConfirmedServerCap: turboController.HasLearnedCap,
-                        remainingPendingJobs: remJobs,
-                        dominantBucket: winObs.DominantBucket,
-                        windowMinActiveWorkers: winObs.MinActiveWorkers,
-                        windowAvgActiveWorkers: winObs.AverageActiveWorkers,
-                        windowMaxActiveWorkers: winObs.MaxActiveWorkers);
-                    if (proposal.WindowConsumed)
+                    bool inStab = throughputOptimizer.IsInStabilizationDelay(perfMonitor.Elapsed.TotalSeconds);
+                    if (!perfMonitor.TryConsumeAtomicPerformanceWindow(throughputOptimizer.WindowDuration, procWorkers, forceResetOnly: inStab, out var atomicWin))
                     {
-                        perfMonitor.CaptureWindowObservation(actWorkers, resetAfterCapture: true);
+                        return null;
                     }
+                    var proposal = throughputOptimizer.ProposeFromAtomicWindow(
+                        atomicWin, curLimit, turboController.EffectiveCeiling, turboController.HasLearnedCap, remJobs);
                     return new ManagedThroughputProposal(
                         HasAdjustmentRequest: proposal.Action != AutoTurboSpeedAction.None,
                         RequestedTargetWorkers: proposal.ProposedTargetWorkers,
                         RequiresLimitChange: proposal.RequiresLimitChange,
                         OnSafetyOutcome: (approved, appliedLim) =>
                         {
-                            var finalDec = throughputOptimizer.CommitProposalOutcome(proposal, approved, appliedLim);
+                            var finalDec = throughputOptimizer.CommitProposalOutcome(
+                                proposal, approved, appliedLim,
+                                verifyStillCurrentSafetyState: () => !approved || turboController.CurrentLimit == appliedLim);
                             if (!string.IsNullOrWhiteSpace(finalDec.LogMessage) && (!finalDec.IsDetailedLogOnly || EnableDetailedPerformanceLog))
                             {
                                 log(finalDec.LogMessage);
@@ -18857,22 +19050,29 @@ public class FtpTransferEngine : IAsyncDisposable
             maxActiveWorkersOverride: Math.Max(transferPoolSummary.MaxConcurrentActive, poolCounters.MaxConcurrentActive),
             canceledOverride: canceledItems.Count,
             speedImprovementBasis: throughputOptimizer?.SpeedImprovementBasis,
-            scanErrorCount: priorScanErrorCount);
+            scanErrorCount: priorScanErrorCount,
+            backupPerformanceReport: backupSummary?.PerformanceReport,
+            optimizationChangeCount: throughputOptimizer?.OptimizationChangeCount ?? 0);
 
         LastTransferPerformanceReport = finalPerfReport;
-        if (finalPerfReport.OptimalWorkersCandidate.HasValue && finalPerfReport.CompletedFiles >= 10 && !wasCanceled && !authFailed && !transferPoolSummary.SecurityRejected)
+        // P2-06 (v1.6.4): 最適候補が得られた同一条件の (Bucket, OptimalWorkers, OptimalMBps, OptimalFps, ValidWindows) のみを保存
+        if (throughputOptimizer != null &&
+            throughputOptimizer.TryGetBestProfileSnapshot(out var bestProfBucket, out int bestProfW, out double bestProfMb, out double bestProfFps, out int bestProfWindows) &&
+            finalPerfReport.CompletedFiles >= 10 &&
+            !wasCanceled && !authFailed && !transferPoolSummary.SecurityRejected)
         {
             _sitePerformanceProfileCache.RecordProfile(new SitePerformanceProfile(
                 SiteKey: siteKey,
                 Protocol: connInfoSnapshot.Encryption,
                 Direction: directionLabel,
                 BackupEnabled: backupSummary is { Enabled: true },
-                DominantSizeBucket: finalPerfReport.DominantSizeBucket,
-                OptimalWorkers: finalPerfReport.OptimalWorkersCandidate.Value,
-                AverageMBps: finalPerfReport.AverageMBps,
-                AverageFilesPerSec: finalPerfReport.AverageFilesPerSec,
-                ConfidenceSamples: finalPerfReport.CompletedFiles,
-                MeasuredAtUtc: DateTime.UtcNow));
+                DominantSizeBucket: bestProfBucket,
+                OptimalWorkers: bestProfW,
+                AverageMBps: bestProfMb,
+                AverageFilesPerSec: bestProfFps,
+                ConfidenceSamples: bestProfWindows,
+                MeasuredAtUtc: DateTime.UtcNow,
+                CompressionActive: Volatile.Read(ref compNegotiatedActive) != 0));
         }
 
         if (!deferPerformanceReportLog && total > 0)
@@ -19023,7 +19223,11 @@ public class FtpTransferEngine : IAsyncDisposable
         Action<string, ConcurrencyErrorSeverity>? onThrottleDetected = null,
         Func<bool>? shouldAbortOnThrottle = null,
         Func<CancellationToken, Task>? waitIfThrottledAsync = null,
-        Func<bool>? shouldAbortBeforeAttempt = null)
+        Func<bool>? shouldAbortBeforeAttempt = null,
+        bool preferCompression = false,
+        bool preferDownloadCompression = false,
+        Action<string>? onCompressionFallback = null,
+        Action<IRemoteStorageClient>? onConnectedClient = null)
         => ConnectWorkerWithRetryStructuredCoreAsync<IRemoteStorageClient>(
             workerIdx,
             async (attempt, token) =>
@@ -19031,8 +19235,9 @@ public class FtpTransferEngine : IAsyncDisposable
                 IRemoteStorageClient? client = null;
                 try
                 {
-                    client = CreateClient(info);
-                    await ConnectClientAsync(client, info, attempt == 0 ? cachedProfile : null, token, lockedEncryptionMode);
+                    client = CreateClient(info, preferCompression, preferDownloadCompression, onCompressionFallback);
+                    await ConnectClientAsync(client, info, attempt == 0 ? cachedProfile : null, token, lockedEncryptionMode, log: log);
+                    onConnectedClient?.Invoke(client);
                     return client;
                 }
                 catch

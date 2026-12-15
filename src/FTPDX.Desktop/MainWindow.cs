@@ -24,7 +24,7 @@ namespace FTPDX.Desktop;
 
 public sealed class MainWindow : Window
 {
-    private const string AppVersion = "1.6.3";
+    private const string AppVersion = "1.7.0";
 
     private readonly FtpTransferEngine _engine = new();
     private readonly AppSettings _settings;
@@ -241,6 +241,7 @@ public sealed class MainWindow : Window
     private Button _btnPreview = null!;
     private Button _btnCancel = null!;
     private CheckBox _chkAutoTurbo = null!;
+    private CheckBox _chkAutoCompression = null!;
     private NumericUpDown _nudWorkers = null!;
     private int _lastConfirmedWorkers = TransferConcurrencyPolicy.DefaultWorkers;
     private bool _suppressWorkersWarn = false;
@@ -277,6 +278,7 @@ public sealed class MainWindow : Window
     {
         _settings = settings;
         _engine.EnableDetailedPerformanceLog = _settings.EnableDetailedPerformanceLog;
+        _engine.EnableAutoCompression = _settings.EnableAutoCompression;
         _theme = DesktopTheme.FromName(settings.ThemeName);
         _theme.ApplyToApplication();
 
@@ -668,6 +670,10 @@ public sealed class MainWindow : Window
         ToolTip.SetTip(_chkAutoTurbo, T("tip.auto_turbo"));
         settingsWrap.Children.Add(_chkAutoTurbo);
 
+        _chkAutoCompression = new CheckBox { Content = T("action.auto_compression"), IsChecked = _settings.EnableAutoCompression, Margin = new Thickness(0, 0, 8, 3), VerticalAlignment = VerticalAlignment.Center };
+        ToolTip.SetTip(_chkAutoCompression, T("tip.auto_compression"));
+        settingsWrap.Children.Add(_chkAutoCompression);
+
         settingsWrap.Children.Add(new TextBlock { Text = T("action.workers"), VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 4, 3) });
         int initMaxW = TransferConcurrencyPolicy.GetMaxWorkersForProtocol(GetSelectedProtocol());
         int initValW = Math.Clamp(_settings.DefaultWorkers, 1, initMaxW);
@@ -692,6 +698,14 @@ public sealed class MainWindow : Window
             _nudWorkers.IsEnabled = !turboOn && !_isTransferring;
             AppSettingsManager.Save(_settings);
             UpdateTransferSettingsSummary();
+        };
+        _chkAutoCompression.IsCheckedChanged += (_, _) =>
+        {
+            bool compOn = _chkAutoCompression.IsChecked == true;
+            _settings.EnableAutoCompression = compOn;
+            _settings.UserExplicitlyConfiguredAutoCompression = true;
+            _engine.EnableAutoCompression = compOn;
+            AppSettingsManager.Save(_settings);
         };
         _nudWorkers.ValueChanged += async (_, _) =>
         {
@@ -1399,6 +1413,11 @@ public sealed class MainWindow : Window
         {
             _chkAutoTurbo.Content = T("action.auto_turbo");
             ToolTip.SetTip(_chkAutoTurbo, T("tip.auto_turbo"));
+        }
+        if (_chkAutoCompression != null)
+        {
+            _chkAutoCompression.Content = T("action.auto_compression");
+            ToolTip.SetTip(_chkAutoCompression, T("tip.auto_compression"));
         }
         if (_nudWorkers != null) ToolTip.SetTip(_nudWorkers, T("tip.workers_dynamic"));
         UpdateTransferSettingsSummary();
@@ -3931,6 +3950,7 @@ public sealed class MainWindow : Window
         _settings.WindowHeight = (int)Math.Clamp(Height, 620, 2160);
         _settings.DefaultWorkers = TransferConcurrencyPolicy.ClampWorkersForProtocol((int)(_nudWorkers.Value ?? 5), GetSelectedProtocol());
         _settings.EnableAutoTurboConcurrency = _chkAutoTurbo?.IsChecked ?? _settings.EnableAutoTurboConcurrency;
+        _settings.EnableAutoCompression = _chkAutoCompression?.IsChecked ?? _settings.EnableAutoCompression;
         _settings.EnableFolderFilter = _chkFilter.IsChecked == true;
         _settings.LastFilterFolders = (_txtFilter.Text ?? "").Trim();
         _settings.SkipSameSize = _chkSkipSame.IsChecked == true;

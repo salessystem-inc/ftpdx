@@ -1,3 +1,41 @@
+## [v1.7.0] - 2026-12-15 (Auto-Compression［通信時自動圧縮・既定 ON］＋実環境ログ分析に基づく Auto-Turbo 2.0 過剰振動根絶＆親フォルダ事前スキャン最大 4 並列化)
+
+### Added & Improved (安定性維持・内部高速化メイン・シンプル UI)
+- **Auto-Compression（通信時自動圧縮・既定 ON）を新規実装 (`TransferCompressionEngine.cs`, `RemoteStorageClients.cs`, `FtpTransferEngine.cs`, `AppSettings.cs`)**:
+  - サーバー側への追加ソフト設置・設定変更ゼロ、保存ファイルの内容・拡張子・サイズ・ハッシュ値改変ゼロを絶対条件とし、テキスト・HTML・CSS・JS・PHP・JSON・CSV・SQL 等の圧縮適性比率が一定以上のバッチのみ透過圧縮を適用（ZIP・画像・動画中心のバッチは自動で通常転送を選択）。
+  - **SFTP**: `SSH.NET` 標準の認証後遅延圧縮（`zlib@openssh.com` 最優先、`zlib` 次点、非対応サーバーは自動 `none`）に対応。圧縮接続例外時は即座に通常接続へ安全フォールバックし、サイト別キャッシュ（TTL 60 分・永久固定なし）へ記録。
+  - **WebDAV ダウンロード**: 圧縮適性ファイルの `GET` レスポンスのみ HTTP 標準 `gzip` / `deflate` の透過展開を適用（アップロードは保存内容保護のため非圧縮維持）。
+  - **FTP / FTPS・Amazon S3**: `FluentFTP 52.1.0` の `MODE Z` データストリーム未対応および S3 オブジェクト表現保護の観点から安全に通常転送を維持し、レポートに状態を明示。
+  - **性能学習の分離**: `SitePerformanceProfileCache` に `CompressionActive` を追加し、圧縮時と非圧縮時の最適並列学習が混在しないよう分離。
+  - **最小限のシンプル UI (`MainForm.cs`, `MainWindow.cs`)**: 3 OS 共通で折りたたみ転送設定パネル内（`Auto-Turbo` の横）に `Auto-Compression` チェックボックス 1 個（既定 ON、明示 OFF は再起動・更新後も維持）のみを追加。
+- **実環境アップロードログ（519 ファイルで 39 回振動・PreScan 31.2 秒）に基づく本質的高速化 (`TransferPerformanceMonitor.cs`, `TransferPerformanceEngine.cs`, `FtpTransferEngine.cs`)**:
+  - **Auto-Turbo 2.0 過剰探索・往復振動の根絶 (`ThroughputAutoTurboOptimizer.CreateForProduction`)**: 最適化確定後の最低維持時間（25 秒）・3 連続ウィンドウでの持続的低下でのみ下方向再探索・キュー終盤ロック（残件数 < 並列数×2）・8%改善 / 15%低下ヒステリシスを導入（サーバー接続制限時の安全減速は従来どおり即時実行）。
+  - **最適化根拠指標の明示＆並列変更回数計測**: 最適化ログへ `(files/s)` / `(MB/s)` の判定根拠を明示し、性能レポートと `transfer_result.json` へ `OptimizationChangeCount` および `CompressionTelemetry` を追加。
+  - **親フォルダ事前スキャン (`PreScan`) の深さ階層別・最大 4 並列化 (`PreScanParentDirectoriesParallelByDepthCoreAsync`)**: 浅い階層から順に独立フォルダを最大 4 並列でスキャンしつつ、不在確定した親配下のサブフォルダはサーバー問い合わせなしで即スキップ（失敗時は自動フォールバック）。
+- **【自動回帰テスト拡充】Auto-Compression 判定＆キャッシュ・SSH 圧縮アルゴリズム優先順・設定移行＆明示 OFF 保持・本番 Auto-Turbo 2.0 振動抑止・深さ階層別並列 PreScan・圧縮/非圧縮学習分離・圧縮テレメトリ出力の 7 件の `[Fact]` テストを追加（計 691 実行ケース：3 OS Core 654 ケース ＋ Windows 37 ケース）**。
+
+## [v1.6.4] - 2026-12-15 (v1.6.3 徹底レビュー P2 全 7 件の完全修正: 原子的性能計測スナップショット・時間加重実処理並列数・適用後安全世代再照合・バックアップ詳細性能レポート引き継ぎ・転送セッション統一時計・転送中サイズ判定＆一貫学習・ベンチマーク既存ファイル隔離保護)
+
+### Fixed & Hardened (P2: 全 7 件完了 — 性能計測・Auto-Turbo 2.0 基盤を完全安定化)
+- **【P2-01】単一ロックでの原子的評価区間取得＆ロールオーバー＋スロットル時のバイト/件数基点同時リセット (`TransferPerformanceMonitor.cs`, `FtpTransferEngine.cs`)**:
+  - `TryConsumeAtomicPerformanceWindow()` / `AtomicPerformanceWindowSnapshot` を新設し、経過時間・バイト増分・完了件数・ウィンドウサイズ構成・時間加重実処理数を単一ロック内で原子的に取得＆次区間へ切替（取得〜リセット間の並行完了取りこぼしを根絶）。
+  - `NotifyServerThrottleOrSafetyBackoff()` へ最新バイト数・完了件数を同時反映し、`ResetPerformanceWindowBaseline()` と合わせて減速前データの混入を完全に遮断。
+- **【P2-02】実処理並列数 (`ProcessingWorkers`) の純粋使用＋ステップ遷移による時間加重平均積分 (`TransferPerformanceEngine.cs`, `TransferPerformanceMonitor.cs`, `FtpTransferEngine.cs`)**:
+  - `RunManagedWorkerPoolWithSlotAsync` から `Math.Max(Processing, Active)` を撤廃し、実際にジョブ処理中の `ProcessingWorkers` を直接評価へ供給。
+  - `WorkerPoolRuntimeCounters` の状態変化コールバックと `RecordProcessingWorkersChanged()` により、通知頻度の偏りに左右されない正確な時間加重平均 (`TimeWeightedAverageProcessingWorkers`) を算出。
+- **【P2-03】安全判定適用後・ワーカー起動後の世代番号 (`AppliedSafetyEpoch`) ＆現在並列数の最終再照合 (`TransferPerformanceEngine.cs`, `TransferPerformanceMonitor.cs`, `FtpTransferEngine.cs`)**:
+  - `TryApplyThroughputAdjustmentWithEpoch()` と `IsSafetyStateStillMatching()` を新設し、適用後のワーカー起動中に別ワーカーから安全減速が発生した場合でも `CommitProposalOutcome()` で古い加速状態・誤ログを確実に棄却。
+- **【P2-04】事前バックアップ専用の詳細性能レポートを最終レポート・ログ・JSON・CSV へ完全引き継ぎ (`FtpTransferEngine.cs`, `TransferPerformanceMonitor.cs`, `LocalizationManager.cs`, `lang/*.json`)**:
+  - `UploadBackupSummary.PerformanceReport` および `TransferPerformanceReport.BackupPerformanceReport` を新設し、バックアップの平均/最大速度・最適並列候補・再試行・再接続・待機時間・廃棄バイト数を最終レポートおよび `transfer_result.json` へ独立出力。
+- **【P2-05】転送セッション統一時計 (`TransferSessionClock`) による開始・終了日時の完全一致＆親フォルダ事前確認キャンセル時の経過時間保持 (`TransferPerformanceMonitor.cs`, `FtpTransferEngine.cs`)**:
+  - 全 4 エントリポイント開始時に `TransferSessionClock` を生成して引き継ぎ、事前工程分の未来方向ズレを根絶。親フォルダ事前確認 (`ParentPreScan`) 中のキャンセルでも経過時間を確実に保存。
+- **【P2-06】転送中ジョブのサイズ区分 (`RecordJobStarted` / `RecordJobEnded`) 追跡＆同一最適条件からの一貫性能学習 (`TransferPerformanceMonitor.cs`, `FtpTransferEngine.cs`)**:
+  - 完了 0 件の大容量ファイル転送中でも転送中ジョブのバイト量から `Large` / `Huge` を正確に判定（`Small` 誤判定を解消）。
+  - `ThroughputAutoTurboOptimizer.TryGetBestProfileSnapshot()` により、最適候補が得られた同一評価条件の `(Bucket, OptimalWorkers, OptimalMBps, OptimalFps, ValidWindows)` を一貫して `SitePerformanceProfileCache` へ保存。
+- **【P2-07】開発者ベンチマークの一意隔離サブディレクトリ保護＆完走 (`JobsAllCompleted`) と整合性検証 (`BenchmarkIntegrityStatus`) の厳密分離 (`TransferPerformanceMonitor.cs`)**:
+  - 指定ディレクトリ配下に毎回 `ftpdx_bench_run_<guid>` を作成して既存ファイルへの上書き・削除を構造的に防止。SHA-256 検証無効時は `IntegrityStatus == NotVerified` / `IntegrityVerified == false`（`JobsAllCompleted == true`）と明確に区別。
+- **【自動回帰テスト拡充】レビュー指定の全 11 観点を網羅する 7 件の決定論的 `[Fact]` テストを追加（計 684 実行ケース：3 OS Core 647 ケース ＋ Windows 37 ケース）**。
+
 ## [v1.6.3] - 2026-12-15 (v1.6.2 徹底レビュー P2 全 7 件の完全修正: 3 段階並列数調整［提案→安全判定→確定］・厳密状態別ワーカー計測・バックアップ長時間進捗評価・性能レポート全出力完全一致・探索キャンセル/失敗統合・本番 Auto-Turbo 2.0＋実ディスク検証ベンチマーク)
 
 ### Fixed & Hardened (P2: 全 7 件完了 — 3 領域の整合性を完全確立)

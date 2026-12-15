@@ -15,7 +15,7 @@ namespace FTPDX;
 
 public class MainForm : Form
 {
-    private const string AppVersion = "v1.6.3";
+    private const string AppVersion = "v1.7.0";
 
     private readonly FtpTransferEngine _engine = new();
     private CancellationTokenSource? _transferCts;
@@ -192,6 +192,7 @@ public class MainForm : Form
     private Label _lblWorkers = null!;
     private readonly NumericUpDown _numWorkers = new() { Minimum = 1, Maximum = TransferConcurrencyPolicy.MaxWorkersFtpAndSftp, Value = TransferConcurrencyPolicy.DefaultWorkers, Width = 64, Anchor = AnchorStyles.Left };
     private readonly CheckBox _chkAutoTurbo = new() { AutoSize = true, Checked = true };
+    private readonly CheckBox _chkAutoCompression = new() { AutoSize = true, Checked = true };
     private int _lastConfirmedWorkers = TransferConcurrencyPolicy.DefaultWorkers;
     private bool _suppressWorkersWarn = false;
     private readonly CheckBox _chkSkipSameSize = new() { AutoSize = true, Checked = true, Anchor = AnchorStyles.Left };
@@ -471,6 +472,8 @@ public class MainForm : Form
         try
         {
             _chkAutoTurbo.Checked = _settings.EnableAutoTurboConcurrency;
+            _chkAutoCompression.Checked = _settings.EnableAutoCompression;
+            _engine.EnableAutoCompression = _settings.EnableAutoCompression;
             _engine.EnableDetailedPerformanceLog = _settings.EnableDetailedPerformanceLog;
             int initMax = TransferConcurrencyPolicy.GetMaxWorkersForProtocol(GetSelectedEncryptionOption());
             _numWorkers.Maximum = initMax;
@@ -996,15 +999,17 @@ public class MainForm : Form
         _themedPanels.Add(_transferSettingsPanel);
         _chkEnableFilter.Margin = new Padding(2, 4, 4, 4);
         _chkAutoTurbo.Margin = new Padding(8, 4, 4, 4);
+        _chkAutoCompression.Margin = new Padding(6, 4, 4, 4);
         _chkSkipSameSize.Margin = new Padding(8, 4, 4, 4);
         _themedChecks.Add(_chkAutoTurbo);
+        _themedChecks.Add(_chkAutoCompression);
         _chkUploadBackup.Margin = new Padding(4, 4, 4, 4);
         _themedChecks.Add(_chkEnableFilter);
         _themedChecks.Add(_chkSkipSameSize);
         _themedChecks.Add(_chkUploadBackup);
         _lblWorkers = CreateLabel("", new Padding(8, 4, 2, 4));
         _lblRemoteArchive = CreateLabel("", new Padding(4, 4, 2, 4));
-        _transferSettingsPanel.Controls.AddRange(new Control[] { _chkEnableFilter, _txtFilterFolder, _chkAutoTurbo, _lblWorkers, _numWorkers, _chkSkipSameSize, CreateSeparator(), _chkUploadBackup, _txtUploadBackupDir, _btnUploadBackupBrowse, _btnUploadBackupOpen, CreateSeparator(), _lblRemoteArchive, _cmbRemoteArchiveMode, _txtRemoteArchiveTrashDir, _btnRemoteArchiveSettings, _btnOpenRemoteTrash });
+        _transferSettingsPanel.Controls.AddRange(new Control[] { _chkEnableFilter, _txtFilterFolder, _chkAutoTurbo, _chkAutoCompression, _lblWorkers, _numWorkers, _chkSkipSameSize, CreateSeparator(), _chkUploadBackup, _txtUploadBackupDir, _btnUploadBackupBrowse, _btnUploadBackupOpen, CreateSeparator(), _lblRemoteArchive, _cmbRemoteArchiveMode, _txtRemoteArchiveTrashDir, _btnRemoteArchiveSettings, _btnOpenRemoteTrash });
 
         var viewCompareBar = new FlowLayoutPanel { Dock = DockStyle.Top, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Padding = new Padding(8, 3, 8, 3), WrapContents = true };
         _themedSubPanels.Add(viewCompareBar);
@@ -1543,6 +1548,8 @@ public class MainForm : Form
         _toolTip.SetToolTip(_txtFilterFolder, T("tip.filter_text"));
         _chkAutoTurbo.Text = T("action.auto_turbo");
         _toolTip.SetToolTip(_chkAutoTurbo, T("tip.auto_turbo"));
+        _chkAutoCompression.Text = T("action.auto_compression");
+        _toolTip.SetToolTip(_chkAutoCompression, T("tip.auto_compression"));
         _toolTip.SetToolTip(_numWorkers, T("tip.workers_dynamic"));
         _toolTip.SetToolTip(_chkSkipSameSize, T("tip.skip_same"));
         _toolTip.SetToolTip(_btnPreview, T("tip.preview"));
@@ -3343,6 +3350,13 @@ public class MainForm : Form
             AppSettingsManager.Save(_settings);
             UpdateTransferSettingsSummary();
         };
+        _chkAutoCompression.CheckedChanged += (_, _) =>
+        {
+            _settings.EnableAutoCompression = _chkAutoCompression.Checked;
+            _settings.UserExplicitlyConfiguredAutoCompression = true;
+            _engine.EnableAutoCompression = _chkAutoCompression.Checked;
+            AppSettingsManager.Save(_settings);
+        };
         _numWorkers.ValueChanged += (_, _) =>
         {
             if (_suppressWorkersWarn) return;
@@ -3922,6 +3936,7 @@ public class MainForm : Form
         _settings.LastFilterFolders = _txtFilterFolder.Text.Trim();
         _settings.DefaultWorkers = (int)_numWorkers.Value;
         _settings.EnableAutoTurboConcurrency = _chkAutoTurbo.Checked;
+        _settings.EnableAutoCompression = _chkAutoCompression.Checked;
         _settings.SkipSameSize = _chkSkipSameSize.Checked;
         _settings.EnableUploadBackup = _chkUploadBackup.Checked;
         _settings.UploadBackupDir = _txtUploadBackupDir.Text.Trim();

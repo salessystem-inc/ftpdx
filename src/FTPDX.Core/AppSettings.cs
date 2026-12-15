@@ -8,7 +8,7 @@ namespace FTPDX;
 
 public class AppSettings
 {
-    public const int CurrentSettingsVersion = 5;
+    public const int CurrentSettingsVersion = 6;
 
     public int SettingsVersion { get; set; } = CurrentSettingsVersion;
     public string ThemeName { get; set; } = "Light";
@@ -25,6 +25,10 @@ public class AppSettings
     public bool UserExplicitlyConfiguredAutoTurbo { get; set; } = false;
     // v1.6.0: Auto-Turbo 2.0 詳細計測ログの表示 ON/OFF
     public bool EnableDetailedPerformanceLog { get; set; } = false;
+    // v1.7.0: Auto-Compression（通信時自動圧縮）— 既定 ON（対応プロトコル・圧縮適性データ時のみ透過適用）
+    public bool EnableAutoCompression { get; set; } = true;
+    // v1.7.0: ユーザーが明示的に Auto-Compression の ON/OFF を選択したかを記録するフラグ
+    public bool UserExplicitlyConfiguredAutoCompression { get; set; } = false;
     public bool SkipSameSize { get; set; } = true;
     public bool AlwaysOverwriteOnUpload { get; set; } = false;
     public bool EnableUploadBackup { get; set; } = false;
@@ -88,6 +92,7 @@ public static class AppSettingsManager
     {
         bool hasExplicitAutoTurbo = false;
         bool hasExplicitUserAutoTurboFlag = false;
+        bool hasExplicitAutoCompression = false;
         bool hasExplicitSettingsVersion = false;
         try
         {
@@ -100,6 +105,8 @@ public static class AppSettingsManager
                         hasExplicitAutoTurbo = true;
                     if (string.Equals(prop.Name, nameof(AppSettings.UserExplicitlyConfiguredAutoTurbo), StringComparison.OrdinalIgnoreCase))
                         hasExplicitUserAutoTurboFlag = true;
+                    if (string.Equals(prop.Name, nameof(AppSettings.EnableAutoCompression), StringComparison.OrdinalIgnoreCase))
+                        hasExplicitAutoCompression = true;
                     if (string.Equals(prop.Name, nameof(AppSettings.SettingsVersion), StringComparison.OrdinalIgnoreCase))
                         hasExplicitSettingsVersion = true;
                 }
@@ -144,6 +151,13 @@ public static class AppSettingsManager
         else if (hasExplicitUserAutoTurboFlag && loaded.UserExplicitlyConfiguredAutoTurbo)
         {
             // 明示選択済み値をそのまま保持
+        }
+
+        // v1.7.0: 既存バージョン (SettingsVersion < 6 かつ EnableAutoCompression 未記載) からのアップデート時は既定 ON とする。
+        // ユーザーが明示的に OFF へ設定した場合は再起動・アップデート後も OFF を確実に保持する。
+        if (!hasExplicitAutoCompression && !loaded.UserExplicitlyConfiguredAutoCompression && (!hasExplicitSettingsVersion || loaded.SettingsVersion < 6))
+        {
+            loaded.EnableAutoCompression = true;
         }
 
         loaded.SettingsVersion = AppSettings.CurrentSettingsVersion;
