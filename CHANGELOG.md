@@ -1,3 +1,17 @@
+## [v1.7.6] - 2026-12-15 (v1.7.5 徹底レビュー P2 全 3 件の完全修正: 実並列上限変更・ワーカー追加前の圧縮世代照合＆安全ロールバック・性能計測ウィンドウ本体への CompressionEpoch 紐付け＆即座リセット・手動並列定常判定の Auto-Turbo 基準統一)
+
+### Fixed & Hardened (P2: 全 3 件完了 — 新機能追加なし・UI 変更なし・CompressionEpoch を計測区間〜実並列適用まで貫通)
+- **【P2-01】古い並列調整提案による実並列上限変更・追加ワーカー起動を適用前に完全阻止 (`TransferPerformanceEngine.cs`, `FtpTransferEngine.cs`)**:
+  - `ManagedThroughputProposal` へ `IsContextStillValid`、`AutoTurboConcurrencyController.TryApplyThroughputAdjustmentWithEpoch()` へロック内照合引数 `verifyContextStillValid`、および緊急安全減速を保護しつつ旧適用のみ巻き戻せる `TryRollbackStaleThroughputAdjustment()` を追加。
+  - `RunManagedWorkerPoolWithSlotAsync()` で並列上限変更前・ロック内適用時・追加ワーカー起動前の全段階で `SafetyEpoch` と `CompressionEpoch` の双方を照合し、圧縮世代変化後の古い提案によって実際の並列数やワーカー数が一切変わらないことを保証（緊急安全減速の優先度は維持）。
+- **【P2-02】`CompressionEpoch` を性能計測区間そのものへ紐付け、世代変化時に旧ウィンドウを即座無効化 (`TransferPerformanceMonitor.cs`, `FtpTransferEngine.cs`)**:
+  - `AtomicPerformanceWindowSnapshot` へ `StartCompressionEpoch`・`EndCompressionEpoch`・`HasConsistentCompressionEpoch` を追加し、`TransferPerformanceMonitor.NotifyCompressionEpochChanged()` により圧縮方式変更の瞬間に旧世代ウィンドウを即座リセット（安定化待機中に評価コールバックが 1 回も走らない場合でも旧データの混入ゼロ）。
+  - 圧縮世代をまたいだウィンドウや棄却された古い提案の計測区間は、Auto-Turbo 2.0 および Auto-Compression の双方の評価・学習から確実に除外（通常転送・事前バックアップ双方）。
+- **【P2-03】手動並列モード（Auto-Turbo OFF）の定常稼働判定を Auto-Turbo 基準へ統一・厳密化 (`TransferPerformanceMonitor.cs`, `TransferPerformanceEngine.cs`, `FtpTransferEngine.cs`)**:
+  - 共通の `IsProcessingWindowSustained()` および手動学習専用の `IsManualLearningWindowSustained()` を導入し、残件数・圧縮世代一貫性・最大/最小（80% 以上）/時間加重平均（85%〜108%）/終了時点（85% 以上）のすべてを検証して接続立ち上げ中（0→12 変動等）や終了間際の非定常区間を学習から除外。
+  - 手動並列時のスロットル発生および再接続時も `ResetPerformanceWindowBaseline()` と `NotifyNonEvaluatedWindowReset()` を実行するよう統一（両機能 OFF 時の正常な非圧縮性能学習は維持）。
+- **【決定論的ワーカープール結合・回帰テスト拡充】実ワーカープールでの圧縮世代変化による実並列変更・追加ワーカー起動阻止・`TryRollbackStaleThroughputAdjustment` の安全減速保護・`NotifyCompressionEpochChanged` による安定化無コールバック時の旧データ完全破棄＆世代跨ぎウィンドウ拒否・手動並列のランプアップ変動＆終盤除外検証の 4 件の `[Fact]` テストを追加（計 721 実行ケース：3 OS Core 684 ケース ＋ Windows 37 ケース）**。
+
 ## [v1.7.5] - 2026-12-15 (v1.7.4 徹底レビュー P2 全 6 件の完全修正: 単調増加 CompressionEpoch による圧縮状態遷移順序保証・接続確立中 SFTP ワーカー＆遅着圧縮接続管理・圧縮世代照合による旧並列調整提案の棄却・WebDAV 実行中圧縮リクエスト単位の移行完了管理・Auto-Turbo 加速後の比較ベースライン動的再取得・両機能 OFF 時の非圧縮性能学習対応)
 
 ### Fixed & Hardened (P2: 全 6 件完了 — 新機能追加なし・UI 変更なし・CompressionEpoch 一貫世代管理へ統合)

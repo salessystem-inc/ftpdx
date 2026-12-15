@@ -153,7 +153,8 @@ public sealed record ManagedThroughputProposal(
     bool HasAdjustmentRequest,
     int RequestedTargetWorkers,
     bool RequiresLimitChange,
-    Action<bool, int>? OnSafetyOutcome);
+    Action<bool, int>? OnSafetyOutcome,
+    Func<bool>? IsContextStillValid = null);
 
 /// <summary>
 /// P2-06 (v1.6.2) / P2-03 (v1.6.3): 手動並列・Auto-Turbo 双方でワーカーの厳密な状態別人数を追跡するランタイムカウンター。
@@ -964,11 +965,18 @@ public sealed class AutoTurboConcurrencyController
     public (bool Changed, int PreviousLimit, int AppliedLimit, long AppliedSafetyEpoch) TryApplyThroughputAdjustmentWithEpoch(
         int desiredWorkers,
         long? expectedSafetyEpoch = null,
-        bool isGlobalThrottleActive = false)
+        bool isGlobalThrottleActive = false,
+        Func<bool>? verifyContextStillValid = null)
     {
         lock (_sync)
         {
             if (expectedSafetyEpoch.HasValue && expectedSafetyEpoch.Value != _safetyEpoch)
+            {
+                return (false, _currentLimit, _currentLimit, _safetyEpoch);
+            }
+            // P2-01 (v1.7.6): 並列上限変更の直前（ロック内）で圧縮状態世代等のコンテキスト整合性を照合し、
+            // 古い提案による実並列上限の変更を未然に防止する
+            if (verifyContextStillValid != null && !verifyContextStillValid())
             {
                 return (false, _currentLimit, _currentLimit, _safetyEpoch);
             }
@@ -991,6 +999,23 @@ public sealed class AutoTurboConcurrencyController
             _consecutiveSuccesses = 0;
             _lastAdjustUtc = _utcNowProvider();
             return (true, prev, _currentLimit, _safetyEpoch);
+        }
+    }
+
+    /// <summary>
+    /// P2-01 (v1.7.6): 並列上限適用直後・ワーカー追加前に圧縮状態世代が変化していた場合、
+    /// SafetyEpoch と CurrentLimit が未変化（緊急安全減速が入っていない）場合に限り安全に元の上限へ巻き戻す。
+    /// </summary>
+    public bool TryRollbackStaleThroughputAdjustment(long expectedSafetyEpoch, int expectedAppliedLimit, int rollbackToLimit)
+    {
+        lock (_sync)
+        {
+            if (_safetyEpoch != expectedSafetyEpoch || _currentLimit != expectedAppliedLimit)
+            {
+                return false;
+            }
+            _currentLimit = Math.Clamp(rollbackToLimit, 1, _effectiveCeiling);
+            return true;
         }
     }
 
@@ -1039,7 +1064,8 @@ public sealed class AutoTurboConcurrencyController
         Func<bool>? isGlobalThrottleActive = null,
         Action<TimeSpan>? onWorkerConnectDuration = null,
         Func<int, int, int, ManagedThroughputProposal?>? onEvaluateThroughputProposal = null,
-        Action<int, int>? onEvaluateManualCompression = null) where TClient : class
+        Action<int, int>? onEvaluateManualCompression = null,
+        Action<int, int, int>? onEvaluateManualCompressionWithRemaining = null) where TClient : class
     {
         var requeue = new ConcurrentQueue<TJob>();
         int remainingJobs = totalJobCount;
@@ -1065,16 +1091,20 @@ public sealed class AutoTurboConcurrencyController
         {
             if (ct.IsCancellationRequested || Volatile.Read(ref authFailedFlag) != 0 || Volatile.Read(ref securityRejectedFlag) != 0)
                 return;
-            // P2-04 (v1.7.2): Auto-Turbo OFF (controller == null) の手動並列モードでも、Auto-Compression 専用の実測性能評価を実行する
+            int remSnapshot = Volatile.Read(ref remainingJobs);
+            // P2-04 (v1.7.2) / P2-03 (v1.7.6): Auto-Turbo OFF (controller == null) の手動並列モードでも残件数込みで定常実測性能を評価
             if (controller == null)
             {
-                if (onEvaluateManualCompression != null)
+                if (onEvaluateManualCompressionWithRemaining != null || onEvaluateManualCompression != null)
                 {
                     if (Interlocked.CompareExchange(ref throughputEvalBusy, 1, 0) != 0) return;
                     try
                     {
                         int procNow = runtimeCounters != null ? runtimeCounters.ProcessingWorkers : Math.Max(1, Volatile.Read(ref currentActive));
-                        onEvaluateManualCompression(fixedMaxWorkers, procNow);
+                        if (onEvaluateManualCompressionWithRemaining != null)
+                            onEvaluateManualCompressionWithRemaining(fixedMaxWorkers, procNow, remSnapshot);
+                        else
+                            onEvaluateManualCompression!(fixedMaxWorkers, procNow);
                     }
                     finally
                     {
@@ -1083,16 +1113,15 @@ public sealed class AutoTurboConcurrencyController
                 }
                 return;
             }
-            int remSnapshot = Volatile.Read(ref remainingJobs);
             if (onEvaluateThroughputProposal != null)
             {
                 if (Interlocked.CompareExchange(ref throughputEvalBusy, 1, 0) != 0) return;
                 try
                 {
-                    // P2-02 & P2-03 (v1.6.3/v1.6.4):
+                    // P2-02 & P2-03 (v1.6.3/v1.6.4) & P2-01 (v1.7.6):
                     // 1) 実処理並列数 (ProcessingWorkers) を優先使用し、待機中ワーカーの混同を排除する。
-                    // 2) 安全判定・ワーカー追加後に再度 SafetyEpoch と CurrentLimit を照合し、
-                    //    途中に別ワーカーから安全減速が入っていた場合は古い加速判断を棄却する。
+                    // 2) SafetyEpoch と圧縮状態世代 (IsContextStillValid) の双方を、並列上限変更前・ワーカー追加前・確定前の全段階で照合し、
+                    //    古い提案による実並列上限の変更や余剰ワーカー起動を完全に防止する。
                     long epochBefore = controller.SafetyEpoch;
                     int procNow = runtimeCounters != null
                         ? runtimeCounters.ProcessingWorkers
@@ -1100,16 +1129,21 @@ public sealed class AutoTurboConcurrencyController
                     var proposal = onEvaluateThroughputProposal(controller.CurrentLimit, procNow, remSnapshot);
                     if (proposal != null)
                     {
+                        bool contextStillValid = proposal.IsContextStillValid?.Invoke() ?? true;
                         if (!proposal.HasAdjustmentRequest)
                         {
-                            bool stillSafe = controller.SafetyEpoch == epochBefore;
+                            bool stillSafe = controller.SafetyEpoch == epochBefore && contextStillValid;
                             proposal.OnSafetyOutcome?.Invoke(stillSafe, controller.CurrentLimit);
                         }
                         else if (!proposal.RequiresLimitChange)
                         {
                             bool globalThrottled = isGlobalThrottleActive?.Invoke() == true;
-                            bool stillSafe = controller.SafetyEpoch == epochBefore && !globalThrottled;
+                            bool stillSafe = controller.SafetyEpoch == epochBefore && !globalThrottled && contextStillValid;
                             proposal.OnSafetyOutcome?.Invoke(stillSafe, controller.CurrentLimit);
+                        }
+                        else if (!contextStillValid)
+                        {
+                            proposal.OnSafetyOutcome?.Invoke(false, controller.CurrentLimit);
                         }
                         else
                         {
@@ -1117,25 +1151,42 @@ public sealed class AutoTurboConcurrencyController
                             var (changed, prevLim, appliedLim, appliedEpoch) = controller.TryApplyThroughputAdjustmentWithEpoch(
                                 proposal.RequestedTargetWorkers,
                                 expectedSafetyEpoch: epochBefore,
-                                isGlobalThrottleActive: globalThrottled);
-                            bool stillConsistent = changed && controller.IsSafetyStateStillMatching(appliedEpoch, appliedLim);
+                                isGlobalThrottleActive: globalThrottled,
+                                verifyContextStillValid: proposal.IsContextStillValid);
+                            bool contextAfterApply = proposal.IsContextStillValid?.Invoke() ?? true;
+                            bool stillConsistent = changed && contextAfterApply && controller.IsSafetyStateStillMatching(appliedEpoch, appliedLim);
+                            if (changed && !contextAfterApply)
+                            {
+                                // 適用直後に圧縮状態世代が変化していた場合は、緊急安全減速が入っていない場合に限り上限変更を即時ロールバック
+                                controller.TryRollbackStaleThroughputAdjustment(appliedEpoch, appliedLim, prevLim);
+                            }
                             if (stillConsistent && appliedLim > prevLim)
                             {
+                                bool spawned = false;
                                 lock (poolLock)
                                 {
-                                    if (controller.IsSafetyStateStillMatching(appliedEpoch, appliedLim))
+                                    bool contextInsideLock = proposal.IsContextStillValid?.Invoke() ?? true;
+                                    if (contextInsideLock && controller.IsSafetyStateStillMatching(appliedEpoch, appliedLim))
                                     {
                                         int toAdd = controller.ComputeWorkersToSpawn(remSnapshot);
-                                        if (toAdd > 0) SpawnAdditionalLocked(toAdd, isReplacement: false, initialBatch: false);
+                                        if (toAdd > 0)
+                                        {
+                                            SpawnAdditionalLocked(toAdd, isReplacement: false, initialBatch: false);
+                                            spawned = true;
+                                        }
+                                    }
+                                    else if (!contextInsideLock)
+                                    {
+                                        controller.TryRollbackStaleThroughputAdjustment(appliedEpoch, appliedLim, prevLim);
                                     }
                                 }
-                                stillConsistent = controller.IsSafetyStateStillMatching(appliedEpoch, appliedLim);
-                                if (stillConsistent)
+                                stillConsistent = (proposal.IsContextStillValid?.Invoke() ?? true) && controller.IsSafetyStateStillMatching(appliedEpoch, appliedLim);
+                                if (stillConsistent && spawned)
                                 {
                                     onRampUp?.Invoke(appliedLim);
                                 }
                             }
-                            stillConsistent = stillConsistent && controller.IsSafetyStateStillMatching(appliedEpoch, appliedLim);
+                            stillConsistent = stillConsistent && (proposal.IsContextStillValid?.Invoke() ?? true) && controller.IsSafetyStateStillMatching(appliedEpoch, appliedLim);
                             proposal.OnSafetyOutcome?.Invoke(stillConsistent, stillConsistent ? appliedLim : controller.CurrentLimit);
                         }
                     }
@@ -1193,7 +1244,7 @@ public sealed class AutoTurboConcurrencyController
 
         if (runtimeCounters != null &&
             ((controller != null && (onEvaluateThroughputProposal != null || onJobCompletedEvaluateThroughput != null)) ||
-             (controller == null && onEvaluateManualCompression != null)))
+             (controller == null && (onEvaluateManualCompression != null || onEvaluateManualCompressionWithRemaining != null))))
         {
             runtimeCounters.SetThroughputEvalTrigger(() => TryEvaluateAndApplyThroughput(allowLegacySuccessRamp: false));
         }
@@ -1359,7 +1410,7 @@ public sealed class AutoTurboConcurrencyController
                     {
                         jobRes = await processJobAsync(wid, clientSlot, job, ct);
                         shouldEvalOnCompletion = jobRes.CompletedForRampUp && !jobRes.RequeueJob && !jobRes.IsAuthFatal && !jobRes.IsSecurityRejected;
-                        if (shouldEvalOnCompletion && (controller != null || onEvaluateManualCompression != null))
+                        if (shouldEvalOnCompletion && (controller != null || onEvaluateManualCompression != null || onEvaluateManualCompressionWithRemaining != null))
                         {
                             // P2-02 (v1.6.4) / P2-04 (v1.7.2): Auto-Turbo 有効時・手動並列 Auto-Compression 有効時の双方でジョブ完了直後に評価
                             TryEvaluateAndApplyThroughput(allowLegacySuccessRamp: true);

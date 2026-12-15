@@ -113,7 +113,12 @@ public sealed record AtomicPerformanceWindowSnapshot(
     int MaxProcessingWorkers,
     double TimeWeightedAverageProcessingWorkers,
     int CompletedFilesInWindow,
-    int InFlightJobCount);
+    int InFlightJobCount,
+    long StartCompressionEpoch = 0,
+    long EndCompressionEpoch = 0)
+{
+    public bool HasConsistentCompressionEpoch => StartCompressionEpoch == EndCompressionEpoch;
+}
 
 public sealed record AutoTurboSpeedDecision(
     AutoTurboSpeedAction Action,
@@ -561,6 +566,8 @@ public sealed class TransferPerformanceMonitor
     private long _windowActiveSampleSum;
     private int _windowActiveSampleCount;
     private int _windowCompletedFiles;
+    private long _currentCompressionEpoch;
+    private long _windowStartCompressionEpoch;
 
     private long _transferredBytes;
     private long _retriedBytes;
@@ -904,6 +911,7 @@ public sealed class TransferPerformanceMonitor
         _windowMaxActiveWorkers = cur;
         _windowActiveSampleSum = cur;
         _windowActiveSampleCount = cur > 0 ? 1 : 0;
+        _windowStartCompressionEpoch = _currentCompressionEpoch;
     }
 
     /// <summary>
@@ -915,6 +923,30 @@ public sealed class TransferPerformanceMonitor
         double nowSec = Math.Max(0.0, _elapsedProvider().TotalSeconds);
         lock (_sync)
         {
+            long nowBytes = Interlocked.Read(ref _transferredBytes);
+            int nowFiles = Volatile.Read(ref _completedFiles);
+            ResetWindowStateUnlocked(nowSec, nowBytes, nowFiles, currentProcessingWorkers);
+        }
+    }
+
+    /// <summary>
+    /// P2-02 (v1.7.6): 圧縮状態世代が変化した時点で即座に旧世代の計測ウィンドウを無効化・リセットする。
+    /// 安定化待機中に評価コールバックが一度も発火しなかった場合でも、旧圧縮状態のデータが新状態へ混入しないことを保証する。
+    /// </summary>
+    public void NotifyCompressionEpochChanged(long compressionEpoch, int currentProcessingWorkers = 0)
+    {
+        double nowSec = Math.Max(0.0, _elapsedProvider().TotalSeconds);
+        lock (_sync)
+        {
+            if (compressionEpoch > 0)
+            {
+                if (compressionEpoch <= _currentCompressionEpoch) return;
+                _currentCompressionEpoch = compressionEpoch;
+            }
+            else
+            {
+                _currentCompressionEpoch++;
+            }
             long nowBytes = Interlocked.Read(ref _transferredBytes);
             int nowFiles = Volatile.Read(ref _completedFiles);
             ResetWindowStateUnlocked(nowSec, nowBytes, nowFiles, currentProcessingWorkers);
@@ -961,7 +993,8 @@ public sealed class TransferPerformanceMonitor
         TimeSpan minWindowDuration,
         int currentProcessingWorkers,
         bool forceResetOnly,
-        out AtomicPerformanceWindowSnapshot snapshot)
+        out AtomicPerformanceWindowSnapshot snapshot,
+        long? expectedCompressionEpoch = null)
     {
         double nowSec = Math.Max(0.0, _elapsedProvider().TotalSeconds);
         int curProc = Math.Max(0, currentProcessingWorkers);
@@ -970,19 +1003,30 @@ public sealed class TransferPerformanceMonitor
         {
             long nowBytes = Interlocked.Read(ref _transferredBytes);
             int nowFiles = Volatile.Read(ref _completedFiles);
+            long endEpoch = expectedCompressionEpoch.HasValue
+                ? Math.Max(_currentCompressionEpoch, expectedCompressionEpoch.Value)
+                : _currentCompressionEpoch;
 
             if (!_atomicWindowInitialized || forceResetOnly)
             {
+                _currentCompressionEpoch = endEpoch;
                 ResetWindowStateUnlocked(nowSec, nowBytes, nowFiles, curProc);
                 snapshot = default!;
                 return false;
             }
 
+            long startEpoch = _windowStartCompressionEpoch;
             IntegrateProcessingWorkersUnlocked(nowSec, curProc);
 
             double dt = nowSec - _atomicWindowStartSec;
             if (dt < minWindowDuration.TotalSeconds)
             {
+                if (startEpoch != endEpoch)
+                {
+                    // 最小区間到達前でも圧縮世代が変化していれば即座に旧世代データを破棄して新世代で開始
+                    _currentCompressionEpoch = endEpoch;
+                    ResetWindowStateUnlocked(nowSec, nowBytes, nowFiles, curProc);
+                }
                 snapshot = default!;
                 return false;
             }
@@ -1012,9 +1056,12 @@ public sealed class TransferPerformanceMonitor
                 MaxProcessingWorkers: maxProc,
                 TimeWeightedAverageProcessingWorkers: twAvgProc,
                 CompletedFilesInWindow: _windowCompletedFiles,
-                InFlightJobCount: _inFlightJobCount);
+                InFlightJobCount: _inFlightJobCount,
+                StartCompressionEpoch: startEpoch,
+                EndCompressionEpoch: endEpoch);
 
             // 同一ロック内で即座に次ウィンドウ基点へロールオーバー（取りこぼし・二重計上ゼロ）
+            _currentCompressionEpoch = endEpoch;
             ResetWindowStateUnlocked(nowSec, nowBytes, nowFiles, curProc);
             return true;
         }
@@ -1748,9 +1795,12 @@ public sealed class ThroughputAutoTurboOptimizer
             _lastSampleBytes = window.EndBytes;
             _lastSampleFiles = window.EndCompletedFiles;
             _pendingBaselineSyncAfterThrottle = false;
-            if (_compressionTransitionInProgress)
+            if (_compressionTransitionInProgress ||
+                !window.HasConsistentCompressionEpoch ||
+                window.EndCompressionEpoch != _lastAppliedCompressionEpoch)
             {
-                return NoOpProposal(currentTargetWorkers, _phaseState, window.EndElapsedSec, windowConsumed: true, windowWasSustained: false);
+                return NoOpProposal(currentTargetWorkers, _phaseState, window.EndElapsedSec, windowConsumed: true, windowWasSustained: false)
+                    with { CompressionEpochAtProposal = window.EndCompressionEpoch };
             }
             return EvaluateWindowBodyUnlocked(
                 elapsedSeconds: window.EndElapsedSec,
@@ -1830,6 +1880,74 @@ public sealed class ThroughputAutoTurboOptimizer
         }
     }
 
+    /// <summary>
+    /// P2-05 (v1.7.1) / P2-03 (v1.7.6): Auto-Turbo 2.0 および手動並列モードの双方で共有する定常稼働判定。
+    /// 終了時点・最大・最小・時間加重平均のすべてを検証し、立ち上げ途中や縮退途中の非定常区間を除外する。
+    /// </summary>
+    public static bool IsProcessingWindowSustained(
+        int currentTargetWorkers,
+        int actualProcessingWorkers,
+        int remainingPendingJobs,
+        int? windowMinActiveWorkers,
+        double? windowAvgActiveWorkers,
+        int? windowMaxActiveWorkers)
+    {
+        if (currentTargetWorkers < 1) return false;
+        int requiredActive = Math.Min(currentTargetWorkers, Math.Max(1, remainingPendingJobs + actualProcessingWorkers));
+        if (windowAvgActiveWorkers.HasValue)
+        {
+            bool upperOk =
+                actualProcessingWorkers <= currentTargetWorkers &&
+                windowAvgActiveWorkers.Value <= currentTargetWorkers * 1.08 &&
+                (!windowMaxActiveWorkers.HasValue ||
+                 windowMaxActiveWorkers.Value <= currentTargetWorkers ||
+                 (windowMaxActiveWorkers.Value <= currentTargetWorkers + 1 && windowAvgActiveWorkers.Value <= currentTargetWorkers * 1.03));
+
+            int minFloor = requiredActive <= 1 ? 1 : Math.Max(1, (int)Math.Ceiling(requiredActive * 0.60));
+            bool lowerOk =
+                windowAvgActiveWorkers.Value >= requiredActive * 0.85 &&
+                (!windowMinActiveWorkers.HasValue || windowMinActiveWorkers.Value >= minFloor);
+
+            return upperOk && lowerOk;
+        }
+        return actualProcessingWorkers >= requiredActive &&
+               actualProcessingWorkers <= currentTargetWorkers &&
+               (!windowMaxActiveWorkers.HasValue || windowMaxActiveWorkers.Value <= currentTargetWorkers) &&
+               (!windowMinActiveWorkers.HasValue || windowMinActiveWorkers.Value >= requiredActive);
+    }
+
+    /// <summary>
+    /// P2-03 (v1.7.6): 手動並列モード（Auto-Turbo OFF）における圧縮／非圧縮比較学習用の厳密定常判定。
+    /// ・圧縮世代が区間内で一貫していること。
+    /// ・転送終了間際（残ジョブ数 &lt; 設定並列数）でないこと。
+    /// ・共通定常判定に加え、区間最小 &gt;= 80%、終了時点 &gt;= 85% を満たす真の定常区間のみを採用する
+    ///   （接続立ち上げ中の 0→12 ランプアップや再接続変動の混入を完全排除）。
+    /// </summary>
+    public static bool IsManualLearningWindowSustained(
+        int manualTargetWorkers,
+        AtomicPerformanceWindowSnapshot window,
+        int remainingPendingJobs)
+    {
+        if (window == null || manualTargetWorkers < 1 || window.DurationSec <= 0.1) return false;
+        if (!window.HasConsistentCompressionEpoch) return false;
+        if (remainingPendingJobs < manualTargetWorkers) return false;
+        if (!IsProcessingWindowSustained(
+                manualTargetWorkers,
+                window.CurrentProcessingWorkers,
+                remainingPendingJobs,
+                window.MinProcessingWorkers,
+                window.TimeWeightedAverageProcessingWorkers,
+                window.MaxProcessingWorkers))
+        {
+            return false;
+        }
+
+        int strictMinFloor = manualTargetWorkers <= 1 ? 1 : Math.Max(1, (int)Math.Ceiling(manualTargetWorkers * 0.80));
+        int strictEndFloor = manualTargetWorkers <= 1 ? 1 : Math.Max(1, (int)Math.Ceiling(manualTargetWorkers * 0.85));
+        return window.MinProcessingWorkers >= strictMinFloor &&
+               window.CurrentProcessingWorkers >= strictEndFloor;
+    }
+
     private ThroughputAdjustmentProposal EvaluateWindowBodyUnlocked(
         double elapsedSeconds,
         double dt,
@@ -1850,36 +1968,14 @@ public sealed class ThroughputAutoTurboOptimizer
             return NoOpProposal(currentTargetWorkers, _phaseState, elapsedSeconds, windowConsumed: true);
         }
 
-        // P2-05 (v1.7.1): 計測区間内の最大・最小・時間加重平均のすべてを用いて、
-        // 増速立ち上げ途中や減速縮退途中など異なる並列数が混在した区間を厳密に除外する
-        int requiredActive = Math.Min(currentTargetWorkers, Math.Max(1, remainingPendingJobs + actualProcessingWorkers));
-        bool sustainedTarget;
-        if (windowAvgActiveWorkers.HasValue)
-        {
-            // 上限検証: 終了時点の実処理数が目標以内、かつ区間最大が目標を大幅に超過（縮退未完了）していないこと
-            bool upperOk =
-                actualProcessingWorkers <= currentTargetWorkers &&
-                windowAvgActiveWorkers.Value <= currentTargetWorkers * 1.08 &&
-                (!windowMaxActiveWorkers.HasValue ||
-                 windowMaxActiveWorkers.Value <= currentTargetWorkers ||
-                 (windowMaxActiveWorkers.Value <= currentTargetWorkers + 1 && windowAvgActiveWorkers.Value <= currentTargetWorkers * 1.03));
-
-            // 下限検証: 時間加重平均が目標の 85% 以上であり、かつ区間最小が立ち上げ過渡期レベル（60%未満や 0）に落ちていないこと
-            int minFloor = requiredActive <= 1 ? 1 : Math.Max(1, (int)Math.Ceiling(requiredActive * 0.60));
-            bool lowerOk =
-                windowAvgActiveWorkers.Value >= requiredActive * 0.85 &&
-                (!windowMinActiveWorkers.HasValue || windowMinActiveWorkers.Value >= minFloor);
-
-            sustainedTarget = upperOk && lowerOk;
-        }
-        else
-        {
-            sustainedTarget =
-                actualProcessingWorkers >= requiredActive &&
-                actualProcessingWorkers <= currentTargetWorkers &&
-                (!windowMaxActiveWorkers.HasValue || windowMaxActiveWorkers.Value <= currentTargetWorkers) &&
-                (!windowMinActiveWorkers.HasValue || windowMinActiveWorkers.Value >= requiredActive);
-        }
+        // P2-05 (v1.7.1) / P2-03 (v1.7.6): Auto-Turbo・手動並列共通の定常稼働判定を使用
+        bool sustainedTarget = IsProcessingWindowSustained(
+            currentTargetWorkers,
+            actualProcessingWorkers,
+            remainingPendingJobs,
+            windowMinActiveWorkers,
+            windowAvgActiveWorkers,
+            windowMaxActiveWorkers);
         if (!sustainedTarget)
         {
             return NoOpProposal(currentTargetWorkers, AutoTurboPhaseState.Measuring, elapsedSeconds, windowConsumed: true, windowWasSustained: false);
