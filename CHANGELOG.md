@@ -1,3 +1,25 @@
+## [v1.7.2] - 2026-12-15 (v1.7.1 徹底レビュー P2 全 8 件の完全修正: PreScan 中断時接続解放保証・WebDAV RFC 1950 deflate［ZLibStream］＆破損時フォールバック・WebDAV 全実転送観測による混在学習精度・手動並列 Auto-Compression 最適化・並列/圧縮非競合評価・条件別圧縮回避分離・単調シーケンス番号による並行テレメトリー順序保証・既存接続のファイル境界通常転送移行)
+
+### Fixed & Hardened (P2: 全 8 件完了 — 新機能追加なし・UI 変更なし・安定性＆整合性に集中)
+- **【P2-01】PreScan 並列接続確立の中断・例外時における接続リークを根絶 (`FtpTransferEngine.cs`)**:
+  - `ConnectPreScanClientsParallelCoreAsync()` を新設し、接続成功直後に排他ロック配下へ所有権登録。キャンセルや全失敗時は全タスク終了後に成功済み接続および遅延完了接続を 100% 確実に `DisposeAsync()` する構造へ刷新。
+- **【P2-02】WebDAV の HTTP 標準 `deflate`（RFC 9110 / RFC 1950 zlib 形式）完全対応＆展開失敗時の安全フォールバック (`RemoteStorageClients.cs`)**:
+  - `HttpStreamTransferHelper` の `deflate` 展開を `DeflateStream` から .NET 標準の `ZLibStream` へ修正。
+  - `WebDavRemoteStorageClient.DownloadFileAsync()` で `InvalidDataException` 等の展開エラーが発生した場合は不完全ファイルを削除し、非圧縮 `GET` へ自動フォールバックしてファイル完全性を維持。
+- **【P2-03】WebDAV の非圧縮対象ファイルも含む全実ダウンロードを観測して `Mixed` 混在分類を厳密化 (`RemoteStorageClients.cs`, `TransferCompressionEngine.cs`, `FtpTransferEngine.cs`)**:
+  - `CopyResponseBodyWithIdleReadTimeoutAsync()` が全ダウンロードで観測通知を発行し、`compressionWasRequested` フラグで「意図的な通常転送（`.gz`/`.jpg` 等）」と「サーバー非対応応答」を厳密区別したうえで `Mixed` 混在学習除外を正確に適用。
+- **【P2-04】Auto-Turbo OFF（手動並列）時も通常転送・事前バックアップ双方で Auto-Compression 実測最適化が動作するよう独立経路を実装 (`TransferPerformanceEngine.cs`, `FtpTransferEngine.cs`)**:
+  - `RunManagedWorkerPoolWithSlotAsync()` へ `onEvaluateManualCompression` を追加し、ジョブ完了時および 1 秒周期評価トリガーの双方で手動並列時の実測圧縮性能評価を実行。
+- **【P2-05】並列数最適化と圧縮最適化の同時変更・無効ウィンドウ評価・不当条件比較を構造的に禁止 (`TransferPerformanceMonitor.cs`, `TransferCompressionEngine.cs`, `FtpTransferEngine.cs`)**:
+  - `ThroughputAdjustmentProposal.WindowWasSustained` を追加し、圧縮評価を並列最適化確定後 (`OnSafetyOutcome`) へ移動。持続済み・並列変更なし・安全制御なし・`Optimized`（または `Manual`）かつ同サイズ区分・近傍並列数の比較可能条件を満たすウィンドウのみで圧縮評価を実行。
+- **【P2-06】サーバーの圧縮対応能力と転送条件別の圧縮性能回避を完全分離 (`TransferCompressionEngine.cs`, `FtpTransferEngine.cs`)**:
+  - `SiteCompressionCapabilityCache` を `_serverCapabilities`（サイト×プロトコル）と `_conditionAvoidance`（サイト×プロトコル×方向×サイズ区分）へ完全分離し、特定条件の性能低下が別方向・別サイズ区分へ波及する問題を解消。またクライアント側が意図的に選んだ非圧縮接続 (`compressionWasRequested=false`) をサーバー非対応として誤記録しないよう修正。
+- **【P2-07】単調増加 `SequenceNumber` による圧縮テレメトリー並行更新の順序保証＆終了時確定同期 (`TransferCompressionEngine.cs`, `TransferPerformanceMonitor.cs`, `FtpTransferEngine.cs`)**:
+  - `TransferCompressionTelemetry.SequenceNumber` を導入し、`TransferPerformanceMonitor.SetCompressionTelemetry()` で古いスナップショットによる巻き戻り上書きを拒否。さらに通常転送・バックアップ双方の `BuildFinalReport()` 直前にランタイムトラッカーの最終状態を強制同期。
+- **【P2-08】圧縮解除を既存接続にもファイル境界で安全反映＆判断回数と実切替回数を分離 (`FtpTransferEngine.cs`, `RemoteStorageClients.cs`, `TransferCompressionEngine.cs`)**:
+  - SFTP は既存圧縮接続を次ファイル開始前の安全な境界で切断→非圧縮再接続へ順次移行、WebDAV はライブ判定により次ファイルから即座に通常 `GET` へ移行（実行中ファイルの中断・破損・二重転送ゼロ）。`DisableDecisionCount` と `AppliedStandardSwitchCount` を明確に分離出力。
+- **【自動回帰テスト・実通信結合テスト拡充】PreScan 中断時リーク 0 検証・実ループバック HTTP WebDAV サーバー（RFC 1950 deflate・破損 deflate フォールバック・混在 `Mixed` 分類）・手動並列 Auto-Compression 評価・非競合＆条件別回避＆実切替カウント・並行テレメトリー順序保証の 5 件の `[Fact]` テストを追加（計 701 実行ケース：3 OS Core 664 ケース ＋ Windows 37 ケース）**。
+
 ## [v1.7.1] - 2026-12-15 (v1.7.0 徹底レビュー P2 全 7 件の完全修正: WebDAV 厳密ファイル単位透過圧縮＆実測テレメトリー統合・純粋/混在圧縮学習分離・再接続時圧縮状態共通化・実測性能/CPU 負荷による Auto-Compression 自動最適化・Auto-Turbo 最大/最小稼働数厳密検証＆全経路終盤ロック・PreScan 並列ハンドシェイク)
 
 ### Fixed & Hardened (P2: 全 7 件完了 ＋ PreScan 接続並列化)

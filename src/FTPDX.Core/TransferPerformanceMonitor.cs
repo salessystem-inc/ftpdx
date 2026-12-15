@@ -159,7 +159,8 @@ public sealed record ThroughputAdjustmentProposal(
     int? ReplaceConfirmedSampleWorkers = null,
     double ReplaceConfirmedSampleMBps = 0,
     double ReplaceConfirmedSampleFilesPerSec = 0,
-    FileSizeBucket ReplaceConfirmedSampleBucket = FileSizeBucket.Small);
+    FileSizeBucket ReplaceConfirmedSampleBucket = FileSizeBucket.Small,
+    bool WindowWasSustained = true);
 
 public sealed record PerformanceWindowObservation(
     FileSizeBucket DominantBucket,
@@ -662,11 +663,21 @@ public sealed class TransferPerformanceMonitor
         }
     }
 
+    /// <summary>
+    /// P2-07 (v1.7.2): SequenceNumber が現在保持値より古いスナップショットを破棄し、
+    /// 複数ワーカー並行通知によるテレメトリーの巻き戻り上書きを完全に防止する。
+    /// </summary>
     public void SetCompressionTelemetry(TransferCompressionTelemetry telemetry)
     {
         if (telemetry == null) return;
         lock (_sync)
         {
+            if (_compressionTelemetry != null &&
+                telemetry.SequenceNumber > 0 &&
+                _compressionTelemetry.SequenceNumber > telemetry.SequenceNumber)
+            {
+                return;
+            }
             _compressionTelemetry = telemetry;
             _compressionSummary = telemetry.FormatSummary();
         }
@@ -1635,7 +1646,8 @@ public sealed class ThroughputAutoTurboOptimizer
         double fps = 0,
         double? deltaPct = null,
         string? logMessage = null,
-        bool detailedOnly = false)
+        bool detailedOnly = false,
+        bool windowWasSustained = true)
         => new(
             Action: AutoTurboSpeedAction.None,
             ProposedTargetWorkers: curWorkers,
@@ -1665,7 +1677,8 @@ public sealed class ThroughputAutoTurboOptimizer
             NextPreDownProbeMBps: _preDownProbeMBps,
             NextPreDownProbeFilesPerSec: _preDownProbeFilesPerSec,
             NextConsecutiveDegradations: _consecutiveDegradations,
-            UpdateLastChangeElapsedOnCommit: false);
+            UpdateLastChangeElapsedOnCommit: false,
+            WindowWasSustained: windowWasSustained);
 
     /// <summary>
     /// P2-01 (v1.6.4): TransferPerformanceMonitor.TryConsumeAtomicPerformanceWindow() で原子確定した
@@ -1805,7 +1818,7 @@ public sealed class ThroughputAutoTurboOptimizer
         }
         if (!sustainedTarget)
         {
-            return NoOpProposal(currentTargetWorkers, AutoTurboPhaseState.Measuring, elapsedSeconds, windowConsumed: true);
+            return NoOpProposal(currentTargetWorkers, AutoTurboPhaseState.Measuring, elapsedSeconds, windowConsumed: true, windowWasSustained: false);
         }
 
         double rawMbps = deltaBytes / (1024.0 * 1024.0) / dt;

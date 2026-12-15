@@ -1035,7 +1035,8 @@ public sealed class AutoTurboConcurrencyController
         WorkerPoolRuntimeCounters? runtimeCounters = null,
         Func<bool>? isGlobalThrottleActive = null,
         Action<TimeSpan>? onWorkerConnectDuration = null,
-        Func<int, int, int, ManagedThroughputProposal?>? onEvaluateThroughputProposal = null) where TClient : class
+        Func<int, int, int, ManagedThroughputProposal?>? onEvaluateThroughputProposal = null,
+        Action<int, int>? onEvaluateManualCompression = null) where TClient : class
     {
         var requeue = new ConcurrentQueue<TJob>();
         int remainingJobs = totalJobCount;
@@ -1059,8 +1060,26 @@ public sealed class AutoTurboConcurrencyController
 
         void TryEvaluateAndApplyThroughput(bool allowLegacySuccessRamp)
         {
-            if (controller == null || ct.IsCancellationRequested || Volatile.Read(ref authFailedFlag) != 0 || Volatile.Read(ref securityRejectedFlag) != 0)
+            if (ct.IsCancellationRequested || Volatile.Read(ref authFailedFlag) != 0 || Volatile.Read(ref securityRejectedFlag) != 0)
                 return;
+            // P2-04 (v1.7.2): Auto-Turbo OFF (controller == null) の手動並列モードでも、Auto-Compression 専用の実測性能評価を実行する
+            if (controller == null)
+            {
+                if (onEvaluateManualCompression != null)
+                {
+                    if (Interlocked.CompareExchange(ref throughputEvalBusy, 1, 0) != 0) return;
+                    try
+                    {
+                        int procNow = runtimeCounters != null ? runtimeCounters.ProcessingWorkers : Math.Max(1, Volatile.Read(ref currentActive));
+                        onEvaluateManualCompression(fixedMaxWorkers, procNow);
+                    }
+                    finally
+                    {
+                        Interlocked.Exchange(ref throughputEvalBusy, 0);
+                    }
+                }
+                return;
+            }
             int remSnapshot = Volatile.Read(ref remainingJobs);
             if (onEvaluateThroughputProposal != null)
             {
@@ -1169,7 +1188,9 @@ public sealed class AutoTurboConcurrencyController
             }
         }
 
-        if (runtimeCounters != null && controller != null && (onEvaluateThroughputProposal != null || onJobCompletedEvaluateThroughput != null))
+        if (runtimeCounters != null &&
+            ((controller != null && (onEvaluateThroughputProposal != null || onJobCompletedEvaluateThroughput != null)) ||
+             (controller == null && onEvaluateManualCompression != null)))
         {
             runtimeCounters.SetThroughputEvalTrigger(() => TryEvaluateAndApplyThroughput(allowLegacySuccessRamp: false));
         }
@@ -1335,10 +1356,9 @@ public sealed class AutoTurboConcurrencyController
                     {
                         jobRes = await processJobAsync(wid, clientSlot, job, ct);
                         shouldEvalOnCompletion = jobRes.CompletedForRampUp && !jobRes.RequeueJob && !jobRes.IsAuthFatal && !jobRes.IsSecurityRejected;
-                        if (shouldEvalOnCompletion && controller != null)
+                        if (shouldEvalOnCompletion && (controller != null || onEvaluateManualCompression != null))
                         {
-                            // P2-02 (v1.6.4): ワーカーがジョブ完了直後の処理中カウントを維持した状態で評価する
-                            // （MarkJobEnded 後に評価すると常に Target-1 扱いになり加速評価が阻害されるため）
+                            // P2-02 (v1.6.4) / P2-04 (v1.7.2): Auto-Turbo 有効時・手動並列 Auto-Compression 有効時の双方でジョブ完了直後に評価
                             TryEvaluateAndApplyThroughput(allowLegacySuccessRamp: true);
                         }
                     }

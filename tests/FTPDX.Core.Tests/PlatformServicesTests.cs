@@ -17893,5 +17893,298 @@ public sealed class PlatformServicesTests : IDisposable
         Assert.Equal(500, fixed12Res.CompletedFiles);
         Assert.Equal(0, fixed12Res.FailedFiles);
     }
+
+    [Fact]
+    public async Task ConnectPreScanClientsParallelCoreAsync_DisposesAllEstablishedClientsWhenCanceledMidConnect()
+    {
+        // P2-01 (v1.7.2): When 2 connections succeed and a 3rd hangs until canceled,
+        // ConnectPreScanClientsParallelCoreAsync MUST throw OperationCanceledException AND dispose 100% of established clients!
+        int connectedCount = 0;
+        int disposedCount = 0;
+        var twoConnected = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var cts = new CancellationTokenSource();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(async () =>
+        {
+            await FtpTransferEngine.ConnectPreScanClientsParallelCoreAsync<int>(
+                desiredWorkers: 4,
+                staggerMs: 0,
+                connectOneAsync: async (wi, tok) =>
+                {
+                    if (wi < 2)
+                    {
+                        int c = Interlocked.Increment(ref connectedCount);
+                        if (c >= 2) twoConnected.TrySetResult(true);
+                        return wi + 1;
+                    }
+                    await twoConnected.Task;
+                    cts.Cancel();
+                    await Task.Delay(TimeSpan.FromSeconds(5), tok);
+                    return wi + 1;
+                },
+                disposeOneAsync: _ =>
+                {
+                    Interlocked.Increment(ref disposedCount);
+                    return ValueTask.CompletedTask;
+                },
+                ct: cts.Token);
+        });
+
+        Assert.Equal(2, connectedCount);
+        Assert.Equal(2, disposedCount); // Zero leaked connections!
+    }
+
+    [Fact]
+    public async Task WebDavRemoteStorageClient_RealLoopbackHttpServerVerifiesRfc1950DeflateFallbackAndMixedClassification()
+    {
+        // P2-02, P2-03, P2-08 (v1.7.2): Real loopback HTTP WebDAV server testing:
+        // 1) RFC 1950 zlib-wrapped HTTP deflate (/site/doc.txt) -> ZLibStream decompresses with 100% SHA-256 match!
+        // 2) Corrupt deflate stream (/site/broken.txt) -> auto-falls back to uncompressed GET, preserves integrity & SHA-256!
+        // 3) Uncompressed binary (/site/photo.jpg) downloaded after compressed file -> tracker MUST classify as Mixed (NOT PureCompressed)!
+        byte[] docPlain = System.Text.Encoding.UTF8.GetBytes(string.Concat(Enumerable.Repeat("FTPDX RFC 1950 HTTP deflate test line.\n", 250)));
+        byte[] docZlibDeflate;
+        using (var ms = new MemoryStream())
+        {
+            using (var zs = new System.IO.Compression.ZLibStream(ms, System.IO.Compression.CompressionLevel.Optimal, leaveOpen: true))
+                zs.Write(docPlain, 0, docPlain.Length);
+            docZlibDeflate = ms.ToArray();
+        }
+        Assert.True(docZlibDeflate.Length < docPlain.Length / 4);
+
+        byte[] brokenPlain = System.Text.Encoding.UTF8.GetBytes("CLEAN_FALLBACK_CONTENT_AFTER_CORRUPT_DEFLATE_RESPONSE");
+        byte[] corruptDeflateBytes = new byte[] { 0x78, 0x9C, 0xFF, 0x00, 0xDE, 0xAD, 0xBE, 0xEF };
+        byte[] jpgRawBytes = new byte[] { 0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46 };
+
+        using var listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+        listener.Start();
+        int port = ((System.Net.IPEndPoint)listener.LocalEndpoint).Port;
+        using var serverCts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+
+        Task serverLoop = Task.Run(async () =>
+        {
+            while (!serverCts.IsCancellationRequested)
+            {
+                System.Net.Sockets.TcpClient? tcp = null;
+                try { tcp = await listener.AcceptTcpClientAsync(serverCts.Token); }
+                catch { break; }
+
+                _ = Task.Run(async () =>
+                {
+                    using (tcp)
+                    using (var ns = tcp.GetStream())
+                    {
+                        var headerBuf = new List<byte>(1024);
+                        var single = new byte[1];
+                        while (headerBuf.Count < 8192)
+                        {
+                            int r = await ns.ReadAsync(single, 0, 1, serverCts.Token);
+                            if (r <= 0) break;
+                            headerBuf.Add(single[0]);
+                            int len = headerBuf.Count;
+                            if (len >= 4 && headerBuf[len - 4] == '\r' && headerBuf[len - 3] == '\n' && headerBuf[len - 2] == '\r' && headerBuf[len - 1] == '\n')
+                                break;
+                        }
+                        string reqText = System.Text.Encoding.ASCII.GetString(headerBuf.ToArray());
+                        string firstLine = reqText.Split("\r\n")[0];
+                        bool acceptsDeflate = reqText.Contains("Accept-Encoding:", StringComparison.OrdinalIgnoreCase) &&
+                                              reqText.Contains("deflate", StringComparison.OrdinalIgnoreCase);
+
+                        byte[] body;
+                        string extraHeaders = "";
+                        string statusLine = "HTTP/1.1 200 OK";
+
+                        if (firstLine.StartsWith("PROPFIND ", StringComparison.OrdinalIgnoreCase))
+                        {
+                            statusLine = "HTTP/1.1 207 Multi-Status";
+                            body = System.Text.Encoding.UTF8.GetBytes("<?xml version=\"1.0\" encoding=\"utf-8\"?><d:multistatus xmlns:d=\"DAV:\"><d:response><d:href>/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>");
+                            extraHeaders = "Content-Type: application/xml\r\n";
+                        }
+                        else if (firstLine.Contains("/site/doc.txt", StringComparison.Ordinal))
+                        {
+                            body = acceptsDeflate ? docZlibDeflate : docPlain;
+                            extraHeaders = acceptsDeflate ? "Content-Type: text/plain\r\nContent-Encoding: deflate\r\n" : "Content-Type: text/plain\r\n";
+                        }
+                        else if (firstLine.Contains("/site/broken.txt", StringComparison.Ordinal))
+                        {
+                            body = acceptsDeflate ? corruptDeflateBytes : brokenPlain;
+                            extraHeaders = acceptsDeflate ? "Content-Type: text/plain\r\nContent-Encoding: deflate\r\n" : "Content-Type: text/plain\r\n";
+                        }
+                        else if (firstLine.Contains("/site/photo.jpg", StringComparison.Ordinal))
+                        {
+                            body = jpgRawBytes;
+                            extraHeaders = "Content-Type: image/jpeg\r\n";
+                        }
+                        else
+                        {
+                            statusLine = "HTTP/1.1 404 Not Found";
+                            body = Array.Empty<byte>();
+                        }
+
+                        string respHead = $"{statusLine}\r\n{extraHeaders}Content-Length: {body.Length}\r\nConnection: close\r\n\r\n";
+                        byte[] headBytes = System.Text.Encoding.ASCII.GetBytes(respHead);
+                        await ns.WriteAsync(headBytes, 0, headBytes.Length, serverCts.Token);
+                        if (body.Length > 0) await ns.WriteAsync(body, 0, body.Length, serverCts.Token);
+                        await ns.FlushAsync(serverCts.Token);
+                    }
+                }, serverCts.Token);
+            }
+        });
+
+        try
+        {
+            var conn = new FtpConnectionInfo("127.0.0.1", port, "", "", EncryptionOption.WebDavHttp);
+            var siteCache = new SiteCompressionCapabilityCache();
+            var decision = new TransferCompressionDecision(true, true, TransferCompressionStatus.NegotiatedActive, "http-gzip/deflate", "test", 0.8, docPlain.Length);
+            var tracker = new TransferCompressionRuntimeTracker(decision, EncryptionOption.WebDavHttp, "Download", "webdav://127.0.0.1:deflate", siteCache);
+
+            string docPath = Path.Combine(_tempRoot, "v172_deflate_doc.txt");
+            string jpgPath = Path.Combine(_tempRoot, "v172_mixed_photo.jpg");
+            string brokenPath = Path.Combine(_tempRoot, "v172_broken_fallback.txt");
+
+            await using (var dav = new WebDavRemoteStorageClient(
+                conn,
+                preferDownloadCompression: true,
+                onDownloadCompressionObservedDetailed: (enc, w, p, reqComp) => tracker.ObserveWebDavDownloadTransfer(enc, w, p, reqComp),
+                shouldAllowDownloadCompression: () => tracker.ShouldUseCompressionForNewConnection(),
+                onCompressionFallback: r => tracker.RecordFallback(r),
+                onAppliedStandardSwitch: () => tracker.RecordAppliedStandardSwitch()))
+            {
+                await dav.ConnectAsync(conn, null, CancellationToken.None);
+
+                // 1) Valid RFC 1950 deflate -> PureCompressed & exact SHA-256!
+                Assert.Equal(FluentFTP.FtpStatus.Success, await dav.DownloadFileAsync(docPath, "/site/doc.txt", null, CancellationToken.None));
+                Assert.Equal(Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(docPlain)),
+                             Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(docPath))));
+                Assert.Equal(CompressionLearningState.PureCompressed, tracker.LearningState);
+                Assert.Equal("http-deflate", dav.NegotiatedCompressionAlgorithm);
+
+                // 2) Uncompressed .jpg on same batch -> MUST transition to Mixed (P2-03)!
+                Assert.Equal(FluentFTP.FtpStatus.Success, await dav.DownloadFileAsync(jpgPath, "/site/photo.jpg", null, CancellationToken.None));
+                Assert.Equal(jpgRawBytes, File.ReadAllBytes(jpgPath));
+                Assert.Equal(CompressionLearningState.Mixed, tracker.LearningState);
+
+                // 3) Corrupt deflate stream -> auto-fallback to uncompressed GET & exact SHA-256 (P2-02)!
+                Assert.Equal(FluentFTP.FtpStatus.Success, await dav.DownloadFileAsync(brokenPath, "/site/broken.txt", null, CancellationToken.None));
+                Assert.Equal(brokenPlain, File.ReadAllBytes(brokenPath));
+                Assert.Equal(1, tracker.FallbackCount);
+                Assert.False(tracker.ShouldUseCompressionForNewConnection());
+            }
+        }
+        finally
+        {
+            serverCts.Cancel();
+            try { listener.Stop(); } catch { }
+            try { await serverLoop; } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task ManagedWorkerPool_EvaluatesManualModeAutoCompressionWhenAutoTurboIsOff()
+    {
+        // P2-04 (v1.7.2): When controller == null (Auto-Turbo OFF, manual fixed workers),
+        // onEvaluateManualCompression MUST execute on job completion AND periodic trigger!
+        var ch = System.Threading.Channels.Channel.CreateUnbounded<int>();
+        for (int i = 0; i < 4; i++) ch.Writer.TryWrite(i);
+        ch.Writer.Complete();
+
+        var counters = new WorkerPoolRuntimeCounters();
+        int evalCalls = 0;
+        int periodicCalls = 0;
+
+        await AutoTurboConcurrencyController.RunManagedWorkerPoolWithSlotAsync<int, object>(
+            jobReader: ch.Reader,
+            totalJobCount: 4,
+            fixedMaxWorkers: 2,
+            controller: null,
+            waitIfGloballyThrottledAsync: null,
+            connectWorkerAsync: (_, _, _) => Task.FromResult(new WorkerConnectResult<object>(WorkerConnectOutcomeKind.Succeeded, new object())),
+            disposeClientAsync: (_, _) => ValueTask.CompletedTask,
+            processJobAsync: (_, slot, idx, _) =>
+            {
+                if (idx == 0)
+                {
+                    counters.RequestThroughputEvaluation();
+                    Interlocked.Increment(ref periodicCalls);
+                }
+                return Task.FromResult(new WorkerJobResult<object>(slot.Current, CompletedForRampUp: true, IsAuthFatal: false));
+            },
+            onAuthFatal: null,
+            onSecurityRejected: null,
+            onRampUp: null,
+            ct: CancellationToken.None,
+            initialStaggerMs: 0,
+            runtimeCounters: counters,
+            onEvaluateManualCompression: (manualLim, procW) =>
+            {
+                Assert.Equal(2, manualLim);
+                Interlocked.Increment(ref evalCalls);
+            });
+
+        Assert.Equal(1, periodicCalls);
+        Assert.True(evalCalls >= 2, $"Expected manual Auto-Compression evaluation calls >= 2, got {evalCalls}");
+    }
+
+    [Fact]
+    public void TransferCompressionEngine_BlocksEvaluationOnUnsustainedOrParallelAdjustWindowsAndScopesAvoidanceByCondition()
+    {
+        // P2-05 & P2-06 & P2-08 (v1.7.2):
+        var cache = new SiteCompressionCapabilityCache();
+        string siteKey = "sftp://prod:22|user";
+        var dec = new TransferCompressionDecision(true, true, TransferCompressionStatus.NegotiatedActive, "zlib@openssh.com", "test", 0.9, 1024 * 1024);
+
+        var tracker = new TransferCompressionRuntimeTracker(
+            dec, EncryptionOption.Sftp, "Upload", siteKey, cache,
+            uncompressedBaselineMBps: 20.0,
+            uncompressedBaselineBucket: FileSizeBucket.Small,
+            uncompressedBaselineWorkers: 8,
+            defaultBucket: FileSizeBucket.Small);
+
+        tracker.ObserveSftpConnectionNegotiated(compressionWasRequested: true, isCompressionActive: true, "zlib@openssh.com");
+        Assert.True(cache.IsConfirmedCompressionSupported(siteKey, EncryptionOption.Sftp));
+
+        // P2-05: Unsustained window / parallel adjustment / safety throttle MUST ALL block compression evaluation!
+        Assert.False(tracker.EvaluateMeasuredPerformance(5.0, 10.0, AutoTurboPhaseState.Optimized, out _, FileSizeBucket.Small, 8, windowWasSustained: false));
+        Assert.False(tracker.EvaluateMeasuredPerformance(10.0, 10.0, AutoTurboPhaseState.Optimized, out _, FileSizeBucket.Small, 8, windowWasSustained: true, parallelAdjustmentOccurred: true));
+        Assert.False(tracker.EvaluateMeasuredPerformance(15.0, 10.0, AutoTurboPhaseState.Optimized, out _, FileSizeBucket.Small, 8, windowWasSustained: true, parallelAdjustmentOccurred: false, safetyThrottleOrCooldownActive: true));
+        // Different bucket (Large vs Small baseline) MUST NOT compare unfairly!
+        Assert.False(tracker.EvaluateMeasuredPerformance(20.0, 10.0, AutoTurboPhaseState.Optimized, out _, FileSizeBucket.Large, 8));
+        Assert.True(tracker.ShouldUseCompressionForNewConnection());
+
+        // 2 consecutive valid comparable windows slower than 20 MB/s -> disables compression for Upload + Small ONLY!
+        Assert.False(tracker.EvaluateMeasuredPerformance(25.0, 10.0, AutoTurboPhaseState.Optimized, out _, FileSizeBucket.Small, 8));
+        Assert.True(tracker.EvaluateMeasuredPerformance(30.0, 10.0, AutoTurboPhaseState.Optimized, out _, FileSizeBucket.Small, 8));
+        Assert.Equal(1, tracker.DisableDecisionCount);
+        Assert.Equal(0, tracker.AppliedStandardSwitchCount); // Decision made, no existing worker switched yet!
+
+        // P2-08: Existing worker switches at safe file boundary -> AppliedStandardSwitchCount increments cleanly!
+        tracker.ObserveSftpConnectionNegotiated(compressionWasRequested: false, isCompressionActive: false, "none");
+        tracker.RecordAppliedStandardSwitch();
+        Assert.Equal(1, tracker.AppliedStandardSwitchCount);
+
+        // P2-06: Intentional uncompressed connection MUST NOT mark server unsupported,
+        // and Upload+Small avoidance MUST NOT leak to Download+Large!
+        Assert.True(cache.IsConfirmedCompressionSupported(siteKey, EncryptionOption.Sftp));
+        Assert.True(cache.ShouldAvoidCompression(siteKey, EncryptionOption.Sftp, out _, direction: "Upload", bucket: FileSizeBucket.Small));
+        Assert.False(cache.ShouldAvoidCompression(siteKey, EncryptionOption.Sftp, out _, direction: "Download", bucket: FileSizeBucket.Large));
+        Assert.False(cache.ShouldAvoidCompression(siteKey, EncryptionOption.Sftp, out _, direction: "Upload", bucket: FileSizeBucket.Large));
+    }
+
+    [Fact]
+    public void TransferPerformanceMonitor_RejectsOutOfOrderStaleCompressionTelemetrySnapshots()
+    {
+        // P2-07 (v1.7.2): Concurrent workers delivering SequenceNumber=2 AFTER SequenceNumber=5 MUST NOT overwrite newer telemetry!
+        var mon = new TransferPerformanceMonitor("Sftp", "Upload", true, false, 10, 5, () => TimeSpan.FromSeconds(5));
+        var newer = new TransferCompressionTelemetry(true, true, TransferCompressionStatus.NegotiatedActive, "zlib@openssh.com", "latest", 0, "acc", SequenceNumber: 5, DisableDecisionCount: 0, AppliedStandardSwitchCount: 0);
+        var stale = new TransferCompressionTelemetry(true, false, TransferCompressionStatus.ServerUnsupported, "none", "stale", 0, "acc", SequenceNumber: 2, DisableDecisionCount: 0, AppliedStandardSwitchCount: 0);
+
+        mon.SetCompressionTelemetry(newer);
+        mon.SetCompressionTelemetry(stale); // Out-of-order stale snapshot -> MUST be ignored!
+
+        var rep = mon.BuildFinalReport(5);
+        Assert.NotNull(rep.CompressionTelemetry);
+        Assert.Equal(5, rep.CompressionTelemetry!.SequenceNumber);
+        Assert.True(rep.CompressionTelemetry.CompressionApplied);
+        Assert.Equal("zlib@openssh.com", rep.CompressionTelemetry.Algorithm);
+    }
 }
 
