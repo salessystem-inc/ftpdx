@@ -18232,8 +18232,9 @@ public sealed class PlatformServicesTests : IDisposable
             processJobAsync: async (wid, slot, jobId, tok) =>
             {
                 var res = await engine.ExecuteWithRetryDetailedAsync(
-                    action: _ =>
+                    action: actTok =>
                     {
+                        actTok.ThrowIfCancellationRequested();
                         executedOnCompressed.Add(currentCompressed);
                         if (jobId == 1)
                         {
