@@ -498,6 +498,8 @@ public sealed class TransferCompressionRuntimeTracker
     private readonly SiteCompressionCapabilityCache? _siteCache;
     private readonly Action<TransferCompressionTelemetry>? _onTelemetryChanged;
     private readonly Action<bool>? _onCompressionModeTransitionChanged;
+    private readonly Action<long, bool>? _onCompressionModeTransitionChangedWithEpoch;
+    private readonly Func<FileSizeBucket, int, CompressionConditionBaseline?>? _dynamicUncompressedBaselineResolver;
     private readonly Action<string>? _log;
     private readonly Func<double>? _cpuUsagePercentProvider;
     private readonly double? _uncompressedBaselineMBps;
@@ -506,8 +508,12 @@ public sealed class TransferCompressionRuntimeTracker
     private readonly int? _uncompressedBaselineWorkers;
     private readonly FileSizeBucket _defaultBucket;
     private readonly HashSet<int> _activeCompressedWorkerIds = new();
+    private readonly HashSet<long> _inFlightCompressedConnectIds = new();
 
     private long _telemetrySequence;
+    private long _compressionEpoch;
+    private long _nextConnectAttemptId;
+    private int _inFlightWebDavCompressedRequests;
     private int _compressedObservations;
     private int _uncompressedObservations;
     private int _fallbackCount;
@@ -551,7 +557,9 @@ public sealed class TransferCompressionRuntimeTracker
         int? uncompressedBaselineWorkers = null,
         FileSizeBucket defaultBucket = FileSizeBucket.Small,
         double? uncompressedBaselineFilesPerSec = null,
-        Action<bool>? onCompressionModeTransitionChanged = null)
+        Action<bool>? onCompressionModeTransitionChanged = null,
+        Action<long, bool>? onCompressionModeTransitionChangedWithEpoch = null,
+        Func<FileSizeBucket, int, CompressionConditionBaseline?>? dynamicUncompressedBaselineResolver = null)
     {
         _initialDecision = initialDecision;
         _encryption = encryption;
@@ -560,6 +568,8 @@ public sealed class TransferCompressionRuntimeTracker
         _siteCache = siteCache;
         _onTelemetryChanged = onTelemetryChanged;
         _onCompressionModeTransitionChanged = onCompressionModeTransitionChanged;
+        _onCompressionModeTransitionChangedWithEpoch = onCompressionModeTransitionChangedWithEpoch;
+        _dynamicUncompressedBaselineResolver = dynamicUncompressedBaselineResolver;
         _log = log;
         _uncompressedBaselineMBps = uncompressedBaselineMBps is > 0.001 ? uncompressedBaselineMBps : null;
         _uncompressedBaselineFilesPerSec = uncompressedBaselineFilesPerSec is > 0.01 ? uncompressedBaselineFilesPerSec : null;
@@ -592,19 +602,32 @@ public sealed class TransferCompressionRuntimeTracker
         }
     }
 
+    private bool HasPendingCompressedWorkUnlocked()
+        => _activeCompressedWorkerIds.Count > 0 || _inFlightCompressedConnectIds.Count > 0 || _inFlightWebDavCompressedRequests > 0;
+
     public bool IsTransitioningCompression
     {
         get
         {
             lock (_sync)
             {
-                return _hasActiveTransition && _activeCompressedWorkerIds.Count > 0;
+                return _hasActiveTransition && HasPendingCompressedWorkUnlocked();
             }
         }
     }
 
+    public long CompressionEpoch { get { lock (_sync) return _compressionEpoch; } }
     public int ActiveCompressedWorkers { get { lock (_sync) return _activeCompressedWorkerIds.Count; } }
+    public int InFlightCompressedConnects { get { lock (_sync) return _inFlightCompressedConnectIds.Count; } }
+    public int InFlightWebDavCompressedRequests { get { lock (_sync) return _inFlightWebDavCompressedRequests; } }
     public int SteadyWindowSampleCount { get { lock (_sync) return _steadyWindowSamples; } }
+
+    private void EmitTransitionEvent((long Epoch, bool InProgress)? ev)
+    {
+        if (!ev.HasValue) return;
+        _onCompressionModeTransitionChangedWithEpoch?.Invoke(ev.Value.Epoch, ev.Value.InProgress);
+        _onCompressionModeTransitionChanged?.Invoke(ev.Value.InProgress);
+    }
 
     public CompressionLearningState LearningState
     {
@@ -667,41 +690,114 @@ public sealed class TransferCompressionRuntimeTracker
     }
 
     /// <summary>
-    /// P2-01 &amp; P2-02 (v1.7.4): 圧縮解除（性能低下・フォールバック等）の統一状態遷移開始ヘルパー。
-    /// 戻り値: null = 通知不要 / true = 移行開始 (inProgress) / false = 即時移行完了 (基準再確立)
+    /// P2-01, P2-02, P2-04 (v1.7.5): 圧縮解除（性能低下・フォールバック等）の統一状態遷移開始ヘルパー。
+    /// 接続済み圧縮ワーカー・接続確立中ワーカー・実行中 WebDAV 圧縮リクエストのいずれかが残存する場合は
+    /// 単調増加 CompressionEpoch とともに移行中 (InProgress=true) を通知し、全件完了後に (Epoch, false) を通知する。
     /// </summary>
-    private bool? EnterDisabledTransitionUnlocked(bool emitEvenWithoutActiveCompressedWorkers)
+    private (long Epoch, bool InProgress)? EnterDisabledTransitionUnlocked(bool emitEvenWithoutPendingWork)
     {
         bool wasDisabled = _runtimeDisabledForFutureConnections;
         _runtimeDisabledForFutureConnections = true;
         _consecutiveDegradations = 0;
 
-        if (_activeCompressedWorkerIds.Count > 0)
+        if (HasPendingCompressedWorkUnlocked())
         {
             bool notifyStart = !_hasActiveTransition;
             _hasActiveTransition = true;
-            return notifyStart ? true : (bool?)null;
+            if (notifyStart)
+            {
+                return (++_compressionEpoch, true);
+            }
+            return null;
         }
 
         _hasActiveTransition = false;
-        if (!wasDisabled || emitEvenWithoutActiveCompressedWorkers)
+        if (!wasDisabled || emitEvenWithoutPendingWork)
         {
-            return false;
+            return (++_compressionEpoch, false);
+        }
+        return null;
+    }
+
+    private (long Epoch, bool InProgress)? TryCompleteActiveTransitionUnlocked()
+    {
+        if (_hasActiveTransition && !HasPendingCompressedWorkUnlocked())
+        {
+            _hasActiveTransition = false;
+            return (++_compressionEpoch, false);
         }
         return null;
     }
 
     /// <summary>
-    /// P2-01 &amp; P2-02 (v1.7.4): 圧縮ワーカーの通常移行・退出時に全圧縮ワーカー解消を検知し、移行完了通知を発火する。
+    /// P2-02 (v1.7.5): SFTP 圧縮接続の確立開始を原子的に登録する。
+    /// 圧縮解除決定後に呼ばれた場合は false を返し、解除前の接続確立中ワーカーは _inFlightCompressedConnectIds で追跡する。
     /// </summary>
-    private bool TryCompleteActiveTransitionUnlocked()
+    public bool TryBeginCompressedConnectAttempt(out long attemptId)
     {
-        if (_hasActiveTransition && _activeCompressedWorkerIds.Count == 0)
+        lock (_sync)
         {
-            _hasActiveTransition = false;
+            if (!_initialDecision.AttemptCompression || _runtimeDisabledForFutureConnections || _fallbackCount > 0)
+            {
+                attemptId = 0;
+                return false;
+            }
+            attemptId = ++_nextConnectAttemptId;
+            _inFlightCompressedConnectIds.Add(attemptId);
             return true;
         }
-        return false;
+    }
+
+    /// <summary>
+    /// P2-02 (v1.7.5): 接続確立試行の終了（成功・失敗・キャンセル問わず finally で必ず呼出）を反映し、
+    /// 最後の進行中圧縮作業が完了していれば移行完了通知を発火する。
+    /// </summary>
+    public void EndCompressedConnectAttempt(long attemptId)
+    {
+        if (attemptId <= 0) return;
+        (long Epoch, bool InProgress)? ev = null;
+        lock (_sync)
+        {
+            if (_inFlightCompressedConnectIds.Remove(attemptId))
+            {
+                ev = TryCompleteActiveTransitionUnlocked();
+            }
+        }
+        EmitTransitionEvent(ev);
+    }
+
+    /// <summary>
+    /// P2-04 (v1.7.5): WebDAV の HTTP 圧縮 GET リクエスト開始を原子的に登録する。
+    /// </summary>
+    public bool TryBeginWebDavCompressedRequest()
+    {
+        lock (_sync)
+        {
+            if (!_initialDecision.AttemptCompression || _runtimeDisabledForFutureConnections || _fallbackCount > 0)
+            {
+                return false;
+            }
+            _inFlightWebDavCompressedRequests++;
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// P2-04 (v1.7.5): WebDAV の HTTP 圧縮 GET リクエスト終了（正常・失敗・フォールバック・キャンセル問わず）を反映し、
+    /// すべての進行中圧縮リクエストが終了した時点で移行完了通知を発火する。
+    /// </summary>
+    public void EndWebDavCompressedRequest()
+    {
+        (long Epoch, bool InProgress)? ev = null;
+        lock (_sync)
+        {
+            if (_inFlightWebDavCompressedRequests > 0)
+            {
+                _inFlightWebDavCompressedRequests--;
+                ev = TryCompleteActiveTransitionUnlocked();
+            }
+        }
+        EmitTransitionEvent(ev);
     }
 
     /// <summary>
@@ -718,58 +814,76 @@ public sealed class TransferCompressionRuntimeTracker
 
     public void MarkWorkerExited(int workerId)
     {
-        bool notifyTransitionComplete = false;
+        (long Epoch, bool InProgress)? ev = null;
         lock (_sync)
         {
             if (_activeCompressedWorkerIds.Remove(workerId))
             {
-                notifyTransitionComplete = TryCompleteActiveTransitionUnlocked();
+                ev = TryCompleteActiveTransitionUnlocked();
             }
         }
-        if (notifyTransitionComplete)
-        {
-            _onCompressionModeTransitionChanged?.Invoke(false);
-        }
+        EmitTransitionEvent(ev);
     }
 
-    public void ObserveSftpConnectionNegotiated(bool compressionWasRequested, bool isCompressionActive, string algorithm, int workerId = -1)
+    public void ObserveSftpConnectionNegotiated(bool compressionWasRequested, bool isCompressionActive, string algorithm, int workerId = -1, long connectAttemptId = 0)
     {
         TransferCompressionTelemetry snap;
         string? emitMsg = null;
-        bool notifyTransitionComplete = false;
+        (long Epoch, bool InProgress)? transitionEv = null;
         lock (_sync)
         {
+            if (connectAttemptId > 0)
+            {
+                _inFlightCompressedConnectIds.Remove(connectAttemptId);
+            }
+
             string normAlg = string.IsNullOrWhiteSpace(algorithm) ? "none" : algorithm.Trim();
+            bool negotiatedCompressed = isCompressionActive && !string.Equals(normAlg, "none", StringComparison.OrdinalIgnoreCase);
+
             if (workerId >= 0)
             {
-                if (isCompressionActive && !string.Equals(normAlg, "none", StringComparison.OrdinalIgnoreCase))
+                if (negotiatedCompressed)
                 {
                     _activeCompressedWorkerIds.Add(workerId);
                 }
-                else if (_activeCompressedWorkerIds.Remove(workerId))
+                else
                 {
-                    notifyTransitionComplete = TryCompleteActiveTransitionUnlocked();
+                    _activeCompressedWorkerIds.Remove(workerId);
                 }
             }
 
             if (!compressionWasRequested)
             {
                 _uncompressedObservations++;
+                transitionEv = TryCompleteActiveTransitionUnlocked();
                 snap = BuildTelemetrySnapshotUnlocked(incrementSequence: true);
             }
             else
             {
                 _siteCache?.RecordNegotiatedSuccess(_siteKey, _encryption, normAlg);
-                if (isCompressionActive && !string.Equals(normAlg, "none", StringComparison.OrdinalIgnoreCase))
+                if (negotiatedCompressed)
                 {
                     _compressedObservations++;
                     _activeAlgorithm = normAlg;
-                    _currentStatus = TransferCompressionStatus.NegotiatedActive;
-                    _currentReason = "SFTP 透過圧縮成立";
-                    if (!_activeLogEmitted)
+                    // P2-02 (v1.7.5): 圧縮解除決定後に遅れて成立した圧縮接続では、解除済みステータスを上書きしない！
+                    // さらに移行完了済みだった場合は再移行 (InProgress=true) を開始して安全切替完了まで保護する。
+                    if (_runtimeDisabledForFutureConnections)
                     {
-                        _activeLogEmitted = true;
-                        emitMsg = $"[⚡ Auto-Compression 有効] SFTP 透過圧縮 ({normAlg}) を適用して通信量を削減します（保存ファイル内容の変更なし）。";
+                        if (!_hasActiveTransition && HasPendingCompressedWorkUnlocked())
+                        {
+                            _hasActiveTransition = true;
+                            transitionEv = (++_compressionEpoch, true);
+                        }
+                    }
+                    else
+                    {
+                        _currentStatus = TransferCompressionStatus.NegotiatedActive;
+                        _currentReason = "SFTP 透過圧縮成立";
+                        if (!_activeLogEmitted)
+                        {
+                            _activeLogEmitted = true;
+                            emitMsg = $"[⚡ Auto-Compression 有効] SFTP 透過圧縮 ({normAlg}) を適用して通信量を削減します（保存ファイル内容の変更なし）。";
+                        }
                     }
                 }
                 else
@@ -786,12 +900,13 @@ public sealed class TransferCompressionRuntimeTracker
                             _currentReason = "サーバー非対応 (none)";
                         }
                     }
+                    transitionEv = TryCompleteActiveTransitionUnlocked();
                 }
                 snap = BuildTelemetrySnapshotUnlocked(incrementSequence: true);
             }
         }
         _onTelemetryChanged?.Invoke(snap);
-        if (notifyTransitionComplete) _onCompressionModeTransitionChanged?.Invoke(false);
+        EmitTransitionEvent(transitionEv);
         if (emitMsg != null) _log?.Invoke(emitMsg);
     }
 
@@ -857,44 +972,39 @@ public sealed class TransferCompressionRuntimeTracker
     /// P2-02 (v1.7.4): 圧縮接続失敗・再接続失敗・WebDAV展開失敗など全フォールバック経路でも、
     /// 統一状態遷移を通じて Auto-Turbo 2.0 へ移行開始／基準初期化を確実に通知する。
     /// </summary>
-    public void RecordFallback(string reason, int workerId = -1)
+    public void RecordFallback(string reason, int workerId = -1, long connectAttemptId = 0)
     {
         TransferCompressionTelemetry snap;
-        bool? transitionEvent;
+        (long Epoch, bool InProgress)? transitionEv;
         lock (_sync)
         {
             if (workerId >= 0) _activeCompressedWorkerIds.Remove(workerId);
+            if (connectAttemptId > 0) _inFlightCompressedConnectIds.Remove(connectAttemptId);
             _fallbackCount++;
             _uncompressedObservations++;
             _currentStatus = TransferCompressionStatus.FallbackToStandard;
             _currentReason = string.IsNullOrWhiteSpace(reason) ? "圧縮ネゴシエーション失敗" : reason.Trim();
             _siteCache?.RecordCompressionFallback(_siteKey, _encryption, _currentReason);
-            transitionEvent = EnterDisabledTransitionUnlocked(emitEvenWithoutActiveCompressedWorkers: _compressedObservations > 0 || _fallbackCount == 1);
+            transitionEv = EnterDisabledTransitionUnlocked(emitEvenWithoutPendingWork: _compressedObservations > 0 || _fallbackCount == 1);
             snap = BuildTelemetrySnapshotUnlocked(incrementSequence: true);
         }
         _onTelemetryChanged?.Invoke(snap);
-        if (transitionEvent.HasValue)
-        {
-            _onCompressionModeTransitionChanged?.Invoke(transitionEvent.Value);
-        }
+        EmitTransitionEvent(transitionEv);
     }
 
     public void RecordAppliedStandardSwitch(int workerId = -1)
     {
         TransferCompressionTelemetry snap;
-        bool notifyTransitionComplete = false;
+        (long Epoch, bool InProgress)? transitionEv;
         lock (_sync)
         {
             if (workerId >= 0) _activeCompressedWorkerIds.Remove(workerId);
             _appliedStandardSwitchCount++;
-            notifyTransitionComplete = TryCompleteActiveTransitionUnlocked();
+            transitionEv = TryCompleteActiveTransitionUnlocked();
             snap = BuildTelemetrySnapshotUnlocked(incrementSequence: true);
         }
         _onTelemetryChanged?.Invoke(snap);
-        if (notifyTransitionComplete)
-        {
-            _onCompressionModeTransitionChanged?.Invoke(false);
-        }
+        EmitTransitionEvent(transitionEv);
     }
 
     private double SampleProcessCpuPercentUnlocked(double elapsedSeconds)
@@ -942,7 +1052,7 @@ public sealed class TransferCompressionRuntimeTracker
     {
         switchReason = null;
         TransferCompressionTelemetry? updatedSnap = null;
-        bool? transitionEvent = null;
+        (long Epoch, bool InProgress)? transitionEvent = null;
 
         lock (_sync)
         {
@@ -990,24 +1100,46 @@ public sealed class TransferCompressionRuntimeTracker
             double cpuPct = SampleProcessCpuPercentUnlocked(elapsedSeconds);
             string? reasonCandidate = null;
 
-            bool baselineComparable =
+            // P2-05 (v1.7.5): Auto-Turbo 加速後の現在並列数・サイズ区分に対応する非圧縮ベースラインを動的再取得する
+            double? refUncompMBps = null;
+            double? refUncompFps = null;
+            if (_dynamicUncompressedBaselineResolver != null)
+            {
+                var resolved = _dynamicUncompressedBaselineResolver(evalBucket, evalWorkers);
+                if (resolved != null && SiteCompressionCapabilityCache.AreWorkersComparable(resolved.Workers, evalWorkers))
+                {
+                    refUncompMBps = resolved.MBps;
+                    refUncompFps = resolved.FilesPerSec;
+                }
+            }
+            if (!refUncompMBps.HasValue && _siteCache != null &&
+                _siteCache.TryGetComparableUncompressedBaseline(_siteKey, _encryption, _direction, evalBucket, evalWorkers, out var liveCacheBase))
+            {
+                refUncompMBps = liveCacheBase.MBps;
+                refUncompFps = liveCacheBase.FilesPerSec;
+            }
+            if (!refUncompMBps.HasValue &&
                 _uncompressedBaselineMBps.HasValue &&
                 (!_uncompressedBaselineBucket.HasValue || _uncompressedBaselineBucket.Value == evalBucket) &&
                 (!_uncompressedBaselineWorkers.HasValue || !currentWorkers.HasValue ||
-                 SiteCompressionCapabilityCache.AreWorkersComparable(_uncompressedBaselineWorkers.Value, currentWorkers.Value));
-
-            if (baselineComparable)
+                 SiteCompressionCapabilityCache.AreWorkersComparable(_uncompressedBaselineWorkers.Value, currentWorkers.Value)))
             {
-                if (evalBucket == FileSizeBucket.Small && _uncompressedBaselineFilesPerSec is > 0.1 && measuredWindowFilesPerSec > 0.05)
+                refUncompMBps = _uncompressedBaselineMBps;
+                refUncompFps = _uncompressedBaselineFilesPerSec;
+            }
+
+            if (refUncompMBps.HasValue)
+            {
+                if (evalBucket == FileSizeBucket.Small && refUncompFps is > 0.1 && measuredWindowFilesPerSec > 0.05)
                 {
-                    if (measuredWindowFilesPerSec < _uncompressedBaselineFilesPerSec.Value * 0.85)
+                    if (measuredWindowFilesPerSec < refUncompFps.Value * 0.85)
                     {
-                        reasonCandidate = $"非圧縮実績比で処理速度低下 (圧縮 {measuredWindowFilesPerSec:0.0} files/s < 通常 {_uncompressedBaselineFilesPerSec.Value:0.0} files/s)";
+                        reasonCandidate = $"非圧縮実績比で処理速度低下 ({evalWorkers}並列: 圧縮 {measuredWindowFilesPerSec:0.0} files/s < 通常 {refUncompFps.Value:0.0} files/s)";
                     }
                 }
-                else if (measuredWindowMBps > 0.01 && measuredWindowMBps < _uncompressedBaselineMBps!.Value * 0.85)
+                else if (measuredWindowMBps > 0.01 && measuredWindowMBps < refUncompMBps.Value * 0.85)
                 {
-                    reasonCandidate = $"非圧縮実績比で速度低下 (圧縮 {measuredWindowMBps:0.00} MB/s < 通常 {_uncompressedBaselineMBps.Value:0.00} MB/s)";
+                    reasonCandidate = $"非圧縮実績比で速度低下 ({evalWorkers}並列: 圧縮 {measuredWindowMBps:0.00} MB/s < 通常 {refUncompMBps.Value:0.00} MB/s)";
                 }
             }
 
@@ -1038,13 +1170,13 @@ public sealed class TransferCompressionRuntimeTracker
             _currentReason = reasonCandidate;
             // P2-03 (v1.7.4): 測定時の並列数 (evalWorkers) を含めて条件別回避キャッシュへ保存
             _siteCache?.RecordPerformanceDegradation(_siteKey, _encryption, _direction, evalBucket, reasonCandidate, evalWorkers);
-            transitionEvent = EnterDisabledTransitionUnlocked(emitEvenWithoutActiveCompressedWorkers: true);
+            transitionEvent = EnterDisabledTransitionUnlocked(emitEvenWithoutPendingWork: true);
             switchReason = reasonCandidate;
             updatedSnap = BuildTelemetrySnapshotUnlocked(incrementSequence: true);
         }
 
         if (updatedSnap != null) _onTelemetryChanged?.Invoke(updatedSnap);
-        if (transitionEvent.HasValue) _onCompressionModeTransitionChanged?.Invoke(transitionEvent.Value);
+        EmitTransitionEvent(transitionEvent);
         if (switchReason != null) _log?.Invoke($"[Auto-Compression 実測自動解除] {switchReason}（次ファイル境界から通常転送へ順次移行します）。");
         return switchReason != null;
     }

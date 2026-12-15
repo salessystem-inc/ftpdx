@@ -160,7 +160,8 @@ public sealed record ThroughputAdjustmentProposal(
     double ReplaceConfirmedSampleMBps = 0,
     double ReplaceConfirmedSampleFilesPerSec = 0,
     FileSizeBucket ReplaceConfirmedSampleBucket = FileSizeBucket.Small,
-    bool WindowWasSustained = true);
+    bool WindowWasSustained = true,
+    long CompressionEpochAtProposal = 0);
 
 public sealed record PerformanceWindowObservation(
     FileSizeBucket DominantBucket,
@@ -1385,6 +1386,7 @@ public sealed class ThroughputAutoTurboOptimizer
     private double _lastOptimizedLockedElapsedSec;
     private int _optimizationChangeCount;
     private bool _compressionTransitionInProgress;
+    private long _lastAppliedCompressionEpoch;
     private bool _hasBaseline;
     private double _baselineMBps;
     private double _baselineFilesPerSec;
@@ -1458,6 +1460,8 @@ public sealed class ThroughputAutoTurboOptimizer
     public double? BestMBps { get { lock (_sync) return _bestWorkers.HasValue ? _bestMBps : null; } }
     public bool IsProbingDown { get { lock (_sync) return _isProbingDown; } }
     public int OptimizationChangeCount { get { lock (_sync) return _optimizationChangeCount; } }
+    public long CompressionEpoch { get { lock (_sync) return _lastAppliedCompressionEpoch; } }
+    public bool IsCompressionTransitionInProgress { get { lock (_sync) return _compressionTransitionInProgress; } }
 
     public bool IsInStabilizationDelay(double currentElapsedSec)
     {
@@ -1469,15 +1473,27 @@ public sealed class ThroughputAutoTurboOptimizer
     }
 
     /// <summary>
-    /// P2-05 (v1.7.3): 圧縮モード切替（圧縮 -> 通常転送）の移行開始・完了を通知する。
-    /// ・inProgress=true の間は移行混在サンプルを純粋な性能評価から除外。
-    /// ・モード切替完了時は古い圧縮時のベースライン・最適値キャッシュ・継続低下カウントをクリアし、
-    ///   新しい通信条件で公平に評価基準を再確立する（サーバー制限による安全上限は維持）。
+    /// P2-05 (v1.7.3) / P2-01 &amp; P2-03 (v1.7.5): 圧縮モード切替（移行開始・完了）を単調増加世代番号付きで反映する。
+    /// ・compressionEpoch &gt; 0 かつ既に適用済みの世代以下の古い通知は破棄し、並行ワーカー間の通知順序逆転を完全防止。
+    /// ・compressionEpoch == 0（直接呼び出し互換）の場合は内部世代を +1 インクリメントして直前までの提案を無効化する。
     /// </summary>
-    public void NotifyCompressionModeChanged(double currentElapsedSec, bool transitionInProgress = false)
+    public bool NotifyCompressionModeChanged(double currentElapsedSec, bool transitionInProgress = false, long compressionEpoch = 0)
     {
         lock (_sync)
         {
+            if (compressionEpoch > 0)
+            {
+                if (compressionEpoch <= _lastAppliedCompressionEpoch)
+                {
+                    return false;
+                }
+                _lastAppliedCompressionEpoch = compressionEpoch;
+            }
+            else
+            {
+                _lastAppliedCompressionEpoch++;
+            }
+
             _compressionTransitionInProgress = transitionInProgress;
             _hasBaseline = false;
             _baselineMBps = 0;
@@ -1496,6 +1512,7 @@ public sealed class ThroughputAutoTurboOptimizer
             {
                 _phaseState = AutoTurboPhaseState.Measuring;
             }
+            return true;
         }
     }
 
@@ -1711,7 +1728,8 @@ public sealed class ThroughputAutoTurboOptimizer
             NextPreDownProbeFilesPerSec: _preDownProbeFilesPerSec,
             NextConsecutiveDegradations: _consecutiveDegradations,
             UpdateLastChangeElapsedOnCommit: false,
-            WindowWasSustained: windowWasSustained);
+            WindowWasSustained: windowWasSustained,
+            CompressionEpochAtProposal: _lastAppliedCompressionEpoch);
 
     /// <summary>
     /// P2-01 (v1.6.4): TransferPerformanceMonitor.TryConsumeAtomicPerformanceWindow() で原子確定した
@@ -1747,7 +1765,7 @@ public sealed class ThroughputAutoTurboOptimizer
                 dominantBucket: window.DominantBucket,
                 windowMinActiveWorkers: window.MinProcessingWorkers,
                 windowAvgActiveWorkers: window.TimeWeightedAverageProcessingWorkers,
-                windowMaxActiveWorkers: window.MaxProcessingWorkers);
+                windowMaxActiveWorkers: window.MaxProcessingWorkers) with { CompressionEpochAtProposal = _lastAppliedCompressionEpoch };
         }
     }
 
@@ -1808,7 +1826,7 @@ public sealed class ThroughputAutoTurboOptimizer
             return EvaluateWindowBodyUnlocked(
                 elapsedSeconds, dt, deltaBytes, deltaFiles,
                 currentTargetWorkers, actualActiveWorkers, effectiveSafetyCeiling, hasConfirmedServerCap,
-                remainingPendingJobs, dominantBucket, windowMinActiveWorkers, windowAvgActiveWorkers, windowMaxActiveWorkers);
+                remainingPendingJobs, dominantBucket, windowMinActiveWorkers, windowAvgActiveWorkers, windowMaxActiveWorkers) with { CompressionEpochAtProposal = _lastAppliedCompressionEpoch };
         }
     }
 
@@ -2220,6 +2238,18 @@ public sealed class ThroughputAutoTurboOptimizer
     {
         lock (_sync)
         {
+            // P2-03 (v1.7.5): 提案生成後に圧縮状態世代 (CompressionEpoch) が変化した場合、
+            // 古い圧縮条件で生成された並列調整提案・最適候補の確定を確実に棄却する
+            if (proposal.CompressionEpochAtProposal != _lastAppliedCompressionEpoch)
+            {
+                return new AutoTurboSpeedDecision(
+                    AutoTurboSpeedAction.None, appliedLimit, _phaseState,
+                    proposal.WindowMBps, proposal.WindowFilesPerSec, proposal.DeltaPercent,
+                    LogMessage: $"[圧縮世代変化のため提案棄却] 並列数調整提案 ({proposal.Action} → {proposal.ProposedTargetWorkers}並列) は圧縮モード変更前の計測値のため破棄しました",
+                    IsDetailedLogOnly: true,
+                    WindowConsumed: proposal.WindowConsumed);
+            }
+
             if (proposal.Action == AutoTurboSpeedAction.None)
             {
                 return new AutoTurboSpeedDecision(

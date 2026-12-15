@@ -3669,6 +3669,8 @@ internal sealed class WebDavRemoteStorageClient : IRemoteStorageClient
     private readonly bool _useHttps;
     private readonly bool _preferDownloadCompression;
     private readonly Func<bool>? _shouldAllowDownloadCompression;
+    private readonly Func<bool>? _tryBeginCompressedRequest;
+    private readonly Action? _onEndCompressedRequest;
     private readonly Action<string, long, long>? _onDownloadCompressionObserved;
     private readonly Action<string, long, long, bool>? _onDownloadCompressionObservedDetailed;
     private readonly Action<string>? _onCompressionFallback;
@@ -3692,7 +3694,9 @@ internal sealed class WebDavRemoteStorageClient : IRemoteStorageClient
         Action<string, long, long, bool>? onDownloadCompressionObservedDetailed = null,
         Func<bool>? shouldAllowDownloadCompression = null,
         Action<string>? onCompressionFallback = null,
-        Action? onAppliedStandardSwitch = null)
+        Action? onAppliedStandardSwitch = null,
+        Func<bool>? tryBeginCompressedRequest = null,
+        Action? onEndCompressedRequest = null)
     {
         _info = info;
         _useHttps = info.Encryption != EncryptionOption.WebDavHttp;
@@ -3703,6 +3707,8 @@ internal sealed class WebDavRemoteStorageClient : IRemoteStorageClient
         _shouldAllowDownloadCompression = shouldAllowDownloadCompression;
         _onCompressionFallback = onCompressionFallback;
         _onAppliedStandardSwitch = onAppliedStandardSwitch;
+        _tryBeginCompressedRequest = tryBeginCompressedRequest;
+        _onEndCompressedRequest = onEndCompressedRequest;
     }
 
     public bool IsConnected => _connected && _http != null;
@@ -4288,7 +4294,7 @@ internal sealed class WebDavRemoteStorageClient : IRemoteStorageClient
     private HttpRequestMessage CreateRequest(HttpMethod method, Uri uri)
     {
         var req = new HttpRequestMessage(method, uri);
-        req.Headers.UserAgent.ParseAdd("FTPDX/1.7.4");
+        req.Headers.UserAgent.ParseAdd("FTPDX/1.7.5");
         if (_sendPreemptiveBasicAuth && (!string.IsNullOrEmpty(_info.User) || !string.IsNullOrEmpty(_info.Password)))
         {
             string rawCreds = $"{_info.User ?? ""}:{_info.Password ?? ""}";
@@ -4770,21 +4776,40 @@ internal sealed class WebDavRemoteStorageClient : IRemoteStorageClient
         for (int attempt = 0; attempt < 2; attempt++)
         {
             bool useCompThisPass = requestFileCompression && attempt == 0;
-            using var req = CreateRequest(HttpMethod.Get, uri);
-            if (useCompThisPass)
+            bool acquiredCompRequest = false;
+            if (useCompThisPass && _tryBeginCompressedRequest != null)
             {
-                req.Headers.AcceptEncoding.ParseAdd("gzip");
-                req.Headers.AcceptEncoding.ParseAdd("deflate");
+                if (_tryBeginCompressedRequest())
+                {
+                    acquiredCompRequest = true;
+                }
+                else
+                {
+                    useCompThisPass = false;
+                    if (_preferDownloadCompression && !_localCompressionFallbackTriggered &&
+                        Interlocked.Exchange(ref _appliedStandardSwitchNotified, 1) == 0)
+                    {
+                        _onAppliedStandardSwitch?.Invoke();
+                    }
+                }
             }
-            using var resp = await HttpStreamTransferHelper.SendHeadersWithIdleTimeoutAsync(
-                tok => http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, tok),
-                exact,
-                "WebDAV",
-                ct);
-            ThrowIfAuthOrRejection(resp, exact);
 
+            InvalidDataException? fallbackCompEx = null;
             try
             {
+                using var req = CreateRequest(HttpMethod.Get, uri);
+                if (useCompThisPass)
+                {
+                    req.Headers.AcceptEncoding.ParseAdd("gzip");
+                    req.Headers.AcceptEncoding.ParseAdd("deflate");
+                }
+                using var resp = await HttpStreamTransferHelper.SendHeadersWithIdleTimeoutAsync(
+                    tok => http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, tok),
+                    exact,
+                    "WebDAV",
+                    ct);
+                ThrowIfAuthOrRejection(resp, exact);
+
                 await HttpStreamTransferHelper.CopyResponseBodyWithIdleReadTimeoutAsync(
                     resp,
                     localPath,
@@ -4813,8 +4838,21 @@ internal sealed class WebDavRemoteStorageClient : IRemoteStorageClient
             catch (InvalidDataException compEx) when (useCompThisPass && attempt == 0)
             {
                 try { if (File.Exists(localPath)) File.Delete(localPath); } catch { }
+                fallbackCompEx = compEx;
+            }
+            finally
+            {
+                // P2-04 (v1.7.5): 正常終了・キャンセル・失敗・フォールバックのいずれでも確実に実行中圧縮リクエスト数を解放する
+                if (acquiredCompRequest)
+                {
+                    _onEndCompressedRequest?.Invoke();
+                }
+            }
+
+            if (fallbackCompEx != null)
+            {
                 _localCompressionFallbackTriggered = true;
-                _onCompressionFallback?.Invoke($"WebDAV 圧縮レスポンス展開失敗のため通常転送へ安全フォールバック ({compEx.Message})");
+                _onCompressionFallback?.Invoke($"WebDAV 圧縮レスポンス展開失敗のため通常転送へ安全フォールバック ({fallbackCompEx.Message})");
                 continue;
             }
         }
@@ -5374,7 +5412,7 @@ internal sealed class S3RemoteStorageClient : IRemoteStorageClient
         var http = _http ?? throw new IOException("Amazon S3 に接続されていません。");
         var (uri, canonicalPath) = BuildS3RequestTarget(_endpointHost, _info.Port, _useHttps, bucket, key, _info.S3ForcePathStyle, queryParams);
         using var req = new HttpRequestMessage(method, uri);
-        req.Headers.UserAgent.ParseAdd("FTPDX/1.7.4");
+        req.Headers.UserAgent.ParseAdd("FTPDX/1.7.5");
         if (content != null) req.Content = content;
 
         S3SigV4Signer.SignRequest(
@@ -5975,7 +6013,7 @@ internal sealed class S3RemoteStorageClient : IRemoteStorageClient
             async (content, tok) =>
             {
                 using var req = new HttpRequestMessage(HttpMethod.Put, uri);
-                req.Headers.UserAgent.ParseAdd("FTPDX/1.7.4");
+                req.Headers.UserAgent.ParseAdd("FTPDX/1.7.5");
                 req.Content = content;
                 S3SigV4Signer.SignRequest(
                     req,

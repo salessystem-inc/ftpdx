@@ -1,3 +1,22 @@
+## [v1.7.5] - 2026-12-15 (v1.7.4 徹底レビュー P2 全 6 件の完全修正: 単調増加 CompressionEpoch による圧縮状態遷移順序保証・接続確立中 SFTP ワーカー＆遅着圧縮接続管理・圧縮世代照合による旧並列調整提案の棄却・WebDAV 実行中圧縮リクエスト単位の移行完了管理・Auto-Turbo 加速後の比較ベースライン動的再取得・両機能 OFF 時の非圧縮性能学習対応)
+
+### Fixed & Hardened (P2: 全 6 件完了 — 新機能追加なし・UI 変更なし・CompressionEpoch 一貫世代管理へ統合)
+- **【P2-01】単調増加 `CompressionEpoch` により並行ワーカー間の圧縮状態遷移通知の順序逆転を完全防止 (`TransferCompressionEngine.cs`, `TransferPerformanceMonitor.cs`, `FtpTransferEngine.cs`)**:
+  - `TransferCompressionRuntimeTracker` でロック内単調増加する `_compressionEpoch` を採番し、`onCompressionModeTransitionChangedWithEpoch(long epoch, bool inProgress)` で通知。
+  - `ThroughputAutoTurboOptimizer.NotifyCompressionModeChanged()` が `compressionEpoch <= _lastAppliedCompressionEpoch` の遅延・重複通知を拒否し、古い移行状態による上書き・永久停止を構造的に防止。
+- **【P2-02】SFTP の接続確立中ワーカーを原子的に追跡し、圧縮解除決定後に遅れて成立した圧縮接続による不整合を解消 (`TransferCompressionEngine.cs`, `FtpTransferEngine.cs`)**:
+  - `TryBeginCompressedConnectAttempt()` / `EndCompressedConnectAttempt()` を新設し、接続確立中 (`_inFlightCompressedConnectIds`) も移行完了条件に含めて管理（接続失敗・キャンセル時も `finally` で確実に解放）。
+  - 圧縮解除決定後に遅れて成立した圧縮接続では `DisabledByPerformanceGuard` / `FallbackToStandard` のステータスを `NegotiatedActive` へ上書きせず、移行状態を維持・再開して次ファイル境界で安全に通常接続へ切替。
+- **【P2-03】Auto-Turbo 並列調整提案へ `CompressionEpochAtProposal` を刻印し、確定前の圧縮世代変化時に旧提案を確実に棄却 (`TransferPerformanceMonitor.cs`, `FtpTransferEngine.cs`)**:
+  - `ProposeFromAtomicWindow()` / `ProposeWindowAdjustment()` の全提案に現在の `CompressionEpoch` を刻印し、`CommitProposalOutcome()` および `verifyStillCurrentSafetyState` の双方で世代一致を検証。世代不一致時は旧圧縮基準の再設定・誤加速を確実にブロック。
+- **【P2-04】WebDAV の実行中圧縮 HTTP リクエスト数をリクエスト単位で管理し、全リクエスト完了まで移行状態を維持 (`RemoteStorageClients.cs`, `TransferCompressionEngine.cs`, `FtpTransferEngine.cs`)**:
+  - `TryBeginWebDavCompressedRequest()` / `EndWebDavCompressedRequest()` を `WebDavRemoteStorageClient.DownloadFileCoreAsync()` の `try / finally` へ統合し、並列実行中の全圧縮 GET が正常終了・キャンセル・失敗・フォールバックするまで移行完了を待機。
+- **【P2-05】Auto-Turbo 加速後の現在並列数・サイズ区分に応じて非圧縮比較ベースラインを動的再取得 (`TransferCompressionEngine.cs`, `FtpTransferEngine.cs`)**:
+  - `dynamicUncompressedBaselineResolver` と `SiteCompressionCapabilityCache` の動的照会により、転送開始時（例: 5 並列）だけでなく加速後（例: 12 並列・16 並列）の現在並列数に一致する非圧縮実績で公平に圧縮性能を比較（通常転送・事前バックアップ双方）。
+- **【P2-06】Auto-Turbo OFF かつ Auto-Compression OFF 時も非圧縮定常性能を独立学習 (`FtpTransferEngine.cs`)**:
+  - 手動並列時の定常ウィンドウ計測条件から `EnableAutoCompression` 依存を外し、圧縮処理は一切実行しないまま有効定常区間の非圧縮ベースラインのみをローカルキャッシュへ蓄積。
+- **【決定論的並行競合・結合テスト拡充】遷移通知順序逆転の拒否・接続確立中 SFTP ワーカー＆遅着圧縮接続・圧縮世代変化時の旧並列調整提案棄却・実ループバック HTTP WebDAV での 2 並列同時圧縮 GET 移行完了待機・Auto-Turbo 加速後の動的ベースライン再取得・両機能 OFF 時の非圧縮性能学習の 6 件の `[Fact]` テストを追加（計 717 実行ケース：3 OS Core 680 ケース ＋ Windows 37 ケース）**。
+
 ## [v1.7.4] - 2026-12-15 (v1.7.3 徹底レビュー P2 全 6 件の完全修正: 圧縮切替の統一状態遷移管理・再接続失敗リトライ横断の移行完了保証・並列数別圧縮回避＆ステータス分離・有効定常区間限定＆失敗ゼロ学習・評価対象外ウィンドウ明示リセット・WebDAV サイズ未知時の保守的通常転送)
 
 ### Fixed & Hardened (P2: 全 6 件完了 — 新機能追加なし・UI 変更なし・状態遷移を単一管理へ統合)

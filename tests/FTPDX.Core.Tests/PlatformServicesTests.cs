@@ -18755,5 +18755,413 @@ public sealed class PlatformServicesTests : IDisposable
             try { await serverLoop; } catch { }
         }
     }
+
+    [Fact]
+    public void ThroughputAutoTurboOptimizer_RejectsOutOfOrderStaleCompressionTransitionNotificationsByEpoch()
+    {
+        // P2-01 (v1.7.5):
+        // Simulate two concurrent worker threads delivering transition notifications out of order:
+        // Epoch 2 (transition completed: inProgress=false) arrives BEFORE stale Epoch 1 (transition started: inProgress=true)!
+        // Auto-Turbo MUST reject stale Epoch 1 and remain NOT stuck in transition!
+        var opt = new ThroughputAutoTurboOptimizer(EncryptionOption.Sftp, windowDuration: TimeSpan.FromSeconds(3), stabilizationDelay: TimeSpan.FromSeconds(1));
+        opt.EvaluateWindow(0.5, 0, 0, 8, 8, 32, false, 300, FileSizeBucket.Large);
+        opt.EvaluateWindow(4.0, (long)(56.0 * 1024 * 1024), 25, 8, 8, 32, false, 275, FileSizeBucket.Large);
+        Assert.Equal(8, opt.BestWorkers);
+
+        // Newer Epoch 2 arrives first -> applied cleanly
+        Assert.True(opt.NotifyCompressionModeChanged(6.0, transitionInProgress: false, compressionEpoch: 2));
+        Assert.Equal(2, opt.CompressionEpoch);
+        Assert.False(opt.IsCompressionTransitionInProgress);
+
+        // Stale Epoch 1 arrives late -> MUST be rejected (returns false) and MUST NOT re-enter transition!
+        Assert.False(opt.NotifyCompressionModeChanged(5.0, transitionInProgress: true, compressionEpoch: 1));
+        Assert.Equal(2, opt.CompressionEpoch);
+        Assert.False(opt.IsCompressionTransitionInProgress);
+
+        // Duplicate Epoch 2 arrives -> also rejected
+        Assert.False(opt.NotifyCompressionModeChanged(6.1, transitionInProgress: true, compressionEpoch: 2));
+        Assert.False(opt.IsCompressionTransitionInProgress);
+    }
+
+    [Fact]
+    public void TransferCompressionRuntimeTracker_TracksInFlightCompressedConnectsAndHandlesLateArrivingCompressedWorker()
+    {
+        // P2-02 (v1.7.5):
+        // Worker 0 starts connecting with compression (attemptId registered in-flight).
+        // Before Worker 0 finishes connecting, compression is disabled via fallback/guard:
+        // 1) Because attemptId is in-flight, transition MUST start as InProgress=true (NOT prematurely complete!).
+        // 2) When Worker 0 finishes connecting WITH compression AFTER disable, status MUST STAY DisabledByPerformanceGuard
+        //    (NOT overwritten back to NegotiatedActive!) and transition remains active until Worker 0 switches to standard!
+        // 3) When Worker 1's in-flight compressed connect FAILS/CANCELS, EndCompressedConnectAttempt cleans up cleanly!
+        var events = new List<(long Epoch, bool InProgress)>();
+        var dec = new TransferCompressionDecision(true, true, TransferCompressionStatus.NegotiatedActive, "zlib@openssh.com", "test", 0.9, 1024 * 1024);
+        var tracker = new TransferCompressionRuntimeTracker(
+            dec, EncryptionOption.Sftp, "Upload", "sftp://inflight-connect:22|u",
+            uncompressedBaselineMBps: 20.0,
+            uncompressedBaselineBucket: FileSizeBucket.Large,
+            uncompressedBaselineWorkers: 4,
+            defaultBucket: FileSizeBucket.Large,
+            onCompressionModeTransitionChangedWithEpoch: (ep, prog) => events.Add((ep, prog)));
+
+        // Worker 0 & Worker 1 both begin compressed connect attempts atomically
+        Assert.True(tracker.TryBeginCompressedConnectAttempt(out long attempt0));
+        Assert.True(tracker.TryBeginCompressedConnectAttempt(out long attempt1));
+        Assert.Equal(2, tracker.InFlightCompressedConnects);
+
+        // Worker 2 is already connected & triggers performance disable
+        tracker.ObserveSftpConnectionNegotiated(true, true, "zlib@openssh.com", workerId: 2);
+        Assert.False(tracker.EvaluateMeasuredPerformance(5.0, 8.0, AutoTurboPhaseState.Optimized, out _, FileSizeBucket.Large, 4));
+        Assert.True(tracker.EvaluateMeasuredPerformance(10.0, 8.0, AutoTurboPhaseState.Optimized, out _, FileSizeBucket.Large, 4));
+
+        // Transition started (epoch=1, inProgress=true)
+        Assert.Single(events);
+        Assert.Equal((1L, true), events[0]);
+        Assert.True(tracker.IsTransitioningCompression);
+
+        // New connect attempts after disable MUST be refused atomically!
+        Assert.False(tracker.TryBeginCompressedConnectAttempt(out long rejectedAttempt));
+        Assert.Equal(0L, rejectedAttempt);
+
+        // Worker 2 switches to standard, BUT attempt0 and attempt1 are still in-flight -> MUST stay transitioning!
+        tracker.ObserveSftpConnectionNegotiated(false, false, "none", workerId: 2);
+        tracker.RecordAppliedStandardSwitch(workerId: 2);
+        Assert.True(tracker.IsTransitioningCompression);
+        Assert.Single(events);
+
+        // Worker 1's in-flight connect fails/cancels -> EndCompressedConnectAttempt releases attempt1 (attempt0 still active!)
+        tracker.EndCompressedConnectAttempt(attempt1);
+        Assert.Equal(1, tracker.InFlightCompressedConnects);
+        Assert.True(tracker.IsTransitioningCompression);
+
+        // Worker 0's late compressed connection completes -> MUST NOT overwrite DisabledByPerformanceGuard status!
+        tracker.ObserveSftpConnectionNegotiated(true, true, "zlib@openssh.com", workerId: 0, connectAttemptId: attempt0);
+        Assert.Equal(0, tracker.InFlightCompressedConnects);
+        Assert.Equal(1, tracker.ActiveCompressedWorkers);
+        Assert.Equal(TransferCompressionStatus.DisabledByPerformanceGuard, tracker.BuildTelemetrySnapshot().Status);
+        Assert.True(tracker.IsTransitioningCompression);
+
+        // Worker 0 switches to standard at file boundary -> NOW all compressed work is done -> emits (2, false)!
+        tracker.ObserveSftpConnectionNegotiated(false, false, "none", workerId: 0);
+        tracker.RecordAppliedStandardSwitch(workerId: 0);
+        Assert.False(tracker.IsTransitioningCompression);
+        Assert.Equal(2, events.Count);
+        Assert.Equal((2L, false), events[1]);
+    }
+
+    [Fact]
+    public void ThroughputAutoTurboOptimizer_RejectsStaleProposalInCommitWhenCompressionEpochChangesMidFlight()
+    {
+        // P2-03 (v1.7.5):
+        // Stage 1 generates RampUp proposal at CompressionEpoch=0.
+        // Before Stage 3 (CommitProposalOutcome), compression mode transitions (CompressionEpoch=1).
+        // CommitProposalOutcome MUST reject the stale proposal and NOT restore old compressed BestWorkers/BestMBps!
+        var opt = new ThroughputAutoTurboOptimizer(EncryptionOption.Sftp, windowDuration: TimeSpan.FromSeconds(3), stabilizationDelay: TimeSpan.Zero);
+        opt.ProposeWindowAdjustment(0.5, 0, 0, 5, 5, 32, false, 300, FileSizeBucket.Large);
+        var prop = opt.ProposeWindowAdjustment(4.0, (long)(42.0 * 1024 * 1024), 20, 5, 5, 32, false, 280, FileSizeBucket.Large);
+        Assert.Equal(AutoTurboSpeedAction.RampUp, prop.Action);
+        Assert.Equal(0L, prop.CompressionEpochAtProposal);
+
+        // Concurrent compression mode change advances CompressionEpoch to 1 and clears baseline/best!
+        Assert.True(opt.NotifyCompressionModeChanged(4.2, transitionInProgress: true, compressionEpoch: 1));
+        Assert.Null(opt.BestWorkers);
+        Assert.Null(opt.BestMBps);
+
+        // Stage 3 tries to commit the stale proposal from Epoch 0 -> MUST be discarded!
+        var dec = opt.CommitProposalOutcome(prop, safetyApproved: true, appliedLimit: 8);
+        Assert.Equal(AutoTurboSpeedAction.None, dec.Action);
+        Assert.True(dec.IsDetailedLogOnly);
+        Assert.Null(opt.BestWorkers);
+        Assert.Equal(AutoTurboPhaseState.Measuring, opt.PhaseState);
+    }
+
+    [Fact]
+    public async Task WebDavRemoteStorageClient_HoldsCompressionTransitionUntilAllInFlightCompressedRequestsComplete()
+    {
+        // P2-04 (v1.7.5):
+        // Real loopback HTTP WebDAV server with deterministic barrier holding 2 concurrent compressed GETs in-flight:
+        // While both compressed GETs are mid-transfer, compression is disabled -> tracker MUST remain InProgress=true
+        // until BOTH requests finish, then immediately emit transition completion (epoch, false), and subsequent GET uses standard transfer!
+        byte[] plainBytes = System.Text.Encoding.UTF8.GetBytes(string.Concat(Enumerable.Repeat("FTPDX WebDAV concurrent in-flight compression transition test.\n", 200)));
+        byte[] gzipBytes;
+        using (var ms = new MemoryStream())
+        {
+            using (var gz = new System.IO.Compression.GZipStream(ms, System.IO.Compression.CompressionLevel.Optimal, leaveOpen: true))
+                gz.Write(plainBytes, 0, plainBytes.Length);
+            gzipBytes = ms.ToArray();
+        }
+
+        int inFlightGets = 0;
+        var bothGetsArrived = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseFirstGet = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseSecondGet = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        bool sawAcceptEncodingOnThirdGet = false;
+
+        using var listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+        listener.Start();
+        int port = ((System.Net.IPEndPoint)listener.LocalEndpoint).Port;
+        using var serverCts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+
+        Task serverLoop = Task.Run(async () =>
+        {
+            while (!serverCts.IsCancellationRequested)
+            {
+                System.Net.Sockets.TcpClient? tcp = null;
+                try { tcp = await listener.AcceptTcpClientAsync(serverCts.Token); }
+                catch { break; }
+                _ = Task.Run(async () =>
+                {
+                    using (tcp)
+                    using (var ns = tcp.GetStream())
+                    {
+                        var headerBuf = new List<byte>(1024);
+                        var single = new byte[1];
+                        while (headerBuf.Count < 8192)
+                        {
+                            int r = await ns.ReadAsync(single, 0, 1, serverCts.Token);
+                            if (r <= 0) break;
+                            headerBuf.Add(single[0]);
+                            int len = headerBuf.Count;
+                            if (len >= 4 && headerBuf[len - 4] == '\r' && headerBuf[len - 3] == '\n' && headerBuf[len - 2] == '\r' && headerBuf[len - 1] == '\n')
+                                break;
+                        }
+                        string reqText = System.Text.Encoding.ASCII.GetString(headerBuf.ToArray());
+                        int reqBodyLen = 0;
+                        foreach (string hLine in reqText.Split("\r\n"))
+                        {
+                            if (hLine.StartsWith("Content-Length:", StringComparison.OrdinalIgnoreCase) &&
+                                int.TryParse(hLine["Content-Length:".Length..].Trim(), out int cl) && cl > 0)
+                            { reqBodyLen = cl; break; }
+                        }
+                        if (reqBodyLen > 0)
+                        {
+                            var drain = new byte[Math.Min(reqBodyLen, 4096)];
+                            int rem = reqBodyLen;
+                            while (rem > 0)
+                            {
+                                int dr = await ns.ReadAsync(drain, 0, Math.Min(rem, drain.Length), serverCts.Token);
+                                if (dr <= 0) break;
+                                rem -= dr;
+                            }
+                        }
+
+                        string firstLine = reqText.Split("\r\n")[0];
+                        bool hasAcceptGzip = reqText.Contains("Accept-Encoding:", StringComparison.OrdinalIgnoreCase);
+
+                        byte[] body;
+                        string statusLine = "HTTP/1.1 200 OK";
+                        string extraHeaders = "Content-Type: text/plain\r\n";
+
+                        if (firstLine.StartsWith("PROPFIND ", StringComparison.OrdinalIgnoreCase))
+                        {
+                            statusLine = "HTTP/1.1 207 Multi-Status";
+                            body = System.Text.Encoding.UTF8.GetBytes("<?xml version=\"1.0\" encoding=\"utf-8\"?><d:multistatus xmlns:d=\"DAV:\"><d:response><d:href>/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>");
+                            extraHeaders = "Content-Type: application/xml\r\n";
+                        }
+                        else if (firstLine.Contains("/site/f1.txt", StringComparison.Ordinal))
+                        {
+                            if (Interlocked.Increment(ref inFlightGets) >= 2) bothGetsArrived.TrySetResult(true);
+                            await releaseFirstGet.Task;
+                            body = hasAcceptGzip ? gzipBytes : plainBytes;
+                            if (hasAcceptGzip) extraHeaders += "Content-Encoding: gzip\r\n";
+                        }
+                        else if (firstLine.Contains("/site/f2.txt", StringComparison.Ordinal))
+                        {
+                            if (Interlocked.Increment(ref inFlightGets) >= 2) bothGetsArrived.TrySetResult(true);
+                            await releaseSecondGet.Task;
+                            body = hasAcceptGzip ? gzipBytes : plainBytes;
+                            if (hasAcceptGzip) extraHeaders += "Content-Encoding: gzip\r\n";
+                        }
+                        else
+                        {
+                            if (hasAcceptGzip) sawAcceptEncodingOnThirdGet = true;
+                            body = plainBytes;
+                        }
+
+                        string head = $"{statusLine}\r\n{extraHeaders}Content-Length: {body.Length}\r\nConnection: close\r\n\r\n";
+                        await ns.WriteAsync(System.Text.Encoding.ASCII.GetBytes(head), serverCts.Token);
+                        await ns.WriteAsync(body, serverCts.Token);
+                        await ns.FlushAsync(serverCts.Token);
+                        try { tcp.Client.Shutdown(System.Net.Sockets.SocketShutdown.Send); } catch { }
+                    }
+                }, serverCts.Token);
+            }
+        });
+
+        try
+        {
+            var events = new List<(long Epoch, bool InProgress)>();
+            var dec = new TransferCompressionDecision(true, true, TransferCompressionStatus.NegotiatedActive, "http-gzip/deflate", "test", 1.0, plainBytes.Length * 3L);
+            var tracker = new TransferCompressionRuntimeTracker(
+                dec, EncryptionOption.WebDavHttp, "Download", "webdav://inflight-dav",
+                uncompressedBaselineMBps: 20.0,
+                uncompressedBaselineBucket: FileSizeBucket.Small,
+                uncompressedBaselineWorkers: 2,
+                defaultBucket: FileSizeBucket.Small,
+                onCompressionModeTransitionChangedWithEpoch: (ep, prog) => events.Add((ep, prog)));
+
+            var conn = new FtpConnectionInfo("127.0.0.1", port, "", "", EncryptionOption.WebDavHttp);
+            await using var dav1 = new WebDavRemoteStorageClient(
+                conn, preferDownloadCompression: true,
+                onDownloadCompressionObservedDetailed: (enc, w, p, req) => tracker.ObserveWebDavDownloadTransfer(enc, w, p, req),
+                shouldAllowDownloadCompression: () => tracker.ShouldUseCompressionForNewConnection(),
+                onAppliedStandardSwitch: () => tracker.RecordAppliedStandardSwitch(),
+                tryBeginCompressedRequest: () => tracker.TryBeginWebDavCompressedRequest(),
+                onEndCompressedRequest: () => tracker.EndWebDavCompressedRequest());
+            await using var dav2 = new WebDavRemoteStorageClient(
+                conn, preferDownloadCompression: true,
+                onDownloadCompressionObservedDetailed: (enc, w, p, req) => tracker.ObserveWebDavDownloadTransfer(enc, w, p, req),
+                shouldAllowDownloadCompression: () => tracker.ShouldUseCompressionForNewConnection(),
+                onAppliedStandardSwitch: () => tracker.RecordAppliedStandardSwitch(),
+                tryBeginCompressedRequest: () => tracker.TryBeginWebDavCompressedRequest(),
+                onEndCompressedRequest: () => tracker.EndWebDavCompressedRequest());
+
+            await dav1.ConnectAsync(conn, null, CancellationToken.None);
+            await dav2.ConnectAsync(conn, null, CancellationToken.None);
+
+            // Seed one compressed observation so performance guard can trigger
+            tracker.ObserveWebDavDownloadTransfer("gzip", gzipBytes.Length, plainBytes.Length, compressionWasRequested: true);
+
+            string p1 = Path.Combine(_tempRoot, "v175_dav_f1.txt");
+            string p2 = Path.Combine(_tempRoot, "v175_dav_f2.txt");
+            string p3 = Path.Combine(_tempRoot, "v175_dav_f3.txt");
+
+            var t1 = dav1.DownloadFileCoreAsync(p1, "/site/f1.txt", plainBytes.Length, null, CancellationToken.None);
+            var t2 = dav2.DownloadFileCoreAsync(p2, "/site/f2.txt", plainBytes.Length, null, CancellationToken.None);
+
+            await bothGetsArrived.Task;
+            Assert.Equal(2, tracker.InFlightWebDavCompressedRequests);
+
+            // Trigger compression disable while BOTH compressed GETs are in-flight!
+            Assert.False(tracker.EvaluateMeasuredPerformance(5.0, 5.0, AutoTurboPhaseState.Optimized, out _, FileSizeBucket.Small, 2));
+            Assert.True(tracker.EvaluateMeasuredPerformance(10.0, 5.0, AutoTurboPhaseState.Optimized, out _, FileSizeBucket.Small, 2));
+            Assert.True(tracker.IsTransitioningCompression);
+            Assert.Single(events);
+            Assert.Equal((1L, true), events[0]);
+
+            // Release f1 -> 1 request still in-flight -> MUST STAY transitioning!
+            releaseFirstGet.TrySetResult(true);
+            await t1;
+            Assert.Equal(1, tracker.InFlightWebDavCompressedRequests);
+            Assert.True(tracker.IsTransitioningCompression);
+            Assert.Single(events);
+
+            // Release f2 -> 0 requests in-flight -> transition MUST complete now!
+            releaseSecondGet.TrySetResult(true);
+            await t2;
+            Assert.Equal(0, tracker.InFlightWebDavCompressedRequests);
+            Assert.False(tracker.IsTransitioningCompression);
+            Assert.Equal(2, events.Count);
+            Assert.Equal((2L, false), events[1]);
+
+            // 3rd GET on existing dav1 MUST use standard uncompressed GET without Accept-Encoding!
+            await dav1.DownloadFileCoreAsync(p3, "/site/f3.txt", plainBytes.Length, null, CancellationToken.None);
+            Assert.False(sawAcceptEncodingOnThirdGet);
+            Assert.Equal(1, tracker.AppliedStandardSwitchCount);
+            Assert.Equal(plainBytes, File.ReadAllBytes(p1));
+            Assert.Equal(plainBytes, File.ReadAllBytes(p2));
+            Assert.Equal(plainBytes, File.ReadAllBytes(p3));
+        }
+        finally
+        {
+            releaseFirstGet.TrySetResult(true);
+            releaseSecondGet.TrySetResult(true);
+            serverCts.Cancel();
+            try { listener.Stop(); } catch { }
+            try { await serverLoop; } catch { }
+        }
+    }
+
+    [Fact]
+    public void TransferCompressionRuntimeTracker_DynamicallyResolvesUncompressedBaselineAfterAutoTurboRampUp()
+    {
+        // P2-05 (v1.7.5):
+        // Transfer starts at 5 workers (no 5-worker uncompressed baseline exists),
+        // then Auto-Turbo ramps up to 12 workers where a 12-worker uncompressed baseline (25 MB/s) DOES exist in cache.
+        // EvaluateMeasuredPerformance at 12 workers MUST dynamically look up the 12-worker baseline and detect degradation!
+        var cache = new SiteCompressionCapabilityCache();
+        string site = "sftp://ramp-baseline:22|u";
+        cache.RecordMeasuredThroughput(site, EncryptionOption.Sftp, "Upload", FileSizeBucket.Large, compressionActive: false, measuredMBps: 25.0, measuredFilesPerSec: 12.0, workers: 12);
+
+        var dec = new TransferCompressionDecision(true, true, TransferCompressionStatus.NegotiatedActive, "zlib@openssh.com", "test", 0.9, 10 * 1024 * 1024);
+        // Constructor starts with NO baseline at initial 5 workers!
+        var tracker = new TransferCompressionRuntimeTracker(
+            dec, EncryptionOption.Sftp, "Upload", site, cache,
+            uncompressedBaselineMBps: null,
+            uncompressedBaselineBucket: FileSizeBucket.Large,
+            uncompressedBaselineWorkers: null,
+            defaultBucket: FileSizeBucket.Large);
+        tracker.ObserveSftpConnectionNegotiated(true, true, "zlib@openssh.com", workerId: 0);
+
+        // At 5 workers: no 5w baseline -> slow 14 MB/s does NOT trigger false disable
+        Assert.False(tracker.EvaluateMeasuredPerformance(5.0, 14.0, AutoTurboPhaseState.Optimized, out _, FileSizeBucket.Large, currentWorkers: 5));
+        Assert.Equal(0, tracker.ConsecutiveDegradationCount);
+
+        // Auto-Turbo ramps to 12 workers -> dynamic lookup finds 12w uncompressed baseline (25 MB/s) -> 2 consecutive windows @ 14 MB/s trigger disable!
+        Assert.False(tracker.EvaluateMeasuredPerformance(10.0, 14.0, AutoTurboPhaseState.Optimized, out _, FileSizeBucket.Large, currentWorkers: 12));
+        Assert.Equal(1, tracker.ConsecutiveDegradationCount);
+        Assert.True(tracker.EvaluateMeasuredPerformance(15.0, 14.0, AutoTurboPhaseState.Optimized, out string? reason, FileSizeBucket.Large, currentWorkers: 12));
+        Assert.Contains("12並列", reason ?? "");
+        Assert.False(tracker.ShouldUseCompressionForNewConnection());
+    }
+
+    [Fact]
+    public async Task ManagedWorkerPool_LearnsUncompressedSteadyBaselineEvenWhenBothAutoTurboAndAutoCompressionAreOff()
+    {
+        // P2-06 (v1.7.5):
+        // With BOTH Auto-Turbo OFF (controller == null) AND Auto-Compression OFF (EnableAutoCompression == false):
+        // 1) Zero compression is attempted.
+        // 2) Manual steady-window evaluation still runs and records pure uncompressed baseline into SiteCompressionCapabilityCache!
+        var cache = new SiteCompressionCapabilityCache();
+        string site = "sftp://both-off:22|u";
+        var decOff = TransferCompressionPolicy.EvaluateBatchCompression(false, EncryptionOption.Sftp, "Upload", Array.Empty<TransferJob>(), cache, site, targetWorkers: 6);
+        Assert.False(decOff.AttemptCompression);
+        Assert.Equal(TransferCompressionStatus.Disabled, decOff.Status);
+
+        var tracker = new TransferCompressionRuntimeTracker(decOff, EncryptionOption.Sftp, "Upload", site, cache, defaultBucket: FileSizeBucket.Large);
+        var ch = System.Threading.Channels.Channel.CreateUnbounded<int>();
+        for (int i = 0; i < 6; i++) ch.Writer.TryWrite(i);
+        ch.Writer.Complete();
+
+        var counters = new WorkerPoolRuntimeCounters();
+        int evalCount = 0;
+
+        await AutoTurboConcurrencyController.RunManagedWorkerPoolWithSlotAsync<int, object>(
+            jobReader: ch.Reader,
+            totalJobCount: 6,
+            fixedMaxWorkers: 6,
+            controller: null,
+            waitIfGloballyThrottledAsync: null,
+            connectWorkerAsync: (_, _, _) => Task.FromResult(new WorkerConnectResult<object>(WorkerConnectOutcomeKind.Succeeded, new object())),
+            disposeClientAsync: (_, _) => ValueTask.CompletedTask,
+            processJobAsync: (_, slot, _, _) => Task.FromResult(new WorkerJobResult<object>(slot.Current, CompletedForRampUp: true, IsAuthFatal: false)),
+            onAuthFatal: null,
+            onSecurityRejected: null,
+            onRampUp: null,
+            ct: CancellationToken.None,
+            initialStaggerMs: 0,
+            runtimeCounters: counters,
+            onEvaluateManualCompression: (manualLim, procW) =>
+            {
+                Interlocked.Increment(ref evalCount);
+                tracker.EvaluateMeasuredPerformance(
+                    elapsedSeconds: 5.0 + evalCount,
+                    measuredWindowMBps: 24.0,
+                    turboPhaseState: AutoTurboPhaseState.Manual,
+                    out _,
+                    currentBucket: FileSizeBucket.Large,
+                    currentWorkers: manualLim,
+                    windowWasSustained: true,
+                    measuredWindowFilesPerSec: 12.0,
+                    windowDurationSec: 5.0);
+            });
+
+        Assert.True(evalCount >= 1);
+        Assert.False(tracker.HasAnyCompressionApplied);
+        Assert.Equal(CompressionLearningState.PureUncompressed, tracker.LearningState);
+        Assert.True(tracker.RecordSteadyThroughputForLearning());
+        Assert.True(cache.TryGetComparableUncompressedBaseline(site, EncryptionOption.Sftp, "Upload", FileSizeBucket.Large, 6, out var learned));
+        Assert.Equal(24.0, learned.MBps);
+        Assert.Equal(6, learned.Workers);
+    }
 }
 
