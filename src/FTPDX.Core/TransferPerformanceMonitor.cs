@@ -1163,9 +1163,13 @@ public sealed class ThroughputAutoTurboOptimizer
                 return new AutoTurboSpeedDecision(AutoTurboSpeedAction.None, currentTargetWorkers, AutoTurboPhaseState.Measuring, 0, 0, null, null);
             }
 
-            double mbps = deltaBytes / (1024.0 * 1024.0) / dt;
-            double fps = deltaFiles / dt;
-            double score = ComputeCompositeScore(mbps, fps, dominantBucket);
+            double rawMbps = deltaBytes / (1024.0 * 1024.0) / dt;
+            double rawFps = deltaFiles / dt;
+            double rawScore = ComputeCompositeScore(rawMbps, rawFps, dominantBucket);
+
+            double mbps = rawMbps;
+            double fps = rawFps;
+            double score = rawScore;
 
             // 下方向探索中 (_isProbingDown) は、劣化前の古い移動平均ではなく「現在の新環境での純粋な速度」で比較する
             if (!_isProbingDown && _confirmedByWorkers.TryGetValue(currentTargetWorkers, out var prevSample) && prevSample.SizeBucket == dominantBucket)
@@ -1341,10 +1345,13 @@ public sealed class ThroughputAutoTurboOptimizer
             }
 
             // 2) 明確な速度低下（-10% 以上）
-            if (deltaRatio <= -_stepDownDropThreshold)
+            // v1.6.2: 最適化済み状態での急激な環境悪化が過去の移動平均で隠れないよう、現在ウィンドウ生値 (rawScore) の低下率も併用する
+            double rawDeltaRatio = _bestScore > 0.0001 ? (rawScore - _bestScore) / _bestScore : 0.0;
+            double effectiveDropRatio = _phaseState == AutoTurboPhaseState.Optimized ? Math.Min(deltaRatio, rawDeltaRatio) : deltaRatio;
+            if (effectiveDropRatio <= -_stepDownDropThreshold)
             {
                 _consecutiveDegradations++;
-                bool triggerStepDown = _consecutiveDegradations >= 2 || deltaRatio <= -(_stepDownDropThreshold * 1.5);
+                bool triggerStepDown = _consecutiveDegradations >= 2 || effectiveDropRatio <= -(_stepDownDropThreshold * 1.5);
                 if (triggerStepDown)
                 {
                     _consecutiveDegradations = 0;
@@ -1359,6 +1366,7 @@ public sealed class ThroughputAutoTurboOptimizer
                             $"[速度低下] {currentTargetWorkers}並列：{mbps:0.00} MB/s ({deltaPct:0.0}%) → [自動減速] {currentTargetWorkers} → {rollbackTo}並列（最適候補へ復帰）");
                     }
                     // 2b) P2-01 (v1.6.2): 最適化済み並列数（またはそれ以下）で環境悪化により速度低下 -> より少ない並列数を探索！
+                    // 劣化前の古い移動平均ではなく「現在の劣化環境での実測値 (rawScore/rawMbps)」を基準に低並列と公正比較する
                     if (currentTargetWorkers > 1)
                     {
                         int lowerTarget = ComputeLowerProbeStep(currentTargetWorkers);
@@ -1366,14 +1374,16 @@ public sealed class ThroughputAutoTurboOptimizer
                         {
                             _isProbingDown = true;
                             _preDownProbeWorkers = currentTargetWorkers;
-                            _preDownProbeScore = score;
-                            _preDownProbeMBps = mbps;
-                            _preDownProbeFilesPerSec = fps;
+                            _preDownProbeScore = rawScore;
+                            _preDownProbeMBps = rawMbps;
+                            _preDownProbeFilesPerSec = rawFps;
+                            _confirmedByWorkers[currentTargetWorkers] = new ConcurrencySample(currentTargetWorkers, rawMbps, rawFps, dominantBucket, 1);
                             _phaseState = AutoTurboPhaseState.BackingOff;
                             _lastChangeElapsedSec = elapsedSeconds;
+                            double dropLogPct = rawDeltaRatio * 100.0;
                             return new AutoTurboSpeedDecision(
-                                AutoTurboSpeedAction.ProbeDown, lowerTarget, _phaseState, mbps, fps, deltaPct,
-                                $"[環境変化・速度低下] {currentTargetWorkers}並列：{mbps:0.00} MB/s ({deltaPct:0.0}%) → [自動減速探索] {currentTargetWorkers} → {lowerTarget}並列");
+                                AutoTurboSpeedAction.ProbeDown, lowerTarget, _phaseState, rawMbps, rawFps, dropLogPct,
+                                $"[環境変化・速度低下] {currentTargetWorkers}並列：{rawMbps:0.00} MB/s ({dropLogPct:0.0}%) → [自動減速探索] {currentTargetWorkers} → {lowerTarget}並列");
                         }
                     }
                 }
