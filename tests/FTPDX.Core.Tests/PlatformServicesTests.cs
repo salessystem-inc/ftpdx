@@ -14947,7 +14947,7 @@ public sealed class PlatformServicesTests : IDisposable
         // P2-05 (v1.5.1):
         // 1) Fresh install defaults to SettingsVersion=5, DefaultWorkers=5, EnableAutoTurboConcurrency=true
         var fresh = new AppSettings();
-        Assert.Equal(5, fresh.SettingsVersion);
+        Assert.Equal(AppSettings.CurrentSettingsVersion, fresh.SettingsVersion);
         Assert.Equal(5, fresh.DefaultWorkers);
         Assert.True(fresh.EnableAutoTurboConcurrency);
 
@@ -14963,7 +14963,7 @@ public sealed class PlatformServicesTests : IDisposable
         }
         """;
         var migrated = AppSettingsManager.DeserializeWithMigration(legacyV14Json);
-        Assert.Equal(5, migrated.SettingsVersion);
+        Assert.Equal(AppSettings.CurrentSettingsVersion, migrated.SettingsVersion);
         Assert.Equal(3, migrated.DefaultWorkers);
         Assert.False(migrated.EnableAutoTurboConcurrency);
         Assert.Equal(240, migrated.BottomPanelHeight);
@@ -15989,7 +15989,7 @@ public sealed class PlatformServicesTests : IDisposable
         }
         """;
         var migDefault = AppSettingsManager.DeserializeWithMigration(v154UntouchedJson);
-        Assert.Equal(5, migDefault.SettingsVersion);
+        Assert.Equal(AppSettings.CurrentSettingsVersion, migDefault.SettingsVersion);
         Assert.True(migDefault.EnableAutoTurboConcurrency);
 
         const string explicitOffJson = """

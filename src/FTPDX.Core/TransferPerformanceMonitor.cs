@@ -1801,6 +1801,17 @@ public sealed class ThroughputAutoTurboOptimizer
         double rawFps = deltaFiles / dt;
         double rawScore = ComputeCompositeScore(rawMbps, rawFps, dominantBucket);
 
+        // v1.7.0: 最適化確定 (Optimized) 後の最低維持期間中は、小容量混在等の揺らぎによる再探索だけでなく、
+        // 確定済み並列数の移動平均キャッシュ汚染も防ぐ（サーバー制限による緊急安全減速は別途即時実行）
+        if (_phaseState == AutoTurboPhaseState.Optimized &&
+            !_isProbingDown &&
+            _minOptimizedHoldDuration > TimeSpan.Zero &&
+            _lastOptimizedLockedElapsedSec > 0 &&
+            (elapsedSeconds - _lastOptimizedLockedElapsedSec) < _minOptimizedHoldDuration.TotalSeconds)
+        {
+            return NoOpProposal(currentTargetWorkers, _phaseState, elapsedSeconds, windowConsumed: true, rawMbps, rawFps);
+        }
+
         double mbps = rawMbps;
         double fps = rawFps;
         double score = rawScore;
@@ -1945,16 +1956,6 @@ public sealed class ThroughputAutoTurboOptimizer
         }
 
         if (remainingPendingJobs < Math.Max(_minRemainingJobsToProbe, currentTargetWorkers * _queueTailLockMultiplier))
-        {
-            return NoOpProposal(currentTargetWorkers, _phaseState, elapsedSeconds, windowConsumed: true, mbps, fps);
-        }
-
-        // v1.7.0: 最適化確定 (Optimized) 後の最低維持期間中は、小容量混在等の揺らぎによる再探索・往復振動を抑止する
-        // （サーバー制限による緊急安全減速は NotifyServerThrottleOrSafetyBackoff 経由で常に即時実行される）
-        if (_phaseState == AutoTurboPhaseState.Optimized &&
-            _minOptimizedHoldDuration > TimeSpan.Zero &&
-            _lastOptimizedLockedElapsedSec > 0 &&
-            (elapsedSeconds - _lastOptimizedLockedElapsedSec) < _minOptimizedHoldDuration.TotalSeconds)
         {
             return NoOpProposal(currentTargetWorkers, _phaseState, elapsedSeconds, windowConsumed: true, mbps, fps);
         }
