@@ -343,6 +343,11 @@ internal static class UploadRecoveryJournal
         WriteIndented = true,
         Converters = { new JsonStringEnumConverter() }
     };
+    private static readonly JsonSerializerOptions WalJsonOpts = new()
+    {
+        WriteIndented = false,
+        Converters = { new JsonStringEnumConverter() }
+    };
     private static readonly ConcurrentDictionary<string, byte> ActiveInProcessIds = new(StringComparer.Ordinal);
 
     public static readonly string CurrentInstanceId = Guid.NewGuid().ToString("N");
@@ -431,7 +436,7 @@ internal static class UploadRecoveryJournal
 
     private static string ComputeWalRecordHash(UploadJournalWalRecord rec)
     {
-        string entryJson = rec.Entry != null ? JsonSerializer.Serialize(rec.Entry, JsonOpts) : "";
+        string entryJson = rec.Entry != null ? JsonSerializer.Serialize(rec.Entry, WalJsonOpts) : "";
         return ComputeSha256Hex($"{rec.PrevH}|{rec.G}|{rec.Seq}|{rec.Op}|{rec.Id}|{entryJson}");
     }
 
@@ -2127,7 +2132,7 @@ internal static class UploadRecoveryJournal
             UploadJournalWalRecord? rec;
             try
             {
-                rec = JsonSerializer.Deserialize<UploadJournalWalRecord>(rawLine, JsonOpts);
+                rec = JsonSerializer.Deserialize<UploadJournalWalRecord>(rawLine, WalJsonOpts);
             }
             catch (Exception ex)
             {
@@ -2263,7 +2268,7 @@ internal static class UploadRecoveryJournal
             PrevH = _walChainHash
         };
         rec.H = ComputeWalRecordHash(rec);
-        string line = JsonSerializer.Serialize(rec, JsonOpts) + "\n";
+        string line = JsonSerializer.Serialize(rec, WalJsonOpts) + "\n";
         byte[] bytes = new UTF8Encoding(false).GetBytes(line);
 
         string wp = WalPath;

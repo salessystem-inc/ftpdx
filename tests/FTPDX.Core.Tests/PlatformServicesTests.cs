@@ -21124,7 +21124,7 @@ public sealed class PlatformServicesTests : IDisposable
         Assert.Equal(AutoTurboSpeedAction.RampUp, dTo6.Action);
         Assert.Equal(6, dTo6.TargetWorkers);
 
-        var dMild = optUpload.EvaluateWindow(8.0, 1_530_000, 72, 6, 6, 32, false, 428, FileSizeBucket.Small);
+        var dMild = optUpload.EvaluateWindow(8.0, 2_230_000, 78, 6, 6, 32, false, 422, FileSizeBucket.Small);
         Assert.Equal(AutoTurboSpeedAction.LockOptimal, dMild.Action);
         Assert.Equal(6, dMild.TargetWorkers);
 

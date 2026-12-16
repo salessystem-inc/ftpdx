@@ -18944,13 +18944,11 @@ public class FtpTransferEngine : IAsyncDisposable
         if (toCreate.Count == 0) return;
 
         IRemoteStorageClient? mkdirClient = null;
-        bool borrowedFromPool = false;
         try
         {
             if (reusableClients != null && reusableClients.TryDequeue(out var existing) && existing.IsConnected)
             {
                 mkdirClient = existing;
-                borrowedFromPool = true;
             }
             else
             {
