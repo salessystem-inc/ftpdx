@@ -20485,7 +20485,8 @@ public sealed class PlatformServicesTests : IDisposable
         Assert.Equal(TimeSpan.FromMilliseconds(7), d.TotalLockWaitDuration);
         Assert.Equal(1024 * 1024, d.LogicalTransferredBytes);
         Assert.Equal(1024 * 1024, d.WireTransferredBytes);
-        Assert.True(d.MeasuredConnectRttMs is > 3.0 and < 3.5);
+        Assert.True(d.MeasuredConnectSetupMs is > 3.0 and < 3.5);
+        Assert.True(d.MeasuredProtocolRoundTripMs is > 3.8 and < 4.2);
         Assert.Equal(2, d.ProtocolCommands["STOR"].Count);
         Assert.Equal(TimeSpan.FromMilliseconds(30), d.ProtocolCommands["STOR"].TotalWaitDuration);
         Assert.Equal(1, d.ProtocolCommands["RNTO"].Count);
