@@ -227,14 +227,25 @@ public sealed record TransferDetailedDiagnostics(
     long LogicalTransferredBytes,
     long WireTransferredBytes,
     double? MeasuredConnectRttMs,
-    IReadOnlyDictionary<string, ProtocolCommandStat> ProtocolCommands)
+    IReadOnlyDictionary<string, ProtocolCommandStat> ProtocolCommands,
+    double? MeasuredConnectSetupMs = null,
+    double? MeasuredProtocolRoundTripMs = null,
+    bool WireTransferredBytesMeasured = false,
+    bool LockWaitDurationMeasured = false,
+    string CommandMeasurementKind = "LibraryApiOperations",
+    string MeasurementScope = "TransferWorkers")
 {
     public bool HasAnyMetrics =>
         ConnectionsEstablished > 0 ||
         ConnectionsReused > 0 ||
         TotalDiskIoDuration > TimeSpan.Zero ||
         TotalLockWaitDuration > TimeSpan.Zero ||
+        LockWaitDurationMeasured ||
+        WireTransferredBytesMeasured ||
         WireTransferredBytes > 0 ||
+        MeasuredConnectSetupMs.HasValue ||
+        MeasuredProtocolRoundTripMs.HasValue ||
+        MeasuredConnectRttMs.HasValue ||
         ProtocolCommands.Count > 0;
 }
 
@@ -405,16 +416,18 @@ public sealed record TransferPerformanceReport(
 
         if (DetailedDiagnostics is { HasAnyMetrics: true } diag)
         {
-            string rttText = diag.MeasuredConnectRttMs.HasValue ? $" / ConnectRTT={diag.MeasuredConnectRttMs.Value:0.0}ms" : "";
-            string wireText = diag.WireTransferredBytes > 0 ? $" / Wire={ThemePalette.FormatBytes(diag.WireTransferredBytes)}" : "";
-            sb.AppendLine($"詳細診断(累積)：Conn={diag.ConnectionsEstablished:N0} (Reuse={diag.ConnectionsReused:N0}){rttText} / DiskIO={diag.TotalDiskIoDuration.TotalSeconds:0.00}s / LockWait={diag.TotalLockWaitDuration.TotalSeconds:0.00}s{wireText}");
+            string setupText = diag.MeasuredConnectSetupMs.HasValue ? $" / ConnectSetup={diag.MeasuredConnectSetupMs.Value:0.0}ms" : "";
+            string rttText = diag.MeasuredProtocolRoundTripMs.HasValue ? $" / CmdRTT={diag.MeasuredProtocolRoundTripMs.Value:0.0}ms" : "";
+            string lockText = diag.LockWaitDurationMeasured ? $"{diag.TotalLockWaitDuration.TotalSeconds:0.000}s" : "未計測";
+            string wireText = diag.WireTransferredBytesMeasured ? ThemePalette.FormatBytes(diag.WireTransferredBytes) : "未計測";
+            sb.AppendLine($"詳細診断(累積/{diag.MeasurementScope})：Conn={diag.ConnectionsEstablished:N0} (Reuse={diag.ConnectionsReused:N0}){setupText}{rttText} / DiskIO={diag.TotalDiskIoDuration.TotalSeconds:0.000}s / LockWait={lockText} / Wire={wireText}");
             if (diag.ProtocolCommands.Count > 0)
             {
                 string cmdSummary = string.Join(", ", diag.ProtocolCommands.Values
                     .OrderByDescending(c => c.Count)
                     .Take(8)
                     .Select(c => $"{c.Command}={c.Count:N0}({c.TotalWaitDuration.TotalMilliseconds:0}ms)"));
-                sb.AppendLine($"コマンド統計：{cmdSummary}");
+                sb.AppendLine($"API操作統計({diag.CommandMeasurementKind})：{cmdSummary}");
             }
         }
 
@@ -499,14 +512,20 @@ public sealed record TransferPerformanceReport(
             compression = CompressionTelemetry?.ToJsonObject(),
             detailedDiagnostics = DetailedDiagnostics is { HasAnyMetrics: true } d ? new
             {
+                measurementScope = d.MeasurementScope,
+                commandMeasurementKind = d.CommandMeasurementKind,
                 connectionsEstablished = d.ConnectionsEstablished,
                 connectionsReused = d.ConnectionsReused,
                 totalDiskIoSeconds = Math.Round(d.TotalDiskIoDuration.TotalSeconds, 4),
-                totalLockWaitSeconds = Math.Round(d.TotalLockWaitDuration.TotalSeconds, 4),
+                lockWaitDurationMeasured = d.LockWaitDurationMeasured,
+                totalLockWaitSeconds = d.LockWaitDurationMeasured ? Math.Round(d.TotalLockWaitDuration.TotalSeconds, 4) : (double?)null,
                 logicalTransferredBytes = d.LogicalTransferredBytes,
-                wireTransferredBytes = d.WireTransferredBytes,
+                wireTransferredBytesMeasured = d.WireTransferredBytesMeasured,
+                wireTransferredBytes = d.WireTransferredBytesMeasured ? d.WireTransferredBytes : (long?)null,
+                measuredConnectSetupMs = d.MeasuredConnectSetupMs.HasValue ? Math.Round(d.MeasuredConnectSetupMs.Value, 2) : (double?)null,
+                measuredProtocolRoundTripMs = d.MeasuredProtocolRoundTripMs.HasValue ? Math.Round(d.MeasuredProtocolRoundTripMs.Value, 2) : (double?)null,
                 measuredConnectRttMs = d.MeasuredConnectRttMs.HasValue ? Math.Round(d.MeasuredConnectRttMs.Value, 2) : (double?)null,
-                protocolCommands = d.ProtocolCommands.ToDictionary(
+                apiOperationCalls = d.ProtocolCommands.ToDictionary(
                     kv => kv.Key,
                     kv => new { count = kv.Value.Count, totalWaitMs = Math.Round(kv.Value.TotalWaitDuration.TotalMilliseconds, 2) })
             } : null
@@ -666,8 +685,12 @@ public sealed class TransferPerformanceMonitor
     private int _connectionsReused;
     private long _totalDiskIoTicks;
     private long _totalLockWaitTicks;
+    private int _lockWaitMeasured;
     private long _wireTransferredBytes;
-    private double? _measuredConnectRttMs;
+    private int _wireBytesMeasured;
+    private double? _measuredConnectSetupMs;
+    private double? _measuredProtocolRoundTripMs;
+    private string _diagnosticScope = "TransferWorkers";
     private readonly ConcurrentDictionary<string, long[]> _protocolCommandStats = new(StringComparer.OrdinalIgnoreCase);
 
     public TransferPerformanceMonitor(
@@ -974,23 +997,53 @@ public sealed class TransferPerformanceMonitor
         }
     }
 
+    public void SetDiagnosticScope(string scope)
+    {
+        if (string.IsNullOrWhiteSpace(scope)) return;
+        lock (_sync) _diagnosticScope = scope.Trim();
+    }
+
+    public void RecordConnectSetupDuration(TimeSpan connectSetupDuration)
+    {
+        if (connectSetupDuration < TimeSpan.Zero) return;
+        double ms = connectSetupDuration.TotalMilliseconds;
+        lock (_sync)
+        {
+            if (!_measuredConnectSetupMs.HasValue || ms < _measuredConnectSetupMs.Value)
+            {
+                _measuredConnectSetupMs = ms;
+            }
+        }
+    }
+
+    public void RecordProtocolRoundTrip(TimeSpan roundTripDuration)
+    {
+        if (roundTripDuration < TimeSpan.Zero) return;
+        double ms = roundTripDuration.TotalMilliseconds;
+        lock (_sync)
+        {
+            if (!_measuredProtocolRoundTripMs.HasValue || ms < _measuredProtocolRoundTripMs.Value)
+            {
+                _measuredProtocolRoundTripMs = ms;
+            }
+        }
+    }
+
     public void RecordConnectionEstablished(TimeSpan? connectDuration = null)
     {
         Interlocked.Increment(ref _connectionsEstablished);
         if (connectDuration.HasValue && connectDuration.Value >= TimeSpan.Zero)
         {
-            double ms = connectDuration.Value.TotalMilliseconds;
-            lock (_sync)
-            {
-                if (!_measuredConnectRttMs.HasValue || ms < _measuredConnectRttMs.Value)
-                {
-                    _measuredConnectRttMs = ms;
-                }
-            }
+            RecordConnectSetupDuration(connectDuration.Value);
         }
     }
 
-    public void RecordConnectionReused() => Interlocked.Increment(ref _connectionsReused);
+    public void RecordConnectionReused(TimeSpan? inheritedConnectSetup = null, TimeSpan? inheritedProtocolRtt = null)
+    {
+        Interlocked.Increment(ref _connectionsReused);
+        if (inheritedConnectSetup.HasValue) RecordConnectSetupDuration(inheritedConnectSetup.Value);
+        if (inheritedProtocolRtt.HasValue) RecordProtocolRoundTrip(inheritedProtocolRtt.Value);
+    }
 
     public void RecordDiskIoDuration(TimeSpan duration)
     {
@@ -999,11 +1052,15 @@ public sealed class TransferPerformanceMonitor
 
     public void RecordLockWaitDuration(TimeSpan duration)
     {
+        if (duration < TimeSpan.Zero) return;
+        Volatile.Write(ref _lockWaitMeasured, 1);
         if (duration > TimeSpan.Zero) Interlocked.Add(ref _totalLockWaitTicks, duration.Ticks);
     }
 
     public void RecordWireBytesTransferred(long wireBytes)
     {
+        if (wireBytes < 0) return;
+        Volatile.Write(ref _wireBytesMeasured, 1);
         if (wireBytes > 0) Interlocked.Add(ref _wireTransferredBytes, wireBytes);
     }
 
@@ -1017,9 +1074,15 @@ public sealed class TransferPerformanceMonitor
         {
             Interlocked.Add(ref pair[1], waitDuration.Ticks);
         }
+        if (waitDuration >= TimeSpan.Zero && key is "EXIST" or "VERIFY" or "MKD" or "RNTO" or "LIST" or "NOOP")
+        {
+            RecordProtocolRoundTrip(waitDuration);
+        }
     }
 
-    public double? MeasuredConnectRttMs { get { lock (_sync) return _measuredConnectRttMs; } }
+    public double? MeasuredConnectSetupMs { get { lock (_sync) return _measuredConnectSetupMs; } }
+    public double? MeasuredProtocolRoundTripMs { get { lock (_sync) return _measuredProtocolRoundTripMs; } }
+    public double? MeasuredConnectRttMs { get { lock (_sync) return _measuredProtocolRoundTripMs ?? _measuredConnectSetupMs; } }
 
     public TransferDetailedDiagnostics SnapshotDetailedDiagnostics(long? logicalBytesOverride = null)
     {
@@ -1033,10 +1096,19 @@ public sealed class TransferPerformanceMonitor
                 cmds[kv.Key] = new ProtocolCommandStat(kv.Key, cnt, TimeSpan.FromTicks(Math.Max(0, ticks)));
             }
         }
-        double? rtt;
-        lock (_sync) rtt = _measuredConnectRttMs;
+        double? setupMs;
+        double? rttMs;
+        string scope;
+        lock (_sync)
+        {
+            setupMs = _measuredConnectSetupMs;
+            rttMs = _measuredProtocolRoundTripMs;
+            scope = _diagnosticScope;
+        }
         long logical = logicalBytesOverride ?? Interlocked.Read(ref _transferredBytes);
-        long wire = Interlocked.Read(ref _wireTransferredBytes);
+        bool wireMeasured = Volatile.Read(ref _wireBytesMeasured) != 0;
+        bool lockMeasured = Volatile.Read(ref _lockWaitMeasured) != 0;
+        long wire = wireMeasured ? Interlocked.Read(ref _wireTransferredBytes) : 0;
         return new TransferDetailedDiagnostics(
             ConnectionsEstablished: Volatile.Read(ref _connectionsEstablished),
             ConnectionsReused: Volatile.Read(ref _connectionsReused),
@@ -1044,8 +1116,14 @@ public sealed class TransferPerformanceMonitor
             TotalLockWaitDuration: TimeSpan.FromTicks(Math.Max(0, Interlocked.Read(ref _totalLockWaitTicks))),
             LogicalTransferredBytes: logical,
             WireTransferredBytes: wire,
-            MeasuredConnectRttMs: rtt,
-            ProtocolCommands: cmds);
+            MeasuredConnectRttMs: rttMs ?? setupMs,
+            ProtocolCommands: cmds,
+            MeasuredConnectSetupMs: setupMs,
+            MeasuredProtocolRoundTripMs: rttMs,
+            WireTransferredBytesMeasured: wireMeasured,
+            LockWaitDurationMeasured: lockMeasured,
+            CommandMeasurementKind: "LibraryApiOperations",
+            MeasurementScope: scope);
     }
 
     private void UpdatePeakActiveWorkersAtomic(int safe)
@@ -1903,7 +1981,8 @@ public sealed class ThroughputAutoTurboOptimizer
     private readonly TimeSpan _minOptimizedHoldDuration;
     private readonly int _consecutiveDropsRequiredFromOptimized;
     private readonly int _queueTailLockMultiplier;
-    private double? _observedConnectRttMs;
+    private double? _observedConnectSetupMs;
+    private double? _observedProtocolRoundTripMs;
 
     private AutoTurboPhaseState _phaseState = AutoTurboPhaseState.Measuring;
     private double _lastSampleElapsedSec;
@@ -1993,20 +2072,43 @@ public sealed class ThroughputAutoTurboOptimizer
     public long SafetyEpoch { get { lock (_sync) return _lastAppliedSafetyEpoch; } }
 
     /// <summary>
-    /// v1.8.0: 接続確立 RTT (ms) を登録し、ループバック・超低遅延 LAN 環境で小容量大量ファイル転送時の
-    /// 過剰並列探索（管理オーバーヘッド増）を抑制して最適な低〜中並列へ早期収束させる。
+    /// v1.8.2 (P2-02): 接続セットアップ全体時間（TCP＋認証＋TLS＋初期化）をネットワーク RTT とは分離して記録する。
     /// </summary>
-    public void ObserveConnectLatencyMs(double rttMs)
+    public void ObserveConnectSetupMs(double setupMs)
+    {
+        if (setupMs < 0) return;
+        lock (_sync)
+        {
+            if (!_observedConnectSetupMs.HasValue || setupMs < _observedConnectSetupMs.Value)
+            {
+                _observedConnectSetupMs = setupMs;
+            }
+        }
+    }
+
+    /// <summary>
+    /// v1.8.2 (P2-02): 確立済み接続上の軽量コマンド往復時間 (ms) を登録し、
+    /// ループバック・超低遅延 LAN 環境で小容量ファイル大量転送時の過剰並列探索を抑制する。
+    /// </summary>
+    public void ObserveProtocolRoundTripMs(double rttMs)
     {
         if (rttMs < 0) return;
         lock (_sync)
         {
-            if (!_observedConnectRttMs.HasValue || rttMs < _observedConnectRttMs.Value)
+            if (!_observedProtocolRoundTripMs.HasValue || rttMs < _observedProtocolRoundTripMs.Value)
             {
-                _observedConnectRttMs = rttMs;
+                _observedProtocolRoundTripMs = rttMs;
             }
         }
     }
+
+    public double? ObservedConnectSetupMs { get { lock (_sync) return _observedConnectSetupMs; } }
+    public double? ObservedProtocolRoundTripMs { get { lock (_sync) return _observedProtocolRoundTripMs; } }
+
+    /// <summary>
+    /// v1.8.0 互換ラッパー（プロトコル往復時間として記録）。
+    /// </summary>
+    public void ObserveConnectLatencyMs(double rttMs) => ObserveProtocolRoundTripMs(rttMs);
     public bool IsCompressionTransitionInProgress { get { lock (_sync) return _compressionTransitionInProgress; } }
 
     public bool IsInStabilizationDelay(double currentElapsedSec)
@@ -2228,16 +2330,24 @@ public sealed class ThroughputAutoTurboOptimizer
         }
     }
 
-    private int ComputeNextStepSize(int currentWorkers, int ceiling, FileSizeBucket? bucket = null)
+    private int ComputeNextStepSize(int currentWorkers, int ceiling, FileSizeBucket? bucket = null, bool strongSustainedImprovement = false)
     {
-        // v1.8.0: 極低遅延環境 (RTT <= 15ms) の小容量ファイル大量転送では過剰並列が管理コスト増を招くため、
-        // ステップ幅を穏やかにし、8並列超過の無用な探索を抑えて低並列側へ素早く収束させる
-        if (_observedConnectRttMs is <= 15.0 && bucket == FileSizeBucket.Small && !_learnedOptimalHint.HasValue)
+        // v1.8.2 (P2-02): 接続セットアップ時間ではなく実測プロトコル往復時間 (<= 15ms) で低遅延判定する。
+        // 小容量ファイル転送では穏やかな +1/+2 ステップで管理コスト増を抑えつつ、
+        // 8並列到達後も実測性能が明確に継続改善 (strongSustainedImprovement) している場合は +1 並列ずつ再評価を許可する。
+        if (_observedProtocolRoundTripMs is <= 15.0 && bucket == FileSizeBucket.Small && !_learnedOptimalHint.HasValue)
         {
-            int lowLatCap = Math.Min(ceiling, 8);
-            if (currentWorkers >= lowLatCap) return currentWorkers;
-            int gentleStep = currentWorkers < 4 ? 2 : 1;
-            return Math.Min(lowLatCap, currentWorkers + gentleStep);
+            int softLowLatCap = Math.Min(ceiling, 8);
+            if (currentWorkers < softLowLatCap)
+            {
+                int gentleStep = currentWorkers < 4 ? 2 : 1;
+                return Math.Min(softLowLatCap, currentWorkers + gentleStep);
+            }
+            if (strongSustainedImprovement && currentWorkers < ceiling)
+            {
+                return Math.Min(ceiling, currentWorkers + 1);
+            }
+            return currentWorkers;
         }
         if (_learnedOptimalHint.HasValue)
         {
@@ -2739,7 +2849,8 @@ public sealed class ThroughputAutoTurboOptimizer
         {
             if (currentTargetWorkers < effectiveSafetyCeiling)
             {
-                int nextUp = ComputeNextStepSize(currentTargetWorkers, effectiveSafetyCeiling, dominantBucket);
+                bool strongSustained = deltaRatio >= Math.Max(_rampUpImproveThreshold * 1.5, 0.12);
+                int nextUp = ComputeNextStepSize(currentTargetWorkers, effectiveSafetyCeiling, dominantBucket, strongSustainedImprovement: strongSustained);
                 if (nextUp > currentTargetWorkers)
                 {
                     return AttachCandidateSample(new ThroughputAdjustmentProposal(

@@ -1855,55 +1855,76 @@ internal static class DownloadPathOwnershipMap
     private static bool _batchSidecarDirty;
     private static string? _batchDirtyMapPath;
     private const int BatchFlushIntervalRecords = 64;
+    private static readonly AsyncLocal<Action<TimeSpan>?> CurrentLockWaitObserver = new();
+
+    internal static Action<string>? BatchFlushFailureHookForTest { get; set; }
+    internal static bool HasPendingUnflushedBatchWal => _batchUnflushedWalRecords > 0 || _batchSidecarDirty;
+    internal static int PendingUnflushedWalRecordCount => _batchUnflushedWalRecords;
 
     private sealed class BatchCommitScopeHandle : IDisposable
     {
+        private readonly Action<TimeSpan>? _prevObserver;
         private int _disposed;
+        public BatchCommitScopeHandle(Action<TimeSpan>? prevObserver) => _prevObserver = prevObserver;
         public void Dispose()
         {
             if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
-            EndBatchCommitScopeStrict();
+            try { EndBatchCommitScopeStrict(); }
+            finally { CurrentLockWaitObserver.Value = _prevObserver; }
         }
     }
 
-    public static IDisposable BeginBatchCommitScope()
+    public static IDisposable BeginBatchCommitScope(Action<TimeSpan>? onLockWaitMeasured = null)
     {
-        ExecuteWithLockStrict(() =>
+        var prevObs = CurrentLockWaitObserver.Value;
+        if (onLockWaitMeasured != null) CurrentLockWaitObserver.Value = onLockWaitMeasured;
+        try
         {
-            _batchCommitScopeDepth++;
-            return true;
-        });
-        return new BatchCommitScopeHandle();
+            ExecuteWithLockStrict(() =>
+            {
+                _batchCommitScopeDepth++;
+                return true;
+            });
+            return new BatchCommitScopeHandle(prevObs);
+        }
+        catch
+        {
+            CurrentLockWaitObserver.Value = prevObs;
+            throw;
+        }
     }
 
     /// <summary>
-    /// v1.8.1: クロスプロセス排他ロック内で未 fsync WAL を安全に永続フラッシュし、
-    /// 別プロセスが進めた世代／シーケンスを絶対に巻き戻さない条件で .gen サイドカーを同期する。
-    /// ハンドルをロック外へ持ち越さないため、別プロセスとの共有違反は一切発生しない。
+    /// v1.8.2 (P2-03): クロスプロセス排他ロック内で未 fsync WAL のディスク永続化 (Flush(true)) と
+    /// .gen サイドカー同期を実行する。
+    /// ・永続フラッシュおよびサイドカー更新がすべて完了した後にのみ未確定フラグを解除する（失敗時は未確定状態を保持）。
+    /// ・一括永続化中の通常レコードは OS ページキャッシュ書込（プロセス異常終了時は OS が保持、電源断時は直近の
+    ///   64レコード毎またはバッチ終了時 Flush(true) までがディスク永続化保証境界）。
     /// </summary>
     private static void FlushBatchCommitStateUnlocked(bool syncBeforeSidecar = true)
     {
         bool hadDirty = _batchUnflushedWalRecords > 0 || _batchSidecarDirty;
-        string? dirtyPath = _batchDirtyMapPath;
-        _batchUnflushedWalRecords = 0;
-        _batchSidecarDirty = false;
-        _batchDirtyMapPath = null;
         if (!hadDirty) return;
+
+        string? dirtyPath = _batchDirtyMapPath;
         if (!string.IsNullOrEmpty(dirtyPath) && !string.Equals(dirtyPath, MapFilePath, StringComparison.OrdinalIgnoreCase))
         {
+            _batchUnflushedWalRecords = 0;
+            _batchSidecarDirty = false;
+            _batchDirtyMapPath = null;
             return;
         }
 
         string wal = WalFilePath;
         if (File.Exists(wal))
         {
+            BatchFlushFailureHookForTest?.Invoke("wal_flush");
             using var fs = new FileStream(wal, FileMode.Open, FileAccess.Write, FileShare.Read, 4096, FileOptions.None);
             fs.Flush(flushToDisk: true);
         }
 
         if (syncBeforeSidecar)
         {
-            // 別プロセスによる更新があれば先に最新状態へ同期し、世代／LatestSeq 逆行を構造的に防止する
             EnsureSyncedIndexUnlocked(forMutation: false);
         }
 
@@ -1915,12 +1936,26 @@ internal static class DownloadPathOwnershipMap
             (_cachedGeneration > liveSidecar.Generation);
         if (shouldAdvanceSidecar && _cachedIndex != null && string.Equals(_cachedMapPath, MapFilePath, StringComparison.OrdinalIgnoreCase))
         {
+            BatchFlushFailureHookForTest?.Invoke("sidecar_write");
             var walStat = StatFileStrict(wal);
             _cachedWalExists = walStat.Exists;
             _cachedWalLength = walStat.Length;
             _cachedWalWriteTicks = walStat.WriteTicks;
             WriteGenSidecarStrictUnlocked(_cachedGeneration, _cachedBaseSeq, _cachedCurrentSeq, hasWal: _cachedWalLineCount > 0);
         }
+
+        _batchUnflushedWalRecords = 0;
+        _batchSidecarDirty = false;
+        _batchDirtyMapPath = null;
+    }
+
+    public static void FlushPendingBatchCommitStrict()
+    {
+        ExecuteWithLockStrict(() =>
+        {
+            FlushBatchCommitStateUnlocked(syncBeforeSidecar: true);
+            return true;
+        });
     }
 
     private static void EndBatchCommitScopeStrict()
@@ -1967,11 +2002,14 @@ internal static class DownloadPathOwnershipMap
 
     internal static void ResetDiskLoadCount() => ResetMetrics();
 
-    internal static void InvalidateInMemoryCache()
+    internal static void InvalidateInMemoryCache(bool clearPendingBatchState = true)
     {
-        _batchUnflushedWalRecords = 0;
-        _batchSidecarDirty = false;
-        _batchDirtyMapPath = null;
+        if (clearPendingBatchState)
+        {
+            _batchUnflushedWalRecords = 0;
+            _batchSidecarDirty = false;
+            _batchDirtyMapPath = null;
+        }
         _cachedIndex = null;
         _cachedMapPath = null;
         _cachedBaseExists = false;
@@ -2443,7 +2481,7 @@ internal static class DownloadPathOwnershipMap
         }
         catch (Exception ex)
         {
-            InvalidateInMemoryCache();
+            InvalidateInMemoryCache(clearPendingBatchState: false);
             throw new NonRetryableTransferException(
                 SafeUploadOutcome.RecoveryRequired,
                 $"ダウンロード所有権世代ファイル({genPath})の保存に失敗しました: {ex.Message}",
@@ -2458,12 +2496,28 @@ internal static class DownloadPathOwnershipMap
     {
         string mutexName = GetMutexName();
         TimeSpan waitTimeout = LockTimeoutOverride ?? TimeSpan.FromSeconds(10);
+        var observer = CurrentLockWaitObserver.Value;
+        if (observer == null)
+        {
+            return PlatformServices.CrossProcessLock.ExecuteWithLock(
+                mutexName,
+                BaseDirPath,
+                waitTimeout,
+                $"ダウンロード所有権マップのプロセス間ロックを {waitTimeout.TotalSeconds:0.#} 秒以内に取得できませんでした（既存ファイル保護のため上書きを中止しました）。",
+                action);
+        }
+        var waitSw = Stopwatch.StartNew();
         return PlatformServices.CrossProcessLock.ExecuteWithLock(
             mutexName,
             BaseDirPath,
             waitTimeout,
             $"ダウンロード所有権マップのプロセス間ロックを {waitTimeout.TotalSeconds:0.#} 秒以内に取得できませんでした（既存ファイル保護のため上書きを中止しました）。",
-            action);
+            () =>
+            {
+                waitSw.Stop();
+                observer(waitSw.Elapsed);
+                return action();
+            });
     }
 
     /// <summary>
@@ -4084,7 +4138,7 @@ internal static class DownloadPathOwnershipMap
         }
         catch (Exception ex)
         {
-            InvalidateInMemoryCache();
+            InvalidateInMemoryCache(clearPendingBatchState: false);
             throw new NonRetryableTransferException(
                 SafeUploadOutcome.RecoveryRequired,
                 $"ダウンロード所有権WAL({wal})の保存に失敗しました（既存ファイル保護のため操作を中止します）: {ex.Message}",
@@ -13339,7 +13393,7 @@ public class FtpTransferEngine : IAsyncDisposable
                 bool safeForMlst550FastPath = parentDirGuaranteedAccessible && mlstConfirmedWorking && !remotePath.Contains(' ');
                 if (safeForMlst550FastPath &&
                     FindFtpCommandException(ex) is { CompletionCode: "550" } ftp550 &&
-                    !IsPermissionDeniedFtpMessage(ftp550.Message))
+                    IsExplicitPositiveFtpNotFoundMessage(ftp550.Message))
                 {
                     return RemoteFileExistence.NotFound;
                 }
@@ -13492,7 +13546,32 @@ public class FtpTransferEngine : IAsyncDisposable
                message.Contains("denied", StringComparison.OrdinalIgnoreCase) ||
                message.Contains("not allowed", StringComparison.OrdinalIgnoreCase) ||
                message.Contains("forbidden", StringComparison.OrdinalIgnoreCase) ||
-               message.Contains("access is denied", StringComparison.OrdinalIgnoreCase);
+               message.Contains("access is denied", StringComparison.OrdinalIgnoreCase) ||
+               message.Contains("unauthorized", StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// P1-01 (v1.8.2): RFC 959 における FTP 550 は「不存在」だけでなく「アクセス不能・権限不足・ロック等」も含むため、
+    /// 権限エラー語の不在を根拠にせず、サーバー応答が明確かつ肯定的に「対象が存在しない」旨を示している場合のみ true を返す。
+    /// 曖昧な 550（例: "File unavailable", "Action not taken", "Failed", 空文字, 不明な文言）は false として厳格確認へフォールバックする。
+    /// </summary>
+    internal static bool IsExplicitPositiveFtpNotFoundMessage(string? message)
+    {
+        if (string.IsNullOrWhiteSpace(message)) return false;
+        if (IsPermissionDeniedFtpMessage(message)) return false;
+        if (message.Contains("command not found", StringComparison.OrdinalIgnoreCase)) return false;
+        return message.Contains("no such file", StringComparison.OrdinalIgnoreCase) ||
+               message.Contains("no such directory", StringComparison.OrdinalIgnoreCase) ||
+               message.Contains("no such object", StringComparison.OrdinalIgnoreCase) ||
+               message.Contains("file not found", StringComparison.OrdinalIgnoreCase) ||
+               message.Contains("path not found", StringComparison.OrdinalIgnoreCase) ||
+               message.Contains("does not exist", StringComparison.OrdinalIgnoreCase) ||
+               message.Contains("doesn't exist", StringComparison.OrdinalIgnoreCase) ||
+               message.Contains("cannot find", StringComparison.OrdinalIgnoreCase) ||
+               message.Contains("can't find", StringComparison.OrdinalIgnoreCase) ||
+               message.Contains("could not find", StringComparison.OrdinalIgnoreCase) ||
+               message.Contains("non-existent", StringComparison.OrdinalIgnoreCase) ||
+               message.Contains("nonexistent", StringComparison.OrdinalIgnoreCase);
     }
 
     internal static Task<RemoteFileExistence> CheckRemoteFileExistsThreeStateFtpAsync(
@@ -13524,7 +13603,7 @@ public class FtpTransferEngine : IAsyncDisposable
                 {
                     var lr = client.LastReply;
                     return string.Equals((lr.Code ?? "").Trim(), "550", StringComparison.Ordinal) &&
-                           !IsPermissionDeniedFtpMessage(lr.Message);
+                           IsExplicitPositiveFtpNotFoundMessage(lr.Message);
                 }
                 catch { return false; }
             },
@@ -14653,6 +14732,7 @@ public class FtpTransferEngine : IAsyncDisposable
             backupEnabled: true,
             totalJobs: total,
             initialWorkers: backupTurbo?.CurrentLimit ?? fixedBackupWorkers);
+        backupPerfMonitor.SetDiagnosticScope("BackupWorkers+Reconnect");
         int initialBackupWorkers = backupTurbo?.CurrentLimit ?? fixedBackupWorkers;
         var backupCompDecision = TransferCompressionPolicy.EvaluateBatchCompression(
             EnableAutoCompression, connInfoSnapshot.Encryption, "Backup", uploadJobs, _siteCompressionCache, backupSiteKey, targetWorkers: initialBackupWorkers);
@@ -14780,10 +14860,27 @@ public class FtpTransferEngine : IAsyncDisposable
                 shouldPreferCompression: () => backupCompTracker.ShouldUseCompressionForNewConnection() && connInfoSnapshot.Encryption.IsSftp(),
                 shouldPreferDownloadCompression: () => backupCompTracker.ShouldUseCompressionForNewConnection() && connInfoSnapshot.Encryption.IsWebDav(),
                 onCompressionFallback: reason => backupCompTracker.RecordFallback(reason, workerIdx),
-                onDownloadCompressionObservedDetailed: (enc, wireB, plainB, reqComp) => backupCompTracker.ObserveWebDavDownloadTransfer(enc, wireB, plainB, reqComp),
+                onDownloadCompressionObservedDetailed: (enc, wireB, plainB, reqComp) =>
+                {
+                    if (wireB >= 0) backupPerfMonitor.RecordWireBytesTransferred(wireB);
+                    backupCompTracker.ObserveWebDavDownloadTransfer(enc, wireB, plainB, reqComp);
+                },
                 onAppliedStandardSwitch: () => backupCompTracker.RecordAppliedStandardSwitch(workerIdx),
                 onConnectedClient: (cli, requestedComp, wIdx, attemptId) =>
                 {
+                    cli.AttachCommandDiagnosticObserver((cmd, dur) =>
+                    {
+                        backupPerfMonitor.RecordProtocolCommand(cmd, dur);
+                        if (dur >= TimeSpan.Zero && cmd is "EXIST" or "VERIFY" or "MKD" or "RNTO" or "LIST" or "NOOP")
+                        {
+                            backupThroughputOptimizer?.ObserveProtocolRoundTripMs(dur.TotalMilliseconds);
+                        }
+                    });
+                    backupPerfMonitor.RecordConnectionEstablished(cli.LastConnectSetupDuration);
+                    if (cli.LastConnectSetupDuration.HasValue)
+                    {
+                        backupThroughputOptimizer?.ObserveConnectSetupMs(cli.LastConnectSetupDuration.Value.TotalMilliseconds);
+                    }
                     if (connInfoSnapshot.Encryption.IsSftp())
                     {
                         backupCompTracker.ObserveSftpConnectionNegotiated(requestedComp, cli.IsCompressionActive, cli.NegotiatedCompressionAlgorithm, wIdx, attemptId);
@@ -14969,13 +15066,29 @@ public class FtpTransferEngine : IAsyncDisposable
                                     preferCompression: reqBkSftpComp,
                                     preferDownloadCompression: useBkDavComp,
                                     onCompressionFallback: reason => backupCompTracker.RecordFallback(reason, workerIdx, bkAttemptId),
-                                    onDownloadCompressionObservedDetailed: (enc, wireB, plainB, reqComp) => backupCompTracker.ObserveWebDavDownloadTransfer(enc, wireB, plainB, reqComp),
+                                    onDownloadCompressionObservedDetailed: (enc, wireB, plainB, reqComp) =>
+                                    {
+                                        if (wireB >= 0) backupPerfMonitor.RecordWireBytesTransferred(wireB);
+                                        backupCompTracker.ObserveWebDavDownloadTransfer(enc, wireB, plainB, reqComp);
+                                    },
                                     shouldAllowDownloadCompression: () => backupCompTracker.ShouldUseCompressionForNewConnection() && connInfoSnapshot.Encryption.IsWebDav(),
                                     onAppliedStandardSwitch: () => backupCompTracker.RecordAppliedStandardSwitch(workerIdx),
                                     tryBeginWebDavCompressedRequest: () => connInfoSnapshot.Encryption.IsWebDav() && backupCompTracker.TryBeginWebDavCompressedRequest(),
                                     onEndWebDavCompressedRequest: () => backupCompTracker.EndWebDavCompressedRequest());
+                                fresh.AttachCommandDiagnosticObserver((cmd, dur) =>
+                                {
+                                    backupPerfMonitor.RecordProtocolCommand(cmd, dur);
+                                    if (dur >= TimeSpan.Zero && cmd is "EXIST" or "VERIFY" or "MKD" or "RNTO" or "LIST" or "NOOP")
+                                    {
+                                        backupThroughputOptimizer?.ObserveProtocolRoundTripMs(dur.TotalMilliseconds);
+                                    }
+                                });
                                 await clientSlot.ReplaceAsync(fresh);
+                                var bkReconSw = Stopwatch.StartNew();
                                 await ConnectClientAsync(fresh, connInfoSnapshot, profileSnapshot, token, lockedEnc, log: log);
+                                bkReconSw.Stop();
+                                backupPerfMonitor.RecordConnectionEstablished(bkReconSw.Elapsed);
+                                backupThroughputOptimizer?.ObserveConnectSetupMs(bkReconSw.Elapsed.TotalMilliseconds);
                                 if (connInfoSnapshot.Encryption.IsSftp())
                                 {
                                     backupCompTracker.ObserveSftpConnectionNegotiated(reqBkSftpComp, fresh.IsCompressionActive, fresh.NegotiatedCompressionAlgorithm, workerIdx, bkAttemptId);
@@ -15057,6 +15170,12 @@ public class FtpTransferEngine : IAsyncDisposable
                             if (remBkBytes > 0) Interlocked.Add(ref totalBytes, remBkBytes);
                             Interlocked.Increment(ref backedUpCount);
                             backupPerfMonitor.RecordFileCompleted(backedBytes, alreadyRep);
+                            if (!connInfoSnapshot.Encryption.IsWebDav() &&
+                                !(connInfoSnapshot.Encryption.IsSftp() && clientSlot.Current?.IsCompressionActive == true) &&
+                                backedBytes >= 0)
+                            {
+                                backupPerfMonitor.RecordWireBytesTransferred(backedBytes);
+                            }
                         }
                         else
                         {
@@ -18892,6 +19011,7 @@ public class FtpTransferEngine : IAsyncDisposable
             initialWorkers: initialStartWorkers,
             sessionClock: sessionClock);
         perfMonitor.AddPriorPhaseDurations(priorPhaseDurations);
+        perfMonitor.SetDiagnosticScope("PreScan+Workers+Reconnect");
 
         var compDecision = TransferCompressionPolicy.EvaluateBatchCompression(
             EnableAutoCompression, connInfoSnapshot.Encryption, directionLabel, jobs, _siteCompressionCache, siteKey, targetWorkers: initialStartWorkers);
@@ -19154,10 +19274,22 @@ public class FtpTransferEngine : IAsyncDisposable
             }
         }
 
+        void AttachClientDiagnostics(IRemoteStorageClient cli)
+        {
+            cli.AttachCommandDiagnosticObserver((cmd, dur) =>
+            {
+                perfMonitor.RecordProtocolCommand(cmd, dur);
+                if (dur >= TimeSpan.Zero && cmd is "EXIST" or "VERIFY" or "MKD" or "RNTO" or "LIST" or "NOOP")
+                {
+                    throughputOptimizer?.ObserveProtocolRoundTripMs(dur.TotalMilliseconds);
+                }
+            });
+        }
+
         ManagedWorkerPoolSummary transferPoolSummary;
         bool hasUploadJobs = uploadJobsInBatch.Count > 0;
-        using (var _dlOwnershipBatchScope = hasDownloadJobs ? DownloadPathOwnershipMap.BeginBatchCommitScope() : null)
-        using (var _ulJournalBatchScope = hasUploadJobs ? UploadRecoveryJournal.BeginBatchScope() : null)
+        using (var _dlOwnershipBatchScope = hasDownloadJobs ? DownloadPathOwnershipMap.BeginBatchCommitScope(waitDur => perfMonitor.RecordLockWaitDuration(waitDur)) : null)
+        using (var _ulJournalBatchScope = hasUploadJobs ? UploadRecoveryJournal.BeginBatchScope(waitDur => perfMonitor.RecordLockWaitDuration(waitDur)) : null)
         try
         {
         using (perfMonitor.MeasurePhase(TransferPhaseKind.FileTransfer))
@@ -19173,8 +19305,16 @@ public class FtpTransferEngine : IAsyncDisposable
                 {
                     if (reusedCli.IsConnected)
                     {
-                        reusedCli.AttachCommandDiagnosticObserver((cmd, dur) => perfMonitor.RecordProtocolCommand(cmd, dur));
-                        perfMonitor.RecordConnectionReused();
+                        AttachClientDiagnostics(reusedCli);
+                        perfMonitor.RecordConnectionReused(reusedCli.LastConnectSetupDuration, reusedCli.MinObservedCommandRoundTrip);
+                        if (reusedCli.LastConnectSetupDuration.HasValue)
+                        {
+                            throughputOptimizer?.ObserveConnectSetupMs(reusedCli.LastConnectSetupDuration.Value.TotalMilliseconds);
+                        }
+                        if (reusedCli.MinObservedCommandRoundTrip.HasValue)
+                        {
+                            throughputOptimizer?.ObserveProtocolRoundTripMs(reusedCli.MinObservedCommandRoundTrip.Value.TotalMilliseconds);
+                        }
                         return new WorkerConnectResult<IRemoteStorageClient>(WorkerConnectOutcomeKind.Succeeded, reusedCli);
                     }
                     try { await reusedCli.DisposeAsync(); } catch { }
@@ -19190,11 +19330,15 @@ public class FtpTransferEngine : IAsyncDisposable
                     shouldPreferCompression: () => compTracker.ShouldUseCompressionForNewConnection() && connInfoSnapshot.Encryption.IsSftp(),
                     shouldPreferDownloadCompression: () => compTracker.ShouldUseCompressionForNewConnection() && connInfoSnapshot.Encryption.IsWebDav() && string.Equals(directionLabel, "Download", StringComparison.OrdinalIgnoreCase),
                     onCompressionFallback: reason => compTracker.RecordFallback(reason, workerIdx),
-                    onDownloadCompressionObservedDetailed: (enc, wireB, plainB, reqComp) => compTracker.ObserveWebDavDownloadTransfer(enc, wireB, plainB, reqComp),
+                    onDownloadCompressionObservedDetailed: (enc, wireB, plainB, reqComp) =>
+                    {
+                        if (wireB >= 0) perfMonitor.RecordWireBytesTransferred(wireB);
+                        compTracker.ObserveWebDavDownloadTransfer(enc, wireB, plainB, reqComp);
+                    },
                     onAppliedStandardSwitch: () => compTracker.RecordAppliedStandardSwitch(workerIdx),
                     onConnectedClient: (cli, requestedComp, wIdx, attemptId) =>
                     {
-                        cli.AttachCommandDiagnosticObserver((cmd, dur) => perfMonitor.RecordProtocolCommand(cmd, dur));
+                        AttachClientDiagnostics(cli);
                         if (connInfoSnapshot.Encryption.IsSftp())
                         {
                             compTracker.ObserveSftpConnectionNegotiated(requestedComp, cli.IsCompressionActive, cli.NegotiatedCompressionAlgorithm, wIdx, attemptId);
@@ -19213,7 +19357,7 @@ public class FtpTransferEngine : IAsyncDisposable
                 if (res.Outcome == WorkerConnectOutcomeKind.Succeeded)
                 {
                     perfMonitor.RecordConnectionEstablished(connSw.Elapsed);
-                    throughputOptimizer?.ObserveConnectLatencyMs(connSw.Elapsed.TotalMilliseconds);
+                    throughputOptimizer?.ObserveConnectSetupMs(connSw.Elapsed.TotalMilliseconds);
                 }
                 return res;
             },
@@ -19363,7 +19507,10 @@ public class FtpTransferEngine : IAsyncDisposable
                                 MetadataUnavailableWarning: showNoMetadataWarning);
 
                             UploadOverwriteDecision decision;
+                            var promptLockSw = Stopwatch.StartNew();
                             await overwritePromptLock.WaitAsync(tok);
+                            promptLockSw.Stop();
+                            perfMonitor.RecordLockWaitDuration(promptLockSw.Elapsed);
                             try
                             {
                                 tok.ThrowIfCancellationRequested();
@@ -19776,13 +19923,22 @@ public class FtpTransferEngine : IAsyncDisposable
                                     preferCompression: reqSftpComp,
                                     preferDownloadCompression: useDavComp,
                                     onCompressionFallback: reason => compTracker.RecordFallback(reason, workerIdx, txAttemptId),
-                                    onDownloadCompressionObservedDetailed: (enc, wireB, plainB, reqComp) => compTracker.ObserveWebDavDownloadTransfer(enc, wireB, plainB, reqComp),
+                                    onDownloadCompressionObservedDetailed: (enc, wireB, plainB, reqComp) =>
+                                    {
+                                        if (wireB >= 0) perfMonitor.RecordWireBytesTransferred(wireB);
+                                        compTracker.ObserveWebDavDownloadTransfer(enc, wireB, plainB, reqComp);
+                                    },
                                     shouldAllowDownloadCompression: () => compTracker.ShouldUseCompressionForNewConnection() && isDavDl,
                                     onAppliedStandardSwitch: () => compTracker.RecordAppliedStandardSwitch(workerIdx),
                                     tryBeginWebDavCompressedRequest: () => isDavDl && compTracker.TryBeginWebDavCompressedRequest(),
                                     onEndWebDavCompressedRequest: () => compTracker.EndWebDavCompressedRequest());
+                                AttachClientDiagnostics(fresh);
                                 await clientSlot.ReplaceAsync(fresh);
+                                var reconSw = Stopwatch.StartNew();
                                 await ConnectClientAsync(fresh, connInfoSnapshot, profileSnapshot, token, lockedEnc, log: log);
+                                reconSw.Stop();
+                                perfMonitor.RecordConnectionEstablished(reconSw.Elapsed);
+                                throughputOptimizer?.ObserveConnectSetupMs(reconSw.Elapsed.TotalMilliseconds);
                                 if (connInfoSnapshot.Encryption.IsSftp())
                                 {
                                     compTracker.ObserveSftpConnectionNegotiated(reqSftpComp, fresh.IsCompressionActive, fresh.NegotiatedCompressionAlgorithm, workerIdx, txAttemptId);
@@ -19876,6 +20032,12 @@ public class FtpTransferEngine : IAsyncDisposable
                             jobStates[jobIndex] = JobLifecycleState.Completed;
                             Interlocked.Increment(ref completed);
                             perfMonitor.RecordFileCompleted(actualBytes, alreadyRep);
+                            bool isCompressedWebDavDl = connInfoSnapshot.Encryption.IsWebDav() && !job.IsUpload;
+                            bool isCompressedSftp = connInfoSnapshot.Encryption.IsSftp() && clientSlot.Current?.IsCompressionActive == true;
+                            if (!isCompressedWebDavDl && !isCompressedSftp && actualBytes >= 0)
+                            {
+                                perfMonitor.RecordWireBytesTransferred(actualBytes);
+                            }
                         }
                     }
                     else

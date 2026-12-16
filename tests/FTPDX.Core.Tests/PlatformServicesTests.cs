@@ -20489,9 +20489,10 @@ public sealed class PlatformServicesTests : IDisposable
         Assert.Equal(2, d.ProtocolCommands["STOR"].Count);
         Assert.Equal(TimeSpan.FromMilliseconds(30), d.ProtocolCommands["STOR"].TotalWaitDuration);
         Assert.Equal(1, d.ProtocolCommands["RNTO"].Count);
-        Assert.Contains("詳細診断(累積)", report.FormatTextReport());
+        Assert.Contains("詳細診断(累積/", report.FormatTextReport());
         Assert.Contains("STOR=2", report.FormatTextReport());
         Assert.Contains("detailedDiagnostics", report.ToJson());
+        Assert.Contains("apiOperationCalls", report.ToJson());
     }
 
     [Fact]
@@ -20605,6 +20606,249 @@ public sealed class PlatformServicesTests : IDisposable
         Assert.Equal(RemoteFileExistence.NotFound, res);
         Assert.Equal(1, cwdCalls);
         Assert.Equal(1, listCalls);
+    }
+
+    [Fact]
+    public async Task CheckRemoteFileExistsThreeStateFtpCoreAsync_RequiresPositiveNotFoundMessageAndFallsBackOnAmbiguous550()
+    {
+        // P1-01 (v1.8.2):
+        // RFC 959 550 can mean access denied, busy, or generic failure — NOT just file not found!
+        Assert.True(FtpTransferEngine.IsExplicitPositiveFtpNotFoundMessage("No such file or directory."));
+        Assert.True(FtpTransferEngine.IsExplicitPositiveFtpNotFoundMessage("/dir/a.txt: File not found"));
+        Assert.True(FtpTransferEngine.IsExplicitPositiveFtpNotFoundMessage("Object does not exist"));
+
+        Assert.False(FtpTransferEngine.IsExplicitPositiveFtpNotFoundMessage(""));
+        Assert.False(FtpTransferEngine.IsExplicitPositiveFtpNotFoundMessage("Action not taken"));
+        Assert.False(FtpTransferEngine.IsExplicitPositiveFtpNotFoundMessage("File unavailable"));
+        Assert.False(FtpTransferEngine.IsExplicitPositiveFtpNotFoundMessage("Permission denied"));
+        Assert.False(FtpTransferEngine.IsExplicitPositiveFtpNotFoundMessage("550 Failed"));
+        Assert.False(FtpTransferEngine.IsExplicitPositiveFtpNotFoundMessage("Command not found"));
+
+        // Ambiguous 550 exception from MLST MUST trigger strict fallback (protecting existing file from false NotFound!)
+        int fallbackListCalls = 0;
+        var ambigEx = new FluentFTP.Exceptions.FtpCommandException("550", "Action not taken");
+        var res = await FtpTransferEngine.CheckRemoteFileExistsThreeStateFtpCoreAsync(
+            "/dir_a/protected.txt",
+            supportsMlst: true,
+            isManagedInternalTempFile: false,
+            getObjectInfoAsync: (_, _) => throw ambigEx,
+            directoryExistsAsync: (_, _) => Task.FromResult(false),
+            fileExistsAsync: (_, _) => Task.FromResult(true),
+            getFileSizeAsync: (_, _) => Task.FromResult(128L),
+            listParentForExistenceAsync: (_, _, _) =>
+            {
+                fallbackListCalls++;
+                return Task.FromResult((new[] { new FluentFTP.FtpListItem { Name = "protected.txt", FullName = "/dir_a/protected.txt", Type = FluentFTP.FtpObjectType.File, Size = 128 } }, false));
+            },
+            CancellationToken.None,
+            parentDirGuaranteedAccessible: true,
+            mlstConfirmedWorking: true);
+
+        Assert.Equal(1, fallbackListCalls);
+        Assert.Equal(RemoteFileExistence.Exists, res);
+    }
+
+    [Fact]
+    public void TransferPerformanceMonitor_DistinguishesUnmeasuredWireAndLockWaitFromMeasuredZero()
+    {
+        // P2-01 (v1.8.2):
+        // Unmeasured wire bytes / lock wait MUST report Measured=false and JSON null (NOT 0!)
+        var monUnmeasured = new TransferPerformanceMonitor("Sftp", "Upload", true, false, 10, 4, () => TimeSpan.FromSeconds(1.0));
+        monUnmeasured.RecordConnectionEstablished(TimeSpan.FromMilliseconds(25));
+        var repUnmeasured = monUnmeasured.BuildFinalReport(4, completedOverride: 10, transferredBytesOverride: 4096);
+        var dU = repUnmeasured.DetailedDiagnostics!;
+        Assert.False(dU.WireTransferredBytesMeasured);
+        Assert.False(dU.LockWaitDurationMeasured);
+        Assert.Equal(25.0, dU.MeasuredConnectSetupMs!.Value, 1);
+        Assert.Null(dU.MeasuredProtocolRoundTripMs);
+        string jsonU = repUnmeasured.ToJson();
+        Assert.Contains("\"wireTransferredBytesMeasured\": false", jsonU);
+        Assert.Contains("\"wireTransferredBytes\": null", jsonU);
+        Assert.Contains("\"lockWaitDurationMeasured\": false", jsonU);
+        Assert.Contains("\"totalLockWaitSeconds\": null", jsonU);
+        Assert.Contains("LibraryApiOperations", jsonU);
+
+        // Explicitly measured 0 MUST report Measured=true!
+        var monZero = new TransferPerformanceMonitor("PlainFtp", "Download", true, false, 10, 4, () => TimeSpan.FromSeconds(1.0));
+        monZero.RecordLockWaitDuration(TimeSpan.Zero);
+        monZero.RecordWireBytesTransferred(0);
+        var repZero = monZero.BuildFinalReport(4, completedOverride: 1, transferredBytesOverride: 0);
+        var dZ = repZero.DetailedDiagnostics!;
+        Assert.True(dZ.WireTransferredBytesMeasured);
+        Assert.True(dZ.LockWaitDurationMeasured);
+        Assert.Equal(0L, dZ.WireTransferredBytes);
+        Assert.Equal(TimeSpan.Zero, dZ.TotalLockWaitDuration);
+    }
+
+    [Fact]
+    public void ProductionBatchScopes_ReportRealLockWaitDurationsIntoTransferPerformanceMonitor()
+    {
+        // P2-01 (v1.8.2): Integration test verifying DownloadPathOwnershipMap.BeginBatchCommitScope
+        // and UploadRecoveryJournal.BeginBatchScope feed real lock-wait measurements into TransferPerformanceMonitor!
+        string isoDir = Path.Combine(_tempRoot, "v182_lock_diag_" + Guid.NewGuid().ToString("N"));
+        string dlDir = Path.Combine(_tempRoot, "v182_lock_dl_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(isoDir);
+        Directory.CreateDirectory(dlDir);
+        string? prevMap = DownloadPathOwnershipMap.MapDirectoryOverride;
+        string? prevUrj = UploadRecoveryJournal.JournalDirectoryOverride;
+        try
+        {
+            DownloadPathOwnershipMap.MapDirectoryOverride = isoDir;
+            UploadRecoveryJournal.JournalDirectoryOverride = isoDir;
+
+            var mon = new TransferPerformanceMonitor("PlainFtp", "Download", false, false, 1, 1, () => TimeSpan.FromSeconds(0.5));
+            using (DownloadPathOwnershipMap.BeginBatchCommitScope(w => mon.RecordLockWaitDuration(w)))
+            {
+                string dest = Path.Combine(dlDir, "x.txt");
+                string tmp = Path.Combine(dlDir, "x.part");
+                File.WriteAllText(tmp, "ok");
+                DownloadPathOwnershipMap.CommitDownloadedFileAtomically(
+                    dlDir, dest, "/x.txt", "ftp://127.0.0.1:21|u", false,
+                    (p, ow) => File.Move(tmp, p, overwrite: ow), candidateExistedBeforeDownload: false);
+            }
+            Assert.True(mon.SnapshotDetailedDiagnostics().LockWaitDurationMeasured);
+
+            var monUp = new TransferPerformanceMonitor("PlainFtp", "Upload", false, false, 1, 1, () => TimeSpan.FromSeconds(0.5));
+            using (UploadRecoveryJournal.BeginBatchScope(w => monUp.RecordLockWaitDuration(w)))
+            {
+                var entry = new UploadJournalEntry
+                {
+                    Id = "v182-lock-u1", Host = "127.0.0.1", Port = 21, User = "u",
+                    ResourceKey = "ftp://127.0.0.1:21|u", SiteKey = "ftp://127.0.0.1:21|u",
+                    RemotePath = "/u/1.txt", TempRemotePath = "/u/.t1", OldRemotePath = "/u/.o1",
+                    ExpectedNewSize = 5, State = UploadJournalState.TempUploadPending
+                };
+                UploadRecoveryJournal.RegisterNewStrict(entry);
+                UploadRecoveryJournal.RemoveStrict(entry.Id);
+            }
+            Assert.True(monUp.SnapshotDetailedDiagnostics().LockWaitDurationMeasured);
+        }
+        finally
+        {
+            DownloadPathOwnershipMap.MapDirectoryOverride = prevMap;
+            UploadRecoveryJournal.JournalDirectoryOverride = prevUrj;
+        }
+    }
+
+    [Fact]
+    public void ThroughputAutoTurboOptimizer_SeparatesConnectSetupFromProtocolRttAndAllowsReevalAbove8OnStrongGain()
+    {
+        // P2-02 (v1.8.2):
+        // 1) ObserveConnectSetupMs(4.0) ALONE MUST NOT trigger low-latency command-RTT throttling.
+        var optSetupOnly = new ThroughputAutoTurboOptimizer(EncryptionOption.PlainFtp, windowDuration: TimeSpan.FromSeconds(3), stabilizationDelay: TimeSpan.Zero);
+        optSetupOnly.ObserveConnectSetupMs(4.0);
+        Assert.Equal(4.0, optSetupOnly.ObservedConnectSetupMs);
+        Assert.Null(optSetupOnly.ObservedProtocolRoundTripMs);
+        optSetupOnly.EvaluateWindow(0.5, 0, 0, 5, 5, 32, false, 500, FileSizeBucket.Small);
+        var dSetup = optSetupOnly.EvaluateWindow(4.0, 2_000_000, 60, 5, 5, 32, false, 440, FileSizeBucket.Small);
+        Assert.Equal(AutoTurboSpeedAction.RampUp, dSetup.Action);
+        Assert.Equal(8, dSetup.TargetWorkers);
+
+        // 2) With low protocol RTT (2.0ms), initial step is gentle (+1), AND if 8w still achieves strong sustained gain,
+        //    Auto-Turbo re-evaluates gently to 9w instead of permanently hard-capping at 8!
+        var optLowRtt = new ThroughputAutoTurboOptimizer(EncryptionOption.PlainFtp, windowDuration: TimeSpan.FromSeconds(3), stabilizationDelay: TimeSpan.Zero);
+        optLowRtt.ObserveProtocolRoundTripMs(2.0);
+        optLowRtt.EvaluateWindow(0.5, 0, 0, 7, 7, 32, false, 500, FileSizeBucket.Small);
+        var dTo8 = optLowRtt.EvaluateWindow(4.0, 1_000_000, 35, 7, 7, 32, false, 465, FileSizeBucket.Small);
+        Assert.Equal(AutoTurboSpeedAction.RampUp, dTo8.Action);
+        Assert.Equal(8, dTo8.TargetWorkers);
+        var dAbove8 = optLowRtt.EvaluateWindow(8.0, 2_600_000, 99, 8, 8, 32, false, 401, FileSizeBucket.Small);
+        Assert.Equal(AutoTurboSpeedAction.RampUp, dAbove8.Action);
+        Assert.Equal(9, dAbove8.TargetWorkers);
+    }
+
+    [Fact]
+    public void TransferPerformanceMonitor_InheritsConnectSetupAndProtocolRttOnConnectionReuse()
+    {
+        // P2-02 (v1.8.2): Reused connections hand off both LastConnectSetupDuration and MinObservedCommandRoundTrip!
+        var mon = new TransferPerformanceMonitor("PlainFtp", "Download", true, false, 50, 4, () => TimeSpan.FromSeconds(1.0));
+        mon.RecordConnectionReused(
+            inheritedConnectSetup: TimeSpan.FromMilliseconds(18.5),
+            inheritedProtocolRtt: TimeSpan.FromMilliseconds(1.2));
+        var d = mon.SnapshotDetailedDiagnostics();
+        Assert.Equal(0, d.ConnectionsEstablished);
+        Assert.Equal(1, d.ConnectionsReused);
+        Assert.True(d.MeasuredConnectSetupMs is > 18.0 and < 19.0);
+        Assert.True(d.MeasuredProtocolRoundTripMs is > 1.0 and < 1.5);
+    }
+
+    [Fact]
+    public void DownloadPathOwnershipMap_PreservesPendingUnflushedStateOnFlushFailureAndRecoversOnRetry()
+    {
+        // P2-03 (v1.8.2):
+        // Simulate I/O failure during FlushBatchCommitStateUnlocked (both wal_flush and sidecar_write):
+        // 1) Failure MUST propagate safely AND MUST NOT clear HasPendingUnflushedBatchWal!
+        // 2) Subsequent retry via FlushPendingBatchCommitStrict() MUST flush WAL, update .gen sidecar,
+        //    clear HasPendingUnflushedBatchWal, and pass cold-reload integrity verification!
+        string isoDir = Path.Combine(_tempRoot, "v182_flush_fail_" + Guid.NewGuid().ToString("N"));
+        string dlRoot = Path.Combine(_tempRoot, "v182_flush_dl_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(isoDir);
+        Directory.CreateDirectory(dlRoot);
+        string? prevMap = DownloadPathOwnershipMap.MapDirectoryOverride;
+        try
+        {
+            DownloadPathOwnershipMap.MapDirectoryOverride = isoDir;
+            string resKey = "ftp://127.0.0.1:21|flushfail";
+
+            bool failedOnDispose = false;
+            try
+            {
+                using (DownloadPathOwnershipMap.BeginBatchCommitScope())
+                {
+                    string target = Path.Combine(dlRoot, "f1.txt");
+                    string tmp = Path.Combine(dlRoot, "f1.part");
+                    File.WriteAllText(tmp, "v182-data");
+                    DownloadPathOwnershipMap.CommitDownloadedFileAtomically(
+                        dlRoot, target, "/f1.txt", resKey, false,
+                        (dest, ow) => File.Move(tmp, dest, overwrite: ow),
+                        candidateExistedBeforeDownload: false);
+                    Assert.True(DownloadPathOwnershipMap.HasPendingUnflushedBatchWal);
+
+                    DownloadPathOwnershipMap.BatchFlushFailureHookForTest = stage =>
+                    {
+                        if (stage == "wal_flush") throw new IOException("Simulated disk flush I/O failure");
+                    };
+                }
+            }
+            catch (IOException)
+            {
+                failedOnDispose = true;
+            }
+            finally
+            {
+                DownloadPathOwnershipMap.BatchFlushFailureHookForTest = null;
+            }
+
+            Assert.True(failedOnDispose);
+            Assert.True(DownloadPathOwnershipMap.HasPendingUnflushedBatchWal);
+            Assert.True(DownloadPathOwnershipMap.PendingUnflushedWalRecordCount >= 2);
+
+            DownloadPathOwnershipMap.BatchFlushFailureHookForTest = stage =>
+            {
+                if (stage == "sidecar_write") throw new IOException("Simulated sidecar write failure");
+            };
+            try
+            {
+                Assert.Throws<IOException>(() => DownloadPathOwnershipMap.FlushPendingBatchCommitStrict());
+                Assert.True(DownloadPathOwnershipMap.HasPendingUnflushedBatchWal);
+            }
+            finally
+            {
+                DownloadPathOwnershipMap.BatchFlushFailureHookForTest = null;
+            }
+
+            DownloadPathOwnershipMap.FlushPendingBatchCommitStrict();
+            Assert.False(DownloadPathOwnershipMap.HasPendingUnflushedBatchWal);
+
+            DownloadPathOwnershipMap.InvalidateInMemoryCache();
+            var reloaded = DownloadPathOwnershipMap.LoadSnapshotIndexStrict();
+            Assert.Single(reloaded.Entries);
+        }
+        finally
+        {
+            DownloadPathOwnershipMap.BatchFlushFailureHookForTest = null;
+            DownloadPathOwnershipMap.MapDirectoryOverride = prevMap;
+        }
     }
 }
 

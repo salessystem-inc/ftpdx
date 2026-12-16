@@ -345,6 +345,7 @@ internal static class UploadRecoveryJournal
     }
 
     private static int _activeBatchScopeDepth;
+    private static readonly AsyncLocal<Action<TimeSpan>?> CurrentLockWaitObserver = new();
     private static bool _batchBackupSeeded;
     private static bool _batchSidecarPending;
     private static long _batchHighestPersistedGen;
@@ -360,11 +361,14 @@ internal static class UploadRecoveryJournal
 
     private sealed class BatchScopeHandle : IDisposable
     {
+        private readonly Action<TimeSpan>? _prevObserver;
         private int _disposed;
+        public BatchScopeHandle(Action<TimeSpan>? prevObserver) => _prevObserver = prevObserver;
         public void Dispose()
         {
             if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
-            EndBatchScopeStrict();
+            try { EndBatchScopeStrict(); }
+            finally { CurrentLockWaitObserver.Value = _prevObserver; }
         }
     }
 
@@ -408,21 +412,31 @@ internal static class UploadRecoveryJournal
         }
     }
 
-    public static IDisposable BeginBatchScope()
+    public static IDisposable BeginBatchScope(Action<TimeSpan>? onLockWaitMeasured = null)
     {
-        ExecuteWithLock(() =>
+        var prevObs = CurrentLockWaitObserver.Value;
+        if (onLockWaitMeasured != null) CurrentLockWaitObserver.Value = onLockWaitMeasured;
+        try
         {
-            _activeBatchScopeDepth++;
-            if (_activeBatchScopeDepth == 1)
+            ExecuteWithLock(() =>
             {
-                _batchBackupSeeded = false;
-                _batchSidecarPending = false;
-                _batchHighestPersistedGen = 0;
-                InvalidateBatchCacheUnlocked();
-            }
-            return true;
-        });
-        return new BatchScopeHandle();
+                _activeBatchScopeDepth++;
+                if (_activeBatchScopeDepth == 1)
+                {
+                    _batchBackupSeeded = false;
+                    _batchSidecarPending = false;
+                    _batchHighestPersistedGen = 0;
+                    InvalidateBatchCacheUnlocked();
+                }
+                return true;
+            });
+            return new BatchScopeHandle(prevObs);
+        }
+        catch
+        {
+            CurrentLockWaitObserver.Value = prevObs;
+            throw;
+        }
     }
 
     private static void EndBatchScopeStrict()
@@ -915,12 +929,28 @@ internal static class UploadRecoveryJournal
             ? CrossProcessMutexName
             : $"Local\\FTPDX.RecoveryJournal.{ComputeSha256Hex(JournalDirectoryOverride!)[..12]}";
 
+        var observer = CurrentLockWaitObserver.Value;
+        if (observer == null)
+        {
+            return PlatformServices.CrossProcessLock.ExecuteWithLock(
+                mutexName,
+                EffectiveDirectory,
+                TimeSpan.FromSeconds(10),
+                "復旧ジャーナルのプロセス間ロックを10秒以内に取得できませんでした。",
+                action);
+        }
+        var waitSw = Stopwatch.StartNew();
         return PlatformServices.CrossProcessLock.ExecuteWithLock(
             mutexName,
             EffectiveDirectory,
             TimeSpan.FromSeconds(10),
             "復旧ジャーナルのプロセス間ロックを10秒以内に取得できませんでした。",
-            action);
+            () =>
+            {
+                waitSw.Stop();
+                observer(waitSw.Elapsed);
+                return action();
+            });
     }
 
     public static List<UploadJournalEntry> LoadForResourceStrict(string resourceKey)

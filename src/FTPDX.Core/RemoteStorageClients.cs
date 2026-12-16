@@ -433,6 +433,8 @@ internal interface IRemoteStorageClient : IAsyncDisposable
         => CheckFileExistsThreeStateAsync(remotePath, isManagedInternalTempFile, ct);
     Task<RemoteDirectoryExistence> CheckDirectoryExistsStrictlyAsync(string remotePath, CancellationToken ct);
     void AttachCommandDiagnosticObserver(Action<string, TimeSpan>? onProtocolCommand) { }
+    TimeSpan? LastConnectSetupDuration => null;
+    TimeSpan? MinObservedCommandRoundTrip => null;
     Task<RemoteFileExistence> CheckItemExistsThreeStateAsync(string remotePath, bool isManagedInternalTempFile, CancellationToken ct);
     Task<long> VerifyFileKindAndSizeAsync(string remoteDir, string remotePath, bool isManagedInternalTempFile, CancellationToken ct);
 }
@@ -1162,9 +1164,13 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
     private FtpChmodDirCache? _activeChmodCache;
     private bool _mlstConfirmedWorking;
     private Action<string, TimeSpan>? _onProtocolCommand;
+    private TimeSpan? _lastConnectSetupDuration;
+    private TimeSpan? _minObservedCommandRoundTrip;
     internal bool HasActiveChmodCache => _activeChmodCache != null;
     internal bool IsMlstConfirmedWorking => _mlstConfirmedWorking;
     internal void MarkMlstConfirmedWorking() => _mlstConfirmedWorking = true;
+    public TimeSpan? LastConnectSetupDuration => _lastConnectSetupDuration;
+    public TimeSpan? MinObservedCommandRoundTrip => _minObservedCommandRoundTrip;
     public AsyncFtpClient InnerClient { get; private set; }
 
     public void AttachCommandDiagnosticObserver(Action<string, TimeSpan>? onProtocolCommand)
@@ -1173,7 +1179,15 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
     private void RecordCmd(string cmd, Stopwatch sw)
     {
         sw.Stop();
-        _onProtocolCommand?.Invoke(cmd, sw.Elapsed);
+        TimeSpan dur = sw.Elapsed;
+        if (cmd is "EXIST" or "VERIFY" or "MKD" or "RNTO" or "LIST" or "NOOP")
+        {
+            if (!_minObservedCommandRoundTrip.HasValue || dur < _minObservedCommandRoundTrip.Value)
+            {
+                _minObservedCommandRoundTrip = dur;
+            }
+        }
+        _onProtocolCommand?.Invoke(cmd, dur);
     }
 
     public IDisposable BeginChmodOperationScope()
@@ -1216,8 +1230,11 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
         Action<string>? log = null,
         Func<AutoFtpPlaintextFallbackPromptInfo, Task<bool>>? confirmPlaintextFallback = null)
     {
+        var setupSw = Stopwatch.StartNew();
         var (activeClient, profile) = await FtpTransferEngine.ConnectRawFtpClientWithFreshAutoAsync(
             InnerClient, info, cachedProfile, ct, lockedEncryptionMode, log, confirmPlaintextFallback);
+        setupSw.Stop();
+        _lastConnectSetupDuration = setupSw.Elapsed;
         if (!ReferenceEquals(activeClient, InnerClient))
         {
             try { await InnerClient.DisposeAsync(); } catch { }
@@ -1236,13 +1253,20 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
         }
     }
 
-    public Task<FtpListItem[]> GetListingAsync(string remotePath, FtpListOption options, CancellationToken ct)
-        => InnerClient.GetListing(remotePath, options, ct);
+    public async Task<FtpListItem[]> GetListingAsync(string remotePath, FtpListOption options, CancellationToken ct)
+    {
+        var sw = Stopwatch.StartNew();
+        var items = await InnerClient.GetListing(remotePath, options, ct);
+        RecordCmd("LIST", sw);
+        return items;
+    }
 
     public async Task<FtpListItem[]> GetListingStrictAsync(string remotePath, FtpListOption options, CancellationToken ct)
     {
         InnerClient.LastReplies?.Clear();
+        var sw = Stopwatch.StartNew();
         var items = await InnerClient.GetListing(remotePath, options, ct) ?? Array.Empty<FtpListItem>();
+        RecordCmd("LIST", sw);
         return await FtpTransferEngine.ValidateAndFinalizeFtpListingOutcomeAsync(
             remotePath,
             items,
@@ -2102,11 +2126,11 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
 
     public async Task<bool> CreateDirectoryAsync(string remotePath, bool force, CancellationToken ct)
     {
-        var sw = _onProtocolCommand != null ? Stopwatch.StartNew() : null;
+        var sw = Stopwatch.StartNew();
         bool ok = force
             ? await InnerClient.CreateDirectory(remotePath, force: true, ct)
             : await InnerClient.CreateDirectory(remotePath, ct);
-        if (sw != null) RecordCmd("MKD", sw);
+        RecordCmd("MKD", sw);
         return ok;
     }
 
@@ -4352,7 +4376,7 @@ internal sealed class WebDavRemoteStorageClient : IRemoteStorageClient
     private HttpRequestMessage CreateRequest(HttpMethod method, Uri uri)
     {
         var req = new HttpRequestMessage(method, uri);
-        req.Headers.UserAgent.ParseAdd("FTPDX/1.8.1");
+        req.Headers.UserAgent.ParseAdd("FTPDX/1.8.2");
         if (_sendPreemptiveBasicAuth && (!string.IsNullOrEmpty(_info.User) || !string.IsNullOrEmpty(_info.Password)))
         {
             string rawCreds = $"{_info.User ?? ""}:{_info.Password ?? ""}";
@@ -5470,7 +5494,7 @@ internal sealed class S3RemoteStorageClient : IRemoteStorageClient
         var http = _http ?? throw new IOException("Amazon S3 に接続されていません。");
         var (uri, canonicalPath) = BuildS3RequestTarget(_endpointHost, _info.Port, _useHttps, bucket, key, _info.S3ForcePathStyle, queryParams);
         using var req = new HttpRequestMessage(method, uri);
-        req.Headers.UserAgent.ParseAdd("FTPDX/1.8.1");
+        req.Headers.UserAgent.ParseAdd("FTPDX/1.8.2");
         if (content != null) req.Content = content;
 
         S3SigV4Signer.SignRequest(
@@ -6071,7 +6095,7 @@ internal sealed class S3RemoteStorageClient : IRemoteStorageClient
             async (content, tok) =>
             {
                 using var req = new HttpRequestMessage(HttpMethod.Put, uri);
-                req.Headers.UserAgent.ParseAdd("FTPDX/1.8.1");
+                req.Headers.UserAgent.ParseAdd("FTPDX/1.8.2");
                 req.Content = content;
                 S3SigV4Signer.SignRequest(
                     req,

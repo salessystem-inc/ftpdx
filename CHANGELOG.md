@@ -1,3 +1,21 @@
+## [v1.8.2] - 2026-12-16 (v1.8.1 徹底レビュー P1 1 件＋P2 3 件の限定・完全修正: MLST 550 肯定的不存在判定への厳格化・詳細性能診断の本番接続＆未計測明示・接続セットアップ時間とプロトコル往復時間の分離＆再利用引き継ぎ＆8並列超再評価・WAL 一括永続化失敗時の未確定状態保持)
+
+### Fixed & Hardened (P1: 1 件 / P2: 3 件 — 新機能追加なし・UI 変更なし・高速化機能維持)
+- **【P1-01】MLST 550 高速経路の存在判定を「肯定的な不存在メッセージ許可リスト」へ厳格化 (`FtpTransferEngine.cs`)**:
+  - RFC 959 における 550 応答の多義性（権限不足・ロック・汎用失敗等）を踏まえ、`IsExplicitPositiveFtpNotFoundMessage()` を新設。`no such file` / `file not found` / `does not exist` 等の純粋な不存在を示す肯定的文言に一致する場合のみ 1 RTT で `NotFound` と確定し、曖昧な 550（`Action not taken`, `File unavailable`, 空文字等）は必ず従来の厳格な存在確認へフォールバック。
+- **【P2-01】詳細性能診断のロック待機・実通信量を本番転送・バックアップ・再接続へ完全接続し、未計測と実測 0 を厳密区別 (`TransferPerformanceMonitor.cs`, `FtpTransferEngine.cs`, `UploadRecoveryJournal.cs`, `RemoteStorageClients.cs`)**:
+  - `DownloadPathOwnershipMap.BeginBatchCommitScope()`・`UploadRecoveryJournal.BeginBatchScope()`・`overwritePromptLock` から実ロック待機時間を `RecordLockWaitDuration()` へ接続。
+  - WebDAV 圧縮 DL および非圧縮転送の実通信量を `RecordWireBytesTransferred()` へ接続し、取得不能プロトコル（SFTP 圧縮有効時等）は `WireTransferredBytesMeasured = false`（JSON で `null`）として未計測を明示。
+  - `CommandMeasurementKind = "LibraryApiOperations"` と `MeasurementScope`（`PreScan+Workers+Reconnect` / `BackupWorkers+Reconnect`）を明示し、ライブラリ API 呼び出し回数と実 FTP コマンド数を区別。
+- **【P2-02】接続セットアップ時間とプロトコル往復時間 (CmdRTT) を完全分離し、探索済み接続再利用時の引き継ぎと 8 並列超の再評価経路を実装 (`TransferPerformanceMonitor.cs`, `RemoteStorageClients.cs`, `FtpTransferEngine.cs`)**:
+  - `MeasuredConnectSetupMs` と `MeasuredProtocolRoundTripMs` を分離し、`ThroughputAutoTurboOptimizer` の低遅延判定は実測プロトコル往復時間 (`ObserveProtocolRoundTripMs`) のみに基づくよう修正。
+  - 探索接続再利用時に `LastConnectSetupDuration` と `MinObservedCommandRoundTrip` をモニター・オプティマイザー双方へ引き継ぎ。
+  - 低遅延＋小容量環境でも 8 並列到達後に実測性能が強く改善し続けている場合は `+1` 並列ずつ安全再評価できる経路を追加。
+- **【P2-03】所有権 WAL 一括永続化失敗時の未確定状態保持と再試行復旧を保証 (`FtpTransferEngine.cs`)**:
+  - `DownloadPathOwnershipMap.FlushBatchCommitStateUnlocked()` で `fs.Flush(flushToDisk: true)` および `WriteGenSidecarStrictUnlocked()` の全完了後にのみ `_batchUnflushedWalRecords` / `_batchSidecarDirty` を解除するよう修正（失敗時は未確定状態を保持し、`FlushPendingBatchCommitStrict()` で確実に再試行・確定可能）。
+  - OS ページキャッシュ書込とディスク永続化の保証境界（定期 64 レコード毎・バッチ終了時 `Flush(true)`）を明文化。
+- **【回帰・結合テスト拡充】曖昧 550 フォールバック検証・未計測 vs 実測 0 検証・本番バッチスコープからの実ロック待機計測結合テスト・接続セットアップ vs プロトコル RTT 分離＆8並列超再評価検証・再利用時メトリクス引き継ぎ検証・WAL フラッシュ／サイドカー書込失敗時の未確定状態保持＆再試行復旧テストの 6 件を追加（計 756 実行ケース：3 OS Core 719 ケース ＋ Windows 37 ケース）**。
+
 ## [v1.8.1] - 2026-12-16 (v1.8.0 リリース前徹底監査による全 5 件の安全・競合・回帰修正: 直接リネーム前の一時ファイル再検証完全復元・所有権 WAL 短命クローズによるクロスプロセス共有違反＆クラッシュ喪失根絶・復旧ジャーナル世代サイドカー逆行防止・探索接続リーク＆学習上限順守・スペース含みパス MLST 安全フォールバック)
 
 ### Fixed & Hardened (v1.8.0 徹底自己監査で検出した P0/P1/P2 全 5 件を完全解消)
