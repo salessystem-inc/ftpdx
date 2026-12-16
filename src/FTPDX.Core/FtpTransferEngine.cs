@@ -11429,7 +11429,7 @@ public class FtpTransferEngine : IAsyncDisposable
                     {
                         throw;
                     }
-                    catch (Exception ex) when (FindRemoteAuthenticationException(ex) == null && FindRemoteSecurityRejectionException(ex) == null)
+                    catch (Exception ex) when (FindRemoteAuthenticationException(ex) == null && !TransferConcurrencyPolicy.IsSecurityRejectionConnectError(ex))
                     {
                         // v1.8.1: 追加スキャン接続がサーバー接続制限等で失敗しても既存接続 (primaryHolder) で安全継続する
                         log($"[探索並列フォールバック] 追加接続の確立に失敗したため現在接続数で継続します ({ex.Message})");
