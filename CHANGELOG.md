@@ -1,3 +1,23 @@
+## [v1.9.0] - 2026-12-16 (Upload Engine Optimization / Auto-Turbo 3.0 メジャーリリース: アップロード全 3 入口の接続完全再利用・復旧ジャーナル SHA-256 チェーン追記型 WAL 化・一時ファイル種別＆サイズ単一往復統合検証・不要な切替前二重確認排除・GUI 完了即時反映＆終了時間分離計測・アップロード専用低遅延 Auto-Turbo 適応)
+
+### Upload Engine Optimization — Auto-Turbo 3.0 (既存の安全性・既存ファイル保護・バックアップ・誤上書き防止・クラッシュ復旧を 100% 維持)
+- **【改善策①：接続再利用の完全実装 (Connection Reuse)】(`FtpTransferEngine.cs`)**:
+  - `UploadPathsAsync()`・`ExecutePreparedJobsAsync()`・`RetryFailedAsync()` の全 3 アップロード入口で、`PrepareUploadBatchOptimizationPreScanAsync()` が確立した正常 FTP 接続を破棄せず `BackupExistingRemoteFilesBeforeUploadAsync()`・`PreCreateMissingUploadDirectoriesAsync()`・`ExecuteJobsAsync()` のワーカープールまで一貫して引き継ぎ・再利用。
+  - `PreCreateMissingUploadDirectoriesAsync()` が新規作成した接続も正常維持されていればワーカープールへ還流し、キャンセル・異常中断時は `finally` で確実に全解放。
+- **【改善策②：復旧ジャーナルの追記型 WAL 化 (Upload Journal WAL)】(`UploadRecoveryJournal.cs`)**:
+  - `recovery_journal.wal`（SHA-256 ハッシュチェーン＋世代番号＋連番検証付き JSON Lines）を新設。
+  - `BeginBatchScope()` 内の通常状態遷移（`TempUploadPending` / `TempUploaded` / `DirectSwapPending` / `Swapped` / `Remove`）を全件 JSON 再書込から 1 行追記へ進化させ、256 レコード毎・異常／復旧保留状態遷移時・バッチ終了時に `recovery_journal.json` へ原子的にコンパクション＆`.wal` 清掃。
+  - 強制終了後の再起動時は `LoadDocumentStrictUnlocked()` が未コンパクションの WAL をハッシュチェーン厳格検証のうえ自動再生し、改ざん・世代逆行は従来通り安全停止。
+- **【改善策③：FTP コマンド往復のさらなる削減 (Smart Metadata Verification)】(`FtpTransferEngine.cs`)**:
+  - `SafeUploadRemoteOps.VerifyTempKindAndSizeAtomicAsync` を新設し、`EnsureTempReadyBeforeSwapAsync()` で一時ファイルの「通常ファイル種別確認」と「期待サイズ確認」を単一 `MLST` 往復へ統合（非対応サーバーや既存単体テストは従来フォールバックを維持）。
+  - `AlwaysOverwrite` かつバックアップ無効時に `BeforeCommitSwapAsync` と `CheckMainExistsAsync` で重複発行していた切替直前の同一 `MLST` 確認を統合し、切替直前のライブ存在確認・2 段階退避保護を維持したまま 1 ファイルあたり 2 往復の通信を削減。
+- **【改善策④：GUI 完了処理の高速化＆終了区間計測 (Fast Finalization)】(`MainForm.cs`, `TransferPerformanceMonitor.cs`, `FtpTransferEngine.cs`)**:
+  - `MainForm.FinishTransfer()` で最終ステータスと未出力ログ全件を `FlushAllPendingLogsNow()` ＋ `_lblStatus.Refresh()` で 100ms タイマーやディレクトリ再読込を待たず即時反映し、通常ティックのログ排出上限も 60 行 → 500 行へ拡大。
+  - `TransferDetailedDiagnostics.FinalizationDuration`（JSON: `finalizationMs`）を追加し、エンジン終了処理と GUI 側一覧再読込を明確分離して計測可能に。
+- **【改善策⑤：Auto-Turbo 3.0 アップロード専用適応最適化 (Adaptive Upload Workers)】(`TransferPerformanceMonitor.cs`, `FtpTransferEngine.cs`)**:
+  - `ThroughputAutoTurboOptimizer` に `isUploadWorkload` を導入し、極低遅延（実測 `CmdRTT <= 15ms`）＋小容量ファイルアップロードではディスク／復旧ジャーナル競合を抑えるソフト上限 6 並列を適用（強い継続改善時は `+1` 並列ずつ安全再評価）。WAN 高遅延環境では従来通り高速加速を維持。
+- **【回帰・安全テスト拡充】復旧ジャーナル WAL 追記＆コンパクション検証・クラッシュ再生＆改ざん検知・リスク状態即時コンパクション・単一往復一時ファイル検証（正常／異常ブロック）・アップロード専用低遅延 Auto-Turbo 収束＆再評価・終了処理時間計測の 7 件を追加（計 763 実行ケース：3 OS Core 726 ケース ＋ Windows 37 ケース）**。
+
 ## [v1.8.2] - 2026-12-16 (v1.8.1 徹底レビュー P1 1 件＋P2 3 件の限定・完全修正: MLST 550 肯定的不存在判定への厳格化・詳細性能診断の本番接続＆未計測明示・接続セットアップ時間とプロトコル往復時間の分離＆再利用引き継ぎ＆8並列超再評価・WAL 一括永続化失敗時の未確定状態保持)
 
 ### Fixed & Hardened (P1: 1 件 / P2: 3 件 — 新機能追加なし・UI 変更なし・高速化機能維持)

@@ -233,7 +233,8 @@ public sealed record TransferDetailedDiagnostics(
     bool WireTransferredBytesMeasured = false,
     bool LockWaitDurationMeasured = false,
     string CommandMeasurementKind = "LibraryApiOperations",
-    string MeasurementScope = "TransferWorkers")
+    string MeasurementScope = "TransferWorkers",
+    TimeSpan? FinalizationDuration = null)
 {
     public bool HasAnyMetrics =>
         ConnectionsEstablished > 0 ||
@@ -420,7 +421,8 @@ public sealed record TransferPerformanceReport(
             string rttText = diag.MeasuredProtocolRoundTripMs.HasValue ? $" / CmdRTT={diag.MeasuredProtocolRoundTripMs.Value:0.0}ms" : "";
             string lockText = diag.LockWaitDurationMeasured ? $"{diag.TotalLockWaitDuration.TotalSeconds:0.000}s" : "未計測";
             string wireText = diag.WireTransferredBytesMeasured ? ThemePalette.FormatBytes(diag.WireTransferredBytes) : "未計測";
-            sb.AppendLine($"詳細診断(累積/{diag.MeasurementScope})：Conn={diag.ConnectionsEstablished:N0} (Reuse={diag.ConnectionsReused:N0}){setupText}{rttText} / DiskIO={diag.TotalDiskIoDuration.TotalSeconds:0.000}s / LockWait={lockText} / Wire={wireText}");
+            string finText = diag.FinalizationDuration.HasValue ? $" / Finalize={diag.FinalizationDuration.Value.TotalMilliseconds:0}ms" : "";
+            sb.AppendLine($"詳細診断(累積/{diag.MeasurementScope})：Conn={diag.ConnectionsEstablished:N0} (Reuse={diag.ConnectionsReused:N0}){setupText}{rttText} / DiskIO={diag.TotalDiskIoDuration.TotalSeconds:0.000}s / LockWait={lockText} / Wire={wireText}{finText}");
             if (diag.ProtocolCommands.Count > 0)
             {
                 string cmdSummary = string.Join(", ", diag.ProtocolCommands.Values
@@ -525,6 +527,7 @@ public sealed record TransferPerformanceReport(
                 measuredConnectSetupMs = d.MeasuredConnectSetupMs.HasValue ? Math.Round(d.MeasuredConnectSetupMs.Value, 2) : (double?)null,
                 measuredProtocolRoundTripMs = d.MeasuredProtocolRoundTripMs.HasValue ? Math.Round(d.MeasuredProtocolRoundTripMs.Value, 2) : (double?)null,
                 measuredConnectRttMs = d.MeasuredConnectRttMs.HasValue ? Math.Round(d.MeasuredConnectRttMs.Value, 2) : (double?)null,
+                finalizationMs = d.FinalizationDuration.HasValue ? Math.Round(d.FinalizationDuration.Value.TotalMilliseconds, 2) : (double?)null,
                 apiOperationCalls = d.ProtocolCommands.ToDictionary(
                     kv => kv.Key,
                     kv => new { count = kv.Value.Count, totalWaitMs = Math.Round(kv.Value.TotalWaitDuration.TotalMilliseconds, 2) })
@@ -690,6 +693,7 @@ public sealed class TransferPerformanceMonitor
     private int _wireBytesMeasured;
     private double? _measuredConnectSetupMs;
     private double? _measuredProtocolRoundTripMs;
+    private long _finalizationTicks = -1;
     private string _diagnosticScope = "TransferWorkers";
     private readonly ConcurrentDictionary<string, long[]> _protocolCommandStats = new(StringComparer.OrdinalIgnoreCase);
 
@@ -1050,6 +1054,12 @@ public sealed class TransferPerformanceMonitor
         if (duration > TimeSpan.Zero) Interlocked.Add(ref _totalDiskIoTicks, duration.Ticks);
     }
 
+    public void RecordFinalizationDuration(TimeSpan duration)
+    {
+        if (duration < TimeSpan.Zero) return;
+        Interlocked.Exchange(ref _finalizationTicks, duration.Ticks);
+    }
+
     public void RecordLockWaitDuration(TimeSpan duration)
     {
         if (duration < TimeSpan.Zero) return;
@@ -1123,7 +1133,8 @@ public sealed class TransferPerformanceMonitor
             WireTransferredBytesMeasured: wireMeasured,
             LockWaitDurationMeasured: lockMeasured,
             CommandMeasurementKind: "LibraryApiOperations",
-            MeasurementScope: scope);
+            MeasurementScope: scope,
+            FinalizationDuration: Interlocked.Read(ref _finalizationTicks) is >= 0 and var finTicks ? TimeSpan.FromTicks(finTicks) : (TimeSpan?)null);
     }
 
     private void UpdatePeakActiveWorkersAtomic(int safe)
@@ -1981,6 +1992,7 @@ public sealed class ThroughputAutoTurboOptimizer
     private readonly TimeSpan _minOptimizedHoldDuration;
     private readonly int _consecutiveDropsRequiredFromOptimized;
     private readonly int _queueTailLockMultiplier;
+    private readonly bool _isUploadWorkload;
     private double? _observedConnectSetupMs;
     private double? _observedProtocolRoundTripMs;
 
@@ -2023,9 +2035,11 @@ public sealed class ThroughputAutoTurboOptimizer
         int? learnedOptimalHint = null,
         TimeSpan? minOptimizedHoldDuration = null,
         int consecutiveDropsRequiredFromOptimized = 1,
-        int queueTailLockMultiplier = 1)
+        int queueTailLockMultiplier = 1,
+        bool isUploadWorkload = false)
     {
         _encryption = encryption;
+        _isUploadWorkload = isUploadWorkload;
         _windowDuration = windowDuration ?? TimeSpan.FromSeconds(3.5);
         _stabilizationDelay = stabilizationDelay ?? TimeSpan.FromSeconds(2.0);
         _reevaluationInterval = reevaluationInterval ?? TimeSpan.FromSeconds(30.0);
@@ -2044,7 +2058,7 @@ public sealed class ThroughputAutoTurboOptimizer
     ///   3 連続持続低下でのみ下方向再探索・キュー終盤ロック (2倍残件数)・8%改善 / 15%低下ヒステリシスを適用し、
     ///   余計なワーカー再接続や 20→3 並列の過剰振動を根本的に防止する（サーバー制限による安全減速は常に即時実行）。
     /// </summary>
-    public static ThroughputAutoTurboOptimizer CreateForProduction(EncryptionOption encryption, int? learnedOptimalHint = null)
+    public static ThroughputAutoTurboOptimizer CreateForProduction(EncryptionOption encryption, int? learnedOptimalHint = null, bool isUploadWorkload = false)
         => new(
             encryption: encryption,
             windowDuration: TimeSpan.FromSeconds(5.0),
@@ -2056,7 +2070,8 @@ public sealed class ThroughputAutoTurboOptimizer
             learnedOptimalHint: learnedOptimalHint,
             minOptimizedHoldDuration: TimeSpan.FromSeconds(25.0),
             consecutiveDropsRequiredFromOptimized: 3,
-            queueTailLockMultiplier: 2);
+            queueTailLockMultiplier: 2,
+            isUploadWorkload: isUploadWorkload);
 
     private static string GetMetricBasisLabel(FileSizeBucket bucket)
         => bucket == FileSizeBucket.Small ? "files/s" : "MB/s";
@@ -2332,12 +2347,12 @@ public sealed class ThroughputAutoTurboOptimizer
 
     private int ComputeNextStepSize(int currentWorkers, int ceiling, FileSizeBucket? bucket = null, bool strongSustainedImprovement = false)
     {
-        // v1.8.2 (P2-02): 接続セットアップ時間ではなく実測プロトコル往復時間 (<= 15ms) で低遅延判定する。
-        // 小容量ファイル転送では穏やかな +1/+2 ステップで管理コスト増を抑えつつ、
-        // 8並列到達後も実測性能が明確に継続改善 (strongSustainedImprovement) している場合は +1 並列ずつ再評価を許可する。
+        // v1.9.0 (Auto-Turbo 3.0): 接続セットアップ時間ではなく実測プロトコル往復時間 (<= 15ms) で低遅延判定する。
+        // アップロード時はディスク/復旧ジャーナル/サーバー側リネーム競合が起きやすいためソフト上限を 6 並列（ダウンロードは 8 並列）とし、
+        // ソフト上限到達後も実測性能が明確に継続改善 (strongSustainedImprovement) している場合は +1 並列ずつ安全再評価を許可する。
         if (_observedProtocolRoundTripMs is <= 15.0 && bucket == FileSizeBucket.Small && !_learnedOptimalHint.HasValue)
         {
-            int softLowLatCap = Math.Min(ceiling, 8);
+            int softLowLatCap = Math.Min(ceiling, _isUploadWorkload ? 6 : 8);
             if (currentWorkers < softLowLatCap)
             {
                 int gentleStep = currentWorkers < 4 ? 2 : 1;

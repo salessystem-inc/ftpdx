@@ -293,6 +293,22 @@ public sealed class UploadJournalEntry
     }
 }
 
+/// <summary>
+/// v1.9.0: アップロード復旧ジャーナルの追記型 WAL レコード（SHA-256 ハッシュチェーン検証付き）。
+/// バッチ処理中の高頻度な通常状態遷移（TempUploadPending / TempUploaded / DirectSwapPending / Swapped / Remove）を
+/// 1行追記で永続化し、全件 JSON 再生成・ハッシュ再計算・ファイル置換を大幅削減する。
+/// </summary>
+internal sealed class UploadJournalWalRecord
+{
+    public long G { get; set; }
+    public long Seq { get; set; }
+    public string Op { get; set; } = "U"; // "U" = Upsert/Register, "D" = Remove
+    public string Id { get; set; } = "";
+    public UploadJournalEntry? Entry { get; set; }
+    public string PrevH { get; set; } = "";
+    public string H { get; set; } = "";
+}
+
 public sealed class UploadJournalDocument
 {
     public const int CurrentSchemaVersion = 6;
@@ -358,6 +374,25 @@ internal static class UploadRecoveryJournal
     private static UploadJournalDocument? _cachedDoc;
     private static bool _securedDirOnce;
     private static string? _securedDirPath;
+    private static long _walBaseGen;
+    private static long _walSeq;
+    private static int _walLineCount;
+    private static string _walChainHash = "";
+    private static bool _cachedWalExists;
+    private static long _cachedWalLength;
+    private static long _cachedWalWriteTicks;
+    private static int _walAppendCount;
+    private static int _walCompactionCount;
+    private const int DefaultWalCompactionThreshold = 256;
+
+    internal static int? WalCompactionThresholdOverride { get; set; }
+    internal static int WalAppendCount => Volatile.Read(ref _walAppendCount);
+    internal static int WalCompactionCount => Volatile.Read(ref _walCompactionCount);
+    internal static void ResetMetricsForTest()
+    {
+        Interlocked.Exchange(ref _walAppendCount, 0);
+        Interlocked.Exchange(ref _walCompactionCount, 0);
+    }
 
     private sealed class BatchScopeHandle : IDisposable
     {
@@ -381,7 +416,23 @@ internal static class UploadRecoveryJournal
         _cachedGenExists = false;
         _cachedGenLength = 0;
         _cachedGenWriteTicks = 0;
+        _cachedWalExists = false;
+        _cachedWalLength = 0;
+        _cachedWalWriteTicks = 0;
+        _walBaseGen = 0;
+        _walSeq = 0;
+        _walLineCount = 0;
+        _walChainHash = "";
         _batchBackupSeeded = false;
+    }
+
+    private static string ComputeWalGenesisHash(long baseGen)
+        => ComputeSha256Hex($"URJ-WAL-V1|{baseGen}");
+
+    private static string ComputeWalRecordHash(UploadJournalWalRecord rec)
+    {
+        string entryJson = rec.Entry != null ? JsonSerializer.Serialize(rec.Entry, JsonOpts) : "";
+        return ComputeSha256Hex($"{rec.PrevH}|{rec.G}|{rec.Seq}|{rec.Op}|{rec.Id}|{entryJson}");
     }
 
     private static void CaptureBatchCacheStatUnlocked(UploadJournalDocument doc)
@@ -405,6 +456,18 @@ internal static class UploadRecoveryJournal
             _cachedGenExists = genExists;
             _cachedGenLength = genLen;
             _cachedGenWriteTicks = genTicks;
+            string walPath = WalPath;
+            bool walExists = File.Exists(walPath);
+            long walLen = 0, walTicks = 0;
+            if (walExists)
+            {
+                var wfi = new FileInfo(walPath);
+                walLen = wfi.Length;
+                walTicks = wfi.LastWriteTimeUtc.Ticks;
+            }
+            _cachedWalExists = walExists;
+            _cachedWalLength = walLen;
+            _cachedWalWriteTicks = walTicks;
         }
         catch
         {
@@ -448,9 +511,14 @@ internal static class UploadRecoveryJournal
             {
                 try
                 {
-                    if (_batchSidecarPending && _batchHighestPersistedGen > 0)
+                    // v1.9.0: バッチ終了時に未コンパクションの WAL があれば recovery_journal.json へ原子的に統合確定し .wal を削除
+                    if (_walLineCount > 0 || File.Exists(WalPath))
                     {
-                        // v1.8.1: 外部プロセスが既に上位世代へ進めている場合は絶対に巻き戻さない
+                        var latestDoc = LoadDocumentStrictUnlocked();
+                        SaveDocumentStrictUnlocked(latestDoc, forceCompactWal: true);
+                    }
+                    else if (_batchSidecarPending && _batchHighestPersistedGen > 0)
+                    {
                         long liveSidecar = ReadGenerationSidecarStrict() ?? 0;
                         if (_batchHighestPersistedGen > liveSidecar)
                         {
@@ -477,6 +545,7 @@ internal static class UploadRecoveryJournal
     public static string JournalPath => Path.Combine(EffectiveDirectory, "recovery_journal.json");
     public static string BackupJournalPath => JournalPath + ".bak";
     public static string GenerationSidecarPath => Path.Combine(EffectiveDirectory, "recovery_journal.gen");
+    public static string WalPath => Path.Combine(EffectiveDirectory, "recovery_journal.wal");
 
     private static long ResolveCurrentProcessStartTicks()
     {
@@ -1183,7 +1252,10 @@ internal static class UploadRecoveryJournal
             entry.OwnerProcessStartUtcTicks = CurrentProcessStartUtcTicks;
             entry.UpdatedAtUtc = DateTime.UtcNow.ToString("O");
             doc.Entries.Add(entry);
-            SaveDocumentStrictUnlocked(doc);
+            if (!TryAppendWalMutationUnlocked(doc, op: "U", entry.Id, entry))
+            {
+                SaveDocumentStrictUnlocked(doc, forceCompactWal: true);
+            }
             MarkActiveInProcess(entry.Id);
             return true;
         });
@@ -1318,7 +1390,10 @@ internal static class UploadRecoveryJournal
             int idx = doc.Entries.FindIndex(x => string.Equals(x.Id, entry.Id, StringComparison.Ordinal));
             if (idx >= 0) doc.Entries[idx] = entry;
             else doc.Entries.Add(entry);
-            SaveDocumentStrictUnlocked(doc);
+            if (!TryAppendWalMutationUnlocked(doc, op: "U", entry.Id, entry))
+            {
+                SaveDocumentStrictUnlocked(doc, forceCompactWal: true);
+            }
             return true;
         });
     }
@@ -1329,7 +1404,13 @@ internal static class UploadRecoveryJournal
         {
             var doc = LoadDocumentStrictUnlocked();
             int removed = doc.Entries.RemoveAll(x => string.Equals(x.Id, entryId, StringComparison.Ordinal));
-            if (removed > 0) SaveDocumentStrictUnlocked(doc);
+            if (removed > 0)
+            {
+                if (!TryAppendWalMutationUnlocked(doc, op: "D", entryId, null))
+                {
+                    SaveDocumentStrictUnlocked(doc, forceCompactWal: true);
+                }
+            }
             UnmarkActiveInProcess(entryId);
             return true;
         });
@@ -1901,11 +1982,23 @@ internal static class UploadRecoveryJournal
                     gLen = gfi.Length;
                     gTicks = gfi.LastWriteTimeUtc.Ticks;
                 }
+                string wp = WalPath;
+                bool wExists = File.Exists(wp);
+                long wLen = 0, wTicks = 0;
+                if (wExists)
+                {
+                    var wfi = new FileInfo(wp);
+                    wLen = wfi.Length;
+                    wTicks = wfi.LastWriteTimeUtc.Ticks;
+                }
                 if (fi.Length == _cachedDocLength &&
                     fi.LastWriteTimeUtc.Ticks == _cachedDocWriteTicks &&
                     gExists == _cachedGenExists &&
                     gLen == _cachedGenLength &&
-                    gTicks == _cachedGenWriteTicks)
+                    gTicks == _cachedGenWriteTicks &&
+                    wExists == _cachedWalExists &&
+                    wLen == _cachedWalLength &&
+                    wTicks == _cachedWalWriteTicks)
                 {
                     return _cachedDoc;
                 }
@@ -1949,6 +2042,7 @@ internal static class UploadRecoveryJournal
             {
                 WriteGenerationSidecarAtomic(primaryDoc.Generation);
             }
+            ApplyWalIfPresentStrictUnlocked(primaryDoc);
             return primaryDoc;
         }
 
@@ -1986,7 +2080,223 @@ internal static class UploadRecoveryJournal
             $"復旧ジャーナル({JournalPath})が破損または改ざん検知されたため、古い世代への誤復元を防ぐ目的で安全停止しました。\n退避先: {corruptBackup}");
     }
 
-    private static void SaveDocumentStrictUnlocked(UploadJournalDocument doc)
+    private static bool IsRiskyJournalState(UploadJournalState state)
+        => state is UploadJournalState.CommitStateUnknown
+            or UploadJournalState.ManualReviewRequired
+            or UploadJournalState.RollbackPending
+            or UploadJournalState.OldStagedPending;
+
+    /// <summary>
+    /// v1.9.0: recovery_journal.wal が存在する場合、SHA-256 ハッシュチェーンと世代・連番を厳格検証したうえで
+    /// primaryDoc.Entries へ順番に再生適用する。旧世代残骸は安全清掃し、改ざん・破損は安全停止する。
+    /// </summary>
+    private static void ApplyWalIfPresentStrictUnlocked(UploadJournalDocument primaryDoc)
+    {
+        string wp = WalPath;
+        if (!PathExistsOrThrowIfInaccessible(wp))
+        {
+            _walBaseGen = primaryDoc.Generation;
+            _walSeq = 0;
+            _walLineCount = 0;
+            _walChainHash = ComputeWalGenesisHash(primaryDoc.Generation);
+            return;
+        }
+
+        string[] lines;
+        try
+        {
+            lines = File.ReadAllLines(wp, new UTF8Encoding(false));
+        }
+        catch (Exception ex)
+        {
+            throw new NonRetryableTransferException(
+                SafeUploadOutcome.RecoveryRequired,
+                $"復旧ジャーナルWAL({wp})の読み込みに失敗したため安全停止しました: {ex.Message}",
+                ex);
+        }
+
+        long expectedSeq = 1;
+        string expectedPrevH = ComputeWalGenesisHash(primaryDoc.Generation);
+        int applied = 0;
+        bool sawOlderGenOnly = false;
+        bool sawCurrentGen = false;
+
+        foreach (string rawLine in lines)
+        {
+            if (string.IsNullOrWhiteSpace(rawLine)) continue;
+            UploadJournalWalRecord? rec;
+            try
+            {
+                rec = JsonSerializer.Deserialize<UploadJournalWalRecord>(rawLine, JsonOpts);
+            }
+            catch (Exception ex)
+            {
+                string corruptWal = $"{wp}.corrupt.{DateTime.Now:yyyyMMddHHmmss}";
+                try { File.Copy(wp, corruptWal, overwrite: true); } catch { }
+                throw new NonRetryableTransferException(
+                    SafeUploadOutcome.RecoveryRequired,
+                    $"復旧ジャーナルWAL({wp})が破損しているため安全停止しました。\n退避先: {corruptWal}",
+                    ex);
+            }
+
+            if (rec == null || string.IsNullOrWhiteSpace(rec.Id) || string.IsNullOrWhiteSpace(rec.H))
+            {
+                string corruptWal = $"{wp}.corrupt.{DateTime.Now:yyyyMMddHHmmss}";
+                try { File.Copy(wp, corruptWal, overwrite: true); } catch { }
+                throw new NonRetryableTransferException(
+                    SafeUploadOutcome.RecoveryRequired,
+                    $"復旧ジャーナルWAL({wp})に不正なレコードが含まれているため安全停止しました。\n退避先: {corruptWal}");
+            }
+
+            if (rec.G < primaryDoc.Generation)
+            {
+                if (sawCurrentGen)
+                {
+                    throw new NonRetryableTransferException(
+                        SafeUploadOutcome.RecoveryRequired,
+                        $"復旧ジャーナルWAL({wp})に世代混在が検出されたため安全停止しました。");
+                }
+                sawOlderGenOnly = true;
+                continue;
+            }
+            if (rec.G > primaryDoc.Generation)
+            {
+                throw new NonRetryableTransferException(
+                    SafeUploadOutcome.RecoveryRequired,
+                    $"復旧ジャーナルWAL({wp})の世代({rec.G})がベース世代({primaryDoc.Generation})より新しいため、ベース巻き戻りの可能性を検知して安全停止しました。");
+            }
+            if (sawOlderGenOnly)
+            {
+                throw new NonRetryableTransferException(
+                    SafeUploadOutcome.RecoveryRequired,
+                    $"復旧ジャーナルWAL({wp})に旧世代と現世代の混在が検出されたため安全停止しました。");
+            }
+
+            sawCurrentGen = true;
+            if (rec.Seq != expectedSeq ||
+                !string.Equals(rec.PrevH, expectedPrevH, StringComparison.OrdinalIgnoreCase) ||
+                !string.Equals(rec.H, ComputeWalRecordHash(rec), StringComparison.OrdinalIgnoreCase))
+            {
+                string corruptWal = $"{wp}.corrupt.{DateTime.Now:yyyyMMddHHmmss}";
+                try { File.Copy(wp, corruptWal, overwrite: true); } catch { }
+                throw new NonRetryableTransferException(
+                    SafeUploadOutcome.RecoveryRequired,
+                    $"復旧ジャーナルWAL({wp})のハッシュチェーンまたは連番不整合（改ざん・途中欠落）を検知したため安全停止しました。\n退避先: {corruptWal}");
+            }
+
+            if (string.Equals(rec.Op, "D", StringComparison.Ordinal))
+            {
+                primaryDoc.Entries.RemoveAll(x => string.Equals(x.Id, rec.Id, StringComparison.Ordinal));
+            }
+            else if (string.Equals(rec.Op, "U", StringComparison.Ordinal) && rec.Entry != null)
+            {
+                int idx = primaryDoc.Entries.FindIndex(x => string.Equals(x.Id, rec.Id, StringComparison.Ordinal));
+                if (idx >= 0) primaryDoc.Entries[idx] = rec.Entry;
+                else primaryDoc.Entries.Add(rec.Entry);
+            }
+            else
+            {
+                throw new NonRetryableTransferException(
+                    SafeUploadOutcome.RecoveryRequired,
+                    $"復旧ジャーナルWAL({wp})に未知の操作種別({rec.Op})が検出されたため安全停止しました。");
+            }
+
+            expectedPrevH = rec.H;
+            expectedSeq++;
+            applied++;
+        }
+
+        if (sawOlderGenOnly && !sawCurrentGen)
+        {
+            try { File.Delete(wp); } catch { }
+            _walBaseGen = primaryDoc.Generation;
+            _walSeq = 0;
+            _walLineCount = 0;
+            _walChainHash = ComputeWalGenesisHash(primaryDoc.Generation);
+            return;
+        }
+
+        _walBaseGen = primaryDoc.Generation;
+        _walSeq = expectedSeq - 1;
+        _walLineCount = applied;
+        _walChainHash = expectedPrevH;
+    }
+
+    private static bool TryAppendWalMutationUnlocked(UploadJournalDocument doc, string op, string entryId, UploadJournalEntry? entry)
+    {
+        if (_activeBatchScopeDepth <= 0) return false;
+        if (entry != null && IsRiskyJournalState(entry.State)) return false;
+        if (doc.Entries.Any(e => IsRiskyJournalState(e.State))) return false;
+
+        int threshold = WalCompactionThresholdOverride ?? DefaultWalCompactionThreshold;
+        if (_walLineCount + 1 >= threshold) return false;
+
+        if (!File.Exists(JournalPath) || doc.Generation <= 0)
+        {
+            return false;
+        }
+
+        string dir = EffectiveDirectory;
+        if (!string.IsNullOrEmpty(dir) &&
+            (!_securedDirOnce || !string.Equals(_securedDirPath, dir, StringComparison.OrdinalIgnoreCase) || !Directory.Exists(dir)))
+        {
+            PlatformServices.AppDataPaths.EnsureSecureDirectory(dir);
+            _securedDirOnce = true;
+            _securedDirPath = dir;
+        }
+
+        if (_walBaseGen != doc.Generation || string.IsNullOrEmpty(_walChainHash))
+        {
+            _walBaseGen = doc.Generation;
+            _walSeq = 0;
+            _walLineCount = 0;
+            _walChainHash = ComputeWalGenesisHash(doc.Generation);
+        }
+
+        var rec = new UploadJournalWalRecord
+        {
+            G = doc.Generation,
+            Seq = _walSeq + 1,
+            Op = op,
+            Id = entryId,
+            Entry = entry,
+            PrevH = _walChainHash
+        };
+        rec.H = ComputeWalRecordHash(rec);
+        string line = JsonSerializer.Serialize(rec, JsonOpts) + "\n";
+        byte[] bytes = new UTF8Encoding(false).GetBytes(line);
+
+        string wp = WalPath;
+        bool walWasNew = !File.Exists(wp);
+        try
+        {
+            using (var fs = new FileStream(wp, FileMode.Append, FileAccess.Write, FileShare.Read, 4096, FileOptions.None))
+            {
+                fs.Write(bytes, 0, bytes.Length);
+            }
+            if (walWasNew)
+            {
+                PlatformServices.AppDataPaths.EnsureSecureFile(wp);
+            }
+        }
+        catch (Exception ex)
+        {
+            InvalidateBatchCacheUnlocked();
+            throw new NonRetryableTransferException(
+                SafeUploadOutcome.RecoveryRequired,
+                $"復旧ジャーナルWAL({wp})の追記に失敗しました（データ保護のため操作を中止します）: {ex.Message}",
+                ex);
+        }
+
+        _walSeq = rec.Seq;
+        _walLineCount++;
+        _walChainHash = rec.H;
+        Interlocked.Increment(ref _walAppendCount);
+        CaptureBatchCacheStatUnlocked(doc);
+        return true;
+    }
+
+    private static void SaveDocumentStrictUnlocked(UploadJournalDocument doc, bool forceCompactWal = false)
     {
         string dir = EffectiveDirectory;
         if (!string.IsNullOrEmpty(dir) &&
@@ -2038,7 +2348,18 @@ internal static class UploadRecoveryJournal
                 ex);
         }
 
-        if (inBatch && !hasRiskyState)
+        bool hadWal = _walLineCount > 0 || File.Exists(WalPath);
+        if (hadWal || forceCompactWal)
+        {
+            try { if (File.Exists(WalPath)) File.Delete(WalPath); } catch { }
+            if (hadWal) Interlocked.Increment(ref _walCompactionCount);
+        }
+        _walBaseGen = doc.Generation;
+        _walSeq = 0;
+        _walLineCount = 0;
+        _walChainHash = ComputeWalGenesisHash(doc.Generation);
+
+        if (inBatch && !hasRiskyState && !forceCompactWal)
         {
             _batchSidecarPending = true;
             if (doc.Generation > _batchHighestPersistedGen) _batchHighestPersistedGen = doc.Generation;

@@ -20851,5 +20851,305 @@ public sealed class PlatformServicesTests : IDisposable
             DownloadPathOwnershipMap.MapDirectoryOverride = prevMap;
         }
     }
+
+    [Fact]
+    public void UploadRecoveryJournal_BatchScopeAppendsChainedWalAndCompactsCleanlyOnDispose()
+    {
+        // v1.9.0 (Improvement #2):
+        // Inside BeginBatchScope(), normal upload transitions append SHA-256 chained lines to recovery_journal.wal
+        // instead of rewriting recovery_journal.json on every transition, and compact atomically on Dispose!
+        string jDir = Path.Combine(_tempRoot, "v190_urj_wal_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(jDir);
+        string? prevDir = UploadRecoveryJournal.JournalDirectoryOverride;
+        int? prevThresh = UploadRecoveryJournal.WalCompactionThresholdOverride;
+        try
+        {
+            UploadRecoveryJournal.JournalDirectoryOverride = jDir;
+            UploadRecoveryJournal.WalCompactionThresholdOverride = 256;
+            UploadRecoveryJournal.ResetMetricsForTest();
+
+            using (UploadRecoveryJournal.BeginBatchScope())
+            {
+                for (int i = 0; i < 30; i++)
+                {
+                    var e = new UploadJournalEntry
+                    {
+                        Id = $"wal-entry-{i}",
+                        Host = "127.0.0.1", Port = 21, User = "u",
+                        ResourceKey = "ftp://127.0.0.1:21|u",
+                        SiteKey = "ftp://127.0.0.1:21|u",
+                        RemotePath = $"/wal/f_{i:000}.txt",
+                        TempRemotePath = $"/wal/.t_{i:000}.ftpdxtmp",
+                        OldRemotePath = $"/wal/.o_{i:000}.ftpdxold",
+                        ExpectedNewSize = 512,
+                        State = UploadJournalState.TempUploadPending
+                    };
+                    UploadRecoveryJournal.RegisterNewStrict(e);
+                    e.State = UploadJournalState.TempUploaded;
+                    UploadRecoveryJournal.UpsertStrict(e);
+                    e.State = UploadJournalState.DirectSwapPending;
+                    UploadRecoveryJournal.UpsertStrict(e);
+                    UploadRecoveryJournal.RemoveStrict(e.Id);
+                }
+
+                Assert.True(UploadRecoveryJournal.WalAppendCount >= 115, $"Expected >=115 WAL appends, got {UploadRecoveryJournal.WalAppendCount}");
+                Assert.True(File.Exists(UploadRecoveryJournal.WalPath));
+            }
+
+            Assert.False(File.Exists(UploadRecoveryJournal.WalPath));
+            Assert.True(UploadRecoveryJournal.WalCompactionCount >= 1);
+            Assert.Empty(UploadRecoveryJournal.LoadForResourceStrict("ftp://127.0.0.1:21|u"));
+        }
+        finally
+        {
+            UploadRecoveryJournal.WalCompactionThresholdOverride = prevThresh;
+            UploadRecoveryJournal.JournalDirectoryOverride = prevDir;
+        }
+    }
+
+    [Fact]
+    public void UploadRecoveryJournal_WalCrashRecoveryReplaysUncompactedEntriesAndDetectsTampering()
+    {
+        // v1.9.0 (Improvement #2):
+        // 1) Simulate crash before EndBatchScopeStrict by copying journal + wal + gen to a fresh directory:
+        //    cold reload MUST replay the uncompacted WAL entry so recovery sees the active in-flight upload!
+        // 2) Tampering with a byte inside recovery_journal.wal MUST fail safely with RecoveryRequired!
+        string jDir = Path.Combine(_tempRoot, "v190_urj_crash_" + Guid.NewGuid().ToString("N"));
+        string crashCloneDir = Path.Combine(_tempRoot, "v190_urj_crash_clone_" + Guid.NewGuid().ToString("N"));
+        string tamperCloneDir = Path.Combine(_tempRoot, "v190_urj_tamper_clone_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(jDir);
+        Directory.CreateDirectory(crashCloneDir);
+        Directory.CreateDirectory(tamperCloneDir);
+        string? prevDir = UploadRecoveryJournal.JournalDirectoryOverride;
+        try
+        {
+            UploadRecoveryJournal.JournalDirectoryOverride = jDir;
+            using (UploadRecoveryJournal.BeginBatchScope())
+            {
+                var e0 = new UploadJournalEntry
+                {
+                    Id = "seed-0", Host = "127.0.0.1", Port = 21, User = "u",
+                    ResourceKey = "ftp://127.0.0.1:21|u", SiteKey = "ftp://127.0.0.1:21|u",
+                    RemotePath = "/wal/seed.txt", TempRemotePath = "/wal/.t0", OldRemotePath = "/wal/.o0",
+                    ExpectedNewSize = 10, State = UploadJournalState.TempUploadPending
+                };
+                UploadRecoveryJournal.RegisterNewStrict(e0);
+                UploadRecoveryJournal.RemoveStrict(e0.Id);
+
+                var eCrash = new UploadJournalEntry
+                {
+                    Id = "inflight-crash-1", Host = "127.0.0.1", Port = 21, User = "u",
+                    ResourceKey = "ftp://127.0.0.1:21|u", SiteKey = "ftp://127.0.0.1:21|u",
+                    RemotePath = "/wal/crashed.txt", TempRemotePath = "/wal/.tc", OldRemotePath = "/wal/.oc",
+                    ExpectedNewSize = 2048, State = UploadJournalState.TempUploaded
+                };
+                UploadRecoveryJournal.RegisterNewStrict(eCrash);
+                Assert.True(File.Exists(UploadRecoveryJournal.WalPath));
+
+                foreach (var fn in new[] { "recovery_journal.json", "recovery_journal.gen", "recovery_journal.wal" })
+                {
+                    string src = Path.Combine(jDir, fn);
+                    if (File.Exists(src))
+                    {
+                        File.Copy(src, Path.Combine(crashCloneDir, fn), overwrite: true);
+                        File.Copy(src, Path.Combine(tamperCloneDir, fn), overwrite: true);
+                    }
+                }
+                UploadRecoveryJournal.RemoveStrict(eCrash.Id);
+            }
+
+            UploadRecoveryJournal.JournalDirectoryOverride = crashCloneDir;
+            var recovered = UploadRecoveryJournal.LoadForResourceStrict("ftp://127.0.0.1:21|u");
+            Assert.Single(recovered);
+            Assert.Equal("inflight-crash-1", recovered[0].Id);
+            Assert.Equal(UploadJournalState.TempUploaded, recovered[0].State);
+
+            string tamperedWal = Path.Combine(tamperCloneDir, "recovery_journal.wal");
+            string origWalText = File.ReadAllText(tamperedWal, new UTF8Encoding(false));
+            File.WriteAllText(tamperedWal, origWalText.Replace("/wal/crashed.txt", "/wal/hacked.txt"), new UTF8Encoding(false));
+            UploadRecoveryJournal.JournalDirectoryOverride = tamperCloneDir;
+            var ex = Assert.Throws<NonRetryableTransferException>(() => UploadRecoveryJournal.LoadForResourceStrict("ftp://127.0.0.1:21|u"));
+            Assert.Equal(SafeUploadOutcome.RecoveryRequired, ex.Outcome);
+        }
+        finally
+        {
+            UploadRecoveryJournal.JournalDirectoryOverride = prevDir;
+        }
+    }
+
+    [Fact]
+    public void UploadRecoveryJournal_RiskyStateImmediatelyCompactsWalToBaseJournal()
+    {
+        // v1.9.0 (Improvement #2):
+        // Transitioning any entry to a risky state (e.g. ManualReviewRequired) MUST immediately flush/compact WAL
+        // into recovery_journal.json and sync .gen sidecar so recovery state is never left in uncompacted WAL!
+        string jDir = Path.Combine(_tempRoot, "v190_urj_risky_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(jDir);
+        string? prevDir = UploadRecoveryJournal.JournalDirectoryOverride;
+        try
+        {
+            UploadRecoveryJournal.JournalDirectoryOverride = jDir;
+            using (UploadRecoveryJournal.BeginBatchScope())
+            {
+                var e = new UploadJournalEntry
+                {
+                    Id = "risky-1", Host = "127.0.0.1", Port = 21, User = "u",
+                    ResourceKey = "ftp://127.0.0.1:21|u", SiteKey = "ftp://127.0.0.1:21|u",
+                    RemotePath = "/wal/r.txt", TempRemotePath = "/wal/.tr", OldRemotePath = "/wal/.or",
+                    ExpectedNewSize = 100, State = UploadJournalState.TempUploadPending
+                };
+                UploadRecoveryJournal.RegisterNewStrict(e);
+                e.State = UploadJournalState.TempUploaded;
+                UploadRecoveryJournal.UpsertStrict(e);
+                Assert.True(File.Exists(UploadRecoveryJournal.WalPath));
+
+                e.State = UploadJournalState.ManualReviewRequired;
+                UploadRecoveryJournal.UpsertStrict(e);
+                Assert.False(File.Exists(UploadRecoveryJournal.WalPath));
+                UploadRecoveryJournal.RemoveStrict(e.Id);
+            }
+        }
+        finally
+        {
+            UploadRecoveryJournal.JournalDirectoryOverride = prevDir;
+        }
+    }
+
+    [Fact]
+    public async Task ExecuteSafeUploadCoreAsync_UsesSingleRttAtomicTempVerifyDelegateWhenProvided()
+    {
+        // v1.9.0 (Improvement #3):
+        // When VerifyTempKindAndSizeAtomicAsync is provided, EnsureTempReadyBeforeSwapAsync MUST verify
+        // BOTH kind and size in 1 RTT without invoking separate CheckTempExistsAsync!
+        string dir = Path.Combine(_tempRoot, "v190_atomic_verify_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        string localSrc = Path.Combine(dir, "sample.txt");
+        File.WriteAllText(localSrc, "HELLO_V190", new UTF8Encoding(false));
+        var conn = new FtpConnectionInfo("ftp.example.jp", 21, "deploy", "secret", EncryptionOption.PlainFtp);
+
+        int atomicTempVerifyCalls = 0;
+        int separateTempExistsCalls = 0;
+        int renameCalls = 0;
+
+        var ops = new FtpTransferEngine.SafeUploadRemoteOps
+        {
+            GetInitialOriginalSizeAsync = (_, _) => Task.FromResult(-1L),
+            UploadTempAsync = (_, _, _) => Task.FromResult(FluentFTP.FtpStatus.Success),
+            VerifyUploadedTempSizeAsync = (_, _, _) => Task.FromResult(10L),
+            VerifyTempKindAndSizeAtomicAsync = (_, _, _) =>
+            {
+                atomicTempVerifyCalls++;
+                return Task.FromResult((RemoteFileExistence.Exists, 10L));
+            },
+            CheckTempExistsAsync = (_, _) => { separateTempExistsCalls++; return Task.FromResult(RemoteFileExistence.Exists); },
+            CheckMainExistsAsync = (_, _) => Task.FromResult(RemoteFileExistence.NotFound),
+            VerifyPublishedMainSizeAsync = (_, _) => Task.FromResult(10L),
+            RenameAsync = (_, _, _) => { renameCalls++; return Task.CompletedTask; },
+            VerifyDirectSwapOutcomeAsync = (_, _, _) => Task.FromResult((true, false)),
+            EnsureConnectedAsync = _ => Task.CompletedTask,
+            GetVerifiedRemoteSizeAsync = (_, _) => Task.FromResult(-2L),
+            ConfirmOldStagedAsync = (_, _) => Task.FromResult(OldStageConfirmation.ConfirmedNotStaged),
+            DeleteOldAndVerifyGoneAsync = (_, _) => Task.FromResult(true),
+            TryRollbackOldAsync = (_, _, _) => Task.FromResult(RollbackOutcome.Restored),
+            IsMainConfirmedPresentAsync = _ => Task.FromResult(true),
+            TryDeleteTempWithReconnectAsync = _ => Task.FromResult(true)
+        };
+
+        var outcome = await FtpTransferEngine.ExecuteSafeUploadCoreAsync(
+            conn, "sess-v190-atomic-ok", localSrc, "/sample.txt", 10L, ops, null, _ => { }, CancellationToken.None);
+
+        Assert.Equal(SafeUploadOutcome.Completed, outcome);
+        Assert.Equal(1, atomicTempVerifyCalls);
+        Assert.Equal(0, separateTempExistsCalls);
+        Assert.Equal(1, renameCalls);
+    }
+
+    [Fact]
+    public async Task ExecuteSafeUploadCoreAsync_AtomicTempVerifyBlocksNonFileOrSizeMismatchBeforeSwap()
+    {
+        // v1.9.0 (Improvement #3 safety):
+        // If VerifyTempKindAndSizeAtomicAsync reports a non-regular file (Unknown) or size mismatch,
+        // swap MUST abort with CommitStateUnknown and NEVER invoke RenameAsync!
+        string dir = Path.Combine(_tempRoot, "v190_atomic_block_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        string localSrc = Path.Combine(dir, "sample.txt");
+        File.WriteAllText(localSrc, "HELLO_V190", new UTF8Encoding(false));
+        var conn = new FtpConnectionInfo("ftp.example.jp", 21, "deploy", "secret", EncryptionOption.PlainFtp);
+        string resKey = FtpTransferEngine.BuildResourceKey(conn.Host, conn.Port, conn.User);
+
+        int renameCalls = 0;
+        var ops = new FtpTransferEngine.SafeUploadRemoteOps
+        {
+            GetInitialOriginalSizeAsync = (_, _) => Task.FromResult(-1L),
+            UploadTempAsync = (_, _, _) => Task.FromResult(FluentFTP.FtpStatus.Success),
+            VerifyUploadedTempSizeAsync = (_, _, _) => Task.FromResult(10L),
+            VerifyTempKindAndSizeAtomicAsync = (_, _, _) => Task.FromResult((RemoteFileExistence.Unknown, -2L)),
+            CheckMainExistsAsync = (_, _) => Task.FromResult(RemoteFileExistence.NotFound),
+            RenameAsync = (_, _, _) => { renameCalls++; return Task.CompletedTask; },
+            VerifyDirectSwapOutcomeAsync = (_, _, _) => Task.FromResult((false, true)),
+            EnsureConnectedAsync = _ => Task.CompletedTask,
+            GetVerifiedRemoteSizeAsync = (_, _) => Task.FromResult(-2L),
+            ConfirmOldStagedAsync = (_, _) => Task.FromResult(OldStageConfirmation.ConfirmedNotStaged),
+            DeleteOldAndVerifyGoneAsync = (_, _) => Task.FromResult(true),
+            TryRollbackOldAsync = (_, _, _) => Task.FromResult(RollbackOutcome.Restored),
+            IsMainConfirmedPresentAsync = _ => Task.FromResult(false),
+            TryDeleteTempWithReconnectAsync = _ => Task.FromResult(true)
+        };
+
+        try
+        {
+            var ex = await Assert.ThrowsAsync<NonRetryableTransferException>(() =>
+                FtpTransferEngine.ExecuteSafeUploadCoreAsync(
+                    conn, "sess-v190-atomic-blk", localSrc, "/sample.txt", 10L, ops, null, _ => { }, CancellationToken.None));
+            Assert.Equal(SafeUploadOutcome.CommitStateUnknown, ex.Outcome);
+            Assert.Equal(0, renameCalls);
+        }
+        finally
+        {
+            foreach (var e in UploadRecoveryJournal.LoadForResourceStrict(resKey)) UploadRecoveryJournal.RemoveStrict(e.Id);
+        }
+    }
+
+    [Fact]
+    public void ThroughputAutoTurboOptimizer_UploadWorkloadAppliesTighterLowLatencySoftCap6WithReevalOnStrongGain()
+    {
+        // v1.9.0 (Improvement #5):
+        // On ultra-low-latency small-file uploads (CmdRTT = 2ms), soft cap is 6 workers to curb journal/disk contention,
+        // while strong sustained improvement still permits +1 gentle expansion to 7 workers!
+        var optUpload = new ThroughputAutoTurboOptimizer(
+            EncryptionOption.PlainFtp, windowDuration: TimeSpan.FromSeconds(3), stabilizationDelay: TimeSpan.Zero, isUploadWorkload: true);
+        optUpload.ObserveProtocolRoundTripMs(2.0);
+        optUpload.EvaluateWindow(0.5, 0, 0, 5, 5, 32, false, 500, FileSizeBucket.Small);
+        var dTo6 = optUpload.EvaluateWindow(4.0, 1_000_000, 35, 5, 5, 32, false, 465, FileSizeBucket.Small);
+        Assert.Equal(AutoTurboSpeedAction.RampUp, dTo6.Action);
+        Assert.Equal(6, dTo6.TargetWorkers);
+
+        var dMild = optUpload.EvaluateWindow(8.0, 1_530_000, 72, 6, 6, 32, false, 428, FileSizeBucket.Small);
+        Assert.Equal(AutoTurboSpeedAction.LockOptimal, dMild.Action);
+        Assert.Equal(6, dMild.TargetWorkers);
+
+        var optStrong = new ThroughputAutoTurboOptimizer(
+            EncryptionOption.PlainFtp, windowDuration: TimeSpan.FromSeconds(3), stabilizationDelay: TimeSpan.Zero, isUploadWorkload: true);
+        optStrong.ObserveProtocolRoundTripMs(2.0);
+        optStrong.EvaluateWindow(0.5, 0, 0, 5, 5, 32, false, 500, FileSizeBucket.Small);
+        optStrong.EvaluateWindow(4.0, 1_000_000, 35, 5, 5, 32, false, 465, FileSizeBucket.Small);
+        var dStrong = optStrong.EvaluateWindow(8.0, 2_600_000, 99, 6, 6, 32, false, 401, FileSizeBucket.Small);
+        Assert.Equal(AutoTurboSpeedAction.RampUp, dStrong.Action);
+        Assert.Equal(7, dStrong.TargetWorkers);
+    }
+
+    [Fact]
+    public void TransferPerformanceMonitor_RecordsAndExportsFinalizationDuration()
+    {
+        // v1.9.0 (Improvement #4):
+        // FinalizationDuration is recorded cleanly and exported in both text report and JSON!
+        var mon = new TransferPerformanceMonitor("PlainFtp", "Upload", true, false, 50, 5, () => TimeSpan.FromSeconds(2.0));
+        mon.RecordConnectionReused();
+        mon.RecordFinalizationDuration(TimeSpan.FromMilliseconds(14.5));
+        var report = mon.BuildFinalReport(5, completedOverride: 50, transferredBytesOverride: 1024 * 50);
+        Assert.Equal(TimeSpan.FromMilliseconds(14.5), report.DetailedDiagnostics!.FinalizationDuration);
+        Assert.Contains("Finalize=", report.FormatTextReport());
+        Assert.Contains("\"finalizationMs\": 14.5", report.ToJson());
+    }
 }
 

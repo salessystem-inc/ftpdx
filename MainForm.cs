@@ -15,7 +15,7 @@ namespace FTPDX;
 
 public class MainForm : Form
 {
-    private const string AppVersion = "v1.8.2";
+    private const string AppVersion = "v1.9.0";
 
     private readonly FtpTransferEngine _engine = new();
     private CancellationTokenSource? _transferCts;
@@ -5967,6 +5967,9 @@ public class MainForm : Form
         EnqueueLog($"=== {doneMsg} ===");
         _lblStatus.Text = doneMsg;
         _sslHint.Text = T("status.hint");
+        // v1.9.0: 完了ステータスと最終ログを 100ms タイマーや一覧再読込を待たず即時 UI 反映する
+        FlushAllPendingLogsNow();
+        _lblStatus.Refresh();
         if (_engine.IsConfigured) _ = RefreshPendingRecoveryBadgeAsync();
     }
 
@@ -7591,13 +7594,26 @@ public class MainForm : Form
         Interlocked.Exchange(ref _progBytes, bytes);
     }
 
+    private void FlushAllPendingLogsNow()
+    {
+        if (_logQueue.IsEmpty) return;
+        var sb = new StringBuilder();
+        while (_logQueue.TryDequeue(out var line))
+        {
+            sb.AppendLine(line);
+        }
+        if (sb.Length == 0) return;
+        if (_txtLog.TextLength > 60000) _txtLog.Clear();
+        _txtLog.AppendText(sb.ToString());
+    }
+
     private void FlushUiUpdates()
     {
         if (!_logQueue.IsEmpty)
         {
             var sb = new StringBuilder();
             int count = 0;
-            while (count < 60 && _logQueue.TryDequeue(out var line))
+            while (count < 500 && _logQueue.TryDequeue(out var line))
             {
                 sb.AppendLine(line);
                 count++;
