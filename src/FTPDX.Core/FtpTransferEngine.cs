@@ -1850,6 +1850,91 @@ internal static class DownloadPathOwnershipMap
     private static bool _cachedRequireWalHashChain = false;
     private static IncrementalHash? _cachedWalPrefixHasher;
     private static DownloadOwnershipIndex? _cachedIndex;
+    private static int _batchCommitScopeDepth;
+    private static int _batchUnflushedWalRecords;
+    private static bool _batchSidecarDirty;
+    private static string? _batchDirtyMapPath;
+    private const int BatchFlushIntervalRecords = 64;
+
+    private sealed class BatchCommitScopeHandle : IDisposable
+    {
+        private int _disposed;
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+            EndBatchCommitScopeStrict();
+        }
+    }
+
+    public static IDisposable BeginBatchCommitScope()
+    {
+        ExecuteWithLockStrict(() =>
+        {
+            _batchCommitScopeDepth++;
+            return true;
+        });
+        return new BatchCommitScopeHandle();
+    }
+
+    /// <summary>
+    /// v1.8.1: クロスプロセス排他ロック内で未 fsync WAL を安全に永続フラッシュし、
+    /// 別プロセスが進めた世代／シーケンスを絶対に巻き戻さない条件で .gen サイドカーを同期する。
+    /// ハンドルをロック外へ持ち越さないため、別プロセスとの共有違反は一切発生しない。
+    /// </summary>
+    private static void FlushBatchCommitStateUnlocked(bool syncBeforeSidecar = true)
+    {
+        bool hadDirty = _batchUnflushedWalRecords > 0 || _batchSidecarDirty;
+        string? dirtyPath = _batchDirtyMapPath;
+        _batchUnflushedWalRecords = 0;
+        _batchSidecarDirty = false;
+        _batchDirtyMapPath = null;
+        if (!hadDirty) return;
+        if (!string.IsNullOrEmpty(dirtyPath) && !string.Equals(dirtyPath, MapFilePath, StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
+
+        string wal = WalFilePath;
+        if (File.Exists(wal))
+        {
+            using var fs = new FileStream(wal, FileMode.Open, FileAccess.Write, FileShare.Read, 4096, FileOptions.None);
+            fs.Flush(flushToDisk: true);
+        }
+
+        if (syncBeforeSidecar)
+        {
+            // 別プロセスによる更新があれば先に最新状態へ同期し、世代／LatestSeq 逆行を構造的に防止する
+            EnsureSyncedIndexUnlocked(forMutation: false);
+        }
+
+        var liveSidecar = ReadGenSidecarStrictUnlocked();
+        bool shouldAdvanceSidecar =
+            !liveSidecar.Exists ||
+            liveSidecar.IsLegacy3Field ||
+            (liveSidecar.Generation == _cachedGeneration && _cachedCurrentSeq > liveSidecar.LatestSeq) ||
+            (_cachedGeneration > liveSidecar.Generation);
+        if (shouldAdvanceSidecar && _cachedIndex != null && string.Equals(_cachedMapPath, MapFilePath, StringComparison.OrdinalIgnoreCase))
+        {
+            var walStat = StatFileStrict(wal);
+            _cachedWalExists = walStat.Exists;
+            _cachedWalLength = walStat.Length;
+            _cachedWalWriteTicks = walStat.WriteTicks;
+            WriteGenSidecarStrictUnlocked(_cachedGeneration, _cachedBaseSeq, _cachedCurrentSeq, hasWal: _cachedWalLineCount > 0);
+        }
+    }
+
+    private static void EndBatchCommitScopeStrict()
+    {
+        ExecuteWithLockStrict(() =>
+        {
+            if (_batchCommitScopeDepth > 0) _batchCommitScopeDepth--;
+            if (_batchCommitScopeDepth == 0)
+            {
+                FlushBatchCommitStateUnlocked(syncBeforeSidecar: true);
+            }
+            return true;
+        });
+    }
 
     private static string? _mapDirectoryOverride;
     internal static string? MapDirectoryOverride
@@ -1884,6 +1969,9 @@ internal static class DownloadPathOwnershipMap
 
     internal static void InvalidateInMemoryCache()
     {
+        _batchUnflushedWalRecords = 0;
+        _batchSidecarDirty = false;
+        _batchDirtyMapPath = null;
         _cachedIndex = null;
         _cachedMapPath = null;
         _cachedBaseExists = false;
@@ -3908,7 +3996,7 @@ internal static class DownloadPathOwnershipMap
         _cachedWalChainedMode = true;
     }
 
-    private static void AppendWalRecordStrictUnlocked(DownloadOwnershipIndex index, DownloadOwnershipWalRecord rec)
+    private static void AppendWalRecordStrictUnlocked(DownloadOwnershipIndex index, DownloadOwnershipWalRecord rec, bool allowBatchDeferFlush = false)
     {
         string wal = WalFilePath;
         string? dir = Path.GetDirectoryName(wal);
@@ -3933,10 +4021,27 @@ internal static class DownloadPathOwnershipMap
 
         try
         {
-            using (var fs = new FileStream(wal, FileMode.Append, FileAccess.Write, FileShare.Read, 4096, FileOptions.WriteThrough))
+            bool useDeferredBatch = allowBatchDeferFlush && _batchCommitScopeDepth > 0;
+            bool periodicFlushNow = useDeferredBatch && (_batchUnflushedWalRecords + 1 >= BatchFlushIntervalRecords);
+            if (useDeferredBatch && !periodicFlushNow)
             {
-                fs.Write(bytes, 0, bytes.Length);
-                fs.Flush(flushToDisk: true);
+                // v1.8.1: 毎回短命 FileStream で OS ページキャッシュへ即時書込＆クローズし、
+                // 別プロセスとのファイル共有違反および異常終了時のユーザー空間バッファ喪失を完全に防止する
+                using (var fs = new FileStream(wal, FileMode.Append, FileAccess.Write, FileShare.Read, 4096, FileOptions.None))
+                {
+                    fs.Write(bytes, 0, bytes.Length);
+                }
+                _batchUnflushedWalRecords++;
+                _batchSidecarDirty = true;
+                _batchDirtyMapPath = MapFilePath;
+            }
+            else
+            {
+                using (var fs = new FileStream(wal, FileMode.Append, FileAccess.Write, FileShare.Read, 4096, FileOptions.WriteThrough))
+                {
+                    fs.Write(bytes, 0, bytes.Length);
+                    fs.Flush(flushToDisk: true);
+                }
             }
             Interlocked.Increment(ref _walAppendCount);
             _cachedWalChainHash = rec.H;
@@ -3959,13 +4064,19 @@ internal static class DownloadPathOwnershipMap
             }
 
             _cachedCurrentSeq = rec.Seq;
+            _cachedWalLineCount++;
             var walStat = StatFileStrict(wal);
             _cachedWalExists = walStat.Exists;
             _cachedWalLength = walStat.Length;
             _cachedWalWriteTicks = walStat.WriteTicks;
-            _cachedWalLineCount++;
 
-            WriteGenSidecarStrictUnlocked(_cachedGeneration, _cachedBaseSeq, _cachedCurrentSeq, hasWal: true);
+            if (!useDeferredBatch || periodicFlushNow)
+            {
+                WriteGenSidecarStrictUnlocked(_cachedGeneration, _cachedBaseSeq, _cachedCurrentSeq, hasWal: true);
+                _batchUnflushedWalRecords = 0;
+                _batchSidecarDirty = false;
+                _batchDirtyMapPath = null;
+            }
         }
         catch (NonRetryableTransferException)
         {
@@ -3985,6 +4096,8 @@ internal static class DownloadPathOwnershipMap
     {
         int threshold = CompactThresholdOverride ?? DefaultCompactThresholdLines;
         if (!force && _cachedWalLineCount < threshold) return;
+
+        FlushBatchCommitStateUnlocked(syncBeforeSidecar: false);
 
         // P2-04: 前世代の旧WALが残存したままさらに世代を進めることを共通ガードで禁止
         EnsureNoStaleWalBlocksGenerationMutationUnlocked("コンパクション");
@@ -4044,7 +4157,14 @@ internal static class DownloadPathOwnershipMap
 
     public static DownloadOwnershipIndex LoadSnapshotIndexStrict()
     {
-        return ExecuteWithLockStrict(() => LoadBaseAndWalFullUnlocked().Clone());
+        return ExecuteWithLockStrict(() =>
+        {
+            if (_batchSidecarDirty || _batchUnflushedWalRecords > 0)
+            {
+                FlushBatchCommitStateUnlocked(syncBeforeSidecar: false);
+            }
+            return LoadBaseAndWalFullUnlocked().Clone();
+        });
     }
 
     public static Dictionary<string, DownloadOwnershipEntry> LoadSnapshotStrict()
@@ -4251,6 +4371,12 @@ internal static class DownloadPathOwnershipMap
                 ? (previousCopy.Confirmed ? previousCopy.SourceKey : previousCopy.PreviousSourceKey)
                 : "";
 
+            bool canDeferBatchWal = _batchCommitScopeDepth > 0 &&
+                                    !resolvedExistedBeforeDownload &&
+                                    !hadPrevious &&
+                                    detectedExternalConflicts.Count == 0 &&
+                                    !allowOverwrite;
+
             AppendWalRecordStrictUnlocked(index, new DownloadOwnershipWalRecord
             {
                 Op = "S",
@@ -4258,7 +4384,7 @@ internal static class DownloadPathOwnershipMap
                 S = expectedSourceKey,
                 C = false,
                 P = prevSource
-            });
+            }, allowBatchDeferFlush: canDeferBatchWal);
 
             try
             {
@@ -4321,7 +4447,7 @@ internal static class DownloadPathOwnershipMap
                 S = expectedSourceKey,
                 C = true,
                 P = ""
-            });
+            }, allowBatchDeferFlush: canDeferBatchWal);
             CompactIfNeededUnlocked(index);
             return resolved;
         });
@@ -5223,6 +5349,8 @@ public class FtpTransferEngine : IAsyncDisposable
         client.Config.ReadTimeout = 30000;
         client.Config.DataConnectionConnectTimeout = 10000;
         client.Config.DataConnectionReadTimeout = 30000;
+        client.Config.TransferChunkSize = 131072;    // v1.8.0: 128 KB 転送チャンクで送受信回数・GC負荷を削減
+        client.Config.LocalFileBufferSize = 131072;  // v1.8.0: 128 KB ローカルファイルバッファでディスク I/O システムコールを削減
         client.Config.RetryAttempts = 0; // 自前の指数バックオフ＋ジッター制御を使用
         client.Config.SslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13; // SSL3 / TLS 1.0 / 1.1 ダウングレード防止
         client.Config.ValidateAnyCertificate = info.AllowInvalidCert;
@@ -10950,8 +11078,11 @@ public class FtpTransferEngine : IAsyncDisposable
         var ownershipIndex = DownloadPathOwnershipMap.LoadSnapshotIndexStrict();
         var planDirLookupCache = new DirectoryEntryLookupCache();
 
-        // P2-03: 探索用 FTP 接続のライフタイムを探索ブロックだけに限定し、ダウンロード開始前に確実に解放する
-        await using (var scanHolder = new DisposableConnectionHolder<IRemoteStorageClient>())
+        // v1.8.0: 探索完了後の正常接続はダウンロードワーカープールへ直接引き継いで再ログインを削減（キャンセル・例外時は必ず解放）
+        var reusableScanClients = new ConcurrentQueue<IRemoteStorageClient>();
+        var scanHolder = new DisposableConnectionHolder<IRemoteStorageClient>();
+        bool transferReusableToPool = false;
+        try
         {
             try
             {
@@ -10982,8 +11113,14 @@ public class FtpTransferEngine : IAsyncDisposable
                     }
 
                     bool startsInsideTarget = !filterEnabled || filterSet.Contains(target.Name);
-                    await ScanRecursiveAsync(
+                    int scanWorkersCap = enableAutoTurbo ? 4 : Math.Min(4, Math.Max(1, maxConcurrency));
+                    if (_learnedConcurrencyCache.TryGetLearnedCap(siteKey, out int learnedScanCap))
+                    {
+                        scanWorkersCap = Math.Min(scanWorkersCap, Math.Max(1, learnedScanCap));
+                    }
+                    await ScanDirectoryTreeParallelBfsAsync(
                         scanHolder,
+                        reusableScanClients,
                         connSnapshot,
                         profileSnapshot,
                         lockedEnc,
@@ -10993,17 +11130,16 @@ public class FtpTransferEngine : IAsyncDisposable
                         filterSet,
                         targetFolderNamesCsv,
                         startsInsideTarget,
-                        0,
                         visitedDirs,
                         localBaseDir,
                         jobs,
                         scanErrors,
-                        matchedFilterDirs: null,
                         log,
                         onScanProgress,
                         ct,
                         ownershipIndex,
-                        planDirLookupCache);
+                        planDirLookupCache,
+                        maxParallelScanWorkers: Math.Clamp(scanWorkersCap, 1, 4));
                 }
             }
             catch (OperationCanceledException)
@@ -11048,20 +11184,31 @@ public class FtpTransferEngine : IAsyncDisposable
                     CanceledCount: canceled.Count, ScanErrorCount: scanErrors.Count, CanceledItems: canceled,
                     FatalAbortReason: "リモート探索キャンセルにより未実行", PerformanceReport: scanCancelReport);
             }
-        }
 
-        scanSw.Stop();
-        if (scanSw.Elapsed > TimeSpan.Zero) priorPhases[TransferPhaseKind.RemoteScan] = scanSw.Elapsed;
-        var jobBuildSw = Stopwatch.StartNew();
-        var uniqueJobs = DeduplicateAndResolveDownloadCollisions(jobs, log, resourceKey, ownershipIndex, connSnapshot, planDirLookupCache);
-        jobBuildSw.Stop();
-        if (jobBuildSw.Elapsed > TimeSpan.Zero) priorPhases[TransferPhaseKind.JobBuild] = jobBuildSw.Elapsed;
-        log($"探索完了: ダウンロード対象 {uniqueJobs.Count:N0} ファイル (探索エラー: {scanErrors.Count:N0} 件)");
-        var dlRes = await ExecuteJobsAsync(
-            uniqueJobs, maxConcurrency, skipSameSize, overwritePolicy: null, log, onProgress, ct,
-            localBaseRootDir: localBaseDir, enableAutoTurbo: enableAutoTurbo,
-            priorPhaseDurations: priorPhases, priorScanErrorCount: scanErrors.Count,
-            sessionClock: sessionClock);
+            if (scanHolder.Current is { IsConnected: true } primaryScanCli && !connSnapshot.Encryption.IsSftp() && !connSnapshot.Encryption.IsWebDav())
+            {
+                reusableScanClients.Enqueue(primaryScanCli);
+                scanHolder.Current = null;
+            }
+            else
+            {
+                await scanHolder.DisposeAsync();
+            }
+
+            scanSw.Stop();
+            if (scanSw.Elapsed > TimeSpan.Zero) priorPhases[TransferPhaseKind.RemoteScan] = scanSw.Elapsed;
+            var jobBuildSw = Stopwatch.StartNew();
+            var uniqueJobs = DeduplicateAndResolveDownloadCollisions(jobs, log, resourceKey, ownershipIndex, connSnapshot, planDirLookupCache);
+            jobBuildSw.Stop();
+            if (jobBuildSw.Elapsed > TimeSpan.Zero) priorPhases[TransferPhaseKind.JobBuild] = jobBuildSw.Elapsed;
+            log($"探索完了: ダウンロード対象 {uniqueJobs.Count:N0} ファイル (探索エラー: {scanErrors.Count:N0} 件)");
+            transferReusableToPool = true;
+            var dlRes = await ExecuteJobsAsync(
+                uniqueJobs, maxConcurrency, skipSameSize, overwritePolicy: null, log, onProgress, ct,
+                localBaseRootDir: localBaseDir, enableAutoTurbo: enableAutoTurbo,
+                priorPhaseDurations: priorPhases, priorScanErrorCount: scanErrors.Count,
+                sessionClock: sessionClock,
+                preConnectedClients: reusableScanClients);
         if (scanErrors.Count > 0)
         {
             var mergedFailures = new List<FailedTransferItem>(scanErrors.Count + dlRes.Failures.Count);
@@ -11077,7 +11224,288 @@ public class FtpTransferEngine : IAsyncDisposable
                 PerformanceReport = syncedReport ?? dlRes.PerformanceReport
             };
         }
-        return dlRes;
+            return dlRes;
+        }
+        finally
+        {
+            await scanHolder.DisposeAsync();
+            if (!transferReusableToPool)
+            {
+                while (reusableScanClients.TryDequeue(out var leftover))
+                {
+                    try { await leftover.DisposeAsync(); } catch { }
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// v1.8.0: ダウンロード対象ディレクトリの階層別並列 BFS スキャン。
+    /// 複数サブフォルダがある場合に最大 4 並列で MLSD/LIST を並列実行し、接続失敗や 1 フォルダ時は単一接続へ安全フォールバックする。
+    /// </summary>
+    private static async Task ScanDirectoryTreeParallelBfsAsync(
+        DisposableConnectionHolder<IRemoteStorageClient> primaryHolder,
+        ConcurrentQueue<IRemoteStorageClient> reusableClients,
+        FtpConnectionInfo connInfo,
+        FtpProfile? profile,
+        FtpEncryptionMode? lockedEncryptionMode,
+        string sessionId,
+        string rootRemotePath,
+        bool filterEnabled,
+        HashSet<string> filterSet,
+        string filterFoldersCsv,
+        bool rootInsideTarget,
+        HashSet<string> visitedDirs,
+        string localBaseDir,
+        List<TransferJob> jobs,
+        List<FailedTransferItem> scanErrors,
+        Action<string> log,
+        Action<int, string> onScanProgress,
+        CancellationToken ct,
+        DownloadOwnershipIndex ownershipIndex,
+        DirectoryEntryLookupCache dirLookupCache,
+        int maxParallelScanWorkers)
+    {
+        if (maxParallelScanWorkers <= 1 || connInfo.Encryption.IsS3())
+        {
+            await ScanRecursiveAsync(
+                primaryHolder, connInfo, profile, lockedEncryptionMode, sessionId, rootRemotePath,
+                filterEnabled, filterSet, filterFoldersCsv, rootInsideTarget, 0, visitedDirs,
+                localBaseDir, jobs, scanErrors, matchedFilterDirs: null, log, onScanProgress, ct,
+                ownershipIndex, dirLookupCache);
+            return;
+        }
+
+        string siteKey = BuildSiteKey(connInfo);
+        string resourceKey = BuildResourceKey(connInfo);
+        var currentLevel = new List<(string Path, bool Inside, int Depth)> { (rootRemotePath, rootInsideTarget, 0) };
+        var extraHolders = new List<DisposableConnectionHolder<IRemoteStorageClient>>();
+        var stateLock = new object();
+
+        async Task<(FtpListItem[]? Items, IReadOnlyList<UnsupportedRemoteEntry> Unsupported)> ListDirWithRetryAsync(
+            DisposableConnectionHolder<IRemoteStorageClient> holder,
+            string dirPath,
+            bool insideTarget,
+            CancellationToken tok)
+        {
+            for (int attempt = 0; attempt < 3; attempt++)
+            {
+                try
+                {
+                    if (holder.Current == null) holder.Current = CreateClient(connInfo);
+                    if (!holder.Current.IsConnected)
+                    {
+                        await ConnectClientAsync(holder.Current, connInfo, profile, tok, lockedEncryptionMode);
+                    }
+                    var items = await holder.Current.GetListingAllEntriesStrictAsync(dirPath, warnMsg => log($"[探索警告] {warnMsg}"), tok);
+                    return (items, holder.Current.LastListingUnsupportedEntries);
+                }
+                catch (OperationCanceledException) when (tok.IsCancellationRequested) { throw; }
+                catch (Exception ex)
+                {
+                    var authEx = FindRemoteAuthenticationException(ex);
+                    if (authEx != null)
+                    {
+                        lock (stateLock)
+                        {
+                            log($"[探索エラー・認証] {dirPath}: {authEx.Message}");
+                            scanErrors.Add(new FailedTransferItem(
+                                new TransferJob(dirPath, localBaseDir, 0, false, TransferJobKind.DirectoryScan, localBaseDir, filterFoldersCsv, InsideTargetFolder: insideTarget),
+                                $"認証エラー: {authEx.Message}", DateTime.Now, siteKey, connInfo.Host, connInfo.Port, connInfo.User, sessionId));
+                        }
+                        return (null, Array.Empty<UnsupportedRemoteEntry>());
+                    }
+                    var rejEx = FindRemoteProtocolRejectionException(ex);
+                    if (rejEx != null)
+                    {
+                        lock (stateLock)
+                        {
+                            log($"[探索エラー {rejEx.StatusCode}] {dirPath}: {rejEx.Message}");
+                            scanErrors.Add(new FailedTransferItem(
+                                new TransferJob(dirPath, localBaseDir, 0, false, TransferJobKind.DirectoryScan, localBaseDir, filterFoldersCsv, InsideTargetFolder: insideTarget),
+                                $"{rejEx.StatusCode}: フォルダアクセス不可 ({rejEx.Message})", DateTime.Now, siteKey, connInfo.Host, connInfo.Port, connInfo.User, sessionId));
+                        }
+                        return (null, Array.Empty<UnsupportedRemoteEntry>());
+                    }
+                    var ftpEx = FindFtpCommandException(ex);
+                    if (ftpEx?.CompletionCode == "550")
+                    {
+                        lock (stateLock)
+                        {
+                            log($"[探索エラー 550] {dirPath}: {ftpEx.Message}");
+                            scanErrors.Add(new FailedTransferItem(
+                                new TransferJob(dirPath, localBaseDir, 0, false, TransferJobKind.DirectoryScan, localBaseDir, filterFoldersCsv, InsideTargetFolder: insideTarget),
+                                $"550: フォルダアクセス不可 ({ftpEx.Message})", DateTime.Now, siteKey, connInfo.Host, connInfo.Port, connInfo.User, sessionId));
+                        }
+                        return (null, Array.Empty<UnsupportedRemoteEntry>());
+                    }
+                    if (attempt == 2)
+                    {
+                        lock (stateLock)
+                        {
+                            log($"[探索エラー] {dirPath}: {ex.Message}");
+                            scanErrors.Add(new FailedTransferItem(
+                                new TransferJob(dirPath, localBaseDir, 0, false, TransferJobKind.DirectoryScan, localBaseDir, filterFoldersCsv, InsideTargetFolder: insideTarget),
+                                $"フォルダ探索失敗: {ex.Message}", DateTime.Now, siteKey, connInfo.Host, connInfo.Port, connInfo.User, sessionId));
+                        }
+                        return (null, Array.Empty<UnsupportedRemoteEntry>());
+                    }
+                    await Task.Delay(500 * (attempt + 1), tok);
+                    var fresh = CreateClient(connInfo);
+                    await holder.ReplaceAsync(fresh);
+                    try { await ConnectClientAsync(fresh, connInfo, profile, tok, lockedEncryptionMode); }
+                    catch (OperationCanceledException) when (tok.IsCancellationRequested) { throw; }
+                    catch { }
+                }
+            }
+            return (null, Array.Empty<UnsupportedRemoteEntry>());
+        }
+
+        try
+        {
+            while (currentLevel.Count > 0)
+            {
+                ct.ThrowIfCancellationRequested();
+                var levelToRun = new List<(string Path, bool Inside, int Depth)>();
+                foreach (var entry in currentLevel)
+                {
+                    if (entry.Depth > MaxScanDepth)
+                    {
+                        string msg = $"最大階層({MaxScanDepth})超過のため探索スキップ";
+                        log($"[探索エラー] {msg}: {entry.Path}");
+                        scanErrors.Add(new FailedTransferItem(
+                            new TransferJob(entry.Path, localBaseDir, 0, false, TransferJobKind.DirectoryScan, localBaseDir, filterFoldersCsv, InsideTargetFolder: entry.Inside),
+                            msg, DateTime.Now, siteKey, connInfo.Host, connInfo.Port, connInfo.User, sessionId));
+                        continue;
+                    }
+                    string vKey = $"{(entry.Inside ? "1" : "0")}:{entry.Path}";
+                    if (visitedDirs.Add(vKey)) levelToRun.Add(entry);
+                }
+                if (levelToRun.Count == 0) break;
+
+                int neededExtra = Math.Min(maxParallelScanWorkers - 1, levelToRun.Count - 1) - extraHolders.Count;
+                while (neededExtra > 0 && reusableClients.TryDequeue(out var borrowedCli))
+                {
+                    if (borrowedCli.IsConnected)
+                    {
+                        extraHolders.Add(new DisposableConnectionHolder<IRemoteStorageClient> { Current = borrowedCli });
+                        neededExtra--;
+                    }
+                    else
+                    {
+                        try { await borrowedCli.DisposeAsync(); } catch { }
+                    }
+                }
+                if (neededExtra > 0)
+                {
+                    try
+                    {
+                        var extras = await ConnectPreScanClientsParallelCoreAsync<IRemoteStorageClient>(
+                            neededExtra,
+                            staggerMs: 25,
+                            connectOneAsync: async (_, tok) =>
+                            {
+                                IRemoteStorageClient? c = null;
+                                try
+                                {
+                                    c = CreateClient(connInfo);
+                                    await ConnectClientAsync(c, connInfo, profile, tok, lockedEncryptionMode);
+                                    return c;
+                                }
+                                catch
+                                {
+                                    if (c != null) try { await c.DisposeAsync(); } catch { }
+                                    throw;
+                                }
+                            },
+                            disposeOneAsync: c => c.DisposeAsync(),
+                            ct);
+                        foreach (var ec in extras)
+                        {
+                            extraHolders.Add(new DisposableConnectionHolder<IRemoteStorageClient> { Current = ec });
+                        }
+                    }
+                    catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                    {
+                        throw;
+                    }
+                    catch (Exception ex) when (FindRemoteAuthenticationException(ex) == null && FindRemoteSecurityRejectionException(ex) == null)
+                    {
+                        // v1.8.1: 追加スキャン接続がサーバー接続制限等で失敗しても既存接続 (primaryHolder) で安全継続する
+                        log($"[探索並列フォールバック] 追加接続の確立に失敗したため現在接続数で継続します ({ex.Message})");
+                    }
+                }
+
+                var holders = new List<DisposableConnectionHolder<IRemoteStorageClient>>(1 + extraHolders.Count) { primaryHolder };
+                holders.AddRange(extraHolders);
+
+                var levelQueue = new ConcurrentQueue<(string Path, bool Inside, int Depth)>(levelToRun);
+                var nextLevel = new List<(string Path, bool Inside, int Depth)>();
+                int workerCount = Math.Min(holders.Count, levelToRun.Count);
+
+                var scanTasks = Enumerable.Range(0, workerCount).Select(wi => Task.Run(async () =>
+                {
+                    var h = holders[wi];
+                    while (levelQueue.TryDequeue(out var dirEntry))
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        int snapCount;
+                        lock (stateLock) snapCount = jobs.Count;
+                        onScanProgress(snapCount, dirEntry.Path);
+                        var (items, unsupported) = await ListDirWithRetryAsync(h, dirEntry.Path, dirEntry.Inside, ct);
+                        if (items == null) continue;
+
+                        lock (stateLock)
+                        {
+                            RecordUnsupportedListingEntriesAsScanErrors(
+                                unsupported, dirEntry.Path, localBaseDir, filterFoldersCsv, dirEntry.Inside,
+                                siteKey, connInfo, sessionId, scanErrors, log, filterEnabled);
+
+                            foreach (var item in items)
+                            {
+                                if (item.Name is "." or "..") continue;
+                                if (item.Type == FtpObjectType.Directory)
+                                {
+                                    string nextPath = ValidateExactRemotePath(item.FullName);
+                                    bool directHit = filterEnabled && !dirEntry.Inside && filterSet.Contains(item.Name);
+                                    bool isMatch = dirEntry.Inside || !filterEnabled || directHit;
+                                    nextLevel.Add((nextPath, isMatch, dirEntry.Depth + 1));
+                                }
+                                else if (item.Type == FtpObjectType.File && dirEntry.Inside)
+                                {
+                                    string remoteExact = ValidateExactRemotePath(item.FullName);
+                                    string baseLocal = BuildSafeLocalPath(localBaseDir, remoteExact, out bool transformed);
+                                    string localPath = ResolveDownloadLocalPathWithOwnershipMap(
+                                        localBaseDir, baseLocal, remoteExact,
+                                        DownloadPathOwnershipMap.BuildSourceKey(resourceKey, ToCanonicalRemotePath(connInfo, remoteExact)),
+                                        transformed, ownershipIndex, dirLookupCache: dirLookupCache);
+                                    jobs.Add(new TransferJob(remoteExact, localPath, item.Size, false, TransferJobKind.FileTransfer, localBaseDir, filterFoldersCsv, InsideTargetFolder: true));
+                                }
+                            }
+                        }
+                    }
+                }, ct)).ToArray();
+
+                await Task.WhenAll(scanTasks);
+                currentLevel = nextLevel;
+            }
+        }
+        finally
+        {
+            bool canReuse = !ct.IsCancellationRequested && !connInfo.Encryption.IsSftp() && !connInfo.Encryption.IsWebDav();
+            foreach (var eh in extraHolders)
+            {
+                if (canReuse && eh.Current is { IsConnected: true } healthyExtra)
+                {
+                    reusableClients.Enqueue(healthyExtra);
+                    eh.Current = null;
+                }
+                else
+                {
+                    try { await eh.DisposeAsync(); } catch { }
+                }
+            }
+        }
     }
 
     internal static void RecordUnsupportedListingEntriesAsScanErrors(
@@ -12877,16 +13305,30 @@ public class FtpTransferEngine : IAsyncDisposable
         Func<string, CancellationToken, Task<bool>> fileExistsAsync,
         Func<string, CancellationToken, Task<long>> getFileSizeAsync,
         Func<string, bool, CancellationToken, Task<(FtpListItem[] Items, bool UsedPlainListFallback)>> listParentForExistenceAsync,
-        CancellationToken ct)
+        CancellationToken ct,
+        bool parentDirGuaranteedAccessible = false,
+        bool mlstConfirmedWorking = false,
+        Func<bool>? wasLastMlstReplyExplicit550NotFound = null,
+        Action? onMlstConfirmedWorking = null)
     {
-        // P1-02: MLST 対応サーバーでは単体照会(GetObjectInfo)を最優先実行し、ファイル／ディレクトリ／リンク種別を確実に判別
+        // P1-02 / v1.8.0: MLST 対応サーバーでは単体照会(GetObjectInfo)を最優先実行し、ファイル／ディレクトリ／リンク種別を確実に判別。
+        // 同一セッションで MLST が正常応答することが実証済みかつ親ディレクトリが存在・アクセス確定済みの場合、
+        // MLST の明示的 550 不在応答で即座に NotFound を確定し、不要な CWD×2 / FileExists / SIZE / 親 MLSD 往復を完全削減する。
         if (supportsMlst)
         {
             try
             {
                 var obj = await getObjectInfoAsync(remotePath, ct);
-                if (obj != null) return ClassifyFtpObjectTypeForFile(obj.Type);
-                // P2-05: MLST の GetObjectInfo が null を返した場合も即座に NotFound と断定せず後続の多段検証へ進める
+                if (obj != null)
+                {
+                    onMlstConfirmedWorking?.Invoke();
+                    return ClassifyFtpObjectTypeForFile(obj.Type);
+                }
+                bool safeForMlst550FastPath = parentDirGuaranteedAccessible && mlstConfirmedWorking && !remotePath.Contains(' ');
+                if (safeForMlst550FastPath && wasLastMlstReplyExplicit550NotFound?.Invoke() == true)
+                {
+                    return RemoteFileExistence.NotFound;
+                }
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
@@ -12894,7 +13336,13 @@ public class FtpTransferEngine : IAsyncDisposable
             }
             catch (Exception ex)
             {
-                // v1.4.4: 450/5xx のプロトコル拒否や非対応時は即 Unknown 終了せず、厳格な親ディレクトリ一覧検証へフォールバックする
+                bool safeForMlst550FastPath = parentDirGuaranteedAccessible && mlstConfirmedWorking && !remotePath.Contains(' ');
+                if (safeForMlst550FastPath &&
+                    FindFtpCommandException(ex) is { CompletionCode: "550" } ftp550 &&
+                    !IsPermissionDeniedFtpMessage(ftp550.Message))
+                {
+                    return RemoteFileExistence.NotFound;
+                }
                 if (!IsMissingDirectoryListingCode(ex) && !IsFtpProtocolRejection(ex))
                 {
                     return RemoteFileExistence.Unknown;
@@ -13037,11 +13485,24 @@ public class FtpTransferEngine : IAsyncDisposable
         return RemoteFileExistence.Unknown;
     }
 
+    private static bool IsPermissionDeniedFtpMessage(string? message)
+    {
+        if (string.IsNullOrWhiteSpace(message)) return false;
+        return message.Contains("permission", StringComparison.OrdinalIgnoreCase) ||
+               message.Contains("denied", StringComparison.OrdinalIgnoreCase) ||
+               message.Contains("not allowed", StringComparison.OrdinalIgnoreCase) ||
+               message.Contains("forbidden", StringComparison.OrdinalIgnoreCase) ||
+               message.Contains("access is denied", StringComparison.OrdinalIgnoreCase);
+    }
+
     internal static Task<RemoteFileExistence> CheckRemoteFileExistsThreeStateFtpAsync(
         AsyncFtpClient client,
         string remotePath,
         CancellationToken ct,
-        bool isManagedInternalTempFile = false)
+        bool isManagedInternalTempFile = false,
+        bool parentDirGuaranteedAccessible = false,
+        bool mlstConfirmedWorking = false,
+        Action? onMlstConfirmedWorking = null)
     {
         bool supportsMlst = false;
         try { supportsMlst = client.HasFeature(FtpCapability.MLST); } catch { }
@@ -13054,7 +13515,20 @@ public class FtpTransferEngine : IAsyncDisposable
             fileExistsAsync: (p, tok) => client.FileExists(p, tok),
             getFileSizeAsync: (p, tok) => client.GetFileSize(p, -1, tok),
             listParentForExistenceAsync: (dir, mlst, tok) => GetFtpListingForExistenceCheckAsync(client, dir, mlst, tok),
-            ct);
+            ct,
+            parentDirGuaranteedAccessible: parentDirGuaranteedAccessible,
+            mlstConfirmedWorking: mlstConfirmedWorking,
+            wasLastMlstReplyExplicit550NotFound: () =>
+            {
+                try
+                {
+                    var lr = client.LastReply;
+                    return string.Equals((lr.Code ?? "").Trim(), "550", StringComparison.Ordinal) &&
+                           !IsPermissionDeniedFtpMessage(lr.Message);
+                }
+                catch { return false; }
+            },
+            onMlstConfirmedWorking: onMlstConfirmedWorking);
     }
 
     /// <summary>
@@ -15082,42 +15556,105 @@ public class FtpTransferEngine : IAsyncDisposable
         }
     }
 
-    internal static async Task<long> VerifyRemoteFileKindAndSizeFtpAsync(
-        AsyncFtpClient client,
-        string remoteDir,
-        string remotePath,
-        bool isManagedInternalTempFile,
-        CancellationToken ct)
+    /// <summary>
+    /// v1.8.0: MLST 対応サーバーでは単体 MLST 1 回で「通常ファイル種別 (type=file)」と「サイズ (size>=0)」を同時確定し、
+    /// 追加の SIZE コマンド往復を削減するコア。MLST 非対応・サイズ欠落時は従来どおり厳格検証へフォールバック。
+    /// </summary>
+    internal static async Task<long> VerifyRemoteFileKindAndSizeFtpCoreAsync(
+        bool supportsMlst,
+        Func<CancellationToken, Task<FtpListItem?>> getObjectInfoAsync,
+        Func<CancellationToken, Task<RemoteFileExistence>> checkExistsThreeStateAsync,
+        Func<CancellationToken, Task<long>> getFileSizeAsync,
+        Func<CancellationToken, Task<long>> fallbackListSizeAsync,
+        CancellationToken ct,
+        Action? onMlstConfirmedWorking = null)
     {
-        // P1-02 / P2-06: SIZE だけで通常ファイルと確定せず、先に対象が通常ファイル(RemoteFileExistence.Exists)であることを確認する
-        var kindState = await CheckRemoteFileExistsThreeStateFtpAsync(client, remotePath, ct, isManagedInternalTempFile: isManagedInternalTempFile);
+        if (supportsMlst)
+        {
+            try
+            {
+                var mlstObj = await getObjectInfoAsync(ct);
+                if (mlstObj != null)
+                {
+                    onMlstConfirmedWorking?.Invoke();
+                    var kind = ClassifyFtpObjectTypeForFile(mlstObj.Type);
+                    if (kind != RemoteFileExistence.Exists)
+                    {
+                        return -2;
+                    }
+                    if (mlstObj.Size >= 0)
+                    {
+                        return mlstObj.Size;
+                    }
+                    try
+                    {
+                        long szMlst = await getFileSizeAsync(ct);
+                        if (szMlst >= 0) return szMlst;
+                    }
+                    catch (OperationCanceledException) { throw; }
+                    catch { }
+                    try
+                    {
+                        long listSzMlst = await fallbackListSizeAsync(ct);
+                        if (listSzMlst >= 0) return listSzMlst;
+                    }
+                    catch (OperationCanceledException) { throw; }
+                    catch { }
+                    return -1;
+                }
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+            catch { }
+        }
+
+        var kindState = await checkExistsThreeStateAsync(ct);
         if (kindState != RemoteFileExistence.Exists)
         {
-            return -2; // 通常ファイル未確認（DirectoryConflict / Unknown / NotFound）
+            return -2;
         }
 
         try
         {
-            long sz = await client.GetFileSize(remotePath, -1, ct);
+            long sz = await getFileSizeAsync(ct);
             if (sz >= 0) return sz;
         }
         catch (OperationCanceledException) { throw; }
         catch { }
 
-        // SIZE 非対応サーバーはディレクトリ一覧から通常ファイル(FtpObjectType.File)に限定してサイズを検証
         try
         {
-            string leafName = remotePath[(remotePath.LastIndexOf('/') + 1)..];
-            bool supportsMlstSz = false;
-            try { supportsMlstSz = client.HasFeature(FtpCapability.MLST); } catch { }
-            var (listing, _) = await GetFtpListingForExistenceCheckAsync(client, remoteDir, supportsMlstSz, ct);
-            long listSz = TryExtractTempFileSizeFromListing(listing, leafName);
+            long listSz = await fallbackListSizeAsync(ct);
             if (listSz >= 0) return listSz;
         }
         catch (OperationCanceledException) { throw; }
         catch { }
 
-        return -1; // 通常ファイル確認済みだがサイズのみ取得不能
+        return -1;
+    }
+
+    internal static Task<long> VerifyRemoteFileKindAndSizeFtpAsync(
+        AsyncFtpClient client,
+        string remoteDir,
+        string remotePath,
+        bool isManagedInternalTempFile,
+        CancellationToken ct,
+        Action? onMlstConfirmedWorking = null)
+    {
+        bool supportsMlst = false;
+        try { supportsMlst = client.HasFeature(FtpCapability.MLST); } catch { }
+        string leafName = remotePath[(remotePath.LastIndexOf('/') + 1)..];
+        return VerifyRemoteFileKindAndSizeFtpCoreAsync(
+            supportsMlst,
+            getObjectInfoAsync: tok => client.GetObjectInfo(remotePath, dateModified: false, tok),
+            checkExistsThreeStateAsync: tok => CheckRemoteFileExistsThreeStateFtpAsync(client, remotePath, tok, isManagedInternalTempFile: isManagedInternalTempFile),
+            getFileSizeAsync: tok => client.GetFileSize(remotePath, -1, tok),
+            fallbackListSizeAsync: async tok =>
+            {
+                var (listing, _) = await GetFtpListingForExistenceCheckAsync(client, remoteDir, supportsMlst, tok);
+                return TryExtractTempFileSizeFromListing(listing, leafName);
+            },
+            ct,
+            onMlstConfirmedWorking: onMlstConfirmedWorking);
     }
 
     /// <summary>
@@ -15393,8 +15930,14 @@ public class FtpTransferEngine : IAsyncDisposable
                     await ConnectClientAsync(client, connInfo, cachedProfile, tok, lockedEnc);
                 }
             },
-            CheckMainExistsAsync = (rem, tok) => CheckRemoteFileExistsThreeStateAsync(client, rem, tok),
-            CheckTempExistsAsync = (tmpRem, tok) => CheckRemoteFileExistsThreeStateAsync(client, tmpRem, tok, isManagedInternalTempFile: true),
+            CheckMainExistsAsync = (rem, tok) => client.CheckFileExistsThreeStateAsync(
+                rem, isManagedInternalTempFile: false,
+                parentDirGuaranteedAccessible: uploadBatchOptCtx != null && uploadBatchOptCtx.IsDirectoryEnsured(uploadParentDir),
+                ct: tok),
+            CheckTempExistsAsync = (tmpRem, tok) => client.CheckFileExistsThreeStateAsync(
+                tmpRem, isManagedInternalTempFile: true,
+                parentDirGuaranteedAccessible: uploadBatchOptCtx != null && uploadBatchOptCtx.IsDirectoryEnsured(uploadParentDir),
+                ct: tok),
             GetVerifiedRemoteSizeAsync = (rem, tok) => TryGetVerifiedRemoteFileSizeAsync(client, rem, tok),
             ConfirmOldStagedAsync = (rem, oldRem) => ConfirmOldStagedViaFreshConnectionAsync(connInfo, cachedProfile, lockedEnc, rem, oldRem),
             DeleteOldAndVerifyGoneAsync = async (oldRem, tok) =>
@@ -15833,8 +16376,8 @@ public class FtpTransferEngine : IAsyncDisposable
                 }
             }
 
-            // P1-01 (v1.2.5): 一時ファイル検証を先に完了してから本体の存在確認・上書き承認を行うことで、
-            // サイズ照会中に他担当者が作成した同名ファイル D を無確認・無退避で直接上書きする窓を排除する。
+            // P1-01 (v1.2.5) / v1.8.1: 直接リネーム直前の一時ファイル種別・サイズ再確認を常に維持し、
+            // 既存安全検証（一時ファイル差し替え検知・途中出現ファイル D 保護）を 100% 維持する。
             await EnsureTempReadyBeforeSwapAsync("直接リネーム", allowRollbackOnFailure: false);
             var preDirectMainEx = await RunPreSwapApprovalAndVerifyMainAsync("直接リネーム");
 
@@ -18013,7 +18556,8 @@ public class FtpTransferEngine : IAsyncDisposable
         FtpEncryptionMode? lockedEnc,
         Action<string> log,
         CancellationToken ct,
-        int maxParallelPreScanWorkers = 4)
+        int maxParallelPreScanWorkers = 4,
+        ConcurrentQueue<IRemoteStorageClient>? reusableClientsOut = null)
     {
         if (uploadJobs.Count <= 1 || connInfo.Encryption.IsS3()) return null;
         var optCtx = new UploadBatchOptimizationContext();
@@ -18115,9 +18659,17 @@ public class FtpTransferEngine : IAsyncDisposable
         catch (Exception ex) { log($"[高速化・事前スキャンフォールバック] 通常検証モードで継続します ({ex.Message})"); }
         finally
         {
+            bool canReuse = reusableClientsOut != null && !ct.IsCancellationRequested && !connInfo.Encryption.IsSftp() && !connInfo.Encryption.IsWebDav();
             foreach (var c in scanClients)
             {
-                try { await c.DisposeAsync(); } catch { }
+                if (canReuse && c.IsConnected)
+                {
+                    reusableClientsOut!.Enqueue(c);
+                }
+                else
+                {
+                    try { await c.DisposeAsync(); } catch { }
+                }
             }
         }
         return optCtx;
@@ -18130,7 +18682,8 @@ public class FtpTransferEngine : IAsyncDisposable
         FtpProfile? profile,
         FtpEncryptionMode? lockedEnc,
         Action<string> log,
-        CancellationToken ct)
+        CancellationToken ct,
+        ConcurrentQueue<IRemoteStorageClient>? reusableClients = null)
     {
         if (connInfo.Encryption.IsS3()) return;
         var orderedDirs = UploadBatchOptimizationContext.ExtractOrderedUniqueParentDirectories(uploadJobs);
@@ -18138,10 +18691,19 @@ public class FtpTransferEngine : IAsyncDisposable
         if (toCreate.Count == 0) return;
 
         IRemoteStorageClient? mkdirClient = null;
+        bool borrowedFromPool = false;
         try
         {
-            mkdirClient = CreateClient(connInfo);
-            await ConnectClientAsync(mkdirClient, connInfo, profile, ct, lockedEnc);
+            if (reusableClients != null && reusableClients.TryDequeue(out var existing) && existing.IsConnected)
+            {
+                mkdirClient = existing;
+                borrowedFromPool = true;
+            }
+            else
+            {
+                mkdirClient = CreateClient(connInfo);
+                await ConnectClientAsync(mkdirClient, connInfo, profile, ct, lockedEnc);
+            }
             int created = await optCtx.PreCreateMissingDirectoriesCoreAsync(
                 toCreate,
                 (dir, token) => mkdirClient.CreateDirectoryAsync(dir, force: true, token),
@@ -18153,7 +18715,20 @@ public class FtpTransferEngine : IAsyncDisposable
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch (Exception ex) { log($"[フォルダ事前作成フォールバック] 個別作成へ切り替えて継続します ({ex.Message})"); }
-        finally { if (mkdirClient != null) try { await mkdirClient.DisposeAsync(); } catch { } }
+        finally
+        {
+            if (mkdirClient != null)
+            {
+                if (reusableClients != null && !ct.IsCancellationRequested && mkdirClient.IsConnected && !connInfo.Encryption.IsSftp() && !connInfo.Encryption.IsWebDav() && borrowedFromPool)
+                {
+                    reusableClients.Enqueue(mkdirClient);
+                }
+                else
+                {
+                    try { await mkdirClient.DisposeAsync(); } catch { }
+                }
+            }
+        }
     }
 
     internal static TransferResult BuildPreTransferCanceledResult(
@@ -18238,7 +18813,8 @@ public class FtpTransferEngine : IAsyncDisposable
         IReadOnlyDictionary<TransferPhaseKind, TimeSpan>? priorPhaseDurations = null,
         bool deferPerformanceReportLog = false,
         int priorScanErrorCount = 0,
-        TransferSessionClock? sessionClock = null)
+        TransferSessionClock? sessionClock = null,
+        ConcurrentQueue<IRemoteStorageClient>? preConnectedClients = null)
     {
         var connInfoSnapshot = _connInfo ?? throw new InvalidOperationException("サーバーに接続してください。");
         var profileSnapshot = _negotiatedProfile;
@@ -18246,10 +18822,20 @@ public class FtpTransferEngine : IAsyncDisposable
         string sessionId = _activeSessionId;
         string siteKey = BuildSiteKey(connInfoSnapshot);
 
+        async ValueTask DisposeQueueClientsAsync(ConcurrentQueue<IRemoteStorageClient>? q)
+        {
+            if (q == null) return;
+            while (q.TryDequeue(out var leftoverCli))
+            {
+                try { await leftoverCli.DisposeAsync(); } catch { }
+            }
+        }
+
         int total = jobs.Count;
         onProgress(0, 0, 0, total, 0);
         if (total == 0)
         {
+            await DisposeQueueClientsAsync(preConnectedClients);
             var zeroMon = new TransferPerformanceMonitor(connInfoSnapshot.Encryption.ToString(), "Transfer", enableAutoTurbo, backupSummary is { Enabled: true }, 0, 1, elapsedProvider: sessionClock == null ? () => TimeSpan.Zero : null, sessionClock: sessionClock);
             zeroMon.AddPriorPhaseDurations(priorPhaseDurations);
             var zeroRep = zeroMon.BuildFinalReport(1, completedOverride: 0, skippedOverride: 0, failedOverride: 0, transferredBytesOverride: 0, maxActiveWorkersOverride: 0, scanErrorCount: priorScanErrorCount, backupPerformanceReport: backupSummary?.PerformanceReport);
@@ -18259,6 +18845,7 @@ public class FtpTransferEngine : IAsyncDisposable
 
         if (ct.IsCancellationRequested)
         {
+            await DisposeQueueClientsAsync(preConnectedClients);
             var preCancelRes = BuildPreTransferCanceledResult(jobs, null, backupSummary, "キャンセルにより未実行", siteKey, connInfoSnapshot, sessionId, priorPhaseDurations: priorPhaseDurations, enableAutoTurbo: enableAutoTurbo, sessionClock: sessionClock);
             LastTransferPerformanceReport = preCancelRes.PerformanceReport;
             return preCancelRes;
@@ -18266,10 +18853,16 @@ public class FtpTransferEngine : IAsyncDisposable
 
         var jobStates = new ConcurrentDictionary<int, JobLifecycleState>();
         var channel = Channel.CreateUnbounded<(int Index, TransferJob Job)>(new UnboundedChannelOptions { SingleWriter = true });
+        var indexedJobs = new List<(int Index, TransferJob Job)>(jobs.Count);
         for (int i = 0; i < jobs.Count; i++)
         {
             jobStates[i] = JobLifecycleState.Pending;
-            channel.Writer.TryWrite((i, jobs[i]));
+            indexedJobs.Add((i, jobs[i]));
+        }
+        var orderedIndexedJobs = TransferConcurrencyPolicy.OrderByDirectoryLocality(indexedJobs, x => x.Job.RemotePath);
+        foreach (var entry in orderedIndexedJobs)
+        {
+            channel.Writer.TryWrite(entry);
         }
         channel.Writer.Complete();
 
@@ -18370,6 +18963,7 @@ public class FtpTransferEngine : IAsyncDisposable
             });
         log($"[性能計測開始] 転送対象 {total:N0} ファイル ({directionLabel} / {connInfoSnapshot.Encryption})");
 
+        var sharedPreConnected = preConnectedClients ?? new ConcurrentQueue<IRemoteStorageClient>();
         var uploadJobsInBatch = jobs.Where(j => j.IsUpload).ToList();
         if (uploadJobsInBatch.Count > 1 && !connInfoSnapshot.Encryption.IsS3())
         {
@@ -18379,14 +18973,18 @@ public class FtpTransferEngine : IAsyncDisposable
                 {
                     using (perfMonitor.MeasurePhase(TransferPhaseKind.ParentPreScan))
                     {
-                        uploadBatchOptCtx = await PrepareUploadBatchOptimizationPreScanAsync(uploadJobsInBatch, connInfoSnapshot, profileSnapshot, lockedEnc, log, ct);
+                        uploadBatchOptCtx = await PrepareUploadBatchOptimizationPreScanAsync(
+                            uploadJobsInBatch, connInfoSnapshot, profileSnapshot, lockedEnc, log, ct,
+                            reusableClientsOut: sharedPreConnected);
                     }
                 }
                 if (uploadBatchOptCtx != null)
                 {
                     using (perfMonitor.MeasurePhase(TransferPhaseKind.UpfrontMkdir))
                     {
-                        await PreCreateMissingUploadDirectoriesAsync(uploadJobsInBatch, uploadBatchOptCtx, connInfoSnapshot, profileSnapshot, lockedEnc, log, ct);
+                        await PreCreateMissingUploadDirectoriesAsync(
+                            uploadJobsInBatch, uploadBatchOptCtx, connInfoSnapshot, profileSnapshot, lockedEnc, log, ct,
+                            reusableClients: sharedPreConnected);
                     }
                 }
             }
@@ -18405,6 +19003,10 @@ public class FtpTransferEngine : IAsyncDisposable
                 if (mkdirCancelRes.PerformanceReport != null && priorScanErrorCount > 0)
                 {
                     mkdirCancelRes = mkdirCancelRes with { PerformanceReport = mkdirCancelRes.PerformanceReport.WithScanErrors(priorScanErrorCount) };
+                }
+                while (sharedPreConnected.TryDequeue(out var cancelCli))
+                {
+                    try { await cancelCli.DisposeAsync(); } catch { }
                 }
                 LastTransferPerformanceReport = mkdirCancelRes.PerformanceReport;
                 return mkdirCancelRes;
@@ -18501,8 +19103,16 @@ public class FtpTransferEngine : IAsyncDisposable
             }
         }
 
-        void ReportProgressNow()
+        long lastStreamProgressEmitTicks = 0;
+        void ReportProgressNow(bool throttledForStreamChunk = false)
         {
+            if (throttledForStreamChunk)
+            {
+                long nowTicks = DateTime.UtcNow.Ticks;
+                long prevTicks = Interlocked.Read(ref lastStreamProgressEmitTicks);
+                if ((nowTicks - prevTicks) < TimeSpan.FromMilliseconds(50).Ticks) return;
+                if (Interlocked.CompareExchange(ref lastStreamProgressEmitTicks, nowTicks, prevTicks) != prevTicks) return;
+            }
             onProgress(
                 Volatile.Read(ref completed),
                 Volatile.Read(ref skipped),
@@ -18545,6 +19155,11 @@ public class FtpTransferEngine : IAsyncDisposable
         }
 
         ManagedWorkerPoolSummary transferPoolSummary;
+        bool hasUploadJobs = uploadJobsInBatch.Count > 0;
+        using (var _dlOwnershipBatchScope = hasDownloadJobs ? DownloadPathOwnershipMap.BeginBatchCommitScope() : null)
+        using (var _ulJournalBatchScope = hasUploadJobs ? UploadRecoveryJournal.BeginBatchScope() : null)
+        try
+        {
         using (perfMonitor.MeasurePhase(TransferPhaseKind.FileTransfer))
         transferPoolSummary = await AutoTurboConcurrencyController.RunManagedWorkerPoolWithSlotAsync<(int Index, TransferJob Job), IRemoteStorageClient>(
             jobReader: channel.Reader,
@@ -18552,33 +19167,56 @@ public class FtpTransferEngine : IAsyncDisposable
             fixedMaxWorkers: fixedManualWorkers,
             controller: turboController,
             waitIfGloballyThrottledAsync: WaitGlobalThrottleTrackedAsync,
-            connectWorkerAsync: (workerIdx, _, tok) => ConnectWorkerWithRetryAsync(
-                connInfoSnapshot, profileSnapshot, lockedEnc, workerIdx, log, tok,
-                onThrottleDetected: NotifyAutoTurboThrottle,
-                shouldAbortOnThrottle: turboController != null ? () => turboController.ShouldAbortConnectingWorker(workerIdx) : null,
-                waitIfThrottledAsync: WaitGlobalThrottleTrackedAsync,
-                shouldAbortBeforeAttempt: turboController != null ? () => turboController.TryCancelConnectingIfExcess(workerIdx) : null,
-                shouldPreferCompression: () => compTracker.ShouldUseCompressionForNewConnection() && connInfoSnapshot.Encryption.IsSftp(),
-                shouldPreferDownloadCompression: () => compTracker.ShouldUseCompressionForNewConnection() && connInfoSnapshot.Encryption.IsWebDav() && string.Equals(directionLabel, "Download", StringComparison.OrdinalIgnoreCase),
-                onCompressionFallback: reason => compTracker.RecordFallback(reason, workerIdx),
-                onDownloadCompressionObservedDetailed: (enc, wireB, plainB, reqComp) => compTracker.ObserveWebDavDownloadTransfer(enc, wireB, plainB, reqComp),
-                onAppliedStandardSwitch: () => compTracker.RecordAppliedStandardSwitch(workerIdx),
-                onConnectedClient: (cli, requestedComp, wIdx, attemptId) =>
+            connectWorkerAsync: async (workerIdx, _, tok) =>
+            {
+                while (sharedPreConnected.TryDequeue(out var reusedCli))
                 {
-                    if (connInfoSnapshot.Encryption.IsSftp())
+                    if (reusedCli.IsConnected)
                     {
-                        compTracker.ObserveSftpConnectionNegotiated(requestedComp, cli.IsCompressionActive, cli.NegotiatedCompressionAlgorithm, wIdx, attemptId);
+                        reusedCli.AttachCommandDiagnosticObserver((cmd, dur) => perfMonitor.RecordProtocolCommand(cmd, dur));
+                        perfMonitor.RecordConnectionReused();
+                        return new WorkerConnectResult<IRemoteStorageClient>(WorkerConnectOutcomeKind.Succeeded, reusedCli);
                     }
-                },
-                tryBeginSftpCompressedConnect: () =>
+                    try { await reusedCli.DisposeAsync(); } catch { }
+                }
+
+                var connSw = Stopwatch.StartNew();
+                var res = await ConnectWorkerWithRetryAsync(
+                    connInfoSnapshot, profileSnapshot, lockedEnc, workerIdx, log, tok,
+                    onThrottleDetected: NotifyAutoTurboThrottle,
+                    shouldAbortOnThrottle: turboController != null ? () => turboController.ShouldAbortConnectingWorker(workerIdx) : null,
+                    waitIfThrottledAsync: WaitGlobalThrottleTrackedAsync,
+                    shouldAbortBeforeAttempt: turboController != null ? () => turboController.TryCancelConnectingIfExcess(workerIdx) : null,
+                    shouldPreferCompression: () => compTracker.ShouldUseCompressionForNewConnection() && connInfoSnapshot.Encryption.IsSftp(),
+                    shouldPreferDownloadCompression: () => compTracker.ShouldUseCompressionForNewConnection() && connInfoSnapshot.Encryption.IsWebDav() && string.Equals(directionLabel, "Download", StringComparison.OrdinalIgnoreCase),
+                    onCompressionFallback: reason => compTracker.RecordFallback(reason, workerIdx),
+                    onDownloadCompressionObservedDetailed: (enc, wireB, plainB, reqComp) => compTracker.ObserveWebDavDownloadTransfer(enc, wireB, plainB, reqComp),
+                    onAppliedStandardSwitch: () => compTracker.RecordAppliedStandardSwitch(workerIdx),
+                    onConnectedClient: (cli, requestedComp, wIdx, attemptId) =>
+                    {
+                        cli.AttachCommandDiagnosticObserver((cmd, dur) => perfMonitor.RecordProtocolCommand(cmd, dur));
+                        if (connInfoSnapshot.Encryption.IsSftp())
+                        {
+                            compTracker.ObserveSftpConnectionNegotiated(requestedComp, cli.IsCompressionActive, cli.NegotiatedCompressionAlgorithm, wIdx, attemptId);
+                        }
+                    },
+                    tryBeginSftpCompressedConnect: () =>
+                    {
+                        if (!connInfoSnapshot.Encryption.IsSftp()) return (false, 0L);
+                        bool ok = compTracker.TryBeginCompressedConnectAttempt(out long aid);
+                        return (ok, aid);
+                    },
+                    onEndSftpCompressedConnect: aid => compTracker.EndCompressedConnectAttempt(aid),
+                    tryBeginWebDavCompressedRequest: () => connInfoSnapshot.Encryption.IsWebDav() && string.Equals(directionLabel, "Download", StringComparison.OrdinalIgnoreCase) && compTracker.TryBeginWebDavCompressedRequest(),
+                    onEndWebDavCompressedRequest: () => compTracker.EndWebDavCompressedRequest());
+                connSw.Stop();
+                if (res.Outcome == WorkerConnectOutcomeKind.Succeeded)
                 {
-                    if (!connInfoSnapshot.Encryption.IsSftp()) return (false, 0L);
-                    bool ok = compTracker.TryBeginCompressedConnectAttempt(out long aid);
-                    return (ok, aid);
-                },
-                onEndSftpCompressedConnect: aid => compTracker.EndCompressedConnectAttempt(aid),
-                tryBeginWebDavCompressedRequest: () => connInfoSnapshot.Encryption.IsWebDav() && string.Equals(directionLabel, "Download", StringComparison.OrdinalIgnoreCase) && compTracker.TryBeginWebDavCompressedRequest(),
-                onEndWebDavCompressedRequest: () => compTracker.EndWebDavCompressedRequest()),
+                    perfMonitor.RecordConnectionEstablished(connSw.Elapsed);
+                    throughputOptimizer?.ObserveConnectLatencyMs(connSw.Elapsed.TotalMilliseconds);
+                }
+                return res;
+            },
             disposeClientAsync: (c, _) => c.DisposeAsync(),
             processJobAsync: async (workerIdx, clientSlot, item, tok) =>
             {
@@ -18650,7 +19288,12 @@ public class FtpTransferEngine : IAsyncDisposable
                                 uploadBatchOptCtx.TryGetGuaranteedNotFoundFromCache(job.RemotePath, isManagedInternalTempFile: false))
                                 existence = RemoteFileExistence.NotFound;
                             else
-                                existence = await CheckRemoteFileExistsThreeStateAsync(c, job.RemotePath, tok);
+                            {
+                                int pSl = job.RemotePath.LastIndexOf('/');
+                                string jobParent = pSl > 0 ? job.RemotePath[..pSl] : "/";
+                                bool parentAccessible = uploadBatchOptCtx != null && uploadBatchOptCtx.IsDirectoryEnsured(jobParent);
+                                existence = await c.CheckFileExistsThreeStateAsync(job.RemotePath, isManagedInternalTempFile: false, parentDirGuaranteedAccessible: parentAccessible, ct: tok);
+                            }
                             if (existence == RemoteFileExistence.DirectoryConflict)
                             {
                                 throw new NonRetryableTransferException(
@@ -18878,7 +19521,7 @@ public class FtpTransferEngine : IAsyncDisposable
                                     {
                                         Interlocked.Add(ref totalBytes, delta);
                                         perfMonitor.RecordBytesProgress(delta);
-                                        ReportProgressNow();
+                                        ReportProgressNow(throttledForStreamChunk: true);
                                     }
                                 }
                             });
@@ -19075,6 +19718,7 @@ public class FtpTransferEngine : IAsyncDisposable
 
                                         bool isAliasOrTransformed = IsJobAliasOrTransformedPath(job, rootToCheck);
                                         string canonicalDlRemotePath = ToCanonicalRemotePath(connInfoSnapshot, job.RemotePath);
+                                        var commitDiskSw = Stopwatch.StartNew();
                                         string finalLocalPath = DownloadPathOwnershipMap.CommitDownloadedFileAtomically(
                                             rootToCheck,
                                             job.LocalPath,
@@ -19094,6 +19738,8 @@ public class FtpTransferEngine : IAsyncDisposable
                                             },
                                             candidateExistedBeforeDownload: existedAtFirstAttempt,
                                             preexistingLocalPathsAtStart: preexistingLocalPathsPerJob[jobIndex]);
+                                        commitDiskSw.Stop();
+                                        perfMonitor.RecordDiskIoDuration(commitDiskSw.Elapsed);
                                         if (!string.Equals(finalLocalPath, job.LocalPath, StringComparison.OrdinalIgnoreCase))
                                         {
                                             log($"[保存先変更] 衝突回避のため保存先を変更しました: {job.RemotePath} -> {finalLocalPath}");
@@ -19432,6 +20078,14 @@ public class FtpTransferEngine : IAsyncDisposable
                     }
                 }
                 : null);
+        }
+        finally
+        {
+            while (sharedPreConnected.TryDequeue(out var unusedCli))
+            {
+                try { await unusedCli.DisposeAsync(); } catch { }
+            }
+        }
 
         if (turboController != null)
         {

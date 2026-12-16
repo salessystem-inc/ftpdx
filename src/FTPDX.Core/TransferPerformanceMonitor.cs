@@ -207,6 +207,37 @@ public sealed record TransferLiveMetricsSnapshot(
     string CompressionStatus,
     int ProcessingWorkers = 0);
 
+/// <summary>
+/// v1.8.0: プロトコルコマンド別（STOR / RETR / MLST / SIZE / CWD / MKD / RNTO 等）の発行回数と累積待機時間。
+/// </summary>
+public sealed record ProtocolCommandStat(
+    string Command,
+    int Count,
+    TimeSpan TotalWaitDuration);
+
+/// <summary>
+/// v1.8.0: 開発・ボトルネック分析用の詳細性能診断スナップショット（外部送信なし・低負荷）。
+/// ワーカー累積時間・コマンド待機・ディスク I/O・ロック待機・論理/実通信量を壁時計時間と明確に分離する。
+/// </summary>
+public sealed record TransferDetailedDiagnostics(
+    int ConnectionsEstablished,
+    int ConnectionsReused,
+    TimeSpan TotalDiskIoDuration,
+    TimeSpan TotalLockWaitDuration,
+    long LogicalTransferredBytes,
+    long WireTransferredBytes,
+    double? MeasuredConnectRttMs,
+    IReadOnlyDictionary<string, ProtocolCommandStat> ProtocolCommands)
+{
+    public bool HasAnyMetrics =>
+        ConnectionsEstablished > 0 ||
+        ConnectionsReused > 0 ||
+        TotalDiskIoDuration > TimeSpan.Zero ||
+        TotalLockWaitDuration > TimeSpan.Zero ||
+        WireTransferredBytes > 0 ||
+        ProtocolCommands.Count > 0;
+}
+
 public sealed record TransferPerformanceReport(
     DateTime StartedAtUtc,
     DateTime FinishedAtUtc,
@@ -250,7 +281,8 @@ public sealed record TransferPerformanceReport(
     int ScanErrorCount = 0,
     TransferPerformanceReport? BackupPerformanceReport = null,
     int OptimizationChangeCount = 0,
-    TransferCompressionTelemetry? CompressionTelemetry = null)
+    TransferCompressionTelemetry? CompressionTelemetry = null,
+    TransferDetailedDiagnostics? DetailedDiagnostics = null)
 {
     public IReadOnlyDictionary<TransferPhaseKind, TimeSpan> SubPhaseAccumulatedDurations
         => WorkerSubPhaseDurations ?? new Dictionary<TransferPhaseKind, TimeSpan>();
@@ -371,6 +403,21 @@ public sealed record TransferPerformanceReport(
             }
         }
 
+        if (DetailedDiagnostics is { HasAnyMetrics: true } diag)
+        {
+            string rttText = diag.MeasuredConnectRttMs.HasValue ? $" / ConnectRTT={diag.MeasuredConnectRttMs.Value:0.0}ms" : "";
+            string wireText = diag.WireTransferredBytes > 0 ? $" / Wire={ThemePalette.FormatBytes(diag.WireTransferredBytes)}" : "";
+            sb.AppendLine($"詳細診断(累積)：Conn={diag.ConnectionsEstablished:N0} (Reuse={diag.ConnectionsReused:N0}){rttText} / DiskIO={diag.TotalDiskIoDuration.TotalSeconds:0.00}s / LockWait={diag.TotalLockWaitDuration.TotalSeconds:0.00}s{wireText}");
+            if (diag.ProtocolCommands.Count > 0)
+            {
+                string cmdSummary = string.Join(", ", diag.ProtocolCommands.Values
+                    .OrderByDescending(c => c.Count)
+                    .Take(8)
+                    .Select(c => $"{c.Command}={c.Count:N0}({c.TotalWaitDuration.TotalMilliseconds:0}ms)"));
+                sb.AppendLine($"コマンド統計：{cmdSummary}");
+            }
+        }
+
         sb.Append("==========================");
         return sb.ToString();
     }
@@ -449,7 +496,20 @@ public sealed record TransferPerformanceReport(
             optimizationChangeCount = OptimizationChangeCount,
             peakWorkingSetBytes = PeakWorkingSetBytes,
             compressionSummary = CompressionSummary,
-            compression = CompressionTelemetry?.ToJsonObject()
+            compression = CompressionTelemetry?.ToJsonObject(),
+            detailedDiagnostics = DetailedDiagnostics is { HasAnyMetrics: true } d ? new
+            {
+                connectionsEstablished = d.ConnectionsEstablished,
+                connectionsReused = d.ConnectionsReused,
+                totalDiskIoSeconds = Math.Round(d.TotalDiskIoDuration.TotalSeconds, 4),
+                totalLockWaitSeconds = Math.Round(d.TotalLockWaitDuration.TotalSeconds, 4),
+                logicalTransferredBytes = d.LogicalTransferredBytes,
+                wireTransferredBytes = d.WireTransferredBytes,
+                measuredConnectRttMs = d.MeasuredConnectRttMs.HasValue ? Math.Round(d.MeasuredConnectRttMs.Value, 2) : (double?)null,
+                protocolCommands = d.ProtocolCommands.ToDictionary(
+                    kv => kv.Key,
+                    kv => new { count = kv.Value.Count, totalWaitMs = Math.Round(kv.Value.TotalWaitDuration.TotalMilliseconds, 2) })
+            } : null
         };
         return JsonSerializer.Serialize(payload, new JsonSerializerOptions { WriteIndented = true });
     }
@@ -602,6 +662,13 @@ public sealed class TransferPerformanceMonitor
     private TimeSpan _priorSequentialWallDuration = TimeSpan.Zero;
     private string _compressionSummary = "OFF (通常転送)";
     private TransferCompressionTelemetry? _compressionTelemetry;
+    private int _connectionsEstablished;
+    private int _connectionsReused;
+    private long _totalDiskIoTicks;
+    private long _totalLockWaitTicks;
+    private long _wireTransferredBytes;
+    private double? _measuredConnectRttMs;
+    private readonly ConcurrentDictionary<string, long[]> _protocolCommandStats = new(StringComparer.OrdinalIgnoreCase);
 
     public TransferPerformanceMonitor(
         string protocolName,
@@ -905,6 +972,80 @@ public sealed class TransferPerformanceMonitor
         {
             Interlocked.Add(ref _globalThrottleWaitTicks, waitDuration.Value.Ticks);
         }
+    }
+
+    public void RecordConnectionEstablished(TimeSpan? connectDuration = null)
+    {
+        Interlocked.Increment(ref _connectionsEstablished);
+        if (connectDuration.HasValue && connectDuration.Value >= TimeSpan.Zero)
+        {
+            double ms = connectDuration.Value.TotalMilliseconds;
+            lock (_sync)
+            {
+                if (!_measuredConnectRttMs.HasValue || ms < _measuredConnectRttMs.Value)
+                {
+                    _measuredConnectRttMs = ms;
+                }
+            }
+        }
+    }
+
+    public void RecordConnectionReused() => Interlocked.Increment(ref _connectionsReused);
+
+    public void RecordDiskIoDuration(TimeSpan duration)
+    {
+        if (duration > TimeSpan.Zero) Interlocked.Add(ref _totalDiskIoTicks, duration.Ticks);
+    }
+
+    public void RecordLockWaitDuration(TimeSpan duration)
+    {
+        if (duration > TimeSpan.Zero) Interlocked.Add(ref _totalLockWaitTicks, duration.Ticks);
+    }
+
+    public void RecordWireBytesTransferred(long wireBytes)
+    {
+        if (wireBytes > 0) Interlocked.Add(ref _wireTransferredBytes, wireBytes);
+    }
+
+    public void RecordProtocolCommand(string commandName, TimeSpan waitDuration)
+    {
+        if (string.IsNullOrWhiteSpace(commandName)) return;
+        string key = commandName.Trim().ToUpperInvariant();
+        long[] pair = _protocolCommandStats.GetOrAdd(key, _ => new long[2]);
+        Interlocked.Increment(ref pair[0]);
+        if (waitDuration > TimeSpan.Zero)
+        {
+            Interlocked.Add(ref pair[1], waitDuration.Ticks);
+        }
+    }
+
+    public double? MeasuredConnectRttMs { get { lock (_sync) return _measuredConnectRttMs; } }
+
+    public TransferDetailedDiagnostics SnapshotDetailedDiagnostics(long? logicalBytesOverride = null)
+    {
+        var cmds = new Dictionary<string, ProtocolCommandStat>(StringComparer.OrdinalIgnoreCase);
+        foreach (var kv in _protocolCommandStats)
+        {
+            int cnt = (int)Math.Min(int.MaxValue, Interlocked.Read(ref kv.Value[0]));
+            long ticks = Interlocked.Read(ref kv.Value[1]);
+            if (cnt > 0)
+            {
+                cmds[kv.Key] = new ProtocolCommandStat(kv.Key, cnt, TimeSpan.FromTicks(Math.Max(0, ticks)));
+            }
+        }
+        double? rtt;
+        lock (_sync) rtt = _measuredConnectRttMs;
+        long logical = logicalBytesOverride ?? Interlocked.Read(ref _transferredBytes);
+        long wire = Interlocked.Read(ref _wireTransferredBytes);
+        return new TransferDetailedDiagnostics(
+            ConnectionsEstablished: Volatile.Read(ref _connectionsEstablished),
+            ConnectionsReused: Volatile.Read(ref _connectionsReused),
+            TotalDiskIoDuration: TimeSpan.FromTicks(Math.Max(0, Interlocked.Read(ref _totalDiskIoTicks))),
+            TotalLockWaitDuration: TimeSpan.FromTicks(Math.Max(0, Interlocked.Read(ref _totalLockWaitTicks))),
+            LogicalTransferredBytes: logical,
+            WireTransferredBytes: wire,
+            MeasuredConnectRttMs: rtt,
+            ProtocolCommands: cmds);
     }
 
     private void UpdatePeakActiveWorkersAtomic(int safe)
@@ -1667,7 +1808,8 @@ public sealed class TransferPerformanceMonitor
                 ScanErrorCount: safeScanErr,
                 BackupPerformanceReport: backupPerformanceReport,
                 OptimizationChangeCount: Math.Max(0, optimizationChangeCount),
-                CompressionTelemetry: _compressionTelemetry);
+                CompressionTelemetry: _compressionTelemetry,
+                DetailedDiagnostics: SnapshotDetailedDiagnostics(bytes));
         }
     }
 }
@@ -1761,6 +1903,7 @@ public sealed class ThroughputAutoTurboOptimizer
     private readonly TimeSpan _minOptimizedHoldDuration;
     private readonly int _consecutiveDropsRequiredFromOptimized;
     private readonly int _queueTailLockMultiplier;
+    private double? _observedConnectRttMs;
 
     private AutoTurboPhaseState _phaseState = AutoTurboPhaseState.Measuring;
     private double _lastSampleElapsedSec;
@@ -1848,6 +1991,22 @@ public sealed class ThroughputAutoTurboOptimizer
     public int OptimizationChangeCount { get { lock (_sync) return _optimizationChangeCount; } }
     public long CompressionEpoch { get { lock (_sync) return _lastAppliedCompressionEpoch; } }
     public long SafetyEpoch { get { lock (_sync) return _lastAppliedSafetyEpoch; } }
+
+    /// <summary>
+    /// v1.8.0: 接続確立 RTT (ms) を登録し、ループバック・超低遅延 LAN 環境で小容量大量ファイル転送時の
+    /// 過剰並列探索（管理オーバーヘッド増）を抑制して最適な低〜中並列へ早期収束させる。
+    /// </summary>
+    public void ObserveConnectLatencyMs(double rttMs)
+    {
+        if (rttMs < 0) return;
+        lock (_sync)
+        {
+            if (!_observedConnectRttMs.HasValue || rttMs < _observedConnectRttMs.Value)
+            {
+                _observedConnectRttMs = rttMs;
+            }
+        }
+    }
     public bool IsCompressionTransitionInProgress { get { lock (_sync) return _compressionTransitionInProgress; } }
 
     public bool IsInStabilizationDelay(double currentElapsedSec)
@@ -2069,8 +2228,17 @@ public sealed class ThroughputAutoTurboOptimizer
         }
     }
 
-    private int ComputeNextStepSize(int currentWorkers, int ceiling)
+    private int ComputeNextStepSize(int currentWorkers, int ceiling, FileSizeBucket? bucket = null)
     {
+        // v1.8.0: 極低遅延環境 (RTT <= 15ms) の小容量ファイル大量転送では過剰並列が管理コスト増を招くため、
+        // ステップ幅を穏やかにし、8並列超過の無用な探索を抑えて低並列側へ素早く収束させる
+        if (_observedConnectRttMs is <= 15.0 && bucket == FileSizeBucket.Small && !_learnedOptimalHint.HasValue)
+        {
+            int lowLatCap = Math.Min(ceiling, 8);
+            if (currentWorkers >= lowLatCap) return currentWorkers;
+            int gentleStep = currentWorkers < 4 ? 2 : 1;
+            return Math.Min(lowLatCap, currentWorkers + gentleStep);
+        }
         if (_learnedOptimalHint.HasValue)
         {
             int safeHint = Math.Min(ceiling, _learnedOptimalHint.Value);
@@ -2432,7 +2600,7 @@ public sealed class ThroughputAutoTurboOptimizer
                     NextConsecutiveDegradations: 0, UpdateLastChangeElapsedOnCommit: false));
             }
 
-            int probeNext = ComputeNextStepSize(currentTargetWorkers, effectiveSafetyCeiling);
+            int probeNext = ComputeNextStepSize(currentTargetWorkers, effectiveSafetyCeiling, dominantBucket);
             if (probeNext > currentTargetWorkers)
             {
                 return AttachCandidateSample(new ThroughputAdjustmentProposal(
@@ -2571,7 +2739,7 @@ public sealed class ThroughputAutoTurboOptimizer
         {
             if (currentTargetWorkers < effectiveSafetyCeiling)
             {
-                int nextUp = ComputeNextStepSize(currentTargetWorkers, effectiveSafetyCeiling);
+                int nextUp = ComputeNextStepSize(currentTargetWorkers, effectiveSafetyCeiling, dominantBucket);
                 if (nextUp > currentTargetWorkers)
                 {
                     return AttachCandidateSample(new ThroughputAdjustmentProposal(
@@ -2688,7 +2856,7 @@ public sealed class ThroughputAutoTurboOptimizer
             currentTargetWorkers < effectiveSafetyCeiling &&
             (elapsedSeconds - _lastChangeElapsedSec) >= _reevaluationInterval.TotalSeconds)
         {
-            int reprobe = ComputeNextStepSize(currentTargetWorkers, effectiveSafetyCeiling);
+            int reprobe = ComputeNextStepSize(currentTargetWorkers, effectiveSafetyCeiling, dominantBucket);
             if (reprobe > currentTargetWorkers)
             {
                 return AttachCandidateSample(new ThroughputAdjustmentProposal(

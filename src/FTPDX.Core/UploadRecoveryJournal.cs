@@ -333,7 +333,128 @@ internal static class UploadRecoveryJournal
     public static readonly int CurrentProcessId = Environment.ProcessId;
     public static readonly long CurrentProcessStartUtcTicks = ResolveCurrentProcessStartTicks();
 
-    internal static string? JournalDirectoryOverride { get; set; }
+    private static string? _journalDirectoryOverride;
+    internal static string? JournalDirectoryOverride
+    {
+        get => _journalDirectoryOverride;
+        set
+        {
+            _journalDirectoryOverride = value;
+            InvalidateBatchCacheUnlocked();
+        }
+    }
+
+    private static int _activeBatchScopeDepth;
+    private static bool _batchBackupSeeded;
+    private static bool _batchSidecarPending;
+    private static long _batchHighestPersistedGen;
+    private static string? _cachedDocPath;
+    private static long _cachedDocLength;
+    private static long _cachedDocWriteTicks;
+    private static bool _cachedGenExists;
+    private static long _cachedGenLength;
+    private static long _cachedGenWriteTicks;
+    private static UploadJournalDocument? _cachedDoc;
+    private static bool _securedDirOnce;
+    private static string? _securedDirPath;
+
+    private sealed class BatchScopeHandle : IDisposable
+    {
+        private int _disposed;
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+            EndBatchScopeStrict();
+        }
+    }
+
+    private static void InvalidateBatchCacheUnlocked()
+    {
+        _cachedDoc = null;
+        _cachedDocPath = null;
+        _cachedDocLength = 0;
+        _cachedDocWriteTicks = 0;
+        _cachedGenExists = false;
+        _cachedGenLength = 0;
+        _cachedGenWriteTicks = 0;
+        _batchBackupSeeded = false;
+    }
+
+    private static void CaptureBatchCacheStatUnlocked(UploadJournalDocument doc)
+    {
+        try
+        {
+            var fi = new FileInfo(JournalPath);
+            string genPath = GenerationSidecarPath;
+            bool genExists = File.Exists(genPath);
+            long genLen = 0, genTicks = 0;
+            if (genExists)
+            {
+                var gfi = new FileInfo(genPath);
+                genLen = gfi.Length;
+                genTicks = gfi.LastWriteTimeUtc.Ticks;
+            }
+            _cachedDoc = doc;
+            _cachedDocPath = JournalPath;
+            _cachedDocLength = fi.Length;
+            _cachedDocWriteTicks = fi.LastWriteTimeUtc.Ticks;
+            _cachedGenExists = genExists;
+            _cachedGenLength = genLen;
+            _cachedGenWriteTicks = genTicks;
+        }
+        catch
+        {
+            InvalidateBatchCacheUnlocked();
+        }
+    }
+
+    public static IDisposable BeginBatchScope()
+    {
+        ExecuteWithLock(() =>
+        {
+            _activeBatchScopeDepth++;
+            if (_activeBatchScopeDepth == 1)
+            {
+                _batchBackupSeeded = false;
+                _batchSidecarPending = false;
+                _batchHighestPersistedGen = 0;
+                InvalidateBatchCacheUnlocked();
+            }
+            return true;
+        });
+        return new BatchScopeHandle();
+    }
+
+    private static void EndBatchScopeStrict()
+    {
+        ExecuteWithLock(() =>
+        {
+            if (_activeBatchScopeDepth > 0) _activeBatchScopeDepth--;
+            if (_activeBatchScopeDepth == 0)
+            {
+                try
+                {
+                    if (_batchSidecarPending && _batchHighestPersistedGen > 0)
+                    {
+                        // v1.8.1: 外部プロセスが既に上位世代へ進めている場合は絶対に巻き戻さない
+                        long liveSidecar = ReadGenerationSidecarStrict() ?? 0;
+                        if (_batchHighestPersistedGen > liveSidecar)
+                        {
+                            WriteGenerationSidecarAtomic(_batchHighestPersistedGen);
+                        }
+                    }
+                }
+                finally
+                {
+                    _batchSidecarPending = false;
+                    _batchHighestPersistedGen = 0;
+                    _batchBackupSeeded = false;
+                    InvalidateBatchCacheUnlocked();
+                }
+            }
+            return true;
+        });
+    }
 
     private static string EffectiveDirectory => string.IsNullOrWhiteSpace(JournalDirectoryOverride)
         ? PlatformServices.AppDataPaths.GetAppDataDirectory()
@@ -1732,7 +1853,38 @@ internal static class UploadRecoveryJournal
 
     private static UploadJournalDocument LoadDocumentStrictUnlocked()
     {
-        bool primaryExists = PathExistsOrThrowIfInaccessible(JournalPath);
+        string jp = JournalPath;
+        if (_activeBatchScopeDepth > 0 &&
+            _cachedDoc != null &&
+            string.Equals(_cachedDocPath, jp, StringComparison.OrdinalIgnoreCase) &&
+            File.Exists(jp))
+        {
+            try
+            {
+                var fi = new FileInfo(jp);
+                string gp = GenerationSidecarPath;
+                bool gExists = File.Exists(gp);
+                long gLen = 0, gTicks = 0;
+                if (gExists)
+                {
+                    var gfi = new FileInfo(gp);
+                    gLen = gfi.Length;
+                    gTicks = gfi.LastWriteTimeUtc.Ticks;
+                }
+                if (fi.Length == _cachedDocLength &&
+                    fi.LastWriteTimeUtc.Ticks == _cachedDocWriteTicks &&
+                    gExists == _cachedGenExists &&
+                    gLen == _cachedGenLength &&
+                    gTicks == _cachedGenWriteTicks)
+                {
+                    return _cachedDoc;
+                }
+            }
+            catch { }
+            InvalidateBatchCacheUnlocked();
+        }
+
+        bool primaryExists = PathExistsOrThrowIfInaccessible(jp);
         bool bakExists = PathExistsOrThrowIfInaccessible(BackupJournalPath);
         long? expectedMinGen = ReadGenerationSidecarStrict();
 
@@ -1807,14 +1959,28 @@ internal static class UploadRecoveryJournal
     private static void SaveDocumentStrictUnlocked(UploadJournalDocument doc)
     {
         string dir = EffectiveDirectory;
-        if (!string.IsNullOrEmpty(dir)) PlatformServices.AppDataPaths.EnsureSecureDirectory(dir);
-
-        if (PathExistsOrThrowIfInaccessible(JournalPath) && TryParseJournalFile(JournalPath, out _) != JournalParseKind.Invalid)
+        if (!string.IsNullOrEmpty(dir) &&
+            (!_securedDirOnce || !string.Equals(_securedDirPath, dir, StringComparison.OrdinalIgnoreCase) || !Directory.Exists(dir)))
         {
-            File.Copy(JournalPath, BackupJournalPath, overwrite: true);
+            PlatformServices.AppDataPaths.EnsureSecureDirectory(dir);
+            _securedDirOnce = true;
+            _securedDirPath = dir;
         }
 
-        long sidecarGen = ReadGenerationSidecarStrict() ?? 0;
+        bool inBatch = _activeBatchScopeDepth > 0;
+        bool hasRiskyState = doc.Entries.Any(e =>
+            e.State is UploadJournalState.CommitStateUnknown or UploadJournalState.ManualReviewRequired or UploadJournalState.RollbackPending or UploadJournalState.OldStagedPending);
+
+        if (!inBatch || !_batchBackupSeeded || hasRiskyState)
+        {
+            if (PathExistsOrThrowIfInaccessible(JournalPath) && TryParseJournalFile(JournalPath, out _) != JournalParseKind.Invalid)
+            {
+                File.Copy(JournalPath, BackupJournalPath, overwrite: true);
+                if (inBatch) _batchBackupSeeded = true;
+            }
+        }
+
+        long sidecarGen = (inBatch && _cachedDoc != null) ? _cachedDoc.Generation : (ReadGenerationSidecarStrict() ?? 0);
         doc.SchemaVersion = UploadJournalDocument.CurrentSchemaVersion;
         doc.Generation = Math.Max(doc.Generation, sidecarGen) + 1;
         doc.UpdatedAtUtc = DateTime.UtcNow.ToString("O");
@@ -1827,10 +1993,14 @@ internal static class UploadRecoveryJournal
             File.WriteAllText(tmp, json, new UTF8Encoding(false));
             PlatformServices.AppDataPaths.EnsureSecureFile(tmp);
             File.Move(tmp, JournalPath, overwrite: true);
-            PlatformServices.AppDataPaths.EnsureSecureFile(JournalPath);
+            if (!inBatch || hasRiskyState)
+            {
+                PlatformServices.AppDataPaths.EnsureSecureFile(JournalPath);
+            }
         }
         catch (Exception ex)
         {
+            InvalidateBatchCacheUnlocked();
             TryDeleteLocalTempFile(tmp);
             throw new NonRetryableTransferException(
                 SafeUploadOutcome.RecoveryRequired,
@@ -1838,6 +2008,21 @@ internal static class UploadRecoveryJournal
                 ex);
         }
 
-        WriteGenerationSidecarAtomic(doc.Generation);
+        if (inBatch && !hasRiskyState)
+        {
+            _batchSidecarPending = true;
+            if (doc.Generation > _batchHighestPersistedGen) _batchHighestPersistedGen = doc.Generation;
+            CaptureBatchCacheStatUnlocked(doc);
+        }
+        else
+        {
+            WriteGenerationSidecarAtomic(doc.Generation);
+            _batchSidecarPending = false;
+            if (doc.Generation > _batchHighestPersistedGen) _batchHighestPersistedGen = doc.Generation;
+            if (inBatch)
+            {
+                CaptureBatchCacheStatUnlocked(doc);
+            }
+        }
     }
 }

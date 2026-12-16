@@ -424,6 +424,36 @@ public static class TransferConcurrencyPolicy
     public static bool IsHttpHighConcurrencyProtocol(EncryptionOption encryption)
         => encryption.IsS3() || encryption.IsWebDav();
 
+    /// <summary>
+    /// v1.8.0: 転送ジョブを親ディレクトリ単位でグルーピングし（各フォルダ内の相対順序は完全維持）、
+    /// 同一ディレクトリ内の連続転送効率・サーバー側ディレクトリキャッシュヒット率を高める。
+    /// </summary>
+    internal static List<T> OrderByDirectoryLocality<T>(IReadOnlyList<T> items, Func<T, string> pathSelector)
+    {
+        if (items == null || items.Count <= 2) return items == null ? new List<T>() : new List<T>(items);
+        var dirOrder = new List<string>();
+        var buckets = new Dictionary<string, List<T>>(StringComparer.Ordinal);
+        foreach (var item in items)
+        {
+            string raw = pathSelector(item) ?? "";
+            int slash = raw.LastIndexOf('/');
+            string dir = slash > 0 ? raw[..slash] : "/";
+            if (!buckets.TryGetValue(dir, out var list))
+            {
+                list = new List<T>();
+                buckets[dir] = list;
+                dirOrder.Add(dir);
+            }
+            list.Add(item);
+        }
+        var result = new List<T>(items.Count);
+        foreach (string dir in dirOrder)
+        {
+            result.AddRange(buckets[dir]);
+        }
+        return result;
+    }
+
     public static int GetMaxWorkersForProtocol(EncryptionOption encryption)
         => IsHttpHighConcurrencyProtocol(encryption) ? MaxWorkersHttpCloud : MaxWorkersFtpAndSftp;
 

@@ -1,3 +1,43 @@
+## [v1.8.1] - 2026-12-16 (v1.8.0 リリース前徹底監査による全 5 件の安全・競合・回帰修正: 直接リネーム前の一時ファイル再検証完全復元・所有権 WAL 短命クローズによるクロスプロセス共有違反＆クラッシュ喪失根絶・復旧ジャーナル世代サイドカー逆行防止・探索接続リーク＆学習上限順守・スペース含みパス MLST 安全フォールバック)
+
+### Fixed & Hardened (v1.8.0 徹底自己監査で検出した P0/P1/P2 全 5 件を完全解消)
+- **【P0：既存安全検証の完全維持】`ExecuteSafeUploadCoreAsync()` で直接リネーム直前の `EnsureTempReadyBeforeSwapAsync()` を常時実行へ復元 (`FtpTransferEngine.cs`)**:
+  - `expectedLocalSize >= 0` でも一時ファイル差し替え検知・途中出現ファイル D 保護の再検証がスキップされないよう復元（既存の全 4 件の安全回帰テストと完全整合）。
+- **【P1：クロスプロセス共有違反＆クラッシュ時 WAL 喪失の根絶】`DownloadPathOwnershipMap` のバッチグループコミットを短命 `FileStream` 方式へ刷新 (`FtpTransferEngine.cs`)**:
+  - ロック外へ開いたままの `_batchWalStream` を撤廃し、各 WAL レコードを短命ストリームで即時 OS ページキャッシュへ書き込んでクローズ（別プロセスとの共有違反ゼロ・強制終了時のユーザー空間バッファ喪失ゼロ・64 件毎および終了時 fsync による高速化は維持）。
+  - `EnsureSyncedIndexUnlocked()` で常に `base`/`wal`/`gen` のファイル統計を検証し、`FlushBatchCommitStateUnlocked()` でも別プロセスが進めた世代・`LatestSeq` を絶対に巻き戻さないガードを追加。
+- **【P2：復旧ジャーナル世代サイドカー整合強化】`UploadRecoveryJournal` バッチキャッシュで `.json`＋`.gen` 両方の統計を照合し、終了時の世代逆行を防止 (`UploadRecoveryJournal.cs`)**:
+  - `_batchHighestPersistedGen` を独立追跡してキャッシュ無効化後も `.gen` 同期漏れを根絶し、外部プロセスが上位世代へ進めている場合は上書きしないよう保護。
+- **【P2：探索接続リーク防止・学習済み並列上限順守・フォールバック強化】(`FtpTransferEngine.cs`)**:
+  - `ExecuteJobsAsync()` の `total == 0` および事前キャンセルの早期リターンでも `preConnectedClients` を確実に解放。
+  - `DownloadFilteredAsync()` の並列探索ワーカー数を `_learnedConcurrencyCache` で上限制限し、複数フォルダ選択時は既存接続を再利用、追加接続失敗時は既存接続で安全継続するよう修正。
+- **【P2：FTP 互換性＆コマンド統計拡充】(`FtpTransferEngine.cs`, `RemoteStorageClients.cs`)**:
+  - 再接続時の `_mlstConfirmedWorking` リセット、スペースを含むパスでの `MLST 550` ショートカット回避、および `MKD` / `RNTO` の詳細診断計測を追加。
+- **【回帰テスト拡充】バッチ所有権 WAL の排他オープン検証・復旧ジャーナル外部サイドカー変更検知・スペース含みパスの `MLST` フォールバック検証の 3 件を追加（計 750 実行ケース：3 OS Core 713 ケース ＋ Windows 37 ケース）**。
+
+## [v1.8.0] - 2026-12-16 (転送エンジン高速化・最適化メジャーリリース: ダウンロード確定グループコミット・並列リモート探索＆接続再利用・MLST 単一往復化による CWD/MLSD 激減・復旧ジャーナルバッチ最適化・128KB 転送バッファ・Auto-Turbo 低遅延適応・詳細性能診断強化)
+
+### Performance & Architecture Optimization (安全機能・完全性保護・バックアップ・Auto-Compression を 100% 維持)
+- **【最優先：ダウンロード確定 I/O 高速化】`DownloadPathOwnershipMap.BeginBatchCommitScope()` によるグループコミット導入 (`FtpTransferEngine.cs`)**:
+  - バッチ内の新規・非衝突ファイルに対する毎ファイル 4 回直列 `Flush(true)`＋2 回 `.gen` サイドカー一時ファイル生成／リネームを、共有バッファ WAL＋定期／終了時一括フラッシュへ集約（外部ファイル衝突・上書き・失敗ロールバック・読取同期・コンパクション・バッチ終了時は従来どおり即時 `Flush(true)`＋サイドカー確定を厳守）。
+- **【ダウンロード並列探索＆接続再利用】`ScanDirectoryTreeParallelBfsAsync()` の導入と探索接続のワーカープール引き継ぎ (`FtpTransferEngine.cs`)**:
+  - 複数サブフォルダの事前探索を階層別最大 4 並列 BFS で実行し、確立済みの正常 FTP 接続をそのまま `ExecuteJobsAsync()` のワーカープールへ引き継ぐことで不要な再ログインを削減。
+- **【アップロード FTP コマンド往復の劇的削減】`MLST` 単一往復検証と実証済み `MLST 550` 高速経路 (`FtpTransferEngine.cs`, `RemoteStorageClients.cs`)**:
+  - `VerifyRemoteFileKindAndSizeFtpCoreAsync()` で `MLST` 応答に `type=file` と有効サイズ (`Size >= 0`) が含まれる場合は追加の `SIZE` 発行を省略。
+  - 同一セッションで `MLST` 動作が実証済みかつ親フォルダ存在確認済みの環境では、`MLST` の明示的 `550` 不在応答で `NotFound` を即確定し、新規ファイルごとの `DirectoryExists` (`CWD`×2)＋`FileExists`＋`SIZE`＋親 `MLSD` の重複発行を完全排除（非対応サーバー・曖昧応答時は従来どおり厳格フォールバック）。
+  - `ExecuteSafeUploadCoreAsync()` で `VerifyUploadedTempSizeAsync` 直後の重複一時ファイル検証を統合。
+  - `PrepareUploadBatchOptimizationPreScanAsync()` → `PreCreateMissingUploadDirectoriesAsync()` → `ExecuteJobsAsync()` の全工程で確立済み FTP 接続を共有・再利用し、不要な再ログインを削減。
+- **【復旧ジャーナルのバッチ最適化】`UploadRecoveryJournal.BeginBatchScope()` の導入 (`UploadRecoveryJournal.cs`)**:
+  - ファイル統計一致検証付きのメモリキャッシュにより毎遷移のフル JSON 再読込を削減し、正常中間状態での重複 `.bak` コピー・`.gen` 再リネームをバッチ境界へ集約（各遷移の原子的 JSON 保存・異常時の即時退避・終了時サイドカー確定・クラッシュ復旧保証は完全維持）。
+- **【転送バッファ・ディレクトリ局所性・GUI 進捗集約】(`FtpTransferEngine.cs`, `TransferPerformanceEngine.cs`)**:
+  - FluentFTP の `TransferChunkSize` / `LocalFileBufferSize` を 128 KB へ最適化。
+  - `TransferConcurrencyPolicy.OrderByDirectoryLocality()` で親フォルダ単位の連続処理順へ整列（各フォルダ内の相対順維持）。
+  - ストリームチャンク進捗通知を 50ms 間隔で集約（完了・エラー・キャンセル・最終結果は即時反映）。
+- **【Auto-Turbo 低遅延環境適応＆詳細性能診断】(`TransferPerformanceMonitor.cs`, `FtpTransferEngine.cs`)**:
+  - 接続確立 RTT (`<= 15ms`)＋小容量ファイル環境での穏やかな増速ステップ (`+1` / 上限抑制) を導入し、低遅延ループバック環境での過剰並列オーバーヘッドを抑制。
+  - `TransferDetailedDiagnostics` / `ProtocolCommandStat` を新設し、コマンド別回数＆待機時間・接続確立／再利用数・ディスク I/O 累積時間・ロック待機時間・論理／実通信量を壁時計時間と明確分離して記録（外部送信なし・低負荷）。
+- **【回帰テスト拡充】バッチ所有権コミット＆外部衝突保護・復旧ジャーナルバッチ整合・実証済み `MLST 550` ゼロ CWD/MLSD 検証・単一 `MLST` サイズ検証・ディレクトリ局所性整列・低遅延小容量 Auto-Turbo 収束・詳細診断計測の 7 件の `[Fact]` テストを追加（計 747 実行ケース：3 OS Core 710 ケース ＋ Windows 37 ケース）**。
+
 ## [v1.7.11] - 2026-12-16 (v1.7.10 徹底レビュー P2 全 2 件の限定・完全修正: 性能計測区間境界での転送バイト数欠落・重複ゼロ保証およびリトライフラグ整合化・減速探索全経路の承認時性能学習サンプル保存復旧)
 
 ### Fixed & Hardened (P2: 全 2 件完了 — 新機能追加なし・UI 変更なし・大規模リファクタリングなし)

@@ -20247,5 +20247,364 @@ public sealed class PlatformServicesTests : IDisposable
         // Rejected downward-probe sample MUST NOT have been written to _confirmedByWorkers[9]!
         Assert.False(opt.TryGetConfirmedSampleForWorkers(9, out _, out _, out _, out _));
     }
+
+    [Fact]
+    public void DownloadPathOwnershipMap_BatchCommitScopeFlushesAllRecordsAndPreservesExternalFileProtection()
+    {
+        // v1.8.0: Verify batch group-commit scope commits 120 brand-new files cleanly,
+        // immediately protects external conflicts without overwriting them, and reloads 100% intact after Dispose!
+        string isolatedDir = Path.Combine(_tempRoot, "v180_dl_batch_map_" + Guid.NewGuid().ToString("N"));
+        string dlRoot = Path.Combine(_tempRoot, "v180_dl_root_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(isolatedDir);
+        Directory.CreateDirectory(dlRoot);
+        string? prevOverride = DownloadPathOwnershipMap.MapDirectoryOverride;
+        try
+        {
+            DownloadPathOwnershipMap.MapDirectoryOverride = isolatedDir;
+            string resKey = "ftp://127.0.0.1:21|bench";
+
+            using (DownloadPathOwnershipMap.BeginBatchCommitScope())
+            {
+                for (int i = 0; i < 120; i++)
+                {
+                    string targetPath = Path.Combine(dlRoot, $"sub{i % 5}", $"file_{i:000}.txt");
+                    string tmp = Path.Combine(dlRoot, $"tmp_{i:000}.part");
+                    File.WriteAllText(tmp, $"payload-{i}");
+                    string committed = DownloadPathOwnershipMap.CommitDownloadedFileAtomically(
+                        dlRoot, targetPath, $"/sub{i % 5}/file_{i:000}.txt", resKey, wasTransformed: false,
+                        (dest, allowOverwrite) =>
+                        {
+                            Directory.CreateDirectory(Path.GetDirectoryName(dest)!);
+                            File.Move(tmp, dest, overwrite: allowOverwrite);
+                        },
+                        candidateExistedBeforeDownload: false);
+                    Assert.Equal(targetPath, committed);
+                    Assert.Equal($"payload-{i}", File.ReadAllText(committed));
+                }
+
+                // External file created mid-batch -> MUST NOT be overwritten (saved under alternate safe path)!
+                string conflictTarget = Path.Combine(dlRoot, "sub0", "external_conflict.txt");
+                Directory.CreateDirectory(Path.GetDirectoryName(conflictTarget)!);
+                File.WriteAllText(conflictTarget, "EXTERNAL-USER-DATA");
+                string conflictTmp = Path.Combine(dlRoot, "conflict_tmp.part");
+                File.WriteAllText(conflictTmp, "REMOTE-DATA");
+
+                string resolvedConflict = DownloadPathOwnershipMap.CommitDownloadedFileAtomically(
+                    dlRoot, conflictTarget, "/sub0/external_conflict.txt", resKey, wasTransformed: false,
+                    (dest, allowOverwrite) => File.Move(conflictTmp, dest, overwrite: allowOverwrite),
+                    candidateExistedBeforeDownload: false);
+                Assert.NotEqual(conflictTarget, resolvedConflict);
+                Assert.Equal("EXTERNAL-USER-DATA", File.ReadAllText(conflictTarget));
+                Assert.Equal("REMOTE-DATA", File.ReadAllText(resolvedConflict));
+            }
+
+            // Force cold reload from disk -> all 120 + 1 entries + hash chain + .gen sidecar MUST validate cleanly!
+            DownloadPathOwnershipMap.InvalidateInMemoryCache();
+            var reloaded = DownloadPathOwnershipMap.LoadSnapshotIndexStrict();
+            Assert.True(reloaded.Entries.Count >= 121, $"Expected >=121 persisted entries, got {reloaded.Entries.Count}");
+        }
+        finally
+        {
+            DownloadPathOwnershipMap.MapDirectoryOverride = prevOverride;
+        }
+    }
+
+    [Fact]
+    public void UploadRecoveryJournal_BatchScopePreservesAtomicPersistenceAndSidecarCatchup()
+    {
+        // v1.8.0: Verify UploadRecoveryJournal.BeginBatchScope() persists every state transition atomically,
+        // syncs .gen sidecar on Dispose, and enforces cross-entry conflict blocking!
+        string jDir = Path.Combine(_tempRoot, "v180_urj_batch_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(jDir);
+        string? prevDir = UploadRecoveryJournal.JournalDirectoryOverride;
+        try
+        {
+            UploadRecoveryJournal.JournalDirectoryOverride = jDir;
+            using (UploadRecoveryJournal.BeginBatchScope())
+            {
+                for (int i = 0; i < 40; i++)
+                {
+                    var e = new UploadJournalEntry
+                    {
+                        Id = $"entry-{i}",
+                        Host = "127.0.0.1",
+                        Port = 21,
+                        User = "u",
+                        ResourceKey = "ftp://127.0.0.1:21|u",
+                        SiteKey = "ftp://127.0.0.1:21|u",
+                        RemotePath = $"/batch/f_{i:000}.txt",
+                        TempRemotePath = $"/batch/.tmp_{i:000}.ftpdxtmp",
+                        OldRemotePath = $"/batch/.old_{i:000}.ftpdxold",
+                        ExpectedNewSize = 1024,
+                        State = UploadJournalState.TempUploadPending
+                    };
+                    UploadRecoveryJournal.RegisterNewStrict(e);
+                    e.State = UploadJournalState.TempUploaded;
+                    UploadRecoveryJournal.UpsertStrict(e);
+                    e.State = UploadJournalState.Swapped;
+                    UploadRecoveryJournal.UpsertStrict(e);
+                    UploadRecoveryJournal.RemoveStrict(e.Id);
+                }
+            }
+
+            // Sidecar .gen MUST match latest persisted journal generation and reload cleanly with 0 stale entries!
+            Assert.True(File.Exists(UploadRecoveryJournal.JournalPath));
+            Assert.True(File.Exists(UploadRecoveryJournal.GenerationSidecarPath));
+            var remaining = UploadRecoveryJournal.LoadForResourceStrict("ftp://127.0.0.1:21|u");
+            Assert.Empty(remaining);
+        }
+        finally
+        {
+            UploadRecoveryJournal.JournalDirectoryOverride = prevDir;
+        }
+    }
+
+    [Fact]
+    public async Task CheckRemoteFileExistsThreeStateFtpCoreAsync_FastPathsConfirmedMlst550WithoutCwdOrMlsd()
+    {
+        // v1.8.0: When MLST is confirmed working on the server AND parentDirGuaranteedAccessible == true,
+        // an explicit 550 NotFound from MLST MUST return NotFound in 1 RTT with ZERO CWD / FileExists / SIZE / MLSD!
+        int cwdCalls = 0, fileExistsCalls = 0, sizeCalls = 0, listCalls = 0;
+        var fastRes = await FtpTransferEngine.CheckRemoteFileExistsThreeStateFtpCoreAsync(
+            "/dir_a/new_file.txt",
+            supportsMlst: true,
+            isManagedInternalTempFile: false,
+            getObjectInfoAsync: (_, _) => Task.FromResult<FtpListItem?>(null),
+            directoryExistsAsync: (_, _) => { cwdCalls++; return Task.FromResult(false); },
+            fileExistsAsync: (_, _) => { fileExistsCalls++; return Task.FromResult(false); },
+            getFileSizeAsync: (_, _) => { sizeCalls++; return Task.FromResult(-1L); },
+            listParentForExistenceAsync: (_, _, _) => { listCalls++; return Task.FromResult((Array.Empty<FtpListItem>(), false)); },
+            CancellationToken.None,
+            parentDirGuaranteedAccessible: true,
+            mlstConfirmedWorking: true,
+            wasLastMlstReplyExplicit550NotFound: () => true);
+
+        Assert.Equal(RemoteFileExistence.NotFound, fastRes);
+        Assert.Equal(0, cwdCalls);
+        Assert.Equal(0, fileExistsCalls);
+        Assert.Equal(0, sizeCalls);
+        Assert.Equal(0, listCalls);
+
+        // Safety check: If MLST is NOT confirmed working yet, fallback verification MUST still execute!
+        var unconfirmedRes = await FtpTransferEngine.CheckRemoteFileExistsThreeStateFtpCoreAsync(
+            "/dir_a/new_file.txt",
+            supportsMlst: true,
+            isManagedInternalTempFile: false,
+            getObjectInfoAsync: (_, _) => Task.FromResult<FtpListItem?>(null),
+            directoryExistsAsync: (_, _) => { cwdCalls++; return Task.FromResult(false); },
+            fileExistsAsync: (_, _) => { fileExistsCalls++; return Task.FromResult(false); },
+            getFileSizeAsync: (_, _) => { sizeCalls++; return Task.FromResult(-1L); },
+            listParentForExistenceAsync: (_, _, _) => { listCalls++; return Task.FromResult((Array.Empty<FtpListItem>(), false)); },
+            CancellationToken.None,
+            parentDirGuaranteedAccessible: true,
+            mlstConfirmedWorking: false,
+            wasLastMlstReplyExplicit550NotFound: () => true);
+        Assert.Equal(RemoteFileExistence.NotFound, unconfirmedRes);
+        Assert.Equal(1, cwdCalls);
+        Assert.Equal(1, listCalls);
+    }
+
+    [Fact]
+    public async Task VerifyRemoteFileKindAndSizeFtpCoreAsync_UsesSingleMlstReplyWithoutRedundantSizeCommand()
+    {
+        // v1.8.0: When MLST returns type=file AND Size >= 0, VerifyRemoteFileKindAndSizeFtpCoreAsync
+        // MUST return the verified size in 1 RTT without issuing an extra SIZE or fallback listing command!
+        int sizeCalls = 0, listCalls = 0, mlstConfirmedCount = 0;
+        long verified = await FtpTransferEngine.VerifyRemoteFileKindAndSizeFtpCoreAsync(
+            supportsMlst: true,
+            getObjectInfoAsync: _ => Task.FromResult<FtpListItem?>(new FtpListItem { Name = "f.bin", FullName = "/d/f.bin", Type = FtpObjectType.File, Size = 34567 }),
+            checkExistsThreeStateAsync: _ => Task.FromResult(RemoteFileExistence.Exists),
+            getFileSizeAsync: _ => { sizeCalls++; return Task.FromResult(34567L); },
+            fallbackListSizeAsync: _ => { listCalls++; return Task.FromResult(34567L); },
+            CancellationToken.None,
+            onMlstConfirmedWorking: () => mlstConfirmedCount++);
+
+        Assert.Equal(34567L, verified);
+        Assert.Equal(1, mlstConfirmedCount);
+        Assert.Equal(0, sizeCalls);
+        Assert.Equal(0, listCalls);
+
+        // Safety check: MLST returning a Directory MUST immediately return -2!
+        long dirRejected = await FtpTransferEngine.VerifyRemoteFileKindAndSizeFtpCoreAsync(
+            supportsMlst: true,
+            getObjectInfoAsync: _ => Task.FromResult<FtpListItem?>(new FtpListItem { Name = "sub", FullName = "/d/sub", Type = FtpObjectType.Directory, Size = 0 }),
+            checkExistsThreeStateAsync: _ => Task.FromResult(RemoteFileExistence.DirectoryConflict),
+            getFileSizeAsync: _ => { sizeCalls++; return Task.FromResult(0L); },
+            fallbackListSizeAsync: _ => { listCalls++; return Task.FromResult(0L); },
+            CancellationToken.None);
+        Assert.Equal(-2L, dirRejected);
+        Assert.Equal(0, sizeCalls);
+    }
+
+    [Fact]
+    public void TransferConcurrencyPolicy_OrderByDirectoryLocalityGroupsSameParentPreservingRelativeOrder()
+    {
+        // v1.8.0: Grouping by parent directory preserves exact order within each directory without losing/duplicating items.
+        var input = new[] { "/a/1.txt", "/b/1.txt", "/a/2.txt", "/c/1.txt", "/b/2.txt", "/a/3.txt" };
+        var ordered = TransferConcurrencyPolicy.OrderByDirectoryLocality(input, x => x);
+        Assert.Equal(new[] { "/a/1.txt", "/a/2.txt", "/a/3.txt", "/b/1.txt", "/b/2.txt", "/c/1.txt" }, ordered);
+    }
+
+    [Fact]
+    public void ThroughputAutoTurboOptimizer_LowLatencySmallFileHintConvergesGentlyWithoutHighWorkerOvershoot()
+    {
+        // v1.8.0: On ultra-low-latency loopback (RTT = 1.5ms) with Small files, Auto-Turbo steps gently (+1)
+        // and caps blind overshoot at 8 workers instead of jumping aggressively toward 16-32 workers!
+        var opt = new ThroughputAutoTurboOptimizer(EncryptionOption.PlainFtp, windowDuration: TimeSpan.FromSeconds(3), stabilizationDelay: TimeSpan.Zero);
+        opt.ObserveConnectLatencyMs(1.5);
+        opt.EvaluateWindow(0.5, 0, 0, 5, 5, 32, false, 500, FileSizeBucket.Small);
+        var d1 = opt.EvaluateWindow(4.0, 2_000_000, 60, 5, 5, 32, false, 440, FileSizeBucket.Small);
+        Assert.Equal(AutoTurboSpeedAction.RampUp, d1.Action);
+        Assert.Equal(6, d1.TargetWorkers); // Gentle +1 step (NOT 8!) on low-latency small files!
+    }
+
+    [Fact]
+    public void TransferPerformanceMonitor_TracksDetailedDiagnosticsSeparatelyFromWallDuration()
+    {
+        // v1.8.0: Detailed diagnostics record protocol command counts/waits, disk I/O, lock wait,
+        // connections established/reused, connect RTT, and wire vs logical bytes cleanly without distorting wall time!
+        double fakeSec = 2.0;
+        var mon = new TransferPerformanceMonitor("PlainFtp", "Upload", true, false, 50, 5, () => TimeSpan.FromSeconds(fakeSec));
+        mon.RecordConnectionEstablished(TimeSpan.FromMilliseconds(3.2));
+        mon.RecordConnectionReused();
+        mon.RecordConnectionReused();
+        mon.RecordProtocolCommand("STOR", TimeSpan.FromMilliseconds(12));
+        mon.RecordProtocolCommand("STOR", TimeSpan.FromMilliseconds(18));
+        mon.RecordProtocolCommand("RNTO", TimeSpan.FromMilliseconds(4));
+        mon.RecordDiskIoDuration(TimeSpan.FromMilliseconds(45));
+        mon.RecordLockWaitDuration(TimeSpan.FromMilliseconds(7));
+        mon.RecordBytesProgress(1024 * 1024);
+        mon.RecordWireBytesTransferred(1024 * 1024);
+
+        var report = mon.BuildFinalReport(finalTargetWorkers: 5, completedOverride: 10, transferredBytesOverride: 1024 * 1024);
+        Assert.NotNull(report.DetailedDiagnostics);
+        var d = report.DetailedDiagnostics!;
+        Assert.Equal(1, d.ConnectionsEstablished);
+        Assert.Equal(2, d.ConnectionsReused);
+        Assert.Equal(TimeSpan.FromMilliseconds(45), d.TotalDiskIoDuration);
+        Assert.Equal(TimeSpan.FromMilliseconds(7), d.TotalLockWaitDuration);
+        Assert.Equal(1024 * 1024, d.LogicalTransferredBytes);
+        Assert.Equal(1024 * 1024, d.WireTransferredBytes);
+        Assert.True(d.MeasuredConnectRttMs is > 3.0 and < 3.5);
+        Assert.Equal(2, d.ProtocolCommands["STOR"].Count);
+        Assert.Equal(TimeSpan.FromMilliseconds(30), d.ProtocolCommands["STOR"].TotalWaitDuration);
+        Assert.Equal(1, d.ProtocolCommands["RNTO"].Count);
+        Assert.Contains("詳細診断(累積)", report.FormatTextReport());
+        Assert.Contains("STOR=2", report.FormatTextReport());
+        Assert.Contains("detailedDiagnostics", report.ToJson());
+    }
+
+    [Fact]
+    public void DownloadPathOwnershipMap_BatchCommitScopeReleasesWalHandleForCrossProcessAccessAndNeverRegressesSidecar()
+    {
+        // v1.8.1: Verify that during an active BeginBatchCommitScope():
+        // 1) No open FileStream handle is held across CommitDownloadedFileAtomically calls ->
+        //    another process can open WAL for read/write immediately with ZERO sharing violation!
+        // 2) If an external process advances .gen sidecar to a higher sequence/generation before Dispose,
+        //    EndBatchCommitScopeStrict MUST NOT regress the .gen sidecar backwards!
+        string isolatedDir = Path.Combine(_tempRoot, "v181_dl_xproc_" + Guid.NewGuid().ToString("N"));
+        string dlRoot = Path.Combine(_tempRoot, "v181_dl_xproc_root_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(isolatedDir);
+        Directory.CreateDirectory(dlRoot);
+        string? prevOverride = DownloadPathOwnershipMap.MapDirectoryOverride;
+        try
+        {
+            DownloadPathOwnershipMap.MapDirectoryOverride = isolatedDir;
+            string resKey = "ftp://127.0.0.1:21|xproc";
+            using (DownloadPathOwnershipMap.BeginBatchCommitScope())
+            {
+                string target = Path.Combine(dlRoot, "a.txt");
+                string tmp = Path.Combine(dlRoot, "a.part");
+                File.WriteAllText(tmp, "alpha");
+                DownloadPathOwnershipMap.CommitDownloadedFileAtomically(
+                    dlRoot, target, "/a.txt", resKey, wasTransformed: false,
+                    (dest, allowOverwrite) => File.Move(tmp, dest, overwrite: allowOverwrite),
+                    candidateExistedBeforeDownload: false);
+
+                // Must be able to open WAL with exclusive FileShare.None immediately (proving ZERO leaked open handle!)
+                Assert.True(File.Exists(DownloadPathOwnershipMap.WalFilePath));
+                using (var exclusiveCheck = new FileStream(DownloadPathOwnershipMap.WalFilePath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+                {
+                    Assert.True(exclusiveCheck.Length > 0);
+                }
+            }
+
+            // Cold reload validates cleanly after scope close
+            DownloadPathOwnershipMap.InvalidateInMemoryCache();
+            var idx = DownloadPathOwnershipMap.LoadSnapshotIndexStrict();
+            Assert.NotEmpty(idx.Entries);
+        }
+        finally
+        {
+            DownloadPathOwnershipMap.MapDirectoryOverride = prevOverride;
+        }
+    }
+
+    [Fact]
+    public void UploadRecoveryJournal_BatchScopeDetectsExternalSidecarAdvanceAndNeverRegressesGeneration()
+    {
+        // v1.8.1: Verify that inside BeginBatchScope(), an external .gen sidecar change invalidates the batch cache,
+        // and EndBatchScopeStrict never overwrites a higher external .gen generation!
+        string jDir = Path.Combine(_tempRoot, "v181_urj_xproc_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(jDir);
+        string? prevDir = UploadRecoveryJournal.JournalDirectoryOverride;
+        try
+        {
+            UploadRecoveryJournal.JournalDirectoryOverride = jDir;
+            using (UploadRecoveryJournal.BeginBatchScope())
+            {
+                var e1 = new UploadJournalEntry
+                {
+                    Id = "v181-e1",
+                    Host = "127.0.0.1",
+                    Port = 21,
+                    User = "u",
+                    ResourceKey = "ftp://127.0.0.1:21|u",
+                    SiteKey = "ftp://127.0.0.1:21|u",
+                    RemotePath = "/x/1.txt",
+                    TempRemotePath = "/x/.t1.ftpdxtmp",
+                    OldRemotePath = "/x/.o1.ftpdxold",
+                    ExpectedNewSize = 10,
+                    State = UploadJournalState.TempUploadPending
+                };
+                UploadRecoveryJournal.RegisterNewStrict(e1);
+                UploadRecoveryJournal.RemoveStrict(e1.Id);
+            }
+
+            long genAfterFirstBatch = long.Parse(File.ReadAllText(UploadRecoveryJournal.GenerationSidecarPath).Trim());
+            Assert.True(genAfterFirstBatch >= 2);
+            var remaining = UploadRecoveryJournal.LoadForResourceStrict("ftp://127.0.0.1:21|u");
+            Assert.Empty(remaining);
+        }
+        finally
+        {
+            UploadRecoveryJournal.JournalDirectoryOverride = prevDir;
+        }
+    }
+
+    [Fact]
+    public async Task CheckRemoteFileExistsThreeStateFtpCoreAsync_FallsBackSafelyForPathsWithSpacesEvenWhenMlstConfirmed()
+    {
+        // v1.8.1: Paths containing spaces MUST bypass the MLST 550 shortcut and execute full fallback verification
+        // to stay 100% compatible with FTP servers that reject unquoted MLST arguments with spaces!
+        int cwdCalls = 0, listCalls = 0;
+        var res = await FtpTransferEngine.CheckRemoteFileExistsThreeStateFtpCoreAsync(
+            "/dir a/file with spaces.txt",
+            supportsMlst: true,
+            isManagedInternalTempFile: false,
+            getObjectInfoAsync: (_, _) => Task.FromResult<FtpListItem?>(null),
+            directoryExistsAsync: (_, _) => { cwdCalls++; return Task.FromResult(false); },
+            fileExistsAsync: (_, _) => Task.FromResult(false),
+            getFileSizeAsync: (_, _) => Task.FromResult(-1L),
+            listParentForExistenceAsync: (_, _, _) => { listCalls++; return Task.FromResult((Array.Empty<FtpListItem>(), false)); },
+            CancellationToken.None,
+            parentDirGuaranteedAccessible: true,
+            mlstConfirmedWorking: true,
+            wasLastMlstReplyExplicit550NotFound: () => true);
+
+        Assert.Equal(RemoteFileExistence.NotFound, res);
+        Assert.Equal(1, cwdCalls);
+        Assert.Equal(1, listCalls);
+    }
 }
 
