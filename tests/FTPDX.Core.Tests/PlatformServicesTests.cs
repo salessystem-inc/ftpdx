@@ -20350,7 +20350,7 @@ public sealed class PlatformServicesTests : IDisposable
             // Sidecar .gen MUST match latest persisted journal generation and reload cleanly with 0 stale entries!
             Assert.True(File.Exists(UploadRecoveryJournal.JournalPath));
             Assert.True(File.Exists(UploadRecoveryJournal.GenerationSidecarPath));
-            var remaining = UploadRecoveryJournal.LoadForResourceStrict("ftp://127.0.0.1:21|u");
+            var remaining = UploadRecoveryJournal.LoadForResourceStrict(FtpTransferEngine.BuildResourceKey("127.0.0.1", 21, "u"));
             Assert.Empty(remaining);
         }
         finally
@@ -20575,7 +20575,7 @@ public sealed class PlatformServicesTests : IDisposable
 
             long genAfterFirstBatch = long.Parse(File.ReadAllText(UploadRecoveryJournal.GenerationSidecarPath).Trim());
             Assert.True(genAfterFirstBatch >= 2);
-            var remaining = UploadRecoveryJournal.LoadForResourceStrict("ftp://127.0.0.1:21|u");
+            var remaining = UploadRecoveryJournal.LoadForResourceStrict(FtpTransferEngine.BuildResourceKey("127.0.0.1", 21, "u"));
             Assert.Empty(remaining);
         }
         finally
@@ -20898,7 +20898,7 @@ public sealed class PlatformServicesTests : IDisposable
 
             Assert.False(File.Exists(UploadRecoveryJournal.WalPath));
             Assert.True(UploadRecoveryJournal.WalCompactionCount >= 1);
-            Assert.Empty(UploadRecoveryJournal.LoadForResourceStrict("ftp://127.0.0.1:21|u"));
+            Assert.Empty(UploadRecoveryJournal.LoadForResourceStrict(FtpTransferEngine.BuildResourceKey("127.0.0.1", 21, "u")));
         }
         finally
         {
@@ -20959,7 +20959,7 @@ public sealed class PlatformServicesTests : IDisposable
             }
 
             UploadRecoveryJournal.JournalDirectoryOverride = crashCloneDir;
-            var recovered = UploadRecoveryJournal.LoadForResourceStrict("ftp://127.0.0.1:21|u");
+            var recovered = UploadRecoveryJournal.LoadForResourceStrict(FtpTransferEngine.BuildResourceKey("127.0.0.1", 21, "u"));
             Assert.Single(recovered);
             Assert.Equal("inflight-crash-1", recovered[0].Id);
             Assert.Equal(UploadJournalState.TempUploaded, recovered[0].State);
@@ -20968,7 +20968,7 @@ public sealed class PlatformServicesTests : IDisposable
             string origWalText = File.ReadAllText(tamperedWal, new UTF8Encoding(false));
             File.WriteAllText(tamperedWal, origWalText.Replace("/wal/crashed.txt", "/wal/hacked.txt"), new UTF8Encoding(false));
             UploadRecoveryJournal.JournalDirectoryOverride = tamperCloneDir;
-            var ex = Assert.Throws<NonRetryableTransferException>(() => UploadRecoveryJournal.LoadForResourceStrict("ftp://127.0.0.1:21|u"));
+            var ex = Assert.Throws<NonRetryableTransferException>(() => UploadRecoveryJournal.LoadForResourceStrict(FtpTransferEngine.BuildResourceKey("127.0.0.1", 21, "u")));
             Assert.Equal(SafeUploadOutcome.RecoveryRequired, ex.Outcome);
         }
         finally
