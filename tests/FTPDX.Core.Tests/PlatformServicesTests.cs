@@ -21273,7 +21273,7 @@ public sealed class PlatformServicesTests : IDisposable
             waitIfGloballyThrottledAsync: null,
             connectWorkerAsync: (wid, _, _) => Task.FromResult(new WorkerConnectResult<object>(WorkerConnectOutcomeKind.Succeeded, new object())),
             disposeClientAsync: (_, _) => ValueTask.CompletedTask,
-            processJobAsync: (_, slot, _, _) => Task.FromResult(new WorkerJobResult<object>(slot.Current, true, false, false)),
+            processJobAsync: (_, slot, _, _) => Task.FromResult(new WorkerJobResult<object>(slot.Current, CompletedForRampUp: true, IsAuthFatal: false)),
             onAuthFatal: null,
             onSecurityRejected: null,
             onRampUp: null,
@@ -21386,7 +21386,7 @@ public sealed class PlatformServicesTests : IDisposable
         // v2.0.0: Verify IdleFtpConnectionPool rejects disconnected clients, isolates site/session, and purges cleanly!
         DateTime fakeNow = new(2026, 12, 17, 0, 0, 0, DateTimeKind.Utc);
         var pool = new FtpTransferEngine.IdleFtpConnectionPool(maxConnections: 2, ttl: TimeSpan.FromSeconds(60), utcNow: () => fakeNow);
-        var c1 = new FtpRemoteStorageClient(new FluentFTP.AsyncFtpClient("127.0.0.1", "u", "p"));
+        var c1 = new FtpRemoteStorageClient(new FtpConnectionInfo("127.0.0.1", 21, "u", "p"));
         Assert.False(pool.TryReturn(c1, "siteA", "sess1"));
         Assert.Equal(0, pool.Count);
         var q = new ConcurrentQueue<IRemoteStorageClient>();
