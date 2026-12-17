@@ -4,9 +4,9 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Security.Authentication;
-using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Threading;
 using System.Threading.Tasks;
 using Xunit;
@@ -19,6 +19,12 @@ public sealed class AutoRecovery2SerialCollection { }
 [Collection("AutoRecovery2Serial")]
 public sealed class AutoRecovery2Tests
 {
+    private static readonly JsonSerializerOptions JournalTestJsonOpts = new()
+    {
+        WriteIndented = true,
+        Converters = { new JsonStringEnumConverter() }
+    };
+
     private static string CreateIsolatedJournalDir()
     {
         string dir = Path.Combine(Path.GetTempPath(), $"ftpdx_ar2_test_{Guid.NewGuid():N}");
@@ -96,7 +102,7 @@ public sealed class AutoRecovery2Tests
             maxCooldown: TimeSpan.FromSeconds(30),
             utcNowProvider: () => now);
         var turbo = new AutoTurboConcurrencyController(
-            EncryptionOption.ExplicitTls,
+            EncryptionOption.ExplicitFtps,
             totalJobs: 528,
             initialWorkersOverride: 8,
             utcNowProvider: () => now);
@@ -154,11 +160,15 @@ public sealed class AutoRecovery2Tests
     [Fact]
     public async Task TimedReverification_ResolvesTransientUnknownWithoutManualReview()
     {
-        using var _ = UseIsolatedJournal(out _);
+        using var scope = UseIsolatedJournal(out _);
+        const string resKey = "example.com|21|user";
         var entry = new UploadJournalEntry
         {
             Id = Guid.NewGuid().ToString("N"),
-            ResourceKey = "ftp:example.com:21:user",
+            ResourceKey = resKey,
+            Host = "example.com",
+            Port = 21,
+            User = "user",
             RemotePath = "/site/index.html",
             TempRemotePath = "/site/.index.html.ftpdxtmp.abc",
             OriginalSize = 1024,
@@ -169,6 +179,7 @@ public sealed class AutoRecovery2Tests
             LocalBackupRequirement = LocalBackupRequirement.NotRequired
         };
         UploadRecoveryJournal.RegisterNewStrict(entry);
+        UploadRecoveryJournal.UnmarkActiveInProcess(entry.Id);
 
         int mainProbeCalls = 0;
         var files = new ConcurrentDictionary<string, long>(StringComparer.Ordinal)
@@ -178,7 +189,7 @@ public sealed class AutoRecovery2Tests
 
         var ops = new FtpTransferEngine.AutoRecoveryRemoteOps
         {
-            CheckExistsThreeStateAsync = (path, _, _) =>
+            CheckExistsThreeStateAsync = (path, isInternal, ct) =>
             {
                 if (path == "/site/index.html")
                 {
@@ -187,16 +198,16 @@ public sealed class AutoRecovery2Tests
                 }
                 return Task.FromResult(files.ContainsKey(path) ? RemoteFileExistence.Exists : RemoteFileExistence.NotFound);
             },
-            GetVerifiedRemoteSizeAsync = (path, _) => Task.FromResult(files.TryGetValue(path, out var sz) ? sz : -1L),
-            DeleteFileAsync = (path, _) => { files.TryRemove(path, out _); return Task.CompletedTask; },
-            RenameAsync = (s, d, _) => { if (files.TryRemove(s, out var sz)) files[d] = sz; return Task.CompletedTask; },
-            EnsureRemoteFileDeletedStrictAsync = (path, _, _, _) => { files.TryRemove(path, out _); return Task.CompletedTask; }
+            GetVerifiedRemoteSizeAsync = (path, ct) => Task.FromResult(files.TryGetValue(path, out var sz) ? sz : -1L),
+            DeleteFileAsync = (path, ct) => { files.TryRemove(path, out _); return Task.CompletedTask; },
+            RenameAsync = (src, dst, ct) => { if (files.TryRemove(src, out var sz)) files[dst] = sz; return Task.CompletedTask; },
+            EnsureRemoteFileDeletedStrictAsync = (path, desc, isInternal, ct) => { files.TryRemove(path, out _); return Task.CompletedTask; }
         };
 
         var metrics = new AutoRecovery2MetricsCollector();
         var opt = new AutoRecovery2Options(Mode: AutoRecoveryMode.Standard, MaxReverifyAttempts: 3, InitialReverifyDelayMs: 5, MaxReverifyDelayMs: 20);
         bool resolved = await FtpTransferEngine.RecoverSinglePendingUploadCoreV2Async(
-            entry, ops, _ => { }, CancellationToken.None, opt, metrics);
+            entry, ops, msg => { }, CancellationToken.None, opt, metrics);
 
         Assert.True(resolved);
         var snap = metrics.Snapshot();
@@ -204,35 +215,38 @@ public sealed class AutoRecovery2Tests
         Assert.Equal(2, snap.TimedReverifyAttempts);
         Assert.Equal(1, snap.TimedReverifySuccesses);
         Assert.True(snap.ManualReviewAvoidedCount >= 1);
-        Assert.Empty(UploadRecoveryJournal.LoadForResourceStrict("ftp:example.com:21:user"));
+        Assert.Empty(UploadRecoveryJournal.LoadForResourceStrict(resKey));
     }
 
     [Fact]
     public async Task StandardVsStrictMode_MainAndTempRulesAndSafetyInvariants()
     {
-        using var _ = UseIsolatedJournal(out _);
+        using var scope = UseIsolatedJournal(out _);
+        const string resKey = "example.com|21|user";
 
         var entryStd = new UploadJournalEntry
         {
             Id = Guid.NewGuid().ToString("N"),
-            ResourceKey = "ftp:example.com:21:user",
+            ResourceKey = resKey,
+            Host = "example.com",
+            Port = 21,
+            User = "user",
             RemotePath = "/new_std.dat",
             TempRemotePath = "/.new_std.dat.ftpdxtmp.1",
             OriginalSize = -1,
             ExpectedNewSize = 4096,
             State = UploadJournalState.DirectSwapPending,
-            OwnerInstanceId = "dead-1",
-            OwnerProcessId = -1,
             LocalBackupRequirement = LocalBackupRequirement.NotRequired
         };
         UploadRecoveryJournal.RegisterNewStrict(entryStd);
+        UploadRecoveryJournal.UnmarkActiveInProcess(entryStd.Id);
 
         var fsStd = new ConcurrentDictionary<string, long>(StringComparer.Ordinal)
         {
             ["/.new_std.dat.ftpdxtmp.1"] = 4096
         };
         bool resolvedStd = await FtpTransferEngine.RecoverSinglePendingUploadCoreV2Async(
-            entryStd, BuildMockOps(fsStd), _ => { }, CancellationToken.None,
+            entryStd, BuildMockOps(fsStd), msg => { }, CancellationToken.None,
             new AutoRecovery2Options(Mode: AutoRecoveryMode.Standard, InitialReverifyDelayMs: 1));
         Assert.True(resolvedStd);
         Assert.True(fsStd.ContainsKey("/new_std.dat"));
@@ -242,23 +256,26 @@ public sealed class AutoRecovery2Tests
         var entryStrict = new UploadJournalEntry
         {
             Id = Guid.NewGuid().ToString("N"),
-            ResourceKey = "ftp:example.com:21:user",
+            ResourceKey = resKey,
+            Host = "example.com",
+            Port = 21,
+            User = "user",
             RemotePath = "/new_strict.dat",
             TempRemotePath = "/.new_strict.dat.ftpdxtmp.2",
             OriginalSize = -1,
             ExpectedNewSize = 4096,
             State = UploadJournalState.DirectSwapPending,
-            OwnerInstanceId = "dead-2",
-            OwnerProcessId = -1,
             LocalBackupRequirement = LocalBackupRequirement.NotRequired
         };
         UploadRecoveryJournal.RegisterNewStrict(entryStrict);
+        UploadRecoveryJournal.UnmarkActiveInProcess(entryStrict.Id);
+
         var fsStrict = new ConcurrentDictionary<string, long>(StringComparer.Ordinal)
         {
             ["/.new_strict.dat.ftpdxtmp.2"] = 4096
         };
         bool resolvedStrict = await FtpTransferEngine.RecoverSinglePendingUploadCoreV2Async(
-            entryStrict, BuildMockOps(fsStrict), _ => { }, CancellationToken.None,
+            entryStrict, BuildMockOps(fsStrict), msg => { }, CancellationToken.None,
             new AutoRecovery2Options(Mode: AutoRecoveryMode.Strict, InitialReverifyDelayMs: 1));
         Assert.False(resolvedStrict);
         Assert.Equal(UploadJournalState.ManualReviewRequired, entryStrict.State);
@@ -266,28 +283,31 @@ public sealed class AutoRecovery2Tests
         var entryDir = new UploadJournalEntry
         {
             Id = Guid.NewGuid().ToString("N"),
-            ResourceKey = "ftp:example.com:21:user",
+            ResourceKey = resKey,
+            Host = "example.com",
+            Port = 21,
+            User = "user",
             RemotePath = "/dir_conflict",
             TempRemotePath = "/.dir_conflict.ftpdxtmp.3",
             OriginalSize = -1,
             ExpectedNewSize = 512,
             State = UploadJournalState.DirectSwapPending,
-            OwnerInstanceId = "dead-3",
-            OwnerProcessId = -1,
             LocalBackupRequirement = LocalBackupRequirement.NotRequired
         };
         UploadRecoveryJournal.RegisterNewStrict(entryDir);
+        UploadRecoveryJournal.UnmarkActiveInProcess(entryDir.Id);
+
         var opsDir = new FtpTransferEngine.AutoRecoveryRemoteOps
         {
-            CheckExistsThreeStateAsync = (p, _, _) => Task.FromResult(
-                p == "/dir_conflict" ? RemoteFileExistence.DirectoryConflict : RemoteFileExistence.Exists),
-            GetVerifiedRemoteSizeAsync = (_, _) => Task.FromResult(512L),
-            DeleteFileAsync = (_, _) => Task.CompletedTask,
-            RenameAsync = (_, _, _) => Task.CompletedTask,
-            EnsureRemoteFileDeletedStrictAsync = (_, _, _, _) => Task.CompletedTask
+            CheckExistsThreeStateAsync = (path, isInternal, ct) => Task.FromResult(
+                path == "/dir_conflict" ? RemoteFileExistence.DirectoryConflict : RemoteFileExistence.Exists),
+            GetVerifiedRemoteSizeAsync = (path, ct) => Task.FromResult(512L),
+            DeleteFileAsync = (path, ct) => Task.CompletedTask,
+            RenameAsync = (src, dst, ct) => Task.CompletedTask,
+            EnsureRemoteFileDeletedStrictAsync = (path, desc, isInternal, ct) => Task.CompletedTask
         };
         bool resolvedDir = await FtpTransferEngine.RecoverSinglePendingUploadCoreV2Async(
-            entryDir, opsDir, _ => { }, CancellationToken.None,
+            entryDir, opsDir, msg => { }, CancellationToken.None,
             new AutoRecovery2Options(Mode: AutoRecoveryMode.Standard, InitialReverifyDelayMs: 1));
         Assert.False(resolvedDir);
         Assert.Equal(UploadJournalState.ManualReviewRequired, entryDir.State);
@@ -296,14 +316,15 @@ public sealed class AutoRecovery2Tests
     [Fact]
     public void JournalSchemaV6_MigratesLosslesslyToSchemaV7WithSha256Verification()
     {
-        using var _ = UseIsolatedJournal(out _);
+        using var scope = UseIsolatedJournal(out _);
+        const string resKey = "host.test|21|alice";
         var v6Entries = new List<UploadJournalEntryV6>
         {
             new()
             {
                 Id = "v6-entry-001",
-                ResourceKey = "ftp:host.test:21:alice",
-                SiteKey = "ftp:host.test:21:alice",
+                ResourceKey = resKey,
+                SiteKey = "host.test|21|alice|0",
                 Host = "host.test",
                 Port = 21,
                 User = "alice",
@@ -314,24 +335,23 @@ public sealed class AutoRecovery2Tests
                 State = UploadJournalState.TempUploaded,
                 OwnerInstanceId = "old-v220-instance",
                 OwnerProcessId = -1,
-                UpdatedAtUtc = DateTime.UtcNow.ToString("O"),
+                UpdatedAtUtc = "2026-12-17T00:00:00Z",
                 LocalBackupRequirement = LocalBackupRequirement.NotRequired
             }
         };
-        var jsonOpts = new JsonSerializerOptions { WriteIndented = false };
-        string entriesJson = JsonSerializer.Serialize(v6Entries, jsonOpts);
-        string sha = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(entriesJson))).ToLowerInvariant();
-        var docObj = new
+        string sha = UploadRecoveryJournal.ComputeEntriesSha256(v6Entries);
+        string v6Json = JsonSerializer.Serialize(new
         {
             SchemaVersion = 6,
             Generation = 42L,
-            UpdatedAtUtc = DateTime.UtcNow.ToString("O"),
+            UpdatedAtUtc = "2026-12-17T00:00:00Z",
             EntriesSha256 = sha,
             Entries = v6Entries
-        };
-        File.WriteAllText(UploadRecoveryJournal.JournalPath, JsonSerializer.Serialize(docObj, new JsonSerializerOptions { WriteIndented = true }), Encoding.UTF8);
+        }, JournalTestJsonOpts);
+        File.WriteAllText(UploadRecoveryJournal.JournalPath, v6Json, new UTF8Encoding(false));
+        File.WriteAllText(UploadRecoveryJournal.GenerationSidecarPath, "42", new UTF8Encoding(false));
 
-        var loaded = UploadRecoveryJournal.LoadForResourceStrict("ftp:host.test:21:alice");
+        var loaded = UploadRecoveryJournal.LoadForResourceStrict(resKey);
         Assert.Single(loaded);
         Assert.Equal("v6-entry-001", loaded[0].Id);
         Assert.Equal(UnknownCauseKind.None, loaded[0].LastUnknownCause);
@@ -339,6 +359,7 @@ public sealed class AutoRecovery2Tests
 
         using var parsed = JsonDocument.Parse(File.ReadAllText(UploadRecoveryJournal.JournalPath, Encoding.UTF8));
         Assert.Equal(UploadJournalDocument.CurrentSchemaVersion, parsed.RootElement.GetProperty("SchemaVersion").GetInt32());
+        Assert.Equal(43L, parsed.RootElement.GetProperty("Generation").GetInt64());
     }
 
     [Fact]
@@ -365,15 +386,56 @@ public sealed class AutoRecovery2Tests
     [Fact]
     public async Task Reproduction528Files_InterruptionAndSameProcessAutoRecovery2_ZeroFalseManualReviews()
     {
-        using var _ = UseIsolatedJournal(out _);
+        using var scope = UseIsolatedJournal(out _);
         const int totalFiles = 528;
-        const string resKey = "ftp:bench.example.jp:21:deploy";
+        const string resKey = "bench.example.jp|21|deploy";
 
         var remoteFs = new ConcurrentDictionary<string, long>(StringComparer.Ordinal);
         var transientUnknownRemaining = new ConcurrentDictionary<string, int>(StringComparer.Ordinal);
-        var entries = new List<UploadJournalEntry>(totalFiles);
 
-        for (int i = 0; i < totalFiles; i++)
+        // 1) Seed 28 prior-session v2.2.0 SchemaVersion=6 ManualReviewRequired entries on disk (indices 500..527)
+        var priorV6Entries = new List<UploadJournalEntryV6>();
+        for (int i = 500; i < totalFiles; i++)
+        {
+            string main = $"/web/assets/file_{i:D4}.bin";
+            string tmp = $"/web/assets/.file_{i:D4}.bin.ftpdxtmp.{i:D4}";
+            long origSz = 1000 + i;
+            long newSz = 2000 + i;
+            remoteFs[main] = newSz;
+            remoteFs[tmp] = newSz;
+            priorV6Entries.Add(new UploadJournalEntryV6
+            {
+                Id = $"e528-{i:D4}",
+                ResourceKey = resKey,
+                SiteKey = "bench.example.jp|21|deploy|0",
+                Host = "bench.example.jp",
+                Port = 21,
+                User = "deploy",
+                RemotePath = main,
+                TempRemotePath = tmp,
+                OriginalSize = origSz,
+                ExpectedNewSize = newSz,
+                State = UploadJournalState.ManualReviewRequired,
+                OwnerInstanceId = "previous-v220-session",
+                OwnerProcessId = -1,
+                UpdatedAtUtc = "2026-12-17T00:00:00Z",
+                LocalBackupRequirement = LocalBackupRequirement.NotRequired
+            });
+        }
+        string priorJson = JsonSerializer.Serialize(new
+        {
+            SchemaVersion = 6,
+            Generation = 10L,
+            UpdatedAtUtc = "2026-12-17T00:00:00Z",
+            EntriesSha256 = UploadRecoveryJournal.ComputeEntriesSha256(priorV6Entries),
+            Entries = priorV6Entries
+        }, JournalTestJsonOpts);
+        File.WriteAllText(UploadRecoveryJournal.JournalPath, priorJson, new UTF8Encoding(false));
+        File.WriteAllText(UploadRecoveryJournal.GenerationSidecarPath, "10", new UTF8Encoding(false));
+
+        // 2) Register 500 same-process interrupted entries across mixed states via WAL 3.0 batch scope (indices 0..499)
+        var sameProcEntries = new List<UploadJournalEntry>(500);
+        for (int i = 0; i < 500; i++)
         {
             string main = $"/web/assets/file_{i:D4}.bin";
             string tmp = $"/web/assets/.file_{i:D4}.bin.ftpdxtmp.{i:D4}";
@@ -390,14 +452,14 @@ public sealed class AutoRecovery2Tests
                 {
                     Id = $"e528-{i:D4}",
                     ResourceKey = resKey,
+                    Host = "bench.example.jp",
+                    Port = 21,
+                    User = "deploy",
                     RemotePath = main,
                     TempRemotePath = tmp,
                     OriginalSize = origSz,
                     ExpectedNewSize = newSz,
                     State = UploadJournalState.TempUploadPending,
-                    OwnerInstanceId = UploadRecoveryJournal.CurrentInstanceId,
-                    OwnerProcessId = UploadRecoveryJournal.CurrentProcessId,
-                    OwnerProcessStartUtcTicks = UploadRecoveryJournal.CurrentProcessStartUtcTicks,
                     LocalBackupRequirement = LocalBackupRequirement.NotRequired
                 };
             }
@@ -409,14 +471,14 @@ public sealed class AutoRecovery2Tests
                 {
                     Id = $"e528-{i:D4}",
                     ResourceKey = resKey,
+                    Host = "bench.example.jp",
+                    Port = 21,
+                    User = "deploy",
                     RemotePath = main,
                     TempRemotePath = tmp,
                     OriginalSize = -1,
                     ExpectedNewSize = newSz,
                     State = UploadJournalState.DirectSwapPending,
-                    OwnerInstanceId = UploadRecoveryJournal.CurrentInstanceId,
-                    OwnerProcessId = UploadRecoveryJournal.CurrentProcessId,
-                    OwnerProcessStartUtcTicks = UploadRecoveryJournal.CurrentProcessStartUtcTicks,
                     LocalBackupRequirement = LocalBackupRequirement.NotRequired
                 };
             }
@@ -428,59 +490,41 @@ public sealed class AutoRecovery2Tests
                 {
                     Id = $"e528-{i:D4}",
                     ResourceKey = resKey,
+                    Host = "bench.example.jp",
+                    Port = 21,
+                    User = "deploy",
                     RemotePath = main,
                     OldRemotePath = old,
                     OriginalSize = origSz,
                     ExpectedNewSize = newSz,
                     State = UploadJournalState.Swapped,
-                    OwnerInstanceId = UploadRecoveryJournal.CurrentInstanceId,
-                    OwnerProcessId = UploadRecoveryJournal.CurrentProcessId,
-                    OwnerProcessStartUtcTicks = UploadRecoveryJournal.CurrentProcessStartUtcTicks,
                     LocalBackupRequirement = LocalBackupRequirement.NotRequired
                 };
             }
-            else if (i < 500)
+            else
             {
                 remoteFs[old] = origSz;
                 entry = new UploadJournalEntry
                 {
                     Id = $"e528-{i:D4}",
                     ResourceKey = resKey,
+                    Host = "bench.example.jp",
+                    Port = 21,
+                    User = "deploy",
                     RemotePath = main,
                     OldRemotePath = old,
                     OriginalSize = origSz,
                     ExpectedNewSize = newSz,
                     State = UploadJournalState.OldStagedConfirmed,
-                    OwnerInstanceId = UploadRecoveryJournal.CurrentInstanceId,
-                    OwnerProcessId = UploadRecoveryJournal.CurrentProcessId,
-                    OwnerProcessStartUtcTicks = UploadRecoveryJournal.CurrentProcessStartUtcTicks,
                     LocalBackupRequirement = LocalBackupRequirement.NotRequired
                 };
             }
-            else
-            {
-                remoteFs[main] = newSz;
-                remoteFs[tmp] = newSz;
-                entry = new UploadJournalEntry
-                {
-                    Id = $"e528-{i:D4}",
-                    ResourceKey = resKey,
-                    RemotePath = main,
-                    TempRemotePath = tmp,
-                    OriginalSize = origSz,
-                    ExpectedNewSize = newSz,
-                    State = UploadJournalState.ManualReviewRequired,
-                    OwnerInstanceId = "previous-v220-session",
-                    OwnerProcessId = -1,
-                    LocalBackupRequirement = LocalBackupRequirement.NotRequired
-                };
-            }
-            entries.Add(entry);
+            sameProcEntries.Add(entry);
         }
 
         using (UploadRecoveryJournal.BeginBatchScope())
         {
-            foreach (var e in entries)
+            foreach (var e in sameProcEntries)
             {
                 UploadRecoveryJournal.RegisterNewStrict(e);
                 UploadRecoveryJournal.UnmarkActiveInProcess(e.Id);
@@ -489,7 +533,7 @@ public sealed class AutoRecovery2Tests
 
         var ops = new FtpTransferEngine.AutoRecoveryRemoteOps
         {
-            CheckExistsThreeStateAsync = (path, _, _) =>
+            CheckExistsThreeStateAsync = (path, isInternal, ct) =>
             {
                 if (transientUnknownRemaining.TryGetValue(path, out int rem) && rem > 0)
                 {
@@ -498,14 +542,14 @@ public sealed class AutoRecovery2Tests
                 }
                 return Task.FromResult(remoteFs.ContainsKey(path) ? RemoteFileExistence.Exists : RemoteFileExistence.NotFound);
             },
-            GetVerifiedRemoteSizeAsync = (path, _) => Task.FromResult(remoteFs.TryGetValue(path, out var sz) ? sz : -1L),
-            DeleteFileAsync = (path, _) => { remoteFs.TryRemove(path, out _); return Task.CompletedTask; },
-            RenameAsync = (src, dst, _) =>
+            GetVerifiedRemoteSizeAsync = (path, ct) => Task.FromResult(remoteFs.TryGetValue(path, out var sz) ? sz : -1L),
+            DeleteFileAsync = (path, ct) => { remoteFs.TryRemove(path, out _); return Task.CompletedTask; },
+            RenameAsync = (src, dst, ct) =>
             {
                 if (remoteFs.TryRemove(src, out var sz)) remoteFs[dst] = sz;
                 return Task.CompletedTask;
             },
-            EnsureRemoteFileDeletedStrictAsync = (path, _, _, _) => { remoteFs.TryRemove(path, out _); return Task.CompletedTask; }
+            EnsureRemoteFileDeletedStrictAsync = (path, desc, isInternal, ct) => { remoteFs.TryRemove(path, out _); return Task.CompletedTask; }
         };
 
         var metrics = new AutoRecovery2MetricsCollector();
@@ -519,7 +563,10 @@ public sealed class AutoRecovery2Tests
         var cb = new RecoveryCircuitBreaker(failureThreshold: 50);
 
         int resolvedCount = 0;
-        foreach (var cand in UploadRecoveryJournal.LoadForResourceStrict(resKey))
+        var allCandidates = UploadRecoveryJournal.LoadForResourceStrict(resKey);
+        Assert.Equal(totalFiles, allCandidates.Count);
+
+        foreach (var cand in allCandidates)
         {
             bool isPriorManual = cand.State == UploadJournalState.ManualReviewRequired;
             bool isSameProc = string.Equals(cand.OwnerInstanceId, UploadRecoveryJournal.CurrentInstanceId, StringComparison.Ordinal);
@@ -530,7 +577,7 @@ public sealed class AutoRecovery2Tests
             bool ok = await FtpTransferEngine.RecoverSinglePendingUploadCoreV2Async(
                 claimedEntry!,
                 ops,
-                _ => { },
+                msg => { },
                 CancellationToken.None,
                 options,
                 metrics,
@@ -567,10 +614,10 @@ public sealed class AutoRecovery2Tests
 
     private static FtpTransferEngine.AutoRecoveryRemoteOps BuildMockOps(ConcurrentDictionary<string, long> fs) => new()
     {
-        CheckExistsThreeStateAsync = (p, _, _) => Task.FromResult(fs.ContainsKey(p) ? RemoteFileExistence.Exists : RemoteFileExistence.NotFound),
-        GetVerifiedRemoteSizeAsync = (p, _) => Task.FromResult(fs.TryGetValue(p, out var sz) ? sz : -1L),
-        DeleteFileAsync = (p, _) => { fs.TryRemove(p, out _); return Task.CompletedTask; },
-        RenameAsync = (s, d, _) => { if (fs.TryRemove(s, out var sz)) fs[d] = sz; return Task.CompletedTask; },
-        EnsureRemoteFileDeletedStrictAsync = (p, _, _, _) => { fs.TryRemove(p, out _); return Task.CompletedTask; }
+        CheckExistsThreeStateAsync = (path, isInternal, ct) => Task.FromResult(fs.ContainsKey(path) ? RemoteFileExistence.Exists : RemoteFileExistence.NotFound),
+        GetVerifiedRemoteSizeAsync = (path, ct) => Task.FromResult(fs.TryGetValue(path, out var sz) ? sz : -1L),
+        DeleteFileAsync = (path, ct) => { fs.TryRemove(path, out _); return Task.CompletedTask; },
+        RenameAsync = (src, dst, ct) => { if (fs.TryRemove(src, out var sz)) fs[dst] = sz; return Task.CompletedTask; },
+        EnsureRemoteFileDeletedStrictAsync = (path, desc, isInternal, ct) => { fs.TryRemove(path, out _); return Task.CompletedTask; }
     };
 }

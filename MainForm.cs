@@ -3380,7 +3380,6 @@ public class MainForm : Form
         _chkAutoPipeline.CheckedChanged += (_, _) =>
         {
             _settings.EnableAutoPipeline = _chkAutoPipeline.Checked;
-        _settings.AutoRecoveryMode = _chkAutoRecoveryStrict.Checked ? AutoRecoveryMode.Strict : AutoRecoveryMode.Standard;
             _settings.UserExplicitlyConfiguredAutoPipeline = true;
             _engine.EnableAutoPipeline = _chkAutoPipeline.Checked;
             AppSettingsManager.Save(_settings);
@@ -3974,6 +3973,7 @@ public class MainForm : Form
         _settings.EnableAutoTurboConcurrency = _chkAutoTurbo.Checked;
         _settings.EnableAutoCompression = _chkAutoCompression.Checked;
         _settings.EnableAutoPipeline = _chkAutoPipeline.Checked;
+        _settings.AutoRecoveryMode = _chkAutoRecoveryStrict.Checked ? AutoRecoveryMode.Strict : AutoRecoveryMode.Standard;
         _settings.SkipSameSize = _chkSkipSameSize.Checked;
         _settings.EnableUploadBackup = _chkUploadBackup.Checked;
         _settings.UploadBackupDir = _txtUploadBackupDir.Text.Trim();
