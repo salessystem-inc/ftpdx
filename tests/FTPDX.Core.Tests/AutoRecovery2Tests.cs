@@ -13,10 +13,7 @@ using Xunit;
 
 namespace FTPDX.Core.Tests;
 
-[CollectionDefinition("AutoRecovery2Serial", DisableParallelization = true)]
-public sealed class AutoRecovery2SerialCollection { }
-
-[Collection("AutoRecovery2Serial")]
+[Collection("FtpdxSequentialTests")]
 public sealed class AutoRecovery2Tests
 {
     private static readonly JsonSerializerOptions JournalTestJsonOpts = new()
@@ -175,7 +172,8 @@ public sealed class AutoRecovery2Tests
             ExpectedNewSize = 2048,
             State = UploadJournalState.DirectSwapPending,
             OwnerInstanceId = "dead-instance",
-            OwnerProcessId = -1,
+            OwnerProcessId = 999999,
+                OwnerProcessStartUtcTicks = 1,
             LocalBackupRequirement = LocalBackupRequirement.NotRequired
         };
         UploadRecoveryJournal.RegisterNewStrict(entry);
@@ -334,7 +332,8 @@ public sealed class AutoRecovery2Tests
                 ExpectedNewSize = 1200,
                 State = UploadJournalState.TempUploaded,
                 OwnerInstanceId = "old-v220-instance",
-                OwnerProcessId = -1,
+                OwnerProcessId = 999999,
+                OwnerProcessStartUtcTicks = 1,
                 UpdatedAtUtc = "2026-12-17T00:00:00Z",
                 LocalBackupRequirement = LocalBackupRequirement.NotRequired
             }
@@ -417,7 +416,8 @@ public sealed class AutoRecovery2Tests
                 ExpectedNewSize = newSz,
                 State = UploadJournalState.ManualReviewRequired,
                 OwnerInstanceId = "previous-v220-session",
-                OwnerProcessId = -1,
+                OwnerProcessId = 999999,
+                OwnerProcessStartUtcTicks = 1,
                 UpdatedAtUtc = "2026-12-17T00:00:00Z",
                 LocalBackupRequirement = LocalBackupRequirement.NotRequired
             });
