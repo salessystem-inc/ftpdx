@@ -21395,5 +21395,248 @@ public sealed class PlatformServicesTests : IDisposable
         await pool.PurgeAllAsync();
         await c1.DisposeAsync();
     }
+
+    [Fact]
+    public async Task WorkerClientSlot_DisposeCurrentAndReplaceNeverInvokeReusePoolCallback()
+    {
+        // P2-01 (v2.0.1):
+        // Reconnection disposal (DisposeCurrentAsync / ReplaceAsync) MUST ALWAYS invoke hard dispose
+        // and NEVER invoke tryReturnForReuseAsync; ONLY TryReleaseForReuseOrDisposeAsync may return a healthy client!
+        int hardDisposes = 0;
+        int reuseReturns = 0;
+        var slot = new WorkerClientSlot<object>(new object(), (_, _) => { hardDisposes++; return ValueTask.CompletedTask; });
+
+        await slot.ReplaceAsync(new object());
+        Assert.Equal(1, hardDisposes);
+        Assert.Equal(0, reuseReturns);
+
+        await slot.DisposeCurrentAsync();
+        Assert.Equal(2, hardDisposes);
+        Assert.Equal(0, reuseReturns);
+
+        await slot.ReplaceAsync(new object());
+        await slot.TryReleaseForReuseOrDisposeAsync((_, _) => { reuseReturns++; return ValueTask.FromResult(true); });
+        Assert.Equal(2, hardDisposes);
+        Assert.Equal(1, reuseReturns);
+    }
+
+    [Fact]
+    public async Task AutoTurboWorkerPool_HardDisposesRetiredAndErrorReconnectedWorkersWhileReturningCleanWorkers()
+    {
+        // P2-01 (v2.0.1):
+        var ch = System.Threading.Channels.Channel.CreateUnbounded<int>();
+        ch.Writer.TryWrite(1);
+        ch.Writer.TryWrite(2);
+        ch.Writer.Complete();
+
+        int hardDisposes = 0;
+        int cleanReturns = 0;
+        int jobRuns = 0;
+        var summary = await AutoTurboConcurrencyController.RunManagedWorkerPoolWithSlotAsync<int, object>(
+            jobReader: ch.Reader,
+            totalJobCount: 2,
+            fixedMaxWorkers: 1,
+            controller: null,
+            waitIfGloballyThrottledAsync: null,
+            connectWorkerAsync: (_, _, _) => Task.FromResult(new WorkerConnectResult<object>(WorkerConnectOutcomeKind.Succeeded, new object())),
+            disposeClientAsync: (_, _) => { Interlocked.Increment(ref hardDisposes); return ValueTask.CompletedTask; },
+            processJobAsync: async (_, slot, job, _) =>
+            {
+                if (Interlocked.Increment(ref jobRuns) == 1)
+                {
+                    await slot.DisposeCurrentAsync();
+                    await slot.ReplaceAsync(new object());
+                }
+                return new WorkerJobResult<object>(slot.Current, CompletedForRampUp: true, IsAuthFatal: false);
+            },
+            onAuthFatal: null,
+            onSecurityRejected: null,
+            onRampUp: null,
+            ct: CancellationToken.None,
+            initialStaggerMs: 0,
+            tryReturnHealthyClientOnCleanExitAsync: (_, _) => { Interlocked.Increment(ref cleanReturns); return ValueTask.FromResult(true); });
+
+        Assert.Equal(1, summary.EverConnectedWorkers);
+        Assert.Equal(1, hardDisposes);
+        Assert.Equal(1, cleanReturns);
+    }
+
+    [Fact]
+    public async Task IdleFtpConnectionPool_ProactivelyEvictsExpiredConnectionsAndBlocksCrossSiteSessionAndClosedReturns()
+    {
+        // P2-02 (v2.0.1):
+        int disposedCount = 0;
+        await using var pool = new FtpTransferEngine.IdleFtpConnectionPool(
+            maxConnections: 2,
+            ttl: TimeSpan.FromMilliseconds(120),
+            isConnectedCheck: _ => true,
+            disposeClientOverride: _ => { Interlocked.Increment(ref disposedCount); return ValueTask.CompletedTask; });
+
+        var c1 = new FtpRemoteStorageClient(new FtpConnectionInfo("127.0.0.1", 21, "u", "p"));
+        var c2 = new FtpRemoteStorageClient(new FtpConnectionInfo("127.0.0.1", 21, "u", "p"));
+        var c3 = new FtpRemoteStorageClient(new FtpConnectionInfo("127.0.0.1", 21, "u", "p"));
+
+        // 1) Return & matching drain
+        Assert.True(pool.TryReturn(c1, "siteA", "sess1"));
+        Assert.Equal(1, pool.Count);
+        var matchedQ = new ConcurrentQueue<IRemoteStorageClient>();
+        Assert.Equal(1, await pool.DrainMatchingIntoAsync("siteA", "sess1", matchedQ, maxTake: 2));
+        Assert.Single(matchedQ);
+        Assert.Equal(0, pool.Count);
+
+        // 2) Foreign site / foreign session MUST NOT reuse c1 (drains 0 and disposes foreign entry!)
+        Assert.True(pool.TryReturn(c1, "siteA", "sess1"));
+        var foreignQ = new ConcurrentQueue<IRemoteStorageClient>();
+        Assert.Equal(0, await pool.DrainMatchingIntoAsync("siteB", "sess1", foreignQ, maxTake: 2));
+        Assert.Empty(foreignQ);
+        Assert.Equal(0, pool.Count);
+        Assert.Equal(1, Volatile.Read(ref disposedCount));
+
+        // 3) Proactive TTL eviction timer MUST auto-evict & dispose c2 after ~120ms without any Drain call!
+        Assert.True(pool.TryReturn(c2, "siteA", "sess2"));
+        Assert.Equal(1, pool.Count);
+        var waitSw = System.Diagnostics.Stopwatch.StartNew();
+        while (pool.Count > 0 && waitSw.ElapsedMilliseconds < 2000)
+        {
+            await Task.Delay(30);
+        }
+        Assert.Equal(0, pool.Count);
+        Assert.Equal(2, Volatile.Read(ref disposedCount));
+
+        // 4) CloseAndPurgeAsync MUST set IsClosed=true and reject subsequent TryReturn!
+        await pool.CloseAndPurgeAsync();
+        Assert.True(pool.IsClosed);
+        Assert.False(pool.TryReturn(c3, "siteA", "sess2"));
+        Assert.Equal(0, pool.Count);
+
+        pool.ReopenForSession();
+        Assert.False(pool.IsClosed);
+        Assert.True(pool.TryReturn(c3, "siteA", "sess3"));
+        Assert.Equal(1, pool.Count);
+    }
+
+    [Fact]
+    public async Task ExecuteSafeUploadCoreAsync_TwoStageOverwriteReportsStagingFinalRenameAndPostVerifySubPhases()
+    {
+        // P2-03 (v2.0.1):
+        string dir = Path.Combine(_tempRoot, "v201_twostage_sub_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        string localSrc = Path.Combine(dir, "existing.txt");
+        File.WriteAllText(localSrc, "NEW_V201_DATA", new UTF8Encoding(false));
+        var conn = new FtpConnectionInfo("ftp.example.jp", 21, "deploy", "secret", EncryptionOption.PlainFtp);
+
+        bool stagedOld = false;
+        var counts = new ConcurrentDictionary<string, int>(StringComparer.Ordinal);
+        var ops = new FtpTransferEngine.SafeUploadRemoteOps
+        {
+            PreferTwoStageOverwriteStaging = true,
+            OnUploadSubPhaseDuration = (name, _) => counts.AddOrUpdate(name, 1, (_, c) => c + 1),
+            GetInitialOriginalSizeAsync = (_, _) => Task.FromResult(50L),
+            UploadTempAsync = (_, _, _) => Task.FromResult(FluentFTP.FtpStatus.Success),
+            VerifyUploadedTempSizeAsync = (_, _, _) => Task.FromResult(13L),
+            VerifyTempKindAndSizeAtomicAsync = (_, _, _) => Task.FromResult((RemoteFileExistence.Exists, 13L)),
+            CheckMainExistsAsync = (_, _) => Task.FromResult(stagedOld ? RemoteFileExistence.NotFound : RemoteFileExistence.Exists),
+            VerifyPublishedMainSizeAsync = (_, _) => Task.FromResult(13L),
+            RenameAsync = (src, dst, _) =>
+            {
+                if (src == "/existing.txt") stagedOld = true;
+                return Task.CompletedTask;
+            },
+            VerifyDirectSwapOutcomeAsync = (_, _, _) => Task.FromResult((false, true)),
+            EnsureConnectedAsync = _ => Task.CompletedTask,
+            GetVerifiedRemoteSizeAsync = (_, _) => Task.FromResult(50L),
+            ConfirmOldStagedAsync = (_, _) => Task.FromResult(OldStageConfirmation.ConfirmedStaged),
+            DeleteOldAndVerifyGoneAsync = (_, _) => Task.FromResult(true),
+            TryRollbackOldAsync = (_, _, _) => Task.FromResult(RollbackOutcome.Restored),
+            IsMainConfirmedPresentAsync = _ => Task.FromResult(true),
+            TryDeleteTempWithReconnectAsync = _ => Task.FromResult(true)
+        };
+
+        var outcome = await FtpTransferEngine.ExecuteSafeUploadCoreAsync(
+            conn, "sess-v201-2stage", localSrc, "/existing.txt", 13L, ops, null, _ => { }, CancellationToken.None);
+
+        Assert.Equal(SafeUploadOutcome.Completed, outcome);
+        Assert.Equal(1, counts["TempUploadIo"]);
+        Assert.True(counts["TempVerify"] >= 2);
+        Assert.True(counts["PreSwapCheck"] >= 2);
+        Assert.True(counts["TwoStageStaging"] >= 2);
+        Assert.Equal(1, counts["RenameCommit"]);
+        Assert.Equal(1, counts["PostPublishVerify"]);
+    }
+
+    [Fact]
+    public async Task ExecuteSafeUploadCoreAsync_RollbackPathReportsRollbackAndRecoverySubPhase()
+    {
+        // P2-03 (v2.0.1):
+        string dir = Path.Combine(_tempRoot, "v201_rb_sub_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        string localSrc = Path.Combine(dir, "rb.txt");
+        File.WriteAllText(localSrc, "NEW_V201_RB", new UTF8Encoding(false));
+        var conn = new FtpConnectionInfo("ftp.example.jp", 21, "deploy", "secret", EncryptionOption.PlainFtp);
+
+        bool stagedOld = false;
+        var counts = new ConcurrentDictionary<string, int>(StringComparer.Ordinal);
+        var ops = new FtpTransferEngine.SafeUploadRemoteOps
+        {
+            PreferTwoStageOverwriteStaging = true,
+            OnUploadSubPhaseDuration = (name, _) => counts.AddOrUpdate(name, 1, (_, c) => c + 1),
+            GetInitialOriginalSizeAsync = (_, _) => Task.FromResult(40L),
+            UploadTempAsync = (_, _, _) => Task.FromResult(FluentFTP.FtpStatus.Success),
+            VerifyUploadedTempSizeAsync = (_, _, _) => Task.FromResult(11L),
+            VerifyTempKindAndSizeAtomicAsync = (_, _, _) => Task.FromResult((RemoteFileExistence.Exists, 11L)),
+            CheckMainExistsAsync = (_, _) => Task.FromResult(stagedOld ? RemoteFileExistence.NotFound : RemoteFileExistence.Exists),
+            VerifyPublishedMainSizeAsync = (_, _) => Task.FromResult(11L),
+            RenameAsync = (src, dst, _) =>
+            {
+                if (src == "/rb.txt") { stagedOld = true; return Task.CompletedTask; }
+                throw new IOException("Simulated final rename failure");
+            },
+            VerifyDirectSwapOutcomeAsync = (_, _, _) => Task.FromResult((false, true)),
+            EnsureConnectedAsync = _ => Task.CompletedTask,
+            GetVerifiedRemoteSizeAsync = (_, _) => Task.FromResult(40L),
+            ConfirmOldStagedAsync = (_, _) => Task.FromResult(OldStageConfirmation.ConfirmedStaged),
+            DeleteOldAndVerifyGoneAsync = (_, _) => Task.FromResult(true),
+            TryRollbackOldAsync = (_, _, _) => Task.FromResult(RollbackOutcome.Restored),
+            IsMainConfirmedPresentAsync = _ => Task.FromResult(true),
+            TryDeleteTempWithReconnectAsync = _ => Task.FromResult(true)
+        };
+
+        await Assert.ThrowsAsync<IOException>(() =>
+            FtpTransferEngine.ExecuteSafeUploadCoreAsync(
+                conn, "sess-v201-rb", localSrc, "/rb.txt", 11L, ops, null, _ => { }, CancellationToken.None));
+
+        Assert.Equal(1, counts["TwoStageStaging"]);
+        Assert.Equal(1, counts["RenameCommit"]);
+        Assert.Equal(1, counts["RollbackAndRecovery"]);
+    }
+
+    [Fact]
+    public void TransferPerformanceMonitor_UploadSubPhasesEmitNullForUnmeasuredAndZeroForMeasuredZero()
+    {
+        // P2-03 (v2.0.1):
+        var mon = new TransferPerformanceMonitor("PlainFtp", "Upload", true, false, 10, 3, () => TimeSpan.FromSeconds(1.0));
+        mon.RecordUploadSubPhaseDuration("TempUploadIo", TimeSpan.Zero);
+        mon.RecordUploadSubPhaseDuration("TwoStageStaging", TimeSpan.FromMilliseconds(42));
+        mon.RecordUploadSubPhaseDuration("RollbackAndRecovery", TimeSpan.FromMilliseconds(15));
+
+        var rep = mon.BuildFinalReport(3, completedOverride: 1, transferredBytesOverride: 100);
+        var d = rep.DetailedDiagnostics!;
+        Assert.Equal(TimeSpan.Zero, d.TempUploadIoDuration);
+        Assert.Null(d.RenameCommitDuration);
+        Assert.Equal(TimeSpan.FromMilliseconds(42), d.TwoStageStagingDuration);
+        Assert.Equal(TimeSpan.FromMilliseconds(15), d.RollbackAndRecoveryDuration);
+
+        string txt = rep.FormatTextReport();
+        Assert.Contains("TempSTOR=0.000s", txt);
+        Assert.Contains("Rename=未計測", txt);
+        Assert.Contains("TwoStage=0.042s", txt);
+        Assert.Contains("Rollback=0.015s", txt);
+
+        string js = rep.ToJson();
+        Assert.Contains("\"tempUploadIoSeconds\": 0", js);
+        Assert.Contains("\"renameCommitSeconds\": null", js);
+        Assert.Contains("\"twoStageStagingSeconds\": 0.042", js);
+        Assert.Contains("\"rollbackAndRecoverySeconds\": 0.015", js);
+    }
 }
 

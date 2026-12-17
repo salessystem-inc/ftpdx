@@ -15,7 +15,7 @@
 **大量ファイルを、もっと速く、もっと安全に。**  
 接続先に応じて並列数を自動最適化する **Auto-Turbo** と、上書き前の **自動バックアップ＆重要サーバー保護** を両立した、クロスプラットフォーム並列ファイル転送クライアント（**Windows / macOS / Linux** 対応・**FTP / FTPS / SFTP / WebDAV / Amazon S3** 対応・C# / .NET 10 LTS）。
 
-- **Version**: `v2.0.0`
+- **Version**: `v2.0.1`
 - **Author**: [`salessystem-inc`](https://github.com/salessystem-inc)
 - **公式サイト (Official Website)**: https://ftpdx.jp/
 - **Repository**: https://github.com/salessystem-inc/ftpdx
@@ -31,7 +31,7 @@
 
 ---
 
-## 主な機能（v2.0.0 最新版）
+## 主な機能（v2.0.1 最新版）
 
 | 機能 | 概要 |
 |---|---|
@@ -44,7 +44,7 @@
 | **高耐久リトライ・切れない接続＆失敗リスト詳細** | 30 秒ごとの Keep-Alive（`NOOP`）＋自動強制再接続、エラーコード別指数バックオフ＋ジッター、専用 `.ftpdxtmp` アトミック保存、同サイズ差分スキップ、所有権マップ保護、**キャンセル時の一括再試行回収**、自動列幅調整（手動幅保持対応）・全文ツールチップ・ダブルクリック詳細コピー付きの失敗リストを搭載。 |
 | **洗礼された FFFTP ライク 2 ペイン UI（3 OS 共通）** | 共通コア `FTPDX.Core`（.NET 10 LTS）上に **Windows 10/11** は高 DPI ネイティブ WinForms、**macOS 14+（Apple Silicon / Intel）**・**Linux (x64)** は Avalonia UI 11.3.23 で実装。折りたたみ可能な転送設定（要約表示付き）と下部ログ領域（高さ復元・高 DPI 対応）、最上位階層ベースの **転送プレビュー**、ドラッグ＆ドロップ、ライト／ダーク切替を完備。 |
 | **OS ネイティブ暗号化ブックマーク＆FFFTP INI 移行** | **Windows DPAPI**・**macOS Keychain**・**Linux Secret Service (`libsecret`)** ＋ AES-256-GCM で認証情報を安全保管。前方一致検索（`Ctrl+B` / `Cmd+B`）、FFFTP INI（`ffftp.ini`）入出力、日本語／English 即時切替＆外部 JSON 言語追加に対応。 |
-| **3 OS 自動回帰テスト＆配布パイプライン** | Windows・macOS・Ubuntu で計 **771 件の自動回帰テスト**（Core 734 件 × 3 OS ＋ Linux 実 Secret Service 結合 2 件 ＋ Windows 固有 37 件）と NuGet 脆弱性監査（`NU1903`/`NU1904`）を毎ビルド実行。 |
+| **3 OS 自動回帰テスト＆配布パイプライン** | Windows・macOS・Ubuntu で計 **777 件の自動回帰テスト**（Core 740 件 × 3 OS ＋ Linux 実 Secret Service 結合 2 件 ＋ Windows 固有 37 件）と NuGet 脆弱性監査（`NU1903`/`NU1904`）を毎ビルド実行。 |
 
 ---
 
@@ -77,7 +77,7 @@
 2. `build.bat`（または `build_installer.bat`）をダブルクリックします（`.NET` 未導入の別 PC 向け完全単体版は `build_standalone.bat`）。
    - 実行 OS のアーキテクチャ（`x64` / `arm64` / `x86`）を自動判別し、.NET 10 SDK が未導入なら自動でインストールしたうえで、**ポータブル版 EXE とインストールセットアップ EXE の両方**を自動生成します。
 3. 用途に合わせて起動します:
-   - **インストールして使う場合**: `dist-installer\FTPDX_Setup_v2.0.0.exe`（完全単体版は `dist-installer-standalone\FTPDX_Setup_v2.0.0_standalone.exe`）
+   - **インストールして使う場合**: `dist-installer\FTPDX_Setup_v2.0.1.exe`（完全単体版は `dist-installer-standalone\FTPDX_Setup_v2.0.1_standalone.exe`）
    - **ポータブル起動する場合**: `dist\FTPDX.exe`（完全単体版は `dist-standalone\FTPDX.exe`）
 
 ### macOS / Linux（.NET 10 SDK）
@@ -89,7 +89,7 @@ dotnet run --project src/FTPDX.Desktop/FTPDX.Desktop.csproj -c Release
 ```
 
 ### GitHub Actions 自動リリース
-`v*` 形式のタグ（例: `v2.0.0`）をプッシュすると、`.github/workflows/build-and-release.yml` が自動実行され、3 OS 全テスト合格後に Windows 4 種・macOS 2 種・Linux 2 種の全 8 アセットと `SHA256SUMS.txt` が [Releases](https://github.com/salessystem-inc/ftpdx/releases) へ自動公開されます。本番コード署名（Windows: Azure Artifact Signing OIDC / macOS: Developer ID ＋ 公証）の有効化手順は [`docs/04_BUILD_AND_RELEASE_GUIDE.md`](./docs/04_BUILD_AND_RELEASE_GUIDE.md) を参照してください。
+`v*` 形式のタグ（例: `v2.0.1`）をプッシュすると、`.github/workflows/build-and-release.yml` が自動実行され、3 OS 全テスト合格後に Windows 4 種・macOS 2 種・Linux 2 種の全 8 アセットと `SHA256SUMS.txt` が [Releases](https://github.com/salessystem-inc/ftpdx/releases) へ自動公開されます。本番コード署名（Windows: Azure Artifact Signing OIDC / macOS: Developer ID ＋ 公証）の有効化手順は [`docs/04_BUILD_AND_RELEASE_GUIDE.md`](./docs/04_BUILD_AND_RELEASE_GUIDE.md) を参照してください。
 
 ---
 

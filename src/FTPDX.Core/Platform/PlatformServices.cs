@@ -221,28 +221,35 @@ public sealed class DefaultAppDataPathProvider : IAppDataPathProvider
 /// </summary>
 public sealed class WindowsNamedMutexCrossProcessLock : ICrossProcessLock
 {
-    // v2.0.0: 本番の既定クロスプロセス Mutex ハンドルを上限付きキャッシュで再利用し、
-    // 毎回のカーネルオブジェクト生成・破棄オーバーヘッドを削減する（上限超過時は従来通り短命 Mutex へフォールバック）。
-    private const int MaxCachedMutexHandles = 32;
-    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, Mutex> CachedMutexes = new(StringComparer.Ordinal);
+    // v2.0.1: 本番既定の 2 つのクロスプロセス Mutex ハンドルは専用枠で常にキャッシュ保証し、
+    // テストやカスタムディレクトリ由来の任意ロック名は別枠（最大 16 件）に分離して本番枠の圧迫を防止する。
+    private const int MaxCachedCustomMutexHandles = 16;
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, Mutex> ProductionMutexes = new(StringComparer.Ordinal);
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, Mutex> CustomMutexes = new(StringComparer.Ordinal);
+
+    private static bool IsReservedProductionLockName(string lockName)
+        => string.Equals(lockName, @"Local\FTPDX.DownloadOwnershipMap.Lock", StringComparison.Ordinal) ||
+           string.Equals(lockName, @"Local\FTPDX.RecoveryJournal.Lock", StringComparison.Ordinal);
 
     private static Mutex? TryGetOrCreateCachedMutex(string lockName)
     {
-        if (CachedMutexes.TryGetValue(lockName, out var existing))
+        bool isProd = IsReservedProductionLockName(lockName);
+        var target = isProd ? ProductionMutexes : CustomMutexes;
+        if (target.TryGetValue(lockName, out var existing))
         {
             return existing;
         }
-        if (CachedMutexes.Count >= MaxCachedMutexHandles)
+        if (!isProd && target.Count >= MaxCachedCustomMutexHandles)
         {
             return null;
         }
         var created = new Mutex(false, lockName);
-        if (CachedMutexes.TryAdd(lockName, created))
+        if (target.TryAdd(lockName, created))
         {
             return created;
         }
         created.Dispose();
-        return CachedMutexes.TryGetValue(lockName, out var raced) ? raced : null;
+        return target.TryGetValue(lockName, out var raced) ? raced : null;
     }
 
     public T ExecuteWithLock<T>(string lockName, string? lockDirectory, TimeSpan timeout, string timeoutMessage, Func<T> action)

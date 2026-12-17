@@ -240,7 +240,9 @@ public sealed record TransferDetailedDiagnostics(
     TimeSpan? TempVerifyDuration = null,
     TimeSpan? PreSwapCheckDuration = null,
     TimeSpan? RenameCommitDuration = null,
-    TimeSpan? PostPublishVerifyDuration = null)
+    TimeSpan? PostPublishVerifyDuration = null,
+    TimeSpan? TwoStageStagingDuration = null,
+    TimeSpan? RollbackAndRecoveryDuration = null)
 {
     public double? ConnectionReuseRatePercent
     {
@@ -252,12 +254,14 @@ public sealed record TransferDetailedDiagnostics(
     }
 
     public bool HasAnyUploadSubPhaseMetrics =>
-        (JournalOperationDuration.HasValue && JournalOperationDuration.Value > TimeSpan.Zero) ||
-        (TempUploadIoDuration.HasValue && TempUploadIoDuration.Value > TimeSpan.Zero) ||
-        (TempVerifyDuration.HasValue && TempVerifyDuration.Value > TimeSpan.Zero) ||
-        (PreSwapCheckDuration.HasValue && PreSwapCheckDuration.Value > TimeSpan.Zero) ||
-        (RenameCommitDuration.HasValue && RenameCommitDuration.Value > TimeSpan.Zero) ||
-        (PostPublishVerifyDuration.HasValue && PostPublishVerifyDuration.Value > TimeSpan.Zero);
+        JournalOperationDuration.HasValue ||
+        TempUploadIoDuration.HasValue ||
+        TempVerifyDuration.HasValue ||
+        PreSwapCheckDuration.HasValue ||
+        RenameCommitDuration.HasValue ||
+        PostPublishVerifyDuration.HasValue ||
+        TwoStageStagingDuration.HasValue ||
+        RollbackAndRecoveryDuration.HasValue;
 
     public bool HasAnyMetrics =>
         ConnectionsEstablished > 0 ||
@@ -449,7 +453,10 @@ public sealed record TransferPerformanceReport(
             sb.AppendLine($"詳細診断(累積/{diag.MeasurementScope})：Conn={diag.ConnectionsEstablished:N0} (Reuse={diag.ConnectionsReused:N0}{reusePctText}){setupText}{rttText} / DiskIO={diag.TotalDiskIoDuration.TotalSeconds:0.000}s / LockWait={lockText} / Wire={wireText}{finText}");
             if (diag.HasAnyUploadSubPhaseMetrics)
             {
-                sb.AppendLine($"アップロード詳細内訳(累積)：Journal={(diag.JournalOperationDuration ?? TimeSpan.Zero).TotalSeconds:0.000}s / TempSTOR={(diag.TempUploadIoDuration ?? TimeSpan.Zero).TotalSeconds:0.000}s / TempVerify={(diag.TempVerifyDuration ?? TimeSpan.Zero).TotalSeconds:0.000}s / PreSwap={(diag.PreSwapCheckDuration ?? TimeSpan.Zero).TotalSeconds:0.000}s / Rename={(diag.RenameCommitDuration ?? TimeSpan.Zero).TotalSeconds:0.000}s / PostVerify={(diag.PostPublishVerifyDuration ?? TimeSpan.Zero).TotalSeconds:0.000}s");
+                static string FmtOpt(TimeSpan? ts) => ts.HasValue ? $"{ts.Value.TotalSeconds:0.000}s" : "未計測";
+                string extraTwoStage = diag.TwoStageStagingDuration.HasValue ? $" / TwoStage={diag.TwoStageStagingDuration.Value.TotalSeconds:0.000}s" : "";
+                string extraRollback = diag.RollbackAndRecoveryDuration.HasValue ? $" / Rollback={diag.RollbackAndRecoveryDuration.Value.TotalSeconds:0.000}s" : "";
+                sb.AppendLine($"アップロード詳細内訳(累積)：Journal={FmtOpt(diag.JournalOperationDuration)} / TempSTOR={FmtOpt(diag.TempUploadIoDuration)} / TempVerify={FmtOpt(diag.TempVerifyDuration)} / PreSwap={FmtOpt(diag.PreSwapCheckDuration)} / Rename={FmtOpt(diag.RenameCommitDuration)} / PostVerify={FmtOpt(diag.PostPublishVerifyDuration)}{extraTwoStage}{extraRollback}");
             }
             if (diag.ProtocolCommands.Count > 0)
             {
@@ -559,12 +566,14 @@ public sealed record TransferPerformanceReport(
                 finalizationMs = d.FinalizationDuration.HasValue ? Math.Round(d.FinalizationDuration.Value.TotalMilliseconds, 2) : (double?)null,
                 uploadSubPhaseSeconds = d.HasAnyUploadSubPhaseMetrics ? new
                 {
-                    journalOperationSeconds = Math.Round((d.JournalOperationDuration ?? TimeSpan.Zero).TotalSeconds, 4),
-                    tempUploadIoSeconds = Math.Round((d.TempUploadIoDuration ?? TimeSpan.Zero).TotalSeconds, 4),
-                    tempVerifySeconds = Math.Round((d.TempVerifyDuration ?? TimeSpan.Zero).TotalSeconds, 4),
-                    preSwapCheckSeconds = Math.Round((d.PreSwapCheckDuration ?? TimeSpan.Zero).TotalSeconds, 4),
-                    renameCommitSeconds = Math.Round((d.RenameCommitDuration ?? TimeSpan.Zero).TotalSeconds, 4),
-                    postPublishVerifySeconds = Math.Round((d.PostPublishVerifyDuration ?? TimeSpan.Zero).TotalSeconds, 4)
+                    journalOperationSeconds = d.JournalOperationDuration.HasValue ? Math.Round(d.JournalOperationDuration.Value.TotalSeconds, 4) : (double?)null,
+                    tempUploadIoSeconds = d.TempUploadIoDuration.HasValue ? Math.Round(d.TempUploadIoDuration.Value.TotalSeconds, 4) : (double?)null,
+                    tempVerifySeconds = d.TempVerifyDuration.HasValue ? Math.Round(d.TempVerifyDuration.Value.TotalSeconds, 4) : (double?)null,
+                    preSwapCheckSeconds = d.PreSwapCheckDuration.HasValue ? Math.Round(d.PreSwapCheckDuration.Value.TotalSeconds, 4) : (double?)null,
+                    renameCommitSeconds = d.RenameCommitDuration.HasValue ? Math.Round(d.RenameCommitDuration.Value.TotalSeconds, 4) : (double?)null,
+                    postPublishVerifySeconds = d.PostPublishVerifyDuration.HasValue ? Math.Round(d.PostPublishVerifyDuration.Value.TotalSeconds, 4) : (double?)null,
+                    twoStageStagingSeconds = d.TwoStageStagingDuration.HasValue ? Math.Round(d.TwoStageStagingDuration.Value.TotalSeconds, 4) : (double?)null,
+                    rollbackAndRecoverySeconds = d.RollbackAndRecoveryDuration.HasValue ? Math.Round(d.RollbackAndRecoveryDuration.Value.TotalSeconds, 4) : (double?)null
                 } : null,
                 apiOperationCalls = d.ProtocolCommands.ToDictionary(
                     kv => kv.Key,
@@ -733,11 +742,21 @@ public sealed class TransferPerformanceMonitor
     private double? _measuredProtocolRoundTripMs;
     private long _finalizationTicks = -1;
     private long _journalOpTicks;
+    private int _journalOpCount;
     private long _tempUploadIoTicks;
+    private int _tempUploadIoCount;
     private long _tempVerifyTicks;
+    private int _tempVerifyCount;
     private long _preSwapCheckTicks;
+    private int _preSwapCheckCount;
     private long _renameCommitTicks;
+    private int _renameCommitCount;
     private long _postPublishVerifyTicks;
+    private int _postPublishVerifyCount;
+    private long _twoStageStagingTicks;
+    private int _twoStageStagingCount;
+    private long _rollbackRecoveryTicks;
+    private int _rollbackRecoveryCount;
     private string _diagnosticScope = "TransferWorkers";
     private readonly ConcurrentDictionary<string, long[]> _protocolCommandStats = new(StringComparer.OrdinalIgnoreCase);
 
@@ -1106,20 +1125,25 @@ public sealed class TransferPerformanceMonitor
 
     public void RecordJournalOperationDuration(TimeSpan duration)
     {
+        if (duration < TimeSpan.Zero) return;
+        Interlocked.Increment(ref _journalOpCount);
         if (duration > TimeSpan.Zero) Interlocked.Add(ref _journalOpTicks, duration.Ticks);
     }
 
     public void RecordUploadSubPhaseDuration(string subPhaseName, TimeSpan duration)
     {
-        if (duration <= TimeSpan.Zero || string.IsNullOrWhiteSpace(subPhaseName)) return;
+        if (duration < TimeSpan.Zero || string.IsNullOrWhiteSpace(subPhaseName)) return;
+        long ticks = duration.Ticks;
         switch (subPhaseName)
         {
-            case "TempUploadIo": Interlocked.Add(ref _tempUploadIoTicks, duration.Ticks); break;
-            case "TempVerify": Interlocked.Add(ref _tempVerifyTicks, duration.Ticks); break;
-            case "PreSwapCheck": Interlocked.Add(ref _preSwapCheckTicks, duration.Ticks); break;
-            case "RenameCommit": Interlocked.Add(ref _renameCommitTicks, duration.Ticks); break;
-            case "PostPublishVerify": Interlocked.Add(ref _postPublishVerifyTicks, duration.Ticks); break;
-            case "Journal": Interlocked.Add(ref _journalOpTicks, duration.Ticks); break;
+            case "TempUploadIo": Interlocked.Increment(ref _tempUploadIoCount); if (ticks > 0) Interlocked.Add(ref _tempUploadIoTicks, ticks); break;
+            case "TempVerify": Interlocked.Increment(ref _tempVerifyCount); if (ticks > 0) Interlocked.Add(ref _tempVerifyTicks, ticks); break;
+            case "PreSwapCheck": Interlocked.Increment(ref _preSwapCheckCount); if (ticks > 0) Interlocked.Add(ref _preSwapCheckTicks, ticks); break;
+            case "RenameCommit": Interlocked.Increment(ref _renameCommitCount); if (ticks > 0) Interlocked.Add(ref _renameCommitTicks, ticks); break;
+            case "PostPublishVerify": Interlocked.Increment(ref _postPublishVerifyCount); if (ticks > 0) Interlocked.Add(ref _postPublishVerifyTicks, ticks); break;
+            case "TwoStageStaging": Interlocked.Increment(ref _twoStageStagingCount); if (ticks > 0) Interlocked.Add(ref _twoStageStagingTicks, ticks); break;
+            case "RollbackAndRecovery": Interlocked.Increment(ref _rollbackRecoveryCount); if (ticks > 0) Interlocked.Add(ref _rollbackRecoveryTicks, ticks); break;
+            case "Journal": Interlocked.Increment(ref _journalOpCount); if (ticks > 0) Interlocked.Add(ref _journalOpTicks, ticks); break;
         }
     }
 
@@ -1198,12 +1222,14 @@ public sealed class TransferPerformanceMonitor
             CommandMeasurementKind: "LibraryApiOperations",
             MeasurementScope: scope,
             FinalizationDuration: Interlocked.Read(ref _finalizationTicks) is >= 0 and var finTicks ? TimeSpan.FromTicks(finTicks) : (TimeSpan?)null,
-            JournalOperationDuration: Interlocked.Read(ref _journalOpTicks) is > 0 and var jTicks ? TimeSpan.FromTicks(jTicks) : (TimeSpan?)null,
-            TempUploadIoDuration: Interlocked.Read(ref _tempUploadIoTicks) is > 0 and var uTicks ? TimeSpan.FromTicks(uTicks) : (TimeSpan?)null,
-            TempVerifyDuration: Interlocked.Read(ref _tempVerifyTicks) is > 0 and var vTicks ? TimeSpan.FromTicks(vTicks) : (TimeSpan?)null,
-            PreSwapCheckDuration: Interlocked.Read(ref _preSwapCheckTicks) is > 0 and var pTicks ? TimeSpan.FromTicks(pTicks) : (TimeSpan?)null,
-            RenameCommitDuration: Interlocked.Read(ref _renameCommitTicks) is > 0 and var rTicks ? TimeSpan.FromTicks(rTicks) : (TimeSpan?)null,
-            PostPublishVerifyDuration: Interlocked.Read(ref _postPublishVerifyTicks) is > 0 and var pvTicks ? TimeSpan.FromTicks(pvTicks) : (TimeSpan?)null);
+            JournalOperationDuration: Volatile.Read(ref _journalOpCount) > 0 ? TimeSpan.FromTicks(Math.Max(0, Interlocked.Read(ref _journalOpTicks))) : (TimeSpan?)null,
+            TempUploadIoDuration: Volatile.Read(ref _tempUploadIoCount) > 0 ? TimeSpan.FromTicks(Math.Max(0, Interlocked.Read(ref _tempUploadIoTicks))) : (TimeSpan?)null,
+            TempVerifyDuration: Volatile.Read(ref _tempVerifyCount) > 0 ? TimeSpan.FromTicks(Math.Max(0, Interlocked.Read(ref _tempVerifyTicks))) : (TimeSpan?)null,
+            PreSwapCheckDuration: Volatile.Read(ref _preSwapCheckCount) > 0 ? TimeSpan.FromTicks(Math.Max(0, Interlocked.Read(ref _preSwapCheckTicks))) : (TimeSpan?)null,
+            RenameCommitDuration: Volatile.Read(ref _renameCommitCount) > 0 ? TimeSpan.FromTicks(Math.Max(0, Interlocked.Read(ref _renameCommitTicks))) : (TimeSpan?)null,
+            PostPublishVerifyDuration: Volatile.Read(ref _postPublishVerifyCount) > 0 ? TimeSpan.FromTicks(Math.Max(0, Interlocked.Read(ref _postPublishVerifyTicks))) : (TimeSpan?)null,
+            TwoStageStagingDuration: Volatile.Read(ref _twoStageStagingCount) > 0 ? TimeSpan.FromTicks(Math.Max(0, Interlocked.Read(ref _twoStageStagingTicks))) : (TimeSpan?)null,
+            RollbackAndRecoveryDuration: Volatile.Read(ref _rollbackRecoveryCount) > 0 ? TimeSpan.FromTicks(Math.Max(0, Interlocked.Read(ref _rollbackRecoveryTicks))) : (TimeSpan?)null);
     }
 
     private void UpdatePeakActiveWorkersAtomic(int safe)

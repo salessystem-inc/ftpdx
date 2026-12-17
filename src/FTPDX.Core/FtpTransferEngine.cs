@@ -5055,7 +5055,7 @@ public class FtpTransferEngine : IAsyncDisposable
     /// v2.0.0: 連続転送間で最大 4 本・60 秒 TTL の健全な FTP/FTPS 接続をサイト＋セッション単位で保持再利用する
     /// アイドル接続プール（切断・再接続・認証失敗・Dispose 時は即座に全解放）。
     /// </summary>
-    internal sealed class IdleFtpConnectionPool
+    internal sealed class IdleFtpConnectionPool : IAsyncDisposable
     {
         private sealed record PooledClient(IRemoteStorageClient Client, string SiteKey, string SessionId, DateTime ReturnedAtUtc);
         private readonly object _sync = new();
@@ -5063,27 +5063,110 @@ public class FtpTransferEngine : IAsyncDisposable
         private readonly int _maxConnections;
         private readonly TimeSpan _ttl;
         private readonly Func<DateTime> _utcNow;
+        private readonly Func<IRemoteStorageClient, bool> _isConnectedCheck;
+        private readonly Func<IRemoteStorageClient, ValueTask> _disposeClientAsync;
+        private System.Threading.Timer? _evictionTimer;
+        private bool _closingOrClosed;
+        private bool _permanentlyDisposed;
+        private int _evictionInFlight;
 
-        public IdleFtpConnectionPool(int maxConnections = 4, TimeSpan? ttl = null, Func<DateTime>? utcNow = null)
+        public IdleFtpConnectionPool(
+            int maxConnections = 4,
+            TimeSpan? ttl = null,
+            Func<DateTime>? utcNow = null,
+            Func<IRemoteStorageClient, bool>? isConnectedCheck = null,
+            Func<IRemoteStorageClient, ValueTask>? disposeClientOverride = null)
         {
             _maxConnections = Math.Clamp(maxConnections, 1, 8);
-            _ttl = ttl ?? TimeSpan.FromSeconds(60);
+            _ttl = ttl is { } t && t > TimeSpan.Zero ? t : TimeSpan.FromSeconds(60);
             _utcNow = utcNow ?? (() => DateTime.UtcNow);
+            _isConnectedCheck = isConnectedCheck ?? (c => c.IsConnected);
+            _disposeClientAsync = disposeClientOverride ?? (c => c.DisposeAsync());
         }
 
         public int Count { get { lock (_sync) return _entries.Count; } }
+        public bool IsClosed { get { lock (_sync) return _closingOrClosed || _permanentlyDisposed; } }
+
+        private void ScheduleNextEvictionLocked(DateTime now)
+        {
+            if (_permanentlyDisposed || _closingOrClosed || _entries.Count == 0)
+            {
+                try { _evictionTimer?.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan); } catch { }
+                return;
+            }
+            DateTime earliest = _entries.Peek().ReturnedAtUtc;
+            TimeSpan remaining = (earliest + _ttl) - now;
+            TimeSpan due = remaining <= TimeSpan.Zero
+                ? TimeSpan.FromMilliseconds(10)
+                : remaining + TimeSpan.FromMilliseconds(25);
+            if (_evictionTimer == null)
+            {
+                _evictionTimer = new System.Threading.Timer(_ => _ = EvictExpiredAsync(), null, due, Timeout.InfiniteTimeSpan);
+            }
+            else
+            {
+                try { _evictionTimer.Change(due, Timeout.InfiniteTimeSpan); } catch { }
+            }
+        }
+
+        public void ReopenForSession()
+        {
+            lock (_sync)
+            {
+                if (_permanentlyDisposed) return;
+                _closingOrClosed = false;
+            }
+        }
 
         public bool TryReturn(IRemoteStorageClient client, string siteKey, string sessionId)
         {
-            if (client == null || !client.IsConnected || string.IsNullOrWhiteSpace(siteKey) || string.IsNullOrWhiteSpace(sessionId))
+            if (client == null || !_isConnectedCheck(client) || string.IsNullOrWhiteSpace(siteKey) || string.IsNullOrWhiteSpace(sessionId))
                 return false;
             client.AttachCommandDiagnosticObserver(null);
             DateTime now = _utcNow();
             lock (_sync)
             {
+                if (_permanentlyDisposed || _closingOrClosed) return false;
                 if (_entries.Count >= _maxConnections) return false;
                 _entries.Enqueue(new PooledClient(client, siteKey, sessionId, now));
+                ScheduleNextEvictionLocked(now);
                 return true;
+            }
+        }
+
+        public async Task<int> EvictExpiredAsync()
+        {
+            if (Interlocked.CompareExchange(ref _evictionInFlight, 1, 0) != 0) return 0;
+            try
+            {
+                var expired = new List<IRemoteStorageClient>();
+                DateTime now = _utcNow();
+                lock (_sync)
+                {
+                    int count = _entries.Count;
+                    for (int i = 0; i < count; i++)
+                    {
+                        var item = _entries.Dequeue();
+                        if ((now - item.ReturnedAtUtc) >= _ttl || !_isConnectedCheck(item.Client))
+                        {
+                            expired.Add(item.Client);
+                        }
+                        else
+                        {
+                            _entries.Enqueue(item);
+                        }
+                    }
+                    ScheduleNextEvictionLocked(now);
+                }
+                foreach (var c in expired)
+                {
+                    try { await _disposeClientAsync(c); } catch { }
+                }
+                return expired.Count;
+            }
+            finally
+            {
+                Interlocked.Exchange(ref _evictionInFlight, 0);
             }
         }
 
@@ -5098,10 +5181,10 @@ public class FtpTransferEngine : IAsyncDisposable
                 for (int i = 0; i < count; i++)
                 {
                     var item = _entries.Dequeue();
-                    bool expired = (now - item.ReturnedAtUtc) > _ttl;
+                    bool expired = (now - item.ReturnedAtUtc) >= _ttl;
                     bool matches = string.Equals(item.SiteKey, siteKey, StringComparison.Ordinal) &&
                                    string.Equals(item.SessionId, sessionId, StringComparison.Ordinal);
-                    if (expired || !item.Client.IsConnected || !matches)
+                    if (expired || !_isConnectedCheck(item.Client) || !matches)
                     {
                         expiredOrForeign.Add(item.Client);
                     }
@@ -5115,10 +5198,11 @@ public class FtpTransferEngine : IAsyncDisposable
                         _entries.Enqueue(item);
                     }
                 }
+                ScheduleNextEvictionLocked(now);
             }
             foreach (var stale in expiredOrForeign)
             {
-                try { await stale.DisposeAsync(); } catch { }
+                try { await _disposeClientAsync(stale); } catch { }
             }
             return taken;
         }
@@ -5130,10 +5214,47 @@ public class FtpTransferEngine : IAsyncDisposable
             {
                 all = _entries.Select(x => x.Client).ToList();
                 _entries.Clear();
+                try { _evictionTimer?.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan); } catch { }
             }
             foreach (var c in all)
             {
-                try { await c.DisposeAsync(); } catch { }
+                try { await _disposeClientAsync(c); } catch { }
+            }
+        }
+
+        public async Task CloseAndPurgeAsync()
+        {
+            List<IRemoteStorageClient> all;
+            lock (_sync)
+            {
+                _closingOrClosed = true;
+                all = _entries.Select(x => x.Client).ToList();
+                _entries.Clear();
+                try { _evictionTimer?.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan); } catch { }
+            }
+            foreach (var c in all)
+            {
+                try { await _disposeClientAsync(c); } catch { }
+            }
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            List<IRemoteStorageClient> all;
+            System.Threading.Timer? timer;
+            lock (_sync)
+            {
+                _closingOrClosed = true;
+                _permanentlyDisposed = true;
+                all = _entries.Select(x => x.Client).ToList();
+                _entries.Clear();
+                timer = _evictionTimer;
+                _evictionTimer = null;
+            }
+            try { timer?.Dispose(); } catch { }
+            foreach (var c in all)
+            {
+                try { await _disposeClientAsync(c); } catch { }
             }
         }
     }
@@ -6336,6 +6457,7 @@ public class FtpTransferEngine : IAsyncDisposable
         FtpBookmark? activeBookmark = null)
     {
         await DisconnectAsync();
+        _idleFtpPool.ReopenForSession();
         _connInfo = info;
         _negotiatedProfile = null;
         _establishedEncryptionMode = null;
@@ -15093,20 +15215,7 @@ public class FtpTransferEngine : IAsyncDisposable
                 tryBeginWebDavCompressedRequest: () => connInfoSnapshot.Encryption.IsWebDav() && backupCompTracker.TryBeginWebDavCompressedRequest(),
                 onEndWebDavCompressedRequest: () => backupCompTracker.EndWebDavCompressedRequest());
             },
-            disposeClientAsync: (c, _) =>
-            {
-                if (preConnectedClients != null &&
-                    !backupCts.IsCancellationRequested &&
-                    Volatile.Read(ref authFailedFlag) == 0 &&
-                    c.IsConnected &&
-                    !connInfoSnapshot.Encryption.IsSftp() &&
-                    !connInfoSnapshot.Encryption.IsWebDav())
-                {
-                    preConnectedClients.Enqueue(c);
-                    return ValueTask.CompletedTask;
-                }
-                return c.DisposeAsync();
-            },
+            disposeClientAsync: (c, _) => c.DisposeAsync(),
             processJobAsync: async (workerIdx, clientSlot, target, tok) =>
             {
                 bool didBackup = false;
@@ -15577,7 +15686,23 @@ public class FtpTransferEngine : IAsyncDisposable
                         backupCompTracker.NotifyNonEvaluatedWindowReset();
                     }
                 }
-                : null);
+                : null,
+            tryReturnHealthyClientOnCleanExitAsync: (c, _) =>
+            {
+                if (preConnectedClients != null &&
+                    !backupCts.IsCancellationRequested &&
+                    Volatile.Read(ref authFailedFlag) == 0 &&
+                    (backupTurbo == null || (backupTurbo.ThrottleEvents == 0 && !backupTurbo.HasLearnedCap)) &&
+                    c.IsConnected &&
+                    !connInfoSnapshot.Encryption.IsSftp() &&
+                    !connInfoSnapshot.Encryption.IsWebDav())
+                {
+                    c.AttachCommandDiagnosticObserver(null);
+                    preConnectedClients.Enqueue(c);
+                    return ValueTask.FromResult(true);
+                }
+                return ValueTask.FromResult(false);
+            });
 
         // P2-07 (v1.7.2): バックアップ完了時にランタイムトラッカーの確定最終状態をモニターへ完全同期
         backupPerfMonitor.SetCompressionTelemetry(backupCompTracker.BuildTelemetrySnapshot());
@@ -16589,6 +16714,9 @@ public class FtpTransferEngine : IAsyncDisposable
             // P1-01: 承認・バックアップ確認時点の MAIN 存在状態と、最終存在確認(CheckMainExistsAsync)の結果を連動検証する共通ヘルパー
             async Task<RemoteFileExistence> RunPreSwapApprovalAndVerifyMainAsync(string phaseLabel)
             {
+                var preSwapSw = ops.OnUploadSubPhaseDuration != null ? Stopwatch.StartNew() : null;
+                try
+                {
                 RemoteFileExistence approvedMainExistence = RemoteFileExistence.NotFound;
                 for (int pass = 0; pass < 2; pass++)
                 {
@@ -16682,6 +16810,11 @@ public class FtpTransferEngine : IAsyncDisposable
                 throw new NonRetryableTransferException(
                     SafeUploadOutcome.RecoveryRequired,
                     $"{phaseLabel}直前の既存ファイル承認状態を確定できなかったため上書きを中止しました: {remotePath}");
+                }
+                finally
+                {
+                    if (preSwapSw != null) { preSwapSw.Stop(); ops.OnUploadSubPhaseDuration!("PreSwapCheck", preSwapSw.Elapsed); }
+                }
             }
 
             // P2-06 / P2-04: 切替直前の一時ファイル種別・存在・サイズ検証ヘルパー。
@@ -16689,6 +16822,9 @@ public class FtpTransferEngine : IAsyncDisposable
             // 既存の安全ロールバック処理(old -> main)へ確実に接続する。
             async Task EnsureTempReadyBeforeSwapAsync(string phaseLabel, bool allowRollbackOnFailure = false)
             {
+                var ensureTempSw = ops.OnUploadSubPhaseDuration != null ? Stopwatch.StartNew() : null;
+                try
+                {
                 if (ops.VerifyTempKindAndSizeAtomicAsync != null)
                 {
                     var (tempKind, liveTempSz) = await ops.VerifyTempKindAndSizeAtomicAsync(remoteDir, tempRemote, ct);
@@ -16751,16 +16887,17 @@ public class FtpTransferEngine : IAsyncDisposable
                         throw new NonRetryableTransferException(SafeUploadOutcome.CommitStateUnknown, msg);
                     }
                 }
+                }
+                finally
+                {
+                    if (ensureTempSw != null) { ensureTempSw.Stop(); ops.OnUploadSubPhaseDuration!("TempVerify", ensureTempSw.Elapsed); }
+                }
             }
 
             // P1-01 (v1.2.5) / v1.8.1: 直接リネーム直前の一時ファイル種別・サイズ再確認を常に維持し、
             // 既存安全検証（一時ファイル差し替え検知・途中出現ファイル D 保護）を 100% 維持する。
-            var etvSw = ops.OnUploadSubPhaseDuration != null ? Stopwatch.StartNew() : null;
             await EnsureTempReadyBeforeSwapAsync("直接リネーム", allowRollbackOnFailure: false);
-            if (etvSw != null) { etvSw.Stop(); ops.OnUploadSubPhaseDuration!("TempVerify", etvSw.Elapsed); }
-            var pscSw = ops.OnUploadSubPhaseDuration != null ? Stopwatch.StartNew() : null;
             var preDirectMainEx = await RunPreSwapApprovalAndVerifyMainAsync("直接リネーム");
-            if (pscSw != null) { pscSw.Stop(); ops.OnUploadSubPhaseDuration!("PreSwapCheck", pscSw.Elapsed); }
 
             // P2-02 (v1.2.6): 既存ファイルの上書き時は PreferTwoStageOverwriteStaging により 2 段階退避 (MAIN->OLD) を優先し、
             // 公開直前の短縮異常等でも旧版が失われず自動ロールバックできるようにする。
@@ -17239,6 +17376,7 @@ public class FtpTransferEngine : IAsyncDisposable
 
                         if (existsNow == RemoteFileExistence.Exists)
                         {
+                        var stageSw = ops.OnUploadSubPhaseDuration != null ? Stopwatch.StartNew() : null;
                         try
                         {
                             await ops.RenameAsync(remotePath, oldRemote, ct);
@@ -17289,6 +17427,10 @@ public class FtpTransferEngine : IAsyncDisposable
                                 }
                                 throw new IOException($"既存ファイルの安全退避リネームに失敗しました: {renameOldEx.Message}", renameOldEx);
                             }
+                        }
+                        finally
+                        {
+                            if (stageSw != null) { stageSw.Stop(); ops.OnUploadSubPhaseDuration!("TwoStageStaging", stageSw.Elapsed); }
                         }
 
                         SyncLocalBackupMetadataToJournal(existingFileStaged: stagedOldConfirmed);
@@ -17367,7 +17509,15 @@ public class FtpTransferEngine : IAsyncDisposable
                 // P1-02 (v1.2.5): ローカル退避ファイルの大容量 SHA-256 照合は既に EnsureMainStillAbsentBeforeFinalSwapAsync の前で完了済み。
                 // ここでは最終不在確認の直後に即座に RenameAsync へ進み、大容量ローカル照合中に別担当者のファイル D が紛れ込む窓を根絶する。
                 // （最終不在確認・リネーム中のローカル控え消失は、oldRemote を削除する前の保護ループ＋DeleteFile 直前ガードで確実に再退避・保護する）
-                await EnsureMainStillAbsentBeforeFinalSwapAsync("最終切替");
+                var finalPreSwapSw = ops.OnUploadSubPhaseDuration != null ? Stopwatch.StartNew() : null;
+                try
+                {
+                    await EnsureMainStillAbsentBeforeFinalSwapAsync("最終切替");
+                }
+                finally
+                {
+                    if (finalPreSwapSw != null) { finalPreSwapSw.Stop(); ops.OnUploadSubPhaseDuration!("PreSwapCheck", finalPreSwapSw.Elapsed); }
+                }
 
                 if (preserveOldOnServer && !stagedOldConfirmed && journal.State == UploadJournalState.TempUploaded)
                 {
@@ -17377,6 +17527,7 @@ public class FtpTransferEngine : IAsyncDisposable
 
                 bool finalSwapTempCleanupPending = false;
                 long stagedCopyVerifiedSize = -1;
+                var finalRnSw = ops.OnUploadSubPhaseDuration != null ? Stopwatch.StartNew() : null;
                 try
                 {
                     await ops.RenameAsync(tempRemote, remotePath, ct);
@@ -17402,6 +17553,10 @@ public class FtpTransferEngine : IAsyncDisposable
                         throw new IOException($"新ファイルへのリネーム切替に失敗しました: {swapRenameEx.Message}", swapRenameEx);
                     }
                 }
+                finally
+                {
+                    if (finalRnSw != null) { finalRnSw.Stop(); ops.OnUploadSubPhaseDuration!("RenameCommit", finalRnSw.Elapsed); }
+                }
 
                 // P2-06 (v1.2.6) / P1-01 (v1.2.7) / P2-01 (v1.2.8): 最終リネーム直後に最新の PC バックアップ情報ごと Swapped を永続記録する
                 SyncLocalBackupMetadataToJournal(existingFileStaged: stagedOldConfirmed);
@@ -17417,6 +17572,7 @@ public class FtpTransferEngine : IAsyncDisposable
                     long publishedSize = stagedCopyVerifiedSize;
                     if (publishedSize < 0 && ops.VerifyPublishedMainSizeAsync != null)
                     {
+                        var finalPvSw = ops.OnUploadSubPhaseDuration != null ? Stopwatch.StartNew() : null;
                         try
                         {
                             publishedSize = await ops.VerifyPublishedMainSizeAsync(remotePath, ct);
@@ -17431,6 +17587,10 @@ public class FtpTransferEngine : IAsyncDisposable
                             UploadRecoveryJournal.UpsertStrict(journal);
                             log($"[公開後確認中断] {cancelNote}");
                             throw new NonRetryableTransferException(SafeUploadOutcome.CommitStateUnknown, cancelNote);
+                        }
+                        finally
+                        {
+                            if (finalPvSw != null) { finalPvSw.Stop(); ops.OnUploadSubPhaseDuration!("PostPublishVerify", finalPvSw.Elapsed); }
                         }
                     }
 
@@ -17553,7 +17713,9 @@ public class FtpTransferEngine : IAsyncDisposable
                             await EnsureLocalBackupIntactOrProtectOldAsync(cleanPass == 0 ? "切替直後" : "削除前照会中");
                             try
                             {
-                                oldCleaned = await ops.DeleteOldAndVerifyGoneAsync(oldRemote, CancellationToken.None);
+                                var cleanOldSw = ops.OnUploadSubPhaseDuration != null ? Stopwatch.StartNew() : null;
+                            oldCleaned = await ops.DeleteOldAndVerifyGoneAsync(oldRemote, CancellationToken.None);
+                            if (cleanOldSw != null) { cleanOldSw.Stop(); ops.OnUploadSubPhaseDuration!("TwoStageStaging", cleanOldSw.Elapsed); }
                                 break;
                             }
                             catch (PreDeleteBackupGuardFailedException)
@@ -17608,7 +17770,9 @@ public class FtpTransferEngine : IAsyncDisposable
                     journal.Note = swapEx.Message;
                     UploadRecoveryJournal.UpsertStrict(journal);
 
+                    var rbSw = ops.OnUploadSubPhaseDuration != null ? Stopwatch.StartNew() : null;
                     var rollbackResult = await ops.TryRollbackOldAsync(oldRemote, remotePath, journal.OriginalSize);
+                    if (rbSw != null) { rbSw.Stop(); ops.OnUploadSubPhaseDuration!("RollbackAndRecovery", rbSw.Elapsed); }
                     if (rollbackResult == RollbackOutcome.Restored)
                     {
                         (reservedArchiveRemotePaths ?? remoteArchiveBatchContext?.ReservedArchiveRemotePaths)?.TryRemove(oldRemote, out _);
@@ -19322,6 +19486,7 @@ public class FtpTransferEngine : IAsyncDisposable
         int authFailedFlag = 0;
         int skipAllUploadExistingFlag = 0;
         int userPromptCanceledFlag = 0;
+        int suppressIdlePoolReturnFlag = 0;
         var failures = new ConcurrentBag<FailedTransferItem>();
         int protocolMaxWorkers = TransferConcurrencyPolicy.GetMaxWorkersForProtocol(connInfoSnapshot.Encryption);
         int? learnedCap = _learnedConcurrencyCache.TryGetLearnedCap(siteKey, out int cachedCap) ? cachedCap : null;
@@ -19615,6 +19780,11 @@ public class FtpTransferEngine : IAsyncDisposable
                 perfMonitor.Elapsed.TotalSeconds, adj.NewLimit,
                 Interlocked.Read(ref totalBytes), Volatile.Read(ref completed),
                 safetyEpoch: turboController.SafetyEpoch);
+            if (severity is ConcurrencyErrorSeverity.ConfirmedServerLimit or ConcurrencyErrorSeverity.TemporaryCongestion)
+            {
+                Interlocked.Exchange(ref suppressIdlePoolReturnFlag, 1);
+                _ = _idleFtpPool.PurgeAllAsync();
+            }
             if (adj.ShouldPersistLearnedCap)
             {
                 _learnedConcurrencyCache.RecordLearnedCap(siteKey, adj.NewLimit);
@@ -19726,18 +19896,7 @@ public class FtpTransferEngine : IAsyncDisposable
                 }
                 return res;
             },
-            disposeClientAsync: (c, _) =>
-            {
-                if (connInfoSnapshot.Encryption.IsFtpFamily() &&
-                    !ct.IsCancellationRequested &&
-                    Volatile.Read(ref authFailedFlag) == 0 &&
-                    c.IsConnected &&
-                    _idleFtpPool.TryReturn(c, siteKey, sessionId))
-                {
-                    return ValueTask.CompletedTask;
-                }
-                return c.DisposeAsync();
-            },
+            disposeClientAsync: (c, _) => c.DisposeAsync(),
             processJobAsync: async (workerIdx, clientSlot, item, tok) =>
             {
                     int jobIndex = item.Index;
@@ -20619,7 +20778,18 @@ public class FtpTransferEngine : IAsyncDisposable
                     }
                 }
                 : null,
-            shouldSkipInitialStaggerForWorker: wid => wid < initialReusableClientCount);
+            shouldSkipInitialStaggerForWorker: wid => wid < initialReusableClientCount,
+            tryReturnHealthyClientOnCleanExitAsync: (c, _) =>
+            {
+                bool allowPoolReturn = connInfoSnapshot.Encryption.IsFtpFamily() &&
+                                       !ct.IsCancellationRequested &&
+                                       Volatile.Read(ref authFailedFlag) == 0 &&
+                                       Volatile.Read(ref suppressIdlePoolReturnFlag) == 0 &&
+                                       (turboController == null || (turboController.ThrottleEvents == 0 && !turboController.HasLearnedCap)) &&
+                                       c.IsConnected &&
+                                       _idleFtpPool.TryReturn(c, siteKey, sessionId);
+                return ValueTask.FromResult(allowPoolReturn);
+            });
         }
         finally
         {
@@ -22296,7 +22466,7 @@ public class FtpTransferEngine : IAsyncDisposable
 
         if (Volatile.Read(ref _disposed) != 0) return;
 
-        await _idleFtpPool.PurgeAllAsync();
+        await _idleFtpPool.CloseAndPurgeAsync();
 
         await _browseLock.WaitAsync();
         try
@@ -22341,7 +22511,7 @@ public class FtpTransferEngine : IAsyncDisposable
             try { cts.Dispose(); } catch { }
         }
 
-        try { await _idleFtpPool.PurgeAllAsync(); } catch { }
+        try { await _idleFtpPool.DisposeAsync(); } catch { }
 
         try
         {

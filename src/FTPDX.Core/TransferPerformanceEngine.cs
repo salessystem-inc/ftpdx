@@ -93,6 +93,28 @@ internal sealed class WorkerClientSlot<TClient> where TClient : class
             try { await _disposeAsync(previous, ct); } catch { }
         }
     }
+
+    /// <summary>
+    /// P2-01 (v2.0.1): 正常完了したワーカー終了時のみアイドルプールへ健全接続を返却し、
+    /// 返却できなかった場合は確実に完全破棄する。異常再接続や縮小破棄 (DisposeCurrentAsync / ReplaceAsync) とは完全分離される。
+    /// </summary>
+    public async Task TryReleaseForReuseOrDisposeAsync(
+        Func<TClient, CancellationToken, ValueTask<bool>>? tryReturnForReuseAsync,
+        CancellationToken ct = default)
+    {
+        var previous = Interlocked.Exchange(ref _current, null);
+        if (previous == null) return;
+        bool returned = false;
+        if (tryReturnForReuseAsync != null)
+        {
+            try { returned = await tryReturnForReuseAsync(previous, ct); }
+            catch { returned = false; }
+        }
+        if (!returned)
+        {
+            try { await _disposeAsync(previous, ct); } catch { }
+        }
+    }
 }
 
 public sealed record WorkerJobResult<TClient>(
@@ -1179,7 +1201,8 @@ public sealed class AutoTurboConcurrencyController
         Func<int, int, int, ManagedThroughputProposal?>? onEvaluateThroughputProposal = null,
         Action<int, int>? onEvaluateManualCompression = null,
         Action<int, int, int>? onEvaluateManualCompressionWithRemaining = null,
-        Func<int, bool>? shouldSkipInitialStaggerForWorker = null) where TClient : class
+        Func<int, bool>? shouldSkipInitialStaggerForWorker = null,
+        Func<TClient, CancellationToken, ValueTask<bool>>? tryReturnHealthyClientOnCleanExitAsync = null) where TClient : class
     {
         var requeue = new ConcurrentQueue<TJob>();
         int remainingJobs = totalJobCount;
@@ -1448,6 +1471,7 @@ public sealed class AutoTurboConcurrencyController
         {
             var clientSlot = new WorkerClientSlot<TClient>(null, disposeClientAsync);
             bool countedActive = false;
+            bool cleanQueueDrainExit = false;
             try
             {
                 if (initialBatch && wid > 0 && initialStaggerMs > 0 &&
@@ -1556,7 +1580,11 @@ public sealed class AutoTurboConcurrencyController
                     {
                         if (!await jobReader.WaitToReadAsync(ct))
                         {
-                            if (!requeue.TryDequeue(out job!)) break;
+                            if (!requeue.TryDequeue(out job!))
+                            {
+                                cleanQueueDrainExit = true;
+                                break;
+                            }
                         }
                         else if (!jobReader.TryRead(out job!))
                         {
@@ -1635,7 +1663,19 @@ public sealed class AutoTurboConcurrencyController
                 // P2-03 (v1.6.3): 切断・解放処理へ入った瞬間に実稼働数 (ActiveWorkers/ProcessingWorkers) から即時除外し、
                 // 一方でサーバー接続枠 (controller.MarkWorkerExited) はクライアント切断完了まで確実に保持する
                 runtimeCounters?.MarkDisconnecting(wid);
-                await clientSlot.DisposeCurrentAsync(CancellationToken.None);
+                bool canReturnClean = cleanQueueDrainExit &&
+                                      tryReturnHealthyClientOnCleanExitAsync != null &&
+                                      !ct.IsCancellationRequested &&
+                                      Volatile.Read(ref authFailedFlag) == 0 &&
+                                      Volatile.Read(ref securityRejectedFlag) == 0;
+                if (canReturnClean)
+                {
+                    await clientSlot.TryReleaseForReuseOrDisposeAsync(tryReturnHealthyClientOnCleanExitAsync, CancellationToken.None);
+                }
+                else
+                {
+                    await clientSlot.DisposeCurrentAsync(CancellationToken.None);
+                }
                 if (countedActive)
                 {
                     Interlocked.Decrement(ref currentActive);

@@ -1,3 +1,19 @@
+## [v2.0.1] - 2026-12-17 (v2.0.0 重点レビュー P2 全 3 件＋Mutex 枠分離の限定・完全修正: 再接続／縮小ワーカー破棄と正常プール返却の厳密分離・アイドル接続 60 秒タイマー自動解放＆切断競合遮断・二段階確定／ロールバック経路の詳細計測補完と未計測 null 明示)
+
+### Fixed & Hardened (P2: 3 件＋軽微改善 1 件 — v2.0.0 高速化機構を 100% 維持)
+- **【P2-01】再接続・異常終了・ワーカー縮小時の強制破棄と、正常キュー完了時のアイドルプール返却を完全分離 (`TransferPerformanceEngine.cs`, `FtpTransferEngine.cs`)**:
+  - `WorkerClientSlot<TClient>` の `DisposeCurrentAsync()` / `ReplaceAsync()` は常に完全切断 (`disposeClientAsync`) を実行するよう固定し、新設 `TryReleaseForReuseOrDisposeAsync()` 経由で正常キュー完了 (`cleanQueueDrainExit`) 時のみアイドルプールへ返却するよう分離。
+  - `NotifyAutoTurboThrottle` でサーバー制限 (`ConfirmedServerLimit`) または一時輻輳 (`TemporaryCongestion`) を検知した瞬間にアイドル接続プールも即時 `PurgeAllAsync()` で全解放し、同セッション中のプール返却も抑止してサーバー総接続数を厳密管理。
+- **【P2-02】60 秒 TTL 経過時の能動タイマー自動切断＆切断／終了競合遮断 (`FtpTransferEngine.cs`)**:
+  - `IdleFtpConnectionPool` に遅延生成の自動失効タイマー (`System.Threading.Timer`＋`EvictExpiredAsync()`) を追加し、次回転送を待たず 60 秒経過時点で期限切れ接続を自動切断・解放（空プール時はタイマー停止でゼロ負荷）。
+  - `CloseAndPurgeAsync()` / `DisposeAsync()` で `_closingOrClosed` フラグを先に立ててからパージすることで、切断・終了処理と並行した新規返却の滑り込みを構造的に遮断し、`ConnectAsync()` 開始時に `ReopenForSession()` で安全再開。
+- **【P2-03】二段階上書き・退避削除・ロールバック経路のアップロード詳細計測を網羅し、未計測と実測 0 秒を厳密区別 (`FtpTransferEngine.cs`, `TransferPerformanceMonitor.cs`)**:
+  - `ExecuteSafeUploadCoreAsync()` で `EnsureTempReadyBeforeSwapAsync()`・`RunPreSwapApprovalAndVerifyMainAsync()`・`EnsureMainStillAbsentBeforeFinalSwapAsync()`・二段階 `MAIN->OLD` 退避 (`TwoStageStaging`)・最終 `TEMP->MAIN` 切替 (`RenameCommit`)・二段階公開後確認 (`PostPublishVerify`)・`DeleteOldAndVerifyGoneAsync`・`TryRollbackOldAsync` (`RollbackAndRecovery`) の全経路を漏れなく計測。
+  - `TransferDetailedDiagnostics` に `TwoStageStagingDuration` / `RollbackAndRecoveryDuration` と各フェーズの実測回数管理を追加し、未実行フェーズは JSON で `null`・テキストで `未計測` として実測 `0.000s` と明確に分離。
+- **【軽微改善】`WindowsNamedMutexCrossProcessLock` の本番既定ロック 2 件を専用キャッシュ枠へ分離 (`PlatformServices.cs`)**:
+  - テストやカスタムディレクトリ由来の任意ロック名（上限 16 件）によって本番既定ロック枠が圧迫されないよう分離。
+- **【回帰・安全テスト拡充】`WorkerClientSlot` 破棄分離・プール再接続破棄 vs 正常返却・実接続アイドルプールの 60 秒タイマー自動解放＆別サイト遮断＆終了後返却拒否・二段階上書き詳細計測・ロールバック計測・未計測 `null` vs 実測 `0` 検証の 6 件を追加（計 777 実行ケース：3 OS Core 740 ケース ＋ Windows 37 ケース）**。
+
 ## [v2.0.0] - 2026-12-17 (低遅延＆WAN両立 次世代高速エンジンメジャーリリース: WAL単一パス化＆Mutexハンドル再利用キャッシュ・60秒アイドル接続プール＆再利用ワーカー即起動・深さ階層別並列フォルダ事前作成・低遅延初期3並列Auto-Turbo・アップロード詳細サブフェーズ計測＆接続再利用率・GUI完了処理非ブロッキング化)
 
 ### Low-Latency & WAN High-Speed Engine — v2.0.0 (安全機能・原子的切替・既存ファイル保護・クラッシュ復旧を 100% 維持)
