@@ -1,4 +1,4 @@
-﻿using System;
+﻿﻿using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -734,6 +734,10 @@ public static class LocalizationManager
         ["tip.auto_compression"] = "対応するサーバーとの通信時にデータを自動圧縮し、通信量の削減と転送速度の向上を図ります。サーバーやローカルPCに保存されるファイルの内容・形式は変更されません。圧縮に対応していない場合や、圧縮による速度向上が見込めない場合は通常の転送を行います。",
         ["action.auto_pipeline"] = "Auto-Pipeline",
         ["tip.auto_pipeline"] = "ファイルの探索・転送準備・転送処理を効率よく並行実行し、大量ファイルの転送時間を短縮します。既存ファイルの保護やバックアップなどの安全機能は維持されます。",
+        ["action.auto_recovery_strict"] = "Auto-Recovery Strict",
+        ["tip.auto_recovery_strict"] = "Auto-Recovery 2.0 を厳格モード(Strict)で実行します。OFF(既定 Standard)時は安全なサイズ整合確認・時間差再検証により不要な手動確認待ちを最小化します。",
+        ["menu.cmd.run_auto_recovery"] = "Auto-Recovery 2.0 を今すぐ実行...",
+        ["status.auto_recovery_done"] = "Auto-Recovery 2.0 完了: 自動解決 {0:N0} 件 / 保留 {1:N0} 件 / 手動確認 {2:N0} 件",
         ["status.pipeline_discovering_progress"] = "探索・転送中: {0:N0}件完了 (スキップ:{1:N0}, 失敗:{2:N0}, {3}) {4}",
         ["perf.opt_changes"] = "並列変更回数",
         ["ui.failed_badge_alert"] = "⚠ 失敗: {0:N0} 件",
@@ -1439,6 +1443,10 @@ public static class LocalizationManager
         ["tip.auto_compression"] = "Automatically compresses data during transfers with compatible servers to reduce network traffic and improve transfer performance. The content and format of files stored on the server or local computer remain unchanged. Standard transfers are used when compression is unsupported or is not expected to improve performance.",
         ["action.auto_pipeline"] = "Auto-Pipeline",
         ["tip.auto_pipeline"] = "Runs file discovery, transfer preparation, and transfer workers in parallel safely to reduce transfer time for large batches while preserving existing-file protection, backups, and crash recovery.",
+        ["action.auto_recovery_strict"] = "Auto-Recovery Strict",
+        ["tip.auto_recovery_strict"] = "Runs Auto-Recovery 2.0 in Strict mode. When OFF (default Standard), verified size-match rules and timed re-verification minimize unnecessary manual review entries safely.",
+        ["menu.cmd.run_auto_recovery"] = "Run Auto-Recovery 2.0 Now...",
+        ["status.auto_recovery_done"] = "Auto-Recovery 2.0 finished: {0:N0} auto-resolved, {1:N0} pending, {2:N0} manual review",
         ["status.pipeline_discovering_progress"] = "Discovering & Transferring: {0:N0} done (Skipped:{1:N0}, Failed:{2:N0}, {3}) {4}",
         ["perf.opt_changes"] = "Concurrency Changes",
         ["ui.failed_badge_alert"] = "⚠ Failed: {0:N0}",

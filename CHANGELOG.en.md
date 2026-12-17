@@ -1,3 +1,14 @@
+## [2.3.0] - 2026-12-18
+
+### Added & Improved (Auto-Recovery 2.0: Interruption & Re-Upload Stability)
+- **16-Cause Unknown Classification & Timed Re-Verification (`AutoRecovery2Engine`)**: Classifies transient `Unknown` states (TCP reset, timeout, 421/429 throttling, control desync, TLS/SSH drops, inconclusive EXIST/SIZE probes, internal switch cancellations, etc.) into 16 structured causes and runs backoff re-verification before escalating, preventing premature `ManualReviewRequired`.
+- **Refined MAIN / OLD / TEMP Recovery Rules & Minimal Main Absence**: Introduces `Standard` (default) and `Strict` modes. `Standard` safely promotes verified complete new-file temp files, cleans size-verified leftover `.ftpdxtmp`/`.ftpdxold`, and minimizes main-file absence on `OLD -> MAIN` restore while strictly preserving safety invariants (`DirectoryConflict`, `.ftpdxcur`, `LocalBackupRequirement`, S3 `DirectSwapPending`).
+- **Strict CancellationToken Separation (`TransferCancellationContext`)**: Separates user cancellation from internal timeouts/connection switches.
+- **Same-Process, On-Demand, and Prior `ManualReviewRequired` Re-Evaluation**: Supports immediate recovery within the same process without restarting FTPDX, plus GUI controls (Windows WinForms & cross-platform Avalonia Desktop) for `Auto-Recovery Strict` mode and on-demand recovery execution.
+- **Circuit Breaker + Auto-Turbo Throttling + Connection-Priority Recovery**: Prevents failure cascades during 421/Unknown bursts and prioritizes recovery connections over normal worker spawns.
+- **Lossless Schema v6 -> v7 & Settings v7 -> v8 Migration**: Preserves SHA-256 verification via fixed `UploadJournalEntryV6` DTO and full WAL 3.0 compatibility.
+- **Diagnostics & 528-File Reproduction Tests**: Integrates `AutoRecovery2Diagnostics` into text/JSON transfer reports and adds `AutoRecovery2Tests.cs` including a full 528-file interruption and same-process recovery reproduction test.
+
 ## [v2.2.0] - 2026-12-17 (Auto-Pipeline Next-Generation Parallel Transfer Engine + v2.1.0 Review Fixes for P2-01, P2-02 & P3-01)
 
 ### Fixed (All v2.1.0 Review Findings Resolved First)

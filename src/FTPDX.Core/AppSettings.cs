@@ -1,4 +1,4 @@
-﻿using System;
+﻿﻿using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Text;
@@ -8,7 +8,7 @@ namespace FTPDX;
 
 public class AppSettings
 {
-    public const int CurrentSettingsVersion = 7;
+    public const int CurrentSettingsVersion = 8;
 
     public int SettingsVersion { get; set; } = CurrentSettingsVersion;
     public string ThemeName { get; set; } = "Light";
@@ -33,6 +33,14 @@ public class AppSettings
     public bool EnableAutoPipeline { get; set; } = true;
     // v2.2.0: ユーザーが明示的に Auto-Pipeline の ON/OFF を選択したかを記録するフラグ
     public bool UserExplicitlyConfiguredAutoPipeline { get; set; } = false;
+    // v2.3.0: Auto-Recovery 2.0 動作モード（Standard=既定 / Strict）
+    public AutoRecoveryMode AutoRecoveryMode { get; set; } = AutoRecoveryMode.Standard;
+    // v2.3.0: ユーザーが明示的に Auto-Recovery モードを選択したかを記録するフラグ
+    public bool UserExplicitlyConfiguredAutoRecoveryMode { get; set; } = false;
+    // v2.3.0: 障害連鎖防止 Circuit Breaker 有効化（既定 ON）
+    public bool EnableAutoRecoveryCircuitBreaker { get; set; } = true;
+    // v2.3.0: 復旧実行時に既存の ManualReviewRequired を安全条件で自動再評価するか（既定 ON）
+    public bool EnableAutoReevaluateManualReview { get; set; } = true;
     public bool SkipSameSize { get; set; } = true;
     public bool AlwaysOverwriteOnUpload { get; set; } = false;
     public bool EnableUploadBackup { get; set; } = false;
@@ -98,6 +106,9 @@ public static class AppSettingsManager
         bool hasExplicitUserAutoTurboFlag = false;
         bool hasExplicitAutoCompression = false;
         bool hasExplicitAutoPipeline = false;
+        bool hasExplicitAutoRecoveryMode = false;
+        bool hasExplicitCircuitBreaker = false;
+        bool hasExplicitReevaluateManualReview = false;
         bool hasExplicitSettingsVersion = false;
         try
         {
@@ -114,6 +125,12 @@ public static class AppSettingsManager
                         hasExplicitAutoCompression = true;
                     if (string.Equals(prop.Name, nameof(AppSettings.EnableAutoPipeline), StringComparison.OrdinalIgnoreCase))
                         hasExplicitAutoPipeline = true;
+                    if (string.Equals(prop.Name, nameof(AppSettings.AutoRecoveryMode), StringComparison.OrdinalIgnoreCase))
+                        hasExplicitAutoRecoveryMode = true;
+                    if (string.Equals(prop.Name, nameof(AppSettings.EnableAutoRecoveryCircuitBreaker), StringComparison.OrdinalIgnoreCase))
+                        hasExplicitCircuitBreaker = true;
+                    if (string.Equals(prop.Name, nameof(AppSettings.EnableAutoReevaluateManualReview), StringComparison.OrdinalIgnoreCase))
+                        hasExplicitReevaluateManualReview = true;
                     if (string.Equals(prop.Name, nameof(AppSettings.SettingsVersion), StringComparison.OrdinalIgnoreCase))
                         hasExplicitSettingsVersion = true;
                 }
@@ -172,6 +189,24 @@ public static class AppSettingsManager
         if (!hasExplicitAutoPipeline && !loaded.UserExplicitlyConfiguredAutoPipeline && (!hasExplicitSettingsVersion || loaded.SettingsVersion < 7))
         {
             loaded.EnableAutoPipeline = true;
+        }
+
+        // v2.3.0: 既存バージョン (SettingsVersion < 8) からのアップデート時は Auto-Recovery 2.0 の安全既定値を補完する。
+        if (!hasExplicitAutoRecoveryMode && !loaded.UserExplicitlyConfiguredAutoRecoveryMode && (!hasExplicitSettingsVersion || loaded.SettingsVersion < 8))
+        {
+            loaded.AutoRecoveryMode = AutoRecoveryMode.Standard;
+        }
+        if (!hasExplicitCircuitBreaker && (!hasExplicitSettingsVersion || loaded.SettingsVersion < 8))
+        {
+            loaded.EnableAutoRecoveryCircuitBreaker = true;
+        }
+        if (!hasExplicitReevaluateManualReview && (!hasExplicitSettingsVersion || loaded.SettingsVersion < 8))
+        {
+            loaded.EnableAutoReevaluateManualReview = true;
+        }
+        if (!Enum.IsDefined(typeof(AutoRecoveryMode), loaded.AutoRecoveryMode))
+        {
+            loaded.AutoRecoveryMode = AutoRecoveryMode.Standard;
         }
 
         loaded.SettingsVersion = AppSettings.CurrentSettingsVersion;

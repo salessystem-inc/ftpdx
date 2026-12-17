@@ -5,7 +5,7 @@
 # FTPDX System Specification
 
 - **Product**: FTPDX
-- **Version**: v2.2.0
+- **Version**: v2.3.0
 - **Author**: salessystem-inc
 - **Official Website**: https://ftpdx.jp/
 - **Repository**: https://github.com/salessystem-inc/ftpdx
@@ -38,7 +38,7 @@ Traditional Windows FTP clients (such as FFFTP) frequently encounter operational
 | Localization | Built-in `ja` / `en` + external JSON language packs (`lang\*.json`, `%AppData%\FTPDX\lang\*.json`) |
 | Build Pipeline | Single-click `.bat` with auto OS arch detection, auto `.NET 10 SDK` installation, and single-file `.exe` publish |
 | CI/CD | GitHub Actions (`windows-latest`) automated build & tagged release packaging |
-| Distribution | Portable EXE (`dist\FTPDX.exe`, `dist-standalone\FTPDX.exe`) and native Windows Setup Installer EXE (`dist-installer\FTPDX_Setup_v2.2.0.exe`, `dist-installer-standalone\FTPDX_Setup_v2.2.0_standalone.exe`) |
+| Distribution | Portable EXE (`dist\FTPDX.exe`, `dist-standalone\FTPDX.exe`) and native Windows Setup Installer EXE (`dist-installer\FTPDX_Setup_v2.3.0.exe`, `dist-installer-standalone\FTPDX_Setup_v2.3.0_standalone.exe`) |
 
 ---
 
@@ -145,7 +145,7 @@ All user settings, encrypted bookmarks, and imported language packs are stored a
   "code": "fr",
   "name": "Français",
   "author": "Contributor Name",
-  "version": "2.2.0",
+  "version": "2.3.0",
   "strings": {
     "menu.conn": "&Connexion"
   }
@@ -168,7 +168,7 @@ All user settings, encrypted bookmarks, and imported language packs are stored a
 - `src/FTPDX.Core/SynchronizedBrowsingHelper.cs`: Bi-directional synchronized browsing path resolution across distinct local/remote root folders.
 - `src/FTPDX.Core/ServerProtectionPolicy.cs`: Environment classification, accent colors, protection levels (Normal / StrictConfirm / ReadOnly), 9-point `UploadTransferPlanGuard`, and symlink-aware workspace boundary validation.
 
-## Auto-Compression & v2.2.0 Performance Architecture
+## Auto-Compression & v2.3.0 Performance Architecture
 
 - **Overview (Default ON)**: Transparently compresses transfer traffic only on compatible servers/protocols without altering stored filenames, extensions, sizes, or SHA-256 hashes, requiring zero server software installation or configuration changes.
 - **Protocol Matrix**:

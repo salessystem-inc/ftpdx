@@ -704,6 +704,10 @@
     "perf.opt_changes": "並列変更回数",
     "action.auto_pipeline": "Auto-Pipeline",
     "tip.auto_pipeline": "ファイルの探索・転送準備・転送処理を効率よく並行実行し、大量ファイルの転送時間を短縮します。既存ファイルの保護やバックアップなどの安全機能は維持されます。",
-    "status.pipeline_discovering_progress": "探索・転送中: {0:N0}件完了 (スキップ:{1:N0}, 失敗:{2:N0}, {3}) {4}"
+    "status.pipeline_discovering_progress": "探索・転送中: {0:N0}件完了 (スキップ:{1:N0}, 失敗:{2:N0}, {3}) {4}",
+    "action.auto_recovery_strict": "Auto-Recovery Strict",
+    "tip.auto_recovery_strict": "Auto-Recovery 2.0 を厳格モード(Strict)で実行します。OFF(既定 Standard)時は安全なサイズ整合確認・時間差再検証により不要な手動確認待ちを最小化します。",
+    "menu.cmd.run_auto_recovery": "Auto-Recovery 2.0 を今すぐ実行...",
+    "status.auto_recovery_done": "Auto-Recovery 2.0 完了: 自動解決 {0:N0} 件 / 保留 {1:N0} 件 / 手動確認 {2:N0} 件"
   }
 }

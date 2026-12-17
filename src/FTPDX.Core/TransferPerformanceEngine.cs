@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
@@ -789,6 +789,10 @@ public sealed class AutoTurboConcurrencyController
     private DateTime _lastAdjustUtc;
     private DateTime? _lastThrottleAppliedUtc;
     private DateTime _temporaryBackoffCooldownUntilUtc = DateTime.MinValue;
+    // v2.3.0: Auto-Recovery 2.0 Circuit Breaker 連携状態（連続障害・421/Unknownバースト時の即時並列抑止）
+    private RecoveryCircuitBreakerState _circuitBreakerState = RecoveryCircuitBreakerState.Closed;
+    private int _circuitBreakerTripCount;
+    private bool _recoveryPriorityPaused;
 
     public AutoTurboConcurrencyController(
         EncryptionOption encryption,
@@ -842,6 +846,53 @@ public sealed class AutoTurboConcurrencyController
     public int RetiringWorkerCount { get { lock (_sync) return _retiringWorkerIds.Count; } }
     public int InFlightWorkerCount { get { lock (_sync) return _activeWorkerIds.Count + _connectingWorkerIds.Count + _reconnectingWorkerIds.Count + _retiringWorkerIds.Count; } }
     public int ProtocolMax => _protocolMax;
+    public RecoveryCircuitBreakerState CircuitBreakerState { get { lock (_sync) return _circuitBreakerState; } }
+    public int CircuitBreakerTripCount { get { lock (_sync) return _circuitBreakerTripCount; } }
+    public bool IsRecoveryPriorityPaused { get { lock (_sync) return _recoveryPriorityPaused; } }
+
+    /// <summary>
+    /// v2.3.0: 接続優先復旧中は通常ワーカーの新規スポーンを一時停止する。
+    /// </summary>
+    public void SetRecoveryPriorityPaused(bool paused)
+    {
+        lock (_sync)
+        {
+            _recoveryPriorityPaused = paused;
+        }
+    }
+
+    /// <summary>
+    /// v2.3.0: Circuit Breaker 発火／半開／復帰に連動して Auto-Turbo 並列上限を段階制御する。
+    /// </summary>
+    public (bool Decreased, int PreviousLimit, int AppliedLimit) ApplyCircuitBreakerState(
+        RecoveryCircuitBreakerState state,
+        bool isFreshTrip = false)
+    {
+        lock (_sync)
+        {
+            int prev = _currentLimit;
+            _circuitBreakerState = state;
+            if (state == RecoveryCircuitBreakerState.Open)
+            {
+                if (isFreshTrip) _circuitBreakerTripCount++;
+                _consecutiveSuccesses = 0;
+                _safetyEpoch++;
+                int reduced = Math.Max(1, prev / 2);
+                if (isFreshTrip && reduced >= prev && prev > 1) reduced = prev - 1;
+                _currentLimit = reduced;
+                _lastAdjustUtc = _utcNowProvider();
+                return (_currentLimit < prev, prev, _currentLimit);
+            }
+            if (state == RecoveryCircuitBreakerState.HalfOpen)
+            {
+                _consecutiveSuccesses = 0;
+                int probeLimit = Math.Max(1, Math.Min(_currentLimit, 2));
+                _currentLimit = probeLimit;
+                return (_currentLimit < prev, prev, _currentLimit);
+            }
+            return (false, prev, _currentLimit);
+        }
+    }
 
     public bool TryBeginWorkerConnect(int workerId)
     {
@@ -934,7 +985,12 @@ public sealed class AutoTurboConcurrencyController
         lock (_sync)
         {
             if (remainingPendingJobs <= 0) return 0;
-            int target = Math.Min(_currentLimit, remainingPendingJobs);
+            if (_recoveryPriorityPaused) return 0;
+            if (_circuitBreakerState == RecoveryCircuitBreakerState.Open) return 0;
+            int effectiveLimit = _circuitBreakerState == RecoveryCircuitBreakerState.HalfOpen
+                ? Math.Min(_currentLimit, 1)
+                : _currentLimit;
+            int target = Math.Min(effectiveLimit, remainingPendingJobs);
             int inFlight = _activeWorkerIds.Count + _connectingWorkerIds.Count + _reconnectingWorkerIds.Count + _retiringWorkerIds.Count;
             return Math.Max(0, target - inFlight);
         }
@@ -944,6 +1000,7 @@ public sealed class AutoTurboConcurrencyController
     {
         lock (_sync)
         {
+            if (_circuitBreakerState == RecoveryCircuitBreakerState.Open) return (false, _currentLimit);
             _consecutiveSuccesses++;
             if (_currentLimit >= _effectiveCeiling) return (false, _currentLimit);
             if (_consecutiveSuccesses < _rampUpSuccessThreshold) return (false, _currentLimit);

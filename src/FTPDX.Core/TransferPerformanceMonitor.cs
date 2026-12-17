@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -388,7 +388,8 @@ public sealed record TransferPerformanceReport(
     int OptimizationChangeCount = 0,
     TransferCompressionTelemetry? CompressionTelemetry = null,
     TransferDetailedDiagnostics? DetailedDiagnostics = null,
-    AutoPipelineDiagnostics? AutoPipeline = null)
+    AutoPipelineDiagnostics? AutoPipeline = null,
+    AutoRecovery2Diagnostics? AutoRecovery2 = null)
 {
     public IReadOnlyDictionary<TransferPhaseKind, TimeSpan> SubPhaseAccumulatedDurations
         => WorkerSubPhaseDurations ?? new Dictionary<TransferPhaseKind, TimeSpan>();
@@ -552,6 +553,14 @@ public sealed record TransferPerformanceReport(
             }
         }
 
+        if (AutoRecovery2 is { HasAnyActivity: true } ar2)
+        {
+            string causesText = ar2.UnknownCauseCounts.Count > 0
+                ? string.Join(", ", ar2.UnknownCauseCounts.OrderByDescending(kv => kv.Value).Take(5).Select(kv => $"{kv.Key}={kv.Value}"))
+                : "none";
+            sb.AppendLine($"Auto-Recovery 2.0 ({ar2.Mode})：評価={ar2.EvaluatedEntries:N0} / 自動復旧={ar2.AutoResolvedEntries:N0} (同一プロセス={ar2.SameProcessRecoveredCount:N0}, 過去ManualReview再評価解決={ar2.PriorManualReviewResolvedCount:N0}/{ar2.PriorManualReviewReevaluatedCount:N0}) / 手動回避={ar2.ManualReviewAvoidedCount:N0} / 時間差再検証={ar2.TimedReverifySuccesses:N0}/{ar2.TimedReverifyAttempts:N0} / CircuitBreaker={ar2.CircuitBreakerTrips:N0} / 接続優先譲歩={ar2.PriorityRecoveryYields:N0} / Unknown内訳=[{causesText}]");
+        }
+
         sb.Append("==========================");
         return sb.ToString();
     }
@@ -692,6 +701,23 @@ public sealed record TransferPerformanceReport(
                 apiOperationCalls = d.ProtocolCommands.ToDictionary(
                     kv => kv.Key,
                     kv => new { count = kv.Value.Count, totalWaitMs = Math.Round(kv.Value.TotalWaitDuration.TotalMilliseconds, 2) })
+            } : null,
+            autoRecovery2 = AutoRecovery2 is { } ar ? new
+            {
+                mode = ar.Mode.ToString(),
+                evaluatedEntries = ar.EvaluatedEntries,
+                autoResolvedEntries = ar.AutoResolvedEntries,
+                stillPendingEntries = ar.StillPendingEntries,
+                manualReviewEntries = ar.ManualReviewEntries,
+                manualReviewAvoidedCount = ar.ManualReviewAvoidedCount,
+                priorManualReviewReevaluatedCount = ar.PriorManualReviewReevaluatedCount,
+                priorManualReviewResolvedCount = ar.PriorManualReviewResolvedCount,
+                sameProcessRecoveredCount = ar.SameProcessRecoveredCount,
+                timedReverifyAttempts = ar.TimedReverifyAttempts,
+                timedReverifySuccesses = ar.TimedReverifySuccesses,
+                circuitBreakerTrips = ar.CircuitBreakerTrips,
+                priorityRecoveryYields = ar.PriorityRecoveryYields,
+                unknownCauseCounts = ar.UnknownCauseCounts.ToDictionary(kv => kv.Key.ToString(), kv => kv.Value)
             } : null
         };
         return JsonSerializer.Serialize(payload, new JsonSerializerOptions { WriteIndented = true });
@@ -891,6 +917,7 @@ public sealed class TransferPerformanceMonitor
     private int _rawMlstFallbacks;
     private int _rawMlstFailed;
     private AutoPipelineDiagnostics? _autoPipelineDiagnostics;
+    private AutoRecovery2Diagnostics? _autoRecovery2Diagnostics;
     private string _diagnosticScope = "TransferWorkers";
     private readonly ConcurrentDictionary<string, long[]> _protocolCommandStats = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, long[]> _uploadSubPhaseOutcomeStats = new(StringComparer.Ordinal);
@@ -1317,6 +1344,11 @@ public sealed class TransferPerformanceMonitor
     public void SetAutoPipelineDiagnostics(AutoPipelineDiagnostics? diagnostics)
     {
         lock (_sync) _autoPipelineDiagnostics = diagnostics;
+    }
+
+    public void SetAutoRecovery2Diagnostics(AutoRecovery2Diagnostics? diagnostics)
+    {
+        lock (_sync) _autoRecovery2Diagnostics = diagnostics;
     }
 
     public void RecordAutoCommandTelemetry(int wireFtpReplies, int noCheckUploads = 0, int rawMlstHits = 0)
@@ -2229,7 +2261,8 @@ public sealed class TransferPerformanceMonitor
                 OptimizationChangeCount: Math.Max(0, optimizationChangeCount),
                 CompressionTelemetry: _compressionTelemetry,
                 DetailedDiagnostics: SnapshotDetailedDiagnostics(bytes),
-                AutoPipeline: _autoPipelineDiagnostics);
+                AutoPipeline: _autoPipelineDiagnostics,
+            AutoRecovery2: _autoRecovery2Diagnostics);
         }
     }
 }

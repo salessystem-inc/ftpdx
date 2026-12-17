@@ -1,4 +1,4 @@
-﻿using System;
+﻿﻿﻿﻿using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -15,7 +15,7 @@ namespace FTPDX;
 
 public class MainForm : Form
 {
-    private const string AppVersion = "v2.2.0";
+    private const string AppVersion = "v2.3.0";
 
     private readonly FtpTransferEngine _engine = new();
     private CancellationTokenSource? _transferCts;
@@ -114,6 +114,7 @@ public class MainForm : Form
     private ToolStripMenuItem _miCmdRemoteArchiveSettings = null!;
     private ToolStripMenuItem _miCmdOpenRemoteTrash = null!;
     private ToolStripMenuItem _miCmdPendingRecovery = null!;
+    private ToolStripMenuItem _miCmdRunAutoRecovery = null!;
     private ToolStripMenuItem _miCmdResetAutoTurboCap = null!;
     private ToolStripMenuItem _miCmdExportPerfReport = null!;
 
@@ -194,6 +195,7 @@ public class MainForm : Form
     private readonly CheckBox _chkAutoTurbo = new() { AutoSize = true, Checked = true };
     private readonly CheckBox _chkAutoCompression = new() { AutoSize = true, Checked = true };
     private readonly CheckBox _chkAutoPipeline = new() { AutoSize = true, Checked = true };
+    private readonly CheckBox _chkAutoRecoveryStrict = new() { AutoSize = true, Checked = false };
     private int _lastConfirmedWorkers = TransferConcurrencyPolicy.DefaultWorkers;
     private bool _suppressWorkersWarn = false;
     private readonly CheckBox _chkSkipSameSize = new() { AutoSize = true, Checked = true, Anchor = AnchorStyles.Left };
@@ -477,6 +479,10 @@ public class MainForm : Form
             _engine.EnableAutoCompression = _settings.EnableAutoCompression;
             _chkAutoPipeline.Checked = _settings.EnableAutoPipeline;
             _engine.EnableAutoPipeline = _settings.EnableAutoPipeline;
+            _chkAutoRecoveryStrict.Checked = _settings.AutoRecoveryMode == AutoRecoveryMode.Strict;
+            _engine.AutoRecoveryMode = _settings.AutoRecoveryMode;
+            _engine.EnableAutoRecoveryCircuitBreaker = _settings.EnableAutoRecoveryCircuitBreaker;
+            _engine.EnableAutoReevaluateManualReview = _settings.EnableAutoReevaluateManualReview;
             _engine.EnableDetailedPerformanceLog = _settings.EnableDetailedPerformanceLog;
             int initMax = TransferConcurrencyPolicy.GetMaxWorkersForProtocol(GetSelectedEncryptionOption());
             _numWorkers.Maximum = initMax;
@@ -607,6 +613,7 @@ public class MainForm : Form
         _miCmdRemoteArchiveSettings = new ToolStripMenuItem("", null, (_, _) => ShowRemoteArchiveSettingsDialog());
         _miCmdOpenRemoteTrash = new ToolStripMenuItem("", null, async (_, _) => await OpenRemoteArchiveTrashDirAsync());
         _miCmdPendingRecovery = new ToolStripMenuItem("", null, async (_, _) => await ShowPendingRecoveryDialogAsync());
+        _miCmdRunAutoRecovery = new ToolStripMenuItem("", null, async (_, _) => await RunOnDemandAutoRecoveryFromUiAsync());
         _miCmdResetAutoTurboCap = new ToolStripMenuItem("", null, (_, _) =>
         {
             _engine.ResetLearnedConcurrencyCaps();
@@ -629,7 +636,7 @@ public class MainForm : Form
             _miCmdRemoteArchiveSettings,
             _miCmdOpenRemoteTrash,
             new ToolStripSeparator(),
-            _miCmdPendingRecovery,
+            _miCmdPendingRecovery, _miCmdRunAutoRecovery,
             new ToolStripSeparator(),
             _miCmdResetAutoTurboCap,
             _miCmdExportPerfReport
@@ -1004,17 +1011,19 @@ public class MainForm : Form
         _chkAutoTurbo.Margin = new Padding(8, 4, 4, 4);
         _chkAutoCompression.Margin = new Padding(6, 4, 4, 4);
         _chkAutoPipeline.Margin = new Padding(6, 4, 4, 4);
+        _chkAutoRecoveryStrict.Margin = new Padding(6, 4, 4, 4);
         _chkSkipSameSize.Margin = new Padding(8, 4, 4, 4);
         _themedChecks.Add(_chkAutoTurbo);
         _themedChecks.Add(_chkAutoCompression);
         _themedChecks.Add(_chkAutoPipeline);
+        _themedChecks.Add(_chkAutoRecoveryStrict);
         _chkUploadBackup.Margin = new Padding(4, 4, 4, 4);
         _themedChecks.Add(_chkEnableFilter);
         _themedChecks.Add(_chkSkipSameSize);
         _themedChecks.Add(_chkUploadBackup);
         _lblWorkers = CreateLabel("", new Padding(8, 4, 2, 4));
         _lblRemoteArchive = CreateLabel("", new Padding(4, 4, 2, 4));
-        _transferSettingsPanel.Controls.AddRange(new Control[] { _chkEnableFilter, _txtFilterFolder, _chkAutoTurbo, _chkAutoCompression, _chkAutoPipeline, _lblWorkers, _numWorkers, _chkSkipSameSize, CreateSeparator(), _chkUploadBackup, _txtUploadBackupDir, _btnUploadBackupBrowse, _btnUploadBackupOpen, CreateSeparator(), _lblRemoteArchive, _cmbRemoteArchiveMode, _txtRemoteArchiveTrashDir, _btnRemoteArchiveSettings, _btnOpenRemoteTrash });
+        _transferSettingsPanel.Controls.AddRange(new Control[] { _chkEnableFilter, _txtFilterFolder, _chkAutoTurbo, _chkAutoCompression, _chkAutoPipeline, _chkAutoRecoveryStrict, _lblWorkers, _numWorkers, _chkSkipSameSize, CreateSeparator(), _chkUploadBackup, _txtUploadBackupDir, _btnUploadBackupBrowse, _btnUploadBackupOpen, CreateSeparator(), _lblRemoteArchive, _cmbRemoteArchiveMode, _txtRemoteArchiveTrashDir, _btnRemoteArchiveSettings, _btnOpenRemoteTrash });
 
         var viewCompareBar = new FlowLayoutPanel { Dock = DockStyle.Top, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Padding = new Padding(8, 3, 8, 3), WrapContents = true };
         _themedSubPanels.Add(viewCompareBar);
@@ -1326,6 +1335,7 @@ public class MainForm : Form
         _miCmdRemoteArchiveSettings.Text = T("menu.cmd.remote_archive_settings");
         _miCmdOpenRemoteTrash.Text = T("menu.cmd.remote_archive_open_trash");
         _miCmdPendingRecovery.Text = T("menu.cmd.pending_recovery");
+        _miCmdRunAutoRecovery.Text = T("menu.cmd.run_auto_recovery");
         _miCmdResetAutoTurboCap.Text = T("menu.cmd.reset_auto_turbo_cap");
         _miCmdExportPerfReport.Text = T("menu.cmd.export_perf_report");
 
@@ -1557,6 +1567,8 @@ public class MainForm : Form
         _toolTip.SetToolTip(_chkAutoCompression, T("tip.auto_compression"));
         _chkAutoPipeline.Text = T("action.auto_pipeline");
         _toolTip.SetToolTip(_chkAutoPipeline, T("tip.auto_pipeline"));
+        _chkAutoRecoveryStrict.Text = T("action.auto_recovery_strict");
+        _toolTip.SetToolTip(_chkAutoRecoveryStrict, T("tip.auto_recovery_strict"));
         _toolTip.SetToolTip(_numWorkers, T("tip.workers_dynamic"));
         _toolTip.SetToolTip(_chkSkipSameSize, T("tip.skip_same"));
         _toolTip.SetToolTip(_btnPreview, T("tip.preview"));
@@ -2871,6 +2883,7 @@ public class MainForm : Form
         if (_miConnSiteProtection != null) _miConnSiteProtection.Enabled = !busy && !configured;
         _cmbDiffFilter.Enabled = _chkDiffHighlight.Checked;
         if (_miCmdPendingRecovery != null) _miCmdPendingRecovery.Enabled = !busy && configured;
+        if (_miCmdRunAutoRecovery != null) _miCmdRunAutoRecovery.Enabled = !busy && configured;
         if (_btnSessionPendingRecovery != null) _btnSessionPendingRecovery.Enabled = !busy && configured;
 
         bool hasLocalAnySelection = localChecked > 0 || HasSelectableHighlight(_lvLocal);
@@ -3367,8 +3380,17 @@ public class MainForm : Form
         _chkAutoPipeline.CheckedChanged += (_, _) =>
         {
             _settings.EnableAutoPipeline = _chkAutoPipeline.Checked;
+        _settings.AutoRecoveryMode = _chkAutoRecoveryStrict.Checked ? AutoRecoveryMode.Strict : AutoRecoveryMode.Standard;
             _settings.UserExplicitlyConfiguredAutoPipeline = true;
             _engine.EnableAutoPipeline = _chkAutoPipeline.Checked;
+            AppSettingsManager.Save(_settings);
+        };
+        _chkAutoRecoveryStrict.CheckedChanged += (_, _) =>
+        {
+            var mode = _chkAutoRecoveryStrict.Checked ? AutoRecoveryMode.Strict : AutoRecoveryMode.Standard;
+            _settings.AutoRecoveryMode = mode;
+            _settings.UserExplicitlyConfiguredAutoRecoveryMode = true;
+            _engine.AutoRecoveryMode = mode;
             AppSettingsManager.Save(_settings);
         };
         _numWorkers.ValueChanged += (_, _) =>
@@ -6019,6 +6041,28 @@ public class MainForm : Form
     }
 
     // --- P1-04 / P2-06 / P2-07 / P2-12: 候補ファイル単位の復旧保留確認・解決ダイアログ ---
+    private async Task RunOnDemandAutoRecoveryFromUiAsync()
+    {
+        if (!_engine.IsConnected)
+        {
+            EnqueueLog("[Auto-Recovery 2.0] サーバーに接続してから実行してください。");
+            return;
+        }
+        try
+        {
+            var summary = await _engine.RunOnDemandAutoRecoveryAsync(
+                reevaluateManualReview: _settings.EnableAutoReevaluateManualReview,
+                log: EnqueueLog,
+                ct: CancellationToken.None);
+            _lblStatus.Text = T("status.auto_recovery_done", summary.AutoResolvedCount, summary.StillPendingCount, summary.ManualReviewCount);
+            await LoadRemoteDirectoryAsync(_currentRemotePath);
+        }
+        catch (Exception ex)
+        {
+            EnqueueLog($"[Auto-Recovery 2.0 エラー] {ex.Message}");
+        }
+    }
+
     private async Task ShowPendingRecoveryDialogAsync()
     {
         if (!_engine.IsConfigured || _isTransferring || _isRecoveryOperationRunning) return;

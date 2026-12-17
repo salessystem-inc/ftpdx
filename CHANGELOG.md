@@ -1,3 +1,14 @@
+## [2.3.0] - 2026-12-18
+
+### 追加・改善（Auto-Recovery 2.0：中断・再アップロード安定性の抜本強化）
+- **Unknown 16分類・時間差再検証 (`AutoRecovery2Engine`)**: 528ファイル一括アップロードの中断・再アップロード検証で顕在化した通信断・421/429制限・応答欠落・内部タイムアウト等の Unknown 状態を16種に分類し、指数バックオフ付き時間差再検証を実施。早すぎる `ManualReviewRequired` 化を防止。
+- **MAIN / OLD / TEMP 統合復旧ルールとメイン不在時間最小化**: `Standard`（既定）/ `Strict` モードを導入。`Standard` モードでは新規ファイルの完全一時ファイル昇格、サイズ整合確認済みの `DirectSwapPending` / `Swapped` / 残留 `.ftpdxold`・`.ftpdxtmp` の安全自動回収を行い、`OLD -> MAIN` 復元時の不在時間を最小化。`DirectoryConflict`・`.ftpdxcur`・`LocalBackupRequirement(Required/Unknown)`・S3 `DirectSwapPending` の安全不変条件は両モードで厳守。
+- **CancellationToken 厳格分離 (`TransferCancellationContext`)**: ユーザー操作によるキャンセルと内部タイムアウト／接続切替による中断を分離し、内部中断をユーザーキャンセルや手動確認待ちと誤認しない設計へ刷新。
+- **同一プロセス復旧・オンデマンド復旧・過去 `ManualReviewRequired` 安全再評価**: 再起動不要で同一プロセス内の中断エントリを即時復旧可能にし、GUI（Windows WinForms / macOS・Linux Avalonia Desktop）へ「Auto-Recovery 2.0 を今すぐ実行...」および `Auto-Recovery Strict` 切替を追加。
+- **Circuit Breaker + Auto-Turbo 並列抑止 + 接続優先復旧 (`RecoveryCircuitBreaker` / `RecoveryConnectionPriorityGate`)**: 連続障害・421/Unknown バースト時に新規ワーカー投入を抑止して障害連鎖を防ぎ、復旧処理へサーバー接続枠を優先配分。
+- **ジャーナル SchemaVersion 7 / 設定 SettingsVersion 8 無損失移行**: `UploadJournalEntryV6` 固定 DTO による SHA-256 検証付き無損失移行と WAL 3.0 互換性を維持。
+- **パフォーマンス・AI診断ログ拡充＆528ファイル再現テスト**: `TransferPerformanceReport`（テキスト／JSON）へ `AutoRecovery2Diagnostics` を統合し、528ファイル中断・再アップロード再現テストを含む単体・回帰テスト（`AutoRecovery2Tests.cs`）を追加。
+
 ## [v2.2.0] - 2026-12-17 (Auto-Pipeline 次世代並列転送パイプラインエンジン実装 ＋ v2.1.0 レビュー指摘 P2 全 2 件・P3 1 件の完全修正)
 
 ### Fixed (v2.1.0 レビュー指摘 P2 全 2 件＋P3 1 件を先行完全修正)

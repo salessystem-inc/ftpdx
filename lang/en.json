@@ -704,6 +704,10 @@
     "perf.opt_changes": "Concurrency Changes",
     "action.auto_pipeline": "Auto-Pipeline",
     "tip.auto_pipeline": "Runs file discovery, transfer preparation, and transfer workers in parallel safely to reduce transfer time for large batches while preserving existing-file protection, backups, and crash recovery.",
-    "status.pipeline_discovering_progress": "Discovering & Transferring: {0:N0} done (Skipped:{1:N0}, Failed:{2:N0}, {3}) {4}"
+    "status.pipeline_discovering_progress": "Discovering & Transferring: {0:N0} done (Skipped:{1:N0}, Failed:{2:N0}, {3}) {4}",
+    "action.auto_recovery_strict": "Auto-Recovery Strict",
+    "tip.auto_recovery_strict": "Runs Auto-Recovery 2.0 in Strict mode. When OFF (default Standard), verified size-match rules and timed re-verification minimize unnecessary manual review entries safely.",
+    "menu.cmd.run_auto_recovery": "Run Auto-Recovery 2.0 Now...",
+    "status.auto_recovery_done": "Auto-Recovery 2.0 finished: {0:N0} auto-resolved, {1:N0} pending, {2:N0} manual review"
   }
 }

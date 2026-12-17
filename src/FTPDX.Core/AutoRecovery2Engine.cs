@@ -1,0 +1,616 @@
+﻿using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Net.Sockets;
+using System.Security.Authentication;
+using System.Text.Json.Serialization;
+using System.Threading;
+using System.Threading.Tasks;
+
+namespace FTPDX;
+
+/// <summary>
+/// v2.3.0: Auto-Recovery 2.0 の動作モード。
+/// ・Standard (既定): 安全に証明可能な範囲（サイズ整合確認済み TEMP/OLD 清掃、新規ファイル TEMP 昇格、時間差再検証、過去 ManualReview 再評価）を自動復旧する。
+/// ・Strict: Unknown 16分類・時間差再検証・Circuit Breaker・Token分離は有効にしつつ、状態解釈が複数あり得るケースは保守的に ManualReviewRequired へ保護する。
+/// </summary>
+[JsonConverter(typeof(JsonStringEnumConverter))]
+public enum AutoRecoveryMode
+{
+    Standard = 0,
+    Strict = 1
+}
+
+/// <summary>
+/// v2.3.0: 528ファイル中断・再アップロード事象で判明した Unknown 状態の原因を 16 分類で構造化する。
+/// これにより「一時的な接続断・421/429・応答欠落・内部タイムアウト」と「恒久的な不整合」を明確に区別する。
+/// </summary>
+[JsonConverter(typeof(JsonStringEnumConverter))]
+public enum UnknownCauseKind
+{
+    None = 0,
+    ConnectionReset = 1,
+    ReadWriteTimeout = 2,
+    ControlChannelDesync = 3,
+    ServerThrottle421 = 4,
+    RateLimit429Or503 = 5,
+    TransientServerError4xx = 6,
+    TlsHandshakeOrRenegotiation = 7,
+    SshTransportOrChannelDrop = 8,
+    ExistenceProbeInconclusive = 9,
+    SizeVerificationUnavailable = 10,
+    CommitOutcomeUnconfirmed = 11,
+    DirectoryListingTruncatedOrDelayed = 12,
+    InternalTimeoutOrConnectionSwitch = 13,
+    OwnerLivenessIndeterminate = 14,
+    LocalBackupVerificationTransient = 15,
+    OtherUnclassified = 16
+}
+
+[JsonConverter(typeof(JsonStringEnumConverter))]
+public enum RecoveryCircuitBreakerState
+{
+    Closed = 0,
+    Open = 1,
+    HalfOpen = 2
+}
+
+public sealed record AutoRecovery2Options(
+    AutoRecoveryMode Mode = AutoRecoveryMode.Standard,
+    bool EnableCircuitBreaker = true,
+    bool EnablePriorManualReviewReevaluation = true,
+    int MaxReverifyAttempts = 3,
+    int InitialReverifyDelayMs = 400,
+    int MaxReverifyDelayMs = 3500,
+    int CircuitBreakerFailureThreshold = 5,
+    int CircuitBreakerCooldownMs = 3000,
+    int CircuitBreakerMaxCooldownMs = 30000);
+
+/// <summary>
+/// v2.3.0: ユーザーキャンセルと内部操作キャンセル（タイムアウト・接続切替・ワーカー退避・Circuit Breaker 一時停止）を厳格分離するコンテキスト。
+/// 内部タイムアウト／接続切替による OperationCanceledException をユーザー中断と誤認しない。
+/// </summary>
+public sealed class TransferCancellationContext : IDisposable
+{
+    private readonly CancellationTokenSource _internalCts;
+    private readonly CancellationTokenSource _linkedCts;
+    private int _disposed;
+
+    public CancellationToken UserToken { get; }
+    public CancellationToken InternalToken => _internalCts.Token;
+    public CancellationToken EffectiveToken => _linkedCts.Token;
+
+    public TransferCancellationContext(CancellationToken userToken, TimeSpan? internalTimeout = null)
+    {
+        UserToken = userToken;
+        _internalCts = internalTimeout.HasValue && internalTimeout.Value > TimeSpan.Zero
+            ? new CancellationTokenSource(internalTimeout.Value)
+            : new CancellationTokenSource();
+        _linkedCts = CancellationTokenSource.CreateLinkedTokenSource(userToken, _internalCts.Token);
+    }
+
+    public bool IsUserCanceled => UserToken.IsCancellationRequested;
+    public bool IsInternalCanceledOnly => !UserToken.IsCancellationRequested && _internalCts.IsCancellationRequested;
+
+    public void CancelInternal()
+    {
+        if (Volatile.Read(ref _disposed) != 0) return;
+        try { _internalCts.Cancel(); } catch { }
+    }
+
+    public bool IsUserCancellationException(Exception? ex)
+    {
+        if (ex is OperationCanceledException)
+        {
+            return UserToken.IsCancellationRequested;
+        }
+        return false;
+    }
+
+    public bool IsInternalCancellationException(Exception? ex)
+    {
+        if (ex is OperationCanceledException or TimeoutException)
+        {
+            return !UserToken.IsCancellationRequested;
+        }
+        return false;
+    }
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        try { _linkedCts.Dispose(); } catch { }
+        try { _internalCts.Dispose(); } catch { }
+    }
+}
+
+/// <summary>
+/// v2.3.0: Unknown 16分類・時間差再検証ポリシー判定ヘルパー。
+/// </summary>
+public static class AutoRecovery2Classifier
+{
+    public static UnknownCauseKind ClassifyUnknownCause(
+        Exception? ex,
+        bool isUserCanceled = false,
+        bool isInternalCanceled = false,
+        bool duringExistenceProbe = false,
+        bool duringSizeCheck = false,
+        bool duringCommitVerify = false,
+        bool duringListing = false,
+        bool duringLocalBackupCheck = false,
+        bool ownerLivenessUnknown = false)
+    {
+        if (ownerLivenessUnknown) return UnknownCauseKind.OwnerLivenessIndeterminate;
+        if (isInternalCanceled && !isUserCanceled) return UnknownCauseKind.InternalTimeoutOrConnectionSwitch;
+        if (duringLocalBackupCheck && ex is IOException or UnauthorizedAccessException)
+            return UnknownCauseKind.LocalBackupVerificationTransient;
+
+        if (ex != null)
+        {
+            if (ex is OperationCanceledException && !isUserCanceled)
+                return UnknownCauseKind.InternalTimeoutOrConnectionSwitch;
+
+            string msg = CollectExceptionMessages(ex);
+            string lower = msg.ToLowerInvariant();
+
+            if (ContainsAny(lower, "421", "too many connections", "too many users", "service not available", "maximum number of connections"))
+                return UnknownCauseKind.ServerThrottle421;
+
+            if (ContainsAny(lower, "429", "503", "slowdown", "throttl", "rate limit", "too many requests", "service unavailable"))
+                return UnknownCauseKind.RateLimit429Or503;
+
+            if (HasExceptionType<AuthenticationException>(ex) ||
+                ContainsAny(lower, "tls", "ssl", "renegotiat", "handshake", "decryption failed", "schannel", "remote certificate"))
+                return UnknownCauseKind.TlsHandshakeOrRenegotiation;
+
+            if (ContainsAny(lower, "ssh", "sftp", "channel was closed", "session is not connected", "server response does not contain ssh", "key exchange"))
+                return UnknownCauseKind.SshTransportOrChannelDrop;
+
+            if (HasExceptionType<TimeoutException>(ex) ||
+                ContainsAny(lower, "timed out", "timeout", "タイムアウト"))
+                return UnknownCauseKind.ReadWriteTimeout;
+
+            if (ContainsAny(lower, "control connection", "out of sync", "desync", "unexpected reply", "stale response", "command channel", "pipeline"))
+                return UnknownCauseKind.ControlChannelDesync;
+
+            if (ContainsAny(lower, "450", "451", "452", "425", "426", "temporarily unavailable", "try again later", "local error in processing"))
+                return UnknownCauseKind.TransientServerError4xx;
+
+            if (HasExceptionType<SocketException>(ex) ||
+                HasExceptionType<EndOfStreamException>(ex) ||
+                ContainsAny(lower, "connection reset", "forcibly closed", "broken pipe", "eof", "disconnected", "not connected", "aborted", "切断", "接続が閉じ"))
+                return UnknownCauseKind.ConnectionReset;
+        }
+
+        if (duringCommitVerify) return UnknownCauseKind.CommitOutcomeUnconfirmed;
+        if (duringListing) return UnknownCauseKind.DirectoryListingTruncatedOrDelayed;
+        if (duringSizeCheck) return UnknownCauseKind.SizeVerificationUnavailable;
+        if (duringExistenceProbe) return UnknownCauseKind.ExistenceProbeInconclusive;
+
+        return UnknownCauseKind.OtherUnclassified;
+    }
+
+    public static bool IsTransientReverifiable(UnknownCauseKind cause) => cause switch
+    {
+        UnknownCauseKind.None => false,
+        UnknownCauseKind.ConnectionReset => true,
+        UnknownCauseKind.ReadWriteTimeout => true,
+        UnknownCauseKind.ControlChannelDesync => true,
+        UnknownCauseKind.ServerThrottle421 => true,
+        UnknownCauseKind.RateLimit429Or503 => true,
+        UnknownCauseKind.TransientServerError4xx => true,
+        UnknownCauseKind.TlsHandshakeOrRenegotiation => true,
+        UnknownCauseKind.SshTransportOrChannelDrop => true,
+        UnknownCauseKind.ExistenceProbeInconclusive => true,
+        UnknownCauseKind.SizeVerificationUnavailable => true,
+        UnknownCauseKind.CommitOutcomeUnconfirmed => true,
+        UnknownCauseKind.DirectoryListingTruncatedOrDelayed => true,
+        UnknownCauseKind.InternalTimeoutOrConnectionSwitch => true,
+        UnknownCauseKind.LocalBackupVerificationTransient => true,
+        UnknownCauseKind.OwnerLivenessIndeterminate => false,
+        UnknownCauseKind.OtherUnclassified => true,
+        _ => false
+    };
+
+    public static bool ShouldTripCircuitBreaker(UnknownCauseKind cause) => cause switch
+    {
+        UnknownCauseKind.ConnectionReset => true,
+        UnknownCauseKind.ReadWriteTimeout => true,
+        UnknownCauseKind.ControlChannelDesync => true,
+        UnknownCauseKind.ServerThrottle421 => true,
+        UnknownCauseKind.RateLimit429Or503 => true,
+        UnknownCauseKind.TransientServerError4xx => true,
+        UnknownCauseKind.TlsHandshakeOrRenegotiation => true,
+        UnknownCauseKind.SshTransportOrChannelDrop => true,
+        _ => false
+    };
+
+    public static TimeSpan ComputeReverifyDelay(UnknownCauseKind cause, int attemptIndex, AutoRecovery2Options options)
+    {
+        int baseMs = Math.Max(0, options.InitialReverifyDelayMs);
+        int maxMs = Math.Max(baseMs, options.MaxReverifyDelayMs);
+        if (baseMs == 0) return TimeSpan.Zero;
+
+        double multiplier = cause switch
+        {
+            UnknownCauseKind.ServerThrottle421 or UnknownCauseKind.RateLimit429Or503 => 2.0,
+            UnknownCauseKind.DirectoryListingTruncatedOrDelayed or UnknownCauseKind.CommitOutcomeUnconfirmed => 1.5,
+            _ => 1.0
+        };
+        double scaled = baseMs * Math.Pow(2.0, Math.Max(0, attemptIndex)) * multiplier;
+        int clamped = (int)Math.Clamp(Math.Round(scaled), baseMs, maxMs);
+        return TimeSpan.FromMilliseconds(clamped);
+    }
+
+    private static string CollectExceptionMessages(Exception ex)
+    {
+        var parts = new List<string>(4);
+        Exception? cur = ex;
+        int depth = 0;
+        while (cur != null && depth < 6)
+        {
+            parts.Add(cur.GetType().Name);
+            if (!string.IsNullOrWhiteSpace(cur.Message)) parts.Add(cur.Message);
+            cur = cur.InnerException;
+            depth++;
+        }
+        return string.Join(" | ", parts);
+    }
+
+    private static bool HasExceptionType<T>(Exception ex) where T : Exception
+    {
+        Exception? cur = ex;
+        int depth = 0;
+        while (cur != null && depth < 6)
+        {
+            if (cur is T) return true;
+            cur = cur.InnerException;
+            depth++;
+        }
+        return false;
+    }
+
+    private static bool ContainsAny(string haystackLower, params string[] needles)
+    {
+        foreach (string n in needles)
+        {
+            if (haystackLower.Contains(n, StringComparison.Ordinal)) return true;
+        }
+        return false;
+    }
+}
+
+/// <summary>
+/// v2.3.0: 障害連鎖を防ぐ Circuit Breaker（Closed / Open / Half-Open）。
+/// 連続的な通信断・421/429・Unknown バースト発生時に新規転送を一時抑止し、半開プローブ成功で自動復帰する。
+/// </summary>
+public sealed class RecoveryCircuitBreaker
+{
+    private readonly object _sync = new();
+    private readonly int _failureThreshold;
+    private readonly TimeSpan _baseCooldown;
+    private readonly TimeSpan _maxCooldown;
+    private readonly Func<DateTime> _utcNowProvider;
+
+    private RecoveryCircuitBreakerState _state = RecoveryCircuitBreakerState.Closed;
+    private int _consecutiveFailures;
+    private int _tripCount;
+    private int _halfOpenProbeInFlight;
+    private DateTime _openUntilUtc = DateTime.MinValue;
+    private UnknownCauseKind _lastTripCause = UnknownCauseKind.None;
+
+    public RecoveryCircuitBreaker(
+        int failureThreshold = 5,
+        TimeSpan? baseCooldown = null,
+        TimeSpan? maxCooldown = null,
+        Func<DateTime>? utcNowProvider = null)
+    {
+        _failureThreshold = Math.Max(1, failureThreshold);
+        _baseCooldown = baseCooldown ?? TimeSpan.FromSeconds(3);
+        _maxCooldown = maxCooldown ?? TimeSpan.FromSeconds(30);
+        if (_maxCooldown < _baseCooldown) _maxCooldown = _baseCooldown;
+        _utcNowProvider = utcNowProvider ?? (() => DateTime.UtcNow);
+    }
+
+    public RecoveryCircuitBreakerState State
+    {
+        get
+        {
+            lock (_sync)
+            {
+                RefreshStateUnlocked();
+                return _state;
+            }
+        }
+    }
+
+    public int TripCount { get { lock (_sync) return _tripCount; } }
+    public int ConsecutiveFailures { get { lock (_sync) return _consecutiveFailures; } }
+    public UnknownCauseKind LastTripCause { get { lock (_sync) return _lastTripCause; } }
+
+    public TimeSpan RemainingCooldown
+    {
+        get
+        {
+            lock (_sync)
+            {
+                RefreshStateUnlocked();
+                if (_state != RecoveryCircuitBreakerState.Open) return TimeSpan.Zero;
+                TimeSpan rem = _openUntilUtc - _utcNowProvider();
+                return rem > TimeSpan.Zero ? rem : TimeSpan.Zero;
+            }
+        }
+    }
+
+    public bool TryAllowRequest(out TimeSpan waitHint)
+    {
+        lock (_sync)
+        {
+            RefreshStateUnlocked();
+            if (_state == RecoveryCircuitBreakerState.Closed)
+            {
+                waitHint = TimeSpan.Zero;
+                return true;
+            }
+            if (_state == RecoveryCircuitBreakerState.HalfOpen)
+            {
+                if (_halfOpenProbeInFlight == 0)
+                {
+                    _halfOpenProbeInFlight = 1;
+                    waitHint = TimeSpan.Zero;
+                    return true;
+                }
+                waitHint = TimeSpan.FromMilliseconds(200);
+                return false;
+            }
+            TimeSpan rem = _openUntilUtc - _utcNowProvider();
+            waitHint = rem > TimeSpan.Zero ? rem : TimeSpan.FromMilliseconds(50);
+            return false;
+        }
+    }
+
+    public bool RecordFailure(UnknownCauseKind cause)
+    {
+        lock (_sync)
+        {
+            RefreshStateUnlocked();
+            _consecutiveFailures++;
+            _lastTripCause = cause;
+
+            bool shouldOpen = _state == RecoveryCircuitBreakerState.HalfOpen ||
+                              _consecutiveFailures >= _failureThreshold ||
+                              cause == UnknownCauseKind.ServerThrottle421 && _consecutiveFailures >= Math.Max(2, _failureThreshold / 2);
+
+            if (!shouldOpen) return false;
+
+            _tripCount++;
+            _halfOpenProbeInFlight = 0;
+            _state = RecoveryCircuitBreakerState.Open;
+            double mult = Math.Pow(2.0, Math.Min(4, _tripCount - 1));
+            TimeSpan cd = TimeSpan.FromMilliseconds(Math.Min(_maxCooldown.TotalMilliseconds, _baseCooldown.TotalMilliseconds * mult));
+            _openUntilUtc = _utcNowProvider() + cd;
+            return true;
+        }
+    }
+
+    public void RecordSuccess()
+    {
+        lock (_sync)
+        {
+            _consecutiveFailures = 0;
+            _halfOpenProbeInFlight = 0;
+            _state = RecoveryCircuitBreakerState.Closed;
+            _openUntilUtc = DateTime.MinValue;
+        }
+    }
+
+    public void Reset()
+    {
+        lock (_sync)
+        {
+            _state = RecoveryCircuitBreakerState.Closed;
+            _consecutiveFailures = 0;
+            _halfOpenProbeInFlight = 0;
+            _openUntilUtc = DateTime.MinValue;
+        }
+    }
+
+    private void RefreshStateUnlocked()
+    {
+        if (_state == RecoveryCircuitBreakerState.Open && _utcNowProvider() >= _openUntilUtc)
+        {
+            _state = RecoveryCircuitBreakerState.HalfOpen;
+            _halfOpenProbeInFlight = 0;
+        }
+    }
+}
+
+/// <summary>
+/// v2.3.0: 接続優先復旧ゲート。
+/// 復旧処理がサーバー接続枠を必要とする間、通常の並列ワーカー新規投入を一時譲歩させて 421 枯渇を防ぐ。
+/// </summary>
+public sealed class RecoveryConnectionPriorityGate
+{
+    private readonly object _sync = new();
+    private int _activePriorityCount;
+    private long _priorityAcquisitionCount;
+    private long _normalYieldCount;
+    private TaskCompletionSource<bool> _idleTcs = CreateCompletedTcs();
+
+    private static TaskCompletionSource<bool> CreateCompletedTcs()
+    {
+        var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        tcs.TrySetResult(true);
+        return tcs;
+    }
+
+    public bool IsRecoveryPriorityActive => Volatile.Read(ref _activePriorityCount) > 0;
+    public long PriorityAcquisitionCount => Interlocked.Read(ref _priorityAcquisitionCount);
+    public long NormalYieldCount => Interlocked.Read(ref _normalYieldCount);
+
+    public IDisposable EnterRecoveryPriority()
+    {
+        lock (_sync)
+        {
+            if (_activePriorityCount == 0)
+            {
+                _idleTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            }
+            _activePriorityCount++;
+            Interlocked.Increment(ref _priorityAcquisitionCount);
+        }
+        return new PriorityLease(this);
+    }
+
+    public async Task WaitIfRecoveryPriorityActiveAsync(CancellationToken ct, TimeSpan? maxWait = null)
+    {
+        Task waitTask;
+        lock (_sync)
+        {
+            if (_activePriorityCount == 0) return;
+            waitTask = _idleTcs.Task;
+        }
+        Interlocked.Increment(ref _normalYieldCount);
+        if (maxWait.HasValue && maxWait.Value > TimeSpan.Zero)
+        {
+            using var delayCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            Task delayTask = Task.Delay(maxWait.Value, delayCts.Token);
+            Task finished = await Task.WhenAny(waitTask, delayTask).ConfigureAwait(false);
+            if (finished == waitTask)
+            {
+                delayCts.Cancel();
+            }
+            ct.ThrowIfCancellationRequested();
+        }
+        else
+        {
+            await waitTask.WaitAsync(ct).ConfigureAwait(false);
+        }
+    }
+
+    private void ReleaseRecoveryPriority()
+    {
+        lock (_sync)
+        {
+            if (_activePriorityCount <= 0) return;
+            _activePriorityCount--;
+            if (_activePriorityCount == 0)
+            {
+                _idleTcs.TrySetResult(true);
+            }
+        }
+    }
+
+    private sealed class PriorityLease : IDisposable
+    {
+        private readonly RecoveryConnectionPriorityGate _owner;
+        private int _released;
+        public PriorityLease(RecoveryConnectionPriorityGate owner) => _owner = owner;
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _released, 1) == 0)
+            {
+                _owner.ReleaseRecoveryPriority();
+            }
+        }
+    }
+}
+
+/// <summary>
+/// v2.3.0: Auto-Recovery 2.0 の実行結果・診断メトリクス（GUI・パフォーマンスレポート・AI診断ログ出力用）。
+/// </summary>
+public sealed record AutoRecovery2Diagnostics(
+    AutoRecoveryMode Mode,
+    int EvaluatedEntries,
+    int AutoResolvedEntries,
+    int StillPendingEntries,
+    int ManualReviewEntries,
+    int ManualReviewAvoidedCount,
+    int PriorManualReviewReevaluatedCount,
+    int PriorManualReviewResolvedCount,
+    int SameProcessRecoveredCount,
+    int TimedReverifyAttempts,
+    int TimedReverifySuccesses,
+    int CircuitBreakerTrips,
+    long PriorityRecoveryYields,
+    IReadOnlyDictionary<UnknownCauseKind, int> UnknownCauseCounts)
+{
+    public bool HasAnyActivity =>
+        EvaluatedEntries > 0 ||
+        AutoResolvedEntries > 0 ||
+        TimedReverifyAttempts > 0 ||
+        CircuitBreakerTrips > 0 ||
+        ManualReviewAvoidedCount > 0 ||
+        PriorManualReviewReevaluatedCount > 0 ||
+        UnknownCauseCounts.Count > 0;
+}
+
+/// <summary>
+/// v2.3.0: スレッドセーフな Auto-Recovery 2.0 メトリクス集計器。
+/// </summary>
+public sealed class AutoRecovery2MetricsCollector
+{
+    private readonly ConcurrentDictionary<UnknownCauseKind, int> _unknownCounts = new();
+    private int _evaluatedEntries;
+    private int _autoResolvedEntries;
+    private int _stillPendingEntries;
+    private int _manualReviewEntries;
+    private int _manualReviewAvoidedCount;
+    private int _priorManualReviewReevaluatedCount;
+    private int _priorManualReviewResolvedCount;
+    private int _sameProcessRecoveredCount;
+    private int _timedReverifyAttempts;
+    private int _timedReverifySuccesses;
+    private int _circuitBreakerTrips;
+    private long _priorityRecoveryYields;
+
+    public AutoRecoveryMode Mode { get; set; } = AutoRecoveryMode.Standard;
+
+    public void RecordEvaluated() => Interlocked.Increment(ref _evaluatedEntries);
+    public void RecordAutoResolved(bool sameProcess = false, bool fromPriorManualReview = false)
+    {
+        Interlocked.Increment(ref _autoResolvedEntries);
+        if (sameProcess) Interlocked.Increment(ref _sameProcessRecoveredCount);
+        if (fromPriorManualReview) Interlocked.Increment(ref _priorManualReviewResolvedCount);
+    }
+    public void RecordStillPending() => Interlocked.Increment(ref _stillPendingEntries);
+    public void RecordManualReview() => Interlocked.Increment(ref _manualReviewEntries);
+    public void RecordManualReviewAvoided() => Interlocked.Increment(ref _manualReviewAvoidedCount);
+    public void RecordPriorManualReviewReevaluated() => Interlocked.Increment(ref _priorManualReviewReevaluatedCount);
+    public void RecordTimedReverifyAttempt() => Interlocked.Increment(ref _timedReverifyAttempts);
+    public void RecordTimedReverifySuccess() => Interlocked.Increment(ref _timedReverifySuccesses);
+    public void RecordCircuitBreakerTrip() => Interlocked.Increment(ref _circuitBreakerTrips);
+    public void AddPriorityRecoveryYields(long delta) => Interlocked.Add(ref _priorityRecoveryYields, delta);
+
+    public void RecordUnknownCause(UnknownCauseKind cause)
+    {
+        if (cause == UnknownCauseKind.None) return;
+        _unknownCounts.AddOrUpdate(cause, 1, (_, prev) => prev + 1);
+    }
+
+    public AutoRecovery2Diagnostics Snapshot() => new(
+        Mode: Mode,
+        EvaluatedEntries: Volatile.Read(ref _evaluatedEntries),
+        AutoResolvedEntries: Volatile.Read(ref _autoResolvedEntries),
+        StillPendingEntries: Volatile.Read(ref _stillPendingEntries),
+        ManualReviewEntries: Volatile.Read(ref _manualReviewEntries),
+        ManualReviewAvoidedCount: Volatile.Read(ref _manualReviewAvoidedCount),
+        PriorManualReviewReevaluatedCount: Volatile.Read(ref _priorManualReviewReevaluatedCount),
+        PriorManualReviewResolvedCount: Volatile.Read(ref _priorManualReviewResolvedCount),
+        SameProcessRecoveredCount: Volatile.Read(ref _sameProcessRecoveredCount),
+        TimedReverifyAttempts: Volatile.Read(ref _timedReverifyAttempts),
+        TimedReverifySuccesses: Volatile.Read(ref _timedReverifySuccesses),
+        CircuitBreakerTrips: Volatile.Read(ref _circuitBreakerTrips),
+        PriorityRecoveryYields: Interlocked.Read(ref _priorityRecoveryYields),
+        UnknownCauseCounts: new Dictionary<UnknownCauseKind, int>(_unknownCounts));
+}
+
+public sealed record OnDemandAutoRecoverySummary(
+    int CandidatesFound,
+    int AutoResolvedCount,
+    int PriorManualReviewResolvedCount,
+    int StillPendingCount,
+    int ManualReviewCount,
+    AutoRecovery2Diagnostics Diagnostics);

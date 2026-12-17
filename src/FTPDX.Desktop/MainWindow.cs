@@ -1,4 +1,4 @@
-using System;
+﻿﻿using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.Diagnostics;
@@ -24,7 +24,7 @@ namespace FTPDX.Desktop;
 
 public sealed class MainWindow : Window
 {
-    private const string AppVersion = "2.2.0";
+    private const string AppVersion = "2.3.0";
 
     private readonly FtpTransferEngine _engine = new();
     private readonly AppSettings _settings;
@@ -243,6 +243,7 @@ public sealed class MainWindow : Window
     private CheckBox _chkAutoTurbo = null!;
     private CheckBox _chkAutoCompression = null!;
     private CheckBox _chkAutoPipeline = null!;
+    private CheckBox _chkAutoRecoveryStrict = null!;
     private NumericUpDown _nudWorkers = null!;
     private int _lastConfirmedWorkers = TransferConcurrencyPolicy.DefaultWorkers;
     private bool _suppressWorkersWarn = false;
@@ -281,6 +282,9 @@ public sealed class MainWindow : Window
         _engine.EnableDetailedPerformanceLog = _settings.EnableDetailedPerformanceLog;
         _engine.EnableAutoCompression = _settings.EnableAutoCompression;
         _engine.EnableAutoPipeline = _settings.EnableAutoPipeline;
+        _engine.AutoRecoveryMode = _settings.AutoRecoveryMode;
+        _engine.EnableAutoRecoveryCircuitBreaker = _settings.EnableAutoRecoveryCircuitBreaker;
+        _engine.EnableAutoReevaluateManualReview = _settings.EnableAutoReevaluateManualReview;
         _theme = DesktopTheme.FromName(settings.ThemeName);
         _theme.ApplyToApplication();
 
@@ -406,6 +410,7 @@ public sealed class MainWindow : Window
         mCmd.Items.Add(MakeMenuItem("menu.cmd.remote_archive_settings", async () => await OpenRemoteArchiveSettingsAsync()));
         mCmd.Items.Add(MakeMenuItem("menu.cmd.remote_archive_open_trash", async () => await OpenRemoteArchiveTrashFolderAsync()));
         mCmd.Items.Add(MakeMenuItem("menu.cmd.pending_recovery", async () => await OpenPendingRecoveryAsync()));
+        mCmd.Items.Add(MakeMenuItem("menu.cmd.run_auto_recovery", async () => await RunOnDemandAutoRecoveryFromUiAsync()));
         mCmd.Items.Add(new Separator());
         mCmd.Items.Add(MakeMenuItem("menu.cmd.reset_auto_turbo_cap", () =>
         {
@@ -680,6 +685,10 @@ public sealed class MainWindow : Window
         ToolTip.SetTip(_chkAutoPipeline, T("tip.auto_pipeline"));
         settingsWrap.Children.Add(_chkAutoPipeline);
 
+        _chkAutoRecoveryStrict = new CheckBox { Content = T("action.auto_recovery_strict"), IsChecked = _settings.AutoRecoveryMode == AutoRecoveryMode.Strict, Margin = new Thickness(0, 0, 8, 3), VerticalAlignment = VerticalAlignment.Center };
+        ToolTip.SetTip(_chkAutoRecoveryStrict, T("tip.auto_recovery_strict"));
+        settingsWrap.Children.Add(_chkAutoRecoveryStrict);
+
         settingsWrap.Children.Add(new TextBlock { Text = T("action.workers"), VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 4, 3) });
         int initMaxW = TransferConcurrencyPolicy.GetMaxWorkersForProtocol(GetSelectedProtocol());
         int initValW = Math.Clamp(_settings.DefaultWorkers, 1, initMaxW);
@@ -719,6 +728,14 @@ public sealed class MainWindow : Window
             _settings.EnableAutoPipeline = pipeOn;
             _settings.UserExplicitlyConfiguredAutoPipeline = true;
             _engine.EnableAutoPipeline = pipeOn;
+            AppSettingsManager.Save(_settings);
+        };
+        _chkAutoRecoveryStrict.IsCheckedChanged += (_, _) =>
+        {
+            var mode = _chkAutoRecoveryStrict.IsChecked == true ? AutoRecoveryMode.Strict : AutoRecoveryMode.Standard;
+            _settings.AutoRecoveryMode = mode;
+            _settings.UserExplicitlyConfiguredAutoRecoveryMode = true;
+            _engine.AutoRecoveryMode = mode;
             AppSettingsManager.Save(_settings);
         };
         _nudWorkers.ValueChanged += async (_, _) =>
@@ -1437,6 +1454,11 @@ public sealed class MainWindow : Window
         {
             _chkAutoPipeline.Content = T("action.auto_pipeline");
             ToolTip.SetTip(_chkAutoPipeline, T("tip.auto_pipeline"));
+        }
+        if (_chkAutoRecoveryStrict != null)
+        {
+            _chkAutoRecoveryStrict.Content = T("action.auto_recovery_strict");
+            ToolTip.SetTip(_chkAutoRecoveryStrict, T("tip.auto_recovery_strict"));
         }
         if (_nudWorkers != null) ToolTip.SetTip(_nudWorkers, T("tip.workers_dynamic"));
         UpdateTransferSettingsSummary();
@@ -3205,6 +3227,28 @@ public sealed class MainWindow : Window
         UpdateTransferSettingsSummary();
     }
 
+    private async Task RunOnDemandAutoRecoveryFromUiAsync()
+    {
+        if (!_engine.IsConnected)
+        {
+            EnqueueLog("[Auto-Recovery 2.0] サーバーに接続してから実行してください。");
+            return;
+        }
+        try
+        {
+            var summary = await _engine.RunOnDemandAutoRecoveryAsync(
+                reevaluateManualReview: _settings.EnableAutoReevaluateManualReview,
+                log: EnqueueLog,
+                ct: CancellationToken.None);
+            UpdateProgressText(T("status.auto_recovery_done", summary.AutoResolvedCount, summary.StillPendingCount, summary.ManualReviewCount));
+            await LoadRemoteDirectoryAsync(_currentRemotePath);
+        }
+        catch (Exception ex)
+        {
+            EnqueueLog($"[Auto-Recovery 2.0 エラー] {ex.Message}");
+        }
+    }
+
     private async Task OpenPendingRecoveryAsync()
     {
         if (!_engine.IsConfigured || IsAnyOperationBusy) return;
@@ -3979,6 +4023,7 @@ public sealed class MainWindow : Window
         _settings.EnableAutoTurboConcurrency = _chkAutoTurbo?.IsChecked ?? _settings.EnableAutoTurboConcurrency;
         _settings.EnableAutoCompression = _chkAutoCompression?.IsChecked ?? _settings.EnableAutoCompression;
         _settings.EnableAutoPipeline = _chkAutoPipeline?.IsChecked ?? _settings.EnableAutoPipeline;
+        _settings.AutoRecoveryMode = _chkAutoRecoveryStrict?.IsChecked == true ? AutoRecoveryMode.Strict : AutoRecoveryMode.Standard;
         _settings.EnableFolderFilter = _chkFilter.IsChecked == true;
         _settings.LastFilterFolders = (_txtFilter.Text ?? "").Trim();
         _settings.SkipSameSize = _chkSkipSame.IsChecked == true;
