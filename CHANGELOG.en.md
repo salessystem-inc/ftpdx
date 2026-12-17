@@ -1,3 +1,19 @@
+## [2.3.1] - 2026-12-18
+
+### Critical & Important Fixes (All 4 P1 & 8 P2 Review Items Resolved)
+- **P1-01 (Forbid Size-Match-Only TEMP Promotion)**: Removed unverified TEMP-to-MAIN auto-promotion and persisted `UploadJournalEntry.UserCanceled` so user-canceled new uploads are never published automatically.
+- **P1-02 (Forbid Deleting OLD on Unspecified Prior `ManualReviewRequired`)**: Added `ManualReviewReasonCode`; legacy/unverified `ManualReviewRequired` entries never delete `.ftpdxold` by size match alone.
+- **P1-03 (Verify & Replay Pending Schema v6 WAL Before v7 Migration)**: Added `UploadJournalWalRecordV6` and `ApplyLegacyV6WalBeforeMigrationStrictUnlocked` to validate SHA-256 hash chains and replay uncompacted v6 WAL records prior to Schema v7 conversion and save.
+- **P1-04 (Pre-Restore Live Absence Recheck & Size Verification)**: Rechecks `MAIN == NotFound` and `OLD == Exists` immediately before `OLD -> MAIN` rename and verifies restored size against `OriginalSize`.
+- **P2-01 (Integrate Timed Unknown Re-Verification into Final Swap)**: `EnsureMainStillAbsentBeforeFinalSwapAsync` now classifies `Unknown` causes and runs bounded exponential backoff re-verification before escalating.
+- **P2-02 (On-Demand Recovery Before Re-Upload)**: Automatically runs `TryRecoverBlockingEntryForReuploadAsync` when re-uploading a path with a dead pending journal entry.
+- **P2-03 / P2-05 (Live Auto-Turbo Throttling, Circuit Breaker Suppression & Priority Gate)**: Wired `RecoveryCircuitBreaker`, `ApplyCircuitBreakerState`, `SetRecoveryPriorityPaused`, and `RecoveryConnectionPriorityGate` directly into `ExecuteJobsAsync` and recovery probes.
+- **P2-04 (Separated Safe Recovery CancellationToken)**: Added bounded `SafeRecoveryToken` to `TransferCancellationContext` to protect critical restore/cleanup operations from mid-operation user cancellation.
+- **P2-06 (Total Timeout, Schedule & Reconnect Budgets)**: Enforced `TotalRecoveryTimeoutMs`, `PerOperationTimeoutMs`, `MaxReconnectAttempts`, and `NextReverifyAfterUtc` scheduling.
+- **P2-07 (Strict Mode Mutation Approval Gate)**: Required explicit approval before any server-mutating recovery operation in `Strict` mode, wired to WinForms and Avalonia confirmation dialogs.
+- **P2-08 (UI On-Demand Recovery Lifecycle Management)**: Added single-flight busy guard, session-ID check, dedicated `CancellationTokenSource`, and app-closing cancellation in `MainForm.cs` and `MainWindow.cs`.
+- **Real Loopback FTP 528-File E2E Test & Schema v6 WAL Migration Test**: Added real TCP FTP 528-file overwrite + cancel + same-process re-upload + SHA-256 verification and Schema v6 pending WAL replay tests in `AutoRecovery2Tests.cs`.
+
 ## [2.3.0] - 2026-12-18
 
 ### Added & Improved (Auto-Recovery 2.0: Interruption & Re-Upload Stability)

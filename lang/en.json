@@ -708,6 +708,8 @@
     "action.auto_recovery_strict": "Auto-Recovery Strict",
     "tip.auto_recovery_strict": "Runs Auto-Recovery 2.0 in Strict mode. When OFF (default Standard), verified size-match rules and timed re-verification minimize unnecessary manual review entries safely.",
     "menu.cmd.run_auto_recovery": "Run Auto-Recovery 2.0 Now...",
-    "status.auto_recovery_done": "Auto-Recovery 2.0 finished: {0:N0} auto-resolved, {1:N0} pending, {2:N0} manual review"
+    "status.auto_recovery_done": "Auto-Recovery 2.0 finished: {0:N0} auto-resolved, {1:N0} pending, {2:N0} manual review",
+    "recovery.strict_confirm_title": "Auto-Recovery Strict Mode Approval",
+    "recovery.strict_confirm_body": "Strict mode requires explicit approval before modifying files on the server.\n\nOperation: {0}\nTarget: {1}\nDetail: {2}\n\nProceed with this recovery operation?"
   }
 }

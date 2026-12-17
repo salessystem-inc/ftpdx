@@ -708,6 +708,8 @@
     "action.auto_recovery_strict": "Auto-Recovery Strict",
     "tip.auto_recovery_strict": "Auto-Recovery 2.0 を厳格モード(Strict)で実行します。OFF(既定 Standard)時は安全なサイズ整合確認・時間差再検証により不要な手動確認待ちを最小化します。",
     "menu.cmd.run_auto_recovery": "Auto-Recovery 2.0 を今すぐ実行...",
-    "status.auto_recovery_done": "Auto-Recovery 2.0 完了: 自動解決 {0:N0} 件 / 保留 {1:N0} 件 / 手動確認 {2:N0} 件"
+    "status.auto_recovery_done": "Auto-Recovery 2.0 完了: 自動解決 {0:N0} 件 / 保留 {1:N0} 件 / 手動確認 {2:N0} 件",
+    "recovery.strict_confirm_title": "Auto-Recovery Strict モード追加承認",
+    "recovery.strict_confirm_body": "Strict モードのためサーバー変更を伴う復旧操作の承認が必要です。\n\n操作: {0}\n対象: {1}\n内容: {2}\n\nこの操作を実行しますか？"
   }
 }

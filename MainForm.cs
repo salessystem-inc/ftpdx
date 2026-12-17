@@ -15,7 +15,7 @@ namespace FTPDX;
 
 public class MainForm : Form
 {
-    private const string AppVersion = "v2.3.0";
+    private const string AppVersion = "v2.3.1";
 
     private readonly FtpTransferEngine _engine = new();
     private CancellationTokenSource? _transferCts;
@@ -36,6 +36,7 @@ public class MainForm : Form
     private List<FailedTransferItem> _failedItems = new();
     private bool _isTransferring;
     private bool _isRecoveryOperationRunning;
+    private CancellationTokenSource? _onDemandRecoveryCts;
     private bool _isRemoteMutationRunning;
     private bool _remoteListValid;
     private string _remoteLoadedSessionId = "";
@@ -3603,6 +3604,7 @@ public class MainForm : Form
             _engine.ConnectionStateChanged -= UpdateConnectionBadge;
             SaveAppSettings();
             try { _transferCts?.Cancel(); } catch { }
+            try { _onDemandRecoveryCts?.Cancel(); } catch { }
             try { _remoteMutationCts?.Cancel(); } catch { }
             _uiTimer.Stop();
             try
@@ -6043,23 +6045,79 @@ public class MainForm : Form
     // --- P1-04 / P2-06 / P2-07 / P2-12: 候補ファイル単位の復旧保留確認・解決ダイアログ ---
     private async Task RunOnDemandAutoRecoveryFromUiAsync()
     {
-        if (!_engine.IsConnected)
+        if (!_engine.IsConnected || !_engine.IsConfigured)
         {
             EnqueueLog("[Auto-Recovery 2.0] サーバーに接続してから実行してください。");
             return;
         }
+        // P2-08: 通常転送・接続中・リモート変更中・復旧実行中の二重起動を厳格防止
+        if (_isTransferring || _isConnecting || _isRecoveryOperationRunning || _isRemoteMutationRunning)
+        {
+            EnqueueLog("[Auto-Recovery 2.0] 他の転送または復旧処理が実行中のためスキップしました。");
+            return;
+        }
+
+        string boundSessionId = _engine.ActiveSessionId;
+        var cts = new CancellationTokenSource();
+        _onDemandRecoveryCts = cts;
+        _isRecoveryOperationRunning = true;
+        UpdateActionButtons();
         try
         {
+            // P2-07: Strict モード時はサーバー変更（削除・リネーム）直前に追加承認ダイアログを表示
+            Func<StrictRecoveryMutationRequest, CancellationToken, Task<bool>>? strictConfirm =
+                _engine.AutoRecoveryMode == AutoRecoveryMode.Strict
+                    ? (req, tok) =>
+                    {
+                        if (tok.IsCancellationRequested || IsDisposed || !string.Equals(_engine.ActiveSessionId, boundSessionId, StringComparison.Ordinal))
+                            return Task.FromResult(false);
+                        var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                        BeginInvoke(new Action(() =>
+                        {
+                            if (IsDisposed || tok.IsCancellationRequested || !string.Equals(_engine.ActiveSessionId, boundSessionId, StringComparison.Ordinal))
+                            {
+                                tcs.TrySetResult(false);
+                                return;
+                            }
+                            var dr = MessageBox.Show(
+                                this,
+                                T("recovery.strict_confirm_body", req.OperationKind, req.TargetPath, req.Summary),
+                                T("recovery.strict_confirm_title"),
+                                MessageBoxButtons.YesNo,
+                                MessageBoxIcon.Warning,
+                                MessageBoxDefaultButton.Button2);
+                            tcs.TrySetResult(dr == DialogResult.Yes);
+                        }));
+                        return tcs.Task;
+                    }
+                    : null;
+
             var summary = await _engine.RunOnDemandAutoRecoveryAsync(
                 reevaluateManualReview: _settings.EnableAutoReevaluateManualReview,
                 log: EnqueueLog,
-                ct: CancellationToken.None);
-            _lblStatus.Text = T("status.auto_recovery_done", summary.AutoResolvedCount, summary.StillPendingCount, summary.ManualReviewCount);
-            await LoadRemoteDirectoryAsync(_currentRemotePath);
+                ct: cts.Token,
+                confirmStrictServerMutationAsync: strictConfirm);
+
+            if (!IsDisposed && string.Equals(_engine.ActiveSessionId, boundSessionId, StringComparison.Ordinal))
+            {
+                _lblStatus.Text = T("status.auto_recovery_done", summary.AutoResolvedCount, summary.StillPendingCount, summary.ManualReviewCount);
+                await LoadRemoteDirectoryAsync(_currentRemotePath);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            EnqueueLog("[Auto-Recovery 2.0] オンデマンド自動復旧がキャンセルされました。");
         }
         catch (Exception ex)
         {
             EnqueueLog($"[Auto-Recovery 2.0 エラー] {ex.Message}");
+        }
+        finally
+        {
+            _isRecoveryOperationRunning = false;
+            if (ReferenceEquals(_onDemandRecoveryCts, cts)) _onDemandRecoveryCts = null;
+            try { cts.Dispose(); } catch { }
+            if (!IsDisposed) UpdateActionButtons();
         }
     }
 

@@ -326,6 +326,8 @@ public sealed class UploadJournalEntry
     public int ReverifyAttemptCount { get; set; }
     public string NextReverifyAfterUtc { get; set; } = "";
     public AutoRecoveryMode LastRecoveryMode { get; set; } = AutoRecoveryMode.Standard;
+    public bool UserCanceled { get; set; }
+    public ManualReviewReasonCode ManualReviewReasonCode { get; set; } = ManualReviewReasonCode.None;
 
     [JsonIgnore]
     public bool LocalBackupRequired
@@ -347,6 +349,21 @@ internal sealed class UploadJournalWalRecord
     public string Op { get; set; } = "U"; // "U" = Upsert/Register, "D" = Remove
     public string Id { get; set; } = "";
     public UploadJournalEntry? Entry { get; set; }
+    public string PrevH { get; set; } = "";
+    public string H { get; set; } = "";
+}
+
+/// <summary>
+/// v2.3.1 (P1-03): SchemaVersion=6 (v1.9.0〜v2.2.0) の未反映 WAL レコードを正確な旧 DTO (UploadJournalEntryV6) で
+/// SHA-256 ハッシュチェーン検証・再生してから SchemaVersion=7 へ無損失移行するための固定 WAL レコード。
+/// </summary>
+internal sealed class UploadJournalWalRecordV6
+{
+    public long G { get; set; }
+    public long Seq { get; set; }
+    public string Op { get; set; } = "U";
+    public string Id { get; set; } = "";
+    public UploadJournalEntryV6? Entry { get; set; }
     public string PrevH { get; set; } = "";
     public string H { get; set; } = "";
 }
@@ -1831,7 +1848,11 @@ internal static class UploadRecoveryJournal
         LastUnknownCause = UnknownCauseKind.None,
         ReverifyAttemptCount = 0,
         NextReverifyAfterUtc = "",
-        LastRecoveryMode = AutoRecoveryMode.Standard
+        LastRecoveryMode = AutoRecoveryMode.Standard,
+        UserCanceled = false,
+        ManualReviewReasonCode = old.State == UploadJournalState.ManualReviewRequired
+            ? ManualReviewReasonCode.UnspecifiedLegacy
+            : ManualReviewReasonCode.None
     };
 
     private static UploadJournalEntry ConvertV5ToCurrent(UploadJournalEntryV5 old) => new()
@@ -2007,6 +2028,8 @@ internal static class UploadRecoveryJournal
                             return JournalParseKind.Invalid;
                         if (!Enum.IsDefined(typeof(AutoRecoveryMode), e.LastRecoveryMode))
                             return JournalParseKind.Invalid;
+                        if (!Enum.IsDefined(typeof(ManualReviewReasonCode), e.ManualReviewReasonCode))
+                            return JournalParseKind.Invalid;
                     }
 
                     string expectedHash = ComputeEntriesSha256(parsedEntries);
@@ -2060,6 +2083,10 @@ internal static class UploadRecoveryJournal
                         string hV6 = ComputeEntriesSha256(v6Entries);
                         if (string.Equals(storedHash, hV6, StringComparison.OrdinalIgnoreCase))
                         {
+                            // v2.3.1 (P1-03): SchemaVersion=6 -> 7 移行時、未反映の旧版 WAL (recovery_journal.wal) が
+                            // 存在すれば必ずハッシュチェーン検証・再生してから SchemaVersion=7 へ変換・永続保存する。
+                            // WAL が破損・改ざん・世代不整合の場合は安全停止し、旧 WAL を無検証で削除しない。
+                            ApplyLegacyV6WalBeforeMigrationStrictUnlocked(v6Entries, gen);
                             var migrated = v6Entries.Select(ConvertV6ToCurrent).ToList();
                             foreach (var e in migrated)
                             {
@@ -2382,7 +2409,7 @@ internal static class UploadRecoveryJournal
                     SafeUploadOutcome.RecoveryRequired,
                     $"旧スキーマ復旧ジャーナルの世代番号({primaryDoc.Generation})が最新記録({expectedMinGen.Value})より古いため、巻き戻りを検知して安全停止しました。");
             }
-            SaveDocumentStrictUnlocked(primaryDoc);
+            SaveDocumentStrictUnlocked(primaryDoc, forceCompactWal: true);
             return primaryDoc;
         }
 
@@ -2417,6 +2444,140 @@ internal static class UploadRecoveryJournal
     /// v1.9.0: recovery_journal.wal が存在する場合、SHA-256 ハッシュチェーンと世代・連番を厳格検証したうえで
     /// primaryDoc.Entries へ順番に再生適用する。旧世代残骸は安全清掃し、改ざん・破損は安全停止する。
     /// </summary>
+    /// <summary>
+    /// v2.3.1 (P1-03): SchemaVersion=6 (v1.9.0〜v2.2.0) のベース JSON に紐づく未反映 WAL を
+    /// UploadJournalEntryV6 形式で SHA-256 ハッシュチェーン検証・再生する。
+    /// 検証に失敗した場合は安全停止し、旧 WAL を削除しない。
+    /// </summary>
+    private static void ApplyLegacyV6WalBeforeMigrationStrictUnlocked(List<UploadJournalEntryV6> v6Entries, long baseGeneration)
+    {
+        string wp = WalPath;
+        if (!PathExistsOrThrowIfInaccessible(wp))
+        {
+            return;
+        }
+
+        string[] lines;
+        try
+        {
+            lines = File.ReadAllLines(wp, new UTF8Encoding(false));
+        }
+        catch (Exception ex)
+        {
+            throw new NonRetryableTransferException(
+                SafeUploadOutcome.RecoveryRequired,
+                $"旧スキーマ移行前の復旧ジャーナルWAL({wp})の読み込みに失敗したため安全停止しました: {ex.Message}",
+                ex);
+        }
+
+        long expectedSeq = 1;
+        string expectedPrevH = ComputeWalGenesisHash(baseGeneration);
+        bool sawOlderGenOnly = false;
+        bool sawCurrentGen = false;
+
+        foreach (string rawLine in lines)
+        {
+            if (string.IsNullOrWhiteSpace(rawLine)) continue;
+            UploadJournalWalRecordV6? rec;
+            try
+            {
+                rec = JsonSerializer.Deserialize<UploadJournalWalRecordV6>(rawLine, WalJsonOpts);
+            }
+            catch (Exception ex)
+            {
+                string corruptWal = $"{wp}.corrupt.{DateTime.Now:yyyyMMddHHmmss}";
+                try { File.Copy(wp, corruptWal, overwrite: true); } catch { }
+                throw new NonRetryableTransferException(
+                    SafeUploadOutcome.RecoveryRequired,
+                    $"旧スキーマ移行前の復旧ジャーナルWAL({wp})が破損しているため安全停止しました。\n退避先: {corruptWal}",
+                    ex);
+            }
+
+            if (rec == null || string.IsNullOrWhiteSpace(rec.Id) || string.IsNullOrWhiteSpace(rec.H))
+            {
+                string corruptWal = $"{wp}.corrupt.{DateTime.Now:yyyyMMddHHmmss}";
+                try { File.Copy(wp, corruptWal, overwrite: true); } catch { }
+                throw new NonRetryableTransferException(
+                    SafeUploadOutcome.RecoveryRequired,
+                    $"旧スキーマ移行前の復旧ジャーナルWAL({wp})に不正なレコードが含まれているため安全停止しました。\n退避先: {corruptWal}");
+            }
+
+            if (rec.G < baseGeneration)
+            {
+                if (sawCurrentGen)
+                {
+                    throw new NonRetryableTransferException(
+                        SafeUploadOutcome.RecoveryRequired,
+                        $"旧スキーマ移行前の復旧ジャーナルWAL({wp})に世代混在が検出されたため安全停止しました。");
+                }
+                sawOlderGenOnly = true;
+                continue;
+            }
+            if (rec.G > baseGeneration)
+            {
+                throw new NonRetryableTransferException(
+                    SafeUploadOutcome.RecoveryRequired,
+                    $"旧スキーマ移行前の復旧ジャーナルWAL({wp})の世代({rec.G})がベース世代({baseGeneration})より新しいため、ベース巻き戻りの可能性を検知して安全停止しました。");
+            }
+            if (sawOlderGenOnly)
+            {
+                throw new NonRetryableTransferException(
+                    SafeUploadOutcome.RecoveryRequired,
+                    $"旧スキーマ移行前の復旧ジャーナルWAL({wp})に旧世代と現世代の混在が検出されたため安全停止しました。");
+            }
+
+            sawCurrentGen = true;
+            if (rec.Entry != null)
+            {
+                if (!Enum.IsDefined(typeof(UploadJournalState), rec.Entry.State) ||
+                    !Enum.IsDefined(typeof(LocalBackupRequirement), rec.Entry.LocalBackupRequirement))
+                {
+                    throw new NonRetryableTransferException(
+                        SafeUploadOutcome.RecoveryRequired,
+                        $"旧スキーマ移行前の復旧ジャーナルWAL({wp})に不正な状態値が含まれているため安全停止しました。");
+                }
+                rec.Entry.StagedCurrentMainHistory ??= new List<string>();
+                rec.Entry.LocalBackupPath ??= "";
+                rec.Entry.LocalBackupSha256 ??= "";
+                rec.Entry.LocalBackupSnapshotDir ??= "";
+                rec.Entry.LocalBackupManifestPath ??= "";
+            }
+
+            string entryJson = rec.Entry != null ? JsonSerializer.Serialize(rec.Entry, WalJsonOpts) : "";
+            string computedH = ComputeWalRecordHashFromEntryJson(rec.PrevH, rec.G, rec.Seq, rec.Op, rec.Id, entryJson);
+            if (rec.Seq != expectedSeq ||
+                !string.Equals(rec.PrevH, expectedPrevH, StringComparison.OrdinalIgnoreCase) ||
+                !string.Equals(rec.H, computedH, StringComparison.OrdinalIgnoreCase))
+            {
+                string corruptWal = $"{wp}.corrupt.{DateTime.Now:yyyyMMddHHmmss}";
+                try { File.Copy(wp, corruptWal, overwrite: true); } catch { }
+                throw new NonRetryableTransferException(
+                    SafeUploadOutcome.RecoveryRequired,
+                    $"旧スキーマ移行前の復旧ジャーナルWAL({wp})のハッシュチェーンまたは連番不整合を検知したため安全停止しました。\n退避先: {corruptWal}");
+            }
+
+            if (string.Equals(rec.Op, "D", StringComparison.Ordinal))
+            {
+                v6Entries.RemoveAll(x => string.Equals(x.Id, rec.Id, StringComparison.Ordinal));
+            }
+            else if (string.Equals(rec.Op, "U", StringComparison.Ordinal) && rec.Entry != null)
+            {
+                int idx = v6Entries.FindIndex(x => string.Equals(x.Id, rec.Id, StringComparison.Ordinal));
+                if (idx >= 0) v6Entries[idx] = rec.Entry;
+                else v6Entries.Add(rec.Entry);
+            }
+            else
+            {
+                throw new NonRetryableTransferException(
+                    SafeUploadOutcome.RecoveryRequired,
+                    $"旧スキーマ移行前の復旧ジャーナルWAL({wp})に未知の操作種別({rec.Op})が検出されたため安全停止しました。");
+            }
+
+            expectedPrevH = rec.H;
+            expectedSeq++;
+        }
+    }
+
     private static void ApplyWalIfPresentStrictUnlocked(UploadJournalDocument primaryDoc)
     {
         string wp = WalPath;

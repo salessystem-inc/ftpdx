@@ -24,7 +24,7 @@ namespace FTPDX.Desktop;
 
 public sealed class MainWindow : Window
 {
-    private const string AppVersion = "2.3.0";
+    private const string AppVersion = "2.3.1";
 
     private readonly FtpTransferEngine _engine = new();
     private readonly AppSettings _settings;
@@ -52,6 +52,7 @@ public sealed class MainWindow : Window
     private bool _isTransferring;
     private bool _isRemoteMutationRunning;
     private bool _isRecoveryOperationRunning;
+    private CancellationTokenSource? _onDemandRecoveryCts;
     private bool _suppressBookmarkSelect;
     private bool _suppressLanguageSelect;
     private bool _suppressItemCheckEvents;
@@ -3229,23 +3230,72 @@ public sealed class MainWindow : Window
 
     private async Task RunOnDemandAutoRecoveryFromUiAsync()
     {
-        if (!_engine.IsConnected)
+        if (!_engine.IsConnected || !_engine.IsConfigured)
         {
             EnqueueLog("[Auto-Recovery 2.0] サーバーに接続してから実行してください。");
             return;
         }
+        // P2-08: 通常転送・接続中・リモート変更中・復旧実行中の二重起動を厳格防止
+        if (IsAnyOperationBusy)
+        {
+            EnqueueLog("[Auto-Recovery 2.0] 他の転送または復旧処理が実行中のためスキップしました。");
+            return;
+        }
+
+        string boundSessionId = _engine.ActiveSessionId;
+        var cts = new CancellationTokenSource();
+        _onDemandRecoveryCts = cts;
+        _isRecoveryOperationRunning = true;
+        UpdateActionButtons();
         try
         {
+            // P2-07: Strict モード時はサーバー変更直前に追加承認ダイアログを表示
+            Func<StrictRecoveryMutationRequest, CancellationToken, Task<bool>>? strictConfirm =
+                _engine.AutoRecoveryMode == AutoRecoveryMode.Strict
+                    ? async (req, tok) =>
+                    {
+                        if (tok.IsCancellationRequested || !string.Equals(_engine.ActiveSessionId, boundSessionId, StringComparison.Ordinal))
+                            return false;
+                        return await Dispatcher.UIThread.InvokeAsync(async () =>
+                        {
+                            if (tok.IsCancellationRequested || !string.Equals(_engine.ActiveSessionId, boundSessionId, StringComparison.Ordinal))
+                                return false;
+                            return await DesktopDialogs.ShowConfirmAsync(
+                                this,
+                                T("recovery.strict_confirm_title"),
+                                T("recovery.strict_confirm_body", req.OperationKind, req.TargetPath, req.Summary),
+                                _theme,
+                                dangerAccent: true);
+                        });
+                    }
+                    : null;
+
             var summary = await _engine.RunOnDemandAutoRecoveryAsync(
                 reevaluateManualReview: _settings.EnableAutoReevaluateManualReview,
                 log: EnqueueLog,
-                ct: CancellationToken.None);
-            UpdateProgressText(T("status.auto_recovery_done", summary.AutoResolvedCount, summary.StillPendingCount, summary.ManualReviewCount));
-            await LoadRemoteDirectoryAsync(_currentRemotePath);
+                ct: cts.Token,
+                confirmStrictServerMutationAsync: strictConfirm);
+
+            if (string.Equals(_engine.ActiveSessionId, boundSessionId, StringComparison.Ordinal))
+            {
+                UpdateProgressText(T("status.auto_recovery_done", summary.AutoResolvedCount, summary.StillPendingCount, summary.ManualReviewCount));
+                await LoadRemoteDirectoryAsync(_currentRemotePath);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            EnqueueLog("[Auto-Recovery 2.0] オンデマンド自動復旧がキャンセルされました。");
         }
         catch (Exception ex)
         {
             EnqueueLog($"[Auto-Recovery 2.0 エラー] {ex.Message}");
+        }
+        finally
+        {
+            _isRecoveryOperationRunning = false;
+            if (ReferenceEquals(_onDemandRecoveryCts, cts)) _onDemandRecoveryCts = null;
+            try { cts.Dispose(); } catch { }
+            UpdateActionButtons();
         }
     }
 
@@ -4002,6 +4052,7 @@ public sealed class MainWindow : Window
         // P2-12 (v1.1.2): リモート削除・改名・作成や復旧操作の実行中は結果確定まで終了を保留する
         if (_isRemoteMutationRunning || _isRecoveryOperationRunning)
         {
+            try { _onDemandRecoveryCts?.Cancel(); } catch { }
             e.Cancel = true;
             await DesktopDialogs.ShowMessageAsync(this, "FTPDX", T("recovery.busy_close_blocked"), _theme, isError: true);
             return;

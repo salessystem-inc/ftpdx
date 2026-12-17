@@ -1,3 +1,19 @@
+## [2.3.1] - 2026-12-18
+
+### 重要修正（v2.3.0 レビュー指摘 P1 4件・P2 8件の完全修正）
+- **P1-01（サイズ一致だけの TEMP 自動昇格を禁止）**: `RecoverSinglePendingUploadCoreV2Async` で本ファイル不在・一時ファイル残存時にサイズ一致のみで正式ファイルへ昇格する経路を廃止。ユーザーキャンセルを `UploadJournalEntry.UserCanceled` へ永続記録し、意図的に中断された未公開新規ファイルが次回接続時に誤公開されないよう保護。
+- **P1-02（過去 `ManualReviewRequired` のサイズ一致のみによる OLD 削除を禁止）**: `ManualReviewReasonCode` を導入し、旧版由来（`UnspecifiedLegacy`）や理由不明・切替未確定状態の旧退避ファイル削除を厳格禁止。
+- **P1-03（Schema 6 → 7 移行時の未反映 WAL 保護・再生）**: `UploadJournalWalRecordV6` と `ApplyLegacyV6WalBeforeMigrationStrictUnlocked` を実装し、旧版 v1.9.0〜v2.2.0 からのアップデート時に未反映 `recovery_journal.wal` の SHA-256 ハッシュチェーン検証・再生を完了してから Schema 7 へ無損失移行保存するよう修正。
+- **P1-04（復元リネーム直前の最新不在再確認と復元後サイズ整合）**: `OLD -> MAIN` 復元直前に最新の `MAIN` 不在・`OLD` 存在を再検証し、第三者作成ファイルの上書きを防止。復元後も `OriginalSize` 整合を検証。
+- **P2-01（`EnsureMainStillAbsentBeforeFinalSwapAsync` の Unknown 再検証統合）**: 通常アップロードの最終切替直前に `Unknown` が発生した場合、Auto-Recovery 2.0 の 16 分類＋制限時間付き指数バックオフ再検証を実行し、`NotFound` 確定時は安全に切替継続。
+- **P2-02（再アップロード時のオンデマンド自動復旧統合）**: 同一パスに既存復旧保留がある場合の再アップロードで `TryRecoverBlockingEntryForReuploadAsync` を先行実行し、安全復旧成功後に通常アップロードへ自動移行。
+- **P2-03 / P2-05（Auto-Turbo 並列減速・Circuit Breaker 実抑止・接続優先ゲートの実転送統合）**: `ExecuteJobsAsync` へサイト別 `RecoveryCircuitBreaker`・`ApplyCircuitBreakerState`・`SetRecoveryPriorityPaused`・`RecoveryConnectionPriorityGate` を統合し、Open 状態時は新規通信要求を実際に抑止・自動減速。
+- **P2-04（安全な CancellationToken 分離の適用）**: `TransferCancellationContext` に `SafeRecoveryToken` を追加し、ユーザーキャンセル直後のクリティカル復元・保護区間と通常待機を分離。
+- **P2-06（総制限時間・再確認予定時刻・再接続上限の強制管理）**: `TotalRecoveryTimeoutMs`・`PerOperationTimeoutMs`・`MaxReconnectAttempts`・`NextReverifyAfterUtc` によるスケジュール制御を実装。
+- **P2-07（Strict モードのサーバー変更追加承認）**: `AutoRecoveryMode.Strict` では削除・リネーム等のサーバー変更直前に承認コールバックを必須とし、WinForms / Avalonia 双方の GUI へ確認ダイアログを接続。
+- **P2-08（GUI オンデマンド復旧のライフサイクル管理）**: `MainForm.cs`・`MainWindow.cs` に二重起動防止・転送排他・セッション ID 一致確認・専用 `CancellationTokenSource`・アプリ終了時キャンセル連携を実装。
+- **実ループバック FTP 528 ファイル統合テスト＋Schema 6 未反映 WAL 移行テスト追加**: `AutoRecovery2Tests.cs` に実 TCP FTP サーバー上での 528 ファイル上書き転送・途中キャンセル・同一プロセス再アップロード・全件 SHA-256 検証テストおよび Schema 6 + 未反映 WAL 移行テストを追加。
+
 ## [2.3.0] - 2026-12-18
 
 ### 追加・改善（Auto-Recovery 2.0：中断・再アップロード安定性の抜本強化）
