@@ -1,3 +1,16 @@
+## [v2.2.0] - 2026-12-17 (Auto-Pipeline Next-Generation Parallel Transfer Engine + v2.1.0 Review Fixes for P2-01, P2-02 & P3-01)
+
+### Fixed (All v2.1.0 Review Findings Resolved First)
+- **[P2-01] Exact cumulative wire FTP command/reply telemetry (`RemoteStorageClients.cs`, `TransferPerformanceMonitor.cs`, `FtpTransferEngine.cs`)**: Replaced FluentFTP's 5-item `LastReplies` ring buffer sampling with an `IFtpLogger` implementation (`FtpWireTelemetryLogger`) attached to `InnerClient.Logger`, accurately counting all sent commands (`WireFtpCommandCount`) and received replies (`WireFtpReplyCount`, split into success / 4xx transient / 5xx permanent) without truncation.
+- **[P2-02] Granular Auto-Command outcome breakdown (`RemoteStorageClients.cs`, `FtpTransferEngine.cs`, `TransferPerformanceMonitor.cs`)**: Added `AutoCommandEventKind` tracking `NoCheckAttempts`, `NoCheckSucceeded`, `NoCheckFallbacks`, `RawMlstAttempts`, `RawMlstSucceeded`, `RawMlstNotFound`, `RawMlstFallbacks`, and `RawMlstFailed` (JSON: `autoCommandBreakdown`).
+- **[P3-01] Immediate WAL 3.0 scratch buffer trimming (`UploadRecoveryJournal.cs`)**: Added `TrimOversizedWalScratchBuffersUnlocked()` inside `finally` of `TryAppendWalMutationUnlocked()` to immediately release buffers exceeding 64 KB after large record writes.
+
+### Added (Auto-Pipeline — 100% Preservation of Atomic Swap, Backups & Crash Recovery)
+- **[Auto-Pipeline Core Engine] (`src/FTPDX.Core/AutoPipelineEngine.cs`, `FtpTransferEngine.cs`)**: Implemented 6-stage `AutoPipelineCoordinator`, `AutoPipelineSafetyBarrier`, `BoundedPipelineJobQueue<TJob>` (Bounded Channel + Backpressure + session isolation + key deduplication + safe fallback drain), `SingleFlightDirectoryPreparer` (deduplicated parent-before-child MKD with failed-subtree isolation and S3 skip), and deterministic `AutoPipelinePolicy` (default ON with safe fallback).
+- **[20 Auto-Pipeline Diagnostics] (`TransferPerformanceMonitor.cs`, `AutoPipelineEngine.cs`)**: Added `AutoPipelineDiagnostics` separating wall-clock vs accumulated durations and emitting `null` / `未計測` for unmeasured metrics in text and JSON (`autoPipeline`).
+- **[GUI, Settings v7, Localization & Design Docs]**: Added `EnableAutoPipeline` (default ON) to `AppSettings` v7, WinForms (`MainForm.cs`), Avalonia (`MainWindow.cs`), JA/EN dictionaries, indeterminate discovering-and-transferring progress state, and `docs/05_AUTO_PIPELINE_DESIGN.md` + `docs/en/05_AUTO_PIPELINE_DESIGN.md`.
+- **[Tests]** Added 14 deterministic `[Fact]` tests including real loopback TCP FTP server tests for >5 wire command/reply counting and Auto-Pipeline ON vs OFF identical SHA-256 E2E parity (809 total cases: 772 Core on 3 OSes + 37 Windows).
+
 ## [v2.1.0] - 2026-12-17 (Auto-Command & Auto-Journal WAL 3.0 Major Release: Safe Pre-STOR Redundant FileExists Elimination via FtpRemoteExists.NoCheck for Fresh Temp Files, Lightweight Direct Raw MLST with size= Parsing, Wire FTP Reply Telemetry, and Zero-Allocation Reusable-Buffer WAL 3.0 with Adaptive Compaction)
 
 ### Auto-Command & Auto-Journal (WAL 3.0) — Per-File Overhead Reduction (100% Preservation of Atomic Swap, Existing-File Protection & Crash Recovery)

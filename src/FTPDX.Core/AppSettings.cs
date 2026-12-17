@@ -8,7 +8,7 @@ namespace FTPDX;
 
 public class AppSettings
 {
-    public const int CurrentSettingsVersion = 6;
+    public const int CurrentSettingsVersion = 7;
 
     public int SettingsVersion { get; set; } = CurrentSettingsVersion;
     public string ThemeName { get; set; } = "Light";
@@ -29,6 +29,10 @@ public class AppSettings
     public bool EnableAutoCompression { get; set; } = true;
     // v1.7.0: ユーザーが明示的に Auto-Compression の ON/OFF を選択したかを記録するフラグ
     public bool UserExplicitlyConfiguredAutoCompression { get; set; } = false;
+    // v2.2.0: Auto-Pipeline（転送処理の自動並行化）— 既定 ON（安全条件を満たさない場合は従来方式へ自動切替）
+    public bool EnableAutoPipeline { get; set; } = true;
+    // v2.2.0: ユーザーが明示的に Auto-Pipeline の ON/OFF を選択したかを記録するフラグ
+    public bool UserExplicitlyConfiguredAutoPipeline { get; set; } = false;
     public bool SkipSameSize { get; set; } = true;
     public bool AlwaysOverwriteOnUpload { get; set; } = false;
     public bool EnableUploadBackup { get; set; } = false;
@@ -93,6 +97,7 @@ public static class AppSettingsManager
         bool hasExplicitAutoTurbo = false;
         bool hasExplicitUserAutoTurboFlag = false;
         bool hasExplicitAutoCompression = false;
+        bool hasExplicitAutoPipeline = false;
         bool hasExplicitSettingsVersion = false;
         try
         {
@@ -107,6 +112,8 @@ public static class AppSettingsManager
                         hasExplicitUserAutoTurboFlag = true;
                     if (string.Equals(prop.Name, nameof(AppSettings.EnableAutoCompression), StringComparison.OrdinalIgnoreCase))
                         hasExplicitAutoCompression = true;
+                    if (string.Equals(prop.Name, nameof(AppSettings.EnableAutoPipeline), StringComparison.OrdinalIgnoreCase))
+                        hasExplicitAutoPipeline = true;
                     if (string.Equals(prop.Name, nameof(AppSettings.SettingsVersion), StringComparison.OrdinalIgnoreCase))
                         hasExplicitSettingsVersion = true;
                 }
@@ -158,6 +165,13 @@ public static class AppSettingsManager
         if (!hasExplicitAutoCompression && !loaded.UserExplicitlyConfiguredAutoCompression && (!hasExplicitSettingsVersion || loaded.SettingsVersion < 6))
         {
             loaded.EnableAutoCompression = true;
+        }
+
+        // v2.2.0: 既存バージョン (SettingsVersion < 7 かつ EnableAutoPipeline 未記載) からのアップデート時は既定 ON とする。
+        // ユーザーが明示的に OFF へ設定した場合は再起動・アップデート後も OFF を確実に保持する。
+        if (!hasExplicitAutoPipeline && !loaded.UserExplicitlyConfiguredAutoPipeline && (!hasExplicitSettingsVersion || loaded.SettingsVersion < 7))
+        {
+            loaded.EnableAutoPipeline = true;
         }
 
         loaded.SettingsVersion = AppSettings.CurrentSettingsVersion;

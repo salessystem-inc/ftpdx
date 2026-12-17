@@ -732,6 +732,9 @@ public static class LocalizationManager
         ["perf.backup_perf"] = "事前バックアップ性能",
         ["action.auto_compression"] = "Auto-Compression",
         ["tip.auto_compression"] = "対応するサーバーとの通信時にデータを自動圧縮し、通信量の削減と転送速度の向上を図ります。サーバーやローカルPCに保存されるファイルの内容・形式は変更されません。圧縮に対応していない場合や、圧縮による速度向上が見込めない場合は通常の転送を行います。",
+        ["action.auto_pipeline"] = "Auto-Pipeline",
+        ["tip.auto_pipeline"] = "ファイルの探索・転送準備・転送処理を効率よく並行実行し、大量ファイルの転送時間を短縮します。既存ファイルの保護やバックアップなどの安全機能は維持されます。",
+        ["status.pipeline_discovering_progress"] = "探索・転送中: {0:N0}件完了 (スキップ:{1:N0}, 失敗:{2:N0}, {3}) {4}",
         ["perf.opt_changes"] = "並列変更回数",
         ["ui.failed_badge_alert"] = "⚠ 失敗: {0:N0} 件",
         ["ui.unsaved_protection_tip"] = "環境・保護設定に未保存の変更があります。「保存」でブックマークへ保存してください。",
@@ -1434,6 +1437,9 @@ public static class LocalizationManager
         ["perf.backup_perf"] = "Pre-Upload Backup Performance",
         ["action.auto_compression"] = "Auto-Compression",
         ["tip.auto_compression"] = "Automatically compresses data during transfers with compatible servers to reduce network traffic and improve transfer performance. The content and format of files stored on the server or local computer remain unchanged. Standard transfers are used when compression is unsupported or is not expected to improve performance.",
+        ["action.auto_pipeline"] = "Auto-Pipeline",
+        ["tip.auto_pipeline"] = "Runs file discovery, transfer preparation, and transfer workers in parallel safely to reduce transfer time for large batches while preserving existing-file protection, backups, and crash recovery.",
+        ["status.pipeline_discovering_progress"] = "Discovering & Transferring: {0:N0} done (Skipped:{1:N0}, Failed:{2:N0}, {3}) {4}",
         ["perf.opt_changes"] = "Concurrency Changes",
         ["ui.failed_badge_alert"] = "⚠ Failed: {0:N0}",
         ["ui.unsaved_protection_tip"] = "Site Env/Protection settings have unsaved changes. Click Save to persist to the bookmark.",
@@ -1728,7 +1734,7 @@ public static class LocalizationManager
             Code = "xx-XX",
             Name = "Your Language Name",
             Author = "Your Name",
-            Version = "2.1.0",
+            Version = "2.2.0",
             Strings = new Dictionary<string, string>(baseDict, StringComparer.Ordinal)
         };
 

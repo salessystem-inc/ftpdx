@@ -226,6 +226,21 @@ public enum UploadSubPhaseOutcome
 }
 
 /// <summary>
+/// v2.2.0 (P2-02): Auto-Command 最適化の試行・成功・不在・フォールバック・失敗の厳密区分。
+/// </summary>
+public enum AutoCommandEventKind
+{
+    NoCheckAttempt,
+    NoCheckSucceeded,
+    NoCheckFallback,
+    RawMlstAttempt,
+    RawMlstSucceeded,
+    RawMlstNotFound,
+    RawMlstFallback,
+    RawMlstFailed
+}
+
+/// <summary>
 /// v2.0.2 (P2-03): アップロード詳細サブフェーズ別の累積時間および成功／失敗／キャンセル回数。
 /// </summary>
 public sealed record UploadSubPhaseStat(
@@ -270,7 +285,19 @@ public sealed record TransferDetailedDiagnostics(
     TimeSpan? TempCleanupDuration = null,
     int WireFtpReplyCount = 0,
     int AutoCommandNoCheckUploads = 0,
-    int AutoCommandRawMlstHits = 0)
+    int AutoCommandRawMlstHits = 0,
+    int WireFtpCommandCount = 0,
+    int WireFtpSuccessReplyCount = 0,
+    int WireFtpTransientErrorReplyCount = 0,
+    int WireFtpPermanentErrorReplyCount = 0,
+    int NoCheckAttempts = 0,
+    int NoCheckSucceeded = 0,
+    int NoCheckFallbacks = 0,
+    int RawMlstAttempts = 0,
+    int RawMlstSucceeded = 0,
+    int RawMlstNotFound = 0,
+    int RawMlstFallbacks = 0,
+    int RawMlstFailed = 0)
 {
     public double? ConnectionReuseRatePercent
     {
@@ -306,9 +333,13 @@ public sealed record TransferDetailedDiagnostics(
         MeasuredConnectRttMs.HasValue ||
         FinalizationDuration.HasValue ||
         HasAnyUploadSubPhaseMetrics ||
+        WireFtpCommandCount > 0 ||
         WireFtpReplyCount > 0 ||
         AutoCommandNoCheckUploads > 0 ||
         AutoCommandRawMlstHits > 0 ||
+        NoCheckAttempts > 0 ||
+        NoCheckFallbacks > 0 ||
+        RawMlstAttempts > 0 ||
         ProtocolCommands.Count > 0;
 }
 
@@ -356,7 +387,8 @@ public sealed record TransferPerformanceReport(
     TransferPerformanceReport? BackupPerformanceReport = null,
     int OptimizationChangeCount = 0,
     TransferCompressionTelemetry? CompressionTelemetry = null,
-    TransferDetailedDiagnostics? DetailedDiagnostics = null)
+    TransferDetailedDiagnostics? DetailedDiagnostics = null,
+    AutoPipelineDiagnostics? AutoPipeline = null)
 {
     public IReadOnlyDictionary<TransferPhaseKind, TimeSpan> SubPhaseAccumulatedDurations
         => WorkerSubPhaseDurations ?? new Dictionary<TransferPhaseKind, TimeSpan>();
@@ -443,6 +475,11 @@ public sealed record TransferPerformanceReport(
         }
 
         // P2-04 (v1.6.4): バックアップ専用の詳細性能計測値を独立行として表示
+        if (AutoPipeline != null)
+        {
+            sb.AppendLine(AutoPipeline.FormatSummaryLine());
+        }
+
         if (BackupPerformanceReport != null)
         {
             var bk = BackupPerformanceReport;
@@ -495,9 +532,15 @@ public sealed record TransferPerformanceReport(
                 string extraRollback = diag.RollbackAndRecoveryDuration.HasValue ? $" / Rollback={diag.RollbackAndRecoveryDuration.Value.TotalSeconds:0.000}s" : "";
                 sb.AppendLine($"アップロード詳細内訳(累積)：Journal={FmtOpt(diag.JournalOperationDuration)} / TempSTOR={FmtOpt(diag.TempUploadIoDuration)} / TempVerify={FmtOpt(diag.TempVerifyDuration)} / PreSwap={FmtOpt(diag.PreSwapCheckDuration)} / Rename={FmtOpt(diag.RenameCommitDuration)} / PostVerify={FmtOpt(diag.PostPublishVerifyDuration)}{extraTwoStage}{extraCommitVerify}{extraTempClean}{extraRollback}");
             }
-            if (diag.WireFtpReplyCount > 0 || diag.AutoCommandNoCheckUploads > 0 || diag.AutoCommandRawMlstHits > 0)
+            if (diag.WireFtpCommandCount > 0 || diag.WireFtpReplyCount > 0 || diag.AutoCommandNoCheckUploads > 0 || diag.AutoCommandRawMlstHits > 0 || diag.NoCheckAttempts > 0 || diag.RawMlstAttempts > 0)
             {
-                sb.AppendLine($"Auto-Command：WireReplies={diag.WireFtpReplyCount:N0} / NoCheckUpload={diag.AutoCommandNoCheckUploads:N0} / RawMLST={diag.AutoCommandRawMlstHits:N0}");
+                string wireDetail = diag.WireFtpCommandCount > 0
+                    ? $"WireCmd={diag.WireFtpCommandCount:N0} / WireReplies={diag.WireFtpReplyCount:N0} (OK={diag.WireFtpSuccessReplyCount:N0}, 4xx={diag.WireFtpTransientErrorReplyCount:N0}, 5xx={diag.WireFtpPermanentErrorReplyCount:N0})"
+                    : $"WireReplies={diag.WireFtpReplyCount:N0}";
+                string autoDetail = (diag.NoCheckAttempts > 0 || diag.RawMlstAttempts > 0)
+                    ? $" / NoCheck={diag.NoCheckSucceeded:N0}/{diag.NoCheckAttempts:N0}(fb={diag.NoCheckFallbacks:N0}) / RawMLST=ok:{diag.RawMlstSucceeded:N0},404:{diag.RawMlstNotFound:N0},fb:{diag.RawMlstFallbacks:N0},err:{diag.RawMlstFailed:N0}"
+                    : "";
+                sb.AppendLine($"Auto-Command：{wireDetail} / NoCheckUpload={diag.AutoCommandNoCheckUploads:N0} / RawMLST={diag.AutoCommandRawMlstHits:N0}{autoDetail}");
             }
             if (diag.ProtocolCommands.Count > 0)
             {
@@ -588,6 +631,7 @@ public sealed record TransferPerformanceReport(
             peakWorkingSetBytes = PeakWorkingSetBytes,
             compressionSummary = CompressionSummary,
             compression = CompressionTelemetry?.ToJsonObject(),
+            autoPipeline = AutoPipeline?.ToJsonObject(),
             detailedDiagnostics = DetailedDiagnostics is { HasAnyMetrics: true } d ? new
             {
                 measurementScope = d.MeasurementScope,
@@ -627,9 +671,24 @@ public sealed record TransferPerformanceReport(
                         failureCount = kv.Value.FailureCount,
                         canceledCount = kv.Value.CanceledCount
                     }) : null,
+                wireFtpCommandCount = d.WireFtpCommandCount,
                 wireFtpReplyCount = d.WireFtpReplyCount,
+                wireFtpSuccessReplyCount = d.WireFtpSuccessReplyCount,
+                wireFtpTransientErrorReplyCount = d.WireFtpTransientErrorReplyCount,
+                wireFtpPermanentErrorReplyCount = d.WireFtpPermanentErrorReplyCount,
                 autoCommandNoCheckUploads = d.AutoCommandNoCheckUploads,
                 autoCommandRawMlstHits = d.AutoCommandRawMlstHits,
+                autoCommandBreakdown = new
+                {
+                    noCheckAttempts = d.NoCheckAttempts,
+                    noCheckSucceeded = d.NoCheckSucceeded,
+                    noCheckFallbacks = d.NoCheckFallbacks,
+                    rawMlstAttempts = d.RawMlstAttempts,
+                    rawMlstSucceeded = d.RawMlstSucceeded,
+                    rawMlstNotFound = d.RawMlstNotFound,
+                    rawMlstFallbacks = d.RawMlstFallbacks,
+                    rawMlstFailed = d.RawMlstFailed
+                },
                 apiOperationCalls = d.ProtocolCommands.ToDictionary(
                     kv => kv.Key,
                     kv => new { count = kv.Value.Count, totalWaitMs = Math.Round(kv.Value.TotalWaitDuration.TotalMilliseconds, 2) })
@@ -816,9 +875,22 @@ public sealed class TransferPerformanceMonitor
     private int _tempCleanupCount;
     private long _rollbackRecoveryTicks;
     private int _rollbackRecoveryCount;
+    private int _wireFtpCommandCount;
     private int _wireFtpReplyCount;
+    private int _wireFtpSuccessReplyCount;
+    private int _wireFtpTransientErrorReplyCount;
+    private int _wireFtpPermanentErrorReplyCount;
     private int _autoCommandNoCheckUploads;
     private int _autoCommandRawMlstHits;
+    private int _noCheckAttempts;
+    private int _noCheckSucceeded;
+    private int _noCheckFallbacks;
+    private int _rawMlstAttempts;
+    private int _rawMlstSucceeded;
+    private int _rawMlstNotFound;
+    private int _rawMlstFallbacks;
+    private int _rawMlstFailed;
+    private AutoPipelineDiagnostics? _autoPipelineDiagnostics;
     private string _diagnosticScope = "TransferWorkers";
     private readonly ConcurrentDictionary<string, long[]> _protocolCommandStats = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, long[]> _uploadSubPhaseOutcomeStats = new(StringComparer.Ordinal);
@@ -1242,11 +1314,50 @@ public sealed class TransferPerformanceMonitor
         if (wireBytes > 0) Interlocked.Add(ref _wireTransferredBytes, wireBytes);
     }
 
+    public void SetAutoPipelineDiagnostics(AutoPipelineDiagnostics? diagnostics)
+    {
+        lock (_sync) _autoPipelineDiagnostics = diagnostics;
+    }
+
     public void RecordAutoCommandTelemetry(int wireFtpReplies, int noCheckUploads = 0, int rawMlstHits = 0)
     {
         if (wireFtpReplies > 0) Interlocked.Add(ref _wireFtpReplyCount, wireFtpReplies);
         if (noCheckUploads > 0) Interlocked.Add(ref _autoCommandNoCheckUploads, noCheckUploads);
         if (rawMlstHits > 0) Interlocked.Add(ref _autoCommandRawMlstHits, rawMlstHits);
+    }
+
+    public void RecordWireFtpTraffic(int commandsSent, int successReplies, int transientErrorReplies, int permanentErrorReplies)
+    {
+        if (commandsSent > 0) Interlocked.Add(ref _wireFtpCommandCount, commandsSent);
+        int totalReplies = Math.Max(0, successReplies) + Math.Max(0, transientErrorReplies) + Math.Max(0, permanentErrorReplies);
+        if (totalReplies > 0) Interlocked.Add(ref _wireFtpReplyCount, totalReplies);
+        if (successReplies > 0) Interlocked.Add(ref _wireFtpSuccessReplyCount, successReplies);
+        if (transientErrorReplies > 0) Interlocked.Add(ref _wireFtpTransientErrorReplyCount, transientErrorReplies);
+        if (permanentErrorReplies > 0) Interlocked.Add(ref _wireFtpPermanentErrorReplyCount, permanentErrorReplies);
+    }
+
+    public void RecordAutoCommandEvent(AutoCommandEventKind kind)
+    {
+        switch (kind)
+        {
+            case AutoCommandEventKind.NoCheckAttempt: Interlocked.Increment(ref _noCheckAttempts); break;
+            case AutoCommandEventKind.NoCheckSucceeded:
+                Interlocked.Increment(ref _noCheckSucceeded);
+                Interlocked.Increment(ref _autoCommandNoCheckUploads);
+                break;
+            case AutoCommandEventKind.NoCheckFallback: Interlocked.Increment(ref _noCheckFallbacks); break;
+            case AutoCommandEventKind.RawMlstAttempt: Interlocked.Increment(ref _rawMlstAttempts); break;
+            case AutoCommandEventKind.RawMlstSucceeded:
+                Interlocked.Increment(ref _rawMlstSucceeded);
+                Interlocked.Increment(ref _autoCommandRawMlstHits);
+                break;
+            case AutoCommandEventKind.RawMlstNotFound:
+                Interlocked.Increment(ref _rawMlstNotFound);
+                Interlocked.Increment(ref _autoCommandRawMlstHits);
+                break;
+            case AutoCommandEventKind.RawMlstFallback: Interlocked.Increment(ref _rawMlstFallbacks); break;
+            case AutoCommandEventKind.RawMlstFailed: Interlocked.Increment(ref _rawMlstFailed); break;
+        }
     }
 
     public void RecordProtocolCommand(string commandName, TimeSpan waitDuration)
@@ -1323,7 +1434,19 @@ public sealed class TransferPerformanceMonitor
             TempCleanupDuration: Volatile.Read(ref _tempCleanupCount) > 0 ? TimeSpan.FromTicks(Math.Max(0, Interlocked.Read(ref _tempCleanupTicks))) : (TimeSpan?)null,
             WireFtpReplyCount: Volatile.Read(ref _wireFtpReplyCount),
             AutoCommandNoCheckUploads: Volatile.Read(ref _autoCommandNoCheckUploads),
-            AutoCommandRawMlstHits: Volatile.Read(ref _autoCommandRawMlstHits));
+            AutoCommandRawMlstHits: Volatile.Read(ref _autoCommandRawMlstHits),
+            WireFtpCommandCount: Volatile.Read(ref _wireFtpCommandCount),
+            WireFtpSuccessReplyCount: Volatile.Read(ref _wireFtpSuccessReplyCount),
+            WireFtpTransientErrorReplyCount: Volatile.Read(ref _wireFtpTransientErrorReplyCount),
+            WireFtpPermanentErrorReplyCount: Volatile.Read(ref _wireFtpPermanentErrorReplyCount),
+            NoCheckAttempts: Volatile.Read(ref _noCheckAttempts),
+            NoCheckSucceeded: Volatile.Read(ref _noCheckSucceeded),
+            NoCheckFallbacks: Volatile.Read(ref _noCheckFallbacks),
+            RawMlstAttempts: Volatile.Read(ref _rawMlstAttempts),
+            RawMlstSucceeded: Volatile.Read(ref _rawMlstSucceeded),
+            RawMlstNotFound: Volatile.Read(ref _rawMlstNotFound),
+            RawMlstFallbacks: Volatile.Read(ref _rawMlstFallbacks),
+            RawMlstFailed: Volatile.Read(ref _rawMlstFailed));
     }
 
     private IReadOnlyDictionary<string, UploadSubPhaseStat>? BuildUploadSubPhaseStatsSnapshot()
@@ -2105,7 +2228,8 @@ public sealed class TransferPerformanceMonitor
                 BackupPerformanceReport: backupPerformanceReport,
                 OptimizationChangeCount: Math.Max(0, optimizationChangeCount),
                 CompressionTelemetry: _compressionTelemetry,
-                DetailedDiagnostics: SnapshotDetailedDiagnostics(bytes));
+                DetailedDiagnostics: SnapshotDetailedDiagnostics(bytes),
+                AutoPipeline: _autoPipelineDiagnostics);
         }
     }
 }

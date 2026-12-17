@@ -438,6 +438,32 @@ internal static class UploadRecoveryJournal
         return slot;
     }
 
+    // P3-01 (v2.1.0 review / v2.2.0): 64KB を超過した一時巨大バッファを次回呼び出しまで残留させず即座に解放する
+    internal static void TrimOversizedWalScratchBuffersUnlocked()
+    {
+        if (_walEntryUtf8Buf != null && _walEntryUtf8Buf.Capacity > MaxRetainedWalScratchCapacity)
+        {
+            _walEntryUtf8Buf = null;
+            try { _walEntryWriter?.Dispose(); } catch { }
+            _walEntryWriter = null;
+        }
+        if (_walHashInputBuf != null && _walHashInputBuf.Capacity > MaxRetainedWalScratchCapacity)
+        {
+            _walHashInputBuf = null;
+        }
+        if (_walLineBuf != null && _walLineBuf.Capacity > MaxRetainedWalScratchCapacity)
+        {
+            _walLineBuf = null;
+            try { _walLineWriter?.Dispose(); } catch { }
+            _walLineWriter = null;
+        }
+    }
+
+    internal static int MaxRetainedWalScratchBufferCapacityForTest =>
+        Math.Max(
+            Math.Max(_walEntryUtf8Buf?.Capacity ?? 0, _walHashInputBuf?.Capacity ?? 0),
+            _walLineBuf?.Capacity ?? 0);
+
     private static void AppendUtf8String(ArrayBufferWriter<byte> buf, string value)
     {
         if (string.IsNullOrEmpty(value)) return;
@@ -2421,10 +2447,14 @@ internal static class UploadRecoveryJournal
         long nextSeq = _walSeq + 1;
         string prevH = _walChainHash;
 
-        // v2.1.0 (Auto-Journal / WAL 3.0):
+        // v2.1.0 (Auto-Journal / WAL 3.0) + P3-01 (v2.2.0):
         // 1) Entry を再利用 UTF-8 バッファへ直接シリアライズ（中間 string / byte[] 確保ゼロ）
         // 2) SHA-256 入力 "{prevH}|{G}|{Seq}|{Op}|{Id}|{entryUtf8}" を再利用 UTF-8 バッファ上で直接構築・ハッシュ算出
         // 3) WAL 1 行 JSON を再利用 UTF-8 バッファへ WriteRawValue(ReadOnlySpan<byte>) で直接構築し、1 回の Write で追記＆即クローズ
+        // 4) 64KB 超過バッファは finally で即座にトリム解放する
+        string recHash;
+        try
+        {
         var entryBuf = AcquireScratchBufferUnlocked(ref _walEntryUtf8Buf, 1024);
         if (entry != null)
         {
@@ -2454,7 +2484,7 @@ internal static class UploadRecoveryJournal
         }
         Span<byte> shaBytes = stackalloc byte[32];
         SHA256.HashData(hashBuf.WrittenSpan, shaBytes);
-        string recHash = FormatSha256LowerHex(shaBytes);
+        recHash = FormatSha256LowerHex(shaBytes);
 
         var lineBuf = AcquireScratchBufferUnlocked(ref _walLineBuf, entryUtf8.Length + 384);
         if (_walLineWriter == null) _walLineWriter = new Utf8JsonWriter(lineBuf);
@@ -2499,6 +2529,11 @@ internal static class UploadRecoveryJournal
                 SafeUploadOutcome.RecoveryRequired,
                 $"復旧ジャーナルWAL({wp})の追記に失敗しました（データ保護のため操作を中止します）: {ex.Message}",
                 ex);
+        }
+        }
+        finally
+        {
+            TrimOversizedWalScratchBuffersUnlocked();
         }
 
         _walSeq = nextSeq;

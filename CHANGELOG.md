@@ -1,3 +1,28 @@
+## [v2.2.0] - 2026-12-17 (Auto-Pipeline 次世代並列転送パイプラインエンジン実装 ＋ v2.1.0 レビュー指摘 P2 全 2 件・P3 1 件の完全修正)
+
+### Fixed (v2.1.0 レビュー指摘 P2 全 2 件＋P3 1 件を先行完全修正)
+- **【P2-01】実ワイヤ FTP コマンド送信数・応答受信数の累積計測へ刷新 (`RemoteStorageClients.cs`, `TransferPerformanceMonitor.cs`, `FtpTransferEngine.cs`)**:
+  - FluentFTP 52.1.0 の直近 5 件リングバッファ (`LastReplies`) 依存を廃止し、公式 `IFtpLogger` 実装 (`FtpWireTelemetryLogger`) を `InnerClient.Logger` へ常時接続（接続ネゴシエーション後のクライアント差し替え時も引き継ぎ）。
+  - 接続準備・ディレクトリ操作・転送・リネームの全コマンドを漏れなく累積計測し、送信コマンド数 (`WireFtpCommandCount`) と受信応答数 (`WireFtpReplyCount`：成功 1xx/2xx/3xx・一時エラー 4xx・恒久エラー 5xx を分離集計) をテキスト＆JSON へ出力。
+- **【P2-02】Auto-Command の成功・不在・フォールバック・失敗を 8 項目へ厳密分離 (`RemoteStorageClients.cs`, `FtpTransferEngine.cs`, `TransferPerformanceMonitor.cs`)**:
+  - `AutoCommandEventKind` を新設し、`NoCheckAttempts` / `NoCheckSucceeded` / `NoCheckFallbacks` / `RawMlstAttempts` / `RawMlstSucceeded` / `RawMlstNotFound` / `RawMlstFallbacks` / `RawMlstFailed` を厳密集計（JSON: `autoCommandBreakdown`）。
+- **【P3-01】WAL 3.0 巨大スクラッチバッファの即時解放 (`UploadRecoveryJournal.cs`)**:
+  - `TryAppendWalMutationUnlocked()` の `finally` ブロックで `TrimOversizedWalScratchBuffersUnlocked()` を即時実行し、64 KB を超えた一時バッファが次回呼び出しまで残留しないよう改善。
+
+### Added (Auto-Pipeline — 既存安全機構・原子的切替・バックアップ・復旧ジャーナルを 100% 維持)
+- **【Auto-Pipeline コアエンジン新設】(`src/FTPDX.Core/AutoPipelineEngine.cs`, `FtpTransferEngine.cs`)**:
+  - **6 ステージ構成 (`AutoPipelineCoordinator`)**: Discovery → Validation / Safety Barrier → Single-Flight Preparation → Bounded Transfer → Safe Commit → Completion Drain。
+  - **Safety Barrier (`AutoPipelineSafetyBarrier`)**: 全体検証・衝突確認・上書き承認が必要な場合に、完了まで変更ステージ（MKD/STOR/RETR/RNTO/DELE）の開始を厳格遮断。
+  - **Bounded Channel ＋ Backpressure (`BoundedPipelineJobQueue<TJob>`)**: 容量上限付きキュー（既定 256 件・バッチ 128 件）＋セッション ID 分離＋ジョブキー重複抑止＋未処理ジョブ安全回収 (`DrainRemainingForFallback`)。
+  - **Single-Flight Directory Preparation (`SingleFlightDirectoryPreparer`)**: 同一フォルダの重複 MKD を 1 回に集約、親→子作成順を厳守し、親失敗時は配下サブツリーのみ安全停止（Amazon S3 は仮想ディレクトリ特性に基づき自動省略）。
+  - **自動適用＆安全フォールバック (`AutoPipelinePolicy`)**: 既定 ON。ユーザー OFF・単一ジョブ・未解決パス衝突・サーバー過負荷 (`learnedServerCap <= 1`)・メモリ圧迫 (512 MB 以上) 時は自動で従来方式へ切替。
+- **【詳細性能診断 全 20 項目】(`TransferPerformanceMonitor.cs`, `AutoPipelineEngine.cs`)**:
+  - `AutoPipelineDiagnostics`（JSON: `autoPipeline`）で壁時計時間・累積時間・観測値を明確分離し、未計測項目は `null` / `未計測` で出力。
+- **【GUI・設定・多言語・設計資料】(`AppSettings.cs`, `MainForm.cs`, `MainWindow.cs`, `LocalizationManager.cs`, `lang/*.json`, `docs/05_AUTO_PIPELINE_DESIGN.md`)**:
+  - `AppSettings` v7 へ移行し `EnableAutoPipeline`（既定 ON）を追加。Windows (WinForms) と macOS/Linux (Avalonia) の双方へ `Auto-Pipeline` チェックボックス・ツールチップ・探索＆転送重複時の不定進捗表示を追加。
+  - 設計資料 `docs/05_AUTO_PIPELINE_DESIGN.md`（日本語）および `docs/en/05_AUTO_PIPELINE_DESIGN.md`（英語）を新規作成。
+- **【回帰・実ソケットテスト拡充】実ループバック FTP サーバーでの 5 件超ワイヤコマンド/応答実測一致・Auto-Command 8 項目分離・WAL 3.0 64 KB 即時トリム・探索/準備/転送の重複実行・Safety Barrier 変更遮断＆未確定ジョブ除外・Single-Flight MKD 重複排除＆親子順＆親失敗サブツリー停止・Bounded Queue 容量上限/Backpressure/600件無欠落/重複・旧セッション拒否・キャンセル/例外伝播・フォールバック二重転送防止・5 プロトコル判定・全 20 診断項目 `null` 区別・設定 v7 マイグレーション・実ループバック FTP サーバーでの Auto-Pipeline ON/OFF SHA-256 完全一致の 14 件を追加（計 809 実行ケース：3 OS Core 772 ケース ＋ Windows 37 ケース）**。
+
 ## [v2.1.0] - 2026-12-17 (Auto-Command & Auto-Journal WAL 3.0 メジャーリリース: FluentFTP 内部の重複 FileExists 往復を新規内部一時ファイル限定 FtpRemoteExists.NoCheck で安全削減・生 MLST 直接発行＆size= 軽量解析・実ワイヤ FTP 応答数計測・WAL 3.0 バッファ再利用＆直接 UTF-8 SHA-256 算出＆適応的コンパクション)
 
 ### Auto-Command & Auto-Journal (WAL 3.0) — 低遅延＆WAN 双方での 1 ファイルあたり処理徹底軽量化（安全性・原子的切替・復旧保証を 100% 維持）

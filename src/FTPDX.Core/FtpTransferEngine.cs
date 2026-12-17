@@ -5224,6 +5224,8 @@ public class FtpTransferEngine : IAsyncDisposable
                 return false;
             client.AttachCommandDiagnosticObserver(null);
             client.AttachAutoCommandTelemetryObserver(null);
+            client.AttachWireFtpTrafficObserver(null);
+            client.AttachAutoCommandEventObserver(null);
             DateTime now = _utcNow();
             lock (_sync)
             {
@@ -5479,6 +5481,7 @@ public class FtpTransferEngine : IAsyncDisposable
     public TransferPerformanceReport? LastTransferPerformanceReport { get; private set; }
     public bool EnableDetailedPerformanceLog { get; set; } = false;
     public bool EnableAutoCompression { get; set; } = true;
+    public bool EnableAutoPipeline { get; set; } = true;
     public event Action<string>? AutoTurboStatusChanged;
     public event Action<TransferLiveMetricsSnapshot>? LivePerformanceMetricsUpdated;
     public int? GetLearnedSiteConcurrencyCap(string siteKey)
@@ -14084,21 +14087,44 @@ public class FtpTransferEngine : IAsyncDisposable
         AsyncFtpClient client,
         string remotePath,
         CancellationToken ct,
-        Action? onRawMlstHit = null)
+        Action<AutoCommandEventKind>? onAutoCommandEvent = null)
     {
         string exactPath = ValidateExactRemotePath(remotePath);
-        var reply = await client.Execute($"MLST {exactPath}", ct);
+        onAutoCommandEvent?.Invoke(AutoCommandEventKind.RawMlstAttempt);
+        FtpReply reply;
+        try
+        {
+            reply = await client.Execute($"MLST {exactPath}", ct);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch
+        {
+            onAutoCommandEvent?.Invoke(AutoCommandEventKind.RawMlstFailed);
+            throw;
+        }
         if (reply.Success)
         {
             var parsed = FtpRemoteStorageClient.ParseRawMlstReply(exactPath, reply.Code, reply.InfoMessages, reply.Message);
             if (parsed != null)
             {
-                onRawMlstHit?.Invoke();
+                onAutoCommandEvent?.Invoke(AutoCommandEventKind.RawMlstSucceeded);
                 return parsed;
             }
+            onAutoCommandEvent?.Invoke(AutoCommandEventKind.RawMlstFallback);
             return await client.GetObjectInfo(remotePath, dateModified: false, ct);
         }
-        onRawMlstHit?.Invoke();
+        string code = (reply.Code ?? "").Trim();
+        if (string.Equals(code, "550", StringComparison.Ordinal) && IsExplicitPositiveFtpNotFoundMessage(reply.Message))
+        {
+            onAutoCommandEvent?.Invoke(AutoCommandEventKind.RawMlstNotFound);
+        }
+        else
+        {
+            onAutoCommandEvent?.Invoke(AutoCommandEventKind.RawMlstFailed);
+        }
         return null;
     }
 
@@ -14110,7 +14136,7 @@ public class FtpTransferEngine : IAsyncDisposable
         bool parentDirGuaranteedAccessible = false,
         bool mlstConfirmedWorking = false,
         Action? onMlstConfirmedWorking = null,
-        Action? onRawMlstHit = null)
+        Action<AutoCommandEventKind>? onAutoCommandEvent = null)
     {
         bool supportsMlst = false;
         try { supportsMlst = client.HasFeature(FtpCapability.MLST); } catch { }
@@ -14118,7 +14144,7 @@ public class FtpTransferEngine : IAsyncDisposable
             remotePath,
             supportsMlst,
             isManagedInternalTempFile,
-            getObjectInfoAsync: (p, tok) => TryExecuteRawMlstObjectInfoAsync(client, p, tok, onRawMlstHit),
+            getObjectInfoAsync: (p, tok) => TryExecuteRawMlstObjectInfoAsync(client, p, tok, onAutoCommandEvent),
             directoryExistsAsync: (p, tok) => client.DirectoryExists(p, tok),
             fileExistsAsync: (p, tok) => client.FileExists(p, tok),
             getFileSizeAsync: (p, tok) => client.GetFileSize(p, -1, tok),
@@ -15940,6 +15966,8 @@ public class FtpTransferEngine : IAsyncDisposable
                 {
                     c.AttachCommandDiagnosticObserver(null);
                     c.AttachAutoCommandTelemetryObserver(null);
+                    c.AttachWireFtpTrafficObserver(null);
+                    c.AttachAutoCommandEventObserver(null);
                     preConnectedClients.Enqueue(c);
                     return ValueTask.FromResult(true);
                 }
@@ -16336,14 +16364,14 @@ public class FtpTransferEngine : IAsyncDisposable
         bool isManagedInternalTempFile,
         CancellationToken ct,
         Action? onMlstConfirmedWorking = null,
-        Action? onRawMlstHit = null)
+        Action<AutoCommandEventKind>? onAutoCommandEvent = null)
     {
         bool supportsMlst = false;
         try { supportsMlst = client.HasFeature(FtpCapability.MLST); } catch { }
         string leafName = remotePath[(remotePath.LastIndexOf('/') + 1)..];
         return VerifyRemoteFileKindAndSizeFtpCoreAsync(
             supportsMlst,
-            getObjectInfoAsync: tok => TryExecuteRawMlstObjectInfoAsync(client, remotePath, tok, onRawMlstHit),
+            getObjectInfoAsync: tok => TryExecuteRawMlstObjectInfoAsync(client, remotePath, tok, onAutoCommandEvent),
             checkExistsThreeStateAsync: tok => CheckRemoteFileExistsThreeStateFtpAsync(client, remotePath, tok, isManagedInternalTempFile: isManagedInternalTempFile),
             getFileSizeAsync: tok => client.GetFileSize(remotePath, -1, tok),
             fallbackListSizeAsync: async tok =>
@@ -19787,20 +19815,63 @@ public class FtpTransferEngine : IAsyncDisposable
             return preCancelRes;
         }
 
+        var pipelineWallSw = Stopwatch.StartNew();
         var jobStates = new ConcurrentDictionary<int, JobLifecycleState>();
-        var channel = Channel.CreateUnbounded<(int Index, TransferJob Job)>(new UnboundedChannelOptions { SingleWriter = true });
         var indexedJobs = new List<(int Index, TransferJob Job)>(jobs.Count);
         for (int i = 0; i < jobs.Count; i++)
         {
             jobStates[i] = JobLifecycleState.Pending;
             indexedJobs.Add((i, jobs[i]));
         }
+        var orderSw = Stopwatch.StartNew();
         var orderedIndexedJobs = TransferConcurrencyPolicy.OrderByDirectoryLocality(indexedJobs, x => x.Job.RemotePath);
-        foreach (var entry in orderedIndexedJobs)
+        orderSw.Stop();
+
+        int? preEvalLearnedCap = _learnedConcurrencyCache.TryGetLearnedCap(siteKey, out int preCachedCap) ? preCachedCap : null;
+        bool isUploadBatch = jobs.All(j => j.IsUpload);
+        var pipelineDecision = AutoPipelinePolicy.EvaluateEligibility(
+            options: new AutoPipelineOptions(Enabled: EnableAutoPipeline),
+            protocol: connInfoSnapshot.Encryption,
+            totalKnownJobs: total,
+            isUploadDirection: isUploadBatch,
+            requiresFullBatchApprovalOrBackup: backupSummary is { Enabled: true },
+            hasUnresolvedPathConflicts: false,
+            learnedServerCap: preEvalLearnedCap,
+            currentWorkingSetBytes: GC.GetTotalMemory(forceFullCollection: false));
+        var pipelineTracker = new AutoPipelineRuntimeTracker(
+            enabled: EnableAutoPipeline,
+            initialFallbackReason: pipelineDecision.FallbackReason,
+            sharedWallClock: pipelineWallSw);
+        pipelineTracker.RecordValidationDuration(orderSw.Elapsed);
+        pipelineTracker.SamplePeakMemoryBytes();
+        if (priorPhaseDurations != null)
         {
-            channel.Writer.TryWrite(entry);
+            TimeSpan priorScan = (priorPhaseDurations.TryGetValue(TransferPhaseKind.LocalScan, out var pls) ? pls : TimeSpan.Zero)
+                               + (priorPhaseDurations.TryGetValue(TransferPhaseKind.RemoteScan, out var prs) ? prs : TimeSpan.Zero);
+            if (priorScan > TimeSpan.Zero) pipelineTracker.RecordDiscoveryDuration(priorScan);
         }
-        channel.Writer.Complete();
+
+        BoundedPipelineJobQueue<(int Index, TransferJob Job)>? boundedPipelineQueue = null;
+        ChannelReader<(int Index, TransferJob Job)> activeJobReader;
+        if (pipelineDecision.UseAutoPipeline)
+        {
+            boundedPipelineQueue = new BoundedPipelineJobQueue<(int Index, TransferJob Job)>(
+                capacity: pipelineDecision.EffectiveReadyQueueCapacity,
+                expectedSessionId: sessionId,
+                jobKeySelector: x => $"{x.Index}:{x.Job.RemotePath}",
+                originStopwatch: pipelineWallSw);
+            activeJobReader = boundedPipelineQueue.Reader;
+        }
+        else
+        {
+            var sequentialChannel = Channel.CreateUnbounded<(int Index, TransferJob Job)>(new UnboundedChannelOptions { SingleWriter = true });
+            foreach (var entry in orderedIndexedJobs)
+            {
+                sequentialChannel.Writer.TryWrite(entry);
+            }
+            sequentialChannel.Writer.Complete();
+            activeJobReader = sequentialChannel.Reader;
+        }
 
         int completed = 0;
         int skipped = 0;
@@ -19947,12 +20018,15 @@ public class FtpTransferEngine : IAsyncDisposable
                 }
                 if (uploadBatchOptCtx != null)
                 {
+                    var prepSw = Stopwatch.StartNew();
                     using (perfMonitor.MeasurePhase(TransferPhaseKind.UpfrontMkdir))
                     {
                         await PreCreateMissingUploadDirectoriesAsync(
                             uploadJobsInBatch, uploadBatchOptCtx, connInfoSnapshot, profileSnapshot, lockedEnc, log, ct,
                             reusableClients: sharedPreConnected);
                     }
+                    prepSw.Stop();
+                    pipelineTracker.RecordPreparationDuration(prepSw.Elapsed);
                 }
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -20139,8 +20213,10 @@ public class FtpTransferEngine : IAsyncDisposable
                     throughputOptimizer?.ObserveProtocolRoundTripMs(dur.TotalMilliseconds);
                 }
             });
-            cli.AttachAutoCommandTelemetryObserver((wireReplies, noCheckUploads, rawMlstHits) =>
-                perfMonitor.RecordAutoCommandTelemetry(wireReplies, noCheckUploads, rawMlstHits));
+            cli.AttachWireFtpTrafficObserver((cmds, succ, trans, perm) =>
+                perfMonitor.RecordWireFtpTraffic(cmds, succ, trans, perm));
+            cli.AttachAutoCommandEventObserver(ev =>
+                perfMonitor.RecordAutoCommandEvent(ev));
         }
 
         ManagedWorkerPoolSummary transferPoolSummary;
@@ -20154,13 +20230,52 @@ public class FtpTransferEngine : IAsyncDisposable
                                     (turboController == null || !turboController.HasLearnedCap) &&
                                     _idleFtpPool.TryBeginReturnWindow(siteKey, sessionId, out idleReturnEpoch);
         int initialReusableClientCount = sharedPreConnected.Count;
+        Task? pipelineProducerTask = null;
+        CancellationTokenSource? pipelineProducerCts = null;
+        if (boundedPipelineQueue != null)
+        {
+            pipelineProducerCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            var prodToken = pipelineProducerCts.Token;
+            var bQueue = boundedPipelineQueue;
+            int batchSize = pipelineDecision.EffectiveBatchSize;
+            pipelineProducerTask = Task.Run(async () =>
+            {
+                try
+                {
+                    int offset = 0;
+                    while (offset < orderedIndexedJobs.Count)
+                    {
+                        prodToken.ThrowIfCancellationRequested();
+                        int take = Math.Min(batchSize, orderedIndexedJobs.Count - offset);
+                        for (int k = 0; k < take; k++)
+                        {
+                            await bQueue.TryEnqueueAsync(orderedIndexedJobs[offset + k], sessionId, prodToken);
+                        }
+                        offset += take;
+                        pipelineTracker.SamplePeakMemoryBytes();
+                    }
+                    pipelineTracker.MarkProducerCompleted();
+                    bQueue.Complete();
+                }
+                catch (OperationCanceledException)
+                {
+                    bQueue.Complete();
+                }
+                catch (Exception prodEx)
+                {
+                    bQueue.Complete(prodEx);
+                    throw;
+                }
+            }, CancellationToken.None);
+        }
+
         using (var _dlOwnershipBatchScope = hasDownloadJobs ? DownloadPathOwnershipMap.BeginBatchCommitScope(waitDur => perfMonitor.RecordLockWaitDuration(waitDur)) : null)
         using (var _ulJournalBatchScope = hasUploadJobs ? UploadRecoveryJournal.BeginBatchScope(waitDur => perfMonitor.RecordLockWaitDuration(waitDur), opDur => perfMonitor.RecordJournalOperationDuration(opDur)) : null)
         try
         {
         using (perfMonitor.MeasurePhase(TransferPhaseKind.FileTransfer))
         transferPoolSummary = await AutoTurboConcurrencyController.RunManagedWorkerPoolWithSlotAsync<(int Index, TransferJob Job), IRemoteStorageClient>(
-            jobReader: channel.Reader,
+            jobReader: activeJobReader,
             totalJobCount: total,
             fixedMaxWorkers: fixedManualWorkers,
             controller: turboController,
@@ -20230,6 +20345,8 @@ public class FtpTransferEngine : IAsyncDisposable
             disposeClientAsync: (c, _) => c.DisposeAsync(),
             processJobAsync: async (workerIdx, clientSlot, item, tok) =>
             {
+                    boundedPipelineQueue?.NotifyExternalItemDequeued();
+                    pipelineTracker.MarkFirstTransferStarted();
                     int jobIndex = item.Index;
                     var job = item.Job;
                     jobStates[jobIndex] = JobLifecycleState.InProgress;
@@ -21123,6 +21240,29 @@ public class FtpTransferEngine : IAsyncDisposable
         }
         finally
         {
+            if (pipelineProducerCts != null)
+            {
+                if (ct.IsCancellationRequested || Volatile.Read(ref authFailedFlag) != 0)
+                {
+                    try { pipelineProducerCts.Cancel(); } catch { }
+                }
+            }
+            if (pipelineProducerTask != null)
+            {
+                var drainSw = Stopwatch.StartNew();
+                try { await pipelineProducerTask; } catch { }
+                drainSw.Stop();
+                pipelineTracker.RecordPipelineDrainDuration(drainSw.Elapsed);
+            }
+            if (boundedPipelineQueue != null)
+            {
+                pipelineTracker.CaptureQueueSnapshot(boundedPipelineQueue);
+                boundedPipelineQueue.Complete();
+            }
+            try { pipelineProducerCts?.Dispose(); } catch { }
+            pipelineTracker.SamplePeakMemoryBytes();
+            perfMonitor.SetAutoPipelineDiagnostics(pipelineTracker.BuildSnapshot());
+
             while (sharedPreConnected.TryDequeue(out var unusedCli))
             {
                 try { await unusedCli.DisposeAsync(); } catch { }

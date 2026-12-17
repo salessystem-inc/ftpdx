@@ -441,6 +441,8 @@ internal interface IRemoteStorageClient : IAsyncDisposable
     Task<RemoteDirectoryExistence> CheckDirectoryExistsStrictlyAsync(string remotePath, CancellationToken ct);
     void AttachCommandDiagnosticObserver(Action<string, TimeSpan>? onProtocolCommand) { }
     void AttachAutoCommandTelemetryObserver(Action<int, int, int>? onAutoCommandTelemetry) { }
+    void AttachWireFtpTrafficObserver(Action<int, int, int, int>? onWireFtpTraffic) { }
+    void AttachAutoCommandEventObserver(Action<AutoCommandEventKind>? onAutoCommandEvent) { }
     TimeSpan? LastConnectSetupDuration => null;
     TimeSpan? MinObservedCommandRoundTrip => null;
     Task<RemoteFileExistence> CheckItemExistsThreeStateAsync(string remotePath, bool isManagedInternalTempFile, CancellationToken ct);
@@ -1172,7 +1174,66 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
     private FtpChmodDirCache? _activeChmodCache;
     private bool _mlstConfirmedWorking;
     private Action<string, TimeSpan>? _onProtocolCommand;
+    private sealed class FtpWireTelemetryLogger : IFtpLogger
+    {
+        private Action<int, int, int, int>? _wireObserver;
+        private Action<int, int, int>? _legacyObserver;
+        private int _totalCommands;
+        private int _totalReplies;
+        private int _successReplies;
+        private int _transientErrorReplies;
+        private int _permanentErrorReplies;
+
+        public int TotalCommands => Volatile.Read(ref _totalCommands);
+        public int TotalReplies => Volatile.Read(ref _totalReplies);
+        public int SuccessReplies => Volatile.Read(ref _successReplies);
+        public int TransientErrorReplies => Volatile.Read(ref _transientErrorReplies);
+        public int PermanentErrorReplies => Volatile.Read(ref _permanentErrorReplies);
+
+        public void SetObservers(Action<int, int, int, int>? wireObserver, Action<int, int, int>? legacyObserver)
+        {
+            _wireObserver = wireObserver;
+            _legacyObserver = legacyObserver;
+        }
+
+        public void Log(FtpLogEntry entry)
+        {
+            string? msg = entry.Message;
+            if (string.IsNullOrEmpty(msg)) return;
+            if (msg.StartsWith("Command:", StringComparison.Ordinal))
+            {
+                Interlocked.Increment(ref _totalCommands);
+                _wireObserver?.Invoke(1, 0, 0, 0);
+                return;
+            }
+            if (msg.StartsWith("Response:", StringComparison.Ordinal))
+            {
+                ReadOnlySpan<char> rest = msg.AsSpan(9).TrimStart();
+                if (rest.Length >= 3 &&
+                    char.IsAsciiDigit(rest[0]) &&
+                    char.IsAsciiDigit(rest[1]) &&
+                    char.IsAsciiDigit(rest[2]) &&
+                    (rest.Length == 3 || rest[3] == ' '))
+                {
+                    int succ = 0, trans = 0, perm = 0;
+                    char first = rest[0];
+                    if (first == '4') { trans = 1; Interlocked.Increment(ref _transientErrorReplies); }
+                    else if (first == '5') { perm = 1; Interlocked.Increment(ref _permanentErrorReplies); }
+                    else { succ = 1; Interlocked.Increment(ref _successReplies); }
+                    Interlocked.Increment(ref _totalReplies);
+                    _wireObserver?.Invoke(0, succ, trans, perm);
+                    _legacyObserver?.Invoke(1, 0, 0);
+                }
+            }
+        }
+    }
+
+    private readonly FtpWireTelemetryLogger _wireLogger = new();
     private Action<int, int, int>? _onAutoCommandTelemetry;
+    private Action<int, int, int, int>? _onWireFtpTraffic;
+    private Action<AutoCommandEventKind>? _onAutoCommandEvent;
+    internal int ObservedWireCommandCount => _wireLogger.TotalCommands;
+    internal int ObservedWireReplyCount => _wireLogger.TotalReplies;
     private TimeSpan? _lastConnectSetupDuration;
     private TimeSpan? _minObservedCommandRoundTrip;
     internal bool HasActiveChmodCache => _activeChmodCache != null;
@@ -1186,25 +1247,27 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
         => _onProtocolCommand = onProtocolCommand;
 
     public void AttachAutoCommandTelemetryObserver(Action<int, int, int>? onAutoCommandTelemetry)
-        => _onAutoCommandTelemetry = onAutoCommandTelemetry;
-
-    private void ClearWireRepliesIfObserving()
     {
-        if (_onAutoCommandTelemetry != null)
-        {
-            try { InnerClient.LastReplies?.Clear(); } catch { }
-        }
+        _onAutoCommandTelemetry = onAutoCommandTelemetry;
+        _wireLogger.SetObservers(_onWireFtpTraffic, _onAutoCommandTelemetry);
     }
 
-    private void EmitWireRepliesIfObserving(int noCheckUploads = 0, int rawMlstHits = 0)
+    public void AttachWireFtpTrafficObserver(Action<int, int, int, int>? onWireFtpTraffic)
     {
-        var obs = _onAutoCommandTelemetry;
-        if (obs == null) return;
-        int replies = 0;
-        try { replies = InnerClient.LastReplies?.Count ?? 0; } catch { }
-        if (replies > 0 || noCheckUploads > 0 || rawMlstHits > 0)
+        _onWireFtpTraffic = onWireFtpTraffic;
+        _wireLogger.SetObservers(_onWireFtpTraffic, _onAutoCommandTelemetry);
+    }
+
+    public void AttachAutoCommandEventObserver(Action<AutoCommandEventKind>? onAutoCommandEvent)
+        => _onAutoCommandEvent = onAutoCommandEvent;
+
+    private void EmitAutoCommandEvent(AutoCommandEventKind kind)
+    {
+        _onAutoCommandEvent?.Invoke(kind);
+        if (_onAutoCommandTelemetry != null)
         {
-            obs(replies, noCheckUploads, rawMlstHits);
+            if (kind == AutoCommandEventKind.NoCheckSucceeded) _onAutoCommandTelemetry(0, 1, 0);
+            else if (kind is AutoCommandEventKind.RawMlstSucceeded or AutoCommandEventKind.RawMlstNotFound) _onAutoCommandTelemetry(0, 0, 1);
         }
     }
 
@@ -1238,6 +1301,7 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
     public FtpRemoteStorageClient(FtpConnectionInfo info)
     {
         InnerClient = FtpTransferEngine.CreateRawFtpClient(info);
+        InnerClient.Logger = _wireLogger;
     }
 
     public bool IsConnected => InnerClient.IsConnected;
@@ -1271,6 +1335,7 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
         {
             try { await InnerClient.DisposeAsync(); } catch { }
             InnerClient = activeClient;
+            InnerClient.Logger = _wireLogger;
             _mlstConfirmedWorking = false;
         }
         return profile;
@@ -2184,14 +2249,12 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
     public async Task RenameAsync(string oldRemotePath, string newRemotePath, CancellationToken ct, bool? isDirectory = null)
     {
         var sw = _onProtocolCommand != null ? Stopwatch.StartNew() : null;
-        ClearWireRepliesIfObserving();
         try
         {
             await InnerClient.Rename(oldRemotePath, newRemotePath, ct);
         }
         finally
         {
-            EmitWireRepliesIfObserving();
             if (sw != null) RecordCmd("RNTO", sw);
         }
     }
@@ -2491,14 +2554,12 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
     public async Task<FtpStatus> UploadFileAsync(string localPath, string remotePath, bool createRemoteDir, IProgress<FtpProgress>? progress, CancellationToken ct)
     {
         var sw = _onProtocolCommand != null ? Stopwatch.StartNew() : null;
-        ClearWireRepliesIfObserving();
         try
         {
             return await InnerClient.UploadFile(localPath, remotePath, FtpRemoteExists.Overwrite, createRemoteDir, FtpVerify.None, progress, ct);
         }
         finally
         {
-            EmitWireRepliesIfObserving();
             if (sw != null) RecordCmd("STOR", sw);
         }
     }
@@ -2507,17 +2568,22 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
     {
         if (!FtpTransferEngine.IsFreshManagedInternalTempUploadPath(remotePath))
         {
+            EmitAutoCommandEvent(AutoCommandEventKind.NoCheckFallback);
             return await UploadFileAsync(localPath, remotePath, createRemoteDir, progress, ct);
         }
         var sw = _onProtocolCommand != null ? Stopwatch.StartNew() : null;
-        ClearWireRepliesIfObserving();
+        EmitAutoCommandEvent(AutoCommandEventKind.NoCheckAttempt);
         try
         {
-            return await InnerClient.UploadFile(localPath, remotePath, FtpRemoteExists.NoCheck, createRemoteDir, FtpVerify.None, progress, ct);
+            var st = await InnerClient.UploadFile(localPath, remotePath, FtpRemoteExists.NoCheck, createRemoteDir, FtpVerify.None, progress, ct);
+            if (st == FtpStatus.Success)
+            {
+                EmitAutoCommandEvent(AutoCommandEventKind.NoCheckSucceeded);
+            }
+            return st;
         }
         finally
         {
-            EmitWireRepliesIfObserving(noCheckUploads: 1);
             if (sw != null) RecordCmd("STOR", sw);
         }
     }
@@ -2525,14 +2591,12 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
     public async Task<FtpStatus> DownloadFileAsync(string localPath, string remotePath, IProgress<FtpProgress>? progress, CancellationToken ct)
     {
         var sw = _onProtocolCommand != null ? Stopwatch.StartNew() : null;
-        ClearWireRepliesIfObserving();
         try
         {
             return await InnerClient.DownloadFile(localPath, remotePath, FtpLocalExists.Overwrite, FtpVerify.None, progress, ct);
         }
         finally
         {
-            EmitWireRepliesIfObserving();
             if (sw != null) RecordCmd("RETR", sw);
         }
     }
@@ -2543,8 +2607,6 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
     public async Task<RemoteFileExistence> CheckFileExistsThreeStateAsync(string remotePath, bool isManagedInternalTempFile, bool parentDirGuaranteedAccessible, CancellationToken ct)
     {
         var sw = _onProtocolCommand != null ? Stopwatch.StartNew() : null;
-        int rawMlstHits = 0;
-        ClearWireRepliesIfObserving();
         try
         {
             return await FtpTransferEngine.CheckRemoteFileExistsThreeStateFtpAsync(
@@ -2552,11 +2614,10 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
                 parentDirGuaranteedAccessible: parentDirGuaranteedAccessible,
                 mlstConfirmedWorking: _mlstConfirmedWorking,
                 onMlstConfirmedWorking: MarkMlstConfirmedWorking,
-                onRawMlstHit: () => rawMlstHits++);
+                onAutoCommandEvent: EmitAutoCommandEvent);
         }
         finally
         {
-            EmitWireRepliesIfObserving(rawMlstHits: rawMlstHits);
             if (sw != null) RecordCmd("EXIST", sw);
         }
     }
@@ -2570,18 +2631,15 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
     public async Task<long> VerifyFileKindAndSizeAsync(string remoteDir, string remotePath, bool isManagedInternalTempFile, CancellationToken ct)
     {
         var sw = _onProtocolCommand != null ? Stopwatch.StartNew() : null;
-        int rawMlstHits = 0;
-        ClearWireRepliesIfObserving();
         try
         {
             return await FtpTransferEngine.VerifyRemoteFileKindAndSizeFtpAsync(
                 InnerClient, remoteDir, remotePath, isManagedInternalTempFile, ct,
                 onMlstConfirmedWorking: MarkMlstConfirmedWorking,
-                onRawMlstHit: () => rawMlstHits++);
+                onAutoCommandEvent: EmitAutoCommandEvent);
         }
         finally
         {
-            EmitWireRepliesIfObserving(rawMlstHits: rawMlstHits);
             if (sw != null) RecordCmd("VERIFY", sw);
         }
     }
@@ -4476,7 +4534,7 @@ internal sealed class WebDavRemoteStorageClient : IRemoteStorageClient
     private HttpRequestMessage CreateRequest(HttpMethod method, Uri uri)
     {
         var req = new HttpRequestMessage(method, uri);
-        req.Headers.UserAgent.ParseAdd("FTPDX/2.1.0");
+        req.Headers.UserAgent.ParseAdd("FTPDX/2.2.0");
         if (_sendPreemptiveBasicAuth && (!string.IsNullOrEmpty(_info.User) || !string.IsNullOrEmpty(_info.Password)))
         {
             string rawCreds = $"{_info.User ?? ""}:{_info.Password ?? ""}";
@@ -5594,7 +5652,7 @@ internal sealed class S3RemoteStorageClient : IRemoteStorageClient
         var http = _http ?? throw new IOException("Amazon S3 に接続されていません。");
         var (uri, canonicalPath) = BuildS3RequestTarget(_endpointHost, _info.Port, _useHttps, bucket, key, _info.S3ForcePathStyle, queryParams);
         using var req = new HttpRequestMessage(method, uri);
-        req.Headers.UserAgent.ParseAdd("FTPDX/2.1.0");
+        req.Headers.UserAgent.ParseAdd("FTPDX/2.2.0");
         if (content != null) req.Content = content;
 
         S3SigV4Signer.SignRequest(
@@ -6195,7 +6253,7 @@ internal sealed class S3RemoteStorageClient : IRemoteStorageClient
             async (content, tok) =>
             {
                 using var req = new HttpRequestMessage(HttpMethod.Put, uri);
-                req.Headers.UserAgent.ParseAdd("FTPDX/2.1.0");
+                req.Headers.UserAgent.ParseAdd("FTPDX/2.2.0");
                 req.Content = content;
                 S3SigV4Signer.SignRequest(
                     req,

@@ -24,7 +24,7 @@ namespace FTPDX.Desktop;
 
 public sealed class MainWindow : Window
 {
-    private const string AppVersion = "2.1.0";
+    private const string AppVersion = "2.2.0";
 
     private readonly FtpTransferEngine _engine = new();
     private readonly AppSettings _settings;
@@ -242,6 +242,7 @@ public sealed class MainWindow : Window
     private Button _btnCancel = null!;
     private CheckBox _chkAutoTurbo = null!;
     private CheckBox _chkAutoCompression = null!;
+    private CheckBox _chkAutoPipeline = null!;
     private NumericUpDown _nudWorkers = null!;
     private int _lastConfirmedWorkers = TransferConcurrencyPolicy.DefaultWorkers;
     private bool _suppressWorkersWarn = false;
@@ -279,6 +280,7 @@ public sealed class MainWindow : Window
         _settings = settings;
         _engine.EnableDetailedPerformanceLog = _settings.EnableDetailedPerformanceLog;
         _engine.EnableAutoCompression = _settings.EnableAutoCompression;
+        _engine.EnableAutoPipeline = _settings.EnableAutoPipeline;
         _theme = DesktopTheme.FromName(settings.ThemeName);
         _theme.ApplyToApplication();
 
@@ -674,6 +676,10 @@ public sealed class MainWindow : Window
         ToolTip.SetTip(_chkAutoCompression, T("tip.auto_compression"));
         settingsWrap.Children.Add(_chkAutoCompression);
 
+        _chkAutoPipeline = new CheckBox { Content = T("action.auto_pipeline"), IsChecked = _settings.EnableAutoPipeline, Margin = new Thickness(0, 0, 8, 3), VerticalAlignment = VerticalAlignment.Center };
+        ToolTip.SetTip(_chkAutoPipeline, T("tip.auto_pipeline"));
+        settingsWrap.Children.Add(_chkAutoPipeline);
+
         settingsWrap.Children.Add(new TextBlock { Text = T("action.workers"), VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 4, 3) });
         int initMaxW = TransferConcurrencyPolicy.GetMaxWorkersForProtocol(GetSelectedProtocol());
         int initValW = Math.Clamp(_settings.DefaultWorkers, 1, initMaxW);
@@ -705,6 +711,14 @@ public sealed class MainWindow : Window
             _settings.EnableAutoCompression = compOn;
             _settings.UserExplicitlyConfiguredAutoCompression = true;
             _engine.EnableAutoCompression = compOn;
+            AppSettingsManager.Save(_settings);
+        };
+        _chkAutoPipeline.IsCheckedChanged += (_, _) =>
+        {
+            bool pipeOn = _chkAutoPipeline.IsChecked == true;
+            _settings.EnableAutoPipeline = pipeOn;
+            _settings.UserExplicitlyConfiguredAutoPipeline = true;
+            _engine.EnableAutoPipeline = pipeOn;
             AppSettingsManager.Save(_settings);
         };
         _nudWorkers.ValueChanged += async (_, _) =>
@@ -1418,6 +1432,11 @@ public sealed class MainWindow : Window
         {
             _chkAutoCompression.Content = T("action.auto_compression");
             ToolTip.SetTip(_chkAutoCompression, T("tip.auto_compression"));
+        }
+        if (_chkAutoPipeline != null)
+        {
+            _chkAutoPipeline.Content = T("action.auto_pipeline");
+            ToolTip.SetTip(_chkAutoPipeline, T("tip.auto_pipeline"));
         }
         if (_nudWorkers != null) ToolTip.SetTip(_nudWorkers, T("tip.workers_dynamic"));
         UpdateTransferSettingsSummary();
@@ -3053,13 +3072,20 @@ public sealed class MainWindow : Window
         Dispatcher.UIThread.Post(() =>
         {
             // P2-05 (v1.2.6): Core の通知順 (completed, skipped, failed, total, bytes) と厳密一致させる
-            var (done, pct, succeeded, safeSkipped, safeFailed, safeTotal) =
-                FtpTransferEngine.ComputeTransferProgressMetrics(completed, skipped, failed, total);
-            _progressBar.Value = pct;
             double secs = Math.Max(0.2, (DateTime.UtcNow - _transferStartedUtc).TotalSeconds);
             string speed = T("status.speed", ThemePalette.FormatBytes((long)(bytes / secs)));
             string progTag = ServerProtectionHelper.FormatCompactSessionTag(_engine.ActiveServerContext, T);
             string progPrefix = string.IsNullOrEmpty(progTag) ? "" : progTag + " ";
+            if (total <= 0 && (completed > 0 || skipped > 0 || failed > 0 || bytes > 0))
+            {
+                _progressBar.IsIndeterminate = true;
+                _lblProgress.Text = progPrefix + T("status.pipeline_discovering_progress", completed, skipped, failed, ThemePalette.FormatBytes(bytes), speed);
+                return;
+            }
+            _progressBar.IsIndeterminate = false;
+            var (done, pct, succeeded, safeSkipped, safeFailed, safeTotal) =
+                FtpTransferEngine.ComputeTransferProgressMetrics(completed, skipped, failed, total);
+            _progressBar.Value = pct;
             _lblProgress.Text = progPrefix + T("status.progress", done, safeTotal, succeeded, safeSkipped, safeFailed, ThemePalette.FormatBytes(bytes), speed);
         });
     }
@@ -3078,6 +3104,7 @@ public sealed class MainWindow : Window
         foreach (var f in _failedItems) _failedViewItems.Add(new FailedPaneItem(f));
         _tabFailed.Header = T("tab.failed", _failedItems.Count);
         UpdateFailedAlertBadgeUi();
+        _progressBar.IsIndeterminate = false;
         _progressBar.Value = res.WasCanceled ? _progressBar.Value : 100;
         string doneTag = ServerProtectionHelper.FormatCompactSessionTag(_engine.ActiveServerContext, T);
         string donePrefix = string.IsNullOrEmpty(doneTag) ? "" : doneTag + " ";
@@ -3951,6 +3978,7 @@ public sealed class MainWindow : Window
         _settings.DefaultWorkers = TransferConcurrencyPolicy.ClampWorkersForProtocol((int)(_nudWorkers.Value ?? 5), GetSelectedProtocol());
         _settings.EnableAutoTurboConcurrency = _chkAutoTurbo?.IsChecked ?? _settings.EnableAutoTurboConcurrency;
         _settings.EnableAutoCompression = _chkAutoCompression?.IsChecked ?? _settings.EnableAutoCompression;
+        _settings.EnableAutoPipeline = _chkAutoPipeline?.IsChecked ?? _settings.EnableAutoPipeline;
         _settings.EnableFolderFilter = _chkFilter.IsChecked == true;
         _settings.LastFilterFolders = (_txtFilter.Text ?? "").Trim();
         _settings.SkipSameSize = _chkSkipSame.IsChecked == true;

@@ -15,7 +15,7 @@ namespace FTPDX;
 
 public class MainForm : Form
 {
-    private const string AppVersion = "v2.1.0";
+    private const string AppVersion = "v2.2.0";
 
     private readonly FtpTransferEngine _engine = new();
     private CancellationTokenSource? _transferCts;
@@ -193,6 +193,7 @@ public class MainForm : Form
     private readonly NumericUpDown _numWorkers = new() { Minimum = 1, Maximum = TransferConcurrencyPolicy.MaxWorkersFtpAndSftp, Value = TransferConcurrencyPolicy.DefaultWorkers, Width = 64, Anchor = AnchorStyles.Left };
     private readonly CheckBox _chkAutoTurbo = new() { AutoSize = true, Checked = true };
     private readonly CheckBox _chkAutoCompression = new() { AutoSize = true, Checked = true };
+    private readonly CheckBox _chkAutoPipeline = new() { AutoSize = true, Checked = true };
     private int _lastConfirmedWorkers = TransferConcurrencyPolicy.DefaultWorkers;
     private bool _suppressWorkersWarn = false;
     private readonly CheckBox _chkSkipSameSize = new() { AutoSize = true, Checked = true, Anchor = AnchorStyles.Left };
@@ -474,6 +475,8 @@ public class MainForm : Form
             _chkAutoTurbo.Checked = _settings.EnableAutoTurboConcurrency;
             _chkAutoCompression.Checked = _settings.EnableAutoCompression;
             _engine.EnableAutoCompression = _settings.EnableAutoCompression;
+            _chkAutoPipeline.Checked = _settings.EnableAutoPipeline;
+            _engine.EnableAutoPipeline = _settings.EnableAutoPipeline;
             _engine.EnableDetailedPerformanceLog = _settings.EnableDetailedPerformanceLog;
             int initMax = TransferConcurrencyPolicy.GetMaxWorkersForProtocol(GetSelectedEncryptionOption());
             _numWorkers.Maximum = initMax;
@@ -1000,16 +1003,18 @@ public class MainForm : Form
         _chkEnableFilter.Margin = new Padding(2, 4, 4, 4);
         _chkAutoTurbo.Margin = new Padding(8, 4, 4, 4);
         _chkAutoCompression.Margin = new Padding(6, 4, 4, 4);
+        _chkAutoPipeline.Margin = new Padding(6, 4, 4, 4);
         _chkSkipSameSize.Margin = new Padding(8, 4, 4, 4);
         _themedChecks.Add(_chkAutoTurbo);
         _themedChecks.Add(_chkAutoCompression);
+        _themedChecks.Add(_chkAutoPipeline);
         _chkUploadBackup.Margin = new Padding(4, 4, 4, 4);
         _themedChecks.Add(_chkEnableFilter);
         _themedChecks.Add(_chkSkipSameSize);
         _themedChecks.Add(_chkUploadBackup);
         _lblWorkers = CreateLabel("", new Padding(8, 4, 2, 4));
         _lblRemoteArchive = CreateLabel("", new Padding(4, 4, 2, 4));
-        _transferSettingsPanel.Controls.AddRange(new Control[] { _chkEnableFilter, _txtFilterFolder, _chkAutoTurbo, _chkAutoCompression, _lblWorkers, _numWorkers, _chkSkipSameSize, CreateSeparator(), _chkUploadBackup, _txtUploadBackupDir, _btnUploadBackupBrowse, _btnUploadBackupOpen, CreateSeparator(), _lblRemoteArchive, _cmbRemoteArchiveMode, _txtRemoteArchiveTrashDir, _btnRemoteArchiveSettings, _btnOpenRemoteTrash });
+        _transferSettingsPanel.Controls.AddRange(new Control[] { _chkEnableFilter, _txtFilterFolder, _chkAutoTurbo, _chkAutoCompression, _chkAutoPipeline, _lblWorkers, _numWorkers, _chkSkipSameSize, CreateSeparator(), _chkUploadBackup, _txtUploadBackupDir, _btnUploadBackupBrowse, _btnUploadBackupOpen, CreateSeparator(), _lblRemoteArchive, _cmbRemoteArchiveMode, _txtRemoteArchiveTrashDir, _btnRemoteArchiveSettings, _btnOpenRemoteTrash });
 
         var viewCompareBar = new FlowLayoutPanel { Dock = DockStyle.Top, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Padding = new Padding(8, 3, 8, 3), WrapContents = true };
         _themedSubPanels.Add(viewCompareBar);
@@ -1550,6 +1555,8 @@ public class MainForm : Form
         _toolTip.SetToolTip(_chkAutoTurbo, T("tip.auto_turbo"));
         _chkAutoCompression.Text = T("action.auto_compression");
         _toolTip.SetToolTip(_chkAutoCompression, T("tip.auto_compression"));
+        _chkAutoPipeline.Text = T("action.auto_pipeline");
+        _toolTip.SetToolTip(_chkAutoPipeline, T("tip.auto_pipeline"));
         _toolTip.SetToolTip(_numWorkers, T("tip.workers_dynamic"));
         _toolTip.SetToolTip(_chkSkipSameSize, T("tip.skip_same"));
         _toolTip.SetToolTip(_btnPreview, T("tip.preview"));
@@ -3357,6 +3364,13 @@ public class MainForm : Form
             _engine.EnableAutoCompression = _chkAutoCompression.Checked;
             AppSettingsManager.Save(_settings);
         };
+        _chkAutoPipeline.CheckedChanged += (_, _) =>
+        {
+            _settings.EnableAutoPipeline = _chkAutoPipeline.Checked;
+            _settings.UserExplicitlyConfiguredAutoPipeline = true;
+            _engine.EnableAutoPipeline = _chkAutoPipeline.Checked;
+            AppSettingsManager.Save(_settings);
+        };
         _numWorkers.ValueChanged += (_, _) =>
         {
             if (_suppressWorkersWarn) return;
@@ -3937,6 +3951,7 @@ public class MainForm : Form
         _settings.DefaultWorkers = (int)_numWorkers.Value;
         _settings.EnableAutoTurboConcurrency = _chkAutoTurbo.Checked;
         _settings.EnableAutoCompression = _chkAutoCompression.Checked;
+        _settings.EnableAutoPipeline = _chkAutoPipeline.Checked;
         _settings.SkipSameSize = _chkSkipSameSize.Checked;
         _settings.EnableUploadBackup = _chkUploadBackup.Checked;
         _settings.UploadBackupDir = _txtUploadBackupDir.Text.Trim();
@@ -7658,7 +7673,23 @@ public class MainForm : Form
         }
 
         int total = Volatile.Read(ref _progTotal);
-        if (total > 0)
+        if (total <= 0)
+        {
+            int doneDisc = Volatile.Read(ref _progCompleted);
+            int skipDisc = Volatile.Read(ref _progSkipped);
+            int failDisc = Volatile.Read(ref _progFailed);
+            long bytesDisc = Interlocked.Read(ref _progBytes);
+            if (doneDisc > 0 || skipDisc > 0 || failDisc > 0 || bytesDisc > 0)
+            {
+                if (_progressBar.Style != ProgressBarStyle.Marquee) _progressBar.Style = ProgressBarStyle.Marquee;
+                double secDisc = Math.Max(0.1, _transferWatch.Elapsed.TotalSeconds);
+                string speedDisc = _transferWatch.IsRunning ? T("status.speed", FormatBytes((long)(bytesDisc / secDisc))) : "";
+                string tagDisc = ServerProtectionHelper.FormatCompactSessionTag(_engine.ActiveServerContext, T);
+                string pfxDisc = string.IsNullOrEmpty(tagDisc) ? "" : tagDisc + " ";
+                _lblStatus.Text = pfxDisc + T("status.pipeline_discovering_progress", doneDisc, skipDisc, failDisc, FormatBytes(bytesDisc), speedDisc);
+            }
+        }
+        else if (total > 0)
         {
             int done = Volatile.Read(ref _progCompleted);
             int skip = Volatile.Read(ref _progSkipped);

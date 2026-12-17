@@ -22678,5 +22678,785 @@ public sealed class PlatformServicesTests : IDisposable
         Assert.NotNull(omittedSize);
         Assert.Equal(-1L, omittedSize!.Size);
     }
+
+    [Fact]
+    public async Task FtpRemoteStorageClient_WireTelemetryLoggerCountsAllCommandsAndRepliesBeyond5ItemLastRepliesCap()
+    {
+        // v2.1.0 Review P2-01 (fixed in v2.2.0):
+        var listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+        listener.Start();
+        int port = ((System.Net.IPEndPoint)listener.LocalEndpoint).Port;
+        int serverCommandsReceived = 0;
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+
+        Task serverTask = Task.Run(async () =>
+        {
+            try
+            {
+                using var tcp = await listener.AcceptTcpClientAsync(cts.Token);
+                using var ns = tcp.GetStream();
+                using var reader = new StreamReader(ns, Encoding.ASCII, leaveOpen: true);
+                using var writer = new StreamWriter(ns, Encoding.ASCII, leaveOpen: true) { NewLine = "\r\n", AutoFlush = true };
+                await writer.WriteLineAsync("220 MockWireCount Ready");
+                while (!cts.IsCancellationRequested)
+                {
+                    string? line = await reader.ReadLineAsync(cts.Token);
+                    if (line == null) break;
+                    Interlocked.Increment(ref serverCommandsReceived);
+                    string cmd = line.Split(' ', 2)[0].ToUpperInvariant();
+                    switch (cmd)
+                    {
+                        case "USER": await writer.WriteLineAsync("331 Password required"); break;
+                        case "PASS": await writer.WriteLineAsync("230 Logged in"); break;
+                        case "FEAT":
+                            await writer.WriteLineAsync("211-Features:");
+                            await writer.WriteLineAsync(" MLST type*;size*;");
+                            await writer.WriteLineAsync(" UTF8");
+                            await writer.WriteLineAsync("211 End");
+                            break;
+                        case "SYST": await writer.WriteLineAsync("215 UNIX Type: L8"); break;
+                        case "PWD": await writer.WriteLineAsync("257 \"/\" is current directory"); break;
+                        case "NOOP": await writer.WriteLineAsync("200 NOOP ok"); break;
+                        case "MLST": await writer.WriteLineAsync("550 No such file"); break;
+                        case "QUIT": await writer.WriteLineAsync("221 Bye"); return;
+                        default: await writer.WriteLineAsync("200 OK"); break;
+                    }
+                }
+            }
+            catch { }
+        });
+
+        try
+        {
+            var info = new FtpConnectionInfo("127.0.0.1", port, "u", "p", EncryptionOption.PlainFtp);
+            var mon = new TransferPerformanceMonitor("PlainFtp", "Upload", true, false, 10, 1, () => TimeSpan.FromSeconds(1.0));
+            await using var cli = new FtpRemoteStorageClient(info);
+            cli.AttachWireFtpTrafficObserver((cmds, succ, trans, perm) => mon.RecordWireFtpTraffic(cmds, succ, trans, perm));
+            cli.AttachAutoCommandEventObserver(ev => mon.RecordAutoCommandEvent(ev));
+
+            await cli.ConnectAsync(info, null, cts.Token, FluentFTP.FtpEncryptionMode.None);
+            for (int i = 0; i < 8; i++) await cli.SendKeepAliveAsync(cts.Token);
+            await cli.CheckFileExistsThreeStateAsync("/missing1.txt", isManagedInternalTempFile: false, parentDirGuaranteedAccessible: true, cts.Token);
+            await cli.CheckFileExistsThreeStateAsync("/missing2.txt", isManagedInternalTempFile: false, parentDirGuaranteedAccessible: true, cts.Token);
+
+            var rep = mon.BuildFinalReport(1, completedOverride: 1, transferredBytesOverride: 0);
+            var d = rep.DetailedDiagnostics!;
+            Assert.True(d.WireFtpCommandCount >= 12, $"Expected >=12 wire commands, got {d.WireFtpCommandCount}");
+            Assert.True(d.WireFtpReplyCount >= 13, $"Expected >=13 wire replies (incl. 220 banner), got {d.WireFtpReplyCount}");
+            Assert.True(d.WireFtpSuccessReplyCount >= 11);
+            Assert.True(d.WireFtpPermanentErrorReplyCount >= 2);
+            Assert.True(d.WireFtpCommandCount >= Volatile.Read(ref serverCommandsReceived) - 1);
+            Assert.Equal(2, d.RawMlstAttempts);
+            Assert.Equal(2, d.RawMlstNotFound);
+            Assert.Equal(0, d.RawMlstSucceeded);
+            Assert.Equal(0, d.RawMlstFailed);
+        }
+        finally
+        {
+            cts.Cancel();
+            try { listener.Stop(); } catch { }
+            try { await Task.WhenAny(serverTask, Task.Delay(500)); } catch { }
+        }
+    }
+
+    [Fact]
+    public void TransferPerformanceMonitor_GranularAutoCommandEventsSeparateAttemptsSuccessFallbackNotFoundAndFailed()
+    {
+        // v2.1.0 Review P2-02 (fixed in v2.2.0):
+        var mon = new TransferPerformanceMonitor("PlainFtp", "Upload", true, false, 10, 3, () => TimeSpan.FromSeconds(1.0));
+        mon.RecordWireFtpTraffic(commandsSent: 25, successReplies: 22, transientErrorReplies: 1, permanentErrorReplies: 3);
+        mon.RecordAutoCommandEvent(AutoCommandEventKind.NoCheckAttempt);
+        mon.RecordAutoCommandEvent(AutoCommandEventKind.NoCheckSucceeded);
+        mon.RecordAutoCommandEvent(AutoCommandEventKind.NoCheckAttempt);
+        mon.RecordAutoCommandEvent(AutoCommandEventKind.NoCheckFallback);
+        mon.RecordAutoCommandEvent(AutoCommandEventKind.RawMlstAttempt);
+        mon.RecordAutoCommandEvent(AutoCommandEventKind.RawMlstSucceeded);
+        mon.RecordAutoCommandEvent(AutoCommandEventKind.RawMlstAttempt);
+        mon.RecordAutoCommandEvent(AutoCommandEventKind.RawMlstNotFound);
+        mon.RecordAutoCommandEvent(AutoCommandEventKind.RawMlstAttempt);
+        mon.RecordAutoCommandEvent(AutoCommandEventKind.RawMlstFallback);
+        mon.RecordAutoCommandEvent(AutoCommandEventKind.RawMlstAttempt);
+        mon.RecordAutoCommandEvent(AutoCommandEventKind.RawMlstFailed);
+
+        var rep = mon.BuildFinalReport(3, completedOverride: 1, transferredBytesOverride: 100);
+        var d = rep.DetailedDiagnostics!;
+        Assert.Equal(25, d.WireFtpCommandCount);
+        Assert.Equal(26, d.WireFtpReplyCount);
+        Assert.Equal(22, d.WireFtpSuccessReplyCount);
+        Assert.Equal(1, d.WireFtpTransientErrorReplyCount);
+        Assert.Equal(3, d.WireFtpPermanentErrorReplyCount);
+        Assert.Equal(2, d.NoCheckAttempts);
+        Assert.Equal(1, d.NoCheckSucceeded);
+        Assert.Equal(1, d.NoCheckFallbacks);
+        Assert.Equal(4, d.RawMlstAttempts);
+        Assert.Equal(1, d.RawMlstSucceeded);
+        Assert.Equal(1, d.RawMlstNotFound);
+        Assert.Equal(1, d.RawMlstFallbacks);
+        Assert.Equal(1, d.RawMlstFailed);
+
+        string js = rep.ToJson();
+        Assert.Contains("\"wireFtpCommandCount\": 25", js);
+        Assert.Contains("\"autoCommandBreakdown\"", js);
+        Assert.Contains("\"noCheckAttempts\": 2", js);
+        Assert.Contains("\"noCheckSucceeded\": 1", js);
+        Assert.Contains("\"noCheckFallbacks\": 1", js);
+        Assert.Contains("\"rawMlstFailed\": 1", js);
+    }
+
+    [Fact]
+    public void UploadRecoveryJournal_ImmediatelyTrimsOversizedWalScratchBuffersAfterLargeRecordWrite()
+    {
+        // v2.1.0 Review P3-01 (fixed in v2.2.0):
+        string jDir = Path.Combine(_tempRoot, "v220_wal_trim_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(jDir);
+        string? prevDir = UploadRecoveryJournal.JournalDirectoryOverride;
+        string resKey = FtpTransferEngine.BuildResourceKey("127.0.0.1", 21, "trimu");
+        try
+        {
+            UploadRecoveryJournal.JournalDirectoryOverride = jDir;
+            using (UploadRecoveryJournal.BeginBatchScope())
+            {
+                var seed = new UploadJournalEntry
+                {
+                    Id = "seed-trim", Host = "127.0.0.1", Port = 21, User = "trimu",
+                    ResourceKey = resKey, SiteKey = resKey,
+                    RemotePath = "/t/s.txt", TempRemotePath = "/t/.ts", OldRemotePath = "/t/.os",
+                    ExpectedNewSize = 10, State = UploadJournalState.TempUploadPending
+                };
+                UploadRecoveryJournal.RegisterNewStrict(seed);
+                UploadRecoveryJournal.RemoveStrict(seed.Id);
+
+                var huge = new UploadJournalEntry
+                {
+                    Id = "huge-trim", Host = "127.0.0.1", Port = 21, User = "trimu",
+                    ResourceKey = resKey, SiteKey = resKey,
+                    RemotePath = "/t/huge.txt", TempRemotePath = "/t/.th", OldRemotePath = "/t/.oh",
+                    ExpectedNewSize = 100, State = UploadJournalState.TempUploadPending,
+                    Note = new string('X', 80_000)
+                };
+                UploadRecoveryJournal.RegisterNewStrict(huge);
+                Assert.True(UploadRecoveryJournal.MaxRetainedWalScratchBufferCapacityForTest <= 65536);
+                UploadRecoveryJournal.RemoveStrict(huge.Id);
+            }
+        }
+        finally
+        {
+            UploadRecoveryJournal.JournalDirectoryOverride = prevDir;
+        }
+    }
+
+    [Fact]
+    public async Task AutoPipelineCoordinator_OverlapsDiscoveryPreparationAndTransferBeforeDiscoveryCompletes()
+    {
+        // v2.2.0 Auto-Pipeline Test #1:
+        var firstTransferStarted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        bool discoverySawOverlap = false;
+
+        async IAsyncEnumerable<IReadOnlyList<string>> DiscoverAsync([System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken tok)
+        {
+            yield return new[] { "/d1/a.bin", "/d1/b.bin" };
+            var started = await Task.WhenAny(firstTransferStarted.Task, Task.Delay(2000, tok));
+            discoverySawOverlap = ReferenceEquals(started, firstTransferStarted.Task);
+            yield return new[] { "/d2/c.bin", "/d2/d.bin" };
+        }
+
+        var createdDirs = new ConcurrentBag<string>();
+        using var dirPrep = new SingleFlightDirectoryPreparer(
+            createDirectoryAsync: (d, _) => { createdDirs.Add(d); return Task.FromResult(true); },
+            maxParallelism: 2);
+
+        var summary = await AutoPipelineCoordinator.RunPipelinedAsync<string>(
+            discoveryBatches: DiscoverAsync(CancellationToken.None),
+            validateJobAsync: (_, _) => ValueTask.FromResult(true),
+            jobKeySelector: p => p,
+            remoteParentDirSelector: p => p[..p.LastIndexOf('/')],
+            transferAndCommitJobAsync: async (_, tok) =>
+            {
+                firstTransferStarted.TrySetResult(true);
+                await Task.Delay(15, tok);
+                return true;
+            },
+            sessionId: "sess-overlap",
+            options: new AutoPipelineOptions(Enabled: true, ReadyQueueCapacity: 32),
+            protocol: EncryptionOption.PlainFtp,
+            requiresSafetyBarrier: false,
+            workerCount: 2,
+            directoryPreparer: dirPrep);
+
+        Assert.True(discoverySawOverlap, "Expected transfer of Batch #1 to start BEFORE discovery completed!");
+        Assert.Equal(4, summary.DiscoveredCount);
+        Assert.Equal(4, summary.TransferredCount);
+        Assert.Equal(0, summary.FailedCount);
+        Assert.True(summary.Diagnostics.DiscoveryTransferOverlapDuration > TimeSpan.Zero);
+        Assert.Equal(2, dirPrep.CreatedCount);
+    }
+
+    [Fact]
+    public async Task AutoPipelineCoordinator_SafetyBarrierBlocksAllMutationsUntilFullDiscoveryAndApprovalRelease()
+    {
+        // v2.2.0 Auto-Pipeline Test #2 & #3:
+        var barrier = new AutoPipelineSafetyBarrier();
+        int mutationBeforeRelease = 0;
+        var transferred = new ConcurrentBag<string>();
+
+        async IAsyncEnumerable<IReadOnlyList<string>> DiscoverAsync([System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken tok)
+        {
+            yield return new[] { "/a/ok1.txt", "/a/INVALID.txt" };
+            await Task.Delay(25, tok);
+            yield return new[] { "/a/ok2.txt" };
+        }
+
+        using var dirPrep = new SingleFlightDirectoryPreparer(
+            createDirectoryAsync: (_, _) =>
+            {
+                if (!barrier.IsReleased) Interlocked.Increment(ref mutationBeforeRelease);
+                return Task.FromResult(true);
+            });
+
+        Task<AutoPipelineCoordinator.PipelineExecutionSummary<string>> runTask = AutoPipelineCoordinator.RunPipelinedAsync<string>(
+            discoveryBatches: DiscoverAsync(CancellationToken.None),
+            validateJobAsync: (p, _) => ValueTask.FromResult(!p.Contains("INVALID", StringComparison.Ordinal)),
+            jobKeySelector: p => p,
+            remoteParentDirSelector: p => p[..p.LastIndexOf('/')],
+            transferAndCommitJobAsync: (p, _) =>
+            {
+                if (!barrier.IsReleased) Interlocked.Increment(ref mutationBeforeRelease);
+                transferred.Add(p);
+                return Task.FromResult(true);
+            },
+            sessionId: "sess-barrier",
+            options: AutoPipelineOptions.Default,
+            protocol: EncryptionOption.PlainFtp,
+            requiresSafetyBarrier: true,
+            workerCount: 2,
+            directoryPreparer: dirPrep,
+            externalSafetyBarrier: barrier);
+
+        await Task.Delay(120);
+        Assert.Equal(0, Volatile.Read(ref mutationBeforeRelease));
+        Assert.Empty(transferred);
+
+        barrier.Release();
+        var summary = await runTask;
+
+        Assert.Equal(0, Volatile.Read(ref mutationBeforeRelease));
+        Assert.Equal(3, summary.DiscoveredCount);
+        Assert.Equal(2, summary.ValidatedCount);
+        Assert.Equal(2, summary.TransferredCount);
+        Assert.DoesNotContain("/a/INVALID.txt", transferred);
+        Assert.True(summary.Diagnostics.SafetyBarrierWaitDuration > TimeSpan.Zero);
+    }
+
+    [Fact]
+    public async Task SingleFlightDirectoryPreparer_DeduplicatesConcurrentMkdEnforcesParentOrderAndBlocksFailedSubtreeOnly()
+    {
+        // v2.2.0 Auto-Pipeline Test #4 & #5:
+        var createdOrder = new ConcurrentQueue<string>();
+        var createdCounts = new ConcurrentDictionary<string, int>(StringComparer.Ordinal);
+        using var prep = new SingleFlightDirectoryPreparer(
+            createDirectoryAsync: async (dir, tok) =>
+            {
+                await Task.Delay(15, tok);
+                createdCounts.AddOrUpdate(dir, 1, (_, c) => c + 1);
+                if (dir == "/bad") throw new IOException("550 Permission denied");
+                createdOrder.Enqueue(dir);
+                return true;
+            },
+            maxParallelism: 4);
+
+        var okTasks = Enumerable.Range(0, 8).Select(_ => prep.EnsureDirectoryReadyAsync("/ok/sub/leaf", CancellationToken.None)).ToArray();
+        var badTasks = new[]
+        {
+            prep.EnsureDirectoryReadyAsync("/bad/child1", CancellationToken.None),
+            prep.EnsureDirectoryReadyAsync("/bad/child1/deep", CancellationToken.None),
+            prep.EnsureDirectoryReadyAsync("/bad/child2", CancellationToken.None)
+        };
+
+        var okResults = await Task.WhenAll(okTasks);
+        var badResults = await Task.WhenAll(badTasks);
+
+        Assert.All(okResults, r => Assert.NotEqual(DirectoryPreparationStatus.Failed, r.Status));
+        Assert.All(badResults, r => Assert.Equal(DirectoryPreparationStatus.Failed, r.Status));
+
+        Assert.Equal(1, createdCounts["/ok"]);
+        Assert.Equal(1, createdCounts["/ok/sub"]);
+        Assert.Equal(1, createdCounts["/ok/sub/leaf"]);
+        Assert.Equal(1, createdCounts["/bad"]);
+        Assert.False(createdCounts.ContainsKey("/bad/child1"));
+        Assert.False(createdCounts.ContainsKey("/bad/child1/deep"));
+        Assert.True(prep.DeduplicatedHits >= 7);
+
+        var orderList = createdOrder.ToList();
+        Assert.True(orderList.IndexOf("/ok") < orderList.IndexOf("/ok/sub"));
+        Assert.True(orderList.IndexOf("/ok/sub") < orderList.IndexOf("/ok/sub/leaf"));
+    }
+
+    [Fact]
+    public async Task BoundedPipelineJobQueue_EnforcesCapacityBackpressureDeduplicationSessionIsolationAndHighVolumeIntegrity()
+    {
+        // v2.2.0 Auto-Pipeline Test #6, #7, #11, #18:
+        var queue = new BoundedPipelineJobQueue<int>(capacity: 16, expectedSessionId: "sess-live", jobKeySelector: x => $"job-{x}");
+
+        Assert.False(await queue.TryEnqueueAsync(999999, "sess-OLD", CancellationToken.None));
+        Assert.Equal(1, queue.StaleSessionRejectedCount);
+
+        var consumed = new ConcurrentBag<int>();
+        Task producer = Task.Run(async () =>
+        {
+            for (int i = 0; i < 600; i++)
+            {
+                await queue.TryEnqueueAsync(i, "sess-live", CancellationToken.None);
+            }
+            Assert.False(await queue.TryEnqueueAsync(0, "sess-live", CancellationToken.None));
+            queue.Complete();
+        });
+
+        Task[] consumers = Enumerable.Range(0, 3).Select(_ => Task.Run(async () =>
+        {
+            while (true)
+            {
+                var (hasItem, item) = await queue.ReadNextTrackedAsync(CancellationToken.None);
+                if (!hasItem) break;
+                consumed.Add(item);
+                if (item < 40) await Task.Delay(3);
+            }
+        })).ToArray();
+
+        await Task.WhenAll(producer, Task.WhenAll(consumers));
+
+        Assert.Equal(600, queue.EnqueuedCount);
+        Assert.Equal(600, queue.DequeuedCount);
+        Assert.Equal(1, queue.DuplicateRejectedCount);
+        Assert.True(queue.PeakDepth <= 16);
+        Assert.True(queue.ProducerBackpressureDuration > TimeSpan.Zero);
+        Assert.Equal(600, consumed.Distinct().Count());
+    }
+
+    [Fact]
+    public async Task AutoPipelineCoordinator_PropagatesCancellationAndProducerExceptionsWithoutDeadlockOrLeak()
+    {
+        // v2.2.0 Auto-Pipeline Test #8 & #9:
+        using var cancelCts = new CancellationTokenSource();
+        async IAsyncEnumerable<IReadOnlyList<int>> SlowDiscoverAsync([System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken tok)
+        {
+            yield return new[] { 1, 2 };
+            await Task.Delay(5000, tok);
+        }
+
+        Task cancelRun = AutoPipelineCoordinator.RunPipelinedAsync<int>(
+            discoveryBatches: SlowDiscoverAsync(cancelCts.Token),
+            validateJobAsync: (_, _) => ValueTask.FromResult(true),
+            jobKeySelector: x => x.ToString(),
+            remoteParentDirSelector: _ => "/",
+            transferAndCommitJobAsync: async (_, tok) => { await Task.Delay(10, tok); return true; },
+            sessionId: "s-cancel",
+            options: AutoPipelineOptions.Default,
+            protocol: EncryptionOption.PlainFtp,
+            requiresSafetyBarrier: false,
+            workerCount: 2,
+            ct: cancelCts.Token);
+
+        await Task.Delay(40);
+        cancelCts.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => cancelRun);
+
+        async IAsyncEnumerable<IReadOnlyList<int>> FaultingDiscoverAsync([System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken tok)
+        {
+            yield return new[] { 1 };
+            await Task.Yield();
+            throw new IOException("Discovery disk read failure");
+        }
+
+        var ex = await Assert.ThrowsAsync<IOException>(() =>
+            AutoPipelineCoordinator.RunPipelinedAsync<int>(
+                discoveryBatches: FaultingDiscoverAsync(CancellationToken.None),
+                validateJobAsync: (_, _) => ValueTask.FromResult(true),
+                jobKeySelector: x => x.ToString(),
+                remoteParentDirSelector: _ => "/",
+                transferAndCommitJobAsync: (_, _) => Task.FromResult(true),
+                sessionId: "s-fault",
+                options: AutoPipelineOptions.Default,
+                protocol: EncryptionOption.PlainFtp,
+                requiresSafetyBarrier: false,
+                workerCount: 2));
+        Assert.Contains("Discovery disk read failure", ex.Message);
+    }
+
+    [Fact]
+    public async Task BoundedPipelineJobQueue_DrainRemainingForFallbackNeverDuplicatesAlreadyConsumedJobs()
+    {
+        // v2.2.0 Auto-Pipeline Test #18:
+        var queue = new BoundedPipelineJobQueue<string>(capacity: 32, expectedSessionId: "s-fb", jobKeySelector: x => x);
+        await queue.EnqueueBatchAsync(new[] { "f1", "f2", "f3", "f4", "f5" }, "s-fb", CancellationToken.None);
+
+        var (ok1, j1) = await queue.ReadNextTrackedAsync(CancellationToken.None);
+        var (ok2, j2) = await queue.ReadNextTrackedAsync(CancellationToken.None);
+        Assert.True(ok1 && ok2);
+
+        var remaining = queue.DrainRemainingForFallback();
+        Assert.Equal(3, remaining.Count);
+        Assert.DoesNotContain(j1, remaining);
+        Assert.DoesNotContain(j2, remaining);
+        Assert.Equal(new[] { "f3", "f4", "f5" }, remaining);
+    }
+
+    [Fact]
+    public void AutoPipelinePolicy_EvaluatesAll5ProtocolsSafetyFallbackAndServerCapsDeterministically()
+    {
+        // v2.2.0 Auto-Pipeline Test #12 & #20:
+        var ftp = AutoPipelinePolicy.EvaluateEligibility(AutoPipelineOptions.Default, EncryptionOption.PlainFtp, 100, true, false, false, null);
+        Assert.True(ftp.UseAutoPipeline && ftp.UseSingleFlightDirectoryPrep);
+
+        var ftps = AutoPipelinePolicy.EvaluateEligibility(AutoPipelineOptions.Default, EncryptionOption.ExplicitFtps, 100, true, false, false, null);
+        Assert.True(ftps.UseAutoPipeline && ftps.UseSingleFlightDirectoryPrep);
+
+        var sftp = AutoPipelinePolicy.EvaluateEligibility(AutoPipelineOptions.Default, EncryptionOption.Sftp, 100, true, false, false, null);
+        Assert.True(sftp.UseAutoPipeline && sftp.UseSingleFlightDirectoryPrep);
+
+        var webdav = AutoPipelinePolicy.EvaluateEligibility(AutoPipelineOptions.Default, EncryptionOption.WebDavHttps, 100, true, false, false, null);
+        Assert.True(webdav.UseAutoPipeline && webdav.UseSingleFlightDirectoryPrep);
+
+        var s3 = AutoPipelinePolicy.EvaluateEligibility(AutoPipelineOptions.Default, EncryptionOption.AmazonS3, 100, true, false, false, null);
+        Assert.True(s3.UseAutoPipeline);
+        Assert.False(s3.UseSingleFlightDirectoryPrep);
+
+        var userOff = AutoPipelinePolicy.EvaluateEligibility(new AutoPipelineOptions(Enabled: false), EncryptionOption.PlainFtp, 100, true, false, false, null);
+        Assert.False(userOff.UseAutoPipeline);
+        Assert.Equal("UserDisabled", userOff.FallbackReason);
+
+        var overload = AutoPipelinePolicy.EvaluateEligibility(AutoPipelineOptions.Default, EncryptionOption.PlainFtp, 100, true, false, false, learnedServerCap: 1);
+        Assert.False(overload.UseAutoPipeline);
+        Assert.Equal("ServerOverloadCap", overload.FallbackReason);
+
+        var memLow = AutoPipelinePolicy.EvaluateEligibility(new AutoPipelineOptions(MemoryPressureSoftLimitBytes: 64L * 1024 * 1024), EncryptionOption.PlainFtp, 100, true, false, false, null, currentWorkingSetBytes: 128L * 1024 * 1024);
+        Assert.False(memLow.UseAutoPipeline);
+        Assert.Equal("MemoryPressure", memLow.FallbackReason);
+
+        var conflict = AutoPipelinePolicy.EvaluateEligibility(AutoPipelineOptions.Default, EncryptionOption.PlainFtp, 100, true, false, hasUnresolvedPathConflicts: true, null);
+        Assert.False(conflict.UseAutoPipeline);
+        Assert.True(conflict.RequiresSafetyBarrier);
+        Assert.Equal("UnresolvedPathConflict", conflict.FallbackReason);
+    }
+
+    [Fact]
+    public void TransferPerformanceMonitor_AutoPipelineDiagnosticsExportsAll20FieldsAndNullForUnmeasured()
+    {
+        // v2.2.0 Auto-Pipeline Test #22:
+        var mon = new TransferPerformanceMonitor("PlainFtp", "Upload", true, false, 100, 3, () => TimeSpan.FromSeconds(2.5));
+        var tracker = new AutoPipelineRuntimeTracker(enabled: true);
+        tracker.RecordDiscoveryDuration(TimeSpan.FromMilliseconds(120));
+        tracker.RecordValidationDuration(TimeSpan.FromMilliseconds(15));
+        tracker.RecordPreparationDuration(TimeSpan.FromMilliseconds(45));
+        tracker.MarkFirstJobReady(TimeSpan.FromMilliseconds(20));
+        tracker.MarkFirstTransferStarted(TimeSpan.FromMilliseconds(25));
+        tracker.RecordWorkerIdleDuration(TimeSpan.FromMilliseconds(12));
+        tracker.RecordDirectoryPreparationWait(TimeSpan.FromMilliseconds(30));
+        tracker.RecordCommitWait(TimeSpan.FromMilliseconds(80));
+        tracker.RecordPipelineDrainDuration(TimeSpan.FromMilliseconds(10));
+        tracker.SamplePeakMemoryBytes(32L * 1024 * 1024);
+        mon.SetAutoPipelineDiagnostics(tracker.BuildSnapshot());
+
+        var rep = mon.BuildFinalReport(3, completedOverride: 100, transferredBytesOverride: 102400);
+        var ap = rep.AutoPipeline!;
+        Assert.True(ap.AutoPipelineEnabled);
+        Assert.Null(ap.AutoPipelineFallbackReason);
+        Assert.Equal(TimeSpan.FromMilliseconds(120), ap.DiscoveryDuration);
+        Assert.Equal(TimeSpan.FromMilliseconds(15), ap.ValidationDuration);
+        Assert.Equal(TimeSpan.FromMilliseconds(45), ap.PreparationDuration);
+        Assert.Null(ap.SafetyBarrierWaitDuration);
+        Assert.Null(ap.QueueEmptyDuration);
+        Assert.Equal(32L * 1024 * 1024, ap.PipelinePeakMemoryBytes);
+
+        string txt = rep.FormatTextReport();
+        Assert.Contains("Auto-Pipeline(ON)", txt);
+        Assert.Contains("Barrier(壁)=未計測", txt);
+
+        string js = rep.ToJson();
+        Assert.Contains("\"autoPipeline\"", js);
+        Assert.Contains("\"autoPipelineEnabled\": true", js);
+        Assert.Contains("\"discoveryDurationWallSeconds\": 0.12", js);
+        Assert.Contains("\"safetyBarrierWaitDurationWallSeconds\": null", js);
+        Assert.Contains("\"queueEmptyDurationAccumulatedSeconds\": null", js);
+        Assert.Contains("\"pipelinePeakMemoryBytes\": 33554432", js);
+    }
+
+    [Fact]
+    public void AppSettingsManager_V220MigratesEnableAutoPipelineDefaultOnAndPreservesExplicitOff()
+    {
+        // v2.2.0 GUI / Settings migration test:
+        var v6Json = """{"SettingsVersion": 6, "EnableAutoTurboConcurrency": true, "EnableAutoCompression": true}""";
+        var upgraded = AppSettingsManager.DeserializeWithMigration(v6Json);
+        Assert.Equal(AppSettings.CurrentSettingsVersion, upgraded.SettingsVersion);
+        Assert.True(upgraded.EnableAutoPipeline);
+
+        var explicitOffJson = """{"SettingsVersion": 7, "EnableAutoPipeline": false, "UserExplicitlyConfiguredAutoPipeline": true}""";
+        var preservedOff = AppSettingsManager.DeserializeWithMigration(explicitOffJson);
+        Assert.False(preservedOff.EnableAutoPipeline);
+        Assert.True(preservedOff.UserExplicitlyConfiguredAutoPipeline);
+    }
+
+    [Fact]
+    public async Task FtpTransferEngine_RealLoopbackFtpUploadProducesIdenticalSha256WithAutoPipelineOnAndOff()
+    {
+        // v2.2.0 Auto-Pipeline Test #21 (Real local FTP server E2E ON vs OFF parity!):
+        string rootDir = Path.Combine(_tempRoot, "v220_e2e_ftp_" + Guid.NewGuid().ToString("N"));
+        string localSrcDir = Path.Combine(rootDir, "src");
+        string serverRootOn = Path.Combine(rootDir, "srv_on");
+        string serverRootOff = Path.Combine(rootDir, "srv_off");
+        string journalDir = Path.Combine(rootDir, "journal");
+        Directory.CreateDirectory(Path.Combine(localSrcDir, "subA"));
+        Directory.CreateDirectory(Path.Combine(localSrcDir, "subB"));
+        Directory.CreateDirectory(serverRootOn);
+        Directory.CreateDirectory(serverRootOff);
+        Directory.CreateDirectory(journalDir);
+
+        string? prevJournalDir = UploadRecoveryJournal.JournalDirectoryOverride;
+        UploadRecoveryJournal.JournalDirectoryOverride = journalDir;
+
+        var expectedSha = new Dictionary<string, string>(StringComparer.Ordinal);
+        for (int i = 0; i < 6; i++)
+        {
+            string sub = i % 2 == 0 ? "subA" : "subB";
+            string rel = $"{sub}/file_{i}.bin";
+            string full = Path.Combine(localSrcDir, sub, $"file_{i}.bin");
+            byte[] payload = Encoding.UTF8.GetBytes($"FTPDX_V220_E2E_PAYLOAD_{i}_" + new string((char)('A' + i), 512));
+            File.WriteAllBytes(full, payload);
+            expectedSha[rel] = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(payload)).ToLowerInvariant();
+        }
+
+        async Task<(TransferResult Result, Dictionary<string, string> UploadedShas)> RunAgainstLoopbackFtpAsync(string srvRoot, bool autoPipelineOn)
+        {
+            var listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+            listener.Start();
+            int port = ((System.Net.IPEndPoint)listener.LocalEndpoint).Port;
+            using var srvCts = new CancellationTokenSource(TimeSpan.FromSeconds(25));
+
+            string ResolveLocal(string rem)
+            {
+                string norm = rem.Replace('\\', '/').TrimStart('/');
+                return Path.Combine(srvRoot, norm.Replace('/', Path.DirectorySeparatorChar));
+            }
+
+            Task acceptLoop = Task.Run(async () =>
+            {
+                try
+                {
+                    while (!srvCts.IsCancellationRequested)
+                    {
+                        var tcp = await listener.AcceptTcpClientAsync(srvCts.Token);
+                        _ = Task.Run(async () =>
+                        {
+                            System.Net.Sockets.TcpListener? dataL = null;
+                            string? rnfrPath = null;
+                            try
+                            {
+                                using var _t = tcp;
+                                using var ns = tcp.GetStream();
+                                using var reader = new StreamReader(ns, Encoding.UTF8, leaveOpen: true);
+                                using var writer = new StreamWriter(ns, new UTF8Encoding(false), leaveOpen: true) { NewLine = "\r\n", AutoFlush = true };
+                                await writer.WriteLineAsync("220 MockV220E2E FTP Ready");
+                                while (!srvCts.IsCancellationRequested)
+                                {
+                                    string? line = await reader.ReadLineAsync(srvCts.Token);
+                                    if (line == null) break;
+                                    int sp = line.IndexOf(' ');
+                                    string cmd = (sp > 0 ? line[..sp] : line).ToUpperInvariant();
+                                    string arg = sp > 0 ? line[(sp + 1)..] : "";
+                                    switch (cmd)
+                                    {
+                                        case "USER": await writer.WriteLineAsync("331 OK"); break;
+                                        case "PASS": await writer.WriteLineAsync("230 Logged in"); break;
+                                        case "FEAT":
+                                            await writer.WriteLineAsync("211-Features:");
+                                            await writer.WriteLineAsync(" SIZE");
+                                            await writer.WriteLineAsync(" MLST type*;size*;");
+                                            await writer.WriteLineAsync(" UTF8");
+                                            await writer.WriteLineAsync("211 End");
+                                            break;
+                                        case "SYST": await writer.WriteLineAsync("215 UNIX Type: L8"); break;
+                                        case "PWD": await writer.WriteLineAsync("257 \"/\""); break;
+                                        case "TYPE": await writer.WriteLineAsync("200 OK"); break;
+                                        case "CWD":
+                                            if (Directory.Exists(ResolveLocal(arg))) await writer.WriteLineAsync("250 OK");
+                                            else await writer.WriteLineAsync("550 No such directory");
+                                            break;
+                                        case "MKD":
+                                            Directory.CreateDirectory(ResolveLocal(arg));
+                                            await writer.WriteLineAsync($"257 \"{arg}\" created");
+                                            break;
+                                        case "EPSV":
+                                            dataL?.Stop();
+                                            dataL = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+                                            dataL.Start();
+                                            await writer.WriteLineAsync($"229 Entering Extended Passive Mode (|||{((System.Net.IPEndPoint)dataL.LocalEndpoint).Port}|)");
+                                            break;
+                                        case "PASV":
+                                            dataL?.Stop();
+                                            dataL = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+                                            dataL.Start();
+                                            int dp = ((System.Net.IPEndPoint)dataL.LocalEndpoint).Port;
+                                            await writer.WriteLineAsync($"227 Entering Passive Mode (127,0,0,1,{dp / 256},{dp % 256})");
+                                            break;
+                                        case "MLSD":
+                                        {
+                                            string dPath = ResolveLocal(string.IsNullOrWhiteSpace(arg) ? "/" : arg);
+                                            if (!Directory.Exists(dPath)) { await writer.WriteLineAsync("550 No such directory"); break; }
+                                            await writer.WriteLineAsync("150 Opening");
+                                            if (dataL != null)
+                                            {
+                                                using var dt = await dataL.AcceptTcpClientAsync(srvCts.Token);
+                                                using var dw = new StreamWriter(dt.GetStream(), new UTF8Encoding(false)) { NewLine = "\r\n", AutoFlush = true };
+                                                foreach (var f in Directory.GetFiles(dPath))
+                                                {
+                                                    var fi = new FileInfo(f);
+                                                    await dw.WriteLineAsync($"type=file;size={fi.Length}; {fi.Name}");
+                                                }
+                                                foreach (var d in Directory.GetDirectories(dPath))
+                                                {
+                                                    await dw.WriteLineAsync($"type=dir; {Path.GetFileName(d)}");
+                                                }
+                                            }
+                                            await writer.WriteLineAsync("226 Done");
+                                            break;
+                                        }
+                                        case "MLST":
+                                        {
+                                            string lp = ResolveLocal(arg);
+                                            if (File.Exists(lp))
+                                            {
+                                                var fi = new FileInfo(lp);
+                                                await writer.WriteLineAsync($"250-Listing {arg}");
+                                                await writer.WriteLineAsync($" type=file;size={fi.Length}; {arg}");
+                                                await writer.WriteLineAsync("250 End");
+                                            }
+                                            else if (Directory.Exists(lp))
+                                            {
+                                                await writer.WriteLineAsync($"250-Listing {arg}");
+                                                await writer.WriteLineAsync($" type=dir; {arg}");
+                                                await writer.WriteLineAsync("250 End");
+                                            }
+                                            else await writer.WriteLineAsync("550 No such file or directory");
+                                            break;
+                                        }
+                                        case "SIZE":
+                                        {
+                                            string lp = ResolveLocal(arg);
+                                            if (File.Exists(lp)) await writer.WriteLineAsync($"213 {new FileInfo(lp).Length}");
+                                            else await writer.WriteLineAsync("550 No such file");
+                                            break;
+                                        }
+                                        case "STOR":
+                                        {
+                                            string lp = ResolveLocal(arg);
+                                            Directory.CreateDirectory(Path.GetDirectoryName(lp)!);
+                                            await writer.WriteLineAsync("150 Opening");
+                                            if (dataL != null)
+                                            {
+                                                using var dt = await dataL.AcceptTcpClientAsync(srvCts.Token);
+                                                using var fs = File.Create(lp);
+                                                await dt.GetStream().CopyToAsync(fs, srvCts.Token);
+                                            }
+                                            await writer.WriteLineAsync("226 Complete");
+                                            break;
+                                        }
+                                        case "RNFR":
+                                            rnfrPath = arg;
+                                            await writer.WriteLineAsync("350 Ready");
+                                            break;
+                                        case "RNTO":
+                                            if (rnfrPath != null && File.Exists(ResolveLocal(rnfrPath)))
+                                            {
+                                                string dstP = ResolveLocal(arg);
+                                                Directory.CreateDirectory(Path.GetDirectoryName(dstP)!);
+                                                File.Move(ResolveLocal(rnfrPath), dstP, overwrite: true);
+                                                await writer.WriteLineAsync("250 Renamed");
+                                            }
+                                            else await writer.WriteLineAsync("550 Rename failed");
+                                            rnfrPath = null;
+                                            break;
+                                        case "DELE":
+                                            if (File.Exists(ResolveLocal(arg))) File.Delete(ResolveLocal(arg));
+                                            await writer.WriteLineAsync("250 Deleted");
+                                            break;
+                                        case "QUIT":
+                                            await writer.WriteLineAsync("221 Bye");
+                                            return;
+                                        default:
+                                            await writer.WriteLineAsync("200 OK");
+                                            break;
+                                    }
+                                }
+                            }
+                            catch { }
+                            finally { try { dataL?.Stop(); } catch { } }
+                        });
+                    }
+                }
+                catch { }
+            });
+
+            try
+            {
+                await using var engine = new FtpTransferEngine { EnableAutoPipeline = autoPipelineOn };
+                var info = new FtpConnectionInfo("127.0.0.1", port, "u", "p", EncryptionOption.PlainFtp);
+                await engine.ConnectAsync(info, _ => { }, srvCts.Token);
+                var targets = new[] { new LocalSelectionTarget(Path.Combine(localSrcDir, "subA"), true), new LocalSelectionTarget(Path.Combine(localSrcDir, "subB"), true) };
+                var res = await engine.UploadPathsAsync(
+                    targets, "/", maxConcurrency: 2, overwritePolicy: null,
+                    log: _ => { }, onProgress: (_, _, _, _, _) => { }, ct: srvCts.Token, enableAutoTurbo: true);
+                await engine.DisconnectAsync();
+
+                var actual = new Dictionary<string, string>(StringComparer.Ordinal);
+                foreach (var rel in expectedSha.Keys)
+                {
+                    string f = Path.Combine(srvRoot, rel.Replace('/', Path.DirectorySeparatorChar));
+                    Assert.True(File.Exists(f), $"Missing uploaded file {rel}");
+                    actual[rel] = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(f))).ToLowerInvariant();
+                }
+                return (res, actual);
+            }
+            finally
+            {
+                srvCts.Cancel();
+                try { listener.Stop(); } catch { }
+                try { await Task.WhenAny(acceptLoop, Task.Delay(500)); } catch { }
+            }
+        }
+
+        try
+        {
+            var (resOn, shasOn) = await RunAgainstLoopbackFtpAsync(serverRootOn, autoPipelineOn: true);
+            var (resOff, shasOff) = await RunAgainstLoopbackFtpAsync(serverRootOff, autoPipelineOn: false);
+
+            Assert.Equal(6, resOn.Completed);
+            Assert.Equal(0, resOn.Failed);
+            Assert.Equal(6, resOff.Completed);
+            Assert.Equal(0, resOff.Failed);
+            Assert.Equal(expectedSha, shasOn);
+            Assert.Equal(expectedSha, shasOff);
+
+            Assert.True(resOn.PerformanceReport!.AutoPipeline!.AutoPipelineEnabled);
+            Assert.Null(resOn.PerformanceReport.AutoPipeline.AutoPipelineFallbackReason);
+            Assert.False(resOff.PerformanceReport!.AutoPipeline!.AutoPipelineEnabled);
+            Assert.Equal("UserDisabled", resOff.PerformanceReport.AutoPipeline.AutoPipelineFallbackReason);
+            Assert.True(resOn.PerformanceReport.DetailedDiagnostics!.WireFtpCommandCount >= 18);
+            Assert.Equal(6, resOn.PerformanceReport.DetailedDiagnostics.NoCheckSucceeded);
+        }
+        finally
+        {
+            UploadRecoveryJournal.JournalDirectoryOverride = prevJournalDir;
+        }
+    }
+
+    [Fact]
+    public async Task AutoPipelineCoordinator_SafetyBarrierFaultPropagatesToWaitingWorkersWithoutDeadlock()
+    {
+        // v2.2.0 Auto-Pipeline Test #9 & #19:
+        var barrier = new AutoPipelineSafetyBarrier();
+        Task<TimeSpan> waiter = barrier.WaitForMutationAllowedAsync(CancellationToken.None);
+        barrier.Fault(new InvalidOperationException("Approval dialog aborted"));
+        var ex = await Assert.ThrowsAsync<InvalidOperationException>(() => waiter);
+        Assert.Contains("Approval dialog aborted", ex.Message);
+    }
 }
 
