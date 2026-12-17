@@ -274,6 +274,8 @@ public sealed record TransferDetailedDiagnostics(
         MeasuredConnectSetupMs.HasValue ||
         MeasuredProtocolRoundTripMs.HasValue ||
         MeasuredConnectRttMs.HasValue ||
+        FinalizationDuration.HasValue ||
+        HasAnyUploadSubPhaseMetrics ||
         ProtocolCommands.Count > 0;
 }
 
