@@ -10726,8 +10726,6 @@ public sealed class CoreSafetyAndRecoveryTests : IDisposable
     {
         // P2-01 (v0.9.8): Listing (PROPFIND) timeout MUST throw IOException(TimeoutException), NOT TaskCanceledException,
         // so callers and ExecuteWithRetryAsync retry it cleanly rather than treating it as user cancellation!
-        HttpStreamTransferHelper.RequestTimeoutOverride = TimeSpan.FromMilliseconds(250);
-        HttpStreamTransferHelper.IdleReadTimeoutOverride = TimeSpan.FromMilliseconds(250);
 
         using var serverStopCts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         var listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
@@ -10785,6 +10783,8 @@ public sealed class CoreSafetyAndRecoveryTests : IDisposable
             var info = new FtpConnectionInfo("127.0.0.1", port, "", "", EncryptionOption.WebDavHttp, WebDavBasePath: "/");
             await using var client = new WebDavRemoteStorageClient(info);
             await client.ConnectAsync(info, null, CancellationToken.None);
+            HttpStreamTransferHelper.RequestTimeoutOverride = TimeSpan.FromMilliseconds(800);
+            HttpStreamTransferHelper.IdleReadTimeoutOverride = TimeSpan.FromMilliseconds(800);
 
             FtpListItem[]? listed = null;
             await using var engine = new FtpTransferEngine();
