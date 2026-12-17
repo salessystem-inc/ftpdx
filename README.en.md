@@ -15,7 +15,7 @@
 **Move massive file batches faster—and safer.**  
 A cross-platform parallel file transfer client (**Windows / macOS / Linux**) supporting **FTP / FTPS / SFTP / WebDAV / Amazon S3** (C# / .NET 10 LTS), combining **Auto-Turbo adaptive concurrency** with **pre-upload backups and production server protection**.
 
-- **Version**: `v2.0.1`
+- **Version**: `v2.0.2`
 - **Author**: [`salessystem-inc`](https://github.com/salessystem-inc)
 - **Official Website**: https://ftpdx.jp/
 - **Repository**: https://github.com/salessystem-inc/ftpdx
@@ -31,7 +31,7 @@ A cross-platform parallel file transfer client (**Windows / macOS / Linux**) sup
 
 ---
 
-## Key Features (v2.0.1)
+## Key Features (v2.0.2)
 
 | Feature | Description |
 |---|---|
@@ -44,7 +44,7 @@ A cross-platform parallel file transfer client (**Windows / macOS / Linux**) sup
 | **Resilient Retry, Keep-Alive & Detailed Failure List** | 30-second `NOOP` keep-alive with forced reconnect, error-code exponential backoff with jitter, atomic `.ftpdxtmp` transfers, same-size skip, ownership-map local file protection, full cancellation recovery into retry lists, and an auto-sized failed list (preserving manual column drags) with full tooltips & copyable details on all 3 OSes. |
 | **Refined FFFTP-Style 2-Pane UI (3 OSes)** | Shared `FTPDX.Core` (.NET 10 LTS) powering High-DPI WinForms on **Windows 10/11** and Avalonia UI 11.3.23 on **macOS 14+ (Apple Silicon / Intel)** & **Linux (x64)**. Features collapsible transfer settings (with live summary), collapsible bottom log panel (height persistence & High-DPI safe), top-level **Transfer Preview**, drag-and-drop, and Light/Dark themes. |
 | **OS-Native Encrypted Bookmarks & FFFTP INI Migration** | Protects credentials via **Windows DPAPI**, **macOS Keychain**, or **Linux Secret Service (`libsecret`)** + AES-256-GCM. Instant prefix search (`Ctrl+B` / `Cmd+B`), FFFTP INI (`ffftp.ini`) import/export, Japanese/English instant toggle, and custom JSON language packs. |
-| **3-OS Automated Testing & CI/CD** | Runs **777 automated regression tests** across Windows, macOS, and Ubuntu (740 Core × 3 OSes + 2 real Linux Secret Service E2E + 37 Windows-specific) with NuGet vulnerability blocking (`NU1903`/`NU1904`). |
+| **3-OS Automated Testing & CI/CD** | Runs **783 automated regression tests** across Windows, macOS, and Ubuntu (746 Core × 3 OSes + 2 real Linux Secret Service E2E + 37 Windows-specific) with NuGet vulnerability blocking (`NU1903`/`NU1904`). |
 
 ---
 
@@ -77,7 +77,7 @@ Download prebuilt packages for your OS from [Releases](https://github.com/saless
 2. Double-click `build.bat` (or `build_installer.bat`) — or `build_standalone.bat` for self-contained builds with `.NET 10` bundled.
    - Automatically detects your Windows architecture (`x64` / `arm64` / `x86`), installs `.NET 10 SDK` if missing, and builds **both the Portable EXE and the Windows Setup Installer EXE**.
 3. Run your preferred edition:
-   - **Installer Edition**: `dist-installer\FTPDX_Setup_v2.0.1.exe` (or `dist-installer-standalone\FTPDX_Setup_v2.0.1_standalone.exe`)
+   - **Installer Edition**: `dist-installer\FTPDX_Setup_v2.0.2.exe` (or `dist-installer-standalone\FTPDX_Setup_v2.0.2_standalone.exe`)
    - **Portable Edition**: `dist\FTPDX.exe` (or `dist-standalone\FTPDX.exe`)
 
 ### macOS / Linux (.NET 10 SDK)
@@ -89,7 +89,7 @@ dotnet run --project src/FTPDX.Desktop/FTPDX.Desktop.csproj -c Release
 ```
 
 ### GitHub Actions Automated Releases
-Pushing any `v*` tag (e.g., `v2.0.1`) triggers `.github/workflows/build-and-release.yml` to run all 777 tests across 3 OSes and publish all 8 release assets plus `SHA256SUMS.txt` to [Releases](https://github.com/salessystem-inc/ftpdx/releases). For enabling production code signing (Windows Azure Artifact Signing OIDC / macOS Developer ID + Notarization), see [`docs/en/04_BUILD_AND_RELEASE_GUIDE.md`](./docs/en/04_BUILD_AND_RELEASE_GUIDE.md).
+Pushing any `v*` tag (e.g., `v2.0.2`) triggers `.github/workflows/build-and-release.yml` to run all 783 tests across 3 OSes and publish all 8 release assets plus `SHA256SUMS.txt` to [Releases](https://github.com/salessystem-inc/ftpdx/releases). For enabling production code signing (Windows Azure Artifact Signing OIDC / macOS Developer ID + Notarization), see [`docs/en/04_BUILD_AND_RELEASE_GUIDE.md`](./docs/en/04_BUILD_AND_RELEASE_GUIDE.md).
 
 ---
 

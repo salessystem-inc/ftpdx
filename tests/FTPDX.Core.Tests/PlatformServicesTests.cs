@@ -21638,5 +21638,388 @@ public sealed class PlatformServicesTests : IDisposable
         Assert.Contains("\"twoStageStagingSeconds\": 0.042", js);
         Assert.Contains("\"rollbackAndRecoverySeconds\": 0.015", js);
     }
+
+    [Fact]
+    public async Task IdleFtpConnectionPool_DelayedDisposalDuringEvictionReschedulesAndEvictsRemainingConnections()
+    {
+        // P2-01 (v2.0.2):
+        // Multiple connections with staggered return times + slow disposal of the 1st connection:
+        // While connection #1 is slowly disposing (200ms), connection #2's TTL expires AND a concurrent timer/rescan
+        // triggers. After #1 finishes disposing, the eviction loop MUST NOT stall and MUST evict #2 automatically!
+        int disposedCount = 0;
+        var firstDisposeEntered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var pool = new FtpTransferEngine.IdleFtpConnectionPool(
+            maxConnections: 4,
+            ttl: TimeSpan.FromMilliseconds(120),
+            isConnectedCheck: _ => true,
+            disposeClientOverride: async _ =>
+            {
+                int idx = Interlocked.Increment(ref disposedCount);
+                if (idx == 1)
+                {
+                    firstDisposeEntered.TrySetResult(true);
+                    await Task.Delay(220);
+                }
+            });
+
+        var c1 = new FtpRemoteStorageClient(new FtpConnectionInfo("127.0.0.1", 21, "u", "p"));
+        var c2 = new FtpRemoteStorageClient(new FtpConnectionInfo("127.0.0.1", 21, "u", "p"));
+        var c3 = new FtpRemoteStorageClient(new FtpConnectionInfo("127.0.0.1", 21, "u", "p"));
+
+        pool.ReopenForSession("siteA", "sessA");
+        Assert.True(pool.TryReturn(c1, "siteA", "sessA"));
+        await Task.Delay(50);
+        Assert.True(pool.TryReturn(c2, "siteA", "sessA"));
+
+        // Wait until c1 starts slow disposal, then add c3 while eviction is in-flight!
+        var entered = await Task.WhenAny(firstDisposeEntered.Task, Task.Delay(2000));
+        Assert.Same(firstDisposeEntered.Task, entered);
+        Assert.True(pool.TryReturn(c3, "siteA", "sessA"));
+
+        // All 3 connections MUST eventually be evicted without stalling the timer!
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        while ((pool.Count > 0 || Volatile.Read(ref disposedCount) < 3) && sw.ElapsedMilliseconds < 3000)
+        {
+            await Task.Delay(30);
+        }
+        Assert.Equal(0, pool.Count);
+        Assert.Equal(3, Volatile.Read(ref disposedCount));
+    }
+
+    [Fact]
+    public async Task IdleFtpConnectionPool_CloseAndDisposeAwaitInFlightEvictionCleanly()
+    {
+        // P2-01 (v2.0.2):
+        // Calling CloseAndPurgeAsync() / DisposeAsync() while an eviction disposal is in-flight MUST await
+        // completion of the in-flight disposal before returning!
+        var disposeStarted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var allowDisposeFinish = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        int disposeCompleted = 0;
+
+        var pool = new FtpTransferEngine.IdleFtpConnectionPool(
+            maxConnections: 2,
+            ttl: TimeSpan.FromMilliseconds(50),
+            isConnectedCheck: _ => true,
+            disposeClientOverride: async _ =>
+            {
+                disposeStarted.TrySetResult(true);
+                await allowDisposeFinish.Task;
+                Interlocked.Increment(ref disposeCompleted);
+            });
+
+        var c1 = new FtpRemoteStorageClient(new FtpConnectionInfo("127.0.0.1", 21, "u", "p"));
+        pool.ReopenForSession("siteA", "sessA");
+        Assert.True(pool.TryReturn(c1, "siteA", "sessA"));
+
+        var started = await Task.WhenAny(disposeStarted.Task, Task.Delay(2000));
+        Assert.Same(disposeStarted.Task, started);
+
+        // Start CloseAndPurgeAsync while eviction is blocked in-flight
+        Task closeTask = pool.CloseAndPurgeAsync();
+        await Task.Delay(50);
+        Assert.False(closeTask.IsCompleted); // Must still be waiting for in-flight eviction!
+
+        allowDisposeFinish.TrySetResult(true);
+        await closeTask;
+        Assert.Equal(1, Volatile.Read(ref disposeCompleted));
+        Assert.True(pool.IsClosed);
+        await pool.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task IdleFtpConnectionPool_SuspendReturnsAndPurgeAtomicallyBlocksConcurrentReturns()
+    {
+        // P2-02 (v2.0.2):
+        // Simulates Auto-Turbo throttle calling SuspendReturnsAndPurgeAsync() concurrently with a worker holding
+        // a previously issued returnEpoch: the stale epoch return MUST be rejected atomically!
+        int disposedCount = 0;
+        await using var pool = new FtpTransferEngine.IdleFtpConnectionPool(
+            maxConnections: 4,
+            ttl: TimeSpan.FromSeconds(60),
+            isConnectedCheck: _ => true,
+            disposeClientOverride: _ => { Interlocked.Increment(ref disposedCount); return ValueTask.CompletedTask; });
+
+        pool.ReopenForSession("siteA", "sess1");
+        Assert.True(pool.TryBeginReturnWindow("siteA", "sess1", out long transferEpoch));
+
+        var c1 = new FtpRemoteStorageClient(new FtpConnectionInfo("127.0.0.1", 21, "u", "p"));
+        var c2 = new FtpRemoteStorageClient(new FtpConnectionInfo("127.0.0.1", 21, "u", "p"));
+        Assert.True(pool.TryReturn(c1, "siteA", "sess1", expectedEpoch: transferEpoch));
+        Assert.Equal(1, pool.Count);
+
+        // Throttle fires -> atomically disables returns, advances epoch, and purges c1
+        await pool.SuspendReturnsAndPurgeAsync();
+        Assert.False(pool.AreReturnsAllowed);
+        Assert.Equal(0, pool.Count);
+        Assert.Equal(1, Volatile.Read(ref disposedCount));
+
+        // Late worker finishing with old transferEpoch MUST be rejected!
+        Assert.False(pool.TryReturn(c2, "siteA", "sess1", expectedEpoch: transferEpoch));
+        Assert.Equal(0, pool.Count);
+
+        // Even after a NEW transfer opens a fresh return window, the OLD transferEpoch is STILL rejected!
+        Assert.True(pool.TryBeginReturnWindow("siteA", "sess1", out long newEpoch));
+        Assert.NotEqual(transferEpoch, newEpoch);
+        Assert.False(pool.TryReturn(c2, "siteA", "sess1", expectedEpoch: transferEpoch));
+        Assert.True(pool.TryReturn(c2, "siteA", "sess1", expectedEpoch: newEpoch));
+        Assert.Equal(1, pool.Count);
+    }
+
+    [Fact]
+    public async Task IdleFtpConnectionPool_RejectsStaleSessionReturnsAfterReopenForNewSession()
+    {
+        // P2-02 (v2.0.2):
+        // After reconnecting to a new session (or different site), late returns carrying the previous sessionId
+        // or previous siteKey MUST be rejected at TryReturn time (never stored in the pool)!
+        await using var pool = new FtpTransferEngine.IdleFtpConnectionPool(
+            maxConnections: 4,
+            ttl: TimeSpan.FromSeconds(60),
+            isConnectedCheck: _ => true,
+            disposeClientOverride: _ => ValueTask.CompletedTask);
+
+        var staleCli = new FtpRemoteStorageClient(new FtpConnectionInfo("127.0.0.1", 21, "u", "p"));
+        var freshCli = new FtpRemoteStorageClient(new FtpConnectionInfo("127.0.0.1", 21, "u", "p"));
+
+        pool.ReopenForSession("siteA", "sess_old");
+        await pool.CloseAndPurgeAsync();
+        pool.ReopenForSession("siteA", "sess_new");
+
+        // Stale session or foreign site MUST be rejected immediately at TryReturn!
+        Assert.False(pool.TryReturn(staleCli, "siteA", "sess_old"));
+        Assert.False(pool.TryReturn(staleCli, "siteB", "sess_new"));
+        Assert.Equal(0, pool.Count);
+
+        // Only exact matching active (siteKey, sessionId) is accepted!
+        Assert.True(pool.TryReturn(freshCli, "siteA", "sess_new"));
+        Assert.Equal(1, pool.Count);
+    }
+
+    [Fact]
+    public async Task IdleFtpConnectionPool_RealFtpSocketDisconnectsAutomaticallyOnTtlExpiry()
+    {
+        // P2-01 / P2-02 (v2.0.2):
+        // End-to-end test using a REAL loopback TCP FTP server + REAL FtpRemoteStorageClient (FluentFTP socket)
+        // and REAL IdleFtpConnectionPool (NO mock delegates) proving TTL expiration closes the actual TCP socket!
+        var listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+        listener.Start();
+        int port = ((System.Net.IPEndPoint)listener.LocalEndpoint).Port;
+        var serverSawDisconnect = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var serverCts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+
+        Task serverTask = Task.Run(async () =>
+        {
+            try
+            {
+                using var tcp = await listener.AcceptTcpClientAsync(serverCts.Token);
+                using var ns = tcp.GetStream();
+                using var reader = new StreamReader(ns, Encoding.ASCII, leaveOpen: true);
+                using var writer = new StreamWriter(ns, Encoding.ASCII, leaveOpen: true) { NewLine = "\r\n", AutoFlush = true };
+                await writer.WriteLineAsync("220 MockFTPDX Ready");
+                while (!serverCts.IsCancellationRequested)
+                {
+                    string? line = await reader.ReadLineAsync(serverCts.Token);
+                    if (line == null) break;
+                    string cmd = line.Split(' ', 2)[0].ToUpperInvariant();
+                    switch (cmd)
+                    {
+                        case "USER": await writer.WriteLineAsync("331 Password required"); break;
+                        case "PASS": await writer.WriteLineAsync("230 Logged in"); break;
+                        case "FEAT":
+                            await writer.WriteLineAsync("211-Features:");
+                            await writer.WriteLineAsync(" UTF8");
+                            await writer.WriteLineAsync("211 End");
+                            break;
+                        case "SYST": await writer.WriteLineAsync("215 UNIX Type: L8"); break;
+                        case "PWD": await writer.WriteLineAsync("257 \"/\" is current directory"); break;
+                        case "QUIT":
+                            await writer.WriteLineAsync("221 Goodbye");
+                            serverSawDisconnect.TrySetResult(true);
+                            return;
+                        default:
+                            await writer.WriteLineAsync("200 OK");
+                            break;
+                    }
+                }
+            }
+            catch { }
+            finally
+            {
+                serverSawDisconnect.TrySetResult(true);
+            }
+        });
+
+        try
+        {
+            var info = new FtpConnectionInfo("127.0.0.1", port, "testuser", "testpass", EncryptionOption.PlainFtp);
+            var realClient = new FtpRemoteStorageClient(info);
+            await realClient.ConnectAsync(info, null, serverCts.Token, FluentFTP.FtpEncryptionMode.None);
+            Assert.True(realClient.IsConnected);
+
+            await using var realPool = new FtpTransferEngine.IdleFtpConnectionPool(maxConnections: 2, ttl: TimeSpan.FromMilliseconds(200));
+            realPool.ReopenForSession("siteLoop", "sessLoop");
+            Assert.True(realPool.TryReturn(realClient, "siteLoop", "sessLoop"));
+            Assert.Equal(1, realPool.Count);
+
+            // Without calling Drain, proactive TTL timer MUST close the real FTP TCP socket automatically!
+            var disconnected = await Task.WhenAny(serverSawDisconnect.Task, Task.Delay(5000));
+            Assert.Same(serverSawDisconnect.Task, disconnected);
+
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            while ((realPool.Count > 0 || realClient.IsConnected) && sw.ElapsedMilliseconds < 2000)
+            {
+                await Task.Delay(25);
+            }
+            Assert.Equal(0, realPool.Count);
+            Assert.False(realClient.IsConnected);
+        }
+        finally
+        {
+            serverCts.Cancel();
+            try { listener.Stop(); } catch { }
+            try { await Task.WhenAny(serverTask, Task.Delay(500)); } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task ExecuteSafeUploadCoreAsync_RecordsSubPhaseDurationsAndOutcomesOnExceptionAndCancellation()
+    {
+        // P2-03 (v2.0.2):
+        // Verify that exceptions AND cancellations during TempUploadIo, TempVerify, Direct RenameCommit,
+        // Direct PostPublishVerify, DeleteOld (TwoStageStaging), and RollbackAndRecovery ALL still record
+        // elapsed durations and accurate Failure/Canceled outcome counts via try/finally!
+        string dir = Path.Combine(_tempRoot, "v202_subphase_err_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        string localSrc = Path.Combine(dir, "err.bin");
+        File.WriteAllText(localSrc, "V202_ERR_TEST", new UTF8Encoding(false));
+        var conn = new FtpConnectionInfo("ftp.example.jp", 21, "deploy", "secret", EncryptionOption.PlainFtp);
+        string resKey = FtpTransferEngine.BuildResourceKey(conn.Host, conn.Port, conn.User);
+
+        var mon = new TransferPerformanceMonitor("PlainFtp", "Upload", true, false, 10, 3, () => TimeSpan.FromSeconds(2.0));
+        void CleanJournal()
+        {
+            foreach (var e in UploadRecoveryJournal.LoadForResourceStrict(resKey)) UploadRecoveryJournal.RemoveStrict(e.Id);
+        }
+
+        try
+        {
+            // Case 1: TempUploadIo throws IOException -> Failed count = 1!
+            var opsUploadErr = new FtpTransferEngine.SafeUploadRemoteOps
+            {
+                OnUploadSubPhaseOutcome = (n, d, o) => mon.RecordUploadSubPhaseOutcome(n, d, o),
+                GetInitialOriginalSizeAsync = (_, _) => Task.FromResult(-1L),
+                UploadTempAsync = (_, _, _) => throw new IOException("Upload timeout"),
+                VerifyUploadedTempSizeAsync = (_, _, _) => Task.FromResult(13L),
+                CheckMainExistsAsync = (_, _) => Task.FromResult(RemoteFileExistence.NotFound),
+                RenameAsync = (_, _, _) => Task.CompletedTask,
+                VerifyDirectSwapOutcomeAsync = (_, _, _) => Task.FromResult((false, true)),
+                EnsureConnectedAsync = _ => Task.CompletedTask,
+                GetVerifiedRemoteSizeAsync = (_, _) => Task.FromResult(-2L),
+                ConfirmOldStagedAsync = (_, _) => Task.FromResult(OldStageConfirmation.ConfirmedNotStaged),
+                DeleteOldAndVerifyGoneAsync = (_, _) => Task.FromResult(true),
+                TryRollbackOldAsync = (_, _, _) => Task.FromResult(RollbackOutcome.Restored),
+                IsMainConfirmedPresentAsync = _ => Task.FromResult(false),
+                TryDeleteTempWithReconnectAsync = _ => Task.FromResult(true)
+            };
+            await Assert.ThrowsAsync<IOException>(() =>
+                FtpTransferEngine.ExecuteSafeUploadCoreAsync(conn, "s-v202-1", localSrc, "/err.bin", 13L, opsUploadErr, null, _ => { }, CancellationToken.None));
+            CleanJournal();
+
+            // Case 2: Direct RenameCommit canceled -> Canceled count = 1!
+            using var cancelCts = new CancellationTokenSource();
+            var opsRenameCancel = new FtpTransferEngine.SafeUploadRemoteOps
+            {
+                OnUploadSubPhaseOutcome = (n, d, o) => mon.RecordUploadSubPhaseOutcome(n, d, o),
+                GetInitialOriginalSizeAsync = (_, _) => Task.FromResult(-1L),
+                UploadTempAsync = (_, _, _) => Task.FromResult(FluentFTP.FtpStatus.Success),
+                VerifyUploadedTempSizeAsync = (_, _, _) => Task.FromResult(13L),
+                VerifyTempKindAndSizeAtomicAsync = (_, _, _) => Task.FromResult((RemoteFileExistence.Exists, 13L)),
+                CheckMainExistsAsync = (_, _) => Task.FromResult(RemoteFileExistence.NotFound),
+                RenameAsync = (_, _, _) => { cancelCts.Cancel(); throw new OperationCanceledException(cancelCts.Token); },
+                VerifyDirectSwapOutcomeAsync = (_, _, _) => Task.FromResult((false, true)),
+                EnsureConnectedAsync = _ => Task.CompletedTask,
+                GetVerifiedRemoteSizeAsync = (_, _) => Task.FromResult(-2L),
+                ConfirmOldStagedAsync = (_, _) => Task.FromResult(OldStageConfirmation.ConfirmedNotStaged),
+                DeleteOldAndVerifyGoneAsync = (_, _) => Task.FromResult(true),
+                TryRollbackOldAsync = (_, _, _) => Task.FromResult(RollbackOutcome.Restored),
+                IsMainConfirmedPresentAsync = _ => Task.FromResult(false),
+                TryDeleteTempWithReconnectAsync = _ => Task.FromResult(true)
+            };
+            await Assert.ThrowsAsync<OperationCanceledException>(() =>
+                FtpTransferEngine.ExecuteSafeUploadCoreAsync(conn, "s-v202-2", localSrc, "/err.bin", 13L, opsRenameCancel, null, _ => { }, cancelCts.Token));
+            CleanJournal();
+
+            // Case 3: Direct PostPublishVerify throws IOException -> PostPublishVerify Failed count = 1!
+            var opsPostVerifyErr = new FtpTransferEngine.SafeUploadRemoteOps
+            {
+                OnUploadSubPhaseOutcome = (n, d, o) => mon.RecordUploadSubPhaseOutcome(n, d, o),
+                GetInitialOriginalSizeAsync = (_, _) => Task.FromResult(-1L),
+                UploadTempAsync = (_, _, _) => Task.FromResult(FluentFTP.FtpStatus.Success),
+                VerifyUploadedTempSizeAsync = (_, _, _) => Task.FromResult(13L),
+                VerifyTempKindAndSizeAtomicAsync = (_, _, _) => Task.FromResult((RemoteFileExistence.Exists, 13L)),
+                CheckMainExistsAsync = (_, _) => Task.FromResult(RemoteFileExistence.NotFound),
+                RenameAsync = (_, _, _) => Task.CompletedTask,
+                VerifyPublishedMainSizeAsync = (_, _) => throw new IOException("Post verify socket error"),
+                VerifyDirectSwapOutcomeAsync = (_, _, _) => Task.FromResult((true, false)),
+                EnsureConnectedAsync = _ => Task.CompletedTask,
+                GetVerifiedRemoteSizeAsync = (_, _) => Task.FromResult(-2L),
+                ConfirmOldStagedAsync = (_, _) => Task.FromResult(OldStageConfirmation.ConfirmedNotStaged),
+                DeleteOldAndVerifyGoneAsync = (_, _) => Task.FromResult(true),
+                TryRollbackOldAsync = (_, _, _) => Task.FromResult(RollbackOutcome.Restored),
+                IsMainConfirmedPresentAsync = _ => Task.FromResult(true),
+                TryDeleteTempWithReconnectAsync = _ => Task.FromResult(true)
+            };
+            await Assert.ThrowsAsync<IOException>(() =>
+                FtpTransferEngine.ExecuteSafeUploadCoreAsync(conn, "s-v202-3", localSrc, "/err.bin", 13L, opsPostVerifyErr, null, _ => { }, CancellationToken.None));
+            CleanJournal();
+
+            // Case 4: Rollback throws IOException -> RollbackAndRecovery Failed count = 1!
+            bool stagedOld = false;
+            var opsRollbackErr = new FtpTransferEngine.SafeUploadRemoteOps
+            {
+                PreferTwoStageOverwriteStaging = true,
+                OnUploadSubPhaseOutcome = (n, d, o) => mon.RecordUploadSubPhaseOutcome(n, d, o),
+                GetInitialOriginalSizeAsync = (_, _) => Task.FromResult(40L),
+                UploadTempAsync = (_, _, _) => Task.FromResult(FluentFTP.FtpStatus.Success),
+                VerifyUploadedTempSizeAsync = (_, _, _) => Task.FromResult(13L),
+                VerifyTempKindAndSizeAtomicAsync = (_, _, _) => Task.FromResult((RemoteFileExistence.Exists, 13L)),
+                CheckMainExistsAsync = (_, _) => Task.FromResult(stagedOld ? RemoteFileExistence.NotFound : RemoteFileExistence.Exists),
+                RenameAsync = (src, _, _) =>
+                {
+                    if (src == "/err.bin") { stagedOld = true; return Task.CompletedTask; }
+                    throw new IOException("Final swap error");
+                },
+                VerifyDirectSwapOutcomeAsync = (_, _, _) => Task.FromResult((false, true)),
+                EnsureConnectedAsync = _ => Task.CompletedTask,
+                GetVerifiedRemoteSizeAsync = (_, _) => Task.FromResult(40L),
+                ConfirmOldStagedAsync = (_, _) => Task.FromResult(OldStageConfirmation.ConfirmedStaged),
+                DeleteOldAndVerifyGoneAsync = (_, _) => Task.FromResult(true),
+                TryRollbackOldAsync = (_, _, _) => throw new IOException("Rollback error"),
+                IsMainConfirmedPresentAsync = _ => Task.FromResult(false),
+                TryDeleteTempWithReconnectAsync = _ => Task.FromResult(true)
+            };
+            await Assert.ThrowsAsync<IOException>(() =>
+                FtpTransferEngine.ExecuteSafeUploadCoreAsync(conn, "s-v202-4", localSrc, "/err.bin", 13L, opsRollbackErr, null, _ => { }, CancellationToken.None));
+            CleanJournal();
+
+            var rep = mon.BuildFinalReport(3, completedOverride: 0, transferredBytesOverride: 0);
+            var stats = rep.DetailedDiagnostics!.UploadSubPhaseStats!;
+            Assert.Equal(1, stats["TempUploadIo"].FailureCount);
+            Assert.Equal(3, stats["TempUploadIo"].SuccessCount);
+            Assert.Equal(1, stats["RenameCommit"].CanceledCount);
+            Assert.Equal(1, stats["RenameCommit"].FailureCount);
+            Assert.Equal(1, stats["RenameCommit"].SuccessCount);
+            Assert.Equal(1, stats["PostPublishVerify"].FailureCount);
+            Assert.Equal(1, stats["RollbackAndRecovery"].FailureCount);
+
+            string json = rep.ToJson();
+            Assert.Contains("\"uploadSubPhaseStats\"", json);
+            Assert.Contains("\"failureCount\": 1", json);
+            Assert.Contains("\"canceledCount\": 1", json);
+        }
+        finally
+        {
+            CleanJournal();
+        }
+    }
 }
 

@@ -1,3 +1,17 @@
+## [v2.0.2] - 2026-12-17 (v2.0.1 再レビュー残存 P2 全 3 件の限定・完全修正: アイドル接続自動解放ループの遅延切断後再評価＆終了時完了待機・返却許可＆有効セッション ID のプール内原子一元管理・全アップロードサブフェーズの try/finally 計測統一＆成功/失敗/キャンセル分離集計＋実 FTP ソケット含む 6 回帰テスト追加)
+
+### Fixed & Hardened (P2: 3 件 — 新機能追加なし・v2.0.0 高速化機構を 100% 維持)
+- **【P2-01】アイドル接続の自動解放タイマー停止リスクを根絶し、終了時の実行中破棄完了を待機 (`FtpTransferEngine.cs`)**:
+  - `IdleFtpConnectionPool.EvictExpiredAsync()` を `_activeEvictionTask`＋`_evictionRescanRequested`＋`RunEvictionLoopAsync()` 構成へ刷新。遅延切断完了後に必ず残存接続の TTL を再評価して即時再実行またはタイマー再設定を行い、複数接続の TTL 満了と遅延切断が重なっても自動解放が絶対に停止しないよう修正。
+  - `PurgeAllAsync()`・`SuspendReturnsAndPurgeAsync()`・`CloseAndPurgeAsync()`・`DisposeAsync()` が実行中の解放タスク (`_activeEvictionTask`) の完了を必ず待機するよう強化。
+- **【P2-02】Auto-Turbo 減速時の返却競合と旧セッション接続の遅れ返却をプール内排他制御で原子的に根絶 (`FtpTransferEngine.cs`)**:
+  - `IdleFtpConnectionPool` 内に `_activeSiteKey` / `_activeSessionId` / `_returnsAllowed` / `_returnEpoch` を一元管理。`ConnectAsync()` 時に `ReopenForSession(siteKey, sessionId)` で有効セッションを登録し、`ExecuteJobsAsync()` で `TryBeginReturnWindow(..., out idleReturnEpoch)` を開始。
+  - `NotifyAutoTurboThrottle()` の制限検知・減速時に `SuspendReturnsAndPurgeAsync()` が同一排他ロック内で返却禁止・エポック更新・全接続パージを原子実行し、並行中のワーカー返却や旧セッションからの遅延返却を `TryReturn(..., expectedEpoch)` で確実に遮断。
+- **【P2-03】全アップロードサブフェーズの例外・キャンセル経路を共通 `try/finally` 計測へ統一し、成功／失敗／キャンセル回数を分離集計 (`FtpTransferEngine.cs`, `TransferPerformanceMonitor.cs`)**:
+  - `ExecuteSafeUploadCoreAsync()` に共通 `MeasureSubPhaseAsync()` / `MeasureSubPhaseVoidAsync()` を導入し、一時ファイル Upload・初回サイズ検証・切替前検証・直接リネーム・直接公開後検証・二段階確定・旧ファイル削除・ロールバックの全経路で正常／失敗／キャンセルを問わず所要時間と `UploadSubPhaseOutcome` を記録。
+  - `TransferDetailedDiagnostics.UploadSubPhaseStats`（JSON: `uploadSubPhaseStats`）を追加し、サブフェーズ別の `totalSeconds`・`successCount`・`failureCount`・`canceledCount` を出力。
+- **【回帰・実ソケットテスト拡充】複数接続 TTL 満了×遅延切断競合・タイマー動作中のプール終了待機・Auto-Turbo 減速×返却競合・再接続後の旧セッション返却拒否・実ループバック TCP/FTP ソケットによる TTL 自動切断・通信失敗/キャンセル時の全サブフェーズ計測＆結果種別集計の 6 件を追加（計 783 実行ケース：3 OS Core 746 ケース ＋ Windows 37 ケース）**。
+
 ## [v2.0.1] - 2026-12-17 (v2.0.0 重点レビュー P2 全 3 件＋Mutex 枠分離の限定・完全修正: 再接続／縮小ワーカー破棄と正常プール返却の厳密分離・アイドル接続 60 秒タイマー自動解放＆切断競合遮断・二段階確定／ロールバック経路の詳細計測補完と未計測 null 明示)
 
 ### Fixed & Hardened (P2: 3 件＋軽微改善 1 件 — v2.0.0 高速化機構を 100% 維持)

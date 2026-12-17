@@ -216,6 +216,28 @@ public sealed record ProtocolCommandStat(
     TimeSpan TotalWaitDuration);
 
 /// <summary>
+/// v2.0.2 (P2-03): アップロード詳細サブフェーズの実行結果種別（正常・失敗・キャンセルを分離集計）。
+/// </summary>
+public enum UploadSubPhaseOutcome
+{
+    Succeeded,
+    Failed,
+    Canceled
+}
+
+/// <summary>
+/// v2.0.2 (P2-03): アップロード詳細サブフェーズ別の累積時間および成功／失敗／キャンセル回数。
+/// </summary>
+public sealed record UploadSubPhaseStat(
+    TimeSpan TotalDuration,
+    int SuccessCount,
+    int FailureCount,
+    int CanceledCount)
+{
+    public int TotalCount => SuccessCount + FailureCount + CanceledCount;
+}
+
+/// <summary>
 /// v1.8.0: 開発・ボトルネック分析用の詳細性能診断スナップショット（外部送信なし・低負荷）。
 /// ワーカー累積時間・コマンド待機・ディスク I/O・ロック待機・論理/実通信量を壁時計時間と明確に分離する。
 /// </summary>
@@ -242,7 +264,8 @@ public sealed record TransferDetailedDiagnostics(
     TimeSpan? RenameCommitDuration = null,
     TimeSpan? PostPublishVerifyDuration = null,
     TimeSpan? TwoStageStagingDuration = null,
-    TimeSpan? RollbackAndRecoveryDuration = null)
+    TimeSpan? RollbackAndRecoveryDuration = null,
+    IReadOnlyDictionary<string, UploadSubPhaseStat>? UploadSubPhaseStats = null)
 {
     public double? ConnectionReuseRatePercent
     {
@@ -577,6 +600,15 @@ public sealed record TransferPerformanceReport(
                     twoStageStagingSeconds = d.TwoStageStagingDuration.HasValue ? Math.Round(d.TwoStageStagingDuration.Value.TotalSeconds, 4) : (double?)null,
                     rollbackAndRecoverySeconds = d.RollbackAndRecoveryDuration.HasValue ? Math.Round(d.RollbackAndRecoveryDuration.Value.TotalSeconds, 4) : (double?)null
                 } : null,
+                uploadSubPhaseStats = d.UploadSubPhaseStats is { Count: > 0 } ? d.UploadSubPhaseStats.ToDictionary(
+                    kv => kv.Key,
+                    kv => new
+                    {
+                        totalSeconds = Math.Round(kv.Value.TotalDuration.TotalSeconds, 4),
+                        successCount = kv.Value.SuccessCount,
+                        failureCount = kv.Value.FailureCount,
+                        canceledCount = kv.Value.CanceledCount
+                    }) : null,
                 apiOperationCalls = d.ProtocolCommands.ToDictionary(
                     kv => kv.Key,
                     kv => new { count = kv.Value.Count, totalWaitMs = Math.Round(kv.Value.TotalWaitDuration.TotalMilliseconds, 2) })
@@ -761,6 +793,7 @@ public sealed class TransferPerformanceMonitor
     private int _rollbackRecoveryCount;
     private string _diagnosticScope = "TransferWorkers";
     private readonly ConcurrentDictionary<string, long[]> _protocolCommandStats = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, long[]> _uploadSubPhaseOutcomeStats = new(StringComparer.Ordinal);
 
     public TransferPerformanceMonitor(
         string protocolName,
@@ -1149,6 +1182,22 @@ public sealed class TransferPerformanceMonitor
         }
     }
 
+    public void RecordUploadSubPhaseOutcome(string subPhaseName, TimeSpan duration, UploadSubPhaseOutcome outcome)
+    {
+        if (duration < TimeSpan.Zero || string.IsNullOrWhiteSpace(subPhaseName)) return;
+        RecordUploadSubPhaseDuration(subPhaseName, duration);
+        // [0]=ticks, [1]=success, [2]=failure, [3]=canceled
+        long[] stats = _uploadSubPhaseOutcomeStats.GetOrAdd(subPhaseName, _ => new long[4]);
+        if (duration.Ticks > 0) Interlocked.Add(ref stats[0], duration.Ticks);
+        int idx = outcome switch
+        {
+            UploadSubPhaseOutcome.Succeeded => 1,
+            UploadSubPhaseOutcome.Canceled => 3,
+            _ => 2
+        };
+        Interlocked.Increment(ref stats[idx]);
+    }
+
     public void RecordLockWaitDuration(TimeSpan duration)
     {
         if (duration < TimeSpan.Zero) return;
@@ -1231,7 +1280,26 @@ public sealed class TransferPerformanceMonitor
             RenameCommitDuration: Volatile.Read(ref _renameCommitCount) > 0 ? TimeSpan.FromTicks(Math.Max(0, Interlocked.Read(ref _renameCommitTicks))) : (TimeSpan?)null,
             PostPublishVerifyDuration: Volatile.Read(ref _postPublishVerifyCount) > 0 ? TimeSpan.FromTicks(Math.Max(0, Interlocked.Read(ref _postPublishVerifyTicks))) : (TimeSpan?)null,
             TwoStageStagingDuration: Volatile.Read(ref _twoStageStagingCount) > 0 ? TimeSpan.FromTicks(Math.Max(0, Interlocked.Read(ref _twoStageStagingTicks))) : (TimeSpan?)null,
-            RollbackAndRecoveryDuration: Volatile.Read(ref _rollbackRecoveryCount) > 0 ? TimeSpan.FromTicks(Math.Max(0, Interlocked.Read(ref _rollbackRecoveryTicks))) : (TimeSpan?)null);
+            RollbackAndRecoveryDuration: Volatile.Read(ref _rollbackRecoveryCount) > 0 ? TimeSpan.FromTicks(Math.Max(0, Interlocked.Read(ref _rollbackRecoveryTicks))) : (TimeSpan?)null,
+            UploadSubPhaseStats: BuildUploadSubPhaseStatsSnapshot());
+    }
+
+    private IReadOnlyDictionary<string, UploadSubPhaseStat>? BuildUploadSubPhaseStatsSnapshot()
+    {
+        if (_uploadSubPhaseOutcomeStats.IsEmpty) return null;
+        var dict = new Dictionary<string, UploadSubPhaseStat>(StringComparer.Ordinal);
+        foreach (var kv in _uploadSubPhaseOutcomeStats)
+        {
+            long ticks = Interlocked.Read(ref kv.Value[0]);
+            int ok = (int)Math.Min(int.MaxValue, Interlocked.Read(ref kv.Value[1]));
+            int fail = (int)Math.Min(int.MaxValue, Interlocked.Read(ref kv.Value[2]));
+            int cancel = (int)Math.Min(int.MaxValue, Interlocked.Read(ref kv.Value[3]));
+            if (ok + fail + cancel > 0)
+            {
+                dict[kv.Key] = new UploadSubPhaseStat(TimeSpan.FromTicks(Math.Max(0, ticks)), ok, fail, cancel);
+            }
+        }
+        return dict.Count > 0 ? dict : null;
     }
 
     private void UpdatePeakActiveWorkersAtomic(int safe)
