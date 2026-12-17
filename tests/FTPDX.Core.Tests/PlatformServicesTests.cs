@@ -21968,8 +21968,9 @@ public sealed class PlatformServicesTests : IDisposable
                 IsMainConfirmedPresentAsync = _ => Task.FromResult(true),
                 TryDeleteTempWithReconnectAsync = _ => Task.FromResult(true)
             };
-            await Assert.ThrowsAsync<IOException>(() =>
+            var exPostVerify = await Assert.ThrowsAsync<NonRetryableTransferException>(() =>
                 FtpTransferEngine.ExecuteSafeUploadCoreAsync(conn, "s-v202-3", localSrc, "/err.bin", 13L, opsPostVerifyErr, null, _ => { }, CancellationToken.None));
+            Assert.IsType<IOException>(exPostVerify.InnerException);
             CleanJournal();
 
             // Case 4: Rollback throws IOException -> RollbackAndRecovery Failed count = 1!
@@ -21997,8 +21998,9 @@ public sealed class PlatformServicesTests : IDisposable
                 IsMainConfirmedPresentAsync = _ => Task.FromResult(false),
                 TryDeleteTempWithReconnectAsync = _ => Task.FromResult(true)
             };
-            await Assert.ThrowsAsync<IOException>(() =>
+            var exRollback = await Assert.ThrowsAsync<NonRetryableTransferException>(() =>
                 FtpTransferEngine.ExecuteSafeUploadCoreAsync(conn, "s-v202-4", localSrc, "/err.bin", 13L, opsRollbackErr, null, _ => { }, CancellationToken.None));
+            Assert.IsType<IOException>(exRollback.InnerException);
             CleanJournal();
 
             var rep = mon.BuildFinalReport(3, completedOverride: 0, transferredBytesOverride: 0);
