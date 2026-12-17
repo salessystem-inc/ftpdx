@@ -22205,7 +22205,7 @@ public sealed class PlatformServicesTests : IDisposable
             VerifyUploadedTempSizeAsync = (_, _, _) => Task.FromResult(12L),
             VerifyTempKindAndSizeAtomicAsync = (_, _, _) => Task.FromResult((RemoteFileExistence.Exists, 12L)),
             CheckMainExistsAsync = (_, _) => Task.FromResult(RemoteFileExistence.NotFound),
-            RenameAsync = (_, _, _) => throw new RemoteRenameCopySucceededDeleteFailedException("Copy ok, delete failed", 12L),
+            RenameAsync = (src, dst, _) => throw new RemoteRenameCopySucceededDeleteFailedException(src, dst, 12L, "Copy ok, delete failed"),
             VerifyDirectSwapOutcomeAsync = (_, _, _) => Task.FromResult((true, false)),
             VerifyPublishedMainSizeAsync = (_, _) => Task.FromResult(12L),
             EnsureConnectedAsync = _ => Task.CompletedTask,
@@ -22230,10 +22230,10 @@ public sealed class PlatformServicesTests : IDisposable
             VerifyUploadedTempSizeAsync = (_, _, _) => Task.FromResult(12L),
             VerifyTempKindAndSizeAtomicAsync = (_, _, _) => Task.FromResult((RemoteFileExistence.Exists, 12L)),
             CheckMainExistsAsync = (_, _) => Task.FromResult(stagedOld ? RemoteFileExistence.NotFound : RemoteFileExistence.Exists),
-            RenameAsync = (src, _, _) =>
+            RenameAsync = (src, dst, _) =>
             {
                 if (src == "/cd.txt") { stagedOld = true; return Task.CompletedTask; }
-                throw new RemoteRenameCopySucceededDeleteFailedException("Copy ok, delete failed", 12L);
+                throw new RemoteRenameCopySucceededDeleteFailedException(src, dst, 12L, "Copy ok, delete failed");
             },
             VerifyDirectSwapOutcomeAsync = (_, _, _) => Task.FromResult((true, false)),
             VerifyPublishedMainSizeAsync = (_, _) => Task.FromResult(12L),
