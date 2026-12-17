@@ -7275,7 +7275,7 @@ public class FtpTransferEngine : IAsyncDisposable
         // P2-06: NextReverifyAfterUtc による再確認スケジュール制御（強制即時実行時を除く）
         if (!opt.ForceIgnoreReverifySchedule &&
             !string.IsNullOrWhiteSpace(entry.NextReverifyAfterUtc) &&
-            DateTime.TryParse(entry.NextReverifyAfterUtc, null, DateTimeStyles.RoundtripKind, out DateTime nextAfterUtc) &&
+            DateTime.TryParse(entry.NextReverifyAfterUtc, null, System.Globalization.DateTimeStyles.RoundtripKind, out DateTime nextAfterUtc) &&
             DateTime.UtcNow < nextAfterUtc.ToUniversalTime())
         {
             metrics?.RecordStillPending();
@@ -16704,11 +16704,6 @@ public class FtpTransferEngine : IAsyncDisposable
 
                     if (success)
                     {
-                        if (siteCircuitBreaker != null && siteCircuitBreaker.State != RecoveryCircuitBreakerState.Closed)
-                        {
-                            siteCircuitBreaker.RecordSuccess();
-                            turboController?.ApplyCircuitBreakerState(RecoveryCircuitBreakerState.Closed);
-                        }
                         if (snap != null) snapshots[target.RemotePath] = snap;
                         Interlocked.Increment(ref checkedCount);
                         if (didBackup)
@@ -22104,6 +22099,11 @@ public class FtpTransferEngine : IAsyncDisposable
 
                     if (success)
                     {
+                        if (siteCircuitBreaker != null && siteCircuitBreaker.State != RecoveryCircuitBreakerState.Closed)
+                        {
+                            siteCircuitBreaker.RecordSuccess();
+                            turboController?.ApplyCircuitBreakerState(RecoveryCircuitBreakerState.Closed);
+                        }
                         if (wasSkipped)
                         {
                             long prevRep = Interlocked.Exchange(ref reportedStreamBytes, 0);
