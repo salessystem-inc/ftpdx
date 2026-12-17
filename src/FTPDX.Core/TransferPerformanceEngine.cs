@@ -1178,7 +1178,8 @@ public sealed class AutoTurboConcurrencyController
         Action<TimeSpan>? onWorkerConnectDuration = null,
         Func<int, int, int, ManagedThroughputProposal?>? onEvaluateThroughputProposal = null,
         Action<int, int>? onEvaluateManualCompression = null,
-        Action<int, int, int>? onEvaluateManualCompressionWithRemaining = null) where TClient : class
+        Action<int, int, int>? onEvaluateManualCompressionWithRemaining = null,
+        Func<int, bool>? shouldSkipInitialStaggerForWorker = null) where TClient : class
     {
         var requeue = new ConcurrentQueue<TJob>();
         int remainingJobs = totalJobCount;
@@ -1449,7 +1450,8 @@ public sealed class AutoTurboConcurrencyController
             bool countedActive = false;
             try
             {
-                if (initialBatch && wid > 0 && initialStaggerMs > 0)
+                if (initialBatch && wid > 0 && initialStaggerMs > 0 &&
+                    (shouldSkipInitialStaggerForWorker == null || !shouldSkipInitialStaggerForWorker(wid)))
                 {
                     await Task.Delay(wid * initialStaggerMs, ct);
                 }
@@ -2155,5 +2157,85 @@ internal sealed class UploadBatchOptimizationContext
             }
         }
         return created;
+    }
+
+    /// <summary>
+    /// v2.0.0: 未作成フォルダを階層深さ（スラッシュ数）ごとにグルーピングし、親階層を完全に作成してから
+    /// 同一階層の兄弟フォルダを既存接続（最大 workerCount 並列）で並列作成する。
+    /// </summary>
+    public async Task<int> PreCreateMissingDirectoriesParallelByDepthCoreAsync(
+        IReadOnlyList<string> orderedNonRootDirs,
+        int workerCount,
+        Func<int, string, CancellationToken, Task<bool>> createDirectoryAsync,
+        CancellationToken ct)
+    {
+        if (orderedNonRootDirs.Count == 0) return 0;
+        int effWorkers = Math.Max(1, workerCount);
+        if (effWorkers == 1 || orderedNonRootDirs.Count <= 2)
+        {
+            return await PreCreateMissingDirectoriesCoreAsync(
+                orderedNonRootDirs,
+                (dir, tok) => createDirectoryAsync(0, dir, tok),
+                ct);
+        }
+
+        var byDepth = new SortedDictionary<int, List<string>>();
+        foreach (string raw in orderedNonRootDirs)
+        {
+            string norm = FtpTransferEngine.NormalizeRemotePath(raw);
+            if (norm == "/" || IsDirectoryEnsured(norm)) continue;
+            if (!(_dirCache.TryGetValue(norm, out var snap) && !snap.DirectoryExists)) continue;
+            int depth = norm.Count(c => c == '/');
+            if (!byDepth.TryGetValue(depth, out var list))
+            {
+                list = new List<string>();
+                byDepth[depth] = list;
+            }
+            list.Add(norm);
+        }
+
+        int totalCreated = 0;
+        foreach (var kv in byDepth)
+        {
+            ct.ThrowIfCancellationRequested();
+            var levelDirs = kv.Value;
+            if (levelDirs.Count == 0) continue;
+            int levelWorkers = Math.Min(effWorkers, levelDirs.Count);
+            if (levelWorkers == 1)
+            {
+                foreach (string dir in levelDirs)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    try
+                    {
+                        bool newly = await createDirectoryAsync(0, dir, ct);
+                        MarkDirectoryEnsured(dir, createdByBatch: newly);
+                        if (newly) Interlocked.Increment(ref totalCreated);
+                    }
+                    catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+                    catch { }
+                }
+                continue;
+            }
+
+            var queue = new ConcurrentQueue<string>(levelDirs);
+            var tasks = Enumerable.Range(0, levelWorkers).Select(wi => Task.Run(async () =>
+            {
+                while (queue.TryDequeue(out var dir))
+                {
+                    ct.ThrowIfCancellationRequested();
+                    try
+                    {
+                        bool newly = await createDirectoryAsync(wi, dir, ct);
+                        MarkDirectoryEnsured(dir, createdByBatch: newly);
+                        if (newly) Interlocked.Increment(ref totalCreated);
+                    }
+                    catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+                    catch { }
+                }
+            }, ct)).ToArray();
+            await Task.WhenAll(tasks);
+        }
+        return Volatile.Read(ref totalCreated);
     }
 }

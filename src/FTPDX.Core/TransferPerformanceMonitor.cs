@@ -234,8 +234,31 @@ public sealed record TransferDetailedDiagnostics(
     bool LockWaitDurationMeasured = false,
     string CommandMeasurementKind = "LibraryApiOperations",
     string MeasurementScope = "TransferWorkers",
-    TimeSpan? FinalizationDuration = null)
+    TimeSpan? FinalizationDuration = null,
+    TimeSpan? JournalOperationDuration = null,
+    TimeSpan? TempUploadIoDuration = null,
+    TimeSpan? TempVerifyDuration = null,
+    TimeSpan? PreSwapCheckDuration = null,
+    TimeSpan? RenameCommitDuration = null,
+    TimeSpan? PostPublishVerifyDuration = null)
 {
+    public double? ConnectionReuseRatePercent
+    {
+        get
+        {
+            int totalConn = ConnectionsEstablished + ConnectionsReused;
+            return totalConn > 0 ? (ConnectionsReused * 100.0) / totalConn : null;
+        }
+    }
+
+    public bool HasAnyUploadSubPhaseMetrics =>
+        (JournalOperationDuration.HasValue && JournalOperationDuration.Value > TimeSpan.Zero) ||
+        (TempUploadIoDuration.HasValue && TempUploadIoDuration.Value > TimeSpan.Zero) ||
+        (TempVerifyDuration.HasValue && TempVerifyDuration.Value > TimeSpan.Zero) ||
+        (PreSwapCheckDuration.HasValue && PreSwapCheckDuration.Value > TimeSpan.Zero) ||
+        (RenameCommitDuration.HasValue && RenameCommitDuration.Value > TimeSpan.Zero) ||
+        (PostPublishVerifyDuration.HasValue && PostPublishVerifyDuration.Value > TimeSpan.Zero);
+
     public bool HasAnyMetrics =>
         ConnectionsEstablished > 0 ||
         ConnectionsReused > 0 ||
@@ -422,7 +445,12 @@ public sealed record TransferPerformanceReport(
             string lockText = diag.LockWaitDurationMeasured ? $"{diag.TotalLockWaitDuration.TotalSeconds:0.000}s" : "未計測";
             string wireText = diag.WireTransferredBytesMeasured ? ThemePalette.FormatBytes(diag.WireTransferredBytes) : "未計測";
             string finText = diag.FinalizationDuration.HasValue ? $" / Finalize={diag.FinalizationDuration.Value.TotalMilliseconds:0}ms" : "";
-            sb.AppendLine($"詳細診断(累積/{diag.MeasurementScope})：Conn={diag.ConnectionsEstablished:N0} (Reuse={diag.ConnectionsReused:N0}){setupText}{rttText} / DiskIO={diag.TotalDiskIoDuration.TotalSeconds:0.000}s / LockWait={lockText} / Wire={wireText}{finText}");
+            string reusePctText = diag.ConnectionReuseRatePercent.HasValue ? $" [{diag.ConnectionReuseRatePercent.Value:0.0}%]" : "";
+            sb.AppendLine($"詳細診断(累積/{diag.MeasurementScope})：Conn={diag.ConnectionsEstablished:N0} (Reuse={diag.ConnectionsReused:N0}{reusePctText}){setupText}{rttText} / DiskIO={diag.TotalDiskIoDuration.TotalSeconds:0.000}s / LockWait={lockText} / Wire={wireText}{finText}");
+            if (diag.HasAnyUploadSubPhaseMetrics)
+            {
+                sb.AppendLine($"アップロード詳細内訳(累積)：Journal={(diag.JournalOperationDuration ?? TimeSpan.Zero).TotalSeconds:0.000}s / TempSTOR={(diag.TempUploadIoDuration ?? TimeSpan.Zero).TotalSeconds:0.000}s / TempVerify={(diag.TempVerifyDuration ?? TimeSpan.Zero).TotalSeconds:0.000}s / PreSwap={(diag.PreSwapCheckDuration ?? TimeSpan.Zero).TotalSeconds:0.000}s / Rename={(diag.RenameCommitDuration ?? TimeSpan.Zero).TotalSeconds:0.000}s / PostVerify={(diag.PostPublishVerifyDuration ?? TimeSpan.Zero).TotalSeconds:0.000}s");
+            }
             if (diag.ProtocolCommands.Count > 0)
             {
                 string cmdSummary = string.Join(", ", diag.ProtocolCommands.Values
@@ -518,6 +546,7 @@ public sealed record TransferPerformanceReport(
                 commandMeasurementKind = d.CommandMeasurementKind,
                 connectionsEstablished = d.ConnectionsEstablished,
                 connectionsReused = d.ConnectionsReused,
+                connectionReuseRatePercent = d.ConnectionReuseRatePercent.HasValue ? Math.Round(d.ConnectionReuseRatePercent.Value, 2) : (double?)null,
                 totalDiskIoSeconds = Math.Round(d.TotalDiskIoDuration.TotalSeconds, 4),
                 lockWaitDurationMeasured = d.LockWaitDurationMeasured,
                 totalLockWaitSeconds = d.LockWaitDurationMeasured ? Math.Round(d.TotalLockWaitDuration.TotalSeconds, 4) : (double?)null,
@@ -528,6 +557,15 @@ public sealed record TransferPerformanceReport(
                 measuredProtocolRoundTripMs = d.MeasuredProtocolRoundTripMs.HasValue ? Math.Round(d.MeasuredProtocolRoundTripMs.Value, 2) : (double?)null,
                 measuredConnectRttMs = d.MeasuredConnectRttMs.HasValue ? Math.Round(d.MeasuredConnectRttMs.Value, 2) : (double?)null,
                 finalizationMs = d.FinalizationDuration.HasValue ? Math.Round(d.FinalizationDuration.Value.TotalMilliseconds, 2) : (double?)null,
+                uploadSubPhaseSeconds = d.HasAnyUploadSubPhaseMetrics ? new
+                {
+                    journalOperationSeconds = Math.Round((d.JournalOperationDuration ?? TimeSpan.Zero).TotalSeconds, 4),
+                    tempUploadIoSeconds = Math.Round((d.TempUploadIoDuration ?? TimeSpan.Zero).TotalSeconds, 4),
+                    tempVerifySeconds = Math.Round((d.TempVerifyDuration ?? TimeSpan.Zero).TotalSeconds, 4),
+                    preSwapCheckSeconds = Math.Round((d.PreSwapCheckDuration ?? TimeSpan.Zero).TotalSeconds, 4),
+                    renameCommitSeconds = Math.Round((d.RenameCommitDuration ?? TimeSpan.Zero).TotalSeconds, 4),
+                    postPublishVerifySeconds = Math.Round((d.PostPublishVerifyDuration ?? TimeSpan.Zero).TotalSeconds, 4)
+                } : null,
                 apiOperationCalls = d.ProtocolCommands.ToDictionary(
                     kv => kv.Key,
                     kv => new { count = kv.Value.Count, totalWaitMs = Math.Round(kv.Value.TotalWaitDuration.TotalMilliseconds, 2) })
@@ -694,6 +732,12 @@ public sealed class TransferPerformanceMonitor
     private double? _measuredConnectSetupMs;
     private double? _measuredProtocolRoundTripMs;
     private long _finalizationTicks = -1;
+    private long _journalOpTicks;
+    private long _tempUploadIoTicks;
+    private long _tempVerifyTicks;
+    private long _preSwapCheckTicks;
+    private long _renameCommitTicks;
+    private long _postPublishVerifyTicks;
     private string _diagnosticScope = "TransferWorkers";
     private readonly ConcurrentDictionary<string, long[]> _protocolCommandStats = new(StringComparer.OrdinalIgnoreCase);
 
@@ -1060,6 +1104,25 @@ public sealed class TransferPerformanceMonitor
         Interlocked.Exchange(ref _finalizationTicks, duration.Ticks);
     }
 
+    public void RecordJournalOperationDuration(TimeSpan duration)
+    {
+        if (duration > TimeSpan.Zero) Interlocked.Add(ref _journalOpTicks, duration.Ticks);
+    }
+
+    public void RecordUploadSubPhaseDuration(string subPhaseName, TimeSpan duration)
+    {
+        if (duration <= TimeSpan.Zero || string.IsNullOrWhiteSpace(subPhaseName)) return;
+        switch (subPhaseName)
+        {
+            case "TempUploadIo": Interlocked.Add(ref _tempUploadIoTicks, duration.Ticks); break;
+            case "TempVerify": Interlocked.Add(ref _tempVerifyTicks, duration.Ticks); break;
+            case "PreSwapCheck": Interlocked.Add(ref _preSwapCheckTicks, duration.Ticks); break;
+            case "RenameCommit": Interlocked.Add(ref _renameCommitTicks, duration.Ticks); break;
+            case "PostPublishVerify": Interlocked.Add(ref _postPublishVerifyTicks, duration.Ticks); break;
+            case "Journal": Interlocked.Add(ref _journalOpTicks, duration.Ticks); break;
+        }
+    }
+
     public void RecordLockWaitDuration(TimeSpan duration)
     {
         if (duration < TimeSpan.Zero) return;
@@ -1134,7 +1197,13 @@ public sealed class TransferPerformanceMonitor
             LockWaitDurationMeasured: lockMeasured,
             CommandMeasurementKind: "LibraryApiOperations",
             MeasurementScope: scope,
-            FinalizationDuration: Interlocked.Read(ref _finalizationTicks) is >= 0 and var finTicks ? TimeSpan.FromTicks(finTicks) : (TimeSpan?)null);
+            FinalizationDuration: Interlocked.Read(ref _finalizationTicks) is >= 0 and var finTicks ? TimeSpan.FromTicks(finTicks) : (TimeSpan?)null,
+            JournalOperationDuration: Interlocked.Read(ref _journalOpTicks) is > 0 and var jTicks ? TimeSpan.FromTicks(jTicks) : (TimeSpan?)null,
+            TempUploadIoDuration: Interlocked.Read(ref _tempUploadIoTicks) is > 0 and var uTicks ? TimeSpan.FromTicks(uTicks) : (TimeSpan?)null,
+            TempVerifyDuration: Interlocked.Read(ref _tempVerifyTicks) is > 0 and var vTicks ? TimeSpan.FromTicks(vTicks) : (TimeSpan?)null,
+            PreSwapCheckDuration: Interlocked.Read(ref _preSwapCheckTicks) is > 0 and var pTicks ? TimeSpan.FromTicks(pTicks) : (TimeSpan?)null,
+            RenameCommitDuration: Interlocked.Read(ref _renameCommitTicks) is > 0 and var rTicks ? TimeSpan.FromTicks(rTicks) : (TimeSpan?)null,
+            PostPublishVerifyDuration: Interlocked.Read(ref _postPublishVerifyTicks) is > 0 and var pvTicks ? TimeSpan.FromTicks(pvTicks) : (TimeSpan?)null);
     }
 
     private void UpdatePeakActiveWorkersAtomic(int safe)

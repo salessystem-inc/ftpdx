@@ -7,6 +7,7 @@ using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Buffers;
 using System.Text.Json.Serialization;
 using System.Threading;
 
@@ -348,6 +349,7 @@ internal static class UploadRecoveryJournal
         WriteIndented = false,
         Converters = { new JsonStringEnumConverter() }
     };
+    private static readonly UTF8Encoding Utf8NoBom = new(false);
     private static readonly ConcurrentDictionary<string, byte> ActiveInProcessIds = new(StringComparer.Ordinal);
 
     public static readonly string CurrentInstanceId = Guid.NewGuid().ToString("N");
@@ -367,6 +369,7 @@ internal static class UploadRecoveryJournal
 
     private static int _activeBatchScopeDepth;
     private static readonly AsyncLocal<Action<TimeSpan>?> CurrentLockWaitObserver = new();
+    private static readonly AsyncLocal<Action<TimeSpan>?> CurrentJournalOpObserver = new();
     private static bool _batchBackupSeeded;
     private static bool _batchSidecarPending;
     private static long _batchHighestPersistedGen;
@@ -377,6 +380,8 @@ internal static class UploadRecoveryJournal
     private static long _cachedGenLength;
     private static long _cachedGenWriteTicks;
     private static UploadJournalDocument? _cachedDoc;
+    private static Dictionary<string, int>? _cachedEntryIndices;
+    private static int _cachedRiskyEntryCount;
     private static bool _securedDirOnce;
     private static string? _securedDirPath;
     private static long _walBaseGen;
@@ -401,20 +406,31 @@ internal static class UploadRecoveryJournal
 
     private sealed class BatchScopeHandle : IDisposable
     {
-        private readonly Action<TimeSpan>? _prevObserver;
+        private readonly Action<TimeSpan>? _prevLockObserver;
+        private readonly Action<TimeSpan>? _prevOpObserver;
         private int _disposed;
-        public BatchScopeHandle(Action<TimeSpan>? prevObserver) => _prevObserver = prevObserver;
+        public BatchScopeHandle(Action<TimeSpan>? prevLockObserver, Action<TimeSpan>? prevOpObserver)
+        {
+            _prevLockObserver = prevLockObserver;
+            _prevOpObserver = prevOpObserver;
+        }
         public void Dispose()
         {
             if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
             try { EndBatchScopeStrict(); }
-            finally { CurrentLockWaitObserver.Value = _prevObserver; }
+            finally
+            {
+                CurrentLockWaitObserver.Value = _prevLockObserver;
+                CurrentJournalOpObserver.Value = _prevOpObserver;
+            }
         }
     }
 
     private static void InvalidateBatchCacheUnlocked()
     {
         _cachedDoc = null;
+        _cachedEntryIndices = null;
+        _cachedRiskyEntryCount = 0;
         _cachedDocPath = null;
         _cachedDocLength = 0;
         _cachedDocWriteTicks = 0;
@@ -437,42 +453,64 @@ internal static class UploadRecoveryJournal
     private static string ComputeWalRecordHash(UploadJournalWalRecord rec)
     {
         string entryJson = rec.Entry != null ? JsonSerializer.Serialize(rec.Entry, WalJsonOpts) : "";
-        return ComputeSha256Hex($"{rec.PrevH}|{rec.G}|{rec.Seq}|{rec.Op}|{rec.Id}|{entryJson}");
+        return ComputeWalRecordHashFromEntryJson(rec.PrevH, rec.G, rec.Seq, rec.Op, rec.Id, entryJson);
     }
 
-    private static void CaptureBatchCacheStatUnlocked(UploadJournalDocument doc)
+    private static string ComputeWalRecordHashFromEntryJson(string prevH, long gen, long seq, string op, string id, string entryJson)
+        => ComputeSha256Hex($"{prevH}|{gen}|{seq}|{op}|{id}|{entryJson}");
+
+    private static void RebuildCachedEntryIndexUnlocked(UploadJournalDocument doc)
+    {
+        var map = new Dictionary<string, int>(doc.Entries.Count, StringComparer.Ordinal);
+        int risky = 0;
+        for (int i = 0; i < doc.Entries.Count; i++)
+        {
+            var e = doc.Entries[i];
+            if (!string.IsNullOrEmpty(e.Id)) map[e.Id] = i;
+            if (IsRiskyJournalState(e.State)) risky++;
+        }
+        _cachedEntryIndices = map;
+        _cachedRiskyEntryCount = risky;
+    }
+
+    private static int FindEntryIndexFastUnlocked(UploadJournalDocument doc, string entryId)
+    {
+        if (ReferenceEquals(doc, _cachedDoc) && _cachedEntryIndices != null &&
+            _cachedEntryIndices.TryGetValue(entryId, out int idx) &&
+            idx >= 0 && idx < doc.Entries.Count &&
+            string.Equals(doc.Entries[idx].Id, entryId, StringComparison.Ordinal))
+        {
+            return idx;
+        }
+        return doc.Entries.FindIndex(x => string.Equals(x.Id, entryId, StringComparison.Ordinal));
+    }
+
+    private static void CaptureBatchCacheStatUnlocked(UploadJournalDocument doc, bool walOnlyUpdate = false)
     {
         try
         {
-            var fi = new FileInfo(JournalPath);
-            string genPath = GenerationSidecarPath;
-            bool genExists = File.Exists(genPath);
-            long genLen = 0, genTicks = 0;
-            if (genExists)
+            if (walOnlyUpdate && ReferenceEquals(_cachedDoc, doc) && string.Equals(_cachedDocPath, JournalPath, StringComparison.OrdinalIgnoreCase))
             {
-                var gfi = new FileInfo(genPath);
-                genLen = gfi.Length;
-                genTicks = gfi.LastWriteTimeUtc.Ticks;
+                var wfi = new FileInfo(WalPath);
+                _cachedWalExists = wfi.Exists;
+                _cachedWalLength = wfi.Exists ? wfi.Length : 0;
+                _cachedWalWriteTicks = wfi.Exists ? wfi.LastWriteTimeUtc.Ticks : 0;
+                return;
             }
+            var fi = new FileInfo(JournalPath);
+            var gfi = new FileInfo(GenerationSidecarPath);
+            var wfiAll = new FileInfo(WalPath);
             _cachedDoc = doc;
             _cachedDocPath = JournalPath;
-            _cachedDocLength = fi.Length;
-            _cachedDocWriteTicks = fi.LastWriteTimeUtc.Ticks;
-            _cachedGenExists = genExists;
-            _cachedGenLength = genLen;
-            _cachedGenWriteTicks = genTicks;
-            string walPath = WalPath;
-            bool walExists = File.Exists(walPath);
-            long walLen = 0, walTicks = 0;
-            if (walExists)
-            {
-                var wfi = new FileInfo(walPath);
-                walLen = wfi.Length;
-                walTicks = wfi.LastWriteTimeUtc.Ticks;
-            }
-            _cachedWalExists = walExists;
-            _cachedWalLength = walLen;
-            _cachedWalWriteTicks = walTicks;
+            _cachedDocLength = fi.Exists ? fi.Length : 0;
+            _cachedDocWriteTicks = fi.Exists ? fi.LastWriteTimeUtc.Ticks : 0;
+            _cachedGenExists = gfi.Exists;
+            _cachedGenLength = gfi.Exists ? gfi.Length : 0;
+            _cachedGenWriteTicks = gfi.Exists ? gfi.LastWriteTimeUtc.Ticks : 0;
+            _cachedWalExists = wfiAll.Exists;
+            _cachedWalLength = wfiAll.Exists ? wfiAll.Length : 0;
+            _cachedWalWriteTicks = wfiAll.Exists ? wfiAll.LastWriteTimeUtc.Ticks : 0;
+            RebuildCachedEntryIndexUnlocked(doc);
         }
         catch
         {
@@ -480,10 +518,12 @@ internal static class UploadRecoveryJournal
         }
     }
 
-    public static IDisposable BeginBatchScope(Action<TimeSpan>? onLockWaitMeasured = null)
+    public static IDisposable BeginBatchScope(Action<TimeSpan>? onLockWaitMeasured = null, Action<TimeSpan>? onJournalOpMeasured = null)
     {
-        var prevObs = CurrentLockWaitObserver.Value;
+        var prevLockObs = CurrentLockWaitObserver.Value;
+        var prevOpObs = CurrentJournalOpObserver.Value;
         if (onLockWaitMeasured != null) CurrentLockWaitObserver.Value = onLockWaitMeasured;
+        if (onJournalOpMeasured != null) CurrentJournalOpObserver.Value = onJournalOpMeasured;
         try
         {
             ExecuteWithLock(() =>
@@ -498,11 +538,12 @@ internal static class UploadRecoveryJournal
                 }
                 return true;
             });
-            return new BatchScopeHandle(prevObs);
+            return new BatchScopeHandle(prevLockObs, prevOpObs);
         }
         catch
         {
-            CurrentLockWaitObserver.Value = prevObs;
+            CurrentLockWaitObserver.Value = prevLockObs;
+            CurrentJournalOpObserver.Value = prevOpObs;
             throw;
         }
     }
@@ -1003,8 +1044,9 @@ internal static class UploadRecoveryJournal
             ? CrossProcessMutexName
             : $"Local\\FTPDX.RecoveryJournal.{ComputeSha256Hex(JournalDirectoryOverride!)[..12]}";
 
-        var observer = CurrentLockWaitObserver.Value;
-        if (observer == null)
+        var lockObserver = CurrentLockWaitObserver.Value;
+        var opObserver = CurrentJournalOpObserver.Value;
+        if (lockObserver == null && opObserver == null)
         {
             return PlatformServices.CrossProcessLock.ExecuteWithLock(
                 mutexName,
@@ -1013,18 +1055,25 @@ internal static class UploadRecoveryJournal
                 "復旧ジャーナルのプロセス間ロックを10秒以内に取得できませんでした。",
                 action);
         }
-        var waitSw = Stopwatch.StartNew();
-        return PlatformServices.CrossProcessLock.ExecuteWithLock(
-            mutexName,
-            EffectiveDirectory,
-            TimeSpan.FromSeconds(10),
-            "復旧ジャーナルのプロセス間ロックを10秒以内に取得できませんでした。",
-            () =>
-            {
-                waitSw.Stop();
-                observer(waitSw.Elapsed);
-                return action();
-            });
+        var totalSw = Stopwatch.StartNew();
+        try
+        {
+            return PlatformServices.CrossProcessLock.ExecuteWithLock(
+                mutexName,
+                EffectiveDirectory,
+                TimeSpan.FromSeconds(10),
+                "復旧ジャーナルのプロセス間ロックを10秒以内に取得できませんでした。",
+                () =>
+                {
+                    lockObserver?.Invoke(totalSw.Elapsed);
+                    return action();
+                });
+        }
+        finally
+        {
+            totalSw.Stop();
+            opObserver?.Invoke(totalSw.Elapsed);
+        }
     }
 
     public static List<UploadJournalEntry> LoadForResourceStrict(string resourceKey)
@@ -1257,6 +1306,11 @@ internal static class UploadRecoveryJournal
             entry.OwnerProcessStartUtcTicks = CurrentProcessStartUtcTicks;
             entry.UpdatedAtUtc = DateTime.UtcNow.ToString("O");
             doc.Entries.Add(entry);
+            if (ReferenceEquals(doc, _cachedDoc))
+            {
+                if (_cachedEntryIndices != null && !string.IsNullOrEmpty(entry.Id)) _cachedEntryIndices[entry.Id] = doc.Entries.Count - 1;
+                if (IsRiskyJournalState(entry.State)) _cachedRiskyEntryCount++;
+            }
             if (!TryAppendWalMutationUnlocked(doc, op: "U", entry.Id, entry))
             {
                 SaveDocumentStrictUnlocked(doc, forceCompactWal: true);
@@ -1392,9 +1446,26 @@ internal static class UploadRecoveryJournal
             entry.ResourceKey = ResolvePersistedCompatibleResourceKey(entry);
             entry.StagedCurrentMainHistory ??= new List<string>();
             entry.UpdatedAtUtc = DateTime.UtcNow.ToString("O");
-            int idx = doc.Entries.FindIndex(x => string.Equals(x.Id, entry.Id, StringComparison.Ordinal));
-            if (idx >= 0) doc.Entries[idx] = entry;
-            else doc.Entries.Add(entry);
+            int idx = FindEntryIndexFastUnlocked(doc, entry.Id);
+            if (idx >= 0)
+            {
+                bool wasRisky = IsRiskyJournalState(doc.Entries[idx].State);
+                bool nowRisky = IsRiskyJournalState(entry.State);
+                doc.Entries[idx] = entry;
+                if (ReferenceEquals(doc, _cachedDoc) && wasRisky != nowRisky)
+                {
+                    _cachedRiskyEntryCount += nowRisky ? 1 : -1;
+                }
+            }
+            else
+            {
+                doc.Entries.Add(entry);
+                if (ReferenceEquals(doc, _cachedDoc))
+                {
+                    if (_cachedEntryIndices != null && !string.IsNullOrEmpty(entry.Id)) _cachedEntryIndices[entry.Id] = doc.Entries.Count - 1;
+                    if (IsRiskyJournalState(entry.State)) _cachedRiskyEntryCount++;
+                }
+            }
             if (!TryAppendWalMutationUnlocked(doc, op: "U", entry.Id, entry))
             {
                 SaveDocumentStrictUnlocked(doc, forceCompactWal: true);
@@ -1408,7 +1479,33 @@ internal static class UploadRecoveryJournal
         ExecuteWithLock(() =>
         {
             var doc = LoadDocumentStrictUnlocked();
-            int removed = doc.Entries.RemoveAll(x => string.Equals(x.Id, entryId, StringComparison.Ordinal));
+            int removed = 0;
+            int fastIdx = FindEntryIndexFastUnlocked(doc, entryId);
+            if (fastIdx >= 0)
+            {
+                bool wasRisky = IsRiskyJournalState(doc.Entries[fastIdx].State);
+                int lastIdx = doc.Entries.Count - 1;
+                if (fastIdx != lastIdx)
+                {
+                    var moved = doc.Entries[lastIdx];
+                    doc.Entries[fastIdx] = moved;
+                    if (ReferenceEquals(doc, _cachedDoc) && _cachedEntryIndices != null && !string.IsNullOrEmpty(moved.Id))
+                    {
+                        _cachedEntryIndices[moved.Id] = fastIdx;
+                    }
+                }
+                doc.Entries.RemoveAt(lastIdx);
+                if (ReferenceEquals(doc, _cachedDoc))
+                {
+                    _cachedEntryIndices?.Remove(entryId);
+                    if (wasRisky && _cachedRiskyEntryCount > 0) _cachedRiskyEntryCount--;
+                }
+                removed = 1;
+                if (doc.Entries.Count > 0 && _cachedEntryIndices == null)
+                {
+                    removed += doc.Entries.RemoveAll(x => string.Equals(x.Id, entryId, StringComparison.Ordinal));
+                }
+            }
             if (removed > 0)
             {
                 if (!TryAppendWalMutationUnlocked(doc, op: "D", entryId, null))
@@ -1972,40 +2069,26 @@ internal static class UploadRecoveryJournal
         string jp = JournalPath;
         if (_activeBatchScopeDepth > 0 &&
             _cachedDoc != null &&
-            string.Equals(_cachedDocPath, jp, StringComparison.OrdinalIgnoreCase) &&
-            File.Exists(jp))
+            string.Equals(_cachedDocPath, jp, StringComparison.OrdinalIgnoreCase))
         {
             try
             {
                 var fi = new FileInfo(jp);
-                string gp = GenerationSidecarPath;
-                bool gExists = File.Exists(gp);
-                long gLen = 0, gTicks = 0;
-                if (gExists)
+                if (fi.Exists && fi.Length == _cachedDocLength && fi.LastWriteTimeUtc.Ticks == _cachedDocWriteTicks)
                 {
-                    var gfi = new FileInfo(gp);
-                    gLen = gfi.Length;
-                    gTicks = gfi.LastWriteTimeUtc.Ticks;
-                }
-                string wp = WalPath;
-                bool wExists = File.Exists(wp);
-                long wLen = 0, wTicks = 0;
-                if (wExists)
-                {
-                    var wfi = new FileInfo(wp);
-                    wLen = wfi.Length;
-                    wTicks = wfi.LastWriteTimeUtc.Ticks;
-                }
-                if (fi.Length == _cachedDocLength &&
-                    fi.LastWriteTimeUtc.Ticks == _cachedDocWriteTicks &&
-                    gExists == _cachedGenExists &&
-                    gLen == _cachedGenLength &&
-                    gTicks == _cachedGenWriteTicks &&
-                    wExists == _cachedWalExists &&
-                    wLen == _cachedWalLength &&
-                    wTicks == _cachedWalWriteTicks)
-                {
-                    return _cachedDoc;
+                    var gfi = new FileInfo(GenerationSidecarPath);
+                    bool gExists = gfi.Exists;
+                    if (gExists == _cachedGenExists &&
+                        (!gExists || (gfi.Length == _cachedGenLength && gfi.LastWriteTimeUtc.Ticks == _cachedGenWriteTicks)))
+                    {
+                        var wfi = new FileInfo(WalPath);
+                        bool wExists = wfi.Exists;
+                        if (wExists == _cachedWalExists &&
+                            (!wExists || (wfi.Length == _cachedWalLength && wfi.LastWriteTimeUtc.Ticks == _cachedWalWriteTicks)))
+                        {
+                            return _cachedDoc;
+                        }
+                    }
                 }
             }
             catch { }
@@ -2231,12 +2314,15 @@ internal static class UploadRecoveryJournal
     {
         if (_activeBatchScopeDepth <= 0) return false;
         if (entry != null && IsRiskyJournalState(entry.State)) return false;
-        if (doc.Entries.Any(e => IsRiskyJournalState(e.State))) return false;
+        bool hasRisky = ReferenceEquals(doc, _cachedDoc) && _cachedEntryIndices != null
+            ? _cachedRiskyEntryCount > 0
+            : doc.Entries.Any(e => IsRiskyJournalState(e.State));
+        if (hasRisky) return false;
 
         int threshold = WalCompactionThresholdOverride ?? DefaultWalCompactionThreshold;
         if (_walLineCount + 1 >= threshold) return false;
 
-        if (!File.Exists(JournalPath) || doc.Generation <= 0)
+        if (doc.Generation <= 0 || (!ReferenceEquals(doc, _cachedDoc) && !File.Exists(JournalPath)))
         {
             return false;
         }
@@ -2258,26 +2344,44 @@ internal static class UploadRecoveryJournal
             _walChainHash = ComputeWalGenesisHash(doc.Generation);
         }
 
-        var rec = new UploadJournalWalRecord
+        long nextSeq = _walSeq + 1;
+        string prevH = _walChainHash;
+        // v2.0.0: Entry を 1 回のみシリアライズし、ハッシュ計算と Utf8JsonWriter.WriteRawValue で共有して二重シリアライズを根絶
+        string entryJson = entry != null ? JsonSerializer.Serialize(entry, WalJsonOpts) : "";
+        string recHash = ComputeWalRecordHashFromEntryJson(prevH, doc.Generation, nextSeq, op, entryId, entryJson);
+
+        var buf = new ArrayBufferWriter<byte>(entryJson.Length + 256);
+        using (var writer = new Utf8JsonWriter(buf))
         {
-            G = doc.Generation,
-            Seq = _walSeq + 1,
-            Op = op,
-            Id = entryId,
-            Entry = entry,
-            PrevH = _walChainHash
-        };
-        rec.H = ComputeWalRecordHash(rec);
-        string line = JsonSerializer.Serialize(rec, WalJsonOpts) + "\n";
-        byte[] bytes = new UTF8Encoding(false).GetBytes(line);
+            writer.WriteStartObject();
+            writer.WriteNumber("G", doc.Generation);
+            writer.WriteNumber("Seq", nextSeq);
+            writer.WriteString("Op", op);
+            writer.WriteString("Id", entryId);
+            if (entry != null)
+            {
+                writer.WritePropertyName("Entry");
+                writer.WriteRawValue(entryJson, skipInputValidation: true);
+            }
+            else
+            {
+                writer.WriteNull("Entry");
+            }
+            writer.WriteString("PrevH", prevH);
+            writer.WriteString("H", recHash);
+            writer.WriteEndObject();
+        }
+        var nlSpan = buf.GetSpan(1);
+        nlSpan[0] = (byte)'\n';
+        buf.Advance(1);
 
         string wp = WalPath;
-        bool walWasNew = !File.Exists(wp);
+        bool walWasNew = !_cachedWalExists && !File.Exists(wp);
         try
         {
             using (var fs = new FileStream(wp, FileMode.Append, FileAccess.Write, FileShare.Read, 4096, FileOptions.None))
             {
-                fs.Write(bytes, 0, bytes.Length);
+                fs.Write(buf.WrittenSpan);
             }
             if (walWasNew)
             {
@@ -2293,11 +2397,11 @@ internal static class UploadRecoveryJournal
                 ex);
         }
 
-        _walSeq = rec.Seq;
+        _walSeq = nextSeq;
         _walLineCount++;
-        _walChainHash = rec.H;
+        _walChainHash = recHash;
         Interlocked.Increment(ref _walAppendCount);
-        CaptureBatchCacheStatUnlocked(doc);
+        CaptureBatchCacheStatUnlocked(doc, walOnlyUpdate: true);
         return true;
     }
 
@@ -2335,7 +2439,7 @@ internal static class UploadRecoveryJournal
         try
         {
             string json = JsonSerializer.Serialize(doc, JsonOpts);
-            File.WriteAllText(tmp, json, new UTF8Encoding(false));
+            File.WriteAllText(tmp, json, Utf8NoBom);
             PlatformServices.AppDataPaths.EnsureSecureFile(tmp);
             File.Move(tmp, JournalPath, overwrite: true);
             if (!inBatch || hasRiskyState)

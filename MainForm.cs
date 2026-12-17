@@ -15,7 +15,7 @@ namespace FTPDX;
 
 public class MainForm : Form
 {
-    private const string AppVersion = "v1.9.0";
+    private const string AppVersion = "v2.0.0";
 
     private readonly FtpTransferEngine _engine = new();
     private CancellationTokenSource? _transferCts;
@@ -4577,7 +4577,8 @@ public class MainForm : Form
             RenderRemoteList();
             SyncActionMenuStates();
             if (triggerSync && !_suppressSyncNavigation && _chkSyncBrowse.Checked) TrySyncLocalFromRemote(target);
-            await RefreshDiffComparisonAsync();
+            // v2.0.0: 転送完了後のボタン復帰を差分計算でブロックしないよう、LoadLocalDirectory と同じ非同期更新へ統一
+            _ = RefreshDiffComparisonAsync();
 
             var unsupported = _engine.LastBrowseUnsupportedEntries;
             if (unsupported.Count > 0)
@@ -5970,6 +5971,7 @@ public class MainForm : Form
         // v1.9.0: 完了ステータスと最終ログを 100ms タイマーや一覧再読込を待たず即時 UI 反映する
         FlushAllPendingLogsNow();
         _lblStatus.Refresh();
+        _progressBar.Refresh();
         if (_engine.IsConfigured) _ = RefreshPendingRecoveryBadgeAsync();
     }
 

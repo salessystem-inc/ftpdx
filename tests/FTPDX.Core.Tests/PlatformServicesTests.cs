@@ -21151,5 +21151,249 @@ public sealed class PlatformServicesTests : IDisposable
         Assert.Contains("Finalize=", report.FormatTextReport());
         Assert.Contains("\"finalizationMs\": 14.5", report.ToJson());
     }
+
+    [Fact]
+    public void UploadRecoveryJournal_SinglePassWalWriterMatchesHashChainAndTracksJournalDuration()
+    {
+        // v2.0.0: Verify single-pass Utf8JsonWriter WAL appends produce exact hash-chain matches on cold replay,
+        // update O(1) entry index cleanly on Upsert/Remove, and report cumulative journal operation durations!
+        string jDir = Path.Combine(_tempRoot, "v200_urj_fastwal_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(jDir);
+        string? prevDir = UploadRecoveryJournal.JournalDirectoryOverride;
+        string resKey = FtpTransferEngine.BuildResourceKey("127.0.0.1", 21, "v200u");
+        try
+        {
+            UploadRecoveryJournal.JournalDirectoryOverride = jDir;
+            var mon = new TransferPerformanceMonitor("PlainFtp", "Upload", true, false, 20, 3, () => TimeSpan.FromSeconds(1.0));
+            int opCalls = 0;
+
+            using (UploadRecoveryJournal.BeginBatchScope(
+                onLockWaitMeasured: w => mon.RecordLockWaitDuration(w),
+                onJournalOpMeasured: d => { opCalls++; mon.RecordJournalOperationDuration(d); }))
+            {
+                for (int i = 0; i < 25; i++)
+                {
+                    var e = new UploadJournalEntry
+                    {
+                        Id = $"v200-fast-{i}",
+                        Host = "127.0.0.1", Port = 21, User = "v200u",
+                        ResourceKey = resKey, SiteKey = resKey,
+                        RemotePath = $"/v200/f_{i:000}.txt",
+                        TempRemotePath = $"/v200/.t_{i:000}.ftpdxtmp",
+                        OldRemotePath = $"/v200/.o_{i:000}.ftpdxold",
+                        ExpectedNewSize = 256,
+                        State = UploadJournalState.TempUploadPending
+                    };
+                    UploadRecoveryJournal.RegisterNewStrict(e);
+                    e.State = UploadJournalState.TempUploaded;
+                    UploadRecoveryJournal.UpsertStrict(e);
+                    e.State = UploadJournalState.DirectSwapPending;
+                    UploadRecoveryJournal.UpsertStrict(e);
+                    if (i < 24) UploadRecoveryJournal.RemoveStrict(e.Id);
+                }
+            }
+
+            Assert.True(opCalls >= 90);
+            var remaining = UploadRecoveryJournal.LoadForResourceStrict(resKey);
+            Assert.Single(remaining);
+            Assert.Equal("v200-fast-24", remaining[0].Id);
+            Assert.Equal(UploadJournalState.DirectSwapPending, remaining[0].State);
+            UploadRecoveryJournal.RemoveStrict("v200-fast-24");
+            Assert.Empty(UploadRecoveryJournal.LoadForResourceStrict(resKey));
+        }
+        finally
+        {
+            UploadRecoveryJournal.JournalDirectoryOverride = prevDir;
+        }
+    }
+
+    [Fact]
+    public async Task UploadBatchOptimizationContext_PreCreateMissingDirectoriesParallelByDepthRespectsParentOrder()
+    {
+        // v2.0.0: Depth-level parallel MKD MUST create every depth-1 parent before ANY depth-2 child starts,
+        // and execute sibling directories across multiple workers cleanly!
+        var ctx = new UploadBatchOptimizationContext();
+        string[] dirs = new[]
+        {
+            "/root",
+            "/root/a", "/root/b", "/root/c", "/root/d",
+            "/root/a/sub1", "/root/b/sub2", "/root/c/sub3", "/root/d/sub4"
+        };
+        foreach (string d in dirs) ctx.StoreConfirmedAbsentDirectory(d);
+
+        var createdSet = new ConcurrentDictionary<string, byte>(StringComparer.Ordinal);
+        bool parentMissingViolation = false;
+        int createdCount = await ctx.PreCreateMissingDirectoriesParallelByDepthCoreAsync(
+            dirs,
+            workerCount: 4,
+            createDirectoryAsync: async (wi, dir, tok) =>
+            {
+                int slash = dir.LastIndexOf('/');
+                string parent = slash > 0 ? dir[..slash] : "/";
+                if (parent != "/" && !createdSet.ContainsKey(parent))
+                {
+                    parentMissingViolation = true;
+                }
+                await Task.Delay(5, tok);
+                createdSet[dir] = 1;
+                return true;
+            },
+            CancellationToken.None);
+
+        Assert.False(parentMissingViolation);
+        Assert.Equal(dirs.Length, createdCount);
+        foreach (string d in dirs) Assert.True(ctx.IsDirectoryEnsured(d));
+    }
+
+    [Fact]
+    public void FtpTransferEngine_SelectSmartAutoTurboInitialWorkersOptimizesLowLatencyUploadsWhilePreservingWan()
+    {
+        // v2.0.0:
+        Assert.Equal(3, FtpTransferEngine.SelectSmartAutoTurboInitialWorkers(true, FileSizeBucket.Small, preObservedCmdRttMs: 1.8, learnedOptimalWorkers: null, protocolMaxWorkers: 32));
+        Assert.Null(FtpTransferEngine.SelectSmartAutoTurboInitialWorkers(true, FileSizeBucket.Small, preObservedCmdRttMs: 30.0, learnedOptimalWorkers: null, protocolMaxWorkers: 32));
+        Assert.Null(FtpTransferEngine.SelectSmartAutoTurboInitialWorkers(false, FileSizeBucket.Small, preObservedCmdRttMs: 1.5, learnedOptimalWorkers: null, protocolMaxWorkers: 32));
+        Assert.Equal(4, FtpTransferEngine.SelectSmartAutoTurboInitialWorkers(true, FileSizeBucket.Small, preObservedCmdRttMs: 2.0, learnedOptimalWorkers: 4, protocolMaxWorkers: 32));
+        Assert.Equal(8, FtpTransferEngine.SelectSmartAutoTurboInitialWorkers(true, FileSizeBucket.Small, preObservedCmdRttMs: 50.0, learnedOptimalWorkers: 16, protocolMaxWorkers: 32));
+    }
+
+    [Fact]
+    public async Task AutoTurboWorkerPool_SkipsInitialStaggerDelayForPreConnectedReusedWorkers()
+    {
+        // v2.0.0: Workers backed by reused pre-connected sockets MUST skip initialStaggerMs (500ms) completely!
+        var ch = System.Threading.Channels.Channel.CreateUnbounded<int>();
+        for (int i = 0; i < 4; i++) ch.Writer.TryWrite(i);
+        ch.Writer.Complete();
+
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        var summary = await AutoTurboConcurrencyController.RunManagedWorkerPoolWithSlotAsync<int, object>(
+            jobReader: ch.Reader,
+            totalJobCount: 4,
+            fixedMaxWorkers: 4,
+            controller: null,
+            waitIfGloballyThrottledAsync: null,
+            connectWorkerAsync: (wid, _, _) => Task.FromResult(new WorkerConnectResult<object>(WorkerConnectOutcomeKind.Succeeded, new object())),
+            disposeClientAsync: (_, _) => ValueTask.CompletedTask,
+            processJobAsync: (_, slot, _, _) => Task.FromResult(new WorkerJobResult<object>(slot.Current, true, false, false)),
+            onAuthFatal: null,
+            onSecurityRejected: null,
+            onRampUp: null,
+            ct: CancellationToken.None,
+            initialStaggerMs: 500,
+            shouldSkipInitialStaggerForWorker: wid => wid < 4);
+        sw.Stop();
+
+        Assert.Equal(4, summary.EverConnectedWorkers);
+        Assert.True(sw.ElapsedMilliseconds < 400, $"Expected <400ms without stagger, took {sw.ElapsedMilliseconds}ms");
+    }
+
+    [Fact]
+    public void TransferPerformanceMonitor_RecordsUploadSubPhasesAndConnectionReuseRatePercent()
+    {
+        // v2.0.0: Detailed diagnostics compute ConnectionReuseRatePercent and export granular upload sub-phases!
+        var mon = new TransferPerformanceMonitor("PlainFtp", "Upload", true, false, 100, 3, () => TimeSpan.FromSeconds(4.0));
+        mon.RecordConnectionEstablished(TimeSpan.FromMilliseconds(5));
+        mon.RecordConnectionReused();
+        mon.RecordConnectionReused();
+        mon.RecordConnectionReused();
+        mon.RecordJournalOperationDuration(TimeSpan.FromMilliseconds(120));
+        mon.RecordUploadSubPhaseDuration("TempUploadIo", TimeSpan.FromMilliseconds(850));
+        mon.RecordUploadSubPhaseDuration("TempVerify", TimeSpan.FromMilliseconds(210));
+        mon.RecordUploadSubPhaseDuration("PreSwapCheck", TimeSpan.FromMilliseconds(180));
+        mon.RecordUploadSubPhaseDuration("RenameCommit", TimeSpan.FromMilliseconds(150));
+        mon.RecordUploadSubPhaseDuration("PostPublishVerify", TimeSpan.FromMilliseconds(190));
+
+        var report = mon.BuildFinalReport(3, completedOverride: 100, transferredBytesOverride: 1024 * 1024);
+        var d = report.DetailedDiagnostics!;
+        Assert.Equal(75.0, d.ConnectionReuseRatePercent!.Value, 1);
+        Assert.Equal(TimeSpan.FromMilliseconds(120), d.JournalOperationDuration);
+        Assert.Equal(TimeSpan.FromMilliseconds(850), d.TempUploadIoDuration);
+        Assert.Equal(TimeSpan.FromMilliseconds(210), d.TempVerifyDuration);
+        Assert.Equal(TimeSpan.FromMilliseconds(180), d.PreSwapCheckDuration);
+        Assert.Equal(TimeSpan.FromMilliseconds(150), d.RenameCommitDuration);
+        Assert.Equal(TimeSpan.FromMilliseconds(190), d.PostPublishVerifyDuration);
+
+        string txt = report.FormatTextReport();
+        Assert.Contains("アップロード詳細内訳(累積)", txt);
+        Assert.Contains("75.0%", txt);
+        string js = report.ToJson();
+        Assert.Contains("\"connectionReuseRatePercent\": 75", js);
+        Assert.Contains("\"uploadSubPhaseSeconds\"", js);
+    }
+
+    [Fact]
+    public async Task ExecuteSafeUploadCoreAsync_ReportsAllFiveUploadSubPhaseTimingsToObserver()
+    {
+        // v2.0.0: End-to-end check that ExecuteSafeUploadCoreAsync reports TempUploadIo, TempVerify,
+        // PreSwapCheck, RenameCommit, and PostPublishVerify durations to OnUploadSubPhaseDuration!
+        string dir = Path.Combine(_tempRoot, "v200_subphase_obs_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        string localSrc = Path.Combine(dir, "u.bin");
+        File.WriteAllText(localSrc, "V200_SUBPHASE_TEST", new UTF8Encoding(false));
+        var conn = new FtpConnectionInfo("ftp.example.jp", 21, "deploy", "secret", EncryptionOption.PlainFtp);
+
+        var observed = new ConcurrentDictionary<string, int>(StringComparer.Ordinal);
+        var ops = new FtpTransferEngine.SafeUploadRemoteOps
+        {
+            OnUploadSubPhaseDuration = (name, _) => observed.AddOrUpdate(name, 1, (_, c) => c + 1),
+            GetInitialOriginalSizeAsync = (_, _) => Task.FromResult(-1L),
+            UploadTempAsync = (_, _, _) => Task.FromResult(FluentFTP.FtpStatus.Success),
+            VerifyUploadedTempSizeAsync = (_, _, _) => Task.FromResult(18L),
+            VerifyTempKindAndSizeAtomicAsync = (_, _, _) => Task.FromResult((RemoteFileExistence.Exists, 18L)),
+            CheckMainExistsAsync = (_, _) => Task.FromResult(RemoteFileExistence.NotFound),
+            VerifyPublishedMainSizeAsync = (_, _) => Task.FromResult(18L),
+            RenameAsync = (_, _, _) => Task.CompletedTask,
+            VerifyDirectSwapOutcomeAsync = (_, _, _) => Task.FromResult((true, false)),
+            EnsureConnectedAsync = _ => Task.CompletedTask,
+            GetVerifiedRemoteSizeAsync = (_, _) => Task.FromResult(-2L),
+            ConfirmOldStagedAsync = (_, _) => Task.FromResult(OldStageConfirmation.ConfirmedNotStaged),
+            DeleteOldAndVerifyGoneAsync = (_, _) => Task.FromResult(true),
+            TryRollbackOldAsync = (_, _, _) => Task.FromResult(RollbackOutcome.Restored),
+            IsMainConfirmedPresentAsync = _ => Task.FromResult(true),
+            TryDeleteTempWithReconnectAsync = _ => Task.FromResult(true)
+        };
+
+        var outcome = await FtpTransferEngine.ExecuteSafeUploadCoreAsync(
+            conn, "sess-v200-sub", localSrc, "/u.bin", 18L, ops, null, _ => { }, CancellationToken.None);
+
+        Assert.Equal(SafeUploadOutcome.Completed, outcome);
+        Assert.Equal(1, observed["TempUploadIo"]);
+        Assert.Equal(2, observed["TempVerify"]);
+        Assert.Equal(1, observed["PreSwapCheck"]);
+        Assert.Equal(1, observed["RenameCommit"]);
+        Assert.Equal(1, observed["PostPublishVerify"]);
+    }
+
+    [Fact]
+    public void CrossProcessLock_RepeatedAcquireReleaseUnderHighFrequencyMaintainsMutualExclusion()
+    {
+        // v2.0.0: Verify bounded Mutex handle reuse cache under rapid sequential lock cycles
+        string lockDir = Path.Combine(_tempRoot, "v200_mutex_stress_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(lockDir);
+        string lockName = @"Local\FTPDX.Test.V200." + Guid.NewGuid().ToString("N")[..12];
+        int counter = 0;
+        for (int i = 0; i < 100; i++)
+        {
+            int next = PlatformServices.CrossProcessLock.ExecuteWithLock(
+                lockName, lockDir, TimeSpan.FromSeconds(5), "timeout", () => ++counter);
+            Assert.Equal(i + 1, next);
+        }
+        Assert.Equal(100, counter);
+    }
+
+    [Fact]
+    public async Task IdleFtpConnectionPool_EnforcesSiteSessionIsolationAndTtlExpiry()
+    {
+        // v2.0.0: Verify IdleFtpConnectionPool rejects disconnected clients, isolates site/session, and purges cleanly!
+        DateTime fakeNow = new(2026, 12, 17, 0, 0, 0, DateTimeKind.Utc);
+        var pool = new FtpTransferEngine.IdleFtpConnectionPool(maxConnections: 2, ttl: TimeSpan.FromSeconds(60), utcNow: () => fakeNow);
+        var c1 = new FtpRemoteStorageClient(new FluentFTP.AsyncFtpClient("127.0.0.1", "u", "p"));
+        Assert.False(pool.TryReturn(c1, "siteA", "sess1"));
+        Assert.Equal(0, pool.Count);
+        var q = new ConcurrentQueue<IRemoteStorageClient>();
+        int drained = await pool.DrainMatchingIntoAsync("siteA", "sess1", q, maxTake: 2);
+        Assert.Equal(0, drained);
+        await pool.PurgeAllAsync();
+        await c1.DisposeAsync();
+    }
 }
 

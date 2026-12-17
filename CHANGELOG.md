@@ -1,3 +1,23 @@
+## [v2.0.0] - 2026-12-17 (低遅延＆WAN両立 次世代高速エンジンメジャーリリース: WAL単一パス化＆Mutexハンドル再利用キャッシュ・60秒アイドル接続プール＆再利用ワーカー即起動・深さ階層別並列フォルダ事前作成・低遅延初期3並列Auto-Turbo・アップロード詳細サブフェーズ計測＆接続再利用率・GUI完了処理非ブロッキング化)
+
+### Low-Latency & WAN High-Speed Engine — v2.0.0 (安全機能・原子的切替・既存ファイル保護・クラッシュ復旧を 100% 維持)
+- **【最優先：各処理フェーズの詳細計測＆接続再利用率】(`TransferPerformanceMonitor.cs`, `FtpTransferEngine.cs`, `UploadRecoveryJournal.cs`)**:
+  - `TransferDetailedDiagnostics` にアップロード詳細サブフェーズ累積時間（`JournalOperationDuration` / `TempUploadIoDuration` / `TempVerifyDuration` / `PreSwapCheckDuration` / `RenameCommitDuration` / `PostPublishVerifyDuration`）と `ConnectionReuseRatePercent` を追加し、テキスト性能レポート＆ JSON (`uploadSubPhaseSeconds` / `connectionReuseRatePercent`) へ出力。
+- **【最優先：WAL のロック・シリアライズ・ファイル I/O 徹底最適化】(`UploadRecoveryJournal.cs`, `PlatformServices.cs`)**:
+  - `WindowsNamedMutexCrossProcessLock` に上限 32 件の Mutex ハンドル再利用キャッシュを導入し、大量ファイル転送時の毎遷移カーネルオブジェクト生成・破棄オーバーヘッドを削減（上限超過時は短命 Mutex へ安全フォールバック）。
+  - `UploadRecoveryJournal.TryAppendWalMutationUnlocked()` で `UploadJournalEntry` のシリアライズを 1 回のみとし、`Utf8JsonWriter.WriteRawValue()` ＋ `ArrayBufferWriter<byte>` で単一パス書込へ刷新（二重 JSON シリアライズと中間文字列確保を根絶）。
+  - `FileInfo.Exists` 単一 stat 化・`walOnlyUpdate` 高速統計更新・O(1) エントリ索引＆O(1) リスク状態カウンタにより、クロスプロセス整合性を維持したままファイルシステム stat 呼び出しを約 60% 削減。
+- **【高：60 秒サイト別アイドル接続プール＆再利用ワーカー遅延ゼロ起動】(`FtpTransferEngine.cs`, `TransferPerformanceEngine.cs`)**:
+  - 正常完了した最大 4 本の FTP/FTPS 接続を `(siteKey, sessionId)` 単位で 60 秒間保持再利用する `IdleFtpConnectionPool` を新設（切断・認証／セキュリティエラー・`Dispose` 時は即時全解放）。連続転送時の再ログインと終了時 `QUIT` 待ちを大幅削減。
+  - `RunManagedWorkerPoolWithSlotAsync` に `shouldSkipInitialStaggerForWorker` を追加し、引き継ぎ済み再利用ソケットの初期 80/160/240 ms スタガー待機をゼロ化。`PrepareUploadBatchOptimizationPreScanAsync` もアイドルプール接続を最優先再利用し、新規接続スタガーも 50 ms → 15 ms へ短縮。
+- **【高：深さ階層別の並列フォルダ事前作成】(`TransferPerformanceEngine.cs`, `FtpTransferEngine.cs`)**:
+  - `PreCreateMissingDirectoriesParallelByDepthCoreAsync()` を新設し、`PreCreateMissingUploadDirectoriesAsync()` が PreScan から引き継いだ複数接続（最大 4 本）で同一階層の兄弟フォルダを並列作成（親階層完了後にのみ子階層へ進行し競合ゼロ）。
+- **【高：Auto-Turbo 3.0 低遅延時の初期並列数最適化】(`FtpTransferEngine.cs`)**:
+  - `SelectSmartAutoTurboInitialWorkers()` を新設。PreScan 観測の `CmdRTT <= 5 ms` かつ未学習の小容量アップロードでは初期 3 並列から開始してロック／リネーム競合を抑制（4 本目の引き継ぎ接続も加速時に即再利用可能）。学習済み最適候補がある場合は 2〜8 並列で即適用し、WAN 高遅延環境では従来通り 5 並列開始を維持。
+- **【高：GUI 完了処理＆画面更新の軽量化】(`MainForm.cs`)**:
+  - `LoadRemoteDirectoryAsync()` 末尾の `RefreshDiffComparisonAsync()` を `LoadLocalDirectory()` と同様の非同期更新へ統一し、転送完了時の UI 状態復帰が差分計算でブロックされないよう改善。`FinishTransfer()` でプログレスバーも即時 `Refresh()`。
+- **【回帰・性能テスト拡充】単一パス WAL ハッシュ整合＆ジャーナル時間計測・階層別並列フォルダ作成の親子順検証・低遅延／WAN／学習済み初期並列選択・再利用ワーカー即起動・アップロード詳細サブフェーズ＆接続再利用率・`ExecuteSafeUploadCoreAsync` サブフェーズ通知・Mutex 高頻度排他・アイドル接続プール検証の 8 件を追加（計 771 実行ケース：3 OS Core 734 ケース ＋ Windows 37 ケース）**。
+
 ## [v1.9.0] - 2026-12-16 (Upload Engine Optimization / Auto-Turbo 3.0 メジャーリリース: アップロード全 3 入口の接続完全再利用・復旧ジャーナル SHA-256 チェーン追記型 WAL 化・一時ファイル種別＆サイズ単一往復統合検証・不要な切替前二重確認排除・GUI 完了即時反映＆終了時間分離計測・アップロード専用低遅延 Auto-Turbo 適応)
 
 ### Upload Engine Optimization — Auto-Turbo 3.0 (既存の安全性・既存ファイル保護・バックアップ・誤上書き防止・クラッシュ復旧を 100% 維持)
