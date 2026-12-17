@@ -265,7 +265,12 @@ public sealed record TransferDetailedDiagnostics(
     TimeSpan? PostPublishVerifyDuration = null,
     TimeSpan? TwoStageStagingDuration = null,
     TimeSpan? RollbackAndRecoveryDuration = null,
-    IReadOnlyDictionary<string, UploadSubPhaseStat>? UploadSubPhaseStats = null)
+    IReadOnlyDictionary<string, UploadSubPhaseStat>? UploadSubPhaseStats = null,
+    TimeSpan? CommitOutcomeVerificationDuration = null,
+    TimeSpan? TempCleanupDuration = null,
+    int WireFtpReplyCount = 0,
+    int AutoCommandNoCheckUploads = 0,
+    int AutoCommandRawMlstHits = 0)
 {
     public double? ConnectionReuseRatePercent
     {
@@ -284,6 +289,8 @@ public sealed record TransferDetailedDiagnostics(
         RenameCommitDuration.HasValue ||
         PostPublishVerifyDuration.HasValue ||
         TwoStageStagingDuration.HasValue ||
+        CommitOutcomeVerificationDuration.HasValue ||
+        TempCleanupDuration.HasValue ||
         RollbackAndRecoveryDuration.HasValue;
 
     public bool HasAnyMetrics =>
@@ -299,6 +306,9 @@ public sealed record TransferDetailedDiagnostics(
         MeasuredConnectRttMs.HasValue ||
         FinalizationDuration.HasValue ||
         HasAnyUploadSubPhaseMetrics ||
+        WireFtpReplyCount > 0 ||
+        AutoCommandNoCheckUploads > 0 ||
+        AutoCommandRawMlstHits > 0 ||
         ProtocolCommands.Count > 0;
 }
 
@@ -480,8 +490,14 @@ public sealed record TransferPerformanceReport(
             {
                 static string FmtOpt(TimeSpan? ts) => ts.HasValue ? $"{ts.Value.TotalSeconds:0.000}s" : "未計測";
                 string extraTwoStage = diag.TwoStageStagingDuration.HasValue ? $" / TwoStage={diag.TwoStageStagingDuration.Value.TotalSeconds:0.000}s" : "";
+                string extraCommitVerify = diag.CommitOutcomeVerificationDuration.HasValue ? $" / CommitVerify={diag.CommitOutcomeVerificationDuration.Value.TotalSeconds:0.000}s" : "";
+                string extraTempClean = diag.TempCleanupDuration.HasValue ? $" / TempClean={diag.TempCleanupDuration.Value.TotalSeconds:0.000}s" : "";
                 string extraRollback = diag.RollbackAndRecoveryDuration.HasValue ? $" / Rollback={diag.RollbackAndRecoveryDuration.Value.TotalSeconds:0.000}s" : "";
-                sb.AppendLine($"アップロード詳細内訳(累積)：Journal={FmtOpt(diag.JournalOperationDuration)} / TempSTOR={FmtOpt(diag.TempUploadIoDuration)} / TempVerify={FmtOpt(diag.TempVerifyDuration)} / PreSwap={FmtOpt(diag.PreSwapCheckDuration)} / Rename={FmtOpt(diag.RenameCommitDuration)} / PostVerify={FmtOpt(diag.PostPublishVerifyDuration)}{extraTwoStage}{extraRollback}");
+                sb.AppendLine($"アップロード詳細内訳(累積)：Journal={FmtOpt(diag.JournalOperationDuration)} / TempSTOR={FmtOpt(diag.TempUploadIoDuration)} / TempVerify={FmtOpt(diag.TempVerifyDuration)} / PreSwap={FmtOpt(diag.PreSwapCheckDuration)} / Rename={FmtOpt(diag.RenameCommitDuration)} / PostVerify={FmtOpt(diag.PostPublishVerifyDuration)}{extraTwoStage}{extraCommitVerify}{extraTempClean}{extraRollback}");
+            }
+            if (diag.WireFtpReplyCount > 0 || diag.AutoCommandNoCheckUploads > 0 || diag.AutoCommandRawMlstHits > 0)
+            {
+                sb.AppendLine($"Auto-Command：WireReplies={diag.WireFtpReplyCount:N0} / NoCheckUpload={diag.AutoCommandNoCheckUploads:N0} / RawMLST={diag.AutoCommandRawMlstHits:N0}");
             }
             if (diag.ProtocolCommands.Count > 0)
             {
@@ -598,6 +614,8 @@ public sealed record TransferPerformanceReport(
                     renameCommitSeconds = d.RenameCommitDuration.HasValue ? Math.Round(d.RenameCommitDuration.Value.TotalSeconds, 4) : (double?)null,
                     postPublishVerifySeconds = d.PostPublishVerifyDuration.HasValue ? Math.Round(d.PostPublishVerifyDuration.Value.TotalSeconds, 4) : (double?)null,
                     twoStageStagingSeconds = d.TwoStageStagingDuration.HasValue ? Math.Round(d.TwoStageStagingDuration.Value.TotalSeconds, 4) : (double?)null,
+                    commitOutcomeVerificationSeconds = d.CommitOutcomeVerificationDuration.HasValue ? Math.Round(d.CommitOutcomeVerificationDuration.Value.TotalSeconds, 4) : (double?)null,
+                    tempCleanupSeconds = d.TempCleanupDuration.HasValue ? Math.Round(d.TempCleanupDuration.Value.TotalSeconds, 4) : (double?)null,
                     rollbackAndRecoverySeconds = d.RollbackAndRecoveryDuration.HasValue ? Math.Round(d.RollbackAndRecoveryDuration.Value.TotalSeconds, 4) : (double?)null
                 } : null,
                 uploadSubPhaseStats = d.UploadSubPhaseStats is { Count: > 0 } ? d.UploadSubPhaseStats.ToDictionary(
@@ -609,6 +627,9 @@ public sealed record TransferPerformanceReport(
                         failureCount = kv.Value.FailureCount,
                         canceledCount = kv.Value.CanceledCount
                     }) : null,
+                wireFtpReplyCount = d.WireFtpReplyCount,
+                autoCommandNoCheckUploads = d.AutoCommandNoCheckUploads,
+                autoCommandRawMlstHits = d.AutoCommandRawMlstHits,
                 apiOperationCalls = d.ProtocolCommands.ToDictionary(
                     kv => kv.Key,
                     kv => new { count = kv.Value.Count, totalWaitMs = Math.Round(kv.Value.TotalWaitDuration.TotalMilliseconds, 2) })
@@ -789,8 +810,15 @@ public sealed class TransferPerformanceMonitor
     private int _postPublishVerifyCount;
     private long _twoStageStagingTicks;
     private int _twoStageStagingCount;
+    private long _commitOutcomeVerifyTicks;
+    private int _commitOutcomeVerifyCount;
+    private long _tempCleanupTicks;
+    private int _tempCleanupCount;
     private long _rollbackRecoveryTicks;
     private int _rollbackRecoveryCount;
+    private int _wireFtpReplyCount;
+    private int _autoCommandNoCheckUploads;
+    private int _autoCommandRawMlstHits;
     private string _diagnosticScope = "TransferWorkers";
     private readonly ConcurrentDictionary<string, long[]> _protocolCommandStats = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, long[]> _uploadSubPhaseOutcomeStats = new(StringComparer.Ordinal);
@@ -1177,6 +1205,8 @@ public sealed class TransferPerformanceMonitor
             case "RenameCommit": Interlocked.Increment(ref _renameCommitCount); if (ticks > 0) Interlocked.Add(ref _renameCommitTicks, ticks); break;
             case "PostPublishVerify": Interlocked.Increment(ref _postPublishVerifyCount); if (ticks > 0) Interlocked.Add(ref _postPublishVerifyTicks, ticks); break;
             case "TwoStageStaging": Interlocked.Increment(ref _twoStageStagingCount); if (ticks > 0) Interlocked.Add(ref _twoStageStagingTicks, ticks); break;
+            case "CommitOutcomeVerification": Interlocked.Increment(ref _commitOutcomeVerifyCount); if (ticks > 0) Interlocked.Add(ref _commitOutcomeVerifyTicks, ticks); break;
+            case "TempCleanup": Interlocked.Increment(ref _tempCleanupCount); if (ticks > 0) Interlocked.Add(ref _tempCleanupTicks, ticks); break;
             case "RollbackAndRecovery": Interlocked.Increment(ref _rollbackRecoveryCount); if (ticks > 0) Interlocked.Add(ref _rollbackRecoveryTicks, ticks); break;
             case "Journal": Interlocked.Increment(ref _journalOpCount); if (ticks > 0) Interlocked.Add(ref _journalOpTicks, ticks); break;
         }
@@ -1210,6 +1240,13 @@ public sealed class TransferPerformanceMonitor
         if (wireBytes < 0) return;
         Volatile.Write(ref _wireBytesMeasured, 1);
         if (wireBytes > 0) Interlocked.Add(ref _wireTransferredBytes, wireBytes);
+    }
+
+    public void RecordAutoCommandTelemetry(int wireFtpReplies, int noCheckUploads = 0, int rawMlstHits = 0)
+    {
+        if (wireFtpReplies > 0) Interlocked.Add(ref _wireFtpReplyCount, wireFtpReplies);
+        if (noCheckUploads > 0) Interlocked.Add(ref _autoCommandNoCheckUploads, noCheckUploads);
+        if (rawMlstHits > 0) Interlocked.Add(ref _autoCommandRawMlstHits, rawMlstHits);
     }
 
     public void RecordProtocolCommand(string commandName, TimeSpan waitDuration)
@@ -1281,7 +1318,12 @@ public sealed class TransferPerformanceMonitor
             PostPublishVerifyDuration: Volatile.Read(ref _postPublishVerifyCount) > 0 ? TimeSpan.FromTicks(Math.Max(0, Interlocked.Read(ref _postPublishVerifyTicks))) : (TimeSpan?)null,
             TwoStageStagingDuration: Volatile.Read(ref _twoStageStagingCount) > 0 ? TimeSpan.FromTicks(Math.Max(0, Interlocked.Read(ref _twoStageStagingTicks))) : (TimeSpan?)null,
             RollbackAndRecoveryDuration: Volatile.Read(ref _rollbackRecoveryCount) > 0 ? TimeSpan.FromTicks(Math.Max(0, Interlocked.Read(ref _rollbackRecoveryTicks))) : (TimeSpan?)null,
-            UploadSubPhaseStats: BuildUploadSubPhaseStatsSnapshot());
+            UploadSubPhaseStats: BuildUploadSubPhaseStatsSnapshot(),
+            CommitOutcomeVerificationDuration: Volatile.Read(ref _commitOutcomeVerifyCount) > 0 ? TimeSpan.FromTicks(Math.Max(0, Interlocked.Read(ref _commitOutcomeVerifyTicks))) : (TimeSpan?)null,
+            TempCleanupDuration: Volatile.Read(ref _tempCleanupCount) > 0 ? TimeSpan.FromTicks(Math.Max(0, Interlocked.Read(ref _tempCleanupTicks))) : (TimeSpan?)null,
+            WireFtpReplyCount: Volatile.Read(ref _wireFtpReplyCount),
+            AutoCommandNoCheckUploads: Volatile.Read(ref _autoCommandNoCheckUploads),
+            AutoCommandRawMlstHits: Volatile.Read(ref _autoCommandRawMlstHits));
     }
 
     private IReadOnlyDictionary<string, UploadSubPhaseStat>? BuildUploadSubPhaseStatsSnapshot()

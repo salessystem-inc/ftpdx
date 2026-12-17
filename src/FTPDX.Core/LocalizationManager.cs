@@ -1728,7 +1728,7 @@ public static class LocalizationManager
             Code = "xx-XX",
             Name = "Your Language Name",
             Author = "Your Name",
-            Version = "2.0.2",
+            Version = "2.1.0",
             Strings = new Dictionary<string, string>(baseDict, StringComparer.Ordinal)
         };
 

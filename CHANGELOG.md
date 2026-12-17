@@ -1,3 +1,35 @@
+## [v2.1.0] - 2026-12-17 (Auto-Command & Auto-Journal WAL 3.0 メジャーリリース: FluentFTP 内部の重複 FileExists 往復を新規内部一時ファイル限定 FtpRemoteExists.NoCheck で安全削減・生 MLST 直接発行＆size= 軽量解析・実ワイヤ FTP 応答数計測・WAL 3.0 バッファ再利用＆直接 UTF-8 SHA-256 算出＆適応的コンパクション)
+
+### Auto-Command & Auto-Journal (WAL 3.0) — 低遅延＆WAN 双方での 1 ファイルあたり処理徹底軽量化（安全性・原子的切替・復旧保証を 100% 維持）
+- **【Auto-Command①：FluentFTP 内部の重複存在確認コマンド削減】(`RemoteStorageClients.cs`, `FtpTransferEngine.cs`)**:
+  - `IRemoteStorageClient.UploadTempFileFastAsync()` と厳格パスガード `FtpTransferEngine.IsFreshManagedInternalTempUploadPath()` を新設。
+  - `BuildIndependentRemoteTempPath(..., ".ftpdxtmp")` で新規採番された 128bit GUID 内部一時ファイル（`._ftpdx_<32桁16進>.ftpdxtmp`）への初回送信時のみ FluentFTP 52.1.0 の `FtpRemoteExists.NoCheck` を適用し、従来の `FtpRemoteExists.Overwrite` が `STOR` 直前に内部発行していた重複 `FileExists` (`SIZE`/`MLST`/`NLST`) 往復を 1 ファイルあたり 1 往復削減（ユーザーファイルや `.ftpdxold`、フォールバック経路は常に `FtpRemoteExists.Overwrite` を維持）。
+- **【Auto-Command②：生 `MLST` 直接発行＆RFC 3659 `size=` 軽量解析】(`FtpTransferEngine.cs`, `RemoteStorageClients.cs`)**:
+  - `FtpRemoteStorageClient.ParseRawMlstReply()` に `size=` ファクト解析を追加（省略時は `-1` で安全フォールバック）。
+  - `FtpTransferEngine.TryExecuteRawMlstObjectInfoAsync()` を新設し、`CheckRemoteFileExistsThreeStateFtpAsync()` および `VerifyRemoteFileKindAndSizeFtpAsync()` で FluentFTP の重量級 `GetObjectInfo()` を経由せず単一の生 `MLST` コマンドを直接発行・軽量解析（非標準 2xx 応答時のみ `GetObjectInfo()` へ安全フォールバック）。
+- **【Auto-Command③：実ワイヤ FTP 応答数＆最適化ヒット数テレメトリ】(`RemoteStorageClients.cs`, `TransferPerformanceMonitor.cs`, `FtpTransferEngine.cs`)**:
+  - `InnerClient.LastReplies` から実測した `WireFtpReplyCount`・`AutoCommandNoCheckUploads`・`AutoCommandRawMlstHits` を `TransferDetailedDiagnostics` へ記録し、テキスト性能レポート（`Auto-Command：WireReplies=... / NoCheckUpload=... / RawMLST=...`）および JSON（`wireFtpReplyCount` / `autoCommandNoCheckUploads` / `autoCommandRawMlstHits`）へ出力。
+- **【Auto-Journal (WAL 3.0)：バッファ再利用・直接 UTF-8 ハッシュ・適応的コンパクション】(`UploadRecoveryJournal.cs`)**:
+  - 排他ロック保護下の再利用 `ArrayBufferWriter<byte>` 3 本＋`Utf8JsonWriter.Reset()`（64 KB 上限トリム付き）により、WAL 追記時の中間 `entryJson` 文字列・ハッシュ入力文字列・`byte[]` 確保を根絶。`Utf8Formatter`＋`SHA256.HashData(ReadOnlySpan<byte>, stackalloc byte[32])` で直接 UTF-8 ハッシュチェーンを算出（既存 WAL 形式と 100% バイト互換、ファイルハンドルは従来通り追記ごとに即クローズしクロスプロセス安全を維持）。
+  - 適応的コンパクション閾値 (`ResolveEffectiveWalCompactionThreshold`) を導入し、稼働エントリ数 32 件以下の通常バッチでは 1,024 レコード毎（33 件以上は 256 件毎、異常／復旧保留状態およびバッチ終了時は即時コンパクション）へ最適化し、525〜10,000 ファイル転送時の途中全件 JSON 再書込を約 75% 削減。
+- **【回帰・実ソケットテスト拡充】一時ファイルパス厳格ガード・実ループバック FTP サーバーでの `FtpRemoteExists.NoCheck` コマンド監査（`SIZE`/`MLST`/`NLST` 0 回証明）・実ループバック FTP サーバーでの単一 生 `MLST` 検証＆550 即確定・WAL 3.0 日本語パス直接 UTF-8 ハッシュチェーン冷起動再生＆改ざん検知・適応的コンパクション閾値検証・Auto-Command テレメトリ出力・`ParseRawMlstReply` サイズ解析の 7 件を追加（計 795 実行ケース：3 OS Core 758 ケース ＋ Windows 37 ケース）**。
+
+## [v2.0.3] - 2026-12-17 (v2.0.2 再レビュー残存 P2 全 2 件の限定・完全修正: アイドル接続プールの全解放タスク一元追跡＆セッション ID 検証・直接確定／二段階確定の性能計測基準完全統一)
+
+### Fixed & Hardened (P2: 2 件 — 新機能追加なし・v2.0.0 高速化機構を 100% 維持)
+- **【P2-01】アイドル接続プールの全接続解放タスクを一元管理し、旧セッション遅延通知による新セッション影響も遮断 (`FtpTransferEngine.cs`)**:
+  - `IdleFtpConnectionPool` に `_inFlightDisposals`（`StartTrackedDisposalLocked()` / `AwaitAllInFlightDisposalsAsync()`）を導入し、TTL タイマー解放だけでなく `SuspendReturnsAndPurgeAsync()`・`PurgeAllAsync()`・`DrainMatchingIntoAsync()` の古い接続破棄・`CloseAndPurgeAsync()` を含むプール所有の全解放処理を統一追跡。
+  - `CloseAndPurgeAsync()` および `DisposeAsync()` は、`NotifyAutoTurboThrottle()` 経由の非同期 `SuspendReturnsAndPurgeAsync()` を含む先行解放タスクの完了をすべて待機してから終了するよう強化。
+  - `SuspendReturnsAndPurgeAsync(expectedSiteKey, expectedSessionId)`・`PurgeAllAsync(...)`・`DrainMatchingIntoAsync(...)` のすべてで有効セッション ID を検証し、旧セッションから遅れて届いた減速通知や取り出し要求が新セッションのプール状態へ一切干渉しないよう遮断。
+- **【P2-02】直接確定と二段階確定の性能計測集計基準を 4 項目へ分離し完全統一 (`FtpTransferEngine.cs`, `TransferPerformanceMonitor.cs`)**:
+  - 両経路の集計範囲を以下の共通基準へ統一：
+    - `RenameCommit`：リネーム操作そのもの（`ops.RenameAsync(tempRemote, remotePath, ct)`）のみ
+    - `CommitOutcomeVerification`：例外発生後の確定状態確認（`ops.VerifyDirectSwapOutcomeAsync` / `ops.ConfirmOldStagedAsync`）
+    - `TempCleanup`：一時ファイルの清掃（`ops.TryDeleteTempWithReconnectAsync`）
+    - `RollbackAndRecovery`：ロールバック・復旧（`ops.TryRollbackOldAsync`）
+  - `TransferDetailedDiagnostics`・テキストレポート（`CommitVerify` / `TempClean`）・JSON（`commitOutcomeVerificationSeconds` / `tempCleanupSeconds`・`uploadSubPhaseStats`）へ出力。
+- **【回帰テスト拡充】fire-and-forget 減速解放に対する `CloseAndPurgeAsync` 完了待機・旧セッション遅延減速/パージ/取り出しの完全遮断・直接確定 vs 二段階確定の例外後確定成功パリティ・直接確定 vs 二段階確定のコピー成功後削除失敗パリティ・`CommitOutcomeVerification` / `TempCleanup` レポート出力の 5 件を追加（計 788 実行ケース：3 OS Core 751 ケース ＋ Windows 37 ケース）**。
+
 ## [v2.0.2] - 2026-12-17 (v2.0.1 再レビュー残存 P2 全 3 件の限定・完全修正: アイドル接続自動解放ループの遅延切断後再評価＆終了時完了待機・返却許可＆有効セッション ID のプール内原子一元管理・全アップロードサブフェーズの try/finally 計測統一＆成功/失敗/キャンセル分離集計＋実 FTP ソケット含む 6 回帰テスト追加)
 
 ### Fixed & Hardened (P2: 3 件 — 新機能追加なし・v2.0.0 高速化機構を 100% 維持)

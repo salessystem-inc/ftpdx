@@ -426,6 +426,13 @@ internal interface IRemoteStorageClient : IAsyncDisposable
         }
     }
     Task<FtpStatus> UploadFileAsync(string localPath, string remotePath, bool createRemoteDir, IProgress<FtpProgress>? progress, CancellationToken ct);
+    /// <summary>
+    /// v2.1.0 (Auto-Command): 転送直前に新規採番した内部一時ファイル (._ftpdx_&lt;32hex&gt;.ftpdxtmp) 向けの高速アップロード。
+    /// FTP 系クライアントでは FluentFTP 内部の重複 FileExists 往復を FtpRemoteExists.NoCheck で安全に省略し、
+    /// 非一時パスや他プロトコルは通常の UploadFileAsync へフォールバックする。
+    /// </summary>
+    Task<FtpStatus> UploadTempFileFastAsync(string localPath, string remotePath, bool createRemoteDir, IProgress<FtpProgress>? progress, CancellationToken ct)
+        => UploadFileAsync(localPath, remotePath, createRemoteDir, progress, ct);
     Task<FtpStatus> DownloadFileAsync(string localPath, string remotePath, IProgress<FtpProgress>? progress, CancellationToken ct);
 
     Task<RemoteFileExistence> CheckFileExistsThreeStateAsync(string remotePath, bool isManagedInternalTempFile, CancellationToken ct);
@@ -433,6 +440,7 @@ internal interface IRemoteStorageClient : IAsyncDisposable
         => CheckFileExistsThreeStateAsync(remotePath, isManagedInternalTempFile, ct);
     Task<RemoteDirectoryExistence> CheckDirectoryExistsStrictlyAsync(string remotePath, CancellationToken ct);
     void AttachCommandDiagnosticObserver(Action<string, TimeSpan>? onProtocolCommand) { }
+    void AttachAutoCommandTelemetryObserver(Action<int, int, int>? onAutoCommandTelemetry) { }
     TimeSpan? LastConnectSetupDuration => null;
     TimeSpan? MinObservedCommandRoundTrip => null;
     Task<RemoteFileExistence> CheckItemExistsThreeStateAsync(string remotePath, bool isManagedInternalTempFile, CancellationToken ct);
@@ -1164,6 +1172,7 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
     private FtpChmodDirCache? _activeChmodCache;
     private bool _mlstConfirmedWorking;
     private Action<string, TimeSpan>? _onProtocolCommand;
+    private Action<int, int, int>? _onAutoCommandTelemetry;
     private TimeSpan? _lastConnectSetupDuration;
     private TimeSpan? _minObservedCommandRoundTrip;
     internal bool HasActiveChmodCache => _activeChmodCache != null;
@@ -1175,6 +1184,29 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
 
     public void AttachCommandDiagnosticObserver(Action<string, TimeSpan>? onProtocolCommand)
         => _onProtocolCommand = onProtocolCommand;
+
+    public void AttachAutoCommandTelemetryObserver(Action<int, int, int>? onAutoCommandTelemetry)
+        => _onAutoCommandTelemetry = onAutoCommandTelemetry;
+
+    private void ClearWireRepliesIfObserving()
+    {
+        if (_onAutoCommandTelemetry != null)
+        {
+            try { InnerClient.LastReplies?.Clear(); } catch { }
+        }
+    }
+
+    private void EmitWireRepliesIfObserving(int noCheckUploads = 0, int rawMlstHits = 0)
+    {
+        var obs = _onAutoCommandTelemetry;
+        if (obs == null) return;
+        int replies = 0;
+        try { replies = InnerClient.LastReplies?.Count ?? 0; } catch { }
+        if (replies > 0 || noCheckUploads > 0 || rawMlstHits > 0)
+        {
+            obs(replies, noCheckUploads, rawMlstHits);
+        }
+    }
 
     private void RecordCmd(string cmd, Stopwatch sw)
     {
@@ -1933,6 +1965,7 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
             if (!pathMatches) continue;
 
             FtpObjectType? parsedType = null;
+            long parsedSize = -1L;
             bool isFourDigitUnixMode = false;
             RemotePermissions parsedPerms = default;
             bool hasMode = false;
@@ -1963,6 +1996,13 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
                         parsedType = FtpObjectType.Link;
                     }
                 }
+                else if (key.Equals("size", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (long.TryParse(val, NumberStyles.None, CultureInfo.InvariantCulture, out long sz) && sz >= 0)
+                    {
+                        parsedSize = sz;
+                    }
+                }
                 else if (key.Equals("UNIX.mode", StringComparison.OrdinalIgnoreCase))
                 {
                     if (RemotePermissionHelper.TryParseOctalMode(val, out var modePerms, out bool hasExplicitSpecial))
@@ -1980,7 +2020,8 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
             {
                 Name = leafName,
                 FullName = requestedExactPath,
-                Type = parsedType.Value
+                Type = parsedType.Value,
+                Size = parsedSize
             };
 
             if (hasMode && isFourDigitUnixMode)
@@ -2143,8 +2184,16 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
     public async Task RenameAsync(string oldRemotePath, string newRemotePath, CancellationToken ct, bool? isDirectory = null)
     {
         var sw = _onProtocolCommand != null ? Stopwatch.StartNew() : null;
-        await InnerClient.Rename(oldRemotePath, newRemotePath, ct);
-        if (sw != null) RecordCmd("RNTO", sw);
+        ClearWireRepliesIfObserving();
+        try
+        {
+            await InnerClient.Rename(oldRemotePath, newRemotePath, ct);
+        }
+        finally
+        {
+            EmitWireRepliesIfObserving();
+            if (sw != null) RecordCmd("RNTO", sw);
+        }
     }
 
     /// <summary>
@@ -2442,17 +2491,50 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
     public async Task<FtpStatus> UploadFileAsync(string localPath, string remotePath, bool createRemoteDir, IProgress<FtpProgress>? progress, CancellationToken ct)
     {
         var sw = _onProtocolCommand != null ? Stopwatch.StartNew() : null;
-        var st = await InnerClient.UploadFile(localPath, remotePath, FtpRemoteExists.Overwrite, createRemoteDir, FtpVerify.None, progress, ct);
-        if (sw != null) RecordCmd("STOR", sw);
-        return st;
+        ClearWireRepliesIfObserving();
+        try
+        {
+            return await InnerClient.UploadFile(localPath, remotePath, FtpRemoteExists.Overwrite, createRemoteDir, FtpVerify.None, progress, ct);
+        }
+        finally
+        {
+            EmitWireRepliesIfObserving();
+            if (sw != null) RecordCmd("STOR", sw);
+        }
+    }
+
+    public async Task<FtpStatus> UploadTempFileFastAsync(string localPath, string remotePath, bool createRemoteDir, IProgress<FtpProgress>? progress, CancellationToken ct)
+    {
+        if (!FtpTransferEngine.IsFreshManagedInternalTempUploadPath(remotePath))
+        {
+            return await UploadFileAsync(localPath, remotePath, createRemoteDir, progress, ct);
+        }
+        var sw = _onProtocolCommand != null ? Stopwatch.StartNew() : null;
+        ClearWireRepliesIfObserving();
+        try
+        {
+            return await InnerClient.UploadFile(localPath, remotePath, FtpRemoteExists.NoCheck, createRemoteDir, FtpVerify.None, progress, ct);
+        }
+        finally
+        {
+            EmitWireRepliesIfObserving(noCheckUploads: 1);
+            if (sw != null) RecordCmd("STOR", sw);
+        }
     }
 
     public async Task<FtpStatus> DownloadFileAsync(string localPath, string remotePath, IProgress<FtpProgress>? progress, CancellationToken ct)
     {
         var sw = _onProtocolCommand != null ? Stopwatch.StartNew() : null;
-        var st = await InnerClient.DownloadFile(localPath, remotePath, FtpLocalExists.Overwrite, FtpVerify.None, progress, ct);
-        if (sw != null) RecordCmd("RETR", sw);
-        return st;
+        ClearWireRepliesIfObserving();
+        try
+        {
+            return await InnerClient.DownloadFile(localPath, remotePath, FtpLocalExists.Overwrite, FtpVerify.None, progress, ct);
+        }
+        finally
+        {
+            EmitWireRepliesIfObserving();
+            if (sw != null) RecordCmd("RETR", sw);
+        }
     }
 
     public Task<RemoteFileExistence> CheckFileExistsThreeStateAsync(string remotePath, bool isManagedInternalTempFile, CancellationToken ct)
@@ -2461,13 +2543,22 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
     public async Task<RemoteFileExistence> CheckFileExistsThreeStateAsync(string remotePath, bool isManagedInternalTempFile, bool parentDirGuaranteedAccessible, CancellationToken ct)
     {
         var sw = _onProtocolCommand != null ? Stopwatch.StartNew() : null;
-        var res = await FtpTransferEngine.CheckRemoteFileExistsThreeStateFtpAsync(
-            InnerClient, remotePath, ct, isManagedInternalTempFile,
-            parentDirGuaranteedAccessible: parentDirGuaranteedAccessible,
-            mlstConfirmedWorking: _mlstConfirmedWorking,
-            onMlstConfirmedWorking: MarkMlstConfirmedWorking);
-        if (sw != null) RecordCmd("EXIST", sw);
-        return res;
+        int rawMlstHits = 0;
+        ClearWireRepliesIfObserving();
+        try
+        {
+            return await FtpTransferEngine.CheckRemoteFileExistsThreeStateFtpAsync(
+                InnerClient, remotePath, ct, isManagedInternalTempFile,
+                parentDirGuaranteedAccessible: parentDirGuaranteedAccessible,
+                mlstConfirmedWorking: _mlstConfirmedWorking,
+                onMlstConfirmedWorking: MarkMlstConfirmedWorking,
+                onRawMlstHit: () => rawMlstHits++);
+        }
+        finally
+        {
+            EmitWireRepliesIfObserving(rawMlstHits: rawMlstHits);
+            if (sw != null) RecordCmd("EXIST", sw);
+        }
     }
 
     public Task<RemoteDirectoryExistence> CheckDirectoryExistsStrictlyAsync(string remotePath, CancellationToken ct)
@@ -2479,11 +2570,20 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
     public async Task<long> VerifyFileKindAndSizeAsync(string remoteDir, string remotePath, bool isManagedInternalTempFile, CancellationToken ct)
     {
         var sw = _onProtocolCommand != null ? Stopwatch.StartNew() : null;
-        long sz = await FtpTransferEngine.VerifyRemoteFileKindAndSizeFtpAsync(
-            InnerClient, remoteDir, remotePath, isManagedInternalTempFile, ct,
-            onMlstConfirmedWorking: MarkMlstConfirmedWorking);
-        if (sw != null) RecordCmd("VERIFY", sw);
-        return sz;
+        int rawMlstHits = 0;
+        ClearWireRepliesIfObserving();
+        try
+        {
+            return await FtpTransferEngine.VerifyRemoteFileKindAndSizeFtpAsync(
+                InnerClient, remoteDir, remotePath, isManagedInternalTempFile, ct,
+                onMlstConfirmedWorking: MarkMlstConfirmedWorking,
+                onRawMlstHit: () => rawMlstHits++);
+        }
+        finally
+        {
+            EmitWireRepliesIfObserving(rawMlstHits: rawMlstHits);
+            if (sw != null) RecordCmd("VERIFY", sw);
+        }
     }
 
     public ValueTask DisposeAsync() => InnerClient.DisposeAsync();
@@ -4376,7 +4476,7 @@ internal sealed class WebDavRemoteStorageClient : IRemoteStorageClient
     private HttpRequestMessage CreateRequest(HttpMethod method, Uri uri)
     {
         var req = new HttpRequestMessage(method, uri);
-        req.Headers.UserAgent.ParseAdd("FTPDX/2.0.2");
+        req.Headers.UserAgent.ParseAdd("FTPDX/2.1.0");
         if (_sendPreemptiveBasicAuth && (!string.IsNullOrEmpty(_info.User) || !string.IsNullOrEmpty(_info.Password)))
         {
             string rawCreds = $"{_info.User ?? ""}:{_info.Password ?? ""}";
@@ -5494,7 +5594,7 @@ internal sealed class S3RemoteStorageClient : IRemoteStorageClient
         var http = _http ?? throw new IOException("Amazon S3 に接続されていません。");
         var (uri, canonicalPath) = BuildS3RequestTarget(_endpointHost, _info.Port, _useHttps, bucket, key, _info.S3ForcePathStyle, queryParams);
         using var req = new HttpRequestMessage(method, uri);
-        req.Headers.UserAgent.ParseAdd("FTPDX/2.0.2");
+        req.Headers.UserAgent.ParseAdd("FTPDX/2.1.0");
         if (content != null) req.Content = content;
 
         S3SigV4Signer.SignRequest(
@@ -6095,7 +6195,7 @@ internal sealed class S3RemoteStorageClient : IRemoteStorageClient
             async (content, tok) =>
             {
                 using var req = new HttpRequestMessage(HttpMethod.Put, uri);
-                req.Headers.UserAgent.ParseAdd("FTPDX/2.0.2");
+                req.Headers.UserAgent.ParseAdd("FTPDX/2.1.0");
                 req.Content = content;
                 S3SigV4Signer.SignRequest(
                     req,

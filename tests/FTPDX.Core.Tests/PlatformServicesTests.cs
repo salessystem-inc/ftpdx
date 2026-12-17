@@ -22023,5 +22023,660 @@ public sealed class PlatformServicesTests : IDisposable
             CleanJournal();
         }
     }
+
+    [Fact]
+    public async Task IdleFtpConnectionPool_CloseAndDisposeAwaitFireAndForgetSuspendReturnsAndPurgeDisposal()
+    {
+        // P2-01 (v2.0.3):
+        // Even when SuspendReturnsAndPurgeAsync() is launched fire-and-forget (as in NotifyAutoTurboThrottle),
+        // CloseAndPurgeAsync() and DisposeAsync() MUST await completion of that in-flight disposal before returning!
+        var disposeStarted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var allowDisposeFinish = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        int disposeCompleted = 0;
+
+        var pool = new FtpTransferEngine.IdleFtpConnectionPool(
+            maxConnections: 4,
+            ttl: TimeSpan.FromSeconds(60),
+            isConnectedCheck: _ => true,
+            disposeClientOverride: async _ =>
+            {
+                disposeStarted.TrySetResult(true);
+                await allowDisposeFinish.Task;
+                Interlocked.Increment(ref disposeCompleted);
+            });
+
+        var c1 = new FtpRemoteStorageClient(new FtpConnectionInfo("127.0.0.1", 21, "u", "p"));
+        pool.ReopenForSession("siteA", "sess1");
+        Assert.True(pool.TryReturn(c1, "siteA", "sess1"));
+
+        // Fire-and-forget throttle suspend/purge
+        _ = pool.SuspendReturnsAndPurgeAsync("siteA", "sess1");
+        var started = await Task.WhenAny(disposeStarted.Task, Task.Delay(2000));
+        Assert.Same(disposeStarted.Task, started);
+
+        // CloseAndPurgeAsync MUST wait until the fire-and-forget disposal finishes!
+        Task closeTask = pool.CloseAndPurgeAsync();
+        await Task.Delay(50);
+        Assert.False(closeTask.IsCompleted);
+
+        allowDisposeFinish.TrySetResult(true);
+        await closeTask;
+        Assert.Equal(1, Volatile.Read(ref disposeCompleted));
+        Assert.True(pool.IsClosed);
+        await pool.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task IdleFtpConnectionPool_StaleSessionSuspendPurgeAndDrainNeverDisruptActiveNewSession()
+    {
+        // P2-01 (v2.0.3):
+        // A delayed SuspendReturnsAndPurgeAsync / PurgeAllAsync / DrainMatchingIntoAsync carrying an OLD sessionId
+        // or foreign siteKey MUST NOT disable returns or purge connections belonging to the active NEW session!
+        int disposedCount = 0;
+        await using var pool = new FtpTransferEngine.IdleFtpConnectionPool(
+            maxConnections: 4,
+            ttl: TimeSpan.FromSeconds(60),
+            isConnectedCheck: _ => true,
+            disposeClientOverride: _ => { Interlocked.Increment(ref disposedCount); return ValueTask.CompletedTask; });
+
+        var newCli = new FtpRemoteStorageClient(new FtpConnectionInfo("127.0.0.1", 21, "u", "p"));
+        pool.ReopenForSession("siteA", "sess_new");
+        Assert.True(pool.TryReturn(newCli, "siteA", "sess_new"));
+        Assert.Equal(1, pool.Count);
+
+        // Delayed old-session calls MUST be no-ops!
+        await pool.SuspendReturnsAndPurgeAsync("siteA", "sess_old");
+        await pool.PurgeAllAsync("siteA", "sess_old");
+        var oldDrainQ = new ConcurrentQueue<IRemoteStorageClient>();
+        Assert.Equal(0, await pool.DrainMatchingIntoAsync("siteA", "sess_old", oldDrainQ, maxTake: 4));
+
+        Assert.True(pool.AreReturnsAllowed);
+        Assert.Equal(1, pool.Count);
+        Assert.Equal(0, Volatile.Read(ref disposedCount));
+
+        // Active new session can still drain its untouched healthy connection!
+        var newDrainQ = new ConcurrentQueue<IRemoteStorageClient>();
+        Assert.Equal(1, await pool.DrainMatchingIntoAsync("siteA", "sess_new", newDrainQ, maxTake: 4));
+        Assert.Single(newDrainQ);
+    }
+
+    [Fact]
+    public async Task ExecuteSafeUploadCoreAsync_DirectAndTwoStageRenameReportIdenticalSubPhaseCriteriaOnExceptionConfirmedSuccess()
+    {
+        // P2-02 (v2.0.3):
+        // When RenameAsync throws an exception but VerifyDirectSwapOutcomeAsync confirms success,
+        // BOTH direct and two-stage paths MUST report IDENTICAL criteria:
+        //   RenameCommit: FailureCount = 1, SuccessCount = 0
+        //   CommitOutcomeVerification: SuccessCount = 1, FailureCount = 0
+        string dir = Path.Combine(_tempRoot, "v203_parity_verify_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        string localSrc = Path.Combine(dir, "parity.txt");
+        File.WriteAllText(localSrc, "PARITY_V203", new UTF8Encoding(false));
+        var conn = new FtpConnectionInfo("ftp.example.jp", 21, "deploy", "secret", EncryptionOption.PlainFtp);
+
+        // 1) Direct path
+        var monDirect = new TransferPerformanceMonitor("PlainFtp", "Upload", true, false, 1, 1, () => TimeSpan.FromSeconds(1.0));
+        var opsDirect = new FtpTransferEngine.SafeUploadRemoteOps
+        {
+            PreferTwoStageOverwriteStaging = false,
+            OnUploadSubPhaseOutcome = (n, d, o) => monDirect.RecordUploadSubPhaseOutcome(n, d, o),
+            GetInitialOriginalSizeAsync = (_, _) => Task.FromResult(-1L),
+            UploadTempAsync = (_, _, _) => Task.FromResult(FluentFTP.FtpStatus.Success),
+            VerifyUploadedTempSizeAsync = (_, _, _) => Task.FromResult(11L),
+            VerifyTempKindAndSizeAtomicAsync = (_, _, _) => Task.FromResult((RemoteFileExistence.Exists, 11L)),
+            CheckMainExistsAsync = (_, _) => Task.FromResult(RemoteFileExistence.NotFound),
+            RenameAsync = (_, _, _) => throw new IOException("Transient reply drop after rename"),
+            VerifyDirectSwapOutcomeAsync = (_, _, _) => Task.FromResult((true, false)),
+            VerifyPublishedMainSizeAsync = (_, _) => Task.FromResult(11L),
+            EnsureConnectedAsync = _ => Task.CompletedTask,
+            GetVerifiedRemoteSizeAsync = (_, _) => Task.FromResult(-2L),
+            ConfirmOldStagedAsync = (_, _) => Task.FromResult(OldStageConfirmation.ConfirmedNotStaged),
+            DeleteOldAndVerifyGoneAsync = (_, _) => Task.FromResult(true),
+            TryRollbackOldAsync = (_, _, _) => Task.FromResult(RollbackOutcome.Restored),
+            IsMainConfirmedPresentAsync = _ => Task.FromResult(true),
+            TryDeleteTempWithReconnectAsync = _ => Task.FromResult(true)
+        };
+        Assert.Equal(SafeUploadOutcome.Completed, await FtpTransferEngine.ExecuteSafeUploadCoreAsync(
+            conn, "s-v203-dir", localSrc, "/parity.txt", 11L, opsDirect, null, _ => { }, CancellationToken.None));
+
+        // 2) Two-stage path
+        bool stagedOld = false;
+        var monTwoStage = new TransferPerformanceMonitor("PlainFtp", "Upload", true, false, 1, 1, () => TimeSpan.FromSeconds(1.0));
+        var opsTwoStage = new FtpTransferEngine.SafeUploadRemoteOps
+        {
+            PreferTwoStageOverwriteStaging = true,
+            OnUploadSubPhaseOutcome = (n, d, o) => monTwoStage.RecordUploadSubPhaseOutcome(n, d, o),
+            GetInitialOriginalSizeAsync = (_, _) => Task.FromResult(50L),
+            UploadTempAsync = (_, _, _) => Task.FromResult(FluentFTP.FtpStatus.Success),
+            VerifyUploadedTempSizeAsync = (_, _, _) => Task.FromResult(11L),
+            VerifyTempKindAndSizeAtomicAsync = (_, _, _) => Task.FromResult((RemoteFileExistence.Exists, 11L)),
+            CheckMainExistsAsync = (_, _) => Task.FromResult(stagedOld ? RemoteFileExistence.NotFound : RemoteFileExistence.Exists),
+            RenameAsync = (src, _, _) =>
+            {
+                if (src == "/parity.txt") { stagedOld = true; return Task.CompletedTask; }
+                throw new IOException("Transient reply drop after final rename");
+            },
+            VerifyDirectSwapOutcomeAsync = (_, _, _) => Task.FromResult((true, false)),
+            VerifyPublishedMainSizeAsync = (_, _) => Task.FromResult(11L),
+            EnsureConnectedAsync = _ => Task.CompletedTask,
+            GetVerifiedRemoteSizeAsync = (_, _) => Task.FromResult(50L),
+            ConfirmOldStagedAsync = (_, _) => Task.FromResult(OldStageConfirmation.ConfirmedStaged),
+            DeleteOldAndVerifyGoneAsync = (_, _) => Task.FromResult(true),
+            TryRollbackOldAsync = (_, _, _) => Task.FromResult(RollbackOutcome.Restored),
+            IsMainConfirmedPresentAsync = _ => Task.FromResult(true),
+            TryDeleteTempWithReconnectAsync = _ => Task.FromResult(true)
+        };
+        Assert.Equal(SafeUploadOutcome.Completed, await FtpTransferEngine.ExecuteSafeUploadCoreAsync(
+            conn, "s-v203-2st", localSrc, "/parity.txt", 11L, opsTwoStage, null, _ => { }, CancellationToken.None));
+
+        var sDirect = monDirect.BuildFinalReport(1, completedOverride: 1, transferredBytesOverride: 11).DetailedDiagnostics!.UploadSubPhaseStats!;
+        var sTwo = monTwoStage.BuildFinalReport(1, completedOverride: 1, transferredBytesOverride: 11).DetailedDiagnostics!.UploadSubPhaseStats!;
+
+        Assert.Equal(0, sDirect["RenameCommit"].SuccessCount);
+        Assert.Equal(1, sDirect["RenameCommit"].FailureCount);
+        Assert.Equal(1, sDirect["CommitOutcomeVerification"].SuccessCount);
+        Assert.Equal(0, sDirect["CommitOutcomeVerification"].FailureCount);
+
+        Assert.Equal(sDirect["RenameCommit"].SuccessCount, sTwo["RenameCommit"].SuccessCount);
+        Assert.Equal(sDirect["RenameCommit"].FailureCount, sTwo["RenameCommit"].FailureCount);
+        Assert.Equal(sDirect["CommitOutcomeVerification"].SuccessCount, sTwo["CommitOutcomeVerification"].SuccessCount);
+        Assert.Equal(sDirect["CommitOutcomeVerification"].FailureCount, sTwo["CommitOutcomeVerification"].FailureCount);
+    }
+
+    [Fact]
+    public async Task ExecuteSafeUploadCoreAsync_DirectAndTwoStageCopyDeleteFallbackReportIdenticalRenameCommitAndTempCleanup()
+    {
+        // P2-02 (v2.0.3):
+        // When RenameAsync throws RemoteRenameCopySucceededDeleteFailedException, BOTH direct and two-stage paths
+        // MUST report identical RenameCommit (FailureCount=1) and separate TempCleanup (SuccessCount=1)!
+        string dir = Path.Combine(_tempRoot, "v203_parity_copydel_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        string localSrc = Path.Combine(dir, "cd.txt");
+        File.WriteAllText(localSrc, "COPYDEL_V203", new UTF8Encoding(false));
+        var conn = new FtpConnectionInfo("ftp.example.jp", 21, "deploy", "secret", EncryptionOption.PlainFtp);
+
+        var monDirect = new TransferPerformanceMonitor("PlainFtp", "Upload", true, false, 1, 1, () => TimeSpan.FromSeconds(1.0));
+        var opsDirect = new FtpTransferEngine.SafeUploadRemoteOps
+        {
+            PreferTwoStageOverwriteStaging = false,
+            OnUploadSubPhaseOutcome = (n, d, o) => monDirect.RecordUploadSubPhaseOutcome(n, d, o),
+            GetInitialOriginalSizeAsync = (_, _) => Task.FromResult(-1L),
+            UploadTempAsync = (_, _, _) => Task.FromResult(FluentFTP.FtpStatus.Success),
+            VerifyUploadedTempSizeAsync = (_, _, _) => Task.FromResult(12L),
+            VerifyTempKindAndSizeAtomicAsync = (_, _, _) => Task.FromResult((RemoteFileExistence.Exists, 12L)),
+            CheckMainExistsAsync = (_, _) => Task.FromResult(RemoteFileExistence.NotFound),
+            RenameAsync = (_, _, _) => throw new RemoteRenameCopySucceededDeleteFailedException("Copy ok, delete failed", 12L),
+            VerifyDirectSwapOutcomeAsync = (_, _, _) => Task.FromResult((true, false)),
+            VerifyPublishedMainSizeAsync = (_, _) => Task.FromResult(12L),
+            EnsureConnectedAsync = _ => Task.CompletedTask,
+            GetVerifiedRemoteSizeAsync = (_, _) => Task.FromResult(-2L),
+            ConfirmOldStagedAsync = (_, _) => Task.FromResult(OldStageConfirmation.ConfirmedNotStaged),
+            DeleteOldAndVerifyGoneAsync = (_, _) => Task.FromResult(true),
+            TryRollbackOldAsync = (_, _, _) => Task.FromResult(RollbackOutcome.Restored),
+            IsMainConfirmedPresentAsync = _ => Task.FromResult(true),
+            TryDeleteTempWithReconnectAsync = _ => Task.FromResult(true)
+        };
+        Assert.Equal(SafeUploadOutcome.Completed, await FtpTransferEngine.ExecuteSafeUploadCoreAsync(
+            conn, "s-v203-cd1", localSrc, "/cd.txt", 12L, opsDirect, null, _ => { }, CancellationToken.None));
+
+        bool stagedOld = false;
+        var monTwo = new TransferPerformanceMonitor("PlainFtp", "Upload", true, false, 1, 1, () => TimeSpan.FromSeconds(1.0));
+        var opsTwo = new FtpTransferEngine.SafeUploadRemoteOps
+        {
+            PreferTwoStageOverwriteStaging = true,
+            OnUploadSubPhaseOutcome = (n, d, o) => monTwo.RecordUploadSubPhaseOutcome(n, d, o),
+            GetInitialOriginalSizeAsync = (_, _) => Task.FromResult(30L),
+            UploadTempAsync = (_, _, _) => Task.FromResult(FluentFTP.FtpStatus.Success),
+            VerifyUploadedTempSizeAsync = (_, _, _) => Task.FromResult(12L),
+            VerifyTempKindAndSizeAtomicAsync = (_, _, _) => Task.FromResult((RemoteFileExistence.Exists, 12L)),
+            CheckMainExistsAsync = (_, _) => Task.FromResult(stagedOld ? RemoteFileExistence.NotFound : RemoteFileExistence.Exists),
+            RenameAsync = (src, _, _) =>
+            {
+                if (src == "/cd.txt") { stagedOld = true; return Task.CompletedTask; }
+                throw new RemoteRenameCopySucceededDeleteFailedException("Copy ok, delete failed", 12L);
+            },
+            VerifyDirectSwapOutcomeAsync = (_, _, _) => Task.FromResult((true, false)),
+            VerifyPublishedMainSizeAsync = (_, _) => Task.FromResult(12L),
+            EnsureConnectedAsync = _ => Task.CompletedTask,
+            GetVerifiedRemoteSizeAsync = (_, _) => Task.FromResult(30L),
+            ConfirmOldStagedAsync = (_, _) => Task.FromResult(OldStageConfirmation.ConfirmedStaged),
+            DeleteOldAndVerifyGoneAsync = (_, _) => Task.FromResult(true),
+            TryRollbackOldAsync = (_, _, _) => Task.FromResult(RollbackOutcome.Restored),
+            IsMainConfirmedPresentAsync = _ => Task.FromResult(true),
+            TryDeleteTempWithReconnectAsync = _ => Task.FromResult(true)
+        };
+        Assert.Equal(SafeUploadOutcome.Completed, await FtpTransferEngine.ExecuteSafeUploadCoreAsync(
+            conn, "s-v203-cd2", localSrc, "/cd.txt", 12L, opsTwo, null, _ => { }, CancellationToken.None));
+
+        var sDirect = monDirect.BuildFinalReport(1, completedOverride: 1, transferredBytesOverride: 12).DetailedDiagnostics!.UploadSubPhaseStats!;
+        var sTwo = monTwo.BuildFinalReport(1, completedOverride: 1, transferredBytesOverride: 12).DetailedDiagnostics!.UploadSubPhaseStats!;
+
+        Assert.Equal(1, sDirect["RenameCommit"].FailureCount);
+        Assert.Equal(1, sDirect["TempCleanup"].SuccessCount);
+        Assert.Equal(sDirect["RenameCommit"].FailureCount, sTwo["RenameCommit"].FailureCount);
+        Assert.Equal(sDirect["TempCleanup"].SuccessCount, sTwo["TempCleanup"].SuccessCount);
+    }
+
+    [Fact]
+    public void TransferPerformanceMonitor_RecordsAndExportsCommitOutcomeVerificationAndTempCleanupSubPhases()
+    {
+        // P2-02 (v2.0.3):
+        var mon = new TransferPerformanceMonitor("PlainFtp", "Upload", true, false, 5, 2, () => TimeSpan.FromSeconds(1.0));
+        mon.RecordUploadSubPhaseOutcome("CommitOutcomeVerification", TimeSpan.FromMilliseconds(33), UploadSubPhaseOutcome.Succeeded);
+        mon.RecordUploadSubPhaseOutcome("TempCleanup", TimeSpan.FromMilliseconds(19), UploadSubPhaseOutcome.Succeeded);
+
+        var rep = mon.BuildFinalReport(2, completedOverride: 1, transferredBytesOverride: 100);
+        var d = rep.DetailedDiagnostics!;
+        Assert.Equal(TimeSpan.FromMilliseconds(33), d.CommitOutcomeVerificationDuration);
+        Assert.Equal(TimeSpan.FromMilliseconds(19), d.TempCleanupDuration);
+
+        string txt = rep.FormatTextReport();
+        Assert.Contains("CommitVerify=0.033s", txt);
+        Assert.Contains("TempClean=0.019s", txt);
+
+        string js = rep.ToJson();
+        Assert.Contains("\"commitOutcomeVerificationSeconds\": 0.033", js);
+        Assert.Contains("\"tempCleanupSeconds\": 0.019", js);
+    }
+
+    [Fact]
+    public void FtpTransferEngine_IsFreshManagedInternalTempUploadPathAcceptsOnlyGeneratedTempFiles()
+    {
+        // v2.1.0 (Auto-Command safety):
+        string generatedRoot = FtpTransferEngine.BuildIndependentRemoteTempPath("", ".ftpdxtmp");
+        string generatedSub = FtpTransferEngine.BuildIndependentRemoteTempPath("/dir/sub", ".ftpdxtmp");
+        string generatedOld = FtpTransferEngine.BuildIndependentRemoteTempPath("/dir", ".ftpdxold");
+
+        Assert.True(FtpTransferEngine.IsFreshManagedInternalTempUploadPath(generatedRoot));
+        Assert.True(FtpTransferEngine.IsFreshManagedInternalTempUploadPath(generatedSub));
+        Assert.False(FtpTransferEngine.IsFreshManagedInternalTempUploadPath(generatedOld));
+        Assert.False(FtpTransferEngine.IsFreshManagedInternalTempUploadPath("/dir/user_file.txt"));
+        Assert.False(FtpTransferEngine.IsFreshManagedInternalTempUploadPath("/dir/._ftpdx_short.ftpdxtmp"));
+        Assert.False(FtpTransferEngine.IsFreshManagedInternalTempUploadPath("/dir/._ftpdx_GGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGG.ftpdxtmp"));
+        Assert.False(FtpTransferEngine.IsFreshManagedInternalTempUploadPath("/dir/._ftpdx_0123456789ABCDEF0123456789ABCDEF.ftpdxtmp"));
+        Assert.False(FtpTransferEngine.IsFreshManagedInternalTempUploadPath(""));
+        Assert.False(FtpTransferEngine.IsFreshManagedInternalTempUploadPath(null));
+    }
+
+    [Fact]
+    public async Task FtpRemoteStorageClient_UploadTempFileFastUsesNoCheckAndEliminatesPreStorFileExistsOnRealFtpServer()
+    {
+        // v2.1.0 (Auto-Command):
+        var listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+        listener.Start();
+        int port = ((System.Net.IPEndPoint)listener.LocalEndpoint).Port;
+        var recordedCmds = new ConcurrentQueue<string>();
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+
+        string dir = Path.Combine(_tempRoot, "v210_nocheck_ftp_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        string localSrc = Path.Combine(dir, "payload.bin");
+        File.WriteAllText(localSrc, "AUTO_COMMAND_V210_PAYLOAD", new UTF8Encoding(false));
+
+        Task serverTask = Task.Run(async () =>
+        {
+            System.Net.Sockets.TcpListener? dataListener = null;
+            try
+            {
+                using var tcp = await listener.AcceptTcpClientAsync(cts.Token);
+                using var ns = tcp.GetStream();
+                using var reader = new StreamReader(ns, Encoding.ASCII, leaveOpen: true);
+                using var writer = new StreamWriter(ns, Encoding.ASCII, leaveOpen: true) { NewLine = "\r\n", AutoFlush = true };
+                await writer.WriteLineAsync("220 MockAutoCmd FTP Ready");
+                while (!cts.IsCancellationRequested)
+                {
+                    string? line = await reader.ReadLineAsync(cts.Token);
+                    if (line == null) break;
+                    string cmd = line.Split(' ', 2)[0].ToUpperInvariant();
+                    recordedCmds.Enqueue(line);
+                    switch (cmd)
+                    {
+                        case "USER": await writer.WriteLineAsync("331 Password required"); break;
+                        case "PASS": await writer.WriteLineAsync("230 Logged in"); break;
+                        case "FEAT":
+                            await writer.WriteLineAsync("211-Features:");
+                            await writer.WriteLineAsync(" SIZE");
+                            await writer.WriteLineAsync(" MLST type*;size*;");
+                            await writer.WriteLineAsync(" UTF8");
+                            await writer.WriteLineAsync("211 End");
+                            break;
+                        case "SYST": await writer.WriteLineAsync("215 UNIX Type: L8"); break;
+                        case "PWD": await writer.WriteLineAsync("257 \"/\" is current directory"); break;
+                        case "TYPE": await writer.WriteLineAsync("200 Type set"); break;
+                        case "EPSV":
+                            dataListener?.Stop();
+                            dataListener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+                            dataListener.Start();
+                            int dPort = ((System.Net.IPEndPoint)dataListener.LocalEndpoint).Port;
+                            await writer.WriteLineAsync($"229 Entering Extended Passive Mode (|||{dPort}|)");
+                            break;
+                        case "PASV":
+                            dataListener?.Stop();
+                            dataListener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+                            dataListener.Start();
+                            int pPort = ((System.Net.IPEndPoint)dataListener.LocalEndpoint).Port;
+                            await writer.WriteLineAsync($"227 Entering Passive Mode (127,0,0,1,{pPort / 256},{pPort % 256})");
+                            break;
+                        case "STOR":
+                            await writer.WriteLineAsync("150 Opening data channel");
+                            if (dataListener != null)
+                            {
+                                using var dataTcp = await dataListener.AcceptTcpClientAsync(cts.Token);
+                                using var dns = dataTcp.GetStream();
+                                byte[] drainBuf = new byte[4096];
+                                while (await dns.ReadAsync(drainBuf, cts.Token) > 0) { }
+                            }
+                            await writer.WriteLineAsync("226 Transfer complete");
+                            break;
+                        case "SIZE":
+                        case "MLST":
+                            await writer.WriteLineAsync("550 No such file");
+                            break;
+                        case "QUIT":
+                            await writer.WriteLineAsync("221 Goodbye");
+                            return;
+                        default:
+                            await writer.WriteLineAsync("200 OK");
+                            break;
+                    }
+                }
+            }
+            catch { }
+            finally
+            {
+                try { dataListener?.Stop(); } catch { }
+            }
+        });
+
+        try
+        {
+            var info = new FtpConnectionInfo("127.0.0.1", port, "u", "p", EncryptionOption.PlainFtp);
+            await using var cli = new FtpRemoteStorageClient(info);
+            int observedReplies = 0;
+            int observedNoChecks = 0;
+            cli.AttachAutoCommandTelemetryObserver((r, nc, _) =>
+            {
+                Interlocked.Add(ref observedReplies, r);
+                Interlocked.Add(ref observedNoChecks, nc);
+            });
+
+            await cli.ConnectAsync(info, null, cts.Token, FluentFTP.FtpEncryptionMode.None);
+            while (recordedCmds.TryDequeue(out _)) { }
+
+            string freshTemp = FtpTransferEngine.BuildIndependentRemoteTempPath("", ".ftpdxtmp");
+            var st = await cli.UploadTempFileFastAsync(localSrc, freshTemp, createRemoteDir: false, null, cts.Token);
+            Assert.Equal(FluentFTP.FtpStatus.Success, st);
+
+            var fastUploadCmds = new List<string>();
+            while (recordedCmds.TryDequeue(out var c)) fastUploadCmds.Add(c);
+
+            Assert.Contains(fastUploadCmds, c => c.StartsWith("STOR ", StringComparison.OrdinalIgnoreCase));
+            Assert.DoesNotContain(fastUploadCmds, c => c.StartsWith("SIZE ", StringComparison.OrdinalIgnoreCase));
+            Assert.DoesNotContain(fastUploadCmds, c => c.StartsWith("MLST ", StringComparison.OrdinalIgnoreCase));
+            Assert.DoesNotContain(fastUploadCmds, c => c.StartsWith("NLST", StringComparison.OrdinalIgnoreCase));
+            Assert.Equal(1, Volatile.Read(ref observedNoChecks));
+            Assert.True(Volatile.Read(ref observedReplies) > 0);
+        }
+        finally
+        {
+            cts.Cancel();
+            try { listener.Stop(); } catch { }
+            try { await Task.WhenAny(serverTask, Task.Delay(500)); } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task FtpRemoteStorageClient_RawMlstFastPathParsesTypeSizeAndModeInSingleCommandOnRealFtpServer()
+    {
+        // v2.1.0 (Auto-Command):
+        var listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+        listener.Start();
+        int port = ((System.Net.IPEndPoint)listener.LocalEndpoint).Port;
+        var recordedCmds = new ConcurrentQueue<string>();
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+
+        Task serverTask = Task.Run(async () =>
+        {
+            try
+            {
+                using var tcp = await listener.AcceptTcpClientAsync(cts.Token);
+                using var ns = tcp.GetStream();
+                using var reader = new StreamReader(ns, Encoding.ASCII, leaveOpen: true);
+                using var writer = new StreamWriter(ns, Encoding.ASCII, leaveOpen: true) { NewLine = "\r\n", AutoFlush = true };
+                await writer.WriteLineAsync("220 MockRawMlst FTP Ready");
+                while (!cts.IsCancellationRequested)
+                {
+                    string? line = await reader.ReadLineAsync(cts.Token);
+                    if (line == null) break;
+                    string cmd = line.Split(' ', 2)[0].ToUpperInvariant();
+                    recordedCmds.Enqueue(line);
+                    switch (cmd)
+                    {
+                        case "USER": await writer.WriteLineAsync("331 Password required"); break;
+                        case "PASS": await writer.WriteLineAsync("230 Logged in"); break;
+                        case "FEAT":
+                            await writer.WriteLineAsync("211-Features:");
+                            await writer.WriteLineAsync(" MLST type*;size*;modify*;UNIX.mode*;");
+                            await writer.WriteLineAsync(" UTF8");
+                            await writer.WriteLineAsync("211 End");
+                            break;
+                        case "SYST": await writer.WriteLineAsync("215 UNIX Type: L8"); break;
+                        case "PWD": await writer.WriteLineAsync("257 \"/\" is current directory"); break;
+                        case "MLST":
+                            if (line.Contains("/present.bin", StringComparison.Ordinal))
+                            {
+                                await writer.WriteLineAsync("250-Listing /present.bin");
+                                await writer.WriteLineAsync(" type=file;size=4096;UNIX.mode=0644; /present.bin");
+                                await writer.WriteLineAsync("250 End");
+                            }
+                            else
+                            {
+                                await writer.WriteLineAsync("550 No such file or directory");
+                            }
+                            break;
+                        case "QUIT":
+                            await writer.WriteLineAsync("221 Goodbye");
+                            return;
+                        default:
+                            await writer.WriteLineAsync("200 OK");
+                            break;
+                    }
+                }
+            }
+            catch { }
+        });
+
+        try
+        {
+            var info = new FtpConnectionInfo("127.0.0.1", port, "u", "p", EncryptionOption.PlainFtp);
+            await using var cli = new FtpRemoteStorageClient(info);
+            int rawMlstHits = 0;
+            cli.AttachAutoCommandTelemetryObserver((_, _, hits) => Interlocked.Add(ref rawMlstHits, hits));
+
+            await cli.ConnectAsync(info, null, cts.Token, FluentFTP.FtpEncryptionMode.None);
+            while (recordedCmds.TryDequeue(out _)) { }
+
+            long sz = await cli.VerifyFileKindAndSizeAsync("/", "/present.bin", isManagedInternalTempFile: true, cts.Token);
+            Assert.Equal(4096L, sz);
+            var verifyCmds = new List<string>();
+            while (recordedCmds.TryDequeue(out var c)) verifyCmds.Add(c);
+            Assert.Single(verifyCmds);
+            Assert.StartsWith("MLST /present.bin", verifyCmds[0], StringComparison.Ordinal);
+
+            var ex = await cli.CheckFileExistsThreeStateAsync("/absent.bin", isManagedInternalTempFile: false, parentDirGuaranteedAccessible: true, cts.Token);
+            Assert.Equal(RemoteFileExistence.NotFound, ex);
+            var existCmds = new List<string>();
+            while (recordedCmds.TryDequeue(out var c)) existCmds.Add(c);
+            Assert.Single(existCmds);
+            Assert.StartsWith("MLST /absent.bin", existCmds[0], StringComparison.Ordinal);
+            Assert.Equal(2, Volatile.Read(ref rawMlstHits));
+        }
+        finally
+        {
+            cts.Cancel();
+            try { listener.Stop(); } catch { }
+            try { await Task.WhenAny(serverTask, Task.Delay(500)); } catch { }
+        }
+    }
+
+    [Fact]
+    public void UploadRecoveryJournal_Wal30DirectUtf8BufferReuseProducesExactHashChainMatchOnColdReplay()
+    {
+        // v2.1.0 (Auto-Journal / WAL 3.0):
+        string jDir = Path.Combine(_tempRoot, "v210_wal30_utf8_" + Guid.NewGuid().ToString("N"));
+        string cloneDir = Path.Combine(_tempRoot, "v210_wal30_clone_" + Guid.NewGuid().ToString("N"));
+        string tamperDir = Path.Combine(_tempRoot, "v210_wal30_tamper_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(jDir);
+        Directory.CreateDirectory(cloneDir);
+        Directory.CreateDirectory(tamperDir);
+        string? prevDir = UploadRecoveryJournal.JournalDirectoryOverride;
+        string resKey = FtpTransferEngine.BuildResourceKey("127.0.0.1", 21, "wal30u");
+        try
+        {
+            UploadRecoveryJournal.JournalDirectoryOverride = jDir;
+            using (UploadRecoveryJournal.BeginBatchScope())
+            {
+                for (int i = 0; i < 40; i++)
+                {
+                    var e = new UploadJournalEntry
+                    {
+                        Id = $"wal30-id-{i}",
+                        Host = "127.0.0.1", Port = 21, User = "wal30u",
+                        ResourceKey = resKey, SiteKey = resKey,
+                        RemotePath = $"/テスト日本語/ファイル_{i:000}.txt",
+                        TempRemotePath = $"/テスト日本語/._ftpdx_{i:x32}.ftpdxtmp",
+                        OldRemotePath = $"/テスト日本語/._ftpdx_{i:x32}.ftpdxold",
+                        ExpectedNewSize = 1024 + i,
+                        State = UploadJournalState.TempUploadPending
+                    };
+                    UploadRecoveryJournal.RegisterNewStrict(e);
+                    e.State = UploadJournalState.TempUploaded;
+                    UploadRecoveryJournal.UpsertStrict(e);
+                    if (i < 39) UploadRecoveryJournal.RemoveStrict(e.Id);
+                }
+
+                Assert.True(File.Exists(UploadRecoveryJournal.WalPath));
+                foreach (var fn in new[] { "recovery_journal.json", "recovery_journal.gen", "recovery_journal.wal" })
+                {
+                    string src = Path.Combine(jDir, fn);
+                    if (File.Exists(src))
+                    {
+                        File.Copy(src, Path.Combine(cloneDir, fn), overwrite: true);
+                        File.Copy(src, Path.Combine(tamperDir, fn), overwrite: true);
+                    }
+                }
+                UploadRecoveryJournal.RemoveStrict("wal30-id-39");
+            }
+
+            UploadRecoveryJournal.JournalDirectoryOverride = cloneDir;
+            var recovered = UploadRecoveryJournal.LoadForResourceStrict(resKey);
+            Assert.Single(recovered);
+            Assert.Equal("wal30-id-39", recovered[0].Id);
+            Assert.Equal("/テスト日本語/ファイル_039.txt", recovered[0].RemotePath);
+            Assert.Equal(UploadJournalState.TempUploaded, recovered[0].State);
+
+            string tWal = Path.Combine(tamperDir, "recovery_journal.wal");
+            string orig = File.ReadAllText(tWal, new UTF8Encoding(false));
+            File.WriteAllText(tWal, orig.Replace("wal30-id-39", "wal30-id-99"), new UTF8Encoding(false));
+            UploadRecoveryJournal.JournalDirectoryOverride = tamperDir;
+            var ex = Assert.Throws<NonRetryableTransferException>(() => UploadRecoveryJournal.LoadForResourceStrict(resKey));
+            Assert.Equal(SafeUploadOutcome.RecoveryRequired, ex.Outcome);
+        }
+        finally
+        {
+            UploadRecoveryJournal.JournalDirectoryOverride = prevDir;
+        }
+    }
+
+    [Fact]
+    public void UploadRecoveryJournal_AdaptiveWalCompactionThresholdScalesForLowActiveEntryBatches()
+    {
+        // v2.1.0 (Auto-Journal / WAL 3.0):
+        int? prevThresh = UploadRecoveryJournal.WalCompactionThresholdOverride;
+        string? prevDir = UploadRecoveryJournal.JournalDirectoryOverride;
+        string jDir = Path.Combine(_tempRoot, "v210_wal30_adapt_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(jDir);
+        string resKey = FtpTransferEngine.BuildResourceKey("127.0.0.1", 21, "adaptu");
+        try
+        {
+            UploadRecoveryJournal.WalCompactionThresholdOverride = null;
+            Assert.Equal(1024, UploadRecoveryJournal.ResolveEffectiveWalCompactionThreshold(5));
+            Assert.Equal(1024, UploadRecoveryJournal.ResolveEffectiveWalCompactionThreshold(32));
+            Assert.Equal(256, UploadRecoveryJournal.ResolveEffectiveWalCompactionThreshold(33));
+
+            UploadRecoveryJournal.JournalDirectoryOverride = jDir;
+            UploadRecoveryJournal.ResetMetricsForTest();
+
+            using (UploadRecoveryJournal.BeginBatchScope())
+            {
+                for (int i = 0; i < 80; i++)
+                {
+                    var e = new UploadJournalEntry
+                    {
+                        Id = $"adapt-{i}", Host = "127.0.0.1", Port = 21, User = "adaptu",
+                        ResourceKey = resKey, SiteKey = resKey,
+                        RemotePath = $"/a/f{i}.bin", TempRemotePath = $"/a/.t{i}", OldRemotePath = $"/a/.o{i}",
+                        ExpectedNewSize = 64, State = UploadJournalState.TempUploadPending
+                    };
+                    UploadRecoveryJournal.RegisterNewStrict(e);
+                    e.State = UploadJournalState.TempUploaded;
+                    UploadRecoveryJournal.UpsertStrict(e);
+                    e.State = UploadJournalState.DirectSwapPending;
+                    UploadRecoveryJournal.UpsertStrict(e);
+                    UploadRecoveryJournal.RemoveStrict(e.Id);
+                }
+                Assert.Equal(0, UploadRecoveryJournal.WalCompactionCount);
+                Assert.True(UploadRecoveryJournal.WalAppendCount >= 315);
+            }
+            Assert.Equal(1, UploadRecoveryJournal.WalCompactionCount);
+            Assert.False(File.Exists(UploadRecoveryJournal.WalPath));
+        }
+        finally
+        {
+            UploadRecoveryJournal.WalCompactionThresholdOverride = prevThresh;
+            UploadRecoveryJournal.JournalDirectoryOverride = prevDir;
+        }
+    }
+
+    [Fact]
+    public void TransferPerformanceMonitor_RecordsAndExportsAutoCommandWireTelemetry()
+    {
+        // v2.1.0 (Auto-Command telemetry):
+        var mon = new TransferPerformanceMonitor("PlainFtp", "Upload", true, false, 10, 3, () => TimeSpan.FromSeconds(1.5));
+        mon.RecordAutoCommandTelemetry(wireFtpReplies: 42, noCheckUploads: 10, rawMlstHits: 20);
+        var rep = mon.BuildFinalReport(3, completedOverride: 10, transferredBytesOverride: 40960);
+        var d = rep.DetailedDiagnostics!;
+        Assert.Equal(42, d.WireFtpReplyCount);
+        Assert.Equal(10, d.AutoCommandNoCheckUploads);
+        Assert.Equal(20, d.AutoCommandRawMlstHits);
+
+        string txt = rep.FormatTextReport();
+        Assert.Contains("Auto-Command：WireReplies=42 / NoCheckUpload=10 / RawMLST=20", txt);
+        string js = rep.ToJson();
+        Assert.Contains("\"wireFtpReplyCount\": 42", js);
+        Assert.Contains("\"autoCommandNoCheckUploads\": 10", js);
+        Assert.Contains("\"autoCommandRawMlstHits\": 20", js);
+    }
+
+    [Fact]
+    public void FtpRemoteStorageClient_ParseRawMlstReplyExtractsFileSizeAndDefaultsToMinusOneWhenOmitted()
+    {
+        // v2.1.0 (Auto-Command):
+        var withSize = FtpRemoteStorageClient.ParseRawMlstReply(
+            "/sub/a.bin", "250", " type=file;size=123456;UNIX.mode=0644; /sub/a.bin\r\n", "End");
+        Assert.NotNull(withSize);
+        Assert.Equal(FluentFTP.FtpObjectType.File, withSize!.Type);
+        Assert.Equal(123456L, withSize.Size);
+
+        var zeroSize = FtpRemoteStorageClient.ParseRawMlstReply(
+            "/sub/empty.bin", "250", " type=file;size=0; /sub/empty.bin\r\n", "End");
+        Assert.NotNull(zeroSize);
+        Assert.Equal(0L, zeroSize!.Size);
+
+        var omittedSize = FtpRemoteStorageClient.ParseRawMlstReply(
+            "/sub/nosz.bin", "250", " type=file;UNIX.mode=0644; /sub/nosz.bin\r\n", "End");
+        Assert.NotNull(omittedSize);
+        Assert.Equal(-1L, omittedSize!.Size);
+    }
 }
 

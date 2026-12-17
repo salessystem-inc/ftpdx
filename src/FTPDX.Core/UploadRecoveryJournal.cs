@@ -8,6 +8,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Buffers;
+using System.Buffers.Text;
 using System.Text.Json.Serialization;
 using System.Threading;
 
@@ -394,6 +395,14 @@ internal static class UploadRecoveryJournal
     private static int _walAppendCount;
     private static int _walCompactionCount;
     private const int DefaultWalCompactionThreshold = 256;
+    private const int AdaptiveLowActiveWalCompactionThreshold = 1024;
+    private const int AdaptiveLowActiveEntryCeiling = 32;
+    private const int MaxRetainedWalScratchCapacity = 65536;
+    private static ArrayBufferWriter<byte>? _walEntryUtf8Buf;
+    private static ArrayBufferWriter<byte>? _walHashInputBuf;
+    private static ArrayBufferWriter<byte>? _walLineBuf;
+    private static Utf8JsonWriter? _walEntryWriter;
+    private static Utf8JsonWriter? _walLineWriter;
 
     internal static int? WalCompactionThresholdOverride { get; set; }
     internal static int WalAppendCount => Volatile.Read(ref _walAppendCount);
@@ -402,6 +411,70 @@ internal static class UploadRecoveryJournal
     {
         Interlocked.Exchange(ref _walAppendCount, 0);
         Interlocked.Exchange(ref _walCompactionCount, 0);
+    }
+
+    internal static int ResolveEffectiveWalCompactionThreshold(int activeEntryCount)
+    {
+        if (WalCompactionThresholdOverride.HasValue)
+        {
+            return Math.Max(2, WalCompactionThresholdOverride.Value);
+        }
+        return activeEntryCount <= AdaptiveLowActiveEntryCeiling
+            ? AdaptiveLowActiveWalCompactionThreshold
+            : DefaultWalCompactionThreshold;
+    }
+
+    private static ArrayBufferWriter<byte> AcquireScratchBufferUnlocked(ref ArrayBufferWriter<byte>? slot, int initialCapacity)
+    {
+        if (slot == null || slot.Capacity > MaxRetainedWalScratchCapacity)
+        {
+            slot = new ArrayBufferWriter<byte>(initialCapacity);
+        }
+        else
+        {
+            slot.ResetWrittenCount();
+        }
+        return slot;
+    }
+
+    private static void AppendUtf8String(ArrayBufferWriter<byte> buf, string value)
+    {
+        if (string.IsNullOrEmpty(value)) return;
+        int maxBytes = Utf8NoBom.GetMaxByteCount(value.Length);
+        Span<byte> dest = buf.GetSpan(maxBytes);
+        int written = Utf8NoBom.GetBytes(value.AsSpan(), dest);
+        buf.Advance(written);
+    }
+
+    private static void AppendAsciiByte(ArrayBufferWriter<byte> buf, byte b)
+    {
+        Span<byte> dest = buf.GetSpan(1);
+        dest[0] = b;
+        buf.Advance(1);
+    }
+
+    private static void AppendInt64Ascii(ArrayBufferWriter<byte> buf, long value)
+    {
+        Span<byte> dest = buf.GetSpan(24);
+        if (!Utf8Formatter.TryFormat(value, dest, out int written))
+        {
+            AppendUtf8String(buf, value.ToString(CultureInfo.InvariantCulture));
+            return;
+        }
+        buf.Advance(written);
+    }
+
+    private static string FormatSha256LowerHex(ReadOnlySpan<byte> hashBytes)
+    {
+        const string hex = "0123456789abcdef";
+        Span<char> chars = stackalloc char[64];
+        for (int i = 0; i < 32; i++)
+        {
+            byte b = hashBytes[i];
+            chars[i * 2] = hex[b >> 4];
+            chars[i * 2 + 1] = hex[b & 0x0F];
+        }
+        return new string(chars);
     }
 
     private sealed class BatchScopeHandle : IDisposable
@@ -2319,7 +2392,7 @@ internal static class UploadRecoveryJournal
             : doc.Entries.Any(e => IsRiskyJournalState(e.State));
         if (hasRisky) return false;
 
-        int threshold = WalCompactionThresholdOverride ?? DefaultWalCompactionThreshold;
+        int threshold = ResolveEffectiveWalCompactionThreshold(doc.Entries.Count);
         if (_walLineCount + 1 >= threshold) return false;
 
         if (doc.Generation <= 0 || (!ReferenceEquals(doc, _cachedDoc) && !File.Exists(JournalPath)))
@@ -2346,34 +2419,64 @@ internal static class UploadRecoveryJournal
 
         long nextSeq = _walSeq + 1;
         string prevH = _walChainHash;
-        // v2.0.0: Entry を 1 回のみシリアライズし、ハッシュ計算と Utf8JsonWriter.WriteRawValue で共有して二重シリアライズを根絶
-        string entryJson = entry != null ? JsonSerializer.Serialize(entry, WalJsonOpts) : "";
-        string recHash = ComputeWalRecordHashFromEntryJson(prevH, doc.Generation, nextSeq, op, entryId, entryJson);
 
-        var buf = new ArrayBufferWriter<byte>(entryJson.Length + 256);
-        using (var writer = new Utf8JsonWriter(buf))
+        // v2.1.0 (Auto-Journal / WAL 3.0):
+        // 1) Entry を再利用 UTF-8 バッファへ直接シリアライズ（中間 string / byte[] 確保ゼロ）
+        // 2) SHA-256 入力 "{prevH}|{G}|{Seq}|{Op}|{Id}|{entryUtf8}" を再利用 UTF-8 バッファ上で直接構築・ハッシュ算出
+        // 3) WAL 1 行 JSON を再利用 UTF-8 バッファへ WriteRawValue(ReadOnlySpan<byte>) で直接構築し、1 回の Write で追記＆即クローズ
+        var entryBuf = AcquireScratchBufferUnlocked(ref _walEntryUtf8Buf, 1024);
+        if (entry != null)
         {
-            writer.WriteStartObject();
-            writer.WriteNumber("G", doc.Generation);
-            writer.WriteNumber("Seq", nextSeq);
-            writer.WriteString("Op", op);
-            writer.WriteString("Id", entryId);
-            if (entry != null)
-            {
-                writer.WritePropertyName("Entry");
-                writer.WriteRawValue(entryJson, skipInputValidation: true);
-            }
-            else
-            {
-                writer.WriteNull("Entry");
-            }
-            writer.WriteString("PrevH", prevH);
-            writer.WriteString("H", recHash);
-            writer.WriteEndObject();
+            if (_walEntryWriter == null) _walEntryWriter = new Utf8JsonWriter(entryBuf);
+            else _walEntryWriter.Reset(entryBuf);
+            JsonSerializer.Serialize(_walEntryWriter, entry, WalJsonOpts);
+            _walEntryWriter.Flush();
         }
-        var nlSpan = buf.GetSpan(1);
-        nlSpan[0] = (byte)'\n';
-        buf.Advance(1);
+        ReadOnlySpan<byte> entryUtf8 = entryBuf.WrittenSpan;
+
+        var hashBuf = AcquireScratchBufferUnlocked(ref _walHashInputBuf, entryUtf8.Length + 256);
+        AppendUtf8String(hashBuf, prevH);
+        AppendAsciiByte(hashBuf, (byte)'|');
+        AppendInt64Ascii(hashBuf, doc.Generation);
+        AppendAsciiByte(hashBuf, (byte)'|');
+        AppendInt64Ascii(hashBuf, nextSeq);
+        AppendAsciiByte(hashBuf, (byte)'|');
+        AppendUtf8String(hashBuf, op);
+        AppendAsciiByte(hashBuf, (byte)'|');
+        AppendUtf8String(hashBuf, entryId);
+        AppendAsciiByte(hashBuf, (byte)'|');
+        if (!entryUtf8.IsEmpty)
+        {
+            Span<byte> entryDest = hashBuf.GetSpan(entryUtf8.Length);
+            entryUtf8.CopyTo(entryDest);
+            hashBuf.Advance(entryUtf8.Length);
+        }
+        Span<byte> shaBytes = stackalloc byte[32];
+        SHA256.HashData(hashBuf.WrittenSpan, shaBytes);
+        string recHash = FormatSha256LowerHex(shaBytes);
+
+        var lineBuf = AcquireScratchBufferUnlocked(ref _walLineBuf, entryUtf8.Length + 384);
+        if (_walLineWriter == null) _walLineWriter = new Utf8JsonWriter(lineBuf);
+        else _walLineWriter.Reset(lineBuf);
+        _walLineWriter.WriteStartObject();
+        _walLineWriter.WriteNumber("G", doc.Generation);
+        _walLineWriter.WriteNumber("Seq", nextSeq);
+        _walLineWriter.WriteString("Op", op);
+        _walLineWriter.WriteString("Id", entryId);
+        if (entry != null)
+        {
+            _walLineWriter.WritePropertyName("Entry");
+            _walLineWriter.WriteRawValue(entryUtf8, skipInputValidation: true);
+        }
+        else
+        {
+            _walLineWriter.WriteNull("Entry");
+        }
+        _walLineWriter.WriteString("PrevH", prevH);
+        _walLineWriter.WriteString("H", recHash);
+        _walLineWriter.WriteEndObject();
+        _walLineWriter.Flush();
+        AppendAsciiByte(lineBuf, (byte)'\n');
 
         string wp = WalPath;
         bool walWasNew = !_cachedWalExists && !File.Exists(wp);
@@ -2381,7 +2484,7 @@ internal static class UploadRecoveryJournal
         {
             using (var fs = new FileStream(wp, FileMode.Append, FileAccess.Write, FileShare.Read, 4096, FileOptions.None))
             {
-                fs.Write(buf.WrittenSpan);
+                fs.Write(lineBuf.WrittenSpan);
             }
             if (walWasNew)
             {
