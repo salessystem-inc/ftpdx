@@ -439,7 +439,7 @@ public sealed class AutoRecovery2Tests
         {
             string main = $"/web/assets/file_{i:D4}.bin";
             string tmp = $"/web/assets/.file_{i:D4}.bin.ftpdxtmp.{i:D4}";
-            string old = $"/web/assets/.file_{i:D4}.bin.ftpdxold.{i:D4}";
+            string old = $"/web/assets/.file_{i:D4}.bin.{i:D4}.ftpdxold";
             long origSz = 1000 + i;
             long newSz = 2000 + i;
 
@@ -605,7 +605,7 @@ public sealed class AutoRecovery2Tests
         {
             string main = $"/web/assets/file_{i:D4}.bin";
             string tmp = $"/web/assets/.file_{i:D4}.bin.ftpdxtmp.{i:D4}";
-            string old = $"/web/assets/.file_{i:D4}.bin.ftpdxold.{i:D4}";
+            string old = $"/web/assets/.file_{i:D4}.bin.{i:D4}.ftpdxold";
             Assert.True(remoteFs.ContainsKey(main), $"Missing main file {main}");
             Assert.False(remoteFs.ContainsKey(tmp), $"Leftover temp file {tmp}");
             Assert.False(remoteFs.ContainsKey(old), $"Leftover old file {old}");

@@ -1,4 +1,4 @@
-using System.Collections.Concurrent;
+﻿using System.Collections.Concurrent;
 using System;
 using System.IO;
 using System.Text;
@@ -23248,6 +23248,14 @@ public sealed class PlatformServicesTests : IDisposable
                         {
                             System.Net.Sockets.TcpListener? dataL = null;
                             string? rnfrPath = null;
+                            string cwd = "/";
+                            string ResolveRel(string rawArg)
+                            {
+                                string trimmed = (rawArg ?? "").Trim();
+                                if (string.IsNullOrEmpty(trimmed)) return cwd;
+                                if (trimmed.StartsWith('/')) return trimmed;
+                                return cwd == "/" ? "/" + trimmed : cwd.TrimEnd('/') + "/" + trimmed;
+                            }
                             try
                             {
                                 using var _t = tcp;
@@ -23274,16 +23282,34 @@ public sealed class PlatformServicesTests : IDisposable
                                             await writer.WriteLineAsync("211 End");
                                             break;
                                         case "SYST": await writer.WriteLineAsync("215 UNIX Type: L8"); break;
-                                        case "PWD": await writer.WriteLineAsync("257 \"/\""); break;
+                                        case "PWD": await writer.WriteLineAsync($"257 \"{cwd}\""); break;
                                         case "TYPE": await writer.WriteLineAsync("200 OK"); break;
                                         case "CWD":
-                                            if (Directory.Exists(ResolveLocal(arg))) await writer.WriteLineAsync("250 OK");
+                                        {
+                                            string targetDir = ResolveRel(arg);
+                                            if (Directory.Exists(ResolveLocal(targetDir)))
+                                            {
+                                                cwd = targetDir;
+                                                await writer.WriteLineAsync("250 OK");
+                                            }
                                             else await writer.WriteLineAsync("550 No such directory");
                                             break;
-                                        case "MKD":
-                                            Directory.CreateDirectory(ResolveLocal(arg));
-                                            await writer.WriteLineAsync($"257 \"{arg}\" created");
+                                        }
+                                        case "CDUP":
+                                        {
+                                            string trimmed = cwd.TrimEnd('/');
+                                            int slash = trimmed.LastIndexOf('/');
+                                            cwd = slash <= 0 ? "/" : trimmed[..slash];
+                                            await writer.WriteLineAsync("250 OK");
                                             break;
+                                        }
+                                        case "MKD":
+                                        {
+                                            string targetDir = ResolveRel(arg);
+                                            Directory.CreateDirectory(ResolveLocal(targetDir));
+                                            await writer.WriteLineAsync($"257 \"{targetDir}\" created");
+                                            break;
+                                        }
                                         case "EPSV":
                                             dataL?.Stop();
                                             dataL = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
@@ -23299,7 +23325,7 @@ public sealed class PlatformServicesTests : IDisposable
                                             break;
                                         case "MLSD":
                                         {
-                                            string dPath = ResolveLocal(string.IsNullOrWhiteSpace(arg) ? "/" : arg);
+                                            string dPath = ResolveLocal(ResolveRel(arg));
                                             if (!Directory.Exists(dPath)) { await writer.WriteLineAsync("550 No such directory"); break; }
                                             await writer.WriteLineAsync("150 Opening");
                                             if (dataL != null)
@@ -23319,20 +23345,83 @@ public sealed class PlatformServicesTests : IDisposable
                                             await writer.WriteLineAsync("226 Done");
                                             break;
                                         }
+                                        case "LIST":
+                                        {
+                                            string listArg = arg.Trim();
+                                            while (listArg.StartsWith("-", StringComparison.Ordinal))
+                                            {
+                                                int nextSp = listArg.IndexOf(' ');
+                                                listArg = nextSp > 0 ? listArg[(nextSp + 1)..].TrimStart() : "";
+                                            }
+                                            string dPath = ResolveLocal(ResolveRel(listArg));
+                                            if (!Directory.Exists(dPath)) { await writer.WriteLineAsync("550 No such directory"); break; }
+                                            await writer.WriteLineAsync("150 Opening");
+                                            if (dataL != null)
+                                            {
+                                                using var dt = await dataL.AcceptTcpClientAsync(srvCts.Token);
+                                                using var dw = new StreamWriter(dt.GetStream(), new UTF8Encoding(false)) { NewLine = "\r\n", AutoFlush = true };
+                                                foreach (var f in Directory.GetFiles(dPath))
+                                                {
+                                                    var fi = new FileInfo(f);
+                                                    await dw.WriteLineAsync($"-rw-r--r-- 1 u g {fi.Length} Jan 01 00:00 {fi.Name}");
+                                                }
+                                                foreach (var d in Directory.GetDirectories(dPath))
+                                                {
+                                                    await dw.WriteLineAsync($"drwxr-xr-x 1 u g 0 Jan 01 00:00 {Path.GetFileName(d)}");
+                                                }
+                                            }
+                                            await writer.WriteLineAsync("226 Done");
+                                            break;
+                                        }
+                                        case "NLST":
+                                        {
+                                            string nlstTarget = ResolveLocal(ResolveRel(arg));
+                                            if (File.Exists(nlstTarget))
+                                            {
+                                                await writer.WriteLineAsync("150 Opening");
+                                                if (dataL != null)
+                                                {
+                                                    using var dt = await dataL.AcceptTcpClientAsync(srvCts.Token);
+                                                    using var dw = new StreamWriter(dt.GetStream(), new UTF8Encoding(false)) { NewLine = "\r\n", AutoFlush = true };
+                                                    await dw.WriteLineAsync(Path.GetFileName(nlstTarget));
+                                                }
+                                                await writer.WriteLineAsync("226 Done");
+                                            }
+                                            else if (Directory.Exists(nlstTarget))
+                                            {
+                                                await writer.WriteLineAsync("150 Opening");
+                                                if (dataL != null)
+                                                {
+                                                    using var dt = await dataL.AcceptTcpClientAsync(srvCts.Token);
+                                                    using var dw = new StreamWriter(dt.GetStream(), new UTF8Encoding(false)) { NewLine = "\r\n", AutoFlush = true };
+                                                    foreach (var entryPath in Directory.GetFileSystemEntries(nlstTarget))
+                                                    {
+                                                        await dw.WriteLineAsync(Path.GetFileName(entryPath));
+                                                    }
+                                                }
+                                                await writer.WriteLineAsync("226 Done");
+                                            }
+                                            else
+                                            {
+                                                await writer.WriteLineAsync("550 No such file or directory");
+                                            }
+                                            break;
+                                        }
                                         case "MLST":
                                         {
-                                            string lp = ResolveLocal(arg);
+                                            string target = ResolveRel(arg);
+                                            string lp = ResolveLocal(target);
                                             if (File.Exists(lp))
                                             {
                                                 var fi = new FileInfo(lp);
-                                                await writer.WriteLineAsync($"250-Listing {arg}");
-                                                await writer.WriteLineAsync($" type=file;size={fi.Length}; {arg}");
+                                                await writer.WriteLineAsync($"250-Listing {target}");
+                                                await writer.WriteLineAsync($" type=file;size={fi.Length}; {target}");
                                                 await writer.WriteLineAsync("250 End");
                                             }
                                             else if (Directory.Exists(lp))
                                             {
-                                                await writer.WriteLineAsync($"250-Listing {arg}");
-                                                await writer.WriteLineAsync($" type=dir; {arg}");
+                                                await writer.WriteLineAsync($"250-Listing {target}");
+                                                await writer.WriteLineAsync($" type=dir; {target}");
                                                 await writer.WriteLineAsync("250 End");
                                             }
                                             else await writer.WriteLineAsync("550 No such file or directory");
@@ -23340,14 +23429,14 @@ public sealed class PlatformServicesTests : IDisposable
                                         }
                                         case "SIZE":
                                         {
-                                            string lp = ResolveLocal(arg);
+                                            string lp = ResolveLocal(ResolveRel(arg));
                                             if (File.Exists(lp)) await writer.WriteLineAsync($"213 {new FileInfo(lp).Length}");
                                             else await writer.WriteLineAsync("550 No such file");
                                             break;
                                         }
                                         case "STOR":
                                         {
-                                            string lp = ResolveLocal(arg);
+                                            string lp = ResolveLocal(ResolveRel(arg));
                                             Directory.CreateDirectory(Path.GetDirectoryName(lp)!);
                                             await writer.WriteLineAsync("150 Opening");
                                             if (dataL != null)
@@ -23360,13 +23449,13 @@ public sealed class PlatformServicesTests : IDisposable
                                             break;
                                         }
                                         case "RNFR":
-                                            rnfrPath = arg;
+                                            rnfrPath = ResolveRel(arg);
                                             await writer.WriteLineAsync("350 Ready");
                                             break;
                                         case "RNTO":
                                             if (rnfrPath != null && File.Exists(ResolveLocal(rnfrPath)))
                                             {
-                                                string dstP = ResolveLocal(arg);
+                                                string dstP = ResolveLocal(ResolveRel(arg));
                                                 Directory.CreateDirectory(Path.GetDirectoryName(dstP)!);
                                                 File.Move(ResolveLocal(rnfrPath), dstP, overwrite: true);
                                                 await writer.WriteLineAsync("250 Renamed");
@@ -23375,7 +23464,7 @@ public sealed class PlatformServicesTests : IDisposable
                                             rnfrPath = null;
                                             break;
                                         case "DELE":
-                                            if (File.Exists(ResolveLocal(arg))) File.Delete(ResolveLocal(arg));
+                                            if (File.Exists(ResolveLocal(ResolveRel(arg)))) File.Delete(ResolveLocal(ResolveRel(arg)));
                                             await writer.WriteLineAsync("250 Deleted");
                                             break;
                                         case "QUIT":
@@ -23410,7 +23499,7 @@ public sealed class PlatformServicesTests : IDisposable
                 foreach (var rel in expectedSha.Keys)
                 {
                     string f = Path.Combine(srvRoot, rel.Replace('/', Path.DirectorySeparatorChar));
-                    Assert.True(File.Exists(f), $"Missing uploaded file {rel}");
+                    Assert.True(File.Exists(f), $"Missing uploaded file {rel} (Completed={res.Completed}, Failed={res.Failed}, Canceled={res.WasCanceled}, FirstErr={res.Failures.FirstOrDefault()?.ErrorMessage ?? res.FatalAbortReason ?? "none"})");
                     actual[rel] = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(f))).ToLowerInvariant();
                 }
                 return (res, actual);
