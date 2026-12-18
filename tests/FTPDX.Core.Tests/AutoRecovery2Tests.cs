@@ -1574,6 +1574,13 @@ public sealed class AutoRecovery2Tests
                                     case "SYST": await writer.WriteLineAsync("215 UNIX Type: L8"); break;
                                     case "PWD": await writer.WriteLineAsync("257 \"/\""); break;
                                     case "TYPE": await writer.WriteLineAsync("200 OK"); break;
+                                    case "CWD":
+                                    {
+                                        string dpCwd = ResolveLocal(arg.Trim());
+                                        if (Directory.Exists(dpCwd)) await writer.WriteLineAsync("250 OK");
+                                        else await writer.WriteLineAsync("550 No such directory");
+                                        break;
+                                    }
                                     case "EPSV":
                                         dataL?.Stop();
                                         dataL = new TcpListener(IPAddress.Loopback, 0);
@@ -1587,6 +1594,60 @@ public sealed class AutoRecovery2Tests
                                         int dp = ((IPEndPoint)dataL.LocalEndpoint).Port;
                                         await writer.WriteLineAsync($"227 Entering Passive Mode (127,0,0,1,{dp / 256},{dp % 256})");
                                         break;
+                                    case "MLSD":
+                                    {
+                                        string dPath = ResolveLocal(string.IsNullOrWhiteSpace(arg) ? "/" : arg.Trim());
+                                        if (!Directory.Exists(dPath)) { await writer.WriteLineAsync("550 No such directory"); break; }
+                                        await writer.WriteLineAsync("150 Opening");
+                                        if (dataL != null)
+                                        {
+                                            using var dt = await dataL.AcceptTcpClientAsync(srvCts.Token);
+                                            using var dw = new StreamWriter(dt.GetStream(), new UTF8Encoding(false)) { NewLine = "\r\n", AutoFlush = true };
+                                            foreach (var f in Directory.GetFiles(dPath))
+                                            {
+                                                try
+                                                {
+                                                    var fi = new FileInfo(f);
+                                                    await dw.WriteLineAsync($"type=file;size={fi.Length}; {fi.Name}");
+                                                }
+                                                catch (IOException) { }
+                                            }
+                                            foreach (var d in Directory.GetDirectories(dPath))
+                                            {
+                                                await dw.WriteLineAsync($"type=dir; {Path.GetFileName(d)}");
+                                            }
+                                        }
+                                        await writer.WriteLineAsync("226 Done");
+                                        break;
+                                    }
+                                    case "LIST":
+                                    {
+                                        string listArg = arg.Trim();
+                                        while (listArg.StartsWith("-", StringComparison.Ordinal))
+                                        {
+                                            int nsp = listArg.IndexOf(' ');
+                                            listArg = nsp > 0 ? listArg[(nsp + 1)..].TrimStart() : "";
+                                        }
+                                        string dPath = ResolveLocal(string.IsNullOrWhiteSpace(listArg) ? "/" : listArg);
+                                        if (!Directory.Exists(dPath)) { await writer.WriteLineAsync("550 No such directory"); break; }
+                                        await writer.WriteLineAsync("150 Opening");
+                                        if (dataL != null)
+                                        {
+                                            using var dt = await dataL.AcceptTcpClientAsync(srvCts.Token);
+                                            using var dw = new StreamWriter(dt.GetStream(), new UTF8Encoding(false)) { NewLine = "\r\n", AutoFlush = true };
+                                            foreach (var f in Directory.GetFiles(dPath))
+                                            {
+                                                try
+                                                {
+                                                    var fi = new FileInfo(f);
+                                                    await dw.WriteLineAsync($"-rw-r--r-- 1 u g {fi.Length} Jan 01 00:00 {fi.Name}");
+                                                }
+                                                catch (IOException) { }
+                                            }
+                                        }
+                                        await writer.WriteLineAsync("226 Done");
+                                        break;
+                                    }
                                     case "MLST":
                                     {
                                         string lp = ResolveLocal(arg.Trim());
@@ -1595,6 +1656,12 @@ public sealed class AutoRecovery2Tests
                                             var fi = new FileInfo(lp);
                                             await writer.WriteLineAsync($"250-Listing {arg}");
                                             await writer.WriteLineAsync($" type=file;size={fi.Length}; {arg}");
+                                            await writer.WriteLineAsync("250 End");
+                                        }
+                                        else if (Directory.Exists(lp))
+                                        {
+                                            await writer.WriteLineAsync($"250-Listing {arg}");
+                                            await writer.WriteLineAsync($" type=dir; {arg}");
                                             await writer.WriteLineAsync("250 End");
                                         }
                                         else await writer.WriteLineAsync("550 No such file or directory");
