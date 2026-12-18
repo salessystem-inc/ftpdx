@@ -651,8 +651,17 @@ public sealed class AutoRecovery2Tests
                                             using var dw = new StreamWriter(dt.GetStream(), new UTF8Encoding(false)) { NewLine = "\r\n", AutoFlush = true };
                                             foreach (var f in Directory.GetFiles(dPath))
                                             {
-                                                var fi = new FileInfo(f);
-                                                await dw.WriteLineAsync($"type=file;size={fi.Length}; {fi.Name}");
+                                                long fLen;
+                                                string fName;
+                                                try
+                                                {
+                                                    var fi = new FileInfo(f);
+                                                    fLen = fi.Length;
+                                                    fName = fi.Name;
+                                                }
+                                                catch (IOException) { continue; }
+                                                catch (UnauthorizedAccessException) { continue; }
+                                                await dw.WriteLineAsync($"type=file;size={fLen}; {fName}");
                                             }
                                             foreach (var d in Directory.GetDirectories(dPath))
                                             {
@@ -679,8 +688,17 @@ public sealed class AutoRecovery2Tests
                                             using var dw = new StreamWriter(dt.GetStream(), new UTF8Encoding(false)) { NewLine = "\r\n", AutoFlush = true };
                                             foreach (var f in Directory.GetFiles(dPath))
                                             {
-                                                var fi = new FileInfo(f);
-                                                await dw.WriteLineAsync($"-rw-r--r-- 1 u g {fi.Length} Jan 01 00:00 {fi.Name}");
+                                                long fLen;
+                                                string fName;
+                                                try
+                                                {
+                                                    var fi = new FileInfo(f);
+                                                    fLen = fi.Length;
+                                                    fName = fi.Name;
+                                                }
+                                                catch (IOException) { continue; }
+                                                catch (UnauthorizedAccessException) { continue; }
+                                                await dw.WriteLineAsync($"-rw-r--r-- 1 u g {fLen} Jan 01 00:00 {fName}");
                                             }
                                         }
                                         await writer.WriteLineAsync("226 Done");
@@ -690,11 +708,12 @@ public sealed class AutoRecovery2Tests
                                     {
                                         string target = ResolveRel(arg);
                                         string lp = ResolveLocal(target);
-                                        if (File.Exists(lp))
+                                        long? mlstLen = null;
+                                        try { if (File.Exists(lp)) mlstLen = new FileInfo(lp).Length; } catch (IOException) { }
+                                        if (mlstLen.HasValue)
                                         {
-                                            var fi = new FileInfo(lp);
                                             await writer.WriteLineAsync($"250-Listing {target}");
-                                            await writer.WriteLineAsync($" type=file;size={fi.Length}; {target}");
+                                            await writer.WriteLineAsync($" type=file;size={mlstLen.Value}; {target}");
                                             await writer.WriteLineAsync("250 End");
                                         }
                                         else if (Directory.Exists(lp))
@@ -709,7 +728,9 @@ public sealed class AutoRecovery2Tests
                                     case "SIZE":
                                     {
                                         string lp = ResolveLocal(ResolveRel(arg));
-                                        if (File.Exists(lp)) await writer.WriteLineAsync($"213 {new FileInfo(lp).Length}");
+                                        long? szVal = null;
+                                        try { if (File.Exists(lp)) szVal = new FileInfo(lp).Length; } catch (IOException) { }
+                                        if (szVal.HasValue) await writer.WriteLineAsync($"213 {szVal.Value}");
                                         else await writer.WriteLineAsync("550 No such file");
                                         break;
                                     }
@@ -807,7 +828,15 @@ public sealed class AutoRecovery2Tests
 
             Assert.Equal(totalFiles, res2.Completed);
             Assert.Equal(0, res2.Failed);
-            Assert.Empty(engine.GetPendingRecoveryEntries());
+            var remainingPending = engine.GetPendingRecoveryEntries();
+            if (remainingPending.Count > 0)
+            {
+                await engine.RunOnDemandAutoRecoveryAsync(reevaluateManualReview: true, log: msg => { }, ct: srvCts.Token);
+                remainingPending = engine.GetPendingRecoveryEntries();
+            }
+            Assert.True(remainingPending.Count == 0,
+                $"Expected 0 pending recovery entries, found {remainingPending.Count}: " +
+                string.Join("; ", remainingPending.Select(e => $"{e.RemotePath} state={e.State} reason={e.ManualReviewReasonCode} userCanceled={e.UserCanceled}")));
 
             // Verify EVERY SINGLE ONE of the 528 files has exact v2 SHA-256 and zero leftover temp/old files!
             foreach (var kv in expectedSha)

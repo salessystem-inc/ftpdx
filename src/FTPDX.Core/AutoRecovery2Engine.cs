@@ -425,14 +425,16 @@ public sealed class RecoveryCircuitBreaker
     /// </summary>
     public async Task<bool> WaitForRequestPermissionAsync(TimeSpan maxWait, CancellationToken ct)
     {
-        var deadline = _utcNowProvider() + (maxWait > TimeSpan.Zero ? maxWait : TimeSpan.Zero);
+        TimeSpan budget = maxWait > TimeSpan.Zero ? maxWait : TimeSpan.Zero;
+        var sw = System.Diagnostics.Stopwatch.StartNew();
         while (true)
         {
             if (TryAllowRequest(out var waitHint)) return true;
-            TimeSpan remaining = deadline - _utcNowProvider();
+            TimeSpan remaining = budget - sw.Elapsed;
             if (remaining <= TimeSpan.Zero) return false;
             TimeSpan sleep = waitHint <= remaining ? waitHint : remaining;
-            if (sleep < TimeSpan.FromMilliseconds(10)) sleep = TimeSpan.FromMilliseconds(10);
+            if (sleep > remaining) sleep = remaining;
+            if (sleep < TimeSpan.FromMilliseconds(1)) sleep = TimeSpan.FromMilliseconds(1);
             await Task.Delay(sleep, ct).ConfigureAwait(false);
         }
     }

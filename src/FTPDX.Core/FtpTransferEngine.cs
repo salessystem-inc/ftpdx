@@ -22348,10 +22348,7 @@ public class FtpTransferEngine : IAsyncDisposable
         {
             if (pipelineProducerCts != null)
             {
-                if (ct.IsCancellationRequested || Volatile.Read(ref authFailedFlag) != 0)
-                {
-                    try { pipelineProducerCts.Cancel(); } catch { }
-                }
+                try { pipelineProducerCts.Cancel(); } catch { }
             }
             if (pipelineProducerTask != null)
             {

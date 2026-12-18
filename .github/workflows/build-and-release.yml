@@ -21,6 +21,7 @@ jobs:
   test-core-crossplatform:
     name: Core Tests (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -106,6 +107,7 @@ jobs:
   # =========================================================================
   build:
     name: Build & Test Windows CI (Unsigned / .NET 10 LTS)
+    timeout-minutes: 30
     if: "!((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && inputs.enable_signing == true))"
     runs-on: windows-latest
     permissions:
@@ -200,6 +202,7 @@ jobs:
 
   build-macos:
     name: Build macOS CI (Unsigned / .NET 10 LTS / arm64 & x64)
+    timeout-minutes: 30
     if: "!((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && inputs.enable_signing == true))"
     runs-on: macos-latest
     permissions:
@@ -299,6 +302,7 @@ jobs:
   # =========================================================================
   build-windows-release:
     name: Build & Sign Windows Release (Azure Artifact Signing OIDC / .NET 10 LTS)
+    timeout-minutes: 45
     if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && inputs.enable_signing == true)
     environment: release
     runs-on: windows-latest
@@ -592,6 +596,7 @@ jobs:
 
   build-macos-release:
     name: Build & Sign macOS Release (Developer ID + Notarization / .NET 10 LTS)
+    timeout-minutes: 45
     if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && inputs.enable_signing == true)
     environment: release
     runs-on: macos-latest
@@ -791,6 +796,7 @@ jobs:
   build-linux:
     name: Build Linux (Avalonia UI / .NET 10 LTS / x64 .deb & .tar.gz)
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     permissions:
       contents: read
 
