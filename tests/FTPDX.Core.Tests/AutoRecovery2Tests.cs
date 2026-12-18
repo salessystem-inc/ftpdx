@@ -651,17 +651,19 @@ public sealed class AutoRecovery2Tests
             ["/site/.strict_target.txt.ftpdxtmp.1"] = 50
         };
 
-        // 1) Without approval callback -> transitions to StrictModeApprovalRequired
+        // 1) Without approval callback -> preserves original State (TempUploadPending) and marks PendingStrictApproval=true!
         bool withoutCb = await FtpTransferEngine.RecoverSinglePendingUploadCoreV2Async(
             strictEntry, BuildMockOps(fs), msg => { }, CancellationToken.None,
             new AutoRecovery2Options(Mode: AutoRecoveryMode.Strict, ConfirmStrictServerMutationAsync: null));
         Assert.False(withoutCb);
-        Assert.Equal(UploadJournalState.ManualReviewRequired, strictEntry.State);
-        Assert.Equal(ManualReviewReasonCode.StrictModeApprovalRequired, strictEntry.ManualReviewReasonCode);
+        Assert.Equal(UploadJournalState.TempUploadPending, strictEntry.State);
+        Assert.True(strictEntry.PendingStrictApproval);
         Assert.True(fs.ContainsKey("/site/.strict_target.txt.ftpdxtmp.1"));
 
-        // 2) Re-evaluating as prior ManualReviewRequired WITH explicit approval callback -> resolves cleanly!
+        // 2) Re-evaluating WITH explicit approval callback -> resolves cleanly using preserved original State!
         var loaded = Assert.Single(UploadRecoveryJournal.LoadForResourceStrict(resKey));
+        Assert.Equal(UploadJournalState.TempUploadPending, loaded.State);
+        Assert.True(loaded.PendingStrictApproval);
         bool approvedCalled = false;
         bool resolvedWithApproval = await FtpTransferEngine.RecoverSinglePendingUploadCoreV2Async(
             loaded, BuildMockOps(fs), msg => { }, CancellationToken.None,
@@ -673,7 +675,7 @@ public sealed class AutoRecovery2Tests
                     Assert.Equal("/site/.strict_target.txt.ftpdxtmp.1", req.TargetPath);
                     return Task.FromResult(true);
                 }),
-            isPriorManualReviewReevaluation: true);
+            isPriorManualReviewReevaluation: false);
         Assert.True(approvedCalled);
         Assert.True(resolvedWithApproval);
         Assert.False(fs.ContainsKey("/site/.strict_target.txt.ftpdxtmp.1"));
@@ -1270,6 +1272,650 @@ public sealed class AutoRecovery2Tests
             try { listener.Stop(); } catch { }
             try { await Task.WhenAny(acceptLoop, Task.Delay(500)); } catch { }
         }
+    }
+
+    [Fact]
+    public async Task V233_P1_01_OldContentMismatchFromBackupRecoveryOrServerHash_BlocksAutoRestore_WhileTransientErrorRemainsPending()
+    {
+        using var scope = UseIsolatedJournal(out _);
+        const string resKey = "p101.test|21|user";
+
+        // Case 1: TryRecoverLocalBackupFromOldAsync returns PreservedDifferentVersion (same size, different SHA-256!)
+        // MUST abort restore BEFORE RenameAsync and mark ManualReviewRequired + SizeOrContentMismatch!
+        {
+            var entry = new UploadJournalEntry
+            {
+                Id = "p101-diff-ver",
+                ResourceKey = resKey,
+                Host = "p101.test",
+                Port = 21,
+                User = "user",
+                RemotePath = "/web/app.php",
+                OldRemotePath = "/web/.app.php.0001.ftpdxold",
+                OriginalSize = 2048,
+                ExpectedNewSize = 3000,
+                State = UploadJournalState.OldStagedConfirmed,
+                LocalBackupRequirement = LocalBackupRequirement.Required,
+                LocalBackupPath = "/missing/local/backup.php",
+                LocalBackupSha256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                LocalBackupSize = 2048
+            };
+            UploadRecoveryJournal.RegisterNewStrict(entry);
+            UploadRecoveryJournal.UnmarkActiveInProcess(entry.Id);
+
+            bool renameCalled = false;
+            var fs = new ConcurrentDictionary<string, long>(StringComparer.Ordinal)
+            {
+                ["/web/.app.php.0001.ftpdxold"] = 2048
+            };
+            var ops = new FtpTransferEngine.AutoRecoveryRemoteOps
+            {
+                CheckExistsThreeStateAsync = (p, isInternal, ct) => Task.FromResult(fs.ContainsKey(p) ? RemoteFileExistence.Exists : RemoteFileExistence.NotFound),
+                GetVerifiedRemoteSizeAsync = (p, ct) => Task.FromResult(fs.TryGetValue(p, out var sz) ? sz : -1L),
+                DeleteFileAsync = (p, ct) => { fs.TryRemove(p, out _); return Task.CompletedTask; },
+                RenameAsync = (s, d, ct) => { renameCalled = true; return Task.CompletedTask; },
+                EnsureRemoteFileDeletedStrictAsync = (p, d, isInternal, ct) => Task.CompletedTask,
+                VerifyLocalBackupIntact = e => false,
+                TryRecoverLocalBackupFromOldAsync = (e, ct) => Task.FromResult(new LocalBackupRecoveryResult(
+                    LocalBackupRecoveryStatus.PreservedDifferentVersion,
+                    PreservedLocalPath: "/preserved/diff.php",
+                    ActualSha256: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    ActualSize: 2048,
+                    Detail: "SHA-256 mismatch detected"))
+            };
+
+            bool resolved = await FtpTransferEngine.RecoverSinglePendingUploadCoreV2Async(
+                entry, ops, msg => { }, CancellationToken.None,
+                new AutoRecovery2Options(Mode: AutoRecoveryMode.Standard, InitialReverifyDelayMs: 1));
+            Assert.False(resolved);
+            Assert.False(renameCalled);
+            Assert.False(fs.ContainsKey("/web/app.php"));
+            Assert.Equal(UploadJournalState.ManualReviewRequired, entry.State);
+            Assert.Equal(ManualReviewReasonCode.SizeOrContentMismatch, entry.ManualReviewReasonCode);
+        }
+
+        // Case 2: Local backup is intact, server HASH returns different SHA-256 -> blocks restore!
+        {
+            var entry = new UploadJournalEntry
+            {
+                Id = "p101-server-sha-mismatch",
+                ResourceKey = resKey,
+                Host = "p101.test",
+                Port = 21,
+                User = "user",
+                RemotePath = "/web/cfg.php",
+                OldRemotePath = "/web/.cfg.php.0002.ftpdxold",
+                OriginalSize = 1024,
+                ExpectedNewSize = 1500,
+                State = UploadJournalState.OldStagedConfirmed,
+                LocalBackupRequirement = LocalBackupRequirement.Required,
+                LocalBackupSha256 = "1111111111111111111111111111111111111111111111111111111111111111",
+                LocalBackupSize = 1024
+            };
+            UploadRecoveryJournal.RegisterNewStrict(entry);
+            UploadRecoveryJournal.UnmarkActiveInProcess(entry.Id);
+
+            bool renameCalled = false;
+            var fs = new ConcurrentDictionary<string, long>(StringComparer.Ordinal) { ["/web/.cfg.php.0002.ftpdxold"] = 1024 };
+            var ops = new FtpTransferEngine.AutoRecoveryRemoteOps
+            {
+                CheckExistsThreeStateAsync = (p, isInternal, ct) => Task.FromResult(fs.ContainsKey(p) ? RemoteFileExistence.Exists : RemoteFileExistence.NotFound),
+                GetVerifiedRemoteSizeAsync = (p, ct) => Task.FromResult(fs.TryGetValue(p, out var sz) ? sz : -1L),
+                DeleteFileAsync = (p, ct) => Task.CompletedTask,
+                RenameAsync = (s, d, ct) => { renameCalled = true; return Task.CompletedTask; },
+                EnsureRemoteFileDeletedStrictAsync = (p, d, isInternal, ct) => Task.CompletedTask,
+                VerifyLocalBackupIntact = e => true,
+                TryGetRemoteFileSha256Async = (p, ct) => Task.FromResult<string?>("2222222222222222222222222222222222222222222222222222222222222222")
+            };
+
+            bool resolved = await FtpTransferEngine.RecoverSinglePendingUploadCoreV2Async(
+                entry, ops, msg => { }, CancellationToken.None,
+                new AutoRecovery2Options(Mode: AutoRecoveryMode.Standard, InitialReverifyDelayMs: 1));
+            Assert.False(resolved);
+            Assert.False(renameCalled);
+            Assert.Equal(UploadJournalState.ManualReviewRequired, entry.State);
+            Assert.Equal(ManualReviewReasonCode.SizeOrContentMismatch, entry.ManualReviewReasonCode);
+        }
+
+        // Case 3: Backup recovery fails due to transient communication error -> keeps OldStagedConfirmed pending (NOT SizeOrContentMismatch!)
+        {
+            var entry = new UploadJournalEntry
+            {
+                Id = "p101-transient-fail",
+                ResourceKey = resKey,
+                Host = "p101.test",
+                Port = 21,
+                User = "user",
+                RemotePath = "/web/temp_net.php",
+                OldRemotePath = "/web/.temp_net.php.0003.ftpdxold",
+                OriginalSize = 512,
+                ExpectedNewSize = 900,
+                State = UploadJournalState.OldStagedConfirmed,
+                LocalBackupRequirement = LocalBackupRequirement.Required,
+                LocalBackupSha256 = "3333333333333333333333333333333333333333333333333333333333333333",
+                LocalBackupSize = 512
+            };
+            UploadRecoveryJournal.RegisterNewStrict(entry);
+            UploadRecoveryJournal.UnmarkActiveInProcess(entry.Id);
+
+            bool renameCalled = false;
+            var fs = new ConcurrentDictionary<string, long>(StringComparer.Ordinal) { ["/web/.temp_net.php.0003.ftpdxold"] = 512 };
+            var ops = new FtpTransferEngine.AutoRecoveryRemoteOps
+            {
+                CheckExistsThreeStateAsync = (p, isInternal, ct) => Task.FromResult(fs.ContainsKey(p) ? RemoteFileExistence.Exists : RemoteFileExistence.NotFound),
+                GetVerifiedRemoteSizeAsync = (p, ct) => Task.FromResult(fs.TryGetValue(p, out var sz) ? sz : -1L),
+                DeleteFileAsync = (p, ct) => Task.CompletedTask,
+                RenameAsync = (s, d, ct) => { renameCalled = true; return Task.CompletedTask; },
+                EnsureRemoteFileDeletedStrictAsync = (p, d, isInternal, ct) => Task.CompletedTask,
+                VerifyLocalBackupIntact = e => false,
+                TryRecoverLocalBackupFromOldAsync = (e, ct) => Task.FromResult(new LocalBackupRecoveryResult(
+                    LocalBackupRecoveryStatus.Failed,
+                    Detail: "Connection reset during backup verification"))
+            };
+
+            bool resolved = await FtpTransferEngine.RecoverSinglePendingUploadCoreV2Async(
+                entry, ops, msg => { }, CancellationToken.None,
+                new AutoRecovery2Options(Mode: AutoRecoveryMode.Standard, InitialReverifyDelayMs: 1));
+            Assert.False(resolved);
+            Assert.False(renameCalled);
+            Assert.Equal(UploadJournalState.OldStagedConfirmed, entry.State); // Preserved for retry!
+            Assert.NotEqual(ManualReviewReasonCode.SizeOrContentMismatch, entry.ManualReviewReasonCode);
+        }
+    }
+
+    [Fact]
+    public void V233_P2_01_CircuitBreaker_EpochPreventsStaleParallelSuccessFromClosingNewerOpenState()
+    {
+        DateTime fakeNow = new(2026, 12, 19, 0, 0, 0, DateTimeKind.Utc);
+        var cb = new RecoveryCircuitBreaker(
+            failureThreshold: 2,
+            baseCooldown: TimeSpan.FromSeconds(10),
+            utcNowProvider: () => fakeNow);
+
+        // Worker 1 starts while Closed (Epoch 0)
+        using var staleWorkerLease = cb.TryAcquireRequestLease(out _);
+        Assert.NotNull(staleWorkerLease);
+        long initialEpoch = staleWorkerLease!.AcquiredEpoch;
+
+        // Meanwhile, Worker 2 & 3 hit failures and trip CB to Open (Epoch advances!)
+        Assert.False(cb.RecordFailure(UnknownCauseKind.ConnectionReset));
+        Assert.True(cb.RecordFailure(UnknownCauseKind.ConnectionReset));
+        Assert.Equal(RecoveryCircuitBreakerState.Open, cb.State);
+        Assert.True(cb.Epoch > initialEpoch);
+
+        // Worker 1 finishes late and reports success on its stale Epoch 0 lease -> MUST be ignored!
+        Assert.False(staleWorkerLease.CompleteSuccess());
+        Assert.Equal(RecoveryCircuitBreakerState.Open, cb.State);
+
+        // Advance past cooldown -> Half-Open (new Epoch)
+        fakeNow = fakeNow.AddSeconds(11);
+        Assert.Equal(RecoveryCircuitBreakerState.HalfOpen, cb.State);
+        long halfOpenEpoch = cb.Epoch;
+
+        // Stale direct RecordSuccess(initialEpoch) still cannot close Half-Open!
+        Assert.False(cb.RecordSuccess(initialEpoch));
+        Assert.Equal(RecoveryCircuitBreakerState.HalfOpen, cb.State);
+
+        // Valid Half-Open probe lease succeeds -> closes Circuit Breaker cleanly!
+        using var validProbeLease = cb.TryAcquireRequestLease(out _);
+        Assert.NotNull(validProbeLease);
+        Assert.Equal(halfOpenEpoch, validProbeLease!.AcquiredEpoch);
+        Assert.True(validProbeLease.CompleteSuccess());
+        Assert.Equal(RecoveryCircuitBreakerState.Closed, cb.State);
+        Assert.Equal(0, cb.ConsecutiveFailures);
+    }
+
+    [Fact]
+    public async Task V233_P2_01_ExecuteWithRetryDetailed_RespectsCircuitBreakerPermissionOnRetries()
+    {
+        await using var engine = new FtpTransferEngine();
+        int actionAttempts = 0;
+        int gateChecks = 0;
+
+        var res = await engine.ExecuteWithRetryDetailedAsync(
+            action: ct =>
+            {
+                Interlocked.Increment(ref actionAttempts);
+                throw new IOException("Connection reset by peer");
+            },
+            reconnect: ct => Task.CompletedTask,
+            targetName: "/retry_cb_test.bin",
+            log: msg => { },
+            ct: CancellationToken.None,
+            retryDelayOverrideMs: 1,
+            acquireCircuitBreakerLeaseForRetryAsync: ct =>
+            {
+                Interlocked.Increment(ref gateChecks);
+                // Deny retry permission (simulating Open CB + excess worker retire)
+                return Task.FromResult<(bool Allowed, CircuitBreakerRequestLease? Lease)>((false, null));
+            });
+
+        Assert.False(res.Success);
+        Assert.True(res.AbortedByLimitForRequeue);
+        Assert.Equal(1, actionAttempts); // Only initial attempt ran; retry was suppressed by CB gate!
+        Assert.Equal(1, gateChecks);
+    }
+
+    [Fact]
+    public async Task V233_P2_02_RealLoopbackFtp_BrokenPrimaryConnection_HandsOffToHealthyFreshConnectionForFinalSwap()
+    {
+        // Real loopback TCP FTP server where Connection #1 drops on pre-swap MLST (after staging OLD),
+        // triggering CheckMainExistsWithFreshConnectionAsync -> Connection #2 is established, confirms MAIN absent,
+        // and HANDS OFF Connection #2 to replaceActiveClientAsync so final RNTO + PostPublishVerify + DELE succeed!
+        using var scope = UseIsolatedJournal(out string tempBase);
+        string localSrc = Path.Combine(tempBase, "new_v2.bin");
+        string serverRoot = Path.Combine(tempBase, "srv");
+        Directory.CreateDirectory(serverRoot);
+
+        byte[] oldBytes = Encoding.UTF8.GetBytes("OLD_V1_FILE_CONTENT_BEFORE_SWAP");
+        byte[] newBytes = Encoding.UTF8.GetBytes("NEW_V2_FILE_CONTENT_HANDOFF_VERIFIED_1234567890");
+        File.WriteAllBytes(Path.Combine(serverRoot, "target.bin"), oldBytes);
+        File.WriteAllBytes(localSrc, newBytes);
+        string expectedNewSha = Sha256FileHex(localSrc);
+
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        using var srvCts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+
+        int connectionSeq = 0;
+        int conn1StagedOld = 0;
+        int conn2FinalRenameCount = 0;
+
+        string ResolveLocal(string rem)
+            => Path.Combine(serverRoot, (rem ?? "/").Replace('\\', '/').TrimStart('/').Replace('/', Path.DirectorySeparatorChar));
+
+        Task acceptLoop = Task.Run(async () =>
+        {
+            try
+            {
+                while (!srvCts.IsCancellationRequested)
+                {
+                    var tcp = await listener.AcceptTcpClientAsync(srvCts.Token);
+                    int myConnId = Interlocked.Increment(ref connectionSeq);
+                    _ = Task.Run(async () =>
+                    {
+                        TcpListener? dataL = null;
+                        string? rnfrPath = null;
+                        try
+                        {
+                            using var clientTcp = tcp;
+                            using var ns = tcp.GetStream();
+                            using var reader = new StreamReader(ns, Encoding.UTF8, leaveOpen: true);
+                            using var writer = new StreamWriter(ns, new UTF8Encoding(false), leaveOpen: true) { NewLine = "\r\n", AutoFlush = true };
+                            await writer.WriteLineAsync("220 HandoffMock FTP Ready");
+                            while (!srvCts.IsCancellationRequested)
+                            {
+                                string? line = await reader.ReadLineAsync(srvCts.Token);
+                                if (line == null) break;
+                                int sp = line.IndexOf(' ');
+                                string cmd = (sp > 0 ? line[..sp] : line).ToUpperInvariant();
+                                string arg = sp > 0 ? line[(sp + 1)..] : "";
+
+                                // Simulate broken Connection #1 right after OLD is staged: drop socket on pre-swap MLST of /target.bin!
+                                if (myConnId == 1 && Volatile.Read(ref conn1StagedOld) == 1 &&
+                                    cmd == "MLST" && arg.Trim() == "/target.bin")
+                                {
+                                    clientTcp.Close();
+                                    return;
+                                }
+
+                                switch (cmd)
+                                {
+                                    case "USER": await writer.WriteLineAsync("331 OK"); break;
+                                    case "PASS": await writer.WriteLineAsync("230 Logged in"); break;
+                                    case "FEAT":
+                                        await writer.WriteLineAsync("211-Features:");
+                                        await writer.WriteLineAsync(" SIZE");
+                                        await writer.WriteLineAsync(" MLST type*;size*;");
+                                        await writer.WriteLineAsync(" UTF8");
+                                        await writer.WriteLineAsync("211 End");
+                                        break;
+                                    case "SYST": await writer.WriteLineAsync("215 UNIX Type: L8"); break;
+                                    case "PWD": await writer.WriteLineAsync("257 \"/\""); break;
+                                    case "TYPE": await writer.WriteLineAsync("200 OK"); break;
+                                    case "EPSV":
+                                        dataL?.Stop();
+                                        dataL = new TcpListener(IPAddress.Loopback, 0);
+                                        dataL.Start();
+                                        await writer.WriteLineAsync($"229 Entering Extended Passive Mode (|||{((IPEndPoint)dataL.LocalEndpoint).Port}|)");
+                                        break;
+                                    case "PASV":
+                                        dataL?.Stop();
+                                        dataL = new TcpListener(IPAddress.Loopback, 0);
+                                        dataL.Start();
+                                        int dp = ((IPEndPoint)dataL.LocalEndpoint).Port;
+                                        await writer.WriteLineAsync($"227 Entering Passive Mode (127,0,0,1,{dp / 256},{dp % 256})");
+                                        break;
+                                    case "MLST":
+                                    {
+                                        string lp = ResolveLocal(arg.Trim());
+                                        if (File.Exists(lp))
+                                        {
+                                            var fi = new FileInfo(lp);
+                                            await writer.WriteLineAsync($"250-Listing {arg}");
+                                            await writer.WriteLineAsync($" type=file;size={fi.Length}; {arg}");
+                                            await writer.WriteLineAsync("250 End");
+                                        }
+                                        else await writer.WriteLineAsync("550 No such file or directory");
+                                        break;
+                                    }
+                                    case "SIZE":
+                                    {
+                                        string lp = ResolveLocal(arg.Trim());
+                                        if (File.Exists(lp)) await writer.WriteLineAsync($"213 {new FileInfo(lp).Length}");
+                                        else await writer.WriteLineAsync("550 No such file");
+                                        break;
+                                    }
+                                    case "STOR":
+                                    {
+                                        string lp = ResolveLocal(arg.Trim());
+                                        await writer.WriteLineAsync("150 Opening");
+                                        if (dataL != null)
+                                        {
+                                            using var dt = await dataL.AcceptTcpClientAsync(srvCts.Token);
+                                            using var fs = File.Create(lp);
+                                            await dt.GetStream().CopyToAsync(fs, srvCts.Token);
+                                        }
+                                        await writer.WriteLineAsync("226 Complete");
+                                        break;
+                                    }
+                                    case "RNFR":
+                                        rnfrPath = arg.Trim();
+                                        await writer.WriteLineAsync("350 Ready");
+                                        break;
+                                    case "RNTO":
+                                    {
+                                        string dst = arg.Trim();
+                                        string dstP = ResolveLocal(dst);
+                                        if (rnfrPath == null || !File.Exists(ResolveLocal(rnfrPath)))
+                                            await writer.WriteLineAsync("550 Missing source");
+                                        else if (File.Exists(dstP))
+                                            await writer.WriteLineAsync("550 Destination exists");
+                                        else
+                                        {
+                                            File.Move(ResolveLocal(rnfrPath), dstP, overwrite: false);
+                                            if (myConnId == 1 && dst.EndsWith(".ftpdxold", StringComparison.OrdinalIgnoreCase))
+                                                Interlocked.Exchange(ref conn1StagedOld, 1);
+                                            if (myConnId >= 2 && dst == "/target.bin")
+                                                Interlocked.Increment(ref conn2FinalRenameCount);
+                                            await writer.WriteLineAsync("250 Renamed");
+                                        }
+                                        rnfrPath = null;
+                                        break;
+                                    }
+                                    case "DELE":
+                                    {
+                                        string lp = ResolveLocal(arg.Trim());
+                                        if (File.Exists(lp)) File.Delete(lp);
+                                        await writer.WriteLineAsync("250 Deleted");
+                                        break;
+                                    }
+                                    case "QUIT":
+                                        await writer.WriteLineAsync("221 Bye");
+                                        return;
+                                    default:
+                                        await writer.WriteLineAsync("200 OK");
+                                        break;
+                                }
+                            }
+                        }
+                        catch { }
+                        finally { try { dataL?.Stop(); } catch { } }
+                    }, CancellationToken.None);
+                }
+            }
+            catch { }
+        }, CancellationToken.None);
+
+        try
+        {
+            var info = new FtpConnectionInfo("127.0.0.1", port, "u", "p", EncryptionOption.PlainFtp);
+            IRemoteStorageClient initialClient = new FtpRemoteStorageClient(info);
+            await initialClient.ConnectAsync(info, null, srvCts.Token);
+            var slot = new WorkerClientSlot<IRemoteStorageClient>(initialClient, (c, _) => c.DisposeAsync());
+            int handoffCount = 0;
+
+            try
+            {
+                var outcome = await FtpTransferEngine.UploadFileAtomicSafeAsync(
+                    initialClient,
+                    info,
+                    cachedProfile: null,
+                    lockedEnc: null,
+                    activeSessionId: "sess-handoff",
+                    localPath: localSrc,
+                    remotePath: "/target.bin",
+                    expectedLocalSize: newBytes.Length,
+                    progress: null,
+                    beforeCommitSwapAsync: null,
+                    log: msg => { },
+                    ct: srvCts.Token,
+                    replaceActiveClientAsync: async (freshCli, t) =>
+                    {
+                        Interlocked.Increment(ref handoffCount);
+                        await slot.ReplaceAsync(freshCli, t);
+                    });
+
+                Assert.Equal(SafeUploadOutcome.Completed, outcome);
+                Assert.Equal(1, handoffCount); // Healthy Connection #2 was handed off into WorkerClientSlot!
+                Assert.Equal(1, Volatile.Read(ref conn2FinalRenameCount)); // Final RNTO ran on Connection #2!
+                Assert.Equal(expectedNewSha, Sha256FileHex(Path.Combine(serverRoot, "target.bin")));
+                Assert.Empty(Directory.GetFiles(serverRoot, "*ftpdx*", SearchOption.AllDirectories));
+                Assert.Empty(UploadRecoveryJournal.LoadForResourceStrict(FtpTransferEngine.BuildResourceKey(info)));
+            }
+            finally
+            {
+                await slot.DisposeCurrentAsync(CancellationToken.None);
+            }
+        }
+        finally
+        {
+            srvCts.Cancel();
+            try { listener.Stop(); } catch { }
+            try { await Task.WhenAny(acceptLoop, Task.Delay(500)); } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task V233_P2_03_StrictMode_PreservesSwappedStateAcrossApprovalWait_AndCleansOldAfterApproval()
+    {
+        using var scope = UseIsolatedJournal(out _);
+        const string resKey = "strict.swapped|21|user";
+
+        var swappedEntry = new UploadJournalEntry
+        {
+            Id = "strict-swapped-01",
+            ResourceKey = resKey,
+            Host = "strict.swapped",
+            Port = 21,
+            User = "user",
+            RemotePath = "/site/bundle.js",
+            OldRemotePath = "/site/.bundle.js.0001.ftpdxold",
+            OriginalSize = 1000,
+            ExpectedNewSize = 1500,
+            State = UploadJournalState.Swapped,
+            LocalBackupRequirement = LocalBackupRequirement.NotRequired
+        };
+        UploadRecoveryJournal.RegisterNewStrict(swappedEntry);
+        UploadRecoveryJournal.UnmarkActiveInProcess(swappedEntry.Id);
+
+        var fs = new ConcurrentDictionary<string, long>(StringComparer.Ordinal)
+        {
+            ["/site/bundle.js"] = 1500,
+            ["/site/.bundle.js.0001.ftpdxold"] = 1000
+        };
+
+        // 1) Strict mode without callback -> MUST preserve State == Swapped and set PendingStrictApproval = true!
+        bool pass1 = await FtpTransferEngine.RecoverSinglePendingUploadCoreV2Async(
+            swappedEntry, BuildMockOps(fs), msg => { }, CancellationToken.None,
+            new AutoRecovery2Options(Mode: AutoRecoveryMode.Strict, ConfirmStrictServerMutationAsync: null));
+        Assert.False(pass1);
+        Assert.True(fs.ContainsKey("/site/.bundle.js.0001.ftpdxold"));
+
+        var persisted = Assert.Single(UploadRecoveryJournal.LoadForResourceStrict(resKey));
+        Assert.Equal(UploadJournalState.Swapped, persisted.State); // Original Swapped state NOT lost!
+        Assert.True(persisted.PendingStrictApproval);
+
+        // 2) Strict mode WITH approval callback -> recognizes preserved Swapped state, deletes .ftpdxold, clears journal!
+        bool approvalAsked = false;
+        bool pass2 = await FtpTransferEngine.RecoverSinglePendingUploadCoreV2Async(
+            persisted, BuildMockOps(fs), msg => { }, CancellationToken.None,
+            new AutoRecovery2Options(
+                Mode: AutoRecoveryMode.Strict,
+                ConfirmStrictServerMutationAsync: (req, ct) =>
+                {
+                    approvalAsked = true;
+                    Assert.Equal("DeleteSwappedOldTemp", req.OperationKind);
+                    return Task.FromResult(true);
+                }));
+        Assert.True(approvalAsked);
+        Assert.True(pass2);
+        Assert.False(fs.ContainsKey("/site/.bundle.js.0001.ftpdxold"));
+        Assert.True(fs.ContainsKey("/site/bundle.js"));
+        Assert.Empty(UploadRecoveryJournal.LoadForResourceStrict(resKey));
+    }
+
+    [Fact]
+    public void V233_P2_03_SchemaV7WithPendingWal_MigratesLosslesslyToSchemaV8()
+    {
+        using var scope = UseIsolatedJournal(out _);
+        const string resKey = "v7mig.test|21|user";
+        const long baseGen = 15L;
+
+        var baseV7 = new List<UploadJournalEntryV7>
+        {
+            new()
+            {
+                Id = "v7-strict-01",
+                ResourceKey = resKey,
+                SiteKey = "v7mig.test|21|user|0",
+                Host = "v7mig.test",
+                Port = 21,
+                User = "user",
+                RemotePath = "/a.js",
+                State = UploadJournalState.ManualReviewRequired,
+                ManualReviewReasonCode = ManualReviewReasonCode.StrictModeApprovalRequired,
+                OwnerInstanceId = "old-v232",
+                OwnerProcessId = 999999,
+                OwnerProcessStartUtcTicks = 1,
+                UpdatedAtUtc = "2026-12-18T00:00:00Z",
+                LocalBackupRequirement = LocalBackupRequirement.NotRequired
+            }
+        };
+        File.WriteAllText(UploadRecoveryJournal.JournalPath, JsonSerializer.Serialize(new
+        {
+            SchemaVersion = 7,
+            Generation = baseGen,
+            UpdatedAtUtc = "2026-12-18T00:00:00Z",
+            EntriesSha256 = UploadRecoveryJournal.ComputeEntriesSha256(baseV7),
+            Entries = baseV7
+        }, JournalTestJsonOpts), new UTF8Encoding(false));
+        File.WriteAllText(UploadRecoveryJournal.GenerationSidecarPath, baseGen.ToString(), new UTF8Encoding(false));
+
+        string prevH = Sha256Hex($"URJ-WAL-V1|{baseGen}");
+        var walEntry = new UploadJournalEntryV7
+        {
+            Id = "v7-wal-02",
+            ResourceKey = resKey,
+            SiteKey = "v7mig.test|21|user|0",
+            Host = "v7mig.test",
+            Port = 21,
+            User = "user",
+            RemotePath = "/b.css",
+            OldRemotePath = "/.b.css.0002.ftpdxold",
+            OriginalSize = 400,
+            ExpectedNewSize = 500,
+            State = UploadJournalState.Swapped,
+            OwnerInstanceId = "old-v232",
+            OwnerProcessId = 999999,
+            OwnerProcessStartUtcTicks = 1,
+            UpdatedAtUtc = "2026-12-18T00:01:00Z",
+            LocalBackupRequirement = LocalBackupRequirement.NotRequired
+        };
+        string entryJson = JsonSerializer.Serialize(walEntry, WalTestJsonOpts);
+        string h = Sha256Hex($"{prevH}|{baseGen}|1|U|v7-wal-02|{entryJson}");
+        var walRec = new UploadJournalWalRecordV7 { G = baseGen, Seq = 1, Op = "U", Id = "v7-wal-02", Entry = walEntry, PrevH = prevH, H = h };
+        File.WriteAllText(UploadRecoveryJournal.WalPath, JsonSerializer.Serialize(walRec, WalTestJsonOpts) + "\n", new UTF8Encoding(false));
+
+        var loaded = UploadRecoveryJournal.LoadForResourceStrict(resKey);
+        Assert.Equal(2, loaded.Count);
+        Assert.True(loaded.Single(x => x.Id == "v7-strict-01").PendingStrictApproval);
+        Assert.Equal(UploadJournalState.Swapped, loaded.Single(x => x.Id == "v7-wal-02").State);
+        Assert.False(File.Exists(UploadRecoveryJournal.WalPath));
+
+        using var doc = JsonDocument.Parse(File.ReadAllText(UploadRecoveryJournal.JournalPath, Encoding.UTF8));
+        Assert.Equal(UploadJournalDocument.CurrentSchemaVersion, doc.RootElement.GetProperty("SchemaVersion").GetInt32());
+    }
+
+    [Fact]
+    public async Task V233_P2_04_PreRestoreTransientUnknown_StaysPendingInsteadOfThirdPartyModification_AndRecoversNextPass()
+    {
+        using var scope = UseIsolatedJournal(out _);
+        const string resKey = "p204.test|21|user";
+
+        var entry = new UploadJournalEntry
+        {
+            Id = "p204-transient-main-unknown",
+            ResourceKey = resKey,
+            Host = "p204.test",
+            Port = 21,
+            User = "user",
+            RemotePath = "/site/home.php",
+            OldRemotePath = "/site/.home.php.0001.ftpdxold",
+            OriginalSize = 777,
+            ExpectedNewSize = 999,
+            State = UploadJournalState.OldStagedConfirmed,
+            LocalBackupRequirement = LocalBackupRequirement.NotRequired
+        };
+        UploadRecoveryJournal.RegisterNewStrict(entry);
+        UploadRecoveryJournal.UnmarkActiveInProcess(entry.Id);
+
+        var fs = new ConcurrentDictionary<string, long>(StringComparer.Ordinal)
+        {
+            ["/site/.home.php.0001.ftpdxold"] = 777
+        };
+
+        // Pass 1: Initial probe succeeds (MAIN=NotFound, OLD=Exists), then pre-rename MAIN recheck returns Unknown!
+        int mainProbeCount = 0;
+        bool failPreRenameMain = true;
+        var ops = new FtpTransferEngine.AutoRecoveryRemoteOps
+        {
+            CheckExistsThreeStateAsync = (path, isInternal, ct) =>
+            {
+                if (path == "/site/home.php" && failPreRenameMain)
+                {
+                    int n = Interlocked.Increment(ref mainProbeCount);
+                    if (n >= 2) throw new IOException("Read timed out during pre-rename check");
+                }
+                return Task.FromResult(fs.ContainsKey(path) ? RemoteFileExistence.Exists : RemoteFileExistence.NotFound);
+            },
+            GetVerifiedRemoteSizeAsync = (path, ct) => Task.FromResult(fs.TryGetValue(path, out var sz) ? sz : -1L),
+            DeleteFileAsync = (path, ct) => { fs.TryRemove(path, out _); return Task.CompletedTask; },
+            RenameAsync = (src, dst, ct) => { if (fs.TryRemove(src, out var sz)) fs[dst] = sz; return Task.CompletedTask; },
+            EnsureRemoteFileDeletedStrictAsync = (path, desc, isInternal, ct) => Task.CompletedTask
+        };
+
+        bool pass1 = await FtpTransferEngine.RecoverSinglePendingUploadCoreV2Async(
+            entry, ops, msg => { }, CancellationToken.None,
+            new AutoRecovery2Options(Mode: AutoRecoveryMode.Standard, MaxReverifyAttempts: 1, InitialReverifyDelayMs: 1, ForceIgnoreReverifySchedule: true));
+        Assert.False(pass1);
+
+        // MUST NOT be downgraded to ManualReviewRequired / ThirdPartyConcurrentModification!
+        var persisted = Assert.Single(UploadRecoveryJournal.LoadForResourceStrict(resKey));
+        Assert.Equal(UploadJournalState.OldStagedConfirmed, persisted.State);
+        Assert.NotEqual(ManualReviewReasonCode.ThirdPartyConcurrentModification, persisted.ManualReviewReasonCode);
+        Assert.Equal(UnknownCauseKind.ReadWriteTimeout, persisted.LastUnknownCause);
+
+        // Pass 2: Network recovers -> automatic restore succeeds cleanly without manual intervention!
+        failPreRenameMain = false;
+        bool pass2 = await FtpTransferEngine.RecoverSinglePendingUploadCoreV2Async(
+            persisted, ops, msg => { }, CancellationToken.None,
+            new AutoRecovery2Options(Mode: AutoRecoveryMode.Standard, InitialReverifyDelayMs: 1, ForceIgnoreReverifySchedule: true));
+        Assert.True(pass2);
+        Assert.Equal(777L, fs["/site/home.php"]);
+        Assert.False(fs.ContainsKey("/site/.home.php.0001.ftpdxold"));
+        Assert.Empty(UploadRecoveryJournal.LoadForResourceStrict(resKey));
     }
 
     private static FtpTransferEngine.AutoRecoveryRemoteOps BuildMockOps(ConcurrentDictionary<string, long> fs) => new()

@@ -1,3 +1,13 @@
+## [2.3.3] - 2026-12-19
+
+### Auto-Recovery 2.0 Final Stabilization (All 1 P1 & 4 P2 Review Findings Resolved)
+- **P1-01 (Forbid Auto-Restore on Old File Content/SHA-256 Mismatch)**: Inspected `LocalBackupRecoveryResult` (`PreservedDifferentVersion` / `Failed` / `MatchedOriginal`) and optional server-side `TryGetRemoteFileSha256Async` inside `TrySafeRestoreOldToMainAsync()`. Confirmed content mismatches abort restore immediately (`ManualReviewRequired` + `SizeOrContentMismatch`), while transient verification errors remain safely pending.
+- **P2-01 (Circuit Breaker Epoch Tracking & Retry/Reconnect Permission Control)**: Added monotonic `Epoch` / `AcquiredEpoch` to `RecoveryCircuitBreaker` and `CircuitBreakerRequestLease` so stale in-flight successes from before a fault cannot prematurely close a newer `Open` or `Half-Open` state. Wired `acquireCircuitBreakerLeaseForRetryAsync` into `ExecuteWithRetryDetailedAsync` while keeping safety rollback/commit ops unblocked.
+- **P2-02 (Healthy Fresh Connection Handoff on Final-Swap Unknown)**: `UploadFileAtomicSafeAsync()` now adopts the healthy fresh connection established by `CheckMainExistsWithFreshConnectionAsync` into `WorkerClientSlot` via `replaceActiveClientAsync`, disposing the broken connection while preserving total connection count and executing final `RenameAsync` / `PostPublishVerify` / `DeleteOld` on the verified healthy socket.
+- **P2-03 (Independent Strict Approval State & Lossless Schema 7 → 8 WAL Migration)**: Added `PendingStrictApproval` and `PendingStrictApprovalOperation` (`SchemaVersion = 8`) so Strict approval waits never overwrite original journal states (`Swapped`, `OldCleanupPending`, `OldStagedConfirmed`, `TempPendingCleanup`). Preserved full hash-chained WAL verification and replay migration for both Schema 6 and Schema 7.
+- **P2-04 (Shared Unknown Classification & Bounded Re-Verification Inside Recovery)**: Added `ProbeSinglePathWithBoundedReverifyAsync` and `RecordTransientUnknownPending` so transient `Unknown` during pre/post-restore checks is never misclassified as `ThirdPartyConcurrentModification` and stays eligible for automatic recovery.
+- **Additional Regression Tests**: Added targeted unit and real loopback FTP integration tests for P1-01, P2-01, P2-02, P2-03 (including Schema 7 WAL -> Schema 8 migration), and P2-04 while preserving all 786 existing Core tests.
+
 ## [2.3.2] - 2026-12-18
 
 ### Auto-Recovery 2.0 Hardening (All 1 P1 & 7 P2 Review Findings Resolved)

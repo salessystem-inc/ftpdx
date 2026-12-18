@@ -359,9 +359,10 @@ public static class AutoRecovery2Classifier
 }
 
 /// <summary>
-/// v2.3.2 (P2-02): Circuit Breaker 通信許可リース。
-/// Half-Open 回復確認枠を取得した処理が成功・失敗・キャンセル・例外のいずれで終了しても、
-/// Dispose 時に未確定の Half-Open 枠を確実に解放して永久ブロックを根絶する。
+/// v2.3.2 / v2.3.3 (P2-01 / P2-02): 世代番号 (AcquiredEpoch) 付き Circuit Breaker 通信許可リース。
+/// ・障害発生前（旧世代）に開始された並列通信の成功報告によって、新しい Open / Half-Open 状態が誤解除されることを防止する。
+/// ・Half-Open 回復確認枠を取得した処理が成功・失敗・キャンセル・例外のいずれで終了しても、
+///   Dispose 時に同一世代の未確定 Half-Open 枠のみを確実に解放して永久ブロック・枠リークを根絶する。
 /// </summary>
 public sealed class CircuitBreakerRequestLease : IDisposable
 {
@@ -369,26 +370,29 @@ public sealed class CircuitBreakerRequestLease : IDisposable
     private int _completed;
 
     public bool IsHalfOpenProbe { get; }
+    public long AcquiredEpoch { get; }
 
-    internal CircuitBreakerRequestLease(RecoveryCircuitBreaker owner, bool isHalfOpenProbe)
+    internal CircuitBreakerRequestLease(RecoveryCircuitBreaker owner, bool isHalfOpenProbe, long acquiredEpoch)
     {
         _owner = owner;
         IsHalfOpenProbe = isHalfOpenProbe;
+        AcquiredEpoch = acquiredEpoch;
     }
 
-    public void CompleteSuccess()
+    public bool CompleteSuccess()
     {
         if (Interlocked.Exchange(ref _completed, 1) == 0)
         {
-            _owner.RecordSuccess();
+            return _owner.RecordSuccess(AcquiredEpoch);
         }
+        return false;
     }
 
     public bool CompleteFailure(UnknownCauseKind cause)
     {
         if (Interlocked.Exchange(ref _completed, 1) == 0)
         {
-            return _owner.RecordFailure(cause);
+            return _owner.RecordFailure(cause, AcquiredEpoch);
         }
         return false;
     }
@@ -397,16 +401,16 @@ public sealed class CircuitBreakerRequestLease : IDisposable
     {
         if (Interlocked.Exchange(ref _completed, 1) == 0 && IsHalfOpenProbe)
         {
-            _owner.ReleaseAbortedHalfOpenProbe();
+            _owner.ReleaseAbortedHalfOpenProbe(AcquiredEpoch);
         }
     }
 }
 
 /// <summary>
-/// v2.3.0 / v2.3.2 (P2-01 / P2-02 / P2-05): 障害連鎖を防ぐ Circuit Breaker（Closed / Open / Half-Open）。
-/// ・Open 状態では通常の新規通信要求を実際に抑止する。
-/// ・Closed 状態でも正常通信成功で連続障害回数をリセットし、散発エラーの誤蓄積を防止する。
-/// ・Half-Open の回復確認枠は CircuitBreakerRequestLease により成功・失敗・キャンセル・例外すべてで確実に解放する。
+/// v2.3.0 / v2.3.3 (P2-01 / P2-02 / P2-05): 世代番号 (Epoch) 管理付き Circuit Breaker（Closed / Open / Half-Open）。
+/// ・Open 遷移・Half-Open 遷移・Closed 復帰のたびに単調増加する Epoch を進め、
+///   障害発生前に開始された並列リクエストの遅延成功が新しい Open / Half-Open 状態を早期解除することを構造的に防止する。
+/// ・Half-Open 回復確認は現在 Epoch の有効なプローブリース成功時のみ Closed へ復帰する。
 /// </summary>
 public sealed class RecoveryCircuitBreaker
 {
@@ -417,6 +421,7 @@ public sealed class RecoveryCircuitBreaker
     private readonly Func<DateTime> _utcNowProvider;
 
     private RecoveryCircuitBreakerState _state = RecoveryCircuitBreakerState.Closed;
+    private long _epoch;
     private int _consecutiveFailures;
     private int _tripCount;
     private int _halfOpenProbeInFlight;
@@ -448,9 +453,10 @@ public sealed class RecoveryCircuitBreaker
         }
     }
 
+    public long Epoch { get { lock (_sync) { RefreshStateUnlocked(); return _epoch; } } }
     public int TripCount { get { lock (_sync) return _tripCount; } }
     public int ConsecutiveFailures { get { lock (_sync) return _consecutiveFailures; } }
-    public bool IsHalfOpenProbeInFlight { get { lock (_sync) return _halfOpenProbeInFlight != 0; } }
+    public bool IsHalfOpenProbeInFlight { get { lock (_sync) { RefreshStateUnlocked(); return _halfOpenProbeInFlight != 0; } } }
     public UnknownCauseKind LastTripCause { get { lock (_sync) return _lastTripCause; } }
 
     public TimeSpan RemainingCooldown
@@ -468,13 +474,14 @@ public sealed class RecoveryCircuitBreaker
     }
 
     public bool TryAllowRequest(out TimeSpan waitHint)
-        => TryAllowRequestCore(out waitHint, out _);
+        => TryAllowRequestCore(out waitHint, out _, out _);
 
-    private bool TryAllowRequestCore(out TimeSpan waitHint, out bool acquiredHalfOpenProbe)
+    private bool TryAllowRequestCore(out TimeSpan waitHint, out bool acquiredHalfOpenProbe, out long acquiredEpoch)
     {
         lock (_sync)
         {
             RefreshStateUnlocked();
+            acquiredEpoch = _epoch;
             if (_state == RecoveryCircuitBreakerState.Closed)
             {
                 waitHint = TimeSpan.Zero;
@@ -503,15 +510,15 @@ public sealed class RecoveryCircuitBreaker
 
     public CircuitBreakerRequestLease? TryAcquireRequestLease(out TimeSpan waitHint)
     {
-        if (TryAllowRequestCore(out waitHint, out bool isHalfOpen))
+        if (TryAllowRequestCore(out waitHint, out bool isHalfOpen, out long epoch))
         {
-            return new CircuitBreakerRequestLease(this, isHalfOpen);
+            return new CircuitBreakerRequestLease(this, isHalfOpen, epoch);
         }
         return null;
     }
 
     /// <summary>
-    /// v2.3.2 (P2-01 / P2-02): Open/HalfOpen 時に最大 maxWait の範囲で通信許可リースを待機取得する。
+    /// v2.3.2 / v2.3.3 (P2-01 / P2-02): Open/HalfOpen 時に最大 maxWait の範囲で世代付き通信許可リースを待機取得する。
     /// 許可された場合はリースを返し、期限内に許可されなければ null を返す（呼び出し側は通信を開始してはならない）。
     /// </summary>
     public async Task<CircuitBreakerRequestLease?> WaitForRequestLeaseAsync(TimeSpan maxWait, CancellationToken ct)
@@ -547,10 +554,12 @@ public sealed class RecoveryCircuitBreaker
         }
     }
 
-    public void ReleaseAbortedHalfOpenProbe()
+    public void ReleaseAbortedHalfOpenProbe(long? expectedEpoch = null)
     {
         lock (_sync)
         {
+            RefreshStateUnlocked();
+            if (expectedEpoch.HasValue && expectedEpoch.Value != _epoch) return;
             if (_state == RecoveryCircuitBreakerState.HalfOpen && _halfOpenProbeInFlight != 0)
             {
                 _halfOpenProbeInFlight = 0;
@@ -558,25 +567,42 @@ public sealed class RecoveryCircuitBreaker
         }
     }
 
-    public bool RecordFailure(UnknownCauseKind cause)
+    public bool RecordFailure(UnknownCauseKind cause, long? expectedEpoch = null)
     {
-        if (!AutoRecovery2Classifier.ShouldTripCircuitBreaker(cause))
-        {
-            return false;
-        }
         lock (_sync)
         {
             RefreshStateUnlocked();
+            if (!AutoRecovery2Classifier.ShouldTripCircuitBreaker(cause))
+            {
+                // 非サーキット対象エラーでも、現在世代の Half-Open 枠自体は解放してリークを防ぐ
+                if (_state == RecoveryCircuitBreakerState.HalfOpen &&
+                    (!expectedEpoch.HasValue || expectedEpoch.Value == _epoch) &&
+                    _halfOpenProbeInFlight != 0)
+                {
+                    _halfOpenProbeInFlight = 0;
+                }
+                return false;
+            }
+
+            // 既に新しい Open 状態へ遷移済みの旧世代失敗は二重トリップさせない
+            if (expectedEpoch.HasValue && expectedEpoch.Value < _epoch && _state == RecoveryCircuitBreakerState.Open)
+            {
+                return false;
+            }
+
             _consecutiveFailures++;
             _lastTripCause = cause;
 
-            bool shouldOpen = _state == RecoveryCircuitBreakerState.HalfOpen ||
+            bool isCurrentHalfOpenFailure = _state == RecoveryCircuitBreakerState.HalfOpen &&
+                                            (!expectedEpoch.HasValue || expectedEpoch.Value == _epoch);
+            bool shouldOpen = isCurrentHalfOpenFailure ||
                               _consecutiveFailures >= _failureThreshold ||
                               (cause == UnknownCauseKind.ServerThrottle421 && _consecutiveFailures >= Math.Max(2, _failureThreshold / 2));
 
             if (!shouldOpen) return false;
 
             _tripCount++;
+            _epoch++;
             _halfOpenProbeInFlight = 0;
             _state = RecoveryCircuitBreakerState.Open;
             double mult = Math.Pow(2.0, Math.Min(4, _tripCount - 1));
@@ -586,14 +612,28 @@ public sealed class RecoveryCircuitBreaker
         }
     }
 
-    public void RecordSuccess()
+    /// <summary>
+    /// v2.3.3 (P2-01): expectedEpoch 指定時、現在 Epoch と不一致（障害発生前に開始された旧世代通信の遅延成功）は無視して false を返す。
+    /// </summary>
+    public bool RecordSuccess(long? expectedEpoch = null)
     {
         lock (_sync)
         {
+            RefreshStateUnlocked();
+            if (expectedEpoch.HasValue && expectedEpoch.Value != _epoch)
+            {
+                return false;
+            }
+            bool stateChanged = _state != RecoveryCircuitBreakerState.Closed;
             _consecutiveFailures = 0;
             _halfOpenProbeInFlight = 0;
             _state = RecoveryCircuitBreakerState.Closed;
             _openUntilUtc = DateTime.MinValue;
+            if (stateChanged)
+            {
+                _epoch++;
+            }
+            return true;
         }
     }
 
@@ -602,6 +642,7 @@ public sealed class RecoveryCircuitBreaker
         lock (_sync)
         {
             _state = RecoveryCircuitBreakerState.Closed;
+            _epoch++;
             _consecutiveFailures = 0;
             _halfOpenProbeInFlight = 0;
             _openUntilUtc = DateTime.MinValue;
@@ -613,6 +654,7 @@ public sealed class RecoveryCircuitBreaker
         if (_state == RecoveryCircuitBreakerState.Open && _utcNowProvider() >= _openUntilUtc)
         {
             _state = RecoveryCircuitBreakerState.HalfOpen;
+            _epoch++;
             _halfOpenProbeInFlight = 0;
         }
     }

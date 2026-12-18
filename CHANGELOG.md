@@ -1,3 +1,13 @@
+## [2.3.3] - 2026-12-19
+
+### Auto-Recovery 2.0 最終安定化（v2.3.2 レビュー指摘 P1 1件・P2 4件の完全修正）
+- **P1-01（旧ファイル内容不一致時の自動復元禁止）**: `TrySafeRestoreOldToMainAsync()` で `TryRecoverLocalBackupFromOldAsync()` の戻り値（`PreservedDifferentVersion` / `Failed` / `MatchedOriginal`）を厳格判定するよう修正。期待 SHA-256 との内容不一致（`PreservedDifferentVersion` またはサーバー側 `TryGetRemoteFileSha256Async` の不一致）を検出した場合はリネームせず `ManualReviewRequired` / `SizeOrContentMismatch` で全候補を保護し、通信障害による検証失敗（`Failed`）は一時保留として明確分離。
+- **P2-01（Circuit Breaker 世代番号 Epoch 導入と再試行・再接続の通信抑止統合）**: `RecoveryCircuitBreaker` および `CircuitBreakerRequestLease` に単調増加する `Epoch` / `AcquiredEpoch` を導入し、障害発生前に開始された並列通信の遅延成功が新しい `Open` / `Half-Open` 状態を早期解除しない構造へ刷新。さらに `ExecuteWithRetryDetailedAsync` へ `acquireCircuitBreakerLeaseForRetryAsync` を統合し、既存ジョブ内部の再試行・再接続にも通信許可制御を適用（既存ファイルの安全確定・ロールバック処理は非抑止を維持）。
+- **P2-02（Unknown 再確認時の正常新規接続への処理引き継ぎ）**: `UploadFileAtomicSafeAsync()` で `activeClient` を可変管理し、`CheckMainExistsWithFreshConnectionAsync` が確立した正常な新規接続で確定応答を得た場合、`replaceActiveClientAsync`（`WorkerClientSlot.ReplaceAsync`）経由でワーカー所有枠のまま旧異常接続を破棄して新規接続へ引き継ぎ、後続の最終 `RenameAsync`・`PostPublishVerify`・`DeleteOld` を同一の健全接続で一貫実行。
+- **P2-03（Strict モード承認状態の独立管理と Schema 7 → 8 無損失 WAL 移行）**: `UploadJournalEntry` に `PendingStrictApproval` / `PendingStrictApprovalOperation` を追加（`SchemaVersion = 8`）し、Strict モードの承認待ちへ移行しても元の復旧状態（`Swapped` / `OldCleanupPending` / `OldStagedConfirmed` / `TempPendingCleanup` 等）を破壊しない構造へ刷新。旧版 Schema 6 および Schema 7 の固定 DTO・未反映 WAL ハッシュチェーン検証・再生移行を完全維持。
+- **P2-04（復旧処理内の Unknown 原因分類・共通再確認の適用）**: `RecoverSinglePendingUploadCoreV2Async` に共通の時間差再検証ヘルパー `ProbeSinglePathWithBoundedReverifyAsync` と `RecordTransientUnknownPending` を導入し、復元直前・復元後の存在確認／サイズ照会で発生した一時的 `Unknown` を `ThirdPartyConcurrentModification` へ誤分類せず、元の復旧状態を保持した安全な再確認待ちとして管理。
+- **回帰テストの追加**: P1-01（別版 SHA-256 不一致ブロック・一時障害分離）、P2-01（並列旧世代成功の無効化・再試行ゲート抑止）、P2-02（実ループバック FTP での異常接続破棄→健全接続引継による最終切替＋SHA-256 検証）、P2-03（Strict モード `Swapped` 状態保持・承認後清掃・Schema 7 未反映 WAL → Schema 8 移行）、P2-04（復元前 `Unknown` の一時保留→再試行自動復元）を追加。
+
 ## [2.3.2] - 2026-12-18
 
 ### Auto-Recovery 2.0 徹底安定化（v2.3.1 レビュー指摘 P1 1件・P2 7件の完全修正）
