@@ -778,7 +778,7 @@ public sealed class AutoRecovery2Tests
             var targets = Enumerable.Range(0, 8)
                 .Select(d => new LocalSelectionTarget(Path.Combine(localSrcRoot, $"dir_{d:D2}"), true))
                 .ToArray();
-            var overwriteAll = new UploadOverwritePolicy { AlwaysOverwrite = true };
+            var overwriteAll = new UploadOverwritePolicy(alwaysOverwrite: true);
 
             // Pass 1: Cancel mid-transfer after >= 40 files complete
             using var firstRunCts = CancellationTokenSource.CreateLinkedTokenSource(srvCts.Token);

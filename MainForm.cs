@@ -6061,7 +6061,7 @@ public class MainForm : Form
         var cts = new CancellationTokenSource();
         _onDemandRecoveryCts = cts;
         _isRecoveryOperationRunning = true;
-        UpdateActionButtons();
+        SyncActionMenuStates();
         try
         {
             // P2-07: Strict モード時はサーバー変更（削除・リネーム）直前に追加承認ダイアログを表示
@@ -6117,7 +6117,7 @@ public class MainForm : Form
             _isRecoveryOperationRunning = false;
             if (ReferenceEquals(_onDemandRecoveryCts, cts)) _onDemandRecoveryCts = null;
             try { cts.Dispose(); } catch { }
-            if (!IsDisposed) UpdateActionButtons();
+            if (!IsDisposed) SyncActionMenuStates();
         }
     }
 
