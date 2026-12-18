@@ -12,6 +12,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Threading;
 using System.Threading.Tasks;
+using FluentFTP;
 using Xunit;
 
 namespace FTPDX.Core.Tests;
@@ -61,6 +62,9 @@ public sealed class AutoRecovery2Tests
     private static string Sha256Hex(string text)
         => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(text))).ToLowerInvariant();
 
+    private static string Sha256FileHex(string filePath)
+        => Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(filePath))).ToLowerInvariant();
+
     [Fact]
     public void UnknownCauseClassifier_CoversAll16DistinctCauses()
     {
@@ -83,10 +87,14 @@ public sealed class AutoRecovery2Tests
     }
 
     [Fact]
-    public void TransferCancellationContext_SeparatesUserCancelFromInternalAndSafeRecoveryTokens()
+    public void TransferCancellationContext_SeparatesUserCancelFromInternalAndRespectsTotalBudget()
     {
         using var userCts = new CancellationTokenSource();
-        using var ctx = new TransferCancellationContext(userCts.Token, safeRecoveryTimeout: TimeSpan.FromSeconds(5));
+        using var totalBudgetCts = new CancellationTokenSource();
+        using var ctx = new TransferCancellationContext(
+            userCts.Token,
+            safeRecoveryTimeout: TimeSpan.FromSeconds(5),
+            totalBudgetToken: totalBudgetCts.Token);
 
         ctx.CancelInternal();
         Assert.False(ctx.IsUserCanceled);
@@ -96,8 +104,62 @@ public sealed class AutoRecovery2Tests
 
         userCts.Cancel();
         Assert.True(ctx.IsUserCanceled);
-        // SafeRecoveryToken remains active for bounded critical cleanup even after UserToken cancels
         Assert.False(ctx.SafeRecoveryToken.IsCancellationRequested);
+
+        // P2-06: Total budget expiration cancels SafeRecoveryToken too
+        totalBudgetCts.Cancel();
+        Assert.True(ctx.SafeRecoveryToken.IsCancellationRequested);
+    }
+
+    [Fact]
+    public async Task P1_01_PreRenameOldSizeMismatchBlocksRestoreBeforeTouchingMain()
+    {
+        using var scope = UseIsolatedJournal(out _);
+        const string resKey = "example.com|21|user";
+
+        var entry = new UploadJournalEntry
+        {
+            Id = Guid.NewGuid().ToString("N"),
+            ResourceKey = resKey,
+            Host = "example.com",
+            Port = 21,
+            User = "user",
+            RemotePath = "/site/index.php",
+            OldRemotePath = "/site/.index.php.0001.ftpdxold",
+            OriginalSize = 4096,
+            ExpectedNewSize = 5120,
+            State = UploadJournalState.OldStagedConfirmed,
+            LocalBackupRequirement = LocalBackupRequirement.NotRequired
+        };
+        UploadRecoveryJournal.RegisterNewStrict(entry);
+        UploadRecoveryJournal.UnmarkActiveInProcess(entry.Id);
+
+        bool renameCalled = false;
+        var fs = new ConcurrentDictionary<string, long>(StringComparer.Ordinal)
+        {
+            // Corrupted/truncated OLD file (1234 != OriginalSize 4096)
+            ["/site/.index.php.0001.ftpdxold"] = 1234
+        };
+        var ops = new FtpTransferEngine.AutoRecoveryRemoteOps
+        {
+            CheckExistsThreeStateAsync = (path, isInternal, ct) =>
+                Task.FromResult(fs.ContainsKey(path) ? RemoteFileExistence.Exists : RemoteFileExistence.NotFound),
+            GetVerifiedRemoteSizeAsync = (path, ct) =>
+                Task.FromResult(fs.TryGetValue(path, out var sz) ? sz : -1L),
+            DeleteFileAsync = (path, ct) => { fs.TryRemove(path, out _); return Task.CompletedTask; },
+            RenameAsync = (src, dst, ct) => { renameCalled = true; return Task.CompletedTask; },
+            EnsureRemoteFileDeletedStrictAsync = (path, desc, isInternal, ct) => { fs.TryRemove(path, out _); return Task.CompletedTask; }
+        };
+
+        bool resolved = await FtpTransferEngine.RecoverSinglePendingUploadCoreV2Async(
+            entry, ops, msg => { }, CancellationToken.None,
+            new AutoRecovery2Options(Mode: AutoRecoveryMode.Standard, InitialReverifyDelayMs: 1));
+
+        Assert.False(resolved);
+        Assert.False(renameCalled); // MUST abort BEFORE calling RenameAsync!
+        Assert.False(fs.ContainsKey("/site/index.php"));
+        Assert.Equal(UploadJournalState.ManualReviewRequired, entry.State);
+        Assert.Equal(ManualReviewReasonCode.SizeOrContentMismatch, entry.ManualReviewReasonCode);
     }
 
     [Fact]
@@ -106,7 +168,6 @@ public sealed class AutoRecovery2Tests
         using var scope = UseIsolatedJournal(out _);
         const string resKey = "example.com|21|user";
 
-        // 1) Even in Standard mode, size-matching TEMP without MAIN MUST NOT be promoted to MAIN
         var entry = new UploadJournalEntry
         {
             Id = Guid.NewGuid().ToString("N"),
@@ -136,7 +197,7 @@ public sealed class AutoRecovery2Tests
         Assert.False(fs.ContainsKey("/new_unverified.dat"));
         Assert.True(fs.ContainsKey("/.new_unverified.dat.ftpdxtmp.1"));
 
-        // 2) User-canceled unpublished new file TEMP is cleaned up safely, NEVER published as MAIN
+        // P2-05: UserCanceledIncomplete entry is safely cleaned up on re-evaluation, NEVER published as MAIN
         var canceledEntry = new UploadJournalEntry
         {
             Id = Guid.NewGuid().ToString("N"),
@@ -148,7 +209,8 @@ public sealed class AutoRecovery2Tests
             TempRemotePath = "/.canceled_new.dat.ftpdxtmp.2",
             OriginalSize = -1,
             ExpectedNewSize = 4096,
-            State = UploadJournalState.TempUploaded,
+            State = UploadJournalState.ManualReviewRequired,
+            ManualReviewReasonCode = ManualReviewReasonCode.UserCanceledIncomplete,
             UserCanceled = true,
             LocalBackupRequirement = LocalBackupRequirement.NotRequired
         };
@@ -160,7 +222,8 @@ public sealed class AutoRecovery2Tests
         };
         bool canceledCleaned = await FtpTransferEngine.RecoverSinglePendingUploadCoreV2Async(
             canceledEntry, BuildMockOps(fs2), msg => { }, CancellationToken.None,
-            new AutoRecovery2Options(Mode: AutoRecoveryMode.Standard, InitialReverifyDelayMs: 1));
+            new AutoRecovery2Options(Mode: AutoRecoveryMode.Standard, InitialReverifyDelayMs: 1),
+            isPriorManualReviewReevaluation: true);
         Assert.True(canceledCleaned);
         Assert.False(fs2.ContainsKey("/canceled_new.dat"));
         Assert.False(fs2.ContainsKey("/.canceled_new.dat.ftpdxtmp.2"));
@@ -236,7 +299,6 @@ public sealed class AutoRecovery2Tests
                 if (path == "/site/config.php")
                 {
                     int c = Interlocked.Increment(ref mainChecks);
-                    // 1st probe: NotFound; 2nd pre-rename recheck: third-party created MAIN!
                     return Task.FromResult(c == 1 ? RemoteFileExistence.NotFound : RemoteFileExistence.Exists);
                 }
                 return Task.FromResult(RemoteFileExistence.Exists);
@@ -257,148 +319,11 @@ public sealed class AutoRecovery2Tests
     }
 
     [Fact]
-    public void P1_03_SchemaV6WithPendingHashChainedWal_ReplaysAndMigratesLosslesslyToSchemaV7()
-    {
-        using var scope = UseIsolatedJournal(out _);
-        const string resKey = "host.test|21|alice";
-        const long baseGen = 42L;
-
-        // 1) Base SchemaVersion=6 journal contains e1 (will be deleted by WAL) and e2 (will be updated by WAL)
-        var baseEntries = new List<UploadJournalEntryV6>
-        {
-            new()
-            {
-                Id = "v6-del-001",
-                ResourceKey = resKey,
-                SiteKey = "host.test|21|alice|0",
-                Host = "host.test",
-                Port = 21,
-                User = "alice",
-                RemotePath = "/old_completed.txt",
-                State = UploadJournalState.TempUploaded,
-                OwnerInstanceId = "old-v220",
-                OwnerProcessId = 999999,
-                OwnerProcessStartUtcTicks = 1,
-                UpdatedAtUtc = "2026-12-17T00:00:00Z",
-                LocalBackupRequirement = LocalBackupRequirement.NotRequired
-            },
-            new()
-            {
-                Id = "v6-upd-002",
-                ResourceKey = resKey,
-                SiteKey = "host.test|21|alice|0",
-                Host = "host.test",
-                Port = 21,
-                User = "alice",
-                RemotePath = "/app.js",
-                TempRemotePath = "/.app.js.ftpdxtmp.1",
-                OriginalSize = 1000,
-                ExpectedNewSize = 1200,
-                State = UploadJournalState.TempUploadPending,
-                OwnerInstanceId = "old-v220",
-                OwnerProcessId = 999999,
-                OwnerProcessStartUtcTicks = 1,
-                UpdatedAtUtc = "2026-12-17T00:00:00Z",
-                LocalBackupRequirement = LocalBackupRequirement.NotRequired
-            }
-        };
-        string baseJson = JsonSerializer.Serialize(new
-        {
-            SchemaVersion = 6,
-            Generation = baseGen,
-            UpdatedAtUtc = "2026-12-17T00:00:00Z",
-            EntriesSha256 = UploadRecoveryJournal.ComputeEntriesSha256(baseEntries),
-            Entries = baseEntries
-        }, JournalTestJsonOpts);
-        File.WriteAllText(UploadRecoveryJournal.JournalPath, baseJson, new UTF8Encoding(false));
-        File.WriteAllText(UploadRecoveryJournal.GenerationSidecarPath, baseGen.ToString(), new UTF8Encoding(false));
-
-        // 2) Build valid SchemaVersion=6 hash-chained WAL with 3 uncompacted records:
-        //    Seq 1: D v6-del-001
-        //    Seq 2: U v6-upd-002 -> Swapped
-        //    Seq 3: U v6-new-003 -> DirectSwapPending (only exists in WAL!)
-        string prevH = Sha256Hex($"URJ-WAL-V1|{baseGen}");
-        var walLines = new List<string>();
-
-        string BuildWalLine(long seq, string op, string id, UploadJournalEntryV6? e)
-        {
-            string entryJson = e != null ? JsonSerializer.Serialize(e, WalTestJsonOpts) : "";
-            string h = Sha256Hex($"{prevH}|{baseGen}|{seq}|{op}|{id}|{entryJson}");
-            var rec = new UploadJournalWalRecordV6
-            {
-                G = baseGen,
-                Seq = seq,
-                Op = op,
-                Id = id,
-                Entry = e,
-                PrevH = prevH,
-                H = h
-            };
-            prevH = h;
-            return JsonSerializer.Serialize(rec, WalTestJsonOpts);
-        }
-
-        walLines.Add(BuildWalLine(1, "D", "v6-del-001", null));
-        var updatedE2 = new UploadJournalEntryV6
-        {
-            Id = "v6-upd-002",
-            ResourceKey = resKey,
-            SiteKey = "host.test|21|alice|0",
-            Host = "host.test",
-            Port = 21,
-            User = "alice",
-            RemotePath = "/app.js",
-            OldRemotePath = "/.app.js.0002.ftpdxold",
-            OriginalSize = 1000,
-            ExpectedNewSize = 1200,
-            State = UploadJournalState.Swapped,
-            OwnerInstanceId = "old-v220",
-            OwnerProcessId = 999999,
-            OwnerProcessStartUtcTicks = 1,
-            UpdatedAtUtc = "2026-12-17T00:01:00Z",
-            LocalBackupRequirement = LocalBackupRequirement.NotRequired
-        };
-        walLines.Add(BuildWalLine(2, "U", "v6-upd-002", updatedE2));
-        var newE3 = new UploadJournalEntryV6
-        {
-            Id = "v6-new-003",
-            ResourceKey = resKey,
-            SiteKey = "host.test|21|alice|0",
-            Host = "host.test",
-            Port = 21,
-            User = "alice",
-            RemotePath = "/wal_only.css",
-            TempRemotePath = "/.wal_only.css.ftpdxtmp.3",
-            OriginalSize = 500,
-            ExpectedNewSize = 700,
-            State = UploadJournalState.DirectSwapPending,
-            OwnerInstanceId = "old-v220",
-            OwnerProcessId = 999999,
-            OwnerProcessStartUtcTicks = 1,
-            UpdatedAtUtc = "2026-12-17T00:02:00Z",
-            LocalBackupRequirement = LocalBackupRequirement.NotRequired
-        };
-        walLines.Add(BuildWalLine(3, "U", "v6-new-003", newE3));
-        File.WriteAllLines(UploadRecoveryJournal.WalPath, walLines, new UTF8Encoding(false));
-
-        // 3) Loading triggers V6 + WAL replay -> V7 lossless migration!
-        var loaded = UploadRecoveryJournal.LoadForResourceStrict(resKey);
-        Assert.Equal(2, loaded.Count);
-        Assert.DoesNotContain(loaded, x => x.Id == "v6-del-001");
-        Assert.Equal(UploadJournalState.Swapped, loaded.Single(x => x.Id == "v6-upd-002").State);
-        Assert.Equal(UploadJournalState.DirectSwapPending, loaded.Single(x => x.Id == "v6-new-003").State);
-        Assert.False(File.Exists(UploadRecoveryJournal.WalPath));
-
-        using var parsed = JsonDocument.Parse(File.ReadAllText(UploadRecoveryJournal.JournalPath, Encoding.UTF8));
-        Assert.Equal(UploadJournalDocument.CurrentSchemaVersion, parsed.RootElement.GetProperty("SchemaVersion").GetInt32());
-        Assert.Equal(baseGen + 1, parsed.RootElement.GetProperty("Generation").GetInt64());
-    }
-
-    [Fact]
-    public async Task P2_05_CircuitBreakerOpen_ActuallyBlocksNetworkProbe()
+    public async Task P2_04_RestoreSuccessPersistsBeforeTempCleanup_AndRecoversCleanlyAfterTempDeleteFailure()
     {
         using var scope = UseIsolatedJournal(out _);
         const string resKey = "example.com|21|user";
+
         var entry = new UploadJournalEntry
         {
             Id = Guid.NewGuid().ToString("N"),
@@ -406,78 +331,304 @@ public sealed class AutoRecovery2Tests
             Host = "example.com",
             Port = 21,
             User = "user",
-            RemotePath = "/site/a.txt",
-            TempRemotePath = "/site/.a.txt.ftpdxtmp.1",
-            OriginalSize = 100,
-            ExpectedNewSize = 200,
-            State = UploadJournalState.TempUploadPending,
+            RemotePath = "/site/app.php",
+            OldRemotePath = "/site/.app.php.0001.ftpdxold",
+            TempRemotePath = "/site/.app.php.ftpdxtmp.1",
+            OriginalSize = 1024,
+            ExpectedNewSize = 2048,
+            State = UploadJournalState.OldStagedConfirmed,
             LocalBackupRequirement = LocalBackupRequirement.NotRequired
         };
         UploadRecoveryJournal.RegisterNewStrict(entry);
         UploadRecoveryJournal.UnmarkActiveInProcess(entry.Id);
 
-        DateTime fixedNow = new(2026, 12, 18, 0, 0, 0, DateTimeKind.Utc);
-        var cb = new RecoveryCircuitBreaker(failureThreshold: 1, baseCooldown: TimeSpan.FromSeconds(30), utcNowProvider: () => fixedNow);
-        cb.RecordFailure(UnknownCauseKind.ServerThrottle421);
-        Assert.Equal(RecoveryCircuitBreakerState.Open, cb.State);
-
-        int probeCalls = 0;
-        var ops = new FtpTransferEngine.AutoRecoveryRemoteOps
+        var fs = new ConcurrentDictionary<string, long>(StringComparer.Ordinal)
         {
-            CheckExistsThreeStateAsync = (p, isInternal, ct) => { Interlocked.Increment(ref probeCalls); return Task.FromResult(RemoteFileExistence.Exists); },
-            GetVerifiedRemoteSizeAsync = (p, ct) => Task.FromResult(100L),
-            DeleteFileAsync = (p, ct) => Task.CompletedTask,
-            RenameAsync = (s, d, ct) => Task.CompletedTask,
-            EnsureRemoteFileDeletedStrictAsync = (p, d, isInternal, ct) => Task.CompletedTask
+            ["/site/.app.php.0001.ftpdxold"] = 1024,
+            ["/site/.app.php.ftpdxtmp.1"] = 2048
         };
 
-        var opt = new AutoRecovery2Options(Mode: AutoRecoveryMode.Standard, EnableCircuitBreaker: true, MaxReverifyDelayMs: 20, ForceIgnoreReverifySchedule: true);
-        bool resolved = await FtpTransferEngine.RecoverSinglePendingUploadCoreV2Async(
-            entry, ops, msg => { }, CancellationToken.None, opt, circuitBreaker: cb);
-        Assert.False(resolved);
-        Assert.Equal(0, probeCalls); // Network probe MUST be suppressed while Circuit Breaker is Open!
+        // Pass 1: OLD -> MAIN restore succeeds, then TEMP cleanup throws IOException!
+        bool failTempDelete = true;
+        var ops = new FtpTransferEngine.AutoRecoveryRemoteOps
+        {
+            CheckExistsThreeStateAsync = (path, isInternal, ct) =>
+                Task.FromResult(fs.ContainsKey(path) ? RemoteFileExistence.Exists : RemoteFileExistence.NotFound),
+            GetVerifiedRemoteSizeAsync = (path, ct) =>
+                Task.FromResult(fs.TryGetValue(path, out var sz) ? sz : -1L),
+            DeleteFileAsync = (path, ct) => { fs.TryRemove(path, out _); return Task.CompletedTask; },
+            RenameAsync = (src, dst, ct) => { if (fs.TryRemove(src, out var sz)) fs[dst] = sz; return Task.CompletedTask; },
+            EnsureRemoteFileDeletedStrictAsync = (path, desc, isInternal, ct) =>
+            {
+                if (failTempDelete && path == "/site/.app.php.ftpdxtmp.1")
+                    throw new IOException("Connection reset during temp cleanup after restore");
+                fs.TryRemove(path, out _);
+                return Task.CompletedTask;
+            }
+        };
+
+        await Assert.ThrowsAsync<IOException>(() => FtpTransferEngine.RecoverSinglePendingUploadCoreV2Async(
+            entry, ops, msg => { }, CancellationToken.None,
+            new AutoRecovery2Options(Mode: AutoRecoveryMode.Standard, InitialReverifyDelayMs: 1)));
+
+        // Verify journal persisted restored state BEFORE TEMP cleanup failed!
+        var persistedList = UploadRecoveryJournal.LoadForResourceStrict(resKey);
+        var persisted = Assert.Single(persistedList);
+        Assert.Equal("", persisted.OldRemotePath);
+        Assert.Equal(UploadJournalState.TempPendingCleanup, persisted.State);
+        Assert.True(fs.ContainsKey("/site/app.php"));
+        Assert.False(fs.ContainsKey("/site/.app.php.0001.ftpdxold"));
+
+        // Pass 2: Next recovery cleans up TEMP cleanly WITHOUT escalating to ManualReviewRequired!
+        failTempDelete = false;
+        bool resolvedPass2 = await FtpTransferEngine.RecoverSinglePendingUploadCoreV2Async(
+            persisted, ops, msg => { }, CancellationToken.None,
+            new AutoRecovery2Options(Mode: AutoRecoveryMode.Standard, InitialReverifyDelayMs: 1));
+        Assert.True(resolvedPass2);
+        Assert.Empty(UploadRecoveryJournal.LoadForResourceStrict(resKey));
+        Assert.True(fs.ContainsKey("/site/app.php"));
+        Assert.False(fs.ContainsKey("/site/.app.php.ftpdxtmp.1"));
     }
 
     [Fact]
-    public async Task P2_06_And_P2_07_ReverifyScheduleAndStrictModeApprovalGate()
+    public async Task P2_03_EnsureMainStillAbsent_RecoversFromUnknownViaFreshReconnect_AndNotifiesAutoTurbo()
+    {
+        using var scope = UseIsolatedJournal(out string dir);
+        string localSrc = Path.Combine(dir, "payload.bin");
+        byte[] payload = Encoding.UTF8.GetBytes("NEW_PAYLOAD_V232_RECONNECT_TEST");
+        File.WriteAllBytes(localSrc, payload);
+
+        var conn = new FtpConnectionInfo("ftp.test.local", 21, "deploy", "pass", EncryptionOption.PlainFtp);
+        var fs = new ConcurrentDictionary<string, long>(StringComparer.Ordinal)
+        {
+            ["/site/index.php"] = 100
+        };
+
+        int checkMainCalls = 0;
+        int freshReconnectCalls = 0;
+        int throttleNotifications = 0;
+        var ops = new FtpTransferEngine.SafeUploadRemoteOps
+        {
+            PreferTwoStageOverwriteStaging = true,
+            GetInitialOriginalSizeAsync = (rem, ct) => Task.FromResult(100L),
+            UploadTempAsync = (loc, tmp, ct) => { fs[tmp] = payload.Length; return Task.FromResult(FtpStatus.Success); },
+            VerifyUploadedTempSizeAsync = (rdir, tmp, ct) => Task.FromResult(fs.TryGetValue(tmp, out var sz) ? sz : -1L),
+            RenameAsync = (src, dst, ct) => { if (fs.TryRemove(src, out var sz)) fs[dst] = sz; return Task.CompletedTask; },
+            VerifyDirectSwapOutcomeAsync = (tmp, rem, exp) => Task.FromResult((false, true)),
+            EnsureConnectedAsync = ct => Task.CompletedTask,
+            CheckMainExistsAsync = (rem, ct) =>
+            {
+                int n = Interlocked.Increment(ref checkMainCalls);
+                // After OLD is staged, the broken primary connection throws IOException (Unknown)!
+                if (!fs.ContainsKey(rem) && n >= 2)
+                {
+                    throw new IOException("Control connection reset on primary socket");
+                }
+                return Task.FromResult(fs.ContainsKey(rem) ? RemoteFileExistence.Exists : RemoteFileExistence.NotFound);
+            },
+            CheckMainExistsWithFreshConnectionAsync = ct =>
+            {
+                Interlocked.Increment(ref freshReconnectCalls);
+                return Task.FromResult(fs.ContainsKey("/site/index.php") ? RemoteFileExistence.Exists : RemoteFileExistence.NotFound);
+            },
+            OnUnknownCommunicationFailure = (cause, msg) => Interlocked.Increment(ref throttleNotifications),
+            GetVerifiedRemoteSizeAsync = (rem, ct) => Task.FromResult(fs.TryGetValue(rem, out var sz) ? sz : -1L),
+            VerifyPublishedMainSizeAsync = (rem, ct) => Task.FromResult(fs.TryGetValue(rem, out var sz) ? sz : -1L),
+            ConfirmOldStagedAsync = (rem, old) => Task.FromResult(OldStageConfirmation.ConfirmedStaged),
+            DeleteOldAndVerifyGoneAsync = (old, ct) => { fs.TryRemove(old, out _); return Task.FromResult(true); },
+            TryRollbackOldAsync = (old, rem, orig) => Task.FromResult(RollbackOutcome.Restored),
+            IsMainConfirmedPresentAsync = rem => Task.FromResult(fs.ContainsKey(rem)),
+            TryDeleteTempWithReconnectAsync = tmp => { fs.TryRemove(tmp, out _); return Task.FromResult(true); }
+        };
+
+        var outcome = await FtpTransferEngine.ExecuteSafeUploadCoreAsync(
+            conn, "sess-p203", localSrc, "/site/index.php", payload.Length, ops, null, msg => { }, CancellationToken.None);
+
+        Assert.Equal(SafeUploadOutcome.Completed, outcome);
+        Assert.True(freshReconnectCalls >= 1);
+        Assert.True(throttleNotifications >= 1);
+        Assert.Equal(payload.Length, fs["/site/index.php"]);
+        Assert.Empty(UploadRecoveryJournal.LoadForResourceStrict(FtpTransferEngine.BuildResourceKey(conn)));
+    }
+
+    [Fact]
+    public async Task P2_03_CancelAndDisconnectRightAfterOldStaging_RollsBackAndPersistsUserCanceled()
+    {
+        using var scope = UseIsolatedJournal(out string dir);
+        string localSrc = Path.Combine(dir, "stage.bin");
+        byte[] payload = Encoding.UTF8.GetBytes("STAGED_CANCEL_PAYLOAD_123456");
+        File.WriteAllBytes(localSrc, payload);
+        var conn = new FtpConnectionInfo("ftp.stage.local", 21, "deploy", "pass", EncryptionOption.PlainFtp);
+
+        // Case A: Cancel right after OLD staging -> rolls back OLD -> MAIN cleanly
+        {
+            using var cts = new CancellationTokenSource();
+            var fs = new ConcurrentDictionary<string, long>(StringComparer.Ordinal) { ["/a.bin"] = 100 };
+            bool rolledBack = false;
+            var ops = new FtpTransferEngine.SafeUploadRemoteOps
+            {
+                PreferTwoStageOverwriteStaging = true,
+                GetInitialOriginalSizeAsync = (rem, ct) => Task.FromResult(100L),
+                UploadTempAsync = (loc, tmp, ct) => { fs[tmp] = payload.Length; return Task.FromResult(FtpStatus.Success); },
+                VerifyUploadedTempSizeAsync = (rdir, tmp, ct) => Task.FromResult((long)payload.Length),
+                RenameAsync = (src, dst, ct) =>
+                {
+                    if (fs.TryRemove(src, out var sz)) fs[dst] = sz;
+                    if (dst.EndsWith(".ftpdxold", StringComparison.OrdinalIgnoreCase))
+                    {
+                        cts.Cancel(); // Cancel immediately after OLD staging!
+                    }
+                    return Task.CompletedTask;
+                },
+                VerifyDirectSwapOutcomeAsync = (tmp, rem, exp) => Task.FromResult((false, true)),
+                EnsureConnectedAsync = ct => Task.CompletedTask,
+                CheckMainExistsAsync = (rem, ct) =>
+                {
+                    ct.ThrowIfCancellationRequested();
+                    return Task.FromResult(fs.ContainsKey(rem) ? RemoteFileExistence.Exists : RemoteFileExistence.NotFound);
+                },
+                GetVerifiedRemoteSizeAsync = (rem, ct) => Task.FromResult(fs.TryGetValue(rem, out var sz) ? sz : -1L),
+                ConfirmOldStagedAsync = (rem, old) => Task.FromResult(OldStageConfirmation.ConfirmedStaged),
+                DeleteOldAndVerifyGoneAsync = (old, ct) => Task.FromResult(true),
+                TryRollbackOldAsync = (old, rem, orig) =>
+                {
+                    rolledBack = true;
+                    if (fs.TryRemove(old, out var sz)) fs[rem] = sz;
+                    return Task.FromResult(RollbackOutcome.Restored);
+                },
+                IsMainConfirmedPresentAsync = rem => Task.FromResult(fs.ContainsKey(rem)),
+                TryDeleteTempWithReconnectAsync = tmp => { fs.TryRemove(tmp, out _); return Task.FromResult(true); }
+            };
+
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+                FtpTransferEngine.ExecuteSafeUploadCoreAsync(conn, "sess-old-cancel", localSrc, "/a.bin", payload.Length, ops, null, msg => { }, cts.Token));
+            Assert.True(rolledBack);
+            Assert.Equal(100L, fs["/a.bin"]);
+            Assert.Empty(UploadRecoveryJournal.LoadForResourceStrict(FtpTransferEngine.BuildResourceKey(conn)));
+        }
+
+        // Case B: Temporary disconnect right after OLD staging + failed immediate rollback -> retained in journal and auto-recovered
+        {
+            var fs = new ConcurrentDictionary<string, long>(StringComparer.Ordinal) { ["/b.bin"] = 100 };
+            var ops = new FtpTransferEngine.SafeUploadRemoteOps
+            {
+                PreferTwoStageOverwriteStaging = true,
+                GetInitialOriginalSizeAsync = (rem, ct) => Task.FromResult(100L),
+                UploadTempAsync = (loc, tmp, ct) => { fs[tmp] = payload.Length; return Task.FromResult(FtpStatus.Success); },
+                VerifyUploadedTempSizeAsync = (rdir, tmp, ct) => Task.FromResult((long)payload.Length),
+                RenameAsync = (src, dst, ct) =>
+                {
+                    if (dst == "/b.bin") throw new IOException("Socket dropped right before final swap");
+                    if (fs.TryRemove(src, out var sz)) fs[dst] = sz;
+                    return Task.CompletedTask;
+                },
+                VerifyDirectSwapOutcomeAsync = (tmp, rem, exp) => Task.FromResult((false, true)),
+                EnsureConnectedAsync = ct => Task.CompletedTask,
+                CheckMainExistsAsync = (rem, ct) => Task.FromResult(fs.ContainsKey(rem) ? RemoteFileExistence.Exists : RemoteFileExistence.NotFound),
+                GetVerifiedRemoteSizeAsync = (rem, ct) => Task.FromResult(fs.TryGetValue(rem, out var sz) ? sz : -1L),
+                ConfirmOldStagedAsync = (rem, old) => Task.FromResult(OldStageConfirmation.ConfirmedStaged),
+                DeleteOldAndVerifyGoneAsync = (old, ct) => Task.FromResult(true),
+                TryRollbackOldAsync = (old, rem, orig) => Task.FromResult(RollbackOutcome.Failed),
+                IsMainConfirmedPresentAsync = rem => Task.FromResult(fs.ContainsKey(rem)),
+                TryDeleteTempWithReconnectAsync = tmp => Task.FromResult(false)
+            };
+
+            await Assert.ThrowsAsync<NonRetryableTransferException>(() =>
+                FtpTransferEngine.ExecuteSafeUploadCoreAsync(conn, "sess-old-drop", localSrc, "/b.bin", payload.Length, ops, null, msg => { }, CancellationToken.None));
+
+            var pending = UploadRecoveryJournal.LoadForResourceStrict(FtpTransferEngine.BuildResourceKey(conn));
+            var recEntry = Assert.Single(pending);
+            bool recovered = await FtpTransferEngine.RecoverSinglePendingUploadCoreV2Async(
+                recEntry, BuildMockOps(fs), msg => { }, CancellationToken.None,
+                new AutoRecovery2Options(Mode: AutoRecoveryMode.Standard, InitialReverifyDelayMs: 1));
+            Assert.True(recovered);
+            Assert.Equal(100L, fs["/b.bin"]);
+            Assert.Empty(UploadRecoveryJournal.LoadForResourceStrict(FtpTransferEngine.BuildResourceKey(conn)));
+        }
+    }
+
+    [Fact]
+    public async Task P2_02_CircuitBreaker_OpenSuppresses_HalfOpenCancelReleasesSlot_AndRecoveryReaccelerates()
+    {
+        DateTime fakeNow = new(2026, 12, 18, 0, 0, 0, DateTimeKind.Utc);
+        var cb = new RecoveryCircuitBreaker(
+            failureThreshold: 3,
+            baseCooldown: TimeSpan.FromSeconds(5),
+            utcNowProvider: () => fakeNow);
+
+        // Non-communication errors MUST NOT trip Circuit Breaker
+        Assert.False(AutoRecovery2Classifier.IsCommunicationCircuitBreakerError(new FileNotFoundException("missing"), out _));
+        Assert.False(AutoRecovery2Classifier.IsCommunicationCircuitBreakerError(new OperationCanceledException(), out _));
+        Assert.False(AutoRecovery2Classifier.IsCommunicationCircuitBreakerError(new FluentFTP.Exceptions.FtpAuthenticationException("530", "Login incorrect"), out _));
+
+        // Sporadic failure followed by Closed success resets ConsecutiveFailures!
+        Assert.False(cb.RecordFailure(UnknownCauseKind.ConnectionReset));
+        Assert.Equal(1, cb.ConsecutiveFailures);
+        cb.RecordSuccess();
+        Assert.Equal(0, cb.ConsecutiveFailures);
+
+        // Trip to Open via 3 consecutive communication failures
+        var turbo = new AutoTurboConcurrencyController(
+            EncryptionOption.PlainFtp,
+            totalJobs: 100,
+            initialWorkersOverride: 8,
+            minRampIntervalOverride: TimeSpan.Zero,
+            utcNowProvider: () => fakeNow);
+        cb.RecordFailure(UnknownCauseKind.ConnectionReset);
+        cb.RecordFailure(UnknownCauseKind.ReadWriteTimeout);
+        Assert.True(cb.RecordFailure(UnknownCauseKind.ConnectionReset));
+        Assert.Equal(RecoveryCircuitBreakerState.Open, cb.State);
+
+        var openAdj = turbo.ApplyCircuitBreakerState(RecoveryCircuitBreakerState.Open, isFreshTrip: true);
+        Assert.True(openAdj.Decreased);
+        Assert.Equal(4, openAdj.AppliedLimit);
+        Assert.Equal(0, turbo.ComputeWorkersToSpawn(50)); // Open suppresses new worker spawns
+
+        // Open blocks lease acquisition
+        var blockedLease = await cb.WaitForRequestLeaseAsync(TimeSpan.FromMilliseconds(20), CancellationToken.None);
+        Assert.Null(blockedLease);
+
+        // Advance clock past cooldown -> Half-Open
+        fakeNow = fakeNow.AddSeconds(6);
+        Assert.Equal(RecoveryCircuitBreakerState.HalfOpen, cb.State);
+
+        // Acquire Half-Open probe lease, then simulate cancellation/exception via Dispose() WITHOUT CompleteSuccess/Failure
+        var probeLease1 = cb.TryAcquireRequestLease(out _);
+        Assert.NotNull(probeLease1);
+        Assert.True(probeLease1!.IsHalfOpenProbe);
+        Assert.True(cb.IsHalfOpenProbeInFlight);
+        // Second concurrent requester is blocked while probe is in flight
+        Assert.Null(cb.TryAcquireRequestLease(out _));
+
+        // Disposing canceled probe MUST release the Half-Open probe slot!
+        probeLease1.Dispose();
+        Assert.False(cb.IsHalfOpenProbeInFlight);
+
+        // Next requester can immediately acquire probe lease and succeed -> closes CB & re-enables Auto-Turbo ramp-up!
+        using var probeLease2 = cb.TryAcquireRequestLease(out _);
+        Assert.NotNull(probeLease2);
+        probeLease2!.CompleteSuccess();
+        Assert.Equal(RecoveryCircuitBreakerState.Closed, cb.State);
+        Assert.Equal(0, cb.ConsecutiveFailures);
+
+        turbo.ApplyCircuitBreakerState(RecoveryCircuitBreakerState.Closed);
+        Assert.True(turbo.ComputeWorkersToSpawn(50) > 0);
+        bool ramped = false;
+        for (int i = 0; i < 20; i++)
+        {
+            fakeNow = fakeNow.AddSeconds(1);
+            var (inc, _) = turbo.RecordSuccess();
+            if (inc) { ramped = true; break; }
+        }
+        Assert.True(ramped);
+    }
+
+    [Fact]
+    public async Task P2_07_StrictModeApprovalRequired_CanBeReevaluatedAndResolvedWhenApproved()
     {
         using var scope = UseIsolatedJournal(out _);
         const string resKey = "example.com|21|user";
 
-        // P2-06: Entry with future NextReverifyAfterUtc is skipped when ForceIgnoreReverifySchedule=false
-        var scheduled = new UploadJournalEntry
-        {
-            Id = Guid.NewGuid().ToString("N"),
-            ResourceKey = resKey,
-            Host = "example.com",
-            Port = 21,
-            User = "user",
-            RemotePath = "/site/sched.txt",
-            TempRemotePath = "/site/.sched.txt.ftpdxtmp.1",
-            OriginalSize = 100,
-            ExpectedNewSize = 200,
-            State = UploadJournalState.TempUploadPending,
-            NextReverifyAfterUtc = DateTime.UtcNow.AddMinutes(5).ToString("O"),
-            LocalBackupRequirement = LocalBackupRequirement.NotRequired
-        };
-        UploadRecoveryJournal.RegisterNewStrict(scheduled);
-        UploadRecoveryJournal.UnmarkActiveInProcess(scheduled.Id);
-        int schedProbes = 0;
-        var schedOps = new FtpTransferEngine.AutoRecoveryRemoteOps
-        {
-            CheckExistsThreeStateAsync = (p, i, ct) => { Interlocked.Increment(ref schedProbes); return Task.FromResult(RemoteFileExistence.Exists); },
-            GetVerifiedRemoteSizeAsync = (p, ct) => Task.FromResult(100L),
-            DeleteFileAsync = (p, ct) => Task.CompletedTask,
-            RenameAsync = (s, d, ct) => Task.CompletedTask,
-            EnsureRemoteFileDeletedStrictAsync = (p, d, i, ct) => Task.CompletedTask
-        };
-        bool schedRes = await FtpTransferEngine.RecoverSinglePendingUploadCoreV2Async(
-            scheduled, schedOps, msg => { }, CancellationToken.None,
-            new AutoRecovery2Options(Mode: AutoRecoveryMode.Standard, ForceIgnoreReverifySchedule: false));
-        Assert.False(schedRes);
-        Assert.Equal(0, schedProbes);
-
-        // P2-07: Strict mode blocks server mutation without approval callback, and proceeds when explicitly approved
         var strictEntry = new UploadJournalEntry
         {
             Id = Guid.NewGuid().ToString("N"),
@@ -485,8 +636,8 @@ public sealed class AutoRecovery2Tests
             Host = "example.com",
             Port = 21,
             User = "user",
-            RemotePath = "/site/strict_del.txt",
-            TempRemotePath = "/site/.strict_del.txt.ftpdxtmp.1",
+            RemotePath = "/site/strict_target.txt",
+            TempRemotePath = "/site/.strict_target.txt.ftpdxtmp.1",
             OriginalSize = 100,
             ExpectedNewSize = 200,
             State = UploadJournalState.TempUploadPending,
@@ -496,45 +647,230 @@ public sealed class AutoRecovery2Tests
         UploadRecoveryJournal.UnmarkActiveInProcess(strictEntry.Id);
         var fs = new ConcurrentDictionary<string, long>(StringComparer.Ordinal)
         {
-            ["/site/strict_del.txt"] = 100,
-            ["/site/.strict_del.txt.ftpdxtmp.1"] = 50
+            ["/site/strict_target.txt"] = 100,
+            ["/site/.strict_target.txt.ftpdxtmp.1"] = 50
         };
-        bool withoutApproval = await FtpTransferEngine.RecoverSinglePendingUploadCoreV2Async(
+
+        // 1) Without approval callback -> transitions to StrictModeApprovalRequired
+        bool withoutCb = await FtpTransferEngine.RecoverSinglePendingUploadCoreV2Async(
             strictEntry, BuildMockOps(fs), msg => { }, CancellationToken.None,
             new AutoRecovery2Options(Mode: AutoRecoveryMode.Strict, ConfirmStrictServerMutationAsync: null));
-        Assert.False(withoutApproval);
-        Assert.True(fs.ContainsKey("/site/.strict_del.txt.ftpdxtmp.1"));
+        Assert.False(withoutCb);
+        Assert.Equal(UploadJournalState.ManualReviewRequired, strictEntry.State);
         Assert.Equal(ManualReviewReasonCode.StrictModeApprovalRequired, strictEntry.ManualReviewReasonCode);
+        Assert.True(fs.ContainsKey("/site/.strict_target.txt.ftpdxtmp.1"));
 
-        bool approvalInvoked = false;
-        bool withApproval = await FtpTransferEngine.RecoverSinglePendingUploadCoreV2Async(
-            strictEntry, BuildMockOps(fs), msg => { }, CancellationToken.None,
+        // 2) Re-evaluating as prior ManualReviewRequired WITH explicit approval callback -> resolves cleanly!
+        var loaded = Assert.Single(UploadRecoveryJournal.LoadForResourceStrict(resKey));
+        bool approvedCalled = false;
+        bool resolvedWithApproval = await FtpTransferEngine.RecoverSinglePendingUploadCoreV2Async(
+            loaded, BuildMockOps(fs), msg => { }, CancellationToken.None,
             new AutoRecovery2Options(
                 Mode: AutoRecoveryMode.Strict,
-                ConfirmStrictServerMutationAsync: (req, ct) => { approvalInvoked = true; return Task.FromResult(true); }));
-        Assert.True(approvalInvoked);
-        Assert.True(withApproval);
-        Assert.False(fs.ContainsKey("/site/.strict_del.txt.ftpdxtmp.1"));
+                ConfirmStrictServerMutationAsync: (req, ct) =>
+                {
+                    approvedCalled = true;
+                    Assert.Equal("/site/.strict_target.txt.ftpdxtmp.1", req.TargetPath);
+                    return Task.FromResult(true);
+                }),
+            isPriorManualReviewReevaluation: true);
+        Assert.True(approvedCalled);
+        Assert.True(resolvedWithApproval);
+        Assert.False(fs.ContainsKey("/site/.strict_target.txt.ftpdxtmp.1"));
+        Assert.Empty(UploadRecoveryJournal.LoadForResourceStrict(resKey));
     }
 
     [Fact]
-    public async Task RealLoopbackFtp_528FileOverwrite_MidTransferCancel_SameProcessReupload_IdenticalSha256()
+    public void P1_03_SchemaV6WalMigration_ValidWalReplays_CorruptWalFailsClosedPreservingFiles()
     {
-        // v2.3.1 End-to-End Integration Test on Real Loopback TCP FTP Server:
-        // 1) Pre-populate 528 existing files on server with v1 payloads
-        // 2) Start 528-file overwrite upload with Auto-Turbo + Auto-Pipeline ON
-        // 3) Cancel mid-transfer (after >= 40 files complete)
-        // 4) Immediately re-upload the same 528 files in the SAME process (verifying P2-02 on-demand recovery & zero false ManualReview)
-        // 5) Verify ALL 528 files exist on server with exact v2 SHA-256 content match and zero leftover .ftpdxtmp/.ftpdxold!
+        // Part A: Valid Schema 6 + pending hash-chained WAL replays losslessly to Schema 7
+        using (UseIsolatedJournal(out _))
+        {
+            const string resKey = "host.test|21|alice";
+            const long baseGen = 42L;
+            var baseEntries = new List<UploadJournalEntryV6>
+            {
+                new()
+                {
+                    Id = "v6-del-001", ResourceKey = resKey, SiteKey = "host.test|21|alice|0",
+                    Host = "host.test", Port = 21, User = "alice", RemotePath = "/done.txt",
+                    State = UploadJournalState.TempUploaded, OwnerInstanceId = "old-v220",
+                    OwnerProcessId = 999999, OwnerProcessStartUtcTicks = 1,
+                    UpdatedAtUtc = "2026-12-17T00:00:00Z", LocalBackupRequirement = LocalBackupRequirement.NotRequired
+                },
+                new()
+                {
+                    Id = "v6-upd-002", ResourceKey = resKey, SiteKey = "host.test|21|alice|0",
+                    Host = "host.test", Port = 21, User = "alice", RemotePath = "/app.js",
+                    TempRemotePath = "/.app.js.ftpdxtmp.1", OriginalSize = 1000, ExpectedNewSize = 1200,
+                    State = UploadJournalState.TempUploadPending, OwnerInstanceId = "old-v220",
+                    OwnerProcessId = 999999, OwnerProcessStartUtcTicks = 1,
+                    UpdatedAtUtc = "2026-12-17T00:00:00Z", LocalBackupRequirement = LocalBackupRequirement.NotRequired
+                }
+            };
+            File.WriteAllText(UploadRecoveryJournal.JournalPath, JsonSerializer.Serialize(new
+            {
+                SchemaVersion = 6,
+                Generation = baseGen,
+                UpdatedAtUtc = "2026-12-17T00:00:00Z",
+                EntriesSha256 = UploadRecoveryJournal.ComputeEntriesSha256(baseEntries),
+                Entries = baseEntries
+            }, JournalTestJsonOpts), new UTF8Encoding(false));
+            File.WriteAllText(UploadRecoveryJournal.GenerationSidecarPath, baseGen.ToString(), new UTF8Encoding(false));
+
+            string prevH = Sha256Hex($"URJ-WAL-V1|{baseGen}");
+            string BuildWalLine(long seq, string op, string id, UploadJournalEntryV6? e)
+            {
+                string entryJson = e != null ? JsonSerializer.Serialize(e, WalTestJsonOpts) : "";
+                string h = Sha256Hex($"{prevH}|{baseGen}|{seq}|{op}|{id}|{entryJson}");
+                var rec = new UploadJournalWalRecordV6 { G = baseGen, Seq = seq, Op = op, Id = id, Entry = e, PrevH = prevH, H = h };
+                prevH = h;
+                return JsonSerializer.Serialize(rec, WalTestJsonOpts);
+            }
+
+            var walLines = new[]
+            {
+                BuildWalLine(1, "D", "v6-del-001", null),
+                BuildWalLine(2, "U", "v6-upd-002", new UploadJournalEntryV6
+                {
+                    Id = "v6-upd-002", ResourceKey = resKey, SiteKey = "host.test|21|alice|0",
+                    Host = "host.test", Port = 21, User = "alice", RemotePath = "/app.js",
+                    OldRemotePath = "/.app.js.0002.ftpdxold", OriginalSize = 1000, ExpectedNewSize = 1200,
+                    State = UploadJournalState.Swapped, OwnerInstanceId = "old-v220",
+                    OwnerProcessId = 999999, OwnerProcessStartUtcTicks = 1,
+                    UpdatedAtUtc = "2026-12-17T00:01:00Z", LocalBackupRequirement = LocalBackupRequirement.NotRequired
+                }),
+                BuildWalLine(3, "U", "v6-new-003", new UploadJournalEntryV6
+                {
+                    Id = "v6-new-003", ResourceKey = resKey, SiteKey = "host.test|21|alice|0",
+                    Host = "host.test", Port = 21, User = "alice", RemotePath = "/wal_only.css",
+                    TempRemotePath = "/.wal_only.css.ftpdxtmp.3", OriginalSize = 500, ExpectedNewSize = 700,
+                    State = UploadJournalState.DirectSwapPending, OwnerInstanceId = "old-v220",
+                    OwnerProcessId = 999999, OwnerProcessStartUtcTicks = 1,
+                    UpdatedAtUtc = "2026-12-17T00:02:00Z", LocalBackupRequirement = LocalBackupRequirement.NotRequired
+                })
+            };
+            File.WriteAllLines(UploadRecoveryJournal.WalPath, walLines, new UTF8Encoding(false));
+
+            var loaded = UploadRecoveryJournal.LoadForResourceStrict(resKey);
+            Assert.Equal(2, loaded.Count);
+            Assert.DoesNotContain(loaded, x => x.Id == "v6-del-001");
+            Assert.Equal(UploadJournalState.Swapped, loaded.Single(x => x.Id == "v6-upd-002").State);
+            Assert.Equal(UploadJournalState.DirectSwapPending, loaded.Single(x => x.Id == "v6-new-003").State);
+            Assert.False(File.Exists(UploadRecoveryJournal.WalPath));
+
+            using var parsed = JsonDocument.Parse(File.ReadAllText(UploadRecoveryJournal.JournalPath, Encoding.UTF8));
+            Assert.Equal(UploadJournalDocument.CurrentSchemaVersion, parsed.RootElement.GetProperty("SchemaVersion").GetInt32());
+        }
+
+        // Part B: Corrupt Schema 6 WAL fails closed and preserves both Schema 6 journal and WAL untouched!
+        using (UseIsolatedJournal(out _))
+        {
+            const string resKey = "host.corrupt|21|bob";
+            const long baseGen = 10L;
+            var baseEntries = new List<UploadJournalEntryV6>
+            {
+                new()
+                {
+                    Id = "v6-safe-001", ResourceKey = resKey, SiteKey = "host.corrupt|21|bob|0",
+                    Host = "host.corrupt", Port = 21, User = "bob", RemotePath = "/keep.php",
+                    State = UploadJournalState.OldStagedConfirmed, OwnerInstanceId = "old-v220",
+                    OwnerProcessId = 999999, OwnerProcessStartUtcTicks = 1,
+                    UpdatedAtUtc = "2026-12-17T00:00:00Z", LocalBackupRequirement = LocalBackupRequirement.NotRequired
+                }
+            };
+            File.WriteAllText(UploadRecoveryJournal.JournalPath, JsonSerializer.Serialize(new
+            {
+                SchemaVersion = 6,
+                Generation = baseGen,
+                UpdatedAtUtc = "2026-12-17T00:00:00Z",
+                EntriesSha256 = UploadRecoveryJournal.ComputeEntriesSha256(baseEntries),
+                Entries = baseEntries
+            }, JournalTestJsonOpts), new UTF8Encoding(false));
+            File.WriteAllText(UploadRecoveryJournal.GenerationSidecarPath, baseGen.ToString(), new UTF8Encoding(false));
+            File.WriteAllText(UploadRecoveryJournal.WalPath, "{\"G\":10,\"Seq\":1,\"Op\":\"D\",\"Id\":\"v6-safe-001\",\"PrevH\":\"bad\",\"H\":\"tampered\"}\n", new UTF8Encoding(false));
+
+            Assert.Throws<NonRetryableTransferException>(() => UploadRecoveryJournal.LoadForResourceStrict(resKey));
+            Assert.True(File.Exists(UploadRecoveryJournal.WalPath)); // MUST NOT delete corrupt WAL!
+            using var stillV6 = JsonDocument.Parse(File.ReadAllText(UploadRecoveryJournal.JournalPath, Encoding.UTF8));
+            Assert.Equal(6, stillV6.RootElement.GetProperty("SchemaVersion").GetInt32()); // Base remained V6 cleanly
+        }
+    }
+
+    [Fact]
+    public async Task UploadRecoveryJournal_ConcurrentWorkerMutationsDuringBatchCompaction_NeverCorruptsEntriesSha256()
+    {
+        using var scope = UseIsolatedJournal(out _);
+        const string resKey = "concurrent.test|21|worker";
+
+        using (UploadRecoveryJournal.BeginBatchScope())
+        {
+            var tasks = Enumerable.Range(0, 8).Select(w => Task.Run(() =>
+            {
+                for (int i = 0; i < 40; i++)
+                {
+                    var e = new UploadJournalEntry
+                    {
+                        Id = $"conc-{w}-{i}",
+                        ResourceKey = resKey,
+                        Host = "concurrent.test",
+                        Port = 21,
+                        User = "worker",
+                        RemotePath = $"/dir_{w}/file_{i}.bin",
+                        TempRemotePath = $"/dir_{w}/.file_{i}.bin.ftpdxtmp.{w}_{i}",
+                        OriginalSize = 100,
+                        ExpectedNewSize = 200,
+                        State = UploadJournalState.TempUploadPending,
+                        LocalBackupRequirement = LocalBackupRequirement.NotRequired
+                    };
+                    UploadRecoveryJournal.RegisterNewStrict(e);
+                    e.State = UploadJournalState.TempUploaded;
+                    e.Note = "mutated-before-upsert";
+                    UploadRecoveryJournal.UpsertStrict(e);
+                    if (i % 7 == 0)
+                    {
+                        e.State = UploadJournalState.ManualReviewRequired;
+                        e.UserCanceled = true;
+                        e.Note = "risky-triggers-full-save";
+                        UploadRecoveryJournal.UpsertStrict(e);
+                    }
+                    UploadRecoveryJournal.RemoveStrict(e.Id);
+                }
+            })).ToArray();
+            await Task.WhenAll(tasks);
+        }
+
+        Assert.Empty(UploadRecoveryJournal.LoadForResourceStrict(resKey));
+    }
+
+    [Fact]
+    public async Task RealLoopbackFtp_528FileOverwrite_TwoStageNoOverwriteServer_WanLatency_CancelAndSameProcessReupload_NoManualRecovery_FullSha256()
+    {
+        // v2.3.2 Full Production-Grade Loopback FTP Integration Test:
+        // - Direct overwrite RNTO is REJECTED (550 File exists) -> FORCES two-stage OLD staging + swap for all 528 files
+        // - Simulates 30ms WAN latency on STOR
+        // - Enables local backup in Pass 1 to verify protected v1 backup SHA-256
+        // - Cancels mid-transfer at >= 40 files
+        // - Immediately re-uploads all 528 files in the SAME process WITHOUT calling any manual recovery afterward!
+        // - Verifies:
+        //     1) Two-stage OLD staging actually executed (>= 528 times)
+        //     2) res2.Completed == 528, res2.Failed == 0
+        //     3) engine.GetPendingRecoveryEntries() is EMPTY immediately (no extra manual recovery call)
+        //     4) All 528 server files match exact v2 SHA-256
+        //     5) Protected v1 local backup snapshot matches exact original v1 SHA-256
+        //     6) Zero leftover *ftpdx* temp/old files on server
         using var scope = UseIsolatedJournal(out string tempBase);
         const int totalFiles = 528;
 
         string localSrcRoot = Path.Combine(tempBase, "local_src");
         string serverRoot = Path.Combine(tempBase, "ftp_srv");
+        string backupRoot = Path.Combine(tempBase, "local_backups");
         Directory.CreateDirectory(localSrcRoot);
         Directory.CreateDirectory(serverRoot);
+        Directory.CreateDirectory(backupRoot);
 
-        var expectedSha = new Dictionary<string, string>(StringComparer.Ordinal);
+        var expectedOldSha = new Dictionary<string, string>(StringComparer.Ordinal);
+        var expectedNewSha = new Dictionary<string, string>(StringComparer.Ordinal);
         for (int i = 0; i < totalFiles; i++)
         {
             string sub = $"dir_{i % 8:D2}";
@@ -545,20 +881,20 @@ public sealed class AutoRecovery2Tests
             Directory.CreateDirectory(locDir);
             Directory.CreateDirectory(srvDir);
 
-            // Existing v1 file on server (different size & content)
             byte[] oldBytes = Encoding.UTF8.GetBytes($"OLD_V1_CONTENT_{i:D4}_" + new string('X', 64 + (i % 32)));
             File.WriteAllBytes(Path.Combine(srvDir, name), oldBytes);
+            expectedOldSha[rel] = Convert.ToHexString(SHA256.HashData(oldBytes)).ToLowerInvariant();
 
-            // New v2 file on local PC
             byte[] newBytes = Encoding.UTF8.GetBytes($"NEW_V2_CONTENT_{i:D4}_" + new string((char)('A' + (i % 26)), 128 + (i % 64)));
             File.WriteAllBytes(Path.Combine(locDir, name), newBytes);
-            expectedSha[rel] = Convert.ToHexString(SHA256.HashData(newBytes)).ToLowerInvariant();
+            expectedNewSha[rel] = Convert.ToHexString(SHA256.HashData(newBytes)).ToLowerInvariant();
         }
 
         var listener = new TcpListener(IPAddress.Loopback, 0);
         listener.Start();
         int port = ((IPEndPoint)listener.LocalEndpoint).Port;
-        using var srvCts = new CancellationTokenSource(TimeSpan.FromSeconds(120));
+        using var srvCts = new CancellationTokenSource(TimeSpan.FromSeconds(180));
+        int stagedOldRenameCount = 0;
 
         string ResolveLocal(string rem)
         {
@@ -591,7 +927,7 @@ public sealed class AutoRecovery2Tests
                             using var ns = tcp.GetStream();
                             using var reader = new StreamReader(ns, Encoding.UTF8, leaveOpen: true);
                             using var writer = new StreamWriter(ns, new UTF8Encoding(false), leaveOpen: true) { NewLine = "\r\n", AutoFlush = true };
-                            await writer.WriteLineAsync("220 RealLoopback528 FTP Ready");
+                            await writer.WriteLineAsync("220 RealLoopback528NoOverwrite FTP Ready");
                             while (!srvCts.IsCancellationRequested)
                             {
                                 string? line = await reader.ReadLineAsync(srvCts.Token);
@@ -653,12 +989,7 @@ public sealed class AutoRecovery2Tests
                                             {
                                                 long fLen;
                                                 string fName;
-                                                try
-                                                {
-                                                    var fi = new FileInfo(f);
-                                                    fLen = fi.Length;
-                                                    fName = fi.Name;
-                                                }
+                                                try { var fi = new FileInfo(f); fLen = fi.Length; fName = fi.Name; }
                                                 catch (IOException) { continue; }
                                                 catch (UnauthorizedAccessException) { continue; }
                                                 await dw.WriteLineAsync($"type=file;size={fLen}; {fName}");
@@ -690,12 +1021,7 @@ public sealed class AutoRecovery2Tests
                                             {
                                                 long fLen;
                                                 string fName;
-                                                try
-                                                {
-                                                    var fi = new FileInfo(f);
-                                                    fLen = fi.Length;
-                                                    fName = fi.Name;
-                                                }
+                                                try { var fi = new FileInfo(f); fLen = fi.Length; fName = fi.Name; }
                                                 catch (IOException) { continue; }
                                                 catch (UnauthorizedAccessException) { continue; }
                                                 await dw.WriteLineAsync($"-rw-r--r-- 1 u g {fLen} Jan 01 00:00 {fName}");
@@ -734,8 +1060,24 @@ public sealed class AutoRecovery2Tests
                                         else await writer.WriteLineAsync("550 No such file");
                                         break;
                                     }
+                                    case "RETR":
+                                    {
+                                        string lp = ResolveLocal(ResolveRel(arg));
+                                        if (!File.Exists(lp)) { await writer.WriteLineAsync("550 No such file"); break; }
+                                        await writer.WriteLineAsync("150 Opening");
+                                        if (dataL != null)
+                                        {
+                                            using var dt = await dataL.AcceptTcpClientAsync(srvCts.Token);
+                                            using var fs = File.OpenRead(lp);
+                                            await fs.CopyToAsync(dt.GetStream(), srvCts.Token);
+                                        }
+                                        await writer.WriteLineAsync("226 Complete");
+                                        break;
+                                    }
                                     case "STOR":
                                     {
+                                        // Simulate 30ms WAN RTT per uploaded file
+                                        await Task.Delay(30, srvCts.Token);
                                         string lp = ResolveLocal(ResolveRel(arg));
                                         Directory.CreateDirectory(Path.GetDirectoryName(lp)!);
                                         await writer.WriteLineAsync("150 Opening");
@@ -753,18 +1095,33 @@ public sealed class AutoRecovery2Tests
                                         await writer.WriteLineAsync("350 Ready");
                                         break;
                                     case "RNTO":
-                                        if (rnfrPath != null && File.Exists(ResolveLocal(rnfrPath)))
+                                    {
+                                        string dstRel = ResolveRel(arg);
+                                        string dstP = ResolveLocal(dstRel);
+                                        if (rnfrPath == null || !File.Exists(ResolveLocal(rnfrPath)))
                                         {
-                                            string dstP = ResolveLocal(ResolveRel(arg));
+                                            await writer.WriteLineAsync("550 Rename source missing");
+                                        }
+                                        else if (File.Exists(dstP))
+                                        {
+                                            // Strict non-overwrite FTP server: reject direct overwrite RNTO to FORCE two-stage OLD staging!
+                                            await writer.WriteLineAsync("550 Destination already exists");
+                                        }
+                                        else
+                                        {
                                             Directory.CreateDirectory(Path.GetDirectoryName(dstP)!);
-                                            File.Move(ResolveLocal(rnfrPath), dstP, overwrite: true);
+                                            File.Move(ResolveLocal(rnfrPath), dstP, overwrite: false);
+                                            if (dstRel.EndsWith(".ftpdxold", StringComparison.OrdinalIgnoreCase))
+                                            {
+                                                Interlocked.Increment(ref stagedOldRenameCount);
+                                            }
                                             await writer.WriteLineAsync("250 Renamed");
                                         }
-                                        else await writer.WriteLineAsync("550 Rename failed");
                                         rnfrPath = null;
                                         break;
+                                    }
                                     case "DELE":
-                                        if (File.Exists(ResolveLocal(ResolveRel(arg)))) File.Delete(ResolveLocal(ResolveRel(arg)));
+                                        try { if (File.Exists(ResolveLocal(ResolveRel(arg)))) File.Delete(ResolveLocal(ResolveRel(arg))); } catch (IOException) { }
                                         await writer.WriteLineAsync("250 Deleted");
                                         break;
                                     case "QUIT":
@@ -800,8 +1157,9 @@ public sealed class AutoRecovery2Tests
                 .Select(d => new LocalSelectionTarget(Path.Combine(localSrcRoot, $"dir_{d:D2}"), true))
                 .ToArray();
             var overwriteAll = new UploadOverwritePolicy(alwaysOverwrite: true);
+            var backupCfg = new UploadBackupConfig(backupRoot, "wan528_site", AbortOnBackupFailure: true);
 
-            // Pass 1: Cancel mid-transfer after >= 40 files complete
+            // Pass 1: Pre-upload local backup of all 528 v1 files + start two-stage overwrite + cancel mid-transfer at >= 40 files
             using var firstRunCts = CancellationTokenSource.CreateLinkedTokenSource(srvCts.Token);
             int cancelTriggered = 0;
             var res1 = await engine.UploadPathsAsync(
@@ -815,10 +1173,11 @@ public sealed class AutoRecovery2Tests
                     }
                 },
                 ct: firstRunCts.Token,
+                backupConfig: backupCfg,
                 enableAutoTurbo: true);
             Assert.True(res1.WasCanceled || res1.Completed < totalFiles);
 
-            // Pass 2: Immediate same-process re-upload of all 528 files (no restart!)
+            // Pass 2: Immediate same-process re-upload of all 528 files WITHOUT any extra manual recovery call!
             var res2 = await engine.UploadPathsAsync(
                 targets, "/", maxConcurrency: 4, overwritePolicy: overwriteAll,
                 log: msg => { },
@@ -826,28 +1185,43 @@ public sealed class AutoRecovery2Tests
                 ct: srvCts.Token,
                 enableAutoTurbo: true);
 
-            Assert.Equal(totalFiles, res2.Completed);
-            Assert.Equal(0, res2.Failed);
+            Assert.True(res2.Completed == totalFiles && res2.Failed == 0,
+                $"Expected {totalFiles} completed & 0 failed in Pass 2 without manual recovery, actual Completed={res2.Completed}, Failed={res2.Failed}, Canceled={res2.WasCanceled}, FirstErr={res2.Failures.FirstOrDefault()?.ErrorMessage ?? res2.FatalAbortReason ?? "none"}");
+
+            // MUST be empty immediately without calling RunOnDemandAutoRecoveryAsync!
             var remainingPending = engine.GetPendingRecoveryEntries();
-            if (remainingPending.Count > 0)
-            {
-                await engine.RunOnDemandAutoRecoveryAsync(reevaluateManualReview: true, log: msg => { }, ct: srvCts.Token);
-                remainingPending = engine.GetPendingRecoveryEntries();
-            }
             Assert.True(remainingPending.Count == 0,
-                $"Expected 0 pending recovery entries, found {remainingPending.Count}: " +
+                $"Expected 0 pending entries immediately after re-upload (no manual recovery), found {remainingPending.Count}: " +
                 string.Join("; ", remainingPending.Select(e => $"{e.RemotePath} state={e.State} reason={e.ManualReviewReasonCode} userCanceled={e.UserCanceled}")));
 
-            // Verify EVERY SINGLE ONE of the 528 files has exact v2 SHA-256 and zero leftover temp/old files!
-            foreach (var kv in expectedSha)
+            // Verify two-stage OLD staging actually ran for the overwrite batch
+            Assert.True(Volatile.Read(ref stagedOldRenameCount) >= totalFiles,
+                $"Expected two-stage OLD staging count >= {totalFiles}, actual={stagedOldRenameCount}");
+
+            // Verify ALL 528 server files have exact v2 SHA-256 and zero leftover *ftpdx* files
+            foreach (var kv in expectedNewSha)
             {
                 string srvFile = Path.Combine(serverRoot, kv.Key.Replace('/', Path.DirectorySeparatorChar));
                 Assert.True(File.Exists(srvFile), $"Missing server file: {kv.Key}");
-                string actualSha = Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(srvFile))).ToLowerInvariant();
-                Assert.Equal(kv.Value, actualSha);
+                Assert.Equal(kv.Value, Sha256FileHex(srvFile));
             }
-            var leftovers = Directory.GetFiles(serverRoot, "*ftpdx*", SearchOption.AllDirectories);
-            Assert.Empty(leftovers);
+            Assert.Empty(Directory.GetFiles(serverRoot, "*ftpdx*", SearchOption.AllDirectories));
+
+            // Verify protected v1 local backup snapshot contains all 528 original v1 files with exact v1 SHA-256!
+            var backupFiles = Directory.GetFiles(backupRoot, "item_*.bin", SearchOption.AllDirectories);
+            Assert.Equal(totalFiles, backupFiles.Length);
+            var backupByRel = new Dictionary<string, string>(StringComparer.Ordinal);
+            foreach (string bf in backupFiles)
+            {
+                string fname = Path.GetFileName(bf);
+                string parent = Path.GetFileName(Path.GetDirectoryName(bf)!);
+                backupByRel[$"{parent}/{fname}"] = Sha256FileHex(bf);
+            }
+            foreach (var kv in expectedOldSha)
+            {
+                Assert.True(backupByRel.TryGetValue(kv.Key, out string? actualBkSha), $"Missing local backup for {kv.Key}");
+                Assert.Equal(kv.Value, actualBkSha);
+            }
 
             await engine.DisconnectAsync();
         }

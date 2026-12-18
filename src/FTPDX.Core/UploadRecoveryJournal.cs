@@ -1232,11 +1232,50 @@ internal static class UploadRecoveryJournal
         }
     }
 
+    private static UploadJournalEntry CloneEntry(UploadJournalEntry src) => new()
+    {
+        Id = src.Id,
+        ResourceKey = src.ResourceKey,
+        SiteKey = src.SiteKey,
+        Host = src.Host,
+        Port = src.Port,
+        User = src.User,
+        RemotePath = src.RemotePath,
+        SecondaryRemotePath = src.SecondaryRemotePath,
+        RemotePathIsDirectory = src.RemotePathIsDirectory,
+        TempRemotePath = src.TempRemotePath,
+        OldRemotePath = src.OldRemotePath,
+        StagedCurrentMainRemotePath = src.StagedCurrentMainRemotePath,
+        StagedCurrentMainHistory = src.StagedCurrentMainHistory != null ? new List<string>(src.StagedCurrentMainHistory) : new List<string>(),
+        OriginalSize = src.OriginalSize,
+        ExpectedNewSize = src.ExpectedNewSize,
+        State = src.State,
+        OwnerInstanceId = src.OwnerInstanceId,
+        OwnerProcessId = src.OwnerProcessId,
+        OwnerProcessStartUtcTicks = src.OwnerProcessStartUtcTicks,
+        OwnerSessionId = src.OwnerSessionId,
+        UpdatedAtUtc = src.UpdatedAtUtc,
+        Note = src.Note,
+        LocalBackupRequirement = src.LocalBackupRequirement,
+        LocalBackupPath = src.LocalBackupPath,
+        LocalBackupSha256 = src.LocalBackupSha256,
+        LocalBackupSize = src.LocalBackupSize,
+        LocalBackupSnapshotDir = src.LocalBackupSnapshotDir,
+        LocalBackupManifestPath = src.LocalBackupManifestPath,
+        LastUnknownCause = src.LastUnknownCause,
+        ReverifyAttemptCount = src.ReverifyAttemptCount,
+        NextReverifyAfterUtc = src.NextReverifyAfterUtc,
+        LastRecoveryMode = src.LastRecoveryMode,
+        UserCanceled = src.UserCanceled,
+        ManualReviewReasonCode = src.ManualReviewReasonCode
+    };
+
     public static List<UploadJournalEntry> LoadForResourceStrict(string resourceKey)
     {
         return ExecuteWithLock(() =>
             LoadDocumentStrictUnlocked().Entries
                 .Where(e => EntryMatchesResourceKey(e, resourceKey))
+                .Select(CloneEntry)
                 .ToList());
     }
 
@@ -1247,10 +1286,13 @@ internal static class UploadRecoveryJournal
         string? excludeEntryId = null)
     {
         return ExecuteWithLock(() =>
-            LoadDocumentStrictUnlocked().Entries.FirstOrDefault(e =>
+            {
+            var found = LoadDocumentStrictUnlocked().Entries.FirstOrDefault(e =>
                 EntryMatchesResourceKey(e, resourceKey) &&
                 !string.Equals(e.Id, excludeEntryId, StringComparison.Ordinal) &&
-                EntryBlocksOperation(e, remotePath, isDirectory)));
+                EntryBlocksOperation(e, remotePath, isDirectory));
+            return found != null ? CloneEntry(found) : null;
+        });
     }
 
     public static bool TryClaimForRecoveryStrict(string entryId, string sessionId, out UploadJournalEntry? claimed)
@@ -1285,10 +1327,11 @@ internal static class UploadRecoveryJournal
             entry.OwnerProcessStartUtcTicks = CurrentProcessStartUtcTicks;
             entry.OwnerSessionId = sessionId;
             entry.UpdatedAtUtc = DateTime.UtcNow.ToString("O");
-            doc.Entries[idx] = entry;
+            var stored = CloneEntry(entry);
+            doc.Entries[idx] = stored;
             SaveDocumentStrictUnlocked(doc);
-            MarkActiveInProcess(entry.Id);
-            result = entry;
+            MarkActiveInProcess(stored.Id);
+            result = CloneEntry(stored);
             return true;
         });
         claimed = result;
@@ -1473,13 +1516,14 @@ internal static class UploadRecoveryJournal
             entry.OwnerProcessId = CurrentProcessId;
             entry.OwnerProcessStartUtcTicks = CurrentProcessStartUtcTicks;
             entry.UpdatedAtUtc = DateTime.UtcNow.ToString("O");
-            doc.Entries.Add(entry);
+            var stored = CloneEntry(entry);
+            doc.Entries.Add(stored);
             if (ReferenceEquals(doc, _cachedDoc))
             {
-                if (_cachedEntryIndices != null && !string.IsNullOrEmpty(entry.Id)) _cachedEntryIndices[entry.Id] = doc.Entries.Count - 1;
-                if (IsRiskyJournalState(entry.State)) _cachedRiskyEntryCount++;
+                if (_cachedEntryIndices != null && !string.IsNullOrEmpty(stored.Id)) _cachedEntryIndices[stored.Id] = doc.Entries.Count - 1;
+                if (IsRiskyJournalState(stored.State)) _cachedRiskyEntryCount++;
             }
-            if (!TryAppendWalMutationUnlocked(doc, op: "U", entry.Id, entry))
+            if (!TryAppendWalMutationUnlocked(doc, op: "U", stored.Id, stored))
             {
                 SaveDocumentStrictUnlocked(doc, forceCompactWal: true);
             }
@@ -1525,7 +1569,7 @@ internal static class UploadRecoveryJournal
             entry.ResourceKey = ResolvePersistedCompatibleResourceKey(entry);
             entry.StagedCurrentMainHistory ??= new List<string>();
             entry.UpdatedAtUtc = DateTime.UtcNow.ToString("O");
-            doc.Entries[idx] = entry;
+            doc.Entries[idx] = CloneEntry(entry);
             SaveDocumentStrictUnlocked(doc);
             return true;
         });
@@ -1573,7 +1617,7 @@ internal static class UploadRecoveryJournal
             entry.ResourceKey = ResolvePersistedCompatibleResourceKey(entry);
             entry.StagedCurrentMainHistory ??= new List<string>();
             entry.UpdatedAtUtc = DateTime.UtcNow.ToString("O");
-            doc.Entries[idx] = entry;
+            doc.Entries[idx] = CloneEntry(entry);
             SaveDocumentStrictUnlocked(doc);
             return true;
         });
@@ -1599,7 +1643,7 @@ internal static class UploadRecoveryJournal
             entry.ResourceKey = ResolvePersistedCompatibleResourceKey(entry);
             entry.StagedCurrentMainHistory ??= new List<string>();
             entry.UpdatedAtUtc = DateTime.UtcNow.ToString("O");
-            doc.Entries[idx] = entry;
+            doc.Entries[idx] = CloneEntry(entry);
             SaveDocumentStrictUnlocked(doc);
             return true;
         });
@@ -1614,12 +1658,13 @@ internal static class UploadRecoveryJournal
             entry.ResourceKey = ResolvePersistedCompatibleResourceKey(entry);
             entry.StagedCurrentMainHistory ??= new List<string>();
             entry.UpdatedAtUtc = DateTime.UtcNow.ToString("O");
-            int idx = FindEntryIndexFastUnlocked(doc, entry.Id);
+            var stored = CloneEntry(entry);
+            int idx = FindEntryIndexFastUnlocked(doc, stored.Id);
             if (idx >= 0)
             {
                 bool wasRisky = IsRiskyJournalState(doc.Entries[idx].State);
-                bool nowRisky = IsRiskyJournalState(entry.State);
-                doc.Entries[idx] = entry;
+                bool nowRisky = IsRiskyJournalState(stored.State);
+                doc.Entries[idx] = stored;
                 if (ReferenceEquals(doc, _cachedDoc) && wasRisky != nowRisky)
                 {
                     _cachedRiskyEntryCount += nowRisky ? 1 : -1;
@@ -1627,14 +1672,14 @@ internal static class UploadRecoveryJournal
             }
             else
             {
-                doc.Entries.Add(entry);
+                doc.Entries.Add(stored);
                 if (ReferenceEquals(doc, _cachedDoc))
                 {
-                    if (_cachedEntryIndices != null && !string.IsNullOrEmpty(entry.Id)) _cachedEntryIndices[entry.Id] = doc.Entries.Count - 1;
-                    if (IsRiskyJournalState(entry.State)) _cachedRiskyEntryCount++;
+                    if (_cachedEntryIndices != null && !string.IsNullOrEmpty(stored.Id)) _cachedEntryIndices[stored.Id] = doc.Entries.Count - 1;
+                    if (IsRiskyJournalState(stored.State)) _cachedRiskyEntryCount++;
                 }
             }
-            if (!TryAppendWalMutationUnlocked(doc, op: "U", entry.Id, entry))
+            if (!TryAppendWalMutationUnlocked(doc, op: "U", stored.Id, stored))
             {
                 SaveDocumentStrictUnlocked(doc, forceCompactWal: true);
             }

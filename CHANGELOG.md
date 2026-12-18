@@ -1,3 +1,16 @@
+## [2.3.2] - 2026-12-18
+
+### Auto-Recovery 2.0 徹底安定化（v2.3.1 レビュー指摘 P1 1件・P2 7件の完全修正）
+- **P1-01（リネーム前の OLD 整合性検証と直前 MAIN 不在確認の順序厳格化）**: `TrySafeRestoreOldToMainAsync()` の処理順序を「OLD 所有権・存在種別・リネーム前 `OriginalSize` 整合確認 → 必要バックアップ確認 → Strict 追加承認 → 直前の `MAIN` 最新不存在確認 → リネーム（応答喪失時も再検証） → 復元後整合確認」へ刷新し、破損・サイズ異常の退避ファイルを誤って本番復元するリスクを排除。
+- **P2-01（Circuit Breaker 通信抑止・接続優先ゲートの実転送強制）**: `TryAcquireTransferDispatchGateAsync()` を導入し、接続優先復旧継続中または Circuit Breaker が `Open` / `Half-Open` ビジーの間は通常通信を開始せず余剰ワーカーの安全縮退または待機へ制御。
+- **P2-02（障害信号分類・回復リセット・Half-Open 枠解放の厳密化）**: `CircuitBreakerRequestLease` を新設し、Half-Open 回復確認枠が成功・失敗・キャンセル・例外のすべてで確実に解放されるよう修正。`ExecuteWithRetryDetailedAsync` へ `onRetryableCommunicationError` を追加して非通信エラー・認証失敗・セキュリティ拒否・スキップを除外し、正常通信成功時は `Closed` 時も含め連続障害回数をリセット。
+- **P2-03（Unknown 時の新規独立接続による再確認と自動減速連携）**: `EnsureMainStillAbsentBeforeFinalSwapAsync()` の 2 回目以降の再確認で異常接続を使い回さず `CheckMainExistsWithFreshConnectionAsync` による新規接続確認を実施し、通信障害由来の `Unknown` を `OnUnknownCommunicationFailure` 経由で Auto-Turbo 自動減速へ通知（認証・証明書・ホスト鍵拒否は即時伝播、Unknown の NotFound 扱いは厳禁）。
+- **P2-04（OLD 復元成功状態の永続保存と清掃失敗耐性）**: `OLD -> MAIN` 復元成功直後に `OldRemotePath = ""`・`State = TempPendingCleanup`（または `Completed`）をジャーナルへ永続確定してから TEMP 清掃へ進み、直後の切断・クラッシュでも正常復元済みファイルが `ManualReviewRequired` へ逆戻りしないよう修正（ジャーナル保存前クラッシュ時の元サイズ整合検出にも対応）。
+- **P2-05（通常キャンセル後の永続化と即時再アップロード回復）**: ユーザーキャンセル残存時の `UserCanceled = true` 永続保存を保証し、`UserCanceledIncomplete` を再アップロード前オンデマンド復旧の対象へ追加（キャンセル済み新規ファイルの自動公開は厳禁のまま安全清掃・OLD 復元を実施）。
+- **P2-06（総制限時間・個別タイムアウト予算の貫徹）**: `TransferCancellationContext` へ `totalBudgetToken` 連結を追加し、復旧処理・再アップロード前オンデマンド復旧・最終切替直前再確認のすべてで各操作タイムアウトを残余時間内にキャップ。
+- **P2-07（Strict モード承認待ち項目の GUI 再承認対応）**: `StrictModeApprovalRequired` を危険な `ManualReviewRequired` と分離し、GUI 等の承認コールバック付き復旧で再承認・所有権／対象パス再検証のうえ安全解決できるよう修正。
+- **実機相当回帰テストの大幅拡充**: 直接上書きリネーム非対応 FTP サーバー（二段階切替強制）＋ 30ms WAN 遅延模擬 ＋ ローカルバックアップ v1 SHA-256 保護確認 ＋ 途中キャンセル ＋ 追加手動復旧なし即時再アップロード ＋ 全 528 ファイル v2 SHA-256 検証テスト、および P1-01 / P2-01〜P2-07 / 破損 WAL 保護テストを追加。
+
 ## [2.3.1] - 2026-12-18
 
 ### 重要修正（v2.3.0 レビュー指摘 P1 4件・P2 8件の完全修正）

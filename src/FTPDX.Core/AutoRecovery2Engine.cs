@@ -1,6 +1,7 @@
 ﻿using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Net.Sockets;
@@ -12,7 +13,7 @@ using System.Threading.Tasks;
 namespace FTPDX;
 
 /// <summary>
-/// v2.3.0 / v2.3.1: Auto-Recovery 2.0 の動作モード。
+/// v2.3.0 / v2.3.2: Auto-Recovery 2.0 の動作モード。
 /// ・Standard (既定): 安全不変条件を満たし、かつ内容・状態が明確に証明できる範囲のみを自動復旧する（サイズ一致だけのTEMP昇格や未証明OLD削除は禁止）。
 /// ・Strict: Unknown 16分類・時間差再検証・Circuit Breaker・Token分離は有効にしつつ、サーバー変更（リネーム・削除）を伴う復旧操作では追加承認を必須とする。
 /// </summary>
@@ -24,9 +25,7 @@ public enum AutoRecoveryMode
 }
 
 /// <summary>
-/// v2.3.1 (P1-01 / P1-02): ManualReviewRequired へ移行した元の停止理由コード。
-/// 過去の ManualReviewRequired を安全再評価する際、停止理由が明確に一時的（TransientUnknown 等）であり、
-/// かつ破壊的削除を伴わない場合のみ自動解決を許可する。旧版等で理由不明 (UnspecifiedLegacy) の場合は削除禁止。
+/// v2.3.1 / v2.3.2: ManualReviewRequired へ移行した元の停止理由コード。
 /// </summary>
 [JsonConverter(typeof(JsonStringEnumConverter))]
 public enum ManualReviewReasonCode
@@ -42,7 +41,8 @@ public enum ManualReviewReasonCode
     LocalBackupVerificationFailed = 8,
     ThirdPartyConcurrentModification = 9,
     StrictModeApprovalRequired = 10,
-    AmbiguousServerState = 11
+    AmbiguousServerState = 11,
+    PostPublishVerifyInterrupted = 12
 }
 
 /// <summary>
@@ -79,7 +79,7 @@ public enum RecoveryCircuitBreakerState
 }
 
 /// <summary>
-/// v2.3.1 (P2-07): Strict モード時にサーバー変更を伴う復旧操作の追加承認を求めるリクエスト情報。
+/// v2.3.1 / v2.3.2 (P2-07): Strict モード時にサーバー変更を伴う復旧操作の追加承認を求めるリクエスト情報。
 /// </summary>
 public sealed record StrictRecoveryMutationRequest(
     string EntryId,
@@ -105,37 +105,46 @@ public sealed record AutoRecovery2Options(
     Func<StrictRecoveryMutationRequest, CancellationToken, Task<bool>>? ConfirmStrictServerMutationAsync = null);
 
 /// <summary>
-/// v2.3.0 / v2.3.1 (P2-04): ユーザーキャンセルと内部操作キャンセル（タイムアウト・接続切替・安全終了）を厳格分離するコンテキスト。
+/// v2.3.0 / v2.3.2 (P2-04 / P2-06): ユーザーキャンセルと内部操作キャンセル（タイムアウト・接続切替・安全終了）を厳格分離するコンテキスト。
 /// ・UserToken: 未着手ジョブ・通常待機を即時中断するためのトークン。
 /// ・SafeRecoveryToken: 既存ファイル保護（OLD->MAIN復元・一時ファイル整合確認）等のクリティカル区間を、
-///   ユーザーキャンセル直後でも制限時間内に安全完了させるための分離トークン。
+///   ユーザーキャンセル直後でも総予算・個別上限の範囲内で安全完了させるための分離トークン。
 /// </summary>
 public sealed class TransferCancellationContext : IDisposable
 {
     private readonly CancellationTokenSource _internalCts;
     private readonly CancellationTokenSource _linkedCts;
     private readonly CancellationTokenSource _safeRecoveryCts;
+    private readonly CancellationTokenSource? _safeBudgetLinkedCts;
     private int _disposed;
 
     public CancellationToken UserToken { get; }
     public CancellationToken InternalToken => _internalCts.Token;
     public CancellationToken EffectiveToken => _linkedCts.Token;
-    public CancellationToken SafeRecoveryToken => _safeRecoveryCts.Token;
+    public CancellationToken SafeRecoveryToken => _safeBudgetLinkedCts?.Token ?? _safeRecoveryCts.Token;
 
     public TransferCancellationContext(
         CancellationToken userToken,
         TimeSpan? internalTimeout = null,
-        TimeSpan? safeRecoveryTimeout = null)
+        TimeSpan? safeRecoveryTimeout = null,
+        CancellationToken totalBudgetToken = default)
     {
         UserToken = userToken;
         _internalCts = internalTimeout.HasValue && internalTimeout.Value > TimeSpan.Zero
             ? new CancellationTokenSource(internalTimeout.Value)
             : new CancellationTokenSource();
-        _linkedCts = CancellationTokenSource.CreateLinkedTokenSource(userToken, _internalCts.Token);
+        _linkedCts = totalBudgetToken.CanBeCanceled
+            ? CancellationTokenSource.CreateLinkedTokenSource(userToken, _internalCts.Token, totalBudgetToken)
+            : CancellationTokenSource.CreateLinkedTokenSource(userToken, _internalCts.Token);
+
         TimeSpan safeSpan = safeRecoveryTimeout.HasValue && safeRecoveryTimeout.Value > TimeSpan.Zero
             ? safeRecoveryTimeout.Value
             : TimeSpan.FromSeconds(15);
         _safeRecoveryCts = new CancellationTokenSource(safeSpan);
+        if (totalBudgetToken.CanBeCanceled)
+        {
+            _safeBudgetLinkedCts = CancellationTokenSource.CreateLinkedTokenSource(_safeRecoveryCts.Token, totalBudgetToken);
+        }
     }
 
     public bool IsUserCanceled => UserToken.IsCancellationRequested;
@@ -168,6 +177,7 @@ public sealed class TransferCancellationContext : IDisposable
     public void Dispose()
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        try { _safeBudgetLinkedCts?.Dispose(); } catch { }
         try { _linkedCts.Dispose(); } catch { }
         try { _internalCts.Dispose(); } catch { }
         try { _safeRecoveryCts.Dispose(); } catch { }
@@ -175,7 +185,7 @@ public sealed class TransferCancellationContext : IDisposable
 }
 
 /// <summary>
-/// v2.3.0: Unknown 16分類・時間差再検証ポリシー判定ヘルパー。
+/// v2.3.0 / v2.3.2: Unknown 16分類・時間差再検証ポリシー判定ヘルパー。
 /// </summary>
 public static class AutoRecovery2Classifier
 {
@@ -275,6 +285,24 @@ public static class AutoRecovery2Classifier
         _ => false
     };
 
+    /// <summary>
+    /// v2.3.2 (P2-02 / P2-03): 認証エラー・証明書/ホスト鍵拒否・ユーザーキャンセル・ローカルファイル例外を除外し、
+    /// 実際の通信障害／サーバー過負荷として Circuit Breaker へ計上すべきか判定する。
+    /// </summary>
+    public static bool IsCommunicationCircuitBreakerError(Exception? ex, out UnknownCauseKind cause)
+    {
+        cause = UnknownCauseKind.None;
+        if (ex == null) return false;
+        if (ex is OperationCanceledException or UnauthorizedAccessException or FileNotFoundException or DirectoryNotFoundException or ArgumentException or NonRetryableTransferException)
+            return false;
+        if (FtpTransferEngine.IsDefinitiveFtpAuthenticationFailure(ex) ||
+            TransferConcurrencyPolicy.IsSecurityRejectionConnectError(ex))
+            return false;
+
+        cause = ClassifyUnknownCause(ex);
+        return ShouldTripCircuitBreaker(cause);
+    }
+
     public static TimeSpan ComputeReverifyDelay(UnknownCauseKind cause, int attemptIndex, AutoRecovery2Options options)
     {
         int baseMs = Math.Max(0, options.InitialReverifyDelayMs);
@@ -331,8 +359,54 @@ public static class AutoRecovery2Classifier
 }
 
 /// <summary>
-/// v2.3.0 / v2.3.1 (P2-05): 障害連鎖を防ぐ Circuit Breaker（Closed / Open / Half-Open）。
-/// Open 状態では通常の新規通信要求を実際に抑止し、クールダウン経過後の Half-Open で限定プローブを許可する。
+/// v2.3.2 (P2-02): Circuit Breaker 通信許可リース。
+/// Half-Open 回復確認枠を取得した処理が成功・失敗・キャンセル・例外のいずれで終了しても、
+/// Dispose 時に未確定の Half-Open 枠を確実に解放して永久ブロックを根絶する。
+/// </summary>
+public sealed class CircuitBreakerRequestLease : IDisposable
+{
+    private readonly RecoveryCircuitBreaker _owner;
+    private int _completed;
+
+    public bool IsHalfOpenProbe { get; }
+
+    internal CircuitBreakerRequestLease(RecoveryCircuitBreaker owner, bool isHalfOpenProbe)
+    {
+        _owner = owner;
+        IsHalfOpenProbe = isHalfOpenProbe;
+    }
+
+    public void CompleteSuccess()
+    {
+        if (Interlocked.Exchange(ref _completed, 1) == 0)
+        {
+            _owner.RecordSuccess();
+        }
+    }
+
+    public bool CompleteFailure(UnknownCauseKind cause)
+    {
+        if (Interlocked.Exchange(ref _completed, 1) == 0)
+        {
+            return _owner.RecordFailure(cause);
+        }
+        return false;
+    }
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _completed, 1) == 0 && IsHalfOpenProbe)
+        {
+            _owner.ReleaseAbortedHalfOpenProbe();
+        }
+    }
+}
+
+/// <summary>
+/// v2.3.0 / v2.3.2 (P2-01 / P2-02 / P2-05): 障害連鎖を防ぐ Circuit Breaker（Closed / Open / Half-Open）。
+/// ・Open 状態では通常の新規通信要求を実際に抑止する。
+/// ・Closed 状態でも正常通信成功で連続障害回数をリセットし、散発エラーの誤蓄積を防止する。
+/// ・Half-Open の回復確認枠は CircuitBreakerRequestLease により成功・失敗・キャンセル・例外すべてで確実に解放する。
 /// </summary>
 public sealed class RecoveryCircuitBreaker
 {
@@ -376,6 +450,7 @@ public sealed class RecoveryCircuitBreaker
 
     public int TripCount { get { lock (_sync) return _tripCount; } }
     public int ConsecutiveFailures { get { lock (_sync) return _consecutiveFailures; } }
+    public bool IsHalfOpenProbeInFlight { get { lock (_sync) return _halfOpenProbeInFlight != 0; } }
     public UnknownCauseKind LastTripCause { get { lock (_sync) return _lastTripCause; } }
 
     public TimeSpan RemainingCooldown
@@ -393,6 +468,9 @@ public sealed class RecoveryCircuitBreaker
     }
 
     public bool TryAllowRequest(out TimeSpan waitHint)
+        => TryAllowRequestCore(out waitHint, out _);
+
+    private bool TryAllowRequestCore(out TimeSpan waitHint, out bool acquiredHalfOpenProbe)
     {
         lock (_sync)
         {
@@ -400,6 +478,7 @@ public sealed class RecoveryCircuitBreaker
             if (_state == RecoveryCircuitBreakerState.Closed)
             {
                 waitHint = TimeSpan.Zero;
+                acquiredHalfOpenProbe = false;
                 return true;
             }
             if (_state == RecoveryCircuitBreakerState.HalfOpen)
@@ -408,25 +487,54 @@ public sealed class RecoveryCircuitBreaker
                 {
                     _halfOpenProbeInFlight = 1;
                     waitHint = TimeSpan.Zero;
+                    acquiredHalfOpenProbe = true;
                     return true;
                 }
                 waitHint = TimeSpan.FromMilliseconds(200);
+                acquiredHalfOpenProbe = false;
                 return false;
             }
             TimeSpan rem = _openUntilUtc - _utcNowProvider();
             waitHint = rem > TimeSpan.Zero ? rem : TimeSpan.FromMilliseconds(50);
+            acquiredHalfOpenProbe = false;
             return false;
         }
     }
 
+    public CircuitBreakerRequestLease? TryAcquireRequestLease(out TimeSpan waitHint)
+    {
+        if (TryAllowRequestCore(out waitHint, out bool isHalfOpen))
+        {
+            return new CircuitBreakerRequestLease(this, isHalfOpen);
+        }
+        return null;
+    }
+
     /// <summary>
-    /// v2.3.1 (P2-05): Open/HalfOpen 時に最大 maxWait の範囲で許可を待機し、許可された場合のみ true を返す。
-    /// 期限内になお Open/ビジー のままの場合は false を返し、呼び出し側で通信を実際に抑止させる。
+    /// v2.3.2 (P2-01 / P2-02): Open/HalfOpen 時に最大 maxWait の範囲で通信許可リースを待機取得する。
+    /// 許可された場合はリースを返し、期限内に許可されなければ null を返す（呼び出し側は通信を開始してはならない）。
     /// </summary>
+    public async Task<CircuitBreakerRequestLease?> WaitForRequestLeaseAsync(TimeSpan maxWait, CancellationToken ct)
+    {
+        TimeSpan budget = maxWait > TimeSpan.Zero ? maxWait : TimeSpan.Zero;
+        var sw = Stopwatch.StartNew();
+        while (true)
+        {
+            var lease = TryAcquireRequestLease(out var waitHint);
+            if (lease != null) return lease;
+            TimeSpan remaining = budget - sw.Elapsed;
+            if (remaining <= TimeSpan.Zero) return null;
+            TimeSpan sleep = waitHint <= remaining ? waitHint : remaining;
+            if (sleep > remaining) sleep = remaining;
+            if (sleep < TimeSpan.FromMilliseconds(1)) sleep = TimeSpan.FromMilliseconds(1);
+            await Task.Delay(sleep, ct).ConfigureAwait(false);
+        }
+    }
+
     public async Task<bool> WaitForRequestPermissionAsync(TimeSpan maxWait, CancellationToken ct)
     {
         TimeSpan budget = maxWait > TimeSpan.Zero ? maxWait : TimeSpan.Zero;
-        var sw = System.Diagnostics.Stopwatch.StartNew();
+        var sw = Stopwatch.StartNew();
         while (true)
         {
             if (TryAllowRequest(out var waitHint)) return true;
@@ -439,8 +547,23 @@ public sealed class RecoveryCircuitBreaker
         }
     }
 
+    public void ReleaseAbortedHalfOpenProbe()
+    {
+        lock (_sync)
+        {
+            if (_state == RecoveryCircuitBreakerState.HalfOpen && _halfOpenProbeInFlight != 0)
+            {
+                _halfOpenProbeInFlight = 0;
+            }
+        }
+    }
+
     public bool RecordFailure(UnknownCauseKind cause)
     {
+        if (!AutoRecovery2Classifier.ShouldTripCircuitBreaker(cause))
+        {
+            return false;
+        }
         lock (_sync)
         {
             RefreshStateUnlocked();
@@ -496,8 +619,10 @@ public sealed class RecoveryCircuitBreaker
 }
 
 /// <summary>
-/// v2.3.0: 接続優先復旧ゲート。
+/// v2.3.0 / v2.3.2 (P2-01): 接続優先復旧ゲート。
 /// 復旧処理がサーバー接続枠を必要とする間、通常の並列ワーカー新規投入を一時譲歩させて 421 枯渇を防ぐ。
+/// WaitIfRecoveryPriorityActiveAsync は優先復旧完了で true、期限内に未完了なら false を返し、
+/// 呼び出し側が無条件に通常転送へ進まないよう制御できる。
 /// </summary>
 public sealed class RecoveryConnectionPriorityGate
 {
@@ -532,12 +657,12 @@ public sealed class RecoveryConnectionPriorityGate
         return new PriorityLease(this);
     }
 
-    public async Task WaitIfRecoveryPriorityActiveAsync(CancellationToken ct, TimeSpan? maxWait = null)
+    public async Task<bool> WaitIfRecoveryPriorityActiveAsync(CancellationToken ct, TimeSpan? maxWait = null)
     {
         Task waitTask;
         lock (_sync)
         {
-            if (_activePriorityCount == 0) return;
+            if (_activePriorityCount == 0) return true;
             waitTask = _idleTcs.Task;
         }
         Interlocked.Increment(ref _normalYieldCount);
@@ -549,12 +674,16 @@ public sealed class RecoveryConnectionPriorityGate
             if (finished == waitTask)
             {
                 delayCts.Cancel();
+                ct.ThrowIfCancellationRequested();
+                return !IsRecoveryPriorityActive;
             }
             ct.ThrowIfCancellationRequested();
+            return !IsRecoveryPriorityActive;
         }
         else
         {
             await waitTask.WaitAsync(ct).ConfigureAwait(false);
+            return !IsRecoveryPriorityActive;
         }
     }
 
@@ -587,7 +716,7 @@ public sealed class RecoveryConnectionPriorityGate
 }
 
 /// <summary>
-/// v2.3.0 / v2.3.1: Auto-Recovery 2.0 の実行結果・診断メトリクス（GUI・パフォーマンスレポート・AI診断ログ出力用）。
+/// v2.3.0 / v2.3.2: Auto-Recovery 2.0 の実行結果・診断メトリクス（GUI・パフォーマンスレポート・AI診断ログ出力用）。
 /// </summary>
 public sealed record AutoRecovery2Diagnostics(
     AutoRecoveryMode Mode,

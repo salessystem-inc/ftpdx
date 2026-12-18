@@ -1,3 +1,16 @@
+## [2.3.2] - 2026-12-18
+
+### Auto-Recovery 2.0 Hardening (All 1 P1 & 7 P2 Review Findings Resolved)
+- **P1-01 (Pre-Rename OLD Integrity Verification & Strict Ordering)**: Reordered `TrySafeRestoreOldToMainAsync()` to validate OLD ownership, regular-file kind, and `OriginalSize` BEFORE checking `MAIN == NotFound` immediately prior to rename, followed by post-rename verification.
+- **P2-01 (Enforced Circuit Breaker & Priority Gate Suppression)**: Added `TryAcquireTransferDispatchGateAsync()` so normal transfer workers never bypass an active recovery priority gate or an Open/Half-Open-busy Circuit Breaker.
+- **P2-02 (Accurate Failure Classification, Recovery Reset & Half-Open Lease Cleanup)**: Added `CircuitBreakerRequestLease` to guarantee Half-Open probe slot release on success, failure, cancellation, or exception; excluded auth/security/local/skip errors from failure accounting; reset `ConsecutiveFailures` on real transfer success even when `Closed`.
+- **P2-03 (Fresh Independent Reconnect on Final-Swap Unknown)**: `EnsureMainStillAbsentBeforeFinalSwapAsync()` now verifies via `CheckMainExistsWithFreshConnectionAsync` on retry attempts, notifies Auto-Turbo via `OnUnknownCommunicationFailure`, and propagates auth/security errors immediately.
+- **P2-04 (Durable Persistence of Restored State Before TEMP Cleanup)**: Persists `OldRemotePath = ""` and `State = TempPendingCleanup`/`Completed` immediately after `OLD -> MAIN` restore so subsequent TEMP cleanup failures never re-escalate restored files to `ManualReviewRequired`.
+- **P2-05 (Durable `UserCanceled` Persistence & Seamless Re-Upload)**: Guarantees `UserCanceled` durability on cancellation and allows `UserCanceledIncomplete` safe cleanup/restore during re-upload without ever auto-publishing canceled new files.
+- **P2-06 (End-to-End Total Recovery Budget Enforcement)**: Linked `totalBudgetToken` into `TransferCancellationContext` and capped all per-operation timeouts to remaining budget across recovery, re-upload pre-recovery, and final-swap re-verification.
+- **P2-07 (Strict Mode Re-Approval Workflow)**: Separated `StrictModeApprovalRequired` from hazardous `ManualReviewRequired` entries so GUI on-demand recovery with approval callback can safely re-approve, re-verify ownership/path, and resolve them.
+- **Production-Grade Regression Suite**: Added 528-file real loopback FTP test with non-overwrite RNTO rejection (forcing two-stage swap), 30ms WAN delay, local backup v1 SHA-256 verification, mid-transfer cancel, zero-manual-recovery same-process re-upload, and full v2 SHA-256 verification, plus targeted tests for P1-01, P2-01..P2-07, and corrupt Schema v6 WAL protection.
+
 ## [2.3.1] - 2026-12-18
 
 ### Critical & Important Fixes (All 4 P1 & 8 P2 Review Items Resolved)
