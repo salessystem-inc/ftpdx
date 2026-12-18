@@ -1076,16 +1076,20 @@ public sealed class AutoRecovery2Tests
                                     }
                                     case "STOR":
                                     {
-                                        // Simulate 30ms WAN RTT per uploaded file
-                                        await Task.Delay(30, srvCts.Token);
                                         string lp = ResolveLocal(ResolveRel(arg));
                                         Directory.CreateDirectory(Path.GetDirectoryName(lp)!);
                                         await writer.WriteLineAsync("150 Opening");
                                         if (dataL != null)
                                         {
-                                            using var dt = await dataL.AcceptTcpClientAsync(srvCts.Token);
-                                            using var fs = File.Create(lp);
-                                            await dt.GetStream().CopyToAsync(fs, srvCts.Token);
+                                            using var acceptCts = CancellationTokenSource.CreateLinkedTokenSource(srvCts.Token);
+                                            acceptCts.CancelAfter(TimeSpan.FromSeconds(5));
+                                            using var dt = await dataL.AcceptTcpClientAsync(acceptCts.Token);
+                                            using (var fs = File.Create(lp))
+                                            {
+                                                await dt.GetStream().CopyToAsync(fs, srvCts.Token);
+                                            }
+                                            // Simulate 30ms WAN RTT after file stream is closed (prevents orphan file creation after client cancel)
+                                            await Task.Delay(30, srvCts.Token);
                                         }
                                         await writer.WriteLineAsync("226 Complete");
                                         break;
@@ -1121,9 +1125,27 @@ public sealed class AutoRecovery2Tests
                                         break;
                                     }
                                     case "DELE":
-                                        try { if (File.Exists(ResolveLocal(ResolveRel(arg)))) File.Delete(ResolveLocal(ResolveRel(arg))); } catch (IOException) { }
-                                        await writer.WriteLineAsync("250 Deleted");
+                                    {
+                                        string delPath = ResolveLocal(ResolveRel(arg));
+                                        bool deletedOk = true;
+                                        for (int delTry = 0; delTry < 10; delTry++)
+                                        {
+                                            if (!File.Exists(delPath)) { deletedOk = true; break; }
+                                            try
+                                            {
+                                                File.Delete(delPath);
+                                                deletedOk = true;
+                                                break;
+                                            }
+                                            catch (IOException)
+                                            {
+                                                deletedOk = false;
+                                                await Task.Delay(20, srvCts.Token);
+                                            }
+                                        }
+                                        await writer.WriteLineAsync(deletedOk ? "250 Deleted" : "450 File busy");
                                         break;
+                                    }
                                     case "QUIT":
                                         await writer.WriteLineAsync("221 Bye");
                                         return;
@@ -1205,13 +1227,20 @@ public sealed class AutoRecovery2Tests
                 Assert.True(File.Exists(srvFile), $"Missing server file: {kv.Key}");
                 Assert.Equal(kv.Value, Sha256FileHex(srvFile));
             }
-            Assert.Empty(Directory.GetFiles(serverRoot, "*ftpdx*", SearchOption.AllDirectories));
+            var serverLeftovers = Directory.GetFiles(serverRoot, "*ftpdx*", SearchOption.AllDirectories);
+            Assert.True(serverLeftovers.Length == 0,
+                $"Found {serverLeftovers.Length} leftover *ftpdx* files on server: " + string.Join(", ", serverLeftovers));
 
-            // Verify protected v1 local backup snapshot contains all 528 original v1 files with exact v1 SHA-256!
-            var backupFiles = Directory.GetFiles(backupRoot, "item_*.bin", SearchOption.AllDirectories);
-            Assert.Equal(totalFiles, backupFiles.Length);
+            // Verify protected v1 local backup snapshot contains all 528 original v1 files with exact v1 SHA-256
+            // (and any pre-overwrite safety re-backup copies created when server has no HASH/MDTM also match v1 SHA-256)!
+            var allBackupFiles = Directory.GetFiles(backupRoot, "item_*.bin", SearchOption.AllDirectories);
+            var initialBackupFiles = allBackupFiles
+                .Where(p => !Path.GetFileName(p).Contains(".before_overwrite_", StringComparison.OrdinalIgnoreCase))
+                .ToArray();
+            Assert.Equal(totalFiles, initialBackupFiles.Length);
+
             var backupByRel = new Dictionary<string, string>(StringComparer.Ordinal);
-            foreach (string bf in backupFiles)
+            foreach (string bf in initialBackupFiles)
             {
                 string fname = Path.GetFileName(bf);
                 string parent = Path.GetFileName(Path.GetDirectoryName(bf)!);
@@ -1221,6 +1250,16 @@ public sealed class AutoRecovery2Tests
             {
                 Assert.True(backupByRel.TryGetValue(kv.Key, out string? actualBkSha), $"Missing local backup for {kv.Key}");
                 Assert.Equal(kv.Value, actualBkSha);
+            }
+            foreach (string rebk in allBackupFiles.Where(p => Path.GetFileName(p).Contains(".before_overwrite_", StringComparison.OrdinalIgnoreCase)))
+            {
+                string fname = Path.GetFileName(rebk);
+                int tagIdx = fname.IndexOf(".before_overwrite_", StringComparison.OrdinalIgnoreCase);
+                string baseName = fname[..tagIdx] + ".bin";
+                string parent = Path.GetFileName(Path.GetDirectoryName(rebk)!);
+                string relKey = $"{parent}/{baseName}";
+                Assert.True(expectedOldSha.TryGetValue(relKey, out string? expectedV1Sha), $"Unexpected re-backup file {rebk}");
+                Assert.Equal(expectedV1Sha, Sha256FileHex(rebk));
             }
 
             await engine.DisconnectAsync();
