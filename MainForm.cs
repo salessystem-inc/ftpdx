@@ -15,7 +15,7 @@ namespace FTPDX;
 
 public class MainForm : Form
 {
-    private const string AppVersion = "v2.3.14";
+    private const string AppVersion = "v2.3.15";
 
     private readonly FtpTransferEngine _engine = new();
     private CancellationTokenSource? _transferCts;
@@ -6276,7 +6276,7 @@ public class MainForm : Form
         var btnClose = CreateButton(T("common.close"), padH: 12);
         btnClose.Click += (_, _) => form.Close();
 
-        // v2.3.14: 従来の 7 個の個別操作ボタンは「詳細・個別操作 ▾」ドロップダウンへ集約し、迷わず操作できる 5 ボタン構成へ刷新
+        // v2.3.15: 従来の 7 個の個別操作ボタンは「詳細・個別操作 ▾」ドロップダウンへ集約し、迷わず操作できる 5 ボタン構成へ刷新
         var btnInspect = new ToolStripMenuItem(T("recovery.btn_inspect"));
         var btnDownloadCand = new ToolStripMenuItem(T("recovery.btn_download_cand"));
         var btnRestoreSelected = new ToolStripMenuItem(T("recovery.btn_restore_selected"));
@@ -6410,7 +6410,7 @@ public class MainForm : Form
             if (lvCandidates.Items.Count > 0) lvCandidates.Items[0].Selected = true;
         }
 
-        bool IsJapaneseUi() => string.Equals(LocalizationManager.CurrentLanguage, "ja", StringComparison.OrdinalIgnoreCase);
+        bool IsJapaneseUi() => string.Equals(LocalizationManager.CurrentCode, "ja", StringComparison.OrdinalIgnoreCase);
 
         void RenderEntryDetail(UploadJournalEntry e, FtpTransferEngine.RecoveryRemoteStatus? liveSt)
         {

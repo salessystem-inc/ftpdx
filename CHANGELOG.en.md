@@ -1,3 +1,10 @@
+## [2.3.15] - 2026-12-20
+
+### Windows (WinForms), macOS & Linux (Avalonia) Build Fixes
+- **`MainForm.cs` & `src/FTPDX.Desktop/DesktopDialogs.cs` (CS0117)**: Replaced 3 references to non-existent `LocalizationManager.CurrentLanguage` with `LocalizationManager.CurrentCode`.
+- **`src/FTPDX.Desktop/DesktopDialogs.cs` (CS1039 / CS1010)**: Escaped the literal newline inside the interpolated string in `UpdateHintForEntry()` (L827) as `
+`.
+
 ## [2.3.14] - 2026-12-20
 
 ### GitHub Actions Test Suite Stabilization (All 7 Failures & CS8604 Warning Resolved)

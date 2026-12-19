@@ -1,3 +1,10 @@
+## [2.3.15] - 2026-12-20
+
+### Windows（WinForms）・macOS・Linux（Avalonia）ビルドエラー完全修正
+- **`MainForm.cs` / `src/FTPDX.Desktop/DesktopDialogs.cs`（CS0117 修正）**: 誤ったプロパティ名 `LocalizationManager.CurrentLanguage`（計 3 箇所）を正しい `LocalizationManager.CurrentCode` へ修正。
+- **`src/FTPDX.Desktop/DesktopDialogs.cs`（CS1039 / CS1010 修正）**: `UpdateHintForEntry()` L827 の補間文字列内に混入していた生改行を `
+` エスケープへ修正。
+
 ## [2.3.14] - 2026-12-20
 
 ### GitHub Actions 回帰テスト 7 件全解消・非準拠 FTP サーバー向け `HASH` 応答フォールバック強化

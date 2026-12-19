@@ -744,7 +744,7 @@ internal static class DesktopDialogs
             {
                 if (e == null) return new TextBlock();
                 var g = new Grid { ColumnDefinitions = ColumnDefinitions.Parse("240,130,200,*") };
-                bool jaUi = string.Equals(LocalizationManager.CurrentLanguage, "ja", StringComparison.OrdinalIgnoreCase);
+                bool jaUi = string.Equals(LocalizationManager.CurrentCode, "ja", StringComparison.OrdinalIgnoreCase);
                 var c0 = new TextBlock { Text = e.RemotePath, TextTrimming = TextTrimming.CharacterEllipsis };
                 var c1 = new TextBlock { Text = e.PendingStrictApproval ? $"{e.State} (承認待ち)" : e.State.ToString(), Margin = new Thickness(6, 0) };
                 var c2 = new TextBlock { Text = $"{e.ManualReviewReasonCode}: {AutoRecovery2Classifier.DescribeManualReviewReason(e.ManualReviewReasonCode, jaUi)}", Margin = new Thickness(6, 0), TextTrimming = TextTrimming.CharacterEllipsis };
@@ -817,15 +817,14 @@ internal static class DesktopDialogs
         void UpdateHintForEntry(UploadJournalEntry? sel, FtpTransferEngine.RecoveryRemoteStatus? st)
         {
             if (sel == null) { lblHint.Text = T("recovery.none"); return; }
-            bool jaUi = string.Equals(LocalizationManager.CurrentLanguage, "ja", StringComparison.OrdinalIgnoreCase);
+            bool jaUi = string.Equals(LocalizationManager.CurrentCode, "ja", StringComparison.OrdinalIgnoreCase);
             string reasonDesc = AutoRecovery2Classifier.DescribeManualReviewReason(sel.ManualReviewReasonCode, jaUi);
             string priorStr = sel.PriorStateBeforeManualReview.HasValue ? $" / 元工程={sel.PriorStateBeforeManualReview.Value}" : "";
             string liveStr = st != null
                 ? $"[最新状態: MAIN={st.MainExistence}, OLD={st.OldExistence}, TEMP={st.TempExistence}]"
                 : (!string.IsNullOrWhiteSpace(sel.LastVerifiedServerSummary) ? $"[最終確認: {sel.LastVerifiedServerSummary}]" : "");
             string blockStr = !string.IsNullOrWhiteSpace(sel.ManualReviewBlockingReason) ? sel.ManualReviewBlockingReason : sel.Note;
-            lblHint.Text = $"{sel.State}{priorStr} | {sel.ManualReviewReasonCode}: {reasonDesc} {liveStr}
-{blockStr}";
+            lblHint.Text = $"{sel.State}{priorStr} | {sel.ManualReviewReasonCode}: {reasonDesc} {liveStr}\n{blockStr}";
         }
 
         void RefreshButtons()
