@@ -710,6 +710,17 @@
     "menu.cmd.run_auto_recovery": "Run Auto-Recovery 2.0 Now...",
     "status.auto_recovery_done": "Auto-Recovery 2.0 finished: {0:N0} auto-resolved, {1:N0} pending, {2:N0} manual review",
     "recovery.strict_confirm_title": "Auto-Recovery Strict Mode Approval",
-    "recovery.strict_confirm_body": "Strict mode requires explicit approval before modifying files on the server.\n\nOperation: {0}\nTarget: {1}\nDetail: {2}\n\nProceed with this recovery operation?"
+    "recovery.strict_confirm_body": "Strict mode requires explicit approval before modifying files on the server.\n\nOperation: {0}\nTarget: {1}\nDetail: {2}\n\nProceed with this recovery operation?",
+    "recovery.simple_desc": "Start by clicking '1. Safe Batch Auto-Recover'. FTPDX re-verifies live server states and automatically resolves only entries proven safe (never forces destructive deletion or blind unlocks). For any remaining items, use 'Individual Actions ▾' or 'Copy AI Diagnostic Log'.",
+    "recovery.btn_auto_recover_all": "1. Safe Batch Auto-Recover",
+    "recovery.btn_inspect_all": "2. Re-verify All Live States",
+    "recovery.btn_advanced_menu": "Individual Actions ▾",
+    "recovery.btn_copy_ai_diag": "Copy AI Diagnostic Log",
+    "recovery.col_reason": "Stop Reason",
+    "recovery.batch_inspect_done": "Re-verified live server states for all {0:N0} pending entries (read-only).",
+    "recovery.batch_auto_done": "Batch auto-recovery completed.\n- Auto-resolved: {0:N0} (prior manual-review rescued: {1:N0})\n- Pending re-verify: {2:N0}\n- Manual review required: {3:N0}",
+    "recovery.ai_diag_copied": "Copied AI recovery diagnostic report ({0:N0} entries) to clipboard.",
+    "recovery.preservation_confirm_title": "Confirm Recovery-Dedicated Preservation Re-Upload",
+    "recovery.preservation_confirm_body": "This upload includes up to {0:N0} prior pending recovery entries.\nFor entries without comparable expected SHA-256 hashes, durably preserve all live server candidates (MAIN / OLD / TEMP) with SHA-256 verification into the dedicated PC recovery preservation folder before proceeding with authorized overwrite?\n\n- Preservation folder: {1}\n- Regular auto-backup setting: {2}\n\n(Shown once per batch; confirmed third-party changes, missing-original suspects, and directory conflicts remain strictly protected.)"
   }
 }

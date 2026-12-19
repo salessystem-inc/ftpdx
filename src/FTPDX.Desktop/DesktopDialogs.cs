@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.IO;
@@ -725,7 +725,7 @@ internal static class DesktopDialogs
             if (busy) e.Cancel = true;
         };
 
-        var lblDesc = new TextBlock { Text = T("recovery.desc"), TextWrapping = TextWrapping.Wrap, Foreground = theme.TextSecondary, Margin = new Thickness(0, 0, 0, 8) };
+        var lblDesc = new TextBlock { Text = T("recovery.simple_desc"), TextWrapping = TextWrapping.Wrap, Foreground = theme.TextSecondary, Margin = new Thickness(0, 0, 0, 8) };
         DockPanel.SetDock(lblDesc, Dock.Top);
         root.Children.Add(lblDesc);
 
@@ -743,11 +743,12 @@ internal static class DesktopDialogs
             ItemTemplate = new FuncDataTemplate<UploadJournalEntry>((e, _) =>
             {
                 if (e == null) return new TextBlock();
-                var g = new Grid { ColumnDefinitions = ColumnDefinitions.Parse("280,140,140,*") };
+                var g = new Grid { ColumnDefinitions = ColumnDefinitions.Parse("240,130,200,*") };
+                bool jaUi = string.Equals(LocalizationManager.CurrentLanguage, "ja", StringComparison.OrdinalIgnoreCase);
                 var c0 = new TextBlock { Text = e.RemotePath, TextTrimming = TextTrimming.CharacterEllipsis };
-                var c1 = new TextBlock { Text = e.State.ToString(), Margin = new Thickness(6, 0) };
-                var c2 = new TextBlock { Text = e.UpdatedAtUtc, Margin = new Thickness(6, 0), TextTrimming = TextTrimming.CharacterEllipsis };
-                var c3 = new TextBlock { Text = e.Note, Margin = new Thickness(6, 0), TextTrimming = TextTrimming.CharacterEllipsis, Foreground = theme.TextSecondary };
+                var c1 = new TextBlock { Text = e.PendingStrictApproval ? $"{e.State} (承認待ち)" : e.State.ToString(), Margin = new Thickness(6, 0) };
+                var c2 = new TextBlock { Text = $"{e.ManualReviewReasonCode}: {AutoRecovery2Classifier.DescribeManualReviewReason(e.ManualReviewReasonCode, jaUi)}", Margin = new Thickness(6, 0), TextTrimming = TextTrimming.CharacterEllipsis };
+                var c3 = new TextBlock { Text = !string.IsNullOrWhiteSpace(e.ManualReviewBlockingReason) ? e.ManualReviewBlockingReason : e.Note, Margin = new Thickness(6, 0), TextTrimming = TextTrimming.CharacterEllipsis, Foreground = theme.TextSecondary };
                 Grid.SetColumn(c0, 0); Grid.SetColumn(c1, 1); Grid.SetColumn(c2, 2); Grid.SetColumn(c3, 3);
                 g.Children.Add(c0); g.Children.Add(c1); g.Children.Add(c2); g.Children.Add(c3);
                 return g;
@@ -778,20 +779,53 @@ internal static class DesktopDialogs
 
         var lblHint = new TextBlock { Text = T("recovery.inspect_hint"), Foreground = theme.AccentWarning, Margin = new Thickness(0, 8, 0, 4), TextWrapping = TextWrapping.Wrap };
 
+        var batchLiveStatuses = new Dictionary<string, FtpTransferEngine.RecoveryRemoteStatus>(StringComparer.Ordinal);
         var actionWrap = new WrapPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 10, 0, 0) };
-        var btnInspect = MakeButton(T("recovery.btn_inspect"), theme, theme.AccentPrimary);
-        var btnDownload = MakeButton(T("recovery.btn_download_cand"), theme);
-        var btnRestore = MakeButton(T("recovery.btn_restore_selected"), theme, theme.AccentWarning);
-        var btnDeleteOne = MakeButton(T("recovery.btn_delete_selected"), theme, theme.AccentDanger);
-        var btnKeepMain = MakeButton(T("recovery.btn_keep_main"), theme, theme.AccentSuccess);
-        var btnKeepAll = MakeButton(T("recovery.btn_keep_all_unlock"), theme);
-        var btnCloseGone = MakeButton(T("recovery.btn_close_all_gone"), theme);
+        var btnAutoRecoverAll = MakeButton(T("recovery.btn_auto_recover_all"), theme, theme.AccentPrimary);
+        var btnInspectAll = MakeButton(T("recovery.btn_inspect_all"), theme);
+        var btnAdvancedMenu = MakeButton(T("recovery.btn_advanced_menu"), theme);
+        var btnCopyAiDiag = MakeButton(T("recovery.btn_copy_ai_diag"), theme);
         var btnClose = MakeButton(T("common.close"), theme);
 
-        foreach (var b in new[] { btnInspect, btnDownload, btnRestore, btnDeleteOne, btnKeepMain, btnKeepAll, btnCloseGone, btnClose })
+        // v2.3.6: 個別 7 操作を MenuFlyout へ集約し、迷わず押せる 5 ボタン構成へ簡素化
+        var btnInspect = new MenuItem { Header = T("recovery.btn_inspect") };
+        var btnDownload = new MenuItem { Header = T("recovery.btn_download_cand") };
+        var btnKeepMain = new MenuItem { Header = T("recovery.btn_keep_main") };
+        var btnRestore = new MenuItem { Header = T("recovery.btn_restore_selected") };
+        var btnDeleteOne = new MenuItem { Header = T("recovery.btn_delete_selected") };
+        var btnKeepAll = new MenuItem { Header = T("recovery.btn_keep_all_unlock") };
+        var btnCloseGone = new MenuItem { Header = T("recovery.btn_close_all_gone") };
+
+        var advFlyout = new MenuFlyout();
+        advFlyout.Items.Add(btnInspect);
+        advFlyout.Items.Add(btnDownload);
+        advFlyout.Items.Add(new Separator());
+        advFlyout.Items.Add(btnKeepMain);
+        advFlyout.Items.Add(btnRestore);
+        advFlyout.Items.Add(btnDeleteOne);
+        advFlyout.Items.Add(new Separator());
+        advFlyout.Items.Add(btnKeepAll);
+        advFlyout.Items.Add(btnCloseGone);
+        btnAdvancedMenu.Flyout = advFlyout;
+
+        foreach (var b in new[] { btnAutoRecoverAll, btnInspectAll, btnAdvancedMenu, btnCopyAiDiag, btnClose })
         {
             b.Margin = new Thickness(0, 0, 6, 6);
             actionWrap.Children.Add(b);
+        }
+
+        void UpdateHintForEntry(UploadJournalEntry? sel, FtpTransferEngine.RecoveryRemoteStatus? st)
+        {
+            if (sel == null) { lblHint.Text = T("recovery.none"); return; }
+            bool jaUi = string.Equals(LocalizationManager.CurrentLanguage, "ja", StringComparison.OrdinalIgnoreCase);
+            string reasonDesc = AutoRecovery2Classifier.DescribeManualReviewReason(sel.ManualReviewReasonCode, jaUi);
+            string priorStr = sel.PriorStateBeforeManualReview.HasValue ? $" / 元工程={sel.PriorStateBeforeManualReview.Value}" : "";
+            string liveStr = st != null
+                ? $"[最新状態: MAIN={st.MainExistence}, OLD={st.OldExistence}, TEMP={st.TempExistence}]"
+                : (!string.IsNullOrWhiteSpace(sel.LastVerifiedServerSummary) ? $"[最終確認: {sel.LastVerifiedServerSummary}]" : "");
+            string blockStr = !string.IsNullOrWhiteSpace(sel.ManualReviewBlockingReason) ? sel.ManualReviewBlockingReason : sel.Note;
+            lblHint.Text = $"{sel.State}{priorStr} | {sel.ManualReviewReasonCode}: {reasonDesc} {liveStr}
+{blockStr}";
         }
 
         void RefreshButtons()
@@ -803,6 +837,10 @@ internal static class DesktopDialogs
             bool allGone = inspected && lastStatus!.Candidates.All(c => c.Existence == RemoteFileExistence.NotFound);
 
             bool roMode = engine.IsReadOnlySession;
+            btnAutoRecoverAll.IsEnabled = !roMode && !busy && entries.Count > 0;
+            btnInspectAll.IsEnabled = !busy && entries.Count > 0;
+            btnAdvancedMenu.IsEnabled = !busy && hasEntry;
+            btnCopyAiDiag.IsEnabled = !busy && entries.Count > 0;
             btnInspect.IsEnabled = !busy && hasEntry;
             btnDownload.IsEnabled = !busy && inspected && lastStatus!.Candidates.Any(c => c.Existence == RemoteFileExistence.Exists);
             btnRestore.IsEnabled = !roMode && !busy && inspected && isAuxExists;
@@ -815,6 +853,7 @@ internal static class DesktopDialogs
 
         async Task ReloadEntriesAsync()
         {
+            batchLiveStatuses.Clear();
             entries.Clear();
             candidates.Clear();
             lastStatus = null;
@@ -823,6 +862,7 @@ internal static class DesktopDialogs
                 var latest = await engine.GetPendingRecoveryEntriesAsync();
                 foreach (var e in latest) entries.Add(e);
                 if (entries.Count > 0) lvEntries.SelectedIndex = 0;
+                else lblHint.Text = T("recovery.none");
             }
             catch (Exception ex)
             {
@@ -840,7 +880,102 @@ internal static class DesktopDialogs
         {
             candidates.Clear();
             lastStatus = null;
+            if (lvEntries.SelectedItem is UploadJournalEntry sel)
+            {
+                if (batchLiveStatuses.TryGetValue(sel.Id, out var cachedSt))
+                {
+                    lastStatus = cachedSt;
+                    foreach (var c in cachedSt.Candidates) candidates.Add(c);
+                }
+                UpdateHintForEntry(sel, lastStatus);
+            }
             RefreshButtons();
+        };
+
+        btnAutoRecoverAll.Click += async (_, _) =>
+        {
+            if (!engine.IsConnected) return;
+            busy = true; RefreshButtons();
+            try
+            {
+                Func<StrictRecoveryMutationRequest, CancellationToken, Task<bool>>? strictConfirm =
+                    engine.AutoRecoveryMode == AutoRecoveryMode.Strict
+                        ? async (req, tok) =>
+                        {
+                            if (tok.IsCancellationRequested) return false;
+                            return await Avalonia.Threading.Dispatcher.UIThread.InvokeAsync(async () =>
+                                await ShowConfirmAsync(
+                                    dlg,
+                                    T("recovery.strict_confirm_title"),
+                                    T("recovery.strict_confirm_body", req.OperationKind, req.TargetPath, req.Summary),
+                                    theme,
+                                    dangerAccent: true));
+                        }
+                        : null;
+
+                var summary = await engine.RunOnDemandAutoRecoveryAsync(
+                    reevaluateManualReview: true,
+                    log: log,
+                    ct: CancellationToken.None,
+                    confirmStrictServerMutationAsync: strictConfirm);
+                await ReloadEntriesAsync();
+                await ShowMessageAsync(
+                    dlg,
+                    T("recovery.title"),
+                    T("recovery.batch_auto_done", summary.AutoResolvedCount, summary.PriorManualReviewResolvedCount, summary.StillPendingCount, summary.ManualReviewCount),
+                    theme);
+            }
+            catch (Exception ex)
+            {
+                await ShowMessageAsync(dlg, T("recovery.title"), ex.Message, theme, isError: true);
+            }
+            finally { busy = false; RefreshButtons(); }
+        };
+
+        btnInspectAll.Click += async (_, _) =>
+        {
+            if (entries.Count == 0) return;
+            busy = true; RefreshButtons();
+            try
+            {
+                var snap = entries.ToList();
+                var inspectedMap = await engine.InspectAllPendingRecoveryEntriesAsync(
+                    snap,
+                    (done, tot, path) => Avalonia.Threading.Dispatcher.UIThread.Post(() => lblHint.Text = $"[{done}/{tot}] サーバー状態を再検証中... {path}"),
+                    CancellationToken.None);
+                batchLiveStatuses.Clear();
+                foreach (var kv in inspectedMap) batchLiveStatuses[kv.Key] = kv.Value;
+
+                if (lvEntries.SelectedItem is UploadJournalEntry sel && batchLiveStatuses.TryGetValue(sel.Id, out var selSt))
+                {
+                    lastStatus = selSt;
+                    candidates.Clear();
+                    foreach (var c in selSt.Candidates) candidates.Add(c);
+                    UpdateHintForEntry(sel, selSt);
+                }
+                else
+                {
+                    lblHint.Text = T("recovery.batch_inspect_done", inspectedMap.Count);
+                }
+                log($"[Auto-Recovery 2.1] {T("recovery.batch_inspect_done", inspectedMap.Count)}");
+            }
+            catch (Exception ex)
+            {
+                await ShowMessageAsync(dlg, T("recovery.title"), ex.Message, theme, isError: true);
+            }
+            finally { busy = false; RefreshButtons(); }
+        };
+
+        btnCopyAiDiag.Click += async (_, _) =>
+        {
+            if (entries.Count == 0) return;
+            string report = engine.BuildAiRecoveryDiagnosticReport(entries.ToList(), batchLiveStatuses);
+            var top = TopLevel.GetTopLevel(dlg);
+            if (top?.Clipboard != null)
+            {
+                await top.Clipboard.SetTextAsync(report);
+                await ShowMessageAsync(dlg, T("recovery.title"), T("recovery.ai_diag_copied", entries.Count), theme);
+            }
         };
         lvCandidates.SelectionChanged += (_, _) => RefreshButtons();
 
@@ -851,9 +986,10 @@ internal static class DesktopDialogs
             try
             {
                 lastStatus = await engine.InspectRecoveryEntryAsync(entry, CancellationToken.None);
+                batchLiveStatuses[entry.Id] = lastStatus;
                 candidates.Clear();
                 foreach (var c in lastStatus.Candidates) candidates.Add(c);
-                lblHint.Text = T("recovery.cand_header");
+                UpdateHintForEntry(entry, lastStatus);
             }
             catch (Exception ex)
             {

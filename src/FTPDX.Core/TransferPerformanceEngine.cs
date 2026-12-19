@@ -124,7 +124,9 @@ public sealed record WorkerJobResult<TClient>(
     string? AuthFatalMessage = null,
     bool IsSecurityRejected = false,
     string? SecurityRejectedMessage = null,
-    bool RequeueJob = false) where TClient : class;
+    bool RequeueJob = false,
+    bool DeferForReverify = false,
+    DateTime? DeferReverifyUntilUtc = null) where TClient : class;
 
 public sealed record ManagedWorkerPoolSummary(
     int EverConnectedWorkers,
@@ -141,7 +143,9 @@ public sealed record ManagedWorkerPoolSummary(
     string? AuthFailureMessage = null,
     string? SecurityRejectedMessage = null,
     string? UnexpectedExceptionMessage = null,
-    string? ReplacementLimitMessage = null)
+    string? ReplacementLimitMessage = null,
+    int DeferredReverifyScheduledCount = 0,
+    int DeferredReverifyExpiredCount = 0)
 {
     public IReadOnlyList<Exception> UnexpectedExceptions => UnexpectedWorkerExceptions ?? Array.Empty<Exception>();
 
@@ -792,6 +796,8 @@ public sealed class AutoTurboConcurrencyController
     // v2.3.0: Auto-Recovery 2.0 Circuit Breaker 連携状態（連続障害・421/Unknownバースト時の即時並列抑止）
     private RecoveryCircuitBreakerState _circuitBreakerState = RecoveryCircuitBreakerState.Closed;
     private int _circuitBreakerTripCount;
+    private long _lastAppliedCircuitBreakerEpoch = -1;
+    private long _lastAppliedOpenTripEpoch = -1;
     private bool _recoveryPriorityPaused;
 
     public AutoTurboConcurrencyController(
@@ -864,31 +870,76 @@ public sealed class AutoTurboConcurrencyController
     /// <summary>
     /// v2.3.0: Circuit Breaker 発火／半開／復帰に連動して Auto-Turbo 並列上限を段階制御する。
     /// </summary>
+    /// <summary>
+    /// v2.3.0 / v2.3.7 (P2-03): Circuit Breaker 発火／半開／復帰に連動して Auto-Turbo 並列上限を段階制御する。
+    /// 一意の circuitBreakerEpoch によりロック内で同一トリップの減速・集計を厳密に 1 回だけ適用し、
+    /// 16・32 ワーカーから同時に通知されても重複減速しない。
+    /// </summary>
     public (bool Decreased, int PreviousLimit, int AppliedLimit) ApplyCircuitBreakerState(
         RecoveryCircuitBreakerState state,
-        bool isFreshTrip = false)
+        bool isFreshTrip = false,
+        long circuitBreakerEpoch = -1)
     {
         lock (_sync)
         {
             int prev = _currentLimit;
-            // v2.3.5: 既に同一状態へ遷移済みかつ新規トリップでない重複通知は冪等 (no-op) とし、
-            // 複数ワーカーの待機ポーリングによって並列上限が連続半減 (8->4->2->1) する現象を防止する。
+            // v2.3.8 (P2-03): 全状態 (Closed / HalfOpen / Open) を通じて最後に適用した Epoch を単一管理し、
+            // 旧世代 (circuitBreakerEpoch < _lastAppliedCircuitBreakerEpoch) の遅延通知では
+            // 減速だけでなく _circuitBreakerState 自体の書き換えも一切行わない完全 no-op とする。
+            if (circuitBreakerEpoch >= 0)
+            {
+                if (circuitBreakerEpoch < _lastAppliedCircuitBreakerEpoch)
+                {
+                    return (false, prev, _currentLimit);
+                }
+                if (circuitBreakerEpoch == _lastAppliedCircuitBreakerEpoch)
+                {
+                    if (state == RecoveryCircuitBreakerState.Open && circuitBreakerEpoch <= _lastAppliedOpenTripEpoch)
+                    {
+                        return (false, prev, _currentLimit);
+                    }
+                    if (_circuitBreakerState == state)
+                    {
+                        return (false, prev, _currentLimit);
+                    }
+                }
+            }
+
+            if (state == RecoveryCircuitBreakerState.Open)
+            {
+                if (circuitBreakerEpoch >= 0 && circuitBreakerEpoch <= _lastAppliedOpenTripEpoch)
+                {
+                    return (false, prev, _currentLimit);
+                }
+                if (circuitBreakerEpoch < 0 && _circuitBreakerState == RecoveryCircuitBreakerState.Open && !isFreshTrip)
+                {
+                    return (false, prev, _currentLimit);
+                }
+                if (circuitBreakerEpoch >= 0)
+                {
+                    _lastAppliedCircuitBreakerEpoch = circuitBreakerEpoch;
+                    _lastAppliedOpenTripEpoch = circuitBreakerEpoch;
+                }
+                _circuitBreakerState = RecoveryCircuitBreakerState.Open;
+                if (isFreshTrip || circuitBreakerEpoch >= 0) _circuitBreakerTripCount++;
+                _consecutiveSuccesses = 0;
+                _safetyEpoch++;
+                int reduced = Math.Max(1, prev / 2);
+                if ((isFreshTrip || circuitBreakerEpoch >= 0) && reduced >= prev && prev > 1) reduced = prev - 1;
+                _currentLimit = reduced;
+                _lastAdjustUtc = _utcNowProvider();
+                return (_currentLimit < prev, prev, _currentLimit);
+            }
+
+            if (circuitBreakerEpoch >= 0)
+            {
+                _lastAppliedCircuitBreakerEpoch = circuitBreakerEpoch;
+            }
             if (_circuitBreakerState == state && !isFreshTrip)
             {
                 return (false, prev, _currentLimit);
             }
             _circuitBreakerState = state;
-            if (state == RecoveryCircuitBreakerState.Open)
-            {
-                if (isFreshTrip) _circuitBreakerTripCount++;
-                _consecutiveSuccesses = 0;
-                _safetyEpoch++;
-                int reduced = Math.Max(1, prev / 2);
-                if (isFreshTrip && reduced >= prev && prev > 1) reduced = prev - 1;
-                _currentLimit = reduced;
-                _lastAdjustUtc = _utcNowProvider();
-                return (_currentLimit < prev, prev, _currentLimit);
-            }
             if (state == RecoveryCircuitBreakerState.HalfOpen)
             {
                 _consecutiveSuccesses = 0;
@@ -899,6 +950,11 @@ public sealed class AutoTurboConcurrencyController
             return (false, prev, _currentLimit);
         }
     }
+
+    public (bool Decreased, int PreviousLimit, int AppliedLimit) ApplyCircuitBreakerSnapshot(
+        CircuitBreakerSnapshot snapshot,
+        bool isFreshTrip = false)
+        => ApplyCircuitBreakerState(snapshot.State, isFreshTrip: isFreshTrip, circuitBreakerEpoch: snapshot.Epoch);
 
     public bool TryBeginWorkerConnect(int workerId)
     {
@@ -1265,10 +1321,140 @@ public sealed class AutoTurboConcurrencyController
         Action<int, int>? onEvaluateManualCompression = null,
         Action<int, int, int>? onEvaluateManualCompressionWithRemaining = null,
         Func<int, bool>? shouldSkipInitialStaggerForWorker = null,
-        Func<TClient, CancellationToken, ValueTask<bool>>? tryReturnHealthyClientOnCleanExitAsync = null) where TClient : class
+        Func<TClient, CancellationToken, ValueTask<bool>>? tryReturnHealthyClientOnCleanExitAsync = null,
+        Func<TJob, string>? deferredJobKeySelector = null,
+        Action<TJob, int>? onDeferredReverifyExpired = null,
+        int maxDeferredReverifyAttemptsPerJob = 4,
+        TimeSpan? maxTotalDeferredWait = null,
+        TimeSpan? maxPerJobDeferredWait = null,
+        Func<DateTime>? utcNowProvider = null) where TClient : class
     {
         var requeue = new ConcurrentQueue<TJob>();
+        // BUILD-02 (v2.3.8): remainingJobs をローカル関数より前に必ず宣言する
         int remainingJobs = totalJobCount;
+        Func<DateTime> nowUtcFn = utcNowProvider ?? (() => DateTime.UtcNow);
+
+        // v2.3.8 (P2-02): 各ジョブの「最初の復旧待ち登録時刻」基準の期限管理（転送開始時刻基準を廃止）。
+        // 登録・昇格・ドレインの全経路で同一の期限判定ルールを適用する。
+        var deferredLock = new object();
+        var deferredItems = new List<(TJob Job, string Key, DateTime DueUtc, DateTime FirstDeferredUtc, int Attempts)>();
+        var deferredInQueueKeys = new HashSet<string>(StringComparer.Ordinal);
+        var deferredAttemptCounts = new Dictionary<string, int>(StringComparer.Ordinal);
+        var deferredFirstEnqueuedUtcMap = new Dictionary<string, DateTime>(StringComparer.Ordinal);
+        DateTime? firstAnyDeferredUtc = null;
+        int deferredScheduledTotal = 0;
+        int deferredExpiredTotal = 0;
+        int effectiveMaxDeferredAttempts = Math.Max(1, maxDeferredReverifyAttemptsPerJob);
+        TimeSpan effectiveMaxPerJobDeferredWait = maxPerJobDeferredWait ?? maxTotalDeferredWait ?? TimeSpan.FromSeconds(45);
+        TimeSpan effectiveMaxGlobalDeferredWait = maxTotalDeferredWait.HasValue
+            ? (maxTotalDeferredWait.Value > effectiveMaxPerJobDeferredWait ? maxTotalDeferredWait.Value : effectiveMaxPerJobDeferredWait)
+            : TimeSpan.FromMinutes(10);
+
+        string GetDeferredKey(TJob j) => deferredJobKeySelector != null ? deferredJobKeySelector(j) : (j?.ToString() ?? Guid.NewGuid().ToString("N"));
+
+        bool IsDeferredItemExpiredLocked(DateTime firstDeferredUtc, DateTime nowUtc)
+        {
+            if (nowUtc - firstDeferredUtc >= effectiveMaxPerJobDeferredWait) return true;
+            if (firstAnyDeferredUtc.HasValue && nowUtc - firstAnyDeferredUtc.Value >= effectiveMaxGlobalDeferredWait) return true;
+            return false;
+        }
+
+        int PromoteDueDeferredLocked(DateTime nowUtc, out List<(TJob Job, int Attempts)>? expiredOut)
+        {
+            int promoted = 0;
+            expiredOut = null;
+            for (int i = deferredItems.Count - 1; i >= 0; i--)
+            {
+                var item = deferredItems[i];
+                if (IsDeferredItemExpiredLocked(item.FirstDeferredUtc, nowUtc))
+                {
+                    deferredItems.RemoveAt(i);
+                    deferredInQueueKeys.Remove(item.Key);
+                    expiredOut ??= new List<(TJob, int)>();
+                    expiredOut.Add((item.Job, item.Attempts));
+                    continue;
+                }
+                if (item.DueUtc <= nowUtc)
+                {
+                    deferredItems.RemoveAt(i);
+                    deferredInQueueKeys.Remove(item.Key);
+                    requeue.Enqueue(item.Job);
+                    promoted++;
+                }
+            }
+            return promoted;
+        }
+
+        void NotifyExpiredDeferredItems(List<(TJob Job, int Attempts)>? expiredList)
+        {
+            if (expiredList == null || expiredList.Count == 0) return;
+            foreach (var exp in expiredList)
+            {
+                Interlocked.Decrement(ref remainingJobs);
+                Interlocked.Increment(ref deferredExpiredTotal);
+                onDeferredReverifyExpired?.Invoke(exp.Job, exp.Attempts);
+            }
+        }
+
+        int TryPromoteDueDeferred()
+        {
+            List<(TJob Job, int Attempts)>? expiredOut = null;
+            int promoted;
+            lock (deferredLock)
+            {
+                if (deferredItems.Count == 0) return 0;
+                promoted = PromoteDueDeferredLocked(nowUtcFn(), out expiredOut);
+            }
+            NotifyExpiredDeferredItems(expiredOut);
+            return promoted;
+        }
+
+        bool TryScheduleDeferredReverify(TJob j, DateTime? dueUtcHint)
+        {
+            string key = GetDeferredKey(j);
+            int nextAttempt;
+            bool expired = false;
+            lock (deferredLock)
+            {
+                if (deferredInQueueKeys.Contains(key))
+                {
+                    return true; // 重複登録を防止
+                }
+                DateTime nowUtc = nowUtcFn();
+                if (!firstAnyDeferredUtc.HasValue) firstAnyDeferredUtc = nowUtc;
+                if (!deferredFirstEnqueuedUtcMap.TryGetValue(key, out DateTime firstJobUtc))
+                {
+                    firstJobUtc = nowUtc;
+                    deferredFirstEnqueuedUtcMap[key] = firstJobUtc;
+                }
+                deferredAttemptCounts.TryGetValue(key, out int prevAttempts);
+                nextAttempt = prevAttempts + 1;
+                if (nextAttempt > effectiveMaxDeferredAttempts || IsDeferredItemExpiredLocked(firstJobUtc, nowUtc))
+                {
+                    expired = true;
+                }
+                else
+                {
+                    deferredAttemptCounts[key] = nextAttempt;
+                    DateTime jobDeadlineUtc = firstJobUtc + effectiveMaxPerJobDeferredWait;
+                    DateTime due = dueUtcHint.HasValue && dueUtcHint.Value > nowUtc
+                        ? dueUtcHint.Value
+                        : nowUtc.AddMilliseconds(Math.Min(3000, 300 * nextAttempt));
+                    if (due > jobDeadlineUtc) due = jobDeadlineUtc;
+                    deferredItems.Add((j, key, due, firstJobUtc, nextAttempt));
+                    deferredInQueueKeys.Add(key);
+                    deferredScheduledTotal++;
+                }
+            }
+            if (expired)
+            {
+                Interlocked.Increment(ref deferredExpiredTotal);
+                onDeferredReverifyExpired?.Invoke(j, nextAttempt - 1);
+                return false;
+            }
+            Interlocked.Increment(ref remainingJobs);
+            return true;
+        }
         int everConnectedWorkers = 0;
         int currentActive = 0;
         int maxConcurrentActive = 0;
@@ -1639,10 +1825,12 @@ public sealed class AutoTurboConcurrencyController
                         break;
 
                     TJob job;
+                    TryPromoteDueDeferred();
                     if (!requeue.TryDequeue(out job!))
                     {
                         if (!await jobReader.WaitToReadAsync(ct))
                         {
+                            TryPromoteDueDeferred();
                             if (!requeue.TryDequeue(out job!))
                             {
                                 cleanQueueDrainExit = true;
@@ -1681,6 +1869,13 @@ public sealed class AutoTurboConcurrencyController
                     if (jobRes.UpdatedClient != null && !ReferenceEquals(jobRes.UpdatedClient, clientSlot.Current))
                     {
                         await clientSlot.ReplaceAsync(jobRes.UpdatedClient, CancellationToken.None);
+                    }
+
+                    if (jobRes.DeferForReverify)
+                    {
+                        // v2.3.7 (P2-07): 遅延再検証キューへ退避し、ワーカーは停止せず他の正常ファイルの転送を即座に継続する
+                        TryScheduleDeferredReverify(job, jobRes.DeferReverifyUntilUtc);
+                        continue;
                     }
 
                     if (jobRes.RequeueJob)
@@ -1790,7 +1985,61 @@ public sealed class AutoTurboConcurrencyController
                 }
                 else
                 {
-                    break;
+                    DateTime? earliestWakeUtc = null;
+                    List<(TJob Job, int Attempts)>? expiredBatch = null;
+                    bool abortDeferredDrain = false;
+                    bool promotedAndSpawned = false;
+                    lock (deferredLock)
+                    {
+                        if (deferredItems.Count > 0)
+                        {
+                            DateTime nowUtc = nowUtcFn();
+                            if (ct.IsCancellationRequested ||
+                                Volatile.Read(ref authFailedFlag) != 0 ||
+                                Volatile.Read(ref securityRejectedFlag) != 0)
+                            {
+                                expiredBatch = deferredItems.Select(x => (x.Job, x.Attempts)).ToList();
+                                deferredItems.Clear();
+                                deferredInQueueKeys.Clear();
+                                abortDeferredDrain = true;
+                            }
+                            else
+                            {
+                                int promotedNow = PromoteDueDeferredLocked(nowUtc, out expiredBatch);
+                                if (promotedNow > 0)
+                                {
+                                    int spawnedDef = SpawnAdditionalLocked(1, isReplacement: false, initialBatch: false);
+                                    if (spawnedDef > 0) promotedAndSpawned = true;
+                                }
+                                if (!promotedAndSpawned && deferredItems.Count > 0)
+                                {
+                                    DateTime minDue = deferredItems.Min(x => x.DueUtc);
+                                    DateTime minExp = deferredItems.Min(x => x.FirstDeferredUtc + effectiveMaxPerJobDeferredWait);
+                                    earliestWakeUtc = minDue <= minExp ? minDue : minExp;
+                                }
+                            }
+                        }
+                    }
+
+                    NotifyExpiredDeferredItems(expiredBatch);
+                    if (abortDeferredDrain) break;
+                    if (promotedAndSpawned) continue;
+
+                    if (earliestWakeUtc.HasValue)
+                    {
+                        TimeSpan waitSpan = earliestWakeUtc.Value - nowUtcFn();
+                        if (waitSpan <= TimeSpan.Zero)
+                        {
+                            continue;
+                        }
+                        if (waitSpan > TimeSpan.FromSeconds(1)) waitSpan = TimeSpan.FromSeconds(1);
+                        if (waitSpan < TimeSpan.FromMilliseconds(10)) waitSpan = TimeSpan.FromMilliseconds(10);
+                        batchToAwait = new List<Task> { Task.Delay(waitSpan, ct) };
+                    }
+                    else
+                    {
+                        break;
+                    }
                 }
             }
 
@@ -1831,7 +2080,9 @@ public sealed class AutoTurboConcurrencyController
             AuthFailureMessage: authFailureMessage,
             SecurityRejectedMessage: securityRejectedMessage,
             UnexpectedExceptionMessage: unexpectedExceptionMessage,
-            ReplacementLimitMessage: replacementLimitMessage);
+            ReplacementLimitMessage: replacementLimitMessage,
+            DeferredReverifyScheduledCount: Volatile.Read(ref deferredScheduledTotal),
+            DeferredReverifyExpiredCount: Volatile.Read(ref deferredExpiredTotal));
     }
 
     /// <summary>

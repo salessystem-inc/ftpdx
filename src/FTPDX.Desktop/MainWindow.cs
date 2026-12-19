@@ -24,7 +24,7 @@ namespace FTPDX.Desktop;
 
 public sealed class MainWindow : Window
 {
-    private const string AppVersion = "2.3.5";
+    private const string AppVersion = "2.3.12";
 
     private readonly FtpTransferEngine _engine = new();
     private readonly AppSettings _settings;
@@ -2719,7 +2719,30 @@ public sealed class MainWindow : Window
                 Dispatcher.UIThread.Post(() => PopulateMenuItems(_menuBar));
             },
             ConfirmOverwriteAsync = info => Dispatcher.UIThread.InvokeAsync(() =>
-                DesktopDialogs.ShowUploadOverwriteDialogAsync(this, info, _theme, _engine.ActiveServerContext))
+                DesktopDialogs.ShowUploadOverwriteDialogAsync(this, info, _theme, _engine.ActiveServerContext)),
+            ConfirmBatchPreservationReuploadAsync = async (pendingCount, presDir, normalBkOn, tok) =>
+            {
+                if (tok.IsCancellationRequested) return false;
+                string bkLabel = normalBkOn ? "ON" : "OFF (復旧専用保全を実行)";
+                return await Dispatcher.UIThread.InvokeAsync(async () =>
+                    await DesktopDialogs.ShowConfirmAsync(
+                        this,
+                        T("recovery.preservation_confirm_title"),
+                        T("recovery.preservation_confirm_body", pendingCount, presDir, bkLabel),
+                        _theme,
+                        dangerAccent: true));
+            },
+            ConfirmStrictServerMutationAsync = async (req, tok) =>
+            {
+                if (tok.IsCancellationRequested) return false;
+                return await Dispatcher.UIThread.InvokeAsync(async () =>
+                    await DesktopDialogs.ShowConfirmAsync(
+                        this,
+                        T("recovery.strict_confirm_title"),
+                        T("recovery.strict_confirm_body", req.OperationKind, req.TargetPath, req.Summary),
+                        _theme,
+                        dangerAccent: true));
+            }
         };
 
     private async Task<bool> EnsureRemoteArchiveSecurityAcknowledgedAsync(RemoteOldFileArchiveMode mode, string? trashDir)

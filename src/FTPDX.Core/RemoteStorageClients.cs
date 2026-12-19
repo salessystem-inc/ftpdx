@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
@@ -447,6 +447,107 @@ internal interface IRemoteStorageClient : IAsyncDisposable
     TimeSpan? MinObservedCommandRoundTrip => null;
     Task<RemoteFileExistence> CheckItemExistsThreeStateAsync(string remotePath, bool isManagedInternalTempFile, CancellationToken ct);
     Task<long> VerifyFileKindAndSizeAsync(string remoteDir, string remotePath, bool isManagedInternalTempFile, CancellationToken ct);
+    string? LastUploadedStreamSha256 => null;
+}
+
+internal sealed class HashingReadStream : Stream
+{
+    private readonly Stream _inner;
+    private readonly IncrementalHash _hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+    private string? _finalHashHex;
+    private bool _taintedBySeek;
+    private long _hashedBytes;
+
+    public HashingReadStream(Stream inner) => _inner = inner;
+
+    public bool IsLinearUnbroken => !_taintedBySeek;
+    public long HashedBytes => _hashedBytes;
+
+    public string? TryFinalizeSha256Hex()
+    {
+        if (_taintedBySeek) return null;
+        if (_finalHashHex != null) return _finalHashHex;
+        _finalHashHex = Convert.ToHexString(_hasher.GetHashAndReset()).ToLowerInvariant();
+        return _finalHashHex;
+    }
+
+    public override bool CanRead => _inner.CanRead;
+    public override bool CanSeek => _inner.CanSeek;
+    public override bool CanWrite => false;
+    public override long Length => _inner.Length;
+    public override long Position
+    {
+        get => _inner.Position;
+        set
+        {
+            if (value != _inner.Position) _taintedBySeek = true;
+            _inner.Position = value;
+        }
+    }
+
+    public override void Flush() => _inner.Flush();
+    public override long Seek(long offset, SeekOrigin origin)
+    {
+        long before = _inner.Position;
+        long after = _inner.Seek(offset, origin);
+        if (after != before) _taintedBySeek = true;
+        return after;
+    }
+    public override void SetLength(long value) => throw new NotSupportedException();
+    public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+    public override int Read(byte[] buffer, int offset, int count)
+    {
+        int n = _inner.Read(buffer, offset, count);
+        if (n > 0 && !_taintedBySeek && _finalHashHex == null)
+        {
+            _hasher.AppendData(buffer, offset, n);
+            _hashedBytes += n;
+        }
+        return n;
+    }
+
+    public override int Read(Span<byte> buffer)
+    {
+        int n = _inner.Read(buffer);
+        if (n > 0 && !_taintedBySeek && _finalHashHex == null)
+        {
+            _hasher.AppendData(buffer[..n]);
+            _hashedBytes += n;
+        }
+        return n;
+    }
+
+    public override async Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+    {
+        int n = await _inner.ReadAsync(buffer, offset, count, cancellationToken).ConfigureAwait(false);
+        if (n > 0 && !_taintedBySeek && _finalHashHex == null)
+        {
+            _hasher.AppendData(buffer, offset, n);
+            _hashedBytes += n;
+        }
+        return n;
+    }
+
+    public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+    {
+        int n = await _inner.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
+        if (n > 0 && !_taintedBySeek && _finalHashHex == null)
+        {
+            _hasher.AppendData(buffer.Span[..n]);
+            _hashedBytes += n;
+        }
+        return n;
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            _hasher.Dispose();
+        }
+        base.Dispose(disposing);
+    }
 }
 
 /// <summary>
@@ -2551,12 +2652,34 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
         }
     }
 
+    private string? _lastUploadedStreamSha256;
+    public string? LastUploadedStreamSha256 => _lastUploadedStreamSha256;
+
+    private async Task<FtpStatus> UploadStreamWithSha256Async(
+        string localPath,
+        string remotePath,
+        FtpRemoteExists existsMode,
+        bool createRemoteDir,
+        IProgress<FtpProgress>? progress,
+        CancellationToken ct)
+    {
+        _lastUploadedStreamSha256 = null;
+        using var fs = new FileStream(localPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 65536, useAsync: true);
+        using var hashing = new HashingReadStream(fs);
+        var st = await InnerClient.UploadStream(hashing, remotePath, existsMode, createRemoteDir, progress, ct);
+        if (st == FtpStatus.Success && hashing.IsLinearUnbroken)
+        {
+            _lastUploadedStreamSha256 = hashing.TryFinalizeSha256Hex();
+        }
+        return st;
+    }
+
     public async Task<FtpStatus> UploadFileAsync(string localPath, string remotePath, bool createRemoteDir, IProgress<FtpProgress>? progress, CancellationToken ct)
     {
         var sw = _onProtocolCommand != null ? Stopwatch.StartNew() : null;
         try
         {
-            return await InnerClient.UploadFile(localPath, remotePath, FtpRemoteExists.Overwrite, createRemoteDir, FtpVerify.None, progress, ct);
+            return await UploadStreamWithSha256Async(localPath, remotePath, FtpRemoteExists.Overwrite, createRemoteDir, progress, ct);
         }
         finally
         {
@@ -2575,7 +2698,7 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
         EmitAutoCommandEvent(AutoCommandEventKind.NoCheckAttempt);
         try
         {
-            var st = await InnerClient.UploadFile(localPath, remotePath, FtpRemoteExists.NoCheck, createRemoteDir, FtpVerify.None, progress, ct);
+            var st = await UploadStreamWithSha256Async(localPath, remotePath, FtpRemoteExists.NoCheck, createRemoteDir, progress, ct);
             if (st == FtpStatus.Success)
             {
                 EmitAutoCommandEvent(AutoCommandEventKind.NoCheckSucceeded);
@@ -2695,6 +2818,8 @@ internal sealed class SftpRemoteStorageClient : IRemoteStorageClient
     }
 
     public bool IsConnected => _client?.IsConnected == true;
+    private string? _lastUploadedStreamSha256;
+    public string? LastUploadedStreamSha256 => _lastUploadedStreamSha256;
     public bool SupportsChmod => true;
     public string EstablishedProtocolSummary => IsCompressionActive ? $"SFTP (SSH / {_negotiatedCompression})" : "SFTP (SSH)";
     public FtpEncryptionMode? EstablishedFtpEncryptionMode => null;
@@ -3629,14 +3754,16 @@ internal sealed class SftpRemoteStorageClient : IRemoteStorageClient
             }
         }
 
+        _lastUploadedStreamSha256 = null;
         long totalBytes = new FileInfo(localPath).Length;
         using var localStream = new FileStream(localPath, FileMode.Open, FileAccess.Read, FileShare.Read, 65536, useAsync: true);
+        using var hashing = new HashingReadStream(localStream);
         using var remoteStream = await c.OpenAsync(exact, FileMode.Create, FileAccess.Write, ct);
 
         byte[] buffer = new byte[65536];
         long sent = 0;
         int read;
-        while ((read = await localStream.ReadAsync(buffer.AsMemory(0, buffer.Length), ct)) > 0)
+        while ((read = await hashing.ReadAsync(buffer.AsMemory(0, buffer.Length), ct)) > 0)
         {
             await remoteStream.WriteAsync(buffer.AsMemory(0, read), ct);
             sent += read;
@@ -3644,6 +3771,7 @@ internal sealed class SftpRemoteStorageClient : IRemoteStorageClient
             progress?.Report(new FtpProgress(pct, sent, 0, TimeSpan.Zero, localPath, exact, null));
         }
         await remoteStream.FlushAsync(ct);
+        _lastUploadedStreamSha256 = hashing.TryFinalizeSha256Hex();
         return FtpStatus.Success;
     }
 
@@ -3894,6 +4022,8 @@ internal static class HttpRedirectSecurityHelper
 
 internal sealed class WebDavRemoteStorageClient : IRemoteStorageClient
 {
+    private string? _lastUploadedStreamSha256;
+    public string? LastUploadedStreamSha256 => _lastUploadedStreamSha256;
     private static readonly HttpMethod MethodPropfind = new("PROPFIND");
     private static readonly HttpMethod MethodMkcol = new("MKCOL");
     private static readonly HttpMethod MethodMove = new("MOVE");
@@ -4945,11 +5075,13 @@ internal sealed class WebDavRemoteStorageClient : IRemoteStorageClient
             }
         }
 
+        _lastUploadedStreamSha256 = null;
         Uri uri = BuildWebDavUri(_info.Host, _info.Port, _useHttps, _basePath, exact, trailingSlash: false);
         long totalLen = new FileInfo(localPath).Length;
         using var fs = new FileStream(localPath, FileMode.Open, FileAccess.Read, FileShare.Read, 65536, useAsync: true);
+        using var hashing = new HashingReadStream(fs);
         using var resp = await HttpStreamTransferHelper.SendUploadWithIdleTimeoutAsync(
-            fs,
+            hashing,
             totalLen,
             progress,
             (content, tok) =>
@@ -4962,6 +5094,7 @@ internal sealed class WebDavRemoteStorageClient : IRemoteStorageClient
             "WebDAV",
             ct);
         ThrowIfAuthOrRejection(resp, exact);
+        _lastUploadedStreamSha256 = hashing.TryFinalizeSha256Hex();
         return FtpStatus.Success;
     }
 
@@ -5280,6 +5413,8 @@ internal static class S3SigV4Signer
 
 internal sealed class S3RemoteStorageClient : IRemoteStorageClient
 {
+    private string? _lastUploadedStreamSha256;
+    public string? LastUploadedStreamSha256 => _lastUploadedStreamSha256;
     private readonly FtpConnectionInfo _info;
     private readonly string _endpointHost;
     private readonly string _region;
@@ -6245,9 +6380,11 @@ internal sealed class S3RemoteStorageClient : IRemoteStorageClient
         var http = _http ?? throw new IOException("Amazon S3 に接続されていません。");
         var (uri, canonicalPath) = BuildS3RequestTarget(_endpointHost, _info.Port, _useHttps, bucket, key, _info.S3ForcePathStyle, null);
 
+        _lastUploadedStreamSha256 = null;
         using var uploadStream = new FileStream(localPath, FileMode.Open, FileAccess.Read, FileShare.Read, 65536, useAsync: true);
+        using var hashing = new HashingReadStream(uploadStream);
         using var resp = await HttpStreamTransferHelper.SendUploadWithIdleTimeoutAsync(
-            uploadStream,
+            hashing,
             totalLen,
             progress,
             async (content, tok) =>
@@ -6280,6 +6417,7 @@ internal sealed class S3RemoteStorageClient : IRemoteStorageClient
             "Amazon S3",
             ct);
         await ThrowIfS3ErrorAsync(resp, remotePath, ct);
+        _lastUploadedStreamSha256 = hashing.TryFinalizeSha256Hex();
         return FtpStatus.Success;
     }
 

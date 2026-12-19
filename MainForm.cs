@@ -15,7 +15,7 @@ namespace FTPDX;
 
 public class MainForm : Form
 {
-    private const string AppVersion = "v2.3.5";
+    private const string AppVersion = "v2.3.12";
 
     private readonly FtpTransferEngine _engine = new();
     private CancellationTokenSource? _transferCts;
@@ -5101,6 +5101,43 @@ public class MainForm : Form
                 {
                     ApplyAlways();
                 }
+            },
+            ConfirmBatchPreservationReuploadAsync = (pendingCount, presDir, normalBkOn, tok) =>
+            {
+                if (tok.IsCancellationRequested || IsDisposed || !IsHandleCreated) return Task.FromResult(false);
+                var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                BeginInvoke(new Action(() =>
+                {
+                    if (IsDisposed || tok.IsCancellationRequested) { tcs.TrySetResult(false); return; }
+                    string bkLabel = normalBkOn ? "ON" : "OFF (復旧専用保全を実行)";
+                    var dr = MessageBox.Show(
+                        this,
+                        T("recovery.preservation_confirm_body", pendingCount, presDir, bkLabel),
+                        T("recovery.preservation_confirm_title"),
+                        MessageBoxButtons.YesNo,
+                        MessageBoxIcon.Warning,
+                        MessageBoxDefaultButton.Button2);
+                    tcs.TrySetResult(dr == DialogResult.Yes);
+                }));
+                return tcs.Task;
+            },
+            ConfirmStrictServerMutationAsync = (req, tok) =>
+            {
+                if (tok.IsCancellationRequested || IsDisposed || !IsHandleCreated) return Task.FromResult(false);
+                var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                BeginInvoke(new Action(() =>
+                {
+                    if (IsDisposed || tok.IsCancellationRequested) { tcs.TrySetResult(false); return; }
+                    var dr = MessageBox.Show(
+                        this,
+                        T("recovery.strict_confirm_body", req.OperationKind, req.TargetPath, req.Summary),
+                        T("recovery.strict_confirm_title"),
+                        MessageBoxButtons.YesNo,
+                        MessageBoxIcon.Warning,
+                        MessageBoxDefaultButton.Button2);
+                    tcs.TrySetResult(dr == DialogResult.Yes);
+                }));
+                return tcs.Task;
             }
         };
     }
@@ -6157,7 +6194,7 @@ public class MainForm : Form
 
         var lblDesc = new Label
         {
-            Text = _engine.IsReadOnlySession ? (T("recovery.readonly_banner") + Environment.NewLine + T("recovery.desc")) : T("recovery.desc"),
+            Text = _engine.IsReadOnlySession ? (T("recovery.readonly_banner") + Environment.NewLine + T("recovery.simple_desc")) : T("recovery.simple_desc"),
             Dock = DockStyle.Top,
             AutoSize = true,
             MaximumSize = new Size(880, 0),
@@ -6176,11 +6213,11 @@ public class MainForm : Form
             ForeColor = _theme.TextPrimary,
             BorderStyle = BorderStyle.FixedSingle
         };
-        lv.Columns.Add(T("recovery.col_path"), 240);
-        lv.Columns.Add(T("recovery.col_state"), 140);
-        lv.Columns.Add(T("recovery.col_old"), 180);
-        lv.Columns.Add(T("recovery.col_updated"), 130);
-        lv.Columns.Add(T("recovery.col_note"), 200);
+        lv.Columns.Add(T("recovery.col_path"), 230);
+        lv.Columns.Add(T("recovery.col_state"), 135);
+        lv.Columns.Add(T("recovery.col_reason"), 175);
+        lv.Columns.Add(T("recovery.col_updated"), 125);
+        lv.Columns.Add(T("recovery.col_note"), 220);
 
         var lvCandidates = new BufferedListView
         {
@@ -6232,21 +6269,43 @@ public class MainForm : Form
             Padding = new Padding(0, 8, 0, 0)
         };
 
-        var btnInspect = CreateButton(T("recovery.btn_inspect"), padH: 10);
-        var btnDownloadCand = CreateButton(T("recovery.btn_download_cand"), padH: 10);
-        var btnRestoreSelected = CreateButton(T("recovery.btn_restore_selected"), bold: true, padH: 10);
-        var btnDeleteSelected = CreateButton(T("recovery.btn_delete_selected"), padH: 10);
-        var btnKeepMain = CreateButton(T("recovery.btn_keep_main"), bold: true, padH: 10);
-        var btnKeepAllUnlock = CreateButton(T("recovery.btn_keep_all_unlock"), padH: 10);
-        var btnFinishEmptyRecovery = CreateButton(T("recovery.btn_close_all_gone"), padH: 10);
+        var btnAutoRecoverAll = CreateButton(T("recovery.btn_auto_recover_all"), bold: true, padH: 12);
+        var btnInspectAll = CreateButton(T("recovery.btn_inspect_all"), padH: 10);
+        var btnAdvancedMenu = CreateButton(T("recovery.btn_advanced_menu"), padH: 10);
+        var btnCopyAiDiag = CreateButton(T("recovery.btn_copy_ai_diag"), padH: 10);
         var btnClose = CreateButton(T("common.close"), padH: 12);
         btnClose.Click += (_, _) => form.Close();
 
+        // v2.3.12: 従来の 7 個の個別操作ボタンは「詳細・個別操作 ▾」ドロップダウンへ集約し、迷わず操作できる 5 ボタン構成へ刷新
+        var btnInspect = new ToolStripMenuItem(T("recovery.btn_inspect"));
+        var btnDownloadCand = new ToolStripMenuItem(T("recovery.btn_download_cand"));
+        var btnRestoreSelected = new ToolStripMenuItem(T("recovery.btn_restore_selected"));
+        var btnDeleteSelected = new ToolStripMenuItem(T("recovery.btn_delete_selected"));
+        var btnKeepMain = new ToolStripMenuItem(T("recovery.btn_keep_main"));
+        var btnKeepAllUnlock = new ToolStripMenuItem(T("recovery.btn_keep_all_unlock"));
+        var btnFinishEmptyRecovery = new ToolStripMenuItem(T("recovery.btn_close_all_gone"));
+
+        var advancedMenu = new ContextMenuStrip();
+        advancedMenu.Items.AddRange(new ToolStripItem[]
+        {
+            btnInspect,
+            btnDownloadCand,
+            new ToolStripSeparator(),
+            btnKeepMain,
+            btnRestoreSelected,
+            btnDeleteSelected,
+            new ToolStripSeparator(),
+            btnKeepAllUnlock,
+            btnFinishEmptyRecovery
+        });
+        btnAdvancedMenu.Click += (_, _) => advancedMenu.Show(btnAdvancedMenu, new Point(0, btnAdvancedMenu.Height));
+
         btnBar.Controls.AddRange(new Control[]
         {
-            btnInspect, btnDownloadCand, btnRestoreSelected, btnDeleteSelected, btnKeepMain, btnKeepAllUnlock, btnFinishEmptyRecovery, btnClose
+            btnAutoRecoverAll, btnInspectAll, btnAdvancedMenu, btnCopyAiDiag, btnClose
         });
 
+        var batchLiveStatuses = new Dictionary<string, FtpTransferEngine.RecoveryRemoteStatus>(StringComparer.Ordinal);
         FtpTransferEngine.RecoveryRemoteStatus? currentLiveStatus = null;
         bool dialogBusy = false;
 
@@ -6301,15 +6360,16 @@ public class MainForm : Form
                 st.MainExistence == RemoteFileExistence.NotFound &&
                 !anyExists &&
                 !anyUnknown;
+            btnAutoRecoverAll.Enabled = !roMode && !dialogBusy && lv.Items.Count > 0;
+            btnInspectAll.Enabled = !dialogBusy && lv.Items.Count > 0;
+            btnAdvancedMenu.Enabled = !dialogBusy && hasSel;
+            btnCopyAiDiag.Enabled = !dialogBusy && lv.Items.Count > 0;
             btnClose.Enabled = !dialogBusy;
 
-            ThemeManager.StyleButton(btnInspect, _theme);
-            ThemeManager.StyleButton(btnDownloadCand, _theme);
-            ThemeManager.StyleButton(btnRestoreSelected, _theme, _theme.AccentWarning);
-            ThemeManager.StyleButton(btnDeleteSelected, _theme, _theme.AccentDanger);
-            ThemeManager.StyleButton(btnKeepMain, _theme, _theme.AccentPrimary);
-            ThemeManager.StyleButton(btnKeepAllUnlock, _theme, _theme.AccentSuccess);
-            ThemeManager.StyleButton(btnFinishEmptyRecovery, _theme, _theme.AccentSuccess);
+            ThemeManager.StyleButton(btnAutoRecoverAll, _theme, _theme.AccentPrimary);
+            ThemeManager.StyleButton(btnInspectAll, _theme);
+            ThemeManager.StyleButton(btnAdvancedMenu, _theme);
+            ThemeManager.StyleButton(btnCopyAiDiag, _theme);
             ThemeManager.StyleButton(btnClose, _theme);
         }
 
@@ -6350,18 +6410,38 @@ public class MainForm : Form
             if (lvCandidates.Items.Count > 0) lvCandidates.Items[0].Selected = true;
         }
 
-        void PopulateEntriesToList(IReadOnlyList<UploadJournalEntry> latest)
+        bool IsJapaneseUi() => string.Equals(LocalizationManager.CurrentLanguage, "ja", StringComparison.OrdinalIgnoreCase);
+
+        void RenderEntryDetail(UploadJournalEntry e, FtpTransferEngine.RecoveryRemoteStatus? liveSt)
         {
+            int histCount = e.StagedCurrentMainHistory?.Count ?? 0;
+            string reasonDesc = AutoRecovery2Classifier.DescribeManualReviewReason(e.ManualReviewReasonCode, IsJapaneseUi());
+            string priorStr = e.PriorStateBeforeManualReview.HasValue ? $" (元工程: {e.PriorStateBeforeManualReview.Value})" : "";
+            string liveLine = liveSt != null
+                ? $"[最新サーバー状態] MAIN={liveSt.MainExistence}, OLD={liveSt.OldExistence}, TEMP={liveSt.TempExistence}, CUR={liveSt.StagedCurrentExistence}"
+                : (!string.IsNullOrWhiteSpace(e.LastVerifiedServerSummary) ? $"[最終確認状態] {e.LastVerifiedServerSummary}" : T("recovery.inspect_hint"));
+            string blockLine = !string.IsNullOrWhiteSpace(e.ManualReviewBlockingReason) ? e.ManualReviewBlockingReason : e.Note;
+            txtDetail.Text = $"{liveLine}{Environment.NewLine}" +
+                             $"対象パス   : {e.RemotePath}  (OrigSize={e.OriginalSize}, ExpectedNewSize={e.ExpectedNewSize}){Environment.NewLine}" +
+                             $"状態/理由  : {e.State}{priorStr}  |  {e.ManualReviewReasonCode}: {reasonDesc}  |  履歴={histCount}{Environment.NewLine}" +
+                             $"保留理由   : {blockLine}";
+        }
+
+        void PopulateEntriesToList(IReadOnlyList<UploadJournalEntry> latest, bool preserveBatchStatuses = false)
+        {
+            if (!preserveBatchStatuses) batchLiveStatuses.Clear();
             currentLiveStatus = null;
             lvCandidates.Items.Clear();
             lv.Items.Clear();
+            bool jaUi = IsJapaneseUi();
             foreach (var e in latest)
             {
                 var lvi = new ListViewItem(e.RemotePath) { Tag = e };
-                lvi.SubItems.Add(e.State.ToString());
-                lvi.SubItems.Add(e.OldRemotePath);
+                string stateLabel = e.PendingStrictApproval ? $"{e.State} (承認待ち)" : e.State.ToString();
+                lvi.SubItems.Add(stateLabel);
+                lvi.SubItems.Add($"{e.ManualReviewReasonCode}: {AutoRecovery2Classifier.DescribeManualReviewReason(e.ManualReviewReasonCode, jaUi)}");
                 lvi.SubItems.Add(e.UpdatedAtUtc);
-                lvi.SubItems.Add(e.Note);
+                lvi.SubItems.Add(!string.IsNullOrWhiteSpace(e.ManualReviewBlockingReason) ? e.ManualReviewBlockingReason : e.Note);
                 lv.Items.Add(lvi);
             }
             if (lv.Items.Count > 0) lv.Items[0].Selected = true;
@@ -6383,13 +6463,134 @@ public class MainForm : Form
             var e = GetSelectedEntry();
             if (e != null)
             {
-                int histCount = e.StagedCurrentMainHistory?.Count ?? 0;
-                txtDetail.Text = $"{T("recovery.inspect_hint")}{Environment.NewLine}" +
-                                 $"RemotePath : {e.RemotePath}  (OrigSize={e.OriginalSize}, ExpectedNewSize={e.ExpectedNewSize}){Environment.NewLine}" +
-                                 $"State      : {e.State}  |  StagedHistory={histCount}{Environment.NewLine}" +
-                                 $"Note       : {e.Note}";
+                if (batchLiveStatuses.TryGetValue(e.Id, out var cachedSt))
+                {
+                    currentLiveStatus = cachedSt;
+                    RenderCandidates(cachedSt);
+                }
+                RenderEntryDetail(e, currentLiveStatus);
             }
             SyncRecoveryActionButtons();
+        };
+
+        // ① 安全に一括自動復旧 (Auto-Recovery 2.1: 安全証明できた項目のみ一括解決・強制削除なし)
+        btnAutoRecoverAll.Click += async (_, _) =>
+        {
+            if (!_engine.IsConnected) return;
+            SetDialogBusy(true);
+            try
+            {
+                Func<StrictRecoveryMutationRequest, CancellationToken, Task<bool>>? strictConfirm =
+                    _engine.AutoRecoveryMode == AutoRecoveryMode.Strict
+                        ? (req, tok) =>
+                        {
+                            if (tok.IsCancellationRequested || form.IsDisposed) return Task.FromResult(false);
+                            var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                            form.BeginInvoke(new Action(() =>
+                            {
+                                if (form.IsDisposed || tok.IsCancellationRequested) { tcs.TrySetResult(false); return; }
+                                var dr = MessageBox.Show(
+                                    form,
+                                    T("recovery.strict_confirm_body", req.OperationKind, req.TargetPath, req.Summary),
+                                    T("recovery.strict_confirm_title"),
+                                    MessageBoxButtons.YesNo,
+                                    MessageBoxIcon.Warning,
+                                    MessageBoxDefaultButton.Button2);
+                                tcs.TrySetResult(dr == DialogResult.Yes);
+                            }));
+                            return tcs.Task;
+                        }
+                        : null;
+
+                var summary = await _engine.RunOnDemandAutoRecoveryAsync(
+                    reevaluateManualReview: true,
+                    log: EnqueueLog,
+                    ct: CancellationToken.None,
+                    confirmStrictServerMutationAsync: strictConfirm);
+                if (!form.IsDisposed) await ReloadListAsync();
+                await LoadRemoteDirectoryAsync(_currentRemotePath);
+                if (!form.IsDisposed)
+                {
+                    MessageBox.Show(
+                        form,
+                        T("recovery.batch_auto_done", summary.AutoResolvedCount, summary.PriorManualReviewResolvedCount, summary.StillPendingCount, summary.ManualReviewCount),
+                        T("recovery.title"),
+                        MessageBoxButtons.OK,
+                        MessageBoxIcon.Information);
+                }
+            }
+            catch (Exception ex)
+            {
+                if (!form.IsDisposed) MessageBox.Show(form, ex.Message, T("recovery.title"), MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+            finally
+            {
+                SetDialogBusy(false);
+            }
+        };
+
+        // ② 全件の最新サーバー状態を再検証（読み取り専用）
+        btnInspectAll.Click += async (_, _) =>
+        {
+            var curEntries = lv.Items.Cast<ListViewItem>().Select(x => x.Tag as UploadJournalEntry).Where(x => x != null).Cast<UploadJournalEntry>().ToList();
+            if (curEntries.Count == 0) return;
+            SetDialogBusy(true);
+            try
+            {
+                var inspectedMap = await _engine.InspectAllPendingRecoveryEntriesAsync(
+                    curEntries,
+                    (done, tot, path) =>
+                    {
+                        if (!form.IsDisposed)
+                        {
+                            form.BeginInvoke(new Action(() =>
+                            {
+                                if (!form.IsDisposed) txtDetail.Text = $"[{done}/{tot}] サーバー状態を再検証中... {path}";
+                            }));
+                        }
+                    },
+                    CancellationToken.None);
+                batchLiveStatuses.Clear();
+                foreach (var kv in inspectedMap) batchLiveStatuses[kv.Key] = kv.Value;
+
+                var sel = GetSelectedEntry();
+                if (sel != null && batchLiveStatuses.TryGetValue(sel.Id, out var selSt))
+                {
+                    currentLiveStatus = selSt;
+                    RenderCandidates(selSt);
+                    RenderEntryDetail(sel, selSt);
+                }
+                else
+                {
+                    txtDetail.Text = T("recovery.batch_inspect_done", inspectedMap.Count);
+                }
+                EnqueueLog($"[Auto-Recovery 2.1] {T("recovery.batch_inspect_done", inspectedMap.Count)}");
+            }
+            catch (Exception ex)
+            {
+                if (!form.IsDisposed) MessageBox.Show(form, ex.Message, T("recovery.title"), MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+            finally
+            {
+                SetDialogBusy(false);
+            }
+        };
+
+        // AI診断ログをコピー
+        btnCopyAiDiag.Click += (_, _) =>
+        {
+            var curEntries = lv.Items.Cast<ListViewItem>().Select(x => x.Tag as UploadJournalEntry).Where(x => x != null).Cast<UploadJournalEntry>().ToList();
+            if (curEntries.Count == 0) return;
+            string report = _engine.BuildAiRecoveryDiagnosticReport(curEntries, batchLiveStatuses);
+            try
+            {
+                Clipboard.SetText(report);
+                MessageBox.Show(form, T("recovery.ai_diag_copied", curEntries.Count), T("recovery.title"), MessageBoxButtons.OK, MessageBoxIcon.Information);
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(form, ex.Message, T("recovery.title"), MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
         };
 
         lvCandidates.SelectedIndexChanged += (_, _) => SyncRecoveryActionButtons();
@@ -6402,11 +6603,10 @@ public class MainForm : Form
             try
             {
                 var st = await _engine.InspectRecoveryEntryAsync(e, CancellationToken.None);
+                batchLiveStatuses[e.Id] = st;
                 currentLiveStatus = st;
                 RenderCandidates(st);
-                txtDetail.Text = $"[Live Status] {st.Candidates.Count(c => c.Existence == RemoteFileExistence.Exists)} existing / " +
-                                 $"{st.Candidates.Count(c => c.Existence == RemoteFileExistence.Unknown)} unknown candidate(s).{Environment.NewLine}" +
-                                 $"Select a candidate row below to save, restore, or delete individually.";
+                RenderEntryDetail(e, st);
             }
             catch (Exception ex)
             {

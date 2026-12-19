@@ -46,6 +46,27 @@ public enum ManualReviewReasonCode
 }
 
 /// <summary>
+/// v2.3.6 (Auto-Recovery 2.1): 再アップロード前オンデマンド復旧の結果 3 状態。
+/// ・Cleared: 復旧完了（そのまま通常アップロードへ移行可能）
+/// ・TransientDeferred: 一時通信障害・Circuit Breaker により今回のみ未確定（再試行／再キュー可能）
+/// ・StillBlocked: 真の手動確認待ちまたは他プロセス所有中（安全停止を維持）
+/// </summary>
+public enum ReuploadPreRecoveryOutcome
+{
+    Cleared = 0,
+    TransientDeferred = 1,
+    StillBlocked = 2
+}
+
+/// <summary>
+/// v2.3.7 (P2-07): 再アップロード前オンデマンド復旧の結果＋次回再検証予定時刻。
+/// </summary>
+public sealed record ReuploadPreRecoveryResult(
+    ReuploadPreRecoveryOutcome Outcome,
+    DateTime? NextReverifyAfterUtc = null,
+    string? Detail = null);
+
+/// <summary>
 /// v2.3.0: 528ファイル中断・再アップロード事象で判明した Unknown 状態の原因を 16 分類で構造化する。
 /// </summary>
 [JsonConverter(typeof(JsonStringEnumConverter))]
@@ -348,6 +369,40 @@ public static class AutoRecovery2Classifier
         return false;
     }
 
+    /// <summary>
+    /// v2.3.6: 停止理由コードをユーザー・AI診断ログ向けにわかりやすい説明文へ変換する。
+    /// </summary>
+    public static string DescribeManualReviewReason(ManualReviewReasonCode code, bool japanese = true) => (code, japanese) switch
+    {
+        (ManualReviewReasonCode.None, true) => "理由未記録（再検証対象）",
+        (ManualReviewReasonCode.None, false) => "Unspecified (eligible for re-verification)",
+        (ManualReviewReasonCode.UnspecifiedLegacy, true) => "旧バージョン(v2.2系以前)由来の保留（現在状態を再検証可能）",
+        (ManualReviewReasonCode.UnspecifiedLegacy, false) => "Legacy pre-v2.3 pending entry (eligible for live re-verification)",
+        (ManualReviewReasonCode.TransientUnknown, true) => "一時的な通信状態不明（回復後に自動解決可能）",
+        (ManualReviewReasonCode.TransientUnknown, false) => "Transient unknown state (auto-recoverable once network stabilizes)",
+        (ManualReviewReasonCode.DirectoryConflict, true) => "同名ディレクトリ衝突（自動上書き不可・要確認）",
+        (ManualReviewReasonCode.DirectoryConflict, false) => "Directory name conflict (cannot overwrite automatically)",
+        (ManualReviewReasonCode.ManualRestoreStaging, true) => "手動復元の中断状態（.ftpdxcur 退避あり・要確認）",
+        (ManualReviewReasonCode.ManualRestoreStaging, false) => "Interrupted manual restore (.ftpdxcur present)",
+        (ManualReviewReasonCode.StagedCurrentMainPresent, true) => "手動退避ファイル(.ftpdxcur)が存在（要確認）",
+        (ManualReviewReasonCode.StagedCurrentMainPresent, false) => "Manual staged backup (.ftpdxcur) present",
+        (ManualReviewReasonCode.UserCanceledIncomplete, true) => "ユーザー操作による中断（未公開一時ファイル清掃で解決可能）",
+        (ManualReviewReasonCode.UserCanceledIncomplete, false) => "Canceled by user (unpublished temp can be safely cleaned)",
+        (ManualReviewReasonCode.SizeOrContentMismatch, true) => "サイズまたは内容(SHA-256)不一致（データ保護のため停止）",
+        (ManualReviewReasonCode.SizeOrContentMismatch, false) => "Size or SHA-256 content mismatch (protected)",
+        (ManualReviewReasonCode.LocalBackupVerificationFailed, true) => "PC側バックアップ不整合（退避ファイルから再取得を試行可能）",
+        (ManualReviewReasonCode.LocalBackupVerificationFailed, false) => "Local backup integrity check failed (re-acquisition may be possible)",
+        (ManualReviewReasonCode.ThirdPartyConcurrentModification, true) => "他担当者・外部による同時更新の疑い（無確認上書き防止）",
+        (ManualReviewReasonCode.ThirdPartyConcurrentModification, false) => "Possible concurrent third-party modification (protected)",
+        (ManualReviewReasonCode.StrictModeApprovalRequired, true) => "Strictモードの追加承認待ち（承認後に解決可能）",
+        (ManualReviewReasonCode.StrictModeApprovalRequired, false) => "Awaiting Strict mode approval",
+        (ManualReviewReasonCode.AmbiguousServerState, true) => "サーバー上の複数候補が未確定（現在状態を再検証可能）",
+        (ManualReviewReasonCode.AmbiguousServerState, false) => "Ambiguous server file state (re-verify live status)",
+        (ManualReviewReasonCode.PostPublishVerifyInterrupted, true) => "公開切替後のサイズ確認中断（サイズ再確認で自動解決可能）",
+        (ManualReviewReasonCode.PostPublishVerifyInterrupted, false) => "Post-publish verification interrupted (auto-resolvable)",
+        _ => code.ToString()
+    };
+
     private static bool ContainsAny(string haystackLower, params string[] needles)
     {
         foreach (string n in needles)
@@ -412,6 +467,14 @@ public sealed class CircuitBreakerRequestLease : IDisposable
 ///   障害発生前に開始された並列リクエストの遅延成功が新しい Open / Half-Open 状態を早期解除することを構造的に防止する。
 /// ・Half-Open 回復確認は現在 Epoch の有効なプローブリース成功時のみ Closed へ復帰する。
 /// </summary>
+/// <summary>
+/// v2.3.8 (P2-03): RecoveryCircuitBreaker の State / Epoch / TripCount 原子スナップショット。
+/// </summary>
+public readonly record struct CircuitBreakerSnapshot(
+    RecoveryCircuitBreakerState State,
+    long Epoch,
+    int TripCount);
+
 public sealed class RecoveryCircuitBreaker
 {
     private readonly object _sync = new();
@@ -451,6 +514,18 @@ public sealed class RecoveryCircuitBreaker
                 RefreshStateUnlocked();
                 return _state;
             }
+        }
+    }
+
+    /// <summary>
+    /// v2.3.8 (P2-03): State と Epoch を同一ロック内で原子的に取得するためのスナップショット。
+    /// </summary>
+    public CircuitBreakerSnapshot CaptureSnapshot()
+    {
+        lock (_sync)
+        {
+            RefreshStateUnlocked();
+            return new CircuitBreakerSnapshot(_state, _epoch, _tripCount);
         }
     }
 
@@ -779,7 +854,9 @@ public sealed record AutoRecovery2Diagnostics(
     int TimedReverifySuccesses,
     int CircuitBreakerTrips,
     long PriorityRecoveryYields,
-    IReadOnlyDictionary<UnknownCauseKind, int> UnknownCauseCounts)
+    IReadOnlyDictionary<UnknownCauseKind, int> UnknownCauseCounts,
+    IReadOnlyDictionary<ManualReviewReasonCode, int>? ManualReviewReasonCounts = null,
+    int DeferredReverifyQueuedCount = 0)
 {
     public bool HasAnyActivity =>
         EvaluatedEntries > 0 ||
@@ -797,6 +874,7 @@ public sealed record AutoRecovery2Diagnostics(
 public sealed class AutoRecovery2MetricsCollector
 {
     private readonly ConcurrentDictionary<UnknownCauseKind, int> _unknownCounts = new();
+    private readonly ConcurrentDictionary<ManualReviewReasonCode, int> _manualReasonCounts = new();
     private int _evaluatedEntries;
     private int _autoResolvedEntries;
     private int _stillPendingEntries;
@@ -809,6 +887,7 @@ public sealed class AutoRecovery2MetricsCollector
     private int _timedReverifySuccesses;
     private int _circuitBreakerTrips;
     private long _priorityRecoveryYields;
+    private int _deferredReverifyQueuedCount;
 
     public AutoRecoveryMode Mode { get; set; } = AutoRecoveryMode.Standard;
 
@@ -820,13 +899,21 @@ public sealed class AutoRecovery2MetricsCollector
         if (fromPriorManualReview) Interlocked.Increment(ref _priorManualReviewResolvedCount);
     }
     public void RecordStillPending() => Interlocked.Increment(ref _stillPendingEntries);
-    public void RecordManualReview() => Interlocked.Increment(ref _manualReviewEntries);
+    public void RecordManualReview(ManualReviewReasonCode reason = ManualReviewReasonCode.None)
+    {
+        Interlocked.Increment(ref _manualReviewEntries);
+        if (reason != ManualReviewReasonCode.None)
+        {
+            _manualReasonCounts.AddOrUpdate(reason, 1, (_, prev) => prev + 1);
+        }
+    }
     public void RecordManualReviewAvoided() => Interlocked.Increment(ref _manualReviewAvoidedCount);
     public void RecordPriorManualReviewReevaluated() => Interlocked.Increment(ref _priorManualReviewReevaluatedCount);
     public void RecordTimedReverifyAttempt() => Interlocked.Increment(ref _timedReverifyAttempts);
     public void RecordTimedReverifySuccess() => Interlocked.Increment(ref _timedReverifySuccesses);
     public void RecordCircuitBreakerTrip() => Interlocked.Increment(ref _circuitBreakerTrips);
     public void AddPriorityRecoveryYields(long delta) => Interlocked.Add(ref _priorityRecoveryYields, delta);
+    public void RecordDeferredReverifyQueued() => Interlocked.Increment(ref _deferredReverifyQueuedCount);
 
     public void RecordUnknownCause(UnknownCauseKind cause)
     {
@@ -848,7 +935,9 @@ public sealed class AutoRecovery2MetricsCollector
         TimedReverifySuccesses: Volatile.Read(ref _timedReverifySuccesses),
         CircuitBreakerTrips: Volatile.Read(ref _circuitBreakerTrips),
         PriorityRecoveryYields: Interlocked.Read(ref _priorityRecoveryYields),
-        UnknownCauseCounts: new Dictionary<UnknownCauseKind, int>(_unknownCounts));
+        UnknownCauseCounts: new Dictionary<UnknownCauseKind, int>(_unknownCounts),
+        ManualReviewReasonCounts: new Dictionary<ManualReviewReasonCode, int>(_manualReasonCounts),
+        DeferredReverifyQueuedCount: Volatile.Read(ref _deferredReverifyQueuedCount));
 }
 
 public sealed record OnDemandAutoRecoverySummary(
@@ -858,3 +947,153 @@ public sealed record OnDemandAutoRecoverySummary(
     int StillPendingCount,
     int ManualReviewCount,
     AutoRecovery2Diagnostics Diagnostics);
+
+/// <summary>
+/// v2.3.8 (P2-01): 全候補保全型の再アップロード実行結果種別。
+/// 内容一致を捏造せず、全候補ファイルを PC 側の専用復旧保全領域へ SHA-256 検証付きで永続保全できた場合のみ
+/// PreservedAndCleared を返す。
+/// </summary>
+/// <summary>
+/// v2.3.9 (P1-03): 過去 ManualReviewRequired 再評価時の構造化内容照合結果。
+/// 復旧工程（Swapped / OldCleanupPending は新ファイル一致必須、OldStagedConfirmed / RollbackPending は元ファイル一致必須）
+/// ごとに厳密に必要な証明を要求する。
+/// </summary>
+[JsonConverter(typeof(JsonStringEnumConverter))]
+public enum RecoveryContentMatch
+{
+    Unverifiable = 0,
+    MatchesOriginal = 1,
+    MatchesExpectedNew = 2,
+    MatchesBoth = 3,
+    Mismatch = 4,
+    TransientError = 5
+}
+
+/// <summary>
+/// v2.3.9 (P1-04): 全候補保全型の再アップロードの再開可能な永続状態遷移。
+/// PreservationPending -> PreservationVerified -> CleanupPending -> ReuploadPending -> Completed
+/// </summary>
+[JsonConverter(typeof(JsonStringEnumConverter))]
+public enum PreservationTransactionPhase
+{
+    None = 0,
+    PreservationPending = 1,
+    PreservationVerified = 2,
+    CleanupPending = 3,
+    ReuploadPending = 4,
+    Completed = 5,
+    ReuploadLinked = 6
+}
+
+[JsonConverter(typeof(JsonStringEnumConverter))]
+public enum FullCandidatePreservationOutcome
+{
+    NotEligible = 0,
+    PreservedAndCleared = 1,
+    TransientDeferred = 2,
+    FailedProtected = 3
+}
+
+public sealed record PreservedCandidateRecord(
+    string Kind,
+    string RemotePath,
+    long Size,
+    string Sha256,
+    string RelativeLocalPath);
+
+public sealed record RecoveryPreservationManifest(
+    int SchemaVersion,
+    string PreservedAtUtc,
+    string ResourceKey,
+    string RemotePath,
+    string Reason,
+    string PreservationDirectory,
+    UploadJournalEntry OriginalJournalEntry,
+    List<PreservedCandidateRecord> PreservedCandidates,
+    string ManifestContentSha256,
+    PreservationManifestOriginalSnapshotV3? OriginalSnapshotV3 = null)
+{
+    public const int CurrentManifestSchemaVersion = 3;
+}
+
+public sealed record FullCandidatePreservationResult(
+    FullCandidatePreservationOutcome Outcome,
+    string PreservationDirectory = "",
+    string ManifestPath = "",
+    int PreservedFileCount = 0,
+    string Detail = "",
+    DateTime? NextReverifyAfterUtc = null,
+    string PreservedEntryId = "",
+    string ManifestSha256 = "");
+
+/// <summary>
+/// v2.3.11 (P2-02 / P2-03): 全候補保全トランザクションの最終終了種別。
+/// </summary>
+[JsonConverter(typeof(JsonStringEnumConverter))]
+public enum PreservationFinalOutcome
+{
+    Completed = 0,
+    RolledBack = 1,
+    Aborted = 2,
+    ManualResolved = 3
+}
+
+/// <summary>
+/// v2.3.11 (P1-02): 非原子的削除プロトコル (標準 FTP/SFTP 等) における保全済み補助候補の扱いポリシー。
+/// ・VerifiedCleanupForManagedAux: PC保全整合→サーバーサイズ＆SHA-256検証→直前サイズ再確認の後に管理一時ファイルのみ清掃
+///   （公開 Web フォルダに .php.ftpdxold 等の平文ソースが残る情報公開リスクを抑止。標準 FTP での原子的条件付き削除は保証されない前提）。
+/// ・RetainOnServerWhenNonAtomic: 原子的条件付き削除を保証できないプロトコルでは補助候補を削除せずサーバー上へ残し、
+///   保全履歴へ記録したうえで再アップロードを進行させる（機密拡張子残存時は警告ログを出力）。
+/// </summary>
+[JsonConverter(typeof(JsonStringEnumConverter))]
+public enum PreservedAuxCleanupPolicy
+{
+    /// <summary>
+    /// v2.3.12 (P1-02) 本番既定: プロトコル能力に応じて自動選択する。
+    /// 標準 FTP / FTPS / SFTP のように原子的条件付き削除を保証できないプロトコルでは
+    /// 自動的に RetainOnServerWhenNonAtomic（サーバー側補助候補を無理に削除せず保全履歴へ永続記録）を選択する。
+    /// </summary>
+    AutoByProtocol = 0,
+    VerifiedCleanupForManagedAux = 1,
+    RetainOnServerWhenNonAtomic = 2
+}
+
+/// <summary>
+/// v2.3.12 (P2-01): 保全マニフェスト SchemaVersion=3 専用の固定不変 DTO。
+/// 将来 UploadJournalEntry に新プロパティが追加されても、既存マニフェストの正規化 SHA-256 が
+/// 変化しないようジャーナル本体スキーマから完全に分離して固定化する。
+/// </summary>
+public sealed record PreservationManifestOriginalSnapshotV3(
+    string Id,
+    string ResourceKey,
+    string SiteKey,
+    string Host,
+    int Port,
+    string User,
+    string RemotePath,
+    string OldRemotePath,
+    string TempRemotePath,
+    long OriginalSize,
+    long ExpectedNewSize,
+    UploadJournalState State,
+    UploadJournalState? PriorStateBeforeManualReview,
+    ManualReviewReasonCode ManualReviewReasonCode,
+    LocalBackupRequirement LocalBackupRequirement,
+    string Note,
+    string UpdatedAtUtc);
+
+/// <summary>
+/// v2.3.10 / v2.3.11 (P1-03 / P2-02 / P2-03): 保全済み再アップロードの終了記録（preservation_completion.json へ物理永続化）。
+/// </summary>
+public sealed record PreservationCompletionRecord(
+    int SchemaVersion,
+    string CompletedAtUtc,
+    string PriorPreservedEntryId,
+    string LinkedUploadJournalId,
+    string RemotePath,
+    string ManifestPath,
+    string ManifestContentSha256,
+    PreservationTransactionPhase FinalPhase,
+    PreservationFinalOutcome Outcome = PreservationFinalOutcome.Completed,
+    string Detail = "",
+    List<string>? RetainedServerAuxiliaryPaths = null);

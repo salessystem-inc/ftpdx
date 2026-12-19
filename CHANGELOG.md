@@ -1,3 +1,88 @@
+## [2.3.12] - 2026-12-20
+
+### Auto-Recovery 2.1 最終統合・アップデート互換性確立（v2.3.11 レビュー指摘 全7件の完全修正）
+- **P2-01（旧保全マニフェストの Schema 互換性修正・最優先）**: 不変 DTO `PreservationManifestOriginalSnapshotV3`（`RecoveryPreservationManifest.CurrentManifestSchemaVersion = 3`）を新設し、将来のジャーナル拡張で既存マニフェストの正規化 SHA-256 が変化しない設計へ刷新。あわせて `VerifyFullCandidatePreservationManifestStrict()` で v2.3.8（Schema 1 / V9）・v2.3.9（Schema 2 / V10）・v2.3.10（Schema 2 / V11）・v2.3.11（Schema 2 / V12）の過去マニフェストを作成時点の固定 DTO で厳密再計算して無損失検証（改ざん時は安全停止）。
+- **P1-01（復旧専用保全ガードの全経路適用）**: `IsLinkedPreservationIntactForEntry()` を新設し、通常バックアップが OFF であっても全候補保全から引き継いだアップロードでは「最終切替直前」「`EnsureLocalBackupIntactOrProtectOldAsync`（旧退避削除直前）」「`DeleteOldAndVerifyGoneAsync`」「次回接続時の `ReuploadLinked` 自動復旧」の全経路で PC 側保全データの存在・サイズ・SHA-256・マニフェスト整合を必須検証（破損・消失時はサーバー旧版を削除せず保護）。
+- **P1-02（非原子的削除ポリシーの本番適用と同サイズ異内容競合対策）**: `PreservedAuxCleanupPolicy.AutoByProtocol` を本番既定とし、`ResolveEffectivePreservedAuxCleanupPolicy()` で標準 FTP/FTPS/SFTP 等の非原子的プロトコルに対し自動的に `RetainOnServerWhenNonAtomic` を選択。保持した補助候補パスは `UploadJournalEntry.RetainedServerAuxiliaryPaths`（`SchemaVersion = 13`）および `preservation_completion.json` へ永続記録し、通常の再アップロードを妨げずに後から確認可能。`VerifiedCleanupForManagedAux` 側でもサイズ取得不能（`-1`）時の削除抑止、削除直前の同サイズ異内容 SHA-256 再確認、および完全な保全整合ガード（`File.Exists` 簡易確認の廃止）を徹底。
+- **P2-02（保全終了履歴の全経路強制・Schema 12 → 13）**: `UploadRecoveryJournal.RemoveStrict()` に `preservation_completion.json` 実在ガードを組み込み、終了履歴未保存のままのジャーナル削除を構造的に禁止。`DirectSwapPending` 未完了一時清掃・公開後不完全撤去を含む全終了経路へ `TryWritePreservationOutcomeRecordStrict()` を統一し、終了結果（`Completed` / `RolledBack` / `Aborted` / `ManualResolved`）も実観測結果と `PriorStateBeforeManualReview` から正確に確定。固定 DTO `UploadJournalEntryV12` / `UploadJournalWalRecordV12` により Schema 6〜12 の WAL 互換を維持。
+- **P2-03（手動復旧における保全検証の事前実行化）**: `ValidatePreservationBeforeManualServerMutationStrict()` を手動復旧全 5 経路のサーバー変更**前**へ統合。保全マニフェスト不整合時は破壊的変更（候補復元・削除）をサーバーへ触れる前に安全停止して非破壊操作（ローカル保存・全保持ロック解除）へ誘導。
+- **P2-04（実転送ストリームからの SHA-256 算出）**: `HashingReadStream` を新設し、FTP/FTPS・SFTP・WebDAV・S3 の実アップロードストリームから送信バイト列そのものの SHA-256 を追加ファイル複製ゼロで算出（`IRemoteStorageClient.LastUploadedStreamSha256`）。ストリーム実測値が得られない経路では推測ハッシュを永続保存しない設計へ統一。
+- **P2-05（障害注入・実 FTP 別 OS プロセス強制終了テスト拡充 / `AutoRecovery2Tests.cs` 計 79 件）**: 534 ファイルテストで本番 `AutoByProtocol`（`RetainedServerAuxiliaryPaths` 34 件一致＋未追跡残留ゼロ）を検証したほか、v2.3.9/v2.3.10 固定旧マニフェスト互換テスト、PC 保全データ消失保護テスト、削除直前の同サイズ異内容／サイズ取得不能ブロックテスト、`RemoveStrict` 構造ガード＆再試行後 `Completed` 維持テスト、手動復旧前破損検知テスト、`HashingReadStream` 単体テスト、実ループバック TCP FTP 転送を行う別 OS プロセスを切替後・OLD 削除直前に `Process.Kill` で強制終了して別プロセスから完全復旧＆実ストリーム `ExpectedNewSha256` 一致を検証する実プロセス試験、Schema 12→13 WAL 移行テストを追加。
+
+## [2.3.11] - 2026-12-19
+
+### Auto-Recovery 2.1 最終統合・安定化（v2.3.10 レビュー指摘 全7件の完全修正）
+- **P2-01（期待 SHA-256 未記録・保存先欠落と内容不一致の完全分離・最優先）**: `LocalBackupRecoveryStatus` を 7 状態（`MatchedOriginal` / `PreservedDifferentVersion` / `ExpectedHashMissingUnverifiable` / `MissingBackupDestination` / `TransientNetworkError` / `TransientIoError` / `Failed`）へ拡張。`TryRecoverLocalBackupFromServerOldDuringAutoRecoveryAsync()` で期待 SHA-256 が未記録かつサイズ一致のケースを `PreservedDifferentVersion`（`SizeOrContentMismatch`）と誤判定せず `ExpectedHashMissingUnverifiable` として安全保全し、保存先パス欠落も `MissingBackupDestination` として一時障害の無限リトライから分離して第 2 段階の全候補保全へ安全接続。
+- **P1-01（全候補保全後の最終切替における MAIN 内容保護）**: `SafeUploadRemoteOps` へ `ResolveRemoteFileSha256ForPreservationAsync` を追加（`preservedHandover != null` 時のみ有効で通常転送の往復増ゼロ）。`ExecuteSafeUploadCoreAsync()` で直接切替直前の `MAIN` および二段階切替退避直後の `oldRemote` が保全済み `MAIN` のサイズ・SHA-256 と一致することを `AlwaysOverwrite` や通常バックアップ OFF にかかわらず厳格検証し、新規アップロード中の第三者改変を検知した場合はロールバック保護＋`ThirdPartyConcurrentModification` で停止。
+- **P1-02（非原子的削除プロトコル向け補助候補ポリシーと削除直前遅延の極小化）**: `PreservedAuxCleanupPolicy`（`VerifiedCleanupForManagedAux` / `RetainOnServerWhenNonAtomic`）を導入。`VerifiedCleanupForManagedAux` では PC 側保全整合確認をサーバー SHA-256 検証より**前**へ移動し、検証〜削除間のローカルハッシュ計算遅延を排除＋削除直前サイズ再確認を追加。`RetainOnServerWhenNonAtomic` では標準 FTP 等の非原子的プロトコルで補助候補を削除せず保全維持（公開 Web フォルダの機密ソース拡張子には警告ログ出力）。
+- **P2-02（`ReuploadLinked` の全終了経路履歴管理と Schema 11 → 12）**: `UploadJournalEntry.PriorPreservedEntryId` を追加（`SchemaVersion = 12`・固定 DTO `UploadJournalEntryV11` / `UploadJournalWalRecordV11` による Schema 6〜11 無損失 WAL 移行維持）し、`TryWritePreservationOutcomeRecordStrict()` で `Completed` / `RolledBack` / `Aborted` / `ManualResolved` を物理永続化（再読込検証付き）。正常完了・次回接続時の自動復旧・ロールバック・中断のすべてで `RemoveStrict` 前に記録し、保存失敗時はジャーナルを削除せず保護。
+- **P2-03（手動復旧全 5 経路への保全トランザクション終了統合）**: `FinalizePreservationBeforeManualJournalRemovalStrict()` を新設し、手動復元・個別候補削除・本ファイル採用・全保持ロック解除・全候補不在クローズの全 5 経路で保全マニフェスト検証と `ManualResolved` 終了履歴の永続化を統一。
+- **P2-04（`ExpectedNewSha256` と実転送内容の同一スナップショット保証）**: `ExecuteSafeUploadCoreAsync()` で転送開始前と `UploadTempAsync` 完了直後のローカルファイル `(Length, LastWriteTimeUtc, SHA-256)` を照合し、完全一致した場合のみ `journal.ExpectedNewSha256` へ記録（転送中の同サイズ異内容編集時は空文字のままにし誤ハッシュの永続化を防止）。
+- **P2-05（実 OS プロセス強制終了＆再起動テスト・障害注入テスト拡充 / `AutoRecovery2Tests.cs` 計 70 件）**: 534 ファイルテストへ `LocalBackupRequirement.Required`（ハッシュなし・保存先なし含む）および全 32 件の `preservation_completion.json` 完全内容照合を追加。さらに別 OS プロセスを `dotnet vstest` で起動して `Process.Kill(entireProcessTree: true)` で強制終了後に別プロセスで復旧再開・完了履歴生成を検証する実プロセス試験を含む計 8 件（Child Worker 含む）の新規回帰テストを追加。
+
+## [2.3.10] - 2026-12-19
+
+### Auto-Recovery 2.1 全候補保全トランザクション完全統合・最終安定化（v2.3.9 レビュー指摘 全9件の完全修正）
+- **P1-01（保全後の候補ごとの内容再検証と削除の一体化）**: `TryExecuteFullCandidatePreservationReuploadCoreAsync()` の `CleanupPending` で別ループだった一括検証と一括削除を統合し、補助候補 1 件ごとに「PC 側保全整合ガード＋最新サーバーサイズ・SHA-256 再検証→直後に削除」を一体化実行（標準 FTP では原子的条件付き削除を保証できないため、内容確認不能・不一致時は削除せず候補を保全維持）。
+- **P1-02（全復旧経路への `PreservationPhase` 共通ガード適用）**: `UploadRecoveryJournal.IsActivePreservationTransaction()` を新設し、V1 復旧・V2 復旧・接続時自動復旧・手動一括復旧・手動復旧の全経路で進行中の保全トランザクション（`PreservationPending`〜`ReuploadPending`）を保護。通常復旧では読み取り専用の保全マニフェスト確認のみ行い、明示的な再アップロード再開まで変更・削除・解除を禁止。
+- **P1-03（旧保全ジャーナルと新規アップロードの原子的引き継ぎ・`ReuploadLinked` / `Completed` 完結）**: `UploadRecoveryJournal.RegisterNewReplacingPreservedReuploadStrict()` を新設し、`ReuploadPending` の旧保全エントリを単一クロスプロセス Mutex・単一原子書き込みで新規アップロードエントリ（`PreservationPhase = ReuploadLinked`）へ直接置換（旧ジャーナル削除〜新ジャーナル登録間のクラッシュ消失区間をゼロ化）。再開時のサーバー状態再検証および転送完了時の `preservation_completion.json` 物理永続化（`PreservationTransactionPhase.Completed`）も実装。
+- **P2-01（Schema 更新に伴う既存テスト固定値アサーションの修正と全移行テスト監査）**: `AutoRecovery2Tests.cs` のハードコード `Assert.Equal(9/10, CurrentSchemaVersion)` を入力旧 Schema と現行 `CurrentSchemaVersion` の比較へ修正し、Schema 6・7・8・9・10→11 の全移行および WAL 検証テストを統一。
+- **P2-02（過去の期待新 SHA-256 と現在の再アップロード元の完全分離・Schema 10 → 11）**: `UploadJournalEntry.ExpectedNewSha256` を追加（`SchemaVersion = 11`・固定 `UploadJournalEntryV10` / `UploadJournalWalRecordV10` 無損失 WAL 移行付き、4MB 以下の通常アップロード開始時に軽量記録）。`TryRecoverBlockingEntryForReuploadAsync()` で現在の再アップロード元ファイルを過去の期待新ファイルとして流用する経路を廃止し、旧版由来 `OLD` 復元時のハッシュ必須判定も理由コード依存を撤廃して全過去 `ManualReviewRequired` へ統一。
+- **P2-03（保全後の SHA-256 再検証へのサイズ比例タイムアウト予算適用）**: `ReadLiveServerCandidateSha256BoundedAsync()` を新設し、保全後のサーバー SHA-256 再検証（HASH 非対応時の限定ダウンロード比較含む）にもサイズ比例の専用予算を適用。内部予算超過はユーザーキャンセルと分離して `TransientDeferred` へ退避。
+- **P2-04（再接続開始前のアクティブ Epoch 即時伝播）**: `ExecuteWithRetryDetailedAsync()` の `RunManagedReconnectStepAsync()` で再接続用リース取得直後・`await reconnect(ct)` 開始前に `onActiveAttemptEpochChanged` を発火させ、再接続自体が失敗した場合も新リース世代が即座に反映されるよう修正。
+- **P2-05（SHA-256 `Unknown` / 取得不能と `ThirdPartyConcurrentModification` の完全分離）**: 保全後再検証で SHA-256 が `Unknown` / `Unsupported` / タイムアウト等で取得不能だった場合は `ThirdPartyConcurrentModification` にせず元の保護理由を保持したまま `TransientDeferred` へ退避し、次回からの第 2 段階救済が永久拒否されない構造へ修正（実測 SHA-256 の明確な不一致時のみ `ThirdPartyConcurrentModification`）。
+- **P2-06（障害注入・統合回帰テストの拡充 / `AutoRecovery2Tests.cs` 計 61 件）**: クリア前の元 `OLD` / `TEMP` パス変数保持による削除検証修正、534 件テストでの `preservation_completion.json` 全 32 件確認に加え、候補ごとの削除前改変ブロック・接続時自動復旧からの進行中保全保護・`ReuploadPending` 再開時改変検知＆原子引き継ぎクラッシュ耐性・現/旧ソース同サイズ異内容分離・再接続失敗時新 Epoch 伝播・SHA-256 `Unknown`/タイムアウトからの復帰・16 並列ワーカーでの一括承認 1 回検証・Schema 10→11 WAL 移行の 8 件の新規テストを追加。
+
+## [2.3.9] - 2026-12-19
+
+### Auto-Recovery 2.1 全候補保全トランザクション統合・最終安定化（v2.3.8 レビュー指摘 全9件の完全修正）
+- **P1-01（元ファイル消失保護の第2段階適用）**: `TryExecuteFullCandidatePreservationReuploadCoreAsync()` で `OriginalSize >= 0` かつ `MAIN`・`OLD` がともに不在の場合、`TEMP` の残存有無にかかわらず元ファイル消失疑いとして保護を維持するよう修正（第1段階の保護を迂回させない）。
+- **P1-02（保全後・削除直前のサーバー内容 SHA-256 再検証）**: 補助候補削除・解除の直前にサーバー上の各候補のサイズおよび実 SHA-256（HASH 優先・非対応時は限定ダウンロード比較）を保全済み記録と再照合し、保全後の同サイズ異内容改変や第三者更新を検知した場合は削除・解除を即中止して `ThirdPartyConcurrentModification` として保護。
+- **P1-03（構造化 `RecoveryContentMatch` による工程別 SHA-256 内容証明）**: `EvaluateLegacyMainContentStrictAsync()` へ `RecoveryContentMatch`（`MatchesOriginal` / `MatchesExpectedNew` / `MatchesBoth` / `Mismatch` / `Unverifiable` / `TransientError`）を導入。`Swapped` / `OldCleanupPending` では新ファイル一致を、`OldStagedConfirmed` / `RollbackPending` では元ファイル一致を厳密要求し、旧版由来 `OLD` 復元時も比較ハッシュ不在で無条件復元しないよう強化。
+- **P1-04（全候補保全の物理永続化と再開可能トランザクション・Schema 9 → 10）**: 保全ファイル・マニフェスト双方に `Flush(flushToDisk: true)` を適用し、`VerifyFullCandidatePreservationManifestStrict()` で読み戻した内容から正規化 SHA-256 を再計算＋全保全ファイルの実 SHA-256 を再検証。`UploadJournalEntry` へ `PreservationPhase`（`PreservationPending` → `PreservationVerified` → `CleanupPending` → `ReuploadPending` → `Completed`）と `LinkedPriorPreservationManifestPath` を追加（`SchemaVersion = 10`）し、途中クラッシュ後の安全な再開と Schema 6/7/8/9 WAL 互換性を完全維持。
+- **P2-01（既存バックアップ保護機構との競合解消）**: 通常の `IsJournalLocalBackupIntact()` を一切弱めず、独立した復旧専用保全ガード `VerifyFullCandidatePreservationForCandidateIntact()` を新設して第2段階の補助候補削除へ接続。`LocalBackupRequirement.Unknown` の旧版保留でも、全候補の物理保全・SHA-256 検証が完了していれば安全に `OLD` 清掃・再アップロードへ進めるよう解決。
+- **P2-02（データ保全専用タイムアウト予算の分離）**: 第1段階の 20 秒予算から分離し、サイズ比例のデータ保全予算 `ComputePreservationDataTimeout()`（最小 60 秒〜最大 30 分）とメタデータ確認タイムアウト（8 秒）を独立管理。内部タイムアウトとユーザーキャンセルを分離し、内部期限超過時は `TransientDeferred` として遅延再検証キューへ退避。
+- **P2-03（再試行単位の実 Epoch 伝播）**: `ExecuteWithRetryDetailedAsync()` に `onActiveAttemptEpochChanged` を追加し、初回・再試行・再接続ごとに現在試行のリース Epoch を `ExecuteJobsAsync()` へ動的伝播。新世代での再試行障害が旧世代と誤認されず正確に計上されるよう修正。
+- **P2-04（全候補保全の明示承認・バッチ一括承認・Strict モード実統合）**: `overwritePolicy == null` を明示承認とみなす経路を廃止し、`UploadOverwritePolicy` へ `AllowFullCandidatePreservationReupload`・`ConfirmBatchPreservationReuploadAsync`（1 バッチ最大 1 回確認）・`ConfirmStrictServerMutationAsync` を追加して WinForms（`MainForm.cs`）・Avalonia（`MainWindow.cs`）および `TryRecoverBlockingEntryForReuploadAsync()` へ完全統合。
+- **P2-05（障害注入回帰テストの大幅強化 / `AutoRecovery2Tests.cs` 計 53 件）**: 534 ファイルハッシュなしテストで `MAIN` / `OLD` / `TEMP` 全候補の SHA-256 とマニフェスト再計算検証を追加したほか、TEMP のみ残存保護・保全後 OLD 同サイズ異内容改変ブロック・工程不一致ハッシュ保護・OLD 保存途中キャンセル・マニフェスト保存前クラッシュ・マニフェスト破損検知・OLD 削除後クラッシュ再開・Schema 9→10 WAL 移行・大容量保全タイムアウト・再試行新 Epoch 伝播・Strict 承認／拒否の 7 件の新規回帰テストを追加。
+
+## [2.3.8] - 2026-12-19
+
+### Auto-Recovery 2.1 最終安定化・全候補保全型の再アップロード実装（v2.3.7 レビュー指摘 全7件の完全修正）
+- **BUILD-01（新規接続ゲートの引数追加先修正）**: `CreateClient()` に誤って追加されていた `acquireCircuitBreakerLeaseAsync` / `onConnectCommunicationError` の 2 引数を削除し、本来の `ConnectWorkerWithRetryAsync()` へ正しく定義して `ConnectWorkerWithRetryStructuredCoreAsync()` へ受け渡すよう修正。
+- **BUILD-02（遅延再検証キューの変数宣言順序修正）**: `TransferPerformanceEngine.cs` の `RunManagedWorkerPoolWithSlotAsync()` で `int remainingJobs = totalJobCount;` を `TryScheduleDeferredReverify()` ローカル関数より前へ移動。
+- **P1-01（過去 `ManualReviewRequired` の SHA-256 内容証明を全解除・清掃経路へ徹底）**: `RecoverSinglePendingUploadCoreV2Async()` において、元工程が `Swapped`・`OldCleanupPending`（MAIN+OLD 並存および OLD 不在）・`OldStagedConfirmed`・`RollbackPending` のいずれであっても、過去の `ManualReviewRequired` 再評価時はサイズ一致のみで旧ファイル削除やロック解除へ進まず、共通の `VerifyLegacyMainContentStrictAsync()`（サーバー HASH または限定ダウンロード SHA-256 算出）を必須実行するよう統一（通常の正常転送への追加往復なし）。
+- **P2-01（第2段階救済「全候補保全型の再アップロード」の実装）**: 過去の旧版保留等で比較可能な期待 SHA-256 が記録されておらず第1段階の自動内容証明が成立しない場合でも、利用者の明示的な上書き再アップロード時に限り、サーバー上に実在する `MAIN` / `OLD` / `TEMP` 全候補を PC 側の専用復旧保全フォルダ（`%APPDATA%\FTPDX
+ecovery_preserved\<site>\<timestamp>_<id>\`）へダウンロードし、全件のサイズ・SHA-256 検証および `preservation_manifest.json` の原子的永続保存・再読込確認が完了した後にのみ所有権確認済みの補助候補清掃・ジャーナル解除・安全な2段階アップロードへ移行する `TryExecuteFullCandidatePreservationReuploadCoreAsync()` を実装。元ファイル消失疑い・第三者変更確定・内容不一致確定・ディレクトリ衝突・`.ftpdxcur` 残存・Strict モード未承認・空き容量不足・I/O 異常・通信切断・キャンセル時は一切削除・解除せず保護を維持。
+- **P2-02（遅延再検証キューのジョブ単位期限管理）**: `RunManagedWorkerPoolWithSlotAsync()` の遅延待機期限を「ワーカープール開始時」基準から「各ジョブの最初の復旧待ち登録時刻（`FirstDeferredUtc`）」基準へ刷新し、登録・昇格・ドレインの全 3 経路で同一の期限判定ルールと正確な `remainingJobs` 管理を適用（120 秒超の長時間転送の 90 秒時点で発生した復旧待ちも 45 秒の個別予算で正常に再検証可能）。
+- **P2-03（Auto-Turbo 旧世代状態通知の完全遮断と原子スナップショット）**: `RecoveryCircuitBreaker.CaptureSnapshot()`（`CircuitBreakerSnapshot`）を新設し、`AutoTurboConcurrencyController.ApplyCircuitBreakerState()` / `ApplyCircuitBreakerSnapshot()` で全状態共通の `_lastAppliedCircuitBreakerEpoch` を管理。`Closed` 復帰後に旧 Epoch の `Open` 通知が遅延到着しても内部状態を一切書き換えない完全 no-op とした。
+- **P2-04（通信開始時 Epoch の完全伝播）**: 障害・スロットル通知時の `?? cb.Epoch` や `siteCircuitBreaker?.Epoch` による現在 Epoch 代用を全面廃止し、通信開始時に確定したリースまたは `recoveryStartEpoch` / `jobDispatchEpoch` / `entryCbEpoch` のみを伝播。
+- **回帰テストの追加・整合化（`AutoRecovery2Tests.cs` / 計 46件）**: P1-01（`PriorStateBeforeManualReview` 4 種での同サイズ異内容保護）、P2-01（元 SHA-256 なし旧版 32 件を含む 534 ファイル全候補保全型再アップロード、および容量不足・I/O エラー・切断・キャンセル時の保護）、P2-02（120 秒転送中 90 秒時点発生の遅延再検証）、P2-03（`Closed` 復帰後の旧 Epoch `Open` 完全無視）、P2-04（実 `ExecuteWithRetryDetailedAsync` 経由の旧世代障害無効化）、および 30ms/100ms WAN・5/16/18/32 並列上限＋実測並列数検証を追加・整備。
+
+## [2.3.7] - 2026-12-19
+
+### Auto-Recovery 2.1 完全安定化（v2.3.6 レビュー指摘 全10件の根本修正）
+- **BUILD-01（コンパイル阻害の解消と V1 復旧の独立安全化）**: `RecoverSinglePendingUploadCoreAsync()` に誤混入していた未定義変数（`isPriorManualReviewReevaluation` / `metrics`）を除去し、V1・V2 双方で独立して元ファイル消失保護が機能するよう修正。
+- **P1-01（元ファイル消失疑い時の誤解除防止）**: `OriginalSize >= 0` で `MAIN` / `OLD` / `TEMP` がすべて不在の場合、V1・V2 双方で自動解決・ジャーナル削除を厳格禁止し、`ManualReviewRequired`（`AmbiguousServerState`）として保護継続（新規アップロード `OriginalSize < 0` と明確分離）。
+- **P1-02（サイズ一致のみによる過去保留救済の禁止・SHA-256 内容証明の徹底）**: 過去の `ManualReviewRequired` 救済に `VerifyLegacyMainContentStrictAsync()` および `ResolveRemoteFileSha256StrictAsync()` を導入。リモート `HASH`/`XSHA256` 非対応サーバーでも対象ファイル限定のダウンロード算出（`ComputeRemoteFileSha256ByDownloadAsync`）により期待 SHA-256（バックアップまたは再アップロード元ローカルファイル）との厳密一致を検証。同サイズ・異内容の第三者改変や比較可能な信頼済みハッシュが存在しない場合はサイズ一致のみで解除せず保護継続（通常転送への追加往復なし）。
+- **P2-01（新規ワーカー接続を含む全通常経路への Circuit Breaker 統一適用）**: `ConnectWorkerWithRetryStructuredCoreAsync` / `ConnectWorkerWithRetryAsync` / `ExecuteJobsAsync` へ共通通信許可ゲート `acquireCircuitBreakerLeaseAsync` を統合し、`Open` 状態中の新規ワーカー接続も抑止。`WaitGlobalThrottleTrackedAsync` も優先復旧継続中のタイムアウト通過を廃止。
+- **P2-02（全通信障害通知への Epoch 引き継ぎ徹底）**: `FtpTransferEngine.cs` 内の全 `RecordFailure()` 呼び出しで事前取得 `expectedEpoch` を必須化し、親ワーカーリース保持時の再アップロード前検証でも `callerCircuitBreakerEpoch` 付きで障害通知を維持。
+- **P2-03（Auto-Turbo 減速の Trip Epoch 一意冪等化）**: `AutoTurboConcurrencyController.ApplyCircuitBreakerState()` へ `circuitBreakerEpoch` と `_lastAppliedCircuitBreakerTripEpoch` を導入し、16・32 ワーカーから同時に `Open` 通知されてもロック内で厳密に 1 回だけ減速・集計。
+- **P2-04（通常ファイル実在時のサイズ取得 `-2` を一時障害として自動回復）**: `ProbeVerifiedSizeWithBoundedReverifyAsync()` で `sz == -2` かつ `SafeProbeAsync` が通常ファイル `Exists` を確認した場合は `TransientError`（`SizeVerificationUnavailable`）＋ `NextReverifyAfterUtc` 設定として自動再確認可能状態を維持。
+- **P2-05（ローカルバックアップ再取得失敗の 5 状態原因別分類）**: `LocalBackupRecoveryStatus` に `TransientNetworkError`・`TransientIoError` を追加し、一時障害時は `Swapped` / `OldCleanupPending` / `OldStagedConfirmed` の元工程を維持して自動再検証へ接続（`PreservedDifferentVersion` / `Failed` は旧ファイルを厳格保護）。
+- **P2-06（全 46 箇所の `ManualReviewRequired` 代入を `TransitionToManualReview` へ横断統一）**: V1 復旧・V2 復旧・手動復元・通常転送の全経路で元工程（`PriorStateBeforeManualReview`）と理由コード・ブロック理由の保存を統一し、次フェーズ進行時の `ClearManualReviewMetadata()` を追加。
+- **P2-07（`NextReverifyAfterUtc` に基づく実遅延再検証キューの実装）**: `RunManagedWorkerPoolWithSlotAsync()` に重複防止・総待機上限・キャンセル対応の遅延再検証キューを実装。`TransientDeferred` 時に例外を投げずワーカーと接続を即座に他の正常ファイルへ解放し、予定時刻到来後に自動再投入。転送完了時に「通信/その他失敗」「遅延再検証キュー投入」「恒久保護停止(ManualReview)」を分離ログ出力。
+- **回帰テスト 8件追加（`AutoRecovery2Tests.cs` / 計 40件）**: P1-01（全候補不在保護）、P1-02（同サイズ異内容拒否・ハッシュ不在拒否・限定ダウンロード SHA-256 救済）、P2-01（Open 時新規接続 0 回抑止）、P2-03（32 並列同時トリップ 1 回減速）、P2-04（サイズ `-2` 一時障害からの自動回復）、P2-05（バックアップ再取得一時障害からの自動回復）、P2-07（遅延再検証キューの正常ファイル優先＋自動再実行）、100ms WAN 遅延＋421＋途中切断・16 並列実 FTP テストを追加。
+
+## [2.3.6] - 2026-12-19
+
+### Auto-Recovery 2.1（旧版復旧保留の自動救済＋「復旧保留の確認・解決」画面の大幅簡素化）
+- **旧バージョン由来を含む過去 `ManualReviewRequired` の現在状態ベース安全救済（`FtpTransferEngine.cs`）**: 「読み取り専用の再検証許可」と「サーバー変更／解除許可」を分離。`UnspecifiedLegacy`・`None`・`AmbiguousServerState`・`LocalBackupVerificationFailed` 等を停止理由コードだけで門前払いせず、最新サーバー状態（MAIN/OLD/TEMP/CUR・サイズ・所有権・SHA-256・ローカルバックアップ）を照合し、①本ファイルが無傷（元サイズまたはバックアップ安全な期待新サイズ）で旧退避なし、②本ファイル不在かつ整合確認済み旧退避ファイルあり（安全復元）、③新規アップロードで全ファイル不在のいずれかが証明できた場合に自動で安全解決（および自一時ファイルの清掃）を実施。第三者変更・ディレクトリ衝突・`.ftpdxcur` 存在・未確定の MAIN+OLD 並存などの真に危険な状態は従来どおり厳格保護。
+- **元の復旧工程とブロック理由の独立永続管理（`UploadRecoveryJournal.cs` Schema 8 → 9）**: `PriorStateBeforeManualReview`・`LastVerifiedServerSummary`・`ManualReviewBlockingReason` を追加し、`TransitionToManualReview()` により `ExecuteSafeUploadCoreAsync` 全 12 箇所の理由コード設定漏れと元工程消失を根絶。Schema 6・7・8 の固定 DTO およびハッシュチェーン付き未反映 WAL の無損失検証・再生移行を完全維持。
+- **再アップロード前オンデマンド検証の一時障害退避（`FtpTransferEngine.cs`）**: `TryRecoverBlockingEntryForReuploadAsync()` を 3 状態（`Cleared` / `TransientDeferred` / `StillBlocked`）へ拡張し、一時的な通信障害時は恒久失敗にせずリトライ経路へ戻して他ファイルの転送を継続。
+- **「コマンド → 復旧保留の確認・解決...」画面の大幅簡素化（`MainForm.cs` / `DesktopDialogs.cs` 両対応）**: 迷いやすかった 8 個の並列ボタンを **`① 安全に一括自動復旧`**・**`② 全件の状態を再検証`**・**`詳細・個別操作 ▾`**（既存 7 操作をドロップダウン集約）・**`AI診断ログをコピー`**・**`閉じる`** の 5 ボタン構成へ刷新。一覧と詳細欄に停止理由コード＋わかりやすい日本語／英語説明、元工程、最新サーバー状態、自動復旧できない具体的理由を表示（一括強制削除や無確認ロック解除は禁止）。
+- **構造化診断ログと実機再現回帰テストの追加（`AutoRecovery2Tests.cs` / 計 32 件）**: 停止理由別内訳ログ出力と AI 相談用診断レポート生成を追加。旧版 Schema 6 由来の `ManualReviewRequired` 32 件が存在する状態から 534 ファイルを実ループバック FTP へアップロードし、手動操作なしで全 534 件成功・失敗 0・新旧バックアップ SHA-256 一致・アプリ再起動後の再アップロード・バックアップ ON/OFF・Auto-Turbo ON/OFF・5/16/18/32 並列・危険ケース保護・Schema 8→9 未反映 WAL 移行を検証するテストを追加。
+
 ## [2.3.5] - 2026-12-19
 
 ### Auto-Recovery 2.0 徹底監査・最終ハードニング（潜在デッドロック・並行境界バグ 6件の修正）
