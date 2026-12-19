@@ -1,3 +1,13 @@
+## [2.3.14] - 2026-12-20
+
+### GitHub Actions 回帰テスト 7 件全解消・非準拠 FTP サーバー向け `HASH` 応答フォールバック強化
+- **`RemoteStorageClients.cs`（非準拠 FTP サーバー耐性強化）**: `ProbeFtpSha256CoreAsync()` で `HASH` / `XSHA256` に対してハッシュ値を含まない `2xx`（例: `200 OK`）を返す非準拠 FTP サーバー・プロキシを `Unknown` ではなく `Unsupported` と分類するよう改善し、対象限定ダウンロードによる SHA-256 算出フォールバックへ安全に移行できるよう修正。
+- **`AutoRecovery2Tests.cs`（CI 失敗 7 件＋警告 CS8604 の完全解消）**:
+  - `V236` / `V237` / `V238` / `V2310` / `V2312` の各ループバックモック FTP サーバーを RFC 959 準拠（未知コマンド `502`、`NOOP` / `OPTS UTF8` 対応、`LIST` / `MLSD` / `RETR` / `cwd` 追跡補完）へ統一し、ハッシュ非対応時のダウンロード検証・`PrepareUploadBatchOptimizationPreScanAsync`・別 OS プロセス実 FTP 強制終了試験が正常完走するよう修正。
+  - `V233_P1_01_OldContentMismatch...` Case 3（一時通信障害テスト）を v2.3.11 以降の正式ステータス `LocalBackupRecoveryStatus.TransientNetworkError` へ整合。
+  - `V239_P2_03_RetriedAttempt_PropagatesLiveNewEpoch...` の擬似障害メッセージを通信障害キーワード（`connection reset`）へ整合し、Circuit Breaker 計上を正しく検証。
+  - `WriteValidPreservationManifestV3()` の `entry.RemotePath ?? ""` による CS8604 警告を解消。
+
 ## [2.3.13] - 2026-12-20
 
 ### GitHub Actions ビルドエラー完全修正（.NET 10 コンパイル対応）

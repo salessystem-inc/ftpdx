@@ -2501,7 +2501,9 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
                 {
                     return (hex, RemoteMetadataProbeStatus.Succeeded, FtpRemoteSha256Support.RfcHashSha256);
                 }
-                rfcStatus = FtpTransferEngine.ClassifyFtpReplyCodeForMetadataProbe(hashReply.Code);
+                rfcStatus = hashReply.Success
+                    ? RemoteMetadataProbeStatus.Unsupported
+                    : FtpTransferEngine.ClassifyFtpReplyCodeForMetadataProbe(hashReply.Code);
             }
             else
             {
@@ -2513,7 +2515,9 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
                     {
                         return (hex, RemoteMetadataProbeStatus.Succeeded, FtpRemoteSha256Support.RfcHashSha256);
                     }
-                    rfcStatus = FtpTransferEngine.ClassifyFtpReplyCodeForMetadataProbe(directHash.Code);
+                    rfcStatus = directHash.Success
+                        ? RemoteMetadataProbeStatus.Unsupported
+                        : FtpTransferEngine.ClassifyFtpReplyCodeForMetadataProbe(directHash.Code);
                 }
                 else
                 {
@@ -2535,7 +2539,9 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
             {
                 return (hex, RemoteMetadataProbeStatus.Succeeded, FtpRemoteSha256Support.XSha256);
             }
-            xshaStatus = FtpTransferEngine.ClassifyFtpReplyCodeForMetadataProbe(xReply.Code);
+            xshaStatus = xReply.Success
+                ? RemoteMetadataProbeStatus.Unsupported
+                : FtpTransferEngine.ClassifyFtpReplyCodeForMetadataProbe(xReply.Code);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch (Exception ex)

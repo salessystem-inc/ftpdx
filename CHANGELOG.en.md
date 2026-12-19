@@ -1,3 +1,13 @@
+## [2.3.14] - 2026-12-20
+
+### GitHub Actions Test Suite Stabilization (All 7 Failures & CS8604 Warning Resolved)
+- **`RemoteStorageClients.cs` (Non-Compliant FTP `HASH`/`XSHA256` Fallback)**: Updated `ProbeFtpSha256CoreAsync()` to classify digest-less `2xx` replies (e.g., `200 OK` from non-compliant proxies) to `HASH` / `XSHA256` as `Unsupported` instead of `Unknown`, enabling targeted download SHA-256 fallback safely.
+- **`AutoRecovery2Tests.cs` (All 7 CI Test Failures & CS8604 Resolved)**:
+  - Standardized loopback mock FTP servers across `V236`, `V237`, `V238`, `V2310`, and `V2312` to RFC 959 (`502` on unknown commands, `NOOP`/`OPTS UTF8`, `LIST`/`MLSD`/`RETR`, and `cwd` tracking) and added child `stdout`/`stderr` diagnostics to `V2312`.
+  - Updated `V233_P1_01` Case 3 to return `LocalBackupRecoveryStatus.TransientNetworkError` matching its transient communication error intent.
+  - Updated `V239_P2_03` simulated network exceptions to include `"connection reset"` so `IsCommunicationCircuitBreakerError` classifies them as network failures rather than local I/O errors.
+  - Resolved CS8604 nullable warning in `WriteValidPreservationManifestV3()`.
+
 ## [2.3.13] - 2026-12-20
 
 ### GitHub Actions Build Fix (.NET 10 Compilation)

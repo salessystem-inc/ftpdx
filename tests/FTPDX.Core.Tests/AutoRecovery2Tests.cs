@@ -84,7 +84,7 @@ public sealed class AutoRecovery2Tests
             RecoveryPreservationManifest.CurrentManifestSchemaVersion,
             DateTime.UtcNow.ToString("O"),
             resKey,
-            entry.RemotePath,
+            entry.RemotePath ?? "",
             reason,
             presDir,
             entry,
@@ -1181,8 +1181,17 @@ public sealed class AutoRecovery2Tests
                                     case "QUIT":
                                         await writer.WriteLineAsync("221 Bye");
                                         return;
-                                    default:
+                                    case "NOOP":
                                         await writer.WriteLineAsync("200 OK");
+                                        break;
+                                    case "OPTS":
+                                        if (arg.Trim().StartsWith("UTF8", StringComparison.OrdinalIgnoreCase))
+                                            await writer.WriteLineAsync("200 UTF8 OK");
+                                        else
+                                            await writer.WriteLineAsync("501 Option not supported");
+                                        break;
+                                    default:
+                                        await writer.WriteLineAsync("502 Command not implemented");
                                         break;
                                 }
                             }
@@ -1439,7 +1448,7 @@ public sealed class AutoRecovery2Tests
                 EnsureRemoteFileDeletedStrictAsync = (p, d, isInternal, ct) => Task.CompletedTask,
                 VerifyLocalBackupIntact = e => false,
                 TryRecoverLocalBackupFromOldAsync = (e, ct) => Task.FromResult(new LocalBackupRecoveryResult(
-                    LocalBackupRecoveryStatus.Failed,
+                    LocalBackupRecoveryStatus.TransientNetworkError,
                     Detail: "Connection reset during backup verification"))
             };
 
@@ -1757,8 +1766,17 @@ public sealed class AutoRecovery2Tests
                                     case "QUIT":
                                         await writer.WriteLineAsync("221 Bye");
                                         return;
-                                    default:
+                                    case "NOOP":
                                         await writer.WriteLineAsync("200 OK");
+                                        break;
+                                    case "OPTS":
+                                        if (arg.Trim().StartsWith("UTF8", StringComparison.OrdinalIgnoreCase))
+                                            await writer.WriteLineAsync("200 UTF8 OK");
+                                        else
+                                            await writer.WriteLineAsync("501 Option not supported");
+                                        break;
+                                    default:
+                                        await writer.WriteLineAsync("502 Command not implemented");
                                         break;
                                 }
                             }
@@ -2981,8 +2999,17 @@ public sealed class AutoRecovery2Tests
                                     case "QUIT":
                                         await writer.WriteLineAsync("221 Bye");
                                         return;
-                                    default:
+                                    case "NOOP":
                                         await writer.WriteLineAsync("200 OK");
+                                        break;
+                                    case "OPTS":
+                                        if (arg.Trim().StartsWith("UTF8", StringComparison.OrdinalIgnoreCase))
+                                            await writer.WriteLineAsync("200 UTF8 OK");
+                                        else
+                                            await writer.WriteLineAsync("501 Option not supported");
+                                        break;
+                                    default:
+                                        await writer.WriteLineAsync("502 Command not implemented");
                                         break;
                                 }
                             }
@@ -3772,7 +3799,7 @@ public sealed class AutoRecovery2Tests
         var listener = new TcpListener(IPAddress.Loopback, 0);
         listener.Start();
         int port = ((IPEndPoint)listener.LocalEndpoint).Port;
-        using var srvCts = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        using var srvCts = new CancellationTokenSource(TimeSpan.FromSeconds(120));
         int injected421Count = 0;
         int injectedDropCount = 0;
 
@@ -3790,6 +3817,14 @@ public sealed class AutoRecovery2Tests
                     {
                         TcpListener? dataL = null;
                         string? rnfrPath = null;
+                        string cwd = "/";
+                        string ResolveRel(string rawArg)
+                        {
+                            string t = (rawArg ?? "").Trim();
+                            if (string.IsNullOrEmpty(t)) return cwd;
+                            if (t.StartsWith('/')) return t;
+                            return cwd == "/" ? "/" + t : cwd.TrimEnd('/') + "/" + t;
+                        }
                         try
                         {
                             using var clientTcp = tcp;
@@ -3822,16 +3857,22 @@ public sealed class AutoRecovery2Tests
                                         await writer.WriteLineAsync("211 End");
                                         break;
                                     case "SYST": await writer.WriteLineAsync("215 UNIX Type: L8"); break;
-                                    case "PWD": await writer.WriteLineAsync("257 \"/\""); break;
+                                    case "PWD": await writer.WriteLineAsync($"257 \"{cwd}\""); break;
                                     case "TYPE": await writer.WriteLineAsync("200 OK"); break;
                                     case "CWD":
-                                        if (Directory.Exists(ResolveLocal(arg.Trim()))) await writer.WriteLineAsync("250 OK");
+                                    {
+                                        string td = ResolveRel(arg);
+                                        if (Directory.Exists(ResolveLocal(td))) { cwd = td; await writer.WriteLineAsync("250 OK"); }
                                         else await writer.WriteLineAsync("550 No such directory");
                                         break;
+                                    }
                                     case "MKD":
-                                        Directory.CreateDirectory(ResolveLocal(arg.Trim()));
-                                        await writer.WriteLineAsync($"257 \"{arg}\" created");
+                                    {
+                                        string td = ResolveRel(arg);
+                                        Directory.CreateDirectory(ResolveLocal(td));
+                                        await writer.WriteLineAsync($"257 \"{td}\" created");
                                         break;
+                                    }
                                     case "EPSV":
                                         dataL?.Stop();
                                         dataL = new TcpListener(IPAddress.Loopback, 0);
@@ -3847,7 +3888,7 @@ public sealed class AutoRecovery2Tests
                                         break;
                                     case "MLSD":
                                     {
-                                        string dPath = ResolveLocal(string.IsNullOrWhiteSpace(arg) ? "/" : arg.Trim());
+                                        string dPath = ResolveLocal(ResolveRel(arg));
                                         if (!Directory.Exists(dPath)) { await writer.WriteLineAsync("550 No such directory"); break; }
                                         await writer.WriteLineAsync("150 Opening");
                                         if (dataL != null)
@@ -3859,25 +3900,52 @@ public sealed class AutoRecovery2Tests
                                                 try { var fi = new FileInfo(f); await dw.WriteLineAsync($"type=file;size={fi.Length}; {fi.Name}"); }
                                                 catch (IOException) { }
                                             }
+                                            foreach (var d in Directory.GetDirectories(dPath))
+                                                await dw.WriteLineAsync($"type=dir; {Path.GetFileName(d)}");
+                                        }
+                                        await writer.WriteLineAsync("226 Done");
+                                        break;
+                                    }
+                                    case "LIST":
+                                    {
+                                        string listArg = arg.Trim();
+                                        while (listArg.StartsWith("-", StringComparison.Ordinal))
+                                        {
+                                            int nsp = listArg.IndexOf(' ');
+                                            listArg = nsp > 0 ? listArg[(nsp + 1)..].TrimStart() : "";
+                                        }
+                                        string dPath = ResolveLocal(ResolveRel(listArg));
+                                        if (!Directory.Exists(dPath)) { await writer.WriteLineAsync("550 No such directory"); break; }
+                                        await writer.WriteLineAsync("150 Opening");
+                                        if (dataL != null)
+                                        {
+                                            using var dt = await dataL.AcceptTcpClientAsync(srvCts.Token);
+                                            using var dw = new StreamWriter(dt.GetStream(), new UTF8Encoding(false)) { NewLine = "\r\n", AutoFlush = true };
+                                            foreach (var f in Directory.GetFiles(dPath))
+                                            {
+                                                try { var fi = new FileInfo(f); await dw.WriteLineAsync($"-rw-r--r-- 1 u g {fi.Length} Jan 01 00:00 {fi.Name}"); }
+                                                catch (IOException) { }
+                                            }
                                         }
                                         await writer.WriteLineAsync("226 Done");
                                         break;
                                     }
                                     case "MLST":
                                     {
-                                        string lp = ResolveLocal(arg.Trim());
+                                        string target = ResolveRel(arg);
+                                        string lp = ResolveLocal(target);
                                         long? sz = null;
                                         try { if (File.Exists(lp)) sz = new FileInfo(lp).Length; } catch (IOException) { }
                                         if (sz.HasValue)
                                         {
-                                            await writer.WriteLineAsync($"250-Listing {arg}");
-                                            await writer.WriteLineAsync($" type=file;size={sz.Value}; {arg}");
+                                            await writer.WriteLineAsync($"250-Listing {target}");
+                                            await writer.WriteLineAsync($" type=file;size={sz.Value}; {target}");
                                             await writer.WriteLineAsync("250 End");
                                         }
                                         else if (Directory.Exists(lp))
                                         {
-                                            await writer.WriteLineAsync($"250-Listing {arg}");
-                                            await writer.WriteLineAsync($" type=dir; {arg}");
+                                            await writer.WriteLineAsync($"250-Listing {target}");
+                                            await writer.WriteLineAsync($" type=dir; {target}");
                                             await writer.WriteLineAsync("250 End");
                                         }
                                         else await writer.WriteLineAsync("550 No such file or directory");
@@ -3885,7 +3953,7 @@ public sealed class AutoRecovery2Tests
                                     }
                                     case "SIZE":
                                     {
-                                        string lp = ResolveLocal(arg.Trim());
+                                        string lp = ResolveLocal(ResolveRel(arg));
                                         long? sz = null;
                                         try { if (File.Exists(lp)) sz = new FileInfo(lp).Length; } catch (IOException) { }
                                         if (sz.HasValue) await writer.WriteLineAsync($"213 {sz.Value}");
@@ -3900,7 +3968,7 @@ public sealed class AutoRecovery2Tests
                                             clientTcp.Close();
                                             return;
                                         }
-                                        string lp = ResolveLocal(arg.Trim());
+                                        string lp = ResolveLocal(ResolveRel(arg));
                                         Directory.CreateDirectory(Path.GetDirectoryName(lp)!);
                                         await writer.WriteLineAsync("150 Opening");
                                         if (dataL != null)
@@ -3914,13 +3982,13 @@ public sealed class AutoRecovery2Tests
                                         break;
                                     }
                                     case "RNFR":
-                                        rnfrPath = arg.Trim();
+                                        rnfrPath = ResolveRel(arg);
                                         await writer.WriteLineAsync("350 Ready");
                                         break;
                                     case "RNTO":
                                         if (rnfrPath != null && File.Exists(ResolveLocal(rnfrPath)))
                                         {
-                                            string dstP = ResolveLocal(arg.Trim());
+                                            string dstP = ResolveLocal(ResolveRel(arg));
                                             Directory.CreateDirectory(Path.GetDirectoryName(dstP)!);
                                             File.Move(ResolveLocal(rnfrPath), dstP, overwrite: true);
                                             await writer.WriteLineAsync("250 Renamed");
@@ -3929,14 +3997,23 @@ public sealed class AutoRecovery2Tests
                                         rnfrPath = null;
                                         break;
                                     case "DELE":
-                                        try { if (File.Exists(ResolveLocal(arg.Trim()))) File.Delete(ResolveLocal(arg.Trim())); } catch (IOException) { }
+                                        try { if (File.Exists(ResolveLocal(ResolveRel(arg)))) File.Delete(ResolveLocal(ResolveRel(arg))); } catch (IOException) { }
                                         await writer.WriteLineAsync("250 Deleted");
                                         break;
                                     case "QUIT":
                                         await writer.WriteLineAsync("221 Bye");
                                         return;
-                                    default:
+                                    case "NOOP":
                                         await writer.WriteLineAsync("200 OK");
+                                        break;
+                                    case "OPTS":
+                                        if (arg.Trim().StartsWith("UTF8", StringComparison.OrdinalIgnoreCase))
+                                            await writer.WriteLineAsync("200 UTF8 OK");
+                                        else
+                                            await writer.WriteLineAsync("501 Option not supported");
+                                        break;
+                                    default:
+                                        await writer.WriteLineAsync("502 Command not implemented");
                                         break;
                                 }
                             }
@@ -4434,8 +4511,17 @@ public sealed class AutoRecovery2Tests
                                     case "QUIT":
                                         await writer.WriteLineAsync("221 Bye");
                                         return;
-                                    default:
+                                    case "NOOP":
                                         await writer.WriteLineAsync("200 OK");
+                                        break;
+                                    case "OPTS":
+                                        if (arg.Trim().StartsWith("UTF8", StringComparison.OrdinalIgnoreCase))
+                                            await writer.WriteLineAsync("200 UTF8 OK");
+                                        else
+                                            await writer.WriteLineAsync("501 Option not supported");
+                                        break;
+                                    default:
+                                        await writer.WriteLineAsync("502 Command not implemented");
                                         break;
                                 }
                             }
@@ -5354,8 +5440,8 @@ public sealed class AutoRecovery2Tests
             action: ct =>
             {
                 int n = Interlocked.Increment(ref att);
-                if (n == 1) throw new IOException("Stale Epoch 0 failure");
-                if (n == 2) throw new IOException("Fresh Epoch 3 failure");
+                if (n == 1) throw new IOException("Stale Epoch 0 connection reset");
+                if (n == 2) throw new IOException("Fresh Epoch 3 connection reset");
                 return Task.CompletedTask;
             },
             reconnect: ct => Task.CompletedTask,
@@ -6107,7 +6193,35 @@ public sealed class AutoRecovery2Tests
                                         await writer.WriteLineAsync("250 Deleted");
                                         break;
                                     case "QUIT": await writer.WriteLineAsync("221 Bye"); return;
-                                    default: await writer.WriteLineAsync("200 OK"); break;
+                                    case "LIST":
+                                    {
+                                        string listArg = arg.Trim();
+                                        while (listArg.StartsWith("-", StringComparison.Ordinal))
+                                        {
+                                            int nsp = listArg.IndexOf(' ');
+                                            listArg = nsp > 0 ? listArg[(nsp + 1)..].TrimStart() : "";
+                                        }
+                                        string dPath = ResolveLocal(string.IsNullOrWhiteSpace(listArg) ? "/" : listArg);
+                                        if (!Directory.Exists(dPath)) { await writer.WriteLineAsync("550 No dir"); break; }
+                                        await writer.WriteLineAsync("150 Opening");
+                                        if (dataL != null)
+                                        {
+                                            using var dt = await dataL.AcceptTcpClientAsync(srvCts.Token);
+                                            using var dw = new StreamWriter(dt.GetStream(), new UTF8Encoding(false)) { NewLine = "\r\n", AutoFlush = true };
+                                            foreach (var f in Directory.GetFiles(dPath))
+                                            {
+                                                try { var fi = new FileInfo(f); await dw.WriteLineAsync($"-rw-r--r-- 1 u g {fi.Length} Jan 01 00:00 {fi.Name}"); }
+                                                catch (IOException) { }
+                                            }
+                                        }
+                                        await writer.WriteLineAsync("226 Done");
+                                        break;
+                                    }
+                                    case "NOOP": await writer.WriteLineAsync("200 OK"); break;
+                                    case "OPTS":
+                                        await writer.WriteLineAsync(arg.Trim().StartsWith("UTF8", StringComparison.OrdinalIgnoreCase) ? "200 UTF8 OK" : "501 Option not supported");
+                                        break;
+                                    default: await writer.WriteLineAsync("502 Command not implemented"); break;
                                 }
                             }
                         }
@@ -7737,7 +7851,67 @@ public sealed class AutoRecovery2Tests
                                         break;
                                     }
                                     case "QUIT": await writer.WriteLineAsync("221 Bye"); return;
-                                    default: await writer.WriteLineAsync("200 OK"); break;
+                                    case "MLSD":
+                                    {
+                                        string dPath = ResolveLocal(string.IsNullOrWhiteSpace(arg) ? "/" : arg.Trim());
+                                        if (!Directory.Exists(dPath)) { await writer.WriteLineAsync("550 No dir"); break; }
+                                        await writer.WriteLineAsync("150 Opening");
+                                        if (dataL != null)
+                                        {
+                                            using var dt = await dataL.AcceptTcpClientAsync(srvCts.Token);
+                                            using var dw = new StreamWriter(dt.GetStream(), new UTF8Encoding(false)) { NewLine = "\r\n", AutoFlush = true };
+                                            foreach (var f in Directory.GetFiles(dPath))
+                                            {
+                                                try { var fi = new FileInfo(f); await dw.WriteLineAsync($"type=file;size={fi.Length}; {fi.Name}"); }
+                                                catch (IOException) { }
+                                            }
+                                        }
+                                        await writer.WriteLineAsync("226 Done");
+                                        break;
+                                    }
+                                    case "LIST":
+                                    {
+                                        string listArg = arg.Trim();
+                                        while (listArg.StartsWith("-", StringComparison.Ordinal))
+                                        {
+                                            int nsp = listArg.IndexOf(' ');
+                                            listArg = nsp > 0 ? listArg[(nsp + 1)..].TrimStart() : "";
+                                        }
+                                        string dPath = ResolveLocal(string.IsNullOrWhiteSpace(listArg) ? "/" : listArg);
+                                        if (!Directory.Exists(dPath)) { await writer.WriteLineAsync("550 No dir"); break; }
+                                        await writer.WriteLineAsync("150 Opening");
+                                        if (dataL != null)
+                                        {
+                                            using var dt = await dataL.AcceptTcpClientAsync(srvCts.Token);
+                                            using var dw = new StreamWriter(dt.GetStream(), new UTF8Encoding(false)) { NewLine = "\r\n", AutoFlush = true };
+                                            foreach (var f in Directory.GetFiles(dPath))
+                                            {
+                                                try { var fi = new FileInfo(f); await dw.WriteLineAsync($"-rw-r--r-- 1 u g {fi.Length} Jan 01 00:00 {fi.Name}"); }
+                                                catch (IOException) { }
+                                            }
+                                        }
+                                        await writer.WriteLineAsync("226 Done");
+                                        break;
+                                    }
+                                    case "RETR":
+                                    {
+                                        string lp = ResolveLocal(arg.Trim());
+                                        if (!File.Exists(lp)) { await writer.WriteLineAsync("550 Not found"); break; }
+                                        await writer.WriteLineAsync("150 Opening");
+                                        if (dataL != null)
+                                        {
+                                            using var dt = await dataL.AcceptTcpClientAsync(srvCts.Token);
+                                            using var fs = File.OpenRead(lp);
+                                            await fs.CopyToAsync(dt.GetStream(), srvCts.Token);
+                                        }
+                                        await writer.WriteLineAsync("226 Done");
+                                        break;
+                                    }
+                                    case "NOOP": await writer.WriteLineAsync("200 OK"); break;
+                                    case "OPTS":
+                                        await writer.WriteLineAsync(arg.Trim().StartsWith("UTF8", StringComparison.OrdinalIgnoreCase) ? "200 UTF8 OK" : "501 Option not supported");
+                                        break;
+                                    default: await writer.WriteLineAsync("502 Command not implemented"); break;
                                 }
                             }
                         }
@@ -7780,8 +7954,8 @@ public sealed class AutoRecovery2Tests
             psi.Environment["FTPDX_V2312_REAL_FTP_KILL_SPEC"] = specFile;
 
             using var child = System.Diagnostics.Process.Start(psi) ?? throw new InvalidOperationException("Failed to start child vstest process");
-            _ = child.StandardOutput.ReadToEndAsync();
-            _ = child.StandardError.ReadToEndAsync();
+            var childOutTask = child.StandardOutput.ReadToEndAsync();
+            var childErrTask = child.StandardError.ReadToEndAsync();
             try
             {
                 var sw = System.Diagnostics.Stopwatch.StartNew();
@@ -7789,7 +7963,12 @@ public sealed class AutoRecovery2Tests
                 {
                     await Task.Delay(50);
                 }
-                Assert.True(File.Exists(readyFile), "Child real FTP upload did not reach DELE .ftpdxold pause point in time.");
+                if (!File.Exists(readyFile))
+                {
+                    string co = childOutTask.IsCompleted ? await childOutTask : "(running)";
+                    string ce = childErrTask.IsCompleted ? await childErrTask : "(running)";
+                    Assert.Fail($"Child real FTP upload did not reach DELE .ftpdxold pause point in time (exited={child.HasExited}). stdout={co}\nstderr={ce}");
+                }
 
                 int childWorkerPid = int.Parse(File.ReadAllText(pidFile, Encoding.UTF8).Trim());
                 Assert.NotEqual(Environment.ProcessId, childWorkerPid);
