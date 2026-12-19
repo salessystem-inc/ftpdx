@@ -424,6 +424,7 @@ public sealed class RecoveryCircuitBreaker
     private long _epoch;
     private int _consecutiveFailures;
     private int _tripCount;
+    private int _consecutiveTrips;
     private int _halfOpenProbeInFlight;
     private DateTime _openUntilUtc = DateTime.MinValue;
     private UnknownCauseKind _lastTripCause = UnknownCauseKind.None;
@@ -584,8 +585,9 @@ public sealed class RecoveryCircuitBreaker
                 return false;
             }
 
-            // 既に新しい Open 状態へ遷移済みの旧世代失敗は二重トリップさせない
-            if (expectedEpoch.HasValue && expectedEpoch.Value < _epoch && _state == RecoveryCircuitBreakerState.Open)
+            // v2.3.5: 障害発生前（旧世代 Epoch）に開始された通信の遅延失敗が、
+            // 現在の Half-Open 回復確認や回復済み Closed 状態を誤汚染・誤再オープンすることを防止する。
+            if (expectedEpoch.HasValue && expectedEpoch.Value != _epoch)
             {
                 return false;
             }
@@ -593,8 +595,7 @@ public sealed class RecoveryCircuitBreaker
             _consecutiveFailures++;
             _lastTripCause = cause;
 
-            bool isCurrentHalfOpenFailure = _state == RecoveryCircuitBreakerState.HalfOpen &&
-                                            (!expectedEpoch.HasValue || expectedEpoch.Value == _epoch);
+            bool isCurrentHalfOpenFailure = _state == RecoveryCircuitBreakerState.HalfOpen;
             bool shouldOpen = isCurrentHalfOpenFailure ||
                               _consecutiveFailures >= _failureThreshold ||
                               (cause == UnknownCauseKind.ServerThrottle421 && _consecutiveFailures >= Math.Max(2, _failureThreshold / 2));
@@ -602,10 +603,11 @@ public sealed class RecoveryCircuitBreaker
             if (!shouldOpen) return false;
 
             _tripCount++;
+            _consecutiveTrips++;
             _epoch++;
             _halfOpenProbeInFlight = 0;
             _state = RecoveryCircuitBreakerState.Open;
-            double mult = Math.Pow(2.0, Math.Min(4, _tripCount - 1));
+            double mult = Math.Pow(2.0, Math.Min(4, _consecutiveTrips - 1));
             TimeSpan cd = TimeSpan.FromMilliseconds(Math.Min(_maxCooldown.TotalMilliseconds, _baseCooldown.TotalMilliseconds * mult));
             _openUntilUtc = _utcNowProvider() + cd;
             return true;
@@ -613,7 +615,8 @@ public sealed class RecoveryCircuitBreaker
     }
 
     /// <summary>
-    /// v2.3.3 (P2-01): expectedEpoch 指定時、現在 Epoch と不一致（障害発生前に開始された旧世代通信の遅延成功）は無視して false を返す。
+    /// v2.3.3 / v2.3.5: expectedEpoch 指定時、現在 Epoch と不一致（旧世代通信の遅延成功）は無視して false を返す。
+    /// 正常復帰時は連続トリップ指数 (_consecutiveTrips) もリセットし、長時間稼働後に最大クールダウンへ固着しないようにする。
     /// </summary>
     public bool RecordSuccess(long? expectedEpoch = null)
     {
@@ -626,6 +629,7 @@ public sealed class RecoveryCircuitBreaker
             }
             bool stateChanged = _state != RecoveryCircuitBreakerState.Closed;
             _consecutiveFailures = 0;
+            _consecutiveTrips = 0;
             _halfOpenProbeInFlight = 0;
             _state = RecoveryCircuitBreakerState.Closed;
             _openUntilUtc = DateTime.MinValue;
@@ -644,6 +648,7 @@ public sealed class RecoveryCircuitBreaker
             _state = RecoveryCircuitBreakerState.Closed;
             _epoch++;
             _consecutiveFailures = 0;
+            _consecutiveTrips = 0;
             _halfOpenProbeInFlight = 0;
             _openUntilUtc = DateTime.MinValue;
         }

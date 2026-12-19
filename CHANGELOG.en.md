@@ -1,3 +1,22 @@
+## [2.3.5] - 2026-12-19
+
+### Auto-Recovery 2.0 Deep Audit & Final Hardening (6 Subtle Concurrency & Edge-Case Fixes)
+- **Eliminated Half-Open Probe Self-Deadlock (`FtpTransferEngine.cs`)**: Transferred ownership of the initial worker lease into `ExecuteWithRetryDetailedAsync()` via `initialCircuitBreakerLease` and explicitly disposed it prior to post-exception reconnects, preventing a worker holding a Half-Open probe from deadlocking on itself on non-CB retryable errors. Added `callerHoldsCircuitBreakerLease` to `TryRecoverBlockingEntryForReuploadAsync()` to prevent re-entrant Half-Open slot contention.
+- **Blocked Stale-Epoch Failures & Reset Cooldown Backoff on Recovery (`AutoRecovery2Engine.cs`)**: Ignored any `RecordFailure` whose `expectedEpoch != _epoch` across all states (preventing stale failures from re-opening `HalfOpen` or polluting recovered `Closed` state). Separated `_consecutiveTrips` backoff exponent (reset on `Closed` recovery) from cumulative `TripCount`, eliminated 421/429/503 double-counting, and prevented skipped jobs from closing `HalfOpen`.
+- **Idempotent Auto-Turbo `ApplyCircuitBreakerState` (`TransferPerformanceEngine.cs`)**: Fixed repeated `Open` dispatch-gate polls (`isFreshTrip: false`) from halving `_currentLimit` (`8 -> 4 -> 2 -> 1`) on every poll iteration.
+- **Schema 8 WAL Enum Validation & Normalization (`UploadRecoveryJournal.cs`)**: Enforced full 5-enum `Enum.IsDefined` checks and string/list normalization during current Schema 8 WAL replay (`ApplyWalIfPresentStrictUnlocked`), matching Schema 6/7 migration and `TryParseJournalFile`.
+- **Unified `PendingStrictApproval` Risky-Entry Accounting (`UploadRecoveryJournal.cs`)**: Added `IsRiskyJournalEntry()` so `PendingStrictApproval` entries are consistently treated as risky across cache counts, WAL bypass, and immediate durable `SaveDocumentStrictUnlocked` flushes.
+- **Auth/Security Exception Filter in Recovery Loop (`FtpTransferEngine.cs`)**: Used `IsCommunicationCircuitBreakerError()` in `RecoverPendingJournalEntriesAsync` catch blocks so auth/certificate/host-key rejections never trip the Circuit Breaker.
+- **5 Additional Regression Tests (`AutoRecovery2Tests.cs`, 29 total)**: Added targeted tests for Half-Open non-CB retry non-deadlock, stale-epoch failure isolation & cooldown reset, `ApplyCircuitBreakerState` idempotency, Schema 8 invalid-enum WAL fail-closed handling, and skipped-job Half-Open probe release.
+
+## [2.3.4] - 2026-12-19
+
+### Auto-Recovery 2.0 Final Stabilization (All 3 Remaining P2 Findings Resolved)
+- **P2-01 (Unified Circuit Breaker & Reconnect Permission Control)**: Enforced `acquireCircuitBreakerLeaseForRetryAsync` before post-exception normal reconnects inside `ExecuteWithRetryDetailedAsync()`, eliminating any path where normal reconnect runs while the Circuit Breaker is `Open`. Carried acquired reconnect leases safely into the next attempt with `finally` cleanup, and classified/reported reconnect communication failures to the Circuit Breaker while keeping safety restore/commit paths prioritized.
+- **P2-02 (Structured SHA-256 Probe Integration in Auto-Recovery)**: Added `ProbeRemoteFileSha256WithStatusAsync` to `AutoRecoveryRemoteOps` and integrated `ProbeRemoteSha256WithBoundedReverifyAsync()` into `TrySafeRestoreOldToMainAsync()`. Explicitly distinguishes `Succeeded` (match vs mismatch), `Unsupported` (safe size/ownership/backup fallback), and `TransientError`/`Unknown` (bounded timed re-verify and pending retention without ever assuming content match).
+- **P2-03 (Unified Size-Unavailable vs. Actual Size-Mismatch Separation)**: Consolidated all 8 remote size checks in `RecoverSinglePendingUploadCoreV2Async()` onto `ProbeVerifiedSizeWithBoundedReverifyAsync()` and `HandleUnverifiedRemoteSizeAsync()`. Transient size unavailability (`-1` or network errors) during post-swap cleanup (`Swapped`/`OldCleanupPending`) or post-restore verification (`OldStagedConfirmed`/`RollbackPending`) now preserves the original journal state for automatic recovery instead of permanently escalating to `SizeOrContentMismatch`.
+- **Expanded Regression Suite**: Added tests for Open-CB zero-reconnect suppression, reconnect-failure CB tripping, structured SHA-256 `Unsupported`/`TransientError`/mismatch handling, and post-swap/post-restore temporary size unavailability recovery while preserving the 528-file real FTP test and Schema 6/7/8 WAL compatibility tests.
+
 ## [2.3.3] - 2026-12-19
 
 ### Auto-Recovery 2.0 Final Stabilization (All 1 P1 & 4 P2 Review Findings Resolved)

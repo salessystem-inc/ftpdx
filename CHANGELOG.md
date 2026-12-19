@@ -1,3 +1,22 @@
+## [2.3.5] - 2026-12-19
+
+### Auto-Recovery 2.0 徹底監査・最終ハードニング（潜在デッドロック・並行境界バグ 6件の修正）
+- **Half-Open プローブ自己デッドロックの根絶（`FtpTransferEngine.cs`）**: `ExecuteJobsAsync()` の初回通信許可リース所有権を `initialCircuitBreakerLease` 経由で `ExecuteWithRetryDetailedAsync()` の初回試行スコープへ移管し、非 Circuit-Breaker 例外や再接続遷移の前に必ず初回リースを解放するよう構造修正。あわせて `TryRecoverBlockingEntryForReuploadAsync()` へ `callerHoldsCircuitBreakerLease` を導入し、Half-Open 枠保持中の再入リース待機によるタイムアウト／競合を解消。
+- **Circuit Breaker 旧世代（Stale Epoch）失敗の完全遮断とクールダウン指数リセット（`AutoRecovery2Engine.cs`）**: `RecordFailure(cause, expectedEpoch)` で `expectedEpoch != _epoch` の旧世代遅延失敗を状態にかかわらず無視するよう統一し、回復確認中の `Half-Open` 誤再オープンや回復済み `Closed` の汚染を防止。あわせて指数バックオフ用カウンタ（`_consecutiveTrips`）を診断累計（`TripCount`）から分離し、正常復帰時にクールダウンを初期値へリセット。また 421/429/503 発生時の二重カウントおよびスキップジョブによる Half-Open 誤解除も解消。
+- **Auto-Turbo `ApplyCircuitBreakerState` の冪等化（`TransferPerformanceEngine.cs`）**: 既に `Open` 状態かつ `!isFreshTrip` の重複ポーリング呼び出し時に並列上限が `8 → 4 → 2 → 1` へ連続半減し続けるバグを修正し、1 回のトリップにつき 1 回のみ安全減速するよう修正。
+- **現行 Schema 8 WAL 再生の Enum 検証・null 正規化統一（`UploadRecoveryJournal.cs`）**: `ApplyWalIfPresentStrictUnlocked()` でも `TryParseJournalFile()` および Schema 6/7 移行 WAL 再生と同一の全 5 Enum 型検証・文字列正規化を適用。
+- **`PendingStrictApproval` の Risky State 永続化統一（`UploadRecoveryJournal.cs`）**: `IsRiskyJournalEntry()` を新設し、`PendingStrictApproval == true` のエントリをキャッシュ集計・WAL バイパス・`SaveDocumentStrictUnlocked`（即時バックアップ＆`.gen` サイドカー確定）の全経路で一貫して保護対象化。
+- **復旧ループ例外時の認証／セキュリティ例外の誤トリップ防止（`FtpTransferEngine.cs`）**: `RecoverPendingJournalEntriesAsync()` の catch 経路で `IsCommunicationCircuitBreakerError()` を適用し、認証エラー・証明書／ホスト鍵拒否による Circuit Breaker 誤トリップを遮断。
+- **回帰テスト 5件追加（`AutoRecovery2Tests.cs` / 計 29件）**: Half-Open 非CB例外再試行の非デッドロック検証、旧世代遅延失敗遮断＆クールダウン指数リセット検証、`ApplyCircuitBreakerState` 冪等性検証、Schema 8 不正 Enum WAL の安全停止検証、スキップジョブによる Half-Open 枠解放・非クローズ検証を追加。
+
+## [2.3.4] - 2026-12-19
+
+### Auto-Recovery 2.0 最終安定化（v2.3.3 レビュー指摘 P2 3件の完全修正）
+- **P2-01（Circuit Breaker と再接続制御の完全統一）**: `ExecuteWithRetryDetailedAsync()` において、例外発生後の通常再接続（`RunManagedReconnectStepAsync`）の前にも必ず `acquireCircuitBreakerLeaseForRetryAsync` で通信許可リースを取得し、Circuit Breaker `Open` 時は通常再接続そのものを実行せず安全に再配分するよう修正。取得したリースは次試行へ `carriedLease` として引き継ぎ、`finally` で確実に解放する構造へ統一。また再接続失敗時の通信例外も原因分類のうえ Circuit Breaker リースおよび監視コールバックへ通知するよう強化（既存ファイルの安全復元・ロールバック通信は優先維持）。
+- **P2-02（構造化 SHA-256 照会 `ProbeRemoteFileSha256WithStatusAsync` の自動復旧統合）**: `AutoRecoveryRemoteOps` へ `ProbeRemoteFileSha256WithStatusAsync` を追加し、自動復旧（接続時・オンデマンド・再アップロード前）で `Succeeded` / `Unsupported` / `TransientError` / `Unknown` の 4 状態を厳格区別。不一致時は保護停止、一時障害・不明時は制限時間付き再確認および再確認待ち保留とし、`Unsupported` の場合のみ確認済み元サイズ・所有権・ローカルバックアップ保護による安全な代替確認へフォールバック（取得不能を内容一致とみなさない）。
+- **P2-03（サイズ確認不能と実サイズ不一致の完全分離）**: `RecoverSinglePendingUploadCoreV2Async()` 内の全 8 箇所のサイズ検証を共通ヘルパー `ProbeVerifiedSizeWithBoundedReverifyAsync()` / `HandleUnverifiedRemoteSizeAsync()` へ統一。切替完了後の旧ファイル清掃（`Swapped` / `OldCleanupPending`）や復元済み本ファイル確認（`OldStagedConfirmed` / `RollbackPending`）等で一時的なサイズ取得不能（`-1` やタイムアウト・切断例外）が発生しても `SizeOrContentMismatch` へ誤昇格させず、元のジャーナル状態を維持した再確認待ちとして次回自動回復できるよう修正。
+- **回帰テストの拡充**: Circuit Breaker `Open` 時の通常再接続 0 回抑止、再接続失敗時の原因分類と `Open` 遷移、構造化 SHA-256 照会の `Unsupported` / `TransientError` 再確認・保留 / 実不一致停止、切替完了後および復元後の一時サイズ取得不能からの回復テストを追加（既存 528 ファイル実 FTP テストおよび Schema 6・7・8 WAL 互換テストを維持）。
+
 ## [2.3.3] - 2026-12-19
 
 ### Auto-Recovery 2.0 最終安定化（v2.3.2 レビュー指摘 P1 1件・P2 4件の完全修正）

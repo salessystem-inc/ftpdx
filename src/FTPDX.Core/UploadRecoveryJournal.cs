@@ -681,7 +681,7 @@ internal static class UploadRecoveryJournal
         {
             var e = doc.Entries[i];
             if (!string.IsNullOrEmpty(e.Id)) map[e.Id] = i;
-            if (IsRiskyJournalState(e.State)) risky++;
+            if (IsRiskyJournalEntry(e)) risky++;
         }
         _cachedEntryIndices = map;
         _cachedRiskyEntryCount = risky;
@@ -1581,7 +1581,7 @@ internal static class UploadRecoveryJournal
             if (ReferenceEquals(doc, _cachedDoc))
             {
                 if (_cachedEntryIndices != null && !string.IsNullOrEmpty(stored.Id)) _cachedEntryIndices[stored.Id] = doc.Entries.Count - 1;
-                if (IsRiskyJournalState(stored.State)) _cachedRiskyEntryCount++;
+                if (IsRiskyJournalEntry(stored)) _cachedRiskyEntryCount++;
             }
             if (!TryAppendWalMutationUnlocked(doc, op: "U", stored.Id, stored))
             {
@@ -1722,8 +1722,8 @@ internal static class UploadRecoveryJournal
             int idx = FindEntryIndexFastUnlocked(doc, stored.Id);
             if (idx >= 0)
             {
-                bool wasRisky = IsRiskyJournalState(doc.Entries[idx].State);
-                bool nowRisky = IsRiskyJournalState(stored.State);
+                bool wasRisky = IsRiskyJournalEntry(doc.Entries[idx]);
+                bool nowRisky = IsRiskyJournalEntry(stored);
                 doc.Entries[idx] = stored;
                 if (ReferenceEquals(doc, _cachedDoc) && wasRisky != nowRisky)
                 {
@@ -1736,7 +1736,7 @@ internal static class UploadRecoveryJournal
                 if (ReferenceEquals(doc, _cachedDoc))
                 {
                     if (_cachedEntryIndices != null && !string.IsNullOrEmpty(stored.Id)) _cachedEntryIndices[stored.Id] = doc.Entries.Count - 1;
-                    if (IsRiskyJournalState(stored.State)) _cachedRiskyEntryCount++;
+                    if (IsRiskyJournalEntry(stored)) _cachedRiskyEntryCount++;
                 }
             }
             if (!TryAppendWalMutationUnlocked(doc, op: "U", stored.Id, stored))
@@ -1756,7 +1756,7 @@ internal static class UploadRecoveryJournal
             int fastIdx = FindEntryIndexFastUnlocked(doc, entryId);
             if (fastIdx >= 0)
             {
-                bool wasRisky = IsRiskyJournalState(doc.Entries[fastIdx].State);
+                bool wasRisky = IsRiskyJournalEntry(doc.Entries[fastIdx]);
                 int lastIdx = doc.Entries.Count - 1;
                 if (fastIdx != lastIdx)
                 {
@@ -2640,6 +2640,9 @@ internal static class UploadRecoveryJournal
             or UploadJournalState.RollbackPending
             or UploadJournalState.OldStagedPending;
 
+    private static bool IsRiskyJournalEntry(UploadJournalEntry? entry)
+        => entry != null && (IsRiskyJournalState(entry.State) || entry.PendingStrictApproval);
+
     /// <summary>
     /// v1.9.0: recovery_journal.wal が存在する場合、SHA-256 ハッシュチェーンと世代・連番を厳格検証したうえで
     /// primaryDoc.Entries へ順番に再生適用する。旧世代残骸は安全清掃し、改ざん・破損は安全停止する。
@@ -3015,6 +3018,27 @@ internal static class UploadRecoveryJournal
             }
             else if (string.Equals(rec.Op, "U", StringComparison.Ordinal) && rec.Entry != null)
             {
+                // v2.3.5: 現行 Schema 8 の WAL 再生でも TryParseJournalFile と同一の Enum 検証・null 正規化を徹底
+                if (!Enum.IsDefined(typeof(UploadJournalState), rec.Entry.State) ||
+                    !Enum.IsDefined(typeof(LocalBackupRequirement), rec.Entry.LocalBackupRequirement) ||
+                    !Enum.IsDefined(typeof(UnknownCauseKind), rec.Entry.LastUnknownCause) ||
+                    !Enum.IsDefined(typeof(AutoRecoveryMode), rec.Entry.LastRecoveryMode) ||
+                    !Enum.IsDefined(typeof(ManualReviewReasonCode), rec.Entry.ManualReviewReasonCode))
+                {
+                    string corruptWal = $"{wp}.corrupt.{DateTime.Now:yyyyMMddHHmmss}";
+                    try { File.Copy(wp, corruptWal, overwrite: true); } catch { }
+                    throw new NonRetryableTransferException(
+                        SafeUploadOutcome.RecoveryRequired,
+                        $"復旧ジャーナルWAL({wp})に不正な状態値が含まれているため安全停止しました。\n退避先: {corruptWal}");
+                }
+                rec.Entry.StagedCurrentMainHistory ??= new List<string>();
+                rec.Entry.LocalBackupPath ??= "";
+                rec.Entry.LocalBackupSha256 ??= "";
+                rec.Entry.LocalBackupSnapshotDir ??= "";
+                rec.Entry.LocalBackupManifestPath ??= "";
+                rec.Entry.NextReverifyAfterUtc ??= "";
+                rec.Entry.PendingStrictApprovalOperation ??= "";
+
                 int idx = primaryDoc.Entries.FindIndex(x => string.Equals(x.Id, rec.Id, StringComparison.Ordinal));
                 if (idx >= 0) primaryDoc.Entries[idx] = rec.Entry;
                 else primaryDoc.Entries.Add(rec.Entry);
@@ -3050,10 +3074,10 @@ internal static class UploadRecoveryJournal
     private static bool TryAppendWalMutationUnlocked(UploadJournalDocument doc, string op, string entryId, UploadJournalEntry? entry)
     {
         if (_activeBatchScopeDepth <= 0) return false;
-        if (entry != null && (IsRiskyJournalState(entry.State) || entry.PendingStrictApproval)) return false;
+        if (IsRiskyJournalEntry(entry)) return false;
         bool hasRisky = ReferenceEquals(doc, _cachedDoc) && _cachedEntryIndices != null
             ? _cachedRiskyEntryCount > 0
-            : doc.Entries.Any(e => IsRiskyJournalState(e.State));
+            : doc.Entries.Any(IsRiskyJournalEntry);
         if (hasRisky) return false;
 
         int threshold = ResolveEffectiveWalCompactionThreshold(doc.Entries.Count);
@@ -3193,8 +3217,7 @@ internal static class UploadRecoveryJournal
         }
 
         bool inBatch = _activeBatchScopeDepth > 0;
-        bool hasRiskyState = doc.Entries.Any(e =>
-            e.State is UploadJournalState.CommitStateUnknown or UploadJournalState.ManualReviewRequired or UploadJournalState.RollbackPending or UploadJournalState.OldStagedPending);
+        bool hasRiskyState = doc.Entries.Any(IsRiskyJournalEntry);
 
         if (!inBatch || !_batchBackupSeeded || hasRiskyState)
         {

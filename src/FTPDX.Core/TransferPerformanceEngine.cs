@@ -871,6 +871,12 @@ public sealed class AutoTurboConcurrencyController
         lock (_sync)
         {
             int prev = _currentLimit;
+            // v2.3.5: 既に同一状態へ遷移済みかつ新規トリップでない重複通知は冪等 (no-op) とし、
+            // 複数ワーカーの待機ポーリングによって並列上限が連続半減 (8->4->2->1) する現象を防止する。
+            if (_circuitBreakerState == state && !isFreshTrip)
+            {
+                return (false, prev, _currentLimit);
+            }
             _circuitBreakerState = state;
             if (state == RecoveryCircuitBreakerState.Open)
             {
