@@ -10463,10 +10463,10 @@ public class FtpTransferEngine : IAsyncDisposable
                 {
                     Id = entry.Id,
                     ResourceKey = entry.ResourceKey,
-                    SiteKey = entry.SiteKey,
-                    Host = entry.Host,
+                    SiteKey = entry.SiteKey ?? "",
+                    Host = entry.Host ?? "",
                     Port = entry.Port,
-                    User = entry.User,
+                    User = entry.User ?? "",
                     RemotePath = entry.RemotePath,
                     OldRemotePath = entry.OldRemotePath,
                     TempRemotePath = entry.TempRemotePath,
@@ -24313,7 +24313,7 @@ public class FtpTransferEngine : IAsyncDisposable
                 perfMonitor.RecordAutoCommandEvent(ev));
         }
 
-        ManagedWorkerPoolSummary transferPoolSummary;
+        ManagedWorkerPoolSummary? transferPoolSummary = null;
         bool hasUploadJobs = uploadJobsInBatch.Count > 0;
         if (connInfoSnapshot.Encryption.IsFtpFamily() && sharedPreConnected.IsEmpty)
         {

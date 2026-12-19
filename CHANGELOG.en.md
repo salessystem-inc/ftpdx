@@ -1,3 +1,10 @@
+## [2.3.13] - 2026-12-20
+
+### GitHub Actions Build Fix (.NET 10 Compilation)
+- **`UploadRecoveryJournal.cs` (CS1061)**: Removed misplaced higher-schema enum checks (`PriorStateBeforeManualReview` in V8 WAL replay and `PreservationPhase` in V9 WAL replay) and moved both checks into current Schema 13 `ApplyWalIfPresentStrictUnlocked()`.
+- **`FtpTransferEngine.cs` (CS0165 / CS8601)**: Initialized `ManagedWorkerPoolSummary? transferPoolSummary = null;` prior to `try/finally` in `ExecuteJobsAsync()` and added null-coalescing for `SiteKey`, `Host`, and `User` in `entrySnapshotForManifest`.
+- **`AutoRecovery2Tests.cs` (CS9035)**: Added required `GetVerifiedRemoteSizeAsync` initializer to `ManualRestoreRemoteOps` in `V2312_P2_03_ManualRestoreWithCorruptPreservationManifest_AbortsBeforeTouchingServer()`.
+
 ## [2.3.12] - 2026-12-20
 
 ### Auto-Recovery 2.1 Final Integration & Upgrade Compatibility (All 7 Review Findings Resolved)

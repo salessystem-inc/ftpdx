@@ -7502,6 +7502,7 @@ public sealed class AutoRecovery2Tests
         var ops = new FtpTransferEngine.ManualRestoreRemoteOps
         {
             CheckExistsThreeStateAsync = (p, i, ct) => Task.FromResult(RemoteFileExistence.Exists),
+            GetVerifiedRemoteSizeAsync = (p, ct) => Task.FromResult(100L),
             RenameAsync = (s, d, ct) => { renameOrDeleteCalled = true; return Task.CompletedTask; },
             TryRollbackStagedMainAsync = (s, d, ct) => Task.FromResult(RollbackOutcome.Restored),
             AnyAuxiliaryCandidatesRemainAsync = (e, ct) => Task.FromResult(false)

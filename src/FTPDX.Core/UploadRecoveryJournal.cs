@@ -4150,8 +4150,7 @@ internal static class UploadRecoveryJournal
                     !Enum.IsDefined(typeof(UnknownCauseKind), rec.Entry.LastUnknownCause) ||
                     !Enum.IsDefined(typeof(AutoRecoveryMode), rec.Entry.LastRecoveryMode) ||
                     !Enum.IsDefined(typeof(ManualReviewReasonCode), rec.Entry.ManualReviewReasonCode) ||
-                    (rec.Entry.PriorStateBeforeManualReview.HasValue && !Enum.IsDefined(typeof(UploadJournalState), rec.Entry.PriorStateBeforeManualReview.Value)) ||
-                    !Enum.IsDefined(typeof(PreservationTransactionPhase), rec.Entry.PreservationPhase))
+                    (rec.Entry.PriorStateBeforeManualReview.HasValue && !Enum.IsDefined(typeof(UploadJournalState), rec.Entry.PriorStateBeforeManualReview.Value)))
                 {
                     throw new NonRetryableTransferException(SafeUploadOutcome.RecoveryRequired, $"旧スキーマ(v9)移行前の復旧ジャーナルWAL({wp})に不正な状態値が含まれているため安全停止しました。");
                 }
@@ -4259,8 +4258,7 @@ internal static class UploadRecoveryJournal
                     !Enum.IsDefined(typeof(LocalBackupRequirement), rec.Entry.LocalBackupRequirement) ||
                     !Enum.IsDefined(typeof(UnknownCauseKind), rec.Entry.LastUnknownCause) ||
                     !Enum.IsDefined(typeof(AutoRecoveryMode), rec.Entry.LastRecoveryMode) ||
-                    !Enum.IsDefined(typeof(ManualReviewReasonCode), rec.Entry.ManualReviewReasonCode) ||
-                    (rec.Entry.PriorStateBeforeManualReview.HasValue && !Enum.IsDefined(typeof(UploadJournalState), rec.Entry.PriorStateBeforeManualReview.Value)))
+                    !Enum.IsDefined(typeof(ManualReviewReasonCode), rec.Entry.ManualReviewReasonCode))
                 {
                     throw new NonRetryableTransferException(SafeUploadOutcome.RecoveryRequired, $"旧スキーマ(v8)移行前の復旧ジャーナルWAL({wp})に不正な状態値が含まれているため安全停止しました。");
                 }
@@ -4673,7 +4671,9 @@ internal static class UploadRecoveryJournal
                     !Enum.IsDefined(typeof(LocalBackupRequirement), rec.Entry.LocalBackupRequirement) ||
                     !Enum.IsDefined(typeof(UnknownCauseKind), rec.Entry.LastUnknownCause) ||
                     !Enum.IsDefined(typeof(AutoRecoveryMode), rec.Entry.LastRecoveryMode) ||
-                    !Enum.IsDefined(typeof(ManualReviewReasonCode), rec.Entry.ManualReviewReasonCode))
+                    !Enum.IsDefined(typeof(ManualReviewReasonCode), rec.Entry.ManualReviewReasonCode) ||
+                    (rec.Entry.PriorStateBeforeManualReview.HasValue && !Enum.IsDefined(typeof(UploadJournalState), rec.Entry.PriorStateBeforeManualReview.Value)) ||
+                    !Enum.IsDefined(typeof(PreservationTransactionPhase), rec.Entry.PreservationPhase))
                 {
                     string corruptWal = $"{wp}.corrupt.{DateTime.Now:yyyyMMddHHmmss}";
                     try { File.Copy(wp, corruptWal, overwrite: true); } catch { }

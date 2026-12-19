@@ -1,3 +1,10 @@
+## [2.3.13] - 2026-12-20
+
+### GitHub Actions ビルドエラー完全修正（.NET 10 コンパイル対応）
+- **`UploadRecoveryJournal.cs`（CS1061 修正）**: 旧 Schema 8 / Schema 9 WAL 再生メソッド（`ApplyLegacyV8WalBeforeMigrationStrictUnlocked` / `ApplyLegacyV9WalBeforeMigrationStrictUnlocked`）に誤って混入していた上位スキーマ用プロパティ参照（`PriorStateBeforeManualReview` / `PreservationPhase`）を除去し、現行 Schema 13 の `ApplyWalIfPresentStrictUnlocked()` へ正しく移動。
+- **`FtpTransferEngine.cs`（CS0165 / CS8601 修正）**: `ExecuteJobsAsync()` の `ManagedWorkerPoolSummary? transferPoolSummary = null;` を明示初期化して `finally` ブロック内の未割り当て参照エラーを解消。あわせて `entrySnapshotForManifest` 生成時の `Host` / `SiteKey` / `User` の null 許容警告（CS8601）を解消。
+- **`AutoRecovery2Tests.cs`（CS9035 先行修正）**: `V2312_P2_03_ManualRestoreWithCorruptPreservationManifest_AbortsBeforeTouchingServer()` の `ManualRestoreRemoteOps` 初期化子に必須メンバー `GetVerifiedRemoteSizeAsync` を補完。
+
 ## [2.3.12] - 2026-12-20
 
 ### Auto-Recovery 2.1 最終統合・アップデート互換性確立（v2.3.11 レビュー指摘 全7件の完全修正）
