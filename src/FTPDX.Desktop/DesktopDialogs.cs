@@ -732,7 +732,7 @@ internal static class DesktopDialogs
         var entries = new ObservableCollection<UploadJournalEntry>(initialEntries);
         var candidates = new ObservableCollection<FtpTransferEngine.RecoveryCandidateItem>();
         var currentRetainedHistory = new List<PreservationCompletionRecord>(initialRetainedHistory);
-        var retainedRows = new ObservableCollection<(string AuxPath, string TargetPath, bool IsWebSensitive, string CompletedAtUtc, string ManifestPath)>();
+        var retainedRows = new ObservableCollection<(string AuxPath, string TargetPath, bool IsWebSensitive, string VerifyLabel, string CompletedAtUtc, string ManifestPath)>();
         FtpTransferEngine.RecoveryRemoteStatus? lastStatus = null;
 
         var lvEntries = new ListBox
@@ -977,16 +977,18 @@ internal static class DesktopDialogs
 
         btnCopyAiDiag.Click += async (_, _) =>
         {
-            currentRetainedHistory = engine.GetRetainedPreservationRecordsForActiveConnection();
-            if (entries.Count == 0 && currentRetainedHistory.Count == 0) return;
-            string report = engine.BuildAiRecoveryDiagnosticReport(entries.ToList(), batchLiveStatuses);
+            var entrySnapshot = entries.ToList();
+            var liveSnapshot = new Dictionary<string, FtpTransferEngine.RecoveryRemoteStatus>(batchLiveStatuses, StringComparer.Ordinal);
+            currentRetainedHistory = await Task.Run(() => engine.GetRetainedPreservationRecordsForActiveConnection());
+            if (entrySnapshot.Count == 0 && currentRetainedHistory.Count == 0) return;
+            string report = await Task.Run(() => engine.BuildAiRecoveryDiagnosticReport(entrySnapshot, liveSnapshot));
             var top = TopLevel.GetTopLevel(dlg);
             if (top?.Clipboard != null)
             {
                 await top.Clipboard.SetTextAsync(report);
                 string msg = currentRetainedHistory.Count > 0
-                    ? T("recovery.ai_diag_copied_with_retained", entries.Count, currentRetainedHistory.Count)
-                    : T("recovery.ai_diag_copied", entries.Count);
+                    ? T("recovery.ai_diag_copied_with_retained", entrySnapshot.Count, currentRetainedHistory.Count)
+                    : T("recovery.ai_diag_copied", entrySnapshot.Count);
                 await ShowMessageAsync(dlg, T("recovery.title"), msg, theme);
             }
         };
@@ -1132,26 +1134,32 @@ internal static class DesktopDialogs
             Background = theme.BgList,
             BorderBrush = theme.BorderBrush,
             BorderThickness = new Thickness(1),
-            ItemTemplate = new FuncDataTemplate<(string AuxPath, string TargetPath, bool IsWebSensitive, string CompletedAtUtc, string ManifestPath)>((item, _) =>
+            ItemTemplate = new FuncDataTemplate<(string AuxPath, string TargetPath, bool IsWebSensitive, string VerifyLabel, string CompletedAtUtc, string ManifestPath)>((item, _) =>
             {
-                var g = new Grid { ColumnDefinitions = ColumnDefinitions.Parse("230,160,130,130,*") };
+                var g = new Grid { ColumnDefinitions = ColumnDefinitions.Parse("200,145,115,180,115,*") };
                 var c0 = new TextBlock { Text = item.AuxPath, TextTrimming = TextTrimming.CharacterEllipsis };
                 var c1 = new TextBlock { Text = item.TargetPath, Margin = new Thickness(6, 0), TextTrimming = TextTrimming.CharacterEllipsis };
                 var c2 = new TextBlock { Text = item.IsWebSensitive ? T("recovery.retained_web_warn") : T("recovery.retained_web_normal"), Margin = new Thickness(6, 0), Foreground = item.IsWebSensitive ? theme.AccentDanger : theme.TextSecondary };
-                var c3 = new TextBlock { Text = item.CompletedAtUtc, Margin = new Thickness(6, 0), Foreground = theme.TextSecondary };
-                var c4 = new TextBlock { Text = item.ManifestPath, Margin = new Thickness(6, 0), TextTrimming = TextTrimming.CharacterEllipsis, Foreground = theme.TextSecondary };
-                Grid.SetColumn(c0, 0); Grid.SetColumn(c1, 1); Grid.SetColumn(c2, 2); Grid.SetColumn(c3, 3); Grid.SetColumn(c4, 4);
-                g.Children.Add(c0); g.Children.Add(c1); g.Children.Add(c2); g.Children.Add(c3); g.Children.Add(c4);
+                var c3 = new TextBlock { Text = item.VerifyLabel, Margin = new Thickness(6, 0), TextTrimming = TextTrimming.CharacterEllipsis, Foreground = theme.TextPrimary };
+                var c4 = new TextBlock { Text = item.CompletedAtUtc, Margin = new Thickness(6, 0), Foreground = theme.TextSecondary };
+                var c5 = new TextBlock { Text = item.ManifestPath, Margin = new Thickness(6, 0), TextTrimming = TextTrimming.CharacterEllipsis, Foreground = theme.TextSecondary };
+                Grid.SetColumn(c0, 0); Grid.SetColumn(c1, 1); Grid.SetColumn(c2, 2); Grid.SetColumn(c3, 3); Grid.SetColumn(c4, 4); Grid.SetColumn(c5, 5);
+                g.Children.Add(c0); g.Children.Add(c1); g.Children.Add(c2); g.Children.Add(c3); g.Children.Add(c4); g.Children.Add(c5);
                 return g;
             })
         };
         var btnOpenPreservedDir = MakeButton(T("recovery.btn_open_preserved_dir"), theme);
+        var btnVerifyFullAsync = MakeButton(T("recovery.btn_verify_preserved_full"), theme);
+        var lblVerifyStatus = new TextBlock { VerticalAlignment = VerticalAlignment.Center, Foreground = theme.TextSecondary, Margin = new Thickness(6, 0, 0, 0) };
+        CancellationTokenSource? fullVerifyCts = null;
+        dlg.Closed += (_, _) => { try { fullVerifyCts?.Cancel(); fullVerifyCts?.Dispose(); } catch { } fullVerifyCts = null; };
+
         btnOpenPreservedDir.Click += (_, _) =>
         {
             string? targetDir = null;
-            if (lvRetained.SelectedItem is ValueTuple<string, string, bool, string, string> selRow && !string.IsNullOrWhiteSpace(selRow.Item5))
+            if (lvRetained.SelectedItem is ValueTuple<string, string, bool, string, string, string> selRow && !string.IsNullOrWhiteSpace(selRow.Item6))
             {
-                targetDir = Path.GetDirectoryName(selRow.Item5);
+                targetDir = Path.GetDirectoryName(selRow.Item6);
             }
             if (string.IsNullOrWhiteSpace(targetDir) || !Directory.Exists(targetDir))
             {
@@ -1181,8 +1189,47 @@ internal static class DesktopDialogs
                 catch { }
             }
         };
+        btnVerifyFullAsync.Click += async (_, _) =>
+        {
+            if (fullVerifyCts != null)
+            {
+                try { fullVerifyCts.Cancel(); } catch { }
+                return;
+            }
+            if (currentRetainedHistory.Count == 0) return;
+            var cts = new CancellationTokenSource();
+            fullVerifyCts = cts;
+            btnVerifyFullAsync.Content = T("recovery.btn_verify_preserved_cancel");
+            lblVerifyStatus.Text = T("recovery.verify_progress", 0, currentRetainedHistory.Count);
+            try
+            {
+                var prog = new Progress<(int Completed, int Total, string RemotePath)>(p =>
+                    lblVerifyStatus.Text = T("recovery.verify_progress", p.Completed, p.Total));
+                var snapshot = currentRetainedHistory.ToList();
+                await FtpTransferEngine.VerifyRetainedPreservationRecordsFullAsync(snapshot, prog, cts.Token);
+                refreshRetainedHistoryUi?.Invoke();
+                lblVerifyStatus.Text = T("recovery.verify_done", snapshot.Count);
+            }
+            catch (OperationCanceledException)
+            {
+                lblVerifyStatus.Text = T("recovery.verify_canceled");
+            }
+            catch (Exception ex)
+            {
+                lblVerifyStatus.Text = ex.Message;
+            }
+            finally
+            {
+                if (ReferenceEquals(fullVerifyCts, cts)) fullVerifyCts = null;
+                cts.Dispose();
+                btnVerifyFullAsync.Content = T("recovery.btn_verify_preserved_full");
+            }
+        };
+
         var retainedBottom = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, Margin = new Thickness(0, 6, 0, 0) };
         retainedBottom.Children.Add(btnOpenPreservedDir);
+        retainedBottom.Children.Add(btnVerifyFullAsync);
+        retainedBottom.Children.Add(lblVerifyStatus);
 
         var retainedPanel = new DockPanel();
         DockPanel.SetDock(lblRetainedDesc, Dock.Top);
@@ -1205,16 +1252,19 @@ internal static class DesktopDialogs
             foreach (var hr in currentRetainedHistory)
             {
                 if (hr.RetainedServerAuxiliaryPaths == null) continue;
+                string verifyLabel = FtpTransferEngine.FormatPreservationVerificationResult(
+                    FtpTransferEngine.EvaluatePreservationRecordMetadataFast(hr), T);
                 foreach (string rp in hr.RetainedServerAuxiliaryPaths)
                 {
                     string displayAuxPath = FtpTransferEngine.FormatRetainedPathForDisplay(engine.ActiveConnectionInfo, rp, hr.RemotePath, hr.ManifestPath, hr.ManifestContentSha256);
                     string displayTargetPath = FtpTransferEngine.FormatRetainedPathForDisplay(engine.ActiveConnectionInfo, hr.RemotePath, isKnownCanonicalTargetPath: true);
-                    retainedRows.Add((displayAuxPath, displayTargetPath, FtpTransferEngine.IsWebSensitiveAuxiliaryPath(rp, hr.RemotePath), hr.CompletedAtUtc, hr.ManifestPath));
+                    retainedRows.Add((displayAuxPath, displayTargetPath, FtpTransferEngine.IsWebSensitiveAuxiliaryPath(rp, hr.RemotePath), verifyLabel, hr.CompletedAtUtc, hr.ManifestPath));
                 }
             }
             tabPending.Header = T("recovery.tab_pending", entries.Count);
             tabRetained.Header = T("recovery.tab_retained", retainedRows.Count);
             btnOpenPreservedDir.IsEnabled = retainedRows.Count > 0 || Directory.Exists(FtpTransferEngine.GetRecoveryPreservationRootDirectory());
+            btnVerifyFullAsync.IsEnabled = currentRetainedHistory.Count > 0;
         };
         refreshRetainedHistoryUi();
         if (entries.Count == 0 && retainedRows.Count > 0)

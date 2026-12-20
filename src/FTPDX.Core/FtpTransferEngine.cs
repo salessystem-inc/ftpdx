@@ -5645,6 +5645,120 @@ public class FtpTransferEngine : IAsyncDisposable
             : $"{info.User}@{info.Host}:{info.Port} ({info.Encryption})";
     }
 
+    /// <summary>
+    /// v2.3.26 (P1-01): Windows (WinForms) と macOS・Linux (Avalonia) で完全共通の接続情報正規化処理。
+    /// WebDAV / S3 のフル URL 入力からホスト名・ポート・WebDAV ベースパス・S3 HTTP フラグを一貫抽出し、
+    /// 初回接続・ブックマーク保存・再読込・再接続・セキュリティ警告表示のすべてで同一の接続設定を保証する。
+    /// </summary>
+    public static FtpConnectionInfo NormalizeConnectionInfoFromInputs(
+        string? rawHost,
+        int port,
+        string? user,
+        string? password,
+        EncryptionOption encryption,
+        bool allowInvalidCert,
+        string? sftpPrivateKeyPath = null,
+        string? webDavBasePath = null,
+        string? s3Bucket = null,
+        string? s3Region = null,
+        bool s3ForcePathStyle = false,
+        bool s3UseHttp = false,
+        string? s3SessionToken = null)
+    {
+        string trimmedRawHost = (rawHost ?? "").Trim();
+        int effectivePort = Math.Clamp(port, 1, 65535);
+        string webDavBase = WebDavRemoteStorageClient.NormalizeWebDavBasePath(webDavBasePath);
+        bool effectiveS3UseHttp = s3UseHttp;
+        string host = trimmedRawHost;
+
+        if ((encryption.IsWebDav() || encryption.IsS3()) &&
+            (trimmedRawHost.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
+             trimmedRawHost.StartsWith("https://", StringComparison.OrdinalIgnoreCase)) &&
+            Uri.TryCreate(trimmedRawHost, UriKind.Absolute, out var parsedUrl) &&
+            !string.IsNullOrWhiteSpace(parsedUrl.Host))
+        {
+            host = parsedUrl.Host;
+            if (!parsedUrl.IsDefaultPort && parsedUrl.Port is >= 1 and <= 65535)
+            {
+                effectivePort = parsedUrl.Port;
+            }
+            if (encryption.IsWebDav() &&
+                webDavBase == "/" &&
+                !string.IsNullOrWhiteSpace(parsedUrl.AbsolutePath) &&
+                parsedUrl.AbsolutePath != "/")
+            {
+                webDavBase = WebDavRemoteStorageClient.NormalizeWebDavBasePath(parsedUrl.AbsolutePath);
+            }
+            if (encryption.IsS3() && parsedUrl.Scheme.Equals("http", StringComparison.OrdinalIgnoreCase))
+            {
+                effectiveS3UseHttp = true;
+                if (parsedUrl.IsDefaultPort) effectivePort = 80;
+            }
+        }
+        else if (encryption.IsWebDav() || encryption.IsS3())
+        {
+            host = WebDavRemoteStorageClient.NormalizeHostOnly(trimmedRawHost);
+        }
+
+        string effectiveRegion = string.IsNullOrWhiteSpace(s3Region) ? "ap-northeast-1" : s3Region.Trim();
+        return new FtpConnectionInfo(
+            Host: host,
+            Port: effectivePort,
+            User: (user ?? "").Trim(),
+            Password: password ?? "",
+            Encryption: encryption,
+            AllowInvalidCert: allowInvalidCert,
+            SftpPrivateKeyPath: (sftpPrivateKeyPath ?? "").Trim(),
+            WebDavBasePath: webDavBase,
+            S3Bucket: (s3Bucket ?? "").Trim().Trim('/'),
+            S3Region: effectiveRegion,
+            S3ForcePathStyle: s3ForcePathStyle,
+            S3UseHttp: effectiveS3UseHttp,
+            S3SessionToken: (s3SessionToken ?? "").Trim());
+    }
+
+    /// <summary>
+    /// v2.3.26 (P1-01): 正規化済み FtpConnectionInfo の接続設定（Host / Port / WebDavBasePath / S3UseHttp 等）を
+    /// ブックマークへ漏れなく反映し、保存前後での接続対象ディレクトリや HTTP 設定の食い違いを構造的に根絶する。
+    /// </summary>
+    public static void ApplyNormalizedConnectionInfoToBookmark(FtpBookmark bookmark, FtpConnectionInfo info)
+    {
+        bookmark.Host = info.Host;
+        bookmark.Port = info.Port;
+        bookmark.User = info.User;
+        bookmark.Encryption = info.Encryption;
+        bookmark.LockFtpEncryption = info.Encryption.IsFtpFamily() && info.Encryption != EncryptionOption.Auto;
+        bookmark.AllowInvalidCert = info.AllowInvalidCert;
+        bookmark.SftpPrivateKeyPath = info.SftpPrivateKeyPath ?? "";
+        bookmark.WebDavBasePath = string.IsNullOrWhiteSpace(info.WebDavBasePath) ? "/" : info.WebDavBasePath;
+        bookmark.S3Bucket = info.S3Bucket ?? "";
+        bookmark.S3Region = string.IsNullOrWhiteSpace(info.S3Region) ? "ap-northeast-1" : info.S3Region;
+        bookmark.S3ForcePathStyle = info.S3ForcePathStyle;
+        bookmark.S3UseHttp = info.S3UseHttp;
+    }
+
+    public static FtpConnectionInfo CreateConnectionInfoFromBookmark(
+        FtpBookmark bookmark,
+        string? passwordOverride = null,
+        string? s3SessionTokenOverride = null)
+    {
+        var enc = BookmarkManager.ResolveEffectiveUiEncryption(bookmark);
+        return NormalizeConnectionInfoFromInputs(
+            rawHost: bookmark.Host,
+            port: bookmark.Port > 0 ? bookmark.Port : enc.GetDefaultPort(bookmark.S3UseHttp),
+            user: bookmark.User,
+            password: passwordOverride ?? bookmark.Password,
+            encryption: enc,
+            allowInvalidCert: bookmark.AllowInvalidCert,
+            sftpPrivateKeyPath: bookmark.SftpPrivateKeyPath,
+            webDavBasePath: string.IsNullOrWhiteSpace(bookmark.WebDavBasePath) ? "/" : bookmark.WebDavBasePath,
+            s3Bucket: bookmark.S3Bucket,
+            s3Region: string.IsNullOrWhiteSpace(bookmark.S3Region) ? "ap-northeast-1" : bookmark.S3Region,
+            s3ForcePathStyle: bookmark.S3ForcePathStyle,
+            s3UseHttp: bookmark.S3UseHttp,
+            s3SessionToken: s3SessionTokenOverride ?? bookmark.S3SessionToken);
+    }
+
     public static string BuildSiteKey(FtpConnectionInfo info)
     {
         if (info.Encryption.IsFtpFamily())
@@ -12247,13 +12361,34 @@ public class FtpTransferEngine : IAsyncDisposable
         return string.IsNullOrWhiteSpace(safe) ? "site" : safe;
     }
 
-    private static bool DoesLegacyPreservationHostDirectoryMatch(string dirLeaf, string normalizedTargetHost)
+    private static bool IsLeadingValidPortSegment(string suffix)
+    {
+        if (string.IsNullOrEmpty(suffix)) return false;
+        int i = 0;
+        while (i < suffix.Length && i < 6 && suffix[i] >= '0' && suffix[i] <= '9') i++;
+        if (i == 0 || i > 5) return false;
+        if (i < suffix.Length && suffix[i] != '_') return false;
+        return int.TryParse(suffix[..i], out int portVal) && portVal is >= 1 and <= 65535;
+    }
+
+    internal static bool DoesLegacyPreservationHostDirectoryMatch(string dirLeaf, string normalizedTargetHost)
     {
         if (string.IsNullOrWhiteSpace(dirLeaf) || string.IsNullOrWhiteSpace(normalizedTargetHost)) return false;
         string lowerLeaf = dirLeaf.Trim().ToLowerInvariant();
         if (string.Equals(NormalizePreservationHostDirectoryName(lowerLeaf), normalizedTargetHost, StringComparison.Ordinal))
         {
             return true;
+        }
+        // v2.3.26 (P2-03): 旧版が URL スキームなし "dav.example.com:8443" から生成した
+        // "dav.example.com_8443" (または "dav.example.com_8443_path") 形式フォルダを互換マッチさせる。
+        // 最終的な接続先判定は常に MatchesConnectionScope (ResourceKey / SiteKey / マニフェスト照合) で厳格に行う。
+        if (lowerLeaf.StartsWith(normalizedTargetHost + "_", StringComparison.Ordinal))
+        {
+            string portTail = lowerLeaf[(normalizedTargetHost.Length + 1)..];
+            if (IsLeadingValidPortSegment(portTail))
+            {
+                return true;
+            }
         }
         // 旧版 (v2.3.21〜v2.3.24) が "https://dav.example.com" 等をそのまま Regex.Replace した
         // "https___dav.example.com" / "http___dav.example.com_8080" 形式フォルダを互換マッチさせる。
@@ -12328,22 +12463,186 @@ public class FtpTransferEngine : IAsyncDisposable
                string.Equals(rk, extractedRkFromSite, StringComparison.Ordinal);
     }
 
-    internal static string GetPreservationRecordVerificationLabel(PreservationCompletionRecord rec)
+    private static readonly ConcurrentDictionary<string, PreservationVerificationResult> PreservationFullVerifyCache = new(StringComparer.Ordinal);
+
+    private static string BuildPreservationVerifyCacheKey(PreservationCompletionRecord rec)
     {
+        string fullMan = string.IsNullOrWhiteSpace(rec.ManifestPath) ? "" : Path.GetFullPath(rec.ManifestPath);
+        return $"{fullMan}|{rec.ManifestContentSha256 ?? ""}";
+    }
+
+    private static string ComputePreservedFilesStatFingerprint(RecoveryPreservationManifest man, out PreservationVerificationStatus statStatus, out string statDetail)
+    {
+        statStatus = PreservationVerificationStatus.MetadataVerified;
+        statDetail = "";
+        string presDirFull = Path.GetFullPath(man.PreservationDirectory);
+        var fpSb = new StringBuilder();
+        foreach (var cand in man.PreservedCandidates)
+        {
+            string localFile = Path.GetFullPath(Path.Combine(presDirFull, cand.RelativeLocalPath.Replace('/', Path.DirectorySeparatorChar)));
+            if (!IsPathUnderDirectory(localFile, presDirFull))
+            {
+                statStatus = PreservationVerificationStatus.ManifestCorrupt;
+                statDetail = $"保全ファイルパスが保全フォルダ外を指しています: {cand.RelativeLocalPath}";
+                return "";
+            }
+            if (!File.Exists(localFile))
+            {
+                statStatus = PreservationVerificationStatus.MissingPreservedFiles;
+                statDetail = $"PC保全ファイル欠損: {localFile}";
+                return "";
+            }
+            var fi = new FileInfo(localFile);
+            if (fi.Length != cand.Size)
+            {
+                statStatus = PreservationVerificationStatus.SizeMismatchSuspected;
+                statDetail = $"PC保全ファイルサイズ不一致 ({fi.Length} != {cand.Size}): {localFile}";
+                return "";
+            }
+            fpSb.Append(cand.RelativeLocalPath).Append('|').Append(fi.Length).Append('|').Append(fi.LastWriteTimeUtc.Ticks).Append(';');
+        }
+        return fpSb.ToString();
+    }
+
+    /// <summary>
+    /// v2.3.26 (P2-02): GUI・診断ログ向けの高速・非ブロッキング検証。
+    /// マニフェストの正規化 SHA-256 と外側重複整合、および PC 保全ファイルの存在・サイズのみを O(1) で検証し、
+    /// 大容量ファイルの内容読み込み・同期 SHA-256 計算を行わない。
+    /// </summary>
+    public static PreservationVerificationResult EvaluatePreservationRecordMetadataFast(PreservationCompletionRecord? rec)
+    {
+        DateTime nowUtc = DateTime.UtcNow;
         if (rec == null || string.IsNullOrWhiteSpace(rec.ManifestPath) || !File.Exists(rec.ManifestPath))
         {
-            return "未検証（マニフェスト不在）";
+            return new PreservationVerificationResult(PreservationVerificationStatus.ManifestMissing, "マニフェスト不在", nowUtc, FullSha256Checked: false);
         }
-        if (VerifyFullCandidatePreservationManifestStrict(rec.ManifestPath, rec.ManifestContentSha256, out _, out _))
+        if (!VerifyPreservationManifestMetadataOnlyStrict(rec.ManifestPath, rec.ManifestContentSha256, out var man, out string manErr) || man == null)
         {
-            return "検証済み";
+            return new PreservationVerificationResult(PreservationVerificationStatus.ManifestCorrupt, manErr, nowUtc, FullSha256Checked: false);
         }
-        if (VerifyPreservationManifestMetadataOnlyStrict(rec.ManifestPath, rec.ManifestContentSha256, out _, out _))
+        string fp = ComputePreservedFilesStatFingerprint(man, out var statStatus, out string statDetail);
+        if (statStatus != PreservationVerificationStatus.MetadataVerified)
         {
-            return "未検証（PC保全ファイル欠損または変更）";
+            return new PreservationVerificationResult(statStatus, statDetail, nowUtc, FullSha256Checked: false);
         }
-        return "未検証（マニフェスト不整合）";
+        string cacheKey = BuildPreservationVerifyCacheKey(rec);
+        if (PreservationFullVerifyCache.TryGetValue(cacheKey, out var cached) &&
+            cached.FullSha256Checked &&
+            string.Equals(cached.FilesFingerprint, fp, StringComparison.Ordinal))
+        {
+            return cached;
+        }
+        return new PreservationVerificationResult(
+            PreservationVerificationStatus.MetadataVerified,
+            "マニフェスト整合確認済み（内容SHA-256未検証）",
+            nowUtc,
+            FullSha256Checked: false,
+            FilesFingerprint: fp);
     }
+
+    /// <summary>
+    /// v2.3.26 (P2-02): 非同期・キャンセル可能な完全内容 SHA-256 検証（バックグラウンド実行で GUI スレッドを専有しない）。
+    /// </summary>
+    public static async Task<PreservationVerificationResult> VerifyPreservationRecordFullAsync(
+        PreservationCompletionRecord rec,
+        CancellationToken ct = default)
+    {
+        return await Task.Run(async () =>
+        {
+            ct.ThrowIfCancellationRequested();
+            DateTime nowUtc = DateTime.UtcNow;
+            if (rec == null || string.IsNullOrWhiteSpace(rec.ManifestPath) || !File.Exists(rec.ManifestPath))
+            {
+                return new PreservationVerificationResult(PreservationVerificationStatus.ManifestMissing, "マニフェスト不在", nowUtc, FullSha256Checked: false);
+            }
+            if (!VerifyPreservationManifestMetadataOnlyStrict(rec.ManifestPath, rec.ManifestContentSha256, out var man, out string manErr) || man == null)
+            {
+                return new PreservationVerificationResult(PreservationVerificationStatus.ManifestCorrupt, manErr, nowUtc, FullSha256Checked: false);
+            }
+            string fp = ComputePreservedFilesStatFingerprint(man, out var statStatus, out string statDetail);
+            if (statStatus != PreservationVerificationStatus.MetadataVerified)
+            {
+                return new PreservationVerificationResult(statStatus, statDetail, nowUtc, FullSha256Checked: false);
+            }
+
+            string presDirFull = Path.GetFullPath(man.PreservationDirectory);
+            foreach (var cand in man.PreservedCandidates)
+            {
+                ct.ThrowIfCancellationRequested();
+                string localFile = Path.GetFullPath(Path.Combine(presDirFull, cand.RelativeLocalPath.Replace('/', Path.DirectorySeparatorChar)));
+                string actualSha;
+                using (var fs = new FileStream(localFile, FileMode.Open, FileAccess.Read, FileShare.Read, bufferSize: 65536, useAsync: true))
+                {
+                    byte[] hashBytes = await SHA256.HashDataAsync(fs, ct).ConfigureAwait(false);
+                    actualSha = Convert.ToHexString(hashBytes).ToLowerInvariant();
+                }
+                if (!string.Equals(actualSha, cand.Sha256, StringComparison.OrdinalIgnoreCase))
+                {
+                    var mismatchRes = new PreservationVerificationResult(
+                        PreservationVerificationStatus.ContentHashMismatch,
+                        $"PC保全ファイル SHA-256 不一致: {localFile}",
+                        DateTime.UtcNow,
+                        FullSha256Checked: true,
+                        FilesFingerprint: fp);
+                    PreservationFullVerifyCache[BuildPreservationVerifyCacheKey(rec)] = mismatchRes;
+                    return mismatchRes;
+                }
+            }
+
+            var okRes = new PreservationVerificationResult(
+                PreservationVerificationStatus.FullSha256Verified,
+                "全PC保全ファイルのSHA-256一致",
+                DateTime.UtcNow,
+                FullSha256Checked: true,
+                FilesFingerprint: fp);
+            PreservationFullVerifyCache[BuildPreservationVerifyCacheKey(rec)] = okRes;
+            return okRes;
+        }, ct).ConfigureAwait(false);
+    }
+
+    public static async Task<Dictionary<string, PreservationVerificationResult>> VerifyRetainedPreservationRecordsFullAsync(
+        IReadOnlyList<PreservationCompletionRecord> records,
+        IProgress<(int Completed, int Total, string RemotePath)>? progress = null,
+        CancellationToken ct = default)
+    {
+        var results = new Dictionary<string, PreservationVerificationResult>(StringComparer.Ordinal);
+        if (records == null || records.Count == 0) return results;
+        for (int i = 0; i < records.Count; i++)
+        {
+            ct.ThrowIfCancellationRequested();
+            var rec = records[i];
+            var vr = await VerifyPreservationRecordFullAsync(rec, ct).ConfigureAwait(false);
+            results[BuildPreservationVerifyCacheKey(rec)] = vr;
+            progress?.Report((i + 1, records.Count, rec.RemotePath ?? ""));
+        }
+        return results;
+    }
+
+    public static string FormatPreservationVerificationResult(PreservationVerificationResult res, Func<string, string>? translator = null)
+    {
+        string Tr(string key, string jaFallback) => translator != null ? translator(key) : jaFallback;
+        return res.Status switch
+        {
+            PreservationVerificationStatus.FullSha256Verified =>
+                $"{Tr("recovery.verify_full_ok", "内容SHA-256検証済み")} ({res.VerifiedAtUtc:HH:mm:ss}Z)",
+            PreservationVerificationStatus.MetadataVerified =>
+                Tr("recovery.verify_meta_ok", "マニフェスト検証済み（内容SHA-256未検証）"),
+            PreservationVerificationStatus.MissingPreservedFiles =>
+                Tr("recovery.verify_missing_file", "未検証（PC保全ファイル欠損）"),
+            PreservationVerificationStatus.SizeMismatchSuspected =>
+                Tr("recovery.verify_size_mismatch", "改変疑い（PC保全ファイルサイズ不一致）"),
+            PreservationVerificationStatus.ContentHashMismatch =>
+                Tr("recovery.verify_hash_mismatch", "改変検知（PC保全ファイルSHA-256不一致）"),
+            PreservationVerificationStatus.ManifestMissing =>
+                Tr("recovery.verify_manifest_missing", "未検証（マニフェスト不在）"),
+            PreservationVerificationStatus.ManifestCorrupt =>
+                Tr("recovery.verify_manifest_corrupt", "異常（マニフェスト不整合）"),
+            _ => Tr("recovery.verify_manifest_missing", "未検証")
+        };
+    }
+
+    internal static string GetPreservationRecordVerificationLabel(PreservationCompletionRecord rec)
+        => FormatPreservationVerificationResult(EvaluatePreservationRecordMetadataFast(rec));
 
     private static (string ResourceKey, string SiteKey, bool ConflictDetected) ResolveCompletionRecordScopeKeys(
         PreservationCompletionRecord rec,
@@ -12353,17 +12652,15 @@ public class FtpTransferEngine : IAsyncDisposable
         string recSite = rec.SiteKey ?? "";
 
         // v2.3.25 (P2-01): 完了履歴自身に ResourceKey と SiteKey の双方が存在する場合、相互の整合性を必ず検証する。
-        if (!string.IsNullOrWhiteSpace(recRes) && !string.IsNullOrWhiteSpace(recSite))
+        if (!string.IsNullOrWhiteSpace(recRes) && !string.IsNullOrWhiteSpace(recSite) &&
+            !AreResourceKeyAndSiteKeyConsistent(recRes, recSite))
         {
-            if (!AreResourceKeyAndSiteKeyConsistent(recRes, recSite))
-            {
-                return ("", "", true);
-            }
-            return (recRes, recSite, false);
+            return ("", "", true);
         }
 
-        // 旧版の完了履歴（ResourceKey / SiteKey 未記録）は同一フォルダの保全マニフェストの SHA-256 検証済み情報から安全に補完する。
-        // PC 保全ファイル単体が欠損している場合も、マニフェスト本体の正規化 SHA-256 と重複フィールド整合が健全なら履歴参照自体は許可する。
+        // v2.3.26 (P2-01): 完了履歴に ResourceKey と SiteKey の双方が記録されている場合でも、
+        // マニフェストがディスク上に存在する場合は必ず検証済みスナップショット (Schema 3 は OriginalSnapshotV3) と照合する。
+        // マニフェストが欠損している場合のみ、履歴自体を破棄せず未検証扱いとして完了履歴のキーを返す。
         try
         {
             string? manCandidate = !string.IsNullOrWhiteSpace(rec.ManifestPath) && File.Exists(rec.ManifestPath)
@@ -12371,13 +12668,8 @@ public class FtpTransferEngine : IAsyncDisposable
                 : Path.Combine(Path.GetDirectoryName(completionFilePath) ?? "", "preservation_manifest.json");
             if (!string.IsNullOrWhiteSpace(manCandidate) && File.Exists(manCandidate))
             {
-                RecoveryPreservationManifest? verifiedMan = null;
-                bool ok = VerifyFullCandidatePreservationManifestStrict(manCandidate, rec.ManifestContentSha256, out verifiedMan, out _) ||
-                          VerifyPreservationManifestMetadataOnlyStrict(manCandidate, rec.ManifestContentSha256, out verifiedMan, out _);
-                if (ok && verifiedMan != null)
+                if (VerifyPreservationManifestMetadataOnlyStrict(manCandidate, rec.ManifestContentSha256, out var verifiedMan, out _) && verifiedMan != null)
                 {
-                    // Schema 3 は SHA-256 計算対象である OriginalSnapshotV3 のみを信頼根拠として使用し、
-                    // Schema 1/2 は固定 DTO で検証済みの OriginalJournalEntry を使用する。
                     string snapRemote = verifiedMan.SchemaVersion >= RecoveryPreservationManifest.CurrentManifestSchemaVersion && verifiedMan.OriginalSnapshotV3 != null
                         ? (verifiedMan.OriginalSnapshotV3.RemotePath ?? "")
                         : (verifiedMan.OriginalJournalEntry?.RemotePath ?? "");
@@ -12413,7 +12705,7 @@ public class FtpTransferEngine : IAsyncDisposable
                 }
                 else
                 {
-                    // 保全マニフェスト本体が改ざん・破損・重複メタデータ矛盾している場合は補完を拒否する
+                    // 保全マニフェスト本体が改ざん・破損・重複メタデータ矛盾している場合は補完・採用を拒否する
                     return ("", "", true);
                 }
             }
@@ -12485,19 +12777,21 @@ public class FtpTransferEngine : IAsyncDisposable
             }
         }
 
-        // 3) 旧履歴で SiteKey 未記録の場合でも、S3 バケット／WebDAV ベースパス指定時は対象パスプレフィックスで分離
-        if (connInfo != null && !string.IsNullOrWhiteSpace(rec.RemotePath))
+        // 3) 旧履歴で SiteKey 未記録の場合のストレージ境界チェック:
+        //    ・S3 はバケットが常に最上位 1 セグメントで入れ子にならないためバケット名プレフィックスで一意分離可能。
+        //    ・WebDAV は入れ子ベースパス (/storage と /storage/customer 等) の前方一致だけでは一意に接続先を確定できないため、
+        //      SiteKey 不在の WebDAV 旧履歴を通常の接続先別履歴へ混入させず安全に除外する (v2.3.26 P2-01)。
+        if (connInfo != null)
         {
+            if (connInfo.Encryption.IsWebDav())
+            {
+                return false;
+            }
             if (connInfo.Encryption.IsS3() && !string.IsNullOrWhiteSpace(connInfo.S3Bucket))
             {
+                if (string.IsNullOrWhiteSpace(rec.RemotePath)) return false;
                 string bucketPrefix = "/" + connInfo.S3Bucket.Trim().Trim('/') + "/";
                 if (!rec.RemotePath.StartsWith(bucketPrefix, StringComparison.Ordinal))
-                    return false;
-            }
-            else if (connInfo.Encryption.IsWebDav())
-            {
-                string bp = WebDavRemoteStorageClient.NormalizeWebDavBasePath(connInfo.WebDavBasePath);
-                if (bp != "/" && !rec.RemotePath.StartsWith(bp.TrimEnd('/') + "/", StringComparison.Ordinal))
                     return false;
             }
         }

@@ -733,6 +733,19 @@
     "recovery.btn_open_preserved_dir": "Open PC Preservation Folder",
     "recovery.retained_web_warn": "Review (Web-Sensitive)",
     "recovery.retained_web_normal": "Normal",
-    "recovery.ai_diag_copied_with_retained": "Copied AI diagnostic report ({0:N0} pending entries, {1:N0} preserved history records) to clipboard."
+    "recovery.ai_diag_copied_with_retained": "Copied AI diagnostic report ({0:N0} pending entries, {1:N0} preserved history records) to clipboard.",
+    "recovery.retained_col_verify": "PC Preservation",
+    "recovery.btn_verify_preserved_full": "Verify Content SHA-256 (Async)",
+    "recovery.btn_verify_preserved_cancel": "Cancel Verification",
+    "recovery.verify_progress": "Verifying content SHA-256... ({0}/{1})",
+    "recovery.verify_done": "Completed content SHA-256 verification ({0} records).",
+    "recovery.verify_canceled": "Content SHA-256 verification canceled.",
+    "recovery.verify_full_ok": "Content SHA-256 Verified",
+    "recovery.verify_meta_ok": "Manifest Verified (SHA-256 Unchecked)",
+    "recovery.verify_missing_file": "Unverified (PC File Missing)",
+    "recovery.verify_size_mismatch": "Tamper Suspected (Size Mismatch)",
+    "recovery.verify_hash_mismatch": "Tamper Detected (SHA-256 Mismatch)",
+    "recovery.verify_manifest_missing": "Unverified (Manifest Missing)",
+    "recovery.verify_manifest_corrupt": "Invalid (Manifest Corrupt)"
   }
 }

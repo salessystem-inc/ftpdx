@@ -24,7 +24,7 @@ namespace FTPDX.Desktop;
 
 public sealed class MainWindow : Window
 {
-    private const string AppVersion = "2.3.25";
+    private const string AppVersion = "2.3.26";
 
     private readonly FtpTransferEngine _engine = new();
     private readonly AppSettings _settings;
@@ -599,6 +599,7 @@ public sealed class MainWindow : Window
         _cmbProtocol.SelectionChanged += (_, _) => OnProtocolChanged();
 
         _txtHost = new TextBox { Width = 190, Watermark = T("bar.host_ph"), Margin = new Thickness(0, 0, 6, 4) };
+        _txtHost.TextChanged += (_, _) => UpdateConnectionSecurityFlagsUi();
         _nudPort = new NumericUpDown { Width = 86, Minimum = 1, Maximum = 65535, Value = 21, Increment = 1, FormatString = "0", Margin = new Thickness(0, 0, 6, 4) };
         _txtUser = new TextBox { Width = 120, Watermark = T("bar.user_ph"), Margin = new Thickness(0, 0, 6, 4) };
         _txtPass = new TextBox { Width = 120, Watermark = T("bar.pass_ph"), PasswordChar = '●', Margin = new Thickness(0, 0, 4, 4) };
@@ -1615,51 +1616,20 @@ public sealed class MainWindow : Window
     private FtpConnectionInfo BuildConnectionInfoFromUi()
     {
         var proto = GetSelectedProtocol();
-        string rawHost = (_txtHost.Text ?? "").Trim();
-        int port = Math.Clamp((int)(_nudPort.Value ?? proto.GetDefaultPort(_advancedOptions.S3UseHttp)), 1, 65535);
-        string webDavBase = WebDavRemoteStorageClient.NormalizeWebDavBasePath(_advancedOptions.WebDavBasePath);
-        bool s3UseHttp = _advancedOptions.S3UseHttp;
-        string host = rawHost;
-
-        if ((proto.IsWebDav() || proto.IsS3()) &&
-            (rawHost.StartsWith("http://", StringComparison.OrdinalIgnoreCase) || rawHost.StartsWith("https://", StringComparison.OrdinalIgnoreCase)) &&
-            Uri.TryCreate(rawHost, UriKind.Absolute, out var parsedUrl) &&
-            !string.IsNullOrWhiteSpace(parsedUrl.Host))
-        {
-            host = parsedUrl.Host;
-            if (!parsedUrl.IsDefaultPort && parsedUrl.Port is >= 1 and <= 65535)
-            {
-                port = parsedUrl.Port;
-            }
-            if (proto.IsWebDav() && webDavBase == "/" && !string.IsNullOrWhiteSpace(parsedUrl.AbsolutePath) && parsedUrl.AbsolutePath != "/")
-            {
-                webDavBase = WebDavRemoteStorageClient.NormalizeWebDavBasePath(parsedUrl.AbsolutePath);
-            }
-            if (proto.IsS3() && parsedUrl.Scheme.Equals("http", StringComparison.OrdinalIgnoreCase))
-            {
-                s3UseHttp = true;
-                if (parsedUrl.IsDefaultPort) port = 80;
-            }
-        }
-        else if (proto.IsWebDav() || proto.IsS3())
-        {
-            host = WebDavRemoteStorageClient.NormalizeHostOnly(rawHost);
-        }
-
-        return new FtpConnectionInfo(
-            Host: host,
-            Port: port,
-            User: (_txtUser.Text ?? "").Trim(),
-            Password: _txtPass.Text ?? "",
-            Encryption: proto,
-            AllowInvalidCert: _chkAllowInvalidCert.IsChecked == true,
-            SftpPrivateKeyPath: _advancedOptions.SftpPrivateKeyPath,
-            WebDavBasePath: webDavBase,
-            S3Bucket: _advancedOptions.S3Bucket,
-            S3Region: _advancedOptions.S3Region,
-            S3ForcePathStyle: _advancedOptions.S3ForcePathStyle,
-            S3UseHttp: s3UseHttp,
-            S3SessionToken: _advancedOptions.S3SessionToken);
+        return FtpTransferEngine.NormalizeConnectionInfoFromInputs(
+            rawHost: _txtHost.Text,
+            port: (int)(_nudPort.Value ?? proto.GetDefaultPort(_advancedOptions.S3UseHttp)),
+            user: _txtUser.Text,
+            password: _txtPass.Text,
+            encryption: proto,
+            allowInvalidCert: _chkAllowInvalidCert.IsChecked == true,
+            sftpPrivateKeyPath: _advancedOptions.SftpPrivateKeyPath,
+            webDavBasePath: _advancedOptions.WebDavBasePath,
+            s3Bucket: _advancedOptions.S3Bucket,
+            s3Region: _advancedOptions.S3Region,
+            s3ForcePathStyle: _advancedOptions.S3ForcePathStyle,
+            s3UseHttp: _advancedOptions.S3UseHttp,
+            s3SessionToken: _advancedOptions.S3SessionToken);
     }
 
     private void ApplyBookmarkFilter()
@@ -1822,12 +1792,12 @@ public sealed class MainWindow : Window
             UploadBackupDir = (_txtUploadBackupDir.Text ?? "").Trim(),
             RemoteOldFileArchiveMode = _settings.RemoteOldFileArchiveMode,
             RemoteArchiveTrashDir = _settings.RemoteArchiveTrashDir,
-            SftpPrivateKeyPath = _advancedOptions.SftpPrivateKeyPath,
-            WebDavBasePath = _advancedOptions.WebDavBasePath,
-            S3Bucket = _advancedOptions.S3Bucket,
-            S3Region = _advancedOptions.S3Region,
-            S3ForcePathStyle = _advancedOptions.S3ForcePathStyle,
-            S3UseHttp = _advancedOptions.S3UseHttp,
+            SftpPrivateKeyPath = info.SftpPrivateKeyPath,
+            WebDavBasePath = info.WebDavBasePath,
+            S3Bucket = info.S3Bucket,
+            S3Region = info.S3Region,
+            S3ForcePathStyle = info.S3ForcePathStyle,
+            S3UseHttp = info.S3UseHttp,
             Environment = _editEnv,
             AccentColorHex = _editAccentColorHex,
             ProtectionLevel = _editProtectionLevel,
@@ -1861,8 +1831,16 @@ public sealed class MainWindow : Window
                 _loadedBookmarkS3TokenDecryptOk);
 
             _bookmarks = BookmarkManager.UpsertAtomic(bm);
+            _advancedOptions = _advancedOptions with
+            {
+                WebDavBasePath = info.WebDavBasePath,
+                S3Bucket = info.S3Bucket,
+                S3Region = info.S3Region,
+                S3UseHttp = info.S3UseHttp
+            };
             _hasUnsavedSiteProtectionChanges = false;
             UpdateSiteProtectionButtonLabel();
+            UpdateConnectionSecurityFlagsUi();
             bool keptUndecryptedPw = !_loadedBookmarkPasswordDecryptOk &&
                                      string.IsNullOrEmpty(info.Password) &&
                                      string.Equals(bm.EncryptedPassword, _loadedBookmarkEncryptedPassword, StringComparison.Ordinal);
@@ -4159,11 +4137,12 @@ public sealed class MainWindow : Window
     private void UpdateConnectionSecurityFlagsUi()
     {
         if (_lblSecurityFlags == null) return;
-        var proto = GetSelectedProtocol();
+        var info = BuildConnectionInfoFromUi();
+        var proto = info.Encryption;
         var flags = new List<string>();
-        if (_chkAllowInvalidCert?.IsChecked == true) flags.Add(T("ui.security_flag_cert"));
-        if (proto == EncryptionOption.WebDavHttp || (proto.IsS3() && _advancedOptions.S3UseHttp)) flags.Add(T("ui.security_flag_http"));
-        if (proto.IsSftp() && !string.IsNullOrWhiteSpace(_advancedOptions.SftpPrivateKeyPath)) flags.Add(T("ui.security_flag_key"));
+        if (info.AllowInvalidCert) flags.Add(T("ui.security_flag_cert"));
+        if (proto == EncryptionOption.WebDavHttp || (proto.IsS3() && info.S3UseHttp)) flags.Add(T("ui.security_flag_http"));
+        if (proto.IsSftp() && !string.IsNullOrWhiteSpace(info.SftpPrivateKeyPath)) flags.Add(T("ui.security_flag_key"));
         _lblSecurityFlags.Text = string.Join("  ", flags);
         _lblSecurityFlags.IsVisible = flags.Count > 0;
         _lblSecurityFlags.Foreground = flags.Any(f => f.Contains("⚠")) ? _theme.AccentWarning : _theme.TextSecondary;

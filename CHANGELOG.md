@@ -1,3 +1,12 @@
+## [2.3.26] - 2026-12-20
+
+### 接続設定・ブックマーク保存整合および保全履歴の非同期検証対応（v2.3.25 レビュー P1/P2 全4件の完全修正・Schema 13 / マニフェスト Schema 3 維持）
+- **P1-01（macOS・Linux および Windows の URL 接続設定とブックマーク保存の完全統一）**: 共通正規化メソッド `FtpTransferEngine.NormalizeConnectionInfoFromInputs()`・`ApplyNormalizedConnectionInfoToBookmark()`・`CreateConnectionInfoFromBookmark()` を新設し、macOS/Linux（`MainWindow.cs`）および Windows（`MainForm.cs`）双方で `SaveCurrentBookmark*()` と `UpdateConnectionSecurityFlagsUi()` が正規化後の `info.Host` / `info.Port` / `info.WebDavBasePath` / `info.S3UseHttp` を一貫使用するよう修正。WebDAV の URL ベースパス抽出や S3 HTTP 判定がブックマーク保存・再読込・再接続後も確実に維持され、旧版ブックマークの明示設定も破壊しない。
+- **P2-01（終了履歴と検証済みマニフェストの接続先常時照合＋入れ子 WebDAV 境界保護）**: `ResolveCompletionRecordScopeKeys()` で完了履歴に `ResourceKey` と `SiteKey` の双方が存在する場合でも早期 return せず、マニフェストが存在すれば検証済みスナップショット（Schema 3 は `OriginalSnapshotV3`）と常時照合して接続先矛盾を遮断。マニフェスト欠損時は履歴を破棄せず未検証扱いとし、また `SiteKey` 不在の旧 WebDAV 履歴は入れ子ベースパス（例：`/storage` と `/storage/customer`）誤混入防止のため前方一致のみで接続先を確定しない安全仕様へ統一。
+- **P2-02（診断ログ・保全履歴画面の非ブロッキング軽量メタデータ検証と非同期キャンセル可能 SHA-256 検証）**: 高速・O(1) の `EvaluatePreservationRecordMetadataFast()`（マニフェスト整合＋PC ファイル存在・サイズ確認のみ、大容量ファイル読み込みゼロ）を通常の保全履歴画面および AI 診断ログ生成へ適用し、GUI スレッドの長時間ブロックを根絶。あわせてバックグラウンド実行・進捗通知・キャンセル対応の `VerifyRetainedPreservationRecordsFullAsync()` と「PC保全状態」列・「内容SHA-256を非同期検証」ボタンを Windows（WinForms）および macOS/Linux（Avalonia）双方の日英 UI へ追加（削除・復元前の完全ガード `VerifyFullCandidatePreservationManifestStrict()` は一切弱めず維持）。
+- **P2-03（旧保全フォルダの `ホスト名:ポート` 形式互換検索）**: `DoesLegacyPreservationHostDirectoryMatch()` で URL スキームなしの `dav.example.com:8443` 由来フォルダ（`dav.example.com_8443` 等）も検索対象に含めつつ、最終判定は常に `ResourceKey` / `SiteKey` / マニフェスト照合で厳密分離。
+- **回帰テスト追加（`AutoRecovery2Tests.cs` 計 96 件）**: WebDAV URL ベースパス＆S3 HTTP のブックマーク往復一致、終了履歴・マニフェスト不一致遮断＆入れ子 WebDAV 保護、軽量メタデータ検証の非読込性と非同期完全 SHA-256 検証・改変検知・キャンセル、`host:port` 旧保全フォルダ互換の 4 件を追加。
+
 ## [2.3.25] - 2026-12-20
 
 ### 保全履歴の検証・互換性・プロトコル正規化の最終完成（v2.3.24 レビュー P2 全3件の完全修正・Schema 13 / マニフェスト Schema 3 維持）

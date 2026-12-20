@@ -1099,3 +1099,25 @@ public sealed record PreservationCompletionRecord(
     List<string>? RetainedServerAuxiliaryPaths = null,
     string? ResourceKey = null,
     string? SiteKey = null);
+
+/// <summary>
+/// v2.3.26 (P2-02): PC 側保全データの検証状態（軽量メタデータ検証と非同期完全 SHA-256 検証を明確に区別）。
+/// </summary>
+[JsonConverter(typeof(JsonStringEnumConverter))]
+public enum PreservationVerificationStatus
+{
+    MetadataVerified = 0,
+    FullSha256Verified = 1,
+    MissingPreservedFiles = 2,
+    SizeMismatchSuspected = 3,
+    ContentHashMismatch = 4,
+    ManifestMissing = 5,
+    ManifestCorrupt = 6
+}
+
+public sealed record PreservationVerificationResult(
+    PreservationVerificationStatus Status,
+    string Detail,
+    DateTime VerifiedAtUtc,
+    bool FullSha256Checked,
+    string FilesFingerprint = "");

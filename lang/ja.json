@@ -733,6 +733,19 @@
     "recovery.btn_open_preserved_dir": "PC 保全フォルダを開く",
     "recovery.retained_web_warn": "要確認（公開Web注意）",
     "recovery.retained_web_normal": "通常",
-    "recovery.ai_diag_copied_with_retained": "AI 相談用の診断ログ（復旧保留 {0:N0} 件・保全済み履歴 {1:N0} 件）をクリップボードにコピーしました。"
+    "recovery.ai_diag_copied_with_retained": "AI 相談用の診断ログ（復旧保留 {0:N0} 件・保全済み履歴 {1:N0} 件）をクリップボードにコピーしました。",
+    "recovery.retained_col_verify": "PC保全状態",
+    "recovery.btn_verify_preserved_full": "内容SHA-256を非同期検証",
+    "recovery.btn_verify_preserved_cancel": "内容検証を中止",
+    "recovery.verify_progress": "内容SHA-256検証中... ({0}/{1})",
+    "recovery.verify_done": "PC保全データの内容SHA-256検証が完了しました（{0}件）。",
+    "recovery.verify_canceled": "内容SHA-256検証を中止しました。",
+    "recovery.verify_full_ok": "内容SHA-256検証済み",
+    "recovery.verify_meta_ok": "マニフェスト検証済み（内容SHA-256未検証）",
+    "recovery.verify_missing_file": "未検証（PC保全ファイル欠損）",
+    "recovery.verify_size_mismatch": "改変疑い（PC保全ファイルサイズ不一致）",
+    "recovery.verify_hash_mismatch": "改変検知（PC保全ファイルSHA-256不一致）",
+    "recovery.verify_manifest_missing": "未検証（マニフェスト不在）",
+    "recovery.verify_manifest_corrupt": "異常（マニフェスト不整合）"
   }
 }
