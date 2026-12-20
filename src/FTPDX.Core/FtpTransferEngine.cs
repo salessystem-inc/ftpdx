@@ -8719,9 +8719,9 @@ public class FtpTransferEngine : IAsyncDisposable
                             entry.PendingStrictApproval = false;
                             entry.PendingStrictApprovalOperation = "";
                             UploadRecoveryJournal.UpsertStrict(entry);
-                            if (IsWebSensitiveSourceFile(retainedNewOldPath))
+                            if (IsWebSensitiveAuxiliaryPath(retainedNewOldPath, entry.RemotePath))
                             {
-                                log($"[Auto-Recovery 2.1 公開フォルダ情報保護警告] 非原子的削除回避のため次回接続復旧時の新規旧退避ファイル ({retainedNewOldPath}) を削除せず保持・履歴記録しました。公開 Web フォルダ配下の場合は PC 保全先確認後に手動整理してください。");
+                                log($"[Auto-Recovery 2.1 公開Web要確認警告] 非原子的削除回避のため次回接続復旧時の新規旧退避ファイル ({retainedNewOldPath} / 元対象={entry.RemotePath}) を削除せず保持・履歴記録しました。Web 公開設定を確認のうえ PC 保全先確認後に手動整理してください。");
                             }
                             else
                             {
@@ -10463,8 +10463,7 @@ public class FtpTransferEngine : IAsyncDisposable
         if (activeManifest == null)
         {
             string presRoot = GetRecoveryPreservationRootDirectory();
-            string safeSite = Regex.Replace(entry.Host ?? "site", @"[^A-Za-z0-9._-]", "_");
-            if (string.IsNullOrWhiteSpace(safeSite)) safeSite = "site";
+            string safeSite = NormalizePreservationHostDirectoryName(entry.Host);
             // v2.3.16: 並列ワーカーが同一ミリ秒に共通プレフィックス ID (例: legacy-nohash-12 / legacy-nohash-13) を
             // 同時保全してもフォルダ衝突しないよう、サニタイズ済み末尾 ID + 12 桁 GUID ノンスを必ず付与する。
             string sanitizedId = Regex.Replace(entry.Id ?? "", @"[^A-Za-z0-9._-]", "_");
@@ -10688,9 +10687,9 @@ public class FtpTransferEngine : IAsyncDisposable
                     if (auxCleanupPolicy == PreservedAuxCleanupPolicy.RetainOnServerWhenNonAtomic)
                     {
                         retainedAuxList.Add(cand.RemotePath);
-                        if (IsWebSensitiveSourceFile(cand.RemotePath))
+                        if (IsWebSensitiveAuxiliaryPath(cand.RemotePath, entry.RemotePath))
                         {
-                            log($"[Auto-Recovery 2.1 公開フォルダ情報保護警告] 非原子的削除回避のためサーバー上の補助候補 ({cand.RemotePath}) を残しました。公開 Web フォルダ配下の場合は不要確認後に手動削除してください。");
+                            log($"[Auto-Recovery 2.1 公開Web要確認警告] 非原子的削除回避のためサーバー上の補助候補 ({cand.RemotePath} / 元対象={entry.RemotePath}) を保持しました。Web 公開設定を確認のうえ PC 保全先確認後に手動整理してください。");
                         }
                         else
                         {
@@ -10878,10 +10877,11 @@ public class FtpTransferEngine : IAsyncDisposable
         string ManifestPath,
         string ManifestSha256);
 
-    private static bool IsWebSensitiveSourceFile(string remotePath)
+    private static bool IsWebSensitiveSourceFile(string? remotePath)
     {
         if (string.IsNullOrWhiteSpace(remotePath)) return false;
         string name = Path.GetFileName(remotePath.Replace('\\', '/')).ToLowerInvariant();
+        if (string.IsNullOrEmpty(name)) return false;
         return name.Contains(".php", StringComparison.Ordinal) ||
                name.Contains(".phtml", StringComparison.Ordinal) ||
                name.Contains(".env", StringComparison.Ordinal) ||
@@ -10890,7 +10890,34 @@ public class FtpTransferEngine : IAsyncDisposable
                name.Contains(".sql", StringComparison.Ordinal) ||
                name.Contains(".key", StringComparison.Ordinal) ||
                name.Contains(".pem", StringComparison.Ordinal) ||
-               name.Contains(".json", StringComparison.Ordinal);
+               name.Contains(".json", StringComparison.Ordinal) ||
+               name.Contains(".yml", StringComparison.Ordinal) ||
+               name.Contains(".yaml", StringComparison.Ordinal) ||
+               name.Contains(".xml", StringComparison.Ordinal) ||
+               name.Contains(".htaccess", StringComparison.Ordinal) ||
+               name.Contains(".htpasswd", StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// v2.3.22 (P2-01): 一般的な公開 Web ドキュメントルート配下のパスかを判定する。
+    /// FTP 情報のみから Web 公開の有無を断定せず、「公開 Web 要確認」の注意喚起に使用する。
+    /// </summary>
+    internal static bool IsUnderPublicWebDirectory(string? remotePath)
+    {
+        if (string.IsNullOrWhiteSpace(remotePath)) return false;
+        string norm = remotePath.Replace('\\', '/');
+        int lastSlash = norm.LastIndexOf('/');
+        if (lastSlash <= 0) return false;
+        string dirPart = norm[..lastSlash];
+        foreach (string seg in dirPart.Split('/', StringSplitOptions.RemoveEmptyEntries))
+        {
+            string lower = seg.Trim().ToLowerInvariant();
+            if (lower is "httpdocs" or "public_html" or "www" or "wwwroot" or "htdocs" or "public" or "webroot" or "html")
+            {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static bool HasLinkedPreservationTransaction(UploadJournalEntry? entry)
@@ -12014,17 +12041,19 @@ public class FtpTransferEngine : IAsyncDisposable
         if (retainedHistory.Count > 0)
         {
             int totalRetainedPaths = retainedHistory.Sum(r => r.RetainedServerAuxiliaryPaths?.Count ?? 0);
-            int webSensitiveCount = retainedHistory.Sum(r => r.RetainedServerAuxiliaryPaths?.Count(IsWebSensitiveSourceFile) ?? 0);
+            int webSensitiveCount = retainedHistory.Sum(r => r.RetainedServerAuxiliaryPaths?.Count(rp => IsWebSensitiveAuxiliaryPath(rp, r.RemotePath)) ?? 0);
             sb.AppendLine("--------------------------------------------");
-            sb.AppendLine($"[サーバー上へ保持済みの旧補助候補（履歴記録・現在のサーバー実在未確認）] {retainedHistory.Count} 件の保全履歴 / 計 {totalRetainedPaths} ファイル (公開Web要注意: {webSensitiveCount} ファイル)");
-            sb.AppendLine("※ 以下は保全完了時の履歴記録です（現在のサーバー実在は未確認）。標準 FTP/FTPS/SFTP/WebDAV/S3 等では原子的条件付き削除を保証できないため安全優先で保持しています。PC 側保全先を確認のうえ不要ファイルのみ手動で整理してください（一括強制削除は行いません）。");
+            sb.AppendLine($"[サーバー上へ保持済みの旧補助候補（履歴記録・現在のサーバー実在未確認）] {retainedHistory.Count} 件の保全履歴 / 計 {totalRetainedPaths} ファイル (公開Web要確認: {webSensitiveCount} ファイル)");
+            sb.AppendLine("※ 以下は保全完了時の履歴記録です（現在のサーバー実在・Web 公開有無は FTP 情報のみでは断定していません）。標準 FTP/FTPS/SFTP/WebDAV/S3 等では原子的条件付き削除を保証できないため安全優先で保持しています。PC 側保全先を確認のうえ不要ファイルのみ手動で整理してください（一括強制削除は行いません）。");
             foreach (var hr in retainedHistory)
             {
                 if (hr.RetainedServerAuxiliaryPaths == null) continue;
                 foreach (string rp in hr.RetainedServerAuxiliaryPaths)
                 {
-                    string warnTag = IsWebSensitiveSourceFile(rp) ? "[公開Web注意] " : "";
-                    sb.AppendLine($"  - {warnTag}[履歴記録] {rp}  (元対象={hr.RemotePath} / PC保全マニフェスト={hr.ManifestPath} / 終了={hr.Outcome} / 完了={hr.CompletedAtUtc})");
+                    string warnTag = IsWebSensitiveAuxiliaryPath(rp, hr.RemotePath) ? "[公開Web注意] " : "";
+                    string dispPath = FormatRetainedPathForDisplay(_connInfo, rp);
+                    string dispNote = !string.Equals(dispPath, rp, StringComparison.Ordinal) ? $" / 表示パス={dispPath}" : "";
+                    sb.AppendLine($"  - {warnTag}[履歴記録] {rp}{dispNote}  (元対象={hr.RemotePath} / PC保全マニフェスト={hr.ManifestPath} / 終了={hr.Outcome} / 完了={hr.CompletedAtUtc})");
                 }
             }
         }
@@ -12045,7 +12074,27 @@ public class FtpTransferEngine : IAsyncDisposable
         return (pendingEntries != null && pendingEntries.Count > 0) || retainedHistory.Count > 0;
     }
 
-    private static (string ResourceKey, string SiteKey) ResolveCompletionRecordScopeKeys(
+    /// <summary>
+    /// v2.3.22 (P2-03): 保全フォルダ名作成・検索で共通使用するホスト名正規化規則。
+    /// BuildResourceKey / BuildSiteKey と同様にトリム＋小文字化して、大文字・小文字を区別する
+    /// Linux / macOS ファイルシステムでも表記揺れによる履歴取りこぼしを防止する。
+    /// </summary>
+    internal static string NormalizePreservationHostDirectoryName(string? host)
+    {
+        string trimmed = (host ?? "").Trim().ToLowerInvariant();
+        string safe = Regex.Replace(trimmed, @"[^a-z0-9._-]", "_");
+        return string.IsNullOrWhiteSpace(safe) ? "site" : safe;
+    }
+
+    private static string NormalizeResourceKeyForScopeComparison(string rawKey)
+    {
+        if (string.IsNullOrWhiteSpace(rawKey)) return "";
+        var probe = new UploadJournalEntry { ResourceKey = rawKey.Trim() };
+        UploadRecoveryJournal.EnsureHostFieldsFromStructuredResourceKey(probe);
+        return UploadRecoveryJournal.ResolveEntryResourceKey(probe);
+    }
+
+    private static (string ResourceKey, string SiteKey, bool ConflictDetected) ResolveCompletionRecordScopeKeys(
         PreservationCompletionRecord rec,
         string completionFilePath)
     {
@@ -12053,10 +12102,11 @@ public class FtpTransferEngine : IAsyncDisposable
         string recSite = rec.SiteKey ?? "";
         if (!string.IsNullOrWhiteSpace(recRes) && !string.IsNullOrWhiteSpace(recSite))
         {
-            return (recRes, recSite);
+            return (recRes, recSite, false);
         }
 
-        // 旧版の完了履歴（ResourceKey / SiteKey 未記録）は同一フォルダの保全マニフェストから安全に補完する
+        // 旧版の完了履歴（ResourceKey / SiteKey 未記録）は同一フォルダの保全マニフェストから安全に補完する。
+        // v2.3.22 (P2-03): マニフェストの整合性（存在時はハッシュ・RemotePath）と接続識別情報の矛盾を確認する。
         try
         {
             string? manCandidate = !string.IsNullOrWhiteSpace(rec.ManifestPath) && File.Exists(rec.ManifestPath)
@@ -12064,28 +12114,41 @@ public class FtpTransferEngine : IAsyncDisposable
                 : Path.Combine(Path.GetDirectoryName(completionFilePath) ?? "", "preservation_manifest.json");
             if (!string.IsNullOrWhiteSpace(manCandidate) && File.Exists(manCandidate))
             {
-                using var mdoc = JsonDocument.Parse(File.ReadAllText(manCandidate, Encoding.UTF8));
-                var mroot = mdoc.RootElement;
-                if (string.IsNullOrWhiteSpace(recRes) && mroot.TryGetProperty("ResourceKey", out var rkProp) && rkProp.ValueKind == JsonValueKind.String)
+                // 保全マニフェストが完全検証できる場合は検証済みオブジェクトから取得し、破損・改ざん時は補完を拒否する
+                if (VerifyFullCandidatePreservationManifestStrict(manCandidate, rec.ManifestContentSha256, out var verifiedMan, out _) && verifiedMan != null)
                 {
-                    recRes = rkProp.GetString() ?? "";
+                    if (!string.IsNullOrWhiteSpace(rec.RemotePath) &&
+                        !string.IsNullOrWhiteSpace(verifiedMan.RemotePath) &&
+                        !string.Equals(rec.RemotePath, verifiedMan.RemotePath, StringComparison.Ordinal))
+                    {
+                        return ("", "", true);
+                    }
+                    string manRes = verifiedMan.ResourceKey ?? "";
+                    string origRes = verifiedMan.OriginalJournalEntry?.ResourceKey ?? "";
+                    string origSite = verifiedMan.OriginalJournalEntry?.SiteKey ?? "";
+                    if (!string.IsNullOrWhiteSpace(manRes) && !string.IsNullOrWhiteSpace(origRes) &&
+                        !string.Equals(NormalizeResourceKeyForScopeComparison(manRes), NormalizeResourceKeyForScopeComparison(origRes), StringComparison.Ordinal))
+                    {
+                        return ("", "", true);
+                    }
+                    if (!string.IsNullOrWhiteSpace(recRes) && !string.IsNullOrWhiteSpace(manRes) &&
+                        !string.Equals(NormalizeResourceKeyForScopeComparison(recRes), NormalizeResourceKeyForScopeComparison(manRes), StringComparison.Ordinal))
+                    {
+                        return ("", "", true);
+                    }
+                    if (string.IsNullOrWhiteSpace(recRes)) recRes = !string.IsNullOrWhiteSpace(manRes) ? manRes : origRes;
+                    if (string.IsNullOrWhiteSpace(recSite)) recSite = origSite;
                 }
-                if (mroot.TryGetProperty("OriginalJournalEntry", out var origEl) && origEl.ValueKind == JsonValueKind.Object)
+                else
                 {
-                    if (string.IsNullOrWhiteSpace(recSite) && origEl.TryGetProperty("SiteKey", out var skProp) && skProp.ValueKind == JsonValueKind.String)
-                    {
-                        recSite = skProp.GetString() ?? "";
-                    }
-                    if (string.IsNullOrWhiteSpace(recRes) && origEl.TryGetProperty("ResourceKey", out var orkProp) && orkProp.ValueKind == JsonValueKind.String)
-                    {
-                        recRes = orkProp.GetString() ?? "";
-                    }
+                    // 保全マニフェストが不整合／改ざんされている場合は安全側として補完を行わない
+                    return ("", "", true);
                 }
             }
         }
         catch { }
 
-        return (recRes, recSite);
+        return (recRes, recSite, false);
     }
 
     private static bool MatchesConnectionScope(
@@ -12100,7 +12163,11 @@ public class FtpTransferEngine : IAsyncDisposable
             return true;
         }
 
-        var (recResRaw, recSite) = ResolveCompletionRecordScopeKeys(rec, completionFilePath);
+        var (recResRaw, recSite, scopeConflict) = ResolveCompletionRecordScopeKeys(rec, completionFilePath);
+        if (scopeConflict)
+        {
+            return false;
+        }
         string effectiveTargetRes = !string.IsNullOrWhiteSpace(targetResourceKey)
             ? targetResourceKey!
             : (connInfo != null ? BuildResourceKey(connInfo) : "");
@@ -12182,28 +12249,45 @@ public class FtpTransferEngine : IAsyncDisposable
             string presRoot = GetRecoveryPreservationRootDirectory();
             if (!Directory.Exists(presRoot)) return results;
 
-            string? safeHostDir = null;
+            // v2.3.22 (P2-03): ホスト名の大文字・小文字違いで旧バージョンが作成した保全フォルダ
+            // (例: FTP.Example.com と ftp.example.com) を、大文字・小文字区別の Linux/macOS でも漏れなく検索する。
+            var searchRoots = new List<string>();
             if (!string.IsNullOrWhiteSpace(hostFilter))
             {
-                safeHostDir = Regex.Replace(hostFilter, @"[^A-Za-z0-9._-]", "_");
-            }
-            string searchRoot = !string.IsNullOrWhiteSpace(safeHostDir)
-                ? Path.Combine(presRoot, safeHostDir)
-                : presRoot;
-            if (!Directory.Exists(searchRoot)) return results;
-
-            foreach (string cf in Directory.GetFiles(searchRoot, "preservation_completion.json", SearchOption.AllDirectories))
-            {
-                try
+                string normalizedHostDir = NormalizePreservationHostDirectoryName(hostFilter);
+                foreach (string subDir in Directory.GetDirectories(presRoot))
                 {
-                    var rec = JsonSerializer.Deserialize<PreservationCompletionRecord>(File.ReadAllText(cf, Encoding.UTF8), PreservationManifestJsonOpts);
-                    if (rec?.RetainedServerAuxiliaryPaths is { Count: > 0 } &&
-                        MatchesConnectionScope(rec, cf, resourceKeyFilter, siteKeyFilter, connInfo))
+                    string leaf = Path.GetFileName(subDir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+                    if (string.Equals(NormalizePreservationHostDirectoryName(leaf), normalizedHostDir, StringComparison.Ordinal))
                     {
-                        results.Add(rec);
+                        searchRoots.Add(subDir);
                     }
                 }
-                catch { }
+            }
+            else
+            {
+                searchRoots.Add(presRoot);
+            }
+            if (searchRoots.Count == 0) return results;
+
+            var seenCompletionFiles = new HashSet<string>(StringComparer.Ordinal);
+            foreach (string searchRoot in searchRoots)
+            {
+                foreach (string cf in Directory.GetFiles(searchRoot, "preservation_completion.json", SearchOption.AllDirectories))
+                {
+                    string fullCf = Path.GetFullPath(cf);
+                    if (!seenCompletionFiles.Add(fullCf)) continue;
+                    try
+                    {
+                        var rec = JsonSerializer.Deserialize<PreservationCompletionRecord>(File.ReadAllText(cf, Encoding.UTF8), PreservationManifestJsonOpts);
+                        if (rec?.RetainedServerAuxiliaryPaths is { Count: > 0 } &&
+                            MatchesConnectionScope(rec, cf, resourceKeyFilter, siteKeyFilter, connInfo))
+                        {
+                            results.Add(rec);
+                        }
+                    }
+                    catch { }
+                }
             }
             results.Sort((a, b) => string.CompareOrdinal(b.CompletedAtUtc, a.CompletedAtUtc));
         }
@@ -12211,7 +12295,32 @@ public class FtpTransferEngine : IAsyncDisposable
         return results;
     }
 
-    public static bool IsWebSensitiveAuxiliaryPath(string remotePath) => IsWebSensitiveSourceFile(remotePath);
+    /// <summary>
+    /// v2.3.22 (P2-01): 補助候補パス単体だけでなく、元の対象ファイル (originalTargetRemotePath) の拡張子・
+    /// および一般的な公開 Web ディレクトリ (httpdocs 等) 配下かどうかを併用して注意判定する。
+    /// ランダム名 (._ftpdx_&lt;guid&gt;.ftpdxold) の旧 PHP / JSON / 設定ファイルでも漏れなく注意対象とする。
+    /// </summary>
+    public static bool IsWebSensitiveAuxiliaryPath(string remotePath, string? originalTargetRemotePath = null)
+        => IsWebSensitiveSourceFile(remotePath) ||
+           IsWebSensitiveSourceFile(originalTargetRemotePath) ||
+           IsUnderPublicWebDirectory(remotePath) ||
+           IsUnderPublicWebDirectory(originalTargetRemotePath);
+
+    /// <summary>
+    /// v2.3.22 (P2-02): 正規パス形式で記録された保持候補パスを、接続先情報に一致する場合にのみ
+    /// UI 表示用の仮想パスへ安全に変換する（FTP/SFTP や旧版仮想パス記録はそのまま維持）。
+    /// </summary>
+    public static string FormatRetainedPathForDisplay(FtpConnectionInfo? connInfo, string recordedPath)
+    {
+        if (string.IsNullOrWhiteSpace(recordedPath) || connInfo == null) return recordedPath ?? "";
+        if ((connInfo.Encryption.IsS3() || connInfo.Encryption.IsWebDav()) &&
+            TryToVirtualRemotePath(connInfo, recordedPath, out string virtualPath) &&
+            !string.IsNullOrWhiteSpace(virtualPath))
+        {
+            return virtualPath;
+        }
+        return recordedPath;
+    }
 
     public async Task<RecoveryRemoteStatus> InspectRecoveryEntryAsync(UploadJournalEntry entry, CancellationToken ct)
     {
@@ -22328,21 +22437,25 @@ public class FtpTransferEngine : IAsyncDisposable
                         // 原子的条件付き削除を保証できないプロトコルでは自動削除せずサーバー上へ安全保持し、
                         // RetainedServerAuxiliaryPaths および保全終了履歴へ永続記録した上でジャーナルを正常完了する。
                         await EnsureLocalBackupIntactOrProtectOldAsync("切替直後・非原子的削除回避");
+                        // v2.3.22 (P2-02): S3 バケット・WebDAV ベースパスを含む既存復旧ジャーナルと同一の正規パス形式へ統一
+                        string canonicalRetainedOldPath = !string.IsNullOrWhiteSpace(journal.OldRemotePath)
+                            ? journal.OldRemotePath
+                            : (!string.IsNullOrWhiteSpace(oldRemote) ? ToCanonicalRemotePath(connInfo, oldRemote) : "");
                         journal.RetainedServerAuxiliaryPaths ??= new List<string>();
-                        if (!string.IsNullOrWhiteSpace(oldRemote) &&
-                            !journal.RetainedServerAuxiliaryPaths.Contains(oldRemote, StringComparer.Ordinal))
+                        if (!string.IsNullOrWhiteSpace(canonicalRetainedOldPath) &&
+                            !journal.RetainedServerAuxiliaryPaths.Contains(canonicalRetainedOldPath, StringComparer.Ordinal))
                         {
-                            journal.RetainedServerAuxiliaryPaths.Add(oldRemote);
+                            journal.RetainedServerAuxiliaryPaths.Add(canonicalRetainedOldPath);
                         }
                         journal.OldRemotePath = "";
                         UploadRecoveryJournal.UpsertStrict(journal);
-                        if (IsWebSensitiveSourceFile(oldRemote))
+                        if (IsWebSensitiveAuxiliaryPath(canonicalRetainedOldPath, canonicalMainRemote))
                         {
-                            log($"[Auto-Recovery 2.1 公開フォルダ情報保護警告] 非原子的削除回避のため新規旧退避ファイル ({oldRemote}) を削除せずサーバー上へ保持・履歴記録しました。公開 Web フォルダ配下の場合は PC 保全先確認後に手動整理してください。");
+                            log($"[Auto-Recovery 2.1 公開Web要確認警告] 非原子的削除回避のため新規旧退避ファイル ({canonicalRetainedOldPath} / 元対象={canonicalMainRemote}) を削除せずサーバー上へ保持・履歴記録しました。Web 公開設定を確認のうえ PC 保全先確認後に手動整理してください。");
                         }
                         else
                         {
-                            log($"[Auto-Recovery 2.1 非原子的削除回避] 新規旧退避ファイル ({oldRemote}) を削除せず保持し保全終了履歴へ記録しました: {remotePath}");
+                            log($"[Auto-Recovery 2.1 非原子的削除回避] 新規旧退避ファイル ({canonicalRetainedOldPath}) を削除せず保持し保全終了履歴へ記録しました: {canonicalMainRemote}");
                         }
                     }
                     else

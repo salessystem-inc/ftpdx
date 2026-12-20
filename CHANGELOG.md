@@ -1,3 +1,11 @@
+## [2.3.22] - 2026-12-20
+
+### 保全履歴管理の最終仕上げ（v2.3.21 レビュー P2 全3件の完全修正・Schema 13 / マニフェスト Schema 3 維持）
+- **P2-01（ランダム名補助ファイルに対する公開 Web 要確認警告の統一）**: `IsWebSensitiveAuxiliaryPath(remotePath, originalTargetRemotePath)` および `IsUnderPublicWebDirectory()` を導入し、ランダム名（`._ftpdx_<guid>.ftpdxold`）の補助ファイルでも元の対象ファイル（`.php` / `.json` / `.env` / `.config` / `.yml` / `.xml` / `.htaccess` 等）および一般的な公開 Web ディレクトリ（`httpdocs` / `public_html` / `www` / `htdocs` 等）を併用して注意判定するよう修正。通常転送ログ・次回接続復旧ログ・AI 診断ログ・Windows（WinForms）・macOS / Linux（Avalonia）の保全履歴画面すべてに一貫反映（FTP 情報のみから Web 公開有無を断定しない文言へ統一・一括強制削除は禁止維持）。
+- **P2-02（S3・WebDAV の保持候補パスを正規パス形式へ統一）**: `ExecuteSafeUploadCoreAsync()` で全候補保全後の新規 `OLD` を `RetainedServerAuxiliaryPaths` へ記録する際、仮想パス（`oldRemote`）ではなく既存復旧ジャーナルと同一の正規パス（`journal.OldRemotePath` / `ToCanonicalRemotePath()`）へ統一。UI 表示および診断ログ併記用に `FormatRetainedPathForDisplay()` を追加し、S3 バケット・WebDAV ベースパスを含めた厳密な一貫性と旧版履歴互換を両立。
+- **P2-03（ホスト名フォルダの正規化と旧版大文字・小文字フォルダ検索互換）**: 共通正規化関数 `NormalizePreservationHostDirectoryName()`（トリム＋小文字化）を保全フォルダ作成・検索双方へ適用し、`LoadRetainedPreservationRecordsInternal()` では旧バージョンが大文字混在（例：`FTP.Example.Com`）で作成したフォルダも含め大文字・小文字区別の Linux / macOS 環境で漏れなく走査。旧版完了履歴のマニフェスト補完でも `VerifyFullCandidatePreservationManifestStrict()` による整合検証と接続先識別情報の矛盾検出を徹底。
+- **回帰テスト追加（`AutoRecovery2Tests.cs` 計 89 件）**: ランダム名旧 PHP/JSON/.env と公開 Web ディレクトリ警告試験、S3・WebDAV 正規パス保持＆表示変換試験、大文字混在ホスト旧フォルダ取得・WebDAV 異なるベースパス分離・改ざん旧マニフェスト補完拒否試験の 3 件を追加（534 ファイル回帰テスト・既存 858 Core テスト・Windows 固有 37 テスト全維持）。
+
 ## [2.3.21] - 2026-12-20
 
 ### 回帰テスト表記整合（Core テスト全 858 件 PASS 対応）

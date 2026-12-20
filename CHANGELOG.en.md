@@ -1,3 +1,11 @@
+## [2.3.22] - 2026-12-20
+
+### Preservation History Management Final Polish (All 3 v2.3.21 P2 Findings Resolved; Schema 13 & Manifest Schema 3 Preserved)
+- **P2-01 (Web-Exposure Review Warnings for Random-Named Auxiliary Files & Public Web Directories)**: Extended `IsWebSensitiveAuxiliaryPath(remotePath, originalTargetRemotePath)` and added `IsUnderPublicWebDirectory()` so random-named `._ftpdx_<guid>.ftpdxold` files inherit sensitivity from original targets (`.php`, `.json`, `.env`, `.config`, `.yml`, `.xml`, `.htaccess`, etc.) and flag auxiliary files under common public web directories (`httpdocs`, `public_html`, `www`, `htdocs`, etc.) consistently across transfer logs, next-connect recovery logs, AI diagnostics, WinForms (`MainForm.cs`), and Avalonia (`DesktopDialogs.cs`), without asserting actual web server exposure from FTP metadata alone.
+- **P2-02 (Unified Canonical Path Storage for S3 & WebDAV Retained Candidates)**: Recorded newly staged retained `OLD` paths in `ExecuteSafeUploadCoreAsync()` using the canonical journal path (`journal.OldRemotePath` / `ToCanonicalRemotePath()`) rather than virtual `oldRemote`, and added `FormatRetainedPathForDisplay()` for clean UI display and diagnostic annotation while preserving legacy record compatibility.
+- **P2-03 (Case-Normalized Host Preservation Directories & Legacy Mixed-Case Lookup)**: Unified preservation host directory naming via `NormalizePreservationHostDirectoryName()` (trimmed lowercase), updated `LoadRetainedPreservationRecordsInternal()` to scan all case-insensitive matching legacy host folders on case-sensitive Linux/macOS filesystems, and hardened legacy manifest scope fallback with `VerifyFullCandidatePreservationManifestStrict()` and conflict rejection.
+- **Added Regression Tests (89 tests in `AutoRecovery2Tests.cs`)**: Added 3 tests covering random-named PHP/JSON/.env and public web directory warnings, S3 & WebDAV canonical retained paths and display formatting, mixed-case legacy host folder retrieval, WebDAV distinct base-path isolation, and corrupt legacy manifest fallback rejection.
+
 ## [2.3.21] - 2026-12-20
 
 ### Test Assertion Alignment (All 858 Core Tests Passing)

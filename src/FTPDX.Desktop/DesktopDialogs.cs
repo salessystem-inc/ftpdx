@@ -828,7 +828,7 @@ internal static class DesktopDialogs
             string blockStr = !string.IsNullOrWhiteSpace(sel.ManualReviewBlockingReason) ? sel.ManualReviewBlockingReason : sel.Note;
             var retainedRecs = engine.GetRetainedPreservationRecordsForActiveConnection();
             int retainedPathCnt = retainedRecs.Sum(r => r.RetainedServerAuxiliaryPaths?.Count ?? 0);
-            int webSensCnt = retainedRecs.Sum(r => r.RetainedServerAuxiliaryPaths?.Count(FtpTransferEngine.IsWebSensitiveAuxiliaryPath) ?? 0);
+            int webSensCnt = retainedRecs.Sum(r => r.RetainedServerAuxiliaryPaths?.Count(rp => FtpTransferEngine.IsWebSensitiveAuxiliaryPath(rp, r.RemotePath)) ?? 0);
             string retainedLine = retainedPathCnt > 0
                 ? $"\n[サーバー保持済みの旧補助候補: {retainedPathCnt}件 / 公開Web要注意: {webSensCnt}件 — AI診断ログをコピーして詳細確認・手動整理してください]"
                 : "";
@@ -1207,7 +1207,9 @@ internal static class DesktopDialogs
                 if (hr.RetainedServerAuxiliaryPaths == null) continue;
                 foreach (string rp in hr.RetainedServerAuxiliaryPaths)
                 {
-                    retainedRows.Add((rp, hr.RemotePath, FtpTransferEngine.IsWebSensitiveAuxiliaryPath(rp), hr.CompletedAtUtc, hr.ManifestPath));
+                    string displayAuxPath = FtpTransferEngine.FormatRetainedPathForDisplay(engine.ActiveConnectionInfo, rp);
+                    string displayTargetPath = FtpTransferEngine.FormatRetainedPathForDisplay(engine.ActiveConnectionInfo, hr.RemotePath);
+                    retainedRows.Add((displayAuxPath, displayTargetPath, FtpTransferEngine.IsWebSensitiveAuxiliaryPath(rp, hr.RemotePath), hr.CompletedAtUtc, hr.ManifestPath));
                 }
             }
             tabPending.Header = T("recovery.tab_pending", entries.Count);
