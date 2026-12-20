@@ -764,6 +764,8 @@
     "msg.conn_conflict_s3_http_vs_https": "入力された S3 URL は http:// ですが、詳細設定で HTTPS が明示的に指定されています。通信方式の矛盾を解消してから接続・保存してください。",
     "msg.conn_conflict_url_port": "URL に明示されたポート番号 ({0}) と入力欄のポート番号 ({1}) が矛盾しています。誤接続を防ぐため接続・保存を中止しました。",
     "msg.conn_conflict_url_default_port": "入力された URL ({0}://) の標準ポート ({1}) と明示設定されているポート番号 ({2}) が矛盾しています。誤接続を防ぐため接続・保存を中止しました。",
-    "recovery.retained_unverifiable_suffix": " | 検証不能除外: {0}件 (アクセス拒否:{1} / 一時I/O:{2} / 不整合:{3} / 接続先未特定:{4})"
+    "recovery.retained_unverifiable_suffix": " | 検証不能除外: {0}件 (アクセス拒否:{1} / 一時I/O:{2} / 不整合:{3} / 接続先未特定:{4})",
+    "msg.conn_invalid_webdav_url_path": "WebDAV URL のパス部に不正または曖昧な文字・パーセント表記が含まれています ({0})。誤接続を防ぐため接続・保存を中止しました。",
+    "msg.conn_invalid_host_port_input": "接続先ホスト／ポートの入力形式が不正です ({0})。正しいホスト名、host:port、または完全な URL を入力してください。"
   }
 }

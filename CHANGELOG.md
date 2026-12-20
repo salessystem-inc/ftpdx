@@ -1,3 +1,13 @@
+## [2.3.31] - 2026-12-21
+
+### WebDAV URL 二重エンコード・`host:port` 解析修正および保全履歴走査・診断ログ分離の強化（v2.3.30 レビュー全3件の完全修正・Schema 13 / マニフェスト Schema 3 維持）
+- **P1-01（WebDAV URL パスの二重エンコード防止とスキームなし `host:port` / IPv6 の厳密解析）**:
+  - `WebDavRemoteStorageClient.TryParseAndDecodeWebDavUrlPath()` を新設し、WebDAV URL の生パス部からセグメント単位で 1 回のみ安全デコードして内部非エンコード形式の `WebDavBasePath` へ変換（スペース `%20`・日本語・リテラル `%25` が `BuildWebDavUri()` で二重エンコードされないことを保証）。不正パーセント表記（`%ZZ` / 生 `%`）、エンコード済み区切り文字（`%2F` / `%5C`）、相対参照（`.` / `..`）は曖昧入力として接続・保存前に日英メッセージ（`msg.conn_invalid_webdav_url_path`）で拒否。
+  - `FtpTransferEngine.TryParseSchemelessHostAndPort()` および IPv6 対応の `NormalizeHostOnly()` により、スキームなし `dav.example.com:8443`・`[::1]:8443`・`::1` を正確に解析し、明示ポート入力欄との矛盾を検出・ブロック（不正ポート・スキームなしパス混在は `msg.conn_invalid_host_port_input` で拒否、旧ブックマークは破壊せず互換維持）。
+- **P2-01（保全履歴フォルダ走査の BFS 分離とルートフォルダ障害分類）**: `LoadRetainedPreservationRecordsInternalDetailed()` から一括の `Directory.GetFiles(..., SearchOption.AllDirectories)`・`Directory.Exists()`・空 `catch { }` を廃止し、ルートフォルダは `File.GetAttributes()` で不在・アクセス拒否・I/O 障害を分離、配下はフォルダ単位の BFS 走査で 1 つのサブフォルダ障害が兄弟・他フォルダの正常履歴取得を止めない構造へ改善。
+- **P2-02（接続先未特定履歴の接続先別診断ログからの詳細パス保護）**: `UnverifiablePreservationHistoryItem.IsScopeConfirmedForConnection` と `ResolvedScopeDetail` を導入し、完了履歴とマニフェストの接続識別キー矛盾で無関係な別アカウントへ詳細パスが混入する経路を遮断。接続先別の `BuildAiRecoveryDiagnosticReport()` では接続先未特定の検証不能履歴について詳細パスを省略し件数・種別内訳のみを表示（未接続または `includeUnscopedUnverifiableDetails: true` の明示全体診断で詳細確認可能）。
+- **回帰テスト追加（`AutoRecovery2Tests.cs` 計 108 件）**: WebDAV スペース・日本語・`%25` URL のリクエスト URI 非二重エンコード＆曖昧 URL 拒否＆`host:port` 矛盾＆IPv6 互換、1 サブフォルダアクセス拒否時の兄弟 4 フォルダ正常取得＆ルートアクセス拒否分類、接続キー矛盾・未特定履歴の別アカウント診断ログ非漏洩＆明示全体診断詳細出力の 3 件を追加。
+
 ## [2.3.30] - 2026-12-21
 
 ### 未接続・全体保全履歴取得時のマニフェスト異常分類修正（Core テスト全 877 件 PASS 対応）

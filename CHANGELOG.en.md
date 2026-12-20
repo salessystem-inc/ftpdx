@@ -1,3 +1,13 @@
+## [2.3.31] - 2026-12-21
+
+### WebDAV URL Double-Encoding Fix, `host:port` / IPv6 Parsing & Resilient Scoped Preservation History Traversal (All 3 v2.3.30 Findings Resolved; Schema 13 & Manifest Schema 3 Preserved)
+- **P1-01 (Prevent WebDAV URL Double-Encoding & Parse Schemeless `host:port` / IPv6 Safely)**:
+  - Added `WebDavRemoteStorageClient.TryParseAndDecodeWebDavUrlPath()` to validate and single-decode WebDAV URL segments into internal unencoded `WebDavBasePath` values so spaces (`%20`), Japanese names, and literal percent signs (`%25`) are encoded once in `BuildWebDavUri()`, while rejecting malformed escapes, encoded separators (`%2F`, `%5C`), and traversal segments (`.`, `..`) with localized JA/EN errors (`msg.conn_invalid_webdav_url_path`).
+  - Added `FtpTransferEngine.TryParseSchemelessHostAndPort()` and IPv6-safe `NormalizeHostOnly()` so `dav.example.com:8443`, `[::1]:8443`, and bare `::1` preserve host/port accurately and trigger port-conflict errors against conflicting explicit port fields (`msg.conn_invalid_host_port_input` for malformed inputs; legacy bookmarks preserved).
+- **P2-01 (Per-Directory BFS Preservation Traversal & Root Error Classification)**: Replaced `Directory.GetFiles(..., AllDirectories)`, `Directory.Exists()`, and the empty outer `catch { }` in `LoadRetainedPreservationRecordsInternalDetailed()` with `File.GetAttributes()` root validation and per-directory BFS traversal so an unreadable subfolder only records itself as unverifiable while sibling healthy folders still load completely.
+- **P2-02 (Protect Unscoped Unverifiable Detail Paths in Scoped AI Diagnostic Reports)**: Added `UnverifiablePreservationHistoryItem.IsScopeConfirmedForConnection` and `ResolvedScopeDetail` so conflicting/unscoped records never leak foreign account paths into another account's scoped AI diagnostic report, showing only counts and reason summaries unless an explicit global diagnostic (`includeUnscopedUnverifiableDetails: true` or disconnected mode) is requested.
+- **Added Regression Tests (108 tests in `AutoRecovery2Tests.cs`)**: Added 3 tests covering WebDAV space/Japanese/`%25` request URI verification & ambiguous URL rejection & `host:port` conflicts & IPv6 compatibility, single-subfolder access denial with healthy sibling retrieval & root access denial classification, and cross-account diagnostic isolation with explicit global inspection.
+
 ## [2.3.30] - 2026-12-21
 
 ### Unscoped Preservation History Manifest Error Classification Fix (All 877 Core Tests Passing)

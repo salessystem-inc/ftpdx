@@ -1158,13 +1158,18 @@ public sealed record UnverifiablePreservationHistoryItem(
     string ManifestPath,
     CompletionScopeEvaluationKind Kind,
     PreservationVerificationStatus VerificationStatus,
-    string Reason);
+    string Reason,
+    bool IsScopeConfirmedForConnection = false);
 
 public sealed record RetainedPreservationLoadResult(
     List<PreservationCompletionRecord> Records,
     List<UnverifiablePreservationHistoryItem> UnverifiableItems)
 {
     public int UnverifiableCount => UnverifiableItems.Count;
+    public int ScopedUnverifiableCount => UnverifiableItems.Count(x => x.IsScopeConfirmedForConnection);
+    public int UnscopedUnverifiableCount => UnverifiableItems.Count(x => !x.IsScopeConfirmedForConnection);
+    public List<UnverifiablePreservationHistoryItem> ScopedUnverifiableItems => UnverifiableItems.Where(x => x.IsScopeConfirmedForConnection).ToList();
+    public List<UnverifiablePreservationHistoryItem> UnscopedUnverifiableItems => UnverifiableItems.Where(x => !x.IsScopeConfirmedForConnection).ToList();
     public int AccessDeniedCount => UnverifiableItems.Count(x => x.Kind == CompletionScopeEvaluationKind.UnverifiableAccessDenied);
     public int TransientIoErrorCount => UnverifiableItems.Count(x => x.Kind == CompletionScopeEvaluationKind.UnverifiableTransientIoError);
     public int ManifestCorruptOrConflictCount => UnverifiableItems.Count(x => x.Kind == CompletionScopeEvaluationKind.UnverifiableManifestCorruptOrConflict);

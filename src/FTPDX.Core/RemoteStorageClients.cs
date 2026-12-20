@@ -4113,10 +4113,107 @@ internal sealed class WebDavRemoteStorageClient : IRemoteStorageClient
         return cleaned;
     }
 
+    private static bool IsAsciiHexDigit(char c)
+        => (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+
+    /// <summary>
+    /// v2.3.31 (P1-01): WebDAV URL の生パス部をセグメント単位で安全検証し、内部の非エンコード形式パスへ 1 回のみデコードする。
+    /// ・スペース (%20)・日本語 (%E3%83%...)・リテラル % (%25) を二重エンコードせずに正確な内部パスへ変換。
+    /// ・不正パーセント表記 (%ZZ 等)、エンコード済み区切り文字 (%2F / %5C / %00)、相対参照 (. / ..)、バックスラッシュは曖昧入力として拒否。
+    /// </summary>
+    internal static bool TryParseAndDecodeWebDavUrlPath(
+        string? rawUrl,
+        out string decodedBasePath,
+        out bool explicitlySpecifiesRoot,
+        out string? errorMessage)
+    {
+        decodedBasePath = "/";
+        explicitlySpecifiesRoot = false;
+        errorMessage = null;
+        if (string.IsNullOrWhiteSpace(rawUrl)) return true;
+
+        string s = rawUrl.Trim();
+        int schemeEnd = s.IndexOf("://", StringComparison.Ordinal);
+        if (schemeEnd <= 0) return true;
+        int authStart = schemeEnd + 3;
+        int queryOrFrag = s.IndexOfAny(new[] { '?', '#' }, authStart);
+        int pathEnd = queryOrFrag >= 0 ? queryOrFrag : s.Length;
+        int slashIdx = s.IndexOf('/', authStart);
+        if (slashIdx < 0 || slashIdx >= pathEnd)
+        {
+            return true;
+        }
+
+        string rawPath = s[slashIdx..pathEnd];
+        if (rawPath.Contains('\\') || rawPath.Any(char.IsControl))
+        {
+            errorMessage = LocalizationManager.T("msg.conn_invalid_webdav_url_path", rawPath);
+            return false;
+        }
+
+        string trimmedTrailing = rawPath.TrimEnd('/');
+        if (trimmedTrailing.Length == 0)
+        {
+            decodedBasePath = "/";
+            explicitlySpecifiesRoot = true;
+            return true;
+        }
+
+        if (trimmedTrailing.Contains("//", StringComparison.Ordinal))
+        {
+            errorMessage = LocalizationManager.T("msg.conn_invalid_webdav_url_path", rawPath);
+            return false;
+        }
+
+        var decodedSegments = new List<string>();
+        foreach (string seg in trimmedTrailing.Split('/', StringSplitOptions.RemoveEmptyEntries))
+        {
+            for (int i = 0; i < seg.Length; i++)
+            {
+                if (seg[i] == '%')
+                {
+                    if (i + 2 >= seg.Length || !IsAsciiHexDigit(seg[i + 1]) || !IsAsciiHexDigit(seg[i + 2]))
+                    {
+                        errorMessage = LocalizationManager.T("msg.conn_invalid_webdav_url_path", rawPath);
+                        return false;
+                    }
+                    i += 2;
+                }
+            }
+
+            string decoded = Uri.UnescapeDataString(seg);
+            if (string.IsNullOrEmpty(decoded) ||
+                decoded is "." or ".." ||
+                decoded.Contains('/') ||
+                decoded.Contains('\\') ||
+                decoded.Any(char.IsControl))
+            {
+                errorMessage = LocalizationManager.T("msg.conn_invalid_webdav_url_path", rawPath);
+                return false;
+            }
+            decodedSegments.Add(decoded);
+        }
+
+        decodedBasePath = decodedSegments.Count == 0
+            ? "/"
+            : "/" + string.Join("/", decodedSegments);
+        explicitlySpecifiesRoot = decodedBasePath == "/";
+        return true;
+    }
+
     internal static string NormalizeHostOnly(string rawHost)
     {
         string h = (rawHost ?? "").Trim();
         if (string.IsNullOrEmpty(h)) return "";
+        // ブラケットなし IPv6 リテラル (例: "::1", "2001:db8::1") をブラケット付き正規表現へ保護
+        if (!h.Contains("://", StringComparison.Ordinal) &&
+            !h.Contains('/') &&
+            !h.StartsWith('[') &&
+            System.Net.IPAddress.TryParse(h, out var rawIp) &&
+            rawIp.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6)
+        {
+            return $"[{rawIp}]";
+        }
         string withScheme = h.Contains("://", StringComparison.Ordinal) ? h : "https://" + h;
         if (Uri.TryCreate(withScheme, UriKind.Absolute, out var parsed) && !string.IsNullOrWhiteSpace(parsed.Host))
         {
@@ -4127,7 +4224,7 @@ internal sealed class WebDavRemoteStorageClient : IRemoteStorageClient
         int slash = h.IndexOf('/');
         if (slash >= 0) h = h[..slash];
         int colon = h.LastIndexOf(':');
-        if (colon > 0 && !h.Contains(']')) h = h[..colon];
+        if (colon > 0 && !h.Contains(']') && h.IndexOf(':') == colon) h = h[..colon];
         return h.TrimEnd('/');
     }
 
