@@ -5515,16 +5515,20 @@ public class FtpTransferEngine : IAsyncDisposable
     public bool EnableFullCandidatePreservationReupload { get; set; } = true;
     public PreservedAuxCleanupPolicy PreservedAuxCleanupPolicy { get; set; } = PreservedAuxCleanupPolicy.AutoByProtocol;
 
+    /// <summary>
+    /// v2.3.18 (P1-01): プロトコル名（WebDAV / S3 等）のみを根拠に原子的な条件付き削除を仮定しない。
+    /// 実際に条件付き削除（ETag / Version 条件）の実行とサーバー対応が確認された場合 (serverSupportsAtomicConditionalDelete=true)
+    /// にのみ自動削除を許可し、それ以外の全プロトコルでは安全にサーバー上へ保持 (RetainOnServerWhenNonAtomic) する。
+    /// </summary>
     internal static PreservedAuxCleanupPolicy ResolveEffectivePreservedAuxCleanupPolicy(
         FtpConnectionInfo info,
-        PreservedAuxCleanupPolicy configured)
+        PreservedAuxCleanupPolicy configured,
+        bool serverSupportsAtomicConditionalDelete = false)
     {
         if (configured != PreservedAuxCleanupPolicy.AutoByProtocol) return configured;
-        if (info.Encryption.IsS3() || info.Encryption.IsWebDav())
-        {
-            return PreservedAuxCleanupPolicy.VerifiedCleanupForManagedAux;
-        }
-        return PreservedAuxCleanupPolicy.RetainOnServerWhenNonAtomic;
+        return serverSupportsAtomicConditionalDelete
+            ? PreservedAuxCleanupPolicy.VerifiedCleanupForManagedAux
+            : PreservedAuxCleanupPolicy.RetainOnServerWhenNonAtomic;
     }
     internal static string? RecoveryPreservationDirectoryOverride { get; set; }
     internal static Func<string, long>? PreservationAvailableFreeSpaceBytesProviderOverride { get; set; }
@@ -8690,6 +8694,62 @@ public class FtpTransferEngine : IAsyncDisposable
 
                 if (isInternalOldTemp)
                 {
+                    // v2.3.18 (P1-02): ReuploadLinked の次回接続時自動復旧による OLD 清掃でも、
+                    // サーバー上の OLD が保全済み MAIN のサイズ・SHA-256 と一致することを再検証し、変更検知時は削除せず保護する。
+                    if (HasLinkedPreservationTransaction(entry))
+                    {
+                        string linkedManPath = !string.IsNullOrWhiteSpace(entry.LinkedPriorPreservationManifestPath)
+                            ? entry.LinkedPriorPreservationManifestPath
+                            : entry.PreservationManifestPath;
+                        if (!VerifyFullCandidatePreservationManifestStrict(linkedManPath, entry.PreservationManifestSha256, out var linkedMan, out string linkedManErr) || linkedMan == null)
+                        {
+                            return FailManualReview(
+                                ManualReviewReasonCode.LocalBackupVerificationFailed,
+                                $"復旧専用保全マニフェストの検証に失敗したため旧退避ファイル ({entry.OldRemotePath}) を削除せず保護しました: {linkedManErr}");
+                        }
+                        var preservedMainForCleanup = linkedMan.PreservedCandidates.FirstOrDefault(c => c.Kind == "MAIN");
+                        if (preservedMainForCleanup == null)
+                        {
+                            return FailManualReview(
+                                ManualReviewReasonCode.AmbiguousServerState,
+                                $"復旧専用保全マニフェストに本ファイル記録が存在しないため、旧退避ファイル ({entry.OldRemotePath}) を削除せず保護しました。");
+                        }
+                        var (oldCleanupSzSt, oldCleanupSz, oldCleanupSzCause) = await ProbeVerifiedSizeWithBoundedReverifyAsync(entry.OldRemotePath, true, safeCommitToken).ConfigureAwait(false);
+                        if (oldCleanupSzSt != RemoteMetadataProbeStatus.Succeeded)
+                        {
+                            return await HandleUnverifiedRemoteSizeAsync(entry.OldRemotePath, true, oldCleanupSzSt, oldCleanupSzCause, "ReuploadLinked 清掃前の旧退避ファイル", safeCommitToken).ConfigureAwait(false);
+                        }
+                        if (oldCleanupSz != preservedMainForCleanup.Size)
+                        {
+                            return FailManualReview(
+                                ManualReviewReasonCode.ThirdPartyConcurrentModification,
+                                $"次回接続復旧時の旧退避ファイル ({entry.OldRemotePath}) のサイズ ({oldCleanupSz} B) が保全済み内容 ({preservedMainForCleanup.Size} B) と一致しないため削除せず保護しました。");
+                        }
+                        if (ops.ProbeRemoteFileSha256WithStatusAsync != null || ops.TryGetRemoteFileSha256Async != null || ops.DownloadAndComputeRemoteFileSha256Async != null)
+                        {
+                            var (liveOldShaV2, liveOldShaStV2, liveOldShaCauseV2) = await ResolveRemoteFileSha256StrictAsync(entry.OldRemotePath, safeCommitToken).ConfigureAwait(false);
+                            if (liveOldShaStV2 == RemoteMetadataProbeStatus.TransientError)
+                            {
+                                RecordTransientUnknownPending(liveOldShaCauseV2, $"ReuploadLinked 旧退避ファイル ({entry.OldRemotePath}) の削除前 SHA-256 確認で一時通信障害のため保留しました");
+                                return false;
+                            }
+                            if (liveOldShaStV2 == RemoteMetadataProbeStatus.Succeeded && !string.IsNullOrWhiteSpace(liveOldShaV2))
+                            {
+                                if (!string.Equals(liveOldShaV2.Trim(), preservedMainForCleanup.Sha256, StringComparison.OrdinalIgnoreCase))
+                                {
+                                    return FailManualReview(
+                                        ManualReviewReasonCode.ThirdPartyConcurrentModification,
+                                        $"次回接続復旧時の旧退避ファイル ({entry.OldRemotePath}) の内容 (SHA-256) が保全済み内容と不一致（同サイズ異内容含む）のため削除せず保護しました。");
+                                }
+                            }
+                            else if (liveOldShaStV2 != RemoteMetadataProbeStatus.Unsupported)
+                            {
+                                RecordTransientUnknownPending(liveOldShaCauseV2, $"ReuploadLinked 旧退避ファイル ({entry.OldRemotePath}) の削除前 SHA-256 を確定できなかったため({liveOldShaStV2})保留しました");
+                                return false;
+                            }
+                        }
+                    }
+
                     if (!await ApproveServerMutationAsync("DeleteSwappedOldTemp", entry.OldRemotePath, $"切替確定済みアップロードの内部旧退避ファイル ({entry.OldRemotePath}) を清掃します。").ConfigureAwait(false))
                         return false;
                     try
@@ -11905,9 +11965,69 @@ public class FtpTransferEngine : IAsyncDisposable
                 sb.AppendLine($"    Note: {e.Note}");
             }
         }
+        var retainedHistory = LoadRetainedPreservationRecords(hostFilter: _connInfo?.Host);
+        if (retainedHistory.Count > 0)
+        {
+            int totalRetainedPaths = retainedHistory.Sum(r => r.RetainedServerAuxiliaryPaths?.Count ?? 0);
+            int webSensitiveCount = retainedHistory.Sum(r => r.RetainedServerAuxiliaryPaths?.Count(IsWebSensitiveSourceFile) ?? 0);
+            sb.AppendLine("--------------------------------------------");
+            sb.AppendLine($"[サーバー上へ保持済みの旧補助候補 (非原子的削除回避)] {retainedHistory.Count} 件の保全履歴 / 計 {totalRetainedPaths} ファイル (公開Web要注意: {webSensitiveCount} ファイル)");
+            sb.AppendLine("※ 標準 FTP/FTPS/SFTP 等では原子的条件付き削除を保証できないため、安全優先でサーバー上へ保持しています。PC 側保全先で内容を確認のうえ、不要な補助ファイルのみ手動で整理してください（一括強制削除は行いません）。");
+            foreach (var hr in retainedHistory.Take(50))
+            {
+                if (hr.RetainedServerAuxiliaryPaths == null) continue;
+                foreach (string rp in hr.RetainedServerAuxiliaryPaths)
+                {
+                    string warnTag = IsWebSensitiveSourceFile(rp) ? "[公開Web注意] " : "";
+                    sb.AppendLine($"  - {warnTag}{rp}  (元対象={hr.RemotePath} / PC保全マニフェスト={hr.ManifestPath} / 終了={hr.Outcome})");
+                }
+            }
+        }
         sb.AppendLine("============================================");
         return sb.ToString();
     }
+
+    /// <summary>
+    /// v2.3.18 (P2-01): PC 側の復旧専用保全フォルダ (recovery_preserved) から、
+    /// 非原子的削除回避によってサーバー上へ保持された補助候補パスを記録している完了履歴一覧を安全に読み取る。
+    /// </summary>
+    public static List<PreservationCompletionRecord> LoadRetainedPreservationRecords(string? hostFilter = null)
+    {
+        var results = new List<PreservationCompletionRecord>();
+        try
+        {
+            string presRoot = GetRecoveryPreservationRootDirectory();
+            if (!Directory.Exists(presRoot)) return results;
+
+            string? safeHostDir = null;
+            if (!string.IsNullOrWhiteSpace(hostFilter))
+            {
+                safeHostDir = Regex.Replace(hostFilter, @"[^A-Za-z0-9._-]", "_");
+            }
+            string searchRoot = !string.IsNullOrWhiteSpace(safeHostDir)
+                ? Path.Combine(presRoot, safeHostDir)
+                : presRoot;
+            if (!Directory.Exists(searchRoot)) return results;
+
+            foreach (string cf in Directory.GetFiles(searchRoot, "preservation_completion.json", SearchOption.AllDirectories))
+            {
+                try
+                {
+                    var rec = JsonSerializer.Deserialize<PreservationCompletionRecord>(File.ReadAllText(cf, Encoding.UTF8), PreservationManifestJsonOpts);
+                    if (rec?.RetainedServerAuxiliaryPaths is { Count: > 0 })
+                    {
+                        results.Add(rec);
+                    }
+                }
+                catch { }
+            }
+            results.Sort((a, b) => string.CompareOrdinal(b.CompletedAtUtc, a.CompletedAtUtc));
+        }
+        catch { }
+        return results;
+    }
+
+    public static bool IsWebSensitiveAuxiliaryPath(string remotePath) => IsWebSensitiveSourceFile(remotePath);
 
     public async Task<RecoveryRemoteStatus> InspectRecoveryEntryAsync(UploadJournalEntry entry, CancellationToken ct)
     {
@@ -20775,7 +20895,30 @@ public class FtpTransferEngine : IAsyncDisposable
 
             async Task VerifyPreservedMainUnchangedBeforeOverwriteAsync(string targetPathToCheck, string stageLabel, bool oldAlreadyStaged)
             {
-                if (preservedMainRecordForHandover == null) return;
+                if (preservedHandover == null) return;
+                // v2.3.18 (P1-02): 全候補保全時点で MAIN が存在しなかったにもかかわらず、切替時点で新たな MAIN が出現した場合は
+                // 未保全の既存ファイルを無確認で上書きせずロールバック／保護停止する。
+                if (preservedMainRecordForHandover == null)
+                {
+                    string appearedMsg = $"全候補保全完了時点では本ファイル (MAIN) は不在でしたが、{stageLabel}直前に未保全の既存ファイル ({targetPathToCheck}) が出現したため、無確認上書きを中止して保護しました。";
+                    if (oldAlreadyStaged)
+                    {
+                        var rb = await ops.TryRollbackOldAsync(targetPathToCheck, remotePath, journal.OriginalSize);
+                        if (rb == RollbackOutcome.Restored)
+                        {
+                            journal.OldRemotePath = "";
+                            appearedMsg += "（退避済みファイルを本ファイルへ復元保護しました）";
+                        }
+                        else
+                        {
+                            appearedMsg += $"（最新ファイルはサーバー上の {targetPathToCheck} に削除せず保護しました）";
+                        }
+                    }
+                    UploadRecoveryJournal.TransitionToManualReview(journal, ManualReviewReasonCode.ThirdPartyConcurrentModification, appearedMsg, appearedMsg);
+                    UploadRecoveryJournal.UpsertStrict(journal);
+                    log($"[全候補保全保護・新規MAIN出現検知] {appearedMsg}");
+                    throw new NonRetryableTransferException(SafeUploadOutcome.RecoveryRequired, appearedMsg);
+                }
                 long liveSz = await ops.GetVerifiedRemoteSizeAsync(targetPathToCheck, ct);
                 if (liveSz < 0)
                 {
@@ -21780,6 +21923,16 @@ public class FtpTransferEngine : IAsyncDisposable
                     await EnsureTempReadyBeforeSwapAsync("再退避後・最終切替", allowRollbackOnFailure: stagedOldConfirmed);
                 }
 
+                // v2.3.18 (P2-02): 二段階切替の最終公開直前にも、通常バックアップ設定と独立して
+                // PC 側の復旧専用保全データ（マニフェスト＋全ファイル SHA-256）の健全性を検証する。
+                // 破損・消失検知時は最終公開切替を行わず安全なロールバック保護へ接続する。
+                if (HasLinkedPreservationTransaction(journal) &&
+                    !IsLinkedPreservationIntactForEntry(journal, out string twoStagePreSwapPresErr))
+                {
+                    throw new TempIntegrityBeforeFinalSwapException(
+                        $"二段階切替の最終公開直前に PC 側の復旧専用保全データの不整合を検知したため切替を中止し旧ファイルを復元保護します ({twoStagePreSwapPresErr}): {remotePath}");
+                }
+
                 // P1-02 (v1.2.5): ローカル退避ファイルの大容量 SHA-256 照合は既に EnsureMainStillAbsentBeforeFinalSwapAsync の前で完了済み。
                 // ここでは最終不在確認の直後に即座に RenameAsync へ進み、大容量ローカル照合中に別担当者のファイル D が紛れ込む窓を根絶する。
                 // （最終不在確認・リネーム中のローカル控え消失は、oldRemote を削除する前の保護ループ＋DeleteFile 直前ガードで確実に再退避・保護する）
@@ -21989,6 +22142,49 @@ public class FtpTransferEngine : IAsyncDisposable
                         for (int cleanPass = 0; cleanPass < 2; cleanPass++)
                         {
                             await EnsureLocalBackupIntactOrProtectOldAsync(cleanPass == 0 ? "切替直後" : "削除前照会中");
+                            // v2.3.18 (P1-02): 全候補保全から引き継いだ新規アップロードで作成された OLD を削除する直前にも、
+                            // 退避後に外部変更（同サイズ異内容含む）されていないか再照合し、変更／検証不能時は削除せず保護する。
+                            if (HasLinkedPreservationTransaction(journal))
+                            {
+                                if (preservedMainRecordForHandover == null)
+                                {
+                                    string noRecNote = $"全候補保全マニフェストに旧本ファイル記録がないため、新規退避ファイル ({oldRemote}) を削除せず保護しました。";
+                                    UploadRecoveryJournal.TransitionToManualReview(journal, ManualReviewReasonCode.AmbiguousServerState, noRecNote, noRecNote);
+                                    UploadRecoveryJournal.UpsertStrict(journal);
+                                    throw new NonRetryableTransferException(SafeUploadOutcome.RecoveryRequired, noRecNote);
+                                }
+                                long liveOldSzDel = await ops.GetVerifiedRemoteSizeAsync(oldRemote, CancellationToken.None);
+                                if (liveOldSzDel < 0)
+                                {
+                                    string szUnvNote = $"旧退避ファイル ({oldRemote}) の削除直前サイズ確認が取得不能({liveOldSzDel})のため削除せず保護しました。";
+                                    UploadRecoveryJournal.TransitionToManualReview(journal, ManualReviewReasonCode.TransientUnknown, szUnvNote, szUnvNote);
+                                    UploadRecoveryJournal.UpsertStrict(journal);
+                                    throw new NonRetryableTransferException(SafeUploadOutcome.RecoveryRequired, szUnvNote);
+                                }
+                                bool oldAlteredBeforeDel = liveOldSzDel != preservedMainRecordForHandover.Size;
+                                string? liveOldShaDel = null;
+                                if (!oldAlteredBeforeDel && ops.ResolveRemoteFileSha256ForPreservationAsync != null)
+                                {
+                                    var (shaDel, shaDelSt) = await ops.ResolveRemoteFileSha256ForPreservationAsync(oldRemote, CancellationToken.None);
+                                    if (shaDelSt != RemoteMetadataProbeStatus.Succeeded || string.IsNullOrWhiteSpace(shaDel))
+                                    {
+                                        string shaUnvNote = $"旧退避ファイル ({oldRemote}) の削除直前 SHA-256 確認を確定できなかったため ({shaDelSt})、未保全データ保護のため削除せず保持しました。";
+                                        UploadRecoveryJournal.TransitionToManualReview(journal, ManualReviewReasonCode.TransientUnknown, shaUnvNote, shaUnvNote);
+                                        UploadRecoveryJournal.UpsertStrict(journal);
+                                        throw new NonRetryableTransferException(SafeUploadOutcome.RecoveryRequired, shaUnvNote);
+                                    }
+                                    liveOldShaDel = shaDel.Trim();
+                                    oldAlteredBeforeDel = !string.Equals(liveOldShaDel, preservedMainRecordForHandover.Sha256, StringComparison.OrdinalIgnoreCase);
+                                }
+                                if (oldAlteredBeforeDel)
+                                {
+                                    string altOldMsg = $"全候補保全後の旧退避ファイル ({oldRemote}) が削除直前に別内容へ変更されたことを検知したため (保全={preservedMainRecordForHandover.Size} B/{preservedMainRecordForHandover.Sha256[..Math.Min(12, preservedMainRecordForHandover.Sha256.Length)]}... / 現在={liveOldSzDel} B/{(liveOldShaDel != null ? liveOldShaDel[..Math.Min(12, liveOldShaDel.Length)] + "..." : "size-diff")})、未保全データの消失を防ぐため削除せずサーバー上へ保護しました。";
+                                    UploadRecoveryJournal.TransitionToManualReview(journal, ManualReviewReasonCode.ThirdPartyConcurrentModification, altOldMsg, altOldMsg);
+                                    UploadRecoveryJournal.UpsertStrict(journal);
+                                    log($"[旧版保護・削除直前内容変更検知] {altOldMsg}");
+                                    throw new NonRetryableTransferException(SafeUploadOutcome.RecoveryRequired, altOldMsg);
+                                }
+                            }
                             try
                             {
                                 oldCleaned = await MeasureSubPhaseAsync(

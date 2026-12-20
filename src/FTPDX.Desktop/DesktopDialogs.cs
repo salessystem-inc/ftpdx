@@ -824,7 +824,13 @@ internal static class DesktopDialogs
                 ? $"[最新状態: MAIN={st.MainExistence}, OLD={st.OldExistence}, TEMP={st.TempExistence}]"
                 : (!string.IsNullOrWhiteSpace(sel.LastVerifiedServerSummary) ? $"[最終確認: {sel.LastVerifiedServerSummary}]" : "");
             string blockStr = !string.IsNullOrWhiteSpace(sel.ManualReviewBlockingReason) ? sel.ManualReviewBlockingReason : sel.Note;
-            lblHint.Text = $"{sel.State}{priorStr} | {sel.ManualReviewReasonCode}: {reasonDesc} {liveStr}\n{blockStr}";
+            var retainedRecs = FtpTransferEngine.LoadRetainedPreservationRecords(engine.ActiveConnectionInfo?.Host);
+            int retainedPathCnt = retainedRecs.Sum(r => r.RetainedServerAuxiliaryPaths?.Count ?? 0);
+            int webSensCnt = retainedRecs.Sum(r => r.RetainedServerAuxiliaryPaths?.Count(FtpTransferEngine.IsWebSensitiveAuxiliaryPath) ?? 0);
+            string retainedLine = retainedPathCnt > 0
+                ? $"\n[サーバー保持済みの旧補助候補: {retainedPathCnt}件 / 公開Web要注意: {webSensCnt}件 — AI診断ログをコピーして詳細確認・手動整理してください]"
+                : "";
+            lblHint.Text = $"{sel.State}{priorStr} | {sel.ManualReviewReasonCode}: {reasonDesc} {liveStr}\n{blockStr}{retainedLine}";
         }
 
         void RefreshButtons()

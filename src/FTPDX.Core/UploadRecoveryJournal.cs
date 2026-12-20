@@ -2245,6 +2245,95 @@ internal static class UploadRecoveryJournal
         });
     }
 
+    private static readonly JsonSerializerOptions PreservationCompletionReadOpts = new()
+    {
+        Converters = { new JsonStringEnumConverter() }
+    };
+
+    /// <summary>
+    /// v2.3.18 (P2-03): RemoveStrict の最終防御ガード。
+    /// preservation_completion.json の存在確認だけでなく JSON を実際に解析し、
+    /// PriorPreservedEntryId・LinkedUploadJournalId・RemotePath・ManifestContentSha256・終了状態を厳密照合する。
+    /// 空ファイル・破損 JSON・別エントリの終了履歴・マニフェスト不一致はすべて拒否する。
+    /// </summary>
+    private static bool ValidatePreservationCompletionRecordForRemovalUnlocked(
+        UploadJournalEntry target,
+        string compPath,
+        out string failureReason)
+    {
+        failureReason = "";
+        if (string.IsNullOrWhiteSpace(compPath) || !File.Exists(compPath))
+        {
+            failureReason = "終了履歴ファイルが存在しません";
+            return false;
+        }
+        try
+        {
+            string raw = File.ReadAllText(compPath, Encoding.UTF8);
+            if (string.IsNullOrWhiteSpace(raw))
+            {
+                failureReason = "終了履歴ファイルが空です";
+                return false;
+            }
+            var rec = JsonSerializer.Deserialize<PreservationCompletionRecord>(raw, PreservationCompletionReadOpts);
+            if (rec == null)
+            {
+                failureReason = "終了履歴 JSON を解析できません";
+                return false;
+            }
+            if (!Enum.IsDefined(typeof(PreservationTransactionPhase), rec.FinalPhase) ||
+                rec.FinalPhase != PreservationTransactionPhase.Completed)
+            {
+                failureReason = $"終了状態が不正です (FinalPhase={rec.FinalPhase})";
+                return false;
+            }
+            if (!Enum.IsDefined(typeof(PreservationFinalOutcome), rec.Outcome))
+            {
+                failureReason = $"終了種別が不正です (Outcome={rec.Outcome})";
+                return false;
+            }
+            if (!string.Equals(rec.LinkedUploadJournalId, target.Id, StringComparison.Ordinal))
+            {
+                failureReason = $"新規転送IDが不一致です (記録={rec.LinkedUploadJournalId}, 期待={target.Id})";
+                return false;
+            }
+            string expectedPriorId = !string.IsNullOrWhiteSpace(target.PriorPreservedEntryId)
+                ? target.PriorPreservedEntryId
+                : target.Id;
+            if (!string.Equals(rec.PriorPreservedEntryId, expectedPriorId, StringComparison.Ordinal))
+            {
+                failureReason = $"元保全IDが不一致です (記録={rec.PriorPreservedEntryId}, 期待={expectedPriorId})";
+                return false;
+            }
+            if (!string.Equals(rec.RemotePath, target.RemotePath, StringComparison.Ordinal))
+            {
+                failureReason = $"対象パスが不一致です (記録={rec.RemotePath}, 期待={target.RemotePath})";
+                return false;
+            }
+            if (!string.IsNullOrWhiteSpace(target.PreservationManifestSha256) &&
+                !string.Equals(rec.ManifestContentSha256, target.PreservationManifestSha256, StringComparison.OrdinalIgnoreCase))
+            {
+                failureReason = "マニフェスト SHA-256 が不一致です";
+                return false;
+            }
+            string expectedManPath = !string.IsNullOrWhiteSpace(target.LinkedPriorPreservationManifestPath)
+                ? target.LinkedPriorPreservationManifestPath
+                : target.PreservationManifestPath;
+            if (!string.IsNullOrWhiteSpace(expectedManPath) &&
+                !string.Equals(rec.ManifestPath, expectedManPath, StringComparison.Ordinal))
+            {
+                failureReason = "マニフェストパスが不一致です";
+                return false;
+            }
+            return true;
+        }
+        catch (Exception ex)
+        {
+            failureReason = $"終了履歴 JSON の読み込み・解析エラー: {ex.Message}";
+            return false;
+        }
+    }
+
     public static void RemoveStrict(string entryId)
     {
         ExecuteWithLock(() =>
@@ -2266,11 +2355,11 @@ internal static class UploadRecoveryJournal
                 if (requiresPreservationCompletionRecord)
                 {
                     string compPath = Path.Combine(targetForRemoval.PreservationDirectory, "preservation_completion.json");
-                    if (!File.Exists(compPath))
+                    if (!ValidatePreservationCompletionRecordForRemovalUnlocked(targetForRemoval, compPath, out string compInvalidReason))
                     {
                         throw new NonRetryableTransferException(
                             SafeUploadOutcome.RecoveryRequired,
-                            $"全候補保全トランザクション ({targetForRemoval.PreservationPhase}) の終了履歴 (preservation_completion.json) が未保存のため、ジャーナル削除を拒否して保護しました: {targetForRemoval.RemotePath}");
+                            $"全候補保全トランザクション ({targetForRemoval.PreservationPhase}) の終了履歴 (preservation_completion.json) の整合確認に失敗したため、ジャーナル削除を拒否して保護しました ({compInvalidReason}): {targetForRemoval.RemotePath}");
                     }
                 }
                 bool wasRisky = IsRiskyJournalEntry(targetForRemoval);

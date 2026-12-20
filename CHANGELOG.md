@@ -1,3 +1,13 @@
+## [2.3.18] - 2026-12-20
+
+### Auto-Recovery 2.1 最終安全性・保全管理仕上げ（v2.3.17 レビュー指摘 全6件の完全修正・Schema 13 維持）
+- **P1-01（WebDAV / S3 の条件付き削除前提を撤廃）**: `ResolveEffectivePreservedAuxCleanupPolicy()` でプロトコル名のみを根拠に `VerifiedCleanupForManagedAux` を選択する処理を削除し、実際に条件付き削除のサーバー対応が確認された場合（`serverSupportsAtomicConditionalDelete == true`）のみ自動削除を許可。未確認環境では FTP/FTPS/SFTP と同様に WebDAV・S3 でも安全にサーバー上へ保持（`RetainOnServerWhenNonAtomic`）。
+- **P1-02（全候補保全後の新規 `OLD` および新規出現 `MAIN` の保護徹底）**: 全候補保全から引き継いだアップロードにおいて、①新規 `OLD` 削除直前（通常実行および次回接続時の `ReuploadLinked` 自動復旧双方）にサーバー上 `OLD` の実サイズ・実 SHA-256 を保全済み `MAIN` と再照合し、退避後の外部変更（同サイズ異内容含む）を検知した場合は削除せず保護停止、②保全時点で `MAIN` 不在だったにもかかわらず切替直前に未保全の `MAIN` が出現した場合も無確認上書きせずロールバック／保護停止するよう修正（通常転送への追加処理なし）。
+- **P2-01（サーバー上へ保持した補助候補の履歴確認と公開 Web 注意喚起）**: `FtpTransferEngine.LoadRetainedPreservationRecords()` と `IsWebSensitiveAuxiliaryPath()` を追加し、`BuildAiRecoveryDiagnosticReport()` および既存の復旧保留画面（WinForms `MainForm.cs`・Avalonia `DesktopDialogs.cs`）から保持済み候補の件数・全パス・PC 保全先・公開 Web 要注意ファイル（`.php` / `.json` / `.env` / `.config` 等）を確認できるよう整備（一括強制削除は禁止）。
+- **P2-02（二段階切替の最終公開直前における復旧専用保全ガード追加）**: `ExecuteSafeUploadCoreAsync()` の二段階切替でも最終公開リネーム直前に通常バックアップ設定と独立した `IsLinkedPreservationIntactForEntry()` を検証し、PC 側保全データの消失・破損検知時は新ファイルを公開せず安全にロールバック復元するよう統一。
+- **P2-03（`RemoveStrict()` 終了履歴ガードの厳密 JSON 内容検証化）**: `UploadRecoveryJournal.RemoveStrict()` で `preservation_completion.json` の存在確認だけでなく JSON を実際に解析し、`PriorPreservedEntryId`・`LinkedUploadJournalId`・`RemotePath`・`ManifestContentSha256`・`ManifestPath`・`FinalPhase`・`Outcome` の全一致を検証（空ファイル・破損 JSON・別エントリの終了履歴・ハッシュ不一致はすべて削除拒否）。
+- **P2-04（旧保全マニフェスト 4 世代の固定 JSON フィクスチャ回帰テスト＋新規 4 テスト追加 / `AutoRecovery2Tests.cs` 計 83 件）**: `V2312_P2_01` で v2.3.8（Schema 1）・v2.3.9（Schema 2/V10）・v2.3.10（Schema 2/V11）・v2.3.11（Schema 2/V12）の全 4 形式の固定 JSON フィクスチャ検証＋改ざん拒否を追加し、さらに P1-02・P2-01・P2-02・P2-03 を直接検証する 4 件の回帰テストを追加。
+
 ## [2.3.17] - 2026-12-20
 
 ### macOS CI ハング対策・別 OS プロセス終了安全化・コンパイル警告 3 件解消

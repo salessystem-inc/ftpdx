@@ -15,7 +15,7 @@ namespace FTPDX;
 
 public class MainForm : Form
 {
-    private const string AppVersion = "v2.3.17";
+    private const string AppVersion = "v2.3.18";
 
     private readonly FtpTransferEngine _engine = new();
     private CancellationTokenSource? _transferCts;
@@ -6276,7 +6276,7 @@ public class MainForm : Form
         var btnClose = CreateButton(T("common.close"), padH: 12);
         btnClose.Click += (_, _) => form.Close();
 
-        // v2.3.17: 従来の 7 個の個別操作ボタンは「詳細・個別操作 ▾」ドロップダウンへ集約し、迷わず操作できる 5 ボタン構成へ刷新
+        // v2.3.18: 従来の 7 個の個別操作ボタンは「詳細・個別操作 ▾」ドロップダウンへ集約し、迷わず操作できる 5 ボタン構成へ刷新
         var btnInspect = new ToolStripMenuItem(T("recovery.btn_inspect"));
         var btnDownloadCand = new ToolStripMenuItem(T("recovery.btn_download_cand"));
         var btnRestoreSelected = new ToolStripMenuItem(T("recovery.btn_restore_selected"));
@@ -6421,10 +6421,16 @@ public class MainForm : Form
                 ? $"[最新サーバー状態] MAIN={liveSt.MainExistence}, OLD={liveSt.OldExistence}, TEMP={liveSt.TempExistence}, CUR={liveSt.StagedCurrentExistence}"
                 : (!string.IsNullOrWhiteSpace(e.LastVerifiedServerSummary) ? $"[最終確認状態] {e.LastVerifiedServerSummary}" : T("recovery.inspect_hint"));
             string blockLine = !string.IsNullOrWhiteSpace(e.ManualReviewBlockingReason) ? e.ManualReviewBlockingReason : e.Note;
+            var retainedRecs = FtpTransferEngine.LoadRetainedPreservationRecords(_engine.ActiveConnectionInfo?.Host);
+            int retainedPathCnt = retainedRecs.Sum(r => r.RetainedServerAuxiliaryPaths?.Count ?? 0);
+            int webSensCnt = retainedRecs.Sum(r => r.RetainedServerAuxiliaryPaths?.Count(FtpTransferEngine.IsWebSensitiveAuxiliaryPath) ?? 0);
+            string retainedBanner = retainedPathCnt > 0
+                ? $"{Environment.NewLine}保持済候補 : サーバー上に保持中の旧補助候補 {retainedPathCnt} 件（公開Web要注意 {webSensCnt} 件）あり —「AI診断ログをコピー」で全パスとPC保全先を確認し、必要に応じて手動整理してください。"
+                : "";
             txtDetail.Text = $"{liveLine}{Environment.NewLine}" +
                              $"対象パス   : {e.RemotePath}  (OrigSize={e.OriginalSize}, ExpectedNewSize={e.ExpectedNewSize}){Environment.NewLine}" +
                              $"状態/理由  : {e.State}{priorStr}  |  {e.ManualReviewReasonCode}: {reasonDesc}  |  履歴={histCount}{Environment.NewLine}" +
-                             $"保留理由   : {blockLine}";
+                             $"保留理由   : {blockLine}{retainedBanner}";
         }
 
         void PopulateEntriesToList(IReadOnlyList<UploadJournalEntry> latest, bool preserveBatchStatuses = false)

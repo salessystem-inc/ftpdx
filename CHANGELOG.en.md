@@ -1,3 +1,13 @@
+## [2.3.18] - 2026-12-20
+
+### Auto-Recovery 2.1 Final Safety & Preservation Management Hardening (All 6 Review Findings Resolved, Schema 13 Preserved)
+- **P1-01 (No Protocol-Name Assumption for WebDAV / S3 Conditional Delete)**: Updated `ResolveEffectivePreservedAuxCleanupPolicy()` so `AutoByProtocol` selects `RetainOnServerWhenNonAtomic` across all protocols (including WebDAV and S3) unless `serverSupportsAtomicConditionalDelete == true` is explicitly confirmed.
+- **P1-02 (Protect Newly Created `OLD` & Unpreserved Newly Appeared `MAIN` on Preserved Re-Uploads)**: Added pre-delete live size and SHA-256 verification of newly staged `OLD` against the preserved `MAIN` record in both `ExecuteSafeUploadCoreAsync()` and next-connect `RecoverSinglePendingUploadCoreV2Async()`, and protected newly appeared unpreserved `MAIN` when `MAIN` was absent at preservation time (zero overhead on normal transfers).
+- **P2-01 (Retained Server Auxiliary History Visibility & Web Exposure Warnings)**: Added `FtpTransferEngine.LoadRetainedPreservationRecords()` and `IsWebSensitiveAuxiliaryPath()`, integrating retained path counts, PC preservation locations, and `[公開Web注意]` warnings into `BuildAiRecoveryDiagnosticReport()`, `MainForm.cs`, and `DesktopDialogs.cs` without unsafe batch deletion.
+- **P2-02 (Two-Stage Pre-Final-Swap Preservation Integrity Guard)**: Enforced `IsLinkedPreservationIntactForEntry()` immediately before two-stage final `RenameCommit`, rolling back cleanly via `TempIntegrityBeforeFinalSwapException` if PC preservation data is missing or corrupted (independent of regular auto-backup settings).
+- **P2-03 (Full Content Validation in `UploadRecoveryJournal.RemoveStrict()`)**: Replaced `File.Exists()`-only check with `ValidatePreservationCompletionRecordForRemovalUnlocked()`, parsing `preservation_completion.json` and validating `PriorPreservedEntryId`, `LinkedUploadJournalId`, `RemotePath`, `ManifestContentSha256`, `ManifestPath`, `FinalPhase`, and `Outcome`.
+- **P2-04 (Frozen Fixtures for v2.3.8-v2.3.11 Legacy Manifests + 4 New Tests, 83 in `AutoRecovery2Tests.cs`)**: Expanded `V2312_P2_01` with raw JSON fixtures for v2.3.8 (Schema 1), v2.3.9 (Schema 2/V10), v2.3.10 (Schema 2/V11), and v2.3.11 (Schema 2/V12) plus tamper checks, and added targeted tests for P1-02, P2-01, P2-02, and P2-03.
+
 ## [2.3.17] - 2026-12-20
 
 ### macOS CI Hang Protection, Child-Process Lifecycle Hardening & Zero Compiler Warnings
