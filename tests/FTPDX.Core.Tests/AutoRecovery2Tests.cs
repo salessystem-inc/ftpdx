@@ -4620,19 +4620,19 @@ public sealed class AutoRecovery2Tests
             for (int i = 0; i < legacyNoHashCount; i++)
             {
                 Assert.True(compByPriorId.TryGetValue($"legacy-nohash-{i:D2}", out var cRec), $"Missing completion record for legacy-nohash-{i:D2}");
-                if (i >= 10)
-                {
-                    Assert.NotNull(cRec!.RetainedServerAuxiliaryPaths);
-                    foreach (string rp in cRec.RetainedServerAuxiliaryPaths!)
-                        allTrackedRetainedRel.Add(rp.TrimStart('/'));
-                }
+                // v2.3.19 (P1-01): Every preserved re-upload also retains its newly staged OLD on non-atomic plain FTP!
+                Assert.NotNull(cRec!.RetainedServerAuxiliaryPaths);
+                int expectedPerEntry = i < 10 ? 1 : (i < 20 ? 2 : 3); // 1=new OLD, 2=legacy TEMP+new OLD, 3=legacy OLD+TEMP+new OLD
+                Assert.Equal(expectedPerEntry, cRec.RetainedServerAuxiliaryPaths!.Count);
+                foreach (string rp in cRec.RetainedServerAuxiliaryPaths)
+                    allTrackedRetainedRel.Add(rp.TrimStart('/'));
             }
-            // Expected retained legacy aux files on non-atomic plain FTP: 10 (TEMP) + 12 * 2 (OLD+TEMP) = 34
-            Assert.Equal(34, allTrackedRetainedRel.Count);
+            // Expected retained files on non-atomic plain FTP: 34 legacy aux + 32 newly staged OLD = 66 (ALL 502 normal files cleaned!)
+            Assert.Equal(66, allTrackedRetainedRel.Count);
             var actualServerFtpdxFiles = Directory.GetFiles(serverRoot, "*ftpdx*", SearchOption.AllDirectories)
                 .Select(p => Path.GetRelativePath(serverRoot, p).Replace('\\', '/'))
                 .ToHashSet(StringComparer.OrdinalIgnoreCase);
-            Assert.Equal(allTrackedRetainedRel, actualServerFtpdxFiles); // ZERO untracked new upload leftovers!
+            Assert.Equal(allTrackedRetainedRel, actualServerFtpdxFiles); // ZERO untracked leftovers!
 
             // Verify all 534 server files now match exact v2 SHA-256!
             foreach (var kv in expectedNewSha)
@@ -4641,6 +4641,20 @@ public sealed class AutoRecovery2Tests
                 Assert.True(File.Exists(srvFile), $"Missing server file: {kv.Key}");
                 Assert.Equal(kv.Value, Sha256FileHex(srvFile));
             }
+
+            // v2.3.19 (P1-01): Verify retained auxiliary files do NOT block subsequent normal re-upload of the same file!
+            string followUpRel = fileRelPaths[0];
+            string followUpLocal = Path.Combine(localSrcRoot, followUpRel.Replace('/', Path.DirectorySeparatorChar));
+            byte[] v3Bytes = Encoding.UTF8.GetBytes("<?php // V3_AFTER_RETAINED_REUPLOAD_SUCCESS");
+            File.WriteAllBytes(followUpLocal, v3Bytes);
+            string expectedV3Sha = Convert.ToHexString(SHA256.HashData(v3Bytes)).ToLowerInvariant();
+            var followUpRes = await engine.UploadPathsAsync(
+                new[] { new LocalSelectionTarget(followUpLocal, false) },
+                "/" + followUpRel.Split('/')[0], maxConcurrency: 1, overwritePolicy: new UploadOverwritePolicy(alwaysOverwrite: true),
+                log: msg => { }, onProgress: (c, s, f, t, b) => { }, ct: srvCts.Token, backupConfig: null, enableAutoTurbo: false);
+            Assert.Equal(1, followUpRes.Completed);
+            Assert.Equal(0, followUpRes.Failed);
+            Assert.Equal(expectedV3Sha, Sha256FileHex(Path.Combine(serverRoot, followUpRel.Replace('/', Path.DirectorySeparatorChar))));
             await engine.DisconnectAsync();
         }
         finally
@@ -7130,7 +7144,8 @@ public sealed class AutoRecovery2Tests
             loaded, BuildMockOps(fs), msg => { }, CancellationToken.None,
             new AutoRecovery2Options(Mode: AutoRecoveryMode.Standard, InitialReverifyDelayMs: 1));
         Assert.True(recovered);
-        Assert.False(fs.ContainsKey("/site/.killed.php.0001.ftpdxold"));
+        // v2.3.19 (P1-01): Under default AutoByProtocol on non-atomic FTP, ReuploadLinked OLD is safely retained & recorded!
+        Assert.True(fs.ContainsKey("/site/.killed.php.0001.ftpdxold"));
         Assert.Empty(UploadRecoveryJournal.LoadForResourceStrict(resKey));
 
         string compFile = Path.Combine(presDir, "preservation_completion.json");
@@ -7139,6 +7154,7 @@ public sealed class AutoRecovery2Tests
         Assert.Equal(PreservationFinalOutcome.Completed, compRec!.Outcome);
         Assert.Equal("real-kill-prior-01", compRec.PriorPreservedEntryId);
         Assert.Equal("real-kill-new-02", compRec.LinkedUploadJournalId);
+        Assert.Contains("/site/.killed.php.0001.ftpdxold", compRec.RetainedServerAuxiliaryPaths!);
     }
 
     [Fact]
@@ -8314,7 +8330,8 @@ public sealed class AutoRecovery2Tests
             var ex = await Assert.ThrowsAsync<NonRetryableTransferException>(() =>
                 FtpTransferEngine.ExecuteSafeUploadCoreAsync(
                     conn, "sess-p102-1", localSrc, "/site/a.php", newUpload.Length, ops, null, msg => { }, CancellationToken.None,
-                    preservedHandover: handover));
+                    preservedHandover: handover,
+                    preservedAuxCleanupPolicy: PreservedAuxCleanupPolicy.VerifiedCleanupForManagedAux));
             Assert.Equal(SafeUploadOutcome.RecoveryRequired, ex.Outcome);
             Assert.False(deleteOldCalled);
             var kept = UploadRecoveryJournal.LoadForResourceStrict(resKey).Single(x => x.RemotePath == "/site/a.php");
@@ -8420,7 +8437,8 @@ public sealed class AutoRecovery2Tests
                 ProbeRemoteFileSha256WithStatusAsync = (p, ct) => Task.FromResult<(string?, RemoteMetadataProbeStatus)>((alteredSha, RemoteMetadataProbeStatus.Succeeded))
             };
             bool res = await FtpTransferEngine.RecoverSinglePendingUploadCoreV2Async(
-                entry, ops, msg => { }, CancellationToken.None, new AutoRecovery2Options(Mode: AutoRecoveryMode.Standard, InitialReverifyDelayMs: 1));
+                entry, ops, msg => { }, CancellationToken.None, new AutoRecovery2Options(Mode: AutoRecoveryMode.Standard, InitialReverifyDelayMs: 1),
+                preservedAuxCleanupPolicy: PreservedAuxCleanupPolicy.VerifiedCleanupForManagedAux);
             Assert.False(res);
             Assert.False(delCalled);
             Assert.Equal(ManualReviewReasonCode.ThirdPartyConcurrentModification, entry.ManualReviewReasonCode);
@@ -8597,6 +8615,317 @@ public sealed class AutoRecovery2Tests
         {
             FtpTransferEngine.RecoveryPreservationDirectoryOverride = prevPres;
         }
+    }
+
+    [Fact]
+    public async Task V2319_P1_01_NewOldInPreservedUpload_DefaultRetainsWithoutDelete_AndVerifiedCleanupBlocksUnsupportedOrMissingShaCallback()
+    {
+        using var scope = UseIsolatedJournal(out string tempBase);
+        var conn = new FtpConnectionInfo("v2319.p101", 21, "u", "p", EncryptionOption.PlainFtp);
+        string resKey = FtpTransferEngine.BuildResourceKey(conn);
+
+        // Case 1: Default AutoByProtocol on preserved re-upload RETAINS newly created OLD on server (never calls DeleteOld) & records it in preservation_completion.json!
+        {
+            string presDir = Path.Combine(tempBase, "pres_new_old_retain");
+            Directory.CreateDirectory(Path.Combine(presDir, "files"));
+            byte[] origMain = Encoding.UTF8.GetBytes("ORIG_MAIN_RETAIN_NEW_OLD_001");
+            byte[] newUpload = Encoding.UTF8.GetBytes("NEW_UPLOAD_RETAIN_NEW_OLD_002");
+            File.WriteAllBytes(Path.Combine(presDir, "files", "01_MAIN_r.php"), origMain);
+            string origSha = Convert.ToHexString(SHA256.HashData(origMain)).ToLowerInvariant();
+            string localSrc = Path.Combine(tempBase, "new_r.php");
+            File.WriteAllBytes(localSrc, newUpload);
+
+            var prior = new UploadJournalEntry
+            {
+                Id = "v2319-p101-prior1", ResourceKey = resKey, SiteKey = FtpTransferEngine.BuildSiteKey(conn),
+                Host = conn.Host, Port = conn.Port, User = conn.User,
+                RemotePath = "/site/r.php", OriginalSize = origMain.Length, ExpectedNewSize = newUpload.Length,
+                State = UploadJournalState.ManualReviewRequired, PreservationPhase = PreservationTransactionPhase.ReuploadPending,
+                PreservationDirectory = presDir, LocalBackupRequirement = LocalBackupRequirement.NotRequired
+            };
+            var (mp, ms) = WriteValidPreservationManifestV3(presDir, resKey, prior, new List<PreservedCandidateRecord>
+            {
+                new("MAIN", "/site/r.php", origMain.Length, origSha, "files/01_MAIN_r.php")
+            });
+            prior.PreservationManifestPath = mp;
+            prior.PreservationManifestSha256 = ms;
+            UploadRecoveryJournal.RegisterNewStrict(prior);
+
+            var fs = new ConcurrentDictionary<string, long>(StringComparer.Ordinal) { ["/site/r.php"] = origMain.Length };
+            bool deleteOldCalled = false;
+            string? stagedOldPath = null;
+            var ops = new FtpTransferEngine.SafeUploadRemoteOps
+            {
+                PreferTwoStageOverwriteStaging = true,
+                GetInitialOriginalSizeAsync = (r, ct) => Task.FromResult((long)origMain.Length),
+                UploadTempAsync = (l, tmp, ct) => { fs[tmp] = newUpload.Length; return Task.FromResult(FtpStatus.Success); },
+                VerifyUploadedTempSizeAsync = (d, tmp, ct) => Task.FromResult((long)newUpload.Length),
+                RenameAsync = (s, d, ct) =>
+                {
+                    if (s == "/site/r.php") stagedOldPath = d;
+                    if (fs.TryRemove(s, out var sz)) fs[d] = sz;
+                    return Task.CompletedTask;
+                },
+                VerifyDirectSwapOutcomeAsync = (t, r, e) => Task.FromResult((false, true)),
+                EnsureConnectedAsync = ct => Task.CompletedTask,
+                CheckMainExistsAsync = (r, ct) => Task.FromResult(fs.ContainsKey(r) ? RemoteFileExistence.Exists : RemoteFileExistence.NotFound),
+                GetVerifiedRemoteSizeAsync = (r, ct) => Task.FromResult(fs.TryGetValue(r, out var sz) ? sz : -1L),
+                VerifyPublishedMainSizeAsync = (r, ct) => Task.FromResult((long)newUpload.Length),
+                ConfirmOldStagedAsync = (r, o) => Task.FromResult(OldStageConfirmation.ConfirmedStaged),
+                DeleteOldAndVerifyGoneAsync = (o, ct) => { deleteOldCalled = true; fs.TryRemove(o, out _); return Task.FromResult(true); },
+                TryRollbackOldAsync = (o, r, orig) => Task.FromResult(RollbackOutcome.Restored),
+                IsMainConfirmedPresentAsync = r => Task.FromResult(fs.ContainsKey(r)),
+                TryDeleteTempWithReconnectAsync = tmp => Task.FromResult(true),
+                ResolveRemoteFileSha256ForPreservationAsync = (t, ct) => Task.FromResult<(string?, RemoteMetadataProbeStatus)>((origSha, RemoteMetadataProbeStatus.Succeeded))
+            };
+
+            var handover = new FtpTransferEngine.PreservedReuploadHandoverToken(prior.Id, presDir, mp, ms);
+            var outcome = await FtpTransferEngine.ExecuteSafeUploadCoreAsync(
+                conn, "sess-v2319-1", localSrc, "/site/r.php", newUpload.Length, ops, null, msg => { }, CancellationToken.None,
+                preservedHandover: handover);
+            Assert.Equal(SafeUploadOutcome.Completed, outcome);
+            Assert.False(deleteOldCalled); // Non-atomic FTP MUST NOT auto-delete new OLD!
+            Assert.NotNull(stagedOldPath);
+            Assert.True(fs.ContainsKey(stagedOldPath!));
+            Assert.Empty(UploadRecoveryJournal.LoadForResourceStrict(resKey));
+
+            var comp = JsonSerializer.Deserialize<PreservationCompletionRecord>(File.ReadAllText(Path.Combine(presDir, "preservation_completion.json"), Encoding.UTF8), JournalTestJsonOpts);
+            Assert.NotNull(comp);
+            Assert.Contains(stagedOldPath!, comp!.RetainedServerAuxiliaryPaths!);
+            Assert.Equal(FtpTransferEngine.BuildSiteKey(conn), comp.SiteKey);
+        }
+
+        // Case 2: Even under explicit VerifiedCleanupForManagedAux, Unsupported SHA-256 or missing SHA callback NEVER permits deleting OLD!
+        {
+            string presDir = Path.Combine(tempBase, "pres_unsup_block");
+            Directory.CreateDirectory(Path.Combine(presDir, "files"));
+            byte[] origMain = Encoding.UTF8.GetBytes("ORIG_MAIN_UNSUP_SHA_001");
+            File.WriteAllBytes(Path.Combine(presDir, "files", "01_MAIN_u.php"), origMain);
+            string origSha = Convert.ToHexString(SHA256.HashData(origMain)).ToLowerInvariant();
+
+            var entry = new UploadJournalEntry
+            {
+                Id = "v2319-p101-unsup", PriorPreservedEntryId = "prior-u-1",
+                ResourceKey = resKey, Host = conn.Host, Port = conn.Port, User = conn.User,
+                RemotePath = "/site/u.php", OldRemotePath = "/site/.u.php.0001.ftpdxold",
+                OriginalSize = origMain.Length, ExpectedNewSize = 200,
+                State = UploadJournalState.OldCleanupPending, PreservationPhase = PreservationTransactionPhase.ReuploadLinked,
+                PreservationDirectory = presDir, LocalBackupRequirement = LocalBackupRequirement.NotRequired
+            };
+            var (mp, ms) = WriteValidPreservationManifestV3(presDir, resKey, entry, new List<PreservedCandidateRecord>
+            {
+                new("MAIN", "/site/u.php", origMain.Length, origSha, "files/01_MAIN_u.php")
+            });
+            entry.PreservationManifestPath = mp;
+            entry.LinkedPriorPreservationManifestPath = mp;
+            entry.PreservationManifestSha256 = ms;
+            UploadRecoveryJournal.RegisterNewStrict(entry);
+            UploadRecoveryJournal.UnmarkActiveInProcess(entry.Id);
+
+            var fs = new ConcurrentDictionary<string, long>(StringComparer.Ordinal) { [entry.RemotePath] = 200, [entry.OldRemotePath] = origMain.Length };
+            bool delCalled = false;
+            var ops = new FtpTransferEngine.AutoRecoveryRemoteOps
+            {
+                CheckExistsThreeStateAsync = (p, i, ct) => Task.FromResult(fs.ContainsKey(p) ? RemoteFileExistence.Exists : RemoteFileExistence.NotFound),
+                GetVerifiedRemoteSizeAsync = (p, ct) => Task.FromResult(fs.TryGetValue(p, out var sz) ? sz : -1L),
+                DeleteFileAsync = (p, ct) => { delCalled = true; return Task.CompletedTask; },
+                RenameAsync = (s, d, ct) => Task.CompletedTask,
+                EnsureRemoteFileDeletedStrictAsync = (p, d, i, ct) => { delCalled = true; return Task.CompletedTask; },
+                ProbeRemoteFileSha256WithStatusAsync = (p, ct) => Task.FromResult<(string?, RemoteMetadataProbeStatus)>((null, RemoteMetadataProbeStatus.Unsupported))
+            };
+            bool ok = await FtpTransferEngine.RecoverSinglePendingUploadCoreV2Async(
+                entry, ops, msg => { }, CancellationToken.None,
+                new AutoRecovery2Options(Mode: AutoRecoveryMode.Standard, InitialReverifyDelayMs: 1),
+                preservedAuxCleanupPolicy: PreservedAuxCleanupPolicy.VerifiedCleanupForManagedAux);
+            Assert.False(ok);
+            Assert.False(delCalled);
+            Assert.Equal(ManualReviewReasonCode.AmbiguousServerState, entry.ManualReviewReasonCode);
+        }
+    }
+
+    [Fact]
+    public async Task V2319_P2_01_And_P2_02_ZeroPendingOpensPreservedHistory_SeparatesSameHostAccountsAndS3WebDav_AndOutputsAllOver50Records()
+    {
+        using var scope = UseIsolatedJournal(out string tempBase);
+        string presRoot = Path.Combine(tempBase, "pres_scope_55");
+        string? prevPres = FtpTransferEngine.RecoveryPreservationDirectoryOverride;
+        FtpTransferEngine.RecoveryPreservationDirectoryOverride = presRoot;
+        try
+        {
+            var acctA = new FtpConnectionInfo("plesk.shared.jp", 21, "site_alpha", "p", EncryptionOption.PlainFtp);
+            var acctB = new FtpConnectionInfo("plesk.shared.jp", 21, "site_beta", "p", EncryptionOption.PlainFtp);
+            var s3BucketA = new FtpConnectionInfo("s3.ap-northeast-1.amazonaws.com", 443, "AKIA1", "s", EncryptionOption.AmazonS3, S3Bucket: "bucket-alpha", S3Region: "ap-northeast-1");
+            var s3BucketB = new FtpConnectionInfo("s3.ap-northeast-1.amazonaws.com", 443, "AKIA1", "s", EncryptionOption.AmazonS3, S3Bucket: "bucket-beta", S3Region: "ap-northeast-1");
+
+            // Write 55 retained history records for site_alpha + 2 for site_beta (SAME host!) + 1 each for S3 buckets A & B!
+            for (int i = 0; i < 55; i++)
+            {
+                string d = Path.Combine(presRoot, "plesk.shared.jp", $"alpha_{i:D3}");
+                Directory.CreateDirectory(d);
+                var rec = new PreservationCompletionRecord(
+                    2, $"2026-12-20T00:{i:D2}:00Z", $"pa-{i:D3}", $"ua-{i:D3}", $"/httpdocs/f_{i:D3}.php",
+                    Path.Combine(d, "preservation_manifest.json"), "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    PreservationTransactionPhase.Completed, PreservationFinalOutcome.Completed, "alpha",
+                    new List<string> { $"/httpdocs/.f_{i:D3}.php.0001.ftpdxold" },
+                    ResourceKey: FtpTransferEngine.BuildResourceKey(acctA),
+                    SiteKey: FtpTransferEngine.BuildSiteKey(acctA));
+                File.WriteAllText(Path.Combine(d, "preservation_completion.json"), JsonSerializer.Serialize(rec, JournalTestJsonOpts), new UTF8Encoding(false));
+            }
+            for (int i = 0; i < 2; i++)
+            {
+                string d = Path.Combine(presRoot, "plesk.shared.jp", $"beta_{i:D3}");
+                Directory.CreateDirectory(d);
+                var rec = new PreservationCompletionRecord(
+                    2, $"2026-12-20T01:{i:D2}:00Z", $"pb-{i:D3}", $"ub-{i:D3}", $"/httpdocs/beta_{i:D3}.php",
+                    Path.Combine(d, "preservation_manifest.json"), "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    PreservationTransactionPhase.Completed, PreservationFinalOutcome.Completed, "beta",
+                    new List<string> { $"/httpdocs/.beta_{i:D3}.php.0001.ftpdxold" },
+                    ResourceKey: FtpTransferEngine.BuildResourceKey(acctB),
+                    SiteKey: FtpTransferEngine.BuildSiteKey(acctB));
+                File.WriteAllText(Path.Combine(d, "preservation_completion.json"), JsonSerializer.Serialize(rec, JournalTestJsonOpts), new UTF8Encoding(false));
+            }
+            foreach (var (ci, tag, bpath) in new[] { (s3BucketA, "s3a", "/bucket-alpha/cfg.json"), (s3BucketB, "s3b", "/bucket-beta/cfg.json") })
+            {
+                string d = Path.Combine(presRoot, "s3.ap-northeast-1.amazonaws.com", tag);
+                Directory.CreateDirectory(d);
+                var rec = new PreservationCompletionRecord(
+                    2, "2026-12-20T02:00:00Z", $"p-{tag}", $"u-{tag}", bpath,
+                    Path.Combine(d, "preservation_manifest.json"), "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+                    PreservationTransactionPhase.Completed, PreservationFinalOutcome.Completed, tag,
+                    new List<string> { bpath + ".0001.ftpdxold" },
+                    ResourceKey: FtpTransferEngine.BuildResourceKey(ci),
+                    SiteKey: FtpTransferEngine.BuildSiteKey(ci));
+                File.WriteAllText(Path.Combine(d, "preservation_completion.json"), JsonSerializer.Serialize(rec, JournalTestJsonOpts), new UTF8Encoding(false));
+            }
+
+            // 1) Same host different FTP accounts MUST NOT mix!
+            var alphaRecs = FtpTransferEngine.LoadRetainedPreservationRecords(acctA);
+            var betaRecs = FtpTransferEngine.LoadRetainedPreservationRecords(acctB);
+            Assert.Equal(55, alphaRecs.Count);
+            Assert.Equal(2, betaRecs.Count);
+            Assert.DoesNotContain(alphaRecs, r => r.RemotePath.Contains("beta_"));
+            Assert.DoesNotContain(betaRecs, r => r.RemotePath.Contains("f_0"));
+
+            // 2) Same S3 endpoint & credentials with different buckets MUST NOT mix!
+            var s3ARecs = FtpTransferEngine.LoadRetainedPreservationRecords(s3BucketA);
+            var s3BRecs = FtpTransferEngine.LoadRetainedPreservationRecords(s3BucketB);
+            Assert.Single(s3ARecs);
+            Assert.Single(s3BRecs);
+            Assert.Contains("bucket-alpha", s3ARecs[0].RemotePath);
+            Assert.Contains("bucket-beta", s3BRecs[0].RemotePath);
+
+            // 3) Pending == 0 with retained history > 0 MUST allow opening dialog AND output ALL 55+ records in AI diagnostic report (no Take(50) truncation)!
+            await using var engine = new FtpTransferEngine();
+            Assert.True(engine.CanOpenRecoveryOrPreservationDialog(Array.Empty<UploadJournalEntry>(), out var allRetained));
+            Assert.Equal(59, allRetained.Count);
+            string diag = engine.BuildAiRecoveryDiagnosticReport(Array.Empty<UploadJournalEntry>());
+            Assert.Contains("履歴記録・現在のサーバー実在未確認", diag);
+            Assert.Contains("/httpdocs/.f_000.php.0001.ftpdxold", diag);
+            Assert.Contains("/httpdocs/.f_054.php.0001.ftpdxold", diag); // 55th record MUST NOT be truncated!
+        }
+        finally
+        {
+            FtpTransferEngine.RecoveryPreservationDirectoryOverride = prevPres;
+        }
+    }
+
+    [Fact]
+    public void V2319_P2_03_RemoveStrictCompletionGuard_RejectsMissingOutcome_InvalidSchemaVersion_AndMissingRetainedAuxiliaryPaths()
+    {
+        using var scope = UseIsolatedJournal(out string tempBase);
+        const string resKey = "v2319.p203|21|user";
+        string presDir = Path.Combine(tempBase, "pres_p203_strict");
+        Directory.CreateDirectory(presDir);
+        string manPath = Path.Combine(presDir, "preservation_manifest.json");
+        string compPath = Path.Combine(presDir, "preservation_completion.json");
+        const string validManSha = "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd";
+
+        var entry = new UploadJournalEntry
+        {
+            Id = "upload-p203-2",
+            PriorPreservedEntryId = "prior-p203-1",
+            ResourceKey = resKey,
+            Host = "v2319.p203",
+            Port = 21,
+            User = "user",
+            RemotePath = "/site/app.php",
+            State = UploadJournalState.Swapped,
+            PreservationPhase = PreservationTransactionPhase.ReuploadLinked,
+            PreservationDirectory = presDir,
+            PreservationManifestPath = manPath,
+            LinkedPriorPreservationManifestPath = manPath,
+            PreservationManifestSha256 = validManSha,
+            LocalBackupRequirement = LocalBackupRequirement.NotRequired,
+            RetainedServerAuxiliaryPaths = new List<string> { "/site/.app.php.0001.ftpdxold" }
+        };
+        UploadRecoveryJournal.RegisterNewStrict(entry);
+
+        // 1) Outcome property omitted from JSON (would previously default to Completed!) -> MUST reject!
+        string missingOutcomeJson = JsonSerializer.Serialize(new
+        {
+            SchemaVersion = 2,
+            CompletedAtUtc = "2026-12-20T00:00:00Z",
+            PriorPreservedEntryId = "prior-p203-1",
+            LinkedUploadJournalId = "upload-p203-2",
+            RemotePath = "/site/app.php",
+            ManifestPath = manPath,
+            ManifestContentSha256 = validManSha,
+            FinalPhase = "Completed",
+            RetainedServerAuxiliaryPaths = new[] { "/site/.app.php.0001.ftpdxold" }
+        }, JournalTestJsonOpts);
+        File.WriteAllText(compPath, missingOutcomeJson, new UTF8Encoding(false));
+        Assert.Throws<NonRetryableTransferException>(() => UploadRecoveryJournal.RemoveStrict(entry.Id));
+
+        // 2) Invalid SchemaVersion (99) -> MUST reject!
+        string badSchemaJson = JsonSerializer.Serialize(new
+        {
+            SchemaVersion = 99,
+            CompletedAtUtc = "2026-12-20T00:00:00Z",
+            PriorPreservedEntryId = "prior-p203-1",
+            LinkedUploadJournalId = "upload-p203-2",
+            RemotePath = "/site/app.php",
+            ManifestPath = manPath,
+            ManifestContentSha256 = validManSha,
+            FinalPhase = "Completed",
+            Outcome = "Completed",
+            RetainedServerAuxiliaryPaths = new[] { "/site/.app.php.0001.ftpdxold" }
+        }, JournalTestJsonOpts);
+        File.WriteAllText(compPath, badSchemaJson, new UTF8Encoding(false));
+        Assert.Throws<NonRetryableTransferException>(() => UploadRecoveryJournal.RemoveStrict(entry.Id));
+
+        // 3) RetainedServerAuxiliaryPaths omitted/missing while journal has retained path -> MUST reject!
+        string missingRetainedJson = JsonSerializer.Serialize(new
+        {
+            SchemaVersion = 2,
+            CompletedAtUtc = "2026-12-20T00:00:00Z",
+            PriorPreservedEntryId = "prior-p203-1",
+            LinkedUploadJournalId = "upload-p203-2",
+            RemotePath = "/site/app.php",
+            ManifestPath = manPath,
+            ManifestContentSha256 = validManSha,
+            FinalPhase = "Completed",
+            Outcome = "Completed"
+        }, JournalTestJsonOpts);
+        File.WriteAllText(compPath, missingRetainedJson, new UTF8Encoding(false));
+        Assert.Throws<NonRetryableTransferException>(() => UploadRecoveryJournal.RemoveStrict(entry.Id));
+
+        // 4) Complete valid JSON with Outcome, SchemaVersion=2, AND matching RetainedServerAuxiliaryPaths -> passes!
+        string validJson = JsonSerializer.Serialize(new
+        {
+            SchemaVersion = 2,
+            CompletedAtUtc = "2026-12-20T00:00:00Z",
+            PriorPreservedEntryId = "prior-p203-1",
+            LinkedUploadJournalId = "upload-p203-2",
+            RemotePath = "/site/app.php",
+            ManifestPath = manPath,
+            ManifestContentSha256 = validManSha,
+            FinalPhase = "Completed",
+            Outcome = "Completed",
+            RetainedServerAuxiliaryPaths = new[] { "/site/.app.php.0001.ftpdxold" }
+        }, JournalTestJsonOpts);
+        File.WriteAllText(compPath, validJson, new UTF8Encoding(false));
+        UploadRecoveryJournal.RemoveStrict(entry.Id);
+        Assert.Empty(UploadRecoveryJournal.LoadForResourceStrict(resKey));
     }
 
     private static FtpTransferEngine.AutoRecoveryRemoteOps BuildMockOps(ConcurrentDictionary<string, long> fs) => new()

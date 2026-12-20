@@ -2275,10 +2275,51 @@ internal static class UploadRecoveryJournal
                 failureReason = "終了履歴ファイルが空です";
                 return false;
             }
+            // v2.3.19 (P2-03): 必須 JSON プロパティの明示的な実在・型・SchemaVersion を生 JSON から先に検証し、
+            // Outcome 欠落時のデフォルト値 (Completed) 通過や SchemaVersion 不正を構造的に遮断する。
+            using (var jdoc = JsonDocument.Parse(raw))
+            {
+                var rootEl = jdoc.RootElement;
+                if (rootEl.ValueKind != JsonValueKind.Object)
+                {
+                    failureReason = "終了履歴 JSON のルートがオブジェクトではありません";
+                    return false;
+                }
+                if (!rootEl.TryGetProperty("SchemaVersion", out var svEl) || svEl.ValueKind != JsonValueKind.Number || !svEl.TryGetInt32(out int sv) || sv is < 1 or > 2)
+                {
+                    failureReason = "終了履歴の SchemaVersion が欠落または未対応です";
+                    return false;
+                }
+                if (!rootEl.TryGetProperty("FinalPhase", out var fpEl) || fpEl.ValueKind is not (JsonValueKind.String or JsonValueKind.Number))
+                {
+                    failureReason = "終了履歴に FinalPhase が存在しません";
+                    return false;
+                }
+                if (sv >= 2 && (!rootEl.TryGetProperty("Outcome", out var outEl) || outEl.ValueKind is not (JsonValueKind.String or JsonValueKind.Number)))
+                {
+                    failureReason = "終了履歴に Outcome が存在しません";
+                    return false;
+                }
+                if (!rootEl.TryGetProperty("PriorPreservedEntryId", out var pIdEl) || pIdEl.ValueKind != JsonValueKind.String || string.IsNullOrWhiteSpace(pIdEl.GetString()) ||
+                    !rootEl.TryGetProperty("LinkedUploadJournalId", out var lIdEl) || lIdEl.ValueKind != JsonValueKind.String || string.IsNullOrWhiteSpace(lIdEl.GetString()) ||
+                    !rootEl.TryGetProperty("RemotePath", out var rpEl) || rpEl.ValueKind != JsonValueKind.String || string.IsNullOrWhiteSpace(rpEl.GetString()) ||
+                    !rootEl.TryGetProperty("ManifestPath", out var mpEl) || mpEl.ValueKind != JsonValueKind.String || string.IsNullOrWhiteSpace(mpEl.GetString()) ||
+                    !rootEl.TryGetProperty("ManifestContentSha256", out var msEl) || msEl.ValueKind != JsonValueKind.String)
+                {
+                    failureReason = "終了履歴の必須プロパティが欠落または不正です";
+                    return false;
+                }
+            }
+
             var rec = JsonSerializer.Deserialize<PreservationCompletionRecord>(raw, PreservationCompletionReadOpts);
             if (rec == null)
             {
                 failureReason = "終了履歴 JSON を解析できません";
+                return false;
+            }
+            if (rec.SchemaVersion is < 1 or > 2)
+            {
+                failureReason = $"終了履歴の SchemaVersion が未対応です ({rec.SchemaVersion})";
                 return false;
             }
             if (!Enum.IsDefined(typeof(PreservationTransactionPhase), rec.FinalPhase) ||
@@ -2324,6 +2365,19 @@ internal static class UploadRecoveryJournal
             {
                 failureReason = "マニフェストパスが不一致です";
                 return false;
+            }
+            // v2.3.19 (P2-03): ジャーナルに記録されている保持済み補助候補パスが終了履歴から欠落していないか厳密照合
+            if (target.RetainedServerAuxiliaryPaths is { Count: > 0 })
+            {
+                var recordedRetained = rec.RetainedServerAuxiliaryPaths != null
+                    ? new HashSet<string>(rec.RetainedServerAuxiliaryPaths, StringComparer.Ordinal)
+                    : null;
+                if (recordedRetained == null ||
+                    target.RetainedServerAuxiliaryPaths.Any(p => !string.IsNullOrWhiteSpace(p) && !recordedRetained.Contains(p)))
+                {
+                    failureReason = "ジャーナルに記録された保持済み補助候補パス (RetainedServerAuxiliaryPaths) が終了履歴に不足しています";
+                    return false;
+                }
             }
             return true;
         }

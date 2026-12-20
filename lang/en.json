@@ -721,6 +721,18 @@
     "recovery.batch_auto_done": "Batch auto-recovery completed.\n- Auto-resolved: {0:N0} (prior manual-review rescued: {1:N0})\n- Pending re-verify: {2:N0}\n- Manual review required: {3:N0}",
     "recovery.ai_diag_copied": "Copied AI recovery diagnostic report ({0:N0} entries) to clipboard.",
     "recovery.preservation_confirm_title": "Confirm Recovery-Dedicated Preservation Re-Upload",
-    "recovery.preservation_confirm_body": "This upload includes up to {0:N0} prior pending recovery entries.\nFor entries without comparable expected SHA-256 hashes, durably preserve all live server candidates (MAIN / OLD / TEMP) with SHA-256 verification into the dedicated PC recovery preservation folder before proceeding with authorized overwrite?\n\n- Preservation folder: {1}\n- Regular auto-backup setting: {2}\n\n(Shown once per batch; confirmed third-party changes, missing-original suspects, and directory conflicts remain strictly protected.)"
+    "recovery.preservation_confirm_body": "This upload includes up to {0:N0} prior pending recovery entries.\nFor entries without comparable expected SHA-256 hashes, durably preserve all live server candidates (MAIN / OLD / TEMP) with SHA-256 verification into the dedicated PC recovery preservation folder before proceeding with authorized overwrite?\n\n- Preservation folder: {1}\n- Regular auto-backup setting: {2}\n\n(Shown once per batch; confirmed third-party changes, missing-original suspects, and directory conflicts remain strictly protected.)",
+    "recovery.tab_pending": "Pending Recovery ({0})",
+    "recovery.tab_retained": "Preserved History ({0})",
+    "recovery.retained_desc": "History of server auxiliary candidates safely retained to avoid non-atomic deletion (recorded history; current server existence is not live-verified). Check the PC preservation folder and manually tidy unnecessary files in public web folders.",
+    "recovery.retained_col_aux": "Retained Server Candidate (Recorded)",
+    "recovery.retained_col_target": "Original Target",
+    "recovery.retained_col_warning": "Web Exposure",
+    "recovery.retained_col_time": "Completed (UTC)",
+    "recovery.retained_col_manifest": "PC Preservation Path",
+    "recovery.btn_open_preserved_dir": "Open PC Preservation Folder",
+    "recovery.retained_web_warn": "Review (Web-Sensitive)",
+    "recovery.retained_web_normal": "Normal",
+    "recovery.ai_diag_copied_with_retained": "Copied AI diagnostic report ({0:N0} pending entries, {1:N0} preserved history records) to clipboard."
   }
 }

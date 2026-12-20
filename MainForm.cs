@@ -1,4 +1,4 @@
-﻿﻿﻿﻿using System;
+﻿using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -15,7 +15,7 @@ namespace FTPDX;
 
 public class MainForm : Form
 {
-    private const string AppVersion = "v2.3.18";
+    private const string AppVersion = "v2.3.19";
 
     private readonly FtpTransferEngine _engine = new();
     private CancellationTokenSource? _transferCts;
@@ -6173,7 +6173,7 @@ public class MainForm : Form
             return;
         }
 
-        if (entries.Count == 0)
+        if (!_engine.CanOpenRecoveryOrPreservationDialog(entries, out var initialRetainedHistory))
         {
             MessageBox.Show(this, T("recovery.none"), T("recovery.title"), MessageBoxButtons.OK, MessageBoxIcon.Information);
             return;
@@ -6276,7 +6276,7 @@ public class MainForm : Form
         var btnClose = CreateButton(T("common.close"), padH: 12);
         btnClose.Click += (_, _) => form.Close();
 
-        // v2.3.18: 従来の 7 個の個別操作ボタンは「詳細・個別操作 ▾」ドロップダウンへ集約し、迷わず操作できる 5 ボタン構成へ刷新
+        // v2.3.19: 従来の 7 個の個別操作ボタンは「詳細・個別操作 ▾」ドロップダウンへ集約し、迷わず操作できる 5 ボタン構成へ刷新
         var btnInspect = new ToolStripMenuItem(T("recovery.btn_inspect"));
         var btnDownloadCand = new ToolStripMenuItem(T("recovery.btn_download_cand"));
         var btnRestoreSelected = new ToolStripMenuItem(T("recovery.btn_restore_selected"));
@@ -6306,6 +6306,7 @@ public class MainForm : Form
         });
 
         var batchLiveStatuses = new Dictionary<string, FtpTransferEngine.RecoveryRemoteStatus>(StringComparer.Ordinal);
+        var currentRetainedHistory = new List<PreservationCompletionRecord>(initialRetainedHistory);
         FtpTransferEngine.RecoveryRemoteStatus? currentLiveStatus = null;
         bool dialogBusy = false;
 
@@ -6363,7 +6364,7 @@ public class MainForm : Form
             btnAutoRecoverAll.Enabled = !roMode && !dialogBusy && lv.Items.Count > 0;
             btnInspectAll.Enabled = !dialogBusy && lv.Items.Count > 0;
             btnAdvancedMenu.Enabled = !dialogBusy && hasSel;
-            btnCopyAiDiag.Enabled = !dialogBusy && lv.Items.Count > 0;
+            btnCopyAiDiag.Enabled = !dialogBusy && (lv.Items.Count > 0 || currentRetainedHistory.Count > 0);
             btnClose.Enabled = !dialogBusy;
 
             ThemeManager.StyleButton(btnAutoRecoverAll, _theme, _theme.AccentPrimary);
@@ -6421,7 +6422,7 @@ public class MainForm : Form
                 ? $"[最新サーバー状態] MAIN={liveSt.MainExistence}, OLD={liveSt.OldExistence}, TEMP={liveSt.TempExistence}, CUR={liveSt.StagedCurrentExistence}"
                 : (!string.IsNullOrWhiteSpace(e.LastVerifiedServerSummary) ? $"[最終確認状態] {e.LastVerifiedServerSummary}" : T("recovery.inspect_hint"));
             string blockLine = !string.IsNullOrWhiteSpace(e.ManualReviewBlockingReason) ? e.ManualReviewBlockingReason : e.Note;
-            var retainedRecs = FtpTransferEngine.LoadRetainedPreservationRecords(_engine.ActiveConnectionInfo?.Host);
+            var retainedRecs = _engine.GetRetainedPreservationRecordsForActiveConnection();
             int retainedPathCnt = retainedRecs.Sum(r => r.RetainedServerAuxiliaryPaths?.Count ?? 0);
             int webSensCnt = retainedRecs.Sum(r => r.RetainedServerAuxiliaryPaths?.Count(FtpTransferEngine.IsWebSensitiveAuxiliaryPath) ?? 0);
             string retainedBanner = retainedPathCnt > 0
@@ -6433,6 +6434,7 @@ public class MainForm : Form
                              $"保留理由   : {blockLine}{retainedBanner}";
         }
 
+        Action? refreshRetainedHistoryUi = null;
         void PopulateEntriesToList(IReadOnlyList<UploadJournalEntry> latest, bool preserveBatchStatuses = false)
         {
             if (!preserveBatchStatuses) batchLiveStatuses.Clear();
@@ -6452,6 +6454,7 @@ public class MainForm : Form
             }
             if (lv.Items.Count > 0) lv.Items[0].Selected = true;
             else txtDetail.Text = T("recovery.none");
+            refreshRetainedHistoryUi?.Invoke();
             SyncRecoveryActionButtons();
         }
 
@@ -6582,16 +6585,20 @@ public class MainForm : Form
             }
         };
 
-        // AI診断ログをコピー
+        // AI診断ログをコピー（復旧保留 0 件でも保全済み履歴があればコピー可能）
         btnCopyAiDiag.Click += (_, _) =>
         {
             var curEntries = lv.Items.Cast<ListViewItem>().Select(x => x.Tag as UploadJournalEntry).Where(x => x != null).Cast<UploadJournalEntry>().ToList();
-            if (curEntries.Count == 0) return;
+            currentRetainedHistory = _engine.GetRetainedPreservationRecordsForActiveConnection();
+            if (curEntries.Count == 0 && currentRetainedHistory.Count == 0) return;
             string report = _engine.BuildAiRecoveryDiagnosticReport(curEntries, batchLiveStatuses);
             try
             {
                 Clipboard.SetText(report);
-                MessageBox.Show(form, T("recovery.ai_diag_copied", curEntries.Count), T("recovery.title"), MessageBoxButtons.OK, MessageBoxIcon.Information);
+                string msg = currentRetainedHistory.Count > 0
+                    ? T("recovery.ai_diag_copied_with_retained", curEntries.Count, currentRetainedHistory.Count)
+                    : T("recovery.ai_diag_copied", curEntries.Count);
+                MessageBox.Show(form, msg, T("recovery.title"), MessageBoxButtons.OK, MessageBoxIcon.Information);
             }
             catch (Exception ex)
             {
@@ -6866,13 +6873,118 @@ public class MainForm : Form
             }
         };
 
-        form.Controls.Add(lv);
-        form.Controls.Add(lblCandTitle);
-        form.Controls.Add(lvCandidates);
-        form.Controls.Add(txtDetail);
+        var tabControl = new TabControl { Dock = DockStyle.Fill };
+        var tabPending = new TabPage(T("recovery.tab_pending", entries.Count))
+        {
+            BackColor = _theme.BgPanel,
+            ForeColor = _theme.TextPrimary,
+            Padding = new Padding(4)
+        };
+        tabPending.Controls.Add(lv);
+        tabPending.Controls.Add(lblCandTitle);
+        tabPending.Controls.Add(lvCandidates);
+        tabPending.Controls.Add(txtDetail);
+
+        var tabRetained = new TabPage(T("recovery.tab_retained", initialRetainedHistory.Count))
+        {
+            BackColor = _theme.BgPanel,
+            ForeColor = _theme.TextPrimary,
+            Padding = new Padding(6)
+        };
+        var lblRetainedDesc = new Label
+        {
+            Text = T("recovery.retained_desc"),
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            MaximumSize = new Size(860, 0),
+            ForeColor = _theme.TextSecondary,
+            Padding = new Padding(0, 0, 0, 6)
+        };
+        var lvRetained = new BufferedListView
+        {
+            View = View.Details,
+            FullRowSelect = true,
+            MultiSelect = false,
+            HideSelection = false,
+            Dock = DockStyle.Fill,
+            BackColor = _theme.BgList,
+            ForeColor = _theme.TextPrimary,
+            BorderStyle = BorderStyle.FixedSingle
+        };
+        lvRetained.Columns.Add(T("recovery.retained_col_aux"), 240);
+        lvRetained.Columns.Add(T("recovery.retained_col_target"), 170);
+        lvRetained.Columns.Add(T("recovery.retained_col_warning"), 135);
+        lvRetained.Columns.Add(T("recovery.retained_col_time"), 135);
+        lvRetained.Columns.Add(T("recovery.retained_col_manifest"), 200);
+
+        var retainedBar = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Bottom,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            FlowDirection = FlowDirection.LeftToRight,
+            Padding = new Padding(0, 6, 0, 0)
+        };
+        var btnOpenPreservedDir = CreateButton(T("recovery.btn_open_preserved_dir"), padH: 10);
+        ThemeManager.StyleButton(btnOpenPreservedDir, _theme);
+        btnOpenPreservedDir.Click += (_, _) =>
+        {
+            string? targetDir = null;
+            if (lvRetained.SelectedItems.Count > 0 && lvRetained.SelectedItems[0].Tag is string mp && !string.IsNullOrWhiteSpace(mp))
+            {
+                targetDir = Path.GetDirectoryName(mp);
+            }
+            if (string.IsNullOrWhiteSpace(targetDir) || !Directory.Exists(targetDir))
+            {
+                targetDir = FtpTransferEngine.GetRecoveryPreservationRootDirectory();
+            }
+            if (!string.IsNullOrWhiteSpace(targetDir) && Directory.Exists(targetDir))
+            {
+                try { Process.Start(new ProcessStartInfo("explorer.exe", $""{targetDir}"") { UseShellExecute = true }); }
+                catch (Exception ex) { MessageBox.Show(form, ex.Message, T("recovery.title"), MessageBoxButtons.OK, MessageBoxIcon.Error); }
+            }
+        };
+        retainedBar.Controls.Add(btnOpenPreservedDir);
+        tabRetained.Controls.Add(lvRetained);
+        tabRetained.Controls.Add(retainedBar);
+        tabRetained.Controls.Add(lblRetainedDesc);
+
+        tabControl.TabPages.Add(tabPending);
+        tabControl.TabPages.Add(tabRetained);
+
+        refreshRetainedHistoryUi = () =>
+        {
+            currentRetainedHistory = _engine.GetRetainedPreservationRecordsForActiveConnection();
+            lvRetained.Items.Clear();
+            int totalRetainedFiles = 0;
+            foreach (var hr in currentRetainedHistory)
+            {
+                if (hr.RetainedServerAuxiliaryPaths == null) continue;
+                foreach (string rp in hr.RetainedServerAuxiliaryPaths)
+                {
+                    totalRetainedFiles++;
+                    bool isWebSens = FtpTransferEngine.IsWebSensitiveAuxiliaryPath(rp);
+                    var rvi = new ListViewItem(rp) { Tag = hr.ManifestPath };
+                    rvi.SubItems.Add(hr.RemotePath);
+                    rvi.SubItems.Add(isWebSens ? T("recovery.retained_web_warn") : T("recovery.retained_web_normal"));
+                    rvi.SubItems.Add(hr.CompletedAtUtc);
+                    rvi.SubItems.Add(hr.ManifestPath);
+                    lvRetained.Items.Add(rvi);
+                }
+            }
+            tabPending.Text = T("recovery.tab_pending", lv.Items.Count);
+            tabRetained.Text = T("recovery.tab_retained", totalRetainedFiles);
+            btnOpenPreservedDir.Enabled = totalRetainedFiles > 0 || Directory.Exists(FtpTransferEngine.GetRecoveryPreservationRootDirectory());
+        };
+
+        form.Controls.Add(tabControl);
         form.Controls.Add(btnBar);
         form.Controls.Add(lblDesc);
         PopulateEntriesToList(entries);
+        if (entries.Count == 0 && currentRetainedHistory.Count > 0)
+        {
+            tabControl.SelectedTab = tabRetained;
+        }
         form.ShowDialog(this);
         await RefreshPendingRecoveryBadgeAsync();
     }

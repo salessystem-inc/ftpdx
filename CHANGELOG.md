@@ -1,3 +1,12 @@
+## [2.3.19] - 2026-12-20
+
+### Auto-Recovery 2.1 最終安全性・保全履歴管理完成（v2.3.18 レビュー指摘 全4件の完全修正・Schema 13 維持）
+- **P1-01（全候補保全後の新規 `OLD` への非原子的削除回避ポリシー統一適用）**: `ExecuteSafeUploadCoreAsync()`（通常実行）および `RecoverSinglePendingUploadCoreV2Async()`（次回接続時の自動復旧）の双方で、全候補保全から引き継いだ新規 `OLD` にも `ResolveEffectivePreservedAuxCleanupPolicy()` を統一適用。原子的条件付き削除を保証できない環境では自動削除せずサーバー上へ安全保持し `RetainedServerAuxiliaryPaths` と終了履歴へ永続記録（通常の再アップロードは妨げない）。明示的に `VerifiedCleanupForManagedAux` を選択した場合も、SHA-256 確認コールバック不在・`Unsupported`・取得不能を絶対に削除許可としない設計へ統一（通常の正常転送への追加処理なし）。
+- **P2-01（復旧保留 0 件でも保全済み履歴を確認・整理できる 2 タブ GUI 対応）**: `FtpTransferEngine.CanOpenRecoveryOrPreservationDialog()` を追加し、Windows（WinForms `MainForm.cs`）および macOS・Linux（Avalonia `DesktopDialogs.cs`）の既存復旧確認画面へ「復旧保留 / 保全済み履歴」の 2 タブ構成を導入。復旧保留が 0 件でも保全済み履歴が存在すれば画面を開いて保全済み履歴タブを自動表示し、サーバー側保持候補（履歴記録）・公開 Web 注意区分・PC 保全先フォルダを開く操作・AI 診断ログコピーを利用可能（日英対応・一括強制削除は禁止）。
+- **P2-02（保全履歴の `ResourceKey` / `SiteKey` 厳密分離と全件出力）**: `PreservationCompletionRecord` に後方互換の `ResourceKey` / `SiteKey` を記録し（旧版履歴は保全マニフェストから補完）、`LoadRetainedPreservationRecords(FtpConnectionInfo)` で同一ホスト内の別 FTP アカウント・ポート・プロトコル・S3 バケット・WebDAV ベースパスを完全分離。あわせて `BuildAiRecoveryDiagnosticReport()` の `.Take(50)` 省略を撤廃して全件出力とし、「履歴記録（現在のサーバー実在未確認）」であることを明記。
+- **P2-03（`RemoveStrict()` 終了履歴ガードの生 JSON 厳密検証完成）**: `ValidatePreservationCompletionRecordForRemovalUnlocked()` で `JsonDocument` により必須プロパティ（`SchemaVersion` 1〜2、`FinalPhase`、`Outcome`、`PriorPreservedEntryId`、`LinkedUploadJournalId`、`RemotePath`、`ManifestPath`、`ManifestContentSha256`）の実在を検証し、`Outcome` 欠落時のデフォルト `Completed` 通過を遮断。さらにジャーナルに記録された `RetainedServerAuxiliaryPaths` が終了履歴へ漏れなく引き継がれていることも照合。
+- **回帰テスト拡充（`AutoRecovery2Tests.cs` 計 86 件）**: 534 ファイルテストで 66 件（旧補助 34＋新規 `OLD` 32）の全追跡＋未追跡残留 0 件＋保持状態での後続通常再アップロード成功を検証したほか、新規 `OLD` 保持＆`Unsupported` 削除禁止テスト、保留 0 件での履歴表示・同一ホスト別アカウント＆別 S3 バケット分離・55 件全件出力テスト、`Outcome` 欠落・不正 `SchemaVersion`・保持パス欠落拒否テストを追加。
+
 ## [2.3.18] - 2026-12-20
 
 ### Auto-Recovery 2.1 最終安全性・保全管理仕上げ（v2.3.17 レビュー指摘 全6件の完全修正・Schema 13 維持）

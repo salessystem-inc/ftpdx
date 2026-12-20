@@ -1096,4 +1096,6 @@ public sealed record PreservationCompletionRecord(
     PreservationTransactionPhase FinalPhase,
     PreservationFinalOutcome Outcome = PreservationFinalOutcome.Completed,
     string Detail = "",
-    List<string>? RetainedServerAuxiliaryPaths = null);
+    List<string>? RetainedServerAuxiliaryPaths = null,
+    string? ResourceKey = null,
+    string? SiteKey = null);

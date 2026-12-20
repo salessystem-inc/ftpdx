@@ -721,6 +721,18 @@
     "recovery.batch_auto_done": "一括自動復旧が完了しました。\n・自動解決: {0:N0} 件（過去保留の救済: {1:N0} 件）\n・再検証待ち: {2:N0} 件\n・要手動確認: {3:N0} 件",
     "recovery.ai_diag_copied": "AI 相談用の復旧診断ログ（{0:N0} 件分）をクリップボードにコピーしました。",
     "recovery.preservation_confirm_title": "復旧専用・全候補保全型の再アップロード確認",
-    "recovery.preservation_confirm_body": "対象に過去の復旧保留（最大 {0:N0} 件）が含まれています。\n通常の内容照合（期待ハッシュ比較）ができない項目について、サーバー上の全候補（MAIN / OLD / TEMP）を PC 側の復旧専用保全フォルダへ SHA-256 検証付きで永続保存したうえで、上書き再アップロードを続行しますか？\n\n・復旧専用保全先: {1}\n・通常自動バックアップ設定: {2}\n\n※ この確認は今回の転送バッチ全体で 1 回のみ表示されます（第三者変更確定・元ファイル消失疑い・ディレクトリ衝突等は自動的に保護停止されます）。"
+    "recovery.preservation_confirm_body": "対象に過去の復旧保留（最大 {0:N0} 件）が含まれています。\n通常の内容照合（期待ハッシュ比較）ができない項目について、サーバー上の全候補（MAIN / OLD / TEMP）を PC 側の復旧専用保全フォルダへ SHA-256 検証付きで永続保存したうえで、上書き再アップロードを続行しますか？\n\n・復旧専用保全先: {1}\n・通常自動バックアップ設定: {2}\n\n※ この確認は今回の転送バッチ全体で 1 回のみ表示されます（第三者変更確定・元ファイル消失疑い・ディレクトリ衝突等は自動的に保護停止されます）。",
+    "recovery.tab_pending": "復旧保留 ({0})",
+    "recovery.tab_retained": "保全済み履歴 ({0})",
+    "recovery.retained_desc": "非原子的削除回避によりサーバー上へ安全保持した旧補助候補の履歴です（履歴記録であり、現在のサーバー実在は未確認です）。PC 保全先を確認のうえ、公開 Web フォルダ内の不要ファイル等は手動で整理してください。",
+    "recovery.retained_col_aux": "サーバー保持候補（履歴記録）",
+    "recovery.retained_col_target": "元の対象パス",
+    "recovery.retained_col_warning": "公開Web注意",
+    "recovery.retained_col_time": "完了時刻(UTC)",
+    "recovery.retained_col_manifest": "PC 保全先",
+    "recovery.btn_open_preserved_dir": "PC 保全フォルダを開く",
+    "recovery.retained_web_warn": "要確認（公開Web注意）",
+    "recovery.retained_web_normal": "通常",
+    "recovery.ai_diag_copied_with_retained": "AI 相談用の診断ログ（復旧保留 {0:N0} 件・保全済み履歴 {1:N0} 件）をクリップボードにコピーしました。"
   }
 }
