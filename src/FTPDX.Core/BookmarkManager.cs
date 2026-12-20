@@ -77,6 +77,10 @@ public class FtpBookmark
     public bool S3ForcePathStyle { get; set; } = false;
     public bool S3UseHttp { get; set; } = false;
     public string EncryptedS3SessionToken { get; set; } = "";
+    // v2.3.29 (P1-01): ポート番号・WebDAV ベースパス("/")・S3 HTTP/HTTPS(false) が利用者により明示設定されたか保持（旧版 null は後方互換）
+    public bool? PortExplicitlyConfigured { get; set; } = null;
+    public bool? WebDavBasePathExplicitlyConfigured { get; set; } = null;
+    public bool? S3UseHttpExplicitlyConfigured { get; set; } = null;
 
     public ServerEnvironmentKind Environment { get; set; } = ServerEnvironmentKind.Unset;
     public string AccentColorHex { get; set; } = "";
@@ -321,6 +325,9 @@ public static class BookmarkManager
             S3ForcePathStyle = src.S3ForcePathStyle,
             S3UseHttp = src.S3UseHttp,
             EncryptedS3SessionToken = src.EncryptedS3SessionToken,
+            PortExplicitlyConfigured = src.PortExplicitlyConfigured,
+            WebDavBasePathExplicitlyConfigured = src.WebDavBasePathExplicitlyConfigured,
+            S3UseHttpExplicitlyConfigured = src.S3UseHttpExplicitlyConfigured,
             Environment = src.Environment,
             AccentColorHex = src.AccentColorHex,
             ProtectionLevel = src.ProtectionLevel,

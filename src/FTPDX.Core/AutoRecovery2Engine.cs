@@ -1135,3 +1135,38 @@ public sealed record PreservationVerificationSummary(
     int PastCachedCount,
     int UnverifiedCount,
     int IssueCount);
+
+/// <summary>
+/// v2.3.29 (P2-02): 保全履歴取得時の接続先照合・マニフェスト検証結果の構造化分類。
+/// 本当の接続先不一致と一時 I/O 障害・アクセス拒否・マニフェスト不整合を明確に分離する。
+/// </summary>
+[JsonConverter(typeof(JsonStringEnumConverter))]
+public enum CompletionScopeEvaluationKind
+{
+    MatchedVerified = 0,
+    MatchedUnverifiedManifestMissing = 1,
+    ExcludedDifferentConnection = 2,
+    UnverifiableAccessDenied = 3,
+    UnverifiableTransientIoError = 4,
+    UnverifiableManifestCorruptOrConflict = 5,
+    UnverifiableMissingScope = 6
+}
+
+public sealed record UnverifiablePreservationHistoryItem(
+    string CompletionFilePath,
+    string RemotePath,
+    string ManifestPath,
+    CompletionScopeEvaluationKind Kind,
+    PreservationVerificationStatus VerificationStatus,
+    string Reason);
+
+public sealed record RetainedPreservationLoadResult(
+    List<PreservationCompletionRecord> Records,
+    List<UnverifiablePreservationHistoryItem> UnverifiableItems)
+{
+    public int UnverifiableCount => UnverifiableItems.Count;
+    public int AccessDeniedCount => UnverifiableItems.Count(x => x.Kind == CompletionScopeEvaluationKind.UnverifiableAccessDenied);
+    public int TransientIoErrorCount => UnverifiableItems.Count(x => x.Kind == CompletionScopeEvaluationKind.UnverifiableTransientIoError);
+    public int ManifestCorruptOrConflictCount => UnverifiableItems.Count(x => x.Kind == CompletionScopeEvaluationKind.UnverifiableManifestCorruptOrConflict);
+    public int MissingScopeCount => UnverifiableItems.Count(x => x.Kind == CompletionScopeEvaluationKind.UnverifiableMissingScope);
+}

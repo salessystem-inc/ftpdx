@@ -15,7 +15,7 @@ namespace FTPDX;
 
 public class MainForm : Form
 {
-    private const string AppVersion = "v2.3.28";
+    private const string AppVersion = "v2.3.29";
 
     private readonly FtpTransferEngine _engine = new();
     private CancellationTokenSource? _transferCts;
@@ -3189,7 +3189,13 @@ public class MainForm : Form
                 int curPort = (int)_numPort.Value;
                 if (EncryptionOptionExtensions.IsStandardDefaultPort(curPort))
                 {
-                    _numPort.Value = _chkS3UseHttp.Checked ? 80 : 443;
+                    _suppressExplicitAdvancedEvents = true;
+                    try
+                    {
+                        _numPort.Value = _chkS3UseHttp.Checked ? 80 : 443;
+                        _connExplicitState.OnPortResetToDefault();
+                    }
+                    finally { _suppressExplicitAdvancedEvents = false; }
                 }
             }
         };
@@ -6275,7 +6281,7 @@ public class MainForm : Form
         var btnClose = CreateButton(T("common.close"), padH: 12);
         btnClose.Click += (_, _) => form.Close();
 
-        // v2.3.28: 従来の 7 個の個別操作ボタンは「詳細・個別操作 ▾」ドロップダウンへ集約し、迷わず操作できる 5 ボタン構成へ刷新
+        // v2.3.29: 従来の 7 個の個別操作ボタンは「詳細・個別操作 ▾」ドロップダウンへ集約し、迷わず操作できる 5 ボタン構成へ刷新
         var btnInspect = new ToolStripMenuItem(T("recovery.btn_inspect"));
         var btnDownloadCand = new ToolStripMenuItem(T("recovery.btn_download_cand"));
         var btnRestoreSelected = new ToolStripMenuItem(T("recovery.btn_restore_selected"));
@@ -6306,6 +6312,7 @@ public class MainForm : Form
 
         var batchLiveStatuses = new Dictionary<string, FtpTransferEngine.RecoveryRemoteStatus>(StringComparer.Ordinal);
         var currentRetainedHistory = new List<PreservationCompletionRecord>(initialRetainedHistory);
+        int currentUnverifiableHistoryCount = 0;
         FtpTransferEngine.RecoveryRemoteStatus? currentLiveStatus = null;
         bool dialogBusy = false;
 
@@ -6363,7 +6370,7 @@ public class MainForm : Form
             btnAutoRecoverAll.Enabled = !roMode && !dialogBusy && lv.Items.Count > 0;
             btnInspectAll.Enabled = !dialogBusy && lv.Items.Count > 0;
             btnAdvancedMenu.Enabled = !dialogBusy && hasSel;
-            btnCopyAiDiag.Enabled = !dialogBusy && (lv.Items.Count > 0 || currentRetainedHistory.Count > 0);
+            btnCopyAiDiag.Enabled = !dialogBusy && (lv.Items.Count > 0 || currentRetainedHistory.Count > 0 || currentUnverifiableHistoryCount > 0);
             btnClose.Enabled = !dialogBusy;
 
             ThemeManager.StyleButton(btnAutoRecoverAll, _theme, _theme.AccentPrimary);
@@ -6433,8 +6440,7 @@ public class MainForm : Form
                              $"保留理由   : {blockLine}{retainedBanner}";
         }
 
-        string? activeVerifyRunToken = null;
-        Action? refreshRetainedHistoryUi = null;
+        Action<string?>? refreshRetainedHistoryUi = null;
         void PopulateEntriesToList(IReadOnlyList<UploadJournalEntry> latest, bool preserveBatchStatuses = false)
         {
             if (!preserveBatchStatuses) batchLiveStatuses.Clear();
@@ -6454,7 +6460,7 @@ public class MainForm : Form
             }
             if (lv.Items.Count > 0) lv.Items[0].Selected = true;
             else txtDetail.Text = T("recovery.none");
-            refreshRetainedHistoryUi?.Invoke();
+            refreshRetainedHistoryUi?.Invoke(null);
             SyncRecoveryActionButtons();
         }
 
@@ -6592,8 +6598,10 @@ public class MainForm : Form
             {
                 var curEntries = lv.Items.Cast<ListViewItem>().Select(x => x.Tag as UploadJournalEntry).Where(x => x != null).Cast<UploadJournalEntry>().ToList();
                 var liveSnapshot = new Dictionary<string, FtpTransferEngine.RecoveryRemoteStatus>(batchLiveStatuses, StringComparer.Ordinal);
-                currentRetainedHistory = await Task.Run(() => _engine.GetRetainedPreservationRecordsForActiveConnection());
-                if (curEntries.Count == 0 && currentRetainedHistory.Count == 0) return;
+                var loadResCopy = await Task.Run(() => _engine.GetRetainedPreservationLoadResultForActiveConnection());
+                currentRetainedHistory = loadResCopy.Records;
+                currentUnverifiableHistoryCount = loadResCopy.UnverifiableCount;
+                if (curEntries.Count == 0 && currentRetainedHistory.Count == 0 && currentUnverifiableHistoryCount == 0) return;
                 string report = await Task.Run(() => _engine.BuildAiRecoveryDiagnosticReport(curEntries, liveSnapshot));
                 if (form.IsDisposed) return;
                 Clipboard.SetText(report);
@@ -6963,7 +6971,6 @@ public class MainForm : Form
             if (currentRetainedHistory.Count == 0) return;
             var cts = new CancellationTokenSource();
             fullVerifyCts = cts;
-            activeVerifyRunToken = null;
             string runToken = Guid.NewGuid().ToString("N");
             btnVerifyFullAsync.Text = T("recovery.btn_verify_preserved_cancel");
             lblVerifyStatus.Text = T("recovery.verify_progress", 0, currentRetainedHistory.Count);
@@ -6975,26 +6982,29 @@ public class MainForm : Form
                 });
                 var snapshot = currentRetainedHistory.ToList();
                 var freshResults = await FtpTransferEngine.VerifyRetainedPreservationRecordsFullAsync(snapshot, prog, cts.Token, verifyRunToken: runToken);
-                activeVerifyRunToken = runToken;
                 if (!form.IsDisposed)
                 {
-                    refreshRetainedHistoryUi?.Invoke();
+                    // v2.3.29 (P2-01): 実行トークンは検証完了直後の 1 回表示のみに使用し、画面へ常駐保持しない。
+                    refreshRetainedHistoryUi?.Invoke(runToken);
                     var sum = FtpTransferEngine.SummarizePreservationVerificationResults(freshResults.Values);
                     lblVerifyStatus.Text = T("recovery.verify_done_summary", sum.VerifiedCount, sum.PastCachedCount, sum.UnverifiedCount, sum.IssueCount);
                 }
             }
             catch (OperationCanceledException)
             {
-                activeVerifyRunToken = null;
                 if (!form.IsDisposed)
                 {
-                    refreshRetainedHistoryUi?.Invoke();
+                    refreshRetainedHistoryUi?.Invoke(null);
                     lblVerifyStatus.Text = T("recovery.verify_canceled");
                 }
             }
             catch (Exception ex)
             {
-                if (!form.IsDisposed) lblVerifyStatus.Text = ex.Message;
+                if (!form.IsDisposed)
+                {
+                    refreshRetainedHistoryUi?.Invoke(null);
+                    lblVerifyStatus.Text = ex.Message;
+                }
             }
             finally
             {
@@ -7014,23 +7024,26 @@ public class MainForm : Form
         tabControl.TabPages.Add(tabPending);
         tabControl.TabPages.Add(tabRetained);
 
-        refreshRetainedHistoryUi = () =>
+        refreshRetainedHistoryUi = (oneShotFreshRunToken) =>
         {
+            RetainedPreservationLoadResult loadRes;
             try
             {
-                currentRetainedHistory = _engine.GetRetainedPreservationRecordsForActiveConnection();
+                loadRes = _engine.GetRetainedPreservationLoadResultForActiveConnection();
             }
             catch
             {
-                currentRetainedHistory = new List<PreservationCompletionRecord>();
+                loadRes = new RetainedPreservationLoadResult(new List<PreservationCompletionRecord>(), new List<UnverifiablePreservationHistoryItem>());
             }
+            currentRetainedHistory = loadRes.Records;
+            currentUnverifiableHistoryCount = loadRes.UnverifiableCount;
             lvRetained.Items.Clear();
             int totalRetainedFiles = 0;
             var evalList = new List<PreservationVerificationResult>();
             foreach (var hr in currentRetainedHistory)
             {
                 if (hr.RetainedServerAuxiliaryPaths == null) continue;
-                PreservationVerificationResult vr = FtpTransferEngine.EvaluatePreservationRecordMetadataFast(hr, activeVerifyRunToken);
+                PreservationVerificationResult vr = FtpTransferEngine.EvaluatePreservationRecordMetadataFast(hr, oneShotFreshRunToken);
                 evalList.Add(vr);
                 string verifyLabel = FtpTransferEngine.FormatPreservationVerificationResult(vr, T);
                 foreach (string rp in hr.RetainedServerAuxiliaryPaths)
@@ -7049,13 +7062,20 @@ public class MainForm : Form
                 }
             }
             var curSum = FtpTransferEngine.SummarizePreservationVerificationResults(evalList);
-            if (fullVerifyCts == null && currentRetainedHistory.Count > 0)
+            if (fullVerifyCts == null && (currentRetainedHistory.Count > 0 || loadRes.UnverifiableCount > 0))
             {
-                lblVerifyStatus.Text = T("recovery.verify_counts_header", curSum.VerifiedCount, curSum.PastCachedCount, curSum.UnverifiedCount, curSum.IssueCount);
+                string statusText = T("recovery.verify_counts_header", curSum.VerifiedCount, curSum.PastCachedCount, curSum.UnverifiedCount, curSum.IssueCount);
+                if (loadRes.UnverifiableCount > 0)
+                {
+                    statusText += T("recovery.retained_unverifiable_suffix",
+                        loadRes.UnverifiableCount, loadRes.AccessDeniedCount, loadRes.TransientIoErrorCount,
+                        loadRes.ManifestCorruptOrConflictCount, loadRes.MissingScopeCount);
+                }
+                lblVerifyStatus.Text = statusText;
             }
             tabPending.Text = T("recovery.tab_pending", lv.Items.Count);
             tabRetained.Text = T("recovery.tab_retained", totalRetainedFiles);
-            btnOpenPreservedDir.Enabled = totalRetainedFiles > 0 || Directory.Exists(FtpTransferEngine.GetRecoveryPreservationRootDirectory());
+            btnOpenPreservedDir.Enabled = totalRetainedFiles > 0 || loadRes.UnverifiableCount > 0 || Directory.Exists(FtpTransferEngine.GetRecoveryPreservationRootDirectory());
             btnVerifyFullAsync.Enabled = currentRetainedHistory.Count > 0;
         };
 
@@ -7063,7 +7083,7 @@ public class MainForm : Form
         form.Controls.Add(btnBar);
         form.Controls.Add(lblDesc);
         PopulateEntriesToList(entries);
-        if (entries.Count == 0 && currentRetainedHistory.Count > 0)
+        if (entries.Count == 0 && (currentRetainedHistory.Count > 0 || currentUnverifiableHistoryCount > 0))
         {
             tabControl.SelectedTab = tabRetained;
         }
@@ -8584,7 +8604,7 @@ public class MainForm : Form
             FilenameCaseSensitivity = _editFilenameCaseSensitivity,
             WorkspaceRootsExplicitlyConfigured = true
         };
-        FtpTransferEngine.ApplyNormalizedConnectionInfoToBookmark(updatedItem, info);
+        FtpTransferEngine.ApplyNormalizedConnectionInfoToBookmark(updatedItem, info, _connExplicitState, resolved);
         updatedItem.Password = _txtPass.Text;
         updatedItem.S3SessionToken = _txtS3SessionToken.Text.Trim();
 

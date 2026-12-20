@@ -762,6 +762,8 @@
     "msg.conn_conflict_webdav_basepath": "The WebDAV URL base path ({0}) conflicts with the explicitly configured base path ({1}). Connection/save was aborted to prevent connecting to the wrong directory.",
     "msg.conn_conflict_s3_https_vs_http": "The entered S3 URL uses https://, but plaintext HTTP is explicitly enabled in advanced settings. Resolve the mismatch before connecting or saving.",
     "msg.conn_conflict_s3_http_vs_https": "The entered S3 URL uses http://, but HTTPS is explicitly configured in advanced settings. Resolve the mismatch before connecting or saving.",
-    "msg.conn_conflict_url_port": "The port explicitly specified in the URL ({0}) conflicts with the configured port ({1}). Connection/save was aborted to prevent connecting to the wrong service."
+    "msg.conn_conflict_url_port": "The port explicitly specified in the URL ({0}) conflicts with the configured port ({1}). Connection/save was aborted to prevent connecting to the wrong service.",
+    "msg.conn_conflict_url_default_port": "The default port ({1}) for the entered {0}:// URL conflicts with the explicitly configured port ({2}). Connection/save was aborted to prevent connecting to the wrong service.",
+    "recovery.retained_unverifiable_suffix": " | Excluded Unverifiable: {0} (Access Denied:{1} / Transient I/O:{2} / Corrupt:{3} / Unscoped:{4})"
   }
 }

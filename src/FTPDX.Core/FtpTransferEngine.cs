@@ -5679,9 +5679,21 @@ public class FtpTransferEngine : IAsyncDisposable
         {
             var enc = BookmarkManager.ResolveEffectiveUiEncryption(bookmark);
             int defaultPort = enc.GetDefaultPort(bookmark.S3UseHttp);
-            PortIsExplicit = bookmark.Port > 0 && bookmark.Port != defaultPort;
-            WebDavBasePathIsExplicit = WebDavRemoteStorageClient.NormalizeWebDavBasePath(bookmark.WebDavBasePath) != "/";
-            S3UseHttpIsExplicit = bookmark.S3UseHttp;
+            // v2.3.29 (P1-01): ブックマークに保存済みの明示フラグを優先復元し、明示 443 / ルート "/" / S3 HTTPS(false) の意味を維持。
+            // 旧版ブックマーク (null) は既存規則にフォールバックし、旧データを破壊しない。
+            PortIsExplicit = bookmark.PortExplicitlyConfigured
+                ?? (bookmark.Port > 0 && bookmark.Port != defaultPort);
+            WebDavBasePathIsExplicit = bookmark.WebDavBasePathExplicitlyConfigured
+                ?? (WebDavRemoteStorageClient.NormalizeWebDavBasePath(bookmark.WebDavBasePath) != "/");
+            S3UseHttpIsExplicit = bookmark.S3UseHttpExplicitlyConfigured
+                ?? bookmark.S3UseHttp;
+        }
+
+        public void ApplyExplicitFlagsToBookmark(FtpBookmark bookmark, ConnectionResolutionResult? resolved = null)
+        {
+            bookmark.PortExplicitlyConfigured = PortIsExplicit || (resolved?.PortAutoExtracted == true);
+            bookmark.WebDavBasePathExplicitlyConfigured = WebDavBasePathIsExplicit || (resolved?.WebDavBasePathAutoExtracted == true);
+            bookmark.S3UseHttpExplicitlyConfigured = S3UseHttpIsExplicit || (resolved?.S3UseHttpAutoExtracted == true);
         }
 
         public ConnectionResolutionResult Resolve(
@@ -5755,6 +5767,23 @@ public class FtpTransferEngine : IAsyncDisposable
     }
 
     /// <summary>
+    /// v2.3.29 (P1-01): 生 URL の authority 直後に明示的な "/" パスが記述されているか判定する
+    /// （例: "https://dav.example.com/" -> true, "https://dav.example.com" -> false）。
+    /// </summary>
+    internal static bool TryHasExplicitUrlRootPath(string? rawUrl)
+    {
+        if (string.IsNullOrWhiteSpace(rawUrl)) return false;
+        string s = rawUrl.Trim();
+        int schemeEnd = s.IndexOf("://", StringComparison.Ordinal);
+        if (schemeEnd <= 0) return false;
+        int authStart = schemeEnd + 3;
+        int slashIdx = s.IndexOf('/', authStart);
+        int queryOrFrag = s.IndexOfAny(new[] { '?', '#' }, authStart);
+        if (slashIdx < 0) return false;
+        return queryOrFrag < 0 || slashIdx < queryOrFrag;
+    }
+
+    /// <summary>
     /// v2.3.26 / v2.3.27 / v2.3.28 (P1-01): Windows (WinForms) と macOS・Linux (Avalonia) で完全共通の接続情報正規化・矛盾検出処理。
     /// ・URL に明示された標準ポート (:443 / :80) も含めて正確に解析し、明示ポート入力欄との矛盾を検出。
     /// ・明示的な WebDAV ルートベースパス ("/") や明示的な S3 HTTPS (S3UseHttp=false) と URL の矛盾も日英メッセージ付きでブロック。
@@ -5803,6 +5832,7 @@ public class FtpTransferEngine : IAsyncDisposable
             bool urlIsHttp = parsedUrl.Scheme.Equals("http", StringComparison.OrdinalIgnoreCase);
             bool urlIsHttps = parsedUrl.Scheme.Equals("https", StringComparison.OrdinalIgnoreCase);
             bool hasExplicitUrlPort = TryExtractExplicitUrlPort(trimmedRawHost, out int explicitUrlPort);
+            int schemeDefaultPort = urlIsHttp ? 80 : 443;
 
             if (hasExplicitUrlPort)
             {
@@ -5816,9 +5846,19 @@ public class FtpTransferEngine : IAsyncDisposable
                     portAutoExtracted = true;
                 }
             }
-            else if (!portIsExplicit)
+            else
             {
-                effectivePort = urlIsHttp ? 80 : 443;
+                // v2.3.29 (P1-01): 完全な URL でポートが省略された場合も、URL スキームの標準ポート (443/80) と
+                // 明示ポート入力欄の矛盾を検出し、以前の明示ポート (例: 8443) へ無警告で誤接続しない。
+                if (portIsExplicit && effectivePort != schemeDefaultPort)
+                {
+                    AddConflict(LocalizationManager.T("msg.conn_conflict_url_default_port", parsedUrl.Scheme, schemeDefaultPort, effectivePort));
+                }
+                else
+                {
+                    effectivePort = schemeDefaultPort;
+                    portAutoExtracted = true;
+                }
             }
 
             if (encryption.IsWebDav())
@@ -5833,6 +5873,7 @@ public class FtpTransferEngine : IAsyncDisposable
                 }
 
                 string urlBase = WebDavRemoteStorageClient.NormalizeWebDavBasePath(parsedUrl.AbsolutePath);
+                bool urlExplicitlySpecifiesRoot = urlBase == "/" && TryHasExplicitUrlRootPath(trimmedRawHost);
                 if (urlBase != "/")
                 {
                     if (webDavBasePathIsExplicit && !string.Equals(explicitWebDavBase, urlBase, StringComparison.Ordinal))
@@ -5842,6 +5883,20 @@ public class FtpTransferEngine : IAsyncDisposable
                     else if (!webDavBasePathIsExplicit)
                     {
                         webDavBase = urlBase;
+                        webDavAutoExtracted = true;
+                    }
+                }
+                else if (urlExplicitlySpecifiesRoot)
+                {
+                    // v2.3.29 (P1-01): 明示的にルート "/" を指定した URL (例: https://dav.example.com/) と
+                    // 以前の明示ベースパス (例: /production) の矛盾を検出し、無条件に旧ベースパスへ接続しない。
+                    if (webDavBasePathIsExplicit && !string.Equals(explicitWebDavBase, "/", StringComparison.Ordinal))
+                    {
+                        AddConflict(LocalizationManager.T("msg.conn_conflict_webdav_basepath", "/", explicitWebDavBase));
+                    }
+                    else if (!webDavBasePathIsExplicit)
+                    {
+                        webDavBase = "/";
                         webDavAutoExtracted = true;
                     }
                 }
@@ -5936,7 +5991,11 @@ public class FtpTransferEngine : IAsyncDisposable
     /// v2.3.26 (P1-01): 正規化済み FtpConnectionInfo の接続設定（Host / Port / WebDavBasePath / S3UseHttp 等）を
     /// ブックマークへ漏れなく反映し、保存前後での接続対象ディレクトリや HTTP 設定の食い違いを構造的に根絶する。
     /// </summary>
-    public static void ApplyNormalizedConnectionInfoToBookmark(FtpBookmark bookmark, FtpConnectionInfo info)
+    public static void ApplyNormalizedConnectionInfoToBookmark(
+        FtpBookmark bookmark,
+        FtpConnectionInfo info,
+        ConnectionUiExplicitState? explicitState = null,
+        ConnectionResolutionResult? resolution = null)
     {
         bookmark.Host = info.Host;
         bookmark.Port = info.Port;
@@ -5950,6 +6009,16 @@ public class FtpTransferEngine : IAsyncDisposable
         bookmark.S3Region = string.IsNullOrWhiteSpace(info.S3Region) ? "ap-northeast-1" : info.S3Region;
         bookmark.S3ForcePathStyle = info.S3ForcePathStyle;
         bookmark.S3UseHttp = info.S3UseHttp;
+        if (explicitState != null)
+        {
+            explicitState.ApplyExplicitFlagsToBookmark(bookmark, resolution);
+        }
+        else if (resolution != null)
+        {
+            if (resolution.PortAutoExtracted) bookmark.PortExplicitlyConfigured = true;
+            if (resolution.WebDavBasePathAutoExtracted) bookmark.WebDavBasePathExplicitlyConfigured = true;
+            if (resolution.S3UseHttpAutoExtracted) bookmark.S3UseHttpExplicitlyConfigured = true;
+        }
     }
 
     public static FtpConnectionInfo CreateConnectionInfoFromBookmark(
@@ -12532,33 +12601,45 @@ public class FtpTransferEngine : IAsyncDisposable
                 sb.AppendLine($"    Note: {e.Note}");
             }
         }
-        var retainedHistory = GetRetainedPreservationRecordsForActiveConnection();
-        if (retainedHistory.Count > 0)
+        var loadRes = GetRetainedPreservationLoadResultForActiveConnection();
+        var retainedHistory = loadRes.Records;
+        if (retainedHistory.Count > 0 || loadRes.UnverifiableCount > 0)
         {
-            int totalRetainedPaths = retainedHistory.Sum(r => r.RetainedServerAuxiliaryPaths?.Count ?? 0);
-            int webSensitiveCount = retainedHistory.Sum(r => r.RetainedServerAuxiliaryPaths?.Count(rp => IsWebSensitiveAuxiliaryPath(rp, r.RemotePath)) ?? 0);
             sb.AppendLine("--------------------------------------------");
-            var evalPairs = new List<(PreservationCompletionRecord Record, PreservationVerificationResult Verification)>(retainedHistory.Count);
-            foreach (var hr in retainedHistory)
+            if (retainedHistory.Count > 0)
             {
-                evalPairs.Add((hr, EvaluatePreservationRecordMetadataFast(hr)));
-            }
-            var vSum = SummarizePreservationVerificationResults(evalPairs.Select(x => x.Verification));
-            sb.AppendLine($"[サーバー上へ保持済みの旧補助候補（履歴記録・現在のサーバー実在未確認）] {retainedHistory.Count} 件の保全履歴 / 計 {totalRetainedPaths} ファイル (公開Web要確認: {webSensitiveCount} ファイル)");
-            sb.AppendLine($"PC保全状態内訳: 検証済み={vSum.VerifiedCount} / 過去検証={vSum.PastCachedCount} / 未検証={vSum.UnverifiedCount} / 異常・検証不能={vSum.IssueCount}");
-            sb.AppendLine("※ 以下は保全完了時の履歴記録です（現在のサーバー実在・Web 公開有無は FTP 情報のみでは断定していません）。標準 FTP/FTPS/SFTP/WebDAV/S3 等では原子的条件付き削除を保証できないため安全優先で保持しています。PC 側保全先を確認のうえ不要ファイルのみ手動で整理してください（一括強制削除は行いません）。");
-            foreach (var (hr, hrVer) in evalPairs)
-            {
-                if (hr.RetainedServerAuxiliaryPaths == null) continue;
-                string pcPresStatus = FormatPreservationVerificationResult(hrVer);
-                foreach (string rp in hr.RetainedServerAuxiliaryPaths)
+                int totalRetainedPaths = retainedHistory.Sum(r => r.RetainedServerAuxiliaryPaths?.Count ?? 0);
+                int webSensitiveCount = retainedHistory.Sum(r => r.RetainedServerAuxiliaryPaths?.Count(rp => IsWebSensitiveAuxiliaryPath(rp, r.RemotePath)) ?? 0);
+                var evalPairs = new List<(PreservationCompletionRecord Record, PreservationVerificationResult Verification)>(retainedHistory.Count);
+                foreach (var hr in retainedHistory)
                 {
-                    string warnTag = IsWebSensitiveAuxiliaryPath(rp, hr.RemotePath) ? "[公開Web注意] " : "";
-                    var (dispPath, fmtKind) = ResolveRetainedPathForDisplay(_connInfo, rp, hr.RemotePath, hr.ManifestPath, hr.ManifestContentSha256);
-                    string dispNote = fmtKind == RetainedPathFormatKind.Unconfirmed
-                        ? " / パス形式=未確認（記録元パス維持）"
-                        : (!string.Equals(dispPath, rp, StringComparison.Ordinal) ? $" / 表示パス={dispPath}" : "");
-                    sb.AppendLine($"  - {warnTag}[履歴記録] {rp}{dispNote}  (元対象={hr.RemotePath} / PC保全={pcPresStatus} / PC保全マニフェスト={hr.ManifestPath} / 終了={hr.Outcome} / 完了={hr.CompletedAtUtc})");
+                    evalPairs.Add((hr, EvaluatePreservationRecordMetadataFast(hr)));
+                }
+                var vSum = SummarizePreservationVerificationResults(evalPairs.Select(x => x.Verification));
+                sb.AppendLine($"[サーバー上へ保持済みの旧補助候補（履歴記録・現在のサーバー実在未確認）] {retainedHistory.Count} 件の保全履歴 / 計 {totalRetainedPaths} ファイル (公開Web要確認: {webSensitiveCount} ファイル)");
+                sb.AppendLine($"PC保全状態内訳: 検証済み={vSum.VerifiedCount} / 過去検証={vSum.PastCachedCount} / 未検証={vSum.UnverifiedCount} / 異常・検証不能={vSum.IssueCount}");
+                sb.AppendLine("※ 以下は保全完了時の履歴記録です（現在のサーバー実在・Web 公開有無は FTP 情報のみでは断定していません）。標準 FTP/FTPS/SFTP/WebDAV/S3 等では原子的条件付き削除を保証できないため安全優先で保持しています。PC 側保全先を確認のうえ不要ファイルのみ手動で整理してください（一括強制削除は行いません）。");
+                foreach (var (hr, hrVer) in evalPairs)
+                {
+                    if (hr.RetainedServerAuxiliaryPaths == null) continue;
+                    string pcPresStatus = FormatPreservationVerificationResult(hrVer);
+                    foreach (string rp in hr.RetainedServerAuxiliaryPaths)
+                    {
+                        string warnTag = IsWebSensitiveAuxiliaryPath(rp, hr.RemotePath) ? "[公開Web注意] " : "";
+                        var (dispPath, fmtKind) = ResolveRetainedPathForDisplay(_connInfo, rp, hr.RemotePath, hr.ManifestPath, hr.ManifestContentSha256);
+                        string dispNote = fmtKind == RetainedPathFormatKind.Unconfirmed
+                            ? " / パス形式=未確認（記録元パス維持）"
+                            : (!string.Equals(dispPath, rp, StringComparison.Ordinal) ? $" / 表示パス={dispPath}" : "");
+                        sb.AppendLine($"  - {warnTag}[履歴記録] {rp}{dispNote}  (元対象={hr.RemotePath} / PC保全={pcPresStatus} / PC保全マニフェスト={hr.ManifestPath} / 終了={hr.Outcome} / 完了={hr.CompletedAtUtc})");
+                    }
+                }
+            }
+            if (loadRes.UnverifiableCount > 0)
+            {
+                sb.AppendLine($"[検証不能のため通常一覧から除外した保全履歴] 計 {loadRes.UnverifiableCount} 件 (アクセス拒否={loadRes.AccessDeniedCount} / 一時I/O障害={loadRes.TransientIoErrorCount} / マニフェスト不整合・矛盾={loadRes.ManifestCorruptOrConflictCount} / 接続先未特定={loadRes.MissingScopeCount})");
+                foreach (var uv in loadRes.UnverifiableItems)
+                {
+                    sb.AppendLine($"  - [{uv.Kind} / {uv.VerificationStatus}] 対象={uv.RemotePath} / 履歴ファイル={uv.CompletionFilePath} / マニフェスト={uv.ManifestPath} / 理由={uv.Reason}");
                 }
             }
         }
@@ -12566,17 +12647,23 @@ public class FtpTransferEngine : IAsyncDisposable
         return sb.ToString();
     }
 
-    public List<PreservationCompletionRecord> GetRetainedPreservationRecordsForActiveConnection()
+    public RetainedPreservationLoadResult GetRetainedPreservationLoadResultForActiveConnection()
         => _connInfo != null
-            ? LoadRetainedPreservationRecords(_connInfo)
-            : LoadRetainedPreservationRecords();
+            ? LoadRetainedPreservationRecordsDetailed(_connInfo)
+            : LoadRetainedPreservationRecordsDetailed();
+
+    public List<PreservationCompletionRecord> GetRetainedPreservationRecordsForActiveConnection()
+        => GetRetainedPreservationLoadResultForActiveConnection().Records;
 
     public bool CanOpenRecoveryOrPreservationDialog(
         IReadOnlyList<UploadJournalEntry> pendingEntries,
         out List<PreservationCompletionRecord> retainedHistory)
     {
-        retainedHistory = GetRetainedPreservationRecordsForActiveConnection();
-        return (pendingEntries != null && pendingEntries.Count > 0) || retainedHistory.Count > 0;
+        var loadRes = GetRetainedPreservationLoadResultForActiveConnection();
+        retainedHistory = loadRes.Records;
+        return (pendingEntries != null && pendingEntries.Count > 0) ||
+               loadRes.Records.Count > 0 ||
+               loadRes.UnverifiableCount > 0;
     }
 
     public enum RetainedPathFormatKind
@@ -13166,7 +13253,29 @@ public class FtpTransferEngine : IAsyncDisposable
     internal static string GetPreservationRecordVerificationLabel(PreservationCompletionRecord rec)
         => FormatPreservationVerificationResult(EvaluatePreservationRecordMetadataFast(rec));
 
-    private static (string ResourceKey, string SiteKey, bool ConflictDetected) ResolveCompletionRecordScopeKeys(
+    private static bool DoesRawCompletionRecordClearlyBelongToOtherConnection(
+        string recResRaw,
+        string recSite,
+        string effectiveTargetRes,
+        string effectiveTargetSite)
+    {
+        if (!string.IsNullOrWhiteSpace(effectiveTargetSite) && !string.IsNullOrWhiteSpace(recSite))
+        {
+            if (!string.Equals(recSite, effectiveTargetSite, StringComparison.Ordinal))
+                return true;
+        }
+        if (!string.IsNullOrWhiteSpace(effectiveTargetRes) && !string.IsNullOrWhiteSpace(recResRaw))
+        {
+            string normRec = NormalizeResourceKeyForScopeComparison(recResRaw);
+            string normTgt = NormalizeResourceKeyForScopeComparison(effectiveTargetRes);
+            if (!string.Equals(normRec, normTgt, StringComparison.Ordinal) &&
+                !string.Equals(recResRaw, effectiveTargetRes, StringComparison.Ordinal))
+                return true;
+        }
+        return false;
+    }
+
+    private static (string ResourceKey, string SiteKey, PreservationVerificationStatus ManifestStatus, string FailureReason) ResolveCompletionRecordScopeKeysDetailed(
         PreservationCompletionRecord rec,
         string completionFilePath)
     {
@@ -13177,67 +13286,88 @@ public class FtpTransferEngine : IAsyncDisposable
         if (!string.IsNullOrWhiteSpace(recRes) && !string.IsNullOrWhiteSpace(recSite) &&
             !AreResourceKeyAndSiteKeyConsistent(recRes, recSite))
         {
-            return ("", "", true);
+            return ("", "", PreservationVerificationStatus.ManifestCorrupt, "完了履歴内の ResourceKey と SiteKey が矛盾しています。");
         }
 
-        // v2.3.26 (P2-01): 完了履歴に ResourceKey と SiteKey の双方が記録されている場合でも、
-        // マニフェストがディスク上に存在する場合は必ず検証済みスナップショット (Schema 3 は OriginalSnapshotV3) と照合する。
-        // マニフェストが欠損している場合のみ、履歴自体を破棄せず未検証扱いとして完了履歴のキーを返す。
-        try
+        // v2.3.29 (P2-02): File.Exists() に頼らず構造化マニフェスト検証 (VerifyPreservationManifestMetadataOnlyWithStatusStrict)
+        // を直接実行し、マニフェスト欠損・アクセス拒否・一時 I/O 障害・破損/矛盾を正確に分離する。
+        string siblingManifest = Path.Combine(Path.GetDirectoryName(completionFilePath) ?? "", "preservation_manifest.json");
+        var candidatesToTry = new List<string>(2);
+        if (!string.IsNullOrWhiteSpace(rec.ManifestPath))
         {
-            string? manCandidate = !string.IsNullOrWhiteSpace(rec.ManifestPath) && File.Exists(rec.ManifestPath)
-                ? rec.ManifestPath
-                : Path.Combine(Path.GetDirectoryName(completionFilePath) ?? "", "preservation_manifest.json");
-            if (!string.IsNullOrWhiteSpace(manCandidate) && File.Exists(manCandidate))
-            {
-                if (VerifyPreservationManifestMetadataOnlyStrict(manCandidate, rec.ManifestContentSha256, out var verifiedMan, out _) && verifiedMan != null)
-                {
-                    string snapRemote = verifiedMan.SchemaVersion >= RecoveryPreservationManifest.CurrentManifestSchemaVersion && verifiedMan.OriginalSnapshotV3 != null
-                        ? (verifiedMan.OriginalSnapshotV3.RemotePath ?? "")
-                        : (verifiedMan.OriginalJournalEntry?.RemotePath ?? "");
-                    string snapRes = verifiedMan.SchemaVersion >= RecoveryPreservationManifest.CurrentManifestSchemaVersion && verifiedMan.OriginalSnapshotV3 != null
-                        ? (verifiedMan.OriginalSnapshotV3.ResourceKey ?? "")
-                        : (verifiedMan.OriginalJournalEntry?.ResourceKey ?? "");
-                    string snapSite = verifiedMan.SchemaVersion >= RecoveryPreservationManifest.CurrentManifestSchemaVersion && verifiedMan.OriginalSnapshotV3 != null
-                        ? (verifiedMan.OriginalSnapshotV3.SiteKey ?? "")
-                        : (verifiedMan.OriginalJournalEntry?.SiteKey ?? "");
+            candidatesToTry.Add(rec.ManifestPath);
+        }
+        if (!string.IsNullOrWhiteSpace(siblingManifest) &&
+            !candidatesToTry.Any(c => string.Equals(c, siblingManifest, StringComparison.OrdinalIgnoreCase)))
+        {
+            candidatesToTry.Add(siblingManifest);
+        }
 
-                    if (!string.IsNullOrWhiteSpace(rec.RemotePath) &&
-                        !string.IsNullOrWhiteSpace(snapRemote) &&
-                        !string.Equals(rec.RemotePath, snapRemote, StringComparison.Ordinal))
-                    {
-                        return ("", "", true);
-                    }
-                    if (!string.IsNullOrWhiteSpace(recRes) && !string.IsNullOrWhiteSpace(snapRes) &&
-                        !string.Equals(NormalizeResourceKeyForScopeComparison(recRes), NormalizeResourceKeyForScopeComparison(snapRes), StringComparison.Ordinal))
-                    {
-                        return ("", "", true);
-                    }
-                    if (!string.IsNullOrWhiteSpace(recSite) && !string.IsNullOrWhiteSpace(snapSite) &&
-                        !string.Equals(recSite, snapSite, StringComparison.Ordinal))
-                    {
-                        return ("", "", true);
-                    }
-                    if (string.IsNullOrWhiteSpace(recRes)) recRes = snapRes;
-                    if (string.IsNullOrWhiteSpace(recSite)) recSite = snapSite;
-                    if (!AreResourceKeyAndSiteKeyConsistent(recRes, recSite))
-                    {
-                        return ("", "", true);
-                    }
-                }
-                else
-                {
-                    // 保全マニフェスト本体が改ざん・破損・重複メタデータ矛盾している場合は補完・採用を拒否する
-                    return ("", "", true);
-                }
+        RecoveryPreservationManifest? verifiedMan = null;
+        PreservationVerificationStatus lastFailStatus = PreservationVerificationStatus.ManifestMissing;
+        string lastFailReason = "保全マニフェストが見つかりません。";
+
+        foreach (string manCand in candidatesToTry)
+        {
+            if (VerifyPreservationManifestMetadataOnlyWithStatusStrict(
+                    manCand, rec.ManifestContentSha256, out var parsedMan, out var failStatus, out string failReason) &&
+                parsedMan != null)
+            {
+                verifiedMan = parsedMan;
+                lastFailStatus = PreservationVerificationStatus.MetadataVerified;
+                lastFailReason = "";
+                break;
+            }
+            lastFailStatus = failStatus;
+            lastFailReason = failReason;
+            // ManifestMissing 以外（AccessDenied / TransientIoError / ManifestCorrupt）はそのまま確定結果として返す
+            if (failStatus != PreservationVerificationStatus.ManifestMissing)
+            {
+                break;
             }
         }
-        catch { }
 
-        return (recRes, recSite, false);
+        if (verifiedMan != null)
+        {
+            string snapRemote = verifiedMan.SchemaVersion >= RecoveryPreservationManifest.CurrentManifestSchemaVersion && verifiedMan.OriginalSnapshotV3 != null
+                ? (verifiedMan.OriginalSnapshotV3.RemotePath ?? "")
+                : (verifiedMan.OriginalJournalEntry?.RemotePath ?? "");
+            string snapRes = verifiedMan.SchemaVersion >= RecoveryPreservationManifest.CurrentManifestSchemaVersion && verifiedMan.OriginalSnapshotV3 != null
+                ? (verifiedMan.OriginalSnapshotV3.ResourceKey ?? "")
+                : (verifiedMan.OriginalJournalEntry?.ResourceKey ?? "");
+            string snapSite = verifiedMan.SchemaVersion >= RecoveryPreservationManifest.CurrentManifestSchemaVersion && verifiedMan.OriginalSnapshotV3 != null
+                ? (verifiedMan.OriginalSnapshotV3.SiteKey ?? "")
+                : (verifiedMan.OriginalJournalEntry?.SiteKey ?? "");
+
+            if (!string.IsNullOrWhiteSpace(rec.RemotePath) &&
+                !string.IsNullOrWhiteSpace(snapRemote) &&
+                !string.Equals(rec.RemotePath, snapRemote, StringComparison.Ordinal))
+            {
+                return ("", "", PreservationVerificationStatus.ManifestCorrupt, "完了履歴とマニフェストの対象 RemotePath が不一致です。");
+            }
+            if (!string.IsNullOrWhiteSpace(recRes) && !string.IsNullOrWhiteSpace(snapRes) &&
+                !string.Equals(NormalizeResourceKeyForScopeComparison(recRes), NormalizeResourceKeyForScopeComparison(snapRes), StringComparison.Ordinal))
+            {
+                return ("", "", PreservationVerificationStatus.ManifestCorrupt, "完了履歴とマニフェストの ResourceKey が不一致です。");
+            }
+            if (!string.IsNullOrWhiteSpace(recSite) && !string.IsNullOrWhiteSpace(snapSite) &&
+                !string.Equals(recSite, snapSite, StringComparison.Ordinal))
+            {
+                return ("", "", PreservationVerificationStatus.ManifestCorrupt, "完了履歴とマニフェストの SiteKey が不一致です。");
+            }
+            if (string.IsNullOrWhiteSpace(recRes)) recRes = snapRes;
+            if (string.IsNullOrWhiteSpace(recSite)) recSite = snapSite;
+            if (!AreResourceKeyAndSiteKeyConsistent(recRes, recSite))
+            {
+                return ("", "", PreservationVerificationStatus.ManifestCorrupt, "補完後の ResourceKey と SiteKey が矛盾しています。");
+            }
+            return (recRes, recSite, PreservationVerificationStatus.MetadataVerified, "");
+        }
+
+        return (recRes, recSite, lastFailStatus, lastFailReason);
     }
 
-    private static bool MatchesConnectionScope(
+    private static (CompletionScopeEvaluationKind Kind, PreservationVerificationStatus VerificationStatus, string Reason) EvaluateConnectionScopeDetailed(
         PreservationCompletionRecord rec,
         string completionFilePath,
         string? targetResourceKey,
@@ -13246,14 +13376,9 @@ public class FtpTransferEngine : IAsyncDisposable
     {
         if (string.IsNullOrWhiteSpace(targetResourceKey) && string.IsNullOrWhiteSpace(targetSiteKey) && connInfo == null)
         {
-            return true;
+            return (CompletionScopeEvaluationKind.MatchedVerified, PreservationVerificationStatus.MetadataVerified, "");
         }
 
-        var (recResRaw, recSite, scopeConflict) = ResolveCompletionRecordScopeKeys(rec, completionFilePath);
-        if (scopeConflict)
-        {
-            return false;
-        }
         string effectiveTargetRes = !string.IsNullOrWhiteSpace(targetResourceKey)
             ? targetResourceKey!
             : (connInfo != null ? BuildResourceKey(connInfo) : "");
@@ -13261,96 +13386,127 @@ public class FtpTransferEngine : IAsyncDisposable
             ? targetSiteKey!
             : (connInfo != null ? BuildSiteKey(connInfo) : "");
 
-        // 接続先識別情報を一切確定できない履歴は、別アカウントの履歴へ混入させない
-        if (string.IsNullOrWhiteSpace(recResRaw) && string.IsNullOrWhiteSpace(recSite))
+        var (recResRaw, recSite, manStatus, manReason) = ResolveCompletionRecordScopeKeysDetailed(rec, completionFilePath);
+
+        if (manStatus == PreservationVerificationStatus.AccessDenied)
         {
-            return false;
+            if (DoesRawCompletionRecordClearlyBelongToOtherConnection(recResRaw, recSite, effectiveTargetRes, effectiveTargetSite))
+                return (CompletionScopeEvaluationKind.ExcludedDifferentConnection, manStatus, "");
+            return (CompletionScopeEvaluationKind.UnverifiableAccessDenied, manStatus, manReason);
+        }
+        if (manStatus == PreservationVerificationStatus.TransientIoError)
+        {
+            if (DoesRawCompletionRecordClearlyBelongToOtherConnection(recResRaw, recSite, effectiveTargetRes, effectiveTargetSite))
+                return (CompletionScopeEvaluationKind.ExcludedDifferentConnection, manStatus, "");
+            return (CompletionScopeEvaluationKind.UnverifiableTransientIoError, manStatus, manReason);
+        }
+        if (manStatus == PreservationVerificationStatus.ManifestCorrupt)
+        {
+            if (DoesRawCompletionRecordClearlyBelongToOtherConnection(recResRaw, recSite, effectiveTargetRes, effectiveTargetSite))
+                return (CompletionScopeEvaluationKind.ExcludedDifferentConnection, manStatus, "");
+            return (CompletionScopeEvaluationKind.UnverifiableManifestCorruptOrConflict, manStatus, manReason);
         }
 
-        // 1) SiteKey が双方に存在すれば厳密一致を要求（FTP/FTPS/SFTP・ポート・ユーザー・S3バケット・WebDAVベースパスを完全分離）
+        // 接続先識別情報を一切確定できない履歴は、別アカウントの履歴へ混入させず UnverifiableMissingScope として除外・記録
+        if (string.IsNullOrWhiteSpace(recResRaw) && string.IsNullOrWhiteSpace(recSite))
+        {
+            return (CompletionScopeEvaluationKind.UnverifiableMissingScope, manStatus, "接続先識別キーが未記録かつマニフェストから補完できません。");
+        }
+
+        // 1) SiteKey が双方に存在すれば厳密一致を要求
         if (!string.IsNullOrWhiteSpace(effectiveTargetSite) && !string.IsNullOrWhiteSpace(recSite))
         {
             if (!string.Equals(recSite, effectiveTargetSite, StringComparison.Ordinal))
-                return false;
+                return (CompletionScopeEvaluationKind.ExcludedDifferentConnection, manStatus, "");
             if (!string.IsNullOrWhiteSpace(effectiveTargetRes) && !string.IsNullOrWhiteSpace(recResRaw))
             {
                 string normRec = NormalizeResourceKeyForScopeComparison(recResRaw);
                 string normTgt = NormalizeResourceKeyForScopeComparison(effectiveTargetRes);
                 if (!string.Equals(normRec, normTgt, StringComparison.Ordinal) &&
                     !string.Equals(recResRaw, effectiveTargetRes, StringComparison.Ordinal))
-                    return false;
+                    return (CompletionScopeEvaluationKind.ExcludedDifferentConnection, manStatus, "");
             }
-            return true;
+            return (manStatus == PreservationVerificationStatus.ManifestMissing
+                ? CompletionScopeEvaluationKind.MatchedUnverifiedManifestMissing
+                : CompletionScopeEvaluationKind.MatchedVerified, manStatus, "");
         }
 
-        // 2) ResourceKey による厳密一致（旧形式 "host|port|user" と現行構造化キーの互換正規化も適用）
+        // 2) ResourceKey による厳密一致
         if (!string.IsNullOrWhiteSpace(effectiveTargetRes))
         {
             if (string.IsNullOrWhiteSpace(recResRaw))
             {
-                return false;
+                return (CompletionScopeEvaluationKind.ExcludedDifferentConnection, manStatus, "");
             }
             string normalizedRecRes = NormalizeResourceKeyForScopeComparison(recResRaw);
             string normalizedTargetRes = NormalizeResourceKeyForScopeComparison(effectiveTargetRes);
             if (!string.Equals(normalizedRecRes, normalizedTargetRes, StringComparison.Ordinal) &&
                 !string.Equals(recResRaw, effectiveTargetRes, StringComparison.Ordinal))
             {
-                return false;
+                return (CompletionScopeEvaluationKind.ExcludedDifferentConnection, manStatus, "");
             }
         }
 
-        // 3) 旧履歴で SiteKey 未記録の場合のストレージ境界チェック:
-        //    ・S3 はバケットが常に最上位 1 セグメントで入れ子にならないためバケット名プレフィックスで一意分離可能。
-        //    ・WebDAV は入れ子ベースパス (/storage と /storage/customer 等) の前方一致だけでは一意に接続先を確定できないため、
-        //      SiteKey 不在の WebDAV 旧履歴を通常の接続先別履歴へ混入させず安全に除外する (v2.3.26 P2-01)。
+        // 3) 旧履歴で SiteKey 未記録の場合のストレージ境界チェック
         if (connInfo != null)
         {
             if (connInfo.Encryption.IsWebDav())
             {
-                return false;
+                return (CompletionScopeEvaluationKind.UnverifiableMissingScope, manStatus, "SiteKey 未記録の WebDAV 旧履歴は入れ子ベースパス誤混入防止のため除外しました。");
             }
             if (connInfo.Encryption.IsS3() && !string.IsNullOrWhiteSpace(connInfo.S3Bucket))
             {
-                if (string.IsNullOrWhiteSpace(rec.RemotePath)) return false;
+                if (string.IsNullOrWhiteSpace(rec.RemotePath))
+                    return (CompletionScopeEvaluationKind.ExcludedDifferentConnection, manStatus, "");
                 string bucketPrefix = "/" + connInfo.S3Bucket.Trim().Trim('/') + "/";
                 if (!rec.RemotePath.StartsWith(bucketPrefix, StringComparison.Ordinal))
-                    return false;
+                    return (CompletionScopeEvaluationKind.ExcludedDifferentConnection, manStatus, "");
             }
         }
 
-        return true;
+        return (manStatus == PreservationVerificationStatus.ManifestMissing
+            ? CompletionScopeEvaluationKind.MatchedUnverifiedManifestMissing
+            : CompletionScopeEvaluationKind.MatchedVerified, manStatus, "");
     }
 
-    public static List<PreservationCompletionRecord> LoadRetainedPreservationRecords(FtpConnectionInfo? connInfo)
+    public static RetainedPreservationLoadResult LoadRetainedPreservationRecordsDetailed(FtpConnectionInfo? connInfo)
     {
-        if (connInfo == null) return LoadRetainedPreservationRecords();
-        return LoadRetainedPreservationRecordsInternal(
+        if (connInfo == null) return LoadRetainedPreservationRecordsDetailed();
+        return LoadRetainedPreservationRecordsInternalDetailed(
             hostFilter: connInfo.Host,
             resourceKeyFilter: BuildResourceKey(connInfo),
             siteKeyFilter: BuildSiteKey(connInfo),
             connInfo: connInfo);
     }
 
+    public static RetainedPreservationLoadResult LoadRetainedPreservationRecordsDetailed(
+        string? hostFilter = null,
+        string? resourceKeyFilter = null,
+        string? siteKeyFilter = null)
+        => LoadRetainedPreservationRecordsInternalDetailed(hostFilter, resourceKeyFilter, siteKeyFilter, connInfo: null);
+
+    public static List<PreservationCompletionRecord> LoadRetainedPreservationRecords(FtpConnectionInfo? connInfo)
+        => LoadRetainedPreservationRecordsDetailed(connInfo).Records;
+
     public static List<PreservationCompletionRecord> LoadRetainedPreservationRecords(
         string? hostFilter = null,
         string? resourceKeyFilter = null,
         string? siteKeyFilter = null)
-        => LoadRetainedPreservationRecordsInternal(hostFilter, resourceKeyFilter, siteKeyFilter, connInfo: null);
+        => LoadRetainedPreservationRecordsDetailed(hostFilter, resourceKeyFilter, siteKeyFilter).Records;
 
-    private static List<PreservationCompletionRecord> LoadRetainedPreservationRecordsInternal(
+    private static RetainedPreservationLoadResult LoadRetainedPreservationRecordsInternalDetailed(
         string? hostFilter,
         string? resourceKeyFilter,
         string? siteKeyFilter,
         FtpConnectionInfo? connInfo)
     {
         var results = new List<PreservationCompletionRecord>();
+        var unverifiable = new List<UnverifiablePreservationHistoryItem>();
         try
         {
             string presRoot = GetRecoveryPreservationRootDirectory();
-            if (!Directory.Exists(presRoot)) return results;
+            if (!Directory.Exists(presRoot)) return new RetainedPreservationLoadResult(results, unverifiable);
 
-            // v2.3.22 / v2.3.25 (P2-03): プロトコル別ホスト正規化（URL→ホスト抽出＋小文字化）を使用し、
-            // 大文字混在フォルダ (FTP.Example.Com) および旧版 URL 形式フォルダ (https___dav.example.com) を漏れなく検索する。
             var searchRoots = new List<string>();
             if (!string.IsNullOrWhiteSpace(hostFilter) || !string.IsNullOrWhiteSpace(resourceKeyFilter))
             {
@@ -13368,31 +13524,81 @@ public class FtpTransferEngine : IAsyncDisposable
             {
                 searchRoots.Add(presRoot);
             }
-            if (searchRoots.Count == 0) return results;
+            if (searchRoots.Count == 0) return new RetainedPreservationLoadResult(results, unverifiable);
 
             var seenCompletionFiles = new HashSet<string>(StringComparer.Ordinal);
             foreach (string searchRoot in searchRoots)
             {
-                foreach (string cf in Directory.GetFiles(searchRoot, "preservation_completion.json", SearchOption.AllDirectories))
+                string[] compFiles;
+                try
+                {
+                    compFiles = Directory.GetFiles(searchRoot, "preservation_completion.json", SearchOption.AllDirectories);
+                }
+                catch (Exception ex) when (ex is UnauthorizedAccessException or System.Security.SecurityException)
+                {
+                    unverifiable.Add(new UnverifiablePreservationHistoryItem(
+                        searchRoot, "", "", CompletionScopeEvaluationKind.UnverifiableAccessDenied,
+                        PreservationVerificationStatus.AccessDenied, $"保全履歴フォルダへのアクセス拒否: {ex.Message}"));
+                    continue;
+                }
+                catch (IOException ex)
+                {
+                    unverifiable.Add(new UnverifiablePreservationHistoryItem(
+                        searchRoot, "", "", CompletionScopeEvaluationKind.UnverifiableTransientIoError,
+                        PreservationVerificationStatus.TransientIoError, $"保全履歴フォルダ走査I/Oエラー: {ex.Message}"));
+                    continue;
+                }
+
+                foreach (string cf in compFiles)
                 {
                     string fullCf = Path.GetFullPath(cf);
                     if (!seenCompletionFiles.Add(fullCf)) continue;
+                    PreservationCompletionRecord? rec;
                     try
                     {
-                        var rec = JsonSerializer.Deserialize<PreservationCompletionRecord>(File.ReadAllText(cf, Encoding.UTF8), PreservationManifestJsonOpts);
-                        if (rec?.RetainedServerAuxiliaryPaths is { Count: > 0 } &&
-                            MatchesConnectionScope(rec, cf, resourceKeyFilter, siteKeyFilter, connInfo))
-                        {
-                            results.Add(rec);
-                        }
+                        using var fs = new FileStream(cf, FileMode.Open, FileAccess.Read, FileShare.Read);
+                        using var sr = new StreamReader(fs, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
+                        rec = JsonSerializer.Deserialize<PreservationCompletionRecord>(sr.ReadToEnd(), PreservationManifestJsonOpts);
                     }
-                    catch { }
+                    catch (Exception ex) when (ex is UnauthorizedAccessException or System.Security.SecurityException)
+                    {
+                        unverifiable.Add(new UnverifiablePreservationHistoryItem(
+                            cf, "", "", CompletionScopeEvaluationKind.UnverifiableAccessDenied,
+                            PreservationVerificationStatus.AccessDenied, $"終了履歴へのアクセス拒否: {ex.Message}"));
+                        continue;
+                    }
+                    catch (IOException ex)
+                    {
+                        unverifiable.Add(new UnverifiablePreservationHistoryItem(
+                            cf, "", "", CompletionScopeEvaluationKind.UnverifiableTransientIoError,
+                            PreservationVerificationStatus.TransientIoError, $"終了履歴読込I/Oエラー: {ex.Message}"));
+                        continue;
+                    }
+                    catch (Exception ex)
+                    {
+                        unverifiable.Add(new UnverifiablePreservationHistoryItem(
+                            cf, "", "", CompletionScopeEvaluationKind.UnverifiableManifestCorruptOrConflict,
+                            PreservationVerificationStatus.ManifestCorrupt, $"終了履歴JSON解析エラー: {ex.Message}"));
+                        continue;
+                    }
+
+                    if (rec?.RetainedServerAuxiliaryPaths is not { Count: > 0 }) continue;
+                    var (kind, vStatus, reason) = EvaluateConnectionScopeDetailed(rec, cf, resourceKeyFilter, siteKeyFilter, connInfo);
+                    if (kind is CompletionScopeEvaluationKind.MatchedVerified or CompletionScopeEvaluationKind.MatchedUnverifiedManifestMissing)
+                    {
+                        results.Add(rec);
+                    }
+                    else if (kind != CompletionScopeEvaluationKind.ExcludedDifferentConnection)
+                    {
+                        unverifiable.Add(new UnverifiablePreservationHistoryItem(
+                            cf, rec.RemotePath ?? "", rec.ManifestPath ?? "", kind, vStatus, reason));
+                    }
                 }
             }
             results.Sort((a, b) => string.CompareOrdinal(b.CompletedAtUtc, a.CompletedAtUtc));
         }
         catch { }
-        return results;
+        return new RetainedPreservationLoadResult(results, unverifiable);
     }
 
     /// <summary>

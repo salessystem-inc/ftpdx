@@ -1,3 +1,11 @@
+## [2.3.29] - 2026-12-21
+
+### 接続設定・保全履歴表示の最終確定修正（v2.3.28 レビュー P1/P2 全3件の完全修正・Schema 13 / マニフェスト Schema 3 維持）
+- **P1-01（ポート省略 URL・明示ルート URL の矛盾検出とブックマーク明示フラグ永続化）**: `ResolveConnectionInfoFromInputs()` でポートを省略した完全な URL（例: `https://dav.example.com/staging`）もスキーム標準ポート（443 / 80）と明示ポート入力欄（例: 8443）の矛盾を日英メッセージ（`msg.conn_conflict_url_default_port`）で検出し、`TryHasExplicitUrlRootPath()` により明示的なルート URL（`https://dav.example.com/`）と以前の明示ベースパス（例: `/production`）の矛盾もブロック。あわせて `FtpBookmark` に後方互換の nullable 明示フラグ（`PortExplicitlyConfigured` / `WebDavBasePathExplicitlyConfigured` / `S3UseHttpExplicitlyConfigured`）を追加し、明示 443・ルート `"/"`・S3 HTTPS（`S3UseHttp=false`）の意味と優先順位を保存・再読込後も維持（旧版ブックマークの `null` は既存規則で互換動作・`MainForm.cs` の S3 HTTP 切替時のプログラム的ポート更新も明示操作誤認を防止）。
+- **P2-01（完全検証実行トークンのワンショット化）**: Windows（`MainForm.cs`）および macOS・Linux（`DesktopDialogs.cs`）の常駐変数 `activeVerifyRunToken` を廃止し、`refreshRetainedHistoryUi(oneShotFreshRunToken)` へ変更。完全検証完了直後の 1 回表示のみ実行トークンを渡し、その後の通常更新・キャンセル・異常時は常に `null` で評価することで、同サイズ・同更新日時の変更後でも過去の完全検証結果を「過去の完全検証（今回は内容未再検証）」として誠実に表示（削除・復元前の厳格ガード未変更）。
+- **P2-02（履歴取得時の構造化マニフェスト障害分類と検証不能件数・理由の可視化）**: `CompletionScopeEvaluationKind`・`UnverifiablePreservationHistoryItem`・`RetainedPreservationLoadResult` および `LoadRetainedPreservationRecordsDetailed()` を追加し、履歴取得時の接続先照合でも `File.Exists()` 依存を廃止して `VerifyPreservationManifestMetadataOnlyWithStatusStrict()` を直接使用。本当の接続先不一致（`ExcludedDifferentConnection`）は別接続先へ一切混入させず、アクセス拒否・一時 I/O 障害・マニフェスト不整合・接続先未特定による検証不能履歴は正常履歴の読み込みを継続したうえで除外件数・内訳・理由を Windows・macOS・Linux の GUI と AI 診断ログへ明示表示。
+- **回帰テスト追加（`AutoRecovery2Tests.cs` 計 105 件）**: 8443 明示→ポート省略 HTTPS URL 矛盾（日英）・明示 `/production`→明示ルート URL 矛盾・明示 443 / `"/"` / S3 HTTPS のブックマーク保存再読込維持、ワンショット実行トークン失効後の同サイズ・同更新日時変更時の過去キャッシュ降格表示、履歴取得時のマニフェスト排他ロック／権限拒否／破損の分類＆健全履歴継続＆別アカウント非混入の 3 件を追加。
+
 ## [2.3.28] - 2026-12-20
 
 ### 接続設定・保全履歴表示の最終限定修正（v2.3.27 レビュー P1/P2 全3件の完全修正・Schema 13 / マニフェスト Schema 3 維持）

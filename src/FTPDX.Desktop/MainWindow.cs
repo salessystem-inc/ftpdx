@@ -24,7 +24,7 @@ namespace FTPDX.Desktop;
 
 public sealed class MainWindow : Window
 {
-    private const string AppVersion = "2.3.28";
+    private const string AppVersion = "2.3.29";
 
     private readonly FtpTransferEngine _engine = new();
     private readonly AppSettings _settings;
@@ -111,7 +111,7 @@ public sealed class MainWindow : Window
     private CancellationTokenSource? _remoteMutationCts;
     private DateTime _transferStartedUtc;
     private ProtocolAdvancedOptions _advancedOptions = new("", "/", "", "ap-northeast-1", false, false, "");
-    // v2.3.28 (P1-01): Windows / macOS・Linux 共通の明示設定状態管理（ポート・WebDAVベースパス・S3 HTTP）
+    // v2.3.29 (P1-01): Windows / macOS・Linux 共通の明示設定状態管理（ポート・WebDAVベースパス・S3 HTTP）
     private readonly FtpTransferEngine.ConnectionUiExplicitState _connExplicitState = new();
     private bool _suppressPortExplicitTracking;
     private string _localSortColumn = "name";
@@ -1833,7 +1833,7 @@ public sealed class MainWindow : Window
             FilenameCaseSensitivity = _editFilenameCaseSensitivity,
             WorkspaceRootsExplicitlyConfigured = true
         };
-        FtpTransferEngine.ApplyNormalizedConnectionInfoToBookmark(bm, info);
+        FtpTransferEngine.ApplyNormalizedConnectionInfoToBookmark(bm, info, _connExplicitState, resolved);
         try
         {
             // P2-03 (v1.1.3) / P2-01 (v1.1.10): 認証情報を変更していない場合は元の暗号文を引き継ぎ、
