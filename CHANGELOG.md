@@ -1,3 +1,10 @@
+## [2.3.17] - 2026-12-20
+
+### macOS CI ハング対策・別 OS プロセス終了安全化・コンパイル警告 3 件解消
+- **`.github/workflows/build-and-release.yml`**: `FTPDX.Core.Tests` 実行へ `--blame-hang-timeout 3m --blame-hang-dump-type none --logger "console;verbosity=normal"` を追加し、各テストのリアルタイム進行表示とハング発生時の該当テスト即時特定・安全打ち切りを有効化。
+- **`tests/FTPDX.Core.Tests/AutoRecovery2Tests.cs`（macOS 別 OS プロセス試験の安全化）**: `V2311_RealOsProcessKillChildWorker` の待機時間を 2 分から 25 秒へ、`V2312_RealFtpUploadKillChildWorker` の `CancellationToken.None` を 30 秒の有界 `CancellationTokenSource` へ変更。親プロセス側も実際の `testhost` ワーカー PID を先に強制終了してから `dotnet` ラッパーを終了し、標準出力／標準エラーパイプを有界待機で確実に回収するよう修正。
+- **`src/FTPDX.Core/FtpTransferEngine.cs`（警告 CS8601 / CS8604 解消）**: `TryExecuteFullCandidatePreservationReuploadCoreAsync()` 内の `entry.Id` / `entry.ResourceKey` / `entry.PreservationManifestSha256` に明示的な null 合体（`?? ""`）を適用し、ビルド警告 0 件を達成。
+
 ## [2.3.16] - 2026-12-20
 
 ### 並列全候補保全時の保全フォルダ名衝突バグ修正

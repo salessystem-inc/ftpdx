@@ -1,3 +1,10 @@
+## [2.3.17] - 2026-12-20
+
+### macOS CI Hang Protection, Child-Process Lifecycle Hardening & Zero Compiler Warnings
+- **`.github/workflows/build-and-release.yml`**: Added `--blame-hang-timeout 3m --blame-hang-dump-type none --logger "console;verbosity=normal"` to `FTPDX.Core.Tests` so test progress streams live and any hang immediately reports the exact test instead of stalling until the 30-minute job timeout.
+- **`tests/FTPDX.Core.Tests/AutoRecovery2Tests.cs`**: Bounded `V2311_RealOsProcessKillChildWorker` sleep (2m → 25s) and `V2312_RealFtpUploadKillChildWorker` upload token (`CancellationToken.None` → 30s CTS), terminated the detached `testhost` worker PID before the `dotnet` wrapper on macOS, and drained redirected stdout/stderr pipes with bounded timeouts.
+- **`src/FTPDX.Core/FtpTransferEngine.cs` (CS8601 / CS8604)**: Added explicit null-coalescing (`?? ""`) for `entry.Id`, `entry.ResourceKey`, and `entry.PreservationManifestSha256` in `TryExecuteFullCandidatePreservationReuploadCoreAsync()`.
+
 ## [2.3.16] - 2026-12-20
 
 ### Fix Concurrent Preservation Directory Name Collision

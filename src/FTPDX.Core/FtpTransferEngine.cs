@@ -10467,8 +10467,8 @@ public class FtpTransferEngine : IAsyncDisposable
                 string manifestTmp = manifestPath + $".{Guid.NewGuid():N}.ftpdxtmp";
                 var entrySnapshotForManifest = new UploadJournalEntry
                 {
-                    Id = entry.Id,
-                    ResourceKey = entry.ResourceKey,
+                    Id = entry.Id ?? "",
+                    ResourceKey = entry.ResourceKey ?? "",
                     SiteKey = entry.SiteKey ?? "",
                     Host = entry.Host ?? "",
                     Port = entry.Port,
@@ -10738,7 +10738,7 @@ public class FtpTransferEngine : IAsyncDisposable
                     {
                         return new FullCandidatePreservationResult(FullCandidatePreservationOutcome.FailedProtected, Detail: $"保全終了記録の保存に失敗しました: {standaloneCompErr}");
                     }
-                    UploadRecoveryJournal.RemoveStrict(entry.Id);
+                    UploadRecoveryJournal.RemoveStrict(entry.Id ?? "");
                 }
 
                 log($"[Auto-Recovery 2.1 復旧専用全候補保全準備完了] {entry.RemotePath}: 実在候補 {recheckMan.PreservedCandidates.Count} 件を PC 側 ({presDir}) へ物理永続保全・内容再検証し、新規アップロードへ{(deferJournalRemovalForAtomicHandover ? "原子引き継ぎ" : "移行")}します。");
@@ -10748,8 +10748,8 @@ public class FtpTransferEngine : IAsyncDisposable
                     ManifestPath: manifestPath,
                     PreservedFileCount: recheckMan.PreservedCandidates.Count,
                     Detail: $"全 {recheckMan.PreservedCandidates.Count} 件の候補を永続保全しました: {manifestPath}",
-                    PreservedEntryId: entry.Id,
-                    ManifestSha256: entry.PreservationManifestSha256);
+                    PreservedEntryId: entry.Id ?? "",
+                    ManifestSha256: entry.PreservationManifestSha256 ?? "");
             }
 
             return new FullCandidatePreservationResult(FullCandidatePreservationOutcome.FailedProtected, Detail: $"想定外の保全フェーズ({entry.PreservationPhase})のため保護を維持しました。");

@@ -6999,7 +6999,7 @@ public sealed class AutoRecovery2Tests
 
         File.WriteAllText(spec.PidFile, Environment.ProcessId.ToString(), new UTF8Encoding(false));
         File.WriteAllText(spec.ReadyFile, "READY_TO_BE_KILLED", new UTF8Encoding(false));
-        Thread.Sleep(TimeSpan.FromMinutes(2));
+        Thread.Sleep(TimeSpan.FromSeconds(25));
     }
 
     [Fact]
@@ -7074,8 +7074,9 @@ public sealed class AutoRecovery2Tests
         psi.Environment["FTPDX_V2311_REAL_KILL_SPEC"] = specFile;
 
         using var child = System.Diagnostics.Process.Start(psi) ?? throw new InvalidOperationException("Failed to start child vstest process");
-        _ = child.StandardOutput.ReadToEndAsync();
-        _ = child.StandardError.ReadToEndAsync();
+        var outDrain = child.StandardOutput.ReadToEndAsync();
+        var errDrain = child.StandardError.ReadToEndAsync();
+        int childWorkerPid = -1;
         try
         {
             var sw = System.Diagnostics.Stopwatch.StartNew();
@@ -7083,25 +7084,33 @@ public sealed class AutoRecovery2Tests
             {
                 await Task.Delay(50);
             }
-            Assert.True(File.Exists(readyFile), "Child OS process did not reach READY_TO_BE_KILLED state in time.");
+            if (!File.Exists(readyFile))
+            {
+                string co = outDrain.IsCompleted ? await outDrain : "(running)";
+                string ce = errDrain.IsCompleted ? await errDrain : "(running)";
+                Assert.Fail($"Child OS process did not reach READY_TO_BE_KILLED state in time (exited={child.HasExited}). stdout={co}\nstderr={ce}");
+            }
 
-            int childWorkerPid = int.Parse(File.ReadAllText(pidFile, Encoding.UTF8).Trim());
+            childWorkerPid = int.Parse(File.ReadAllText(pidFile, Encoding.UTF8).Trim());
             Assert.NotEqual(Environment.ProcessId, childWorkerPid);
 
-            // HARD KILL the separate OS process (no finally blocks run!)
-            child.Kill(entireProcessTree: true);
-            child.WaitForExit(15_000);
-            // Also ensure the actual vstest worker PID (if distinct from dotnet wrapper) is terminated!
+            // HARD KILL the actual worker process first (important on macOS where testhost can detach from dotnet wrapper)
             try
             {
                 using var actualWorker = System.Diagnostics.Process.GetProcessById(childWorkerPid);
-                if (!actualWorker.HasExited) { actualWorker.Kill(entireProcessTree: true); actualWorker.WaitForExit(10_000); }
+                if (!actualWorker.HasExited) { actualWorker.Kill(entireProcessTree: true); actualWorker.WaitForExit(5_000); }
             }
             catch { }
+            try { if (!child.HasExited) { child.Kill(entireProcessTree: true); child.WaitForExit(5_000); } } catch { }
+            await Task.WhenAny(Task.WhenAll(outDrain, errDrain), Task.Delay(1500));
         }
         finally
         {
-            try { if (!child.HasExited) child.Kill(entireProcessTree: true); } catch { }
+            if (childWorkerPid > 0 && childWorkerPid != Environment.ProcessId)
+            {
+                try { using var w = System.Diagnostics.Process.GetProcessById(childWorkerPid); if (!w.HasExited) w.Kill(entireProcessTree: true); } catch { }
+            }
+            try { if (!child.HasExited) { child.Kill(entireProcessTree: true); child.WaitForExit(3_000); } } catch { }
         }
 
         // Parent (restarted app) reads journal written by hard-killed child OS process!
@@ -7682,17 +7691,18 @@ public sealed class AutoRecovery2Tests
         // Child OS process runs a REAL FtpTransferEngine connecting to the parent's REAL loopback TCP FTP server
         // and executing UploadPathsAsync! The server pauses on DELE of .ftpdxold and signals ReadyFile so the parent
         // can Process.Kill(entireProcessTree: true) this real OS process mid-FTP-transaction!
+        using var childCts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         await using var engine = new FtpTransferEngine
         {
             EnableAutoPipeline = false,
             AutoRecoveryMode = AutoRecoveryMode.Standard
         };
         var info = new FtpConnectionInfo("127.0.0.1", spec.FtpPort, "u", "p", EncryptionOption.PlainFtp);
-        await engine.ConnectAsync(info, msg => { }, CancellationToken.None);
+        await engine.ConnectAsync(info, msg => { }, childCts.Token);
         await engine.UploadPathsAsync(
             new[] { new LocalSelectionTarget(spec.LocalFilePath, false) },
             "/", maxConcurrency: 1, overwritePolicy: new UploadOverwritePolicy(alwaysOverwrite: true),
-            log: msg => { }, onProgress: (c, s, f, t, b) => { }, ct: CancellationToken.None, enableAutoTurbo: false);
+            log: msg => { }, onProgress: (c, s, f, t, b) => { }, ct: childCts.Token, enableAutoTurbo: false);
     }
 
     [Fact]
@@ -7958,6 +7968,7 @@ public sealed class AutoRecovery2Tests
             using var child = System.Diagnostics.Process.Start(psi) ?? throw new InvalidOperationException("Failed to start child vstest process");
             var childOutTask = child.StandardOutput.ReadToEndAsync();
             var childErrTask = child.StandardError.ReadToEndAsync();
+            int childWorkerPid = -1;
             try
             {
                 var sw = System.Diagnostics.Stopwatch.StartNew();
@@ -7972,22 +7983,26 @@ public sealed class AutoRecovery2Tests
                     Assert.Fail($"Child real FTP upload did not reach DELE .ftpdxold pause point in time (exited={child.HasExited}). stdout={co}\nstderr={ce}");
                 }
 
-                int childWorkerPid = int.Parse(File.ReadAllText(pidFile, Encoding.UTF8).Trim());
+                childWorkerPid = int.Parse(File.ReadAllText(pidFile, Encoding.UTF8).Trim());
                 Assert.NotEqual(Environment.ProcessId, childWorkerPid);
 
-                // HARD-KILL the child OS process mid-FTP-upload!
-                child.Kill(entireProcessTree: true);
-                child.WaitForExit(15_000);
+                // HARD-KILL the actual testhost worker process first (prevents macOS detached-grandchild orphan hangs)
                 try
                 {
                     using var wProc = System.Diagnostics.Process.GetProcessById(childWorkerPid);
-                    if (!wProc.HasExited) { wProc.Kill(entireProcessTree: true); wProc.WaitForExit(10_000); }
+                    if (!wProc.HasExited) { wProc.Kill(entireProcessTree: true); wProc.WaitForExit(5_000); }
                 }
                 catch { }
+                try { if (!child.HasExited) { child.Kill(entireProcessTree: true); child.WaitForExit(5_000); } } catch { }
+                await Task.WhenAny(Task.WhenAll(childOutTask, childErrTask), Task.Delay(1500));
             }
             finally
             {
-                try { if (!child.HasExited) child.Kill(entireProcessTree: true); } catch { }
+                if (childWorkerPid > 0 && childWorkerPid != Environment.ProcessId)
+                {
+                    try { using var w = System.Diagnostics.Process.GetProcessById(childWorkerPid); if (!w.HasExited) w.Kill(entireProcessTree: true); } catch { }
+                }
+                try { if (!child.HasExited) { child.Kill(entireProcessTree: true); child.WaitForExit(3_000); } } catch { }
             }
 
             // Confirm Swapped journal + real stream-computed ExpectedNewSha256 persisted by hard-killed child OS process!
