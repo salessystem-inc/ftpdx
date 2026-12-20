@@ -24,7 +24,7 @@ namespace FTPDX.Desktop;
 
 public sealed class MainWindow : Window
 {
-    private const string AppVersion = "2.3.27";
+    private const string AppVersion = "2.3.28";
 
     private readonly FtpTransferEngine _engine = new();
     private readonly AppSettings _settings;
@@ -111,9 +111,9 @@ public sealed class MainWindow : Window
     private CancellationTokenSource? _remoteMutationCts;
     private DateTime _transferStartedUtc;
     private ProtocolAdvancedOptions _advancedOptions = new("", "/", "", "ap-northeast-1", false, false, "");
-    // v2.3.27 (P1-01): URL 自動抽出値と利用者明示設定／保存済みブックマーク設定を厳密分離
-    private bool _webDavBasePathIsExplicit;
-    private bool _s3UseHttpIsExplicit;
+    // v2.3.28 (P1-01): Windows / macOS・Linux 共通の明示設定状態管理（ポート・WebDAVベースパス・S3 HTTP）
+    private readonly FtpTransferEngine.ConnectionUiExplicitState _connExplicitState = new();
+    private bool _suppressPortExplicitTracking;
     private string _localSortColumn = "name";
     private bool _localSortAsc = true;
     private string _remoteSortColumn = "name";
@@ -604,6 +604,7 @@ public sealed class MainWindow : Window
         _txtHost = new TextBox { Width = 190, Watermark = T("bar.host_ph"), Margin = new Thickness(0, 0, 6, 4) };
         _txtHost.TextChanged += (_, _) => UpdateConnectionSecurityFlagsUi();
         _nudPort = new NumericUpDown { Width = 86, Minimum = 1, Maximum = 65535, Value = 21, Increment = 1, FormatString = "0", Margin = new Thickness(0, 0, 6, 4) };
+        _nudPort.ValueChanged += (_, _) => { if (!_suppressPortExplicitTracking) _connExplicitState.OnPortEditedByUser(); UpdateConnectionSecurityFlagsUi(); };
         _txtUser = new TextBox { Width = 120, Watermark = T("bar.user_ph"), Margin = new Thickness(0, 0, 6, 4) };
         _txtPass = new TextBox { Width = 120, Watermark = T("bar.pass_ph"), PasswordChar = '●', Margin = new Thickness(0, 0, 4, 4) };
         _btnPassToggle = CreateToolbarBtn(T("bar.pass_show"), TogglePasswordVisibility);
@@ -1578,7 +1579,13 @@ public sealed class MainWindow : Window
         int curPort = (int)(_nudPort.Value ?? 21);
         if (EncryptionOptionExtensions.IsStandardDefaultPort(curPort))
         {
-            _nudPort.Value = proto.GetDefaultPort(_advancedOptions.S3UseHttp);
+            _suppressPortExplicitTracking = true;
+            try
+            {
+                _nudPort.Value = proto.GetDefaultPort(_advancedOptions.S3UseHttp);
+                _connExplicitState.OnPortResetToDefault();
+            }
+            finally { _suppressPortExplicitTracking = false; }
         }
 
         _txtHost.Watermark = proto switch
@@ -1619,7 +1626,7 @@ public sealed class MainWindow : Window
     private FtpTransferEngine.ConnectionResolutionResult BuildConnectionResolutionFromUi()
     {
         var proto = GetSelectedProtocol();
-        return FtpTransferEngine.ResolveConnectionInfoFromInputs(
+        return _connExplicitState.Resolve(
             rawHost: _txtHost.Text,
             port: (int)(_nudPort.Value ?? proto.GetDefaultPort(_advancedOptions.S3UseHttp)),
             user: _txtUser.Text,
@@ -1632,9 +1639,7 @@ public sealed class MainWindow : Window
             s3Region: _advancedOptions.S3Region,
             s3ForcePathStyle: _advancedOptions.S3ForcePathStyle,
             s3UseHttp: _advancedOptions.S3UseHttp,
-            s3SessionToken: _advancedOptions.S3SessionToken,
-            webDavBasePathIsExplicit: _webDavBasePathIsExplicit,
-            s3UseHttpIsExplicit: _s3UseHttpIsExplicit);
+            s3SessionToken: _advancedOptions.S3SessionToken);
     }
 
     private FtpConnectionInfo BuildConnectionInfoFromUi()
@@ -1695,7 +1700,9 @@ public sealed class MainWindow : Window
             _ => 0
         };
         _txtHost.Text = bm.Host;
-        _nudPort.Value = Math.Clamp(bm.Port, 1, 65535);
+        _suppressPortExplicitTracking = true;
+        try { _nudPort.Value = Math.Clamp(bm.Port, 1, 65535); }
+        finally { _suppressPortExplicitTracking = false; }
         _txtUser.Text = bm.User;
 
         bool pwDecryptOk = BookmarkManager.TryUnprotect(bm.EncryptedPassword, out string decPw);
@@ -1735,8 +1742,7 @@ public sealed class MainWindow : Window
             bm.S3ForcePathStyle,
             bm.S3UseHttp,
             decTok);
-        _webDavBasePathIsExplicit = WebDavRemoteStorageClient.NormalizeWebDavBasePath(loadedDavBase) != "/";
-        _s3UseHttpIsExplicit = bm.S3UseHttp;
+        _connExplicitState.ApplyLoadedBookmark(bm);
 
         if (!string.IsNullOrWhiteSpace(bm.LocalDir) && Directory.Exists(bm.LocalDir))
         {
@@ -1928,9 +1934,10 @@ public sealed class MainWindow : Window
         var updated = await DesktopDialogs.ShowProtocolAdvancedDialogAsync(this, GetSelectedProtocol(), _advancedOptions, _theme);
         if (updated != null)
         {
+            var curProto = GetSelectedProtocol();
             _advancedOptions = updated;
-            _webDavBasePathIsExplicit = WebDavRemoteStorageClient.NormalizeWebDavBasePath(updated.WebDavBasePath) != "/";
-            _s3UseHttpIsExplicit = updated.S3UseHttp;
+            if (curProto.IsWebDav()) _connExplicitState.OnWebDavBasePathExplicitlySet();
+            if (curProto.IsS3()) _connExplicitState.OnS3UseHttpExplicitlySet();
             OnProtocolChanged();
         }
     }

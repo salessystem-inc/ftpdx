@@ -1127,7 +1127,8 @@ public sealed record PreservationVerificationResult(
     string Detail,
     DateTime VerifiedAtUtc,
     bool FullSha256Checked,
-    string FilesFingerprint = "");
+    string FilesFingerprint = "",
+    string VerifyRunToken = "");
 
 public sealed record PreservationVerificationSummary(
     int VerifiedCount,

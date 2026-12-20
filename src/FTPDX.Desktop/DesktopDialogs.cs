@@ -858,7 +858,7 @@ internal static class DesktopDialogs
             btnClose.IsEnabled = !busy;
         }
 
-        Dictionary<string, PreservationVerificationResult>? lastFreshVerifyResults = null;
+        string? activeVerifyRunToken = null;
         Action? refreshRetainedHistoryUi = null;
         async Task ReloadEntriesAsync()
         {
@@ -1207,6 +1207,8 @@ internal static class DesktopDialogs
             if (currentRetainedHistory.Count == 0) return;
             var cts = new CancellationTokenSource();
             fullVerifyCts = cts;
+            activeVerifyRunToken = null;
+            string runToken = Guid.NewGuid().ToString("N");
             btnVerifyFullAsync.Content = T("recovery.btn_verify_preserved_cancel");
             lblVerifyStatus.Text = T("recovery.verify_progress", 0, currentRetainedHistory.Count);
             try
@@ -1214,14 +1216,16 @@ internal static class DesktopDialogs
                 var prog = new Progress<(int Completed, int Total, string RemotePath)>(p =>
                     lblVerifyStatus.Text = T("recovery.verify_progress", p.Completed, p.Total));
                 var snapshot = currentRetainedHistory.ToList();
-                var freshResults = await FtpTransferEngine.VerifyRetainedPreservationRecordsFullAsync(snapshot, prog, cts.Token);
-                lastFreshVerifyResults = freshResults;
+                var freshResults = await FtpTransferEngine.VerifyRetainedPreservationRecordsFullAsync(snapshot, prog, cts.Token, verifyRunToken: runToken);
+                activeVerifyRunToken = runToken;
                 refreshRetainedHistoryUi?.Invoke();
                 var sum = FtpTransferEngine.SummarizePreservationVerificationResults(freshResults.Values);
                 lblVerifyStatus.Text = T("recovery.verify_done_summary", sum.VerifiedCount, sum.PastCachedCount, sum.UnverifiedCount, sum.IssueCount);
             }
             catch (OperationCanceledException)
             {
+                activeVerifyRunToken = null;
+                refreshRetainedHistoryUi?.Invoke();
                 lblVerifyStatus.Text = T("recovery.verify_canceled");
             }
             catch (Exception ex)
@@ -1270,10 +1274,7 @@ internal static class DesktopDialogs
             foreach (var hr in currentRetainedHistory)
             {
                 if (hr.RetainedServerAuxiliaryPaths == null) continue;
-                string cKey = FtpTransferEngine.GetPreservationVerifyCacheKey(hr);
-                PreservationVerificationResult vr = (lastFreshVerifyResults != null && lastFreshVerifyResults.TryGetValue(cKey, out var freshVr))
-                    ? freshVr
-                    : FtpTransferEngine.EvaluatePreservationRecordMetadataFast(hr);
+                PreservationVerificationResult vr = FtpTransferEngine.EvaluatePreservationRecordMetadataFast(hr, activeVerifyRunToken);
                 evalList.Add(vr);
                 string verifyLabel = FtpTransferEngine.FormatPreservationVerificationResult(vr, T);
                 foreach (string rp in hr.RetainedServerAuxiliaryPaths)

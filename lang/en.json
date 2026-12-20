@@ -757,6 +757,11 @@
     "recovery.verify_done_summary": "Done: Verified {0} / Past Check {1} / Unverified {2} / Issues {3}",
     "recovery.verify_counts_header": "Verified: {0} / Past Check: {1} / Unverified: {2} / Issues: {3}",
     "ui.security_flag_conn_conflict": "⚠ URL / Advanced Setting Conflict",
-    "msg.conn_settings_conflict_title": "Connection Settings Conflict"
+    "msg.conn_settings_conflict_title": "Connection Settings Conflict",
+    "msg.conn_conflict_webdav_scheme": "The entered WebDAV URL ({0}://) conflicts with the selected protocol ({1}). Please verify the protocol or URL.",
+    "msg.conn_conflict_webdav_basepath": "The WebDAV URL base path ({0}) conflicts with the explicitly configured base path ({1}). Connection/save was aborted to prevent connecting to the wrong directory.",
+    "msg.conn_conflict_s3_https_vs_http": "The entered S3 URL uses https://, but plaintext HTTP is explicitly enabled in advanced settings. Resolve the mismatch before connecting or saving.",
+    "msg.conn_conflict_s3_http_vs_https": "The entered S3 URL uses http://, but HTTPS is explicitly configured in advanced settings. Resolve the mismatch before connecting or saving.",
+    "msg.conn_conflict_url_port": "The port explicitly specified in the URL ({0}) conflicts with the configured port ({1}). Connection/save was aborted to prevent connecting to the wrong service."
   }
 }

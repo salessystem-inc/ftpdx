@@ -1,3 +1,11 @@
+## [2.3.28] - 2026-12-20
+
+### Connection Settings & Preservation Verification Display Polish (All 3 v2.3.27 Findings Resolved; Schema 13 & Manifest Schema 3 Preserved)
+- **P1-01 (Explicit Standard URL Ports, Explicit Root `/` & Explicit S3 HTTPS Conflict Detection)**: Added `TryExtractExplicitUrlPort()` so explicit default ports (`:443`, `:80`, including IPv6 literals) are detected instead of bypassed by `Uri.IsDefaultPort`. Introduced shared `FtpTransferEngine.ConnectionUiExplicitState` across both WinForms (`MainForm.cs`) and Avalonia (`MainWindow.cs`) to distinguish explicit port, WebDAV root `"/"`, and S3 HTTPS (`S3UseHttp = false`) settings from defaults/URL auto-extractions, blocking mismatches with localized JA/EN conflict messages (`msg.conn_conflict_*`).
+- **P2-01 (Remove Stale GUI Verification Cache & Always Evaluate Latest Metadata)**: Removed GUI-side `lastFreshVerifyResults` from `MainForm.cs` and `DesktopDialogs.cs` in favor of Core `EvaluatePreservationRecordMetadataFast(hr, activeVerifyRunToken)`, ensuring live file deletions/modifications immediately appear on refresh and canceled re-verifications honestly downgrade prior runs to `CachedPastFullSha256Verified` without synchronous large-file reads.
+- **P2-02 (Accurate Manifest & Candidate Access/I/O Error Classification)**: Replaced `File.Exists()`-based missing assumptions in `VerifyPreservationManifestCore()` and `ComputePreservedFilesStatFingerprint()` with direct file open / `File.GetAttributes()` exception classification (`ManifestMissing`, `ManifestCorrupt`, `AccessDenied`, `TransientIoError`, `MissingPreservedFiles`) via `VerifyPreservationManifestMetadataOnlyWithStatusStrict()`, keeping batch verification resilient and pre-delete/pre-restore guards strictly fail-closed.
+- **Added Regression Tests (102 tests in `AutoRecovery2Tests.cs`)**: Added 3 tests covering 8443→explicit `:443` URL switching & localized conflict detection, explicit `"/"` & S3 HTTPS conflicts, bookmark round-trips, live refresh after deletion & canceled re-verify downgrade, and manifest missing/corrupt/locked/access-denied classification with strict guard checks.
+
 ## [2.3.27] - 2026-12-20
 
 ### URL-Change Setting Isolation, Honest Past-Verification Cache Display & Per-Record Fault Tolerance (All 3 v2.3.26 Findings Resolved; Schema 13 & Manifest Schema 3 Preserved)

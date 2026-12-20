@@ -1,3 +1,11 @@
+## [2.3.28] - 2026-12-20
+
+### 接続設定・保全履歴表示の最終限定修正（v2.3.27 レビュー P1/P2 全3件の完全修正・Schema 13 / マニフェスト Schema 3 維持）
+- **P1-01（URL 明示標準ポート・明示ルート `/`・明示 HTTPS の矛盾検出と GUI 状態共有）**: `TryExtractExplicitUrlPort()` を新設して `Uri.IsDefaultPort` 制約を解消し、`https://dav.example.com:443/staging` や `http://...:80` のように標準ポート番号を明示した URL を正確に解析。あわせて Windows（`MainForm.cs`）と macOS・Linux（`MainWindow.cs`）共通の `FtpTransferEngine.ConnectionUiExplicitState` を導入し、ポート番号・WebDAV ルートベースパス `"/"`・S3 HTTPS（`S3UseHttp = false`）の明示設定と初期値／自動抽出を厳密分離。矛盾時は日英ローカライズ済みメッセージ（`msg.conn_conflict_*`）で接続・保存をブロックし、保存済みブックマークの整合性を維持。
+- **P2-01（GUI 独自の完全検証キャッシュ廃止と最新メタデータ検証の一貫利用）**: `MainForm.cs` および `DesktopDialogs.cs` の独自キャッシュ `lastFreshVerifyResults` を廃止し、一覧更新時は常に Core 側の `EvaluatePreservationRecordMetadataFast(hr, activeVerifyRunToken)` を実行するよう修正。同一画面を開いたまま保全ファイルが削除・変更された場合も即座に欠損／再検証要を反映し、2 回目の完全検証を途中キャンセルした場合も 1 回目の結果を今回の検証済みとして誤表示せず「過去の完全検証（今回は内容未再検証）」へ正確に降格表示（大容量ファイルの同期読込なし・削除／復元前ガード未変更）。
+- **P2-02（マニフェストおよび保全ファイルへのアクセス障害・一時 I/O 障害の正確な分類）**: `VerifyPreservationManifestCore()` と `ComputePreservedFilesStatFingerprint()` で `File.Exists()` による欠損誤分類を廃止し、直接ファイルオープン／`File.GetAttributes()` の OS 例外から `ManifestMissing`・`ManifestCorrupt`・`AccessDenied`・`TransientIoError`・`MissingPreservedFiles` を厳密分離。`VerifyPreservationManifestMetadataOnlyWithStatusStrict()` により 1 件のマニフェスト障害でも全件検証を止めず、削除・復元前の厳格ガードは引き続き安全側へ停止。
+- **回帰テスト追加（`AutoRecovery2Tests.cs` 計 102 件）**: 8443→明示標準ポート 443 の URL 切替＆矛盾検出（日英）・明示 `"/"` と URL パスの矛盾・明示 S3 HTTPS と `http://` URL の矛盾・ブックマーク往復一致、完全検証後のファイル削除即時検知＆再検証途中キャンセル後の過去キャッシュ降格表示、マニフェスト欠損・JSON 破損・アクセス拒否／排他ロック（`AccessDenied` / `TransientIoError`）の厳密分類と厳格ガード維持の 3 件を追加。
+
 ## [2.3.27] - 2026-12-20
 
 ### 接続 URL 変更時の設定分離・保全検証キャッシュ表示改善・個別エラー耐性強化（v2.3.26 レビュー全3件の完全修正・Schema 13 / マニフェスト Schema 3 維持）

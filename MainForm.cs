@@ -15,7 +15,7 @@ namespace FTPDX;
 
 public class MainForm : Form
 {
-    private const string AppVersion = "v2.3.27";
+    private const string AppVersion = "v2.3.28";
 
     private readonly FtpTransferEngine _engine = new();
     private CancellationTokenSource? _transferCts;
@@ -176,8 +176,7 @@ public class MainForm : Form
     private Label _lblWebDavBase = null!;
     private readonly TextBox _txtWebDavBasePath = new() { Text = "/", Width = 260, Anchor = AnchorStyles.Left };
     private bool _suppressExplicitAdvancedEvents;
-    private bool _webDavBasePathIsExplicit;
-    private bool _s3UseHttpIsExplicit;
+    private readonly FtpTransferEngine.ConnectionUiExplicitState _connExplicitState = new();
     private Label _lblWebDavHint = null!;
     private Label _lblS3Bucket = null!;
     private readonly TextBox _txtS3Bucket = new() { Width = 155, Anchor = AnchorStyles.Left };
@@ -1914,7 +1913,7 @@ public class MainForm : Form
     private FtpTransferEngine.ConnectionResolutionResult BuildConnectionResolutionFromUi()
     {
         var enc = GetSelectedEncryptionOption();
-        return FtpTransferEngine.ResolveConnectionInfoFromInputs(
+        return _connExplicitState.Resolve(
             rawHost: GetEffectiveHostInput(enc),
             port: (int)_numPort.Value,
             user: _txtUser.Text,
@@ -1927,9 +1926,7 @@ public class MainForm : Form
             s3Region: _cmbS3Region.Text,
             s3ForcePathStyle: _chkS3ForcePathStyle.Checked,
             s3UseHttp: _chkS3UseHttp.Checked,
-            s3SessionToken: _txtS3SessionToken.Text,
-            webDavBasePathIsExplicit: _webDavBasePathIsExplicit,
-            s3UseHttpIsExplicit: _s3UseHttpIsExplicit);
+            s3SessionToken: _txtS3SessionToken.Text);
     }
 
     private FtpConnectionInfo BuildConnectionInfoFromUi()
@@ -1944,7 +1941,13 @@ public class MainForm : Form
             int curPort = (int)_numPort.Value;
             if (EncryptionOptionExtensions.IsStandardDefaultPort(curPort))
             {
-                _numPort.Value = enc.GetDefaultPort(_chkS3UseHttp.Checked);
+                _suppressExplicitAdvancedEvents = true;
+                try
+                {
+                    _numPort.Value = enc.GetDefaultPort(_chkS3UseHttp.Checked);
+                    _connExplicitState.OnPortResetToDefault();
+                }
+                finally { _suppressExplicitAdvancedEvents = false; }
             }
         }
 
@@ -3429,13 +3432,17 @@ public class MainForm : Form
         _chkAllowInvalidCert.CheckedChanged += (_, _) => UpdateConnectionSecurityFlagsUi();
         _chkS3UseHttp.CheckedChanged += (_, _) =>
         {
-            if (!_suppressExplicitAdvancedEvents) _s3UseHttpIsExplicit = _chkS3UseHttp.Checked;
+            if (!_suppressExplicitAdvancedEvents) _connExplicitState.OnS3UseHttpExplicitlySet();
             UpdateConnectionSecurityFlagsUi();
         };
         _txtWebDavBasePath.TextChanged += (_, _) =>
         {
-            if (!_suppressExplicitAdvancedEvents)
-                _webDavBasePathIsExplicit = WebDavRemoteStorageClient.NormalizeWebDavBasePath(_txtWebDavBasePath.Text) != "/";
+            if (!_suppressExplicitAdvancedEvents) _connExplicitState.OnWebDavBasePathExplicitlySet();
+            UpdateConnectionSecurityFlagsUi();
+        };
+        _numPort.ValueChanged += (_, _) =>
+        {
+            if (!_suppressExplicitAdvancedEvents && !_suppressEncryptionPortHint) _connExplicitState.OnPortEditedByUser();
             UpdateConnectionSecurityFlagsUi();
         };
         _txtSftpKeyPath.TextChanged += (_, _) => UpdateConnectionSecurityFlagsUi();
@@ -6268,7 +6275,7 @@ public class MainForm : Form
         var btnClose = CreateButton(T("common.close"), padH: 12);
         btnClose.Click += (_, _) => form.Close();
 
-        // v2.3.27: 従来の 7 個の個別操作ボタンは「詳細・個別操作 ▾」ドロップダウンへ集約し、迷わず操作できる 5 ボタン構成へ刷新
+        // v2.3.28: 従来の 7 個の個別操作ボタンは「詳細・個別操作 ▾」ドロップダウンへ集約し、迷わず操作できる 5 ボタン構成へ刷新
         var btnInspect = new ToolStripMenuItem(T("recovery.btn_inspect"));
         var btnDownloadCand = new ToolStripMenuItem(T("recovery.btn_download_cand"));
         var btnRestoreSelected = new ToolStripMenuItem(T("recovery.btn_restore_selected"));
@@ -6426,7 +6433,7 @@ public class MainForm : Form
                              $"保留理由   : {blockLine}{retainedBanner}";
         }
 
-        Dictionary<string, PreservationVerificationResult>? lastFreshVerifyResults = null;
+        string? activeVerifyRunToken = null;
         Action? refreshRetainedHistoryUi = null;
         void PopulateEntriesToList(IReadOnlyList<UploadJournalEntry> latest, bool preserveBatchStatuses = false)
         {
@@ -6956,6 +6963,8 @@ public class MainForm : Form
             if (currentRetainedHistory.Count == 0) return;
             var cts = new CancellationTokenSource();
             fullVerifyCts = cts;
+            activeVerifyRunToken = null;
+            string runToken = Guid.NewGuid().ToString("N");
             btnVerifyFullAsync.Text = T("recovery.btn_verify_preserved_cancel");
             lblVerifyStatus.Text = T("recovery.verify_progress", 0, currentRetainedHistory.Count);
             try
@@ -6965,8 +6974,8 @@ public class MainForm : Form
                     if (!form.IsDisposed) lblVerifyStatus.Text = T("recovery.verify_progress", p.Completed, p.Total);
                 });
                 var snapshot = currentRetainedHistory.ToList();
-                var freshResults = await FtpTransferEngine.VerifyRetainedPreservationRecordsFullAsync(snapshot, prog, cts.Token);
-                lastFreshVerifyResults = freshResults;
+                var freshResults = await FtpTransferEngine.VerifyRetainedPreservationRecordsFullAsync(snapshot, prog, cts.Token, verifyRunToken: runToken);
+                activeVerifyRunToken = runToken;
                 if (!form.IsDisposed)
                 {
                     refreshRetainedHistoryUi?.Invoke();
@@ -6976,7 +6985,12 @@ public class MainForm : Form
             }
             catch (OperationCanceledException)
             {
-                if (!form.IsDisposed) lblVerifyStatus.Text = T("recovery.verify_canceled");
+                activeVerifyRunToken = null;
+                if (!form.IsDisposed)
+                {
+                    refreshRetainedHistoryUi?.Invoke();
+                    lblVerifyStatus.Text = T("recovery.verify_canceled");
+                }
             }
             catch (Exception ex)
             {
@@ -7016,10 +7030,7 @@ public class MainForm : Form
             foreach (var hr in currentRetainedHistory)
             {
                 if (hr.RetainedServerAuxiliaryPaths == null) continue;
-                string cKey = FtpTransferEngine.GetPreservationVerifyCacheKey(hr);
-                PreservationVerificationResult vr = (lastFreshVerifyResults != null && lastFreshVerifyResults.TryGetValue(cKey, out var freshVr))
-                    ? freshVr
-                    : FtpTransferEngine.EvaluatePreservationRecordMetadataFast(hr);
+                PreservationVerificationResult vr = FtpTransferEngine.EvaluatePreservationRecordMetadataFast(hr, activeVerifyRunToken);
                 evalList.Add(vr);
                 string verifyLabel = FtpTransferEngine.FormatPreservationVerificationResult(vr, T);
                 foreach (string rp in hr.RetainedServerAuxiliaryPaths)
@@ -8439,12 +8450,11 @@ public class MainForm : Form
             {
                 string loadedDavBase = string.IsNullOrWhiteSpace(b.WebDavBasePath) ? "/" : b.WebDavBasePath;
                 _txtWebDavBasePath.Text = loadedDavBase;
-                _webDavBasePathIsExplicit = WebDavRemoteStorageClient.NormalizeWebDavBasePath(loadedDavBase) != "/";
                 _txtS3Bucket.Text = b.S3Bucket ?? "";
                 _cmbS3Region.Text = string.IsNullOrWhiteSpace(b.S3Region) ? "ap-northeast-1" : b.S3Region;
                 _chkS3ForcePathStyle.Checked = b.S3ForcePathStyle;
                 _chkS3UseHttp.Checked = b.S3UseHttp;
-                _s3UseHttpIsExplicit = b.S3UseHttp;
+                _connExplicitState.ApplyLoadedBookmark(b);
             }
             finally { _suppressExplicitAdvancedEvents = false; }
             _txtS3SessionToken.Text = b.S3SessionToken;

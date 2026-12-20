@@ -5650,13 +5650,114 @@ public class FtpTransferEngine : IAsyncDisposable
         FtpConnectionInfo Info,
         bool WebDavBasePathAutoExtracted,
         bool S3UseHttpAutoExtracted,
-        string? ConflictMessage = null);
+        string? ConflictMessage = null,
+        bool PortAutoExtracted = false);
 
     /// <summary>
-    /// v2.3.26 / v2.3.27 (P1-01): Windows (WinForms) と macOS・Linux (Avalonia) で完全共通の接続情報正規化・矛盾検出処理。
-    /// ・URL から自動抽出した設定と利用者が明示的に設定した値を区別する。
-    /// ・WebDAV URL と明示ベースパスが異なる場合、または S3 HTTPS URL と明示 HTTP フラグが矛盾する場合、
-    ///   あるいは WebDAV URL スキームと選択プロトコルが矛盾する場合は ConflictMessage を返して誤接続を防止する。
+    /// v2.3.28 (P1-01): Windows (WinForms) と macOS・Linux (Avalonia) で完全共有する接続入力の明示設定状態管理。
+    /// URL からの自動抽出値と利用者の明示設定（ルート "/" や S3 HTTPS = false、ポート番号を含む）を厳密に区別する。
+    /// </summary>
+    public sealed class ConnectionUiExplicitState
+    {
+        public bool PortIsExplicit { get; private set; }
+        public bool WebDavBasePathIsExplicit { get; private set; }
+        public bool S3UseHttpIsExplicit { get; private set; }
+
+        public void ResetForProtocolChange()
+        {
+            PortIsExplicit = false;
+            WebDavBasePathIsExplicit = false;
+            S3UseHttpIsExplicit = false;
+        }
+
+        public void OnPortEditedByUser() => PortIsExplicit = true;
+        public void OnPortResetToDefault() => PortIsExplicit = false;
+        public void OnWebDavBasePathExplicitlySet() => WebDavBasePathIsExplicit = true;
+        public void OnS3UseHttpExplicitlySet() => S3UseHttpIsExplicit = true;
+
+        public void ApplyLoadedBookmark(FtpBookmark bookmark)
+        {
+            var enc = BookmarkManager.ResolveEffectiveUiEncryption(bookmark);
+            int defaultPort = enc.GetDefaultPort(bookmark.S3UseHttp);
+            PortIsExplicit = bookmark.Port > 0 && bookmark.Port != defaultPort;
+            WebDavBasePathIsExplicit = WebDavRemoteStorageClient.NormalizeWebDavBasePath(bookmark.WebDavBasePath) != "/";
+            S3UseHttpIsExplicit = bookmark.S3UseHttp;
+        }
+
+        public ConnectionResolutionResult Resolve(
+            string? rawHost,
+            int port,
+            string? user,
+            string? password,
+            EncryptionOption encryption,
+            bool allowInvalidCert,
+            string? sftpPrivateKeyPath = null,
+            string? webDavBasePath = null,
+            string? s3Bucket = null,
+            string? s3Region = null,
+            bool s3ForcePathStyle = false,
+            bool s3UseHttp = false,
+            string? s3SessionToken = null)
+            => ResolveConnectionInfoFromInputs(
+                rawHost, port, user, password, encryption, allowInvalidCert,
+                sftpPrivateKeyPath, webDavBasePath, s3Bucket, s3Region, s3ForcePathStyle, s3UseHttp, s3SessionToken,
+                webDavBasePathIsExplicit: WebDavBasePathIsExplicit,
+                s3UseHttpIsExplicit: S3UseHttpIsExplicit,
+                portIsExplicit: PortIsExplicit);
+    }
+
+    /// <summary>
+    /// v2.3.28 (P1-01): Uri.IsDefaultPort が標準ポート (:443 / :80) 明示時にも true を返す制約を回避し、
+    /// 生の URL 文字列の authority 部に明示された :port を正確に抽出する（IPv6 リテラル対応）。
+    /// </summary>
+    internal static bool TryExtractExplicitUrlPort(string? rawUrl, out int explicitPort)
+    {
+        explicitPort = 0;
+        if (string.IsNullOrWhiteSpace(rawUrl)) return false;
+        string s = rawUrl.Trim();
+        int schemeEnd = s.IndexOf("://", StringComparison.Ordinal);
+        if (schemeEnd <= 0) return false;
+        int authStart = schemeEnd + 3;
+        int authEnd = s.IndexOfAny(new[] { '/', '?', '#' }, authStart);
+        string authority = authEnd >= 0 ? s[authStart..authEnd] : s[authStart..];
+        int atIdx = authority.LastIndexOf('@');
+        string hostPort = atIdx >= 0 ? authority[(atIdx + 1)..] : authority;
+        if (string.IsNullOrEmpty(hostPort)) return false;
+
+        string portPart;
+        if (hostPort.StartsWith('['))
+        {
+            int closeBracket = hostPort.IndexOf(']');
+            if (closeBracket < 0 || closeBracket + 2 > hostPort.Length || hostPort[closeBracket + 1] != ':')
+                return false;
+            portPart = hostPort[(closeBracket + 2)..];
+        }
+        else
+        {
+            int firstColon = hostPort.IndexOf(':');
+            int lastColon = hostPort.LastIndexOf(':');
+            if (firstColon < 0 || firstColon != lastColon || lastColon + 1 >= hostPort.Length)
+                return false;
+            portPart = hostPort[(lastColon + 1)..];
+        }
+
+        if (portPart.Length is 0 or > 5) return false;
+        for (int i = 0; i < portPart.Length; i++)
+        {
+            if (portPart[i] < '0' || portPart[i] > '9') return false;
+        }
+        if (int.TryParse(portPart, out int parsedPort) && parsedPort is >= 1 and <= 65535)
+        {
+            explicitPort = parsedPort;
+            return true;
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// v2.3.26 / v2.3.27 / v2.3.28 (P1-01): Windows (WinForms) と macOS・Linux (Avalonia) で完全共通の接続情報正規化・矛盾検出処理。
+    /// ・URL に明示された標準ポート (:443 / :80) も含めて正確に解析し、明示ポート入力欄との矛盾を検出。
+    /// ・明示的な WebDAV ルートベースパス ("/") や明示的な S3 HTTPS (S3UseHttp=false) と URL の矛盾も日英メッセージ付きでブロック。
     /// </summary>
     public static ConnectionResolutionResult ResolveConnectionInfoFromInputs(
         string? rawHost,
@@ -5673,7 +5774,8 @@ public class FtpTransferEngine : IAsyncDisposable
         bool s3UseHttp = false,
         string? s3SessionToken = null,
         bool webDavBasePathIsExplicit = false,
-        bool s3UseHttpIsExplicit = false)
+        bool s3UseHttpIsExplicit = false,
+        bool portIsExplicit = false)
     {
         string trimmedRawHost = (rawHost ?? "").Trim();
         int effectivePort = Math.Clamp(port, 1, 65535);
@@ -5682,8 +5784,14 @@ public class FtpTransferEngine : IAsyncDisposable
         bool effectiveS3UseHttp = s3UseHttp;
         bool webDavAutoExtracted = false;
         bool s3HttpAutoExtracted = false;
+        bool portAutoExtracted = false;
         string? conflictMessage = null;
         string host = trimmedRawHost;
+
+        void AddConflict(string msg)
+        {
+            if (string.IsNullOrWhiteSpace(conflictMessage)) conflictMessage = msg;
+        }
 
         if ((encryption.IsWebDav() || encryption.IsS3()) &&
             (trimmedRawHost.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
@@ -5694,32 +5802,44 @@ public class FtpTransferEngine : IAsyncDisposable
             host = parsedUrl.Host;
             bool urlIsHttp = parsedUrl.Scheme.Equals("http", StringComparison.OrdinalIgnoreCase);
             bool urlIsHttps = parsedUrl.Scheme.Equals("https", StringComparison.OrdinalIgnoreCase);
+            bool hasExplicitUrlPort = TryExtractExplicitUrlPort(trimmedRawHost, out int explicitUrlPort);
 
-            if (!parsedUrl.IsDefaultPort && parsedUrl.Port is >= 1 and <= 65535)
+            if (hasExplicitUrlPort)
             {
-                effectivePort = parsedUrl.Port;
+                if (portIsExplicit && effectivePort != explicitUrlPort)
+                {
+                    AddConflict(LocalizationManager.T("msg.conn_conflict_url_port", explicitUrlPort, effectivePort));
+                }
+                else
+                {
+                    effectivePort = explicitUrlPort;
+                    portAutoExtracted = true;
+                }
+            }
+            else if (!portIsExplicit)
+            {
+                effectivePort = urlIsHttp ? 80 : 443;
             }
 
             if (encryption.IsWebDav())
             {
                 if (encryption == EncryptionOption.WebDavHttps && urlIsHttp)
                 {
-                    conflictMessage = $"入力された WebDAV URL ({parsedUrl.Scheme}://) と選択中のプロトコル (WebDAV HTTPS) が一致しません。プロトコルまたは URL を確認してください。";
+                    AddConflict(LocalizationManager.T("msg.conn_conflict_webdav_scheme", parsedUrl.Scheme, "WebDAV HTTPS"));
                 }
                 else if (encryption == EncryptionOption.WebDavHttp && urlIsHttps)
                 {
-                    conflictMessage = $"入力された WebDAV URL ({parsedUrl.Scheme}://) と選択中のプロトコル (WebDAV HTTP) が一致しません。プロトコルまたは URL を確認してください。";
+                    AddConflict(LocalizationManager.T("msg.conn_conflict_webdav_scheme", parsedUrl.Scheme, "WebDAV HTTP"));
                 }
 
                 string urlBase = WebDavRemoteStorageClient.NormalizeWebDavBasePath(parsedUrl.AbsolutePath);
                 if (urlBase != "/")
                 {
-                    if (webDavBasePathIsExplicit && explicitWebDavBase != "/" &&
-                        !string.Equals(explicitWebDavBase, urlBase, StringComparison.Ordinal))
+                    if (webDavBasePathIsExplicit && !string.Equals(explicitWebDavBase, urlBase, StringComparison.Ordinal))
                     {
-                        conflictMessage = $"WebDAV URL のベースパス ({urlBase}) と明示設定されているベースパス ({explicitWebDavBase}) が矛盾しています。誤接続を防ぐため接続・保存を中止しました。";
+                        AddConflict(LocalizationManager.T("msg.conn_conflict_webdav_basepath", urlBase, explicitWebDavBase));
                     }
-                    else if (!webDavBasePathIsExplicit || explicitWebDavBase == "/")
+                    else if (!webDavBasePathIsExplicit)
                     {
                         webDavBase = urlBase;
                         webDavAutoExtracted = true;
@@ -5735,20 +5855,27 @@ public class FtpTransferEngine : IAsyncDisposable
             {
                 if (urlIsHttp)
                 {
-                    effectiveS3UseHttp = true;
-                    s3HttpAutoExtracted = !s3UseHttpIsExplicit || !s3UseHttp;
-                    if (parsedUrl.IsDefaultPort) effectivePort = 80;
+                    if (s3UseHttpIsExplicit && !s3UseHttp)
+                    {
+                        AddConflict(LocalizationManager.T("msg.conn_conflict_s3_http_vs_https"));
+                    }
+                    else
+                    {
+                        effectiveS3UseHttp = true;
+                        s3HttpAutoExtracted = !s3UseHttpIsExplicit;
+                        if (!hasExplicitUrlPort && !portIsExplicit) effectivePort = 80;
+                    }
                 }
                 else if (urlIsHttps)
                 {
                     if (s3UseHttpIsExplicit && s3UseHttp)
                     {
-                        conflictMessage = "入力された S3 URL は https:// ですが、詳細設定で HTTP (平文) が明示的に有効になっています。通信方式の矛盾を解消してから接続・保存してください。";
+                        AddConflict(LocalizationManager.T("msg.conn_conflict_s3_https_vs_http"));
                     }
                     else
                     {
                         effectiveS3UseHttp = false;
-                        if (parsedUrl.IsDefaultPort && effectivePort == 80) effectivePort = 443;
+                        if (!hasExplicitUrlPort && !portIsExplicit) effectivePort = 443;
                     }
                 }
             }
@@ -5781,7 +5908,7 @@ public class FtpTransferEngine : IAsyncDisposable
             S3ForcePathStyle: s3ForcePathStyle,
             S3UseHttp: effectiveS3UseHttp,
             S3SessionToken: (s3SessionToken ?? "").Trim());
-        return new ConnectionResolutionResult(info, webDavAutoExtracted, s3HttpAutoExtracted, conflictMessage);
+        return new ConnectionResolutionResult(info, webDavAutoExtracted, s3HttpAutoExtracted, conflictMessage, portAutoExtracted);
     }
 
     public static FtpConnectionInfo NormalizeConnectionInfoFromInputs(
@@ -5802,7 +5929,8 @@ public class FtpTransferEngine : IAsyncDisposable
             rawHost, port, user, password, encryption, allowInvalidCert,
             sftpPrivateKeyPath, webDavBasePath, s3Bucket, s3Region, s3ForcePathStyle, s3UseHttp, s3SessionToken,
             webDavBasePathIsExplicit: WebDavRemoteStorageClient.NormalizeWebDavBasePath(webDavBasePath) != "/",
-            s3UseHttpIsExplicit: s3UseHttp).Info;
+            s3UseHttpIsExplicit: s3UseHttp,
+            portIsExplicit: false).Info;
 
     /// <summary>
     /// v2.3.26 (P1-01): 正規化済み FtpConnectionInfo の接続設定（Host / Port / WebDavBasePath / S3UseHttp 等）を
@@ -10158,10 +10286,11 @@ public class FtpTransferEngine : IAsyncDisposable
             expectedManifestSha256,
             verifyPreservedFilesOnDisk: true,
             out verifiedManifest,
+            out _,
             out failureReason);
 
     /// <summary>
-    /// v2.3.25 (P2-01): マニフェスト本体の正規化 SHA-256 と外側重複メタデータ整合のみを厳密検証する（履歴参照時のPC側保全ファイル欠損確認用）。
+    /// v2.3.25 / v2.3.28 (P2-01 / P2-02): マニフェスト本体の正規化 SHA-256 と外側重複メタデータ整合のみを厳密検証する。
     /// 削除ガード・復元ガードには必ず VerifyFullCandidatePreservationManifestStrict (ファイル実体検証あり) を使用する。
     /// </summary>
     internal static bool VerifyPreservationManifestMetadataOnlyStrict(
@@ -10174,6 +10303,21 @@ public class FtpTransferEngine : IAsyncDisposable
             expectedManifestSha256,
             verifyPreservedFilesOnDisk: false,
             out verifiedManifest,
+            out _,
+            out failureReason);
+
+    internal static bool VerifyPreservationManifestMetadataOnlyWithStatusStrict(
+        string manifestPath,
+        string? expectedManifestSha256,
+        out RecoveryPreservationManifest? verifiedManifest,
+        out PreservationVerificationStatus failureStatus,
+        out string failureReason)
+        => VerifyPreservationManifestCore(
+            manifestPath,
+            expectedManifestSha256,
+            verifyPreservedFilesOnDisk: false,
+            out verifiedManifest,
+            out failureStatus,
             out failureReason);
 
     private static bool VerifyPreservationManifestCore(
@@ -10181,18 +10325,55 @@ public class FtpTransferEngine : IAsyncDisposable
         string? expectedManifestSha256,
         bool verifyPreservedFilesOnDisk,
         out RecoveryPreservationManifest? verifiedManifest,
+        out PreservationVerificationStatus failureStatus,
         out string failureReason)
     {
         verifiedManifest = null;
+        failureStatus = PreservationVerificationStatus.ManifestCorrupt;
         failureReason = "";
-        if (string.IsNullOrWhiteSpace(manifestPath) || !File.Exists(manifestPath))
+        if (string.IsNullOrWhiteSpace(manifestPath))
         {
+            failureStatus = PreservationVerificationStatus.ManifestMissing;
+            failureReason = "保全マニフェストのパスが未指定です。";
+            return false;
+        }
+
+        // v2.3.28 (P2-02): File.Exists() に頼らず直接オープンして OS 例外から
+        // 欠損 (ManifestMissing)・アクセス拒否 (AccessDenied)・一時 I/O 障害 (TransientIoError) を正確に分離する。
+        string rawJson;
+        try
+        {
+            using var fs = new FileStream(manifestPath, FileMode.Open, FileAccess.Read, FileShare.Read);
+            using var sr = new StreamReader(fs, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
+            rawJson = sr.ReadToEnd();
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+        {
+            failureStatus = PreservationVerificationStatus.ManifestMissing;
             failureReason = "保全マニフェストが見つかりません。";
             return false;
         }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or System.Security.SecurityException)
+        {
+            failureStatus = PreservationVerificationStatus.AccessDenied;
+            failureReason = $"保全マニフェストへのアクセスが拒否されました: {ex.Message}";
+            return false;
+        }
+        catch (IOException ex)
+        {
+            failureStatus = PreservationVerificationStatus.TransientIoError;
+            failureReason = $"保全マニフェスト読み込み中に一時I/O障害が発生しました: {ex.Message}";
+            return false;
+        }
+        catch (Exception ex)
+        {
+            failureStatus = PreservationVerificationStatus.ManifestCorrupt;
+            failureReason = $"保全マニフェスト読み込みエラー: {ex.Message}";
+            return false;
+        }
+
         try
         {
-            string rawJson = File.ReadAllText(manifestPath, Encoding.UTF8);
             using var jdoc = JsonDocument.Parse(rawJson);
             var rootEl = jdoc.RootElement;
             if (rootEl.ValueKind != JsonValueKind.Object ||
@@ -10337,10 +10518,32 @@ public class FtpTransferEngine : IAsyncDisposable
             }
 
             verifiedManifest = parsed;
+            failureStatus = verifyPreservedFilesOnDisk
+                ? PreservationVerificationStatus.FullSha256Verified
+                : PreservationVerificationStatus.MetadataVerified;
             return true;
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+        {
+            failureStatus = PreservationVerificationStatus.MissingPreservedFiles;
+            failureReason = $"保全ファイルが見つかりません: {ex.Message}";
+            return false;
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or System.Security.SecurityException)
+        {
+            failureStatus = PreservationVerificationStatus.AccessDenied;
+            failureReason = $"保全データへのアクセスが拒否されました: {ex.Message}";
+            return false;
+        }
+        catch (IOException ex)
+        {
+            failureStatus = PreservationVerificationStatus.TransientIoError;
+            failureReason = $"保全データ検証中の一時I/O障害: {ex.Message}";
+            return false;
         }
         catch (Exception ex)
         {
+            failureStatus = PreservationVerificationStatus.ManifestCorrupt;
             failureReason = $"保全マニフェスト検証エラー: {ex.Message}";
             return false;
         }
@@ -12593,10 +12796,13 @@ public class FtpTransferEngine : IAsyncDisposable
                     statDetail = $"保全ファイルパスが保全フォルダ外を指しています: {cand.RelativeLocalPath}";
                     return "";
                 }
-                if (!File.Exists(localFile))
+                // v2.3.28 (P2-02): File.Exists() は親フォルダのアクセス拒否でも false を返すため
+                // File.GetAttributes() を使用して欠損とアクセス拒否 (UnauthorizedAccessException) を正確に分離する。
+                FileAttributes attrs = File.GetAttributes(localFile);
+                if ((attrs & FileAttributes.Directory) != 0)
                 {
                     statStatus = PreservationVerificationStatus.MissingPreservedFiles;
-                    statDetail = $"PC保全ファイル欠損: {localFile}";
+                    statDetail = $"PC保全ファイルが通常ファイルではなくフォルダになっています: {localFile}";
                     return "";
                 }
                 var fi = new FileInfo(localFile);
@@ -12649,27 +12855,25 @@ public class FtpTransferEngine : IAsyncDisposable
                 new PreservationVerificationResult(PreservationVerificationStatus.TransientIoError, $"{context}: I/Oエラー ({ex.Message})", nowUtc, FullSha256Checked: false)
         };
 
-    public static PreservationVerificationResult EvaluatePreservationRecordMetadataFast(PreservationCompletionRecord? rec)
+    public static PreservationVerificationResult EvaluatePreservationRecordMetadataFast(
+        PreservationCompletionRecord? rec,
+        string? activeVerifyRunToken = null)
     {
         DateTime nowUtc = DateTime.UtcNow;
         if (rec == null || string.IsNullOrWhiteSpace(rec.ManifestPath))
         {
             return new PreservationVerificationResult(PreservationVerificationStatus.ManifestMissing, "マニフェスト不在", nowUtc, FullSha256Checked: false);
         }
+        string cacheKey = BuildPreservationVerifyCacheKey(rec);
         try
         {
-            if (!File.Exists(rec.ManifestPath))
+            if (!VerifyPreservationManifestMetadataOnlyWithStatusStrict(
+                    rec.ManifestPath, rec.ManifestContentSha256, out var man, out var manFailStatus, out string manErr) || man == null)
             {
-                PreservationFullVerifyCache.TryRemove(BuildPreservationVerifyCacheKey(rec), out _);
-                return new PreservationVerificationResult(PreservationVerificationStatus.ManifestMissing, "マニフェスト不在", nowUtc, FullSha256Checked: false);
-            }
-            if (!VerifyPreservationManifestMetadataOnlyStrict(rec.ManifestPath, rec.ManifestContentSha256, out var man, out string manErr) || man == null)
-            {
-                PreservationFullVerifyCache.TryRemove(BuildPreservationVerifyCacheKey(rec), out _);
-                return new PreservationVerificationResult(PreservationVerificationStatus.ManifestCorrupt, manErr, nowUtc, FullSha256Checked: false);
+                PreservationFullVerifyCache.TryRemove(cacheKey, out _);
+                return new PreservationVerificationResult(manFailStatus, manErr, nowUtc, FullSha256Checked: false);
             }
             string fp = ComputePreservedFilesStatFingerprint(man, out var statStatus, out string statDetail);
-            string cacheKey = BuildPreservationVerifyCacheKey(rec);
             if (statStatus != PreservationVerificationStatus.MetadataVerified)
             {
                 PreservationFullVerifyCache.TryRemove(cacheKey, out _);
@@ -12679,6 +12883,12 @@ public class FtpTransferEngine : IAsyncDisposable
             {
                 if (string.Equals(cached.FilesFingerprint, fp, StringComparison.Ordinal))
                 {
+                    bool isCurrentFreshRun = !string.IsNullOrWhiteSpace(activeVerifyRunToken) &&
+                                             string.Equals(cached.VerifyRunToken, activeVerifyRunToken, StringComparison.Ordinal);
+                    if (isCurrentFreshRun)
+                    {
+                        return cached;
+                    }
                     if (cached.Status == PreservationVerificationStatus.FullSha256Verified)
                     {
                         return new PreservationVerificationResult(
@@ -12686,7 +12896,8 @@ public class FtpTransferEngine : IAsyncDisposable
                             $"過去の完全検証結果（サイズ・更新日時一致／今回は内容未再検証）: {cached.VerifiedAtUtc:yyyy-MM-dd HH:mm:ss}Z",
                             cached.VerifiedAtUtc,
                             FullSha256Checked: false,
-                            FilesFingerprint: fp);
+                            FilesFingerprint: fp,
+                            VerifyRunToken: cached.VerifyRunToken);
                     }
                     if (cached.Status == PreservationVerificationStatus.ContentHashMismatch)
                     {
@@ -12695,7 +12906,8 @@ public class FtpTransferEngine : IAsyncDisposable
                             $"過去の完全検証で内容不一致検知: {cached.VerifiedAtUtc:yyyy-MM-dd HH:mm:ss}Z",
                             cached.VerifiedAtUtc,
                             FullSha256Checked: false,
-                            FilesFingerprint: fp);
+                            FilesFingerprint: fp,
+                            VerifyRunToken: cached.VerifyRunToken);
                     }
                 }
                 else
@@ -12723,7 +12935,8 @@ public class FtpTransferEngine : IAsyncDisposable
 
     public static async Task<PreservationVerificationResult> VerifyPreservationRecordFullAsync(
         PreservationCompletionRecord rec,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        string? verifyRunToken = null)
     {
         return await Task.Run(async () =>
         {
@@ -12734,19 +12947,16 @@ public class FtpTransferEngine : IAsyncDisposable
                 return new PreservationVerificationResult(PreservationVerificationStatus.ManifestMissing, "マニフェスト不在", nowUtc, FullSha256Checked: false);
             }
             string cacheKey = BuildPreservationVerifyCacheKey(rec);
+            string effectiveToken = verifyRunToken ?? "";
             RecoveryPreservationManifest? man;
             string fpBefore;
             try
             {
-                if (!File.Exists(rec.ManifestPath))
+                if (!VerifyPreservationManifestMetadataOnlyWithStatusStrict(
+                        rec.ManifestPath, rec.ManifestContentSha256, out man, out var manFailStatus, out string manErr) || man == null)
                 {
                     PreservationFullVerifyCache.TryRemove(cacheKey, out _);
-                    return new PreservationVerificationResult(PreservationVerificationStatus.ManifestMissing, "マニフェスト不在", nowUtc, FullSha256Checked: false);
-                }
-                if (!VerifyPreservationManifestMetadataOnlyStrict(rec.ManifestPath, rec.ManifestContentSha256, out man, out string manErr) || man == null)
-                {
-                    PreservationFullVerifyCache.TryRemove(cacheKey, out _);
-                    return new PreservationVerificationResult(PreservationVerificationStatus.ManifestCorrupt, manErr, nowUtc, FullSha256Checked: false);
+                    return new PreservationVerificationResult(manFailStatus, manErr, nowUtc, FullSha256Checked: false);
                 }
                 fpBefore = ComputePreservedFilesStatFingerprint(man, out var statStatus, out string statDetail);
                 if (statStatus != PreservationVerificationStatus.MetadataVerified)
@@ -12814,7 +13024,8 @@ public class FtpTransferEngine : IAsyncDisposable
                         $"PC保全ファイル SHA-256 不一致: {localFile}",
                         DateTime.UtcNow,
                         FullSha256Checked: true,
-                        FilesFingerprint: fpBefore);
+                        FilesFingerprint: fpBefore,
+                        VerifyRunToken: effectiveToken);
                     PreservationFullVerifyCache[cacheKey] = mismatchRes;
                     return mismatchRes;
                 }
@@ -12843,7 +13054,8 @@ public class FtpTransferEngine : IAsyncDisposable
                 "全PC保全ファイルのSHA-256一致",
                 DateTime.UtcNow,
                 FullSha256Checked: true,
-                FilesFingerprint: fpAfter);
+                FilesFingerprint: fpAfter,
+                VerifyRunToken: effectiveToken);
             PreservationFullVerifyCache[cacheKey] = okRes;
             return okRes;
         }, ct).ConfigureAwait(false);
@@ -12855,7 +13067,8 @@ public class FtpTransferEngine : IAsyncDisposable
     public static async Task<Dictionary<string, PreservationVerificationResult>> VerifyRetainedPreservationRecordsFullAsync(
         IReadOnlyList<PreservationCompletionRecord> records,
         IProgress<(int Completed, int Total, string RemotePath)>? progress = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        string? verifyRunToken = null)
     {
         var results = new Dictionary<string, PreservationVerificationResult>(StringComparer.Ordinal);
         if (records == null || records.Count == 0) return results;
@@ -12866,7 +13079,7 @@ public class FtpTransferEngine : IAsyncDisposable
             PreservationVerificationResult vr;
             try
             {
-                vr = await VerifyPreservationRecordFullAsync(rec, ct).ConfigureAwait(false);
+                vr = await VerifyPreservationRecordFullAsync(rec, ct, verifyRunToken).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
