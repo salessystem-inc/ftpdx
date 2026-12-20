@@ -858,6 +858,7 @@ internal static class DesktopDialogs
             btnClose.IsEnabled = !busy;
         }
 
+        Dictionary<string, PreservationVerificationResult>? lastFreshVerifyResults = null;
         Action? refreshRetainedHistoryUi = null;
         async Task ReloadEntriesAsync()
         {
@@ -977,19 +978,26 @@ internal static class DesktopDialogs
 
         btnCopyAiDiag.Click += async (_, _) =>
         {
-            var entrySnapshot = entries.ToList();
-            var liveSnapshot = new Dictionary<string, FtpTransferEngine.RecoveryRemoteStatus>(batchLiveStatuses, StringComparer.Ordinal);
-            currentRetainedHistory = await Task.Run(() => engine.GetRetainedPreservationRecordsForActiveConnection());
-            if (entrySnapshot.Count == 0 && currentRetainedHistory.Count == 0) return;
-            string report = await Task.Run(() => engine.BuildAiRecoveryDiagnosticReport(entrySnapshot, liveSnapshot));
-            var top = TopLevel.GetTopLevel(dlg);
-            if (top?.Clipboard != null)
+            try
             {
-                await top.Clipboard.SetTextAsync(report);
-                string msg = currentRetainedHistory.Count > 0
-                    ? T("recovery.ai_diag_copied_with_retained", entrySnapshot.Count, currentRetainedHistory.Count)
-                    : T("recovery.ai_diag_copied", entrySnapshot.Count);
-                await ShowMessageAsync(dlg, T("recovery.title"), msg, theme);
+                var entrySnapshot = entries.ToList();
+                var liveSnapshot = new Dictionary<string, FtpTransferEngine.RecoveryRemoteStatus>(batchLiveStatuses, StringComparer.Ordinal);
+                currentRetainedHistory = await Task.Run(() => engine.GetRetainedPreservationRecordsForActiveConnection());
+                if (entrySnapshot.Count == 0 && currentRetainedHistory.Count == 0) return;
+                string report = await Task.Run(() => engine.BuildAiRecoveryDiagnosticReport(entrySnapshot, liveSnapshot));
+                var top = TopLevel.GetTopLevel(dlg);
+                if (top?.Clipboard != null)
+                {
+                    await top.Clipboard.SetTextAsync(report);
+                    string msg = currentRetainedHistory.Count > 0
+                        ? T("recovery.ai_diag_copied_with_retained", entrySnapshot.Count, currentRetainedHistory.Count)
+                        : T("recovery.ai_diag_copied", entrySnapshot.Count);
+                    await ShowMessageAsync(dlg, T("recovery.title"), msg, theme);
+                }
+            }
+            catch (Exception ex)
+            {
+                await ShowMessageAsync(dlg, T("recovery.title"), ex.Message, theme, isError: true);
             }
         };
         lvCandidates.SelectionChanged += (_, _) => RefreshButtons();
@@ -1206,9 +1214,11 @@ internal static class DesktopDialogs
                 var prog = new Progress<(int Completed, int Total, string RemotePath)>(p =>
                     lblVerifyStatus.Text = T("recovery.verify_progress", p.Completed, p.Total));
                 var snapshot = currentRetainedHistory.ToList();
-                await FtpTransferEngine.VerifyRetainedPreservationRecordsFullAsync(snapshot, prog, cts.Token);
+                var freshResults = await FtpTransferEngine.VerifyRetainedPreservationRecordsFullAsync(snapshot, prog, cts.Token);
+                lastFreshVerifyResults = freshResults;
                 refreshRetainedHistoryUi?.Invoke();
-                lblVerifyStatus.Text = T("recovery.verify_done", snapshot.Count);
+                var sum = FtpTransferEngine.SummarizePreservationVerificationResults(freshResults.Values);
+                lblVerifyStatus.Text = T("recovery.verify_done_summary", sum.VerifiedCount, sum.PastCachedCount, sum.UnverifiedCount, sum.IssueCount);
             }
             catch (OperationCanceledException)
             {
@@ -1247,19 +1257,36 @@ internal static class DesktopDialogs
 
         refreshRetainedHistoryUi = () =>
         {
-            currentRetainedHistory = engine.GetRetainedPreservationRecordsForActiveConnection();
+            try
+            {
+                currentRetainedHistory = engine.GetRetainedPreservationRecordsForActiveConnection();
+            }
+            catch
+            {
+                currentRetainedHistory = new List<PreservationCompletionRecord>();
+            }
             retainedRows.Clear();
+            var evalList = new List<PreservationVerificationResult>();
             foreach (var hr in currentRetainedHistory)
             {
                 if (hr.RetainedServerAuxiliaryPaths == null) continue;
-                string verifyLabel = FtpTransferEngine.FormatPreservationVerificationResult(
-                    FtpTransferEngine.EvaluatePreservationRecordMetadataFast(hr), T);
+                string cKey = FtpTransferEngine.GetPreservationVerifyCacheKey(hr);
+                PreservationVerificationResult vr = (lastFreshVerifyResults != null && lastFreshVerifyResults.TryGetValue(cKey, out var freshVr))
+                    ? freshVr
+                    : FtpTransferEngine.EvaluatePreservationRecordMetadataFast(hr);
+                evalList.Add(vr);
+                string verifyLabel = FtpTransferEngine.FormatPreservationVerificationResult(vr, T);
                 foreach (string rp in hr.RetainedServerAuxiliaryPaths)
                 {
                     string displayAuxPath = FtpTransferEngine.FormatRetainedPathForDisplay(engine.ActiveConnectionInfo, rp, hr.RemotePath, hr.ManifestPath, hr.ManifestContentSha256);
                     string displayTargetPath = FtpTransferEngine.FormatRetainedPathForDisplay(engine.ActiveConnectionInfo, hr.RemotePath, isKnownCanonicalTargetPath: true);
                     retainedRows.Add((displayAuxPath, displayTargetPath, FtpTransferEngine.IsWebSensitiveAuxiliaryPath(rp, hr.RemotePath), verifyLabel, hr.CompletedAtUtc, hr.ManifestPath));
                 }
+            }
+            var curSum = FtpTransferEngine.SummarizePreservationVerificationResults(evalList);
+            if (fullVerifyCts == null && currentRetainedHistory.Count > 0)
+            {
+                lblVerifyStatus.Text = T("recovery.verify_counts_header", curSum.VerifiedCount, curSum.PastCachedCount, curSum.UnverifiedCount, curSum.IssueCount);
             }
             tabPending.Header = T("recovery.tab_pending", entries.Count);
             tabRetained.Header = T("recovery.tab_retained", retainedRows.Count);

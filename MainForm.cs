@@ -15,7 +15,7 @@ namespace FTPDX;
 
 public class MainForm : Form
 {
-    private const string AppVersion = "v2.3.26";
+    private const string AppVersion = "v2.3.27";
 
     private readonly FtpTransferEngine _engine = new();
     private CancellationTokenSource? _transferCts;
@@ -175,6 +175,9 @@ public class MainForm : Form
     private readonly Button _btnSftpKnownHosts;
     private Label _lblWebDavBase = null!;
     private readonly TextBox _txtWebDavBasePath = new() { Text = "/", Width = 260, Anchor = AnchorStyles.Left };
+    private bool _suppressExplicitAdvancedEvents;
+    private bool _webDavBasePathIsExplicit;
+    private bool _s3UseHttpIsExplicit;
     private Label _lblWebDavHint = null!;
     private Label _lblS3Bucket = null!;
     private readonly TextBox _txtS3Bucket = new() { Width = 155, Anchor = AnchorStyles.Left };
@@ -1908,10 +1911,10 @@ public class MainForm : Form
         return rawHost;
     }
 
-    private FtpConnectionInfo BuildConnectionInfoFromUi()
+    private FtpTransferEngine.ConnectionResolutionResult BuildConnectionResolutionFromUi()
     {
         var enc = GetSelectedEncryptionOption();
-        return FtpTransferEngine.NormalizeConnectionInfoFromInputs(
+        return FtpTransferEngine.ResolveConnectionInfoFromInputs(
             rawHost: GetEffectiveHostInput(enc),
             port: (int)_numPort.Value,
             user: _txtUser.Text,
@@ -1924,8 +1927,13 @@ public class MainForm : Form
             s3Region: _cmbS3Region.Text,
             s3ForcePathStyle: _chkS3ForcePathStyle.Checked,
             s3UseHttp: _chkS3UseHttp.Checked,
-            s3SessionToken: _txtS3SessionToken.Text);
+            s3SessionToken: _txtS3SessionToken.Text,
+            webDavBasePathIsExplicit: _webDavBasePathIsExplicit,
+            s3UseHttpIsExplicit: _s3UseHttpIsExplicit);
     }
+
+    private FtpConnectionInfo BuildConnectionInfoFromUi()
+        => BuildConnectionResolutionFromUi().Info;
 
     private void UpdateProtocolOptionsUiState(bool updateDefaultPort)
     {
@@ -3419,7 +3427,17 @@ public class MainForm : Form
         };
         _chkSkipSameSize.CheckedChanged += (_, _) => UpdateTransferSettingsSummary();
         _chkAllowInvalidCert.CheckedChanged += (_, _) => UpdateConnectionSecurityFlagsUi();
-        _chkS3UseHttp.CheckedChanged += (_, _) => UpdateConnectionSecurityFlagsUi();
+        _chkS3UseHttp.CheckedChanged += (_, _) =>
+        {
+            if (!_suppressExplicitAdvancedEvents) _s3UseHttpIsExplicit = _chkS3UseHttp.Checked;
+            UpdateConnectionSecurityFlagsUi();
+        };
+        _txtWebDavBasePath.TextChanged += (_, _) =>
+        {
+            if (!_suppressExplicitAdvancedEvents)
+                _webDavBasePathIsExplicit = WebDavRemoteStorageClient.NormalizeWebDavBasePath(_txtWebDavBasePath.Text) != "/";
+            UpdateConnectionSecurityFlagsUi();
+        };
         _txtSftpKeyPath.TextChanged += (_, _) => UpdateConnectionSecurityFlagsUi();
         _txtHost.TextChanged += (_, _) => UpdateConnectionSecurityFlagsUi();
         _chkDiffHighlight.CheckedChanged += async (_, _) =>
@@ -4430,7 +4448,13 @@ public class MainForm : Form
         SyncActionMenuStates();
         try
         {
-            var info = BuildConnectionInfoFromUi();
+            var resolved = BuildConnectionResolutionFromUi();
+            if (!string.IsNullOrWhiteSpace(resolved.ConflictMessage))
+            {
+                MessageBox.Show(this, resolved.ConflictMessage, T("msg.conn_settings_conflict_title"), MessageBoxButtons.OK, MessageBoxIcon.Error);
+                return;
+            }
+            var info = resolved.Info;
             _connectedHostLabel = FtpTransferEngine.FormatConnectionDisplay(info);
             _connectedBookmarkName = _cmbBookmarks.SelectedItem is FtpBookmark activeBm && !string.IsNullOrWhiteSpace(activeBm.Name)
                 ? activeBm.Name.Trim()
@@ -6244,7 +6268,7 @@ public class MainForm : Form
         var btnClose = CreateButton(T("common.close"), padH: 12);
         btnClose.Click += (_, _) => form.Close();
 
-        // v2.3.26: 従来の 7 個の個別操作ボタンは「詳細・個別操作 ▾」ドロップダウンへ集約し、迷わず操作できる 5 ボタン構成へ刷新
+        // v2.3.27: 従来の 7 個の個別操作ボタンは「詳細・個別操作 ▾」ドロップダウンへ集約し、迷わず操作できる 5 ボタン構成へ刷新
         var btnInspect = new ToolStripMenuItem(T("recovery.btn_inspect"));
         var btnDownloadCand = new ToolStripMenuItem(T("recovery.btn_download_cand"));
         var btnRestoreSelected = new ToolStripMenuItem(T("recovery.btn_restore_selected"));
@@ -6402,6 +6426,7 @@ public class MainForm : Form
                              $"保留理由   : {blockLine}{retainedBanner}";
         }
 
+        Dictionary<string, PreservationVerificationResult>? lastFreshVerifyResults = null;
         Action? refreshRetainedHistoryUi = null;
         void PopulateEntriesToList(IReadOnlyList<UploadJournalEntry> latest, bool preserveBatchStatuses = false)
         {
@@ -6553,17 +6578,17 @@ public class MainForm : Form
             }
         };
 
-        // AI診断ログをコピー（復旧保留 0 件でも保全済み履歴があればコピー可能・バックグラウンド生成で UI ブロック回避）
+        // AI診断ログをコピー（復旧保留 0 件でも保全済み履歴があればコピー可能・バックグラウンド生成＋例外安全捕捉）
         btnCopyAiDiag.Click += async (_, _) =>
         {
-            var curEntries = lv.Items.Cast<ListViewItem>().Select(x => x.Tag as UploadJournalEntry).Where(x => x != null).Cast<UploadJournalEntry>().ToList();
-            var liveSnapshot = new Dictionary<string, FtpTransferEngine.RecoveryRemoteStatus>(batchLiveStatuses, StringComparer.Ordinal);
-            currentRetainedHistory = await Task.Run(() => _engine.GetRetainedPreservationRecordsForActiveConnection());
-            if (curEntries.Count == 0 && currentRetainedHistory.Count == 0) return;
-            string report = await Task.Run(() => _engine.BuildAiRecoveryDiagnosticReport(curEntries, liveSnapshot));
-            if (form.IsDisposed) return;
             try
             {
+                var curEntries = lv.Items.Cast<ListViewItem>().Select(x => x.Tag as UploadJournalEntry).Where(x => x != null).Cast<UploadJournalEntry>().ToList();
+                var liveSnapshot = new Dictionary<string, FtpTransferEngine.RecoveryRemoteStatus>(batchLiveStatuses, StringComparer.Ordinal);
+                currentRetainedHistory = await Task.Run(() => _engine.GetRetainedPreservationRecordsForActiveConnection());
+                if (curEntries.Count == 0 && currentRetainedHistory.Count == 0) return;
+                string report = await Task.Run(() => _engine.BuildAiRecoveryDiagnosticReport(curEntries, liveSnapshot));
+                if (form.IsDisposed) return;
                 Clipboard.SetText(report);
                 string msg = currentRetainedHistory.Count > 0
                     ? T("recovery.ai_diag_copied_with_retained", curEntries.Count, currentRetainedHistory.Count)
@@ -6572,7 +6597,7 @@ public class MainForm : Form
             }
             catch (Exception ex)
             {
-                MessageBox.Show(form, ex.Message, T("recovery.title"), MessageBoxButtons.OK, MessageBoxIcon.Error);
+                if (!form.IsDisposed) MessageBox.Show(form, ex.Message, T("recovery.title"), MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
         };
 
@@ -6940,11 +6965,13 @@ public class MainForm : Form
                     if (!form.IsDisposed) lblVerifyStatus.Text = T("recovery.verify_progress", p.Completed, p.Total);
                 });
                 var snapshot = currentRetainedHistory.ToList();
-                await FtpTransferEngine.VerifyRetainedPreservationRecordsFullAsync(snapshot, prog, cts.Token);
+                var freshResults = await FtpTransferEngine.VerifyRetainedPreservationRecordsFullAsync(snapshot, prog, cts.Token);
+                lastFreshVerifyResults = freshResults;
                 if (!form.IsDisposed)
                 {
                     refreshRetainedHistoryUi?.Invoke();
-                    lblVerifyStatus.Text = T("recovery.verify_done", snapshot.Count);
+                    var sum = FtpTransferEngine.SummarizePreservationVerificationResults(freshResults.Values);
+                    lblVerifyStatus.Text = T("recovery.verify_done_summary", sum.VerifiedCount, sum.PastCachedCount, sum.UnverifiedCount, sum.IssueCount);
                 }
             }
             catch (OperationCanceledException)
@@ -6975,14 +7002,26 @@ public class MainForm : Form
 
         refreshRetainedHistoryUi = () =>
         {
-            currentRetainedHistory = _engine.GetRetainedPreservationRecordsForActiveConnection();
+            try
+            {
+                currentRetainedHistory = _engine.GetRetainedPreservationRecordsForActiveConnection();
+            }
+            catch
+            {
+                currentRetainedHistory = new List<PreservationCompletionRecord>();
+            }
             lvRetained.Items.Clear();
             int totalRetainedFiles = 0;
+            var evalList = new List<PreservationVerificationResult>();
             foreach (var hr in currentRetainedHistory)
             {
                 if (hr.RetainedServerAuxiliaryPaths == null) continue;
-                string verifyLabel = FtpTransferEngine.FormatPreservationVerificationResult(
-                    FtpTransferEngine.EvaluatePreservationRecordMetadataFast(hr), T);
+                string cKey = FtpTransferEngine.GetPreservationVerifyCacheKey(hr);
+                PreservationVerificationResult vr = (lastFreshVerifyResults != null && lastFreshVerifyResults.TryGetValue(cKey, out var freshVr))
+                    ? freshVr
+                    : FtpTransferEngine.EvaluatePreservationRecordMetadataFast(hr);
+                evalList.Add(vr);
+                string verifyLabel = FtpTransferEngine.FormatPreservationVerificationResult(vr, T);
                 foreach (string rp in hr.RetainedServerAuxiliaryPaths)
                 {
                     totalRetainedFiles++;
@@ -6997,6 +7036,11 @@ public class MainForm : Form
                     rvi.SubItems.Add(hr.ManifestPath);
                     lvRetained.Items.Add(rvi);
                 }
+            }
+            var curSum = FtpTransferEngine.SummarizePreservationVerificationResults(evalList);
+            if (fullVerifyCts == null && currentRetainedHistory.Count > 0)
+            {
+                lblVerifyStatus.Text = T("recovery.verify_counts_header", curSum.VerifiedCount, curSum.PastCachedCount, curSum.UnverifiedCount, curSum.IssueCount);
             }
             tabPending.Text = T("recovery.tab_pending", lv.Items.Count);
             tabRetained.Text = T("recovery.tab_retained", totalRetainedFiles);
@@ -8390,11 +8434,19 @@ public class MainForm : Form
             _txtPass.Text = b.Password;
             _chkAllowInvalidCert.Checked = b.AllowInvalidCert;
             _txtSftpKeyPath.Text = b.SftpPrivateKeyPath ?? "";
-            _txtWebDavBasePath.Text = string.IsNullOrWhiteSpace(b.WebDavBasePath) ? "/" : b.WebDavBasePath;
-            _txtS3Bucket.Text = b.S3Bucket ?? "";
-            _cmbS3Region.Text = string.IsNullOrWhiteSpace(b.S3Region) ? "ap-northeast-1" : b.S3Region;
-            _chkS3ForcePathStyle.Checked = b.S3ForcePathStyle;
-            _chkS3UseHttp.Checked = b.S3UseHttp;
+            _suppressExplicitAdvancedEvents = true;
+            try
+            {
+                string loadedDavBase = string.IsNullOrWhiteSpace(b.WebDavBasePath) ? "/" : b.WebDavBasePath;
+                _txtWebDavBasePath.Text = loadedDavBase;
+                _webDavBasePathIsExplicit = WebDavRemoteStorageClient.NormalizeWebDavBasePath(loadedDavBase) != "/";
+                _txtS3Bucket.Text = b.S3Bucket ?? "";
+                _cmbS3Region.Text = string.IsNullOrWhiteSpace(b.S3Region) ? "ap-northeast-1" : b.S3Region;
+                _chkS3ForcePathStyle.Checked = b.S3ForcePathStyle;
+                _chkS3UseHttp.Checked = b.S3UseHttp;
+                _s3UseHttpIsExplicit = b.S3UseHttp;
+            }
+            finally { _suppressExplicitAdvancedEvents = false; }
             _txtS3SessionToken.Text = b.S3SessionToken;
             UpdateProtocolOptionsUiState(updateDefaultPort: false);
             _chkEnableFilter.Checked = b.EnableFolderFilter;
@@ -8471,7 +8523,13 @@ public class MainForm : Form
 
     private void SaveCurrentBookmark()
     {
-        var info = BuildConnectionInfoFromUi();
+        var resolved = BuildConnectionResolutionFromUi();
+        if (!string.IsNullOrWhiteSpace(resolved.ConflictMessage))
+        {
+            MessageBox.Show(this, resolved.ConflictMessage, T("msg.conn_settings_conflict_title"), MessageBoxButtons.OK, MessageBoxIcon.Error);
+            return;
+        }
+        var info = resolved.Info;
         if (string.IsNullOrEmpty(info.Host))
         {
             MessageBox.Show(this, T("msg.host_required"), T("bm.save_err_title"), MessageBoxButtons.OK, MessageBoxIcon.Warning);
@@ -8516,6 +8574,7 @@ public class MainForm : Form
             FilenameCaseSensitivity = _editFilenameCaseSensitivity,
             WorkspaceRootsExplicitlyConfigured = true
         };
+        FtpTransferEngine.ApplyNormalizedConnectionInfoToBookmark(updatedItem, info);
         updatedItem.Password = _txtPass.Text;
         updatedItem.S3SessionToken = _txtS3SessionToken.Text.Trim();
 
@@ -9137,9 +9196,11 @@ public class MainForm : Form
     private void UpdateConnectionSecurityFlagsUi()
     {
         if (_lblSecurityFlags == null) return;
-        var info = BuildConnectionInfoFromUi();
+        var resolved = BuildConnectionResolutionFromUi();
+        var info = resolved.Info;
         var enc = info.Encryption;
         var flags = new List<string>();
+        if (!string.IsNullOrWhiteSpace(resolved.ConflictMessage)) flags.Add(T("ui.security_flag_conn_conflict"));
         if (info.AllowInvalidCert) flags.Add(T("ui.security_flag_cert"));
         if (enc == EncryptionOption.WebDavHttp || (enc.IsS3() && info.S3UseHttp)) flags.Add(T("ui.security_flag_http"));
         if (enc.IsSftp() && !string.IsNullOrWhiteSpace(info.SftpPrivateKeyPath)) flags.Add(T("ui.security_flag_key"));

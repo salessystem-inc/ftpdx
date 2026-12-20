@@ -1101,7 +1101,8 @@ public sealed record PreservationCompletionRecord(
     string? SiteKey = null);
 
 /// <summary>
-/// v2.3.26 (P2-02): PC 側保全データの検証状態（軽量メタデータ検証と非同期完全 SHA-256 検証を明確に区別）。
+/// v2.3.26 / v2.3.27 (P2-01 / P2-02): PC 側保全データの検証状態。
+/// 今回の完全 SHA-256 検証結果、過去のキャッシュ結果、再検証要、アクセス拒否・一時 I/O 障害を明確に区別する。
 /// </summary>
 [JsonConverter(typeof(JsonStringEnumConverter))]
 public enum PreservationVerificationStatus
@@ -1112,7 +1113,13 @@ public enum PreservationVerificationStatus
     SizeMismatchSuspected = 3,
     ContentHashMismatch = 4,
     ManifestMissing = 5,
-    ManifestCorrupt = 6
+    ManifestCorrupt = 6,
+    CachedPastFullSha256Verified = 7,
+    CachedPastContentHashMismatch = 8,
+    ReverificationRequired = 9,
+    AccessDenied = 10,
+    TransientIoError = 11,
+    FileChangedDuringVerification = 12
 }
 
 public sealed record PreservationVerificationResult(
@@ -1121,3 +1128,9 @@ public sealed record PreservationVerificationResult(
     DateTime VerifiedAtUtc,
     bool FullSha256Checked,
     string FilesFingerprint = "");
+
+public sealed record PreservationVerificationSummary(
+    int VerifiedCount,
+    int PastCachedCount,
+    int UnverifiedCount,
+    int IssueCount);

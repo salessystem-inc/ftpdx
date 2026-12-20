@@ -24,7 +24,7 @@ namespace FTPDX.Desktop;
 
 public sealed class MainWindow : Window
 {
-    private const string AppVersion = "2.3.26";
+    private const string AppVersion = "2.3.27";
 
     private readonly FtpTransferEngine _engine = new();
     private readonly AppSettings _settings;
@@ -111,6 +111,9 @@ public sealed class MainWindow : Window
     private CancellationTokenSource? _remoteMutationCts;
     private DateTime _transferStartedUtc;
     private ProtocolAdvancedOptions _advancedOptions = new("", "/", "", "ap-northeast-1", false, false, "");
+    // v2.3.27 (P1-01): URL 自動抽出値と利用者明示設定／保存済みブックマーク設定を厳密分離
+    private bool _webDavBasePathIsExplicit;
+    private bool _s3UseHttpIsExplicit;
     private string _localSortColumn = "name";
     private bool _localSortAsc = true;
     private string _remoteSortColumn = "name";
@@ -1613,10 +1616,10 @@ public sealed class MainWindow : Window
         finally { _suppressWorkersWarn = false; }
     }
 
-    private FtpConnectionInfo BuildConnectionInfoFromUi()
+    private FtpTransferEngine.ConnectionResolutionResult BuildConnectionResolutionFromUi()
     {
         var proto = GetSelectedProtocol();
-        return FtpTransferEngine.NormalizeConnectionInfoFromInputs(
+        return FtpTransferEngine.ResolveConnectionInfoFromInputs(
             rawHost: _txtHost.Text,
             port: (int)(_nudPort.Value ?? proto.GetDefaultPort(_advancedOptions.S3UseHttp)),
             user: _txtUser.Text,
@@ -1629,8 +1632,13 @@ public sealed class MainWindow : Window
             s3Region: _advancedOptions.S3Region,
             s3ForcePathStyle: _advancedOptions.S3ForcePathStyle,
             s3UseHttp: _advancedOptions.S3UseHttp,
-            s3SessionToken: _advancedOptions.S3SessionToken);
+            s3SessionToken: _advancedOptions.S3SessionToken,
+            webDavBasePathIsExplicit: _webDavBasePathIsExplicit,
+            s3UseHttpIsExplicit: _s3UseHttpIsExplicit);
     }
+
+    private FtpConnectionInfo BuildConnectionInfoFromUi()
+        => BuildConnectionResolutionFromUi().Info;
 
     private void ApplyBookmarkFilter()
     {
@@ -1718,14 +1726,17 @@ public sealed class MainWindow : Window
         if (bm.RemoteOldFileArchiveMode.HasValue) _settings.RemoteOldFileArchiveMode = bm.RemoteOldFileArchiveMode.Value;
         if (!string.IsNullOrWhiteSpace(bm.RemoteArchiveTrashDir)) _settings.RemoteArchiveTrashDir = bm.RemoteArchiveTrashDir;
 
+        string loadedDavBase = string.IsNullOrWhiteSpace(bm.WebDavBasePath) ? "/" : bm.WebDavBasePath;
         _advancedOptions = new ProtocolAdvancedOptions(
             bm.SftpPrivateKeyPath,
-            string.IsNullOrWhiteSpace(bm.WebDavBasePath) ? "/" : bm.WebDavBasePath,
+            loadedDavBase,
             bm.S3Bucket,
             string.IsNullOrWhiteSpace(bm.S3Region) ? "ap-northeast-1" : bm.S3Region,
             bm.S3ForcePathStyle,
             bm.S3UseHttp,
             decTok);
+        _webDavBasePathIsExplicit = WebDavRemoteStorageClient.NormalizeWebDavBasePath(loadedDavBase) != "/";
+        _s3UseHttpIsExplicit = bm.S3UseHttp;
 
         if (!string.IsNullOrWhiteSpace(bm.LocalDir) && Directory.Exists(bm.LocalDir))
         {
@@ -1760,7 +1771,13 @@ public sealed class MainWindow : Window
 
     private async Task SaveCurrentBookmarkAsync()
     {
-        var info = BuildConnectionInfoFromUi();
+        var resolved = BuildConnectionResolutionFromUi();
+        if (!string.IsNullOrWhiteSpace(resolved.ConflictMessage))
+        {
+            await DesktopDialogs.ShowMessageAsync(this, T("msg.conn_settings_conflict_title"), resolved.ConflictMessage, _theme, isError: true);
+            return;
+        }
+        var info = resolved.Info;
         if (string.IsNullOrWhiteSpace(info.Host))
         {
             await DesktopDialogs.ShowMessageAsync(this, T("bm.save_err_title"), T("bar.host_ph"), _theme, isError: true);
@@ -1810,6 +1827,7 @@ public sealed class MainWindow : Window
             FilenameCaseSensitivity = _editFilenameCaseSensitivity,
             WorkspaceRootsExplicitlyConfigured = true
         };
+        FtpTransferEngine.ApplyNormalizedConnectionInfoToBookmark(bm, info);
         try
         {
             // P2-03 (v1.1.3) / P2-01 (v1.1.10): 認証情報を変更していない場合は元の暗号文を引き継ぎ、
@@ -1831,13 +1849,6 @@ public sealed class MainWindow : Window
                 _loadedBookmarkS3TokenDecryptOk);
 
             _bookmarks = BookmarkManager.UpsertAtomic(bm);
-            _advancedOptions = _advancedOptions with
-            {
-                WebDavBasePath = info.WebDavBasePath,
-                S3Bucket = info.S3Bucket,
-                S3Region = info.S3Region,
-                S3UseHttp = info.S3UseHttp
-            };
             _hasUnsavedSiteProtectionChanges = false;
             UpdateSiteProtectionButtonLabel();
             UpdateConnectionSecurityFlagsUi();
@@ -1918,6 +1929,8 @@ public sealed class MainWindow : Window
         if (updated != null)
         {
             _advancedOptions = updated;
+            _webDavBasePathIsExplicit = WebDavRemoteStorageClient.NormalizeWebDavBasePath(updated.WebDavBasePath) != "/";
+            _s3UseHttpIsExplicit = updated.S3UseHttp;
             OnProtocolChanged();
         }
     }
@@ -1926,7 +1939,13 @@ public sealed class MainWindow : Window
     {
         // P2-05 (v1.1.3): メニュー／ツールバー双方からの接続・切断重複実行を入口で厳格排他
         if (_isConnecting || _isDisconnecting || _isTransferring || _isRemoteMutationRunning || _isRecoveryOperationRunning) return;
-        var info = BuildConnectionInfoFromUi();
+        var resolved = BuildConnectionResolutionFromUi();
+        if (!string.IsNullOrWhiteSpace(resolved.ConflictMessage))
+        {
+            await DesktopDialogs.ShowMessageAsync(this, T("msg.conn_settings_conflict_title"), resolved.ConflictMessage, _theme, isError: true);
+            return;
+        }
+        var info = resolved.Info;
         if (string.IsNullOrWhiteSpace(info.Host))
         {
             await DesktopDialogs.ShowMessageAsync(this, T("msg.connect_err_title"), T("bar.host_ph"), _theme, isError: true);
@@ -4137,9 +4156,11 @@ public sealed class MainWindow : Window
     private void UpdateConnectionSecurityFlagsUi()
     {
         if (_lblSecurityFlags == null) return;
-        var info = BuildConnectionInfoFromUi();
+        var resolved = BuildConnectionResolutionFromUi();
+        var info = resolved.Info;
         var proto = info.Encryption;
         var flags = new List<string>();
+        if (!string.IsNullOrWhiteSpace(resolved.ConflictMessage)) flags.Add(T("ui.security_flag_conn_conflict"));
         if (info.AllowInvalidCert) flags.Add(T("ui.security_flag_cert"));
         if (proto == EncryptionOption.WebDavHttp || (proto.IsS3() && info.S3UseHttp)) flags.Add(T("ui.security_flag_http"));
         if (proto.IsSftp() && !string.IsNullOrWhiteSpace(info.SftpPrivateKeyPath)) flags.Add(T("ui.security_flag_key"));

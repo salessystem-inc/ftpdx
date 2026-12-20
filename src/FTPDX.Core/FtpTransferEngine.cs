@@ -5538,6 +5538,7 @@ public class FtpTransferEngine : IAsyncDisposable
     internal static Func<string, CancellationToken, Task>? OnAfterPreservationOldDeleteForTest { get; set; }
     internal static Func<string, CancellationToken, Task>? OnBeforePreservedAuxDeleteForTest { get; set; }
     internal static Func<string, CancellationToken, Task>? OnBeforePreservationCompletionWriteForTest { get; set; }
+    internal static Action<long>? OnPreservationFullVerifyChunkReadForTest { get; set; }
     public RecoveryCircuitBreaker GetOrCreateSiteCircuitBreaker(string siteKey)
         => _siteCircuitBreakers.GetOrAdd(siteKey ?? "", _ => new RecoveryCircuitBreaker());
     public event Action<string>? AutoTurboStatusChanged;
@@ -5645,11 +5646,144 @@ public class FtpTransferEngine : IAsyncDisposable
             : $"{info.User}@{info.Host}:{info.Port} ({info.Encryption})";
     }
 
+    public sealed record ConnectionResolutionResult(
+        FtpConnectionInfo Info,
+        bool WebDavBasePathAutoExtracted,
+        bool S3UseHttpAutoExtracted,
+        string? ConflictMessage = null);
+
     /// <summary>
-    /// v2.3.26 (P1-01): Windows (WinForms) と macOS・Linux (Avalonia) で完全共通の接続情報正規化処理。
-    /// WebDAV / S3 のフル URL 入力からホスト名・ポート・WebDAV ベースパス・S3 HTTP フラグを一貫抽出し、
-    /// 初回接続・ブックマーク保存・再読込・再接続・セキュリティ警告表示のすべてで同一の接続設定を保証する。
+    /// v2.3.26 / v2.3.27 (P1-01): Windows (WinForms) と macOS・Linux (Avalonia) で完全共通の接続情報正規化・矛盾検出処理。
+    /// ・URL から自動抽出した設定と利用者が明示的に設定した値を区別する。
+    /// ・WebDAV URL と明示ベースパスが異なる場合、または S3 HTTPS URL と明示 HTTP フラグが矛盾する場合、
+    ///   あるいは WebDAV URL スキームと選択プロトコルが矛盾する場合は ConflictMessage を返して誤接続を防止する。
     /// </summary>
+    public static ConnectionResolutionResult ResolveConnectionInfoFromInputs(
+        string? rawHost,
+        int port,
+        string? user,
+        string? password,
+        EncryptionOption encryption,
+        bool allowInvalidCert,
+        string? sftpPrivateKeyPath = null,
+        string? webDavBasePath = null,
+        string? s3Bucket = null,
+        string? s3Region = null,
+        bool s3ForcePathStyle = false,
+        bool s3UseHttp = false,
+        string? s3SessionToken = null,
+        bool webDavBasePathIsExplicit = false,
+        bool s3UseHttpIsExplicit = false)
+    {
+        string trimmedRawHost = (rawHost ?? "").Trim();
+        int effectivePort = Math.Clamp(port, 1, 65535);
+        string explicitWebDavBase = WebDavRemoteStorageClient.NormalizeWebDavBasePath(webDavBasePath);
+        string webDavBase = explicitWebDavBase;
+        bool effectiveS3UseHttp = s3UseHttp;
+        bool webDavAutoExtracted = false;
+        bool s3HttpAutoExtracted = false;
+        string? conflictMessage = null;
+        string host = trimmedRawHost;
+
+        if ((encryption.IsWebDav() || encryption.IsS3()) &&
+            (trimmedRawHost.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
+             trimmedRawHost.StartsWith("https://", StringComparison.OrdinalIgnoreCase)) &&
+            Uri.TryCreate(trimmedRawHost, UriKind.Absolute, out var parsedUrl) &&
+            !string.IsNullOrWhiteSpace(parsedUrl.Host))
+        {
+            host = parsedUrl.Host;
+            bool urlIsHttp = parsedUrl.Scheme.Equals("http", StringComparison.OrdinalIgnoreCase);
+            bool urlIsHttps = parsedUrl.Scheme.Equals("https", StringComparison.OrdinalIgnoreCase);
+
+            if (!parsedUrl.IsDefaultPort && parsedUrl.Port is >= 1 and <= 65535)
+            {
+                effectivePort = parsedUrl.Port;
+            }
+
+            if (encryption.IsWebDav())
+            {
+                if (encryption == EncryptionOption.WebDavHttps && urlIsHttp)
+                {
+                    conflictMessage = $"入力された WebDAV URL ({parsedUrl.Scheme}://) と選択中のプロトコル (WebDAV HTTPS) が一致しません。プロトコルまたは URL を確認してください。";
+                }
+                else if (encryption == EncryptionOption.WebDavHttp && urlIsHttps)
+                {
+                    conflictMessage = $"入力された WebDAV URL ({parsedUrl.Scheme}://) と選択中のプロトコル (WebDAV HTTP) が一致しません。プロトコルまたは URL を確認してください。";
+                }
+
+                string urlBase = WebDavRemoteStorageClient.NormalizeWebDavBasePath(parsedUrl.AbsolutePath);
+                if (urlBase != "/")
+                {
+                    if (webDavBasePathIsExplicit && explicitWebDavBase != "/" &&
+                        !string.Equals(explicitWebDavBase, urlBase, StringComparison.Ordinal))
+                    {
+                        conflictMessage = $"WebDAV URL のベースパス ({urlBase}) と明示設定されているベースパス ({explicitWebDavBase}) が矛盾しています。誤接続を防ぐため接続・保存を中止しました。";
+                    }
+                    else if (!webDavBasePathIsExplicit || explicitWebDavBase == "/")
+                    {
+                        webDavBase = urlBase;
+                        webDavAutoExtracted = true;
+                    }
+                }
+                else if (!webDavBasePathIsExplicit)
+                {
+                    webDavBase = "/";
+                }
+            }
+
+            if (encryption.IsS3())
+            {
+                if (urlIsHttp)
+                {
+                    effectiveS3UseHttp = true;
+                    s3HttpAutoExtracted = !s3UseHttpIsExplicit || !s3UseHttp;
+                    if (parsedUrl.IsDefaultPort) effectivePort = 80;
+                }
+                else if (urlIsHttps)
+                {
+                    if (s3UseHttpIsExplicit && s3UseHttp)
+                    {
+                        conflictMessage = "入力された S3 URL は https:// ですが、詳細設定で HTTP (平文) が明示的に有効になっています。通信方式の矛盾を解消してから接続・保存してください。";
+                    }
+                    else
+                    {
+                        effectiveS3UseHttp = false;
+                        if (parsedUrl.IsDefaultPort && effectivePort == 80) effectivePort = 443;
+                    }
+                }
+            }
+        }
+        else if (encryption.IsWebDav() || encryption.IsS3())
+        {
+            host = WebDavRemoteStorageClient.NormalizeHostOnly(trimmedRawHost);
+            if (encryption.IsWebDav() && !webDavBasePathIsExplicit)
+            {
+                webDavBase = "/";
+            }
+            if (encryption.IsS3() && !s3UseHttpIsExplicit)
+            {
+                effectiveS3UseHttp = false;
+            }
+        }
+
+        string effectiveRegion = string.IsNullOrWhiteSpace(s3Region) ? "ap-northeast-1" : s3Region.Trim();
+        var info = new FtpConnectionInfo(
+            Host: host,
+            Port: effectivePort,
+            User: (user ?? "").Trim(),
+            Password: password ?? "",
+            Encryption: encryption,
+            AllowInvalidCert: allowInvalidCert,
+            SftpPrivateKeyPath: (sftpPrivateKeyPath ?? "").Trim(),
+            WebDavBasePath: webDavBase,
+            S3Bucket: (s3Bucket ?? "").Trim().Trim('/'),
+            S3Region: effectiveRegion,
+            S3ForcePathStyle: s3ForcePathStyle,
+            S3UseHttp: effectiveS3UseHttp,
+            S3SessionToken: (s3SessionToken ?? "").Trim());
+        return new ConnectionResolutionResult(info, webDavAutoExtracted, s3HttpAutoExtracted, conflictMessage);
+    }
+
     public static FtpConnectionInfo NormalizeConnectionInfoFromInputs(
         string? rawHost,
         int port,
@@ -5664,58 +5798,11 @@ public class FtpTransferEngine : IAsyncDisposable
         bool s3ForcePathStyle = false,
         bool s3UseHttp = false,
         string? s3SessionToken = null)
-    {
-        string trimmedRawHost = (rawHost ?? "").Trim();
-        int effectivePort = Math.Clamp(port, 1, 65535);
-        string webDavBase = WebDavRemoteStorageClient.NormalizeWebDavBasePath(webDavBasePath);
-        bool effectiveS3UseHttp = s3UseHttp;
-        string host = trimmedRawHost;
-
-        if ((encryption.IsWebDav() || encryption.IsS3()) &&
-            (trimmedRawHost.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
-             trimmedRawHost.StartsWith("https://", StringComparison.OrdinalIgnoreCase)) &&
-            Uri.TryCreate(trimmedRawHost, UriKind.Absolute, out var parsedUrl) &&
-            !string.IsNullOrWhiteSpace(parsedUrl.Host))
-        {
-            host = parsedUrl.Host;
-            if (!parsedUrl.IsDefaultPort && parsedUrl.Port is >= 1 and <= 65535)
-            {
-                effectivePort = parsedUrl.Port;
-            }
-            if (encryption.IsWebDav() &&
-                webDavBase == "/" &&
-                !string.IsNullOrWhiteSpace(parsedUrl.AbsolutePath) &&
-                parsedUrl.AbsolutePath != "/")
-            {
-                webDavBase = WebDavRemoteStorageClient.NormalizeWebDavBasePath(parsedUrl.AbsolutePath);
-            }
-            if (encryption.IsS3() && parsedUrl.Scheme.Equals("http", StringComparison.OrdinalIgnoreCase))
-            {
-                effectiveS3UseHttp = true;
-                if (parsedUrl.IsDefaultPort) effectivePort = 80;
-            }
-        }
-        else if (encryption.IsWebDav() || encryption.IsS3())
-        {
-            host = WebDavRemoteStorageClient.NormalizeHostOnly(trimmedRawHost);
-        }
-
-        string effectiveRegion = string.IsNullOrWhiteSpace(s3Region) ? "ap-northeast-1" : s3Region.Trim();
-        return new FtpConnectionInfo(
-            Host: host,
-            Port: effectivePort,
-            User: (user ?? "").Trim(),
-            Password: password ?? "",
-            Encryption: encryption,
-            AllowInvalidCert: allowInvalidCert,
-            SftpPrivateKeyPath: (sftpPrivateKeyPath ?? "").Trim(),
-            WebDavBasePath: webDavBase,
-            S3Bucket: (s3Bucket ?? "").Trim().Trim('/'),
-            S3Region: effectiveRegion,
-            S3ForcePathStyle: s3ForcePathStyle,
-            S3UseHttp: effectiveS3UseHttp,
-            S3SessionToken: (s3SessionToken ?? "").Trim());
-    }
+        => ResolveConnectionInfoFromInputs(
+            rawHost, port, user, password, encryption, allowInvalidCert,
+            sftpPrivateKeyPath, webDavBasePath, s3Bucket, s3Region, s3ForcePathStyle, s3UseHttp, s3SessionToken,
+            webDavBasePathIsExplicit: WebDavRemoteStorageClient.NormalizeWebDavBasePath(webDavBasePath) != "/",
+            s3UseHttpIsExplicit: s3UseHttp).Info;
 
     /// <summary>
     /// v2.3.26 (P1-01): 正規化済み FtpConnectionInfo の接続設定（Host / Port / WebDavBasePath / S3UseHttp 等）を
@@ -12248,12 +12335,19 @@ public class FtpTransferEngine : IAsyncDisposable
             int totalRetainedPaths = retainedHistory.Sum(r => r.RetainedServerAuxiliaryPaths?.Count ?? 0);
             int webSensitiveCount = retainedHistory.Sum(r => r.RetainedServerAuxiliaryPaths?.Count(rp => IsWebSensitiveAuxiliaryPath(rp, r.RemotePath)) ?? 0);
             sb.AppendLine("--------------------------------------------");
-            sb.AppendLine($"[サーバー上へ保持済みの旧補助候補（履歴記録・現在のサーバー実在未確認）] {retainedHistory.Count} 件の保全履歴 / 計 {totalRetainedPaths} ファイル (公開Web要確認: {webSensitiveCount} ファイル)");
-            sb.AppendLine("※ 以下は保全完了時の履歴記録です（現在のサーバー実在・Web 公開有無は FTP 情報のみでは断定していません）。標準 FTP/FTPS/SFTP/WebDAV/S3 等では原子的条件付き削除を保証できないため安全優先で保持しています。PC 側保全先を確認のうえ不要ファイルのみ手動で整理してください（一括強制削除は行いません）。");
+            var evalPairs = new List<(PreservationCompletionRecord Record, PreservationVerificationResult Verification)>(retainedHistory.Count);
             foreach (var hr in retainedHistory)
             {
+                evalPairs.Add((hr, EvaluatePreservationRecordMetadataFast(hr)));
+            }
+            var vSum = SummarizePreservationVerificationResults(evalPairs.Select(x => x.Verification));
+            sb.AppendLine($"[サーバー上へ保持済みの旧補助候補（履歴記録・現在のサーバー実在未確認）] {retainedHistory.Count} 件の保全履歴 / 計 {totalRetainedPaths} ファイル (公開Web要確認: {webSensitiveCount} ファイル)");
+            sb.AppendLine($"PC保全状態内訳: 検証済み={vSum.VerifiedCount} / 過去検証={vSum.PastCachedCount} / 未検証={vSum.UnverifiedCount} / 異常・検証不能={vSum.IssueCount}");
+            sb.AppendLine("※ 以下は保全完了時の履歴記録です（現在のサーバー実在・Web 公開有無は FTP 情報のみでは断定していません）。標準 FTP/FTPS/SFTP/WebDAV/S3 等では原子的条件付き削除を保証できないため安全優先で保持しています。PC 側保全先を確認のうえ不要ファイルのみ手動で整理してください（一括強制削除は行いません）。");
+            foreach (var (hr, hrVer) in evalPairs)
+            {
                 if (hr.RetainedServerAuxiliaryPaths == null) continue;
-                string pcPresStatus = GetPreservationRecordVerificationLabel(hr);
+                string pcPresStatus = FormatPreservationVerificationResult(hrVer);
                 foreach (string rp in hr.RetainedServerAuxiliaryPaths)
                 {
                     string warnTag = IsWebSensitiveAuxiliaryPath(rp, hr.RemotePath) ? "[公開Web注意] " : "";
@@ -12475,74 +12569,158 @@ public class FtpTransferEngine : IAsyncDisposable
     {
         statStatus = PreservationVerificationStatus.MetadataVerified;
         statDetail = "";
-        string presDirFull = Path.GetFullPath(man.PreservationDirectory);
+        string presDirFull;
+        try
+        {
+            presDirFull = Path.GetFullPath(man.PreservationDirectory);
+        }
+        catch (Exception ex)
+        {
+            statStatus = PreservationVerificationStatus.ManifestCorrupt;
+            statDetail = $"保全フォルダパスが不正です: {ex.Message}";
+            return "";
+        }
+
         var fpSb = new StringBuilder();
         foreach (var cand in man.PreservedCandidates)
         {
-            string localFile = Path.GetFullPath(Path.Combine(presDirFull, cand.RelativeLocalPath.Replace('/', Path.DirectorySeparatorChar)));
-            if (!IsPathUnderDirectory(localFile, presDirFull))
+            try
             {
-                statStatus = PreservationVerificationStatus.ManifestCorrupt;
-                statDetail = $"保全ファイルパスが保全フォルダ外を指しています: {cand.RelativeLocalPath}";
-                return "";
+                string localFile = Path.GetFullPath(Path.Combine(presDirFull, cand.RelativeLocalPath.Replace('/', Path.DirectorySeparatorChar)));
+                if (!IsPathUnderDirectory(localFile, presDirFull))
+                {
+                    statStatus = PreservationVerificationStatus.ManifestCorrupt;
+                    statDetail = $"保全ファイルパスが保全フォルダ外を指しています: {cand.RelativeLocalPath}";
+                    return "";
+                }
+                if (!File.Exists(localFile))
+                {
+                    statStatus = PreservationVerificationStatus.MissingPreservedFiles;
+                    statDetail = $"PC保全ファイル欠損: {localFile}";
+                    return "";
+                }
+                var fi = new FileInfo(localFile);
+                long actualLen = fi.Length;
+                long actualTicks = fi.LastWriteTimeUtc.Ticks;
+                if (actualLen != cand.Size)
+                {
+                    statStatus = PreservationVerificationStatus.SizeMismatchSuspected;
+                    statDetail = $"PC保全ファイルサイズ不一致 ({actualLen} != {cand.Size}): {localFile}";
+                    return "";
+                }
+                fpSb.Append(cand.RelativeLocalPath).Append('|').Append(actualLen).Append('|').Append(actualTicks).Append(';');
             }
-            if (!File.Exists(localFile))
+            catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
             {
                 statStatus = PreservationVerificationStatus.MissingPreservedFiles;
-                statDetail = $"PC保全ファイル欠損: {localFile}";
+                statDetail = $"PC保全ファイル欠損または移動: {cand.RelativeLocalPath}";
                 return "";
             }
-            var fi = new FileInfo(localFile);
-            if (fi.Length != cand.Size)
+            catch (Exception ex) when (ex is UnauthorizedAccessException or System.Security.SecurityException)
             {
-                statStatus = PreservationVerificationStatus.SizeMismatchSuspected;
-                statDetail = $"PC保全ファイルサイズ不一致 ({fi.Length} != {cand.Size}): {localFile}";
+                statStatus = PreservationVerificationStatus.AccessDenied;
+                statDetail = $"PC保全ファイルへのアクセスが拒否されました: {cand.RelativeLocalPath} ({ex.Message})";
                 return "";
             }
-            fpSb.Append(cand.RelativeLocalPath).Append('|').Append(fi.Length).Append('|').Append(fi.LastWriteTimeUtc.Ticks).Append(';');
+            catch (IOException ex)
+            {
+                statStatus = PreservationVerificationStatus.TransientIoError;
+                statDetail = $"PC保全ファイルのメタデータ取得に失敗しました: {cand.RelativeLocalPath} ({ex.Message})";
+                return "";
+            }
+            catch (Exception ex)
+            {
+                statStatus = PreservationVerificationStatus.TransientIoError;
+                statDetail = $"PC保全ファイル確認エラー: {cand.RelativeLocalPath} ({ex.Message})";
+                return "";
+            }
         }
         return fpSb.ToString();
     }
 
-    /// <summary>
-    /// v2.3.26 (P2-02): GUI・診断ログ向けの高速・非ブロッキング検証。
-    /// マニフェストの正規化 SHA-256 と外側重複整合、および PC 保全ファイルの存在・サイズのみを O(1) で検証し、
-    /// 大容量ファイルの内容読み込み・同期 SHA-256 計算を行わない。
-    /// </summary>
+    private static PreservationVerificationResult ClassifyManifestAccessException(Exception ex, string context, DateTime nowUtc)
+        => ex switch
+        {
+            UnauthorizedAccessException or System.Security.SecurityException =>
+                new PreservationVerificationResult(PreservationVerificationStatus.AccessDenied, $"{context}: アクセス拒否 ({ex.Message})", nowUtc, FullSha256Checked: false),
+            FileNotFoundException or DirectoryNotFoundException =>
+                new PreservationVerificationResult(PreservationVerificationStatus.ManifestMissing, $"{context}: マニフェスト不在 ({ex.Message})", nowUtc, FullSha256Checked: false),
+            _ =>
+                new PreservationVerificationResult(PreservationVerificationStatus.TransientIoError, $"{context}: I/Oエラー ({ex.Message})", nowUtc, FullSha256Checked: false)
+        };
+
     public static PreservationVerificationResult EvaluatePreservationRecordMetadataFast(PreservationCompletionRecord? rec)
     {
         DateTime nowUtc = DateTime.UtcNow;
-        if (rec == null || string.IsNullOrWhiteSpace(rec.ManifestPath) || !File.Exists(rec.ManifestPath))
+        if (rec == null || string.IsNullOrWhiteSpace(rec.ManifestPath))
         {
             return new PreservationVerificationResult(PreservationVerificationStatus.ManifestMissing, "マニフェスト不在", nowUtc, FullSha256Checked: false);
         }
-        if (!VerifyPreservationManifestMetadataOnlyStrict(rec.ManifestPath, rec.ManifestContentSha256, out var man, out string manErr) || man == null)
+        try
         {
-            return new PreservationVerificationResult(PreservationVerificationStatus.ManifestCorrupt, manErr, nowUtc, FullSha256Checked: false);
+            if (!File.Exists(rec.ManifestPath))
+            {
+                PreservationFullVerifyCache.TryRemove(BuildPreservationVerifyCacheKey(rec), out _);
+                return new PreservationVerificationResult(PreservationVerificationStatus.ManifestMissing, "マニフェスト不在", nowUtc, FullSha256Checked: false);
+            }
+            if (!VerifyPreservationManifestMetadataOnlyStrict(rec.ManifestPath, rec.ManifestContentSha256, out var man, out string manErr) || man == null)
+            {
+                PreservationFullVerifyCache.TryRemove(BuildPreservationVerifyCacheKey(rec), out _);
+                return new PreservationVerificationResult(PreservationVerificationStatus.ManifestCorrupt, manErr, nowUtc, FullSha256Checked: false);
+            }
+            string fp = ComputePreservedFilesStatFingerprint(man, out var statStatus, out string statDetail);
+            string cacheKey = BuildPreservationVerifyCacheKey(rec);
+            if (statStatus != PreservationVerificationStatus.MetadataVerified)
+            {
+                PreservationFullVerifyCache.TryRemove(cacheKey, out _);
+                return new PreservationVerificationResult(statStatus, statDetail, nowUtc, FullSha256Checked: false);
+            }
+            if (PreservationFullVerifyCache.TryGetValue(cacheKey, out var cached) && cached.FullSha256Checked)
+            {
+                if (string.Equals(cached.FilesFingerprint, fp, StringComparison.Ordinal))
+                {
+                    if (cached.Status == PreservationVerificationStatus.FullSha256Verified)
+                    {
+                        return new PreservationVerificationResult(
+                            PreservationVerificationStatus.CachedPastFullSha256Verified,
+                            $"過去の完全検証結果（サイズ・更新日時一致／今回は内容未再検証）: {cached.VerifiedAtUtc:yyyy-MM-dd HH:mm:ss}Z",
+                            cached.VerifiedAtUtc,
+                            FullSha256Checked: false,
+                            FilesFingerprint: fp);
+                    }
+                    if (cached.Status == PreservationVerificationStatus.ContentHashMismatch)
+                    {
+                        return new PreservationVerificationResult(
+                            PreservationVerificationStatus.CachedPastContentHashMismatch,
+                            $"過去の完全検証で内容不一致検知: {cached.VerifiedAtUtc:yyyy-MM-dd HH:mm:ss}Z",
+                            cached.VerifiedAtUtc,
+                            FullSha256Checked: false,
+                            FilesFingerprint: fp);
+                    }
+                }
+                else
+                {
+                    return new PreservationVerificationResult(
+                        PreservationVerificationStatus.ReverificationRequired,
+                        $"前回の完全検証 ({cached.VerifiedAtUtc:yyyy-MM-dd HH:mm:ss}Z) 後にサイズまたは更新日時が変更されたため再検証が必要です",
+                        cached.VerifiedAtUtc,
+                        FullSha256Checked: false,
+                        FilesFingerprint: fp);
+                }
+            }
+            return new PreservationVerificationResult(
+                PreservationVerificationStatus.MetadataVerified,
+                "マニフェスト整合確認済み（内容SHA-256未検証）",
+                nowUtc,
+                FullSha256Checked: false,
+                FilesFingerprint: fp);
         }
-        string fp = ComputePreservedFilesStatFingerprint(man, out var statStatus, out string statDetail);
-        if (statStatus != PreservationVerificationStatus.MetadataVerified)
+        catch (Exception ex)
         {
-            return new PreservationVerificationResult(statStatus, statDetail, nowUtc, FullSha256Checked: false);
+            return ClassifyManifestAccessException(ex, "軽量メタデータ検証", nowUtc);
         }
-        string cacheKey = BuildPreservationVerifyCacheKey(rec);
-        if (PreservationFullVerifyCache.TryGetValue(cacheKey, out var cached) &&
-            cached.FullSha256Checked &&
-            string.Equals(cached.FilesFingerprint, fp, StringComparison.Ordinal))
-        {
-            return cached;
-        }
-        return new PreservationVerificationResult(
-            PreservationVerificationStatus.MetadataVerified,
-            "マニフェスト整合確認済み（内容SHA-256未検証）",
-            nowUtc,
-            FullSha256Checked: false,
-            FilesFingerprint: fp);
     }
 
-    /// <summary>
-    /// v2.3.26 (P2-02): 非同期・キャンセル可能な完全内容 SHA-256 検証（バックグラウンド実行で GUI スレッドを専有しない）。
-    /// </summary>
     public static async Task<PreservationVerificationResult> VerifyPreservationRecordFullAsync(
         PreservationCompletionRecord rec,
         CancellationToken ct = default)
@@ -12551,31 +12729,84 @@ public class FtpTransferEngine : IAsyncDisposable
         {
             ct.ThrowIfCancellationRequested();
             DateTime nowUtc = DateTime.UtcNow;
-            if (rec == null || string.IsNullOrWhiteSpace(rec.ManifestPath) || !File.Exists(rec.ManifestPath))
+            if (rec == null || string.IsNullOrWhiteSpace(rec.ManifestPath))
             {
                 return new PreservationVerificationResult(PreservationVerificationStatus.ManifestMissing, "マニフェスト不在", nowUtc, FullSha256Checked: false);
             }
-            if (!VerifyPreservationManifestMetadataOnlyStrict(rec.ManifestPath, rec.ManifestContentSha256, out var man, out string manErr) || man == null)
+            string cacheKey = BuildPreservationVerifyCacheKey(rec);
+            RecoveryPreservationManifest? man;
+            string fpBefore;
+            try
             {
-                return new PreservationVerificationResult(PreservationVerificationStatus.ManifestCorrupt, manErr, nowUtc, FullSha256Checked: false);
+                if (!File.Exists(rec.ManifestPath))
+                {
+                    PreservationFullVerifyCache.TryRemove(cacheKey, out _);
+                    return new PreservationVerificationResult(PreservationVerificationStatus.ManifestMissing, "マニフェスト不在", nowUtc, FullSha256Checked: false);
+                }
+                if (!VerifyPreservationManifestMetadataOnlyStrict(rec.ManifestPath, rec.ManifestContentSha256, out man, out string manErr) || man == null)
+                {
+                    PreservationFullVerifyCache.TryRemove(cacheKey, out _);
+                    return new PreservationVerificationResult(PreservationVerificationStatus.ManifestCorrupt, manErr, nowUtc, FullSha256Checked: false);
+                }
+                fpBefore = ComputePreservedFilesStatFingerprint(man, out var statStatus, out string statDetail);
+                if (statStatus != PreservationVerificationStatus.MetadataVerified)
+                {
+                    PreservationFullVerifyCache.TryRemove(cacheKey, out _);
+                    return new PreservationVerificationResult(statStatus, statDetail, nowUtc, FullSha256Checked: false);
+                }
             }
-            string fp = ComputePreservedFilesStatFingerprint(man, out var statStatus, out string statDetail);
-            if (statStatus != PreservationVerificationStatus.MetadataVerified)
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
-                return new PreservationVerificationResult(statStatus, statDetail, nowUtc, FullSha256Checked: false);
+                throw;
+            }
+            catch (Exception ex)
+            {
+                PreservationFullVerifyCache.TryRemove(cacheKey, out _);
+                return ClassifyManifestAccessException(ex, "完全検証開始時", DateTime.UtcNow);
             }
 
             string presDirFull = Path.GetFullPath(man.PreservationDirectory);
+            byte[] readBuf = new byte[65536];
             foreach (var cand in man.PreservedCandidates)
             {
                 ct.ThrowIfCancellationRequested();
                 string localFile = Path.GetFullPath(Path.Combine(presDirFull, cand.RelativeLocalPath.Replace('/', Path.DirectorySeparatorChar)));
                 string actualSha;
-                using (var fs = new FileStream(localFile, FileMode.Open, FileAccess.Read, FileShare.Read, bufferSize: 65536, useAsync: true))
+                try
                 {
-                    byte[] hashBytes = await SHA256.HashDataAsync(fs, ct).ConfigureAwait(false);
-                    actualSha = Convert.ToHexString(hashBytes).ToLowerInvariant();
+                    using var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+                    using var fs = new FileStream(localFile, FileMode.Open, FileAccess.Read, FileShare.Read, bufferSize: 65536, useAsync: true);
+                    int n;
+                    long totalHashed = 0;
+                    while ((n = await fs.ReadAsync(readBuf.AsMemory(0, readBuf.Length), ct).ConfigureAwait(false)) > 0)
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        hasher.AppendData(readBuf, 0, n);
+                        totalHashed += n;
+                        OnPreservationFullVerifyChunkReadForTest?.Invoke(totalHashed);
+                    }
+                    actualSha = Convert.ToHexString(hasher.GetHashAndReset()).ToLowerInvariant();
                 }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+                {
+                    PreservationFullVerifyCache.TryRemove(cacheKey, out _);
+                    return new PreservationVerificationResult(PreservationVerificationStatus.MissingPreservedFiles, $"PC保全ファイル欠損または移動: {localFile}", DateTime.UtcNow, FullSha256Checked: false);
+                }
+                catch (Exception ex) when (ex is UnauthorizedAccessException or System.Security.SecurityException)
+                {
+                    PreservationFullVerifyCache.TryRemove(cacheKey, out _);
+                    return new PreservationVerificationResult(PreservationVerificationStatus.AccessDenied, $"PC保全ファイルへのアクセス拒否: {localFile} ({ex.Message})", DateTime.UtcNow, FullSha256Checked: false);
+                }
+                catch (IOException ex)
+                {
+                    PreservationFullVerifyCache.TryRemove(cacheKey, out _);
+                    return new PreservationVerificationResult(PreservationVerificationStatus.TransientIoError, $"PC保全ファイル読込I/Oエラー: {localFile} ({ex.Message})", DateTime.UtcNow, FullSha256Checked: false);
+                }
+
                 if (!string.Equals(actualSha, cand.Sha256, StringComparison.OrdinalIgnoreCase))
                 {
                     var mismatchRes = new PreservationVerificationResult(
@@ -12583,10 +12814,28 @@ public class FtpTransferEngine : IAsyncDisposable
                         $"PC保全ファイル SHA-256 不一致: {localFile}",
                         DateTime.UtcNow,
                         FullSha256Checked: true,
-                        FilesFingerprint: fp);
-                    PreservationFullVerifyCache[BuildPreservationVerifyCacheKey(rec)] = mismatchRes;
+                        FilesFingerprint: fpBefore);
+                    PreservationFullVerifyCache[cacheKey] = mismatchRes;
                     return mismatchRes;
                 }
+            }
+
+            ct.ThrowIfCancellationRequested();
+            string fpAfter = ComputePreservedFilesStatFingerprint(man, out var statAfter, out string statAfterDetail);
+            if (statAfter != PreservationVerificationStatus.MetadataVerified)
+            {
+                PreservationFullVerifyCache.TryRemove(cacheKey, out _);
+                return new PreservationVerificationResult(statAfter, statAfterDetail, DateTime.UtcNow, FullSha256Checked: false);
+            }
+            if (!string.Equals(fpBefore, fpAfter, StringComparison.Ordinal))
+            {
+                PreservationFullVerifyCache.TryRemove(cacheKey, out _);
+                return new PreservationVerificationResult(
+                    PreservationVerificationStatus.FileChangedDuringVerification,
+                    "完全検証中に PC 保全ファイルのサイズまたは更新日時が変更されたため再検証が必要です。",
+                    DateTime.UtcNow,
+                    FullSha256Checked: false,
+                    FilesFingerprint: fpAfter);
             }
 
             var okRes = new PreservationVerificationResult(
@@ -12594,11 +12843,14 @@ public class FtpTransferEngine : IAsyncDisposable
                 "全PC保全ファイルのSHA-256一致",
                 DateTime.UtcNow,
                 FullSha256Checked: true,
-                FilesFingerprint: fp);
-            PreservationFullVerifyCache[BuildPreservationVerifyCacheKey(rec)] = okRes;
+                FilesFingerprint: fpAfter);
+            PreservationFullVerifyCache[cacheKey] = okRes;
             return okRes;
         }, ct).ConfigureAwait(false);
     }
+
+    public static string GetPreservationVerifyCacheKey(PreservationCompletionRecord rec)
+        => BuildPreservationVerifyCacheKey(rec);
 
     public static async Task<Dictionary<string, PreservationVerificationResult>> VerifyRetainedPreservationRecordsFullAsync(
         IReadOnlyList<PreservationCompletionRecord> records,
@@ -12611,32 +12863,89 @@ public class FtpTransferEngine : IAsyncDisposable
         {
             ct.ThrowIfCancellationRequested();
             var rec = records[i];
-            var vr = await VerifyPreservationRecordFullAsync(rec, ct).ConfigureAwait(false);
+            PreservationVerificationResult vr;
+            try
+            {
+                vr = await VerifyPreservationRecordFullAsync(rec, ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                vr = new PreservationVerificationResult(
+                    PreservationVerificationStatus.TransientIoError,
+                    $"検証処理中の予期しないエラー: {ex.Message}",
+                    DateTime.UtcNow,
+                    FullSha256Checked: false);
+            }
             results[BuildPreservationVerifyCacheKey(rec)] = vr;
             progress?.Report((i + 1, records.Count, rec.RemotePath ?? ""));
         }
         return results;
     }
 
+    public static PreservationVerificationSummary SummarizePreservationVerificationResults(
+        IEnumerable<PreservationVerificationResult> results)
+    {
+        int verified = 0, pastCached = 0, unverified = 0, issues = 0;
+        if (results == null) return new PreservationVerificationSummary(0, 0, 0, 0);
+        foreach (var r in results)
+        {
+            switch (r.Status)
+            {
+                case PreservationVerificationStatus.FullSha256Verified:
+                    verified++;
+                    break;
+                case PreservationVerificationStatus.CachedPastFullSha256Verified:
+                    pastCached++;
+                    break;
+                case PreservationVerificationStatus.MetadataVerified:
+                case PreservationVerificationStatus.ReverificationRequired:
+                case PreservationVerificationStatus.ManifestMissing:
+                    unverified++;
+                    break;
+                default:
+                    issues++;
+                    break;
+            }
+        }
+        return new PreservationVerificationSummary(verified, pastCached, unverified, issues);
+    }
+
     public static string FormatPreservationVerificationResult(PreservationVerificationResult res, Func<string, string>? translator = null)
     {
         string Tr(string key, string jaFallback) => translator != null ? translator(key) : jaFallback;
+        string ts = $"{res.VerifiedAtUtc:yyyy-MM-dd HH:mm:ss}Z";
         return res.Status switch
         {
             PreservationVerificationStatus.FullSha256Verified =>
-                $"{Tr("recovery.verify_full_ok", "内容SHA-256検証済み")} ({res.VerifiedAtUtc:HH:mm:ss}Z)",
+                $"{Tr("recovery.verify_full_ok", "内容SHA-256検証済み")} ({ts})",
+            PreservationVerificationStatus.CachedPastFullSha256Verified =>
+                $"{Tr("recovery.verify_past_full_ok", "過去の完全検証: 内容SHA-256一致")} ({ts} / {Tr("recovery.verify_past_note", "今回は内容未再検証")})",
+            PreservationVerificationStatus.CachedPastContentHashMismatch =>
+                $"{Tr("recovery.verify_past_hash_mismatch", "過去の完全検証: 内容不一致検知")} ({ts} / {Tr("recovery.verify_past_note", "今回は内容未再検証")})",
+            PreservationVerificationStatus.ReverificationRequired =>
+                $"{Tr("recovery.verify_reverify_required", "再検証が必要（サイズ・更新日時変更）")} ({ts})",
             PreservationVerificationStatus.MetadataVerified =>
-                Tr("recovery.verify_meta_ok", "マニフェスト検証済み（内容SHA-256未検証）"),
+                Tr("recovery.verify_meta_ok", "マニフェスト確認済み（内容SHA-256未検証）"),
             PreservationVerificationStatus.MissingPreservedFiles =>
-                Tr("recovery.verify_missing_file", "未検証（PC保全ファイル欠損）"),
+                Tr("recovery.verify_missing_file", "異常（PC保全ファイル欠損）"),
             PreservationVerificationStatus.SizeMismatchSuspected =>
-                Tr("recovery.verify_size_mismatch", "改変疑い（PC保全ファイルサイズ不一致）"),
+                Tr("recovery.verify_size_mismatch", "異常（PC保全ファイルサイズ不一致）"),
             PreservationVerificationStatus.ContentHashMismatch =>
-                Tr("recovery.verify_hash_mismatch", "改変検知（PC保全ファイルSHA-256不一致）"),
+                Tr("recovery.verify_hash_mismatch", "異常（PC保全ファイルSHA-256不一致）"),
             PreservationVerificationStatus.ManifestMissing =>
                 Tr("recovery.verify_manifest_missing", "未検証（マニフェスト不在）"),
             PreservationVerificationStatus.ManifestCorrupt =>
                 Tr("recovery.verify_manifest_corrupt", "異常（マニフェスト不整合）"),
+            PreservationVerificationStatus.AccessDenied =>
+                Tr("recovery.verify_access_denied", "検証不能（アクセス拒否）"),
+            PreservationVerificationStatus.TransientIoError =>
+                Tr("recovery.verify_transient_io", "検証不能（一時I/Oエラー・再試行可）"),
+            PreservationVerificationStatus.FileChangedDuringVerification =>
+                Tr("recovery.verify_changed_during", "再検証が必要（検証中にファイル変更）"),
             _ => Tr("recovery.verify_manifest_missing", "未検証")
         };
     }

@@ -1,3 +1,11 @@
+## [2.3.27] - 2026-12-20
+
+### 接続 URL 変更時の設定分離・保全検証キャッシュ表示改善・個別エラー耐性強化（v2.3.26 レビュー全3件の完全修正・Schema 13 / マニフェスト Schema 3 維持）
+- **P1-01（URL 自動抽出設定と明示設定の厳密分離・矛盾ブロック）**: `FtpTransferEngine.ResolveConnectionInfoFromInputs()`（`ConnectionResolutionResult`）を新設し、WebDAV URL から自動抽出したベースパスや S3 HTTP URL から自動設定した `S3UseHttp` を利用者の明示設定と明確に分離。macOS/Linux（`MainWindow.cs`）の `SaveCurrentBookmarkAsync()` で編集画面側の `_advancedOptions` を自動抽出値で汚染しないよう修正し、ブックマーク保存後に別 URL（例: `/production` → `/staging`、`http://` → `https://`）へ変更しても旧接続設定が残らない構造へ統一。Windows（`MainForm.cs`）にも同一の明示フラグ追跡・`ApplyNormalizedConnectionInfoToBookmark()` 共通化・矛盾時の接続／保存ブロックと警告表示を適用。
+- **P2-01（完全検証キャッシュの誠実な表示と検証中変更検知）**: `PreservationVerificationStatus` に `CachedPastFullSha256Verified` / `CachedPastContentHashMismatch` / `ReverificationRequired` / `FileChangedDuringVerification` を追加。キャッシュヒット時は「過去の完全検証: 内容SHA-256一致 (`yyyy-MM-dd HH:mm:ssZ` / 今回は内容未再検証)」と年月日付きで明示し、サイズ・更新日時変更時は「再検証が必要」を表示。完全検証前後でファイル状態を再比較して検証中の変更も検出（削除・復元前の完全ガード `VerifyFullCandidatePreservationManifestStrict()` は従来どおり完全検証を維持）。
+- **P2-02（個別ファイルアクセス／I/O 障害での全件検証停止を根絶＋チャンク非同期キャンセル対応）**: `ComputePreservedFilesStatFingerprint()`・`EvaluatePreservationRecordMetadataFast()`・`VerifyPreservationRecordFullAsync()`・`VerifyRetainedPreservationRecordsFullAsync()` で欠損・アクセス拒否（`AccessDenied`）・一時 I/O 障害（`TransientIoError`）・内容不一致を個別結果へ分類し、1 件の異常で残余履歴の検証が止まらない構造へ改善。64 KiB チャンクの `IncrementalHash` 非同期読込により大容量ファイル検証途中のキャンセルへ即時応答し、Windows・macOS・Linux 双方の UI と AI 診断ログへ「検証済み / 過去検証 / 未検証 / 異常・検証不能」の内訳件数と例外安全処理を追加。
+- **回帰テスト追加（`AutoRecovery2Tests.cs` 計 99 件）**: WebDAV `production`→`staging` 変更・S3 `http`→`https` 変更・明示ベースパス維持＆矛盾検出、同サイズ・同更新日時変更時の過去キャッシュ表示＆実削除ガード維持、1 件アクセス／I/O 異常時のバッチ継続検証＆512 KiB ファイルのチャンク途中キャンセルの 3 件を追加（534/528 件回帰テスト・既存全テスト維持）。
+
 ## [2.3.26] - 2026-12-20
 
 ### 接続設定・ブックマーク保存整合および保全履歴の非同期検証対応（v2.3.25 レビュー P1/P2 全4件の完全修正・Schema 13 / マニフェスト Schema 3 維持）

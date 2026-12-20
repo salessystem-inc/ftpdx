@@ -741,11 +741,22 @@
     "recovery.verify_done": "Completed content SHA-256 verification ({0} records).",
     "recovery.verify_canceled": "Content SHA-256 verification canceled.",
     "recovery.verify_full_ok": "Content SHA-256 Verified",
-    "recovery.verify_meta_ok": "Manifest Verified (SHA-256 Unchecked)",
-    "recovery.verify_missing_file": "Unverified (PC File Missing)",
-    "recovery.verify_size_mismatch": "Tamper Suspected (Size Mismatch)",
-    "recovery.verify_hash_mismatch": "Tamper Detected (SHA-256 Mismatch)",
+    "recovery.verify_meta_ok": "Manifest Checked (SHA-256 Unverified)",
+    "recovery.verify_missing_file": "Issue (PC File Missing)",
+    "recovery.verify_size_mismatch": "Issue (PC File Size Mismatch)",
+    "recovery.verify_hash_mismatch": "Issue (SHA-256 Mismatch)",
     "recovery.verify_manifest_missing": "Unverified (Manifest Missing)",
-    "recovery.verify_manifest_corrupt": "Invalid (Manifest Corrupt)"
+    "recovery.verify_manifest_corrupt": "Issue (Manifest Corrupt)",
+    "recovery.verify_past_full_ok": "Past Full Check: SHA-256 Matched",
+    "recovery.verify_past_hash_mismatch": "Past Full Check: Hash Mismatch",
+    "recovery.verify_past_note": "content not re-verified now",
+    "recovery.verify_reverify_required": "Re-verification Required (Size/Timestamp Changed)",
+    "recovery.verify_access_denied": "Unverifiable (Access Denied)",
+    "recovery.verify_transient_io": "Unverifiable (Transient I/O Error; Retryable)",
+    "recovery.verify_changed_during": "Re-verification Required (Changed During Check)",
+    "recovery.verify_done_summary": "Done: Verified {0} / Past Check {1} / Unverified {2} / Issues {3}",
+    "recovery.verify_counts_header": "Verified: {0} / Past Check: {1} / Unverified: {2} / Issues: {3}",
+    "ui.security_flag_conn_conflict": "⚠ URL / Advanced Setting Conflict",
+    "msg.conn_settings_conflict_title": "Connection Settings Conflict"
   }
 }

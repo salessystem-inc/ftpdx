@@ -9364,11 +9364,11 @@ public sealed class AutoRecovery2Tests
                 var loadedA = FtpTransferEngine.LoadRetainedPreservationRecords(acctA);
                 Assert.Single(loadedA);
                 Assert.Empty(FtpTransferEngine.LoadRetainedPreservationRecords(acctB));
-                Assert.Contains("未検証", FtpTransferEngine.GetPreservationRecordVerificationLabel(loadedA[0]));
+                Assert.Contains("欠損", FtpTransferEngine.GetPreservationRecordVerificationLabel(loadedA[0]));
 
                 await using var engine = new FtpTransferEngine();
                 string diag = engine.BuildAiRecoveryDiagnosticReport(Array.Empty<UploadJournalEntry>());
-                Assert.Contains("PC保全=未検証（PC保全ファイル欠損）", diag);
+                Assert.Contains("PC保全=異常（PC保全ファイル欠損）", diag);
             }
         }
         finally
@@ -9733,7 +9733,7 @@ public sealed class AutoRecovery2Tests
             var batchRes = await FtpTransferEngine.VerifyRetainedPreservationRecordsFullAsync(new[] { compRec }, prog, CancellationToken.None);
             Assert.Single(batchRes);
             Assert.Equal(PreservationVerificationStatus.FullSha256Verified, batchRes.Values.Single().Status);
-            Assert.Equal(PreservationVerificationStatus.FullSha256Verified, FtpTransferEngine.EvaluatePreservationRecordMetadataFast(compRec).Status);
+            Assert.Equal(PreservationVerificationStatus.CachedPastFullSha256Verified, FtpTransferEngine.EvaluatePreservationRecordMetadataFast(compRec).Status);
 
             // 5) CancellationToken cancels async full verification cleanly!
             using var canceledCts = new CancellationTokenSource();
@@ -9786,6 +9786,314 @@ public sealed class AutoRecovery2Tests
         }
         finally
         {
+            FtpTransferEngine.RecoveryPreservationDirectoryOverride = prevPres;
+        }
+    }
+
+    [Fact]
+    public void V2327_P1_01_UrlSwitchProductionToStaging_S3HttpToHttps_ExplicitBasePathPreserved_AndConflictBlocked()
+    {
+        // 1) WebDAV: start with default advancedOptions ("/", explicit=false), connect & save "https://dav.example.com/production"
+        //    Then user edits ONLY URL to "https://dav.example.com/staging" -> MUST target "/staging", NOT stale "/production"!
+        string advWebDavBase = "/";
+        bool advWebDavExplicit = false;
+        bool advS3UseHttp = false;
+        bool advS3UseHttpExplicit = false;
+
+        var prodRes = FtpTransferEngine.ResolveConnectionInfoFromInputs(
+            rawHost: "https://dav.example.com/production",
+            port: 443,
+            user: "deploy",
+            password: "secret",
+            encryption: EncryptionOption.WebDavHttps,
+            allowInvalidCert: false,
+            webDavBasePath: advWebDavBase,
+            webDavBasePathIsExplicit: advWebDavExplicit);
+        Assert.Null(prodRes.ConflictMessage);
+        Assert.True(prodRes.WebDavBasePathAutoExtracted);
+        Assert.Equal("/production", prodRes.Info.WebDavBasePath);
+
+        // Save bookmark (stores normalized "/production"), WITHOUT mutating advWebDavBase/advWebDavExplicit!
+        var savedProdBm = new FtpBookmark { Name = "dav_prod" };
+        FtpTransferEngine.ApplyNormalizedConnectionInfoToBookmark(savedProdBm, prodRes.Info);
+        Assert.Equal("/production", savedProdBm.WebDavBasePath);
+
+        // User now changes ONLY the URL field to staging -> MUST resolve to "/staging"!
+        var stagingRes = FtpTransferEngine.ResolveConnectionInfoFromInputs(
+            rawHost: "https://dav.example.com/staging",
+            port: 443,
+            user: "deploy",
+            password: "secret",
+            encryption: EncryptionOption.WebDavHttps,
+            allowInvalidCert: false,
+            webDavBasePath: advWebDavBase,
+            webDavBasePathIsExplicit: advWebDavExplicit);
+        Assert.Null(stagingRes.ConflictMessage);
+        Assert.True(stagingRes.WebDavBasePathAutoExtracted);
+        Assert.Equal("/staging", stagingRes.Info.WebDavBasePath);
+        Assert.Equal("/staging/index.php", FtpTransferEngine.ToCanonicalRemotePath(stagingRes.Info, "/index.php"));
+
+        // Reloading the saved production bookmark still connects to "/production"!
+        var reloadedProd = FtpTransferEngine.CreateConnectionInfoFromBookmark(savedProdBm, passwordOverride: "secret");
+        Assert.Equal("/production/index.php", FtpTransferEngine.ToCanonicalRemotePath(reloadedProd, "/index.php"));
+
+        // 2) S3: save "http://127.0.0.1:9000" (auto-extracted S3UseHttp=true), then change URL to "https://s3.ap-northeast-1.amazonaws.com"
+        //    -> MUST switch back to S3UseHttp=false!
+        var s3HttpRes = FtpTransferEngine.ResolveConnectionInfoFromInputs(
+            rawHost: "http://127.0.0.1:9000",
+            port: 443,
+            user: "AKIA",
+            password: "secret",
+            encryption: EncryptionOption.AmazonS3,
+            allowInvalidCert: false,
+            s3Bucket: "bkt",
+            s3UseHttp: advS3UseHttp,
+            s3UseHttpIsExplicit: advS3UseHttpExplicit);
+        Assert.Null(s3HttpRes.ConflictMessage);
+        Assert.True(s3HttpRes.Info.S3UseHttp);
+        Assert.True(s3HttpRes.S3UseHttpAutoExtracted);
+
+        var savedS3HttpBm = new FtpBookmark { Name = "s3_http" };
+        FtpTransferEngine.ApplyNormalizedConnectionInfoToBookmark(savedS3HttpBm, s3HttpRes.Info);
+        Assert.True(savedS3HttpBm.S3UseHttp);
+
+        var s3HttpsRes = FtpTransferEngine.ResolveConnectionInfoFromInputs(
+            rawHost: "https://s3.ap-northeast-1.amazonaws.com",
+            port: 80,
+            user: "AKIA",
+            password: "secret",
+            encryption: EncryptionOption.AmazonS3,
+            allowInvalidCert: false,
+            s3Bucket: "bkt",
+            s3UseHttp: advS3UseHttp,
+            s3UseHttpIsExplicit: advS3UseHttpExplicit);
+        Assert.Null(s3HttpsRes.ConflictMessage);
+        Assert.False(s3HttpsRes.Info.S3UseHttp);
+        Assert.Equal(443, s3HttpsRes.Info.Port);
+
+        // 3) User EXPLICITLY sets WebDavBasePath="/explicit_dir" -> maintained on plain host input,
+        //    AND conflicting URL ("https://dav.example.com/other_dir") produces ConflictMessage (prevents wrong upload)!
+        var explicitMaintained = FtpTransferEngine.ResolveConnectionInfoFromInputs(
+            rawHost: "dav.example.com",
+            port: 443,
+            user: "deploy",
+            password: "secret",
+            encryption: EncryptionOption.WebDavHttps,
+            allowInvalidCert: false,
+            webDavBasePath: "/explicit_dir",
+            webDavBasePathIsExplicit: true);
+        Assert.Null(explicitMaintained.ConflictMessage);
+        Assert.Equal("/explicit_dir", explicitMaintained.Info.WebDavBasePath);
+
+        var conflictingDav = FtpTransferEngine.ResolveConnectionInfoFromInputs(
+            rawHost: "https://dav.example.com/other_dir",
+            port: 443,
+            user: "deploy",
+            password: "secret",
+            encryption: EncryptionOption.WebDavHttps,
+            allowInvalidCert: false,
+            webDavBasePath: "/explicit_dir",
+            webDavBasePathIsExplicit: true);
+        Assert.False(string.IsNullOrWhiteSpace(conflictingDav.ConflictMessage));
+
+        var conflictingS3 = FtpTransferEngine.ResolveConnectionInfoFromInputs(
+            rawHost: "https://s3.ap-northeast-1.amazonaws.com",
+            port: 443,
+            user: "AKIA",
+            password: "secret",
+            encryption: EncryptionOption.AmazonS3,
+            allowInvalidCert: false,
+            s3Bucket: "bkt",
+            s3UseHttp: true,
+            s3UseHttpIsExplicit: true);
+        Assert.False(string.IsNullOrWhiteSpace(conflictingS3.ConflictMessage));
+    }
+
+    [Fact]
+    public async Task V2327_P2_01_PastVerificationCache_ShowsFullDateAndNotReverified_OnSameSizeSameTimestampChange_WhileRealGuardStillBlocks()
+    {
+        using var scope = UseIsolatedJournal(out string tempBase);
+        string presRoot = Path.Combine(tempBase, "pres_v2327_p201");
+        string? prevPres = FtpTransferEngine.RecoveryPreservationDirectoryOverride;
+        FtpTransferEngine.RecoveryPreservationDirectoryOverride = presRoot;
+        try
+        {
+            var conn = new FtpConnectionInfo("cachehonest.example.jp", 21, "u", "p", EncryptionOption.PlainFtp);
+            string rk = FtpTransferEngine.BuildResourceKey(conn);
+            string sk = FtpTransferEngine.BuildSiteKey(conn);
+            string dir = Path.Combine(presRoot, "cachehonest.example.jp", "entry_01");
+            Directory.CreateDirectory(Path.Combine(dir, "files"));
+
+            string localFile = Path.Combine(dir, "files", "01_MAIN_cfg.php");
+            byte[] origBytes = Encoding.UTF8.GetBytes("<?php $mode = 'PROD_ORIGINAL_1234'; ?>");
+            File.WriteAllBytes(localFile, origBytes);
+            DateTime fixedMtime = new(2026, 12, 20, 10, 0, 0, DateTimeKind.Utc);
+            File.SetLastWriteTimeUtc(localFile, fixedMtime);
+            string origSha = Convert.ToHexString(SHA256.HashData(origBytes)).ToLowerInvariant();
+
+            var origEntry = new UploadJournalEntry
+            {
+                Id = "v2327-cache-01", ResourceKey = rk, SiteKey = sk, Host = conn.Host, Port = 21, User = conn.User,
+                RemotePath = "/httpdocs/cfg.php", OriginalSize = origBytes.Length, ExpectedNewSize = origBytes.Length + 10,
+                State = UploadJournalState.ManualReviewRequired
+            };
+            var (manPath, manSha) = WriteValidPreservationManifestV3(dir, rk, origEntry, new List<PreservedCandidateRecord>
+            {
+                new("MAIN", "/httpdocs/cfg.php", origBytes.Length, origSha, "files/01_MAIN_cfg.php")
+            });
+            var compRec = new PreservationCompletionRecord(
+                2, "2026-12-20T10:00:05Z", origEntry.Id, "up-cache-02", "/httpdocs/cfg.php", manPath, manSha,
+                PreservationTransactionPhase.Completed, PreservationFinalOutcome.Completed, "honest-cache",
+                new List<string> { "/httpdocs/._ftpdx_cfg.ftpdxold" }, ResourceKey: rk, SiteKey: sk);
+            File.WriteAllText(Path.Combine(dir, "preservation_completion.json"), JsonSerializer.Serialize(compRec, JournalTestJsonOpts), new UTF8Encoding(false));
+
+            // 1) Run explicit full verification -> FullSha256Verified with full yyyy-MM-dd HH:mm:ssZ date!
+            var freshRes = await FtpTransferEngine.VerifyPreservationRecordFullAsync(compRec, CancellationToken.None);
+            Assert.Equal(PreservationVerificationStatus.FullSha256Verified, freshRes.Status);
+            string freshLabel = FtpTransferEngine.FormatPreservationVerificationResult(freshRes);
+            Assert.Contains($"{freshRes.VerifiedAtUtc:yyyy-MM-dd}", freshLabel);
+
+            // 2) Replace file with SAME SIZE and SAME LastWriteTimeUtc but DIFFERENT content!
+            byte[] sameSizeDiff = Encoding.UTF8.GetBytes("<?php $mode = 'TAMPERED_DATA_9999'; ?>");
+            Assert.Equal(origBytes.Length, sameSizeDiff.Length);
+            File.WriteAllBytes(localFile, sameSizeDiff);
+            File.SetLastWriteTimeUtc(localFile, fixedMtime);
+
+            // Fast metadata check MUST clearly label it as a PAST cached check ("今回は内容未再検証"), NOT fresh verified!
+            var cachedRes = FtpTransferEngine.EvaluatePreservationRecordMetadataFast(compRec);
+            Assert.Equal(PreservationVerificationStatus.CachedPastFullSha256Verified, cachedRes.Status);
+            Assert.False(cachedRes.FullSha256Checked);
+            string cachedLabel = FtpTransferEngine.FormatPreservationVerificationResult(cachedRes);
+            Assert.Contains("過去の完全検証", cachedLabel);
+            Assert.Contains("今回は内容未再検証", cachedLabel);
+            Assert.Contains($"{cachedRes.VerifiedAtUtc:yyyy-MM-dd}", cachedLabel);
+
+            // 3) Actual pre-delete / pre-restore safety guard MUST NEVER trust cache and MUST FAIL CLOSED!
+            Assert.False(FtpTransferEngine.VerifyFullCandidatePreservationManifestStrict(manPath, manSha, out _, out _));
+
+            // 4) Changing timestamp without changing size -> ReverificationRequired!
+            File.SetLastWriteTimeUtc(localFile, fixedMtime.AddSeconds(5));
+            var reverifyRes = FtpTransferEngine.EvaluatePreservationRecordMetadataFast(compRec);
+            Assert.Equal(PreservationVerificationStatus.ReverificationRequired, reverifyRes.Status);
+            Assert.Contains("再検証が必要", FtpTransferEngine.FormatPreservationVerificationResult(reverifyRes));
+        }
+        finally
+        {
+            FtpTransferEngine.RecoveryPreservationDirectoryOverride = prevPres;
+        }
+    }
+
+    [Fact]
+    public async Task V2327_P2_02_SingleFileAccessOrIoErrorDoesNotAbortBatchVerify_AndLargeFileMidHashCancellationStopsPromptly()
+    {
+        using var scope = UseIsolatedJournal(out string tempBase);
+        string presRoot = Path.Combine(tempBase, "pres_v2327_p202");
+        string? prevPres = FtpTransferEngine.RecoveryPreservationDirectoryOverride;
+        var prevChunkHook = FtpTransferEngine.OnPreservationFullVerifyChunkReadForTest;
+        FtpTransferEngine.RecoveryPreservationDirectoryOverride = presRoot;
+        try
+        {
+            var conn = new FtpConnectionInfo("batchver.example.jp", 21, "u", "p", EncryptionOption.PlainFtp);
+            string rk = FtpTransferEngine.BuildResourceKey(conn);
+            string sk = FtpTransferEngine.BuildSiteKey(conn);
+
+            PreservationCompletionRecord CreateEntry(string tag, byte[] payload, out string localFilePath)
+            {
+                string dir = Path.Combine(presRoot, "batchver.example.jp", tag);
+                Directory.CreateDirectory(Path.Combine(dir, "files"));
+                localFilePath = Path.Combine(dir, "files", $"01_MAIN_{tag}.bin");
+                File.WriteAllBytes(localFilePath, payload);
+                string sha = Convert.ToHexString(SHA256.HashData(payload)).ToLowerInvariant();
+                var orig = new UploadJournalEntry
+                {
+                    Id = $"v2327-{tag}", ResourceKey = rk, SiteKey = sk, Host = conn.Host, Port = 21, User = conn.User,
+                    RemotePath = $"/data/{tag}.bin", OriginalSize = payload.Length, ExpectedNewSize = payload.Length + 5,
+                    State = UploadJournalState.ManualReviewRequired
+                };
+                var (mp, ms) = WriteValidPreservationManifestV3(dir, rk, orig, new List<PreservedCandidateRecord>
+                {
+                    new("MAIN", $"/data/{tag}.bin", payload.Length, sha, $"files/01_MAIN_{tag}.bin")
+                });
+                var cr = new PreservationCompletionRecord(
+                    2, "2026-12-20T11:00:00Z", orig.Id, $"up-{tag}", $"/data/{tag}.bin", mp, ms,
+                    PreservationTransactionPhase.Completed, PreservationFinalOutcome.Completed, tag,
+                    new List<string> { $"/data/._ftpdx_{tag}.ftpdxold" }, ResourceKey: rk, SiteKey: sk);
+                File.WriteAllText(Path.Combine(dir, "preservation_completion.json"), JsonSerializer.Serialize(cr, JournalTestJsonOpts), new UTF8Encoding(false));
+                return cr;
+            }
+
+            var recGood1 = CreateEntry("good1", Encoding.UTF8.GetBytes("GOOD_RECORD_ONE_BYTES"), out _);
+            var recError = CreateEntry("err2", Encoding.UTF8.GetBytes("ERROR_RECORD_TWO_BYTES"), out string errLocalFile);
+            var recGood3 = CreateEntry("good3", Encoding.UTF8.GetBytes("GOOD_RECORD_THREE_BYTES"), out _);
+
+            File.Delete(errLocalFile);
+            Directory.CreateDirectory(errLocalFile);
+            var recLocked = CreateEntry("locked4", Encoding.UTF8.GetBytes("LOCKED_RECORD_FOUR_BYTES"), out string lockedLocalFile);
+
+            using var lockStream = OperatingSystem.IsWindows()
+                ? new FileStream(lockedLocalFile, FileMode.Open, FileAccess.ReadWrite, FileShare.None)
+                : null;
+            if (!OperatingSystem.IsWindows())
+            {
+                try { File.SetUnixFileMode(lockedLocalFile, UnixFileMode.None); } catch { }
+            }
+
+            try
+            {
+                var allRecs = new[] { recGood1, recError, recLocked, recGood3 };
+                var batchResults = await FtpTransferEngine.VerifyRetainedPreservationRecordsFullAsync(allRecs, null, CancellationToken.None);
+
+                Assert.Equal(4, batchResults.Count);
+                Assert.Equal(PreservationVerificationStatus.FullSha256Verified, batchResults[FtpTransferEngine.GetPreservationVerifyCacheKey(recGood1)].Status);
+                Assert.Equal(PreservationVerificationStatus.MissingPreservedFiles, batchResults[FtpTransferEngine.GetPreservationVerifyCacheKey(recError)].Status);
+                Assert.Equal(PreservationVerificationStatus.FullSha256Verified, batchResults[FtpTransferEngine.GetPreservationVerifyCacheKey(recGood3)].Status);
+
+                var lockedStatus = batchResults[FtpTransferEngine.GetPreservationVerifyCacheKey(recLocked)].Status;
+                if (OperatingSystem.IsWindows())
+                {
+                    Assert.True(lockedStatus is PreservationVerificationStatus.TransientIoError or PreservationVerificationStatus.AccessDenied,
+                        $"Expected TransientIoError/AccessDenied on Windows exclusive lock, got {lockedStatus}");
+                }
+                else
+                {
+                    Assert.True(lockedStatus is PreservationVerificationStatus.AccessDenied or PreservationVerificationStatus.TransientIoError or PreservationVerificationStatus.FullSha256Verified);
+                }
+
+                var sum = FtpTransferEngine.SummarizePreservationVerificationResults(batchResults.Values);
+                Assert.True(sum.VerifiedCount >= 2);
+                Assert.True(sum.IssueCount >= 1);
+            }
+            finally
+            {
+                lockStream?.Dispose();
+                if (!OperatingSystem.IsWindows() && File.Exists(lockedLocalFile))
+                {
+                    try { File.SetUnixFileMode(lockedLocalFile, UnixFileMode.UserRead | UnixFileMode.UserWrite); } catch { }
+                }
+            }
+
+            // 2) Mid-file chunk cancellation during large file SHA-256 verification!
+            byte[] largePayload = new byte[512 * 1024]; // 8 chunks of 64 KiB
+            new Random(77).NextBytes(largePayload);
+            var recLarge = CreateEntry("large5", largePayload, out _);
+
+            using var midCts = new CancellationTokenSource();
+            int chunksReadBeforeCancel = 0;
+            FtpTransferEngine.OnPreservationFullVerifyChunkReadForTest = bytesRead =>
+            {
+                chunksReadBeforeCancel++;
+                if (chunksReadBeforeCancel == 2) midCts.Cancel();
+            };
+
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+                FtpTransferEngine.VerifyPreservationRecordFullAsync(recLarge, midCts.Token));
+            FtpTransferEngine.OnPreservationFullVerifyChunkReadForTest = null;
+
+            Assert.Equal(2, chunksReadBeforeCancel);
+        }
+        finally
+        {
+            FtpTransferEngine.OnPreservationFullVerifyChunkReadForTest = prevChunkHook;
             FtpTransferEngine.RecoveryPreservationDirectoryOverride = prevPres;
         }
     }

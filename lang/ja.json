@@ -741,11 +741,22 @@
     "recovery.verify_done": "PC保全データの内容SHA-256検証が完了しました（{0}件）。",
     "recovery.verify_canceled": "内容SHA-256検証を中止しました。",
     "recovery.verify_full_ok": "内容SHA-256検証済み",
-    "recovery.verify_meta_ok": "マニフェスト検証済み（内容SHA-256未検証）",
-    "recovery.verify_missing_file": "未検証（PC保全ファイル欠損）",
-    "recovery.verify_size_mismatch": "改変疑い（PC保全ファイルサイズ不一致）",
-    "recovery.verify_hash_mismatch": "改変検知（PC保全ファイルSHA-256不一致）",
+    "recovery.verify_meta_ok": "マニフェスト確認済み（内容SHA-256未検証）",
+    "recovery.verify_missing_file": "異常（PC保全ファイル欠損）",
+    "recovery.verify_size_mismatch": "異常（PC保全ファイルサイズ不一致）",
+    "recovery.verify_hash_mismatch": "異常（PC保全ファイルSHA-256不一致）",
     "recovery.verify_manifest_missing": "未検証（マニフェスト不在）",
-    "recovery.verify_manifest_corrupt": "異常（マニフェスト不整合）"
+    "recovery.verify_manifest_corrupt": "異常（マニフェスト不整合）",
+    "recovery.verify_past_full_ok": "過去の完全検証: 内容SHA-256一致",
+    "recovery.verify_past_hash_mismatch": "過去の完全検証: 内容不一致検知",
+    "recovery.verify_past_note": "今回は内容未再検証",
+    "recovery.verify_reverify_required": "再検証が必要（サイズ・更新日時変更）",
+    "recovery.verify_access_denied": "検証不能（アクセス拒否）",
+    "recovery.verify_transient_io": "検証不能（一時I/Oエラー・再試行可）",
+    "recovery.verify_changed_during": "再検証が必要（検証中にファイル変更）",
+    "recovery.verify_done_summary": "検証完了: 検証済み {0} / 過去検証 {1} / 未検証 {2} / 異常・検証不能 {3}",
+    "recovery.verify_counts_header": "検証済み: {0} / 過去検証: {1} / 未検証: {2} / 異常・検証不能: {3}",
+    "ui.security_flag_conn_conflict": "⚠ 接続URLと詳細設定が矛盾",
+    "msg.conn_settings_conflict_title": "接続設定の矛盾"
   }
 }
