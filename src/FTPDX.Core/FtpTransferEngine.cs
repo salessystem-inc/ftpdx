@@ -13376,7 +13376,18 @@ public class FtpTransferEngine : IAsyncDisposable
     {
         if (string.IsNullOrWhiteSpace(targetResourceKey) && string.IsNullOrWhiteSpace(targetSiteKey) && connInfo == null)
         {
-            return (CompletionScopeEvaluationKind.MatchedVerified, PreservationVerificationStatus.MetadataVerified, "");
+            // v2.3.30 (P2-02): 接続先未指定の全体参照・診断ログ生成でも、マニフェストのアクセス拒否・
+            // 一時 I/O 障害・破損/矛盾を構造化分類して UnverifiableItems へ正しく報告する。
+            var (_, _, unscopedManStatus, unscopedManReason) = ResolveCompletionRecordScopeKeysDetailed(rec, completionFilePath);
+            if (unscopedManStatus == PreservationVerificationStatus.AccessDenied)
+                return (CompletionScopeEvaluationKind.UnverifiableAccessDenied, unscopedManStatus, unscopedManReason);
+            if (unscopedManStatus == PreservationVerificationStatus.TransientIoError)
+                return (CompletionScopeEvaluationKind.UnverifiableTransientIoError, unscopedManStatus, unscopedManReason);
+            if (unscopedManStatus == PreservationVerificationStatus.ManifestCorrupt)
+                return (CompletionScopeEvaluationKind.UnverifiableManifestCorruptOrConflict, unscopedManStatus, unscopedManReason);
+            return (unscopedManStatus == PreservationVerificationStatus.ManifestMissing
+                ? CompletionScopeEvaluationKind.MatchedUnverifiedManifestMissing
+                : CompletionScopeEvaluationKind.MatchedVerified, unscopedManStatus, "");
         }
 
         string effectiveTargetRes = !string.IsNullOrWhiteSpace(targetResourceKey)

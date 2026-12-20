@@ -1,3 +1,8 @@
+## [2.3.30] - 2026-12-21
+
+### Unscoped Preservation History Manifest Error Classification Fix (All 877 Core Tests Passing)
+- **`src/FTPDX.Core/FtpTransferEngine.cs`**: Updated the unscoped branch in `EvaluateConnectionScopeDetailed()` so global/disconnected queries and AI diagnostic reports invoke `ResolveCompletionRecordScopeKeysDetailed()` and accurately classify `AccessDenied`, `TransientIoError`, and `ManifestCorrupt` manifests into `UnverifiableItems`, while preserving `MatchedUnverifiedManifestMissing` for missing-manifest records.
+
 ## [2.3.29] - 2026-12-21
 
 ### Final Connection Settings & Preservation History Polish (All 3 v2.3.28 Findings Resolved; Schema 13 & Manifest Schema 3 Preserved)

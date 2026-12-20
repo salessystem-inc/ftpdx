@@ -1,3 +1,8 @@
+## [2.3.30] - 2026-12-21
+
+### 未接続・全体保全履歴取得時のマニフェスト異常分類修正（Core テスト全 877 件 PASS 対応）
+- **`src/FTPDX.Core/FtpTransferEngine.cs`**: `EvaluateConnectionScopeDetailed()` で接続先未指定（全体参照・未接続時の AI 診断ログ生成）の早期 return がマニフェスト検証をスキップしていた箇所を修正し、`ResolveCompletionRecordScopeKeysDetailed()` によりアクセス拒否（`AccessDenied`）・一時 I/O 障害（`TransientIoError`）・破損/矛盾（`ManifestCorrupt`）を `UnverifiableItems` へ正確に分類・報告するよう統一（マニフェスト不在 `ManifestMissing` は既存テスト互換どおり `MatchedUnverifiedManifestMissing` として保持）。
+
 ## [2.3.29] - 2026-12-21
 
 ### 接続設定・保全履歴表示の最終確定修正（v2.3.28 レビュー P1/P2 全3件の完全修正・Schema 13 / マニフェスト Schema 3 維持）
