@@ -897,9 +897,13 @@ public sealed class AutoRecovery2Tests
         string localSrcRoot = Path.Combine(tempBase, "local_src");
         string serverRoot = Path.Combine(tempBase, "ftp_srv");
         string backupRoot = Path.Combine(tempBase, "local_backups");
+        string presRoot = Path.Combine(tempBase, "recovery_preserved");
         Directory.CreateDirectory(localSrcRoot);
         Directory.CreateDirectory(serverRoot);
         Directory.CreateDirectory(backupRoot);
+        Directory.CreateDirectory(presRoot);
+        string? prevPresOverride = FtpTransferEngine.RecoveryPreservationDirectoryOverride;
+        FtpTransferEngine.RecoveryPreservationDirectoryOverride = presRoot;
 
         var expectedOldSha = new Dictionary<string, string>(StringComparer.Ordinal);
         var expectedNewSha = new Dictionary<string, string>(StringComparer.Ordinal);
@@ -1268,9 +1272,26 @@ public sealed class AutoRecovery2Tests
                 Assert.True(File.Exists(srvFile), $"Missing server file: {kv.Key}");
                 Assert.Equal(kv.Value, Sha256FileHex(srvFile));
             }
-            var serverLeftovers = Directory.GetFiles(serverRoot, "*ftpdx*", SearchOption.AllDirectories);
-            Assert.True(serverLeftovers.Length == 0,
-                $"Found {serverLeftovers.Length} leftover *ftpdx* files on server: " + string.Join(", ", serverLeftovers));
+            // If mid-RenameCommit cancellation triggered Stage-2 Full-Candidate Preservation on plain FTP,
+            // non-atomic delete avoidance safely retains the preserved auxiliary files & records them in preservation_completion.json.
+            // Verify EVERY server *ftpdx* file is 100% tracked in RetainedServerAuxiliaryPaths with a valid PC preservation manifest (ZERO untracked leftovers!).
+            var retainedRecs = FtpTransferEngine.LoadRetainedPreservationRecords(info);
+            var trackedRetainedRel = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var rRec in retainedRecs)
+            {
+                Assert.True(FtpTransferEngine.VerifyFullCandidatePreservationManifestStrict(rRec.ManifestPath, rRec.ManifestContentSha256, out _, out string mErr),
+                    $"Preservation manifest verification failed for {rRec.ManifestPath}: {mErr}");
+                if (rRec.RetainedServerAuxiliaryPaths != null)
+                {
+                    foreach (string rp in rRec.RetainedServerAuxiliaryPaths)
+                        trackedRetainedRel.Add(rp.TrimStart('/'));
+                }
+            }
+            var serverLeftoverRel = Directory.GetFiles(serverRoot, "*ftpdx*", SearchOption.AllDirectories)
+                .Select(p => Path.GetRelativePath(serverRoot, p).Replace('\\', '/'))
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+            Assert.True(serverLeftoverRel.SetEquals(trackedRetainedRel),
+                $"Untracked *ftpdx* files mismatch on server! Actual=[{string.Join(", ", serverLeftoverRel)}], TrackedRetained=[{string.Join(", ", trackedRetainedRel)}]");
 
             // Verify protected v1 local backup snapshot contains all 528 original v1 files with exact v1 SHA-256
             // (and any pre-overwrite safety re-backup copies created when server has no HASH/MDTM also match v1 SHA-256)!
@@ -1307,6 +1328,7 @@ public sealed class AutoRecovery2Tests
         }
         finally
         {
+            FtpTransferEngine.RecoveryPreservationDirectoryOverride = prevPresOverride;
             srvCts.Cancel();
             try { listener.Stop(); } catch { }
             try { await Task.WhenAny(acceptLoop, Task.Delay(500)); } catch { }

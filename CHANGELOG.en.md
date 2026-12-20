@@ -1,3 +1,8 @@
+## [2.3.24] - 2026-12-20
+
+### macOS CI 528-File Cancel/Re-Upload Test Alignment for Non-Atomic Retained Candidates (861/861 Across All 3 OSes)
+- **`tests/FTPDX.Core.Tests/AutoRecovery2Tests.cs`**: Isolated `RecoveryPreservationDirectoryOverride` inside `RealLoopbackFtp_528FileOverwrite_TwoStageNoOverwriteServer_WanLatency_CancelAndSameProcessReupload_NoManualRecovery_FullSha256()` and verified that when Pass 1 cancellation hits mid-final-`RNTO` and Pass 2 rescues via Stage-2 Full-Candidate Preservation on plain FTP, every remaining `*ftpdx*` file on the server matches `LoadRetainedPreservationRecords()` with a strictly verified PC preservation manifest and zero untracked leftovers.
+
 ## [2.3.23] - 2026-12-20
 
 ### Regression Test Log Label Alignment (All 861 Core Tests Passing)

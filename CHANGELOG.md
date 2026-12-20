@@ -1,3 +1,8 @@
+## [2.3.24] - 2026-12-20
+
+### macOS CI 528 ファイル中断再アップロード試験の非原子的保持整合（全 3 OS 861 件 PASS 対応）
+- **`tests/FTPDX.Core.Tests/AutoRecovery2Tests.cs`**: `RealLoopbackFtp_528FileOverwrite_TwoStageNoOverwriteServer_WanLatency_CancelAndSameProcessReupload_NoManualRecovery_FullSha256()` で `RecoveryPreservationDirectoryOverride` をテスト専用一時フォルダへ隔離。あわせて Pass 1 のキャンセルが最終 `RNTO` 応答待機直前に重なり Pass 2 で第 2 段階の全候補保全（非原子的削除回避）が発動した場合でも、サーバー上の全 `*ftpdx*` ファイルが PC 側の検証済み保全マニフェストおよび `RetainedServerAuxiliaryPaths` に 100% 記録され未追跡残留が 0 件であることを厳密照合するよう修正。
+
 ## [2.3.23] - 2026-12-20
 
 ### 回帰テストログ文言整合（Core テスト全 861 件 PASS 対応）
