@@ -9146,7 +9146,7 @@ public sealed class AutoRecovery2Tests
                 string recordedRetained = Assert.Single(comp.RetainedServerAuxiliaryPaths!);
                 Assert.StartsWith(tc.ExpectedCanonicalPrefix, recordedRetained, StringComparison.Ordinal);
                 Assert.Equal(FtpTransferEngine.ToCanonicalRemotePath(tc.Conn, stagedVirtualOld!), recordedRetained);
-                Assert.Equal(stagedVirtualOld, FtpTransferEngine.FormatRetainedPathForDisplay(tc.Conn, recordedRetained));
+                Assert.Equal(stagedVirtualOld, FtpTransferEngine.FormatRetainedPathForDisplay(tc.Conn, recordedRetained, comp.RemotePath, comp.ManifestPath, comp.ManifestContentSha256));
             }
         }
         finally
@@ -9240,6 +9240,268 @@ public sealed class AutoRecovery2Tests
             Assert.Single(davBRecs);
             Assert.Contains("/dav/site-a/", davARecs[0].RemotePath);
             Assert.Contains("/dav/site-b/", davBRecs[0].RemotePath);
+        }
+        finally
+        {
+            FtpTransferEngine.RecoveryPreservationDirectoryOverride = prevPres;
+        }
+    }
+
+    [Fact]
+    public async Task V2325_P2_01_Schema3OuterTamperedMetadata_CompletionKeyConflict_MissingPcFileHistory_AndUnidentifiableHistoryIsolation()
+    {
+        using var scope = UseIsolatedJournal(out string tempBase);
+        string presRoot = Path.Combine(tempBase, "pres_v2325_p201");
+        string? prevPres = FtpTransferEngine.RecoveryPreservationDirectoryOverride;
+        FtpTransferEngine.RecoveryPreservationDirectoryOverride = presRoot;
+        try
+        {
+            var acctA = new FtpConnectionInfo("scope.example.jp", 21, "user_a", "p", EncryptionOption.PlainFtp);
+            var acctB = new FtpConnectionInfo("scope.example.jp", 21, "user_b", "p", EncryptionOption.PlainFtp);
+            string rkA = FtpTransferEngine.BuildResourceKey(acctA);
+            string skA = FtpTransferEngine.BuildSiteKey(acctA);
+            string rkB = FtpTransferEngine.BuildResourceKey(acctB);
+            string skB = FtpTransferEngine.BuildSiteKey(acctB);
+
+            // 1) Schema 3 manifest where OriginalSnapshotV3 is UNCHANGED (valid SHA-256!)
+            //    but outer ResourceKey & OriginalJournalEntry.ResourceKey/SiteKey were tampered to point to user_b -> MUST be rejected!
+            {
+                string dir = Path.Combine(presRoot, "scope.example.jp", "tampered_outer_s3");
+                Directory.CreateDirectory(Path.Combine(dir, "files"));
+                byte[] data = Encoding.UTF8.GetBytes("ORIGINAL_USER_A_DATA");
+                File.WriteAllBytes(Path.Combine(dir, "files", "01_MAIN_a.php"), data);
+                string sha = Convert.ToHexString(SHA256.HashData(data)).ToLowerInvariant();
+                var origA = new UploadJournalEntry
+                {
+                    Id = "v2325-orig-a", ResourceKey = rkA, SiteKey = skA, Host = acctA.Host, Port = 21, User = acctA.User,
+                    RemotePath = "/httpdocs/a.php", OriginalSize = data.Length, ExpectedNewSize = 200, State = UploadJournalState.ManualReviewRequired
+                };
+                var recs = new List<PreservedCandidateRecord> { new("MAIN", "/httpdocs/a.php", data.Length, sha, "files/01_MAIN_a.php") };
+                var (manPath, manSha) = WriteValidPreservationManifestV3(dir, rkA, origA, recs);
+
+                // Tamper ONLY outer ResourceKey & OriginalJournalEntry (keeping OriginalSnapshotV3 and ManifestContentSha256 untouched!)
+                var tamperedObj = JsonSerializer.Deserialize<RecoveryPreservationManifest>(File.ReadAllText(manPath, Encoding.UTF8), JournalTestJsonOpts)!;
+                var fakeDupOrig = new UploadJournalEntry
+                {
+                    Id = origA.Id, ResourceKey = rkB, SiteKey = skB, Host = acctB.Host, Port = 21, User = acctB.User,
+                    RemotePath = origA.RemotePath, OriginalSize = origA.OriginalSize, ExpectedNewSize = origA.ExpectedNewSize, State = origA.State
+                };
+                var tamperedMan = tamperedObj with { ResourceKey = rkB, OriginalJournalEntry = fakeDupOrig };
+                File.WriteAllText(manPath, JsonSerializer.Serialize(tamperedMan, JournalTestJsonOpts), new UTF8Encoding(false));
+
+                // Strict manifest verification MUST reject outer/duplicate conflict even though OriginalSnapshotV3 SHA-256 matches!
+                Assert.False(FtpTransferEngine.VerifyFullCandidatePreservationManifestStrict(manPath, manSha, out _, out _));
+                Assert.False(FtpTransferEngine.VerifyPreservationManifestMetadataOnlyStrict(manPath, manSha, out _, out _));
+
+                var compWithoutKeys = new PreservationCompletionRecord(
+                    2, "2026-12-20T01:00:00Z", origA.Id, "up-tamper-1", "/httpdocs/a.php", manPath, manSha,
+                    PreservationTransactionPhase.Completed, PreservationFinalOutcome.Completed, "tampered",
+                    new List<string> { "/httpdocs/._ftpdx_tamper.ftpdxold" }, ResourceKey: null, SiteKey: null);
+                File.WriteAllText(Path.Combine(dir, "preservation_completion.json"), JsonSerializer.Serialize(compWithoutKeys, JournalTestJsonOpts), new UTF8Encoding(false));
+
+                Assert.Empty(FtpTransferEngine.LoadRetainedPreservationRecords(acctB));
+                Assert.Empty(FtpTransferEngine.LoadRetainedPreservationRecords(acctA));
+            }
+
+            // 2) Completion record with conflicting ResourceKey (user_a) vs SiteKey (user_b) -> MUST be rejected for BOTH accounts!
+            {
+                Assert.True(FtpTransferEngine.AreResourceKeyAndSiteKeyConsistent(rkA, skA));
+                Assert.False(FtpTransferEngine.AreResourceKeyAndSiteKeyConsistent(rkA, skB));
+
+                string dir = Path.Combine(presRoot, "scope.example.jp", "conflicting_comp_keys");
+                Directory.CreateDirectory(dir);
+                var conflictRec = new PreservationCompletionRecord(
+                    2, "2026-12-20T02:00:00Z", "p-conf", "u-conf", "/httpdocs/conf.php",
+                    Path.Combine(dir, "preservation_manifest.json"), "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    PreservationTransactionPhase.Completed, PreservationFinalOutcome.Completed, "conflict",
+                    new List<string> { "/httpdocs/._ftpdx_conf.ftpdxold" }, ResourceKey: rkA, SiteKey: skB);
+                File.WriteAllText(Path.Combine(dir, "preservation_completion.json"), JsonSerializer.Serialize(conflictRec, JournalTestJsonOpts), new UTF8Encoding(false));
+
+                Assert.Empty(FtpTransferEngine.LoadRetainedPreservationRecords(acctA));
+                Assert.Empty(FtpTransferEngine.LoadRetainedPreservationRecords(acctB));
+            }
+
+            // 3) Unidentifiable history (no ResourceKey, no SiteKey, no manifest) -> MUST NOT leak into ANY account!
+            {
+                string dir = Path.Combine(presRoot, "scope.example.jp", "unidentifiable_orphan");
+                Directory.CreateDirectory(dir);
+                var orphanRec = new PreservationCompletionRecord(
+                    2, "2026-12-20T03:00:00Z", "p-orph", "u-orph", "/httpdocs/orph.php",
+                    Path.Combine(dir, "missing_manifest.json"), "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    PreservationTransactionPhase.Completed, PreservationFinalOutcome.Completed, "orphan",
+                    new List<string> { "/httpdocs/._ftpdx_orph.ftpdxold" }, ResourceKey: null, SiteKey: null);
+                File.WriteAllText(Path.Combine(dir, "preservation_completion.json"), JsonSerializer.Serialize(orphanRec, JournalTestJsonOpts), new UTF8Encoding(false));
+
+                Assert.Empty(FtpTransferEngine.LoadRetainedPreservationRecords(acctA));
+                Assert.Empty(FtpTransferEngine.LoadRetainedPreservationRecords(acctB));
+            }
+
+            // 4) Valid Schema 3 manifest where PC preserved data file was later deleted on PC ->
+            //    History record is STILL discoverable for the verified owner (acctA), NOT acctB, and labeled as unverified!
+            {
+                string dir = Path.Combine(presRoot, "scope.example.jp", "missing_pc_file_ok_man");
+                Directory.CreateDirectory(Path.Combine(dir, "files"));
+                string localPresFile = Path.Combine(dir, "files", "01_MAIN_ok.php");
+                byte[] data = Encoding.UTF8.GetBytes("ORIGINAL_DATA_LATER_DELETED_ON_PC");
+                File.WriteAllBytes(localPresFile, data);
+                string sha = Convert.ToHexString(SHA256.HashData(data)).ToLowerInvariant();
+                var origA = new UploadJournalEntry
+                {
+                    Id = "v2325-pc-missing-1", ResourceKey = rkA, SiteKey = skA, Host = acctA.Host, Port = 21, User = acctA.User,
+                    RemotePath = "/httpdocs/ok.php", OriginalSize = data.Length, ExpectedNewSize = 300, State = UploadJournalState.ManualReviewRequired
+                };
+                var recs = new List<PreservedCandidateRecord> { new("MAIN", "/httpdocs/ok.php", data.Length, sha, "files/01_MAIN_ok.php") };
+                var (manPath, manSha) = WriteValidPreservationManifestV3(dir, rkA, origA, recs);
+                // Delete the preserved data file on PC (manifest JSON itself remains intact & SHA-256 valid!)
+                File.Delete(localPresFile);
+
+                var compRec = new PreservationCompletionRecord(
+                    2, "2026-12-20T04:00:00Z", origA.Id, "up-pc-missing-2", "/httpdocs/ok.php", manPath, manSha,
+                    PreservationTransactionPhase.Completed, PreservationFinalOutcome.Completed, "pc-missing",
+                    new List<string> { "/httpdocs/._ftpdx_ok.ftpdxold" }, ResourceKey: null, SiteKey: null);
+                File.WriteAllText(Path.Combine(dir, "preservation_completion.json"), JsonSerializer.Serialize(compRec, JournalTestJsonOpts), new UTF8Encoding(false));
+
+                var loadedA = FtpTransferEngine.LoadRetainedPreservationRecords(acctA);
+                Assert.Single(loadedA);
+                Assert.Empty(FtpTransferEngine.LoadRetainedPreservationRecords(acctB));
+                Assert.Contains("未検証", FtpTransferEngine.GetPreservationRecordVerificationLabel(loadedA[0]));
+
+                await using var engine = new FtpTransferEngine();
+                string diag = engine.BuildAiRecoveryDiagnosticReport(Array.Empty<UploadJournalEntry>());
+                Assert.Contains("PC保全=未検証（PC保全ファイル欠損または変更）", diag);
+            }
+        }
+        finally
+        {
+            FtpTransferEngine.RecoveryPreservationDirectoryOverride = prevPres;
+        }
+    }
+
+    [Fact]
+    public void V2325_P2_02_S3AndWebDav_LegacyVirtualPathMatchingBucketOrBasePathPrefix_IsNeverMisStripped_AndUnconfirmedStaysRaw()
+    {
+        // 1) S3: bucket "bucket-alpha" contains a folder ALSO named "bucket-alpha"!
+        var s3Conn = new FtpConnectionInfo("s3.ap-northeast-1.amazonaws.com", 443, "AKIA1", "s", EncryptionOption.AmazonS3, S3Bucket: "bucket-alpha", S3Region: "ap-northeast-1");
+        string s3CanonTarget = "/bucket-alpha/bucket-alpha/docs/app.json";
+        string s3LegacyVirtualOld = "/bucket-alpha/docs/._ftpdx_11112222333344445555666677778888.ftpdxold";
+        string s3CurrentCanonOld = "/bucket-alpha/bucket-alpha/docs/._ftpdx_11112222333344445555666677778888.ftpdxold";
+
+        // Legacy virtual path MUST NOT have "/bucket-alpha" wrongly stripped into "/docs/..."!
+        var (s3LegDisp, s3LegKind) = FtpTransferEngine.ResolveRetainedPathForDisplay(s3Conn, s3LegacyVirtualOld, s3CanonTarget);
+        Assert.Equal(FtpTransferEngine.RetainedPathFormatKind.LegacyVirtual, s3LegKind);
+        Assert.Equal(s3LegacyVirtualOld, s3LegDisp);
+        Assert.Equal(s3LegacyVirtualOld, FtpTransferEngine.FormatRetainedPathForDisplay(s3Conn, s3LegacyVirtualOld, s3CanonTarget));
+
+        // Current canonical path MUST strip one leading "/bucket-alpha" into "/bucket-alpha/docs/..."!
+        var (s3CurDisp, s3CurKind) = FtpTransferEngine.ResolveRetainedPathForDisplay(s3Conn, s3CurrentCanonOld, s3CanonTarget);
+        Assert.Equal(FtpTransferEngine.RetainedPathFormatKind.Canonical, s3CurKind);
+        Assert.Equal(s3LegacyVirtualOld, s3CurDisp);
+
+        // 2) WebDAV: basePath "/dav" contains a folder ALSO named "dav"!
+        var davConn = new FtpConnectionInfo("dav.example.jp", 443, "u", "p", EncryptionOption.WebDavHttps, WebDavBasePath: "/dav");
+        string davCanonTarget = "/dav/dav/sub/config.php";
+        string davLegacyVirtualOld = "/dav/sub/._ftpdx_aaaabbbbccccddddeeeeffff00001111.ftpdxold";
+        string davCurrentCanonOld = "/dav/dav/sub/._ftpdx_aaaabbbbccccddddeeeeffff00001111.ftpdxold";
+
+        var (davLegDisp, davLegKind) = FtpTransferEngine.ResolveRetainedPathForDisplay(davConn, davLegacyVirtualOld, davCanonTarget);
+        Assert.Equal(FtpTransferEngine.RetainedPathFormatKind.LegacyVirtual, davLegKind);
+        Assert.Equal(davLegacyVirtualOld, davLegDisp);
+
+        var (davCurDisp, davCurKind) = FtpTransferEngine.ResolveRetainedPathForDisplay(davConn, davCurrentCanonOld, davCanonTarget);
+        Assert.Equal(FtpTransferEngine.RetainedPathFormatKind.Canonical, davCurKind);
+        Assert.Equal(davLegacyVirtualOld, davCurDisp);
+
+        // 3) Ambiguous/unconfirmable path (different directory & no manifest match) -> Unconfirmed, NEVER blindly stripped!
+        string ambiguousPath = "/bucket-alpha/other_dir/unknown.ftpdxold";
+        var (ambDisp, ambKind) = FtpTransferEngine.ResolveRetainedPathForDisplay(s3Conn, ambiguousPath, s3CanonTarget);
+        Assert.Equal(FtpTransferEngine.RetainedPathFormatKind.Unconfirmed, ambKind);
+        Assert.Equal(ambiguousPath, ambDisp);
+        Assert.Contains("[形式未確認]", FtpTransferEngine.FormatRetainedPathForDisplay(s3Conn, ambiguousPath, s3CanonTarget));
+    }
+
+    [Fact]
+    public void V2325_P2_03_WebDavAndS3_UrlFormVsHostForm_LegacyUrlDirAndMixedCaseDir_ResolveIdenticalScopeWithoutCrossAccountLeak()
+    {
+        using var scope = UseIsolatedJournal(out string tempBase);
+        string presRoot = Path.Combine(tempBase, "pres_v2325_p203");
+        string? prevPres = FtpTransferEngine.RecoveryPreservationDirectoryOverride;
+        FtpTransferEngine.RecoveryPreservationDirectoryOverride = presRoot;
+        try
+        {
+            var davUrlConn = new FtpConnectionInfo("https://DAV.Example.Com", 443, "user_one", "p", EncryptionOption.WebDavHttps, WebDavBasePath: "/dav");
+            var davHostConn = new FtpConnectionInfo("dav.example.com", 443, "user_one", "p", EncryptionOption.WebDavHttps, WebDavBasePath: "/dav");
+            var davOtherUserConn = new FtpConnectionInfo("dav.example.com", 443, "user_two", "p", EncryptionOption.WebDavHttps, WebDavBasePath: "/dav");
+            var davOtherBaseConn = new FtpConnectionInfo("dav.example.com", 443, "user_one", "p", EncryptionOption.WebDavHttps, WebDavBasePath: "/other");
+
+            // Normalization produces IDENTICAL directory name for URL-form and host-form!
+            Assert.Equal("dav.example.com", FtpTransferEngine.NormalizePreservationHostDirectoryName(davUrlConn.Host, FtpTransferEngine.BuildResourceKey(davUrlConn), davUrlConn.Encryption));
+            Assert.Equal("dav.example.com", FtpTransferEngine.NormalizePreservationHostDirectoryName(davHostConn.Host, FtpTransferEngine.BuildResourceKey(davHostConn), davHostConn.Encryption));
+
+            // 1) Legacy v2.3.24 preservation directory created with raw URL-replaced folder name ("https___dav.example.com")
+            string legacyUrlDir = Path.Combine(presRoot, "https___DAV.Example.Com", "legacy_url_01");
+            Directory.CreateDirectory(legacyUrlDir);
+            var recUrl = new PreservationCompletionRecord(
+                2, "2026-12-20T01:00:00Z", "p-url-1", "u-url-2", "/dav/index.php",
+                Path.Combine(legacyUrlDir, "preservation_manifest.json"), "1111111111111111111111111111111111111111111111111111111111111111",
+                PreservationTransactionPhase.Completed, PreservationFinalOutcome.Completed, "legacy-url-dir",
+                new List<string> { "/dav/._ftpdx_url1.ftpdxold" },
+                ResourceKey: FtpTransferEngine.BuildResourceKey(davUrlConn),
+                SiteKey: FtpTransferEngine.BuildSiteKey(davUrlConn));
+            File.WriteAllText(Path.Combine(legacyUrlDir, "preservation_completion.json"), JsonSerializer.Serialize(recUrl, JournalTestJsonOpts), new UTF8Encoding(false));
+
+            // 2) Current normalized directory ("dav.example.com") for the SAME connection + another record for user_two
+            string normDir = Path.Combine(presRoot, "dav.example.com", "norm_02");
+            Directory.CreateDirectory(normDir);
+            var recNorm = new PreservationCompletionRecord(
+                2, "2026-12-20T02:00:00Z", "p-norm-1", "u-norm-2", "/dav/app.php",
+                Path.Combine(normDir, "preservation_manifest.json"), "2222222222222222222222222222222222222222222222222222222222222222",
+                PreservationTransactionPhase.Completed, PreservationFinalOutcome.Completed, "norm-dir",
+                new List<string> { "/dav/._ftpdx_norm2.ftpdxold" },
+                ResourceKey: FtpTransferEngine.BuildResourceKey(davHostConn),
+                SiteKey: FtpTransferEngine.BuildSiteKey(davHostConn));
+            File.WriteAllText(Path.Combine(normDir, "preservation_completion.json"), JsonSerializer.Serialize(recNorm, JournalTestJsonOpts), new UTF8Encoding(false));
+
+            string otherUserDir = Path.Combine(presRoot, "dav.example.com", "other_user_03");
+            Directory.CreateDirectory(otherUserDir);
+            var recOtherUser = new PreservationCompletionRecord(
+                2, "2026-12-20T03:00:00Z", "p-other-1", "u-other-2", "/dav/secret.php",
+                Path.Combine(otherUserDir, "preservation_manifest.json"), "3333333333333333333333333333333333333333333333333333333333333333",
+                PreservationTransactionPhase.Completed, PreservationFinalOutcome.Completed, "other-user",
+                new List<string> { "/dav/._ftpdx_other3.ftpdxold" },
+                ResourceKey: FtpTransferEngine.BuildResourceKey(davOtherUserConn),
+                SiteKey: FtpTransferEngine.BuildSiteKey(davOtherUserConn));
+            File.WriteAllText(Path.Combine(otherUserDir, "preservation_completion.json"), JsonSerializer.Serialize(recOtherUser, JournalTestJsonOpts), new UTF8Encoding(false));
+
+            // Both URL-form and host-form retrieve BOTH records (legacy URL dir + normalized dir), with ZERO leakage from user_two or other basePath!
+            var loadedByHost = FtpTransferEngine.LoadRetainedPreservationRecords(davHostConn);
+            var loadedByUrl = FtpTransferEngine.LoadRetainedPreservationRecords(davUrlConn);
+            Assert.Equal(2, loadedByHost.Count);
+            Assert.Equal(2, loadedByUrl.Count);
+            Assert.Contains(loadedByHost, r => r.PriorPreservedEntryId == "p-url-1");
+            Assert.Contains(loadedByHost, r => r.PriorPreservedEntryId == "p-norm-1");
+            Assert.DoesNotContain(loadedByHost, r => r.PriorPreservedEntryId == "p-other-1");
+
+            var loadedOtherUser = FtpTransferEngine.LoadRetainedPreservationRecords(davOtherUserConn);
+            Assert.Single(loadedOtherUser);
+            Assert.Equal("p-other-1", loadedOtherUser[0].PriorPreservedEntryId);
+            Assert.Empty(FtpTransferEngine.LoadRetainedPreservationRecords(davOtherBaseConn));
+
+            // 3) S3 URL-form ("https://s3.ap-northeast-1.amazonaws.com") vs host-form ("s3.ap-northeast-1.amazonaws.com")
+            var s3Url = new FtpConnectionInfo("https://S3.AP-NORTHEAST-1.amazonaws.com", 443, "AKIA9", "s", EncryptionOption.AmazonS3, S3Bucket: "prod-bkt", S3Region: "ap-northeast-1");
+            var s3Host = new FtpConnectionInfo("s3.ap-northeast-1.amazonaws.com", 443, "AKIA9", "s", EncryptionOption.AmazonS3, S3Bucket: "prod-bkt", S3Region: "ap-northeast-1");
+            string s3LegacyDir = Path.Combine(presRoot, "https___s3.ap-northeast-1.amazonaws.com", "s3_leg_01");
+            Directory.CreateDirectory(s3LegacyDir);
+            var s3Rec = new PreservationCompletionRecord(
+                2, "2026-12-20T04:00:00Z", "p-s3-1", "u-s3-2", "/prod-bkt/app.json",
+                Path.Combine(s3LegacyDir, "preservation_manifest.json"), "4444444444444444444444444444444444444444444444444444444444444444",
+                PreservationTransactionPhase.Completed, PreservationFinalOutcome.Completed, "s3-url",
+                new List<string> { "/prod-bkt/._ftpdx_s3.ftpdxold" },
+                ResourceKey: FtpTransferEngine.BuildResourceKey(s3Url),
+                SiteKey: FtpTransferEngine.BuildSiteKey(s3Url));
+            File.WriteAllText(Path.Combine(s3LegacyDir, "preservation_completion.json"), JsonSerializer.Serialize(s3Rec, JournalTestJsonOpts), new UTF8Encoding(false));
+
+            Assert.Single(FtpTransferEngine.LoadRetainedPreservationRecords(s3Host));
+            Assert.Single(FtpTransferEngine.LoadRetainedPreservationRecords(s3Url));
         }
         finally
         {

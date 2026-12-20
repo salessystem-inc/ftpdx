@@ -15,7 +15,7 @@ namespace FTPDX;
 
 public class MainForm : Form
 {
-    private const string AppVersion = "v2.3.24";
+    private const string AppVersion = "v2.3.25";
 
     private readonly FtpTransferEngine _engine = new();
     private CancellationTokenSource? _transferCts;
@@ -6276,7 +6276,7 @@ public class MainForm : Form
         var btnClose = CreateButton(T("common.close"), padH: 12);
         btnClose.Click += (_, _) => form.Close();
 
-        // v2.3.24: 従来の 7 個の個別操作ボタンは「詳細・個別操作 ▾」ドロップダウンへ集約し、迷わず操作できる 5 ボタン構成へ刷新
+        // v2.3.25: 従来の 7 個の個別操作ボタンは「詳細・個別操作 ▾」ドロップダウンへ集約し、迷わず操作できる 5 ボタン構成へ刷新
         var btnInspect = new ToolStripMenuItem(T("recovery.btn_inspect"));
         var btnDownloadCand = new ToolStripMenuItem(T("recovery.btn_download_cand"));
         var btnRestoreSelected = new ToolStripMenuItem(T("recovery.btn_restore_selected"));
@@ -6964,8 +6964,8 @@ public class MainForm : Form
                 {
                     totalRetainedFiles++;
                     bool isWebSens = FtpTransferEngine.IsWebSensitiveAuxiliaryPath(rp, hr.RemotePath);
-                    string displayAuxPath = FtpTransferEngine.FormatRetainedPathForDisplay(_engine.ActiveConnectionInfo, rp);
-                    string displayTargetPath = FtpTransferEngine.FormatRetainedPathForDisplay(_engine.ActiveConnectionInfo, hr.RemotePath);
+                    string displayAuxPath = FtpTransferEngine.FormatRetainedPathForDisplay(_engine.ActiveConnectionInfo, rp, hr.RemotePath, hr.ManifestPath, hr.ManifestContentSha256);
+                    string displayTargetPath = FtpTransferEngine.FormatRetainedPathForDisplay(_engine.ActiveConnectionInfo, hr.RemotePath, isKnownCanonicalTargetPath: true);
                     var rvi = new ListViewItem(displayAuxPath) { Tag = hr.ManifestPath };
                     rvi.SubItems.Add(displayTargetPath);
                     rvi.SubItems.Add(isWebSens ? T("recovery.retained_web_warn") : T("recovery.retained_web_normal"));

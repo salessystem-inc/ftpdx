@@ -24,7 +24,7 @@ namespace FTPDX.Desktop;
 
 public sealed class MainWindow : Window
 {
-    private const string AppVersion = "2.3.24";
+    private const string AppVersion = "2.3.25";
 
     private readonly FtpTransferEngine _engine = new();
     private readonly AppSettings _settings;
@@ -1615,19 +1615,50 @@ public sealed class MainWindow : Window
     private FtpConnectionInfo BuildConnectionInfoFromUi()
     {
         var proto = GetSelectedProtocol();
+        string rawHost = (_txtHost.Text ?? "").Trim();
+        int port = Math.Clamp((int)(_nudPort.Value ?? proto.GetDefaultPort(_advancedOptions.S3UseHttp)), 1, 65535);
+        string webDavBase = WebDavRemoteStorageClient.NormalizeWebDavBasePath(_advancedOptions.WebDavBasePath);
+        bool s3UseHttp = _advancedOptions.S3UseHttp;
+        string host = rawHost;
+
+        if ((proto.IsWebDav() || proto.IsS3()) &&
+            (rawHost.StartsWith("http://", StringComparison.OrdinalIgnoreCase) || rawHost.StartsWith("https://", StringComparison.OrdinalIgnoreCase)) &&
+            Uri.TryCreate(rawHost, UriKind.Absolute, out var parsedUrl) &&
+            !string.IsNullOrWhiteSpace(parsedUrl.Host))
+        {
+            host = parsedUrl.Host;
+            if (!parsedUrl.IsDefaultPort && parsedUrl.Port is >= 1 and <= 65535)
+            {
+                port = parsedUrl.Port;
+            }
+            if (proto.IsWebDav() && webDavBase == "/" && !string.IsNullOrWhiteSpace(parsedUrl.AbsolutePath) && parsedUrl.AbsolutePath != "/")
+            {
+                webDavBase = WebDavRemoteStorageClient.NormalizeWebDavBasePath(parsedUrl.AbsolutePath);
+            }
+            if (proto.IsS3() && parsedUrl.Scheme.Equals("http", StringComparison.OrdinalIgnoreCase))
+            {
+                s3UseHttp = true;
+                if (parsedUrl.IsDefaultPort) port = 80;
+            }
+        }
+        else if (proto.IsWebDav() || proto.IsS3())
+        {
+            host = WebDavRemoteStorageClient.NormalizeHostOnly(rawHost);
+        }
+
         return new FtpConnectionInfo(
-            Host: (_txtHost.Text ?? "").Trim(),
-            Port: Math.Clamp((int)(_nudPort.Value ?? proto.GetDefaultPort(_advancedOptions.S3UseHttp)), 1, 65535),
+            Host: host,
+            Port: port,
             User: (_txtUser.Text ?? "").Trim(),
             Password: _txtPass.Text ?? "",
             Encryption: proto,
             AllowInvalidCert: _chkAllowInvalidCert.IsChecked == true,
             SftpPrivateKeyPath: _advancedOptions.SftpPrivateKeyPath,
-            WebDavBasePath: _advancedOptions.WebDavBasePath,
+            WebDavBasePath: webDavBase,
             S3Bucket: _advancedOptions.S3Bucket,
             S3Region: _advancedOptions.S3Region,
             S3ForcePathStyle: _advancedOptions.S3ForcePathStyle,
-            S3UseHttp: _advancedOptions.S3UseHttp,
+            S3UseHttp: s3UseHttp,
             S3SessionToken: _advancedOptions.S3SessionToken);
     }
 

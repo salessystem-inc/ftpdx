@@ -9952,6 +9952,35 @@ public class FtpTransferEngine : IAsyncDisposable
         string? expectedManifestSha256,
         out RecoveryPreservationManifest? verifiedManifest,
         out string failureReason)
+        => VerifyPreservationManifestCore(
+            manifestPath,
+            expectedManifestSha256,
+            verifyPreservedFilesOnDisk: true,
+            out verifiedManifest,
+            out failureReason);
+
+    /// <summary>
+    /// v2.3.25 (P2-01): マニフェスト本体の正規化 SHA-256 と外側重複メタデータ整合のみを厳密検証する（履歴参照時のPC側保全ファイル欠損確認用）。
+    /// 削除ガード・復元ガードには必ず VerifyFullCandidatePreservationManifestStrict (ファイル実体検証あり) を使用する。
+    /// </summary>
+    internal static bool VerifyPreservationManifestMetadataOnlyStrict(
+        string manifestPath,
+        string? expectedManifestSha256,
+        out RecoveryPreservationManifest? verifiedManifest,
+        out string failureReason)
+        => VerifyPreservationManifestCore(
+            manifestPath,
+            expectedManifestSha256,
+            verifyPreservedFilesOnDisk: false,
+            out verifiedManifest,
+            out failureReason);
+
+    private static bool VerifyPreservationManifestCore(
+        string manifestPath,
+        string? expectedManifestSha256,
+        bool verifyPreservedFilesOnDisk,
+        out RecoveryPreservationManifest? verifiedManifest,
+        out string failureReason)
     {
         verifiedManifest = null;
         failureReason = "";
@@ -9980,6 +10009,10 @@ public class FtpTransferEngine : IAsyncDisposable
             }
 
             string recomputedSha;
+            string verifiedSnapRemote = "";
+            string verifiedSnapRes = "";
+            string verifiedSnapSite = "";
+            string verifiedSnapId = "";
             if (manSchemaVer >= RecoveryPreservationManifest.CurrentManifestSchemaVersion)
             {
                 if (parsed.OriginalSnapshotV3 == null)
@@ -9988,6 +10021,10 @@ public class FtpTransferEngine : IAsyncDisposable
                     return false;
                 }
                 recomputedSha = ComputePreservationManifestCanonicalSha256V3(parsed.OriginalSnapshotV3, parsed.PreservedCandidates);
+                verifiedSnapRemote = parsed.OriginalSnapshotV3.RemotePath ?? "";
+                verifiedSnapRes = parsed.OriginalSnapshotV3.ResourceKey ?? "";
+                verifiedSnapSite = parsed.OriginalSnapshotV3.SiteKey ?? "";
+                verifiedSnapId = parsed.OriginalSnapshotV3.Id ?? "";
             }
             else if (manSchemaVer is 1 or 2)
             {
@@ -9997,6 +10034,10 @@ public class FtpTransferEngine : IAsyncDisposable
                     return false;
                 }
                 recomputedSha = ComputePreservationManifestCanonicalSha256Legacy(manSchemaVer, origEl, parsed.PreservedCandidates);
+                verifiedSnapRemote = parsed.OriginalJournalEntry.RemotePath ?? "";
+                verifiedSnapRes = parsed.OriginalJournalEntry.ResourceKey ?? "";
+                verifiedSnapSite = parsed.OriginalJournalEntry.SiteKey ?? "";
+                verifiedSnapId = parsed.OriginalJournalEntry.Id ?? "";
             }
             else
             {
@@ -10016,6 +10057,55 @@ public class FtpTransferEngine : IAsyncDisposable
                 return false;
             }
 
+            // v2.3.25 (P2-01): SHA-256 検証対象外の重複メタデータ (外側の ResourceKey / RemotePath および
+            // Schema 3 の OriginalJournalEntry 複製部) が検証済みスナップショットと矛盾していないか厳密照合する。
+            if (!string.IsNullOrWhiteSpace(verifiedSnapRemote) &&
+                !string.Equals(parsed.RemotePath ?? "", verifiedSnapRemote, StringComparison.Ordinal))
+            {
+                failureReason = $"保全マニフェストの外側 RemotePath ({parsed.RemotePath}) が検証済みスナップショット ({verifiedSnapRemote}) と矛盾しています。";
+                return false;
+            }
+            if (!string.IsNullOrWhiteSpace(verifiedSnapRes) &&
+                !string.IsNullOrWhiteSpace(parsed.ResourceKey) &&
+                !string.Equals(NormalizeResourceKeyForScopeComparison(parsed.ResourceKey), NormalizeResourceKeyForScopeComparison(verifiedSnapRes), StringComparison.Ordinal))
+            {
+                failureReason = $"保全マニフェストの外側 ResourceKey ({parsed.ResourceKey}) が検証済みスナップショット ({verifiedSnapRes}) と矛盾しています。";
+                return false;
+            }
+            if (manSchemaVer >= RecoveryPreservationManifest.CurrentManifestSchemaVersion)
+            {
+                var dupOrig = parsed.OriginalJournalEntry;
+                if (!string.IsNullOrWhiteSpace(verifiedSnapRemote) &&
+                    !string.Equals(dupOrig.RemotePath ?? "", verifiedSnapRemote, StringComparison.Ordinal))
+                {
+                    failureReason = "Schema 3 保全マニフェストの OriginalJournalEntry.RemotePath が OriginalSnapshotV3 と矛盾しています。";
+                    return false;
+                }
+                if (!string.IsNullOrWhiteSpace(verifiedSnapRes) &&
+                    !string.IsNullOrWhiteSpace(dupOrig.ResourceKey) &&
+                    !string.Equals(NormalizeResourceKeyForScopeComparison(dupOrig.ResourceKey), NormalizeResourceKeyForScopeComparison(verifiedSnapRes), StringComparison.Ordinal))
+                {
+                    failureReason = "Schema 3 保全マニフェストの OriginalJournalEntry.ResourceKey が OriginalSnapshotV3 と矛盾しています。";
+                    return false;
+                }
+                if (!string.IsNullOrWhiteSpace(verifiedSnapSite) &&
+                    !string.IsNullOrWhiteSpace(dupOrig.SiteKey) &&
+                    !string.Equals(dupOrig.SiteKey, verifiedSnapSite, StringComparison.Ordinal))
+                {
+                    failureReason = "Schema 3 保全マニフェストの OriginalJournalEntry.SiteKey が OriginalSnapshotV3 と矛盾しています。";
+                    return false;
+                }
+                if (!string.IsNullOrWhiteSpace(verifiedSnapId) &&
+                    !string.IsNullOrWhiteSpace(dupOrig.Id) &&
+                    !string.Equals(dupOrig.Id, verifiedSnapId, StringComparison.Ordinal))
+                {
+                    failureReason = "Schema 3 保全マニフェストの OriginalJournalEntry.Id が OriginalSnapshotV3 と矛盾しています。";
+                    return false;
+                }
+            }
+
+            if (verifyPreservedFilesOnDisk)
+            {
             string presDirFull = Path.GetFullPath(parsed.PreservationDirectory);
             foreach (var rec in parsed.PreservedCandidates)
             {
@@ -10042,6 +10132,7 @@ public class FtpTransferEngine : IAsyncDisposable
                     failureReason = $"保全ファイルの SHA-256 が不一致です: {localFile}";
                     return false;
                 }
+            }
             }
 
             verifiedManifest = parsed;
@@ -10463,7 +10554,7 @@ public class FtpTransferEngine : IAsyncDisposable
         if (activeManifest == null)
         {
             string presRoot = GetRecoveryPreservationRootDirectory();
-            string safeSite = NormalizePreservationHostDirectoryName(entry.Host);
+            string safeSite = NormalizePreservationHostDirectoryName(entry.Host, expectedResourceKey);
             // v2.3.16: 並列ワーカーが同一ミリ秒に共通プレフィックス ID (例: legacy-nohash-12 / legacy-nohash-13) を
             // 同時保全してもフォルダ衝突しないよう、サニタイズ済み末尾 ID + 12 桁 GUID ノンスを必ず付与する。
             string sanitizedId = Regex.Replace(entry.Id ?? "", @"[^A-Za-z0-9._-]", "_");
@@ -12048,12 +12139,15 @@ public class FtpTransferEngine : IAsyncDisposable
             foreach (var hr in retainedHistory)
             {
                 if (hr.RetainedServerAuxiliaryPaths == null) continue;
+                string pcPresStatus = GetPreservationRecordVerificationLabel(hr);
                 foreach (string rp in hr.RetainedServerAuxiliaryPaths)
                 {
                     string warnTag = IsWebSensitiveAuxiliaryPath(rp, hr.RemotePath) ? "[公開Web注意] " : "";
-                    string dispPath = FormatRetainedPathForDisplay(_connInfo, rp);
-                    string dispNote = !string.Equals(dispPath, rp, StringComparison.Ordinal) ? $" / 表示パス={dispPath}" : "";
-                    sb.AppendLine($"  - {warnTag}[履歴記録] {rp}{dispNote}  (元対象={hr.RemotePath} / PC保全マニフェスト={hr.ManifestPath} / 終了={hr.Outcome} / 完了={hr.CompletedAtUtc})");
+                    var (dispPath, fmtKind) = ResolveRetainedPathForDisplay(_connInfo, rp, hr.RemotePath, hr.ManifestPath, hr.ManifestContentSha256);
+                    string dispNote = fmtKind == RetainedPathFormatKind.Unconfirmed
+                        ? " / パス形式=未確認（記録元パス維持）"
+                        : (!string.Equals(dispPath, rp, StringComparison.Ordinal) ? $" / 表示パス={dispPath}" : "");
+                    sb.AppendLine($"  - {warnTag}[履歴記録] {rp}{dispNote}  (元対象={hr.RemotePath} / PC保全={pcPresStatus} / PC保全マニフェスト={hr.ManifestPath} / 終了={hr.Outcome} / 完了={hr.CompletedAtUtc})");
                 }
             }
         }
@@ -12074,24 +12168,181 @@ public class FtpTransferEngine : IAsyncDisposable
         return (pendingEntries != null && pendingEntries.Count > 0) || retainedHistory.Count > 0;
     }
 
-    /// <summary>
-    /// v2.3.22 (P2-03): 保全フォルダ名作成・検索で共通使用するホスト名正規化規則。
-    /// BuildResourceKey / BuildSiteKey と同様にトリム＋小文字化して、大文字・小文字を区別する
-    /// Linux / macOS ファイルシステムでも表記揺れによる履歴取りこぼしを防止する。
-    /// </summary>
-    internal static string NormalizePreservationHostDirectoryName(string? host)
+    public enum RetainedPathFormatKind
     {
-        string trimmed = (host ?? "").Trim().ToLowerInvariant();
+        Direct = 0,
+        Canonical = 1,
+        LegacyVirtual = 2,
+        Unconfirmed = 3
+    }
+
+    private static bool TryExtractHostFromStructuredResourceKeyAnyProtocol(string? resourceKey, out string extractedHost)
+    {
+        extractedHost = "";
+        if (string.IsNullOrWhiteSpace(resourceKey)) return false;
+        string rk = resourceKey.Trim();
+        if (TryDecodeStructuredResourceKey(rk, out string v2Host, out _, out _))
+        {
+            extractedHost = v2Host;
+            return !string.IsNullOrWhiteSpace(extractedHost);
+        }
+        // sftp:<len>:<host>|..., webdav:<scheme>:<len>:<host>|..., s3:<scheme>:<len>:<host>|...
+        int lenStart = -1;
+        if (rk.StartsWith("sftp:", StringComparison.Ordinal))
+        {
+            lenStart = 5;
+        }
+        else if (rk.StartsWith("webdav:", StringComparison.Ordinal) || rk.StartsWith("s3:", StringComparison.Ordinal))
+        {
+            int c1 = rk.IndexOf(':');
+            int c2 = c1 >= 0 ? rk.IndexOf(':', c1 + 1) : -1;
+            if (c2 > c1) lenStart = c2 + 1;
+        }
+        if (lenStart > 0 && lenStart < rk.Length)
+        {
+            int colon = rk.IndexOf(':', lenStart);
+            if (colon > lenStart && int.TryParse(rk[lenStart..colon], out int hLen) && hLen > 0)
+            {
+                int hStart = colon + 1;
+                if (hStart + hLen <= rk.Length)
+                {
+                    extractedHost = rk.Substring(hStart, hLen);
+                    return !string.IsNullOrWhiteSpace(extractedHost);
+                }
+            }
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// v2.3.22 / v2.3.25 (P2-03): 保全フォルダ名作成・検索で共通使用するプロトコル別ホスト名正規化規則。
+    /// BuildResourceKey() と同じ規則（WebDAV / S3 の URL→ホスト抽出＋トリム＋小文字化）を適用し、
+    /// URL 形式とホスト名形式の揺れ・大文字小文字の揺れを完全に吸収する。
+    /// </summary>
+    internal static string NormalizePreservationHostDirectoryName(
+        string? host,
+        string? resourceKey = null,
+        EncryptionOption? encryption = null)
+    {
+        string effectiveHost = "";
+        if (TryExtractHostFromStructuredResourceKeyAnyProtocol(resourceKey, out string rkHost))
+        {
+            effectiveHost = rkHost;
+        }
+        else
+        {
+            string raw = (host ?? "").Trim();
+            bool isUrlLike = raw.Contains("://", StringComparison.Ordinal);
+            if (isUrlLike || encryption?.IsWebDav() == true || encryption?.IsS3() == true)
+            {
+                effectiveHost = WebDavRemoteStorageClient.NormalizeHostOnly(raw);
+            }
+            else
+            {
+                effectiveHost = raw;
+            }
+        }
+        string trimmed = (effectiveHost ?? "").Trim().ToLowerInvariant();
         string safe = Regex.Replace(trimmed, @"[^a-z0-9._-]", "_");
         return string.IsNullOrWhiteSpace(safe) ? "site" : safe;
+    }
+
+    private static bool DoesLegacyPreservationHostDirectoryMatch(string dirLeaf, string normalizedTargetHost)
+    {
+        if (string.IsNullOrWhiteSpace(dirLeaf) || string.IsNullOrWhiteSpace(normalizedTargetHost)) return false;
+        string lowerLeaf = dirLeaf.Trim().ToLowerInvariant();
+        if (string.Equals(NormalizePreservationHostDirectoryName(lowerLeaf), normalizedTargetHost, StringComparison.Ordinal))
+        {
+            return true;
+        }
+        // 旧版 (v2.3.21〜v2.3.24) が "https://dav.example.com" 等をそのまま Regex.Replace した
+        // "https___dav.example.com" / "http___dav.example.com_8080" 形式フォルダを互換マッチさせる。
+        foreach (string schemePrefix in new[] { "https___", "http___" })
+        {
+            if (lowerLeaf.StartsWith(schemePrefix, StringComparison.Ordinal))
+            {
+                string rest = lowerLeaf[schemePrefix.Length..];
+                if (string.Equals(rest, normalizedTargetHost, StringComparison.Ordinal) ||
+                    rest.StartsWith(normalizedTargetHost + "_", StringComparison.Ordinal))
+                {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     private static string NormalizeResourceKeyForScopeComparison(string rawKey)
     {
         if (string.IsNullOrWhiteSpace(rawKey)) return "";
-        var probe = new UploadJournalEntry { ResourceKey = rawKey.Trim() };
+        string trimmed = rawKey.Trim();
+        if (trimmed.StartsWith("sftp:", StringComparison.Ordinal) ||
+            trimmed.StartsWith("webdav:", StringComparison.Ordinal) ||
+            trimmed.StartsWith("s3:", StringComparison.Ordinal))
+        {
+            return trimmed;
+        }
+        var probe = new UploadJournalEntry { ResourceKey = trimmed };
         UploadRecoveryJournal.EnsureHostFieldsFromStructuredResourceKey(probe);
         return UploadRecoveryJournal.ResolveEntryResourceKey(probe);
+    }
+
+    /// <summary>
+    /// v2.3.25 (P2-01): 完了履歴やマニフェストに記録された ResourceKey と SiteKey が同一接続先を指して矛盾していないか検証する。
+    /// </summary>
+    internal static bool AreResourceKeyAndSiteKeyConsistent(string? rawResourceKey, string? rawSiteKey)
+    {
+        if (string.IsNullOrWhiteSpace(rawResourceKey) || string.IsNullOrWhiteSpace(rawSiteKey))
+        {
+            return true;
+        }
+        string rk = rawResourceKey.Trim();
+        string sk = rawSiteKey.Trim();
+
+        string extractedRkFromSite;
+        if (sk.StartsWith("webdav:", StringComparison.Ordinal))
+        {
+            int bpIdx = sk.IndexOf("|bp:", StringComparison.Ordinal);
+            if (bpIdx <= 0) return false;
+            extractedRkFromSite = sk[..bpIdx];
+        }
+        else if (sk.StartsWith("s3:", StringComparison.Ordinal))
+        {
+            int bkIdx = sk.IndexOf("|bk:", StringComparison.Ordinal);
+            if (bkIdx <= 0) return false;
+            extractedRkFromSite = sk[..bkIdx];
+        }
+        else
+        {
+            int lastPipe = sk.LastIndexOf('|');
+            if (lastPipe <= 0 || lastPipe + 1 >= sk.Length || !int.TryParse(sk[(lastPipe + 1)..], out _))
+            {
+                return false;
+            }
+            extractedRkFromSite = sk[..lastPipe];
+        }
+
+        string normRk = NormalizeResourceKeyForScopeComparison(rk);
+        string normFromSite = NormalizeResourceKeyForScopeComparison(extractedRkFromSite);
+        return string.Equals(normRk, normFromSite, StringComparison.Ordinal) ||
+               string.Equals(rk, extractedRkFromSite, StringComparison.Ordinal);
+    }
+
+    internal static string GetPreservationRecordVerificationLabel(PreservationCompletionRecord rec)
+    {
+        if (rec == null || string.IsNullOrWhiteSpace(rec.ManifestPath) || !File.Exists(rec.ManifestPath))
+        {
+            return "未検証（マニフェスト不在）";
+        }
+        if (VerifyFullCandidatePreservationManifestStrict(rec.ManifestPath, rec.ManifestContentSha256, out _, out _))
+        {
+            return "検証済み";
+        }
+        if (VerifyPreservationManifestMetadataOnlyStrict(rec.ManifestPath, rec.ManifestContentSha256, out _, out _))
+        {
+            return "未検証（PC保全ファイル欠損または変更）";
+        }
+        return "未検証（マニフェスト不整合）";
     }
 
     private static (string ResourceKey, string SiteKey, bool ConflictDetected) ResolveCompletionRecordScopeKeys(
@@ -12100,13 +12351,19 @@ public class FtpTransferEngine : IAsyncDisposable
     {
         string recRes = rec.ResourceKey ?? "";
         string recSite = rec.SiteKey ?? "";
+
+        // v2.3.25 (P2-01): 完了履歴自身に ResourceKey と SiteKey の双方が存在する場合、相互の整合性を必ず検証する。
         if (!string.IsNullOrWhiteSpace(recRes) && !string.IsNullOrWhiteSpace(recSite))
         {
+            if (!AreResourceKeyAndSiteKeyConsistent(recRes, recSite))
+            {
+                return ("", "", true);
+            }
             return (recRes, recSite, false);
         }
 
-        // 旧版の完了履歴（ResourceKey / SiteKey 未記録）は同一フォルダの保全マニフェストから安全に補完する。
-        // v2.3.22 (P2-03): マニフェストの整合性（存在時はハッシュ・RemotePath）と接続識別情報の矛盾を確認する。
+        // 旧版の完了履歴（ResourceKey / SiteKey 未記録）は同一フォルダの保全マニフェストの SHA-256 検証済み情報から安全に補完する。
+        // PC 保全ファイル単体が欠損している場合も、マニフェスト本体の正規化 SHA-256 と重複フィールド整合が健全なら履歴参照自体は許可する。
         try
         {
             string? manCandidate = !string.IsNullOrWhiteSpace(rec.ManifestPath) && File.Exists(rec.ManifestPath)
@@ -12114,34 +12371,49 @@ public class FtpTransferEngine : IAsyncDisposable
                 : Path.Combine(Path.GetDirectoryName(completionFilePath) ?? "", "preservation_manifest.json");
             if (!string.IsNullOrWhiteSpace(manCandidate) && File.Exists(manCandidate))
             {
-                // 保全マニフェストが完全検証できる場合は検証済みオブジェクトから取得し、破損・改ざん時は補完を拒否する
-                if (VerifyFullCandidatePreservationManifestStrict(manCandidate, rec.ManifestContentSha256, out var verifiedMan, out _) && verifiedMan != null)
+                RecoveryPreservationManifest? verifiedMan = null;
+                bool ok = VerifyFullCandidatePreservationManifestStrict(manCandidate, rec.ManifestContentSha256, out verifiedMan, out _) ||
+                          VerifyPreservationManifestMetadataOnlyStrict(manCandidate, rec.ManifestContentSha256, out verifiedMan, out _);
+                if (ok && verifiedMan != null)
                 {
+                    // Schema 3 は SHA-256 計算対象である OriginalSnapshotV3 のみを信頼根拠として使用し、
+                    // Schema 1/2 は固定 DTO で検証済みの OriginalJournalEntry を使用する。
+                    string snapRemote = verifiedMan.SchemaVersion >= RecoveryPreservationManifest.CurrentManifestSchemaVersion && verifiedMan.OriginalSnapshotV3 != null
+                        ? (verifiedMan.OriginalSnapshotV3.RemotePath ?? "")
+                        : (verifiedMan.OriginalJournalEntry?.RemotePath ?? "");
+                    string snapRes = verifiedMan.SchemaVersion >= RecoveryPreservationManifest.CurrentManifestSchemaVersion && verifiedMan.OriginalSnapshotV3 != null
+                        ? (verifiedMan.OriginalSnapshotV3.ResourceKey ?? "")
+                        : (verifiedMan.OriginalJournalEntry?.ResourceKey ?? "");
+                    string snapSite = verifiedMan.SchemaVersion >= RecoveryPreservationManifest.CurrentManifestSchemaVersion && verifiedMan.OriginalSnapshotV3 != null
+                        ? (verifiedMan.OriginalSnapshotV3.SiteKey ?? "")
+                        : (verifiedMan.OriginalJournalEntry?.SiteKey ?? "");
+
                     if (!string.IsNullOrWhiteSpace(rec.RemotePath) &&
-                        !string.IsNullOrWhiteSpace(verifiedMan.RemotePath) &&
-                        !string.Equals(rec.RemotePath, verifiedMan.RemotePath, StringComparison.Ordinal))
+                        !string.IsNullOrWhiteSpace(snapRemote) &&
+                        !string.Equals(rec.RemotePath, snapRemote, StringComparison.Ordinal))
                     {
                         return ("", "", true);
                     }
-                    string manRes = verifiedMan.ResourceKey ?? "";
-                    string origRes = verifiedMan.OriginalJournalEntry?.ResourceKey ?? "";
-                    string origSite = verifiedMan.OriginalJournalEntry?.SiteKey ?? "";
-                    if (!string.IsNullOrWhiteSpace(manRes) && !string.IsNullOrWhiteSpace(origRes) &&
-                        !string.Equals(NormalizeResourceKeyForScopeComparison(manRes), NormalizeResourceKeyForScopeComparison(origRes), StringComparison.Ordinal))
+                    if (!string.IsNullOrWhiteSpace(recRes) && !string.IsNullOrWhiteSpace(snapRes) &&
+                        !string.Equals(NormalizeResourceKeyForScopeComparison(recRes), NormalizeResourceKeyForScopeComparison(snapRes), StringComparison.Ordinal))
                     {
                         return ("", "", true);
                     }
-                    if (!string.IsNullOrWhiteSpace(recRes) && !string.IsNullOrWhiteSpace(manRes) &&
-                        !string.Equals(NormalizeResourceKeyForScopeComparison(recRes), NormalizeResourceKeyForScopeComparison(manRes), StringComparison.Ordinal))
+                    if (!string.IsNullOrWhiteSpace(recSite) && !string.IsNullOrWhiteSpace(snapSite) &&
+                        !string.Equals(recSite, snapSite, StringComparison.Ordinal))
                     {
                         return ("", "", true);
                     }
-                    if (string.IsNullOrWhiteSpace(recRes)) recRes = !string.IsNullOrWhiteSpace(manRes) ? manRes : origRes;
-                    if (string.IsNullOrWhiteSpace(recSite)) recSite = origSite;
+                    if (string.IsNullOrWhiteSpace(recRes)) recRes = snapRes;
+                    if (string.IsNullOrWhiteSpace(recSite)) recSite = snapSite;
+                    if (!AreResourceKeyAndSiteKeyConsistent(recRes, recSite))
+                    {
+                        return ("", "", true);
+                    }
                 }
                 else
                 {
-                    // 保全マニフェストが不整合／改ざんされている場合は安全側として補完を行わない
+                    // 保全マニフェスト本体が改ざん・破損・重複メタデータ矛盾している場合は補完を拒否する
                     return ("", "", true);
                 }
             }
@@ -12175,10 +12447,26 @@ public class FtpTransferEngine : IAsyncDisposable
             ? targetSiteKey!
             : (connInfo != null ? BuildSiteKey(connInfo) : "");
 
+        // 接続先識別情報を一切確定できない履歴は、別アカウントの履歴へ混入させない
+        if (string.IsNullOrWhiteSpace(recResRaw) && string.IsNullOrWhiteSpace(recSite))
+        {
+            return false;
+        }
+
         // 1) SiteKey が双方に存在すれば厳密一致を要求（FTP/FTPS/SFTP・ポート・ユーザー・S3バケット・WebDAVベースパスを完全分離）
         if (!string.IsNullOrWhiteSpace(effectiveTargetSite) && !string.IsNullOrWhiteSpace(recSite))
         {
-            return string.Equals(recSite, effectiveTargetSite, StringComparison.Ordinal);
+            if (!string.Equals(recSite, effectiveTargetSite, StringComparison.Ordinal))
+                return false;
+            if (!string.IsNullOrWhiteSpace(effectiveTargetRes) && !string.IsNullOrWhiteSpace(recResRaw))
+            {
+                string normRec = NormalizeResourceKeyForScopeComparison(recResRaw);
+                string normTgt = NormalizeResourceKeyForScopeComparison(effectiveTargetRes);
+                if (!string.Equals(normRec, normTgt, StringComparison.Ordinal) &&
+                    !string.Equals(recResRaw, effectiveTargetRes, StringComparison.Ordinal))
+                    return false;
+            }
+            return true;
         }
 
         // 2) ResourceKey による厳密一致（旧形式 "host|port|user" と現行構造化キーの互換正規化も適用）
@@ -12188,12 +12476,8 @@ public class FtpTransferEngine : IAsyncDisposable
             {
                 return false;
             }
-            var probeEntry = new UploadJournalEntry { ResourceKey = recResRaw };
-            UploadRecoveryJournal.EnsureHostFieldsFromStructuredResourceKey(probeEntry);
-            string normalizedRecRes = UploadRecoveryJournal.ResolveEntryResourceKey(probeEntry);
-            var targetEntry = new UploadJournalEntry { ResourceKey = effectiveTargetRes };
-            UploadRecoveryJournal.EnsureHostFieldsFromStructuredResourceKey(targetEntry);
-            string normalizedTargetRes = UploadRecoveryJournal.ResolveEntryResourceKey(targetEntry);
+            string normalizedRecRes = NormalizeResourceKeyForScopeComparison(recResRaw);
+            string normalizedTargetRes = NormalizeResourceKeyForScopeComparison(effectiveTargetRes);
             if (!string.Equals(normalizedRecRes, normalizedTargetRes, StringComparison.Ordinal) &&
                 !string.Equals(recResRaw, effectiveTargetRes, StringComparison.Ordinal))
             {
@@ -12249,16 +12533,16 @@ public class FtpTransferEngine : IAsyncDisposable
             string presRoot = GetRecoveryPreservationRootDirectory();
             if (!Directory.Exists(presRoot)) return results;
 
-            // v2.3.22 (P2-03): ホスト名の大文字・小文字違いで旧バージョンが作成した保全フォルダ
-            // (例: FTP.Example.com と ftp.example.com) を、大文字・小文字区別の Linux/macOS でも漏れなく検索する。
+            // v2.3.22 / v2.3.25 (P2-03): プロトコル別ホスト正規化（URL→ホスト抽出＋小文字化）を使用し、
+            // 大文字混在フォルダ (FTP.Example.Com) および旧版 URL 形式フォルダ (https___dav.example.com) を漏れなく検索する。
             var searchRoots = new List<string>();
-            if (!string.IsNullOrWhiteSpace(hostFilter))
+            if (!string.IsNullOrWhiteSpace(hostFilter) || !string.IsNullOrWhiteSpace(resourceKeyFilter))
             {
-                string normalizedHostDir = NormalizePreservationHostDirectoryName(hostFilter);
+                string normalizedHostDir = NormalizePreservationHostDirectoryName(hostFilter, resourceKeyFilter, connInfo?.Encryption);
                 foreach (string subDir in Directory.GetDirectories(presRoot))
                 {
                     string leaf = Path.GetFileName(subDir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
-                    if (string.Equals(NormalizePreservationHostDirectoryName(leaf), normalizedHostDir, StringComparison.Ordinal))
+                    if (DoesLegacyPreservationHostDirectoryMatch(leaf, normalizedHostDir))
                     {
                         searchRoots.Add(subDir);
                     }
@@ -12306,20 +12590,98 @@ public class FtpTransferEngine : IAsyncDisposable
            IsUnderPublicWebDirectory(remotePath) ||
            IsUnderPublicWebDirectory(originalTargetRemotePath);
 
-    /// <summary>
-    /// v2.3.22 (P2-02): 正規パス形式で記録された保持候補パスを、接続先情報に一致する場合にのみ
-    /// UI 表示用の仮想パスへ安全に変換する（FTP/SFTP や旧版仮想パス記録はそのまま維持）。
-    /// </summary>
-    public static string FormatRetainedPathForDisplay(FtpConnectionInfo? connInfo, string recordedPath)
+    private static string GetParentRemoteDir(string remotePath)
     {
-        if (string.IsNullOrWhiteSpace(recordedPath) || connInfo == null) return recordedPath ?? "";
-        if ((connInfo.Encryption.IsS3() || connInfo.Encryption.IsWebDav()) &&
-            TryToVirtualRemotePath(connInfo, recordedPath, out string virtualPath) &&
-            !string.IsNullOrWhiteSpace(virtualPath))
+        string norm = (remotePath ?? "").Replace('\\', '/').Trim();
+        if (string.IsNullOrEmpty(norm)) return "";
+        if (!norm.StartsWith('/')) norm = "/" + norm;
+        int lastSlash = norm.LastIndexOf('/');
+        return lastSlash <= 0 ? "/" : norm[..lastSlash];
+    }
+
+    /// <summary>
+    /// v2.3.25 (P2-02): S3 バケット名や WebDAV ベースパスと同名のフォルダが配下に存在する場合でも、
+    /// 旧版の仮想パス記録と現行版の正規パス記録を誤変換せず厳密に区別する。
+    /// ・元対象ファイルの正規パス親ディレクトリ／仮想パス親ディレクトリ・検証済みマニフェストと照合して形式を確定。
+    /// ・形式を確定できない場合は無理にプレフィックス除去せず Unconfirmed として元の記録パスを維持する。
+    /// </summary>
+    public static (string DisplayPath, RetainedPathFormatKind FormatKind) ResolveRetainedPathForDisplay(
+        FtpConnectionInfo? connInfo,
+        string recordedPath,
+        string? originalTargetRemotePath = null,
+        string? manifestPath = null,
+        string? expectedManifestSha256 = null,
+        bool isKnownCanonicalTargetPath = false)
+    {
+        if (string.IsNullOrWhiteSpace(recordedPath) || connInfo == null)
         {
-            return virtualPath;
+            return (recordedPath ?? "", RetainedPathFormatKind.Direct);
         }
-        return recordedPath;
+        string prefix = GetCanonicalRemotePrefixBase(connInfo);
+        if (string.IsNullOrEmpty(prefix))
+        {
+            return (recordedPath, RetainedPathFormatKind.Direct);
+        }
+
+        // 元対象 RemotePath 自身など、仕様上常に正規パスで記録されるパス
+        if (isKnownCanonicalTargetPath)
+        {
+            return TryToVirtualRemotePath(connInfo, recordedPath, out string vt) && !string.IsNullOrWhiteSpace(vt)
+                ? (vt, RetainedPathFormatKind.Canonical)
+                : (recordedPath, RetainedPathFormatKind.Unconfirmed);
+        }
+
+        // 1) 保全マニフェストの PreservedCandidates に記録されたパスは常に正規パス形式
+        if (!string.IsNullOrWhiteSpace(manifestPath) && File.Exists(manifestPath) &&
+            VerifyPreservationManifestMetadataOnlyStrict(manifestPath, expectedManifestSha256, out var manObj, out _) &&
+            manObj?.PreservedCandidates != null &&
+            manObj.PreservedCandidates.Any(c => string.Equals(c.RemotePath, recordedPath, StringComparison.Ordinal)))
+        {
+            return TryToVirtualRemotePath(connInfo, recordedPath, out string vFromMan) && !string.IsNullOrWhiteSpace(vFromMan)
+                ? (vFromMan, RetainedPathFormatKind.Canonical)
+                : (recordedPath, RetainedPathFormatKind.Unconfirmed);
+        }
+
+        // 2) 元対象ファイルの正規親ディレクトリ vs 仮想親ディレクトリを比較
+        //    （prefix が非空であるため canonTargetDir と virtTargetDir は常に異なる）
+        if (!string.IsNullOrWhiteSpace(originalTargetRemotePath) &&
+            TryToVirtualRemotePath(connInfo, originalTargetRemotePath, out string virtTarget) &&
+            !string.IsNullOrWhiteSpace(virtTarget))
+        {
+            string canonTargetDir = GetParentRemoteDir(originalTargetRemotePath);
+            string virtTargetDir = GetParentRemoteDir(virtTarget);
+            string recDir = GetParentRemoteDir(recordedPath);
+
+            if (string.Equals(recDir, canonTargetDir, StringComparison.Ordinal) &&
+                TryToVirtualRemotePath(connInfo, recordedPath, out string virtAux) &&
+                !string.IsNullOrWhiteSpace(virtAux))
+            {
+                return (virtAux, RetainedPathFormatKind.Canonical);
+            }
+            if (string.Equals(recDir, virtTargetDir, StringComparison.Ordinal))
+            {
+                // 旧版で既に仮想パスとして保存済みのため、先頭のバケット名／ベースパスと同名のフォルダを誤除去しない！
+                return (recordedPath, RetainedPathFormatKind.LegacyVirtual);
+            }
+        }
+
+        // 3) 形式を確定できない場合は無理に変換せず、記録された元パスと Unconfirmed 状態を返す
+        return (recordedPath, RetainedPathFormatKind.Unconfirmed);
+    }
+
+    public static string FormatRetainedPathForDisplay(
+        FtpConnectionInfo? connInfo,
+        string recordedPath,
+        string? originalTargetRemotePath = null,
+        string? manifestPath = null,
+        string? expectedManifestSha256 = null,
+        bool isKnownCanonicalTargetPath = false)
+    {
+        var (disp, kind) = ResolveRetainedPathForDisplay(
+            connInfo, recordedPath, originalTargetRemotePath, manifestPath, expectedManifestSha256, isKnownCanonicalTargetPath);
+        return kind == RetainedPathFormatKind.Unconfirmed
+            ? $"{disp} [形式未確認]"
+            : disp;
     }
 
     public async Task<RecoveryRemoteStatus> InspectRecoveryEntryAsync(UploadJournalEntry entry, CancellationToken ct)

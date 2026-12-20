@@ -1,3 +1,11 @@
+## [2.3.25] - 2026-12-20
+
+### Preservation History Verification, Compatibility & Protocol Host Normalization Finalization (All 3 v2.3.24 P2 Findings Resolved; Schema 13 & Manifest Schema 3 Preserved)
+- **P2-01 (Use SHA-256-Verified `OriginalSnapshotV3` & Validate Scope Key Consistency)**: Hardened `VerifyFullCandidatePreservationManifestStrict()` and added `VerifyPreservationManifestMetadataOnlyStrict()` to verify outer duplicate fields (`ResourceKey`, `RemotePath`, `OriginalJournalEntry`) against SHA-256-verified `OriginalSnapshotV3` (Schema 3) and verified legacy DTOs (Schema 1/2). Updated `ResolveCompletionRecordScopeKeys()` to derive Schema 3 scope strictly from `OriginalSnapshotV3`, validate `ResourceKey`/`SiteKey` consistency via `AreResourceKeyAndSiteKeyConsistent()`, block unidentifiable records from leaking across accounts, and distinguish verified vs. unverified PC preservation files in diagnostics.
+- **P2-02 (Distinguish Legacy S3/WebDAV Virtual Paths from Canonical Paths)**: Added `ResolveRetainedPathForDisplay()` (`RetainedPathFormatKind`: `Direct`, `Canonical`, `LegacyVirtual`, `Unconfirmed`) so legacy virtual paths whose prefix collides with an S3 bucket name or WebDAV base path are never mis-stripped, while unconfirmable paths stay raw with `[形式未確認]` instead of being destructively rewritten.
+- **P2-03 (Unified Protocol-Aware Host Normalization & Legacy URL-Folder Compatibility)**: Aligned `NormalizePreservationHostDirectoryName()` with `BuildResourceKey()` protocol host extraction, aligned Avalonia `MainWindow.BuildConnectionInfoFromUi()` with WinForms URL host extraction, and updated `LoadRetainedPreservationRecordsInternal()` to scan legacy mixed-case and URL-prefixed (`https___...` / `http___...`) preservation directories while maintaining strict `ResourceKey`/`SiteKey` isolation.
+- **Added Regression Tests (92 tests in `AutoRecovery2Tests.cs`)**: Added 3 tests covering outer Schema 3 metadata tampering, completion key conflicts, unidentifiable history isolation, PC file missing verification status, S3/WebDAV bucket/basePath-colliding legacy virtual paths & `Unconfirmed` handling, and WebDAV/S3 URL-form vs. host-form legacy folder lookup.
+
 ## [2.3.24] - 2026-12-20
 
 ### macOS CI 528-File Cancel/Re-Upload Test Alignment for Non-Atomic Retained Candidates (861/861 Across All 3 OSes)

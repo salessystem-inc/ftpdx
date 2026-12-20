@@ -1,3 +1,11 @@
+## [2.3.25] - 2026-12-20
+
+### 保全履歴の検証・互換性・プロトコル正規化の最終完成（v2.3.24 レビュー P2 全3件の完全修正・Schema 13 / マニフェスト Schema 3 維持）
+- **P2-01（旧マニフェストからの接続先補完に検証済みスナップショットを厳密使用）**: `VerifyFullCandidatePreservationManifestStrict()` および新設の `VerifyPreservationManifestMetadataOnlyStrict()` で、Schema 3 の外側重複メタデータ（`ResourceKey`・`RemotePath`・`OriginalJournalEntry`）が SHA-256 検証済みの `OriginalSnapshotV3` と矛盾していないか厳密照合するよう強化。`ResolveCompletionRecordScopeKeys()` でも Schema 3 は `OriginalSnapshotV3` のみを信頼根拠とし、完了履歴自身の `ResourceKey` / `SiteKey` の相互整合（`AreResourceKeyAndSiteKeyConsistent()`）を検証。接続先を確定できない履歴は別接続先へ一切混入させず、PC 側保全ファイルのみ欠損した履歴については検証済み／未検証を明確に区別表示。
+- **P2-02（旧版 S3・WebDAV 仮想パスと現行正規パスの厳密区別）**: `ResolveRetainedPathForDisplay()`（`RetainedPathFormatKind`: `Direct` / `Canonical` / `LegacyVirtual` / `Unconfirmed`）を新設し、S3 バケット名や WebDAV ベースパスと同名のフォルダが配下に存在するケースでも、元対象 `RemotePath` の正規／仮想親ディレクトリおよび検証済みマニフェストとの照合により旧版仮想パスの誤変換（プレフィックス誤除去）を防止。形式を確定できない場合は無理に変換せず記録元パス＋`[形式未確認]` として安全表示。
+- **P2-03（WebDAV・S3 の URL 形式／ホスト名形式の正規化統一と旧版フォルダ互換）**: `NormalizePreservationHostDirectoryName()` を `BuildResourceKey()` と同一のプロトコル別ホスト抽出規則へ統一し、Avalonia 版 `MainWindow.BuildConnectionInfoFromUi()` でも WinForms 版と同一の URL ホスト抽出を適用。履歴検索でも大文字混在フォルダ（`FTP.Example.Com`）に加え、旧版が生成した URL 形式フォルダ（`https___dav.example.com` 等）も漏れなく検出し、`ResourceKey` / `SiteKey` でアカウント・ポート・プロトコル・S3 バケット・WebDAV ベースパスを厳密分離。
+- **回帰テスト追加（`AutoRecovery2Tests.cs` 計 92 件）**: Schema 3 外側重複メタデータ改ざん検出・`ResourceKey`/`SiteKey` 矛盾検出・未特定履歴の非混入・PC 保全ファイル欠損時の未検証表示、S3 バケット同名フォルダ＆WebDAV ベースパス同名フォルダの旧仮想パス非誤変換＆`Unconfirmed` 表示、WebDAV/S3 の URL 形式 vs ホスト名形式・旧版 URL フォルダ互換の 3 件を追加（既存 861 Core テスト・534/528 ファイル実 FTP テスト・Windows 固有 37 テスト全維持）。
+
 ## [2.3.24] - 2026-12-20
 
 ### macOS CI 528 ファイル中断再アップロード試験の非原子的保持整合（全 3 OS 861 件 PASS 対応）

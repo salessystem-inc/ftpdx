@@ -1207,8 +1207,8 @@ internal static class DesktopDialogs
                 if (hr.RetainedServerAuxiliaryPaths == null) continue;
                 foreach (string rp in hr.RetainedServerAuxiliaryPaths)
                 {
-                    string displayAuxPath = FtpTransferEngine.FormatRetainedPathForDisplay(engine.ActiveConnectionInfo, rp);
-                    string displayTargetPath = FtpTransferEngine.FormatRetainedPathForDisplay(engine.ActiveConnectionInfo, hr.RemotePath);
+                    string displayAuxPath = FtpTransferEngine.FormatRetainedPathForDisplay(engine.ActiveConnectionInfo, rp, hr.RemotePath, hr.ManifestPath, hr.ManifestContentSha256);
+                    string displayTargetPath = FtpTransferEngine.FormatRetainedPathForDisplay(engine.ActiveConnectionInfo, hr.RemotePath, isKnownCanonicalTargetPath: true);
                     retainedRows.Add((displayAuxPath, displayTargetPath, FtpTransferEngine.IsWebSensitiveAuxiliaryPath(rp, hr.RemotePath), hr.CompletedAtUtc, hr.ManifestPath));
                 }
             }
