@@ -8608,7 +8608,7 @@ public sealed class AutoRecovery2Tests
             await using var engine = new FtpTransferEngine();
             string diag = engine.BuildAiRecoveryDiagnosticReport(Array.Empty<UploadJournalEntry>());
             Assert.Contains("サーバー上へ保持済みの旧補助候補", diag);
-            Assert.Contains("[公開Web注意] /httpdocs/.index.php.0001.ftpdxold", diag);
+            Assert.Contains("[公開Web注意] [履歴記録] /httpdocs/.index.php.0001.ftpdxold", diag);
             Assert.Contains("/httpdocs/.logo.png.ftpdxtmp.1", diag);
         }
         finally

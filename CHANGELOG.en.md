@@ -1,3 +1,8 @@
+## [2.3.21] - 2026-12-20
+
+### Test Assertion Alignment (All 858 Core Tests Passing)
+- **`tests/FTPDX.Core.Tests/AutoRecovery2Tests.cs`**: Updated the expected diagnostic string in `V2318_P2_01_LoadRetainedPreservationRecords_AndAiDiagnosticReport_ExposeRetainedPathsWithWebExposureWarnings()` to match the `[履歴記録]` tag introduced in v2.3.19 (P2-02).
+
 ## [2.3.20] - 2026-12-20
 
 ### GitHub Actions Build Fix (.NET 10 Compilation)

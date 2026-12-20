@@ -1,3 +1,8 @@
+## [2.3.21] - 2026-12-20
+
+### 回帰テスト表記整合（Core テスト全 858 件 PASS 対応）
+- **`tests/FTPDX.Core.Tests/AutoRecovery2Tests.cs`**: v2.3.19（P2-02）で AI 診断ログ出力に `[履歴記録]` 区分タグを追加したことに合わせ、`V2318_P2_01_LoadRetainedPreservationRecords_AndAiDiagnosticReport_ExposeRetainedPathsWithWebExposureWarnings()` の期待文字列を `[公開Web注意] [履歴記録] /httpdocs/.index.php.0001.ftpdxold` へ整合。
+
 ## [2.3.20] - 2026-12-20
 
 ### GitHub Actions コンパイルエラー完全修正（.NET 10 ビルド対応）
