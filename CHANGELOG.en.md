@@ -1,3 +1,8 @@
+## [2.3.16] - 2026-12-20
+
+### Fix Concurrent Preservation Directory Name Collision
+- **`src/FTPDX.Core/FtpTransferEngine.cs`**: Fixed a concurrency bug in `TryExecuteFullCandidatePreservationReuploadCoreAsync()` where truncating `entry.Id` to its first 12 characters caused parallel workers handling entries with a shared prefix within the same millisecond to collide on the same `presDir` and overwrite each other's `preservation_manifest.json`. Appended a sanitized ID suffix (up to 16 chars) plus a 12-hex GUID nonce to guarantee distinct preservation directories under parallel execution.
+
 ## [2.3.15] - 2026-12-20
 
 ### Windows (WinForms), macOS & Linux (Avalonia) Build Fixes

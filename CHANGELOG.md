@@ -1,3 +1,8 @@
+## [2.3.16] - 2026-12-20
+
+### 並列全候補保全時の保全フォルダ名衝突バグ修正
+- **`src/FTPDX.Core/FtpTransferEngine.cs`**: `TryExecuteFullCandidatePreservationReuploadCoreAsync()` の復旧専用保全ディレクトリ生成で `entry.Id` の先頭 12 文字のみを切り出していたため、共通プレフィックスを持つ複数エントリを 16 並列ワーカーが同一ミリ秒内に同時保全すると同一 `presDir` へ衝突し `preservation_manifest.json` が競合する問題を修正。サニタイズ済み末尾 ID（最大 16 文字）＋ 12 桁の GUID ノンスを必ず付与し、並列実行時のフォルダ衝突を構造的に根絶。
+
 ## [2.3.15] - 2026-12-20
 
 ### Windows（WinForms）・macOS・Linux（Avalonia）ビルドエラー完全修正

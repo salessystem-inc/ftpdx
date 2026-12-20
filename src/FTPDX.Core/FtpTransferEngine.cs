@@ -10365,8 +10365,14 @@ public class FtpTransferEngine : IAsyncDisposable
             string presRoot = GetRecoveryPreservationRootDirectory();
             string safeSite = Regex.Replace(entry.Host ?? "site", @"[^A-Za-z0-9._-]", "_");
             if (string.IsNullOrWhiteSpace(safeSite)) safeSite = "site";
-            string shortId = string.IsNullOrWhiteSpace(entry.Id) ? Guid.NewGuid().ToString("N")[..8] : entry.Id[..Math.Min(12, entry.Id.Length)];
-            presDir = Path.Combine(presRoot, safeSite, $"{DateTime.UtcNow:yyyyMMdd_HHmmss_fff}_{shortId}");
+            // v2.3.16: 並列ワーカーが同一ミリ秒に共通プレフィックス ID (例: legacy-nohash-12 / legacy-nohash-13) を
+            // 同時保全してもフォルダ衝突しないよう、サニタイズ済み末尾 ID + 12 桁 GUID ノンスを必ず付与する。
+            string sanitizedId = Regex.Replace(entry.Id ?? "", @"[^A-Za-z0-9._-]", "_");
+            string shortId = string.IsNullOrWhiteSpace(sanitizedId)
+                ? "entry"
+                : (sanitizedId.Length <= 16 ? sanitizedId : sanitizedId[^16..]);
+            string uniqueNonce = Guid.NewGuid().ToString("N")[..12];
+            presDir = Path.Combine(presRoot, safeSite, $"{DateTime.UtcNow:yyyyMMdd_HHmmss_fff}_{shortId}_{uniqueNonce}");
             string filesDir = Path.Combine(presDir, "files");
 
             long totalBytesNeeded = existingCandidates.Sum(c => Math.Max(0L, c.VerifiedSize)) + (1024L * 1024L);

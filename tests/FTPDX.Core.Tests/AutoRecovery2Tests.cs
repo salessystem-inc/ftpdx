@@ -4554,13 +4554,15 @@ public sealed class AutoRecovery2Tests
             var targets = Enumerable.Range(0, 8)
                 .Select(d => new LocalSelectionTarget(Path.Combine(localSrcRoot, $"mod_{d:D2}"), true))
                 .ToArray();
+            var presLogs = new ConcurrentQueue<string>();
             var res = await engine.UploadPathsAsync(
                 targets, "/", maxConcurrency: 16, overwritePolicy: new UploadOverwritePolicy(alwaysOverwrite: true),
-                log: msg => { }, onProgress: (c, s, f, t, b) => { }, ct: srvCts.Token,
+                log: msg => { if (msg.Contains("保全", StringComparison.Ordinal) || msg.Contains("失敗", StringComparison.Ordinal)) presLogs.Enqueue(msg); },
+                onProgress: (c, s, f, t, b) => { }, ct: srvCts.Token,
                 backupConfig: null, enableAutoTurbo: true);
 
             Assert.True(res.Completed == totalFiles && res.Failed == 0,
-                $"Expected {totalFiles} completed & 0 failed via Full-Candidate Preservation, actual Completed={res.Completed}, Failed={res.Failed}, FirstErr={res.Failures.FirstOrDefault()?.ErrorMessage ?? res.FatalAbortReason ?? "none"}");
+                $"Expected {totalFiles} completed & 0 failed via Full-Candidate Preservation, actual Completed={res.Completed}, Failed={res.Failed}, FirstErr={res.Failures.FirstOrDefault()?.ErrorMessage ?? res.FatalAbortReason ?? "none"}, DiagLogs={string.Join(" | ", presLogs.Where(l => l.Contains("失敗") || l.Contains("エラー")).Take(5))}");
             Assert.Empty(engine.GetPendingRecoveryEntries());
             // v2.3.12 (P1-02): Under production AutoByProtocol on plain FTP (non-atomic delete),
             // legacy aux files are safely retained on server & tracked in RetainedServerAuxiliaryPaths (zero untracked new leftovers!)
