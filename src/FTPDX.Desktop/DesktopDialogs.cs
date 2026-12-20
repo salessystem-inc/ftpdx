@@ -1175,7 +1175,7 @@ internal static class DesktopDialogs
                     }
                     else
                     {
-                        System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("explorer.exe", $""{targetDir}"") { UseShellExecute = true });
+                        var psi = new System.Diagnostics.ProcessStartInfo("explorer.exe") { UseShellExecute = false }; psi.ArgumentList.Add(targetDir); System.Diagnostics.Process.Start(psi);
                     }
                 }
                 catch { }

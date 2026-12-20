@@ -1,3 +1,9 @@
+## [2.3.20] - 2026-12-20
+
+### GitHub Actions コンパイルエラー完全修正（.NET 10 ビルド対応）
+- **`src/FTPDX.Core/FtpTransferEngine.cs`（CS0120 / CS0103 修正）**: `UploadFileAtomicSafeAsync()`（static メソッド）からインスタンスプロパティ `PreservedAuxCleanupPolicy` を直接参照していた箇所を引数 `preservedAuxCleanupPolicy` へ修正し、`ExecuteJobsAsync()` からインスタンス値を引き渡すよう接続。あわせて `ExecuteSafeUploadCoreAsync()` のシグネチャへ `preservedAuxCleanupPolicy` 引数を正しく追加。
+- **`MainForm.cs` / `src/FTPDX.Desktop/DesktopDialogs.cs`（先行修正）**: 「PC 保全フォルダを開く」ボタンの `explorer.exe` 起動箇所にあった文字列クォート不備を `ProcessStartInfo.ArgumentList.Add(targetDir)` へ修正。
+
 ## [2.3.19] - 2026-12-20
 
 ### Auto-Recovery 2.1 最終安全性・保全履歴管理完成（v2.3.18 レビュー指摘 全4件の完全修正・Schema 13 維持）

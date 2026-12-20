@@ -1,3 +1,9 @@
+## [2.3.20] - 2026-12-20
+
+### GitHub Actions Build Fix (.NET 10 Compilation)
+- **`src/FTPDX.Core/FtpTransferEngine.cs` (CS0120 / CS0103)**: Passed the `preservedAuxCleanupPolicy` parameter inside static `UploadFileAtomicSafeAsync()` (wired from instance `ExecuteJobsAsync()`) and added the missing `preservedAuxCleanupPolicy` parameter to `ExecuteSafeUploadCoreAsync()`.
+- **`MainForm.cs` & `src/FTPDX.Desktop/DesktopDialogs.cs`**: Replaced malformed interpolated quote arguments in the "Open PC Preservation Folder" `explorer.exe` launch with `ProcessStartInfo.ArgumentList.Add(targetDir)`.
+
 ## [2.3.19] - 2026-12-20
 
 ### Auto-Recovery 2.1 Final Safety & Preservation History Management (All 4 Review Findings Resolved, Schema 13 Preserved)

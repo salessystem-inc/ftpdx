@@ -20719,7 +20719,7 @@ public class FtpTransferEngine : IAsyncDisposable
             remoteArchiveConfig, reservedArchiveRemotePaths, remoteArchiveBatchContext,
             linkedPriorPreservationManifestPath: linkedPriorPreservationManifestPath,
             preservedHandover: preservedHandover,
-            preservedAuxCleanupPolicy: ResolveEffectivePreservedAuxCleanupPolicy(connInfo, PreservedAuxCleanupPolicy));
+            preservedAuxCleanupPolicy: ResolveEffectivePreservedAuxCleanupPolicy(connInfo, preservedAuxCleanupPolicy));
     }
 
     /// <summary>
@@ -20852,7 +20852,8 @@ public class FtpTransferEngine : IAsyncDisposable
         ConcurrentDictionary<string, byte>? reservedArchiveRemotePaths = null,
         RemoteArchiveBatchContext? remoteArchiveBatchContext = null,
         string? linkedPriorPreservationManifestPath = null,
-        PreservedReuploadHandoverToken? preservedHandover = null)
+        PreservedReuploadHandoverToken? preservedHandover = null,
+        PreservedAuxCleanupPolicy preservedAuxCleanupPolicy = PreservedAuxCleanupPolicy.AutoByProtocol)
     {
         int lastSlash = remotePath.LastIndexOf('/');
         string remoteDir = lastSlash > 0 ? remotePath[..lastSlash] : "/";
@@ -25405,7 +25406,8 @@ public class FtpTransferEngine : IAsyncDisposable
                                                 workerClient = freshCli;
                                             },
                                             linkedPriorPreservationManifestPath: handoverToPass?.ManifestPath,
-                                            preservedHandover: handoverToPass);
+                                            preservedHandover: handoverToPass,
+                                            preservedAuxCleanupPolicy: PreservedAuxCleanupPolicy);
                                         }
                                         finally
                                         {
