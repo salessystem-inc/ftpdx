@@ -1,3 +1,8 @@
+## [2.3.23] - 2026-12-20
+
+### Regression Test Log Label Alignment (All 861 Core Tests Passing)
+- **`tests/FTPDX.Core.Tests/AutoRecovery2Tests.cs`**: Updated the expected warning log label in `V2311_P1_02_PreservedAuxCleanup_RetainPolicyPreservesNonAtomicCandidate_AndPreDeleteDriftAbortsVerifiedDelete()` (L6652) to match the unified `公開Web要確認警告` wording introduced in v2.3.22 (P2-01).
+
 ## [2.3.22] - 2026-12-20
 
 ### Preservation History Management Final Polish (All 3 v2.3.21 P2 Findings Resolved; Schema 13 & Manifest Schema 3 Preserved)

@@ -1,3 +1,8 @@
+## [2.3.23] - 2026-12-20
+
+### 回帰テストログ文言整合（Core テスト全 861 件 PASS 対応）
+- **`tests/FTPDX.Core.Tests/AutoRecovery2Tests.cs`**: v2.3.22（P2-01）で公開 Web 警告ログのラベルを `[Auto-Recovery 2.1 公開Web要確認警告]` へ統一したことに合わせ、`V2311_P1_02_PreservedAuxCleanup_RetainPolicyPreservesNonAtomicCandidate_AndPreDeleteDriftAbortsVerifiedDelete()` L6652 の期待文字列を整合。
+
 ## [2.3.22] - 2026-12-20
 
 ### 保全履歴管理の最終仕上げ（v2.3.21 レビュー P2 全3件の完全修正・Schema 13 / マニフェスト Schema 3 維持）

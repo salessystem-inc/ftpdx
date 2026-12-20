@@ -6649,7 +6649,7 @@ public sealed class AutoRecovery2Tests
                 Assert.Equal(FullCandidatePreservationOutcome.PreservedAndCleared, res.Outcome);
                 Assert.False(deleteCalled);
                 Assert.True(fs.ContainsKey(origOld));
-                Assert.Contains(logs, l => l.Contains("公開フォルダ情報保護警告", StringComparison.Ordinal));
+                Assert.Contains(logs, l => l.Contains("公開Web要確認警告", StringComparison.Ordinal));
             }
 
             // Case 2: VerifiedCleanupForManagedAux + size drift injected right AFTER SHA-256 check and BEFORE Delete -> aborts delete!
