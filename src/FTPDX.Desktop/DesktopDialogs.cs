@@ -334,7 +334,7 @@ internal static class DesktopDialogs
         btnCancel.Click += (_, _) => dlg.Close(null);
         btnOk.Click += (_, _) => dlg.Close(new ProtocolAdvancedOptions(
             SftpPrivateKeyPath: (txtSftpKey.Text ?? "").Trim(),
-            WebDavBasePath: string.IsNullOrWhiteSpace(txtWebDavBase.Text) ? "/" : txtWebDavBase.Text.Trim(),
+            WebDavBasePath: WebDavRemoteStorageClient.NormalizeWebDavBasePathUserInput(txtWebDavBase.Text),
             S3Bucket: (txtS3Bucket.Text ?? "").Trim(),
             S3Region: string.IsNullOrWhiteSpace(txtS3Region.Text) ? "ap-northeast-1" : txtS3Region.Text.Trim(),
             S3ForcePathStyle: chkPathStyle.IsChecked == true,

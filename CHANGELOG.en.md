@@ -1,3 +1,11 @@
+## [2.3.32] - 2026-12-21
+
+### WebDAV Trailing-Whitespace Preservation, Preservation BFS Link/Cycle Protection & SiteKey-Less WebDAV/S3 Error Isolation (All 3 v2.3.31 Findings Resolved; Schema 13 & Manifest Schema 3 Preserved)
+- **P1-01 (Preserve Trailing & Space-Only WebDAV Base Paths)**: Removed segment-stripping `.Trim()` from `WebDavRemoteStorageClient.NormalizeWebDavBasePath()`, added `NormalizeWebDavBasePathUserInput()` and `ValidateWebDavBasePath()`, and aligned `BookmarkManager.HasSameConnectionIdentity()`, `DesktopDialogs.cs`, and bookmark save/reload helpers so `/project%20` (`/project `), `/project%20%20` (`/project  `), and `/%20` (`/ `) remain consistent across request URIs, `SiteKey`, canonical paths, and bookmarks while rejecting invalid paths (`..`, `//`, control characters) and preserving legacy bookmarks.
+- **P2-01 (Symlink / Junction & Out-of-Root Protection in Preservation Folder BFS)**: Integrated existing `IsReparsePointStrict()`, `IsPathUnderDirectory()`, `NormalizeDirectoryPathPreservingRoot()`, `IsAllowedOsSystemSymlink()`, and `LinkTarget` checks into `LoadRetainedPreservationRecordsInternalDetailed()` across the root, host directories, child directories, and completion files so cyclic or escaping links are excluded and recorded as unverifiable without halting healthy sibling folders.
+- **P2-02 (Treat SiteKey-Less WebDAV/S3 Error Records as Unscoped)**: Added `TargetRequiresSiteKeyForStorageBoundary()` in `IsUnverifiableRecordScopedToTarget()` so WebDAV (base-path boundary) and S3 (bucket boundary) never confirm scope from `ResourceKey` alone when `SiteKey` is missing, preventing foreign base-path or bucket paths from leaking into scoped AI diagnostic reports while keeping counts, reason summaries, explicit global diagnostics, and FTP isolation intact.
+- **Added Regression Tests (111 tests in `AutoRecovery2Tests.cs`)**: Added 3 tests covering `/project%20`, `/project%20%20`, and `/%20` URI/SiteKey/bookmark parity, cyclic & outside-root symlinks/junctions with healthy sibling retrieval, and SiteKey-less WebDAV base-path & S3 bucket error-record diagnostic isolation.
+
 ## [2.3.31] - 2026-12-21
 
 ### WebDAV URL Double-Encoding Fix, `host:port` / IPv6 Parsing & Resilient Scoped Preservation History Traversal (All 3 v2.3.30 Findings Resolved; Schema 13 & Manifest Schema 3 Preserved)

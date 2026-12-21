@@ -1,3 +1,11 @@
+## [2.3.32] - 2026-12-21
+
+### WebDAV 末尾空白ベースパス保全・保全フォルダ走査リンク防御・WebDAV/S3 異常履歴分離（v2.3.31 レビュー全3件の完全修正・Schema 13 / マニフェスト Schema 3 維持）
+- **P1-01（WebDAV 末尾空白・空白のみベースパスの消失防止）**: `WebDavRemoteStorageClient.NormalizeWebDavBasePath()` からセグメント内空白を削る `.Trim()` を廃止し、`NormalizeWebDavBasePathUserInput()` および `ValidateWebDavBasePath()` を整備。`/project%20`（`/project `）・`/project%20%20`（`/project  `）・`/%20`（`/ `）がリクエスト URI（`BuildWebDavUri`）・`BuildSiteKey()`・正規パス・`BookmarkManager.HasSameConnectionIdentity()`・ブックマーク保存／再読込・Avalonia 詳細設定ダイアログすべてで一貫保持され、相対参照（`..`）や制御文字等の不正パスは接続・保存前に拒否（空白のみ入力や既存正常ブックマークとの互換維持）。
+- **P2-01（保全フォルダ BFS 走査のシンボリックリンク／ジャンクション・ルート外参照防御）**: `LoadRetainedPreservationRecordsInternalDetailed()` へ既存の `IsReparsePointStrict()`・`IsPathUnderDirectory()`・`NormalizeDirectoryPathPreservingRoot()`・`IsAllowedOsSystemSymlink()` および `LinkTarget` 判定を統合。保全ルート・サブフォルダ・終了履歴ファイルのシンボリックリンク／ジャンクションや保全ルート外への脱出を走査入口で遮断し、除外したリンクのみを検証不能へ記録して正常な兄弟フォルダの探索を継続。
+- **P2-02（`SiteKey` 未記録の WebDAV・S3 異常履歴の接続先未特定扱い）**: `TargetRequiresSiteKeyForStorageBoundary()` を導入し、`IsUnverifiableRecordScopedToTarget()` で WebDAV（ベースパス境界）および S3（バケット境界）については `ResourceKey` のみの一致で接続先範囲を確定しないよう修正。`SiteKey` 未記録かつマニフェスト異常の WebDAV・S3 履歴は接続先未特定として扱い、別ベースパス／別バケットの接続先別診断ログへ詳細パスが混入する経路を遮断（件数・種別要約表示および明示全体診断での詳細確認・FTP アカウント分離は維持）。
+- **回帰テスト追加（`AutoRecovery2Tests.cs` 計 111 件）**: `/project%20`・`/project%20%20`・`/%20` の URI / SiteKey / 正規パス / ブックマーク往復一致、循環シンボリックリンク・ジャンクション＆保全ルート外リンクの遮断と健全兄弟フォルダ取得、`SiteKey` 未記録の WebDAV 異なるベースパス間および S3 異なるバケット間の異常履歴診断ログ分離の 3 件を追加。
+
 ## [2.3.31] - 2026-12-21
 
 ### WebDAV URL 二重エンコード・`host:port` 解析修正および保全履歴走査・診断ログ分離の強化（v2.3.30 レビュー全3件の完全修正・Schema 13 / マニフェスト Schema 3 維持）

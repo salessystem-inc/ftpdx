@@ -5920,6 +5920,13 @@ public class FtpTransferEngine : IAsyncDisposable
             if (string.IsNullOrWhiteSpace(conflictMessage)) conflictMessage = msg;
         }
 
+        if (encryption.IsWebDav() &&
+            !string.IsNullOrEmpty(webDavBasePath) &&
+            !WebDavRemoteStorageClient.ValidateWebDavBasePath(webDavBasePath, out string? explicitBaseErr))
+        {
+            AddConflict(explicitBaseErr ?? LocalizationManager.T("msg.conn_invalid_webdav_url_path", webDavBasePath));
+        }
+
         if ((encryption.IsWebDav() || encryption.IsS3()) &&
             (trimmedRawHost.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
              trimmedRawHost.StartsWith("https://", StringComparison.OrdinalIgnoreCase)) &&
@@ -6125,7 +6132,7 @@ public class FtpTransferEngine : IAsyncDisposable
         bookmark.LockFtpEncryption = info.Encryption.IsFtpFamily() && info.Encryption != EncryptionOption.Auto;
         bookmark.AllowInvalidCert = info.AllowInvalidCert;
         bookmark.SftpPrivateKeyPath = info.SftpPrivateKeyPath ?? "";
-        bookmark.WebDavBasePath = string.IsNullOrWhiteSpace(info.WebDavBasePath) ? "/" : info.WebDavBasePath;
+        bookmark.WebDavBasePath = WebDavRemoteStorageClient.NormalizeWebDavBasePath(info.WebDavBasePath);
         bookmark.S3Bucket = info.S3Bucket ?? "";
         bookmark.S3Region = string.IsNullOrWhiteSpace(info.S3Region) ? "ap-northeast-1" : info.S3Region;
         bookmark.S3ForcePathStyle = info.S3ForcePathStyle;
@@ -6156,7 +6163,7 @@ public class FtpTransferEngine : IAsyncDisposable
             encryption: enc,
             allowInvalidCert: bookmark.AllowInvalidCert,
             sftpPrivateKeyPath: bookmark.SftpPrivateKeyPath,
-            webDavBasePath: string.IsNullOrWhiteSpace(bookmark.WebDavBasePath) ? "/" : bookmark.WebDavBasePath,
+            webDavBasePath: WebDavRemoteStorageClient.NormalizeWebDavBasePath(bookmark.WebDavBasePath),
             s3Bucket: bookmark.S3Bucket,
             s3Region: string.IsNullOrWhiteSpace(bookmark.S3Region) ? "ap-northeast-1" : bookmark.S3Region,
             s3ForcePathStyle: bookmark.S3ForcePathStyle,
@@ -13413,6 +13420,16 @@ public class FtpTransferEngine : IAsyncDisposable
             StringComparison.Ordinal);
     }
 
+    private static bool TargetRequiresSiteKeyForStorageBoundary(
+        FtpConnectionInfo? connInfo,
+        string effectiveTargetRes,
+        string effectiveTargetSite)
+        => (connInfo != null && (connInfo.Encryption.IsWebDav() || connInfo.Encryption.IsS3())) ||
+           effectiveTargetSite.StartsWith("webdav:", StringComparison.Ordinal) ||
+           effectiveTargetSite.StartsWith("s3:", StringComparison.Ordinal) ||
+           effectiveTargetRes.StartsWith("webdav:", StringComparison.Ordinal) ||
+           effectiveTargetRes.StartsWith("s3:", StringComparison.Ordinal);
+
     private static bool DoesScopeClearlyBelongToOtherConnection(
         string recResRaw,
         string recSite,
@@ -13427,12 +13444,12 @@ public class FtpTransferEngine : IAsyncDisposable
                              !string.IsNullOrWhiteSpace(snapSite);
         if (!anyKeyPresent) return false;
 
-        // 完了履歴側またはマニフェスト側のいずれかの識別キーが現在接続先と一致するなら「別接続先確定」とはみなさない
+        bool hasAnySiteKey = !string.IsNullOrWhiteSpace(recSite) || !string.IsNullOrWhiteSpace(snapSite);
         bool touchesTarget =
             DoesSingleKeyMatchTarget(recSite, effectiveTargetSite, isResourceKey: false) ||
             DoesSingleKeyMatchTarget(snapSite, effectiveTargetSite, isResourceKey: false) ||
-            (string.IsNullOrWhiteSpace(recSite) && DoesSingleKeyMatchTarget(recResRaw, effectiveTargetRes, isResourceKey: true)) ||
-            (string.IsNullOrWhiteSpace(snapSite) && DoesSingleKeyMatchTarget(snapResRaw, effectiveTargetRes, isResourceKey: true));
+            (!hasAnySiteKey && DoesSingleKeyMatchTarget(recResRaw, effectiveTargetRes, isResourceKey: true)) ||
+            (!hasAnySiteKey && DoesSingleKeyMatchTarget(snapResRaw, effectiveTargetRes, isResourceKey: true));
         return !touchesTarget;
     }
 
@@ -13441,7 +13458,8 @@ public class FtpTransferEngine : IAsyncDisposable
         string recSite,
         bool hasScopeConflict,
         string effectiveTargetRes,
-        string effectiveTargetSite)
+        string effectiveTargetSite,
+        FtpConnectionInfo? connInfo)
     {
         if (hasScopeConflict) return false;
         if (string.IsNullOrWhiteSpace(recResRaw) && string.IsNullOrWhiteSpace(recSite)) return false;
@@ -13452,6 +13470,12 @@ public class FtpTransferEngine : IAsyncDisposable
                 !DoesSingleKeyMatchTarget(recResRaw, effectiveTargetRes, isResourceKey: true))
                 return false;
             return true;
+        }
+        // v2.3.32 (P2-02): WebDAV (ベースパス) および S3 (バケット) は ResourceKey のみではストレージ境界を確定できないため、
+        // SiteKey が未記録の異常履歴を特定接続先へ帰属させず「接続先未特定」として詳細パスを保護する。
+        if (TargetRequiresSiteKeyForStorageBoundary(connInfo, effectiveTargetRes, effectiveTargetSite))
+        {
+            return false;
         }
         if (!string.IsNullOrWhiteSpace(effectiveTargetRes) && !string.IsNullOrWhiteSpace(recResRaw))
         {
@@ -13639,7 +13663,8 @@ public class FtpTransferEngine : IAsyncDisposable
             bool scopeConfirmed = IsUnverifiableRecordScopedToTarget(
                 resolved.RawRecResourceKey, resolved.RawRecSiteKey,
                 resolved.HasScopeKeyConflict,
-                effectiveTargetRes, effectiveTargetSite);
+                effectiveTargetRes, effectiveTargetSite,
+                connInfo);
             var evalKind = manStatus switch
             {
                 PreservationVerificationStatus.AccessDenied => CompletionScopeEvaluationKind.UnverifiableAccessDenied,
@@ -13750,9 +13775,9 @@ public class FtpTransferEngine : IAsyncDisposable
             return new RetainedPreservationLoadResult(results, unverifiable);
         }
 
-        // v2.3.31 (P2-01): Directory.Exists() に頼らず File.GetAttributes() でルートフォルダの
-        // 不在 (正常な空結果) とアクセス拒否・一時 I/O 障害を明確に分離する。
-        string fullPresRoot = Path.GetFullPath(presRoot);
+        // v2.3.31 / v2.3.32 (P2-01): Directory.Exists() に頼らず File.GetAttributes() でルートフォルダの
+        // 不在 (正常な空結果)・アクセス拒否・一時 I/O 障害・シンボリックリンク／ジャンクションを厳密に分離する。
+        string fullPresRoot = NormalizeDirectoryPathPreservingRoot(presRoot);
         try
         {
             OnBeforeEnumeratePreservationDirectoryForTest?.Invoke(fullPresRoot);
@@ -13763,6 +13788,17 @@ public class FtpTransferEngine : IAsyncDisposable
                     presRoot, "", "", CompletionScopeEvaluationKind.UnverifiableManifestCorruptOrConflict,
                     PreservationVerificationStatus.ManifestCorrupt,
                     "保全ルートパスがフォルダではなくファイルになっています。",
+                    IsScopeConfirmedForConnection: true));
+                return new RetainedPreservationLoadResult(results, unverifiable);
+            }
+            bool rootIsReparse = ((rootAttrs & FileAttributes.ReparsePoint) != 0 || new DirectoryInfo(fullPresRoot).LinkTarget != null) &&
+                                 !PlatformServices.PathService.IsAllowedOsSystemSymlink(fullPresRoot);
+            if (rootIsReparse)
+            {
+                unverifiable.Add(new UnverifiablePreservationHistoryItem(
+                    fullPresRoot, "", "", CompletionScopeEvaluationKind.UnverifiableManifestCorruptOrConflict,
+                    PreservationVerificationStatus.ManifestCorrupt,
+                    "保全ルートフォルダがシンボリックリンク／ジャンクションのため安全のため走査をブロックしました。",
                     IsScopeConfirmedForConnection: true));
                 return new RetainedPreservationLoadResult(results, unverifiable);
             }
@@ -13852,22 +13888,106 @@ public class FtpTransferEngine : IAsyncDisposable
 
         if (searchRoots.Count == 0) return new RetainedPreservationLoadResult(results, unverifiable);
 
-        // v2.3.31 (P2-01): Directory.GetFiles(..., AllDirectories) の代わりにフォルダ単位の BFS 走査を行い、
-        // 1 つのサブフォルダがアクセス拒否／I/O 障害を起こしても兄弟・他フォルダの正常履歴を漏れなく取得する。
-        var seenCompletionFiles = new HashSet<string>(StringComparer.Ordinal);
-        var visitedDirs = new HashSet<string>(StringComparer.Ordinal);
+        // v2.3.31 / v2.3.32 (P2-01): フォルダ単位の BFS 走査に加え、既存の IsReparsePointStrict / IsPathUnderDirectory を活用して
+        // シンボリックリンク・ジャンクションによる循環参照および保全ルート外への脱出を走査入口で完全に遮断する。
+        var pathComparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+        var seenCompletionFiles = new HashSet<string>(pathComparer);
+        var visitedDirs = new HashSet<string>(pathComparer);
         var dirQueue = new Queue<string>();
+
+        bool TryValidateAndEnqueueDirectory(string candidateDir)
+        {
+            string fullCand;
+            try
+            {
+                fullCand = NormalizeDirectoryPathPreservingRoot(candidateDir);
+            }
+            catch (Exception ex)
+            {
+                unverifiable.Add(new UnverifiablePreservationHistoryItem(
+                    candidateDir, "", "", CompletionScopeEvaluationKind.UnverifiableManifestCorruptOrConflict,
+                    PreservationVerificationStatus.ManifestCorrupt,
+                    $"保全履歴フォルダパスが不正なため除外しました: {ex.Message}",
+                    IsScopeConfirmedForConnection: false));
+                return false;
+            }
+
+            if (!IsPathUnderDirectory(fullCand, fullPresRoot))
+            {
+                unverifiable.Add(new UnverifiablePreservationHistoryItem(
+                    fullCand, "", "", CompletionScopeEvaluationKind.UnverifiableManifestCorruptOrConflict,
+                    PreservationVerificationStatus.ManifestCorrupt,
+                    $"保全ルート外のフォルダ参照を検出したため走査対象から除外しました: {fullCand}",
+                    IsScopeConfirmedForConnection: false));
+                return false;
+            }
+
+            if (!string.Equals(fullCand, fullPresRoot, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
+            {
+                try
+                {
+                    bool isLink = IsReparsePointStrict(fullCand) || new DirectoryInfo(fullCand).LinkTarget != null;
+                    if (isLink && !PlatformServices.PathService.IsAllowedOsSystemSymlink(fullCand))
+                    {
+                        unverifiable.Add(new UnverifiablePreservationHistoryItem(
+                            fullCand, "", "", CompletionScopeEvaluationKind.UnverifiableManifestCorruptOrConflict,
+                            PreservationVerificationStatus.ManifestCorrupt,
+                            $"シンボリックリンク／ジャンクションを検出したため循環参照・ルート外参照防止のため走査対象から除外しました: {fullCand}",
+                            IsScopeConfirmedForConnection: false));
+                        return false;
+                    }
+                }
+                catch (Exception ex) when (ex is DirectoryNotFoundException or FileNotFoundException)
+                {
+                    return false;
+                }
+                catch (Exception ex) when (ex is UnauthorizedAccessException or System.Security.SecurityException)
+                {
+                    unverifiable.Add(new UnverifiablePreservationHistoryItem(
+                        fullCand, "", "", CompletionScopeEvaluationKind.UnverifiableAccessDenied,
+                        PreservationVerificationStatus.AccessDenied,
+                        $"保全履歴フォルダ属性確認へのアクセス拒否: {ex.Message}",
+                        IsScopeConfirmedForConnection: false));
+                    return false;
+                }
+                catch (IOException ex)
+                {
+                    unverifiable.Add(new UnverifiablePreservationHistoryItem(
+                        fullCand, "", "", CompletionScopeEvaluationKind.UnverifiableTransientIoError,
+                        PreservationVerificationStatus.TransientIoError,
+                        $"保全履歴フォルダ属性確認I/Oエラー: {ex.Message}",
+                        IsScopeConfirmedForConnection: false));
+                    return false;
+                }
+                catch (Exception ex)
+                {
+                    unverifiable.Add(new UnverifiablePreservationHistoryItem(
+                        fullCand, "", "", CompletionScopeEvaluationKind.UnverifiableTransientIoError,
+                        PreservationVerificationStatus.TransientIoError,
+                        $"保全履歴フォルダ属性確認エラー: {ex.Message}",
+                        IsScopeConfirmedForConnection: false));
+                    return false;
+                }
+            }
+
+            if (visitedDirs.Add(fullCand))
+            {
+                dirQueue.Enqueue(fullCand);
+                return true;
+            }
+            return false;
+        }
+
         foreach (string sr in searchRoots)
         {
-            string fullSr = Path.GetFullPath(sr);
-            if (visitedDirs.Add(fullSr)) dirQueue.Enqueue(fullSr);
+            TryValidateAndEnqueueDirectory(sr);
         }
 
         while (dirQueue.Count > 0)
         {
             string curDir = dirQueue.Dequeue();
 
-            bool isRootDir = string.Equals(curDir, fullPresRoot, StringComparison.Ordinal);
+            bool isRootDir = string.Equals(curDir, fullPresRoot, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
             string[] childDirs;
             try
             {
@@ -13908,12 +14028,7 @@ public class FtpTransferEngine : IAsyncDisposable
 
             foreach (string childDir in childDirs)
             {
-                try
-                {
-                    string fullChild = Path.GetFullPath(childDir);
-                    if (visitedDirs.Add(fullChild)) dirQueue.Enqueue(fullChild);
-                }
-                catch { }
+                TryValidateAndEnqueueDirectory(childDir);
             }
 
             string[] compFiles;
@@ -13957,6 +14072,42 @@ public class FtpTransferEngine : IAsyncDisposable
             {
                 string fullCf = Path.GetFullPath(cf);
                 if (!seenCompletionFiles.Add(fullCf)) continue;
+                try
+                {
+                    if (!IsPathUnderDirectory(fullCf, fullPresRoot) ||
+                        IsReparsePointStrict(fullCf) ||
+                        new FileInfo(fullCf).LinkTarget != null)
+                    {
+                        unverifiable.Add(new UnverifiablePreservationHistoryItem(
+                            fullCf, "", "", CompletionScopeEvaluationKind.UnverifiableManifestCorruptOrConflict,
+                            PreservationVerificationStatus.ManifestCorrupt,
+                            $"終了履歴ファイルがシンボリックリンクまたは保全ルート外のため読み込みを拒否しました: {fullCf}",
+                            IsScopeConfirmedForConnection: false));
+                        continue;
+                    }
+                }
+                catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+                {
+                    continue;
+                }
+                catch (Exception ex) when (ex is UnauthorizedAccessException or System.Security.SecurityException)
+                {
+                    unverifiable.Add(new UnverifiablePreservationHistoryItem(
+                        fullCf, "", "", CompletionScopeEvaluationKind.UnverifiableAccessDenied,
+                        PreservationVerificationStatus.AccessDenied,
+                        $"終了履歴ファイル属性確認へのアクセス拒否: {ex.Message}",
+                        IsScopeConfirmedForConnection: false));
+                    continue;
+                }
+                catch (IOException ex)
+                {
+                    unverifiable.Add(new UnverifiablePreservationHistoryItem(
+                        fullCf, "", "", CompletionScopeEvaluationKind.UnverifiableTransientIoError,
+                        PreservationVerificationStatus.TransientIoError,
+                        $"終了履歴ファイル属性確認I/Oエラー: {ex.Message}",
+                        IsScopeConfirmedForConnection: false));
+                    continue;
+                }
                 PreservationCompletionRecord? rec;
                 try
                 {

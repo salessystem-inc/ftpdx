@@ -4104,13 +4104,66 @@ internal sealed class WebDavRemoteStorageClient : IRemoteStorageClient
         => throw new NotSupportedException("WebDAV プロトコルは UNIX パーミッション変更 (CHMOD) に対応していません。");
     public FtpEncryptionMode? EstablishedFtpEncryptionMode => null;
 
-    public static string NormalizeWebDavBasePath(string? rawBasePath)
+    /// <summary>
+    /// v2.3.32 (P1-01): 確定済みリモート WebDAV ベースパスの正規化。
+    /// ・ファイル／フォルダ名に含まれる末尾空白・先頭空白（例: "/project ", "/project  ", "/ "）を削除せず厳密保持する。
+    /// ・空文字・空白のみ（区切り文字なし）はルート "/" として扱う。
+    /// </summary>
+    public static string NormalizeWebDavBasePath(string? remoteBasePath)
     {
-        if (string.IsNullOrWhiteSpace(rawBasePath)) return "/";
-        string cleaned = rawBasePath.Trim().Replace('\\', '/');
+        if (string.IsNullOrEmpty(remoteBasePath)) return "/";
+        if (!remoteBasePath.Contains('/') && !remoteBasePath.Contains('\\') && string.IsNullOrWhiteSpace(remoteBasePath))
+            return "/";
+
+        string cleaned = remoteBasePath.Replace('\\', '/');
+        // 先頭が '/' でない場合のみ、先頭スラッシュ前の誤入力空白（例: "  /dav"）を除去して正規化
+        int firstSlash = cleaned.IndexOf('/');
+        if (firstSlash > 0 && string.IsNullOrWhiteSpace(cleaned[..firstSlash]))
+        {
+            cleaned = cleaned[firstSlash..];
+        }
         if (!cleaned.StartsWith('/')) cleaned = "/" + cleaned;
         while (cleaned.Length > 1 && cleaned.EndsWith('/')) cleaned = cleaned[..^1];
         return cleaned;
+    }
+
+    /// <summary>
+    /// v2.3.32 (P1-01): UI テキストボックスからの WebDAV ベースパス入力整形。
+    /// ・空欄や空白のみ（'/' なし）は "/" とする。
+    /// ・'/' 以降のセグメント内空白（例: "/project ", "/ "）は保持し、'/' 前の誤入力空白のみ除去する。
+    /// </summary>
+    public static string NormalizeWebDavBasePathUserInput(string? rawInput)
+        => NormalizeWebDavBasePath(rawInput);
+
+    /// <summary>
+    /// v2.3.32 (P1-01): 確定済み WebDAV ベースパスに制御文字・相対参照 (./..)・空セグメント (//) 等の
+    /// 不正または対応不能な特殊パスが含まれていないか検証する（末尾空白フォルダ名自体は正当として許容）。
+    /// </summary>
+    internal static bool ValidateWebDavBasePath(string? basePath, out string? errorMessage)
+    {
+        errorMessage = null;
+        if (string.IsNullOrEmpty(basePath)) return true;
+        if (basePath.Any(char.IsControl))
+        {
+            errorMessage = LocalizationManager.T("msg.conn_invalid_webdav_url_path", basePath);
+            return false;
+        }
+        string norm = NormalizeWebDavBasePath(basePath);
+        if (norm == "/") return true;
+        if (norm.Contains("//", StringComparison.Ordinal))
+        {
+            errorMessage = LocalizationManager.T("msg.conn_invalid_webdav_url_path", basePath);
+            return false;
+        }
+        foreach (string seg in norm.Split('/', StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (seg is "." or "..")
+            {
+                errorMessage = LocalizationManager.T("msg.conn_invalid_webdav_url_path", basePath);
+                return false;
+            }
+        }
+        return true;
     }
 
     private static bool IsAsciiHexDigit(char c)

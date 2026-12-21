@@ -11146,6 +11146,342 @@ public sealed class AutoRecovery2Tests
         }
     }
 
+    [Fact]
+    public void V2332_P1_01_WebDavTrailingSpaceAndSpaceOnlyBasePath_PreservedAcrossUriSiteKeyCanonicalPathAndBookmarkRoundTrip()
+    {
+        // 1) "/project%20" -> decoded "/project " (trailing space MUST be preserved, NOT trimmed to "/project"!)
+        var state = new FtpTransferEngine.ConnectionUiExplicitState();
+        var trailingSingle = state.Resolve(
+            rawHost: "https://dav.example.com/project%20",
+            port: 443,
+            user: "deploy",
+            password: "secret",
+            encryption: EncryptionOption.WebDavHttps,
+            allowInvalidCert: false,
+            webDavBasePath: "/");
+        Assert.Null(trailingSingle.ConflictMessage);
+        Assert.Equal("/project ", trailingSingle.Info.WebDavBasePath);
+        Assert.Equal(
+            "https://dav.example.com/project%20/index.php",
+            WebDavRemoteStorageClient.BuildWebDavUri(
+                trailingSingle.Info.Host, trailingSingle.Info.Port, useHttps: true,
+                trailingSingle.Info.WebDavBasePath, "/index.php").AbsoluteUri);
+        Assert.Equal("/project /index.php", FtpTransferEngine.ToCanonicalRemotePath(trailingSingle.Info, "/index.php"));
+        Assert.True(FtpTransferEngine.TryToVirtualRemotePath(trailingSingle.Info, "/project /index.php", out string virtSingle));
+        Assert.Equal("/index.php", virtSingle);
+
+        // 2) "/project%20%20" -> decoded "/project  " (multiple trailing spaces preserved, distinct SiteKey from "/project " and "/project"!)
+        var trailingDouble = new FtpTransferEngine.ConnectionUiExplicitState().Resolve(
+            rawHost: "https://dav.example.com/project%20%20",
+            port: 443,
+            user: "deploy",
+            password: "secret",
+            encryption: EncryptionOption.WebDavHttps,
+            allowInvalidCert: false,
+            webDavBasePath: "/");
+        Assert.Null(trailingDouble.ConflictMessage);
+        Assert.Equal("/project  ", trailingDouble.Info.WebDavBasePath);
+        Assert.Equal(
+            "https://dav.example.com/project%20%20/app.php",
+            WebDavRemoteStorageClient.BuildWebDavUri(
+                trailingDouble.Info.Host, trailingDouble.Info.Port, useHttps: true,
+                trailingDouble.Info.WebDavBasePath, "/app.php").AbsoluteUri);
+
+        var plainProject = new FtpConnectionInfo("dav.example.com", 443, "deploy", "secret", EncryptionOption.WebDavHttps, WebDavBasePath: "/project");
+        string skPlain = FtpTransferEngine.BuildSiteKey(plainProject);
+        string skSingle = FtpTransferEngine.BuildSiteKey(trailingSingle.Info);
+        string skDouble = FtpTransferEngine.BuildSiteKey(trailingDouble.Info);
+        Assert.NotEqual(skPlain, skSingle);
+        Assert.NotEqual(skSingle, skDouble);
+        Assert.NotEqual(skPlain, skDouble);
+
+        // 3) "/%20" -> decoded "/ " (MUST NOT collapse into WebDAV root "/"!)
+        var spaceOnly = new FtpTransferEngine.ConnectionUiExplicitState().Resolve(
+            rawHost: "https://dav.example.com/%20",
+            port: 443,
+            user: "deploy",
+            password: "secret",
+            encryption: EncryptionOption.WebDavHttps,
+            allowInvalidCert: false,
+            webDavBasePath: "/");
+        Assert.Null(spaceOnly.ConflictMessage);
+        Assert.Equal("/ ", spaceOnly.Info.WebDavBasePath);
+        Assert.Equal(
+            "https://dav.example.com/%20/file.txt",
+            WebDavRemoteStorageClient.BuildWebDavUri(
+                spaceOnly.Info.Host, spaceOnly.Info.Port, useHttps: true,
+                spaceOnly.Info.WebDavBasePath, "/file.txt").AbsoluteUri);
+        var rootDav = new FtpConnectionInfo("dav.example.com", 443, "deploy", "secret", EncryptionOption.WebDavHttps, WebDavBasePath: "/");
+        Assert.NotEqual(FtpTransferEngine.BuildSiteKey(rootDav), FtpTransferEngine.BuildSiteKey(spaceOnly.Info));
+        Assert.Equal("/ /file.txt", FtpTransferEngine.ToCanonicalRemotePath(spaceOnly.Info, "/file.txt"));
+
+        // 4) Bookmark save & reload preserves exact trailing space, SiteKey, URI, and distinct BookmarkManager identity!
+        var bmSingle = new FtpBookmark { Name = "dav_trailing_space" };
+        FtpTransferEngine.ApplyNormalizedConnectionInfoToBookmark(bmSingle, trailingSingle.Info, state, trailingSingle);
+        Assert.Equal("/project ", bmSingle.WebDavBasePath);
+        var bmPlain = new FtpBookmark { Name = "dav_plain" };
+        FtpTransferEngine.ApplyNormalizedConnectionInfoToBookmark(bmPlain, plainProject);
+        Assert.False(BookmarkManager.HasSameConnectionIdentity(bmSingle, bmPlain));
+
+        var reloadedSingle = FtpTransferEngine.CreateConnectionInfoFromBookmark(bmSingle, passwordOverride: "secret");
+        Assert.Equal("/project ", reloadedSingle.WebDavBasePath);
+        Assert.Equal(skSingle, FtpTransferEngine.BuildSiteKey(reloadedSingle));
+        Assert.Equal(
+            "https://dav.example.com/project%20/index.php",
+            WebDavRemoteStorageClient.BuildWebDavUri(
+                reloadedSingle.Host, reloadedSingle.Port, useHttps: true,
+                reloadedSingle.WebDavBasePath, "/index.php").AbsoluteUri);
+
+        // 5) Whitespace-only input without '/' still defaults to "/", while "/ " & "/project " stay intact in user-input normalizer!
+        Assert.Equal("/", WebDavRemoteStorageClient.NormalizeWebDavBasePathUserInput("   "));
+        Assert.Equal("/dav", WebDavRemoteStorageClient.NormalizeWebDavBasePathUserInput("  /dav/"));
+        Assert.Equal("/project ", WebDavRemoteStorageClient.NormalizeWebDavBasePathUserInput("/project "));
+        Assert.Equal("/ ", WebDavRemoteStorageClient.NormalizeWebDavBasePathUserInput("/ "));
+
+        // 6) Invalid explicit base path ("/../escape") rejected before connecting/saving
+        var invalidBaseRes = new FtpTransferEngine.ConnectionUiExplicitState().Resolve(
+            rawHost: "dav.example.com",
+            port: 443,
+            user: "deploy",
+            password: "secret",
+            encryption: EncryptionOption.WebDavHttps,
+            allowInvalidCert: false,
+            webDavBasePath: "/../escape");
+        Assert.False(string.IsNullOrWhiteSpace(invalidBaseRes.ConflictMessage));
+    }
+
+    [Fact]
+    public void V2332_P2_01_PreservationFolderBfsBlocksCyclicAndOutsideRootSymlinksOrJunctions_WhileHealthySiblingsStillLoad()
+    {
+        using var scope = UseIsolatedJournal(out string tempBase);
+        string presRoot = Path.Combine(tempBase, "pres_v2332_p201");
+        string outsideDir = Path.Combine(tempBase, "outside_secret_root");
+        Directory.CreateDirectory(presRoot);
+        Directory.CreateDirectory(outsideDir);
+        string? prevPres = FtpTransferEngine.RecoveryPreservationDirectoryOverride;
+        FtpTransferEngine.RecoveryPreservationDirectoryOverride = presRoot;
+
+        var createdLinks = new List<string>();
+        bool TryCreateDirLink(string linkPath, string targetPath)
+        {
+            try
+            {
+                Directory.CreateSymbolicLink(linkPath, targetPath);
+                createdLinks.Add(linkPath);
+                return true;
+            }
+            catch
+            {
+                if (!OperatingSystem.IsWindows()) return false;
+                try
+                {
+                    var psi = new System.Diagnostics.ProcessStartInfo("cmd.exe")
+                    {
+                        UseShellExecute = false,
+                        CreateNoWindow = true,
+                        RedirectStandardOutput = true,
+                        RedirectStandardError = true
+                    };
+                    psi.ArgumentList.Add("/c");
+                    psi.ArgumentList.Add("mklink");
+                    psi.ArgumentList.Add("/J");
+                    psi.ArgumentList.Add(linkPath);
+                    psi.ArgumentList.Add(targetPath);
+                    using var p = System.Diagnostics.Process.Start(psi);
+                    p?.WaitForExit(5000);
+                    if (p != null && p.ExitCode == 0 && Directory.Exists(linkPath))
+                    {
+                        createdLinks.Add(linkPath);
+                        return true;
+                    }
+                }
+                catch { }
+                return false;
+            }
+        }
+
+        try
+        {
+            var conn = new FtpConnectionInfo("linkguard.example.jp", 21, "deploy", "p", EncryptionOption.PlainFtp);
+            string rk = FtpTransferEngine.BuildResourceKey(conn);
+            string sk = FtpTransferEngine.BuildSiteKey(conn);
+
+            void WriteValidEntry(string parentDir, string entryName, string remotePath)
+            {
+                string d = Path.Combine(parentDir, entryName);
+                Directory.CreateDirectory(Path.Combine(d, "files"));
+                byte[] data = Encoding.UTF8.GetBytes($"DATA_{entryName}");
+                File.WriteAllBytes(Path.Combine(d, "files", "01_MAIN_f.php"), data);
+                string sha = Convert.ToHexString(SHA256.HashData(data)).ToLowerInvariant();
+                var orig = new UploadJournalEntry
+                {
+                    Id = $"p-{entryName}", ResourceKey = rk, SiteKey = sk, Host = conn.Host, Port = 21, User = conn.User,
+                    RemotePath = remotePath, OriginalSize = data.Length, ExpectedNewSize = 100, State = UploadJournalState.ManualReviewRequired
+                };
+                var (mp, ms) = WriteValidPreservationManifestV3(d, rk, orig, new List<PreservedCandidateRecord>
+                {
+                    new("MAIN", remotePath, data.Length, sha, "files/01_MAIN_f.php")
+                });
+                var comp = new PreservationCompletionRecord(
+                    2, "2026-12-21T03:00:00Z", orig.Id, $"u-{entryName}", remotePath, mp, ms,
+                    PreservationTransactionPhase.Completed, PreservationFinalOutcome.Completed, "ok",
+                    new List<string> { remotePath + ".0001.ftpdxold" }, ResourceKey: rk, SiteKey: sk);
+                File.WriteAllText(Path.Combine(d, "preservation_completion.json"), JsonSerializer.Serialize(comp, JournalTestJsonOpts), new UTF8Encoding(false));
+            }
+
+            string hostDir = Path.Combine(presRoot, "linkguard.example.jp");
+            Directory.CreateDirectory(hostDir);
+            WriteValidEntry(hostDir, "healthy_01", "/httpdocs/ok1.php");
+            WriteValidEntry(hostDir, "healthy_02", "/httpdocs/ok2.php");
+            // Place a valid-looking history entry OUTSIDE presRoot to prove the outside-root link is NEVER traversed!
+            WriteValidEntry(outsideDir, "escaped_entry", "/httpdocs/outside_must_not_load.php");
+
+            string cyclicLink = Path.Combine(hostDir, "cyclic_back_to_host");
+            string outsideLink = Path.Combine(hostDir, "escape_outside_link");
+            Assert.True(TryCreateDirLink(cyclicLink, hostDir), "Failed to create cyclic directory symlink/junction for test.");
+            Assert.True(TryCreateDirLink(outsideLink, outsideDir), "Failed to create outside-root directory symlink/junction for test.");
+
+            var loadRes = FtpTransferEngine.LoadRetainedPreservationRecordsDetailed(conn);
+
+            // Both healthy siblings MUST load cleanly without infinite loop or duplicate entries!
+            Assert.Equal(2, loadRes.Records.Count);
+            Assert.Contains(loadRes.Records, r => r.PriorPreservedEntryId == "p-healthy_01");
+            Assert.Contains(loadRes.Records, r => r.PriorPreservedEntryId == "p-healthy_02");
+            // Entry outside presRoot MUST NEVER be loaded!
+            Assert.DoesNotContain(loadRes.Records, r => r.RemotePath.Contains("outside_must_not_load.php"));
+            // Both excluded symlink/junction directories MUST be recorded as unverifiable!
+            Assert.Equal(2, loadRes.ManifestCorruptOrConflictCount);
+            Assert.Contains(loadRes.UnverifiableItems, u => u.CompletionFilePath.EndsWith("cyclic_back_to_host", StringComparison.OrdinalIgnoreCase));
+            Assert.Contains(loadRes.UnverifiableItems, u => u.CompletionFilePath.EndsWith("escape_outside_link", StringComparison.OrdinalIgnoreCase));
+        }
+        finally
+        {
+            foreach (string lp in createdLinks)
+            {
+                try { if (Directory.Exists(lp)) Directory.Delete(lp, recursive: false); } catch { }
+            }
+            FtpTransferEngine.RecoveryPreservationDirectoryOverride = prevPres;
+        }
+    }
+
+    [Fact]
+    public async Task V2332_P2_02_SiteKeyLessWebDavAndS3ErrorRecords_StayUnscopedAndNeverLeakForeignPathsIntoScopedDiagnostics()
+    {
+        using var scope = UseIsolatedJournal(out string tempBase);
+        string presRoot = Path.Combine(tempBase, "pres_v2332_p202");
+        string? prevPres = FtpTransferEngine.RecoveryPreservationDirectoryOverride;
+        FtpTransferEngine.RecoveryPreservationDirectoryOverride = presRoot;
+        try
+        {
+            // 1) WebDAV: same host/account, DIFFERENT base paths ("/production" vs "/staging") -> IDENTICAL ResourceKey!
+            var davProd = new FtpConnectionInfo("dav.multi.jp", 443, "webuser", "p", EncryptionOption.WebDavHttps, WebDavBasePath: "/production");
+            var davStaging = new FtpConnectionInfo("dav.multi.jp", 443, "webuser", "p", EncryptionOption.WebDavHttps, WebDavBasePath: "/staging");
+            string davRk = FtpTransferEngine.BuildResourceKey(davProd);
+            Assert.Equal(davRk, FtpTransferEngine.BuildResourceKey(davStaging));
+
+            string davCorruptDir = Path.Combine(presRoot, "dav.multi.jp", "legacy_dav_prod_corrupt");
+            Directory.CreateDirectory(davCorruptDir);
+            string davCorruptMan = Path.Combine(davCorruptDir, "preservation_manifest.json");
+            File.WriteAllText(davCorruptMan, "{broken json", new UTF8Encoding(false));
+            var davLegacyNoSiteKey = new PreservationCompletionRecord(
+                2, "2026-12-21T03:10:00Z", "p-dav-prod", "u-dav-prod", "/production/secret_prod.php",
+                davCorruptMan, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                PreservationTransactionPhase.Completed, PreservationFinalOutcome.Completed, "legacy-dav-no-sitekey",
+                new List<string> { "/production/._ftpdx_prod.ftpdxold" },
+                ResourceKey: davRk, SiteKey: null);
+            File.WriteAllText(Path.Combine(davCorruptDir, "preservation_completion.json"), JsonSerializer.Serialize(davLegacyNoSiteKey, JournalTestJsonOpts), new UTF8Encoding(false));
+
+            var davStagingLoaded = FtpTransferEngine.LoadRetainedPreservationRecordsDetailed(davStaging);
+            Assert.Empty(davStagingLoaded.Records);
+            Assert.Equal(0, davStagingLoaded.ScopedUnverifiableCount);
+            Assert.Equal(1, davStagingLoaded.UnscopedUnverifiableCount);
+
+            await using var engine = new FtpTransferEngine();
+            string davStagingDiag = engine.BuildAiRecoveryDiagnosticReportForConnection(davStaging, Array.Empty<UploadJournalEntry>());
+            Assert.DoesNotContain("secret_prod.php", davStagingDiag);
+            Assert.DoesNotContain("/production/", davStagingDiag);
+            Assert.Contains("接続先未特定の検証不能履歴 1 件", davStagingDiag);
+
+            string davGlobalDiag = engine.BuildAiRecoveryDiagnosticReportForConnection(davStaging, Array.Empty<UploadJournalEntry>(), includeUnscopedUnverifiableDetails: true);
+            Assert.Contains("secret_prod.php", davGlobalDiag);
+
+            // 2) S3: same endpoint/credentials, DIFFERENT buckets ("bucket-alpha" vs "bucket-beta") -> IDENTICAL ResourceKey!
+            var s3Alpha = new FtpConnectionInfo("s3.ap-northeast-1.amazonaws.com", 443, "AKIA_SHARED", "s", EncryptionOption.AmazonS3, S3Bucket: "bucket-alpha", S3Region: "ap-northeast-1");
+            var s3Beta = new FtpConnectionInfo("s3.ap-northeast-1.amazonaws.com", 443, "AKIA_SHARED", "s", EncryptionOption.AmazonS3, S3Bucket: "bucket-beta", S3Region: "ap-northeast-1");
+            string s3Rk = FtpTransferEngine.BuildResourceKey(s3Alpha);
+            Assert.Equal(s3Rk, FtpTransferEngine.BuildResourceKey(s3Beta));
+
+            string s3LockedDir = Path.Combine(presRoot, "s3.ap-northeast-1.amazonaws.com", "legacy_s3_alpha_locked");
+            Directory.CreateDirectory(Path.Combine(s3LockedDir, "files"));
+            byte[] s3Bytes = Encoding.UTF8.GetBytes("{\"secret\":\"alpha\"}");
+            File.WriteAllBytes(Path.Combine(s3LockedDir, "files", "01_MAIN_alpha.json"), s3Bytes);
+            string s3Sha = Convert.ToHexString(SHA256.HashData(s3Bytes)).ToLowerInvariant();
+            var origS3 = new UploadJournalEntry
+            {
+                Id = "p-s3-alpha", ResourceKey = s3Rk, SiteKey = FtpTransferEngine.BuildSiteKey(s3Alpha),
+                Host = s3Alpha.Host, Port = 443, User = s3Alpha.User,
+                RemotePath = "/bucket-alpha/secret_alpha.json", OriginalSize = s3Bytes.Length, ExpectedNewSize = 100,
+                State = UploadJournalState.ManualReviewRequired
+            };
+            var (s3ManPath, s3ManSha) = WriteValidPreservationManifestV3(s3LockedDir, s3Rk, origS3, new List<PreservedCandidateRecord>
+            {
+                new("MAIN", "/bucket-alpha/secret_alpha.json", s3Bytes.Length, s3Sha, "files/01_MAIN_alpha.json")
+            });
+            var s3LegacyNoSiteKey = new PreservationCompletionRecord(
+                2, "2026-12-21T03:11:00Z", origS3.Id, "u-s3-alpha", "/bucket-alpha/secret_alpha.json",
+                s3ManPath, s3ManSha, PreservationTransactionPhase.Completed, PreservationFinalOutcome.Completed, "legacy-s3-no-sitekey",
+                new List<string> { "/bucket-alpha/._ftpdx_alpha.ftpdxold" },
+                ResourceKey: s3Rk, SiteKey: null);
+            File.WriteAllText(Path.Combine(s3LockedDir, "preservation_completion.json"), JsonSerializer.Serialize(s3LegacyNoSiteKey, JournalTestJsonOpts), new UTF8Encoding(false));
+
+            using var s3Lock = OperatingSystem.IsWindows()
+                ? new FileStream(s3ManPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None)
+                : null;
+            if (!OperatingSystem.IsWindows())
+            {
+                try { File.SetUnixFileMode(s3ManPath, UnixFileMode.None); } catch { }
+            }
+            try
+            {
+                var s3BetaLoaded = FtpTransferEngine.LoadRetainedPreservationRecordsDetailed(s3Beta);
+                Assert.Empty(s3BetaLoaded.Records);
+                Assert.Equal(0, s3BetaLoaded.ScopedUnverifiableCount);
+
+                string s3BetaDiag = engine.BuildAiRecoveryDiagnosticReportForConnection(s3Beta, Array.Empty<UploadJournalEntry>());
+                // Whether locked/denied (unscoped unverifiable) or readable as root (ExcludedDifferentConnection via verified manifest SiteKey),
+                // bucket-alpha's secret path MUST NEVER appear in bucket-beta's scoped diagnostic report!
+                Assert.DoesNotContain("secret_alpha.json", s3BetaDiag);
+                Assert.DoesNotContain("bucket-alpha", s3BetaDiag);
+
+                if (OperatingSystem.IsWindows())
+                {
+                    Assert.Equal(1, s3BetaLoaded.UnscopedUnverifiableCount);
+                    Assert.Equal(1, s3BetaLoaded.TransientIoErrorCount);
+                    string s3GlobalDiag = engine.BuildAiRecoveryDiagnosticReportForConnection(s3Beta, Array.Empty<UploadJournalEntry>(), includeUnscopedUnverifiableDetails: true);
+                    Assert.Contains("secret_alpha.json", s3GlobalDiag);
+                }
+                else if (s3BetaLoaded.AccessDeniedCount == 1)
+                {
+                    Assert.Equal(1, s3BetaLoaded.UnscopedUnverifiableCount);
+                    string s3GlobalDiag = engine.BuildAiRecoveryDiagnosticReportForConnection(s3Beta, Array.Empty<UploadJournalEntry>(), includeUnscopedUnverifiableDetails: true);
+                    Assert.Contains("secret_alpha.json", s3GlobalDiag);
+                }
+            }
+            finally
+            {
+                s3Lock?.Dispose();
+                if (!OperatingSystem.IsWindows() && File.Exists(s3ManPath))
+                {
+                    try { File.SetUnixFileMode(s3ManPath, UnixFileMode.UserRead | UnixFileMode.UserWrite); } catch { }
+                }
+            }
+        }
+        finally
+        {
+            FtpTransferEngine.RecoveryPreservationDirectoryOverride = prevPres;
+        }
+    }
+
     private static FtpTransferEngine.AutoRecoveryRemoteOps BuildMockOps(ConcurrentDictionary<string, long> fs) => new()
     {
         CheckExistsThreeStateAsync = (path, isInternal, ct) => Task.FromResult(fs.ContainsKey(path) ? RemoteFileExistence.Exists : RemoteFileExistence.NotFound),

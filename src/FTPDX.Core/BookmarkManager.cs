@@ -287,7 +287,7 @@ public static class BookmarkManager
             return false;
         if (!string.Equals((a.SftpPrivateKeyPath ?? "").Trim(), (b.SftpPrivateKeyPath ?? "").Trim(), StringComparison.Ordinal))
             return false;
-        if (!string.Equals((a.WebDavBasePath ?? "/").Trim(), (b.WebDavBasePath ?? "/").Trim(), StringComparison.Ordinal))
+        if (!string.Equals(WebDavRemoteStorageClient.NormalizeWebDavBasePath(a.WebDavBasePath), WebDavRemoteStorageClient.NormalizeWebDavBasePath(b.WebDavBasePath), StringComparison.Ordinal))
             return false;
         if (!string.Equals((a.S3Bucket ?? "").Trim(), (b.S3Bucket ?? "").Trim(), StringComparison.Ordinal))
             return false;
