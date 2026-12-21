@@ -11482,6 +11482,233 @@ public sealed class AutoRecovery2Tests
         }
     }
 
+    [Fact]
+    public void V2333_P2_01_ParentDirectorySymlinkAbovePreservationRoot_AndSymlinkedManifestPath_AreBlockedWhileRelocatedCopyWorks()
+    {
+        using var scope = UseIsolatedJournal(out string tempBase);
+        string? prevPres = FtpTransferEngine.RecoveryPreservationDirectoryOverride;
+        var createdDirLinks = new List<string>();
+        var createdFileLinks = new List<string>();
+
+        bool TryCreateDirLink(string linkPath, string targetPath)
+        {
+            try
+            {
+                Directory.CreateSymbolicLink(linkPath, targetPath);
+                createdDirLinks.Add(linkPath);
+                return true;
+            }
+            catch
+            {
+                if (!OperatingSystem.IsWindows()) return false;
+                try
+                {
+                    var psi = new System.Diagnostics.ProcessStartInfo("cmd.exe")
+                    {
+                        UseShellExecute = false,
+                        CreateNoWindow = true,
+                        RedirectStandardOutput = true,
+                        RedirectStandardError = true
+                    };
+                    psi.ArgumentList.Add("/c");
+                    psi.ArgumentList.Add("mklink");
+                    psi.ArgumentList.Add("/J");
+                    psi.ArgumentList.Add(linkPath);
+                    psi.ArgumentList.Add(targetPath);
+                    using var p = System.Diagnostics.Process.Start(psi);
+                    p?.WaitForExit(5000);
+                    if (p != null && p.ExitCode == 0 && Directory.Exists(linkPath))
+                    {
+                        createdDirLinks.Add(linkPath);
+                        return true;
+                    }
+                }
+                catch { }
+                return false;
+            }
+        }
+
+        try
+        {
+            var conn = new FtpConnectionInfo("parentlink.example.jp", 21, "deploy", "p", EncryptionOption.PlainFtp);
+            string rk = FtpTransferEngine.BuildResourceKey(conn);
+            string sk = FtpTransferEngine.BuildSiteKey(conn);
+
+            // 1) Ancestor folder above recovery_preserved is a symlink/junction (e.g. AppData/FTPDX -> real_appdata)
+            string realParent = Path.Combine(tempBase, "real_parent_appdata");
+            string realPresRoot = Path.Combine(realParent, "recovery_preserved");
+            string entryDir = Path.Combine(realPresRoot, "parentlink.example.jp", "entry_01");
+            Directory.CreateDirectory(Path.Combine(entryDir, "files"));
+            byte[] data = Encoding.UTF8.GetBytes("REAL_PRESERVED_CONTENT");
+            File.WriteAllBytes(Path.Combine(entryDir, "files", "01_MAIN_a.php"), data);
+            string sha = Convert.ToHexString(SHA256.HashData(data)).ToLowerInvariant();
+            var orig = new UploadJournalEntry
+            {
+                Id = "p-v2333-01", ResourceKey = rk, SiteKey = sk, Host = conn.Host, Port = 21, User = conn.User,
+                RemotePath = "/httpdocs/a.php", OriginalSize = data.Length, ExpectedNewSize = 100, State = UploadJournalState.ManualReviewRequired
+            };
+            var (realManPath, realManSha) = WriteValidPreservationManifestV3(entryDir, rk, orig, new List<PreservedCandidateRecord>
+            {
+                new("MAIN", "/httpdocs/a.php", data.Length, sha, "files/01_MAIN_a.php")
+            });
+            var comp = new PreservationCompletionRecord(
+                2, "2026-12-21T04:00:00Z", orig.Id, "u-v2333-01", "/httpdocs/a.php", realManPath, realManSha,
+                PreservationTransactionPhase.Completed, PreservationFinalOutcome.Completed, "ok",
+                new List<string> { "/httpdocs/._ftpdx_a.ftpdxold" }, ResourceKey: rk, SiteKey: sk);
+            File.WriteAllText(Path.Combine(entryDir, "preservation_completion.json"), JsonSerializer.Serialize(comp, JournalTestJsonOpts), new UTF8Encoding(false));
+
+            string symlinkedParent = Path.Combine(tempBase, "symlinked_ftpdx_parent");
+            Assert.True(TryCreateDirLink(symlinkedParent, realParent), "Failed to create parent symlink/junction for test.");
+            string presRootViaSymlinkParent = Path.Combine(symlinkedParent, "recovery_preserved");
+
+            FtpTransferEngine.RecoveryPreservationDirectoryOverride = presRootViaSymlinkParent;
+            var viaParentLinkRes = FtpTransferEngine.LoadRetainedPreservationRecordsDetailed(conn);
+            Assert.Empty(viaParentLinkRes.Records);
+            Assert.Equal(1, viaParentLinkRes.ManifestCorruptOrConflictCount);
+            Assert.Equal(1, viaParentLinkRes.ScopedUnverifiableCount);
+
+            // Real non-symlinked root loads cleanly (proves legitimate non-symlink relocation works!)
+            FtpTransferEngine.RecoveryPreservationDirectoryOverride = realPresRoot;
+            var directRealRes = FtpTransferEngine.LoadRetainedPreservationRecordsDetailed(conn);
+            Assert.Single(directRealRes.Records);
+            Assert.Empty(directRealRes.UnverifiableItems);
+
+            // 2) Normal completion record whose ManifestPath traverses a symlinked directory (or is a file symlink) MUST be rejected!
+            string cleanRoot2 = Path.Combine(tempBase, "clean_root_manifest_link");
+            string cleanEntry2 = Path.Combine(cleanRoot2, "parentlink.example.jp", "entry_02");
+            Directory.CreateDirectory(cleanEntry2);
+            // Reference the valid manifest via the symlinked parent directory!
+            string symlinkedManifestPath = Path.Combine(symlinkedParent, "recovery_preserved", "parentlink.example.jp", "entry_01", "preservation_manifest.json");
+            var compPointingToSymlinkedMan = new PreservationCompletionRecord(
+                2, "2026-12-21T04:05:00Z", orig.Id, "u-v2333-02", "/httpdocs/a.php", symlinkedManifestPath, realManSha,
+                PreservationTransactionPhase.Completed, PreservationFinalOutcome.Completed, "symlink-manifest-parent",
+                new List<string> { "/httpdocs/._ftpdx_a2.ftpdxold" }, ResourceKey: rk, SiteKey: sk);
+            File.WriteAllText(Path.Combine(cleanEntry2, "preservation_completion.json"), JsonSerializer.Serialize(compPointingToSymlinkedMan, JournalTestJsonOpts), new UTF8Encoding(false));
+
+            FtpTransferEngine.RecoveryPreservationDirectoryOverride = cleanRoot2;
+            var symlinkManRes = FtpTransferEngine.LoadRetainedPreservationRecordsDetailed(conn);
+            Assert.Empty(symlinkManRes.Records);
+            Assert.Equal(1, symlinkManRes.ManifestCorruptOrConflictCount);
+            Assert.False(FtpTransferEngine.VerifyFullCandidatePreservationManifestStrict(symlinkedManifestPath, realManSha, out _, out _));
+
+            // Also test direct file symlink when OS permissions allow creating file symlinks (Linux/macOS, Windows Developer Mode)
+            string directFileLink = Path.Combine(cleanEntry2, "linked_manifest.json");
+            bool createdDirectFileLink = false;
+            try
+            {
+                File.CreateSymbolicLink(directFileLink, realManPath);
+                createdFileLinks.Add(directFileLink);
+                createdDirectFileLink = true;
+            }
+            catch { }
+            if (createdDirectFileLink)
+            {
+                Assert.False(FtpTransferEngine.VerifyPreservationManifestMetadataOnlyWithStatusStrict(
+                    directFileLink, realManSha, out _, out var linkFailSt, out _));
+                Assert.Equal(PreservationVerificationStatus.ManifestCorrupt, linkFailSt);
+                Assert.False(FtpTransferEngine.VerifyFullCandidatePreservationManifestStrict(directFileLink, realManSha, out _, out _));
+            }
+        }
+        finally
+        {
+            foreach (string fl in createdFileLinks) { try { if (File.Exists(fl)) File.Delete(fl); } catch { } }
+            foreach (string dl in createdDirLinks) { try { if (Directory.Exists(dl)) Directory.Delete(dl, recursive: false); } catch { } }
+            FtpTransferEngine.RecoveryPreservationDirectoryOverride = prevPres;
+        }
+    }
+
+    [Fact]
+    public void V2333_P2_02_KeyFilterOverloadMatchesConnectionInfoBoundaryRules_ForSiteKeyLessWebDavAndS3LegacyRecords()
+    {
+        using var scope = UseIsolatedJournal(out string tempBase);
+        string presRoot = Path.Combine(tempBase, "pres_v2333_p202");
+        string? prevPres = FtpTransferEngine.RecoveryPreservationDirectoryOverride;
+        FtpTransferEngine.RecoveryPreservationDirectoryOverride = presRoot;
+        try
+        {
+            // 1) WebDAV legacy record WITHOUT SiteKey & missing manifest:
+            //    Key-filter overload (connInfo == null) MUST treat it identically to FtpConnectionInfo overload -> UnverifiableMissingScope (NOT Matched)!
+            var davProd = new FtpConnectionInfo("dav.keyapi.jp", 443, "webuser", "p", EncryptionOption.WebDavHttps, WebDavBasePath: "/production");
+            var davStaging = new FtpConnectionInfo("dav.keyapi.jp", 443, "webuser", "p", EncryptionOption.WebDavHttps, WebDavBasePath: "/staging");
+            string davRk = FtpTransferEngine.BuildResourceKey(davProd);
+            string davStagingSk = FtpTransferEngine.BuildSiteKey(davStaging);
+
+            string davDir = Path.Combine(presRoot, "dav.keyapi.jp", "legacy_dav_no_sitekey");
+            Directory.CreateDirectory(davDir);
+            var legacyDavRec = new PreservationCompletionRecord(
+                2, "2026-12-21T04:10:00Z", "p-dav-k1", "u-dav-k1", "/production/secret.php",
+                Path.Combine(davDir, "missing_manifest.json"), "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                PreservationTransactionPhase.Completed, PreservationFinalOutcome.Completed, "legacy-dav",
+                new List<string> { "/production/._ftpdx_k1.ftpdxold" },
+                ResourceKey: davRk, SiteKey: null);
+            File.WriteAllText(Path.Combine(davDir, "preservation_completion.json"), JsonSerializer.Serialize(legacyDavRec, JournalTestJsonOpts), new UTF8Encoding(false));
+
+            var davByConn = FtpTransferEngine.LoadRetainedPreservationRecordsDetailed(davStaging);
+            var davByKeys = FtpTransferEngine.LoadRetainedPreservationRecordsDetailed("dav.keyapi.jp", davRk, davStagingSk);
+            var davByResOnly = FtpTransferEngine.LoadRetainedPreservationRecordsDetailed("dav.keyapi.jp", davRk, null);
+
+            Assert.Empty(davByConn.Records);
+            Assert.Empty(davByKeys.Records);
+            Assert.Empty(davByResOnly.Records);
+            Assert.Equal(1, davByConn.MissingScopeCount);
+            Assert.Equal(1, davByKeys.MissingScopeCount);
+            Assert.Equal(1, davByResOnly.MissingScopeCount);
+            Assert.Equal(0, davByKeys.ScopedUnverifiableCount);
+
+            // 2) S3 legacy records WITHOUT SiteKey & missing manifest across bucket-alpha vs bucket-beta:
+            //    - Foreign bucket ("/bucket-alpha/...") queried with bucket-beta SiteKey -> ExcludedDifferentConnection (0 records, 0 unverifiable)
+            //    - Same-prefix path ("/bucket-beta/...") WITHOUT SiteKey AND WITHOUT verified manifest -> UnverifiableMissingScope (not blindly trusted!)
+            //    - ResourceKey-only query (no bucket in siteKeyFilter) -> UnverifiableMissingScope (0 records)
+            var s3Alpha = new FtpConnectionInfo("s3.ap-northeast-1.amazonaws.com", 443, "AKIA_KEYAPI", "s", EncryptionOption.AmazonS3, S3Bucket: "bucket-alpha", S3Region: "ap-northeast-1");
+            var s3Beta = new FtpConnectionInfo("s3.ap-northeast-1.amazonaws.com", 443, "AKIA_KEYAPI", "s", EncryptionOption.AmazonS3, S3Bucket: "bucket-beta", S3Region: "ap-northeast-1");
+            string s3Rk = FtpTransferEngine.BuildResourceKey(s3Alpha);
+            string s3BetaSk = FtpTransferEngine.BuildSiteKey(s3Beta);
+
+            string s3DirA = Path.Combine(presRoot, "s3.ap-northeast-1.amazonaws.com", "legacy_s3_alpha");
+            Directory.CreateDirectory(s3DirA);
+            var recS3Alpha = new PreservationCompletionRecord(
+                2, "2026-12-21T04:11:00Z", "p-s3-a", "u-s3-a", "/bucket-alpha/secret_a.json",
+                Path.Combine(s3DirA, "missing_manifest.json"), "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                PreservationTransactionPhase.Completed, PreservationFinalOutcome.Completed, "legacy-s3-a",
+                new List<string> { "/bucket-alpha/._ftpdx_a.ftpdxold" },
+                ResourceKey: s3Rk, SiteKey: null);
+            File.WriteAllText(Path.Combine(s3DirA, "preservation_completion.json"), JsonSerializer.Serialize(recS3Alpha, JournalTestJsonOpts), new UTF8Encoding(false));
+
+            string s3DirB = Path.Combine(presRoot, "s3.ap-northeast-1.amazonaws.com", "legacy_s3_beta_unverified");
+            Directory.CreateDirectory(s3DirB);
+            var recS3BetaUnver = new PreservationCompletionRecord(
+                2, "2026-12-21T04:12:00Z", "p-s3-b", "u-s3-b", "/bucket-beta/unverified_b.json",
+                Path.Combine(s3DirB, "missing_manifest.json"), "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+                PreservationTransactionPhase.Completed, PreservationFinalOutcome.Completed, "legacy-s3-b",
+                new List<string> { "/bucket-beta/._ftpdx_b.ftpdxold" },
+                ResourceKey: s3Rk, SiteKey: null);
+            File.WriteAllText(Path.Combine(s3DirB, "preservation_completion.json"), JsonSerializer.Serialize(recS3BetaUnver, JournalTestJsonOpts), new UTF8Encoding(false));
+
+            var s3ByConn = FtpTransferEngine.LoadRetainedPreservationRecordsDetailed(s3Beta);
+            var s3ByKeys = FtpTransferEngine.LoadRetainedPreservationRecordsDetailed(s3Beta.Host, s3Rk, s3BetaSk);
+            var s3ByResOnly = FtpTransferEngine.LoadRetainedPreservationRecordsDetailed(s3Beta.Host, s3Rk, null);
+
+            Assert.Empty(s3ByConn.Records);
+            Assert.Empty(s3ByKeys.Records);
+            Assert.Empty(s3ByResOnly.Records);
+            // Alpha was cleanly excluded (different bucket prefix); Beta unverified (missing SiteKey + missing manifest) was classified as MissingScope!
+            Assert.Equal(1, s3ByConn.MissingScopeCount);
+            Assert.Equal(1, s3ByKeys.MissingScopeCount);
+            Assert.DoesNotContain(s3ByKeys.UnverifiableItems, u => u.RemotePath.Contains("bucket-alpha"));
+            Assert.Equal(2, s3ByResOnly.MissingScopeCount);
+
+            // Unscoped global query still discovers all records without deleting or hiding history
+            var globalAll = FtpTransferEngine.LoadRetainedPreservationRecordsDetailed();
+            Assert.Contains(globalAll.Records, r => r.PriorPreservedEntryId == "p-dav-k1");
+            Assert.Contains(globalAll.Records, r => r.PriorPreservedEntryId == "p-s3-a");
+            Assert.Contains(globalAll.Records, r => r.PriorPreservedEntryId == "p-s3-b");
+        }
+        finally
+        {
+            FtpTransferEngine.RecoveryPreservationDirectoryOverride = prevPres;
+        }
+    }
+
     private static FtpTransferEngine.AutoRecoveryRemoteOps BuildMockOps(ConcurrentDictionary<string, long> fs) => new()
     {
         CheckExistsThreeStateAsync = (path, isInternal, ct) => Task.FromResult(fs.ContainsKey(path) ? RemoteFileExistence.Exists : RemoteFileExistence.NotFound),

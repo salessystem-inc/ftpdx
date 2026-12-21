@@ -1,3 +1,10 @@
+## [2.3.33] - 2026-12-21
+
+### Targeted Preservation History Maintenance Fixes (Both v2.3.32 P2 Findings Resolved; Schema 13 & Manifest Schema 3 Preserved)
+- **P2-01 (Validate Ancestor Hierarchy Above Preservation Root & `ManifestPath` Against Symlinks/Junctions)**: Added `ValidatePreservationPathNoReparsePointStrict()` built on existing `ValidateNoReparsePointFromRoot()` and `LinkTarget`, integrating it into both `LoadRetainedPreservationRecordsInternalDetailed()` (covering ancestors above `recovery_preserved`) and `VerifyPreservationManifestCore()` (covering `ManifestPath` and its ancestors) while continuing to permit allowed OS system symlinks and non-symlinked relocated directories.
+- **P2-02 (Unified WebDAV/S3 Storage-Boundary Rules for Key-Filter History API)**: Updated `EvaluateConnectionScopeDetailed()` to use `TargetRequiresSiteKeyForStorageBoundary()` and `TryExtractS3BucketFromSiteKey()` regardless of whether `FtpConnectionInfo` or raw `(hostFilter, resourceKeyFilter, siteKeyFilter)` was passed, treating SiteKey-less WebDAV records and unverified SiteKey-less S3 records as `UnverifiableMissingScope` while keeping disconnected/global diagnostics intact.
+- **Added Regression Tests (113 tests in `AutoRecovery2Tests.cs`)**: Added 2 tests covering symlinked/junctioned preservation root parent hierarchies, symlinked `ManifestPath` targets, legitimate relocated roots, and key-filter API parity for SiteKey-less WebDAV and S3 legacy records.
+
 ## [2.3.32] - 2026-12-21
 
 ### WebDAV Trailing-Whitespace Preservation, Preservation BFS Link/Cycle Protection & SiteKey-Less WebDAV/S3 Error Isolation (All 3 v2.3.31 Findings Resolved; Schema 13 & Manifest Schema 3 Preserved)

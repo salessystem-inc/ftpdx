@@ -1,3 +1,10 @@
+## [2.3.33] - 2026-12-21
+
+### 保全履歴取得の限定保守修正（v2.3.32 レビュー P2 全2件の完全修正・Schema 13 / マニフェスト Schema 3 維持）
+- **P2-01（保全ルート親階層および `ManifestPath` 参照先のリンク検証追加）**: 既存の `ValidateNoReparsePointFromRoot()` および `LinkTarget` 判定を用いた `ValidatePreservationPathNoReparsePointStrict()` を新設し、`LoadRetainedPreservationRecordsInternalDetailed()`（保全ルートより上位の親階層を含む全祖先チェック）および `VerifyPreservationManifestCore()`（マニフェスト参照先とその全親階層チェック）へ統合。macOS の許可済み OS システムリンク（`/var`・`/tmp`・`/etc`）や正当な非リンク移設フォルダの動作を維持しつつ、親階層リンクやリンクされたマニフェスト参照を安全に遮断。
+- **P2-02（キー直接指定の履歴取得 API における WebDAV / S3 ストレージ境界判定統一）**: `EvaluateConnectionScopeDetailed()` のストレージ境界チェックを `connInfo != null` 限定から `TargetRequiresSiteKeyForStorageBoundary()`＋`TryExtractS3BucketFromSiteKey()` へ統一し、`LoadRetainedPreservationRecordsDetailed(hostFilter, resourceKeyFilter, siteKeyFilter)` 経由でも `FtpConnectionInfo` 経由と同一の判定を実施。`SiteKey` および検証済みマニフェスト双方を欠く WebDAV / S3 旧履歴は未特定（`UnverifiableMissingScope`）として別接続先詳細への混入を防止（未接続・明示全体診断は維持）。
+- **回帰テスト追加（`AutoRecovery2Tests.cs` 計 113 件）**: 保全ルート親階層のシンボリックリンク／ジャンクション遮断＆正当な実フォルダ読込＆リンク経由マニフェスト拒否、およびキー直接指定 API（`hostFilter` / `resourceKeyFilter` / `siteKeyFilter`）での `SiteKey` 未記録 WebDAV・S3 旧履歴分離の 2 件を追加。
+
 ## [2.3.32] - 2026-12-21
 
 ### WebDAV 末尾空白ベースパス保全・保全フォルダ走査リンク防御・WebDAV/S3 異常履歴分離（v2.3.31 レビュー全3件の完全修正・Schema 13 / マニフェスト Schema 3 維持）

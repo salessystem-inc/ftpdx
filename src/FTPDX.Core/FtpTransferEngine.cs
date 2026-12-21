@@ -10517,6 +10517,82 @@ public class FtpTransferEngine : IAsyncDisposable
             out failureStatus,
             out failureReason);
 
+    /// <summary>
+    /// v2.3.33 (P2-01): 保全ルート・マニフェスト・保全ファイルについて、ファイルシステムルートからの全親階層および
+    /// 対象自身のシンボリックリンク／ジャンクションを既存の ValidateNoReparsePointFromRoot と LinkTarget で検証する。
+    /// OS 標準の許可済みシステムリンク (macOS の /var -> /private/var 等) はそのまま許容し、
+    /// 通常の不在パスでは false にせず呼び出し側の FileStream オープンで ManifestMissing を判定させる。
+    /// </summary>
+    private static bool ValidatePreservationPathNoReparsePointStrict(
+        string targetPath,
+        out PreservationVerificationStatus failureStatus,
+        out string failureReason)
+    {
+        failureStatus = PreservationVerificationStatus.MetadataVerified;
+        failureReason = "";
+        string fullTarget;
+        try
+        {
+            fullTarget = NormalizeDirectoryPathPreservingRoot(targetPath);
+        }
+        catch (Exception ex)
+        {
+            failureStatus = PreservationVerificationStatus.ManifestCorrupt;
+            failureReason = $"保全パスが不正です: {ex.Message}";
+            return false;
+        }
+
+        try
+        {
+            ValidateNoReparsePointFromRoot(fullTarget);
+            // ValidateNoReparsePointFromRoot はリンク先不在のダングリングリンクで break する場合があるため、
+            // 対象自身の LinkTarget も直接確認してダングリングシンボリックリンクも確実に遮断する。
+            string? leafLinkTarget = null;
+            try { leafLinkTarget = new FileInfo(fullTarget).LinkTarget; } catch { }
+            if (string.IsNullOrEmpty(leafLinkTarget))
+            {
+                try { leafLinkTarget = new DirectoryInfo(fullTarget).LinkTarget; } catch { }
+            }
+            if (!string.IsNullOrEmpty(leafLinkTarget) && !PlatformServices.PathService.IsAllowedOsSystemSymlink(fullTarget))
+            {
+                failureStatus = PreservationVerificationStatus.ManifestCorrupt;
+                failureReason = $"シンボリックリンク／ジャンクション経由の参照をブロックしました: {fullTarget}";
+                return false;
+            }
+            return true;
+        }
+        catch (InvalidOperationException ex)
+        {
+            failureStatus = PreservationVerificationStatus.ManifestCorrupt;
+            failureReason = ex.Message;
+            return false;
+        }
+        catch (IOException ex) when (ex.InnerException is UnauthorizedAccessException or System.Security.SecurityException)
+        {
+            failureStatus = PreservationVerificationStatus.AccessDenied;
+            failureReason = $"保全パスの親階層属性確認へのアクセスが拒否されました: {ex.Message}";
+            return false;
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or System.Security.SecurityException)
+        {
+            failureStatus = PreservationVerificationStatus.AccessDenied;
+            failureReason = $"保全パス属性確認へのアクセスが拒否されました: {ex.Message}";
+            return false;
+        }
+        catch (IOException ex)
+        {
+            failureStatus = PreservationVerificationStatus.TransientIoError;
+            failureReason = $"保全パス属性確認中に一時I/O障害が発生しました: {ex.Message}";
+            return false;
+        }
+        catch (Exception ex)
+        {
+            failureStatus = PreservationVerificationStatus.ManifestCorrupt;
+            failureReason = $"保全パス検証エラー: {ex.Message}";
+            return false;
+        }
+    }
+
     private static bool VerifyPreservationManifestCore(
         string manifestPath,
         string? expectedManifestSha256,
@@ -10532,6 +10608,12 @@ public class FtpTransferEngine : IAsyncDisposable
         {
             failureStatus = PreservationVerificationStatus.ManifestMissing;
             failureReason = "保全マニフェストのパスが未指定です。";
+            return false;
+        }
+
+        // v2.3.33 (P2-01): マニフェスト参照先およびその親階層にシンボリックリンク／ジャンクションがないか事前に検証する。
+        if (!ValidatePreservationPathNoReparsePointStrict(manifestPath, out failureStatus, out failureReason))
+        {
             return false;
         }
 
@@ -13430,6 +13512,25 @@ public class FtpTransferEngine : IAsyncDisposable
            effectiveTargetRes.StartsWith("webdav:", StringComparison.Ordinal) ||
            effectiveTargetRes.StartsWith("s3:", StringComparison.Ordinal);
 
+    private static bool TryExtractS3BucketFromSiteKey(string? siteKey, out string bucket)
+    {
+        bucket = "";
+        if (string.IsNullOrWhiteSpace(siteKey) || !siteKey.StartsWith("s3:", StringComparison.Ordinal))
+            return false;
+        int bkMarker = siteKey.IndexOf("|bk:", StringComparison.Ordinal);
+        if (bkMarker < 0) return false;
+        int lenStart = bkMarker + 4;
+        int colonIdx = siteKey.IndexOf(':', lenStart);
+        if (colonIdx <= lenStart || !int.TryParse(siteKey[lenStart..colonIdx], out int bkLen) || bkLen <= 0)
+            return false;
+        int valStart = colonIdx + 1;
+        if (valStart + bkLen > siteKey.Length) return false;
+        string parsed = siteKey.Substring(valStart, bkLen).Trim().Trim('/');
+        if (string.IsNullOrEmpty(parsed)) return false;
+        bucket = parsed;
+        return true;
+    }
+
     private static bool DoesScopeClearlyBelongToOtherConnection(
         string recResRaw,
         string recSite,
@@ -13705,20 +13806,46 @@ public class FtpTransferEngine : IAsyncDisposable
             }
         }
 
-        // 3) 旧履歴で SiteKey 未記録の場合のストレージ境界チェック
-        if (connInfo != null)
+        // 3) v2.3.33 (P2-02): SiteKey 未記録または未指定の WebDAV / S3 履歴に対する統一ストレージ境界チェック
+        //    （FtpConnectionInfo 経由・hostFilter/resourceKeyFilter/siteKeyFilter 直接指定の双方で同一規則を適用）
+        if (TargetRequiresSiteKeyForStorageBoundary(connInfo, effectiveTargetRes, effectiveTargetSite))
         {
-            if (connInfo.Encryption.IsWebDav())
+            bool isWebDavTarget = (connInfo != null && connInfo.Encryption.IsWebDav()) ||
+                                  effectiveTargetSite.StartsWith("webdav:", StringComparison.Ordinal) ||
+                                  effectiveTargetRes.StartsWith("webdav:", StringComparison.Ordinal);
+            if (isWebDavTarget)
             {
-                return (CompletionScopeEvaluationKind.UnverifiableMissingScope, manStatus, "SiteKey 未記録の WebDAV 旧履歴は入れ子ベースパス誤混入防止のため除外しました。", false);
+                return (CompletionScopeEvaluationKind.UnverifiableMissingScope, manStatus, "SiteKey 未確定の WebDAV 旧履歴はベースパス境界を確定できないため未特定として除外しました。", false);
             }
-            if (connInfo.Encryption.IsS3() && !string.IsNullOrWhiteSpace(connInfo.S3Bucket))
+
+            // S3: connInfo または effectiveTargetSite ("...|bk:<len>:<bucket>|<enc>") から対象バケットを抽出して厳密照合
+            string targetS3Bucket = "";
+            if (connInfo != null && !string.IsNullOrWhiteSpace(connInfo.S3Bucket))
             {
-                if (string.IsNullOrWhiteSpace(rec.RemotePath))
-                    return (CompletionScopeEvaluationKind.ExcludedDifferentConnection, manStatus, "", false);
-                string bucketPrefix = "/" + connInfo.S3Bucket.Trim().Trim('/') + "/";
-                if (!rec.RemotePath.StartsWith(bucketPrefix, StringComparison.Ordinal))
-                    return (CompletionScopeEvaluationKind.ExcludedDifferentConnection, manStatus, "", false);
+                targetS3Bucket = connInfo.S3Bucket.Trim().Trim('/');
+            }
+            else if (TryExtractS3BucketFromSiteKey(effectiveTargetSite, out string extractedBucket))
+            {
+                targetS3Bucket = extractedBucket;
+            }
+
+            if (string.IsNullOrWhiteSpace(targetS3Bucket))
+            {
+                return (CompletionScopeEvaluationKind.UnverifiableMissingScope, manStatus, "SiteKey・対象バケット未指定の S3 旧履歴はバケット境界を確定できないため未特定として除外しました。", false);
+            }
+            if (string.IsNullOrWhiteSpace(rec.RemotePath))
+            {
+                return (CompletionScopeEvaluationKind.UnverifiableMissingScope, manStatus, "対象パス未記録の S3 旧履歴はバケット境界を確定できないため未特定として除外しました。", false);
+            }
+            string bucketPrefix = "/" + targetS3Bucket + "/";
+            if (!rec.RemotePath.StartsWith(bucketPrefix, StringComparison.Ordinal))
+            {
+                return (CompletionScopeEvaluationKind.ExcludedDifferentConnection, manStatus, "", false);
+            }
+            // SiteKey も検証済みマニフェストも存在しない場合はバケット境界を検証できないため未特定扱いとする
+            if (manStatus != PreservationVerificationStatus.MetadataVerified)
+            {
+                return (CompletionScopeEvaluationKind.UnverifiableMissingScope, manStatus, "SiteKey および検証済みマニフェスト双方が欠落した S3 旧履歴はバケット境界を確定できないため未特定として除外しました。", false);
             }
         }
 
@@ -13791,14 +13918,20 @@ public class FtpTransferEngine : IAsyncDisposable
                     IsScopeConfirmedForConnection: true));
                 return new RetainedPreservationLoadResult(results, unverifiable);
             }
-            bool rootIsReparse = ((rootAttrs & FileAttributes.ReparsePoint) != 0 || new DirectoryInfo(fullPresRoot).LinkTarget != null) &&
-                                 !PlatformServices.PathService.IsAllowedOsSystemSymlink(fullPresRoot);
-            if (rootIsReparse)
+            // v2.3.33 (P2-01): 保全ルート自身だけでなく、ルートより上位の親階層 (例: AppData\FTPDX) も含めて
+            // 既存の ValidateNoReparsePointFromRoot でシンボリックリンク／ジャンクションを検証する。
+            if (!ValidatePreservationPathNoReparsePointStrict(fullPresRoot, out var rootLinkStatus, out string rootLinkReason))
             {
+                var rootLinkKind = rootLinkStatus switch
+                {
+                    PreservationVerificationStatus.AccessDenied => CompletionScopeEvaluationKind.UnverifiableAccessDenied,
+                    PreservationVerificationStatus.TransientIoError => CompletionScopeEvaluationKind.UnverifiableTransientIoError,
+                    _ => CompletionScopeEvaluationKind.UnverifiableManifestCorruptOrConflict
+                };
                 unverifiable.Add(new UnverifiablePreservationHistoryItem(
-                    fullPresRoot, "", "", CompletionScopeEvaluationKind.UnverifiableManifestCorruptOrConflict,
-                    PreservationVerificationStatus.ManifestCorrupt,
-                    "保全ルートフォルダがシンボリックリンク／ジャンクションのため安全のため走査をブロックしました。",
+                    fullPresRoot, "", "", rootLinkKind,
+                    rootLinkStatus,
+                    $"保全ルートまたは親階層のリンク検証により安全のため走査をブロックしました: {rootLinkReason}",
                     IsScopeConfirmedForConnection: true));
                 return new RetainedPreservationLoadResult(results, unverifiable);
             }
