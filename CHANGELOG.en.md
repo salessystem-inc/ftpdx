@@ -1,3 +1,11 @@
+## [2.4.6] - 2026-12-22
+
+### Build Fix (CS0103 `try`/`finally` Variable Scoping & `disposeClientAsync` Quarantine Guard Placement)
+- **`src/FTPDX.Core/FtpTransferEngine.cs`**:
+  - Hoisted `batchOptCtx`, `batchAc2Cache`, `batchPreparedAc2Cache`, and `batchRetryAc2Cache` before the outer `try` blocks in `UploadPathsAsync()`, `ExecutePreparedJobsAsync()`, and `RetryFailedItemsAsync()` so their `finally` blocks can safely remove them.
+  - Restored `disposeClientAsync: (c, _) => c.DisposeAsync()` in `BackupExistingRemoteFilesBeforeUploadAsync()` and placed the `autoCommand2Ctx.IsClientQuarantined(c)` guard on `disposeClientAsync` inside `ExecuteJobsAsync()` where `autoCommand2Ctx` is in scope.
+  - Journal Schema 13, Manifest Schema 3, and all v2.4.4/v2.4.5 features and tests remain unchanged.
+
 ## [2.4.5] - 2026-12-22
 
 ### Build Fix (CS0051 Accessibility Alignment in `AutoCommand2SessionContext`)

@@ -18985,14 +18985,14 @@ public class FtpTransferEngine : IAsyncDisposable
         // v1.9.0: 事前スキャンで確立した正常 FTP 接続を事前バックアップ・事前フォルダ作成・ワーカープールまで完全再利用する
         var reusableUploadClients = new ConcurrentQueue<IRemoteStorageClient>();
         bool handedOffReusableUploadClients = false;
+        UploadBatchOptimizationContext? batchOptCtx = null;
+        BoundedSmartMetadataCache? batchAc2Cache = EnableAutoCommand2 ? new BoundedSmartMetadataCache() : null;
         try
         {
         if (connInfoSnapshot.Encryption.IsFtpFamily())
         {
             await _idleFtpPool.DrainMatchingIntoAsync(siteKey, sessionId, reusableUploadClients, maxTake: 4);
         }
-        UploadBatchOptimizationContext? batchOptCtx = null;
-        BoundedSmartMetadataCache? batchAc2Cache = EnableAutoCommand2 ? new BoundedSmartMetadataCache() : null;
         var priorWireObsUp = new ConcurrentQueue<WireCommandObservation>();
         if (batchAc2Cache != null) _activeBatchMetadataCaches.TryAdd(batchAc2Cache, 0);
         var preScanSw = Stopwatch.StartNew();
@@ -19104,14 +19104,14 @@ public class FtpTransferEngine : IAsyncDisposable
         var uploadJobsForOpt = list.Where(j => j.IsUpload).ToList();
         var reusablePreparedClients = new ConcurrentQueue<IRemoteStorageClient>();
         bool handedOffPreparedClients = false;
+        UploadBatchOptimizationContext? batchOptCtx = null;
+        BoundedSmartMetadataCache? batchPreparedAc2Cache = EnableAutoCommand2 ? new BoundedSmartMetadataCache() : null;
         try
         {
         if (connInfoSnapshot.Encryption.IsFtpFamily())
         {
             await _idleFtpPool.DrainMatchingIntoAsync(BuildSiteKey(connInfoSnapshot), _activeSessionId, reusablePreparedClients, maxTake: 4);
         }
-        UploadBatchOptimizationContext? batchOptCtx = null;
-        BoundedSmartMetadataCache? batchPreparedAc2Cache = EnableAutoCommand2 ? new BoundedSmartMetadataCache() : null;
         var priorWireObsPrep = new ConcurrentQueue<WireCommandObservation>();
         if (batchPreparedAc2Cache != null) _activeBatchMetadataCaches.TryAdd(batchPreparedAc2Cache, 0);
         var preScanSw = Stopwatch.StartNew();
@@ -19520,14 +19520,14 @@ public class FtpTransferEngine : IAsyncDisposable
         var priorPhases = new Dictionary<TransferPhaseKind, TimeSpan>();
         var reusableRetryClients = new ConcurrentQueue<IRemoteStorageClient>();
         bool handedOffRetryClients = false;
+        UploadBatchOptimizationContext? batchOptCtx = null;
+        BoundedSmartMetadataCache? batchRetryAc2Cache = EnableAutoCommand2 ? new BoundedSmartMetadataCache() : null;
         try
         {
         if (connInfoSnapshot.Encryption.IsFtpFamily())
         {
             await _idleFtpPool.DrainMatchingIntoAsync(activeSiteKey, _activeSessionId, reusableRetryClients, maxTake: 4);
         }
-        UploadBatchOptimizationContext? batchOptCtx = null;
-        BoundedSmartMetadataCache? batchRetryAc2Cache = EnableAutoCommand2 ? new BoundedSmartMetadataCache() : null;
         var priorWireObsRet = new ConcurrentQueue<WireCommandObservation>();
         if (batchRetryAc2Cache != null) _activeBatchMetadataCaches.TryAdd(batchRetryAc2Cache, 0);
         var preScanSw = Stopwatch.StartNew();
@@ -21809,7 +21809,7 @@ public class FtpTransferEngine : IAsyncDisposable
                 tryBeginWebDavCompressedRequest: () => connInfoSnapshot.Encryption.IsWebDav() && backupCompTracker.TryBeginWebDavCompressedRequest(),
                 onEndWebDavCompressedRequest: () => backupCompTracker.EndWebDavCompressedRequest());
             },
-            disposeClientAsync: (c, _) => autoCommand2Ctx.IsClientQuarantined(c) ? ValueTask.CompletedTask : c.DisposeAsync(),
+            disposeClientAsync: (c, _) => c.DisposeAsync(),
             processJobAsync: async (workerIdx, clientSlot, target, tok) =>
             {
                 bool didBackup = false;
@@ -27566,7 +27566,7 @@ public class FtpTransferEngine : IAsyncDisposable
                 }
                 return res;
             },
-            disposeClientAsync: (c, _) => c.DisposeAsync(),
+            disposeClientAsync: (c, _) => autoCommand2Ctx.IsClientQuarantined(c) ? ValueTask.CompletedTask : c.DisposeAsync(),
             processJobAsync: async (workerIdx, clientSlot, item, tok) =>
             {
                     boundedPipelineQueue?.NotifyExternalItemDequeued();

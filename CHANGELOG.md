@@ -1,3 +1,11 @@
+## [2.4.6] - 2026-12-22
+
+### ビルド修正（CS0103 バッチキャッシュ変数の `try`/`finally` スコープ修正・`disposeClientAsync` 隔離ガード配置修正）
+- **`src/FTPDX.Core/FtpTransferEngine.cs`**:
+  - `UploadPathsAsync()`・`ExecutePreparedJobsAsync()`・`RetryFailedItemsAsync()` の 3 箇所で、`batchOptCtx` および `batchAc2Cache` / `batchPreparedAc2Cache` / `batchRetryAc2Cache` の宣言を `try` ブロック外（`finally` から参照可能なスコープ）へ引き上げ。
+  - `BackupExistingRemoteFilesBeforeUploadAsync()` 内の `disposeClientAsync` に誤配置されていた `autoCommand2Ctx.IsClientQuarantined(c)` ガードを元の `c.DisposeAsync()` へ戻し、本来の `ExecuteJobsAsync()` 内の `disposeClientAsync` へ正しく配置。
+  - ジャーナル Schema 13・マニフェスト Schema 3・v2.4.4/v2.4.5 の機能およびテスト内容は維持。
+
 ## [2.4.5] - 2026-12-22
 
 ### ビルド修正（CS0051 `AutoCommand2SessionContext` のアクセス可能性整合）

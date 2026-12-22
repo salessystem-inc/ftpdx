@@ -1,4 +1,4 @@
-# FTPDX v2.4.5 Auto-Command 2.0 Architecture & Design
+# FTPDX v2.4.6 Auto-Command 2.0 Architecture & Design
 
 ## 1. Overview & Objective
 **Auto-Command 2.0** reduces unnecessary protocol commands and network round-trips (RTTs) without weakening any Auto-Recovery 2.1 safety guarantee (Journal Schema 13, Preservation Manifest Schema 3, safe two-stage swap, pre-overwrite auto-backup, and mis-upload protection). It is enabled by default (`EnableAutoCommand2 = true`) and can be toggled OFF to revert cleanly to the v2.3 command path.
@@ -15,7 +15,7 @@
 
 ## 3. Command Reduction vs. Mandatory Safety Matrix
 
-| Phase | Legacy v2.3 | v2.4.5 Auto-Command 2.0 ON | Rationale |
+| Phase | Legacy v2.3 | v2.4.6 Auto-Command 2.0 ON | Rationale |
 | :--- | :--- | :--- | :--- |
 | Pre-upload check (`AlwaysOverwrite`) | Per-file `EXIST` + `SIZE` | Smart Metadata Cache hit (**0 RTT**) | Reuses structured PreScan listing; falls back on case collisions or uncertain dot-file visibility |
 | Pre-overwrite backup verify | `EXIST` + `SIZE` + `MDTM` (**3 RTT**) | Single atomic probe (**1 RTT**) | One `MLST`/`LSTAT`/`PROPFIND`/`HEAD` fetches existence, type, size, and mtime |
@@ -36,7 +36,7 @@
 | **WebDAV** | 1-RTT `PROPFIND Depth:0`, basePath-isolated Smart Cache | Single-Flight parent listing + Smart Cache | `PropfindSingleDetailedAsync` |
 | **Amazon S3** | 1-RTT `S3_HEAD`, bucket-isolated Smart Cache | Bucket-isolated Smart Cache + live fallback | `HeadObjectAsync` |
 
-## 5. v2.4.5 Safety Hardening & Telemetry Accuracy Updates
+## 5. v2.4.6 Safety Hardening & Telemetry Accuracy Updates
 - **P1-01 (Fresh Pre-Staging Atomic Probe)**: Eliminated stale PreSwap probe reuse before `MAIN -> OLD` staging; performs a fresh 1-RTT `ProbeMainMetadataAtomicAsync()` immediately before staging to catch mid-flight directory replacements or size changes.
 - **P1-02 (Live Final Download Skip Verification)**: Download final skip verification never trusts cached sizes; always executes a fresh live 1-RTT probe (or verified fallback).
 - **P2-01 (Windows OFF Setting Persistence)**: Fixed `MainForm.cs` startup initialization via shared `ApplyTransferSettings(_settings)`, removed stray assignment from `_chkAutoPipeline`, and persisted `EnableAutoCommand2` in `SaveCurrentSettings()`.
@@ -44,12 +44,12 @@
 - **P2-03 (RFC 3659 MLST `modify` Parsing)**: Parses UTC timestamps with optional fractional seconds in `ParseRawMlstReply()`, eliminating redundant `MDTM` commands when MLST already returns `modify`.
 - **P2-04 (Wired Adaptive Command Policy)**: Probes actual server structured-listing capability, honors `PreferDirectoryListingPreScan` before PreScan, and wires `DirectoryEnsureCoalescer`.
 - **P2-05 (Exact Wire Telemetry)**: Separates `SentCount`, `ReplyCount`, `FinalReplyCount`, initial vs. completion latency, per-batch cache deltas, and zero AC2 attribution when OFF.
-- **P2-06 (Configurable WAN Benchmark Engine)**: `benchmarks/run_ftpdx_v245_benchmark.ps1`/`.sh` drive the real loopback WAN benchmark engine with configurable RTTs (`0..200ms`), file counts, iterations, real transfer wall time, measured RTT, wire command counts, SHA-256 verification, and raw CSV/JSON export.
+- **P2-06 (Configurable WAN Benchmark Engine)**: `benchmarks/run_ftpdx_v246_benchmark.ps1`/`.sh` drive the real loopback WAN benchmark engine with configurable RTTs (`0..200ms`), file counts, iterations, real transfer wall time, measured RTT, wire command counts, SHA-256 verification, and raw CSV/JSON export.
 
-## 6. v2.4.5 Stabilization, Telemetry Accuracy & Recursion Fix
+## 6. v2.4.6 Stabilization, Telemetry Accuracy & Recursion Fix
 - **Additional Critical Fix (`RemoteStorageClients.cs`)**: Fixed infinite self-recursion in `EmitNonFtpProbeObservation()` across `SftpRemoteStorageClient`, `WebDavRemoteStorageClient`, and `S3RemoteStorageClient`.
 - **P2-01 (Quarantine Abandoned Single-Flight Clients & Freshness Check)**: Added `onLeaderAbandonedWhileRunning` + `QuarantineClientUntilCompleted()` (async completion-gated disposal; blocks pool return and premature disposal) and enforced `isStillFresh` checks on `DirectoryEnsureCoalescer`.
 - **P2-02 (Bounded Single-Directory & Mutation-Version Caps + Active Batch Invalidation)**: Rejected single directories exceeding `_maxTotalEntries`, capped `_dirMutationVersions` (default `16,384` with `_versionEvictionEpoch`), captured PreScan tokens before probing, and tracked active batch caches for manual/recovery invalidation.
 - **P2-03 (Adaptive Policy Wiring)**: Uses pre-observed RTT and prior failure rate before PreScan, removes unused `EnableDownloadMetadataCaching`, and reports `ActualStrategyExecuted` / `ActualPreScanExecuted`.
 - **P2-04 (Phase & Synthetic Status Accuracy)**: Added `IsSyntheticStatusCode` and `Phase` (`PreScan`/`Backup`/`Transfer`) to `WireCommandObservation`, separated `S3_LIST_PREFIX` from `S3_HEAD` (`FromSingleAtomicCommand = false`), and tracked atomic vs. multi-RTT probes.
-- **P2-05 (Multi-Mode Benchmark Engine)**: Added pure `NOOP` RTT measurement (`null`/`unmeasured` on failure), `NewUpload`/`OverwriteUpload`/`NewDownload`/`OverwriteDownload`, Backup ON/OFF, per-phase timings, backup SHA-256 verification, and `median`/`min`/`max`/`spread` summaries (`benchmarks/run_ftpdx_v245_benchmark.ps1`/`.sh`).
+- **P2-05 (Multi-Mode Benchmark Engine)**: Added pure `NOOP` RTT measurement (`null`/`unmeasured` on failure), `NewUpload`/`OverwriteUpload`/`NewDownload`/`OverwriteDownload`, Backup ON/OFF, per-phase timings, backup SHA-256 verification, and `median`/`min`/`max`/`spread` summaries (`benchmarks/run_ftpdx_v246_benchmark.ps1`/`.sh`).
