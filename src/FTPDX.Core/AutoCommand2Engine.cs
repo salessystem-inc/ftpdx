@@ -1088,7 +1088,7 @@ public sealed class AutoCommand2SessionContext
             : decision.StrategySummary;
     }
 
-    public void QuarantineClientUntilCompleted(IRemoteStorageClient client, Task pendingOperation)
+    internal void QuarantineClientUntilCompleted(IRemoteStorageClient client, Task pendingOperation)
     {
         if (client == null) return;
         lock (_quarantineSync)
@@ -1111,7 +1111,7 @@ public sealed class AutoCommand2SessionContext
         }
     }
 
-    public bool IsClientQuarantined(IRemoteStorageClient? client)
+    internal bool IsClientQuarantined(IRemoteStorageClient? client)
     {
         if (client == null) return false;
         lock (_quarantineSync)

@@ -1533,12 +1533,12 @@ public sealed class AutoCommand2Tests : IDisposable
             })
             .ToList();
 
-        string csvPath = Path.Combine(outDir, "ftpdx_v244_wan_benchmark.csv");
-        string jsonPath = Path.Combine(outDir, "ftpdx_v244_wan_benchmark.json");
+        string csvPath = Path.Combine(outDir, "ftpdx_v245_wan_benchmark.csv");
+        string jsonPath = Path.Combine(outDir, "ftpdx_v245_wan_benchmark.json");
         File.WriteAllLines(csvPath, csvRows, new UTF8Encoding(false));
         File.WriteAllText(jsonPath, System.Text.Json.JsonSerializer.Serialize(new
         {
-            version = "2.4.4",
+            version = "2.4.5",
             generatedAtUtc = DateTime.UtcNow.ToString("O"),
             fullBenchMode,
             delayNote = "SimulatedCommandDelayMs is per-command server sleep; MeasuredNoopRttMs is measured via 3 control NOOP commands (null when unmeasured).",

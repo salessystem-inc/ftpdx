@@ -1,3 +1,8 @@
+## [2.4.5] - 2026-12-22
+
+### ビルド修正（CS0051 `AutoCommand2SessionContext` のアクセス可能性整合）
+- **`src/FTPDX.Core/AutoCommand2Engine.cs`**: `internal` 型 `IRemoteStorageClient` を引数に取る `QuarantineClientUntilCompleted()`（L1091）および `IsClientQuarantined()`（L1114）を `public` から `internal` へ変更し、`CS0051` コンパイルエラーを解消（`InternalsVisibleTo` により `FTPDX` / `FTPDX.Desktop` / `FTPDX.Core.Tests` から引き続き利用可能）。ジャーナル Schema 13・マニフェスト Schema 3・v2.4.4 の機能およびテスト内容は維持。
+
 ## [2.4.4] - 2026-12-22
 
 ### Auto-Command 2.0 安定化・計測精度確立・非 FTP 自己再帰不具合修正（v2.4.3 レビュー P2 全5件対応・Schema 13 / マニフェスト Schema 3 維持）

@@ -1,3 +1,8 @@
+## [2.4.5] - 2026-12-22
+
+### Build Fix (CS0051 Accessibility Alignment in `AutoCommand2SessionContext`)
+- **`src/FTPDX.Core/AutoCommand2Engine.cs`**: Changed `QuarantineClientUntilCompleted()` (line 1091) and `IsClientQuarantined()` (line 1114) from `public` to `internal` to match the `internal` accessibility of `IRemoteStorageClient`, resolving both `CS0051` errors while keeping access intact for `FTPDX`, `FTPDX.Desktop`, and `FTPDX.Core.Tests` via `InternalsVisibleTo` (Journal Schema 13 & Manifest Schema 3 preserved).
+
 ## [2.4.4] - 2026-12-22
 
 ### Auto-Command 2.0 Stabilization, Telemetry Accuracy & Non-FTP Recursion Fix (All 5 v2.4.3 P2 Findings Addressed; Journal Schema 13 & Manifest Schema 3 Preserved)
