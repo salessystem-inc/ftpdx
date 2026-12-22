@@ -1,3 +1,14 @@
+## [2.4.4] - 2026-12-22
+
+### Auto-Command 2.0 安定化・計測精度確立・非 FTP 自己再帰不具合修正（v2.4.3 レビュー P2 全5件対応・Schema 13 / マニフェスト Schema 3 維持）
+- **重大修正（`src/FTPDX.Core/RemoteStorageClients.cs`）**: `SftpRemoteStorageClient` / `WebDavRemoteStorageClient` / `S3RemoteStorageClient` の `EmitNonFtpProbeObservation()` 自己再帰（`StackOverflowException`）を解消し、各詳細オブザーバ呼び出しへ修正。
+- **P2-01（Single-Flight 接続隔離と鮮度検証）**: `SingleFlightCoalescer` へ `onLeaderAbandonedWhileRunning` を追加し、キャンセル後 250ms 超過の接続を `AutoCommand2SessionContext.QuarantineClientUntilCompleted()` で隔離してプール返却・早期 `Dispose` を防止（完了後に非同期破棄）。`DirectoryEnsureCoalescer` の `isStillFresh` 検証を本番経路へ反映。
+- **P2-02（巨大単一フォルダ拒否・管理辞書上限・バッチ無効化連携）**: `_maxTotalEntries` 超の単一ディレクトリ一覧を格納拒否（`OversizedListingRejectionCount`）、変更世代辞書 `_dirMutationVersions` の上限管理（既定 `16,384` 件＋`_versionEvictionEpoch`）、PreScan 取得開始前の `CacheVersionToken` キャプチャ、アクティブなバッチキャッシュのエンジン側追跡と変更／再読込／復旧時の無効化連携を実装。
+- **P2-03（Adaptive Command Optimization 実処理連携）**: PreScan 判定前に既存観測 RTT と直近サイト失敗率を参照し、`ActualStrategyExecuted` / `ActualPreScanExecuted` を診断出力。未使用フラグ `EnableDownloadMetadataCaching` を整理。
+- **P2-04（計測範囲・合成コード・S3 HEAD+Prefix 分離）**: `WireCommandObservation` へ `IsSyntheticStatusCode` と `Phase`（`PreScan` / `Backup` / `Transfer`）を追加し、S3 `HEAD`＋`PrefixHasAnyObjectAsync` を別計測（`S3_LIST_PREFIX`）・`FromSingleAtomicCommand = false` に修正。
+- **P2-05（実用 WAN ベンチマーク拡張）**: 純粋 `NOOP` 計測の `MeasureControlNoopRttMsAsync()`（失敗時 `null`/`unmeasured`）、アップロード／ダウンロードの新規・上書き全 4 モード、Backup ON/OFF、工程別計測、反復時の `median`/`min`/`max`/`spread` 集計を `AutoCommand2Tests.cs` および `benchmarks/run_ftpdx_v244_benchmark.ps1` / `.sh` に実装。
+- **回帰テスト追加（`AutoCommand2Tests.cs` 計 16 `[Fact]`）**: P2-01（遅延キャンセル隔離＆鮮度喪失）・P2-02（巨大単一フォルダ＆管理辞書上限＆取得中無効化）・P2-03（Adaptive 戦略＆`NOOP` RTT）・P2-04（合成コード・フェーズ別・単一/複数プローブ）を追加。
+
 ## [2.4.3] - 2026-12-22
 
 ### 上書き前バックアップおよび再バックアップ検証の 1-RTT 統合プローブ化（不要 `MDTM` / `SIZE` の完全削減・全 897 Core テスト PASS 対応）

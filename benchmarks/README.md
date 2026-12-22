@@ -1,26 +1,14 @@
-# FTPDX v2.4.3 WAN / Command-Efficiency Benchmark Suite
+# FTPDX v2.4.4 Auto-Command 2.0 WAN Benchmark Suite
 
-Reproducible benchmark harness comparing:
-- FTPDX v2.3.x (latest stable)
-- FTPDX v2.4.3 (`Auto-Command 2.0 OFF`)
-- FTPDX v2.4.3 (`Auto-Command 2.0 ON`)
-- External clients (FileZilla, WinSCP, FFFTP) when installed on the test machine
+Reproducible loopback benchmark comparing `Auto-Command 2.0 OFF` vs `ON` across:
+- **Transfer Modes**: `NewUpload`, `OverwriteUpload`, `NewDownload`, `OverwriteDownload`
+- **Auto-Backup**: `0` (OFF) and `1` (ON) — verifies backup file SHA-256 integrity
+- **Simulated Server Command Delays**: `0, 1, 10, 30, 50, 100, 200` ms (clearly separated from `MeasuredNoopRttMs`, which measures 3 pure control-connection `NOOP` round-trips and records `unmeasured` / `null` when unavailable)
+- **Datasets**: Arbitrary file count via `-Files` / `--files` (e.g., `534`, `1000`, `10000`)
+- **Output**: Raw CSV (`ftpdx_v244_wan_benchmark.csv`) & JSON (`ftpdx_v244_wan_benchmark.json`) with per-phase timings (`PreScanMs`, `BackupMs`, `PreSwapMs`, `TempVerifyMs`, `RenameMs`, `PostVerifyMs`, `JournalMs`), SHA-256 match rate, and group `median`/`min`/`max`/`spread` across iterations.
 
-## Test Matrix
-- **Simulated RTTs**: `0ms`, `1ms`, `10ms`, `30ms`, `50ms`, `100ms`, `200ms`
-- **Datasets**:
-  - `small_100`: 100 files (1–10 KiB)
-  - `small_1000`: 1,000 files (1–10 KiB)
-  - `small_10000`: 10,000 files (1–10 KiB)
-  - `medium_1000`: 1,000 files (100 KiB–1 MiB)
-  - `website_534`: 534 mixed-size website files
-  - `large_10x100m`: 10 files x 100 MiB
-  - `huge_1x1g`: 1 file x 1 GiB
-- **Modes**: New Upload, Full Overwrite, Partial Overwrite, New Download, Overwrite Download, Auto-Backup ON/OFF, Auto-Command 2.0 ON/OFF.
-- **Repetitions**: 5 runs per condition (records median, min, max, spread, data-arrival vs. UI-completion time, and raw JSON/CSV).
+## Run
+- Windows: `./benchmarks/run_ftpdx_v244_benchmark.ps1 -Files 534 -Iterations 5 -Workers 8`
+- macOS / Linux: `./benchmarks/run_ftpdx_v244_benchmark.sh --files 534 --iterations 5 --workers 8`
 
-> **Safety Difference Note**: FileZilla / WinSCP / FFFTP perform direct `STOR` overwrites without FTPDX's safe two-stage swap, pre-overwrite auto-backup, post-publish verification, or crash-safe WAL journal. Always report both standard-settings comparisons and equal-concurrency comparisons alongside these safety differences.
-
-## Execution
-- Windows (PowerShell 7): `./benchmarks/run_ftpdx_v243_benchmark.ps1 -Iterations 5 -OutputDir ./benchmark_results`
-- macOS / Linux (Bash): `./benchmarks/run_ftpdx_v243_benchmark.sh --iterations 5 --output-dir ./benchmark_results`
+> **External Clients / v2.3 Comparison**: Run the same dataset on an external server or `tc netem` link with FileZilla, WinSCP, FFFTP, and FTPDX v2.3.32/v2.4.4, noting differences in concurrency, encryption, safe two-stage swap, auto-backup, and WAL journaling.

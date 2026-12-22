@@ -1,3 +1,13 @@
+## [2.4.4] - 2026-12-22
+
+### Auto-Command 2.0 Stabilization, Telemetry Accuracy & Non-FTP Recursion Fix (All 5 v2.4.3 P2 Findings Addressed; Journal Schema 13 & Manifest Schema 3 Preserved)
+- **Critical Fix (`src/FTPDX.Core/RemoteStorageClients.cs`)**: Eliminated infinite self-recursion in `EmitNonFtpProbeObservation()` across `SftpRemoteStorageClient`, `WebDavRemoteStorageClient`, and `S3RemoteStorageClient`.
+- **P2-01 (Abandoned Single-Flight Quarantine & Freshness Check)**: Added `onLeaderAbandonedWhileRunning` and `QuarantineClientUntilCompleted()` (async disposal after completion, blocking pool reuse and premature disposal) and enforced `isStillFresh` checks on `DirectoryEnsureCoalescer`.
+- **P2-02 (Single-Directory & Mutation-Version Caps + Active Batch Invalidation)**: Rejected single directories exceeding `_maxTotalEntries`, capped `_dirMutationVersions` (default `16,384` with `_versionEvictionEpoch`), captured PreScan tokens before probing, and tracked active batch caches for invalidation on manual/recovery mutations.
+- **P2-03 (Adaptive Policy Wiring)**: Uses pre-observed RTT and prior failure rate prior to PreScan, removes unused `EnableDownloadMetadataCaching`, and records `ActualStrategyExecuted` / `ActualPreScanExecuted`.
+- **P2-04 (Phase & Synthetic Status Code Accuracy)**: Added `IsSyntheticStatusCode` and `Phase` (`PreScan` / `Backup` / `Transfer`) to `WireCommandObservation`, separated `S3_LIST_PREFIX` from `S3_HEAD` (`FromSingleAtomicCommand = false`), and tracked atomic vs. multi-RTT probe counts.
+- **P2-05 (Multi-Mode Benchmark Engine)**: Added `MeasureControlNoopRttMsAsync()` (`null`/`unmeasured` on failure), `NewUpload`/`OverwriteUpload`/`NewDownload`/`OverwriteDownload`, Backup ON/OFF, per-phase timings, backup SHA-256 checks, and `median`/`min`/`max`/`spread` stats (`benchmarks/run_ftpdx_v244_benchmark.ps1` / `.sh`).
+
 ## [2.4.3] - 2026-12-22
 
 ### 1-RTT Atomic Probe for Pre-Upload Backup & Post-Rebackup Verification (Zero Unnecessary `MDTM` / `SIZE` Calls; All 897 Core Tests Passing)

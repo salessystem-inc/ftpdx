@@ -2,6 +2,7 @@
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
+using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
 using FluentFTP;
@@ -9,7 +10,7 @@ using FluentFTP;
 namespace FTPDX;
 
 /// <summary>
-/// v2.4.0 / v2.4.1 (Auto-Command 2.0): 単一プロトコル往復 (MLST / SFTP LSTAT / WebDAV PROPFIND / S3 HEAD) で
+/// v2.4.0 / v2.4.4 (Auto-Command 2.0): 単一プロトコル往復 (MLST / SFTP LSTAT / WebDAV PROPFIND / S3 HEAD) で
 /// 存在・種別・サイズ・更新日時・任意の SHA-256 を一括取得した統合プローブ結果。
 /// FromSingleAtomicCommand == true は実際に 1 回の単一プロトコル問い合わせで確定した場合のみ設定する。
 /// </summary>
@@ -28,8 +29,9 @@ public sealed record RemoteFileMetadataProbe(
 }
 
 /// <summary>
-/// v2.4.1 (P2-05): 実プロトコルコマンド送信・初期応答・完了応答を厳密分離するイベント。
+/// v2.4.1 / v2.4.4 (P2-04): 実プロトコルコマンド送信・初期応答・完了応答を厳密分離するイベント。
 /// STOR/RETR 等で 150 + 226 の複数応答が返る場合でも SentCount は 1 回、ReplyCount は 2 回、FinalReplyCount は 1 回として集計する。
+/// IsSyntheticStatusCode == true は SFTP/S3/WebDAV フォールバック等の内部分類コードであり、サーバー生応答コードと区別する。
 /// </summary>
 public readonly record struct WireCommandObservation(
     string CommandVerb,
@@ -37,7 +39,9 @@ public readonly record struct WireCommandObservation(
     int ReplyCode,
     bool IsFinalReply,
     TimeSpan InitialReplyWait,
-    TimeSpan TotalCompletionWait);
+    TimeSpan TotalCompletionWait,
+    bool IsSyntheticStatusCode = false,
+    string Phase = "Transfer");
 
 /// <summary>
 /// v2.4.0 (Auto-Command 2.0): サーバー対応機能の種別。
@@ -65,7 +69,7 @@ public enum CapabilitySupportState
 
 /// <summary>
 /// v2.4.0 (Auto-Command 2.0): 接続先 (SiteKey) および接続世代 (ConnectionGeneration) 単位のサーバー機能レジストリ。
-/// 550 (ファイル不在・権限不足) や一時障害 (4xx) を絶対に「コマンド非対応」と誤認しない。
+/// 550 (ファイル不在・権限不足) や一時障害 (4xx) を「コマンド非対応」と誤認しない。
 /// </summary>
 public sealed class SiteCapabilityRegistry
 {
@@ -108,7 +112,7 @@ public sealed class SiteCapabilityRegistry
 
     /// <summary>
     /// FTP 応答コードとメッセージから、コマンド自体が非対応か否かを厳格に判定する。
-    /// ・550 (ファイル不在・権限不足・パス固有エラー) や 4xx 一時障害は絶対に ConfirmedUnsupported とみなさない。
+    /// ・550 (ファイル不在・権限不足・パス固有エラー) や 4xx 一時障害は ConfirmedUnsupported とみなさない。
     /// ・500 / 502 / 504 かつ非対応・未知コマンドを示す応答のみ ConfirmedUnsupported と判定する。
     /// </summary>
     public static CapabilitySupportState ClassifyFtpCommandReplyForCapability(string? replyCode, string? replyMessage)
@@ -144,11 +148,12 @@ public sealed class SiteCapabilityRegistry
 }
 
 /// <summary>
-/// v2.4.0 / v2.4.1 (P2-02): 複数ワーカーの同一問い合わせを安全に統合する Single-Flight コアレッサ。
-/// ・ClearAll() でも _clearEpoch をインクリメントし、ClearAll 前に開始した問い合わせが IsStillFresh=true になるのを根絶。
-/// ・bindLeaderLifetime=true（単一スレッド FTP 接続等）では、先行ワーカーがキャンセルされた際に
-///   共有タスクの接続寿命と競合しないよう先行ワーカーのタスクを安全中断し、残余ワーカーは自前接続で自動再選出・再実行する。
-/// ・bindLeaderLifetime=false（接続非依存の共有タスク等）では、単一ワーカーのキャンセルは他ワーカーへ波及しない。
+/// v2.4.0 / v2.4.4 (P2-01): 複数ワーカーの同一問い合わせを安全に統合する Single-Flight コアレッサ。
+/// ・ClearAll() でも _clearEpoch をインクリメントし、ClearAll 前に開始した問い合わせが IsStillFresh=true になるのを防ぐ。
+/// ・bindLeaderLifetime=true（単一スレッド FTP 接続等）で先行ワーカーがキャンセルされた際、有限待機時間 (leaderCancelGracePeriod) 内に
+///   リーダー処理の完了を確認できない場合は、onLeaderAbandonedWhileRunning(leaderTask) を呼び出し、
+///   呼び出し側が該当接続を隔離して接続プール返却・並列再利用から除外できるようにする。
+/// ・後続ワーカーは先行ワーカーの中断時に新リーダーとして安全に再選出・再実行し、結果の IsStillFresh で鮮度喪失を検知する。
 /// </summary>
 public sealed class SingleFlightCoalescer<TKey, TValue> where TKey : notnull
 {
@@ -216,14 +221,18 @@ public sealed class SingleFlightCoalescer<TKey, TValue> where TKey : notnull
         TKey key,
         Func<CancellationToken, Task<TValue>> factoryAsync,
         CancellationToken callerCt,
-        bool bindLeaderLifetime = false)
-        => ExecuteInternalAsync(key, factoryAsync, callerCt, bindLeaderLifetime);
+        bool bindLeaderLifetime = false,
+        Action<Task>? onLeaderAbandonedWhileRunning = null,
+        TimeSpan? leaderCancelGracePeriod = null)
+        => ExecuteInternalAsync(key, factoryAsync, callerCt, bindLeaderLifetime, onLeaderAbandonedWhileRunning, leaderCancelGracePeriod ?? TimeSpan.FromMilliseconds(250));
 
     private async Task<(TValue Value, bool WasCoalesced, bool IsStillFresh)> ExecuteInternalAsync(
         TKey key,
         Func<CancellationToken, Task<TValue>> factoryAsync,
         CancellationToken callerCt,
-        bool bindLeaderLifetime)
+        bool bindLeaderLifetime,
+        Action<Task>? onLeaderAbandonedWhileRunning,
+        TimeSpan leaderCancelGracePeriod)
     {
         while (true)
         {
@@ -301,8 +310,16 @@ public sealed class SingleFlightCoalescer<TKey, TValue> where TKey : notnull
             }
             catch (OperationCanceledException) when (isLeader && entry.BindLeaderLifetime && leaderTask != null)
             {
-                // 先行ワーカーが自身の接続を破棄・再利用する前に、実行中の共有接続操作の完全終了を短時間待機して競合を防ぐ
-                try { await Task.WhenAny(leaderTask, Task.Delay(250)).ConfigureAwait(false); } catch { }
+                // v2.4.4 (P2-01): 有限待機時間内に終了確認できない場合は「終了した」と仮定せず、
+                // onLeaderAbandonedWhileRunning を呼び出して該当接続を隔離し、完了確認後の破棄・再利用禁止を担保する。
+                if (!leaderTask.IsCompleted && leaderCancelGracePeriod > TimeSpan.Zero)
+                {
+                    try { await Task.WhenAny(leaderTask, Task.Delay(leaderCancelGracePeriod)).ConfigureAwait(false); } catch { }
+                }
+                if (!leaderTask.IsCompleted)
+                {
+                    onLeaderAbandonedWhileRunning?.Invoke(leaderTask);
+                }
                 throw;
             }
         }
@@ -355,17 +372,18 @@ public sealed class SingleFlightCoalescer<TKey, TValue> where TKey : notnull
 }
 
 /// <summary>
-/// v2.4.0 / v2.4.1 (P2-02): 厳密スコープ分離・有界容量 LRU・原子的変更世代検証付きの Smart Metadata Cache。
-/// ・ホスト・ポート・アカウント・プロトコル・ResourceKey・SiteKey・接続世代・WebDAVベースパス・S3バケット・リモートパスで完全分離。
-/// ・CaptureStoreToken() + TryStoreDirectoryListingIfVersionMatches() により、鮮度確認と格納を同一ロック・同一変更世代下で原子実行し、
-///   無効化・ClearAll 後に進行中だった古い結果がキャッシュへ復活する競合を完全に根絶する。
+/// v2.4.0 / v2.4.4 (P2-02): 厳密スコープ分離・有界容量 LRU・変更世代辞書上限・単一巨大フォルダ拒否付きの Smart Metadata Cache。
+/// ・単一フォルダのエントリ数が _maxTotalEntries を超える場合はキャッシュへ格納せず（完全な一覧のみ扱う）、メモリ上限を守る。
+/// ・変更世代辞書 (_dirMutationVersions) にも上限 (_maxMutationVersionEntries) を設け、退避時は _versionEvictionEpoch を進めて
+///   退避前に取得された古い CacheVersionToken の格納を安全に拒否する。
 /// </summary>
 public sealed class BoundedSmartMetadataCache
 {
     public const int DefaultMaxDirectories = 4096;
     public const int DefaultMaxTotalEntries = 100_000;
+    public const int DefaultMaxMutationVersionEntries = 16_384;
 
-    public readonly record struct CacheVersionToken(long ClearEpoch, long DirectoryMutationVersion);
+    public readonly record struct CacheVersionToken(long ClearEpoch, long VersionEvictionEpoch, long DirectoryMutationVersion);
 
     public sealed record ScopeIdentity(
         string Host,
@@ -428,30 +446,42 @@ public sealed class BoundedSmartMetadataCache
     private readonly object _sync = new();
     private readonly int _maxDirectories;
     private readonly int _maxTotalEntries;
+    private readonly int _maxMutationVersionEntries;
     private readonly Dictionary<(ScopeIdentity Scope, string DirectoryPath), LinkedListNode<LruNodeValue>> _map = new();
-    private readonly Dictionary<(ScopeIdentity Scope, string DirectoryPath), long> _dirMutationVersions = new();
     private readonly LinkedList<LruNodeValue> _lru = new();
+    private readonly Dictionary<(ScopeIdentity Scope, string DirectoryPath), LinkedListNode<((ScopeIdentity Scope, string DirectoryPath) Key, long Version)>> _dirMutationVersions = new();
+    private readonly LinkedList<((ScopeIdentity Scope, string DirectoryPath) Key, long Version)> _dirMutationOrder = new();
     private long _clearEpoch;
+    private long _versionEvictionEpoch;
     private int _currentTotalEntries;
     private long _hits;
     private long _misses;
     private long _invalidations;
     private long _evictions;
     private long _staleStoreRejections;
+    private long _oversizedListingRejections;
+    private long _mutationVersionEvictions;
 
-    public BoundedSmartMetadataCache(int maxDirectories = DefaultMaxDirectories, int maxTotalEntries = DefaultMaxTotalEntries)
+    public BoundedSmartMetadataCache(
+        int maxDirectories = DefaultMaxDirectories,
+        int maxTotalEntries = DefaultMaxTotalEntries,
+        int maxMutationVersionEntries = DefaultMaxMutationVersionEntries)
     {
         _maxDirectories = Math.Max(1, maxDirectories);
         _maxTotalEntries = Math.Max(16, maxTotalEntries);
+        _maxMutationVersionEntries = Math.Max(16, maxMutationVersionEntries);
     }
 
     public int DirectoryCount { get { lock (_sync) return _map.Count; } }
     public int TotalCachedEntries { get { lock (_sync) return _currentTotalEntries; } }
+    public int MutationVersionEntryCount { get { lock (_sync) return _dirMutationVersions.Count; } }
     public long HitCount => Volatile.Read(ref _hits);
     public long MissCount => Volatile.Read(ref _misses);
     public long InvalidationCount => Volatile.Read(ref _invalidations);
     public long EvictionCount => Volatile.Read(ref _evictions);
     public long StaleStoreRejectionCount => Volatile.Read(ref _staleStoreRejections);
+    public long OversizedListingRejectionCount => Volatile.Read(ref _oversizedListingRejections);
+    public long MutationVersionEvictionCount => Volatile.Read(ref _mutationVersionEvictions);
 
     public CacheVersionToken CaptureStoreToken(ScopeIdentity scope, string directoryPath)
     {
@@ -459,12 +489,38 @@ public sealed class BoundedSmartMetadataCache
         var key = (scope, normDir);
         lock (_sync)
         {
-            long dirVer = _dirMutationVersions.TryGetValue(key, out long v) ? v : 0;
-            return new CacheVersionToken(_clearEpoch, dirVer);
+            long dirVer = _dirMutationVersions.TryGetValue(key, out var node) ? node.Value.Version : 0;
+            return new CacheVersionToken(_clearEpoch, _versionEvictionEpoch, dirVer);
         }
     }
 
-    public void StoreDirectoryListing(
+    private void BumpMutationVersionLocked((ScopeIdentity Scope, string DirectoryPath) key)
+    {
+        if (_dirMutationVersions.TryGetValue(key, out var existing))
+        {
+            existing.Value = (key, existing.Value.Version + 1);
+            _dirMutationOrder.Remove(existing);
+            _dirMutationOrder.AddFirst(existing);
+        }
+        else
+        {
+            var node = new LinkedListNode<((ScopeIdentity Scope, string DirectoryPath) Key, long Version)>((key, 1));
+            _dirMutationVersions[key] = node;
+            _dirMutationOrder.AddFirst(node);
+            while (_dirMutationVersions.Count > _maxMutationVersionEntries && _dirMutationOrder.Last != null)
+            {
+                var tail = _dirMutationOrder.Last;
+                _dirMutationOrder.RemoveLast();
+                if (_dirMutationVersions.Remove(tail.Value.Key))
+                {
+                    _versionEvictionEpoch++;
+                    Interlocked.Increment(ref _mutationVersionEvictions);
+                }
+            }
+        }
+    }
+
+    public bool StoreDirectoryListing(
         ScopeIdentity scope,
         string directoryPath,
         IReadOnlyList<FtpListItem> items,
@@ -472,14 +528,8 @@ public sealed class BoundedSmartMetadataCache
         bool fromStructuredListing,
         bool wasCreatedByBatch = false,
         bool directoryExists = true)
-    {
-        TryStoreDirectoryListingCore(scope, directoryPath, items, hasDotVisibility, fromStructuredListing, wasCreatedByBatch, directoryExists, expectedToken: null);
-    }
+        => TryStoreDirectoryListingCore(scope, directoryPath, items, hasDotVisibility, fromStructuredListing, wasCreatedByBatch, directoryExists, expectedToken: null);
 
-    /// <summary>
-    /// v2.4.1 (P2-02): 問い合わせ開始前に取得した CacheVersionToken と現在世代が完全一致する場合のみ
-    /// 同一ロック内で原子的にキャッシュへ格納する。無効化や ClearAll の後なら false を返し古い結果の復活を防ぐ。
-    /// </summary>
     public bool TryStoreDirectoryListingIfVersionMatches(
         ScopeIdentity scope,
         string directoryPath,
@@ -502,6 +552,25 @@ public sealed class BoundedSmartMetadataCache
         CacheVersionToken? expectedToken)
     {
         string normDir = FtpTransferEngine.NormalizeRemotePath(directoryPath);
+        var key = (scope, normDir);
+
+        // v2.4.4 (P2-02): 単一巨大ディレクトリが上限 _maxTotalEntries を超過する場合は、不完全な部分一覧を格納せず
+        // 既存エントリを破棄して上限を厳守する（後続処理は安全な個別ライブプローブへフォールバック）。
+        if (items != null && items.Count > _maxTotalEntries)
+        {
+            lock (_sync)
+            {
+                if (_map.Remove(key, out var oldOversized))
+                {
+                    _currentTotalEntries -= oldOversized.Value.EntryWeight;
+                    _lru.Remove(oldOversized);
+                    Interlocked.Increment(ref _evictions);
+                }
+                Interlocked.Increment(ref _oversizedListingRejections);
+            }
+            return false;
+        }
+
         var exact = new Dictionary<string, CachedFileMetadata>(StringComparer.Ordinal);
         var ci = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         if (items != null)
@@ -516,6 +585,20 @@ public sealed class BoundedSmartMetadataCache
                 bool reliableMod = modUtc > DateTime.MinValue && fromStructuredListing;
                 if (!exact.ContainsKey(it.Name))
                 {
+                    if (exact.Count >= _maxTotalEntries)
+                    {
+                        lock (_sync)
+                        {
+                            if (_map.Remove(key, out var oldOversized))
+                            {
+                                _currentTotalEntries -= oldOversized.Value.EntryWeight;
+                                _lru.Remove(oldOversized);
+                                Interlocked.Increment(ref _evictions);
+                            }
+                            Interlocked.Increment(ref _oversizedListingRejections);
+                        }
+                        return false;
+                    }
                     exact[it.Name] = new CachedFileMetadata(
                         it.Name,
                         it.Type,
@@ -534,17 +617,30 @@ public sealed class BoundedSmartMetadataCache
             fromStructuredListing, DateTime.UtcNow, exact, ci);
 
         int weight = Math.Max(1, exact.Count);
-        var key = (scope, normDir);
         lock (_sync)
         {
             if (expectedToken.HasValue)
             {
-                long curDirVer = _dirMutationVersions.TryGetValue(key, out long v) ? v : 0;
-                if (_clearEpoch != expectedToken.Value.ClearEpoch || curDirVer != expectedToken.Value.DirectoryMutationVersion)
+                long curDirVer = _dirMutationVersions.TryGetValue(key, out var vNode) ? vNode.Value.Version : 0;
+                if (_clearEpoch != expectedToken.Value.ClearEpoch ||
+                    _versionEvictionEpoch != expectedToken.Value.VersionEvictionEpoch ||
+                    curDirVer != expectedToken.Value.DirectoryMutationVersion)
                 {
                     Interlocked.Increment(ref _staleStoreRejections);
                     return false;
                 }
+            }
+
+            if (weight > _maxTotalEntries)
+            {
+                if (_map.Remove(key, out var oldOversized))
+                {
+                    _currentTotalEntries -= oldOversized.Value.EntryWeight;
+                    _lru.Remove(oldOversized);
+                    Interlocked.Increment(ref _evictions);
+                }
+                Interlocked.Increment(ref _oversizedListingRejections);
+                return false;
             }
 
             if (_map.TryGetValue(key, out var existing))
@@ -645,7 +741,7 @@ public sealed class BoundedSmartMetadataCache
         var key = (scope, normDir);
         lock (_sync)
         {
-            _dirMutationVersions[key] = (_dirMutationVersions.TryGetValue(key, out long cur) ? cur : 0) + 1;
+            BumpMutationVersionLocked(key);
             if (_map.Remove(key, out var node))
             {
                 _currentTotalEntries -= node.Value.EntryWeight;
@@ -665,6 +761,35 @@ public sealed class BoundedSmartMetadataCache
         InvalidateDirectory(scope, parent);
     }
 
+    public void InvalidateDirectoryAnyGeneration(string siteKey, string directoryPath)
+    {
+        if (string.IsNullOrWhiteSpace(siteKey)) return;
+        string normDir = FtpTransferEngine.NormalizeRemotePath(directoryPath);
+        lock (_sync)
+        {
+            var matched = _map.Keys
+                .Where(k => string.Equals(k.Scope.SiteKey, siteKey, StringComparison.Ordinal) &&
+                            string.Equals(k.DirectoryPath, normDir, StringComparison.Ordinal))
+                .ToList();
+            // 該当キーがまだ _map に無い（取得中）場合でも _clearEpoch を進めて旧世代の復活を遮断する
+            if (matched.Count == 0)
+            {
+                _clearEpoch++;
+                return;
+            }
+            foreach (var k in matched)
+            {
+                BumpMutationVersionLocked(k);
+                if (_map.Remove(k, out var node))
+                {
+                    _currentTotalEntries -= node.Value.EntryWeight;
+                    _lru.Remove(node);
+                    Interlocked.Increment(ref _invalidations);
+                }
+            }
+        }
+    }
+
     public void InvalidateScopeGeneration(string siteKey, long connectionGeneration)
     {
         lock (_sync)
@@ -675,7 +800,7 @@ public sealed class BoundedSmartMetadataCache
                 .ToList();
             foreach (var k in toRemove)
             {
-                _dirMutationVersions[k] = (_dirMutationVersions.TryGetValue(k, out long cur) ? cur : 0) + 1;
+                BumpMutationVersionLocked(k);
                 if (_map.Remove(k, out var node))
                 {
                     _currentTotalEntries -= node.Value.EntryWeight;
@@ -696,7 +821,7 @@ public sealed class BoundedSmartMetadataCache
                 .ToList();
             foreach (var k in toRemove)
             {
-                _dirMutationVersions[k] = (_dirMutationVersions.TryGetValue(k, out long cur) ? cur : 0) + 1;
+                BumpMutationVersionLocked(k);
                 if (_map.Remove(k, out var node))
                 {
                     _currentTotalEntries -= node.Value.EntryWeight;
@@ -714,8 +839,9 @@ public sealed class BoundedSmartMetadataCache
             _clearEpoch++;
             int removed = _map.Count;
             _map.Clear();
-            _dirMutationVersions.Clear();
             _lru.Clear();
+            _dirMutationVersions.Clear();
+            _dirMutationOrder.Clear();
             _currentTotalEntries = 0;
             if (removed > 0) Interlocked.Add(ref _invalidations, removed);
         }
@@ -723,7 +849,7 @@ public sealed class BoundedSmartMetadataCache
 
     private void EnforceBoundsLocked()
     {
-        while ((_map.Count > _maxDirectories || _currentTotalEntries > _maxTotalEntries) && _lru.Count > 1)
+        while ((_map.Count > _maxDirectories || _currentTotalEntries > _maxTotalEntries) && _lru.Count > 0)
         {
             var tail = _lru.Last;
             if (tail == null) break;
@@ -738,7 +864,7 @@ public sealed class BoundedSmartMetadataCache
 }
 
 /// <summary>
-/// v2.4.0 / v2.4.1 (P2-04): 通信環境 (実測RTT・ファイル密度・実サーバー対応機能・ディレクトリ規模・失敗率) に応じた自動最適化方針。
+/// v2.4.0 / v2.4.4 (P2-03): 通信環境 (実測RTT・ファイル密度・実サーバー対応機能・ディレクトリ規模・失敗率) に応じた自動最適化方針。
 /// </summary>
 public sealed record AdaptiveCommandDecision(
     bool Enabled,
@@ -746,7 +872,6 @@ public sealed record AdaptiveCommandDecision(
     bool EnableSingleFlightCoalescing,
     bool EnablePreSwapAtomicProbeDeduplication,
     bool EnableCapabilitySkipping,
-    bool EnableDownloadMetadataCaching,
     bool ServerSupportsStructuredListing,
     string StrategySummary)
 {
@@ -756,7 +881,6 @@ public sealed record AdaptiveCommandDecision(
         EnableSingleFlightCoalescing: false,
         EnablePreSwapAtomicProbeDeduplication: false,
         EnableCapabilitySkipping: false,
-        EnableDownloadMetadataCaching: false,
         ServerSupportsStructuredListing: false,
         StrategySummary: "Disabled (v2.3 legacy command path)");
 }
@@ -777,23 +901,25 @@ public static class AdaptiveCommandPolicy
 
         int safeDirs = Math.Max(1, uniqueParentDirectoryCount);
         double filesPerDir = totalJobs / (double)safeDirs;
-        double rtt = measuredRttMs ?? 20.0;
+        bool hasMeasuredRtt = measuredRttMs.HasValue && measuredRttMs.Value >= 0.0;
+        double rtt = hasMeasuredRtt ? measuredRttMs!.Value : 20.0;
         bool highLatency = rtt >= 25.0;
         bool veryLargeSparseDir = estimatedAverageDirectorySize >= 5000 && filesPerDir < 4.0;
+        bool unstableServer = recentFailureRate >= 0.25;
 
         bool preferPreScan = !protocol.IsS3() &&
                              totalJobs > 1 &&
                              !veryLargeSparseDir &&
+                             !unstableServer &&
                              (filesPerDir >= 1.5 || (highLatency && serverSupportsStructuredListing && filesPerDir >= 1.1));
 
-        bool allowDownloadMetaCache = recentFailureRate < 0.25 && !veryLargeSparseDir;
-
         string listKind = serverSupportsStructuredListing ? "Structured" : "BasicList";
+        string rttTag = hasMeasuredRtt ? $"rtt:{rtt:0.0}ms" : "rtt:unmeasured";
         string summary = preferPreScan
             ? (highLatency
-                ? $"HighLatency-BatchListing({listKind})+SingleFlight+AtomicPreSwap"
-                : $"BatchListing({listKind})+SingleFlight+AtomicPreSwap")
-            : $"TargetedProbe({listKind})+SingleFlight+AtomicPreSwap";
+                ? $"HighLatency-BatchListing({listKind},{rttTag})+SingleFlight+AtomicPreSwap"
+                : $"BatchListing({listKind},{rttTag})+SingleFlight+AtomicPreSwap")
+            : $"TargetedProbe({listKind},{rttTag})+SingleFlight+AtomicPreSwap";
 
         return new AdaptiveCommandDecision(
             Enabled: true,
@@ -801,14 +927,13 @@ public static class AdaptiveCommandPolicy
             EnableSingleFlightCoalescing: true,
             EnablePreSwapAtomicProbeDeduplication: true,
             EnableCapabilitySkipping: true,
-            EnableDownloadMetadataCaching: allowDownloadMetaCache,
             ServerSupportsStructuredListing: serverSupportsStructuredListing,
             StrategySummary: summary);
     }
 }
 
 /// <summary>
-/// v2.4.1 (P2-05): コマンド種別別の厳密な実測統計（送信数・全応答数・完了応答数・初期応答待ち・完了待ちを明確分離）。
+/// v2.4.1 / v2.4.4 (P2-04): コマンド種別別の厳密な実測統計（送信数・全応答数・完了応答数・初期応答待ち・完了待ち・内部分類コード有無を明確分離）。
 /// </summary>
 public sealed record AutoCommand2WireCommandStat(
     string Command,
@@ -819,9 +944,9 @@ public sealed record AutoCommand2WireCommandStat(
     TimeSpan TotalCompletionDuration,
     int SuccessCount,
     int Transient4xxCount,
-    int Permanent5xxCount)
+    int Permanent5xxCount,
+    bool ContainsSyntheticStatusCodes = false)
 {
-    // 後方互換プロパティ
     public int Count => SentCount;
     public TimeSpan TotalWaitDuration => TotalCompletionDuration;
     public double AverageInitialReplyWaitMs => FinalReplyCount > 0 ? InitialReplyWaitDuration.TotalMilliseconds / FinalReplyCount : 0.0;
@@ -829,7 +954,7 @@ public sealed record AutoCommand2WireCommandStat(
 }
 
 /// <summary>
-/// v2.4.0 / v2.4.1 (P2-05): 転送バッチ単位の実測値のみを記録する構造化診断スナップショット。
+/// v2.4.0 / v2.4.4 (P2-04): 転送バッチ単位の実測値のみを記録する構造化診断スナップショット。
 /// </summary>
 public sealed record AutoCommand2Diagnostics(
     bool Enabled,
@@ -850,7 +975,15 @@ public sealed record AutoCommand2Diagnostics(
     string MeasurementProtocolScope = "FTP/FTPS Wire Commands",
     int TotalMeasuredWireReplies = 0,
     int TotalMeasuredFinalReplies = 0,
-    int StaleCacheStoreRejections = 0)
+    int StaleCacheStoreRejections = 0,
+    string ActualStrategyExecuted = "",
+    bool ActualPreScanExecuted = false,
+    int AtomicSingleRttProbeCount = 0,
+    int FallbackMultiRttProbeCount = 0,
+    int OversizedDirectoryRejections = 0,
+    int MutationVersionEvictions = 0,
+    int QuarantinedClientCount = 0,
+    IReadOnlyDictionary<string, int>? PhaseWireCommandSentCounts = null)
 {
     public double? CacheHitRatePercent
     {
@@ -867,22 +1000,28 @@ public sealed record AutoCommand2Diagnostics(
 }
 
 /// <summary>
-/// v2.4.0 / v2.4.1 (P2-02 / P2-04 / P2-05): 転送バッチ横断の統合最適化コンテキスト。
-/// ・キャッシュ統計 (Hit/Miss/Invalidation/Eviction) は常に当バッチ開始時点からの純増（バッチ単位）で集計する。
-/// ・Enabled == false のときは DeduplicatedCommands へ従来 Auto-Command 効果を誤計上しない。
+/// v2.4.0 / v2.4.4 (P2-01 / P2-02 / P2-03 / P2-04): 転送バッチ横断の統合最適化コンテキスト。
+/// ・隔離中クライアント管理 (QuarantineClientUntilCompleted) により、キャンセル後 250ms 超過した接続のプール返却・再利用を遮断し、
+///   操作完了を非同期に待機してから安全に Dispose する。
+/// ・フェーズ別 (PreScan / Backup / Transfer) の実送信コマンド数を重複なしで集計する。
 /// </summary>
 public sealed class AutoCommand2SessionContext
 {
-    // [0]=sentCount, [1]=replyCount, [2]=finalReplyCount, [3]=initialTicks, [4]=totalTicks, [5]=ok, [6]=4xx, [7]=5xx
+    // [0]=sentCount, [1]=replyCount, [2]=finalReplyCount, [3]=initialTicks, [4]=totalTicks, [5]=ok, [6]=4xx, [7]=5xx, [8]=hasSynthetic
     private readonly ConcurrentDictionary<string, long[]> _wireCmdStats = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, int> _phaseWireSentCounts = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, int> _wire5xxBreakdown = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, int> _fallbackReasons = new(StringComparer.Ordinal);
+    private readonly object _quarantineSync = new();
+    private readonly HashSet<IRemoteStorageClient> _quarantinedClients = new(ReferenceEqualityComparer.Instance);
 
     private readonly long _baseCacheHits;
     private readonly long _baseCacheMisses;
     private readonly long _baseCacheInvalidations;
     private readonly long _baseCacheEvictions;
     private readonly long _baseStaleRejections;
+    private readonly long _baseOversizedRejections;
+    private readonly long _baseMutationVerEvictions;
 
     private int _deduplicatedCommands;
     private int _coalescedQueries;
@@ -890,7 +1029,12 @@ public sealed class AutoCommand2SessionContext
     private int _connectionReuses;
     private int _fallbackCount;
     private int _mandatoryFreshSafetyChecks;
+    private int _atomicSingleRttProbes;
+    private int _fallbackMultiRttProbes;
+    private int _quarantinedClientCount;
     private long _activeGeneration;
+    private bool _actualPreScanExecuted;
+    private string _actualStrategyExecuted = "";
 
     public bool Enabled { get; }
     public FtpConnectionInfo ConnectionInfo { get; }
@@ -910,14 +1054,15 @@ public sealed class AutoCommand2SessionContext
         long connectionGeneration,
         SiteCapabilityRegistry? sharedCapabilities = null,
         BoundedSmartMetadataCache? batchCache = null,
-        AdaptiveCommandDecision? initialDecision = null)
+        AdaptiveCommandDecision? initialDecision = null,
+        string? measurementScopeOverride = null)
     {
         Enabled = enabled;
         ConnectionInfo = connInfo;
         _activeGeneration = connectionGeneration;
-        MeasurementProtocolScope = connInfo.Encryption.IsFtpFamily()
-            ? "FTP/FTPS Wire Commands (Sent/Replies/FinalReplies)"
-            : $"{connInfo.Encryption} Probed Operations";
+        MeasurementProtocolScope = measurementScopeOverride ?? (connInfo.Encryption.IsFtpFamily()
+            ? "FTP/FTPS Wire Commands [Transfer]"
+            : $"{connInfo.Encryption} Probed Operations [Synthetic Status Codes]");
         Capabilities = sharedCapabilities ?? new SiteCapabilityRegistry();
         MetadataCache = batchCache ?? new BoundedSmartMetadataCache();
         _baseCacheHits = MetadataCache.HitCount;
@@ -925,13 +1070,61 @@ public sealed class AutoCommand2SessionContext
         _baseCacheInvalidations = MetadataCache.InvalidationCount;
         _baseCacheEvictions = MetadataCache.EvictionCount;
         _baseStaleRejections = MetadataCache.StaleStoreRejectionCount;
+        _baseOversizedRejections = MetadataCache.OversizedListingRejectionCount;
+        _baseMutationVerEvictions = MetadataCache.MutationVersionEvictionCount;
         Decision = initialDecision ?? (enabled
             ? AdaptiveCommandPolicy.Evaluate(true, connInfo.Encryption, 1, 1, null, true)
             : AdaptiveCommandDecision.Disabled);
+        _actualStrategyExecuted = Decision.StrategySummary;
     }
 
-    public void UpdateAdaptiveDecision(AdaptiveCommandDecision decision)
-        => Decision = decision;
+    public void UpdateAdaptiveDecision(AdaptiveCommandDecision decision, bool actualPreScanExecuted)
+    {
+        Decision = decision;
+        _actualPreScanExecuted = actualPreScanExecuted;
+        string actualPreTag = actualPreScanExecuted ? "PreScanExecuted" : "PreScanSkipped";
+        _actualStrategyExecuted = decision.Enabled
+            ? $"{decision.StrategySummary} [{actualPreTag}]"
+            : decision.StrategySummary;
+    }
+
+    public void QuarantineClientUntilCompleted(IRemoteStorageClient client, Task pendingOperation)
+    {
+        if (client == null) return;
+        lock (_quarantineSync)
+        {
+            if (_quarantinedClients.Add(client))
+            {
+                Interlocked.Increment(ref _quarantinedClientCount);
+            }
+        }
+        _ = DisposeQuarantinedAfterCompletionAsync(client, pendingOperation);
+    }
+
+    private async Task DisposeQuarantinedAfterCompletionAsync(IRemoteStorageClient client, Task pendingOperation)
+    {
+        try { await pendingOperation.ConfigureAwait(false); } catch { }
+        try { await client.DisposeAsync().ConfigureAwait(false); } catch { }
+        lock (_quarantineSync)
+        {
+            _quarantinedClients.Remove(client);
+        }
+    }
+
+    public bool IsClientQuarantined(IRemoteStorageClient? client)
+    {
+        if (client == null) return false;
+        lock (_quarantineSync)
+        {
+            return _quarantinedClients.Contains(client);
+        }
+    }
+
+    public void RecordProbeOutcome(bool fromSingleAtomicCommand)
+    {
+        if (fromSingleAtomicCommand) Interlocked.Increment(ref _atomicSingleRttProbes);
+        else Interlocked.Increment(ref _fallbackMultiRttProbes);
+    }
 
     public void NotifyConnectionGenerationChanged(long newGeneration)
     {
@@ -981,17 +1174,17 @@ public sealed class AutoCommand2SessionContext
         if (count > 0) Interlocked.Add(ref _mandatoryFreshSafetyChecks, count);
     }
 
-    /// <summary>
-    /// v2.4.1 (P2-05): コマンド送信イベントと応答イベントを厳密分離して記録する。
-    /// </summary>
     public void RecordWireObservation(WireCommandObservation obs)
     {
         if (string.IsNullOrWhiteSpace(obs.CommandVerb)) return;
         string verb = obs.CommandVerb.Trim().ToUpperInvariant();
-        long[] bucket = _wireCmdStats.GetOrAdd(verb, _ => new long[8]);
+        long[] bucket = _wireCmdStats.GetOrAdd(verb, _ => new long[9]);
+        if (obs.IsSyntheticStatusCode) Interlocked.Exchange(ref bucket[8], 1);
         if (obs.IsCommandSent)
         {
             Interlocked.Increment(ref bucket[0]);
+            string phase = string.IsNullOrWhiteSpace(obs.Phase) ? "Transfer" : obs.Phase;
+            _phaseWireSentCounts.AddOrUpdate(phase, 1, (_, prev) => prev + 1);
             return;
         }
         Interlocked.Increment(ref bucket[1]);
@@ -1007,8 +1200,8 @@ public sealed class AutoCommand2SessionContext
             else if (obs.ReplyCode is >= 500 and < 600)
             {
                 Interlocked.Increment(ref bucket[7]);
-                string errKey = $"{verb}:{obs.ReplyCode}";
-                _wire5xxBreakdown.AddOrUpdate(errKey, 1, (_, prev) => prev + 1);
+                string tag = obs.IsSyntheticStatusCode ? $"{verb}:syn_{obs.ReplyCode}" : $"{verb}:{obs.ReplyCode}";
+                _wire5xxBreakdown.AddOrUpdate(tag, 1, (_, prev) => prev + 1);
             }
             else if (obs.ReplyCode > 0)
             {
@@ -1060,6 +1253,7 @@ public sealed class AutoCommand2SessionContext
             long ok = Interlocked.Read(ref kv.Value[5]);
             long r4 = Interlocked.Read(ref kv.Value[6]);
             long r5 = Interlocked.Read(ref kv.Value[7]);
+            bool hasSyn = Interlocked.Read(ref kv.Value[8]) != 0;
             int repInt = (int)Math.Min(int.MaxValue, replies);
             int finInt = (int)Math.Min(int.MaxValue, finals);
             totalReplies += repInt;
@@ -1073,7 +1267,8 @@ public sealed class AutoCommand2SessionContext
                 TimeSpan.FromTicks(compTicks),
                 (int)Math.Min(int.MaxValue, ok),
                 (int)Math.Min(int.MaxValue, r4),
-                (int)Math.Min(int.MaxValue, r5));
+                (int)Math.Min(int.MaxValue, r5),
+                ContainsSyntheticStatusCodes: hasSyn);
         }
 
         long deltaHits = Math.Max(0, MetadataCache.HitCount - _baseCacheHits);
@@ -1081,6 +1276,12 @@ public sealed class AutoCommand2SessionContext
         long deltaInv = Math.Max(0, MetadataCache.InvalidationCount - _baseCacheInvalidations);
         long deltaEvict = Math.Max(0, MetadataCache.EvictionCount - _baseCacheEvictions);
         long deltaStale = Math.Max(0, MetadataCache.StaleStoreRejectionCount - _baseStaleRejections);
+        long deltaOversized = Math.Max(0, MetadataCache.OversizedListingRejectionCount - _baseOversizedRejections);
+        long deltaMutEvict = Math.Max(0, MetadataCache.MutationVersionEvictionCount - _baseMutationVerEvictions);
+
+        string scopeLabel = _phaseWireSentCounts.Count > 1
+            ? $"{MeasurementProtocolScope.Split('[')[0].Trim()} [{string.Join("+", _phaseWireSentCounts.Keys.OrderBy(k => k, StringComparer.Ordinal))}]"
+            : MeasurementProtocolScope;
 
         return new AutoCommand2Diagnostics(
             Enabled: Enabled,
@@ -1098,9 +1299,17 @@ public sealed class AutoCommand2SessionContext
             FallbackReasons: new Dictionary<string, int>(_fallbackReasons, StringComparer.Ordinal),
             WireCommandBreakdown: cmdMap,
             Wire5xxByCommandAndCode: new Dictionary<string, int>(_wire5xxBreakdown, StringComparer.OrdinalIgnoreCase),
-            MeasurementProtocolScope: MeasurementProtocolScope,
+            MeasurementProtocolScope: scopeLabel,
             TotalMeasuredWireReplies: totalReplies,
             TotalMeasuredFinalReplies: totalFinalReplies,
-            StaleCacheStoreRejections: (int)Math.Min(int.MaxValue, deltaStale));
+            StaleCacheStoreRejections: (int)Math.Min(int.MaxValue, deltaStale),
+            ActualStrategyExecuted: _actualStrategyExecuted,
+            ActualPreScanExecuted: _actualPreScanExecuted,
+            AtomicSingleRttProbeCount: Volatile.Read(ref _atomicSingleRttProbes),
+            FallbackMultiRttProbeCount: Volatile.Read(ref _fallbackMultiRttProbes),
+            OversizedDirectoryRejections: (int)Math.Min(int.MaxValue, deltaOversized),
+            MutationVersionEvictions: (int)Math.Min(int.MaxValue, deltaMutEvict),
+            QuarantinedClientCount: Volatile.Read(ref _quarantinedClientCount),
+            PhaseWireCommandSentCounts: new Dictionary<string, int>(_phaseWireSentCounts, StringComparer.Ordinal));
     }
 }

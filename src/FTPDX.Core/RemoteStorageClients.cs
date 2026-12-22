@@ -4074,13 +4074,13 @@ internal sealed class SftpRemoteStorageClient : IRemoteStorageClient
         => _onSftpWireCommandDetail = onWireCommandDetail;
     public void AttachWireCommandObservationObserver(Action<WireCommandObservation>? onWireCommandObservation)
         => _onSftpWireCommandObservation = onWireCommandObservation;
-    private void EmitNonFtpProbeObservation(string verb, int code, TimeSpan dur)
+    private void EmitNonFtpProbeObservation(string verb, int code, TimeSpan dur, bool isSyntheticCode = true)
     {
-        EmitNonFtpProbeObservation(verb, code, dur);
+        _onSftpWireCommandDetail?.Invoke(verb, code, dur);
         if (_onSftpWireCommandObservation != null)
         {
-            _onSftpWireCommandObservation(new WireCommandObservation(verb, IsCommandSent: true, 0, false, TimeSpan.Zero, TimeSpan.Zero));
-            _onSftpWireCommandObservation(new WireCommandObservation(verb, IsCommandSent: false, code, IsFinalReply: true, dur, dur));
+            _onSftpWireCommandObservation(new WireCommandObservation(verb, IsCommandSent: true, 0, false, TimeSpan.Zero, TimeSpan.Zero, IsSyntheticStatusCode: isSyntheticCode));
+            _onSftpWireCommandObservation(new WireCommandObservation(verb, IsCommandSent: false, code, IsFinalReply: true, dur, dur, IsSyntheticStatusCode: isSyntheticCode));
         }
     }
 
@@ -5714,13 +5714,13 @@ internal sealed class WebDavRemoteStorageClient : IRemoteStorageClient
         => _onDavWireCommandDetail = onWireCommandDetail;
     public void AttachWireCommandObservationObserver(Action<WireCommandObservation>? onWireCommandObservation)
         => _onDavWireCommandObservation = onWireCommandObservation;
-    private void EmitNonFtpProbeObservation(string verb, int code, TimeSpan dur)
+    private void EmitNonFtpProbeObservation(string verb, int code, TimeSpan dur, bool isSyntheticCode = false)
     {
-        EmitNonFtpProbeObservation(verb, code, dur);
+        _onDavWireCommandDetail?.Invoke(verb, code, dur);
         if (_onDavWireCommandObservation != null)
         {
-            _onDavWireCommandObservation(new WireCommandObservation(verb, IsCommandSent: true, 0, false, TimeSpan.Zero, TimeSpan.Zero));
-            _onDavWireCommandObservation(new WireCommandObservation(verb, IsCommandSent: false, code, IsFinalReply: true, dur, dur));
+            _onDavWireCommandObservation(new WireCommandObservation(verb, IsCommandSent: true, 0, false, TimeSpan.Zero, TimeSpan.Zero, IsSyntheticStatusCode: isSyntheticCode));
+            _onDavWireCommandObservation(new WireCommandObservation(verb, IsCommandSent: false, code, IsFinalReply: true, dur, dur, IsSyntheticStatusCode: isSyntheticCode));
         }
     }
 
@@ -5755,7 +5755,7 @@ internal sealed class WebDavRemoteStorageClient : IRemoteStorageClient
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch
         {
-            if (sw != null) { sw.Stop(); EmitNonFtpProbeObservation("PROPFIND", 500, sw.Elapsed); }
+            if (sw != null) { sw.Stop(); EmitNonFtpProbeObservation("PROPFIND", 500, sw.Elapsed, isSyntheticCode: true); }
             return new RemoteFileMetadataProbe(RemoteFileExistence.Unknown, -1L, RemoteMetadataProbeStatus.Unknown, DateTime.MinValue, RemoteMetadataProbeStatus.Unknown, FromSingleAtomicCommand: false);
         }
     }
@@ -6979,13 +6979,13 @@ internal sealed class S3RemoteStorageClient : IRemoteStorageClient
         => _onS3WireCommandDetail = onWireCommandDetail;
     public void AttachWireCommandObservationObserver(Action<WireCommandObservation>? onWireCommandObservation)
         => _onS3WireCommandObservation = onWireCommandObservation;
-    private void EmitNonFtpProbeObservation(string verb, int code, TimeSpan dur)
+    private void EmitNonFtpProbeObservation(string verb, int code, TimeSpan dur, bool isSyntheticCode = false)
     {
-        EmitNonFtpProbeObservation(verb, code, dur);
+        _onS3WireCommandDetail?.Invoke(verb, code, dur);
         if (_onS3WireCommandObservation != null)
         {
-            _onS3WireCommandObservation(new WireCommandObservation(verb, IsCommandSent: true, 0, false, TimeSpan.Zero, TimeSpan.Zero));
-            _onS3WireCommandObservation(new WireCommandObservation(verb, IsCommandSent: false, code, IsFinalReply: true, dur, dur));
+            _onS3WireCommandObservation(new WireCommandObservation(verb, IsCommandSent: true, 0, false, TimeSpan.Zero, TimeSpan.Zero, IsSyntheticStatusCode: isSyntheticCode));
+            _onS3WireCommandObservation(new WireCommandObservation(verb, IsCommandSent: false, code, IsFinalReply: true, dur, dur, IsSyntheticStatusCode: isSyntheticCode));
         }
     }
 
@@ -7014,16 +7014,19 @@ internal sealed class S3RemoteStorageClient : IRemoteStorageClient
                     modUtc > DateTime.MinValue ? RemoteMetadataProbeStatus.Succeeded : RemoteMetadataProbeStatus.Unknown,
                     FromSingleAtomicCommand: true);
             }
-            if (await PrefixHasAnyObjectAsync(bucket, key, ct).ConfigureAwait(false))
+            var listSw = (_onS3WireCommandDetail != null || _onS3WireCommandObservation != null) ? Stopwatch.StartNew() : null;
+            bool hasPrefix = await PrefixHasAnyObjectAsync(bucket, key, ct).ConfigureAwait(false);
+            if (listSw != null) { listSw.Stop(); EmitNonFtpProbeObservation("S3_LIST_PREFIX", 200, listSw.Elapsed, isSyntheticCode: true); }
+            if (hasPrefix)
             {
                 return new RemoteFileMetadataProbe(RemoteFileExistence.DirectoryConflict, -1L, RemoteMetadataProbeStatus.Unknown, DateTime.MinValue, RemoteMetadataProbeStatus.Unknown, FromSingleAtomicCommand: false);
             }
-            return new RemoteFileMetadataProbe(RemoteFileExistence.NotFound, -1L, RemoteMetadataProbeStatus.Unknown, DateTime.MinValue, RemoteMetadataProbeStatus.Unknown, FromSingleAtomicCommand: true);
+            return new RemoteFileMetadataProbe(RemoteFileExistence.NotFound, -1L, RemoteMetadataProbeStatus.Unknown, DateTime.MinValue, RemoteMetadataProbeStatus.Unknown, FromSingleAtomicCommand: false);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch
         {
-            if (sw != null) { sw.Stop(); EmitNonFtpProbeObservation("S3_HEAD", 500, sw.Elapsed); }
+            if (sw != null) { sw.Stop(); EmitNonFtpProbeObservation("S3_HEAD", 500, sw.Elapsed, isSyntheticCode: true); }
             return new RemoteFileMetadataProbe(RemoteFileExistence.Unknown, -1L, RemoteMetadataProbeStatus.Unknown, DateTime.MinValue, RemoteMetadataProbeStatus.Unknown, FromSingleAtomicCommand: false);
         }
     }

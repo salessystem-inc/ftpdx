@@ -550,7 +550,13 @@ public sealed record TransferPerformanceReport(
                 string avgCmdPerFile = CompletedFiles > 0 && ac2.TotalMeasuredWireCommands > 0
                     ? $" / AvgCmdPerFile={ac2.TotalMeasuredWireCommands / (double)CompletedFiles:0.00}"
                     : "";
-                sb.AppendLine($"Auto-Command 2.0 ({(ac2.Enabled ? "ON" : "OFF")} / {ac2.AdaptiveStrategy})：EstDedup={ac2.DeduplicatedCommands:N0} / Coalesced={ac2.CoalescedQueries:N0} / BatchCacheHit={ac2.MetadataCacheHits:N0} / Miss={ac2.MetadataCacheMisses:N0}{hitRateStr} / Inv={ac2.MetadataCacheInvalidations:N0} / Evict={ac2.MetadataCacheEvictions:N0} / StaleRej={ac2.StaleCacheStoreRejections:N0} / CapSkip={ac2.UnsupportedCommandSkips:N0} / ConnReuse={ac2.ConnectionReuses:N0} / Fallback={ac2.FallbackCount:N0} / FreshSafety={ac2.MandatoryFreshSafetyChecks:N0}{avgCmdPerFile}");
+                string stratLabel = !string.IsNullOrEmpty(ac2.ActualStrategyExecuted) && !string.Equals(ac2.ActualStrategyExecuted, ac2.AdaptiveStrategy, StringComparison.Ordinal)
+                    ? $"rec={ac2.AdaptiveStrategy} / actual={ac2.ActualStrategyExecuted}"
+                    : ac2.AdaptiveStrategy;
+                string phaseTxt = ac2.PhaseWireCommandSentCounts is { Count: > 0 }
+                    ? $" / Phases=[{string.Join(",", ac2.PhaseWireCommandSentCounts.OrderBy(kv => kv.Key, StringComparer.Ordinal).Select(kv => $"{kv.Key}:{kv.Value:N0}"))}]"
+                    : "";
+                sb.AppendLine($"Auto-Command 2.0 ({(ac2.Enabled ? "ON" : "OFF")} / {stratLabel})：EstDedup={ac2.DeduplicatedCommands:N0} / Coalesced={ac2.CoalescedQueries:N0} / AtomicProbe={ac2.AtomicSingleRttProbeCount:N0} / MultiProbe={ac2.FallbackMultiRttProbeCount:N0} / BatchCacheHit={ac2.MetadataCacheHits:N0} / Miss={ac2.MetadataCacheMisses:N0}{hitRateStr} / Inv={ac2.MetadataCacheInvalidations:N0} / Evict={ac2.MetadataCacheEvictions:N0} / OversizeRej={ac2.OversizedDirectoryRejections:N0} / StaleRej={ac2.StaleCacheStoreRejections:N0} / Quarantine={ac2.QuarantinedClientCount:N0} / CapSkip={ac2.UnsupportedCommandSkips:N0} / ConnReuse={ac2.ConnectionReuses:N0} / Fallback={ac2.FallbackCount:N0} / FreshSafety={ac2.MandatoryFreshSafetyChecks:N0}{avgCmdPerFile}{phaseTxt}");
                 if (ac2.WireCommandBreakdown.Count > 0)
                 {
                     string wireVerbSummary = string.Join(", ", ac2.WireCommandBreakdown.Values
@@ -748,6 +754,14 @@ public sealed record TransferPerformanceReport(
             {
                 enabled = ac2.Enabled,
                 adaptiveStrategy = ac2.AdaptiveStrategy,
+                actualStrategyExecuted = ac2.ActualStrategyExecuted,
+                actualPreScanExecuted = ac2.ActualPreScanExecuted,
+                atomicSingleRttProbeCount = ac2.AtomicSingleRttProbeCount,
+                fallbackMultiRttProbeCount = ac2.FallbackMultiRttProbeCount,
+                oversizedDirectoryRejections = ac2.OversizedDirectoryRejections,
+                mutationVersionEvictions = ac2.MutationVersionEvictions,
+                quarantinedClientCount = ac2.QuarantinedClientCount,
+                phaseWireCommandSentCounts = ac2.PhaseWireCommandSentCounts,
                 deduplicatedCommands = ac2.DeduplicatedCommands,
                 coalescedQueries = ac2.CoalescedQueries,
                 metadataCacheHits = ac2.MetadataCacheHits,
@@ -782,7 +796,8 @@ public sealed record TransferPerformanceReport(
                         totalWaitMs = Math.Round(kv.Value.TotalCompletionDuration.TotalMilliseconds, 2),
                         successCount = kv.Value.SuccessCount,
                         transient4xxCount = kv.Value.Transient4xxCount,
-                        permanent5xxCount = kv.Value.Permanent5xxCount
+                        permanent5xxCount = kv.Value.Permanent5xxCount,
+                        containsSyntheticStatusCodes = kv.Value.ContainsSyntheticStatusCodes
                     }),
                 wire5xxByCommandAndCode = ac2.Wire5xxByCommandAndCode
             } : null

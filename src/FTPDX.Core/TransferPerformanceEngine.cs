@@ -2326,7 +2326,9 @@ internal sealed class UploadBatchOptimizationContext
     public async Task PreScanParentDirectoriesCoreAsync(
         IReadOnlyList<string> orderedDirs,
         Func<string, CancellationToken, Task<(bool Exists, bool ConfirmedAbsent, FtpListItem[] Items, bool HasDotVisibility)>> probeDirectoryAsync,
-        CancellationToken ct)
+        CancellationToken ct,
+        Func<string, object?>? onBeforeDirectoryProbe = null,
+        Action<string, object?, bool, bool, FtpListItem[], bool>? onDirectoryProbed = null)
     {
         foreach (string dir in orderedDirs)
         {
@@ -2366,9 +2368,11 @@ internal sealed class UploadBatchOptimizationContext
             try
             {
                 if (_dirCache.ContainsKey(norm)) continue;
+                object? preProbeToken = onBeforeDirectoryProbe?.Invoke(norm);
                 var (exists, confirmedAbsent, items, hasDotVisibility) = await probeDirectoryAsync(norm, ct);
                 if (exists) StoreExistingDirectoryListing(norm, items, hasDotVisibility);
                 else if (confirmedAbsent) StoreConfirmedAbsentDirectory(norm);
+                onDirectoryProbed?.Invoke(norm, preProbeToken, exists, confirmedAbsent, items, hasDotVisibility);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
             catch { }
@@ -2386,13 +2390,15 @@ internal sealed class UploadBatchOptimizationContext
         IReadOnlyList<string> orderedDirs,
         int maxParallelism,
         Func<int, string, CancellationToken, Task<(bool Exists, bool ConfirmedAbsent, FtpListItem[] Items, bool HasDotVisibility)>> probeDirectoryByWorkerAsync,
-        CancellationToken ct)
+        CancellationToken ct,
+        Func<string, object?>? onBeforeDirectoryProbe = null,
+        Action<string, object?, bool, bool, FtpListItem[], bool>? onDirectoryProbed = null)
     {
         if (orderedDirs == null || orderedDirs.Count == 0) return;
         int workers = Math.Clamp(maxParallelism, 1, 8);
         if (workers == 1)
         {
-            await PreScanParentDirectoriesCoreAsync(orderedDirs, (dir, tok) => probeDirectoryByWorkerAsync(0, dir, tok), ct);
+            await PreScanParentDirectoriesCoreAsync(orderedDirs, (dir, tok) => probeDirectoryByWorkerAsync(0, dir, tok), ct, onBeforeDirectoryProbe, onDirectoryProbed);
             return;
         }
 
@@ -2447,9 +2453,11 @@ internal sealed class UploadBatchOptimizationContext
                     ct.ThrowIfCancellationRequested();
                     try
                     {
+                        object? preProbeToken = onBeforeDirectoryProbe?.Invoke(norm);
                         var (exists, confirmedAbsent, items, hasDotVisibility) = await probeDirectoryByWorkerAsync(0, norm, ct);
                         if (exists) StoreExistingDirectoryListing(norm, items, hasDotVisibility);
                         else if (confirmedAbsent) StoreConfirmedAbsentDirectory(norm);
+                        onDirectoryProbed?.Invoke(norm, preProbeToken, exists, confirmedAbsent, items, hasDotVisibility);
                     }
                     catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
                     catch { }
@@ -2472,9 +2480,11 @@ internal sealed class UploadBatchOptimizationContext
                         try
                         {
                             if (_dirCache.ContainsKey(norm)) continue;
+                            object? preProbeToken = onBeforeDirectoryProbe?.Invoke(norm);
                             var (exists, confirmedAbsent, items, hasDotVisibility) = await probeDirectoryByWorkerAsync(capturedWorkerId, norm, ct);
                             if (exists) StoreExistingDirectoryListing(norm, items, hasDotVisibility);
                             else if (confirmedAbsent) StoreConfirmedAbsentDirectory(norm);
+                            onDirectoryProbed?.Invoke(norm, preProbeToken, exists, confirmedAbsent, items, hasDotVisibility);
                         }
                         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
                         catch { }

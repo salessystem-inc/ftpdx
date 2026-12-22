@@ -5,7 +5,7 @@
 # FTPDX システム全体仕様書
 
 - **プロダクト名**: FTPDX
-- **バージョン**: v2.4.3
+- **バージョン**: v2.4.4
 - **作成者**: salessystem-inc
 - **公式サイト**: https://ftpdx.jp/
 - **リポジトリ**: https://github.com/salessystem-inc/ftpdx
@@ -38,7 +38,7 @@
 | 多言語アーキテクチャ | 組込 `ja` / `en` + 外部 JSON 言語パック (`lang\*.json` / `%AppData%\FTPDX\lang\*.json`) |
 | ビルド方式 | `.bat` 1回実行による OS自動判別・.NET 10 SDK自動導入・単一 `.exe` 生成 |
 | CI/CD 自動配布 | GitHub Actions (`windows-latest`) による自動ビルド・タグリリース |
-| 配布形態 | ポータブル版（`dist\FTPDX.exe` / `dist-standalone\FTPDX.exe`）および Windows インストーラー版（`dist-installer\FTPDX_Setup_v2.4.3.exe` / `dist-installer-standalone\FTPDX_Setup_v2.4.3_standalone.exe`） |
+| 配布形態 | ポータブル版（`dist\FTPDX.exe` / `dist-standalone\FTPDX.exe`）および Windows インストーラー版（`dist-installer\FTPDX_Setup_v2.4.4.exe` / `dist-installer-standalone\FTPDX_Setup_v2.4.4_standalone.exe`） |
 
 ---
 
@@ -147,7 +147,7 @@ ftpdx/
   "code": "ko",
   "name": "한국어",
   "author": "Contributor Name",
-  "version": "2.4.3",
+  "version": "2.4.4",
   "strings": {
     "menu.conn": "연결(&C)"
   }
@@ -170,7 +170,7 @@ ftpdx/
 - `src/FTPDX.Core/SynchronizedBrowsingHelper.cs`: 異なる絶対パス起点間の双方向フォルダ連動解決・範囲外検知ヘルパー。
 - `src/FTPDX.Core/ServerProtectionPolicy.cs`: 環境区分・識別カラー・保護レベル（通常／確認強化／読み取り専用）・9 項目転送計画ガード・シンボリックリンク実体解決対応の作業フォルダ境界検証。
 
-## Auto-Compression（通信時自動圧縮）＆ v2.4.3 高速化仕様
+## Auto-Compression（通信時自動圧縮）＆ v2.4.4 高速化仕様
 
 - **概要（既定 ON）**: 対応するサーバー・プロトコルとの通信経路上のみでデータを透過的に自動圧縮し、サーバーやローカル PC に保存されるファイルの内容・拡張子・サイズ・SHA-256 ハッシュを一切変更せずに通信量を削減します（サーバー側への追加ソフト設置・設定変更不要）。
 - **プロトコル別対応状況**:
