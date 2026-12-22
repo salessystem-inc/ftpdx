@@ -1,4 +1,4 @@
-# FTPDX v2.4.0 Auto-Command 2.0 設計書
+# FTPDX v2.4.1 Auto-Command 2.0 設計書
 
 ## 1. 概要と目的
 **Auto-Command 2.0** は、Auto-Recovery 2.1 で確立したデータ保護・安全性（ジャーナル Schema 13・保全マニフェスト Schema 3・安全な二段階切替・自動バックアップ・誤アップロード防止）を一切犠牲にすることなく、不要な通信コマンド発行回数とネットワーク往復回数（RTT）を構造的に削減する共通最適化基盤です（既定 ON・UI/設定から OFF 切替可能）。
@@ -15,7 +15,7 @@
 
 ## 3. 通信コマンド分類（削減・統合 vs 安全性維持のため非削減）
 
-| 処理フェーズ | v2.3 系（従来） | v2.4.0 Auto-Command 2.0 ON | 削減・統合の根拠 |
+| 処理フェーズ | v2.3 系（従来） | v2.4.1 Auto-Command 2.0 ON | 削減・統合の根拠 |
 | :--- | :--- | :--- | :--- |
 | **事前存在確認（上書き一括時）** | ファイルごとに `EXIST` (`MLST`/LIST) + `SIZE` | Smart Metadata Cache ヒットで **0 RTT**（サイズも引継） | PreScan 取得済みの構造化一覧を再利用（大小文字衝突・ドット不可視時はライブ検証へフォールバック） |
 | **バックアップ直前検証 (`VerifyOrRebackup`)** | `EXIST` + `SIZE` + `MDTM`（**3 RTT**） | `ProbeRemoteFileMetadataAtomicAsync`（**1 RTT**） | 単一 `MLST` / `LSTAT` / `PROPFIND` / `HEAD` で全属性を同時確定 |
@@ -40,3 +40,13 @@
 1. **二段階切替時の `EnsureTempReadyBeforeSwapAsync` 2 回実行の精査**: 既存ファイル上書きで直接切替をスキップする場合、バックアップ再退避を伴わない経路での TEMP 再検証の統合可否を実機ログで評価する余地があります。
 2. **ジャーナルバッチ書込（WAL グループコミット）**: 高速回線・高並列時のローカルディスク `Flush(true)` 競合（前回実機ログ 38.654s 累積）は、耐障害性不変条件を保ったまま I/O ロック競合を緩和する研究余地があります。
 3. **実機 WAN ベンチマークによる定量的チューニング**: `benchmarks/` 同梱スクリプトを用いて、通常 534 ファイルおよび 1,000〜10,000 ファイル環境（RTT 0〜200ms）で FileZilla / WinSCP / FFFTP との実測比較を実施し、AdaptiveCommandPolicy の閾値を最適化します。
+
+## 6. v2.4.1 安全性確立・計測精度強化の更新点
+- **P1-01（退避直前の最新統合プローブ化）**: 旧ファイル退避 (`MAIN -> OLD`) 直前に必ず最新の `ProbeMainMetadataAtomicAsync()` を実行し、過去プローブ結果の再利用を廃止。存在・通常ファイル種別・最新サイズを 1 RTT で検証し、途中ディレクトリ化やサイズ変化を確実に検知。
+- **P1-02（ダウンロード最終スキップの最新確認強制）**: `ShouldSkipSameSizeDownloadWithLiveRemoteSizeAsync` でキャッシュサイズを一切返却せず、1 RTT の最新ライブプローブで存在・通常ファイル種別・最新サイズを毎回確認。
+- **P2-01（Windows 版 OFF 設定永続化）**: `MainForm.cs` 起動時の `ApplyTransferSettings(_settings)` 適用・保存漏れ修正・`_chkAutoPipeline` イベントからの不要コード除去により Windows/macOS/Linux の設定動作を統一。
+- **P2-02（原子的世代検証キャッシュ・全操作無効化・Single-Flight 接続寿命保護）**: `CaptureStoreToken()`＋`TryStoreDirectoryListingIfVersionMatches()`・`ClearAll()` エポック・`bindLeaderLifetime` による先行ワーカー中断時の接続競合防止・転送バッチ単位キャッシュ隔離・手動削除／リネーム／フォルダ作成／再読込／復旧／再接続時の無効化を実装。
+- **P2-03（MLST `modify` 解析）**: RFC 3659 UTC 時刻＋小数秒を `ParseRawMlstReply()` で解析し、MLST 応答のみで必要属性が揃う場合の不要な `MDTM` 発行を排除。
+- **P2-04（Adaptive Command Optimization 実反映）**: 実サーバーの構造化一覧対応（`DetectActiveServerStructuredListingSupport`）・ディレクトリ規模を判定へ反映し、`PreferDirectoryListingPreScan` を実際の PreScan 実行可否および `DirectoryEnsureCoalescer` へ接続。
+- **P2-05（実送信コマンド数・応答数・完了応答数の厳密分離）**: `WireCommandObservation` により `STOR` (`150`+`226`) 等を `SentCount=1, ReplyCount=2, FinalReplyCount=1` として正確計上、未応答失敗コマンドも `SentCount` へ含め、バッチ単位キャッシュ統計と OFF 時非計上を徹底。
+- **P2-06（実測 WAN ベンチマークエンジン）**: `FTPDX_BENCH_RUN=1` 連携により、RTT 0/1/10/30/50/100/200ms・534/1,000/10,000 ファイル条件で実転送時間・実測 RTT・サーバー受信コマンド数・files/s・MiB/s・SHA-256 一致率を CSV/JSON へ直接出力。

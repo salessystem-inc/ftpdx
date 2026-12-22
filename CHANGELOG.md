@@ -1,3 +1,16 @@
+## [2.4.1] - 2026-12-22
+
+### Auto-Command 2.0 安全性確立・計測精度向上・実測 WAN ベンチマーク完成（v2.4.0 レビュー P1×2・P2×6 全8件の完全修正・Schema 13 / マニフェスト Schema 3 維持）
+- **P1-01（旧ファイル退避直前の最新統合プローブ化）**: `ExecuteSafeUploadCoreAsync()` で過去の `lastFreshPreSwapMainProbe` 再利用を完全廃止し、`MAIN -> OLD` 退避直前に最新の `ProbeMainMetadataAtomicAsync()` を必ず実行。存在・通常ファイル種別・最新サイズを 1 RTT で取得し、途中ディレクトリ置換やサイズ変化を確実に検知・保護。
+- **P1-02（ダウンロード最終スキップ判定のライブ確認強制）**: `ShouldSkipSameSizeDownloadWithLiveRemoteSizeAsync` へ渡すサイズ照会から古いキャッシュ返却を完全除去し、毎回最新のサーバー状態（Auto-Command 2.0 ON 時は 1 RTT 統合プローブ）を確認して外部更新ファイルの見逃しスキップを根絶。
+- **P2-01（Windows 版 Auto-Command 2.0 OFF 設定の再起動後反映）**: `MainForm.cs` 起動時に共通の `_engine.ApplyTransferSettings(_settings)` と `_chkAutoCommand2.Checked = _settings.EnableAutoCommand2` を適用し、`_chkAutoPipeline.CheckedChanged` に混入していた不要更新を除去、`SaveCurrentSettings()` へ保存を追加して Windows・macOS・Linux の設定動作を統一。
+- **P2-02（原子的世代検証キャッシュ・全操作無効化・Single-Flight 接続寿命保護）**: `BoundedSmartMetadataCache` へ `CaptureStoreToken()`＋`TryStoreDirectoryListingIfVersionMatches()` および `ClearAll()` エポックを導入して無効化後の古い結果復活を遮断。転送バッチ単位のキャッシュ隔離・ワーカー再接続時の接続世代更新・手動削除／リネーム／フォルダ作成／一覧再読込／復旧時の即時無効化・`SingleFlightCoalescer` の `bindLeaderLifetime` による接続競合防止を実装。
+- **P2-03（MLST `modify` 属性解析と不要 `MDTM` 削減）**: `FtpRemoteStorageClient.ParseRawMlstReply()` へ RFC 3659 UTC 時刻＋小数秒解析（`TryParseMlstModifyUtc`）を追加し、MLST 応答で必要属性が揃う場合の不要な `MDTM` 発行を排除（`TryExecuteRawMlstObjectInfoDetailedAsync` によりフォールバック時は `FromSingleAtomicCommand = false` を正確に記録）。
+- **P2-04（Adaptive Command Optimization の実処理連動）**: `DetectActiveServerStructuredListingSupport()` により実際のサーバー対応機能・ディレクトリ規模を取得し、PreScan 実行判断（`PreferDirectoryListingPreScan`）および `DirectoryEnsureCoalescer` を実転送経路へ接続。
+- **P2-05（通信コマンド送信数・応答数・完了応答数の厳密分離）**: `WireCommandObservation` により `Command:` 送信時点で `SentCount` を計上（未応答失敗コマンドも含む）、`150`＋`226` 等の複数応答を `ReplyCount` / `FinalReplyCount`・初期応答待ち／完了待ちへ分離。キャッシュ統計をバッチ単位の純増集計とし、OFF 時の誤計上を禁止。
+- **P2-06（実用的な WAN ベンチマークエンジンとスクリプト完成）**: `benchmarks/run_ftpdx_v241_benchmark.ps1` / `.sh` から `FTPDX_BENCH_RUN=1` で起動し、RTT 0/1/10/30/50/100/200ms・任意ファイル数（534/1,000/10,000 等）・反復回数で実転送時間・実測 RTT・サーバー受信コマンド数・files/s・MiB/s・SHA-256 一致率を CSV/JSON 出力する実測エンジンを実装。
+- **回帰テスト追加（`AutoCommand2Tests.cs` 計 12 `[Fact]`）**: P1-01（退避直前ディレクトリ置換・サイズ変化検知）、P1-02（100KB→200KB 外部更新時のスキップ防止）、P2-01/02/03/04/05（起動設定反映・原子的世代拒否・リーダー中断再選出・MLST `modify` 解析＆`MDTM`=0 検証・`STOR` 150/226 正確集計）、P2-06（WAN ベンチマークエンジン CSV/JSON 出力）を追加。
+
 ## [2.4.0] - 2026-12-22
 
 ### Auto-Command 2.0 ― 通信コマンド・ネットワーク往復回数の徹底最適化（Auto-Recovery 2.1・Schema 13 / マニフェスト Schema 3 完全維持）

@@ -24,7 +24,7 @@ namespace FTPDX.Desktop;
 
 public sealed class MainWindow : Window
 {
-    private const string AppVersion = "2.4.0";
+    private const string AppVersion = "2.4.1";
 
     private readonly FtpTransferEngine _engine = new();
     private readonly AppSettings _settings;
@@ -111,7 +111,7 @@ public sealed class MainWindow : Window
     private CancellationTokenSource? _remoteMutationCts;
     private DateTime _transferStartedUtc;
     private ProtocolAdvancedOptions _advancedOptions = new("", "/", "", "ap-northeast-1", false, false, "");
-    // v2.4.0 (P1-01): Windows / macOS・Linux 共通の明示設定状態管理（ポート・WebDAVベースパス・S3 HTTP）
+    // v2.4.1 (P1-01): Windows / macOS・Linux 共通の明示設定状態管理（ポート・WebDAVベースパス・S3 HTTP）
     private readonly FtpTransferEngine.ConnectionUiExplicitState _connExplicitState = new();
     private bool _suppressPortExplicitTracking;
     private string _localSortColumn = "name";
@@ -285,9 +285,7 @@ public sealed class MainWindow : Window
     {
         _settings = settings;
         _engine.EnableDetailedPerformanceLog = _settings.EnableDetailedPerformanceLog;
-        _engine.EnableAutoCompression = _settings.EnableAutoCompression;
-        _engine.EnableAutoPipeline = _settings.EnableAutoPipeline;
-        _engine.EnableAutoCommand2 = _settings.EnableAutoCommand2;
+        _engine.ApplyTransferSettings(_settings);
         _engine.AutoRecoveryMode = _settings.AutoRecoveryMode;
         _engine.EnableAutoRecoveryCircuitBreaker = _settings.EnableAutoRecoveryCircuitBreaker;
         _engine.EnableAutoReevaluateManualReview = _settings.EnableAutoReevaluateManualReview;

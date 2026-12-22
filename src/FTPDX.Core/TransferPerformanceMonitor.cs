@@ -550,14 +550,14 @@ public sealed record TransferPerformanceReport(
                 string avgCmdPerFile = CompletedFiles > 0 && ac2.TotalMeasuredWireCommands > 0
                     ? $" / AvgCmdPerFile={ac2.TotalMeasuredWireCommands / (double)CompletedFiles:0.00}"
                     : "";
-                sb.AppendLine($"Auto-Command 2.0 ({(ac2.Enabled ? "ON" : "OFF")} / {ac2.AdaptiveStrategy})：Dedup={ac2.DeduplicatedCommands:N0} / Coalesced={ac2.CoalescedQueries:N0} / CacheHit={ac2.MetadataCacheHits:N0} / Miss={ac2.MetadataCacheMisses:N0}{hitRateStr} / Inv={ac2.MetadataCacheInvalidations:N0} / Evict={ac2.MetadataCacheEvictions:N0} / CapSkip={ac2.UnsupportedCommandSkips:N0} / ConnReuse={ac2.ConnectionReuses:N0} / Fallback={ac2.FallbackCount:N0} / FreshSafety={ac2.MandatoryFreshSafetyChecks:N0}{avgCmdPerFile}");
+                sb.AppendLine($"Auto-Command 2.0 ({(ac2.Enabled ? "ON" : "OFF")} / {ac2.AdaptiveStrategy})：EstDedup={ac2.DeduplicatedCommands:N0} / Coalesced={ac2.CoalescedQueries:N0} / BatchCacheHit={ac2.MetadataCacheHits:N0} / Miss={ac2.MetadataCacheMisses:N0}{hitRateStr} / Inv={ac2.MetadataCacheInvalidations:N0} / Evict={ac2.MetadataCacheEvictions:N0} / StaleRej={ac2.StaleCacheStoreRejections:N0} / CapSkip={ac2.UnsupportedCommandSkips:N0} / ConnReuse={ac2.ConnectionReuses:N0} / Fallback={ac2.FallbackCount:N0} / FreshSafety={ac2.MandatoryFreshSafetyChecks:N0}{avgCmdPerFile}");
                 if (ac2.WireCommandBreakdown.Count > 0)
                 {
                     string wireVerbSummary = string.Join(", ", ac2.WireCommandBreakdown.Values
-                        .OrderByDescending(v => v.Count)
+                        .OrderByDescending(v => v.SentCount)
                         .Take(10)
-                        .Select(v => $"{v.Command}={v.Count:N0}(avg {v.AverageWaitMs:0.0}ms, 5xx={v.Permanent5xxCount})"));
-                    sb.AppendLine($"実通信コマンド内訳：{wireVerbSummary}");
+                        .Select(v => $"{v.Command}=sent:{v.SentCount:N0}/rep:{v.ReplyCount:N0}(init {v.AverageInitialReplyWaitMs:0.0}ms, comp {v.AverageWaitMs:0.0}ms, 5xx={v.Permanent5xxCount})"));
+                    sb.AppendLine($"実通信コマンド内訳({ac2.MeasurementProtocolScope})：{wireVerbSummary}");
                 }
                 if (ac2.Wire5xxByCommandAndCode.Count > 0)
                 {
@@ -760,7 +760,12 @@ public sealed record TransferPerformanceReport(
                 fallbackCount = ac2.FallbackCount,
                 fallbackReasons = ac2.FallbackReasons,
                 mandatoryFreshSafetyChecks = ac2.MandatoryFreshSafetyChecks,
+                measurementProtocolScope = ac2.MeasurementProtocolScope,
+                staleCacheStoreRejections = ac2.StaleCacheStoreRejections,
+                totalMeasuredWireCommandsSent = ac2.TotalMeasuredWireCommands,
                 totalMeasuredWireCommands = ac2.TotalMeasuredWireCommands,
+                totalMeasuredWireReplies = ac2.TotalMeasuredWireReplies,
+                totalMeasuredFinalReplies = ac2.TotalMeasuredFinalReplies,
                 avgWireCommandsPerCompletedFile = CompletedFiles > 0 && ac2.TotalMeasuredWireCommands > 0
                     ? Math.Round(ac2.TotalMeasuredWireCommands / (double)CompletedFiles, 3)
                     : (double?)null,
@@ -768,9 +773,13 @@ public sealed record TransferPerformanceReport(
                     kv => kv.Key,
                     kv => new
                     {
-                        count = kv.Value.Count,
+                        count = kv.Value.SentCount,
+                        sentCount = kv.Value.SentCount,
+                        replyCount = kv.Value.ReplyCount,
+                        finalReplyCount = kv.Value.FinalReplyCount,
+                        avgInitialReplyWaitMs = Math.Round(kv.Value.AverageInitialReplyWaitMs, 2),
                         avgWaitMs = Math.Round(kv.Value.AverageWaitMs, 2),
-                        totalWaitMs = Math.Round(kv.Value.TotalWaitDuration.TotalMilliseconds, 2),
+                        totalWaitMs = Math.Round(kv.Value.TotalCompletionDuration.TotalMilliseconds, 2),
                         successCount = kv.Value.SuccessCount,
                         transient4xxCount = kv.Value.Transient4xxCount,
                         permanent5xxCount = kv.Value.Permanent5xxCount

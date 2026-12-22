@@ -444,6 +444,7 @@ internal interface IRemoteStorageClient : IAsyncDisposable
     void AttachWireFtpTrafficObserver(Action<int, int, int, int>? onWireFtpTraffic) { }
     void AttachAutoCommandEventObserver(Action<AutoCommandEventKind>? onAutoCommandEvent) { }
     void AttachWireCommandDetailObserver(Action<string, int, TimeSpan>? onWireCommandDetail) { }
+    void AttachWireCommandObservationObserver(Action<WireCommandObservation>? onWireCommandObservation) { }
     void AttachAutoCommand2Context(AutoCommand2SessionContext? context) { }
     async Task<RemoteFileMetadataProbe> ProbeRemoteFileMetadataAtomicAsync(
         string remotePath,
@@ -1297,8 +1298,11 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
         private Action<int, int, int, int>? _wireObserver;
         private Action<int, int, int>? _legacyObserver;
         private Action<string, int, TimeSpan>? _detailObserver;
+        private Action<WireCommandObservation>? _obsObserver;
         private string _lastCommandVerb = "";
         private long _lastCommandStartTs;
+        private TimeSpan _lastInitialReplyWait = TimeSpan.Zero;
+        private bool _sawInitialReply;
         private int _totalCommands;
         private int _totalReplies;
         private int _successReplies;
@@ -1314,11 +1318,13 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
         public void SetObservers(
             Action<int, int, int, int>? wireObserver,
             Action<int, int, int>? legacyObserver,
-            Action<string, int, TimeSpan>? detailObserver = null)
+            Action<string, int, TimeSpan>? detailObserver = null,
+            Action<WireCommandObservation>? obsObserver = null)
         {
             _wireObserver = wireObserver;
             _legacyObserver = legacyObserver;
             _detailObserver = detailObserver;
+            _obsObserver = obsObserver;
         }
 
         private static string ExtractCommandVerb(ReadOnlySpan<char> cmdSpan)
@@ -1345,10 +1351,15 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
             if (msg.StartsWith("Command:", StringComparison.Ordinal))
             {
                 Interlocked.Increment(ref _totalCommands);
-                if (_detailObserver != null)
+                if (_detailObserver != null || _obsObserver != null)
                 {
                     _lastCommandVerb = ExtractCommandVerb(msg.AsSpan(8));
                     _lastCommandStartTs = Stopwatch.GetTimestamp();
+                    _lastInitialReplyWait = TimeSpan.Zero;
+                    _sawInitialReply = false;
+                    _obsObserver?.Invoke(new WireCommandObservation(
+                        _lastCommandVerb, IsCommandSent: true, ReplyCode: 0, IsFinalReply: false,
+                        InitialReplyWait: TimeSpan.Zero, TotalCompletionWait: TimeSpan.Zero));
                 }
                 _wireObserver?.Invoke(1, 0, 0, 0);
                 return;
@@ -1363,6 +1374,7 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
                     (rest.Length == 3 || rest[3] == ' '))
                 {
                     int code = (rest[0] - '0') * 100 + (rest[1] - '0') * 10 + (rest[2] - '0');
+                    bool isFinal = code < 100 || code >= 200;
                     int succ = 0, trans = 0, perm = 0;
                     char first = rest[0];
                     if (first == '4') { trans = 1; Interlocked.Increment(ref _transientErrorReplies); }
@@ -1371,12 +1383,23 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
                     Interlocked.Increment(ref _totalReplies);
                     _wireObserver?.Invoke(0, succ, trans, perm);
                     _legacyObserver?.Invoke(1, 0, 0);
-                    if (_detailObserver != null)
+                    if (_detailObserver != null || _obsObserver != null)
                     {
                         string verb = string.IsNullOrEmpty(_lastCommandVerb) ? "REPLY" : _lastCommandVerb;
                         long startTs = _lastCommandStartTs;
                         TimeSpan elapsed = startTs > 0 ? Stopwatch.GetElapsedTime(startTs) : TimeSpan.Zero;
-                        _detailObserver(verb, code, elapsed);
+                        if (!_sawInitialReply)
+                        {
+                            _lastInitialReplyWait = elapsed;
+                            _sawInitialReply = true;
+                        }
+                        _obsObserver?.Invoke(new WireCommandObservation(
+                            verb, IsCommandSent: false, ReplyCode: code, IsFinalReply: isFinal,
+                            InitialReplyWait: _lastInitialReplyWait, TotalCompletionWait: elapsed));
+                        if (isFinal)
+                        {
+                            _detailObserver?.Invoke(verb, code, elapsed);
+                        }
                     }
                 }
             }
@@ -1388,6 +1411,7 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
     private Action<int, int, int, int>? _onWireFtpTraffic;
     private Action<AutoCommandEventKind>? _onAutoCommandEvent;
     private Action<string, int, TimeSpan>? _onWireCommandDetail;
+    private Action<WireCommandObservation>? _onWireCommandObservation;
     private AutoCommand2SessionContext? _autoCommand2Ctx;
     internal int ObservedWireCommandCount => _wireLogger.TotalCommands;
     internal int ObservedWireReplyCount => _wireLogger.TotalReplies;
@@ -1406,19 +1430,25 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
     public void AttachAutoCommandTelemetryObserver(Action<int, int, int>? onAutoCommandTelemetry)
     {
         _onAutoCommandTelemetry = onAutoCommandTelemetry;
-        _wireLogger.SetObservers(_onWireFtpTraffic, _onAutoCommandTelemetry, _onWireCommandDetail);
+        _wireLogger.SetObservers(_onWireFtpTraffic, _onAutoCommandTelemetry, _onWireCommandDetail, _onWireCommandObservation);
     }
 
     public void AttachWireFtpTrafficObserver(Action<int, int, int, int>? onWireFtpTraffic)
     {
         _onWireFtpTraffic = onWireFtpTraffic;
-        _wireLogger.SetObservers(_onWireFtpTraffic, _onAutoCommandTelemetry, _onWireCommandDetail);
+        _wireLogger.SetObservers(_onWireFtpTraffic, _onAutoCommandTelemetry, _onWireCommandDetail, _onWireCommandObservation);
     }
 
     public void AttachWireCommandDetailObserver(Action<string, int, TimeSpan>? onWireCommandDetail)
     {
         _onWireCommandDetail = onWireCommandDetail;
-        _wireLogger.SetObservers(_onWireFtpTraffic, _onAutoCommandTelemetry, _onWireCommandDetail);
+        _wireLogger.SetObservers(_onWireFtpTraffic, _onAutoCommandTelemetry, _onWireCommandDetail, _onWireCommandObservation);
+    }
+
+    public void AttachWireCommandObservationObserver(Action<WireCommandObservation>? onWireCommandObservation)
+    {
+        _onWireCommandObservation = onWireCommandObservation;
+        _wireLogger.SetObservers(_onWireFtpTraffic, _onAutoCommandTelemetry, _onWireCommandDetail, _onWireCommandObservation);
     }
 
     public void AttachAutoCommand2Context(AutoCommand2SessionContext? context)
@@ -2141,6 +2171,55 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
         return outcome;
     }
 
+    /// <summary>
+    /// v2.4.1 (P2-03): RFC 3659 MLST の modify 属性 (YYYYMMDDHHMMSS または YYYYMMDDHHMMSS.sss...) を厳格に UTC DateTime へ解析する。
+    /// 不正な形式・範囲外の日時は false を返し、呼び出し側の安全なフォールバックへ委ねる。
+    /// </summary>
+    internal static bool TryParseMlstModifyUtc(string? rawValue, out DateTime modifiedUtc)
+    {
+        modifiedUtc = DateTime.MinValue;
+        if (string.IsNullOrWhiteSpace(rawValue)) return false;
+        string s = rawValue.Trim();
+        int dotIdx = s.IndexOf('.');
+        string intPart = dotIdx >= 0 ? s[..dotIdx] : s;
+        string fracPart = dotIdx >= 0 ? s[(dotIdx + 1)..] : "";
+        if (intPart.Length != 14) return false;
+        for (int i = 0; i < 14; i++)
+        {
+            if (intPart[i] < '0' || intPart[i] > '9') return false;
+        }
+        if (dotIdx >= 0)
+        {
+            if (fracPart.Length == 0 || fracPart.Length > 9) return false;
+            for (int i = 0; i < fracPart.Length; i++)
+            {
+                if (fracPart[i] < '0' || fracPart[i] > '9') return false;
+            }
+        }
+
+        int year = int.Parse(intPart.AsSpan(0, 4), CultureInfo.InvariantCulture);
+        int month = int.Parse(intPart.AsSpan(4, 2), CultureInfo.InvariantCulture);
+        int day = int.Parse(intPart.AsSpan(6, 2), CultureInfo.InvariantCulture);
+        int hour = int.Parse(intPart.AsSpan(8, 2), CultureInfo.InvariantCulture);
+        int minute = int.Parse(intPart.AsSpan(10, 2), CultureInfo.InvariantCulture);
+        int second = int.Parse(intPart.AsSpan(12, 2), CultureInfo.InvariantCulture);
+        if (year is < 1970 or > 9999 || month is < 1 or > 12 || hour is < 0 or > 23 || minute is < 0 or > 59 || second is < 0 or > 59)
+            return false;
+        if (day < 1 || day > DateTime.DaysInMonth(year, month))
+            return false;
+
+        long subSecondTicks = 0;
+        if (fracPart.Length > 0)
+        {
+            // .NET ticks = 100ns (7 digits)
+            string scaled = fracPart.Length >= 7 ? fracPart[..7] : fracPart.PadRight(7, '0');
+            subSecondTicks = long.Parse(scaled, CultureInfo.InvariantCulture);
+        }
+
+        modifiedUtc = new DateTime(year, month, day, hour, minute, second, DateTimeKind.Utc).AddTicks(subSecondTicks);
+        return true;
+    }
+
     internal static FtpListItem? ParseRawMlstReply(
         string requestedExactPath,
         string? replyCode,
@@ -2197,6 +2276,7 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
 
             FtpObjectType? parsedType = null;
             long parsedSize = -1L;
+            DateTime parsedModifyUtc = DateTime.MinValue;
             bool isFourDigitUnixMode = false;
             RemotePermissions parsedPerms = default;
             bool hasMode = false;
@@ -2234,6 +2314,13 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
                         parsedSize = sz;
                     }
                 }
+                else if (key.Equals("modify", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (TryParseMlstModifyUtc(val, out DateTime modUtc))
+                    {
+                        parsedModifyUtc = modUtc;
+                    }
+                }
                 else if (key.Equals("UNIX.mode", StringComparison.OrdinalIgnoreCase))
                 {
                     if (RemotePermissionHelper.TryParseOctalMode(val, out var modePerms, out bool hasExplicitSpecial))
@@ -2252,7 +2339,8 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
                 Name = leafName,
                 FullName = requestedExactPath,
                 Type = parsedType.Value,
-                Size = parsedSize
+                Size = parsedSize,
+                Modified = parsedModifyUtc
             };
 
             if (hasMode && isFourDigitUnixMode)
@@ -2870,15 +2958,18 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
         {
             try
             {
-                var mlstObj = await FtpTransferEngine.TryExecuteRawMlstObjectInfoAsync(InnerClient, remotePath, ct, EmitAutoCommandEvent).ConfigureAwait(false);
+                var (mlstObj, usedSingleRawMlst) = await FtpTransferEngine.TryExecuteRawMlstObjectInfoDetailedAsync(InnerClient, remotePath, ct, EmitAutoCommandEvent).ConfigureAwait(false);
                 if (mlstObj != null)
                 {
-                    MarkMlstConfirmedWorking();
-                    ac2?.Capabilities.MarkSupported(ac2.Scope.SiteKey, ac2.Scope.ConnectionGeneration, ProtocolCapabilityKind.Mlst);
+                    if (usedSingleRawMlst)
+                    {
+                        MarkMlstConfirmedWorking();
+                        ac2?.Capabilities.MarkSupported(ac2.Scope.SiteKey, ac2.Scope.ConnectionGeneration, ProtocolCapabilityKind.Mlst);
+                    }
                     var kind = FtpTransferEngine.ClassifyFtpObjectTypeForFile(mlstObj.Type);
                     if (kind != RemoteFileExistence.Exists)
                     {
-                        return new RemoteFileMetadataProbe(kind, -1L, RemoteMetadataProbeStatus.Unknown, DateTime.MinValue, RemoteMetadataProbeStatus.Unknown, FromSingleAtomicCommand: true);
+                        return new RemoteFileMetadataProbe(kind, -1L, RemoteMetadataProbeStatus.Unknown, DateTime.MinValue, RemoteMetadataProbeStatus.Unknown, FromSingleAtomicCommand: usedSingleRawMlst);
                     }
                     bool hasSz = mlstObj.Size >= 0;
                     DateTime modUtc = mlstObj.Modified > DateTime.MinValue
@@ -2891,7 +2982,7 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
                         hasSz ? RemoteMetadataProbeStatus.Succeeded : RemoteMetadataProbeStatus.Unknown,
                         modUtc,
                         hasMod ? RemoteMetadataProbeStatus.Succeeded : RemoteMetadataProbeStatus.Unknown,
-                        FromSingleAtomicCommand: true);
+                        FromSingleAtomicCommand: usedSingleRawMlst);
                 }
 
                 var lr = InnerClient.LastReply;
@@ -3978,8 +4069,20 @@ internal sealed class SftpRemoteStorageClient : IRemoteStorageClient
     }
 
     private Action<string, int, TimeSpan>? _onSftpWireCommandDetail;
+    private Action<WireCommandObservation>? _onSftpWireCommandObservation;
     public void AttachWireCommandDetailObserver(Action<string, int, TimeSpan>? onWireCommandDetail)
         => _onSftpWireCommandDetail = onWireCommandDetail;
+    public void AttachWireCommandObservationObserver(Action<WireCommandObservation>? onWireCommandObservation)
+        => _onSftpWireCommandObservation = onWireCommandObservation;
+    private void EmitNonFtpProbeObservation(string verb, int code, TimeSpan dur)
+    {
+        EmitNonFtpProbeObservation(verb, code, dur);
+        if (_onSftpWireCommandObservation != null)
+        {
+            _onSftpWireCommandObservation(new WireCommandObservation(verb, IsCommandSent: true, 0, false, TimeSpan.Zero, TimeSpan.Zero));
+            _onSftpWireCommandObservation(new WireCommandObservation(verb, IsCommandSent: false, code, IsFinalReply: true, dur, dur));
+        }
+    }
 
     public async Task<RemoteFileMetadataProbe> ProbeRemoteFileMetadataAtomicAsync(
         string remotePath,
@@ -3991,11 +4094,11 @@ internal sealed class SftpRemoteStorageClient : IRemoteStorageClient
         string exact = FtpTransferEngine.ValidateExactRemotePath(remotePath);
         if (exact == "/")
             return new RemoteFileMetadataProbe(RemoteFileExistence.DirectoryConflict, -1L, RemoteMetadataProbeStatus.Unknown, DateTime.MinValue, RemoteMetadataProbeStatus.Unknown, FromSingleAtomicCommand: true);
-        var sw = _onSftpWireCommandDetail != null ? Stopwatch.StartNew() : null;
+        var sw = (_onSftpWireCommandDetail != null || _onSftpWireCommandObservation != null) ? Stopwatch.StartNew() : null;
         try
         {
             ISftpFile file = await c.GetAsync(exact, ct).ConfigureAwait(false);
-            if (sw != null) { sw.Stop(); _onSftpWireCommandDetail?.Invoke("SFTP_LSTAT", 200, sw.Elapsed); }
+            if (sw != null) { sw.Stop(); EmitNonFtpProbeObservation("SFTP_LSTAT", 200, sw.Elapsed); }
             if (file.IsSymbolicLink)
                 return new RemoteFileMetadataProbe(RemoteFileExistence.Unknown, -1L, RemoteMetadataProbeStatus.Unknown, DateTime.MinValue, RemoteMetadataProbeStatus.Unknown, FromSingleAtomicCommand: true);
             if (file.IsDirectory)
@@ -4014,13 +4117,13 @@ internal sealed class SftpRemoteStorageClient : IRemoteStorageClient
         }
         catch (SftpPathNotFoundException)
         {
-            if (sw != null) { sw.Stop(); _onSftpWireCommandDetail?.Invoke("SFTP_LSTAT", 550, sw.Elapsed); }
+            if (sw != null) { sw.Stop(); EmitNonFtpProbeObservation("SFTP_LSTAT", 550, sw.Elapsed); }
             return new RemoteFileMetadataProbe(RemoteFileExistence.NotFound, -1L, RemoteMetadataProbeStatus.Unknown, DateTime.MinValue, RemoteMetadataProbeStatus.Unknown, FromSingleAtomicCommand: true);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch
         {
-            if (sw != null) { sw.Stop(); _onSftpWireCommandDetail?.Invoke("SFTP_LSTAT", 451, sw.Elapsed); }
+            if (sw != null) { sw.Stop(); EmitNonFtpProbeObservation("SFTP_LSTAT", 451, sw.Elapsed); }
             return new RemoteFileMetadataProbe(RemoteFileExistence.Unknown, -1L, RemoteMetadataProbeStatus.Unknown, DateTime.MinValue, RemoteMetadataProbeStatus.Unknown, FromSingleAtomicCommand: false);
         }
     }
@@ -5606,8 +5709,20 @@ internal sealed class WebDavRemoteStorageClient : IRemoteStorageClient
     }
 
     private Action<string, int, TimeSpan>? _onDavWireCommandDetail;
+    private Action<WireCommandObservation>? _onDavWireCommandObservation;
     public void AttachWireCommandDetailObserver(Action<string, int, TimeSpan>? onWireCommandDetail)
         => _onDavWireCommandDetail = onWireCommandDetail;
+    public void AttachWireCommandObservationObserver(Action<WireCommandObservation>? onWireCommandObservation)
+        => _onDavWireCommandObservation = onWireCommandObservation;
+    private void EmitNonFtpProbeObservation(string verb, int code, TimeSpan dur)
+    {
+        EmitNonFtpProbeObservation(verb, code, dur);
+        if (_onDavWireCommandObservation != null)
+        {
+            _onDavWireCommandObservation(new WireCommandObservation(verb, IsCommandSent: true, 0, false, TimeSpan.Zero, TimeSpan.Zero));
+            _onDavWireCommandObservation(new WireCommandObservation(verb, IsCommandSent: false, code, IsFinalReply: true, dur, dur));
+        }
+    }
 
     public async Task<RemoteFileMetadataProbe> ProbeRemoteFileMetadataAtomicAsync(
         string remotePath,
@@ -5615,11 +5730,11 @@ internal sealed class WebDavRemoteStorageClient : IRemoteStorageClient
         bool parentDirGuaranteedAccessible,
         CancellationToken ct)
     {
-        var sw = _onDavWireCommandDetail != null ? Stopwatch.StartNew() : null;
+        var sw = (_onDavWireCommandDetail != null || _onDavWireCommandObservation != null) ? Stopwatch.StartNew() : null;
         try
         {
             var item = await PropfindSingleDetailedAsync(remotePath, ct).ConfigureAwait(false);
-            if (sw != null) { sw.Stop(); _onDavWireCommandDetail?.Invoke("PROPFIND", item?.ResponseStatusCode ?? 404, sw.Elapsed); }
+            if (sw != null) { sw.Stop(); EmitNonFtpProbeObservation("PROPFIND", item?.ResponseStatusCode ?? 404, sw.Elapsed); }
             var ex = ClassifySinglePropfindFileExistence(item);
             if (ex != RemoteFileExistence.Exists || item == null)
             {
@@ -5640,7 +5755,7 @@ internal sealed class WebDavRemoteStorageClient : IRemoteStorageClient
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch
         {
-            if (sw != null) { sw.Stop(); _onDavWireCommandDetail?.Invoke("PROPFIND", 500, sw.Elapsed); }
+            if (sw != null) { sw.Stop(); EmitNonFtpProbeObservation("PROPFIND", 500, sw.Elapsed); }
             return new RemoteFileMetadataProbe(RemoteFileExistence.Unknown, -1L, RemoteMetadataProbeStatus.Unknown, DateTime.MinValue, RemoteMetadataProbeStatus.Unknown, FromSingleAtomicCommand: false);
         }
     }
@@ -6859,8 +6974,20 @@ internal sealed class S3RemoteStorageClient : IRemoteStorageClient
     }
 
     private Action<string, int, TimeSpan>? _onS3WireCommandDetail;
+    private Action<WireCommandObservation>? _onS3WireCommandObservation;
     public void AttachWireCommandDetailObserver(Action<string, int, TimeSpan>? onWireCommandDetail)
         => _onS3WireCommandDetail = onWireCommandDetail;
+    public void AttachWireCommandObservationObserver(Action<WireCommandObservation>? onWireCommandObservation)
+        => _onS3WireCommandObservation = onWireCommandObservation;
+    private void EmitNonFtpProbeObservation(string verb, int code, TimeSpan dur)
+    {
+        EmitNonFtpProbeObservation(verb, code, dur);
+        if (_onS3WireCommandObservation != null)
+        {
+            _onS3WireCommandObservation(new WireCommandObservation(verb, IsCommandSent: true, 0, false, TimeSpan.Zero, TimeSpan.Zero));
+            _onS3WireCommandObservation(new WireCommandObservation(verb, IsCommandSent: false, code, IsFinalReply: true, dur, dur));
+        }
+    }
 
     public async Task<RemoteFileMetadataProbe> ProbeRemoteFileMetadataAtomicAsync(
         string remotePath,
@@ -6868,7 +6995,7 @@ internal sealed class S3RemoteStorageClient : IRemoteStorageClient
         bool parentDirGuaranteedAccessible,
         CancellationToken ct)
     {
-        var sw = _onS3WireCommandDetail != null ? Stopwatch.StartNew() : null;
+        var sw = (_onS3WireCommandDetail != null || _onS3WireCommandObservation != null) ? Stopwatch.StartNew() : null;
         try
         {
             var (bucket, key) = SplitVirtualPath(remotePath, _configuredBucket);
@@ -6876,7 +7003,7 @@ internal sealed class S3RemoteStorageClient : IRemoteStorageClient
                 return new RemoteFileMetadataProbe(RemoteFileExistence.DirectoryConflict, -1L, RemoteMetadataProbeStatus.Unknown, DateTime.MinValue, RemoteMetadataProbeStatus.Unknown, FromSingleAtomicCommand: true);
 
             var (exists, size, modUtc) = await HeadObjectAsync(bucket, key, ct).ConfigureAwait(false);
-            if (sw != null) { sw.Stop(); _onS3WireCommandDetail?.Invoke("S3_HEAD", exists ? 200 : 404, sw.Elapsed); }
+            if (sw != null) { sw.Stop(); EmitNonFtpProbeObservation("S3_HEAD", exists ? 200 : 404, sw.Elapsed); }
             if (exists)
             {
                 return new RemoteFileMetadataProbe(
@@ -6896,7 +7023,7 @@ internal sealed class S3RemoteStorageClient : IRemoteStorageClient
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch
         {
-            if (sw != null) { sw.Stop(); _onS3WireCommandDetail?.Invoke("S3_HEAD", 500, sw.Elapsed); }
+            if (sw != null) { sw.Stop(); EmitNonFtpProbeObservation("S3_HEAD", 500, sw.Elapsed); }
             return new RemoteFileMetadataProbe(RemoteFileExistence.Unknown, -1L, RemoteMetadataProbeStatus.Unknown, DateTime.MinValue, RemoteMetadataProbeStatus.Unknown, FromSingleAtomicCommand: false);
         }
     }

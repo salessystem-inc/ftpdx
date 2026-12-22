@@ -1,3 +1,15 @@
+## [2.4.1] - 2026-12-22
+
+### Auto-Command 2.0 Safety Hardening, Accurate Wire Telemetry & Real WAN Benchmark Engine (All 8 v2.4.0 Review Findings Resolved; Journal Schema 13 & Manifest Schema 3 Preserved)
+- **P1-01 (Fresh Pre-Staging Atomic Probe)**: Removed stale `lastFreshPreSwapMainProbe` reuse in `ExecuteSafeUploadCoreAsync()`; now runs a fresh 1-RTT `ProbeMainMetadataAtomicAsync()` immediately before `MAIN -> OLD` staging so mid-flight directory replacements or size changes are always caught before renaming.
+- **P1-02 (Live Final Download Skip Check)**: Removed cached-size returns from `ShouldSkipSameSizeDownloadWithLiveRemoteSizeAsync`; always probes live server state (1-RTT atomic probe when Auto-Command 2.0 is ON) so externally updated files are never skipped.
+- **P2-01 (Windows Auto-Command 2.0 OFF Persistence)**: Fixed `MainForm.cs` startup initialization via shared `ApplyTransferSettings(_settings)` and `_chkAutoCommand2.Checked = _settings.EnableAutoCommand2`, removed stray line in `_chkAutoPipeline.CheckedChanged`, and persisted in `SaveCurrentSettings()`.
+- **P2-02 (Atomic Versioned Cache Stores, Full Invalidation & Connection-Safe Single-Flight)**: Added `CaptureStoreToken()`/`TryStoreDirectoryListingIfVersionMatches()`, `ClearAll()` epoch fencing, batch-scoped caches, worker reconnect generation bumps, invalidation on manual delete/rename/mkdir/refresh/recovery, and `bindLeaderLifetime` leader-cancel safety in `SingleFlightCoalescer`.
+- **P2-03 (RFC 3659 MLST `modify` Parsing)**: Added `TryParseMlstModifyUtc()` in `ParseRawMlstReply()` (UTC + fractional seconds) eliminating unnecessary `MDTM` commands when MLST returns `modify`, and tracked `UsedSingleRawMlst` accurately in `TryExecuteRawMlstObjectInfoDetailedAsync()`.
+- **P2-04 (Wired Adaptive Command Optimization)**: Probed real server structured-listing capability (`DetectActiveServerStructuredListingSupport`), honored `PreferDirectoryListingPreScan` before PreScan, and wired `DirectoryEnsureCoalescer`.
+- **P2-05 (Accurate Wire Command Telemetry)**: Introduced `WireCommandObservation` separating `SentCount`, `ReplyCount`, `FinalReplyCount`, initial vs. completion latency, per-batch cache deltas, and zero AC2 attribution when OFF.
+- **P2-06 (Configurable Real WAN Benchmark Engine)**: Updated `benchmarks/run_ftpdx_v241_benchmark.ps1` and `.sh` to run the real loopback WAN benchmark engine (`FTPDX_BENCH_RUN=1`) across configurable RTTs (`0..200ms`), file counts, and iterations, exporting transfer wall time, measured RTT, wire command counts, files/s, MiB/s, SHA-256 verification, and raw CSV/JSON.
+
 ## [2.4.0] - 2026-12-22
 
 ### Auto-Command 2.0 — Protocol Command & RTT Optimization Across All 5 Protocols (Auto-Recovery 2.1, Journal Schema 13 & Manifest Schema 3 Fully Preserved)
