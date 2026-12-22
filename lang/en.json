@@ -766,6 +766,8 @@
     "msg.conn_conflict_url_default_port": "The default port ({1}) for the entered {0}:// URL conflicts with the explicitly configured port ({2}). Connection/save was aborted to prevent connecting to the wrong service.",
     "recovery.retained_unverifiable_suffix": " | Excluded Unverifiable: {0} (Access Denied:{1} / Transient I/O:{2} / Corrupt:{3} / Unscoped:{4})",
     "msg.conn_invalid_webdav_url_path": "The WebDAV URL path contains an invalid or ambiguous escape sequence or path separator ({0}). Connection/save was aborted to prevent connecting to the wrong path.",
-    "msg.conn_invalid_host_port_input": "The host/port input format is invalid ({0}). Enter a valid hostname, host:port, or full URL."
+    "msg.conn_invalid_host_port_input": "The host/port input format is invalid ({0}). Enter a valid hostname, host:port, or full URL.",
+    "action.auto_command2": "⚡ Auto-Command 2.0",
+    "tip.auto_command2": "Automatically deduplicates commands, coalesces concurrent queries, reuses bounded metadata cache, and optimizes PreSwap round-trips (OFF uses legacy v2.3 command path)."
   }
 }

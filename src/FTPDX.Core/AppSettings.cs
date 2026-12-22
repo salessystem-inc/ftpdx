@@ -8,7 +8,7 @@ namespace FTPDX;
 
 public class AppSettings
 {
-    public const int CurrentSettingsVersion = 8;
+    public const int CurrentSettingsVersion = 9;
 
     public int SettingsVersion { get; set; } = CurrentSettingsVersion;
     public string ThemeName { get; set; } = "Light";
@@ -33,6 +33,10 @@ public class AppSettings
     public bool EnableAutoPipeline { get; set; } = true;
     // v2.2.0: ユーザーが明示的に Auto-Pipeline の ON/OFF を選択したかを記録するフラグ
     public bool UserExplicitlyConfiguredAutoPipeline { get; set; } = false;
+    // v2.4.0: Auto-Command 2.0（通信コマンド・往復自動最適化）— 既定 ON（OFF 時は v2.3 系同等の安全通信経路を使用）
+    public bool EnableAutoCommand2 { get; set; } = true;
+    // v2.4.0: ユーザーが明示的に Auto-Command 2.0 の ON/OFF を選択したかを記録するフラグ
+    public bool UserExplicitlyConfiguredAutoCommand2 { get; set; } = false;
     // v2.3.0: Auto-Recovery 2.0 動作モード（Standard=既定 / Strict）
     public AutoRecoveryMode AutoRecoveryMode { get; set; } = AutoRecoveryMode.Standard;
     // v2.3.0: ユーザーが明示的に Auto-Recovery モードを選択したかを記録するフラグ
@@ -106,6 +110,7 @@ public static class AppSettingsManager
         bool hasExplicitUserAutoTurboFlag = false;
         bool hasExplicitAutoCompression = false;
         bool hasExplicitAutoPipeline = false;
+        bool hasExplicitAutoCommand2 = false;
         bool hasExplicitAutoRecoveryMode = false;
         bool hasExplicitCircuitBreaker = false;
         bool hasExplicitReevaluateManualReview = false;
@@ -125,6 +130,8 @@ public static class AppSettingsManager
                         hasExplicitAutoCompression = true;
                     if (string.Equals(prop.Name, nameof(AppSettings.EnableAutoPipeline), StringComparison.OrdinalIgnoreCase))
                         hasExplicitAutoPipeline = true;
+                    if (string.Equals(prop.Name, nameof(AppSettings.EnableAutoCommand2), StringComparison.OrdinalIgnoreCase))
+                        hasExplicitAutoCommand2 = true;
                     if (string.Equals(prop.Name, nameof(AppSettings.AutoRecoveryMode), StringComparison.OrdinalIgnoreCase))
                         hasExplicitAutoRecoveryMode = true;
                     if (string.Equals(prop.Name, nameof(AppSettings.EnableAutoRecoveryCircuitBreaker), StringComparison.OrdinalIgnoreCase))
@@ -207,6 +214,12 @@ public static class AppSettingsManager
         if (!Enum.IsDefined(typeof(AutoRecoveryMode), loaded.AutoRecoveryMode))
         {
             loaded.AutoRecoveryMode = AutoRecoveryMode.Standard;
+        }
+
+        // v2.4.0: 既存バージョン (SettingsVersion < 9 かつ EnableAutoCommand2 未記載) からのアップデート時は既定 ON とする。
+        if (!hasExplicitAutoCommand2 && !loaded.UserExplicitlyConfiguredAutoCommand2 && (!hasExplicitSettingsVersion || loaded.SettingsVersion < 9))
+        {
+            loaded.EnableAutoCommand2 = true;
         }
 
         loaded.SettingsVersion = AppSettings.CurrentSettingsVersion;

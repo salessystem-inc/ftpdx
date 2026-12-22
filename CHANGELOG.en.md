@@ -1,3 +1,17 @@
+## [2.4.0] - 2026-12-22
+
+### Auto-Command 2.0 — Protocol Command & RTT Optimization Across All 5 Protocols (Auto-Recovery 2.1, Journal Schema 13 & Manifest Schema 3 Fully Preserved)
+- **New `src/FTPDX.Core/AutoCommand2Engine.cs` (8 Integrated Optimization Components)**:
+  - **Command Deduplication & PreSwap Optimization**: Implemented single-RTT `ProbeRemoteFileMetadataAtomicAsync()` across FTP/FTPS (raw `MLST`), SFTP (`LSTAT`), WebDAV (`PROPFIND Depth:0`), and Amazon S3 (`HEAD`), compressing `VerifyOrRebackupBeforeOverwriteAsync()` (3 RTTs -> 1 RTT), `ReadLiveOverwriteMetadataAsync()`, and PreSwap -> Two-Stage OLD staging size checks without sacrificing safety.
+  - **Command Coalescing (`SingleFlightCoalescer<TKey, TValue>`)**: Merges concurrent identical parent-directory listings and probes across workers with isolated single-waiter cancellation, non-cached errors, and mutation-version freshness checks.
+  - **Bounded Smart Metadata Cache (`BoundedSmartMetadataCache`)**: Strictly scoped by host, port, account, protocol, `ResourceKey`, `SiteKey`, connection generation, WebDAV base path, S3 bucket, and path with bounded LRU limits (4,096 dirs / 100,000 entries) and immediate invalidation on writes, deletes, renames, disconnects, and reconnects.
+  - **Capability Optimization (`SiteCapabilityRegistry`)**: Tracks confirmed unsupported commands per `(SiteKey, ConnectionGeneration)` while never confusing `550` not-found/permission-denied or `4xx` transient errors with unsupported commands.
+  - **Adaptive Command Optimization (`AdaptiveCommandPolicy`)**: Automatically chooses between batch directory listing sharing and targeted probes using measured RTT, files-per-directory density, server features, and failure rate.
+  - **Performance Intelligence**: Extended `FtpWireTelemetryLogger` and `TransferPerformanceMonitor` with per-verb wire command counts/latencies, `command:5xx` breakdowns, and measured Auto-Command 2.0 deduplication/coalescing/cache/skip/reuse/fallback/mandatory-safety counters in text, JSON, and AI diagnostic reports.
+- **Settings & Bilingual UI (`EnableAutoCommand2` default ON, `SettingsVersion = 9`)**: Added `⚡ Auto-Command 2.0` toggle to both WinForms (`MainForm.cs`) and Avalonia (`MainWindow.cs`) with JA/EN localization and seamless fallback to v2.3 command behavior when OFF.
+- **Safety Guarantees Preserved**: Final pre-swap absence checks, post-publish verification, pre-delete/pre-restore SHA-256 guards, Journal Schema 13, Manifest Schema 3, Auto-Recovery 2.1, and Circuit Breaker remain completely intact.
+- **Tests, Architecture Docs & Benchmark Scripts**: Added `tests/FTPDX.Core.Tests/AutoCommand2Tests.cs`, bilingual `docs/06_AUTO_COMMAND_2_DESIGN.md` & `docs/en/06_AUTO_COMMAND_2_DESIGN.md`, and reproducible benchmark scripts under `benchmarks/`.
+
 ## [2.3.33] - 2026-12-21
 
 ### Targeted Preservation History Maintenance Fixes (Both v2.3.32 P2 Findings Resolved; Schema 13 & Manifest Schema 3 Preserved)

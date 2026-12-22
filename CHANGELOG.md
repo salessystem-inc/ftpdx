@@ -1,3 +1,17 @@
+## [2.4.0] - 2026-12-22
+
+### Auto-Command 2.0 ― 通信コマンド・ネットワーク往復回数の徹底最適化（Auto-Recovery 2.1・Schema 13 / マニフェスト Schema 3 完全維持）
+- **新設 `src/FTPDX.Core/AutoCommand2Engine.cs`（8 大最適化機構を共通基盤として実装）**:
+  - **Command Deduplication & PreSwap Optimization**: 全 5 プロトコル（FTP/FTPS 生 `MLST`・SFTP `LSTAT`・WebDAV `PROPFIND Depth:0`・Amazon S3 `HEAD`）で単一往復の `ProbeRemoteFileMetadataAtomicAsync()` を実装。`VerifyOrRebackupBeforeOverwriteAsync()`（3 RTT→1 RTT）、`ReadLiveOverwriteMetadataAsync()`、`RunPreSwapApprovalAndVerifyMainAsync()` → 二段階退避前サイズ確認、および事前 `GetInitialOriginalSizeAsync()` の重複プローブを安全に統合。
+  - **Command Coalescing（`SingleFlightCoalescer<TKey, TValue>`）**: 複数ワーカーの同一親フォルダ一覧・フォルダ確認・メタデータ照会を 1 回に統合。単一ワーカーキャンセルの非波及、失敗の非キャッシュ、書込変更時の鮮度無効化を厳守。
+  - **Bounded Smart Metadata Cache（`BoundedSmartMetadataCache`）**: ホスト・ポート・アカウント・プロトコル・`ResourceKey`・`SiteKey`・接続世代・WebDAV ベースパス・S3 バケット・リモートパスで厳密分離し、有界容量 LRU（既定 4,096 フォルダ / 100,000 エントリ）でメモリ無制限増加を防止。書込・削除・リネーム・切断・再接続時に即時無効化。
+  - **Capability Optimization（`SiteCapabilityRegistry`）**: 接続世代単位で非対応コマンド（`MLST`・`HASH SHA-256`・`XSHA256` 等）を記憶し、`550` 不在／権限不足や `4xx` 一時障害を非対応と誤認しない厳格分類を実装。
+  - **Adaptive Command Policy（`AdaptiveCommandPolicy`）**: 実測 RTT・フォルダ当たりファイル密度・サーバー対応機能・失敗率からバッチ一覧共有と個別統合プローブを自動選択。
+  - **Performance Intelligence（実測テレメトリ強化）**: `FtpWireTelemetryLogger` と `TransferPerformanceMonitor` を拡張し、実プロトコルコマンド種別別の発行数・平均／累積応答時間・5xx コマンド:コード別内訳、および Auto-Command 2.0 の重複削減・同時統合・キャッシュヒット率・非対応省略・接続再利用・フォールバック・必須最新安全確認件数をレポート・JSON・AI 診断ログへ出力。
+- **設定・UI 対応（Windows / macOS / Linux・日英両対応）**: `AppSettings`（`SettingsVersion = 9`・`EnableAutoCommand2` 既定 ON・明示 OFF 互換保持）と WinForms（`MainForm.cs`）・Avalonia（`MainWindow.cs`）の `⚡ Auto-Command 2.0` トグルを追加。OFF 時は従来 v2.3 系同等の安全通信経路へ切替。
+- **安全性維持（非削減事項）**: 切替直前の最新不在確認（`EnsureMainStillAbsentBeforeFinalSwapAsync`）・公開後サイズ検証（`PostPublishVerify`）・削除／復元前の厳格な保全／バックアップ SHA-256 ガード・ジャーナル Schema 13・保全マニフェスト Schema 3・Auto-Recovery 2.1・Circuit Breaker は一切弱体化せず維持。
+- **回帰テスト・設計書・ベンチマーク資産**: 新規 `tests/FTPDX.Core.Tests/AutoCommand2Tests.cs`（20 必須シナリオを網羅する 8 `[Fact]` テスト）、日英設計書 `docs/06_AUTO_COMMAND_2_DESIGN.md` / `docs/en/06_AUTO_COMMAND_2_DESIGN.md`、再現可能なベンチマークスクリプト `benchmarks/run_ftpdx_v240_benchmark.ps1` / `.sh` を同梱。
+
 ## [2.3.33] - 2026-12-21
 
 ### 保全履歴取得の限定保守修正（v2.3.32 レビュー P2 全2件の完全修正・Schema 13 / マニフェスト Schema 3 維持）

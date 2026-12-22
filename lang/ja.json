@@ -766,6 +766,8 @@
     "msg.conn_conflict_url_default_port": "入力された URL ({0}://) の標準ポート ({1}) と明示設定されているポート番号 ({2}) が矛盾しています。誤接続を防ぐため接続・保存を中止しました。",
     "recovery.retained_unverifiable_suffix": " | 検証不能除外: {0}件 (アクセス拒否:{1} / 一時I/O:{2} / 不整合:{3} / 接続先未特定:{4})",
     "msg.conn_invalid_webdav_url_path": "WebDAV URL のパス部に不正または曖昧な文字・パーセント表記が含まれています ({0})。誤接続を防ぐため接続・保存を中止しました。",
-    "msg.conn_invalid_host_port_input": "接続先ホスト／ポートの入力形式が不正です ({0})。正しいホスト名、host:port、または完全な URL を入力してください。"
+    "msg.conn_invalid_host_port_input": "接続先ホスト／ポートの入力形式が不正です ({0})。正しいホスト名、host:port、または完全な URL を入力してください。",
+    "action.auto_command2": "⚡ Auto-Command 2.0",
+    "tip.auto_command2": "通信コマンドの重複排除・同時問い合わせ統合・Smart Metadata Cache・PreSwap 最適化を自動適用します（OFF で v2.3 互換の安全通信経路へ切替）。"
   }
 }

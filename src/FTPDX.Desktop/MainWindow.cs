@@ -24,7 +24,7 @@ namespace FTPDX.Desktop;
 
 public sealed class MainWindow : Window
 {
-    private const string AppVersion = "2.3.33";
+    private const string AppVersion = "2.4.0";
 
     private readonly FtpTransferEngine _engine = new();
     private readonly AppSettings _settings;
@@ -111,7 +111,7 @@ public sealed class MainWindow : Window
     private CancellationTokenSource? _remoteMutationCts;
     private DateTime _transferStartedUtc;
     private ProtocolAdvancedOptions _advancedOptions = new("", "/", "", "ap-northeast-1", false, false, "");
-    // v2.3.33 (P1-01): Windows / macOS・Linux 共通の明示設定状態管理（ポート・WebDAVベースパス・S3 HTTP）
+    // v2.4.0 (P1-01): Windows / macOS・Linux 共通の明示設定状態管理（ポート・WebDAVベースパス・S3 HTTP）
     private readonly FtpTransferEngine.ConnectionUiExplicitState _connExplicitState = new();
     private bool _suppressPortExplicitTracking;
     private string _localSortColumn = "name";
@@ -247,6 +247,7 @@ public sealed class MainWindow : Window
     private CheckBox _chkAutoTurbo = null!;
     private CheckBox _chkAutoCompression = null!;
     private CheckBox _chkAutoPipeline = null!;
+    private CheckBox _chkAutoCommand2 = null!;
     private CheckBox _chkAutoRecoveryStrict = null!;
     private NumericUpDown _nudWorkers = null!;
     private int _lastConfirmedWorkers = TransferConcurrencyPolicy.DefaultWorkers;
@@ -286,6 +287,7 @@ public sealed class MainWindow : Window
         _engine.EnableDetailedPerformanceLog = _settings.EnableDetailedPerformanceLog;
         _engine.EnableAutoCompression = _settings.EnableAutoCompression;
         _engine.EnableAutoPipeline = _settings.EnableAutoPipeline;
+        _engine.EnableAutoCommand2 = _settings.EnableAutoCommand2;
         _engine.AutoRecoveryMode = _settings.AutoRecoveryMode;
         _engine.EnableAutoRecoveryCircuitBreaker = _settings.EnableAutoRecoveryCircuitBreaker;
         _engine.EnableAutoReevaluateManualReview = _settings.EnableAutoReevaluateManualReview;
@@ -691,6 +693,10 @@ public sealed class MainWindow : Window
         ToolTip.SetTip(_chkAutoPipeline, T("tip.auto_pipeline"));
         settingsWrap.Children.Add(_chkAutoPipeline);
 
+        _chkAutoCommand2 = new CheckBox { Content = T("action.auto_command2"), IsChecked = _settings.EnableAutoCommand2, Margin = new Thickness(0, 0, 8, 3), VerticalAlignment = VerticalAlignment.Center };
+        ToolTip.SetTip(_chkAutoCommand2, T("tip.auto_command2"));
+        settingsWrap.Children.Add(_chkAutoCommand2);
+
         _chkAutoRecoveryStrict = new CheckBox { Content = T("action.auto_recovery_strict"), IsChecked = _settings.AutoRecoveryMode == AutoRecoveryMode.Strict, Margin = new Thickness(0, 0, 8, 3), VerticalAlignment = VerticalAlignment.Center };
         ToolTip.SetTip(_chkAutoRecoveryStrict, T("tip.auto_recovery_strict"));
         settingsWrap.Children.Add(_chkAutoRecoveryStrict);
@@ -734,6 +740,14 @@ public sealed class MainWindow : Window
             _settings.EnableAutoPipeline = pipeOn;
             _settings.UserExplicitlyConfiguredAutoPipeline = true;
             _engine.EnableAutoPipeline = pipeOn;
+            AppSettingsManager.Save(_settings);
+        };
+        _chkAutoCommand2.IsCheckedChanged += (_, _) =>
+        {
+            bool ac2On = _chkAutoCommand2.IsChecked == true;
+            _settings.EnableAutoCommand2 = ac2On;
+            _settings.UserExplicitlyConfiguredAutoCommand2 = true;
+            _engine.EnableAutoCommand2 = ac2On;
             AppSettingsManager.Save(_settings);
         };
         _chkAutoRecoveryStrict.IsCheckedChanged += (_, _) =>
@@ -1460,6 +1474,11 @@ public sealed class MainWindow : Window
         {
             _chkAutoPipeline.Content = T("action.auto_pipeline");
             ToolTip.SetTip(_chkAutoPipeline, T("tip.auto_pipeline"));
+        }
+        if (_chkAutoCommand2 != null)
+        {
+            _chkAutoCommand2.Content = T("action.auto_command2");
+            ToolTip.SetTip(_chkAutoCommand2, T("tip.auto_command2"));
         }
         if (_chkAutoRecoveryStrict != null)
         {
@@ -4132,6 +4151,7 @@ public sealed class MainWindow : Window
         _settings.EnableAutoTurboConcurrency = _chkAutoTurbo?.IsChecked ?? _settings.EnableAutoTurboConcurrency;
         _settings.EnableAutoCompression = _chkAutoCompression?.IsChecked ?? _settings.EnableAutoCompression;
         _settings.EnableAutoPipeline = _chkAutoPipeline?.IsChecked ?? _settings.EnableAutoPipeline;
+        _settings.EnableAutoCommand2 = _chkAutoCommand2?.IsChecked ?? _settings.EnableAutoCommand2;
         _settings.AutoRecoveryMode = _chkAutoRecoveryStrict?.IsChecked == true ? AutoRecoveryMode.Strict : AutoRecoveryMode.Standard;
         _settings.EnableFolderFilter = _chkFilter.IsChecked == true;
         _settings.LastFilterFolders = (_txtFilter.Text ?? "").Trim();

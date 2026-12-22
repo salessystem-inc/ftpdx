@@ -1,0 +1,42 @@
+# FTPDX v2.4.0 Auto-Command 2.0 設計書
+
+## 1. 概要と目的
+**Auto-Command 2.0** は、Auto-Recovery 2.1 で確立したデータ保護・安全性（ジャーナル Schema 13・保全マニフェスト Schema 3・安全な二段階切替・自動バックアップ・誤アップロード防止）を一切犠牲にすることなく、不要な通信コマンド発行回数とネットワーク往復回数（RTT）を構造的に削減する共通最適化基盤です（既定 ON・UI/設定から OFF 切替可能）。
+
+## 2. 8つの最適化コンポーネント（`src/FTPDX.Core/AutoCommand2Engine.cs`）
+1. **Command Deduplication（重複コマンド排除）**: 同一切替工程内での `EXIST` / `SIZE` / `MDTM` / `MLST` の重複発行を統合し、単一往復の `ProbeRemoteFileMetadataAtomicAsync()`（FTP `MLST`・SFTP `LSTAT`・WebDAV `PROPFIND Depth:0`・S3 `HEAD`）で存在・種別・サイズ・更新日時を一括取得します。
+2. **Command Coalescing（Single-Flight 同時問い合わせ統合）**: `SingleFlightCoalescer<TKey, TValue>` により複数ワーカーの同一親フォルダ一覧・フォルダ確認・メタデータ照会を 1 回へ統合。1 ワーカーのキャンセルが他ワーカーを停止させず、エラーは非キャッシュ、進行中の書込変更は `InvalidateKey()` により鮮度不一致としてキャッシュ汚染を防止します。
+3. **Smart Metadata Cache（有界容量 LRU キャッシュ）**: `BoundedSmartMetadataCache`（既定上限 4,096 フォルダ / 100,000 エントリ）により、ホスト・ポート・アカウント・プロトコル・`ResourceKey`・`SiteKey`・接続世代・WebDAV ベースパス・S3 バケット・リモートパスで厳密分離。書込・削除・リネーム・フォルダ作成・切断・再接続時に即時無効化します。
+4. **Capability Optimization（サーバー機能キャッシュ）**: `SiteCapabilityRegistry` で接続世代単位の非対応コマンド（`MLST`・`HASH SHA-256`・`XSHA256` 等）を記憶。`550`（ファイル不在・権限不足）や `4xx` 一時障害は絶対に非対応と誤認しません。
+5. **PreSwap Optimization（切替前確認の効率化）**: `RunPreSwapApprovalAndVerifyMainAsync()` と `VerifyOrRebackupBeforeOverwriteAsync()` を単一往復プローブへ統合し、直後の二段階退避前サイズ再取得および 3 RTT バックアップ確認（`EXIST` + `SIZE` + `MDTM`）を 1 RTT へ圧縮します。
+6. **Connection Optimization（接続再利用の可視化と安全な管理）**: 既存の `IdleFtpConnectionPool` と PreScan 接続再利用のテレメトリ連携を強化し、プロトコル・TLS ダウングレードや非標準パイプライン化は行いません。
+7. **Adaptive Command Optimization（通信環境への自動適応）**: `AdaptiveCommandPolicy.Evaluate()` が実測 RTT・親フォルダ当たりファイル密度・サーバー機能・失敗率から「バッチ一覧共有＋Single-Flight」と「個別統合プローブ」を自動選択します。
+8. **Performance Intelligence（実測ベースの性能計測）**: `FtpWireTelemetryLogger` と `TransferPerformanceMonitor` により、コマンド種別別の発行数・平均／累積応答時間・5xx コマンド:コード別内訳・重複削減数・同時統合数・キャッシュヒット率・必須最新安全確認数を実測値のみでレポート（テキスト・JSON・AI 診断ログ）出力します。
+
+## 3. 通信コマンド分類（削減・統合 vs 安全性維持のため非削減）
+
+| 処理フェーズ | v2.3 系（従来） | v2.4.0 Auto-Command 2.0 ON | 削減・統合の根拠 |
+| :--- | :--- | :--- | :--- |
+| **事前存在確認（上書き一括時）** | ファイルごとに `EXIST` (`MLST`/LIST) + `SIZE` | Smart Metadata Cache ヒットで **0 RTT**（サイズも引継） | PreScan 取得済みの構造化一覧を再利用（大小文字衝突・ドット不可視時はライブ検証へフォールバック） |
+| **バックアップ直前検証 (`VerifyOrRebackup`)** | `EXIST` + `SIZE` + `MDTM`（**3 RTT**） | `ProbeRemoteFileMetadataAtomicAsync`（**1 RTT**） | 単一 `MLST` / `LSTAT` / `PROPFIND` / `HEAD` で全属性を同時確定 |
+| **PreSwap 承認＋二段階退避前サイズ確認** | `CheckMainExists` + `GetVerifiedRemoteSize`（**2+ RTT**） | 単一 `ProbeMainMetadataAtomicAsync` のサイズを引継（**1 RTT**） | 同一切替ステップ直前の最新プローブ結果を再利用 |
+| **個別上書き承認メタデータ確認** | `SIZE` + `MDTM` + `HASH`（**3+ RTT**、非対応時 5xx） | 単一プローブ 1 RTT + 非対応 `HASH` 省略（**1 RTT**） | `SiteCapabilityRegistry` により確認済み非対応コマンドの 5xx 往復を排除 |
+| **ダウンロード同サイズスキップ確認** | ファイルごとに `TryGetVerifiedRemoteFileSize`（N RTT） | Single-Flight 親一覧共有＋Smart Metadata Cache（**1 RTT / 親フォルダ**） | 複数ワーカーの同一親フォルダ照会を 1 回へ統合（所有権・厳格保護は維持） |
+| **最終切替直前の MAIN 不在確認 (`EnsureMainStillAbsent`)** | ライブ確認（必須） | **変更なし（毎回ライブ確認・削減禁止）** | 第三者の新規ファイル出現に対する無確認上書き防止のため必須 |
+| **公開直後のサイズ確認 (`PostPublishVerify`)** | ライブ確認（必須） | **変更なし（毎回ライブ確認・削減禁止）** | 短縮アップロード検知・プレフィックス検証・自動ロールバックのため必須 |
+| **削除・復元前の保全／バックアップ検証ガード** | 厳格検証（必須） | **変更なし（キャッシュ不使用・削減禁止）** | データ消失防止のため毎回ローカル実ファイル SHA-256 を検証 |
+| **ジャーナル／WAL 永続化順序** | Schema 13 原子的永続化 | **変更なし（Schema 13 / マニフェスト Schema 3 維持）** | クラッシュ後の完全復旧保証のため必須 |
+
+## 4. プロトコル別・方向別実装状況
+
+| プロトコル | アップロード最適化 | ダウンロード最適化 | 統合 1-RTT プローブ |
+| :--- | :--- | :--- | :--- |
+| **FTP / FTPS** | 生 `MLST` 統合プローブ・NoCheck TEMP・PreScan Smart Cache・Capability スキップ・コマンド別ワイヤー計測 | Single-Flight 親一覧統合・Smart Metadata Cache・コマンド別ワイヤー計測 | 生 `MLST` (`type` / `size` / `modify`) |
+| **SFTP** | 1-RTT `SFTP_LSTAT` 統合プローブ（親 LIST 排除・シンボリックリンク保護維持）・PreSwap 統合 | Single-Flight 親一覧統合・Smart Metadata Cache | `ISftpClient.GetAsync` (`LSTAT`) |
+| **WebDAV** | 1-RTT `PROPFIND Depth:0` 統合プローブ・PreSwap 統合・ベースパス分離キャッシュ | Single-Flight 親一覧統合・Smart Metadata Cache | `PropfindSingleDetailedAsync` |
+| **Amazon S3** | 1-RTT `S3_HEAD` 統合プローブ・PreSwap 統合・バケット分離キャッシュ | バケット分離 Smart Metadata Cache・必須ライブフォールバック | `HeadObjectAsync` (+ 不在時のみプレフィックス衝突確認) |
+
+## 5. 残存ボトルネックと v2.4.1 以降の改善候補
+1. **二段階切替時の `EnsureTempReadyBeforeSwapAsync` 2 回実行の精査**: 既存ファイル上書きで直接切替をスキップする場合、バックアップ再退避を伴わない経路での TEMP 再検証の統合可否を実機ログで評価する余地があります。
+2. **ジャーナルバッチ書込（WAL グループコミット）**: 高速回線・高並列時のローカルディスク `Flush(true)` 競合（前回実機ログ 38.654s 累積）は、耐障害性不変条件を保ったまま I/O ロック競合を緩和する研究余地があります。
+3. **実機 WAN ベンチマークによる定量的チューニング**: `benchmarks/` 同梱スクリプトを用いて、通常 534 ファイルおよび 1,000〜10,000 ファイル環境（RTT 0〜200ms）で FileZilla / WinSCP / FFFTP との実測比較を実施し、AdaptiveCommandPolicy の閾値を最適化します。

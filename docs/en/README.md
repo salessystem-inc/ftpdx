@@ -2,7 +2,7 @@
   <a href="../README.md">日本語</a> | <b>English</b>
 </p>
 
-# FTPDX Documentation Index (v2.3.33)
+# FTPDX Documentation Index (v2.4.0)
 
 Welcome to the FTPDX technical documentation. Every document supports one-click switching between **English** and **日本語** via the switcher at the top right.
 
@@ -18,4 +18,5 @@ Welcome to the FTPDX technical documentation. Every document supports one-click 
 - Language Pack Guide: [`lang/README.txt`](../../lang/README.txt)
 
 - **Official Website**: https://ftpdx.jp/
-- [`05_AUTO_PIPELINE_DESIGN.md`](05_AUTO_PIPELINE_DESIGN.md) — v2.3.33 Auto-Pipeline Architecture & Design (6 Stages, Safety Barrier, Bounded Channel, Single-Flight MKD)
+- [`05_AUTO_PIPELINE_DESIGN.md`](05_AUTO_PIPELINE_DESIGN.md) — v2.4.0 Auto-Pipeline Architecture & Design (6 Stages, Safety Barrier, Bounded Channel, Single-Flight MKD)
+- [06_AUTO_COMMAND_2_DESIGN.md](06_AUTO_COMMAND_2_DESIGN.md) — **Auto-Command 2.0 (v2.4.0) Architecture, Command Deduplication & Protocol Matrix**

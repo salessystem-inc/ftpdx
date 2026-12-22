@@ -389,7 +389,8 @@ public sealed record TransferPerformanceReport(
     TransferCompressionTelemetry? CompressionTelemetry = null,
     TransferDetailedDiagnostics? DetailedDiagnostics = null,
     AutoPipelineDiagnostics? AutoPipeline = null,
-    AutoRecovery2Diagnostics? AutoRecovery2 = null)
+    AutoRecovery2Diagnostics? AutoRecovery2 = null,
+    AutoCommand2Diagnostics? AutoCommand2 = null)
 {
     public IReadOnlyDictionary<TransferPhaseKind, TimeSpan> SubPhaseAccumulatedDurations
         => WorkerSubPhaseDurations ?? new Dictionary<TransferPhaseKind, TimeSpan>();
@@ -542,6 +543,30 @@ public sealed record TransferPerformanceReport(
                     ? $" / NoCheck={diag.NoCheckSucceeded:N0}/{diag.NoCheckAttempts:N0}(fb={diag.NoCheckFallbacks:N0}) / RawMLST=ok:{diag.RawMlstSucceeded:N0},404:{diag.RawMlstNotFound:N0},fb:{diag.RawMlstFallbacks:N0},err:{diag.RawMlstFailed:N0}"
                     : "";
                 sb.AppendLine($"Auto-Command：{wireDetail} / NoCheckUpload={diag.AutoCommandNoCheckUploads:N0} / RawMLST={diag.AutoCommandRawMlstHits:N0}{autoDetail}");
+            }
+            if (AutoCommand2 is { } ac2)
+            {
+                string hitRateStr = ac2.CacheHitRatePercent.HasValue ? $" ({ac2.CacheHitRatePercent.Value:0.0}%)" : "";
+                string avgCmdPerFile = CompletedFiles > 0 && ac2.TotalMeasuredWireCommands > 0
+                    ? $" / AvgCmdPerFile={ac2.TotalMeasuredWireCommands / (double)CompletedFiles:0.00}"
+                    : "";
+                sb.AppendLine($"Auto-Command 2.0 ({(ac2.Enabled ? "ON" : "OFF")} / {ac2.AdaptiveStrategy})：Dedup={ac2.DeduplicatedCommands:N0} / Coalesced={ac2.CoalescedQueries:N0} / CacheHit={ac2.MetadataCacheHits:N0} / Miss={ac2.MetadataCacheMisses:N0}{hitRateStr} / Inv={ac2.MetadataCacheInvalidations:N0} / Evict={ac2.MetadataCacheEvictions:N0} / CapSkip={ac2.UnsupportedCommandSkips:N0} / ConnReuse={ac2.ConnectionReuses:N0} / Fallback={ac2.FallbackCount:N0} / FreshSafety={ac2.MandatoryFreshSafetyChecks:N0}{avgCmdPerFile}");
+                if (ac2.WireCommandBreakdown.Count > 0)
+                {
+                    string wireVerbSummary = string.Join(", ", ac2.WireCommandBreakdown.Values
+                        .OrderByDescending(v => v.Count)
+                        .Take(10)
+                        .Select(v => $"{v.Command}={v.Count:N0}(avg {v.AverageWaitMs:0.0}ms, 5xx={v.Permanent5xxCount})"));
+                    sb.AppendLine($"実通信コマンド内訳：{wireVerbSummary}");
+                }
+                if (ac2.Wire5xxByCommandAndCode.Count > 0)
+                {
+                    string err5xxSummary = string.Join(", ", ac2.Wire5xxByCommandAndCode
+                        .OrderByDescending(kv => kv.Value)
+                        .Take(8)
+                        .Select(kv => $"{kv.Key}={kv.Value:N0}"));
+                    sb.AppendLine($"5xx応答内訳(コマンド:コード)：{err5xxSummary}");
+                }
             }
             if (diag.ProtocolCommands.Count > 0)
             {
@@ -718,6 +743,39 @@ public sealed record TransferPerformanceReport(
                 circuitBreakerTrips = ar.CircuitBreakerTrips,
                 priorityRecoveryYields = ar.PriorityRecoveryYields,
                 unknownCauseCounts = ar.UnknownCauseCounts.ToDictionary(kv => kv.Key.ToString(), kv => kv.Value)
+            } : null,
+            autoCommand2 = AutoCommand2 is { } ac2 ? new
+            {
+                enabled = ac2.Enabled,
+                adaptiveStrategy = ac2.AdaptiveStrategy,
+                deduplicatedCommands = ac2.DeduplicatedCommands,
+                coalescedQueries = ac2.CoalescedQueries,
+                metadataCacheHits = ac2.MetadataCacheHits,
+                metadataCacheMisses = ac2.MetadataCacheMisses,
+                metadataCacheHitRatePercent = ac2.CacheHitRatePercent.HasValue ? Math.Round(ac2.CacheHitRatePercent.Value, 2) : (double?)null,
+                metadataCacheInvalidations = ac2.MetadataCacheInvalidations,
+                metadataCacheEvictions = ac2.MetadataCacheEvictions,
+                unsupportedCommandSkips = ac2.UnsupportedCommandSkips,
+                connectionReuses = ac2.ConnectionReuses,
+                fallbackCount = ac2.FallbackCount,
+                fallbackReasons = ac2.FallbackReasons,
+                mandatoryFreshSafetyChecks = ac2.MandatoryFreshSafetyChecks,
+                totalMeasuredWireCommands = ac2.TotalMeasuredWireCommands,
+                avgWireCommandsPerCompletedFile = CompletedFiles > 0 && ac2.TotalMeasuredWireCommands > 0
+                    ? Math.Round(ac2.TotalMeasuredWireCommands / (double)CompletedFiles, 3)
+                    : (double?)null,
+                wireCommandBreakdown = ac2.WireCommandBreakdown.ToDictionary(
+                    kv => kv.Key,
+                    kv => new
+                    {
+                        count = kv.Value.Count,
+                        avgWaitMs = Math.Round(kv.Value.AverageWaitMs, 2),
+                        totalWaitMs = Math.Round(kv.Value.TotalWaitDuration.TotalMilliseconds, 2),
+                        successCount = kv.Value.SuccessCount,
+                        transient4xxCount = kv.Value.Transient4xxCount,
+                        permanent5xxCount = kv.Value.Permanent5xxCount
+                    }),
+                wire5xxByCommandAndCode = ac2.Wire5xxByCommandAndCode
             } : null
         };
         return JsonSerializer.Serialize(payload, new JsonSerializerOptions { WriteIndented = true });
@@ -918,6 +976,7 @@ public sealed class TransferPerformanceMonitor
     private int _rawMlstFailed;
     private AutoPipelineDiagnostics? _autoPipelineDiagnostics;
     private AutoRecovery2Diagnostics? _autoRecovery2Diagnostics;
+    private AutoCommand2Diagnostics? _autoCommand2Diagnostics;
     private string _diagnosticScope = "TransferWorkers";
     private readonly ConcurrentDictionary<string, long[]> _protocolCommandStats = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, long[]> _uploadSubPhaseOutcomeStats = new(StringComparer.Ordinal);
@@ -1349,6 +1408,11 @@ public sealed class TransferPerformanceMonitor
     public void SetAutoRecovery2Diagnostics(AutoRecovery2Diagnostics? diagnostics)
     {
         lock (_sync) _autoRecovery2Diagnostics = diagnostics;
+    }
+
+    public void SetAutoCommand2Diagnostics(AutoCommand2Diagnostics? diagnostics)
+    {
+        lock (_sync) _autoCommand2Diagnostics = diagnostics;
     }
 
     public void RecordAutoCommandTelemetry(int wireFtpReplies, int noCheckUploads = 0, int rawMlstHits = 0)
@@ -2262,7 +2326,8 @@ public sealed class TransferPerformanceMonitor
                 CompressionTelemetry: _compressionTelemetry,
                 DetailedDiagnostics: SnapshotDetailedDiagnostics(bytes),
                 AutoPipeline: _autoPipelineDiagnostics,
-            AutoRecovery2: _autoRecovery2Diagnostics);
+            AutoRecovery2: _autoRecovery2Diagnostics,
+                AutoCommand2: _autoCommand2Diagnostics);
         }
     }
 }

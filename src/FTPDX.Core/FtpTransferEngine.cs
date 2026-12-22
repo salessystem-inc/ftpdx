@@ -5246,6 +5246,8 @@ public class FtpTransferEngine : IAsyncDisposable
             client.AttachAutoCommandTelemetryObserver(null);
             client.AttachWireFtpTrafficObserver(null);
             client.AttachAutoCommandEventObserver(null);
+            client.AttachWireCommandDetailObserver(null);
+            client.AttachAutoCommand2Context(null);
             DateTime now = _utcNow();
             lock (_sync)
             {
@@ -5502,6 +5504,15 @@ public class FtpTransferEngine : IAsyncDisposable
     public bool EnableDetailedPerformanceLog { get; set; } = false;
     public bool EnableAutoCompression { get; set; } = true;
     public bool EnableAutoPipeline { get; set; } = true;
+    // v2.4.0: Auto-Command 2.0（通信コマンド・往復自動最適化 — 既定 ON、OFF 時は v2.3 系同等の安全通信経路）
+    public bool EnableAutoCommand2 { get; set; } = true;
+    public AutoCommand2Diagnostics? LastAutoCommand2Diagnostics { get; private set; }
+    private readonly SiteCapabilityRegistry _siteCapabilityRegistry = new();
+    private readonly BoundedSmartMetadataCache _smartMetadataCache = new();
+    private long _connectionGeneration;
+    internal long ActiveConnectionGeneration => Volatile.Read(ref _connectionGeneration);
+    internal BoundedSmartMetadataCache SmartMetadataCache => _smartMetadataCache;
+    internal SiteCapabilityRegistry SiteCapabilities => _siteCapabilityRegistry;
     // v2.3.0: Auto-Recovery 2.0 設定・診断・優先接続ゲート・サイト別 Circuit Breaker
     public AutoRecoveryMode AutoRecoveryMode { get; set; } = AutoRecoveryMode.Standard;
     public bool EnableAutoRecoveryCircuitBreaker { get; set; } = true;
@@ -7269,6 +7280,8 @@ public class FtpTransferEngine : IAsyncDisposable
         _negotiatedProfile = null;
         _establishedEncryptionMode = null;
         _activeSessionId = Guid.NewGuid().ToString("N");
+        Interlocked.Increment(ref _connectionGeneration);
+        _smartMetadataCache.InvalidateSite(BuildSiteKey(info));
         _idleFtpPool.ReopenForSession(BuildSiteKey(info), _activeSessionId);
         _activeServerContext = ServerProtectionHelper.BuildActiveServerContext(_activeSessionId, info, activeBookmark);
         LastListingHiddenFilesMayBeIncomplete = false;
@@ -12880,6 +12893,11 @@ public class FtpTransferEngine : IAsyncDisposable
                     }
                 }
             }
+        }
+        if (LastAutoCommand2Diagnostics is { } ac2d)
+        {
+            sb.AppendLine("--------------------------------------------");
+            sb.AppendLine($"[Auto-Command 2.0 診断] 有効={ac2d.Enabled} / 戦略={ac2d.AdaptiveStrategy} / 重複削減={ac2d.DeduplicatedCommands} / 同時統合={ac2d.CoalescedQueries} / キャッシュHit={ac2d.MetadataCacheHits} / Miss={ac2d.MetadataCacheMisses} / 無効化={ac2d.MetadataCacheInvalidations} / 非対応省略={ac2d.UnsupportedCommandSkips} / 接続再利用={ac2d.ConnectionReuses} / フォールバック={ac2d.FallbackCount} / 必須最新安全確認={ac2d.MandatoryFreshSafetyChecks}");
         }
         sb.AppendLine("============================================");
         return sb.ToString();
@@ -18820,7 +18838,7 @@ public class FtpTransferEngine : IAsyncDisposable
         try
         {
             batchOptCtx = uniqueJobs.Count > 1
-                ? await PrepareUploadBatchOptimizationPreScanAsync(uniqueJobs, connInfoSnapshot, _negotiatedProfile, _establishedEncryptionMode, log, ct, reusableClientsOut: reusableUploadClients)
+                ? await PrepareUploadBatchOptimizationPreScanAsync(uniqueJobs, connInfoSnapshot, _negotiatedProfile, _establishedEncryptionMode, log, ct, reusableClientsOut: reusableUploadClients, smartMetadataCache: EnableAutoCommand2 ? _smartMetadataCache : null, connectionGeneration: ActiveConnectionGeneration)
                 : null;
             preScanSw.Stop();
             if (batchOptCtx != null && preScanSw.Elapsed > TimeSpan.Zero) priorPhases[TransferPhaseKind.ParentPreScan] = preScanSw.Elapsed;
@@ -18925,7 +18943,7 @@ public class FtpTransferEngine : IAsyncDisposable
         try
         {
             batchOptCtx = uploadJobsForOpt.Count > 1
-                ? await PrepareUploadBatchOptimizationPreScanAsync(uploadJobsForOpt, connInfoSnapshot, _negotiatedProfile, _establishedEncryptionMode, log, ct, reusableClientsOut: reusablePreparedClients)
+                ? await PrepareUploadBatchOptimizationPreScanAsync(uploadJobsForOpt, connInfoSnapshot, _negotiatedProfile, _establishedEncryptionMode, log, ct, reusableClientsOut: reusablePreparedClients, smartMetadataCache: EnableAutoCommand2 ? _smartMetadataCache : null, connectionGeneration: ActiveConnectionGeneration)
                 : null;
             preScanSw.Stop();
             if (batchOptCtx != null && preScanSw.Elapsed > TimeSpan.Zero) priorPhases[TransferPhaseKind.ParentPreScan] = preScanSw.Elapsed;
@@ -19327,7 +19345,7 @@ public class FtpTransferEngine : IAsyncDisposable
         try
         {
             batchOptCtx = upJobs.Count > 1
-                ? await PrepareUploadBatchOptimizationPreScanAsync(upJobs, connInfoSnapshot, _negotiatedProfile, _establishedEncryptionMode, log, ct, reusableClientsOut: reusableRetryClients)
+                ? await PrepareUploadBatchOptimizationPreScanAsync(upJobs, connInfoSnapshot, _negotiatedProfile, _establishedEncryptionMode, log, ct, reusableClientsOut: reusableRetryClients, smartMetadataCache: EnableAutoCommand2 ? _smartMetadataCache : null, connectionGeneration: ActiveConnectionGeneration)
                 : null;
             preScanSw.Stop();
             if (batchOptCtx != null && preScanSw.Elapsed > TimeSpan.Zero) priorPhases[TransferPhaseKind.ParentPreScan] = preScanSw.Elapsed;
@@ -22601,6 +22619,11 @@ public class FtpTransferEngine : IAsyncDisposable
         public required Func<string, string, long, Task<(bool ConfirmedSuccess, bool ConfirmedTempStillExists)>> VerifyDirectSwapOutcomeAsync { get; init; }
         public required Func<CancellationToken, Task> EnsureConnectedAsync { get; init; }
         public required Func<string, CancellationToken, Task<RemoteFileExistence>> CheckMainExistsAsync { get; init; }
+        /// <summary>
+        /// v2.4.0 (Auto-Command 2.0): 単一往復 (MLST / SFTP LSTAT / WebDAV PROPFIND / S3 HEAD) で
+        /// MAIN の存在・種別・サイズ・更新日時を一括取得し、PreSwap と退避前サイズ取得の重複プローブを排除する。
+        /// </summary>
+        public Func<string, CancellationToken, Task<RemoteFileMetadataProbe>>? ProbeMainMetadataAtomicAsync { get; init; }
         public Func<string, CancellationToken, Task<RemoteFileExistence>>? CheckTempExistsAsync { get; init; }
         public required Func<string, CancellationToken, Task<long>> GetVerifiedRemoteSizeAsync { get; init; }
         public required Func<string, string, Task<OldStageConfirmation>> ConfirmOldStagedAsync { get; init; }
@@ -22716,7 +22739,9 @@ public class FtpTransferEngine : IAsyncDisposable
         Func<IRemoteStorageClient, CancellationToken, Task>? replaceActiveClientAsync = null,
         string? linkedPriorPreservationManifestPath = null,
         PreservedReuploadHandoverToken? preservedHandover = null,
-        PreservedAuxCleanupPolicy preservedAuxCleanupPolicy = PreservedAuxCleanupPolicy.AutoByProtocol)
+        PreservedAuxCleanupPolicy preservedAuxCleanupPolicy = PreservedAuxCleanupPolicy.AutoByProtocol,
+        AutoCommand2SessionContext? autoCommand2Ctx = null,
+        long preObservedOriginalSize = -1L)
     {
         int pSlash = remotePath.LastIndexOf('/');
         string uploadParentDir = pSlash > 0 ? remotePath[..pSlash] : "/";
@@ -22802,6 +22827,11 @@ public class FtpTransferEngine : IAsyncDisposable
             GetInitialOriginalSizeAsync = async (rem, tok) =>
             {
                 if (preConfirmedNotFound) return -1L;
+                if (autoCommand2Ctx is { Enabled: true, Decision.EnablePreSwapAtomicProbeDeduplication: true } && preObservedOriginalSize >= 0)
+                {
+                    autoCommand2Ctx.RecordDeduplicatedCommand();
+                    return preObservedOriginalSize;
+                }
                 try { return await activeClient.GetFileSizeAsync(rem, tok); } catch { return -1; }
             },
             UploadTempAsync = async (loc, tmpRem, tok) =>
@@ -22842,6 +22872,12 @@ public class FtpTransferEngine : IAsyncDisposable
                 rem, isManagedInternalTempFile: false,
                 parentDirGuaranteedAccessible: uploadBatchOptCtx != null && uploadBatchOptCtx.IsDirectoryEnsured(uploadParentDir),
                 ct: tok),
+            ProbeMainMetadataAtomicAsync = autoCommand2Ctx is { Enabled: true, Decision.EnablePreSwapAtomicProbeDeduplication: true }
+                ? (rem, tok) => activeClient.ProbeRemoteFileMetadataAtomicAsync(
+                    rem, isManagedInternalTempFile: false,
+                    parentDirGuaranteedAccessible: uploadBatchOptCtx != null && uploadBatchOptCtx.IsDirectoryEnsured(uploadParentDir),
+                    ct: tok)
+                : null,
             CheckTempExistsAsync = (tmpRem, tok) => activeClient.CheckFileExistsThreeStateAsync(
                 tmpRem, isManagedInternalTempFile: true,
                 parentDirGuaranteedAccessible: uploadBatchOptCtx != null && uploadBatchOptCtx.IsDirectoryEnsured(uploadParentDir),
@@ -22906,7 +22942,8 @@ public class FtpTransferEngine : IAsyncDisposable
             remoteArchiveConfig, reservedArchiveRemotePaths, remoteArchiveBatchContext,
             linkedPriorPreservationManifestPath: linkedPriorPreservationManifestPath,
             preservedHandover: preservedHandover,
-            preservedAuxCleanupPolicy: ResolveEffectivePreservedAuxCleanupPolicy(connInfo, preservedAuxCleanupPolicy));
+            preservedAuxCleanupPolicy: ResolveEffectivePreservedAuxCleanupPolicy(connInfo, preservedAuxCleanupPolicy),
+            autoCommand2Ctx: autoCommand2Ctx);
     }
 
     /// <summary>
@@ -23040,7 +23077,8 @@ public class FtpTransferEngine : IAsyncDisposable
         RemoteArchiveBatchContext? remoteArchiveBatchContext = null,
         string? linkedPriorPreservationManifestPath = null,
         PreservedReuploadHandoverToken? preservedHandover = null,
-        PreservedAuxCleanupPolicy preservedAuxCleanupPolicy = PreservedAuxCleanupPolicy.AutoByProtocol)
+        PreservedAuxCleanupPolicy preservedAuxCleanupPolicy = PreservedAuxCleanupPolicy.AutoByProtocol,
+        AutoCommand2SessionContext? autoCommand2Ctx = null)
     {
         int lastSlash = remotePath.LastIndexOf('/');
         string remoteDir = lastSlash > 0 ? remotePath[..lastSlash] : "/";
@@ -23350,11 +23388,14 @@ public class FtpTransferEngine : IAsyncDisposable
                 }
             }
 
-            // P1-01: 承認・バックアップ確認時点の MAIN 存在状態と、最終存在確認(CheckMainExistsAsync)の結果を連動検証する共通ヘルパー
+            RemoteFileMetadataProbe? lastFreshPreSwapMainProbe = null;
+            // P1-01 / v2.4.0 (Auto-Command 2.0): 承認・バックアップ確認時点の MAIN 存在状態と、最終存在確認を連動検証。
+            // ProbeMainMetadataAtomicAsync 有効時は 1 RTT で存在・種別・サイズを同時取得し、直後の退避前サイズ再取得を安全に削減する。
             async Task<RemoteFileExistence> RunPreSwapApprovalAndVerifyMainAsync(string phaseLabel)
             {
                 var preSwapSw = hasSubPhaseObserver ? Stopwatch.StartNew() : null;
                 var preSwapOutcome = UploadSubPhaseOutcome.Failed;
+                lastFreshPreSwapMainProbe = null;
                 try
                 {
                 RemoteFileExistence approvedMainExistence = RemoteFileExistence.NotFound;
@@ -23385,7 +23426,18 @@ public class FtpTransferEngine : IAsyncDisposable
                         }
                     }
 
-                    var liveMainEx = await ops.CheckMainExistsAsync(remotePath, ct);
+                    RemoteFileExistence liveMainEx;
+                    if (ops.ProbeMainMetadataAtomicAsync != null)
+                    {
+                        var atomicProbe = await ops.ProbeMainMetadataAtomicAsync(remotePath, ct);
+                        lastFreshPreSwapMainProbe = atomicProbe;
+                        liveMainEx = atomicProbe.Existence;
+                    }
+                    else
+                    {
+                        liveMainEx = await ops.CheckMainExistsAsync(remotePath, ct);
+                    }
+                    autoCommand2Ctx?.RecordMandatoryFreshSafetyCheck();
                     if (liveMainEx == RemoteFileExistence.DirectoryConflict)
                     {
                         explicitUserAbort = true;
@@ -23579,6 +23631,7 @@ public class FtpTransferEngine : IAsyncDisposable
 
                 try
                 {
+                    autoCommand2Ctx?.InvalidateMutatedPath(remotePath);
                     await MeasureSubPhaseVoidAsync("RenameCommit", () => ops.RenameAsync(tempRemote, remotePath, ct));
                     directRenameSucceeded = true;
                     needsTempCleanup = false;
@@ -23781,9 +23834,19 @@ public class FtpTransferEngine : IAsyncDisposable
             {
                 if (existsNow == RemoteFileExistence.Exists)
                 {
-                    // P1-02: 退避直前の種類確認失敗(-2)を絶対に無視してリネームしない。
-                    // -2 は通常ファイル未確認、-1 は通常ファイル確認済みだがサイズ不明として区別する。
-                    long curOrig = await ops.GetVerifiedRemoteSizeAsync(remotePath, ct);
+                    // P1-02 / v2.4.0 (Auto-Command 2.0): 直前の PreSwap 単一往復プローブ (lastFreshPreSwapMainProbe) で
+                    // 通常ファイルかつサイズ確定済みの場合は重複 GetVerifiedRemoteSizeAsync 往復を安全に省略する。
+                    long curOrig;
+                    if (autoCommand2Ctx is { Enabled: true, Decision.EnablePreSwapAtomicProbeDeduplication: true } &&
+                        lastFreshPreSwapMainProbe is { Existence: RemoteFileExistence.Exists, HasReliableSize: true } freshMainProbe)
+                    {
+                        curOrig = freshMainProbe.Size;
+                        autoCommand2Ctx.RecordDeduplicatedCommand();
+                    }
+                    else
+                    {
+                        curOrig = await ops.GetVerifiedRemoteSizeAsync(remotePath, ct);
+                    }
                     if (curOrig < -1)
                     {
                         var recheckMain = await ops.CheckMainExistsAsync(remotePath, ct);
@@ -24310,6 +24373,7 @@ public class FtpTransferEngine : IAsyncDisposable
                 // P1-02 (v1.2.5): ローカル退避ファイルの大容量 SHA-256 照合は既に EnsureMainStillAbsentBeforeFinalSwapAsync の前で完了済み。
                 // ここでは最終不在確認の直後に即座に RenameAsync へ進み、大容量ローカル照合中に別担当者のファイル D が紛れ込む窓を根絶する。
                 // （最終不在確認・リネーム中のローカル控え消失は、oldRemote を削除する前の保護ループ＋DeleteFile 直前ガードで確実に再退避・保護する）
+                autoCommand2Ctx?.RecordMandatoryFreshSafetyCheck();
                 await MeasureSubPhaseVoidAsync("PreSwapCheck", () => EnsureMainStillAbsentBeforeFinalSwapAsync("最終切替"));
 
                 if (preserveOldOnServer && !stagedOldConfirmed && journal.State == UploadJournalState.TempUploaded)
@@ -24322,6 +24386,7 @@ public class FtpTransferEngine : IAsyncDisposable
                 long stagedCopyVerifiedSize = -1;
                 try
                 {
+                    autoCommand2Ctx?.InvalidateMutatedPath(remotePath);
                     await MeasureSubPhaseVoidAsync("RenameCommit", () => ops.RenameAsync(tempRemote, remotePath, ct));
                     needsTempCleanup = false;
                 }
@@ -24372,6 +24437,7 @@ public class FtpTransferEngine : IAsyncDisposable
                     {
                         try
                         {
+                            autoCommand2Ctx?.RecordMandatoryFreshSafetyCheck();
                             publishedSize = await MeasureSubPhaseAsync(
                                 "PostPublishVerify",
                                 () => ops.VerifyPublishedMainSizeAsync(remotePath, ct),
@@ -25419,7 +25485,8 @@ public class FtpTransferEngine : IAsyncDisposable
         FtpConnectionInfo connInfo,
         string remoteBaseDir,
         Action<string> log,
-        CancellationToken ct)
+        CancellationToken ct,
+        AutoCommand2SessionContext? autoCommand2Ctx = null)
     {
         if (!backupSummary.Enabled) return null;
         var snapshots = backupSummary.Snapshots ?? new ConcurrentDictionary<string, BackupFileSnapshot>(StringComparer.Ordinal);
@@ -25427,7 +25494,30 @@ public class FtpTransferEngine : IAsyncDisposable
             ? foundSnap
             : new BackupFileSnapshot(remotePath, RemoteExisted: false, -1, DateTime.MinValue, "", "", "", false);
 
-        var currentExistence = await CheckRemoteFileExistsThreeStateAsync(client, remotePath, ct);
+        RemoteFileExistence currentExistence;
+        long curSize = -1;
+        DateTime curModUtc = DateTime.MinValue;
+        if (autoCommand2Ctx is { Enabled: true, Decision.EnablePreSwapAtomicProbeDeduplication: true })
+        {
+            // v2.4.0 (Auto-Command 2.0): 従来の 3 RTT (EXIST + SIZE + MDTM) を単一 1 RTT 統合プローブへ集約
+            var atomicProbe = await client.ProbeRemoteFileMetadataAtomicAsync(remotePath, isManagedInternalTempFile: false, parentDirGuaranteedAccessible: true, ct).ConfigureAwait(false);
+            currentExistence = atomicProbe.Existence;
+            if (currentExistence == RemoteFileExistence.Exists)
+            {
+                int savedCmds = 0;
+                if (atomicProbe.HasReliableSize) { curSize = atomicProbe.Size; savedCmds++; }
+                if (atomicProbe.HasReliableModifiedUtc) { curModUtc = atomicProbe.ModifiedUtc; savedCmds++; }
+                if (savedCmds > 0 && atomicProbe.FromSingleAtomicCommand)
+                {
+                    autoCommand2Ctx.RecordDeduplicatedCommand(savedCmds);
+                }
+            }
+        }
+        else
+        {
+            currentExistence = await CheckRemoteFileExistsThreeStateAsync(client, remotePath, ct);
+        }
+
         if (currentExistence == RemoteFileExistence.DirectoryConflict)
         {
             throw new NonRetryableTransferException(
@@ -25440,10 +25530,14 @@ public class FtpTransferEngine : IAsyncDisposable
         }
         if (currentExistence == RemoteFileExistence.NotFound) return (RemoteFileExistence.NotFound, -1L);
 
-        long curSize = -1;
-        DateTime curModUtc = DateTime.MinValue;
-        try { curSize = await client.GetFileSizeAsync(remotePath, ct); } catch { }
-        try { curModUtc = await client.GetModifiedTimeUtcAsync(remotePath, ct); } catch { }
+        if (curSize < 0)
+        {
+            try { curSize = await client.GetFileSizeAsync(remotePath, ct); } catch { }
+        }
+        if (curModUtc <= DateTime.MinValue)
+        {
+            try { curModUtc = await client.GetModifiedTimeUtcAsync(remotePath, ct); } catch { }
+        }
 
         // P2-07 / P2-08: リモート変更・メタデータ欠落に加え、ローカルバックアップ実ファイルの消失・アクセス不能・サイズ不一致も再退避トリガーとする
         bool localBackupIntact = IsExistingLocalBackupFileIntact(snap);
@@ -26045,7 +26139,9 @@ public class FtpTransferEngine : IAsyncDisposable
         Action<string> log,
         CancellationToken ct,
         int maxParallelPreScanWorkers = 4,
-        ConcurrentQueue<IRemoteStorageClient>? reusableClientsOut = null)
+        ConcurrentQueue<IRemoteStorageClient>? reusableClientsOut = null,
+        BoundedSmartMetadataCache? smartMetadataCache = null,
+        long connectionGeneration = 0)
     {
         if (uploadJobs.Count <= 1 || connInfo.Encryption.IsS3()) return null;
         var optCtx = new UploadBatchOptimizationContext();
@@ -26181,6 +26277,25 @@ public class FtpTransferEngine : IAsyncDisposable
                 else
                 {
                     try { await c.DisposeAsync(); } catch { }
+                }
+            }
+        }
+        if (smartMetadataCache != null)
+        {
+            var preScope = BoundedSmartMetadataCache.ScopeIdentity.FromConnection(connInfo, connectionGeneration);
+            foreach (string d in orderedDirs)
+            {
+                if (optCtx.TryGetCachedDirectory(d, out var snap))
+                {
+                    var items = snap.ExactEntries.Values.ToArray();
+                    smartMetadataCache.StoreDirectoryListing(
+                        preScope,
+                        snap.DirectoryPath,
+                        items,
+                        hasDotVisibility: snap.HasDotVisibility,
+                        fromStructuredListing: snap.HasDotVisibility,
+                        wasCreatedByBatch: snap.WasCreatedByBatch,
+                        directoryExists: snap.DirectoryExists);
                 }
             }
         }
@@ -26518,6 +26633,31 @@ public class FtpTransferEngine : IAsyncDisposable
             sessionClock: sessionClock);
         perfMonitor.AddPriorPhaseDurations(priorPhaseDurations);
         perfMonitor.SetDiagnosticScope("PreScan+Workers+Reconnect");
+
+        // v2.4.0: Auto-Command 2.0 セッション最適化コンテキストを構築（既存 _smartMetadataCache / _siteCapabilityRegistry を活用し重複実装ゼロ）
+        int uniqueParentDirsForAc2 = jobs
+            .Select(j =>
+            {
+                string rp = NormalizeRemotePath(j.RemotePath);
+                int sl = rp.LastIndexOf('/');
+                return sl > 0 ? rp[..sl] : "/";
+            })
+            .Distinct(StringComparer.Ordinal)
+            .Count();
+        var ac2Decision = AdaptiveCommandPolicy.Evaluate(
+            enabled: EnableAutoCommand2,
+            protocol: connInfoSnapshot.Encryption,
+            totalJobs: total,
+            uniqueParentDirectoryCount: uniqueParentDirsForAc2,
+            measuredRttMs: preObservedCmdRttMs,
+            serverSupportsStructuredListing: true);
+        var autoCommand2Ctx = new AutoCommand2SessionContext(
+            enabled: EnableAutoCommand2,
+            connInfo: connInfoSnapshot,
+            connectionGeneration: ActiveConnectionGeneration,
+            sharedCapabilities: _siteCapabilityRegistry,
+            sharedCache: _smartMetadataCache,
+            initialDecision: ac2Decision);
 
         var compDecision = TransferCompressionPolicy.EvaluateBatchCompression(
             EnableAutoCompression, connInfoSnapshot.Encryption, directionLabel, jobs, _siteCompressionCache, siteKey, targetWorkers: initialStartWorkers);
@@ -26922,6 +27062,9 @@ public class FtpTransferEngine : IAsyncDisposable
                 perfMonitor.RecordWireFtpTraffic(cmds, succ, trans, perm));
             cli.AttachAutoCommandEventObserver(ev =>
                 perfMonitor.RecordAutoCommandEvent(ev));
+            cli.AttachWireCommandDetailObserver((verb, code, dur) =>
+                autoCommand2Ctx.RecordWireCommandDetail(verb, code, dur));
+            cli.AttachAutoCommand2Context(autoCommand2Ctx);
         }
 
         ManagedWorkerPoolSummary? transferPoolSummary = null;
@@ -26935,6 +27078,7 @@ public class FtpTransferEngine : IAsyncDisposable
                                     (turboController == null || !turboController.HasLearnedCap) &&
                                     _idleFtpPool.TryBeginReturnWindow(siteKey, sessionId, out idleReturnEpoch);
         int initialReusableClientCount = sharedPreConnected.Count;
+        if (initialReusableClientCount > 0) autoCommand2Ctx.RecordConnectionReuse(initialReusableClientCount);
         Task? pipelineProducerTask = null;
         CancellationTokenSource? pipelineProducerCts = null;
         if (boundedPipelineQueue != null)
@@ -27111,14 +27255,35 @@ public class FtpTransferEngine : IAsyncDisposable
                         approvedAttemptNumber = -1;
                     }
                     long actualBytes = Math.Max(0, job.Size);
+                    long preObservedOriginalSizeForJob = -1L;
                     long reportedStreamBytes = 0;
 
                     async Task<RemoteOverwriteMetadataSnapshot> ReadLiveOverwriteMetadataAsync(IRemoteStorageClient c, CancellationToken tok)
                     {
-                        // P2-01 (v1.2.9): 最下層の SIZE / LIST フォールバック・MDTM・SHA-256 すべてから構造化 4 状態を一貫取得し、
-                        // 途中の通信障害 (TransientError) が絶対に失われないようにする。
-                        var (sz, szStatus) = await c.ProbeFileSizeWithListFallbackAsync(job.RemotePath, tok);
-                        var (mod, modStatus) = await c.ProbeModifiedTimeUtcWithStatusAsync(job.RemotePath, tok);
+                        // P2-01 (v1.2.9) / v2.4.0 (Auto-Command 2.0): 単一往復プローブでサイズ・更新日時を一括取得し、欠落属性のみ個別フォールバック
+                        long sz = -1L;
+                        var szStatus = RemoteMetadataProbeStatus.Unknown;
+                        DateTime mod = DateTime.MinValue;
+                        var modStatus = RemoteMetadataProbeStatus.Unknown;
+                        if (autoCommand2Ctx is { Enabled: true, Decision.EnablePreSwapAtomicProbeDeduplication: true })
+                        {
+                            var probe = await c.ProbeRemoteFileMetadataAtomicAsync(job.RemotePath, isManagedInternalTempFile: false, parentDirGuaranteedAccessible: true, tok);
+                            if (probe.Existence == RemoteFileExistence.Exists)
+                            {
+                                int saved = 0;
+                                if (probe.HasReliableSize) { sz = probe.Size; szStatus = probe.SizeStatus; saved++; }
+                                if (probe.HasReliableModifiedUtc) { mod = probe.ModifiedUtc; modStatus = probe.ModifiedStatus; saved++; }
+                                if (saved > 0 && probe.FromSingleAtomicCommand) autoCommand2Ctx.RecordDeduplicatedCommand(saved);
+                            }
+                        }
+                        if (szStatus != RemoteMetadataProbeStatus.Succeeded)
+                        {
+                            (sz, szStatus) = await c.ProbeFileSizeWithListFallbackAsync(job.RemotePath, tok);
+                        }
+                        if (modStatus != RemoteMetadataProbeStatus.Succeeded)
+                        {
+                            (mod, modStatus) = await c.ProbeModifiedTimeUtcWithStatusAsync(job.RemotePath, tok);
+                        }
                         var (sha, shaStatus) = await c.ProbeRemoteFileSha256WithStatusAsync(job.RemotePath, tok);
                         return new RemoteOverwriteMetadataSnapshot(sz, szStatus, mod, modStatus, sha, shaStatus);
                     }
@@ -27153,7 +27318,40 @@ public class FtpTransferEngine : IAsyncDisposable
                             RemoteFileExistence existence;
                             if (allowBatchCache && confirmPass == 0 && uploadBatchOptCtx != null &&
                                 uploadBatchOptCtx.TryGetGuaranteedNotFoundFromCache(job.RemotePath, isManagedInternalTempFile: false))
+                            {
                                 existence = RemoteFileExistence.NotFound;
+                                autoCommand2Ctx.RecordDeduplicatedCommand();
+                            }
+                            else if (allowBatchCache && confirmPass == 0 &&
+                                     autoCommand2Ctx.Enabled &&
+                                     (overwritePolicy == null || overwritePolicy.AlwaysOverwrite || overwritePolicy.ConfirmOverwriteAsync == null) &&
+                                     autoCommand2Ctx.MetadataCache.TryLookupFile(
+                                         autoCommand2Ctx.Scope, job.RemotePath, isManagedInternalTempFile: false,
+                                         out var cachedFileMeta, out bool cachedNotFound, out bool cachedDirConflict))
+                            {
+                                if (cachedDirConflict)
+                                {
+                                    existence = RemoteFileExistence.DirectoryConflict;
+                                }
+                                else if (cachedNotFound)
+                                {
+                                    existence = RemoteFileExistence.NotFound;
+                                    autoCommand2Ctx.RecordDeduplicatedCommand();
+                                }
+                                else if (cachedFileMeta != null && cachedFileMeta.Type == FtpObjectType.File)
+                                {
+                                    existence = RemoteFileExistence.Exists;
+                                    if (cachedFileMeta.HasReliableSize) preObservedOriginalSizeForJob = cachedFileMeta.Size;
+                                    autoCommand2Ctx.RecordDeduplicatedCommand();
+                                }
+                                else
+                                {
+                                    int pSl = job.RemotePath.LastIndexOf('/');
+                                    string jobParent = pSl > 0 ? job.RemotePath[..pSl] : "/";
+                                    bool parentAccessible = uploadBatchOptCtx != null && uploadBatchOptCtx.IsDirectoryEnsured(jobParent);
+                                    existence = await c.CheckFileExistsThreeStateAsync(job.RemotePath, isManagedInternalTempFile: false, parentDirGuaranteedAccessible: parentAccessible, ct: tok);
+                                }
+                            }
                             else
                             {
                                 int pSl = job.RemotePath.LastIndexOf('/');
@@ -27426,7 +27624,7 @@ public class FtpTransferEngine : IAsyncDisposable
                                             backupSummary == null
                                                 ? null
                                                 : async tok => (await VerifyOrRebackupBeforeOverwriteAsync(
-                                                    c, job.RemotePath, backupSummary, connInfoSnapshot, remoteBaseForManifest ?? "/", log, tok))?.Existence,
+                                                    c, job.RemotePath, backupSummary, connInfoSnapshot, remoteBaseForManifest ?? "/", log, tok, autoCommand2Ctx))?.Existence,
                                             InvalidateSingleOverwriteApproval,
                                             () => Volatile.Read(ref skipAllUploadExistingFlag) != 0,
                                             t);
@@ -27448,7 +27646,7 @@ public class FtpTransferEngine : IAsyncDisposable
                                             }
                                             log($"[退避直前バックアップ再確認] 既存ファイルのサイズ変化またはバックアップ不整合を検知したため再退避します (実測={liveOrigSize} B): {job.RemotePath}");
                                             var rebackupResult = await VerifyOrRebackupBeforeOverwriteAsync(
-                                                c, job.RemotePath, backupSummary, connInfoSnapshot, remoteBaseForManifest ?? "/", log, t);
+                                                c, job.RemotePath, backupSummary, connInfoSnapshot, remoteBaseForManifest ?? "/", log, t, autoCommand2Ctx);
                                             if (rebackupResult is { Existence: RemoteFileExistence.NotFound })
                                             {
                                                 InvalidateSingleOverwriteApproval();
@@ -27598,7 +27796,9 @@ public class FtpTransferEngine : IAsyncDisposable
                                             },
                                             linkedPriorPreservationManifestPath: handoverToPass?.ManifestPath,
                                             preservedHandover: handoverToPass,
-                                            preservedAuxCleanupPolicy: PreservedAuxCleanupPolicy);
+                                            preservedAuxCleanupPolicy: PreservedAuxCleanupPolicy,
+                                            autoCommand2Ctx: autoCommand2Ctx,
+                                            preObservedOriginalSize: preObservedOriginalSizeForJob);
                                         }
                                         finally
                                         {
@@ -27650,7 +27850,56 @@ public class FtpTransferEngine : IAsyncDisposable
                                             dlResourceKey,
                                             batchDownloadOwnershipIndex?.Entries,
                                             existedAtFirstAttempt,
-                                            t => TryGetVerifiedRemoteFileSizeAsync(workerClient, job.RemotePath, t),
+                                            async t =>
+                                            {
+                                                if (autoCommand2Ctx is { Enabled: true, Decision.EnableDownloadMetadataCaching: true })
+                                                {
+                                                    if (autoCommand2Ctx.MetadataCache.TryLookupFile(
+                                                            autoCommand2Ctx.Scope, job.RemotePath, isManagedInternalTempFile: false,
+                                                            out var dlMeta, out bool dlNotFound, out bool dlDirConf))
+                                                    {
+                                                        if (dlDirConf || dlNotFound) return -2L;
+                                                        if (dlMeta != null && dlMeta.Type == FtpObjectType.File && dlMeta.HasReliableSize)
+                                                        {
+                                                            autoCommand2Ctx.RecordDeduplicatedCommand();
+                                                            return dlMeta.Size;
+                                                        }
+                                                    }
+                                                    else if (autoCommand2Ctx.Decision.EnableSingleFlightCoalescing && !connInfoSnapshot.Encryption.IsS3())
+                                                    {
+                                                        string dlNorm = NormalizeRemotePath(job.RemotePath);
+                                                        int dlSlash = dlNorm.LastIndexOf('/');
+                                                        string dlParent = dlSlash > 0 ? dlNorm[..dlSlash] : "/";
+                                                        try
+                                                        {
+                                                            var (dirItems, wasCoalesced, stillFresh) = await autoCommand2Ctx.ListingCoalescer.ExecuteAsync(
+                                                                dlParent,
+                                                                ctList => workerClient.GetListingAllEntriesStrictAsync(dlParent, null, ctList),
+                                                                t);
+                                                            if (wasCoalesced) autoCommand2Ctx.RecordCoalescedQuery();
+                                                            if (stillFresh && dirItems != null)
+                                                            {
+                                                                autoCommand2Ctx.MetadataCache.StoreDirectoryListing(
+                                                                    autoCommand2Ctx.Scope, dlParent, dirItems,
+                                                                    hasDotVisibility: true, fromStructuredListing: true);
+                                                                if (autoCommand2Ctx.MetadataCache.TryLookupFile(
+                                                                        autoCommand2Ctx.Scope, job.RemotePath, isManagedInternalTempFile: false,
+                                                                        out var freshMeta, out bool freshNotFound, out bool freshDirConf))
+                                                                {
+                                                                    if (freshDirConf || freshNotFound) return -2L;
+                                                                    if (freshMeta != null && freshMeta.Type == FtpObjectType.File && freshMeta.HasReliableSize)
+                                                                    {
+                                                                        return freshMeta.Size;
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                        catch (OperationCanceledException) when (t.IsCancellationRequested) { throw; }
+                                                        catch { autoCommand2Ctx.RecordFallback("download_listing_coalesce_fallback"); }
+                                                    }
+                                                }
+                                                return await TryGetVerifiedRemoteFileSizeAsync(workerClient, job.RemotePath, t);
+                                            },
                                             token,
                                             batchDownloadOwnershipIndex?.StrictUntrackedExistingProtection,
                                             canonicalDlRemoteForSkip))
@@ -28168,6 +28417,9 @@ public class FtpTransferEngine : IAsyncDisposable
         }
             pipelineTracker.SamplePeakMemoryBytes();
             perfMonitor.SetAutoPipelineDiagnostics(pipelineTracker.BuildSnapshot());
+            var ac2DiagSnapshot = autoCommand2Ctx.BuildDiagnosticsSnapshot();
+            LastAutoCommand2Diagnostics = ac2DiagSnapshot;
+            perfMonitor.SetAutoCommand2Diagnostics(ac2DiagSnapshot);
             if (LastAutoRecoveryDiagnostics != null)
             {
                 perfMonitor.SetAutoRecovery2Diagnostics(LastAutoRecoveryDiagnostics);
@@ -29990,6 +30242,9 @@ public class FtpTransferEngine : IAsyncDisposable
 
     public async Task DisconnectAsync()
     {
+        Interlocked.Increment(ref _connectionGeneration);
+        if (_connInfo != null) _smartMetadataCache.InvalidateSite(BuildSiteKey(_connInfo));
+        else _smartMetadataCache.ClearAll();
         var cts = _keepAliveCts;
         var task = _keepAliveTask;
         _keepAliveCts = null;

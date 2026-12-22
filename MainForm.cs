@@ -15,7 +15,7 @@ namespace FTPDX;
 
 public class MainForm : Form
 {
-    private const string AppVersion = "v2.3.33";
+    private const string AppVersion = "v2.4.0";
 
     private readonly FtpTransferEngine _engine = new();
     private CancellationTokenSource? _transferCts;
@@ -198,6 +198,7 @@ public class MainForm : Form
     private readonly CheckBox _chkAutoTurbo = new() { AutoSize = true, Checked = true };
     private readonly CheckBox _chkAutoCompression = new() { AutoSize = true, Checked = true };
     private readonly CheckBox _chkAutoPipeline = new() { AutoSize = true, Checked = true };
+    private readonly CheckBox _chkAutoCommand2 = new() { AutoSize = true, Checked = true };
     private readonly CheckBox _chkAutoRecoveryStrict = new() { AutoSize = true, Checked = false };
     private int _lastConfirmedWorkers = TransferConcurrencyPolicy.DefaultWorkers;
     private bool _suppressWorkersWarn = false;
@@ -1014,11 +1015,13 @@ public class MainForm : Form
         _chkAutoTurbo.Margin = new Padding(8, 4, 4, 4);
         _chkAutoCompression.Margin = new Padding(6, 4, 4, 4);
         _chkAutoPipeline.Margin = new Padding(6, 4, 4, 4);
+        _chkAutoCommand2.Margin = new Padding(6, 4, 4, 4);
         _chkAutoRecoveryStrict.Margin = new Padding(6, 4, 4, 4);
         _chkSkipSameSize.Margin = new Padding(8, 4, 4, 4);
         _themedChecks.Add(_chkAutoTurbo);
         _themedChecks.Add(_chkAutoCompression);
         _themedChecks.Add(_chkAutoPipeline);
+        _themedChecks.Add(_chkAutoCommand2);
         _themedChecks.Add(_chkAutoRecoveryStrict);
         _chkUploadBackup.Margin = new Padding(4, 4, 4, 4);
         _themedChecks.Add(_chkEnableFilter);
@@ -1026,7 +1029,7 @@ public class MainForm : Form
         _themedChecks.Add(_chkUploadBackup);
         _lblWorkers = CreateLabel("", new Padding(8, 4, 2, 4));
         _lblRemoteArchive = CreateLabel("", new Padding(4, 4, 2, 4));
-        _transferSettingsPanel.Controls.AddRange(new Control[] { _chkEnableFilter, _txtFilterFolder, _chkAutoTurbo, _chkAutoCompression, _chkAutoPipeline, _chkAutoRecoveryStrict, _lblWorkers, _numWorkers, _chkSkipSameSize, CreateSeparator(), _chkUploadBackup, _txtUploadBackupDir, _btnUploadBackupBrowse, _btnUploadBackupOpen, CreateSeparator(), _lblRemoteArchive, _cmbRemoteArchiveMode, _txtRemoteArchiveTrashDir, _btnRemoteArchiveSettings, _btnOpenRemoteTrash });
+        _transferSettingsPanel.Controls.AddRange(new Control[] { _chkEnableFilter, _txtFilterFolder, _chkAutoTurbo, _chkAutoCompression, _chkAutoPipeline, _chkAutoCommand2, _chkAutoRecoveryStrict, _lblWorkers, _numWorkers, _chkSkipSameSize, CreateSeparator(), _chkUploadBackup, _txtUploadBackupDir, _btnUploadBackupBrowse, _btnUploadBackupOpen, CreateSeparator(), _lblRemoteArchive, _cmbRemoteArchiveMode, _txtRemoteArchiveTrashDir, _btnRemoteArchiveSettings, _btnOpenRemoteTrash });
 
         var viewCompareBar = new FlowLayoutPanel { Dock = DockStyle.Top, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Padding = new Padding(8, 3, 8, 3), WrapContents = true };
         _themedSubPanels.Add(viewCompareBar);
@@ -1570,6 +1573,8 @@ public class MainForm : Form
         _toolTip.SetToolTip(_chkAutoCompression, T("tip.auto_compression"));
         _chkAutoPipeline.Text = T("action.auto_pipeline");
         _toolTip.SetToolTip(_chkAutoPipeline, T("tip.auto_pipeline"));
+        _chkAutoCommand2.Text = T("action.auto_command2");
+        _toolTip.SetToolTip(_chkAutoCommand2, T("tip.auto_command2"));
         _chkAutoRecoveryStrict.Text = T("action.auto_recovery_strict");
         _toolTip.SetToolTip(_chkAutoRecoveryStrict, T("tip.auto_recovery_strict"));
         _toolTip.SetToolTip(_numWorkers, T("tip.workers_dynamic"));
@@ -3365,8 +3370,16 @@ public class MainForm : Form
         _chkAutoPipeline.CheckedChanged += (_, _) =>
         {
             _settings.EnableAutoPipeline = _chkAutoPipeline.Checked;
+        _settings.EnableAutoCommand2 = _chkAutoCommand2.Checked;
             _settings.UserExplicitlyConfiguredAutoPipeline = true;
             _engine.EnableAutoPipeline = _chkAutoPipeline.Checked;
+            AppSettingsManager.Save(_settings);
+        };
+        _chkAutoCommand2.CheckedChanged += (_, _) =>
+        {
+            _settings.EnableAutoCommand2 = _chkAutoCommand2.Checked;
+            _settings.UserExplicitlyConfiguredAutoCommand2 = true;
+            _engine.EnableAutoCommand2 = _chkAutoCommand2.Checked;
             AppSettingsManager.Save(_settings);
         };
         _chkAutoRecoveryStrict.CheckedChanged += (_, _) =>
@@ -6281,7 +6294,7 @@ public class MainForm : Form
         var btnClose = CreateButton(T("common.close"), padH: 12);
         btnClose.Click += (_, _) => form.Close();
 
-        // v2.3.33: 従来の 7 個の個別操作ボタンは「詳細・個別操作 ▾」ドロップダウンへ集約し、迷わず操作できる 5 ボタン構成へ刷新
+        // v2.4.0: 従来の 7 個の個別操作ボタンは「詳細・個別操作 ▾」ドロップダウンへ集約し、迷わず操作できる 5 ボタン構成へ刷新
         var btnInspect = new ToolStripMenuItem(T("recovery.btn_inspect"));
         var btnDownloadCand = new ToolStripMenuItem(T("recovery.btn_download_cand"));
         var btnRestoreSelected = new ToolStripMenuItem(T("recovery.btn_restore_selected"));
@@ -6984,7 +6997,7 @@ public class MainForm : Form
                 var freshResults = await FtpTransferEngine.VerifyRetainedPreservationRecordsFullAsync(snapshot, prog, cts.Token, verifyRunToken: runToken);
                 if (!form.IsDisposed)
                 {
-                    // v2.3.33 (P2-01): 実行トークンは検証完了直後の 1 回表示のみに使用し、画面へ常駐保持しない。
+                    // v2.4.0 (P2-01): 実行トークンは検証完了直後の 1 回表示のみに使用し、画面へ常駐保持しない。
                     refreshRetainedHistoryUi?.Invoke(runToken);
                     var sum = FtpTransferEngine.SummarizePreservationVerificationResults(freshResults.Values);
                     lblVerifyStatus.Text = T("recovery.verify_done_summary", sum.VerifiedCount, sum.PastCachedCount, sum.UnverifiedCount, sum.IssueCount);

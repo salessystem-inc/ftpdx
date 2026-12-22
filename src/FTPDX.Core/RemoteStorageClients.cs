@@ -443,6 +443,23 @@ internal interface IRemoteStorageClient : IAsyncDisposable
     void AttachAutoCommandTelemetryObserver(Action<int, int, int>? onAutoCommandTelemetry) { }
     void AttachWireFtpTrafficObserver(Action<int, int, int, int>? onWireFtpTraffic) { }
     void AttachAutoCommandEventObserver(Action<AutoCommandEventKind>? onAutoCommandEvent) { }
+    void AttachWireCommandDetailObserver(Action<string, int, TimeSpan>? onWireCommandDetail) { }
+    void AttachAutoCommand2Context(AutoCommand2SessionContext? context) { }
+    async Task<RemoteFileMetadataProbe> ProbeRemoteFileMetadataAtomicAsync(
+        string remotePath,
+        bool isManagedInternalTempFile,
+        bool parentDirGuaranteedAccessible,
+        CancellationToken ct)
+    {
+        var ex = await CheckFileExistsThreeStateAsync(remotePath, isManagedInternalTempFile, parentDirGuaranteedAccessible, ct).ConfigureAwait(false);
+        if (ex != RemoteFileExistence.Exists)
+        {
+            return new RemoteFileMetadataProbe(ex, -1L, RemoteMetadataProbeStatus.Unknown, DateTime.MinValue, RemoteMetadataProbeStatus.Unknown, FromSingleAtomicCommand: false);
+        }
+        var (sz, szSt) = await ProbeFileSizeWithListFallbackAsync(remotePath, ct).ConfigureAwait(false);
+        var (mod, modSt) = await ProbeModifiedTimeUtcWithStatusAsync(remotePath, ct).ConfigureAwait(false);
+        return new RemoteFileMetadataProbe(ex, sz, szSt, mod, modSt, FromSingleAtomicCommand: false);
+    }
     TimeSpan? LastConnectSetupDuration => null;
     TimeSpan? MinObservedCommandRoundTrip => null;
     Task<RemoteFileExistence> CheckItemExistsThreeStateAsync(string remotePath, bool isManagedInternalTempFile, CancellationToken ct);
@@ -1279,6 +1296,9 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
     {
         private Action<int, int, int, int>? _wireObserver;
         private Action<int, int, int>? _legacyObserver;
+        private Action<string, int, TimeSpan>? _detailObserver;
+        private string _lastCommandVerb = "";
+        private long _lastCommandStartTs;
         private int _totalCommands;
         private int _totalReplies;
         private int _successReplies;
@@ -1291,10 +1311,31 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
         public int TransientErrorReplies => Volatile.Read(ref _transientErrorReplies);
         public int PermanentErrorReplies => Volatile.Read(ref _permanentErrorReplies);
 
-        public void SetObservers(Action<int, int, int, int>? wireObserver, Action<int, int, int>? legacyObserver)
+        public void SetObservers(
+            Action<int, int, int, int>? wireObserver,
+            Action<int, int, int>? legacyObserver,
+            Action<string, int, TimeSpan>? detailObserver = null)
         {
             _wireObserver = wireObserver;
             _legacyObserver = legacyObserver;
+            _detailObserver = detailObserver;
+        }
+
+        private static string ExtractCommandVerb(ReadOnlySpan<char> cmdSpan)
+        {
+            cmdSpan = cmdSpan.TrimStart();
+            if (cmdSpan.IsEmpty) return "CMD";
+            int sp = cmdSpan.IndexOf(' ');
+            ReadOnlySpan<char> first = sp > 0 ? cmdSpan[..sp] : cmdSpan;
+            string verb = first.ToString().ToUpperInvariant();
+            if (verb == "SITE" && sp > 0)
+            {
+                ReadOnlySpan<char> sub = cmdSpan[(sp + 1)..].TrimStart();
+                int sp2 = sub.IndexOf(' ');
+                ReadOnlySpan<char> second = sp2 > 0 ? sub[..sp2] : sub;
+                if (!second.IsEmpty) return $"SITE {second.ToString().ToUpperInvariant()}";
+            }
+            return verb;
         }
 
         public void Log(FtpLogEntry entry)
@@ -1304,6 +1345,11 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
             if (msg.StartsWith("Command:", StringComparison.Ordinal))
             {
                 Interlocked.Increment(ref _totalCommands);
+                if (_detailObserver != null)
+                {
+                    _lastCommandVerb = ExtractCommandVerb(msg.AsSpan(8));
+                    _lastCommandStartTs = Stopwatch.GetTimestamp();
+                }
                 _wireObserver?.Invoke(1, 0, 0, 0);
                 return;
             }
@@ -1316,6 +1362,7 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
                     char.IsAsciiDigit(rest[2]) &&
                     (rest.Length == 3 || rest[3] == ' '))
                 {
+                    int code = (rest[0] - '0') * 100 + (rest[1] - '0') * 10 + (rest[2] - '0');
                     int succ = 0, trans = 0, perm = 0;
                     char first = rest[0];
                     if (first == '4') { trans = 1; Interlocked.Increment(ref _transientErrorReplies); }
@@ -1324,6 +1371,13 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
                     Interlocked.Increment(ref _totalReplies);
                     _wireObserver?.Invoke(0, succ, trans, perm);
                     _legacyObserver?.Invoke(1, 0, 0);
+                    if (_detailObserver != null)
+                    {
+                        string verb = string.IsNullOrEmpty(_lastCommandVerb) ? "REPLY" : _lastCommandVerb;
+                        long startTs = _lastCommandStartTs;
+                        TimeSpan elapsed = startTs > 0 ? Stopwatch.GetElapsedTime(startTs) : TimeSpan.Zero;
+                        _detailObserver(verb, code, elapsed);
+                    }
                 }
             }
         }
@@ -1333,6 +1387,8 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
     private Action<int, int, int>? _onAutoCommandTelemetry;
     private Action<int, int, int, int>? _onWireFtpTraffic;
     private Action<AutoCommandEventKind>? _onAutoCommandEvent;
+    private Action<string, int, TimeSpan>? _onWireCommandDetail;
+    private AutoCommand2SessionContext? _autoCommand2Ctx;
     internal int ObservedWireCommandCount => _wireLogger.TotalCommands;
     internal int ObservedWireReplyCount => _wireLogger.TotalReplies;
     private TimeSpan? _lastConnectSetupDuration;
@@ -1350,14 +1406,23 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
     public void AttachAutoCommandTelemetryObserver(Action<int, int, int>? onAutoCommandTelemetry)
     {
         _onAutoCommandTelemetry = onAutoCommandTelemetry;
-        _wireLogger.SetObservers(_onWireFtpTraffic, _onAutoCommandTelemetry);
+        _wireLogger.SetObservers(_onWireFtpTraffic, _onAutoCommandTelemetry, _onWireCommandDetail);
     }
 
     public void AttachWireFtpTrafficObserver(Action<int, int, int, int>? onWireFtpTraffic)
     {
         _onWireFtpTraffic = onWireFtpTraffic;
-        _wireLogger.SetObservers(_onWireFtpTraffic, _onAutoCommandTelemetry);
+        _wireLogger.SetObservers(_onWireFtpTraffic, _onAutoCommandTelemetry, _onWireCommandDetail);
     }
+
+    public void AttachWireCommandDetailObserver(Action<string, int, TimeSpan>? onWireCommandDetail)
+    {
+        _onWireCommandDetail = onWireCommandDetail;
+        _wireLogger.SetObservers(_onWireFtpTraffic, _onAutoCommandTelemetry, _onWireCommandDetail);
+    }
+
+    public void AttachAutoCommand2Context(AutoCommand2SessionContext? context)
+        => _autoCommand2Ctx = context;
 
     public void AttachAutoCommandEventObserver(Action<AutoCommandEventKind>? onAutoCommandEvent)
         => _onAutoCommandEvent = onAutoCommandEvent;
@@ -2571,8 +2636,19 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
 
     public async Task<(string? Sha256, RemoteMetadataProbeStatus Status)> ProbeRemoteFileSha256WithStatusAsync(string remotePath, CancellationToken ct)
     {
+        var ac2 = _autoCommand2Ctx;
+        if (ac2 is { Enabled: true, Decision.EnableCapabilitySkipping: true } &&
+            ac2.Capabilities.IsConfirmedUnsupported(ac2.Scope.SiteKey, ac2.Scope.ConnectionGeneration, ProtocolCapabilityKind.RfcHashSha256) &&
+            ac2.Capabilities.IsConfirmedUnsupported(ac2.Scope.SiteKey, ac2.Scope.ConnectionGeneration, ProtocolCapabilityKind.XSha256))
+        {
+            _remoteSha256Support = FtpRemoteSha256Support.Unsupported;
+            ac2.RecordUnsupportedCommandSkip();
+            return (null, RemoteMetadataProbeStatus.Unsupported);
+        }
+
         if (_remoteSha256Support == FtpRemoteSha256Support.Unsupported)
         {
+            ac2?.RecordUnsupportedCommandSkip();
             return (null, RemoteMetadataProbeStatus.Unsupported);
         }
 
@@ -2586,6 +2662,22 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
             (cmd, token) => InnerClient.Execute(cmd, token),
             ct);
         _remoteSha256Support = nextSupport;
+        if (ac2 is { Enabled: true })
+        {
+            if (nextSupport == FtpRemoteSha256Support.Unsupported)
+            {
+                ac2.Capabilities.MarkConfirmedUnsupported(ac2.Scope.SiteKey, ac2.Scope.ConnectionGeneration, ProtocolCapabilityKind.RfcHashSha256);
+                ac2.Capabilities.MarkConfirmedUnsupported(ac2.Scope.SiteKey, ac2.Scope.ConnectionGeneration, ProtocolCapabilityKind.XSha256);
+            }
+            else if (nextSupport == FtpRemoteSha256Support.RfcHashSha256)
+            {
+                ac2.Capabilities.MarkSupported(ac2.Scope.SiteKey, ac2.Scope.ConnectionGeneration, ProtocolCapabilityKind.RfcHashSha256);
+            }
+            else if (nextSupport == FtpRemoteSha256Support.XSha256)
+            {
+                ac2.Capabilities.MarkSupported(ac2.Scope.SiteKey, ac2.Scope.ConnectionGeneration, ProtocolCapabilityKind.XSha256);
+            }
+        }
         return (sha, status);
     }
 
@@ -2756,6 +2848,83 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
 
     public Task<RemoteFileExistence> CheckItemExistsThreeStateAsync(string remotePath, bool isManagedInternalTempFile, CancellationToken ct)
         => FtpTransferEngine.CheckRemoteItemExistsThreeStateFtpAsync(InnerClient, remotePath, ct, isManagedInternalTempFile);
+
+    public async Task<RemoteFileMetadataProbe> ProbeRemoteFileMetadataAtomicAsync(
+        string remotePath,
+        bool isManagedInternalTempFile,
+        bool parentDirGuaranteedAccessible,
+        CancellationToken ct)
+    {
+        var ac2 = _autoCommand2Ctx;
+        bool supportsMlst = false;
+        try { supportsMlst = InnerClient.HasFeature(FtpCapability.MLST); } catch { }
+        if (supportsMlst &&
+            ac2 is { Enabled: true, Decision.EnableCapabilitySkipping: true } &&
+            ac2.Capabilities.IsConfirmedUnsupported(ac2.Scope.SiteKey, ac2.Scope.ConnectionGeneration, ProtocolCapabilityKind.Mlst))
+        {
+            supportsMlst = false;
+            ac2.RecordUnsupportedCommandSkip();
+        }
+
+        if (supportsMlst)
+        {
+            try
+            {
+                var mlstObj = await FtpTransferEngine.TryExecuteRawMlstObjectInfoAsync(InnerClient, remotePath, ct, EmitAutoCommandEvent).ConfigureAwait(false);
+                if (mlstObj != null)
+                {
+                    MarkMlstConfirmedWorking();
+                    ac2?.Capabilities.MarkSupported(ac2.Scope.SiteKey, ac2.Scope.ConnectionGeneration, ProtocolCapabilityKind.Mlst);
+                    var kind = FtpTransferEngine.ClassifyFtpObjectTypeForFile(mlstObj.Type);
+                    if (kind != RemoteFileExistence.Exists)
+                    {
+                        return new RemoteFileMetadataProbe(kind, -1L, RemoteMetadataProbeStatus.Unknown, DateTime.MinValue, RemoteMetadataProbeStatus.Unknown, FromSingleAtomicCommand: true);
+                    }
+                    bool hasSz = mlstObj.Size >= 0;
+                    DateTime modUtc = mlstObj.Modified > DateTime.MinValue
+                        ? (mlstObj.Modified.Kind == DateTimeKind.Utc ? mlstObj.Modified : mlstObj.Modified.ToUniversalTime())
+                        : DateTime.MinValue;
+                    bool hasMod = modUtc > DateTime.MinValue;
+                    return new RemoteFileMetadataProbe(
+                        RemoteFileExistence.Exists,
+                        hasSz ? mlstObj.Size : -1L,
+                        hasSz ? RemoteMetadataProbeStatus.Succeeded : RemoteMetadataProbeStatus.Unknown,
+                        modUtc,
+                        hasMod ? RemoteMetadataProbeStatus.Succeeded : RemoteMetadataProbeStatus.Unknown,
+                        FromSingleAtomicCommand: true);
+                }
+
+                var lr = InnerClient.LastReply;
+                string lrCode = (lr.Code ?? "").Trim();
+                var capClass = SiteCapabilityRegistry.ClassifyFtpCommandReplyForCapability(lrCode, lr.Message);
+                if (capClass == CapabilitySupportState.ConfirmedUnsupported && ac2 is { Enabled: true })
+                {
+                    ac2.Capabilities.MarkConfirmedUnsupported(ac2.Scope.SiteKey, ac2.Scope.ConnectionGeneration, ProtocolCapabilityKind.Mlst);
+                }
+                else if (string.Equals(lrCode, "550", StringComparison.Ordinal) &&
+                         FtpTransferEngine.IsExplicitPositiveFtpNotFoundMessage(lr.Message) &&
+                         parentDirGuaranteedAccessible &&
+                         _mlstConfirmedWorking)
+                {
+                    return new RemoteFileMetadataProbe(RemoteFileExistence.NotFound, -1L, RemoteMetadataProbeStatus.Unknown, DateTime.MinValue, RemoteMetadataProbeStatus.Unknown, FromSingleAtomicCommand: true);
+                }
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+            catch
+            {
+                ac2?.RecordFallback("ftp_atomic_mlst_fallback");
+            }
+        }
+
+        var ex = await CheckFileExistsThreeStateAsync(remotePath, isManagedInternalTempFile, parentDirGuaranteedAccessible, ct).ConfigureAwait(false);
+        if (ex != RemoteFileExistence.Exists)
+        {
+            return new RemoteFileMetadataProbe(ex, -1L, RemoteMetadataProbeStatus.Unknown, DateTime.MinValue, RemoteMetadataProbeStatus.Unknown, FromSingleAtomicCommand: false);
+        }
+        var (sz, szSt) = await ProbeFileSizeWithListFallbackAsync(remotePath, ct).ConfigureAwait(false);
+        var (mod, modSt) = await ProbeModifiedTimeUtcWithStatusAsync(remotePath, ct).ConfigureAwait(false);
+        return new RemoteFileMetadataProbe(ex, sz, szSt, mod, modSt, FromSingleAtomicCommand: false);
+    }
 
     public async Task<long> VerifyFileKindAndSizeAsync(string remoteDir, string remotePath, bool isManagedInternalTempFile, CancellationToken ct)
     {
@@ -3806,6 +3975,54 @@ internal sealed class SftpRemoteStorageClient : IRemoteStorageClient
         }
         await localStream.FlushAsync(ct);
         return FtpStatus.Success;
+    }
+
+    private Action<string, int, TimeSpan>? _onSftpWireCommandDetail;
+    public void AttachWireCommandDetailObserver(Action<string, int, TimeSpan>? onWireCommandDetail)
+        => _onSftpWireCommandDetail = onWireCommandDetail;
+
+    public async Task<RemoteFileMetadataProbe> ProbeRemoteFileMetadataAtomicAsync(
+        string remotePath,
+        bool isManagedInternalTempFile,
+        bool parentDirGuaranteedAccessible,
+        CancellationToken ct)
+    {
+        var c = RequireClient();
+        string exact = FtpTransferEngine.ValidateExactRemotePath(remotePath);
+        if (exact == "/")
+            return new RemoteFileMetadataProbe(RemoteFileExistence.DirectoryConflict, -1L, RemoteMetadataProbeStatus.Unknown, DateTime.MinValue, RemoteMetadataProbeStatus.Unknown, FromSingleAtomicCommand: true);
+        var sw = _onSftpWireCommandDetail != null ? Stopwatch.StartNew() : null;
+        try
+        {
+            ISftpFile file = await c.GetAsync(exact, ct).ConfigureAwait(false);
+            if (sw != null) { sw.Stop(); _onSftpWireCommandDetail?.Invoke("SFTP_LSTAT", 200, sw.Elapsed); }
+            if (file.IsSymbolicLink)
+                return new RemoteFileMetadataProbe(RemoteFileExistence.Unknown, -1L, RemoteMetadataProbeStatus.Unknown, DateTime.MinValue, RemoteMetadataProbeStatus.Unknown, FromSingleAtomicCommand: true);
+            if (file.IsDirectory)
+                return new RemoteFileMetadataProbe(RemoteFileExistence.DirectoryConflict, -1L, RemoteMetadataProbeStatus.Unknown, DateTime.MinValue, RemoteMetadataProbeStatus.Unknown, FromSingleAtomicCommand: true);
+            if (!file.IsRegularFile)
+                return new RemoteFileMetadataProbe(RemoteFileExistence.Unknown, -1L, RemoteMetadataProbeStatus.Unknown, DateTime.MinValue, RemoteMetadataProbeStatus.Unknown, FromSingleAtomicCommand: true);
+            long sz = file.Length;
+            DateTime modUtc = file.LastWriteTimeUtc > DateTime.MinValue ? DateTime.SpecifyKind(file.LastWriteTimeUtc, DateTimeKind.Utc) : DateTime.MinValue;
+            return new RemoteFileMetadataProbe(
+                RemoteFileExistence.Exists,
+                sz,
+                sz >= 0 ? RemoteMetadataProbeStatus.Succeeded : RemoteMetadataProbeStatus.Unknown,
+                modUtc,
+                modUtc > DateTime.MinValue ? RemoteMetadataProbeStatus.Succeeded : RemoteMetadataProbeStatus.Unknown,
+                FromSingleAtomicCommand: true);
+        }
+        catch (SftpPathNotFoundException)
+        {
+            if (sw != null) { sw.Stop(); _onSftpWireCommandDetail?.Invoke("SFTP_LSTAT", 550, sw.Elapsed); }
+            return new RemoteFileMetadataProbe(RemoteFileExistence.NotFound, -1L, RemoteMetadataProbeStatus.Unknown, DateTime.MinValue, RemoteMetadataProbeStatus.Unknown, FromSingleAtomicCommand: true);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch
+        {
+            if (sw != null) { sw.Stop(); _onSftpWireCommandDetail?.Invoke("SFTP_LSTAT", 451, sw.Elapsed); }
+            return new RemoteFileMetadataProbe(RemoteFileExistence.Unknown, -1L, RemoteMetadataProbeStatus.Unknown, DateTime.MinValue, RemoteMetadataProbeStatus.Unknown, FromSingleAtomicCommand: false);
+        }
     }
 
     public async Task<RemoteFileExistence> CheckFileExistsThreeStateAsync(string remotePath, bool isManagedInternalTempFile, CancellationToken ct)
@@ -5388,6 +5605,46 @@ internal sealed class WebDavRemoteStorageClient : IRemoteStorageClient
         return FtpStatus.Success;
     }
 
+    private Action<string, int, TimeSpan>? _onDavWireCommandDetail;
+    public void AttachWireCommandDetailObserver(Action<string, int, TimeSpan>? onWireCommandDetail)
+        => _onDavWireCommandDetail = onWireCommandDetail;
+
+    public async Task<RemoteFileMetadataProbe> ProbeRemoteFileMetadataAtomicAsync(
+        string remotePath,
+        bool isManagedInternalTempFile,
+        bool parentDirGuaranteedAccessible,
+        CancellationToken ct)
+    {
+        var sw = _onDavWireCommandDetail != null ? Stopwatch.StartNew() : null;
+        try
+        {
+            var item = await PropfindSingleDetailedAsync(remotePath, ct).ConfigureAwait(false);
+            if (sw != null) { sw.Stop(); _onDavWireCommandDetail?.Invoke("PROPFIND", item?.ResponseStatusCode ?? 404, sw.Elapsed); }
+            var ex = ClassifySinglePropfindFileExistence(item);
+            if (ex != RemoteFileExistence.Exists || item == null)
+            {
+                return new RemoteFileMetadataProbe(ex, -1L, RemoteMetadataProbeStatus.Unknown, DateTime.MinValue, RemoteMetadataProbeStatus.Unknown, FromSingleAtomicCommand: true);
+            }
+            bool hasSz = item.HasKnownContentLength && item.ListItem.Size >= 0;
+            DateTime modUtc = item.ListItem.Modified > DateTime.MinValue
+                ? (item.ListItem.Modified.Kind == DateTimeKind.Utc ? item.ListItem.Modified : item.ListItem.Modified.ToUniversalTime())
+                : DateTime.MinValue;
+            return new RemoteFileMetadataProbe(
+                RemoteFileExistence.Exists,
+                hasSz ? item.ListItem.Size : -1L,
+                hasSz ? RemoteMetadataProbeStatus.Succeeded : RemoteMetadataProbeStatus.Unknown,
+                modUtc,
+                modUtc > DateTime.MinValue ? RemoteMetadataProbeStatus.Succeeded : RemoteMetadataProbeStatus.Unknown,
+                FromSingleAtomicCommand: true);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch
+        {
+            if (sw != null) { sw.Stop(); _onDavWireCommandDetail?.Invoke("PROPFIND", 500, sw.Elapsed); }
+            return new RemoteFileMetadataProbe(RemoteFileExistence.Unknown, -1L, RemoteMetadataProbeStatus.Unknown, DateTime.MinValue, RemoteMetadataProbeStatus.Unknown, FromSingleAtomicCommand: false);
+        }
+    }
+
     public async Task<RemoteFileExistence> CheckFileExistsThreeStateAsync(string remotePath, bool isManagedInternalTempFile, CancellationToken ct)
     {
         try
@@ -6599,6 +6856,49 @@ internal sealed class S3RemoteStorageClient : IRemoteStorageClient
         await HttpStreamTransferHelper.CopyResponseBodyWithIdleReadTimeoutAsync(
             resp, localPath, remotePath, progress, "Amazon S3", ct);
         return FtpStatus.Success;
+    }
+
+    private Action<string, int, TimeSpan>? _onS3WireCommandDetail;
+    public void AttachWireCommandDetailObserver(Action<string, int, TimeSpan>? onWireCommandDetail)
+        => _onS3WireCommandDetail = onWireCommandDetail;
+
+    public async Task<RemoteFileMetadataProbe> ProbeRemoteFileMetadataAtomicAsync(
+        string remotePath,
+        bool isManagedInternalTempFile,
+        bool parentDirGuaranteedAccessible,
+        CancellationToken ct)
+    {
+        var sw = _onS3WireCommandDetail != null ? Stopwatch.StartNew() : null;
+        try
+        {
+            var (bucket, key) = SplitVirtualPath(remotePath, _configuredBucket);
+            if (string.IsNullOrEmpty(bucket) || string.IsNullOrEmpty(key))
+                return new RemoteFileMetadataProbe(RemoteFileExistence.DirectoryConflict, -1L, RemoteMetadataProbeStatus.Unknown, DateTime.MinValue, RemoteMetadataProbeStatus.Unknown, FromSingleAtomicCommand: true);
+
+            var (exists, size, modUtc) = await HeadObjectAsync(bucket, key, ct).ConfigureAwait(false);
+            if (sw != null) { sw.Stop(); _onS3WireCommandDetail?.Invoke("S3_HEAD", exists ? 200 : 404, sw.Elapsed); }
+            if (exists)
+            {
+                return new RemoteFileMetadataProbe(
+                    RemoteFileExistence.Exists,
+                    size,
+                    size >= 0 ? RemoteMetadataProbeStatus.Succeeded : RemoteMetadataProbeStatus.Unknown,
+                    modUtc,
+                    modUtc > DateTime.MinValue ? RemoteMetadataProbeStatus.Succeeded : RemoteMetadataProbeStatus.Unknown,
+                    FromSingleAtomicCommand: true);
+            }
+            if (await PrefixHasAnyObjectAsync(bucket, key, ct).ConfigureAwait(false))
+            {
+                return new RemoteFileMetadataProbe(RemoteFileExistence.DirectoryConflict, -1L, RemoteMetadataProbeStatus.Unknown, DateTime.MinValue, RemoteMetadataProbeStatus.Unknown, FromSingleAtomicCommand: false);
+            }
+            return new RemoteFileMetadataProbe(RemoteFileExistence.NotFound, -1L, RemoteMetadataProbeStatus.Unknown, DateTime.MinValue, RemoteMetadataProbeStatus.Unknown, FromSingleAtomicCommand: true);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch
+        {
+            if (sw != null) { sw.Stop(); _onS3WireCommandDetail?.Invoke("S3_HEAD", 500, sw.Elapsed); }
+            return new RemoteFileMetadataProbe(RemoteFileExistence.Unknown, -1L, RemoteMetadataProbeStatus.Unknown, DateTime.MinValue, RemoteMetadataProbeStatus.Unknown, FromSingleAtomicCommand: false);
+        }
     }
 
     public async Task<RemoteFileExistence> CheckFileExistsThreeStateAsync(string remotePath, bool isManagedInternalTempFile, CancellationToken ct)
