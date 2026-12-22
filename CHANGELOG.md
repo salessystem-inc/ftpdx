@@ -1,3 +1,8 @@
+## [2.4.2] - 2026-12-22
+
+### ビルド修正（CS0103 バッチキャッシュ変数スコープおよび `ExecuteJobsAsync` 引き渡し修正）
+- **`src/FTPDX.Core/FtpTransferEngine.cs`**: `UploadPathsAsync()`・`ExecutePreparedJobsAsync()`・`RetryFailedItemsAsync()` の 3 箇所で、`BoundedSmartMetadataCache` 変数（`batchAc2Cache` / `batchPreparedAc2Cache` / `batchRetryAc2Cache`）を `try` ブロック外へ引き上げ、誤って `BackupExistingRemoteFilesBeforeUploadAsync()` へ渡されていた引数を本来の `ExecuteJobsAsync(..., batchSmartMetadataCache: ...)` へ正しく接続（全 3 OS ビルド通過・ジャーナル Schema 13 / マニフェスト Schema 3 維持）。
+
 ## [2.4.1] - 2026-12-22
 
 ### Auto-Command 2.0 安全性確立・計測精度向上・実測 WAN ベンチマーク完成（v2.4.0 レビュー P1×2・P2×6 全8件の完全修正・Schema 13 / マニフェスト Schema 3 維持）

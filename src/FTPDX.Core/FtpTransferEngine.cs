@@ -18883,10 +18883,10 @@ public class FtpTransferEngine : IAsyncDisposable
             await _idleFtpPool.DrainMatchingIntoAsync(siteKey, sessionId, reusableUploadClients, maxTake: 4);
         }
         UploadBatchOptimizationContext? batchOptCtx;
+        BoundedSmartMetadataCache? batchAc2Cache = EnableAutoCommand2 ? new BoundedSmartMetadataCache() : null;
         var preScanSw = Stopwatch.StartNew();
         try
         {
-            var batchAc2Cache = EnableAutoCommand2 ? new BoundedSmartMetadataCache() : null;
             int uniqueUploadParents = UploadBatchOptimizationContext.ExtractDirectParentDirectories(uniqueJobs).Count;
             bool preStructuredListing = DetectActiveServerStructuredListingSupport(connInfoSnapshot, reusableUploadClients.TryPeek(out var peekUp) ? peekUp : null);
             var preScanAc2Decision = AdaptiveCommandPolicy.Evaluate(
@@ -18913,7 +18913,7 @@ public class FtpTransferEngine : IAsyncDisposable
         {
             var bkSw = Stopwatch.StartNew();
             backupSummary = await BackupExistingRemoteFilesBeforeUploadAsync(
-                uniqueJobs, maxConcurrency, backupConfig, remoteBaseDir, log, onBackupProgress, ct, batchOptCtx: batchOptCtx, enableAutoTurbo: enableAutoTurbo, preConnectedClients: reusableUploadClients, batchSmartMetadataCache: batchAc2Cache);
+                uniqueJobs, maxConcurrency, backupConfig, remoteBaseDir, log, onBackupProgress, ct, batchOptCtx: batchOptCtx, enableAutoTurbo: enableAutoTurbo, preConnectedClients: reusableUploadClients);
             bkSw.Stop();
             if (bkSw.Elapsed > TimeSpan.Zero) priorPhases[TransferPhaseKind.PreUploadBackup] = bkSw.Elapsed;
             if (backupSummary.WasCanceled || backupSummary.AbortedUpload)
@@ -18927,7 +18927,7 @@ public class FtpTransferEngine : IAsyncDisposable
 
         log($"アップロード開始: {uniqueJobs.Count:N0} ファイル -> {remoteBaseDir}");
         handedOffReusableUploadClients = true;
-        var uploadRes = await ExecuteJobsAsync(uniqueJobs, maxConcurrency, skipSameSize: false, overwritePolicy, log, onProgress, ct, backupSummary: backupSummary, remoteBaseForManifest: remoteBaseDir, remoteArchiveConfig: remoteArchiveConfig, enableAutoTurbo: enableAutoTurbo, uploadBatchOptCtx: batchOptCtx, priorPhaseDurations: priorPhases, deferPerformanceReportLog: true, priorScanErrorCount: scanErrors.Count, sessionClock: sessionClock, preConnectedClients: reusableUploadClients);
+        var uploadRes = await ExecuteJobsAsync(uniqueJobs, maxConcurrency, skipSameSize: false, overwritePolicy, log, onProgress, ct, backupSummary: backupSummary, remoteBaseForManifest: remoteBaseDir, remoteArchiveConfig: remoteArchiveConfig, enableAutoTurbo: enableAutoTurbo, uploadBatchOptCtx: batchOptCtx, priorPhaseDurations: priorPhases, deferPerformanceReportLog: true, priorScanErrorCount: scanErrors.Count, sessionClock: sessionClock, preConnectedClients: reusableUploadClients, batchSmartMetadataCache: batchAc2Cache);
         if (scanErrors.Count > 0)
         {
             var mergedFailures = new List<FailedTransferItem>(scanErrors.Count + uploadRes.Failures.Count);
@@ -18995,10 +18995,10 @@ public class FtpTransferEngine : IAsyncDisposable
             await _idleFtpPool.DrainMatchingIntoAsync(BuildSiteKey(connInfoSnapshot), _activeSessionId, reusablePreparedClients, maxTake: 4);
         }
         UploadBatchOptimizationContext? batchOptCtx;
+        BoundedSmartMetadataCache? batchPreparedAc2Cache = EnableAutoCommand2 ? new BoundedSmartMetadataCache() : null;
         var preScanSw = Stopwatch.StartNew();
         try
         {
-            var batchPreparedAc2Cache = EnableAutoCommand2 ? new BoundedSmartMetadataCache() : null;
             int uniquePrepParents = UploadBatchOptimizationContext.ExtractDirectParentDirectories(uploadJobsForOpt).Count;
             bool prepStructuredListing = DetectActiveServerStructuredListingSupport(connInfoSnapshot, reusablePreparedClients.TryPeek(out var peekPrep) ? peekPrep : null);
             var prepAc2Decision = AdaptiveCommandPolicy.Evaluate(
@@ -19028,7 +19028,7 @@ public class FtpTransferEngine : IAsyncDisposable
             {
                 var bkSw = Stopwatch.StartNew();
                 backupSummary = await BackupExistingRemoteFilesBeforeUploadAsync(
-                    uploadJobs, maxConcurrency, backupConfig, remoteBaseForManifest ?? "/", log, onBackupProgress, ct, batchOptCtx: batchOptCtx, enableAutoTurbo: enableAutoTurbo, preConnectedClients: reusablePreparedClients, batchSmartMetadataCache: batchPreparedAc2Cache);
+                    uploadJobs, maxConcurrency, backupConfig, remoteBaseForManifest ?? "/", log, onBackupProgress, ct, batchOptCtx: batchOptCtx, enableAutoTurbo: enableAutoTurbo, preConnectedClients: reusablePreparedClients);
                 bkSw.Stop();
                 if (bkSw.Elapsed > TimeSpan.Zero) priorPhases[TransferPhaseKind.PreUploadBackup] = bkSw.Elapsed;
                 if (backupSummary.WasCanceled || backupSummary.AbortedUpload)
@@ -19043,7 +19043,7 @@ public class FtpTransferEngine : IAsyncDisposable
 
         log($"プレビュー済みジョブの転送を開始: {list.Count:N0} ファイル");
         handedOffPreparedClients = true;
-        var res = await ExecuteJobsAsync(list, maxConcurrency, skipSameSize, overwritePolicy, log, onProgress, ct, localBaseRootDir, backupSummary, remoteBaseForManifest, remoteArchiveConfig, enableAutoTurbo: enableAutoTurbo, uploadBatchOptCtx: batchOptCtx, priorPhaseDurations: priorPhases, deferPerformanceReportLog: true, priorScanErrorCount: scanErrList.Count, sessionClock: sessionClock, preConnectedClients: reusablePreparedClients);
+        var res = await ExecuteJobsAsync(list, maxConcurrency, skipSameSize, overwritePolicy, log, onProgress, ct, localBaseRootDir, backupSummary, remoteBaseForManifest, remoteArchiveConfig, enableAutoTurbo: enableAutoTurbo, uploadBatchOptCtx: batchOptCtx, priorPhaseDurations: priorPhases, deferPerformanceReportLog: true, priorScanErrorCount: scanErrList.Count, sessionClock: sessionClock, preConnectedClients: reusablePreparedClients, batchSmartMetadataCache: batchPreparedAc2Cache);
         if (scanErrList.Count > 0)
         {
             var merged = new List<FailedTransferItem>(scanErrList.Count + res.Failures.Count);
@@ -19404,10 +19404,10 @@ public class FtpTransferEngine : IAsyncDisposable
             await _idleFtpPool.DrainMatchingIntoAsync(activeSiteKey, _activeSessionId, reusableRetryClients, maxTake: 4);
         }
         UploadBatchOptimizationContext? batchOptCtx;
+        BoundedSmartMetadataCache? batchRetryAc2Cache = EnableAutoCommand2 ? new BoundedSmartMetadataCache() : null;
         var preScanSw = Stopwatch.StartNew();
         try
         {
-            var batchRetryAc2Cache = EnableAutoCommand2 ? new BoundedSmartMetadataCache() : null;
             int uniqueRetryParents = UploadBatchOptimizationContext.ExtractDirectParentDirectories(upJobs).Count;
             bool retryStructuredListing = DetectActiveServerStructuredListingSupport(connInfoSnapshot, reusableRetryClients.TryPeek(out var peekRet) ? peekRet : null);
             var retryAc2Decision = AdaptiveCommandPolicy.Evaluate(
@@ -19434,7 +19434,7 @@ public class FtpTransferEngine : IAsyncDisposable
         {
             var bkSw = Stopwatch.StartNew();
             backupSummary = await BackupExistingRemoteFilesBeforeUploadAsync(
-                upJobs, maxConcurrency, backupConfig, remoteBaseForManifest ?? "/", log, onBackupProgress, ct, batchOptCtx: batchOptCtx, enableAutoTurbo: enableAutoTurbo, preConnectedClients: reusableRetryClients, batchSmartMetadataCache: batchRetryAc2Cache);
+                upJobs, maxConcurrency, backupConfig, remoteBaseForManifest ?? "/", log, onBackupProgress, ct, batchOptCtx: batchOptCtx, enableAutoTurbo: enableAutoTurbo, preConnectedClients: reusableRetryClients);
             bkSw.Stop();
             if (bkSw.Elapsed > TimeSpan.Zero) priorPhases[TransferPhaseKind.PreUploadBackup] = bkSw.Elapsed;
             if (backupSummary.WasCanceled || backupSummary.AbortedUpload)
@@ -19448,7 +19448,7 @@ public class FtpTransferEngine : IAsyncDisposable
 
         log($"失敗／未完了ジョブの再試行を開始: {finalJobs.Count:N0} ファイル (再探索エラー: {scanErrors.Count:N0} 件)");
         handedOffRetryClients = true;
-        var res = await ExecuteJobsAsync(finalJobs, maxConcurrency, skipSameSize, overwritePolicy, log, onProgress, ct, localBaseRootDir, backupSummary, remoteBaseForManifest, remoteArchiveConfig, enableAutoTurbo: enableAutoTurbo, uploadBatchOptCtx: batchOptCtx, priorPhaseDurations: priorPhases, deferPerformanceReportLog: true, priorScanErrorCount: scanErrors.Count, sessionClock: sessionClock, preConnectedClients: reusableRetryClients);
+        var res = await ExecuteJobsAsync(finalJobs, maxConcurrency, skipSameSize, overwritePolicy, log, onProgress, ct, localBaseRootDir, backupSummary, remoteBaseForManifest, remoteArchiveConfig, enableAutoTurbo: enableAutoTurbo, uploadBatchOptCtx: batchOptCtx, priorPhaseDurations: priorPhases, deferPerformanceReportLog: true, priorScanErrorCount: scanErrors.Count, sessionClock: sessionClock, preConnectedClients: reusableRetryClients, batchSmartMetadataCache: batchRetryAc2Cache);
         if (scanErrors.Count > 0)
         {
             var merged = new List<FailedTransferItem>(scanErrors.Count + res.Failures.Count);

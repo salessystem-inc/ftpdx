@@ -1,3 +1,8 @@
+## [2.4.2] - 2026-12-22
+
+### Build Fix (CS0103 Batch Metadata Cache Variable Scoping & `ExecuteJobsAsync` Handoff)
+- **`src/FTPDX.Core/FtpTransferEngine.cs`**: Hoisted `batchAc2Cache`, `batchPreparedAc2Cache`, and `batchRetryAc2Cache` out of the PreScan `try` blocks in `UploadPathsAsync()`, `ExecutePreparedJobsAsync()`, and `RetryFailedItemsAsync()`, removed the unintended argument from `BackupExistingRemoteFilesBeforeUploadAsync()`, and wired it to `ExecuteJobsAsync(..., batchSmartMetadataCache: ...)` across all three entry points (Journal Schema 13 & Manifest Schema 3 preserved).
+
 ## [2.4.1] - 2026-12-22
 
 ### Auto-Command 2.0 Safety Hardening, Accurate Wire Telemetry & Real WAN Benchmark Engine (All 8 v2.4.0 Review Findings Resolved; Journal Schema 13 & Manifest Schema 3 Preserved)

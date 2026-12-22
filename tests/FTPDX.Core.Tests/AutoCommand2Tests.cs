@@ -1195,12 +1195,12 @@ public sealed class AutoCommand2Tests : IDisposable
             }
         }
 
-        string csvPath = Path.Combine(outDir, "ftpdx_v241_wan_benchmark.csv");
-        string jsonPath = Path.Combine(outDir, "ftpdx_v241_wan_benchmark.json");
+        string csvPath = Path.Combine(outDir, "ftpdx_v242_wan_benchmark.csv");
+        string jsonPath = Path.Combine(outDir, "ftpdx_v242_wan_benchmark.json");
         File.WriteAllLines(csvPath, csvRows, new UTF8Encoding(false));
         File.WriteAllText(jsonPath, System.Text.Json.JsonSerializer.Serialize(new
         {
-            version = "2.4.1",
+            version = "2.4.2",
             generatedAtUtc = DateTime.UtcNow.ToString("O"),
             fullBenchMode,
             rttListMs = rttList,

@@ -1,9 +1,9 @@
-# FTPDX v2.4.1 WAN / Command-Efficiency Benchmark Suite
+# FTPDX v2.4.2 WAN / Command-Efficiency Benchmark Suite
 
 Reproducible benchmark harness comparing:
 - FTPDX v2.3.x (latest stable)
-- FTPDX v2.4.1 (`Auto-Command 2.0 OFF`)
-- FTPDX v2.4.1 (`Auto-Command 2.0 ON`)
+- FTPDX v2.4.2 (`Auto-Command 2.0 OFF`)
+- FTPDX v2.4.2 (`Auto-Command 2.0 ON`)
 - External clients (FileZilla, WinSCP, FFFTP) when installed on the test machine
 
 ## Test Matrix
@@ -22,5 +22,5 @@ Reproducible benchmark harness comparing:
 > **Safety Difference Note**: FileZilla / WinSCP / FFFTP perform direct `STOR` overwrites without FTPDX's safe two-stage swap, pre-overwrite auto-backup, post-publish verification, or crash-safe WAL journal. Always report both standard-settings comparisons and equal-concurrency comparisons alongside these safety differences.
 
 ## Execution
-- Windows (PowerShell 7): `./benchmarks/run_ftpdx_v241_benchmark.ps1 -Iterations 5 -OutputDir ./benchmark_results`
-- macOS / Linux (Bash): `./benchmarks/run_ftpdx_v241_benchmark.sh --iterations 5 --output-dir ./benchmark_results`
+- Windows (PowerShell 7): `./benchmarks/run_ftpdx_v242_benchmark.ps1 -Iterations 5 -OutputDir ./benchmark_results`
+- macOS / Linux (Bash): `./benchmarks/run_ftpdx_v242_benchmark.sh --iterations 5 --output-dir ./benchmark_results`
