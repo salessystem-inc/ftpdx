@@ -1,3 +1,8 @@
+## [2.4.7] - 2026-12-23
+
+### テストビルド修正（CS1061 `TransferPerformanceReport.PhaseWallDurations` プロパティ名修正）
+- **`tests/FTPDX.Core.Tests/AutoCommand2Tests.cs`**: L1445〜1446 の `perf.PhaseDurations` 参照を正しいプロパティ名 `perf.PhaseWallDurations` へ修正し、`FTPDX.Core.Tests` の `CS1061` コンパイルエラーを解消（`FTPDX.Core`・ジャーナル Schema 13・マニフェスト Schema 3 は無変更）。
+
 ## [2.4.6] - 2026-12-22
 
 ### ビルド修正（CS0103 バッチキャッシュ変数の `try`/`finally` スコープ修正・`disposeClientAsync` 隔離ガード配置修正）

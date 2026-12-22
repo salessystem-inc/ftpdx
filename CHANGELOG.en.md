@@ -1,3 +1,8 @@
+## [2.4.7] - 2026-12-23
+
+### Test Build Fix (CS1061 `TransferPerformanceReport.PhaseWallDurations` Property Name)
+- **`tests/FTPDX.Core.Tests/AutoCommand2Tests.cs`**: Fixed `perf.PhaseDurations` references on lines 1445–1446 to `perf.PhaseWallDurations`, resolving all 4 `CS1061` test build errors (`FTPDX.Core`, Journal Schema 13, and Manifest Schema 3 unchanged).
+
 ## [2.4.6] - 2026-12-22
 
 ### Build Fix (CS0103 `try`/`finally` Variable Scoping & `disposeClientAsync` Quarantine Guard Placement)

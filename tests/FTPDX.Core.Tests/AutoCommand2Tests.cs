@@ -1442,8 +1442,8 @@ public sealed class AutoCommand2Tests : IDisposable
 
                                 var perf = res.PerformanceReport;
                                 var diag = perf?.DetailedDiagnostics;
-                                double preScanMs = perf?.PhaseDurations != null && perf.PhaseDurations.TryGetValue(TransferPhaseKind.ParentPreScan, out var pps) ? pps.TotalMilliseconds : 0.0;
-                                double backupMs = perf?.PhaseDurations != null && perf.PhaseDurations.TryGetValue(TransferPhaseKind.PreUploadBackup, out var pbk) ? pbk.TotalMilliseconds : 0.0;
+                                double preScanMs = perf?.PhaseWallDurations != null && perf.PhaseWallDurations.TryGetValue(TransferPhaseKind.ParentPreScan, out var pps) ? pps.TotalMilliseconds : 0.0;
+                                double backupMs = perf?.PhaseWallDurations != null && perf.PhaseWallDurations.TryGetValue(TransferPhaseKind.PreUploadBackup, out var pbk) ? pbk.TotalMilliseconds : 0.0;
                                 double preSwapMs = diag?.PreSwapCheckDuration?.TotalMilliseconds ?? 0.0;
                                 double tempVerMs = diag?.TempVerifyDuration?.TotalMilliseconds ?? 0.0;
                                 double renameMs = diag?.RenameCommitDuration?.TotalMilliseconds ?? 0.0;
@@ -1533,12 +1533,12 @@ public sealed class AutoCommand2Tests : IDisposable
             })
             .ToList();
 
-        string csvPath = Path.Combine(outDir, "ftpdx_v246_wan_benchmark.csv");
-        string jsonPath = Path.Combine(outDir, "ftpdx_v246_wan_benchmark.json");
+        string csvPath = Path.Combine(outDir, "ftpdx_v247_wan_benchmark.csv");
+        string jsonPath = Path.Combine(outDir, "ftpdx_v247_wan_benchmark.json");
         File.WriteAllLines(csvPath, csvRows, new UTF8Encoding(false));
         File.WriteAllText(jsonPath, System.Text.Json.JsonSerializer.Serialize(new
         {
-            version = "2.4.6",
+            version = "2.4.7",
             generatedAtUtc = DateTime.UtcNow.ToString("O"),
             fullBenchMode,
             delayNote = "SimulatedCommandDelayMs is per-command server sleep; MeasuredNoopRttMs is measured via 3 control NOOP commands (null when unmeasured).",
