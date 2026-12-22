@@ -1,3 +1,11 @@
+## [2.4.3] - 2026-12-22
+
+### 1-RTT Atomic Probe for Pre-Upload Backup & Post-Rebackup Verification (Zero Unnecessary `MDTM` / `SIZE` Calls; All 897 Core Tests Passing)
+- **`src/FTPDX.Core/FtpTransferEngine.cs`**:
+  - Upgraded `BackupExistingRemoteFilesBeforeUploadAsync()` to use single-RTT `ProbeRemoteFileMetadataAtomicAsync()` when Auto-Command 2.0 is enabled, compressing `EXIST` + `SIZE` + `MDTM` (3 RTTs) into 1 `MLST` / `LSTAT` / `PROPFIND` / `HEAD` RTT (falling back individually only when size or modify is absent).
+  - Upgraded post-rebackup metadata verification in `VerifyOrRebackupBeforeOverwriteAsync()` to use single-RTT `ProbeRemoteFileMetadataAtomicAsync()`.
+- **`tests/FTPDX.Core.Tests/AutoCommand2Tests.cs`**: Closed data sockets prior to sending `226 Transfer complete` in `StartMiniLoopbackFtpServer` (`MLSD` / `LIST` / `RETR`) to follow RFC 959 EOF ordering cleanly and reduce CI test runtime.
+
 ## [2.4.2] - 2026-12-22
 
 ### Build Fix (CS0103 Batch Metadata Cache Variable Scoping & `ExecuteJobsAsync` Handoff)

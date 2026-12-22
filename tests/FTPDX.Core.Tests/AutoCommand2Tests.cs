@@ -201,21 +201,23 @@ public sealed class AutoCommand2Tests : IDisposable
                                             string lp = ResolveLocal(rel);
                                             if (!Directory.Exists(lp) && !File.Exists(lp)) { await writer.WriteLineAsync("550 Not found"); break; }
                                             await writer.WriteLineAsync("150 Opening data connection");
-                                            using var dCli = await dataL!.AcceptTcpClientAsync(cts.Token);
-                                            using var dSw = new StreamWriter(dCli.GetStream(), new UTF8Encoding(false)) { NewLine = "\r\n", AutoFlush = true };
-                                            if (Directory.Exists(lp))
+                                            using (var dCli = await dataL!.AcceptTcpClientAsync(cts.Token))
+                                            using (var dSw = new StreamWriter(dCli.GetStream(), new UTF8Encoding(false)) { NewLine = "\r\n", AutoFlush = true })
                                             {
-                                                foreach (string d in Directory.GetDirectories(lp))
+                                                if (Directory.Exists(lp))
                                                 {
-                                                    var di = new DirectoryInfo(d);
-                                                    if (cmd == "MLSD") await dSw.WriteLineAsync($"type=dir;modify={di.LastWriteTimeUtc:yyyyMMddHHmmss}; {di.Name}");
-                                                    else await dSw.WriteLineAsync($"drwxr-xr-x 1 user group 0 Dec 21 00:00 {di.Name}");
-                                                }
-                                                foreach (string f in Directory.GetFiles(lp))
-                                                {
-                                                    var fi = new FileInfo(f);
-                                                    if (cmd == "MLSD") await dSw.WriteLineAsync($"type=file;size={fi.Length};modify={fi.LastWriteTimeUtc:yyyyMMddHHmmss}; {fi.Name}");
-                                                    else await dSw.WriteLineAsync($"-rw-r--r-- 1 user group {fi.Length} Dec 21 00:00 {fi.Name}");
+                                                    foreach (string d in Directory.GetDirectories(lp))
+                                                    {
+                                                        var di = new DirectoryInfo(d);
+                                                        if (cmd == "MLSD") await dSw.WriteLineAsync($"type=dir;modify={di.LastWriteTimeUtc:yyyyMMddHHmmss}; {di.Name}");
+                                                        else await dSw.WriteLineAsync($"drwxr-xr-x 1 user group 0 Dec 21 00:00 {di.Name}");
+                                                    }
+                                                    foreach (string f in Directory.GetFiles(lp))
+                                                    {
+                                                        var fi = new FileInfo(f);
+                                                        if (cmd == "MLSD") await dSw.WriteLineAsync($"type=file;size={fi.Length};modify={fi.LastWriteTimeUtc:yyyyMMddHHmmss}; {fi.Name}");
+                                                        else await dSw.WriteLineAsync($"-rw-r--r-- 1 user group {fi.Length} Dec 21 00:00 {fi.Name}");
+                                                    }
                                                 }
                                             }
                                             await writer.WriteLineAsync("226 Transfer complete");
@@ -240,7 +242,7 @@ public sealed class AutoCommand2Tests : IDisposable
                                             string lp = ResolveLocal(ResolveRel(arg));
                                             if (!File.Exists(lp)) { await writer.WriteLineAsync("550 Not found"); break; }
                                             await writer.WriteLineAsync("150 Opening data connection");
-                                            using var dCli = await dataL!.AcceptTcpClientAsync(cts.Token);
+                                            using (var dCli = await dataL!.AcceptTcpClientAsync(cts.Token))
                                             using (var dNs = dCli.GetStream())
                                             using (var fs = new FileStream(lp, FileMode.Open, FileAccess.Read, FileShare.Read))
                                             {
@@ -1195,12 +1197,12 @@ public sealed class AutoCommand2Tests : IDisposable
             }
         }
 
-        string csvPath = Path.Combine(outDir, "ftpdx_v242_wan_benchmark.csv");
-        string jsonPath = Path.Combine(outDir, "ftpdx_v242_wan_benchmark.json");
+        string csvPath = Path.Combine(outDir, "ftpdx_v243_wan_benchmark.csv");
+        string jsonPath = Path.Combine(outDir, "ftpdx_v243_wan_benchmark.json");
         File.WriteAllLines(csvPath, csvRows, new UTF8Encoding(false));
         File.WriteAllText(jsonPath, System.Text.Json.JsonSerializer.Serialize(new
         {
-            version = "2.4.2",
+            version = "2.4.3",
             generatedAtUtc = DateTime.UtcNow.ToString("O"),
             fullBenchMode,
             rttListMs = rttList,

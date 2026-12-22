@@ -1,3 +1,11 @@
+## [2.4.3] - 2026-12-22
+
+### 上書き前バックアップおよび再バックアップ検証の 1-RTT 統合プローブ化（不要 `MDTM` / `SIZE` の完全削減・全 897 Core テスト PASS 対応）
+- **`src/FTPDX.Core/FtpTransferEngine.cs`**:
+  - `BackupExistingRemoteFilesBeforeUploadAsync()` で Auto-Command 2.0 有効時に従来の 3 RTT（`CheckRemoteFileExistsThreeStateAsync`＋`GetFileSizeAsync`＋`GetModifiedTimeUtcAsync`）を 1 RTT の `ProbeRemoteFileMetadataAtomicAsync()` へ統合。MLST の `type` / `size` / `modify` が揃うサーバーではバックアップ事前確認時の不要な `SIZE` および `MDTM` 発行を完全に排除（属性欠落時のみ従来フォールバック）。
+  - `VerifyOrRebackupBeforeOverwriteAsync()` の再バックアップ直後のメタデータ再照合にも 1 RTT の `ProbeRemoteFileMetadataAtomicAsync()` を適用（`MLST`＋`MDTM` の 2 RTT → 1 RTT へ短縮）。
+- **`tests/FTPDX.Core.Tests/AutoCommand2Tests.cs`**: ループバック模擬 FTP サーバーの `MLSD` / `LIST` / `RETR` でデータソケットを `226 Transfer complete` 送出前に明示クローズするよう整理し、CI テストの待機時間を短縮。
+
 ## [2.4.2] - 2026-12-22
 
 ### ビルド修正（CS0103 バッチキャッシュ変数スコープおよび `ExecuteJobsAsync` 引き渡し修正）

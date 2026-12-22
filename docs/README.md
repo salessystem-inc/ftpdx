@@ -2,7 +2,7 @@
   <b>日本語</b> | <a href="./en/README.md">English</a>
 </p>
 
-# FTPDX ドキュメント一覧 (v2.4.2)
+# FTPDX ドキュメント一覧 (v2.4.3)
 
 FTPDX の仕様書・設計書・運用ガイドの目次です。すべてのドキュメントはページ右上のリンクから **日本語 / English** を切り替えられます。
 
@@ -18,5 +18,5 @@ FTPDX の仕様書・設計書・運用ガイドの目次です。すべての�
 - 言語パックガイド: [`lang/README.txt`](../lang/README.txt)
 
 - **公式サイト**: https://ftpdx.jp/
-- [`05_AUTO_PIPELINE_DESIGN.md`](05_AUTO_PIPELINE_DESIGN.md) — v2.4.2 Auto-Pipeline 設計資料（6ステージ・Safety Barrier・Bounded Channel・Single-Flight MKD）
-- [06_AUTO_COMMAND_2_DESIGN.md](06_AUTO_COMMAND_2_DESIGN.md) — **Auto-Command 2.0（v2.4.2）設計書・通信コマンド最適化・プロトコル別対応**
+- [`05_AUTO_PIPELINE_DESIGN.md`](05_AUTO_PIPELINE_DESIGN.md) — v2.4.3 Auto-Pipeline 設計資料（6ステージ・Safety Barrier・Bounded Channel・Single-Flight MKD）
+- [06_AUTO_COMMAND_2_DESIGN.md](06_AUTO_COMMAND_2_DESIGN.md) — **Auto-Command 2.0（v2.4.3）設計書・通信コマンド最適化・プロトコル別対応**

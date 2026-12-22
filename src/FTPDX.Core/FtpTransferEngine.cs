@@ -21708,10 +21708,33 @@ public class FtpTransferEngine : IAsyncDisposable
                             // P2-01 (v1.7.3): 圧縮解除による再接続は共通再接続管理 (ExecuteWithRetryDetailedAsync) へ完全統合済み
 
                             RemoteFileExistence existence;
+                            long remoteSize = -1;
+                            DateTime remoteModUtc = DateTime.MinValue;
                             if (batchOptCtx != null && batchOptCtx.TryGetGuaranteedNotFoundFromCache(target.RemotePath, isManagedInternalTempFile: false))
+                            {
                                 existence = RemoteFileExistence.NotFound;
+                            }
+                            else if (EnableAutoCommand2)
+                            {
+                                // v2.4.3 (Auto-Command 2.0 / P2-03): 単一往復プローブ (MLST / SFTP LSTAT / WebDAV PROPFIND / S3 HEAD) で
+                                // 存在・通常ファイル種別・サイズ・更新日時 (modify) を 1 RTT で取得し、従来の 3 RTT (EXIST+SIZE+MDTM) を削減する。
+                                int bkSlash = target.RemotePath.LastIndexOf('/');
+                                string bkParent = bkSlash > 0 ? target.RemotePath[..bkSlash] : "/";
+                                bool bkParentEnsured = batchOptCtx != null && batchOptCtx.IsDirectoryEnsured(bkParent);
+                                var bkProbe = await workerClient.ProbeRemoteFileMetadataAtomicAsync(
+                                    target.RemotePath, isManagedInternalTempFile: false, parentDirGuaranteedAccessible: bkParentEnsured, ct: token);
+                                existence = bkProbe.Existence;
+                                if (existence == RemoteFileExistence.Exists)
+                                {
+                                    if (bkProbe.HasReliableSize) remoteSize = bkProbe.Size;
+                                    if (bkProbe.HasReliableModifiedUtc) remoteModUtc = bkProbe.ModifiedUtc;
+                                }
+                            }
                             else
+                            {
                                 existence = await CheckRemoteFileExistsThreeStateAsync(workerClient, target.RemotePath, token);
+                            }
+
                             if (existence == RemoteFileExistence.DirectoryConflict)
                             {
                                 throw new NonRetryableTransferException(
@@ -21736,10 +21759,14 @@ public class FtpTransferEngine : IAsyncDisposable
                                 return;
                             }
 
-                            long remoteSize = -1;
-                            DateTime remoteModUtc = DateTime.MinValue;
-                            try { remoteSize = await workerClient.GetFileSizeAsync(target.RemotePath, token); } catch { }
-                            try { remoteModUtc = await workerClient.GetModifiedTimeUtcAsync(target.RemotePath, token); } catch { }
+                            if (remoteSize < 0)
+                            {
+                                try { remoteSize = await workerClient.GetFileSizeAsync(target.RemotePath, token); } catch { }
+                            }
+                            if (remoteModUtc <= DateTime.MinValue)
+                            {
+                                try { remoteModUtc = await workerClient.GetModifiedTimeUtcAsync(target.RemotePath, token); } catch { }
+                            }
 
                             string destPath = target.DestPath;
                             ValidateNoReparsePointInPathHierarchy(fullRoot, destPath);
@@ -25724,14 +25751,36 @@ public class FtpTransferEngine : IAsyncDisposable
                 throw new IOException($"再バックアップサイズ不一致を検知しました (サーバー: {curSize} / 取得: {downloadedBytes}): {remotePath}");
             }
 
-            // P1-02: 再バックアップのダウンロード前後にリモートメタデータを再照合し、バックアップ中の変更を検知する
-            long afterSize = await TryGetVerifiedRemoteFileSizeAsync(client, remotePath, ct);
-            if (afterSize < -1)
-            {
-                throw new IOException($"再バックアップ直後の確認で対象を通常ファイルとして確認できませんでした (code={afterSize}): {remotePath}");
-            }
+            // P1-02 / v2.4.3 (Auto-Command 2.0): 再バックアップ後のメタデータ再照合も単一往復プローブでサイズ＋更新日時を 1 RTT で取得
+            long afterSize = -1;
             DateTime afterModUtc = DateTime.MinValue;
-            try { afterModUtc = await client.GetModifiedTimeUtcAsync(remotePath, ct); } catch { }
+            if (autoCommand2Ctx is { Enabled: true, Decision.EnablePreSwapAtomicProbeDeduplication: true })
+            {
+                var afterProbe = await client.ProbeRemoteFileMetadataAtomicAsync(
+                    remotePath, isManagedInternalTempFile: false, parentDirGuaranteedAccessible: true, ct).ConfigureAwait(false);
+                if (afterProbe.Existence != RemoteFileExistence.Exists)
+                {
+                    throw new IOException($"再バックアップ直後の確認で対象を通常ファイルとして確認できませんでした (state={afterProbe.Existence}): {remotePath}");
+                }
+                if (afterProbe.HasReliableSize) afterSize = afterProbe.Size;
+                if (afterProbe.HasReliableModifiedUtc) afterModUtc = afterProbe.ModifiedUtc;
+                if (afterProbe.HasReliableSize && afterProbe.HasReliableModifiedUtc && afterProbe.FromSingleAtomicCommand)
+                {
+                    autoCommand2Ctx.RecordDeduplicatedCommand();
+                }
+            }
+            if (afterSize < 0)
+            {
+                afterSize = await TryGetVerifiedRemoteFileSizeAsync(client, remotePath, ct);
+                if (afterSize < -1)
+                {
+                    throw new IOException($"再バックアップ直後の確認で対象を通常ファイルとして確認できませんでした (code={afterSize}): {remotePath}");
+                }
+            }
+            if (afterModUtc <= DateTime.MinValue)
+            {
+                try { afterModUtc = await client.GetModifiedTimeUtcAsync(remotePath, ct); } catch { }
+            }
 
             if (curSize >= 0 && afterSize >= 0 && afterSize != curSize)
             {
