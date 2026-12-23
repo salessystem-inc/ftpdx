@@ -64,12 +64,13 @@ public sealed class AutoCommand2Tests : IDisposable
         int commandDelayMs = 0,
         bool supportMlst = true,
         bool allowDirectOverwrite = false,
-        ConcurrentDictionary<string, int>? perCommandCounts = null)
+        ConcurrentDictionary<string, int>? perCommandCounts = null,
+        TimeSpan? serverTimeout = null)
     {
         var listener = new TcpListener(IPAddress.Loopback, 0);
         listener.Start();
         int port = ((IPEndPoint)listener.LocalEndpoint).Port;
-        var cts = new CancellationTokenSource(TimeSpan.FromSeconds(120));
+        var cts = new CancellationTokenSource(serverTimeout ?? TimeSpan.FromSeconds(120));
         int totalCommands = 0;
 
         string ResolveLocal(string rem)
@@ -1269,9 +1270,289 @@ public sealed class AutoCommand2Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.4.4 P2-05: Multi-mode WAN Loopback Benchmark Engine (New/Overwrite Upload & Download,
-    //               Backup ON/OFF, pure NOOP RTT with "unmeasured" on failure, Median/Min/Max/Spread stats)
-    //               Fast CI smoke runs 6 files x 0ms/10ms x 1 iter; full mode runs via FTPDX_BENCH_RUN=1!
+    // v2.4.8 P2-01: Actual PreScan path on >100,000-entry single directory enforces strict cap
+    //               across BOTH UploadBatchOptimizationContext AND BoundedSmartMetadataCache!
+    // =========================================================================
+    [Fact]
+    public async Task V248_P2_01_PreScanOversizedSingleDirectoryOver100k_BoundedAcrossOldAndNewCacheWithZeroDuplication()
+    {
+        var conn = new FtpConnectionInfo("huge-prescan.example.jp", 21, "deploy", "pw", EncryptionOption.PlainFtp);
+        var scope = BoundedSmartMetadataCache.ScopeIdentity.FromConnection(conn, 1);
+        var sharedCache = new BoundedSmartMetadataCache(
+            maxDirectories: BoundedSmartMetadataCache.DefaultMaxDirectories,
+            maxTotalEntries: BoundedSmartMetadataCache.DefaultMaxTotalEntries);
+        var optCtx = new UploadBatchOptimizationContext(sharedCache, scope);
+
+        const int hugeCount = 100_005;
+        var hugeItems = new FtpListItem[hugeCount];
+        for (int i = 0; i < hugeCount; i++)
+        {
+            hugeItems[i] = new FtpListItem { Name = $"f_{i:D6}.txt", Type = FtpObjectType.File, Size = 128 };
+        }
+
+        await optCtx.PreScanParentDirectoriesCoreAsync(
+            new[] { "/huge_dir" },
+            (dir, _) => Task.FromResult((true, false, hugeItems, true)),
+            CancellationToken.None);
+
+        // Both old PreScan context and shared Smart Cache MUST reject the >100k listing (0 stored entries)!
+        Assert.Equal(0, sharedCache.TotalCachedEntries);
+        Assert.Equal(0, sharedCache.DirectoryCount);
+        Assert.Equal(0, optCtx.CachedTotalEntries);
+        Assert.Equal(0, optCtx.CachedDirectoryCount);
+        Assert.True(sharedCache.OversizedListingRejectionCount >= 1);
+        Assert.True(optCtx.OversizedListingRejectionCount >= 1);
+        // Incomplete/rejected listing MUST NEVER falsely report GuaranteedNotFound!
+        Assert.False(optCtx.TryGetGuaranteedNotFoundFromCache("/huge_dir/new_file.txt", isManagedInternalTempFile: false));
+        // Directory existence itself is still known in O(1) memory!
+        Assert.True(optCtx.IsDirectoryEnsured("/huge_dir"));
+
+        // Normal-sized sibling directory is stored ONCE in the shared cache (no duplicate retention!)
+        var normalItems = Enumerable.Range(0, 25).Select(i => new FtpListItem { Name = $"n_{i:D2}.txt", Type = FtpObjectType.File, Size = 64 }).ToArray();
+        await optCtx.PreScanParentDirectoriesCoreAsync(
+            new[] { "/normal_dir" },
+            (dir, _) => Task.FromResult((true, false, normalItems, true)),
+            CancellationToken.None);
+        Assert.Equal(1, sharedCache.DirectoryCount);
+        Assert.Equal(25, sharedCache.TotalCachedEntries);
+        Assert.Equal(25, optCtx.CachedTotalEntries);
+        Assert.True(optCtx.TryGetGuaranteedNotFoundFromCache("/normal_dir/absent.txt", isManagedInternalTempFile: false));
+    }
+
+    // =========================================================================
+    // v2.4.8 P2-02: Unified site-wide & subtree invalidation across old PreScan cache,
+    //               Smart Metadata Cache, pre-probe token fencing, and Single-Flight coalescer!
+    // =========================================================================
+    [Fact]
+    public async Task V248_P2_02_UnifiedSiteAndSubtreeInvalidation_FencesInFlightPreScanAndInvalidatesSingleFlightCoalescer()
+    {
+        var conn = new FtpConnectionInfo("inv.example.jp", 21, "deploy", "pw", EncryptionOption.PlainFtp);
+        var scope = BoundedSmartMetadataCache.ScopeIdentity.FromConnection(conn, 1);
+        var sharedCache = new BoundedSmartMetadataCache();
+        var optCtx = new UploadBatchOptimizationContext(sharedCache, scope);
+
+        // 1) Site-wide InvalidateAll() clears non-root paths (/httpdocs, /httpdocs/images) — NOT just "/"!
+        optCtx.StoreExistingDirectoryListing("/httpdocs", new[] { new FtpListItem { Name = "index.php", Type = FtpObjectType.File, Size = 10 } }, true);
+        optCtx.StoreExistingDirectoryListing("/httpdocs/images", new[] { new FtpListItem { Name = "logo.png", Type = FtpObjectType.File, Size = 20 } }, true);
+        Assert.True(optCtx.TryGetCachedDirectory("/httpdocs/images", out _));
+        Assert.True(optCtx.IsDirectoryEnsured("/httpdocs/images"));
+
+        optCtx.InvalidateAll();
+        Assert.False(optCtx.TryGetCachedDirectory("/httpdocs", out _));
+        Assert.False(optCtx.TryGetCachedDirectory("/httpdocs/images", out _));
+        Assert.False(optCtx.IsDirectoryEnsured("/httpdocs/images"));
+        Assert.Equal(0, sharedCache.DirectoryCount);
+
+        // 2) Subtree invalidation clears target dir + nested children while keeping unrelated sibling intact!
+        optCtx.StoreExistingDirectoryListing("/site_a", new[] { new FtpListItem { Name = "a.txt", Type = FtpObjectType.File, Size = 5 } }, true);
+        optCtx.StoreExistingDirectoryListing("/site_a/sub/deep", new[] { new FtpListItem { Name = "d.txt", Type = FtpObjectType.File, Size = 5 } }, true);
+        optCtx.StoreExistingDirectoryListing("/site_b", new[] { new FtpListItem { Name = "b.txt", Type = FtpObjectType.File, Size = 5 } }, true);
+        optCtx.InvalidateSubtree("/site_a");
+        Assert.False(optCtx.TryGetCachedDirectory("/site_a", out _));
+        Assert.False(optCtx.TryGetCachedDirectory("/site_a/sub/deep", out _));
+        Assert.True(optCtx.TryGetCachedDirectory("/site_b", out _));
+
+        // 3) PreScan in-flight invalidation prevents stale listing from being stored in BOTH old and new cache!
+        var probeEntered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseProbe = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var preScanTask = optCtx.PreScanParentDirectoriesCoreAsync(
+            new[] { "/racing_dir" },
+            async (dir, ct) =>
+            {
+                probeEntered.TrySetResult(true);
+                await releaseProbe.Task.WaitAsync(ct);
+                return (true, false, new[] { new FtpListItem { Name = "stale.txt", Type = FtpObjectType.File, Size = 1 } }, true);
+            },
+            CancellationToken.None);
+
+        await probeEntered.Task;
+        optCtx.InvalidateDirectory("/racing_dir");
+        releaseProbe.TrySetResult(true);
+        await preScanTask;
+        Assert.False(optCtx.TryGetCachedDirectory("/racing_dir", out _));
+        Assert.True(sharedCache.StaleStoreRejectionCount >= 1);
+
+        // 4) Manual path mutation invalidates in-flight DirectoryEnsureCoalescer -> IsStillFresh == false!
+        var ac2Ctx = new AutoCommand2SessionContext(true, conn, 1, batchCache: sharedCache);
+        var gateEnsure = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var ensureTask = ac2Ctx.DirectoryEnsureCoalescer.ExecuteAsync("/dir_a/sub", async ct =>
+        {
+            await gateEnsure.Task.WaitAsync(ct);
+            return true;
+        }, CancellationToken.None);
+        await Task.Delay(15);
+        ac2Ctx.InvalidateMutatedPath("/dir_a", includeSubtree: true);
+        gateEnsure.TrySetResult(true);
+        var (_, _, ensureStillFresh) = await ensureTask;
+        Assert.False(ensureStillFresh);
+    }
+
+    // =========================================================================
+    // v2.4.8 P2-03: SiteDirectoryScaleCache records oversized & normal directory scale (bounded + TTL),
+    //               and AdaptiveCommandPolicy skips PreScan BEFORE listing on known huge sparse dirs!
+    // =========================================================================
+    [Fact]
+    public void V248_P2_03_SiteDirectoryScaleCache_PrePreScanAvoidsHugeListingEvenAfterOversizedRejection_AndDistinguishesUnknownScale()
+    {
+        DateTime fakeNow = new(2026, 12, 23, 0, 0, 0, DateTimeKind.Utc);
+        var scaleCache = new SiteDirectoryScaleCache(maxEntries: 20, ttl: TimeSpan.FromMinutes(10), utcNow: () => fakeNow);
+
+        // 1) Unknown scale when no observation exists
+        Assert.False(scaleCache.TryEstimateKnownDirectoryScale("site1", new[] { "/huge" }, out _, out _, out _, out _));
+        var unknownDec = AdaptiveCommandPolicy.Evaluate(
+            true, EncryptionOption.PlainFtp, totalJobs: 3, uniqueParentDirectoryCount: 1,
+            measuredRttMs: 50.0, serverSupportsStructuredListing: true, directoryScaleKnown: false);
+        Assert.Contains("scale:unknown", unknownDec.StrategySummary);
+        Assert.True(unknownDec.PreferDirectoryListingPreScan);
+
+        // 2) Record an oversized directory (120,000 entries, rejected from metadata cache!)
+        scaleCache.RecordDirectoryObservation("site1", "/huge", entryCount: 120_000, listingDurationMs: 2400.0, wasOversized: true);
+        Assert.True(scaleCache.TryEstimateKnownDirectoryScale("site1", new[] { "/huge" }, out int avgSz, out int maxSz, out double? avgMs, out bool anyOver));
+        Assert.Equal(120_000, avgSz);
+        Assert.Equal(120_000, maxSz);
+        Assert.True(anyOver);
+        Assert.True(avgMs >= 2400.0);
+
+        // Before next PreScan runs, AdaptiveCommandPolicy skips PreScan for sparse upload into known huge dir!
+        var sparseHugeDec = AdaptiveCommandPolicy.Evaluate(
+            true, EncryptionOption.PlainFtp, totalJobs: 3, uniqueParentDirectoryCount: 1,
+            measuredRttMs: 50.0, serverSupportsStructuredListing: true,
+            estimatedAverageDirectorySize: avgSz, directoryScaleKnown: true,
+            observedListingCostMs: avgMs, anyPreviouslyOversizedDirectory: anyOver);
+        Assert.False(sparseHugeDec.PreferDirectoryListingPreScan);
+        Assert.Contains("scale:oversized", sparseHugeDec.StrategySummary);
+
+        // 3) TTL expiration clears stale observations
+        fakeNow = fakeNow.AddMinutes(11);
+        Assert.False(scaleCache.TryEstimateKnownDirectoryScale("site1", new[] { "/huge" }, out _, out _, out _, out _));
+
+        // 4) Bounded cap (<= 20 entries)
+        for (int i = 0; i < 60; i++)
+        {
+            scaleCache.RecordDirectoryObservation("site1", $"/d_{i:D3}", entryCount: 50 + i, listingDurationMs: 12.0);
+        }
+        Assert.True(scaleCache.EntryCount <= 20, $"Scale cache exceeded maxEntries: {scaleCache.EntryCount}");
+    }
+
+    // =========================================================================
+    // v2.4.8 P2-04: StreamingWireTelemetryAggregator uses O(verbs) memory (zero event buffering),
+    //               and S3 HEAD 404 + Prefix failure attributes error to S3_LIST_PREFIX (NOT duplicate S3_HEAD)!
+    // =========================================================================
+    [Fact]
+    public async Task V248_P2_04_StreamingWireTelemetryAggregator_AggregatesInConstantMemory_AndS3PrefixFailureDoesNotDuplicateHead()
+    {
+        // 1) Stream 20,000 observations across PreScan / Backup / Transfer into StreamingWireTelemetryAggregator
+        var agg = new StreamingWireTelemetryAggregator();
+        for (int i = 0; i < 5000; i++)
+        {
+            agg.Record(new WireCommandObservation("MLSD", true, 0, false, TimeSpan.Zero, TimeSpan.Zero, Phase: "PreScan"));
+            agg.Record(new WireCommandObservation("MLSD", false, 226, true, TimeSpan.FromMilliseconds(2), TimeSpan.FromMilliseconds(4), Phase: "PreScan"));
+            agg.Record(new WireCommandObservation("MLST", true, 0, false, TimeSpan.Zero, TimeSpan.Zero, Phase: "Backup"));
+            agg.Record(new WireCommandObservation("MLST", false, 250, true, TimeSpan.FromMilliseconds(1), TimeSpan.FromMilliseconds(1), Phase: "Backup"));
+        }
+        var conn = new FtpConnectionInfo("stream.example.jp", 21, "u", "p", EncryptionOption.PlainFtp);
+        var ctx = new AutoCommand2SessionContext(true, conn, 1, sharedWireAggregator: agg);
+        ctx.RecordWireObservation(new WireCommandObservation("STOR", true, 0, false, TimeSpan.Zero, TimeSpan.Zero, Phase: "Transfer"));
+        ctx.RecordWireObservation(new WireCommandObservation("STOR", false, 226, true, TimeSpan.FromMilliseconds(3), TimeSpan.FromMilliseconds(10), Phase: "Transfer"));
+
+        var snap = ctx.BuildDiagnosticsSnapshot();
+        Assert.Equal(5000, snap.PhaseWireCommandSentCounts!["PreScan"]);
+        Assert.Equal(5000, snap.PhaseWireCommandSentCounts!["Backup"]);
+        Assert.Equal(1, snap.PhaseWireCommandSentCounts!["Transfer"]);
+        Assert.Equal(10001, snap.TotalMeasuredWireCommands);
+        Assert.Equal(3, snap.WireCommandBreakdown.Count); // Only 3 verb buckets in memory!
+
+        // 2) Mock local HTTP S3 server: HEAD -> 404, GET (Prefix ListObjectsV2) -> 500 error!
+        //    Verify S3_HEAD SentCount == 1 (NOT 2!) and S3_LIST_PREFIX records the 500 failure!
+        var httpListener = new TcpListener(IPAddress.Loopback, 0);
+        httpListener.Start();
+        int s3Port = ((IPEndPoint)httpListener.LocalEndpoint).Port;
+        using var s3Cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var s3Loop = Task.Run(async () =>
+        {
+            try
+            {
+                while (!s3Cts.IsCancellationRequested)
+                {
+                    var tcp = await httpListener.AcceptTcpClientAsync(s3Cts.Token);
+                    _ = Task.Run(async () =>
+                    {
+                        try
+                        {
+                            using (tcp)
+                            using (var ns = tcp.GetStream())
+                            using (var sr = new StreamReader(ns, Encoding.ASCII, false, 4096, leaveOpen: true))
+                            {
+                                string? reqLine = await sr.ReadLineAsync(s3Cts.Token);
+                                if (reqLine == null) return;
+                                while (true)
+                                {
+                                    string? h = await sr.ReadLineAsync(s3Cts.Token);
+                                    if (string.IsNullOrEmpty(h)) break;
+                                }
+                                string respText;
+                                if (reqLine.StartsWith("HEAD ", StringComparison.OrdinalIgnoreCase))
+                                {
+                                    respText = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                                }
+                                else if (reqLine.Contains("max-keys=1", StringComparison.OrdinalIgnoreCase) && !reqLine.Contains("prefix=", StringComparison.OrdinalIgnoreCase))
+                                {
+                                    string xml = "<ListBucketResult></ListBucketResult>";
+                                    respText = $"HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {xml.Length}\r\nConnection: close\r\n\r\n{xml}";
+                                }
+                                else
+                                {
+                                    string errXml = "<Error><Code>InternalError</Code><Message>Simulated prefix failure</Message></Error>";
+                                    respText = $"HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/xml\r\nContent-Length: {errXml.Length}\r\nConnection: close\r\n\r\n{errXml}";
+                                }
+                                byte[] bytes = Encoding.ASCII.GetBytes(respText);
+                                await ns.WriteAsync(bytes, s3Cts.Token);
+                            }
+                        }
+                        catch { }
+                    }, CancellationToken.None);
+                }
+            }
+            catch { }
+        }, CancellationToken.None);
+
+        try
+        {
+            var s3Info = new FtpConnectionInfo(
+                "127.0.0.1", s3Port, "AKIA_TEST", "SECRET_TEST", EncryptionOption.AmazonS3,
+                S3Bucket: "testbkt", S3Region: "ap-northeast-1", S3ForcePathStyle: true, S3UseHttp: true);
+            await using var s3Client = new S3RemoteStorageClient(s3Info);
+            var s3Agg = new StreamingWireTelemetryAggregator();
+            s3Client.AttachWireCommandObservationObserver(s3Agg.Record);
+            await s3Client.ConnectAsync(s3Info, null, s3Cts.Token);
+
+            var probe = await s3Client.ProbeRemoteFileMetadataAtomicAsync("/missing_obj.txt", false, false, s3Cts.Token);
+            Assert.Equal(RemoteFileExistence.Unknown, probe.Existence);
+            Assert.False(probe.FromSingleAtomicCommand);
+
+            var (s3Breakdown, s3Err5xx, _, _, _) = s3Agg.BuildSnapshot();
+            Assert.True(s3Breakdown.ContainsKey("S3_HEAD"));
+            Assert.Equal(1, s3Breakdown["S3_HEAD"].SentCount); // NEVER duplicated to 2!
+            Assert.Equal(0, s3Breakdown["S3_HEAD"].Permanent5xxCount);
+            Assert.True(s3Breakdown.ContainsKey("S3_LIST_PREFIX"));
+            Assert.Equal(1, s3Breakdown["S3_LIST_PREFIX"].SentCount);
+            Assert.Equal(1, s3Breakdown["S3_LIST_PREFIX"].Permanent5xxCount);
+            Assert.True(s3Err5xx.ContainsKey("S3_LIST_PREFIX:syn_500"));
+        }
+        finally
+        {
+            s3Cts.Cancel();
+            try { httpListener.Stop(); } catch { }
+            try { await Task.WhenAny(s3Loop, Task.Delay(300)); } catch { }
+        }
+    }
+
+    // =========================================================================
+    // v2.4.8 P2-05: Configurable Long-Running WAN Loopback Benchmark Engine
+    //               - Separates CI smoke timeout (120s) from full benchmark timeout (configurable / auto-scaled)
+    //               - Streams CSV & JSON incrementally after EVERY run (partial results never lost on timeout/error)
+    //               - Records "N/A" / null for BackupIntegrity when no backup targets exist (NewUpload / Backup OFF)
+    //               - Distinguishes SimulatedCommandDelayMs vs MeasuredNoopResponseMs (includes server delay)
     // =========================================================================
     [Fact]
     public async Task V241_P2_06_WanBenchmarkEngine_MeasuresActualTransferTimeRttCommandsAndExportsCsvJson()
@@ -1300,7 +1581,7 @@ public sealed class AutoCommand2Tests : IDisposable
                 .Split(',', StringSplitOptions.RemoveEmptyEntries)
                 .Select(s => s.Trim())
                 .ToArray()
-            : new[] { "OverwriteUpload" };
+            : new[] { "OverwriteUpload", "NewUpload" };
         bool[] backupOptions = fullBenchMode
             ? (Environment.GetEnvironmentVariable("FTPDX_BENCH_BACKUP") ?? "0,1")
                 .Split(',', StringSplitOptions.RemoveEmptyEntries)
@@ -1308,6 +1589,9 @@ public sealed class AutoCommand2Tests : IDisposable
                 .Distinct()
                 .ToArray()
             : new[] { false, true };
+        int? explicitTimeoutSec = int.TryParse(Environment.GetEnvironmentVariable("FTPDX_BENCH_TIMEOUT_SECONDS"), out int ts) && ts > 0
+            ? ts
+            : null;
 
         using var jScope = new IsolatedJournalScope(_tempRoot);
         string datasetDir = Path.Combine(_tempRoot, "bench_dataset");
@@ -1317,7 +1601,6 @@ public sealed class AutoCommand2Tests : IDisposable
         long totalDatasetBytes = 0;
         for (int i = 0; i < fileCount; i++)
         {
-            // Mixed website-like distribution (1KB .. 16KB)
             int sz = 1024 + (i % 16) * 1024;
             byte[] buf = new byte[sz];
             rng.NextBytes(buf);
@@ -1327,11 +1610,52 @@ public sealed class AutoCommand2Tests : IDisposable
             totalDatasetBytes += sz;
         }
 
-        var csvRows = new List<string>
-        {
-            "DatasetFiles,SimulatedCommandDelayMs,MeasuredNoopRttMs,Ac2Mode,TransferMode,Backup,Iteration,Workers,TransferWallSeconds,FilesPerSec,MiBPerSec,ServerCommands,FtpdxWireCommandsSent,PreScanMs,BackupMs,PreSwapMs,TempVerifyMs,RenameMs,PostVerifyMs,JournalMs,SuccessCount,SkippedCount,FailedCount,Sha256MatchRatePercent,BackupIntegrityMatchRatePercent"
-        };
+        string csvPath = Path.Combine(outDir, "ftpdx_v248_wan_benchmark.csv");
+        string jsonPath = Path.Combine(outDir, "ftpdx_v248_wan_benchmark.json");
+        const string csvHeader = "RunStatus,DatasetFiles,SimulatedCommandDelayMs,MeasuredNoopResponseMs,Ac2Mode,TransferMode,Backup,Iteration,Workers,PerRunTimeoutSec,TransferWallSeconds,FilesPerSec,MiBPerSec,ServerCommands,FtpdxWireCommandsSent,PreScanMs,BackupMs,PreSwapMs,TempVerifyMs,RenameMs,PostVerifyMs,JournalMs,PeakWorkingSetMiB,SuccessCount,SkippedCount,FailedCount,Sha256MatchRatePercent,BackupIntegrityMatchRatePercent,ErrorDetail";
+        File.WriteAllText(csvPath, csvHeader + Environment.NewLine, new UTF8Encoding(false));
+
         var jsonRecords = new List<Dictionary<string, object?>>();
+
+        void FlushIncrementalJson()
+        {
+            var summaries = jsonRecords
+                .Where(r => string.Equals(r["runStatus"]?.ToString(), "Succeeded", StringComparison.Ordinal))
+                .GroupBy(r => $"{r["transferMode"]}|bk={r["backup"]}|d={r["simulatedCommandDelayMs"]}ms|{r["ac2Mode"]}")
+                .Select(g =>
+                {
+                    var walls = g.Select(x => (double)x["transferWallSeconds"]!).OrderBy(x => x).ToList();
+                    double minW = walls[0];
+                    double maxW = walls[^1];
+                    double medW = walls.Count % 2 == 1 ? walls[walls.Count / 2] : (walls[walls.Count / 2 - 1] + walls[walls.Count / 2]) / 2.0;
+                    return new
+                    {
+                        groupKey = g.Key,
+                        runs = walls.Count,
+                        medianWallSeconds = Math.Round(medW, 3),
+                        minWallSeconds = Math.Round(minW, 3),
+                        maxWallSeconds = Math.Round(maxW, 3),
+                        spreadSeconds = Math.Round(maxW - minW, 3)
+                    };
+                })
+                .ToList();
+
+            File.WriteAllText(jsonPath, System.Text.Json.JsonSerializer.Serialize(new
+            {
+                version = "2.4.8",
+                generatedAtUtc = DateTime.UtcNow.ToString("O"),
+                fullBenchMode,
+                delayNote = "SimulatedCommandDelayMs is server-side per-command sleep; MeasuredNoopResponseMs is measured via 3 control NOOP commands (includes simulated server delay; null when unmeasured).",
+                delayListMs = delayList,
+                fileCount,
+                iterations,
+                workers,
+                modes,
+                backupOptions,
+                groupSummaries = summaries,
+                runs = jsonRecords
+            }, new System.Text.Json.JsonSerializerOptions { WriteIndented = true }), new UTF8Encoding(false));
+        }
 
         foreach (string transferMode in modes)
         {
@@ -1343,9 +1667,14 @@ public sealed class AutoCommand2Tests : IDisposable
                 {
                     foreach (bool ac2On in new[] { false, true })
                     {
-                        var groupWalls = new List<double>();
                         for (int iter = 1; iter <= iterations; iter++)
                         {
+                            // Auto-scale per-run timeout for large high-delay benchmarks (never capped at 120s in fullBenchMode!)
+                            int autoScaledSec = fullBenchMode
+                                ? Math.Max(300, (int)Math.Ceiling((fileCount * Math.Max(1.0, simDelayMs) * 25.0) / Math.Max(1, workers) / 1000.0) + 180)
+                                : 120;
+                            int runTimeoutSec = explicitTimeoutSec ?? autoScaledSec;
+
                             string srvRoot = Path.Combine(_tempRoot, $"b_srv_{transferMode}_bk{(backupOn ? 1 : 0)}_d{simDelayMs}_{(ac2On ? "on" : "off")}_i{iter}");
                             string bkRoot = Path.Combine(_tempRoot, $"b_bk_{transferMode}_d{simDelayMs}_{(ac2On ? "on" : "off")}_i{iter}");
                             string dlRoot = Path.Combine(_tempRoot, $"b_dl_{transferMode}_d{simDelayMs}_{(ac2On ? "on" : "off")}_i{iter}");
@@ -1362,7 +1691,10 @@ public sealed class AutoCommand2Tests : IDisposable
                                         ? Encoding.UTF8.GetBytes("PREV_" + kv.Key)
                                         : File.ReadAllBytes(Path.Combine(datasetDir, "assets", kv.Key));
                                     File.WriteAllBytes(Path.Combine(srvRoot, "assets", kv.Key), seedBytes);
-                                    origBackupSha[kv.Key] = Convert.ToHexString(SHA256.HashData(seedBytes)).ToLowerInvariant();
+                                    if (transferMode == "OverwriteUpload")
+                                    {
+                                        origBackupSha[kv.Key] = Convert.ToHexString(SHA256.HashData(seedBytes)).ToLowerInvariant();
+                                    }
                                     if (transferMode == "OverwriteDownload")
                                     {
                                         Directory.CreateDirectory(Path.Combine(dlRoot, "assets"));
@@ -1372,18 +1704,26 @@ public sealed class AutoCommand2Tests : IDisposable
                             }
 
                             var (listener, port, acceptLoop, cts, getServerCmds) = StartMiniLoopbackFtpServer(
-                                srvRoot, commandDelayMs: simDelayMs, supportMlst: true, allowDirectOverwrite: false);
+                                srvRoot, commandDelayMs: simDelayMs, supportMlst: true, allowDirectOverwrite: false,
+                                serverTimeout: TimeSpan.FromSeconds(runTimeoutSec));
+
+                            string ac2Mode = ac2On ? "AutoCommand2_ON" : "AutoCommand2_OFF";
+                            string runStatus = "Succeeded";
+                            string errorDetail = "";
+                            double? measuredNoopRespMs = null;
+                            double wallSec = 0.0, fps = 0.0, mibps = 0.0, shaRate = 0.0;
+                            double? bkRate = null;
+                            int serverCmds = 0, ftpdxWireSent = 0, okCnt = 0, skipCnt = 0, failCnt = 0;
+                            double preScanMs = 0.0, backupMs = 0.0, preSwapMs = 0.0, tempVerMs = 0.0, renameMs = 0.0, postVerMs = 0.0, journalMs = 0.0;
+                            double peakWsMiB = 0.0;
+
                             try
                             {
                                 await using var engine = new FtpTransferEngine { EnableAutoPipeline = true, EnableAutoCommand2 = ac2On };
                                 var info = new FtpConnectionInfo("127.0.0.1", port, "bench", "pw", EncryptionOption.PlainFtp);
                                 await engine.ConnectAsync(info, _ => { }, cts.Token);
 
-                                // Pure control-connection NOOP RTT (null -> "unmeasured", NEVER substitutes simDelayMs!)
-                                double? measuredNoopRttMs = await engine.MeasureControlNoopRttMsAsync(cts.Token, samples: 3);
-                                string rttCsv = measuredNoopRttMs.HasValue
-                                    ? measuredNoopRttMs.Value.ToString("0.00", System.Globalization.CultureInfo.InvariantCulture)
-                                    : "unmeasured";
+                                measuredNoopRespMs = await engine.MeasureControlNoopRttMsAsync(cts.Token, samples: 3);
 
                                 int cmdsBefore = getServerCmds();
                                 TransferResult res;
@@ -1406,8 +1746,11 @@ public sealed class AutoCommand2Tests : IDisposable
                                 }
                                 transferSw.Stop();
 
-                                int serverCmds = getServerCmds() - cmdsBefore;
-                                int ftpdxWireSent = engine.LastAutoCommand2Diagnostics?.TotalMeasuredWireCommands ?? 0;
+                                serverCmds = getServerCmds() - cmdsBefore;
+                                ftpdxWireSent = engine.LastAutoCommand2Diagnostics?.TotalMeasuredWireCommands ?? 0;
+                                okCnt = res.Completed;
+                                skipCnt = res.Skipped;
+                                failCnt = res.Failed;
 
                                 int shaMatched = 0;
                                 foreach (var kv in expectedSha)
@@ -1418,9 +1761,9 @@ public sealed class AutoCommand2Tests : IDisposable
                                     if (File.Exists(targetCheck) && string.Equals(Sha256Hex(targetCheck), kv.Value, StringComparison.Ordinal))
                                         shaMatched++;
                                 }
-                                double shaRate = fileCount > 0 ? (shaMatched * 100.0) / fileCount : 100.0;
+                                shaRate = fileCount > 0 ? (shaMatched * 100.0) / fileCount : 100.0;
 
-                                double bkRate = 100.0;
+                                // Only compute BackupIntegrity when backup is ON AND pre-existing files actually existed!
                                 if (backupOn && origBackupSha.Count > 0)
                                 {
                                     int bkOk = 0;
@@ -1431,75 +1774,40 @@ public sealed class AutoCommand2Tests : IDisposable
                                             bkOk++;
                                     }
                                     bkRate = (bkOk * 100.0) / origBackupSha.Count;
-                                    Assert.Equal(100.0, bkRate);
+                                    Assert.Equal(100.0, bkRate.Value);
                                 }
 
-                                double wallSec = Math.Max(0.001, transferSw.Elapsed.TotalSeconds);
-                                groupWalls.Add(wallSec);
-                                double fps = res.Completed / wallSec;
-                                double mibps = (totalDatasetBytes / (1024.0 * 1024.0)) / wallSec;
-                                string ac2Mode = ac2On ? "AutoCommand2_ON" : "AutoCommand2_OFF";
+                                wallSec = Math.Max(0.001, transferSw.Elapsed.TotalSeconds);
+                                fps = okCnt / wallSec;
+                                mibps = (totalDatasetBytes / (1024.0 * 1024.0)) / wallSec;
 
                                 var perf = res.PerformanceReport;
                                 var diag = perf?.DetailedDiagnostics;
-                                double preScanMs = perf?.PhaseWallDurations != null && perf.PhaseWallDurations.TryGetValue(TransferPhaseKind.ParentPreScan, out var pps) ? pps.TotalMilliseconds : 0.0;
-                                double backupMs = perf?.PhaseWallDurations != null && perf.PhaseWallDurations.TryGetValue(TransferPhaseKind.PreUploadBackup, out var pbk) ? pbk.TotalMilliseconds : 0.0;
-                                double preSwapMs = diag?.PreSwapCheckDuration?.TotalMilliseconds ?? 0.0;
-                                double tempVerMs = diag?.TempVerifyDuration?.TotalMilliseconds ?? 0.0;
-                                double renameMs = diag?.RenameCommitDuration?.TotalMilliseconds ?? 0.0;
-                                double postVerMs = diag?.PostPublishVerifyDuration?.TotalMilliseconds ?? 0.0;
-                                double journalMs = diag?.JournalOperationDuration?.TotalMilliseconds ?? 0.0;
+                                preScanMs = perf?.PhaseWallDurations != null && perf.PhaseWallDurations.TryGetValue(TransferPhaseKind.ParentPreScan, out var pps) ? pps.TotalMilliseconds : 0.0;
+                                backupMs = perf?.PhaseWallDurations != null && perf.PhaseWallDurations.TryGetValue(TransferPhaseKind.PreUploadBackup, out var pbk) ? pbk.TotalMilliseconds : 0.0;
+                                preSwapMs = diag?.PreSwapCheckDuration?.TotalMilliseconds ?? 0.0;
+                                tempVerMs = diag?.TempVerifyDuration?.TotalMilliseconds ?? 0.0;
+                                renameMs = diag?.RenameCommitDuration?.TotalMilliseconds ?? 0.0;
+                                postVerMs = diag?.PostPublishVerifyDuration?.TotalMilliseconds ?? 0.0;
+                                journalMs = diag?.JournalOperationDuration?.TotalMilliseconds ?? 0.0;
+                                peakWsMiB = Math.Round((perf?.PeakWorkingSetBytes ?? 0L) / (1024.0 * 1024.0), 2);
 
-                                Assert.Equal(fileCount, res.Completed);
-                                Assert.Equal(0, res.Failed);
-                                Assert.Equal(100.0, shaRate);
-
-                                csvRows.Add(string.Join(",",
-                                    fileCount, simDelayMs, rttCsv, ac2Mode, transferMode, backupOn ? "true" : "false", iter, workers,
-                                    wallSec.ToString("0.000", System.Globalization.CultureInfo.InvariantCulture),
-                                    fps.ToString("0.00", System.Globalization.CultureInfo.InvariantCulture),
-                                    mibps.ToString("0.000", System.Globalization.CultureInfo.InvariantCulture),
-                                    serverCmds, ftpdxWireSent,
-                                    preScanMs.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture),
-                                    backupMs.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture),
-                                    preSwapMs.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture),
-                                    tempVerMs.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture),
-                                    renameMs.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture),
-                                    postVerMs.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture),
-                                    journalMs.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture),
-                                    res.Completed, res.Skipped, res.Failed,
-                                    shaRate.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture),
-                                    bkRate.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture)));
-
-                                jsonRecords.Add(new Dictionary<string, object?>
+                                if (okCnt != fileCount || failCnt != 0 || shaRate < 100.0)
                                 {
-                                    ["datasetFiles"] = fileCount,
-                                    ["simulatedCommandDelayMs"] = simDelayMs,
-                                    ["measuredNoopRttMs"] = measuredNoopRttMs,
-                                    ["ac2Mode"] = ac2Mode,
-                                    ["transferMode"] = transferMode,
-                                    ["backup"] = backupOn,
-                                    ["iteration"] = iter,
-                                    ["workers"] = workers,
-                                    ["transferWallSeconds"] = Math.Round(wallSec, 3),
-                                    ["filesPerSec"] = Math.Round(fps, 2),
-                                    ["mibPerSec"] = Math.Round(mibps, 3),
-                                    ["serverCommands"] = serverCmds,
-                                    ["ftpdxWireCommandsSent"] = ftpdxWireSent,
-                                    ["preScanMs"] = Math.Round(preScanMs, 1),
-                                    ["backupMs"] = Math.Round(backupMs, 1),
-                                    ["preSwapMs"] = Math.Round(preSwapMs, 1),
-                                    ["tempVerifyMs"] = Math.Round(tempVerMs, 1),
-                                    ["renameMs"] = Math.Round(renameMs, 1),
-                                    ["postVerifyMs"] = Math.Round(postVerMs, 1),
-                                    ["journalMs"] = Math.Round(journalMs, 1),
-                                    ["successCount"] = res.Completed,
-                                    ["skippedCount"] = res.Skipped,
-                                    ["failedCount"] = res.Failed,
-                                    ["sha256MatchRatePercent"] = shaRate,
-                                    ["backupIntegrityMatchRatePercent"] = bkRate
-                                });
+                                    runStatus = "Failed";
+                                    errorDetail = $"ok={okCnt}/{fileCount},fail={failCnt},sha={shaRate:0.0}%";
+                                }
                                 await engine.DisconnectAsync();
+                            }
+                            catch (OperationCanceledException oce)
+                            {
+                                runStatus = "TimedOut";
+                                errorDetail = oce.Message;
+                            }
+                            catch (Exception ex)
+                            {
+                                runStatus = "Failed";
+                                errorDetail = ex.Message;
                             }
                             finally
                             {
@@ -1507,53 +1815,95 @@ public sealed class AutoCommand2Tests : IDisposable
                                 try { listener.Stop(); } catch { }
                                 try { await Task.WhenAny(acceptLoop, Task.Delay(300)); } catch { }
                             }
+
+                            string rttCsv = measuredNoopRespMs.HasValue
+                                ? measuredNoopRespMs.Value.ToString("0.00", System.Globalization.CultureInfo.InvariantCulture)
+                                : "unmeasured";
+                            string bkCsv = bkRate.HasValue
+                                ? bkRate.Value.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture)
+                                : "N/A";
+                            string safeErrCsv = errorDetail.Replace("\r", " ").Replace("\n", " ").Replace(",", ";");
+
+                            string csvLine = string.Join(",",
+                                runStatus, fileCount, simDelayMs, rttCsv, ac2Mode, transferMode, backupOn ? "true" : "false", iter, workers, runTimeoutSec,
+                                wallSec.ToString("0.000", System.Globalization.CultureInfo.InvariantCulture),
+                                fps.ToString("0.00", System.Globalization.CultureInfo.InvariantCulture),
+                                mibps.ToString("0.000", System.Globalization.CultureInfo.InvariantCulture),
+                                serverCmds, ftpdxWireSent,
+                                preScanMs.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture),
+                                backupMs.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture),
+                                preSwapMs.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture),
+                                tempVerMs.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture),
+                                renameMs.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture),
+                                postVerMs.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture),
+                                journalMs.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture),
+                                peakWsMiB.ToString("0.00", System.Globalization.CultureInfo.InvariantCulture),
+                                okCnt, skipCnt, failCnt,
+                                shaRate.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture),
+                                bkCsv, safeErrCsv);
+
+                            // Persist incrementally after EVERY run so prior results survive timeout/error!
+                            File.AppendAllText(csvPath, csvLine + Environment.NewLine, new UTF8Encoding(false));
+
+                            jsonRecords.Add(new Dictionary<string, object?>
+                            {
+                                ["runStatus"] = runStatus,
+                                ["datasetFiles"] = fileCount,
+                                ["simulatedCommandDelayMs"] = simDelayMs,
+                                ["measuredNoopResponseMs"] = measuredNoopRespMs,
+                                ["ac2Mode"] = ac2Mode,
+                                ["transferMode"] = transferMode,
+                                ["backup"] = backupOn,
+                                ["iteration"] = iter,
+                                ["workers"] = workers,
+                                ["perRunTimeoutSec"] = runTimeoutSec,
+                                ["transferWallSeconds"] = Math.Round(wallSec, 3),
+                                ["filesPerSec"] = Math.Round(fps, 2),
+                                ["mibPerSec"] = Math.Round(mibps, 3),
+                                ["serverCommands"] = serverCmds,
+                                ["ftpdxWireCommandsSent"] = ftpdxWireSent,
+                                ["preScanMs"] = Math.Round(preScanMs, 1),
+                                ["backupMs"] = Math.Round(backupMs, 1),
+                                ["preSwapMs"] = Math.Round(preSwapMs, 1),
+                                ["tempVerifyMs"] = Math.Round(tempVerMs, 1),
+                                ["renameMs"] = Math.Round(renameMs, 1),
+                                ["postVerifyMs"] = Math.Round(postVerMs, 1),
+                                ["journalMs"] = Math.Round(journalMs, 1),
+                                ["peakWorkingSetMiB"] = peakWsMiB,
+                                ["successCount"] = okCnt,
+                                ["skippedCount"] = skipCnt,
+                                ["failedCount"] = failCnt,
+                                ["sha256MatchRatePercent"] = shaRate,
+                                ["backupIntegrityMatchRatePercent"] = bkRate,
+                                ["errorDetail"] = string.IsNullOrEmpty(errorDetail) ? null : errorDetail
+                            });
+                            FlushIncrementalJson();
+
+                            if (!fullBenchMode)
+                            {
+                                Assert.Equal("Succeeded", runStatus);
+                                Assert.Equal(fileCount, okCnt);
+                                Assert.Equal(0, failCnt);
+                                Assert.Equal(100.0, shaRate);
+                                if (transferMode == "NewUpload" || !backupOn)
+                                {
+                                    Assert.Null(bkRate); // N/A when no backup targets exist!
+                                }
+                            }
                         }
                     }
                 }
             }
         }
 
-        var summaries = jsonRecords
-            .GroupBy(r => $"{r["transferMode"]}|bk={r["backup"]}|d={r["simulatedCommandDelayMs"]}ms|{r["ac2Mode"]}")
-            .Select(g =>
-            {
-                var walls = g.Select(x => (double)x["transferWallSeconds"]!).OrderBy(x => x).ToList();
-                double minW = walls[0];
-                double maxW = walls[^1];
-                double medW = walls.Count % 2 == 1 ? walls[walls.Count / 2] : (walls[walls.Count / 2 - 1] + walls[walls.Count / 2]) / 2.0;
-                return new
-                {
-                    groupKey = g.Key,
-                    runs = walls.Count,
-                    medianWallSeconds = Math.Round(medW, 3),
-                    minWallSeconds = Math.Round(minW, 3),
-                    maxWallSeconds = Math.Round(maxW, 3),
-                    spreadSeconds = Math.Round(maxW - minW, 3)
-                };
-            })
-            .ToList();
-
-        string csvPath = Path.Combine(outDir, "ftpdx_v247_wan_benchmark.csv");
-        string jsonPath = Path.Combine(outDir, "ftpdx_v247_wan_benchmark.json");
-        File.WriteAllLines(csvPath, csvRows, new UTF8Encoding(false));
-        File.WriteAllText(jsonPath, System.Text.Json.JsonSerializer.Serialize(new
-        {
-            version = "2.4.7",
-            generatedAtUtc = DateTime.UtcNow.ToString("O"),
-            fullBenchMode,
-            delayNote = "SimulatedCommandDelayMs is per-command server sleep; MeasuredNoopRttMs is measured via 3 control NOOP commands (null when unmeasured).",
-            delayListMs = delayList,
-            fileCount,
-            iterations,
-            workers,
-            modes,
-            backupOptions,
-            groupSummaries = summaries,
-            runs = jsonRecords
-        }, new System.Text.Json.JsonSerializerOptions { WriteIndented = true }), new UTF8Encoding(false));
-
         Assert.True(File.Exists(csvPath));
         Assert.True(File.Exists(jsonPath));
-        Assert.True(csvRows.Count >= 1 + delayList.Length * 2);
+        string[] writtenCsvLines = File.ReadAllLines(csvPath);
+        Assert.True(writtenCsvLines.Length >= 1 + delayList.Length * 2);
+        // Verify NewUpload rows record "N/A" for BackupIntegrityMatchRatePercent
+        if (modes.Contains("NewUpload"))
+        {
+            Assert.Contains(writtenCsvLines, l => l.Contains(",NewUpload,") && l.Contains(",N/A,"));
+        }
     }
 }

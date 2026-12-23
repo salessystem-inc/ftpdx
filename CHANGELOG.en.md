@@ -1,3 +1,13 @@
+## [2.4.8] - 2026-12-23
+
+### Auto-Command 2.0 Stabilization — Unified Bounded Cache, Streaming Wire Telemetry & Long-Running WAN Benchmark (All 5 v2.4.7 P2 Findings Resolved; Journal Schema 13 & Manifest Schema 3 Preserved)
+- **P2-01 (Unified Bounded PreScan + Smart Metadata Cache)**: Backed `UploadBatchOptimizationContext` directly with `BoundedSmartMetadataCache`, eliminating duplicate entry retention and enforcing >100,000-entry single-directory rejection across both caches with safe fallback.
+- **P2-02 (Unified Site, Subtree & Single-Flight Invalidation)**: Added `InvalidateAll()` / `InvalidateSubtree()`, pre-PreScan context registration & token fencing, and active `AutoCommand2SessionContext` invalidation so site-wide invalidations, directory delete/rename subtrees, and Single-Flight coalescers stay strictly synchronized.
+- **P2-03 (Pre-PreScan Observed Directory Scale Statistics)**: Added bounded TTL `SiteDirectoryScaleCache` (1,024 entries, 15 min) recording observed entry counts (including oversized rejections) and listing duration so `AdaptiveCommandPolicy` skips PreScan on known huge sparse directories prior to listing.
+- **P2-04 (Constant-Memory Streaming Telemetry & S3 Prefix Attribution)**: Replaced `ConcurrentQueue<WireCommandObservation>` buffering with `StreamingWireTelemetryAggregator` (O(verbs) memory) and isolated `PrefixHasAnyObjectAsync()` errors to `S3_LIST_PREFIX:syn_500` without duplicating `S3_HEAD`.
+- **P2-05 (Configurable Benchmark Timeout & Incremental Persistence)**: Separated CI 120s timeout from configurable/auto-scaled benchmark timeouts, added per-run incremental CSV/JSON persistence with `RunStatus`/`PeakWorkingSetMiB`, recorded `N/A`/`null` backup integrity when no backup targets exist, and clarified `MeasuredNoopResponseMs` vs. `SimulatedCommandDelayMs`.
+- **Added Regression Tests (`AutoCommand2Tests.cs`, 20 `[Fact]` tests)**: Added 4 tests covering 100,005-entry PreScan bounds, unified site/subtree/PreScan/Single-Flight invalidation, `SiteDirectoryScaleCache` pre-PreScan adaptation & TTL/cap, and streaming O(verbs) telemetry plus mock-HTTP S3 `HEAD` 404 + Prefix 500 attribution.
+
 ## [2.4.7] - 2026-12-23
 
 ### Test Build Fix (CS1061 `TransferPerformanceReport.PhaseWallDurations` Property Name)

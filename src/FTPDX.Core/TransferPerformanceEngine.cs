@@ -2180,7 +2180,19 @@ internal sealed class UploadBatchOptimizationContext
         Dictionary<string, FtpListItem> ExactEntries,
         HashSet<string> CaseInsensitiveNames);
 
-    private readonly ConcurrentDictionary<string, CachedParentDirSnapshot> _dirCache = new(StringComparer.Ordinal);
+    private static readonly BoundedSmartMetadataCache.ScopeIdentity StandaloneScope = new(
+        Host: "standalone",
+        Port: 0,
+        Account: "",
+        Protocol: EncryptionOption.PlainFtp,
+        ResourceKey: "standalone",
+        SiteKey: "standalone",
+        ConnectionGeneration: 0,
+        WebDavBasePath: "",
+        S3Bucket: "");
+
+    private readonly BoundedSmartMetadataCache _backingCache;
+    private readonly BoundedSmartMetadataCache.ScopeIdentity _scope;
     private readonly ConcurrentDictionary<string, SemaphoreSlim> _dirLocks = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, byte> _ensuredDirs = new(StringComparer.Ordinal);
 
@@ -2189,10 +2201,28 @@ internal sealed class UploadBatchOptimizationContext
     private int _skippedCreateDirCalls;
     private int _preScannedDirCount;
 
+    /// <summary>
+    /// v2.4.8 (P2-01 / P2-02): 単一の BoundedSmartMetadataCache を共有バックエンドとして使用することで、
+    /// 新旧キャッシュ間の二重保持を解消し、単一巨大フォルダ拒否・最大件数上限・取得開始前トークン検証・
+    /// サブツリーおよびサイト全体無効化を一貫適用する。
+    /// </summary>
+    public UploadBatchOptimizationContext(
+        BoundedSmartMetadataCache? sharedSmartCache = null,
+        BoundedSmartMetadataCache.ScopeIdentity? sharedScope = null,
+        int maxDirectories = BoundedSmartMetadataCache.DefaultMaxDirectories,
+        int maxTotalEntries = BoundedSmartMetadataCache.DefaultMaxTotalEntries)
+    {
+        _backingCache = sharedSmartCache ?? new BoundedSmartMetadataCache(maxDirectories, maxTotalEntries);
+        _scope = sharedScope ?? StandaloneScope;
+    }
+
     public int CacheNotFoundHits => Volatile.Read(ref _cacheNotFoundHits);
     public int PreCreatedDirCount => Volatile.Read(ref _preCreatedDirCount);
     public int SkippedCreateDirCalls => Volatile.Read(ref _skippedCreateDirCalls);
     public int PreScannedDirCount => Volatile.Read(ref _preScannedDirCount);
+    public int CachedDirectoryCount => _backingCache.DirectoryCount;
+    public int CachedTotalEntries => _backingCache.TotalCachedEntries;
+    public long OversizedListingRejectionCount => _backingCache.OversizedListingRejectionCount;
 
     public bool IsDirectoryEnsured(string remoteDir)
     {
@@ -2209,13 +2239,14 @@ internal sealed class UploadBatchOptimizationContext
         if (createdByBatch)
         {
             Interlocked.Increment(ref _preCreatedDirCount);
-            _dirCache[norm] = new CachedParentDirSnapshot(
+            _backingCache.StoreDirectoryListing(
+                _scope,
                 norm,
-                DirectoryExists: true,
-                HasDotVisibility: true,
-                WasCreatedByBatch: true,
-                ExactEntries: new Dictionary<string, FtpListItem>(StringComparer.Ordinal),
-                CaseInsensitiveNames: new HashSet<string>(StringComparer.OrdinalIgnoreCase));
+                Array.Empty<FtpListItem>(),
+                hasDotVisibility: true,
+                fromStructuredListing: true,
+                wasCreatedByBatch: true,
+                directoryExists: true);
         }
     }
 
@@ -2225,63 +2256,122 @@ internal sealed class UploadBatchOptimizationContext
     {
         string norm = FtpTransferEngine.NormalizeRemotePath(remoteDir);
         _ensuredDirs.TryRemove(norm, out _);
-        _dirCache.TryRemove(norm, out _);
+        _backingCache.InvalidateDirectory(_scope, norm);
     }
 
-    public void StoreExistingDirectoryListing(string remoteDir, IReadOnlyList<FtpListItem> items, bool hasDotVisibility)
+    public void InvalidateSubtree(string remoteDir)
     {
         string norm = FtpTransferEngine.NormalizeRemotePath(remoteDir);
-        var exact = new Dictionary<string, FtpListItem>(StringComparer.Ordinal);
-        var ci = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var it in items)
+        if (norm == "/")
         {
-            if (it == null || string.IsNullOrEmpty(it.Name) || it.Name is "." or "..") continue;
-            if (!exact.ContainsKey(it.Name)) exact[it.Name] = it;
-            ci.Add(it.Name);
+            InvalidateAll();
+            return;
         }
-        _dirCache[norm] = new CachedParentDirSnapshot(norm, DirectoryExists: true, hasDotVisibility, WasCreatedByBatch: false, exact, ci);
-        _ensuredDirs[norm] = 1;
-        Interlocked.Increment(ref _preScannedDirCount);
+        string prefix = norm + "/";
+        foreach (string k in _ensuredDirs.Keys)
+        {
+            if (string.Equals(k, norm, StringComparison.Ordinal) || k.StartsWith(prefix, StringComparison.Ordinal))
+            {
+                _ensuredDirs.TryRemove(k, out _);
+            }
+        }
+        _backingCache.InvalidateSubtree(_scope, norm);
     }
 
-    public void StoreConfirmedAbsentDirectory(string remoteDir)
+    public void InvalidateAll()
+    {
+        _ensuredDirs.Clear();
+        _backingCache.InvalidateSite(_scope.SiteKey);
+    }
+
+    public BoundedSmartMetadataCache.CacheVersionToken CaptureStoreToken(string remoteDir)
+        => _backingCache.CaptureStoreToken(_scope, remoteDir);
+
+    public bool StoreExistingDirectoryListing(
+        string remoteDir,
+        IReadOnlyList<FtpListItem> items,
+        bool hasDotVisibility,
+        BoundedSmartMetadataCache.CacheVersionToken? expectedToken = null)
     {
         string norm = FtpTransferEngine.NormalizeRemotePath(remoteDir);
-        if (norm == "/") return;
-        _dirCache[norm] = new CachedParentDirSnapshot(
-            norm,
-            DirectoryExists: false,
-            HasDotVisibility: true,
-            WasCreatedByBatch: false,
-            ExactEntries: new Dictionary<string, FtpListItem>(StringComparer.Ordinal),
-            CaseInsensitiveNames: new HashSet<string>(StringComparer.OrdinalIgnoreCase));
-        Interlocked.Increment(ref _preScannedDirCount);
+        bool stored = expectedToken.HasValue
+            ? _backingCache.TryStoreDirectoryListingIfVersionMatches(
+                _scope, norm, expectedToken.Value, items, hasDotVisibility,
+                fromStructuredListing: hasDotVisibility, wasCreatedByBatch: false, directoryExists: true)
+            : _backingCache.StoreDirectoryListing(
+                _scope, norm, items, hasDotVisibility,
+                fromStructuredListing: hasDotVisibility, wasCreatedByBatch: false, directoryExists: true);
+        // 巨大フォルダ拒否時でもディレクトリ自身の存在は確保済みとして記録（O(1) メモリ）。
+        // ただしトークン不一致（取得中の変更・無効化）時は _ensuredDirs も更新しない。
+        if (stored || !expectedToken.HasValue || _backingCache.OversizedListingRejectionCount > 0)
+        {
+            if (stored)
+            {
+                _ensuredDirs[norm] = 1;
+                Interlocked.Increment(ref _preScannedDirCount);
+            }
+            else if (items != null && items.Count > BoundedSmartMetadataCache.DefaultMaxTotalEntries)
+            {
+                _ensuredDirs[norm] = 1;
+                Interlocked.Increment(ref _preScannedDirCount);
+            }
+        }
+        return stored;
+    }
+
+    public bool StoreConfirmedAbsentDirectory(
+        string remoteDir,
+        BoundedSmartMetadataCache.CacheVersionToken? expectedToken = null)
+    {
+        string norm = FtpTransferEngine.NormalizeRemotePath(remoteDir);
+        if (norm == "/") return false;
+        bool stored = expectedToken.HasValue
+            ? _backingCache.TryStoreDirectoryListingIfVersionMatches(
+                _scope, norm, expectedToken.Value, Array.Empty<FtpListItem>(),
+                hasDotVisibility: true, fromStructuredListing: true, wasCreatedByBatch: false, directoryExists: false)
+            : _backingCache.StoreDirectoryListing(
+                _scope, norm, Array.Empty<FtpListItem>(),
+                hasDotVisibility: true, fromStructuredListing: true, wasCreatedByBatch: false, directoryExists: false);
+        if (stored) Interlocked.Increment(ref _preScannedDirCount);
+        return stored;
     }
 
     public bool TryGetCachedDirectory(string remoteDir, out CachedParentDirSnapshot snapshot)
-        => _dirCache.TryGetValue(FtpTransferEngine.NormalizeRemotePath(remoteDir), out snapshot!);
+    {
+        if (_backingCache.TryGetDirectory(_scope, remoteDir, out var raw) && raw != null)
+        {
+            var exact = new Dictionary<string, FtpListItem>(raw.ExactEntries.Count, StringComparer.Ordinal);
+            foreach (var kv in raw.ExactEntries)
+            {
+                exact[kv.Key] = new FtpListItem
+                {
+                    Name = kv.Value.Name,
+                    Type = kv.Value.Type,
+                    Size = kv.Value.Size,
+                    Modified = kv.Value.ModifiedUtc
+                };
+            }
+            snapshot = new CachedParentDirSnapshot(
+                raw.DirectoryPath,
+                raw.DirectoryExists,
+                raw.HasDotVisibility,
+                raw.WasCreatedByBatch,
+                exact,
+                new HashSet<string>(raw.CaseInsensitiveNames, StringComparer.OrdinalIgnoreCase));
+            return true;
+        }
+        snapshot = null!;
+        return false;
+    }
 
     public bool TryGetGuaranteedNotFoundFromCache(string remotePath, bool isManagedInternalTempFile)
     {
-        if (string.IsNullOrWhiteSpace(remotePath)) return false;
-        string norm = FtpTransferEngine.NormalizeRemotePath(remotePath);
-        if (norm == "/") return false;
-        int slash = norm.LastIndexOf('/');
-        string parentDir = slash > 0 ? norm[..slash] : "/";
-        string leaf = norm[(slash + 1)..];
-        if (string.IsNullOrEmpty(leaf)) return false;
-
-        if (!_dirCache.TryGetValue(parentDir, out var snap)) return false;
-        if (!snap.DirectoryExists || snap.WasCreatedByBatch)
+        if (_backingCache.TryLookupFile(_scope, remotePath, isManagedInternalTempFile, out _, out bool confirmedNotFound, out _) && confirmedNotFound)
         {
             Interlocked.Increment(ref _cacheNotFoundHits);
             return true;
         }
-        if (snap.ExactEntries.ContainsKey(leaf) || snap.CaseInsensitiveNames.Contains(leaf)) return false;
-        if (!isManagedInternalTempFile && leaf.StartsWith('.') && !snap.HasDotVisibility) return false;
-
-        Interlocked.Increment(ref _cacheNotFoundHits);
-        return true;
+        return false;
     }
 
     public static List<string> ExtractOrderedUniqueParentDirectories(IEnumerable<TransferJob> uploadJobs)
@@ -2334,14 +2424,14 @@ internal sealed class UploadBatchOptimizationContext
         {
             ct.ThrowIfCancellationRequested();
             string norm = FtpTransferEngine.NormalizeRemotePath(dir);
-            if (_dirCache.ContainsKey(norm)) continue;
+            if (_backingCache.TryGetDirectory(_scope, norm, out _)) continue;
 
             if (norm != "/")
             {
                 int slash = norm.LastIndexOf('/');
                 string grandParent = slash > 0 ? norm[..slash] : "/";
                 string dirLeaf = norm[(slash + 1)..];
-                if (_dirCache.TryGetValue(grandParent, out var gpSnap))
+                if (_backingCache.TryGetDirectory(_scope, grandParent, out var gpSnap) && gpSnap != null)
                 {
                     if (!gpSnap.DirectoryExists)
                     {
@@ -2367,12 +2457,13 @@ internal sealed class UploadBatchOptimizationContext
             await sem.WaitAsync(ct);
             try
             {
-                if (_dirCache.ContainsKey(norm)) continue;
-                object? preProbeToken = onBeforeDirectoryProbe?.Invoke(norm);
+                if (_backingCache.TryGetDirectory(_scope, norm, out _)) continue;
+                var ownPreTok = CaptureStoreToken(norm);
+                object? extPreTok = onBeforeDirectoryProbe?.Invoke(norm);
                 var (exists, confirmedAbsent, items, hasDotVisibility) = await probeDirectoryAsync(norm, ct);
-                if (exists) StoreExistingDirectoryListing(norm, items, hasDotVisibility);
-                else if (confirmedAbsent) StoreConfirmedAbsentDirectory(norm);
-                onDirectoryProbed?.Invoke(norm, preProbeToken, exists, confirmedAbsent, items, hasDotVisibility);
+                if (exists) StoreExistingDirectoryListing(norm, items, hasDotVisibility, expectedToken: ownPreTok);
+                else if (confirmedAbsent) StoreConfirmedAbsentDirectory(norm, expectedToken: ownPreTok);
+                onDirectoryProbed?.Invoke(norm, extPreTok, exists, confirmedAbsent, items, hasDotVisibility);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
             catch { }
@@ -2380,12 +2471,6 @@ internal sealed class UploadBatchOptimizationContext
         }
     }
 
-    /// <summary>
-    /// v1.7.0: 親フォルダ事前確認（PreScan）の深さ階層別・安全並列化エンジン。
-    /// ・浅い階層から順に処理するため、親フォルダが NotFound と確定した配下の全サブフォルダは
-    ///   サーバーへ一切問い合わせず即時スキップできる（81 フォルダ直列 31.2s -> 最大 4 並列で大幅短縮）。
-    /// ・同一階層内の独立フォルダ群のみを並列スキャンし、クライアント接続の安全性と排他キャッシュ整合性を完全維持する。
-    /// </summary>
     public async Task PreScanParentDirectoriesParallelByDepthCoreAsync(
         IReadOnlyList<string> orderedDirs,
         int maxParallelism,
@@ -2414,13 +2499,13 @@ internal sealed class UploadBatchOptimizationContext
             var toProbe = new List<string>();
             foreach (string norm in group)
             {
-                if (_dirCache.ContainsKey(norm)) continue;
+                if (_backingCache.TryGetDirectory(_scope, norm, out _)) continue;
                 if (norm != "/")
                 {
                     int slash = norm.LastIndexOf('/');
                     string grandParent = slash > 0 ? norm[..slash] : "/";
                     string dirLeaf = norm[(slash + 1)..];
-                    if (_dirCache.TryGetValue(grandParent, out var gpSnap))
+                    if (_backingCache.TryGetDirectory(_scope, grandParent, out var gpSnap) && gpSnap != null)
                     {
                         if (!gpSnap.DirectoryExists)
                         {
@@ -2453,11 +2538,12 @@ internal sealed class UploadBatchOptimizationContext
                     ct.ThrowIfCancellationRequested();
                     try
                     {
-                        object? preProbeToken = onBeforeDirectoryProbe?.Invoke(norm);
+                        var ownPreTok = CaptureStoreToken(norm);
+                        object? extPreTok = onBeforeDirectoryProbe?.Invoke(norm);
                         var (exists, confirmedAbsent, items, hasDotVisibility) = await probeDirectoryByWorkerAsync(0, norm, ct);
-                        if (exists) StoreExistingDirectoryListing(norm, items, hasDotVisibility);
-                        else if (confirmedAbsent) StoreConfirmedAbsentDirectory(norm);
-                        onDirectoryProbed?.Invoke(norm, preProbeToken, exists, confirmedAbsent, items, hasDotVisibility);
+                        if (exists) StoreExistingDirectoryListing(norm, items, hasDotVisibility, expectedToken: ownPreTok);
+                        else if (confirmedAbsent) StoreConfirmedAbsentDirectory(norm, expectedToken: ownPreTok);
+                        onDirectoryProbed?.Invoke(norm, extPreTok, exists, confirmedAbsent, items, hasDotVisibility);
                     }
                     catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
                     catch { }
@@ -2479,12 +2565,13 @@ internal sealed class UploadBatchOptimizationContext
                         await sem.WaitAsync(ct);
                         try
                         {
-                            if (_dirCache.ContainsKey(norm)) continue;
-                            object? preProbeToken = onBeforeDirectoryProbe?.Invoke(norm);
+                            if (_backingCache.TryGetDirectory(_scope, norm, out _)) continue;
+                            var ownPreTok = CaptureStoreToken(norm);
+                            object? extPreTok = onBeforeDirectoryProbe?.Invoke(norm);
                             var (exists, confirmedAbsent, items, hasDotVisibility) = await probeDirectoryByWorkerAsync(capturedWorkerId, norm, ct);
-                            if (exists) StoreExistingDirectoryListing(norm, items, hasDotVisibility);
-                            else if (confirmedAbsent) StoreConfirmedAbsentDirectory(norm);
-                            onDirectoryProbed?.Invoke(norm, preProbeToken, exists, confirmedAbsent, items, hasDotVisibility);
+                            if (exists) StoreExistingDirectoryListing(norm, items, hasDotVisibility, expectedToken: ownPreTok);
+                            else if (confirmedAbsent) StoreConfirmedAbsentDirectory(norm, expectedToken: ownPreTok);
+                            onDirectoryProbed?.Invoke(norm, extPreTok, exists, confirmedAbsent, items, hasDotVisibility);
                         }
                         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
                         catch { }
@@ -2508,7 +2595,7 @@ internal sealed class UploadBatchOptimizationContext
             string norm = FtpTransferEngine.NormalizeRemotePath(dir);
             if (norm == "/" || IsDirectoryEnsured(norm)) continue;
 
-            if (_dirCache.TryGetValue(norm, out var snap) && !snap.DirectoryExists)
+            if (_backingCache.TryGetDirectory(_scope, norm, out var snap) && snap != null && !snap.DirectoryExists)
             {
                 try
                 {
@@ -2523,10 +2610,6 @@ internal sealed class UploadBatchOptimizationContext
         return created;
     }
 
-    /// <summary>
-    /// v2.0.0: 未作成フォルダを階層深さ（スラッシュ数）ごとにグルーピングし、親階層を完全に作成してから
-    /// 同一階層の兄弟フォルダを既存接続（最大 workerCount 並列）で並列作成する。
-    /// </summary>
     public async Task<int> PreCreateMissingDirectoriesParallelByDepthCoreAsync(
         IReadOnlyList<string> orderedNonRootDirs,
         int workerCount,
@@ -2548,7 +2631,7 @@ internal sealed class UploadBatchOptimizationContext
         {
             string norm = FtpTransferEngine.NormalizeRemotePath(raw);
             if (norm == "/" || IsDirectoryEnsured(norm)) continue;
-            if (!(_dirCache.TryGetValue(norm, out var snap) && !snap.DirectoryExists)) continue;
+            if (!(_backingCache.TryGetDirectory(_scope, norm, out var snap) && snap != null && !snap.DirectoryExists)) continue;
             int depth = norm.Count(c => c == '/');
             if (!byDepth.TryGetValue(depth, out var list))
             {

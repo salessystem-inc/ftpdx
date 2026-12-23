@@ -6995,26 +6995,41 @@ internal sealed class S3RemoteStorageClient : IRemoteStorageClient
         bool parentDirGuaranteedAccessible,
         CancellationToken ct)
     {
+        var (bucket, key) = SplitVirtualPath(remotePath, _configuredBucket);
+        if (string.IsNullOrEmpty(bucket) || string.IsNullOrEmpty(key))
+            return new RemoteFileMetadataProbe(RemoteFileExistence.DirectoryConflict, -1L, RemoteMetadataProbeStatus.Unknown, DateTime.MinValue, RemoteMetadataProbeStatus.Unknown, FromSingleAtomicCommand: true);
+
+        bool headExists;
+        long headSize;
+        DateTime headModUtc;
         var sw = (_onS3WireCommandDetail != null || _onS3WireCommandObservation != null) ? Stopwatch.StartNew() : null;
         try
         {
-            var (bucket, key) = SplitVirtualPath(remotePath, _configuredBucket);
-            if (string.IsNullOrEmpty(bucket) || string.IsNullOrEmpty(key))
-                return new RemoteFileMetadataProbe(RemoteFileExistence.DirectoryConflict, -1L, RemoteMetadataProbeStatus.Unknown, DateTime.MinValue, RemoteMetadataProbeStatus.Unknown, FromSingleAtomicCommand: true);
+            (headExists, headSize, headModUtc) = await HeadObjectAsync(bucket, key, ct).ConfigureAwait(false);
+            if (sw != null) { sw.Stop(); EmitNonFtpProbeObservation("S3_HEAD", headExists ? 200 : 404, sw.Elapsed); }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch
+        {
+            if (sw != null) { sw.Stop(); EmitNonFtpProbeObservation("S3_HEAD", 500, sw.Elapsed, isSyntheticCode: true); }
+            return new RemoteFileMetadataProbe(RemoteFileExistence.Unknown, -1L, RemoteMetadataProbeStatus.Unknown, DateTime.MinValue, RemoteMetadataProbeStatus.Unknown, FromSingleAtomicCommand: false);
+        }
 
-            var (exists, size, modUtc) = await HeadObjectAsync(bucket, key, ct).ConfigureAwait(false);
-            if (sw != null) { sw.Stop(); EmitNonFtpProbeObservation("S3_HEAD", exists ? 200 : 404, sw.Elapsed); }
-            if (exists)
-            {
-                return new RemoteFileMetadataProbe(
-                    RemoteFileExistence.Exists,
-                    size,
-                    size >= 0 ? RemoteMetadataProbeStatus.Succeeded : RemoteMetadataProbeStatus.Unknown,
-                    modUtc,
-                    modUtc > DateTime.MinValue ? RemoteMetadataProbeStatus.Succeeded : RemoteMetadataProbeStatus.Unknown,
-                    FromSingleAtomicCommand: true);
-            }
-            var listSw = (_onS3WireCommandDetail != null || _onS3WireCommandObservation != null) ? Stopwatch.StartNew() : null;
+        if (headExists)
+        {
+            return new RemoteFileMetadataProbe(
+                RemoteFileExistence.Exists,
+                headSize,
+                headSize >= 0 ? RemoteMetadataProbeStatus.Succeeded : RemoteMetadataProbeStatus.Unknown,
+                headModUtc,
+                headModUtc > DateTime.MinValue ? RemoteMetadataProbeStatus.Succeeded : RemoteMetadataProbeStatus.Unknown,
+                FromSingleAtomicCommand: true);
+        }
+
+        // v2.4.8 (P2-04): Prefix 検索の例外は S3_LIST_PREFIX 失敗として独立計上し、S3_HEAD を絶対に二重計上しない
+        var listSw = (_onS3WireCommandDetail != null || _onS3WireCommandObservation != null) ? Stopwatch.StartNew() : null;
+        try
+        {
             bool hasPrefix = await PrefixHasAnyObjectAsync(bucket, key, ct).ConfigureAwait(false);
             if (listSw != null) { listSw.Stop(); EmitNonFtpProbeObservation("S3_LIST_PREFIX", 200, listSw.Elapsed, isSyntheticCode: true); }
             if (hasPrefix)
@@ -7026,7 +7041,7 @@ internal sealed class S3RemoteStorageClient : IRemoteStorageClient
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch
         {
-            if (sw != null) { sw.Stop(); EmitNonFtpProbeObservation("S3_HEAD", 500, sw.Elapsed, isSyntheticCode: true); }
+            if (listSw != null) { listSw.Stop(); EmitNonFtpProbeObservation("S3_LIST_PREFIX", 500, listSw.Elapsed, isSyntheticCode: true); }
             return new RemoteFileMetadataProbe(RemoteFileExistence.Unknown, -1L, RemoteMetadataProbeStatus.Unknown, DateTime.MinValue, RemoteMetadataProbeStatus.Unknown, FromSingleAtomicCommand: false);
         }
     }

@@ -1,3 +1,13 @@
+## [2.4.8] - 2026-12-23
+
+### Auto-Command 2.0 最終安定化 ― 新旧キャッシュ統合・ストリーミング計測・長時間 WAN ベンチマーク対応（v2.4.7 レビュー P2 全5件対応・Schema 13 / マニフェスト Schema 3 維持）
+- **P2-01（旧 PreScan キャッシュと新 Smart Cache の統合・上限厳守）**: `UploadBatchOptimizationContext` の内部バックエンドを `BoundedSmartMetadataCache` へ統一し、メタデータの二重保持を撤廃。単一 100,000 件超の巨大フォルダ一覧は新旧双方で格納拒否し、個別ライブ検証へ安全フォールバック。
+- **P2-02（サイト全体・サブツリー・Single-Flight の無効化統一）**: `UploadBatchOptimizationContext.InvalidateAll()` / `InvalidateSubtree()`、`BoundedSmartMetadataCache.InvalidateSubtree()`、およびアクティブ `AutoCommand2SessionContext` 追跡を追加。PreScan 開始前から旧キャッシュを追跡＋取得開始前トークン検証を適用し、サイト全体無効化・ディレクトリ削除／改名時の子階層無効化・Single-Flight 鮮度失効を完全統一。
+- **P2-03（PreScan 実行前の観測ディレクトリ規模統計活用）**: 有界容量（1,024 件）・TTL 15 分の `SiteDirectoryScaleCache` を追加し、巨大フォルダ格納拒否時も含めて観測件数と一覧取得時間を記録。次回 PreScan 実行前に大規模疎フォルダの一覧取得を回避し、`scale:unknown`・既知規模・実行戦略／推奨戦略を明確区別。
+- **P2-04（O(コマンド種別) ストリーミング通信計測・S3 Prefix 失敗の独立計上）**: PreScan / Backup のイベント蓄積 `ConcurrentQueue` を廃止し、`StreamingWireTelemetryAggregator` による発生時点の定数メモリ集計へ置換。S3 の `HEAD` 404 後に `PrefixHasAnyObjectAsync()` が例外を送出した場合も `S3_HEAD` を二重計上せず `S3_LIST_PREFIX:syn_500` として正確に記録。
+- **P2-05（大量ファイルベンチマークの 120 秒制限解消・逐次保存・`N/A` 整合表記）**: `StartMiniLoopbackFtpServer` に設定可能タイムアウト（本格ベンチマーク時は自動算出または `FTPDX_BENCH_TIMEOUT_SECONDS` 指定）を導入。各試行完了ごとに CSV / JSON を逐次保存して途中終了時の結果消失を防止し、バックアップ対象なし条件（`NewUpload` / Backup OFF）は `N/A` / `null` として記録、`MeasuredNoopResponseMs`・`PeakWorkingSetMiB`・`RunStatus` を追加。
+- **回帰テスト追加（`AutoCommand2Tests.cs` 計 20 `[Fact]`）**: 実 PreScan 経路の 100,005 件単一フォルダ上限テスト、サイト全体＆サブツリー＆PreScan 取得中＆Single-Flight 無効化テスト、`SiteDirectoryScaleCache` 事前判定＆TTL＆上限テスト、`StreamingWireTelemetryAggregator` 定数メモリ＆実 HTTP モックによる S3 `HEAD` 404＋Prefix 500 分離テストの 4 件を追加。
+
 ## [2.4.7] - 2026-12-23
 
 ### テストビルド修正（CS1061 `TransferPerformanceReport.PhaseWallDurations` プロパティ名修正）

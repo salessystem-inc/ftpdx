@@ -3,10 +3,11 @@ set -euo pipefail
 ITERATIONS=5
 FILES=534
 WORKERS=8
-RTTS="0,1,10,30,50,100,200"
+RTTS="0,50,100"
 MODES="OverwriteUpload,NewUpload,NewDownload,OverwriteDownload"
 BACKUP="0,1"
-OUTPUT_DIR="./benchmark_results_v247"
+TIMEOUT_SECONDS=0
+OUTPUT_DIR="./benchmark_results_v248"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -16,6 +17,7 @@ while [[ $# -gt 0 ]]; do
     --rtts) RTTS="$2"; shift 2 ;;
     --modes) MODES="$2"; shift 2 ;;
     --backup) BACKUP="$2"; shift 2 ;;
+    --timeout-seconds) TIMEOUT_SECONDS="$2"; shift 2 ;;
     --output-dir) OUTPUT_DIR="$2"; shift 2 ;;
     *) shift ;;
   esac
@@ -31,14 +33,19 @@ export FTPDX_BENCH_ITERATIONS="$ITERATIONS"
 export FTPDX_BENCH_WORKERS="$WORKERS"
 export FTPDX_BENCH_MODES="$MODES"
 export FTPDX_BENCH_BACKUP="$BACKUP"
+if [[ "$TIMEOUT_SECONDS" -gt 0 ]]; then
+  export FTPDX_BENCH_TIMEOUT_SECONDS="$TIMEOUT_SECONDS"
+else
+  unset FTPDX_BENCH_TIMEOUT_SECONDS || true
+fi
 export FTPDX_BENCH_OUTDIR="$ABS_OUT"
 
-echo "=== FTPDX v2.4.7 Auto-Command 2.0 Loopback WAN Benchmark ==="
-echo "Files: $FILES | Iterations: $ITERATIONS | Workers: $WORKERS | Modes: $MODES | Backup: $BACKUP | Delays: $RTTS ms"
+echo "=== FTPDX v2.4.8 Auto-Command 2.0 Loopback WAN Benchmark ==="
+echo "Files: $FILES | Iterations: $ITERATIONS | Workers: $WORKERS | Modes: $MODES | Backup: $BACKUP | Delays: $RTTS ms | Timeout: ${TIMEOUT_SECONDS}s (0=auto-scaled)"
 
 dotnet test tests/FTPDX.Core.Tests/FTPDX.Core.Tests.csproj -c Release \
   --filter "FullyQualifiedName~V241_P2_06_WanBenchmarkEngine_MeasuresActualTransferTimeRttCommandsAndExportsCsvJson" \
   --logger "console;verbosity=normal"
 
-echo "Raw CSV : $ABS_OUT/ftpdx_v247_wan_benchmark.csv"
-echo "Raw JSON: $ABS_OUT/ftpdx_v247_wan_benchmark.json"
+echo "Raw CSV : $ABS_OUT/ftpdx_v248_wan_benchmark.csv"
+echo "Raw JSON: $ABS_OUT/ftpdx_v248_wan_benchmark.json"

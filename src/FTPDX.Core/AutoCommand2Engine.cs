@@ -761,21 +761,64 @@ public sealed class BoundedSmartMetadataCache
         InvalidateDirectory(scope, parent);
     }
 
-    public void InvalidateDirectoryAnyGeneration(string siteKey, string directoryPath)
+    private static bool IsSameOrChildDirectory(string candidateDir, string targetDir)
+    {
+        if (targetDir == "/") return true;
+        if (string.Equals(candidateDir, targetDir, StringComparison.Ordinal)) return true;
+        return candidateDir.StartsWith(targetDir + "/", StringComparison.Ordinal);
+    }
+
+    public void InvalidateSubtree(ScopeIdentity scope, string directoryPath)
+    {
+        string normDir = FtpTransferEngine.NormalizeRemotePath(directoryPath);
+        if (normDir == "/")
+        {
+            InvalidateSite(scope.SiteKey);
+            return;
+        }
+        lock (_sync)
+        {
+            var key = (scope, normDir);
+            BumpMutationVersionLocked(key);
+            var matched = _map.Keys
+                .Where(k => Equals(k.Scope, scope) && IsSameOrChildDirectory(k.DirectoryPath, normDir))
+                .ToList();
+            // 取得中の子階層に対する進行中プローブも確実に失効させるため _clearEpoch を進める
+            _clearEpoch++;
+            foreach (var k in matched)
+            {
+                BumpMutationVersionLocked(k);
+                if (_map.Remove(k, out var node))
+                {
+                    _currentTotalEntries -= node.Value.EntryWeight;
+                    _lru.Remove(node);
+                    Interlocked.Increment(ref _invalidations);
+                }
+            }
+        }
+    }
+
+    public void InvalidateDirectoryAnyGeneration(string siteKey, string directoryPath, bool includeSubtree = false)
     {
         if (string.IsNullOrWhiteSpace(siteKey)) return;
         string normDir = FtpTransferEngine.NormalizeRemotePath(directoryPath);
+        if (includeSubtree && normDir == "/")
+        {
+            InvalidateSite(siteKey);
+            return;
+        }
         lock (_sync)
         {
             var matched = _map.Keys
                 .Where(k => string.Equals(k.Scope.SiteKey, siteKey, StringComparison.Ordinal) &&
-                            string.Equals(k.DirectoryPath, normDir, StringComparison.Ordinal))
+                            (includeSubtree
+                                ? IsSameOrChildDirectory(k.DirectoryPath, normDir)
+                                : string.Equals(k.DirectoryPath, normDir, StringComparison.Ordinal)))
                 .ToList();
-            // 該当キーがまだ _map に無い（取得中）場合でも _clearEpoch を進めて旧世代の復活を遮断する
-            if (matched.Count == 0)
+            // 進行中の取得・未格納キーにも確実に無効化を効かせるため、サブツリー無効化または未格納時は _clearEpoch を進める
+            if (includeSubtree || matched.Count == 0)
             {
                 _clearEpoch++;
-                return;
             }
             foreach (var k in matched)
             {
@@ -885,6 +928,230 @@ public sealed record AdaptiveCommandDecision(
         StrategySummary: "Disabled (v2.3 legacy command path)");
 }
 
+/// <summary>
+/// v2.4.8 (P2-03): 接続先・ディレクトリ単位の軽量な観測規模統計キャッシュ（上限 1,024 件・TTL 15 分）。
+/// キャッシュ上限超過により格納拒否された巨大フォルダの観測件数も保持し、次回 PreScan 実行前の判断へ活用する。
+/// </summary>
+public sealed class SiteDirectoryScaleCache
+{
+    public const int DefaultMaxEntries = 1024;
+    public static readonly TimeSpan DefaultTtl = TimeSpan.FromMinutes(15);
+
+    public readonly record struct DirectoryScaleObservation(
+        int EntryCount,
+        double ListingDurationMs,
+        bool WasOversized,
+        DateTime ObservedAtUtc);
+
+    private readonly object _sync = new();
+    private readonly int _maxEntries;
+    private readonly TimeSpan _ttl;
+    private readonly Func<DateTime> _utcNow;
+    private readonly Dictionary<(string SiteKey, string DirectoryPath), LinkedListNode<((string SiteKey, string DirectoryPath) Key, DirectoryScaleObservation Obs)>> _map = new();
+    private readonly LinkedList<((string SiteKey, string DirectoryPath) Key, DirectoryScaleObservation Obs)> _lru = new();
+
+    public SiteDirectoryScaleCache(int maxEntries = DefaultMaxEntries, TimeSpan? ttl = null, Func<DateTime>? utcNow = null)
+    {
+        _maxEntries = Math.Max(16, maxEntries);
+        _ttl = ttl ?? DefaultTtl;
+        _utcNow = utcNow ?? (() => DateTime.UtcNow);
+    }
+
+    public int EntryCount { get { lock (_sync) return _map.Count; } }
+
+    public void RecordDirectoryObservation(string siteKey, string directoryPath, int entryCount, double listingDurationMs, bool wasOversized = false)
+    {
+        if (string.IsNullOrWhiteSpace(siteKey)) return;
+        string normDir = FtpTransferEngine.NormalizeRemotePath(directoryPath);
+        var key = (siteKey, normDir);
+        var obs = new DirectoryScaleObservation(Math.Max(0, entryCount), Math.Max(0.0, listingDurationMs), wasOversized, _utcNow());
+        lock (_sync)
+        {
+            if (_map.TryGetValue(key, out var existing))
+            {
+                existing.Value = (key, obs);
+                _lru.Remove(existing);
+                _lru.AddFirst(existing);
+            }
+            else
+            {
+                var node = new LinkedListNode<((string SiteKey, string DirectoryPath) Key, DirectoryScaleObservation Obs)>((key, obs));
+                _map[key] = node;
+                _lru.AddFirst(node);
+                while (_map.Count > _maxEntries && _lru.Last != null)
+                {
+                    var tail = _lru.Last;
+                    _lru.RemoveLast();
+                    _map.Remove(tail.Value.Key);
+                }
+            }
+        }
+    }
+
+    public bool TryEstimateKnownDirectoryScale(
+        string siteKey,
+        IEnumerable<string> targetDirectories,
+        out int avgObservedEntries,
+        out int maxObservedEntries,
+        out double? avgListingDurationMs,
+        out bool anyPreviouslyOversized)
+    {
+        avgObservedEntries = 0;
+        maxObservedEntries = 0;
+        avgListingDurationMs = null;
+        anyPreviouslyOversized = false;
+        if (string.IsNullOrWhiteSpace(siteKey) || targetDirectories == null) return false;
+
+        DateTime now = _utcNow();
+        long totalEntries = 0;
+        double totalMs = 0.0;
+        int matched = 0;
+        lock (_sync)
+        {
+            foreach (string rawDir in targetDirectories)
+            {
+                string normDir = FtpTransferEngine.NormalizeRemotePath(rawDir);
+                var key = (siteKey, normDir);
+                if (!_map.TryGetValue(key, out var node)) continue;
+                if (now - node.Value.Obs.ObservedAtUtc > _ttl)
+                {
+                    _lru.Remove(node);
+                    _map.Remove(key);
+                    continue;
+                }
+                _lru.Remove(node);
+                _lru.AddFirst(node);
+                var obs = node.Value.Obs;
+                totalEntries += obs.EntryCount;
+                if (obs.EntryCount > maxObservedEntries) maxObservedEntries = obs.EntryCount;
+                totalMs += obs.ListingDurationMs;
+                if (obs.WasOversized) anyPreviouslyOversized = true;
+                matched++;
+            }
+        }
+
+        if (matched == 0) return false;
+        avgObservedEntries = (int)Math.Min(int.MaxValue, totalEntries / matched);
+        avgListingDurationMs = totalMs / matched;
+        return true;
+    }
+
+    public void InvalidateSite(string siteKey)
+    {
+        if (string.IsNullOrWhiteSpace(siteKey)) return;
+        lock (_sync)
+        {
+            var keys = _map.Keys.Where(k => string.Equals(k.SiteKey, siteKey, StringComparison.Ordinal)).ToList();
+            foreach (var k in keys)
+            {
+                if (_map.Remove(k, out var node)) _lru.Remove(node);
+            }
+        }
+    }
+
+    public void ClearAll()
+    {
+        lock (_sync)
+        {
+            _map.Clear();
+            _lru.Clear();
+        }
+    }
+}
+
+/// <summary>
+/// v2.4.8 (P2-04): PreScan / Backup / Transfer の全フェーズを通じて、イベントを配列へ蓄積せず
+/// O(コマンド種別数) の定数メモリでストリーミング集計する軽量ワイヤテレメトリ集計器。
+/// </summary>
+public sealed class StreamingWireTelemetryAggregator
+{
+    // [0]=sentCount, [1]=replyCount, [2]=finalReplyCount, [3]=initialTicks, [4]=totalTicks, [5]=ok, [6]=4xx, [7]=5xx, [8]=hasSynthetic
+    private readonly ConcurrentDictionary<string, long[]> _wireCmdStats = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, int> _phaseWireSentCounts = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, int> _wire5xxBreakdown = new(StringComparer.OrdinalIgnoreCase);
+
+    public void Record(WireCommandObservation obs)
+    {
+        if (string.IsNullOrWhiteSpace(obs.CommandVerb)) return;
+        string verb = obs.CommandVerb.Trim().ToUpperInvariant();
+        long[] bucket = _wireCmdStats.GetOrAdd(verb, _ => new long[9]);
+        if (obs.IsSyntheticStatusCode) Interlocked.Exchange(ref bucket[8], 1);
+        if (obs.IsCommandSent)
+        {
+            Interlocked.Increment(ref bucket[0]);
+            string phase = string.IsNullOrWhiteSpace(obs.Phase) ? "Transfer" : obs.Phase;
+            _phaseWireSentCounts.AddOrUpdate(phase, 1, (_, prev) => prev + 1);
+            return;
+        }
+        Interlocked.Increment(ref bucket[1]);
+        if (obs.IsFinalReply)
+        {
+            Interlocked.Increment(ref bucket[2]);
+            if (obs.InitialReplyWait > TimeSpan.Zero) Interlocked.Add(ref bucket[3], obs.InitialReplyWait.Ticks);
+            if (obs.TotalCompletionWait > TimeSpan.Zero) Interlocked.Add(ref bucket[4], obs.TotalCompletionWait.Ticks);
+            if (obs.ReplyCode is >= 400 and < 500)
+            {
+                Interlocked.Increment(ref bucket[6]);
+            }
+            else if (obs.ReplyCode is >= 500 and < 600)
+            {
+                Interlocked.Increment(ref bucket[7]);
+                string tag = obs.IsSyntheticStatusCode ? $"{verb}:syn_{obs.ReplyCode}" : $"{verb}:{obs.ReplyCode}";
+                _wire5xxBreakdown.AddOrUpdate(tag, 1, (_, prev) => prev + 1);
+            }
+            else if (obs.ReplyCode > 0)
+            {
+                Interlocked.Increment(ref bucket[5]);
+            }
+        }
+    }
+
+    public (Dictionary<string, AutoCommand2WireCommandStat> Breakdown,
+            Dictionary<string, int> Err5xx,
+            Dictionary<string, int> PhaseSentCounts,
+            int TotalReplies,
+            int TotalFinalReplies) BuildSnapshot()
+    {
+        var cmdMap = new Dictionary<string, AutoCommand2WireCommandStat>(StringComparer.OrdinalIgnoreCase);
+        int totalReplies = 0;
+        int totalFinalReplies = 0;
+        foreach (var kv in _wireCmdStats)
+        {
+            long sent = Interlocked.Read(ref kv.Value[0]);
+            long replies = Interlocked.Read(ref kv.Value[1]);
+            long finals = Interlocked.Read(ref kv.Value[2]);
+            if (sent <= 0 && replies <= 0) continue;
+            long initTicks = Math.Max(0, Interlocked.Read(ref kv.Value[3]));
+            long compTicks = Math.Max(0, Interlocked.Read(ref kv.Value[4]));
+            long ok = Interlocked.Read(ref kv.Value[5]);
+            long r4 = Interlocked.Read(ref kv.Value[6]);
+            long r5 = Interlocked.Read(ref kv.Value[7]);
+            bool hasSyn = Interlocked.Read(ref kv.Value[8]) != 0;
+            int repInt = (int)Math.Min(int.MaxValue, replies);
+            int finInt = (int)Math.Min(int.MaxValue, finals);
+            totalReplies += repInt;
+            totalFinalReplies += finInt;
+            cmdMap[kv.Key] = new AutoCommand2WireCommandStat(
+                kv.Key,
+                (int)Math.Min(int.MaxValue, sent),
+                repInt,
+                finInt,
+                TimeSpan.FromTicks(initTicks),
+                TimeSpan.FromTicks(compTicks),
+                (int)Math.Min(int.MaxValue, ok),
+                (int)Math.Min(int.MaxValue, r4),
+                (int)Math.Min(int.MaxValue, r5),
+                ContainsSyntheticStatusCodes: hasSyn);
+        }
+        return (
+            cmdMap,
+            new Dictionary<string, int>(_wire5xxBreakdown, StringComparer.OrdinalIgnoreCase),
+            new Dictionary<string, int>(_phaseWireSentCounts, StringComparer.Ordinal),
+            totalReplies,
+            totalFinalReplies);
+    }
+}
+
 public static class AdaptiveCommandPolicy
 {
     public static AdaptiveCommandDecision Evaluate(
@@ -895,7 +1162,10 @@ public static class AdaptiveCommandPolicy
         double? measuredRttMs,
         bool serverSupportsStructuredListing,
         double recentFailureRate = 0.0,
-        int estimatedAverageDirectorySize = 0)
+        int estimatedAverageDirectorySize = 0,
+        bool directoryScaleKnown = false,
+        double? observedListingCostMs = null,
+        bool anyPreviouslyOversizedDirectory = false)
     {
         if (!enabled) return AdaptiveCommandDecision.Disabled;
 
@@ -904,7 +1174,10 @@ public static class AdaptiveCommandPolicy
         bool hasMeasuredRtt = measuredRttMs.HasValue && measuredRttMs.Value >= 0.0;
         double rtt = hasMeasuredRtt ? measuredRttMs!.Value : 20.0;
         bool highLatency = rtt >= 25.0;
-        bool veryLargeSparseDir = estimatedAverageDirectorySize >= 5000 && filesPerDir < 4.0;
+        bool effectiveScaleKnown = directoryScaleKnown || estimatedAverageDirectorySize > 0 || anyPreviouslyOversizedDirectory;
+        bool veryLargeSparseDir = (anyPreviouslyOversizedDirectory && filesPerDir < 16.0) ||
+                                  (estimatedAverageDirectorySize >= 5000 && filesPerDir < 4.0) ||
+                                  (observedListingCostMs.HasValue && observedListingCostMs.Value >= 1500.0 && filesPerDir < 4.0);
         bool unstableServer = recentFailureRate >= 0.25;
 
         bool preferPreScan = !protocol.IsS3() &&
@@ -915,11 +1188,14 @@ public static class AdaptiveCommandPolicy
 
         string listKind = serverSupportsStructuredListing ? "Structured" : "BasicList";
         string rttTag = hasMeasuredRtt ? $"rtt:{rtt:0.0}ms" : "rtt:unmeasured";
+        string scaleTag = effectiveScaleKnown
+            ? (anyPreviouslyOversizedDirectory ? "scale:oversized" : $"scale:avg{estimatedAverageDirectorySize}")
+            : "scale:unknown";
         string summary = preferPreScan
             ? (highLatency
-                ? $"HighLatency-BatchListing({listKind},{rttTag})+SingleFlight+AtomicPreSwap"
-                : $"BatchListing({listKind},{rttTag})+SingleFlight+AtomicPreSwap")
-            : $"TargetedProbe({listKind},{rttTag})+SingleFlight+AtomicPreSwap";
+                ? $"HighLatency-BatchListing({listKind},{rttTag},{scaleTag})+SingleFlight+AtomicPreSwap"
+                : $"BatchListing({listKind},{rttTag},{scaleTag})+SingleFlight+AtomicPreSwap")
+            : $"TargetedProbe({listKind},{rttTag},{scaleTag})+SingleFlight+AtomicPreSwap";
 
         return new AdaptiveCommandDecision(
             Enabled: true,
@@ -1007,10 +1283,7 @@ public sealed record AutoCommand2Diagnostics(
 /// </summary>
 public sealed class AutoCommand2SessionContext
 {
-    // [0]=sentCount, [1]=replyCount, [2]=finalReplyCount, [3]=initialTicks, [4]=totalTicks, [5]=ok, [6]=4xx, [7]=5xx, [8]=hasSynthetic
-    private readonly ConcurrentDictionary<string, long[]> _wireCmdStats = new(StringComparer.OrdinalIgnoreCase);
-    private readonly ConcurrentDictionary<string, int> _phaseWireSentCounts = new(StringComparer.Ordinal);
-    private readonly ConcurrentDictionary<string, int> _wire5xxBreakdown = new(StringComparer.OrdinalIgnoreCase);
+    private readonly StreamingWireTelemetryAggregator _wireAggregator;
     private readonly ConcurrentDictionary<string, int> _fallbackReasons = new(StringComparer.Ordinal);
     private readonly object _quarantineSync = new();
     private readonly HashSet<IRemoteStorageClient> _quarantinedClients = new(ReferenceEqualityComparer.Instance);
@@ -1055,11 +1328,13 @@ public sealed class AutoCommand2SessionContext
         SiteCapabilityRegistry? sharedCapabilities = null,
         BoundedSmartMetadataCache? batchCache = null,
         AdaptiveCommandDecision? initialDecision = null,
-        string? measurementScopeOverride = null)
+        string? measurementScopeOverride = null,
+        StreamingWireTelemetryAggregator? sharedWireAggregator = null)
     {
         Enabled = enabled;
         ConnectionInfo = connInfo;
         _activeGeneration = connectionGeneration;
+        _wireAggregator = sharedWireAggregator ?? new StreamingWireTelemetryAggregator();
         MeasurementProtocolScope = measurementScopeOverride ?? (connInfo.Encryption.IsFtpFamily()
             ? "FTP/FTPS Wire Commands [Transfer]"
             : $"{connInfo.Encryption} Probed Operations [Synthetic Status Codes]");
@@ -1078,13 +1353,14 @@ public sealed class AutoCommand2SessionContext
         _actualStrategyExecuted = Decision.StrategySummary;
     }
 
-    public void UpdateAdaptiveDecision(AdaptiveCommandDecision decision, bool actualPreScanExecuted)
+    public void UpdateAdaptiveDecision(AdaptiveCommandDecision decision, bool actualPreScanExecuted, string? preScanInitialStrategy = null)
     {
         Decision = decision;
         _actualPreScanExecuted = actualPreScanExecuted;
         string actualPreTag = actualPreScanExecuted ? "PreScanExecuted" : "PreScanSkipped";
+        string executedBase = !string.IsNullOrWhiteSpace(preScanInitialStrategy) ? preScanInitialStrategy! : decision.StrategySummary;
         _actualStrategyExecuted = decision.Enabled
-            ? $"{decision.StrategySummary} [{actualPreTag}]"
+            ? $"{executedBase} [{actualPreTag}]"
             : decision.StrategySummary;
     }
 
@@ -1175,40 +1451,7 @@ public sealed class AutoCommand2SessionContext
     }
 
     public void RecordWireObservation(WireCommandObservation obs)
-    {
-        if (string.IsNullOrWhiteSpace(obs.CommandVerb)) return;
-        string verb = obs.CommandVerb.Trim().ToUpperInvariant();
-        long[] bucket = _wireCmdStats.GetOrAdd(verb, _ => new long[9]);
-        if (obs.IsSyntheticStatusCode) Interlocked.Exchange(ref bucket[8], 1);
-        if (obs.IsCommandSent)
-        {
-            Interlocked.Increment(ref bucket[0]);
-            string phase = string.IsNullOrWhiteSpace(obs.Phase) ? "Transfer" : obs.Phase;
-            _phaseWireSentCounts.AddOrUpdate(phase, 1, (_, prev) => prev + 1);
-            return;
-        }
-        Interlocked.Increment(ref bucket[1]);
-        if (obs.IsFinalReply)
-        {
-            Interlocked.Increment(ref bucket[2]);
-            if (obs.InitialReplyWait > TimeSpan.Zero) Interlocked.Add(ref bucket[3], obs.InitialReplyWait.Ticks);
-            if (obs.TotalCompletionWait > TimeSpan.Zero) Interlocked.Add(ref bucket[4], obs.TotalCompletionWait.Ticks);
-            if (obs.ReplyCode is >= 400 and < 500)
-            {
-                Interlocked.Increment(ref bucket[6]);
-            }
-            else if (obs.ReplyCode is >= 500 and < 600)
-            {
-                Interlocked.Increment(ref bucket[7]);
-                string tag = obs.IsSyntheticStatusCode ? $"{verb}:syn_{obs.ReplyCode}" : $"{verb}:{obs.ReplyCode}";
-                _wire5xxBreakdown.AddOrUpdate(tag, 1, (_, prev) => prev + 1);
-            }
-            else if (obs.ReplyCode > 0)
-            {
-                Interlocked.Increment(ref bucket[5]);
-            }
-        }
-    }
+        => _wireAggregator.Record(obs);
 
     public void RecordWireCommandDetail(string commandVerb, int replyCode, TimeSpan elapsed)
     {
@@ -1216,60 +1459,57 @@ public sealed class AutoCommand2SessionContext
         RecordWireObservation(new WireCommandObservation(commandVerb, IsCommandSent: false, replyCode, IsFinalReply: true, elapsed, elapsed));
     }
 
-    public void InvalidateMutatedPath(string remotePath)
+    public void InvalidateMutatedPath(string remotePath, bool includeSubtree = false)
     {
         if (string.IsNullOrWhiteSpace(remotePath)) return;
         string norm = FtpTransferEngine.NormalizeRemotePath(remotePath);
         int slash = norm.LastIndexOf('/');
         string parent = slash > 0 ? norm[..slash] : "/";
+        if (includeSubtree)
+        {
+            MetadataCache.InvalidateSubtree(Scope, norm);
+            MetadataCache.InvalidateDirectory(Scope, parent);
+            ListingCoalescer.ClearAll();
+            DirectoryEnsureCoalescer.ClearAll();
+            MetadataProbeCoalescer.ClearAll();
+            return;
+        }
         MetadataCache.InvalidatePath(Scope, norm);
         ListingCoalescer.InvalidateKey(norm);
         ListingCoalescer.InvalidateKey(parent);
+        DirectoryEnsureCoalescer.InvalidateKey(norm);
+        DirectoryEnsureCoalescer.InvalidateKey(parent);
         MetadataProbeCoalescer.InvalidateKey(norm);
     }
 
-    public void InvalidateMutatedDirectory(string remoteDir)
+    public void InvalidateMutatedDirectory(string remoteDir, bool includeSubtree = false)
     {
         if (string.IsNullOrWhiteSpace(remoteDir)) return;
         string norm = FtpTransferEngine.NormalizeRemotePath(remoteDir);
+        if (includeSubtree)
+        {
+            MetadataCache.InvalidateSubtree(Scope, norm);
+            ListingCoalescer.ClearAll();
+            DirectoryEnsureCoalescer.ClearAll();
+            MetadataProbeCoalescer.ClearAll();
+            return;
+        }
         MetadataCache.InvalidateDirectory(Scope, norm);
         ListingCoalescer.InvalidateKey(norm);
         DirectoryEnsureCoalescer.InvalidateKey(norm);
     }
 
+    public void InvalidateAllForSiteMutation()
+    {
+        MetadataCache.InvalidateSite(FtpTransferEngine.BuildSiteKey(ConnectionInfo));
+        ListingCoalescer.ClearAll();
+        DirectoryEnsureCoalescer.ClearAll();
+        MetadataProbeCoalescer.ClearAll();
+    }
+
     public AutoCommand2Diagnostics BuildDiagnosticsSnapshot()
     {
-        var cmdMap = new Dictionary<string, AutoCommand2WireCommandStat>(StringComparer.OrdinalIgnoreCase);
-        int totalReplies = 0;
-        int totalFinalReplies = 0;
-        foreach (var kv in _wireCmdStats)
-        {
-            long sent = Interlocked.Read(ref kv.Value[0]);
-            long replies = Interlocked.Read(ref kv.Value[1]);
-            long finals = Interlocked.Read(ref kv.Value[2]);
-            if (sent <= 0 && replies <= 0) continue;
-            long initTicks = Math.Max(0, Interlocked.Read(ref kv.Value[3]));
-            long compTicks = Math.Max(0, Interlocked.Read(ref kv.Value[4]));
-            long ok = Interlocked.Read(ref kv.Value[5]);
-            long r4 = Interlocked.Read(ref kv.Value[6]);
-            long r5 = Interlocked.Read(ref kv.Value[7]);
-            bool hasSyn = Interlocked.Read(ref kv.Value[8]) != 0;
-            int repInt = (int)Math.Min(int.MaxValue, replies);
-            int finInt = (int)Math.Min(int.MaxValue, finals);
-            totalReplies += repInt;
-            totalFinalReplies += finInt;
-            cmdMap[kv.Key] = new AutoCommand2WireCommandStat(
-                kv.Key,
-                (int)Math.Min(int.MaxValue, sent),
-                repInt,
-                finInt,
-                TimeSpan.FromTicks(initTicks),
-                TimeSpan.FromTicks(compTicks),
-                (int)Math.Min(int.MaxValue, ok),
-                (int)Math.Min(int.MaxValue, r4),
-                (int)Math.Min(int.MaxValue, r5),
-                ContainsSyntheticStatusCodes: hasSyn);
-        }
+        var (cmdMap, err5xx, phaseSentCounts, totalReplies, totalFinalReplies) = _wireAggregator.BuildSnapshot();
 
         long deltaHits = Math.Max(0, MetadataCache.HitCount - _baseCacheHits);
         long deltaMisses = Math.Max(0, MetadataCache.MissCount - _baseCacheMisses);
@@ -1279,8 +1519,8 @@ public sealed class AutoCommand2SessionContext
         long deltaOversized = Math.Max(0, MetadataCache.OversizedListingRejectionCount - _baseOversizedRejections);
         long deltaMutEvict = Math.Max(0, MetadataCache.MutationVersionEvictionCount - _baseMutationVerEvictions);
 
-        string scopeLabel = _phaseWireSentCounts.Count > 1
-            ? $"{MeasurementProtocolScope.Split('[')[0].Trim()} [{string.Join("+", _phaseWireSentCounts.Keys.OrderBy(k => k, StringComparer.Ordinal))}]"
+        string scopeLabel = phaseSentCounts.Count > 1
+            ? $"{MeasurementProtocolScope.Split('[')[0].Trim()} [{string.Join("+", phaseSentCounts.Keys.OrderBy(k => k, StringComparer.Ordinal))}]"
             : MeasurementProtocolScope;
 
         return new AutoCommand2Diagnostics(
@@ -1298,7 +1538,7 @@ public sealed class AutoCommand2SessionContext
             MandatoryFreshSafetyChecks: Volatile.Read(ref _mandatoryFreshSafetyChecks),
             FallbackReasons: new Dictionary<string, int>(_fallbackReasons, StringComparer.Ordinal),
             WireCommandBreakdown: cmdMap,
-            Wire5xxByCommandAndCode: new Dictionary<string, int>(_wire5xxBreakdown, StringComparer.OrdinalIgnoreCase),
+            Wire5xxByCommandAndCode: err5xx,
             MeasurementProtocolScope: scopeLabel,
             TotalMeasuredWireReplies: totalReplies,
             TotalMeasuredFinalReplies: totalFinalReplies,
@@ -1310,6 +1550,6 @@ public sealed class AutoCommand2SessionContext
             OversizedDirectoryRejections: (int)Math.Min(int.MaxValue, deltaOversized),
             MutationVersionEvictions: (int)Math.Min(int.MaxValue, deltaMutEvict),
             QuarantinedClientCount: Volatile.Read(ref _quarantinedClientCount),
-            PhaseWireCommandSentCounts: new Dictionary<string, int>(_phaseWireSentCounts, StringComparer.Ordinal));
+            PhaseWireCommandSentCounts: phaseSentCounts);
     }
 }
