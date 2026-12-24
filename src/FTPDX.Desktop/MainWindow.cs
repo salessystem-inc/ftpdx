@@ -1,4 +1,3 @@
-﻿using Avalonia.Interactivity;
 ﻿using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
@@ -14,6 +13,7 @@ using Avalonia.Controls.Primitives;
 using Avalonia.Controls.Templates;
 using Avalonia.Data;
 using Avalonia.Input;
+using Avalonia.Interactivity;
 using Avalonia.Layout;
 using Avalonia.Media;
 using Avalonia.Platform.Storage;
@@ -25,7 +25,7 @@ namespace FTPDX.Desktop;
 
 public sealed class MainWindow : Window
 {
-    private const string AppVersion = "2.5.0";
+    private const string AppVersion = "2.5.1";
 
     private readonly FtpTransferEngine _engine = new();
     private readonly AppSettings _settings;
@@ -112,7 +112,7 @@ public sealed class MainWindow : Window
     private CancellationTokenSource? _remoteMutationCts;
     private DateTime _transferStartedUtc;
     private ProtocolAdvancedOptions _advancedOptions = new("", "/", "", "ap-northeast-1", false, false, "");
-    // v2.5.0 (P1-01): Windows / macOS・Linux 共通の明示設定状態管理（ポート・WebDAVベースパス・S3 HTTP）
+    // v2.5.1 (P1-01): Windows / macOS・Linux 共通の明示設定状態管理（ポート・WebDAVベースパス・S3 HTTP）
     private readonly FtpTransferEngine.ConnectionUiExplicitState _connExplicitState = new();
     private bool _suppressPortExplicitTracking;
     private string _localSortColumn = "modified";
@@ -2939,7 +2939,7 @@ public sealed class MainWindow : Window
                 planGuard: planGuard,
                 enableAutoTurbo: _chkAutoTurbo?.IsChecked == true);
 
-            // v2.5.0: 安全に再試行可能な一時アップロードエラーが残った場合のみ、低並列で 1 回自動リトライする
+            // v2.5.1: 安全に再試行可能な一時アップロードエラーが残った場合のみ、低並列で 1 回自動リトライする
             var (autoRetryable, preservedNonRetryable) = FtpTransferEngine.PartitionSafeOneTimeAutoRetryUploadFailures(res);
             if (autoRetryable.Count > 0 && !ct.IsCancellationRequested)
             {

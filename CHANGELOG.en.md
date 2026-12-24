@@ -1,3 +1,11 @@
+## [2.5.1] - 2026-12-25
+
+### Build Fix (CS0117 `TransferJobKind.FileTransfer` Enum Member, Test Arg Order & Local Sort Placement)
+- **`src/FTPDX.Core/FtpTransferEngine.cs`**: Fixed `TransferJobKind.File` on line 19332 in `IsSafeForOneTimeUploadAutoRetry()` to `TransferJobKind.FileTransfer`, resolving `CS0117`.
+- **`tests/FTPDX.Core.Tests/AutoCommand2Tests.cs`**: Fixed `TransferJob` constructor arguments in `V250_LocalZipExtractor_UploadConfirmSettings_AndOneTimeAutoRetryPartition` to use explicit named arguments (`RemotePath`, `LocalPath`, `Size`, `IsUpload`).
+- **`MainForm.cs`**: Moved local-pane Modified-Descending sort reset from the diff-filter handler to `LoadLocalDirectory()`.
+- Journal Schema 13, Manifest Schema 3, and all v2.5.0 features remain unchanged.
+
 ## [2.5.0] - 2026-12-24
 
 ### 5 Usability Enhancements + Auto-Command 2.0 Final Stabilization (All 3 v2.4.10 P2 Findings Resolved; Journal Schema 13 & Manifest Schema 3 Preserved)

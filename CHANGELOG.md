@@ -1,3 +1,11 @@
+## [2.5.1] - 2026-12-25
+
+### ビルド修正（CS0117 `TransferJobKind.FileTransfer` 列挙子修正・テスト引数順修正・ローカルソート配置整理）
+- **`src/FTPDX.Core/FtpTransferEngine.cs`**: `IsSafeForOneTimeUploadAutoRetry()`（L19332）の `TransferJobKind.File` 参照を正しい列挙子 `TransferJobKind.FileTransfer` へ修正し、`CS0117` コンパイルエラーを解消。
+- **`tests/FTPDX.Core.Tests/AutoCommand2Tests.cs`**: `V250_LocalZipExtractor_UploadConfirmSettings_AndOneTimeAutoRetryPartition` 内の `TransferJob` 生成引数を明示名前付き引数（`RemotePath`, `LocalPath`, `Size`, `IsUpload`）へ修正。
+- **`MainForm.cs`**: ローカル一覧の更新日時降順リセットを差分フィルタ切替ハンドラから本来の `LoadLocalDirectory()` へ配置修正。
+- ジャーナル Schema 13・保全マニフェスト Schema 3・v2.5.0 の全機能およびテスト内容は維持。
+
 ## [2.5.0] - 2026-12-24
 
 ### 使い勝手大幅改善 5 項目 ＋ Auto-Command 2.0 最終安定化（v2.4.10 レビュー P2 全3件完了・Schema 13 / マニフェスト Schema 3 維持）

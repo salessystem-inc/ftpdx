@@ -1,4 +1,4 @@
-﻿﻿using System;
+﻿using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
@@ -19329,7 +19329,7 @@ public class FtpTransferEngine : IAsyncDisposable
     internal static bool IsSafeForOneTimeUploadAutoRetry(FailedTransferItem item)
     {
         if (item == null || item.Job == null || !item.Job.IsUpload) return false;
-        if (item.Job.Kind != TransferJobKind.File) return false;
+        if (item.Job.Kind != TransferJobKind.FileTransfer) return false;
         if (string.IsNullOrWhiteSpace(item.Job.LocalPath) || !File.Exists(item.Job.LocalPath)) return false;
 
         string err = item.ErrorMessage ?? "";
