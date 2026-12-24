@@ -2196,4 +2196,100 @@ internal static class DesktopDialogs
 
         return await dlg.ShowDialog<ExtractZipDialogResult?>(owner);
     }
+
+    public static async Task<(bool Canceled, LocalZipExtractResult? Result, Exception? Error)> RunExtractZipWithProgressDialogAsync(
+        Window owner,
+        string zipFilePath,
+        string destinationFolderName,
+        bool overwriteExistingFiles,
+        DesktopTheme theme)
+    {
+        using var cts = new CancellationTokenSource();
+        var dlg = CreateBaseDialog(T("zip.progress_title"), 480, 170, theme, resizable: false);
+        var root = new DockPanel { Margin = new Thickness(16) };
+
+        var lblStatus = new TextBlock
+        {
+            Text = T("zip.progress_preparing"),
+            TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(0, 0, 0, 10)
+        };
+        DockPanel.SetDock(lblStatus, Dock.Top);
+
+        var progBar = new ProgressBar
+        {
+            Minimum = 0,
+            Maximum = 100,
+            Value = 0,
+            IsIndeterminate = true,
+            Height = 16,
+            Margin = new Thickness(0, 0, 0, 12)
+        };
+        DockPanel.SetDock(progBar, Dock.Top);
+
+        var btnPanel = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            HorizontalAlignment = HorizontalAlignment.Right
+        };
+        var btnCancel = MakeButton(T("common.cancel"), theme, theme.AccentDanger);
+        btnCancel.Click += (_, _) =>
+        {
+            btnCancel.IsEnabled = false;
+            cts.Cancel();
+        };
+        btnPanel.Children.Add(btnCancel);
+        DockPanel.SetDock(btnPanel, Dock.Bottom);
+
+        root.Children.Add(lblStatus);
+        root.Children.Add(progBar);
+        root.Children.Add(btnPanel);
+        dlg.Content = root;
+
+        bool canceled = false;
+        LocalZipExtractResult? result = null;
+        Exception? error = null;
+
+        var progress = new Progress<LocalZipExtractProgress>(p =>
+        {
+            Avalonia.Threading.Dispatcher.UIThread.Post(() =>
+            {
+                if (p.TotalFiles > 0)
+                {
+                    progBar.IsIndeterminate = false;
+                    progBar.Maximum = Math.Max(1, p.TotalFiles);
+                    progBar.Value = Math.Clamp(p.ProcessedFiles, 0, p.TotalFiles);
+                }
+                lblStatus.Text = T("zip.progress_status", p.ProcessedFiles, p.TotalFiles, ThemePalette.FormatBytes(p.ExtractedBytes), ThemePalette.FormatBytes(p.TotalDeclaredBytes), Path.GetFileName(p.CurrentEntryName));
+            });
+        });
+
+        dlg.Opened += async (_, _) =>
+        {
+            try
+            {
+                result = await LocalZipExtractor.ExtractToSubfolderAsync(
+                    zipFilePath,
+                    destinationFolderName,
+                    overwriteExistingFiles: overwriteExistingFiles,
+                    ct: cts.Token,
+                    progress: progress);
+            }
+            catch (OperationCanceledException)
+            {
+                canceled = true;
+            }
+            catch (Exception ex)
+            {
+                error = ex;
+            }
+            finally
+            {
+                dlg.Close();
+            }
+        };
+
+        await dlg.ShowDialog(owner);
+        return (canceled, result, error);
+    }
 }

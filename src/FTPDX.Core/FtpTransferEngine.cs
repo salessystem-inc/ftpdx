@@ -612,6 +612,25 @@ public record TransferJob(
     bool IsCollisionAlias = false,
     bool RequireNonOverwriteOnRetry = false);
 
+/// <summary>
+/// v2.5.2 (P1-02): 転送失敗の構造化分類。
+/// 1回自動リトライは TransientRetryable と明示確定された一時障害のみを許可（ホワイトリスト方式）し、
+/// 未分類 (Unclassified)・安全停止 (NonRetryableSafetyStop)・再検証上限 (DeferredReverifyExpired) 等は言語に依存せず絶対に再試行しない。
+/// </summary>
+public enum TransferFailureKind
+{
+    Unclassified = 0,
+    TransientRetryable = 1,
+    AuthenticationFatal = 2,
+    SecurityRejected = 3,
+    NonRetryableSafetyStop = 4,
+    DeferredReverifyExpired = 5,
+    PermanentRemoteRejection = 6,
+    SourceMissingOrChanged = 7,
+    WorkspaceOrPolicyBlocked = 8,
+    Canceled = 9
+}
+
 public record FailedTransferItem(
     TransferJob Job,
     string ErrorMessage,
@@ -621,7 +640,9 @@ public record FailedTransferItem(
     int Port = 0,
     string User = "",
     string SessionId = "",
-    bool IsCanceledIncomplete = false);
+    bool IsCanceledIncomplete = false,
+    TransferFailureKind FailureKind = TransferFailureKind.Unclassified,
+    SafeUploadOutcome? NonRetryableOutcome = null);
 
 public enum RemoteFileExistence
 {
@@ -19296,11 +19317,16 @@ public class FtpTransferEngine : IAsyncDisposable
     /// （UploadConflict / UnsupportedRemoteEntry）を再試行結果の失敗・キャンセル一覧へ確実に合流保持する。
     /// </summary>
     /// <summary>
-    /// v2.5.0: アップロード完了後に残った失敗項目のうち、安全に自動リトライ可能な一時エラーのみを抽出する。
-    /// 認証失敗・セキュリティ拒否・キャンセル・バックアップ中断・ManualReview/復旧保留・作業フォルダ境界違反・
-    /// 送信元不在・衝突・550 永続拒否等は絶対に自動再試行せず、安全停止を維持する。
+    /// v2.5.2 (P1-02): ホワイトリスト方式で、安全に自動リトライ可能と確定した一時障害のみを抽出する。
+    /// ・エラー文言（日本語／英語）に一切依存せず、構造化された FailureKind == TransientRetryable かつ
+    ///   NonRetryableOutcome == null の項目のみを許可する。
+    /// ・Unclassified / NonRetryableSafetyStop (CommitStateUnknown / RecoveryRequired / ManualReview) /
+    ///   DeferredReverifyExpired / PermanentRemoteRejection / Auth / Security / FatalAbortReason /
+    ///   UnexpectedWorkerException / 送信元欠損・サイズ変化 / ジャーナル保留中項目はすべて確実に除外する。
     /// </summary>
-    public static (List<FailedTransferItem> Retryable, List<FailedTransferItem> NonRetryable) PartitionSafeOneTimeAutoRetryUploadFailures(TransferResult result)
+    public static (List<FailedTransferItem> Retryable, List<FailedTransferItem> NonRetryable) PartitionSafeOneTimeAutoRetryUploadFailures(
+        TransferResult result,
+        string? activeResourceKey = null)
     {
         var retryable = new List<FailedTransferItem>();
         var nonRetryable = new List<FailedTransferItem>();
@@ -19309,6 +19335,8 @@ public class FtpTransferEngine : IAsyncDisposable
             result.AuthFailed ||
             result.SecurityRejected ||
             result.BackupSummary is { AbortedUpload: true } ||
+            !string.IsNullOrWhiteSpace(result.FatalAbortReason) ||
+            result.UnexpectedWorkerExceptionCount > 0 ||
             result.Failures == null ||
             result.Failures.Count == 0)
         {
@@ -19318,7 +19346,7 @@ public class FtpTransferEngine : IAsyncDisposable
 
         foreach (var f in result.Failures)
         {
-            if (IsSafeForOneTimeUploadAutoRetry(f))
+            if (IsSafeForOneTimeUploadAutoRetry(f, activeResourceKey))
                 retryable.Add(f);
             else
                 nonRetryable.Add(f);
@@ -19326,51 +19354,208 @@ public class FtpTransferEngine : IAsyncDisposable
         return (retryable, nonRetryable);
     }
 
-    internal static bool IsSafeForOneTimeUploadAutoRetry(FailedTransferItem item)
+    internal static bool IsSafeForOneTimeUploadAutoRetry(FailedTransferItem item, string? activeResourceKey = null)
     {
         if (item == null || item.Job == null || !item.Job.IsUpload) return false;
         if (item.Job.Kind != TransferJobKind.FileTransfer) return false;
-        if (string.IsNullOrWhiteSpace(item.Job.LocalPath) || !File.Exists(item.Job.LocalPath)) return false;
+        if (item.IsCanceledIncomplete) return false;
+        // ホワイトリスト厳格判定: 構造化分類で TransientRetryable と確定し、かつ安全停止 Outcome が無い場合のみ許可
+        if (item.FailureKind != TransferFailureKind.TransientRetryable) return false;
+        if (item.NonRetryableOutcome.HasValue) return false;
 
-        string err = item.ErrorMessage ?? "";
-        if (err.Contains("ManualReview", StringComparison.OrdinalIgnoreCase) ||
-            err.Contains("復旧保留", StringComparison.Ordinal) ||
-            err.Contains("CommitStateUnknown", StringComparison.OrdinalIgnoreCase) ||
-            err.Contains("RecoveryRequired", StringComparison.OrdinalIgnoreCase) ||
-            err.Contains("作業フォルダ", StringComparison.Ordinal) ||
-            err.Contains("読み取り専用", StringComparison.Ordinal) ||
-            err.Contains("同名ディレクトリ", StringComparison.Ordinal) ||
-            err.Contains("同名のディレクトリ", StringComparison.Ordinal) ||
-            err.Contains("シンボリックリンク", StringComparison.Ordinal) ||
-            err.Contains("530", StringComparison.Ordinal) ||
-            err.Contains("550", StringComparison.Ordinal) ||
-            err.Contains("553", StringComparison.Ordinal) ||
-            err.Contains("セキュリティ", StringComparison.Ordinal) ||
-            err.Contains("認証", StringComparison.Ordinal))
+        if (string.IsNullOrWhiteSpace(item.Job.LocalPath) || !File.Exists(item.Job.LocalPath)) return false;
+        try
+        {
+            if (item.Job.Size >= 0 && new FileInfo(item.Job.LocalPath).Length != item.Job.Size)
+            {
+                return false;
+            }
+        }
+        catch
         {
             return false;
         }
+
+        if (!string.IsNullOrWhiteSpace(activeResourceKey) && !string.IsNullOrWhiteSpace(item.Job.RemotePath))
+        {
+            try
+            {
+                if (UploadRecoveryJournal.FindBlockingEntryForResourcePath(activeResourceKey, item.Job.RemotePath, isDirectory: false) != null)
+                {
+                    return false;
+                }
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
         return true;
     }
 
+    internal static bool IsConfirmedTransientRetryableException(Exception ex)
+    {
+        if (ex == null) return false;
+        if (ex is NonRetryableTransferException or FileNotFoundException or UnauthorizedAccessException or DirectoryNotFoundException or ArgumentException)
+            return false;
+        if (FindRemoteAuthenticationException(ex) != null || IsDefinitiveFtpAuthenticationFailure(ex))
+            return false;
+        if (TransferConcurrencyPolicy.IsSecurityRejectionConnectError(ex))
+            return false;
+
+        var remoteRej = FindRemoteProtocolRejectionException(ex);
+        if (remoteRej != null)
+        {
+            string sc = (remoteRej.StatusCode ?? "").Trim();
+            return sc is "429" or "503" or "408" or "502" or "504";
+        }
+
+        var ftpEx = FindFtpCommandException(ex);
+        if (ftpEx != null)
+        {
+            string code = (ftpEx.CompletionCode ?? "").Trim();
+            return code.StartsWith('4');
+        }
+
+        if (AutoRecovery2Classifier.IsCommunicationCircuitBreakerError(ex, out _))
+            return true;
+
+        for (Exception? cur = ex; cur != null; cur = cur.InnerException)
+        {
+            if (cur is TimeoutException or System.Net.Sockets.SocketException or System.Net.Http.HttpRequestException)
+                return true;
+            if (cur is IOException and not FileNotFoundException and not DirectoryNotFoundException and not NonRetryableTransferException)
+                return true;
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// v2.5.2 (P2-01): 自動リトライの待機中または開始直前にキャンセル／例外が発生した場合でも、
+    /// 初回転送の成功件数・未解決失敗項目を失わずに TransferResult へ反映する。
+    /// </summary>
+    public static TransferResult BuildResultAfterAbortedAutoRetry(
+        TransferResult firstPass,
+        IReadOnlyList<FailedTransferItem> pendingRetryItems,
+        IReadOnlyList<FailedTransferItem> preservedNonRetryable,
+        bool wasCanceled,
+        string? abortErrorReason = null)
+    {
+        var remaining = new List<FailedTransferItem>(preservedNonRetryable.Count + pendingRetryItems.Count);
+        remaining.AddRange(preservedNonRetryable);
+        foreach (var item in pendingRetryItems)
+        {
+            string msg = !string.IsNullOrWhiteSpace(abortErrorReason)
+                ? $"{item.ErrorMessage} (自動リトライ中断: {abortErrorReason})"
+                : item.ErrorMessage;
+            remaining.Add(item with
+            {
+                ErrorMessage = msg,
+                IsCanceledIncomplete = wasCanceled || item.IsCanceledIncomplete,
+                FailureKind = wasCanceled ? TransferFailureKind.Canceled : item.FailureKind
+            });
+        }
+
+        var combinedCanceled = new List<FailedTransferItem>();
+        if (firstPass.CanceledItems != null) combinedCanceled.AddRange(firstPass.CanceledItems);
+        if (wasCanceled)
+        {
+            foreach (var p in pendingRetryItems)
+            {
+                combinedCanceled.Add(p with { IsCanceledIncomplete = true, FailureKind = TransferFailureKind.Canceled });
+            }
+        }
+
+        return firstPass with
+        {
+            Failed = remaining.Count,
+            WasCanceled = firstPass.WasCanceled || wasCanceled,
+            Failures = remaining,
+            CanceledCount = firstPass.CanceledCount + (wasCanceled ? pendingRetryItems.Count : 0),
+            CanceledItems = combinedCanceled.Count > 0 ? combinedCanceled : firstPass.CanceledItems,
+            FatalAbortReason = firstPass.FatalAbortReason ?? (!wasCanceled ? abortErrorReason : null)
+        };
+    }
+
+    /// <summary>
+    /// v2.5.2 (P2-02): 初回転送と 1 回自動リトライの全結果（件数・BackupSummary・PerformanceReport・
+    /// UnexpectedWorkerExceptionCount・ScanErrorCount・CanceledItems・FatalAbortReason）を欠落なく統合する。
+    /// </summary>
     public static TransferResult MergeOneTimeAutoRetryResult(
         TransferResult firstPass,
         TransferResult retryPass,
         IReadOnlyList<FailedTransferItem> preservedNonRetryable)
     {
-        var mergedFailures = MergePreservedNonRetryableAfterRetry(preservedNonRetryable, retryPass.Failures);
+        var mergedFailures = MergePreservedNonRetryableAfterRetry(preservedNonRetryable, retryPass.Failures, retryPass.CanceledItems);
+        var combinedCanceled = new List<FailedTransferItem>();
+        if (firstPass.CanceledItems != null) combinedCanceled.AddRange(firstPass.CanceledItems);
+        if (retryPass.CanceledItems != null) combinedCanceled.AddRange(retryPass.CanceledItems);
+
+        int mergedCompleted = firstPass.Completed + retryPass.Completed;
+        int mergedSkipped = firstPass.Skipped + retryPass.Skipped;
+        int mergedFailed = mergedFailures.Count;
+        int mergedCanceled = firstPass.CanceledCount + retryPass.CanceledCount;
+        int mergedScanErrors = firstPass.ScanErrorCount + retryPass.ScanErrorCount;
+        int mergedUnexpected = firstPass.UnexpectedWorkerExceptionCount + retryPass.UnexpectedWorkerExceptionCount;
+
+        UploadBackupSummary? mergedBackup = firstPass.BackupSummary;
+        if (retryPass.BackupSummary != null)
+        {
+            if (retryPass.BackupSummary.AbortedUpload || retryPass.BackupSummary.WasCanceled)
+            {
+                mergedBackup = retryPass.BackupSummary;
+            }
+            else if (firstPass.BackupSummary == null)
+            {
+                mergedBackup = retryPass.BackupSummary;
+            }
+            else
+            {
+                var fb = firstPass.BackupSummary;
+                var rb = retryPass.BackupSummary;
+                mergedBackup = fb with
+                {
+                    TotalChecked = fb.TotalChecked + rb.TotalChecked,
+                    BackedUpCount = fb.BackedUpCount + rb.BackedUpCount,
+                    NewFileCount = fb.NewFileCount + rb.NewFileCount,
+                    FailedCount = fb.FailedCount + rb.FailedCount,
+                    TotalBytes = fb.TotalBytes + rb.TotalBytes,
+                    UnexpectedWorkerExceptionCount = fb.UnexpectedWorkerExceptionCount + rb.UnexpectedWorkerExceptionCount
+                };
+            }
+        }
+
+        TransferPerformanceReport? mergedPerf = firstPass.PerformanceReport != null
+            ? firstPass.PerformanceReport.MergeWithAutoRetryReport(
+                retryPass.PerformanceReport,
+                mergedCompleted,
+                mergedSkipped,
+                mergedFailed,
+                mergedCanceled,
+                mergedScanErrors)
+            : retryPass.PerformanceReport;
+
+        string? mergedFatal = !string.IsNullOrWhiteSpace(retryPass.FatalAbortReason)
+            ? retryPass.FatalAbortReason
+            : firstPass.FatalAbortReason;
+
         return firstPass with
         {
-            Completed = firstPass.Completed + retryPass.Completed,
-            Skipped = firstPass.Skipped + retryPass.Skipped,
-            Failed = mergedFailures.Count,
+            Completed = mergedCompleted,
+            Skipped = mergedSkipped,
+            Failed = mergedFailed,
             WasCanceled = firstPass.WasCanceled || retryPass.WasCanceled,
             AuthFailed = firstPass.AuthFailed || retryPass.AuthFailed,
             SecurityRejected = firstPass.SecurityRejected || retryPass.SecurityRejected,
             Failures = mergedFailures,
-            CanceledCount = firstPass.CanceledCount + retryPass.CanceledCount,
-            CanceledItems = retryPass.CanceledItems ?? firstPass.CanceledItems,
-            FatalAbortReason = retryPass.FatalAbortReason ?? firstPass.FatalAbortReason
+            BackupSummary = mergedBackup,
+            CanceledCount = mergedCanceled,
+            ScanErrorCount = mergedScanErrors,
+            CanceledItems = combinedCanceled.Count > 0 ? combinedCanceled : null,
+            FatalAbortReason = mergedFatal,
+            UnexpectedWorkerExceptionCount = mergedUnexpected,
+            PerformanceReport = mergedPerf
         };
     }
 
@@ -28729,7 +28914,10 @@ public class FtpTransferEngine : IAsyncDisposable
                             connInfoSnapshot.Host,
                             connInfoSnapshot.Port,
                             connInfoSnapshot.User,
-                            sessionId));
+                            sessionId,
+                            IsCanceledIncomplete: false,
+                            FailureKind: retryRes.FailureKind,
+                            NonRetryableOutcome: retryRes.NonRetryableOutcome));
 
                         if (isAuthFatal)
                         {
@@ -28937,7 +29125,10 @@ public class FtpTransferEngine : IAsyncDisposable
                         connInfoSnapshot.Host,
                         connInfoSnapshot.Port,
                         connInfoSnapshot.User,
-                        sessionId));
+                        sessionId,
+                        IsCanceledIncomplete: false,
+                        FailureKind: TransferFailureKind.DeferredReverifyExpired,
+                        NonRetryableOutcome: SafeUploadOutcome.RecoveryRequired));
                 }
             });
         }
@@ -29583,7 +29774,7 @@ public class FtpTransferEngine : IAsyncDisposable
                     if (attempt == maxRetries)
                     {
                         log($"[失敗・再接続不能] {targetName}: {lastError}");
-                        return new RetryExecutionResult(false, lastError, IsAuthFatal: false);
+                        return new RetryExecutionResult(false, lastError, IsAuthFatal: false, FailureKind: TransferFailureKind.TransientRetryable);
                     }
                     int recBackoff = retryDelayOverrideMs.HasValue
                         ? Math.Max(0, retryDelayOverrideMs.Value)
@@ -29628,19 +29819,19 @@ public class FtpTransferEngine : IAsyncDisposable
                 var remoteAuthEx = FindRemoteAuthenticationException(ex);
                 if (remoteAuthEx != null || IsDefinitiveFtpAuthenticationFailure(ex))
                 {
-                    return new RetryExecutionResult(false, remoteAuthEx?.Message ?? ex.Message, IsAuthFatal: true);
+                    return new RetryExecutionResult(false, remoteAuthEx?.Message ?? ex.Message, IsAuthFatal: true, FailureKind: TransferFailureKind.AuthenticationFatal);
                 }
 
                 if (ex is NonRetryableTransferException nonRetryEx)
                 {
                     log($"[安全停止・自動再試行禁止 ({nonRetryEx.Outcome})] {targetName}: {nonRetryEx.Message}");
-                    return new RetryExecutionResult(false, nonRetryEx.Message, IsAuthFatal: false);
+                    return new RetryExecutionResult(false, nonRetryEx.Message, IsAuthFatal: false, FailureKind: TransferFailureKind.NonRetryableSafetyStop, NonRetryableOutcome: nonRetryEx.Outcome);
                 }
 
                 if (TransferConcurrencyPolicy.IsSecurityRejectionConnectError(ex))
                 {
                     log($"[安全停止・セキュリティ検証拒否] {targetName}: {ex.Message}");
-                    return new RetryExecutionResult(false, ex.Message, IsAuthFatal: false, IsSecurityRejected: true);
+                    return new RetryExecutionResult(false, ex.Message, IsAuthFatal: false, IsSecurityRejected: true, FailureKind: TransferFailureKind.SecurityRejected);
                 }
 
                 var remoteRejEx = FindRemoteProtocolRejectionException(ex);
@@ -29666,7 +29857,8 @@ public class FtpTransferEngine : IAsyncDisposable
                         }
                     }
                     log($"[失敗・サーバー拒否 ({remoteRejEx.StatusCode})] {targetName}: {remoteRejEx.Message}");
-                    return new RetryExecutionResult(false, remoteRejEx.Message, IsAuthFatal: false);
+                    var rejKind = sc is "429" or "503" ? TransferFailureKind.TransientRetryable : TransferFailureKind.PermanentRemoteRejection;
+                    return new RetryExecutionResult(false, remoteRejEx.Message, IsAuthFatal: false, FailureKind: rejKind);
                 }
 
                 var ftpEx = FindFtpCommandException(ex);
@@ -29675,19 +29867,19 @@ public class FtpTransferEngine : IAsyncDisposable
 
                 if (code == "530")
                 {
-                    return new RetryExecutionResult(false, lastError, IsAuthFatal: true);
+                    return new RetryExecutionResult(false, lastError, IsAuthFatal: true, FailureKind: TransferFailureKind.AuthenticationFatal);
                 }
 
                 if (ex is FileNotFoundException)
                 {
                     log($"[失敗・送信元不在] {targetName}: {lastError}");
-                    return new RetryExecutionResult(false, lastError, IsAuthFatal: false);
+                    return new RetryExecutionResult(false, lastError, IsAuthFatal: false, FailureKind: TransferFailureKind.SourceMissingOrChanged);
                 }
 
                 if (code == "550")
                 {
                     log($"[スキップ 550] {targetName}: {ftpEx!.Message}");
-                    return new RetryExecutionResult(false, lastError, IsAuthFatal: false);
+                    return new RetryExecutionResult(false, lastError, IsAuthFatal: false, FailureKind: TransferFailureKind.PermanentRemoteRejection);
                 }
 
                 // P2-05 (v1.5.3) / v2.3.4 (P2-01): 通信障害系例外を正確に分類し、現在世代のリースへ失敗を報告
@@ -29705,7 +29897,8 @@ public class FtpTransferEngine : IAsyncDisposable
                         EmitThrottle(code == "421" ? $"FTP 421 ({lastError})" : "接続数・レート制限 (最終試行)", errSeverity);
                     }
                     log($"[失敗] {targetName}: {lastError}");
-                    return new RetryExecutionResult(false, lastError, IsAuthFatal: false);
+                    var finalKind = IsConfirmedTransientRetryableException(ex) ? TransferFailureKind.TransientRetryable : TransferFailureKind.Unclassified;
+                    return new RetryExecutionResult(false, lastError, IsAuthFatal: false, FailureKind: finalKind);
                 }
 
                 int baseMs = code == "421" ? 3000 : 1000;

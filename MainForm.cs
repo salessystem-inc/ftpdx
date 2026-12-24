@@ -15,7 +15,7 @@ namespace FTPDX;
 
 public class MainForm : Form
 {
-    private const string AppVersion = "v2.5.1";
+    private const string AppVersion = "v2.5.2";
 
     private readonly FtpTransferEngine _engine = new();
     private CancellationTokenSource? _transferCts;
@@ -38,6 +38,7 @@ public class MainForm : Form
     private bool _isRecoveryOperationRunning;
     private CancellationTokenSource? _onDemandRecoveryCts;
     private bool _isRemoteMutationRunning;
+    private bool _isLocalZipExtracting;
     private bool _remoteListValid;
     private string _remoteLoadedSessionId = "";
     private string _remoteLoadedPath = "";
@@ -79,6 +80,9 @@ public class MainForm : Form
     private readonly FileListSorter _localSorter = new() { SortColumn = 2, Order = SortOrder.Descending };
     private readonly FileListSorter _remoteSorter = new();
     private bool _suppressAutoCheckOnNextSelect;
+    private bool _isApplyingAutoSelectionCheck;
+    private readonly HashSet<string> _autoCheckedLocalPaths = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _autoCheckedRemotePaths = new(StringComparer.Ordinal);
 
     // UI更新の間引き＆速度計測
     private readonly ConcurrentQueue<string> _logQueue = new();
@@ -931,7 +935,7 @@ public class MainForm : Form
         _miBmManageExport = new ToolStripMenuItem("", null, (_, _) => ExportToIniWorkflow());
         _bmManageMenu.Opening += (_, _) =>
         {
-            bool busy = _isTransferring || _isConnecting || _isRecoveryOperationRunning || _isRemoteMutationRunning;
+            bool busy = _isTransferring || _isConnecting || _isRecoveryOperationRunning || _isRemoteMutationRunning || _isLocalZipExtracting;
             bool configured = _engine.IsConfigured;
             _miBmManageDelete.Enabled = !busy && !configured && _cmbBookmarks.SelectedItem is FtpBookmark;
             _miBmManageImport.Enabled = !busy && !configured;
@@ -1821,7 +1825,7 @@ public class MainForm : Form
     private void UpdateUploadBackupUiState()
     {
         bool enabled = _chkUploadBackup.Checked;
-        bool busy = _isTransferring || _isConnecting || _isRecoveryOperationRunning || _isRemoteMutationRunning;
+        bool busy = _isTransferring || _isConnecting || _isRecoveryOperationRunning || _isRemoteMutationRunning || _isLocalZipExtracting;
         _txtUploadBackupDir.Enabled = enabled && !busy;
         _btnUploadBackupBrowse.Enabled = !busy;
         string dir = _txtUploadBackupDir.Text.Trim();
@@ -2587,7 +2591,7 @@ public class MainForm : Form
 
     private async Task OpenRemoteArchiveTrashDirAsync()
     {
-        if (!IsRemoteViewBoundToActiveSession() || _isTransferring || _isConnecting || _isRecoveryOperationRunning || _isRemoteMutationRunning)
+        if (!IsRemoteViewBoundToActiveSession() || _isTransferring || _isConnecting || _isRecoveryOperationRunning || _isRemoteMutationRunning || _isLocalZipExtracting)
         {
             return;
         }
@@ -2802,8 +2806,8 @@ public class MainForm : Form
 
     private void ClearAllChecks(ListView? lv)
     {
-        if (ReferenceEquals(lv, _lvLocal)) _checkedLocalPaths.Clear();
-        else if (ReferenceEquals(lv, _lvRemote)) _checkedRemotePaths.Clear();
+        if (ReferenceEquals(lv, _lvLocal)) { _checkedLocalPaths.Clear(); _autoCheckedLocalPaths.Clear(); _autoCheckedLocalPaths.Clear(); }
+        else if (ReferenceEquals(lv, _lvRemote)) { _checkedRemotePaths.Clear(); _autoCheckedRemotePaths.Clear(); _autoCheckedRemotePaths.Clear(); }
         if (lv == null || lv.IsDisposed || CountCheckedSelectable(lv) == 0) return;
         _suppressCheckSummary = true;
         lv.BeginUpdate();
@@ -2828,7 +2832,7 @@ public class MainForm : Form
         int localChecked = Math.Max(CountCheckedSelectable(_lvLocal), _checkedLocalPaths.Count);
         int remoteChecked = Math.Max(CountCheckedSelectable(_lvRemote), _checkedRemotePaths.Count);
 
-        bool busy = _isTransferring || _isConnecting || _isRecoveryOperationRunning || _isRemoteMutationRunning;
+        bool busy = _isTransferring || _isConnecting || _isRecoveryOperationRunning || _isRemoteMutationRunning || _isLocalZipExtracting;
         bool readOnly = _engine.IsReadOnlySession;
 
         bool remoteViewReady = IsRemoteViewBoundToActiveSession();
@@ -3272,10 +3276,29 @@ public class MainForm : Form
         _lvLocal.MouseUp += (_, _) => _suppressAutoCheckOnNextSelect = false;
         _lvLocal.ItemSelectionChanged += (_, e) =>
         {
-            if (e.IsSelected && !_suppressCheckSummary && !_suppressAutoCheckOnNextSelect &&
-                e.Item != null && !ReferenceEquals(e.Item.Tag, ParentDirectorySentinel.Instance) && !e.Item.Checked)
+            if (_suppressCheckSummary || _suppressAutoCheckOnNextSelect || e.Item == null) return;
+            if (ReferenceEquals(e.Item.Tag, ParentDirectorySentinel.Instance)) return;
+            if (e.Item.Tag is not string lp) return;
+
+            _isApplyingAutoSelectionCheck = true;
+            try
             {
-                e.Item.Checked = true;
+                if (e.IsSelected)
+                {
+                    if (!e.Item.Checked)
+                    {
+                        _autoCheckedLocalPaths.Add(lp);
+                        e.Item.Checked = true;
+                    }
+                }
+                else if (_autoCheckedLocalPaths.Remove(lp) && e.Item.Checked)
+                {
+                    e.Item.Checked = false;
+                }
+            }
+            finally
+            {
+                _isApplyingAutoSelectionCheck = false;
             }
         };
         _lvLocal.SelectedIndexChanged += (_, _) => SyncActionMenuStates();
@@ -3316,8 +3339,16 @@ public class MainForm : Form
             if (_suppressCheckSummary) return;
             if (e.Item.Tag is string lp)
             {
-                if (e.Item.Checked) _checkedLocalPaths.Add(lp);
-                else _checkedLocalPaths.Remove(lp);
+                if (e.Item.Checked)
+                {
+                    _checkedLocalPaths.Add(lp);
+                    if (!_isApplyingAutoSelectionCheck) _autoCheckedLocalPaths.Remove(lp);
+                }
+                else
+                {
+                    _checkedLocalPaths.Remove(lp);
+                    _autoCheckedLocalPaths.Remove(lp);
+                }
             }
             if (e.Item.Checked && (CountCheckedSelectable(_lvRemote) > 0 || _checkedRemotePaths.Count > 0))
             {
@@ -3353,10 +3384,29 @@ public class MainForm : Form
         _lvRemote.MouseUp += (_, _) => _suppressAutoCheckOnNextSelect = false;
         _lvRemote.ItemSelectionChanged += (_, e) =>
         {
-            if (e.IsSelected && !_suppressCheckSummary && !_suppressAutoCheckOnNextSelect &&
-                e.Item != null && !ReferenceEquals(e.Item.Tag, ParentDirectorySentinel.Instance) && !e.Item.Checked)
+            if (_suppressCheckSummary || _suppressAutoCheckOnNextSelect || e.Item == null) return;
+            if (ReferenceEquals(e.Item.Tag, ParentDirectorySentinel.Instance)) return;
+            if (e.Item.Tag is not FtpListItem rItem) return;
+
+            _isApplyingAutoSelectionCheck = true;
+            try
             {
-                e.Item.Checked = true;
+                if (e.IsSelected)
+                {
+                    if (!e.Item.Checked)
+                    {
+                        _autoCheckedRemotePaths.Add(rItem.FullName);
+                        e.Item.Checked = true;
+                    }
+                }
+                else if (_autoCheckedRemotePaths.Remove(rItem.FullName) && e.Item.Checked)
+                {
+                    e.Item.Checked = false;
+                }
+            }
+            finally
+            {
+                _isApplyingAutoSelectionCheck = false;
             }
         };
         _lvRemote.SelectedIndexChanged += (_, _) => SyncActionMenuStates();
@@ -3559,8 +3609,16 @@ public class MainForm : Form
             if (_suppressCheckSummary) return;
             if (e.Item.Tag is FtpListItem rItem)
             {
-                if (e.Item.Checked) _checkedRemotePaths.Add(rItem.FullName);
-                else _checkedRemotePaths.Remove(rItem.FullName);
+                if (e.Item.Checked)
+                {
+                    _checkedRemotePaths.Add(rItem.FullName);
+                    if (!_isApplyingAutoSelectionCheck) _autoCheckedRemotePaths.Remove(rItem.FullName);
+                }
+                else
+                {
+                    _checkedRemotePaths.Remove(rItem.FullName);
+                    _autoCheckedRemotePaths.Remove(rItem.FullName);
+                }
             }
             if (e.Item.Checked && (CountCheckedSelectable(_lvLocal) > 0 || _checkedLocalPaths.Count > 0))
             {
@@ -3586,7 +3644,7 @@ public class MainForm : Form
         // v1.2.0: 左ペインから右ペインへのアプリ内ドラッグ＆ドロップアップロード対応（FFFTP 互換）
         _lvLocal.ItemDrag += (_, e) =>
         {
-            if (_isTransferring || _isConnecting || _isRecoveryOperationRunning || _isRemoteMutationRunning) return;
+            if (_isTransferring || _isConnecting || _isRecoveryOperationRunning || _isRemoteMutationRunning || _isLocalZipExtracting) return;
             var dragPaths = new List<string>();
             var draggedItem = e.Item as ListViewItem;
             if (draggedItem != null && draggedItem.Checked)
@@ -4056,8 +4114,8 @@ public class MainForm : Form
 
     private void ClearPaneSelection(ListView lv)
     {
-        if (ReferenceEquals(lv, _lvLocal)) _checkedLocalPaths.Clear();
-        else if (ReferenceEquals(lv, _lvRemote)) _checkedRemotePaths.Clear();
+        if (ReferenceEquals(lv, _lvLocal)) { _checkedLocalPaths.Clear(); _autoCheckedLocalPaths.Clear(); _autoCheckedLocalPaths.Clear(); }
+        else if (ReferenceEquals(lv, _lvRemote)) { _checkedRemotePaths.Clear(); _autoCheckedRemotePaths.Clear(); _autoCheckedRemotePaths.Clear(); }
         if (lv == null || lv.IsDisposed) return;
         _suppressCheckSummary = true;
         lv.BeginUpdate();
@@ -4216,7 +4274,7 @@ public class MainForm : Form
     /// </summary>
     private void DeleteSelectedLocalItemsToRecycleBin()
     {
-        if (_isTransferring || _isConnecting || _isRecoveryOperationRunning || _isRemoteMutationRunning) return;
+        if (_isTransferring || _isConnecting || _isRecoveryOperationRunning || _isRemoteMutationRunning || _isLocalZipExtracting) return;
         var targets = GetLocalDeleteTargets();
         if (targets.Count == 0) return;
 
@@ -4393,7 +4451,7 @@ public class MainForm : Form
             _txtLocalPath.Text = path;
             if (dirChanged)
             {
-                _checkedLocalPaths.Clear();
+                _checkedLocalPaths.Clear(); _autoCheckedLocalPaths.Clear();
                 if (_settings.ClearSearchOnDirectoryChange && !string.IsNullOrEmpty(_txtLocalSearch.Text)) _txtLocalSearch.Clear();
             }
 
@@ -4495,7 +4553,7 @@ public class MainForm : Form
 
     private async Task ConnectAsync()
     {
-        if (_isTransferring || _isConnecting || _isRecoveryOperationRunning || _isRemoteMutationRunning) return;
+        if (_isTransferring || _isConnecting || _isRecoveryOperationRunning || _isRemoteMutationRunning || _isLocalZipExtracting) return;
 
         var enc = GetSelectedEncryptionOption();
         string host = GetEffectiveHostInput(enc);
@@ -4595,7 +4653,7 @@ public class MainForm : Form
         {
             _connectedHostLabel = "";
             _connectedBookmarkName = "";
-            _checkedRemotePaths.Clear();
+            _checkedRemotePaths.Clear(); _autoCheckedRemotePaths.Clear();
             _currentDiffResult = DirectoryDiffResult.Empty;
             _syncOutOfSync = false;
             _suppressSyncToggleEvent = true;
@@ -4620,7 +4678,7 @@ public class MainForm : Form
         if (_isTransferring || _isRecoveryOperationRunning || _isRemoteMutationRunning) return;
         _connectedHostLabel = "";
         _connectedBookmarkName = "";
-        _checkedRemotePaths.Clear();
+        _checkedRemotePaths.Clear(); _autoCheckedRemotePaths.Clear();
         _currentDiffResult = DirectoryDiffResult.Empty;
         Interlocked.Increment(ref _pendingRecoveryCheckSeq);
         _cachedPendingRecoveryState = new PendingRecoveryBadgeState(PendingRecoveryCheckStatus.Unknown, 0);
@@ -4661,7 +4719,7 @@ public class MainForm : Form
             bool remoteDirChanged = !string.Equals(_remoteLoadedPath, target, StringComparison.Ordinal);
             if (remoteDirChanged)
             {
-                _checkedRemotePaths.Clear();
+                _checkedRemotePaths.Clear(); _autoCheckedRemotePaths.Clear();
                 if (_settings.ClearSearchOnDirectoryChange && !string.IsNullOrEmpty(_txtRemoteSearch.Text)) _txtRemoteSearch.Clear();
             }
             _cachedRemoteItems = items;
@@ -5099,7 +5157,7 @@ public class MainForm : Form
 
     private async Task ExtractSelectedLocalZipPromptAsync()
     {
-        if (_isTransferring || _isConnecting || _isRecoveryOperationRunning || _isRemoteMutationRunning)
+        if (_isTransferring || _isConnecting || _isRecoveryOperationRunning || _isRemoteMutationRunning || _isLocalZipExtracting)
         {
             MessageBox.Show(this, T("msg.transfer_busy"), "FTPDX", MessageBoxButtons.OK, MessageBoxIcon.Information);
             return;
@@ -5192,13 +5250,70 @@ public class MainForm : Form
 
         string targetFolderName = txtFolder.Text.Trim();
         bool overwrite = chkOverwrite.Checked;
-        Cursor = Cursors.WaitCursor;
+        _isLocalZipExtracting = true;
+        SyncActionMenuStates();
+        using var zipCts = new CancellationTokenSource();
+        using var progDlg = new Form
+        {
+            Text = T("zip.progress_title"),
+            AutoScaleMode = AutoScaleMode.Dpi,
+            ClientSize = new Size(480, 150),
+            StartPosition = FormStartPosition.CenterParent,
+            FormBorderStyle = FormBorderStyle.FixedDialog,
+            MaximizeBox = false,
+            MinimizeBox = false,
+            ControlBox = false,
+            BackColor = _theme.BgWindow,
+            ForeColor = _theme.TextPrimary,
+            Font = Font,
+            Padding = new Padding(14)
+        };
+        if (_appIcon != null) progDlg.Icon = _appIcon;
+        var lblProg = new Label { Dock = DockStyle.Top, AutoSize = true, MaximumSize = new Size(450, 0), Text = T("zip.progress_preparing"), Padding = new Padding(0, 0, 0, 8) };
+        var barProg = new ProgressBar { Dock = DockStyle.Top, Height = 20, Style = ProgressBarStyle.Marquee, MarqueeAnimationSpeed = 30 };
+        var progBtnPanel = new FlowLayoutPanel { Dock = DockStyle.Bottom, FlowDirection = FlowDirection.RightToLeft, Height = 40, Padding = new Padding(0, 6, 0, 0) };
+        var btnProgCancel = CreateButton(T("common.cancel"), padH: 14);
+        ThemeManager.StyleButton(btnProgCancel, _theme, _theme.AccentDanger);
+        btnProgCancel.Click += (_, _) => { btnProgCancel.Enabled = false; zipCts.Cancel(); };
+        progBtnPanel.Controls.Add(btnProgCancel);
+        progDlg.Controls.Add(progBtnPanel);
+        progDlg.Controls.Add(barProg);
+        progDlg.Controls.Add(lblProg);
+
+        var progress = new Progress<LocalZipExtractProgress>(p =>
+        {
+            if (progDlg.IsDisposed) return;
+            if (p.TotalFiles > 0)
+            {
+                if (barProg.Style != ProgressBarStyle.Continuous) barProg.Style = ProgressBarStyle.Continuous;
+                barProg.Maximum = Math.Max(1, p.TotalFiles);
+                barProg.Value = Math.Clamp(p.ProcessedFiles, 0, barProg.Maximum);
+            }
+            lblProg.Text = T("zip.progress_status", p.ProcessedFiles, p.TotalFiles, FormatBytes(p.ExtractedBytes), FormatBytes(p.TotalDeclaredBytes), Path.GetFileName(p.CurrentEntryName));
+        });
+
+        Task<LocalZipExtractResult>? extractTask = null;
+        progDlg.Shown += async (_, _) =>
+        {
+            extractTask = LocalZipExtractor.ExtractToSubfolderAsync(zipPath, targetFolderName, overwriteExistingFiles: overwrite, ct: zipCts.Token, progress: progress);
+            try { await extractTask; } catch { }
+            if (!progDlg.IsDisposed) progDlg.Close();
+        };
+
         try
         {
-            var result = await LocalZipExtractor.ExtractToSubfolderAsync(zipPath, targetFolderName, overwriteExistingFiles: overwrite);
+            progDlg.ShowDialog(this);
+            var result = await extractTask!;
             string doneMsg = T("zip.done_status", Path.GetFileName(result.DestinationDirectory), result.ExtractedFileCount, FormatBytes(result.TotalExtractedBytes));
             EnqueueLog($"[ZIP] {doneMsg} -> {result.DestinationDirectory}");
             _lblStatus.Text = doneMsg;
+            LoadLocalDirectory(_currentLocalPath, triggerSync: false);
+        }
+        catch (OperationCanceledException)
+        {
+            string cancelMsg = T("zip.canceled_status");
+            EnqueueLog($"[ZIP] {cancelMsg}");
+            _lblStatus.Text = cancelMsg;
             LoadLocalDirectory(_currentLocalPath, triggerSync: false);
         }
         catch (Exception ex)
@@ -5206,10 +5321,12 @@ public class MainForm : Form
             string errMsg = T("zip.err_failed", ex.Message);
             EnqueueLog($"[ZIP Error] {errMsg}");
             MessageBox.Show(this, errMsg, T("zip.dlg_title"), MessageBoxButtons.OK, MessageBoxIcon.Error);
+            LoadLocalDirectory(_currentLocalPath, triggerSync: false);
         }
         finally
         {
-            Cursor = Cursors.Default;
+            _isLocalZipExtracting = false;
+            SyncActionMenuStates();
         }
     }
 
@@ -5940,7 +6057,7 @@ public class MainForm : Form
 
     private async Task StartDownloadAsync()
     {
-        if (_isTransferring || _isConnecting || _isRecoveryOperationRunning || _isRemoteMutationRunning)
+        if (_isTransferring || _isConnecting || _isRecoveryOperationRunning || _isRemoteMutationRunning || _isLocalZipExtracting)
         {
             MessageBox.Show(this, T("msg.transfer_busy"), "FTPDX", MessageBoxButtons.OK, MessageBoxIcon.Information);
             return;
@@ -6018,7 +6135,7 @@ public class MainForm : Form
 
     private async Task ExecuteUploadAsync(LocalSelectionTarget[] localTargets, string? expectedSessionId = null, string? expectedRemotePath = null)
     {
-        if (_isTransferring || _isConnecting || _isRecoveryOperationRunning || _isRemoteMutationRunning)
+        if (_isTransferring || _isConnecting || _isRecoveryOperationRunning || _isRemoteMutationRunning || _isLocalZipExtracting)
         {
             MessageBox.Show(this, T("msg.transfer_busy"), "FTPDX", MessageBoxButtons.OK, MessageBoxIcon.Information);
             return;
@@ -6072,32 +6189,46 @@ public class MainForm : Form
                 planGuard: planGuard,
                 enableAutoTurbo: _chkAutoTurbo.Checked);
 
-            // v2.5.1: 安全に再試行可能な一時アップロードエラーが残った場合のみ、低並列で 1 回自動リトライする
-            var (autoRetryable, preservedNonRetryable) = FtpTransferEngine.PartitionSafeOneTimeAutoRetryUploadFailures(res);
+            // v2.5.2 (P1-02 / P2-01 / P2-02): ホワイトリスト判定＋ジャーナル整合チェックを通過した一時障害のみ 1 回自動リトライ。
+            // 待機中・再試行中のキャンセル／例外でも初回転送結果と未解決項目を確実に保持して GUI へ反映する。
+            var (autoRetryable, preservedNonRetryable) = FtpTransferEngine.PartitionSafeOneTimeAutoRetryUploadFailures(res, _engine.ActiveResourceKey);
             if (autoRetryable.Count > 0 && !_transferCts.IsCancellationRequested)
             {
                 int retryWorkers = Math.Min(2, Math.Max(1, configuredWorkers));
                 EnqueueLog(T("log.auto_retry_start", autoRetryable.Count, retryWorkers));
-                await Task.Delay(1500, _transferCts.Token);
-                var retryRes = await _engine.RetryFailedItemsAsync(
-                    autoRetryable,
-                    retryWorkers,
-                    skipSameSize: false,
-                    overwritePol,
-                    EnqueueLog,
-                    UpdateProgressCounters,
-                    _transferCts.Token,
-                    backupConfig,
-                    UpdateBackupCounters,
-                    UpdateScanCounters,
-                    localBaseRootDir: _currentLocalPath,
-                    remoteBaseForManifest: targetRemotePath,
-                    confirmUnknownTargetsAsync: ConfirmResolvedUnknownTargetsAsync,
-                    remoteArchiveConfig: remoteArchiveConfig,
-                    planGuard: planGuard,
-                    enableAutoTurbo: false);
-                res = FtpTransferEngine.MergeOneTimeAutoRetryResult(res, retryRes, preservedNonRetryable);
-                EnqueueLog(T("log.auto_retry_done", retryRes.Completed, res.Failed));
+                try
+                {
+                    await Task.Delay(1500, _transferCts.Token);
+                    var retryRes = await _engine.RetryFailedItemsAsync(
+                        autoRetryable,
+                        retryWorkers,
+                        skipSameSize: false,
+                        overwritePol,
+                        EnqueueLog,
+                        UpdateProgressCounters,
+                        _transferCts.Token,
+                        backupConfig,
+                        UpdateBackupCounters,
+                        UpdateScanCounters,
+                        localBaseRootDir: _currentLocalPath,
+                        remoteBaseForManifest: targetRemotePath,
+                        confirmUnknownTargetsAsync: ConfirmResolvedUnknownTargetsAsync,
+                        remoteArchiveConfig: remoteArchiveConfig,
+                        planGuard: planGuard,
+                        enableAutoTurbo: false);
+                    res = FtpTransferEngine.MergeOneTimeAutoRetryResult(res, retryRes, preservedNonRetryable);
+                    EnqueueLog(T("log.auto_retry_done", retryRes.Completed, res.Failed));
+                }
+                catch (OperationCanceledException)
+                {
+                    EnqueueLog(T("log.auto_retry_canceled"));
+                    res = FtpTransferEngine.BuildResultAfterAbortedAutoRetry(res, autoRetryable, preservedNonRetryable, wasCanceled: true);
+                }
+                catch (Exception retryEx)
+                {
+                    EnqueueLog(T("log.auto_retry_err", retryEx.Message));
+                    res = FtpTransferEngine.BuildResultAfterAbortedAutoRetry(res, autoRetryable, preservedNonRetryable, wasCanceled: false, abortErrorReason: retryEx.Message);
+                }
             }
 
             FinishTransfer(T("msg.label_upload"), res);
@@ -6371,7 +6502,7 @@ public class MainForm : Form
             return;
         }
         // P2-08: 通常転送・接続中・リモート変更中・復旧実行中の二重起動を厳格防止
-        if (_isTransferring || _isConnecting || _isRecoveryOperationRunning || _isRemoteMutationRunning)
+        if (_isTransferring || _isConnecting || _isRecoveryOperationRunning || _isRemoteMutationRunning || _isLocalZipExtracting)
         {
             EnqueueLog("[Auto-Recovery 2.0] 他の転送または復旧処理が実行中のためスキップしました。");
             return;
@@ -6559,7 +6690,7 @@ public class MainForm : Form
         var btnClose = CreateButton(T("common.close"), padH: 12);
         btnClose.Click += (_, _) => form.Close();
 
-        // v2.5.1: 従来の 7 個の個別操作ボタンは「詳細・個別操作 ▾」ドロップダウンへ集約し、迷わず操作できる 5 ボタン構成へ刷新
+        // v2.5.2: 従来の 7 個の個別操作ボタンは「詳細・個別操作 ▾」ドロップダウンへ集約し、迷わず操作できる 5 ボタン構成へ刷新
         var btnInspect = new ToolStripMenuItem(T("recovery.btn_inspect"));
         var btnDownloadCand = new ToolStripMenuItem(T("recovery.btn_download_cand"));
         var btnRestoreSelected = new ToolStripMenuItem(T("recovery.btn_restore_selected"));
@@ -7262,7 +7393,7 @@ public class MainForm : Form
                 var freshResults = await FtpTransferEngine.VerifyRetainedPreservationRecordsFullAsync(snapshot, prog, cts.Token, verifyRunToken: runToken);
                 if (!form.IsDisposed)
                 {
-                    // v2.5.1 (P2-01): 実行トークンは検証完了直後の 1 回表示のみに使用し、画面へ常駐保持しない。
+                    // v2.5.2 (P2-01): 実行トークンは検証完了直後の 1 回表示のみに使用し、画面へ常駐保持しない。
                     refreshRetainedHistoryUi?.Invoke(runToken);
                     var sum = FtpTransferEngine.SummarizePreservationVerificationResults(freshResults.Values);
                     lblVerifyStatus.Text = T("recovery.verify_done_summary", sum.VerifiedCount, sum.PastCachedCount, sum.UnverifiedCount, sum.IssueCount);

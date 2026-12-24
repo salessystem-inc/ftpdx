@@ -1,3 +1,15 @@
+## [2.5.2] - 2026-12-25
+
+### 新規 UI/UX 機能の安全性確立・最終安定化（v2.5.1 レビュー P1 全2件・P2 全5件対応・Schema 13 / マニフェスト Schema 3 維持）
+- **P1-01（ローカル ZIP 展開のリンク経由脱出・予約名・ADS 完全防御）**: `src/FTPDX.Core/LocalZipExtractor.cs` で展開先ルート・全子階層・出力ファイル自身のシンボリックリンク・Windows ジャンクション・リパースポイント・リンク切れシンボリックリンクを厳格検証。Windows 予約デバイス名（`CON`/`NUL`/`COM1` 等）・代替データストリーム（`:`）・ZIP 内 Unix シンボリックリンクエントリをブロックし、上書き OFF 時は `FileMode.CreateNew`＋非上書き移動で競合上書きを防止。
+- **P1-02（自動リトライのホワイトリスト構造化判定・安全停止保護）**: `TransferFailureKind` を導入し、`RetryExecutionResult`・`FailedTransferItem` に失敗種別と `NonRetryableOutcome` を構造化保持。言語依存のエラー文字列除外を廃止し、`FailureKind == TransientRetryable`・`NonRetryableOutcome == null`・`FatalAbortReason` なし・`UnexpectedWorkerExceptionCount == 0`・送信元サイズ不変・ジャーナル保留なしをすべて満たす一時障害のみ 1 回自動リトライを許可（`CommitStateUnknown`/`RecoveryRequired`/`ManualReviewRequired`/`DeferredReverifyExpired`/`Unclassified` 等は一切自動再試行しない）。
+- **P2-01（自動リトライ待機中・実行中キャンセル時の初回転送結果保持）**: `FtpTransferEngine.BuildResultAfterAbortedAutoRetry()` を追加し、Windows（`MainForm.cs`）・macOS/Linux（`MainWindow.cs`）の双方で 1.5 秒待機中または再試行中にキャンセル・例外が発生しても初回転送の成功件数と未解決失敗項目を確実に結果一覧へ反映。
+- **P2-02（自動リトライ後の性能レポート・バックアップ結果・例外数の完全統合）**: `TransferPerformanceReport.MergeWithAutoRetryReport()`（平均速度を加算せず合算時間・合算バイトから再算出し、`AutoRetryPerformanceReport` を別枠保持）および `MergeOneTimeAutoRetryResult()` を拡張し、`BackupSummary`（再試行時のバックアップ中断理由伝播含む）・`ScanErrorCount`・`UnexpectedWorkerExceptionCount`・`CanceledItems`・`FatalAbortReason` を漏れなく統合。
+- **P2-03（ZIP 展開失敗・中断時の不完全ファイル残存防止）**: 全エントリ事前検証のうえ、新規フォルダは一時ステージングフォルダへ全件展開後に原子移動（失敗・キャンセル時はステージング削除のみ）、既存フォルダは各ファイルを一時ファイルへ完全展開してから置換（上書き失敗時も元ファイルを保護し既存フォルダ・既存ファイルは一切削除しない）。
+- **P2-04（ZIP 展開容量上限・空きディスク検証・途中キャンセル・進捗・排他制御）**: 予定総容量上限（既定 16 GiB）・空きディスク容量事前確認・64 KB チャンクコピー中の実展開バイト監視（ZIP 爆弾防御）＆途中キャンセルを実装。Windows・macOS/Linux 双方に進捗／キャンセルダイアログと `_isLocalZipExtracting` 操作中ロックを追加し、重複展開・展開中フォルダの誤アップロードを防止。
+- **P2-05（行選択の自動チェックと手動チェックの分離）**: `_autoCheckedLocalPaths` / `_autoCheckedRemotePaths` を導入し、通常クリックで別行へ移動した際は前の自動チェックのみ自動解除して無意識の蓄積を防止しつつ、チェックボックス直接クリックや全選択による明示的手動チェック・Ctrl/Shift 複数選択・`Esc`/解除はそのまま維持。
+- **回帰テスト追加（`AutoCommand2Tests.cs` 計 29 `[Fact]`）**: リンク／ジャンクション／リンク切れ／予約名／ADS／ZIP 内リンク検証、実エンジン `ExecuteWithRetryDetailedAsync` からの安全停止分類＋ホワイトリスト判定、自動リトライ中断結果保持＆完全統合、ZIP 原子ロールバック・容量上限・途中キャンセルの 4 テストを追加。
+
 ## [2.5.1] - 2026-12-25
 
 ### ビルド修正（CS0117 `TransferJobKind.FileTransfer` 列挙子修正・テスト引数順修正・ローカルソート配置整理）

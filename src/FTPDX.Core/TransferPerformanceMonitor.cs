@@ -390,7 +390,8 @@ public sealed record TransferPerformanceReport(
     TransferDetailedDiagnostics? DetailedDiagnostics = null,
     AutoPipelineDiagnostics? AutoPipeline = null,
     AutoRecovery2Diagnostics? AutoRecovery2 = null,
-    AutoCommand2Diagnostics? AutoCommand2 = null)
+    AutoCommand2Diagnostics? AutoCommand2 = null,
+    TransferPerformanceReport? AutoRetryPerformanceReport = null)
 {
     public IReadOnlyDictionary<TransferPhaseKind, TimeSpan> SubPhaseAccumulatedDurations
         => WorkerSubPhaseDurations ?? new Dictionary<TransferPhaseKind, TimeSpan>();
@@ -411,6 +412,76 @@ public sealed record TransferPerformanceReport(
             AverageMBps = nextAvgMBps,
             AverageFilesPerSec = nextAvgFps,
             PhaseWallDurations = nextPhases
+        };
+    }
+
+    /// <summary>
+    /// v2.5.2 (P2-02): 初回転送と 1 回自動リトライの性能レポートを安全に統合する。
+    /// 平均速度の単純加算は行わず、合算所要時間・合算転送バイト数・統合件数から平均値を再算出し、
+    /// リトライ単体の性能レポートも AutoRetryPerformanceReport として分離保持する。
+    /// </summary>
+    public TransferPerformanceReport MergeWithAutoRetryReport(
+        TransferPerformanceReport? retryReport,
+        int mergedCompleted,
+        int mergedSkipped,
+        int mergedFailed,
+        int mergedCanceled,
+        int mergedScanErrors)
+    {
+        if (retryReport == null) return this;
+        DateTime nextStart = StartedAtUtc <= retryReport.StartedAtUtc ? StartedAtUtc : retryReport.StartedAtUtc;
+        DateTime nextFinish = FinishedAtUtc >= retryReport.FinishedAtUtc ? FinishedAtUtc : retryReport.FinishedAtUtc;
+        TimeSpan sumWall = TotalWallDuration + retryReport.TotalWallDuration;
+        TimeSpan spanWall = nextFinish > nextStart ? (nextFinish - nextStart) : sumWall;
+        TimeSpan effWall = spanWall >= sumWall ? spanWall : sumWall;
+        double secs = Math.Max(0.001, effWall.TotalSeconds);
+        long mergedBytes = Math.Max(0L, TransferredBytes) + Math.Max(0L, retryReport.TransferredBytes);
+        double nextAvgMBps = mergedBytes / (1024.0 * 1024.0) / secs;
+        double nextAvgFps = mergedCompleted / secs;
+        int nextTotalJobs = Math.Max(TotalJobs, mergedCompleted + mergedSkipped + mergedFailed + mergedCanceled);
+        int denom = Math.Max(1, mergedCompleted + mergedFailed);
+        int mergedRetries = RetryCount + retryReport.RetryCount + retryReport.TotalJobs;
+        int mergedReconnects = ReconnectCount + retryReport.ReconnectCount;
+        int mergedThrottle = ThrottleHitCount + retryReport.ThrottleHitCount;
+
+        var mergedPhases = new Dictionary<TransferPhaseKind, TimeSpan>(PhaseWallDurations);
+        if (retryReport.PhaseWallDurations != null)
+        {
+            foreach (var kv in retryReport.PhaseWallDurations)
+            {
+                mergedPhases[kv.Key] = mergedPhases.TryGetValue(kv.Key, out var prev) ? prev + kv.Value : kv.Value;
+            }
+        }
+
+        return this with
+        {
+            StartedAtUtc = nextStart,
+            FinishedAtUtc = nextFinish,
+            TotalWallDuration = effWall,
+            TotalJobs = nextTotalJobs,
+            CompletedFiles = mergedCompleted,
+            SkippedFiles = mergedSkipped,
+            FailedFiles = mergedFailed,
+            CanceledFiles = mergedCanceled,
+            ScanErrorCount = mergedScanErrors,
+            TransferredBytes = mergedBytes,
+            RetriedBytes = RetriedBytes + retryReport.RetriedBytes + retryReport.TransferredBytes,
+            DiscardedBytes = DiscardedBytes + retryReport.DiscardedBytes,
+            AverageMBps = nextAvgMBps,
+            PeakObservedMBps = Math.Max(PeakObservedMBps, retryReport.PeakObservedMBps),
+            AverageFilesPerSec = nextAvgFps,
+            PeakObservedFilesPerSec = Math.Max(PeakObservedFilesPerSec, retryReport.PeakObservedFilesPerSec),
+            MaxActiveWorkers = Math.Max(MaxActiveWorkers, retryReport.MaxActiveWorkers),
+            RetryCount = mergedRetries,
+            ReconnectCount = mergedReconnects,
+            ThrottleHitCount = mergedThrottle,
+            TotalGlobalThrottleWait = TotalGlobalThrottleWait + retryReport.TotalGlobalThrottleWait,
+            FailureRatePercent = (mergedFailed * 100.0) / denom,
+            RetryRatePercent = (mergedRetries * 100.0) / Math.Max(1, nextTotalJobs),
+            PhaseWallDurations = mergedPhases,
+            PeakWorkingSetBytes = Math.Max(PeakWorkingSetBytes, retryReport.PeakWorkingSetBytes),
+            BackupPerformanceReport = retryReport.BackupPerformanceReport ?? BackupPerformanceReport,
+            AutoRetryPerformanceReport = retryReport
         };
     }
 
@@ -593,6 +664,11 @@ public sealed record TransferPerformanceReport(
         }
 
         sb.Append("==========================");
+        if (AutoRetryPerformanceReport != null)
+        {
+            var ar = AutoRetryPerformanceReport;
+            sb.AppendLine($"  [Auto-Retry 1/1] {FmtDur(ar.TotalWallDuration)} ({ar.TotalWallDuration.TotalSeconds:0.00}s) | OK:{ar.CompletedFiles:N0} / Fail:{ar.FailedFiles:N0} | {ThemePalette.FormatBytes(ar.TransferredBytes)} | {ar.AverageMBps:0.00} MB/s");
+        }
         return sb.ToString();
     }
 

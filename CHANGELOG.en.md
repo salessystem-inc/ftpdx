@@ -1,3 +1,14 @@
+## [2.5.2] - 2026-12-25
+
+### Security & Stability Hardening for v2.5 UI/UX Features (All 2 P1 + 5 P2 Findings Resolved; Journal Schema 13 & Manifest Schema 3 Preserved)
+- **P1-01 (ZIP Symlink/Junction/Reparse/Broken-Link/Reserved-Name/ADS Defense)**: Hardened `LocalZipExtractor` to validate the entire destination path chain and target file against symlinks, Windows junctions, reparse points, dangling symlinks, Windows reserved device names, ADS (`:`), and ZIP-internal Unix symlink entries, enforcing `FileMode.CreateNew` + non-overwrite moves when overwrite is OFF.
+- **P1-02 (Structured Allowlist-Only Auto-Retry)**: Introduced `TransferFailureKind` on `RetryExecutionResult` and `FailedTransferItem`. Replaced language-dependent string blocklists with strict allowlist matching (`FailureKind == TransientRetryable`, `NonRetryableOutcome == null`, no `FatalAbortReason`, zero unexpected worker exceptions, unchanged source size, no blocking journal entry).
+- **P2-01 (Preserve First-Pass Results on Auto-Retry Cancel/Error)**: Added `FtpTransferEngine.BuildResultAfterAbortedAutoRetry()` and wrapped the 1.5s wait & retry call in both `MainForm.cs` and `MainWindow.cs` so first-pass results and pending failures are always surfaced.
+- **P2-02 (Complete Result Merging After Auto-Retry)**: Extended `MergeOneTimeAutoRetryResult()` and added `TransferPerformanceReport.MergeWithAutoRetryReport()` (recomputing averages from combined totals while preserving `AutoRetryPerformanceReport` separately, propagating retry backup aborts, `ScanErrorCount`, `UnexpectedWorkerExceptionCount`, `CanceledItems`, and `FatalAbortReason`).
+- **P2-03 (Atomic ZIP Staging & Existing-File Protection)**: Added full pre-validation, sibling staging directory + atomic move for new destinations, and per-file temp extraction + atomic replacement for existing destinations (protecting user's existing files/folders on error/cancel).
+- **P2-04 (ZIP Byte Cap, Disk Space Check, Mid-File Cancel, Progress & Concurrency Lock)**: Added declared + streaming byte caps (16 GiB default), `DriveInfo` free space check, 64 KB chunked cancellation, progress/cancel dialogs, and `_isLocalZipExtracting` busy lock on Windows and macOS/Linux.
+- **P2-05 (Auto-Checked vs. Manually-Checked Row Selection Separation)**: Added `_autoCheckedLocalPaths` / `_autoCheckedRemotePaths` on Windows and macOS/Linux so normal clicks switch the auto-checked row without accumulating unintended items while preserving explicit manual checkboxes and Ctrl/Shift multi-select.
+
 ## [2.5.1] - 2026-12-25
 
 ### Build Fix (CS0117 `TransferJobKind.FileTransfer` Enum Member, Test Arg Order & Local Sort Placement)

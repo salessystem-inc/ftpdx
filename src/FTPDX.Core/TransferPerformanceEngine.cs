@@ -431,7 +431,9 @@ internal sealed record RetryExecutionResult(
     string? LastError,
     bool IsAuthFatal,
     bool IsSecurityRejected = false,
-    bool AbortedByLimitForRequeue = false);
+    bool AbortedByLimitForRequeue = false,
+    TransferFailureKind FailureKind = TransferFailureKind.Unclassified,
+    SafeUploadOutcome? NonRetryableOutcome = null);
 
 /// <summary>
 /// v1.5.0 / v1.5.2 / P2-05 (v1.5.3): プロトコル別の並列数上限・高並列警告閾値・接続制限＆セキュリティ拒否分類を一元管理するポリシー。

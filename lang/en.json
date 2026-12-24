@@ -788,6 +788,12 @@
     "msg.upload_confirm_bookmark_normal": "Upload to \"{0}\" — are you sure?",
     "msg.upload_confirm_skip_future": "Skip this confirmation from next time (save to settings)",
     "log.auto_retry_start": "[Auto-Retry 1/1] Detected {0:N0} upload error(s); automatically retrying safely retryable item(s) at low concurrency ({1} workers)...",
-    "log.auto_retry_done": "[Auto-Retry 1/1 Done] Recovered: {0:N0} / Remaining errors: {1:N0}"
+    "log.auto_retry_done": "[Auto-Retry 1/1 Done] Recovered: {0:N0} / Remaining errors: {1:N0}",
+    "zip.progress_title": "Extracting ZIP Archive...",
+    "zip.progress_status": "Extracting: {0:N0} / {1:N0} files ({2} / {3}) — {4}",
+    "zip.progress_preparing": "Validating ZIP entries, size, and path safety...",
+    "zip.canceled_status": "ZIP extraction canceled (temporary files cleaned up safely).",
+    "log.auto_retry_canceled": "[Auto-Retry Canceled] Auto-retry was canceled by user (first-pass results and remaining failures preserved).",
+    "log.auto_retry_err": "[Auto-Retry Error] {0} (first-pass results and remaining failures preserved)."
   }
 }

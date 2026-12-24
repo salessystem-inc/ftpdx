@@ -788,6 +788,12 @@
     "msg.upload_confirm_bookmark_normal": "「{0}」にアップロードしますが間違いありませんか？",
     "msg.upload_confirm_skip_future": "次回からこの確認を省略する（設定に保存）",
     "log.auto_retry_start": "[自動リトライ 1/1] アップロードエラー {0:N0} 件を検出したため、安全に再試行可能な項目を低並列 ({1}並列) で自動再試行します...",
-    "log.auto_retry_done": "[自動リトライ 1/1 完了] 追加成功: {0:N0} 件 / 残存エラー: {1:N0} 件"
+    "log.auto_retry_done": "[自動リトライ 1/1 完了] 追加成功: {0:N0} 件 / 残存エラー: {1:N0} 件",
+    "zip.progress_title": "ZIP ファイルを展開中...",
+    "zip.progress_status": "展開中: {0:N0} / {1:N0} ファイル ({2} / {3}) — {4}",
+    "zip.progress_preparing": "ZIP エントリ・容量・安全性を検証中...",
+    "zip.canceled_status": "ZIP 展開をキャンセルしました（一時ファイルは安全に清掃済み）",
+    "log.auto_retry_canceled": "[自動リトライ中断] ユーザー操作により自動リトライをキャンセルしました（初回転送結果と未解決項目を保持）",
+    "log.auto_retry_err": "[自動リトライ異常終了] {0}（初回転送結果と未解決項目を保持）"
   }
 }
