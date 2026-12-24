@@ -2238,34 +2238,62 @@ internal sealed class UploadBatchOptimizationContext
         return _ensuredDirGenerations.TryGetValue(norm, out long gen) && gen == Volatile.Read(ref _activeGeneration);
     }
 
-    public void MarkDirectoryEnsured(string remoteDir, bool createdByBatch = false)
+    /// <summary>
+    /// v2.5.0 (P2-01): 確認開始時の世代トークン (expectedToken) を受け取り、
+    /// キャッシュロック内で接続世代・変更世代を検証したうえで原子的に確認済みフラグを更新する。
+    /// 再接続や同一世代内の無効化後に古い確認結果が復活する競合を完全に防止する。
+    /// </summary>
+    public MetadataCacheStoreOutcome MarkDirectoryEnsuredWithOutcome(
+        string remoteDir,
+        bool createdByBatch = false,
+        BoundedSmartMetadataCache.CacheVersionToken? expectedToken = null)
     {
         string norm = FtpTransferEngine.NormalizeRemotePath(remoteDir);
-        if (norm == "/") return;
-        var curScope = _scope;
+        if (norm == "/") return MetadataCacheStoreOutcome.Stored;
+
+        var scopeForStore = expectedToken.HasValue
+            ? _baseScope with { ConnectionGeneration = expectedToken.Value.ScopeGeneration }
+            : _scope;
+
         if (createdByBatch)
         {
-            var outcome = _backingCache.TryStoreDirectoryListingWithOutcome(
-                curScope,
+            return _backingCache.TryStoreDirectoryListingWithOutcome(
+                scopeForStore,
                 norm,
                 Array.Empty<FtpListItem>(),
                 hasDotVisibility: true,
                 fromStructuredListing: true,
                 wasCreatedByBatch: true,
                 directoryExists: true,
-                expectedToken: null,
+                expectedToken: expectedToken,
                 onAcceptedLocked: () =>
                 {
-                    _ensuredDirGenerations[norm] = curScope.ConnectionGeneration;
+                    if (scopeForStore.ConnectionGeneration == Volatile.Read(ref _activeGeneration))
+                    {
+                        _ensuredDirGenerations[norm] = scopeForStore.ConnectionGeneration;
+                    }
                     Interlocked.Increment(ref _preCreatedDirCount);
                 });
-            if (outcome != MetadataCacheStoreOutcome.StaleGeneration) return;
         }
-        else
-        {
-            _ensuredDirGenerations[norm] = curScope.ConnectionGeneration;
-        }
+
+        return _backingCache.TryVerifyVersionAndExecuteLocked(
+            scopeForStore,
+            norm,
+            expectedToken,
+            onAcceptedLocked: () =>
+            {
+                if (scopeForStore.ConnectionGeneration == Volatile.Read(ref _activeGeneration))
+                {
+                    _ensuredDirGenerations[norm] = scopeForStore.ConnectionGeneration;
+                }
+            });
     }
+
+    public void MarkDirectoryEnsured(
+        string remoteDir,
+        bool createdByBatch = false,
+        BoundedSmartMetadataCache.CacheVersionToken? expectedToken = null)
+        => MarkDirectoryEnsuredWithOutcome(remoteDir, createdByBatch, expectedToken);
 
     public void RecordSkippedCreateDirCall() => Interlocked.Increment(ref _skippedCreateDirCalls);
 
@@ -2659,8 +2687,9 @@ internal sealed class UploadBatchOptimizationContext
             {
                 try
                 {
+                    var mkTok = CaptureStoreToken(norm);
                     bool newlyCreated = await createDirectoryAsync(norm, ct);
-                    MarkDirectoryEnsured(norm, createdByBatch: newlyCreated);
+                    MarkDirectoryEnsured(norm, createdByBatch: newlyCreated, expectedToken: mkTok);
                     if (newlyCreated) created++;
                 }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
@@ -2715,8 +2744,9 @@ internal sealed class UploadBatchOptimizationContext
                     ct.ThrowIfCancellationRequested();
                     try
                     {
+                        var mkTok = CaptureStoreToken(dir);
                         bool newly = await createDirectoryAsync(0, dir, ct);
-                        MarkDirectoryEnsured(dir, createdByBatch: newly);
+                        MarkDirectoryEnsured(dir, createdByBatch: newly, expectedToken: mkTok);
                         if (newly) Interlocked.Increment(ref totalCreated);
                     }
                     catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
@@ -2733,8 +2763,9 @@ internal sealed class UploadBatchOptimizationContext
                     ct.ThrowIfCancellationRequested();
                     try
                     {
+                        var mkTok = CaptureStoreToken(dir);
                         bool newly = await createDirectoryAsync(wi, dir, ct);
-                        MarkDirectoryEnsured(dir, createdByBatch: newly);
+                        MarkDirectoryEnsured(dir, createdByBatch: newly, expectedToken: mkTok);
                         if (newly) Interlocked.Increment(ref totalCreated);
                     }
                     catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }

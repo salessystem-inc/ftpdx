@@ -15,7 +15,7 @@ namespace FTPDX;
 
 public class MainForm : Form
 {
-    private const string AppVersion = "v2.4.10";
+    private const string AppVersion = "v2.5.0";
 
     private readonly FtpTransferEngine _engine = new();
     private CancellationTokenSource? _transferCts;
@@ -76,8 +76,9 @@ public class MainForm : Form
     private bool _suppressBackupEvents;
     private int _remoteLoadSeq;
 
-    private readonly FileListSorter _localSorter = new();
+    private readonly FileListSorter _localSorter = new() { SortColumn = 2, Order = SortOrder.Descending };
     private readonly FileListSorter _remoteSorter = new();
+    private bool _suppressAutoCheckOnNextSelect;
 
     // UI更新の間引き＆速度計測
     private readonly ConcurrentQueue<string> _logQueue = new();
@@ -203,6 +204,7 @@ public class MainForm : Form
     private int _lastConfirmedWorkers = TransferConcurrencyPolicy.DefaultWorkers;
     private bool _suppressWorkersWarn = false;
     private readonly CheckBox _chkSkipSameSize = new() { AutoSize = true, Checked = true, Anchor = AnchorStyles.Left };
+    private readonly CheckBox _chkConfirmBeforeUpload = new() { AutoSize = true, Checked = true, Anchor = AnchorStyles.Left };
     private readonly Button _btnPreview;
     private readonly CheckBox _chkUploadBackup = new() { AutoSize = true, Checked = false, Anchor = AnchorStyles.Left };
     private readonly TextBox _txtUploadBackupDir = new() { Text = "", Width = 190, Anchor = AnchorStyles.Left };
@@ -333,6 +335,7 @@ public class MainForm : Form
     // コンテキストメニュー項目（動的言語切替用）
     private ToolStripMenuItem _ctxLocalUpload = null!;
     private ToolStripMenuItem _ctxLocalClearSelection = null!;
+    private ToolStripMenuItem _ctxLocalExtractZip = null!;
     private ToolStripMenuItem _ctxLocalDelete = null!;
     private ToolStripMenuItem _ctxLocalExplorer = null!;
     private ToolStripMenuItem _ctxLocalMkdir = null!;
@@ -493,6 +496,7 @@ public class MainForm : Form
         }
         finally { _suppressWorkersWarn = false; }
         _chkSkipSameSize.Checked = _settings.SkipSameSize;
+        _chkConfirmBeforeUpload.Checked = _settings.ConfirmBeforeUpload;
         _chkUploadBackup.Checked = _settings.EnableUploadBackup;
         _txtUploadBackupDir.Text = _settings.UploadBackupDir;
         _txtRemoteArchiveTrashDir.Text = string.IsNullOrWhiteSpace(_settings.RemoteArchiveTrashDir)
@@ -1022,11 +1026,13 @@ public class MainForm : Form
         _themedChecks.Add(_chkAutoRecoveryStrict);
         _chkUploadBackup.Margin = new Padding(4, 4, 4, 4);
         _themedChecks.Add(_chkEnableFilter);
+        _chkConfirmBeforeUpload.Margin = new Padding(6, 4, 4, 4);
         _themedChecks.Add(_chkSkipSameSize);
+        _themedChecks.Add(_chkConfirmBeforeUpload);
         _themedChecks.Add(_chkUploadBackup);
         _lblWorkers = CreateLabel("", new Padding(8, 4, 2, 4));
         _lblRemoteArchive = CreateLabel("", new Padding(4, 4, 2, 4));
-        _transferSettingsPanel.Controls.AddRange(new Control[] { _chkEnableFilter, _txtFilterFolder, _chkAutoTurbo, _chkAutoCompression, _chkAutoPipeline, _chkAutoCommand2, _chkAutoRecoveryStrict, _lblWorkers, _numWorkers, _chkSkipSameSize, CreateSeparator(), _chkUploadBackup, _txtUploadBackupDir, _btnUploadBackupBrowse, _btnUploadBackupOpen, CreateSeparator(), _lblRemoteArchive, _cmbRemoteArchiveMode, _txtRemoteArchiveTrashDir, _btnRemoteArchiveSettings, _btnOpenRemoteTrash });
+        _transferSettingsPanel.Controls.AddRange(new Control[] { _chkEnableFilter, _txtFilterFolder, _chkAutoTurbo, _chkAutoCompression, _chkAutoPipeline, _chkAutoCommand2, _chkAutoRecoveryStrict, _lblWorkers, _numWorkers, _chkSkipSameSize, _chkConfirmBeforeUpload, CreateSeparator(), _chkUploadBackup, _txtUploadBackupDir, _btnUploadBackupBrowse, _btnUploadBackupOpen, CreateSeparator(), _lblRemoteArchive, _cmbRemoteArchiveMode, _txtRemoteArchiveTrashDir, _btnRemoteArchiveSettings, _btnOpenRemoteTrash });
 
         var viewCompareBar = new FlowLayoutPanel { Dock = DockStyle.Top, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Padding = new Padding(8, 3, 8, 3), WrapContents = true };
         _themedSubPanels.Add(viewCompareBar);
@@ -1259,6 +1265,7 @@ public class MainForm : Form
     {
         var localMenu = new ContextMenuStrip();
         _ctxLocalUpload = new ToolStripMenuItem("", null, async (_, _) => await StartUploadFromLocalPaneAsync());
+        _ctxLocalExtractZip = new ToolStripMenuItem("", null, async (_, _) => await ExtractSelectedLocalZipPromptAsync());
         _ctxLocalClearSelection = new ToolStripMenuItem("", null, (_, _) => ClearLocalPaneSelection());
         _ctxLocalDelete = new ToolStripMenuItem("", null, (_, _) => DeleteSelectedLocalItemsToRecycleBin());
         _ctxLocalExplorer = new ToolStripMenuItem("", null, (_, _) => OpenLocalInExplorer());
@@ -1267,7 +1274,7 @@ public class MainForm : Form
         localMenu.Opening += (_, _) => SyncActionMenuStates();
         localMenu.Items.AddRange(new ToolStripItem[]
         {
-            _ctxLocalUpload, _ctxLocalClearSelection,
+            _ctxLocalUpload, _ctxLocalExtractZip, _ctxLocalClearSelection,
             new ToolStripSeparator(),
             _ctxLocalDelete,
             new ToolStripSeparator(),
@@ -1547,6 +1554,7 @@ public class MainForm : Form
         // コンテキストメニュー
         _ctxLocalUpload.Text = T("ctx.local.upload");
         _ctxLocalClearSelection.Text = T("ctx.clear_selection");
+        _ctxLocalExtractZip.Text = T("ctx.local.extract_zip");
         _ctxLocalDelete.Text = T("ctx.local.delete");
         _ctxLocalExplorer.Text = T("ctx.local.explorer");
         _ctxLocalMkdir.Text = T("ctx.local.mkdir");
@@ -1576,6 +1584,8 @@ public class MainForm : Form
         _toolTip.SetToolTip(_chkAutoRecoveryStrict, T("tip.auto_recovery_strict"));
         _toolTip.SetToolTip(_numWorkers, T("tip.workers_dynamic"));
         _toolTip.SetToolTip(_chkSkipSameSize, T("tip.skip_same"));
+        _chkConfirmBeforeUpload.Text = T("action.confirm_before_upload");
+        _toolTip.SetToolTip(_chkConfirmBeforeUpload, T("tip.confirm_before_upload"));
         _toolTip.SetToolTip(_btnPreview, T("tip.preview"));
         _toolTip.SetToolTip(_chkUploadBackup, T("tip.backup_check"));
         _toolTip.SetToolTip(_txtUploadBackupDir, T("tip.backup_dir"));
@@ -2874,6 +2884,7 @@ public class MainForm : Form
 
         if (_ctxLocalUpload != null) _ctxLocalUpload.Enabled = canUpload;
         if (_ctxLocalClearSelection != null) _ctxLocalClearSelection.Enabled = _btnLocalClearSelection.Enabled;
+        if (_ctxLocalExtractZip != null) _ctxLocalExtractZip.Enabled = !busy && TryGetSingleSelectedLocalZipPath(out _);
         if (_ctxLocalDelete != null) _ctxLocalDelete.Enabled = !busy && hasLocalAnySelection;
         if (_ctxRemoteDownload != null) _ctxRemoteDownload.Enabled = canDownload;
         if (_ctxRemoteClearSelection != null) _ctxRemoteClearSelection.Enabled = _btnRemoteClearSelection.Enabled;
@@ -3253,6 +3264,20 @@ public class MainForm : Form
             SyncActionMenuStates();
         };
         _btnLocalClearSelection.Click += (_, _) => ClearLocalPaneSelection();
+        _lvLocal.MouseDown += (_, e) =>
+        {
+            var hit = _lvLocal.HitTest(e.Location);
+            _suppressAutoCheckOnNextSelect = hit.Location == ListViewHitTestLocations.StateImage;
+        };
+        _lvLocal.MouseUp += (_, _) => _suppressAutoCheckOnNextSelect = false;
+        _lvLocal.ItemSelectionChanged += (_, e) =>
+        {
+            if (e.IsSelected && !_suppressCheckSummary && !_suppressAutoCheckOnNextSelect &&
+                e.Item != null && !ReferenceEquals(e.Item.Tag, ParentDirectorySentinel.Instance) && !e.Item.Checked)
+            {
+                e.Item.Checked = true;
+            }
+        };
         _lvLocal.SelectedIndexChanged += (_, _) => SyncActionMenuStates();
         _txtLocalPath.KeyDown += (_, e) =>
         {
@@ -3320,6 +3345,20 @@ public class MainForm : Form
             SyncActionMenuStates();
         };
         _btnRemoteClearSelection.Click += (_, _) => ClearRemotePaneSelection();
+        _lvRemote.MouseDown += (_, e) =>
+        {
+            var hit = _lvRemote.HitTest(e.Location);
+            _suppressAutoCheckOnNextSelect = hit.Location == ListViewHitTestLocations.StateImage;
+        };
+        _lvRemote.MouseUp += (_, _) => _suppressAutoCheckOnNextSelect = false;
+        _lvRemote.ItemSelectionChanged += (_, e) =>
+        {
+            if (e.IsSelected && !_suppressCheckSummary && !_suppressAutoCheckOnNextSelect &&
+                e.Item != null && !ReferenceEquals(e.Item.Tag, ParentDirectorySentinel.Instance) && !e.Item.Checked)
+            {
+                e.Item.Checked = true;
+            }
+        };
         _lvRemote.SelectedIndexChanged += (_, _) => SyncActionMenuStates();
         _txtRemotePath.KeyDown += async (_, e) =>
         {
@@ -3376,6 +3415,11 @@ public class MainForm : Form
             _settings.EnableAutoCommand2 = _chkAutoCommand2.Checked;
             _settings.UserExplicitlyConfiguredAutoCommand2 = true;
             _engine.EnableAutoCommand2 = _chkAutoCommand2.Checked;
+            AppSettingsManager.Save(_settings);
+        };
+        _chkConfirmBeforeUpload.CheckedChanged += (_, _) =>
+        {
+            _settings.ConfirmBeforeUpload = _chkConfirmBeforeUpload.Checked;
             AppSettingsManager.Save(_settings);
         };
         _chkAutoRecoveryStrict.CheckedChanged += (_, _) =>
@@ -3477,6 +3521,8 @@ public class MainForm : Form
         _cmbDiffFilter.SelectedIndexChanged += (_, _) =>
         {
             if (_suppressDiffEvents) return;
+            _localSorter.SortColumn = 2;
+            _localSorter.Order = SortOrder.Descending;
             RenderLocalList();
             RenderRemoteList();
         };
@@ -3986,6 +4032,7 @@ public class MainForm : Form
         _settings.EnableAutoCommand2 = _chkAutoCommand2.Checked;
         _settings.AutoRecoveryMode = _chkAutoRecoveryStrict.Checked ? AutoRecoveryMode.Strict : AutoRecoveryMode.Standard;
         _settings.SkipSameSize = _chkSkipSameSize.Checked;
+        _settings.ConfirmBeforeUpload = _chkConfirmBeforeUpload.Checked;
         _settings.EnableUploadBackup = _chkUploadBackup.Checked;
         _settings.UploadBackupDir = _txtUploadBackupDir.Text.Trim();
         _settings.RemoteOldFileArchiveMode = GetSelectedRemoteArchiveMode();
@@ -4438,6 +4485,7 @@ public class MainForm : Form
             _lvLocal.Items.Clear();
             if (listItems.Count > 0) _lvLocal.Items.AddRange(listItems.ToArray());
             _lvLocal.ListViewItemSorter = _localSorter;
+            _lvLocal.Sort();
         }
         finally { _lvLocal.EndUpdate(); _suppressCheckSummary = false; }
         AdjustFileListColumns(_lvLocal);
@@ -4905,74 +4953,264 @@ public class MainForm : Form
             ? _connectedHostLabel
             : _engine.ActiveConnectionDisplay;
 
+        if (!_settings.ConfirmBeforeUpload)
+        {
+            return true;
+        }
+
+        string effectiveRemote = string.IsNullOrWhiteSpace(explicitRemotePath) ? _currentRemotePath : explicitRemotePath;
+        string bookmarkLabel = GetCurrentBackupSiteLabel();
+        bool hasLikelyOverwrite = false;
+        if (IsRemoteViewBoundToActiveSession() &&
+            string.Equals(FtpTransferEngine.NormalizeRemotePath(effectiveRemote), FtpTransferEngine.NormalizeRemotePath(_remoteLoadedPath), StringComparison.Ordinal))
+        {
+            var remoteNames = new HashSet<string>(
+                _cachedRemoteItems.Where(x => x != null && !string.IsNullOrEmpty(x.Name) && x.Name is not ("." or "..")).Select(x => x.Name),
+                StringComparer.OrdinalIgnoreCase);
+            foreach (string rawItem in names)
+            {
+                string leaf = rawItem.Trim();
+                int tagIdx = leaf.IndexOf(" [", StringComparison.Ordinal);
+                if (tagIdx > 0) leaf = leaf[..tagIdx].Trim();
+                leaf = Path.GetFileName(leaf.TrimEnd('/', '\\'));
+                if (!string.IsNullOrEmpty(leaf) && remoteNames.Contains(leaf))
+                {
+                    hasLikelyOverwrite = true;
+                    break;
+                }
+            }
+        }
+
+        string headline = hasLikelyOverwrite
+            ? T("msg.upload_confirm_bookmark_overwrite", bookmarkLabel)
+            : T("msg.upload_confirm_bookmark_normal", bookmarkLabel);
+
         string envBanner = _engine.ActiveServerContext != null
             ? $"{ServerProtectionHelper.FormatSessionBadgeText(_engine.ActiveServerContext, T)}{Environment.NewLine}"
             : "";
-        string fullMessage = envBanner + T("msg.upload_confirm_body", $"{actualTarget}  {(string.IsNullOrWhiteSpace(explicitRemotePath) ? _currentRemotePath : explicitRemotePath)}", localPaths.Length, sb.ToString().TrimEnd(), backupStatus);
-        if (useScrollableDialog)
+        string fullMessage = envBanner + T("msg.upload_confirm_body", $"{actualTarget}  {effectiveRemote}", localPaths.Length, sb.ToString().TrimEnd(), backupStatus);
+
+        using var dlg = new Form
         {
-            using var dlg = new Form
-            {
-                Text = T("msg.upload_confirm_title"),
-                Width = 720,
-                Height = 480,
-                MinimumSize = new Size(520, 320),
-                StartPosition = FormStartPosition.CenterParent,
-                FormBorderStyle = FormBorderStyle.Sizable,
-                MaximizeBox = false,
-                MinimizeBox = false,
-                ShowIcon = true,
-                BackColor = _theme.BgWindow,
-                ForeColor = _theme.TextPrimary,
-                Font = Font
-            };
-            if (_appIcon != null) dlg.Icon = _appIcon;
+            Text = T("msg.upload_confirm_title"),
+            AutoScaleMode = AutoScaleMode.Dpi,
+            ClientSize = useScrollableDialog ? new Size(720, 480) : new Size(580, 390),
+            MinimumSize = new Size(480, 310),
+            StartPosition = FormStartPosition.CenterParent,
+            FormBorderStyle = FormBorderStyle.Sizable,
+            MaximizeBox = false,
+            MinimizeBox = false,
+            ShowIcon = true,
+            BackColor = _theme.BgWindow,
+            ForeColor = _theme.TextPrimary,
+            Font = Font,
+            Padding = new Padding(12)
+        };
+        if (_appIcon != null) dlg.Icon = _appIcon;
 
-            var txt = new TextBox
-            {
-                Dock = DockStyle.Fill,
-                Multiline = true,
-                ReadOnly = true,
-                ScrollBars = ScrollBars.Both,
-                WordWrap = false,
-                BackColor = _theme.BgSubPanel,
-                ForeColor = _theme.TextPrimary,
-                Font = new Font("Consolas", 9.5f),
-                Text = fullMessage.Replace("\r\n", "\n").Replace("\n", Environment.NewLine)
-            };
-            var btnPanel = new FlowLayoutPanel
-            {
-                Dock = DockStyle.Bottom,
-                FlowDirection = FlowDirection.RightToLeft,
-                Height = 46,
-                Padding = new Padding(10, 8, 12, 8),
-                BackColor = _theme.BgWindow
-            };
-            var btnCancel = CreateButton(T("common.cancel"), padH: 14);
-            var btnOk = CreateButton(T("common.ok"), bold: true, padH: 14);
-            btnCancel.DialogResult = DialogResult.Cancel;
-            btnOk.DialogResult = DialogResult.OK;
-            ThemeManager.StyleButton(btnCancel, _theme);
-            ThemeManager.StyleButton(btnOk, _theme, _theme.AccentWarning);
-            btnPanel.Controls.Add(btnCancel);
-            btnPanel.Controls.Add(btnOk);
+        var lblHeadline = new Label
+        {
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            MaximumSize = new Size(useScrollableDialog ? 680 : 540, 0),
+            Font = new Font(Font.FontFamily, Font.Size + 1.0f, FontStyle.Bold),
+            ForeColor = hasLikelyOverwrite ? _theme.AccentWarning : _theme.TextPrimary,
+            Padding = new Padding(2, 2, 2, 10),
+            Text = headline
+        };
 
-            dlg.Controls.Add(txt);
-            dlg.Controls.Add(btnPanel);
-            dlg.CancelButton = btnCancel;
-            dlg.AcceptButton = btnCancel;
-            return dlg.ShowDialog(this) == DialogResult.OK;
+        var txt = new TextBox
+        {
+            Dock = DockStyle.Fill,
+            Multiline = true,
+            ReadOnly = true,
+            ScrollBars = ScrollBars.Both,
+            WordWrap = !useScrollableDialog,
+            BackColor = _theme.BgSubPanel,
+            ForeColor = _theme.TextPrimary,
+            BorderStyle = BorderStyle.FixedSingle,
+            Font = useScrollableDialog ? new Font("Consolas", 9.5f) : Font,
+            Text = fullMessage.Replace("\r\n", "\n").Replace("\n", Environment.NewLine)
+        };
+
+        var chkSkipFuture = new CheckBox
+        {
+            Dock = DockStyle.Bottom,
+            AutoSize = true,
+            Text = T("msg.upload_confirm_skip_future"),
+            ForeColor = _theme.TextSecondary,
+            Padding = new Padding(2, 8, 2, 4),
+            Checked = false
+        };
+
+        var btnPanel = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Bottom,
+            FlowDirection = FlowDirection.RightToLeft,
+            Height = 46,
+            Padding = new Padding(0, 8, 0, 0),
+            BackColor = _theme.BgWindow
+        };
+        var btnCancel = CreateButton(T("common.cancel"), padH: 14);
+        var btnOk = CreateButton(T("common.ok"), bold: true, padH: 14);
+        btnCancel.DialogResult = DialogResult.Cancel;
+        btnOk.DialogResult = DialogResult.OK;
+        ThemeManager.StyleButton(btnCancel, _theme);
+        ThemeManager.StyleButton(btnOk, _theme, hasLikelyOverwrite ? _theme.AccentWarning : _theme.AccentSuccess);
+        btnPanel.Controls.Add(btnCancel);
+        btnPanel.Controls.Add(btnOk);
+
+        dlg.Controls.Add(txt);
+        dlg.Controls.Add(lblHeadline);
+        dlg.Controls.Add(chkSkipFuture);
+        dlg.Controls.Add(btnPanel);
+        dlg.CancelButton = btnCancel;
+        dlg.AcceptButton = btnOk;
+
+        bool confirmed = dlg.ShowDialog(this) == DialogResult.OK;
+        if (confirmed && chkSkipFuture.Checked)
+        {
+            _settings.ConfirmBeforeUpload = false;
+            _chkConfirmBeforeUpload.Checked = false;
+            AppSettingsManager.Save(_settings);
+        }
+        return confirmed;
+    }
+
+    private bool TryGetSingleSelectedLocalZipPath(out string zipPath)
+    {
+        zipPath = "";
+        var candidates = new List<string>();
+        foreach (string p in _checkedLocalPaths)
+        {
+            if (LocalZipExtractor.IsZipFilePath(p)) candidates.Add(p);
+        }
+        if (candidates.Count == 0 && _lvLocal.SelectedItems.Count == 1 && _lvLocal.SelectedItems[0].Tag is string selPath && LocalZipExtractor.IsZipFilePath(selPath))
+        {
+            candidates.Add(selPath);
+        }
+        if (candidates.Count == 1)
+        {
+            zipPath = candidates[0];
+            return true;
+        }
+        return false;
+    }
+
+    private async Task ExtractSelectedLocalZipPromptAsync()
+    {
+        if (_isTransferring || _isConnecting || _isRecoveryOperationRunning || _isRemoteMutationRunning)
+        {
+            MessageBox.Show(this, T("msg.transfer_busy"), "FTPDX", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+        if (!TryGetSingleSelectedLocalZipPath(out string zipPath))
+        {
+            MessageBox.Show(this, T("zip.err_select_one"), T("zip.dlg_title"), MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
         }
 
-        var dr = MessageBox.Show(
-            this,
-            fullMessage,
-            T("msg.upload_confirm_title"),
-            MessageBoxButtons.OKCancel,
-            MessageBoxIcon.Question,
-            MessageBoxDefaultButton.Button2);
+        string parentDir = Path.GetDirectoryName(zipPath) ?? _currentLocalPath;
+        string defaultFolder = LocalZipExtractor.BuildDefaultFolderName(zipPath);
 
-        return dr == DialogResult.OK;
+        using var dlg = new Form
+        {
+            Text = T("zip.dlg_title"),
+            AutoScaleMode = AutoScaleMode.Dpi,
+            ClientSize = new Size(540, 270),
+            MinimumSize = new Size(460, 240),
+            StartPosition = FormStartPosition.CenterParent,
+            FormBorderStyle = FormBorderStyle.FixedDialog,
+            MaximizeBox = false,
+            MinimizeBox = false,
+            BackColor = _theme.BgWindow,
+            ForeColor = _theme.TextPrimary,
+            Font = Font,
+            Padding = new Padding(14)
+        };
+        if (_appIcon != null) dlg.Icon = _appIcon;
+
+        var lblSrc = new Label { Dock = DockStyle.Top, AutoSize = true, Text = T("zip.dlg_source", Path.GetFileName(zipPath)), Padding = new Padding(0, 0, 0, 8), Font = new Font(Font, FontStyle.Bold) };
+        var lblFolder = new Label { Dock = DockStyle.Top, AutoSize = true, Text = T("zip.dlg_folder_label"), Padding = new Padding(0, 2, 0, 4) };
+        var txtFolder = new TextBox { Dock = DockStyle.Top, Text = defaultFolder, BackColor = _theme.BgInput, ForeColor = _theme.TextPrimary };
+        var lblPreview = new Label { Dock = DockStyle.Top, AutoSize = true, MaximumSize = new Size(500, 0), ForeColor = _theme.TextSecondary, Padding = new Padding(0, 6, 0, 4) };
+        var lblNote = new Label { Dock = DockStyle.Top, AutoSize = true, MaximumSize = new Size(500, 0), ForeColor = _theme.TextSecondary, Padding = new Padding(0, 2, 0, 8), Text = T("zip.dlg_note") };
+        var chkOverwrite = new CheckBox { Dock = DockStyle.Top, AutoSize = true, Text = T("zip.dlg_overwrite"), Checked = false, Padding = new Padding(0, 2, 0, 6) };
+
+        void UpdatePreview()
+        {
+            string name = txtFolder.Text.Trim();
+            lblPreview.Text = T("zip.dlg_dest_preview", string.IsNullOrEmpty(name) ? parentDir : Path.Combine(parentDir, name));
+        }
+        txtFolder.TextChanged += (_, _) => UpdatePreview();
+        UpdatePreview();
+
+        var btnPanel = new FlowLayoutPanel { Dock = DockStyle.Bottom, FlowDirection = FlowDirection.RightToLeft, Height = 44, Padding = new Padding(0, 8, 0, 0) };
+        var btnCancel = CreateButton(T("common.cancel"), padH: 14);
+        var btnExtract = CreateButton(T("zip.dlg_extract_btn"), bold: true, padH: 16);
+        btnCancel.DialogResult = DialogResult.Cancel;
+        ThemeManager.StyleButton(btnCancel, _theme);
+        ThemeManager.StyleButton(btnExtract, _theme, _theme.AccentPrimary);
+        btnExtract.Click += (_, _) =>
+        {
+            string chosen = txtFolder.Text.Trim();
+            if (string.IsNullOrWhiteSpace(chosen))
+            {
+                MessageBox.Show(dlg, T("zip.err_folder_required"), T("zip.dlg_title"), MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            try
+            {
+                string resolved = LocalZipExtractor.ResolveSafeDestinationDirectory(parentDir, chosen);
+                if (Directory.Exists(resolved))
+                {
+                    var dr = MessageBox.Show(dlg, T("zip.confirm_existing_dir", chosen), T("zip.dlg_title"), MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2);
+                    if (dr != DialogResult.Yes) return;
+                }
+                dlg.DialogResult = DialogResult.OK;
+                dlg.Close();
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(dlg, ex.Message, T("zip.dlg_title"), MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+        };
+        btnPanel.Controls.Add(btnCancel);
+        btnPanel.Controls.Add(btnExtract);
+
+        dlg.Controls.Add(btnPanel);
+        dlg.Controls.Add(chkOverwrite);
+        dlg.Controls.Add(lblNote);
+        dlg.Controls.Add(lblPreview);
+        dlg.Controls.Add(txtFolder);
+        dlg.Controls.Add(lblFolder);
+        dlg.Controls.Add(lblSrc);
+        dlg.CancelButton = btnCancel;
+        dlg.AcceptButton = btnExtract;
+
+        if (dlg.ShowDialog(this) != DialogResult.OK) return;
+
+        string targetFolderName = txtFolder.Text.Trim();
+        bool overwrite = chkOverwrite.Checked;
+        Cursor = Cursors.WaitCursor;
+        try
+        {
+            var result = await LocalZipExtractor.ExtractToSubfolderAsync(zipPath, targetFolderName, overwriteExistingFiles: overwrite);
+            string doneMsg = T("zip.done_status", Path.GetFileName(result.DestinationDirectory), result.ExtractedFileCount, FormatBytes(result.TotalExtractedBytes));
+            EnqueueLog($"[ZIP] {doneMsg} -> {result.DestinationDirectory}");
+            _lblStatus.Text = doneMsg;
+            LoadLocalDirectory(_currentLocalPath, triggerSync: false);
+        }
+        catch (Exception ex)
+        {
+            string errMsg = T("zip.err_failed", ex.Message);
+            EnqueueLog($"[ZIP Error] {errMsg}");
+            MessageBox.Show(this, errMsg, T("zip.dlg_title"), MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
+        finally
+        {
+            Cursor = Cursors.Default;
+        }
     }
 
     private async Task StartPreviewAsync()
@@ -5816,11 +6054,13 @@ public class MainForm : Form
         _transferWatch.Restart();
         try
         {
+            var overwritePol = CreateUploadOverwritePolicy();
+            int configuredWorkers = (int)_numWorkers.Value;
             var res = await _engine.UploadPathsAsync(
                 localTargets,
                 targetRemotePath,
-                (int)_numWorkers.Value,
-                CreateUploadOverwritePolicy(),
+                configuredWorkers,
+                overwritePol,
                 EnqueueLog,
                 UpdateProgressCounters,
                 _transferCts.Token,
@@ -5831,6 +6071,34 @@ public class MainForm : Form
                 remoteArchiveConfig: remoteArchiveConfig,
                 planGuard: planGuard,
                 enableAutoTurbo: _chkAutoTurbo.Checked);
+
+            // v2.5.0: 安全に再試行可能な一時アップロードエラーが残った場合のみ、低並列で 1 回自動リトライする
+            var (autoRetryable, preservedNonRetryable) = FtpTransferEngine.PartitionSafeOneTimeAutoRetryUploadFailures(res);
+            if (autoRetryable.Count > 0 && !_transferCts.IsCancellationRequested)
+            {
+                int retryWorkers = Math.Min(2, Math.Max(1, configuredWorkers));
+                EnqueueLog(T("log.auto_retry_start", autoRetryable.Count, retryWorkers));
+                await Task.Delay(1500, _transferCts.Token);
+                var retryRes = await _engine.RetryFailedItemsAsync(
+                    autoRetryable,
+                    retryWorkers,
+                    skipSameSize: false,
+                    overwritePol,
+                    EnqueueLog,
+                    UpdateProgressCounters,
+                    _transferCts.Token,
+                    backupConfig,
+                    UpdateBackupCounters,
+                    UpdateScanCounters,
+                    localBaseRootDir: _currentLocalPath,
+                    remoteBaseForManifest: targetRemotePath,
+                    confirmUnknownTargetsAsync: ConfirmResolvedUnknownTargetsAsync,
+                    remoteArchiveConfig: remoteArchiveConfig,
+                    planGuard: planGuard,
+                    enableAutoTurbo: false);
+                res = FtpTransferEngine.MergeOneTimeAutoRetryResult(res, retryRes, preservedNonRetryable);
+                EnqueueLog(T("log.auto_retry_done", retryRes.Completed, res.Failed));
+            }
 
             FinishTransfer(T("msg.label_upload"), res);
             await LoadRemoteDirectoryAsync(targetRemotePath);
@@ -6291,7 +6559,7 @@ public class MainForm : Form
         var btnClose = CreateButton(T("common.close"), padH: 12);
         btnClose.Click += (_, _) => form.Close();
 
-        // v2.4.10: 従来の 7 個の個別操作ボタンは「詳細・個別操作 ▾」ドロップダウンへ集約し、迷わず操作できる 5 ボタン構成へ刷新
+        // v2.5.0: 従来の 7 個の個別操作ボタンは「詳細・個別操作 ▾」ドロップダウンへ集約し、迷わず操作できる 5 ボタン構成へ刷新
         var btnInspect = new ToolStripMenuItem(T("recovery.btn_inspect"));
         var btnDownloadCand = new ToolStripMenuItem(T("recovery.btn_download_cand"));
         var btnRestoreSelected = new ToolStripMenuItem(T("recovery.btn_restore_selected"));
@@ -6994,7 +7262,7 @@ public class MainForm : Form
                 var freshResults = await FtpTransferEngine.VerifyRetainedPreservationRecordsFullAsync(snapshot, prog, cts.Token, verifyRunToken: runToken);
                 if (!form.IsDisposed)
                 {
-                    // v2.4.10 (P2-01): 実行トークンは検証完了直後の 1 回表示のみに使用し、画面へ常駐保持しない。
+                    // v2.5.0 (P2-01): 実行トークンは検証完了直後の 1 回表示のみに使用し、画面へ常駐保持しない。
                     refreshRetainedHistoryUi?.Invoke(runToken);
                     var sum = FtpTransferEngine.SummarizePreservationVerificationResults(freshResults.Values);
                     lblVerifyStatus.Text = T("recovery.verify_done_summary", sum.VerifiedCount, sum.PastCachedCount, sum.UnverifiedCount, sum.IssueCount);

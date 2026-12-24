@@ -19295,6 +19295,85 @@ public class FtpTransferEngine : IAsyncDisposable
     /// P2-03 (v1.2.4): 一括再試行の完了後、再送対象から除外して保持していた非再試行項目
     /// （UploadConflict / UnsupportedRemoteEntry）を再試行結果の失敗・キャンセル一覧へ確実に合流保持する。
     /// </summary>
+    /// <summary>
+    /// v2.5.0: アップロード完了後に残った失敗項目のうち、安全に自動リトライ可能な一時エラーのみを抽出する。
+    /// 認証失敗・セキュリティ拒否・キャンセル・バックアップ中断・ManualReview/復旧保留・作業フォルダ境界違反・
+    /// 送信元不在・衝突・550 永続拒否等は絶対に自動再試行せず、安全停止を維持する。
+    /// </summary>
+    public static (List<FailedTransferItem> Retryable, List<FailedTransferItem> NonRetryable) PartitionSafeOneTimeAutoRetryUploadFailures(TransferResult result)
+    {
+        var retryable = new List<FailedTransferItem>();
+        var nonRetryable = new List<FailedTransferItem>();
+        if (result == null ||
+            result.WasCanceled ||
+            result.AuthFailed ||
+            result.SecurityRejected ||
+            result.BackupSummary is { AbortedUpload: true } ||
+            result.Failures == null ||
+            result.Failures.Count == 0)
+        {
+            if (result?.Failures != null) nonRetryable.AddRange(result.Failures);
+            return (retryable, nonRetryable);
+        }
+
+        foreach (var f in result.Failures)
+        {
+            if (IsSafeForOneTimeUploadAutoRetry(f))
+                retryable.Add(f);
+            else
+                nonRetryable.Add(f);
+        }
+        return (retryable, nonRetryable);
+    }
+
+    internal static bool IsSafeForOneTimeUploadAutoRetry(FailedTransferItem item)
+    {
+        if (item == null || item.Job == null || !item.Job.IsUpload) return false;
+        if (item.Job.Kind != TransferJobKind.File) return false;
+        if (string.IsNullOrWhiteSpace(item.Job.LocalPath) || !File.Exists(item.Job.LocalPath)) return false;
+
+        string err = item.ErrorMessage ?? "";
+        if (err.Contains("ManualReview", StringComparison.OrdinalIgnoreCase) ||
+            err.Contains("復旧保留", StringComparison.Ordinal) ||
+            err.Contains("CommitStateUnknown", StringComparison.OrdinalIgnoreCase) ||
+            err.Contains("RecoveryRequired", StringComparison.OrdinalIgnoreCase) ||
+            err.Contains("作業フォルダ", StringComparison.Ordinal) ||
+            err.Contains("読み取り専用", StringComparison.Ordinal) ||
+            err.Contains("同名ディレクトリ", StringComparison.Ordinal) ||
+            err.Contains("同名のディレクトリ", StringComparison.Ordinal) ||
+            err.Contains("シンボリックリンク", StringComparison.Ordinal) ||
+            err.Contains("530", StringComparison.Ordinal) ||
+            err.Contains("550", StringComparison.Ordinal) ||
+            err.Contains("553", StringComparison.Ordinal) ||
+            err.Contains("セキュリティ", StringComparison.Ordinal) ||
+            err.Contains("認証", StringComparison.Ordinal))
+        {
+            return false;
+        }
+        return true;
+    }
+
+    public static TransferResult MergeOneTimeAutoRetryResult(
+        TransferResult firstPass,
+        TransferResult retryPass,
+        IReadOnlyList<FailedTransferItem> preservedNonRetryable)
+    {
+        var mergedFailures = MergePreservedNonRetryableAfterRetry(preservedNonRetryable, retryPass.Failures);
+        return firstPass with
+        {
+            Completed = firstPass.Completed + retryPass.Completed,
+            Skipped = firstPass.Skipped + retryPass.Skipped,
+            Failed = mergedFailures.Count,
+            WasCanceled = firstPass.WasCanceled || retryPass.WasCanceled,
+            AuthFailed = firstPass.AuthFailed || retryPass.AuthFailed,
+            SecurityRejected = firstPass.SecurityRejected || retryPass.SecurityRejected,
+            Failures = mergedFailures,
+            CanceledCount = firstPass.CanceledCount + retryPass.CanceledCount,
+            CanceledItems = retryPass.CanceledItems ?? firstPass.CanceledItems,
+            FatalAbortReason = retryPass.FatalAbortReason ?? firstPass.FatalAbortReason
+        };
+    }
+
     public static List<FailedTransferItem> MergePreservedNonRetryableAfterRetry(
         IReadOnlyList<FailedTransferItem> preservedNonRetryable,
         IReadOnlyList<FailedTransferItem>? retryFailures,
@@ -23191,6 +23270,7 @@ public class FtpTransferEngine : IAsyncDisposable
                 if (autoCommand2Ctx is { Enabled: true, Decision.EnableSingleFlightCoalescing: true } && uploadParentDir != "/" && !autoCommand2Ctx.IsClientQuarantined(activeClient))
                 {
                     var capturedDirCli = activeClient;
+                    var preEnsureToken = uploadBatchOptCtx?.CaptureStoreToken(uploadParentDir);
                     try
                     {
                         var (ensuredOk, wasCoalesced, isStillFresh) = await autoCommand2Ctx.DirectoryEnsureCoalescer.ExecuteAsync(
@@ -23215,16 +23295,29 @@ public class FtpTransferEngine : IAsyncDisposable
                         }
                         else if (ensuredOk)
                         {
-                            uploadBatchOptCtx?.MarkDirectoryEnsured(uploadParentDir, createdByBatch: false);
-                            var fastAfterEnsure = await activeClient.UploadTempFileFastAsync(loc, tmpRem, createRemoteDir: false, progress, tok);
-                            if (fastAfterEnsure == FtpStatus.Success) return fastAfterEnsure;
+                            var markOutcome = uploadBatchOptCtx != null
+                                ? uploadBatchOptCtx.MarkDirectoryEnsuredWithOutcome(uploadParentDir, createdByBatch: false, expectedToken: preEnsureToken)
+                                : MetadataCacheStoreOutcome.Stored;
+                            if (markOutcome != MetadataCacheStoreOutcome.StaleGeneration)
+                            {
+                                var fastAfterEnsure = await activeClient.UploadTempFileFastAsync(loc, tmpRem, createRemoteDir: false, progress, tok);
+                                if (fastAfterEnsure == FtpStatus.Success) return fastAfterEnsure;
+                            }
+                            else
+                            {
+                                autoCommand2Ctx.RecordFallback("dir_ensure_stale_token_rejected");
+                            }
                         }
                     }
                     catch (OperationCanceledException) when (tok.IsCancellationRequested) { throw; }
                     catch { autoCommand2Ctx.RecordFallback("dir_ensure_coalesce_fallback"); }
                 }
+                var preFallbackToken = uploadBatchOptCtx?.CaptureStoreToken(uploadParentDir);
                 var fallbackSt = await activeClient.UploadFileAsync(loc, tmpRem, createRemoteDir: true, progress, tok);
-                if (fallbackSt == FtpStatus.Success) uploadBatchOptCtx?.MarkDirectoryEnsured(uploadParentDir, createdByBatch: false);
+                if (fallbackSt == FtpStatus.Success)
+                {
+                    uploadBatchOptCtx?.MarkDirectoryEnsured(uploadParentDir, createdByBatch: false, expectedToken: preFallbackToken);
+                }
                 return fallbackSt;
             },
             VerifyUploadedTempSizeAsync = (remDir, tmpRem, tok) => VerifyUploadedTempFileSizeAsync(activeClient, remDir, tmpRem, tok),

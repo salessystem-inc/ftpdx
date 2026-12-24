@@ -1,3 +1,17 @@
+## [2.5.0] - 2026-12-24
+
+### 使い勝手大幅改善 5 項目 ＋ Auto-Command 2.0 最終安定化（v2.4.10 レビュー P2 全3件完了・Schema 13 / マニフェスト Schema 3 維持）
+- **① 左ペイン（ローカル）を常に更新日時順（新しい順）で表示**: Windows 版（`MainForm.cs`）および macOS・Linux 版（`MainWindow.cs`）のローカル一覧の既定ソートを更新日時・降順へ統一し、フォルダ切替・更新時も常に新しいファイルが上部に並ぶよう改善。
+- **② 行選択でチェックボックスを自動 ON**: ローカル／リモート双方の一覧でファイル・フォルダ行を選択すると左側のチェックボックスが自動で ON になるよう改善（チェックボックス直接クリックによる手動解除、`..` 親フォルダ除外、選択解除／`Esc`、Ctrl/Shift 複数選択と両立）。
+- **③ アップロードエラー時の安全な 1 回自動リトライ**: 転送完了後に一時的な通信エラー等で失敗が残った場合、認証失敗・セキュリティ拒否・キャンセル・バックアップ中断・`ManualReview`/復旧保留・550 永続拒否・送信元不在等の安全停止項目を除外したうえで、1.5 秒待機後に最大 2 並列で 1 回だけ自動再試行する処理を追加（`FtpTransferEngine.PartitionSafeOneTimeAutoRetryUploadFailures` / `MergeOneTimeAutoRetryResult`）。
+- **④ ローカル ZIP のその場展開（名前変更可・ファイル散乱防止）**: `LocalZipExtractor`（`src/FTPDX.Core/LocalZipExtractor.cs`）を新設し、ローカル一覧で `.zip` を右クリック →「ZIP をここに展開...」から展開可能に。親フォルダへの大量ファイル散乱を防ぐため常に指定サブフォルダ（既定＝ZIP名と同名、自由に変更可能）配下へ展開し、Zip Slip（`../` 脱出）防御・Shift_JIS (CP932) / UTF-8 両対応を実装。
+- **⑤ アップロード前確認ダイアログの強化（既定 ON・ブックマーク名表示・省略設定保存）**: `AppSettings.ConfirmBeforeUpload`（既定 `true`、既存設定移行時も既定 ON）を追加。上書き候補ありなら「（ブックマーク名）に上書きアップロードしますが間違いありませんか？」、上書きなしなら「（ブックマーク名）にアップロードしますが間違いありませんか？」を表示し、「次回からこの確認を省略する（設定に保存）」チェックおよび転送設定パネルから ON/OFF 切替可能に（`StrictConfirm` 保護サーバーでは引き続き厳格確認を維持）。
+- **v2.4.10 レビュー P2 全 3 件の修正**:
+  - **P2-01**: `BoundedSmartMetadataCache.TryVerifyVersionAndExecuteLocked()` と `UploadBatchOptimizationContext.MarkDirectoryEnsuredWithOutcome()` により、Single-Flight 確認・フォールバック転送・事前作成の `MarkDirectoryEnsured` でも開始前世代トークンをキャッシュロック内で原子検証。
+  - **P2-02**: ベンチマークで `ActualTransferredBytes`（転送カウンター実測値、0 は 0・未計測は `null`/`N/A`）と `VerifiedDataBytes`（SHA-256 照合容量）、および `PeakWorkingSetMiB` と `EndWorkingSetMiB` を完全分離。
+  - **P2-03**: ベンチマーク実行ごとに実行 ID 付きの独立サブフォルダ（`v2.5.0_<日時>_<件数>files_<並列>w_<id>/results.csv` / `results.json`）を自動生成し、再実行時の過去結果上書きを防止（PowerShell / Shell 統一）。
+- **回帰テスト追加（`AutoCommand2Tests.cs` 計 26 `[Fact]`）**: `MarkDirectoryEnsured` 世代トークン検証、ベンチマーク実転送量／照合量＆ピーク／終了メモリ分離、`LocalZipExtractor`（展開・改名・Zip Slip 遮断）・`ConfirmBeforeUpload` 移行・1 回自動リトライ仕分けのテスト 3 件を追加。
+
 ## [2.4.10] - 2026-12-24
 
 ### Auto-Command 2.0 最終安定化 ― 巨大フォルダ世代判定・再接続時 PreScan 無効化・ベンチマーク異常時精度確立（v2.4.9 レビュー P2 全3件対応・Schema 13 / マニフェスト Schema 3 維持）

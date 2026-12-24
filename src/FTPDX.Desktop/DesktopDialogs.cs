@@ -2050,5 +2050,150 @@ internal static class DesktopDialogs
         await win.ShowDialog(owner);
         return confirmed;
     }
-}
 
+    public sealed record UploadConfirmDialogResult(bool Confirmed, bool SkipFuture);
+    public sealed record ExtractZipDialogResult(string DestinationFolderName, bool OverwriteExisting);
+
+    public static async Task<UploadConfirmDialogResult> ShowUploadConfirmWithSkipOptionAsync(
+        Window owner,
+        string title,
+        string headline,
+        string detailsText,
+        DesktopTheme theme,
+        bool isOverwriteWarning)
+    {
+        var dlg = CreateBaseDialog(title, 580, 410, theme, resizable: true);
+        var root = new DockPanel { Margin = new Thickness(16) };
+
+        var lblHead = new TextBlock
+        {
+            Text = headline,
+            FontWeight = FontWeight.Bold,
+            FontSize = 14,
+            Foreground = isOverwriteWarning ? theme.AccentWarning : theme.TextPrimary,
+            TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(0, 0, 0, 10)
+        };
+        DockPanel.SetDock(lblHead, Dock.Top);
+
+        var chkSkip = new CheckBox
+        {
+            Content = T("msg.upload_confirm_skip_future"),
+            IsChecked = false,
+            Foreground = theme.TextSecondary,
+            Margin = new Thickness(0, 10, 0, 6)
+        };
+        DockPanel.SetDock(chkSkip, Dock.Bottom);
+
+        var btnPanel = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            HorizontalAlignment = HorizontalAlignment.Right,
+            Spacing = 8,
+            Margin = new Thickness(0, 8, 0, 0)
+        };
+        var btnCancel = MakeButton(T("common.cancel"), theme);
+        var btnOk = MakeButton(T("common.ok"), theme, isOverwriteWarning ? theme.AccentWarning : theme.AccentSuccess);
+        btnCancel.Click += (_, _) => dlg.Close(new UploadConfirmDialogResult(false, false));
+        btnOk.Click += (_, _) => dlg.Close(new UploadConfirmDialogResult(true, chkSkip.IsChecked == true));
+        btnPanel.Children.Add(btnCancel);
+        btnPanel.Children.Add(btnOk);
+        DockPanel.SetDock(btnPanel, Dock.Bottom);
+
+        var txtDetails = new TextBox
+        {
+            Text = detailsText,
+            IsReadOnly = true,
+            AcceptsReturn = true,
+            TextWrapping = TextWrapping.Wrap,
+            Background = theme.BgSubPanel,
+            Foreground = theme.TextPrimary,
+            BorderBrush = theme.BorderBrush
+        };
+
+        root.Children.Add(lblHead);
+        root.Children.Add(btnPanel);
+        root.Children.Add(chkSkip);
+        root.Children.Add(txtDetails);
+        dlg.Content = root;
+
+        return await dlg.ShowDialog<UploadConfirmDialogResult?>(owner) ?? new UploadConfirmDialogResult(false, false);
+    }
+
+    public static async Task<ExtractZipDialogResult?> ShowExtractZipDialogAsync(
+        Window owner,
+        string zipFilePath,
+        string parentDir,
+        string defaultFolderName,
+        DesktopTheme theme)
+    {
+        var dlg = CreateBaseDialog(T("zip.dlg_title"), 540, 290, theme, resizable: false);
+        var root = new DockPanel { Margin = new Thickness(16) };
+
+        var stack = new StackPanel { Spacing = 8 };
+        var lblSrc = new TextBlock { Text = T("zip.dlg_source", Path.GetFileName(zipFilePath)), FontWeight = FontWeight.Bold, TextWrapping = TextWrapping.Wrap };
+        var lblFolder = new TextBlock { Text = T("zip.dlg_folder_label") };
+        var txtFolder = new TextBox { Text = defaultFolderName, Background = theme.BgInput, Foreground = theme.TextPrimary };
+        var lblPreview = new TextBlock { Foreground = theme.TextSecondary, FontSize = 11, TextWrapping = TextWrapping.Wrap };
+        var lblNote = new TextBlock { Text = T("zip.dlg_note"), Foreground = theme.TextSecondary, FontSize = 11, TextWrapping = TextWrapping.Wrap };
+        var chkOverwrite = new CheckBox { Content = T("zip.dlg_overwrite"), IsChecked = false };
+
+        void UpdatePreview()
+        {
+            string n = (txtFolder.Text ?? "").Trim();
+            lblPreview.Text = T("zip.dlg_dest_preview", string.IsNullOrEmpty(n) ? parentDir : Path.Combine(parentDir, n));
+        }
+        txtFolder.TextChanged += (_, _) => UpdatePreview();
+        UpdatePreview();
+
+        stack.Children.Add(lblSrc);
+        stack.Children.Add(lblFolder);
+        stack.Children.Add(txtFolder);
+        stack.Children.Add(lblPreview);
+        stack.Children.Add(lblNote);
+        stack.Children.Add(chkOverwrite);
+
+        var btnPanel = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            HorizontalAlignment = HorizontalAlignment.Right,
+            Spacing = 8,
+            Margin = new Thickness(0, 12, 0, 0)
+        };
+        var btnCancel = MakeButton(T("common.cancel"), theme);
+        var btnExtract = MakeButton(T("zip.dlg_extract_btn"), theme, theme.AccentPrimary);
+        btnCancel.Click += (_, _) => dlg.Close(null);
+        btnExtract.Click += async (_, _) =>
+        {
+            string chosen = (txtFolder.Text ?? "").Trim();
+            if (string.IsNullOrWhiteSpace(chosen))
+            {
+                await ShowMessageAsync(dlg, T("zip.dlg_title"), T("zip.err_folder_required"), theme);
+                return;
+            }
+            try
+            {
+                string resolved = LocalZipExtractor.ResolveSafeDestinationDirectory(parentDir, chosen);
+                if (Directory.Exists(resolved))
+                {
+                    bool proceed = await ShowConfirmAsync(dlg, T("zip.dlg_title"), T("zip.confirm_existing_dir", chosen), theme);
+                    if (!proceed) return;
+                }
+                dlg.Close(new ExtractZipDialogResult(chosen, chkOverwrite.IsChecked == true));
+            }
+            catch (Exception ex)
+            {
+                await ShowMessageAsync(dlg, T("zip.dlg_title"), ex.Message, theme);
+            }
+        };
+        btnPanel.Children.Add(btnCancel);
+        btnPanel.Children.Add(btnExtract);
+        DockPanel.SetDock(btnPanel, Dock.Bottom);
+
+        root.Children.Add(btnPanel);
+        root.Children.Add(stack);
+        dlg.Content = root;
+
+        return await dlg.ShowDialog<ExtractZipDialogResult?>(owner);
+    }
+}

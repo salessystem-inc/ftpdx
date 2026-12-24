@@ -1,3 +1,16 @@
+## [2.5.0] - 2026-12-24
+
+### 5 Usability Enhancements + Auto-Command 2.0 Final Stabilization (All 3 v2.4.10 P2 Findings Resolved; Journal Schema 13 & Manifest Schema 3 Preserved)
+- **Local Pane Sorted by Modified Time (Newest First)**: Defaulted the local file pane on Windows (`MainForm.cs`) and macOS/Linux (`MainWindow.cs`) to Modified Descending on load and directory refresh.
+- **Auto-Check Checkbox on Row Selection**: Selecting items in either the local or remote file list automatically checks their checkboxes (excluding `..`, while preserving explicit checkbox unchecking, `Esc` / Clear Selection, and Ctrl/Shift multi-select).
+- **Safe One-Time Automatic Upload Retry**: Added `FtpTransferEngine.PartitionSafeOneTimeAutoRetryUploadFailures()` and `MergeOneTimeAutoRetryResult()` so transient upload failures automatically retry once after a 1.5s cooldown at low concurrency (max 2 workers) without ever retrying safety stops (`ManualReviewRequired`, `550`, `530`, cancellations, workspace violations, or missing source files).
+- **In-Place Local ZIP Extraction (Editable Folder Name & Scatter Prevention)**: Added `LocalZipExtractor` (`src/FTPDX.Core/LocalZipExtractor.cs`) and local context menu item "Extract ZIP Here..." on Windows/macOS/Linux; always extracts into a named subfolder (default = ZIP stem, customizable) to prevent scattering files into the parent directory, with Zip Slip (`../`) blocking and CP932/UTF-8 filename support.
+- **Upload Confirmation Dialog with Bookmark Name & Optional "Skip Future" Persistence**: Added `AppSettings.ConfirmBeforeUpload` (default `true`); displays `"Overwrite-upload to "<Bookmark>" — are you sure?"` or `"Upload to "<Bookmark>" — are you sure?"` with a `"Skip this confirmation from next time"` checkbox and transfer-settings toggle (`StrictConfirm` protected servers always remain enforced).
+- **v2.4.10 Review P2 Fixes (3/3)**:
+  - **P2-01**: Token-verified `MarkDirectoryEnsuredWithOutcome()` under the cache lock (`TryVerifyVersionAndExecuteLocked()`).
+  - **P2-02**: Separated `ActualTransferredBytes` from `VerifiedDataBytes` and `PeakWorkingSetMiB` from `EndWorkingSetMiB` in benchmarks.
+  - **P2-03**: Auto-generated unique run-ID output folders (`v2.5.0_<timestamp>_<files>files_<workers>w_<id>/results.csv` & `results.json`) in both PowerShell and Shell benchmark scripts.
+
 ## [2.4.10] - 2026-12-24
 
 ### Auto-Command 2.0 Final Stabilization — Generation-Fenced Oversized Rejections, Reconnect PreScan Invalidation & Benchmark Error Accuracy (All 3 v2.4.9 P2 Findings Resolved; Journal Schema 13 & Manifest Schema 3 Preserved)

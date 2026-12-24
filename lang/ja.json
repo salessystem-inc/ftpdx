@@ -768,6 +768,26 @@
     "msg.conn_invalid_webdav_url_path": "WebDAV URL のパス部に不正または曖昧な文字・パーセント表記が含まれています ({0})。誤接続を防ぐため接続・保存を中止しました。",
     "msg.conn_invalid_host_port_input": "接続先ホスト／ポートの入力形式が不正です ({0})。正しいホスト名、host:port、または完全な URL を入力してください。",
     "action.auto_command2": "⚡ Auto-Command 2.0",
-    "tip.auto_command2": "通信コマンドの重複排除・同時問い合わせ統合・Smart Metadata Cache・PreSwap 最適化を自動適用します（OFF で v2.3 互換の安全通信経路へ切替）。"
+    "tip.auto_command2": "通信コマンドの重複排除・同時問い合わせ統合・Smart Metadata Cache・PreSwap 最適化を自動適用します（OFF で v2.3 互換の安全通信経路へ切替）。",
+    "ctx.local.extract_zip": "ZIP をここに展開...",
+    "zip.dlg_title": "ZIP ファイルの展開",
+    "zip.dlg_source": "対象 ZIP ファイル: {0}",
+    "zip.dlg_folder_label": "展開先フォルダ名（現在のフォルダ内に作成）:",
+    "zip.dlg_dest_preview": "展開先パス: {0}",
+    "zip.dlg_note": "※ 親フォルダ内に大量のファイルが直接散乱しないよう、必ず指定名のサブフォルダ配下へ展開します。",
+    "zip.dlg_overwrite": "展開先フォルダ内の同名ファイルを上書きする",
+    "zip.dlg_extract_btn": "展開する",
+    "zip.err_select_one": "展開する .zip ファイルを 1 つ選択してください。",
+    "zip.err_folder_required": "展開先フォルダ名を入力してください。",
+    "zip.confirm_existing_dir": "展開先フォルダ '{0}' は既に存在します。\n同じフォルダへ展開してよろしいですか？（同名ファイルがある場合は上書き設定に従います）",
+    "zip.done_status": "ZIP 展開完了: {0} ({1:N0} ファイル / {2})",
+    "zip.err_failed": "ZIP の展開に失敗しました: {0}",
+    "action.confirm_before_upload": "アップロード前に確認",
+    "tip.confirm_before_upload": "アップロード実行前に送信先ブックマーク名を確認するダイアログを表示します（上書き事故防止・既定ON）",
+    "msg.upload_confirm_bookmark_overwrite": "「{0}」に上書きアップロードしますが間違いありませんか？",
+    "msg.upload_confirm_bookmark_normal": "「{0}」にアップロードしますが間違いありませんか？",
+    "msg.upload_confirm_skip_future": "次回からこの確認を省略する（設定に保存）",
+    "log.auto_retry_start": "[自動リトライ 1/1] アップロードエラー {0:N0} 件を検出したため、安全に再試行可能な項目を低並列 ({1}並列) で自動再試行します...",
+    "log.auto_retry_done": "[自動リトライ 1/1 完了] 追加成功: {0:N0} 件 / 残存エラー: {1:N0} 件"
   }
 }

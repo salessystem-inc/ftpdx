@@ -563,6 +563,30 @@ public sealed class BoundedSmartMetadataCache
             scope, directoryPath, items, hasDotVisibility, fromStructuredListing,
             wasCreatedByBatch, directoryExists, expectedToken) == MetadataCacheStoreOutcome.Stored;
 
+    /// <summary>
+    /// v2.4.10 / v2.5.0 (P2-01): 既存のキャッシュロック内で世代トークン・サイト接続世代を検証し、
+    /// 最新世代に一致した場合のみ onAcceptedLocked を原子実行する。
+    /// </summary>
+    public MetadataCacheStoreOutcome TryVerifyVersionAndExecuteLocked(
+        ScopeIdentity scope,
+        string directoryPath,
+        CacheVersionToken? expectedToken,
+        Action onAcceptedLocked)
+    {
+        string normDir = FtpTransferEngine.NormalizeRemotePath(directoryPath);
+        var key = (scope, normDir);
+        lock (_sync)
+        {
+            if (IsStoreRequestStaleLocked(key, expectedToken))
+            {
+                Interlocked.Increment(ref _staleStoreRejections);
+                return MetadataCacheStoreOutcome.StaleGeneration;
+            }
+            onAcceptedLocked();
+            return MetadataCacheStoreOutcome.Stored;
+        }
+    }
+
     private bool IsStoreRequestStaleLocked((ScopeIdentity Scope, string DirectoryPath) key, CacheVersionToken? expectedToken)
     {
         if (!string.IsNullOrWhiteSpace(key.Scope.SiteKey) &&

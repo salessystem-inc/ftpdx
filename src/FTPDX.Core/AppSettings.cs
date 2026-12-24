@@ -47,6 +47,8 @@ public class AppSettings
     public bool EnableAutoReevaluateManualReview { get; set; } = true;
     public bool SkipSameSize { get; set; } = true;
     public bool AlwaysOverwriteOnUpload { get; set; } = false;
+    // v2.5.0: アップロード前の確認ダイアログ表示（既定 ON、ダイアログの「確認を省略」で OFF 保存可能）
+    public bool ConfirmBeforeUpload { get; set; } = true;
     public bool EnableUploadBackup { get; set; } = false;
     public string UploadBackupDir { get; set; } = "";
     public RemoteOldFileArchiveMode RemoteOldFileArchiveMode { get; set; } = RemoteOldFileArchiveMode.Off;
@@ -111,6 +113,7 @@ public static class AppSettingsManager
         bool hasExplicitAutoCompression = false;
         bool hasExplicitAutoPipeline = false;
         bool hasExplicitAutoCommand2 = false;
+        bool hasExplicitConfirmBeforeUpload = false;
         bool hasExplicitAutoRecoveryMode = false;
         bool hasExplicitCircuitBreaker = false;
         bool hasExplicitReevaluateManualReview = false;
@@ -132,6 +135,8 @@ public static class AppSettingsManager
                         hasExplicitAutoPipeline = true;
                     if (string.Equals(prop.Name, nameof(AppSettings.EnableAutoCommand2), StringComparison.OrdinalIgnoreCase))
                         hasExplicitAutoCommand2 = true;
+                    if (string.Equals(prop.Name, nameof(AppSettings.ConfirmBeforeUpload), StringComparison.OrdinalIgnoreCase))
+                        hasExplicitConfirmBeforeUpload = true;
                     if (string.Equals(prop.Name, nameof(AppSettings.AutoRecoveryMode), StringComparison.OrdinalIgnoreCase))
                         hasExplicitAutoRecoveryMode = true;
                     if (string.Equals(prop.Name, nameof(AppSettings.EnableAutoRecoveryCircuitBreaker), StringComparison.OrdinalIgnoreCase))
@@ -220,6 +225,12 @@ public static class AppSettingsManager
         if (!hasExplicitAutoCommand2 && !loaded.UserExplicitlyConfiguredAutoCommand2 && (!hasExplicitSettingsVersion || loaded.SettingsVersion < 9))
         {
             loaded.EnableAutoCommand2 = true;
+        }
+
+        // v2.5.0: ConfirmBeforeUpload 未記載の既存設定ファイルは既定 ON (true) で安全移行する
+        if (!hasExplicitConfirmBeforeUpload)
+        {
+            loaded.ConfirmBeforeUpload = true;
         }
 
         loaded.SettingsVersion = AppSettings.CurrentSettingsVersion;

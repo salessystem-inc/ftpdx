@@ -768,6 +768,26 @@
     "msg.conn_invalid_webdav_url_path": "The WebDAV URL path contains an invalid or ambiguous escape sequence or path separator ({0}). Connection/save was aborted to prevent connecting to the wrong path.",
     "msg.conn_invalid_host_port_input": "The host/port input format is invalid ({0}). Enter a valid hostname, host:port, or full URL.",
     "action.auto_command2": "⚡ Auto-Command 2.0",
-    "tip.auto_command2": "Automatically deduplicates commands, coalesces concurrent queries, reuses bounded metadata cache, and optimizes PreSwap round-trips (OFF uses legacy v2.3 command path)."
+    "tip.auto_command2": "Automatically deduplicates commands, coalesces concurrent queries, reuses bounded metadata cache, and optimizes PreSwap round-trips (OFF uses legacy v2.3 command path).",
+    "ctx.local.extract_zip": "Extract ZIP Here...",
+    "zip.dlg_title": "Extract ZIP Archive",
+    "zip.dlg_source": "Source ZIP File: {0}",
+    "zip.dlg_folder_label": "Destination subfolder name (created inside current folder):",
+    "zip.dlg_dest_preview": "Destination path: {0}",
+    "zip.dlg_note": "* Files are always extracted inside the specified subfolder to prevent scattering files into the parent folder.",
+    "zip.dlg_overwrite": "Overwrite existing files inside the destination folder",
+    "zip.dlg_extract_btn": "Extract",
+    "zip.err_select_one": "Please select a single .zip file to extract.",
+    "zip.err_folder_required": "Please enter a destination folder name.",
+    "zip.confirm_existing_dir": "Destination folder '{0}' already exists.\nContinue extracting into this folder?",
+    "zip.done_status": "ZIP extracted: {0} ({1:N0} files / {2})",
+    "zip.err_failed": "Failed to extract ZIP archive: {0}",
+    "action.confirm_before_upload": "Confirm before upload",
+    "tip.confirm_before_upload": "Show a confirmation dialog displaying the target bookmark name before uploading (prevents accidental overwrites; default ON).",
+    "msg.upload_confirm_bookmark_overwrite": "Overwrite-upload to \"{0}\" — are you sure?",
+    "msg.upload_confirm_bookmark_normal": "Upload to \"{0}\" — are you sure?",
+    "msg.upload_confirm_skip_future": "Skip this confirmation from next time (save to settings)",
+    "log.auto_retry_start": "[Auto-Retry 1/1] Detected {0:N0} upload error(s); automatically retrying safely retryable item(s) at low concurrency ({1} workers)...",
+    "log.auto_retry_done": "[Auto-Retry 1/1 Done] Recovered: {0:N0} / Remaining errors: {1:N0}"
   }
 }

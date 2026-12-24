@@ -7,7 +7,7 @@ RTTS="0,50,100"
 MODES="OverwriteUpload"
 BACKUP="0,1"
 TIMEOUT_SECONDS=0
-OUTPUT_DIR="./benchmark_results_v2410"
+OUTPUT_DIR="./benchmark_results_v250"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -25,8 +25,13 @@ done
 
 mkdir -p "$OUTPUT_DIR"
 ABS_OUT="$(cd "$OUTPUT_DIR" && pwd)"
+STAMP="$(date -u +%Y%m%d_%H%M%S)"
+SHORT_ID="$(printf '%06x' $((RANDOM * 256 + RANDOM % 256)))"
+RUN_ID="v2.5.0_${STAMP}_${FILES}files_${WORKERS}w_${SHORT_ID}"
+RUN_FOLDER="${ABS_OUT}/${RUN_ID}"
 
 export FTPDX_BENCH_RUN=1
+export FTPDX_BENCH_RUN_ID="$RUN_ID"
 export FTPDX_BENCH_RTTS="$RTTS"
 export FTPDX_BENCH_FILES="$FILES"
 export FTPDX_BENCH_ITERATIONS="$ITERATIONS"
@@ -40,8 +45,9 @@ else
 fi
 export FTPDX_BENCH_OUTDIR="$ABS_OUT"
 
-echo "=== FTPDX v2.4.10 Auto-Command 2.0 Loopback WAN Benchmark ==="
-echo "Files: $FILES | Iterations: $ITERATIONS | Workers: $WORKERS | Modes: $MODES | Backup: $BACKUP | Delays: $RTTS ms | Timeout: ${TIMEOUT_SECONDS}s (0=auto-scaled)"
+echo "=== FTPDX v2.5.0 Auto-Command 2.0 Loopback WAN Benchmark ==="
+echo "RunId: $RUN_ID | Files: $FILES | Iterations: $ITERATIONS | Workers: $WORKERS | Modes: $MODES | Backup: $BACKUP | Delays: $RTTS ms"
+echo "Output Folder (unique per run): $RUN_FOLDER"
 
 set +e
 dotnet test tests/FTPDX.Core.Tests/FTPDX.Core.Tests.csproj -c Release \
@@ -50,9 +56,9 @@ dotnet test tests/FTPDX.Core.Tests/FTPDX.Core.Tests.csproj -c Release \
 BENCH_EXIT=$?
 set -e
 
-echo "Raw CSV : $ABS_OUT/ftpdx_v2410_wan_benchmark.csv"
-echo "Raw JSON: $ABS_OUT/ftpdx_v2410_wan_benchmark.json"
+echo "Raw CSV : $RUN_FOLDER/results.csv"
+echo "Raw JSON: $RUN_FOLDER/results.json"
 if [[ "$BENCH_EXIT" -ne 0 ]]; then
-  echo "ERROR: Benchmark finished with one or more failed/timed-out conditions (exit code $BENCH_EXIT). Raw data was preserved." >&2
+  echo "ERROR: Benchmark finished with one or more failed/timed-out conditions (exit code $BENCH_EXIT). Raw data preserved at $RUN_FOLDER." >&2
   exit "$BENCH_EXIT"
 fi
