@@ -149,6 +149,15 @@ public sealed class AutoCommand2Tests : IDisposable
                                             await writer.WriteLineAsync("257 Created");
                                             break;
                                         }
+                                        case "EPSV":
+                                        {
+                                            try { dataL?.Stop(); } catch { }
+                                            dataL = new TcpListener(IPAddress.Loopback, 0);
+                                            dataL.Start();
+                                            int dp = ((IPEndPoint)dataL.LocalEndpoint).Port;
+                                            await writer.WriteLineAsync($"229 Entering Extended Passive Mode (|||{dp}|)");
+                                            break;
+                                        }
                                         case "PASV":
                                         {
                                             try { dataL?.Stop(); } catch { }
@@ -161,14 +170,22 @@ public sealed class AutoCommand2Tests : IDisposable
                                         case "SIZE":
                                         {
                                             string lp = ResolveLocal(ResolveRel(arg));
-                                            if (File.Exists(lp)) await writer.WriteLineAsync($"213 {new FileInfo(lp).Length}");
+                                            long? sz = null;
+                                            try { if (File.Exists(lp)) sz = new FileInfo(lp).Length; }
+                                            catch (IOException) { }
+                                            catch (UnauthorizedAccessException) { }
+                                            if (sz.HasValue) await writer.WriteLineAsync($"213 {sz.Value}");
                                             else await writer.WriteLineAsync("550 File not found");
                                             break;
                                         }
                                         case "MDTM":
                                         {
                                             string lp = ResolveLocal(ResolveRel(arg));
-                                            if (File.Exists(lp)) await writer.WriteLineAsync($"213 {File.GetLastWriteTimeUtc(lp):yyyyMMddHHmmss}");
+                                            DateTime? mt = null;
+                                            try { if (File.Exists(lp)) mt = File.GetLastWriteTimeUtc(lp); }
+                                            catch (IOException) { }
+                                            catch (UnauthorizedAccessException) { }
+                                            if (mt.HasValue) await writer.WriteLineAsync($"213 {mt.Value:yyyyMMddHHmmss}");
                                             else await writer.WriteLineAsync("550 File not found");
                                             break;
                                         }
@@ -177,17 +194,32 @@ public sealed class AutoCommand2Tests : IDisposable
                                             if (!supportMlst) { await writer.WriteLineAsync("502 Command not implemented"); break; }
                                             string rel = ResolveRel(arg);
                                             string lp = ResolveLocal(rel);
-                                            if (File.Exists(lp))
+                                            long? fSz = null;
+                                            DateTime fMod = DateTime.UtcNow;
+                                            try
                                             {
-                                                var fi = new FileInfo(lp);
+                                                if (File.Exists(lp))
+                                                {
+                                                    var fi = new FileInfo(lp);
+                                                    fSz = fi.Length;
+                                                    fMod = fi.LastWriteTimeUtc;
+                                                }
+                                            }
+                                            catch (IOException) { fSz = null; }
+                                            catch (UnauthorizedAccessException) { fSz = null; }
+
+                                            if (fSz.HasValue)
+                                            {
                                                 await writer.WriteLineAsync($"250-Listing {rel}");
-                                                await writer.WriteLineAsync($" type=file;size={fi.Length};modify={fi.LastWriteTimeUtc:yyyyMMddHHmmss}; {rel}");
+                                                await writer.WriteLineAsync($" type=file;size={fSz.Value};modify={fMod:yyyyMMddHHmmss}; {rel}");
                                                 await writer.WriteLineAsync("250 End");
                                             }
                                             else if (Directory.Exists(lp))
                                             {
+                                                DateTime dMod = DateTime.UtcNow;
+                                                try { dMod = Directory.GetLastWriteTimeUtc(lp); } catch { }
                                                 await writer.WriteLineAsync($"250-Listing {rel}");
-                                                await writer.WriteLineAsync($" type=dir;modify={Directory.GetLastWriteTimeUtc(lp):yyyyMMddHHmmss}; {rel}");
+                                                await writer.WriteLineAsync($" type=dir;modify={dMod:yyyyMMddHHmmss}; {rel}");
                                                 await writer.WriteLineAsync("250 End");
                                             }
                                             else await writer.WriteLineAsync("550 No such file or directory");
@@ -197,30 +229,50 @@ public sealed class AutoCommand2Tests : IDisposable
                                         case "LIST":
                                         {
                                             string rawTarget = arg.Trim();
-                                            if (rawTarget.StartsWith("-a", StringComparison.OrdinalIgnoreCase)) rawTarget = rawTarget[2..].Trim();
+                                            while (rawTarget.StartsWith("-", StringComparison.Ordinal))
+                                            {
+                                                int nsp = rawTarget.IndexOf(' ');
+                                                rawTarget = nsp > 0 ? rawTarget[(nsp + 1)..].TrimStart() : "";
+                                            }
                                             string rel = ResolveRel(rawTarget);
                                             string lp = ResolveLocal(rel);
                                             if (!Directory.Exists(lp) && !File.Exists(lp)) { await writer.WriteLineAsync("550 Not found"); break; }
                                             await writer.WriteLineAsync("150 Opening data connection");
-                                            using (var dCli = await dataL!.AcceptTcpClientAsync(cts.Token))
-                                            using (var dSw = new StreamWriter(dCli.GetStream(), new UTF8Encoding(false)) { NewLine = "\r\n", AutoFlush = true })
+                                            try
                                             {
-                                                if (Directory.Exists(lp))
+                                                using (var dCli = await dataL!.AcceptTcpClientAsync(cts.Token))
+                                                using (var dSw = new StreamWriter(dCli.GetStream(), new UTF8Encoding(false)) { NewLine = "\r\n", AutoFlush = true })
                                                 {
-                                                    foreach (string d in Directory.GetDirectories(lp))
+                                                    if (Directory.Exists(lp))
                                                     {
-                                                        var di = new DirectoryInfo(d);
-                                                        if (cmd == "MLSD") await dSw.WriteLineAsync($"type=dir;modify={di.LastWriteTimeUtc:yyyyMMddHHmmss}; {di.Name}");
-                                                        else await dSw.WriteLineAsync($"drwxr-xr-x 1 user group 0 Dec 21 00:00 {di.Name}");
-                                                    }
-                                                    foreach (string f in Directory.GetFiles(lp))
-                                                    {
-                                                        var fi = new FileInfo(f);
-                                                        if (cmd == "MLSD") await dSw.WriteLineAsync($"type=file;size={fi.Length};modify={fi.LastWriteTimeUtc:yyyyMMddHHmmss}; {fi.Name}");
-                                                        else await dSw.WriteLineAsync($"-rw-r--r-- 1 user group {fi.Length} Dec 21 00:00 {fi.Name}");
+                                                        foreach (string d in Directory.GetDirectories(lp))
+                                                        {
+                                                            try
+                                                            {
+                                                                var di = new DirectoryInfo(d);
+                                                                if (cmd == "MLSD") await dSw.WriteLineAsync($"type=dir;modify={di.LastWriteTimeUtc:yyyyMMddHHmmss}; {di.Name}");
+                                                                else await dSw.WriteLineAsync($"drwxr-xr-x 1 user group 0 Dec 21 00:00 {di.Name}");
+                                                            }
+                                                            catch (IOException) { }
+                                                            catch (UnauthorizedAccessException) { }
+                                                        }
+                                                        foreach (string f in Directory.GetFiles(lp))
+                                                        {
+                                                            try
+                                                            {
+                                                                var fi = new FileInfo(f);
+                                                                long len = fi.Length;
+                                                                DateTime mod = fi.LastWriteTimeUtc;
+                                                                if (cmd == "MLSD") await dSw.WriteLineAsync($"type=file;size={len};modify={mod:yyyyMMddHHmmss}; {fi.Name}");
+                                                                else await dSw.WriteLineAsync($"-rw-r--r-- 1 user group {len} Dec 21 00:00 {fi.Name}");
+                                                            }
+                                                            catch (IOException) { }
+                                                            catch (UnauthorizedAccessException) { }
+                                                        }
                                                     }
                                                 }
                                             }
+                                            finally { try { dataL?.Stop(); dataL = null; } catch { } }
                                             await writer.WriteLineAsync("226 Transfer complete");
                                             break;
                                         }
@@ -229,12 +281,16 @@ public sealed class AutoCommand2Tests : IDisposable
                                             string lp = ResolveLocal(ResolveRel(arg));
                                             Directory.CreateDirectory(Path.GetDirectoryName(lp)!);
                                             await writer.WriteLineAsync("150 Ok to send data");
-                                            using var dCli = await dataL!.AcceptTcpClientAsync(cts.Token);
-                                            using (var dNs = dCli.GetStream())
-                                            using (var fs = new FileStream(lp, FileMode.Create, FileAccess.Write, FileShare.None))
+                                            try
                                             {
-                                                await dNs.CopyToAsync(fs, cts.Token);
+                                                using (var dCli = await dataL!.AcceptTcpClientAsync(cts.Token))
+                                                using (var dNs = dCli.GetStream())
+                                                using (var fs = new FileStream(lp, FileMode.Create, FileAccess.Write, FileShare.None))
+                                                {
+                                                    await dNs.CopyToAsync(fs, cts.Token);
+                                                }
                                             }
+                                            finally { try { dataL?.Stop(); dataL = null; } catch { } }
                                             await writer.WriteLineAsync("226 Transfer complete");
                                             break;
                                         }
@@ -243,13 +299,19 @@ public sealed class AutoCommand2Tests : IDisposable
                                             string lp = ResolveLocal(ResolveRel(arg));
                                             if (!File.Exists(lp)) { await writer.WriteLineAsync("550 Not found"); break; }
                                             await writer.WriteLineAsync("150 Opening data connection");
-                                            using (var dCli = await dataL!.AcceptTcpClientAsync(cts.Token))
-                                            using (var dNs = dCli.GetStream())
-                                            using (var fs = new FileStream(lp, FileMode.Open, FileAccess.Read, FileShare.Read))
+                                            bool retrOk = true;
+                                            try
                                             {
-                                                await fs.CopyToAsync(dNs, cts.Token);
+                                                using (var dCli = await dataL!.AcceptTcpClientAsync(cts.Token))
+                                                using (var dNs = dCli.GetStream())
+                                                using (var fs = new FileStream(lp, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                                                {
+                                                    await fs.CopyToAsync(dNs, cts.Token);
+                                                }
                                             }
-                                            await writer.WriteLineAsync("226 Transfer complete");
+                                            catch (IOException) { retrOk = false; }
+                                            finally { try { dataL?.Stop(); dataL = null; } catch { } }
+                                            await writer.WriteLineAsync(retrOk ? "226 Transfer complete" : "451 Read failed");
                                             break;
                                         }
                                         case "RNFR":
@@ -266,9 +328,16 @@ public sealed class AutoCommand2Tests : IDisposable
                                                 await writer.WriteLineAsync("550 Destination exists");
                                             else
                                             {
-                                                Directory.CreateDirectory(Path.GetDirectoryName(dstP)!);
-                                                File.Move(ResolveLocal(rnfrPath), dstP, overwrite: allowDirectOverwrite);
-                                                await writer.WriteLineAsync("250 Renamed");
+                                                try
+                                                {
+                                                    Directory.CreateDirectory(Path.GetDirectoryName(dstP)!);
+                                                    File.Move(ResolveLocal(rnfrPath), dstP, overwrite: allowDirectOverwrite);
+                                                    await writer.WriteLineAsync("250 Renamed");
+                                                }
+                                                catch (IOException ex)
+                                                {
+                                                    await writer.WriteLineAsync($"550 Rename failed: {ex.Message}");
+                                                }
                                             }
                                             rnfrPath = null;
                                             break;
@@ -276,7 +345,7 @@ public sealed class AutoCommand2Tests : IDisposable
                                         case "DELE":
                                         {
                                             string lp = ResolveLocal(ResolveRel(arg));
-                                            if (File.Exists(lp)) File.Delete(lp);
+                                            try { if (File.Exists(lp)) File.Delete(lp); } catch (IOException) { }
                                             await writer.WriteLineAsync("250 Deleted");
                                             break;
                                         }
@@ -1610,8 +1679,8 @@ public sealed class AutoCommand2Tests : IDisposable
             totalDatasetBytes += sz;
         }
 
-        string csvPath = Path.Combine(outDir, "ftpdx_v248_wan_benchmark.csv");
-        string jsonPath = Path.Combine(outDir, "ftpdx_v248_wan_benchmark.json");
+        string csvPath = Path.Combine(outDir, "ftpdx_v249_wan_benchmark.csv");
+        string jsonPath = Path.Combine(outDir, "ftpdx_v249_wan_benchmark.json");
         const string csvHeader = "RunStatus,DatasetFiles,SimulatedCommandDelayMs,MeasuredNoopResponseMs,Ac2Mode,TransferMode,Backup,Iteration,Workers,PerRunTimeoutSec,TransferWallSeconds,FilesPerSec,MiBPerSec,ServerCommands,FtpdxWireCommandsSent,PreScanMs,BackupMs,PreSwapMs,TempVerifyMs,RenameMs,PostVerifyMs,JournalMs,PeakWorkingSetMiB,SuccessCount,SkippedCount,FailedCount,Sha256MatchRatePercent,BackupIntegrityMatchRatePercent,ErrorDetail";
         File.WriteAllText(csvPath, csvHeader + Environment.NewLine, new UTF8Encoding(false));
 
@@ -1642,7 +1711,7 @@ public sealed class AutoCommand2Tests : IDisposable
 
             File.WriteAllText(jsonPath, System.Text.Json.JsonSerializer.Serialize(new
             {
-                version = "2.4.8",
+                version = "2.4.9",
                 generatedAtUtc = DateTime.UtcNow.ToString("O"),
                 fullBenchMode,
                 delayNote = "SimulatedCommandDelayMs is server-side per-command sleep; MeasuredNoopResponseMs is measured via 3 control NOOP commands (includes simulated server delay; null when unmeasured).",
@@ -1795,7 +1864,10 @@ public sealed class AutoCommand2Tests : IDisposable
                                 if (okCnt != fileCount || failCnt != 0 || shaRate < 100.0)
                                 {
                                     runStatus = "Failed";
-                                    errorDetail = $"ok={okCnt}/{fileCount},fail={failCnt},sha={shaRate:0.0}%";
+                                    string firstFail = res.Failures.Count > 0
+                                        ? $" [{res.Failures[0].Job.RemotePath}: {res.Failures[0].ErrorMessage}]"
+                                        : (!string.IsNullOrWhiteSpace(res.FatalAbortReason) ? $" [fatal: {res.FatalAbortReason}]" : "");
+                                    errorDetail = $"ok={okCnt}/{fileCount},fail={failCnt},sha={shaRate:0.0}%{firstFail}";
                                 }
                                 await engine.DisconnectAsync();
                             }
@@ -1881,7 +1953,9 @@ public sealed class AutoCommand2Tests : IDisposable
 
                             if (!fullBenchMode)
                             {
-                                Assert.Equal("Succeeded", runStatus);
+                                Assert.True(
+                                    string.Equals("Succeeded", runStatus, StringComparison.Ordinal),
+                                    $"Benchmark smoke failed [{transferMode} | bk={backupOn} | delay={simDelayMs}ms | {ac2Mode} | iter={iter}]: status={runStatus}, err={errorDetail}");
                                 Assert.Equal(fileCount, okCnt);
                                 Assert.Equal(0, failCnt);
                                 Assert.Equal(100.0, shaRate);

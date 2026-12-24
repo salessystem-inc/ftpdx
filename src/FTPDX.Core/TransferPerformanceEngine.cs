@@ -2294,6 +2294,7 @@ internal sealed class UploadBatchOptimizationContext
         BoundedSmartMetadataCache.CacheVersionToken? expectedToken = null)
     {
         string norm = FtpTransferEngine.NormalizeRemotePath(remoteDir);
+        long staleBefore = _backingCache.StaleStoreRejectionCount;
         bool stored = expectedToken.HasValue
             ? _backingCache.TryStoreDirectoryListingIfVersionMatches(
                 _scope, norm, expectedToken.Value, items, hasDotVisibility,
@@ -2303,18 +2304,16 @@ internal sealed class UploadBatchOptimizationContext
                 fromStructuredListing: hasDotVisibility, wasCreatedByBatch: false, directoryExists: true);
         // 巨大フォルダ拒否時でもディレクトリ自身の存在は確保済みとして記録（O(1) メモリ）。
         // ただしトークン不一致（取得中の変更・無効化）時は _ensuredDirs も更新しない。
-        if (stored || !expectedToken.HasValue || _backingCache.OversizedListingRejectionCount > 0)
+        bool rejectedAsStale = expectedToken.HasValue && _backingCache.StaleStoreRejectionCount > staleBefore;
+        if (stored)
         {
-            if (stored)
-            {
-                _ensuredDirs[norm] = 1;
-                Interlocked.Increment(ref _preScannedDirCount);
-            }
-            else if (items != null && items.Count > BoundedSmartMetadataCache.DefaultMaxTotalEntries)
-            {
-                _ensuredDirs[norm] = 1;
-                Interlocked.Increment(ref _preScannedDirCount);
-            }
+            _ensuredDirs[norm] = 1;
+            Interlocked.Increment(ref _preScannedDirCount);
+        }
+        else if (!rejectedAsStale && items != null && items.Count > _backingCache.MaxTotalEntries)
+        {
+            _ensuredDirs[norm] = 1;
+            Interlocked.Increment(ref _preScannedDirCount);
         }
         return stored;
     }

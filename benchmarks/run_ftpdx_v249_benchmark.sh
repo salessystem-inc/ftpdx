@@ -7,7 +7,7 @@ RTTS="0,50,100"
 MODES="OverwriteUpload,NewUpload,NewDownload,OverwriteDownload"
 BACKUP="0,1"
 TIMEOUT_SECONDS=0
-OUTPUT_DIR="./benchmark_results_v248"
+OUTPUT_DIR="./benchmark_results_v249"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -40,12 +40,12 @@ else
 fi
 export FTPDX_BENCH_OUTDIR="$ABS_OUT"
 
-echo "=== FTPDX v2.4.8 Auto-Command 2.0 Loopback WAN Benchmark ==="
+echo "=== FTPDX v2.4.9 Auto-Command 2.0 Loopback WAN Benchmark ==="
 echo "Files: $FILES | Iterations: $ITERATIONS | Workers: $WORKERS | Modes: $MODES | Backup: $BACKUP | Delays: $RTTS ms | Timeout: ${TIMEOUT_SECONDS}s (0=auto-scaled)"
 
 dotnet test tests/FTPDX.Core.Tests/FTPDX.Core.Tests.csproj -c Release \
   --filter "FullyQualifiedName~V241_P2_06_WanBenchmarkEngine_MeasuresActualTransferTimeRttCommandsAndExportsCsvJson" \
   --logger "console;verbosity=normal"
 
-echo "Raw CSV : $ABS_OUT/ftpdx_v248_wan_benchmark.csv"
-echo "Raw JSON: $ABS_OUT/ftpdx_v248_wan_benchmark.json"
+echo "Raw CSV : $ABS_OUT/ftpdx_v249_wan_benchmark.csv"
+echo "Raw JSON: $ABS_OUT/ftpdx_v249_wan_benchmark.json"

@@ -6,7 +6,7 @@ param(
     [string]$Modes = "OverwriteUpload,NewUpload,NewDownload,OverwriteDownload",
     [string]$Backup = "0,1",
     [int]$TimeoutSeconds = 0,
-    [string]$OutputDir = ".\benchmark_results_v248"
+    [string]$OutputDir = ".\benchmark_results_v249"
 )
 $ErrorActionPreference = "Stop"
 New-Item -ItemType Directory -Force -Path $OutputDir | Out-Null
@@ -21,7 +21,7 @@ $env:FTPDX_BENCH_BACKUP = $Backup
 if ($TimeoutSeconds -gt 0) { $env:FTPDX_BENCH_TIMEOUT_SECONDS = "$TimeoutSeconds" } else { Remove-Item Env:\FTPDX_BENCH_TIMEOUT_SECONDS -ErrorAction SilentlyContinue }
 $env:FTPDX_BENCH_OUTDIR = (Resolve-Path $OutputDir).Path
 
-Write-Host "=== FTPDX v2.4.8 Auto-Command 2.0 Loopback WAN Benchmark ==="
+Write-Host "=== FTPDX v2.4.9 Auto-Command 2.0 Loopback WAN Benchmark ==="
 Write-Host "Files: $Files | Iterations: $Iterations | Workers: $Workers | Modes: $Modes | Backup: $Backup | SimulatedDelays: $($env:FTPDX_BENCH_RTTS) ms"
 Write-Host "TimeoutSeconds: $(if ($TimeoutSeconds -gt 0) { $TimeoutSeconds } else { 'Auto-scaled per dataset & delay' })"
 Write-Host "CSV & JSON results are flushed incrementally after each individual run."
@@ -30,5 +30,5 @@ dotnet test tests/FTPDX.Core.Tests/FTPDX.Core.Tests.csproj -c Release `
     --filter "FullyQualifiedName~V241_P2_06_WanBenchmarkEngine_MeasuresActualTransferTimeRttCommandsAndExportsCsvJson" `
     --logger "console;verbosity=normal"
 
-Write-Host "Raw CSV : $(Join-Path $env:FTPDX_BENCH_OUTDIR 'ftpdx_v248_wan_benchmark.csv')"
-Write-Host "Raw JSON: $(Join-Path $env:FTPDX_BENCH_OUTDIR 'ftpdx_v248_wan_benchmark.json')"
+Write-Host "Raw CSV : $(Join-Path $env:FTPDX_BENCH_OUTDIR 'ftpdx_v249_wan_benchmark.csv')"
+Write-Host "Raw JSON: $(Join-Path $env:FTPDX_BENCH_OUTDIR 'ftpdx_v249_wan_benchmark.json')"

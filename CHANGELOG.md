@@ -1,3 +1,13 @@
+## [2.4.9] - 2026-12-24
+
+### 模擬 FTP サーバー競合耐性強化・バックアップ接続オブザーバ解除・キャッシュ上限参照統一（全 905 Core テスト安定化・Schema 13 / マニフェスト Schema 3 維持）
+- **`tests/FTPDX.Core.Tests/AutoCommand2Tests.cs`**:
+  - `StartMiniLoopbackFtpServer` の `MLSD` / `LIST` / `MLST` / `SIZE` / `MDTM` で並列ワーカーが一時ファイルをリネーム／削除した直後に `FileInfo.Length` が `FileNotFoundException`（`IOException`）を送出して `150` 送出後に制御接続が切断・30 秒停滞または失敗していた競合を解消（`IOException` / `UnauthorizedAccessException` 保護、および `RNTO` / `DELE` / `RETR` の安全なプロトコル応答返却）。
+  - `EPSV` コマンド（`229`）対応および `MLSD` / `LIST` / `STOR` / `RETR` におけるデータソケット・リスナーの `226` 送出前クローズを徹底。
+  - ベンチマークスモーク失敗時に条件（`transferMode` / `backupOn` / `simDelayMs` / `ac2Mode`）・`res.Failures` 先頭エラー詳細・`FatalAbortReason` を必ず診断出力するよう改善。
+- **`src/FTPDX.Core/FtpTransferEngine.cs`**: `BackupExistingRemoteFilesBeforeUploadAsync()` で健全クライアントを再利用キューへ戻す際に `AttachWireCommandObservationObserver(null)` / `AttachWireCommandDetailObserver(null)` も解除し、フェーズ計測の混線を防止。
+- **`src/FTPDX.Core/AutoCommand2Engine.cs`・`src/FTPDX.Core/TransferPerformanceEngine.cs`**: `BoundedSmartMetadataCache` へ `MaxDirectories` / `MaxTotalEntries` プロパティを公開し、`UploadBatchOptimizationContext.StoreExistingDirectoryListing()` が固定の `DefaultMaxTotalEntries` ではなくインスタンスの `_backingCache.MaxTotalEntries` と正確なトークン拒否判定を参照するよう統一。
+
 ## [2.4.8] - 2026-12-23
 
 ### Auto-Command 2.0 最終安定化 ― 新旧キャッシュ統合・ストリーミング計測・長時間 WAN ベンチマーク対応（v2.4.7 レビュー P2 全5件対応・Schema 13 / マニフェスト Schema 3 維持）

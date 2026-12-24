@@ -22413,6 +22413,8 @@ public class FtpTransferEngine : IAsyncDisposable
                     c.AttachAutoCommandTelemetryObserver(null);
                     c.AttachWireFtpTrafficObserver(null);
                     c.AttachAutoCommandEventObserver(null);
+                    c.AttachWireCommandDetailObserver(null);
+                    c.AttachWireCommandObservationObserver(null);
                     preConnectedClients.Enqueue(c);
                     return ValueTask.FromResult(true);
                 }

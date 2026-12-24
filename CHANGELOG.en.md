@@ -1,3 +1,13 @@
+## [2.4.9] - 2026-12-24
+
+### Mock FTP Server Concurrency Hardening, Backup Observer Detach & Cache Limit Alignment (Stabilizing All 905 Core Tests; Journal Schema 13 & Manifest Schema 3 Preserved)
+- **`tests/FTPDX.Core.Tests/AutoCommand2Tests.cs`**:
+  - Hardened `StartMiniLoopbackFtpServer` (`MLSD`, `LIST`, `MLST`, `SIZE`, `MDTM`, `RETR`, `RNTO`, `DELE`) against concurrent `FileNotFoundException`/`IOException` races on `.ftpdx_tmp_*`/`.ftpdx_old_*` files that previously aborted the control socket after `150` (causing 30s stalls or `V241_P2_06` failures under `NewUpload` + concurrent workers).
+  - Added `EPSV` (`229`) support and ensured data socket and listener cleanup prior to sending `226 Transfer complete`.
+  - Added full run context (`transferMode`, `backupOn`, `simDelayMs`, `ac2Mode`), `res.Failures[0]`, and `FatalAbortReason` to benchmark error details and CI smoke assertions.
+- **`src/FTPDX.Core/FtpTransferEngine.cs`**: Detached `WireCommandObservationObserver` and `WireCommandDetailObserver` when returning healthy backup clients to `preConnectedClients`.
+- **`src/FTPDX.Core/AutoCommand2Engine.cs` & `src/FTPDX.Core/TransferPerformanceEngine.cs`**: Exposed `MaxDirectories`/`MaxTotalEntries` on `BoundedSmartMetadataCache` and updated `UploadBatchOptimizationContext.StoreExistingDirectoryListing()` to check `_backingCache.MaxTotalEntries` and exact stale-token rejection deltas.
+
 ## [2.4.8] - 2026-12-23
 
 ### Auto-Command 2.0 Stabilization — Unified Bounded Cache, Streaming Wire Telemetry & Long-Running WAN Benchmark (All 5 v2.4.7 P2 Findings Resolved; Journal Schema 13 & Manifest Schema 3 Preserved)

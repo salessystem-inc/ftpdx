@@ -472,6 +472,8 @@ public sealed class BoundedSmartMetadataCache
         _maxMutationVersionEntries = Math.Max(16, maxMutationVersionEntries);
     }
 
+    public int MaxDirectories => _maxDirectories;
+    public int MaxTotalEntries => _maxTotalEntries;
     public int DirectoryCount { get { lock (_sync) return _map.Count; } }
     public int TotalCachedEntries { get { lock (_sync) return _currentTotalEntries; } }
     public int MutationVersionEntryCount { get { lock (_sync) return _dirMutationVersions.Count; } }
