@@ -377,13 +377,28 @@ public sealed class SingleFlightCoalescer<TKey, TValue> where TKey : notnull
 /// ・変更世代辞書 (_dirMutationVersions) にも上限 (_maxMutationVersionEntries) を設け、退避時は _versionEvictionEpoch を進めて
 ///   退避前に取得された古い CacheVersionToken の格納を安全に拒否する。
 /// </summary>
+/// <summary>
+/// v2.4.10 (P2-01): メタデータキャッシュへの格納結果。
+/// 容量超過 (OversizedFresh) と世代不一致 (StaleGeneration) を構造化して厳密に区別する。
+/// </summary>
+public enum MetadataCacheStoreOutcome
+{
+    Stored = 0,
+    OversizedFresh = 1,
+    StaleGeneration = 2
+}
+
 public sealed class BoundedSmartMetadataCache
 {
     public const int DefaultMaxDirectories = 4096;
     public const int DefaultMaxTotalEntries = 100_000;
     public const int DefaultMaxMutationVersionEntries = 16_384;
 
-    public readonly record struct CacheVersionToken(long ClearEpoch, long VersionEvictionEpoch, long DirectoryMutationVersion);
+    public readonly record struct CacheVersionToken(
+        long ClearEpoch,
+        long VersionEvictionEpoch,
+        long DirectoryMutationVersion,
+        long ScopeGeneration = 0);
 
     public sealed record ScopeIdentity(
         string Host,
@@ -451,6 +466,7 @@ public sealed class BoundedSmartMetadataCache
     private readonly LinkedList<LruNodeValue> _lru = new();
     private readonly Dictionary<(ScopeIdentity Scope, string DirectoryPath), LinkedListNode<((ScopeIdentity Scope, string DirectoryPath) Key, long Version)>> _dirMutationVersions = new();
     private readonly LinkedList<((ScopeIdentity Scope, string DirectoryPath) Key, long Version)> _dirMutationOrder = new();
+    private readonly Dictionary<string, long> _minValidGenerationBySite = new(StringComparer.Ordinal);
     private long _clearEpoch;
     private long _versionEvictionEpoch;
     private int _currentTotalEntries;
@@ -492,7 +508,7 @@ public sealed class BoundedSmartMetadataCache
         lock (_sync)
         {
             long dirVer = _dirMutationVersions.TryGetValue(key, out var node) ? node.Value.Version : 0;
-            return new CacheVersionToken(_clearEpoch, _versionEvictionEpoch, dirVer);
+            return new CacheVersionToken(_clearEpoch, _versionEvictionEpoch, dirVer, scope.ConnectionGeneration);
         }
     }
 
@@ -530,7 +546,9 @@ public sealed class BoundedSmartMetadataCache
         bool fromStructuredListing,
         bool wasCreatedByBatch = false,
         bool directoryExists = true)
-        => TryStoreDirectoryListingCore(scope, directoryPath, items, hasDotVisibility, fromStructuredListing, wasCreatedByBatch, directoryExists, expectedToken: null);
+        => TryStoreDirectoryListingWithOutcome(
+            scope, directoryPath, items, hasDotVisibility, fromStructuredListing,
+            wasCreatedByBatch, directoryExists, expectedToken: null) == MetadataCacheStoreOutcome.Stored;
 
     public bool TryStoreDirectoryListingIfVersionMatches(
         ScopeIdentity scope,
@@ -541,27 +559,65 @@ public sealed class BoundedSmartMetadataCache
         bool fromStructuredListing,
         bool wasCreatedByBatch = false,
         bool directoryExists = true)
-        => TryStoreDirectoryListingCore(scope, directoryPath, items, hasDotVisibility, fromStructuredListing, wasCreatedByBatch, directoryExists, expectedToken);
+        => TryStoreDirectoryListingWithOutcome(
+            scope, directoryPath, items, hasDotVisibility, fromStructuredListing,
+            wasCreatedByBatch, directoryExists, expectedToken) == MetadataCacheStoreOutcome.Stored;
 
-    private bool TryStoreDirectoryListingCore(
+    private bool IsStoreRequestStaleLocked((ScopeIdentity Scope, string DirectoryPath) key, CacheVersionToken? expectedToken)
+    {
+        if (!string.IsNullOrWhiteSpace(key.Scope.SiteKey) &&
+            _minValidGenerationBySite.TryGetValue(key.Scope.SiteKey, out long minGen) &&
+            key.Scope.ConnectionGeneration < minGen)
+        {
+            return true;
+        }
+        if (expectedToken.HasValue)
+        {
+            if (expectedToken.Value.ScopeGeneration != key.Scope.ConnectionGeneration)
+            {
+                return true;
+            }
+            long curDirVer = _dirMutationVersions.TryGetValue(key, out var vNode) ? vNode.Value.Version : 0;
+            if (_clearEpoch != expectedToken.Value.ClearEpoch ||
+                _versionEvictionEpoch != expectedToken.Value.VersionEvictionEpoch ||
+                curDirVer != expectedToken.Value.DirectoryMutationVersion)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// v2.4.10 (P2-01 / P2-02): 巨大一覧であっても必ず世代トークン・接続世代を先に検証し、
+    /// Stored / OversizedFresh / StaleGeneration の構造化された個別結果を返す。
+    /// onAcceptedLocked は Stored または OversizedFresh の場合にのみ同一ロック内で原子実行される。
+    /// </summary>
+    public MetadataCacheStoreOutcome TryStoreDirectoryListingWithOutcome(
         ScopeIdentity scope,
         string directoryPath,
         IReadOnlyList<FtpListItem> items,
         bool hasDotVisibility,
         bool fromStructuredListing,
-        bool wasCreatedByBatch,
-        bool directoryExists,
-        CacheVersionToken? expectedToken)
+        bool wasCreatedByBatch = false,
+        bool directoryExists = true,
+        CacheVersionToken? expectedToken = null,
+        Action? onAcceptedLocked = null)
     {
         string normDir = FtpTransferEngine.NormalizeRemotePath(directoryPath);
         var key = (scope, normDir);
 
-        // v2.4.4 (P2-02): 単一巨大ディレクトリが上限 _maxTotalEntries を超過する場合は、不完全な部分一覧を格納せず
-        // 既存エントリを破棄して上限を厳守する（後続処理は安全な個別ライブプローブへフォールバック）。
+        // v2.4.10 (P2-01): 単一巨大ディレクトリが上限 _maxTotalEntries を超過する場合でも、
+        // 必ずロック内で世代トークン・接続世代を先に検証し、無効化済み・旧世代の取得結果は StaleGeneration として拒否する。
         if (items != null && items.Count > _maxTotalEntries)
         {
             lock (_sync)
             {
+                if (IsStoreRequestStaleLocked(key, expectedToken))
+                {
+                    Interlocked.Increment(ref _staleStoreRejections);
+                    return MetadataCacheStoreOutcome.StaleGeneration;
+                }
                 if (_map.Remove(key, out var oldOversized))
                 {
                     _currentTotalEntries -= oldOversized.Value.EntryWeight;
@@ -569,8 +625,9 @@ public sealed class BoundedSmartMetadataCache
                     Interlocked.Increment(ref _evictions);
                 }
                 Interlocked.Increment(ref _oversizedListingRejections);
+                onAcceptedLocked?.Invoke();
+                return MetadataCacheStoreOutcome.OversizedFresh;
             }
-            return false;
         }
 
         var exact = new Dictionary<string, CachedFileMetadata>(StringComparer.Ordinal);
@@ -591,6 +648,11 @@ public sealed class BoundedSmartMetadataCache
                     {
                         lock (_sync)
                         {
+                            if (IsStoreRequestStaleLocked(key, expectedToken))
+                            {
+                                Interlocked.Increment(ref _staleStoreRejections);
+                                return MetadataCacheStoreOutcome.StaleGeneration;
+                            }
                             if (_map.Remove(key, out var oldOversized))
                             {
                                 _currentTotalEntries -= oldOversized.Value.EntryWeight;
@@ -598,8 +660,9 @@ public sealed class BoundedSmartMetadataCache
                                 Interlocked.Increment(ref _evictions);
                             }
                             Interlocked.Increment(ref _oversizedListingRejections);
+                            onAcceptedLocked?.Invoke();
+                            return MetadataCacheStoreOutcome.OversizedFresh;
                         }
-                        return false;
                     }
                     exact[it.Name] = new CachedFileMetadata(
                         it.Name,
@@ -621,16 +684,10 @@ public sealed class BoundedSmartMetadataCache
         int weight = Math.Max(1, exact.Count);
         lock (_sync)
         {
-            if (expectedToken.HasValue)
+            if (IsStoreRequestStaleLocked(key, expectedToken))
             {
-                long curDirVer = _dirMutationVersions.TryGetValue(key, out var vNode) ? vNode.Value.Version : 0;
-                if (_clearEpoch != expectedToken.Value.ClearEpoch ||
-                    _versionEvictionEpoch != expectedToken.Value.VersionEvictionEpoch ||
-                    curDirVer != expectedToken.Value.DirectoryMutationVersion)
-                {
-                    Interlocked.Increment(ref _staleStoreRejections);
-                    return false;
-                }
+                Interlocked.Increment(ref _staleStoreRejections);
+                return MetadataCacheStoreOutcome.StaleGeneration;
             }
 
             if (weight > _maxTotalEntries)
@@ -642,7 +699,8 @@ public sealed class BoundedSmartMetadataCache
                     Interlocked.Increment(ref _evictions);
                 }
                 Interlocked.Increment(ref _oversizedListingRejections);
-                return false;
+                onAcceptedLocked?.Invoke();
+                return MetadataCacheStoreOutcome.OversizedFresh;
             }
 
             if (_map.TryGetValue(key, out var existing))
@@ -662,7 +720,8 @@ public sealed class BoundedSmartMetadataCache
                 _currentTotalEntries += weight;
             }
             EnforceBoundsLocked();
-            return true;
+            onAcceptedLocked?.Invoke();
+            return MetadataCacheStoreOutcome.Stored;
         }
     }
 
@@ -737,7 +796,7 @@ public sealed class BoundedSmartMetadataCache
         return true;
     }
 
-    public void InvalidateDirectory(ScopeIdentity scope, string directoryPath)
+    public void InvalidateDirectory(ScopeIdentity scope, string directoryPath, Action? onInvalidatedLocked = null)
     {
         string normDir = FtpTransferEngine.NormalizeRemotePath(directoryPath);
         var key = (scope, normDir);
@@ -750,6 +809,7 @@ public sealed class BoundedSmartMetadataCache
                 _lru.Remove(node);
                 Interlocked.Increment(ref _invalidations);
             }
+            onInvalidatedLocked?.Invoke();
         }
     }
 
@@ -770,12 +830,12 @@ public sealed class BoundedSmartMetadataCache
         return candidateDir.StartsWith(targetDir + "/", StringComparison.Ordinal);
     }
 
-    public void InvalidateSubtree(ScopeIdentity scope, string directoryPath)
+    public void InvalidateSubtree(ScopeIdentity scope, string directoryPath, Action? onInvalidatedLocked = null)
     {
         string normDir = FtpTransferEngine.NormalizeRemotePath(directoryPath);
         if (normDir == "/")
         {
-            InvalidateSite(scope.SiteKey);
+            InvalidateSite(scope.SiteKey, onInvalidatedLocked);
             return;
         }
         lock (_sync)
@@ -797,6 +857,7 @@ public sealed class BoundedSmartMetadataCache
                     Interlocked.Increment(ref _invalidations);
                 }
             }
+            onInvalidatedLocked?.Invoke();
         }
     }
 
@@ -835,13 +896,36 @@ public sealed class BoundedSmartMetadataCache
         }
     }
 
-    public void InvalidateScopeGeneration(string siteKey, long connectionGeneration)
+    /// <summary>
+    /// v2.4.10 (P2-02): 指定サイト・旧接続世代以下のキャッシュを削除すると同時に、
+    /// 当該サイトの最小有効接続世代 (_minValidGenerationBySite) を connectionGeneration + 1 以上へ進めることで、
+    /// 未格納の取得途中だった旧世代プローブも他サイトへ影響させずに確実に失効させる。
+    /// </summary>
+    public void InvalidateScopeGeneration(string siteKey, long connectionGeneration, Action? onInvalidatedLocked = null)
     {
         lock (_sync)
         {
+            if (!string.IsNullOrWhiteSpace(siteKey))
+            {
+                long nextMinGen = connectionGeneration + 1;
+                if (_minValidGenerationBySite.TryGetValue(siteKey, out long curMin))
+                {
+                    if (nextMinGen > curMin) _minValidGenerationBySite[siteKey] = nextMinGen;
+                }
+                else
+                {
+                    if (_minValidGenerationBySite.Count >= _maxMutationVersionEntries)
+                    {
+                        _minValidGenerationBySite.Clear();
+                        _clearEpoch++;
+                    }
+                    _minValidGenerationBySite[siteKey] = nextMinGen;
+                }
+            }
+
             var toRemove = _map.Keys
                 .Where(k => string.Equals(k.Scope.SiteKey, siteKey, StringComparison.Ordinal) &&
-                            k.Scope.ConnectionGeneration == connectionGeneration)
+                            k.Scope.ConnectionGeneration <= connectionGeneration)
                 .ToList();
             foreach (var k in toRemove)
             {
@@ -853,10 +937,11 @@ public sealed class BoundedSmartMetadataCache
                     Interlocked.Increment(ref _invalidations);
                 }
             }
+            onInvalidatedLocked?.Invoke();
         }
     }
 
-    public void InvalidateSite(string siteKey)
+    public void InvalidateSite(string siteKey, Action? onInvalidatedLocked = null)
     {
         lock (_sync)
         {
@@ -874,10 +959,11 @@ public sealed class BoundedSmartMetadataCache
                     Interlocked.Increment(ref _invalidations);
                 }
             }
+            onInvalidatedLocked?.Invoke();
         }
     }
 
-    public void ClearAll()
+    public void ClearAll(Action? onInvalidatedLocked = null)
     {
         lock (_sync)
         {
@@ -887,8 +973,10 @@ public sealed class BoundedSmartMetadataCache
             _lru.Clear();
             _dirMutationVersions.Clear();
             _dirMutationOrder.Clear();
+            _minValidGenerationBySite.Clear();
             _currentTotalEntries = 0;
             if (removed > 0) Interlocked.Add(ref _invalidations, removed);
+            onInvalidatedLocked?.Invoke();
         }
     }
 
@@ -1406,14 +1494,19 @@ public sealed class AutoCommand2SessionContext
 
     public void NotifyConnectionGenerationChanged(long newGeneration)
     {
-        long prev = Interlocked.Exchange(ref _activeGeneration, newGeneration);
-        if (prev != newGeneration)
+        while (true)
         {
-            MetadataCache.InvalidateScopeGeneration(
-                FtpTransferEngine.BuildSiteKey(ConnectionInfo), prev);
-            ListingCoalescer.ClearAll();
-            DirectoryEnsureCoalescer.ClearAll();
-            MetadataProbeCoalescer.ClearAll();
+            long cur = Volatile.Read(ref _activeGeneration);
+            if (newGeneration <= cur) return;
+            if (Interlocked.CompareExchange(ref _activeGeneration, newGeneration, cur) == cur)
+            {
+                MetadataCache.InvalidateScopeGeneration(
+                    FtpTransferEngine.BuildSiteKey(ConnectionInfo), newGeneration - 1);
+                ListingCoalescer.ClearAll();
+                DirectoryEnsureCoalescer.ClearAll();
+                MetadataProbeCoalescer.ClearAll();
+                return;
+            }
         }
     }
 

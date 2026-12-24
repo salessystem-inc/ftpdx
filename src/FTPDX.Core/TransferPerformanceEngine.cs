@@ -2192,19 +2192,23 @@ internal sealed class UploadBatchOptimizationContext
         S3Bucket: "");
 
     private readonly BoundedSmartMetadataCache _backingCache;
-    private readonly BoundedSmartMetadataCache.ScopeIdentity _scope;
+    private readonly BoundedSmartMetadataCache.ScopeIdentity _baseScope;
+    private long _activeGeneration;
     private readonly ConcurrentDictionary<string, SemaphoreSlim> _dirLocks = new(StringComparer.Ordinal);
-    private readonly ConcurrentDictionary<string, byte> _ensuredDirs = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, long> _ensuredDirGenerations = new(StringComparer.Ordinal);
 
     private int _cacheNotFoundHits;
     private int _preCreatedDirCount;
     private int _skippedCreateDirCalls;
     private int _preScannedDirCount;
 
+    private BoundedSmartMetadataCache.ScopeIdentity _scope
+        => _baseScope with { ConnectionGeneration = Volatile.Read(ref _activeGeneration) };
+
     /// <summary>
-    /// v2.4.8 (P2-01 / P2-02): 単一の BoundedSmartMetadataCache を共有バックエンドとして使用することで、
-    /// 新旧キャッシュ間の二重保持を解消し、単一巨大フォルダ拒否・最大件数上限・取得開始前トークン検証・
-    /// サブツリーおよびサイト全体無効化を一貫適用する。
+    /// v2.4.8 / v2.4.10 (P2-01 / P2-02): 単一の BoundedSmartMetadataCache を共有バックエンドとして使用し、
+    /// 新旧キャッシュ間の二重保持を解消するとともに、構造化された格納結果 (Stored / OversizedFresh / StaleGeneration)
+    /// および接続世代同期によって無効化・再接続時の競合復活を防止する。
     /// </summary>
     public UploadBatchOptimizationContext(
         BoundedSmartMetadataCache? sharedSmartCache = null,
@@ -2213,9 +2217,12 @@ internal sealed class UploadBatchOptimizationContext
         int maxTotalEntries = BoundedSmartMetadataCache.DefaultMaxTotalEntries)
     {
         _backingCache = sharedSmartCache ?? new BoundedSmartMetadataCache(maxDirectories, maxTotalEntries);
-        _scope = sharedScope ?? StandaloneScope;
+        _baseScope = sharedScope ?? StandaloneScope;
+        _activeGeneration = _baseScope.ConnectionGeneration;
     }
 
+    public string SiteKey => _baseScope.SiteKey;
+    public long ActiveConnectionGeneration => Volatile.Read(ref _activeGeneration);
     public int CacheNotFoundHits => Volatile.Read(ref _cacheNotFoundHits);
     public int PreCreatedDirCount => Volatile.Read(ref _preCreatedDirCount);
     public int SkippedCreateDirCalls => Volatile.Read(ref _skippedCreateDirCalls);
@@ -2228,35 +2235,68 @@ internal sealed class UploadBatchOptimizationContext
     {
         string norm = FtpTransferEngine.NormalizeRemotePath(remoteDir);
         if (norm == "/") return true;
-        return _ensuredDirs.ContainsKey(norm);
+        return _ensuredDirGenerations.TryGetValue(norm, out long gen) && gen == Volatile.Read(ref _activeGeneration);
     }
 
     public void MarkDirectoryEnsured(string remoteDir, bool createdByBatch = false)
     {
         string norm = FtpTransferEngine.NormalizeRemotePath(remoteDir);
         if (norm == "/") return;
-        _ensuredDirs[norm] = 1;
+        var curScope = _scope;
         if (createdByBatch)
         {
-            Interlocked.Increment(ref _preCreatedDirCount);
-            _backingCache.StoreDirectoryListing(
-                _scope,
+            var outcome = _backingCache.TryStoreDirectoryListingWithOutcome(
+                curScope,
                 norm,
                 Array.Empty<FtpListItem>(),
                 hasDotVisibility: true,
                 fromStructuredListing: true,
                 wasCreatedByBatch: true,
-                directoryExists: true);
+                directoryExists: true,
+                expectedToken: null,
+                onAcceptedLocked: () =>
+                {
+                    _ensuredDirGenerations[norm] = curScope.ConnectionGeneration;
+                    Interlocked.Increment(ref _preCreatedDirCount);
+                });
+            if (outcome != MetadataCacheStoreOutcome.StaleGeneration) return;
+        }
+        else
+        {
+            _ensuredDirGenerations[norm] = curScope.ConnectionGeneration;
         }
     }
 
     public void RecordSkippedCreateDirCall() => Interlocked.Increment(ref _skippedCreateDirCalls);
 
+    /// <summary>
+    /// v2.4.10 (P2-02): ワーカー再接続時に接続世代を同期更新し、旧世代の確認済みディレクトリフラグと
+    /// 共有キャッシュ上の旧世代エントリ・進行中プローブを原子的に無効化する（他サイトへは一切波及しない）。
+    /// </summary>
+    public void NotifyConnectionGenerationChanged(long newGeneration)
+    {
+        while (true)
+        {
+            long cur = Volatile.Read(ref _activeGeneration);
+            if (newGeneration <= cur) return;
+            if (Interlocked.CompareExchange(ref _activeGeneration, newGeneration, cur) == cur)
+            {
+                _backingCache.InvalidateScopeGeneration(
+                    _baseScope.SiteKey,
+                    newGeneration - 1,
+                    onInvalidatedLocked: () => _ensuredDirGenerations.Clear());
+                return;
+            }
+        }
+    }
+
     public void InvalidateDirectory(string remoteDir)
     {
         string norm = FtpTransferEngine.NormalizeRemotePath(remoteDir);
-        _ensuredDirs.TryRemove(norm, out _);
-        _backingCache.InvalidateDirectory(_scope, norm);
+        _backingCache.InvalidateDirectory(
+            _scope,
+            norm,
+            onInvalidatedLocked: () => _ensuredDirGenerations.TryRemove(norm, out _));
     }
 
     public void InvalidateSubtree(string remoteDir)
@@ -2268,55 +2308,71 @@ internal sealed class UploadBatchOptimizationContext
             return;
         }
         string prefix = norm + "/";
-        foreach (string k in _ensuredDirs.Keys)
-        {
-            if (string.Equals(k, norm, StringComparison.Ordinal) || k.StartsWith(prefix, StringComparison.Ordinal))
+        _backingCache.InvalidateSubtree(
+            _scope,
+            norm,
+            onInvalidatedLocked: () =>
             {
-                _ensuredDirs.TryRemove(k, out _);
-            }
-        }
-        _backingCache.InvalidateSubtree(_scope, norm);
+                foreach (string k in _ensuredDirGenerations.Keys)
+                {
+                    if (string.Equals(k, norm, StringComparison.Ordinal) || k.StartsWith(prefix, StringComparison.Ordinal))
+                    {
+                        _ensuredDirGenerations.TryRemove(k, out _);
+                    }
+                }
+            });
     }
 
     public void InvalidateAll()
     {
-        _ensuredDirs.Clear();
-        _backingCache.InvalidateSite(_scope.SiteKey);
+        _backingCache.InvalidateSite(
+            _baseScope.SiteKey,
+            onInvalidatedLocked: () => _ensuredDirGenerations.Clear());
     }
 
     public BoundedSmartMetadataCache.CacheVersionToken CaptureStoreToken(string remoteDir)
         => _backingCache.CaptureStoreToken(_scope, remoteDir);
 
-    public bool StoreExistingDirectoryListing(
+    /// <summary>
+    /// v2.4.10 (P2-01): 構造化された格納結果 (Stored / OversizedFresh / StaleGeneration) を返し、
+    /// Stored / OversizedFresh の場合のみ同一ロック内で _ensuredDirGenerations を更新する。
+    /// StaleGeneration 時は一覧も確認済みフラグも一切更新しない。
+    /// </summary>
+    public MetadataCacheStoreOutcome StoreExistingDirectoryListingWithOutcome(
         string remoteDir,
         IReadOnlyList<FtpListItem> items,
         bool hasDotVisibility,
         BoundedSmartMetadataCache.CacheVersionToken? expectedToken = null)
     {
         string norm = FtpTransferEngine.NormalizeRemotePath(remoteDir);
-        long staleBefore = _backingCache.StaleStoreRejectionCount;
-        bool stored = expectedToken.HasValue
-            ? _backingCache.TryStoreDirectoryListingIfVersionMatches(
-                _scope, norm, expectedToken.Value, items, hasDotVisibility,
-                fromStructuredListing: hasDotVisibility, wasCreatedByBatch: false, directoryExists: true)
-            : _backingCache.StoreDirectoryListing(
-                _scope, norm, items, hasDotVisibility,
-                fromStructuredListing: hasDotVisibility, wasCreatedByBatch: false, directoryExists: true);
-        // 巨大フォルダ拒否時でもディレクトリ自身の存在は確保済みとして記録（O(1) メモリ）。
-        // ただしトークン不一致（取得中の変更・無効化）時は _ensuredDirs も更新しない。
-        bool rejectedAsStale = expectedToken.HasValue && _backingCache.StaleStoreRejectionCount > staleBefore;
-        if (stored)
-        {
-            _ensuredDirs[norm] = 1;
-            Interlocked.Increment(ref _preScannedDirCount);
-        }
-        else if (!rejectedAsStale && items != null && items.Count > _backingCache.MaxTotalEntries)
-        {
-            _ensuredDirs[norm] = 1;
-            Interlocked.Increment(ref _preScannedDirCount);
-        }
-        return stored;
+        var scopeForStore = expectedToken.HasValue
+            ? _baseScope with { ConnectionGeneration = expectedToken.Value.ScopeGeneration }
+            : _scope;
+        return _backingCache.TryStoreDirectoryListingWithOutcome(
+            scopeForStore,
+            norm,
+            items,
+            hasDotVisibility,
+            fromStructuredListing: hasDotVisibility,
+            wasCreatedByBatch: false,
+            directoryExists: true,
+            expectedToken: expectedToken,
+            onAcceptedLocked: () =>
+            {
+                if (scopeForStore.ConnectionGeneration == Volatile.Read(ref _activeGeneration))
+                {
+                    _ensuredDirGenerations[norm] = scopeForStore.ConnectionGeneration;
+                }
+                Interlocked.Increment(ref _preScannedDirCount);
+            });
     }
+
+    public bool StoreExistingDirectoryListing(
+        string remoteDir,
+        IReadOnlyList<FtpListItem> items,
+        bool hasDotVisibility,
+        BoundedSmartMetadataCache.CacheVersionToken? expectedToken = null)
+        => StoreExistingDirectoryListingWithOutcome(remoteDir, items, hasDotVisibility, expectedToken) == MetadataCacheStoreOutcome.Stored;
 
     public bool StoreConfirmedAbsentDirectory(
         string remoteDir,
@@ -2324,15 +2380,20 @@ internal sealed class UploadBatchOptimizationContext
     {
         string norm = FtpTransferEngine.NormalizeRemotePath(remoteDir);
         if (norm == "/") return false;
-        bool stored = expectedToken.HasValue
-            ? _backingCache.TryStoreDirectoryListingIfVersionMatches(
-                _scope, norm, expectedToken.Value, Array.Empty<FtpListItem>(),
-                hasDotVisibility: true, fromStructuredListing: true, wasCreatedByBatch: false, directoryExists: false)
-            : _backingCache.StoreDirectoryListing(
-                _scope, norm, Array.Empty<FtpListItem>(),
-                hasDotVisibility: true, fromStructuredListing: true, wasCreatedByBatch: false, directoryExists: false);
-        if (stored) Interlocked.Increment(ref _preScannedDirCount);
-        return stored;
+        var scopeForStore = expectedToken.HasValue
+            ? _baseScope with { ConnectionGeneration = expectedToken.Value.ScopeGeneration }
+            : _scope;
+        var outcome = _backingCache.TryStoreDirectoryListingWithOutcome(
+            scopeForStore,
+            norm,
+            Array.Empty<FtpListItem>(),
+            hasDotVisibility: true,
+            fromStructuredListing: true,
+            wasCreatedByBatch: false,
+            directoryExists: false,
+            expectedToken: expectedToken,
+            onAcceptedLocked: () => Interlocked.Increment(ref _preScannedDirCount));
+        return outcome == MetadataCacheStoreOutcome.Stored;
     }
 
     public bool TryGetCachedDirectory(string remoteDir, out CachedParentDirSnapshot snapshot)

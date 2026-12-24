@@ -1,3 +1,11 @@
+## [2.4.10] - 2026-12-24
+
+### Auto-Command 2.0 最終安定化 ― 巨大フォルダ世代判定・再接続時 PreScan 無効化・ベンチマーク異常時精度確立（v2.4.9 レビュー P2 全3件対応・Schema 13 / マニフェスト Schema 3 維持）
+- **P2-01（巨大ディレクトリ拒否時の世代確認と構造化結果）**: `MetadataCacheStoreOutcome`（`Stored` / `OversizedFresh` / `StaleGeneration`）および `BoundedSmartMetadataCache.TryStoreDirectoryListingWithOutcome()` を導入。100,000 件超の巨大一覧であっても必ずロック内で世代トークン・接続世代を先に検証し、`onAcceptedLocked` / `onInvalidatedLocked` によって `UploadBatchOptimizationContext` の `_ensuredDirGenerations` 更新・無効化とキャッシュ操作を同一ロック下で原子実行（累積カウンター `StaleStoreRejectionCount` 差分による失敗理由推定を完全廃止）。
+- **P2-02（ワーカー再接続時の旧 PreScan 確認情報無効化・接続世代同期）**: `BoundedSmartMetadataCache.InvalidateScopeGeneration()` にサイト別最小有効接続世代 `_minValidGenerationBySite` を導入し、未格納の取得途中プローブも含めて旧接続世代を他サイトへ波及させず失効。`UploadBatchOptimizationContext.NotifyConnectionGenerationChanged()` を通常転送およびバックアップ双方の `onReconnectAttempt` へ接続し、再接続後に古い確認済みフラグや `parentDirGuaranteedAccessible` が残らないよう修正（サイト別無効化フィルタも厳格化）。
+- **P2-03（ベンチマーク異常時の実測精度・原子的 JSON 保存・非 0 終了コード）**: `AutoCommand2Tests.cs` および `benchmarks/run_ftpdx_v2410_benchmark.ps1` / `.sh` で、タイムアウト・失敗時にも実経過時間・実サーバー受信コマンド数・プロセス実メモリを取得、未計測項目は `null` / `N/A`、実転送バイト数に基づく `MiB/s`、`UnprocessedCount`、`Sha256Status`（`Verified` / `Mismatch` / `Unverified`）を記録。JSON は `.tmp` 経由の原子的置換で保護し、全条件終了後に `Total/Succeeded/Failed/TimedOut` を出力して失敗があれば非 0 終了コードを返すよう修正。
+- **回帰テスト追加（`AutoCommand2Tests.cs` 計 23 `[Fact]`）**: 100,005 件巨大フォルダ取得中無効化＆並列ワーカー非混同テスト、再接続時の旧 PreScan 確認情報失効＆進行中旧世代拒否＆他サイト分離＆16 並列再接続ストレステスト、ベンチマーク異常時メトリクス計算テストの 3 件を追加。
+
 ## [2.4.9] - 2026-12-24
 
 ### 模擬 FTP サーバー競合耐性強化・バックアップ接続オブザーバ解除・キャッシュ上限参照統一（全 905 Core テスト安定化・Schema 13 / マニフェスト Schema 3 維持）

@@ -5545,9 +5545,12 @@ public class FtpTransferEngine : IAsyncDisposable
         }
         foreach (var ctx in _activeBatchOptContexts.Keys)
         {
-            if (includeSubtree) ctx.InvalidateSubtree(norm);
-            else ctx.InvalidateDirectory(norm);
-            ctx.InvalidateDirectory(parent);
+            if (string.Equals(ctx.SiteKey, siteKey, StringComparison.Ordinal))
+            {
+                if (includeSubtree) ctx.InvalidateSubtree(norm);
+                else ctx.InvalidateDirectory(norm);
+                ctx.InvalidateDirectory(parent);
+            }
         }
         foreach (var ac2 in _activeAc2SessionContexts.Keys)
         {
@@ -5572,8 +5575,11 @@ public class FtpTransferEngine : IAsyncDisposable
         }
         foreach (var ctx in _activeBatchOptContexts.Keys)
         {
-            if (includeSubtree) ctx.InvalidateSubtree(norm);
-            else ctx.InvalidateDirectory(norm);
+            if (string.Equals(ctx.SiteKey, siteKey, StringComparison.Ordinal))
+            {
+                if (includeSubtree) ctx.InvalidateSubtree(norm);
+                else ctx.InvalidateDirectory(norm);
+            }
         }
         foreach (var ac2 in _activeAc2SessionContexts.Keys)
         {
@@ -5593,7 +5599,10 @@ public class FtpTransferEngine : IAsyncDisposable
         }
         foreach (var ctx in _activeBatchOptContexts.Keys)
         {
-            ctx.InvalidateAll();
+            if (string.Equals(ctx.SiteKey, siteKey, StringComparison.Ordinal))
+            {
+                ctx.InvalidateAll();
+            }
         }
         foreach (var ac2 in _activeAc2SessionContexts.Keys)
         {
@@ -19050,9 +19059,7 @@ public class FtpTransferEngine : IAsyncDisposable
             bool runUploadPreScan = uniqueJobs.Count > 1 && (!EnableAutoCommand2 || preScanAc2Decision.PreferDirectoryListingPreScan);
             if (runUploadPreScan && !connInfoSnapshot.Encryption.IsS3())
             {
-                var preScopeUp = batchAc2Cache != null
-                    ? BoundedSmartMetadataCache.ScopeIdentity.FromConnection(connInfoSnapshot, ActiveConnectionGeneration)
-                    : null;
+                var preScopeUp = BoundedSmartMetadataCache.ScopeIdentity.FromConnection(connInfoSnapshot, ActiveConnectionGeneration);
                 batchOptCtx = new UploadBatchOptimizationContext(batchAc2Cache, preScopeUp);
                 _activeBatchOptContexts.TryAdd(batchOptCtx, 0);
                 batchOptCtx = await PrepareUploadBatchOptimizationPreScanAsync(
@@ -19188,9 +19195,7 @@ public class FtpTransferEngine : IAsyncDisposable
             bool runPrepPreScan = uploadJobsForOpt.Count > 1 && (!EnableAutoCommand2 || prepAc2Decision.PreferDirectoryListingPreScan);
             if (runPrepPreScan && !connInfoSnapshot.Encryption.IsS3())
             {
-                var preScopePrep = batchPreparedAc2Cache != null
-                    ? BoundedSmartMetadataCache.ScopeIdentity.FromConnection(connInfoSnapshot, ActiveConnectionGeneration)
-                    : null;
+                var preScopePrep = BoundedSmartMetadataCache.ScopeIdentity.FromConnection(connInfoSnapshot, ActiveConnectionGeneration);
                 batchOptCtx = new UploadBatchOptimizationContext(batchPreparedAc2Cache, preScopePrep);
                 _activeBatchOptContexts.TryAdd(batchOptCtx, 0);
                 batchOptCtx = await PrepareUploadBatchOptimizationPreScanAsync(
@@ -19622,9 +19627,7 @@ public class FtpTransferEngine : IAsyncDisposable
             bool runRetryPreScan = upJobs.Count > 1 && (!EnableAutoCommand2 || retryAc2Decision.PreferDirectoryListingPreScan);
             if (runRetryPreScan && !connInfoSnapshot.Encryption.IsS3())
             {
-                var preScopeRet = batchRetryAc2Cache != null
-                    ? BoundedSmartMetadataCache.ScopeIdentity.FromConnection(connInfoSnapshot, ActiveConnectionGeneration)
-                    : null;
+                var preScopeRet = BoundedSmartMetadataCache.ScopeIdentity.FromConnection(connInfoSnapshot, ActiveConnectionGeneration);
                 batchOptCtx = new UploadBatchOptimizationContext(batchRetryAc2Cache, preScopeRet);
                 _activeBatchOptContexts.TryAdd(batchOptCtx, 0);
                 batchOptCtx = await PrepareUploadBatchOptimizationPreScanAsync(
@@ -22152,7 +22155,13 @@ public class FtpTransferEngine : IAsyncDisposable
                         shouldAbortReconnectForLimit: backupTurbo != null ? () => backupTurbo.TryRetireIfExcessWorker(workerIdx) : null,
                         isClientConnected: () => clientSlot.Current?.IsConnected == true,
                         onRetryAttempt: () => backupPerfMonitor.RecordRetry(),
-                        onReconnectAttempt: () => backupPerfMonitor.RecordReconnect(),
+                        onReconnectAttempt: () =>
+                        {
+                            backupPerfMonitor.RecordReconnect();
+                            long nextGen = Interlocked.Increment(ref _connectionGeneration);
+                            batchOptCtx?.NotifyConnectionGenerationChanged(nextGen);
+                            _smartMetadataCache.InvalidateScopeGeneration(backupSiteKey, nextGen - 1);
+                        },
                         shouldReconnectForModeSwitch: () =>
                             connInfoSnapshot.Encryption.IsSftp() &&
                             clientSlot.Current is { IsConnected: true, IsCompressionActive: true } &&
@@ -28507,6 +28516,7 @@ public class FtpTransferEngine : IAsyncDisposable
                             perfMonitor.RecordReconnect();
                             long nextGen = Interlocked.Increment(ref _connectionGeneration);
                             autoCommand2Ctx.NotifyConnectionGenerationChanged(nextGen);
+                            uploadBatchOptCtx?.NotifyConnectionGenerationChanged(nextGen);
                         },
                         shouldReconnectForModeSwitch: () =>
                             connInfoSnapshot.Encryption.IsSftp() &&

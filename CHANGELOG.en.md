@@ -1,3 +1,11 @@
+## [2.4.10] - 2026-12-24
+
+### Auto-Command 2.0 Final Stabilization — Generation-Fenced Oversized Rejections, Reconnect PreScan Invalidation & Benchmark Error Accuracy (All 3 v2.4.9 P2 Findings Resolved; Journal Schema 13 & Manifest Schema 3 Preserved)
+- **P2-01 (Structured Outcome & Pre-Oversized Generation Check)**: Introduced `MetadataCacheStoreOutcome` (`Stored` / `OversizedFresh` / `StaleGeneration`) and `BoundedSmartMetadataCache.TryStoreDirectoryListingWithOutcome()`. Generation tokens and site connection generations are always validated BEFORE oversized rejection, and `_ensuredDirGenerations` updates/invalidations execute atomically under the cache lock (eliminating global `StaleStoreRejectionCount` delta guessing).
+- **P2-02 (Reconnect PreScan Invalidation & Per-Site Min Generation)**: Added per-site `_minValidGenerationBySite` fencing to `BoundedSmartMetadataCache.InvalidateScopeGeneration()` (expiring even in-flight old-generation probes without affecting other sites) and wired `UploadBatchOptimizationContext.NotifyConnectionGenerationChanged()` on both transfer and backup worker reconnects.
+- **P2-03 (Benchmark Failure/Timeout Telemetry, Atomic JSON & Exit Status)**: Updated `AutoCommand2Tests.cs` and `benchmarks/run_ftpdx_v2410_benchmark.ps1`/`.sh` to capture actual elapsed time, server command count, and process working set on timeout/failure; record unmeasured values as `null`/`N/A`; calculate `MiB/s` from actual transferred bytes; separate `UnprocessedCount` and `Sha256Status` (`Verified`/`Mismatch`/`Unverified`); write JSON atomically via `.tmp` + move; print `Total/Succeeded/Failed/TimedOut`; and exit non-zero when any run fails/times out while preserving all raw data.
+- **Added Regression Tests (`AutoCommand2Tests.cs`, 23 `[Fact]` tests)**: Added 3 tests covering P2-01 (100,005-entry mid-fetch invalidation + concurrent worker isolation), P2-02 (reconnect PreScan invalidation + in-flight old-gen rejection + site isolation + 16-worker stress), and P2-03 (timeout/partial-failure metric accuracy).
+
 ## [2.4.9] - 2026-12-24
 
 ### Mock FTP Server Concurrency Hardening, Backup Observer Detach & Cache Limit Alignment (Stabilizing All 905 Core Tests; Journal Schema 13 & Manifest Schema 3 Preserved)

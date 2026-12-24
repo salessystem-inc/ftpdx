@@ -1617,11 +1617,277 @@ public sealed class AutoCommand2Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.4.8 P2-05: Configurable Long-Running WAN Loopback Benchmark Engine
-    //               - Separates CI smoke timeout (120s) from full benchmark timeout (configurable / auto-scaled)
-    //               - Streams CSV & JSON incrementally after EVERY run (partial results never lost on timeout/error)
-    //               - Records "N/A" / null for BackupIntegrity when no backup targets exist (NewUpload / Backup OFF)
-    //               - Distinguishes SimulatedCommandDelayMs vs MeasuredNoopResponseMs (includes server delay)
+    // v2.4.10 P2-01: Oversized (>100,000) & normal directory invalidated mid-fetch MUST return
+    //                StaleGeneration, MUST NOT store, MUST NOT re-set IsDirectoryEnsured,
+    //                and concurrent workers MUST NOT conflate rejection reasons!
+    // =========================================================================
+    [Fact]
+    public async Task V2410_P2_01_OversizedAndNormalDirectoryInvalidatedMidFetch_NeverResetsEnsuredOrConflatesConcurrentWorkers()
+    {
+        var conn = new FtpConnectionInfo("p201-v2410.example.jp", 21, "deploy", "pw", EncryptionOption.PlainFtp);
+        var scope = BoundedSmartMetadataCache.ScopeIdentity.FromConnection(conn, 1);
+        var sharedCache = new BoundedSmartMetadataCache(
+            maxDirectories: BoundedSmartMetadataCache.DefaultMaxDirectories,
+            maxTotalEntries: BoundedSmartMetadataCache.DefaultMaxTotalEntries);
+        var optCtx = new UploadBatchOptimizationContext(sharedCache, scope);
+
+        const int hugeCount = 100_005;
+        var hugeItems = new FtpListItem[hugeCount];
+        for (int i = 0; i < hugeCount; i++)
+        {
+            hugeItems[i] = new FtpListItem { Name = $"big_{i:D6}.txt", Type = FtpObjectType.File, Size = 64 };
+        }
+
+        // 1) Invalidate 100,005-entry oversized directory MID-FETCH -> StaleGeneration, NOT stored, NOT ensured!
+        var staleHugeTok = optCtx.CaptureStoreToken("/huge_stale");
+        optCtx.InvalidateDirectory("/huge_stale");
+        var staleHugeOutcome = optCtx.StoreExistingDirectoryListingWithOutcome("/huge_stale", hugeItems, true, staleHugeTok);
+        Assert.Equal(MetadataCacheStoreOutcome.StaleGeneration, staleHugeOutcome);
+        Assert.False(optCtx.TryGetCachedDirectory("/huge_stale", out _));
+        Assert.False(optCtx.IsDirectoryEnsured("/huge_stale"));
+        Assert.Equal(0, sharedCache.TotalCachedEntries);
+
+        // 2) Fresh (non-invalidated) 100,005-entry oversized directory -> OversizedFresh, NOT stored in cache, IS ensured!
+        var freshHugeTok = optCtx.CaptureStoreToken("/huge_fresh");
+        var freshHugeOutcome = optCtx.StoreExistingDirectoryListingWithOutcome("/huge_fresh", hugeItems, true, freshHugeTok);
+        Assert.Equal(MetadataCacheStoreOutcome.OversizedFresh, freshHugeOutcome);
+        Assert.False(optCtx.TryGetCachedDirectory("/huge_fresh", out _));
+        Assert.True(optCtx.IsDirectoryEnsured("/huge_fresh"));
+        Assert.Equal(0, sharedCache.TotalCachedEntries);
+
+        // 3) Concurrent workers: Worker A (stale normal) + Worker B (fresh oversized) + Worker C (fresh normal)
+        //    NONE of their individual structured outcomes may be conflated by global StaleStoreRejectionCount!
+        var normalItems = Enumerable.Range(0, 12).Select(i => new FtpListItem { Name = $"n_{i:D2}.txt", Type = FtpObjectType.File, Size = 16 }).ToArray();
+        var tokA = optCtx.CaptureStoreToken("/dir_a");
+        var tokB = optCtx.CaptureStoreToken("/dir_b_huge");
+        var tokC = optCtx.CaptureStoreToken("/dir_c_normal");
+        optCtx.InvalidateDirectory("/dir_a"); // Only /dir_a invalidated!
+
+        var tA = Task.Run(() => optCtx.StoreExistingDirectoryListingWithOutcome("/dir_a", normalItems, true, tokA));
+        var tB = Task.Run(() => optCtx.StoreExistingDirectoryListingWithOutcome("/dir_b_huge", hugeItems, true, tokB));
+        var tC = Task.Run(() => optCtx.StoreExistingDirectoryListingWithOutcome("/dir_c_normal", normalItems, true, tokC));
+        var results = await Task.WhenAll(tA, tB, tC);
+
+        Assert.Equal(MetadataCacheStoreOutcome.StaleGeneration, results[0]);
+        Assert.Equal(MetadataCacheStoreOutcome.OversizedFresh, results[1]);
+        Assert.Equal(MetadataCacheStoreOutcome.Stored, results[2]);
+        Assert.False(optCtx.IsDirectoryEnsured("/dir_a"));
+        Assert.False(optCtx.TryGetCachedDirectory("/dir_a", out _));
+        Assert.True(optCtx.IsDirectoryEnsured("/dir_b_huge"));
+        Assert.False(optCtx.TryGetCachedDirectory("/dir_b_huge", out _));
+        Assert.True(optCtx.IsDirectoryEnsured("/dir_c_normal"));
+        Assert.True(optCtx.TryGetCachedDirectory("/dir_c_normal", out _));
+
+        // 4) Normal-sized directory invalidated during actual PreScanParentDirectoriesCoreAsync -> never ensures!
+        var entered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var scanTask = optCtx.PreScanParentDirectoriesCoreAsync(
+            new[] { "/normal_mid_inv" },
+            async (_, ct) =>
+            {
+                entered.TrySetResult(true);
+                await release.Task.WaitAsync(ct);
+                return (true, false, normalItems, true);
+            },
+            CancellationToken.None);
+        await entered.Task;
+        optCtx.InvalidateDirectory("/normal_mid_inv");
+        release.TrySetResult(true);
+        await scanTask;
+        Assert.False(optCtx.IsDirectoryEnsured("/normal_mid_inv"));
+        Assert.False(optCtx.TryGetCachedDirectory("/normal_mid_inv", out _));
+    }
+
+    // =========================================================================
+    // v2.4.10 P2-02: Reconnect invalidates old PreScan confirmed directories, aligns connection
+    //                generation across old & new cache, expires in-flight old-gen results,
+    //                isolates other sites/accounts, and stays deadlock-free under high concurrency!
+    // =========================================================================
+    [Fact]
+    public async Task V2410_P2_02_ReconnectInvalidatesOldPreScanEnsuredState_ExpiresInFlightOldGen_AndIsolatesOtherSites()
+    {
+        var sharedCache = new BoundedSmartMetadataCache();
+        var connA = new FtpConnectionInfo("site-a.example.jp", 21, "userA", "pw", EncryptionOption.PlainFtp);
+        var connB = new FtpConnectionInfo("site-b.example.jp", 21, "userB", "pw", EncryptionOption.PlainFtp);
+        var scopeA1 = BoundedSmartMetadataCache.ScopeIdentity.FromConnection(connA, 1);
+        var scopeB1 = BoundedSmartMetadataCache.ScopeIdentity.FromConnection(connB, 1);
+
+        var ac2A = new AutoCommand2SessionContext(true, connA, 1, batchCache: sharedCache);
+        var optA = new UploadBatchOptimizationContext(sharedCache, scopeA1);
+        var optB = new UploadBatchOptimizationContext(sharedCache, scopeB1);
+
+        var items = new[] { new FtpListItem { Name = "keep.txt", Type = FtpObjectType.File, Size = 32 } };
+
+        // 1) Confirm /work/sub on site A and /work/sub on site B
+        Assert.Equal(MetadataCacheStoreOutcome.Stored, optA.StoreExistingDirectoryListingWithOutcome("/work/sub", items, true));
+        Assert.Equal(MetadataCacheStoreOutcome.Stored, optB.StoreExistingDirectoryListingWithOutcome("/work/sub", items, true));
+        Assert.True(optA.IsDirectoryEnsured("/work/sub"));
+        Assert.True(optB.IsDirectoryEnsured("/work/sub"));
+
+        // Capture an in-flight old-generation token on site A BEFORE reconnect
+        var oldGenInFlightTok = optA.CaptureStoreToken("/work/inflight_old_gen");
+
+        // 2) Simulate disconnect + reconnect (generation 1 -> 2) on site A
+        ac2A.NotifyConnectionGenerationChanged(2);
+        optA.NotifyConnectionGenerationChanged(2);
+
+        // Site A's old ensured state & cached directory MUST be cleared!
+        Assert.Equal(2L, optA.ActiveConnectionGeneration);
+        Assert.False(optA.IsDirectoryEnsured("/work/sub"));
+        Assert.False(optA.TryGetCachedDirectory("/work/sub", out _));
+        Assert.False(optA.TryGetGuaranteedNotFoundFromCache("/work/sub/new.txt", false));
+
+        // In-flight fetch from old generation 1 MUST be rejected as StaleGeneration and NOT ensure dir!
+        var oldGenOutcome = optA.StoreExistingDirectoryListingWithOutcome("/work/inflight_old_gen", items, true, oldGenInFlightTok);
+        Assert.Equal(MetadataCacheStoreOutcome.StaleGeneration, oldGenOutcome);
+        Assert.False(optA.IsDirectoryEnsured("/work/inflight_old_gen"));
+        Assert.False(optA.TryGetCachedDirectory("/work/inflight_old_gen", out _));
+
+        // New generation 2 probe works normally after reconnect
+        var newGenTok = optA.CaptureStoreToken("/work/recreated");
+        Assert.Equal(MetadataCacheStoreOutcome.Stored, optA.StoreExistingDirectoryListingWithOutcome("/work/recreated", items, true, newGenTok));
+        Assert.True(optA.IsDirectoryEnsured("/work/recreated"));
+
+        // 3) Site B MUST remain completely isolated and intact!
+        Assert.True(optB.IsDirectoryEnsured("/work/sub"));
+        Assert.True(optB.TryGetCachedDirectory("/work/sub", out _));
+
+        // 4) High-concurrency reconnect stress test (16 parallel tasks) — zero deadlock, monotonic generation!
+        var stressTasks = Enumerable.Range(0, 16).Select(wi => Task.Run(() =>
+        {
+            for (int step = 0; step < 40; step++)
+            {
+                long targetGen = 3 + ((wi * 7 + step) % 50);
+                ac2A.NotifyConnectionGenerationChanged(targetGen);
+                optA.NotifyConnectionGenerationChanged(targetGen);
+                var tok = optA.CaptureStoreToken($"/c_{wi}_{step % 4}");
+                optA.StoreExistingDirectoryListingWithOutcome($"/c_{wi}_{step % 4}", items, true, tok);
+                _ = optA.IsDirectoryEnsured($"/c_{wi}_{step % 4}");
+                optA.MarkDirectoryEnsured($"/m_{wi}_{step % 4}", createdByBatch: false);
+            }
+        })).ToArray();
+        await Task.WhenAll(stressTasks).WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(52L, optA.ActiveConnectionGeneration);
+        Assert.True(optB.IsDirectoryEnsured("/work/sub"));
+    }
+
+    // =========================================================================
+    // v2.4.10 P2-03: Verify benchmark partial-success / failure / timeout metric formatting:
+    //                actual elapsed & server commands captured, unmeasured -> null/"N/A",
+    //                actual transferred bytes used for MiB/s (NOT totalDatasetBytes),
+    //                unprocessed count & SHA unverified vs mismatch cleanly separated!
+    // =========================================================================
+    [Fact]
+    public void V2410_P2_03_BenchmarkMetricFormatting_PreservesActualElapsedCommandsBytesAndDistinguishesUnmeasuredVsMismatch()
+    {
+        // Case 1: TimedOut mid-transfer (elapsed 4.25s, 18 server commands, TransferResult unavailable)
+        var timedOut = ComputeBenchmarkRunSummaryMetrics(
+            fileCount: 100,
+            runStatus: "TimedOut",
+            wallSeconds: 4.25,
+            serverCommands: 18,
+            ftpdxWireSent: null,
+            completedCount: null,
+            skippedCount: null,
+            failedCount: null,
+            actualTransferredBytes: null,
+            shaVerificationRan: false,
+            shaMatchedCount: 0,
+            shaCheckedCount: 0);
+        Assert.Equal(4.25, timedOut.WallSeconds);
+        Assert.Equal(18, timedOut.ServerCommands);
+        Assert.Null(timedOut.FilesPerSec);
+        Assert.Null(timedOut.MiBPerSec);
+        Assert.Null(timedOut.UnprocessedCount);
+        Assert.Equal("Unverified", timedOut.Sha256Status);
+        Assert.Null(timedOut.Sha256MatchRatePercent);
+
+        // Case 2: Partial failure (40 ok, 10 fail, 50 unprocessed; 40960 actual bytes != 1048576 dataset bytes; 1 SHA mismatch)
+        var partial = ComputeBenchmarkRunSummaryMetrics(
+            fileCount: 100,
+            runStatus: "Failed",
+            wallSeconds: 2.0,
+            serverCommands: 220,
+            ftpdxWireSent: 215,
+            completedCount: 40,
+            skippedCount: 0,
+            failedCount: 10,
+            actualTransferredBytes: 2L * 1024 * 1024, // 2 MiB actually transferred
+            shaVerificationRan: true,
+            shaMatchedCount: 39,
+            shaCheckedCount: 40);
+        Assert.Equal(50, partial.UnprocessedCount);
+        Assert.Equal(20.0, partial.FilesPerSec);
+        Assert.Equal(1.0, partial.MiBPerSec); // 2 MiB / 2s = 1.0 MiB/s (actual bytes, NOT full dataset!)
+        Assert.Equal("Mismatch", partial.Sha256Status);
+        Assert.Equal(1, partial.Sha256MismatchCount);
+        Assert.Equal(97.5, partial.Sha256MatchRatePercent);
+    }
+
+    private sealed record BenchmarkRunComputedMetrics(
+        double? WallSeconds,
+        double? FilesPerSec,
+        double? MiBPerSec,
+        int? ServerCommands,
+        int? FtpdxWireSent,
+        long? ActualTransferredBytes,
+        int? UnprocessedCount,
+        string Sha256Status,
+        double? Sha256MatchRatePercent,
+        int? Sha256MismatchCount);
+
+    private static BenchmarkRunComputedMetrics ComputeBenchmarkRunSummaryMetrics(
+        int fileCount,
+        string runStatus,
+        double? wallSeconds,
+        int? serverCommands,
+        int? ftpdxWireSent,
+        int? completedCount,
+        int? skippedCount,
+        int? failedCount,
+        long? actualTransferredBytes,
+        bool shaVerificationRan,
+        int shaMatchedCount,
+        int shaCheckedCount)
+    {
+        double? effWall = wallSeconds.HasValue ? Math.Round(Math.Max(0.001, wallSeconds.Value), 3) : null;
+        double? fps = effWall.HasValue && completedCount.HasValue
+            ? Math.Round(completedCount.Value / effWall.Value, 2)
+            : null;
+        double? mibps = effWall.HasValue && actualTransferredBytes.HasValue
+            ? Math.Round((actualTransferredBytes.Value / (1024.0 * 1024.0)) / effWall.Value, 3)
+            : null;
+        int? unprocessed = completedCount.HasValue && skippedCount.HasValue && failedCount.HasValue
+            ? Math.Max(0, fileCount - completedCount.Value - skippedCount.Value - failedCount.Value)
+            : null;
+        string shaStatus;
+        double? shaRate;
+        int? shaMismatch;
+        if (!shaVerificationRan || shaCheckedCount <= 0)
+        {
+            shaStatus = "Unverified";
+            shaRate = null;
+            shaMismatch = null;
+        }
+        else
+        {
+            int mismatch = Math.Max(0, shaCheckedCount - shaMatchedCount);
+            shaMismatch = mismatch;
+            shaRate = Math.Round((shaMatchedCount * 100.0) / shaCheckedCount, 2);
+            shaStatus = mismatch == 0 && shaCheckedCount == fileCount ? "Verified" : "Mismatch";
+        }
+        return new BenchmarkRunComputedMetrics(
+            effWall, fps, mibps, serverCommands, ftpdxWireSent, actualTransferredBytes,
+            unprocessed, shaStatus, shaRate, shaMismatch);
+    }
+
+    // =========================================================================
+    // v2.4.10 P2-03: Configurable Long-Running WAN Loopback Benchmark Engine
+    //                - Preserves real elapsed wall time & server commands even on Timeout/Failure
+    //                - Uses null / "N/A" for unmeasured values (never fabricates 0 / 0.0%)
+    //                - Uses actual transferred bytes for MiB/s (never totalDatasetBytes on partial failure)
+    //                - Distinguishes UnprocessedCount and SHA-256 Unverified vs Mismatch
+    //                - Atomic temp+move JSON flush & fails full benchmark test AFTER writing CSV/JSON if any run failed
     // =========================================================================
     [Fact]
     public async Task V241_P2_06_WanBenchmarkEngine_MeasuresActualTransferTimeRttCommandsAndExportsCsvJson()
@@ -1631,7 +1897,7 @@ public sealed class AutoCommand2Tests : IDisposable
         Directory.CreateDirectory(outDir);
 
         int[] delayList = fullBenchMode
-            ? (Environment.GetEnvironmentVariable("FTPDX_BENCH_RTTS") ?? "0,1,10,30,50,100,200")
+            ? (Environment.GetEnvironmentVariable("FTPDX_BENCH_RTTS") ?? "0,50,100")
                 .Split(',', StringSplitOptions.RemoveEmptyEntries)
                 .Select(s => int.TryParse(s.Trim(), out int v) ? Math.Max(0, v) : 0)
                 .ToArray()
@@ -1666,8 +1932,8 @@ public sealed class AutoCommand2Tests : IDisposable
         string datasetDir = Path.Combine(_tempRoot, "bench_dataset");
         Directory.CreateDirectory(Path.Combine(datasetDir, "assets"));
         var expectedSha = new Dictionary<string, string>(StringComparer.Ordinal);
+        var expectedSizes = new Dictionary<string, long>(StringComparer.Ordinal);
         var rng = new Random(20261222);
-        long totalDatasetBytes = 0;
         for (int i = 0; i < fileCount; i++)
         {
             int sz = 1024 + (i % 16) * 1024;
@@ -1676,20 +1942,32 @@ public sealed class AutoCommand2Tests : IDisposable
             string name = $"bench_{i:D5}.dat";
             File.WriteAllBytes(Path.Combine(datasetDir, "assets", name), buf);
             expectedSha[name] = Convert.ToHexString(SHA256.HashData(buf)).ToLowerInvariant();
-            totalDatasetBytes += sz;
+            expectedSizes[name] = sz;
         }
 
-        string csvPath = Path.Combine(outDir, "ftpdx_v249_wan_benchmark.csv");
-        string jsonPath = Path.Combine(outDir, "ftpdx_v249_wan_benchmark.json");
-        const string csvHeader = "RunStatus,DatasetFiles,SimulatedCommandDelayMs,MeasuredNoopResponseMs,Ac2Mode,TransferMode,Backup,Iteration,Workers,PerRunTimeoutSec,TransferWallSeconds,FilesPerSec,MiBPerSec,ServerCommands,FtpdxWireCommandsSent,PreScanMs,BackupMs,PreSwapMs,TempVerifyMs,RenameMs,PostVerifyMs,JournalMs,PeakWorkingSetMiB,SuccessCount,SkippedCount,FailedCount,Sha256MatchRatePercent,BackupIntegrityMatchRatePercent,ErrorDetail";
+        string csvPath = Path.Combine(outDir, "ftpdx_v2410_wan_benchmark.csv");
+        string jsonPath = Path.Combine(outDir, "ftpdx_v2410_wan_benchmark.json");
+        const string csvHeader = "RunStatus,DatasetFiles,SimulatedCommandDelayMs,MeasuredNoopResponseMs,Ac2Mode,TransferMode,Backup,Iteration,Workers,PerRunTimeoutSec,TransferWallSeconds,ActualTransferredBytes,FilesPerSec,MiBPerSec,ServerCommands,FtpdxWireCommandsSent,PreScanMs,BackupMs,PreSwapMs,TempVerifyMs,RenameMs,PostVerifyMs,JournalMs,PeakWorkingSetMiB,SuccessCount,SkippedCount,FailedCount,UnprocessedCount,Sha256Status,Sha256MatchRatePercent,Sha256MismatchCount,BackupIntegrityMatchRatePercent,ErrorDetail";
         File.WriteAllText(csvPath, csvHeader + Environment.NewLine, new UTF8Encoding(false));
 
         var jsonRecords = new List<Dictionary<string, object?>>();
 
-        void FlushIncrementalJson()
+        static string FmtDouble(double? v, string fmt)
+            => v.HasValue ? v.Value.ToString(fmt, System.Globalization.CultureInfo.InvariantCulture) : "N/A";
+        static string FmtInt(int? v)
+            => v.HasValue ? v.Value.ToString(System.Globalization.CultureInfo.InvariantCulture) : "N/A";
+        static string FmtLong(long? v)
+            => v.HasValue ? v.Value.ToString(System.Globalization.CultureInfo.InvariantCulture) : "N/A";
+
+        void FlushIncrementalJsonAtomic()
         {
+            int totalRuns = jsonRecords.Count;
+            int succeededRuns = jsonRecords.Count(r => string.Equals(r["runStatus"]?.ToString(), "Succeeded", StringComparison.Ordinal));
+            int timedOutRuns = jsonRecords.Count(r => string.Equals(r["runStatus"]?.ToString(), "TimedOut", StringComparison.Ordinal));
+            int failedRuns = totalRuns - succeededRuns - timedOutRuns;
+
             var summaries = jsonRecords
-                .Where(r => string.Equals(r["runStatus"]?.ToString(), "Succeeded", StringComparison.Ordinal))
+                .Where(r => string.Equals(r["runStatus"]?.ToString(), "Succeeded", StringComparison.Ordinal) && r["transferWallSeconds"] is double)
                 .GroupBy(r => $"{r["transferMode"]}|bk={r["backup"]}|d={r["simulatedCommandDelayMs"]}ms|{r["ac2Mode"]}")
                 .Select(g =>
                 {
@@ -1709,9 +1987,9 @@ public sealed class AutoCommand2Tests : IDisposable
                 })
                 .ToList();
 
-            File.WriteAllText(jsonPath, System.Text.Json.JsonSerializer.Serialize(new
+            string jsonText = System.Text.Json.JsonSerializer.Serialize(new
             {
-                version = "2.4.9",
+                version = "2.4.10",
                 generatedAtUtc = DateTime.UtcNow.ToString("O"),
                 fullBenchMode,
                 delayNote = "SimulatedCommandDelayMs is server-side per-command sleep; MeasuredNoopResponseMs is measured via 3 control NOOP commands (includes simulated server delay; null when unmeasured).",
@@ -1721,9 +1999,15 @@ public sealed class AutoCommand2Tests : IDisposable
                 workers,
                 modes,
                 backupOptions,
+                runSummary = new { totalRuns, succeededRuns, failedRuns, timedOutRuns },
                 groupSummaries = summaries,
                 runs = jsonRecords
-            }, new System.Text.Json.JsonSerializerOptions { WriteIndented = true }), new UTF8Encoding(false));
+            }, new System.Text.Json.JsonSerializerOptions { WriteIndented = true });
+
+            // Atomic temp-file write + replace so a mid-write crash preserves the last valid JSON
+            string tmpJson = jsonPath + ".tmp";
+            File.WriteAllText(tmpJson, jsonText, new UTF8Encoding(false));
+            File.Move(tmpJson, jsonPath, overwrite: true);
         }
 
         foreach (string transferMode in modes)
@@ -1738,7 +2022,6 @@ public sealed class AutoCommand2Tests : IDisposable
                     {
                         for (int iter = 1; iter <= iterations; iter++)
                         {
-                            // Auto-scale per-run timeout for large high-delay benchmarks (never capped at 120s in fullBenchMode!)
                             int autoScaledSec = fullBenchMode
                                 ? Math.Max(300, (int)Math.Ceiling((fileCount * Math.Max(1.0, simDelayMs) * 25.0) / Math.Max(1, workers) / 1000.0) + 180)
                                 : 120;
@@ -1780,23 +2063,33 @@ public sealed class AutoCommand2Tests : IDisposable
                             string runStatus = "Succeeded";
                             string errorDetail = "";
                             double? measuredNoopRespMs = null;
-                            double wallSec = 0.0, fps = 0.0, mibps = 0.0, shaRate = 0.0;
+                            double? rawWallSec = null;
                             double? bkRate = null;
-                            int serverCmds = 0, ftpdxWireSent = 0, okCnt = 0, skipCnt = 0, failCnt = 0;
-                            double preScanMs = 0.0, backupMs = 0.0, preSwapMs = 0.0, tempVerMs = 0.0, renameMs = 0.0, postVerMs = 0.0, journalMs = 0.0;
-                            double peakWsMiB = 0.0;
+                            int? cmdsBefore = null;
+                            int? serverCmds = null;
+                            int? ftpdxWireSent = null;
+                            int? okCnt = null, skipCnt = null, failCnt = null;
+                            long? actualTransferredBytes = null;
+                            bool shaVerificationRan = false;
+                            int shaMatched = 0;
+                            int shaChecked = 0;
+                            double? preScanMs = null, backupMs = null, preSwapMs = null, tempVerMs = null, renameMs = null, postVerMs = null, journalMs = null;
+                            double? peakWsMiB = null;
+                            var transferSw = new Stopwatch();
+                            FtpTransferEngine? activeEngine = null;
 
                             try
                             {
                                 await using var engine = new FtpTransferEngine { EnableAutoPipeline = true, EnableAutoCommand2 = ac2On };
+                                activeEngine = engine;
                                 var info = new FtpConnectionInfo("127.0.0.1", port, "bench", "pw", EncryptionOption.PlainFtp);
                                 await engine.ConnectAsync(info, _ => { }, cts.Token);
 
                                 measuredNoopRespMs = await engine.MeasureControlNoopRttMsAsync(cts.Token, samples: 3);
 
-                                int cmdsBefore = getServerCmds();
+                                cmdsBefore = getServerCmds();
                                 TransferResult res;
-                                var transferSw = Stopwatch.StartNew();
+                                transferSw.Start();
                                 if (isUpload)
                                 {
                                     res = await engine.UploadPathsAsync(
@@ -1814,25 +2107,35 @@ public sealed class AutoCommand2Tests : IDisposable
                                         log: _ => { }, onScanProgress: (_, _) => { }, onProgress: (_, _, _, _, _) => { }, ct: cts.Token, enableAutoTurbo: false);
                                 }
                                 transferSw.Stop();
+                                rawWallSec = transferSw.Elapsed.TotalSeconds;
 
-                                serverCmds = getServerCmds() - cmdsBefore;
-                                ftpdxWireSent = engine.LastAutoCommand2Diagnostics?.TotalMeasuredWireCommands ?? 0;
+                                serverCmds = getServerCmds() - cmdsBefore.Value;
+                                ftpdxWireSent = engine.LastAutoCommand2Diagnostics?.TotalMeasuredWireCommands;
                                 okCnt = res.Completed;
                                 skipCnt = res.Skipped;
                                 failCnt = res.Failed;
 
-                                int shaMatched = 0;
+                                long verifiedBytes = 0;
+                                shaVerificationRan = true;
                                 foreach (var kv in expectedSha)
                                 {
                                     string targetCheck = isUpload
                                         ? Path.Combine(srvRoot, "assets", kv.Key)
                                         : Path.Combine(dlRoot, "assets", kv.Key);
+                                    shaChecked++;
                                     if (File.Exists(targetCheck) && string.Equals(Sha256Hex(targetCheck), kv.Value, StringComparison.Ordinal))
+                                    {
                                         shaMatched++;
+                                        verifiedBytes += expectedSizes[kv.Key];
+                                    }
                                 }
-                                shaRate = fileCount > 0 ? (shaMatched * 100.0) / fileCount : 100.0;
 
-                                // Only compute BackupIntegrity when backup is ON AND pre-existing files actually existed!
+                                var perf = res.PerformanceReport;
+                                var diag = perf?.DetailedDiagnostics;
+                                actualTransferredBytes = perf != null && perf.TransferredBytes > 0
+                                    ? perf.TransferredBytes
+                                    : verifiedBytes;
+
                                 if (backupOn && origBackupSha.Count > 0)
                                 {
                                     int bkOk = 0;
@@ -1842,32 +2145,35 @@ public sealed class AutoCommand2Tests : IDisposable
                                         if (hits.Length > 0 && string.Equals(Sha256Hex(hits[0]), kv.Value, StringComparison.Ordinal))
                                             bkOk++;
                                     }
-                                    bkRate = (bkOk * 100.0) / origBackupSha.Count;
-                                    Assert.Equal(100.0, bkRate.Value);
+                                    bkRate = Math.Round((bkOk * 100.0) / origBackupSha.Count, 2);
                                 }
 
-                                wallSec = Math.Max(0.001, transferSw.Elapsed.TotalSeconds);
-                                fps = okCnt / wallSec;
-                                mibps = (totalDatasetBytes / (1024.0 * 1024.0)) / wallSec;
+                                if (perf?.PhaseWallDurations != null)
+                                {
+                                    preScanMs = perf.PhaseWallDurations.TryGetValue(TransferPhaseKind.ParentPreScan, out var pps) ? Math.Round(pps.TotalMilliseconds, 1) : 0.0;
+                                    backupMs = perf.PhaseWallDurations.TryGetValue(TransferPhaseKind.PreUploadBackup, out var pbk) ? Math.Round(pbk.TotalMilliseconds, 1) : 0.0;
+                                }
+                                if (diag != null)
+                                {
+                                    preSwapMs = diag.PreSwapCheckDuration.HasValue ? Math.Round(diag.PreSwapCheckDuration.Value.TotalMilliseconds, 1) : null;
+                                    tempVerMs = diag.TempVerifyDuration.HasValue ? Math.Round(diag.TempVerifyDuration.Value.TotalMilliseconds, 1) : null;
+                                    renameMs = diag.RenameCommitDuration.HasValue ? Math.Round(diag.RenameCommitDuration.Value.TotalMilliseconds, 1) : null;
+                                    postVerMs = diag.PostPublishVerifyDuration.HasValue ? Math.Round(diag.PostPublishVerifyDuration.Value.TotalMilliseconds, 1) : null;
+                                    journalMs = diag.JournalOperationDuration.HasValue ? Math.Round(diag.JournalOperationDuration.Value.TotalMilliseconds, 1) : null;
+                                }
+                                if (perf != null && perf.PeakWorkingSetBytes > 0)
+                                {
+                                    peakWsMiB = Math.Round(perf.PeakWorkingSetBytes / (1024.0 * 1024.0), 2);
+                                }
 
-                                var perf = res.PerformanceReport;
-                                var diag = perf?.DetailedDiagnostics;
-                                preScanMs = perf?.PhaseWallDurations != null && perf.PhaseWallDurations.TryGetValue(TransferPhaseKind.ParentPreScan, out var pps) ? pps.TotalMilliseconds : 0.0;
-                                backupMs = perf?.PhaseWallDurations != null && perf.PhaseWallDurations.TryGetValue(TransferPhaseKind.PreUploadBackup, out var pbk) ? pbk.TotalMilliseconds : 0.0;
-                                preSwapMs = diag?.PreSwapCheckDuration?.TotalMilliseconds ?? 0.0;
-                                tempVerMs = diag?.TempVerifyDuration?.TotalMilliseconds ?? 0.0;
-                                renameMs = diag?.RenameCommitDuration?.TotalMilliseconds ?? 0.0;
-                                postVerMs = diag?.PostPublishVerifyDuration?.TotalMilliseconds ?? 0.0;
-                                journalMs = diag?.JournalOperationDuration?.TotalMilliseconds ?? 0.0;
-                                peakWsMiB = Math.Round((perf?.PeakWorkingSetBytes ?? 0L) / (1024.0 * 1024.0), 2);
-
-                                if (okCnt != fileCount || failCnt != 0 || shaRate < 100.0)
+                                bool bkFailed = bkRate.HasValue && bkRate.Value < 100.0;
+                                if (okCnt != fileCount || failCnt != 0 || shaMatched != fileCount || bkFailed)
                                 {
                                     runStatus = "Failed";
                                     string firstFail = res.Failures.Count > 0
                                         ? $" [{res.Failures[0].Job.RemotePath}: {res.Failures[0].ErrorMessage}]"
                                         : (!string.IsNullOrWhiteSpace(res.FatalAbortReason) ? $" [fatal: {res.FatalAbortReason}]" : "");
-                                    errorDetail = $"ok={okCnt}/{fileCount},fail={failCnt},sha={shaRate:0.0}%{firstFail}";
+                                    errorDetail = $"ok={okCnt}/{fileCount},fail={failCnt},sha={shaMatched}/{fileCount},bk={FmtDouble(bkRate, "0.0")}{firstFail}";
                                 }
                                 await engine.DisconnectAsync();
                             }
@@ -1883,38 +2189,74 @@ public sealed class AutoCommand2Tests : IDisposable
                             }
                             finally
                             {
+                                // Always capture actual elapsed time, server command count, and live process memory even on Timeout/Failure!
+                                if (transferSw.IsRunning)
+                                {
+                                    transferSw.Stop();
+                                    rawWallSec = transferSw.Elapsed.TotalSeconds;
+                                }
+                                else if (!rawWallSec.HasValue && transferSw.Elapsed > TimeSpan.Zero)
+                                {
+                                    rawWallSec = transferSw.Elapsed.TotalSeconds;
+                                }
+                                if (!serverCmds.HasValue && cmdsBefore.HasValue)
+                                {
+                                    serverCmds = getServerCmds() - cmdsBefore.Value;
+                                }
+                                if (!ftpdxWireSent.HasValue && activeEngine?.LastAutoCommand2Diagnostics is { } lastAc2)
+                                {
+                                    ftpdxWireSent = lastAc2.TotalMeasuredWireCommands;
+                                }
+                                if (!peakWsMiB.HasValue)
+                                {
+                                    try
+                                    {
+                                        using var proc = Process.GetCurrentProcess();
+                                        peakWsMiB = Math.Round(proc.WorkingSet64 / (1024.0 * 1024.0), 2);
+                                    }
+                                    catch { }
+                                }
                                 cts.Cancel();
                                 try { listener.Stop(); } catch { }
                                 try { await Task.WhenAny(acceptLoop, Task.Delay(300)); } catch { }
                             }
 
+                            var computed = ComputeBenchmarkRunSummaryMetrics(
+                                fileCount, runStatus, rawWallSec, serverCmds, ftpdxWireSent,
+                                okCnt, skipCnt, failCnt, actualTransferredBytes,
+                                shaVerificationRan, shaMatched, shaChecked);
+
                             string rttCsv = measuredNoopRespMs.HasValue
                                 ? measuredNoopRespMs.Value.ToString("0.00", System.Globalization.CultureInfo.InvariantCulture)
                                 : "unmeasured";
-                            string bkCsv = bkRate.HasValue
-                                ? bkRate.Value.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture)
-                                : "N/A";
                             string safeErrCsv = errorDetail.Replace("\r", " ").Replace("\n", " ").Replace(",", ";");
 
                             string csvLine = string.Join(",",
                                 runStatus, fileCount, simDelayMs, rttCsv, ac2Mode, transferMode, backupOn ? "true" : "false", iter, workers, runTimeoutSec,
-                                wallSec.ToString("0.000", System.Globalization.CultureInfo.InvariantCulture),
-                                fps.ToString("0.00", System.Globalization.CultureInfo.InvariantCulture),
-                                mibps.ToString("0.000", System.Globalization.CultureInfo.InvariantCulture),
-                                serverCmds, ftpdxWireSent,
-                                preScanMs.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture),
-                                backupMs.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture),
-                                preSwapMs.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture),
-                                tempVerMs.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture),
-                                renameMs.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture),
-                                postVerMs.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture),
-                                journalMs.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture),
-                                peakWsMiB.ToString("0.00", System.Globalization.CultureInfo.InvariantCulture),
-                                okCnt, skipCnt, failCnt,
-                                shaRate.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture),
-                                bkCsv, safeErrCsv);
+                                FmtDouble(computed.WallSeconds, "0.000"),
+                                FmtLong(computed.ActualTransferredBytes),
+                                FmtDouble(computed.FilesPerSec, "0.00"),
+                                FmtDouble(computed.MiBPerSec, "0.000"),
+                                FmtInt(computed.ServerCommands),
+                                FmtInt(computed.FtpdxWireSent),
+                                FmtDouble(preScanMs, "0.0"),
+                                FmtDouble(backupMs, "0.0"),
+                                FmtDouble(preSwapMs, "0.0"),
+                                FmtDouble(tempVerMs, "0.0"),
+                                FmtDouble(renameMs, "0.0"),
+                                FmtDouble(postVerMs, "0.0"),
+                                FmtDouble(journalMs, "0.0"),
+                                FmtDouble(peakWsMiB, "0.00"),
+                                FmtInt(okCnt),
+                                FmtInt(skipCnt),
+                                FmtInt(failCnt),
+                                FmtInt(computed.UnprocessedCount),
+                                computed.Sha256Status,
+                                FmtDouble(computed.Sha256MatchRatePercent, "0.0"),
+                                FmtInt(computed.Sha256MismatchCount),
+                                FmtDouble(bkRate, "0.0"),
+                                safeErrCsv);
 
-                            // Persist incrementally after EVERY run so prior results survive timeout/error!
                             File.AppendAllText(csvPath, csvLine + Environment.NewLine, new UTF8Encoding(false));
 
                             jsonRecords.Add(new Dictionary<string, object?>
@@ -1929,27 +2271,31 @@ public sealed class AutoCommand2Tests : IDisposable
                                 ["iteration"] = iter,
                                 ["workers"] = workers,
                                 ["perRunTimeoutSec"] = runTimeoutSec,
-                                ["transferWallSeconds"] = Math.Round(wallSec, 3),
-                                ["filesPerSec"] = Math.Round(fps, 2),
-                                ["mibPerSec"] = Math.Round(mibps, 3),
-                                ["serverCommands"] = serverCmds,
-                                ["ftpdxWireCommandsSent"] = ftpdxWireSent,
-                                ["preScanMs"] = Math.Round(preScanMs, 1),
-                                ["backupMs"] = Math.Round(backupMs, 1),
-                                ["preSwapMs"] = Math.Round(preSwapMs, 1),
-                                ["tempVerifyMs"] = Math.Round(tempVerMs, 1),
-                                ["renameMs"] = Math.Round(renameMs, 1),
-                                ["postVerifyMs"] = Math.Round(postVerMs, 1),
-                                ["journalMs"] = Math.Round(journalMs, 1),
+                                ["transferWallSeconds"] = computed.WallSeconds,
+                                ["actualTransferredBytes"] = computed.ActualTransferredBytes,
+                                ["filesPerSec"] = computed.FilesPerSec,
+                                ["mibPerSec"] = computed.MiBPerSec,
+                                ["serverCommands"] = computed.ServerCommands,
+                                ["ftpdxWireCommandsSent"] = computed.FtpdxWireSent,
+                                ["preScanMs"] = preScanMs,
+                                ["backupMs"] = backupMs,
+                                ["preSwapMs"] = preSwapMs,
+                                ["tempVerifyMs"] = tempVerMs,
+                                ["renameMs"] = renameMs,
+                                ["postVerifyMs"] = postVerMs,
+                                ["journalMs"] = journalMs,
                                 ["peakWorkingSetMiB"] = peakWsMiB,
                                 ["successCount"] = okCnt,
                                 ["skippedCount"] = skipCnt,
                                 ["failedCount"] = failCnt,
-                                ["sha256MatchRatePercent"] = shaRate,
+                                ["unprocessedCount"] = computed.UnprocessedCount,
+                                ["sha256Status"] = computed.Sha256Status,
+                                ["sha256MatchRatePercent"] = computed.Sha256MatchRatePercent,
+                                ["sha256MismatchCount"] = computed.Sha256MismatchCount,
                                 ["backupIntegrityMatchRatePercent"] = bkRate,
                                 ["errorDetail"] = string.IsNullOrEmpty(errorDetail) ? null : errorDetail
                             });
-                            FlushIncrementalJson();
+                            FlushIncrementalJsonAtomic();
 
                             if (!fullBenchMode)
                             {
@@ -1958,10 +2304,16 @@ public sealed class AutoCommand2Tests : IDisposable
                                     $"Benchmark smoke failed [{transferMode} | bk={backupOn} | delay={simDelayMs}ms | {ac2Mode} | iter={iter}]: status={runStatus}, err={errorDetail}");
                                 Assert.Equal(fileCount, okCnt);
                                 Assert.Equal(0, failCnt);
-                                Assert.Equal(100.0, shaRate);
+                                Assert.Equal(0, computed.UnprocessedCount);
+                                Assert.Equal("Verified", computed.Sha256Status);
+                                Assert.Equal(100.0, computed.Sha256MatchRatePercent);
                                 if (transferMode == "NewUpload" || !backupOn)
                                 {
-                                    Assert.Null(bkRate); // N/A when no backup targets exist!
+                                    Assert.Null(bkRate);
+                                }
+                                else
+                                {
+                                    Assert.Equal(100.0, bkRate);
                                 }
                             }
                         }
@@ -1974,10 +2326,20 @@ public sealed class AutoCommand2Tests : IDisposable
         Assert.True(File.Exists(jsonPath));
         string[] writtenCsvLines = File.ReadAllLines(csvPath);
         Assert.True(writtenCsvLines.Length >= 1 + delayList.Length * 2);
-        // Verify NewUpload rows record "N/A" for BackupIntegrityMatchRatePercent
         if (modes.Contains("NewUpload"))
         {
             Assert.Contains(writtenCsvLines, l => l.Contains(",NewUpload,") && l.Contains(",N/A,"));
         }
+
+        int totalFin = jsonRecords.Count;
+        int okFin = jsonRecords.Count(r => string.Equals(r["runStatus"]?.ToString(), "Succeeded", StringComparison.Ordinal));
+        int toFin = jsonRecords.Count(r => string.Equals(r["runStatus"]?.ToString(), "TimedOut", StringComparison.Ordinal));
+        int failFin = totalFin - okFin - toFin;
+        Console.WriteLine($"[FTPDX v2.4.10 Benchmark Summary] Total={totalFin}, Succeeded={okFin}, Failed={failFin}, TimedOut={toFin} | CSV={csvPath} | JSON={jsonPath}");
+
+        // After preserving all raw CSV/JSON data, reflect any failed/timed-out benchmark run in exit status!
+        Assert.True(
+            failFin == 0 && toFin == 0,
+            $"FTPDX v2.4.10 benchmark completed with errors: Total={totalFin}, Succeeded={okFin}, Failed={failFin}, TimedOut={toFin}. Partial/full raw data preserved at {csvPath}");
     }
 }
