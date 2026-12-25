@@ -23,6 +23,25 @@ public sealed record LocalZipExtractResult(
     long TotalExtractedBytes);
 
 /// <summary>
+/// v2.5.6 (P2-05): 既存フォルダへの ZIP 展開が途中失敗／中断した場合に、
+/// 既に反映済みのファイル件数と未処理件数を明示する例外（既存ファイル・フォルダは無条件削除しない）。
+/// </summary>
+public sealed class LocalZipExtractPartialException : IOException
+{
+    public int AppliedFileCount { get; }
+    public int TotalFileCount { get; }
+    public int RemainingFileCount { get; }
+
+    public LocalZipExtractPartialException(int appliedFileCount, int totalFileCount, string message, Exception innerException)
+        : base($"{message} (反映済み: {appliedFileCount:N0} 件 / 未処理: {Math.Max(0, totalFileCount - appliedFileCount):N0} 件 — 既存のファイルおよびフォルダは削除せず保持しました)", innerException)
+    {
+        AppliedFileCount = appliedFileCount;
+        TotalFileCount = totalFileCount;
+        RemainingFileCount = Math.Max(0, totalFileCount - appliedFileCount);
+    }
+}
+
+/// <summary>
 /// v2.5.0 / v2.5.2 (P1-01 / P2-03 / P2-04):
 /// ローカル ZIP ファイルをその場で指定サブフォルダ（既定＝ZIP名と同名）へ安全に展開するユーティリティ。
 /// ・親フォルダへ大量ファイルが直接散乱するのを構造的に防止するため、必ず指定サブフォルダ配下へ展開する。
@@ -289,7 +308,8 @@ public static class LocalZipExtractor
         CancellationToken ct = default,
         IProgress<LocalZipExtractProgress>? progress = null,
         long? maxTotalExtractedBytesOverride = null,
-        long? minFreeSpaceMarginBytesOverride = null)
+        long? minFreeSpaceMarginBytesOverride = null,
+        bool? caseSensitiveFileSystemOverride = null)
         => Task.Run(() => ExtractToSubfolder(
             zipFilePath,
             destinationFolderName,
@@ -297,7 +317,8 @@ public static class LocalZipExtractor
             ct,
             progress,
             maxTotalExtractedBytesOverride,
-            minFreeSpaceMarginBytesOverride), ct);
+            minFreeSpaceMarginBytesOverride,
+            caseSensitiveFileSystemOverride), ct);
 
     public static LocalZipExtractResult ExtractToSubfolder(
         string zipFilePath,
@@ -306,7 +327,8 @@ public static class LocalZipExtractor
         CancellationToken ct = default,
         IProgress<LocalZipExtractProgress>? progress = null,
         long? maxTotalExtractedBytesOverride = null,
-        long? minFreeSpaceMarginBytesOverride = null)
+        long? minFreeSpaceMarginBytesOverride = null,
+        bool? caseSensitiveFileSystemOverride = null)
     {
         if (string.IsNullOrWhiteSpace(zipFilePath) || !File.Exists(zipFilePath))
             throw new FileNotFoundException($"ZIP ファイルが見つかりません: {zipFilePath}", zipFilePath);
@@ -339,12 +361,18 @@ public static class LocalZipExtractor
             throw new InvalidOperationException($"ZIP 内のエントリ数 ({archive.Entries.Count:N0}) が安全上限 ({MaxExtractedEntries:N0}) を超えているため展開を中止しました。");
         }
 
-        // P2-03 & P2-04: 全エントリの事前検証（ファイル書き込み前に異常・容量超過・衝突を検出）
+        // P2-03 / P2-04 / P2-05 (v2.5.6): 全エントリの包括事前検証
+        // ・ZIP 内部の重複パス（OS の大文字小文字区別を考慮）・ファイル⇔フォルダ種類衝突・ファイルを親フォルダ扱いする不正構成を事前検出
+        // ・既存フォルダ展開時は、全暗黙親ディレクトリと出力先のファイル⇔フォルダ種類衝突・リンク・非上書き衝突を書き込み開始前に全件検出
         var plans = new List<ValidatedZipEntryPlan>(archive.Entries.Count);
         long totalDeclaredBytes = 0;
         int totalPlannedFiles = 0;
         string destPrefix = destDir.EndsWith(Path.DirectorySeparatorChar) ? destDir : destDir + Path.DirectorySeparatorChar;
-        var cmp = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        bool isCaseSensitiveFs = caseSensitiveFileSystemOverride ?? (!OperatingSystem.IsWindows() && !OperatingSystem.IsMacOS());
+        var cmp = isCaseSensitiveFs ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase;
+        var pathComparer = isCaseSensitiveFs ? StringComparer.Ordinal : StringComparer.OrdinalIgnoreCase;
+        var plannedFileRelPaths = new HashSet<string>(pathComparer);
+        var plannedDirRelPaths = new HashSet<string>(pathComparer);
 
         foreach (var entry in archive.Entries)
         {
@@ -370,6 +398,55 @@ public static class LocalZipExtractor
                 ValidateSinglePathSegmentStrict(seg, rawEntry);
             }
 
+            string normalizedRelPath = string.Join("/", segments);
+
+            // 1) すべての親ディレクトリ要素を検証（先に通常ファイルとして登録済みのパスを親フォルダとして使っていないか）
+            var parentBuilder = new StringBuilder();
+            string diskAncestor = destDir;
+            for (int si = 0; si < segments.Length - 1; si++)
+            {
+                if (si > 0) parentBuilder.Append('/');
+                parentBuilder.Append(segments[si]);
+                string ancestorRel = parentBuilder.ToString();
+                if (plannedFileRelPaths.Contains(ancestorRel))
+                {
+                    throw new InvalidOperationException($"ZIP 内で通常ファイルを親フォルダとして使用する種類衝突を検出したため展開を中止しました: {rawEntry} (競合パス: {ancestorRel})");
+                }
+                plannedDirRelPaths.Add(ancestorRel);
+
+                diskAncestor = Path.Combine(diskAncestor, segments[si]);
+                if (destExistedBefore)
+                {
+                    string fullAncestor = Path.GetFullPath(diskAncestor);
+                    ValidatePathChainHasNoLinkOrReparsePoint(fullAncestor);
+                    if (File.Exists(fullAncestor))
+                    {
+                        throw new IOException($"既存展開先にフォルダと競合する同名ファイルが存在するため展開を中止しました: {fullAncestor}");
+                    }
+                }
+            }
+
+            // 2) エントリ自身の重複・種類衝突を検証
+            if (isDirEntry)
+            {
+                if (plannedFileRelPaths.Contains(normalizedRelPath))
+                {
+                    throw new InvalidOperationException($"ZIP 内に同名のファイルとフォルダが混在する種類衝突を検出したため展開を中止しました: {rawEntry}");
+                }
+                plannedDirRelPaths.Add(normalizedRelPath);
+            }
+            else
+            {
+                if (plannedDirRelPaths.Contains(normalizedRelPath))
+                {
+                    throw new InvalidOperationException($"ZIP 内に同名のフォルダとファイルが混在する種類衝突を検出したため展開を中止しました: {rawEntry}");
+                }
+                if (!plannedFileRelPaths.Add(normalizedRelPath))
+                {
+                    throw new InvalidOperationException($"ZIP 内に重複するファイルパスを検出したため安全のため展開を中止しました: {rawEntry}");
+                }
+            }
+
             string checkOut = destDir;
             foreach (string seg in segments) checkOut = Path.Combine(checkOut, seg);
             string fullCheckOut = Path.GetFullPath(checkOut);
@@ -378,13 +455,27 @@ public static class LocalZipExtractor
                 throw new InvalidOperationException($"展開先フォルダ外への出力を試みる ZIP エントリをブロックしました: {entry.FullName}");
             }
 
-            // 既存フォルダ展開時は事前に既存パスのリンク・衝突も検査する
+            // 3) 既存フォルダ展開時は書き込み開始前にリンク・ファイル⇔フォルダ種類衝突・非上書き衝突を全件検出
             if (destExistedBefore)
             {
                 ValidatePathChainHasNoLinkOrReparsePoint(fullCheckOut);
-                if (!isDirEntry && !overwriteExistingFiles && (File.Exists(fullCheckOut) || Directory.Exists(fullCheckOut)))
+                if (isDirEntry)
                 {
-                    throw new IOException($"展開先に同名ファイルが既に存在するため中止しました: {fullCheckOut}");
+                    if (File.Exists(fullCheckOut))
+                    {
+                        throw new IOException($"既存展開先にフォルダと競合する同名ファイルが存在するため展開を中止しました: {fullCheckOut}");
+                    }
+                }
+                else
+                {
+                    if (Directory.Exists(fullCheckOut))
+                    {
+                        throw new IOException($"既存展開先にファイルと競合する同名フォルダが存在するため展開を中止しました: {fullCheckOut}");
+                    }
+                    if (!overwriteExistingFiles && File.Exists(fullCheckOut))
+                    {
+                        throw new IOException($"展開先に同名ファイルが既に存在するため中止しました: {fullCheckOut}");
+                    }
                 }
             }
 
@@ -532,82 +623,94 @@ public static class LocalZipExtractor
         int extractedDirs = 0;
         long actualTotalBytes = 0;
 
-        foreach (var plan in plans)
+        try
         {
-            ct.ThrowIfCancellationRequested();
-            string outPath = destDir;
-            foreach (string seg in plan.Segments) outPath = Path.Combine(outPath, seg);
-            string fullOut = Path.GetFullPath(outPath);
-            if (!fullOut.StartsWith(destPrefix, cmp) && !string.Equals(fullOut, destDir, cmp))
+            foreach (var plan in plans)
             {
-                throw new InvalidOperationException($"展開先フォルダ外への出力をブロックしました: {plan.Entry.FullName}");
-            }
-
-            // P1-01: 書き込み直前にも毎回親〜対象までのリンク／ジャンクション／リンク切れを再検証
-            ValidatePathChainHasNoLinkOrReparsePoint(fullOut);
-
-            if (plan.IsDirectory)
-            {
-                if (File.Exists(fullOut))
-                    throw new IOException($"フォルダ展開先と同名のファイルが存在するため中止しました: {fullOut}");
-                if (!Directory.Exists(fullOut))
+                ct.ThrowIfCancellationRequested();
+                string outPath = destDir;
+                foreach (string seg in plan.Segments) outPath = Path.Combine(outPath, seg);
+                string fullOut = Path.GetFullPath(outPath);
+                if (!fullOut.StartsWith(destPrefix, cmp) && !string.Equals(fullOut, destDir, cmp))
                 {
-                    Directory.CreateDirectory(fullOut);
-                    extractedDirs++;
+                    throw new InvalidOperationException($"展開先フォルダ外への出力をブロックしました: {plan.Entry.FullName}");
                 }
-                continue;
-            }
 
-            string outParent = Path.GetDirectoryName(fullOut) ?? destDir;
-            ValidatePathChainHasNoLinkOrReparsePoint(outParent);
-            Directory.CreateDirectory(outParent);
-            ValidatePathChainHasNoLinkOrReparsePoint(fullOut);
+                // P1-01: 書き込み直前にも毎回親〜対象までのリンク／ジャンクション／リンク切れを再検証
+                ValidatePathChainHasNoLinkOrReparsePoint(fullOut);
 
-            if (Directory.Exists(fullOut))
-                throw new IOException($"ファイル展開先と同名のフォルダが存在するため中止しました: {fullOut}");
-
-            // P2-03 & P1-01:
-            // ・まず同一フォルダ内の一意一時ファイルへ FileMode.CreateNew で完全展開（途中失敗・キャンセル時に元ファイルを一切破壊しない）
-            // ・上書き OFF 時は FileMode.CreateNew / File.Move(..., overwrite: false) で競合上書きを厳格禁止
-            // ・上書き ON 時も置換直前にリンク検証を行ったうえで File.Move(..., overwrite: true) で原子置換
-            string tempOut = Path.Combine(outParent, $".ftpdx_zip_part_{Guid.NewGuid():N}.tmp");
-            bool moved = false;
-            try
-            {
-                if (!overwriteExistingFiles)
+                if (plan.IsDirectory)
                 {
-                    // 非上書き時は存在チェック＋一時展開＋非上書き移動、さらに最終安全チェック
-                    if (File.Exists(fullOut) || IsPathLinkOrDanglingSymlink(fullOut))
+                    if (File.Exists(fullOut))
+                        throw new IOException($"フォルダ展開先と同名のファイルが存在するため中止しました: {fullOut}");
+                    if (!Directory.Exists(fullOut))
                     {
-                        throw new IOException($"展開先に同名ファイルが既に存在するため中止しました: {fullOut}");
+                        Directory.CreateDirectory(fullOut);
+                        extractedDirs++;
                     }
-                    CopyEntryStreamBounded(plan.Entry, tempOut, FileMode.CreateNew, buffer, ref actualTotalBytes, maxTotalBytes, ct,
-                        bytesSoFar => progress?.Report(new LocalZipExtractProgress(extractedFiles, totalPlannedFiles, bytesSoFar, totalDeclaredBytes, plan.Entry.FullName)));
-                    ApplyEntryTimestampBestEffort(plan.Entry, tempOut);
-                    ValidatePathChainHasNoLinkOrReparsePoint(fullOut);
-                    File.Move(tempOut, fullOut, overwrite: false);
-                    moved = true;
+                    continue;
                 }
-                else
+
+                string outParent = Path.GetDirectoryName(fullOut) ?? destDir;
+                ValidatePathChainHasNoLinkOrReparsePoint(outParent);
+                Directory.CreateDirectory(outParent);
+                ValidatePathChainHasNoLinkOrReparsePoint(fullOut);
+
+                if (Directory.Exists(fullOut))
+                    throw new IOException($"ファイル展開先と同名のフォルダが存在するため中止しました: {fullOut}");
+
+                // P2-03 & P1-01:
+                // ・まず同一フォルダ内の一意一時ファイルへ FileMode.CreateNew で完全展開（途中失敗・キャンセル時に元ファイルを一切破壊しない）
+                // ・上書き OFF 時は FileMode.CreateNew / File.Move(..., overwrite: false) で競合上書きを厳格禁止
+                // ・上書き ON 時も置換直前にリンク検証を行ったうえで File.Move(..., overwrite: true) で原子置換
+                string tempOut = Path.Combine(outParent, $".ftpdx_zip_part_{Guid.NewGuid():N}.tmp");
+                bool moved = false;
+                try
                 {
-                    CopyEntryStreamBounded(plan.Entry, tempOut, FileMode.CreateNew, buffer, ref actualTotalBytes, maxTotalBytes, ct,
-                        bytesSoFar => progress?.Report(new LocalZipExtractProgress(extractedFiles, totalPlannedFiles, bytesSoFar, totalDeclaredBytes, plan.Entry.FullName)));
-                    ApplyEntryTimestampBestEffort(plan.Entry, tempOut);
-                    ValidatePathChainHasNoLinkOrReparsePoint(fullOut);
-                    File.Move(tempOut, fullOut, overwrite: true);
-                    moved = true;
+                    if (!overwriteExistingFiles)
+                    {
+                        // 非上書き時は存在チェック＋一時展開＋非上書き移動、さらに最終安全チェック
+                        if (File.Exists(fullOut) || IsPathLinkOrDanglingSymlink(fullOut))
+                        {
+                            throw new IOException($"展開先に同名ファイルが既に存在するため中止しました: {fullOut}");
+                        }
+                        CopyEntryStreamBounded(plan.Entry, tempOut, FileMode.CreateNew, buffer, ref actualTotalBytes, maxTotalBytes, ct,
+                            bytesSoFar => progress?.Report(new LocalZipExtractProgress(extractedFiles, totalPlannedFiles, bytesSoFar, totalDeclaredBytes, plan.Entry.FullName)));
+                        ApplyEntryTimestampBestEffort(plan.Entry, tempOut);
+                        ValidatePathChainHasNoLinkOrReparsePoint(fullOut);
+                        File.Move(tempOut, fullOut, overwrite: false);
+                        moved = true;
+                    }
+                    else
+                    {
+                        CopyEntryStreamBounded(plan.Entry, tempOut, FileMode.CreateNew, buffer, ref actualTotalBytes, maxTotalBytes, ct,
+                            bytesSoFar => progress?.Report(new LocalZipExtractProgress(extractedFiles, totalPlannedFiles, bytesSoFar, totalDeclaredBytes, plan.Entry.FullName)));
+                        ApplyEntryTimestampBestEffort(plan.Entry, tempOut);
+                        ValidatePathChainHasNoLinkOrReparsePoint(fullOut);
+                        File.Move(tempOut, fullOut, overwrite: true);
+                        moved = true;
+                    }
                 }
-            }
-            finally
-            {
-                if (!moved)
+                finally
                 {
-                    try { if (File.Exists(tempOut)) File.Delete(tempOut); } catch { }
+                    if (!moved)
+                    {
+                        try { if (File.Exists(tempOut)) File.Delete(tempOut); } catch { }
+                    }
                 }
+
+                extractedFiles++;
+                progress?.Report(new LocalZipExtractProgress(extractedFiles, totalPlannedFiles, actualTotalBytes, totalDeclaredBytes, plan.Entry.FullName));
             }
 
-            extractedFiles++;
-            progress?.Report(new LocalZipExtractProgress(extractedFiles, totalPlannedFiles, actualTotalBytes, totalDeclaredBytes, plan.Entry.FullName));
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex) when (extractedFiles > 0 && ex is not LocalZipExtractPartialException)
+        {
+            throw new LocalZipExtractPartialException(extractedFiles, totalPlannedFiles, ex.Message, ex);
         }
 
         return new LocalZipExtractResult(destDir, extractedFiles, extractedDirs, actualTotalBytes);

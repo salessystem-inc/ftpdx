@@ -25,7 +25,7 @@ namespace FTPDX.Desktop;
 
 public sealed class MainWindow : Window
 {
-    private const string AppVersion = "2.5.5";
+    private const string AppVersion = "2.5.6";
 
     private readonly FtpTransferEngine _engine = new();
     private readonly AppSettings _settings;
@@ -113,7 +113,7 @@ public sealed class MainWindow : Window
     private CancellationTokenSource? _remoteMutationCts;
     private DateTime _transferStartedUtc;
     private ProtocolAdvancedOptions _advancedOptions = new("", "/", "", "ap-northeast-1", false, false, "");
-    // v2.5.5 (P1-01): Windows / macOS・Linux 共通の明示設定状態管理（ポート・WebDAVベースパス・S3 HTTP）
+    // v2.5.6 (P1-01): Windows / macOS・Linux 共通の明示設定状態管理（ポート・WebDAVベースパス・S3 HTTP）
     private readonly FtpTransferEngine.ConnectionUiExplicitState _connExplicitState = new();
     private bool _suppressPortExplicitTracking;
     private string _localSortColumn = "modified";
@@ -2989,7 +2989,7 @@ public sealed class MainWindow : Window
                 planGuard: planGuard,
                 enableAutoTurbo: _chkAutoTurbo?.IsChecked == true);
 
-            // v2.5.5 (P1-02 / P2-01 / P2-02): ホワイトリスト判定＋ジャーナル整合チェックを通過した一時障害のみ 1 回自動リトライ。
+            // v2.5.6 (P1-02 / P2-01 / P2-02): ホワイトリスト判定＋ジャーナル整合チェックを通過した一時障害のみ 1 回自動リトライ。
             // 待機中・再試行中のキャンセル／例外でも初回転送結果と未解決項目を確実に保持して GUI へ反映する。
             var (autoRetryable, preservedNonRetryable) = FtpTransferEngine.PartitionSafeOneTimeAutoRetryUploadFailures(res, _engine.ActiveResourceKey);
             if (autoRetryable.Count > 0 && !ct.IsCancellationRequested)
@@ -2999,35 +2999,53 @@ public sealed class MainWindow : Window
                 try
                 {
                     await Task.Delay(1500, ct);
-                    var retryRes = await _engine.RetryFailedItemsAsync(
-                        autoRetryable,
-                        retryWorkers,
-                        skipSameSize: false,
-                        overwritePol,
-                        EnqueueLog,
-                        OnTransferProgress,
-                        ct,
-                        backupConfig: backupCfg,
-                        onBackupProgress: (checkedCount, savedCount, totalCount, cur) => UpdateProgressText(T("status.backing_up", checkedCount, totalCount, savedCount, cur)),
-                        onScanProgress: (found, cur) => UpdateProgressText(T("status.scanning", found, cur)),
-                        localBaseRootDir: _currentLocalDir,
-                        remoteBaseForManifest: confirmedRemoteTarget,
-                        confirmUnknownTargetsAsync: ConfirmResolvedUnknownTargetsOnUiAsync,
-                        remoteArchiveConfig: archiveCfg,
-                        planGuard: planGuard,
-                        enableAutoTurbo: false);
-                    res = FtpTransferEngine.MergeOneTimeAutoRetryResult(res, retryRes, preservedNonRetryable);
-                    EnqueueLog(T("log.auto_retry_done", retryRes.Completed, res.Failed));
+                    // v2.5.6 (P1-01): 1.5秒待機完了直後・再実行直前に送信元同一性(サイズ/日時/SHA-256)とジャーナルを再検証
+                    var (verifiedRetryable, rejectedBeforeRetry) = FtpTransferEngine.ReverifyAutoRetryCandidatesBeforeExecution(autoRetryable, _engine.ActiveResourceKey);
+                    if (rejectedBeforeRetry.Count > 0)
+                    {
+                        preservedNonRetryable.AddRange(rejectedBeforeRetry);
+                        EnqueueLog($"[自動リトライ直前安全除外] 送信元変更または復旧保留を検知した {rejectedBeforeRetry.Count:N0} 件を手動確認へ移行しました。");
+                    }
+                    if (verifiedRetryable.Count > 0)
+                    {
+                        var retryRes = await _engine.RetryFailedItemsAsync(
+                            verifiedRetryable,
+                            retryWorkers,
+                            skipSameSize: false,
+                            overwritePol,
+                            EnqueueLog,
+                            OnTransferProgress,
+                            ct,
+                            backupConfig: backupCfg,
+                            onBackupProgress: (checkedCount, savedCount, totalCount, cur) => UpdateProgressText(T("status.backing_up", checkedCount, totalCount, savedCount, cur)),
+                            onScanProgress: (found, cur) => UpdateProgressText(T("status.scanning", found, cur)),
+                            localBaseRootDir: _currentLocalDir,
+                            remoteBaseForManifest: confirmedRemoteTarget,
+                            confirmUnknownTargetsAsync: ConfirmResolvedUnknownTargetsOnUiAsync,
+                            remoteArchiveConfig: archiveCfg,
+                            planGuard: planGuard,
+                            enableAutoTurbo: false);
+                        res = FtpTransferEngine.MergeOneTimeAutoRetryResult(res, retryRes, preservedNonRetryable);
+                        _engine.AdoptMergedPerformanceReport(res.PerformanceReport);
+                        EnqueueLog(T("log.auto_retry_done", retryRes.Completed, res.Failed));
+                    }
+                    else
+                    {
+                        res = FtpTransferEngine.BuildResultAfterAbortedAutoRetry(res, Array.Empty<FailedTransferItem>(), preservedNonRetryable, wasCanceled: false);
+                        _engine.AdoptMergedPerformanceReport(res.PerformanceReport);
+                    }
                 }
                 catch (OperationCanceledException)
                 {
                     EnqueueLog(T("log.auto_retry_canceled"));
                     res = FtpTransferEngine.BuildResultAfterAbortedAutoRetry(res, autoRetryable, preservedNonRetryable, wasCanceled: true);
+                    _engine.AdoptMergedPerformanceReport(res.PerformanceReport);
                 }
                 catch (Exception retryEx)
                 {
                     EnqueueLog(T("log.auto_retry_err", retryEx.Message));
                     res = FtpTransferEngine.BuildResultAfterAbortedAutoRetry(res, autoRetryable, preservedNonRetryable, wasCanceled: false, abortErrorReason: retryEx.Message);
+                    _engine.AdoptMergedPerformanceReport(res.PerformanceReport);
                 }
             }
             ApplyTransferResult(res);
@@ -3341,11 +3359,7 @@ public sealed class MainWindow : Window
 
     private void ApplyTransferResult(TransferResult res)
     {
-        _failedItems = new List<FailedTransferItem>(res.Failures);
-        if (res.CanceledItems != null && res.CanceledItems.Count > 0)
-        {
-            _failedItems.AddRange(res.CanceledItems);
-        }
+        _failedItems = FtpTransferEngine.CombineUnresolvedItemsUnique(res.Failures, res.CanceledItems);
         _failedViewItems.Clear();
         foreach (var f in _failedItems) _failedViewItems.Add(new FailedPaneItem(f));
         _tabFailed.Header = T("tab.failed", _failedItems.Count);
@@ -4147,6 +4161,7 @@ public sealed class MainWindow : Window
         _suppressItemCheckEvents = true;
         try
         {
+            _autoCheckedLocalPaths.Clear();
             foreach (var item in selectable)
             {
                 item.IsChecked = targetState;
@@ -4176,6 +4191,7 @@ public sealed class MainWindow : Window
         _suppressItemCheckEvents = true;
         try
         {
+            _autoCheckedRemotePaths.Clear();
             foreach (var item in selectable)
             {
                 item.IsChecked = targetState;

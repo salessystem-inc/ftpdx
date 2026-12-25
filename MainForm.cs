@@ -15,7 +15,7 @@ namespace FTPDX;
 
 public class MainForm : Form
 {
-    private const string AppVersion = "v2.5.5";
+    private const string AppVersion = "v2.5.6";
 
     private readonly FtpTransferEngine _engine = new();
     private CancellationTokenSource? _transferCts;
@@ -4355,6 +4355,8 @@ public class MainForm : Form
         lv.BeginUpdate();
         try
         {
+            if (ReferenceEquals(lv, _lvLocal)) _autoCheckedLocalPaths.Clear();
+            else if (ReferenceEquals(lv, _lvRemote)) _autoCheckedRemotePaths.Clear();
             foreach (var item in selectable)
             {
                 item.Checked = anyUnchecked;
@@ -6189,7 +6191,7 @@ public class MainForm : Form
                 planGuard: planGuard,
                 enableAutoTurbo: _chkAutoTurbo.Checked);
 
-            // v2.5.5 (P1-02 / P2-01 / P2-02): ホワイトリスト判定＋ジャーナル整合チェックを通過した一時障害のみ 1 回自動リトライ。
+            // v2.5.6 (P1-02 / P2-01 / P2-02): ホワイトリスト判定＋ジャーナル整合チェックを通過した一時障害のみ 1 回自動リトライ。
             // 待機中・再試行中のキャンセル／例外でも初回転送結果と未解決項目を確実に保持して GUI へ反映する。
             var (autoRetryable, preservedNonRetryable) = FtpTransferEngine.PartitionSafeOneTimeAutoRetryUploadFailures(res, _engine.ActiveResourceKey);
             if (autoRetryable.Count > 0 && !_transferCts.IsCancellationRequested)
@@ -6199,35 +6201,53 @@ public class MainForm : Form
                 try
                 {
                     await Task.Delay(1500, _transferCts.Token);
-                    var retryRes = await _engine.RetryFailedItemsAsync(
-                        autoRetryable,
-                        retryWorkers,
-                        skipSameSize: false,
-                        overwritePol,
-                        EnqueueLog,
-                        UpdateProgressCounters,
-                        _transferCts.Token,
-                        backupConfig,
-                        UpdateBackupCounters,
-                        UpdateScanCounters,
-                        localBaseRootDir: _currentLocalPath,
-                        remoteBaseForManifest: targetRemotePath,
-                        confirmUnknownTargetsAsync: ConfirmResolvedUnknownTargetsAsync,
-                        remoteArchiveConfig: remoteArchiveConfig,
-                        planGuard: planGuard,
-                        enableAutoTurbo: false);
-                    res = FtpTransferEngine.MergeOneTimeAutoRetryResult(res, retryRes, preservedNonRetryable);
-                    EnqueueLog(T("log.auto_retry_done", retryRes.Completed, res.Failed));
+                    // v2.5.6 (P1-01): 1.5秒待機完了直後・再実行直前に送信元同一性(サイズ/日時/SHA-256)とジャーナルを再検証
+                    var (verifiedRetryable, rejectedBeforeRetry) = FtpTransferEngine.ReverifyAutoRetryCandidatesBeforeExecution(autoRetryable, _engine.ActiveResourceKey);
+                    if (rejectedBeforeRetry.Count > 0)
+                    {
+                        preservedNonRetryable.AddRange(rejectedBeforeRetry);
+                        EnqueueLog($"[自動リトライ直前安全除外] 送信元変更または復旧保留を検知した {rejectedBeforeRetry.Count:N0} 件を手動確認へ移行しました。");
+                    }
+                    if (verifiedRetryable.Count > 0)
+                    {
+                        var retryRes = await _engine.RetryFailedItemsAsync(
+                            verifiedRetryable,
+                            retryWorkers,
+                            skipSameSize: false,
+                            overwritePol,
+                            EnqueueLog,
+                            UpdateProgressCounters,
+                            _transferCts.Token,
+                            backupConfig,
+                            UpdateBackupCounters,
+                            UpdateScanCounters,
+                            localBaseRootDir: _currentLocalPath,
+                            remoteBaseForManifest: targetRemotePath,
+                            confirmUnknownTargetsAsync: ConfirmResolvedUnknownTargetsAsync,
+                            remoteArchiveConfig: remoteArchiveConfig,
+                            planGuard: planGuard,
+                            enableAutoTurbo: false);
+                        res = FtpTransferEngine.MergeOneTimeAutoRetryResult(res, retryRes, preservedNonRetryable);
+                        _engine.AdoptMergedPerformanceReport(res.PerformanceReport);
+                        EnqueueLog(T("log.auto_retry_done", retryRes.Completed, res.Failed));
+                    }
+                    else
+                    {
+                        res = FtpTransferEngine.BuildResultAfterAbortedAutoRetry(res, Array.Empty<FailedTransferItem>(), preservedNonRetryable, wasCanceled: false);
+                        _engine.AdoptMergedPerformanceReport(res.PerformanceReport);
+                    }
                 }
                 catch (OperationCanceledException)
                 {
                     EnqueueLog(T("log.auto_retry_canceled"));
                     res = FtpTransferEngine.BuildResultAfterAbortedAutoRetry(res, autoRetryable, preservedNonRetryable, wasCanceled: true);
+                    _engine.AdoptMergedPerformanceReport(res.PerformanceReport);
                 }
                 catch (Exception retryEx)
                 {
                     EnqueueLog(T("log.auto_retry_err", retryEx.Message));
                     res = FtpTransferEngine.BuildResultAfterAbortedAutoRetry(res, autoRetryable, preservedNonRetryable, wasCanceled: false, abortErrorReason: retryEx.Message);
+                    _engine.AdoptMergedPerformanceReport(res.PerformanceReport);
                 }
             }
 
@@ -6395,11 +6415,7 @@ public class MainForm : Form
         }
 
         // P2-11: 探索中・バックアップ中・実転送中のいずれでキャンセルしても、未完了ジョブ(CanceledItems)があれば確実に再試行リストへ反映する
-        var combinedRetryable = new List<FailedTransferItem>(res.Failures);
-        if (res.CanceledItems is { Count: > 0 })
-        {
-            combinedRetryable.AddRange(res.CanceledItems);
-        }
+        var combinedRetryable = FtpTransferEngine.CombineUnresolvedItemsUnique(res.Failures, res.CanceledItems);
         if (!(res.WasCanceled && res.BackupSummary is { AbortedUpload: true } && combinedRetryable.Count == 0))
         {
             UpdateFailedList(combinedRetryable);
@@ -6690,7 +6706,7 @@ public class MainForm : Form
         var btnClose = CreateButton(T("common.close"), padH: 12);
         btnClose.Click += (_, _) => form.Close();
 
-        // v2.5.5: 従来の 7 個の個別操作ボタンは「詳細・個別操作 ▾」ドロップダウンへ集約し、迷わず操作できる 5 ボタン構成へ刷新
+        // v2.5.6: 従来の 7 個の個別操作ボタンは「詳細・個別操作 ▾」ドロップダウンへ集約し、迷わず操作できる 5 ボタン構成へ刷新
         var btnInspect = new ToolStripMenuItem(T("recovery.btn_inspect"));
         var btnDownloadCand = new ToolStripMenuItem(T("recovery.btn_download_cand"));
         var btnRestoreSelected = new ToolStripMenuItem(T("recovery.btn_restore_selected"));
@@ -7393,7 +7409,7 @@ public class MainForm : Form
                 var freshResults = await FtpTransferEngine.VerifyRetainedPreservationRecordsFullAsync(snapshot, prog, cts.Token, verifyRunToken: runToken);
                 if (!form.IsDisposed)
                 {
-                    // v2.5.5 (P2-01): 実行トークンは検証完了直後の 1 回表示のみに使用し、画面へ常駐保持しない。
+                    // v2.5.6 (P2-01): 実行トークンは検証完了直後の 1 回表示のみに使用し、画面へ常駐保持しない。
                     refreshRetainedHistoryUi?.Invoke(runToken);
                     var sum = FtpTransferEngine.SummarizePreservationVerificationResults(freshResults.Values);
                     lblVerifyStatus.Text = T("recovery.verify_done_summary", sum.VerifiedCount, sum.PastCachedCount, sum.UnverifiedCount, sum.IssueCount);

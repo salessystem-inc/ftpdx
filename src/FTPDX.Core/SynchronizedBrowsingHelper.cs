@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.IO;
 using System.Linq;
 
@@ -119,5 +119,84 @@ public static class SynchronizedBrowsingHelper
         var r = TryResolveRemoteFromLocal(localRoot, remoteRoot, currentLocalDir);
         return r.Status == SyncBrowseResolveStatus.Resolved &&
                string.Equals(r.TargetPath, NormalizeRemoteDir(currentRemoteDir), StringComparison.Ordinal);
+    }
+}
+
+
+/// <summary>
+/// v2.5.6 (P2-04): ファイル一覧の「行選択による自動チェック」と「手動チェック／全選択」を明確に区別して管理する共通コーディネータ。
+/// ・通常クリックで別行へ移動した際は前の自動チェックのみを解除し、手動チェックおよび全選択で確定したチェックは保持する。
+/// ・全選択・全解除・クリア時は自動チェック管理集合も確実に消去し、全選択後の行移動で解除される不具合を防ぐ。
+/// </summary>
+public sealed class PaneSelectionCheckCoordinator
+{
+    private readonly HashSet<string> _checked;
+    private readonly HashSet<string> _autoChecked;
+
+    public PaneSelectionCheckCoordinator(StringComparer comparer)
+    {
+        _checked = new HashSet<string>(comparer);
+        _autoChecked = new HashSet<string>(comparer);
+    }
+
+    public int CheckedCount => _checked.Count;
+    public int AutoCheckedCount => _autoChecked.Count;
+    public bool IsChecked(string key) => !string.IsNullOrEmpty(key) && _checked.Contains(key);
+    public bool IsAutoChecked(string key) => !string.IsNullOrEmpty(key) && _autoChecked.Contains(key);
+
+    public bool OnRowSelected(string key, bool isParentEntry)
+    {
+        if (isParentEntry || string.IsNullOrEmpty(key)) return false;
+        if (_checked.Add(key))
+        {
+            _autoChecked.Add(key);
+            return true;
+        }
+        return false;
+    }
+
+    public bool OnRowDeselected(string key)
+    {
+        if (string.IsNullOrEmpty(key)) return false;
+        if (_autoChecked.Remove(key))
+        {
+            return _checked.Remove(key);
+        }
+        return false;
+    }
+
+    public void OnManualCheckChanged(string key, bool isChecked, bool isParentEntry)
+    {
+        if (isParentEntry || string.IsNullOrEmpty(key)) return;
+        if (isChecked)
+        {
+            _checked.Add(key);
+            _autoChecked.Remove(key);
+        }
+        else
+        {
+            _checked.Remove(key);
+            _autoChecked.Remove(key);
+        }
+    }
+
+    public bool ToggleSelectAll(IReadOnlyList<string> selectableKeys)
+    {
+        bool checkAll = selectableKeys.Any(k => !string.IsNullOrEmpty(k) && !_checked.Contains(k));
+        // P2-04: 全選択／全解除では自動チェック管理情報を必ず消去し、全選択対象を明示的手動チェックとして確定する
+        _autoChecked.Clear();
+        foreach (string key in selectableKeys)
+        {
+            if (string.IsNullOrEmpty(key)) continue;
+            if (checkAll) _checked.Add(key);
+            else _checked.Remove(key);
+        }
+        return checkAll;
+    }
+
+    public void ClearAll()
+    {
+        _checked.Clear();
+        _autoChecked.Clear();
     }
 }

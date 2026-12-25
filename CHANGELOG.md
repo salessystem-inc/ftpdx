@@ -1,3 +1,14 @@
+## [2.5.6] - 2026-12-25
+
+### v2.5 系最終安定化 ― 自動リトライ送信元同一性検証・通信障害分類厳格化・キャンセル重複排除・性能レポート連携・全選択整合・ZIP事前衝突検証（v2.5.5 レビュー P1 1件・P2 全5件対応・Schema 13 / マニフェスト Schema 3 維持）
+- **P1-01（自動リトライ直前の送信元同一性検証）**: `UploadSourceFileIdentity`（サイズ・更新日時・作成日時・SHA-256）および `ReverifyAutoRetryCandidatesBeforeExecution()` を導入。通常成功転送にはハッシュ計算負荷を一切増やさず、一時障害で失敗した項目のみ SHA-256 を確定し、1.5 秒待機完了直後および `ExecuteJobsAsync` 実行直前にサイズ変化・同サイズ異内容・削除再作成・ジャーナル保留を再検証。同一性を証明できない項目は自動再送せず手動確認へ移行。
+- **P2-01（一時通信障害の分類精度向上）**: `IsConfirmedTransientRetryableException()` から無条件の一般 `IOException` 許可を廃止し、ローカルディスク障害・共有違反・容量不足等を除外のうえ `AutoRecovery2Classifier` 等の確定通信障害のみ許可。`RunManagedReconnectStepAsync()` でも最終再接続失敗の実原因を引き継ぎ、不明障害は `TransferFailureKind.Unclassified` として自動リトライ対象外に。
+- **P2-02（キャンセル項目の二重登録防止）**: `BuildResultAfterAbortedAutoRetry()`・`MergeOneTimeAutoRetryResult()` で `Failures` と `CanceledItems` を厳密に排他管理し、さらに `CombineUnresolvedItemsUnique()` を `MainForm.FinishTransfer()`・`MainWindow.ApplyTransferResult()` へ適用して未解決一覧の重複計上を根絶。
+- **P2-03（統合性能レポートの GUI・JSON/CSV エクスポート連携）**: `FtpTransferEngine.AdoptMergedPerformanceReport()` を追加し、自動リトライ完了・中断後の統合性能レポートを `_engine.LastTransferPerformanceReport` へ同期。`TransferPerformanceMonitor` の `ToJson()` / `ToCsv()` にも `autoRetryPerformance` / `AutoRetry*` 列を出力。
+- **P2-04（全選択後の自動チェック管理整合）**: `MainForm.ToggleSelectAll()`・`MainWindow.ToggleSelectAllLocal()` / `ToggleSelectAllRemote()` で全選択・全解除時に `_autoCheckedLocalPaths` / `_autoCheckedRemotePaths` を確実に消去し、全選択後の行移動でチェックが外れる不具合を解消（共通コーディネータ `PaneSelectionCheckCoordinator` を追加）。
+- **P2-05（ZIP 展開の包括事前衝突検証と途中停止件数明示）**: `LocalZipExtractor` の事前検証で、OS の大小文字区別を考慮した ZIP 内重複パス・ファイル⇔フォルダ種類衝突・ファイルを親フォルダ扱いする不正構成・既存展開先との種類衝突を書き込み開始前に全件検出。既存フォルダ展開の途中失敗時は `LocalZipExtractPartialException` で反映済み件数・未処理件数を明示（既存ファイル・フォルダは無条件削除しない）。
+- **回帰テスト追加（`AutoCommand2Tests.cs` 計 33 `[Fact]`）**: 送信元変更 4 パターン＆不変時許可テスト、ローカル `IOException`・不正再接続の `Unclassified` 判定＆キャンセル非重複＆統合レポート出力テスト、`PaneSelectionCheckCoordinator` 全選択維持テスト、ZIP 重複・親衝突・既存ディスク種類衝突の事前検証テストの 4 件を追加。
+
 ## [2.5.5] - 2026-12-25
 
 ### テストビルド修正（CS0117 `UploadJournalEntry` 初期化子修正・CS8600 警告解消）

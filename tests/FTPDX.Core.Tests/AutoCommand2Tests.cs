@@ -1773,7 +1773,7 @@ public sealed class AutoCommand2Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.5.5 P2-01 (v2.4.10 review): MarkDirectoryEnsured() verifies pre-check generation token
+    // v2.5.6 P2-01 (v2.4.10 review): MarkDirectoryEnsured() verifies pre-check generation token
     //        atomically under cache lock — blocks stale post-reconnect & mid-flight invalidated updates!
     // =========================================================================
     [Fact]
@@ -1822,7 +1822,7 @@ public sealed class AutoCommand2Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.5.5: Tests for LocalZipExtractor (scatter prevention, custom folder rename, Zip Slip defense),
+    // v2.5.6: Tests for LocalZipExtractor (scatter prevention, custom folder rename, Zip Slip defense),
     //         AppSettings.ConfirmBeforeUpload migration, and 1-time safe upload auto-retry partition!
     // =========================================================================
     [Fact]
@@ -1902,7 +1902,7 @@ public sealed class AutoCommand2Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.5.5 P1-01: LocalZipExtractor blocks symlink root, symlink child dir, Windows junction,
+    // v2.5.6 P1-01: LocalZipExtractor blocks symlink root, symlink child dir, Windows junction,
     //               symlink target file, broken/dangling symlink, reserved device names, ADS,
     //               ZIP-internal Unix symlinks, and enforces non-overwrite when overwrite=false!
     // =========================================================================
@@ -2032,7 +2032,7 @@ public sealed class AutoCommand2Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.5.5 P1-02: Engine-generated RetryExecutionResult & allowlist PartitionSafeOneTimeAutoRetryUploadFailures
+    // v2.5.6 P1-02: Engine-generated RetryExecutionResult & allowlist PartitionSafeOneTimeAutoRetryUploadFailures
     //               NEVER auto-retries NonRetryableTransferException (CommitStateUnknown / RecoveryRequired),
     //               DeferredReverifyExpired, Unclassified, 550, changed source, FatalAbortReason, or journal-blocked!
     // =========================================================================
@@ -2118,7 +2118,7 @@ public sealed class AutoCommand2Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.5.5 P2-01 & P2-02: Auto-retry abort preserves first-pass results & pending failures,
+    // v2.5.6 P2-01 & P2-02: Auto-retry abort preserves first-pass results & pending failures,
     //                       and MergeOneTimeAutoRetryResult merges PerformanceReport (recomputed avg!),
     //                       BackupSummary abort, ScanErrorCount, UnexpectedWorkerExceptionCount, CanceledItems, FatalAbortReason!
     // =========================================================================
@@ -2155,14 +2155,19 @@ public sealed class AutoCommand2Tests : IDisposable
         var firstPass = new TransferResult(8, 0, 2, WasCanceled: false, AuthFailed: false, new List<FailedTransferItem> { fTransient, fNonRetry },
             BackupSummary: bkOk, ScanErrorCount: 1, UnexpectedWorkerExceptionCount: 0, PerformanceReport: perf1);
 
-        // P2-01: Canceled during 1.5s delay before retry starts -> keeps 8 completed + both failures + WasCanceled=true
+        // P2-01 / P2-02 (v2.5.6): Canceled during 1.5s delay -> keeps 8 completed, fNonRetry in Failures (1), fTransient ONLY in CanceledItems (1) — ZERO duplication!
         var aborted = FtpTransferEngine.BuildResultAfterAbortedAutoRetry(firstPass, new[] { fTransient }, new[] { fNonRetry }, wasCanceled: true);
         Assert.True(aborted.WasCanceled);
         Assert.Equal(8, aborted.Completed);
-        Assert.Equal(2, aborted.Failed);
+        Assert.Equal(1, aborted.Failed);
+        Assert.Single(aborted.Failures);
+        Assert.Equal("/f2.txt", aborted.Failures[0].Job.RemotePath);
         Assert.Equal(1, aborted.CanceledCount);
         Assert.NotNull(aborted.CanceledItems);
         Assert.Single(aborted.CanceledItems!);
+        Assert.Equal("/f1.txt", aborted.CanceledItems![0].Job.RemotePath);
+        var uniqueUnresolved = FtpTransferEngine.CombineUnresolvedItemsUnique(aborted.Failures, aborted.CanceledItems);
+        Assert.Equal(2, uniqueUnresolved.Count);
 
         // P2-02: Full merge with retry pass (recomputed avg MB/s, separate AutoRetryPerformanceReport, backup abort propagation!)
         var retryPass = new TransferResult(1, 0, 0, WasCanceled: false, AuthFailed: false, new List<FailedTransferItem>(),
@@ -2188,7 +2193,7 @@ public sealed class AutoCommand2Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.5.5 P2-03 & P2-04: Atomic staging rollback on failure/cancel, existing-file protection,
+    // v2.5.6 P2-03 & P2-04: Atomic staging rollback on failure/cancel, existing-file protection,
     //                       total byte cap (zip bomb defense), chunked mid-file cancellation & progress!
     // =========================================================================
     [Fact]
@@ -2251,7 +2256,308 @@ public sealed class AutoCommand2Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.5.5 P2-02 (v2.4.10 review): Benchmark separates ActualTransferredBytes from VerifiedDataBytes
+    // v2.5.6 P1-01: Pre-retry source identity re-verification blocks size change,
+    //               same-size different-content change (SHA-256), delete+recreate,
+    //               and mid-wait journal hold, while allowing unchanged transient failures!
+    // =========================================================================
+    [Fact]
+    public void V256_P1_01_AutoRetryReverify_DetectsSizeChange_SameSizeContentChange_DeleteRecreate_AndMidWaitJournalHold()
+    {
+        using var jScope = new IsolatedJournalScope(_tempRoot);
+        string dir = Path.Combine(_tempRoot, "v256_p101");
+        Directory.CreateDirectory(dir);
+
+        string fUnchanged = Path.Combine(dir, "unchanged.txt");
+        string fSizeChanged = Path.Combine(dir, "size_changed.txt");
+        string fSameSizeDiffContent = Path.Combine(dir, "same_size_diff.txt");
+        string fDeletedRecreated = Path.Combine(dir, "del_recreate.txt");
+        string fJournalHeld = Path.Combine(dir, "journal_held.txt");
+
+        File.WriteAllText(fUnchanged, "ALPHA_1234");
+        File.WriteAllText(fSizeChanged, "BETA__1234");
+        File.WriteAllText(fSameSizeDiffContent, "GAMMA_1234");
+        File.WriteAllText(fDeletedRecreated, "DELTA_1234");
+        File.WriteAllText(fJournalHeld, "EPSIL_1234");
+
+        var conn = new FtpConnectionInfo("p101-v256.example.jp", 21, "u", "p", EncryptionOption.PlainFtp);
+        string resKey = FtpTransferEngine.BuildResourceKey(conn);
+
+        FailedTransferItem MakeTransientFailure(string localPath, string remotePath)
+        {
+            var id = FtpTransferEngine.TryCaptureUploadSourceIdentity(localPath, computeSha256: true);
+            Assert.NotNull(id);
+            return new FailedTransferItem(
+                new TransferJob(remotePath, localPath, id!.Size, IsUpload: true),
+                "Connection reset by peer",
+                DateTime.Now,
+                FailureKind: TransferFailureKind.TransientRetryable,
+                SourceIdentity: id);
+        }
+
+        var firstResult = new TransferResult(
+            Completed: 5, Skipped: 0, Failed: 5, WasCanceled: false, AuthFailed: false,
+            Failures: new List<FailedTransferItem>
+            {
+                MakeTransientFailure(fUnchanged, "/unchanged.txt"),
+                MakeTransientFailure(fSizeChanged, "/size_changed.txt"),
+                MakeTransientFailure(fSameSizeDiffContent, "/same_size_diff.txt"),
+                MakeTransientFailure(fDeletedRecreated, "/del_recreate.txt"),
+                MakeTransientFailure(fJournalHeld, "/journal_held.txt"),
+            });
+
+        // Step 1: Partition right after first pass -> all 5 are initially eligible
+        var (candidates, initialNonRetryable) = FtpTransferEngine.PartitionSafeOneTimeAutoRetryUploadFailures(firstResult, resKey);
+        Assert.Equal(5, candidates.Count);
+        Assert.Empty(initialNonRetryable);
+
+        // Step 2: Simulate mutations occurring DURING the 1.5s wait!
+        // 1) Size changed
+        File.WriteAllText(fSizeChanged, "BETA__1234_MODIFIED_LONGER");
+
+        // 2) Same size, DIFFERENT content (even preserving exact mtime & ctime!)
+        var origSameMtime = File.GetLastWriteTimeUtc(fSameSizeDiffContent);
+        var origSameCtime = File.GetCreationTimeUtc(fSameSizeDiffContent);
+        File.WriteAllText(fSameSizeDiffContent, "GAMMA_9999"); // exact same 10 bytes!
+        File.SetLastWriteTimeUtc(fSameSizeDiffContent, origSameMtime);
+        File.SetCreationTimeUtc(fSameSizeDiffContent, origSameCtime);
+
+        // 3) Deleted & recreated with altered content/timestamp
+        File.Delete(fDeletedRecreated);
+        File.WriteAllText(fDeletedRecreated, "NEW___1234");
+
+        // 4) Journal hold created during wait
+        UploadRecoveryJournal.UpsertStrict(new UploadJournalEntry
+        {
+            Id = "j_v256_wait_hold",
+            ResourceKey = resKey,
+            SiteKey = FtpTransferEngine.BuildSiteKey(conn),
+            Host = conn.Host,
+            Port = conn.Port,
+            User = conn.User,
+            RemotePath = "/journal_held.txt",
+            TempRemotePath = "/.ftpdx_tmp_wait",
+            OldRemotePath = "/.ftpdx_old_wait",
+            State = UploadJournalState.ManualReviewRequired
+        });
+
+        // Step 3: Re-verify right before RetryFailedItemsAsync!
+        var (verifiedRetryable, rejected) = FtpTransferEngine.ReverifyAutoRetryCandidatesBeforeExecution(candidates, resKey);
+        Assert.Single(verifiedRetryable);
+        Assert.Equal("/unchanged.txt", verifiedRetryable[0].Job.RemotePath);
+        Assert.NotNull(verifiedRetryable[0].Job.ExpectedSourceIdentity);
+        Assert.Equal(4, rejected.Count);
+        Assert.Contains(rejected, r => r.Job.RemotePath == "/size_changed.txt" && r.FailureKind == TransferFailureKind.SourceMissingOrChanged);
+        Assert.Contains(rejected, r => r.Job.RemotePath == "/same_size_diff.txt" && r.FailureKind == TransferFailureKind.SourceMissingOrChanged);
+        Assert.Contains(rejected, r => r.Job.RemotePath == "/del_recreate.txt" && r.FailureKind == TransferFailureKind.SourceMissingOrChanged);
+        Assert.Contains(rejected, r => r.Job.RemotePath == "/journal_held.txt" && r.FailureKind == TransferFailureKind.NonRetryableSafetyStop);
+    }
+
+    // =========================================================================
+    // v2.5.6 P2-01, P2-02 & P2-03:
+    //   - Narrow transient error classification: local IOException / unknown reconnect -> Unclassified (NOT retried)
+    //   - Disjoint Failures vs CanceledItems (zero duplication when retry is canceled)
+    //   - Engine adopts merged PerformanceReport for GUI/JSON/CSV export parity!
+    // =========================================================================
+    [Fact]
+    public async Task V256_P2_01_02_03_NarrowTransientClassification_NoCancelDuplication_AndMergedPerfReportExport()
+    {
+        await using var engine = new FtpTransferEngine();
+
+        // P2-01: Local/generic IOException MUST NOT be classified as TransientRetryable!
+        var rLocalIo = await engine.ExecuteWithRetryDetailedAsync(
+            _ => throw new IOException("Local disk I/O hardware failure"),
+            _ => Task.CompletedTask, "/local_io.txt", _ => { }, CancellationToken.None, retryDelayOverrideMs: 0);
+        Assert.Equal(TransferFailureKind.Unclassified, rLocalIo.FailureKind);
+
+        var rDiskFull = await engine.ExecuteWithRetryDetailedAsync(
+            _ => throw new IOException("There is not enough space on the disk", unchecked((int)0x80070070)),
+            _ => Task.CompletedTask, "/disk_full.txt", _ => { }, CancellationToken.None, retryDelayOverrideMs: 0);
+        Assert.Equal(TransferFailureKind.Unclassified, rDiskFull.FailureKind);
+
+        // Reconnect failing with non-communication exception MUST NOT return TransientRetryable!
+        var rBadReconnect = await engine.ExecuteWithRetryDetailedAsync(
+            _ => Task.CompletedTask,
+            _ => throw new InvalidOperationException("Corrupted local client state"),
+            "/bad_rec.txt", _ => { }, CancellationToken.None,
+            retryDelayOverrideMs: 0,
+            isClientConnected: () => false);
+        Assert.Equal(TransferFailureKind.Unclassified, rBadReconnect.FailureKind);
+
+        // Genuine network socket drop / timeout IS TransientRetryable!
+        var rSocket = await engine.ExecuteWithRetryDetailedAsync(
+            _ => throw new System.Net.Sockets.SocketException((int)System.Net.Sockets.SocketError.ConnectionReset),
+            _ => Task.CompletedTask, "/net_drop.txt", _ => { }, CancellationToken.None, retryDelayOverrideMs: 0);
+        Assert.Equal(TransferFailureKind.TransientRetryable, rSocket.FailureKind);
+
+        // P2-02: Retry canceled mid-way (1 succeeded, 1 failed, 1 canceled) -> zero duplication across Failures & CanceledItems!
+        var jFail = new TransferJob("/f_fail.txt", "f_fail.txt", 100, IsUpload: true);
+        var jCanc = new TransferJob("/f_canc.txt", "f_canc.txt", 100, IsUpload: true);
+        var jPres = new TransferJob("/f_pres.txt", "f_pres.txt", 100, IsUpload: true);
+        var fPres = new FailedTransferItem(jPres, "550 Denied", DateTime.Now, FailureKind: TransferFailureKind.PermanentRemoteRejection);
+        var fFail = new FailedTransferItem(jFail, "Timeout", DateTime.Now, FailureKind: TransferFailureKind.TransientRetryable);
+        var fCanc = new FailedTransferItem(jCanc, "Canceled", DateTime.Now, IsCanceledIncomplete: true, FailureKind: TransferFailureKind.Canceled);
+
+        var t0 = new DateTime(2026, 12, 25, 1, 0, 0, DateTimeKind.Utc);
+        var perf1 = new TransferPerformanceReport(
+            t0, t0.AddSeconds(5), TimeSpan.FromSeconds(5), "PlainFtp", "Upload", true, false,
+            10, 7, 0, 3, 5L * 1024 * 1024, 1.0, 2.0, 1.4, 2.0, 5, 5, 5,
+            null, null, null, null, 0, 0, 0, TimeSpan.Zero, 30.0, 0.0,
+            FileSizeBucket.Medium, new Dictionary<FileSizeBucket, int>(), new Dictionary<TransferPhaseKind, TimeSpan>(),
+            50L * 1024 * 1024, "Off");
+        var perf2 = perf1 with
+        {
+            StartedAtUtc = t0.AddSeconds(7),
+            FinishedAtUtc = t0.AddSeconds(9),
+            TotalWallDuration = TimeSpan.FromSeconds(2),
+            TotalJobs = 3, CompletedFiles = 1, FailedFiles = 1, CanceledFiles = 1,
+            TransferredBytes = 1L * 1024 * 1024, AverageMBps = 0.5
+        };
+
+        var first = new TransferResult(7, 0, 3, false, false, new List<FailedTransferItem> { fPres, fFail, fCanc }, PerformanceReport: perf1);
+        var retry = new TransferResult(1, 0, 1, WasCanceled: true, AuthFailed: false,
+            Failures: new List<FailedTransferItem> { fFail },
+            CanceledCount: 1,
+            CanceledItems: new List<FailedTransferItem> { fCanc },
+            PerformanceReport: perf2);
+
+        var merged = FtpTransferEngine.MergeOneTimeAutoRetryResult(first, retry, new[] { fPres });
+        Assert.Equal(8, merged.Completed);
+        Assert.Equal(2, merged.Failed);       // fPres + fFail ONLY!
+        Assert.Equal(1, merged.CanceledCount); // fCanc ONLY!
+        Assert.Equal(2, merged.Failures.Count);
+        Assert.Single(merged.CanceledItems!);
+        Assert.DoesNotContain(merged.Failures, x => x.Job.RemotePath == "/f_canc.txt");
+        var combinedUi = FtpTransferEngine.CombineUnresolvedItemsUnique(merged.Failures, merged.CanceledItems);
+        Assert.Equal(3, combinedUi.Count);
+
+        // P2-03: AdoptMergedPerformanceReport syncs engine.LastTransferPerformanceReport and exports autoRetryPerformance in JSON & CSV!
+        engine.AdoptMergedPerformanceReport(merged.PerformanceReport);
+        Assert.NotNull(engine.LastTransferPerformanceReport);
+        Assert.Equal(8, engine.LastTransferPerformanceReport!.CompletedFiles);
+        Assert.NotNull(engine.LastTransferPerformanceReport.AutoRetryPerformanceReport);
+        string exportedJson = engine.LastTransferPerformanceReport.ToJson();
+        Assert.Contains("\"autoRetryPerformance\"", exportedJson);
+        string exportedCsv = engine.LastTransferPerformanceReport.ToCsv();
+        Assert.Contains("AutoRetryWallSeconds,AutoRetryCompleted,AutoRetryFailed,AutoRetryTransferredBytes", exportedCsv);
+    }
+
+    // =========================================================================
+    // v2.5.6 P2-04: PaneSelectionCheckCoordinator — clicking row A (auto-check),
+    //               then Select All, then clicking row B MUST keep ALL rows checked!
+    // =========================================================================
+    [Fact]
+    public void V256_P2_04_PaneSelectionCheckCoordinator_SelectAllPromotesAutoCheckedRowsToManualAndPreservesAllOnRowMove()
+    {
+        var items = new[] { "/index.php", "/style.css", "/script.js" };
+        var coord = new PaneSelectionCheckCoordinator(StringComparer.OrdinalIgnoreCase);
+
+        // 1) Click row A -> auto-checked
+        Assert.True(coord.OnRowSelected("/index.php", isParentEntry: false));
+        Assert.True(coord.IsChecked("/index.php"));
+        Assert.True(coord.IsAutoChecked("/index.php"));
+        // Parent ".." is always ignored
+        Assert.False(coord.OnRowSelected("..", isParentEntry: true));
+
+        // 2) Normal click to row B -> row A auto-unchecked, row B auto-checked
+        coord.OnRowDeselected("/index.php");
+        coord.OnRowSelected("/style.css", isParentEntry: false);
+        Assert.False(coord.IsChecked("/index.php"));
+        Assert.True(coord.IsChecked("/style.css"));
+
+        // 3) Click row A -> Select All -> click row B: ALL 3 rows MUST stay checked!
+        coord.OnRowDeselected("/style.css");
+        coord.OnRowSelected("/index.php", isParentEntry: false);
+        Assert.True(coord.IsAutoChecked("/index.php"));
+
+        bool selectedAll = coord.ToggleSelectAll(items);
+        Assert.True(selectedAll);
+        Assert.Equal(3, coord.CheckedCount);
+        Assert.Equal(0, coord.AutoCheckedCount); // Auto-check set cleared!
+
+        // Move row focus from A to B
+        coord.OnRowDeselected("/index.php");
+        coord.OnRowSelected("/style.css", isParentEntry: false);
+        Assert.Equal(3, coord.CheckedCount);
+        Assert.True(coord.IsChecked("/index.php"));
+        Assert.True(coord.IsChecked("/style.css"));
+        Assert.True(coord.IsChecked("/script.js"));
+
+        // 4) Toggle Select All again -> unchecks all cleanly
+        Assert.False(coord.ToggleSelectAll(items));
+        Assert.Equal(0, coord.CheckedCount);
+        Assert.Equal(0, coord.AutoCheckedCount);
+    }
+
+    // =========================================================================
+    // v2.5.6 P2-05: LocalZipExtractor pre-validation detects duplicate paths (OS case-aware),
+    //               file-vs-directory conflicts, file-used-as-parent, and existing disk type
+    //               conflicts BEFORE writing a single byte!
+    // =========================================================================
+    [Fact]
+    public async Task V256_P2_05_LocalZipExtractor_PreValidatesDuplicatePathsFileDirConflictsAndExistingDiskTypeConflictsBeforeWrites()
+    {
+        string workDir = Path.Combine(_tempRoot, "zip_p205");
+        Directory.CreateDirectory(workDir);
+
+        // 1) Duplicate paths inside ZIP (case-insensitive collision: App.txt vs app.txt)
+        string dupZip = Path.Combine(workDir, "dup.zip");
+        using (var za = ZipFile.Open(dupZip, ZipArchiveMode.Create))
+        {
+            using (var sw = new StreamWriter(za.CreateEntry("App.txt").Open())) sw.Write("V1");
+            using (var sw = new StreamWriter(za.CreateEntry("app.txt").Open())) sw.Write("V2");
+        }
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            LocalZipExtractor.ExtractToSubfolderAsync(dupZip, "dup_out", overwriteExistingFiles: true, caseSensitiveFileSystemOverride: false));
+        Assert.False(Directory.Exists(Path.Combine(workDir, "dup_out")));
+
+        // 2) File used as parent directory inside ZIP ("assets" file + "assets/logo.png")
+        string parentConflictZip = Path.Combine(workDir, "parent_conflict.zip");
+        using (var za = ZipFile.Open(parentConflictZip, ZipArchiveMode.Create))
+        {
+            using (var sw = new StreamWriter(za.CreateEntry("assets").Open())) sw.Write("FILE");
+            using (var sw = new StreamWriter(za.CreateEntry("assets/logo.png").Open())) sw.Write("PNG");
+        }
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            LocalZipExtractor.ExtractToSubfolderAsync(parentConflictZip, "parent_out", overwriteExistingFiles: true));
+        Assert.False(Directory.Exists(Path.Combine(workDir, "parent_out")));
+
+        // 3) Existing destination folder has file "assets", while ZIP has "index.php" + "assets/logo.png"
+        //    Pre-validation MUST abort BEFORE modifying existing "index.php"!
+        string existingDest = Path.Combine(workDir, "site_existing");
+        Directory.CreateDirectory(existingDest);
+        File.WriteAllText(Path.Combine(existingDest, "index.php"), "ORIGINAL_INDEX");
+        File.WriteAllText(Path.Combine(existingDest, "assets"), "EXISTING_FILE_NOT_DIR");
+
+        string diskConflictZip = Path.Combine(workDir, "disk_conflict.zip");
+        using (var za = ZipFile.Open(diskConflictZip, ZipArchiveMode.Create))
+        {
+            using (var sw = new StreamWriter(za.CreateEntry("index.php").Open())) sw.Write("OVERWRITTEN_INDEX");
+            using (var sw = new StreamWriter(za.CreateEntry("assets/logo.png").Open())) sw.Write("LOGO");
+        }
+        await Assert.ThrowsAsync<IOException>(() =>
+            LocalZipExtractor.ExtractToSubfolderAsync(diskConflictZip, "site_existing", overwriteExistingFiles: true));
+        // Because pre-validation caught the type conflict BEFORE writing, index.php MUST remain untouched!
+        Assert.Equal("ORIGINAL_INDEX", File.ReadAllText(Path.Combine(existingDest, "index.php")));
+        Assert.Equal("EXISTING_FILE_NOT_DIR", File.ReadAllText(Path.Combine(existingDest, "assets")));
+
+        // 4) Reverse disk conflict: existing destination has directory "config", while ZIP has file "config"
+        string existingDirConflict = Path.Combine(workDir, "site_dir_conflict");
+        Directory.CreateDirectory(Path.Combine(existingDirConflict, "config"));
+        File.WriteAllText(Path.Combine(existingDirConflict, "keep.txt"), "KEEP");
+
+        string fileVsDirZip = Path.Combine(workDir, "file_vs_dir.zip");
+        using (var za = ZipFile.Open(fileVsDirZip, ZipArchiveMode.Create))
+        {
+            using (var sw = new StreamWriter(za.CreateEntry("keep.txt").Open())) sw.Write("CHANGED");
+            using (var sw = new StreamWriter(za.CreateEntry("config").Open())) sw.Write("FILE_CONFLICT");
+        }
+        await Assert.ThrowsAsync<IOException>(() =>
+            LocalZipExtractor.ExtractToSubfolderAsync(fileVsDirZip, "site_dir_conflict", overwriteExistingFiles: true));
+        Assert.Equal("KEEP", File.ReadAllText(Path.Combine(existingDirConflict, "keep.txt")));
+    }
+
+    // =========================================================================
+    // v2.5.6 P2-02 (v2.4.10 review): Benchmark separates ActualTransferredBytes from VerifiedDataBytes
     //        (0 stays 0, unmeasured stays null, skipped bytes NEVER inflate MiB/s) and
     //        PeakWorkingSetMiB from EndWorkingSetMiB!
     // =========================================================================
@@ -2387,7 +2693,7 @@ public sealed class AutoCommand2Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.5.5 P2-02 & P2-03: Configurable Long-Running WAN Loopback Benchmark Engine
+    // v2.5.6 P2-02 & P2-03: Configurable Long-Running WAN Loopback Benchmark Engine
     //        - Separates ActualTransferredBytes vs VerifiedDataBytes & PeakWorkingSetMiB vs EndWorkingSetMiB
     //        - Auto-creates unique run-ID subfolder (never overwrites prior benchmark runs!)
     //        - Atomic .tmp -> .json persistence & non-zero exit on any failure/timeout
@@ -2434,7 +2740,7 @@ public sealed class AutoCommand2Tests : IDisposable
         string? runId = Environment.GetEnvironmentVariable("FTPDX_BENCH_RUN_ID");
         if (string.IsNullOrWhiteSpace(runId))
         {
-            runId = $"v2.5.5_{DateTime.UtcNow:yyyyMMdd_HHmmss}_{fileCount}files_{workers}w_{Guid.NewGuid().ToString("N")[..6]}";
+            runId = $"v2.5.6_{DateTime.UtcNow:yyyyMMdd_HHmmss}_{fileCount}files_{workers}w_{Guid.NewGuid().ToString("N")[..6]}";
         }
         string outDir = Path.Combine(baseOutDir, runId);
         Directory.CreateDirectory(outDir);
@@ -2500,7 +2806,7 @@ public sealed class AutoCommand2Tests : IDisposable
 
             string jsonText = System.Text.Json.JsonSerializer.Serialize(new
             {
-                version = "2.5.5",
+                version = "2.5.6",
                 runId,
                 outputDirectory = outDir,
                 generatedAtUtc = DateTime.UtcNow.ToString("O"),
@@ -2854,10 +3160,10 @@ public sealed class AutoCommand2Tests : IDisposable
         int okFin = jsonRecords.Count(r => string.Equals(r["runStatus"]?.ToString(), "Succeeded", StringComparison.Ordinal));
         int toFin = jsonRecords.Count(r => string.Equals(r["runStatus"]?.ToString(), "TimedOut", StringComparison.Ordinal));
         int failFin = totalFin - okFin - toFin;
-        Console.WriteLine($"[FTPDX v2.5.5 Benchmark Summary] RunId={runId} | Total={totalFin}, Succeeded={okFin}, Failed={failFin}, TimedOut={toFin} | CSV={csvPath} | JSON={jsonPath}");
+        Console.WriteLine($"[FTPDX v2.5.6 Benchmark Summary] RunId={runId} | Total={totalFin}, Succeeded={okFin}, Failed={failFin}, TimedOut={toFin} | CSV={csvPath} | JSON={jsonPath}");
 
         Assert.True(
             failFin == 0 && toFin == 0,
-            $"FTPDX v2.5.5 benchmark completed with errors: RunId={runId}, Total={totalFin}, Succeeded={okFin}, Failed={failFin}, TimedOut={toFin}. Raw data preserved at {csvPath}");
+            $"FTPDX v2.5.6 benchmark completed with errors: RunId={runId}, Total={totalFin}, Succeeded={okFin}, Failed={failFin}, TimedOut={toFin}. Raw data preserved at {csvPath}");
     }
 }

@@ -1,3 +1,13 @@
+## [2.5.6] - 2026-12-25
+
+### v2.5 Final Stabilization — Pre-Retry Source Identity Verification, Strict Transient Classification, Disjoint Cancel Lists, Merged Perf Report Sync, Select-All Parity & ZIP Pre-Conflict Validation (All 1 P1 + 5 P2 Findings Resolved; Journal Schema 13 & Manifest Schema 3 Preserved)
+- **P1-01 (Pre-Retry Source Identity Verification)**: Added `UploadSourceFileIdentity` and `ReverifyAutoRetryCandidatesBeforeExecution()`. Zero hashing overhead on normal successful uploads; failed transient candidates capture SHA-256 and are re-verified after the 1.5s delay and immediately before upload for size, timestamps, SHA-256 (catching same-size different-content edits), deletion/recreation, and journal holds.
+- **P2-01 (Strict Transient Communication Classification)**: Removed blanket `IOException` acceptance in `IsConfirmedTransientRetryableException()`, explicitly rejecting local disk/sharing errors and leveraging `AutoRecovery2Classifier`. `RunManagedReconnectStepAsync()` now preserves the actual failure kind on final reconnect failure instead of unconditionally returning `TransientRetryable`.
+- **P2-02 (Disjoint Failures & CanceledItems)**: Kept `Failures` and `CanceledItems` strictly disjoint in `BuildResultAfterAbortedAutoRetry()` and `MergeOneTimeAutoRetryResult()`, and applied `CombineUnresolvedItemsUnique()` in both `MainForm.FinishTransfer()` and `MainWindow.ApplyTransferResult()`.
+- **P2-03 (Merged Performance Report GUI/JSON/CSV Sync)**: Added `FtpTransferEngine.AdoptMergedPerformanceReport()` to keep `LastTransferPerformanceReport` synchronized after auto-retry/abort, and exposed `autoRetryPerformance` / `AutoRetry*` fields in `ToJson()` and `ToCsv()`.
+- **P2-04 (Select-All Auto-Check State Promotion)**: Cleared `_autoCheckedLocalPaths`/`_autoCheckedRemotePaths` in `MainForm.ToggleSelectAll()` and `MainWindow.ToggleSelectAllLocal()`/`ToggleSelectAllRemote()`, and added `PaneSelectionCheckCoordinator`.
+- **P2-05 (Comprehensive ZIP Pre-Conflict Validation & Partial Count Reporting)**: Pre-validates OS-aware duplicate entry paths, file-vs-directory conflicts, file-as-parent structures, and existing-destination type conflicts before any write; surfaces `LocalZipExtractPartialException` with applied/remaining counts on mid-way existing-folder errors without deleting user data.
+
 ## [2.5.5] - 2026-12-25
 
 ### Test Build Fix (CS0117 `UploadJournalEntry` Initializer & CS8600 Nullable Warning)

@@ -876,6 +876,23 @@ public sealed record TransferPerformanceReport(
                         containsSyntheticStatusCodes = kv.Value.ContainsSyntheticStatusCodes
                     }),
                 wire5xxByCommandAndCode = ac2.Wire5xxByCommandAndCode
+            } : null,
+            autoRetryPerformance = AutoRetryPerformanceReport is { } arRep ? new
+            {
+                startedAtUtc = arRep.StartedAtUtc.ToString("O"),
+                finishedAtUtc = arRep.FinishedAtUtc.ToString("O"),
+                totalWallSeconds = Math.Round(arRep.TotalWallDuration.TotalSeconds, 3),
+                totalJobs = arRep.TotalJobs,
+                completedFiles = arRep.CompletedFiles,
+                skippedFiles = arRep.SkippedFiles,
+                failedFiles = arRep.FailedFiles,
+                canceledFiles = arRep.CanceledFiles,
+                transferredBytes = arRep.TransferredBytes,
+                averageMBps = Math.Round(arRep.AverageMBps, 3),
+                peakObservedMBps = Math.Round(arRep.PeakObservedMBps, 3),
+                retryCount = arRep.RetryCount,
+                reconnectCount = arRep.ReconnectCount,
+                measuredWireCommands = arRep.AutoCommand2?.TotalMeasuredWireCommands
             } : null
         };
         return JsonSerializer.Serialize(payload, new JsonSerializerOptions { WriteIndented = true });
@@ -891,7 +908,7 @@ public sealed record TransferPerformanceReport(
                 : v;
         }
         var sb = new StringBuilder();
-        sb.AppendLine("StartedAtUtc,FinishedAtUtc,TotalWallSeconds,Protocol,Direction,AutoTurbo,Backup,TotalJobs,Completed,Skipped,Failed,ScanErrors,Canceled,TransferredBytes,RetriedBytes,DiscardedBytes,AvgMBps,PeakMBps,AvgFilesPerSec,PeakFilesPerSec,InitialWorkers,MaxActiveWorkers,FinalTargetWorkers,OptimalWorkers,ImprovementPercent,ImprovementBasis,Retries,Reconnects,ThrottleHits,DominantSizeBucket,BackupAvgMBps,BackupOptimalWorkers,BackupRetries");
+        sb.AppendLine("StartedAtUtc,FinishedAtUtc,TotalWallSeconds,Protocol,Direction,AutoTurbo,Backup,TotalJobs,Completed,Skipped,Failed,ScanErrors,Canceled,TransferredBytes,RetriedBytes,DiscardedBytes,AvgMBps,PeakMBps,AvgFilesPerSec,PeakFilesPerSec,InitialWorkers,MaxActiveWorkers,FinalTargetWorkers,OptimalWorkers,ImprovementPercent,ImprovementBasis,Retries,Reconnects,ThrottleHits,DominantSizeBucket,BackupAvgMBps,BackupOptimalWorkers,BackupRetries,AutoRetryWallSeconds,AutoRetryCompleted,AutoRetryFailed,AutoRetryTransferredBytes");
         sb.AppendLine(string.Join(",",
             Esc(StartedAtUtc.ToString("O")),
             Esc(FinishedAtUtc.ToString("O")),
@@ -925,7 +942,11 @@ public sealed record TransferPerformanceReport(
             Esc(DominantSizeBucket.ToString()),
             BackupPerformanceReport != null ? BackupPerformanceReport.AverageMBps.ToString("0.000", CultureInfo.InvariantCulture) : "",
             BackupPerformanceReport?.OptimalWorkersCandidate?.ToString(CultureInfo.InvariantCulture) ?? "",
-            BackupPerformanceReport != null ? BackupPerformanceReport.RetryCount.ToString(CultureInfo.InvariantCulture) : ""));
+            BackupPerformanceReport != null ? BackupPerformanceReport.RetryCount.ToString(CultureInfo.InvariantCulture) : "",
+            AutoRetryPerformanceReport != null ? AutoRetryPerformanceReport.TotalWallDuration.TotalSeconds.ToString("0.000", CultureInfo.InvariantCulture) : "",
+            AutoRetryPerformanceReport != null ? AutoRetryPerformanceReport.CompletedFiles.ToString(CultureInfo.InvariantCulture) : "",
+            AutoRetryPerformanceReport != null ? AutoRetryPerformanceReport.FailedFiles.ToString(CultureInfo.InvariantCulture) : "",
+            AutoRetryPerformanceReport != null ? AutoRetryPerformanceReport.TransferredBytes.ToString(CultureInfo.InvariantCulture) : ""));
         return sb.ToString();
     }
 }

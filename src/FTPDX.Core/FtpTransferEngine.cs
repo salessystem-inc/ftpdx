@@ -610,7 +610,8 @@ public record TransferJob(
     string FilterFoldersCsv = "",
     bool InsideTargetFolder = false,
     bool IsCollisionAlias = false,
-    bool RequireNonOverwriteOnRetry = false);
+    bool RequireNonOverwriteOnRetry = false,
+    UploadSourceFileIdentity? ExpectedSourceIdentity = null);
 
 /// <summary>
 /// v2.5.2 (P1-02): 転送失敗の構造化分類。
@@ -642,7 +643,18 @@ public record FailedTransferItem(
     string SessionId = "",
     bool IsCanceledIncomplete = false,
     TransferFailureKind FailureKind = TransferFailureKind.Unclassified,
-    SafeUploadOutcome? NonRetryableOutcome = null);
+    SafeUploadOutcome? NonRetryableOutcome = null,
+    UploadSourceFileIdentity? SourceIdentity = null);
+
+/// <summary>
+/// v2.5.6 (P1-01): 自動リトライ直前の送信元ファイル同一性検証用スナップショット。
+/// 通常成功転送ではハッシュ計算を行わず、一時障害で自動リトライ対象になり得る失敗項目にのみ SHA-256 を補完する。
+/// </summary>
+public sealed record UploadSourceFileIdentity(
+    long Size,
+    long LastWriteUtcTicks,
+    long CreationUtcTicks,
+    string? Sha256 = null);
 
 public enum RemoteFileExistence
 {
@@ -5523,6 +5535,10 @@ public class FtpTransferEngine : IAsyncDisposable
     private readonly SitePerformanceProfileCache _sitePerformanceProfileCache = new();
     private readonly SiteCompressionCapabilityCache _siteCompressionCache = new();
     public TransferPerformanceReport? LastTransferPerformanceReport { get; private set; }
+    public void AdoptMergedPerformanceReport(TransferPerformanceReport? report)
+    {
+        if (report != null) LastTransferPerformanceReport = report;
+    }
     public bool EnableDetailedPerformanceLog { get; set; } = false;
     public bool EnableAutoCompression { get; set; } = true;
     public bool EnableAutoPipeline { get; set; } = true;
@@ -19324,6 +19340,75 @@ public class FtpTransferEngine : IAsyncDisposable
     ///   DeferredReverifyExpired / PermanentRemoteRejection / Auth / Security / FatalAbortReason /
     ///   UnexpectedWorkerException / 送信元欠損・サイズ変化 / ジャーナル保留中項目はすべて確実に除外する。
     /// </summary>
+    public static UploadSourceFileIdentity? TryCaptureUploadSourceIdentity(string? localPath, bool computeSha256)
+    {
+        if (string.IsNullOrWhiteSpace(localPath)) return null;
+        try
+        {
+            ValidateUploadSourceFilePath(localPath);
+            ValidateNoReparsePointFromRoot(localPath);
+            var fi = new FileInfo(localPath);
+            if (!fi.Exists) return null;
+            string? sha = computeSha256 ? ComputeFileSha256Strict(localPath) : null;
+            return new UploadSourceFileIdentity(fi.Length, fi.LastWriteTimeUtc.Ticks, fi.CreationTimeUtc.Ticks, sha);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    internal static bool VerifyUploadSourceMatchesIdentity(
+        string localPath,
+        UploadSourceFileIdentity expected,
+        bool verifySha256,
+        out string? mismatchReason)
+    {
+        mismatchReason = null;
+        if (string.IsNullOrWhiteSpace(localPath))
+        {
+            mismatchReason = "送信元パスが空です";
+            return false;
+        }
+        try
+        {
+            ValidateUploadSourceFilePath(localPath);
+            ValidateNoReparsePointFromRoot(localPath);
+            var fi = new FileInfo(localPath);
+            if (!fi.Exists)
+            {
+                mismatchReason = "送信元ファイルが存在しません";
+                return false;
+            }
+            if (fi.Length != expected.Size)
+            {
+                mismatchReason = $"送信元ファイルサイズが変化しました ({expected.Size:N0} B -> {fi.Length:N0} B)";
+                return false;
+            }
+            if (fi.LastWriteTimeUtc.Ticks != expected.LastWriteUtcTicks ||
+                fi.CreationTimeUtc.Ticks != expected.CreationUtcTicks)
+            {
+                mismatchReason = "送信元ファイルの更新日時または作成日時が変化しました";
+                return false;
+            }
+            if (verifySha256 && !string.IsNullOrWhiteSpace(expected.Sha256))
+            {
+                string liveSha = ComputeFileSha256Strict(localPath);
+                if (!string.Equals(liveSha, expected.Sha256, StringComparison.OrdinalIgnoreCase))
+                {
+                    mismatchReason = "送信元ファイルの内容(SHA-256)が変化しました";
+                    return false;
+                }
+            }
+            return true;
+        }
+        catch (Exception ex)
+        {
+            mismatchReason = $"送信元ファイルの同一性確認に失敗しました ({ex.Message})";
+            return false;
+        }
+    }
+
     public static (List<FailedTransferItem> Retryable, List<FailedTransferItem> NonRetryable) PartitionSafeOneTimeAutoRetryUploadFailures(
         TransferResult result,
         string? activeResourceKey = null)
@@ -19346,63 +19431,171 @@ public class FtpTransferEngine : IAsyncDisposable
 
         foreach (var f in result.Failures)
         {
-            if (IsSafeForOneTimeUploadAutoRetry(f, activeResourceKey))
-                retryable.Add(f);
+            if (TryPrepareSafeOneTimeAutoRetryCandidate(f, activeResourceKey, out var prepared, out var rejectReason))
+            {
+                retryable.Add(prepared!);
+            }
             else
-                nonRetryable.Add(f);
+            {
+                nonRetryable.Add(!string.IsNullOrWhiteSpace(rejectReason)
+                    ? f with { ErrorMessage = $"{f.ErrorMessage} ({rejectReason})", FailureKind = TransferFailureKind.SourceMissingOrChanged }
+                    : f);
+            }
         }
         return (retryable, nonRetryable);
     }
 
-    internal static bool IsSafeForOneTimeUploadAutoRetry(FailedTransferItem item, string? activeResourceKey = null)
+    private static bool TryPrepareSafeOneTimeAutoRetryCandidate(
+        FailedTransferItem item,
+        string? activeResourceKey,
+        out FailedTransferItem? prepared,
+        out string? rejectReason)
     {
+        prepared = null;
+        rejectReason = null;
         if (item == null || item.Job == null || !item.Job.IsUpload) return false;
         if (item.Job.Kind != TransferJobKind.FileTransfer) return false;
         if (item.IsCanceledIncomplete) return false;
-        // ホワイトリスト厳格判定: 構造化分類で TransientRetryable と確定し、かつ安全停止 Outcome が無い場合のみ許可
         if (item.FailureKind != TransferFailureKind.TransientRetryable) return false;
         if (item.NonRetryableOutcome.HasValue) return false;
 
-        if (string.IsNullOrWhiteSpace(item.Job.LocalPath) || !File.Exists(item.Job.LocalPath)) return false;
-        try
+        if (!IsJournalClearForAutoRetry(activeResourceKey, item.Job.RemotePath))
         {
-            if (item.Job.Size >= 0 && new FileInfo(item.Job.LocalPath).Length != item.Job.Size)
+            return false;
+        }
+
+        UploadSourceFileIdentity? verifiedIdentity;
+        if (item.SourceIdentity != null)
+        {
+            if (!VerifyUploadSourceMatchesIdentity(item.Job.LocalPath, item.SourceIdentity, verifySha256: true, out var mismatch))
             {
+                rejectReason = $"自動リトライ除外: {mismatch}";
                 return false;
             }
+            verifiedIdentity = string.IsNullOrWhiteSpace(item.SourceIdentity.Sha256)
+                ? TryCaptureUploadSourceIdentity(item.Job.LocalPath, computeSha256: true)
+                : item.SourceIdentity;
+            if (verifiedIdentity == null ||
+                verifiedIdentity.Size != item.SourceIdentity.Size ||
+                verifiedIdentity.LastWriteUtcTicks != item.SourceIdentity.LastWriteUtcTicks ||
+                verifiedIdentity.CreationUtcTicks != item.SourceIdentity.CreationUtcTicks)
+            {
+                rejectReason = "自動リトライ除外: 送信元ファイルが変更されました";
+                return false;
+            }
+        }
+        else
+        {
+            verifiedIdentity = TryCaptureUploadSourceIdentity(item.Job.LocalPath, computeSha256: true);
+            if (verifiedIdentity == null || (item.Job.Size >= 0 && verifiedIdentity.Size != item.Job.Size))
+            {
+                rejectReason = "自動リトライ除外: 送信元ファイルの存在またはサイズが当初と一致しません";
+                return false;
+            }
+        }
+
+        prepared = item with
+        {
+            SourceIdentity = verifiedIdentity,
+            Job = item.Job with { ExpectedSourceIdentity = verifiedIdentity }
+        };
+        return true;
+    }
+
+    /// <summary>
+    /// v2.5.6 (P1-01): 1.5 秒のクールダウン待機完了後・RetryFailedItemsAsync 実行直前に、
+    /// すべての自動リトライ候補について送信元ファイルの存在・種別・リパースポイント・サイズ・更新/作成日時・SHA-256、
+    /// およびジャーナル保留状態を最終再検証する。同一性を証明できない項目は自動再送せず手動確認へ戻す。
+    /// </summary>
+    public static (List<FailedTransferItem> VerifiedRetryable, List<FailedTransferItem> RejectedForManualReview) ReverifyAutoRetryCandidatesBeforeExecution(
+        IReadOnlyList<FailedTransferItem> candidates,
+        string? activeResourceKey = null)
+    {
+        var verified = new List<FailedTransferItem>();
+        var rejected = new List<FailedTransferItem>();
+        if (candidates == null || candidates.Count == 0) return (verified, rejected);
+
+        foreach (var item in candidates)
+        {
+            if (item == null || item.Job == null || !item.Job.IsUpload || item.SourceIdentity == null || string.IsNullOrWhiteSpace(item.SourceIdentity.Sha256))
+            {
+                if (item != null)
+                {
+                    rejected.Add(item with
+                    {
+                        ErrorMessage = $"{item.ErrorMessage} (自動リトライ直前検証失敗: 送信元同一性情報が不足しているため手動確認へ移行しました)",
+                        FailureKind = TransferFailureKind.SourceMissingOrChanged
+                    });
+                }
+                continue;
+            }
+
+            if (!IsJournalClearForAutoRetry(activeResourceKey, item.Job.RemotePath))
+            {
+                rejected.Add(item with
+                {
+                    ErrorMessage = $"{item.ErrorMessage} (自動リトライ直前検証除外: 復旧保留ジャーナルを検出したため安全保護を優先しました)",
+                    FailureKind = TransferFailureKind.NonRetryableSafetyStop,
+                    NonRetryableOutcome = SafeUploadOutcome.RecoveryRequired
+                });
+                continue;
+            }
+
+            if (!VerifyUploadSourceMatchesIdentity(item.Job.LocalPath, item.SourceIdentity, verifySha256: true, out var mismatch))
+            {
+                rejected.Add(item with
+                {
+                    ErrorMessage = $"{item.ErrorMessage} (自動リトライ直前検証で変更検知: {mismatch})",
+                    FailureKind = TransferFailureKind.SourceMissingOrChanged
+                });
+                continue;
+            }
+
+            verified.Add(item with { Job = item.Job with { ExpectedSourceIdentity = item.SourceIdentity } });
+        }
+
+        return (verified, rejected);
+    }
+
+    private static bool IsJournalClearForAutoRetry(string? activeResourceKey, string? remotePath)
+    {
+        if (string.IsNullOrWhiteSpace(activeResourceKey) || string.IsNullOrWhiteSpace(remotePath))
+            return true;
+        try
+        {
+            return UploadRecoveryJournal.FindBlockingEntryForResourcePath(activeResourceKey, remotePath, isDirectory: false) == null;
         }
         catch
         {
             return false;
         }
-
-        if (!string.IsNullOrWhiteSpace(activeResourceKey) && !string.IsNullOrWhiteSpace(item.Job.RemotePath))
-        {
-            try
-            {
-                if (UploadRecoveryJournal.FindBlockingEntryForResourcePath(activeResourceKey, item.Job.RemotePath, isDirectory: false) != null)
-                {
-                    return false;
-                }
-            }
-            catch
-            {
-                return false;
-            }
-        }
-
-        return true;
     }
 
+    /// <summary>
+    /// v2.5.6 (P2-01): ローカルディスク I/O 障害や原因不明の一般 IOException を除外し、
+    /// 実際に一時的な通信・プロトコル・サーバー過負荷障害と確定できた例外のみ true を返す。
+    /// </summary>
     internal static bool IsConfirmedTransientRetryableException(Exception ex)
     {
         if (ex == null) return false;
-        if (ex is NonRetryableTransferException or FileNotFoundException or UnauthorizedAccessException or DirectoryNotFoundException or ArgumentException)
+        if (ex is NonRetryableTransferException or FileNotFoundException or UnauthorizedAccessException or DirectoryNotFoundException or DriveNotFoundException or PathTooLongException or ArgumentException)
             return false;
         if (FindRemoteAuthenticationException(ex) != null || IsDefinitiveFtpAuthenticationFailure(ex))
             return false;
         if (TransferConcurrencyPolicy.IsSecurityRejectionConnectError(ex))
             return false;
+
+        for (Exception? cur = ex; cur != null; cur = cur.InnerException)
+        {
+            if (cur is FileNotFoundException or DirectoryNotFoundException or DriveNotFoundException or PathTooLongException or UnauthorizedAccessException or System.Security.SecurityException)
+                return false;
+            if (cur is IOException ioEx)
+            {
+                int win32Code = ioEx.HResult & 0xFFFF;
+                if (win32Code is 32 or 33 or 39 or 112 or 1117)
+                    return false;
+            }
+        }
 
         var remoteRej = FindRemoteProtocolRejectionException(ex);
         if (remoteRej != null)
@@ -19425,15 +19618,37 @@ public class FtpTransferEngine : IAsyncDisposable
         {
             if (cur is TimeoutException or System.Net.Sockets.SocketException or System.Net.Http.HttpRequestException)
                 return true;
-            if (cur is IOException and not FileNotFoundException and not DirectoryNotFoundException and not NonRetryableTransferException)
-                return true;
         }
         return false;
     }
 
     /// <summary>
-    /// v2.5.2 (P2-01): 自動リトライの待機中または開始直前にキャンセル／例外が発生した場合でも、
-    /// 初回転送の成功件数・未解決失敗項目を失わずに TransferResult へ反映する。
+    /// v2.5.6 (P2-02): Failures と CanceledItems を重複しない一意ジョブ一覧へ結合する共通ヘルパー。
+    /// </summary>
+    public static List<FailedTransferItem> CombineUnresolvedItemsUnique(
+        IReadOnlyList<FailedTransferItem>? failures,
+        IReadOnlyList<FailedTransferItem>? canceledItems)
+    {
+        var result = new List<FailedTransferItem>();
+        var seen = new HashSet<(string Remote, string Local, TransferJobKind Kind)>();
+        void AddAll(IReadOnlyList<FailedTransferItem>? src)
+        {
+            if (src == null) return;
+            foreach (var it in src)
+            {
+                if (it?.Job == null) continue;
+                var key = (it.Job.RemotePath ?? "", it.Job.LocalPath ?? "", it.Job.Kind);
+                if (seen.Add(key)) result.Add(it);
+            }
+        }
+        AddAll(failures);
+        AddAll(canceledItems);
+        return result;
+    }
+
+    /// <summary>
+    /// v2.5.2 / v2.5.6 (P2-01 / P2-02 / P2-03): 自動リトライの待機中または開始直前にキャンセル／例外が発生した場合でも、
+    /// 初回転送の成功件数・性能レポート・未解決項目を重複なしで正確に保持する。
     /// </summary>
     public static TransferResult BuildResultAfterAbortedAutoRetry(
         TransferResult firstPass,
@@ -19442,60 +19657,109 @@ public class FtpTransferEngine : IAsyncDisposable
         bool wasCanceled,
         string? abortErrorReason = null)
     {
-        var remaining = new List<FailedTransferItem>(preservedNonRetryable.Count + pendingRetryItems.Count);
-        remaining.AddRange(preservedNonRetryable);
-        foreach (var item in pendingRetryItems)
+        var failureList = new List<FailedTransferItem>();
+        var failureKeys = new HashSet<(string Remote, string Local, TransferJobKind Kind)>();
+        foreach (var nr in preservedNonRetryable)
         {
-            string msg = !string.IsNullOrWhiteSpace(abortErrorReason)
-                ? $"{item.ErrorMessage} (自動リトライ中断: {abortErrorReason})"
-                : item.ErrorMessage;
-            remaining.Add(item with
-            {
-                ErrorMessage = msg,
-                IsCanceledIncomplete = wasCanceled || item.IsCanceledIncomplete,
-                FailureKind = wasCanceled ? TransferFailureKind.Canceled : item.FailureKind
-            });
+            if (nr?.Job == null) continue;
+            var key = (nr.Job.RemotePath ?? "", nr.Job.LocalPath ?? "", nr.Job.Kind);
+            if (failureKeys.Add(key)) failureList.Add(nr);
         }
 
-        var combinedCanceled = new List<FailedTransferItem>();
-        if (firstPass.CanceledItems != null) combinedCanceled.AddRange(firstPass.CanceledItems);
+        var canceledList = new List<FailedTransferItem>();
+        var canceledKeys = new HashSet<(string Remote, string Local, TransferJobKind Kind)>();
+        if (firstPass.CanceledItems != null)
+        {
+            foreach (var c in firstPass.CanceledItems)
+            {
+                if (c?.Job == null) continue;
+                var key = (c.Job.RemotePath ?? "", c.Job.LocalPath ?? "", c.Job.Kind);
+                if (!failureKeys.Contains(key) && canceledKeys.Add(key)) canceledList.Add(c);
+            }
+        }
+
         if (wasCanceled)
         {
             foreach (var p in pendingRetryItems)
             {
-                combinedCanceled.Add(p with { IsCanceledIncomplete = true, FailureKind = TransferFailureKind.Canceled });
+                if (p?.Job == null) continue;
+                var key = (p.Job.RemotePath ?? "", p.Job.LocalPath ?? "", p.Job.Kind);
+                if (!failureKeys.Contains(key) && canceledKeys.Add(key))
+                {
+                    canceledList.Add(p with { IsCanceledIncomplete = true, FailureKind = TransferFailureKind.Canceled });
+                }
+            }
+        }
+        else
+        {
+            foreach (var p in pendingRetryItems)
+            {
+                if (p?.Job == null) continue;
+                var key = (p.Job.RemotePath ?? "", p.Job.LocalPath ?? "", p.Job.Kind);
+                if (failureKeys.Add(key))
+                {
+                    string msg = !string.IsNullOrWhiteSpace(abortErrorReason)
+                        ? $"{p.ErrorMessage} (自動リトライ中断: {abortErrorReason})"
+                        : p.ErrorMessage;
+                    failureList.Add(p with { ErrorMessage = msg });
+                }
             }
         }
 
+        var updatedPerf = firstPass.PerformanceReport != null
+            ? firstPass.PerformanceReport with
+            {
+                FailedFiles = failureList.Count,
+                CanceledFiles = canceledList.Count
+            }
+            : null;
+
         return firstPass with
         {
-            Failed = remaining.Count,
+            Failed = failureList.Count,
             WasCanceled = firstPass.WasCanceled || wasCanceled,
-            Failures = remaining,
-            CanceledCount = firstPass.CanceledCount + (wasCanceled ? pendingRetryItems.Count : 0),
-            CanceledItems = combinedCanceled.Count > 0 ? combinedCanceled : firstPass.CanceledItems,
-            FatalAbortReason = firstPass.FatalAbortReason ?? (!wasCanceled ? abortErrorReason : null)
+            Failures = failureList,
+            CanceledCount = canceledList.Count,
+            CanceledItems = canceledList.Count > 0 ? canceledList : null,
+            FatalAbortReason = firstPass.FatalAbortReason ?? (!wasCanceled ? abortErrorReason : null),
+            PerformanceReport = updatedPerf
         };
     }
 
     /// <summary>
-    /// v2.5.2 (P2-02): 初回転送と 1 回自動リトライの全結果（件数・BackupSummary・PerformanceReport・
-    /// UnexpectedWorkerExceptionCount・ScanErrorCount・CanceledItems・FatalAbortReason）を欠落なく統合する。
+    /// v2.5.2 / v2.5.6 (P2-02 / P2-03): 初回転送と 1 回自動リトライの全結果を重複なしで統合する。
     /// </summary>
     public static TransferResult MergeOneTimeAutoRetryResult(
         TransferResult firstPass,
         TransferResult retryPass,
         IReadOnlyList<FailedTransferItem> preservedNonRetryable)
     {
-        var mergedFailures = MergePreservedNonRetryableAfterRetry(preservedNonRetryable, retryPass.Failures, retryPass.CanceledItems);
+        var mergedFailures = MergePreservedNonRetryableAfterRetry(preservedNonRetryable, retryPass.Failures, retryCanceledItems: null);
+        var failureKeys = new HashSet<(string Remote, string Local, TransferJobKind Kind)>(
+            mergedFailures.Where(f => f?.Job != null).Select(f => (f.Job.RemotePath ?? "", f.Job.LocalPath ?? "", f.Job.Kind)));
+
         var combinedCanceled = new List<FailedTransferItem>();
-        if (firstPass.CanceledItems != null) combinedCanceled.AddRange(firstPass.CanceledItems);
-        if (retryPass.CanceledItems != null) combinedCanceled.AddRange(retryPass.CanceledItems);
+        var canceledKeys = new HashSet<(string Remote, string Local, TransferJobKind Kind)>();
+        void AddUniqueCanceled(IEnumerable<FailedTransferItem>? items)
+        {
+            if (items == null) return;
+            foreach (var c in items)
+            {
+                if (c?.Job == null) continue;
+                var key = (c.Job.RemotePath ?? "", c.Job.LocalPath ?? "", c.Job.Kind);
+                if (!failureKeys.Contains(key) && canceledKeys.Add(key))
+                {
+                    combinedCanceled.Add(c with { IsCanceledIncomplete = true, FailureKind = TransferFailureKind.Canceled });
+                }
+            }
+        }
+        AddUniqueCanceled(firstPass.CanceledItems);
+        AddUniqueCanceled(retryPass.CanceledItems);
 
         int mergedCompleted = firstPass.Completed + retryPass.Completed;
         int mergedSkipped = firstPass.Skipped + retryPass.Skipped;
         int mergedFailed = mergedFailures.Count;
-        int mergedCanceled = firstPass.CanceledCount + retryPass.CanceledCount;
+        int mergedCanceled = combinedCanceled.Count;
         int mergedScanErrors = firstPass.ScanErrorCount + retryPass.ScanErrorCount;
         int mergedUnexpected = firstPass.UnexpectedWorkerExceptionCount + retryPass.UnexpectedWorkerExceptionCount;
 
@@ -28315,6 +28579,7 @@ public class FtpTransferEngine : IAsyncDisposable
 
                     // P1-01 / P1-02 / P1-04: バッチ開始時に確定した初回非上書き条件を使用
                     bool existedAtFirstAttempt = !job.IsUpload && !requireNonOverwriteAtStart[jobIndex];
+                    UploadSourceFileIdentity? firstAttemptSourceIdentity = null;
 
                     RetryExecutionResult retryRes;
                     try
@@ -28370,8 +28635,20 @@ public class FtpTransferEngine : IAsyncDisposable
                                         return;
                                     }
 
-                                    long currentLocalSize = new FileInfo(job.LocalPath).Length;
+                                    var srcFi = new FileInfo(job.LocalPath);
+                                    long currentLocalSize = srcFi.Length;
                                     actualBytes = currentLocalSize;
+                                    firstAttemptSourceIdentity ??= new UploadSourceFileIdentity(
+                                        currentLocalSize,
+                                        srcFi.LastWriteTimeUtc.Ticks,
+                                        srcFi.CreationTimeUtc.Ticks);
+                                    if (job.ExpectedSourceIdentity != null &&
+                                        !VerifyUploadSourceMatchesIdentity(job.LocalPath, job.ExpectedSourceIdentity, verifySha256: true, out var srcMismatch))
+                                    {
+                                        throw new NonRetryableTransferException(
+                                            SafeUploadOutcome.RecoveryRequired,
+                                            $"自動リトライ実行直前に送信元ファイルの変更を検知したため安全停止しました ({srcMismatch}): {job.LocalPath}");
+                                    }
 
                                     // P1-01 / P2-07: 一時ファイル転送完了後・本ファイル切替直前に
                                     // 1) 転送中に新規作成された既存ファイルがあれば上書き確認を実施
@@ -28906,6 +29183,42 @@ public class FtpTransferEngine : IAsyncDisposable
                         var failedJobToRecord = (!job.IsUpload && !existedAtFirstAttempt && !job.RequireNonOverwriteOnRetry)
                             ? job with { RequireNonOverwriteOnRetry = true }
                             : job;
+                        var recordedKind = retryRes.FailureKind;
+                        UploadSourceFileIdentity? failedSourceIdentity = null;
+                        if (job.IsUpload &&
+                            recordedKind == TransferFailureKind.TransientRetryable &&
+                            !retryRes.NonRetryableOutcome.HasValue)
+                        {
+                            if (firstAttemptSourceIdentity != null)
+                            {
+                                if (VerifyUploadSourceMatchesIdentity(job.LocalPath, firstAttemptSourceIdentity, verifySha256: false, out _))
+                                {
+                                    failedSourceIdentity = TryCaptureUploadSourceIdentity(job.LocalPath, computeSha256: true);
+                                    if (failedSourceIdentity == null ||
+                                        failedSourceIdentity.Size != firstAttemptSourceIdentity.Size ||
+                                        failedSourceIdentity.LastWriteUtcTicks != firstAttemptSourceIdentity.LastWriteUtcTicks ||
+                                        failedSourceIdentity.CreationUtcTicks != firstAttemptSourceIdentity.CreationUtcTicks)
+                                    {
+                                        recordedKind = TransferFailureKind.SourceMissingOrChanged;
+                                        failedSourceIdentity = null;
+                                    }
+                                }
+                                else
+                                {
+                                    recordedKind = TransferFailureKind.SourceMissingOrChanged;
+                                }
+                            }
+                            else
+                            {
+                                failedSourceIdentity = TryCaptureUploadSourceIdentity(job.LocalPath, computeSha256: true);
+                                if (failedSourceIdentity == null || (job.Size >= 0 && failedSourceIdentity.Size != job.Size))
+                                {
+                                    recordedKind = TransferFailureKind.SourceMissingOrChanged;
+                                    failedSourceIdentity = null;
+                                }
+                            }
+                        }
+
                         failures.Add(new FailedTransferItem(
                             failedJobToRecord,
                             lastErr ?? "不明なエラー",
@@ -28916,8 +29229,9 @@ public class FtpTransferEngine : IAsyncDisposable
                             connInfoSnapshot.User,
                             sessionId,
                             IsCanceledIncomplete: false,
-                            FailureKind: retryRes.FailureKind,
-                            NonRetryableOutcome: retryRes.NonRetryableOutcome));
+                            FailureKind: recordedKind,
+                            NonRetryableOutcome: retryRes.NonRetryableOutcome,
+                            SourceIdentity: failedSourceIdentity));
 
                         if (isAuthFatal)
                         {
@@ -29627,7 +29941,7 @@ public class FtpTransferEngine : IAsyncDisposable
         string? lastError = null;
         bool isCurrentlyReconnecting = false;
 
-        async Task<(bool Connected, RetryExecutionResult? TerminalResult, string? ReconnectError, CircuitBreakerRequestLease? AdoptedLease)> RunManagedReconnectStepAsync(
+        async Task<(bool Connected, RetryExecutionResult? TerminalResult, string? ReconnectError, CircuitBreakerRequestLease? AdoptedLease, TransferFailureKind ReconnectFailureKind)> RunManagedReconnectStepAsync(
             int currentAttempt,
             CircuitBreakerRequestLease? existingLease,
             bool requireFreshPermissionLease)
@@ -29637,7 +29951,7 @@ public class FtpTransferEngine : IAsyncDisposable
             if (shouldAbortReconnectForLimit?.Invoke() == true)
             {
                 log($"[再接続中止・並列縮退] {targetName}: 並列上限縮小により余剰ワーカーを安全退出させ、他ワーカーへジョブを引き継ぎます。");
-                return (false, new RetryExecutionResult(false, "並列上限縮小により他ワーカーへ再配分", IsAuthFatal: false, IsSecurityRejected: false, AbortedByLimitForRequeue: true), null, null);
+                return (false, new RetryExecutionResult(false, "並列上限縮小により他ワーカーへ再配分", IsAuthFatal: false, IsSecurityRejected: false, AbortedByLimitForRequeue: true), null, null, TransferFailureKind.Unclassified);
             }
 
             // v2.3.4 (P2-01): 例外発生後の通常再接続でも、必ず再接続実行前に Circuit Breaker / 優先復旧の通信許可を取得する。
@@ -29648,7 +29962,7 @@ public class FtpTransferEngine : IAsyncDisposable
                 if (!recAllowed)
                 {
                     log($"[再接続抑止・再配分] {targetName}: Circuit Breaker / 優先復旧により通常再接続を抑止し、他ワーカーへジョブを引き継ぎます。");
-                    return (false, new RetryExecutionResult(false, "Circuit Breaker / 優先復旧により再接続を抑止し他ワーカーへ再配分", IsAuthFatal: false, IsSecurityRejected: false, AbortedByLimitForRequeue: true), null, null);
+                    return (false, new RetryExecutionResult(false, "Circuit Breaker / 優先復旧により再接続を抑止し他ワーカーへ再配分", IsAuthFatal: false, IsSecurityRejected: false, AbortedByLimitForRequeue: true), null, null, TransferFailureKind.Unclassified);
                 }
                 newlyAcquiredLease = acquiredLease;
             }
@@ -29672,9 +29986,9 @@ public class FtpTransferEngine : IAsyncDisposable
                 if (newlyAcquiredLease != null)
                 {
                     handedOffNewLease = true;
-                    return (true, null, null, newlyAcquiredLease);
+                    return (true, null, null, newlyAcquiredLease, TransferFailureKind.Unclassified);
                 }
-                return (true, null, null, null);
+                return (true, null, null, null, TransferFailureKind.Unclassified);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
@@ -29687,12 +30001,12 @@ public class FtpTransferEngine : IAsyncDisposable
                 {
                     string msg = recAuth?.Message ?? recEx.Message;
                     log($"[再接続・認証失敗] {targetName}: {msg}");
-                    return (false, new RetryExecutionResult(false, msg, IsAuthFatal: true), msg, null);
+                    return (false, new RetryExecutionResult(false, msg, IsAuthFatal: true, FailureKind: TransferFailureKind.AuthenticationFatal), msg, null, TransferFailureKind.AuthenticationFatal);
                 }
                 if (TransferConcurrencyPolicy.IsSecurityRejectionConnectError(recEx))
                 {
                     log($"[再接続・セキュリティ拒否] {targetName}: {recEx.Message}");
-                    return (false, new RetryExecutionResult(false, recEx.Message, IsAuthFatal: false, IsSecurityRejected: true), recEx.Message, null);
+                    return (false, new RetryExecutionResult(false, recEx.Message, IsAuthFatal: false, IsSecurityRejected: true, FailureKind: TransferFailureKind.SecurityRejected), recEx.Message, null, TransferFailureKind.SecurityRejected);
                 }
 
                 // v2.3.4 (P2-01): 再接続失敗時の実障害原因を分類し、Circuit Breaker リースおよび監視コールバックへ適切に通知する
@@ -29716,7 +30030,8 @@ public class FtpTransferEngine : IAsyncDisposable
                 {
                     log($"[再接続一時失敗] {targetName}: {recEx.Message}");
                 }
-                return (false, null, recEx.Message, null);
+                var recFailureKind = IsConfirmedTransientRetryableException(recEx) ? TransferFailureKind.TransientRetryable : TransferFailureKind.Unclassified;
+                return (false, null, recEx.Message, null, recFailureKind);
             }
             finally
             {
@@ -29763,7 +30078,7 @@ public class FtpTransferEngine : IAsyncDisposable
             if ((isClientConnected != null && !isClientConnected()) || modeSwitchPending)
             {
                 waitedThrottleOnThisAttempt = true;
-                var (reconnected, terminal, recErr, _) = await RunManagedReconnectStepAsync(
+                var (reconnected, terminal, recErr, _, recKind) = await RunManagedReconnectStepAsync(
                     attempt,
                     existingLease: retryAttemptLease,
                     requireFreshPermissionLease: attempt > 0 && retryAttemptLease == null);
@@ -29774,7 +30089,7 @@ public class FtpTransferEngine : IAsyncDisposable
                     if (attempt == maxRetries)
                     {
                         log($"[失敗・再接続不能] {targetName}: {lastError}");
-                        return new RetryExecutionResult(false, lastError, IsAuthFatal: false, FailureKind: TransferFailureKind.TransientRetryable);
+                        return new RetryExecutionResult(false, lastError, IsAuthFatal: false, FailureKind: recKind);
                     }
                     int recBackoff = retryDelayOverrideMs.HasValue
                         ? Math.Max(0, retryDelayOverrideMs.Value)
@@ -29922,7 +30237,7 @@ public class FtpTransferEngine : IAsyncDisposable
                 retryAttemptLease?.Dispose();
                 if (delayMs > 0) await Task.Delay(delayMs, ct);
                 // v2.3.4 (P2-01): 例外発生後の通常再接続にも必ず Circuit Breaker の通信許可取得を先行適用する
-                var (_, postRecTerminal, postRecErr, adoptedLease) = await RunManagedReconnectStepAsync(
+                var (_, postRecTerminal, postRecErr, adoptedLease, _) = await RunManagedReconnectStepAsync(
                     attempt,
                     existingLease: null,
                     requireFreshPermissionLease: true);
