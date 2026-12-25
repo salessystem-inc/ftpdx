@@ -1,3 +1,12 @@
+## [2.6.11] - 2026-12-25
+
+### テストビルド修正（`AutoRecovery3Tests.cs` の CS1739 / CS0117 解消）
+- **`tests/FTPDX.Core.Tests/AutoRecovery3Tests.cs`**:
+  - L771: `UploadOverwritePolicy` の `ConfirmOverwriteAsync` をオブジェクト初期化子へ変更し、戻り値型も正しい `UploadOverwriteDecision.SkipOnce` へ修正（`CS1739` 解消）。
+  - L964・L1008: `RecoverPendingJournalEntriesAsync` の名前付き引数 `cachedProfile:` を正しい `profile:` へ修正（`CS1739` 解消）。
+  - L1035: `UploadRecoveryJournal.CurrentSchemaVersion` を正しい定義クラス `UploadJournalDocument.CurrentSchemaVersion` へ修正（`CS0117` 解消）。
+- `FTPDX.Core` は v2.6.10 時点でエラー 0・警告 0。全 6 件のレビュー修正（P1×3・P2×3）・ジャーナル Schema 13・保全マニフェスト Schema 3 は維持。
+
 ## [2.6.10] - 2026-12-25
 
 ### Auto-Recovery 3.0 徹底レビュー全 6 件（P1×3・P2×3）修正・3 転送モード完全分離・回帰テスト拡充（Schema 13 / マニフェスト Schema 3 維持）

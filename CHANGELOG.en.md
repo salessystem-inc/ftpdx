@@ -1,3 +1,12 @@
+## [2.6.11] - 2026-12-25
+
+### Test Build Fix (CS1739 / CS0117 in `AutoRecovery3Tests.cs`)
+- **`tests/FTPDX.Core.Tests/AutoRecovery3Tests.cs`**:
+  - Line 771: Switched `ConfirmOverwriteAsync` to an `UploadOverwritePolicy` object initializer returning `UploadOverwriteDecision.SkipOnce` (`CS1739`).
+  - Lines 964 & 1008: Fixed named parameter `cachedProfile:` to `profile:` in `RecoverPendingJournalEntriesAsync` calls (`CS1739`).
+  - Line 1035: Fixed `UploadRecoveryJournal.CurrentSchemaVersion` to `UploadJournalDocument.CurrentSchemaVersion` (`CS0117`).
+- `FTPDX.Core`, all 6 v2.6.10 review fixes, Journal Schema 13, and Manifest Schema 3 remain unchanged.
+
 ## [2.6.10] - 2026-12-25
 
 ### Auto-Recovery 3.0 Review Remediation (All 3 P1 + 3 P2 Findings Resolved; Journal Schema 13 & Manifest Schema 3 Preserved)

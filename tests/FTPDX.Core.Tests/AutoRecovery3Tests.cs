@@ -622,13 +622,13 @@ public sealed class AutoRecovery3Tests : IDisposable
         var rep = mon.BuildFinalReport(5, completedOverride: 10, transferredBytesOverride: 1024 * 1024);
 
         string txt = rep.FormatTextReport();
-        Assert.Contains("Auto-Recovery 3.0 (2.6.10/PlainFtp)", txt);
+        Assert.Contains("Auto-Recovery 3.0 (2.6.11/PlainFtp)", txt);
         Assert.Contains("BgRecovered=12", txt);
         Assert.Contains("421:1", txt);
 
         using var doc = JsonDocument.Parse(rep.ToJson());
         var ar3Json = doc.RootElement.GetProperty("autoRecovery3");
-        Assert.Equal("2.6.10", ar3Json.GetProperty("appVersion").GetString());
+        Assert.Equal("2.6.11", ar3Json.GetProperty("appVersion").GetString());
         Assert.Equal(8, ar3Json.GetProperty("peakActiveTransferWorkers").GetInt32());
         Assert.Equal(1, ar3Json.GetProperty("recoveryExtraConnections").GetInt32());
         Assert.Equal(1, ar3Json.GetProperty("actualConflictStops").GetInt32());
@@ -639,7 +639,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.6.10 P1-01: StrictSafe bookmark mode enforces AutoRecoveryMode.Strict even
+    // v2.6.11 P1-01: StrictSafe bookmark mode enforces AutoRecoveryMode.Strict even
     //                when global AutoRecoveryMode == Standard, across Connect, Upload,
     //                Pre-Reupload, and OnDemand recovery (including StrictConfirm bookmarks)!
     // =========================================================================
@@ -727,7 +727,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.6.10 P1-02: DirectOverwriteFast enforces pre-overwrite confirmation for newly
+    // v2.6.11 P1-02: DirectOverwriteFast enforces pre-overwrite confirmation for newly
     //                appeared remote files AND re-backs up third-party updates after backup!
     // =========================================================================
     [Fact]
@@ -766,13 +766,14 @@ public sealed class AutoRecovery3Tests : IDisposable
             // Case 1: Late-created remote file triggers ConfirmOverwriteAsync and Skip leaves it untouched
             File.WriteAllText(lateSrv, "THIRD_PARTY_CREATED_FILE");
             int confirmPrompts = 0;
-            var skipPolicy = new UploadOverwritePolicy(
-                alwaysOverwrite: false,
-                confirmOverwriteAsync: (_, _) =>
+            var skipPolicy = new UploadOverwritePolicy(alwaysOverwrite: false)
+            {
+                ConfirmOverwriteAsync = _ =>
                 {
                     Interlocked.Increment(ref confirmPrompts);
-                    return Task.FromResult(UploadOverwriteAction.Skip);
-                });
+                    return Task.FromResult(UploadOverwriteDecision.SkipOnce);
+                }
+            };
 
             var resSkip = await engine.UploadPathsAsync(
                 new[] { new LocalSelectionTarget(lateLocal, false) },
@@ -827,7 +828,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.6.10 P1-03 & P2-03:
+    // v2.6.11 P1-03 & P2-03:
     //   - P1-03: Unproved initial failure + same-size/same-timestamp content B mutation -> NOT auto-retried
     //   - P2-03: Approving 1 modified file out of 100 failed items preserves all 99 unchanged identities!
     // =========================================================================
@@ -892,7 +893,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.6.10 P2-01 & P2-02:
+    // v2.6.11 P2-01 & P2-02:
     //   - P2-01: Per-path background coordinator waits >2s for conflicting path claim release,
     //            lets non-conflicting paths proceed immediately, covers preview/retry via ExecuteJobsAsync
     //   - P2-02: 95 entries hitting connect failure or budget timeout report EXACT unprocessed counts
@@ -961,7 +962,7 @@ public sealed class AutoRecovery3Tests : IDisposable
         }
 
         var connFailSummary = await FtpTransferEngine.RecoverPendingJournalEntriesAsync(
-            deadConn, cachedProfile: null, lockedEnc: null, activeSessionId: "sess-p202",
+            deadConn, profile: null, lockedEnc: null, activeSessionId: "sess-p202",
             log: _ => { }, ct: CancellationToken.None,
             options: new AutoRecovery2Options(Mode: AutoRecoveryMode.Standard, TotalRecoveryTimeoutMs: 4000),
             priorityGate: null, circuitBreaker: null,
@@ -1005,7 +1006,7 @@ public sealed class AutoRecovery3Tests : IDisposable
             }
 
             var timeoutSummary = await FtpTransferEngine.RecoverPendingJournalEntriesAsync(
-                slowConn, cachedProfile: null, lockedEnc: null, activeSessionId: "sess-p202-slow",
+                slowConn, profile: null, lockedEnc: null, activeSessionId: "sess-p202-slow",
                 log: _ => { }, ct: slowCts.Token,
                 options: new AutoRecovery2Options(Mode: AutoRecoveryMode.Standard, TotalRecoveryTimeoutMs: 2000),
                 priorityGate: null, circuitBreaker: null,
@@ -1032,7 +1033,7 @@ public sealed class AutoRecovery3Tests : IDisposable
             try { await Task.WhenAny(slowLoop, Task.Delay(300)); } catch { }
         }
 
-        Assert.Equal(13, UploadRecoveryJournal.CurrentSchemaVersion);
+        Assert.Equal(13, UploadJournalDocument.CurrentSchemaVersion);
         Assert.Equal(3, RecoveryPreservationManifest.CurrentManifestSchemaVersion);
     }
 }
