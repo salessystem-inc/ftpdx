@@ -1,3 +1,8 @@
+## [2.5.7] - 2026-12-25
+
+### Deterministic macOS CI Test Fix (`V252_P2_03_04` Async `Progress<T>` Race)
+- **`tests/FTPDX.Core.Tests/AutoCommand2Tests.cs`**: Replaced ThreadPool-dispatched `System.Progress<LocalZipExtractProgress>` with synchronous `SyncProgress<LocalZipExtractProgress>` in `V252_P2_03_04_LocalZipExtractor_AtomicRollback_ByteCap_AndMidFileCancelWithProgress` so `cts.Cancel()` fires deterministically on the first 512 KB chunk even on fast Apple Silicon NVMe runners (`FTPDX.Core`, GUI, Journal Schema 13, and Manifest Schema 3 unchanged).
+
 ## [2.5.6] - 2026-12-25
 
 ### v2.5 Final Stabilization — Pre-Retry Source Identity Verification, Strict Transient Classification, Disjoint Cancel Lists, Merged Perf Report Sync, Select-All Parity & ZIP Pre-Conflict Validation (All 1 P1 + 5 P2 Findings Resolved; Journal Schema 13 & Manifest Schema 3 Preserved)

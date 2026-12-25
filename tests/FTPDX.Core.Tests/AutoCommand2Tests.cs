@@ -1773,7 +1773,7 @@ public sealed class AutoCommand2Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.5.6 P2-01 (v2.4.10 review): MarkDirectoryEnsured() verifies pre-check generation token
+    // v2.5.7 P2-01 (v2.4.10 review): MarkDirectoryEnsured() verifies pre-check generation token
     //        atomically under cache lock — blocks stale post-reconnect & mid-flight invalidated updates!
     // =========================================================================
     [Fact]
@@ -1822,7 +1822,7 @@ public sealed class AutoCommand2Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.5.6: Tests for LocalZipExtractor (scatter prevention, custom folder rename, Zip Slip defense),
+    // v2.5.7: Tests for LocalZipExtractor (scatter prevention, custom folder rename, Zip Slip defense),
     //         AppSettings.ConfirmBeforeUpload migration, and 1-time safe upload auto-retry partition!
     // =========================================================================
     [Fact]
@@ -1902,7 +1902,7 @@ public sealed class AutoCommand2Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.5.6 P1-01: LocalZipExtractor blocks symlink root, symlink child dir, Windows junction,
+    // v2.5.7 P1-01: LocalZipExtractor blocks symlink root, symlink child dir, Windows junction,
     //               symlink target file, broken/dangling symlink, reserved device names, ADS,
     //               ZIP-internal Unix symlinks, and enforces non-overwrite when overwrite=false!
     // =========================================================================
@@ -2032,7 +2032,7 @@ public sealed class AutoCommand2Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.5.6 P1-02: Engine-generated RetryExecutionResult & allowlist PartitionSafeOneTimeAutoRetryUploadFailures
+    // v2.5.7 P1-02: Engine-generated RetryExecutionResult & allowlist PartitionSafeOneTimeAutoRetryUploadFailures
     //               NEVER auto-retries NonRetryableTransferException (CommitStateUnknown / RecoveryRequired),
     //               DeferredReverifyExpired, Unclassified, 550, changed source, FatalAbortReason, or journal-blocked!
     // =========================================================================
@@ -2118,7 +2118,7 @@ public sealed class AutoCommand2Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.5.6 P2-01 & P2-02: Auto-retry abort preserves first-pass results & pending failures,
+    // v2.5.7 P2-01 & P2-02: Auto-retry abort preserves first-pass results & pending failures,
     //                       and MergeOneTimeAutoRetryResult merges PerformanceReport (recomputed avg!),
     //                       BackupSummary abort, ScanErrorCount, UnexpectedWorkerExceptionCount, CanceledItems, FatalAbortReason!
     // =========================================================================
@@ -2155,7 +2155,7 @@ public sealed class AutoCommand2Tests : IDisposable
         var firstPass = new TransferResult(8, 0, 2, WasCanceled: false, AuthFailed: false, new List<FailedTransferItem> { fTransient, fNonRetry },
             BackupSummary: bkOk, ScanErrorCount: 1, UnexpectedWorkerExceptionCount: 0, PerformanceReport: perf1);
 
-        // P2-01 / P2-02 (v2.5.6): Canceled during 1.5s delay -> keeps 8 completed, fNonRetry in Failures (1), fTransient ONLY in CanceledItems (1) — ZERO duplication!
+        // P2-01 / P2-02 (v2.5.7): Canceled during 1.5s delay -> keeps 8 completed, fNonRetry in Failures (1), fTransient ONLY in CanceledItems (1) — ZERO duplication!
         var aborted = FtpTransferEngine.BuildResultAfterAbortedAutoRetry(firstPass, new[] { fTransient }, new[] { fNonRetry }, wasCanceled: true);
         Assert.True(aborted.WasCanceled);
         Assert.Equal(8, aborted.Completed);
@@ -2193,7 +2193,7 @@ public sealed class AutoCommand2Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.5.6 P2-03 & P2-04: Atomic staging rollback on failure/cancel, existing-file protection,
+    // v2.5.7 P2-03 & P2-04: Atomic staging rollback on failure/cancel, existing-file protection,
     //                       total byte cap (zip bomb defense), chunked mid-file cancellation & progress!
     // =========================================================================
     [Fact]
@@ -2234,10 +2234,12 @@ public sealed class AutoCommand2Tests : IDisposable
 
         using var cts = new CancellationTokenSource();
         int progressCallbacks = 0;
-        var progress = new Progress<LocalZipExtractProgress>(p =>
+        // Use synchronous IProgress<T> (SyncProgress) instead of async ThreadPool-dispatched Progress<T>
+        // so cts.Cancel() executes deterministically on the first 512 KB chunk even on fast Apple Silicon NVMe!
+        var progress = new SyncProgress<LocalZipExtractProgress>(p =>
         {
             Interlocked.Increment(ref progressCallbacks);
-            cts.Cancel(); // Cancel mid-extraction!
+            cts.Cancel(); // Cancel mid-extraction synchronously!
         });
         // Create a 2 MB single-entry ZIP so chunked progress callback fires mid-file
         string cancelZip = Path.Combine(dir, "cancel_mid.zip");
@@ -2250,13 +2252,14 @@ public sealed class AutoCommand2Tests : IDisposable
 
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
             LocalZipExtractor.ExtractToSubfolderAsync(cancelZip, "existing_keep", overwriteExistingFiles: true, ct: cts.Token, progress: progress));
+        Assert.True(Volatile.Read(ref progressCallbacks) >= 1);
         // Original file MUST remain intact & no stray .ftpdx_zip_part_*.tmp left behind!
         Assert.Equal("ORIGINAL_UNTOUCHED", File.ReadAllText(existingFile));
         Assert.Empty(Directory.GetFiles(existingDir, ".ftpdx_zip_part_*.tmp"));
     }
 
     // =========================================================================
-    // v2.5.6 P1-01: Pre-retry source identity re-verification blocks size change,
+    // v2.5.7 P1-01: Pre-retry source identity re-verification blocks size change,
     //               same-size different-content change (SHA-256), delete+recreate,
     //               and mid-wait journal hold, while allowing unchanged transient failures!
     // =========================================================================
@@ -2353,7 +2356,7 @@ public sealed class AutoCommand2Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.5.6 P2-01, P2-02 & P2-03:
+    // v2.5.7 P2-01, P2-02 & P2-03:
     //   - Narrow transient error classification: local IOException / unknown reconnect -> Unclassified (NOT retried)
     //   - Disjoint Failures vs CanceledItems (zero duplication when retry is canceled)
     //   - Engine adopts merged PerformanceReport for GUI/JSON/CSV export parity!
@@ -2442,7 +2445,7 @@ public sealed class AutoCommand2Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.5.6 P2-04: PaneSelectionCheckCoordinator — clicking row A (auto-check),
+    // v2.5.7 P2-04: PaneSelectionCheckCoordinator — clicking row A (auto-check),
     //               then Select All, then clicking row B MUST keep ALL rows checked!
     // =========================================================================
     [Fact]
@@ -2489,7 +2492,7 @@ public sealed class AutoCommand2Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.5.6 P2-05: LocalZipExtractor pre-validation detects duplicate paths (OS case-aware),
+    // v2.5.7 P2-05: LocalZipExtractor pre-validation detects duplicate paths (OS case-aware),
     //               file-vs-directory conflicts, file-used-as-parent, and existing disk type
     //               conflicts BEFORE writing a single byte!
     // =========================================================================
@@ -2557,7 +2560,7 @@ public sealed class AutoCommand2Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.5.6 P2-02 (v2.4.10 review): Benchmark separates ActualTransferredBytes from VerifiedDataBytes
+    // v2.5.7 P2-02 (v2.4.10 review): Benchmark separates ActualTransferredBytes from VerifiedDataBytes
     //        (0 stays 0, unmeasured stays null, skipped bytes NEVER inflate MiB/s) and
     //        PeakWorkingSetMiB from EndWorkingSetMiB!
     // =========================================================================
@@ -2693,7 +2696,7 @@ public sealed class AutoCommand2Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.5.6 P2-02 & P2-03: Configurable Long-Running WAN Loopback Benchmark Engine
+    // v2.5.7 P2-02 & P2-03: Configurable Long-Running WAN Loopback Benchmark Engine
     //        - Separates ActualTransferredBytes vs VerifiedDataBytes & PeakWorkingSetMiB vs EndWorkingSetMiB
     //        - Auto-creates unique run-ID subfolder (never overwrites prior benchmark runs!)
     //        - Atomic .tmp -> .json persistence & non-zero exit on any failure/timeout
@@ -2740,7 +2743,7 @@ public sealed class AutoCommand2Tests : IDisposable
         string? runId = Environment.GetEnvironmentVariable("FTPDX_BENCH_RUN_ID");
         if (string.IsNullOrWhiteSpace(runId))
         {
-            runId = $"v2.5.6_{DateTime.UtcNow:yyyyMMdd_HHmmss}_{fileCount}files_{workers}w_{Guid.NewGuid().ToString("N")[..6]}";
+            runId = $"v2.5.7_{DateTime.UtcNow:yyyyMMdd_HHmmss}_{fileCount}files_{workers}w_{Guid.NewGuid().ToString("N")[..6]}";
         }
         string outDir = Path.Combine(baseOutDir, runId);
         Directory.CreateDirectory(outDir);
@@ -2806,7 +2809,7 @@ public sealed class AutoCommand2Tests : IDisposable
 
             string jsonText = System.Text.Json.JsonSerializer.Serialize(new
             {
-                version = "2.5.6",
+                version = "2.5.7",
                 runId,
                 outputDirectory = outDir,
                 generatedAtUtc = DateTime.UtcNow.ToString("O"),
@@ -3160,10 +3163,10 @@ public sealed class AutoCommand2Tests : IDisposable
         int okFin = jsonRecords.Count(r => string.Equals(r["runStatus"]?.ToString(), "Succeeded", StringComparison.Ordinal));
         int toFin = jsonRecords.Count(r => string.Equals(r["runStatus"]?.ToString(), "TimedOut", StringComparison.Ordinal));
         int failFin = totalFin - okFin - toFin;
-        Console.WriteLine($"[FTPDX v2.5.6 Benchmark Summary] RunId={runId} | Total={totalFin}, Succeeded={okFin}, Failed={failFin}, TimedOut={toFin} | CSV={csvPath} | JSON={jsonPath}");
+        Console.WriteLine($"[FTPDX v2.5.7 Benchmark Summary] RunId={runId} | Total={totalFin}, Succeeded={okFin}, Failed={failFin}, TimedOut={toFin} | CSV={csvPath} | JSON={jsonPath}");
 
         Assert.True(
             failFin == 0 && toFin == 0,
-            $"FTPDX v2.5.6 benchmark completed with errors: RunId={runId}, Total={totalFin}, Succeeded={okFin}, Failed={failFin}, TimedOut={toFin}. Raw data preserved at {csvPath}");
+            $"FTPDX v2.5.7 benchmark completed with errors: RunId={runId}, Total={totalFin}, Succeeded={okFin}, Failed={failFin}, TimedOut={toFin}. Raw data preserved at {csvPath}");
     }
 }

@@ -1,3 +1,8 @@
+## [2.5.7] - 2026-12-25
+
+### macOS CI テスト決定論化修正（`V252_P2_03_04` の非同期 `Progress<T>` 競合解消）
+- **`tests/FTPDX.Core.Tests/AutoCommand2Tests.cs`**: `V252_P2_03_04_LocalZipExtractor_AtomicRollback_ByteCap_AndMidFileCancelWithProgress` で `System.Progress<T>`（ThreadPool へ非同期ディスパッチ）を使っていたため、高速な macOS ランナー上で 2 MB 展開が `cts.Cancel()` 発火より先に完了していたテスト競合を解消。同期 `IProgress<T>` 実装である `SyncProgress<LocalZipExtractProgress>` へ変更し、先頭 512 KB チャンク時点で決定論的に途中キャンセルされるよう修正（`FTPDX.Core`・GUI・ジャーナル Schema 13・保全マニフェスト Schema 3 は無変更）。
+
 ## [2.5.6] - 2026-12-25
 
 ### v2.5 系最終安定化 ― 自動リトライ送信元同一性検証・通信障害分類厳格化・キャンセル重複排除・性能レポート連携・全選択整合・ZIP事前衝突検証（v2.5.5 レビュー P1 1件・P2 全5件対応・Schema 13 / マニフェスト Schema 3 維持）

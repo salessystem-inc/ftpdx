@@ -7,7 +7,7 @@ RTTS="0,50,100"
 MODES="OverwriteUpload"
 BACKUP="0,1"
 TIMEOUT_SECONDS=0
-OUTPUT_DIR="./benchmark_results_v256"
+OUTPUT_DIR="./benchmark_results_v257"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -27,7 +27,7 @@ mkdir -p "$OUTPUT_DIR"
 ABS_OUT="$(cd "$OUTPUT_DIR" && pwd)"
 STAMP="$(date -u +%Y%m%d_%H%M%S)"
 SHORT_ID="$(printf '%06x' $((RANDOM * 256 + RANDOM % 256)))"
-RUN_ID="v2.5.6_${STAMP}_${FILES}files_${WORKERS}w_${SHORT_ID}"
+RUN_ID="v2.5.7_${STAMP}_${FILES}files_${WORKERS}w_${SHORT_ID}"
 RUN_FOLDER="${ABS_OUT}/${RUN_ID}"
 
 export FTPDX_BENCH_RUN=1
@@ -45,7 +45,7 @@ else
 fi
 export FTPDX_BENCH_OUTDIR="$ABS_OUT"
 
-echo "=== FTPDX v2.5.6 Auto-Command 2.0 Loopback WAN Benchmark ==="
+echo "=== FTPDX v2.5.7 Auto-Command 2.0 Loopback WAN Benchmark ==="
 echo "RunId: $RUN_ID | Files: $FILES | Iterations: $ITERATIONS | Workers: $WORKERS | Modes: $MODES | Backup: $BACKUP | Delays: $RTTS ms"
 echo "Output Folder (unique per run): $RUN_FOLDER"
 
