@@ -631,13 +631,13 @@ public sealed class AutoRecovery3Tests : IDisposable
         var rep = mon.BuildFinalReport(5, completedOverride: 10, transferredBytesOverride: 1024 * 1024);
 
         string txt = rep.FormatTextReport();
-        Assert.Contains("Auto-Recovery 3.0 (2.6.13/PlainFtp)", txt);
+        Assert.Contains("Auto-Recovery 3.0 (2.6.14/PlainFtp)", txt);
         Assert.Contains("BgRecovered=12", txt);
         Assert.Contains("421:1", txt);
 
         using var doc = JsonDocument.Parse(rep.ToJson());
         var ar3Json = doc.RootElement.GetProperty("autoRecovery3");
-        Assert.Equal("2.6.13", ar3Json.GetProperty("appVersion").GetString());
+        Assert.Equal("2.6.14", ar3Json.GetProperty("appVersion").GetString());
         Assert.Equal(8, ar3Json.GetProperty("peakActiveTransferWorkers").GetInt32());
         Assert.Equal(1, ar3Json.GetProperty("recoveryExtraConnections").GetInt32());
         Assert.Equal(1, ar3Json.GetProperty("actualConflictStops").GetInt32());
@@ -648,7 +648,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.6.13 P1-01: StrictSafe bookmark mode enforces AutoRecoveryMode.Strict even
+    // v2.6.14 P1-01: StrictSafe bookmark mode enforces AutoRecoveryMode.Strict even
     //                when global AutoRecoveryMode == Standard, across Connect, Upload,
     //                Pre-Reupload, and OnDemand recovery (including StrictConfirm bookmarks)!
     // =========================================================================
@@ -736,7 +736,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.6.13 P1-02: DirectOverwriteFast enforces pre-overwrite confirmation for newly
+    // v2.6.14 P1-02: DirectOverwriteFast enforces pre-overwrite confirmation for newly
     //                appeared remote files AND re-backs up third-party updates after backup!
     // =========================================================================
     [Fact]
@@ -837,7 +837,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.6.13 P1-03 & P2-03:
+    // v2.6.14 P1-03 & P2-03:
     //   - P1-03: Unproved initial failure + same-size/same-timestamp content B mutation -> NOT auto-retried
     //   - P2-03: Approving 1 modified file out of 100 failed items preserves all 99 unchanged identities!
     // =========================================================================
@@ -904,7 +904,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.6.13 P2-01 & P2-02:
+    // v2.6.14 P2-01 & P2-02:
     //   - P2-01: Per-path background coordinator waits >2s for conflicting path claim release,
     //            lets non-conflicting paths proceed immediately, covers preview/retry via ExecuteJobsAsync
     //   - P2-02: 95 entries hitting connect failure or budget timeout report EXACT unprocessed counts
@@ -1029,13 +1029,13 @@ public sealed class AutoRecovery3Tests : IDisposable
             Assert.True(timeoutSummary.Breakdown.TimedOutUnprocessedCount > 1,
                 $"Expected multiple timed-out entries (not collapsed to 1), got {timeoutSummary.Breakdown.TimedOutUnprocessedCount}");
             Assert.Equal(
+                95,
                 timeoutSummary.Breakdown.AutoResolvedCount +
                 timeoutSummary.Breakdown.ManualReviewCount +
                 timeoutSummary.Breakdown.TransientReverifyPendingCount +
                 timeoutSummary.Breakdown.TimedOutUnprocessedCount +
                 timeoutSummary.Breakdown.DeferredLowPriorityCount +
-                timeoutSummary.Breakdown.ConnectFailedUnprocessedCount,
-                95);
+                timeoutSummary.Breakdown.ConnectFailedUnprocessedCount);
         }
         finally
         {
@@ -1049,7 +1049,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.6.13 P1-01 (Integration + Fault Injection):
+    // v2.6.14 P1-01 (Integration + Fault Injection):
     //   1) Job #1 succeeds (sets client LastUploadedStreamSha256Record), then Job #2 fails
     //      BEFORE STOR -> Job #2 MUST NOT inherit Job #1's SHA-256 (SourceIdentity == null)!
     //   2) Job #3 fails on attempt 1 with transient 421, local file mutates BEFORE internal
@@ -1072,21 +1072,32 @@ public sealed class AutoRecovery3Tests : IDisposable
         File.WriteAllText(f3, "THIRD_ORIGINAL_V1");
         string f1Sha = Sha256Hex(f1);
 
-        int f3StorCount = 0;
+        int phase = 1; // 1 = res12 (Job #1 succeeds on STOR #1, Job #2 fails before transfer on STOR #2+), 2 = res3
+        int phase1StorCount = 0;
+        int phase2StorCount = 0;
         var (listener, port, loop, cts, _) = StartLoopbackFtpServer(srvRoot, commandDelayMs: 0, faultInjectHook: (cmd, arg) =>
         {
-            // Job #2: fail with transient 421 on MLST/STOR before any bytes of Job #2 are sent!
-            if (arg.Contains("b_second_prefail.txt", StringComparison.OrdinalIgnoreCase) && cmd is "MLST" or "STOR" or "SIZE")
+            if (cmd == "STOR")
             {
-                return "421 Transient busy before upload";
-            }
-            // Job #3: fail attempt 1 on STOR with transient 421 AND mutate local file before internal retry attempt 2!
-            if (arg.Contains("c_internal_retry_mut.txt", StringComparison.OrdinalIgnoreCase) && cmd == "STOR")
-            {
-                if (Interlocked.Increment(ref f3StorCount) == 1)
+                int curPhase = Volatile.Read(ref phase);
+                if (curPhase == 1)
                 {
-                    File.WriteAllText(f3, "THIRD_MUTATED_DURING_INTERNAL_RETRY_LONGER!");
-                    return "421 Simulated drop on attempt 1";
+                    // StandardSafe uploads to random /.ftpdxtmp_* paths:
+                    // STOR #1 is Job #1 (succeeds & populates LastUploadedStreamSha256Record);
+                    // STOR #2+ is Job #2 (rejected with 421 before any bytes of Job #2 are streamed!)
+                    if (Interlocked.Increment(ref phase1StorCount) >= 2)
+                    {
+                        return "421 Transient busy before upload";
+                    }
+                }
+                else if (curPhase == 2)
+                {
+                    // Job #3 attempt 1: fail STOR with transient 421 AND mutate f3 before internal retry attempt 2!
+                    if (Interlocked.Increment(ref phase2StorCount) == 1)
+                    {
+                        File.WriteAllText(f3, "THIRD_MUTATED_DURING_INTERNAL_RETRY_LONGER!");
+                        return "421 Simulated drop on attempt 1";
+                    }
                 }
             }
             return null;
@@ -1117,6 +1128,7 @@ public sealed class AutoRecovery3Tests : IDisposable
             Assert.Null(fail2.SourceIdentity);
 
             // Now run Job #3: attempt 1 fails & local file mutates -> internal retry attempt 2 MUST block!
+            Volatile.Write(ref phase, 2);
             var res3 = await engine.UploadPathsAsync(
                 new[] { new LocalSelectionTarget(f3, false) },
                 "/", maxConcurrency: 1, overwritePolicy: new UploadOverwritePolicy(alwaysOverwrite: true),
@@ -1139,7 +1151,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.6.13 P1-02 (Integration):
+    // v2.6.14 P1-02 (Integration):
     //   1) FailedTransferItem with ONLY SourceIdentity (Job.ExpectedSourceIdentity == null):
     //      RetryFailedItemsAsync propagates SourceIdentity -> ExpectedSourceIdentity and blocks if mutated!
     //   2) After ApproveChangedSourcesForManualRetry locks in NEW identity, a SECOND mutation
@@ -1232,7 +1244,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.6.13 P2-01 & P2-02 (Integration):
+    // v2.6.14 P2-01 & P2-02 (Integration):
     //   1) WebDAV basePath & S3 bucket canonical exclusion keys match between virtual TransferJob
     //      and canonical UploadJournalEntry, and isolate distinct sessions / servers!
     //   2) Real loopback FTP: connecting with >32 pending entries starts background recovery,
@@ -1337,7 +1349,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.6.13 P2-03 & P2-04 (Integration + Fault Injection):
+    // v2.6.14 P2-03 & P2-04 (Integration + Fault Injection):
     //   1) P2-03: DirectOverwriteFast hits transient 421/Unknown during pre-check -> falls back
     //      cleanly to safe two-stage upload and succeeds with exact SHA-256!
     //   2) P2-03: DirectOverwriteFast where post-STOR SIZE fails -> surfaces DirectOverwriteUnverifiedSizeCount == 1!
@@ -1360,19 +1372,44 @@ public sealed class AutoRecovery3Tests : IDisposable
         string fbSha = Sha256Hex(fFallback);
         string unverSha = Sha256Hex(fUnverSz);
 
-        int mlstHitsForFallback = 0;
+        int subPhase = 1; // 1 = fb_direct pre-check 421 (until first fallback listing hits 421), 2 = normal, 3 = unver_size post-STOR size-disabled
+        int fbListFailDone = 0;
         var (listener, port, loop, cts, _) = StartLoopbackFtpServer(srvRoot, commandDelayMs: 0, faultInjectHook: (cmd, arg) =>
         {
-            // Inject transient 421 on initial MLST for fb_direct.php so DirectOverwriteFast pre-check sees Unknown -> falls back!
-            if (arg.Contains("fb_direct.php", StringComparison.OrdinalIgnoreCase) && cmd == "MLST")
+            int curSub = Volatile.Read(ref subPhase);
+            if (curSub == 1)
             {
-                if (Interlocked.Increment(ref mlstHitsForFallback) == 1)
+                // Make CheckFileExistsThreeStateAsync return RemoteFileExistence.Unknown on the pre-check for fb_direct.php:
+                // fail MLST/SIZE/MLSD/LIST with transient 421, then switch to normal (subPhase = 2) once parent listing fails!
+                if (cmd is "MLST" or "SIZE")
+                {
                     return "421 Transient busy during pre-check";
+                }
+                if (cmd is "MLSD" or "LIST")
+                {
+                    if (Interlocked.Increment(ref fbListFailDone) >= 2)
+                    {
+                        Volatile.Write(ref subPhase, 2);
+                    }
+                    return "421 Transient busy during pre-check listing";
+                }
             }
-            // Reject post-upload SIZE/MLST on unver_size.php (after STOR) so size verification returns unverified!
-            if (arg.Contains("unver_size.php", StringComparison.OrdinalIgnoreCase) && cmd == "SIZE")
+            else if (curSub == 3)
             {
-                return "550 SIZE disabled for test";
+                // On unver_size.php: allow initial pre-check and STOR to succeed, then disable post-STOR size probes
+                // (MLST / SIZE / MLSD / LIST) so TryGetVerifiedRemoteFileSizeAsync returns < 0 (unverified size)!
+                if (cmd == "STOR" && arg.Contains("unver_size.php", StringComparison.OrdinalIgnoreCase))
+                {
+                    Volatile.Write(ref subPhase, 4);
+                    return null;
+                }
+            }
+            else if (curSub == 4)
+            {
+                if (cmd is "MLST" or "SIZE" or "MLSD" or "LIST")
+                {
+                    return "502 Size verification disabled post-STOR for test";
+                }
             }
             return null;
         });
@@ -1407,6 +1444,7 @@ public sealed class AutoRecovery3Tests : IDisposable
             Assert.Contains(logs, l => l.Contains("直接上書き→安全切替フォールバック"));
 
             // (2) Direct overwrite with unverified post-SIZE reports DirectOverwriteUnverifiedSizeCount == 1
+            Volatile.Write(ref subPhase, 3);
             var resUnv = await engine.UploadPathsAsync(
                 new[] { new LocalSelectionTarget(fUnverSz, false) },
                 "/", maxConcurrency: 1, overwritePolicy: new UploadOverwritePolicy(alwaysOverwrite: true),

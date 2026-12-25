@@ -1,3 +1,12 @@
+## [2.6.14] - 2026-12-26
+
+### Integration Fault-Injection Hook Fix & `xUnit2000` Warning Cleanup (934 Core Tests, 0 Warnings)
+- **`tests/FTPDX.Core.Tests/AutoRecovery3Tests.cs`**:
+  - Fixed `V2612_P1_01` fault-injection hook to intercept `STOR` by phase/count rather than final filename (since `StandardSafe` uploads to randomized `/.ftpdxtmp_*` paths), reliably triggering Job #2 pre-transfer `421` and Job #3 attempt-1 `421` + local mutation.
+  - Fixed `V2612_P2_03_04` fault-injection hook so `fb_direct.php` pre-check returns `421` across `MLST`/`SIZE`/`MLSD`/`LIST` (reliably triggering `Unknown` -> safe two-stage fallback), and `unver_size.php` rejects all post-`STOR` size probes (`MLST`/`SIZE`/`MLSD`/`LIST`) so `DirectOverwriteUnverifiedSizeCount == 1` is exercised deterministically.
+  - Swapped `Assert.Equal(sum, 95)` to `Assert.Equal(95, sum)` on line 1031 to eliminate warning `xUnit2000`.
+- `FTPDX.Core`, GUI, Auto-Recovery 3.0, Journal Schema 13, and Manifest Schema 3 remain unchanged.
+
 ## [2.6.13] - 2026-12-26
 
 ### Build Fix (`TransferResult.DirectOverwriteUnverifiedSizeCount` Parameter Placement)

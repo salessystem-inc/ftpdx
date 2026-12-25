@@ -1,3 +1,12 @@
+## [2.6.14] - 2026-12-26
+
+### 結合障害注入テストの FTP モックフック修正・`xUnit2000` 警告解消（Core 934 件全合格・警告 0 対応）
+- **`tests/FTPDX.Core.Tests/AutoRecovery3Tests.cs`**:
+  - `V2612_P1_01_InternalRetryDetectsLocalMutation_AndPreventsStaleClientHashBleedFromPriorJob`: `StandardSafe` の二段階切替では `STOR` 先が一時ファイル名（`/.ftpdxtmp_*`）となるため、`arg` ファイル名一致ではなくフェーズ・`STOR` 回数基準で Job #2 の送信前 `421` 失敗および Job #3 attempt 1 の `421`＋ローカル改竄を確実に注入するよう修正。
+  - `V2612_P2_03_04_DirectOverwriteTransientUnknownFallback_UnverifiedSizeCount_AndUnified95PopulationAccounting`: `fb_direct.php` の事前存在確認で `MLST` だけでなくフォールバック `MLSD`/`LIST`/`SIZE` へも `421` を返して確実に `Unknown`→二段階安全切替フォールバックを発動させ、`unver_size.php` の `STOR` 完了後は `MLST`/`SIZE`/`MLSD`/`LIST` すべてへ `502` を返してサイズ未確認カウント（`DirectOverwriteUnverifiedSizeCount == 1`）を正確に検証するよう修正。
+  - L1031 の `Assert.Equal(sum, 95)` を `Assert.Equal(95, sum)` へ入替え、`xUnit2000` 警告を解消。
+- `FTPDX.Core`・GUI・Auto-Recovery 3.0・ジャーナル Schema 13・保全マニフェスト Schema 3 は無変更。
+
 ## [2.6.13] - 2026-12-26
 
 ### ビルド修正（`TransferResult.DirectOverwriteUnverifiedSizeCount` 定義位置修正）
