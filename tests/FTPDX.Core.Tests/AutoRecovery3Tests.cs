@@ -518,6 +518,7 @@ public sealed class AutoRecovery3Tests : IDisposable
         var logs = new List<string>();
         var ar3Diag = new AutoRecovery3SessionDiagnostics("PlainFtp");
         bool staged = false;
+        int ar3TempDeletes = 0;
         var ops = new FtpTransferEngine.SafeUploadRemoteOps
         {
             PreferTwoStageOverwriteStaging = true,
@@ -537,8 +538,8 @@ public sealed class AutoRecovery3Tests : IDisposable
             ConfirmOldStagedAsync = (_, _) => Task.FromResult(OldStageConfirmation.ConfirmedStaged),
             DeleteOldAndVerifyGoneAsync = (_, _) => Task.FromResult(true),
             TryRollbackOldAsync = (_, _, _) => Task.FromResult(RollbackOutcome.Restored),
-            IsMainConfirmedPresentAsync = _ => Task.FromResult(false),
-            TryDeleteTempWithReconnectAsync = _ => Task.FromResult(true)
+            IsMainConfirmedPresentAsync = _ => Task.FromResult(true),
+            TryDeleteTempWithReconnectAsync = _ => { ar3TempDeletes++; return Task.FromResult(true); }
         };
 
         var ex = await Assert.ThrowsAsync<NonRetryableTransferException>(() =>
@@ -552,6 +553,7 @@ public sealed class AutoRecovery3Tests : IDisposable
         Assert.Equal(UploadJournalState.OldStagedConfirmed, entries[0].State);
         Assert.Contains(logs, l => l.Contains("確認不能 Unknown"));
         Assert.DoesNotContain(logs, l => l.Contains("本ファイルパスの変化を検知"));
+        Assert.Equal(0, ar3TempDeletes);
         Assert.True(ar3Diag.BuildSnapshot().TransientStops >= 1);
     }
 
@@ -604,13 +606,13 @@ public sealed class AutoRecovery3Tests : IDisposable
         var rep = mon.BuildFinalReport(5, completedOverride: 10, transferredBytesOverride: 1024 * 1024);
 
         string txt = rep.FormatTextReport();
-        Assert.Contains("Auto-Recovery 3.0 (2.6.7/PlainFtp)", txt);
+        Assert.Contains("Auto-Recovery 3.0 (2.6.8/PlainFtp)", txt);
         Assert.Contains("BgRecovered=12", txt);
         Assert.Contains("421:1", txt);
 
         using var doc = JsonDocument.Parse(rep.ToJson());
         var ar3Json = doc.RootElement.GetProperty("autoRecovery3");
-        Assert.Equal("2.6.7", ar3Json.GetProperty("appVersion").GetString());
+        Assert.Equal("2.6.8", ar3Json.GetProperty("appVersion").GetString());
         Assert.Equal(8, ar3Json.GetProperty("peakActiveTransferWorkers").GetInt32());
         Assert.Equal(1, ar3Json.GetProperty("recoveryExtraConnections").GetInt32());
         Assert.Equal(1, ar3Json.GetProperty("actualConflictStops").GetInt32());

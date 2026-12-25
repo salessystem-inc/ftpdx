@@ -1,3 +1,9 @@
+## [2.6.8] - 2026-12-25
+
+### Prevent Premature TEMP Deletion on Standard Final-Swap `Unknown` (926 Core Tests)
+- **`src/FTPDX.Core/FtpTransferEngine.cs`**: Explicitly set `needsTempCleanup = false;` in `EnsureMainStillAbsentBeforeFinalSwapAsync()` when `Standard` mode preserves `UploadJournalState.OldStagedConfirmed` on communication `Unknown`, preventing the `ExecuteSafeUploadCoreAsync()` `catch` block from deleting `TEMP` and ensuring all candidates (`MAIN` / `OLD` / `TEMP`) remain intact for recovery (`SafeUploadCore_MainBecomesNonNotFoundAfterStagingToOld` + strengthened `AR3_TestC`).
+- Auto-Recovery 3.0, High-DPI popup layout fixes, Journal Schema 13, and Manifest Schema 3 remain unchanged.
+
 ## [2.6.7] - 2026-12-25
 
 ### Background Connect Recovery vs. Active Upload Journal Claim Race Fix (926 Core Tests)

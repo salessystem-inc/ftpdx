@@ -25594,6 +25594,9 @@ public class FtpTransferEngine : IAsyncDisposable
 
                         if (isCommUnknown && effectiveRecoveryMode == AutoRecoveryMode.Standard)
                         {
+                            // v2.6.8: 全候補 (MAIN/OLD/TEMP) を保持したまま通信回復後の自動復旧へ引き継ぐため、
+                            // catch ブロックで TEMP を削除しないよう needsTempCleanup = false を明示設定する。
+                            needsTempCleanup = false;
                             journal.State = UploadJournalState.OldStagedConfirmed;
                             journal.Note = $"旧ファイル退避後の{checkLabel}直前に通信応答不明 (Unknown, cause={lastCause}) となったため、一時保留として全候補(MAIN/OLD/TEMP)を保護しました（通信回復後に自動再検証・復元します）。";
                             UploadRecoveryJournal.UpsertStrict(journal);

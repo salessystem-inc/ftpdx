@@ -1,3 +1,9 @@
+## [2.6.8] - 2026-12-25
+
+### 最終切替直前の通信応答不明 (`Unknown`) における TEMP 誤削除防止修正（Core 926 件全合格対応）
+- **`src/FTPDX.Core/FtpTransferEngine.cs`**: `EnsureMainStillAbsentBeforeFinalSwapAsync()` で `Standard` モードの通信応答不明 (`Unknown`) 時に `journal.State = UploadJournalState.OldStagedConfirmed` を保持して一時停止する際、`needsTempCleanup = false` を明示設定。これにより `ExecuteSafeUploadCoreAsync()` の `catch` 節で `OldStagedConfirmed` 状態かつ `IsMainConfirmedPresentAsync` が true を返した場合に `TEMP` が誤削除されてしまう経路を塞ぎ、全候補（MAIN / OLD / TEMP）を確実に保護（`SafeUploadCore_MainBecomesNonNotFoundAfterStagingToOld` の `Unknown` ケースおよび強化版 `AR3_TestC` に対応）。
+- Auto-Recovery 3.0・高 DPI ポップアップレイアウト修正・ジャーナル Schema 13・保全マニフェスト Schema 3 は維持。
+
 ## [2.6.7] - 2026-12-25
 
 ### バックグラウンド接続復旧と通常アップロード間のジャーナル排他競合を修正（Core 926 件全合格対応）
