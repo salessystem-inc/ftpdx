@@ -1,3 +1,9 @@
+## [2.6.6] - 2026-12-25
+
+### テストパッチ適用箇所修正（`CoreSafetyAndRecoveryTests.cs` の CS0103 解消）
+- **`tests/FTPDX.Core.Tests/CoreSafetyAndRecoveryTests.cs`**: v2.6.5 で同一文脈パターンにより誤って L2651（`SafeUploadCore_RollbackOutcomeUnknown_...`）へ置換適用されていた Auto-Recovery 3.0 検証ブロックを元へ戻し、本来の対象である L5442（`SafeUploadCore_MainBecomesNonNotFoundAfterStagingToOld_...`）のみへ正確に適用して `CS0103` を解消。
+- `FTPDX.Core`・Auto-Recovery 3.0・高 DPI ポップアップレイアウト修正・ジャーナル Schema 13・保全マニフェスト Schema 3 は維持。
+
 ## [2.6.5] - 2026-12-25
 
 ### 減速後安定化カウンタ適用修正・Auto-Recovery 3.0 テスト期待値整合（Core 926 件全合格対応）

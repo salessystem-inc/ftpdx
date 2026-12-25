@@ -1,3 +1,9 @@
+## [2.6.6] - 2026-12-25
+
+### Test Patch Location Fix (CS0103 in `CoreSafetyAndRecoveryTests.cs`)
+- **`tests/FTPDX.Core.Tests/CoreSafetyAndRecoveryTests.cs`**: Reverted the accidental patch on line 2651 (`SafeUploadCore_RollbackOutcomeUnknown_...`) and applied the Auto-Recovery 3.0 `Standard` vs `Strict` `Unknown` assertion solely to line 5442 (`SafeUploadCore_MainBecomesNonNotFoundAfterStagingToOld_...`), resolving `CS0103`.
+- `FTPDX.Core`, Auto-Recovery 3.0, High-DPI popup layout fixes, Journal Schema 13, and Manifest Schema 3 remain unchanged.
+
 ## [2.6.5] - 2026-12-25
 
 ### Post-Throttle Stabilization Fix & Auto-Recovery 3.0 Test Parity (926 Core Tests)
