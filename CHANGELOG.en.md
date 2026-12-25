@@ -1,3 +1,11 @@
+## [2.6.7] - 2026-12-25
+
+### Background Connect Recovery vs. Active Upload Journal Claim Race Fix (926 Core Tests)
+- **`src/FTPDX.Core/FtpTransferEngine.cs`**:
+  - Fixed `ConnectAsync()` launching `StartBackgroundConnectRecoveryTask()` even when all entries had already finished evaluation (leaving only `ManualReviewRequired`), which previously raced 400ms later against active upload workers (`V238_P2_01`, `V2310_P2_06`). Background recovery now runs only when `connectRecSummary.StillPendingCount > 0` (deferred low-priority cleanup or connect-budget overflow on large `>32`-entry backlogs).
+  - Added `StopBackgroundConnectRecoveryAsync()` invoked before `ExecuteJobsAsync()` workers start and during `DisconnectAsync()`, preventing background recovery from ever holding journal claims against active uploads.
+- Auto-Recovery 3.0, High-DPI popup layout fixes, Journal Schema 13, and Manifest Schema 3 remain unchanged.
+
 ## [2.6.6] - 2026-12-25
 
 ### Test Patch Location Fix (CS0103 in `CoreSafetyAndRecoveryTests.cs`)

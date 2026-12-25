@@ -1,3 +1,12 @@
+## [2.6.7] - 2026-12-25
+
+### バックグラウンド接続復旧と通常アップロード間のジャーナル排他競合を修正（Core 926 件全合格対応）
+- **`src/FTPDX.Core/FtpTransferEngine.cs`**:
+  - `ConnectAsync()`: 接続時検証で既に全候補を評価済み（`ManualReviewRequired` のみ残存）の場合に不要な `StartBackgroundConnectRecoveryTask()` が 400ms 後に再起動し、直後に開始されたアップロードワーカーとジャーナル claim を奪い合っていた競合を解消（実際に繰越または予算超過で `StillPendingCount > 0` が生じた場合のみバックグラウンド復旧を起動）。
+  - `StopBackgroundConnectRecoveryAsync()` を新設し、`ExecuteJobsAsync()` の転送開始前および `DisconnectAsync()` 時に進行中のバックグラウンド接続復旧を確実に停止・待機してジャーナル claim 競合を構造的に根絶。
+  - 通常件数（32 件以下）の接続時復旧は 25 秒上限で全件即時完了し、大量保留（32 件超、例: 95 件）では 6 秒上限＋低優先清掃の後回しで即座に操作を開放するよう調整。
+- Auto-Recovery 3.0・高 DPI ポップアップレイアウト修正・ジャーナル Schema 13・保全マニフェスト Schema 3 は維持。
+
 ## [2.6.6] - 2026-12-25
 
 ### テストパッチ適用箇所修正（`CoreSafetyAndRecoveryTests.cs` の CS0103 解消）

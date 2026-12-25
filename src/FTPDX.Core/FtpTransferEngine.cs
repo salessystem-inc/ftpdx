@@ -7580,11 +7580,22 @@ public class FtpTransferEngine : IAsyncDisposable
         }
         else
         {
-            // v2.6.0 (Auto-Recovery 3.0 / §6):
-            // ・少件数 (<=8件) は接続時に即時完了（既存即時復旧互換を維持）。
-            // ・大量の過去保留 (例: 95件) がある Standard モードでは、MAIN 不在疑いの緊急候補を優先した
-            //   短時間パス (最大5秒) 後に即座に通常操作を開放し、残余候補および清掃項目はバックグラウンドで安全処理する。
-            int connectBudgetMs = AutoRecoveryMode == AutoRecoveryMode.Standard ? 5000 : 15000;
+            // v2.6.7 (Auto-Recovery 3.0 / §6):
+            // ・通常件数 (<=32件) は接続時に全件検証を完了し、既存即時復旧との互換性を維持する。
+            // ・大量の過去保留 (>32件、例: 95件) がある Standard モードでは、MAIN 不在疑いの緊急候補を優先した
+            //   短時間パス (最大6秒) 後に即座に通常操作を開放し、実際に繰越／タイムアウトした候補のみをバックグラウンドへ委譲する。
+            // ・接続時検証で既に全件評価済み（ManualReviewRequired のみ残存）の場合は不要なバックグラウンド再実行を行わない。
+            int initialDeadCount = 0;
+            try
+            {
+                initialDeadCount = UploadRecoveryJournal.LoadForResourceStrict(BuildResourceKey(info))
+                    .Count(e => !UploadRecoveryJournal.IsActivePreservationTransaction(e) &&
+                                UploadRecoveryJournal.GetOwnerLiveness(e) == OwnerLivenessState.Dead &&
+                                TryToVirtualRemotePath(info, e.RemotePath, out _));
+            }
+            catch { }
+            bool isLargeBacklog = AutoRecoveryMode == AutoRecoveryMode.Standard && initialDeadCount > 32;
+            int connectBudgetMs = isLargeBacklog ? 6000 : 25000;
             var connectRecSummary = await RecoverPendingJournalEntriesAsync(
                 info,
                 _negotiatedProfile,
@@ -7600,30 +7611,41 @@ public class FtpTransferEngine : IAsyncDisposable
                 _recoveryPriorityGate,
                 GetOrCreateSiteCircuitBreaker(BuildSiteKey(info)),
                 PreservedAuxCleanupPolicy,
-                deferLowPriorityWhenLarge: AutoRecoveryMode == AutoRecoveryMode.Standard);
+                deferLowPriorityWhenLarge: isLargeBacklog);
             LastAutoRecoveryDiagnostics = connectRecSummary.Diagnostics;
 
-            if (AutoRecoveryMode == AutoRecoveryMode.Standard && !ct.IsCancellationRequested)
+            if (AutoRecoveryMode == AutoRecoveryMode.Standard &&
+                connectRecSummary.StillPendingCount > 0 &&
+                !ct.IsCancellationRequested)
             {
-                int remainingNow = 0;
-                try
-                {
-                    remainingNow = UploadRecoveryJournal.LoadForResourceStrict(BuildResourceKey(info))
-                        .Count(e => !UploadRecoveryJournal.IsActivePreservationTransaction(e) &&
-                                    UploadRecoveryJournal.GetOwnerLiveness(e) == OwnerLivenessState.Dead &&
-                                    TryToVirtualRemotePath(info, e.RemotePath, out _));
-                }
-                catch { }
-                if (remainingNow > 0)
-                {
-                    StartBackgroundConnectRecoveryTask(info, _negotiatedProfile, _establishedEncryptionMode, _activeSessionId, log, remainingNow);
-                }
+                StartBackgroundConnectRecoveryTask(
+                    info,
+                    _negotiatedProfile,
+                    _establishedEncryptionMode,
+                    _activeSessionId,
+                    log,
+                    connectRecSummary.StillPendingCount);
             }
         }
 
         // 30秒ごとに NOOP を送信して無通信切断を防止（異常時は即再接続を試行）
         _keepAliveCts = new CancellationTokenSource();
         _keepAliveTask = RunKeepAliveLoopAsync(log, _keepAliveCts.Token);
+    }
+
+    private async Task StopBackgroundConnectRecoveryAsync()
+    {
+        var cts = Interlocked.Exchange(ref _backgroundRecoveryCts, null);
+        var task = Interlocked.Exchange(ref _backgroundRecoveryTask, null);
+        if (cts != null)
+        {
+            try { cts.Cancel(); } catch { }
+            try { cts.Dispose(); } catch { }
+        }
+        if (task != null && !task.IsCompleted)
+        {
+            try { await Task.WhenAny(task, Task.Delay(2000)).ConfigureAwait(false); } catch { }
+        }
     }
 
     private void StartBackgroundConnectRecoveryTask(
@@ -12440,10 +12462,11 @@ public class FtpTransferEngine : IAsyncDisposable
                                                     (e.State == UploadJournalState.ManualReviewRequired || IsStrictPendingSkipped(e))) -
                                  rawCandidates.Count(e => e.State == UploadJournalState.ManualReviewRequired || IsStrictPendingSkipped(e));
         var sortedCandidates = AutoRecovery3Classifier.SortCandidatesForRecovery(rawCandidates);
-        var candidates = deferLowPriorityWhenLarge && sortedCandidates.Count > 8
+        var candidates = deferLowPriorityWhenLarge && sortedCandidates.Count > 32
             ? sortedCandidates.Where(e => AutoRecovery3Classifier.ClassifyPriority(e) != AutoRecoveryPriorityTier.LowCleanupOnly).ToList()
             : sortedCandidates;
-        if (deferLowPriorityWhenLarge && sortedCandidates.Count > 8 && candidates.Count == 0)
+        int deferredLowPriorityCount = Math.Max(0, sortedCandidates.Count - candidates.Count);
+        if (deferLowPriorityWhenLarge && sortedCandidates.Count > 32 && candidates.Count == 0)
         {
             return new OnDemandAutoRecoverySummary(0, 0, 0, sortedCandidates.Count, skippedManualCount, metrics.Snapshot());
         }
@@ -12630,7 +12653,7 @@ public class FtpTransferEngine : IAsyncDisposable
             CandidatesFound: candidates.Count,
             AutoResolvedCount: diag.AutoResolvedEntries,
             PriorManualReviewResolvedCount: diag.PriorManualReviewResolvedCount,
-            StillPendingCount: diag.StillPendingEntries,
+            StillPendingCount: diag.StillPendingEntries + deferredLowPriorityCount,
             ManualReviewCount: totalManualRemaining,
             Diagnostics: diag);
     }
@@ -18922,6 +18945,8 @@ public class FtpTransferEngine : IAsyncDisposable
         var connInfoSnapshot = _connInfo ?? throw new InvalidOperationException("サーバーに接続してください。");
         string sessionId = _activeSessionId;
         string siteKey = BuildSiteKey(connInfoSnapshot);
+        // v2.6.7: 通常転送開始前に進行中のバックグラウンド接続復旧を安全停止し、ジャーナル claim 競合を防止する
+        await StopBackgroundConnectRecoveryAsync().ConfigureAwait(false);
 
         var dedupedRawTargets = DeduplicateLocalSelectionTargets(localTargets);
         ValidateUploadGuardAndProtectionOrThrow(planGuard, remoteBaseDir, dedupedRawTargets.Select(t => t.LocalPath), backupConfig, "アップロード");
@@ -31686,9 +31711,7 @@ public class FtpTransferEngine : IAsyncDisposable
 
     public async Task DisconnectAsync()
     {
-        try { _backgroundRecoveryCts?.Cancel(); } catch { }
-        try { _backgroundRecoveryCts?.Dispose(); } catch { }
-        _backgroundRecoveryCts = null;
+        await StopBackgroundConnectRecoveryAsync().ConfigureAwait(false);
         Interlocked.Increment(ref _connectionGeneration);
         if (_connInfo != null) InvalidateAllMetadataCachesForSite(BuildSiteKey(_connInfo));
         else { _smartMetadataCache.ClearAll(); foreach (var bc in _activeBatchMetadataCaches.Keys) bc.ClearAll(); }
