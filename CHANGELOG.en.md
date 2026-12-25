@@ -1,3 +1,14 @@
+## [2.6.10] - 2026-12-25
+
+### Auto-Recovery 3.0 Review Remediation (All 3 P1 + 3 P2 Findings Resolved; Journal Schema 13 & Manifest Schema 3 Preserved)
+- **P1-01 (`StrictSafe` Effective Recovery Mode Enforcement)**: Added `AutoRecovery3Classifier.ResolveEffectiveRecoveryMode()` and `FtpTransferEngine.EffectiveAutoRecoveryMode`, applying `AutoRecoveryMode.Strict` consistently across connect, background, upload, pre-reupload, and on-demand recovery whenever `StrictSafe` is selected (even if global mode is `Standard`), and preserved `StrictSafe` on `StrictConfirm`/`ReadOnly` bookmarks.
+- **P1-02 (`DirectOverwriteFast` Safety Callback Enforcement & Safe Fallback)**: Updated `TryUploadFileDirectOverwriteFastAsync()` to run pre-overwrite confirmation, approved remote version checks, backup re-verification/re-backup, and local backup integrity checks—automatically falling back to full two-stage `ExecuteSafeUploadCoreAsync` whenever safety preconditions cannot be proven—and separated verified vs. unverified post-upload size checks (`DirectOverwriteUnverifiedSizeFiles`).
+- **P1-03 (No Post-Failure SHA-256 Fabrication)**: Preserved complete linear stream SHA-256 in `RemoteStorageClients.cs` (`finally` when EOF reached) and restricted auto-retry identity recording in `ExecuteJobsAsync` strictly to stream-proven SHA-256 (never hashing a potentially mutated live file post-failure; zero extra reads on normal uploads).
+- **P2-01 (Unified Per-Path Background Recovery Coordination)**: Added `AutoRecovery3BackgroundCoordinator` wired into `ExecuteJobsAsync()` (covering normal upload, preview transfer, failed retry, and downloads), letting non-conflicting paths proceed immediately while waiting deterministically (>2s if needed) for active conflicting background claims to release, with strict session isolation on reconnect/disconnect.
+- **P2-02 (Exact Per-Entry Recovery Disposition Accounting)**: Added `AutoRecovery3EntryDisposition` and `AutoRecovery3BatchBreakdown` to count every entry accurately on budget timeout, connect failure, low-priority deferral, other-process lock, transient hold, manual review, and auto-resolution.
+- **P2-03 (Scoped Manual-Retry Approval)**: Updated `ApproveChangedSourcesForManualRetry(items, approvedNotices)` (wired in `MainForm.cs` & `MainWindow.cs`) to refresh only explicitly approved modified files while preserving `SourceIdentity` / `ExpectedSourceIdentity` on all unchanged files.
+- **Regression Suite (`AutoRecovery3Tests.cs`, 8 `[Fact]` tests, +4)**: Added tests covering all 6 fixes, >2s background claim release, 95-entry timeout/connect-failure accounting, 1-of-100 scoped approval, and Schema 13 / Manifest Schema 3 invariants.
+
 ## [2.6.9] - 2026-12-25
 
 ### Fix Parallel xUnit Test Race on Static `JournalDirectoryOverride` (Unified `FtpdxSequentialTests` Collection)

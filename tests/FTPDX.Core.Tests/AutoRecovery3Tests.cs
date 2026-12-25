@@ -224,6 +224,22 @@ public sealed class AutoRecovery3Tests : IDisposable
                                             await writer.WriteLineAsync("226 Done");
                                             break;
                                         }
+                                        case "RETR":
+                                        {
+                                            string lp = ResolveLocal(ResolveRel(arg));
+                                            if (!File.Exists(lp)) { await writer.WriteLineAsync("550 Not found"); break; }
+                                            await writer.WriteLineAsync("150 Opening");
+                                            try
+                                            {
+                                                using var dCli = await dataL!.AcceptTcpClientAsync(cts.Token);
+                                                using var dNs = dCli.GetStream();
+                                                using var fs = new FileStream(lp, FileMode.Open, FileAccess.Read, FileShare.Read);
+                                                await fs.CopyToAsync(dNs, cts.Token);
+                                            }
+                                            finally { try { dataL?.Stop(); dataL = null; } catch { } }
+                                            await writer.WriteLineAsync("226 Complete");
+                                            break;
+                                        }
                                         case "STOR":
                                         {
                                             string lp = ResolveLocal(ResolveRel(arg));
@@ -606,13 +622,13 @@ public sealed class AutoRecovery3Tests : IDisposable
         var rep = mon.BuildFinalReport(5, completedOverride: 10, transferredBytesOverride: 1024 * 1024);
 
         string txt = rep.FormatTextReport();
-        Assert.Contains("Auto-Recovery 3.0 (2.6.9/PlainFtp)", txt);
+        Assert.Contains("Auto-Recovery 3.0 (2.6.10/PlainFtp)", txt);
         Assert.Contains("BgRecovered=12", txt);
         Assert.Contains("421:1", txt);
 
         using var doc = JsonDocument.Parse(rep.ToJson());
         var ar3Json = doc.RootElement.GetProperty("autoRecovery3");
-        Assert.Equal("2.6.9", ar3Json.GetProperty("appVersion").GetString());
+        Assert.Equal("2.6.10", ar3Json.GetProperty("appVersion").GetString());
         Assert.Equal(8, ar3Json.GetProperty("peakActiveTransferWorkers").GetInt32());
         Assert.Equal(1, ar3Json.GetProperty("recoveryExtraConnections").GetInt32());
         Assert.Equal(1, ar3Json.GetProperty("actualConflictStops").GetInt32());
@@ -620,5 +636,403 @@ public sealed class AutoRecovery3Tests : IDisposable
         Assert.Equal(1, ar3Json.GetProperty("priorHoldStops").GetInt32());
         Assert.Equal(3, ar3Json.GetProperty("remainingPendingCandidates").GetInt32());
         Assert.Equal(12, ar3Json.GetProperty("backgroundRecoveredCount").GetInt32());
+    }
+
+    // =========================================================================
+    // v2.6.10 P1-01: StrictSafe bookmark mode enforces AutoRecoveryMode.Strict even
+    //                when global AutoRecoveryMode == Standard, across Connect, Upload,
+    //                Pre-Reupload, and OnDemand recovery (including StrictConfirm bookmarks)!
+    // =========================================================================
+    [Fact]
+    public async Task V2610_P1_01_StrictSafeBookmarkMode_EnforcesStrictRecoveryEvenWhenGlobalIsStandard()
+    {
+        using var jScope = new IsolatedJournalScope(_tempRoot);
+        string srvRoot = Path.Combine(_tempRoot, "v2610_p101_srv");
+        string srcDir = Path.Combine(_tempRoot, "v2610_p101_src");
+        Directory.CreateDirectory(srvRoot);
+        Directory.CreateDirectory(srcDir);
+
+        var bmStrictSafe = new FtpBookmark
+        {
+            Name = "strict-site",
+            Host = "127.0.0.1",
+            Port = 21,
+            User = "u",
+            Encryption = EncryptionOption.PlainFtp,
+            ProtectionLevel = ServerProtectionLevel.StrictConfirm,
+            UploadTransferMode = UploadTransferMode.StrictSafe
+        };
+        var ctxStrict = ServerProtectionHelper.BuildActiveServerContext("s-strict", new FtpConnectionInfo("127.0.0.1", 21, "u", "p", EncryptionOption.PlainFtp), bmStrictSafe);
+        Assert.Equal(UploadTransferMode.StrictSafe, ctxStrict.UploadTransferMode);
+        Assert.Equal(AutoRecoveryMode.Strict, AutoRecovery3Classifier.ResolveEffectiveRecoveryMode(AutoRecoveryMode.Standard, ctxStrict));
+
+        var ctxStd = ctxStrict with { UploadTransferMode = UploadTransferMode.StandardSafe };
+        Assert.Equal(AutoRecoveryMode.Standard, AutoRecovery3Classifier.ResolveEffectiveRecoveryMode(AutoRecoveryMode.Standard, ctxStd));
+        Assert.Equal(AutoRecoveryMode.Strict, AutoRecovery3Classifier.ResolveEffectiveRecoveryMode(AutoRecoveryMode.Strict, ctxStd));
+
+        var (listener, port, loop, cts, _) = StartLoopbackFtpServer(srvRoot, commandDelayMs: 0);
+        try
+        {
+            var conn = new FtpConnectionInfo("127.0.0.1", port, "u", "p", EncryptionOption.PlainFtp);
+            string resKey = FtpTransferEngine.BuildResourceKey(conn);
+            string oldRem = "/._ftpdx_strict_p101.ftpdxold";
+            File.WriteAllBytes(Path.Combine(srvRoot, "._ftpdx_strict_p101.ftpdxold"), Encoding.UTF8.GetBytes("ORIGINAL_512" + new string('A', 500)));
+            var entry = new UploadJournalEntry
+            {
+                Id = "v2610-p101-strict",
+                ResourceKey = resKey,
+                SiteKey = FtpTransferEngine.BuildSiteKey(conn),
+                Host = conn.Host,
+                Port = conn.Port,
+                User = conn.User,
+                RemotePath = "/strict_target.php",
+                OldRemotePath = oldRem,
+                OriginalSize = 512,
+                ExpectedNewSize = 600,
+                State = UploadJournalState.ManualReviewRequired,
+                PriorStateBeforeManualReview = UploadJournalState.OldStagedConfirmed,
+                ManualReviewReasonCode = ManualReviewReasonCode.TransientUnknown,
+                LocalBackupRequirement = LocalBackupRequirement.NotRequired,
+                OwnerInstanceId = "dead-old-proc",
+                OwnerProcessId = 999999,
+                OwnerProcessStartUtcTicks = 1
+            };
+            UploadRecoveryJournal.RegisterNewStrict(entry);
+            UploadRecoveryJournal.UnmarkActiveInProcess(entry.Id);
+
+            await using var engine = new FtpTransferEngine { AutoRecoveryMode = AutoRecoveryMode.Standard };
+            var liveBm = new FtpBookmark
+            {
+                Name = "strict-live",
+                Host = "127.0.0.1",
+                Port = port,
+                User = "u",
+                Encryption = EncryptionOption.PlainFtp,
+                ProtectionLevel = ServerProtectionLevel.Normal,
+                UploadTransferMode = UploadTransferMode.StrictSafe
+            };
+            await engine.ConnectAsync(conn, _ => { }, cts.Token, activeBookmark: liveBm);
+            Assert.Equal(AutoRecoveryMode.Strict, engine.EffectiveAutoRecoveryMode);
+            Assert.Single(engine.GetPendingRecoveryEntries());
+            Assert.True(File.Exists(Path.Combine(srvRoot, "._ftpdx_strict_p101.ftpdxold")));
+            Assert.False(File.Exists(Path.Combine(srvRoot, "strict_target.php")));
+            await engine.DisconnectAsync();
+        }
+        finally
+        {
+            cts.Cancel();
+            try { listener.Stop(); } catch { }
+            try { await Task.WhenAny(loop, Task.Delay(300)); } catch { }
+        }
+    }
+
+    // =========================================================================
+    // v2.6.10 P1-02: DirectOverwriteFast enforces pre-overwrite confirmation for newly
+    //                appeared remote files AND re-backs up third-party updates after backup!
+    // =========================================================================
+    [Fact]
+    public async Task V2610_P1_02_DirectOverwriteFast_EnforcesOverwriteConfirmOnLateFileAndReBacksUpThirdPartyModification()
+    {
+        using var jScope = new IsolatedJournalScope(_tempRoot);
+        string srvRoot = Path.Combine(_tempRoot, "v2610_p102_srv");
+        string srcDir = Path.Combine(_tempRoot, "v2610_p102_src");
+        string bkRoot = Path.Combine(_tempRoot, "v2610_p102_bk");
+        Directory.CreateDirectory(srvRoot);
+        Directory.CreateDirectory(srcDir);
+        Directory.CreateDirectory(bkRoot);
+
+        string lateLocal = Path.Combine(srcDir, "late_appear.php");
+        File.WriteAllText(lateLocal, "LOCAL_NEW_DATA");
+        string lateSrv = Path.Combine(srvRoot, "late_appear.php");
+
+        var (listener, port, loop, cts, _) = StartLoopbackFtpServer(srvRoot, commandDelayMs: 0);
+        try
+        {
+            var conn = new FtpConnectionInfo("127.0.0.1", port, "u", "p", EncryptionOption.PlainFtp);
+            var bmDirect = new FtpBookmark
+            {
+                Name = "direct-p102",
+                Host = "127.0.0.1",
+                Port = port,
+                User = "u",
+                Encryption = EncryptionOption.PlainFtp,
+                ProtectionLevel = ServerProtectionLevel.Normal,
+                UploadTransferMode = UploadTransferMode.DirectOverwriteFast
+            };
+
+            await using var engine = new FtpTransferEngine { EnableAutoCommand2 = true };
+            await engine.ConnectAsync(conn, _ => { }, cts.Token, activeBookmark: bmDirect);
+
+            // Case 1: Late-created remote file triggers ConfirmOverwriteAsync and Skip leaves it untouched
+            File.WriteAllText(lateSrv, "THIRD_PARTY_CREATED_FILE");
+            int confirmPrompts = 0;
+            var skipPolicy = new UploadOverwritePolicy(
+                alwaysOverwrite: false,
+                confirmOverwriteAsync: (_, _) =>
+                {
+                    Interlocked.Increment(ref confirmPrompts);
+                    return Task.FromResult(UploadOverwriteAction.Skip);
+                });
+
+            var resSkip = await engine.UploadPathsAsync(
+                new[] { new LocalSelectionTarget(lateLocal, false) },
+                "/", maxConcurrency: 1, overwritePolicy: skipPolicy,
+                log: _ => { }, onProgress: (_, _, _, _, _) => { }, ct: cts.Token, backupConfig: null, enableAutoTurbo: false);
+
+            Assert.True(confirmPrompts >= 1, "ConfirmOverwriteAsync MUST fire under DirectOverwriteFast!");
+            Assert.Equal(1, resSkip.Skipped);
+            Assert.Equal(0, resSkip.Completed);
+            Assert.Equal("THIRD_PARTY_CREATED_FILE", File.ReadAllText(lateSrv));
+
+            // Case 2: Third party modifies remote after initial backup -> MUST re-backup latest version before overwrite!
+            string bkLocal = Path.Combine(srcDir, "tracked.php");
+            byte[] v1 = Encoding.UTF8.GetBytes("VERSION_1_INIT");
+            byte[] v1Mod = Encoding.UTF8.GetBytes("VERSION_1_MODIFIED_BY_THIRD_PARTY");
+            byte[] v2 = Encoding.UTF8.GetBytes("VERSION_2_UPLOAD");
+            File.WriteAllBytes(Path.Combine(srvRoot, "tracked.php"), v1);
+            File.WriteAllBytes(bkLocal, v2);
+            string v1ModSha = Convert.ToHexString(SHA256.HashData(v1Mod)).ToLowerInvariant();
+            string v2Sha = Convert.ToHexString(SHA256.HashData(v2)).ToLowerInvariant();
+
+            bool mutatedAfterInitialBackup = false;
+            var resBk = await engine.UploadPathsAsync(
+                new[] { new LocalSelectionTarget(bkLocal, false) },
+                "/", maxConcurrency: 1, overwritePolicy: new UploadOverwritePolicy(alwaysOverwrite: true),
+                log: _ => { }, onProgress: (_, _, _, _, _) => { }, ct: cts.Token,
+                backupConfig: new UploadBackupConfig(bkRoot, "p102_site", AbortOnBackupFailure: true),
+                onBackupProgress: (chk, saved, tot, cur) =>
+                {
+                    if (!mutatedAfterInitialBackup && saved >= 1)
+                    {
+                        mutatedAfterInitialBackup = true;
+                        File.WriteAllBytes(Path.Combine(srvRoot, "tracked.php"), v1Mod);
+                    }
+                },
+                enableAutoTurbo: false);
+
+            Assert.Equal(1, resBk.Completed);
+            Assert.Equal(0, resBk.Failed);
+            Assert.Equal(v2Sha, Sha256Hex(Path.Combine(srvRoot, "tracked.php")));
+            var bkFiles = Directory.GetFiles(bkRoot, "tracked*", SearchOption.AllDirectories);
+            Assert.Contains(bkFiles, p => string.Equals(Sha256Hex(p), v1ModSha, StringComparison.OrdinalIgnoreCase));
+
+            await engine.DisconnectAsync();
+        }
+        finally
+        {
+            cts.Cancel();
+            try { listener.Stop(); } catch { }
+            try { await Task.WhenAny(loop, Task.Delay(300)); } catch { }
+        }
+    }
+
+    // =========================================================================
+    // v2.6.10 P1-03 & P2-03:
+    //   - P1-03: Unproved initial failure + same-size/same-timestamp content B mutation -> NOT auto-retried
+    //   - P2-03: Approving 1 modified file out of 100 failed items preserves all 99 unchanged identities!
+    // =========================================================================
+    [Fact]
+    public void V2610_P1_03_And_P2_03_NoPostFailureHashFabrication_AndScopedManualRetryApprovalPreserves99UnchangedItems()
+    {
+        string dir = Path.Combine(_tempRoot, "v2610_p103_p203");
+        Directory.CreateDirectory(dir);
+
+        string fileA = Path.Combine(dir, "mutated_same_ts.php");
+        File.WriteAllText(fileA, "CONTENT_AAAA");
+        var origMtime = File.GetLastWriteTimeUtc(fileA);
+        var origCtime = File.GetCreationTimeUtc(fileA);
+        File.WriteAllText(fileA, "CONTENT_BBBB");
+        File.SetLastWriteTimeUtc(fileA, origMtime);
+        File.SetCreationTimeUtc(fileA, origCtime);
+
+        var unprovedFailure = new FailedTransferItem(
+            new TransferJob("/mutated_same_ts.php", fileA, 12, IsUpload: true),
+            "Mid-stream socket drop before EOF",
+            DateTime.Now,
+            FailureKind: TransferFailureKind.TransientRetryable,
+            SourceIdentity: null);
+
+        var (retryable, nonRetryable) = FtpTransferEngine.PartitionSafeOneTimeAutoRetryUploadFailures(
+            new TransferResult(0, 0, 1, false, false, new List<FailedTransferItem> { unprovedFailure }));
+        Assert.Empty(retryable);
+        Assert.Single(nonRetryable);
+
+        var items100 = new List<FailedTransferItem>(100);
+        for (int i = 0; i < 100; i++)
+        {
+            string p = Path.Combine(dir, $"item_{i:D3}.txt");
+            File.WriteAllText(p, $"ORIG_BODY_{i:D3}");
+            var id = FtpTransferEngine.TryCaptureUploadSourceIdentity(p, computeSha256: true)!;
+            items100.Add(new FailedTransferItem(
+                new TransferJob($"/site/item_{i:D3}.txt", p, id.Size, IsUpload: true, ExpectedSourceIdentity: id),
+                "Transient failure", DateTime.Now,
+                FailureKind: TransferFailureKind.TransientRetryable,
+                SourceIdentity: id));
+        }
+
+        string changedPath = items100[42].Job.LocalPath;
+        File.WriteAllText(changedPath, "MODIFIED_BY_USER_ITEM_042_LONGER");
+
+        var notices = FtpTransferEngine.DetectChangedUploadSourcesForManualRetry(items100);
+        Assert.Single(notices);
+        Assert.Equal("/site/item_042.txt", notices[0].Item.Job.RemotePath);
+
+        var approvedList = FtpTransferEngine.ApproveChangedSourcesForManualRetry(items100, notices);
+        Assert.Equal(100, approvedList.Count);
+        Assert.Null(approvedList[42].SourceIdentity);
+        Assert.Null(approvedList[42].Job.ExpectedSourceIdentity);
+        Assert.Equal(new FileInfo(changedPath).Length, approvedList[42].Job.Size);
+        for (int i = 0; i < 100; i++)
+        {
+            if (i == 42) continue;
+            Assert.NotNull(approvedList[i].SourceIdentity);
+            Assert.NotNull(approvedList[i].Job.ExpectedSourceIdentity);
+            Assert.Equal(items100[i].SourceIdentity!.Sha256, approvedList[i].Job.ExpectedSourceIdentity!.Sha256);
+        }
+    }
+
+    // =========================================================================
+    // v2.6.10 P2-01 & P2-02:
+    //   - P2-01: Per-path background coordinator waits >2s for conflicting path claim release,
+    //            lets non-conflicting paths proceed immediately, covers preview/retry via ExecuteJobsAsync
+    //   - P2-02: 95 entries hitting connect failure or budget timeout report EXACT unprocessed counts
+    //   - Schema 13 & Manifest Schema 3 compatibility invariants verified!
+    // =========================================================================
+    [Fact]
+    public async Task V2610_P2_01_02_BackgroundCoordinatorPerPathExclusion_Exact95PendingAccounting_ConnectFailureAccounting_AndSchemaCompat()
+    {
+        var coord = new AutoRecovery3BackgroundCoordinator();
+        var claimOnA = coord.BeginBackgroundPathClaim("/site/a.php");
+
+        var swNonConflict = System.Diagnostics.Stopwatch.StartNew();
+        await coord.WaitForConflictingBackgroundClaimsReleasedAsync(new[] { "/site/b.php" }, CancellationToken.None);
+        swNonConflict.Stop();
+        Assert.True(swNonConflict.ElapsedMilliseconds < 500, "Non-conflicting path must NOT wait for /site/a.php!");
+
+        bool releasedA = false;
+        _ = Task.Run(async () =>
+        {
+            await Task.Delay(2200);
+            releasedA = true;
+            claimOnA.Dispose();
+        });
+        await coord.WaitForConflictingBackgroundClaimsReleasedAsync(new[] { "/site/a.php" }, CancellationToken.None);
+        Assert.True(releasedA, "Conflicting transfer MUST wait until background claim on /site/a.php actually releases (>2s)!");
+
+        using (coord.RegisterActiveTransferBatch(new[] { "/site/preview_target.php", "/site/retry_target.php" }))
+        {
+            Assert.True(coord.IsPathProtectedByActiveTransfer("/site/preview_target.php"));
+            Assert.True(coord.IsPathProtectedByActiveTransfer("/site/retry_target.php"));
+            Assert.False(coord.IsPathProtectedByActiveTransfer("/site/other.php"));
+        }
+        Assert.False(coord.IsPathProtectedByActiveTransfer("/site/preview_target.php"));
+
+        using var jScope = new IsolatedJournalScope(_tempRoot);
+        var tempListener = new TcpListener(IPAddress.Loopback, 0);
+        tempListener.Start();
+        int closedPort = ((IPEndPoint)tempListener.LocalEndpoint).Port;
+        tempListener.Stop();
+
+        var deadConn = new FtpConnectionInfo("127.0.0.1", closedPort, "u", "p", EncryptionOption.PlainFtp);
+        string deadResKey = FtpTransferEngine.BuildResourceKey(deadConn);
+        string deadSiteKey = FtpTransferEngine.BuildSiteKey(deadConn);
+
+        for (int i = 0; i < 95; i++)
+        {
+            var e = new UploadJournalEntry
+            {
+                Id = $"v2610-p202-{i:D2}",
+                ResourceKey = deadResKey,
+                SiteKey = deadSiteKey,
+                Host = deadConn.Host,
+                Port = deadConn.Port,
+                User = deadConn.User,
+                RemotePath = $"/site/f_{i:D2}.php",
+                OldRemotePath = $"/site/._ftpdx_{i:D2}.ftpdxold",
+                OriginalSize = 100,
+                ExpectedNewSize = 120,
+                State = i < 40 ? UploadJournalState.OldStagedConfirmed : UploadJournalState.OldCleanupPending,
+                OwnerInstanceId = "dead-prev",
+                OwnerProcessId = 999999,
+                OwnerProcessStartUtcTicks = 1
+            };
+            UploadRecoveryJournal.RegisterNewStrict(e);
+            UploadRecoveryJournal.UnmarkActiveInProcess(e.Id);
+        }
+
+        var connFailSummary = await FtpTransferEngine.RecoverPendingJournalEntriesAsync(
+            deadConn, cachedProfile: null, lockedEnc: null, activeSessionId: "sess-p202",
+            log: _ => { }, ct: CancellationToken.None,
+            options: new AutoRecovery2Options(Mode: AutoRecoveryMode.Standard, TotalRecoveryTimeoutMs: 4000),
+            priorityGate: null, circuitBreaker: null,
+            deferLowPriorityWhenLarge: true);
+
+        Assert.NotNull(connFailSummary.Breakdown);
+        Assert.Equal(95, connFailSummary.CandidatesFound);
+        Assert.Equal(55, connFailSummary.Breakdown!.DeferredLowPriorityCount);
+        Assert.Equal(40, connFailSummary.Breakdown.ConnectFailedUnprocessedCount);
+        Assert.Equal(95, connFailSummary.StillPendingCount);
+
+        string slowSrvRoot = Path.Combine(_tempRoot, "v2610_p202_slow");
+        Directory.CreateDirectory(Path.Combine(slowSrvRoot, "site"));
+        var (slowListener, slowPort, slowLoop, slowCts, _) = StartLoopbackFtpServer(slowSrvRoot, commandDelayMs: 60);
+        try
+        {
+            var slowConn = new FtpConnectionInfo("127.0.0.1", slowPort, "u", "p", EncryptionOption.PlainFtp);
+            string slowResKey = FtpTransferEngine.BuildResourceKey(slowConn);
+            string slowSiteKey = FtpTransferEngine.BuildSiteKey(slowConn);
+            for (int i = 0; i < 95; i++)
+            {
+                var e = new UploadJournalEntry
+                {
+                    Id = $"v2610-slow-{i:D2}",
+                    ResourceKey = slowResKey,
+                    SiteKey = slowSiteKey,
+                    Host = slowConn.Host,
+                    Port = slowConn.Port,
+                    User = slowConn.User,
+                    RemotePath = $"/site/s_{i:D2}.php",
+                    OldRemotePath = $"/site/._ftpdx_s_{i:D2}.ftpdxold",
+                    OriginalSize = 100,
+                    ExpectedNewSize = 120,
+                    State = i < 40 ? UploadJournalState.OldStagedConfirmed : UploadJournalState.OldCleanupPending,
+                    OwnerInstanceId = "dead-prev-slow",
+                    OwnerProcessId = 999999,
+                    OwnerProcessStartUtcTicks = 1
+                };
+                UploadRecoveryJournal.RegisterNewStrict(e);
+                UploadRecoveryJournal.UnmarkActiveInProcess(e.Id);
+            }
+
+            var timeoutSummary = await FtpTransferEngine.RecoverPendingJournalEntriesAsync(
+                slowConn, cachedProfile: null, lockedEnc: null, activeSessionId: "sess-p202-slow",
+                log: _ => { }, ct: slowCts.Token,
+                options: new AutoRecovery2Options(Mode: AutoRecoveryMode.Standard, TotalRecoveryTimeoutMs: 2000),
+                priorityGate: null, circuitBreaker: null,
+                deferLowPriorityWhenLarge: true);
+
+            Assert.NotNull(timeoutSummary.Breakdown);
+            Assert.Equal(95, timeoutSummary.CandidatesFound);
+            Assert.Equal(55, timeoutSummary.Breakdown!.DeferredLowPriorityCount);
+            Assert.True(timeoutSummary.Breakdown.TimedOutUnprocessedCount > 1,
+                $"Expected multiple timed-out entries (not collapsed to 1), got {timeoutSummary.Breakdown.TimedOutUnprocessedCount}");
+            Assert.Equal(
+                timeoutSummary.Breakdown.AutoResolvedCount +
+                timeoutSummary.Breakdown.ManualReviewCount +
+                timeoutSummary.Breakdown.TransientReverifyPendingCount +
+                timeoutSummary.Breakdown.TimedOutUnprocessedCount +
+                timeoutSummary.Breakdown.DeferredLowPriorityCount +
+                timeoutSummary.Breakdown.ConnectFailedUnprocessedCount,
+                95);
+        }
+        finally
+        {
+            slowCts.Cancel();
+            try { slowListener.Stop(); } catch { }
+            try { await Task.WhenAny(slowLoop, Task.Delay(300)); } catch { }
+        }
+
+        Assert.Equal(13, UploadRecoveryJournal.CurrentSchemaVersion);
+        Assert.Equal(3, RecoveryPreservationManifest.CurrentManifestSchemaVersion);
     }
 }

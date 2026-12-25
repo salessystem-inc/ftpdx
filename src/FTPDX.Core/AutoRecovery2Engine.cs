@@ -946,7 +946,8 @@ public sealed record OnDemandAutoRecoverySummary(
     int PriorManualReviewResolvedCount,
     int StillPendingCount,
     int ManualReviewCount,
-    AutoRecovery2Diagnostics Diagnostics);
+    AutoRecovery2Diagnostics Diagnostics,
+    AutoRecovery3BatchBreakdown? Breakdown = null);
 
 /// <summary>
 /// v2.3.8 (P2-01): 全候補保全型の再アップロード実行結果種別。

@@ -1,3 +1,14 @@
+## [2.6.10] - 2026-12-25
+
+### Auto-Recovery 3.0 徹底レビュー全 6 件（P1×3・P2×3）修正・3 転送モード完全分離・回帰テスト拡充（Schema 13 / マニフェスト Schema 3 維持）
+- **P1-01（`StrictSafe` 厳格安全転送モードの実効復旧モード一元反映）**: `AutoRecovery3Classifier.ResolveEffectiveRecoveryMode()` および `FtpTransferEngine.EffectiveAutoRecoveryMode` を新設。グローバル設定が `Standard` であっても、ブックマークで `StrictSafe` が選択されていれば接続時復旧・バックグラウンド復旧・通常アップロード・再アップロード前検証・手動一括復旧の全経路で `AutoRecoveryMode.Strict` を一貫適用（`StrictConfirm` / `ReadOnly` ブックマークでも `StrictSafe` 設定を保持するよう `ServerProtectionPolicy`・Windows/Avalonia サイト保護設定を修正）。
+- **P1-02（`DirectOverwriteFast` 直接上書き高速モードにおける既存安全設定の完全遵守）**: `TryUploadFileDirectOverwriteFastAsync()` で、直前の既存ファイル出現に対する上書き承認（`beforeCommitSwapAsync`）、承認済みバージョン照合（`verifyApprovedExistingVersionStillMatchesAsync`）、バックアップ再照合＆再取得（`ensureBackupMatchesSizeBeforeStagingAsync`）、ローカルバックアップ完全性確認（`verifyLocalBackupStillIntactBeforeSwap`）を実行し、安全前提を確認できない場合は通常の二段階安全切替（`ExecuteSafeUploadCoreAsync`）へ自動フォールバック。転送後サイズ確認も検証済み成功と未確認成功（`DirectOverwriteUnverifiedSizeFiles`）へ明確分離。
+- **P1-03（初回転送失敗後のローカル変更による誤自動再送の根絶）**: `RemoteStorageClients.cs`（FTP/SFTP/WebDAV）の `HashingReadStream` 完了時ハッシュを応答待ち切断時も保持し、`ExecuteJobsAsync` 失敗時は初回試行のストリーム送信で実際に確定できた SHA-256（または既存の `ExpectedSourceIdentity.Sha256`）のみを信頼。失敗後のローカルファイルから後付けで SHA-256 を再計算・捏造せず、初回の完全内容を証明できない場合は自動リトライ対象外（手動確認）へ移行（通常成功転送の追加ディスク読み込み 0 件を維持）。
+- **P2-01（バックグラウンド復旧と全転送経路のパス単位排他制御・セッション分離）**: `AutoRecovery3BackgroundCoordinator` を新設し、共通エンジン入口 `ExecuteJobsAsync()` で通常アップロード・プレビュー転送（`ExecutePreparedJobsAsync`）・失敗ファイル再送（`RetryFailedItemsAsync`）・ダウンロードの全経路を保護。競合しない別パスの転送は待たずに高速実行しつつ、同一パスのバックグラウンド claim に対しては 2 秒で打ち切らず解放完了まで待機。切断・別サーバー接続時のセッション分離も強化。
+- **P2-02（大量復旧保留のエントリ単位正確集計）**: `AutoRecovery3EntryDisposition` および `AutoRecovery3BatchBreakdown` を導入し、時間切れ・接続確立失敗・後回し低優先・他プロセス処理中・一時保留・手動確認待ち・自動解決の全件をエントリ単位で正確に集計（時間切れ時に残余 75 件が 1 件へ潰れたり、接続失敗時に `StillPendingCount == 0` となる不具合を解消）。
+- **P2-03（手動リトライ変更承認のスコープ限定）**: `ApproveChangedSourcesForManualRetry(items, approvedNotices)` で、利用者が明示承認した変更対象ファイルのみ同一性情報を更新し、未変更・承認対象外ファイルの `SourceIdentity` / `ExpectedSourceIdentity` は一切解除せず維持（`MainForm.cs`・`MainWindow.cs` 双方へ反映）。
+- **回帰テスト拡充（`tests/FTPDX.Core.Tests/AutoRecovery3Tests.cs`・計 8 `[Fact]`、v2.6.9 比 +4 件）**: `StrictSafe` 実効適用、直接上書きの遅発ファイル確認＆第三者更新再バックアップ、初回未証明失敗時の同サイズ同日時改竄拒否＆100 件中 1 件承認時の残り 99 件保護、バックグラウンド復旧の 2 秒超 claim 解放待機・非競合即時通過・95 件接続失敗/時間切れ正確集計・Schema 13 / マニフェスト Schema 3 互換を検証。
+
 ## [2.6.9] - 2026-12-25
 
 ### テスト並列実行時のプロセス共通ジャーナル上書き競合を解消（全 5 Core テストクラスの xUnit コレクション統一）

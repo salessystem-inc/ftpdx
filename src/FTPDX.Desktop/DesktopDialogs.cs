@@ -1865,8 +1865,8 @@ internal static class DesktopDialogs
         void SyncDirectMode()
         {
             bool allowDirect = cmbProtect.SelectedIndex == 0;
-            if (!allowDirect && cmbUploadMode.SelectedIndex == 2) cmbUploadMode.SelectedIndex = 0;
-            cmbUploadMode.IsEnabled = allowDirect;
+            if (!allowDirect && cmbUploadMode.SelectedIndex == 2) cmbUploadMode.SelectedIndex = 1;
+            cmbUploadMode.IsEnabled = true;
             lblDirectWarn.IsVisible = allowDirect && cmbUploadMode.SelectedIndex == 2;
         }
         cmbProtect.SelectionChanged += (_, _) => SyncDirectMode();
@@ -1949,7 +1949,9 @@ internal static class DesktopDialogs
                 RemoteWorkspaceRoot: string.IsNullOrWhiteSpace(enteredRemoteWsRoot) ? "" : FtpTransferEngine.NormalizeRemotePath(enteredRemoteWsRoot),
                 FilenameCaseSensitivity: isAmazonS3 ? FilenameCaseSensitivityMode.CaseSensitive : (FilenameCaseSensitivityMode)Math.Clamp(cmbCaseMode.SelectedIndex, 0, 2),
                 SaveBookmarkImmediately: saveNow,
-                UploadTransferMode: cmbProtect.SelectedIndex == 0 ? (UploadTransferMode)Math.Clamp(cmbUploadMode.SelectedIndex, 0, 2) : UploadTransferMode.StandardSafe);
+                UploadTransferMode: (cmbProtect.SelectedIndex != 0 && cmbUploadMode.SelectedIndex == 2)
+                    ? UploadTransferMode.StandardSafe
+                    : (UploadTransferMode)Math.Clamp(cmbUploadMode.SelectedIndex, 0, 2));
             win.Close();
         }
 

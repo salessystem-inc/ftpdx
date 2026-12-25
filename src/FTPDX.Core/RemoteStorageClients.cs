@@ -2851,13 +2851,27 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
     {
         _lastUploadedStreamSha256 = null;
         using var fs = new FileStream(localPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 65536, useAsync: true);
+        long expectedLen = fs.Length;
         using var hashing = new HashingReadStream(fs);
-        var st = await InnerClient.UploadStream(hashing, remotePath, existsMode, createRemoteDir, progress, ct);
-        if (st == FtpStatus.Success && hashing.IsLinearUnbroken)
+        try
         {
-            _lastUploadedStreamSha256 = hashing.TryFinalizeSha256Hex();
+            var st = await InnerClient.UploadStream(hashing, remotePath, existsMode, createRemoteDir, progress, ct);
+            if (st == FtpStatus.Success && hashing.IsLinearUnbroken)
+            {
+                _lastUploadedStreamSha256 = hashing.TryFinalizeSha256Hex();
+            }
+            return st;
         }
-        return st;
+        finally
+        {
+            if (_lastUploadedStreamSha256 == null &&
+                hashing.IsLinearUnbroken &&
+                hashing.HashedBytes == expectedLen &&
+                fs.Position == expectedLen)
+            {
+                _lastUploadedStreamSha256 = hashing.TryFinalizeSha256Hex();
+            }
+        }
     }
 
     public async Task<FtpStatus> UploadFileAsync(string localPath, string remotePath, bool createRemoteDir, IProgress<FtpProgress>? progress, CancellationToken ct)
@@ -4024,21 +4038,34 @@ internal sealed class SftpRemoteStorageClient : IRemoteStorageClient
         long totalBytes = new FileInfo(localPath).Length;
         using var localStream = new FileStream(localPath, FileMode.Open, FileAccess.Read, FileShare.Read, 65536, useAsync: true);
         using var hashing = new HashingReadStream(localStream);
-        using var remoteStream = await c.OpenAsync(exact, FileMode.Create, FileAccess.Write, ct);
-
-        byte[] buffer = new byte[65536];
-        long sent = 0;
-        int read;
-        while ((read = await hashing.ReadAsync(buffer.AsMemory(0, buffer.Length), ct)) > 0)
+        try
         {
-            await remoteStream.WriteAsync(buffer.AsMemory(0, read), ct);
-            sent += read;
-            double pct = totalBytes > 0 ? Math.Min(100.0, sent * 100.0 / totalBytes) : 100.0;
-            progress?.Report(new FtpProgress(pct, sent, 0, TimeSpan.Zero, localPath, exact, null));
+            using var remoteStream = await c.OpenAsync(exact, FileMode.Create, FileAccess.Write, ct);
+
+            byte[] buffer = new byte[65536];
+            long sent = 0;
+            int read;
+            while ((read = await hashing.ReadAsync(buffer.AsMemory(0, buffer.Length), ct)) > 0)
+            {
+                await remoteStream.WriteAsync(buffer.AsMemory(0, read), ct);
+                sent += read;
+                double pct = totalBytes > 0 ? Math.Min(100.0, sent * 100.0 / totalBytes) : 100.0;
+                progress?.Report(new FtpProgress(pct, sent, 0, TimeSpan.Zero, localPath, exact, null));
+            }
+            await remoteStream.FlushAsync(ct);
+            _lastUploadedStreamSha256 = hashing.TryFinalizeSha256Hex();
+            return FtpStatus.Success;
         }
-        await remoteStream.FlushAsync(ct);
-        _lastUploadedStreamSha256 = hashing.TryFinalizeSha256Hex();
-        return FtpStatus.Success;
+        finally
+        {
+            if (_lastUploadedStreamSha256 == null &&
+                hashing.IsLinearUnbroken &&
+                hashing.HashedBytes == totalBytes &&
+                localStream.Position == totalBytes)
+            {
+                _lastUploadedStreamSha256 = hashing.TryFinalizeSha256Hex();
+            }
+        }
     }
 
     public async Task<FtpStatus> DownloadFileAsync(
@@ -5556,22 +5583,35 @@ internal sealed class WebDavRemoteStorageClient : IRemoteStorageClient
         long totalLen = new FileInfo(localPath).Length;
         using var fs = new FileStream(localPath, FileMode.Open, FileAccess.Read, FileShare.Read, 65536, useAsync: true);
         using var hashing = new HashingReadStream(fs);
-        using var resp = await HttpStreamTransferHelper.SendUploadWithIdleTimeoutAsync(
-            hashing,
-            totalLen,
-            progress,
-            (content, tok) =>
+        try
+        {
+            using var resp = await HttpStreamTransferHelper.SendUploadWithIdleTimeoutAsync(
+                hashing,
+                totalLen,
+                progress,
+                (content, tok) =>
+                {
+                    var req = CreateRequest(HttpMethod.Put, uri);
+                    req.Content = content;
+                    return SendRequestDisposingMessageAsync(http, req, tok);
+                },
+                exact,
+                "WebDAV",
+                ct);
+            ThrowIfAuthOrRejection(resp, exact);
+            _lastUploadedStreamSha256 = hashing.TryFinalizeSha256Hex();
+            return FtpStatus.Success;
+        }
+        finally
+        {
+            if (_lastUploadedStreamSha256 == null &&
+                hashing.IsLinearUnbroken &&
+                hashing.HashedBytes == totalLen &&
+                fs.Position == totalLen)
             {
-                var req = CreateRequest(HttpMethod.Put, uri);
-                req.Content = content;
-                return SendRequestDisposingMessageAsync(http, req, tok);
-            },
-            exact,
-            "WebDAV",
-            ct);
-        ThrowIfAuthOrRejection(resp, exact);
-        _lastUploadedStreamSha256 = hashing.TryFinalizeSha256Hex();
-        return FtpStatus.Success;
+                _lastUploadedStreamSha256 = hashing.TryFinalizeSha256Hex();
+            }
+        }
     }
 
     public Task<FtpStatus> DownloadFileAsync(

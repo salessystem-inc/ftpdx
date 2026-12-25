@@ -490,8 +490,10 @@ public static class ServerProtectionHelper
             S3Bucket: connInfo.S3Bucket ?? "",
             WebDavBasePath: connInfo.WebDavBasePath ?? "/",
             FilenameCaseSensitivity: filenameCaseMode,
-            UploadTransferMode: bookmark != null && Enum.IsDefined(typeof(UploadTransferMode), bookmark.UploadTransferMode) && protect == ServerProtectionLevel.Normal
-                ? bookmark.UploadTransferMode
+            UploadTransferMode: bookmark != null && Enum.IsDefined(typeof(UploadTransferMode), bookmark.UploadTransferMode)
+                ? (bookmark.UploadTransferMode == UploadTransferMode.DirectOverwriteFast && protect != ServerProtectionLevel.Normal
+                    ? UploadTransferMode.StandardSafe
+                    : bookmark.UploadTransferMode)
                 : UploadTransferMode.StandardSafe);
     }
 

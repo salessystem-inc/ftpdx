@@ -7,7 +7,7 @@ using System.Threading;
 namespace FTPDX;
 
 /// <summary>
-/// v2.6.9 (§10): ブックマーク単位で設定可能なアップロード転送方式。
+/// v2.6.10 (§10): ブックマーク単位で設定可能なアップロード転送方式。
 /// ・StandardSafe (既定): 安全な二段階切替＋Auto-Recovery 3.0 による高速自動復帰。
 /// ・StrictSafe: 厳格な変更管理・承認・詳細検証を優先。
 /// ・DirectOverwriteFast (任意・既定 OFF): TEMP/OLD 二段階退避を省略して直接上書き転送する速度優先モード。
@@ -21,7 +21,7 @@ public enum UploadTransferMode
 }
 
 /// <summary>
-/// v2.6.9 (§6): 接続時および再アップロード時の復旧候補優先度。
+/// v2.6.10 (§6): 接続時および再アップロード時の復旧候補優先度。
 /// </summary>
 public enum AutoRecoveryPriorityTier
 {
@@ -46,7 +46,7 @@ public sealed record AutoRecovery3BackgroundProgress(
     bool IsCompleted);
 
 /// <summary>
-/// v2.6.9 (§11): 実機障害の原因切り分け（サーバー・通信経路・接続管理・内部タイムアウト・復旧競合）に必要な構造化診断スナップショット。
+/// v2.6.10 (§11): 実機障害の原因切り分け（サーバー・通信経路・接続管理・内部タイムアウト・復旧競合）に必要な構造化診断スナップショット。
 /// </summary>
 public sealed record AutoRecovery3DiagnosticsSnapshot(
     string AppVersion,
@@ -65,7 +65,8 @@ public sealed record AutoRecovery3DiagnosticsSnapshot(
     int PriorHoldStops,
     int RemainingPendingCandidates,
     int DirectOverwriteFiles,
-    int BackgroundRecoveredCount)
+    int BackgroundRecoveredCount,
+    int DirectOverwriteUnverifiedSizeFiles = 0)
 {
     public bool HasAnyActivity =>
         RecoveryExtraConnections > 0 ||
@@ -76,6 +77,7 @@ public sealed record AutoRecovery3DiagnosticsSnapshot(
         PriorHoldStops > 0 ||
         RemainingPendingCandidates > 0 ||
         DirectOverwriteFiles > 0 ||
+        DirectOverwriteUnverifiedSizeFiles > 0 ||
         BackgroundRecoveredCount > 0 ||
         ObservedFtpReplyCodes.Count > 0 ||
         ExceptionTypes.Count > 0;
@@ -91,7 +93,9 @@ public sealed record AutoRecovery3DiagnosticsSnapshot(
         string stages = FailureStages.Count > 0
             ? string.Join(",", FailureStages.OrderByDescending(kv => kv.Value).Take(4).Select(kv => $"{kv.Key}:{kv.Value}"))
             : "none";
-        string directNote = DirectOverwriteFiles > 0 ? $" / DirectOverwrite={DirectOverwriteFiles:N0}" : "";
+        string directNote = (DirectOverwriteFiles > 0 || DirectOverwriteUnverifiedSizeFiles > 0)
+            ? $" / DirectOverwrite={DirectOverwriteFiles:N0}(unverifiedSz={DirectOverwriteUnverifiedSizeFiles:N0})"
+            : "";
         string bgNote = BackgroundRecoveredCount > 0 ? $" / BgRecovered={BackgroundRecoveredCount:N0}" : "";
         return $"Auto-Recovery 3.0 ({AppVersion}/{Protocol})：再開={ResumedTransfersAfterRecovery:N0} / 実競合停止={ActualConflictStops:N0} / 一時停止={TransientStops:N0} / 過去保留停止={PriorHoldStops:N0} / 未処理候補={RemainingPendingCandidates:N0} / 復旧追加接続={RecoveryExtraConnections:N0} (最大転送並列={PeakActiveTransferWorkers}) / 確認コマンド={TotalVerificationProbeCommands:N0} ({TotalVerificationSeconds:0.00}s) / 復旧待機={TotalRecoveryWaitSeconds:0.00}s{directNote}{bgNote} / FTP応答=[{codes}] / 例外=[{exTypes}] / 工程=[{stages}]";
     }
@@ -114,16 +118,17 @@ public sealed record AutoRecovery3DiagnosticsSnapshot(
         priorHoldStops = PriorHoldStops,
         remainingPendingCandidates = RemainingPendingCandidates,
         directOverwriteFiles = DirectOverwriteFiles,
+        directOverwriteUnverifiedSizeFiles = DirectOverwriteUnverifiedSizeFiles,
         backgroundRecoveredCount = BackgroundRecoveredCount
     };
 }
 
 /// <summary>
-/// v2.6.9 (§11): スレッドセーフな Auto-Recovery 3.0 セッション診断コレクタ。
+/// v2.6.10 (§11): スレッドセーフな Auto-Recovery 3.0 セッション診断コレクタ。
 /// </summary>
 public sealed class AutoRecovery3SessionDiagnostics
 {
-    public const string CurrentAppVersion = "2.6.9";
+    public const string CurrentAppVersion = "2.6.10";
 
     private readonly string _protocol;
     private readonly ConcurrentDictionary<string, int> _ftpReplyCodes = new(StringComparer.Ordinal);
@@ -140,6 +145,7 @@ public sealed class AutoRecovery3SessionDiagnostics
     private int _priorHoldStops;
     private int _remainingPendingCandidates;
     private int _directOverwriteFiles;
+    private int _directOverwriteUnverifiedSizeFiles;
     private int _backgroundRecoveredCount;
 
     public AutoRecovery3SessionDiagnostics(string protocol = "Unknown")
@@ -185,6 +191,7 @@ public sealed class AutoRecovery3SessionDiagnostics
     }
     public void SetRemainingPendingCandidates(int count) => Volatile.Write(ref _remainingPendingCandidates, Math.Max(0, count));
     public void RecordDirectOverwriteCompleted() => Interlocked.Increment(ref _directOverwriteFiles);
+    public void RecordDirectOverwriteUnverifiedSize() => Interlocked.Increment(ref _directOverwriteUnverifiedSizeFiles);
     public void RecordBackgroundRecovered(int count = 1)
     {
         if (count > 0) Interlocked.Add(ref _backgroundRecoveredCount, count);
@@ -222,11 +229,12 @@ public sealed class AutoRecovery3SessionDiagnostics
         PriorHoldStops: Volatile.Read(ref _priorHoldStops),
         RemainingPendingCandidates: Volatile.Read(ref _remainingPendingCandidates),
         DirectOverwriteFiles: Volatile.Read(ref _directOverwriteFiles),
-        BackgroundRecoveredCount: Volatile.Read(ref _backgroundRecoveredCount));
+        BackgroundRecoveredCount: Volatile.Read(ref _backgroundRecoveredCount),
+        DirectOverwriteUnverifiedSizeFiles: Volatile.Read(ref _directOverwriteUnverifiedSizeFiles));
 }
 
 /// <summary>
-/// v2.6.9 (Auto-Recovery 3.0): 復旧優先度分類・Standard モードの一時障害復元許可判定・
+/// v2.6.10 (Auto-Recovery 3.0): 復旧優先度分類・Standard モードの一時障害復元許可判定・
 /// 任意の直接上書きモード安全ゲートを一元管理する静的ヘルパー。
 /// </summary>
 public static class AutoRecovery3Classifier
@@ -270,7 +278,7 @@ public static class AutoRecovery3Classifier
     }
 
     /// <summary>
-    /// v2.6.9 (§5): Standard モードにおいて、過去の一時通信障害 (TransientUnknown) 由来で
+    /// v2.6.10 (§5): Standard モードにおいて、過去の一時通信障害 (TransientUnknown) 由来で
     /// MAIN=NotFound かつ管理 OLD (.ftpdxold) のみ残存し、サイズ一致・バックアップ不要・期待ハッシュ未記録のため
     /// 従来の厳格ハッシュ必須条件で永久停止していた復旧候補を安全に OLD->MAIN 復元できるか判定する。
     /// ・SizeOrContentMismatch / ThirdPartyConcurrentModification / UnspecifiedLegacy / Strict モード /
@@ -299,7 +307,7 @@ public static class AutoRecovery3Classifier
     }
 
     /// <summary>
-    /// v2.6.9 (§10): 任意の直接上書きモード (DirectOverwriteFast) をこのファイル転送へ適用してよいか厳格判定する。
+    /// v2.6.10 (§10): 任意の直接上書きモード (DirectOverwriteFast) をこのファイル転送へ適用してよいか厳格判定する。
     /// 既定 OFF であり、StrictConfirm・ReadOnly・サーバー退避有効・必須バックアップ不備・未解決復旧ジャーナル存在時は強制ブロックする。
     /// </summary>
     public static AutoRecovery3DirectOverwriteDecision EvaluateDirectOverwriteFast(
@@ -331,5 +339,188 @@ public static class AutoRecovery3Classifier
             return new AutoRecovery3DirectOverwriteDecision(false, "全候補保全トランザクション進行中のため二段階安全切替を維持します");
 
         return new AutoRecovery3DirectOverwriteDecision(true, "");
+    }
+
+    /// <summary>
+    /// v2.6.10 (P1-01): グローバル復旧モードとブックマーク単位の転送モードから実効復旧モードを一元決定する。
+    /// ・グローバルが Strict、またはブックマークが StrictSafe の場合は常に AutoRecoveryMode.Strict を適用する。
+    /// ・StandardSafe / DirectOverwriteFast でグローバルが Standard の場合は AutoRecoveryMode.Standard を維持する。
+    /// </summary>
+    public static AutoRecoveryMode ResolveEffectiveRecoveryMode(
+        AutoRecoveryMode globalMode,
+        ActiveServerContext? serverContext)
+    {
+        if (globalMode == AutoRecoveryMode.Strict) return AutoRecoveryMode.Strict;
+        if (serverContext?.UploadTransferMode == UploadTransferMode.StrictSafe) return AutoRecoveryMode.Strict;
+        return AutoRecoveryMode.Standard;
+    }
+}
+
+/// <summary>
+/// v2.6.10 (P2-02): 復旧バッチにおける各ジャーナルエントリ単位の処理結果分類。
+/// </summary>
+public enum AutoRecovery3EntryDisposition
+{
+    Unprocessed = 0,
+    AutoResolved = 1,
+    ManualReviewRequired = 2,
+    TransientReverifyPending = 3,
+    InProgressOtherProcess = 4,
+    TimedOutUnprocessed = 5,
+    DeferredLowPriority = 6,
+    ConnectFailedUnprocessed = 7
+}
+
+/// <summary>
+/// v2.6.10 (P2-02): 復旧バッチの正確なエントリ単位集計結果。
+/// </summary>
+public sealed record AutoRecovery3BatchBreakdown(
+    int TotalTargetCandidates,
+    int AutoResolvedCount,
+    int ManualReviewCount,
+    int TransientReverifyPendingCount,
+    int InProgressOtherProcessCount,
+    int TimedOutUnprocessedCount,
+    int DeferredLowPriorityCount,
+    int ConnectFailedUnprocessedCount)
+{
+    public int TotalStillPending =>
+        TransientReverifyPendingCount +
+        TimedOutUnprocessedCount +
+        DeferredLowPriorityCount +
+        ConnectFailedUnprocessedCount;
+}
+
+/// <summary>
+/// v2.6.10 (P2-01): バックグラウンド接続復旧とアクティブ転送（通常アップロード・プレビュー転送・
+/// 失敗ファイル再送・ダウンロード）間のパス単位排他制御およびセッション分離を管理するコーディネータ。
+/// ・競合しない別パスの通常転送はバックグラウンド復旧の完了を待たずに即座に進行可能。
+/// ・バックグラウンド復旧が現在 claim 中の同一パスに対してのみ、2秒で打ち切らず解放完了まで安全待機する。
+/// ・別サーバー切替・切断時はセッション世代を無効化し、旧セッションのバックグラウンド処理を確実に分離する。
+/// </summary>
+public sealed class AutoRecovery3BackgroundCoordinator
+{
+    private readonly ConcurrentDictionary<string, int> _activeTransferPaths = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, TaskCompletionSource<bool>> _activeBackgroundClaimGates = new(StringComparer.Ordinal);
+    private int _activeTransferBatchCount;
+
+    public bool HasActiveTransferBatch => Volatile.Read(ref _activeTransferBatchCount) > 0;
+    public int ActiveBackgroundClaimCount => _activeBackgroundClaimGates.Count;
+
+    public IDisposable RegisterActiveTransferBatch(IEnumerable<string> remotePaths)
+    {
+        Interlocked.Increment(ref _activeTransferBatchCount);
+        var normalized = new List<string>();
+        if (remotePaths != null)
+        {
+            foreach (string raw in remotePaths)
+            {
+                string norm = NormalizeKey(raw);
+                if (string.IsNullOrEmpty(norm)) continue;
+                _activeTransferPaths.AddOrUpdate(norm, 1, (_, v) => v + 1);
+                normalized.Add(norm);
+            }
+        }
+        return new TransferBatchScope(this, normalized);
+    }
+
+    public bool IsPathProtectedByActiveTransfer(string? remotePath)
+    {
+        string norm = NormalizeKey(remotePath);
+        if (string.IsNullOrEmpty(norm)) return false;
+        return _activeTransferPaths.TryGetValue(norm, out int cnt) && cnt > 0;
+    }
+
+    public IDisposable BeginBackgroundPathClaim(string? remotePath)
+    {
+        string norm = NormalizeKey(remotePath);
+        if (string.IsNullOrEmpty(norm)) return NoOpDisposable.Instance;
+        var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _activeBackgroundClaimGates[norm] = tcs;
+        return new BackgroundClaimScope(this, norm, tcs);
+    }
+
+    public async Task WaitForConflictingBackgroundClaimsReleasedAsync(
+        IEnumerable<string>? targetRemotePaths,
+        CancellationToken ct)
+    {
+        if (targetRemotePaths == null) return;
+        List<Task>? pending = null;
+        foreach (string raw in targetRemotePaths)
+        {
+            string norm = NormalizeKey(raw);
+            if (string.IsNullOrEmpty(norm)) continue;
+            if (_activeBackgroundClaimGates.TryGetValue(norm, out var tcs))
+            {
+                pending ??= new List<Task>();
+                pending.Add(tcs.Task);
+            }
+        }
+        if (pending is { Count: > 0 })
+        {
+            await Task.WhenAll(pending).WaitAsync(ct).ConfigureAwait(false);
+        }
+    }
+
+    public async Task WaitForAllBackgroundClaimsReleasedAsync(CancellationToken ct)
+    {
+        var tasks = _activeBackgroundClaimGates.Values.Select(v => v.Task).ToList();
+        if (tasks.Count > 0)
+        {
+            await Task.WhenAll(tasks).WaitAsync(ct).ConfigureAwait(false);
+        }
+    }
+
+    private void ReleaseTransferBatch(List<string> paths)
+    {
+        foreach (string p in paths)
+        {
+            _activeTransferPaths.AddOrUpdate(p, 0, (_, v) => Math.Max(0, v - 1));
+            if (_activeTransferPaths.TryGetValue(p, out int cur) && cur <= 0)
+            {
+                _activeTransferPaths.TryRemove(new KeyValuePair<string, int>(p, 0));
+            }
+        }
+        Interlocked.Decrement(ref _activeTransferBatchCount);
+    }
+
+    private void EndBackgroundPathClaim(string norm, TaskCompletionSource<bool> tcs)
+    {
+        _activeBackgroundClaimGates.TryRemove(new KeyValuePair<string, TaskCompletionSource<bool>>(norm, tcs));
+        tcs.TrySetResult(true);
+    }
+
+    private static string NormalizeKey(string? remotePath)
+    {
+        if (string.IsNullOrWhiteSpace(remotePath)) return "";
+        string n = remotePath.Trim().Replace('\\', '/');
+        if (!n.StartsWith('/')) n = "/" + n;
+        while (n.Contains("//", StringComparison.Ordinal)) n = n.Replace("//", "/", StringComparison.Ordinal);
+        return n.Length > 1 ? n.TrimEnd('/') : n;
+    }
+
+    private sealed class TransferBatchScope : IDisposable
+    {
+        private readonly AutoRecovery3BackgroundCoordinator _owner;
+        private readonly List<string> _paths;
+        private int _disposed;
+        public TransferBatchScope(AutoRecovery3BackgroundCoordinator owner, List<string> paths) { _owner = owner; _paths = paths; }
+        public void Dispose() { if (Interlocked.Exchange(ref _disposed, 1) == 0) _owner.ReleaseTransferBatch(_paths); }
+    }
+
+    private sealed class BackgroundClaimScope : IDisposable
+    {
+        private readonly AutoRecovery3BackgroundCoordinator _owner;
+        private readonly string _norm;
+        private readonly TaskCompletionSource<bool> _tcs;
+        private int _disposed;
+        public BackgroundClaimScope(AutoRecovery3BackgroundCoordinator owner, string norm, TaskCompletionSource<bool> tcs) { _owner = owner; _norm = norm; _tcs = tcs; }
+        public void Dispose() { if (Interlocked.Exchange(ref _disposed, 1) == 0) _owner.EndBackgroundPathClaim(_norm, _tcs); }
+    }
+
+    private sealed class NoOpDisposable : IDisposable
+    {
+        public static readonly NoOpDisposable Instance = new();
+        public void Dispose() { }
     }
 }
