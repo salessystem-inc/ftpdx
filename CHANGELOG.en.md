@@ -1,3 +1,12 @@
+## [2.6.2] - 2026-12-25
+
+### Build Fix (CS1061 / CS0841 / CS0103 in `FtpTransferEngine.cs`)
+- **`src/FTPDX.Core/FtpTransferEngine.cs`**:
+  - Line 7680: Fixed `bgSummary.EvaluatedCount` to `bgSummary.Diagnostics.EvaluatedEntries` (`CS1061`).
+  - Line 12445: Declared `skippedManualCount` before the `deferLowPriorityWhenLarge` early return (`CS0841`).
+  - Line 29853: Fixed `poolSummary` / `runtimePoolCounters` to `transferPoolSummary?.MaxConcurrentActive ?? 0` / `poolCounters.MaxConcurrentActive` (`CS0103`).
+- All v2.6.0 Auto-Recovery 3.0 features, v2.6.1 High-DPI popup layout fixes, Journal Schema 13, and Manifest Schema 3 remain unchanged.
+
 ## [2.6.1] - 2026-12-25
 
 ### High-DPI Popup Dialog Layout & Clipping Fix (Windows / macOS / Linux)

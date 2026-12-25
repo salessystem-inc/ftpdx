@@ -1,3 +1,12 @@
+## [2.6.2] - 2026-12-25
+
+### ビルド修正（`FtpTransferEngine.cs` の CS1061 / CS0841 / CS0103 解消）
+- **`src/FTPDX.Core/FtpTransferEngine.cs`**:
+  - L7680: `bgSummary.EvaluatedCount` を `bgSummary.Diagnostics.EvaluatedEntries` へ修正（`CS1061` 解消）。
+  - L12445: `int skippedManualCount` の宣言を `deferLowPriorityWhenLarge` 早期返却分岐より前へ移動し、`rawCandidates` 基準で算出するよう修正（`CS0841` 解消）。
+  - L29853: `poolSummary` / `runtimePoolCounters` を正しいローカル変数 `transferPoolSummary?.MaxConcurrentActive ?? 0` / `poolCounters.MaxConcurrentActive` へ修正（`CS0103` 解消）。
+- v2.6.0 の Auto-Recovery 3.0 および v2.6.1 の高 DPI ポップアップレイアウト修正・ジャーナル Schema 13・保全マニフェスト Schema 3 は維持。
+
 ## [2.6.1] - 2026-12-25
 
 ### 高 DPI 環境でのポップアップダイアログ見切れ・重なりレイアウト修正（Windows / macOS / Linux）

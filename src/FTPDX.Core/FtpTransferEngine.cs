@@ -7677,7 +7677,7 @@ public class FtpTransferEngine : IAsyncDisposable
                 LastAutoRecoveryDiagnostics = bgSummary.Diagnostics;
                 int finalRem = Math.Max(0, initialRemaining - bgSummary.AutoResolvedCount);
                 BackgroundRecoveryProgressChanged?.Invoke(new AutoRecovery3BackgroundProgress(
-                    bgSummary.EvaluatedCount, initialRemaining, bgSummary.AutoResolvedCount, finalRem, "", IsCompleted: true));
+                    bgSummary.Diagnostics.EvaluatedEntries, initialRemaining, bgSummary.AutoResolvedCount, finalRem, "", IsCompleted: true));
             }
             catch (OperationCanceledException) { }
             catch (Exception ex)
@@ -12436,6 +12436,9 @@ public class FtpTransferEngine : IAsyncDisposable
                         (e.State != UploadJournalState.ManualReviewRequired || IsEligibleManualReview(e)) &&
                         UploadRecoveryJournal.GetOwnerLiveness(e) == OwnerLivenessState.Dead)
             .ToList();
+        int skippedManualCount = pending.Count(e => !UploadRecoveryJournal.IsActivePreservationTransaction(e) &&
+                                                    (e.State == UploadJournalState.ManualReviewRequired || IsStrictPendingSkipped(e))) -
+                                 rawCandidates.Count(e => e.State == UploadJournalState.ManualReviewRequired || IsStrictPendingSkipped(e));
         var sortedCandidates = AutoRecovery3Classifier.SortCandidatesForRecovery(rawCandidates);
         var candidates = deferLowPriorityWhenLarge && sortedCandidates.Count > 8
             ? sortedCandidates.Where(e => AutoRecovery3Classifier.ClassifyPriority(e) != AutoRecoveryPriorityTier.LowCleanupOnly).ToList()
@@ -12445,10 +12448,7 @@ public class FtpTransferEngine : IAsyncDisposable
             return new OnDemandAutoRecoverySummary(0, 0, 0, sortedCandidates.Count, skippedManualCount, metrics.Snapshot());
         }
 
-        int skippedManualCount = pending.Count(e => !UploadRecoveryJournal.IsActivePreservationTransaction(e) &&
-                                                    (e.State == UploadJournalState.ManualReviewRequired || IsStrictPendingSkipped(e))) -
-                                 candidates.Count(e => e.State == UploadJournalState.ManualReviewRequired || IsStrictPendingSkipped(e));
-        int activeOrUnknown = pending.Count - candidates.Count - skippedManualCount;
+        int activeOrUnknown = pending.Count - rawCandidates.Count - skippedManualCount;
         if (activeOrUnknown > 0)
         {
             log($"[Auto-Recovery 2.0] 他プロセス実行中または生存確認不能の {activeOrUnknown} 件を保護のためスキップしました。");
@@ -29850,7 +29850,7 @@ public class FtpTransferEngine : IAsyncDisposable
             var ac2DiagSnapshot = autoCommand2Ctx.BuildDiagnosticsSnapshot();
             LastAutoCommand2Diagnostics = ac2DiagSnapshot;
             perfMonitor.SetAutoCommand2Diagnostics(ac2DiagSnapshot);
-            autoRecovery3Diag.RecordActiveWorkers(Math.Max(poolSummary.MaxConcurrentActive, runtimePoolCounters.MaxConcurrentActive));
+            autoRecovery3Diag.RecordActiveWorkers(Math.Max(transferPoolSummary?.MaxConcurrentActive ?? 0, poolCounters.MaxConcurrentActive));
             try
             {
                 int remPend = UploadRecoveryJournal.LoadForResourceStrict(BuildResourceKey(connInfoSnapshot)).Count;
