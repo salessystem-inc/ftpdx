@@ -7,7 +7,7 @@ using System.Threading;
 namespace FTPDX;
 
 /// <summary>
-/// v2.6.17 (§10): ブックマーク単位で設定可能なアップロード転送方式。
+/// v2.6.18 (§10): ブックマーク単位で設定可能なアップロード転送方式。
 /// ・StandardSafe (既定): 安全な二段階切替＋Auto-Recovery 3.0 による高速自動復帰。
 /// ・StrictSafe: 厳格な変更管理・承認・詳細検証を優先。
 /// ・DirectOverwriteFast (任意・既定 OFF): TEMP/OLD 二段階退避を省略して直接上書き転送する速度優先モード。
@@ -21,7 +21,7 @@ public enum UploadTransferMode
 }
 
 /// <summary>
-/// v2.6.17 (§6): 接続時および再アップロード時の復旧候補優先度。
+/// v2.6.18 (§6): 接続時および再アップロード時の復旧候補優先度。
 /// </summary>
 public enum AutoRecoveryPriorityTier
 {
@@ -47,14 +47,16 @@ public sealed record AutoRecovery3BackgroundProgress(
     int AutoReverifiableCount = 0,
     int ManualReviewCount = 0,
     int InProgressOtherProcessCount = 0,
-    int PreservationProtectedCount = 0)
+    int PreservationProtectedCount = 0,
+    int UnprocessedCount = 0,
+    int EvaluatedCount = 0)
 {
     /// <summary>未解決総件数 (自動再検証可能 + 手動確認待ち + 他プロセス処理中 + 保全保護中)</summary>
     public int TotalUnresolvedCount => RemainingCount;
 }
 
 /// <summary>
-/// v2.6.17 (§11): 実機障害の原因切り分け（サーバー・通信経路・接続管理・内部タイムアウト・復旧競合）に必要な構造化診断スナップショット。
+/// v2.6.18 (§11): 実機障害の原因切り分け（サーバー・通信経路・接続管理・内部タイムアウト・復旧競合）に必要な構造化診断スナップショット。
 /// </summary>
 public sealed record AutoRecovery3DiagnosticsSnapshot(
     string AppVersion,
@@ -132,11 +134,11 @@ public sealed record AutoRecovery3DiagnosticsSnapshot(
 }
 
 /// <summary>
-/// v2.6.17 (§11): スレッドセーフな Auto-Recovery 3.0 セッション診断コレクタ。
+/// v2.6.18 (§11): スレッドセーフな Auto-Recovery 3.0 セッション診断コレクタ。
 /// </summary>
 public sealed class AutoRecovery3SessionDiagnostics
 {
-    public const string CurrentAppVersion = "2.6.17";
+    public const string CurrentAppVersion = "2.6.18";
 
     private readonly string _protocol;
     private readonly ConcurrentDictionary<string, int> _ftpReplyCodes = new(StringComparer.Ordinal);
@@ -242,7 +244,7 @@ public sealed class AutoRecovery3SessionDiagnostics
 }
 
 /// <summary>
-/// v2.6.17 (Auto-Recovery 3.0): 復旧優先度分類・Standard モードの一時障害復元許可判定・
+/// v2.6.18 (Auto-Recovery 3.0): 復旧優先度分類・Standard モードの一時障害復元許可判定・
 /// 任意の直接上書きモード安全ゲートを一元管理する静的ヘルパー。
 /// </summary>
 public static class AutoRecovery3Classifier
@@ -286,7 +288,7 @@ public static class AutoRecovery3Classifier
     }
 
     /// <summary>
-    /// v2.6.17 (§5): Standard モードにおいて、過去の一時通信障害 (TransientUnknown) 由来で
+    /// v2.6.18 (§5): Standard モードにおいて、過去の一時通信障害 (TransientUnknown) 由来で
     /// MAIN=NotFound かつ管理 OLD (.ftpdxold) のみ残存し、サイズ一致・バックアップ不要・期待ハッシュ未記録のため
     /// 従来の厳格ハッシュ必須条件で永久停止していた復旧候補を安全に OLD->MAIN 復元できるか判定する。
     /// ・SizeOrContentMismatch / ThirdPartyConcurrentModification / UnspecifiedLegacy / Strict モード /
@@ -315,7 +317,7 @@ public static class AutoRecovery3Classifier
     }
 
     /// <summary>
-    /// v2.6.17 (§10): 任意の直接上書きモード (DirectOverwriteFast) をこのファイル転送へ適用してよいか厳格判定する。
+    /// v2.6.18 (§10): 任意の直接上書きモード (DirectOverwriteFast) をこのファイル転送へ適用してよいか厳格判定する。
     /// 既定 OFF であり、StrictConfirm・ReadOnly・サーバー退避有効・必須バックアップ不備・未解決復旧ジャーナル存在時は強制ブロックする。
     /// </summary>
     public static AutoRecovery3DirectOverwriteDecision EvaluateDirectOverwriteFast(
@@ -350,7 +352,7 @@ public static class AutoRecovery3Classifier
     }
 
     /// <summary>
-    /// v2.6.17 (P1-01): グローバル復旧モードとブックマーク単位の転送モードから実効復旧モードを一元決定する。
+    /// v2.6.18 (P1-01): グローバル復旧モードとブックマーク単位の転送モードから実効復旧モードを一元決定する。
     /// ・グローバルが Strict、またはブックマークが StrictSafe の場合は常に AutoRecoveryMode.Strict を適用する。
     /// ・StandardSafe / DirectOverwriteFast でグローバルが Standard の場合は AutoRecoveryMode.Standard を維持する。
     /// </summary>
@@ -365,7 +367,7 @@ public static class AutoRecovery3Classifier
 }
 
 /// <summary>
-/// v2.6.17 (P2-02): 復旧バッチにおける各ジャーナルエントリ単位の処理結果分類。
+/// v2.6.18 (P2-02): 復旧バッチにおける各ジャーナルエントリ単位の処理結果分類。
 /// </summary>
 public enum AutoRecovery3EntryDisposition
 {
@@ -381,7 +383,7 @@ public enum AutoRecovery3EntryDisposition
 }
 
 /// <summary>
-/// v2.6.17 (P2-02): 復旧バッチの正確なエントリ単位集計結果。
+/// v2.6.18 (P2-02): 復旧バッチの正確なエントリ単位集計結果。
 /// </summary>
 public sealed record AutoRecovery3BatchBreakdown(
     int TotalTargetCandidates,
@@ -392,20 +394,25 @@ public sealed record AutoRecovery3BatchBreakdown(
     int TimedOutUnprocessedCount,
     int DeferredLowPriorityCount,
     int ConnectFailedUnprocessedCount,
-    int PreservationProtectedCount = 0)
+    int PreservationProtectedCount = 0,
+    int UnprocessedCount = 0,
+    int EvaluatedCount = 0)
 {
     public int TotalStillPending =>
+        UnprocessedCount +
         TransientReverifyPendingCount +
         TimedOutUnprocessedCount +
         DeferredLowPriorityCount +
         ConnectFailedUnprocessedCount;
 
     /// <summary>
-    /// v2.6.17 (P2-04): 接続先スコープ内の全未解決エントリ母集団（内訳合計と常に完全一致する唯一の基準）。
+    /// v2.6.18 (P2-03): 接続先スコープ内の全未解決エントリ母集団（内訳合計と常に完全一致する唯一の基準）。
+    /// 未評価 (UnprocessedCount) と評価済み一時保留 (TransientReverifyPendingCount) を厳格に分離する。
     /// </summary>
     public int TotalPendingEntries =>
         AutoResolvedCount +
         ManualReviewCount +
+        UnprocessedCount +
         TransientReverifyPendingCount +
         InProgressOtherProcessCount +
         TimedOutUnprocessedCount +
@@ -414,7 +421,7 @@ public sealed record AutoRecovery3BatchBreakdown(
         PreservationProtectedCount;
 
     /// <summary>
-    /// v2.6.17 (P2-03): 未解決総件数 (自動再検証可能 + 手動確認待ち + 他プロセス処理中 + 保全保護中)。
+    /// v2.6.18 (P2-03): 未解決総件数 (自動再検証可能 + 手動確認待ち + 他プロセス処理中 + 保全保護中)。
     /// TotalPendingEntries - AutoResolvedCount と常に一致する。
     /// </summary>
     public int TotalUnresolvedCount =>
@@ -437,11 +444,229 @@ public sealed record AutoRecovery3BatchBreakdown(
             AutoReverifiableCount: TotalStillPending,
             ManualReviewCount: ManualReviewCount,
             InProgressOtherProcessCount: InProgressOtherProcessCount,
-            PreservationProtectedCount: PreservationProtectedCount);
+            PreservationProtectedCount: PreservationProtectedCount,
+            UnprocessedCount: UnprocessedCount,
+            EvaluatedCount: EvaluatedCount);
 }
 
 /// <summary>
-/// v2.6.17 (P2-01): バックグラウンド接続復旧とアクティブ転送（通常アップロード・プレビュー転送・
+/// v2.6.18 (P2-03): dispositions を唯一の状態管理元として維持しつつ、
+/// 状態遷移ごとの O(1) 差分更新により 10,000〜100,000 件規模でも全体計算量 O(n) で
+/// 進捗スナップショットを生成する集計トラッカー。
+/// ・Unprocessed (未評価) と TransientReverifyPending (評価済み再検証待ち) を厳格に区別する。
+/// </summary>
+public sealed class AutoRecovery3DispositionTracker
+{
+    private readonly Dictionary<string, AutoRecovery3EntryDisposition> _dispositions;
+    private readonly HashSet<string> _evaluatedIds = new(StringComparer.Ordinal);
+    private readonly int _totalEntries;
+    private int _unprocessed;
+    private int _autoResolved;
+    private int _manualReview;
+    private int _transientReverifyPending;
+    private int _inProgressOtherProcess;
+    private int _timedOutUnprocessed;
+    private int _deferredLowPriority;
+    private int _connectFailedUnprocessed;
+    private int _preservationProtected;
+
+    public AutoRecovery3DispositionTracker(int capacity)
+    {
+        _totalEntries = Math.Max(0, capacity);
+        _dispositions = new Dictionary<string, AutoRecovery3EntryDisposition>(Math.Max(16, capacity), StringComparer.Ordinal);
+    }
+
+    public int TotalEntries => _dispositions.Count;
+    public int EvaluatedCount => _evaluatedIds.Count;
+    public int UnprocessedCount => _unprocessed;
+    public int DeferredLowPriorityCount => _deferredLowPriority;
+    public int TimedOutUnprocessedCount => _timedOutUnprocessed;
+    public int ConnectFailedUnprocessedCount => _connectFailedUnprocessed;
+    public int PreservationProtectedCount => _preservationProtected;
+    public int InProgressOtherProcessCount => _inProgressOtherProcess;
+    public int ManualReviewCount => _manualReview;
+
+    public void Set(string entryId, AutoRecovery3EntryDisposition next, bool markEvaluated = false)
+    {
+        if (string.IsNullOrEmpty(entryId)) return;
+        if (_dispositions.TryGetValue(entryId, out var prev))
+        {
+            if (prev == next)
+            {
+                if (markEvaluated) _evaluatedIds.Add(entryId);
+                return;
+            }
+            AddDelta(prev, -1);
+        }
+        _dispositions[entryId] = next;
+        AddDelta(next, +1);
+        if (markEvaluated) _evaluatedIds.Add(entryId);
+    }
+
+    public void MarkAllUnprocessedAs(IEnumerable<string> orderedIds, AutoRecovery3EntryDisposition targetDisposition)
+    {
+        if (_unprocessed <= 0) return;
+        foreach (string id in orderedIds)
+        {
+            if (_dispositions.TryGetValue(id, out var cur) && cur == AutoRecovery3EntryDisposition.Unprocessed)
+            {
+                Set(id, targetDisposition, markEvaluated: false);
+                if (_unprocessed <= 0) break;
+            }
+        }
+    }
+
+    /// <summary>O(1) で最新スナップショットを返却する（全件走査を行わない）。</summary>
+    public AutoRecovery3BatchBreakdown SnapshotBreakdown() => new(
+        TotalTargetCandidates: _dispositions.Count > 0 ? _dispositions.Count : _totalEntries,
+        AutoResolvedCount: _autoResolved,
+        ManualReviewCount: _manualReview,
+        TransientReverifyPendingCount: _transientReverifyPending,
+        InProgressOtherProcessCount: _inProgressOtherProcess,
+        TimedOutUnprocessedCount: _timedOutUnprocessed,
+        DeferredLowPriorityCount: _deferredLowPriority,
+        ConnectFailedUnprocessedCount: _connectFailedUnprocessed,
+        PreservationProtectedCount: _preservationProtected,
+        UnprocessedCount: _unprocessed,
+        EvaluatedCount: _evaluatedIds.Count);
+
+    /// <summary>バッチ終了時に 1 回だけ全件照合し、差分集計との 100% 整合を保証した最終集計を返す。</summary>
+    public AutoRecovery3BatchBreakdown BuildVerifiedFinalBreakdown()
+    {
+        int cUnp = 0, cAuto = 0, cManual = 0, cTrans = 0, cOther = 0, cTimedOut = 0, cDef = 0, cConnFail = 0, cPres = 0;
+        foreach (var d in _dispositions.Values)
+        {
+            switch (d)
+            {
+                case AutoRecovery3EntryDisposition.Unprocessed: cUnp++; break;
+                case AutoRecovery3EntryDisposition.AutoResolved: cAuto++; break;
+                case AutoRecovery3EntryDisposition.ManualReviewRequired: cManual++; break;
+                case AutoRecovery3EntryDisposition.TransientReverifyPending: cTrans++; break;
+                case AutoRecovery3EntryDisposition.InProgressOtherProcess: cOther++; break;
+                case AutoRecovery3EntryDisposition.TimedOutUnprocessed: cTimedOut++; break;
+                case AutoRecovery3EntryDisposition.DeferredLowPriority: cDef++; break;
+                case AutoRecovery3EntryDisposition.ConnectFailedUnprocessed: cConnFail++; break;
+                case AutoRecovery3EntryDisposition.PreservationProtected: cPres++; break;
+                default: cTimedOut++; break;
+            }
+        }
+        return new AutoRecovery3BatchBreakdown(
+            TotalTargetCandidates: _dispositions.Count,
+            AutoResolvedCount: cAuto,
+            ManualReviewCount: cManual,
+            TransientReverifyPendingCount: cTrans,
+            InProgressOtherProcessCount: cOther,
+            TimedOutUnprocessedCount: cTimedOut,
+            DeferredLowPriorityCount: cDef,
+            ConnectFailedUnprocessedCount: cConnFail,
+            PreservationProtectedCount: cPres,
+            UnprocessedCount: cUnp,
+            EvaluatedCount: _evaluatedIds.Count);
+    }
+
+    private void AddDelta(AutoRecovery3EntryDisposition disp, int delta)
+    {
+        switch (disp)
+        {
+            case AutoRecovery3EntryDisposition.Unprocessed: _unprocessed += delta; break;
+            case AutoRecovery3EntryDisposition.AutoResolved: _autoResolved += delta; break;
+            case AutoRecovery3EntryDisposition.ManualReviewRequired: _manualReview += delta; break;
+            case AutoRecovery3EntryDisposition.TransientReverifyPending: _transientReverifyPending += delta; break;
+            case AutoRecovery3EntryDisposition.InProgressOtherProcess: _inProgressOtherProcess += delta; break;
+            case AutoRecovery3EntryDisposition.TimedOutUnprocessed: _timedOutUnprocessed += delta; break;
+            case AutoRecovery3EntryDisposition.DeferredLowPriority: _deferredLowPriority += delta; break;
+            case AutoRecovery3EntryDisposition.ConnectFailedUnprocessed: _connectFailedUnprocessed += delta; break;
+            case AutoRecovery3EntryDisposition.PreservationProtected: _preservationProtected += delta; break;
+            default: _timedOutUnprocessed += delta; break;
+        }
+    }
+}
+
+/// <summary>
+/// v2.6.18 (P1-01): ジョブ単位のアップロード送信元証明状態（試行回数ではなく実際のデータ送信実績に基づく）。
+/// </summary>
+public enum UploadSourceProofState
+{
+    NotYetTransmitted = 0,
+    PartialTransmittedUnproven = 1,
+    FullHashProven = 2,
+    SourceMutationDetected = 3
+}
+
+/// <summary>
+/// v2.6.18 (P1-01): 複数回の内部リトライおよび Auto-Turbo ワーカー再配分 (RequeueJob) をまたいで
+/// 送信元の初期同一性情報と実データ送信証明状態を単調保持するジョブ単位ステートマシン。
+/// 一度確定した送信元証明情報 (FullHashProven / PartialTransmittedUnproven / SourceMutationDetected) は
+/// 後続試行の結果で無条件に上書きしない。
+/// </summary>
+public sealed class UploadJobSourceIdentityState
+{
+    private readonly object _sync = new();
+    private UploadSourceFileIdentity? _initialObservedIdentity;
+    private UploadSourceProofState _proofState = UploadSourceProofState.NotYetTransmitted;
+    private string? _provenSha256;
+    private int _observedExecutionCount;
+
+    public UploadSourceFileIdentity? InitialObservedIdentity { get { lock (_sync) return _initialObservedIdentity; } }
+    public UploadSourceProofState ProofState { get { lock (_sync) return _proofState; } }
+    public string? ProvenSha256 { get { lock (_sync) return _provenSha256; } }
+    public int ObservedExecutionCount { get { lock (_sync) return _observedExecutionCount; } }
+
+    /// <summary>
+    /// 試行開始時に初期観察同一性を記録する。初回のみ記録し、2回目以降（同一ワーカー内リトライまたは
+    /// Auto-Turbo ワーカー再配分後）は isSubsequentExecution=true を返す。
+    /// </summary>
+    public (UploadSourceFileIdentity InitialId, UploadSourceProofState State, string? ProvenSha, bool IsSubsequentExecution)
+        BeginExecutionAndSnapshot(long size, long lastWriteUtcTicks, long creationUtcTicks)
+    {
+        lock (_sync)
+        {
+            _observedExecutionCount++;
+            if (_initialObservedIdentity == null)
+            {
+                _initialObservedIdentity = new UploadSourceFileIdentity(size, lastWriteUtcTicks, creationUtcTicks);
+                return (_initialObservedIdentity, _proofState, _provenSha256, false);
+            }
+            return (_initialObservedIdentity, _proofState, _provenSha256, true);
+        }
+    }
+
+    public void RecordAttemptStreamOutcome(UploadedStreamSha256Record? shaRec, string expectedLocalPath)
+    {
+        if (shaRec == null || !string.Equals(shaRec.LocalPath, expectedLocalPath, StringComparison.Ordinal))
+            return;
+
+        lock (_sync)
+        {
+            // 一度確定した証明・部分転送・改竄検知状態は後続試行で絶対に上書き・弱体化しない
+            if (_proofState != UploadSourceProofState.NotYetTransmitted)
+                return;
+
+            if (shaRec.IsComplete &&
+                !string.IsNullOrWhiteSpace(shaRec.Sha256) &&
+                shaRec.Sha256.Trim().Length == 64)
+            {
+                _provenSha256 = shaRec.Sha256.Trim().ToLowerInvariant();
+                _proofState = UploadSourceProofState.FullHashProven;
+            }
+            else if (!shaRec.IsComplete && shaRec.HashedBytes > 0)
+            {
+                _proofState = UploadSourceProofState.PartialTransmittedUnproven;
+            }
+        }
+    }
+
+    public void MarkMutationDetected()
+    {
+        lock (_sync)
+        {
+            _proofState = UploadSourceProofState.SourceMutationDetected;
+        }
+    }
+}
+
+/// <summary>
+/// v2.6.18 (P2-01): バックグラウンド接続復旧とアクティブ転送（通常アップロード・プレビュー転送・
 /// 失敗ファイル再送・ダウンロード）間のパス単位排他制御およびセッション分離を管理するコーディネータ。
 /// ・競合しない別パスの通常転送はバックグラウンド復旧の完了を待たずに即座に進行可能。
 /// ・バックグラウンド復旧が現在 claim 中の同一パスに対してのみ、2秒で打ち切らず解放完了まで安全待機する。
@@ -457,7 +682,7 @@ public sealed class AutoRecovery3BackgroundCoordinator
     public event Action? AllActiveTransferBatchesReleased;
     public int ActiveBackgroundClaimCount => _activeBackgroundClaimGates.Count;
 
-    public IDisposable RegisterActiveTransferBatch(IEnumerable<string> remotePaths)
+    public AutoRecovery3TransferBatchFence RegisterActiveTransferBatch(IEnumerable<string> remotePaths)
     {
         Interlocked.Increment(ref _activeTransferBatchCount);
         var normalized = new List<string>();
@@ -471,7 +696,7 @@ public sealed class AutoRecovery3BackgroundCoordinator
                 normalized.Add(norm);
             }
         }
-        return new TransferBatchScope(this, normalized);
+        return new AutoRecovery3TransferBatchFence(this, normalized);
     }
 
     public bool IsPathProtectedByActiveTransfer(string? remotePath)
@@ -541,7 +766,7 @@ public sealed class AutoRecovery3BackgroundCoordinator
         }
     }
 
-    private void ReleaseTransferBatch(List<string> paths)
+    internal void ReleaseTransferBatch(List<string> paths, bool suppressResumeEvent)
     {
         foreach (string p in paths)
         {
@@ -551,7 +776,7 @@ public sealed class AutoRecovery3BackgroundCoordinator
                 _activeTransferPaths.TryRemove(new KeyValuePair<string, int>(p, 0));
             }
         }
-        if (Interlocked.Decrement(ref _activeTransferBatchCount) == 0)
+        if (Interlocked.Decrement(ref _activeTransferBatchCount) == 0 && !suppressResumeEvent)
         {
             try { AllActiveTransferBatchesReleased?.Invoke(); } catch { }
         }
@@ -594,13 +819,29 @@ public sealed class AutoRecovery3BackgroundCoordinator
         return n.Length > 1 ? n.TrimEnd('/') : n;
     }
 
-    private sealed class TransferBatchScope : IDisposable
+    public sealed class AutoRecovery3TransferBatchFence : IDisposable
     {
         private readonly AutoRecovery3BackgroundCoordinator _owner;
         private readonly List<string> _paths;
+        private int _suppressResumeEvent;
         private int _disposed;
-        public TransferBatchScope(AutoRecovery3BackgroundCoordinator owner, List<string> paths) { _owner = owner; _paths = paths; }
-        public void Dispose() { if (Interlocked.Exchange(ref _disposed, 1) == 0) _owner.ReleaseTransferBatch(_paths); }
+
+        internal AutoRecovery3TransferBatchFence(AutoRecovery3BackgroundCoordinator owner, List<string> paths)
+        {
+            _owner = owner;
+            _paths = paths;
+        }
+
+        /// <summary>認証失敗・セキュリティ拒否など安全停止時に解放イベントからの復旧再開を抑止する。</summary>
+        public void MarkSuppressResumeEvent() => Volatile.Write(ref _suppressResumeEvent, 1);
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) == 0)
+            {
+                _owner.ReleaseTransferBatch(_paths, Volatile.Read(ref _suppressResumeEvent) != 0);
+            }
+        }
     }
 
     private sealed class BackgroundClaimScope : IDisposable

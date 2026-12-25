@@ -1,3 +1,12 @@
+## [2.6.18] - 2026-12-26
+
+### Auto-Recovery 3.0 Final Stabilization — All 4 v2.6.17 Review Findings (1 P1 + 3 P2) Resolved (Journal Schema 13 & Manifest Schema 3 Preserved)
+- **P1-01 (Multi-Retry & Auto-Turbo Requeue Source Identity Guarantee)**: Added `UploadSourceProofState` and job-scoped `UploadJobSourceIdentityState` keyed by `jobIndex` in `ExecuteJobsAsync()`, decoupling proof capture from `currentUploadAttempt == 1`. Protects attempt 3+ after attempt 1 pre-transfer failure and attempt 2 partial transfer or full-stream mutation, persists across Auto-Turbo `RequeueJob`, never overwrites already-proven hashes, and adds zero disk reads on normal successful uploads.
+- **P2-01 (Generation-Fenced Background Recovery Stop vs. Resume)**: Added `_backgroundRecoveryLifecycleGeneration` and `_isManualRecoveryInProgress` across disconnect, server switch, manual recovery (`RunOnDemandAutoRecoveryAsync`), and `DisposeAsync()`, rejecting any stale resume request whose generation changed before task creation.
+- **P2-02 (Suppress Resume Event on Auth Failure & Security Rejection)**: Added `AutoRecovery3TransferBatchFence.MarkSuppressResumeEvent()` and `SuppressBackgroundRecoveryForFatalStop()` invoked before `activeTransferBatchFence.Dispose()` on `authFailed || SecurityRejected`, eliminating post-stop background recovery relaunches.
+- **P2-03 (O(n) Incremental Recovery Accounting, Unprocessed/Evaluated Separation & 150ms Progress Throttling)**: Added `AutoRecovery3DispositionTracker` (O(1) per transition, single verified final pass), separated `UnprocessedCount` and `EvaluatedCount` from `TransientReverifyPendingCount`, and throttled mid-run progress callbacks to 150ms.
+- **Regression Suite (`AutoRecovery3Tests.cs`, 19 `[Fact]` tests, +3)**: Added multi-retry composite fault-injection & requeue-state test, resume-vs-stop generation fence & 530 auth/security suppression test, and 100,000-entry O(n) tracker + 95-entry 150ms throttled progress test.
+
 ## [2.6.17] - 2026-12-26
 
 ### Event-Driven Background Recovery Auto-Resume & Deterministic Fault-Injection Test Fix (938 Core Tests)

@@ -125,7 +125,7 @@
 6. **重要サーバーの保護設定・誤アップロード防止**: 通常／確認強化／読み取り専用（Core 層拒否含む）、専用確認画面、上書き時自動バックアップ必須設定、9 項目一致の転送計画ガード。
 7. **接続先ごとのローカル作業フォルダ関連付け**: 複数ローカル作業フォルダ＆リモート起点フォルダに対する制限なし／警告／禁止とシンボリックリンク解決付き境界検証。
 
-## Auto-Command 2.0（v2.6.17 通信コマンド最適化）
+## Auto-Command 2.0（v2.6.18 通信コマンド最適化）
 - 既定 ON（設定 `EnableAutoCommand2` / UI チェックボックスで ON/OFF 切替可能、OFF 時は v2.3 互換の安全通信経路へ切替）。
 - Command Deduplication・Single-Flight Coalescing・有界 LRU Smart Metadata Cache（4,096 フォルダ / 100,000 エントリ上限）・Capability Registry・PreSwap 1-RTT 統合プローブ・Adaptive Command Policy・コマンド種別×応答コード別 5xx 実測レポートを搭載。
 - 切替直前の最新不在確認・公開直後のサイズ確認・削除／復元前の厳格な保全／バックアップ検証・ジャーナル Schema 13・マニフェスト Schema 3 は一切削減せず維持します。詳細は [06_AUTO_COMMAND_2_DESIGN.md](06_AUTO_COMMAND_2_DESIGN.md) を参照してください。

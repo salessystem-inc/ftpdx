@@ -1,3 +1,12 @@
+## [2.6.18] - 2026-12-26
+
+### Auto-Recovery 3.0 仕上げ安定化 ― v2.6.17 徹底レビュー全 4 件（P1×1・P2×3）修正（Schema 13 / マニフェスト Schema 3 維持）
+- **P1-01（複数回の内部リトライおよび Auto-Turbo ワーカー再配分を通じた送信元同一性保証）**: `UploadSourceProofState`（`NotYetTransmitted` / `PartialTransmittedUnproven` / `FullHashProven` / `SourceMutationDetected`）およびジョブ単位ステートマシン `UploadJobSourceIdentityState` を `AutoRecovery3Engine.cs` へ追加し、`ExecuteJobsAsync()` で `jobIndex` 単位に管理。試行回数（`currentUploadAttempt == 1`）への依存を撤廃し、1 回目が送信前失敗・2 回目が部分転送失敗または完全送信後改竄となった場合や Auto-Turbo 並列縮退による他ワーカー再配分（`RequeueJob`）を経由した場合も送信元証明情報を維持して保護停止（一度確定したハッシュは後続試行で上書きせず、正常成功転送への追加読み込み 0 件を維持）。
+- **P2-01（バックグラウンド復旧の停止・再開タイミング競合解消）**: 復旧専用ライフサイクル世代 `_backgroundRecoveryLifecycleGeneration` および `_isManualRecoveryInProgress` を導入。切断・別サーバー接続・手動一括復旧（`RunOnDemandAutoRecoveryAsync`）・破棄（`DisposeAsync`）時に世代を単調増加させ、ロック外でジャーナル読込中だった旧再開要求が後から新規バックグラウンドタスクを起動する競合を構造的に根絶。
+- **P2-02（認証失敗・セキュリティ拒否時の復旧再開イベント抑止）**: `AutoRecovery3TransferBatchFence.MarkSuppressResumeEvent()` および `SuppressBackgroundRecoveryForFatalStop()` を追加。認証失敗（530）や証明書・SSH ホスト鍵拒否（`SecurityRejected`）発生時は `activeTransferBatchFence.Dispose()` より前にイベント発火を抑止し、`AllActiveTransferBatchesReleased` 経由の不要な復旧再開を完全に防止。
+- **P2-03（復旧進捗集計の O(1) 差分更新化・未評価件数の厳格分離・GUI 進捗通知の間引き）**: `AutoRecovery3DispositionTracker` を新設し、状態遷移ごとの O(1) 差分集計で 10,000〜100,000 件規模でも全体計算量 O(n) を実現（最終結果のみ 1 回の全件照合で整合保証）。`AutoRecovery3BatchBreakdown` / `AutoRecovery3BackgroundProgress` へ `UnprocessedCount` と `EvaluatedCount` を分離追加して未評価件数が評価済み・一時再検証待ちへ誤計上されないよう修正し、GUI 進捗通知を 150ms 間隔へ間引き。
+- **回帰テスト拡充（`tests/FTPDX.Core.Tests/AutoRecovery3Tests.cs` 計 19 `[Fact]`、v2.6.17 比 +3 件）**: 1 回目送信前 450→2 回目部分転送中断／完全送信後同サイズ同日時改竄の複合障害注入テスト＆ワーカー再配分状態保持テスト、再開決定直後の停止割り込み競合テスト＆530 認証失敗・セキュリティ拒否後の再開抑止テスト、10 万件 O(n) 集計性能・95 件 150ms 間引き＆未評価/評価済み厳格分離テストを追加。
+
 ## [2.6.17] - 2026-12-26
 
 ### バックグラウンド復旧再開トリガー完全化・障害注入テスト決定論化（Core 938 件全合格対応）
