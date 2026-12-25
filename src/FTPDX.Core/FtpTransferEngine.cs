@@ -19516,7 +19516,7 @@ public class FtpTransferEngine : IAsyncDisposable
                 var rb = retryPass.BackupSummary;
                 mergedBackup = fb with
                 {
-                    TotalChecked = fb.TotalChecked + rb.TotalChecked,
+                    CheckedCount = fb.CheckedCount + rb.CheckedCount,
                     BackedUpCount = fb.BackedUpCount + rb.BackedUpCount,
                     NewFileCount = fb.NewFileCount + rb.NewFileCount,
                     FailedCount = fb.FailedCount + rb.FailedCount,

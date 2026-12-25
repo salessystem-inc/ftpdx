@@ -1,3 +1,11 @@
+## [2.5.3] - 2026-12-25
+
+### Build Fix (CS0117/CS1061 `UploadBackupSummary.CheckedCount`, CS8604 Warning & Test `AbortReason` Arg)
+- **`src/FTPDX.Core/FtpTransferEngine.cs`**: Fixed `TotalChecked` on line 19519 in `MergeOneTimeAutoRetryResult()` to `CheckedCount`, resolving `CS0117` and `CS1061`.
+- **`src/FTPDX.Core/LocalZipExtractor.cs`**: Passed non-null `rawEntry` instead of `entry.FullName` on line 370 to eliminate `CS8604`.
+- **`tests/FTPDX.Core.Tests/AutoCommand2Tests.cs`**: Supplied required `AbortReason: null` to `UploadBackupSummary` in `V252_P2_01_02_AutoRetryCancelPreservation_AndFullPerformanceBackupResultMerge` (preventing `CS7036`).
+- Journal Schema 13, Manifest Schema 3, and all v2.5.2 security and stability fixes remain unchanged.
+
 ## [2.5.2] - 2026-12-25
 
 ### Security & Stability Hardening for v2.5 UI/UX Features (All 2 P1 + 5 P2 Findings Resolved; Journal Schema 13 & Manifest Schema 3 Preserved)

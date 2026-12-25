@@ -1,3 +1,11 @@
+## [2.5.3] - 2026-12-25
+
+### ビルド修正（CS0117/CS1061 `UploadBackupSummary.CheckedCount`・CS8604 警告解消・テスト `AbortReason` 引数補完）
+- **`src/FTPDX.Core/FtpTransferEngine.cs`**: `MergeOneTimeAutoRetryResult()`（L19519）の `TotalChecked` 参照を正しいプロパティ名 `CheckedCount` へ修正し、`CS0117` / `CS1061` コンパイルエラーを解消。
+- **`src/FTPDX.Core/LocalZipExtractor.cs`**: L370 の `ValidateSinglePathSegmentStrict(seg, entry.FullName)` を非 null の `rawEntry` へ変更し、`CS8604` 警告を解消。
+- **`tests/FTPDX.Core.Tests/AutoCommand2Tests.cs`**: `V252_P2_01_02_AutoRetryCancelPreservation_AndFullPerformanceBackupResultMerge` 内の `UploadBackupSummary` 生成呼び出しへ必須引数 `AbortReason: null` を補完（`CS7036` 予防）。
+- ジャーナル Schema 13・保全マニフェスト Schema 3・v2.5.2 の全修正およびテスト内容は維持。
+
 ## [2.5.2] - 2026-12-25
 
 ### 新規 UI/UX 機能の安全性確立・最終安定化（v2.5.1 レビュー P1 全2件・P2 全5件対応・Schema 13 / マニフェスト Schema 3 維持）

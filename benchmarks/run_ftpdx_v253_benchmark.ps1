@@ -6,14 +6,14 @@ param(
     [string]$Modes = "OverwriteUpload",
     [string]$Backup = "0,1",
     [int]$TimeoutSeconds = 0,
-    [string]$OutputDir = ".\benchmark_results_v252"
+    [string]$OutputDir = ".\benchmark_results_v253"
 )
 $ErrorActionPreference = "Stop"
 New-Item -ItemType Directory -Force -Path $OutputDir | Out-Null
 
 $stamp = (Get-Date).ToUniversalTime().ToString("yyyyMMdd_HHmmss")
 $shortGuid = [Guid]::NewGuid().ToString("N").Substring(0, 6)
-$runId = "v2.5.2_${stamp}_${Files}files_${Workers}w_${shortGuid}"
+$runId = "v2.5.3_${stamp}_${Files}files_${Workers}w_${shortGuid}"
 
 $env:FTPDX_BENCH_RUN = "1"
 $env:FTPDX_BENCH_RUN_ID = $runId
@@ -27,7 +27,7 @@ if ($TimeoutSeconds -gt 0) { $env:FTPDX_BENCH_TIMEOUT_SECONDS = "$TimeoutSeconds
 $env:FTPDX_BENCH_OUTDIR = (Resolve-Path $OutputDir).Path
 $runFolder = Join-Path $env:FTPDX_BENCH_OUTDIR $runId
 
-Write-Host "=== FTPDX v2.5.2 Auto-Command 2.0 Loopback WAN Benchmark ==="
+Write-Host "=== FTPDX v2.5.3 Auto-Command 2.0 Loopback WAN Benchmark ==="
 Write-Host "RunId: $runId | Files: $Files | Iterations: $Iterations | Workers: $Workers | Modes: $Modes | Backup: $Backup | SimulatedDelays: $($env:FTPDX_BENCH_RTTS) ms"
 Write-Host "Output Folder (unique per run; previous runs are never overwritten): $runFolder"
 

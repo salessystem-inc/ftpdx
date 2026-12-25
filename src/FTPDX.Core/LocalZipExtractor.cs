@@ -367,7 +367,7 @@ public static class LocalZipExtractor
 
             foreach (string seg in segments)
             {
-                ValidateSinglePathSegmentStrict(seg, entry.FullName);
+                ValidateSinglePathSegmentStrict(seg, rawEntry);
             }
 
             string checkOut = destDir;
