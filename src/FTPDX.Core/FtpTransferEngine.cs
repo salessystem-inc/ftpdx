@@ -739,8 +739,7 @@ public record UploadBackupSummary(
     int MismatchedManifestEntryCount = 0,
     bool SecurityRejected = false,
     int UnexpectedWorkerExceptionCount = 0,
-    TransferPerformanceReport? PerformanceReport = null,
-    int DirectOverwriteUnverifiedSizeCount = 0);
+    TransferPerformanceReport? PerformanceReport = null);
 
 public record TransferResult(
     int Completed,
@@ -756,7 +755,8 @@ public record TransferResult(
     bool SecurityRejected = false,
     string? FatalAbortReason = null,
     int UnexpectedWorkerExceptionCount = 0,
-    TransferPerformanceReport? PerformanceReport = null);
+    TransferPerformanceReport? PerformanceReport = null,
+    int DirectOverwriteUnverifiedSizeCount = 0);
 
 public record PreviewTopEntry(
     string TopName,

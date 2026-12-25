@@ -1,3 +1,9 @@
+## [2.6.13] - 2026-12-26
+
+### ビルド修正（`TransferResult.DirectOverwriteUnverifiedSizeCount` 定義位置修正）
+- **`src/FTPDX.Core/FtpTransferEngine.cs`**: v2.6.12 で直前の `UploadBackupSummary` レコード末尾へ誤追加されていた `int DirectOverwriteUnverifiedSizeCount = 0` を取り除き、本来の対象である `TransferResult` レコード（L759）へ正しく定義して `CS0117` / `CS1061` / `CS1739` コンパイルエラーを解消。
+- v2.6.12 の全 6 件レビュー修正（P1×2・P2×4）・結合／障害注入回帰テスト 4 件・ジャーナル Schema 13・保全マニフェスト Schema 3 は維持。
+
 ## [2.6.12] - 2026-12-26
 
 ### Auto-Recovery 3.0 統合安定化 ― v2.6.11 レビュー全 6 件（P1×2・P2×4）完全修正・結合／障害注入回帰テスト拡充（Schema 13 / マニフェスト Schema 3 維持）

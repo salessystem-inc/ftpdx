@@ -7,7 +7,7 @@ using System.Threading;
 namespace FTPDX;
 
 /// <summary>
-/// v2.6.12 (§10): ブックマーク単位で設定可能なアップロード転送方式。
+/// v2.6.13 (§10): ブックマーク単位で設定可能なアップロード転送方式。
 /// ・StandardSafe (既定): 安全な二段階切替＋Auto-Recovery 3.0 による高速自動復帰。
 /// ・StrictSafe: 厳格な変更管理・承認・詳細検証を優先。
 /// ・DirectOverwriteFast (任意・既定 OFF): TEMP/OLD 二段階退避を省略して直接上書き転送する速度優先モード。
@@ -21,7 +21,7 @@ public enum UploadTransferMode
 }
 
 /// <summary>
-/// v2.6.12 (§6): 接続時および再アップロード時の復旧候補優先度。
+/// v2.6.13 (§6): 接続時および再アップロード時の復旧候補優先度。
 /// </summary>
 public enum AutoRecoveryPriorityTier
 {
@@ -46,7 +46,7 @@ public sealed record AutoRecovery3BackgroundProgress(
     bool IsCompleted);
 
 /// <summary>
-/// v2.6.12 (§11): 実機障害の原因切り分け（サーバー・通信経路・接続管理・内部タイムアウト・復旧競合）に必要な構造化診断スナップショット。
+/// v2.6.13 (§11): 実機障害の原因切り分け（サーバー・通信経路・接続管理・内部タイムアウト・復旧競合）に必要な構造化診断スナップショット。
 /// </summary>
 public sealed record AutoRecovery3DiagnosticsSnapshot(
     string AppVersion,
@@ -124,11 +124,11 @@ public sealed record AutoRecovery3DiagnosticsSnapshot(
 }
 
 /// <summary>
-/// v2.6.12 (§11): スレッドセーフな Auto-Recovery 3.0 セッション診断コレクタ。
+/// v2.6.13 (§11): スレッドセーフな Auto-Recovery 3.0 セッション診断コレクタ。
 /// </summary>
 public sealed class AutoRecovery3SessionDiagnostics
 {
-    public const string CurrentAppVersion = "2.6.12";
+    public const string CurrentAppVersion = "2.6.13";
 
     private readonly string _protocol;
     private readonly ConcurrentDictionary<string, int> _ftpReplyCodes = new(StringComparer.Ordinal);
@@ -234,7 +234,7 @@ public sealed class AutoRecovery3SessionDiagnostics
 }
 
 /// <summary>
-/// v2.6.12 (Auto-Recovery 3.0): 復旧優先度分類・Standard モードの一時障害復元許可判定・
+/// v2.6.13 (Auto-Recovery 3.0): 復旧優先度分類・Standard モードの一時障害復元許可判定・
 /// 任意の直接上書きモード安全ゲートを一元管理する静的ヘルパー。
 /// </summary>
 public static class AutoRecovery3Classifier
@@ -278,7 +278,7 @@ public static class AutoRecovery3Classifier
     }
 
     /// <summary>
-    /// v2.6.12 (§5): Standard モードにおいて、過去の一時通信障害 (TransientUnknown) 由来で
+    /// v2.6.13 (§5): Standard モードにおいて、過去の一時通信障害 (TransientUnknown) 由来で
     /// MAIN=NotFound かつ管理 OLD (.ftpdxold) のみ残存し、サイズ一致・バックアップ不要・期待ハッシュ未記録のため
     /// 従来の厳格ハッシュ必須条件で永久停止していた復旧候補を安全に OLD->MAIN 復元できるか判定する。
     /// ・SizeOrContentMismatch / ThirdPartyConcurrentModification / UnspecifiedLegacy / Strict モード /
@@ -307,7 +307,7 @@ public static class AutoRecovery3Classifier
     }
 
     /// <summary>
-    /// v2.6.12 (§10): 任意の直接上書きモード (DirectOverwriteFast) をこのファイル転送へ適用してよいか厳格判定する。
+    /// v2.6.13 (§10): 任意の直接上書きモード (DirectOverwriteFast) をこのファイル転送へ適用してよいか厳格判定する。
     /// 既定 OFF であり、StrictConfirm・ReadOnly・サーバー退避有効・必須バックアップ不備・未解決復旧ジャーナル存在時は強制ブロックする。
     /// </summary>
     public static AutoRecovery3DirectOverwriteDecision EvaluateDirectOverwriteFast(
@@ -342,7 +342,7 @@ public static class AutoRecovery3Classifier
     }
 
     /// <summary>
-    /// v2.6.12 (P1-01): グローバル復旧モードとブックマーク単位の転送モードから実効復旧モードを一元決定する。
+    /// v2.6.13 (P1-01): グローバル復旧モードとブックマーク単位の転送モードから実効復旧モードを一元決定する。
     /// ・グローバルが Strict、またはブックマークが StrictSafe の場合は常に AutoRecoveryMode.Strict を適用する。
     /// ・StandardSafe / DirectOverwriteFast でグローバルが Standard の場合は AutoRecoveryMode.Standard を維持する。
     /// </summary>
@@ -357,7 +357,7 @@ public static class AutoRecovery3Classifier
 }
 
 /// <summary>
-/// v2.6.12 (P2-02): 復旧バッチにおける各ジャーナルエントリ単位の処理結果分類。
+/// v2.6.13 (P2-02): 復旧バッチにおける各ジャーナルエントリ単位の処理結果分類。
 /// </summary>
 public enum AutoRecovery3EntryDisposition
 {
@@ -373,7 +373,7 @@ public enum AutoRecovery3EntryDisposition
 }
 
 /// <summary>
-/// v2.6.12 (P2-02): 復旧バッチの正確なエントリ単位集計結果。
+/// v2.6.13 (P2-02): 復旧バッチの正確なエントリ単位集計結果。
 /// </summary>
 public sealed record AutoRecovery3BatchBreakdown(
     int TotalTargetCandidates,
@@ -393,7 +393,7 @@ public sealed record AutoRecovery3BatchBreakdown(
         ConnectFailedUnprocessedCount;
 
     /// <summary>
-    /// v2.6.12 (P2-04): 接続先スコープ内の全未解決エントリ母集団（内訳合計と常に完全一致する唯一の基準）。
+    /// v2.6.13 (P2-04): 接続先スコープ内の全未解決エントリ母集団（内訳合計と常に完全一致する唯一の基準）。
     /// </summary>
     public int TotalPendingEntries =>
         AutoResolvedCount +
@@ -407,7 +407,7 @@ public sealed record AutoRecovery3BatchBreakdown(
 }
 
 /// <summary>
-/// v2.6.12 (P2-01): バックグラウンド接続復旧とアクティブ転送（通常アップロード・プレビュー転送・
+/// v2.6.13 (P2-01): バックグラウンド接続復旧とアクティブ転送（通常アップロード・プレビュー転送・
 /// 失敗ファイル再送・ダウンロード）間のパス単位排他制御およびセッション分離を管理するコーディネータ。
 /// ・競合しない別パスの通常転送はバックグラウンド復旧の完了を待たずに即座に進行可能。
 /// ・バックグラウンド復旧が現在 claim 中の同一パスに対してのみ、2秒で打ち切らず解放完了まで安全待機する。

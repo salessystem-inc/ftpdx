@@ -1,3 +1,9 @@
+## [2.6.13] - 2026-12-26
+
+### Build Fix (`TransferResult.DirectOverwriteUnverifiedSizeCount` Parameter Placement)
+- **`src/FTPDX.Core/FtpTransferEngine.cs`**: Moved `int DirectOverwriteUnverifiedSizeCount = 0` from `UploadBackupSummary` to `TransferResult`, resolving `CS0117` / `CS1061` / `CS1739`.
+- All 6 v2.6.12 review fixes, 4 integration/fault-injection tests, Journal Schema 13, and Manifest Schema 3 remain unchanged.
+
 ## [2.6.12] - 2026-12-26
 
 ### Auto-Recovery 3.0 Stabilization — All 6 v2.6.11 Review Findings (2 P1 + 4 P2) Resolved + Integration & Fault-Injection Tests (Journal Schema 13 & Manifest Schema 3 Preserved)
