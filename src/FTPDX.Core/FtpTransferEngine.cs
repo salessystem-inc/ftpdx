@@ -5754,7 +5754,9 @@ public class FtpTransferEngine : IAsyncDisposable
     private CancellationTokenSource? _backgroundRecoveryCts;
     private Task? _backgroundRecoveryTask;
     private readonly List<Task> _trackedBackgroundRecoveryTasks = new();
+    private const int MaxBackgroundAutoResumeAttempts = 3;
     private volatile bool _backgroundRecoveryNeedsResumeAfterTransfer;
+    private int _backgroundRecoveryAutoResumeCount;
     private Action<string>? _backgroundRecoveryLogCallback;
     internal readonly AutoRecovery3BackgroundCoordinator _backgroundRecoveryCoordinator = new();
 
@@ -7640,6 +7642,11 @@ public class FtpTransferEngine : IAsyncDisposable
                 deferLowPriorityWhenLarge: isLargeBacklog);
             LastAutoRecoveryDiagnostics = connectRecSummary.Diagnostics;
 
+            lock (_backgroundRecoveryLifecycleLock)
+            {
+                _backgroundRecoveryAutoResumeCount = 0;
+                _backgroundRecoveryNeedsResumeAfterTransfer = false;
+            }
             if (effectiveMode == AutoRecoveryMode.Standard &&
                 connectRecSummary.StillPendingCount > 0 &&
                 !ct.IsCancellationRequested)
@@ -7651,7 +7658,8 @@ public class FtpTransferEngine : IAsyncDisposable
                     _activeSessionId,
                     effectiveMode,
                     log,
-                    connectRecSummary.StillPendingCount);
+                    connectRecSummary.StillPendingCount,
+                    initialBreakdown: connectRecSummary.Breakdown);
             }
         }
 
@@ -7710,23 +7718,37 @@ public class FtpTransferEngine : IAsyncDisposable
         }
     }
 
-    private void TryResumeBackgroundRecoveryAfterTransferIfNeeded(
+    /// <summary>
+    /// v2.6.16 (P2-01): 通常転送終了時およびバックグラウンド復旧タスク終了時の双方から呼び出される
+    /// 一元的な自動再開コーディネータ。
+    /// ・通常転送がバックグラウンド復旧より先に完了した場合でも、バックグラウンド終了時の finally 側から確実に再開を起動。
+    /// ・セッション一致・重複起動防止・Circuit Breaker クールダウン考慮・最大再試行回数 (MaxBackgroundAutoResumeAttempts) を強制。
+    /// </summary>
+    internal void TryResumeBackgroundRecoveryIfNeeded(
         FtpConnectionInfo info,
         FtpProfile? profile,
         FtpEncryptionMode? lockedEnc,
         string sessionId,
-        Action<string> log)
+        Action<string> log,
+        bool callerIsBackgroundTaskEnding = false)
     {
         if (_backgroundRecoveryCoordinator.HasActiveTransferBatch) return;
         if (!string.Equals(_activeSessionId, sessionId, StringComparison.Ordinal)) return;
         if (EffectiveAutoRecoveryMode != AutoRecoveryMode.Standard) return;
-        if (!_backgroundRecoveryNeedsResumeAfterTransfer) return;
 
+        int resumeAttemptNumber;
         lock (_backgroundRecoveryLifecycleLock)
         {
             if (!_backgroundRecoveryNeedsResumeAfterTransfer) return;
-            if (_backgroundRecoveryTask is { IsCompleted: false }) return;
+            if (!callerIsBackgroundTaskEnding && _backgroundRecoveryTask is { IsCompleted: false }) return;
+            if (_backgroundRecoveryAutoResumeCount >= MaxBackgroundAutoResumeAttempts)
+            {
+                _backgroundRecoveryNeedsResumeAfterTransfer = false;
+                return;
+            }
             _backgroundRecoveryNeedsResumeAfterTransfer = false;
+            _backgroundRecoveryAutoResumeCount++;
+            resumeAttemptNumber = _backgroundRecoveryAutoResumeCount;
         }
 
         int pendingNow = 0;
@@ -7739,12 +7761,17 @@ public class FtpTransferEngine : IAsyncDisposable
         }
         catch { }
 
-        if (pendingNow > 0 && string.Equals(_activeSessionId, sessionId, StringComparison.Ordinal))
+        if (pendingNow <= 0 || !string.Equals(_activeSessionId, sessionId, StringComparison.Ordinal))
         {
-            StartBackgroundConnectRecoveryTask(
-                info, profile, lockedEnc, sessionId, EffectiveAutoRecoveryMode,
-                _backgroundRecoveryLogCallback ?? log, pendingNow, initialDelayMs: 150);
+            return;
         }
+
+        var cb = EnableAutoRecoveryCircuitBreaker ? GetOrCreateSiteCircuitBreaker(BuildSiteKey(info)) : null;
+        int cbCooldownMs = cb != null ? (int)Math.Clamp(cb.RemainingCooldown.TotalMilliseconds, 0, 15000) : 0;
+        int delayMs = Math.Max(200 * resumeAttemptNumber, cbCooldownMs + 200);
+        StartBackgroundConnectRecoveryTask(
+            info, profile, lockedEnc, sessionId, EffectiveAutoRecoveryMode,
+            _backgroundRecoveryLogCallback ?? log, pendingNow, initialDelayMs: delayMs);
     }
 
     private void StartBackgroundConnectRecoveryTask(
@@ -7755,7 +7782,8 @@ public class FtpTransferEngine : IAsyncDisposable
         AutoRecoveryMode effectiveMode,
         Action<string> log,
         int initialRemaining,
-        int initialDelayMs = 400)
+        int initialDelayMs = 400,
+        AutoRecovery3BatchBreakdown? initialBreakdown = null)
     {
         CancellationTokenSource? prevCts;
         var bgCts = new CancellationTokenSource();
@@ -7774,15 +7802,26 @@ public class FtpTransferEngine : IAsyncDisposable
         }
 
         log($"[Auto-Recovery 3.0 バックグラウンド復旧] 接続操作を開放しつつ、残余復旧候補 {initialRemaining:N0} 件をバックグラウンドで優先順検証します。");
-        BackgroundRecoveryProgressChanged?.Invoke(new AutoRecovery3BackgroundProgress(0, initialRemaining, 0, initialRemaining, "", IsCompleted: false));
+        var startProgress = initialBreakdown != null
+            ? initialBreakdown.ToBackgroundProgress(processedCount: 0, currentRemotePath: "", isCompleted: false)
+            : new AutoRecovery3BackgroundProgress(0, initialRemaining, 0, initialRemaining, "", IsCompleted: false, AutoReverifiableCount: initialRemaining);
+        BackgroundRecoveryProgressChanged?.Invoke(startProgress);
+
+        Task? selfTask = null;
+        var startedGate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
 
         var bgTask = Task.Run(async () =>
         {
+            await startedGate.Task.ConfigureAwait(false);
+            bool canceledByCaller = false;
             try
             {
                 if (initialDelayMs > 0) await Task.Delay(initialDelayMs, bgToken).ConfigureAwait(false);
                 if (bgToken.IsCancellationRequested || !string.Equals(_activeSessionId, sessionId, StringComparison.Ordinal))
+                {
+                    canceledByCaller = true;
                     return;
+                }
 
                 var bgSummary = await RecoverPendingJournalEntriesAsync(
                     info,
@@ -7800,11 +7839,10 @@ public class FtpTransferEngine : IAsyncDisposable
                     circuitBreaker: GetOrCreateSiteCircuitBreaker(BuildSiteKey(info)),
                     preservedAuxCleanupPolicy: PreservedAuxCleanupPolicy,
                     deferLowPriorityWhenLarge: false,
-                    onEntryProgress: (processed, total, resolved, curPath) =>
+                    onBreakdownProgress: (bdLive, processedSoFar, curPath) =>
                     {
                         if (!string.Equals(_activeSessionId, sessionId, StringComparison.Ordinal)) return;
-                        BackgroundRecoveryProgressChanged?.Invoke(new AutoRecovery3BackgroundProgress(
-                            processed, total, resolved, Math.Max(0, total - processed), curPath, IsCompleted: false));
+                        BackgroundRecoveryProgressChanged?.Invoke(bdLive.ToBackgroundProgress(processedSoFar, curPath, isCompleted: false));
                     },
                     backgroundCoordinator: _backgroundRecoveryCoordinator,
                     isSessionStillActive: () => string.Equals(_activeSessionId, sessionId, StringComparison.Ordinal)).ConfigureAwait(false);
@@ -7816,14 +7854,24 @@ public class FtpTransferEngine : IAsyncDisposable
                 {
                     _backgroundRecoveryNeedsResumeAfterTransfer = true;
                 }
-                int finalRem = bd != null
-                    ? bd.TotalStillPending + bd.ManualReviewCount
-                    : bgSummary.StillPendingCount + bgSummary.ManualReviewCount;
-                int totalDenom = bd != null ? bd.TotalPendingEntries : Math.Max(initialRemaining, bgSummary.CandidatesFound);
-                BackgroundRecoveryProgressChanged?.Invoke(new AutoRecovery3BackgroundProgress(
-                    bgSummary.Diagnostics.EvaluatedEntries, Math.Max(1, totalDenom), bgSummary.AutoResolvedCount, finalRem, "", IsCompleted: true));
+                // v2.6.16 (P2-03): dispositions 由来の唯一の Breakdown から完了進捗を生成し、未解決総数と各内訳を完全一致させる
+                var doneProgress = bd != null
+                    ? bd.ToBackgroundProgress(bgSummary.Diagnostics.EvaluatedEntries, "", isCompleted: true)
+                    : new AutoRecovery3BackgroundProgress(
+                        bgSummary.Diagnostics.EvaluatedEntries,
+                        Math.Max(initialRemaining, bgSummary.CandidatesFound),
+                        bgSummary.AutoResolvedCount,
+                        bgSummary.StillPendingCount + bgSummary.ManualReviewCount,
+                        "",
+                        IsCompleted: true,
+                        AutoReverifiableCount: bgSummary.StillPendingCount,
+                        ManualReviewCount: bgSummary.ManualReviewCount);
+                BackgroundRecoveryProgressChanged?.Invoke(doneProgress);
             }
-            catch (OperationCanceledException) { }
+            catch (OperationCanceledException)
+            {
+                canceledByCaller = true;
+            }
             catch (Exception ex)
             {
                 if (string.Equals(_activeSessionId, sessionId, StringComparison.Ordinal))
@@ -7832,13 +7880,33 @@ public class FtpTransferEngine : IAsyncDisposable
                     log($"[Auto-Recovery 3.0 バックグラウンド復旧中断] {ex.Message}");
                 }
             }
+            finally
+            {
+                bool shouldCheckResume = false;
+                lock (_backgroundRecoveryLifecycleLock)
+                {
+                    if (ReferenceEquals(_backgroundRecoveryTask, selfTask))
+                    {
+                        _backgroundRecoveryTask = null;
+                        shouldCheckResume = !canceledByCaller && _backgroundRecoveryNeedsResumeAfterTransfer;
+                    }
+                }
+                if (shouldCheckResume &&
+                    !_backgroundRecoveryCoordinator.HasActiveTransferBatch &&
+                    string.Equals(_activeSessionId, sessionId, StringComparison.Ordinal))
+                {
+                    TryResumeBackgroundRecoveryIfNeeded(info, profile, lockedEnc, sessionId, log, callerIsBackgroundTaskEnding: true);
+                }
+            }
         }, CancellationToken.None);
 
+        selfTask = bgTask;
         lock (_backgroundRecoveryLifecycleLock)
         {
             _backgroundRecoveryTask = bgTask;
             _trackedBackgroundRecoveryTasks.Add(bgTask);
         }
+        startedGate.TrySetResult(true);
     }
 
     internal sealed class AutoRecoveryRemoteOps
@@ -12546,7 +12614,8 @@ public class FtpTransferEngine : IAsyncDisposable
         bool deferLowPriorityWhenLarge = false,
         Action<int, int, int, string>? onEntryProgress = null,
         AutoRecovery3BackgroundCoordinator? backgroundCoordinator = null,
-        Func<bool>? isSessionStillActive = null)
+        Func<bool>? isSessionStillActive = null,
+        Action<AutoRecovery3BatchBreakdown, int, string>? onBreakdownProgress = null)
     {
         var opt = options ?? new AutoRecovery2Options();
         var metrics = new AutoRecovery2MetricsCollector { Mode = opt.Mode };
@@ -12643,6 +12712,7 @@ public class FtpTransferEngine : IAsyncDisposable
                     case AutoRecovery3EntryDisposition.DeferredLowPriority: cDef++; break;
                     case AutoRecovery3EntryDisposition.ConnectFailedUnprocessed: cConnFail++; break;
                     case AutoRecovery3EntryDisposition.PreservationProtected: cPres++; break;
+                    case AutoRecovery3EntryDisposition.Unprocessed: cTrans++; break;
                     default: cTimedOut++; break;
                 }
             }
@@ -12746,6 +12816,10 @@ public class FtpTransferEngine : IAsyncDisposable
 
                 bgProcessedIdx++;
                 onEntryProgress?.Invoke(bgProcessedIdx, candidates.Count, bgResolvedCnt, cand.RemotePath);
+                if (onBreakdownProgress != null)
+                {
+                    onBreakdownProgress(BuildUnifiedBreakdown(), bgProcessedIdx, cand.RemotePath);
+                }
 
                 if (!client.IsConnected)
                 {
@@ -12900,7 +12974,7 @@ public class FtpTransferEngine : IAsyncDisposable
         string reasonBreakdown = diag.ManualReviewReasonCounts is { Count: > 0 }
             ? " / 停止理由内訳: " + string.Join(", ", diag.ManualReviewReasonCounts.OrderByDescending(kv => kv.Value).Select(kv => $"{kv.Key}={kv.Value}件"))
             : "";
-        log($"[Auto-Recovery 3.0 結果] 母集団={breakdown.TotalPendingEntries}件 / 自動解決={breakdown.AutoResolvedCount}件 (過去保留救済={diag.PriorManualReviewResolvedCount}件) / 再検証・未処理={breakdown.TotalStillPending}件 (一時={breakdown.TransientReverifyPendingCount}, 時間切={breakdown.TimedOutUnprocessedCount}, 後回={breakdown.DeferredLowPriorityCount}, 接続失敗={breakdown.ConnectFailedUnprocessedCount}) / 他プロセス={breakdown.InProgressOtherProcessCount}件 / 保全保護={breakdown.PreservationProtectedCount}件 / 要手動確認={breakdown.ManualReviewCount}件{reasonBreakdown}");
+        log($"[Auto-Recovery 3.0 結果] 母集団={breakdown.TotalPendingEntries}件 / 自動解決={breakdown.AutoResolvedCount}件 (過去保留救済={diag.PriorManualReviewResolvedCount}件) / 未解決総計={breakdown.TotalUnresolvedCount}件 [自動再検証可能={breakdown.TotalStillPending}件 (一時={breakdown.TransientReverifyPendingCount}, 時間切={breakdown.TimedOutUnprocessedCount}, 後回={breakdown.DeferredLowPriorityCount}, 接続失敗={breakdown.ConnectFailedUnprocessedCount}) / 要手動確認={breakdown.ManualReviewCount}件 / 他プロセス={breakdown.InProgressOtherProcessCount}件 / 保全保護={breakdown.PreservationProtectedCount}件]{reasonBreakdown}");
         return new OnDemandAutoRecoverySummary(
             CandidatesFound: breakdown.TotalPendingEntries,
             AutoResolvedCount: breakdown.AutoResolvedCount,
@@ -19948,11 +20022,16 @@ public class FtpTransferEngine : IAsyncDisposable
 
     public sealed record ManualRetrySourceChangeNotice(
         FailedTransferItem Item,
-        string Reason);
+        string Reason,
+        UploadSourceFileIdentity? DetectedCurrentIdentity = null);
+
+    public sealed record ManualRetryApprovalResult(
+        List<FailedTransferItem> ApprovedItems,
+        List<FailedTransferItem> HeldItems);
 
     /// <summary>
-    /// v2.5.8 (P2-01): 利用者による手動再試行の前に、過去の自動リトライ用同一性情報 (ExpectedSourceIdentity / SourceIdentity)
-    /// を持つアップロード項目について送信元の変更有無を検出する（自動解除は一切行わない）。
+    /// v2.5.8 / v2.6.16 (P1-02): 利用者による手動再試行の前に、変更されたアップロード送信元を検出し、
+    /// 確認ダイアログ表示時点の最新同一性情報 (DetectedCurrentIdentity / SHA-256) を確定保持する。
     /// </summary>
     public static List<ManualRetrySourceChangeNotice> DetectChangedUploadSourcesForManualRetry(
         IReadOnlyList<FailedTransferItem> items)
@@ -19969,41 +20048,49 @@ public class FtpTransferEngine : IAsyncDisposable
             {
                 if (!VerifyUploadSourceMatchesIdentity(item.Job.LocalPath, expectedId, verifySha256: true, out var mismatch))
                 {
-                    notices.Add(new ManualRetrySourceChangeNotice(item, mismatch ?? "送信元ファイルが変更または消失しました"));
+                    var detectedId = TryCaptureUploadSourceIdentity(item.Job.LocalPath, computeSha256: true);
+                    string reason = detectedId == null
+                        ? $"{mismatch ?? "送信元ファイルが変更または消失しました"}（現在のファイル同一性を読み取れません）"
+                        : (mismatch ?? "送信元ファイルが変更または消失しました");
+                    notices.Add(new ManualRetrySourceChangeNotice(item, reason, detectedId));
                 }
             }
             else if (item.FailureKind == TransferFailureKind.SourceMissingOrChanged)
             {
-                string detail = File.Exists(item.Job.LocalPath)
+                var detectedId = TryCaptureUploadSourceIdentity(item.Job.LocalPath, computeSha256: true);
+                string detail = detectedId != null
                     ? "前回の試行後に送信元ファイルの変更が検知されました"
-                    : "送信元ローカルファイルが存在しません";
-                notices.Add(new ManualRetrySourceChangeNotice(item, detail));
+                    : "送信元ローカルファイルが存在しないか読み取れません";
+                notices.Add(new ManualRetrySourceChangeNotice(item, detail, detectedId));
             }
         }
         return notices;
     }
 
     /// <summary>
-    /// v2.5.8 (P2-01): 利用者が変更後の送信元ファイルを明示的に確認・承認した後にのみ呼び出し、
-    /// 古い自動リトライ用 ExpectedSourceIdentity を最新のファイルサイズへ更新して手動再試行へ進める。
-    /// （StrictConfirm・バックアップ・作業フォルダ・接続先・復旧保留ジャーナルの保護は一切緩和しない）
+    /// v2.6.16 (P1-02): 利用者が変更を承認したファイルについて、確認ダイアログ生成時点の同一性情報
+    /// (DetectedCurrentIdentity) と現在の実ファイルを SHA-256 含め再照合する。
+    /// ・読取失敗・消失・確認画面表示中の再変更・不在からの再生成を検知した場合、保護情報 (SourceIdentity / ExpectedSourceIdentity)
+    ///   を絶対に null へ解除せず、該当ファイルのみ HeldItems へ分離して再確認保留とする（他の承認済み・未変更項目は継続許可）。
     /// </summary>
-    public static List<FailedTransferItem> ApproveChangedSourcesForManualRetry(
+    public static ManualRetryApprovalResult ApproveChangedSourcesForManualRetryDetailed(
         IReadOnlyList<FailedTransferItem> items,
         IReadOnlyList<ManualRetrySourceChangeNotice>? approvedNotices = null)
     {
-        if (items == null || items.Count == 0) return new List<FailedTransferItem>();
+        var approved = new List<FailedTransferItem>();
+        var held = new List<FailedTransferItem>();
+        if (items == null || items.Count == 0) return new ManualRetryApprovalResult(approved, held);
+
         var effectiveNotices = approvedNotices ?? DetectChangedUploadSourcesForManualRetry(items);
-        var approvedKeys = new HashSet<(string Remote, string Local, TransferJobKind Kind)>();
+        var noticeByKey = new Dictionary<(string Remote, string Local, TransferJobKind Kind), ManualRetrySourceChangeNotice>();
         foreach (var n in effectiveNotices)
         {
             if (n?.Item?.Job != null)
             {
-                approvedKeys.Add((n.Item.Job.RemotePath ?? "", n.Item.Job.LocalPath ?? "", n.Item.Job.Kind));
+                noticeByKey[(n.Item.Job.RemotePath ?? "", n.Item.Job.LocalPath ?? "", n.Item.Job.Kind)] = n;
             }
         }
 
-        var approved = new List<FailedTransferItem>(items.Count);
         foreach (var item in items)
         {
             if (item?.Job == null || !item.Job.IsUpload || item.Job.Kind != TransferJobKind.FileTransfer)
@@ -20012,39 +20099,98 @@ public class FtpTransferEngine : IAsyncDisposable
                 continue;
             }
             var key = (item.Job.RemotePath ?? "", item.Job.LocalPath ?? "", item.Job.Kind);
-            if (!approvedKeys.Contains(key))
+            if (!noticeByKey.TryGetValue(key, out var notice))
             {
+                // 未変更・承認対象外ファイルは既存同一性情報を維持し ExpectedSourceIdentity へ確実に引き継ぐ
                 var preservedId = item.Job.ExpectedSourceIdentity ?? item.SourceIdentity;
                 approved.Add(preservedId != null && item.Job.ExpectedSourceIdentity == null
                     ? item with { Job = item.Job with { ExpectedSourceIdentity = preservedId } }
                     : item);
                 continue;
             }
-            var confirmedNewId = TryCaptureUploadSourceIdentity(item.Job.LocalPath, computeSha256: true);
-            long updatedSize = confirmedNewId?.Size ?? item.Job.Size;
-            if (confirmedNewId == null)
+
+            var existingProtectionId = item.Job.ExpectedSourceIdentity ?? item.SourceIdentity;
+            var liveId = TryCaptureUploadSourceIdentity(item.Job.LocalPath, computeSha256: true);
+            if (liveId == null || string.IsNullOrWhiteSpace(liveId.Sha256))
             {
-                try
+                // 読取失敗・ファイル消失時は保護情報を一切解除せず、この項目のみ再確認保留へ分離
+                held.Add(item with
                 {
-                    if (File.Exists(item.Job.LocalPath))
-                    {
-                        updatedSize = new FileInfo(item.Job.LocalPath).Length;
-                    }
-                }
-                catch { }
+                    ErrorMessage = $"承認時に送信元ファイルの同一性(SHA-256)を取得できなかったため、保護情報を維持したまま再確認保留としました: {item.Job.LocalPath}",
+                    FailureKind = TransferFailureKind.SourceMissingOrChanged,
+                    SourceIdentity = existingProtectionId,
+                    Job = existingProtectionId != null
+                        ? item.Job with { ExpectedSourceIdentity = existingProtectionId }
+                        : item.Job
+                });
+                continue;
+            }
+
+            if (notice.DetectedCurrentIdentity == null)
+            {
+                // 確認ダイアログ表示時点で不在/読取不能だったファイルが再生成された場合も未確認内容を送信しない
+                held.Add(item with
+                {
+                    ErrorMessage = $"確認ダイアログ表示時点では存在または読取確認できなかった送信元ファイルが再生成されたため、保護情報を維持したまま再確認保留としました: {item.Job.LocalPath}",
+                    FailureKind = TransferFailureKind.SourceMissingOrChanged,
+                    SourceIdentity = existingProtectionId,
+                    Job = existingProtectionId != null
+                        ? item.Job with { ExpectedSourceIdentity = existingProtectionId }
+                        : item.Job
+                });
+                continue;
+            }
+
+            bool matchesDetected =
+                liveId.Size == notice.DetectedCurrentIdentity.Size &&
+                liveId.LastWriteUtcTicks == notice.DetectedCurrentIdentity.LastWriteUtcTicks &&
+                liveId.CreationUtcTicks == notice.DetectedCurrentIdentity.CreationUtcTicks &&
+                !string.IsNullOrWhiteSpace(notice.DetectedCurrentIdentity.Sha256) &&
+                string.Equals(liveId.Sha256, notice.DetectedCurrentIdentity.Sha256, StringComparison.OrdinalIgnoreCase);
+
+            if (!matchesDetected)
+            {
+                // 確認ダイアログ表示中にファイルが再変更された場合も未承認内容を送信せず再確認保留
+                held.Add(item with
+                {
+                    ErrorMessage = $"確認ダイアログ表示中に送信元ファイルがさらに変更されたため、未承認内容の送信を防ぐ目的で再確認保留としました: {item.Job.LocalPath}",
+                    FailureKind = TransferFailureKind.SourceMissingOrChanged,
+                    SourceIdentity = existingProtectionId,
+                    Job = existingProtectionId != null
+                        ? item.Job with { ExpectedSourceIdentity = existingProtectionId }
+                        : item.Job
+                });
+                continue;
             }
 
             approved.Add(item with
             {
-                SourceIdentity = confirmedNewId,
+                SourceIdentity = liveId,
                 Job = item.Job with
                 {
-                    Size = updatedSize,
-                    ExpectedSourceIdentity = confirmedNewId
+                    Size = liveId.Size,
+                    ExpectedSourceIdentity = liveId
                 }
             });
         }
-        return approved;
+
+        return new ManualRetryApprovalResult(approved, held);
+    }
+
+    /// <summary>
+    /// 後方互換ラッパー: ApprovedItems と（保護情報を維持した）HeldItems を返却する。
+    /// GUI 経路では ApproveChangedSourcesForManualRetryDetailed を使用して HeldItems を再確認保留へ分離する。
+    /// </summary>
+    public static List<FailedTransferItem> ApproveChangedSourcesForManualRetry(
+        IReadOnlyList<FailedTransferItem> items,
+        IReadOnlyList<ManualRetrySourceChangeNotice>? approvedNotices = null)
+    {
+        var detailed = ApproveChangedSourcesForManualRetryDetailed(items, approvedNotices);
+        if (detailed.HeldItems.Count == 0) return detailed.ApprovedItems;
+        var combined = new List<FailedTransferItem>(detailed.ApprovedItems.Count + detailed.HeldItems.Count);
+        combined.AddRange(detailed.ApprovedItems);
+        combined.AddRange(detailed.HeldItems);
+        return combined;
     }
 
     internal static TransferJob AttachPreservedSourceIdentityToRetryJob(FailedTransferItem item)
@@ -28225,8 +28371,10 @@ public class FtpTransferEngine : IAsyncDisposable
             .Where(k => !string.IsNullOrEmpty(k))
             .Distinct(StringComparer.Ordinal)
             .ToList();
+        // v2.6.16 (P2-02): バッチ全体の開始前待機を廃止し、登録のみを即時完了する。
+        // 実際にバックグラウンド復旧が claim 中の個別ファイルのみを非ブロッキングで保留キューへ分離し、
+        // 非競合ファイル（例: 10,000 件中 9,999 件）は待機ゼロで即座に高速転送を開始する。
         using var activeTransferBatchFence = _backgroundRecoveryCoordinator.RegisterActiveTransferBatch(batchTargetCoordKeys);
-        await _backgroundRecoveryCoordinator.WaitForConflictingBackgroundClaimsReleasedAsync(batchTargetCoordKeys, ct).ConfigureAwait(false);
 
         async ValueTask DisposeQueueClientsAsync(ConcurrentQueue<IRemoteStorageClient>? q)
         {
@@ -28293,7 +28441,35 @@ public class FtpTransferEngine : IAsyncDisposable
             if (priorScan > TimeSpan.Zero) pipelineTracker.RecordDiscoveryDuration(priorScan);
         }
 
+        // v2.6.16 (P2-02): 現在のバックグラウンド復旧と競合している個別ジョブだけを分離し、
+        // 非競合ジョブを最優先で即時投入・並列転送する（競合ジョブはワーカー枠を一切占有せずに解放待ち後へ投入）。
+        var immediateIndexedJobs = new List<(int Index, TransferJob Job)>(orderedIndexedJobs.Count);
+        List<((int Index, TransferJob Job) Entry, string CoordKey)>? deferredConflictingJobs = null;
+        if (_backgroundRecoveryCoordinator.ActiveBackgroundClaimCount > 0)
+        {
+            foreach (var entry in orderedIndexedJobs)
+            {
+                string coordKey = !string.IsNullOrWhiteSpace(entry.Job.RemotePath)
+                    ? BuildBackgroundCoordinationKey(sessionId, connInfoSnapshot, entry.Job.RemotePath, alreadyCanonical: false)
+                    : "";
+                if (!string.IsNullOrEmpty(coordKey) && _backgroundRecoveryCoordinator.IsPathClaimedByBackground(coordKey))
+                {
+                    deferredConflictingJobs ??= new List<((int Index, TransferJob Job), string)>();
+                    deferredConflictingJobs.Add((entry, coordKey));
+                }
+                else
+                {
+                    immediateIndexedJobs.Add(entry);
+                }
+            }
+        }
+        else
+        {
+            immediateIndexedJobs.AddRange(orderedIndexedJobs);
+        }
+
         BoundedPipelineJobQueue<(int Index, TransferJob Job)>? boundedPipelineQueue = null;
+        Channel<(int Index, TransferJob Job)>? sequentialChannelForDeferred = null;
         ChannelReader<(int Index, TransferJob Job)> activeJobReader;
         if (pipelineDecision.UseAutoPipeline)
         {
@@ -28307,11 +28483,18 @@ public class FtpTransferEngine : IAsyncDisposable
         else
         {
             var sequentialChannel = Channel.CreateUnbounded<(int Index, TransferJob Job)>(new UnboundedChannelOptions { SingleWriter = true });
-            foreach (var entry in orderedIndexedJobs)
+            foreach (var entry in immediateIndexedJobs)
             {
                 sequentialChannel.Writer.TryWrite(entry);
             }
-            sequentialChannel.Writer.Complete();
+            if (deferredConflictingJobs is { Count: > 0 })
+            {
+                sequentialChannelForDeferred = sequentialChannel;
+            }
+            else
+            {
+                sequentialChannel.Writer.Complete();
+            }
             activeJobReader = sequentialChannel.Reader;
         }
 
@@ -28851,27 +29034,59 @@ public class FtpTransferEngine : IAsyncDisposable
         if (initialReusableClientCount > 0) autoCommand2Ctx.RecordConnectionReuse(initialReusableClientCount);
         Task? pipelineProducerTask = null;
         CancellationTokenSource? pipelineProducerCts = null;
+        async Task EnqueueDeferredConflictingJobsAsync(
+            List<((int Index, TransferJob Job) Entry, string CoordKey)> deferredList,
+            Func<(int Index, TransferJob Job), CancellationToken, ValueTask> enqueueAsync,
+            CancellationToken prodToken)
+        {
+            // 各競合パスの claim 解放を並列監視し、解放されたジョブから順に即時転送キューへ投入（ワーカー枠を占有しない）
+            var pendingWaiters = deferredList.Select(d => (
+                d.Entry,
+                WaitTask: _backgroundRecoveryCoordinator.WaitForConflictingBackgroundClaimsReleasedAsync(new[] { d.CoordKey }, prodToken)
+            )).ToList();
+
+            while (pendingWaiters.Count > 0)
+            {
+                prodToken.ThrowIfCancellationRequested();
+                Task finished = await Task.WhenAny(pendingWaiters.Select(w => w.WaitTask)).ConfigureAwait(false);
+                int idxFinished = pendingWaiters.FindIndex(w => ReferenceEquals(w.WaitTask, finished));
+                if (idxFinished < 0) break;
+                var readyItem = pendingWaiters[idxFinished];
+                pendingWaiters.RemoveAt(idxFinished);
+                await readyItem.WaitTask.ConfigureAwait(false);
+                await enqueueAsync(readyItem.Entry, prodToken).ConfigureAwait(false);
+            }
+        }
+
         if (boundedPipelineQueue != null)
         {
             pipelineProducerCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             var prodToken = pipelineProducerCts.Token;
             var bQueue = boundedPipelineQueue;
             int batchSize = pipelineDecision.EffectiveBatchSize;
+            var deferredSnapshot = deferredConflictingJobs;
             pipelineProducerTask = Task.Run(async () =>
             {
                 try
                 {
                     int offset = 0;
-                    while (offset < orderedIndexedJobs.Count)
+                    while (offset < immediateIndexedJobs.Count)
                     {
                         prodToken.ThrowIfCancellationRequested();
-                        int take = Math.Min(batchSize, orderedIndexedJobs.Count - offset);
+                        int take = Math.Min(batchSize, immediateIndexedJobs.Count - offset);
                         for (int k = 0; k < take; k++)
                         {
-                            await bQueue.TryEnqueueAsync(orderedIndexedJobs[offset + k], sessionId, prodToken);
+                            await bQueue.TryEnqueueAsync(immediateIndexedJobs[offset + k], sessionId, prodToken);
                         }
                         offset += take;
                         pipelineTracker.SamplePeakMemoryBytes();
+                    }
+                    if (deferredSnapshot is { Count: > 0 })
+                    {
+                        await EnqueueDeferredConflictingJobsAsync(
+                            deferredSnapshot,
+                            async (entry, tok) => { await bQueue.TryEnqueueAsync(entry, sessionId, tok); },
+                            prodToken).ConfigureAwait(false);
                     }
                     pipelineTracker.MarkProducerCompleted();
                     bQueue.Complete();
@@ -28883,6 +29098,33 @@ public class FtpTransferEngine : IAsyncDisposable
                 catch (Exception prodEx)
                 {
                     bQueue.Complete(prodEx);
+                    throw;
+                }
+            }, CancellationToken.None);
+        }
+        else if (sequentialChannelForDeferred != null && deferredConflictingJobs is { Count: > 0 })
+        {
+            pipelineProducerCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            var prodToken = pipelineProducerCts.Token;
+            var seqCh = sequentialChannelForDeferred;
+            var deferredSnapshot = deferredConflictingJobs;
+            pipelineProducerTask = Task.Run(async () =>
+            {
+                try
+                {
+                    await EnqueueDeferredConflictingJobsAsync(
+                        deferredSnapshot,
+                        (entry, tok) => seqCh.Writer.WriteAsync(entry, tok),
+                        prodToken).ConfigureAwait(false);
+                    seqCh.Writer.TryComplete();
+                }
+                catch (OperationCanceledException)
+                {
+                    seqCh.Writer.TryComplete();
+                }
+                catch (Exception prodEx)
+                {
+                    seqCh.Writer.TryComplete(prodEx);
                     throw;
                 }
             }, CancellationToken.None);
@@ -29349,6 +29591,7 @@ public class FtpTransferEngine : IAsyncDisposable
                     bool existedAtFirstAttempt = !job.IsUpload && !requireNonOverwriteAtStart[jobIndex];
                     UploadSourceFileIdentity? firstAttemptSourceIdentity = null;
                     string? firstAttemptProvenStreamSha = null;
+                    bool firstAttemptPartialTransferWithoutFullSha = false;
 
                     RetryExecutionResult retryRes;
                     try
@@ -29429,6 +29672,19 @@ public class FtpTransferEngine : IAsyncDisposable
                                     }
                                     else if (currentUploadAttempt > 1)
                                     {
+                                        // v2.6.16 (P1-01):
+                                        // 1) 初回試行で実際にファイルデータの部分転送が始まったにもかかわらず完全な SHA-256 を証明できなかった場合は、
+                                        //    同サイズ・同タイムスタンプの内容変更を検出できないため、無条件の内部リトライを禁止して安全停止する。
+                                        // 2) 送信開始前の接続障害・4xx 拒否等 (firstAttemptPartialTransferWithoutFullSha == false) は通常リトライを許可しつつ、
+                                        //    初回確定 SHA-256 がある場合は SHA-256 一致まで厳格検証する。
+                                        if (firstAttemptPartialTransferWithoutFullSha &&
+                                            string.IsNullOrWhiteSpace(firstAttemptProvenStreamSha) &&
+                                            job.ExpectedSourceIdentity == null)
+                                        {
+                                            throw new NonRetryableTransferException(
+                                                SafeUploadOutcome.RecoveryRequired,
+                                                $"初回試行で部分転送が発生した後に送信元の完全な SHA-256 を証明できなかったため、変更済みファイルの誤再送を防ぐ目的で内部リトライを安全停止しました: {job.LocalPath}");
+                                        }
                                         var retryExpectedId = firstAttemptSourceIdentity with { Sha256 = firstAttemptProvenStreamSha };
                                         if (!VerifyUploadSourceMatchesIdentity(
                                                 job.LocalPath,
@@ -29666,11 +29922,18 @@ public class FtpTransferEngine : IAsyncDisposable
                                             {
                                                 var shaRec = workerClient?.LastUploadedStreamSha256Record;
                                                 if (shaRec != null &&
-                                                    string.Equals(shaRec.LocalPath, job.LocalPath, StringComparison.Ordinal) &&
-                                                    !string.IsNullOrWhiteSpace(shaRec.Sha256) &&
-                                                    shaRec.Sha256.Trim().Length == 64)
+                                                    string.Equals(shaRec.LocalPath, job.LocalPath, StringComparison.Ordinal))
                                                 {
-                                                    firstAttemptProvenStreamSha = shaRec.Sha256.Trim().ToLowerInvariant();
+                                                    if (shaRec.IsComplete &&
+                                                        !string.IsNullOrWhiteSpace(shaRec.Sha256) &&
+                                                        shaRec.Sha256.Trim().Length == 64)
+                                                    {
+                                                        firstAttemptProvenStreamSha = shaRec.Sha256.Trim().ToLowerInvariant();
+                                                    }
+                                                    else if (!shaRec.IsComplete && shaRec.HashedBytes > 0)
+                                                    {
+                                                        firstAttemptPartialTransferWithoutFullSha = true;
+                                                    }
                                                 }
                                             }
                                             if (preservedHandoverForJob != null)
@@ -30444,9 +30707,9 @@ public class FtpTransferEngine : IAsyncDisposable
         }
 
         activeTransferBatchFence.Dispose();
-        if (!wasCanceled && !authFailed && !transferPoolSummary.SecurityRejected)
+        if (!authFailed && !transferPoolSummary.SecurityRejected)
         {
-            TryResumeBackgroundRecoveryAfterTransferIfNeeded(connInfoSnapshot, profileSnapshot, lockedEnc, sessionId, log);
+            TryResumeBackgroundRecoveryIfNeeded(connInfoSnapshot, profileSnapshot, lockedEnc, sessionId, log);
         }
 
         return new TransferResult(

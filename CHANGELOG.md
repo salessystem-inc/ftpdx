@@ -1,3 +1,13 @@
+## [2.6.16] - 2026-12-26
+
+### Auto-Recovery 3.0 境界条件・競合解消 ― v2.6.15 徹底レビュー全 5 件（P1×2・P2×3）修正・結合／障害注入回帰テスト拡充（Schema 13 / マニフェスト Schema 3 維持）
+- **P1-01（初回 SHA-256 未取得時の内部リトライ保護）**: `UploadedStreamSha256Record` へ `IsComplete`・`HashedBytes`・`ExpectedLength` を追加し、FTP/SFTP/WebDAV/S3 全 4 クライアントで「データ送信開始前の失敗」と「部分送信開始後に EOF 未到達で SHA-256 未証明となった失敗」を明確分離。部分転送が発生して完全な SHA-256 を証明できなかった場合は内部リトライでの無条件再送を安全停止し、完全ストリーム SHA-256 確定時は同サイズ・同タイムスタンプの内容変更も確実に検出・遮断（送信開始前の通信障害は通常どおり高速リトライ、通常成功時の追加ディスク読み込み 0 件を維持）。
+- **P1-02（手動再送承認時の同一性取得失敗・確認中再変更対策）**: `ManualRetrySourceChangeNotice` に確認ダイアログ表示時点の `DetectedCurrentIdentity`（SHA-256 含む）を保持させ、`ApproveChangedSourcesForManualRetryDetailed()` を新設。承認時に読取失敗・ファイル消失・確認画面表示中の再変更・不在からの再生成を検知した場合でも `SourceIdentity` / `ExpectedSourceIdentity` を `null` へ解除せず、該当ファイルのみ `HeldItems` として再確認保留へ分離し、他の承認済み・未変更項目の転送を継続（`MainForm.cs`・`MainWindow.cs` 双方へ適用）。
+- **P2-01（バックグラウンド復旧の自動再開タイミング競合解消）**: `TryResumeBackgroundRecoveryIfNeeded()` を通常転送終了時（接続維持中のキャンセル時含む）とバックグラウンド復旧タスクの `finally` 終了時の双方から一元呼び出し。通常転送がバックグラウンド復旧より先に完了しても取りこぼさず自動再開し、セッション一致・Circuit Breaker クールダウン・上限 3 回の再開制限で無限リトライや重複起動を防止。
+- **P2-02（1 件の復旧競合による大量転送バッチ全体の待機解消）**: `ExecuteJobsAsync()` からバッチ開始前の全件待機を廃止し、実際にバックグラウンド復旧が claim 中の個別ジョブのみを非ブロッキング保留キューへ分離。非競合ファイル（例: 10,000 件中 9,999 件）は待機ゼロで即座に並列転送を開始し、競合ジョブはワーカー枠を一切占有せずに claim 解放と同時に転送キューへ自動投入（`AutoPipeline` ON/OFF 双方対応）。
+- **P2-03（復旧進捗表示・残存件数の単一ソース統一）**: `AutoRecovery3BatchBreakdown.TotalUnresolvedCount` / `ToBackgroundProgress()` および `RecoverPendingJournalEntriesAsync` の `onBreakdownProgress` を追加し、処理中の進捗通知と完了通知の双方を `dispositions` マップから直接生成。未解決総件数・自動再検証可能件数・手動確認待ち件数・他プロセス処理中件数・保全保護中件数を Windows・macOS/Linux の GUI・ログ・最終集計で完全一致。
+- **回帰テスト拡充（`tests/FTPDX.Core.Tests/AutoRecovery3Tests.cs` 計 16 `[Fact]`、v2.6.15 比 +4 件）**: 同サイズ同タイムスタンプ改竄・部分転送中断・送信前 450 正常リトライの実ループバック FTP 障害注入テスト、承認時消失／確認中再変更／不在後再生成の個別保留テスト、1 件競合中の非競合バッチ即時並列転送＆早期転送終了後のバックグラウンド自動再開テスト、95 件混在候補の全進捗ティック＆最終集計一致テストを追加。
+
 ## [2.6.15] - 2026-12-26
 
 ### 障害注入テストのフェーズ遷移修正（`V2612_P2_03_04` の 120 秒タイムアウト解消・Core 934 件全合格対応）

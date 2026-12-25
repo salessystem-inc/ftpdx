@@ -478,7 +478,10 @@ public sealed record UploadedStreamSha256Record(
     string Sha256,
     string LocalPath,
     string RemotePath,
-    long SequenceId);
+    long SequenceId,
+    bool IsComplete = true,
+    long HashedBytes = -1L,
+    long ExpectedLength = -1L);
 
 internal sealed class HashingReadStream : Stream
 {
@@ -2860,12 +2863,19 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
         _lastUploadedStreamSha256 = null;
         _lastUploadedStreamSha256Record = null;
     }
-    private void SetLastUploadedStreamSha256(string? sha, string localPath, string remotePath)
+    private void SetLastUploadedStreamSha256(string? sha, string localPath, string remotePath, long hashedBytes = -1L, long expectedLength = -1L)
     {
         _lastUploadedStreamSha256 = sha;
         _lastUploadedStreamSha256Record = !string.IsNullOrWhiteSpace(sha)
-            ? new UploadedStreamSha256Record(sha, localPath, remotePath, Interlocked.Increment(ref _uploadStreamHashSeq))
+            ? new UploadedStreamSha256Record(sha, localPath, remotePath, Interlocked.Increment(ref _uploadStreamHashSeq), IsComplete: true, HashedBytes: hashedBytes, ExpectedLength: expectedLength)
             : null;
+    }
+    private void SetLastUploadedStreamPartialUnproven(string localPath, string remotePath, long hashedBytes, long expectedLength)
+    {
+        _lastUploadedStreamSha256 = null;
+        _lastUploadedStreamSha256Record = new UploadedStreamSha256Record(
+            "", localPath, remotePath, Interlocked.Increment(ref _uploadStreamHashSeq),
+            IsComplete: false, HashedBytes: hashedBytes, ExpectedLength: expectedLength);
     }
 
     private async Task<FtpStatus> UploadStreamWithSha256Async(
@@ -2891,12 +2901,18 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
         }
         finally
         {
-            if (_lastUploadedStreamSha256 == null &&
-                hashing.IsLinearUnbroken &&
-                hashing.HashedBytes == expectedLen &&
-                fs.Position == expectedLen)
+            if (_lastUploadedStreamSha256 == null)
             {
-                SetLastUploadedStreamSha256(hashing.TryFinalizeSha256Hex(), localPath, remotePath);
+                if (hashing.IsLinearUnbroken &&
+                    hashing.HashedBytes == expectedLen &&
+                    fs.Position == expectedLen)
+                {
+                    SetLastUploadedStreamSha256(hashing.TryFinalizeSha256Hex(), localPath, remotePath, hashing.HashedBytes, expectedLen);
+                }
+                else if (hashing.HashedBytes > 0)
+                {
+                    SetLastUploadedStreamPartialUnproven(localPath, remotePath, hashing.HashedBytes, expectedLen);
+                }
             }
         }
     }
@@ -3135,12 +3151,19 @@ internal sealed class SftpRemoteStorageClient : IRemoteStorageClient
         _lastUploadedStreamSha256 = null;
         _lastUploadedStreamSha256Record = null;
     }
-    private void SetLastUploadedStreamSha256(string? sha, string localPath, string remotePath)
+    private void SetLastUploadedStreamSha256(string? sha, string localPath, string remotePath, long hashedBytes = -1L, long expectedLength = -1L)
     {
         _lastUploadedStreamSha256 = sha;
         _lastUploadedStreamSha256Record = !string.IsNullOrWhiteSpace(sha)
-            ? new UploadedStreamSha256Record(sha, localPath, remotePath, Interlocked.Increment(ref _uploadStreamHashSeq))
+            ? new UploadedStreamSha256Record(sha, localPath, remotePath, Interlocked.Increment(ref _uploadStreamHashSeq), IsComplete: true, HashedBytes: hashedBytes, ExpectedLength: expectedLength)
             : null;
+    }
+    private void SetLastUploadedStreamPartialUnproven(string localPath, string remotePath, long hashedBytes, long expectedLength)
+    {
+        _lastUploadedStreamSha256 = null;
+        _lastUploadedStreamSha256Record = new UploadedStreamSha256Record(
+            "", localPath, remotePath, Interlocked.Increment(ref _uploadStreamHashSeq),
+            IsComplete: false, HashedBytes: hashedBytes, ExpectedLength: expectedLength);
     }
     public bool SupportsChmod => true;
     public string EstablishedProtocolSummary => IsCompressionActive ? $"SFTP (SSH / {_negotiatedCompression})" : "SFTP (SSH)";
@@ -4100,12 +4123,18 @@ internal sealed class SftpRemoteStorageClient : IRemoteStorageClient
         }
         finally
         {
-            if (_lastUploadedStreamSha256 == null &&
-                hashing.IsLinearUnbroken &&
-                hashing.HashedBytes == totalBytes &&
-                localStream.Position == totalBytes)
+            if (_lastUploadedStreamSha256 == null)
             {
-                SetLastUploadedStreamSha256(hashing.TryFinalizeSha256Hex(), localPath, exact);
+                if (hashing.IsLinearUnbroken &&
+                    hashing.HashedBytes == totalBytes &&
+                    localStream.Position == totalBytes)
+                {
+                    SetLastUploadedStreamSha256(hashing.TryFinalizeSha256Hex(), localPath, exact, hashing.HashedBytes, totalBytes);
+                }
+                else if (hashing.HashedBytes > 0)
+                {
+                    SetLastUploadedStreamPartialUnproven(localPath, exact, hashing.HashedBytes, totalBytes);
+                }
             }
         }
     }
@@ -4427,12 +4456,19 @@ internal sealed class WebDavRemoteStorageClient : IRemoteStorageClient
         _lastUploadedStreamSha256 = null;
         _lastUploadedStreamSha256Record = null;
     }
-    private void SetLastUploadedStreamSha256(string? sha, string localPath, string remotePath)
+    private void SetLastUploadedStreamSha256(string? sha, string localPath, string remotePath, long hashedBytes = -1L, long expectedLength = -1L)
     {
         _lastUploadedStreamSha256 = sha;
         _lastUploadedStreamSha256Record = !string.IsNullOrWhiteSpace(sha)
-            ? new UploadedStreamSha256Record(sha, localPath, remotePath, Interlocked.Increment(ref _uploadStreamHashSeq))
+            ? new UploadedStreamSha256Record(sha, localPath, remotePath, Interlocked.Increment(ref _uploadStreamHashSeq), IsComplete: true, HashedBytes: hashedBytes, ExpectedLength: expectedLength)
             : null;
+    }
+    private void SetLastUploadedStreamPartialUnproven(string localPath, string remotePath, long hashedBytes, long expectedLength)
+    {
+        _lastUploadedStreamSha256 = null;
+        _lastUploadedStreamSha256Record = new UploadedStreamSha256Record(
+            "", localPath, remotePath, Interlocked.Increment(ref _uploadStreamHashSeq),
+            IsComplete: false, HashedBytes: hashedBytes, ExpectedLength: expectedLength);
     }
     private static readonly HttpMethod MethodPropfind = new("PROPFIND");
     private static readonly HttpMethod MethodMkcol = new("MKCOL");
@@ -5661,12 +5697,18 @@ internal sealed class WebDavRemoteStorageClient : IRemoteStorageClient
         }
         finally
         {
-            if (_lastUploadedStreamSha256 == null &&
-                hashing.IsLinearUnbroken &&
-                hashing.HashedBytes == totalLen &&
-                fs.Position == totalLen)
+            if (_lastUploadedStreamSha256 == null)
             {
-                SetLastUploadedStreamSha256(hashing.TryFinalizeSha256Hex(), localPath, exact);
+                if (hashing.IsLinearUnbroken &&
+                    hashing.HashedBytes == totalLen &&
+                    fs.Position == totalLen)
+                {
+                    SetLastUploadedStreamSha256(hashing.TryFinalizeSha256Hex(), localPath, exact, hashing.HashedBytes, totalLen);
+                }
+                else if (hashing.HashedBytes > 0)
+                {
+                    SetLastUploadedStreamPartialUnproven(localPath, exact, hashing.HashedBytes, totalLen);
+                }
             }
         }
     }
@@ -6048,12 +6090,19 @@ internal sealed class S3RemoteStorageClient : IRemoteStorageClient
         _lastUploadedStreamSha256 = null;
         _lastUploadedStreamSha256Record = null;
     }
-    private void SetLastUploadedStreamSha256(string? sha, string localPath, string remotePath)
+    private void SetLastUploadedStreamSha256(string? sha, string localPath, string remotePath, long hashedBytes = -1L, long expectedLength = -1L)
     {
         _lastUploadedStreamSha256 = sha;
         _lastUploadedStreamSha256Record = !string.IsNullOrWhiteSpace(sha)
-            ? new UploadedStreamSha256Record(sha, localPath, remotePath, Interlocked.Increment(ref _uploadStreamHashSeq))
+            ? new UploadedStreamSha256Record(sha, localPath, remotePath, Interlocked.Increment(ref _uploadStreamHashSeq), IsComplete: true, HashedBytes: hashedBytes, ExpectedLength: expectedLength)
             : null;
+    }
+    private void SetLastUploadedStreamPartialUnproven(string localPath, string remotePath, long hashedBytes, long expectedLength)
+    {
+        _lastUploadedStreamSha256 = null;
+        _lastUploadedStreamSha256Record = new UploadedStreamSha256Record(
+            "", localPath, remotePath, Interlocked.Increment(ref _uploadStreamHashSeq),
+            IsComplete: false, HashedBytes: hashedBytes, ExpectedLength: expectedLength);
     }
     private readonly FtpConnectionInfo _info;
     private readonly string _endpointHost;
@@ -7065,12 +7114,18 @@ internal sealed class S3RemoteStorageClient : IRemoteStorageClient
         }
         finally
         {
-            if (_lastUploadedStreamSha256 == null &&
-                hashing.IsLinearUnbroken &&
-                hashing.HashedBytes == totalLen &&
-                uploadStream.Position == totalLen)
+            if (_lastUploadedStreamSha256 == null)
             {
-                SetLastUploadedStreamSha256(hashing.TryFinalizeSha256Hex(), localPath, remotePath);
+                if (hashing.IsLinearUnbroken &&
+                    hashing.HashedBytes == totalLen &&
+                    uploadStream.Position == totalLen)
+                {
+                    SetLastUploadedStreamSha256(hashing.TryFinalizeSha256Hex(), localPath, remotePath, hashing.HashedBytes, totalLen);
+                }
+                else if (hashing.HashedBytes > 0)
+                {
+                    SetLastUploadedStreamPartialUnproven(localPath, remotePath, hashing.HashedBytes, totalLen);
+                }
             }
         }
     }
