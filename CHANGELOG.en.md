@@ -1,3 +1,11 @@
+## [2.6.4] - 2026-12-25
+
+### Linux / macOS Desktop Build Fix (CS1519 in `MainWindow.cs`)
+- **`src/FTPDX.Desktop/MainWindow.cs`**:
+  - Removed stray `_editUploadTransferMode = UploadTransferMode.StandardSafe;` appended to the field declaration on line 211, resolving `CS1519`.
+  - Properly placed `_editUploadTransferMode = UploadTransferMode.StandardSafe;` inside `ResetEditSiteProtectionFields()` (and mirrored in `MainForm.cs`).
+- `FTPDX.Core`, Auto-Recovery 3.0, High-DPI popup layout fixes, Journal Schema 13, and Manifest Schema 3 remain unchanged.
+
 ## [2.6.3] - 2026-12-25
 
 ### Test Build Fix (CS1503 / CS1061 in `AutoRecovery3Tests.cs`)

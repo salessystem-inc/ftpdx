@@ -1,3 +1,11 @@
+## [2.6.4] - 2026-12-25
+
+### Linux / macOS デスクトップビルド修正（`MainWindow.cs` の CS1519 解消）
+- **`src/FTPDX.Desktop/MainWindow.cs`**:
+  - L211 のフィールド宣言末尾へ誤混入していた `_editUploadTransferMode = UploadTransferMode.StandardSafe;` を除去し、`CS1519` コンパイルエラーを解消。
+  - `ResetEditSiteProtectionFields()` へ `_editUploadTransferMode = UploadTransferMode.StandardSafe;` の初期化を正しく配置（`MainForm.cs` 側にも同様に反映）。
+- `FTPDX.Core`・Auto-Recovery 3.0・高 DPI ポップアップレイアウト修正・ジャーナル Schema 13・保全マニフェスト Schema 3 は維持。
+
 ## [2.6.3] - 2026-12-25
 
 ### テストビルド修正（`AutoRecovery3Tests.cs` の CS1503 / CS1061 解消）
