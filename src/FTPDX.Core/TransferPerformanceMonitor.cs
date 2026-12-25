@@ -394,7 +394,8 @@ public sealed record TransferPerformanceReport(
     TransferPerformanceReport? AutoRetryPerformanceReport = null,
     TransferPerformanceReport? InitialPassPerformanceReport = null,
     string? AutoCommand2MeasurementScope = null,
-    int? AutoCommand2ScopedCompletedFiles = null)
+    int? AutoCommand2ScopedCompletedFiles = null,
+    AutoRecovery3DiagnosticsSnapshot? AutoRecovery3 = null)
 {
     public IReadOnlyDictionary<TransferPhaseKind, TimeSpan> SubPhaseAccumulatedDurations
         => WorkerSubPhaseDurations ?? new Dictionary<TransferPhaseKind, TimeSpan>();
@@ -706,6 +707,11 @@ public sealed record TransferPerformanceReport(
             sb.AppendLine($"Auto-Recovery 2.0 ({ar2.Mode})：評価={ar2.EvaluatedEntries:N0} / 自動復旧={ar2.AutoResolvedEntries:N0} (同一プロセス={ar2.SameProcessRecoveredCount:N0}, 過去ManualReview再評価解決={ar2.PriorManualReviewResolvedCount:N0}/{ar2.PriorManualReviewReevaluatedCount:N0}) / 手動回避={ar2.ManualReviewAvoidedCount:N0} / 時間差再検証={ar2.TimedReverifySuccesses:N0}/{ar2.TimedReverifyAttempts:N0} / CircuitBreaker={ar2.CircuitBreakerTrips:N0} / 接続優先譲歩={ar2.PriorityRecoveryYields:N0} / Unknown内訳=[{causesText}]");
         }
 
+        if (AutoRecovery3 is { HasAnyActivity: true } ar3)
+        {
+            sb.AppendLine(ar3.FormatSummaryLine());
+        }
+
         if (InitialPassPerformanceReport != null && AutoRetryPerformanceReport != null)
         {
             var ip = InitialPassPerformanceReport;
@@ -879,6 +885,7 @@ public sealed record TransferPerformanceReport(
                 priorityRecoveryYields = ar.PriorityRecoveryYields,
                 unknownCauseCounts = ar.UnknownCauseCounts.ToDictionary(kv => kv.Key.ToString(), kv => kv.Value)
             } : null,
+            autoRecovery3 = AutoRecovery3?.ToJsonObject(),
             autoCommand2 = AutoCommand2 is { } ac2 ? new
             {
                 enabled = ac2.Enabled,
@@ -1608,6 +1615,8 @@ public sealed class TransferPerformanceMonitor
     {
         lock (_sync) _autoCommand2Diagnostics = diagnostics;
     }
+    private AutoRecovery3DiagnosticsSnapshot? _autoRecovery3Diagnostics;
+    public void SetAutoRecovery3Diagnostics(AutoRecovery3DiagnosticsSnapshot? diag) { lock (_sync) { _autoRecovery3Diagnostics = diag; } }
 
     public void RecordAutoCommandTelemetry(int wireFtpReplies, int noCheckUploads = 0, int rawMlstHits = 0)
     {
@@ -2521,7 +2530,8 @@ public sealed class TransferPerformanceMonitor
                 DetailedDiagnostics: SnapshotDetailedDiagnostics(bytes),
                 AutoPipeline: _autoPipelineDiagnostics,
             AutoRecovery2: _autoRecovery2Diagnostics,
-                AutoCommand2: _autoCommand2Diagnostics);
+                AutoCommand2: _autoCommand2Diagnostics,
+            AutoRecovery3: _autoRecovery3Diagnostics);
         }
     }
 }
@@ -2624,6 +2634,8 @@ public sealed class ThroughputAutoTurboOptimizer
     private long _lastSampleBytes;
     private int _lastSampleFiles;
     private bool _pendingBaselineSyncAfterThrottle;
+    // v2.6.0 (§8): 通信障害・タイムアウト減速後に最低 1 回の有効完了ウィンドウを確認してから再加速するための安定化カウンタ
+    private int _postThrottleCleanWindowsRequired;
     private double _lastChangeElapsedSec;
     private double _lastOptimizedLockedElapsedSec;
     private int _optimizationChangeCount;
@@ -2923,6 +2935,7 @@ public sealed class ThroughputAutoTurboOptimizer
             else
             {
                 _pendingBaselineSyncAfterThrottle = true;
+            _postThrottleCleanWindowsRequired = 1;
             }
             _consecutiveDegradations = 0;
             _isProbingDown = false;
@@ -3341,6 +3354,36 @@ public sealed class ThroughputAutoTurboOptimizer
                     mbps, fps, 0,
                     $"[速度計測] {currentTargetWorkers}並列 / {mbps:0.00} MB/s / {fps:0.0} files/s（安全上限・残件数の範囲で最適維持）",
                     IsDetailedLogOnly: false, WindowConsumed: true, EvaluationElapsedSec: elapsedSeconds,
+                    RequiresLimitChange: false, CommitStateChangeOnApproval: true,
+                    UpdateBaselineOnCommit: true, mbps, fps, dominantBucket,
+                    UpdateBestOnCommit: true, currentTargetWorkers, score, mbps, fps, dominantBucket,
+                    NextIsProbingDown: false, _preDownProbeWorkers, _preDownProbeScore, _preDownProbeMBps, _preDownProbeFilesPerSec,
+                    NextConsecutiveDegradations: 0, UpdateLastChangeElapsedOnCommit: false));
+            }
+
+            // v2.6.0 (§8): 0 files/s かつ極小帯域 (<0.05 MB/s) の無実績ウィンドウや、
+            // 通信障害減速直後の未安定ウィンドウでは再加速せず、通信回復・実完了を確認してから段階昇格する。
+            bool hasMeaningfulThroughput = deltaFiles > 0 || rawMbps >= 0.05;
+            if (!hasMeaningfulThroughput)
+            {
+                return NoOpProposal(
+                    currentTargetWorkers,
+                    AutoTurboPhaseState.Measuring,
+                    elapsedSeconds,
+                    windowConsumed: true,
+                    mbps,
+                    fps,
+                    logMessage: $"[速度計測・待機] {currentTargetWorkers}並列：{mbps:0.00} MB/s / {fps:0.0} files/s（完了実績不足のため加速を見送り）",
+                    detailedOnly: true);
+            }
+            if (_postThrottleCleanWindowsRequired > 0)
+            {
+                _postThrottleCleanWindowsRequired--;
+                return AttachCandidateSample(new ThroughputAdjustmentProposal(
+                    AutoTurboSpeedAction.None, currentTargetWorkers, AutoTurboPhaseState.Measuring,
+                    mbps, fps, null,
+                    $"[回復確認] {currentTargetWorkers}並列：{mbps:0.00} MB/s / {fps:0.0} files/s（減速後の安定動作を確認、次区間で再加速評価）",
+                    IsDetailedLogOnly: true, WindowConsumed: true, EvaluationElapsedSec: elapsedSeconds,
                     RequiresLimitChange: false, CommitStateChangeOnApproval: true,
                     UpdateBaselineOnCommit: true, mbps, fps, dominantBucket,
                     UpdateBestOnCommit: true, currentTargetWorkers, score, mbps, fps, dominantBucket,

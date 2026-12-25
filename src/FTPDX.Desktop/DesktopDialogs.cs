@@ -1791,7 +1791,8 @@ internal static class DesktopDialogs
         WorkspaceBoundaryMode RemoteWorkspaceMode,
         string RemoteWorkspaceRoot = "",
         FilenameCaseSensitivityMode FilenameCaseSensitivity = FilenameCaseSensitivityMode.Auto,
-        bool SaveBookmarkImmediately = false);
+        bool SaveBookmarkImmediately = false,
+        UploadTransferMode UploadTransferMode = UploadTransferMode.StandardSafe);
 
     public static async Task<SiteProtectionDialogResult?> ShowSiteProtectionDialogAsync(
         Window owner,
@@ -1851,6 +1852,26 @@ internal static class DesktopDialogs
         pnlProt.Children.Add(new TextBlock { Text = T("site_dlg.protect_label") }); pnlProt.Children.Add(cmbProtect);
         var chkReqBackup = new CheckBox { Content = T("site_dlg.require_backup"), IsChecked = current.RequireUploadBackupOnOverwrite };
         pnlProt.Children.Add(chkReqBackup);
+        var cmbUploadMode = new ComboBox
+        {
+            ItemsSource = new[] { T("upload_mode.standard_safe"), T("upload_mode.strict_safe"), T("upload_mode.direct_overwrite_fast") },
+            SelectedIndex = Math.Clamp((int)current.UploadTransferMode, 0, 2),
+            HorizontalAlignment = HorizontalAlignment.Stretch
+        };
+        pnlProt.Children.Add(new TextBlock { Text = T("site_dlg.upload_mode_label") });
+        pnlProt.Children.Add(cmbUploadMode);
+        var lblDirectWarn = new TextBlock { Text = T("site_dlg.direct_overwrite_warn"), FontSize = 11, Foreground = theme.AccentWarning, TextWrapping = TextWrapping.Wrap, IsVisible = cmbUploadMode.SelectedIndex == 2 };
+        pnlProt.Children.Add(lblDirectWarn);
+        void SyncDirectMode()
+        {
+            bool allowDirect = cmbProtect.SelectedIndex == 0;
+            if (!allowDirect && cmbUploadMode.SelectedIndex == 2) cmbUploadMode.SelectedIndex = 0;
+            cmbUploadMode.IsEnabled = allowDirect;
+            lblDirectWarn.IsVisible = allowDirect && cmbUploadMode.SelectedIndex == 2;
+        }
+        cmbProtect.SelectionChanged += (_, _) => SyncDirectMode();
+        cmbUploadMode.SelectionChanged += (_, _) => SyncDirectMode();
+        SyncDirectMode();
         pnlProt.Children.Add(new TextBlock { Text = T("site_dlg.protect_notice"), FontSize = 11, Foreground = theme.TextSecondary, TextWrapping = TextWrapping.Wrap });
         var tabProt = new TabItem { Header = T("site_dlg.tab_protect"), Content = new ScrollViewer { Content = pnlProt } };
 
@@ -1927,7 +1948,8 @@ internal static class DesktopDialogs
                 RemoteWorkspaceMode: chosenRemoteWsMode,
                 RemoteWorkspaceRoot: string.IsNullOrWhiteSpace(enteredRemoteWsRoot) ? "" : FtpTransferEngine.NormalizeRemotePath(enteredRemoteWsRoot),
                 FilenameCaseSensitivity: isAmazonS3 ? FilenameCaseSensitivityMode.CaseSensitive : (FilenameCaseSensitivityMode)Math.Clamp(cmbCaseMode.SelectedIndex, 0, 2),
-                SaveBookmarkImmediately: saveNow);
+                SaveBookmarkImmediately: saveNow,
+                UploadTransferMode: cmbProtect.SelectedIndex == 0 ? (UploadTransferMode)Math.Clamp(cmbUploadMode.SelectedIndex, 0, 2) : UploadTransferMode.StandardSafe);
             win.Close();
         }
 
@@ -2062,7 +2084,9 @@ internal static class DesktopDialogs
         DesktopTheme theme,
         bool isOverwriteWarning)
     {
-        var dlg = CreateBaseDialog(title, 580, 410, theme, resizable: true);
+        var dlg = CreateBaseDialog(title, 600, 430, theme, resizable: true);
+        dlg.MinWidth = 480;
+        dlg.MinHeight = 340;
         var root = new DockPanel { Margin = new Thickness(16) };
 
         var lblHead = new TextBlock
@@ -2127,7 +2151,9 @@ internal static class DesktopDialogs
         string defaultFolderName,
         DesktopTheme theme)
     {
-        var dlg = CreateBaseDialog(T("zip.dlg_title"), 540, 290, theme, resizable: false);
+        var dlg = CreateBaseDialog(T("zip.dlg_title"), 580, 350, theme, resizable: true);
+        dlg.MinWidth = 480;
+        dlg.MinHeight = 310;
         var root = new DockPanel { Margin = new Thickness(16) };
 
         var stack = new StackPanel { Spacing = 8 };
@@ -2191,7 +2217,7 @@ internal static class DesktopDialogs
         DockPanel.SetDock(btnPanel, Dock.Bottom);
 
         root.Children.Add(btnPanel);
-        root.Children.Add(stack);
+        root.Children.Add(new ScrollViewer { Content = stack });
         dlg.Content = root;
 
         return await dlg.ShowDialog<ExtractZipDialogResult?>(owner);
@@ -2205,7 +2231,9 @@ internal static class DesktopDialogs
         DesktopTheme theme)
     {
         using var cts = new CancellationTokenSource();
-        var dlg = CreateBaseDialog(T("zip.progress_title"), 480, 170, theme, resizable: false);
+        var dlg = CreateBaseDialog(T("zip.progress_title"), 520, 195, theme, resizable: false);
+        dlg.MinWidth = 440;
+        dlg.MinHeight = 180;
         var root = new DockPanel { Margin = new Thickness(16) };
 
         var lblStatus = new TextBlock

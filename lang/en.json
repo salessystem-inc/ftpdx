@@ -797,6 +797,13 @@
     "log.auto_retry_err": "[Auto-Retry Error] {0} (first-pass results and remaining failures preserved).",
     "zip.canceled_partial_status": "ZIP extraction canceled (Applied: {0:N0} / Remaining: {1:N0} — existing files and folders were preserved).",
     "msg.manual_retry_source_changed_title": "FTPDX - Confirm Manual Retry for Modified Source Files",
-    "msg.manual_retry_source_changed_body": "{0:N0} source file(s) changed after the previous attempt:\n\n{1}\n\nDo you approve uploading the current modified file content via manual retry?\n(Select No to cancel without uploading.)"
+    "msg.manual_retry_source_changed_body": "{0:N0} source file(s) changed after the previous attempt:\n\n{1}\n\nDo you approve uploading the current modified file content via manual retry?\n(Select No to cancel without uploading.)",
+    "site_dlg.upload_mode_label": "Upload transfer mode:",
+    "upload_mode.standard_safe": "Standard Safe (Default, Auto-Recovery 3.0)",
+    "upload_mode.strict_safe": "Strict Safe (Strict verification & change control)",
+    "upload_mode.direct_overwrite_fast": "Direct Overwrite Fast (Speed priority, partial-write risk on disconnect)",
+    "site_dlg.direct_overwrite_warn": "⚠ Direct Overwrite Fast skips TEMP/OLD staging for maximum speed, but a mid-transfer disconnect can leave a partially overwritten file on the server. Automatically disabled for StrictConfirm / ReadOnly servers.",
+    "status.bg_recovery_progress": "Background recovery: {0:N0}/{1:N0} (Resolved: {2:N0})",
+    "status.bg_recovery_done": "Background recovery done: Resolved {0:N0} / Remaining {1:N0}"
   }
 }

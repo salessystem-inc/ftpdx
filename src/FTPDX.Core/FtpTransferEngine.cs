@@ -5746,6 +5746,12 @@ public class FtpTransferEngine : IAsyncDisposable
     public bool EnableAutoRecoveryCircuitBreaker { get; set; } = true;
     public bool EnableAutoReevaluateManualReview { get; set; } = true;
     public AutoRecovery2Diagnostics? LastAutoRecoveryDiagnostics { get; private set; }
+    // v2.6.0 (Auto-Recovery 3.0): 実機障害診断スナップショット・非ブロッキング接続復旧進捗通知・同時再接続上限ゲート
+    public AutoRecovery3DiagnosticsSnapshot? LastAutoRecovery3Diagnostics { get; private set; }
+    public event Action<AutoRecovery3BackgroundProgress>? BackgroundRecoveryProgressChanged;
+    private CancellationTokenSource? _backgroundRecoveryCts;
+    private Task? _backgroundRecoveryTask;
+    private static readonly SemaphoreSlim _freshSwapProbeGate = new(2, 2);
     private readonly RecoveryConnectionPriorityGate _recoveryPriorityGate = new();
     private readonly ConcurrentDictionary<string, RecoveryCircuitBreaker> _siteCircuitBreakers = new(StringComparer.OrdinalIgnoreCase);
     public RecoveryConnectionPriorityGate RecoveryPriorityGate => _recoveryPriorityGate;
@@ -7574,7 +7580,11 @@ public class FtpTransferEngine : IAsyncDisposable
         }
         else
         {
-            // P1-02 / P2-16 / v2.3.0 Auto-Recovery 2.0: 前回または同一プロセス中断で残留した安全アップロード復旧ジャーナルを接続優先枠で自動復旧・清掃する
+            // v2.6.0 (Auto-Recovery 3.0 / §6):
+            // ・少件数 (<=8件) は接続時に即時完了（既存即時復旧互換を維持）。
+            // ・大量の過去保留 (例: 95件) がある Standard モードでは、MAIN 不在疑いの緊急候補を優先した
+            //   短時間パス (最大5秒) 後に即座に通常操作を開放し、残余候補および清掃項目はバックグラウンドで安全処理する。
+            int connectBudgetMs = AutoRecoveryMode == AutoRecoveryMode.Standard ? 5000 : 15000;
             var connectRecSummary = await RecoverPendingJournalEntriesAsync(
                 info,
                 _negotiatedProfile,
@@ -7585,16 +7595,96 @@ public class FtpTransferEngine : IAsyncDisposable
                 new AutoRecovery2Options(
                     Mode: AutoRecoveryMode,
                     EnableCircuitBreaker: EnableAutoRecoveryCircuitBreaker,
-                    EnablePriorManualReviewReevaluation: EnableAutoReevaluateManualReview),
+                    EnablePriorManualReviewReevaluation: EnableAutoReevaluateManualReview,
+                    TotalRecoveryTimeoutMs: connectBudgetMs),
                 _recoveryPriorityGate,
                 GetOrCreateSiteCircuitBreaker(BuildSiteKey(info)),
-                PreservedAuxCleanupPolicy);
+                PreservedAuxCleanupPolicy,
+                deferLowPriorityWhenLarge: AutoRecoveryMode == AutoRecoveryMode.Standard);
             LastAutoRecoveryDiagnostics = connectRecSummary.Diagnostics;
+
+            if (AutoRecoveryMode == AutoRecoveryMode.Standard && !ct.IsCancellationRequested)
+            {
+                int remainingNow = 0;
+                try
+                {
+                    remainingNow = UploadRecoveryJournal.LoadForResourceStrict(BuildResourceKey(info))
+                        .Count(e => !UploadRecoveryJournal.IsActivePreservationTransaction(e) &&
+                                    UploadRecoveryJournal.GetOwnerLiveness(e) == OwnerLivenessState.Dead &&
+                                    TryToVirtualRemotePath(info, e.RemotePath, out _));
+                }
+                catch { }
+                if (remainingNow > 0)
+                {
+                    StartBackgroundConnectRecoveryTask(info, _negotiatedProfile, _establishedEncryptionMode, _activeSessionId, log, remainingNow);
+                }
+            }
         }
 
         // 30秒ごとに NOOP を送信して無通信切断を防止（異常時は即再接続を試行）
         _keepAliveCts = new CancellationTokenSource();
         _keepAliveTask = RunKeepAliveLoopAsync(log, _keepAliveCts.Token);
+    }
+
+    private void StartBackgroundConnectRecoveryTask(
+        FtpConnectionInfo info,
+        FtpProfile? profile,
+        FtpEncryptionMode? lockedEnc,
+        string sessionId,
+        Action<string> log,
+        int initialRemaining)
+    {
+        try { _backgroundRecoveryCts?.Cancel(); } catch { }
+        try { _backgroundRecoveryCts?.Dispose(); } catch { }
+        var bgCts = new CancellationTokenSource();
+        _backgroundRecoveryCts = bgCts;
+        var bgToken = bgCts.Token;
+
+        log($"[Auto-Recovery 3.0 バックグラウンド復旧] 接続操作を開放しつつ、残余復旧候補 {initialRemaining:N0} 件をバックグラウンドで優先順検証します。");
+        BackgroundRecoveryProgressChanged?.Invoke(new AutoRecovery3BackgroundProgress(0, initialRemaining, 0, initialRemaining, "", IsCompleted: false));
+
+        _backgroundRecoveryTask = Task.Run(async () =>
+        {
+            try
+            {
+                await Task.Delay(400, bgToken).ConfigureAwait(false);
+                if (bgToken.IsCancellationRequested || !string.Equals(_activeSessionId, sessionId, StringComparison.Ordinal))
+                    return;
+
+                var bgSummary = await RecoverPendingJournalEntriesAsync(
+                    info,
+                    profile,
+                    lockedEnc,
+                    sessionId,
+                    log,
+                    bgToken,
+                    new AutoRecovery2Options(
+                        Mode: AutoRecoveryMode,
+                        EnableCircuitBreaker: EnableAutoRecoveryCircuitBreaker,
+                        EnablePriorManualReviewReevaluation: EnableAutoReevaluateManualReview,
+                        TotalRecoveryTimeoutMs: 45000),
+                    priorityGate: null,
+                    circuitBreaker: GetOrCreateSiteCircuitBreaker(BuildSiteKey(info)),
+                    preservedAuxCleanupPolicy: PreservedAuxCleanupPolicy,
+                    deferLowPriorityWhenLarge: false,
+                    onEntryProgress: (processed, total, resolved, curPath) =>
+                    {
+                        BackgroundRecoveryProgressChanged?.Invoke(new AutoRecovery3BackgroundProgress(
+                            processed, total, resolved, Math.Max(0, total - processed), curPath, IsCompleted: false));
+                    }).ConfigureAwait(false);
+
+                if (!string.Equals(_activeSessionId, sessionId, StringComparison.Ordinal)) return;
+                LastAutoRecoveryDiagnostics = bgSummary.Diagnostics;
+                int finalRem = Math.Max(0, initialRemaining - bgSummary.AutoResolvedCount);
+                BackgroundRecoveryProgressChanged?.Invoke(new AutoRecovery3BackgroundProgress(
+                    bgSummary.EvaluatedCount, initialRemaining, bgSummary.AutoResolvedCount, finalRem, "", IsCompleted: true));
+            }
+            catch (OperationCanceledException) { }
+            catch (Exception ex)
+            {
+                log($"[Auto-Recovery 3.0 バックグラウンド復旧中断] {ex.Message}");
+            }
+        }, CancellationToken.None);
     }
 
     internal sealed class AutoRecoveryRemoteOps
@@ -9128,10 +9218,19 @@ public class FtpTransferEngine : IAsyncDisposable
             else
             {
                 string? trustedOrigSha = ResolveTrustedOriginalSha256();
-                // v2.3.10 (P2-02): 過去の ManualReviewRequired からの OLD -> MAIN 自動復元は、
-                // 停止理由コードにかかわらず比較可能な期待 SHA-256 による内容一致証明を必須とし、
-                // 期待ハッシュ不在時はサイズと所有関係だけで復元せず第2段階（全候補保全）または手動確認へ委ねる。
-                bool mustVerifyOldContentByHash = isPriorManualReviewReevaluation;
+                bool isManagedOldForRestore = IsManagedInternalOldTempPath(entry.RemotePath, entry.OldRemotePath);
+                // v2.6.0 (Auto-Recovery 3.0 / §5):
+                // ・SizeOrContentMismatch / ThirdPartyConcurrentModification / UnspecifiedLegacy / Strict モード /
+                //   期待 SHA-256 記録済みの場合は従来どおり厳格なハッシュ一致証明を必須とする。
+                // ・Standard モードで過去の一時通信障害 (TransientUnknown) 由来かつ管理 .ftpdxold が
+                //   OriginalSize 一致・バックアップ不要・期待ハッシュ未記録で残存している場合は安全に OLD -> MAIN 復元へ進む。
+                bool eligibleStandardTransientRestore = AutoRecovery3Classifier.IsSafeStandardTransientOldRestoreEligible(
+                    opt.Mode, entry, isManagedOldForRestore, trustedOrigSha);
+                bool mustVerifyOldContentByHash = isPriorManualReviewReevaluation && !eligibleStandardTransientRestore;
+                if (eligibleStandardTransientRestore)
+                {
+                    log($"[Auto-Recovery 3.0 過去一時障害救済] 過去の通信タイムアウト (TransientUnknown) 由来で退避済みだった管理ファイル ({entry.OldRemotePath}, {entry.OriginalSize:N0} B) を安全に復元します: {entry.RemotePath}");
+                }
 
                 if (mustVerifyOldContentByHash && string.IsNullOrWhiteSpace(trustedOrigSha))
                 {
@@ -12286,7 +12385,9 @@ public class FtpTransferEngine : IAsyncDisposable
         AutoRecovery2Options? options = null,
         RecoveryConnectionPriorityGate? priorityGate = null,
         RecoveryCircuitBreaker? circuitBreaker = null,
-        PreservedAuxCleanupPolicy preservedAuxCleanupPolicy = PreservedAuxCleanupPolicy.AutoByProtocol)
+        PreservedAuxCleanupPolicy preservedAuxCleanupPolicy = PreservedAuxCleanupPolicy.AutoByProtocol,
+        bool deferLowPriorityWhenLarge = false,
+        Action<int, int, int, string>? onEntryProgress = null)
     {
         var opt = options ?? new AutoRecovery2Options();
         var metrics = new AutoRecovery2MetricsCollector { Mode = opt.Mode };
@@ -12329,12 +12430,20 @@ public class FtpTransferEngine : IAsyncDisposable
             log($"[Auto-Recovery 2.1 保全保護] 進行中の全候補保全トランザクション {activePreservationTxCount} 件を通常自動復旧から保護しました（対象の再アップロード時に安全再開します）。");
         }
 
-        var candidates = pending
+        var rawCandidates = pending
             .Where(e => !UploadRecoveryJournal.IsActivePreservationTransaction(e) &&
                         !IsStrictPendingSkipped(e) &&
                         (e.State != UploadJournalState.ManualReviewRequired || IsEligibleManualReview(e)) &&
                         UploadRecoveryJournal.GetOwnerLiveness(e) == OwnerLivenessState.Dead)
             .ToList();
+        var sortedCandidates = AutoRecovery3Classifier.SortCandidatesForRecovery(rawCandidates);
+        var candidates = deferLowPriorityWhenLarge && sortedCandidates.Count > 8
+            ? sortedCandidates.Where(e => AutoRecovery3Classifier.ClassifyPriority(e) != AutoRecoveryPriorityTier.LowCleanupOnly).ToList()
+            : sortedCandidates;
+        if (deferLowPriorityWhenLarge && sortedCandidates.Count > 8 && candidates.Count == 0)
+        {
+            return new OnDemandAutoRecoverySummary(0, 0, 0, sortedCandidates.Count, skippedManualCount, metrics.Snapshot());
+        }
 
         int skippedManualCount = pending.Count(e => !UploadRecoveryJournal.IsActivePreservationTransaction(e) &&
                                                     (e.State == UploadJournalState.ManualReviewRequired || IsStrictPendingSkipped(e))) -
@@ -12370,8 +12479,12 @@ public class FtpTransferEngine : IAsyncDisposable
             client = CreateClient(info);
             await ConnectClientAsync(client, info, profile, effectiveCt, lockedEnc).ConfigureAwait(false);
 
+            int bgProcessedIdx = 0;
+            int bgResolvedCnt = 0;
             foreach (var cand in candidates)
             {
+                bgProcessedIdx++;
+                onEntryProgress?.Invoke(bgProcessedIdx, candidates.Count, bgResolvedCnt, cand.RemotePath);
                 if (ct.IsCancellationRequested) ct.ThrowIfCancellationRequested();
                 if (totalBudgetCts.IsCancellationRequested)
                 {
@@ -12479,7 +12592,8 @@ public class FtpTransferEngine : IAsyncDisposable
                 }
                 finally
                 {
-                    if (!entryRemoved)
+                    if (entryRemoved) bgResolvedCnt++;
+                    else
                     {
                         UploadRecoveryJournal.ReleaseClaimStrict(entry.Id);
                     }
@@ -23706,6 +23820,43 @@ public class FtpTransferEngine : IAsyncDisposable
         }
     }
 
+    /// <summary>
+    /// v2.6.0 (§10): 利用者がブックマーク単位で明示選択し、すべての安全ゲートを通過した場合にのみ実行される直接上書き高速経路。
+    /// </summary>
+    private static async Task<SafeUploadOutcome> UploadFileDirectOverwriteFastAsync(
+        IRemoteStorageClient client,
+        FtpConnectionInfo connInfo,
+        string localPath,
+        string remotePath,
+        long expectedLocalSize,
+        IProgress<FtpProgress>? progress,
+        UploadBatchOptimizationContext? uploadBatchOptCtx,
+        Action<string> log,
+        CancellationToken ct,
+        AutoCommand2SessionContext? autoCommand2Ctx,
+        AutoRecovery3SessionDiagnostics? autoRecovery3Diag)
+    {
+        int pSlash = remotePath.LastIndexOf('/');
+        string uploadParentDir = pSlash > 0 ? remotePath[..pSlash] : "/";
+        bool dirAlreadyEnsured = uploadBatchOptCtx != null && uploadBatchOptCtx.IsDirectoryEnsured(uploadParentDir);
+        autoCommand2Ctx?.InvalidateMutatedPath(remotePath);
+        var st = await client.UploadFileAsync(localPath, remotePath, createRemoteDir: !dirAlreadyEnsured, progress, ct).ConfigureAwait(false);
+        if (st != FtpStatus.Success)
+        {
+            throw new IOException($"直接上書きアップロードに失敗しました ({st}): {remotePath}");
+        }
+        if (expectedLocalSize >= 0)
+        {
+            long verifiedSz = await TryGetVerifiedRemoteFileSizeAsync(client, remotePath, ct).ConfigureAwait(false);
+            if (verifiedSz >= 0 && verifiedSz != expectedLocalSize)
+            {
+                throw new IOException($"直接上書き後のサイズ不一致を検知しました (期待={expectedLocalSize} / 実測={verifiedSz}): {remotePath}");
+            }
+        }
+        autoRecovery3Diag?.RecordDirectOverwriteCompleted();
+        return SafeUploadOutcome.Completed;
+    }
+
     internal static Task<SafeUploadOutcome> UploadFileAtomicSafeAsync(
         IRemoteStorageClient client,
         FtpConnectionInfo connInfo,
@@ -23740,12 +23891,21 @@ public class FtpTransferEngine : IAsyncDisposable
         PreservedAuxCleanupPolicy preservedAuxCleanupPolicy = PreservedAuxCleanupPolicy.AutoByProtocol,
         AutoCommand2SessionContext? autoCommand2Ctx = null,
         long preObservedOriginalSize = -1L,
-        string? expectedSourceSha256 = null)
+        string? expectedSourceSha256 = null,
+        bool allowDirectOverwriteFast = false,
+        AutoRecovery3SessionDiagnostics? autoRecovery3Diag = null,
+        AutoRecoveryMode effectiveRecoveryMode = AutoRecoveryMode.Standard)
     {
         int pSlash = remotePath.LastIndexOf('/');
         string uploadParentDir = pSlash > 0 ? remotePath[..pSlash] : "/";
         // v2.3.3 (P2-02): Unknown 再確認時に確立した正常な新規接続へワーカー所有枠のまま安全に引き継ぐための可変クライアント参照
         IRemoteStorageClient activeClient = client;
+        if (allowDirectOverwriteFast && string.IsNullOrWhiteSpace(expectedSourceSha256) && preservedHandover == null)
+        {
+            return UploadFileDirectOverwriteFastAsync(
+                activeClient, connInfo, localPath, remotePath, expectedLocalSize, progress,
+                uploadBatchOptCtx, log, ct, autoCommand2Ctx, autoRecovery3Diag);
+        }
         var ops = new SafeUploadRemoteOps
         {
             OnUploadSubPhaseDuration = onUploadSubPhaseDuration,
@@ -23773,9 +23933,11 @@ public class FtpTransferEngine : IAsyncDisposable
                 },
             CheckMainExistsWithFreshConnectionAsync = async tok =>
             {
+                await _freshSwapProbeGate.WaitAsync(tok).ConfigureAwait(false);
                 IRemoteStorageClient? fresh = null;
                 try
                 {
+                    autoRecovery3Diag?.RecordRecoveryExtraConnection();
                     fresh = CreateClient(connInfo);
                     await ConnectClientAsync(fresh, connInfo, cachedProfile, tok, lockedEnc).ConfigureAwait(false);
                     var probeEx = await CheckRemoteFileExistsThreeStateAsync(fresh, remotePath, tok, isManagedInternalTempFile: false).ConfigureAwait(false);
@@ -23801,6 +23963,7 @@ public class FtpTransferEngine : IAsyncDisposable
                 finally
                 {
                     if (fresh != null) try { await fresh.DisposeAsync().ConfigureAwait(false); } catch { }
+                    _freshSwapProbeGate.Release();
                 }
             },
             GetCurrentLocalBackupMetadata = getCurrentLocalBackupMetadata,
@@ -23992,7 +24155,9 @@ public class FtpTransferEngine : IAsyncDisposable
             preservedHandover: preservedHandover,
             preservedAuxCleanupPolicy: ResolveEffectivePreservedAuxCleanupPolicy(connInfo, preservedAuxCleanupPolicy),
             autoCommand2Ctx: autoCommand2Ctx,
-            expectedSourceSha256: expectedSourceSha256);
+            expectedSourceSha256: expectedSourceSha256,
+            autoRecovery3Diag: autoRecovery3Diag,
+            effectiveRecoveryMode: effectiveRecoveryMode);
     }
 
     /// <summary>
@@ -24128,7 +24293,9 @@ public class FtpTransferEngine : IAsyncDisposable
         PreservedReuploadHandoverToken? preservedHandover = null,
         PreservedAuxCleanupPolicy preservedAuxCleanupPolicy = PreservedAuxCleanupPolicy.AutoByProtocol,
         AutoCommand2SessionContext? autoCommand2Ctx = null,
-        string? expectedSourceSha256 = null)
+        string? expectedSourceSha256 = null,
+        AutoRecovery3SessionDiagnostics? autoRecovery3Diag = null,
+        AutoRecoveryMode effectiveRecoveryMode = AutoRecoveryMode.Standard)
     {
         int lastSlash = remotePath.LastIndexOf('/');
         string remoteDir = lastSlash > 0 ? remotePath[..lastSlash] : "/";
@@ -25385,21 +25552,44 @@ public class FtpTransferEngine : IAsyncDisposable
 
                     if (stagedOldConfirmed)
                     {
-                        var stReason = mainState == RemoteFileExistence.Unknown
+                        bool isCommUnknown = mainState == RemoteFileExistence.Unknown;
+                        var stReason = isCommUnknown
                             ? ManualReviewReasonCode.TransientUnknown
                             : ManualReviewReasonCode.ThirdPartyConcurrentModification;
-                        if (mainState == RemoteFileExistence.Unknown)
+                        if (isCommUnknown)
                         {
                             journal.LastUnknownCause = lastCause != UnknownCauseKind.None ? lastCause : UnknownCauseKind.ExistenceProbeInconclusive;
                             journal.NextReverifyAfterUtc = (DateTime.UtcNow + TimeSpan.FromSeconds(2)).ToString("O");
+                            autoRecovery3Diag?.RecordTransientStop("FinalSwapPreCheck");
                         }
-                        string stNote = $"旧ファイル退避後の{checkLabel}直前に本ファイルパスで予期しない状態({mainState}, cause={lastCause})を検出したため、上書き・強制ロールバックを行わず全候補(MAIN/OLD/TEMP)を保護しました。";
+                        else
+                        {
+                            autoRecovery3Diag?.RecordActualConflictStop("FinalSwapPreCheck");
+                        }
+
+                        if (isCommUnknown && effectiveRecoveryMode == AutoRecoveryMode.Standard)
+                        {
+                            journal.State = UploadJournalState.OldStagedConfirmed;
+                            journal.Note = $"旧ファイル退避後の{checkLabel}直前に通信応答不明 (Unknown, cause={lastCause}) となったため、一時保留として全候補(MAIN/OLD/TEMP)を保護しました（通信回復後に自動再検証・復元します）。";
+                            UploadRecoveryJournal.UpsertStrict(journal);
+                            log($"[Auto-Recovery 3.0 通信応答不明・一時保留] {checkLabel}直前にサーバー応答を確認できませんでした (確認不能 Unknown, cause={lastCause} ※実際のファイル変化ではなく通信確認不能): {remotePath}");
+                            throw new NonRetryableTransferException(
+                                SafeUploadOutcome.CommitStateUnknown,
+                                $"旧ファイル退避後の{checkLabel}直前に通信応答不明 (Unknown, cause={lastCause}) を検出したため一時保護しました（通信回復後に自動復旧します）: {remotePath}");
+                        }
+
+                        string stNote = isCommUnknown
+                            ? $"旧ファイル退避後の{checkLabel}直前に通信応答不明 (Unknown, cause={lastCause}) を検出したため、全候補(MAIN/OLD/TEMP)を保護しました。"
+                            : $"旧ファイル退避後の{checkLabel}直前に本ファイルパスで実際の状態変化・競合 ({mainState}) を検出したため、上書き・強制ロールバックを行わず全候補(MAIN/OLD/TEMP)を保護しました。";
                         UploadRecoveryJournal.TransitionToManualReview(journal, stReason, stNote, stNote);
                         UploadRecoveryJournal.UpsertStrict(journal);
-                        log($"[要手動確認] {checkLabel}直前に本ファイルパスの変化を検知したため保護停止しました ({mainState}, cause={lastCause}): {remotePath}");
+                        string logHead = isCommUnknown
+                            ? $"[要確認・通信応答不明] {checkLabel}直前にサーバー応答を確認できませんでした (確認不能 Unknown, cause={lastCause})"
+                            : $"[要手動確認・第三者変更検知] {checkLabel}直前に本ファイルパスの実際の変化を検知したため保護停止しました ({mainState}, cause={lastCause})";
+                        log($"{logHead}: {remotePath}");
                         throw new NonRetryableTransferException(
                             SafeUploadOutcome.CommitStateUnknown,
-                            $"旧ファイル退避後の{checkLabel}直前に本ファイルパスで予期しない状態({mainState}, cause={lastCause})を検出したため、全候補を保護して停止しました: {remotePath}");
+                            $"旧ファイル退避後の{checkLabel}直前に{(isCommUnknown ? $"通信応答不明(Unknown, cause={lastCause})" : $"本ファイルパスの競合({mainState})")}を検出したため、全候補を保護して停止しました: {remotePath}");
                     }
 
                     if (mainState == RemoteFileExistence.DirectoryConflict)
@@ -27781,6 +27971,7 @@ public class FtpTransferEngine : IAsyncDisposable
             sessionClock: sessionClock);
         perfMonitor.AddPriorPhaseDurations(priorPhaseDurations);
         perfMonitor.SetDiagnosticScope("PreScan+Workers+Reconnect");
+        var autoRecovery3Diag = new AutoRecovery3SessionDiagnostics(connInfoSnapshot.Encryption.ToString());
 
         // v2.4.0: Auto-Command 2.0 セッション最適化コンテキストを構築（既存 _smartMetadataCache / _siteCapabilityRegistry を活用し重複実装ゼロ）
         int uniqueParentDirsForAc2 = jobs
@@ -28999,7 +29190,16 @@ public class FtpTransferEngine : IAsyncDisposable
                                             preservedAuxCleanupPolicy: PreservedAuxCleanupPolicy,
                                             autoCommand2Ctx: autoCommand2Ctx,
                                             preObservedOriginalSize: preObservedOriginalSizeForJob,
-                                            expectedSourceSha256: job.ExpectedSourceIdentity?.Sha256);
+                                            expectedSourceSha256: job.ExpectedSourceIdentity?.Sha256,
+                                            allowDirectOverwriteFast: AutoRecovery3Classifier.EvaluateDirectOverwriteFast(
+                                                _activeServerContext?.UploadTransferMode ?? UploadTransferMode.StandardSafe,
+                                                _activeServerContext,
+                                                hasRemoteArchive: effectiveRemoteArchiveConfig is { Enabled: true },
+                                                backupRequiredAndMissing: (_activeServerContext?.RequireUploadBackupOnOverwrite == true) && backupSummary is not { Enabled: true },
+                                                hasBlockingRecoveryJournal: UploadRecoveryJournal.FindBlockingEntryForResourcePath(BuildResourceKey(connInfoSnapshot), job.RemotePath, isDirectory: false) != null,
+                                                hasLinkedPreservation: handoverToPass != null).Allowed,
+                                            autoRecovery3Diag: autoRecovery3Diag,
+                                            effectiveRecoveryMode: AutoRecoveryMode);
                                         }
                                         finally
                                         {
@@ -29650,6 +29850,16 @@ public class FtpTransferEngine : IAsyncDisposable
             var ac2DiagSnapshot = autoCommand2Ctx.BuildDiagnosticsSnapshot();
             LastAutoCommand2Diagnostics = ac2DiagSnapshot;
             perfMonitor.SetAutoCommand2Diagnostics(ac2DiagSnapshot);
+            autoRecovery3Diag.RecordActiveWorkers(Math.Max(poolSummary.MaxConcurrentActive, runtimePoolCounters.MaxConcurrentActive));
+            try
+            {
+                int remPend = UploadRecoveryJournal.LoadForResourceStrict(BuildResourceKey(connInfoSnapshot)).Count;
+                autoRecovery3Diag.SetRemainingPendingCandidates(remPend);
+            }
+            catch { }
+            var ar3DiagSnapshot = autoRecovery3Diag.BuildSnapshot();
+            LastAutoRecovery3Diagnostics = ar3DiagSnapshot;
+            perfMonitor.SetAutoRecovery3Diagnostics(ar3DiagSnapshot);
             effectiveBatchCache.ClearAll();
             if (LastAutoRecoveryDiagnostics != null)
             {
@@ -31476,6 +31686,9 @@ public class FtpTransferEngine : IAsyncDisposable
 
     public async Task DisconnectAsync()
     {
+        try { _backgroundRecoveryCts?.Cancel(); } catch { }
+        try { _backgroundRecoveryCts?.Dispose(); } catch { }
+        _backgroundRecoveryCts = null;
         Interlocked.Increment(ref _connectionGeneration);
         if (_connInfo != null) InvalidateAllMetadataCachesForSite(BuildSiteKey(_connInfo));
         else { _smartMetadataCache.ClearAll(); foreach (var bc in _activeBatchMetadataCaches.Keys) bc.ClearAll(); }

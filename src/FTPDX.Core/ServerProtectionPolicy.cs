@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -64,7 +64,8 @@ public sealed record ActiveServerContext(
     EncryptionOption Encryption,
     string S3Bucket = "",
     string WebDavBasePath = "/",
-    FilenameCaseSensitivityMode FilenameCaseSensitivity = FilenameCaseSensitivityMode.Auto)
+    FilenameCaseSensitivityMode FilenameCaseSensitivity = FilenameCaseSensitivityMode.Auto,
+    UploadTransferMode UploadTransferMode = UploadTransferMode.StandardSafe)
 {
     public string DisplayName => string.IsNullOrWhiteSpace(BookmarkName) ? Host : BookmarkName;
 
@@ -488,7 +489,10 @@ public static class ServerProtectionHelper
             Encryption: connInfo.Encryption,
             S3Bucket: connInfo.S3Bucket ?? "",
             WebDavBasePath: connInfo.WebDavBasePath ?? "/",
-            FilenameCaseSensitivity: filenameCaseMode);
+            FilenameCaseSensitivity: filenameCaseMode,
+            UploadTransferMode: bookmark != null && Enum.IsDefined(typeof(UploadTransferMode), bookmark.UploadTransferMode) && protect == ServerProtectionLevel.Normal
+                ? bookmark.UploadTransferMode
+                : UploadTransferMode.StandardSafe);
     }
 
     /// <summary>

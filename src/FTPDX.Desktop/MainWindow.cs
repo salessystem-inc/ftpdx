@@ -25,7 +25,7 @@ namespace FTPDX.Desktop;
 
 public sealed class MainWindow : Window
 {
-    private const string AppVersion = "2.5.9";
+    private const string AppVersion = "2.6.1";
 
     private readonly FtpTransferEngine _engine = new();
     private readonly AppSettings _settings;
@@ -113,7 +113,7 @@ public sealed class MainWindow : Window
     private CancellationTokenSource? _remoteMutationCts;
     private DateTime _transferStartedUtc;
     private ProtocolAdvancedOptions _advancedOptions = new("", "/", "", "ap-northeast-1", false, false, "");
-    // v2.5.9 (P1-01): Windows / macOS・Linux 共通の明示設定状態管理（ポート・WebDAVベースパス・S3 HTTP）
+    // v2.6.1 (P1-01): Windows / macOS・Linux 共通の明示設定状態管理（ポート・WebDAVベースパス・S3 HTTP）
     private readonly FtpTransferEngine.ConnectionUiExplicitState _connExplicitState = new();
     private bool _suppressPortExplicitTracking;
     private string _localSortColumn = "modified";
@@ -208,7 +208,8 @@ public sealed class MainWindow : Window
     private ServerEnvironmentKind _editEnv = ServerEnvironmentKind.Unset;
     private string _editAccentColorHex = "";
     private ServerProtectionLevel _editProtectionLevel = ServerProtectionLevel.Normal;
-    private bool _editRequireBackupOnOverwrite = false;
+    private bool _editRequireBackupOnOverwrite = false; _editUploadTransferMode = UploadTransferMode.StandardSafe;
+    private UploadTransferMode _editUploadTransferMode = UploadTransferMode.StandardSafe;
     private bool _editEnableSyncBrowsing = false;
     private WorkspaceBoundaryMode _editLocalWorkspaceMode = WorkspaceBoundaryMode.Unrestricted;
     private List<string> _editAllowedLocalWorkspaceDirs = new();
@@ -787,6 +788,22 @@ public sealed class MainWindow : Window
             }
             _lastConfirmedWorkers = requested;
             UpdateTransferSettingsSummary();
+        };
+        _engine.BackgroundRecoveryProgressChanged += bgProg =>
+        {
+            Dispatcher.UIThread.Post(() =>
+            {
+                if (_lblStatusHint == null) return;
+                if (bgProg.IsCompleted)
+                {
+                    _lblStatusHint.Text = T("status.bg_recovery_done", bgProg.AutoResolvedCount, bgProg.RemainingCount);
+                    if (_engine.IsConfigured) _ = RefreshPendingRecoveryBadgeAsync();
+                }
+                else
+                {
+                    _lblStatusHint.Text = T("status.bg_recovery_progress", bgProg.ProcessedCount, bgProg.TotalCount, bgProg.AutoResolvedCount);
+                }
+            });
         };
         _engine.AutoTurboStatusChanged += statusText =>
         {
@@ -1873,6 +1890,7 @@ public sealed class MainWindow : Window
         _editAccentColorHex = bm.AccentColorHex ?? "";
         _editProtectionLevel = bm.ProtectionLevel;
         _editRequireBackupOnOverwrite = bm.RequireUploadBackupOnOverwrite;
+        _editUploadTransferMode = bm.UploadTransferMode;
         _editEnableSyncBrowsing = bm.EnableSyncBrowsing;
         _editLocalWorkspaceMode = bm.LocalWorkspaceMode;
         _editAllowedLocalWorkspaceDirs = bm.AllowedLocalWorkspaceDirs != null ? new List<string>(bm.AllowedLocalWorkspaceDirs) : new List<string>();
@@ -1943,6 +1961,7 @@ public sealed class MainWindow : Window
             AccentColorHex = _editAccentColorHex,
             ProtectionLevel = _editProtectionLevel,
             RequireUploadBackupOnOverwrite = _editRequireBackupOnOverwrite,
+            UploadTransferMode = _editUploadTransferMode,
             EnableSyncBrowsing = _editEnableSyncBrowsing,
             LocalWorkspaceMode = _editLocalWorkspaceMode,
             AllowedLocalWorkspaceDirs = new List<string>(_editAllowedLocalWorkspaceDirs),
@@ -2989,7 +3008,7 @@ public sealed class MainWindow : Window
                 planGuard: planGuard,
                 enableAutoTurbo: _chkAutoTurbo?.IsChecked == true);
 
-            // v2.5.9 (P1-02 / P2-01 / P2-02): ホワイトリスト判定＋ジャーナル整合チェックを通過した一時障害のみ 1 回自動リトライ。
+            // v2.6.1 (P1-02 / P2-01 / P2-02): ホワイトリスト判定＋ジャーナル整合チェックを通過した一時障害のみ 1 回自動リトライ。
             // 待機中・再試行中のキャンセル／例外でも初回転送結果と未解決項目を確実に保持して GUI へ反映する。
             var (autoRetryable, preservedNonRetryable) = FtpTransferEngine.PartitionSafeOneTimeAutoRetryUploadFailures(res, _engine.ActiveResourceKey);
             if (autoRetryable.Count > 0 && !ct.IsCancellationRequested)
@@ -2999,7 +3018,7 @@ public sealed class MainWindow : Window
                 try
                 {
                     await Task.Delay(1500, ct);
-                    // v2.5.9 (P1-01): 1.5秒待機完了直後・再実行直前に送信元同一性(サイズ/日時/SHA-256)とジャーナルを再検証
+                    // v2.6.1 (P1-01): 1.5秒待機完了直後・再実行直前に送信元同一性(サイズ/日時/SHA-256)とジャーナルを再検証
                     var (verifiedRetryable, rejectedBeforeRetry) = FtpTransferEngine.ReverifyAutoRetryCandidatesBeforeExecution(autoRetryable, _engine.ActiveResourceKey);
                     if (rejectedBeforeRetry.Count > 0)
                     {
@@ -3229,7 +3248,7 @@ public sealed class MainWindow : Window
         UploadTransferPlanGuard? retryPlanGuard = null;
         if (hasUploads)
         {
-            // v2.5.9 (P2-01): 自動リトライで送信元変更により停止した項目等を手動再試行する場合、
+            // v2.6.1 (P2-01): 自動リトライで送信元変更により停止した項目等を手動再試行する場合、
             // 古い ExpectedSourceIdentity を自動解除せず、利用者の明示確認・承認後にのみ最新内容へ更新する。
             var changedSourceNotices = FtpTransferEngine.DetectChangedUploadSourcesForManualRetry(retryable);
             if (changedSourceNotices.Count > 0)
@@ -4463,7 +4482,8 @@ public sealed class MainWindow : Window
             LocalDir = selBm != null && !string.IsNullOrWhiteSpace(selBm.LocalDir) ? selBm.LocalDir : _currentLocalDir,
             InitialRemoteDir = selBm != null && !string.IsNullOrWhiteSpace(selBm.InitialRemoteDir) ? selBm.InitialRemoteDir : (string.IsNullOrWhiteSpace(_txtRemotePath.Text) ? "/" : _txtRemotePath.Text.Trim()),
             Environment = _editEnv, AccentColorHex = _editAccentColorHex, ProtectionLevel = _editProtectionLevel,
-            RequireUploadBackupOnOverwrite = _editRequireBackupOnOverwrite, EnableSyncBrowsing = _editEnableSyncBrowsing,
+            RequireUploadBackupOnOverwrite = _editRequireBackupOnOverwrite,
+            UploadTransferMode = _editUploadTransferMode, EnableSyncBrowsing = _editEnableSyncBrowsing,
             LocalWorkspaceMode = _editLocalWorkspaceMode, AllowedLocalWorkspaceDirs = new List<string>(_editAllowedLocalWorkspaceDirs),
             RemoteWorkspaceMode = _editRemoteWorkspaceMode,
             RemoteWorkspaceRoot = _editRemoteWorkspaceRoot,
@@ -4907,12 +4927,12 @@ public sealed class MainWindow : Window
         string bmLabel = _cmbBookmarks.SelectedIndex >= 0 && _cmbBookmarks.SelectedIndex < _filteredBookmarks.Count
             ? _filteredBookmarks[_cmbBookmarks.SelectedIndex].Name : ((_txtHost.Text ?? "").Trim() is { Length: > 0 } h ? h : "(New Bookmark)");
         bool isS3 = GetSelectedProtocol().IsS3();
-        var cur = new DesktopDialogs.SiteProtectionDialogResult(_editEnv, _editAccentColorHex, _editProtectionLevel, _editRequireBackupOnOverwrite, _editEnableSyncBrowsing, _editLocalWorkspaceMode, new List<string>(_editAllowedLocalWorkspaceDirs), _editRemoteWorkspaceMode, _editRemoteWorkspaceRoot, _editFilenameCaseSensitivity);
+        var cur = new DesktopDialogs.SiteProtectionDialogResult(_editEnv, _editAccentColorHex, _editProtectionLevel, _editRequireBackupOnOverwrite, _editEnableSyncBrowsing, _editLocalWorkspaceMode, new List<string>(_editAllowedLocalWorkspaceDirs), _editRemoteWorkspaceMode, _editRemoteWorkspaceRoot, _editFilenameCaseSensitivity, SaveBookmarkImmediately: false, UploadTransferMode: _editUploadTransferMode);
         string curRem = string.IsNullOrWhiteSpace(_txtRemotePath.Text) ? "/" : _txtRemotePath.Text.Trim();
         var updated = await DesktopDialogs.ShowSiteProtectionDialogAsync(this, bmLabel, _currentLocalDir, curRem, cur, _theme, isAmazonS3: isS3);
         if (updated == null) return;
         _editEnv = updated.Environment; _editAccentColorHex = updated.AccentColorHex; _editProtectionLevel = updated.ProtectionLevel;
-        _editRequireBackupOnOverwrite = updated.RequireUploadBackupOnOverwrite; _editEnableSyncBrowsing = updated.EnableSyncBrowsing;
+        _editRequireBackupOnOverwrite = updated.RequireUploadBackupOnOverwrite; _editUploadTransferMode = updated.UploadTransferMode; _editEnableSyncBrowsing = updated.EnableSyncBrowsing;
         _editLocalWorkspaceMode = updated.LocalWorkspaceMode; _editAllowedLocalWorkspaceDirs = new List<string>(updated.AllowedLocalWorkspaceDirs);
         _editRemoteWorkspaceMode = updated.RemoteWorkspaceMode;
         _editRemoteWorkspaceRoot = updated.RemoteWorkspaceRoot;

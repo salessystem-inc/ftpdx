@@ -86,6 +86,8 @@ public class FtpBookmark
     public string AccentColorHex { get; set; } = "";
     public ServerProtectionLevel ProtectionLevel { get; set; } = ServerProtectionLevel.Normal;
     public bool RequireUploadBackupOnOverwrite { get; set; } = false;
+    // v2.6.0 (§10): ブックマーク単位のアップロード転送方式（既定: StandardSafe、DirectOverwriteFast は明示選択時のみ）
+    public UploadTransferMode UploadTransferMode { get; set; } = UploadTransferMode.StandardSafe;
     public bool EnableSyncBrowsing { get; set; } = false;
     public WorkspaceBoundaryMode LocalWorkspaceMode { get; set; } = WorkspaceBoundaryMode.Unrestricted;
     public List<string> AllowedLocalWorkspaceDirs { get; set; } = new();

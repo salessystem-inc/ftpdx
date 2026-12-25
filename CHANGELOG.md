@@ -1,3 +1,26 @@
+## [2.6.1] - 2026-12-25
+
+### 高 DPI 環境でのポップアップダイアログ見切れ・重なりレイアウト修正（Windows / macOS / Linux）
+- **`MainForm.cs`（Windows WinForms 高 DPI 対応）**:
+  - `ScaleDpi()`・`CreateDialogButton()`・`CreateDialogButtonPanel()`（`AutoSize = true` / `GrowAndShrink`）を新設し、125%〜200% DPI スケーリング環境で固定高さ `FlowLayoutPanel`（`Height = 40〜46`）によりボタン下部が切れていた不具合を全 8 ダイアログで解消。
+  - **ZIP ファイルの展開ダイアログ（`ExtractSelectedLocalZipPromptAsync`）**: `TableLayoutPanel`（`AutoScroll = true`）＋リサイズ対応（`FormBorderStyle.Sizable`）＋全ラベル（ファイル名・展開先パス・注意文・チェックボックス）の動的折り返し幅制御＆初回表示時の高さ自動拡張へ刷新し、長いファイル名・パスの右見切れやボタンとの重なりを解消。
+  - **アップロード確認ダイアログ（`ConfirmUpload`）**: DPI スケーリング済みウィンドウサイズ・見出し／チェックボックスの動的折り返し・自動高さフッターボタンバーへ修正し、`OK` / `キャンセル` ボタンの見切れを解消。
+  - **ZIP 展開進捗・SFTP 既知ホスト・未確定対象確認・失敗詳細・重要サーバー確認・サイト保護設定ダイアログ**: 同様に DPI スケーリング済みサイズ・動的折り返し・自動高さボタンバーへ統一。
+- **`src/FTPDX.Desktop/DesktopDialogs.cs`（macOS / Linux Avalonia）**: ZIP 展開ダイアログへ `ScrollViewer` とリサイズ対応・最小サイズを追加し、アップロード確認・ZIP 進捗ダイアログの高さ・最小サイズも最適化。
+- Auto-Recovery 3.0・ジャーナル Schema 13・保全マニフェスト Schema 3 のコア仕様は維持。
+
+## [2.6.0] - 2026-12-25
+
+### Auto-Recovery 3.0 ― 過剰な安全停止の解消・非ブロッキング接続復旧・Auto-Turbo 安定化・任意直接上書きモード・実機障害診断強化（Schema 13 / マニフェスト Schema 3 後方互換維持）
+- **過去の `TransientUnknown` 永久ブロック解消（`src/FTPDX.Core/AutoRecovery3Engine.cs`・`FtpTransferEngine.cs`）**:
+  - `Standard` モードの最終切替直前で一時的な通信応答不明 (`Unknown`) が発生しても即座に恒久的な `ManualReviewRequired` へ固定せず、`OldStagedConfirmed`（一時保留）を保持して通信回復後の自動再検証・復元へ接続。
+  - 過去の一時通信障害 (`TransientUnknown`) 由来で管理 `.ftpdxold` がサイズ一致・バックアップ不要・期待ハッシュ未記録で残存している候補について、`Standard` モードでは安全に `OLD → MAIN` 復元できるよう改善（`Strict` モード・`SizeOrContentMismatch`・`ThirdPartyConcurrentModification`・`UnspecifiedLegacy`・期待ハッシュ記録済みケースの厳格保護は完全維持）。
+- **接続時の優先度付き・非ブロッキング復旧（§6）**: `AutoRecovery3Classifier.ClassifyPriority()` で復旧候補を `UrgentMainAbsent` ＞ `NormalTransient` ＞ `LowCleanupOnly` に分類。`Standard` モードの接続時は短時間パス（最大 5 秒・大量時の低優先清掃スキップ）で即座に操作を開放し、残余候補をセッション連動のバックグラウンド復旧（Windows / macOS / Linux ステータスバー進捗表示付き）へ委譲。
+- **`Auto-Turbo` の `0 files/s` 再加速バグ修正・減速後安定化（`TransferPerformanceMonitor.cs`）**: 完了件数 0 かつ極小帯域 (`<0.05 MB/s`) の無実績ウィンドウでの `RampUp` を禁止し、一時減速後は最低 1 回の有効完了ウィンドウを確認してから再加速するよう修正。あわせて `CheckMainExistsWithFreshConnectionAsync` の同時新規再接続を最大 2 枠へ制限し、サーバーへの再接続集中を防止。
+- **任意の直接上書きモード `UploadTransferMode`（`BookmarkManager.cs`・`ServerProtectionPolicy.cs`・`MainForm.cs`・`MainWindow.cs`・`DesktopDialogs.cs`）**: ブックマーク単位で `StandardSafe`（既定）／`StrictSafe`／`DirectOverwriteFast`（速度優先・既定 OFF・リスク明示）を選択可能に。`StrictConfirm`・`ReadOnly`・サーバー退避有効・必須バックアップ未成立・未解決復旧ジャーナル存在時は強制無効化。
+- **実機障害診断強化（`AutoRecovery3SessionDiagnostics`）**: バージョン・プロトコル・FTP 応答コード・例外型・発生工程・実稼働並列数・復旧追加接続数・確認コマンド数・検証時間・復旧待機時間・再開件数・実競合停止／一時停止／過去保留停止件数・未処理候補数を記録し、性能レポート（テキスト・JSON）へ統合出力。確認不能 (`Unknown`) のログ文言も「本ファイルパスの変化を検知」から明確に分離。
+- **新規実用性回帰テスト（`tests/FTPDX.Core.Tests/AutoRecovery3Tests.cs`・4 `[Fact]`）**: 大量上書き `StandardSafe` vs `DirectOverwriteFast` 比較、95 件優先度ソート＆`TransientUnknown` 自動救済、`Auto-Turbo` `0 files/s` 非加速＆`Standard` 最終切替 `Unknown` 一時保留、直接上書き安全ゲート＆診断レポート出力を検証。
+
 ## [2.5.9] - 2026-12-25
 
 ### テキスト性能レポート出力修正（`AutoCommand2` 独立表示・フッター位置整理）

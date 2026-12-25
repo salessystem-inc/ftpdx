@@ -1,3 +1,24 @@
+## [2.6.1] - 2026-12-25
+
+### High-DPI Popup Dialog Layout & Clipping Fix (Windows / macOS / Linux)
+- **`MainForm.cs` (Windows WinForms High-DPI)**:
+  - Added `ScaleDpi()`, `CreateDialogButton()`, and auto-sizing `CreateDialogButtonPanel()` (`AutoSize = true, GrowAndShrink`), eliminating bottom button clipping caused by fixed-height `FlowLayoutPanel` footers across all 8 dialogs at 125%–200% DPI.
+  - **ZIP Extraction Dialog (`ExtractSelectedLocalZipPromptAsync`)**: Switched to a scrollable `TableLayoutPanel`, resizable dialog, dynamic label wrap widths, and automatic initial height growth so long filenames/paths never clip horizontally or overlap bottom buttons.
+  - **Upload Confirmation Dialog (`ConfirmUpload`)**: Applied DPI-scaled window dimensions, dynamic headline/checkbox wrap widths, and auto-sized footer buttons.
+  - **ZIP Progress, SFTP Known Hosts, Unknown Targets Confirm, Failure Detail, Strict Upload Confirm & Site Protection Dialogs**: Unified onto DPI-scaled dimensions and auto-sizing button bars.
+- **`src/FTPDX.Desktop/DesktopDialogs.cs` (macOS / Linux Avalonia)**: Wrapped ZIP dialog content in a `ScrollViewer` with resizable min bounds and increased default heights for Upload Confirm and ZIP Progress dialogs.
+- Core Auto-Recovery 3.0, Journal Schema 13, and Manifest Schema 3 remain unchanged.
+
+## [2.6.0] - 2026-12-25
+
+### Auto-Recovery 3.0 — Eliminating Excessive Safety Stops, Non-Blocking Connect Recovery, Auto-Turbo Stabilization, Optional Direct Overwrite Mode & Field Diagnostics (Journal Schema 13 & Manifest Schema 3 Compatible)
+- **Resolved Permanent `TransientUnknown` Lock-in (`AutoRecovery3Engine.cs`, `FtpTransferEngine.cs`)**: In `Standard` mode, transient communication `Unknown` during final swap preserves recoverable `OldStagedConfirmed` instead of permanent `ManualReviewRequired`, and managed `.ftpdxold` entries from past `TransientUnknown` timeouts (size matched, backup not required, no recorded hash) restore safely instead of blocking forever (`Strict` mode, `SizeOrContentMismatch`, `UnspecifiedLegacy`, and hash-verified paths remain strictly guarded).
+- **Prioritized Non-Blocking Connect Recovery**: Classified recovery entries (`UrgentMainAbsent` > `NormalTransient` > `LowCleanupOnly`), capped interactive `Standard` connect recovery at 5 seconds, and delegated remaining items to a session-bound background recovery task with GUI progress reporting on Windows, macOS, and Linux.
+- **Fixed Auto-Turbo `0 files/s` Re-Acceleration & Reconnect Stampede**: Blocked `RampUp` on zero-completion / `<0.05 MB/s` windows, added a post-throttle stabilization window, and bounded concurrent fresh swap-probe reconnects to 2 slots (`_freshSwapProbeGate`).
+- **Optional Per-Bookmark Direct Overwrite Mode (`UploadTransferMode`)**: Added `StandardSafe` (default), `StrictSafe`, and `DirectOverwriteFast` (opt-in, default OFF, explicit risk warning) in site protection settings on Windows/macOS/Linux; strictly blocked on `StrictConfirm`, `ReadOnly`, active remote archiving, missing required backups, or blocking recovery journals.
+- **Field Diagnostics (`AutoRecovery3SessionDiagnostics`)**: Added structured diagnostic metrics (version, protocol, FTP codes, exception types, stages, worker/recovery connections, probe counts/times, stop-reason breakdown) in text & JSON reports and clarified `Unknown` vs. actual file-change log messages.
+- **Added Practical Regression Suite (`AutoRecovery3Tests.cs`, 4 `[Fact]` tests)**: Covered Standard vs. DirectOverwrite loopback speedup, 95-entry priority sorting & `TransientUnknown` rescue, Auto-Turbo zero-fps guard & Standard final-swap `Unknown`, safety gates, and diagnostics export.
+
 ## [2.5.9] - 2026-12-25
 
 ### Text Performance Report Fix (Independent `AutoCommand2` Section & Footer Placement)

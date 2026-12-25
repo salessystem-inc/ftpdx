@@ -15,7 +15,7 @@ namespace FTPDX;
 
 public class MainForm : Form
 {
-    private const string AppVersion = "v2.5.9";
+    private const string AppVersion = "v2.6.1";
 
     private readonly FtpTransferEngine _engine = new();
     private CancellationTokenSource? _transferCts;
@@ -283,6 +283,7 @@ public class MainForm : Form
     private string _editAccentColorHex = "";
     private ServerProtectionLevel _editProtectionLevel = ServerProtectionLevel.Normal;
     private bool _editRequireBackupOnOverwrite = false;
+    private UploadTransferMode _editUploadTransferMode = UploadTransferMode.StandardSafe;
     private bool _editEnableSyncBrowsing = false;
     private WorkspaceBoundaryMode _editLocalWorkspaceMode = WorkspaceBoundaryMode.Unrestricted;
     private List<string> _editAllowedLocalWorkspaceDirs = new();
@@ -534,6 +535,36 @@ public class MainForm : Form
         if (bold) btn.Font = new Font(Font, FontStyle.Bold);
         return btn;
     }
+
+    private int ScaleDpi(int px96)
+        => (int)Math.Ceiling(px96 * Math.Max(1.0f, DeviceDpi / 96.0f));
+
+    private Button CreateDialogButton(string text, bool bold = false, int padH = 14)
+    {
+        var btn = new Button
+        {
+            Text = text,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            MinimumSize = new Size(ScaleDpi(88), ScaleDpi(32)),
+            Padding = new Padding(ScaleDpi(padH), ScaleDpi(4), ScaleDpi(padH), ScaleDpi(4)),
+            Margin = new Padding(ScaleDpi(8), ScaleDpi(2), 0, ScaleDpi(2))
+        };
+        if (bold) btn.Font = new Font(Font, FontStyle.Bold);
+        return btn;
+    }
+
+    private FlowLayoutPanel CreateDialogButtonPanel(Padding? padding = null, Color? backColor = null)
+        => new()
+        {
+            Dock = DockStyle.Bottom,
+            FlowDirection = FlowDirection.RightToLeft,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            WrapContents = false,
+            Padding = padding ?? new Padding(0, ScaleDpi(10), 0, ScaleDpi(2)),
+            BackColor = backColor ?? _theme.BgWindow
+        };
 
     private Label CreateLabel(string text, Padding? margin = null)
     {
@@ -2133,8 +2164,8 @@ public class MainForm : Form
         {
             Text = T("sftp.known_hosts_title"),
             AutoScaleMode = AutoScaleMode.Dpi,
-            Size = new Size(760, 420),
-            MinimumSize = new Size(600, 320),
+            ClientSize = new Size(ScaleDpi(760), ScaleDpi(420)),
+            MinimumSize = new Size(ScaleDpi(600), ScaleDpi(320)),
             StartPosition = FormStartPosition.CenterParent,
             FormBorderStyle = FormBorderStyle.Sizable,
             MaximizeBox = false,
@@ -2148,11 +2179,12 @@ public class MainForm : Form
         {
             Dock = DockStyle.Top,
             AutoSize = true,
-            MaximumSize = new Size(720, 0),
-            Padding = new Padding(12, 10, 12, 8),
+            MaximumSize = new Size(Math.Max(ScaleDpi(320), dlg.ClientSize.Width - ScaleDpi(24)), 0),
+            Padding = new Padding(ScaleDpi(12), ScaleDpi(10), ScaleDpi(12), ScaleDpi(8)),
             Text = T("sftp.known_hosts_desc"),
             ForeColor = _theme.TextSecondary
         };
+        dlg.SizeChanged += (_, _) => lblDesc.MaximumSize = new Size(Math.Max(ScaleDpi(240), dlg.ClientSize.Width - ScaleDpi(24)), 0);
 
         var lv = new ListView
         {
@@ -2190,16 +2222,9 @@ public class MainForm : Form
             }
         }
 
-        var btnPanel = new FlowLayoutPanel
-        {
-            Dock = DockStyle.Bottom,
-            FlowDirection = FlowDirection.RightToLeft,
-            Height = 46,
-            Padding = new Padding(10, 8, 12, 8),
-            BackColor = _theme.BgWindow
-        };
-        var btnClose = CreateButton(T("common.close"), padH: 14);
-        var btnDelete = CreateButton(T("sftp.known_hosts_remove"), padH: 12);
+        var btnPanel = CreateDialogButtonPanel(new Padding(ScaleDpi(10), ScaleDpi(8), ScaleDpi(12), ScaleDpi(8)), _theme.BgWindow);
+        var btnClose = CreateDialogButton(T("common.close"), padH: 14);
+        var btnDelete = CreateDialogButton(T("sftp.known_hosts_remove"), padH: 12);
         btnClose.DialogResult = DialogResult.OK;
         ThemeManager.StyleButton(btnClose, _theme);
         ThemeManager.StyleButton(btnDelete, _theme, _theme.AccentDanger);
@@ -3509,6 +3534,27 @@ public class MainForm : Form
             }
             _lastConfirmedWorkers = requested;
             UpdateTransferSettingsSummary();
+        };
+        _engine.BackgroundRecoveryProgressChanged += bgProg =>
+        {
+            if (IsDisposed || !IsHandleCreated) return;
+            try
+            {
+                BeginInvoke(() =>
+                {
+                    if (IsDisposed) return;
+                    if (bgProg.IsCompleted)
+                    {
+                        _lblStatus.Text = T("status.bg_recovery_done", bgProg.AutoResolvedCount, bgProg.RemainingCount);
+                        if (_engine.IsConfigured) _ = RefreshPendingRecoveryBadgeAsync();
+                    }
+                    else
+                    {
+                        _lblStatus.Text = T("status.bg_recovery_progress", bgProg.ProcessedCount, bgProg.TotalCount, bgProg.AutoResolvedCount);
+                    }
+                });
+            }
+            catch { }
         };
         _engine.AutoTurboStatusChanged += statusText =>
         {
@@ -4902,9 +4948,9 @@ public class MainForm : Form
             using var dlg = new Form
             {
                 Text = T("msg.confirm_unknown_targets_title"),
-                Width = 760,
-                Height = 460,
-                MinimumSize = new Size(560, 320),
+                AutoScaleMode = AutoScaleMode.Dpi,
+                ClientSize = new Size(ScaleDpi(760), ScaleDpi(460)),
+                MinimumSize = new Size(ScaleDpi(560), ScaleDpi(340)),
                 StartPosition = FormStartPosition.CenterParent,
                 FormBorderStyle = FormBorderStyle.Sizable,
                 MaximizeBox = false,
@@ -4913,16 +4959,18 @@ public class MainForm : Form
                 ForeColor = _theme.TextPrimary,
                 Font = Font
             };
+            if (_appIcon != null) dlg.Icon = _appIcon;
 
             var lblHeader = new Label
             {
                 Dock = DockStyle.Top,
                 AutoSize = true,
-                MaximumSize = new Size(710, 0),
-                Padding = new Padding(12, 12, 12, 8),
+                MaximumSize = new Size(Math.Max(ScaleDpi(320), dlg.ClientSize.Width - ScaleDpi(24)), 0),
+                Padding = new Padding(ScaleDpi(12), ScaleDpi(12), ScaleDpi(12), ScaleDpi(8)),
                 Text = T("msg.confirm_unknown_targets_body", resolvedTargets.Count, summaryLine),
                 ForeColor = _theme.TextPrimary
             };
+            dlg.SizeChanged += (_, _) => lblHeader.MaximumSize = new Size(Math.Max(ScaleDpi(240), dlg.ClientSize.Width - ScaleDpi(24)), 0);
 
             var txtList = new TextBox
             {
@@ -4937,16 +4985,9 @@ public class MainForm : Form
                 Text = sb.ToString()
             };
 
-            var btnPanel = new FlowLayoutPanel
-            {
-                Dock = DockStyle.Bottom,
-                FlowDirection = FlowDirection.RightToLeft,
-                Height = 46,
-                Padding = new Padding(10, 8, 12, 8),
-                BackColor = _theme.BgWindow
-            };
-            var btnNo = CreateButton(T("common.cancel"), padH: 14);
-            var btnYes = CreateButton(T("common.ok"), bold: true, padH: 14);
+            var btnPanel = CreateDialogButtonPanel(new Padding(ScaleDpi(10), ScaleDpi(8), ScaleDpi(12), ScaleDpi(10)), _theme.BgWindow);
+            var btnNo = CreateDialogButton(T("common.cancel"), padH: 14);
+            var btnYes = CreateDialogButton(T("common.ok"), bold: true, padH: 14);
             btnNo.DialogResult = DialogResult.Cancel;
             btnYes.DialogResult = DialogResult.OK;
             ThemeManager.StyleButton(btnNo, _theme);
@@ -5054,8 +5095,8 @@ public class MainForm : Form
         {
             Text = T("msg.upload_confirm_title"),
             AutoScaleMode = AutoScaleMode.Dpi,
-            ClientSize = useScrollableDialog ? new Size(720, 480) : new Size(580, 390),
-            MinimumSize = new Size(480, 310),
+            ClientSize = useScrollableDialog ? new Size(ScaleDpi(740), ScaleDpi(500)) : new Size(ScaleDpi(620), ScaleDpi(440)),
+            MinimumSize = new Size(ScaleDpi(500), ScaleDpi(360)),
             StartPosition = FormStartPosition.CenterParent,
             FormBorderStyle = FormBorderStyle.Sizable,
             MaximizeBox = false,
@@ -5064,7 +5105,7 @@ public class MainForm : Form
             BackColor = _theme.BgWindow,
             ForeColor = _theme.TextPrimary,
             Font = Font,
-            Padding = new Padding(12)
+            Padding = new Padding(ScaleDpi(14))
         };
         if (_appIcon != null) dlg.Icon = _appIcon;
 
@@ -5072,10 +5113,9 @@ public class MainForm : Form
         {
             Dock = DockStyle.Top,
             AutoSize = true,
-            MaximumSize = new Size(useScrollableDialog ? 680 : 540, 0),
             Font = new Font(Font.FontFamily, Font.Size + 1.0f, FontStyle.Bold),
             ForeColor = hasLikelyOverwrite ? _theme.AccentWarning : _theme.TextPrimary,
-            Padding = new Padding(2, 2, 2, 10),
+            Padding = new Padding(ScaleDpi(2), ScaleDpi(2), ScaleDpi(2), ScaleDpi(10)),
             Text = headline
         };
 
@@ -5099,20 +5139,22 @@ public class MainForm : Form
             AutoSize = true,
             Text = T("msg.upload_confirm_skip_future"),
             ForeColor = _theme.TextSecondary,
-            Padding = new Padding(2, 8, 2, 4),
+            Padding = new Padding(ScaleDpi(2), ScaleDpi(10), ScaleDpi(2), ScaleDpi(4)),
             Checked = false
         };
 
-        var btnPanel = new FlowLayoutPanel
+        void SyncConfirmWrapWidths()
         {
-            Dock = DockStyle.Bottom,
-            FlowDirection = FlowDirection.RightToLeft,
-            Height = 46,
-            Padding = new Padding(0, 8, 0, 0),
-            BackColor = _theme.BgWindow
-        };
-        var btnCancel = CreateButton(T("common.cancel"), padH: 14);
-        var btnOk = CreateButton(T("common.ok"), bold: true, padH: 14);
+            int maxW = Math.Max(ScaleDpi(280), dlg.ClientSize.Width - dlg.Padding.Horizontal - ScaleDpi(6));
+            lblHeadline.MaximumSize = new Size(maxW, 0);
+            chkSkipFuture.MaximumSize = new Size(maxW, 0);
+        }
+        dlg.SizeChanged += (_, _) => SyncConfirmWrapWidths();
+        dlg.Shown += (_, _) => SyncConfirmWrapWidths();
+
+        var btnPanel = CreateDialogButtonPanel(new Padding(0, ScaleDpi(10), 0, ScaleDpi(2)), _theme.BgWindow);
+        var btnCancel = CreateDialogButton(T("common.cancel"), padH: 16);
+        var btnOk = CreateDialogButton(T("common.ok"), bold: true, padH: 18);
         btnCancel.DialogResult = DialogResult.Cancel;
         btnOk.DialogResult = DialogResult.OK;
         ThemeManager.StyleButton(btnCancel, _theme);
@@ -5126,6 +5168,7 @@ public class MainForm : Form
         dlg.Controls.Add(btnPanel);
         dlg.CancelButton = btnCancel;
         dlg.AcceptButton = btnOk;
+        SyncConfirmWrapWidths();
 
         bool confirmed = dlg.ShowDialog(this) == DialogResult.OK;
         if (confirmed && chkSkipFuture.Checked)
@@ -5177,37 +5220,89 @@ public class MainForm : Form
         {
             Text = T("zip.dlg_title"),
             AutoScaleMode = AutoScaleMode.Dpi,
-            ClientSize = new Size(540, 270),
-            MinimumSize = new Size(460, 240),
+            ClientSize = new Size(ScaleDpi(620), ScaleDpi(380)),
+            MinimumSize = new Size(ScaleDpi(500), ScaleDpi(320)),
             StartPosition = FormStartPosition.CenterParent,
-            FormBorderStyle = FormBorderStyle.FixedDialog,
+            FormBorderStyle = FormBorderStyle.Sizable,
             MaximizeBox = false,
             MinimizeBox = false,
             BackColor = _theme.BgWindow,
             ForeColor = _theme.TextPrimary,
             Font = Font,
-            Padding = new Padding(14)
+            Padding = new Padding(ScaleDpi(14))
         };
         if (_appIcon != null) dlg.Icon = _appIcon;
 
-        var lblSrc = new Label { Dock = DockStyle.Top, AutoSize = true, Text = T("zip.dlg_source", Path.GetFileName(zipPath)), Padding = new Padding(0, 0, 0, 8), Font = new Font(Font, FontStyle.Bold) };
-        var lblFolder = new Label { Dock = DockStyle.Top, AutoSize = true, Text = T("zip.dlg_folder_label"), Padding = new Padding(0, 2, 0, 4) };
-        var txtFolder = new TextBox { Dock = DockStyle.Top, Text = defaultFolder, BackColor = _theme.BgInput, ForeColor = _theme.TextPrimary };
-        var lblPreview = new Label { Dock = DockStyle.Top, AutoSize = true, MaximumSize = new Size(500, 0), ForeColor = _theme.TextSecondary, Padding = new Padding(0, 6, 0, 4) };
-        var lblNote = new Label { Dock = DockStyle.Top, AutoSize = true, MaximumSize = new Size(500, 0), ForeColor = _theme.TextSecondary, Padding = new Padding(0, 2, 0, 8), Text = T("zip.dlg_note") };
-        var chkOverwrite = new CheckBox { Dock = DockStyle.Top, AutoSize = true, Text = T("zip.dlg_overwrite"), Checked = false, Padding = new Padding(0, 2, 0, 6) };
-
-        void UpdatePreview()
+        var contentLayout = new TableLayoutPanel
         {
-            string name = txtFolder.Text.Trim();
-            lblPreview.Text = T("zip.dlg_dest_preview", string.IsNullOrEmpty(name) ? parentDir : Path.Combine(parentDir, name));
-        }
-        txtFolder.TextChanged += (_, _) => UpdatePreview();
-        UpdatePreview();
+            Dock = DockStyle.Fill,
+            ColumnCount = 1,
+            RowCount = 6,
+            AutoScroll = true,
+            BackColor = _theme.BgWindow,
+            Margin = Padding.Empty,
+            Padding = new Padding(0, 0, ScaleDpi(4), 0)
+        };
+        contentLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
+        for (int r = 0; r < 6; r++) contentLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
-        var btnPanel = new FlowLayoutPanel { Dock = DockStyle.Bottom, FlowDirection = FlowDirection.RightToLeft, Height = 44, Padding = new Padding(0, 8, 0, 0) };
-        var btnCancel = CreateButton(T("common.cancel"), padH: 14);
-        var btnExtract = CreateButton(T("zip.dlg_extract_btn"), bold: true, padH: 16);
+        var lblSrc = new Label
+        {
+            AutoSize = true,
+            Dock = DockStyle.Fill,
+            Text = T("zip.dlg_source", Path.GetFileName(zipPath)),
+            Margin = new Padding(0, 0, 0, ScaleDpi(10)),
+            Font = new Font(Font, FontStyle.Bold)
+        };
+        var lblFolder = new Label
+        {
+            AutoSize = true,
+            Dock = DockStyle.Fill,
+            Text = T("zip.dlg_folder_label"),
+            Margin = new Padding(0, ScaleDpi(2), 0, ScaleDpi(4))
+        };
+        var txtFolder = new TextBox
+        {
+            Dock = DockStyle.Fill,
+            Text = defaultFolder,
+            BackColor = _theme.BgInput,
+            ForeColor = _theme.TextPrimary,
+            Margin = new Padding(0, 0, 0, ScaleDpi(10))
+        };
+        var lblPreview = new Label
+        {
+            AutoSize = true,
+            Dock = DockStyle.Fill,
+            ForeColor = _theme.TextSecondary,
+            Margin = new Padding(0, 0, 0, ScaleDpi(8))
+        };
+        var lblNote = new Label
+        {
+            AutoSize = true,
+            Dock = DockStyle.Fill,
+            ForeColor = _theme.TextSecondary,
+            Margin = new Padding(0, 0, 0, ScaleDpi(10)),
+            Text = T("zip.dlg_note")
+        };
+        var chkOverwrite = new CheckBox
+        {
+            AutoSize = true,
+            Dock = DockStyle.Left,
+            Text = T("zip.dlg_overwrite"),
+            Checked = false,
+            Margin = new Padding(0, ScaleDpi(2), 0, ScaleDpi(6))
+        };
+
+        contentLayout.Controls.Add(lblSrc, 0, 0);
+        contentLayout.Controls.Add(lblFolder, 0, 1);
+        contentLayout.Controls.Add(txtFolder, 0, 2);
+        contentLayout.Controls.Add(lblPreview, 0, 3);
+        contentLayout.Controls.Add(lblNote, 0, 4);
+        contentLayout.Controls.Add(chkOverwrite, 0, 5);
+
+        var btnPanel = CreateDialogButtonPanel(new Padding(0, ScaleDpi(10), 0, ScaleDpi(2)), _theme.BgWindow);
+        var btnCancel = CreateDialogButton(T("common.cancel"), padH: 16);
+        var btnExtract = CreateDialogButton(T("zip.dlg_extract_btn"), bold: true, padH: 18);
         btnCancel.DialogResult = DialogResult.Cancel;
         ThemeManager.StyleButton(btnCancel, _theme);
         ThemeManager.StyleButton(btnExtract, _theme, _theme.AccentPrimary);
@@ -5238,15 +5333,45 @@ public class MainForm : Form
         btnPanel.Controls.Add(btnCancel);
         btnPanel.Controls.Add(btnExtract);
 
+        void SyncZipDialogWrapWidths(bool autoGrowHeight)
+        {
+            int wrapW = Math.Max(ScaleDpi(280), contentLayout.ClientSize.Width - SystemInformation.VerticalScrollBarWidth - ScaleDpi(8));
+            lblSrc.MaximumSize = new Size(wrapW, 0);
+            lblFolder.MaximumSize = new Size(wrapW, 0);
+            lblPreview.MaximumSize = new Size(wrapW, 0);
+            lblNote.MaximumSize = new Size(wrapW, 0);
+            chkOverwrite.MaximumSize = new Size(wrapW, 0);
+            if (autoGrowHeight)
+            {
+                contentLayout.PerformLayout();
+                btnPanel.PerformLayout();
+                int neededH = contentLayout.GetPreferredSize(new Size(wrapW, 0)).Height
+                              + btnPanel.GetPreferredSize(Size.Empty).Height
+                              + dlg.Padding.Vertical
+                              + ScaleDpi(18);
+                int maxH = Math.Max(ScaleDpi(380), (int)(Screen.FromControl(this).WorkingArea.Height * 0.80));
+                if (neededH > dlg.ClientSize.Height)
+                {
+                    dlg.ClientSize = new Size(dlg.ClientSize.Width, Math.Min(neededH, maxH));
+                }
+            }
+        }
+
+        void UpdatePreview()
+        {
+            string name = txtFolder.Text.Trim();
+            lblPreview.Text = T("zip.dlg_dest_preview", string.IsNullOrEmpty(name) ? parentDir : Path.Combine(parentDir, name));
+        }
+        txtFolder.TextChanged += (_, _) => UpdatePreview();
+        UpdatePreview();
+
+        dlg.Controls.Add(contentLayout);
         dlg.Controls.Add(btnPanel);
-        dlg.Controls.Add(chkOverwrite);
-        dlg.Controls.Add(lblNote);
-        dlg.Controls.Add(lblPreview);
-        dlg.Controls.Add(txtFolder);
-        dlg.Controls.Add(lblFolder);
-        dlg.Controls.Add(lblSrc);
         dlg.CancelButton = btnCancel;
         dlg.AcceptButton = btnExtract;
+        dlg.SizeChanged += (_, _) => SyncZipDialogWrapWidths(autoGrowHeight: false);
+        dlg.Shown += (_, _) => SyncZipDialogWrapWidths(autoGrowHeight: true);
+        SyncZipDialogWrapWidths(autoGrowHeight: false);
 
         if (dlg.ShowDialog(this) != DialogResult.OK) return;
 
@@ -5259,7 +5384,8 @@ public class MainForm : Form
         {
             Text = T("zip.progress_title"),
             AutoScaleMode = AutoScaleMode.Dpi,
-            ClientSize = new Size(480, 150),
+            ClientSize = new Size(ScaleDpi(520), ScaleDpi(185)),
+            MinimumSize = new Size(ScaleDpi(440), ScaleDpi(170)),
             StartPosition = FormStartPosition.CenterParent,
             FormBorderStyle = FormBorderStyle.FixedDialog,
             MaximizeBox = false,
@@ -5268,13 +5394,20 @@ public class MainForm : Form
             BackColor = _theme.BgWindow,
             ForeColor = _theme.TextPrimary,
             Font = Font,
-            Padding = new Padding(14)
+            Padding = new Padding(ScaleDpi(14))
         };
         if (_appIcon != null) progDlg.Icon = _appIcon;
-        var lblProg = new Label { Dock = DockStyle.Top, AutoSize = true, MaximumSize = new Size(450, 0), Text = T("zip.progress_preparing"), Padding = new Padding(0, 0, 0, 8) };
-        var barProg = new ProgressBar { Dock = DockStyle.Top, Height = 20, Style = ProgressBarStyle.Marquee, MarqueeAnimationSpeed = 30 };
-        var progBtnPanel = new FlowLayoutPanel { Dock = DockStyle.Bottom, FlowDirection = FlowDirection.RightToLeft, Height = 40, Padding = new Padding(0, 6, 0, 0) };
-        var btnProgCancel = CreateButton(T("common.cancel"), padH: 14);
+        var lblProg = new Label
+        {
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            MaximumSize = new Size(Math.Max(ScaleDpi(260), progDlg.ClientSize.Width - progDlg.Padding.Horizontal - ScaleDpi(4)), 0),
+            Text = T("zip.progress_preparing"),
+            Padding = new Padding(0, 0, 0, ScaleDpi(10))
+        };
+        var barProg = new ProgressBar { Dock = DockStyle.Top, Height = ScaleDpi(22), Style = ProgressBarStyle.Marquee, MarqueeAnimationSpeed = 30 };
+        var progBtnPanel = CreateDialogButtonPanel(new Padding(0, ScaleDpi(10), 0, ScaleDpi(2)), _theme.BgWindow);
+        var btnProgCancel = CreateDialogButton(T("common.cancel"), padH: 16);
         ThemeManager.StyleButton(btnProgCancel, _theme, _theme.AccentDanger);
         btnProgCancel.Click += (_, _) => { btnProgCancel.Enabled = false; zipCts.Cancel(); };
         progBtnPanel.Controls.Add(btnProgCancel);
@@ -6204,7 +6337,7 @@ public class MainForm : Form
                 planGuard: planGuard,
                 enableAutoTurbo: _chkAutoTurbo.Checked);
 
-            // v2.5.9 (P1-02 / P2-01 / P2-02): ホワイトリスト判定＋ジャーナル整合チェックを通過した一時障害のみ 1 回自動リトライ。
+            // v2.6.1 (P1-02 / P2-01 / P2-02): ホワイトリスト判定＋ジャーナル整合チェックを通過した一時障害のみ 1 回自動リトライ。
             // 待機中・再試行中のキャンセル／例外でも初回転送結果と未解決項目を確実に保持して GUI へ反映する。
             var (autoRetryable, preservedNonRetryable) = FtpTransferEngine.PartitionSafeOneTimeAutoRetryUploadFailures(res, _engine.ActiveResourceKey);
             if (autoRetryable.Count > 0 && !_transferCts.IsCancellationRequested)
@@ -6214,7 +6347,7 @@ public class MainForm : Form
                 try
                 {
                     await Task.Delay(1500, _transferCts.Token);
-                    // v2.5.9 (P1-01): 1.5秒待機完了直後・再実行直前に送信元同一性(サイズ/日時/SHA-256)とジャーナルを再検証
+                    // v2.6.1 (P1-01): 1.5秒待機完了直後・再実行直前に送信元同一性(サイズ/日時/SHA-256)とジャーナルを再検証
                     var (verifiedRetryable, rejectedBeforeRetry) = FtpTransferEngine.ReverifyAutoRetryCandidatesBeforeExecution(autoRetryable, _engine.ActiveResourceKey);
                     if (rejectedBeforeRetry.Count > 0)
                     {
@@ -6319,7 +6452,7 @@ public class MainForm : Form
         UploadTransferPlanGuard? retryPlanGuard = null;
         if (hasUpload)
         {
-            // v2.5.9 (P2-01): 自動リトライで送信元変更により停止した項目等を手動再試行する場合、
+            // v2.6.1 (P2-01): 自動リトライで送信元変更により停止した項目等を手動再試行する場合、
             // 古い ExpectedSourceIdentity を自動解除せず、利用者の明示確認・承認後にのみ最新内容へ更新する。
             var changedSourceNotices = FtpTransferEngine.DetectChangedUploadSourcesForManualRetry(retrySnapshot);
             if (changedSourceNotices.Count > 0)
@@ -6742,7 +6875,7 @@ public class MainForm : Form
         var btnClose = CreateButton(T("common.close"), padH: 12);
         btnClose.Click += (_, _) => form.Close();
 
-        // v2.5.9: 従来の 7 個の個別操作ボタンは「詳細・個別操作 ▾」ドロップダウンへ集約し、迷わず操作できる 5 ボタン構成へ刷新
+        // v2.6.1: 従来の 7 個の個別操作ボタンは「詳細・個別操作 ▾」ドロップダウンへ集約し、迷わず操作できる 5 ボタン構成へ刷新
         var btnInspect = new ToolStripMenuItem(T("recovery.btn_inspect"));
         var btnDownloadCand = new ToolStripMenuItem(T("recovery.btn_download_cand"));
         var btnRestoreSelected = new ToolStripMenuItem(T("recovery.btn_restore_selected"));
@@ -7445,7 +7578,7 @@ public class MainForm : Form
                 var freshResults = await FtpTransferEngine.VerifyRetainedPreservationRecordsFullAsync(snapshot, prog, cts.Token, verifyRunToken: runToken);
                 if (!form.IsDisposed)
                 {
-                    // v2.5.9 (P2-01): 実行トークンは検証完了直後の 1 回表示のみに使用し、画面へ常駐保持しない。
+                    // v2.6.1 (P2-01): 実行トークンは検証完了直後の 1 回表示のみに使用し、画面へ常駐保持しない。
                     refreshRetainedHistoryUi?.Invoke(runToken);
                     var sum = FtpTransferEngine.SummarizePreservationVerificationResults(freshResults.Values);
                     lblVerifyStatus.Text = T("recovery.verify_done_summary", sum.VerifiedCount, sum.PastCachedCount, sum.UnverifiedCount, sum.IssueCount);
@@ -8499,15 +8632,16 @@ public class MainForm : Form
         {
             Text = T("fail.detail_title"),
             AutoScaleMode = AutoScaleMode.Dpi,
-            ClientSize = new Size(640, 320),
-            MinimumSize = new Size(460, 240),
+            ClientSize = new Size(ScaleDpi(660), ScaleDpi(340)),
+            MinimumSize = new Size(ScaleDpi(480), ScaleDpi(260)),
             FormBorderStyle = FormBorderStyle.Sizable,
             StartPosition = FormStartPosition.CenterParent,
             BackColor = _theme.BgPanel,
             ForeColor = _theme.TextPrimary,
             Font = Font,
-            Padding = new Padding(12)
+            Padding = new Padding(ScaleDpi(12))
         };
+        if (_appIcon != null) dlg.Icon = _appIcon;
         var txt = new TextBox
         {
             Dock = DockStyle.Fill,
@@ -8520,9 +8654,9 @@ public class MainForm : Form
             ForeColor = _theme.TextPrimary,
             BorderStyle = BorderStyle.FixedSingle
         };
-        var bar = new FlowLayoutPanel { Dock = DockStyle.Bottom, Height = 42, FlowDirection = FlowDirection.RightToLeft, Padding = new Padding(0, 8, 0, 0) };
-        var btnClose = CreateButton(T("common.close"), padH: 14); btnClose.DialogResult = DialogResult.OK; ThemeManager.StyleButton(btnClose, _theme);
-        var btnCopy = CreateButton(T("fail.copy_btn"), padH: 14); ThemeManager.StyleButton(btnCopy, _theme, _theme.AccentPrimary);
+        var bar = CreateDialogButtonPanel(new Padding(0, ScaleDpi(10), 0, ScaleDpi(2)), _theme.BgPanel);
+        var btnClose = CreateDialogButton(T("common.close"), padH: 16); btnClose.DialogResult = DialogResult.OK; ThemeManager.StyleButton(btnClose, _theme);
+        var btnCopy = CreateDialogButton(T("fail.copy_btn"), padH: 16); ThemeManager.StyleButton(btnCopy, _theme, _theme.AccentPrimary);
         btnCopy.Click += (_, _) => { try { Clipboard.SetText(detailText); _lblStatus.Text = T("fail.copied_status"); } catch { } };
         bar.Controls.Add(btnClose); bar.Controls.Add(btnCopy);
         dlg.Controls.Add(txt); dlg.Controls.Add(bar); dlg.CancelButton = btnClose;
@@ -8997,6 +9131,7 @@ public class MainForm : Form
             _editAccentColorHex = b.AccentColorHex ?? "";
             _editProtectionLevel = b.ProtectionLevel;
             _editRequireBackupOnOverwrite = b.RequireUploadBackupOnOverwrite;
+            _editUploadTransferMode = b.UploadTransferMode;
             _editEnableSyncBrowsing = b.EnableSyncBrowsing;
             _editLocalWorkspaceMode = b.LocalWorkspaceMode;
             _editAllowedLocalWorkspaceDirs = b.AllowedLocalWorkspaceDirs != null ? new List<string>(b.AllowedLocalWorkspaceDirs) : new List<string>();
@@ -9057,6 +9192,7 @@ public class MainForm : Form
             AccentColorHex = _editAccentColorHex,
             ProtectionLevel = _editProtectionLevel,
             RequireUploadBackupOnOverwrite = _editRequireBackupOnOverwrite,
+            UploadTransferMode = _editUploadTransferMode,
             EnableSyncBrowsing = _editEnableSyncBrowsing,
             LocalWorkspaceMode = _editLocalWorkspaceMode,
             AllowedLocalWorkspaceDirs = new List<string>(_editAllowedLocalWorkspaceDirs),
@@ -9667,7 +9803,8 @@ public class MainForm : Form
             InitialRemoteDir = matchedSel != null && !string.IsNullOrWhiteSpace(matchedSel.InitialRemoteDir)
                 ? matchedSel.InitialRemoteDir : (string.IsNullOrWhiteSpace(_txtRemotePath.Text) ? "/" : _txtRemotePath.Text.Trim()),
             Environment = _editEnv, AccentColorHex = _editAccentColorHex, ProtectionLevel = _editProtectionLevel,
-            RequireUploadBackupOnOverwrite = _editRequireBackupOnOverwrite, EnableSyncBrowsing = _editEnableSyncBrowsing,
+            RequireUploadBackupOnOverwrite = _editRequireBackupOnOverwrite,
+            UploadTransferMode = _editUploadTransferMode, EnableSyncBrowsing = _editEnableSyncBrowsing,
             LocalWorkspaceMode = _editLocalWorkspaceMode, AllowedLocalWorkspaceDirs = new List<string>(_editAllowedLocalWorkspaceDirs),
             RemoteWorkspaceMode = _editRemoteWorkspaceMode,
             RemoteWorkspaceRoot = _editRemoteWorkspaceRoot,
@@ -10132,16 +10269,17 @@ public class MainForm : Form
         string backupStateText = backupConfig != null && !string.IsNullOrWhiteSpace(backupConfig.RootDirectory) ? T("msg.upload_confirm_backup_on", backupConfig.RootDirectory) : T("protect.backup_off_warn");
         string body = T("protect.strict_upload_body", envLabel, ctx.DisplayName, ctx.Host, ctx.Encryption.ToString(), ctx.Port, ctx.User, T(ServerProtectionHelper.GetProtectionLevelLocalizationKey(ctx.ProtectionLevel)), localTargets.Length, srcPreview, targetRemoteDir, countNote, backupStateText);
 
-        using var dlg = new Form { Text = T("protect.strict_upload_title", envLabel), AutoScaleMode = AutoScaleMode.Dpi, ClientSize = new Size(620, 440), MinimumSize = new Size(520, 380), FormBorderStyle = FormBorderStyle.FixedDialog, StartPosition = FormStartPosition.CenterParent, MaximizeBox = false, MinimizeBox = false, BackColor = _theme.BgPanel, ForeColor = _theme.TextPrimary, Font = Font, Padding = new Padding(14) };
+        using var dlg = new Form { Text = T("protect.strict_upload_title", envLabel), AutoScaleMode = AutoScaleMode.Dpi, ClientSize = new Size(ScaleDpi(640), ScaleDpi(460)), MinimumSize = new Size(ScaleDpi(520), ScaleDpi(380)), FormBorderStyle = FormBorderStyle.Sizable, StartPosition = FormStartPosition.CenterParent, MaximizeBox = false, MinimizeBox = false, BackColor = _theme.BgPanel, ForeColor = _theme.TextPrimary, Font = Font, Padding = new Padding(ScaleDpi(14)) };
+        if (_appIcon != null) dlg.Icon = _appIcon;
         Color headerAccent = ServerProtectionHelper.IsValidHexColor(ctx.AccentColorHex) ? ColorTranslator.FromHtml(ctx.AccentColorHex) : _theme.AccentDanger;
-        var headerBar = new Panel { Dock = DockStyle.Top, Height = 36, BackColor = headerAccent, Padding = new Padding(10, 6, 10, 6) };
+        var headerBar = new Panel { Dock = DockStyle.Top, Height = ScaleDpi(42), BackColor = headerAccent, Padding = new Padding(ScaleDpi(10), ScaleDpi(6), ScaleDpi(10), ScaleDpi(6)) };
         string hdrBgHex = ServerProtectionHelper.IsValidHexColor(ctx.AccentColorHex) ? ctx.AccentColorHex : $"#{headerAccent.R:X2}{headerAccent.G:X2}{headerAccent.B:X2}";
         Color hdrFg = ColorTranslator.FromHtml(ServerProtectionHelper.SelectReadableForegroundHex(hdrBgHex));
         headerBar.Controls.Add(new Label { Text = $"⚠ {T("protect.strict_upload_title", envLabel)} — {ctx.DisplayName} ({ctx.Host})", Dock = DockStyle.Fill, ForeColor = hdrFg, Font = new Font(Font, FontStyle.Bold), TextAlign = ContentAlignment.MiddleLeft });
         var txtBody = new TextBox { Dock = DockStyle.Fill, Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical, Text = body.Replace("\n", Environment.NewLine), BackColor = _theme.BgInput, ForeColor = _theme.TextPrimary, BorderStyle = BorderStyle.FixedSingle };
-        var footer = new FlowLayoutPanel { Dock = DockStyle.Bottom, Height = 44, FlowDirection = FlowDirection.RightToLeft, Padding = new Padding(0, 8, 0, 0) };
-        var btnCancel = CreateButton(T("common.cancel"), padH: 14); btnCancel.DialogResult = DialogResult.Cancel; ThemeManager.StyleButton(btnCancel, _theme);
-        var btnProceed = CreateButton(T("protect.strict_upload_btn", envLabel), bold: true, padH: 14); btnProceed.DialogResult = DialogResult.OK; ThemeManager.StyleButton(btnProceed, _theme, headerAccent); btnProceed.ForeColor = hdrFg;
+        var footer = CreateDialogButtonPanel(new Padding(0, ScaleDpi(10), 0, ScaleDpi(2)), _theme.BgPanel);
+        var btnCancel = CreateDialogButton(T("common.cancel"), padH: 16); btnCancel.DialogResult = DialogResult.Cancel; ThemeManager.StyleButton(btnCancel, _theme);
+        var btnProceed = CreateDialogButton(T("protect.strict_upload_btn", envLabel), bold: true, padH: 16); btnProceed.DialogResult = DialogResult.OK; ThemeManager.StyleButton(btnProceed, _theme, headerAccent); btnProceed.ForeColor = hdrFg;
         footer.Controls.Add(btnCancel); footer.Controls.Add(btnProceed);
         dlg.Controls.Add(txtBody); dlg.Controls.Add(footer); dlg.Controls.Add(headerBar); dlg.CancelButton = btnCancel;
         return dlg.ShowDialog(this) == DialogResult.OK;
@@ -10158,19 +10296,21 @@ public class MainForm : Form
         {
             Text = T("site_dlg.title"),
             AutoScaleMode = AutoScaleMode.Dpi,
-            ClientSize = new Size(600, 440),
-            MinimumSize = new Size(540, 400),
-            FormBorderStyle = FormBorderStyle.FixedDialog,
+            ClientSize = new Size(ScaleDpi(640), ScaleDpi(500)),
+            MinimumSize = new Size(ScaleDpi(560), ScaleDpi(440)),
+            FormBorderStyle = FormBorderStyle.Sizable,
             StartPosition = FormStartPosition.CenterParent,
             MaximizeBox = false,
             MinimizeBox = false,
             BackColor = _theme.BgPanel,
             ForeColor = _theme.TextPrimary,
             Font = Font,
-            Padding = new Padding(12)
+            Padding = new Padding(ScaleDpi(12))
         };
+        if (_appIcon != null) dlg.Icon = _appIcon;
 
-        var lblHdr = new Label { Text = T("site_dlg.header", bmLabel), Dock = DockStyle.Top, AutoSize = true, Font = new Font(Font, FontStyle.Bold), Padding = new Padding(0, 0, 0, 8) };
+        var lblHdr = new Label { Text = T("site_dlg.header", bmLabel), Dock = DockStyle.Top, AutoSize = true, MaximumSize = new Size(Math.Max(ScaleDpi(320), dlg.ClientSize.Width - dlg.Padding.Horizontal - ScaleDpi(4)), 0), Font = new Font(Font, FontStyle.Bold), Padding = new Padding(0, 0, 0, ScaleDpi(8)) };
+        dlg.SizeChanged += (_, _) => lblHdr.MaximumSize = new Size(Math.Max(ScaleDpi(260), dlg.ClientSize.Width - dlg.Padding.Horizontal - ScaleDpi(4)), 0);
         var tabs = new TabControl { Dock = DockStyle.Fill };
 
         var tabEnv = new TabPage(T("site_dlg.tab_env")) { BackColor = _theme.BgPanel, ForeColor = _theme.TextPrimary, Padding = new Padding(12) };
@@ -10220,8 +10360,24 @@ public class MainForm : Form
         tblProt.Controls.Add(CreateLabel(T("site_dlg.protect_label")), 0, 0); tblProt.Controls.Add(cmbProtect, 1, 0);
         var chkReqBk = new CheckBox { Text = T("site_dlg.require_backup"), AutoSize = true, Checked = _editRequireBackupOnOverwrite, Margin = new Padding(0, 10, 0, 8) };
         tblProt.Controls.Add(chkReqBk, 0, 1); tblProt.SetColumnSpan(chkReqBk, 2);
-        var lblProtNote = new Label { Text = T("site_dlg.protect_notice"), AutoSize = true, MaximumSize = new Size(520, 0), ForeColor = _theme.TextSecondary, Margin = new Padding(0, 6, 0, 0) };
-        tblProt.Controls.Add(lblProtNote, 0, 2); tblProt.SetColumnSpan(lblProtNote, 2);
+        var cmbUploadMode = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Dock = DockStyle.Fill, BackColor = _theme.BgInput, ForeColor = _theme.TextPrimary };
+        cmbUploadMode.Items.AddRange(new object[] { T("upload_mode.standard_safe"), T("upload_mode.strict_safe"), T("upload_mode.direct_overwrite_fast") });
+        cmbUploadMode.SelectedIndex = Math.Clamp((int)_editUploadTransferMode, 0, 2);
+        tblProt.Controls.Add(CreateLabel(T("site_dlg.upload_mode_label")), 0, 2); tblProt.Controls.Add(cmbUploadMode, 1, 2);
+        var lblDirectWarn = new Label { Text = T("site_dlg.direct_overwrite_warn"), AutoSize = true, MaximumSize = new Size(ScaleDpi(540), 0), ForeColor = _theme.AccentWarning, Margin = new Padding(0, 4, 0, 4), Visible = cmbUploadMode.SelectedIndex == 2 };
+        tblProt.Controls.Add(lblDirectWarn, 0, 3); tblProt.SetColumnSpan(lblDirectWarn, 2);
+        void SyncDirectModeUi()
+        {
+            bool allowDirect = cmbProtect.SelectedIndex == 0;
+            if (!allowDirect && cmbUploadMode.SelectedIndex == 2) cmbUploadMode.SelectedIndex = 0;
+            cmbUploadMode.Enabled = allowDirect;
+            lblDirectWarn.Visible = allowDirect && cmbUploadMode.SelectedIndex == 2;
+        }
+        cmbProtect.SelectedIndexChanged += (_, _) => SyncDirectModeUi();
+        cmbUploadMode.SelectedIndexChanged += (_, _) => SyncDirectModeUi();
+        SyncDirectModeUi();
+        var lblProtNote = new Label { Text = T("site_dlg.protect_notice"), AutoSize = true, MaximumSize = new Size(ScaleDpi(540), 0), ForeColor = _theme.TextSecondary, Margin = new Padding(0, 6, 0, 0) };
+        tblProt.Controls.Add(lblProtNote, 0, 4); tblProt.SetColumnSpan(lblProtNote, 2);
         tabProtect.Controls.Add(tblProt);
 
         var tabWs = new TabPage(T("site_dlg.tab_workspace")) { BackColor = _theme.BgPanel, ForeColor = _theme.TextPrimary, Padding = new Padding(12) };
@@ -10300,17 +10456,17 @@ public class MainForm : Form
         tblCmp.Controls.Add(CreateLabel(T("site_dlg.case_mode_label")), 0, 1); tblCmp.Controls.Add(cmbCaseMode, 1, 1);
         if (isS3Selected)
         {
-            var lblS3Note = new Label { Text = T("site_dlg.s3_case_locked_note"), AutoSize = true, MaximumSize = new Size(520, 0), ForeColor = _theme.AccentWarning, Margin = new Padding(0, 6, 0, 0) };
+            var lblS3Note = new Label { Text = T("site_dlg.s3_case_locked_note"), AutoSize = true, MaximumSize = new Size(ScaleDpi(540), 0), ForeColor = _theme.AccentWarning, Margin = new Padding(0, 6, 0, 0) };
             tblCmp.Controls.Add(lblS3Note, 0, 2); tblCmp.SetColumnSpan(lblS3Note, 2);
         }
         tabCmp.Controls.Add(tblCmp);
 
         tabs.TabPages.AddRange(new[] { tabEnv, tabProtect, tabWs, tabCmp });
 
-        var footer = new FlowLayoutPanel { Dock = DockStyle.Bottom, Height = 44, FlowDirection = FlowDirection.RightToLeft, Padding = new Padding(0, 8, 0, 0) };
-        var btnCancel = CreateButton(T("common.cancel"), padH: 12); btnCancel.DialogResult = DialogResult.Cancel; ThemeManager.StyleButton(btnCancel, _theme);
-        var btnApplyOnly = CreateButton(T("site_dlg.apply_unsaved_btn"), padH: 10); ThemeManager.StyleButton(btnApplyOnly, _theme);
-        var btnApplySave = CreateButton(T("site_dlg.apply_and_save_btn"), bold: true, padH: 12); ThemeManager.StyleButton(btnApplySave, _theme, _theme.AccentPrimary);
+        var footer = CreateDialogButtonPanel(new Padding(0, ScaleDpi(10), 0, ScaleDpi(2)), _theme.BgPanel);
+        var btnCancel = CreateDialogButton(T("common.cancel"), padH: 14); btnCancel.DialogResult = DialogResult.Cancel; ThemeManager.StyleButton(btnCancel, _theme);
+        var btnApplyOnly = CreateDialogButton(T("site_dlg.apply_unsaved_btn"), padH: 12); ThemeManager.StyleButton(btnApplyOnly, _theme);
+        var btnApplySave = CreateDialogButton(T("site_dlg.apply_and_save_btn"), bold: true, padH: 14); ThemeManager.StyleButton(btnApplySave, _theme, _theme.AccentPrimary);
 
         bool TryValidateAndCommit(bool saveNow)
         {
@@ -10341,6 +10497,7 @@ public class MainForm : Form
             _editAccentColorHex = string.IsNullOrEmpty(cText) ? "" : cText.ToUpperInvariant();
             _editProtectionLevel = (ServerProtectionLevel)Math.Clamp(cmbProtect.SelectedIndex, 0, 2);
             _editRequireBackupOnOverwrite = chkReqBk.Checked;
+            _editUploadTransferMode = cmbProtect.SelectedIndex == 0 ? (UploadTransferMode)Math.Clamp(cmbUploadMode.SelectedIndex, 0, 2) : UploadTransferMode.StandardSafe;
             _editEnableSyncBrowsing = chkSyncDef.Checked;
             _editLocalWorkspaceMode = chosenLocalWsMode;
             _editAllowedLocalWorkspaceDirs = parsedDirs;
