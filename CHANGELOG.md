@@ -1,3 +1,11 @@
+## [2.6.15] - 2026-12-26
+
+### 障害注入テストのフェーズ遷移修正（`V2612_P2_03_04` の 120 秒タイムアウト解消・Core 934 件全合格対応）
+- **`tests/FTPDX.Core.Tests/AutoRecovery3Tests.cs`**:
+  - `V2612_P2_03_04_DirectOverwriteTransientUnknownFallback_UnverifiedSizeCount_AndUnified95PopulationAccounting`: `subPhase == 1` で `SIZE -> 421` を返した際に `CheckRemoteFileExistsThreeStateFtpCoreAsync` が `MLSD`/`LIST` へ到達する前に即 `Unknown` を返していたため、`fbListFailDone` が進まず `subPhase == 1` のまま 120 秒タイムアウトまで継続していたテストフックのフェーズ遷移を修正。フォールバック後の `STOR` 到達時点で確実に `subPhase = 2`（通常応答）へ遷移させ、二段階安全切替の完了とサイズ未確認カウントの双方を高速・決定論的に検証するよう修正。
+  - `V2612_P1_01`: 4xx 一時障害応答を `450` に統一して不要なグローバルスロットル待機を削減しつつ `TransientRetryable` 検証条件を維持。
+- `FTPDX.Core`・GUI・Auto-Recovery 3.0・ジャーナル Schema 13・保全マニフェスト Schema 3 は無変更。
+
 ## [2.6.14] - 2026-12-26
 
 ### 結合障害注入テストの FTP モックフック修正・`xUnit2000` 警告解消（Core 934 件全合格・警告 0 対応）

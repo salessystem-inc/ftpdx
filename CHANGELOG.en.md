@@ -1,3 +1,11 @@
+## [2.6.15] - 2026-12-26
+
+### Fault-Injection Test Phase Transition Fix (`V2612_P2_03_04` 120s Timeout; 934 Core Tests)
+- **`tests/FTPDX.Core.Tests/AutoRecovery3Tests.cs`**:
+  - Fixed `V2612_P2_03_04` where `SIZE -> 421` caused `CheckRemoteFileExistsThreeStateFtpCoreAsync` to return `Unknown` immediately before reaching `MLSD`/`LIST`, leaving `subPhase == 1` stuck until the 120s server timeout. Transitioning `subPhase` from `1` to `2` upon the fallback `STOR` command makes both the safe-upload fallback and post-`STOR` unverified-size verification fast and deterministic.
+  - Used FTP `450` transient replies in `V2612_P1_01` to preserve exact `TransientRetryable` coverage without redundant 421 throttle waits.
+- `FTPDX.Core`, GUI, Auto-Recovery 3.0, Journal Schema 13, and Manifest Schema 3 remain unchanged.
+
 ## [2.6.14] - 2026-12-26
 
 ### Integration Fault-Injection Hook Fix & `xUnit2000` Warning Cleanup (934 Core Tests, 0 Warnings)
