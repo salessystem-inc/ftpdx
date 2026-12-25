@@ -1,3 +1,11 @@
+## [2.5.5] - 2026-12-25
+
+### テストビルド修正（CS0117 `UploadJournalEntry` 初期化子修正・CS8600 警告解消）
+- **`tests/FTPDX.Core.Tests/AutoCommand2Tests.cs`**:
+  - L2090 の `UploadJournalEntry` 初期化子から存在しない `LocalPath` を除去し、`Host` / `Port` / `User` を設定するよう修正（`CS0117` 解消）。
+  - L2432 の `string runId = Environment.GetEnvironmentVariable(...)` を `string? runId` へ変更し、`CS8600` 警告を解消。
+  - `FTPDX.Core`・ジャーナル Schema 13・保全マニフェスト Schema 3 は無変更。
+
 ## [2.5.4] - 2026-12-25
 
 ### テストビルド修正（CS1513 `AutoCommand2Tests.cs` の `with` 式構文修正）

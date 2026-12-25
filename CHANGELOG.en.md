@@ -1,3 +1,11 @@
+## [2.5.5] - 2026-12-25
+
+### Test Build Fix (CS0117 `UploadJournalEntry` Initializer & CS8600 Nullable Warning)
+- **`tests/FTPDX.Core.Tests/AutoCommand2Tests.cs`**:
+  - Removed non-existent `LocalPath` property from `UploadJournalEntry` initializer on line 2090 and set `Host`/`Port`/`User`, resolving `CS0117`.
+  - Changed `string runId` on line 2432 to `string? runId` to eliminate `CS8600`.
+  - `FTPDX.Core`, Journal Schema 13, and Manifest Schema 3 remain unchanged.
+
 ## [2.5.4] - 2026-12-25
 
 ### Test Build Fix (CS1513 `with` Expression Initializer Syntax in `AutoCommand2Tests.cs`)
