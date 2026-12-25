@@ -1,3 +1,8 @@
+## [2.5.9] - 2026-12-25
+
+### Text Performance Report Fix (Independent `AutoCommand2` Section & Footer Placement)
+- **`src/FTPDX.Core/TransferPerformanceMonitor.cs`**: Moved the `AutoCommand2` block in `FormatTextReport()` outside `if (DetailedDiagnostics is { HasAnyMetrics: true } diag)` so `Auto-Command 2.0` and `AvgCmdPerFile` render even when `DetailedDiagnostics` is null, and placed `[Initial Pass]` / `[Auto-Retry 1/1]` lines cleanly before the closing `==========================` footer (Journal Schema 13, Manifest Schema 3, and all v2.5.8 fixes unchanged).
+
 ## [2.5.8] - 2026-12-25
 
 ### v2.5 Final Stabilization Complete — Transmitted-Stream SHA-256 Verification, Explicit Manual-Retry Approval, Structured Transient Classifier, Scoped Perf Merging & ZIP Cancel Counts (All 1 P1 + 4 P2 Findings Resolved; Journal Schema 13 & Manifest Schema 3 Preserved)

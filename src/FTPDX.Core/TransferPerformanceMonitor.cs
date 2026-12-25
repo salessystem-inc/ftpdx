@@ -655,38 +655,6 @@ public sealed record TransferPerformanceReport(
                     : "";
                 sb.AppendLine($"Auto-Command：{wireDetail} / NoCheckUpload={diag.AutoCommandNoCheckUploads:N0} / RawMLST={diag.AutoCommandRawMlstHits:N0}{autoDetail}");
             }
-            if (AutoCommand2 is { } ac2)
-            {
-                string hitRateStr = ac2.CacheHitRatePercent.HasValue ? $" ({ac2.CacheHitRatePercent.Value:0.0}%)" : "";
-                int ac2Divisor = AutoCommand2ScopedCompletedFiles ?? CompletedFiles;
-                string ac2ScopeSuffix = !string.IsNullOrWhiteSpace(AutoCommand2MeasurementScope) ? $" [{AutoCommand2MeasurementScope}]" : "";
-                string avgCmdPerFile = ac2Divisor > 0 && ac2.TotalMeasuredWireCommands > 0
-                    ? $" / AvgCmdPerFile={ac2.TotalMeasuredWireCommands / (double)ac2Divisor:0.00}{ac2ScopeSuffix}"
-                    : ac2ScopeSuffix;
-                string stratLabel = !string.IsNullOrEmpty(ac2.ActualStrategyExecuted) && !string.Equals(ac2.ActualStrategyExecuted, ac2.AdaptiveStrategy, StringComparison.Ordinal)
-                    ? $"rec={ac2.AdaptiveStrategy} / actual={ac2.ActualStrategyExecuted}"
-                    : ac2.AdaptiveStrategy;
-                string phaseTxt = ac2.PhaseWireCommandSentCounts is { Count: > 0 }
-                    ? $" / Phases=[{string.Join(",", ac2.PhaseWireCommandSentCounts.OrderBy(kv => kv.Key, StringComparer.Ordinal).Select(kv => $"{kv.Key}:{kv.Value:N0}"))}]"
-                    : "";
-                sb.AppendLine($"Auto-Command 2.0 ({(ac2.Enabled ? "ON" : "OFF")} / {stratLabel})：EstDedup={ac2.DeduplicatedCommands:N0} / Coalesced={ac2.CoalescedQueries:N0} / AtomicProbe={ac2.AtomicSingleRttProbeCount:N0} / MultiProbe={ac2.FallbackMultiRttProbeCount:N0} / BatchCacheHit={ac2.MetadataCacheHits:N0} / Miss={ac2.MetadataCacheMisses:N0}{hitRateStr} / Inv={ac2.MetadataCacheInvalidations:N0} / Evict={ac2.MetadataCacheEvictions:N0} / OversizeRej={ac2.OversizedDirectoryRejections:N0} / StaleRej={ac2.StaleCacheStoreRejections:N0} / Quarantine={ac2.QuarantinedClientCount:N0} / CapSkip={ac2.UnsupportedCommandSkips:N0} / ConnReuse={ac2.ConnectionReuses:N0} / Fallback={ac2.FallbackCount:N0} / FreshSafety={ac2.MandatoryFreshSafetyChecks:N0}{avgCmdPerFile}{phaseTxt}");
-                if (ac2.WireCommandBreakdown.Count > 0)
-                {
-                    string wireVerbSummary = string.Join(", ", ac2.WireCommandBreakdown.Values
-                        .OrderByDescending(v => v.SentCount)
-                        .Take(10)
-                        .Select(v => $"{v.Command}=sent:{v.SentCount:N0}/rep:{v.ReplyCount:N0}(init {v.AverageInitialReplyWaitMs:0.0}ms, comp {v.AverageWaitMs:0.0}ms, 5xx={v.Permanent5xxCount})"));
-                    sb.AppendLine($"実通信コマンド内訳({ac2.MeasurementProtocolScope})：{wireVerbSummary}");
-                }
-                if (ac2.Wire5xxByCommandAndCode.Count > 0)
-                {
-                    string err5xxSummary = string.Join(", ", ac2.Wire5xxByCommandAndCode
-                        .OrderByDescending(kv => kv.Value)
-                        .Take(8)
-                        .Select(kv => $"{kv.Key}={kv.Value:N0}"));
-                    sb.AppendLine($"5xx応答内訳(コマンド:コード)：{err5xxSummary}");
-                }
-            }
             if (diag.ProtocolCommands.Count > 0)
             {
                 string cmdSummary = string.Join(", ", diag.ProtocolCommands.Values
@@ -694,6 +662,39 @@ public sealed record TransferPerformanceReport(
                     .Take(8)
                     .Select(c => $"{c.Command}={c.Count:N0}({c.TotalWaitDuration.TotalMilliseconds:0}ms)"));
                 sb.AppendLine($"API操作統計({diag.CommandMeasurementKind})：{cmdSummary}");
+            }
+        }
+
+        if (AutoCommand2 is { } ac2)
+        {
+            string hitRateStr = ac2.CacheHitRatePercent.HasValue ? $" ({ac2.CacheHitRatePercent.Value:0.0}%)" : "";
+            int ac2Divisor = AutoCommand2ScopedCompletedFiles ?? CompletedFiles;
+            string ac2ScopeSuffix = !string.IsNullOrWhiteSpace(AutoCommand2MeasurementScope) ? $" [{AutoCommand2MeasurementScope}]" : "";
+            string avgCmdPerFile = ac2Divisor > 0 && ac2.TotalMeasuredWireCommands > 0
+                ? $" / AvgCmdPerFile={ac2.TotalMeasuredWireCommands / (double)ac2Divisor:0.00}{ac2ScopeSuffix}"
+                : ac2ScopeSuffix;
+            string stratLabel = !string.IsNullOrEmpty(ac2.ActualStrategyExecuted) && !string.Equals(ac2.ActualStrategyExecuted, ac2.AdaptiveStrategy, StringComparison.Ordinal)
+                ? $"rec={ac2.AdaptiveStrategy} / actual={ac2.ActualStrategyExecuted}"
+                : ac2.AdaptiveStrategy;
+            string phaseTxt = ac2.PhaseWireCommandSentCounts is { Count: > 0 }
+                ? $" / Phases=[{string.Join(",", ac2.PhaseWireCommandSentCounts.OrderBy(kv => kv.Key, StringComparer.Ordinal).Select(kv => $"{kv.Key}:{kv.Value:N0}"))}]"
+                : "";
+            sb.AppendLine($"Auto-Command 2.0 ({(ac2.Enabled ? "ON" : "OFF")} / {stratLabel})：EstDedup={ac2.DeduplicatedCommands:N0} / Coalesced={ac2.CoalescedQueries:N0} / AtomicProbe={ac2.AtomicSingleRttProbeCount:N0} / MultiProbe={ac2.FallbackMultiRttProbeCount:N0} / BatchCacheHit={ac2.MetadataCacheHits:N0} / Miss={ac2.MetadataCacheMisses:N0}{hitRateStr} / Inv={ac2.MetadataCacheInvalidations:N0} / Evict={ac2.MetadataCacheEvictions:N0} / OversizeRej={ac2.OversizedDirectoryRejections:N0} / StaleRej={ac2.StaleCacheStoreRejections:N0} / Quarantine={ac2.QuarantinedClientCount:N0} / CapSkip={ac2.UnsupportedCommandSkips:N0} / ConnReuse={ac2.ConnectionReuses:N0} / Fallback={ac2.FallbackCount:N0} / FreshSafety={ac2.MandatoryFreshSafetyChecks:N0}{avgCmdPerFile}{phaseTxt}");
+            if (ac2.WireCommandBreakdown.Count > 0)
+            {
+                string wireVerbSummary = string.Join(", ", ac2.WireCommandBreakdown.Values
+                    .OrderByDescending(v => v.SentCount)
+                    .Take(10)
+                    .Select(v => $"{v.Command}=sent:{v.SentCount:N0}/rep:{v.ReplyCount:N0}(init {v.AverageInitialReplyWaitMs:0.0}ms, comp {v.AverageWaitMs:0.0}ms, 5xx={v.Permanent5xxCount})"));
+                sb.AppendLine($"実通信コマンド内訳({ac2.MeasurementProtocolScope})：{wireVerbSummary}");
+            }
+            if (ac2.Wire5xxByCommandAndCode.Count > 0)
+            {
+                string err5xxSummary = string.Join(", ", ac2.Wire5xxByCommandAndCode
+                    .OrderByDescending(kv => kv.Value)
+                    .Take(8)
+                    .Select(kv => $"{kv.Key}={kv.Value:N0}"));
+                sb.AppendLine($"5xx応答内訳(コマンド:コード)：{err5xxSummary}");
             }
         }
 
@@ -705,7 +706,6 @@ public sealed record TransferPerformanceReport(
             sb.AppendLine($"Auto-Recovery 2.0 ({ar2.Mode})：評価={ar2.EvaluatedEntries:N0} / 自動復旧={ar2.AutoResolvedEntries:N0} (同一プロセス={ar2.SameProcessRecoveredCount:N0}, 過去ManualReview再評価解決={ar2.PriorManualReviewResolvedCount:N0}/{ar2.PriorManualReviewReevaluatedCount:N0}) / 手動回避={ar2.ManualReviewAvoidedCount:N0} / 時間差再検証={ar2.TimedReverifySuccesses:N0}/{ar2.TimedReverifyAttempts:N0} / CircuitBreaker={ar2.CircuitBreakerTrips:N0} / 接続優先譲歩={ar2.PriorityRecoveryYields:N0} / Unknown内訳=[{causesText}]");
         }
 
-        sb.Append("==========================");
         if (InitialPassPerformanceReport != null && AutoRetryPerformanceReport != null)
         {
             var ip = InitialPassPerformanceReport;
@@ -720,6 +720,8 @@ public sealed record TransferPerformanceReport(
             var ar = AutoRetryPerformanceReport;
             sb.AppendLine($"  [Auto-Retry 1/1] {FmtDur(ar.TotalWallDuration)} ({ar.TotalWallDuration.TotalSeconds:0.00}s) | OK:{ar.CompletedFiles:N0} / Fail:{ar.FailedFiles:N0} | {ThemePalette.FormatBytes(ar.TransferredBytes)} | {ar.AverageMBps:0.00} MB/s");
         }
+
+        sb.Append("==========================");
         return sb.ToString();
     }
 

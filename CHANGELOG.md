@@ -1,3 +1,8 @@
+## [2.5.9] - 2026-12-25
+
+### テキスト性能レポート出力修正（`AutoCommand2` 独立表示・フッター位置整理）
+- **`src/FTPDX.Core/TransferPerformanceMonitor.cs`**: `FormatTextReport()` で `AutoCommand2` 出力ブロックが `DetailedDiagnostics` の `if` 内に入っていたため `DetailedDiagnostics == null` の場合に `Auto-Command 2.0` / `AvgCmdPerFile` 行が出力されなかった不具合を修正（`DetailedDiagnostics` から独立化）。あわせて `[Initial Pass]` / `[Auto-Retry 1/1]` 行を終了区切り線 `==========================` の直前へ配置整理（ジャーナル Schema 13・保全マニフェスト Schema 3・v2.5.8 の全修正内容は維持）。
+
 ## [2.5.8] - 2026-12-25
 
 ### v2.5 系最終安定化完了 ― 自動リトライ実送信 SHA-256 照合・手動リトライ明示承認・構造化通信分類・性能レポート計測範囲整合・ZIP キャンセル件数表示（v2.5.7 レビュー P1 1件・P2 全4件対応・Schema 13 / マニフェスト Schema 3 維持）
