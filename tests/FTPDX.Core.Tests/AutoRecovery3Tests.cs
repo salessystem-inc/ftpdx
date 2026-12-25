@@ -438,7 +438,7 @@ public sealed class AutoRecovery3Tests : IDisposable
             {
                 CheckExistsThreeStateAsync = (p, _, _) => Task.FromResult(fs.ContainsKey(p) ? RemoteFileExistence.Exists : RemoteFileExistence.NotFound),
                 GetVerifiedRemoteSizeAsync = (p, _) => Task.FromResult(fs.TryGetValue(p, out var sz) ? sz : -1L),
-                DeleteFileAsync = (p, _) => { fs.TryRemove(p, out _); return Task.CompletedTask; },
+                DeleteFileAsync = (p, _ct) => { fs.TryRemove(p, out _); return Task.CompletedTask; },
                 RenameAsync = (s, d, _) => { if (fs.TryRemove(s, out var sz)) fs[d] = sz; return Task.CompletedTask; },
                 EnsureRemoteFileDeletedStrictAsync = (p, _, _, _) => { fs.TryRemove(p, out _); return Task.CompletedTask; }
             };
@@ -471,7 +471,7 @@ public sealed class AutoRecovery3Tests : IDisposable
         {
             CheckExistsThreeStateAsync = (p, _, _) => Task.FromResult(fs.ContainsKey(p) ? RemoteFileExistence.Exists : RemoteFileExistence.NotFound),
             GetVerifiedRemoteSizeAsync = (p, _) => Task.FromResult(fs.TryGetValue(p, out var sz) ? sz : -1L),
-            DeleteFileAsync = (p, _) => { fs.TryRemove(p, out _); return Task.CompletedTask; },
+            DeleteFileAsync = (p, _ct) => { fs.TryRemove(p, out _); return Task.CompletedTask; },
             RenameAsync = (s, d, _) => { if (fs.TryRemove(s, out var sz)) fs[d] = sz; return Task.CompletedTask; },
             EnsureRemoteFileDeletedStrictAsync = (p, _, _, _) => { fs.TryRemove(p, out _); return Task.CompletedTask; }
         };
@@ -501,14 +501,14 @@ public sealed class AutoRecovery3Tests : IDisposable
         opt.EvaluateWindow(0.5, 0, 0, 4, 4, 32, false, 200, FileSizeBucket.Small);
         var zeroFpsDec = opt.EvaluateWindow(4.0, totalBytes: 1024, completedFiles: 0, currentTargetWorkers: 4, actualActiveWorkers: 4, effectiveSafetyCeiling: 32, hasConfirmedServerCap: false, remainingPendingJobs: 200, dominantBucket: FileSizeBucket.Small, windowMinActiveWorkers: 4, windowAvgActiveWorkers: 4.0);
         Assert.Equal(AutoTurboSpeedAction.None, zeroFpsDec.Action);
-        Assert.Equal(4, zeroFpsDec.ProposedTargetWorkers);
+        Assert.Equal(4, zeroFpsDec.TargetWorkers);
 
         // 2) After safety backoff, first clean window establishes post-backoff baseline (None) before second window ramps up!
         opt.NotifyServerThrottleOrSafetyBackoff(4.5, safeLimit: 3, currentTotalBytes: 1024, currentCompletedFiles: 0);
         var recoverWin1 = opt.EvaluateWindow(8.0, totalBytes: 2L * 1024 * 1024, completedFiles: 10, currentTargetWorkers: 3, actualActiveWorkers: 3, effectiveSafetyCeiling: 12, hasConfirmedServerCap: false, remainingPendingJobs: 190, dominantBucket: FileSizeBucket.Small, windowMinActiveWorkers: 3, windowAvgActiveWorkers: 3.0);
         Assert.Equal(AutoTurboSpeedAction.None, recoverWin1.Action); // Stabilization window!
         var recoverWin2 = opt.EvaluateWindow(12.0, totalBytes: 5L * 1024 * 1024, completedFiles: 25, currentTargetWorkers: 3, actualActiveWorkers: 3, effectiveSafetyCeiling: 12, hasConfirmedServerCap: false, remainingPendingJobs: 175, dominantBucket: FileSizeBucket.Small, windowMinActiveWorkers: 3, windowAvgActiveWorkers: 3.0);
-        Assert.True(recoverWin2.ProposedTargetWorkers >= 3);
+        Assert.True(recoverWin2.TargetWorkers >= 3);
 
         // 3) Standard mode: Final-swap Unknown keeps OldStagedConfirmed (recoverable!) and logs clear "確認不能" wording!
         using var jScope = new IsolatedJournalScope(_tempRoot);
@@ -604,13 +604,13 @@ public sealed class AutoRecovery3Tests : IDisposable
         var rep = mon.BuildFinalReport(5, completedOverride: 10, transferredBytesOverride: 1024 * 1024);
 
         string txt = rep.FormatTextReport();
-        Assert.Contains("Auto-Recovery 3.0 (2.6.2/PlainFtp)", txt);
+        Assert.Contains("Auto-Recovery 3.0 (2.6.3/PlainFtp)", txt);
         Assert.Contains("BgRecovered=12", txt);
         Assert.Contains("421:1", txt);
 
         using var doc = JsonDocument.Parse(rep.ToJson());
         var ar3Json = doc.RootElement.GetProperty("autoRecovery3");
-        Assert.Equal("2.6.2", ar3Json.GetProperty("appVersion").GetString());
+        Assert.Equal("2.6.3", ar3Json.GetProperty("appVersion").GetString());
         Assert.Equal(8, ar3Json.GetProperty("peakActiveTransferWorkers").GetInt32());
         Assert.Equal(1, ar3Json.GetProperty("recoveryExtraConnections").GetInt32());
         Assert.Equal(1, ar3Json.GetProperty("actualConflictStops").GetInt32());

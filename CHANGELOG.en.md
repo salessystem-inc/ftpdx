@@ -1,3 +1,11 @@
+## [2.6.3] - 2026-12-25
+
+### Test Build Fix (CS1503 / CS1061 in `AutoRecovery3Tests.cs`)
+- **`tests/FTPDX.Core.Tests/AutoRecovery3Tests.cs`**:
+  - Lines 441 & 474: Renamed single lambda parameter `(p, _)` to `(p, _ct)` so `out _` resolves as a discard rather than `CancellationToken` (`CS1503`).
+  - Lines 504 & 511: Fixed `AutoTurboSpeedDecision.ProposedTargetWorkers` to `TargetWorkers` (`CS1061`).
+- `FTPDX.Core`, Auto-Recovery 3.0, High-DPI popup layout fixes, Journal Schema 13, and Manifest Schema 3 remain unchanged.
+
 ## [2.6.2] - 2026-12-25
 
 ### Build Fix (CS1061 / CS0841 / CS0103 in `FtpTransferEngine.cs`)

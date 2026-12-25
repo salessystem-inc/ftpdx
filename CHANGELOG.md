@@ -1,3 +1,11 @@
+## [2.6.3] - 2026-12-25
+
+### テストビルド修正（`AutoRecovery3Tests.cs` の CS1503 / CS1061 解消）
+- **`tests/FTPDX.Core.Tests/AutoRecovery3Tests.cs`**:
+  - L441・L474: ラムダ `(p, _) => { fs.TryRemove(p, out _); ... }` で単一パラメータ `_` が `out _` ディスカードをシャドーイングしていた問題を `(p, _ct)` へ修正（`CS1503` 解消）。
+  - L504・L511: `AutoTurboSpeedDecision.ProposedTargetWorkers` を正しいプロパティ名 `TargetWorkers` へ修正（`CS1061` 解消）。
+- `FTPDX.Core` は v2.6.2 時点でエラー 0・警告 0。v2.6.0 の Auto-Recovery 3.0・v2.6.1 の高 DPI ポップアップレイアウト修正・ジャーナル Schema 13・保全マニフェスト Schema 3 は維持。
+
 ## [2.6.2] - 2026-12-25
 
 ### ビルド修正（`FtpTransferEngine.cs` の CS1061 / CS0841 / CS0103 解消）
