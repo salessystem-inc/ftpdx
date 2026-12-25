@@ -804,6 +804,7 @@
     "upload_mode.direct_overwrite_fast": "Direct Overwrite Fast (Speed priority, partial-write risk on disconnect)",
     "site_dlg.direct_overwrite_warn": "⚠ Direct Overwrite Fast skips TEMP/OLD staging for maximum speed, but a mid-transfer disconnect can leave a partially overwritten file on the server. Automatically disabled for StrictConfirm / ReadOnly servers.",
     "status.bg_recovery_progress": "Background recovery: {0:N0}/{1:N0} (Resolved: {2:N0})",
-    "status.bg_recovery_done": "Background recovery done: Resolved {0:N0} / Remaining {1:N0}"
+    "status.bg_recovery_done": "Background recovery done: Resolved {0:N0} / Remaining {1:N0}",
+    "msg.direct_overwrite_unverified_suffix": " | ⚠ Direct overwrite unverified size: {0:N0} (upload succeeded, post-size unavailable)"
   }
 }

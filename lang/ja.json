@@ -804,6 +804,7 @@
     "upload_mode.direct_overwrite_fast": "直接上書き転送（速度優先・切断時破損リスクあり・任意）",
     "site_dlg.direct_overwrite_warn": "⚠ 直接上書き転送は TEMP/OLD 退避を省略するため高速ですが、転送途中の通信切断でサーバー側ファイルが途中破損するリスクがあります。重要サーバー (StrictConfirm / ReadOnly) では自動的に無効化されます。",
     "status.bg_recovery_progress": "バックグラウンド復旧中: {0:N0}/{1:N0} 件 (解決 {2:N0} 件)",
-    "status.bg_recovery_done": "バックグラウンド復旧完了: 解決 {0:N0} 件 / 残余 {1:N0} 件"
+    "status.bg_recovery_done": "バックグラウンド復旧完了: 解決 {0:N0} 件 / 残余 {1:N0} 件",
+    "msg.direct_overwrite_unverified_suffix": " | ⚠ 直接上書きサイズ未確認: {0:N0}件（完了応答あり・サイズ再照会不可）"
   }
 }

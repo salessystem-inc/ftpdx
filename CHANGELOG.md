@@ -1,3 +1,14 @@
+## [2.6.12] - 2026-12-26
+
+### Auto-Recovery 3.0 統合安定化 ― v2.6.11 レビュー全 6 件（P1×2・P2×4）完全修正・結合／障害注入回帰テスト拡充（Schema 13 / マニフェスト Schema 3 維持）
+- **P1-01（内部リトライを含む送信元同一性保証・クライアント間ハッシュ誤引き継ぎ根絶）**: `RemoteStorageClients.cs`（FTP/SFTP/WebDAV/S3 全 4 クライアント）に `UploadedStreamSha256Record(Sha256, LocalPath, RemotePath, SequenceId)` および `ClearLastUploadedStreamSha256()` を実装（S3 の EOF 後 `try/finally` ハッシュ保持も含む）。`ExecuteJobsAsync()` では毎試行開始時にクライアント保持ハッシュを消去し、attempt 1 かつ `LocalPath` 一致レコードのみを初回確定ハッシュとして採用。内部リトライ（attempt >= 2）実行直前にも初回同一性（サイズ・日時・初回確定 SHA-256）を検証して変更後の誤送信を防止（通常成功転送への追加読み込み 0 件を維持）。
+- **P1-02（手動リトライの `SourceIdentity` 実行経路反映・変更承認時の新同一性確定）**: `AttachPreservedSourceIdentityToRetryJob()` を追加して `RetryFailedItemsAsync()` で `SourceIdentity` のみ保持する失敗項目も `TransferJob.ExpectedSourceIdentity` へ確実に引き継ぎ。`ApproveChangedSourcesForManualRetry()` は変更承認されたファイルについて同一性情報を消去せず承認時点の最新 SHA-256 を確定保持し、承認後の再改竄も実行直前に検知・停止。
+- **P2-01（バックグラウンド復旧と通常転送の真の共存・自動再開・ライフサイクル統一）**: `ExecuteJobsAsync()` が非競合のバックグラウンド復旧をキャンセルせず、競合パスの claim 解放待機のみを行うよう修正。競合回避で後回しになった項目がある場合は通常転送終了後に `TryResumeBackgroundRecoveryAfterTransferIfNeeded()` で自動再開。切断・別サーバー切替・手動一括復旧時のみ `StopBackgroundConnectRecoveryAsync()` で全追跡タスクを確実に停止・解放待機。
+- **P2-02（WebDAV ベースパス / S3 バケットを含むプロトコル共通排他キー）**: `BuildBackgroundCoordinationKey()` および `AutoRecovery3BackgroundCoordinator.BuildScopedKey()` を導入し、通常転送ジョブ（仮想パス）と復旧ジャーナル（正規化パス）の双方を `SessionId + ResourceKey + ToCanonicalRemotePath()` で統一。WebDAV ベースパスや S3 バケット配下でも完全一致させ、別セッション誤競合も防止。
+- **P2-03（直接上書きモードの一時 `Unknown` 安全フォールバック・サイズ未確認表示）**: `ConfirmOverwriteIfExistsAsync()` に `allowTransientUnknownFallback` を追加し、直接上書き開始前の一時通信 `Unknown` を構造化返却して二段階安全切替（`ExecuteSafeUploadCoreAsync`）へ自動フォールバック（`DirectoryConflict`・シンボリックリンク・権限拒否等の危険状態は即時停止を維持）。`TransferResult.DirectOverwriteUnverifiedSizeCount` を追加し、Windows（`MainForm.cs`）・macOS/Linux（`MainWindow.cs`）の結果表示とログへサイズ未確認件数を明示。
+- **P2-04（復旧状態集計の単一ソース化）**: `RecoverPendingJournalEntriesAsync()` で `pending` 全件（`PreservationProtected`・`InProgressOtherProcess`・`ManualReviewRequired`・`DeferredLowPriority`・`TimedOutUnprocessed`・`ConnectFailedUnprocessed`・`TransientReverifyPending`・`AutoResolved`）を単一の `dispositions` マップで網羅管理し、`AutoRecovery3BatchBreakdown`・`OnDemandAutoRecoverySummary`・`AutoRecovery2Diagnostics`・GUI 進捗・ログの母集団と内訳を完全一致。
+- **結合／障害注入回帰テスト拡充（`tests/FTPDX.Core.Tests/AutoRecovery3Tests.cs` 計 12 `[Fact]`、v2.6.11 比 +4 件）**: 実ループバック FTP 障害注入サーバーにより、別ジョブハッシュ誤引き継ぎ防止・内部リトライ前改竄停止、`SourceIdentity` のみ失敗項目の手動リトライ保護＆変更承認後再改竄停止、WebDAV/S3 正規化キー一致＆40 件バックグラウンド復旧と非競合アップロード共存、直接上書き `Unknown` フォールバック・サイズ未確認カウント・95 件混在母集団の単一ソース集計を検証。
+
 ## [2.6.11] - 2026-12-25
 
 ### テストビルド修正（`AutoRecovery3Tests.cs` の CS1739 / CS0117 解消）

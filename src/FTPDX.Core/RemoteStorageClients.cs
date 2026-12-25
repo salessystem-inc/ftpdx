@@ -466,7 +466,19 @@ internal interface IRemoteStorageClient : IAsyncDisposable
     Task<RemoteFileExistence> CheckItemExistsThreeStateAsync(string remotePath, bool isManagedInternalTempFile, CancellationToken ct);
     Task<long> VerifyFileKindAndSizeAsync(string remoteDir, string remotePath, bool isManagedInternalTempFile, CancellationToken ct);
     string? LastUploadedStreamSha256 => null;
+    UploadedStreamSha256Record? LastUploadedStreamSha256Record => null;
+    void ClearLastUploadedStreamSha256() { }
 }
+
+/// <summary>
+/// v2.6.12 (P1-01): アップロードストリームの確定 SHA-256 を送信元ローカルパス・リモートパス・単調増加シーケンスと紐付けて保持する。
+/// 別ジョブや過去試行のハッシュが後続ジョブへ誤引き継ぎされることを構造的に防止する。
+/// </summary>
+public sealed record UploadedStreamSha256Record(
+    string Sha256,
+    string LocalPath,
+    string RemotePath,
+    long SequenceId);
 
 internal sealed class HashingReadStream : Stream
 {
@@ -2839,7 +2851,22 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
     }
 
     private string? _lastUploadedStreamSha256;
+    private UploadedStreamSha256Record? _lastUploadedStreamSha256Record;
+    private long _uploadStreamHashSeq;
     public string? LastUploadedStreamSha256 => _lastUploadedStreamSha256;
+    public UploadedStreamSha256Record? LastUploadedStreamSha256Record => _lastUploadedStreamSha256Record;
+    public void ClearLastUploadedStreamSha256()
+    {
+        _lastUploadedStreamSha256 = null;
+        _lastUploadedStreamSha256Record = null;
+    }
+    private void SetLastUploadedStreamSha256(string? sha, string localPath, string remotePath)
+    {
+        _lastUploadedStreamSha256 = sha;
+        _lastUploadedStreamSha256Record = !string.IsNullOrWhiteSpace(sha)
+            ? new UploadedStreamSha256Record(sha, localPath, remotePath, Interlocked.Increment(ref _uploadStreamHashSeq))
+            : null;
+    }
 
     private async Task<FtpStatus> UploadStreamWithSha256Async(
         string localPath,
@@ -2849,7 +2876,7 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
         IProgress<FtpProgress>? progress,
         CancellationToken ct)
     {
-        _lastUploadedStreamSha256 = null;
+        ClearLastUploadedStreamSha256();
         using var fs = new FileStream(localPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 65536, useAsync: true);
         long expectedLen = fs.Length;
         using var hashing = new HashingReadStream(fs);
@@ -2858,7 +2885,7 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
             var st = await InnerClient.UploadStream(hashing, remotePath, existsMode, createRemoteDir, progress, ct);
             if (st == FtpStatus.Success && hashing.IsLinearUnbroken)
             {
-                _lastUploadedStreamSha256 = hashing.TryFinalizeSha256Hex();
+                SetLastUploadedStreamSha256(hashing.TryFinalizeSha256Hex(), localPath, remotePath);
             }
             return st;
         }
@@ -2869,7 +2896,7 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
                 hashing.HashedBytes == expectedLen &&
                 fs.Position == expectedLen)
             {
-                _lastUploadedStreamSha256 = hashing.TryFinalizeSha256Hex();
+                SetLastUploadedStreamSha256(hashing.TryFinalizeSha256Hex(), localPath, remotePath);
             }
         }
     }
@@ -3099,7 +3126,22 @@ internal sealed class SftpRemoteStorageClient : IRemoteStorageClient
 
     public bool IsConnected => _client?.IsConnected == true;
     private string? _lastUploadedStreamSha256;
+    private UploadedStreamSha256Record? _lastUploadedStreamSha256Record;
+    private long _uploadStreamHashSeq;
     public string? LastUploadedStreamSha256 => _lastUploadedStreamSha256;
+    public UploadedStreamSha256Record? LastUploadedStreamSha256Record => _lastUploadedStreamSha256Record;
+    public void ClearLastUploadedStreamSha256()
+    {
+        _lastUploadedStreamSha256 = null;
+        _lastUploadedStreamSha256Record = null;
+    }
+    private void SetLastUploadedStreamSha256(string? sha, string localPath, string remotePath)
+    {
+        _lastUploadedStreamSha256 = sha;
+        _lastUploadedStreamSha256Record = !string.IsNullOrWhiteSpace(sha)
+            ? new UploadedStreamSha256Record(sha, localPath, remotePath, Interlocked.Increment(ref _uploadStreamHashSeq))
+            : null;
+    }
     public bool SupportsChmod => true;
     public string EstablishedProtocolSummary => IsCompressionActive ? $"SFTP (SSH / {_negotiatedCompression})" : "SFTP (SSH)";
     public FtpEncryptionMode? EstablishedFtpEncryptionMode => null;
@@ -4034,7 +4076,7 @@ internal sealed class SftpRemoteStorageClient : IRemoteStorageClient
             }
         }
 
-        _lastUploadedStreamSha256 = null;
+        ClearLastUploadedStreamSha256();
         long totalBytes = new FileInfo(localPath).Length;
         using var localStream = new FileStream(localPath, FileMode.Open, FileAccess.Read, FileShare.Read, 65536, useAsync: true);
         using var hashing = new HashingReadStream(localStream);
@@ -4053,7 +4095,7 @@ internal sealed class SftpRemoteStorageClient : IRemoteStorageClient
                 progress?.Report(new FtpProgress(pct, sent, 0, TimeSpan.Zero, localPath, exact, null));
             }
             await remoteStream.FlushAsync(ct);
-            _lastUploadedStreamSha256 = hashing.TryFinalizeSha256Hex();
+            SetLastUploadedStreamSha256(hashing.TryFinalizeSha256Hex(), localPath, exact);
             return FtpStatus.Success;
         }
         finally
@@ -4063,7 +4105,7 @@ internal sealed class SftpRemoteStorageClient : IRemoteStorageClient
                 hashing.HashedBytes == totalBytes &&
                 localStream.Position == totalBytes)
             {
-                _lastUploadedStreamSha256 = hashing.TryFinalizeSha256Hex();
+                SetLastUploadedStreamSha256(hashing.TryFinalizeSha256Hex(), localPath, exact);
             }
         }
     }
@@ -4376,7 +4418,22 @@ internal static class HttpRedirectSecurityHelper
 internal sealed class WebDavRemoteStorageClient : IRemoteStorageClient
 {
     private string? _lastUploadedStreamSha256;
+    private UploadedStreamSha256Record? _lastUploadedStreamSha256Record;
+    private long _uploadStreamHashSeq;
     public string? LastUploadedStreamSha256 => _lastUploadedStreamSha256;
+    public UploadedStreamSha256Record? LastUploadedStreamSha256Record => _lastUploadedStreamSha256Record;
+    public void ClearLastUploadedStreamSha256()
+    {
+        _lastUploadedStreamSha256 = null;
+        _lastUploadedStreamSha256Record = null;
+    }
+    private void SetLastUploadedStreamSha256(string? sha, string localPath, string remotePath)
+    {
+        _lastUploadedStreamSha256 = sha;
+        _lastUploadedStreamSha256Record = !string.IsNullOrWhiteSpace(sha)
+            ? new UploadedStreamSha256Record(sha, localPath, remotePath, Interlocked.Increment(ref _uploadStreamHashSeq))
+            : null;
+    }
     private static readonly HttpMethod MethodPropfind = new("PROPFIND");
     private static readonly HttpMethod MethodMkcol = new("MKCOL");
     private static readonly HttpMethod MethodMove = new("MOVE");
@@ -5578,7 +5635,7 @@ internal sealed class WebDavRemoteStorageClient : IRemoteStorageClient
             }
         }
 
-        _lastUploadedStreamSha256 = null;
+        ClearLastUploadedStreamSha256();
         Uri uri = BuildWebDavUri(_info.Host, _info.Port, _useHttps, _basePath, exact, trailingSlash: false);
         long totalLen = new FileInfo(localPath).Length;
         using var fs = new FileStream(localPath, FileMode.Open, FileAccess.Read, FileShare.Read, 65536, useAsync: true);
@@ -5599,7 +5656,7 @@ internal sealed class WebDavRemoteStorageClient : IRemoteStorageClient
                 "WebDAV",
                 ct);
             ThrowIfAuthOrRejection(resp, exact);
-            _lastUploadedStreamSha256 = hashing.TryFinalizeSha256Hex();
+            SetLastUploadedStreamSha256(hashing.TryFinalizeSha256Hex(), localPath, exact);
             return FtpStatus.Success;
         }
         finally
@@ -5609,7 +5666,7 @@ internal sealed class WebDavRemoteStorageClient : IRemoteStorageClient
                 hashing.HashedBytes == totalLen &&
                 fs.Position == totalLen)
             {
-                _lastUploadedStreamSha256 = hashing.TryFinalizeSha256Hex();
+                SetLastUploadedStreamSha256(hashing.TryFinalizeSha256Hex(), localPath, exact);
             }
         }
     }
@@ -5982,7 +6039,22 @@ internal static class S3SigV4Signer
 internal sealed class S3RemoteStorageClient : IRemoteStorageClient
 {
     private string? _lastUploadedStreamSha256;
+    private UploadedStreamSha256Record? _lastUploadedStreamSha256Record;
+    private long _uploadStreamHashSeq;
     public string? LastUploadedStreamSha256 => _lastUploadedStreamSha256;
+    public UploadedStreamSha256Record? LastUploadedStreamSha256Record => _lastUploadedStreamSha256Record;
+    public void ClearLastUploadedStreamSha256()
+    {
+        _lastUploadedStreamSha256 = null;
+        _lastUploadedStreamSha256Record = null;
+    }
+    private void SetLastUploadedStreamSha256(string? sha, string localPath, string remotePath)
+    {
+        _lastUploadedStreamSha256 = sha;
+        _lastUploadedStreamSha256Record = !string.IsNullOrWhiteSpace(sha)
+            ? new UploadedStreamSha256Record(sha, localPath, remotePath, Interlocked.Increment(ref _uploadStreamHashSeq))
+            : null;
+    }
     private readonly FtpConnectionInfo _info;
     private readonly string _endpointHost;
     private readonly string _region;
@@ -6496,6 +6568,7 @@ internal sealed class S3RemoteStorageClient : IRemoteStorageClient
     public async Task<FtpListItem[]> GetListingAsync(string remotePath, FtpListOption options, CancellationToken ct)
     {
         _lastListingUnsupportedEntries = Array.Empty<UnsupportedRemoteEntry>();
+        ClearLastUploadedStreamSha256();
         var (bucket, key) = SplitVirtualPath(remotePath, _configuredBucket);
         if (string.IsNullOrEmpty(bucket))
         {
@@ -6948,45 +7021,58 @@ internal sealed class S3RemoteStorageClient : IRemoteStorageClient
         var http = _http ?? throw new IOException("Amazon S3 に接続されていません。");
         var (uri, canonicalPath) = BuildS3RequestTarget(_endpointHost, _info.Port, _useHttps, bucket, key, _info.S3ForcePathStyle, null);
 
-        _lastUploadedStreamSha256 = null;
+        ClearLastUploadedStreamSha256();
         using var uploadStream = new FileStream(localPath, FileMode.Open, FileAccess.Read, FileShare.Read, 65536, useAsync: true);
         using var hashing = new HashingReadStream(uploadStream);
-        using var resp = await HttpStreamTransferHelper.SendUploadWithIdleTimeoutAsync(
-            hashing,
-            totalLen,
-            progress,
-            async (content, tok) =>
+        try
+        {
+            using var resp = await HttpStreamTransferHelper.SendUploadWithIdleTimeoutAsync(
+                hashing,
+                totalLen,
+                progress,
+                async (content, tok) =>
+                {
+                    using var req = new HttpRequestMessage(HttpMethod.Put, uri);
+                    req.Headers.UserAgent.ParseAdd("FTPDX/2.2.0");
+                    req.Content = content;
+                    S3SigV4Signer.SignRequest(
+                        req,
+                        uri,
+                        _info.User ?? "",
+                        _info.Password ?? "",
+                        _region,
+                        shaHex,
+                        DateTime.UtcNow,
+                        _info.S3SessionToken,
+                        null,
+                        null,
+                        canonicalUriOverride: canonicalPath);
+                    try
+                    {
+                        return await http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, tok);
+                    }
+                    finally
+                    {
+                        req.Content = null;
+                    }
+                },
+                remotePath,
+                "Amazon S3",
+                ct);
+            await ThrowIfS3ErrorAsync(resp, remotePath, ct);
+            SetLastUploadedStreamSha256(hashing.TryFinalizeSha256Hex(), localPath, remotePath);
+            return FtpStatus.Success;
+        }
+        finally
+        {
+            if (_lastUploadedStreamSha256 == null &&
+                hashing.IsLinearUnbroken &&
+                hashing.HashedBytes == totalLen &&
+                uploadStream.Position == totalLen)
             {
-                using var req = new HttpRequestMessage(HttpMethod.Put, uri);
-                req.Headers.UserAgent.ParseAdd("FTPDX/2.2.0");
-                req.Content = content;
-                S3SigV4Signer.SignRequest(
-                    req,
-                    uri,
-                    _info.User ?? "",
-                    _info.Password ?? "",
-                    _region,
-                    shaHex,
-                    DateTime.UtcNow,
-                    _info.S3SessionToken,
-                    null,
-                    null,
-                    canonicalUriOverride: canonicalPath);
-                try
-                {
-                    return await http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, tok);
-                }
-                finally
-                {
-                    req.Content = null;
-                }
-            },
-            remotePath,
-            "Amazon S3",
-            ct);
-        await ThrowIfS3ErrorAsync(resp, remotePath, ct);
-        _lastUploadedStreamSha256 = hashing.TryFinalizeSha256Hex();
-        return FtpStatus.Success;
+                SetLastUploadedStreamSha256(hashing.TryFinalizeSha256Hex(), localPath, remotePath);
+            }
+        }
     }
 
     public async Task<FtpStatus> DownloadFileAsync(
