@@ -1,3 +1,13 @@
+## [2.5.8] - 2026-12-25
+
+### v2.5 系最終安定化完了 ― 自動リトライ実送信 SHA-256 照合・手動リトライ明示承認・構造化通信分類・性能レポート計測範囲整合・ZIP キャンセル件数表示（v2.5.7 レビュー P1 1件・P2 全4件対応・Schema 13 / マニフェスト Schema 3 維持）
+- **P1-01（自動リトライ時の期待 SHA-256 と実送信ストリーム SHA-256 の厳密照合）**: `UploadFileAtomicSafeAsync()`・`ExecuteSafeUploadCoreAsync()` へ `expectedSourceSha256` を引き継ぎ、`GetLastUploadedStreamSha256` と比較。不一致または取得不能時は `MAIN` へ一切切替せず・変更後の内容を期待値承認せず安全停止。初回同一性情報（`SourceIdentity`）が未確定の失敗項目は自動リトライ対象外とし、ワーカー開始直前に復旧保留ジャーナルが存在する場合も自動リトライでは自動解除せず安全停止。
+- **P2-01（自動リトライと手動リトライの明確分離・明示承認フロー）**: `DetectChangedUploadSourcesForManualRetry()`・`ApproveChangedSourcesForManualRetry()` を追加し、Windows（`MainForm.RetryFailedAsync`）・macOS/Linux（`MainWindow.RetryFailedAsync`）双方で送信元変更項目を明示確認ダイアログで提示し、利用者の承認後にのみ古い `ExpectedSourceIdentity` を更新して手動再試行を実行（自動解除は禁止）。
+- **P2-02（一時通信障害の許可判定から文言依存分類を完全分離）**: `IsConfirmedTransientRetryableException()` から `AutoRecovery2Classifier` 呼び出しと無条件 `HttpRequestException` 許可を撤廃し、構造化されたプロトコルエラーコード（FTP 4xx・HTTP 408/429/502/503/504）・ネットワーク例外型（`SocketException` / `TimeoutException` / `SshConnectionException` / `SshOperationTimeoutException` / `HttpRequestError` 通信種別）のみで判定（既存 Circuit Breaker は無変更）。
+- **P2-03（統合性能レポートの計測範囲整合）**: `AutoCommand2Diagnostics.MergeWith()` を追加し、`MergeWithAutoRetryReport()` で初回＋再試行双方の `AutoCommand2` を合算（`Combined(Initial+AutoRetry)`）または単一パス（`InitialPassOnly` / `AutoRetryOnly`）の母数 `AutoCommand2ScopedCompletedFiles` を厳格管理。初回のコマンド数を統合後の成功件数で割る不整合を解消し、テキストログ・JSON（`initialPassPerformance` / `autoRetryPerformance`）・CSV の計測範囲を統一。
+- **P2-04（既存フォルダへの ZIP 展開中断時の反映済み・未処理件数表示）**: `LocalZipExtractCanceledException` を導入し、既存フォルダ展開時の各ファイル最終 `File.Move` 直前にも `ct.ThrowIfCancellationRequested()` を追加。Windows・macOS/Linux 双方の GUI・ログで反映済み件数・未処理件数を明示表示（既存ファイル・フォルダは保持）。
+- **回帰テスト追加（`AutoCommand2Tests.cs` 計 37 `[Fact]`）**: 実送信ストリーム SHA 不一致・欠落・初回同一性欠落・ワーカー直前復旧保留・実ループバック FTP 正常自動リトライの検証、手動リトライ明示承認テスト、文言依存排除＆恒久 HTTP 拒否テスト、統合レポート計測範囲＆既存フォルダ ZIP キャンセル件数テストの 4 件を追加。
+
 ## [2.5.7] - 2026-12-25
 
 ### macOS CI テスト決定論化修正（`V252_P2_03_04` の非同期 `Progress<T>` 競合解消）

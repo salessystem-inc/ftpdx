@@ -19486,12 +19486,10 @@ public class FtpTransferEngine : IAsyncDisposable
         }
         else
         {
-            verifiedIdentity = TryCaptureUploadSourceIdentity(item.Job.LocalPath, computeSha256: true);
-            if (verifiedIdentity == null || (item.Job.Size >= 0 && verifiedIdentity.Size != item.Job.Size))
-            {
-                rejectReason = "自動リトライ除外: 送信元ファイルの存在またはサイズが当初と一致しません";
-                return false;
-            }
+            // v2.5.8 (P1-01): 初回試行時の送信元同一性情報が未確定（例: 転送開始前の再接続失敗）の場合は
+            // 現在のファイル情報だけを根拠に自動再送せず、安全のため手動確認へ移行する。
+            rejectReason = "自動リトライ除外: 初回試行時の送信元同一性情報が未確定のため手動確認へ移行しました";
+            return false;
         }
 
         prepared = item with
@@ -19557,6 +19555,83 @@ public class FtpTransferEngine : IAsyncDisposable
         return (verified, rejected);
     }
 
+    public sealed record ManualRetrySourceChangeNotice(
+        FailedTransferItem Item,
+        string Reason);
+
+    /// <summary>
+    /// v2.5.8 (P2-01): 利用者による手動再試行の前に、過去の自動リトライ用同一性情報 (ExpectedSourceIdentity / SourceIdentity)
+    /// を持つアップロード項目について送信元の変更有無を検出する（自動解除は一切行わない）。
+    /// </summary>
+    public static List<ManualRetrySourceChangeNotice> DetectChangedUploadSourcesForManualRetry(
+        IReadOnlyList<FailedTransferItem> items)
+    {
+        var notices = new List<ManualRetrySourceChangeNotice>();
+        if (items == null || items.Count == 0) return notices;
+
+        foreach (var item in items)
+        {
+            if (item?.Job == null || !item.Job.IsUpload || item.Job.Kind != TransferJobKind.FileTransfer)
+                continue;
+            var expectedId = item.Job.ExpectedSourceIdentity ?? item.SourceIdentity;
+            if (expectedId != null)
+            {
+                if (!VerifyUploadSourceMatchesIdentity(item.Job.LocalPath, expectedId, verifySha256: true, out var mismatch))
+                {
+                    notices.Add(new ManualRetrySourceChangeNotice(item, mismatch ?? "送信元ファイルが変更または消失しました"));
+                }
+            }
+            else if (item.FailureKind == TransferFailureKind.SourceMissingOrChanged)
+            {
+                string detail = File.Exists(item.Job.LocalPath)
+                    ? "前回の試行後に送信元ファイルの変更が検知されました"
+                    : "送信元ローカルファイルが存在しません";
+                notices.Add(new ManualRetrySourceChangeNotice(item, detail));
+            }
+        }
+        return notices;
+    }
+
+    /// <summary>
+    /// v2.5.8 (P2-01): 利用者が変更後の送信元ファイルを明示的に確認・承認した後にのみ呼び出し、
+    /// 古い自動リトライ用 ExpectedSourceIdentity を最新のファイルサイズへ更新して手動再試行へ進める。
+    /// （StrictConfirm・バックアップ・作業フォルダ・接続先・復旧保留ジャーナルの保護は一切緩和しない）
+    /// </summary>
+    public static List<FailedTransferItem> ApproveChangedSourcesForManualRetry(
+        IReadOnlyList<FailedTransferItem> items)
+    {
+        if (items == null || items.Count == 0) return new List<FailedTransferItem>();
+        var approved = new List<FailedTransferItem>(items.Count);
+        foreach (var item in items)
+        {
+            if (item?.Job == null || !item.Job.IsUpload || item.Job.Kind != TransferJobKind.FileTransfer)
+            {
+                approved.Add(item!);
+                continue;
+            }
+            long updatedSize = item.Job.Size;
+            try
+            {
+                if (File.Exists(item.Job.LocalPath))
+                {
+                    updatedSize = new FileInfo(item.Job.LocalPath).Length;
+                }
+            }
+            catch { }
+
+            approved.Add(item with
+            {
+                SourceIdentity = null,
+                Job = item.Job with
+                {
+                    Size = updatedSize,
+                    ExpectedSourceIdentity = null
+                }
+            });
+        }
+        return approved;
+    }
+
     private static bool IsJournalClearForAutoRetry(string? activeResourceKey, string? remotePath)
     {
         if (string.IsNullOrWhiteSpace(activeResourceKey) || string.IsNullOrWhiteSpace(remotePath))
@@ -19575,6 +19650,11 @@ public class FtpTransferEngine : IAsyncDisposable
     /// v2.5.6 (P2-01): ローカルディスク I/O 障害や原因不明の一般 IOException を除外し、
     /// 実際に一時的な通信・プロトコル・サーバー過負荷障害と確定できた例外のみ true を返す。
     /// </summary>
+    /// <summary>
+    /// v2.5.8 (P2-02): Circuit Breaker 用の文言ベース分類とは完全に分離し、
+    /// 構造化されたプロトコルエラーコードおよびネットワーク／トランスポート例外型のみで一時通信障害を判定する。
+    /// 例外メッセージの文字列（"timeout" / "ssh" / "421" 等）だけや恒久的 HTTP ステータスでは絶対に許可しない。
+    /// </summary>
     internal static bool IsConfirmedTransientRetryableException(Exception ex)
     {
         if (ex == null) return false;
@@ -19587,7 +19667,7 @@ public class FtpTransferEngine : IAsyncDisposable
 
         for (Exception? cur = ex; cur != null; cur = cur.InnerException)
         {
-            if (cur is FileNotFoundException or DirectoryNotFoundException or DriveNotFoundException or PathTooLongException or UnauthorizedAccessException or System.Security.SecurityException)
+            if (cur is NonRetryableTransferException or FileNotFoundException or DirectoryNotFoundException or DriveNotFoundException or PathTooLongException or UnauthorizedAccessException or System.Security.SecurityException)
                 return false;
             if (cur is IOException ioEx)
             {
@@ -19608,16 +19688,66 @@ public class FtpTransferEngine : IAsyncDisposable
         if (ftpEx != null)
         {
             string code = (ftpEx.CompletionCode ?? "").Trim();
-            return code.StartsWith('4');
+            return code.Length == 3 && code[0] == '4' && char.IsDigit(code[1]) && char.IsDigit(code[2]);
         }
 
-        if (AutoRecovery2Classifier.IsCommunicationCircuitBreakerError(ex, out _))
-            return true;
-
+        bool insideRemoteTransportException = false;
         for (Exception? cur = ex; cur != null; cur = cur.InnerException)
         {
-            if (cur is TimeoutException or System.Net.Sockets.SocketException or System.Net.Http.HttpRequestException)
+            if (cur is FtpException or Renci.SshNet.Common.SshException)
+            {
+                insideRemoteTransportException = true;
+            }
+
+            if (cur is Renci.SshNet.Common.SshConnectionException or Renci.SshNet.Common.SshOperationTimeoutException)
+            {
                 return true;
+            }
+
+            if (cur is System.Net.Sockets.SocketException sockEx)
+            {
+                return sockEx.SocketErrorCode is
+                    System.Net.Sockets.SocketError.ConnectionReset or
+                    System.Net.Sockets.SocketError.TimedOut or
+                    System.Net.Sockets.SocketError.ConnectionAborted or
+                    System.Net.Sockets.SocketError.NetworkReset or
+                    System.Net.Sockets.SocketError.HostUnreachable or
+                    System.Net.Sockets.SocketError.NetworkUnreachable or
+                    System.Net.Sockets.SocketError.Shutdown or
+                    System.Net.Sockets.SocketError.TryAgain or
+                    System.Net.Sockets.SocketError.ConnectionRefused or
+                    System.Net.Sockets.SocketError.Interrupted or
+                    System.Net.Sockets.SocketError.WouldBlock or
+                    System.Net.Sockets.SocketError.OperationAborted;
+            }
+
+            if (cur is TimeoutException)
+            {
+                return true;
+            }
+
+            if (cur is System.Net.Http.HttpRequestException httpEx)
+            {
+                if (httpEx.StatusCode.HasValue)
+                {
+                    int status = (int)httpEx.StatusCode.Value;
+                    return status is 408 or 429 or 502 or 503 or 504;
+                }
+                if (httpEx.HttpRequestError is
+                    System.Net.Http.HttpRequestError.ConnectionError or
+                    System.Net.Http.HttpRequestError.NameResolutionError or
+                    System.Net.Http.HttpRequestError.ResponseEnded or
+                    System.Net.Http.HttpRequestError.ProxyTunnelError)
+                {
+                    return true;
+                }
+                continue;
+            }
+
+            if (cur is EndOfStreamException && insideRemoteTransportException)
+            {
+                return true;
+            }
         }
         return false;
     }
@@ -23609,7 +23739,8 @@ public class FtpTransferEngine : IAsyncDisposable
         PreservedReuploadHandoverToken? preservedHandover = null,
         PreservedAuxCleanupPolicy preservedAuxCleanupPolicy = PreservedAuxCleanupPolicy.AutoByProtocol,
         AutoCommand2SessionContext? autoCommand2Ctx = null,
-        long preObservedOriginalSize = -1L)
+        long preObservedOriginalSize = -1L,
+        string? expectedSourceSha256 = null)
     {
         int pSlash = remotePath.LastIndexOf('/');
         string uploadParentDir = pSlash > 0 ? remotePath[..pSlash] : "/";
@@ -23860,7 +23991,8 @@ public class FtpTransferEngine : IAsyncDisposable
             linkedPriorPreservationManifestPath: linkedPriorPreservationManifestPath,
             preservedHandover: preservedHandover,
             preservedAuxCleanupPolicy: ResolveEffectivePreservedAuxCleanupPolicy(connInfo, preservedAuxCleanupPolicy),
-            autoCommand2Ctx: autoCommand2Ctx);
+            autoCommand2Ctx: autoCommand2Ctx,
+            expectedSourceSha256: expectedSourceSha256);
     }
 
     /// <summary>
@@ -23995,7 +24127,8 @@ public class FtpTransferEngine : IAsyncDisposable
         string? linkedPriorPreservationManifestPath = null,
         PreservedReuploadHandoverToken? preservedHandover = null,
         PreservedAuxCleanupPolicy preservedAuxCleanupPolicy = PreservedAuxCleanupPolicy.AutoByProtocol,
-        AutoCommand2SessionContext? autoCommand2Ctx = null)
+        AutoCommand2SessionContext? autoCommand2Ctx = null,
+        string? expectedSourceSha256 = null)
     {
         int lastSlash = remotePath.LastIndexOf('/');
         string remoteDir = lastSlash > 0 ? remotePath[..lastSlash] : "/";
@@ -24171,14 +24304,35 @@ public class FtpTransferEngine : IAsyncDisposable
             tempUploadTransferReturnedSuccess = true;
 
             string? streamedSha = ops.GetLastUploadedStreamSha256?.Invoke();
-            if (!string.IsNullOrWhiteSpace(streamedSha) && streamedSha.Trim().Length == 64)
+            string? normalizedStreamedSha = (!string.IsNullOrWhiteSpace(streamedSha) && streamedSha.Trim().Length == 64)
+                ? streamedSha.Trim().ToLowerInvariant()
+                : null;
+
+            // v2.5.8 (P1-01): 自動リトライ等で期待送信元 SHA-256 が指定されている場合、
+            // 実際に送信したストリームの SHA-256 と厳密照合し、不一致または取得不能時は
+            // MAIN へ一切切替せず・変更後の内容を新しい期待値として承認せず安全停止する。
+            if (!string.IsNullOrWhiteSpace(expectedSourceSha256))
             {
-                journal.ExpectedNewSha256 = streamedSha.Trim().ToLowerInvariant();
+                string expectedNorm = expectedSourceSha256.Trim().ToLowerInvariant();
+                if (normalizedStreamedSha == null)
+                {
+                    journal.ExpectedNewSha256 = "";
+                    tempConfirmedIncomplete = true;
+                    throw new NonRetryableTransferException(
+                        SafeUploadOutcome.RecoveryRequired,
+                        $"自動リトライ時の実送信ストリーム SHA-256 を取得できなかったため、送信元同一性を保証できず切替を安全停止しました: {remotePath}");
+                }
+                if (!string.Equals(normalizedStreamedSha, expectedNorm, StringComparison.OrdinalIgnoreCase))
+                {
+                    journal.ExpectedNewSha256 = "";
+                    tempConfirmedIncomplete = true;
+                    throw new NonRetryableTransferException(
+                        SafeUploadOutcome.RecoveryRequired,
+                        $"自動リトライ時の実送信内容 (SHA-256={normalizedStreamedSha[..12]}...) が事前確認済みハッシュ ({expectedNorm[..12]}...) と不一致のため、変更済みファイルの誤反映を防ぐ目的で切替を安全停止しました: {remotePath}");
+                }
             }
-            else
-            {
-                journal.ExpectedNewSha256 = "";
-            }
+
+            journal.ExpectedNewSha256 = normalizedStreamedSha ?? "";
 
             if (expectedLocalSize >= 0)
             {
@@ -28700,6 +28854,14 @@ public class FtpTransferEngine : IAsyncDisposable
                                         {
                                         if (UploadRecoveryJournal.FindBlockingEntryForResourcePath(BuildResourceKey(connInfoSnapshot), job.RemotePath, isDirectory: false) != null)
                                         {
+                                            // v2.5.8 (P1-01): 自動リトライ (ExpectedSourceIdentity != null) では既存の復旧保留を
+                                            // 自動解除／上書きハンドオーバーせず、明示的な手動再アップロードと区別して安全停止する。
+                                            if (job.ExpectedSourceIdentity != null)
+                                            {
+                                                throw new NonRetryableTransferException(
+                                                    SafeUploadOutcome.RecoveryRequired,
+                                                    $"自動リトライ実行直前に復旧保留ジャーナルを検出したため、手動確認へ移行して安全停止しました: {job.RemotePath}");
+                                            }
                                             bool explicitOverwriteApproved =
                                                 (overwritePolicy?.AllowFullCandidatePreservationReupload == true) ||
                                                 (overwritePolicy?.AllowFullCandidatePreservationReupload != false &&
@@ -28836,7 +28998,8 @@ public class FtpTransferEngine : IAsyncDisposable
                                             preservedHandover: handoverToPass,
                                             preservedAuxCleanupPolicy: PreservedAuxCleanupPolicy,
                                             autoCommand2Ctx: autoCommand2Ctx,
-                                            preObservedOriginalSize: preObservedOriginalSizeForJob);
+                                            preObservedOriginalSize: preObservedOriginalSizeForJob,
+                                            expectedSourceSha256: job.ExpectedSourceIdentity?.Sha256);
                                         }
                                         finally
                                         {
@@ -29210,12 +29373,9 @@ public class FtpTransferEngine : IAsyncDisposable
                             }
                             else
                             {
-                                failedSourceIdentity = TryCaptureUploadSourceIdentity(job.LocalPath, computeSha256: true);
-                                if (failedSourceIdentity == null || (job.Size >= 0 && failedSourceIdentity.Size != job.Size))
-                                {
-                                    recordedKind = TransferFailureKind.SourceMissingOrChanged;
-                                    failedSourceIdentity = null;
-                                }
+                                // v2.5.8 (P1-01): 初回試行で送信元ファイルを一度も確認できなかった場合（接続・再接続失敗等）は
+                                // 失敗時点のファイル情報を初回同一性として捏造せず null のまま保持し、自動リトライ対象外とする。
+                                failedSourceIdentity = null;
                             }
                         }
 

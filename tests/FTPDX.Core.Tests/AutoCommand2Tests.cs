@@ -1773,7 +1773,7 @@ public sealed class AutoCommand2Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.5.7 P2-01 (v2.4.10 review): MarkDirectoryEnsured() verifies pre-check generation token
+    // v2.5.8 P2-01 (v2.4.10 review): MarkDirectoryEnsured() verifies pre-check generation token
     //        atomically under cache lock — blocks stale post-reconnect & mid-flight invalidated updates!
     // =========================================================================
     [Fact]
@@ -1822,7 +1822,7 @@ public sealed class AutoCommand2Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.5.7: Tests for LocalZipExtractor (scatter prevention, custom folder rename, Zip Slip defense),
+    // v2.5.8: Tests for LocalZipExtractor (scatter prevention, custom folder rename, Zip Slip defense),
     //         AppSettings.ConfirmBeforeUpload migration, and 1-time safe upload auto-retry partition!
     // =========================================================================
     [Fact]
@@ -1882,9 +1882,10 @@ public sealed class AutoCommand2Tests : IDisposable
         var job550 = new TransferJob(RemotePath: "/denied.txt", LocalPath: liveLocalFile, Size: 4, IsUpload: true);
         var jobManual = new TransferJob(RemotePath: "/manual.txt", LocalPath: liveLocalFile, Size: 4, IsUpload: true);
         var jobMissing = new TransferJob(RemotePath: "/missing.txt", LocalPath: Path.Combine(zipWorkDir, "nonexistent.txt"), Size: 4, IsUpload: true);
+        var liveId = FtpTransferEngine.TryCaptureUploadSourceIdentity(liveLocalFile, computeSha256: true);
         var failures = new List<FailedTransferItem>
         {
-            new(jobTransient, "The connection was closed unexpectedly", DateTime.Now, "sk", "h", 21, "u", "s", FailureKind: TransferFailureKind.TransientRetryable),
+            new(jobTransient, "The connection was closed unexpectedly", DateTime.Now, "sk", "h", 21, "u", "s", FailureKind: TransferFailureKind.TransientRetryable, SourceIdentity: liveId),
             new(job550, "550 Permission denied", DateTime.Now, "sk", "h", 21, "u", "s", FailureKind: TransferFailureKind.PermanentRemoteRejection),
             new(jobManual, "安全のため復旧保留 (ManualReviewRequired)", DateTime.Now, "sk", "h", 21, "u", "s", FailureKind: TransferFailureKind.NonRetryableSafetyStop, NonRetryableOutcome: SafeUploadOutcome.RecoveryRequired),
             new(jobMissing, "Transient error", DateTime.Now, "sk", "h", 21, "u", "s", FailureKind: TransferFailureKind.TransientRetryable),
@@ -1902,7 +1903,7 @@ public sealed class AutoCommand2Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.5.7 P1-01: LocalZipExtractor blocks symlink root, symlink child dir, Windows junction,
+    // v2.5.8 P1-01: LocalZipExtractor blocks symlink root, symlink child dir, Windows junction,
     //               symlink target file, broken/dangling symlink, reserved device names, ADS,
     //               ZIP-internal Unix symlinks, and enforces non-overwrite when overwrite=false!
     // =========================================================================
@@ -2032,7 +2033,7 @@ public sealed class AutoCommand2Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.5.7 P1-02: Engine-generated RetryExecutionResult & allowlist PartitionSafeOneTimeAutoRetryUploadFailures
+    // v2.5.8 P1-02: Engine-generated RetryExecutionResult & allowlist PartitionSafeOneTimeAutoRetryUploadFailures
     //               NEVER auto-retries NonRetryableTransferException (CommitStateUnknown / RecoveryRequired),
     //               DeferredReverifyExpired, Unclassified, 550, changed source, FatalAbortReason, or journal-blocked!
     // =========================================================================
@@ -2057,7 +2058,7 @@ public sealed class AutoCommand2Tests : IDisposable
         Assert.Equal(SafeUploadOutcome.RecoveryRequired, rRecReq.NonRetryableOutcome);
 
         var rTransient = await engine.ExecuteWithRetryDetailedAsync(
-            _ => throw new IOException("Connection reset by peer"),
+            _ => throw new System.Net.Sockets.SocketException((int)System.Net.Sockets.SocketError.ConnectionReset),
             _ => Task.CompletedTask, "/c.txt", _ => { }, CancellationToken.None, retryDelayOverrideMs: 0);
         Assert.Equal(TransferFailureKind.TransientRetryable, rTransient.FailureKind);
         Assert.Null(rTransient.NonRetryableOutcome);
@@ -2093,9 +2094,10 @@ public sealed class AutoCommand2Tests : IDisposable
             State = UploadJournalState.ManualReviewRequired
         });
 
+        var okSrcId = FtpTransferEngine.TryCaptureUploadSourceIdentity(okFile, computeSha256: true);
         var failures = new List<FailedTransferItem>
         {
-            new(new TransferJob("/ok.txt", okFile, 4, IsUpload: true), "Generic EN transient error", DateTime.Now, FailureKind: rTransient.FailureKind),
+            new(new TransferJob("/ok.txt", okFile, 4, IsUpload: true), "Generic EN transient error", DateTime.Now, FailureKind: rTransient.FailureKind, SourceIdentity: okSrcId),
             new(new TransferJob("/commit_unk.txt", okFile, 4, IsUpload: true), rCommitUnk.LastError!, DateTime.Now, FailureKind: rCommitUnk.FailureKind, NonRetryableOutcome: rCommitUnk.NonRetryableOutcome),
             new(new TransferJob("/rec_req.txt", okFile, 4, IsUpload: true), rRecReq.LastError!, DateTime.Now, FailureKind: rRecReq.FailureKind, NonRetryableOutcome: rRecReq.NonRetryableOutcome),
             new(new TransferJob("/deferred.txt", okFile, 4, IsUpload: true), "復旧再検証待ち上限(5回)に達したため安全保護を継続して保留しました", DateTime.Now, FailureKind: TransferFailureKind.DeferredReverifyExpired, NonRetryableOutcome: SafeUploadOutcome.RecoveryRequired),
@@ -2118,7 +2120,7 @@ public sealed class AutoCommand2Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.5.7 P2-01 & P2-02: Auto-retry abort preserves first-pass results & pending failures,
+    // v2.5.8 P2-01 & P2-02: Auto-retry abort preserves first-pass results & pending failures,
     //                       and MergeOneTimeAutoRetryResult merges PerformanceReport (recomputed avg!),
     //                       BackupSummary abort, ScanErrorCount, UnexpectedWorkerExceptionCount, CanceledItems, FatalAbortReason!
     // =========================================================================
@@ -2155,7 +2157,7 @@ public sealed class AutoCommand2Tests : IDisposable
         var firstPass = new TransferResult(8, 0, 2, WasCanceled: false, AuthFailed: false, new List<FailedTransferItem> { fTransient, fNonRetry },
             BackupSummary: bkOk, ScanErrorCount: 1, UnexpectedWorkerExceptionCount: 0, PerformanceReport: perf1);
 
-        // P2-01 / P2-02 (v2.5.7): Canceled during 1.5s delay -> keeps 8 completed, fNonRetry in Failures (1), fTransient ONLY in CanceledItems (1) — ZERO duplication!
+        // P2-01 / P2-02 (v2.5.8): Canceled during 1.5s delay -> keeps 8 completed, fNonRetry in Failures (1), fTransient ONLY in CanceledItems (1) — ZERO duplication!
         var aborted = FtpTransferEngine.BuildResultAfterAbortedAutoRetry(firstPass, new[] { fTransient }, new[] { fNonRetry }, wasCanceled: true);
         Assert.True(aborted.WasCanceled);
         Assert.Equal(8, aborted.Completed);
@@ -2193,7 +2195,7 @@ public sealed class AutoCommand2Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.5.7 P2-03 & P2-04: Atomic staging rollback on failure/cancel, existing-file protection,
+    // v2.5.8 P2-03 & P2-04: Atomic staging rollback on failure/cancel, existing-file protection,
     //                       total byte cap (zip bomb defense), chunked mid-file cancellation & progress!
     // =========================================================================
     [Fact]
@@ -2259,7 +2261,7 @@ public sealed class AutoCommand2Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.5.7 P1-01: Pre-retry source identity re-verification blocks size change,
+    // v2.5.8 P1-01: Pre-retry source identity re-verification blocks size change,
     //               same-size different-content change (SHA-256), delete+recreate,
     //               and mid-wait journal hold, while allowing unchanged transient failures!
     // =========================================================================
@@ -2356,7 +2358,7 @@ public sealed class AutoCommand2Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.5.7 P2-01, P2-02 & P2-03:
+    // v2.5.8 P2-01, P2-02 & P2-03:
     //   - Narrow transient error classification: local IOException / unknown reconnect -> Unclassified (NOT retried)
     //   - Disjoint Failures vs CanceledItems (zero duplication when retry is canceled)
     //   - Engine adopts merged PerformanceReport for GUI/JSON/CSV export parity!
@@ -2445,7 +2447,7 @@ public sealed class AutoCommand2Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.5.7 P2-04: PaneSelectionCheckCoordinator — clicking row A (auto-check),
+    // v2.5.8 P2-04: PaneSelectionCheckCoordinator — clicking row A (auto-check),
     //               then Select All, then clicking row B MUST keep ALL rows checked!
     // =========================================================================
     [Fact]
@@ -2492,7 +2494,7 @@ public sealed class AutoCommand2Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.5.7 P2-05: LocalZipExtractor pre-validation detects duplicate paths (OS case-aware),
+    // v2.5.8 P2-05: LocalZipExtractor pre-validation detects duplicate paths (OS case-aware),
     //               file-vs-directory conflicts, file-used-as-parent, and existing disk type
     //               conflicts BEFORE writing a single byte!
     // =========================================================================
@@ -2560,7 +2562,350 @@ public sealed class AutoCommand2Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.5.7 P2-02 (v2.4.10 review): Benchmark separates ActualTransferredBytes from VerifiedDataBytes
+    // v2.5.8 P1-01: Auto-retry verifies actual transmitted stream SHA-256 against
+    //               ExpectedSourceIdentity.Sha256 BEFORE MAIN swap!
+    //               Covers: (1) mid-STOR same-size content mutation -> MAIN untouched,
+    //               (2) missing stream SHA-256 -> safe stop, MAIN untouched,
+    //               (3) null initial SourceIdentity -> rejected from auto-retry,
+    //               (4) blocking journal entry right before worker start -> rejected without auto-unlock,
+    //               (5) real loopback FTP auto-retry succeeds cleanly when unchanged!
+    // =========================================================================
+    [Fact]
+    public async Task V258_P1_01_AutoRetryStreamSha256Verification_BlocksMidSwapAndMissingHash_ProtectsMain_AndRealLoopbackSucceedsWhenUnchanged()
+    {
+        using var jScope = new IsolatedJournalScope(_tempRoot);
+        string dir = Path.Combine(_tempRoot, "v258_p101");
+        string srvRoot = Path.Combine(_tempRoot, "v258_p101_srv");
+        Directory.CreateDirectory(dir);
+        Directory.CreateDirectory(srvRoot);
+
+        string localFile = Path.Combine(dir, "app.php");
+        byte[] origNewBytes = Encoding.UTF8.GetBytes("EXPECTED_V2_DATA"); // 16 bytes
+        byte[] mutatedSameSize = Encoding.UTF8.GetBytes("MUTATED__V2_DATA"); // 16 bytes, different SHA!
+        File.WriteAllBytes(localFile, origNewBytes);
+        string expectedSha = Convert.ToHexString(SHA256.HashData(origNewBytes)).ToLowerInvariant();
+        string mutatedSha = Convert.ToHexString(SHA256.HashData(mutatedSameSize)).ToLowerInvariant();
+
+        var conn = new FtpConnectionInfo("127.0.0.1", 2121, "u", "p", EncryptionOption.PlainFtp);
+        string resKey = FtpTransferEngine.BuildResourceKey(conn);
+
+        // (1) ExecuteSafeUploadCoreAsync: actual transmitted stream SHA-256 != expectedSourceSha256 -> MUST throw NonRetryableTransferException & NEVER rename/touch MAIN!
+        bool mainRenamed = false;
+        bool tempDeleted = false;
+        var opsMismatch = new FtpTransferEngine.SafeUploadRemoteOps
+        {
+            GetInitialOriginalSizeAsync = (_, _) => Task.FromResult(16L),
+            UploadTempAsync = (_, _, _) =>
+            {
+                File.WriteAllBytes(localFile, mutatedSameSize);
+                return Task.FromResult(FtpStatus.Success);
+            },
+            GetLastUploadedStreamSha256 = () => mutatedSha,
+            VerifyUploadedTempSizeAsync = (_, _, _) => Task.FromResult(16L),
+            RenameAsync = (_, _, _) => { mainRenamed = true; return Task.CompletedTask; },
+            VerifyDirectSwapOutcomeAsync = (_, _, _) => Task.FromResult((false, true)),
+            EnsureConnectedAsync = _ => Task.CompletedTask,
+            CheckMainExistsAsync = (_, _) => Task.FromResult(RemoteFileExistence.Exists),
+            GetVerifiedRemoteSizeAsync = (_, _) => Task.FromResult(16L),
+            ConfirmOldStagedAsync = (_, _) => Task.FromResult(OldStageConfirmation.ConfirmedNotStaged),
+            DeleteOldAndVerifyGoneAsync = (_, _) => Task.FromResult(true),
+            TryRollbackOldAsync = (_, _, _) => Task.FromResult(RollbackOutcome.Restored),
+            IsMainConfirmedPresentAsync = _ => Task.FromResult(true),
+            TryDeleteTempWithReconnectAsync = _ => { tempDeleted = true; return Task.FromResult(true); }
+        };
+
+        var exMismatch = await Assert.ThrowsAsync<NonRetryableTransferException>(() =>
+            FtpTransferEngine.ExecuteSafeUploadCoreAsync(
+                conn, "sess_p101_1", localFile, "/app.php", origNewBytes.Length, opsMismatch,
+                beforeCommitSwapAsync: null, _ => { }, CancellationToken.None,
+                expectedSourceSha256: expectedSha));
+        Assert.Equal(SafeUploadOutcome.RecoveryRequired, exMismatch.Outcome);
+        Assert.False(mainRenamed);
+        Assert.True(tempDeleted);
+
+        // (2) ExecuteSafeUploadCoreAsync: GetLastUploadedStreamSha256 returns null -> MUST safe-stop & NEVER touch MAIN!
+        File.WriteAllBytes(localFile, origNewBytes);
+        bool mainRenamedNull = false;
+        var opsNullSha = new FtpTransferEngine.SafeUploadRemoteOps
+        {
+            GetInitialOriginalSizeAsync = (_, _) => Task.FromResult(16L),
+            UploadTempAsync = (_, _, _) => Task.FromResult(FtpStatus.Success),
+            GetLastUploadedStreamSha256 = () => null,
+            VerifyUploadedTempSizeAsync = (_, _, _) => Task.FromResult(16L),
+            RenameAsync = (_, _, _) => { mainRenamedNull = true; return Task.CompletedTask; },
+            VerifyDirectSwapOutcomeAsync = (_, _, _) => Task.FromResult((false, true)),
+            EnsureConnectedAsync = _ => Task.CompletedTask,
+            CheckMainExistsAsync = (_, _) => Task.FromResult(RemoteFileExistence.Exists),
+            GetVerifiedRemoteSizeAsync = (_, _) => Task.FromResult(16L),
+            ConfirmOldStagedAsync = (_, _) => Task.FromResult(OldStageConfirmation.ConfirmedNotStaged),
+            DeleteOldAndVerifyGoneAsync = (_, _) => Task.FromResult(true),
+            TryRollbackOldAsync = (_, _, _) => Task.FromResult(RollbackOutcome.Restored),
+            IsMainConfirmedPresentAsync = _ => Task.FromResult(true),
+            TryDeleteTempWithReconnectAsync = _ => Task.FromResult(true)
+        };
+        var exNullSha = await Assert.ThrowsAsync<NonRetryableTransferException>(() =>
+            FtpTransferEngine.ExecuteSafeUploadCoreAsync(
+                conn, "sess_p101_2", localFile, "/app.php", origNewBytes.Length, opsNullSha,
+                beforeCommitSwapAsync: null, _ => { }, CancellationToken.None,
+                expectedSourceSha256: expectedSha));
+        Assert.Equal(SafeUploadOutcome.RecoveryRequired, exNullSha.Outcome);
+        Assert.False(mainRenamedNull);
+
+        // (3) Missing initial SourceIdentity -> MUST NOT auto-retry!
+        var noIdFail = new FailedTransferItem(
+            new TransferJob("/app.php", localFile, origNewBytes.Length, IsUpload: true),
+            "Reconnect failed before first attempt",
+            DateTime.Now,
+            FailureKind: TransferFailureKind.TransientRetryable,
+            SourceIdentity: null);
+        var noIdTr = new TransferResult(0, 0, 1, false, false, new List<FailedTransferItem> { noIdFail });
+        var (noIdRetry, noIdKeep) = FtpTransferEngine.PartitionSafeOneTimeAutoRetryUploadFailures(noIdTr, resKey);
+        Assert.Empty(noIdRetry);
+        Assert.Single(noIdKeep);
+
+        // (4) & (5) Real loopback FTP transfer & swap test!
+        byte[] oldMainBytes = Encoding.UTF8.GetBytes("OLD_SERVER_MAIN!");
+        string oldMainSha = Convert.ToHexString(SHA256.HashData(oldMainBytes)).ToLowerInvariant();
+        File.WriteAllBytes(Path.Combine(srvRoot, "app.php"), oldMainBytes);
+        File.WriteAllBytes(Path.Combine(srvRoot, "blocked.php"), oldMainBytes);
+        string blockedLocal = Path.Combine(dir, "blocked.php");
+        File.WriteAllBytes(blockedLocal, origNewBytes);
+
+        var (listener, port, acceptLoop, cts, _) = StartMiniLoopbackFtpServer(srvRoot, commandDelayMs: 0, supportMlst: true, allowDirectOverwrite: false);
+        try
+        {
+            var liveConn = new FtpConnectionInfo("127.0.0.1", port, "u", "p", EncryptionOption.PlainFtp);
+            string liveResKey = FtpTransferEngine.BuildResourceKey(liveConn);
+            string liveSiteKey = FtpTransferEngine.BuildSiteKey(liveConn);
+
+            UploadRecoveryJournal.UpsertStrict(new UploadJournalEntry
+            {
+                Id = "j_v258_worker_block",
+                ResourceKey = liveResKey,
+                SiteKey = liveSiteKey,
+                Host = liveConn.Host,
+                Port = liveConn.Port,
+                User = liveConn.User,
+                RemotePath = "/blocked.php",
+                TempRemotePath = "/.ftpdx_tmp_blk",
+                OldRemotePath = "/.ftpdx_old_blk",
+                State = UploadJournalState.ManualReviewRequired
+            });
+
+            await using var engine = new FtpTransferEngine { EnableAutoCommand2 = true };
+            await engine.ConnectAsync(liveConn, _ => { }, cts.Token);
+
+            var okIdentity = FtpTransferEngine.TryCaptureUploadSourceIdentity(localFile, computeSha256: true)!;
+            var blkIdentity = FtpTransferEngine.TryCaptureUploadSourceIdentity(blockedLocal, computeSha256: true)!;
+
+            var retryItems = new List<FailedTransferItem>
+            {
+                new(new TransferJob("/app.php", localFile, okIdentity.Size, IsUpload: true, ExpectedSourceIdentity: okIdentity),
+                    "Socket drop", DateTime.Now, liveSiteKey, liveConn.Host, liveConn.Port, liveConn.User, engine.ActiveSessionId,
+                    FailureKind: TransferFailureKind.TransientRetryable, SourceIdentity: okIdentity),
+                new(new TransferJob("/blocked.php", blockedLocal, blkIdentity.Size, IsUpload: true, ExpectedSourceIdentity: blkIdentity),
+                    "Socket drop", DateTime.Now, liveSiteKey, liveConn.Host, liveConn.Port, liveConn.User, engine.ActiveSessionId,
+                    FailureKind: TransferFailureKind.TransientRetryable, SourceIdentity: blkIdentity),
+            };
+
+            var retryRes = await engine.RetryFailedItemsAsync(
+                retryItems, maxConcurrency: 2, skipSameSize: false,
+                overwritePolicy: new UploadOverwritePolicy(alwaysOverwrite: true),
+                log: _ => { }, onProgress: (_, _, _, _, _) => { }, ct: cts.Token,
+                localBaseRootDir: dir, remoteBaseForManifest: "/", enableAutoTurbo: false);
+
+            Assert.Equal(1, retryRes.Completed);
+            Assert.Equal(expectedSha, Sha256Hex(Path.Combine(srvRoot, "app.php")));
+            Assert.Equal(1, retryRes.Failed);
+            Assert.Equal("/blocked.php", retryRes.Failures[0].Job.RemotePath);
+            Assert.Equal(TransferFailureKind.NonRetryableSafetyStop, retryRes.Failures[0].FailureKind);
+            Assert.Equal(oldMainSha, Sha256Hex(Path.Combine(srvRoot, "blocked.php")));
+
+            await engine.DisconnectAsync();
+        }
+        finally
+        {
+            cts.Cancel();
+            try { listener.Stop(); } catch { }
+            try { await Task.WhenAny(acceptLoop, Task.Delay(300)); } catch { }
+        }
+    }
+
+    // =========================================================================
+    // v2.5.8 P2-01: Manual retry detects modified sources with stale ExpectedSourceIdentity,
+    //               requires explicit user approval, and refreshes Job.Size + clears stale auto-retry identity ONLY after approval!
+    // =========================================================================
+    [Fact]
+    public void V258_P2_01_ManualRetrySourceChangeApproval_DetectsChangesAndRequiresExplicitApprovalBeforeClearingStaleIdentity()
+    {
+        string dir = Path.Combine(_tempRoot, "v258_p201");
+        Directory.CreateDirectory(dir);
+        string fPath = Path.Combine(dir, "edited.txt");
+        File.WriteAllText(fPath, "OLD_4");
+        var origId = FtpTransferEngine.TryCaptureUploadSourceIdentity(fPath, computeSha256: true)!;
+
+        var rejectedItem = new FailedTransferItem(
+            new TransferJob("/edited.txt", fPath, origId.Size, IsUpload: true, ExpectedSourceIdentity: origId),
+            "Auto-retry stopped due to source change",
+            DateTime.Now,
+            FailureKind: TransferFailureKind.SourceMissingOrChanged,
+            SourceIdentity: origId);
+
+        File.WriteAllText(fPath, "UPDATED_LONGER_CONTENT");
+
+        var notices = FtpTransferEngine.DetectChangedUploadSourcesForManualRetry(new[] { rejectedItem });
+        Assert.Single(notices);
+        Assert.Equal("/edited.txt", notices[0].Item.Job.RemotePath);
+        Assert.NotNull(rejectedItem.Job.ExpectedSourceIdentity);
+
+        var approved = FtpTransferEngine.ApproveChangedSourcesForManualRetry(new[] { rejectedItem });
+        Assert.Single(approved);
+        Assert.Null(approved[0].Job.ExpectedSourceIdentity);
+        Assert.Null(approved[0].SourceIdentity);
+        Assert.Equal(new FileInfo(fPath).Length, approved[0].Job.Size);
+    }
+
+    // =========================================================================
+    // v2.5.8 P2-02: Structured transient classifier rejects generic message keywords
+    //               ("timeout", "ssh", "421", "disconnected", "pipeline") & permanent HTTP 4xx/500,
+    //               while permitting structured protocol/network transient errors only!
+    // =========================================================================
+    [Fact]
+    public void V258_P2_02_StrictStructuredTransientClassifier_RejectsMessageKeywordsAndPermanentHttp_AllowsProtocolTransientOnly()
+    {
+        Assert.False(FtpTransferEngine.IsConfirmedTransientRetryableException(new IOException("timeout ssh 421 disconnected pipeline")));
+        Assert.False(FtpTransferEngine.IsConfirmedTransientRetryableException(new InvalidOperationException("421 Too many connections timeout")));
+        Assert.False(FtpTransferEngine.IsConfirmedTransientRetryableException(new EndOfStreamException("Local file EOF")));
+
+        Assert.False(FtpTransferEngine.IsConfirmedTransientRetryableException(new System.Net.Http.HttpRequestException("Forbidden", null, System.Net.HttpStatusCode.Forbidden)));
+        Assert.False(FtpTransferEngine.IsConfirmedTransientRetryableException(new System.Net.Http.HttpRequestException("Not Found", null, System.Net.HttpStatusCode.NotFound)));
+        Assert.False(FtpTransferEngine.IsConfirmedTransientRetryableException(new System.Net.Http.HttpRequestException("Internal Error", null, System.Net.HttpStatusCode.InternalServerError)));
+        Assert.False(FtpTransferEngine.IsConfirmedTransientRetryableException(new System.Net.Http.HttpRequestException("Unknown generic HTTP error")));
+
+        Assert.True(FtpTransferEngine.IsConfirmedTransientRetryableException(new System.Net.Http.HttpRequestException("Rate limit", null, System.Net.HttpStatusCode.TooManyRequests)));
+        Assert.True(FtpTransferEngine.IsConfirmedTransientRetryableException(new System.Net.Http.HttpRequestException("Service Unavailable", null, System.Net.HttpStatusCode.ServiceUnavailable)));
+        Assert.True(FtpTransferEngine.IsConfirmedTransientRetryableException(new System.Net.Http.HttpRequestException(System.Net.Http.HttpRequestError.ConnectionError, "TCP connect failed")));
+        Assert.True(FtpTransferEngine.IsConfirmedTransientRetryableException(new System.Net.Sockets.SocketException((int)System.Net.Sockets.SocketError.ConnectionReset)));
+        Assert.True(FtpTransferEngine.IsConfirmedTransientRetryableException(new TimeoutException("Read timed out")));
+        Assert.True(FtpTransferEngine.IsConfirmedTransientRetryableException(new FluentFTP.Exceptions.FtpCommandException("421", "Too many connections")));
+        Assert.False(FtpTransferEngine.IsConfirmedTransientRetryableException(new FluentFTP.Exceptions.FtpCommandException("550", "Permission denied")));
+        Assert.True(FtpTransferEngine.IsConfirmedTransientRetryableException(new RemoteProtocolRejectionException("503", "WebDAV Busy")));
+        Assert.False(FtpTransferEngine.IsConfirmedTransientRetryableException(new RemoteProtocolRejectionException("403", "WebDAV Forbidden")));
+    }
+
+    // =========================================================================
+    // v2.5.8 P2-03 & P2-04:
+    //   - P2-03: Merged PerformanceReport aligns AutoCommand2 wire command counts with completed files
+    //   - P2-04: Canceling existing-folder ZIP extraction reports AppliedFileCount & RemainingFileCount
+    // =========================================================================
+    [Fact]
+    public async Task V258_P2_03_04_MergedPerfReportScopeConsistency_AndZipExistingFolderCancelReportsAppliedAndRemainingCounts()
+    {
+        var t0 = new DateTime(2026, 12, 25, 2, 0, 0, DateTimeKind.Utc);
+        var ac2First = new AutoCommand2Diagnostics(
+            Enabled: true, AdaptiveStrategy: "HighLat", DeduplicatedCommands: 100, CoalescedQueries: 10,
+            MetadataCacheHits: 90, MetadataCacheMisses: 10, MetadataCacheInvalidations: 0, MetadataCacheEvictions: 0,
+            UnsupportedCommandSkips: 0, ConnectionReuses: 4, FallbackCount: 0, MandatoryFreshSafetyChecks: 120,
+            FallbackReasons: new Dictionary<string, int>(),
+            WireCommandBreakdown: new Dictionary<string, AutoCommand2WireCommandStat>
+            {
+                ["STOR"] = new("STOR", 3000, 3000, 3000, TimeSpan.FromSeconds(3), TimeSpan.FromSeconds(10), 3000, 0, 0)
+            },
+            Wire5xxByCommandAndCode: new Dictionary<string, int>(),
+            MeasurementProtocolScope: "FTP/FTPS Wire Commands");
+
+        var ac2Retry = new AutoCommand2Diagnostics(
+            Enabled: true, AdaptiveStrategy: "HighLat", DeduplicatedCommands: 10, CoalescedQueries: 2,
+            MetadataCacheHits: 11, MetadataCacheMisses: 2, MetadataCacheInvalidations: 0, MetadataCacheEvictions: 0,
+            UnsupportedCommandSkips: 0, ConnectionReuses: 1, FallbackCount: 0, MandatoryFreshSafetyChecks: 13,
+            FallbackReasons: new Dictionary<string, int>(),
+            WireCommandBreakdown: new Dictionary<string, AutoCommand2WireCommandStat>
+            {
+                ["STOR"] = new("STOR", 400, 400, 400, TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(2), 400, 0, 0)
+            },
+            Wire5xxByCommandAndCode: new Dictionary<string, int>(),
+            MeasurementProtocolScope: "FTP/FTPS Wire Commands");
+
+        var repFirst = new TransferPerformanceReport(
+            t0, t0.AddSeconds(20), TimeSpan.FromSeconds(20), "PlainFtp", "Upload", true, false,
+            133, 120, 0, 13, 12L * 1024 * 1024, 0.6, 1.5, 6.0, 10.0, 5, 8, 8,
+            null, null, null, null, 0, 0, 0, TimeSpan.Zero, 9.8, 0.0,
+            FileSizeBucket.Small, new Dictionary<FileSizeBucket, int>(), new Dictionary<TransferPhaseKind, TimeSpan>(),
+            80L * 1024 * 1024, "Off", AutoCommand2: ac2First);
+        var repRetryWithAc2 = repFirst with
+        {
+            StartedAtUtc = t0.AddSeconds(22), FinishedAtUtc = t0.AddSeconds(25), TotalWallDuration = TimeSpan.FromSeconds(3),
+            TotalJobs = 13, CompletedFiles = 13, FailedFiles = 0, TransferredBytes = 1L * 1024 * 1024, AutoCommand2 = ac2Retry
+        };
+
+        // Case A: Both passes have AutoCommand2 -> merged total = 3400 cmds over 133 completed -> 25.564 cmds/file!
+        var mergedBoth = repFirst.MergeWithAutoRetryReport(repRetryWithAc2, 133, 0, 0, 0, 0);
+        Assert.Equal("Combined(Initial+AutoRetry)", mergedBoth.AutoCommand2MeasurementScope);
+        Assert.Equal(133, mergedBoth.AutoCommand2ScopedCompletedFiles);
+        Assert.Equal(3400, mergedBoth.AutoCommand2!.TotalMeasuredWireCommands);
+        using (var jBoth = System.Text.Json.JsonDocument.Parse(mergedBoth.ToJson()))
+        {
+            var ac2Node = jBoth.RootElement.GetProperty("autoCommand2");
+            Assert.Equal("Combined(Initial+AutoRetry)", ac2Node.GetProperty("aggregationScope").GetString());
+            Assert.Equal(133, ac2Node.GetProperty("scopedCompletedFiles").GetInt32());
+            Assert.Equal(3400, ac2Node.GetProperty("totalMeasuredWireCommands").GetInt32());
+            Assert.InRange(ac2Node.GetProperty("avgWireCommandsPerCompletedFile").GetDouble(), 25.56, 25.57);
+            Assert.True(jBoth.RootElement.TryGetProperty("initialPassPerformance", out _));
+            Assert.True(jBoth.RootElement.TryGetProperty("autoRetryPerformance", out _));
+        }
+
+        // Case B: Only initial pass has AutoCommand2 -> divisor MUST stay 120 (InitialPassOnly -> 25.00), NEVER 3000/133 = 22.56!
+        var repRetryNoAc2 = repRetryWithAc2 with { AutoCommand2 = null };
+        var mergedInitialOnly = repFirst.MergeWithAutoRetryReport(repRetryNoAc2, 133, 0, 0, 0, 0);
+        Assert.Equal("InitialPassOnly", mergedInitialOnly.AutoCommand2MeasurementScope);
+        Assert.Equal(120, mergedInitialOnly.AutoCommand2ScopedCompletedFiles);
+        Assert.Equal(3000, mergedInitialOnly.AutoCommand2!.TotalMeasuredWireCommands);
+        using (var jInit = System.Text.Json.JsonDocument.Parse(mergedInitialOnly.ToJson()))
+        {
+            var ac2Node = jInit.RootElement.GetProperty("autoCommand2");
+            Assert.Equal("InitialPassOnly", ac2Node.GetProperty("aggregationScope").GetString());
+            Assert.Equal(120, ac2Node.GetProperty("scopedCompletedFiles").GetInt32());
+            Assert.Equal(25.0, ac2Node.GetProperty("avgWireCommandsPerCompletedFile").GetDouble());
+        }
+        Assert.Contains("AvgCmdPerFile=25.00 [InitialPassOnly]", mergedInitialOnly.FormatTextReport());
+        Assert.Contains("InitialPassOnly,120,3000", mergedInitialOnly.ToCsv());
+
+        // --- P2-04 ---
+        string zDir = Path.Combine(_tempRoot, "v258_p204");
+        string existingDest = Path.Combine(zDir, "target_existing");
+        Directory.CreateDirectory(existingDest);
+        File.WriteAllText(Path.Combine(existingDest, "f1.txt"), "OLD_1");
+        File.WriteAllText(Path.Combine(existingDest, "f2.txt"), "OLD_2");
+        File.WriteAllText(Path.Combine(existingDest, "f3.txt"), "OLD_3");
+
+        string zip3 = Path.Combine(zDir, "three.zip");
+        using (var za = ZipFile.Open(zip3, ZipArchiveMode.Create))
+        {
+            using (var sw = new StreamWriter(za.CreateEntry("f1.txt").Open())) sw.Write("NEW_1");
+            using (var sw = new StreamWriter(za.CreateEntry("f2.txt").Open())) sw.Write("NEW_2");
+            using (var sw = new StreamWriter(za.CreateEntry("f3.txt").Open())) sw.Write("NEW_3");
+        }
+
+        using var zCts = new CancellationTokenSource();
+        var syncProg = new SyncProgress<LocalZipExtractProgress>(p =>
+        {
+            if (p.ProcessedFiles >= 1) zCts.Cancel();
+        });
+
+        var zCancelEx = await Assert.ThrowsAsync<LocalZipExtractCanceledException>(() =>
+            LocalZipExtractor.ExtractToSubfolderAsync(zip3, "target_existing", overwriteExistingFiles: true, ct: zCts.Token, progress: syncProg));
+        Assert.True(zCancelEx.IsExistingDestination);
+        Assert.Equal(1, zCancelEx.AppliedFileCount);
+        Assert.Equal(3, zCancelEx.TotalFileCount);
+        Assert.Equal(2, zCancelEx.RemainingFileCount);
+        Assert.Equal("NEW_1", File.ReadAllText(Path.Combine(existingDest, "f1.txt")));
+        Assert.Equal("OLD_2", File.ReadAllText(Path.Combine(existingDest, "f2.txt")));
+        Assert.Equal("OLD_3", File.ReadAllText(Path.Combine(existingDest, "f3.txt")));
+        Assert.Empty(Directory.GetFiles(existingDest, ".ftpdx_zip_part_*.tmp"));
+    }
+
+    // =========================================================================
+    // v2.5.8 P2-02 (v2.4.10 review): Benchmark separates ActualTransferredBytes from VerifiedDataBytes
     //        (0 stays 0, unmeasured stays null, skipped bytes NEVER inflate MiB/s) and
     //        PeakWorkingSetMiB from EndWorkingSetMiB!
     // =========================================================================
@@ -2696,7 +3041,7 @@ public sealed class AutoCommand2Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.5.7 P2-02 & P2-03: Configurable Long-Running WAN Loopback Benchmark Engine
+    // v2.5.8 P2-02 & P2-03: Configurable Long-Running WAN Loopback Benchmark Engine
     //        - Separates ActualTransferredBytes vs VerifiedDataBytes & PeakWorkingSetMiB vs EndWorkingSetMiB
     //        - Auto-creates unique run-ID subfolder (never overwrites prior benchmark runs!)
     //        - Atomic .tmp -> .json persistence & non-zero exit on any failure/timeout
@@ -2743,7 +3088,7 @@ public sealed class AutoCommand2Tests : IDisposable
         string? runId = Environment.GetEnvironmentVariable("FTPDX_BENCH_RUN_ID");
         if (string.IsNullOrWhiteSpace(runId))
         {
-            runId = $"v2.5.7_{DateTime.UtcNow:yyyyMMdd_HHmmss}_{fileCount}files_{workers}w_{Guid.NewGuid().ToString("N")[..6]}";
+            runId = $"v2.5.8_{DateTime.UtcNow:yyyyMMdd_HHmmss}_{fileCount}files_{workers}w_{Guid.NewGuid().ToString("N")[..6]}";
         }
         string outDir = Path.Combine(baseOutDir, runId);
         Directory.CreateDirectory(outDir);
@@ -2809,7 +3154,7 @@ public sealed class AutoCommand2Tests : IDisposable
 
             string jsonText = System.Text.Json.JsonSerializer.Serialize(new
             {
-                version = "2.5.7",
+                version = "2.5.8",
                 runId,
                 outputDirectory = outDir,
                 generatedAtUtc = DateTime.UtcNow.ToString("O"),
@@ -3163,10 +3508,10 @@ public sealed class AutoCommand2Tests : IDisposable
         int okFin = jsonRecords.Count(r => string.Equals(r["runStatus"]?.ToString(), "Succeeded", StringComparison.Ordinal));
         int toFin = jsonRecords.Count(r => string.Equals(r["runStatus"]?.ToString(), "TimedOut", StringComparison.Ordinal));
         int failFin = totalFin - okFin - toFin;
-        Console.WriteLine($"[FTPDX v2.5.7 Benchmark Summary] RunId={runId} | Total={totalFin}, Succeeded={okFin}, Failed={failFin}, TimedOut={toFin} | CSV={csvPath} | JSON={jsonPath}");
+        Console.WriteLine($"[FTPDX v2.5.8 Benchmark Summary] RunId={runId} | Total={totalFin}, Succeeded={okFin}, Failed={failFin}, TimedOut={toFin} | CSV={csvPath} | JSON={jsonPath}");
 
         Assert.True(
             failFin == 0 && toFin == 0,
-            $"FTPDX v2.5.7 benchmark completed with errors: RunId={runId}, Total={totalFin}, Succeeded={okFin}, Failed={failFin}, TimedOut={toFin}. Raw data preserved at {csvPath}");
+            $"FTPDX v2.5.8 benchmark completed with errors: RunId={runId}, Total={totalFin}, Succeeded={okFin}, Failed={failFin}, TimedOut={toFin}. Raw data preserved at {csvPath}");
     }
 }

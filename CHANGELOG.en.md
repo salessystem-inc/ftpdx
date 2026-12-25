@@ -1,3 +1,12 @@
+## [2.5.8] - 2026-12-25
+
+### v2.5 Final Stabilization Complete — Transmitted-Stream SHA-256 Verification, Explicit Manual-Retry Approval, Structured Transient Classifier, Scoped Perf Merging & ZIP Cancel Counts (All 1 P1 + 4 P2 Findings Resolved; Journal Schema 13 & Manifest Schema 3 Preserved)
+- **P1-01 (Auto-Retry Expected vs. Actual Transmitted Stream SHA-256 Verification)**: Threaded `expectedSourceSha256` into `UploadFileAtomicSafeAsync()` / `ExecuteSafeUploadCoreAsync()` and verified against `GetLastUploadedStreamSha256` before swap. Mismatches or missing stream hashes stop safely without mutating MAIN or adopting altered content as expected SHA-256. Missing initial `SourceIdentity` and pre-worker blocking journal entries on auto-retry stop safely without auto-unlocking.
+- **P2-01 (Explicit User Approval for Modified Sources on Manual Retry)**: Added `DetectChangedUploadSourcesForManualRetry()` and `ApproveChangedSourcesForManualRetry()` wired into `MainForm.RetryFailedAsync()` and `MainWindow.RetryFailedAsync()` so stale `ExpectedSourceIdentity` is refreshed ONLY after explicit user confirmation.
+- **P2-02 (Structured-Only Transient Communication Classifier)**: Decoupled `IsConfirmedTransientRetryableException()` from string-based `AutoRecovery2Classifier` and blanket `HttpRequestException`, accepting only structured protocol status codes and transport exception types (Circuit Breaker unchanged).
+- **P2-03 (Consistent Measurement Scope in Merged Performance Reports)**: Added `AutoCommand2Diagnostics.MergeWith()` and tracked `InitialPassPerformanceReport`, `AutoCommand2MeasurementScope`, and `AutoCommand2ScopedCompletedFiles` across text logs, JSON, and CSV so wire commands are never divided by mismatched completed-file counts.
+- **P2-04 (Existing-Folder ZIP Cancellation Counts & Pre-Move Cancel Check)**: Added `LocalZipExtractCanceledException` and pre-`File.Move` cancellation checks; surfaced applied/remaining file counts in Windows/macOS/Linux UI and logs while preserving user files.
+
 ## [2.5.7] - 2026-12-25
 
 ### Deterministic macOS CI Test Fix (`V252_P2_03_04` Async `Progress<T>` Race)

@@ -2275,6 +2275,11 @@ internal static class DesktopDialogs
                     ct: cts.Token,
                     progress: progress);
             }
+            catch (LocalZipExtractCanceledException zipCancelEx)
+            {
+                canceled = true;
+                error = zipCancelEx;
+            }
             catch (OperationCanceledException)
             {
                 canceled = true;

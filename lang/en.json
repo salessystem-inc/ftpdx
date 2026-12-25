@@ -794,6 +794,9 @@
     "zip.progress_preparing": "Validating ZIP entries, size, and path safety...",
     "zip.canceled_status": "ZIP extraction canceled (temporary files cleaned up safely).",
     "log.auto_retry_canceled": "[Auto-Retry Canceled] Auto-retry was canceled by user (first-pass results and remaining failures preserved).",
-    "log.auto_retry_err": "[Auto-Retry Error] {0} (first-pass results and remaining failures preserved)."
+    "log.auto_retry_err": "[Auto-Retry Error] {0} (first-pass results and remaining failures preserved).",
+    "zip.canceled_partial_status": "ZIP extraction canceled (Applied: {0:N0} / Remaining: {1:N0} — existing files and folders were preserved).",
+    "msg.manual_retry_source_changed_title": "FTPDX - Confirm Manual Retry for Modified Source Files",
+    "msg.manual_retry_source_changed_body": "{0:N0} source file(s) changed after the previous attempt:\n\n{1}\n\nDo you approve uploading the current modified file content via manual retry?\n(Select No to cancel without uploading.)"
   }
 }

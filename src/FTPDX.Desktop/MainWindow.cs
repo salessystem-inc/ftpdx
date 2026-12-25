@@ -25,7 +25,7 @@ namespace FTPDX.Desktop;
 
 public sealed class MainWindow : Window
 {
-    private const string AppVersion = "2.5.7";
+    private const string AppVersion = "2.5.8";
 
     private readonly FtpTransferEngine _engine = new();
     private readonly AppSettings _settings;
@@ -113,7 +113,7 @@ public sealed class MainWindow : Window
     private CancellationTokenSource? _remoteMutationCts;
     private DateTime _transferStartedUtc;
     private ProtocolAdvancedOptions _advancedOptions = new("", "/", "", "ap-northeast-1", false, false, "");
-    // v2.5.7 (P1-01): Windows / macOS・Linux 共通の明示設定状態管理（ポート・WebDAVベースパス・S3 HTTP）
+    // v2.5.8 (P1-01): Windows / macOS・Linux 共通の明示設定状態管理（ポート・WebDAVベースパス・S3 HTTP）
     private readonly FtpTransferEngine.ConnectionUiExplicitState _connExplicitState = new();
     private bool _suppressPortExplicitTracking;
     private string _localSortColumn = "modified";
@@ -2989,7 +2989,7 @@ public sealed class MainWindow : Window
                 planGuard: planGuard,
                 enableAutoTurbo: _chkAutoTurbo?.IsChecked == true);
 
-            // v2.5.7 (P1-02 / P2-01 / P2-02): ホワイトリスト判定＋ジャーナル整合チェックを通過した一時障害のみ 1 回自動リトライ。
+            // v2.5.8 (P1-02 / P2-01 / P2-02): ホワイトリスト判定＋ジャーナル整合チェックを通過した一時障害のみ 1 回自動リトライ。
             // 待機中・再試行中のキャンセル／例外でも初回転送結果と未解決項目を確実に保持して GUI へ反映する。
             var (autoRetryable, preservedNonRetryable) = FtpTransferEngine.PartitionSafeOneTimeAutoRetryUploadFailures(res, _engine.ActiveResourceKey);
             if (autoRetryable.Count > 0 && !ct.IsCancellationRequested)
@@ -2999,7 +2999,7 @@ public sealed class MainWindow : Window
                 try
                 {
                     await Task.Delay(1500, ct);
-                    // v2.5.7 (P1-01): 1.5秒待機完了直後・再実行直前に送信元同一性(サイズ/日時/SHA-256)とジャーナルを再検証
+                    // v2.5.8 (P1-01): 1.5秒待機完了直後・再実行直前に送信元同一性(サイズ/日時/SHA-256)とジャーナルを再検証
                     var (verifiedRetryable, rejectedBeforeRetry) = FtpTransferEngine.ReverifyAutoRetryCandidatesBeforeExecution(autoRetryable, _engine.ActiveResourceKey);
                     if (rejectedBeforeRetry.Count > 0)
                     {
@@ -3229,6 +3229,28 @@ public sealed class MainWindow : Window
         UploadTransferPlanGuard? retryPlanGuard = null;
         if (hasUploads)
         {
+            // v2.5.8 (P2-01): 自動リトライで送信元変更により停止した項目等を手動再試行する場合、
+            // 古い ExpectedSourceIdentity を自動解除せず、利用者の明示確認・承認後にのみ最新内容へ更新する。
+            var changedSourceNotices = FtpTransferEngine.DetectChangedUploadSourcesForManualRetry(retryable);
+            if (changedSourceNotices.Count > 0)
+            {
+                string detailLines = string.Join(
+                    "\n",
+                    changedSourceNotices.Take(8).Select(n => $"  - {Path.GetFileName(n.Item.Job.LocalPath)} ({n.Reason})"));
+                if (changedSourceNotices.Count > 8)
+                {
+                    detailLines += "\n" + T("msg.upload_confirm_more", changedSourceNotices.Count - 8);
+                }
+                bool approveChanged = await DesktopDialogs.ShowConfirmAsync(
+                    this,
+                    T("msg.manual_retry_source_changed_title"),
+                    T("msg.manual_retry_source_changed_body", changedSourceNotices.Count, detailLines),
+                    _theme,
+                    dangerAccent: true);
+                if (!approveChanged) return;
+                retryable = FtpTransferEngine.ApproveChangedSourcesForManualRetry(retryable);
+            }
+
             var retryUploadJobs = retryable.Where(f => f.Job.IsUpload).Select(f => f.Job).ToList();
             var actualRetryRemoteDirs = ServerProtectionHelper.ExtractDistinctRemoteDestinationDirectories(retryUploadJobs);
             var (guardOk, validatedBackup, builtGuard) = await ValidateReadOnlyAndBackupAndWorkspaceForUploadMultiRemoteAsync(
@@ -4847,9 +4869,16 @@ public sealed class MainWindow : Window
                 this, zipPath, dlgRes.DestinationFolderName, dlgRes.OverwriteExisting, _theme);
             if (canceled)
             {
-                string cancelMsg = T("zip.canceled_status");
+                var zipCancelEx = err as LocalZipExtractCanceledException;
+                string cancelMsg = zipCancelEx is { IsExistingDestination: true }
+                    ? T("zip.canceled_partial_status", zipCancelEx.AppliedFileCount, zipCancelEx.RemainingFileCount)
+                    : T("zip.canceled_status");
                 EnqueueLog($"[ZIP] {cancelMsg}");
                 if (_lblStatusHint != null) _lblStatusHint.Text = cancelMsg;
+                if (zipCancelEx is { IsExistingDestination: true, AppliedFileCount: > 0 })
+                {
+                    await DesktopDialogs.ShowMessageAsync(this, T("zip.dlg_title"), cancelMsg, _theme);
+                }
             }
             else if (err != null)
             {

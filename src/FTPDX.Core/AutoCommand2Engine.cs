@@ -1387,6 +1387,94 @@ public sealed record AutoCommand2Diagnostics(
     /// <summary>実測したプロトコルコマンド送信総数（150/226 等の複数応答を二重計上せず、未応答失敗コマンドも含む）</summary>
     public int TotalMeasuredWireCommands => WireCommandBreakdown.Values.Sum(x => x.SentCount);
     public int EstimatedDeduplicatedCommands => DeduplicatedCommands;
+
+    /// <summary>
+    /// v2.5.8 (P2-03): 初回転送と 1 回自動リトライの AutoCommand2Diagnostics を同一計測スコープで正確に統合する。
+    /// </summary>
+    public AutoCommand2Diagnostics MergeWith(AutoCommand2Diagnostics other)
+    {
+        if (other == null) return this;
+
+        var mergedReasons = new Dictionary<string, int>(FallbackReasons, StringComparer.Ordinal);
+        foreach (var kv in other.FallbackReasons)
+        {
+            mergedReasons[kv.Key] = mergedReasons.TryGetValue(kv.Key, out int v) ? v + kv.Value : kv.Value;
+        }
+
+        var merged5xx = new Dictionary<string, int>(Wire5xxByCommandAndCode, StringComparer.Ordinal);
+        foreach (var kv in other.Wire5xxByCommandAndCode)
+        {
+            merged5xx[kv.Key] = merged5xx.TryGetValue(kv.Key, out int v) ? v + kv.Value : kv.Value;
+        }
+
+        var mergedWire = new Dictionary<string, AutoCommand2WireCommandStat>(WireCommandBreakdown, StringComparer.Ordinal);
+        foreach (var kv in other.WireCommandBreakdown)
+        {
+            if (mergedWire.TryGetValue(kv.Key, out var prev))
+            {
+                mergedWire[kv.Key] = new AutoCommand2WireCommandStat(
+                    Command: prev.Command,
+                    SentCount: prev.SentCount + kv.Value.SentCount,
+                    ReplyCount: prev.ReplyCount + kv.Value.ReplyCount,
+                    FinalReplyCount: prev.FinalReplyCount + kv.Value.FinalReplyCount,
+                    InitialReplyWaitDuration: prev.InitialReplyWaitDuration + kv.Value.InitialReplyWaitDuration,
+                    TotalCompletionDuration: prev.TotalCompletionDuration + kv.Value.TotalCompletionDuration,
+                    SuccessCount: prev.SuccessCount + kv.Value.SuccessCount,
+                    Transient4xxCount: prev.Transient4xxCount + kv.Value.Transient4xxCount,
+                    Permanent5xxCount: prev.Permanent5xxCount + kv.Value.Permanent5xxCount,
+                    ContainsSyntheticStatusCodes: prev.ContainsSyntheticStatusCodes || kv.Value.ContainsSyntheticStatusCodes);
+            }
+            else
+            {
+                mergedWire[kv.Key] = kv.Value;
+            }
+        }
+
+        Dictionary<string, int>? mergedPhases = null;
+        if (PhaseWireCommandSentCounts != null || other.PhaseWireCommandSentCounts != null)
+        {
+            mergedPhases = new Dictionary<string, int>(StringComparer.Ordinal);
+            if (PhaseWireCommandSentCounts != null)
+            {
+                foreach (var kv in PhaseWireCommandSentCounts)
+                    mergedPhases[kv.Key] = mergedPhases.TryGetValue(kv.Key, out int v) ? v + kv.Value : kv.Value;
+            }
+            if (other.PhaseWireCommandSentCounts != null)
+            {
+                foreach (var kv in other.PhaseWireCommandSentCounts)
+                    mergedPhases[kv.Key] = mergedPhases.TryGetValue(kv.Key, out int v) ? v + kv.Value : kv.Value;
+            }
+        }
+
+        return new AutoCommand2Diagnostics(
+            Enabled: Enabled || other.Enabled,
+            AdaptiveStrategy: AdaptiveStrategy,
+            DeduplicatedCommands: DeduplicatedCommands + other.DeduplicatedCommands,
+            CoalescedQueries: CoalescedQueries + other.CoalescedQueries,
+            MetadataCacheHits: MetadataCacheHits + other.MetadataCacheHits,
+            MetadataCacheMisses: MetadataCacheMisses + other.MetadataCacheMisses,
+            MetadataCacheInvalidations: MetadataCacheInvalidations + other.MetadataCacheInvalidations,
+            MetadataCacheEvictions: MetadataCacheEvictions + other.MetadataCacheEvictions,
+            UnsupportedCommandSkips: UnsupportedCommandSkips + other.UnsupportedCommandSkips,
+            ConnectionReuses: ConnectionReuses + other.ConnectionReuses,
+            FallbackCount: FallbackCount + other.FallbackCount,
+            MandatoryFreshSafetyChecks: MandatoryFreshSafetyChecks + other.MandatoryFreshSafetyChecks,
+            FallbackReasons: mergedReasons,
+            WireCommandBreakdown: mergedWire,
+            Wire5xxByCommandAndCode: merged5xx,
+            MeasurementProtocolScope: MeasurementProtocolScope,
+            TotalMeasuredWireReplies: TotalMeasuredWireReplies + other.TotalMeasuredWireReplies,
+            TotalMeasuredFinalReplies: TotalMeasuredFinalReplies + other.TotalMeasuredFinalReplies,
+            StaleCacheStoreRejections: StaleCacheStoreRejections + other.StaleCacheStoreRejections,
+            ActualStrategyExecuted: !string.IsNullOrWhiteSpace(ActualStrategyExecuted) ? ActualStrategyExecuted : other.ActualStrategyExecuted,
+            ActualPreScanExecuted: ActualPreScanExecuted || other.ActualPreScanExecuted,
+            AtomicSingleRttProbeCount: AtomicSingleRttProbeCount + other.AtomicSingleRttProbeCount,
+            FallbackMultiRttProbeCount: FallbackMultiRttProbeCount + other.FallbackMultiRttProbeCount,
+            OversizedDirectoryRejections: OversizedDirectoryRejections + other.OversizedDirectoryRejections,
+            MutationVersionEvictions: MutationVersionEvictions + other.MutationVersionEvictions,
+            QuarantinedClientCount: QuarantinedClientCount + other.QuarantinedClientCount,
+            PhaseWireCommandSentCounts: mergedPhases);
+    }
 }
 
 /// <summary>

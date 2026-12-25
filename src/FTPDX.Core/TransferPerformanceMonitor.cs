@@ -391,7 +391,10 @@ public sealed record TransferPerformanceReport(
     AutoPipelineDiagnostics? AutoPipeline = null,
     AutoRecovery2Diagnostics? AutoRecovery2 = null,
     AutoCommand2Diagnostics? AutoCommand2 = null,
-    TransferPerformanceReport? AutoRetryPerformanceReport = null)
+    TransferPerformanceReport? AutoRetryPerformanceReport = null,
+    TransferPerformanceReport? InitialPassPerformanceReport = null,
+    string? AutoCommand2MeasurementScope = null,
+    int? AutoCommand2ScopedCompletedFiles = null)
 {
     public IReadOnlyDictionary<TransferPhaseKind, TimeSpan> SubPhaseAccumulatedDurations
         => WorkerSubPhaseDurations ?? new Dictionary<TransferPhaseKind, TimeSpan>();
@@ -453,6 +456,38 @@ public sealed record TransferPerformanceReport(
             }
         }
 
+        AutoCommand2Diagnostics? mergedAc2 = null;
+        string? ac2ScopeName = null;
+        int? ac2ScopedCompleted = null;
+        if (AutoCommand2 != null && retryReport.AutoCommand2 != null &&
+            string.Equals(AutoCommand2.MeasurementProtocolScope, retryReport.AutoCommand2.MeasurementProtocolScope, StringComparison.Ordinal))
+        {
+            mergedAc2 = AutoCommand2.MergeWith(retryReport.AutoCommand2);
+            ac2ScopeName = "Combined(Initial+AutoRetry)";
+            ac2ScopedCompleted = mergedCompleted;
+        }
+        else if (AutoCommand2 != null)
+        {
+            mergedAc2 = AutoCommand2;
+            ac2ScopeName = "InitialPassOnly";
+            ac2ScopedCompleted = AutoCommand2ScopedCompletedFiles ?? CompletedFiles;
+        }
+        else if (retryReport.AutoCommand2 != null)
+        {
+            mergedAc2 = retryReport.AutoCommand2;
+            ac2ScopeName = "AutoRetryOnly";
+            ac2ScopedCompleted = retryReport.CompletedFiles;
+        }
+
+        var mergedDiag = DetailedDiagnostics != null
+            ? DetailedDiagnostics with
+            {
+                MeasurementScope = DetailedDiagnostics.MeasurementScope.Contains("InitialPass", StringComparison.Ordinal)
+                    ? DetailedDiagnostics.MeasurementScope
+                    : $"{DetailedDiagnostics.MeasurementScope} [InitialPassOnly]"
+            }
+            : null;
+
         return this with
         {
             StartedAtUtc = nextStart,
@@ -481,6 +516,11 @@ public sealed record TransferPerformanceReport(
             PhaseWallDurations = mergedPhases,
             PeakWorkingSetBytes = Math.Max(PeakWorkingSetBytes, retryReport.PeakWorkingSetBytes),
             BackupPerformanceReport = retryReport.BackupPerformanceReport ?? BackupPerformanceReport,
+            AutoCommand2 = mergedAc2,
+            AutoCommand2MeasurementScope = ac2ScopeName,
+            AutoCommand2ScopedCompletedFiles = ac2ScopedCompleted,
+            DetailedDiagnostics = mergedDiag,
+            InitialPassPerformanceReport = InitialPassPerformanceReport ?? this,
             AutoRetryPerformanceReport = retryReport
         };
     }
@@ -618,9 +658,11 @@ public sealed record TransferPerformanceReport(
             if (AutoCommand2 is { } ac2)
             {
                 string hitRateStr = ac2.CacheHitRatePercent.HasValue ? $" ({ac2.CacheHitRatePercent.Value:0.0}%)" : "";
-                string avgCmdPerFile = CompletedFiles > 0 && ac2.TotalMeasuredWireCommands > 0
-                    ? $" / AvgCmdPerFile={ac2.TotalMeasuredWireCommands / (double)CompletedFiles:0.00}"
-                    : "";
+                int ac2Divisor = AutoCommand2ScopedCompletedFiles ?? CompletedFiles;
+                string ac2ScopeSuffix = !string.IsNullOrWhiteSpace(AutoCommand2MeasurementScope) ? $" [{AutoCommand2MeasurementScope}]" : "";
+                string avgCmdPerFile = ac2Divisor > 0 && ac2.TotalMeasuredWireCommands > 0
+                    ? $" / AvgCmdPerFile={ac2.TotalMeasuredWireCommands / (double)ac2Divisor:0.00}{ac2ScopeSuffix}"
+                    : ac2ScopeSuffix;
                 string stratLabel = !string.IsNullOrEmpty(ac2.ActualStrategyExecuted) && !string.Equals(ac2.ActualStrategyExecuted, ac2.AdaptiveStrategy, StringComparison.Ordinal)
                     ? $"rec={ac2.AdaptiveStrategy} / actual={ac2.ActualStrategyExecuted}"
                     : ac2.AdaptiveStrategy;
@@ -664,7 +706,16 @@ public sealed record TransferPerformanceReport(
         }
 
         sb.Append("==========================");
-        if (AutoRetryPerformanceReport != null)
+        if (InitialPassPerformanceReport != null && AutoRetryPerformanceReport != null)
+        {
+            var ip = InitialPassPerformanceReport;
+            var ar = AutoRetryPerformanceReport;
+            string ipCmd = ip.AutoCommand2 != null ? $" | WireCmd:{ip.AutoCommand2.TotalMeasuredWireCommands:N0}" : "";
+            string arCmd = ar.AutoCommand2 != null ? $" | WireCmd:{ar.AutoCommand2.TotalMeasuredWireCommands:N0}" : "";
+            sb.AppendLine($"  [Initial Pass]   {FmtDur(ip.TotalWallDuration)} ({ip.TotalWallDuration.TotalSeconds:0.00}s) | OK:{ip.CompletedFiles:N0} / Fail:{ip.FailedFiles:N0} | {ThemePalette.FormatBytes(ip.TransferredBytes)} | {ip.AverageMBps:0.00} MB/s{ipCmd}");
+            sb.AppendLine($"  [Auto-Retry 1/1] {FmtDur(ar.TotalWallDuration)} ({ar.TotalWallDuration.TotalSeconds:0.00}s) | OK:{ar.CompletedFiles:N0} / Fail:{ar.FailedFiles:N0} | {ThemePalette.FormatBytes(ar.TransferredBytes)} | {ar.AverageMBps:0.00} MB/s{arCmd}");
+        }
+        else if (AutoRetryPerformanceReport != null)
         {
             var ar = AutoRetryPerformanceReport;
             sb.AppendLine($"  [Auto-Retry 1/1] {FmtDur(ar.TotalWallDuration)} ({ar.TotalWallDuration.TotalSeconds:0.00}s) | OK:{ar.CompletedFiles:N0} / Fail:{ar.FailedFiles:N0} | {ThemePalette.FormatBytes(ar.TransferredBytes)} | {ar.AverageMBps:0.00} MB/s");
@@ -856,8 +907,10 @@ public sealed record TransferPerformanceReport(
                 totalMeasuredWireCommands = ac2.TotalMeasuredWireCommands,
                 totalMeasuredWireReplies = ac2.TotalMeasuredWireReplies,
                 totalMeasuredFinalReplies = ac2.TotalMeasuredFinalReplies,
-                avgWireCommandsPerCompletedFile = CompletedFiles > 0 && ac2.TotalMeasuredWireCommands > 0
-                    ? Math.Round(ac2.TotalMeasuredWireCommands / (double)CompletedFiles, 3)
+                aggregationScope = AutoCommand2MeasurementScope ?? "SinglePass",
+                scopedCompletedFiles = AutoCommand2ScopedCompletedFiles ?? CompletedFiles,
+                avgWireCommandsPerCompletedFile = (AutoCommand2ScopedCompletedFiles ?? CompletedFiles) > 0 && ac2.TotalMeasuredWireCommands > 0
+                    ? Math.Round(ac2.TotalMeasuredWireCommands / (double)(AutoCommand2ScopedCompletedFiles ?? CompletedFiles), 3)
                     : (double?)null,
                 wireCommandBreakdown = ac2.WireCommandBreakdown.ToDictionary(
                     kv => kv.Key,
@@ -876,6 +929,21 @@ public sealed record TransferPerformanceReport(
                         containsSyntheticStatusCodes = kv.Value.ContainsSyntheticStatusCodes
                     }),
                 wire5xxByCommandAndCode = ac2.Wire5xxByCommandAndCode
+            } : null,
+            initialPassPerformance = InitialPassPerformanceReport is { } ipRep ? new
+            {
+                startedAtUtc = ipRep.StartedAtUtc.ToString("O"),
+                finishedAtUtc = ipRep.FinishedAtUtc.ToString("O"),
+                totalWallSeconds = Math.Round(ipRep.TotalWallDuration.TotalSeconds, 3),
+                totalJobs = ipRep.TotalJobs,
+                completedFiles = ipRep.CompletedFiles,
+                skippedFiles = ipRep.SkippedFiles,
+                failedFiles = ipRep.FailedFiles,
+                canceledFiles = ipRep.CanceledFiles,
+                transferredBytes = ipRep.TransferredBytes,
+                averageMBps = Math.Round(ipRep.AverageMBps, 3),
+                peakObservedMBps = Math.Round(ipRep.PeakObservedMBps, 3),
+                measuredWireCommands = ipRep.AutoCommand2?.TotalMeasuredWireCommands
             } : null,
             autoRetryPerformance = AutoRetryPerformanceReport is { } arRep ? new
             {
@@ -908,7 +976,7 @@ public sealed record TransferPerformanceReport(
                 : v;
         }
         var sb = new StringBuilder();
-        sb.AppendLine("StartedAtUtc,FinishedAtUtc,TotalWallSeconds,Protocol,Direction,AutoTurbo,Backup,TotalJobs,Completed,Skipped,Failed,ScanErrors,Canceled,TransferredBytes,RetriedBytes,DiscardedBytes,AvgMBps,PeakMBps,AvgFilesPerSec,PeakFilesPerSec,InitialWorkers,MaxActiveWorkers,FinalTargetWorkers,OptimalWorkers,ImprovementPercent,ImprovementBasis,Retries,Reconnects,ThrottleHits,DominantSizeBucket,BackupAvgMBps,BackupOptimalWorkers,BackupRetries,AutoRetryWallSeconds,AutoRetryCompleted,AutoRetryFailed,AutoRetryTransferredBytes");
+        sb.AppendLine("StartedAtUtc,FinishedAtUtc,TotalWallSeconds,Protocol,Direction,AutoTurbo,Backup,TotalJobs,Completed,Skipped,Failed,ScanErrors,Canceled,TransferredBytes,RetriedBytes,DiscardedBytes,AvgMBps,PeakMBps,AvgFilesPerSec,PeakFilesPerSec,InitialWorkers,MaxActiveWorkers,FinalTargetWorkers,OptimalWorkers,ImprovementPercent,ImprovementBasis,Retries,Reconnects,ThrottleHits,DominantSizeBucket,BackupAvgMBps,BackupOptimalWorkers,BackupRetries,AutoRetryWallSeconds,AutoRetryCompleted,AutoRetryFailed,AutoRetryTransferredBytes,AutoCommand2Scope,AutoCommand2ScopedCompletedFiles,TotalMeasuredWireCommands");
         sb.AppendLine(string.Join(",",
             Esc(StartedAtUtc.ToString("O")),
             Esc(FinishedAtUtc.ToString("O")),
@@ -946,7 +1014,10 @@ public sealed record TransferPerformanceReport(
             AutoRetryPerformanceReport != null ? AutoRetryPerformanceReport.TotalWallDuration.TotalSeconds.ToString("0.000", CultureInfo.InvariantCulture) : "",
             AutoRetryPerformanceReport != null ? AutoRetryPerformanceReport.CompletedFiles.ToString(CultureInfo.InvariantCulture) : "",
             AutoRetryPerformanceReport != null ? AutoRetryPerformanceReport.FailedFiles.ToString(CultureInfo.InvariantCulture) : "",
-            AutoRetryPerformanceReport != null ? AutoRetryPerformanceReport.TransferredBytes.ToString(CultureInfo.InvariantCulture) : ""));
+            AutoRetryPerformanceReport != null ? AutoRetryPerformanceReport.TransferredBytes.ToString(CultureInfo.InvariantCulture) : "",
+            Esc(AutoCommand2 != null ? (AutoCommand2MeasurementScope ?? "SinglePass") : ""),
+            AutoCommand2 != null ? (AutoCommand2ScopedCompletedFiles ?? CompletedFiles).ToString(CultureInfo.InvariantCulture) : "",
+            AutoCommand2 != null ? AutoCommand2.TotalMeasuredWireCommands.ToString(CultureInfo.InvariantCulture) : ""));
         return sb.ToString();
     }
 }

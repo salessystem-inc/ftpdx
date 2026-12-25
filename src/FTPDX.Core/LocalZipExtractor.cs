@@ -26,6 +26,32 @@ public sealed record LocalZipExtractResult(
 /// v2.5.6 (P2-05): 既存フォルダへの ZIP 展開が途中失敗／中断した場合に、
 /// 既に反映済みのファイル件数と未処理件数を明示する例外（既存ファイル・フォルダは無条件削除しない）。
 /// </summary>
+/// <summary>
+/// v2.5.8 (P2-04): 既存フォルダへの ZIP 展開がキャンセルされた場合に、
+/// 既に反映済みのファイル件数と未処理件数を明示するキャンセル例外（既存フォルダ・既存ファイルは保持）。
+/// </summary>
+public sealed class LocalZipExtractCanceledException : OperationCanceledException
+{
+    public int AppliedFileCount { get; }
+    public int TotalFileCount { get; }
+    public int RemainingFileCount { get; }
+    public bool IsExistingDestination { get; }
+
+    public LocalZipExtractCanceledException(int appliedFileCount, int totalFileCount, bool isExistingDestination, OperationCanceledException? innerException = null)
+        : base(
+            isExistingDestination
+                ? $"ZIP 展開を中断しました（反映済み: {appliedFileCount:N0} 件 / 未処理: {Math.Max(0, totalFileCount - appliedFileCount):N0} 件 — 既存のファイルおよびフォルダは保持しました）"
+                : "ZIP 展開をキャンセルしました（一時フォルダは安全に清掃済み）",
+            innerException,
+            innerException?.CancellationToken ?? CancellationToken.None)
+    {
+        AppliedFileCount = appliedFileCount;
+        TotalFileCount = totalFileCount;
+        RemainingFileCount = Math.Max(0, totalFileCount - appliedFileCount);
+        IsExistingDestination = isExistingDestination;
+    }
+}
+
 public sealed class LocalZipExtractPartialException : IOException
 {
     public int AppliedFileCount { get; }
@@ -678,6 +704,7 @@ public static class LocalZipExtractor
                             bytesSoFar => progress?.Report(new LocalZipExtractProgress(extractedFiles, totalPlannedFiles, bytesSoFar, totalDeclaredBytes, plan.Entry.FullName)));
                         ApplyEntryTimestampBestEffort(plan.Entry, tempOut);
                         ValidatePathChainHasNoLinkOrReparsePoint(fullOut);
+                        ct.ThrowIfCancellationRequested();
                         File.Move(tempOut, fullOut, overwrite: false);
                         moved = true;
                     }
@@ -687,6 +714,7 @@ public static class LocalZipExtractor
                             bytesSoFar => progress?.Report(new LocalZipExtractProgress(extractedFiles, totalPlannedFiles, bytesSoFar, totalDeclaredBytes, plan.Entry.FullName)));
                         ApplyEntryTimestampBestEffort(plan.Entry, tempOut);
                         ValidatePathChainHasNoLinkOrReparsePoint(fullOut);
+                        ct.ThrowIfCancellationRequested();
                         File.Move(tempOut, fullOut, overwrite: true);
                         moved = true;
                     }
@@ -704,9 +732,9 @@ public static class LocalZipExtractor
             }
 
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException oce)
         {
-            throw;
+            throw new LocalZipExtractCanceledException(extractedFiles, totalPlannedFiles, isExistingDestination: true, oce);
         }
         catch (Exception ex) when (extractedFiles > 0 && ex is not LocalZipExtractPartialException)
         {
