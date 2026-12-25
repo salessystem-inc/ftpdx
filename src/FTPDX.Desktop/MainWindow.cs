@@ -25,7 +25,7 @@ namespace FTPDX.Desktop;
 
 public sealed class MainWindow : Window
 {
-    private const string AppVersion = "2.5.3";
+    private const string AppVersion = "2.5.4";
 
     private readonly FtpTransferEngine _engine = new();
     private readonly AppSettings _settings;
@@ -113,7 +113,7 @@ public sealed class MainWindow : Window
     private CancellationTokenSource? _remoteMutationCts;
     private DateTime _transferStartedUtc;
     private ProtocolAdvancedOptions _advancedOptions = new("", "/", "", "ap-northeast-1", false, false, "");
-    // v2.5.3 (P1-01): Windows / macOS・Linux 共通の明示設定状態管理（ポート・WebDAVベースパス・S3 HTTP）
+    // v2.5.4 (P1-01): Windows / macOS・Linux 共通の明示設定状態管理（ポート・WebDAVベースパス・S3 HTTP）
     private readonly FtpTransferEngine.ConnectionUiExplicitState _connExplicitState = new();
     private bool _suppressPortExplicitTracking;
     private string _localSortColumn = "modified";
@@ -2989,7 +2989,7 @@ public sealed class MainWindow : Window
                 planGuard: planGuard,
                 enableAutoTurbo: _chkAutoTurbo?.IsChecked == true);
 
-            // v2.5.3 (P1-02 / P2-01 / P2-02): ホワイトリスト判定＋ジャーナル整合チェックを通過した一時障害のみ 1 回自動リトライ。
+            // v2.5.4 (P1-02 / P2-01 / P2-02): ホワイトリスト判定＋ジャーナル整合チェックを通過した一時障害のみ 1 回自動リトライ。
             // 待機中・再試行中のキャンセル／例外でも初回転送結果と未解決項目を確実に保持して GUI へ反映する。
             var (autoRetryable, preservedNonRetryable) = FtpTransferEngine.PartitionSafeOneTimeAutoRetryUploadFailures(res, _engine.ActiveResourceKey);
             if (autoRetryable.Count > 0 && !ct.IsCancellationRequested)

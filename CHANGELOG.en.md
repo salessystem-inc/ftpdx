@@ -1,3 +1,8 @@
+## [2.5.4] - 2026-12-25
+
+### Test Build Fix (CS1513 `with` Expression Initializer Syntax in `AutoCommand2Tests.cs`)
+- **`tests/FTPDX.Core.Tests/AutoCommand2Tests.cs`**: Fixed `AverageMBps: 1.0, PeakObservedMBps: 3.2` to `AverageMBps = 1.0, PeakObservedMBps = 3.2` inside the record `with { ... }` expression on line 2146, resolving the `FTPDX.Core.Tests` syntax errors (`FTPDX.Core`, Journal Schema 13, and Manifest Schema 3 unchanged).
+
 ## [2.5.3] - 2026-12-25
 
 ### Build Fix (CS0117/CS1061 `UploadBackupSummary.CheckedCount`, CS8604 Warning & Test `AbortReason` Arg)

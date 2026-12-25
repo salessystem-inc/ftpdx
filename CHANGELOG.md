@@ -1,3 +1,8 @@
+## [2.5.4] - 2026-12-25
+
+### テストビルド修正（CS1513 `AutoCommand2Tests.cs` の `with` 式構文修正）
+- **`tests/FTPDX.Core.Tests/AutoCommand2Tests.cs`**: L2146 のレコード `with { ... }` 初期化子内で `AverageMBps: 1.0, PeakObservedMBps: 3.2` とコロン表記になっていた箇所を `AverageMBps = 1.0, PeakObservedMBps = 3.2` へ修正し、`FTPDX.Core.Tests` のコンパイルエラーを解消（`FTPDX.Core` は v2.5.3 時点でエラー 0・警告 0、ジャーナル Schema 13・マニフェスト Schema 3 維持）。
+
 ## [2.5.3] - 2026-12-25
 
 ### ビルド修正（CS0117/CS1061 `UploadBackupSummary.CheckedCount`・CS8604 警告解消・テスト `AbortReason` 引数補完）
