@@ -1,3 +1,12 @@
+## [2.6.17] - 2026-12-26
+
+### バックグラウンド復旧再開トリガー完全化・障害注入テスト決定論化（Core 938 件全合格対応）
+- **`src/FTPDX.Core/AutoRecovery3Engine.cs`・`FtpTransferEngine.cs`**: `AutoRecovery3BackgroundCoordinator.AllActiveTransferBatchesReleased` イベントを追加し、最後のアクティブ転送バッチ保護スコープが解放されたタイミングで自動的に `TryResumeBackgroundRecoveryIfNeeded()` を評価するよう強化（転送バッチ終了とバックグラウンド復旧終了のどちらが先でも自動再開を取りこぼさない構造へ完全統一）。
+- **`tests/FTPDX.Core.Tests/AutoRecovery3Tests.cs`（`V2616_P1_01`）**:
+  - 同サイズ・同タイムスタンプ改竄テストで、`STOR` 実行前ではなくデータストリーム全バイトの読取・ハッシュ確定完了後（`onAfterStorDataCopied`）にインプレース上書き＋タイムスタンプ復元を行うよう修正し、attempt 1 確定ハッシュと attempt 2 改竄内容の SHA-256 不一致検知を確実に検証。
+  - 部分転送中断テストのペイロードを 8 MB＋受信バッファ 4 KB 制限へ拡張し、高速な Windows ループバック TCP バッファ上でも EOF 未到達のまま確実に RST 切断されるよう決定論化。
+- Auto-Recovery 3.0・ジャーナル Schema 13・保全マニフェスト Schema 3 は維持。
+
 ## [2.6.16] - 2026-12-26
 
 ### Auto-Recovery 3.0 境界条件・競合解消 ― v2.6.15 徹底レビュー全 5 件（P1×2・P2×3）修正・結合／障害注入回帰テスト拡充（Schema 13 / マニフェスト Schema 3 維持）

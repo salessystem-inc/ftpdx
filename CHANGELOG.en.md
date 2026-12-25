@@ -1,3 +1,12 @@
+## [2.6.17] - 2026-12-26
+
+### Event-Driven Background Recovery Auto-Resume & Deterministic Fault-Injection Test Fix (938 Core Tests)
+- **`src/FTPDX.Core/AutoRecovery3Engine.cs`, `FtpTransferEngine.cs`**: Added `AutoRecovery3BackgroundCoordinator.AllActiveTransferBatchesReleased` wired to `TryResumeBackgroundRecoveryIfNeeded()`, ensuring pending background recovery resumes deterministically regardless of whether transfers or recovery finish first.
+- **`tests/FTPDX.Core.Tests/AutoRecovery3Tests.cs` (`V2616_P1_01`)**:
+  - Triggered the same-size/same-timestamp in-place mutation strictly after attempt 1 finishes streaming all original bytes (`onAfterStorDataCopied`) rather than before `150 Ok`, ensuring attempt 1 hashes the original content and attempt 2 catches the SHA-256 mismatch.
+  - Increased the partial-transfer test payload to 8 MB with a 4 KB receive buffer so mid-stream RST reliably aborts before EOF even on fast Windows loopback buffers.
+- Auto-Recovery 3.0, Journal Schema 13, and Manifest Schema 3 remain unchanged.
+
 ## [2.6.16] - 2026-12-26
 
 ### Auto-Recovery 3.0 Edge-Case & Concurrency Stabilization — All 5 v2.6.15 Review Findings (2 P1 + 3 P2) Resolved (Journal Schema 13 & Manifest Schema 3 Preserved)

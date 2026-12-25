@@ -15,7 +15,7 @@
 **大量ファイルを、もっと速く、もっと安全に。**  
 接続先に応じて並列数を自動最適化する **Auto-Turbo** と、上書き前の **自動バックアップ＆重要サーバー保護** を両立した、クロスプラットフォーム並列ファイル転送クライアント（**Windows / macOS / Linux** 対応・**FTP / FTPS / SFTP / WebDAV / Amazon S3** 対応・C# / .NET 10 LTS）。
 
-- **Version**: `v2.6.16`
+- **Version**: `v2.6.17`
 - **Author**: [`salessystem-inc`](https://github.com/salessystem-inc)
 - **公式サイト (Official Website)**: https://ftpdx.jp/
 - **Repository**: https://github.com/salessystem-inc/ftpdx
@@ -31,7 +31,7 @@
 
 ---
 
-## 主な機能（v2.6.16 最新版）
+## 主な機能（v2.6.17 最新版）
 
 | 機能 | 概要 |
 |---|---|
@@ -77,7 +77,7 @@
 2. `build.bat`（または `build_installer.bat`）をダブルクリックします（`.NET` 未導入の別 PC 向け完全単体版は `build_standalone.bat`）。
    - 実行 OS のアーキテクチャ（`x64` / `arm64` / `x86`）を自動判別し、.NET 10 SDK が未導入なら自動でインストールしたうえで、**ポータブル版 EXE とインストールセットアップ EXE の両方**を自動生成します。
 3. 用途に合わせて起動します:
-   - **インストールして使う場合**: `dist-installer\FTPDX_Setup_v2.6.16.exe`（完全単体版は `dist-installer-standalone\FTPDX_Setup_v2.6.16_standalone.exe`）
+   - **インストールして使う場合**: `dist-installer\FTPDX_Setup_v2.6.17.exe`（完全単体版は `dist-installer-standalone\FTPDX_Setup_v2.6.17_standalone.exe`）
    - **ポータブル起動する場合**: `dist\FTPDX.exe`（完全単体版は `dist-standalone\FTPDX.exe`）
 
 ### macOS / Linux（.NET 10 SDK）
@@ -89,7 +89,7 @@ dotnet run --project src/FTPDX.Desktop/FTPDX.Desktop.csproj -c Release
 ```
 
 ### GitHub Actions 自動リリース
-`v*` 形式のタグ（例: `v2.6.16`）をプッシュすると、`.github/workflows/build-and-release.yml` が自動実行され、3 OS 全テスト合格後に Windows 4 種・macOS 2 種・Linux 2 種の全 8 アセットと `SHA256SUMS.txt` が [Releases](https://github.com/salessystem-inc/ftpdx/releases) へ自動公開されます。本番コード署名（Windows: Azure Artifact Signing OIDC / macOS: Developer ID ＋ 公証）の有効化手順は [`docs/04_BUILD_AND_RELEASE_GUIDE.md`](./docs/04_BUILD_AND_RELEASE_GUIDE.md) を参照してください。
+`v*` 形式のタグ（例: `v2.6.17`）をプッシュすると、`.github/workflows/build-and-release.yml` が自動実行され、3 OS 全テスト合格後に Windows 4 種・macOS 2 種・Linux 2 種の全 8 アセットと `SHA256SUMS.txt` が [Releases](https://github.com/salessystem-inc/ftpdx/releases) へ自動公開されます。本番コード署名（Windows: Azure Artifact Signing OIDC / macOS: Developer ID ＋ 公証）の有効化手順は [`docs/04_BUILD_AND_RELEASE_GUIDE.md`](./docs/04_BUILD_AND_RELEASE_GUIDE.md) を参照してください。
 
 ---
 

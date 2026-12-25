@@ -5758,7 +5758,30 @@ public class FtpTransferEngine : IAsyncDisposable
     private volatile bool _backgroundRecoveryNeedsResumeAfterTransfer;
     private int _backgroundRecoveryAutoResumeCount;
     private Action<string>? _backgroundRecoveryLogCallback;
+    private (FtpConnectionInfo Info, FtpProfile? Profile, FtpEncryptionMode? LockedEnc, string SessionId)? _backgroundRecoveryResumeContext;
+    private int _backgroundCoordinatorHookAttached;
     internal readonly AutoRecovery3BackgroundCoordinator _backgroundRecoveryCoordinator = new();
+
+    private void EnsureBackgroundCoordinatorResumeHookAttached()
+    {
+        if (Interlocked.CompareExchange(ref _backgroundCoordinatorHookAttached, 1, 0) == 0)
+        {
+            _backgroundRecoveryCoordinator.AllActiveTransferBatchesReleased += () =>
+            {
+                (FtpConnectionInfo Info, FtpProfile? Profile, FtpEncryptionMode? LockedEnc, string SessionId)? ctx;
+                Action<string>? logCb;
+                lock (_backgroundRecoveryLifecycleLock)
+                {
+                    ctx = _backgroundRecoveryResumeContext;
+                    logCb = _backgroundRecoveryLogCallback;
+                }
+                if (ctx.HasValue && logCb != null)
+                {
+                    TryResumeBackgroundRecoveryIfNeeded(ctx.Value.Info, ctx.Value.Profile, ctx.Value.LockedEnc, ctx.Value.SessionId, logCb);
+                }
+            };
+        }
+    }
 
     internal static string BuildBackgroundCoordinationKey(
         string sessionId,
@@ -7682,6 +7705,7 @@ public class FtpTransferEngine : IAsyncDisposable
         lock (_backgroundRecoveryLifecycleLock)
         {
             _backgroundRecoveryNeedsResumeAfterTransfer = false;
+            _backgroundRecoveryResumeContext = null;
             ctsToCancel = _backgroundRecoveryCts;
             _backgroundRecoveryCts = null;
             _backgroundRecoveryTask = null;
@@ -7788,11 +7812,13 @@ public class FtpTransferEngine : IAsyncDisposable
         CancellationTokenSource? prevCts;
         var bgCts = new CancellationTokenSource();
         var bgToken = bgCts.Token;
+        EnsureBackgroundCoordinatorResumeHookAttached();
         lock (_backgroundRecoveryLifecycleLock)
         {
             prevCts = _backgroundRecoveryCts;
             _backgroundRecoveryCts = bgCts;
             _backgroundRecoveryLogCallback = log;
+            _backgroundRecoveryResumeContext = (info, profile, lockedEnc, sessionId);
             _trackedBackgroundRecoveryTasks.RemoveAll(t => t.IsCompleted);
         }
         if (prevCts != null)

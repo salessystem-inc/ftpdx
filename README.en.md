@@ -15,7 +15,7 @@
 **Move massive file batches faster—and safer.**  
 A cross-platform parallel file transfer client (**Windows / macOS / Linux**) supporting **FTP / FTPS / SFTP / WebDAV / Amazon S3** (C# / .NET 10 LTS), combining **Auto-Turbo adaptive concurrency** with **pre-upload backups and production server protection**.
 
-- **Version**: `v2.6.16`
+- **Version**: `v2.6.17`
 - **Author**: [`salessystem-inc`](https://github.com/salessystem-inc)
 - **Official Website**: https://ftpdx.jp/
 - **Repository**: https://github.com/salessystem-inc/ftpdx
@@ -31,7 +31,7 @@ A cross-platform parallel file transfer client (**Windows / macOS / Linux**) sup
 
 ---
 
-## Key Features (v2.6.16)
+## Key Features (v2.6.17)
 
 | Feature | Description |
 |---|---|
@@ -77,7 +77,7 @@ Download prebuilt packages for your OS from [Releases](https://github.com/saless
 2. Double-click `build.bat` (or `build_installer.bat`) — or `build_standalone.bat` for self-contained builds with `.NET 10` bundled.
    - Automatically detects your Windows architecture (`x64` / `arm64` / `x86`), installs `.NET 10 SDK` if missing, and builds **both the Portable EXE and the Windows Setup Installer EXE**.
 3. Run your preferred edition:
-   - **Installer Edition**: `dist-installer\FTPDX_Setup_v2.6.16.exe` (or `dist-installer-standalone\FTPDX_Setup_v2.6.16_standalone.exe`)
+   - **Installer Edition**: `dist-installer\FTPDX_Setup_v2.6.17.exe` (or `dist-installer-standalone\FTPDX_Setup_v2.6.17_standalone.exe`)
    - **Portable Edition**: `dist\FTPDX.exe` (or `dist-standalone\FTPDX.exe`)
 
 ### macOS / Linux (.NET 10 SDK)
@@ -89,7 +89,7 @@ dotnet run --project src/FTPDX.Desktop/FTPDX.Desktop.csproj -c Release
 ```
 
 ### GitHub Actions Automated Releases
-Pushing any `v*` tag (e.g., `v2.6.16`) triggers `.github/workflows/build-and-release.yml` to run all 809 tests across 3 OSes and publish all 8 release assets plus `SHA256SUMS.txt` to [Releases](https://github.com/salessystem-inc/ftpdx/releases). For enabling production code signing (Windows Azure Artifact Signing OIDC / macOS Developer ID + Notarization), see [`docs/en/04_BUILD_AND_RELEASE_GUIDE.md`](./docs/en/04_BUILD_AND_RELEASE_GUIDE.md).
+Pushing any `v*` tag (e.g., `v2.6.17`) triggers `.github/workflows/build-and-release.yml` to run all 809 tests across 3 OSes and publish all 8 release assets plus `SHA256SUMS.txt` to [Releases](https://github.com/salessystem-inc/ftpdx/releases). For enabling production code signing (Windows Azure Artifact Signing OIDC / macOS Developer ID + Notarization), see [`docs/en/04_BUILD_AND_RELEASE_GUIDE.md`](./docs/en/04_BUILD_AND_RELEASE_GUIDE.md).
 
 ---
 

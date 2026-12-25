@@ -58,7 +58,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     private static (TcpListener Listener, int Port, Task AcceptLoop, CancellationTokenSource Cts, Func<int> GetCommands) StartLoopbackFtpServer(
-        string serverRoot, int commandDelayMs = 0, Func<string, string, string?>? faultInjectHook = null, Func<string, int>? storBodyFaultMode = null)
+        string serverRoot, int commandDelayMs = 0, Func<string, string, string?>? faultInjectHook = null, Func<string, int>? storBodyFaultMode = null, Action<string>? onAfterStorDataCopied = null)
     {
         var listener = new TcpListener(IPAddress.Loopback, 0);
         listener.Start();
@@ -261,7 +261,8 @@ public sealed class AutoRecovery3Tests : IDisposable
                                                 using var dNs = dCli.GetStream();
                                                 if (bodyMode == 2)
                                                 {
-                                                    // Partial transfer fault: read a small chunk then forcibly abort data socket before EOF!
+                                                    // Partial transfer fault: constrain recv window, read 4 KB then forcibly RST data socket before EOF!
+                                                    dCli.ReceiveBufferSize = 4096;
                                                     byte[] partialBuf = new byte[4096];
                                                     _ = await dNs.ReadAsync(partialBuf.AsMemory(0, partialBuf.Length), cts.Token);
                                                     dCli.LingerState = new LingerOption(true, 0);
@@ -273,6 +274,7 @@ public sealed class AutoRecovery3Tests : IDisposable
                                                 await dNs.CopyToAsync(fs, cts.Token);
                                             }
                                             finally { try { dataL?.Stop(); dataL = null; } catch { } }
+                                            onAfterStorDataCopied?.Invoke(arg);
                                             if (bodyMode == 1)
                                             {
                                                 await writer.WriteLineAsync("450 Post-stream transient failure before 226");
@@ -647,13 +649,13 @@ public sealed class AutoRecovery3Tests : IDisposable
         var rep = mon.BuildFinalReport(5, completedOverride: 10, transferredBytesOverride: 1024 * 1024);
 
         string txt = rep.FormatTextReport();
-        Assert.Contains("Auto-Recovery 3.0 (2.6.16/PlainFtp)", txt);
+        Assert.Contains("Auto-Recovery 3.0 (2.6.17/PlainFtp)", txt);
         Assert.Contains("BgRecovered=12", txt);
         Assert.Contains("421:1", txt);
 
         using var doc = JsonDocument.Parse(rep.ToJson());
         var ar3Json = doc.RootElement.GetProperty("autoRecovery3");
-        Assert.Equal("2.6.16", ar3Json.GetProperty("appVersion").GetString());
+        Assert.Equal("2.6.17", ar3Json.GetProperty("appVersion").GetString());
         Assert.Equal(8, ar3Json.GetProperty("peakActiveTransferWorkers").GetInt32());
         Assert.Equal(1, ar3Json.GetProperty("recoveryExtraConnections").GetInt32());
         Assert.Equal(1, ar3Json.GetProperty("actualConflictStops").GetInt32());
@@ -664,7 +666,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.6.16 P1-01: StrictSafe bookmark mode enforces AutoRecoveryMode.Strict even
+    // v2.6.17 P1-01: StrictSafe bookmark mode enforces AutoRecoveryMode.Strict even
     //                when global AutoRecoveryMode == Standard, across Connect, Upload,
     //                Pre-Reupload, and OnDemand recovery (including StrictConfirm bookmarks)!
     // =========================================================================
@@ -752,7 +754,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.6.16 P1-02: DirectOverwriteFast enforces pre-overwrite confirmation for newly
+    // v2.6.17 P1-02: DirectOverwriteFast enforces pre-overwrite confirmation for newly
     //                appeared remote files AND re-backs up third-party updates after backup!
     // =========================================================================
     [Fact]
@@ -853,7 +855,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.6.16 P1-03 & P2-03:
+    // v2.6.17 P1-03 & P2-03:
     //   - P1-03: Unproved initial failure + same-size/same-timestamp content B mutation -> NOT auto-retried
     //   - P2-03: Approving 1 modified file out of 100 failed items preserves all 99 unchanged identities!
     // =========================================================================
@@ -920,7 +922,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.6.16 P2-01 & P2-02:
+    // v2.6.17 P2-01 & P2-02:
     //   - P2-01: Per-path background coordinator waits >2s for conflicting path claim release,
     //            lets non-conflicting paths proceed immediately, covers preview/retry via ExecuteJobsAsync
     //   - P2-02: 95 entries hitting connect failure or budget timeout report EXACT unprocessed counts
@@ -1065,7 +1067,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.6.16 P1-01 (Integration + Fault Injection):
+    // v2.6.17 P1-01 (Integration + Fault Injection):
     //   1) Job #1 succeeds (sets client LastUploadedStreamSha256Record), then Job #2 fails
     //      BEFORE STOR -> Job #2 MUST NOT inherit Job #1's SHA-256 (SourceIdentity == null)!
     //   2) Job #3 fails on attempt 1 with transient 421, local file mutates BEFORE internal
@@ -1167,7 +1169,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.6.16 P1-02 (Integration):
+    // v2.6.17 P1-02 (Integration):
     //   1) FailedTransferItem with ONLY SourceIdentity (Job.ExpectedSourceIdentity == null):
     //      RetryFailedItemsAsync propagates SourceIdentity -> ExpectedSourceIdentity and blocks if mutated!
     //   2) After ApproveChangedSourcesForManualRetry locks in NEW identity, a SECOND mutation
@@ -1260,7 +1262,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.6.16 P2-01 & P2-02 (Integration):
+    // v2.6.17 P2-01 & P2-02 (Integration):
     //   1) WebDAV basePath & S3 bucket canonical exclusion keys match between virtual TransferJob
     //      and canonical UploadJournalEntry, and isolate distinct sessions / servers!
     //   2) Real loopback FTP: connecting with >32 pending entries starts background recovery,
@@ -1365,7 +1367,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.6.16 P2-03 & P2-04 (Integration + Fault Injection):
+    // v2.6.17 P2-03 & P2-04 (Integration + Fault Injection):
     //   1) P2-03: DirectOverwriteFast hits transient 421/Unknown during pre-check -> falls back
     //      cleanly to safe two-stage upload and succeeds with exact SHA-256!
     //   2) P2-03: DirectOverwriteFast where post-STOR SIZE fails -> surfaces DirectOverwriteUnverifiedSizeCount == 1!
@@ -1546,7 +1548,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.6.16 P1-01 (Integration + Fault Injection):
+    // v2.6.17 P1-01 (Integration + Fault Injection):
     //   1) Attempt 1 streams full file -> server fails post-EOF with 450 -> local file mutated to
     //      EXACT SAME SIZE & EXACT SAME TIMESTAMPS (different content) -> internal retry attempt 2
     //      MUST detect SHA-256 mismatch and stop safely without uploading mutated content!
@@ -1572,7 +1574,7 @@ public sealed class AutoRecovery3Tests : IDisposable
         var origMtime = File.GetLastWriteTimeUtc(fSameTs);
         var origCtime = File.GetCreationTimeUtc(fSameTs);
 
-        byte[] partialData = new byte[512 * 1024]; // 512 KB so reading 4 KB leaves stream strictly before EOF
+        byte[] partialData = new byte[8 * 1024 * 1024]; // 8 MB so reading 4 KB + RST leaves stream strictly before EOF even on large loopback buffers
         new Random(2616).NextBytes(partialData);
         File.WriteAllBytes(fPartial, partialData);
 
@@ -1581,6 +1583,7 @@ public sealed class AutoRecovery3Tests : IDisposable
 
         int phase = 1; // 1 = fSameTs post-EOF 450 + same-size/same-ts mutation, 2 = fPartial mid-stream abort, 3 = fPreFail pre-150 450
         int p1Count = 0;
+        int p1Mutated = 0;
         int p2Count = 0;
         int p3Count = 0;
 
@@ -1600,17 +1603,29 @@ public sealed class AutoRecovery3Tests : IDisposable
                 int cur = Volatile.Read(ref phase);
                 if (cur == 1 && Interlocked.Increment(ref p1Count) == 1)
                 {
-                    // Mutate fSameTs to EXACT same size (28 bytes) AND restore EXACT original timestamps!
-                    File.WriteAllText(fSameTs, "MUTA_CONTENT_1234567890_BBBB");
-                    File.SetLastWriteTimeUtc(fSameTs, origMtime);
-                    File.SetCreationTimeUtc(fSameTs, origCtime);
-                    return 1; // read full stream -> then return 450 before 226
+                    return 1; // read full ORIGINAL stream first -> then mutate in onAfterStorDataCopied -> then return 450 before 226
                 }
                 if (cur == 2 && Interlocked.Increment(ref p2Count) == 1)
                 {
-                    return 2; // read 4 KB then forcibly abort data socket before EOF (partial unproven!)
+                    return 2; // read 4 KB then forcibly RST data socket before EOF (partial unproven!)
                 }
                 return 0;
+            },
+            onAfterStorDataCopied: arg =>
+            {
+                if (Volatile.Read(ref phase) == 1 && Interlocked.Increment(ref p1Mutated) == 1)
+                {
+                    // AFTER attempt 1 has streamed & hashed all 28 ORIGINAL bytes, overwrite in-place with
+                    // EXACT same size (28 bytes) AND restore EXACT original timestamps!
+                    byte[] mutBytes = Encoding.UTF8.GetBytes("MUTA_CONTENT_1234567890_BBBB");
+                    using (var wf = new FileStream(fSameTs, FileMode.Open, FileAccess.Write, FileShare.ReadWrite))
+                    {
+                        wf.Write(mutBytes, 0, mutBytes.Length);
+                        wf.Flush();
+                    }
+                    File.SetLastWriteTimeUtc(fSameTs, origMtime);
+                    File.SetCreationTimeUtc(fSameTs, origCtime);
+                }
             });
 
         try
@@ -1661,7 +1676,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.6.16 P1-02:
+    // v2.6.17 P1-02:
     //   Manual retry approval captures DetectedCurrentIdentity when confirmation opens and re-verifies on approval:
     //   - Unchanged file -> stays in ApprovedItems with original identity intact
     //   - Validly approved changed file -> stays in ApprovedItems with NEW SHA-256 locked in
@@ -1750,7 +1765,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.6.16 P2-01 & P2-02 (Integration):
+    // v2.6.17 P2-01 & P2-02 (Integration):
     //   1) P2-02: 1 conflicting file held by background recovery claim for 1.8s MUST NOT block
     //      14 non-conflicting files in the same batch; non-conflicting files complete immediately
     //      while the conflicting job is deferred off worker threads and runs as soon as claim releases!
@@ -1891,7 +1906,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.6.16 P2-03:
+    // v2.6.17 P2-03:
     //   Unified dispositions-driven progress notifications & final breakdown on 95 mixed entries
     //   (AutoResolved + AutoReverifiable + ManualReview + InProgressOtherProcess + PreservationProtected):
     //   TotalCount == 95, RemainingCount == TotalUnresolvedCount == 95 - AutoResolvedCount,
