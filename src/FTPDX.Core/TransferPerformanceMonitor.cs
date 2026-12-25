@@ -2935,8 +2935,8 @@ public sealed class ThroughputAutoTurboOptimizer
             else
             {
                 _pendingBaselineSyncAfterThrottle = true;
-            _postThrottleCleanWindowsRequired = 1;
             }
+            _postThrottleCleanWindowsRequired = 1;
             _consecutiveDegradations = 0;
             _isProbingDown = false;
 

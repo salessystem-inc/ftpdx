@@ -1,3 +1,10 @@
+## [2.6.5] - 2026-12-25
+
+### Post-Throttle Stabilization Fix & Auto-Recovery 3.0 Test Parity (926 Core Tests)
+- **`src/FTPDX.Core/TransferPerformanceMonitor.cs`**: Moved `_postThrottleCleanWindowsRequired = 1;` outside the `else` branch in `NotifyServerThrottleOrSafetyBackoff()` so post-backoff stabilization applies unconditionally even when current byte/file counts are provided (fixing `AR3_TestC`).
+- **`tests/FTPDX.Core.Tests/CoreSafetyAndRecoveryTests.cs`**: Updated the `RemoteFileExistence.Unknown` case of `SafeUploadCore_MainBecomesNonNotFoundAfterStagingToOld_ProtectsAllCandidatesWithoutOverwriteOrRollback` to verify both Auto-Recovery 3.0 `Standard` recoverable `OldStagedConfirmed` preservation and `Strict` mode `ManualReviewRequired` lock-in.
+- Auto-Recovery 3.0, High-DPI popup layout fixes, Journal Schema 13, and Manifest Schema 3 remain unchanged.
+
 ## [2.6.4] - 2026-12-25
 
 ### Linux / macOS Desktop Build Fix (CS1519 in `MainWindow.cs`)

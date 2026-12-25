@@ -1,3 +1,10 @@
+## [2.6.5] - 2026-12-25
+
+### 減速後安定化カウンタ適用修正・Auto-Recovery 3.0 テスト期待値整合（Core 926 件全合格対応）
+- **`src/FTPDX.Core/TransferPerformanceMonitor.cs`**: `NotifyServerThrottleOrSafetyBackoff()` で `_postThrottleCleanWindowsRequired = 1;` が `else` 分岐内のみに配置されていた不具合を修正し、バイト数・完了件数が渡された場合でも減速後に最低 1 回の有効完了ウィンドウで安定確認してから再加速するよう修正（`AR3_TestC` 合格化）。
+- **`tests/FTPDX.Core.Tests/CoreSafetyAndRecoveryTests.cs`**: `SafeUploadCore_MainBecomesNonNotFoundAfterStagingToOld_ProtectsAllCandidatesWithoutOverwriteOrRollback` の `RemoteFileExistence.Unknown` ケースを Auto-Recovery 3.0 仕様へ整合させ、`Standard` モードでは復旧可能な `OldStagedConfirmed` を保持し、`Strict` モードでは従来どおり `ManualReviewRequired` となる双方を検証するよう拡充（`Exists` / `DirectoryConflict` の厳格停止検証は維持）。
+- Auto-Recovery 3.0・高 DPI ポップアップレイアウト修正・ジャーナル Schema 13・保全マニフェスト Schema 3 は維持。
+
 ## [2.6.4] - 2026-12-25
 
 ### Linux / macOS デスクトップビルド修正（`MainWindow.cs` の CS1519 解消）

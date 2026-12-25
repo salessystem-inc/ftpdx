@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
@@ -2648,7 +2648,28 @@ public sealed class CoreSafetyAndRecoveryTests : IDisposable
         Assert.Equal(SafeUploadOutcome.CommitStateUnknown, ex.Outcome);
         var saved = UploadRecoveryJournal.LoadForResourceStrict(resKey);
         Assert.Single(saved);
-        Assert.Equal(UploadJournalState.ManualReviewRequired, saved[0].State);
+        if (unexpectedMainState == RemoteFileExistence.Unknown)
+        {
+            // v2.6.0 (Auto-Recovery 3.0): Standard モードでは通信確認不能(Unknown)を恒久的な ManualReviewRequired へ固定せず、
+            // 復旧可能な OldStagedConfirmed として全候補を保護しつつ自動復帰へつなげる。
+            Assert.Equal(UploadJournalState.OldStagedConfirmed, saved[0].State);
+
+            // Strict モードでは従来どおり Unknown も ManualReviewRequired として厳格保護することを併せて検証
+            UploadRecoveryJournal.RemoveStrict(saved[0].Id);
+            renameCalls = 0; rollbackCalls = 0; tempDeletes = 0;
+            var strictEx = await Assert.ThrowsAsync<NonRetryableTransferException>(() =>
+                FtpTransferEngine.ExecuteSafeUploadCoreAsync(
+                    conn, $"sess_p102_strict_{unexpectedMainState}", localSrc, "/index.php", 11, ops, null, _ => { }, CancellationToken.None,
+                    effectiveRecoveryMode: AutoRecoveryMode.Strict));
+            Assert.Equal(SafeUploadOutcome.CommitStateUnknown, strictEx.Outcome);
+            var strictSaved = UploadRecoveryJournal.LoadForResourceStrict(resKey);
+            Assert.Single(strictSaved);
+            Assert.Equal(UploadJournalState.ManualReviewRequired, strictSaved[0].State);
+        }
+        else
+        {
+            Assert.Equal(UploadJournalState.ManualReviewRequired, saved[0].State);
+        }
     }
 
     [Fact]
