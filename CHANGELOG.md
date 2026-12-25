@@ -1,3 +1,9 @@
+## [2.6.9] - 2026-12-25
+
+### テスト並列実行時のプロセス共通ジャーナル上書き競合を解消（全 5 Core テストクラスの xUnit コレクション統一）
+- **`tests/FTPDX.Core.Tests/AutoCommand2Tests.cs`・`AutoRecovery3Tests.cs`**: 既存の `CoreSafetyAndRecoveryTests` / `AutoRecovery2Tests` / `PlatformServicesTests` が `[Collection("FtpdxSequentialTests")]`（並列実行無効）に属していたのに対し、`AutoCommand2Tests` が別名 `"JournalAndSettingsIsolated"`、`AutoRecovery3Tests` が別名 `"JournalSerial"` に分かれていたため、xUnit がこれらを並列実行してプロセス共通の静的 `UploadRecoveryJournal.JournalDirectoryOverride` を互いに上書き・削除し合い、`AC2_14` や `AR3_TestA` 等で断続的なテスト失敗を引き起こしていた根本原因を特定・修正。全 5 Core テストクラスを `[Collection("FtpdxSequentialTests")]` へ統一。
+- `FTPDX.Core`・GUI・Auto-Recovery 3.0・高 DPI ポップアップレイアウト修正・ジャーナル Schema 13・保全マニフェスト Schema 3 は無変更。
+
 ## [2.6.8] - 2026-12-25
 
 ### 最終切替直前の通信応答不明 (`Unknown`) における TEMP 誤削除防止修正（Core 926 件全合格対応）

@@ -1,3 +1,9 @@
+## [2.6.9] - 2026-12-25
+
+### Fix Parallel xUnit Test Race on Static `JournalDirectoryOverride` (Unified `FtpdxSequentialTests` Collection)
+- **`tests/FTPDX.Core.Tests/AutoCommand2Tests.cs`, `AutoRecovery3Tests.cs`**: Unified `[Collection("JournalAndSettingsIsolated")]` and `[Collection("JournalSerial")]` onto `[Collection("FtpdxSequentialTests")]` (shared with `CoreSafetyAndRecoveryTests`, `AutoRecovery2Tests`, and `PlatformServicesTests`), eliminating cross-collection parallel execution that concurrently overwrote and deleted process-global `UploadRecoveryJournal.JournalDirectoryOverride` during `AC2_14` and `AR3_TestA`.
+- `FTPDX.Core`, GUI, Auto-Recovery 3.0, High-DPI popup layout fixes, Journal Schema 13, and Manifest Schema 3 remain unchanged.
+
 ## [2.6.8] - 2026-12-25
 
 ### Prevent Premature TEMP Deletion on Standard Final-Swap `Unknown` (926 Core Tests)
