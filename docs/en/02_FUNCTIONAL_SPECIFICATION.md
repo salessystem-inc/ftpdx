@@ -123,7 +123,7 @@
 6. **Important Server Protection**: Normal / Strict Confirmation / Read-Only (enforced in Core), dedicated strict upload dialog, mandatory backup option, and 9-point transfer plan guard.
 7. **Workspace Folder Association**: Multi-root local workspace and remote root boundary modes (Unrestricted / Warn / Block) with canonical symlink resolution.
 
-## Auto-Command 2.0 (v2.6.28 Command & RTT Optimization)
+## Auto-Command 2.0 (v2.6.29 Command & RTT Optimization)
 - Enabled by default (`EnableAutoCommand2` setting and UI checkbox; OFF reverts cleanly to the legacy v2.3 command path).
 - Combines Command Deduplication, Single-Flight Coalescing, Bounded LRU Smart Metadata Cache (4,096 dirs / 100,000 entries), Site Capability Registry, 1-RTT PreSwap Atomic Probes across FTP/FTPS/SFTP/WebDAV/S3, Adaptive Command Policy, and per-verb/5xx measured telemetry.
 - Mandatory safety checks (final pre-swap absence check, post-publish verification, pre-delete/pre-restore SHA-256 guards, Journal Schema 13, Manifest Schema 3) remain strictly intact. See [06_AUTO_COMMAND_2_DESIGN.md](06_AUTO_COMMAND_2_DESIGN.md).

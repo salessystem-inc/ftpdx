@@ -1,3 +1,11 @@
+## [2.6.29] - 2026-12-26
+
+### `V2627_P2_01` テスト条件の厳密化（接続直後同期復旧での 530・TLS 拒否検証／Core 949 件全合格対応）
+- **`tests/FTPDX.Core.Tests/AutoRecovery3Tests.cs`**:
+  - `V2627_P2_01_ConnectTimeAndManualBatchRecovery_SuppressBackgroundResumeOnAuth530AndSecurityRejection` において、36 件全件を低優先度 (`OldCleanupPending`) にしていたため `deferLowPriorityWhenLarge` により接続時同期復旧が接続を行わず即リターンしていたテスト条件を修正。先頭 1 件を高優先度 (`OldStagedConfirmed`)、残余 35 件を低優先度 (`OldCleanupPending`) として、接続時同期復旧が確実に 530 認証失敗を受け取りバックグラウンド復旧開始を抑止することを直接検証。
+  - `StartLoopbackExplicitFtpsServer` の TLS Fatal Alert 送出前に `ClientHello` を読取消費＋送信側シャットダウンを行い、Windows / macOS / Linux 全 3 OS で TCP RST によるアラート消失を防ぎつつサブテストごとの接続カウンタを独立化。
+- v2.6.27 の P1-01 / P2-01 / P2-02 / P2-03 本番修正・Auto-Recovery 3.0・ジャーナル Schema 13・保全マニフェスト Schema 3 は維持。
+
 ## [2.6.28] - 2026-12-26
 
 ### 回帰テストのメソッド名修正（`RunOnDemandAutoRecoveryAsync`・Core 949 件全合格対応）

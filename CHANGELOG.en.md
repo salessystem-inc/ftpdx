@@ -1,3 +1,11 @@
+## [2.6.29] - 2026-12-26
+
+### Fix `V2627_P2_01` Test Setup for Synchronous Connect-Time 530 & TLS Rejection (949 Core Tests)
+- **`tests/FTPDX.Core.Tests/AutoRecovery3Tests.cs`**:
+  - Fixed `V2627_P2_01_ConnectTimeAndManualBatchRecovery_SuppressBackgroundResumeOnAuth530AndSecurityRejection` where seeding all 36 entries as low-priority `OldCleanupPending` caused `deferLowPriorityWhenLarge` to defer all entries before opening a recovery connection; seeding entry #0 as high-priority `OldStagedConfirmed` (+ 35 deferred low-priority entries) ensures connect-time synchronous recovery connects, hits 530, and suppresses background recovery launch.
+  - Updated `StartLoopbackExplicitFtpsServer` to consume `ClientHello` before sending the TLS 1.2 `bad_certificate` fatal alert and isolated per-subtest TLS attempt counters for deterministic cross-OS behavior on Windows, macOS, and Linux.
+- All v2.6.27 P1-01 / P2-01 / P2-02 / P2-03 production fixes, Auto-Recovery 3.0, Journal Schema 13, and Manifest Schema 3 remain unchanged.
+
 ## [2.6.28] - 2026-12-26
 
 ### Fix Regression Test Method Name (`RunOnDemandAutoRecoveryAsync` — 949 Core Tests)
