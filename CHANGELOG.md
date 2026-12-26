@@ -1,3 +1,12 @@
+## [2.6.37] - 2026-12-27
+
+### WinForms ダイアログ位置クランプのハンドル未生成時漏れ解消＆実 HWND 回帰テスト強化（Core 956 件＋Windows 40 件全合格対応）
+- **`MainForm.cs`**:
+  - `ApplyResponsiveDialogBoundsCore()` において、位置クランプ（`dlg.Location` の作業領域内収容）が `else if (allowShrinkToFit)`（ハンドル生成済み分岐のみ）の内側にあったため、ハンドル未生成状態で位置変更・再クランプされた際に位置補正がスキップされる問題を修正。`allowShrinkToFit == true` の場合はハンドル生成有無にかかわらず確実に作業領域内へ位置クランプするよう改善。
+- **`tests/FTPDX.Tests/WindowsInstallerAndIntegrationTests.cs`**:
+  - `V2635_WinFormsGuiRegression_ButtonBoundsContainmentNonOverlap_LocationChangedSameDpiShrink_LongHeaderAndJaEnNarrowCheckbox` で `CreateControl()`（非表示フォームではハンドル未生成）の代わりに `_ = moveDlg.Handle` / `_ = btnDlg.Handle` で実 Win32 HWND を確実に生成し、実 HWND 上でのモニター移動縮小・位置クランプ（4 辺すべて作業領域内）と 4 ボタン非重複を直接検証。
+- v2.6.35 の Core 空白パス誤判定修正・3 OS ポップアップ／インストーラー境界改善・Auto-Recovery 3.0・ジャーナル Schema 13・保全マニフェスト Schema 3 は維持。
+
 ## [2.6.36] - 2026-12-27
 
 ### Windows GUI 回帰テストの言語切替メソッド名修正（`LocalizationManager.SetLanguage`・Core 956 件＋Windows 40 件全合格対応）

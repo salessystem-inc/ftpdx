@@ -1,3 +1,12 @@
+## [2.6.37] - 2026-12-27
+
+### Fix WinForms Dialog Position Clamping Before Handle Creation & Real-HWND Regression Test (956 Core + 40 Windows Tests)
+- **`MainForm.cs`**:
+  - Fixed `ApplyResponsiveDialogBoundsCore()` so position clamping (`dlg.Location` into `workingArea`) always runs when `allowShrinkToFit` is true, regardless of whether the Win32 handle has been created yet.
+- **`tests/FTPDX.Tests/WindowsInstallerAndIntegrationTests.cs`**:
+  - Updated `V2635_WinFormsGuiRegression_ButtonBoundsContainmentNonOverlap_LocationChangedSameDpiShrink_LongHeaderAndJaEnNarrowCheckbox` to force real Win32 HWND creation (`_ = moveDlg.Handle`, `_ = btnDlg.Handle`) instead of `CreateControl()` (which is a no-op on hidden forms), verifying full 4-edge containment on real HWNDs.
+- All v2.6.35 Core whitespace-path fixes, 3-OS popup/installer layout hardening, Auto-Recovery 3.0, Journal Schema 13, and Manifest Schema 3 remain unchanged.
+
 ## [2.6.36] - 2026-12-27
 
 ### Fix Language Switch Method Name in Windows GUI Regression Test (`LocalizationManager.SetLanguage` — 956 Core + 40 Windows Tests)

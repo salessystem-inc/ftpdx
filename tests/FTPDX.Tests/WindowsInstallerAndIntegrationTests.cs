@@ -1183,7 +1183,9 @@ public sealed class WindowsInstallerAndIntegrationTests : IDisposable
             desiredClientW96: 920, desiredClientH96: 620,
             minClientW96: 540, minClientH96: 380,
             onReclamped: () => reclampCount++);
-        moveDlg.CreateControl();
+        // Access Handle to guarantee real Win32 HWND creation even while Visible == false
+        _ = moveDlg.Handle;
+        Assert.True(moveDlg.IsHandleCreated);
 
         moveDlg.Location = new System.Drawing.Point(120, 120);
         moveDlg.Location = new System.Drawing.Point(200, 160);
@@ -1195,7 +1197,10 @@ public sealed class WindowsInstallerAndIntegrationTests : IDisposable
         Assert.Equal(1, reclampCount);
         Assert.True(moveDlg.Width <= activeWa.Width, $"Shrunk Width {moveDlg.Width} must be <= {activeWa.Width}");
         Assert.True(moveDlg.Height <= activeWa.Height, $"Shrunk Height {moveDlg.Height} must be <= {activeWa.Height}");
-        Assert.True(moveDlg.Right <= activeWa.Right && moveDlg.Bottom <= activeWa.Bottom);
+        Assert.True(
+            moveDlg.Left >= activeWa.Left && moveDlg.Top >= activeWa.Top &&
+            moveDlg.Right <= activeWa.Right && moveDlg.Bottom <= activeWa.Bottom,
+            $"Dialog Bounds {moveDlg.Bounds} must fit inside activeWa {activeWa} (HandleCreated={moveDlg.IsHandleCreated})");
 
         moveDlg.Location = new System.Drawing.Point(2565, 5);
         Assert.Equal(1, reclampCount);
@@ -1269,7 +1274,7 @@ public sealed class WindowsInstallerAndIntegrationTests : IDisposable
 
         btnDlg.Controls.Add(bodyScroll);
         btnDlg.Controls.Add(footer);
-        btnDlg.CreateControl();
+        _ = btnDlg.Handle;
         MainForm.ClampFooterButtonsToPanelWidth(footer, 96f);
         btnDlg.PerformLayout();
         footer.PerformLayout();
