@@ -1,3 +1,9 @@
+## [2.6.21] - 2026-12-26
+
+### Test Build Fix (`FtpTransferEngine.JobLifecycleState` Qualification in `AutoRecovery3Tests.cs`)
+- **`tests/FTPDX.Core.Tests/AutoRecovery3Tests.cs`**: Qualified nested enum `JobLifecycleState` as `FtpTransferEngine.JobLifecycleState` on lines 2595 and 2620, resolving `CS0246` / `CS0103` / `CS1503`.
+- `FTPDX.Core`, all 3 v2.6.20 review fixes, Journal Schema 13, and Manifest Schema 3 remain unchanged.
+
 ## [2.6.20] - 2026-12-26
 
 ### Auto-Recovery 3.0 Boundary Integrity Completion — All 3 v2.6.19 Review Findings (1 P1 + 2 P2) Resolved (Journal Schema 13 & Manifest Schema 3 Preserved)

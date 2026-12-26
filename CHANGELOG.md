@@ -1,3 +1,9 @@
+## [2.6.21] - 2026-12-26
+
+### テストビルド修正（`AutoRecovery3Tests.cs` の `JobLifecycleState` 型修飾修正）
+- **`tests/FTPDX.Core.Tests/AutoRecovery3Tests.cs`**: L2595・L2620 でネスト列挙型 `JobLifecycleState` を未修飾で参照していた箇所を `FtpTransferEngine.JobLifecycleState` へ修正し、`CS0246` / `CS0103` / `CS1503` を解消。
+- `FTPDX.Core` は v2.6.20 時点でエラー 0・警告 0。v2.6.20 の全 3 件レビュー修正（P1×1・P2×2）・ジャーナル Schema 13・保全マニフェスト Schema 3 は無変更。
+
 ## [2.6.20] - 2026-12-26
 
 ### Auto-Recovery 3.0 境界整合完成 ― v2.6.19 徹底レビュー全 3 件（P1×1・P2×2）修正（Schema 13 / マニフェスト Schema 3 維持）
