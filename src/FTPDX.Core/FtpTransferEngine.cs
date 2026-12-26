@@ -6935,23 +6935,11 @@ public class FtpTransferEngine : IAsyncDisposable
         }
         for (Exception? cur = ex; cur != null; cur = cur.InnerException)
         {
-            if (cur is AuthenticationException) return true;
             if (cur is Renci.SshNet.Common.SshAuthenticationException) return true;
-            string m = (cur.Message ?? "").Trim();
-            if (m.Length > 0 &&
-                (m.Contains("host key", StringComparison.OrdinalIgnoreCase) ||
-                 m.Contains("ホスト鍵", StringComparison.Ordinal) ||
-                 m.Contains("fingerprint", StringComparison.OrdinalIgnoreCase) ||
-                 m.Contains("certificate", StringComparison.OrdinalIgnoreCase) ||
-                 m.Contains("証明書", StringComparison.Ordinal) ||
-                 m.Contains("平文 FTP", StringComparison.OrdinalIgnoreCase) ||
-                 m.Contains("平文ダウングレード", StringComparison.Ordinal) ||
-                 m.Contains("plaintext downgrade", StringComparison.OrdinalIgnoreCase)))
-            {
-                return true;
-            }
         }
-        return false;
+        return TransferConcurrencyPolicy.IsStructuredOrTransportSecurityRejection(
+            ex,
+            includeNonRetryableTransferException: false);
     }
 
     /// <summary>
@@ -7527,7 +7515,7 @@ public class FtpTransferEngine : IAsyncDisposable
                 await initialClient.Connect(ct);
                 if (requireEncrypted && initialClient.Config.EncryptionMode == FtpEncryptionMode.None)
                 {
-                    throw new IOException("TLS/FTPS セッションからの平文ダウングレードをブロックしました。");
+                    throw new RemoteSecurityRejectionException(RemoteSecurityRejectionKind.PlaintextDowngradeBlocked, "TLS/FTPS セッションからの平文ダウングレードをブロックしました。");
                 }
                 return (initialClient, cachedProfile);
             }
@@ -7549,7 +7537,7 @@ public class FtpTransferEngine : IAsyncDisposable
             await initialClient.Connect(ct);
             if (initialClient.Config.EncryptionMode == FtpEncryptionMode.None)
             {
-                throw new IOException("TLS/FTPS セッションからの平文ダウングレードをブロックしました。");
+                throw new RemoteSecurityRejectionException(RemoteSecurityRejectionKind.PlaintextDowngradeBlocked, "TLS/FTPS セッションからの平文ダウングレードをブロックしました。");
             }
             return (initialClient, null);
         }

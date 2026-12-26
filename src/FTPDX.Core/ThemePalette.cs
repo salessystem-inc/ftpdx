@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 
 namespace FTPDX;
 
@@ -71,5 +71,135 @@ public sealed record ThemePalette(
         if (bytes < 1024L * 1024) return $"{bytes / 1024.0:0.0} KB";
         if (bytes < 1024L * 1024 * 1024) return $"{bytes / (1024.0 * 1024):0.00} MB";
         return $"{bytes / (1024.0 * 1024 * 1024):0.00} GB";
+    }
+}
+
+/// <summary>
+/// v2.6.32 (P2-03): 画面の作業領域 (WorkingArea)・拡大率・ウィンドウ枠を考慮して算出された
+/// 安全なダイアログ初期サイズ・最小サイズ・最大サイズ。
+/// </summary>
+public readonly record struct DialogLayoutBounds(
+    double Width,
+    double Height,
+    double MinWidth,
+    double MinHeight,
+    double MaxWidth,
+    double MaxHeight);
+
+/// <summary>
+/// v2.6.32 (P2-03 / P2-06): Windows (WinForms) と macOS / Linux (Avalonia) および
+/// Windows インストーラー間で共通使用する、画面有効領域クランプ計算ポリシー。
+/// ・どの解像度・DPI 拡大率 (100%〜250%+) でも Width/Height/MinWidth/MinHeight/MaxWidth/MaxHeight が
+///   必ず作業領域内に収まり、Min <= Initial <= Max <= WorkArea の不変条件を保証する。
+/// </summary>
+public static class DialogLayoutPolicy
+{
+    public static DialogLayoutBounds ComputeClampedDialogBounds(
+        double desiredWidth,
+        double desiredHeight,
+        double desiredMinWidth,
+        double desiredMinHeight,
+        double workAreaWidth,
+        double workAreaHeight,
+        double marginWidth = 32.0,
+        double marginHeight = 32.0,
+        double absoluteMinWidth = 280.0,
+        double absoluteMinHeight = 160.0)
+    {
+        double safeWorkW = workAreaWidth > 0 ? workAreaWidth : 1280.0;
+        double safeWorkH = workAreaHeight > 0 ? workAreaHeight : 720.0;
+
+        double maxW = Math.Max(180.0, safeWorkW - Math.Max(0.0, marginWidth));
+        double maxH = Math.Max(140.0, safeWorkH - Math.Max(0.0, marginHeight));
+        maxW = Math.Min(maxW, safeWorkW);
+        maxH = Math.Min(maxH, safeWorkH);
+
+        double floorW = Math.Min(Math.Max(180.0, absoluteMinWidth), maxW);
+        double floorH = Math.Min(Math.Max(140.0, absoluteMinHeight), maxH);
+
+        double clampedW = Math.Clamp(desiredWidth > 0 ? desiredWidth : floorW, floorW, maxW);
+        double clampedH = Math.Clamp(desiredHeight > 0 ? desiredHeight : floorH, floorH, maxH);
+
+        double reqMinW = desiredMinWidth > 0 ? desiredMinWidth : Math.Min(desiredWidth, floorW);
+        double reqMinH = desiredMinHeight > 0 ? desiredMinHeight : Math.Min(desiredHeight, floorH);
+
+        double minW = Math.Clamp(reqMinW, floorW, clampedW);
+        double minH = Math.Clamp(reqMinH, floorH, clampedH);
+
+        return new DialogLayoutBounds(
+            Width: Math.Round(clampedW),
+            Height: Math.Round(clampedH),
+            MinWidth: Math.Round(minW),
+            MinHeight: Math.Round(minH),
+            MaxWidth: Math.Round(maxW),
+            MaxHeight: Math.Round(maxH));
+    }
+
+    /// <summary>
+    /// Avalonia 向け: 物理ピクセルの作業領域とスクリーン拡大率 (Scaling) から論理 DIP 座標の安全な境界を算出する。
+    /// </summary>
+    public static DialogLayoutBounds ComputeAvaloniaLogicalBounds(
+        double desiredLogicalWidth,
+        double desiredLogicalHeight,
+        double desiredMinLogicalWidth,
+        double desiredMinLogicalHeight,
+        int physicalWorkAreaWidth,
+        int physicalWorkAreaHeight,
+        double scaling,
+        double marginLogicalWidth = 28.0,
+        double marginLogicalHeight = 44.0)
+    {
+        double effScale = scaling > 0.1 ? scaling : 1.0;
+        double logicalWorkW = physicalWorkAreaWidth / effScale;
+        double logicalWorkH = physicalWorkAreaHeight / effScale;
+        return ComputeClampedDialogBounds(
+            desiredLogicalWidth,
+            desiredLogicalHeight,
+            desiredMinLogicalWidth,
+            desiredMinLogicalHeight,
+            logicalWorkW,
+            logicalWorkH,
+            marginWidth: marginLogicalWidth,
+            marginHeight: marginLogicalHeight);
+    }
+
+    /// <summary>
+    /// WinForms 向け: 現在のモニター作業領域 (px) と非クライアント枠 (タイトルバー・境界線) を差し引いて
+    /// クライアント領域の初期サイズ・最小サイズ・最大サイズを算出する。
+    /// </summary>
+    public static (int ClientWidth, int ClientHeight, int MinOuterWidth, int MinOuterHeight, int MaxOuterWidth, int MaxOuterHeight)
+        ComputeWinFormsClampedBounds(
+            int desiredClientWidth,
+            int desiredClientHeight,
+            int desiredMinClientWidth,
+            int desiredMinClientHeight,
+            int workAreaWidth,
+            int workAreaHeight,
+            int nonClientWidth = 16,
+            int nonClientHeight = 39,
+            int marginPx = 24)
+    {
+        int ncW = Math.Max(0, nonClientWidth);
+        int ncH = Math.Max(0, nonClientHeight);
+        var outer = ComputeClampedDialogBounds(
+            desiredClientWidth + ncW,
+            desiredClientHeight + ncH,
+            desiredMinClientWidth + ncW,
+            desiredMinClientHeight + ncH,
+            workAreaWidth,
+            workAreaHeight,
+            marginWidth: marginPx,
+            marginHeight: marginPx,
+            absoluteMinWidth: 260 + ncW,
+            absoluteMinHeight: 150 + ncH);
+
+        int maxOuterW = Math.Max(180, (int)outer.MaxWidth);
+        int maxOuterH = Math.Max(140, (int)outer.MaxHeight);
+        int minOuterW = Math.Clamp((int)outer.MinWidth, 180, maxOuterW);
+        int minOuterH = Math.Clamp((int)outer.MinHeight, 140, maxOuterH);
+        int clientW = Math.Max(160, Math.Clamp((int)outer.Width, minOuterW, maxOuterW) - ncW);
+        int clientH = Math.Max(100, Math.Clamp((int)outer.Height, minOuterH, maxOuterH) - ncH);
+
+        return (clientW, clientH, minOuterW, minOuterH, maxOuterW, maxOuterH);
     }
 }

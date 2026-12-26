@@ -15,7 +15,7 @@ namespace FTPDX;
 
 public class MainForm : Form
 {
-    private const string AppVersion = "v2.6.31";
+    private const string AppVersion = "v2.6.32";
 
     private readonly FtpTransferEngine _engine = new();
     private CancellationTokenSource? _transferCts;
@@ -561,10 +561,97 @@ public class MainForm : Form
             FlowDirection = FlowDirection.RightToLeft,
             AutoSize = true,
             AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            WrapContents = false,
+            WrapContents = true,
             Padding = padding ?? new Padding(0, ScaleDpi(10), 0, ScaleDpi(2)),
             BackColor = backColor ?? _theme.BgWindow
         };
+
+    /// <summary>
+    /// v2.6.32 (P2-03): 全 WinForms ポップアップを現在モニターの作業領域・DPI・ウィンドウ枠内へ安全クランプし、
+    /// 小画面や高 DPI モニターへの移動時にも縮小・再中央配置で画面外見切れを防止する共通ヘルパー。
+    /// </summary>
+    internal static void ApplyResponsiveDialogBoundsCore(
+        Form dlg,
+        Rectangle workingArea,
+        int desiredClientW,
+        int desiredClientH,
+        int minClientW,
+        int minClientH,
+        int marginPx = 24,
+        bool allowShrinkToFit = true)
+    {
+        int ncW = dlg.IsHandleCreated ? Math.Max(0, dlg.Width - dlg.ClientSize.Width) : 16;
+        int ncH = dlg.IsHandleCreated ? Math.Max(0, dlg.Height - dlg.ClientSize.Height) : 39;
+        var b = DialogLayoutPolicy.ComputeWinFormsClampedBounds(
+            desiredClientW, desiredClientH, minClientW, minClientH,
+            workingArea.Width, workingArea.Height,
+            nonClientWidth: ncW, nonClientHeight: ncH, marginPx: marginPx);
+
+        dlg.MaximumSize = new Size(b.MaxOuterWidth, b.MaxOuterHeight);
+        dlg.MinimumSize = new Size(b.MinOuterWidth, b.MinOuterHeight);
+        if (!dlg.IsHandleCreated)
+        {
+            dlg.ClientSize = new Size(b.ClientWidth, b.ClientHeight);
+        }
+        else if (allowShrinkToFit)
+        {
+            int nextW = Math.Clamp(dlg.ClientSize.Width, Math.Max(160, b.MinOuterWidth - ncW), Math.Max(160, b.MaxOuterWidth - ncW));
+            int nextH = Math.Clamp(dlg.ClientSize.Height, Math.Max(100, b.MinOuterHeight - ncH), Math.Max(100, b.MaxOuterHeight - ncH));
+            if (nextW != dlg.ClientSize.Width || nextH != dlg.ClientSize.Height)
+            {
+                dlg.ClientSize = new Size(nextW, nextH);
+            }
+            if (dlg.Right > workingArea.Right || dlg.Bottom > workingArea.Bottom || dlg.Left < workingArea.Left || dlg.Top < workingArea.Top)
+            {
+                int x = Math.Clamp(dlg.Left, workingArea.Left, Math.Max(workingArea.Left, workingArea.Right - dlg.Width));
+                int y = Math.Clamp(dlg.Top, workingArea.Top, Math.Max(workingArea.Top, workingArea.Bottom - dlg.Height));
+                dlg.Location = new Point(x, y);
+            }
+        }
+    }
+
+    private void ApplyResponsiveDialogBounds(Form dlg, int desiredClientW96, int desiredClientH96, int minClientW96, int minClientH96)
+    {
+        int ScaleFor(Form f, int px96) => (int)Math.Ceiling(px96 * Math.Max(1.0f, f.DeviceDpi / 96.0f));
+        var initWa = (Screen.FromControl(this) ?? Screen.PrimaryScreen)?.WorkingArea ?? new Rectangle(0, 0, 1280, 720);
+        ApplyResponsiveDialogBoundsCore(
+            dlg, initWa,
+            ScaleDpi(desiredClientW96), ScaleDpi(desiredClientH96),
+            ScaleDpi(minClientW96), ScaleDpi(minClientH96),
+            marginPx: ScaleDpi(24), allowShrinkToFit: false);
+
+        void Reclamp()
+        {
+            if (dlg.IsDisposed) return;
+            var curWa = (Screen.FromControl(dlg) ?? Screen.PrimaryScreen)?.WorkingArea ?? initWa;
+            ApplyResponsiveDialogBoundsCore(
+                dlg, curWa,
+                ScaleFor(dlg, desiredClientW96), ScaleFor(dlg, desiredClientH96),
+                ScaleFor(dlg, minClientW96), ScaleFor(dlg, minClientH96),
+                marginPx: ScaleFor(dlg, 24), allowShrinkToFit: true);
+        }
+        dlg.Shown += (_, _) => Reclamp();
+        dlg.DpiChanged += (_, _) => Reclamp();
+    }
+
+    private void AttachDialogWrapTracking(Form dlg, Control bodyHost, params Control[] wrapTargets)
+    {
+        void Sync()
+        {
+            if (dlg.IsDisposed) return;
+            int hostW = bodyHost.ClientSize.Width > 0 ? bodyHost.ClientSize.Width : Math.Max(ScaleDpi(240), dlg.ClientSize.Width - dlg.Padding.Horizontal);
+            int maxW = Math.Max(ScaleDpi(200), hostW - ScaleDpi(26));
+            foreach (var c in wrapTargets)
+            {
+                if (!c.IsDisposed) c.MaximumSize = new Size(maxW, 0);
+            }
+        }
+        dlg.Shown += (_, _) => Sync();
+        dlg.SizeChanged += (_, _) => Sync();
+        dlg.DpiChanged += (_, _) => Sync();
+        bodyHost.SizeChanged += (_, _) => Sync();
+        Sync();
+    }
 
     private Label CreateLabel(string text, Padding? margin = null)
     {
@@ -2175,6 +2262,7 @@ public class MainForm : Form
             Font = Font
         };
 
+        ApplyResponsiveDialogBounds(dlg, 760, 420, 460, 300);
         var lblDesc = new Label
         {
             Dock = DockStyle.Top,
@@ -2359,29 +2447,29 @@ public class MainForm : Form
         {
             Text = T("remote_archive.dlg_title"),
             AutoScaleMode = AutoScaleMode.Dpi,
-            AutoSize = true,
-            AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            MinimumSize = new Size(600, 0),
             StartPosition = FormStartPosition.CenterParent,
-            FormBorderStyle = FormBorderStyle.FixedDialog,
+            FormBorderStyle = FormBorderStyle.Sizable,
             MaximizeBox = false,
             MinimizeBox = false,
             BackColor = _theme.BgWindow,
             ForeColor = _theme.TextPrimary,
-            Font = Font
+            Font = Font,
+            Padding = new Padding(ScaleDpi(14))
         };
+        if (_appIcon != null) dlg.Icon = _appIcon;
+        ApplyResponsiveDialogBounds(dlg, 620, 440, 420, 300);
 
+        var bodyScroll = new Panel { Dock = DockStyle.Fill, AutoScroll = true, BackColor = _theme.BgWindow };
         var root = new TableLayoutPanel
         {
-            Dock = DockStyle.Fill,
+            Dock = DockStyle.Top,
             AutoSize = true,
             AutoSizeMode = AutoSizeMode.GrowAndShrink,
             ColumnCount = 1,
-            RowCount = 6,
-            Padding = new Padding(14)
+            RowCount = 5
         };
         root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        for (int i = 0; i < 6; i++) root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        for (int i = 0; i < 5; i++) root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
         var lblDesc = new Label
         {
@@ -2489,15 +2577,9 @@ public class MainForm : Form
             Margin = new Padding(0, 0, 0, 10)
         };
 
-        var btnPanel = new FlowLayoutPanel
-        {
-            Dock = DockStyle.Fill,
-            FlowDirection = FlowDirection.RightToLeft,
-            AutoSize = true,
-            Margin = new Padding(0, 4, 0, 0)
-        };
-        var btnCancel = CreateButton(T("common.cancel"), padH: 14);
-        var btnOk = CreateButton(T("common.ok"), bold: true, padH: 14);
+        var btnPanel = CreateDialogButtonPanel(new Padding(0, ScaleDpi(10), 0, ScaleDpi(2)), _theme.BgWindow);
+        var btnCancel = CreateDialogButton(T("common.cancel"), padH: 14);
+        var btnOk = CreateDialogButton(T("common.ok"), bold: true, padH: 14);
         btnCancel.DialogResult = DialogResult.Cancel;
         btnOk.DialogResult = DialogResult.OK;
         ThemeManager.StyleButton(btnCancel, _theme);
@@ -2577,9 +2659,11 @@ public class MainForm : Form
         root.Controls.Add(trashRow, 0, 2);
         root.Controls.Add(previewPanel, 0, 3);
         root.Controls.Add(lblTip, 0, 4);
-        root.Controls.Add(btnPanel, 0, 5);
+        bodyScroll.Controls.Add(root);
 
-        dlg.Controls.Add(root);
+        dlg.Controls.Add(bodyScroll);
+        dlg.Controls.Add(btnPanel);
+        AttachDialogWrapTracking(dlg, bodyScroll, lblDesc, rbOff, rbRename, rbTrash, lblPreview, lblTip);
         dlg.AcceptButton = btnOk;
         dlg.CancelButton = btnCancel;
 
@@ -3846,6 +3930,7 @@ public class MainForm : Form
             Font = Font
         };
         if (_appIcon != null) dlg.Icon = _appIcon;
+        ApplyResponsiveDialogBounds(dlg, width, height, 400, 260);
 
         var root = new TableLayoutPanel
         {
@@ -4963,6 +5048,7 @@ public class MainForm : Form
                 Font = Font
             };
             if (_appIcon != null) dlg.Icon = _appIcon;
+            ApplyResponsiveDialogBounds(dlg, 760, 460, 440, 300);
 
             var lblHeader = new Label
             {
@@ -5111,6 +5197,7 @@ public class MainForm : Form
             Padding = new Padding(ScaleDpi(14))
         };
         if (_appIcon != null) dlg.Icon = _appIcon;
+        ApplyResponsiveDialogBounds(dlg, useScrollableDialog ? 740 : 620, useScrollableDialog ? 500 : 440, 420, 300);
 
         var lblHeadline = new Label
         {
@@ -5235,6 +5322,7 @@ public class MainForm : Form
             Padding = new Padding(ScaleDpi(14))
         };
         if (_appIcon != null) dlg.Icon = _appIcon;
+        ApplyResponsiveDialogBounds(dlg, 620, 380, 420, 280);
 
         var contentLayout = new TableLayoutPanel
         {
@@ -5387,10 +5475,8 @@ public class MainForm : Form
         {
             Text = T("zip.progress_title"),
             AutoScaleMode = AutoScaleMode.Dpi,
-            ClientSize = new Size(ScaleDpi(520), ScaleDpi(185)),
-            MinimumSize = new Size(ScaleDpi(440), ScaleDpi(170)),
             StartPosition = FormStartPosition.CenterParent,
-            FormBorderStyle = FormBorderStyle.FixedDialog,
+            FormBorderStyle = FormBorderStyle.Sizable,
             MaximizeBox = false,
             MinimizeBox = false,
             ControlBox = false,
@@ -5400,23 +5486,42 @@ public class MainForm : Form
             Padding = new Padding(ScaleDpi(14))
         };
         if (_appIcon != null) progDlg.Icon = _appIcon;
+        ApplyResponsiveDialogBounds(progDlg, 540, 240, 380, 210);
         var lblProg = new Label
         {
             Dock = DockStyle.Top,
             AutoSize = true,
-            MaximumSize = new Size(Math.Max(ScaleDpi(260), progDlg.ClientSize.Width - progDlg.Padding.Horizontal - ScaleDpi(4)), 0),
+            Font = new Font(Font, FontStyle.Bold),
             Text = T("zip.progress_preparing"),
-            Padding = new Padding(0, 0, 0, ScaleDpi(10))
+            Padding = new Padding(0, 0, 0, ScaleDpi(8))
         };
-        var barProg = new ProgressBar { Dock = DockStyle.Top, Height = ScaleDpi(22), Style = ProgressBarStyle.Marquee, MarqueeAnimationSpeed = 30 };
-        var progBtnPanel = CreateDialogButtonPanel(new Padding(0, ScaleDpi(10), 0, ScaleDpi(2)), _theme.BgWindow);
+        // v2.6.32 (P2-06): 長いファイル名を独立した折り返し・選択コピー・スクロール領域へ分離し、
+        // プログレスバーとキャンセルボタンを下部に常時固定する。
+        var txtProgEntry = new TextBox
+        {
+            Dock = DockStyle.Fill,
+            Multiline = true,
+            ReadOnly = true,
+            WordWrap = true,
+            ScrollBars = ScrollBars.Vertical,
+            BorderStyle = BorderStyle.FixedSingle,
+            BackColor = _theme.BgSubPanel,
+            ForeColor = _theme.TextSecondary,
+            Text = Path.GetFileName(zipPath)
+        };
+        var barHost = new Panel { Dock = DockStyle.Bottom, Height = ScaleDpi(32), Padding = new Padding(0, ScaleDpi(8), 0, ScaleDpi(2)), BackColor = _theme.BgWindow };
+        var barProg = new ProgressBar { Dock = DockStyle.Fill, Style = ProgressBarStyle.Marquee, MarqueeAnimationSpeed = 30 };
+        barHost.Controls.Add(barProg);
+        var progBtnPanel = CreateDialogButtonPanel(new Padding(0, ScaleDpi(8), 0, ScaleDpi(2)), _theme.BgWindow);
         var btnProgCancel = CreateDialogButton(T("common.cancel"), padH: 16);
         ThemeManager.StyleButton(btnProgCancel, _theme, _theme.AccentDanger);
         btnProgCancel.Click += (_, _) => { btnProgCancel.Enabled = false; zipCts.Cancel(); };
         progBtnPanel.Controls.Add(btnProgCancel);
-        progDlg.Controls.Add(progBtnPanel);
-        progDlg.Controls.Add(barProg);
+        progDlg.Controls.Add(txtProgEntry);
         progDlg.Controls.Add(lblProg);
+        progDlg.Controls.Add(barHost);
+        progDlg.Controls.Add(progBtnPanel);
+        AttachDialogWrapTracking(progDlg, progDlg, lblProg);
 
         var progress = new Progress<LocalZipExtractProgress>(p =>
         {
@@ -5427,7 +5532,8 @@ public class MainForm : Form
                 barProg.Maximum = Math.Max(1, p.TotalFiles);
                 barProg.Value = Math.Clamp(p.ProcessedFiles, 0, barProg.Maximum);
             }
-            lblProg.Text = T("zip.progress_status", p.ProcessedFiles, p.TotalFiles, FormatBytes(p.ExtractedBytes), FormatBytes(p.TotalDeclaredBytes), Path.GetFileName(p.CurrentEntryName));
+            lblProg.Text = T("zip.progress_status", p.ProcessedFiles, p.TotalFiles, FormatBytes(p.ExtractedBytes), FormatBytes(p.TotalDeclaredBytes), "").TrimEnd(' ', '-', '—', ':');
+            txtProgEntry.Text = string.IsNullOrWhiteSpace(p.CurrentEntryName) ? "" : p.CurrentEntryName;
         });
 
         Task<LocalZipExtractResult>? extractTask = null;
@@ -5669,31 +5775,31 @@ public class MainForm : Form
         {
             Text = T("overwrite.title"),
             AutoScaleMode = AutoScaleMode.Dpi,
-            AutoSize = true,
-            AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            MinimumSize = new Size(560, 0),
-            FormBorderStyle = FormBorderStyle.FixedDialog,
+            FormBorderStyle = FormBorderStyle.Sizable,
             StartPosition = FormStartPosition.CenterParent,
             MaximizeBox = false,
             MinimizeBox = false,
             BackColor = _theme.BgPanel,
             ForeColor = _theme.TextPrimary,
             Font = Font,
-            Padding = new Padding(14)
+            Padding = new Padding(ScaleDpi(14))
         };
+        if (_appIcon != null) form.Icon = _appIcon;
+        ApplyResponsiveDialogBounds(form, 620, 380, 400, 260);
 
         using var boldFont = new Font(Font, FontStyle.Bold);
 
+        var bodyScroll = new Panel { Dock = DockStyle.Fill, AutoScroll = true, BackColor = _theme.BgPanel };
         var root = new TableLayoutPanel
         {
-            Dock = DockStyle.Fill,
+            Dock = DockStyle.Top,
             AutoSize = true,
             AutoSizeMode = AutoSizeMode.GrowAndShrink,
             ColumnCount = 1,
-            RowCount = 5
+            RowCount = 4
         };
         root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        for (int r = 0; r < 5; r++) root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        for (int r = 0; r < 4; r++) root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
         var lblHeader = new Label
         {
@@ -5791,16 +5897,9 @@ public class MainForm : Form
 
         UploadOverwriteDecision decision = UploadOverwriteDecision.CancelTransfer;
 
-        var btnPanel = new FlowLayoutPanel
-        {
-            Dock = DockStyle.Fill,
-            AutoSize = true,
-            AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            FlowDirection = FlowDirection.RightToLeft,
-            Margin = Padding.Empty
-        };
+        var btnPanel = CreateDialogButtonPanel(new Padding(0, ScaleDpi(10), 0, ScaleDpi(2)), _theme.BgPanel);
 
-        var btnCancel = CreateButton(T("overwrite.btn_cancel"), padH: 12);
+        var btnCancel = CreateDialogButton(T("overwrite.btn_cancel"), padH: 12);
         btnCancel.Click += (_, _) =>
         {
             decision = UploadOverwriteDecision.CancelTransfer;
@@ -5808,7 +5907,7 @@ public class MainForm : Form
             form.Close();
         };
 
-        var btnSkipAll = CreateButton(T("overwrite.btn_skip_all"), padH: 12);
+        var btnSkipAll = CreateDialogButton(T("overwrite.btn_skip_all"), padH: 12);
         btnSkipAll.Click += (_, _) =>
         {
             decision = UploadOverwriteDecision.SkipAll;
@@ -5816,7 +5915,7 @@ public class MainForm : Form
             form.Close();
         };
 
-        var btnSkip = CreateButton(T("overwrite.btn_skip"), padH: 12);
+        var btnSkip = CreateDialogButton(T("overwrite.btn_skip"), padH: 12);
         btnSkip.Click += (_, _) =>
         {
             decision = UploadOverwriteDecision.SkipOnce;
@@ -5824,7 +5923,7 @@ public class MainForm : Form
             form.Close();
         };
 
-        var btnOverwrite = CreateButton(T("overwrite.btn_overwrite"), bold: true, padH: 14);
+        var btnOverwrite = CreateDialogButton(T("overwrite.btn_overwrite"), bold: true, padH: 14);
         btnOverwrite.Click += (_, _) =>
         {
             decision = chkAlways.Checked
@@ -5848,9 +5947,13 @@ public class MainForm : Form
         root.Controls.Add(detailBox, 0, 1);
         root.Controls.Add(chkAlways, 0, 2);
         root.Controls.Add(lblHint, 0, 3);
-        root.Controls.Add(btnPanel, 0, 4);
+        bodyScroll.Controls.Add(root);
 
-        form.Controls.Add(root);
+        form.Controls.Add(bodyScroll);
+        form.Controls.Add(btnPanel);
+        var ovWrapTargets = new List<Control> { lblHeader, chkAlways, lblHint };
+        foreach (Control dc in detailBox.Controls) ovWrapTargets.Add(dc);
+        AttachDialogWrapTracking(form, bodyScroll, ovWrapTargets.ToArray());
         form.CancelButton = btnCancel;
         form.ShowDialog(this);
         return decision;
@@ -5967,14 +6070,15 @@ public class MainForm : Form
         {
             Text = preview.IsUpload ? T("preview.title_upload") : T("preview.title_download"),
             AutoScaleMode = AutoScaleMode.Dpi,
-            Size = new Size(900, 580),
-            MinimumSize = new Size(760, 480),
+            FormBorderStyle = FormBorderStyle.Sizable,
             StartPosition = FormStartPosition.CenterParent,
             BackColor = _theme.BgPanel,
             ForeColor = _theme.TextPrimary,
             Font = Font,
-            Padding = new Padding(12)
+            Padding = new Padding(ScaleDpi(12))
         };
+        if (_appIcon != null) form.Icon = _appIcon;
+        ApplyResponsiveDialogBounds(form, 900, 580, 520, 360);
 
         string filterLine = string.IsNullOrEmpty(preview.FilterSummary)
             ? ""
@@ -6340,7 +6444,7 @@ public class MainForm : Form
                 planGuard: planGuard,
                 enableAutoTurbo: _chkAutoTurbo.Checked);
 
-            // v2.6.31 (P1-02 / P2-01 / P2-02): ホワイトリスト判定＋ジャーナル整合チェックを通過した一時障害のみ 1 回自動リトライ。
+            // v2.6.32 (P1-02 / P2-01 / P2-02): ホワイトリスト判定＋ジャーナル整合チェックを通過した一時障害のみ 1 回自動リトライ。
             // 待機中・再試行中のキャンセル／例外でも初回転送結果と未解決項目を確実に保持して GUI へ反映する。
             var (autoRetryable, preservedNonRetryable) = FtpTransferEngine.PartitionSafeOneTimeAutoRetryUploadFailures(res, _engine.ActiveResourceKey);
             if (autoRetryable.Count > 0 && !_transferCts.IsCancellationRequested)
@@ -6350,7 +6454,7 @@ public class MainForm : Form
                 try
                 {
                     await Task.Delay(1500, _transferCts.Token);
-                    // v2.6.31 (P1-01): 1.5秒待機完了直後・再実行直前に送信元同一性(サイズ/日時/SHA-256)とジャーナルを再検証
+                    // v2.6.32 (P1-01): 1.5秒待機完了直後・再実行直前に送信元同一性(サイズ/日時/SHA-256)とジャーナルを再検証
                     var (verifiedRetryable, rejectedBeforeRetry) = FtpTransferEngine.ReverifyAutoRetryCandidatesBeforeExecution(autoRetryable, _engine.ActiveResourceKey);
                     if (rejectedBeforeRetry.Count > 0)
                     {
@@ -6456,7 +6560,7 @@ public class MainForm : Form
         UploadTransferPlanGuard? retryPlanGuard = null;
         if (hasUpload)
         {
-            // v2.6.31 (P2-01): 自動リトライで送信元変更により停止した項目等を手動再試行する場合、
+            // v2.6.32 (P2-01): 自動リトライで送信元変更により停止した項目等を手動再試行する場合、
             // 古い ExpectedSourceIdentity を自動解除せず、利用者の明示確認・承認後にのみ最新内容へ更新する。
             var changedSourceNotices = FtpTransferEngine.DetectChangedUploadSourcesForManualRetry(retrySnapshot);
             if (changedSourceNotices.Count > 0)
@@ -6802,24 +6906,26 @@ public class MainForm : Form
         {
             Text = $"{T("recovery.title")} - {_engine.ActiveConnectionDisplay}",
             AutoScaleMode = AutoScaleMode.Dpi,
-            Size = new Size(920, 620),
-            MinimumSize = new Size(760, 500),
+            FormBorderStyle = FormBorderStyle.Sizable,
             StartPosition = FormStartPosition.CenterParent,
             BackColor = _theme.BgPanel,
             ForeColor = _theme.TextPrimary,
             Font = Font,
-            Padding = new Padding(12)
+            Padding = new Padding(ScaleDpi(12))
         };
+        if (_appIcon != null) form.Icon = _appIcon;
+        ApplyResponsiveDialogBounds(form, 920, 620, 540, 380);
 
         var lblDesc = new Label
         {
             Text = _engine.IsReadOnlySession ? (T("recovery.readonly_banner") + Environment.NewLine + T("recovery.simple_desc")) : T("recovery.simple_desc"),
             Dock = DockStyle.Top,
             AutoSize = true,
-            MaximumSize = new Size(880, 0),
+            MaximumSize = new Size(Math.Max(ScaleDpi(320), form.ClientSize.Width - form.Padding.Horizontal - ScaleDpi(8)), 0),
             ForeColor = _theme.TextSecondary,
             Padding = new Padding(0, 0, 0, 8)
         };
+        form.SizeChanged += (_, _) => lblDesc.MaximumSize = new Size(Math.Max(ScaleDpi(240), form.ClientSize.Width - form.Padding.Horizontal - ScaleDpi(8)), 0);
 
         var lv = new BufferedListView
         {
@@ -6895,7 +7001,7 @@ public class MainForm : Form
         var btnClose = CreateButton(T("common.close"), padH: 12);
         btnClose.Click += (_, _) => form.Close();
 
-        // v2.6.31: 従来の 7 個の個別操作ボタンは「詳細・個別操作 ▾」ドロップダウンへ集約し、迷わず操作できる 5 ボタン構成へ刷新
+        // v2.6.32: 従来の 7 個の個別操作ボタンは「詳細・個別操作 ▾」ドロップダウンへ集約し、迷わず操作できる 5 ボタン構成へ刷新
         var btnInspect = new ToolStripMenuItem(T("recovery.btn_inspect"));
         var btnDownloadCand = new ToolStripMenuItem(T("recovery.btn_download_cand"));
         var btnRestoreSelected = new ToolStripMenuItem(T("recovery.btn_restore_selected"));
@@ -7598,7 +7704,7 @@ public class MainForm : Form
                 var freshResults = await FtpTransferEngine.VerifyRetainedPreservationRecordsFullAsync(snapshot, prog, cts.Token, verifyRunToken: runToken);
                 if (!form.IsDisposed)
                 {
-                    // v2.6.31 (P2-01): 実行トークンは検証完了直後の 1 回表示のみに使用し、画面へ常駐保持しない。
+                    // v2.6.32 (P2-01): 実行トークンは検証完了直後の 1 回表示のみに使用し、画面へ常駐保持しない。
                     refreshRetainedHistoryUi?.Invoke(runToken);
                     var sum = FtpTransferEngine.SummarizePreservationVerificationResults(freshResults.Values);
                     lblVerifyStatus.Text = T("recovery.verify_done_summary", sum.VerifiedCount, sum.PastCachedCount, sum.UnverifiedCount, sum.IssueCount);
@@ -8066,29 +8172,29 @@ public class MainForm : Form
         {
             Text = T("chmod.title"),
             AutoScaleMode = AutoScaleMode.Dpi,
-            AutoSize = true,
-            AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            MinimumSize = new Size(490, 0),
-            FormBorderStyle = FormBorderStyle.FixedDialog,
+            FormBorderStyle = FormBorderStyle.Sizable,
             StartPosition = FormStartPosition.CenterParent,
             MaximizeBox = false,
             MinimizeBox = false,
             BackColor = _theme.BgPanel,
             ForeColor = _theme.TextPrimary,
             Font = Font,
-            Padding = new Padding(14)
+            Padding = new Padding(ScaleDpi(14))
         };
+        if (_appIcon != null) form.Icon = _appIcon;
+        ApplyResponsiveDialogBounds(form, 560, allowRecursive ? 520 : 440, 380, 320);
 
+        var bodyScroll = new Panel { Dock = DockStyle.Fill, AutoScroll = true, BackColor = _theme.BgPanel };
         var root = new TableLayoutPanel
         {
-            Dock = DockStyle.Fill,
+            Dock = DockStyle.Top,
             AutoSize = true,
             AutoSizeMode = AutoSizeMode.GrowAndShrink,
             ColumnCount = 1,
-            RowCount = 9
+            RowCount = 8
         };
         root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        for (int r = 0; r < 9; r++) root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        for (int r = 0; r < 8; r++) root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
         var lblTarget = new Label
         {
@@ -8330,15 +8436,8 @@ public class MainForm : Form
 
         RemotePermissions confirmedPerms = initialPerms;
         bool confirmedApplySpecial = false;
-        var btnPanel = new FlowLayoutPanel
-        {
-            Dock = DockStyle.Fill,
-            AutoSize = true,
-            AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            FlowDirection = FlowDirection.RightToLeft,
-            Margin = Padding.Empty
-        };
-        var ok = CreateButton(T("common.ok"), bold: true, padH: 14);
+        var btnPanel = CreateDialogButtonPanel(new Padding(0, ScaleDpi(10), 0, ScaleDpi(2)), _theme.BgPanel);
+        var ok = CreateDialogButton(T("common.ok"), bold: true, padH: 14);
         ok.Click += (_, _) =>
         {
             if (!ChmodDialogInputHelper.TryConfirmSelection(
@@ -8392,9 +8491,11 @@ public class MainForm : Form
         root.Controls.Add(presetRow, 0, 5);
         root.Controls.Add(chkRecursive, 0, 6);
         root.Controls.Add(scopeRow, 0, 7);
-        root.Controls.Add(btnPanel, 0, 8);
+        bodyScroll.Controls.Add(root);
 
-        form.Controls.Add(root);
+        form.Controls.Add(bodyScroll);
+        form.Controls.Add(btnPanel);
+        AttachDialogWrapTracking(form, bodyScroll, lblTarget, chkChangeSpecial, chkRecursive);
         form.AcceptButton = ok;
         form.CancelButton = cancel;
 
@@ -8455,29 +8556,29 @@ public class MainForm : Form
         {
             Text = title,
             AutoScaleMode = AutoScaleMode.Dpi,
-            AutoSize = true,
-            AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            MinimumSize = new Size(420, 0),
-            FormBorderStyle = FormBorderStyle.FixedDialog,
+            FormBorderStyle = FormBorderStyle.Sizable,
             StartPosition = FormStartPosition.CenterParent,
             MaximizeBox = false,
             MinimizeBox = false,
             BackColor = _theme.BgPanel,
             ForeColor = _theme.TextPrimary,
             Font = Font,
-            Padding = new Padding(14)
+            Padding = new Padding(ScaleDpi(14))
         };
+        if (_appIcon != null) form.Icon = _appIcon;
+        ApplyResponsiveDialogBounds(form, 500, 230, 340, 190);
 
+        var bodyScroll = new Panel { Dock = DockStyle.Fill, AutoScroll = true, BackColor = _theme.BgPanel };
         var root = new TableLayoutPanel
         {
-            Dock = DockStyle.Fill,
+            Dock = DockStyle.Top,
             AutoSize = true,
             AutoSizeMode = AutoSizeMode.GrowAndShrink,
             ColumnCount = 1,
-            RowCount = 3
+            RowCount = 2
         };
         root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        for (int r = 0; r < 3; r++) root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        for (int r = 0; r < 2; r++) root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
         var lbl = new Label
         {
@@ -8497,17 +8598,10 @@ public class MainForm : Form
             Margin = new Padding(0, 0, 0, 12)
         };
 
-        var btnPanel = new FlowLayoutPanel
-        {
-            Dock = DockStyle.Fill,
-            AutoSize = true,
-            AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            FlowDirection = FlowDirection.RightToLeft,
-            Margin = Padding.Empty
-        };
-        var ok = CreateButton(T("common.ok"), bold: true, padH: 14);
+        var btnPanel = CreateDialogButtonPanel(new Padding(0, ScaleDpi(10), 0, ScaleDpi(2)), _theme.BgPanel);
+        var ok = CreateDialogButton(T("common.ok"), bold: true, padH: 14);
         ok.DialogResult = DialogResult.OK;
-        var cancel = CreateButton(T("common.cancel"), padH: 12);
+        var cancel = CreateDialogButton(T("common.cancel"), padH: 12);
         cancel.DialogResult = DialogResult.Cancel;
         ThemeManager.StyleButton(ok, _theme, _theme.AccentPrimary);
         ThemeManager.StyleButton(cancel, _theme);
@@ -8517,9 +8611,11 @@ public class MainForm : Form
 
         root.Controls.Add(lbl, 0, 0);
         root.Controls.Add(txt, 0, 1);
-        root.Controls.Add(btnPanel, 0, 2);
+        bodyScroll.Controls.Add(root);
 
-        form.Controls.Add(root);
+        form.Controls.Add(bodyScroll);
+        form.Controls.Add(btnPanel);
+        AttachDialogWrapTracking(form, bodyScroll, lbl);
         form.AcceptButton = ok;
         form.CancelButton = cancel;
         return form.ShowDialog(this) == DialogResult.OK ? txt.Text : null;
@@ -8662,6 +8758,7 @@ public class MainForm : Form
             Padding = new Padding(ScaleDpi(12))
         };
         if (_appIcon != null) dlg.Icon = _appIcon;
+        ApplyResponsiveDialogBounds(dlg, 660, 340, 400, 240);
         var txt = new TextBox
         {
             Dock = DockStyle.Fill,
@@ -9451,29 +9548,29 @@ public class MainForm : Form
         {
             Text = T("ini.dlg_import_title"),
             AutoScaleMode = AutoScaleMode.Dpi,
-            AutoSize = true,
-            AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            MinimumSize = new Size(470, 0),
-            FormBorderStyle = FormBorderStyle.FixedDialog,
+            FormBorderStyle = FormBorderStyle.Sizable,
             StartPosition = FormStartPosition.CenterParent,
             MaximizeBox = false,
             MinimizeBox = false,
             BackColor = _theme.BgPanel,
             ForeColor = _theme.TextPrimary,
             Font = Font,
-            Padding = new Padding(14)
+            Padding = new Padding(ScaleDpi(14))
         };
+        if (_appIcon != null) form.Icon = _appIcon;
+        ApplyResponsiveDialogBounds(form, 540, 380, 380, 260);
 
+        var bodyScroll = new Panel { Dock = DockStyle.Fill, AutoScroll = true, BackColor = _theme.BgPanel };
         var root = new TableLayoutPanel
         {
-            Dock = DockStyle.Fill,
+            Dock = DockStyle.Top,
             AutoSize = true,
             AutoSizeMode = AutoSizeMode.GrowAndShrink,
             ColumnCount = 1,
-            RowCount = 7
+            RowCount = 6
         };
         root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        for (int r = 0; r < 7; r++) root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        for (int r = 0; r < 6; r++) root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
         var lblSummary = new Label
         {
@@ -9524,17 +9621,10 @@ public class MainForm : Form
             Margin = new Padding(0, 0, 0, 12)
         };
 
-        var btnPanel = new FlowLayoutPanel
-        {
-            Dock = DockStyle.Fill,
-            AutoSize = true,
-            AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            FlowDirection = FlowDirection.RightToLeft,
-            Margin = Padding.Empty
-        };
-        var ok = CreateButton(T("ini.dlg_import_ok"), bold: true, padH: 12);
+        var btnPanel = CreateDialogButtonPanel(new Padding(0, ScaleDpi(10), 0, ScaleDpi(2)), _theme.BgPanel);
+        var ok = CreateDialogButton(T("ini.dlg_import_ok"), bold: true, padH: 12);
         ok.DialogResult = DialogResult.OK;
-        var cancel = CreateButton(T("common.cancel"), padH: 12);
+        var cancel = CreateDialogButton(T("common.cancel"), padH: 12);
         cancel.DialogResult = DialogResult.Cancel;
         ThemeManager.StyleButton(ok, _theme, _theme.AccentPrimary);
         ThemeManager.StyleButton(cancel, _theme);
@@ -9547,9 +9637,11 @@ public class MainForm : Form
         root.Controls.Add(chkGroup, 0, 3);
         root.Controls.Add(lblMaster, 0, 4);
         root.Controls.Add(txtMaster, 0, 5);
-        root.Controls.Add(btnPanel, 0, 6);
+        bodyScroll.Controls.Add(root);
 
-        form.Controls.Add(root);
+        form.Controls.Add(bodyScroll);
+        form.Controls.Add(btnPanel);
+        AttachDialogWrapTracking(form, bodyScroll, lblSummary, rbMerge, rbReplace, chkGroup, lblMaster);
         form.AcceptButton = ok;
         form.CancelButton = cancel;
 
@@ -9563,29 +9655,29 @@ public class MainForm : Form
         {
             Text = T("ini.dlg_export_title"),
             AutoScaleMode = AutoScaleMode.Dpi,
-            AutoSize = true,
-            AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            MinimumSize = new Size(490, 0),
-            FormBorderStyle = FormBorderStyle.FixedDialog,
+            FormBorderStyle = FormBorderStyle.Sizable,
             StartPosition = FormStartPosition.CenterParent,
             MaximizeBox = false,
             MinimizeBox = false,
             BackColor = _theme.BgPanel,
             ForeColor = _theme.TextPrimary,
             Font = Font,
-            Padding = new Padding(14)
+            Padding = new Padding(ScaleDpi(14))
         };
+        if (_appIcon != null) form.Icon = _appIcon;
+        ApplyResponsiveDialogBounds(form, 580, 390, 400, 280);
 
+        var bodyScroll = new Panel { Dock = DockStyle.Fill, AutoScroll = true, BackColor = _theme.BgPanel };
         var root = new TableLayoutPanel
         {
-            Dock = DockStyle.Fill,
+            Dock = DockStyle.Top,
             AutoSize = true,
             AutoSizeMode = AutoSizeMode.GrowAndShrink,
             ColumnCount = 1,
-            RowCount = 6
+            RowCount = 5
         };
         root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        for (int r = 0; r < 6; r++) root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        for (int r = 0; r < 5; r++) root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
         var lblInfo = new Label
         {
@@ -9645,15 +9737,8 @@ public class MainForm : Form
         chkPass.CheckedChanged += (_, _) => SyncExportPassInputs();
         txtMaster.TextChanged += (_, _) => SyncExportPassInputs();
 
-        var btnPanel = new FlowLayoutPanel
-        {
-            Dock = DockStyle.Fill,
-            AutoSize = true,
-            AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            FlowDirection = FlowDirection.RightToLeft,
-            Margin = Padding.Empty
-        };
-        var ok = CreateButton(T("ini.dlg_export_ok"), bold: true, padH: 12);
+        var btnPanel = CreateDialogButtonPanel(new Padding(0, ScaleDpi(10), 0, ScaleDpi(2)), _theme.BgPanel);
+        var ok = CreateDialogButton(T("ini.dlg_export_ok"), bold: true, padH: 12);
         ok.Click += (_, _) =>
         {
             if (chkPass.Checked)
@@ -9703,9 +9788,11 @@ public class MainForm : Form
         root.Controls.Add(lblMaster, 0, 2);
         root.Controls.Add(txtMaster, 0, 3);
         root.Controls.Add(chkCompatWeak, 0, 4);
-        root.Controls.Add(btnPanel, 0, 5);
+        bodyScroll.Controls.Add(root);
 
-        form.Controls.Add(root);
+        form.Controls.Add(bodyScroll);
+        form.Controls.Add(btnPanel);
+        AttachDialogWrapTracking(form, bodyScroll, lblInfo, chkPass, lblMaster, chkCompatWeak);
         form.AcceptButton = ok;
         form.CancelButton = cancel;
 
@@ -9720,29 +9807,29 @@ public class MainForm : Form
         {
             Text = title,
             AutoScaleMode = AutoScaleMode.Dpi,
-            AutoSize = true,
-            AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            MinimumSize = new Size(440, 0),
-            FormBorderStyle = FormBorderStyle.FixedDialog,
+            FormBorderStyle = FormBorderStyle.Sizable,
             StartPosition = FormStartPosition.CenterParent,
             MaximizeBox = false,
             MinimizeBox = false,
             BackColor = _theme.BgPanel,
             ForeColor = _theme.TextPrimary,
             Font = Font,
-            Padding = new Padding(14)
+            Padding = new Padding(ScaleDpi(14))
         };
+        if (_appIcon != null) form.Icon = _appIcon;
+        ApplyResponsiveDialogBounds(form, 500, 230, 340, 190);
 
+        var bodyScroll = new Panel { Dock = DockStyle.Fill, AutoScroll = true, BackColor = _theme.BgPanel };
         var root = new TableLayoutPanel
         {
-            Dock = DockStyle.Fill,
+            Dock = DockStyle.Top,
             AutoSize = true,
             AutoSizeMode = AutoSizeMode.GrowAndShrink,
             ColumnCount = 1,
-            RowCount = 3
+            RowCount = 2
         };
         root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        for (int r = 0; r < 3; r++) root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        for (int r = 0; r < 2; r++) root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
         var lbl = new Label
         {
@@ -9762,17 +9849,10 @@ public class MainForm : Form
             Margin = new Padding(0, 0, 0, 12)
         };
 
-        var btnPanel = new FlowLayoutPanel
-        {
-            Dock = DockStyle.Fill,
-            AutoSize = true,
-            AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            FlowDirection = FlowDirection.RightToLeft,
-            Margin = Padding.Empty
-        };
-        var ok = CreateButton(T("common.ok"), bold: true, padH: 14);
+        var btnPanel = CreateDialogButtonPanel(new Padding(0, ScaleDpi(10), 0, ScaleDpi(2)), _theme.BgPanel);
+        var ok = CreateDialogButton(T("common.ok"), bold: true, padH: 14);
         ok.DialogResult = DialogResult.OK;
-        var cancel = CreateButton(T("common.skip"), padH: 12);
+        var cancel = CreateDialogButton(T("common.skip"), padH: 12);
         cancel.DialogResult = DialogResult.Cancel;
         ThemeManager.StyleButton(ok, _theme, _theme.AccentPrimary);
         ThemeManager.StyleButton(cancel, _theme);
@@ -9781,9 +9861,11 @@ public class MainForm : Form
 
         root.Controls.Add(lbl, 0, 0);
         root.Controls.Add(txt, 0, 1);
-        root.Controls.Add(btnPanel, 0, 2);
+        bodyScroll.Controls.Add(root);
 
-        form.Controls.Add(root);
+        form.Controls.Add(bodyScroll);
+        form.Controls.Add(btnPanel);
+        AttachDialogWrapTracking(form, bodyScroll, lbl);
         form.AcceptButton = ok;
         form.CancelButton = cancel;
         return form.ShowDialog(this) == DialogResult.OK ? txt.Text : null;
@@ -10290,13 +10372,16 @@ public class MainForm : Form
         string backupStateText = backupConfig != null && !string.IsNullOrWhiteSpace(backupConfig.RootDirectory) ? T("msg.upload_confirm_backup_on", backupConfig.RootDirectory) : T("protect.backup_off_warn");
         string body = T("protect.strict_upload_body", envLabel, ctx.DisplayName, ctx.Host, ctx.Encryption.ToString(), ctx.Port, ctx.User, T(ServerProtectionHelper.GetProtectionLevelLocalizationKey(ctx.ProtectionLevel)), localTargets.Length, srcPreview, targetRemoteDir, countNote, backupStateText);
 
-        using var dlg = new Form { Text = T("protect.strict_upload_title", envLabel), AutoScaleMode = AutoScaleMode.Dpi, ClientSize = new Size(ScaleDpi(640), ScaleDpi(460)), MinimumSize = new Size(ScaleDpi(520), ScaleDpi(380)), FormBorderStyle = FormBorderStyle.Sizable, StartPosition = FormStartPosition.CenterParent, MaximizeBox = false, MinimizeBox = false, BackColor = _theme.BgPanel, ForeColor = _theme.TextPrimary, Font = Font, Padding = new Padding(ScaleDpi(14)) };
+        using var dlg = new Form { Text = T("protect.strict_upload_title", envLabel), AutoScaleMode = AutoScaleMode.Dpi, FormBorderStyle = FormBorderStyle.Sizable, StartPosition = FormStartPosition.CenterParent, MaximizeBox = false, MinimizeBox = false, BackColor = _theme.BgPanel, ForeColor = _theme.TextPrimary, Font = Font, Padding = new Padding(ScaleDpi(14)) };
         if (_appIcon != null) dlg.Icon = _appIcon;
+        ApplyResponsiveDialogBounds(dlg, 640, 460, 420, 300);
         Color headerAccent = ServerProtectionHelper.IsValidHexColor(ctx.AccentColorHex) ? ColorTranslator.FromHtml(ctx.AccentColorHex) : _theme.AccentDanger;
-        var headerBar = new Panel { Dock = DockStyle.Top, Height = ScaleDpi(42), BackColor = headerAccent, Padding = new Padding(ScaleDpi(10), ScaleDpi(6), ScaleDpi(10), ScaleDpi(6)) };
+        var headerBar = new Panel { Dock = DockStyle.Top, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, BackColor = headerAccent, Padding = new Padding(ScaleDpi(10), ScaleDpi(8), ScaleDpi(10), ScaleDpi(8)) };
         string hdrBgHex = ServerProtectionHelper.IsValidHexColor(ctx.AccentColorHex) ? ctx.AccentColorHex : $"#{headerAccent.R:X2}{headerAccent.G:X2}{headerAccent.B:X2}";
         Color hdrFg = ColorTranslator.FromHtml(ServerProtectionHelper.SelectReadableForegroundHex(hdrBgHex));
-        headerBar.Controls.Add(new Label { Text = $"⚠ {T("protect.strict_upload_title", envLabel)} — {ctx.DisplayName} ({ctx.Host})", Dock = DockStyle.Fill, ForeColor = hdrFg, Font = new Font(Font, FontStyle.Bold), TextAlign = ContentAlignment.MiddleLeft });
+        var lblStrictHdr = new Label { Text = $"⚠ {T("protect.strict_upload_title", envLabel)} — {ctx.DisplayName} ({ctx.Host})", Dock = DockStyle.Top, AutoSize = true, ForeColor = hdrFg, Font = new Font(Font, FontStyle.Bold), TextAlign = ContentAlignment.MiddleLeft };
+        headerBar.Controls.Add(lblStrictHdr);
+        AttachDialogWrapTracking(dlg, dlg, lblStrictHdr);
         var txtBody = new TextBox { Dock = DockStyle.Fill, Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical, Text = body.Replace("\n", Environment.NewLine), BackColor = _theme.BgInput, ForeColor = _theme.TextPrimary, BorderStyle = BorderStyle.FixedSingle };
         var footer = CreateDialogButtonPanel(new Padding(0, ScaleDpi(10), 0, ScaleDpi(2)), _theme.BgPanel);
         var btnCancel = CreateDialogButton(T("common.cancel"), padH: 16); btnCancel.DialogResult = DialogResult.Cancel; ThemeManager.StyleButton(btnCancel, _theme);
@@ -10329,6 +10414,7 @@ public class MainForm : Form
             Padding = new Padding(ScaleDpi(12))
         };
         if (_appIcon != null) dlg.Icon = _appIcon;
+        ApplyResponsiveDialogBounds(dlg, 640, 500, 440, 340);
 
         var lblHdr = new Label { Text = T("site_dlg.header", bmLabel), Dock = DockStyle.Top, AutoSize = true, MaximumSize = new Size(Math.Max(ScaleDpi(320), dlg.ClientSize.Width - dlg.Padding.Horizontal - ScaleDpi(4)), 0), Font = new Font(Font, FontStyle.Bold), Padding = new Padding(0, 0, 0, ScaleDpi(8)) };
         dlg.SizeChanged += (_, _) => lblHdr.MaximumSize = new Size(Math.Max(ScaleDpi(260), dlg.ClientSize.Width - dlg.Padding.Horizontal - ScaleDpi(4)), 0);

@@ -1,3 +1,26 @@
+## [2.6.32] - 2026-12-26
+
+### Core P2×2 Fixes & Unified 3-OS Popup / Installer Responsive Layout Overhaul (P2×6)
+- **P2-01 Eliminate Filename/Path False Positives in Security Rejection Classification (`RemoteStorageClients.cs` / `TransferPerformanceEngine.cs` / `FtpTransferEngine.cs`)**:
+  - Added structured `RemoteSecurityRejectionException` (`CertificateValidationFailed`, `HostKeyVerificationFailed`, `PlaintextDowngradeBlocked`) and migrated TLS/FTPS plaintext-downgrade blocks to it.
+  - Unified `IsSecurityRejectionConnectError()` and `IsSessionFatalAuthOrSecurityException()` to prioritize structured exception types, exclude file/command protocol exceptions from keyword matching, and strip path/filename tokens so paths like `/assets/certificate.png`, `/js/fingerprint.js`, and `/documents/証明書.pdf` never trigger session-wide security stops.
+- **P2-02 Propagate S3 Bucket-Root `HEAD` Auth Expiration (`RemoteStorageClients.cs`)**:
+  - Updated `S3RemoteStorageClient.CheckDirectoryExistsStrictlyAsync()` bucket-root `HEAD` handling to run `ThrowIfS3ErrorAsync()` on non-2xx/non-404 replies so `401` and `403 ExpiredToken` propagate as `RemoteAuthenticationException`, while per-bucket `403 AccessDenied` remains `RemoteDirectoryExistence.Unknown`.
+- **P2-03 Unified Working-Area & High-DPI Dialog Clamping (`ThemePalette.cs` / `DesktopDialogs.cs` / `MainForm.cs`)**:
+  - Added shared `DialogLayoutPolicy` in `FTPDX.Core` enforcing `Min <= Initial <= Max <= WorkingArea` across all resolutions and DPI scales (100%–250%).
+  - Updated Avalonia `DesktopDialogs.CreateBaseDialog` (logical DIP clamping via screen working area / scaling + `Opened`/`ScalingChanged` re-clamp) and WinForms `MainForm.ApplyResponsiveDialogBounds` across all 18 WinForms popups.
+- **P2-04 Eliminate Text Clipping Across All Popups (`DesktopDialogs.cs` / `MainForm.cs`)**:
+  - Converted fixed-height / non-scrolling popups (Overwrite, Input/Password, INI Import/Export, Chmod, Remote Archive, Strict Confirm, Upload Confirm) to resizable dialogs with scrollable bodies, fixed footers, and selectable wrapped paths.
+- **P2-05 Eliminate Horizontal Clipping on Buttons, CheckBoxes & RadioButtons (`DesktopDialogs.cs` / `MainForm.cs`)**:
+  - Enabled `WrapContents = true` in WinForms `CreateDialogButtonPanel`, migrated Avalonia dialog footers and Chmod/Protocol rows to `WrapPanel`, and enabled full text wrapping on long CheckBox/RadioButton captions (including the INI export weak-key warning).
+- **P2-06 ZIP Extraction Progress & Windows Installer Sizing (`MainForm.cs` / `DesktopDialogs.cs` / `installer/SetupForm.cs`)**:
+  - Separated summary status and scrollable/selectable current entry path in both WinForms and Avalonia ZIP progress dialogs with pinned progress bar and Cancel button.
+  - Updated `SetupForm.cs` with strict working-area clamping (`ComputeClampedInstallerBounds`) supporting shrinking across monitors/DPI changes while keeping body scrollable and action buttons visible.
+- **Added Regression Tests (951 -> 954 Core Tests, 37 -> 39 Windows Tests)**:
+  - Core: P2-01 path non-misclassification, P2-02 S3 bucket-root `HEAD` auth vs access-denied, P2-03 `DialogLayoutPolicy` matrix (1280×720..3840×2160 × 100%..250%).
+  - Windows (`FTPDX.Tests`): real WinForms working-area clamping, monitor shrink, 4-button wrap footer, and long checkbox wrap verification.
+- Auto-Recovery 3.0, Auto-Command 2.0, Auto-Pipeline, Auto-Turbo, Journal Schema 13, and Manifest Schema 3 remain unchanged.
+
 ## [2.6.31] - 2026-12-26
 
 ### Fix Regression Test Nested Type Qualification & Option Parameter Name (951 Core Tests)

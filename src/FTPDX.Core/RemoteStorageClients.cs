@@ -28,6 +28,35 @@ public sealed class RemoteAuthenticationException : IOException
         : base(message, inner) { }
 }
 
+/// <summary>
+/// v2.6.32 (P2-01): 証明書検証失敗・SSH ホスト鍵不一致・平文ダウングレード拒否等を
+/// ファイル名やパスの部分一致に依存せず構造的に識別するためのセキュリティ拒否種別。
+/// </summary>
+public enum RemoteSecurityRejectionKind
+{
+    Other = 0,
+    CertificateValidationFailed = 1,
+    HostKeyVerificationFailed = 2,
+    PlaintextDowngradeBlocked = 3
+}
+
+/// <summary>
+/// v2.6.32 (P2-01): セッション全体の安全停止が必要なセキュリティ検証拒否を表す構造化例外。
+/// </summary>
+public sealed class RemoteSecurityRejectionException : IOException
+{
+    public RemoteSecurityRejectionKind Kind { get; }
+
+    public RemoteSecurityRejectionException(
+        RemoteSecurityRejectionKind kind,
+        string message,
+        Exception? inner = null)
+        : base(message, inner)
+    {
+        Kind = kind;
+    }
+}
+
 public sealed class RemoteProtocolRejectionException : IOException
 {
     public string StatusCode { get; }
@@ -7413,7 +7442,28 @@ internal sealed class S3RemoteStorageClient : IRemoteStorageClient
                 using var headBucket = await SendSignedAsync(HttpMethod.Head, bucket, "", null, S3SigV4Signer.EmptyPayloadSha256, null, null, HttpCompletionOption.ResponseHeadersRead, ct);
                 if (headBucket.StatusCode == HttpStatusCode.NotFound) return RemoteDirectoryExistence.NotFound;
                 if (headBucket.IsSuccessStatusCode) return RemoteDirectoryExistence.DirectoryExists;
-                if (headBucket.StatusCode == HttpStatusCode.Unauthorized) await ThrowIfS3ErrorAsync(headBucket, bucket, ct);
+                // v2.6.32 (P2-02): バケットルート HEAD でも 401 だけでなく 403 + ExpiredToken 等の
+                // 明確な S3 認証失効エラーを構造化判定して伝播する。単なる 403 AccessDenied 等は Unknown に留める。
+                try
+                {
+                    await ThrowIfS3ErrorAsync(headBucket, bucket, ct);
+                }
+                catch (RemoteAuthenticationException)
+                {
+                    throw;
+                }
+                catch (RemoteSecurityRejectionException)
+                {
+                    throw;
+                }
+                catch (RemoteProtocolRejectionException)
+                {
+                    return RemoteDirectoryExistence.Unknown;
+                }
+                catch (IOException ex) when (!FtpTransferEngine.IsSessionFatalAuthOrSecurityException(ex))
+                {
+                    return RemoteDirectoryExistence.Unknown;
+                }
                 return RemoteDirectoryExistence.Unknown;
             }
 

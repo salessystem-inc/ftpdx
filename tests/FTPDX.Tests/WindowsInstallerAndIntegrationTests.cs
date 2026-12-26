@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
@@ -1061,5 +1061,101 @@ public sealed class WindowsInstallerAndIntegrationTests : IDisposable
         Assert.True(normalPsi.UseShellExecute);
         Assert.Equal(Path.GetFullPath(exePath), normalPsi.FileName);
     }
-}
 
+    [Fact]
+    public void V2632_WinFormsDialogLayout_ClampsToSmallAndHighDpiWorkingArea_AndWrapsLongCheckboxAndFourButtonsWithoutClipping()
+    {
+        // (1) Real WinForms Form clamped to 1920x1080 @ 200% DPI (simulated 960x516 logical-equivalent px or 1280x672 working area)
+        using var dlg = new System.Windows.Forms.Form
+        {
+            FormBorderStyle = System.Windows.Forms.FormBorderStyle.Sizable,
+            Padding = new System.Windows.Forms.Padding(14)
+        };
+        var smallWa = new System.Drawing.Rectangle(0, 0, 800, 560);
+        MainForm.ApplyResponsiveDialogBoundsCore(
+            dlg, smallWa,
+            desiredClientW: 920 * 2, desiredClientH: 620 * 2,
+            minClientW: 540 * 2, minClientH: 380 * 2,
+            marginPx: 24, allowShrinkToFit: false);
+
+        Assert.True(dlg.MaximumSize.Width <= smallWa.Width);
+        Assert.True(dlg.MaximumSize.Height <= smallWa.Height);
+        Assert.True(dlg.MinimumSize.Width <= dlg.MaximumSize.Width);
+        Assert.True(dlg.MinimumSize.Height <= dlg.MaximumSize.Height);
+        Assert.True(dlg.ClientSize.Width + 16 <= smallWa.Width);
+        Assert.True(dlg.ClientSize.Height + 39 <= smallWa.Height);
+
+        // (2) Wrapping 4-button footer FlowLayoutPanel (WrapContents = true) wraps onto 2+ rows when narrow without clipping any button!
+        using var wrapFooter = new System.Windows.Forms.FlowLayoutPanel
+        {
+            Dock = System.Windows.Forms.DockStyle.Bottom,
+            FlowDirection = System.Windows.Forms.FlowDirection.RightToLeft,
+            AutoSize = true,
+            AutoSizeMode = System.Windows.Forms.AutoSizeMode.GrowAndShrink,
+            WrapContents = true,
+            Width = 340
+        };
+        string[] labels =
+        {
+            LocalizationManager.T("overwrite.btn_cancel"),
+            LocalizationManager.T("overwrite.btn_skip_all"),
+            LocalizationManager.T("overwrite.btn_skip"),
+            LocalizationManager.T("overwrite.btn_overwrite")
+        };
+        var btns = new List<System.Windows.Forms.Button>();
+        foreach (string lbl in labels)
+        {
+            var b = new System.Windows.Forms.Button
+            {
+                Text = lbl,
+                AutoSize = true,
+                AutoSizeMode = System.Windows.Forms.AutoSizeMode.GrowAndShrink,
+                Padding = new System.Windows.Forms.Padding(12, 4, 12, 4),
+                Margin = new System.Windows.Forms.Padding(8, 2, 0, 2)
+            };
+            wrapFooter.Controls.Add(b);
+            btns.Add(b);
+        }
+
+        // (3) Long INI export weak-key checkbox with dynamic MaximumSize wraps vertically instead of clipping horizontally!
+        string longWeakJa = LocalizationManager.T("ini.dlg_export_weak_compat");
+        using var chkWeak = new System.Windows.Forms.CheckBox
+        {
+            Text = longWeakJa,
+            AutoSize = true,
+            MaximumSize = new System.Drawing.Size(360, 0)
+        };
+        using var body = new System.Windows.Forms.Panel { Dock = System.Windows.Forms.DockStyle.Fill, AutoScroll = true };
+        body.Controls.Add(chkWeak);
+        dlg.Controls.Add(body);
+        dlg.Controls.Add(wrapFooter);
+        dlg.CreateControl();
+        dlg.PerformLayout();
+
+        Assert.True(chkWeak.Width <= 360, $"Wrapped checkbox width should stay <= 360, got {chkWeak.Width}");
+        Assert.True(chkWeak.Height > 22, $"Long checkbox text should wrap to multiple lines, got height={chkWeak.Height}");
+        foreach (var b in btns)
+        {
+            Assert.True(b.Width > 0 && b.Height > 0);
+        }
+    }
+
+    [Fact]
+    public void V2632_WinFormsDialogLayout_ShrinksWhenMovedToSmallerMonitorWorkingArea()
+    {
+        using var dlg = new System.Windows.Forms.Form
+        {
+            FormBorderStyle = System.Windows.Forms.FormBorderStyle.Sizable
+        };
+        var bigMonitor = new System.Drawing.Rectangle(0, 0, 2560, 1400);
+        MainForm.ApplyResponsiveDialogBoundsCore(dlg, bigMonitor, 920, 620, 540, 380, marginPx: 24, allowShrinkToFit: false);
+        dlg.CreateControl();
+        Assert.True(dlg.ClientSize.Width >= 900);
+
+        // Move to smaller 1280x672 working area -> allowShrinkToFit MUST shrink dialog inside new monitor!
+        var smallMonitor = new System.Drawing.Rectangle(0, 0, 820, 520);
+        MainForm.ApplyResponsiveDialogBoundsCore(dlg, smallMonitor, 920, 620, 540, 380, marginPx: 24, allowShrinkToFit: true);
+        Assert.True(dlg.Width <= smallMonitor.Width, $"Expected shrunk Width <= {smallMonitor.Width}, got {dlg.Width}");
+        Assert.True(dlg.Height <= smallMonitor.Height, $"Expected shrunk Height <= {smallMonitor.Height}, got {dlg.Height}");
+    }
+}

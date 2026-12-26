@@ -1416,19 +1416,55 @@ public class SetupForm : Form
         _btnOpenFolder.Margin = SPad(0, 0, 0, 14);
         _chkFinishLaunch.Margin = SPad(2, 0, 0, 0);
 
-        // Update minimum window size based on DPI (clamped safely to screen)
+        // v2.6.32 (P2-06): 作業領域を絶対上限として最小・最大サイズを算出し、高 DPI・小画面でもはみ出しを禁止する
         var wa = (Screen.FromControl(this) ?? Screen.PrimaryScreen)?.WorkingArea ?? new Rectangle(0, 0, 1280, 720);
-        int targetW = Math.Min(S(740), wa.Width - 40);
-        int minW = Math.Min(S(640), wa.Width - 40);
-        int minH = Math.Min(S(520), wa.Height - 40);
-        MinimumSize = new Size(minW, minH);
-        if (ClientSize.Width < targetW)
+        int ncW = IsHandleCreated ? Math.Max(0, Width - ClientSize.Width) : 16;
+        int ncH = IsHandleCreated ? Math.Max(0, Height - ClientSize.Height) : 39;
+        var initBounds = ComputeClampedInstallerBounds(S(740), S(620), S(560), S(420), wa.Width, wa.Height, ncW, ncH);
+        MaximumSize = new Size(initBounds.MaxOuterWidth, initBounds.MaxOuterHeight);
+        MinimumSize = new Size(initBounds.MinOuterWidth, initBounds.MinOuterHeight);
+        int clampedCurW = Math.Clamp(ClientSize.Width, Math.Max(220, initBounds.MinOuterWidth - ncW), Math.Max(220, initBounds.MaxOuterWidth - ncW));
+        int clampedCurH = Math.Clamp(ClientSize.Height, Math.Max(180, initBounds.MinOuterHeight - ncH), Math.Max(180, initBounds.MaxOuterHeight - ncH));
+        if (ClientSize.Width != clampedCurW || ClientSize.Height != clampedCurH)
         {
-            ClientSize = new Size(targetW, Math.Max(ClientSize.Height, Math.Min(S(620), wa.Height - 60)));
+            ClientSize = new Size(clampedCurW, clampedCurH);
         }
 
         UpdateWrapWidths();
         ResumeLayout(performLayout: true);
+    }
+
+    internal static (int ClientWidth, int ClientHeight, int MinOuterWidth, int MinOuterHeight, int MaxOuterWidth, int MaxOuterHeight)
+        ComputeClampedInstallerBounds(
+            int desiredClientW,
+            int desiredClientH,
+            int desiredMinClientW,
+            int desiredMinClientH,
+            int workAreaWidth,
+            int workAreaHeight,
+            int nonClientWidth,
+            int nonClientHeight)
+    {
+        int safeWaW = Math.Max(320, workAreaWidth);
+        int safeWaH = Math.Max(240, workAreaHeight);
+        int ncW = Math.Max(0, nonClientWidth);
+        int ncH = Math.Max(0, nonClientHeight);
+
+        int maxOuterW = Math.Max(260, safeWaW - 24);
+        int maxOuterH = Math.Max(200, safeWaH - 24);
+        maxOuterW = Math.Min(maxOuterW, safeWaW);
+        maxOuterH = Math.Min(maxOuterH, safeWaH);
+
+        int maxClientW = Math.Max(200, maxOuterW - ncW);
+        int maxClientH = Math.Max(140, maxOuterH - ncH);
+
+        int clientW = Math.Clamp(desiredClientW, Math.Min(260, maxClientW), maxClientW);
+        int clientH = Math.Clamp(desiredClientH, Math.Min(200, maxClientH), maxClientH);
+
+        int minOuterW = Math.Clamp(desiredMinClientW + ncW, Math.Min(260, maxOuterW), Math.Min(clientW + ncW, maxOuterW));
+        int minOuterH = Math.Clamp(desiredMinClientH + ncH, Math.Min(200, maxOuterH), Math.Min(clientH + ncH, maxOuterH));
+
+        return (clientW, clientH, minOuterW, minOuterH, maxOuterW, maxOuterH);
     }
 
     /// <summary>
@@ -1436,12 +1472,12 @@ public class SetupForm : Form
     /// </summary>
     private void UpdateWrapWidths()
     {
-        int cw = Math.Max(S(500), ClientSize.Width);
-        int headerSubW = Math.Max(S(260), cw - S(280));
-        int cardInnerW = Math.Max(S(380), cw - S(84));
-        int indentedW = Math.Max(S(340), cardInnerW - S(28));
-        int completeBodyW = Math.Max(S(300), cardInnerW - S(84));
-        int footerHintW = Math.Max(S(200), cw - S(320));
+        int cw = Math.Max(240, ClientSize.Width);
+        int headerSubW = Math.Max(160, cw - S(240));
+        int cardInnerW = Math.Max(180, cw - S(84));
+        int indentedW = Math.Max(160, cardInnerW - S(28));
+        int completeBodyW = Math.Max(160, cardInnerW - S(84));
+        int footerHintW = Math.Max(140, cw - S(280));
 
         _lblSubtitle.MaximumSize = new Size(headerSubW, 0);
         _lblDirStatus.MaximumSize = new Size(cardInnerW, 0);
@@ -1449,30 +1485,37 @@ public class SetupForm : Form
         {
             hint.MaximumSize = new Size(indentedW, 0);
         }
-        _lblPortableNote.MaximumSize = new Size(cw - S(52), 0);
+        _lblPortableNote.MaximumSize = new Size(Math.Max(180, cw - S(52)), 0);
 
         _lblUninstallDesc.MaximumSize = new Size(cardInnerW, 0);
-        _lblUninstallDir.MaximumSize = new Size(cardInnerW - S(24), 0);
+        _lblUninstallDir.MaximumSize = new Size(Math.Max(160, cardInnerW - S(24)), 0);
         _lblRemoveUserDataHint.MaximumSize = new Size(indentedW, 0);
         _lblUninstallSafeNote.MaximumSize = new Size(cardInnerW, 0);
 
         _lblProgressDetail.MaximumSize = new Size(cardInnerW, 0);
         _lblCompleteBody.MaximumSize = new Size(completeBodyW, 0);
-        _lblCompletePath.MaximumSize = new Size(cardInnerW - S(24), 0);
+        _lblCompletePath.MaximumSize = new Size(Math.Max(160, cardInnerW - S(24)), 0);
         _lblFooterHint.MaximumSize = new Size(footerHintW, 0);
     }
 
     /// <summary>
-    /// 現在の表示内容が一切見切れず快適に収まるウィンドウサイズへ自動調整する。
+    /// v2.6.32 (P2-06): 現在のモニター作業領域を絶対上限として、拡大・縮小の双方向で最適なサイズへ調整し、
+    /// 収まらない本文は _contentHost.AutoScroll でスクロールさせつつ操作ボタンを常時表示する。
     /// </summary>
     private void FitWindowToContent(bool centerOnScreen = false)
     {
         var wa = (Screen.FromControl(this) ?? Screen.PrimaryScreen)?.WorkingArea ?? new Rectangle(0, 0, 1280, 720);
-        int desiredClientW = Math.Min(S(740), wa.Width - 48);
+        int ncW = IsHandleCreated ? Math.Max(0, Width - ClientSize.Width) : 16;
+        int ncH = IsHandleCreated ? Math.Max(0, Height - ClientSize.Height) : 39;
 
-        if (ClientSize.Width < desiredClientW)
+        var preBounds = ComputeClampedInstallerBounds(S(740), S(620), S(560), S(420), wa.Width, wa.Height, ncW, ncH);
+        MaximumSize = new Size(preBounds.MaxOuterWidth, preBounds.MaxOuterHeight);
+        MinimumSize = new Size(preBounds.MinOuterWidth, preBounds.MinOuterHeight);
+
+        int targetW = preBounds.ClientWidth;
+        if (ClientSize.Width != targetW)
         {
-            ClientSize = new Size(desiredClientW, ClientSize.Height);
+            ClientSize = new Size(targetW, Math.Min(ClientSize.Height, preBounds.MaxOuterHeight - ncH));
         }
 
         UpdateWrapWidths();
@@ -1482,7 +1525,7 @@ public class SetupForm : Form
         if (_stage == SetupStage.Configure)
         {
             Control activePage = _uninstallMode ? _pageConfigureUninstall : _pageConfigureInstall;
-            var pref = activePage.GetPreferredSize(new Size(Math.Max(S(460), ClientSize.Width - _contentHost.Padding.Horizontal), 0));
+            var pref = activePage.GetPreferredSize(new Size(Math.Max(220, ClientSize.Width - _contentHost.Padding.Horizontal), 0));
             contentNeededH = pref.Height + _contentHost.Padding.Vertical + S(12);
         }
         else
@@ -1491,20 +1534,20 @@ public class SetupForm : Form
         }
 
         int chromeH = _headerPanel.Height + _stepBar.Height + _footerPanel.Height;
-        int desiredClientH = Math.Max(S(540), chromeH + contentNeededH);
+        int desiredClientH = Math.Max(S(500), chromeH + contentNeededH);
 
-        int nonClientH = Height - ClientSize.Height;
-        int maxClientH = Math.Max(S(440), wa.Height - nonClientH - 40);
-        int finalClientH = Math.Min(desiredClientH, maxClientH);
+        var finalBounds = ComputeClampedInstallerBounds(targetW, desiredClientH, S(560), S(420), wa.Width, wa.Height, ncW, ncH);
+        MaximumSize = new Size(finalBounds.MaxOuterWidth, finalBounds.MaxOuterHeight);
+        MinimumSize = new Size(finalBounds.MinOuterWidth, finalBounds.MinOuterHeight);
 
-        if (ClientSize.Width != desiredClientW || ClientSize.Height < finalClientH)
+        if (ClientSize.Width != finalBounds.ClientWidth || ClientSize.Height != finalBounds.ClientHeight)
         {
-            ClientSize = new Size(Math.Max(ClientSize.Width, desiredClientW), Math.Max(ClientSize.Height, finalClientH));
+            ClientSize = new Size(finalBounds.ClientWidth, finalBounds.ClientHeight);
             UpdateWrapWidths();
             PerformLayout();
         }
 
-        if (centerOnScreen)
+        if (centerOnScreen || Right > wa.Right || Bottom > wa.Bottom || Left < wa.Left || Top < wa.Top)
         {
             int x = wa.Left + Math.Max(0, (wa.Width - Width) / 2);
             int y = wa.Top + Math.Max(0, (wa.Height - Height) / 2);

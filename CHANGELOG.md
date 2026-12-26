@@ -1,3 +1,27 @@
+## [2.6.32] - 2026-12-26
+
+### Core 残存 2 件修正＆全 3 OS ポップアップ／インストーラーのレイアウト品質統一（P2×6 解消）
+- **P2-01 ファイル名／パスによるセキュリティ拒否誤判定の根絶 (`RemoteStorageClients.cs` / `TransferPerformanceEngine.cs` / `FtpTransferEngine.cs`)**:
+  - 構造化例外 `RemoteSecurityRejectionException`（`CertificateValidationFailed` / `HostKeyVerificationFailed` / `PlaintextDowngradeBlocked`）を新設し、TLS/FTPS 平文ダウングレード拒否を同例外へ移行。
+  - `IsSecurityRejectionConnectError()`・`IsSessionFatalAuthOrSecurityException()` を共通化し、`RemoteProtocolRejectionException`・`FtpCommandException`・SFTP ファイル系例外でのメッセージキーワード推定を廃止。非構造化トランスポート例外でもパス／ファイル名トークン（`/assets/certificate.png`・`/js/fingerprint.js`・`/documents/証明書.pdf` 等）を除外した明確なセキュリティ拒否フレーズのみを判定。
+- **P2-02 Amazon S3 バケットルート `HEAD` の認証失効伝播 (`RemoteStorageClients.cs`)**:
+  - `S3RemoteStorageClient.CheckDirectoryExistsStrictlyAsync()` のバケットルート `HEAD` で `404`・`2xx` 以外の応答へ `ThrowIfS3ErrorAsync()` を適用。`401` および `403`＋`ExpiredToken` 等の認証失効は `RemoteAuthenticationException` として上位へ伝播し、単なる `403 AccessDenied` は `Unknown` に留める厳格分離を統一。
+- **P2-03 全ポップアップの画面有効領域・DPI・マルチモニター共通クランプ (`ThemePalette.cs` / `DesktopDialogs.cs` / `MainForm.cs`)**:
+  - OS 非依存の共通計算ポリシー `DialogLayoutPolicy`（`ComputeClampedDialogBounds` / `ComputeAvaloniaLogicalBounds` / `ComputeWinFormsClampedBounds`）を新設。
+  - Avalonia 版 `DesktopDialogs.CreateBaseDialog` にオーナー画面の作業領域÷拡大率による論理クランプと `Opened` / `ScalingChanged` 時の縮小追従を適用。WinForms 版 `MainForm.ApplyResponsiveDialogBounds` を全 18 ポップアップへ適用。
+- **P2-04 長文説明・警告・ファイルパスの文字切れ根本解消 (`DesktopDialogs.cs` / `MainForm.cs`)**:
+  - 上書き確認・入力／パスワード入力・INI インポート／エクスポート・パーミッション変更・サーバー退避設定・厳格安全転送確認・アップロード確認等の全画面で、リサイズ可能化・本文スクロール（`ScrollViewer` / `Panel(AutoScroll=true)`）・固定フッター・長いパスの折り返し／選択コピー対応（`SelectableTextBlock` / 読み取り専用 `TextBox`）を統一。
+- **P2-05 ボタン・チェックボックス・ラジオボタンの横方向見切れ解消 (`DesktopDialogs.cs` / `MainForm.cs`)**:
+  - WinForms `CreateDialogButtonPanel` を `WrapContents = true` へ変更し、Avalonia 全ダイアログフッターおよびパーミッション変更の特殊権限・プリセット・再帰範囲・プロトコル詳細設定を `WrapPanel` へ統一。
+  - 長文チェックボックス／ラジオボタン（INI エクスポート既定固定鍵互換モード注意文等）を Avalonia `MakeWrapCheckBox`/`MakeWrapRadioButton`、WinForms `AttachDialogWrapTracking` で完全折り返し対応。
+- **P2-06 ZIP 展開進捗画面＆Windows インストーラー改善 (`MainForm.cs` / `DesktopDialogs.cs` / `installer/SetupForm.cs`)**:
+  - WinForms・Avalonia 双方の ZIP 展開進捗画面で、進捗サマリーと長い処理中ファイル名（独立した折り返し・選択コピー・スクロール領域）を分離し、プログレスバーとキャンセルボタンを下部固定。
+  - `SetupForm.cs` で作業領域を絶対上限とする `ComputeClampedInstallerBounds` を導入し、小解像度・高 DPI モニター移動時の縮小と `_contentHost.AutoScroll` 本文スクロール・操作ボタン常時表示を実現。
+- **回帰テスト追加（Core 951 → 954 件、Windows 固有 37 → 39 件）**:
+  - Core: P2-01 ファイル名誤判定防止、P2-02 S3 バケットルート `HEAD`（200/404/401/403 `ExpiredToken`/403 `AccessDenied`）、P2-03 `DialogLayoutPolicy` 全解像度（1280×720〜3840×2160）×全拡大率（100%〜250%）マトリクス検証。
+  - Windows (`FTPDX.Tests`): 実 WinForms `Form` クランプ・縮小追従・4 ボタン折り返し・長文チェックボックス折り返し検証。
+- Auto-Recovery 3.0・Auto-Command 2.0・Auto-Pipeline・Auto-Turbo・ジャーナル Schema 13・保全マニフェスト Schema 3 は維持。
+
 ## [2.6.31] - 2026-12-26
 
 ### 回帰テストのネスト型修飾・オプション引数名修正（Core 951 件全合格対応）

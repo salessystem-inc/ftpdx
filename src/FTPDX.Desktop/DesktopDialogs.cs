@@ -66,20 +66,96 @@ internal static class DesktopDialogs
     private static string T(string key) => LocalizationManager.T(key);
     private static string T(string key, params object[] args) => LocalizationManager.T(key, args);
 
-    private static Window CreateBaseDialog(string title, double width, double height, DesktopTheme theme, bool resizable = false)
+    private static DialogLayoutBounds ComputeScreenClampedBounds(
+        Window? referenceWindow,
+        double desiredWidth,
+        double desiredHeight,
+        double desiredMinWidth,
+        double desiredMinHeight)
     {
+        int waW = 1280;
+        int waH = 720;
+        double scaling = 1.0;
+        try
+        {
+            var screen = referenceWindow?.Screens?.ScreenFromWindow(referenceWindow)
+                         ?? referenceWindow?.Screens?.Primary;
+            if (screen != null && screen.WorkingArea.Width > 0 && screen.WorkingArea.Height > 0)
+            {
+                waW = screen.WorkingArea.Width;
+                waH = screen.WorkingArea.Height;
+                scaling = screen.Scaling > 0.1 ? screen.Scaling : 1.0;
+            }
+        }
+        catch { }
+
+        return DialogLayoutPolicy.ComputeAvaloniaLogicalBounds(
+            desiredLogicalWidth: desiredWidth,
+            desiredLogicalHeight: desiredHeight,
+            desiredMinLogicalWidth: desiredMinWidth,
+            desiredMinLogicalHeight: desiredMinHeight,
+            physicalWorkAreaWidth: waW,
+            physicalWorkAreaHeight: waH,
+            scaling: scaling);
+    }
+
+    private static void ApplyClampedBoundsToWindow(
+        Window w,
+        Window? referenceWindow,
+        double desiredWidth,
+        double desiredHeight,
+        double desiredMinWidth,
+        double desiredMinHeight,
+        bool shrinkIfOverflow)
+    {
+        var bounds = ComputeScreenClampedBounds(referenceWindow ?? w, desiredWidth, desiredHeight, desiredMinWidth, desiredMinHeight);
+        w.MaxWidth = bounds.MaxWidth;
+        w.MaxHeight = bounds.MaxHeight;
+        w.MinWidth = bounds.MinWidth;
+        w.MinHeight = bounds.MinHeight;
+        if (shrinkIfOverflow)
+        {
+            if (double.IsNaN(w.Width) || w.Width > bounds.MaxWidth) w.Width = bounds.Width;
+            if (double.IsNaN(w.Height) || w.Height > bounds.MaxHeight) w.Height = bounds.Height;
+            if (w.Width < bounds.MinWidth) w.Width = bounds.MinWidth;
+            if (w.Height < bounds.MinHeight) w.Height = bounds.MinHeight;
+        }
+        else
+        {
+            w.Width = bounds.Width;
+            w.Height = bounds.Height;
+        }
+    }
+
+    private static Window CreateBaseDialog(
+        string title,
+        double width,
+        double height,
+        DesktopTheme theme,
+        bool resizable = true,
+        Window? owner = null,
+        double? minWidth = null,
+        double? minHeight = null)
+    {
+        double reqMinW = minWidth ?? Math.Min(width, 360);
+        double reqMinH = minHeight ?? Math.Min(height, 180);
+        var bounds = ComputeScreenClampedBounds(owner, width, height, reqMinW, reqMinH);
         var w = new Window
         {
             Title = title,
-            Width = width,
-            Height = height,
-            MinWidth = Math.Min(width, 360),
-            MinHeight = Math.Min(height, 180),
+            Width = bounds.Width,
+            Height = bounds.Height,
+            MinWidth = bounds.MinWidth,
+            MinHeight = bounds.MinHeight,
+            MaxWidth = bounds.MaxWidth,
+            MaxHeight = bounds.MaxHeight,
             CanResize = resizable,
             WindowStartupLocation = WindowStartupLocation.CenterOwner,
             Background = theme.BgPanel,
             Foreground = theme.TextPrimary
         };
+        w.Opened += (_, _) => ApplyClampedBoundsToWindow(w, w, width, height, reqMinW, reqMinH, shrinkIfOverflow: true);
+        w.ScalingChanged += (_, _) => ApplyClampedBoundsToWindow(w, w, width, height, reqMinW, reqMinH, shrinkIfOverflow: true);
         var icon = DesktopBranding.LoadWindowIcon();
         if (icon != null) w.Icon = icon;
         return w;
@@ -98,10 +174,87 @@ internal static class DesktopDialogs
         return btn;
     }
 
+    private static WrapPanel CreateFooterButtonWrap(params Button[] buttons)
+    {
+        var wrap = new WrapPanel
+        {
+            Orientation = Orientation.Horizontal,
+            HorizontalAlignment = HorizontalAlignment.Right,
+            Margin = new Thickness(0, 12, 0, 0)
+        };
+        foreach (var b in buttons)
+        {
+            b.Margin = new Thickness(8, 0, 0, 6);
+            wrap.Children.Add(b);
+        }
+        return wrap;
+    }
+
+    private static CheckBox MakeWrapCheckBox(
+        string text,
+        bool isChecked = false,
+        bool isEnabled = true,
+        IBrush? foreground = null,
+        Thickness? margin = null)
+    {
+        var tb = new TextBlock
+        {
+            Text = text,
+            TextWrapping = TextWrapping.Wrap
+        };
+        if (foreground != null) tb.Foreground = foreground;
+        var chk = new CheckBox
+        {
+            Content = tb,
+            IsChecked = isChecked,
+            IsEnabled = isEnabled
+        };
+        if (margin.HasValue) chk.Margin = margin.Value;
+        return chk;
+    }
+
+    private static RadioButton MakeWrapRadioButton(
+        string groupName,
+        string text,
+        bool isChecked = false,
+        bool isEnabled = true)
+        => new()
+        {
+            GroupName = groupName,
+            Content = new TextBlock { Text = text, TextWrapping = TextWrapping.Wrap },
+            IsChecked = isChecked,
+            IsEnabled = isEnabled
+        };
+
+    private static SelectableTextBlock MakeSelectableWrappedText(
+        string text,
+        IBrush? foreground = null,
+        FontWeight? fontWeight = null,
+        double? fontSize = null)
+    {
+        var tb = new SelectableTextBlock
+        {
+            Text = text,
+            TextWrapping = TextWrapping.Wrap
+        };
+        if (foreground != null) tb.Foreground = foreground;
+        if (fontWeight.HasValue) tb.FontWeight = fontWeight.Value;
+        if (fontSize.HasValue) tb.FontSize = fontSize.Value;
+        return tb;
+    }
+
+    private static ScrollViewer WrapInBodyScroll(Control content)
+        => new()
+        {
+            Content = content,
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto
+        };
+
     public static async Task ShowBrandedInfoDialogAsync(Window owner, string title, string message, DesktopTheme theme, double width = 560, double height = 360)
     {
         using var logoBmp = DesktopBranding.LoadLogoBitmap(theme.IsDark);
-        var dlg = CreateBaseDialog(title, width, height, theme, resizable: true);
+        var dlg = CreateBaseDialog(title, width, height, theme, resizable: true, owner: owner);
         var root = new DockPanel { Margin = new Thickness(18) };
 
         if (logoBmp != null)
@@ -147,7 +300,7 @@ internal static class DesktopDialogs
 
     public static async Task ShowMessageAsync(Window owner, string title, string message, DesktopTheme theme, bool isError = false)
     {
-        var dlg = CreateBaseDialog(title, 500, 240, theme, resizable: true);
+        var dlg = CreateBaseDialog(title, 500, 240, theme, resizable: true, owner: owner);
         var root = new DockPanel { Margin = new Thickness(16) };
 
         var btnPanel = new StackPanel
@@ -179,7 +332,7 @@ internal static class DesktopDialogs
 
     public static async Task<bool> ShowConfirmAsync(Window owner, string title, string message, DesktopTheme theme, bool dangerAccent = false)
     {
-        var dlg = CreateBaseDialog(title, 520, 260, theme, resizable: true);
+        var dlg = CreateBaseDialog(title, 520, 260, theme, resizable: true, owner: owner);
         var root = new DockPanel { Margin = new Thickness(16) };
 
         var btnPanel = new StackPanel
@@ -214,14 +367,8 @@ internal static class DesktopDialogs
 
     public static async Task<string?> ShowInputAsync(Window owner, string title, string prompt, string defaultValue, DesktopTheme theme, bool isPassword = false)
     {
-        var dlg = CreateBaseDialog(title, 480, 200, theme, resizable: false);
-        var root = new StackPanel { Margin = new Thickness(16), Spacing = 10 };
-        root.Children.Add(new TextBlock
-        {
-            Text = prompt,
-            TextWrapping = TextWrapping.Wrap,
-            Foreground = theme.TextPrimary
-        });
+        var dlg = CreateBaseDialog(title, 500, 230, theme, resizable: true, owner: owner, minWidth: 340, minHeight: 190);
+        var root = new DockPanel { Margin = new Thickness(16) };
 
         var txt = new TextBox
         {
@@ -230,22 +377,19 @@ internal static class DesktopDialogs
             Foreground = theme.TextPrimary
         };
         if (isPassword) txt.PasswordChar = '●';
-        root.Children.Add(txt);
 
-        var btnPanel = new StackPanel
-        {
-            Orientation = Orientation.Horizontal,
-            HorizontalAlignment = HorizontalAlignment.Right,
-            Spacing = 8,
-            Margin = new Thickness(0, 8, 0, 0)
-        };
         var btnCancel = MakeButton(T("common.cancel"), theme);
         var btnOk = MakeButton(T("common.ok"), theme, theme.AccentPrimary);
         btnCancel.Click += (_, _) => dlg.Close(null);
         btnOk.Click += (_, _) => dlg.Close(txt.Text ?? "");
-        btnPanel.Children.Add(btnCancel);
-        btnPanel.Children.Add(btnOk);
+        var btnPanel = CreateFooterButtonWrap(btnCancel, btnOk);
+        DockPanel.SetDock(btnPanel, Dock.Bottom);
         root.Children.Add(btnPanel);
+
+        var body = new StackPanel { Spacing = 10 };
+        body.Children.Add(MakeSelectableWrappedText(prompt, theme.TextPrimary));
+        body.Children.Add(txt);
+        root.Children.Add(WrapInBodyScroll(body));
 
         dlg.Content = root;
         return await dlg.ShowDialog<string?>(owner);
@@ -257,7 +401,7 @@ internal static class DesktopDialogs
         ProtocolAdvancedOptions current,
         DesktopTheme theme)
     {
-        var dlg = CreateBaseDialog($"{protocol} — {T("action.remote_archive_settings").TrimEnd('.')}", 560, 420, theme, resizable: true);
+        var dlg = CreateBaseDialog($"{protocol} — {T("action.remote_archive_settings").TrimEnd('.')}", 560, 440, theme, resizable: true, owner: owner);
         var root = new DockPanel { Margin = new Thickness(16) };
 
         var btnPanel = new StackPanel
@@ -315,8 +459,8 @@ internal static class DesktopDialogs
         var txtS3Bucket = new TextBox { Text = current.S3Bucket, Watermark = T("proto.s3_bucket_ph") };
         var txtS3Region = new TextBox { Text = string.IsNullOrWhiteSpace(current.S3Region) ? "ap-northeast-1" : current.S3Region };
         var txtS3Token = new TextBox { Text = current.S3SessionToken, Watermark = T("proto.s3_token_ph"), PasswordChar = '●' };
-        var chkPathStyle = new CheckBox { Content = T("proto.s3_path_style"), IsChecked = current.S3ForcePathStyle };
-        var chkS3Http = new CheckBox { Content = T("proto.s3_use_http"), IsChecked = current.S3UseHttp };
+        var chkPathStyle = MakeWrapCheckBox(T("proto.s3_path_style"), isChecked: current.S3ForcePathStyle, margin: new Thickness(0, 0, 14, 4));
+        var chkS3Http = MakeWrapCheckBox(T("proto.s3_use_http"), isChecked: current.S3UseHttp, margin: new Thickness(0, 0, 14, 4));
 
         form.Children.Add(new TextBlock { Text = T("proto.s3_bucket_label"), FontWeight = FontWeight.SemiBold, Margin = new Thickness(0, 6, 0, 0) });
         form.Children.Add(txtS3Bucket);
@@ -324,12 +468,12 @@ internal static class DesktopDialogs
         form.Children.Add(txtS3Region);
         form.Children.Add(new TextBlock { Text = T("proto.s3_token_label"), FontWeight = FontWeight.SemiBold });
         form.Children.Add(txtS3Token);
-        var s3Flags = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 16 };
+        var s3Flags = new WrapPanel { Orientation = Orientation.Horizontal };
         s3Flags.Children.Add(chkPathStyle);
         s3Flags.Children.Add(chkS3Http);
         form.Children.Add(s3Flags);
 
-        root.Children.Add(new ScrollViewer { Content = form });
+        root.Children.Add(WrapInBodyScroll(form));
 
         btnCancel.Click += (_, _) => dlg.Close(null);
         btnOk.Click += (_, _) => dlg.Close(new ProtocolAdvancedOptions(
@@ -353,7 +497,7 @@ internal static class DesktopDialogs
 
     public static async Task ShowSftpKnownHostsDialogAsync(Window owner, DesktopTheme theme)
     {
-        var dlg = CreateBaseDialog(T("sftp.known_hosts_title"), 720, 440, theme, resizable: true);
+        var dlg = CreateBaseDialog(T("sftp.known_hosts_title"), 720, 440, theme, resizable: true, owner: owner);
         var root = new DockPanel { Margin = new Thickness(14) };
 
         var lblDesc = new TextBlock
@@ -430,28 +574,18 @@ internal static class DesktopDialogs
 
     public static async Task<UploadOverwriteDecision> ShowUploadOverwriteDialogAsync(Window owner, UploadOverwritePromptInfo info, DesktopTheme theme, ActiveServerContext? serverContext = null)
     {
-        var dlg = CreateBaseDialog(T("overwrite.title"), 580, 320, theme, resizable: false);
+        var dlg = CreateBaseDialog(T("overwrite.title"), 620, 380, theme, resizable: true, owner: owner, minWidth: 400, minHeight: 260);
         var root = new DockPanel { Margin = new Thickness(16) };
 
-        var btnPanel = new StackPanel
-        {
-            Orientation = Orientation.Horizontal,
-            HorizontalAlignment = HorizontalAlignment.Right,
-            Spacing = 8,
-            Margin = new Thickness(0, 12, 0, 0)
-        };
         var btnOverwrite = MakeButton(T("overwrite.btn_overwrite"), theme, theme.AccentWarning);
         var btnSkip = MakeButton(T("overwrite.btn_skip"), theme);
         var btnSkipAll = MakeButton(T("overwrite.btn_skip_all"), theme);
         var btnCancel = MakeButton(T("overwrite.btn_cancel"), theme, theme.AccentDanger);
-        btnPanel.Children.Add(btnOverwrite);
-        btnPanel.Children.Add(btnSkip);
-        btnPanel.Children.Add(btnSkipAll);
-        btnPanel.Children.Add(btnCancel);
+        var btnPanel = CreateFooterButtonWrap(btnOverwrite, btnSkip, btnSkipAll, btnCancel);
         DockPanel.SetDock(btnPanel, Dock.Bottom);
         root.Children.Add(btnPanel);
 
-        var chkAlways = new CheckBox { Content = T("overwrite.always_check"), Margin = new Thickness(0, 8, 0, 0) };
+        var chkAlways = MakeWrapCheckBox(T("overwrite.always_check"), isChecked: false, margin: new Thickness(0, 8, 0, 0));
 
         string remSizeText = info.RemoteSize >= 0 ? ThemePalette.FormatBytes(info.RemoteSize) : T("overwrite.unknown");
         string remModText = FtpTransferEngine.FormatRemoteModifiedForLocalDisplay(info.RemoteModified, T("overwrite.unknown"));
@@ -463,18 +597,18 @@ internal static class DesktopDialogs
             IBrush envFg = ServerProtectionHelper.IsValidHexColor(serverContext.AccentColorHex)
                 ? new SolidColorBrush(Color.Parse(serverContext.AccentColorHex))
                 : theme.AccentPrimary;
-            content.Children.Add(new TextBlock { Text = ServerProtectionHelper.FormatSessionBadgeText(serverContext, T), Foreground = envFg, FontWeight = FontWeight.Bold, TextWrapping = TextWrapping.Wrap });
+            content.Children.Add(MakeSelectableWrappedText(ServerProtectionHelper.FormatSessionBadgeText(serverContext, T), envFg, FontWeight.Bold));
         }
-        content.Children.Add(new TextBlock { Text = T("overwrite.remote_path", info.RemotePath), TextWrapping = TextWrapping.Wrap });
-        content.Children.Add(new TextBlock { Text = T("overwrite.local_info", ThemePalette.FormatBytes(info.LocalSize), info.LocalModified.ToString("yyyy-MM-dd HH:mm:ss")), Foreground = theme.TextSecondary });
-        content.Children.Add(new TextBlock { Text = T("overwrite.remote_info", remSizeText, remModText), Foreground = theme.TextSecondary });
+        content.Children.Add(MakeSelectableWrappedText(T("overwrite.remote_path", info.RemotePath), theme.TextPrimary, FontWeight.SemiBold));
+        content.Children.Add(new TextBlock { Text = T("overwrite.local_info", ThemePalette.FormatBytes(info.LocalSize), info.LocalModified.ToString("yyyy-MM-dd HH:mm:ss")), Foreground = theme.TextSecondary, TextWrapping = TextWrapping.Wrap });
+        content.Children.Add(new TextBlock { Text = T("overwrite.remote_info", remSizeText, remModText), Foreground = theme.TextSecondary, TextWrapping = TextWrapping.Wrap });
         if (info.MetadataUnavailableWarning)
         {
-            content.Children.Add(new TextBlock { Text = T("overwrite.no_metadata_warn"), Foreground = theme.AccentWarning, FontSize = 11, TextWrapping = TextWrapping.Wrap });
+            content.Children.Add(MakeSelectableWrappedText(T("overwrite.no_metadata_warn"), theme.AccentWarning, fontSize: 11));
         }
         content.Children.Add(chkAlways);
         content.Children.Add(new TextBlock { Text = T("overwrite.always_hint"), FontSize = 11, Foreground = theme.TextSecondary, TextWrapping = TextWrapping.Wrap });
-        root.Children.Add(content);
+        root.Children.Add(WrapInBodyScroll(content));
 
         btnOverwrite.Click += (_, _) => dlg.Close(chkAlways.IsChecked == true ? UploadOverwriteDecision.OverwriteAlways : UploadOverwriteDecision.OverwriteOnce);
         btnSkip.Click += (_, _) => dlg.Close(UploadOverwriteDecision.SkipOnce);
@@ -499,7 +633,8 @@ internal static class DesktopDialogs
             900,
             600,
             theme,
-            resizable: true);
+            resizable: true,
+            owner: owner);
 
         var root = new DockPanel { Margin = new Thickness(14) };
 
@@ -619,28 +754,19 @@ internal static class DesktopDialogs
         string currentTrashDir,
         DesktopTheme theme)
     {
-        var dlg = CreateBaseDialog(T("remote_archive.dlg_title"), 600, 390, theme, resizable: true);
+        var dlg = CreateBaseDialog(T("remote_archive.dlg_title"), 600, 410, theme, resizable: true, owner: owner);
         var root = new DockPanel { Margin = new Thickness(16) };
 
-        var btnPanel = new StackPanel
-        {
-            Orientation = Orientation.Horizontal,
-            HorizontalAlignment = HorizontalAlignment.Right,
-            Spacing = 8,
-            Margin = new Thickness(0, 12, 0, 0)
-        };
         var btnReset = MakeButton(T("remote_archive.reset_default"), theme);
         var btnCancel = MakeButton(T("common.cancel"), theme);
         var btnOk = MakeButton(T("common.ok"), theme, theme.AccentPrimary);
-        btnPanel.Children.Add(btnReset);
-        btnPanel.Children.Add(btnCancel);
-        btnPanel.Children.Add(btnOk);
+        var btnPanel = CreateFooterButtonWrap(btnReset, btnCancel, btnOk);
         DockPanel.SetDock(btnPanel, Dock.Bottom);
         root.Children.Add(btnPanel);
 
-        var rbOff = new RadioButton { GroupName = "ArchiveMode", Content = T("remote_archive.radio_off"), IsChecked = currentMode == RemoteOldFileArchiveMode.Off };
-        var rbRename = new RadioButton { GroupName = "ArchiveMode", Content = T("remote_archive.radio_rename"), IsChecked = currentMode == RemoteOldFileArchiveMode.RenameInPlace };
-        var rbTrash = new RadioButton { GroupName = "ArchiveMode", Content = T("remote_archive.radio_trash"), IsChecked = currentMode == RemoteOldFileArchiveMode.MoveToTrashDir };
+        var rbOff = MakeWrapRadioButton("ArchiveMode", T("remote_archive.radio_off"), isChecked: currentMode == RemoteOldFileArchiveMode.Off);
+        var rbRename = MakeWrapRadioButton("ArchiveMode", T("remote_archive.radio_rename"), isChecked: currentMode == RemoteOldFileArchiveMode.RenameInPlace);
+        var rbTrash = MakeWrapRadioButton("ArchiveMode", T("remote_archive.radio_trash"), isChecked: currentMode == RemoteOldFileArchiveMode.MoveToTrashDir);
         var txtTrash = new TextBox
         {
             Text = string.IsNullOrWhiteSpace(currentTrashDir) ? FtpTransferEngine.DefaultRemoteArchiveTrashDir : currentTrashDir,
@@ -665,7 +791,7 @@ internal static class DesktopDialogs
         body.Children.Add(new TextBlock { Text = T("remote_archive.trash_dir_label"), FontWeight = FontWeight.SemiBold, Margin = new Thickness(0, 6, 0, 0) });
         body.Children.Add(txtTrash);
         body.Children.Add(new TextBlock { Text = T("remote_archive.security_tip"), FontSize = 11, Foreground = theme.AccentWarning, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 6, 0, 0) });
-        root.Children.Add(new ScrollViewer { Content = body });
+        root.Children.Add(WrapInBodyScroll(body));
 
         btnCancel.Click += (_, _) => dlg.Close(null);
         btnOk.Click += async (_, _) =>
@@ -716,7 +842,7 @@ internal static class DesktopDialogs
             return;
         }
 
-        var dlg = CreateBaseDialog(T("recovery.title"), 920, 620, theme, resizable: true);
+        var dlg = CreateBaseDialog(T("recovery.title"), 920, 620, theme, resizable: true, owner: owner);
         var root = new DockPanel { Margin = new Thickness(14) };
         bool busy = false;
 
@@ -1322,30 +1448,28 @@ internal static class DesktopDialogs
         IniPreviewSummary preview,
         DesktopTheme theme)
     {
-        var dlg = CreateBaseDialog(T("ini.dlg_import_title"), 520, 340, theme, resizable: false);
+        var dlg = CreateBaseDialog(T("ini.dlg_import_title"), 540, 380, theme, resizable: true, owner: owner, minWidth: 380, minHeight: 260);
         var root = new DockPanel { Margin = new Thickness(16) };
 
-        var btnPanel = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, Spacing = 8, Margin = new Thickness(0, 12, 0, 0) };
         var btnCancel = MakeButton(T("common.cancel"), theme);
         var btnOk = MakeButton(T("ini.dlg_import_ok"), theme, theme.AccentPrimary);
-        btnPanel.Children.Add(btnCancel);
-        btnPanel.Children.Add(btnOk);
+        var btnPanel = CreateFooterButtonWrap(btnCancel, btnOk);
         DockPanel.SetDock(btnPanel, Dock.Bottom);
         root.Children.Add(btnPanel);
 
-        var rbMerge = new RadioButton { GroupName = "IniMode", Content = T("ini.dlg_import_merge"), IsChecked = true };
-        var rbReplace = new RadioButton { GroupName = "IniMode", Content = T("ini.dlg_import_replace") };
-        var chkGroup = new CheckBox { Content = T("ini.dlg_import_group"), IsChecked = true };
+        var rbMerge = MakeWrapRadioButton("IniMode", T("ini.dlg_import_merge"), isChecked: true);
+        var rbReplace = MakeWrapRadioButton("IniMode", T("ini.dlg_import_replace"));
+        var chkGroup = MakeWrapCheckBox(T("ini.dlg_import_group"), isChecked: true);
         var txtMaster = new TextBox { PasswordChar = '●' };
 
         var body = new StackPanel { Spacing = 8 };
-        body.Children.Add(new TextBlock { Text = T("ini.dlg_import_summary", fileName, preview.HostCount, preview.GroupCount, preview.EncryptedPasswordCount, preview.DetectedEncodingName), TextWrapping = TextWrapping.Wrap });
+        body.Children.Add(MakeSelectableWrappedText(T("ini.dlg_import_summary", fileName, preview.HostCount, preview.GroupCount, preview.EncryptedPasswordCount, preview.DetectedEncodingName), theme.TextPrimary));
         body.Children.Add(rbMerge);
         body.Children.Add(rbReplace);
         body.Children.Add(chkGroup);
-        body.Children.Add(new TextBlock { Text = T("ini.dlg_import_master"), Margin = new Thickness(0, 4, 0, 0) });
+        body.Children.Add(new TextBlock { Text = T("ini.dlg_import_master"), TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 4, 0, 0) });
         body.Children.Add(txtMaster);
-        root.Children.Add(body);
+        root.Children.Add(WrapInBodyScroll(body));
 
         btnCancel.Click += (_, _) => dlg.Close(null);
         btnOk.Click += (_, _) => dlg.Close(new IniImportDialogOptions(rbReplace.IsChecked == true, chkGroup.IsChecked == true, txtMaster.Text ?? ""));
@@ -1355,20 +1479,18 @@ internal static class DesktopDialogs
 
     public static async Task<IniExportDialogOptions?> ShowIniExportOptionsDialogAsync(Window owner, int exportableCount, DesktopTheme theme)
     {
-        var dlg = CreateBaseDialog(T("ini.dlg_export_title"), 540, 340, theme, resizable: false);
+        var dlg = CreateBaseDialog(T("ini.dlg_export_title"), 580, 390, theme, resizable: true, owner: owner, minWidth: 400, minHeight: 280);
         var root = new DockPanel { Margin = new Thickness(16) };
 
-        var btnPanel = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, Spacing = 8, Margin = new Thickness(0, 12, 0, 0) };
         var btnCancel = MakeButton(T("common.cancel"), theme);
         var btnOk = MakeButton(T("ini.dlg_export_ok"), theme, theme.AccentPrimary);
-        btnPanel.Children.Add(btnCancel);
-        btnPanel.Children.Add(btnOk);
+        var btnPanel = CreateFooterButtonWrap(btnCancel, btnOk);
         DockPanel.SetDock(btnPanel, Dock.Bottom);
         root.Children.Add(btnPanel);
 
-        var chkPass = new CheckBox { Content = T("ini.dlg_export_pass"), IsChecked = false };
+        var chkPass = MakeWrapCheckBox(T("ini.dlg_export_pass"), isChecked: false);
         var txtMaster = new TextBox { PasswordChar = '●', IsEnabled = false };
-        var chkWeak = new CheckBox { Content = T("ini.dlg_export_weak_compat"), IsChecked = false, IsEnabled = false };
+        var chkWeak = MakeWrapCheckBox(T("ini.dlg_export_weak_compat"), isChecked: false, isEnabled: false, foreground: theme.AccentWarning);
 
         void SyncExportPassInputs()
         {
@@ -1388,7 +1510,7 @@ internal static class DesktopDialogs
         body.Children.Add(new TextBlock { Text = T("ini.dlg_export_master"), TextWrapping = TextWrapping.Wrap });
         body.Children.Add(txtMaster);
         body.Children.Add(chkWeak);
-        root.Children.Add(body);
+        root.Children.Add(WrapInBodyScroll(body));
 
         btnCancel.Click += (_, _) => dlg.Close(null);
         btnOk.Click += async (_, _) =>
@@ -1437,7 +1559,7 @@ internal static class DesktopDialogs
         IReadOnlyList<ResolvedUnknownLocalTargetInfo> targets,
         DesktopTheme theme)
     {
-        var dlg = CreateBaseDialog(T("msg.confirm_unknown_targets_title"), 640, 400, theme, resizable: true);
+        var dlg = CreateBaseDialog(T("msg.confirm_unknown_targets_title"), 640, 400, theme, resizable: true, owner: owner);
         var root = new DockPanel { Margin = new Thickness(16) };
 
         int totalFiles = targets.Sum(t => t.FileCount);
@@ -1526,29 +1648,17 @@ internal static class DesktopDialogs
     {
         RemotePermissions initialPerms = initialState.InitialPermissions ?? default;
         string currentPermLabel = initialState.CurrentPermissionsLabel;
-        var dlg = CreateBaseDialog(T("chmod.title"), 520, allowRecursive ? 485 : 405, theme, resizable: false);
+        var dlg = CreateBaseDialog(T("chmod.title"), 560, allowRecursive ? 520 : 440, theme, resizable: true, owner: owner, minWidth: 380, minHeight: 320);
         var root = new DockPanel { Margin = new Thickness(16) };
 
-        var btnPanel = new StackPanel
-        {
-            Orientation = Orientation.Horizontal,
-            HorizontalAlignment = HorizontalAlignment.Right,
-            Spacing = 8,
-            Margin = new Thickness(0, 12, 0, 0)
-        };
         var btnCancel = MakeButton(T("common.cancel"), theme);
         var btnOk = MakeButton(T("common.ok"), theme, theme.AccentPrimary);
-        btnPanel.Children.Add(btnCancel);
-        btnPanel.Children.Add(btnOk);
+        var btnPanel = CreateFooterButtonWrap(btnCancel, btnOk);
         DockPanel.SetDock(btnPanel, Dock.Bottom);
         root.Children.Add(btnPanel);
 
         var body = new StackPanel { Spacing = 9 };
-        body.Children.Add(new TextBlock
-        {
-            Text = $"{targetSummary}\n{T("chmod.current", currentPermLabel)}\n[{connectionDisplay}]",
-            TextWrapping = TextWrapping.Wrap
-        });
+        body.Children.Add(MakeSelectableWrappedText($"{targetSummary}\n{T("chmod.current", currentPermLabel)}\n[{connectionDisplay}]", theme.TextPrimary));
 
         var grid = new Grid
         {
@@ -1591,11 +1701,11 @@ internal static class DesktopDialogs
         body.Children.Add(grid);
 
         // P2-05 (v1.1.29): 特殊権限 (SetUID / SetGID / Sticky) は既定で各対象の既存値を保持し、明示変更時のみ適用
-        var chkChangeSpecial = new CheckBox { Content = T("chmod.change_special"), IsChecked = false };
-        var chkSuid = new CheckBox { Content = T("chmod.setuid"), IsChecked = initialPerms.SetUid, IsEnabled = false };
-        var chkSgid = new CheckBox { Content = T("chmod.setgid"), IsChecked = initialPerms.SetGid, IsEnabled = false };
-        var chkSticky = new CheckBox { Content = T("chmod.sticky"), IsChecked = initialPerms.StickyBit, IsEnabled = false };
-        var specialRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10, Margin = new Thickness(18, 0, 0, 0) };
+        var chkChangeSpecial = MakeWrapCheckBox(T("chmod.change_special"), isChecked: false);
+        var chkSuid = MakeWrapCheckBox(T("chmod.setuid"), isChecked: initialPerms.SetUid, isEnabled: false, margin: new Thickness(0, 0, 10, 4));
+        var chkSgid = MakeWrapCheckBox(T("chmod.setgid"), isChecked: initialPerms.SetGid, isEnabled: false, margin: new Thickness(0, 0, 10, 4));
+        var chkSticky = MakeWrapCheckBox(T("chmod.sticky"), isChecked: initialPerms.StickyBit, isEnabled: false, margin: new Thickness(0, 0, 10, 4));
+        var specialRow = new WrapPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(18, 0, 0, 0) };
         specialRow.Children.Add(chkSuid);
         specialRow.Children.Add(chkSgid);
         specialRow.Children.Add(chkSticky);
@@ -1699,11 +1809,12 @@ internal static class DesktopDialogs
             }
         };
 
-        var presetRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
-        presetRow.Children.Add(new TextBlock { Text = T("chmod.presets_label"), VerticalAlignment = VerticalAlignment.Center });
+        var presetRow = new WrapPanel { Orientation = Orientation.Horizontal };
+        presetRow.Children.Add(new TextBlock { Text = T("chmod.presets_label"), VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 8, 4) });
         foreach (string preset in new[] { "755", "644", "600", "700" })
         {
-            var pb = MakeButton(preset, theme);
+            var pb = MakeButton(preset, theme, minWidth: 64);
+            pb.Margin = new Thickness(0, 0, 6, 4);
             string captured = preset;
             pb.Click += (_, _) =>
             {
@@ -1714,17 +1825,15 @@ internal static class DesktopDialogs
         }
         body.Children.Add(presetRow);
 
-        var chkRecursive = new CheckBox
-        {
-            Content = T("chmod.recursive"),
-            IsChecked = false,
-            IsEnabled = allowRecursive,
-            IsVisible = allowRecursive
-        };
-        var radAll = new RadioButton { Content = T("chmod.scope_all"), IsChecked = true, IsEnabled = false, GroupName = "ChmodScope" };
-        var radFiles = new RadioButton { Content = T("chmod.scope_files"), IsEnabled = false, GroupName = "ChmodScope" };
-        var radDirs = new RadioButton { Content = T("chmod.scope_dirs"), IsEnabled = false, GroupName = "ChmodScope" };
-        var scopeRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10, Margin = new Thickness(18, 0, 0, 0), IsVisible = allowRecursive };
+        var chkRecursive = MakeWrapCheckBox(T("chmod.recursive"), isChecked: false, isEnabled: allowRecursive);
+        chkRecursive.IsVisible = allowRecursive;
+        var radAll = MakeWrapRadioButton("ChmodScope", T("chmod.scope_all"), isChecked: true, isEnabled: false);
+        radAll.Margin = new Thickness(0, 0, 10, 4);
+        var radFiles = MakeWrapRadioButton("ChmodScope", T("chmod.scope_files"), isChecked: false, isEnabled: false);
+        radFiles.Margin = new Thickness(0, 0, 10, 4);
+        var radDirs = MakeWrapRadioButton("ChmodScope", T("chmod.scope_dirs"), isChecked: false, isEnabled: false);
+        radDirs.Margin = new Thickness(0, 0, 10, 4);
+        var scopeRow = new WrapPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(18, 0, 0, 0), IsVisible = allowRecursive };
         scopeRow.Children.Add(radAll);
         scopeRow.Children.Add(radFiles);
         scopeRow.Children.Add(radDirs);
@@ -1738,7 +1847,7 @@ internal static class DesktopDialogs
         body.Children.Add(chkRecursive);
         body.Children.Add(scopeRow);
 
-        root.Children.Add(body);
+        root.Children.Add(WrapInBodyScroll(body));
 
         btnCancel.Click += (_, _) => dlg.Close(null);
         btnOk.Click += async (_, _) =>
@@ -1804,14 +1913,14 @@ internal static class DesktopDialogs
         bool isAmazonS3 = false)
     {
         SiteProtectionDialogResult? result = null;
-        var win = CreateBaseDialog(T("site_dlg.title"), 600, 480, theme, resizable: true);
+        var win = CreateBaseDialog(T("site_dlg.title"), 620, 500, theme, resizable: true, owner: owner);
 
         var root = new DockPanel { Margin = new Thickness(14) };
         var lblHeader = new TextBlock { Text = T("site_dlg.header", bookmarkLabel), FontWeight = FontWeight.Bold, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 8) };
         DockPanel.SetDock(lblHeader, Dock.Top);
 
         var lblErr = new TextBlock { Foreground = theme.AccentDanger, TextWrapping = TextWrapping.Wrap, IsVisible = false, Margin = new Thickness(0, 6, 0, 0) };
-        var btnBar = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, Spacing = 8, Margin = new Thickness(0, 10, 0, 0) };
+        var btnBar = new WrapPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(0, 10, 0, 0) };
         var btnCancel = MakeButton(T("common.cancel"), theme);
         var btnApplyOnly = MakeButton(T("site_dlg.apply_unsaved_btn"), theme);
         var btnApplySave = MakeButton(T("site_dlg.apply_and_save_btn"), theme, theme.AccentPrimary);
@@ -1842,7 +1951,7 @@ internal static class DesktopDialogs
             RefreshSwatch();
         };
         RefreshSwatch();
-        var colorRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        var colorRow = new WrapPanel { Orientation = Orientation.Horizontal };
         colorRow.Children.Add(txtColor); colorRow.Children.Add(swatch); colorRow.Children.Add(btnResetColor);
         pnlEnv.Children.Add(new TextBlock { Text = T("site_dlg.color_label") }); pnlEnv.Children.Add(colorRow);
         var tabEnv = new TabItem { Header = T("site_dlg.tab_env"), Content = new ScrollViewer { Content = pnlEnv } };
@@ -1850,7 +1959,7 @@ internal static class DesktopDialogs
         var pnlProt = new StackPanel { Spacing = 8, Margin = new Thickness(8) };
         var cmbProtect = new ComboBox { ItemsSource = new[] { T("protect.normal"), T("protect.strict_confirm"), T("protect.read_only") }, SelectedIndex = Math.Clamp((int)current.ProtectionLevel, 0, 2), HorizontalAlignment = HorizontalAlignment.Stretch };
         pnlProt.Children.Add(new TextBlock { Text = T("site_dlg.protect_label") }); pnlProt.Children.Add(cmbProtect);
-        var chkReqBackup = new CheckBox { Content = T("site_dlg.require_backup"), IsChecked = current.RequireUploadBackupOnOverwrite };
+        var chkReqBackup = MakeWrapCheckBox(T("site_dlg.require_backup"), isChecked: current.RequireUploadBackupOnOverwrite);
         pnlProt.Children.Add(chkReqBackup);
         var cmbUploadMode = new ComboBox
         {
@@ -1918,7 +2027,7 @@ internal static class DesktopDialogs
         var tabWs = new TabItem { Header = T("site_dlg.tab_workspace"), Content = new ScrollViewer { Content = pnlWs } };
 
         var pnlCmp = new StackPanel { Spacing = 8, Margin = new Thickness(8) };
-        var chkSyncDef = new CheckBox { Content = T("site_dlg.sync_default"), IsChecked = current.EnableSyncBrowsing };
+        var chkSyncDef = MakeWrapCheckBox(T("site_dlg.sync_default"), isChecked: current.EnableSyncBrowsing);
         pnlCmp.Children.Add(chkSyncDef);
         var cmbCaseMode = new ComboBox { ItemsSource = new[] { T("case_mode.auto"), T("case_mode.sensitive"), T("case_mode.insensitive") }, SelectedIndex = isAmazonS3 ? (int)FilenameCaseSensitivityMode.CaseSensitive : Math.Clamp((int)current.FilenameCaseSensitivity, 0, 2), IsEnabled = !isAmazonS3, HorizontalAlignment = HorizontalAlignment.Stretch };
         pnlCmp.Children.Add(new TextBlock { Text = T("site_dlg.case_mode_label") }); pnlCmp.Children.Add(cmbCaseMode);
@@ -1957,7 +2066,7 @@ internal static class DesktopDialogs
 
         btnApplyOnly.Click += (_, _) => Commit(saveNow: false);
         btnApplySave.Click += (_, _) => Commit(saveNow: true);
-        btnBar.Children.Add(btnCancel); btnBar.Children.Add(btnApplyOnly); btnBar.Children.Add(btnApplySave);
+        btnCancel.Margin = new Thickness(8, 0, 0, 6); btnApplyOnly.Margin = new Thickness(8, 0, 0, 6); btnApplySave.Margin = new Thickness(8, 0, 0, 6); btnBar.Children.Add(btnCancel); btnBar.Children.Add(btnApplyOnly); btnBar.Children.Add(btnApplySave);
         var footerStack = new StackPanel(); footerStack.Children.Add(lblErr); footerStack.Children.Add(btnBar);
         DockPanel.SetDock(footerStack, Dock.Bottom);
         root.Children.Add(lblHeader); root.Children.Add(footerStack); root.Children.Add(tabs);
@@ -1972,7 +2081,7 @@ internal static class DesktopDialogs
         DesktopTheme theme,
         Action? onCopied = null)
     {
-        var win = CreateBaseDialog(T("fail.detail_title"), 640, 340, theme, resizable: true);
+        var win = CreateBaseDialog(T("fail.detail_title"), 640, 360, theme, resizable: true, owner: owner);
         var root = new DockPanel { Margin = new Thickness(14) };
 
         var btnBar = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, Spacing = 8, Margin = new Thickness(0, 10, 0, 0) };
@@ -2024,7 +2133,7 @@ internal static class DesktopDialogs
         DesktopTheme theme)
     {
         bool confirmed = false;
-        var win = CreateBaseDialog(title, 620, 440, theme, resizable: true);
+        var win = CreateBaseDialog(title, 640, 460, theme, resizable: true, owner: owner);
 
         IBrush accentBrush = ServerProtectionHelper.IsValidHexColor(accentHex)
             ? new SolidColorBrush(Color.Parse(accentHex))
@@ -2048,15 +2157,13 @@ internal static class DesktopDialogs
         };
         DockPanel.SetDock(headerBanner, Dock.Top);
 
-        var btnBar = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, Spacing = 8, Margin = new Thickness(0, 10, 0, 0) };
         var btnCancel = MakeButton(T("common.cancel"), theme);
         var btnProceed = MakeButton(confirmButtonText, theme, accentBrush);
         btnProceed.Foreground = headerFg;
         btnProceed.FontWeight = FontWeight.Bold;
         btnCancel.Click += (_, _) => win.Close();
         btnProceed.Click += (_, _) => { confirmed = true; win.Close(); };
-        btnBar.Children.Add(btnCancel);
-        btnBar.Children.Add(btnProceed);
+        var btnBar = CreateFooterButtonWrap(btnCancel, btnProceed);
         DockPanel.SetDock(btnBar, Dock.Bottom);
 
         var txtBody = new TextBox
@@ -2086,9 +2193,7 @@ internal static class DesktopDialogs
         DesktopTheme theme,
         bool isOverwriteWarning)
     {
-        var dlg = CreateBaseDialog(title, 600, 430, theme, resizable: true);
-        dlg.MinWidth = 480;
-        dlg.MinHeight = 340;
+        var dlg = CreateBaseDialog(title, 620, 450, theme, resizable: true, owner: owner, minWidth: 440, minHeight: 300);
         var root = new DockPanel { Margin = new Thickness(16) };
 
         var lblHead = new TextBlock
@@ -2102,13 +2207,11 @@ internal static class DesktopDialogs
         };
         DockPanel.SetDock(lblHead, Dock.Top);
 
-        var chkSkip = new CheckBox
-        {
-            Content = T("msg.upload_confirm_skip_future"),
-            IsChecked = false,
-            Foreground = theme.TextSecondary,
-            Margin = new Thickness(0, 10, 0, 6)
-        };
+        var chkSkip = MakeWrapCheckBox(
+            T("msg.upload_confirm_skip_future"),
+            isChecked: false,
+            foreground: theme.TextSecondary,
+            margin: new Thickness(0, 10, 0, 6));
         DockPanel.SetDock(chkSkip, Dock.Bottom);
 
         var btnPanel = new StackPanel
@@ -2153,9 +2256,7 @@ internal static class DesktopDialogs
         string defaultFolderName,
         DesktopTheme theme)
     {
-        var dlg = CreateBaseDialog(T("zip.dlg_title"), 580, 350, theme, resizable: true);
-        dlg.MinWidth = 480;
-        dlg.MinHeight = 310;
+        var dlg = CreateBaseDialog(T("zip.dlg_title"), 580, 370, theme, resizable: true, owner: owner, minWidth: 420, minHeight: 280);
         var root = new DockPanel { Margin = new Thickness(16) };
 
         var stack = new StackPanel { Spacing = 8 };
@@ -2164,7 +2265,7 @@ internal static class DesktopDialogs
         var txtFolder = new TextBox { Text = defaultFolderName, Background = theme.BgInput, Foreground = theme.TextPrimary };
         var lblPreview = new TextBlock { Foreground = theme.TextSecondary, FontSize = 11, TextWrapping = TextWrapping.Wrap };
         var lblNote = new TextBlock { Text = T("zip.dlg_note"), Foreground = theme.TextSecondary, FontSize = 11, TextWrapping = TextWrapping.Wrap };
-        var chkOverwrite = new CheckBox { Content = T("zip.dlg_overwrite"), IsChecked = false };
+        var chkOverwrite = MakeWrapCheckBox(T("zip.dlg_overwrite"), isChecked: false);
 
         void UpdatePreview()
         {
@@ -2219,7 +2320,7 @@ internal static class DesktopDialogs
         DockPanel.SetDock(btnPanel, Dock.Bottom);
 
         root.Children.Add(btnPanel);
-        root.Children.Add(new ScrollViewer { Content = stack });
+        root.Children.Add(WrapInBodyScroll(stack));
         dlg.Content = root;
 
         return await dlg.ShowDialog<ExtractZipDialogResult?>(owner);
@@ -2233,18 +2334,26 @@ internal static class DesktopDialogs
         DesktopTheme theme)
     {
         using var cts = new CancellationTokenSource();
-        var dlg = CreateBaseDialog(T("zip.progress_title"), 520, 195, theme, resizable: false);
-        dlg.MinWidth = 440;
-        dlg.MinHeight = 180;
+        var dlg = CreateBaseDialog(T("zip.progress_title"), 540, 250, theme, resizable: true, owner: owner, minWidth: 380, minHeight: 220);
         var root = new DockPanel { Margin = new Thickness(16) };
 
         var lblStatus = new TextBlock
         {
             Text = T("zip.progress_preparing"),
+            FontWeight = FontWeight.SemiBold,
             TextWrapping = TextWrapping.Wrap,
-            Margin = new Thickness(0, 0, 0, 10)
+            Margin = new Thickness(0, 0, 0, 8)
         };
         DockPanel.SetDock(lblStatus, Dock.Top);
+
+        var btnCancel = MakeButton(T("common.cancel"), theme, theme.AccentDanger);
+        btnCancel.Click += (_, _) =>
+        {
+            btnCancel.IsEnabled = false;
+            cts.Cancel();
+        };
+        var btnPanel = CreateFooterButtonWrap(btnCancel);
+        DockPanel.SetDock(btnPanel, Dock.Bottom);
 
         var progBar = new ProgressBar
         {
@@ -2253,27 +2362,29 @@ internal static class DesktopDialogs
             Value = 0,
             IsIndeterminate = true,
             Height = 16,
-            Margin = new Thickness(0, 0, 0, 12)
+            Margin = new Thickness(0, 10, 0, 2)
         };
-        DockPanel.SetDock(progBar, Dock.Top);
+        DockPanel.SetDock(progBar, Dock.Bottom);
 
-        var btnPanel = new StackPanel
+        // v2.6.32 (P2-06): 長いファイル名を独立した折り返し・選択コピー・スクロール領域へ分離し、
+        // プログレスバーとキャンセルボタンを下部に常時固定する。
+        var txtCurrentEntry = new TextBox
         {
-            Orientation = Orientation.Horizontal,
-            HorizontalAlignment = HorizontalAlignment.Right
+            Text = Path.GetFileName(zipFilePath),
+            IsReadOnly = true,
+            AcceptsReturn = false,
+            TextWrapping = TextWrapping.Wrap,
+            Background = theme.BgSubPanel,
+            Foreground = theme.TextSecondary,
+            BorderBrush = theme.BorderBrush,
+            MinHeight = 44
         };
-        var btnCancel = MakeButton(T("common.cancel"), theme, theme.AccentDanger);
-        btnCancel.Click += (_, _) =>
-        {
-            btnCancel.IsEnabled = false;
-            cts.Cancel();
-        };
-        btnPanel.Children.Add(btnCancel);
-        DockPanel.SetDock(btnPanel, Dock.Bottom);
+        ScrollViewer.SetVerticalScrollBarVisibility(txtCurrentEntry, ScrollBarVisibility.Auto);
 
         root.Children.Add(lblStatus);
-        root.Children.Add(progBar);
         root.Children.Add(btnPanel);
+        root.Children.Add(progBar);
+        root.Children.Add(txtCurrentEntry);
         dlg.Content = root;
 
         bool canceled = false;
@@ -2290,7 +2401,9 @@ internal static class DesktopDialogs
                     progBar.Maximum = Math.Max(1, p.TotalFiles);
                     progBar.Value = Math.Clamp(p.ProcessedFiles, 0, p.TotalFiles);
                 }
-                lblStatus.Text = T("zip.progress_status", p.ProcessedFiles, p.TotalFiles, ThemePalette.FormatBytes(p.ExtractedBytes), ThemePalette.FormatBytes(p.TotalDeclaredBytes), Path.GetFileName(p.CurrentEntryName));
+                string entryDisplay = string.IsNullOrWhiteSpace(p.CurrentEntryName) ? "" : p.CurrentEntryName;
+                lblStatus.Text = T("zip.progress_status", p.ProcessedFiles, p.TotalFiles, ThemePalette.FormatBytes(p.ExtractedBytes), ThemePalette.FormatBytes(p.TotalDeclaredBytes), "").TrimEnd(' ', '-', '—', ':');
+                txtCurrentEntry.Text = entryDisplay;
             });
         });
 

@@ -604,30 +604,120 @@ public static class TransferConcurrencyPolicy
     /// ワーカー再試行や自動補充を行ってはならないセキュリティ拒否エラーを判定する。
     /// </summary>
     public static bool IsSecurityRejectionConnectError(Exception? ex)
+        => IsStructuredOrTransportSecurityRejection(ex, includeNonRetryableTransferException: true);
+
+    /// <summary>
+    /// v2.6.32 (P2-01): 例外型・構造化エラー理由を最優先で判定し、対象ファイル名やリモートパス
+    /// （例: /assets/certificate.png, /js/fingerprint.js, /documents/証明書.pdf）による
+    /// セッション全体のセキュリティ拒否への誤分類を構造的に防止する。
+    /// </summary>
+    internal static bool IsStructuredOrTransportSecurityRejection(Exception? ex, bool includeNonRetryableTransferException)
     {
         Exception? cur = ex;
         while (cur != null)
         {
-            if (cur is AuthenticationException || cur is NonRetryableTransferException)
+            if (cur is RemoteSecurityRejectionException || cur is AuthenticationException)
+                return true;
+            if (includeNonRetryableTransferException && cur is NonRetryableTransferException)
                 return true;
 
-            string m = (cur.Message ?? "").Trim();
-            if (m.Length > 0 &&
-                (m.Contains("host key", StringComparison.OrdinalIgnoreCase) ||
-                 m.Contains("ホスト鍵", StringComparison.Ordinal) ||
-                 m.Contains("fingerprint", StringComparison.OrdinalIgnoreCase) ||
-                 m.Contains("certificate", StringComparison.OrdinalIgnoreCase) ||
-                 m.Contains("証明書", StringComparison.Ordinal) ||
-                 m.Contains("平文 FTP", StringComparison.OrdinalIgnoreCase) ||
-                 m.Contains("平文ダウングレード", StringComparison.Ordinal) ||
-                 m.Contains("plaintext downgrade", StringComparison.OrdinalIgnoreCase)))
+            // ファイル単位・コマンド単位のプロトコル拒否例外やファイル系 SFTP 例外には
+            // ユーザーファイル名／パスが含まれるため、メッセージ文字列からのセキュリティ拒否推定は行わない。
+            bool isFileOrCommandProtocolException =
+                cur is RemoteProtocolRejectionException ||
+                cur is FtpCommandException ||
+                cur is Renci.SshNet.Common.SftpPathNotFoundException ||
+                cur is Renci.SshNet.Common.SftpPermissionDeniedException;
+
+            if (!isFileOrCommandProtocolException)
             {
-                return true;
+                string sanitized = StripPathAndFileNameTokensForSecurityCheck(cur.Message);
+                if (sanitized.Length > 0 && ContainsUnambiguousSecurityRejectionPhrase(sanitized))
+                {
+                    return true;
+                }
             }
+
             cur = cur.InnerException;
         }
         return false;
     }
+
+    private static string StripPathAndFileNameTokensForSecurityCheck(string? rawMessage)
+    {
+        if (string.IsNullOrWhiteSpace(rawMessage)) return "";
+        // パスセパレータを含むトークン (/assets/certificate.png, C:\docs\証明書.pdf 等) や
+        // 明確なファイル拡張子付きトークン (certificate.png, fingerprint.js, 証明書.pdf 等) を除外して
+        // エラー理由本文のみを評価対象にする。
+        var tokens = rawMessage.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+        var kept = new List<string>(tokens.Length);
+        foreach (string rawTok in tokens)
+        {
+            string tok = rawTok.Trim('(', ')', '[', ']', '{', '}', '"', '\'', ',', ';', ':');
+            if (tok.Length == 0) continue;
+            if (tok.Contains('/') || tok.Contains('\\'))
+            {
+                // "TLS/FTPS" のようなプロトコル表記は残し、ファイルパスらしいトークンを除外
+                if (!string.Equals(tok, "TLS/FTPS", StringComparison.OrdinalIgnoreCase) &&
+                    !string.Equals(tok, "SSL/TLS", StringComparison.OrdinalIgnoreCase) &&
+                    !string.Equals(tok, "FTP/FTPS", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+            }
+            if (LooksLikeFileNameWithExtension(tok))
+            {
+                continue;
+            }
+            kept.Add(rawTok);
+        }
+        return string.Join(' ', kept);
+    }
+
+    private static bool LooksLikeFileNameWithExtension(string token)
+    {
+        int dot = token.LastIndexOf('.');
+        if (dot <= 0 || dot >= token.Length - 1) return false;
+        string ext = token[(dot + 1)..];
+        if (ext.Length < 1 || ext.Length > 8) return false;
+        for (int i = 0; i < ext.Length; i++)
+        {
+            if (!char.IsAsciiLetterOrDigit(ext[i])) return false;
+        }
+        // "TLS1.2" 等のバージョン表記（数字のみ）はファイル拡張子扱いしない
+        bool allDigits = true;
+        for (int i = 0; i < ext.Length; i++)
+        {
+            if (!char.IsAsciiDigit(ext[i])) { allDigits = false; break; }
+        }
+        return !allDigits;
+    }
+
+    private static bool ContainsUnambiguousSecurityRejectionPhrase(string sanitizedMessage)
+        => sanitizedMessage.Contains("host key", StringComparison.OrdinalIgnoreCase) ||
+           sanitizedMessage.Contains("ホスト鍵", StringComparison.Ordinal) ||
+           sanitizedMessage.Contains("fingerprint mismatch", StringComparison.OrdinalIgnoreCase) ||
+           sanitizedMessage.Contains("fingerprint rejected", StringComparison.OrdinalIgnoreCase) ||
+           sanitizedMessage.Contains("フィンガープリント不一致", StringComparison.Ordinal) ||
+           sanitizedMessage.Contains("フィンガープリントが一致", StringComparison.Ordinal) ||
+           sanitizedMessage.Contains("certificate validation", StringComparison.OrdinalIgnoreCase) ||
+           sanitizedMessage.Contains("certificate verify", StringComparison.OrdinalIgnoreCase) ||
+           sanitizedMessage.Contains("certificate is invalid", StringComparison.OrdinalIgnoreCase) ||
+           sanitizedMessage.Contains("remote certificate", StringComparison.OrdinalIgnoreCase) ||
+           sanitizedMessage.Contains("ssl certificate", StringComparison.OrdinalIgnoreCase) ||
+           sanitizedMessage.Contains("tls certificate", StringComparison.OrdinalIgnoreCase) ||
+           sanitizedMessage.Contains("untrusted certificate", StringComparison.OrdinalIgnoreCase) ||
+           sanitizedMessage.Contains("expired certificate", StringComparison.OrdinalIgnoreCase) ||
+           sanitizedMessage.Contains("certificate error", StringComparison.OrdinalIgnoreCase) ||
+           sanitizedMessage.Contains("certificate rejected", StringComparison.OrdinalIgnoreCase) ||
+           sanitizedMessage.Contains("証明書検証", StringComparison.Ordinal) ||
+           sanitizedMessage.Contains("証明書の検証", StringComparison.Ordinal) ||
+           sanitizedMessage.Contains("証明書エラー", StringComparison.Ordinal) ||
+           sanitizedMessage.Contains("証明書が不正", StringComparison.Ordinal) ||
+           sanitizedMessage.Contains("証明書を拒否", StringComparison.Ordinal) ||
+           sanitizedMessage.Contains("平文 FTP", StringComparison.OrdinalIgnoreCase) ||
+           sanitizedMessage.Contains("平文ダウングレード", StringComparison.Ordinal) ||
+           sanitizedMessage.Contains("plaintext downgrade", StringComparison.OrdinalIgnoreCase);
 
     private static bool ContainsClientResourceExhaustionKeyword(string? message)
     {
