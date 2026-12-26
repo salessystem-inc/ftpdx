@@ -1,3 +1,23 @@
+## [2.6.35] - 2026-12-27
+
+### Core 空白パス誤判定修正＆3OS ポップアップ／インストーラー境界条件仕上げ（P2×4 解消）
+- **P2-01 空白を含むファイルパスによるセキュリティ拒否誤判定の根絶 (`RemoteStorageClients.cs` / `TransferPerformanceEngine.cs`)**:
+  - エラー理由と対象パスを構造分離する `RemotePathOperationIOException : IOException` を導入し、WebDAV `PropfindSingleDetailedAsync` の 4xx を `RemoteProtocolRejectionException`、5xx・応答不整合・S3 サーバーエラー等を `RemotePathOperationIOException` へ統一。
+  - `StripPathAndFileNameTokensForSecurityCheck()` で空白分割より前に空白含有パス全体（`: /assets/my host key backup.txt`・`(/documents/古い 証明書検証 資料.pdf)`・インラインパス等）を正規表現で除去するよう強化。
+- **P2-02 同一 DPI の別解像度モニター移動・解像度／作業領域変更への追従 (`ThemePalette.cs` / `MainForm.cs` / `DesktopDialogs.cs` / `installer/SetupForm.cs`)**:
+  - `DialogMonitorSignature` と `DialogLayoutPolicy.HasMonitorOrWorkAreaChanged()` を追加し、同一モニター内ドラッグでの不要な再計算や再帰ループを防ぎつつ、所属モニター・作業領域・DPI 変化時のみ安全に縮小・位置補正。
+  - WinForms（`MainForm.cs`・`SetupForm.cs`）へ `LocationChanged`＋`SystemEvents.DisplaySettingsChanged`（クローズ／破棄時に解除）、Avalonia（`DesktopDialogs.cs`）へ `PositionChanged`＋`Screens.Changed`（クローズ時に解除）を適用。
+- **P2-03 狭幅時のコントロール幅・ダイアログ固有 DPI・ボタン折り返し＆インストーラーフッター縦再配置 (`MainForm.cs` / `DesktopDialogs.cs` / `installer/SetupForm.cs`)**:
+  - `MainForm.cs` の `ApplyWrappingSizeToCheckableControl()`・`AttachDialogWrapTracking()` で親利用可能幅を超える最小幅強制を撤廃し、ダイアログ自身の `DeviceDpi` 基準へ統一するとともに、`ClampFooterButtonsToPanelWidth()` で狭幅フッター内ボタンを親幅内へ収容。
+  - `DesktopDialogs.cs` の `MakeButton()` に `TextBlock(TextWrapping.Wrap)` を適用し、残存していた横並び `StackPanel` フッター・パーミッション数値行・保全履歴下部行をすべて `WrapPanel` へ統一。
+  - `installer/SetupForm.cs` の `_footerButtons` を `WrapContents = true` へ変更し、高 DPI（200%/250%）や狭幅時は `_footerGrid` を縦 2 段（説明文上・ボタン群下）へ自動切替。
+- **P2-04 長いヘッダーによる本文・操作ボタン圧迫の防止 (`MainForm.cs` / `DesktopDialogs.cs`)**:
+  - 厳格安全転送確認・アップロード確認・ZIP 展開進捗画面（WinForms / Avalonia 双方）で、可変長ヘッダー・警告バナー・進捗サマリーを統合スクロール領域内へ移設し、下部操作ボタン（OK / 続行 / キャンセル）とプログレスバーを常時固定表示。
+- **回帰テスト強化（Core 954 → 956 件、Windows 固有 39 → 40 件）**:
+  - Core: 空白含有パス＋実 WebDAV PROPFIND 403/500 試験、`DialogMonitorSignature` 変化検知試験を追加。
+  - Windows (`FTPDX.Tests`): 全 4 ボタンの `Bounds` 親内収容・非重複検証、同一 DPI 小型モニターへの実 `LocationChanged` 縮小＆非再帰検証、長文ヘッダー＋スクロール本文＋固定フッター非重複検証、日英両言語の 210px 狭幅 200% DPI チェックボックス折り返し検証を追加。
+- Auto-Recovery 3.0・Auto-Command 2.0・Auto-Pipeline・Auto-Turbo・ジャーナル Schema 13・保全マニフェスト Schema 3 は維持。
+
 ## [2.6.34] - 2026-12-27
 
 ### WinForms 長文チェックボックス／ラジオボタンの実複数行折り返し修正（`ApplyWrappingSizeToCheckableControl`・Core 954 件＋Windows 39 件全合格対応）

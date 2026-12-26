@@ -631,7 +631,10 @@ public static class TransferConcurrencyPolicy
 
             if (!isFileOrCommandProtocolException)
             {
-                string sanitized = StripPathAndFileNameTokensForSecurityCheck(cur.Message);
+                string candidateText = cur is RemotePathOperationIOException pathIoEx
+                    ? pathIoEx.Reason
+                    : cur.Message;
+                string sanitized = StripPathAndFileNameTokensForSecurityCheck(candidateText);
                 if (sanitized.Length > 0 && ContainsUnambiguousSecurityRejectionPhrase(sanitized))
                 {
                     return true;
@@ -643,13 +646,30 @@ public static class TransferConcurrencyPolicy
         return false;
     }
 
+    private static readonly System.Text.RegularExpressions.Regex PathSuffixAfterColonRegex = new(
+        @"([:：]\s*)(?:/|\\\\|[A-Za-z]:[\\/])[^\r\n)\]]*",
+        System.Text.RegularExpressions.RegexOptions.Compiled);
+
+    private static readonly System.Text.RegularExpressions.Regex ParenthesizedPathRegex = new(
+        @"\((?:/|\\\\|[A-Za-z]:[\\/])[^\r\n)]*\)",
+        System.Text.RegularExpressions.RegexOptions.Compiled);
+
+    private static readonly System.Text.RegularExpressions.Regex InlinePathWithExtRegex = new(
+        @"(^|[\s(\[""'])(?:/|\\\\|[A-Za-z]:[\\/])[^\r\n)\]""']*?\.[A-Za-z][A-Za-z0-9]{0,7}(?=$|[\s)\]""',;:：])",
+        System.Text.RegularExpressions.RegexOptions.Compiled);
+
     private static string StripPathAndFileNameTokensForSecurityCheck(string? rawMessage)
     {
         if (string.IsNullOrWhiteSpace(rawMessage)) return "";
-        // パスセパレータを含むトークン (/assets/certificate.png, C:\docs\証明書.pdf 等) や
-        // 明確なファイル拡張子付きトークン (certificate.png, fingerprint.js, 証明書.pdf 等) を除外して
-        // エラー理由本文のみを評価対象にする。
-        var tokens = rawMessage.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+        // v2.6.35 (P2-01): 空白を含むリモートパス・ローカルパス
+        // (例: ": /assets/my host key backup.txt", "(/documents/古い 証明書検証 資料.pdf)", "/docs/old certificate validation notes.pdf")
+        // を空白分割より前にパス全体として除去し、パス中間の語がセキュリティ拒否フレーズに誤一致する経路を根絶する。
+        string preStripped = ParenthesizedPathRegex.Replace(rawMessage, " ");
+        preStripped = PathSuffixAfterColonRegex.Replace(preStripped, "$1 ");
+        preStripped = InlinePathWithExtRegex.Replace(preStripped, "$1 ");
+
+        // 残余の単一トークン型パス (/assets/certificate.png) やファイル拡張子付きトークン (certificate.png) も除外
+        var tokens = preStripped.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
         var kept = new List<string>(tokens.Length);
         foreach (string rawTok in tokens)
         {

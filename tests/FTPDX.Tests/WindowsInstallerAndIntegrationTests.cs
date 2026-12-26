@@ -1165,4 +1165,151 @@ public sealed class WindowsInstallerAndIntegrationTests : IDisposable
         Assert.True(dlg.Width <= smallMonitor.Width, $"Expected shrunk Width <= {smallMonitor.Width}, got {dlg.Width}");
         Assert.True(dlg.Height <= smallMonitor.Height, $"Expected shrunk Height <= {smallMonitor.Height}, got {dlg.Height}");
     }
+
+    [Fact]
+    public void V2635_WinFormsGuiRegression_ButtonBoundsContainmentNonOverlap_LocationChangedSameDpiShrink_LongHeaderAndJaEnNarrowCheckbox()
+    {
+        using var moveDlg = new System.Windows.Forms.Form
+        {
+            FormBorderStyle = System.Windows.Forms.FormBorderStyle.Sizable,
+            StartPosition = System.Windows.Forms.FormStartPosition.Manual
+        };
+        var activeWa = new System.Drawing.Rectangle(0, 0, 2560, 1400);
+        int reclampCount = 0;
+        MainForm.AttachMonitorWorkAreaTrackingCore(
+            moveDlg,
+            getWorkingArea: () => activeWa,
+            getDpi: () => 96f,
+            desiredClientW96: 920, desiredClientH96: 620,
+            minClientW96: 540, minClientH96: 380,
+            onReclamped: () => reclampCount++);
+        moveDlg.CreateControl();
+
+        moveDlg.Location = new System.Drawing.Point(120, 120);
+        moveDlg.Location = new System.Drawing.Point(200, 160);
+        Assert.Equal(0, reclampCount);
+        Assert.True(moveDlg.ClientSize.Width >= 900);
+
+        activeWa = new System.Drawing.Rectangle(2560, 0, 820, 520);
+        moveDlg.Location = new System.Drawing.Point(2600, 40);
+        Assert.Equal(1, reclampCount);
+        Assert.True(moveDlg.Width <= activeWa.Width, $"Shrunk Width {moveDlg.Width} must be <= {activeWa.Width}");
+        Assert.True(moveDlg.Height <= activeWa.Height, $"Shrunk Height {moveDlg.Height} must be <= {activeWa.Height}");
+        Assert.True(moveDlg.Right <= activeWa.Right && moveDlg.Bottom <= activeWa.Bottom);
+
+        moveDlg.Location = new System.Drawing.Point(2565, 5);
+        Assert.Equal(1, reclampCount);
+
+        using var btnDlg = new System.Windows.Forms.Form
+        {
+            FormBorderStyle = System.Windows.Forms.FormBorderStyle.Sizable,
+            ClientSize = new System.Drawing.Size(360, 320),
+            Padding = new System.Windows.Forms.Padding(12)
+        };
+        using var footer = new System.Windows.Forms.FlowLayoutPanel
+        {
+            Dock = System.Windows.Forms.DockStyle.Bottom,
+            FlowDirection = System.Windows.Forms.FlowDirection.RightToLeft,
+            AutoSize = true,
+            AutoSizeMode = System.Windows.Forms.AutoSizeMode.GrowAndShrink,
+            WrapContents = true,
+            Padding = new System.Windows.Forms.Padding(0, 8, 0, 2)
+        };
+        string[] btnTexts =
+        {
+            LocalizationManager.T("overwrite.btn_cancel"),
+            LocalizationManager.T("overwrite.btn_skip_all"),
+            LocalizationManager.T("overwrite.btn_skip"),
+            LocalizationManager.T("overwrite.btn_overwrite")
+        };
+        var footerBtns = new List<System.Windows.Forms.Button>();
+        foreach (string bt in btnTexts)
+        {
+            var b = new System.Windows.Forms.Button
+            {
+                Text = bt,
+                AutoSize = true,
+                AutoSizeMode = System.Windows.Forms.AutoSizeMode.GrowAndShrink,
+                Padding = new System.Windows.Forms.Padding(10, 4, 10, 4),
+                Margin = new System.Windows.Forms.Padding(6, 2, 0, 2)
+            };
+            footer.Controls.Add(b);
+            footerBtns.Add(b);
+        }
+
+        using var bodyScroll = new System.Windows.Forms.Panel { Dock = System.Windows.Forms.DockStyle.Fill, AutoScroll = true };
+        using var bodyTbl = new System.Windows.Forms.TableLayoutPanel
+        {
+            Dock = System.Windows.Forms.DockStyle.Top,
+            AutoSize = true,
+            AutoSizeMode = System.Windows.Forms.AutoSizeMode.GrowAndShrink,
+            ColumnCount = 1,
+            RowCount = 2
+        };
+        bodyTbl.ColumnStyles.Add(new System.Windows.Forms.ColumnStyle(System.Windows.Forms.SizeType.Percent, 100f));
+        bodyTbl.RowStyles.Add(new System.Windows.Forms.RowStyle(System.Windows.Forms.SizeType.AutoSize));
+        bodyTbl.RowStyles.Add(new System.Windows.Forms.RowStyle(System.Windows.Forms.SizeType.AutoSize));
+        using var longHdr = new System.Windows.Forms.Label
+        {
+            AutoSize = true,
+            MaximumSize = new System.Drawing.Size(300, 0),
+            Text = "⚠ 本番環境アップロード厳格確認 — VeryLongProductionBookmarkNameForCustomerWebsiteCluster2026 (prod-web-cluster-tokyo-01.example-enterprise.co.jp) 複数行ヘッダー検証"
+        };
+        using var bodyTxt = new System.Windows.Forms.TextBox
+        {
+            Dock = System.Windows.Forms.DockStyle.Fill,
+            Multiline = true,
+            ReadOnly = true,
+            Height = 160,
+            Text = "Body detail line 1\r\nBody detail line 2"
+        };
+        bodyTbl.Controls.Add(longHdr, 0, 0);
+        bodyTbl.Controls.Add(bodyTxt, 0, 1);
+        bodyScroll.Controls.Add(bodyTbl);
+
+        btnDlg.Controls.Add(bodyScroll);
+        btnDlg.Controls.Add(footer);
+        btnDlg.CreateControl();
+        MainForm.ClampFooterButtonsToPanelWidth(footer, 96f);
+        btnDlg.PerformLayout();
+        footer.PerformLayout();
+
+        Assert.True(bodyScroll.Height > 40, $"Body scroll region must remain visible despite long header, got Height={bodyScroll.Height}");
+        Assert.True(footer.Bottom <= btnDlg.ClientSize.Height, $"Footer Bottom {footer.Bottom} exceeds ClientSize.Height {btnDlg.ClientSize.Height}");
+        Assert.False(bodyScroll.Bounds.IntersectsWith(footer.Bounds), "Body and footer must not overlap");
+
+        for (int i = 0; i < footerBtns.Count; i++)
+        {
+            var bi = footerBtns[i];
+            Assert.True(bi.Left >= 0 && bi.Right <= footer.ClientSize.Width,
+                $"Button '{bi.Text}' horizontal bounds [{bi.Left}..{bi.Right}] exceed footer width {footer.ClientSize.Width}");
+            Assert.True(bi.Top >= 0 && bi.Bottom <= footer.ClientSize.Height,
+                $"Button '{bi.Text}' vertical bounds [{bi.Top}..{bi.Bottom}] exceed footer height {footer.ClientSize.Height}");
+            for (int j = i + 1; j < footerBtns.Count; j++)
+            {
+                Assert.False(bi.Bounds.IntersectsWith(footerBtns[j].Bounds),
+                    $"Buttons '{bi.Text}' ({bi.Bounds}) and '{footerBtns[j].Text}' ({footerBtns[j].Bounds}) overlap!");
+            }
+        }
+
+        string prevLang = LocalizationManager.CurrentCode;
+        try
+        {
+            foreach (string lang in new[] { "ja", "en" })
+            {
+                LocalizationManager.LoadLanguage(lang);
+                string caption = LocalizationManager.T("ini.dlg_export_weak_compat");
+                using var chk = new System.Windows.Forms.CheckBox { Text = caption };
+                btnDlg.Controls.Add(chk);
+                MainForm.ApplyWrappingSizeToCheckableControl(chk, maxWidth: 210, dpi: 192f);
+                Assert.True(chk.Width <= 210, $"[{lang}] Narrow checkbox Width {chk.Width} exceeded maxWidth 210 even at 200% DPI!");
+                Assert.True(chk.Height >= 44, $"[{lang}] Narrow checkbox Height {chk.Height} should wrap across multiple lines");
+                btnDlg.Controls.Remove(chk);
+            }
+        }
+        finally
+        {
+            LocalizationManager.LoadLanguage(prevLang);
+        }
+    }
 }

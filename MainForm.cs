@@ -10,12 +10,13 @@ using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 using FluentFTP;
+using Microsoft.Win32;
 
 namespace FTPDX;
 
 public class MainForm : Form
 {
-    private const string AppVersion = "v2.6.34";
+    private const string AppVersion = "v2.6.35";
 
     private readonly FtpTransferEngine _engine = new();
     private CancellationTokenSource? _transferCts;
@@ -567,7 +568,7 @@ public class MainForm : Form
         };
 
     /// <summary>
-    /// v2.6.34 (P2-03): 全 WinForms ポップアップを現在モニターの作業領域・DPI・ウィンドウ枠内へ安全クランプし、
+    /// v2.6.35 (P2-03): 全 WinForms ポップアップを現在モニターの作業領域・DPI・ウィンドウ枠内へ安全クランプし、
     /// 小画面や高 DPI モニターへの移動時にも縮小・再中央配置で画面外見切れを防止する共通ヘルパー。
     /// </summary>
     internal static void ApplyResponsiveDialogBoundsCore(
@@ -610,42 +611,109 @@ public class MainForm : Form
         }
     }
 
-    private void ApplyResponsiveDialogBounds(Form dlg, int desiredClientW96, int desiredClientH96, int minClientW96, int minClientH96)
+    private static int ScaleForDpi(int px96, float dpi)
+        => (int)Math.Ceiling(px96 * Math.Max(1.0f, dpi / 96.0f));
+
+    /// <summary>
+    /// v2.6.35 (P2-02): 初回表示・DPI 変更・同一 DPI の別解像度モニター移動 (LocationChanged)・
+    /// 解像度／タスクバー領域変更 (DisplaySettingsChanged) を共通検知し、所属モニターや作業領域が
+    /// 変化したときのみ再帰ガード付きで安全に再クランプ・位置補正するテスト可能コア。
+    /// </summary>
+    internal static void AttachMonitorWorkAreaTrackingCore(
+        Form dlg,
+        Func<Rectangle> getWorkingArea,
+        Func<float> getDpi,
+        int desiredClientW96,
+        int desiredClientH96,
+        int minClientW96,
+        int minClientH96,
+        Action? onReclamped = null)
     {
-        int ScaleFor(Form f, int px96) => (int)Math.Ceiling(px96 * Math.Max(1.0f, f.DeviceDpi / 96.0f));
-        var initWa = (Screen.FromControl(this) ?? Screen.PrimaryScreen)?.WorkingArea ?? new Rectangle(0, 0, 1280, 720);
+        Rectangle initWa = getWorkingArea();
+        float initDpi = Math.Max(96f, getDpi());
         ApplyResponsiveDialogBoundsCore(
             dlg, initWa,
-            ScaleDpi(desiredClientW96), ScaleDpi(desiredClientH96),
-            ScaleDpi(minClientW96), ScaleDpi(minClientH96),
-            marginPx: ScaleDpi(24), allowShrinkToFit: false);
+            ScaleForDpi(desiredClientW96, initDpi), ScaleForDpi(desiredClientH96, initDpi),
+            ScaleForDpi(minClientW96, initDpi), ScaleForDpi(minClientH96, initDpi),
+            marginPx: ScaleForDpi(24, initDpi), allowShrinkToFit: false);
 
-        void Reclamp()
+        DialogMonitorSignature? lastSig = new DialogMonitorSignature(
+            initWa.Left, initWa.Top, initWa.Width, initWa.Height, (int)Math.Round(initDpi / 96.0f * 100.0f));
+        bool isClamping = false;
+
+        void ReclampIfChanged(bool force)
+        {
+            if (dlg.IsDisposed || isClamping) return;
+            Rectangle curWa = getWorkingArea();
+            float curDpi = Math.Max(96f, getDpi());
+            var curSig = new DialogMonitorSignature(
+                curWa.Left, curWa.Top, curWa.Width, curWa.Height, (int)Math.Round(curDpi / 96.0f * 100.0f));
+            if (!force && !DialogLayoutPolicy.HasMonitorOrWorkAreaChanged(lastSig, curSig))
+            {
+                return;
+            }
+            isClamping = true;
+            try
+            {
+                lastSig = curSig;
+                ApplyResponsiveDialogBoundsCore(
+                    dlg, curWa,
+                    ScaleForDpi(desiredClientW96, curDpi), ScaleForDpi(desiredClientH96, curDpi),
+                    ScaleForDpi(minClientW96, curDpi), ScaleForDpi(minClientH96, curDpi),
+                    marginPx: ScaleForDpi(24, curDpi), allowShrinkToFit: true);
+                onReclamped?.Invoke();
+            }
+            finally
+            {
+                isClamping = false;
+            }
+        }
+
+        void OnDisplayChanged(object? sender, EventArgs e)
         {
             if (dlg.IsDisposed) return;
-            var curWa = (Screen.FromControl(dlg) ?? Screen.PrimaryScreen)?.WorkingArea ?? initWa;
-            ApplyResponsiveDialogBoundsCore(
-                dlg, curWa,
-                ScaleFor(dlg, desiredClientW96), ScaleFor(dlg, desiredClientH96),
-                ScaleFor(dlg, minClientW96), ScaleFor(dlg, minClientH96),
-                marginPx: ScaleFor(dlg, 24), allowShrinkToFit: true);
+            try
+            {
+                if (dlg.IsHandleCreated && dlg.InvokeRequired)
+                    dlg.BeginInvoke((Action)(() => ReclampIfChanged(force: true)));
+                else
+                    ReclampIfChanged(force: true);
+            }
+            catch { }
         }
-        dlg.Shown += (_, _) => Reclamp();
-        dlg.DpiChanged += (_, _) => Reclamp();
+
+        dlg.Shown += (_, _) => ReclampIfChanged(force: true);
+        dlg.DpiChanged += (_, _) => ReclampIfChanged(force: true);
+        dlg.LocationChanged += (_, _) => ReclampIfChanged(force: false);
+        SystemEvents.DisplaySettingsChanged += OnDisplayChanged;
+        void UnhookDisplay(object? s, EventArgs e) => SystemEvents.DisplaySettingsChanged -= OnDisplayChanged;
+        dlg.FormClosed += UnhookDisplay;
+        dlg.Disposed += UnhookDisplay;
+    }
+
+    private void ApplyResponsiveDialogBounds(Form dlg, int desiredClientW96, int desiredClientH96, int minClientW96, int minClientH96)
+    {
+        AttachMonitorWorkAreaTrackingCore(
+            dlg,
+            getWorkingArea: () => (Screen.FromControl(dlg.IsHandleCreated ? dlg : this) ?? Screen.PrimaryScreen)?.WorkingArea ?? new Rectangle(0, 0, 1280, 720),
+            getDpi: () => dlg.IsHandleCreated && dlg.DeviceDpi > 0 ? dlg.DeviceDpi : DeviceDpi,
+            desiredClientW96: desiredClientW96,
+            desiredClientH96: desiredClientH96,
+            minClientW96: minClientW96,
+            minClientH96: minClientH96);
     }
 
     /// <summary>
-    /// v2.6.34 (P2-05): WinForms の CheckBox / RadioButton は AutoSize=true + MaximumSize だけでは
-    /// 単一行のまま横方向に見切れるため、TextRenderer.MeasureText (WordBreak) で実折り返し高さを算出し
-    /// AutoSize=false + TopLeft 配置で複数行折り返しを確実に適用する。
+    /// v2.6.35 / v2.6.35 (P2-03 / P2-05): WinForms の CheckBox / RadioButton に対して
+    /// 親の利用可能幅 (maxWidth) を超える最小幅を強制せず、実測折り返し高さで複数行表示を適用する。
     /// </summary>
     internal static void ApplyWrappingSizeToCheckableControl(ButtonBase ctrl, int maxWidth, float dpi = 96f)
     {
         if (ctrl.IsDisposed) return;
         float scale = Math.Max(1.0f, dpi / 96.0f);
-        int safeMaxW = Math.Max((int)Math.Ceiling(120 * scale), maxWidth);
-        int glyphAndPadW = (int)Math.Ceiling(28 * scale) + ctrl.Padding.Horizontal;
-        int textMaxW = Math.Max((int)Math.Ceiling(64 * scale), safeMaxW - glyphAndPadW);
+        int safeMaxW = Math.Max(48, maxWidth);
+        int glyphAndPadW = (int)Math.Ceiling(26 * scale) + ctrl.Padding.Horizontal;
+        int textMaxW = Math.Max(24, safeMaxW - glyphAndPadW);
         var measured = TextRenderer.MeasureText(
             ctrl.Text ?? "",
             ctrl.Font,
@@ -669,25 +737,67 @@ public class MainForm : Form
         ctrl.Size = new Size(safeMaxW, targetH);
     }
 
+    /// <summary>
+    /// v2.6.35 (P2-03): 狭幅時でもフッター内ボタンが親幅をはみ出さず折り返し・全文表示できるよう、
+    /// ダイアログ自身の DPI と実利用可能幅に合わせてボタンの最小／最大幅を動的クランプする。
+    /// </summary>
+    internal static void ClampFooterButtonsToPanelWidth(FlowLayoutPanel footer, float dpi = 96f)
+    {
+        if (footer.IsDisposed) return;
+        int availW = footer.ClientSize.Width > 0 ? footer.ClientSize.Width - footer.Padding.Horizontal : 0;
+        if (availW <= 0) return;
+        int stdMinW = ScaleForDpi(88, dpi);
+        int stdMinH = ScaleForDpi(32, dpi);
+        foreach (Control c in footer.Controls)
+        {
+            if (c is not Button btn || btn.IsDisposed) continue;
+            int maxBtnW = Math.Max(48, availW - btn.Margin.Horizontal);
+            btn.MinimumSize = new Size(Math.Min(stdMinW, maxBtnW), stdMinH);
+            btn.MaximumSize = new Size(maxBtnW, 0);
+        }
+    }
+
     private void AttachDialogWrapTracking(Form dlg, Control bodyHost, params Control[] wrapTargets)
     {
+        bool syncing = false;
         void Sync()
         {
-            if (dlg.IsDisposed) return;
-            int hostW = bodyHost.ClientSize.Width > 0 ? bodyHost.ClientSize.Width : Math.Max(ScaleDpi(240), dlg.ClientSize.Width - dlg.Padding.Horizontal);
-            int maxW = Math.Max(ScaleDpi(200), hostW - ScaleDpi(26));
-            float curDpi = dlg.DeviceDpi > 0 ? dlg.DeviceDpi : DeviceDpi;
-            foreach (var c in wrapTargets)
+            if (dlg.IsDisposed || syncing) return;
+            syncing = true;
+            try
             {
-                if (c.IsDisposed) continue;
-                if (c is CheckBox or RadioButton)
+                float curDpi = dlg.IsHandleCreated && dlg.DeviceDpi > 0 ? dlg.DeviceDpi : DeviceDpi;
+                int availW = bodyHost.ClientSize.Width > 0
+                    ? bodyHost.ClientSize.Width
+                    : Math.Max(80, dlg.ClientSize.Width - dlg.Padding.Horizontal);
+                int scrollAllow = bodyHost is ScrollableControl { AutoScroll: true }
+                    ? SystemInformation.VerticalScrollBarWidth + ScaleForDpi(8, curDpi)
+                    : ScaleForDpi(8, curDpi);
+                int maxW = Math.Max(60, availW - scrollAllow);
+                maxW = Math.Min(maxW, Math.Max(60, availW));
+                foreach (var c in wrapTargets)
                 {
-                    ApplyWrappingSizeToCheckableControl((ButtonBase)c, maxW, curDpi);
+                    if (c.IsDisposed) continue;
+                    if (c is CheckBox or RadioButton)
+                    {
+                        ApplyWrappingSizeToCheckableControl((ButtonBase)c, maxW, curDpi);
+                    }
+                    else
+                    {
+                        c.MaximumSize = new Size(maxW, 0);
+                    }
                 }
-                else
+                foreach (Control topChild in dlg.Controls)
                 {
-                    c.MaximumSize = new Size(maxW, 0);
+                    if (topChild is FlowLayoutPanel flp && flp.Dock == DockStyle.Bottom)
+                    {
+                        ClampFooterButtonsToPanelWidth(flp, curDpi);
+                    }
                 }
+            }
+            finally
+            {
+                syncing = false;
             }
         }
         dlg.Shown += (_, _) => Sync();
@@ -5243,16 +5353,34 @@ public class MainForm : Form
         if (_appIcon != null) dlg.Icon = _appIcon;
         ApplyResponsiveDialogBounds(dlg, useScrollableDialog ? 740 : 620, useScrollableDialog ? 500 : 440, 420, 300);
 
-        var lblHeadline = new Label
+        // v2.6.35 (P2-04): 長い見出し・詳細本文・スキップ設定を統合スクロール領域へ収め、
+        // フッターの操作ボタン (OK / キャンセル) を常時固定表示する。
+        var bodyScroll = new Panel { Dock = DockStyle.Fill, AutoScroll = true, BackColor = _theme.BgWindow };
+        var bodyTbl = new TableLayoutPanel
         {
             Dock = DockStyle.Top,
             AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            ColumnCount = 1,
+            RowCount = 3,
+            BackColor = _theme.BgWindow,
+            Margin = Padding.Empty
+        };
+        bodyTbl.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
+        bodyTbl.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        bodyTbl.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        bodyTbl.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+
+        var lblHeadline = new Label
+        {
+            AutoSize = true,
             Font = new Font(Font.FontFamily, Font.Size + 1.0f, FontStyle.Bold),
             ForeColor = hasLikelyOverwrite ? _theme.AccentWarning : _theme.TextPrimary,
-            Padding = new Padding(ScaleDpi(2), ScaleDpi(2), ScaleDpi(2), ScaleDpi(10)),
+            Margin = new Padding(0, 0, 0, ScaleDpi(8)),
             Text = headline
         };
 
+        string normConfirmMsg = fullMessage.Replace("\r\n", "\n").Replace("\n", Environment.NewLine);
         var txt = new TextBox
         {
             Dock = DockStyle.Fill,
@@ -5264,27 +5392,23 @@ public class MainForm : Form
             ForeColor = _theme.TextPrimary,
             BorderStyle = BorderStyle.FixedSingle,
             Font = useScrollableDialog ? new Font("Consolas", 9.5f) : Font,
-            Text = fullMessage.Replace("\r\n", "\n").Replace("\n", Environment.NewLine)
+            Text = normConfirmMsg,
+            Margin = new Padding(0, 0, 0, ScaleDpi(8))
         };
 
         var chkSkipFuture = new CheckBox
         {
-            Dock = DockStyle.Bottom,
             AutoSize = true,
             Text = T("msg.upload_confirm_skip_future"),
             ForeColor = _theme.TextSecondary,
-            Padding = new Padding(ScaleDpi(2), ScaleDpi(10), ScaleDpi(2), ScaleDpi(4)),
+            Margin = new Padding(0, ScaleDpi(4), 0, ScaleDpi(4)),
             Checked = false
         };
 
-        void SyncConfirmWrapWidths()
-        {
-            int maxW = Math.Max(ScaleDpi(280), dlg.ClientSize.Width - dlg.Padding.Horizontal - ScaleDpi(6));
-            lblHeadline.MaximumSize = new Size(maxW, 0);
-            ApplyWrappingSizeToCheckableControl(chkSkipFuture, maxW, dlg.DeviceDpi > 0 ? dlg.DeviceDpi : DeviceDpi);
-        }
-        dlg.SizeChanged += (_, _) => SyncConfirmWrapWidths();
-        dlg.Shown += (_, _) => SyncConfirmWrapWidths();
+        bodyTbl.Controls.Add(lblHeadline, 0, 0);
+        bodyTbl.Controls.Add(txt, 0, 1);
+        bodyTbl.Controls.Add(chkSkipFuture, 0, 2);
+        bodyScroll.Controls.Add(bodyTbl);
 
         var btnPanel = CreateDialogButtonPanel(new Padding(0, ScaleDpi(10), 0, ScaleDpi(2)), _theme.BgWindow);
         var btnCancel = CreateDialogButton(T("common.cancel"), padH: 16);
@@ -5296,9 +5420,26 @@ public class MainForm : Form
         btnPanel.Controls.Add(btnCancel);
         btnPanel.Controls.Add(btnOk);
 
-        dlg.Controls.Add(txt);
-        dlg.Controls.Add(lblHeadline);
-        dlg.Controls.Add(chkSkipFuture);
+        void SyncConfirmWrapWidths()
+        {
+            if (dlg.IsDisposed) return;
+            float curDpi = dlg.IsHandleCreated && dlg.DeviceDpi > 0 ? dlg.DeviceDpi : DeviceDpi;
+            int availW = bodyScroll.ClientSize.Width > 0 ? bodyScroll.ClientSize.Width : Math.Max(120, dlg.ClientSize.Width - dlg.Padding.Horizontal);
+            int maxW = Math.Max(80, availW - SystemInformation.VerticalScrollBarWidth - ScaleForDpi(10, curDpi));
+            lblHeadline.MaximumSize = new Size(maxW, 0);
+            ApplyWrappingSizeToCheckableControl(chkSkipFuture, maxW, curDpi);
+            var mBody = TextRenderer.MeasureText(normConfirmMsg, txt.Font, new Size(Math.Max(80, maxW - ScaleForDpi(14, curDpi)), int.MaxValue), TextFormatFlags.WordBreak | TextFormatFlags.TextBoxControl);
+            int targetH = Math.Max(ScaleForDpi(160, curDpi), Math.Min(ScaleForDpi(520, curDpi), mBody.Height + ScaleForDpi(24, curDpi)));
+            txt.MinimumSize = new Size(maxW, targetH);
+            txt.Height = targetH;
+            ClampFooterButtonsToPanelWidth(btnPanel, curDpi);
+        }
+        dlg.SizeChanged += (_, _) => SyncConfirmWrapWidths();
+        dlg.Shown += (_, _) => SyncConfirmWrapWidths();
+        dlg.DpiChanged += (_, _) => SyncConfirmWrapWidths();
+        bodyScroll.SizeChanged += (_, _) => SyncConfirmWrapWidths();
+
+        dlg.Controls.Add(bodyScroll);
         dlg.Controls.Add(btnPanel);
         dlg.CancelButton = btnCancel;
         dlg.AcceptButton = btnOk;
@@ -5531,16 +5672,30 @@ public class MainForm : Form
         };
         if (_appIcon != null) progDlg.Icon = _appIcon;
         ApplyResponsiveDialogBounds(progDlg, 540, 240, 380, 210);
-        var lblProg = new Label
+        // v2.6.35 / v2.6.35 (P2-04 / P2-06): 進捗サマリーと長い処理中ファイル名を統合スクロール領域へ収め、
+        // 極小画面や長文サマリーでもプログレスバーとキャンセルボタンを確実に下部固定表示する。
+        var progBodyScroll = new Panel { Dock = DockStyle.Fill, AutoScroll = true, BackColor = _theme.BgWindow };
+        var progBodyTbl = new TableLayoutPanel
         {
             Dock = DockStyle.Top,
             AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            ColumnCount = 1,
+            RowCount = 2,
+            BackColor = _theme.BgWindow,
+            Margin = Padding.Empty
+        };
+        progBodyTbl.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
+        progBodyTbl.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        progBodyTbl.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+
+        var lblProg = new Label
+        {
+            AutoSize = true,
             Font = new Font(Font, FontStyle.Bold),
             Text = T("zip.progress_preparing"),
-            Padding = new Padding(0, 0, 0, ScaleDpi(8))
+            Margin = new Padding(0, 0, 0, ScaleDpi(8))
         };
-        // v2.6.34 (P2-06): 長いファイル名を独立した折り返し・選択コピー・スクロール領域へ分離し、
-        // プログレスバーとキャンセルボタンを下部に常時固定する。
         var txtProgEntry = new TextBox
         {
             Dock = DockStyle.Fill,
@@ -5551,8 +5706,13 @@ public class MainForm : Form
             BorderStyle = BorderStyle.FixedSingle,
             BackColor = _theme.BgSubPanel,
             ForeColor = _theme.TextSecondary,
+            Height = ScaleDpi(64),
             Text = Path.GetFileName(zipPath)
         };
+        progBodyTbl.Controls.Add(lblProg, 0, 0);
+        progBodyTbl.Controls.Add(txtProgEntry, 0, 1);
+        progBodyScroll.Controls.Add(progBodyTbl);
+
         var barHost = new Panel { Dock = DockStyle.Bottom, Height = ScaleDpi(32), Padding = new Padding(0, ScaleDpi(8), 0, ScaleDpi(2)), BackColor = _theme.BgWindow };
         var barProg = new ProgressBar { Dock = DockStyle.Fill, Style = ProgressBarStyle.Marquee, MarqueeAnimationSpeed = 30 };
         barHost.Controls.Add(barProg);
@@ -5561,11 +5721,10 @@ public class MainForm : Form
         ThemeManager.StyleButton(btnProgCancel, _theme, _theme.AccentDanger);
         btnProgCancel.Click += (_, _) => { btnProgCancel.Enabled = false; zipCts.Cancel(); };
         progBtnPanel.Controls.Add(btnProgCancel);
-        progDlg.Controls.Add(txtProgEntry);
-        progDlg.Controls.Add(lblProg);
+        progDlg.Controls.Add(progBodyScroll);
         progDlg.Controls.Add(barHost);
         progDlg.Controls.Add(progBtnPanel);
-        AttachDialogWrapTracking(progDlg, progDlg, lblProg);
+        AttachDialogWrapTracking(progDlg, progBodyScroll, lblProg);
 
         var progress = new Progress<LocalZipExtractProgress>(p =>
         {
@@ -6488,7 +6647,7 @@ public class MainForm : Form
                 planGuard: planGuard,
                 enableAutoTurbo: _chkAutoTurbo.Checked);
 
-            // v2.6.34 (P1-02 / P2-01 / P2-02): ホワイトリスト判定＋ジャーナル整合チェックを通過した一時障害のみ 1 回自動リトライ。
+            // v2.6.35 (P1-02 / P2-01 / P2-02): ホワイトリスト判定＋ジャーナル整合チェックを通過した一時障害のみ 1 回自動リトライ。
             // 待機中・再試行中のキャンセル／例外でも初回転送結果と未解決項目を確実に保持して GUI へ反映する。
             var (autoRetryable, preservedNonRetryable) = FtpTransferEngine.PartitionSafeOneTimeAutoRetryUploadFailures(res, _engine.ActiveResourceKey);
             if (autoRetryable.Count > 0 && !_transferCts.IsCancellationRequested)
@@ -6498,7 +6657,7 @@ public class MainForm : Form
                 try
                 {
                     await Task.Delay(1500, _transferCts.Token);
-                    // v2.6.34 (P1-01): 1.5秒待機完了直後・再実行直前に送信元同一性(サイズ/日時/SHA-256)とジャーナルを再検証
+                    // v2.6.35 (P1-01): 1.5秒待機完了直後・再実行直前に送信元同一性(サイズ/日時/SHA-256)とジャーナルを再検証
                     var (verifiedRetryable, rejectedBeforeRetry) = FtpTransferEngine.ReverifyAutoRetryCandidatesBeforeExecution(autoRetryable, _engine.ActiveResourceKey);
                     if (rejectedBeforeRetry.Count > 0)
                     {
@@ -6604,7 +6763,7 @@ public class MainForm : Form
         UploadTransferPlanGuard? retryPlanGuard = null;
         if (hasUpload)
         {
-            // v2.6.34 (P2-01): 自動リトライで送信元変更により停止した項目等を手動再試行する場合、
+            // v2.6.35 (P2-01): 自動リトライで送信元変更により停止した項目等を手動再試行する場合、
             // 古い ExpectedSourceIdentity を自動解除せず、利用者の明示確認・承認後にのみ最新内容へ更新する。
             var changedSourceNotices = FtpTransferEngine.DetectChangedUploadSourcesForManualRetry(retrySnapshot);
             if (changedSourceNotices.Count > 0)
@@ -7045,7 +7204,7 @@ public class MainForm : Form
         var btnClose = CreateButton(T("common.close"), padH: 12);
         btnClose.Click += (_, _) => form.Close();
 
-        // v2.6.34: 従来の 7 個の個別操作ボタンは「詳細・個別操作 ▾」ドロップダウンへ集約し、迷わず操作できる 5 ボタン構成へ刷新
+        // v2.6.35: 従来の 7 個の個別操作ボタンは「詳細・個別操作 ▾」ドロップダウンへ集約し、迷わず操作できる 5 ボタン構成へ刷新
         var btnInspect = new ToolStripMenuItem(T("recovery.btn_inspect"));
         var btnDownloadCand = new ToolStripMenuItem(T("recovery.btn_download_cand"));
         var btnRestoreSelected = new ToolStripMenuItem(T("recovery.btn_restore_selected"));
@@ -7748,7 +7907,7 @@ public class MainForm : Form
                 var freshResults = await FtpTransferEngine.VerifyRetainedPreservationRecordsFullAsync(snapshot, prog, cts.Token, verifyRunToken: runToken);
                 if (!form.IsDisposed)
                 {
-                    // v2.6.34 (P2-01): 実行トークンは検証完了直後の 1 回表示のみに使用し、画面へ常駐保持しない。
+                    // v2.6.35 (P2-01): 実行トークンは検証完了直後の 1 回表示のみに使用し、画面へ常駐保持しない。
                     refreshRetainedHistoryUi?.Invoke(runToken);
                     var sum = FtpTransferEngine.SummarizePreservationVerificationResults(freshResults.Values);
                     lblVerifyStatus.Text = T("recovery.verify_done_summary", sum.VerifiedCount, sum.PastCachedCount, sum.UnverifiedCount, sum.IssueCount);
@@ -10420,18 +10579,63 @@ public class MainForm : Form
         if (_appIcon != null) dlg.Icon = _appIcon;
         ApplyResponsiveDialogBounds(dlg, 640, 460, 420, 300);
         Color headerAccent = ServerProtectionHelper.IsValidHexColor(ctx.AccentColorHex) ? ColorTranslator.FromHtml(ctx.AccentColorHex) : _theme.AccentDanger;
-        var headerBar = new Panel { Dock = DockStyle.Top, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, BackColor = headerAccent, Padding = new Padding(ScaleDpi(10), ScaleDpi(8), ScaleDpi(10), ScaleDpi(8)) };
         string hdrBgHex = ServerProtectionHelper.IsValidHexColor(ctx.AccentColorHex) ? ctx.AccentColorHex : $"#{headerAccent.R:X2}{headerAccent.G:X2}{headerAccent.B:X2}";
         Color hdrFg = ColorTranslator.FromHtml(ServerProtectionHelper.SelectReadableForegroundHex(hdrBgHex));
+
+        // v2.6.35 (P2-04): 長いブックマーク名・接続先情報を含むヘッダーバーと詳細本文を統合スクロール領域へ収め、
+        // 本文および下部フッターの操作ボタン (キャンセル / 続行) が圧迫されないようにする。
+        var bodyScroll = new Panel { Dock = DockStyle.Fill, AutoScroll = true, BackColor = _theme.BgPanel };
+        var bodyTable = new TableLayoutPanel
+        {
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            ColumnCount = 1,
+            RowCount = 2,
+            BackColor = _theme.BgPanel,
+            Margin = Padding.Empty
+        };
+        bodyTable.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
+        bodyTable.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        bodyTable.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+
+        var headerBar = new Panel { Dock = DockStyle.Fill, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, BackColor = headerAccent, Padding = new Padding(ScaleDpi(10), ScaleDpi(8), ScaleDpi(10), ScaleDpi(8)), Margin = new Padding(0, 0, 0, ScaleDpi(10)) };
         var lblStrictHdr = new Label { Text = $"⚠ {T("protect.strict_upload_title", envLabel)} — {ctx.DisplayName} ({ctx.Host})", Dock = DockStyle.Top, AutoSize = true, ForeColor = hdrFg, Font = new Font(Font, FontStyle.Bold), TextAlign = ContentAlignment.MiddleLeft };
         headerBar.Controls.Add(lblStrictHdr);
-        AttachDialogWrapTracking(dlg, dlg, lblStrictHdr);
-        var txtBody = new TextBox { Dock = DockStyle.Fill, Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical, Text = body.Replace("\n", Environment.NewLine), BackColor = _theme.BgInput, ForeColor = _theme.TextPrimary, BorderStyle = BorderStyle.FixedSingle };
+
+        string normBody = body.Replace("\r\n", "\n").Replace("\n", Environment.NewLine);
+        var txtBody = new TextBox { Dock = DockStyle.Fill, Multiline = true, ReadOnly = true, WordWrap = true, ScrollBars = ScrollBars.Vertical, Text = normBody, BackColor = _theme.BgInput, ForeColor = _theme.TextPrimary, BorderStyle = BorderStyle.FixedSingle };
+
+        bodyTable.Controls.Add(headerBar, 0, 0);
+        bodyTable.Controls.Add(txtBody, 0, 1);
+        bodyScroll.Controls.Add(bodyTable);
+
         var footer = CreateDialogButtonPanel(new Padding(0, ScaleDpi(10), 0, ScaleDpi(2)), _theme.BgPanel);
         var btnCancel = CreateDialogButton(T("common.cancel"), padH: 16); btnCancel.DialogResult = DialogResult.Cancel; ThemeManager.StyleButton(btnCancel, _theme);
         var btnProceed = CreateDialogButton(T("protect.strict_upload_btn", envLabel), bold: true, padH: 16); btnProceed.DialogResult = DialogResult.OK; ThemeManager.StyleButton(btnProceed, _theme, headerAccent); btnProceed.ForeColor = hdrFg;
         footer.Controls.Add(btnCancel); footer.Controls.Add(btnProceed);
-        dlg.Controls.Add(txtBody); dlg.Controls.Add(footer); dlg.Controls.Add(headerBar); dlg.CancelButton = btnCancel;
+
+        void SyncStrictBodyMetrics()
+        {
+            if (dlg.IsDisposed) return;
+            float curDpi = dlg.IsHandleCreated && dlg.DeviceDpi > 0 ? dlg.DeviceDpi : DeviceDpi;
+            int availW = Math.Max(120, (bodyScroll.ClientSize.Width > 0 ? bodyScroll.ClientSize.Width : dlg.ClientSize.Width - dlg.Padding.Horizontal) - SystemInformation.VerticalScrollBarWidth - ScaleForDpi(12, curDpi));
+            lblStrictHdr.MaximumSize = new Size(Math.Max(80, availW - ScaleForDpi(20, curDpi)), 0);
+            var measuredBody = TextRenderer.MeasureText(normBody, txtBody.Font, new Size(Math.Max(80, availW - ScaleForDpi(16, curDpi)), int.MaxValue), TextFormatFlags.WordBreak | TextFormatFlags.TextBoxControl);
+            int targetBodyH = Math.Max(ScaleForDpi(160, curDpi), Math.Min(ScaleForDpi(600, curDpi), measuredBody.Height + ScaleForDpi(24, curDpi)));
+            txtBody.MinimumSize = new Size(Math.Max(80, availW), targetBodyH);
+            txtBody.Height = targetBodyH;
+            ClampFooterButtonsToPanelWidth(footer, curDpi);
+        }
+        dlg.Shown += (_, _) => SyncStrictBodyMetrics();
+        dlg.SizeChanged += (_, _) => SyncStrictBodyMetrics();
+        dlg.DpiChanged += (_, _) => SyncStrictBodyMetrics();
+        bodyScroll.SizeChanged += (_, _) => SyncStrictBodyMetrics();
+
+        dlg.Controls.Add(bodyScroll);
+        dlg.Controls.Add(footer);
+        dlg.CancelButton = btnCancel;
+        SyncStrictBodyMetrics();
         return dlg.ShowDialog(this) == DialogResult.OK;
     }
 

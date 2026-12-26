@@ -66,15 +66,15 @@ internal static class DesktopDialogs
     private static string T(string key) => LocalizationManager.T(key);
     private static string T(string key, params object[] args) => LocalizationManager.T(key, args);
 
-    private static DialogLayoutBounds ComputeScreenClampedBounds(
-        Window? referenceWindow,
-        double desiredWidth,
-        double desiredHeight,
-        double desiredMinWidth,
-        double desiredMinHeight)
+    private static (DialogLayoutBounds Bounds, DialogMonitorSignature Signature, PixelRect WorkArea, double Scaling)
+        ComputeScreenClampedBoundsDetailed(
+            Window? referenceWindow,
+            double desiredWidth,
+            double desiredHeight,
+            double desiredMinWidth,
+            double desiredMinHeight)
     {
-        int waW = 1280;
-        int waH = 720;
+        var wa = new PixelRect(0, 0, 1280, 720);
         double scaling = 1.0;
         try
         {
@@ -82,49 +82,22 @@ internal static class DesktopDialogs
                          ?? referenceWindow?.Screens?.Primary;
             if (screen != null && screen.WorkingArea.Width > 0 && screen.WorkingArea.Height > 0)
             {
-                waW = screen.WorkingArea.Width;
-                waH = screen.WorkingArea.Height;
+                wa = screen.WorkingArea;
                 scaling = screen.Scaling > 0.1 ? screen.Scaling : 1.0;
             }
         }
         catch { }
 
-        return DialogLayoutPolicy.ComputeAvaloniaLogicalBounds(
+        var bounds = DialogLayoutPolicy.ComputeAvaloniaLogicalBounds(
             desiredLogicalWidth: desiredWidth,
             desiredLogicalHeight: desiredHeight,
             desiredMinLogicalWidth: desiredMinWidth,
             desiredMinLogicalHeight: desiredMinHeight,
-            physicalWorkAreaWidth: waW,
-            physicalWorkAreaHeight: waH,
+            physicalWorkAreaWidth: wa.Width,
+            physicalWorkAreaHeight: wa.Height,
             scaling: scaling);
-    }
-
-    private static void ApplyClampedBoundsToWindow(
-        Window w,
-        Window? referenceWindow,
-        double desiredWidth,
-        double desiredHeight,
-        double desiredMinWidth,
-        double desiredMinHeight,
-        bool shrinkIfOverflow)
-    {
-        var bounds = ComputeScreenClampedBounds(referenceWindow ?? w, desiredWidth, desiredHeight, desiredMinWidth, desiredMinHeight);
-        w.MaxWidth = bounds.MaxWidth;
-        w.MaxHeight = bounds.MaxHeight;
-        w.MinWidth = bounds.MinWidth;
-        w.MinHeight = bounds.MinHeight;
-        if (shrinkIfOverflow)
-        {
-            if (double.IsNaN(w.Width) || w.Width > bounds.MaxWidth) w.Width = bounds.Width;
-            if (double.IsNaN(w.Height) || w.Height > bounds.MaxHeight) w.Height = bounds.Height;
-            if (w.Width < bounds.MinWidth) w.Width = bounds.MinWidth;
-            if (w.Height < bounds.MinHeight) w.Height = bounds.MinHeight;
-        }
-        else
-        {
-            w.Width = bounds.Width;
-            w.Height = bounds.Height;
-        }
+        var sig = new DialogMonitorSignature(wa.X, wa.Y, wa.Width, wa.Height, (int)Math.Round(scaling * 100.0));
+        return (bounds, sig, wa, scaling);
     }
 
     private static Window CreateBaseDialog(
@@ -139,33 +112,93 @@ internal static class DesktopDialogs
     {
         double reqMinW = minWidth ?? Math.Min(width, 360);
         double reqMinH = minHeight ?? Math.Min(height, 180);
-        var bounds = ComputeScreenClampedBounds(owner, width, height, reqMinW, reqMinH);
+        var (initBounds, initSig, _, _) = ComputeScreenClampedBoundsDetailed(owner, width, height, reqMinW, reqMinH);
         var w = new Window
         {
             Title = title,
-            Width = bounds.Width,
-            Height = bounds.Height,
-            MinWidth = bounds.MinWidth,
-            MinHeight = bounds.MinHeight,
-            MaxWidth = bounds.MaxWidth,
-            MaxHeight = bounds.MaxHeight,
+            Width = initBounds.Width,
+            Height = initBounds.Height,
+            MinWidth = initBounds.MinWidth,
+            MinHeight = initBounds.MinHeight,
+            MaxWidth = initBounds.MaxWidth,
+            MaxHeight = initBounds.MaxHeight,
             CanResize = resizable,
             WindowStartupLocation = WindowStartupLocation.CenterOwner,
             Background = theme.BgPanel,
             Foreground = theme.TextPrimary
         };
-        w.Opened += (_, _) => ApplyClampedBoundsToWindow(w, w, width, height, reqMinW, reqMinH, shrinkIfOverflow: true);
-        w.ScalingChanged += (_, _) => ApplyClampedBoundsToWindow(w, w, width, height, reqMinW, reqMinH, shrinkIfOverflow: true);
+
+        // v2.6.35 (P2-02): 初回表示・DPI/Scaling 変更だけでなく、同一 DPI の別解像度モニターへの移動
+        // (PositionChanged) やディスプレイ構成変更 (Screens.Changed) でも作業領域が変化した場合のみ
+        // 再帰ガード付きで安全に縮小・位置クランプする。
+        DialogMonitorSignature? lastMonitorSig = initSig;
+        bool isClamping = false;
+        void ReclampIfMonitorChanged(bool force)
+        {
+            if (isClamping) return;
+            var (bounds, curSig, wa, scaling) = ComputeScreenClampedBoundsDetailed(w, width, height, reqMinW, reqMinH);
+            if (!force && !DialogLayoutPolicy.HasMonitorOrWorkAreaChanged(lastMonitorSig, curSig))
+            {
+                return;
+            }
+            isClamping = true;
+            try
+            {
+                lastMonitorSig = curSig;
+                w.MaxWidth = bounds.MaxWidth;
+                w.MaxHeight = bounds.MaxHeight;
+                w.MinWidth = bounds.MinWidth;
+                w.MinHeight = bounds.MinHeight;
+                if (double.IsNaN(w.Width) || w.Width > bounds.MaxWidth) w.Width = bounds.Width;
+                if (double.IsNaN(w.Height) || w.Height > bounds.MaxHeight) w.Height = bounds.Height;
+                if (w.Width < bounds.MinWidth) w.Width = bounds.MinWidth;
+                if (w.Height < bounds.MinHeight) w.Height = bounds.MinHeight;
+
+                int physW = (int)Math.Ceiling((double.IsNaN(w.Width) ? bounds.Width : w.Width) * scaling);
+                int physH = (int)Math.Ceiling((double.IsNaN(w.Height) ? bounds.Height : w.Height) * scaling);
+                int maxX = Math.Max(wa.X, wa.Right - physW);
+                int maxY = Math.Max(wa.Y, wa.Bottom - physH);
+                int clampedX = Math.Clamp(w.Position.X, wa.X, maxX);
+                int clampedY = Math.Clamp(w.Position.Y, wa.Y, maxY);
+                if (clampedX != w.Position.X || clampedY != w.Position.Y)
+                {
+                    w.Position = new PixelPoint(clampedX, clampedY);
+                }
+            }
+            finally
+            {
+                isClamping = false;
+            }
+        }
+
+        EventHandler onScreensChanged = (_, _) => Avalonia.Threading.Dispatcher.UIThread.Post(() => ReclampIfMonitorChanged(force: true));
+        w.Opened += (_, _) =>
+        {
+            ReclampIfMonitorChanged(force: true);
+            try { if (w.Screens != null) w.Screens.Changed += onScreensChanged; } catch { }
+        };
+        w.ScalingChanged += (_, _) => ReclampIfMonitorChanged(force: true);
+        w.PositionChanged += (_, _) => ReclampIfMonitorChanged(force: false);
+        w.Closed += (_, _) =>
+        {
+            try { if (w.Screens != null) w.Screens.Changed -= onScreensChanged; } catch { }
+        };
+
         var icon = DesktopBranding.LoadWindowIcon();
         if (icon != null) w.Icon = icon;
         return w;
     }
 
-    private static Button MakeButton(string text, DesktopTheme theme, IBrush? accent = null, double minWidth = 88)
+    private static Button MakeButton(string text, DesktopTheme theme, IBrush? accent = null, double minWidth = 84)
     {
         var btn = new Button
         {
-            Content = text,
+            Content = new TextBlock
+            {
+                Text = text,
+                TextWrapping = TextWrapping.Wrap,
+                TextAlignment = TextAlignment.Center
+            },
             MinWidth = minWidth,
             Padding = new Thickness(12, 6),
             HorizontalContentAlignment = HorizontalAlignment.Center
@@ -271,16 +304,9 @@ internal static class DesktopDialogs
             root.Children.Add(logoImg);
         }
 
-        var btnPanel = new StackPanel
-        {
-            Orientation = Orientation.Horizontal,
-            HorizontalAlignment = HorizontalAlignment.Right,
-            Spacing = 8,
-            Margin = new Thickness(0, 12, 0, 0)
-        };
         var btnOk = MakeButton(T("common.ok"), theme, theme.AccentPrimary);
         btnOk.Click += (_, _) => dlg.Close(true);
-        btnPanel.Children.Add(btnOk);
+        var btnPanel = CreateFooterButtonWrap(btnOk);
         DockPanel.SetDock(btnPanel, Dock.Bottom);
         root.Children.Add(btnPanel);
 
@@ -303,16 +329,9 @@ internal static class DesktopDialogs
         var dlg = CreateBaseDialog(title, 500, 240, theme, resizable: true, owner: owner);
         var root = new DockPanel { Margin = new Thickness(16) };
 
-        var btnPanel = new StackPanel
-        {
-            Orientation = Orientation.Horizontal,
-            HorizontalAlignment = HorizontalAlignment.Right,
-            Spacing = 8,
-            Margin = new Thickness(0, 12, 0, 0)
-        };
         var btnOk = MakeButton(T("common.ok"), theme, isError ? theme.AccentDanger : theme.AccentPrimary);
         btnOk.Click += (_, _) => dlg.Close(true);
-        btnPanel.Children.Add(btnOk);
+        var btnPanel = CreateFooterButtonWrap(btnOk);
         DockPanel.SetDock(btnPanel, Dock.Bottom);
         root.Children.Add(btnPanel);
 
@@ -335,19 +354,11 @@ internal static class DesktopDialogs
         var dlg = CreateBaseDialog(title, 520, 260, theme, resizable: true, owner: owner);
         var root = new DockPanel { Margin = new Thickness(16) };
 
-        var btnPanel = new StackPanel
-        {
-            Orientation = Orientation.Horizontal,
-            HorizontalAlignment = HorizontalAlignment.Right,
-            Spacing = 8,
-            Margin = new Thickness(0, 12, 0, 0)
-        };
         var btnCancel = MakeButton(T("common.cancel"), theme);
         var btnOk = MakeButton(T("common.ok"), theme, dangerAccent ? theme.AccentDanger : theme.AccentPrimary);
         btnCancel.Click += (_, _) => dlg.Close(false);
         btnOk.Click += (_, _) => dlg.Close(true);
-        btnPanel.Children.Add(btnCancel);
-        btnPanel.Children.Add(btnOk);
+        var btnPanel = CreateFooterButtonWrap(btnCancel, btnOk);
         DockPanel.SetDock(btnPanel, Dock.Bottom);
         root.Children.Add(btnPanel);
 
@@ -404,17 +415,9 @@ internal static class DesktopDialogs
         var dlg = CreateBaseDialog($"{protocol} — {T("action.remote_archive_settings").TrimEnd('.')}", 560, 440, theme, resizable: true, owner: owner);
         var root = new DockPanel { Margin = new Thickness(16) };
 
-        var btnPanel = new StackPanel
-        {
-            Orientation = Orientation.Horizontal,
-            HorizontalAlignment = HorizontalAlignment.Right,
-            Spacing = 8,
-            Margin = new Thickness(0, 12, 0, 0)
-        };
         var btnCancel = MakeButton(T("common.cancel"), theme);
         var btnOk = MakeButton(T("common.ok"), theme, theme.AccentPrimary);
-        btnPanel.Children.Add(btnCancel);
-        btnPanel.Children.Add(btnOk);
+        var btnPanel = CreateFooterButtonWrap(btnCancel, btnOk);
         DockPanel.SetDock(btnPanel, Dock.Bottom);
         root.Children.Add(btnPanel);
 
@@ -544,13 +547,6 @@ internal static class DesktopDialogs
             })
         };
 
-        var btnPanel = new StackPanel
-        {
-            Orientation = Orientation.Horizontal,
-            HorizontalAlignment = HorizontalAlignment.Right,
-            Spacing = 8,
-            Margin = new Thickness(0, 10, 0, 0)
-        };
         var btnRemove = MakeButton(T("sftp.known_hosts_remove"), theme, theme.AccentDanger);
         var btnClose = MakeButton(T("common.close"), theme);
         btnRemove.Click += async (_, _) =>
@@ -562,8 +558,7 @@ internal static class DesktopDialogs
             Reload();
         };
         btnClose.Click += (_, _) => dlg.Close(true);
-        btnPanel.Children.Add(btnRemove);
-        btnPanel.Children.Add(btnClose);
+        var btnPanel = CreateFooterButtonWrap(btnRemove, btnClose);
         DockPanel.SetDock(btnPanel, Dock.Bottom);
         root.Children.Add(btnPanel);
         root.Children.Add(listBox);
@@ -656,13 +651,6 @@ internal static class DesktopDialogs
         DockPanel.SetDock(lblSummary, Dock.Top);
         root.Children.Add(lblSummary);
 
-        var btnPanel = new StackPanel
-        {
-            Orientation = Orientation.Horizontal,
-            HorizontalAlignment = HorizontalAlignment.Right,
-            Spacing = 8,
-            Margin = new Thickness(0, 10, 0, 0)
-        };
         var btnClose = MakeButton(T("preview.btn_close"), theme);
         var btnRun = MakeButton(
             preview.IsUpload ? T("preview.btn_run_upload") : T("preview.btn_run_download"),
@@ -671,8 +659,7 @@ internal static class DesktopDialogs
         btnRun.IsEnabled = preview.Jobs.Count > 0;
         btnClose.Click += (_, _) => dlg.Close(false);
         btnRun.Click += (_, _) => dlg.Close(true);
-        btnPanel.Children.Add(btnClose);
-        btnPanel.Children.Add(btnRun);
+        var btnPanel = CreateFooterButtonWrap(btnClose, btnRun);
         DockPanel.SetDock(btnPanel, Dock.Bottom);
         root.Children.Add(btnPanel);
 
@@ -1367,7 +1354,7 @@ internal static class DesktopDialogs
             }
         };
 
-        var retainedBottom = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, Margin = new Thickness(0, 6, 0, 0) };
+        var retainedBottom = new WrapPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 6, 0, 0) };
         retainedBottom.Children.Add(btnOpenPreservedDir);
         retainedBottom.Children.Add(btnVerifyFullAsync);
         retainedBottom.Children.Add(lblVerifyStatus);
@@ -1577,19 +1564,11 @@ internal static class DesktopDialogs
         DockPanel.SetDock(lblHeader, Dock.Top);
         root.Children.Add(lblHeader);
 
-        var btnPanel = new StackPanel
-        {
-            Orientation = Orientation.Horizontal,
-            HorizontalAlignment = HorizontalAlignment.Right,
-            Spacing = 8,
-            Margin = new Thickness(0, 12, 0, 0)
-        };
         var btnCancel = MakeButton(T("common.cancel"), theme);
         var btnOk = MakeButton(T("common.ok"), theme, theme.AccentWarning);
         btnCancel.Click += (_, _) => dlg.Close(false);
         btnOk.Click += (_, _) => dlg.Close(true);
-        btnPanel.Children.Add(btnCancel);
-        btnPanel.Children.Add(btnOk);
+        var btnPanel = CreateFooterButtonWrap(btnCancel, btnOk);
         DockPanel.SetDock(btnPanel, Dock.Bottom);
         root.Children.Add(btnPanel);
 
@@ -1731,7 +1710,8 @@ internal static class DesktopDialogs
             FontFamily = new FontFamily("Consolas, Menlo, monospace"),
             FontWeight = FontWeight.Bold
         };
-        var numRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        var numRow = new WrapPanel { Orientation = Orientation.Horizontal };
+        txtMode.Margin = new Thickness(6, 2, 8, 2); lblSym.Margin = new Thickness(0, 2, 0, 2);
         numRow.Children.Add(new TextBlock { Text = T("chmod.numeric_label"), VerticalAlignment = VerticalAlignment.Center });
         numRow.Children.Add(txtMode);
         numRow.Children.Add(lblSym);
@@ -2016,14 +1996,14 @@ internal static class DesktopDialogs
 
         var cmbRemoteWs = new ComboBox { ItemsSource = new[] { T("ws.unrestricted"), T("ws.warn"), T("ws.block") }, SelectedIndex = Math.Clamp((int)current.RemoteWorkspaceMode, 0, 2), HorizontalAlignment = HorizontalAlignment.Stretch };
         pnlWs.Children.Add(new TextBlock { Text = T("site_dlg.remote_ws_mode") }); pnlWs.Children.Add(cmbRemoteWs);
-        var txtRemoteWsRoot = new TextBox { Text = current.RemoteWorkspaceRoot ?? "" };
-        var btnUseCurRem = MakeButton(T("site_dlg.set_current_remote_btn"), theme); btnUseCurRem.Margin = new Thickness(6, 0, 0, 0);
+        var txtRemoteWsRoot = new TextBox { Text = current.RemoteWorkspaceRoot ?? "", HorizontalAlignment = HorizontalAlignment.Stretch };
+        var btnUseCurRem = MakeButton(T("site_dlg.set_current_remote_btn"), theme);
+        btnUseCurRem.Margin = new Thickness(0, 4, 0, 0);
+        btnUseCurRem.HorizontalAlignment = HorizontalAlignment.Left;
         btnUseCurRem.Click += (_, _) => txtRemoteWsRoot.Text = FtpTransferEngine.NormalizeRemotePath(string.IsNullOrWhiteSpace(primaryRemoteDir) ? "/" : primaryRemoteDir);
-        var remRootDock = new DockPanel { LastChildFill = true };
-        DockPanel.SetDock(btnUseCurRem, Dock.Right);
-        remRootDock.Children.Add(btnUseCurRem);
-        remRootDock.Children.Add(txtRemoteWsRoot);
-        pnlWs.Children.Add(new TextBlock { Text = T("site_dlg.remote_ws_root_label"), TextWrapping = TextWrapping.Wrap }); pnlWs.Children.Add(remRootDock);
+        pnlWs.Children.Add(new TextBlock { Text = T("site_dlg.remote_ws_root_label"), TextWrapping = TextWrapping.Wrap });
+        pnlWs.Children.Add(txtRemoteWsRoot);
+        pnlWs.Children.Add(btnUseCurRem);
         var tabWs = new TabItem { Header = T("site_dlg.tab_workspace"), Content = new ScrollViewer { Content = pnlWs } };
 
         var pnlCmp = new StackPanel { Spacing = 8, Margin = new Thickness(8) };
@@ -2084,7 +2064,6 @@ internal static class DesktopDialogs
         var win = CreateBaseDialog(T("fail.detail_title"), 640, 360, theme, resizable: true, owner: owner);
         var root = new DockPanel { Margin = new Thickness(14) };
 
-        var btnBar = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, Spacing = 8, Margin = new Thickness(0, 10, 0, 0) };
         var btnCopy = MakeButton(T("fail.copy_btn"), theme, theme.AccentPrimary);
         var btnClose = MakeButton(T("common.close"), theme);
         btnCopy.Click += async (_, _) =>
@@ -2101,8 +2080,7 @@ internal static class DesktopDialogs
             catch { }
         };
         btnClose.Click += (_, _) => win.Close();
-        btnBar.Children.Add(btnCopy);
-        btnBar.Children.Add(btnClose);
+        var btnBar = CreateFooterButtonWrap(btnCopy, btnClose);
         DockPanel.SetDock(btnBar, Dock.Bottom);
 
         var txt = new TextBox
@@ -2146,16 +2124,8 @@ internal static class DesktopDialogs
             Background = accentBrush,
             Padding = new Thickness(12, 8),
             CornerRadius = new CornerRadius(4),
-            Margin = new Thickness(0, 0, 0, 10),
-            Child = new TextBlock
-            {
-                Text = headerText,
-                Foreground = headerFg,
-                FontWeight = FontWeight.Bold,
-                TextWrapping = TextWrapping.Wrap
-            }
+            Child = MakeSelectableWrappedText(headerText, headerFg, FontWeight.Bold)
         };
-        DockPanel.SetDock(headerBanner, Dock.Top);
 
         var btnCancel = MakeButton(T("common.cancel"), theme);
         var btnProceed = MakeButton(confirmButtonText, theme, accentBrush);
@@ -2166,17 +2136,22 @@ internal static class DesktopDialogs
         var btnBar = CreateFooterButtonWrap(btnCancel, btnProceed);
         DockPanel.SetDock(btnBar, Dock.Bottom);
 
-        var txtBody = new TextBox
+        // v2.6.35 (P2-04): 長いブックマーク名・接続先情報を含むヘッダーと本文を統合スクロール領域へ配置し、
+        // 本文および下部操作ボタンの表示領域が圧迫されないようにする。
+        var bodyStack = new StackPanel { Spacing = 10 };
+        bodyStack.Children.Add(headerBanner);
+        bodyStack.Children.Add(new Border
         {
-            Text = bodyText,
-            IsReadOnly = true,
-            AcceptsReturn = true,
-            TextWrapping = TextWrapping.Wrap
-        };
+            Background = theme.BgInput,
+            BorderBrush = theme.BorderBrush,
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(4),
+            Padding = new Thickness(10, 8),
+            Child = MakeSelectableWrappedText(bodyText, theme.TextPrimary)
+        });
 
-        root.Children.Add(headerBanner);
         root.Children.Add(btnBar);
-        root.Children.Add(txtBody);
+        root.Children.Add(WrapInBodyScroll(bodyStack));
         win.Content = root;
         await win.ShowDialog(owner);
         return confirmed;
@@ -2196,54 +2171,42 @@ internal static class DesktopDialogs
         var dlg = CreateBaseDialog(title, 620, 450, theme, resizable: true, owner: owner, minWidth: 440, minHeight: 300);
         var root = new DockPanel { Margin = new Thickness(16) };
 
-        var lblHead = new TextBlock
-        {
-            Text = headline,
-            FontWeight = FontWeight.Bold,
-            FontSize = 14,
-            Foreground = isOverwriteWarning ? theme.AccentWarning : theme.TextPrimary,
-            TextWrapping = TextWrapping.Wrap,
-            Margin = new Thickness(0, 0, 0, 10)
-        };
-        DockPanel.SetDock(lblHead, Dock.Top);
+        var lblHead = MakeSelectableWrappedText(
+            headline,
+            isOverwriteWarning ? theme.AccentWarning : theme.TextPrimary,
+            FontWeight.Bold,
+            fontSize: 14);
 
         var chkSkip = MakeWrapCheckBox(
             T("msg.upload_confirm_skip_future"),
             isChecked: false,
             foreground: theme.TextSecondary,
-            margin: new Thickness(0, 10, 0, 6));
-        DockPanel.SetDock(chkSkip, Dock.Bottom);
+            margin: new Thickness(0, 6, 0, 2));
 
-        var btnPanel = new StackPanel
-        {
-            Orientation = Orientation.Horizontal,
-            HorizontalAlignment = HorizontalAlignment.Right,
-            Spacing = 8,
-            Margin = new Thickness(0, 8, 0, 0)
-        };
         var btnCancel = MakeButton(T("common.cancel"), theme);
         var btnOk = MakeButton(T("common.ok"), theme, isOverwriteWarning ? theme.AccentWarning : theme.AccentSuccess);
         btnCancel.Click += (_, _) => dlg.Close(new UploadConfirmDialogResult(false, false));
         btnOk.Click += (_, _) => dlg.Close(new UploadConfirmDialogResult(true, chkSkip.IsChecked == true));
-        btnPanel.Children.Add(btnCancel);
-        btnPanel.Children.Add(btnOk);
+        var btnPanel = CreateFooterButtonWrap(btnCancel, btnOk);
         DockPanel.SetDock(btnPanel, Dock.Bottom);
 
-        var txtDetails = new TextBox
+        // v2.6.35 (P2-04): 長いヘッダー・詳細本文・スキップ設定を統合スクロール領域へ配置し、
+        // フッターの操作ボタン (OK / キャンセル) を常時固定表示する。
+        var bodyStack = new StackPanel { Spacing = 10 };
+        bodyStack.Children.Add(lblHead);
+        bodyStack.Children.Add(new Border
         {
-            Text = detailsText,
-            IsReadOnly = true,
-            AcceptsReturn = true,
-            TextWrapping = TextWrapping.Wrap,
             Background = theme.BgSubPanel,
-            Foreground = theme.TextPrimary,
-            BorderBrush = theme.BorderBrush
-        };
+            BorderBrush = theme.BorderBrush,
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(4),
+            Padding = new Thickness(10, 8),
+            Child = MakeSelectableWrappedText(detailsText, theme.TextPrimary)
+        });
+        bodyStack.Children.Add(chkSkip);
 
-        root.Children.Add(lblHead);
         root.Children.Add(btnPanel);
-        root.Children.Add(chkSkip);
-        root.Children.Add(txtDetails);
+        root.Children.Add(WrapInBodyScroll(bodyStack));
         dlg.Content = root;
 
         return await dlg.ShowDialog<UploadConfirmDialogResult?>(owner) ?? new UploadConfirmDialogResult(false, false);
@@ -2282,15 +2245,9 @@ internal static class DesktopDialogs
         stack.Children.Add(lblNote);
         stack.Children.Add(chkOverwrite);
 
-        var btnPanel = new StackPanel
-        {
-            Orientation = Orientation.Horizontal,
-            HorizontalAlignment = HorizontalAlignment.Right,
-            Spacing = 8,
-            Margin = new Thickness(0, 12, 0, 0)
-        };
         var btnCancel = MakeButton(T("common.cancel"), theme);
         var btnExtract = MakeButton(T("zip.dlg_extract_btn"), theme, theme.AccentPrimary);
+        var btnPanel = CreateFooterButtonWrap(btnCancel, btnExtract);
         btnCancel.Click += (_, _) => dlg.Close(null);
         btnExtract.Click += async (_, _) =>
         {
@@ -2315,8 +2272,6 @@ internal static class DesktopDialogs
                 await ShowMessageAsync(dlg, T("zip.dlg_title"), ex.Message, theme);
             }
         };
-        btnPanel.Children.Add(btnCancel);
-        btnPanel.Children.Add(btnExtract);
         DockPanel.SetDock(btnPanel, Dock.Bottom);
 
         root.Children.Add(btnPanel);
@@ -2341,10 +2296,8 @@ internal static class DesktopDialogs
         {
             Text = T("zip.progress_preparing"),
             FontWeight = FontWeight.SemiBold,
-            TextWrapping = TextWrapping.Wrap,
-            Margin = new Thickness(0, 0, 0, 8)
+            TextWrapping = TextWrapping.Wrap
         };
-        DockPanel.SetDock(lblStatus, Dock.Top);
 
         var btnCancel = MakeButton(T("common.cancel"), theme, theme.AccentDanger);
         btnCancel.Click += (_, _) =>
@@ -2366,25 +2319,25 @@ internal static class DesktopDialogs
         };
         DockPanel.SetDock(progBar, Dock.Bottom);
 
-        // v2.6.32 (P2-06): 長いファイル名を独立した折り返し・選択コピー・スクロール領域へ分離し、
-        // プログレスバーとキャンセルボタンを下部に常時固定する。
-        var txtCurrentEntry = new TextBox
+        // v2.6.32 / v2.6.35 (P2-04 / P2-06): 進捗サマリーと長い処理中ファイル名を統合スクロール領域へ収め、
+        // 極小画面でもプログレスバーとキャンセルボタンを確実に下部固定表示する。
+        var txtCurrentEntry = MakeSelectableWrappedText(Path.GetFileName(zipFilePath), theme.TextSecondary);
+        var progBody = new StackPanel { Spacing = 8 };
+        progBody.Children.Add(lblStatus);
+        progBody.Children.Add(new Border
         {
-            Text = Path.GetFileName(zipFilePath),
-            IsReadOnly = true,
-            AcceptsReturn = false,
-            TextWrapping = TextWrapping.Wrap,
             Background = theme.BgSubPanel,
-            Foreground = theme.TextSecondary,
             BorderBrush = theme.BorderBrush,
-            MinHeight = 44
-        };
-        ScrollViewer.SetVerticalScrollBarVisibility(txtCurrentEntry, ScrollBarVisibility.Auto);
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(4),
+            Padding = new Thickness(8, 6),
+            MinHeight = 42,
+            Child = txtCurrentEntry
+        });
 
-        root.Children.Add(lblStatus);
         root.Children.Add(btnPanel);
         root.Children.Add(progBar);
-        root.Children.Add(txtCurrentEntry);
+        root.Children.Add(WrapInBodyScroll(progBody));
         dlg.Content = root;
 
         bool canceled = false;

@@ -202,4 +202,23 @@ public static class DialogLayoutPolicy
 
         return (clientW, clientH, minOuterW, minOuterH, maxOuterW, maxOuterH);
     }
+
+    /// <summary>
+    /// v2.6.35 (P2-02): 所属モニターの作業領域・DPI/拡大率の同一性を比較し、
+    /// 同一 DPI の別解像度モニターへの移動やタスクバー／解像度変更時のみ再クランプを実行するための判定。
+    /// </summary>
+    public static bool HasMonitorOrWorkAreaChanged(
+        DialogMonitorSignature? previous,
+        DialogMonitorSignature current)
+        => !previous.HasValue || previous.Value != current;
 }
+
+/// <summary>
+/// v2.6.35 (P2-02): ダイアログが属するモニターの作業領域と拡大率 (100%=100, 150%=150 等) を表す値型。
+/// </summary>
+public readonly record struct DialogMonitorSignature(
+    int WorkAreaLeft,
+    int WorkAreaTop,
+    int WorkAreaWidth,
+    int WorkAreaHeight,
+    int ScalePercent);

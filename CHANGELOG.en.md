@@ -1,3 +1,22 @@
+## [2.6.35] - 2026-12-27
+
+### Core Whitespace-Path Security Classification Fix & 3-OS Popup / Installer Boundary Hardening (P2×4)
+- **P2-01 Eliminate Security Rejection False Positives on Whitespace File Paths (`RemoteStorageClients.cs` / `TransferPerformanceEngine.cs`)**:
+  - Introduced `RemotePathOperationIOException : IOException` separating `Reason` from `RemotePath`, and migrated WebDAV `PropfindSingleDetailedAsync` 4xx to `RemoteProtocolRejectionException` and 5xx / malformed-response / S3 server errors to `RemotePathOperationIOException`.
+  - Updated `StripPathAndFileNameTokensForSecurityCheck()` to strip full whitespace-containing paths (e.g., `/assets/my host key backup.txt`, `/docs/old certificate validation notes.pdf`, `/documents/古い 証明書検証 資料.pdf`) prior to token splitting.
+- **P2-02 Same-DPI Multi-Monitor Move & Display/Work-Area Change Tracking (`ThemePalette.cs` / `MainForm.cs` / `DesktopDialogs.cs` / `installer/SetupForm.cs`)**:
+  - Added `DialogMonitorSignature` and `DialogLayoutPolicy.HasMonitorOrWorkAreaChanged()` with re-entrancy guards so dialogs shrink and clamp cleanly when moved to a smaller same-DPI monitor or when display settings/work area change without redundant drag recalculations.
+  - Wired `LocationChanged` + `SystemEvents.DisplaySettingsChanged` (unsubscribed on close/dispose) in WinForms (`MainForm.cs`, `SetupForm.cs`), and `PositionChanged` + `Screens.Changed` (unsubscribed on close) in Avalonia (`DesktopDialogs.cs`).
+- **P2-03 Narrow-Width Control Clamping, Dialog-Own DPI, Button Wrapping & Installer Responsive Footer (`MainForm.cs` / `DesktopDialogs.cs` / `installer/SetupForm.cs`)**:
+  - Removed forced minimum widths larger than available parent width in `MainForm.ApplyWrappingSizeToCheckableControl` and `AttachDialogWrapTracking`, switched to dialog-own `DeviceDpi`, and added `ClampFooterButtonsToPanelWidth()`.
+  - Enabled wrapped button captions in Avalonia `DesktopDialogs.MakeButton`, converted all remaining horizontal `StackPanel` footers and Chmod/Recovery rows to `WrapPanel`, and updated `SetupForm.cs` footer buttons to `WrapContents = true` with automatic vertical 2-row stacking on narrow/high-DPI screens.
+- **P2-04 Prevent Long Headers From Squeezing Body & Action Buttons (`MainForm.cs` / `DesktopDialogs.cs`)**:
+  - Moved variable-length headers, warning banners, and ZIP progress summaries into unified scrollable bodies across Strict Upload Confirm, Upload Confirm, and ZIP Progress dialogs (both WinForms and Avalonia) while pinning action buttons and progress bars at the bottom.
+- **Strengthened Regression Tests (954 -> 956 Core Tests, 39 -> 40 Windows Tests)**:
+  - Core: whitespace-path security classifier + real WebDAV PROPFIND 403/500 test, and `DialogMonitorSignature` change-detection test.
+  - Windows (`FTPDX.Tests`): full 4-button `Bounds` containment & non-overlap verification, real `LocationChanged` same-DPI shrink test, long-header scrollable body + pinned footer non-overlap test, and JA/EN narrow-width 200% DPI checkbox wrap verification.
+- Auto-Recovery 3.0, Auto-Command 2.0, Auto-Pipeline, Auto-Turbo, Journal Schema 13, and Manifest Schema 3 remain unchanged.
+
 ## [2.6.34] - 2026-12-27
 
 ### Fix WinForms Multi-Line CheckBox & RadioButton Wrapping (`ApplyWrappingSizeToCheckableControl` — 954 Core + 39 Windows Tests)

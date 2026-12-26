@@ -57,6 +57,27 @@ public sealed class RemoteSecurityRejectionException : IOException
     }
 }
 
+/// <summary>
+/// v2.6.35 (P2-01): エラー理由 (Reason) と対象リモートパス (RemotePath) を構造的に分離して保持する I/O 例外。
+/// パス内に空白や "host key" / "certificate validation" / "証明書検証" 等が含まれても、
+/// セキュリティ拒否判定がファイルパス本文を誤評価しないことを保証する。
+/// </summary>
+public sealed class RemotePathOperationIOException : IOException
+{
+    public string Reason { get; }
+    public string RemotePath { get; }
+
+    public RemotePathOperationIOException(
+        string reason,
+        string remotePath,
+        Exception? inner = null)
+        : base(string.IsNullOrWhiteSpace(remotePath) ? reason : $"{reason}: {remotePath}", inner)
+    {
+        Reason = reason ?? "";
+        RemotePath = remotePath ?? "";
+    }
+}
+
 public sealed class RemoteProtocolRejectionException : IOException
 {
     public string StatusCode { get; }
@@ -5453,7 +5474,7 @@ internal sealed class WebDavRemoteStorageClient : IRemoteStorageClient
         }
         if (!resp.IsSuccessStatusCode && (int)resp.StatusCode != 207)
         {
-            throw new IOException($"WebDAV サーバーエラー ({(int)resp.StatusCode} {resp.ReasonPhrase}): {context}");
+            throw new RemotePathOperationIOException($"WebDAV サーバーエラー ({(int)resp.StatusCode} {resp.ReasonPhrase})", context);
         }
     }
 
@@ -5607,7 +5628,12 @@ internal sealed class WebDavRemoteStorageClient : IRemoteStorageClient
         }
         if ((int)finalResp.StatusCode != 207 && !finalResp.IsSuccessStatusCode)
         {
-            throw new IOException($"WebDAV PROPFIND 失敗 ({(int)finalResp.StatusCode}): {exact}");
+            int sc = (int)finalResp.StatusCode;
+            if (sc >= 400 && sc < 500)
+            {
+                throw new RemoteProtocolRejectionException(sc.ToString(CultureInfo.InvariantCulture), $"WebDAV PROPFIND 失敗 ({sc}): {exact}");
+            }
+            throw new RemotePathOperationIOException($"WebDAV PROPFIND 失敗 ({sc})", exact);
         }
 
         string xml = await HttpStreamTransferHelper.ReadStringWithIdleReadTimeoutAsync(finalResp, exact, "WebDAV", ct);
@@ -5616,12 +5642,16 @@ internal sealed class WebDavRemoteStorageClient : IRemoteStorageClient
             ?? items.FirstOrDefault(x => string.Equals(x.ListItem.FullName, exact, StringComparison.OrdinalIgnoreCase));
         if (matched == null)
         {
-            throw new IOException($"WebDAV PROPFIND 応答に対象パス ({exact}) の一致エントリが含まれていません。");
+            throw new RemotePathOperationIOException("WebDAV PROPFIND 応答に対象パスの一致エントリが含まれていません", exact);
         }
         if (matched.IsResourceNotFound) return null;
         if (matched.ResponseStatusCode is < 200 or >= 300)
         {
-            throw new IOException($"WebDAV PROPFIND 応答内ステータス異常 ({matched.ResponseStatusCode}): {exact}");
+            if (matched.ResponseStatusCode is >= 400 and < 500)
+            {
+                throw new RemoteProtocolRejectionException(matched.ResponseStatusCode.ToString(CultureInfo.InvariantCulture), $"WebDAV PROPFIND 応答内ステータス異常 ({matched.ResponseStatusCode}): {exact}");
+            }
+            throw new RemotePathOperationIOException($"WebDAV PROPFIND 応答内ステータス異常 ({matched.ResponseStatusCode})", exact);
         }
         return matched;
     }
@@ -6750,7 +6780,7 @@ internal sealed class S3RemoteStorageClient : IRemoteStorageClient
                 $"Amazon S3 リクエスト拒否 ({detail}): {context}");
         }
 
-        throw new IOException($"Amazon S3 サーバーエラー ({detail}): {context}");
+        throw new RemotePathOperationIOException($"Amazon S3 サーバーエラー ({detail})", context);
     }
 
     public async Task<FtpProfile?> ConnectAsync(

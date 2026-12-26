@@ -9,6 +9,7 @@ using System.IO;
 using System.Runtime.InteropServices;
 using System.Threading.Tasks;
 using System.Windows.Forms;
+using Microsoft.Win32;
 
 namespace FTPDX.Setup;
 
@@ -750,9 +751,13 @@ public class SetupForm : Form
 
     private readonly Panel _contentHost = new() { Dock = DockStyle.Fill, AutoScroll = true };
     private readonly Panel _footerPanel = new() { Dock = DockStyle.Bottom, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink };
+    private TableLayoutPanel _footerGrid = null!;
+    private FlowLayoutPanel _footerButtons = null!;
     private readonly Label _lblFooterHint = new() { AutoSize = true, BackColor = Color.Transparent };
     private readonly Button _btnSecondary = new() { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink };
     private readonly Button _btnPrimary = new() { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink };
+    private (int Left, int Top, int Width, int Height, int Dpi)? _lastMonitorSig;
+    private bool _isFittingBounds;
 
     // Stage 1: Configure (Install)
     private readonly TableLayoutPanel _pageConfigureInstall = new() { Dock = DockStyle.Top, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, ColumnCount = 1, RowCount = 3, Margin = Padding.Empty, Padding = Padding.Empty };
@@ -976,7 +981,7 @@ public class SetupForm : Form
             e.Graphics.DrawLine(pen, 0, 0, _footerPanel.Width, 0);
         };
 
-        var footerGrid = new TableLayoutPanel
+        _footerGrid = new TableLayoutPanel
         {
             Dock = DockStyle.Fill,
             AutoSize = true,
@@ -987,30 +992,30 @@ public class SetupForm : Form
             Margin = Padding.Empty,
             Padding = Padding.Empty
         };
-        footerGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        footerGrid.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        footerGrid.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        _footerGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        _footerGrid.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        _footerGrid.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
         _lblFooterHint.Font = _smallFont;
         _lblFooterHint.Anchor = AnchorStyles.Left;
 
-        var footerButtons = new FlowLayoutPanel
+        _footerButtons = new FlowLayoutPanel
         {
             AutoSize = true,
             AutoSizeMode = AutoSizeMode.GrowAndShrink,
             FlowDirection = FlowDirection.RightToLeft,
-            WrapContents = false,
+            WrapContents = true,
             BackColor = Color.Transparent,
             Anchor = AnchorStyles.Right,
             Margin = Padding.Empty,
             Padding = Padding.Empty
         };
-        footerButtons.Controls.Add(_btnPrimary);
-        footerButtons.Controls.Add(_btnSecondary);
+        _footerButtons.Controls.Add(_btnPrimary);
+        _footerButtons.Controls.Add(_btnSecondary);
 
-        footerGrid.Controls.Add(_lblFooterHint, 0, 0);
-        footerGrid.Controls.Add(footerButtons, 1, 0);
-        _footerPanel.Controls.Add(footerGrid);
+        _footerGrid.Controls.Add(_lblFooterHint, 0, 0);
+        _footerGrid.Controls.Add(_footerButtons, 1, 0);
+        _footerPanel.Controls.Add(_footerGrid);
 
         // Root docking order
         Controls.Add(_contentHost);
@@ -1495,7 +1500,69 @@ public class SetupForm : Form
         _lblProgressDetail.MaximumSize = new Size(cardInnerW, 0);
         _lblCompleteBody.MaximumSize = new Size(completeBodyW, 0);
         _lblCompletePath.MaximumSize = new Size(Math.Max(160, cardInnerW - S(24)), 0);
-        _lblFooterHint.MaximumSize = new Size(footerHintW, 0);
+
+        // v2.6.35 (P2-03): フッターのボタン最小幅を実利用可能幅へクランプし、狭幅・高 DPI (200%/250%) では
+        // 説明文とボタン群を縦 2 段へ自動再配置してボタン見切れを構造的に根絶する。
+        if (_footerGrid != null && _footerButtons != null)
+        {
+            int footerAvailW = Math.Max(120, cw - _footerPanel.Padding.Horizontal);
+            int maxSingleBtnW = Math.Max(80, footerAvailW - S(12));
+            _btnPrimary.MinimumSize = new Size(Math.Min(S(148), maxSingleBtnW), S(36));
+            _btnPrimary.MaximumSize = new Size(maxSingleBtnW, 0);
+            _btnSecondary.MinimumSize = new Size(Math.Min(S(100), maxSingleBtnW), S(36));
+            _btnSecondary.MaximumSize = new Size(maxSingleBtnW, 0);
+
+            bool stackVertically = footerAvailW < S(520);
+            if (stackVertically)
+            {
+                if (_footerGrid.ColumnCount != 1 || _footerGrid.RowCount != 2)
+                {
+                    _footerGrid.SuspendLayout();
+                    _footerGrid.Controls.Clear();
+                    _footerGrid.ColumnStyles.Clear();
+                    _footerGrid.RowStyles.Clear();
+                    _footerGrid.ColumnCount = 1;
+                    _footerGrid.RowCount = 2;
+                    _footerGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+                    _footerGrid.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+                    _footerGrid.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+                    _footerButtons.Dock = DockStyle.Fill;
+                    _footerGrid.Controls.Add(_lblFooterHint, 0, 0);
+                    _footerGrid.Controls.Add(_footerButtons, 0, 1);
+                    _footerGrid.ResumeLayout(performLayout: true);
+                }
+                _lblFooterHint.Margin = SPad(0, 0, 0, 8);
+                _lblFooterHint.MaximumSize = new Size(footerAvailW, 0);
+                _footerButtons.MaximumSize = new Size(footerAvailW, 0);
+            }
+            else
+            {
+                if (_footerGrid.ColumnCount != 2 || _footerGrid.RowCount != 1)
+                {
+                    _footerGrid.SuspendLayout();
+                    _footerGrid.Controls.Clear();
+                    _footerGrid.ColumnStyles.Clear();
+                    _footerGrid.RowStyles.Clear();
+                    _footerGrid.ColumnCount = 2;
+                    _footerGrid.RowCount = 1;
+                    _footerGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+                    _footerGrid.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+                    _footerGrid.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+                    _footerButtons.Dock = DockStyle.None;
+                    _footerButtons.Anchor = AnchorStyles.Right;
+                    _footerGrid.Controls.Add(_lblFooterHint, 0, 0);
+                    _footerGrid.Controls.Add(_footerButtons, 1, 0);
+                    _footerGrid.ResumeLayout(performLayout: true);
+                }
+                _lblFooterHint.Margin = SPad(0, 0, 12, 0);
+                _lblFooterHint.MaximumSize = new Size(Math.Max(120, footerHintW), 0);
+                _footerButtons.MaximumSize = new Size(footerAvailW, 0);
+            }
+        }
+        else
+        {
+            _lblFooterHint.MaximumSize = new Size(footerHintW, 0);
+        }
     }
 
     /// <summary>
@@ -1504,7 +1571,12 @@ public class SetupForm : Form
     /// </summary>
     private void FitWindowToContent(bool centerOnScreen = false)
     {
+        if (_isFittingBounds) return;
+        _isFittingBounds = true;
+        try
+        {
         var wa = (Screen.FromControl(this) ?? Screen.PrimaryScreen)?.WorkingArea ?? new Rectangle(0, 0, 1280, 720);
+        _lastMonitorSig = (wa.Left, wa.Top, wa.Width, wa.Height, DeviceDpi);
         int ncW = IsHandleCreated ? Math.Max(0, Width - ClientSize.Width) : 16;
         int ncH = IsHandleCreated ? Math.Max(0, Height - ClientSize.Height) : 39;
 
@@ -1553,11 +1625,27 @@ public class SetupForm : Form
             int y = wa.Top + Math.Max(0, (wa.Height - Height) / 2);
             Location = new Point(x, y);
         }
+        }
+        finally
+        {
+            _isFittingBounds = false;
+        }
+    }
+
+    private void ReclampIfMonitorChanged(bool force)
+    {
+        if (IsDisposed || _isFittingBounds) return;
+        var wa = (Screen.FromControl(this) ?? Screen.PrimaryScreen)?.WorkingArea ?? new Rectangle(0, 0, 1280, 720);
+        var curSig = (wa.Left, wa.Top, wa.Width, wa.Height, DeviceDpi);
+        if (!force && _lastMonitorSig.HasValue && _lastMonitorSig.Value == curSig) return;
+        ApplyDpiMetrics();
+        FitWindowToContent(centerOnScreen: false);
     }
 
     private void BindEvents()
     {
         Resize += (_, _) => UpdateWrapWidths();
+        LocationChanged += (_, _) => ReclampIfMonitorChanged(force: false);
 
         DpiChanged += (_, _) =>
         {
@@ -1565,6 +1653,21 @@ public class SetupForm : Form
             ApplyTheme();
             FitWindowToContent(centerOnScreen: false);
         };
+
+        void OnDisplaySettingsChanged(object? s, EventArgs e)
+        {
+            if (IsDisposed) return;
+            try
+            {
+                if (IsHandleCreated && InvokeRequired)
+                    BeginInvoke((Action)(() => ReclampIfMonitorChanged(force: true)));
+                else
+                    ReclampIfMonitorChanged(force: true);
+            }
+            catch { }
+        }
+        SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
+        FormClosed += (_, _) => SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged;
 
         _btnThemeLight.Click += (_, _) => { _isDarkTheme = false; ApplyTheme(); };
         _btnThemeDark.Click += (_, _) => { _isDarkTheme = true; ApplyTheme(); };
