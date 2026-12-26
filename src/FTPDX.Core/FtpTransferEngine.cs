@@ -611,7 +611,8 @@ public record TransferJob(
     bool InsideTargetFolder = false,
     bool IsCollisionAlias = false,
     bool RequireNonOverwriteOnRetry = false,
-    UploadSourceFileIdentity? ExpectedSourceIdentity = null);
+    UploadSourceFileIdentity? ExpectedSourceIdentity = null,
+    bool IsExplicitlyApprovedManualRetry = false);
 
 /// <summary>
 /// v2.5.2 (P1-02): 転送失敗の構造化分類。
@@ -20396,7 +20397,8 @@ public class FtpTransferEngine : IAsyncDisposable
                 Job = item.Job with
                 {
                     Size = liveId.Size,
-                    ExpectedSourceIdentity = liveId
+                    ExpectedSourceIdentity = liveId,
+                    IsExplicitlyApprovedManualRetry = true
                 }
             });
         }
@@ -30013,9 +30015,11 @@ public class FtpTransferEngine : IAsyncDisposable
                                         {
                                         if (UploadRecoveryJournal.FindBlockingEntryForResourcePath(BuildResourceKey(connInfoSnapshot), job.RemotePath, isDirectory: false) != null)
                                         {
-                                            // v2.5.8 (P1-01): 自動リトライ (ExpectedSourceIdentity != null) では既存の復旧保留を
-                                            // 自動解除／上書きハンドオーバーせず、明示的な手動再アップロードと区別して安全停止する。
-                                            if (job.ExpectedSourceIdentity != null)
+                                            // v2.5.8 / v2.6.23 (P1-01): 無人自動リトライ (ExpectedSourceIdentity != null かつ未明示承認) では
+                                            // 既存の復旧保留を自動解除／上書きハンドオーバーせず安全停止する。
+                                            // 利用者が確認・承認済みの手動再試行 (IsExplicitlyApprovedManualRetry == true) は
+                                            // ExpectedSourceIdentity による SHA-256 検証を維持しつつオンデマンド復旧経路へ進む。
+                                            if (job.ExpectedSourceIdentity != null && !job.IsExplicitlyApprovedManualRetry)
                                             {
                                                 throw new NonRetryableTransferException(
                                                     SafeUploadOutcome.RecoveryRequired,

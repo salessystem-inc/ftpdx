@@ -1,3 +1,11 @@
+## [2.6.23] - 2026-12-26
+
+### Fix Blocking of Explicitly Approved Manual Retries on Pending Recovery Journals (944 Core Tests)
+- **`src/FTPDX.Core/FtpTransferEngine.cs`**:
+  - Added `bool IsExplicitlyApprovedManualRetry = false` to `TransferJob` and set it to `true` on items approved via `ApproveChangedSourcesForManualRetryDetailed()`.
+  - Updated the pre-upload recovery journal guard in `ExecuteJobsAsync()` from `job.ExpectedSourceIdentity != null` to `job.ExpectedSourceIdentity != null && !job.IsExplicitlyApprovedManualRetry`, preserving strict unattended auto-retry blocking (`V258_P1_01`) while allowing explicitly approved manual retries to proceed through on-demand recovery (`TryRecoverBlockingEntryForReuploadAsync`) with full SHA-256 verification intact (fixing `V2620_P1_01`).
+- Auto-Recovery 3.0, High-DPI layout fixes, Journal Schema 13, and Manifest Schema 3 remain unchanged.
+
 ## [2.6.22] - 2026-12-26
 
 ### Integration Fault-Injection Test Data-Socket Recv Window Scoping Fix (944 Core Tests)

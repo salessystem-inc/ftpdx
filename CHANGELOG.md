@@ -1,3 +1,11 @@
+## [2.6.23] - 2026-12-26
+
+### 明示承認済み手動再試行における復旧保留ジャーナルの誤ブロック修正（Core 944 件全合格対応）
+- **`src/FTPDX.Core/FtpTransferEngine.cs`**:
+  - `TransferJob` に `bool IsExplicitlyApprovedManualRetry = false`（後方互換）を追加し、`ApproveChangedSourcesForManualRetryDetailed()` で利用者が確認・承認した手動再送項目へ `true` を付与。
+  - `ExecuteJobsAsync()`（L30018）で `ExpectedSourceIdentity != null` のみで無人自動リトライと判定していた条件を `job.ExpectedSourceIdentity != null && !job.IsExplicitlyApprovedManualRetry` へ修正。これにより、`V258_P1_01` 等の無人自動リトライ保護（復旧保留ジャーナル存在時の安全停止）を一切弱体化せず、明示承認済みの手動再試行では `ExpectedSourceIdentity` の SHA-256 検証を維持したままオンデマンド復旧（`TryRecoverBlockingEntryForReuploadAsync`）経由で安全に完了可能とした（`V2620_P1_01` 失敗解消）。
+- Auto-Recovery 3.0・高 DPI レイアウト修正・ジャーナル Schema 13・保全マニフェスト Schema 3 は維持。
+
 ## [2.6.22] - 2026-12-26
 
 ### 結合障害注入テストのデータソケット 4 KB 受信ウィンドウ適用範囲修正（Core 944 件全合格対応）
