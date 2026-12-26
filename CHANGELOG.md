@@ -1,3 +1,10 @@
+## [2.6.33] - 2026-12-27
+
+### 回帰テストの名前空間インポート修正（`FluentFTP.Exceptions`・Core 954 件＋Windows 39 件全合格対応）
+- **`tests/FTPDX.Core.Tests/AutoRecovery3Tests.cs`**:
+  - `using FluentFTP.Exceptions;` を追加し、`V2632_P2_01_SecurityRejectionClassifier_DoesNotMisclassifyFileNamesOrPaths_WhilePreservingRealRejections` の `FtpCommandException` / `FtpAuthenticationException` 参照（CS0246）を解消。
+- v2.6.32 の Core P2×2 修正・全 3 OS ポップアップ／インストーラーのレイアウト改善・Auto-Recovery 3.0・ジャーナル Schema 13・保全マニフェスト Schema 3 は維持。
+
 ## [2.6.32] - 2026-12-26
 
 ### Core 残存 2 件修正＆全 3 OS ポップアップ／インストーラーのレイアウト品質統一（P2×6 解消）

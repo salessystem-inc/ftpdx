@@ -1,3 +1,10 @@
+## [2.6.33] - 2026-12-27
+
+### Fix Missing `FluentFTP.Exceptions` Import in Core Regression Test (954 Core + 39 Windows Tests)
+- **`tests/FTPDX.Core.Tests/AutoRecovery3Tests.cs`**:
+  - Added `using FluentFTP.Exceptions;` to resolve CS0246 for `FtpCommandException` and `FtpAuthenticationException` in `V2632_P2_01_SecurityRejectionClassifier_DoesNotMisclassifyFileNamesOrPaths_WhilePreservingRealRejections`.
+- All v2.6.32 Core P2×2 fixes, 3-OS popup/installer responsive layout improvements, Auto-Recovery 3.0, Journal Schema 13, and Manifest Schema 3 remain unchanged.
+
 ## [2.6.32] - 2026-12-26
 
 ### Core P2×2 Fixes & Unified 3-OS Popup / Installer Responsive Layout Overhaul (P2×6)
