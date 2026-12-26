@@ -499,7 +499,7 @@ internal sealed class HashingReadStream : Stream
     }
 
     public bool IsLinearUnbroken => !_taintedBySeek;
-    public long HashedBytes => _hashedBytes;
+    public long HashedBytes => Interlocked.Read(ref _hashedBytes);
 
     public string? TryFinalizeSha256Hex()
     {
@@ -563,7 +563,7 @@ internal sealed class HashingReadStream : Stream
         if (n > 0 && !_taintedBySeek && _finalHashHex == null)
         {
             _hasher.AppendData(buffer, offset, n);
-            _hashedBytes += n;
+            Interlocked.Add(ref _hashedBytes, n);
         }
         return n;
     }
@@ -574,7 +574,7 @@ internal sealed class HashingReadStream : Stream
         if (n > 0 && !_taintedBySeek && _finalHashHex == null)
         {
             _hasher.AppendData(buffer[..n]);
-            _hashedBytes += n;
+            Interlocked.Add(ref _hashedBytes, n);
         }
         return n;
     }
@@ -585,7 +585,7 @@ internal sealed class HashingReadStream : Stream
         if (n > 0 && !_taintedBySeek && _finalHashHex == null)
         {
             _hasher.AppendData(buffer, offset, n);
-            _hashedBytes += n;
+            Interlocked.Add(ref _hashedBytes, n);
         }
         return n;
     }
@@ -596,7 +596,7 @@ internal sealed class HashingReadStream : Stream
         if (n > 0 && !_taintedBySeek && _finalHashHex == null)
         {
             _hasher.AppendData(buffer.Span[..n]);
-            _hashedBytes += n;
+            Interlocked.Add(ref _hashedBytes, n);
         }
         return n;
     }
@@ -1342,6 +1342,7 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
         private Action<int, int, int>? _legacyObserver;
         private Action<string, int, TimeSpan>? _detailObserver;
         private Action<WireCommandObservation>? _obsObserver;
+        private Action<string>? _activeUploadCommandGuard;
         private string _lastCommandVerb = "";
         private long _lastCommandStartTs;
         private TimeSpan _lastInitialReplyWait = TimeSpan.Zero;
@@ -1370,6 +1371,9 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
             _obsObserver = obsObserver;
         }
 
+        public void SetActiveUploadCommandGuard(Action<string>? guard)
+            => Volatile.Write(ref _activeUploadCommandGuard, guard);
+
         private static string ExtractCommandVerb(ReadOnlySpan<char> cmdSpan)
         {
             cmdSpan = cmdSpan.TrimStart();
@@ -1394,9 +1398,15 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
             if (msg.StartsWith("Command:", StringComparison.Ordinal))
             {
                 Interlocked.Increment(ref _totalCommands);
+                var uploadGuard = Volatile.Read(ref _activeUploadCommandGuard);
+                string? extractedVerb = null;
+                if (_detailObserver != null || _obsObserver != null || uploadGuard != null)
+                {
+                    extractedVerb = ExtractCommandVerb(msg.AsSpan(8));
+                }
                 if (_detailObserver != null || _obsObserver != null)
                 {
-                    _lastCommandVerb = ExtractCommandVerb(msg.AsSpan(8));
+                    _lastCommandVerb = extractedVerb!;
                     _lastCommandStartTs = Stopwatch.GetTimestamp();
                     _lastInitialReplyWait = TimeSpan.Zero;
                     _sawInitialReply = false;
@@ -1405,6 +1415,10 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
                         InitialReplyWait: TimeSpan.Zero, TotalCompletionWait: TimeSpan.Zero));
                 }
                 _wireObserver?.Invoke(1, 0, 0, 0);
+                if (uploadGuard != null && extractedVerb != null)
+                {
+                    uploadGuard(extractedVerb);
+                }
                 return;
             }
             if (msg.StartsWith("Response:", StringComparison.Ordinal))
@@ -2918,17 +2932,43 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
         using var fs = new FileStream(localPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 65536, useAsync: true);
         long expectedLen = fs.Length;
         using var hashing = new HashingReadStream(fs, blockRewindAfterRead: true);
+        using var singleShotCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        int hiddenRetryBlocked = 0;
+        _wireLogger.SetActiveUploadCommandGuard(verb =>
+        {
+            // v2.6.26: FluentFTP 52.1.0 は RetryAttempts=0 を 1 へクランプするため、途中切断後に
+            // 隠れ再接続・2回目 STOR を発行し得る。実データ読取済み (HashedBytes > 0) 後の
+            // 再認証・データ接続ネゴシエーション・再 STOR を検出した瞬間に singleShotCts をキャンセルし、
+            // 2回目 STOR 発行および FtpDataStream リークを構造的に根絶する。
+            if (hashing.HashedBytes > 0 &&
+                verb is "STOR" or "APPE" or "STOU" or "EPSV" or "PASV" or "PORT" or "EPRT" or "USER" or "AUTH")
+            {
+                if (Interlocked.Exchange(ref hiddenRetryBlocked, 1) == 0)
+                {
+                    try { singleShotCts.Cancel(); } catch { }
+                }
+            }
+        });
         try
         {
-            var st = await InnerClient.UploadStream(hashing, remotePath, existsMode, createRemoteDir, progress, ct);
+            var st = await InnerClient.UploadStream(hashing, remotePath, existsMode, createRemoteDir, progress, singleShotCts.Token);
+            if (st != FtpStatus.Success && Volatile.Read(ref hiddenRetryBlocked) != 0)
+            {
+                throw new IOException("部分送信後のライブラリ内部リトライ（再送／再接続）を安全保護のため遮断しました。");
+            }
             if (st == FtpStatus.Success && hashing.IsLinearUnbroken)
             {
                 SetLastUploadedStreamSha256(hashing.TryFinalizeSha256Hex(), localPath, remotePath);
             }
             return st;
         }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested && Volatile.Read(ref hiddenRetryBlocked) != 0)
+        {
+            throw new IOException("部分送信後のライブラリ内部リトライ（再送／再接続）を安全保護のため遮断しました。");
+        }
         finally
         {
+            _wireLogger.SetActiveUploadCommandGuard(null);
             if (_lastUploadedStreamSha256 == null)
             {
                 if (hashing.IsLinearUnbroken &&

@@ -1,3 +1,15 @@
+## [2.6.26] - 2026-12-26
+
+### ワイヤーコマンド監視による部分送信後の FluentFTP 隠れ 2 回目 `STOR` 事前遮断・`FtpDataStream` リーク根絶（Core 944 件全合格対応）
+- **`src/FTPDX.Core/RemoteStorageClients.cs`**:
+  - FluentFTP 52.1.0 の `UploadStream` 内部リトライが `HashingReadStream` 巻き戻しより先に `OpenWrite`（再接続＋2 回目 `STOR`）を発行し、巻き戻し例外時に `FtpDataStream` が未解放となってサーバー側一時ファイルロック（`450 File busy`）を残留させる挙動を根本対策。
+  - `FtpWireTelemetryLogger` に `SetActiveUploadCommandGuard` を追加し、`UploadStreamWithSha256Async()` 実行中に `hashing.HashedBytes > 0` となった状態で `USER`/`AUTH`/`EPSV`/`PASV`/`PORT`/`EPRT`/`STOR`/`APPE`/`STOU` が発行されようとした瞬間に `singleShotCts` をキャンセルして `IOException` へ変換。2 回目 `STOR` 自体をワイヤー手前で事前遮断。
+  - `HashingReadStream.HashedBytes` の更新・読取を `Interlocked.Add` / `Interlocked.Read` によるスレッドセーフ実装へ強化。
+- **`tests/FTPDX.Core.Tests/AutoRecovery3Tests.cs`**:
+  - `StartLoopbackFtpServer` の `STOR` 受信ループへ 5 秒のアイドル読取タイムアウトを追加し、クライアント異常終了時にテストサーバー側 `FileStream` が 120 秒間ファイルロックを保持し続ける問題を防止。
+  - `V2620_P1_01` に `Assert.Equal(1, Volatile.Read(ref p2Body))` を追加し、部分転送中断後に隠れ 2 回目 `STOR` が一切発行されないことを直接検証。
+- Auto-Recovery 3.0・ジャーナル Schema 13・保全マニフェスト Schema 3 は維持。
+
 ## [2.6.25] - 2026-12-26
 
 ### 部分転送後の FluentFTP 隠れ内部リトライ遮断・`UploadTempAsync` 部分送信後フォールバック防止・`V2620_P1_01` 完全解消（Core 944 件全合格対応）

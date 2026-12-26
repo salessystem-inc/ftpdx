@@ -1,3 +1,15 @@
+## [2.6.26] - 2026-12-26
+
+### Wire-Level Pre-STOR Blocking of Hidden FluentFTP Post-Partial Retries & `FtpDataStream` Leak Fix (944 Core Tests)
+- **`src/FTPDX.Core/RemoteStorageClients.cs`**:
+  - Fixed a root issue where FluentFTP 52.1.0's clamped `RetryAttempts` opened a second `STOR` data stream *before* rewinding `HashingReadStream`, causing a leaked `FtpDataStream` and locked temp file (`450 File busy`) on Windows when the rewind threw.
+  - Added `SetActiveUploadCommandGuard` to `FtpWireTelemetryLogger` and a linked `singleShotCts` in `UploadStreamWithSha256Async()` that cancels immediately and throws `IOException` if FluentFTP attempts any post-partial reconnect/data-channel/upload command (`USER`/`AUTH`/`EPSV`/`PASV`/`PORT`/`EPRT`/`STOR`/`APPE`/`STOU`) after `hashing.HashedBytes > 0`.
+  - Made `HashingReadStream.HashedBytes` thread-safe using `Interlocked.Add` / `Interlocked.Read`.
+- **`tests/FTPDX.Core.Tests/AutoRecovery3Tests.cs`**:
+  - Added a 5s per-read idle timeout to `StartLoopbackFtpServer`'s `STOR` copy loop so abandoned client data sockets never keep a server-side `FileStream` locked for 120s.
+  - Added `Assert.Equal(1, Volatile.Read(ref p2Body))` in `V2620_P1_01` to directly assert zero hidden second `STOR` after partial abort.
+- Auto-Recovery 3.0, Journal Schema 13, and Manifest Schema 3 remain unchanged.
+
 ## [2.6.25] - 2026-12-26
 
 ### Block Hidden FluentFTP Post-Partial Rewind Retries, Guard `UploadTempAsync` Fallback & Fix `V2620_P1_01` (944 Core Tests)
