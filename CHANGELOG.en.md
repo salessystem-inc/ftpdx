@@ -1,3 +1,11 @@
+## [2.6.20] - 2026-12-26
+
+### Auto-Recovery 3.0 Boundary Integrity Completion — All 3 v2.6.19 Review Findings (1 P1 + 2 P2) Resolved (Journal Schema 13 & Manifest Schema 3 Preserved)
+- **P1-01 (Source Proof Preservation Across Safety Stops, Partial Transfers, Cancellations & Worker Crashes)**: Added `FailedTransferItem.SourceProofState` and `UploadJobSourceIdentityState.BuildFailedItemSourceProof()`. Decoupled proof preservation from auto-retry eligibility across `ExecuteJobsAsync()` failure recording and `CollectUnfinishedJobsWithSafetyFlags()` (cancellations, worker crashes, auth/security stops). Proven SHA-256 and `PartialTransmittedUnproven` states now flow through to `DetectChangedUploadSourcesForManualRetry()` / `ApproveChangedSourcesForManualRetryDetailed()` on Windows and Avalonia without fabricating post-failure hashes, while `TryPrepareSafeOneTimeAutoRetryCandidate()` strictly blocks auto-retry for unproven/mutated items.
+- **P2-01 (Unified Generation & CTS Ownership Across Background Task Registration & Completion)**: Re-verified `_backgroundRecoveryLifecycleGeneration` and `_backgroundRecoveryCts` ownership inside the final task registration lock and before diagnostics/resume-flag/completion updates in `StartBackgroundConnectRecoveryTask()`, eliminating stale-generation registration or state overwrite (with callbacks invoked outside locks).
+- **P2-02 (Unified Fatal Auth/Security Stop Across Pre-Upload Backup & Background Recovery)**: Added `HandleSessionFatalAuthOrSecurityStopAsync()` shared by `ExecuteJobsAsync()`, `BackupExistingRemoteFilesBeforeUploadAsync()` (covering upload, preview, and manual retry paths), and `StartBackgroundConnectRecoveryTask()` / `RecoverPendingJournalEntriesAsync()` (`FatalAuthFailed` / `FatalSecurityRejected`), strictly separated from transient network failures.
+- **Regression Suite (`AutoRecovery3Tests.cs`, 22 `[Fact]` tests, +3)**: Added end-to-end tests covering safety-stop & partial-transfer manual retry confirmation, canceled/worker-crash proof preservation, pre-registration & pre-completion generation fences, and pre-backup / recovery 530 auth stop suppression vs. transient failure separation.
+
 ## [2.6.19] - 2026-12-26
 
 ### Linux Loopback FTP Test Determinism Fix (TCP NoDelay & Pre-Listen Recv Window; 941 Core Tests)

@@ -6,9 +6,9 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <AssemblyName>FTPDX</AssemblyName>
     <RootNamespace>FTPDX.Desktop</RootNamespace>
-    <Version>2.6.19</Version>
-    <AssemblyVersion>2.6.19.0</AssemblyVersion>
-    <FileVersion>2.6.19.0</FileVersion>
+    <Version>2.6.20</Version>
+    <AssemblyVersion>2.6.20.0</AssemblyVersion>
+    <FileVersion>2.6.20.0</FileVersion>
     <Product>FTPDX</Product>
     <Authors>salessystem-inc</Authors>
     <Company>salessystem-inc</Company>

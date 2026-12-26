@@ -644,7 +644,8 @@ public record FailedTransferItem(
     bool IsCanceledIncomplete = false,
     TransferFailureKind FailureKind = TransferFailureKind.Unclassified,
     SafeUploadOutcome? NonRetryableOutcome = null,
-    UploadSourceFileIdentity? SourceIdentity = null);
+    UploadSourceFileIdentity? SourceIdentity = null,
+    UploadSourceProofState SourceProofState = UploadSourceProofState.NotYetTransmitted);
 
 /// <summary>
 /// v2.5.6 (P1-01): 自動リトライ直前の送信元ファイル同一性検証用スナップショット。
@@ -5764,6 +5765,8 @@ public class FtpTransferEngine : IAsyncDisposable
     private (FtpConnectionInfo Info, FtpProfile? Profile, FtpEncryptionMode? LockedEnc, string SessionId)? _backgroundRecoveryResumeContext;
     private int _backgroundCoordinatorHookAttached;
     internal Action? OnBeforeBackgroundResumeTaskCreationForTest { get; set; }
+    internal Action? OnBeforeBackgroundTaskRegistrationForTest { get; set; }
+    internal Action? OnBeforeBackgroundCompletionCommitForTest { get; set; }
     internal readonly AutoRecovery3BackgroundCoordinator _backgroundRecoveryCoordinator = new();
 
     private void EnsureBackgroundCoordinatorResumeHookAttached()
@@ -5812,6 +5815,24 @@ public class FtpTransferEngine : IAsyncDisposable
         {
             try { ctsToCancel.Cancel(); } catch { }
             try { ctsToCancel.Dispose(); } catch { }
+        }
+    }
+
+    /// <summary>
+    /// v2.6.20 (P2-02): 通常転送・事前バックアップ・プレビュー転送・手動再送・バックグラウンド復旧の
+    /// すべての経路から共通呼び出しする、認証失敗(530)／証明書・SSHホスト鍵拒否時のセッション安全停止処理。
+    /// 通常の一時通信障害では呼び出さず、致命的な認証・セキュリティ拒否時のみ復旧再開を抑止し接続プールを破棄する。
+    /// </summary>
+    internal async Task HandleSessionFatalAuthOrSecurityStopAsync(
+        string siteKey,
+        string sessionId,
+        AutoRecovery3BackgroundCoordinator.AutoRecovery3TransferBatchFence? activeBatchFence = null)
+    {
+        activeBatchFence?.MarkSuppressResumeEvent();
+        SuppressBackgroundRecoveryForFatalStop();
+        if (!string.IsNullOrWhiteSpace(siteKey))
+        {
+            try { await _idleFtpPool.SuspendReturnsAndPurgeAsync(siteKey, sessionId).ConfigureAwait(false); } catch { }
         }
     }
 
@@ -7870,6 +7891,15 @@ public class FtpTransferEngine : IAsyncDisposable
         var bgToken = bgCts.Token;
         long taskLifecycleGen;
         EnsureBackgroundCoordinatorResumeHookAttached();
+
+        bool IsCurrentGenerationOwnerLocked()
+            => Volatile.Read(ref _disposed) == 0 &&
+               !_backgroundRecoverySuppressedByFatalError &&
+               !_isManualRecoveryInProgress &&
+               string.Equals(_activeSessionId, sessionId, StringComparison.Ordinal) &&
+               _backgroundRecoveryLifecycleGeneration == taskLifecycleGen &&
+               ReferenceEquals(_backgroundRecoveryCts, bgCts);
+
         lock (_backgroundRecoveryLifecycleLock)
         {
             if (Volatile.Read(ref _disposed) != 0 ||
@@ -7894,23 +7924,27 @@ public class FtpTransferEngine : IAsyncDisposable
             try { prevCts.Dispose(); } catch { }
         }
 
-        log($"[Auto-Recovery 3.0 バックグラウンド復旧] 接続操作を開放しつつ、残余復旧候補 {initialRemaining:N0} 件をバックグラウンドで優先順検証します。");
-        var startProgress = initialBreakdown != null
-            ? initialBreakdown.ToBackgroundProgress(processedCount: 0, currentRemotePath: "", isCompleted: false)
-            : new AutoRecovery3BackgroundProgress(0, initialRemaining, 0, initialRemaining, "", IsCompleted: false, AutoReverifiableCount: initialRemaining);
-        BackgroundRecoveryProgressChanged?.Invoke(startProgress);
-
         Task? selfTask = null;
         var startedGate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
 
+        bool IsActiveTaskOwner()
+        {
+            lock (_backgroundRecoveryLifecycleLock)
+            {
+                return IsCurrentGenerationOwnerLocked() && ReferenceEquals(_backgroundRecoveryTask, selfTask);
+            }
+        }
+
         var bgTask = Task.Run(async () =>
         {
-            await startedGate.Task.ConfigureAwait(false);
+            bool shouldRun = await startedGate.Task.ConfigureAwait(false);
+            if (!shouldRun) return;
+
             bool canceledByCaller = false;
             try
             {
                 if (initialDelayMs > 0) await Task.Delay(initialDelayMs, bgToken).ConfigureAwait(false);
-                if (bgToken.IsCancellationRequested || !string.Equals(_activeSessionId, sessionId, StringComparison.Ordinal))
+                if (bgToken.IsCancellationRequested || !IsActiveTaskOwner())
                 {
                     canceledByCaller = true;
                     return;
@@ -7934,32 +7968,55 @@ public class FtpTransferEngine : IAsyncDisposable
                     deferLowPriorityWhenLarge: false,
                     onBreakdownProgress: (bdLive, processedSoFar, curPath) =>
                     {
-                        if (!string.Equals(_activeSessionId, sessionId, StringComparison.Ordinal)) return;
+                        if (!IsActiveTaskOwner()) return;
                         BackgroundRecoveryProgressChanged?.Invoke(bdLive.ToBackgroundProgress(processedSoFar, curPath, isCompleted: false));
                     },
                     backgroundCoordinator: _backgroundRecoveryCoordinator,
-                    isSessionStillActive: () => string.Equals(_activeSessionId, sessionId, StringComparison.Ordinal) && Volatile.Read(ref _disposed) == 0 && !_backgroundRecoverySuppressedByFatalError && !_isManualRecoveryInProgress && Volatile.Read(ref _backgroundRecoveryLifecycleGeneration) == taskLifecycleGen).ConfigureAwait(false);
+                    isSessionStillActive: () => IsActiveTaskOwner()).ConfigureAwait(false);
 
-                if (!string.Equals(_activeSessionId, sessionId, StringComparison.Ordinal)) return;
-                LastAutoRecoveryDiagnostics = bgSummary.Diagnostics;
-                var bd = bgSummary.Breakdown;
-                if (bd != null && (bd.DeferredLowPriorityCount > 0 || bd.TimedOutUnprocessedCount > 0 || bd.ConnectFailedUnprocessedCount > 0))
+                OnBeforeBackgroundCompletionCommitForTest?.Invoke();
+
+                if (bgSummary.FatalAuthFailed || bgSummary.FatalSecurityRejected)
                 {
-                    _backgroundRecoveryNeedsResumeAfterTransfer = true;
+                    if (IsActiveTaskOwner())
+                    {
+                        await HandleSessionFatalAuthOrSecurityStopAsync(BuildSiteKey(info), sessionId).ConfigureAwait(false);
+                    }
+                    canceledByCaller = true;
+                    return;
                 }
-                // v2.6.16 (P2-03): dispositions 由来の唯一の Breakdown から完了進捗を生成し、未解決総数と各内訳を完全一致させる
-                var doneProgress = bd != null
-                    ? bd.ToBackgroundProgress(bgSummary.Diagnostics.EvaluatedEntries, "", isCompleted: true)
-                    : new AutoRecovery3BackgroundProgress(
-                        bgSummary.Diagnostics.EvaluatedEntries,
-                        Math.Max(initialRemaining, bgSummary.CandidatesFound),
-                        bgSummary.AutoResolvedCount,
-                        bgSummary.StillPendingCount + bgSummary.ManualReviewCount,
-                        "",
-                        IsCompleted: true,
-                        AutoReverifiableCount: bgSummary.StillPendingCount,
-                        ManualReviewCount: bgSummary.ManualReviewCount);
-                BackgroundRecoveryProgressChanged?.Invoke(doneProgress);
+
+                // v2.6.20 (P2-01): 診断スナップショット・再開フラグ更新・完了通知も世代と所有権の一致を確認してから確定する
+                AutoRecovery3BackgroundProgress? doneProgressToEmit = null;
+                lock (_backgroundRecoveryLifecycleLock)
+                {
+                    if (!IsCurrentGenerationOwnerLocked() || !ReferenceEquals(_backgroundRecoveryTask, selfTask))
+                    {
+                        canceledByCaller = true;
+                        return;
+                    }
+                    LastAutoRecoveryDiagnostics = bgSummary.Diagnostics;
+                    var bd = bgSummary.Breakdown;
+                    if (bd != null && (bd.DeferredLowPriorityCount > 0 || bd.TimedOutUnprocessedCount > 0 || bd.ConnectFailedUnprocessedCount > 0))
+                    {
+                        _backgroundRecoveryNeedsResumeAfterTransfer = true;
+                    }
+                    doneProgressToEmit = bd != null
+                        ? bd.ToBackgroundProgress(bgSummary.Diagnostics.EvaluatedEntries, "", isCompleted: true)
+                        : new AutoRecovery3BackgroundProgress(
+                            bgSummary.Diagnostics.EvaluatedEntries,
+                            Math.Max(initialRemaining, bgSummary.CandidatesFound),
+                            bgSummary.AutoResolvedCount,
+                            bgSummary.StillPendingCount + bgSummary.ManualReviewCount,
+                            "",
+                            IsCompleted: true,
+                            AutoReverifiableCount: bgSummary.StillPendingCount,
+                            ManualReviewCount: bgSummary.ManualReviewCount);
+                }
+                if (doneProgressToEmit != null)
+                {
+                    BackgroundRecoveryProgressChanged?.Invoke(doneProgressToEmit);
+                }
             }
             catch (OperationCanceledException)
             {
@@ -7967,9 +8024,31 @@ public class FtpTransferEngine : IAsyncDisposable
             }
             catch (Exception ex)
             {
-                if (string.Equals(_activeSessionId, sessionId, StringComparison.Ordinal))
+                bool isAuthOrSecFatal =
+                    FindRemoteAuthenticationException(ex) != null ||
+                    IsDefinitiveFtpAuthenticationFailure(ex) ||
+                    TransferConcurrencyPolicy.IsSecurityRejectionConnectError(ex);
+                if (isAuthOrSecFatal)
                 {
-                    _backgroundRecoveryNeedsResumeAfterTransfer = true;
+                    if (IsActiveTaskOwner())
+                    {
+                        await HandleSessionFatalAuthOrSecurityStopAsync(BuildSiteKey(info), sessionId).ConfigureAwait(false);
+                    }
+                    canceledByCaller = true;
+                    return;
+                }
+
+                bool shouldLogAndMarkResume = false;
+                lock (_backgroundRecoveryLifecycleLock)
+                {
+                    if (IsCurrentGenerationOwnerLocked() && ReferenceEquals(_backgroundRecoveryTask, selfTask))
+                    {
+                        _backgroundRecoveryNeedsResumeAfterTransfer = true;
+                        shouldLogAndMarkResume = true;
+                    }
+                }
+                if (shouldLogAndMarkResume)
+                {
                     log($"[Auto-Recovery 3.0 バックグラウンド復旧中断] {ex.Message}");
                 }
             }
@@ -7981,7 +8060,9 @@ public class FtpTransferEngine : IAsyncDisposable
                     if (ReferenceEquals(_backgroundRecoveryTask, selfTask))
                     {
                         _backgroundRecoveryTask = null;
-                        shouldCheckResume = !canceledByCaller && _backgroundRecoveryNeedsResumeAfterTransfer;
+                        shouldCheckResume = !canceledByCaller &&
+                                            _backgroundRecoveryNeedsResumeAfterTransfer &&
+                                            IsCurrentGenerationOwnerLocked();
                     }
                 }
                 if (shouldCheckResume &&
@@ -7994,11 +8075,38 @@ public class FtpTransferEngine : IAsyncDisposable
         }, CancellationToken.None);
 
         selfTask = bgTask;
+        OnBeforeBackgroundTaskRegistrationForTest?.Invoke();
+
+        // v2.6.20 (P2-01): CTS 登録後・タスク登録前の割り込み停止・世代更新を再照合し、
+        // 停止済み世代のタスクが新世代参照を上書きしたり孤児登録される競合を完全に根絶する。
+        bool registered;
         lock (_backgroundRecoveryLifecycleLock)
         {
-            _backgroundRecoveryTask = bgTask;
-            _trackedBackgroundRecoveryTasks.Add(bgTask);
+            if (IsCurrentGenerationOwnerLocked())
+            {
+                _backgroundRecoveryTask = bgTask;
+                _trackedBackgroundRecoveryTasks.Add(bgTask);
+                registered = true;
+            }
+            else
+            {
+                registered = false;
+            }
         }
+
+        if (!registered)
+        {
+            startedGate.TrySetResult(false);
+            try { bgCts.Cancel(); } catch { }
+            try { bgCts.Dispose(); } catch { }
+            return;
+        }
+
+        log($"[Auto-Recovery 3.0 バックグラウンド復旧] 接続操作を開放しつつ、残余復旧候補 {initialRemaining:N0} 件をバックグラウンドで優先順検証します。");
+        var startProgress = initialBreakdown != null
+            ? initialBreakdown.ToBackgroundProgress(processedCount: 0, currentRemotePath: "", isCompleted: false)
+            : new AutoRecovery3BackgroundProgress(0, initialRemaining, 0, initialRemaining, "", IsCompleted: false, AutoReverifiableCount: initialRemaining);
+        BackgroundRecoveryProgressChanged?.Invoke(startProgress);
         startedGate.TrySetResult(true);
     }
 
@@ -12862,6 +12970,8 @@ public class FtpTransferEngine : IAsyncDisposable
 
         log($"[Auto-Recovery 3.0 ({opt.Mode})] 未解決の復旧候補 {candidates.Count} 件を検証します (総制限時間: {totalTimeout.TotalSeconds:0.#}s / 後回し清掃: {deferredLowPriorityCount} 件)...");
         IRemoteStorageClient? client = null;
+        bool fatalAuthFailed = false;
+        bool fatalSecurityRejected = false;
         int reconnectCount = 0;
         int maxReconnects = Math.Clamp(opt.MaxReconnectAttempts, 0, 10);
         long yieldsBefore = priorityGate?.NormalYieldCount ?? 0;
@@ -13001,6 +13111,17 @@ public class FtpTransferEngine : IAsyncDisposable
                 }
                 catch (Exception ex)
                 {
+                    bool isAuthFatalEx = FindRemoteAuthenticationException(ex) != null || IsDefinitiveFtpAuthenticationFailure(ex);
+                    bool isSecRejEx = TransferConcurrencyPolicy.IsSecurityRejectionConnectError(ex);
+                    if (isAuthFatalEx || isSecRejEx)
+                    {
+                        fatalAuthFailed |= isAuthFatalEx;
+                        fatalSecurityRejected |= isSecRejEx;
+                        dispTracker.Set(cand.Id, AutoRecovery3EntryDisposition.ConnectFailedUnprocessed, markEvaluated: false);
+                        MarkAllRemainingUnprocessed(AutoRecovery3EntryDisposition.ConnectFailedUnprocessed);
+                        log($"[Auto-Recovery 3.0 安全停止] 認証またはセキュリティ検証拒否のため復旧を停止します: {ex.Message}");
+                        break;
+                    }
                     var cause = AutoRecovery2Classifier.ClassifyUnknownCause(ex);
                     entry.LastUnknownCause = cause;
                     metrics.RecordUnknownCause(cause);
@@ -13035,10 +13156,22 @@ public class FtpTransferEngine : IAsyncDisposable
         }
         catch (Exception ex)
         {
-            var cause = AutoRecovery2Classifier.ClassifyUnknownCause(ex);
-            metrics.RecordUnknownCause(cause);
-            MarkAllRemainingUnprocessed(AutoRecovery3EntryDisposition.ConnectFailedUnprocessed);
-            log($"[Auto-Recovery 3.0 警告] 復旧接続に失敗しました ({cause}) — 未処理 {dispTracker.ConnectFailedUnprocessedCount:N0} 件を次回・バックグラウンド再検証対象として保持します: {ex.Message}");
+            bool isAuthFatalEx = FindRemoteAuthenticationException(ex) != null || IsDefinitiveFtpAuthenticationFailure(ex);
+            bool isSecRejEx = TransferConcurrencyPolicy.IsSecurityRejectionConnectError(ex);
+            if (isAuthFatalEx || isSecRejEx)
+            {
+                fatalAuthFailed |= isAuthFatalEx;
+                fatalSecurityRejected |= isSecRejEx;
+                MarkAllRemainingUnprocessed(AutoRecovery3EntryDisposition.ConnectFailedUnprocessed);
+                log($"[Auto-Recovery 3.0 安全停止] 復旧接続で認証失敗またはセキュリティ検証拒否が発生したため自動復旧を停止します: {ex.Message}");
+            }
+            else
+            {
+                var cause = AutoRecovery2Classifier.ClassifyUnknownCause(ex);
+                metrics.RecordUnknownCause(cause);
+                MarkAllRemainingUnprocessed(AutoRecovery3EntryDisposition.ConnectFailedUnprocessed);
+                log($"[Auto-Recovery 3.0 警告] 復旧接続に失敗しました ({cause}) — 未処理 {dispTracker.ConnectFailedUnprocessedCount:N0} 件を次回・バックグラウンド再検証対象として保持します: {ex.Message}");
+            }
         }
         finally
         {
@@ -13063,7 +13196,9 @@ public class FtpTransferEngine : IAsyncDisposable
             StillPendingCount: breakdown.TotalStillPending,
             ManualReviewCount: breakdown.ManualReviewCount,
             Diagnostics: diag,
-            Breakdown: breakdown);
+            Breakdown: breakdown,
+            FatalAuthFailed: fatalAuthFailed,
+            FatalSecurityRejected: fatalSecurityRejected);
     }
 
     private async Task RunKeepAliveLoopAsync(Action<string> log, CancellationToken ct)
@@ -20004,6 +20139,13 @@ public class FtpTransferEngine : IAsyncDisposable
         if (item.IsCanceledIncomplete) return false;
         if (item.FailureKind != TransferFailureKind.TransientRetryable) return false;
         if (item.NonRetryableOutcome.HasValue) return false;
+        if (item.SourceProofState is UploadSourceProofState.PartialTransmittedUnproven or UploadSourceProofState.SourceMutationDetected)
+        {
+            rejectReason = item.SourceProofState == UploadSourceProofState.PartialTransmittedUnproven
+                ? "自動リトライ除外: 部分転送後の完全な SHA-256 が未証明のため手動確認へ移行しました"
+                : "自動リトライ除外: 送信元ファイルの変更を検知済みのため手動確認へ移行しました";
+            return false;
+        }
 
         if (!IsJournalClearForAutoRetry(activeResourceKey, item.Job.RemotePath))
         {
@@ -20011,24 +20153,14 @@ public class FtpTransferEngine : IAsyncDisposable
         }
 
         UploadSourceFileIdentity? verifiedIdentity;
-        if (item.SourceIdentity != null)
+        if (item.SourceIdentity != null && !string.IsNullOrWhiteSpace(item.SourceIdentity.Sha256))
         {
             if (!VerifyUploadSourceMatchesIdentity(item.Job.LocalPath, item.SourceIdentity, verifySha256: true, out var mismatch))
             {
                 rejectReason = $"自動リトライ除外: {mismatch}";
                 return false;
             }
-            verifiedIdentity = string.IsNullOrWhiteSpace(item.SourceIdentity.Sha256)
-                ? TryCaptureUploadSourceIdentity(item.Job.LocalPath, computeSha256: true)
-                : item.SourceIdentity;
-            if (verifiedIdentity == null ||
-                verifiedIdentity.Size != item.SourceIdentity.Size ||
-                verifiedIdentity.LastWriteUtcTicks != item.SourceIdentity.LastWriteUtcTicks ||
-                verifiedIdentity.CreationUtcTicks != item.SourceIdentity.CreationUtcTicks)
-            {
-                rejectReason = "自動リトライ除外: 送信元ファイルが変更されました";
-                return false;
-            }
+            verifiedIdentity = item.SourceIdentity;
         }
         else
         {
@@ -20135,13 +20267,26 @@ public class FtpTransferEngine : IAsyncDisposable
                         : (mismatch ?? "送信元ファイルが変更または消失しました");
                     notices.Add(new ManualRetrySourceChangeNotice(item, reason, detectedId));
                 }
+                else if (item.SourceProofState == UploadSourceProofState.SourceMutationDetected)
+                {
+                    var detectedId = TryCaptureUploadSourceIdentity(item.Job.LocalPath, computeSha256: true);
+                    notices.Add(new ManualRetrySourceChangeNotice(
+                        item,
+                        "前回の安全停止で送信元ファイルの変更が検知されました（最新内容を確認してください）",
+                        detectedId));
+                }
             }
-            else if (item.FailureKind == TransferFailureKind.SourceMissingOrChanged)
+            else if (item.FailureKind == TransferFailureKind.SourceMissingOrChanged ||
+                     item.SourceProofState is UploadSourceProofState.SourceMutationDetected or UploadSourceProofState.PartialTransmittedUnproven)
             {
                 var detectedId = TryCaptureUploadSourceIdentity(item.Job.LocalPath, computeSha256: true);
-                string detail = detectedId != null
-                    ? "前回の試行後に送信元ファイルの変更が検知されました"
-                    : "送信元ローカルファイルが存在しないか読み取れません";
+                string detail = item.SourceProofState == UploadSourceProofState.PartialTransmittedUnproven
+                    ? (detectedId != null
+                        ? "前回の部分転送中断で完全な内容証明 (SHA-256) を確定できなかったため、現在の送信元ファイル内容を確認してください"
+                        : "前回の部分転送中断後に送信元ローカルファイルが存在しないか読み取れません")
+                    : (detectedId != null
+                        ? "前回の試行後に送信元ファイルの変更が検知されました"
+                        : "送信元ローカルファイルが存在しないか読み取れません");
                 notices.Add(new ManualRetrySourceChangeNotice(item, detail, detectedId));
             }
         }
@@ -20247,6 +20392,7 @@ public class FtpTransferEngine : IAsyncDisposable
             approved.Add(item with
             {
                 SourceIdentity = liveId,
+                SourceProofState = UploadSourceProofState.FullHashProven,
                 Job = item.Job with
                 {
                     Size = liveId.Size,
@@ -23837,6 +23983,7 @@ public class FtpTransferEngine : IAsyncDisposable
 
         if (authFailed)
         {
+            await HandleSessionFatalAuthOrSecurityStopAsync(BuildSiteKey(connInfoSnapshot), _activeSessionId).ConfigureAwait(false);
             const string reason = "530: 認証エラーのためバックアップおよびアップロードを中止しました";
             log($"[バックアップ失敗・安全中断] {reason}");
             return new UploadBackupSummary(
@@ -23849,6 +23996,7 @@ public class FtpTransferEngine : IAsyncDisposable
 
         if (backupPoolSummary.SecurityRejected)
         {
+            await HandleSessionFatalAuthOrSecurityStopAsync(BuildSiteKey(connInfoSnapshot), _activeSessionId).ConfigureAwait(false);
             string? secDetail = backupPoolSummary.SecurityRejectedMessage ?? backupPoolSummary.FatalErrorMessage;
             string reason = !string.IsNullOrWhiteSpace(secDetail)
                 ? $"セキュリティ検証拒否のためバックアップおよびアップロードを安全停止しました: {secDetail}"
@@ -27893,7 +28041,8 @@ public class FtpTransferEngine : IAsyncDisposable
         ConcurrentBag<FailedTransferItem> failures,
         bool securityRejected = false,
         string? fatalAbortReason = null,
-        int unexpectedExceptionCount = 0)
+        int unexpectedExceptionCount = 0,
+        IReadOnlyDictionary<int, UploadJobSourceIdentityState>? uploadJobSourceStates = null)
     {
         int newlyFailed = 0;
         for (int i = 0; i < jobs.Count; i++)
@@ -27904,6 +28053,21 @@ public class FtpTransferEngine : IAsyncDisposable
                 var protectedJob = (!jobs[i].IsUpload && requireNonOverwriteAtStart[i] && !jobs[i].RequireNonOverwriteOnRetry)
                     ? jobs[i] with { RequireNonOverwriteOnRetry = true }
                     : jobs[i];
+
+                UploadSourceFileIdentity? preservedSrcId = null;
+                UploadSourceProofState preservedProofState = UploadSourceProofState.NotYetTransmitted;
+                if (protectedJob.IsUpload)
+                {
+                    if (uploadJobSourceStates != null && uploadJobSourceStates.TryGetValue(i, out var jsState))
+                    {
+                        (preservedSrcId, preservedProofState) = jsState.BuildFailedItemSourceProof(protectedJob.ExpectedSourceIdentity);
+                    }
+                    else if (protectedJob.ExpectedSourceIdentity != null && !string.IsNullOrWhiteSpace(protectedJob.ExpectedSourceIdentity.Sha256))
+                    {
+                        preservedSrcId = protectedJob.ExpectedSourceIdentity;
+                        preservedProofState = UploadSourceProofState.FullHashProven;
+                    }
+                }
 
                 if (wasCanceled)
                 {
@@ -27920,7 +28084,9 @@ public class FtpTransferEngine : IAsyncDisposable
                         connInfo.Port,
                         connInfo.User,
                         sessionId,
-                        IsCanceledIncomplete: true));
+                        IsCanceledIncomplete: true,
+                        SourceIdentity: preservedSrcId,
+                        SourceProofState: preservedProofState));
                 }
                 else
                 {
@@ -27963,7 +28129,9 @@ public class FtpTransferEngine : IAsyncDisposable
                         connInfo.Host,
                         connInfo.Port,
                         connInfo.User,
-                        sessionId));
+                        sessionId,
+                        SourceIdentity: preservedSrcId,
+                        SourceProofState: preservedProofState));
                 }
             }
         }
@@ -29789,6 +29957,7 @@ public class FtpTransferEngine : IAsyncDisposable
                                     if (job.ExpectedSourceIdentity != null &&
                                         !VerifyUploadSourceMatchesIdentity(job.LocalPath, job.ExpectedSourceIdentity, verifySha256: true, out var srcMismatch))
                                     {
+                                        jobSourceState?.MarkMutationDetected();
                                         throw new NonRetryableTransferException(
                                             SafeUploadOutcome.RecoveryRequired,
                                             $"リトライ実行直前に送信元ファイルの変更を検知したため安全停止しました ({srcMismatch}): {job.LocalPath}");
@@ -30354,39 +30523,34 @@ public class FtpTransferEngine : IAsyncDisposable
                             : job;
                         var recordedKind = retryRes.FailureKind;
                         UploadSourceFileIdentity? failedSourceIdentity = null;
-                        if (job.IsUpload &&
-                            recordedKind == TransferFailureKind.TransientRetryable &&
-                            !retryRes.NonRetryableOutcome.HasValue)
+                        UploadSourceProofState failedProofState = UploadSourceProofState.NotYetTransmitted;
+                        if (job.IsUpload)
                         {
-                            // v2.6.10 (P1-03): 通常転送への追加ハッシュ計算を行わず、初回試行のストリーム送信で
-                            // 実際に確定できた SHA-256（または既存の ExpectedSourceIdentity.Sha256）のみを信頼する。
-                            // 失敗時点のローカルファイルから後付けで SHA-256 を捏造しない。
-                            var initialObs = jobSourceState?.InitialObservedIdentity;
-                            var jobProofState = jobSourceState?.ProofState ?? UploadSourceProofState.NotYetTransmitted;
-                            string? provenFirstSha = !string.IsNullOrWhiteSpace(job.ExpectedSourceIdentity?.Sha256)
-                                ? job.ExpectedSourceIdentity!.Sha256!.Trim().ToLowerInvariant()
-                                : (jobProofState == UploadSourceProofState.FullHashProven ? jobSourceState?.ProvenSha256 : null);
-
-                            if (initialObs != null &&
-                                jobProofState != UploadSourceProofState.SourceMutationDetected &&
-                                jobProofState != UploadSourceProofState.PartialTransmittedUnproven &&
-                                !string.IsNullOrWhiteSpace(provenFirstSha))
+                            // v2.6.20 (P1-01): 自動再送の許可条件と送信元証明情報の保存条件を分離する。
+                            // 安全停止(NonRetryableSafetyStop)・内容変更検知・部分転送未証明・一時障害のいずれでも
+                            // 取得済みの証明情報 (SHA-256 または未証明状態) を FailedTransferItem へ一貫して引き継ぐ。
+                            if (jobSourceState != null)
                             {
-                                var expectedWithSha = initialObs with { Sha256 = provenFirstSha };
-                                if (VerifyUploadSourceMatchesIdentity(job.LocalPath, expectedWithSha, verifySha256: true, out _))
-                                {
-                                    failedSourceIdentity = expectedWithSha;
-                                }
-                                else
+                                (failedSourceIdentity, failedProofState) = jobSourceState.BuildFailedItemSourceProof(job.ExpectedSourceIdentity);
+                            }
+                            else if (job.ExpectedSourceIdentity != null && !string.IsNullOrWhiteSpace(job.ExpectedSourceIdentity.Sha256))
+                            {
+                                failedSourceIdentity = job.ExpectedSourceIdentity;
+                                failedProofState = UploadSourceProofState.FullHashProven;
+                            }
+
+                            if (recordedKind == TransferFailureKind.TransientRetryable &&
+                                !retryRes.NonRetryableOutcome.HasValue &&
+                                failedProofState == UploadSourceProofState.FullHashProven &&
+                                failedSourceIdentity != null)
+                            {
+                                if (!VerifyUploadSourceMatchesIdentity(job.LocalPath, failedSourceIdentity, verifySha256: true, out _))
                                 {
                                     jobSourceState?.MarkMutationDetected();
+                                    failedProofState = UploadSourceProofState.SourceMutationDetected;
                                     recordedKind = TransferFailureKind.SourceMissingOrChanged;
-                                    failedSourceIdentity = null;
+                                    // 元の確定済み SHA-256 (failedSourceIdentity) は手動再送時の変更照合用にそのまま保持する
                                 }
-                            }
-                            else
-                            {
-                                failedSourceIdentity = null;
                             }
                         }
 
@@ -30402,7 +30566,8 @@ public class FtpTransferEngine : IAsyncDisposable
                             IsCanceledIncomplete: false,
                             FailureKind: recordedKind,
                             NonRetryableOutcome: retryRes.NonRetryableOutcome,
-                            SourceIdentity: failedSourceIdentity));
+                            SourceIdentity: failedSourceIdentity,
+                            SourceProofState: failedProofState));
 
                         if (isAuthFatal)
                         {
@@ -30696,11 +30861,9 @@ public class FtpTransferEngine : IAsyncDisposable
         bool authFailed = Volatile.Read(ref authFailedFlag) != 0 || transferPoolSummary.AuthFailed;
         if (authFailed || transferPoolSummary.SecurityRejected)
         {
-            // v2.6.18 (P2-02): activeTransferBatchFence.Dispose() の解放イベントより前に、
-            // 認証失敗・証明書/ホスト鍵拒否時のバックグラウンド復旧再開を確実に抑止・無効化する。
-            activeTransferBatchFence.MarkSuppressResumeEvent();
-            SuppressBackgroundRecoveryForFatalStop();
-            await _idleFtpPool.SuspendReturnsAndPurgeAsync(siteKey, sessionId);
+            // v2.6.20 (P2-02): 事前バックアップ・通常転送共通の安全停止処理で
+            // activeTransferBatchFence.Dispose() より前にバックグラウンド復旧再開を抑止し接続プールを破棄する。
+            await HandleSessionFatalAuthOrSecurityStopAsync(siteKey, sessionId, activeTransferBatchFence).ConfigureAwait(false);
         }
         bool wasCanceled = ct.IsCancellationRequested || Volatile.Read(ref userPromptCanceledFlag) != 0;
         var canceledItems = new List<FailedTransferItem>();
@@ -30720,7 +30883,8 @@ public class FtpTransferEngine : IAsyncDisposable
             failures,
             securityRejected: transferPoolSummary.SecurityRejected,
             fatalAbortReason: transferPoolSummary.FatalErrorMessage,
-            unexpectedExceptionCount: transferPoolSummary.UnexpectedExceptions.Count);
+            unexpectedExceptionCount: transferPoolSummary.UnexpectedExceptions.Count,
+            uploadJobSourceStates: uploadJobSourceStates);
         if (extraFailed > 0) Interlocked.Add(ref failed, extraFailed);
 
         ReportProgressNow();

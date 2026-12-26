@@ -1,3 +1,11 @@
+## [2.6.20] - 2026-12-26
+
+### Auto-Recovery 3.0 境界整合完成 ― v2.6.19 徹底レビュー全 3 件（P1×1・P2×2）修正（Schema 13 / マニフェスト Schema 3 維持）
+- **P1-01（安全停止・部分転送・キャンセル・ワーカー異常終了を通じた送信元証明状態の引き継ぎ）**: `FailedTransferItem` へ `SourceProofState` を追加し、`UploadJobSourceIdentityState.BuildFailedItemSourceProof()` を新設。`ExecuteJobsAsync()` の失敗記録と `CollectUnfinishedJobsWithSafetyFlags()`（キャンセル・ワーカー異常終了・認証／セキュリティ停止）の双方で「自動再送の許可条件」と「証明情報の保存条件」を完全分離。確定済み SHA-256 は `NonRetryableSafetyStop`・内容変更検知・キャンセル後も消去せず保持し、部分転送未証明（`PartialTransmittedUnproven`）も後付けハッシュを捏造せず状態を維持。`TryPrepareSafeOneTimeAutoRetryCandidate()` で未証明／改竄検知項目の自動再送を厳格拒否しつつ、`DetectChangedUploadSourcesForManualRetry()` / `ApproveChangedSourcesForManualRetryDetailed()` で Windows・Avalonia 双方の手動再送時に専用確認・再承認を確実に実行。
+- **P2-01（バックグラウンド復旧タスク登録・完了コミットの世代所有権統一）**: `StartBackgroundConnectRecoveryTask()` で CTS・タスク・世代番号の所有権を統一。タスク登録ロック内で世代番号と CTS 所有権を再照合し、停止済み世代のタスクが新世代参照を上書きしたり孤児登録される競合を根絶。完了通知・`LastAutoRecoveryDiagnostics`・`_backgroundRecoveryNeedsResumeAfterTransfer` 更新・`catch`・`finally` のすべてで同一世代・所有権を検証（コールバックはロック外実行でデッドロック回避）。
+- **P2-02（事前バックアップ・バックグラウンド復旧を含む認証／セキュリティ拒否の共通安全停止）**: `HandleSessionFatalAuthOrSecurityStopAsync()` を新設し、通常転送（`ExecuteJobsAsync`）だけでなく事前バックアップ（`BackupExistingRemoteFilesBeforeUploadAsync` ― 通常アップロード・プレビュー転送・手動再送の 3 経路を包含）およびバックグラウンド復旧自身（`RecoverPendingJournalEntriesAsync` / `StartBackgroundConnectRecoveryTask`）で 530 認証失敗・証明書／SSH ホスト鍵拒否が発生した場合にも統一適用（通常の一時通信障害とは厳密分離）。
+- **回帰テスト拡充（`tests/FTPDX.Core.Tests/AutoRecovery3Tests.cs` 計 22 `[Fact]`、v2.6.19 比 +3 件）**: 完全 SHA-256 後改竄の安全停止→手動確認→再送成功、部分転送中断の未証明保持→手動確認→再送成功、キャンセル後改竄検知＆ワーカー異常終了時証明維持、CTS 登録後・タスク登録前／完了コミット前の停止割り込み世代フェンス、事前バックアップ 530 認証失敗＆復旧 530 認証失敗時の再開抑止と一時障害分離を検証。
+
 ## [2.6.19] - 2026-12-26
 
 ### Linux ループバック FTP テストの TCP 遅延 ACK・バッファ決定論化（全 3 OS 941 件 Core テスト全合格対応）

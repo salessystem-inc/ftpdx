@@ -947,7 +947,9 @@ public sealed record OnDemandAutoRecoverySummary(
     int StillPendingCount,
     int ManualReviewCount,
     AutoRecovery2Diagnostics Diagnostics,
-    AutoRecovery3BatchBreakdown? Breakdown = null);
+    AutoRecovery3BatchBreakdown? Breakdown = null,
+    bool FatalAuthFailed = false,
+    bool FatalSecurityRejected = false);
 
 /// <summary>
 /// v2.3.8 (P2-01): 全候補保全型の再アップロード実行結果種別。
