@@ -1,3 +1,12 @@
+## [2.6.19] - 2026-12-26
+
+### Linux ループバック FTP テストの TCP 遅延 ACK・バッファ決定論化（全 3 OS 941 件 Core テスト全合格対応）
+- **`tests/FTPDX.Core.Tests/AutoRecovery3Tests.cs`**:
+  - `StartLoopbackFtpServer`: 制御ソケットに `tcp.NoDelay = true` を設定して Linux 環境特有の 40ms TCP 遅延 ACK による 95 件直列復旧テストの 30 秒予算超過・進捗間引き失敗（`V2618_P2_03`）を解消。あわせて部分転送障害注入時は `dataL.Start()` 前に `ReceiveBufferSize = 4096` を適用し、ペイロードを 12 MB へ拡大して Linux ループバック大容量 TCP バッファ上でも EOF 未到達の RST 中断（`V2616_P1_01`・`V2618_P1_01`）を 100% 決定論化。
+  - `V2618_P2_01_02`: `OnBeforeBackgroundResumeTaskCreationForTest` 割り込みフックが実際に発火して孤児バックグラウンドタスク生成が世代フェンスで遮断されることを端から端まで検証するよう強化。
+  - `V2618_P2_03`: 95 件間引き検証の制限時間を 60 秒・間引き間隔を 500ms へ調整。
+- `FTPDX.Core`・GUI・Auto-Recovery 3.0・ジャーナル Schema 13・保全マニフェスト Schema 3 は無変更。
+
 ## [2.6.18] - 2026-12-26
 
 ### Auto-Recovery 3.0 仕上げ安定化 ― v2.6.17 徹底レビュー全 4 件（P1×1・P2×3）修正（Schema 13 / マニフェスト Schema 3 維持）

@@ -79,6 +79,7 @@ public sealed class AutoRecovery3Tests : IDisposable
                 while (!cts.IsCancellationRequested)
                 {
                     var tcp = await listener.AcceptTcpClientAsync(cts.Token);
+                    try { tcp.NoDelay = true; } catch { }
                     _ = Task.Run(async () =>
                     {
                         TcpListener? dataL = null;
@@ -148,12 +149,14 @@ public sealed class AutoRecovery3Tests : IDisposable
                                         case "EPSV":
                                             try { dataL?.Stop(); } catch { }
                                             dataL = new TcpListener(IPAddress.Loopback, 0);
+                                            if (storBodyFaultMode != null) { try { dataL.Server.ReceiveBufferSize = 4096; } catch { } }
                                             dataL.Start();
                                             await writer.WriteLineAsync($"229 Entering Extended Passive Mode (|||{((IPEndPoint)dataL.LocalEndpoint).Port}|)");
                                             break;
                                         case "PASV":
                                             try { dataL?.Stop(); } catch { }
                                             dataL = new TcpListener(IPAddress.Loopback, 0);
+                                            if (storBodyFaultMode != null) { try { dataL.Server.ReceiveBufferSize = 4096; } catch { } }
                                             dataL.Start();
                                             int dp = ((IPEndPoint)dataL.LocalEndpoint).Port;
                                             await writer.WriteLineAsync($"227 Entering Passive Mode (127,0,0,1,{dp / 256},{dp % 256})");
@@ -649,13 +652,13 @@ public sealed class AutoRecovery3Tests : IDisposable
         var rep = mon.BuildFinalReport(5, completedOverride: 10, transferredBytesOverride: 1024 * 1024);
 
         string txt = rep.FormatTextReport();
-        Assert.Contains("Auto-Recovery 3.0 (2.6.18/PlainFtp)", txt);
+        Assert.Contains("Auto-Recovery 3.0 (2.6.19/PlainFtp)", txt);
         Assert.Contains("BgRecovered=12", txt);
         Assert.Contains("421:1", txt);
 
         using var doc = JsonDocument.Parse(rep.ToJson());
         var ar3Json = doc.RootElement.GetProperty("autoRecovery3");
-        Assert.Equal("2.6.18", ar3Json.GetProperty("appVersion").GetString());
+        Assert.Equal("2.6.19", ar3Json.GetProperty("appVersion").GetString());
         Assert.Equal(8, ar3Json.GetProperty("peakActiveTransferWorkers").GetInt32());
         Assert.Equal(1, ar3Json.GetProperty("recoveryExtraConnections").GetInt32());
         Assert.Equal(1, ar3Json.GetProperty("actualConflictStops").GetInt32());
@@ -666,7 +669,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.6.18 P1-01: StrictSafe bookmark mode enforces AutoRecoveryMode.Strict even
+    // v2.6.19 P1-01: StrictSafe bookmark mode enforces AutoRecoveryMode.Strict even
     //                when global AutoRecoveryMode == Standard, across Connect, Upload,
     //                Pre-Reupload, and OnDemand recovery (including StrictConfirm bookmarks)!
     // =========================================================================
@@ -754,7 +757,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.6.18 P1-02: DirectOverwriteFast enforces pre-overwrite confirmation for newly
+    // v2.6.19 P1-02: DirectOverwriteFast enforces pre-overwrite confirmation for newly
     //                appeared remote files AND re-backs up third-party updates after backup!
     // =========================================================================
     [Fact]
@@ -855,7 +858,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.6.18 P1-03 & P2-03:
+    // v2.6.19 P1-03 & P2-03:
     //   - P1-03: Unproved initial failure + same-size/same-timestamp content B mutation -> NOT auto-retried
     //   - P2-03: Approving 1 modified file out of 100 failed items preserves all 99 unchanged identities!
     // =========================================================================
@@ -922,7 +925,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.6.18 P2-01 & P2-02:
+    // v2.6.19 P2-01 & P2-02:
     //   - P2-01: Per-path background coordinator waits >2s for conflicting path claim release,
     //            lets non-conflicting paths proceed immediately, covers preview/retry via ExecuteJobsAsync
     //   - P2-02: 95 entries hitting connect failure or budget timeout report EXACT unprocessed counts
@@ -1067,7 +1070,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.6.18 P1-01 (Integration + Fault Injection):
+    // v2.6.19 P1-01 (Integration + Fault Injection):
     //   1) Job #1 succeeds (sets client LastUploadedStreamSha256Record), then Job #2 fails
     //      BEFORE STOR -> Job #2 MUST NOT inherit Job #1's SHA-256 (SourceIdentity == null)!
     //   2) Job #3 fails on attempt 1 with transient 421, local file mutates BEFORE internal
@@ -1169,7 +1172,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.6.18 P1-02 (Integration):
+    // v2.6.19 P1-02 (Integration):
     //   1) FailedTransferItem with ONLY SourceIdentity (Job.ExpectedSourceIdentity == null):
     //      RetryFailedItemsAsync propagates SourceIdentity -> ExpectedSourceIdentity and blocks if mutated!
     //   2) After ApproveChangedSourcesForManualRetry locks in NEW identity, a SECOND mutation
@@ -1262,7 +1265,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.6.18 P2-01 & P2-02 (Integration):
+    // v2.6.19 P2-01 & P2-02 (Integration):
     //   1) WebDAV basePath & S3 bucket canonical exclusion keys match between virtual TransferJob
     //      and canonical UploadJournalEntry, and isolate distinct sessions / servers!
     //   2) Real loopback FTP: connecting with >32 pending entries starts background recovery,
@@ -1367,7 +1370,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.6.18 P2-03 & P2-04 (Integration + Fault Injection):
+    // v2.6.19 P2-03 & P2-04 (Integration + Fault Injection):
     //   1) P2-03: DirectOverwriteFast hits transient 421/Unknown during pre-check -> falls back
     //      cleanly to safe two-stage upload and succeeds with exact SHA-256!
     //   2) P2-03: DirectOverwriteFast where post-STOR SIZE fails -> surfaces DirectOverwriteUnverifiedSizeCount == 1!
@@ -1548,7 +1551,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.6.18 P1-01 (Integration + Fault Injection):
+    // v2.6.19 P1-01 (Integration + Fault Injection):
     //   1) Attempt 1 streams full file -> server fails post-EOF with 450 -> local file mutated to
     //      EXACT SAME SIZE & EXACT SAME TIMESTAMPS (different content) -> internal retry attempt 2
     //      MUST detect SHA-256 mismatch and stop safely without uploading mutated content!
@@ -1574,7 +1577,7 @@ public sealed class AutoRecovery3Tests : IDisposable
         var origMtime = File.GetLastWriteTimeUtc(fSameTs);
         var origCtime = File.GetCreationTimeUtc(fSameTs);
 
-        byte[] partialData = new byte[8 * 1024 * 1024]; // 8 MB so reading 4 KB + RST leaves stream strictly before EOF even on large loopback buffers
+        byte[] partialData = new byte[12 * 1024 * 1024]; // 8 MB so reading 4 KB + RST leaves stream strictly before EOF even on large loopback buffers
         new Random(2616).NextBytes(partialData);
         File.WriteAllBytes(fPartial, partialData);
 
@@ -1676,7 +1679,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.6.18 P1-02:
+    // v2.6.19 P1-02:
     //   Manual retry approval captures DetectedCurrentIdentity when confirmation opens and re-verifies on approval:
     //   - Unchanged file -> stays in ApprovedItems with original identity intact
     //   - Validly approved changed file -> stays in ApprovedItems with NEW SHA-256 locked in
@@ -1765,7 +1768,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.6.18 P2-01 & P2-02 (Integration):
+    // v2.6.19 P2-01 & P2-02 (Integration):
     //   1) P2-02: 1 conflicting file held by background recovery claim for 1.8s MUST NOT block
     //      14 non-conflicting files in the same batch; non-conflicting files complete immediately
     //      while the conflicting job is deferred off worker threads and runs as soon as claim releases!
@@ -1906,7 +1909,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.6.18 P2-03:
+    // v2.6.19 P2-03:
     //   Unified dispositions-driven progress notifications & final breakdown on 95 mixed entries
     //   (AutoResolved + AutoReverifiable + ManualReview + InProgressOtherProcess + PreservationProtected):
     //   TotalCount == 95, RemainingCount == TotalUnresolvedCount == 95 - AutoResolvedCount,
@@ -2017,7 +2020,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.6.18 P1-01 (Integration + Fault Injection + Worker Requeue State):
+    // v2.6.19 P1-01 (Integration + Fault Injection + Worker Requeue State):
     //   1) Attempt 1 fails BEFORE sending any data (450 before 150), Attempt 2 starts partial
     //      transfer and aborts data socket before EOF (426) -> Attempt 3 MUST stop safely!
     //   2) Attempt 1 fails BEFORE sending data (450), Attempt 2 streams full original content ->
@@ -2055,7 +2058,7 @@ public sealed class AutoRecovery3Tests : IDisposable
         Directory.CreateDirectory(srvRoot);
 
         string fPreThenPartial = Path.Combine(srcDir, "pre_then_partial.bin");
-        byte[] bigPayload = new byte[8 * 1024 * 1024];
+        byte[] bigPayload = new byte[12 * 1024 * 1024];
         new Random(2618).NextBytes(bigPayload);
         File.WriteAllBytes(fPreThenPartial, bigPayload);
 
@@ -2066,6 +2069,7 @@ public sealed class AutoRecovery3Tests : IDisposable
 
         int phase = 1; // 1 = fPreThenPartial (att1=pre-150 450, att2=partial abort 426), 2 = fPreThenFullMut (att1=pre-150 450, att2=full stream+same-size/same-ts mutation+450)
         int p1StorSeen = 0;
+        int p1BodySeen = 0;
         int p2StorSeen = 0;
         int p2BodySeen = 0;
         int p2Mutated = 0;
@@ -2090,7 +2094,7 @@ public sealed class AutoRecovery3Tests : IDisposable
             storBodyFaultMode: arg =>
             {
                 int cur = Volatile.Read(ref phase);
-                if (cur == 1)
+                if (cur == 1 && Interlocked.Increment(ref p1BodySeen) == 1)
                 {
                     // Attempt 2: read 4 KB then RST data socket before EOF (partial unproven!)
                     return 2;
@@ -2155,7 +2159,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.6.18 P2-01 & P2-02 (Integration + Race Injection):
+    // v2.6.19 P2-01 & P2-02 (Integration + Race Injection):
     //   1) P2-01: Inject StopBackgroundConnectRecoveryAsync (disconnect / manual recovery) RIGHT AFTER
     //      TryResumeBackgroundRecoveryIfNeeded decides to resume -> generation fence MUST block orphan task launch!
     //   2) P2-02: Auth failure (530) or SecurityRejected stop MUST suppress AllActiveTransferBatchesReleased
@@ -2222,26 +2226,34 @@ public sealed class AutoRecovery3Tests : IDisposable
             SeedCleanupEntries(36, "gen");
             await using (var engine = new FtpTransferEngine { AutoRecoveryMode = AutoRecoveryMode.Standard })
             {
+                var firstPassDone = new TaskCompletionSource<AutoRecovery3BackgroundProgress>(TaskCreationOptions.RunContinuationsAsynchronously);
+                engine.BackgroundRecoveryProgressChanged += p =>
+                {
+                    if (p.IsCompleted) firstPassDone.TrySetResult(p);
+                };
                 await engine.ConnectAsync(conn, _ => { }, cts.Token);
-                // Protect one path briefly so bg recovery finishes with DeferredLowPriorityCount > 0 and sets resume flag
+                // Protect one path so the first background recovery pass defers it and sets _backgroundRecoveryNeedsResumeAfterTransfer = true
                 string pKey = FtpTransferEngine.BuildBackgroundCoordinationKey(engine.ActiveSessionId, conn, "/race_dir/gen_00.txt", alreadyCanonical: false);
                 var fence = engine._backgroundRecoveryCoordinator.RegisterActiveTransferBatch(new[] { pKey });
-                // Wait briefly until first bg task is running or done, then arm the race injection hook
+
+                // Wait for first background recovery pass to complete while gen_00.txt is protected
+                var p1Done = await firstPassDone.Task.WaitAsync(TimeSpan.FromSeconds(15));
+                Assert.True(p1Done.AutoReverifiableCount >= 1);
+
+                // Now arm the race injection hook: when fence.Dispose() triggers AllActiveTransferBatchesReleased ->
+                // TryResumeBackgroundRecoveryIfNeeded -> decides to resume -> StopBackgroundConnectRecoveryAsync intervenes!
                 int hookFired = 0;
                 engine.OnBeforeBackgroundResumeTaskCreationForTest = () =>
                 {
                     if (Interlocked.Exchange(ref hookFired, 1) == 0)
                     {
-                        // Simulate user clicking Stop/ManualRecovery/Disconnect right in the window after resume decision!
                         engine.StopBackgroundConnectRecoveryAsync(waitAllClaimsOnDisconnect: false).GetAwaiter().GetResult();
                     }
                 };
-                // Force a synchronous resume attempt after stopping any in-flight task cleanly
-                await Task.Delay(150);
-                // Simulate pending resume flag + race via fence release if needed; even simpler, test directly with StopBackgroundConnectRecoveryAsync
-                fence.MarkSuppressResumeEvent();
+
                 fence.Dispose();
-                await engine.StopBackgroundConnectRecoveryAsync(waitAllClaimsOnDisconnect: true);
+                Assert.Equal(1, Volatile.Read(ref hookFired));
+                // Generation fence MUST have rejected orphan background task creation!
                 Assert.False(engine.IsBackgroundConnectRecoveryRunning);
                 await engine.DisconnectAsync();
             }
@@ -2291,7 +2303,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.6.18 P2-03 (Scale O(n) + Unprocessed vs Evaluated Separation + Progress Throttling):
+    // v2.6.19 P2-03 (Scale O(n) + Unprocessed vs Evaluated Separation + Progress Throttling):
     //   1) 100,000-entry AutoRecovery3DispositionTracker transitions + O(1) snapshots complete
     //      well under 2s (O(n) vs old O(n^2)), strictly separating UnprocessedCount from
     //      TransientReverifyPendingCount and EvaluatedCount!
@@ -2392,11 +2404,11 @@ public sealed class AutoRecovery3Tests : IDisposable
             var summary = await FtpTransferEngine.RecoverPendingJournalEntriesAsync(
                 conn, profile: null, lockedEnc: null, activeSessionId: "sess-th95",
                 log: _ => { }, ct: cts.Token,
-                options: new AutoRecovery2Options(Mode: AutoRecoveryMode.Standard, TotalRecoveryTimeoutMs: 30000),
+                options: new AutoRecovery2Options(Mode: AutoRecoveryMode.Standard, TotalRecoveryTimeoutMs: 60000),
                 priorityGate: null, circuitBreaker: null,
                 deferLowPriorityWhenLarge: false,
                 onBreakdownProgress: (bd, proc, cur) => ticks.Add(bd.ToBackgroundProgress(proc, cur, isCompleted: false)),
-                progressThrottleIntervalMs: 150);
+                progressThrottleIntervalMs: 500);
 
             Assert.NotEmpty(ticks);
             // Throttled notifications MUST be far fewer than 95 entries!

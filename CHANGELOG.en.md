@@ -1,3 +1,12 @@
+## [2.6.19] - 2026-12-26
+
+### Linux Loopback FTP Test Determinism Fix (TCP NoDelay & Pre-Listen Recv Window; 941 Core Tests)
+- **`tests/FTPDX.Core.Tests/AutoRecovery3Tests.cs`**:
+  - Set `tcp.NoDelay = true` in `StartLoopbackFtpServer` to eliminate Linux's 40ms TCP delayed ACK penalty that caused 95-entry serial recovery (`V2618_P2_03`) to overrun its 30s timeout and 150ms throttle window, and constrained `dataL.Server.ReceiveBufferSize = 4096` prior to `dataL.Start()` with 12 MB payloads so mid-stream RST aborts (`V2616_P1_01`, `V2618_P1_01`) occur strictly before EOF on Linux loopback.
+  - Strengthened `V2618_P2_01_02` to exercise `OnBeforeBackgroundResumeTaskCreationForTest` end-to-end and assert `hookFired == 1` with zero orphan task launched.
+  - Adjusted `V2618_P2_03` recovery budget to 60s and throttle interval to 500ms.
+- `FTPDX.Core`, GUI, Auto-Recovery 3.0, Journal Schema 13, and Manifest Schema 3 remain unchanged.
+
 ## [2.6.18] - 2026-12-26
 
 ### Auto-Recovery 3.0 Final Stabilization — All 4 v2.6.17 Review Findings (1 P1 + 3 P2) Resolved (Journal Schema 13 & Manifest Schema 3 Preserved)
