@@ -1,3 +1,15 @@
+## [2.6.24] - 2026-12-26
+
+### 途中切断後の一時清掃タイムアウト短縮・障害接続のアイドルプール返却防止・`V2620_P1_01` 完全安定化（Core 944 件全合格対応）
+- **`src/FTPDX.Core/FtpTransferEngine.cs`**:
+  - `IsMainFileConfirmedPresentAsync()`・`TryDeleteTempRemoteWithReconnectAsync()` において、転送例外直後の既存接続 (`existingClient`) に対するプローブ・清掃へ 5 秒上限の `CancellationTokenSource` を適用し、応答ずれ・`Unknown` 応答時は 30 秒待機せず即座にクリーンな新規接続へフォールバックするよう修正。
+  - `ExecuteJobsAsync()` へ `taintedPoolClients` を導入し、転送失敗や部分転送中断を経験したクライアント接続が `tryReturnHealthyClientOnCleanExitAsync` 経由で `_idleFtpPool` へ返却されて後続バッチ（手動再試行等）へ持ち越される不具合を根絶。
+  - `ExecuteJobsAsync()`・`TryRecoverBlockingEntryForReuploadAsync()` の復旧保留ジャーナル照会に `ToCanonicalRemotePath()` を適用し、WebDAV ベースパス／S3 バケット配下でも一貫照合。
+- **`tests/FTPDX.Core.Tests/AutoRecovery3Tests.cs`**:
+  - `StartLoopbackFtpServer` の部分転送中断モード（`bodyMode == 2`）で RST＋`426` 応答後に制御ソケットを確実にクローズし、`V2616_P1_01`・`V2618_P1_01`・`V2620_P1_01` で発生していた 30 秒制御チャネル応答ずれ待機を解消。
+  - `V2620_P1_01` で `TempPendingCleanup` ジャーナル存在下の明示承認済み手動再試行がオンデマンド復旧経由で正常完了し残留ジャーナル 0 件となることを直接検証＋失敗時のエンジンログ出力を追加。
+- Auto-Recovery 3.0・ジャーナル Schema 13・保全マニフェスト Schema 3 は維持。
+
 ## [2.6.23] - 2026-12-26
 
 ### 明示承認済み手動再試行における復旧保留ジャーナルの誤ブロック修正（Core 944 件全合格対応）

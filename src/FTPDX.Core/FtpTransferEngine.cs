@@ -12602,9 +12602,10 @@ public class FtpTransferEngine : IAsyncDisposable
     {
         string resKey = BuildResourceKey(info);
         UploadJournalEntry? blocker;
+        string canonicalLookupPath = ToCanonicalRemotePath(info, remotePath);
         try
         {
-            blocker = UploadRecoveryJournal.FindBlockingEntryForResourcePath(resKey, remotePath, isDirectory: false);
+            blocker = UploadRecoveryJournal.FindBlockingEntryForResourcePath(resKey, canonicalLookupPath, isDirectory: false);
         }
         catch
         {
@@ -12742,7 +12743,7 @@ public class FtpTransferEngine : IAsyncDisposable
                 var presRes = await TryExecuteFullCandidatePreservationReuploadCoreAsync(
                     claimed,
                     resKey,
-                    remotePath,
+                    canonicalLookupPath,
                     overwriteApprovedByUser: overwriteApprovedByUser,
                     mode: effectiveMode,
                     isReadOnlySession: IsReadOnlySession,
@@ -26995,7 +26996,12 @@ public class FtpTransferEngine : IAsyncDisposable
         {
             try
             {
-                return await CheckRemoteFileExistsThreeStateAsync(existingClient, remotePath, CancellationToken.None) == RemoteFileExistence.Exists;
+                using var probeCts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+                var exState = await CheckRemoteFileExistsThreeStateAsync(existingClient, remotePath, probeCts.Token);
+                if (exState != RemoteFileExistence.Unknown)
+                {
+                    return exState == RemoteFileExistence.Exists;
+                }
             }
             catch { }
         }
@@ -27204,12 +27210,14 @@ public class FtpTransferEngine : IAsyncDisposable
         {
             try
             {
-                // P2-05: 既存接続上の一時ファイル清掃でも削除前に存在・種類を厳格確認
+                // P2-05 / v2.6.24: 途中切断直後の既存接続は制御チャネル応答ずれの可能性があるため
+                // 5 秒上限で検証・削除を試み、応答不明・遅延時は即座にクリーンな新規接続へフォールバックする。
+                using var existingDelCts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
                 if (await TryDeleteManagedFileStrictCoreAsync(
                         (path, isInternal, t) => CheckRemoteFileExistsThreeStateAsync(existingClient, path, t, isManagedInternalTempFile: isInternal),
                         (path, t) => existingClient.DeleteFileAsync(path, t),
                         tempRemote,
-                        CancellationToken.None))
+                        existingDelCts.Token))
                 {
                     return true;
                 }
@@ -28661,6 +28669,8 @@ public class FtpTransferEngine : IAsyncDisposable
         // v2.6.18 (P1-01): 複数回の内部リトライおよび Auto-Turbo ワーカー再配分 (RequeueJob) をまたいで
         // ジョブ単位の送信元同一性・実データ送信証明状態を保持するマップ
         var uploadJobSourceStates = new ConcurrentDictionary<int, UploadJobSourceIdentityState>();
+        // v2.6.24: 転送失敗・部分転送中断を経験したクライアント接続は制御チャネル応答ずれ防止のためアイドルプール返却を禁止する
+        var taintedPoolClients = new ConcurrentDictionary<IRemoteStorageClient, byte>();
         var indexedJobs = new List<(int Index, TransferJob Job)>(jobs.Count);
         for (int i = 0; i < jobs.Count; i++)
         {
@@ -30013,7 +30023,7 @@ public class FtpTransferEngine : IAsyncDisposable
                                         PreservedReuploadHandoverToken? preservedHandoverForJob = null;
                                         try
                                         {
-                                        if (UploadRecoveryJournal.FindBlockingEntryForResourcePath(BuildResourceKey(connInfoSnapshot), job.RemotePath, isDirectory: false) != null)
+                                        if (UploadRecoveryJournal.FindBlockingEntryForResourcePath(BuildResourceKey(connInfoSnapshot), ToCanonicalRemotePath(connInfoSnapshot, job.RemotePath), isDirectory: false) != null)
                                         {
                                             // v2.5.8 / v2.6.23 (P1-01): 無人自動リトライ (ExpectedSourceIdentity != null かつ未明示承認) では
                                             // 既存の復旧保留を自動解除／上書きハンドオーバーせず安全停止する。
@@ -30169,7 +30179,7 @@ public class FtpTransferEngine : IAsyncDisposable
                                                     _activeServerContext,
                                                     hasRemoteArchive: effectiveRemoteArchiveConfig is { Enabled: true },
                                                     backupRequiredAndMissing: (_activeServerContext?.RequireUploadBackupOnOverwrite == true) && backupSummary is not { Enabled: true },
-                                                    hasBlockingRecoveryJournal: UploadRecoveryJournal.FindBlockingEntryForResourcePath(BuildResourceKey(connInfoSnapshot), job.RemotePath, isDirectory: false) != null,
+                                                    hasBlockingRecoveryJournal: UploadRecoveryJournal.FindBlockingEntryForResourcePath(BuildResourceKey(connInfoSnapshot), ToCanonicalRemotePath(connInfoSnapshot, job.RemotePath), isDirectory: false) != null,
                                                     hasLinkedPreservation: handoverToPass != null).Allowed,
                                             autoRecovery3Diag: autoRecovery3Diag,
                                             effectiveRecoveryMode: EffectiveAutoRecoveryMode,
@@ -30512,6 +30522,10 @@ public class FtpTransferEngine : IAsyncDisposable
                     }
                     else
                     {
+                        if (clientSlot.Current != null)
+                        {
+                            taintedPoolClients[clientSlot.Current] = 1;
+                        }
                         long prevRep = Interlocked.Exchange(ref reportedStreamBytes, 0);
                         if (prevRep > 0)
                         {
@@ -30755,6 +30769,7 @@ public class FtpTransferEngine : IAsyncDisposable
                 bool allowPoolReturn = idleReturnWindowOpen &&
                                        !ct.IsCancellationRequested &&
                                        Volatile.Read(ref authFailedFlag) == 0 &&
+                                       !taintedPoolClients.ContainsKey(c) &&
                                        !autoCommand2Ctx.IsClientQuarantined(c) &&
                                        (turboController == null || (turboController.ThrottleEvents == 0 && !turboController.HasLearnedCap)) &&
                                        c.IsConnected &&

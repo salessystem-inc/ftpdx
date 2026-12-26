@@ -1,3 +1,15 @@
+## [2.6.24] - 2026-12-26
+
+### Fast Cleanup Fallback After Mid-Stream Drops, Tainted Pool Client Guard & `V2620_P1_01` Stabilization (944 Core Tests)
+- **`src/FTPDX.Core/FtpTransferEngine.cs`**:
+  - Applied a 5s bounded timeout to `existingClient` probes/deletes in `IsMainFileConfirmedPresentAsync()` and `TryDeleteTempRemoteWithReconnectAsync()` (and fell back to a fresh connection on `Unknown`), preventing 30s `ReadTimeout` stalls on desynchronized control channels after mid-stream socket resets.
+  - Added `taintedPoolClients` in `ExecuteJobsAsync()` so worker clients that experienced transfer failures are never returned to `_idleFtpPool` to poison subsequent manual retries or batches.
+  - Canonicalized remote path lookups via `ToCanonicalRemotePath()` in `ExecuteJobsAsync()` and `TryRecoverBlockingEntryForReuploadAsync()`.
+- **`tests/FTPDX.Core.Tests/AutoRecovery3Tests.cs`**:
+  - Closed the loopback control socket cleanly after `426` in `StartLoopbackFtpServer` (`bodyMode == 2`), eliminating the 30s control-channel desync wait across `V2616_P1_01`, `V2618_P1_01`, and `V2620_P1_01`.
+  - Explicitly verified `TempPendingCleanup` resolution during approved manual retry (`IsExplicitlyApprovedManualRetry`) in `V2620_P1_01` with engine log capture on failure.
+- Auto-Recovery 3.0, Journal Schema 13, and Manifest Schema 3 remain unchanged.
+
 ## [2.6.23] - 2026-12-26
 
 ### Fix Blocking of Explicitly Approved Manual Retries on Pending Recovery Journals (944 Core Tests)
