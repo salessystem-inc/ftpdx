@@ -1,3 +1,16 @@
+## [2.6.25] - 2026-12-26
+
+### 部分転送後の FluentFTP 隠れ内部リトライ遮断・`UploadTempAsync` 部分送信後フォールバック防止・`V2620_P1_01` 完全解消（Core 944 件全合格対応）
+- **`src/FTPDX.Core/RemoteStorageClients.cs`**:
+  - FluentFTP 52.1.0 では `Config.RetryAttempts = 0` が内部的に `1` へクランプされ、データソケット途中切断時にストリーム巻き戻しを伴う隠れ内部リトライが `UploadJobSourceIdentityState` を迂回して 2 回目の `STOR` を発行してしまう問題を特定。
+  - `HashingReadStream` に `bool blockRewindAfterRead = false`（既定 `false`・後方互換）を追加し、`FtpRemoteStorageClient.UploadStreamWithSha256Async()` から `blockRewindAfterRead: true` で生成。実データ読取（`HashedBytes > 0`）後の巻き戻し（`Seek` / `Position` 変更）を `IOException` で即時遮断し、必ずエンジン側の `UploadJobSourceIdentityState` 安全停止へ制御を戻すよう強化。
+- **`src/FTPDX.Core/FtpTransferEngine.cs`**:
+  - `UploadTempAsync` の 2 箇所のフォールバック `catch` で、`activeClient.LastUploadedStreamSha256Record is { HashedBytes: > 0 }` の場合は例外を握りつぶして 2 回目の `UploadFileAsync` へ進まず即時再送出（`throw;`）するよう修正。
+- **`tests/FTPDX.Core.Tests/AutoRecovery3Tests.cs`**:
+  - `StartLoopbackFtpServer` の `DELE` で Windows ファイルロック起因の `IOException` を握りつぶして `"250 Deleted"` を偽装していた処理を、15 回リトライ＋失敗時 `"450 File busy"` 返却へ修正。
+  - `V2620_P1_01` に `HashingReadStream(blockRewindAfterRead: true)` の巻き戻し遮断検証および `ReleaseClaimStrict` 呼び出しを追加。
+- Auto-Recovery 3.0・ジャーナル Schema 13・保全マニフェスト Schema 3 は維持。
+
 ## [2.6.24] - 2026-12-26
 
 ### 途中切断後の一時清掃タイムアウト短縮・障害接続のアイドルプール返却防止・`V2620_P1_01` 完全安定化（Core 944 件全合格対応）

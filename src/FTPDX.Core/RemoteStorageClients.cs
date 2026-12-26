@@ -488,10 +488,15 @@ internal sealed class HashingReadStream : Stream
     private readonly Stream _inner;
     private readonly IncrementalHash _hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
     private string? _finalHashHex;
+    private readonly bool _blockRewindAfterRead;
     private bool _taintedBySeek;
     private long _hashedBytes;
 
-    public HashingReadStream(Stream inner) => _inner = inner;
+    public HashingReadStream(Stream inner, bool blockRewindAfterRead = false)
+    {
+        _inner = inner;
+        _blockRewindAfterRead = blockRewindAfterRead;
+    }
 
     public bool IsLinearUnbroken => !_taintedBySeek;
     public long HashedBytes => _hashedBytes;
@@ -513,7 +518,14 @@ internal sealed class HashingReadStream : Stream
         get => _inner.Position;
         set
         {
-            if (value != _inner.Position) _taintedBySeek = true;
+            if (value != _inner.Position)
+            {
+                _taintedBySeek = true;
+                if (_blockRewindAfterRead && _hashedBytes > 0)
+                {
+                    throw new IOException("部分送信後のアップロードストリーム巻き戻し（ライブラリ内部リトライ）を安全保護のため遮断しました。");
+                }
+            }
             _inner.Position = value;
         }
     }
@@ -522,6 +534,22 @@ internal sealed class HashingReadStream : Stream
     public override long Seek(long offset, SeekOrigin origin)
     {
         long before = _inner.Position;
+        if (_blockRewindAfterRead && _hashedBytes > 0)
+        {
+            long targetPos = origin switch
+            {
+                SeekOrigin.Begin => offset,
+                SeekOrigin.Current => before + offset,
+                SeekOrigin.End => _inner.Length + offset,
+                _ => before
+            };
+            if (targetPos != before)
+            {
+                _taintedBySeek = true;
+                throw new IOException("部分送信後のアップロードストリーム巻き戻し（ライブラリ内部リトライ）を安全保護のため遮断しました。");
+            }
+            return before;
+        }
         long after = _inner.Seek(offset, origin);
         if (after != before) _taintedBySeek = true;
         return after;
@@ -2889,7 +2917,7 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
         ClearLastUploadedStreamSha256();
         using var fs = new FileStream(localPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 65536, useAsync: true);
         long expectedLen = fs.Length;
-        using var hashing = new HashingReadStream(fs);
+        using var hashing = new HashingReadStream(fs, blockRewindAfterRead: true);
         try
         {
             var st = await InnerClient.UploadStream(hashing, remotePath, existsMode, createRemoteDir, progress, ct);

@@ -24774,7 +24774,11 @@ public class FtpTransferEngine : IAsyncDisposable
                         if (st == FtpStatus.Success) return st;
                     }
                     catch (OperationCanceledException) when (tok.IsCancellationRequested) { throw; }
-                    catch { uploadBatchOptCtx.InvalidateDirectory(uploadParentDir); }
+                    catch
+                    {
+                        uploadBatchOptCtx.InvalidateDirectory(uploadParentDir);
+                        if (activeClient.LastUploadedStreamSha256Record is { HashedBytes: > 0 }) throw;
+                    }
                 }
                 if (autoCommand2Ctx is { Enabled: true, Decision.EnableSingleFlightCoalescing: true } && uploadParentDir != "/" && !autoCommand2Ctx.IsClientQuarantined(activeClient))
                 {
@@ -24819,7 +24823,11 @@ public class FtpTransferEngine : IAsyncDisposable
                         }
                     }
                     catch (OperationCanceledException) when (tok.IsCancellationRequested) { throw; }
-                    catch { autoCommand2Ctx.RecordFallback("dir_ensure_coalesce_fallback"); }
+                    catch
+                    {
+                        autoCommand2Ctx.RecordFallback("dir_ensure_coalesce_fallback");
+                        if (activeClient.LastUploadedStreamSha256Record is { HashedBytes: > 0 }) throw;
+                    }
                 }
                 var preFallbackToken = uploadBatchOptCtx?.CaptureStoreToken(uploadParentDir);
                 var fallbackSt = await activeClient.UploadFileAsync(loc, tmpRem, createRemoteDir: true, progress, tok);

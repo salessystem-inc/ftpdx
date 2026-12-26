@@ -1,3 +1,16 @@
+## [2.6.25] - 2026-12-26
+
+### Block Hidden FluentFTP Post-Partial Rewind Retries, Guard `UploadTempAsync` Fallback & Fix `V2620_P1_01` (944 Core Tests)
+- **`src/FTPDX.Core/RemoteStorageClients.cs`**:
+  - Identified that FluentFTP 52.1.0 clamps `Config.RetryAttempts = 0` to `1`, causing hidden internal `STOR` retries with stream rewind after mid-stream resets that bypassed `UploadJobSourceIdentityState` and left partial locked temp files on Windows.
+  - Added `bool blockRewindAfterRead = false` to `HashingReadStream` and enabled it in `FtpRemoteStorageClient.UploadStreamWithSha256Async()`, throwing `IOException` immediately if any library attempts to rewind the upload stream after bytes have been read (`HashedBytes > 0`).
+- **`src/FTPDX.Core/FtpTransferEngine.cs`**:
+  - Updated fallback `catch` blocks in `UploadTempAsync` to rethrow immediately when `activeClient.LastUploadedStreamSha256Record is { HashedBytes: > 0 }`, preventing a silent second `UploadFileAsync` after partial transmission.
+- **`tests/FTPDX.Core.Tests/AutoRecovery3Tests.cs`**:
+  - Fixed `StartLoopbackFtpServer` `DELE` handler to retry `File.Delete` on transient Windows `IOException` and return `"450 File busy"` instead of falsely reporting `"250 Deleted"`.
+  - Updated `V2620_P1_01` to release the seeded claim cleanly via `ReleaseClaimStrict` and directly verify `HashingReadStream(blockRewindAfterRead: true)`.
+- Auto-Recovery 3.0, Journal Schema 13, and Manifest Schema 3 remain unchanged.
+
 ## [2.6.24] - 2026-12-26
 
 ### Fast Cleanup Fallback After Mid-Stream Drops, Tainted Pool Client Guard & `V2620_P1_01` Stabilization (944 Core Tests)
