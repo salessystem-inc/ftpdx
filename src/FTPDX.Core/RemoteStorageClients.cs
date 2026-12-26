@@ -4982,7 +4982,7 @@ internal sealed class WebDavRemoteStorageClient : IRemoteStorageClient
     {
         if (string.IsNullOrWhiteSpace(xml))
         {
-            throw new IOException($"WebDAV 207 Multi-Status の応答本文が空のため結果を確定できません: {context}");
+            throw new RemotePathOperationIOException("WebDAV 207 Multi-Status の応答本文が空のため結果を確定できません", context);
         }
 
         List<(string Href, int StatusCode, string RawStatus)> entries;
@@ -4992,12 +4992,12 @@ internal sealed class WebDavRemoteStorageClient : IRemoteStorageClient
         }
         catch (Exception ex)
         {
-            throw new IOException($"WebDAV 207 Multi-Status の XML 解析に失敗しました: {context} ({ex.Message})", ex);
+            throw new RemotePathOperationIOException($"WebDAV 207 Multi-Status の XML 解析に失敗しました ({ex.Message})", context, ex);
         }
 
         if (entries.Count == 0)
         {
-            throw new IOException($"WebDAV 207 Multi-Status に結果エントリが含まれていません: {context}");
+            throw new RemotePathOperationIOException("WebDAV 207 Multi-Status に結果エントリが含まれていません", context);
         }
 
         var failures = entries.Where(e => e.StatusCode < 200 || e.StatusCode >= 300).ToList();
@@ -5017,7 +5017,7 @@ internal sealed class WebDavRemoteStorageClient : IRemoteStorageClient
                 $"WebDAV 操作が一部または全部拒否されました ({failures.Count}件失敗: {detail}): {context}");
         }
 
-        throw new IOException($"WebDAV 207 Multi-Status 内に失敗または不明ステータスが含まれています ({failures.Count}件: {detail}): {context}");
+        throw new RemotePathOperationIOException($"WebDAV 207 Multi-Status 内に失敗または不明ステータスが含まれています ({failures.Count}件, status={(first.StatusCode > 0 ? first.StatusCode.ToString(CultureInfo.InvariantCulture) : "Unknown")})", $"{context} ({detail})");
     }
 
     internal static bool ShouldEnablePreemptiveBasicAuth(
@@ -5311,7 +5311,7 @@ internal sealed class WebDavRemoteStorageClient : IRemoteStorageClient
         string exactReq = FtpTransferEngine.ValidateExactRemotePath(requestedRemotePath);
         if (string.IsNullOrWhiteSpace(xml))
         {
-            throw new IOException($"WebDAV フォルダ一覧の応答本文が空のため取得成否を確定できませんでした: {exactReq}");
+            throw new RemotePathOperationIOException("WebDAV フォルダ一覧の応答本文が空のため取得成否を確定できませんでした", exactReq);
         }
 
         var detailed = ParsePropfindDetailedXml(xml, basePath, exactReq, includeSelf: true, includeFailedChildren: true);
@@ -5321,7 +5321,7 @@ internal sealed class WebDavRemoteStorageClient : IRemoteStorageClient
             ?? detailed.FirstOrDefault(x => string.Equals(x.ListItem.FullName, exactReq, StringComparison.OrdinalIgnoreCase));
         if (selfEntry == null)
         {
-            throw new IOException($"WebDAV フォルダ一覧の応答に対象フォルダ ({exactReq}) 自身のステータスが含まれていないため、空フォルダとせずエラーとして処理しました。");
+            throw new RemotePathOperationIOException("WebDAV フォルダ一覧の応答に対象フォルダ自身のステータスが含まれていないため、空フォルダとせずエラーとして処理しました", exactReq);
         }
         if (selfEntry.ResponseStatusCode == 401)
         {
@@ -5339,11 +5339,11 @@ internal sealed class WebDavRemoteStorageClient : IRemoteStorageClient
         }
         if (selfEntry.ResponseStatusCode is < 200 or >= 300)
         {
-            throw new IOException($"WebDAV フォルダ一覧の取得状態を確認できませんでした (207内ステータス={selfEntry.ResponseStatusCode}): {exactReq}");
+            throw new RemotePathOperationIOException($"WebDAV フォルダ一覧の取得状態を確認できませんでした (207内ステータス={selfEntry.ResponseStatusCode})", exactReq);
         }
         if (!selfEntry.HasKnownResourceType || selfEntry.ListItem.Type != FtpObjectType.Directory)
         {
-            throw new IOException($"WebDAV 対象パス ({exactReq}) が正常なフォルダであることを確認できなかったため、空フォルダとせずエラーとして処理しました (type={selfEntry.ListItem.Type}, knownType={selfEntry.HasKnownResourceType})。");
+            throw new RemotePathOperationIOException($"WebDAV 対象パスが正常なフォルダであることを確認できなかったため、空フォルダとせずエラーとして処理しました (type={selfEntry.ListItem.Type}, knownType={selfEntry.HasKnownResourceType})", exactReq);
         }
 
         var items = new List<FtpListItem>(detailed.Count);
@@ -5810,7 +5810,7 @@ internal sealed class WebDavRemoteStorageClient : IRemoteStorageClient
             var dirSt = await CheckDirectoryExistsStrictlyAsync(exactOld, ct);
             if (dirSt == RemoteDirectoryExistence.Unknown)
             {
-                throw new IOException($"WebDAV 移動元の種類を確定できないため改名を安全中止しました: {exactOld}");
+                throw new RemotePathOperationIOException("WebDAV 移動元の種類を確定できないため改名を安全中止しました", exactOld);
             }
             isDir = dirSt == RemoteDirectoryExistence.DirectoryExists;
         }
@@ -5833,7 +5833,7 @@ internal sealed class WebDavRemoteStorageClient : IRemoteStorageClient
             ct);
         if (resp.StatusCode == HttpStatusCode.PreconditionFailed)
         {
-            throw new IOException($"WebDAV MOVE 拒否 (412: 移動先に同名ファイルが存在します): {exactNew}");
+            throw new RemotePathOperationIOException("WebDAV MOVE 拒否 (412: 移動先に同名ファイルが存在します)", exactNew);
         }
         if ((int)resp.StatusCode == 207)
         {
@@ -7081,22 +7081,22 @@ internal sealed class S3RemoteStorageClient : IRemoteStorageClient
         var (xmlOk, copyETag, xmlErr) = ParseCopyObjectResultXml(body);
         if (!xmlOk)
         {
-            throw new IOException($"Amazon S3 CopyObject 検証に失敗しました ({xmlErr}): {srcBucket}/{srcKey} -> {dstBucket}/{dstKey}");
+            throw new RemotePathOperationIOException($"Amazon S3 CopyObject 検証に失敗しました ({xmlErr})", $"{srcBucket}/{srcKey} -> {dstBucket}/{dstKey}");
         }
 
         var (dstExists, dstSize, _, dstETag) = await HeadObjectWithETagAsync(dstBucket, dstKey, ct);
         if (!dstExists)
         {
-            throw new IOException($"Amazon S3 コピー後の移動先オブジェクトを確認できませんでした: {dstBucket}/{dstKey}");
+            throw new RemotePathOperationIOException("Amazon S3 コピー後の移動先オブジェクトを確認できませんでした", $"{dstBucket}/{dstKey}");
         }
         if (expectedSourceSize >= 0 && dstSize >= 0 && dstSize != expectedSourceSize)
         {
-            throw new IOException($"Amazon S3 コピー後のサイズ不一致を検知しました (元={expectedSourceSize} B / 先={dstSize} B): {dstBucket}/{dstKey}");
+            throw new RemotePathOperationIOException($"Amazon S3 コピー後のサイズ不一致を検知しました (元={expectedSourceSize} B / 先={dstSize} B)", $"{dstBucket}/{dstKey}");
         }
         if (!string.IsNullOrEmpty(copyETag) && !string.IsNullOrEmpty(dstETag) &&
             !string.Equals(copyETag, dstETag, StringComparison.OrdinalIgnoreCase))
         {
-            throw new IOException($"Amazon S3 コピー後の ETag 不一致を検知しました: {dstBucket}/{dstKey}");
+            throw new RemotePathOperationIOException("Amazon S3 コピー後の ETag 不一致を検知しました", $"{dstBucket}/{dstKey}");
         }
         return dstSize;
     }

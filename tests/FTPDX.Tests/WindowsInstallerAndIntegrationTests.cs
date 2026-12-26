@@ -1317,4 +1317,56 @@ public sealed class WindowsInstallerAndIntegrationTests : IDisposable
             LocalizationManager.SetLanguage(prevLang);
         }
     }
+
+    [Fact]
+    public void V2638_WinFormsRecoveryDialogLayout_KeepsEntriesCandidatesDetailAndFooterButtonsVisibleAtCompactHighDpiHeight()
+    {
+        // Simulate 1280x720 @ 200% equivalent tight height (340px client height) with real Win32 HWND
+        using var form = new System.Windows.Forms.Form
+        {
+            FormBorderStyle = System.Windows.Forms.FormBorderStyle.Sizable,
+            ClientSize = new System.Drawing.Size(600, 340),
+            Padding = new System.Windows.Forms.Padding(10)
+        };
+        using var tabs = new System.Windows.Forms.TabControl { Dock = System.Windows.Forms.DockStyle.Fill };
+        using var tabPending = new System.Windows.Forms.TabPage("Pending") { Padding = new System.Windows.Forms.Padding(4) };
+        using var lv = new System.Windows.Forms.ListView { Dock = System.Windows.Forms.DockStyle.Fill, View = System.Windows.Forms.View.Details };
+        using var lblCand = new System.Windows.Forms.Label { Dock = System.Windows.Forms.DockStyle.Bottom, AutoSize = true, Text = "Candidates" };
+        using var lvCand = new System.Windows.Forms.ListView { Dock = System.Windows.Forms.DockStyle.Bottom, Height = 145, View = System.Windows.Forms.View.Details };
+        using var txtDetail = new System.Windows.Forms.TextBox { Dock = System.Windows.Forms.DockStyle.Bottom, Multiline = true, ReadOnly = true, Height = 82 };
+        using var btnBar = new System.Windows.Forms.FlowLayoutPanel
+        {
+            Dock = System.Windows.Forms.DockStyle.Bottom,
+            AutoSize = true,
+            AutoSizeMode = System.Windows.Forms.AutoSizeMode.GrowAndShrink,
+            WrapContents = true,
+            Padding = new System.Windows.Forms.Padding(0, 6, 0, 0)
+        };
+        using var btnClose = new System.Windows.Forms.Button { Text = LocalizationManager.T("common.close"), AutoSize = true };
+        btnBar.Controls.Add(btnClose);
+
+        tabPending.Controls.Add(lv);
+        tabPending.Controls.Add(lblCand);
+        tabPending.Controls.Add(lvCand);
+        tabPending.Controls.Add(txtDetail);
+        tabs.TabPages.Add(tabPending);
+        form.Controls.Add(tabs);
+        form.Controls.Add(btnBar);
+
+        _ = form.Handle;
+        form.PerformLayout();
+
+        int availH = tabPending.ClientSize.Height - tabPending.Padding.Vertical;
+        var (_, candH, detailH) = DialogLayoutPolicy.ComputeResponsiveRecoveryPaneHeights(availH, lblCand.Height, scale: 1.0);
+        lvCand.Height = candH;
+        txtDetail.Height = detailH;
+        form.PerformLayout();
+
+        Assert.True(lv.Height >= 40, $"Entries ListView collapsed at compact height: {lv.Height}");
+        Assert.True(lvCand.Height >= 44, $"Candidates ListView collapsed at compact height: {lvCand.Height}");
+        Assert.True(txtDetail.Height >= 28, $"Detail TextBox collapsed at compact height: {txtDetail.Height}");
+        Assert.True(btnBar.Bottom <= form.ClientSize.Height, $"Footer button bar clipped: Bottom={btnBar.Bottom} > {form.ClientSize.Height}");
+        Assert.False(lv.Bounds.IntersectsWith(lvCand.Bounds));
+        Assert.False(lvCand.Bounds.IntersectsWith(txtDetail.Bounds));
+    }
 }

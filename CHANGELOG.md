@@ -1,3 +1,21 @@
+## [2.6.38] - 2026-12-27
+
+### S3／WebDAV 残存パス例外の構造化＆復旧保留確認・Avalonia 狭幅レイアウト仕上げ（P2×3 解消）
+- **P2-01 Amazon S3 コピー検証・WebDAV 207 Multi-Status・一覧／改名の残存パス例外を構造化 (`RemoteStorageClients.cs` / `TransferPerformanceEngine.cs`)**:
+  - S3 `CopyObject` 検証（XML 不正・移動先不在・サイズ不一致・ETag 不一致）4 箇所、WebDAV `ValidateMultiStatusMutationResponse` 4 箇所、`ParsePropfindListingDetailedXml` 4 箇所、WebDAV 改名 2 箇所の計 14 箇所の `IOException` を `RemotePathOperationIOException`（理由と対象パスを構造分離）へ統一。
+  - `TransferPerformanceEngine.PathSuffixAfterColonRegex` にバケット名付き S3 パス接尾辞（`mybucket/assets/...` 等）除去も追加し、非構造化例外経由でも空白含有 S3 パスによる誤分類を防止。
+- **P2-02 復旧保留確認・転送プレビュー・サイト保護設定の表示領域確保 (`ThemePalette.cs` / `MainForm.cs` / `DesktopDialogs.cs`)**:
+  - `DialogLayoutPolicy.ComputeResponsiveRecoveryPaneHeights()` を追加し、高 DPI・小解像度（1280×720@200% 等）でも「保留一覧」「復旧候補一覧」「詳細表示」がいずれも潰れず比例配分されるよう Windows 版（`MainForm.cs`）へ適用（`retainedBar.WrapContents = true`・`lblRetainedDesc` 動的折り返し含む）。
+  - Avalonia 版（`DesktopDialogs.cs`）の復旧保留確認で固定高 `Height = 170` を廃止して比例 Star 行＋ドラッグ可能 `GridSplitter`＋上限高スクロール説明／警告へ改修。転送プレビューおよびサイト保護設定の可変長ヘッダーも上限高付きスクロール（`WrapHeaderInBoundedScroll`）へ統一。
+- **P2-03 Avalonia 狭幅レイアウト・一覧全文閲覧・動的ボタン文言折り返し維持 (`DesktopDialogs.cs`)**:
+  - プロトコル詳細設定の SFTP 秘密鍵欄を全幅 `TextBox`＋下部 `WrapPanel`（参照・クリア）へ再配置し、WebDAV ベースパス説明を含む全ラベルへ `TextWrapping.Wrap` を適用。
+  - 転送プレビュー（最上位／ファイル一覧）・復旧保留一覧・復旧候補一覧・保全履歴一覧の全 5 一覧に横スクロール（`ScrollBarVisibility.Auto`）と、選択行の全文パス・状態を選択コピー可能な下部詳細欄を追加。
+  - 動的ボタン文言更新用ヘルパー `SetButtonText()` を導入し、保全履歴の完全検証ボタン（`btnVerifyFullAsync`）切替時にも `TextBlock(TextWrapping.Wrap)` を破壊しないよう修正。
+- **回帰テスト追加（Core 956 → 958 件、Windows 固有 40 → 41 件）**:
+  - Core: バケット名付き空白含有 S3 パス＋WebDAV 207 Multi-Status／PROPFIND 誤分類防止試験、`ComputeResponsiveRecoveryPaneHeights` の 1280×720@200%・1920×1080@100%/250% 検証試験を追加。
+  - Windows (`FTPDX.Tests`): 実 Win32 HWND 上でのコンパクト高 DPI 復旧保留確認 3 領域＋フッター非重複・最小保証高さ検証を追加。
+- `FtpTransferEngine.cs` は変更なし（v2.6.34 と同一維持）。Auto-Recovery 3.0・Auto-Command 2.0・Auto-Pipeline・Auto-Turbo・ジャーナル Schema 13・保全マニフェスト Schema 3 は維持。
+
 ## [2.6.37] - 2026-12-27
 
 ### WinForms ダイアログ位置クランプのハンドル未生成時漏れ解消＆実 HWND 回帰テスト強化（Core 956 件＋Windows 40 件全合格対応）

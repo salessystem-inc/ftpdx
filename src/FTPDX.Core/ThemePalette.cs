@@ -207,6 +207,46 @@ public static class DialogLayoutPolicy
     /// v2.6.35 (P2-02): 所属モニターの作業領域・DPI/拡大率の同一性を比較し、
     /// 同一 DPI の別解像度モニターへの移動やタスクバー／解像度変更時のみ再クランプを実行するための判定。
     /// </summary>
+    /// <summary>
+    /// v2.6.38 (P2-02): 復旧保留確認ダイアログのような複合一覧画面において、利用可能な縦幅に応じて
+    /// 「保留一覧」「復旧候補一覧」「詳細表示」の3領域へ比例配分し、高 DPI (1280x720@200%等) でも
+    /// 復旧候補一覧の高さが 0 に潰れない最小保証高さを確保しつつ、広画面では快適な既存比率を維持する。
+    /// </summary>
+    public static (int EntriesHeight, int CandidatesHeight, int DetailHeight) ComputeResponsiveRecoveryPaneHeights(
+        int availableBodyHeight,
+        int headerAndChromeHeight,
+        double scale = 1.0)
+    {
+        double s = scale > 0.5 ? scale : 1.0;
+        int usable = Math.Max(90, availableBodyHeight - Math.Max(0, headerAndChromeHeight));
+        int desiredCand = (int)Math.Round(145 * s);
+        int desiredDetail = (int)Math.Round(82 * s);
+        int desiredEntries = (int)Math.Round(170 * s);
+
+        if (usable >= desiredEntries + desiredCand + desiredDetail)
+        {
+            return (usable - desiredCand - desiredDetail, desiredCand, desiredDetail);
+        }
+
+        // 狭縦幅・高DPI環境: 3領域を 40% / 38% / 22% で比例配分し、いずれも確実に表示領域を残す
+        int detailH = Math.Clamp((int)Math.Round(usable * 0.22), Math.Min(36, usable / 4), desiredDetail);
+        int candH = Math.Clamp((int)Math.Round(usable * 0.38), Math.Min(48, usable / 3), desiredCand);
+        int entriesH = Math.Max(Math.Min(48, usable / 3), usable - candH - detailH);
+        // 合計が usable を超えないよう微調整
+        int overflow = (entriesH + candH + detailH) - usable;
+        if (overflow > 0)
+        {
+            int trimDetail = Math.Min(overflow, Math.Max(0, detailH - 28));
+            detailH -= trimDetail;
+            overflow -= trimDetail;
+            int trimCand = Math.Min(overflow, Math.Max(0, candH - 36));
+            candH -= trimCand;
+            overflow -= trimCand;
+            entriesH = Math.Max(28, entriesH - overflow);
+        }
+        return (entriesH, candH, detailH);
+    }
+
     public static bool HasMonitorOrWorkAreaChanged(
         DialogMonitorSignature? previous,
         DialogMonitorSignature current)

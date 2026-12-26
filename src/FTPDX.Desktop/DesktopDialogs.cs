@@ -207,6 +207,36 @@ internal static class DesktopDialogs
         return btn;
     }
 
+    /// <summary>
+    /// v2.6.38 (P2-03): 動的に文言が変わるボタンでも MakeButton で設定した折り返し TextBlock を破壊せず
+    /// 既存の TextBlock.Text を更新する共通ヘルパー。
+    /// </summary>
+    private static void SetButtonText(Button btn, string text)
+    {
+        if (btn.Content is TextBlock tb)
+        {
+            tb.Text = text;
+            tb.TextWrapping = TextWrapping.Wrap;
+            return;
+        }
+        btn.Content = new TextBlock
+        {
+            Text = text,
+            TextWrapping = TextWrapping.Wrap,
+            TextAlignment = TextAlignment.Center
+        };
+    }
+
+    private static ScrollViewer WrapHeaderInBoundedScroll(Control content, double maxHeight, Thickness? margin = null)
+        => new()
+        {
+            Content = content,
+            MaxHeight = maxHeight,
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+            Margin = margin ?? default
+        };
+
     private static WrapPanel CreateFooterButtonWrap(params Button[] buttons)
     {
         var wrap = new WrapPanel
@@ -441,21 +471,21 @@ internal static class DesktopDialogs
         };
         btnClearKey.Click += (_, _) => txtSftpKey.Text = "";
 
-        var sftpRow = new DockPanel { LastChildFill = true };
-        DockPanel.SetDock(btnClearKey, Dock.Right);
-        DockPanel.SetDock(btnBrowseKey, Dock.Right);
-        btnClearKey.Margin = new Thickness(6, 0, 0, 0);
-        btnBrowseKey.Margin = new Thickness(6, 0, 0, 0);
-        sftpRow.Children.Add(btnClearKey);
-        sftpRow.Children.Add(btnBrowseKey);
-        sftpRow.Children.Add(txtSftpKey);
+        // v2.6.38 (P2-03): 狭幅時に入力欄が補助ボタンに圧迫されないよう全幅 TextBox＋折り返し WrapPanel ボタンへ再配置
+        txtSftpKey.HorizontalAlignment = HorizontalAlignment.Stretch;
+        btnBrowseKey.Margin = new Thickness(0, 4, 8, 2);
+        btnClearKey.Margin = new Thickness(0, 4, 0, 2);
+        var sftpBtnWrap = new WrapPanel { Orientation = Orientation.Horizontal };
+        sftpBtnWrap.Children.Add(btnBrowseKey);
+        sftpBtnWrap.Children.Add(btnClearKey);
 
-        form.Children.Add(new TextBlock { Text = T("proto.sftp_key_label"), FontWeight = FontWeight.SemiBold });
-        form.Children.Add(sftpRow);
+        form.Children.Add(new TextBlock { Text = T("proto.sftp_key_label"), FontWeight = FontWeight.SemiBold, TextWrapping = TextWrapping.Wrap });
+        form.Children.Add(txtSftpKey);
+        form.Children.Add(sftpBtnWrap);
 
         // WebDAV section
         var txtWebDavBase = new TextBox { Text = string.IsNullOrWhiteSpace(current.WebDavBasePath) ? "/" : current.WebDavBasePath, Watermark = T("proto.webdav_base_ph") };
-        form.Children.Add(new TextBlock { Text = T("proto.webdav_base_label") + " " + T("proto.webdav_hint"), FontWeight = FontWeight.SemiBold, Margin = new Thickness(0, 6, 0, 0) });
+        form.Children.Add(new TextBlock { Text = T("proto.webdav_base_label") + " " + T("proto.webdav_hint"), FontWeight = FontWeight.SemiBold, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 6, 0, 0) });
         form.Children.Add(txtWebDavBase);
 
         // S3 section
@@ -465,11 +495,11 @@ internal static class DesktopDialogs
         var chkPathStyle = MakeWrapCheckBox(T("proto.s3_path_style"), isChecked: current.S3ForcePathStyle, margin: new Thickness(0, 0, 14, 4));
         var chkS3Http = MakeWrapCheckBox(T("proto.s3_use_http"), isChecked: current.S3UseHttp, margin: new Thickness(0, 0, 14, 4));
 
-        form.Children.Add(new TextBlock { Text = T("proto.s3_bucket_label"), FontWeight = FontWeight.SemiBold, Margin = new Thickness(0, 6, 0, 0) });
+        form.Children.Add(new TextBlock { Text = T("proto.s3_bucket_label"), FontWeight = FontWeight.SemiBold, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 6, 0, 0) });
         form.Children.Add(txtS3Bucket);
-        form.Children.Add(new TextBlock { Text = T("proto.s3_region_label"), FontWeight = FontWeight.SemiBold });
+        form.Children.Add(new TextBlock { Text = T("proto.s3_region_label"), FontWeight = FontWeight.SemiBold, TextWrapping = TextWrapping.Wrap });
         form.Children.Add(txtS3Region);
-        form.Children.Add(new TextBlock { Text = T("proto.s3_token_label"), FontWeight = FontWeight.SemiBold });
+        form.Children.Add(new TextBlock { Text = T("proto.s3_token_label"), FontWeight = FontWeight.SemiBold, TextWrapping = TextWrapping.Wrap });
         form.Children.Add(txtS3Token);
         var s3Flags = new WrapPanel { Orientation = Orientation.Horizontal };
         s3Flags.Children.Add(chkPathStyle);
@@ -642,14 +672,13 @@ internal static class DesktopDialogs
             ? T("preview.summary_upload", preview.DestinationRoot, preview.TopEntries.Count, preview.TotalFiles, ThemePalette.FormatBytes(preview.TotalBytes)) + hiddenNote + scanWarn
             : T("preview.summary_download", preview.DestinationRoot, filterLine, preview.TopEntries.Count, preview.TotalFiles, toDownloadCount, preview.SkipCount, ThemePalette.FormatBytes(preview.TotalBytes)) + hiddenNote + scanWarn);
 
-        var lblSummary = new TextBlock
-        {
-            Text = summaryText,
-            TextWrapping = TextWrapping.Wrap,
-            Margin = new Thickness(0, 0, 0, 10)
-        };
-        DockPanel.SetDock(lblSummary, Dock.Top);
-        root.Children.Add(lblSummary);
+        // v2.6.38 (P2-02): 長い転送先パス・フィルタ情報でも一覧・ボタンを圧迫しない上限高さ付きスクロールヘッダー
+        var summaryScroll = WrapHeaderInBoundedScroll(
+            MakeSelectableWrappedText(summaryText, theme.TextPrimary),
+            maxHeight: 104,
+            margin: new Thickness(0, 0, 0, 8));
+        DockPanel.SetDock(summaryScroll, Dock.Top);
+        root.Children.Add(summaryScroll);
 
         var btnClose = MakeButton(T("preview.btn_close"), theme);
         var btnRun = MakeButton(
@@ -725,6 +754,41 @@ internal static class DesktopDialogs
                 return g;
             })
         };
+
+        // v2.6.38 (P2-03): 狭幅・高DPI環境でも長いパス全文を確認・コピーできるよう横スクロールと選択行全文欄を提供
+        ScrollViewer.SetHorizontalScrollBarVisibility(topList, ScrollBarVisibility.Auto);
+        ScrollViewer.SetHorizontalScrollBarVisibility(filesList, ScrollBarVisibility.Auto);
+
+        var lblSelectedPreviewDetail = MakeSelectableWrappedText("", theme.TextSecondary, fontSize: 11);
+        var previewDetailBorder = new Border
+        {
+            Background = theme.BgSubPanel,
+            BorderBrush = theme.BorderBrush,
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(4),
+            Padding = new Thickness(8, 5),
+            Margin = new Thickness(0, 6, 0, 0),
+            IsVisible = false,
+            Child = WrapHeaderInBoundedScroll(lblSelectedPreviewDetail, maxHeight: 54)
+        };
+        topList.SelectionChanged += (_, _) =>
+        {
+            if (topList.SelectedItem is PreviewTopEntry te)
+            {
+                lblSelectedPreviewDetail.Text = $"{te.TopName} -> {te.DestPath} ({te.FileCount:N0} files / {ThemePalette.FormatBytes(te.TotalBytes)})";
+                previewDetailBorder.IsVisible = true;
+            }
+        };
+        filesList.SelectionChanged += (_, _) =>
+        {
+            if (filesList.SelectedItem is PreviewJobDisplayRow jr)
+            {
+                lblSelectedPreviewDetail.Text = $"[{jr.Action}] {jr.Src} -> {jr.Dst} ({jr.Size})";
+                previewDetailBorder.IsVisible = true;
+            }
+        };
+        DockPanel.SetDock(previewDetailBorder, Dock.Bottom);
+        root.Children.Add(previewDetailBorder);
 
         var tabs = new TabControl();
         tabs.Items.Add(new TabItem { Header = T("preview.tab_top", preview.TopEntries.Count), Content = topList });
@@ -838,9 +902,10 @@ internal static class DesktopDialogs
             if (busy) e.Cancel = true;
         };
 
-        var lblDesc = new TextBlock { Text = T("recovery.simple_desc"), TextWrapping = TextWrapping.Wrap, Foreground = theme.TextSecondary, Margin = new Thickness(0, 0, 0, 8) };
-        DockPanel.SetDock(lblDesc, Dock.Top);
-        root.Children.Add(lblDesc);
+        var lblDesc = MakeSelectableWrappedText(T("recovery.simple_desc"), theme.TextSecondary);
+        var descScroll = WrapHeaderInBoundedScroll(lblDesc, maxHeight: 68, margin: new Thickness(0, 0, 0, 6));
+        DockPanel.SetDock(descScroll, Dock.Top);
+        root.Children.Add(descScroll);
 
         var entries = new ObservableCollection<UploadJournalEntry>(initialEntries);
         var candidates = new ObservableCollection<FtpTransferEngine.RecoveryCandidateItem>();
@@ -852,7 +917,7 @@ internal static class DesktopDialogs
         var lvEntries = new ListBox
         {
             ItemsSource = entries,
-            Height = 170,
+            MinHeight = 56,
             Background = theme.BgList,
             BorderBrush = theme.BorderBrush,
             BorderThickness = new Thickness(1),
@@ -875,6 +940,7 @@ internal static class DesktopDialogs
         var lvCandidates = new ListBox
         {
             ItemsSource = candidates,
+            MinHeight = 56,
             Background = theme.BgList,
             BorderBrush = theme.BorderBrush,
             BorderThickness = new Thickness(1),
@@ -1236,13 +1302,64 @@ internal static class DesktopDialogs
         DockPanel.SetDock(actionWrap, Dock.Bottom);
         root.Children.Add(actionWrap);
 
-        var centerGrid = new Grid { RowDefinitions = RowDefinitions.Parse("Auto,Auto,*") };
+        // v2.6.38 (P2-02 / P2-03): 固定高 Height=170 を廃止し、比例 Star 行＋ドラッグ可能 GridSplitter＋
+        // 上限高さ付きスクロール警告＋横スクロール＋選択行全文表示欄により、1280x720@200% の狭縦幅でも
+        // 保留一覧・復旧候補一覧・全文パスのすべてを確実に閲覧可能にする。
+        ScrollViewer.SetHorizontalScrollBarVisibility(lvEntries, ScrollBarVisibility.Auto);
+        ScrollViewer.SetHorizontalScrollBarVisibility(lvCandidates, ScrollBarVisibility.Auto);
+        var hintScroll = WrapHeaderInBoundedScroll(
+            MakeSelectableWrappedText("", theme.AccentWarning),
+            maxHeight: 84,
+            margin: new Thickness(0, 4, 0, 4));
+        // Keep lblHint synced into selectable hintScroll container (or place lblHint directly inside bounded ScrollViewer!)
+        hintScroll.Content = lblHint;
+        var centerSplitter = new GridSplitter
+        {
+            Height = 4,
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            Background = theme.BorderBrush,
+            ResizeDirection = GridResizeDirection.Rows
+        };
+        var lblSelectedPendingFull = MakeSelectableWrappedText("", theme.TextSecondary, fontSize: 11);
+        var selectedPendingDetail = new Border
+        {
+            Background = theme.BgSubPanel,
+            BorderBrush = theme.BorderBrush,
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(3),
+            Padding = new Thickness(6, 4),
+            Margin = new Thickness(0, 4, 0, 0),
+            IsVisible = false,
+            Child = WrapHeaderInBoundedScroll(lblSelectedPendingFull, maxHeight: 48)
+        };
+        lvEntries.SelectionChanged += (_, _) =>
+        {
+            if (lvEntries.SelectedItem is UploadJournalEntry selE)
+            {
+                lblSelectedPendingFull.Text = $"{selE.RemotePath} [{selE.State}] {selE.ManualReviewBlockingReason}";
+                selectedPendingDetail.IsVisible = true;
+            }
+        };
+        lvCandidates.SelectionChanged += (_, _) =>
+        {
+            if (lvCandidates.SelectedItem is FtpTransferEngine.RecoveryCandidateItem selC)
+            {
+                lblSelectedPendingFull.Text = $"[{selC.Kind}] {selC.RemotePath} ({selC.Existence}, {(selC.Size >= 0 ? ThemePalette.FormatBytes(selC.Size) : "-")})";
+                selectedPendingDetail.IsVisible = true;
+            }
+        };
+
+        var centerGrid = new Grid { RowDefinitions = RowDefinitions.Parse("*,Auto,4,*,Auto") };
         Grid.SetRow(lvEntries, 0);
-        Grid.SetRow(lblHint, 1);
-        Grid.SetRow(lvCandidates, 2);
+        Grid.SetRow(hintScroll, 1);
+        Grid.SetRow(centerSplitter, 2);
+        Grid.SetRow(lvCandidates, 3);
+        Grid.SetRow(selectedPendingDetail, 4);
         centerGrid.Children.Add(lvEntries);
-        centerGrid.Children.Add(lblHint);
+        centerGrid.Children.Add(hintScroll);
+        centerGrid.Children.Add(centerSplitter);
         centerGrid.Children.Add(lvCandidates);
+        centerGrid.Children.Add(selectedPendingDetail);
 
         var lblRetainedDesc = new TextBlock
         {
@@ -1273,7 +1390,7 @@ internal static class DesktopDialogs
         };
         var btnOpenPreservedDir = MakeButton(T("recovery.btn_open_preserved_dir"), theme);
         var btnVerifyFullAsync = MakeButton(T("recovery.btn_verify_preserved_full"), theme);
-        var lblVerifyStatus = new TextBlock { VerticalAlignment = VerticalAlignment.Center, Foreground = theme.TextSecondary, Margin = new Thickness(6, 0, 0, 0) };
+        var lblVerifyStatus = new TextBlock { VerticalAlignment = VerticalAlignment.Center, TextWrapping = TextWrapping.Wrap, Foreground = theme.TextSecondary, Margin = new Thickness(6, 4, 0, 0) };
         CancellationTokenSource? fullVerifyCts = null;
         dlg.Closed += (_, _) => { try { fullVerifyCts?.Cancel(); fullVerifyCts?.Dispose(); } catch { } fullVerifyCts = null; };
 
@@ -1323,7 +1440,7 @@ internal static class DesktopDialogs
             var cts = new CancellationTokenSource();
             fullVerifyCts = cts;
             string runToken = Guid.NewGuid().ToString("N");
-            btnVerifyFullAsync.Content = T("recovery.btn_verify_preserved_cancel");
+            SetButtonText(btnVerifyFullAsync, T("recovery.btn_verify_preserved_cancel"));
             lblVerifyStatus.Text = T("recovery.verify_progress", 0, currentRetainedHistory.Count);
             try
             {
@@ -1350,7 +1467,7 @@ internal static class DesktopDialogs
             {
                 if (ReferenceEquals(fullVerifyCts, cts)) fullVerifyCts = null;
                 cts.Dispose();
-                btnVerifyFullAsync.Content = T("recovery.btn_verify_preserved_full");
+                SetButtonText(btnVerifyFullAsync, T("recovery.btn_verify_preserved_full"));
             }
         };
 
@@ -1359,11 +1476,35 @@ internal static class DesktopDialogs
         retainedBottom.Children.Add(btnVerifyFullAsync);
         retainedBottom.Children.Add(lblVerifyStatus);
 
+        ScrollViewer.SetHorizontalScrollBarVisibility(lvRetained, ScrollBarVisibility.Auto);
+        var lblRetainedSelectedDetail = MakeSelectableWrappedText("", theme.TextSecondary, fontSize: 11);
+        var retainedSelectedBorder = new Border
+        {
+            Background = theme.BgSubPanel,
+            BorderBrush = theme.BorderBrush,
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(3),
+            Padding = new Thickness(6, 4),
+            Margin = new Thickness(0, 4, 0, 0),
+            IsVisible = false,
+            Child = WrapHeaderInBoundedScroll(lblRetainedSelectedDetail, maxHeight: 54)
+        };
+        lvRetained.SelectionChanged += (_, _) =>
+        {
+            if (lvRetained.SelectedItem is ValueTuple<string, string, bool, string, string, string> row)
+            {
+                lblRetainedSelectedDetail.Text = $"{row.Item1} -> {row.Item2} | {row.Item4} | {row.Item6}";
+                retainedSelectedBorder.IsVisible = true;
+            }
+        };
+        var retainedDescScroll = WrapHeaderInBoundedScroll(lblRetainedDesc, maxHeight: 64, margin: new Thickness(0, 2, 0, 4));
         var retainedPanel = new DockPanel();
-        DockPanel.SetDock(lblRetainedDesc, Dock.Top);
+        DockPanel.SetDock(retainedDescScroll, Dock.Top);
         DockPanel.SetDock(retainedBottom, Dock.Bottom);
-        retainedPanel.Children.Add(lblRetainedDesc);
+        DockPanel.SetDock(retainedSelectedBorder, Dock.Bottom);
+        retainedPanel.Children.Add(retainedDescScroll);
         retainedPanel.Children.Add(retainedBottom);
+        retainedPanel.Children.Add(retainedSelectedBorder);
         retainedPanel.Children.Add(lvRetained);
 
         var tabPending = new TabItem { Header = T("recovery.tab_pending", entries.Count), Content = centerGrid };
@@ -1896,7 +2037,10 @@ internal static class DesktopDialogs
         var win = CreateBaseDialog(T("site_dlg.title"), 620, 500, theme, resizable: true, owner: owner);
 
         var root = new DockPanel { Margin = new Thickness(14) };
-        var lblHeader = new TextBlock { Text = T("site_dlg.header", bookmarkLabel), FontWeight = FontWeight.Bold, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 8) };
+        var lblHeader = WrapHeaderInBoundedScroll(
+            MakeSelectableWrappedText(T("site_dlg.header", bookmarkLabel), theme.TextPrimary, FontWeight.Bold),
+            maxHeight: 68,
+            margin: new Thickness(0, 0, 0, 8));
         DockPanel.SetDock(lblHeader, Dock.Top);
 
         var lblErr = new TextBlock { Foreground = theme.AccentDanger, TextWrapping = TextWrapping.Wrap, IsVisible = false, Margin = new Thickness(0, 6, 0, 0) };

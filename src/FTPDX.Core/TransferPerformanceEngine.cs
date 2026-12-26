@@ -647,7 +647,7 @@ public static class TransferConcurrencyPolicy
     }
 
     private static readonly System.Text.RegularExpressions.Regex PathSuffixAfterColonRegex = new(
-        @"([:：]\s*)(?:/|\\\\|[A-Za-z]:[\\/])[^\r\n)\]]*",
+        @"([:：]\s*)(?:/|\\\\|[A-Za-z]:[\\/]|[a-z0-9][a-z0-9.-]{1,62}/)[^\r\n)\]]*",
         System.Text.RegularExpressions.RegexOptions.Compiled);
 
     private static readonly System.Text.RegularExpressions.Regex ParenthesizedPathRegex = new(

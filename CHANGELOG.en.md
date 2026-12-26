@@ -1,3 +1,21 @@
+## [2.6.38] - 2026-12-27
+
+### Structured S3/WebDAV Path Exceptions & Adaptive Recovery / Avalonia Narrow-Width Layout Hardening (P2×3)
+- **P2-01 Migrate Remaining S3 & WebDAV Path-Bearing Exceptions to `RemotePathOperationIOException` (`RemoteStorageClients.cs` / `TransferPerformanceEngine.cs`)**:
+  - Converted 14 remaining path-bearing `IOException` throws (S3 CopyObject XML/dest/size/ETag verification, WebDAV 207 Multi-Status validation, WebDAV listing parsing, WebDAV rename) to `RemotePathOperationIOException`, separating structured error `Reason` from `RemotePath`.
+  - Extended `PathSuffixAfterColonRegex` to also strip bucket-prefixed S3 paths (`mybucket/assets/...`) on unstructured exceptions while preserving genuine certificate, host-key, and plaintext-downgrade security stops.
+- **P2-02 Adaptive Viewport Allocation for Pending Recovery, Transfer Preview & Site Protection (`ThemePalette.cs` / `MainForm.cs` / `DesktopDialogs.cs`)**:
+  - Added `DialogLayoutPolicy.ComputeResponsiveRecoveryPaneHeights()` and applied proportional height allocation to WinForms `ShowPendingRecoveryDialog` (plus `retainedBar.WrapContents = true` and dynamic wrap tracking) so Entries, Candidates, and Detail panes stay usable at 1280×720@200% while preserving spacious defaults on large monitors.
+  - Replaced Avalonia `lvEntries` fixed `Height = 170` with proportional Star rows + draggable `GridSplitter` + bounded scrollable headers/warnings across Pending Recovery, Transfer Preview, and Site Protection dialogs.
+- **P2-03 Avalonia Narrow-Width SFTP Key Row, List Full-Path Viewing & Wrapped Dynamic Button Text (`DesktopDialogs.cs`)**:
+  - Stacked SFTP private key `TextBox` full-width above a `WrapPanel` for Browse/Clear buttons and added `TextWrapping.Wrap` to all Protocol Advanced labels (including WebDAV base path hint).
+  - Enabled horizontal scrolling (`ScrollBarVisibility.Auto`) and selectable full-path detail strips on all 5 list views (Transfer Preview top/files, Pending Recovery entries/candidates, Retained Preservation history).
+  - Added `SetButtonText()` to update `TextBlock.Text` in-place so dynamically toggled buttons (`btnVerifyFullAsync`) retain `TextWrapping.Wrap`.
+- **Added Regression Tests (956 -> 958 Core Tests, 40 -> 41 Windows Tests)**:
+  - Core: bucket-prefixed whitespace S3 path & WebDAV 207 Multi-Status / PROPFIND non-misclassification test, and `ComputeResponsiveRecoveryPaneHeights` compact/wide/250% DPI test.
+  - Windows (`FTPDX.Tests`): real-HWND compact-height Recovery dialog layout test verifying non-collapsed Entries/Candidates/Detail panes and non-overlapping footer buttons.
+- `FtpTransferEngine.cs` remains untouched (identical to v2.6.34); Auto-Recovery 3.0, Auto-Command 2.0, Auto-Pipeline, Auto-Turbo, Journal Schema 13, and Manifest Schema 3 remain unchanged.
+
 ## [2.6.37] - 2026-12-27
 
 ### Fix WinForms Dialog Position Clamping Before Handle Creation & Real-HWND Regression Test (956 Core + 40 Windows Tests)
