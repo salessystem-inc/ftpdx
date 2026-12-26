@@ -1,3 +1,10 @@
+## [2.6.36] - 2026-12-27
+
+### Fix Language Switch Method Name in Windows GUI Regression Test (`LocalizationManager.SetLanguage` — 956 Core + 40 Windows Tests)
+- **`tests/FTPDX.Tests/WindowsInstallerAndIntegrationTests.cs`**:
+  - Fixed 2 calls in `V2635_WinFormsGuiRegression_ButtonBoundsContainmentNonOverlap_LocationChangedSameDpiShrink_LongHeaderAndJaEnNarrowCheckbox` from `LoadLanguage` to `LocalizationManager.SetLanguage(...)` (resolving CS0117).
+- All v2.6.35 Core whitespace-path fixes, 3-OS popup/installer layout hardening, Auto-Recovery 3.0, Journal Schema 13, and Manifest Schema 3 remain unchanged.
+
 ## [2.6.35] - 2026-12-27
 
 ### Core Whitespace-Path Security Classification Fix & 3-OS Popup / Installer Boundary Hardening (P2×4)

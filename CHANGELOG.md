@@ -1,3 +1,10 @@
+## [2.6.36] - 2026-12-27
+
+### Windows GUI 回帰テストの言語切替メソッド名修正（`LocalizationManager.SetLanguage`・Core 956 件＋Windows 40 件全合格対応）
+- **`tests/FTPDX.Tests/WindowsInstallerAndIntegrationTests.cs`**:
+  - `V2635_WinFormsGuiRegression_ButtonBoundsContainmentNonOverlap_LocationChangedSameDpiShrink_LongHeaderAndJaEnNarrowCheckbox` における言語切替呼び出し 2 箇所を `LocalizationManager.SetLanguage(...)` へ修正（CS0117 解消）。
+- v2.6.35 の Core 空白パス誤判定修正・3 OS ポップアップ／インストーラー境界改善・Auto-Recovery 3.0・ジャーナル Schema 13・保全マニフェスト Schema 3 は維持。
+
 ## [2.6.35] - 2026-12-27
 
 ### Core 空白パス誤判定修正＆3OS ポップアップ／インストーラー境界条件仕上げ（P2×4 解消）

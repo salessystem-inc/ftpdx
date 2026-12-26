@@ -1297,7 +1297,7 @@ public sealed class WindowsInstallerAndIntegrationTests : IDisposable
         {
             foreach (string lang in new[] { "ja", "en" })
             {
-                LocalizationManager.LoadLanguage(lang);
+                LocalizationManager.SetLanguage(lang);
                 string caption = LocalizationManager.T("ini.dlg_export_weak_compat");
                 using var chk = new System.Windows.Forms.CheckBox { Text = caption };
                 btnDlg.Controls.Add(chk);
@@ -1309,7 +1309,7 @@ public sealed class WindowsInstallerAndIntegrationTests : IDisposable
         }
         finally
         {
-            LocalizationManager.LoadLanguage(prevLang);
+            LocalizationManager.SetLanguage(prevLang);
         }
     }
 }

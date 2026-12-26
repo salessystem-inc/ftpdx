@@ -16,7 +16,7 @@ namespace FTPDX;
 
 public class MainForm : Form
 {
-    private const string AppVersion = "v2.6.35";
+    private const string AppVersion = "v2.6.36";
 
     private readonly FtpTransferEngine _engine = new();
     private CancellationTokenSource? _transferCts;
@@ -568,7 +568,7 @@ public class MainForm : Form
         };
 
     /// <summary>
-    /// v2.6.35 (P2-03): 全 WinForms ポップアップを現在モニターの作業領域・DPI・ウィンドウ枠内へ安全クランプし、
+    /// v2.6.36 (P2-03): 全 WinForms ポップアップを現在モニターの作業領域・DPI・ウィンドウ枠内へ安全クランプし、
     /// 小画面や高 DPI モニターへの移動時にも縮小・再中央配置で画面外見切れを防止する共通ヘルパー。
     /// </summary>
     internal static void ApplyResponsiveDialogBoundsCore(
@@ -615,7 +615,7 @@ public class MainForm : Form
         => (int)Math.Ceiling(px96 * Math.Max(1.0f, dpi / 96.0f));
 
     /// <summary>
-    /// v2.6.35 (P2-02): 初回表示・DPI 変更・同一 DPI の別解像度モニター移動 (LocationChanged)・
+    /// v2.6.36 (P2-02): 初回表示・DPI 変更・同一 DPI の別解像度モニター移動 (LocationChanged)・
     /// 解像度／タスクバー領域変更 (DisplaySettingsChanged) を共通検知し、所属モニターや作業領域が
     /// 変化したときのみ再帰ガード付きで安全に再クランプ・位置補正するテスト可能コア。
     /// </summary>
@@ -704,7 +704,7 @@ public class MainForm : Form
     }
 
     /// <summary>
-    /// v2.6.35 / v2.6.35 (P2-03 / P2-05): WinForms の CheckBox / RadioButton に対して
+    /// v2.6.36 / v2.6.36 (P2-03 / P2-05): WinForms の CheckBox / RadioButton に対して
     /// 親の利用可能幅 (maxWidth) を超える最小幅を強制せず、実測折り返し高さで複数行表示を適用する。
     /// </summary>
     internal static void ApplyWrappingSizeToCheckableControl(ButtonBase ctrl, int maxWidth, float dpi = 96f)
@@ -738,7 +738,7 @@ public class MainForm : Form
     }
 
     /// <summary>
-    /// v2.6.35 (P2-03): 狭幅時でもフッター内ボタンが親幅をはみ出さず折り返し・全文表示できるよう、
+    /// v2.6.36 (P2-03): 狭幅時でもフッター内ボタンが親幅をはみ出さず折り返し・全文表示できるよう、
     /// ダイアログ自身の DPI と実利用可能幅に合わせてボタンの最小／最大幅を動的クランプする。
     /// </summary>
     internal static void ClampFooterButtonsToPanelWidth(FlowLayoutPanel footer, float dpi = 96f)
@@ -5353,7 +5353,7 @@ public class MainForm : Form
         if (_appIcon != null) dlg.Icon = _appIcon;
         ApplyResponsiveDialogBounds(dlg, useScrollableDialog ? 740 : 620, useScrollableDialog ? 500 : 440, 420, 300);
 
-        // v2.6.35 (P2-04): 長い見出し・詳細本文・スキップ設定を統合スクロール領域へ収め、
+        // v2.6.36 (P2-04): 長い見出し・詳細本文・スキップ設定を統合スクロール領域へ収め、
         // フッターの操作ボタン (OK / キャンセル) を常時固定表示する。
         var bodyScroll = new Panel { Dock = DockStyle.Fill, AutoScroll = true, BackColor = _theme.BgWindow };
         var bodyTbl = new TableLayoutPanel
@@ -5672,7 +5672,7 @@ public class MainForm : Form
         };
         if (_appIcon != null) progDlg.Icon = _appIcon;
         ApplyResponsiveDialogBounds(progDlg, 540, 240, 380, 210);
-        // v2.6.35 / v2.6.35 (P2-04 / P2-06): 進捗サマリーと長い処理中ファイル名を統合スクロール領域へ収め、
+        // v2.6.36 / v2.6.36 (P2-04 / P2-06): 進捗サマリーと長い処理中ファイル名を統合スクロール領域へ収め、
         // 極小画面や長文サマリーでもプログレスバーとキャンセルボタンを確実に下部固定表示する。
         var progBodyScroll = new Panel { Dock = DockStyle.Fill, AutoScroll = true, BackColor = _theme.BgWindow };
         var progBodyTbl = new TableLayoutPanel
@@ -6647,7 +6647,7 @@ public class MainForm : Form
                 planGuard: planGuard,
                 enableAutoTurbo: _chkAutoTurbo.Checked);
 
-            // v2.6.35 (P1-02 / P2-01 / P2-02): ホワイトリスト判定＋ジャーナル整合チェックを通過した一時障害のみ 1 回自動リトライ。
+            // v2.6.36 (P1-02 / P2-01 / P2-02): ホワイトリスト判定＋ジャーナル整合チェックを通過した一時障害のみ 1 回自動リトライ。
             // 待機中・再試行中のキャンセル／例外でも初回転送結果と未解決項目を確実に保持して GUI へ反映する。
             var (autoRetryable, preservedNonRetryable) = FtpTransferEngine.PartitionSafeOneTimeAutoRetryUploadFailures(res, _engine.ActiveResourceKey);
             if (autoRetryable.Count > 0 && !_transferCts.IsCancellationRequested)
@@ -6657,7 +6657,7 @@ public class MainForm : Form
                 try
                 {
                     await Task.Delay(1500, _transferCts.Token);
-                    // v2.6.35 (P1-01): 1.5秒待機完了直後・再実行直前に送信元同一性(サイズ/日時/SHA-256)とジャーナルを再検証
+                    // v2.6.36 (P1-01): 1.5秒待機完了直後・再実行直前に送信元同一性(サイズ/日時/SHA-256)とジャーナルを再検証
                     var (verifiedRetryable, rejectedBeforeRetry) = FtpTransferEngine.ReverifyAutoRetryCandidatesBeforeExecution(autoRetryable, _engine.ActiveResourceKey);
                     if (rejectedBeforeRetry.Count > 0)
                     {
@@ -6763,7 +6763,7 @@ public class MainForm : Form
         UploadTransferPlanGuard? retryPlanGuard = null;
         if (hasUpload)
         {
-            // v2.6.35 (P2-01): 自動リトライで送信元変更により停止した項目等を手動再試行する場合、
+            // v2.6.36 (P2-01): 自動リトライで送信元変更により停止した項目等を手動再試行する場合、
             // 古い ExpectedSourceIdentity を自動解除せず、利用者の明示確認・承認後にのみ最新内容へ更新する。
             var changedSourceNotices = FtpTransferEngine.DetectChangedUploadSourcesForManualRetry(retrySnapshot);
             if (changedSourceNotices.Count > 0)
@@ -7204,7 +7204,7 @@ public class MainForm : Form
         var btnClose = CreateButton(T("common.close"), padH: 12);
         btnClose.Click += (_, _) => form.Close();
 
-        // v2.6.35: 従来の 7 個の個別操作ボタンは「詳細・個別操作 ▾」ドロップダウンへ集約し、迷わず操作できる 5 ボタン構成へ刷新
+        // v2.6.36: 従来の 7 個の個別操作ボタンは「詳細・個別操作 ▾」ドロップダウンへ集約し、迷わず操作できる 5 ボタン構成へ刷新
         var btnInspect = new ToolStripMenuItem(T("recovery.btn_inspect"));
         var btnDownloadCand = new ToolStripMenuItem(T("recovery.btn_download_cand"));
         var btnRestoreSelected = new ToolStripMenuItem(T("recovery.btn_restore_selected"));
@@ -7907,7 +7907,7 @@ public class MainForm : Form
                 var freshResults = await FtpTransferEngine.VerifyRetainedPreservationRecordsFullAsync(snapshot, prog, cts.Token, verifyRunToken: runToken);
                 if (!form.IsDisposed)
                 {
-                    // v2.6.35 (P2-01): 実行トークンは検証完了直後の 1 回表示のみに使用し、画面へ常駐保持しない。
+                    // v2.6.36 (P2-01): 実行トークンは検証完了直後の 1 回表示のみに使用し、画面へ常駐保持しない。
                     refreshRetainedHistoryUi?.Invoke(runToken);
                     var sum = FtpTransferEngine.SummarizePreservationVerificationResults(freshResults.Values);
                     lblVerifyStatus.Text = T("recovery.verify_done_summary", sum.VerifiedCount, sum.PastCachedCount, sum.UnverifiedCount, sum.IssueCount);
@@ -10582,7 +10582,7 @@ public class MainForm : Form
         string hdrBgHex = ServerProtectionHelper.IsValidHexColor(ctx.AccentColorHex) ? ctx.AccentColorHex : $"#{headerAccent.R:X2}{headerAccent.G:X2}{headerAccent.B:X2}";
         Color hdrFg = ColorTranslator.FromHtml(ServerProtectionHelper.SelectReadableForegroundHex(hdrBgHex));
 
-        // v2.6.35 (P2-04): 長いブックマーク名・接続先情報を含むヘッダーバーと詳細本文を統合スクロール領域へ収め、
+        // v2.6.36 (P2-04): 長いブックマーク名・接続先情報を含むヘッダーバーと詳細本文を統合スクロール領域へ収め、
         // 本文および下部フッターの操作ボタン (キャンセル / 続行) が圧迫されないようにする。
         var bodyScroll = new Panel { Dock = DockStyle.Fill, AutoScroll = true, BackColor = _theme.BgPanel };
         var bodyTable = new TableLayoutPanel
