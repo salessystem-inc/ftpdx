@@ -1,3 +1,11 @@
+## [2.6.22] - 2026-12-26
+
+### Integration Fault-Injection Test Data-Socket Recv Window Scoping Fix (944 Core Tests)
+- **`tests/FTPDX.Core.Tests/AutoRecovery3Tests.cs`**:
+  - Added an explicit `constrainDataRecvBuffer` predicate to `StartLoopbackFtpServer` so the 4 KB `ReceiveBufferSize` cap applies strictly during partial-abort phases (`bodyMode == 2`), rather than throttling the clean 12 MB manual retry upload in `V2620_P1_01` phase 3 (which stalled into 30s timeouts and +2.5 min runtime). Enabled `dCli.NoDelay = true` for normal data transfers.
+  - Cleaned up `v2620-reg-*` entries before sub-test (2) in `V2620_P2_01`.
+- `FTPDX.Core`, GUI, Auto-Recovery 3.0, Journal Schema 13, and Manifest Schema 3 remain unchanged.
+
 ## [2.6.21] - 2026-12-26
 
 ### Test Build Fix (`FtpTransferEngine.JobLifecycleState` Qualification in `AutoRecovery3Tests.cs`)

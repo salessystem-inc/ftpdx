@@ -1,3 +1,11 @@
+## [2.6.22] - 2026-12-26
+
+### 結合障害注入テストのデータソケット 4 KB 受信ウィンドウ適用範囲修正（Core 944 件全合格対応）
+- **`tests/FTPDX.Core.Tests/AutoRecovery3Tests.cs`**:
+  - `StartLoopbackFtpServer`: `ReceiveBufferSize = 4096` の縮小制限が `storBodyFaultMode != null` の全フェーズに一律適用されていたため、`V2620_P1_01` のフェーズ 3（12 MB 正常手動再送）でも 4 KB 受信ウィンドウで詰まり 30 秒タイムアウト×リトライ（約 2.5 分遅延＋失敗）を起こしていた問題を修正。新たに `constrainDataRecvBuffer` 述語を導入して部分転送中断フェーズのみへ 4 KB 制限を限定し、正常転送フェーズでは `dCli.NoDelay = true`＋OS 標準バッファで高速完了するよう修正。
+  - `V2620_P2_01`: サブテスト (1) の残留エントリをサブテスト (2) の前に整理し、テスト間の独立性を向上。
+- `FTPDX.Core`・GUI・Auto-Recovery 3.0・ジャーナル Schema 13・保全マニフェスト Schema 3 は無変更。
+
 ## [2.6.21] - 2026-12-26
 
 ### テストビルド修正（`AutoRecovery3Tests.cs` の `JobLifecycleState` 型修飾修正）
