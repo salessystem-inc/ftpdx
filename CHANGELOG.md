@@ -1,3 +1,10 @@
+## [2.6.31] - 2026-12-26
+
+### 回帰テストのネスト型修飾・オプション引数名修正（Core 951 件全合格対応）
+- **`tests/FTPDX.Core.Tests/AutoRecovery3Tests.cs`**:
+  - `V2630_P2_02_MidSessionAuthAndSecurityRejections_PropagateThroughProbesClientsOnDemandAndFastTempFallback_WithoutBreakingNormalTransientRecovery` におけるネスト型 `AutoRecoveryRemoteOps` の参照 3 箇所を `FtpTransferEngine.AutoRecoveryRemoteOps` へ、および `AutoRecovery2Options` の引数名を `InitialReverifyDelayMs` へ修正（CS0246 / CS1739 解消）。
+- v2.6.30 の P2-01 / P2-02 本番修正・Auto-Recovery 3.0・ジャーナル Schema 13・保全マニフェスト Schema 3 は維持。
+
 ## [2.6.30] - 2026-12-26
 
 ### Auto-Recovery 3.0 残存 P2×2 限定修正（自動再送失敗後の手動再送実行元更新・復旧プローブ／クライアント間の致命的認証・セキュリティ拒否伝播）

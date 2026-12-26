@@ -1,3 +1,10 @@
+## [2.6.31] - 2026-12-26
+
+### Fix Regression Test Nested Type Qualification & Option Parameter Name (951 Core Tests)
+- **`tests/FTPDX.Core.Tests/AutoRecovery3Tests.cs`**:
+  - Qualified 3 occurrences of `FtpTransferEngine.AutoRecoveryRemoteOps` and fixed the `AutoRecovery2Options` named parameter to `InitialReverifyDelayMs` in `V2630_P2_02_MidSessionAuthAndSecurityRejections_PropagateThroughProbesClientsOnDemandAndFastTempFallback_WithoutBreakingNormalTransientRecovery` (resolving CS0246 / CS1739 across all 3 OSes).
+- All v2.6.30 P2-01 / P2-02 production fixes, Auto-Recovery 3.0, Journal Schema 13, and Manifest Schema 3 remain unchanged.
+
 ## [2.6.30] - 2026-12-26
 
 ### Auto-Recovery 3.0 Targeted P2×2 Fixes (Manual Retry Origin After Auto-Retry Failure & Fatal Auth/Security Propagation Through Recovery Probes)
