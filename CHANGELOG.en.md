@@ -1,3 +1,21 @@
+## [2.6.27] - 2026-12-26
+
+### Auto-Recovery 3.0 Final Hardening (P1×1, P2×3 — Unified Fallback Guard, Fatal Stop & Manual Retry Origin)
+- **P1-01 Guard Fast-Temp Upload Fallback on Non-Success Status & Separate `BytesRead` from `HashedBytes` (`RemoteStorageClients.cs` / `AutoRecovery3Engine.cs` / `FtpTransferEngine.cs`)**:
+  - Separated `BytesRead` from `HashedBytes` in `HashingReadStream` and added `BytesRead` + `HasAnyBytesRead` to `UploadedStreamSha256Record` across FTP, FTPS, SFTP, WebDAV, and Amazon S3 so partial reads remain tracked even if seek disables linear hashing.
+  - Consolidated `UploadTempAsync` into `UploadTempWithFastPathGuardCoreAsync`, blocking fallback to `UploadFileAsync` on *both* exceptions and non-`Success` return values (e.g., `FtpStatus.Failed`) whenever `HasAnyBytesRead` is true, preserving source proof for engine-level safety checks.
+- **P2-01 Unify Fatal Auth / Security Stop Across Connect-Time & Manual Batch Recovery (`FtpTransferEngine.cs` / `TransferPerformanceEngine.cs`)**:
+  - Wired `FatalAuthFailed || FatalSecurityRejected` from `RecoverPendingJournalEntriesAsync` to `HandleSessionFatalAuthOrSecurityStopAsync` in both `ConnectAsync` and `RunManualBatchAutoRecoveryAsync`, preventing background recovery launch/resumption after connect-time or manual recovery auth/TLS rejections.
+  - Added plaintext downgrade rejection keywords to `IsSecurityRejectionConnectError`.
+- **P2-02 Separate Retry Origin from Source-Change Approval (`FtpTransferEngine.cs` / `MainForm.cs` / `src/FTPDX.Desktop/MainWindow.cs`)**:
+  - Introduced `TransferRetryOrigin` (`NormalOrUnattended`, `UnattendedAutoRetry`, `ManualUserRetry`) on `TransferJob` and `RetryFailedItemsAsync`, explicitly wired in both WinForms (`MainForm.cs`) and Avalonia (`MainWindow.cs`).
+  - Unchanged files retried manually (`ManualUserRetry`) now proceed to safe on-demand recovery with full SHA-256 verification intact, while unattended auto-retries (`UnattendedAutoRetry`) remain strictly blocked by pending recovery journals.
+- **P2-03 Preserve Fatal Auth / Security State Under Pre-Upload Backup Compound Failures (`FtpTransferEngine.cs`)**:
+  - Finalized `authFailed` / `securityRejected` and invoked `HandleSessionFatalAuthOrSecurityStopAsync` before attempting `WriteBackupManifestStrict`, ensuring manifest save failures or concurrent cancellations never erase `AuthFailed` / `SecurityRejected` in `UploadBackupSummary` or `TransferResult`.
+- **Added 5 Comprehensive Regression Tests (944 -> 949 Core Tests in `AutoRecovery3Tests.cs`)**:
+  - Covers non-throwing `FtpStatus.Failed` fast-temp fallback guard, Auto-Command 2.0 fast-temp 450 + same-size/same-timestamp mutation, Explicit FTPS hidden `STOR` guard & data-socket release, normal 10-file StandardSafe performance parity, connect-time 530 & TLS/cert rejections + manual batch recovery security rejection, unchanged manual retry vs. unattended auto-retry, and backup 530 + manifest save compound failure.
+- Auto-Recovery 3.0, Auto-Command 2.0, Auto-Pipeline, Auto-Turbo, Journal Schema 13, and Manifest Schema 3 remain unchanged.
+
 ## [2.6.26] - 2026-12-26
 
 ### Wire-Level Pre-STOR Blocking of Hidden FluentFTP Post-Partial Retries & `FtpDataStream` Leak Fix (944 Core Tests)

@@ -1,3 +1,21 @@
+## [2.6.27] - 2026-12-26
+
+### Auto-Recovery 3.0 最終仕上げ（P1×1・P2×3 解消、全経路での再送保護・致命的エラー安全停止・手動再送分離を一貫化）
+- **P1-01 高速 TEMP 転送の失敗戻り値によるフォールバック再送遮断＆読取量・ハッシュ量分離 (`RemoteStorageClients.cs` / `AutoRecovery3Engine.cs` / `FtpTransferEngine.cs`)**:
+  - `HashingReadStream` で実データ読取量 (`BytesRead`) と線形ハッシュ計算量 (`HashedBytes`) を独立管理し、`UploadedStreamSha256Record` へ `BytesRead` と `HasAnyBytesRead` を追加（FTP / FTPS / SFTP / WebDAV / Amazon S3 全 4 クライアント統一）。Seek 等でハッシュ計算が無効化された場合でも実データ読取の事実を失わず、巻き戻し遮断・ワイヤーコマンドガード・`UploadJobSourceIdentityState` に一貫適用。
+  - `UploadFileAtomicSafeAsync` の `UploadTempAsync` を `UploadTempWithFastPathGuardCoreAsync` へ集約し、例外送出時だけでなく `FtpStatus.Failed` 等の非成功戻り値時にも `HasAnyBytesRead == true` であればフォールバック再送（`UploadFileAsync`）を遮断し、証明情報を保持したままエンジン側の同一性検証・安全停止へ制御を戻すよう修正。
+- **P2-01 接続直後の同期復旧および手動一括復旧の致命的認証・セキュリティ拒否停止統一 (`FtpTransferEngine.cs` / `TransferPerformanceEngine.cs`)**:
+  - `ConnectAsync` の接続時同期復旧および `RunManualBatchAutoRecoveryAsync` の手動一括復旧で `FatalAuthFailed || FatalSecurityRejected` を検査し、`HandleSessionFatalAuthOrSecurityStopAsync` を確実に実行。接続直後の致命的エラー時に `_backgroundRecoverySuppressedByFatalError` を `false` へ戻してバックグラウンド復旧を開始する経路を根絶。
+  - `IsSecurityRejectionConnectError` に平文ダウングレード拒否メッセージ（`"平文ダウングレード"` / `"plaintext downgrade"`）も追加。
+- **P2-02 「再送の実行元」と「送信元内容の変更承認」の分離 (`FtpTransferEngine.cs` / `MainForm.cs` / `src/FTPDX.Desktop/MainWindow.cs`)**:
+  - `TransferRetryOrigin`（`NormalOrUnattended` / `UnattendedAutoRetry` / `ManualUserRetry`）を `TransferJob`・`RetryFailedItemsAsync`・`AttachPreservedSourceIdentityToRetryJob` へ導入。WinForms 版・Avalonia 版の双方で自動 1 回リトライには `UnattendedAutoRetry`、手動再試行には `ManualUserRetry` を明示指定。
+  - 内容未変更かつ確定 SHA-256 を持つファイルの手動再送でも、SHA-256 検証と復旧・上書き保護を維持したまま安全なオンデマンド復旧へ進行可能としつつ、無人自動再送の復旧保留安全停止は完全維持。
+- **P2-03 事前バックアップの複合障害（認証・セキュリティ拒否＋マニフェスト保存失敗／キャンセル）での致命的状態保持 (`FtpTransferEngine.cs`)**:
+  - `BackupExistingRemoteFilesBeforeUploadAsync` で致命的認証失敗・セキュリティ拒否の確定と `HandleSessionFatalAuthOrSecurityStopAsync` をマニフェスト保存より前に実行し、マニフェスト保存失敗やキャンセルが併発しても `AuthFailed` / `SecurityRejected` を絶対に消去しないよう修正（`FinalizeBackupAbortedOrCanceledUploadResultAsync` の併発伝播含む）。
+- **回帰テスト 5 件追加（Core テスト 944 → 949 件、`AutoRecovery3Tests.cs`）**:
+  - `FtpStatus.Failed` 非例外戻り値フォールバック遮断、Auto-Command 2.0 高速 TEMP 経路での 450＋同サイズ同日時変更、Explicit FTPS 隠れ `STOR` 遮断＋データソケット解放、正常 10 ファイル StandardSafe 性能非劣化、接続直後 530・証明書／TLS 拒否・手動一括復旧セキュリティ拒否、未変更手動再送 vs 無人自動再送、バックアップ 530＋マニフェスト保存失敗の複合障害をすべて追加。
+- Auto-Recovery 3.0・Auto-Command 2.0・Auto-Pipeline・Auto-Turbo・ジャーナル Schema 13・保全マニフェスト Schema 3 は維持。
+
 ## [2.6.26] - 2026-12-26
 
 ### ワイヤーコマンド監視による部分送信後の FluentFTP 隠れ 2 回目 `STOR` 事前遮断・`FtpDataStream` リーク根絶（Core 944 件全合格対応）

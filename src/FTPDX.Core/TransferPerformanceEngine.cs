@@ -618,7 +618,9 @@ public static class TransferConcurrencyPolicy
                  m.Contains("fingerprint", StringComparison.OrdinalIgnoreCase) ||
                  m.Contains("certificate", StringComparison.OrdinalIgnoreCase) ||
                  m.Contains("証明書", StringComparison.Ordinal) ||
-                 m.Contains("平文 FTP", StringComparison.OrdinalIgnoreCase)))
+                 m.Contains("平文 FTP", StringComparison.OrdinalIgnoreCase) ||
+                 m.Contains("平文ダウングレード", StringComparison.Ordinal) ||
+                 m.Contains("plaintext downgrade", StringComparison.OrdinalIgnoreCase)))
             {
                 return true;
             }

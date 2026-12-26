@@ -600,6 +600,19 @@ public enum TransferJobKind
     UploadConflict
 }
 
+/// <summary>
+/// v2.6.27 (P2-02): 再送処理の実行元を「内容変更承認」とは独立に識別する。
+/// ・NormalOrUnattended: 通常の初回転送または未指定の再送（ExpectedSourceIdentity 指定かつ未明示承認時は自動リトライ相当の安全側保護を維持）
+/// ・UnattendedAutoRetry: 1回無人自動リトライ（復旧保留ジャーナル存在時は常に安全停止）
+/// ・ManualUserRetry: 利用者の明示操作による手動再試行（内容未変更でも SHA-256 検証を維持しつつ安全なオンデマンド復旧へ進行可能）
+/// </summary>
+public enum TransferRetryOrigin
+{
+    NormalOrUnattended = 0,
+    UnattendedAutoRetry = 1,
+    ManualUserRetry = 2
+}
+
 public record TransferJob(
     string RemotePath,
     string LocalPath,
@@ -612,7 +625,8 @@ public record TransferJob(
     bool IsCollisionAlias = false,
     bool RequireNonOverwriteOnRetry = false,
     UploadSourceFileIdentity? ExpectedSourceIdentity = null,
-    bool IsExplicitlyApprovedManualRetry = false);
+    bool IsExplicitlyApprovedManualRetry = false,
+    TransferRetryOrigin RetryOrigin = TransferRetryOrigin.NormalOrUnattended);
 
 /// <summary>
 /// v2.5.2 (P1-02): 転送失敗の構造化分類。
@@ -5760,6 +5774,7 @@ public class FtpTransferEngine : IAsyncDisposable
     private long _backgroundRecoveryLifecycleGeneration;
     private volatile bool _backgroundRecoveryNeedsResumeAfterTransfer;
     private volatile bool _backgroundRecoverySuppressedByFatalError;
+    internal bool IsBackgroundRecoverySuppressedByFatalError => _backgroundRecoverySuppressedByFatalError;
     private volatile bool _isManualRecoveryInProgress;
     private int _backgroundRecoveryAutoResumeCount;
     private Action<string>? _backgroundRecoveryLogCallback;
@@ -7719,26 +7734,38 @@ public class FtpTransferEngine : IAsyncDisposable
                 deferLowPriorityWhenLarge: isLargeBacklog);
             LastAutoRecoveryDiagnostics = connectRecSummary.Diagnostics;
 
-            lock (_backgroundRecoveryLifecycleLock)
+            if (connectRecSummary.FatalAuthFailed || connectRecSummary.FatalSecurityRejected)
             {
-                _backgroundRecoveryLifecycleGeneration++;
-                _backgroundRecoveryAutoResumeCount = 0;
-                _backgroundRecoveryNeedsResumeAfterTransfer = false;
-                _backgroundRecoverySuppressedByFatalError = false;
+                // v2.6.27 (P2-01): 接続直後の同期復旧で致命的認証エラー(530)または証明書／ホスト鍵等の
+                // セキュリティ検証拒否が発生した場合は共通安全停止処理を実行し、バックグラウンド復旧を開始しない。
+                await HandleSessionFatalAuthOrSecurityStopAsync(BuildSiteKey(info), _activeSessionId).ConfigureAwait(false);
+                log(connectRecSummary.FatalAuthFailed
+                    ? "[Auto-Recovery 3.0 接続時復旧・認証安全停止] 復旧専用接続で認証エラー(530)を検知したため、バックグラウンド復旧の自動開始を抑止しました。"
+                    : "[Auto-Recovery 3.0 接続時復旧・セキュリティ安全停止] 復旧専用接続で証明書／ホスト鍵等のセキュリティ検証拒否を検知したため、バックグラウンド復旧の自動開始を抑止しました。");
             }
-            if (effectiveMode == AutoRecoveryMode.Standard &&
-                connectRecSummary.StillPendingCount > 0 &&
-                !ct.IsCancellationRequested)
+            else
             {
-                StartBackgroundConnectRecoveryTask(
-                    info,
-                    _negotiatedProfile,
-                    _establishedEncryptionMode,
-                    _activeSessionId,
-                    effectiveMode,
-                    log,
-                    connectRecSummary.StillPendingCount,
-                    initialBreakdown: connectRecSummary.Breakdown);
+                lock (_backgroundRecoveryLifecycleLock)
+                {
+                    _backgroundRecoveryLifecycleGeneration++;
+                    _backgroundRecoveryAutoResumeCount = 0;
+                    _backgroundRecoveryNeedsResumeAfterTransfer = false;
+                    _backgroundRecoverySuppressedByFatalError = false;
+                }
+                if (effectiveMode == AutoRecoveryMode.Standard &&
+                    connectRecSummary.StillPendingCount > 0 &&
+                    !ct.IsCancellationRequested)
+                {
+                    StartBackgroundConnectRecoveryTask(
+                        info,
+                        _negotiatedProfile,
+                        _establishedEncryptionMode,
+                        _activeSessionId,
+                        effectiveMode,
+                        log,
+                        connectRecSummary.StillPendingCount,
+                        initialBreakdown: connectRecSummary.Breakdown);
+                }
             }
         }
 
@@ -11116,6 +11143,15 @@ public class FtpTransferEngine : IAsyncDisposable
                 GetOrCreateSiteCircuitBreaker(BuildSiteKey(info)),
                 PreservedAuxCleanupPolicy).ConfigureAwait(false);
             LastAutoRecoveryDiagnostics = summary.Diagnostics;
+            if (summary.FatalAuthFailed || summary.FatalSecurityRejected)
+            {
+                // v2.6.27 (P2-01): 手動一括復旧で致命的認証エラー(530)またはセキュリティ検証拒否を検知した場合も
+                // 共通安全停止処理を実行し、セッション内バックグラウンド復旧の再開を抑止・接続プールを破棄する。
+                await HandleSessionFatalAuthOrSecurityStopAsync(BuildSiteKey(info), _activeSessionId).ConfigureAwait(false);
+                log(summary.FatalAuthFailed
+                    ? "[Auto-Recovery 3.0 手動一括復旧・認証安全停止] 認証エラー(530)を検知したため、バックグラウンド復旧を抑止し接続プールを破棄しました。"
+                    : "[Auto-Recovery 3.0 手動一括復旧・セキュリティ安全停止] セキュリティ検証拒否を検知したため、バックグラウンド復旧を抑止し接続プールを破棄しました。");
+            }
             return summary;
         }
         finally
@@ -20175,7 +20211,12 @@ public class FtpTransferEngine : IAsyncDisposable
         prepared = item with
         {
             SourceIdentity = verifiedIdentity,
-            Job = item.Job with { ExpectedSourceIdentity = verifiedIdentity }
+            Job = item.Job with
+            {
+                ExpectedSourceIdentity = verifiedIdentity,
+                IsExplicitlyApprovedManualRetry = false,
+                RetryOrigin = TransferRetryOrigin.UnattendedAutoRetry
+            }
         };
         return true;
     }
@@ -20229,7 +20270,15 @@ public class FtpTransferEngine : IAsyncDisposable
                 continue;
             }
 
-            verified.Add(item with { Job = item.Job with { ExpectedSourceIdentity = item.SourceIdentity } });
+            verified.Add(item with
+            {
+                Job = item.Job with
+                {
+                    ExpectedSourceIdentity = item.SourceIdentity,
+                    IsExplicitlyApprovedManualRetry = false,
+                    RetryOrigin = TransferRetryOrigin.UnattendedAutoRetry
+                }
+            });
         }
 
         return (verified, rejected);
@@ -20329,11 +20378,15 @@ public class FtpTransferEngine : IAsyncDisposable
             var key = (item.Job.RemotePath ?? "", item.Job.LocalPath ?? "", item.Job.Kind);
             if (!noticeByKey.TryGetValue(key, out var notice))
             {
-                // 未変更・承認対象外ファイルは既存同一性情報を維持し ExpectedSourceIdentity へ確実に引き継ぐ
+                // v2.6.27 (P2-02): 未変更ファイルは既存同一性情報 (ExpectedSourceIdentity) を厳格維持しつつ、
+                // 利用者による手動再送 (RetryOrigin = ManualUserRetry) として明示マークする（変更承認フラグとは分離）。
                 var preservedId = item.Job.ExpectedSourceIdentity ?? item.SourceIdentity;
-                approved.Add(preservedId != null && item.Job.ExpectedSourceIdentity == null
-                    ? item with { Job = item.Job with { ExpectedSourceIdentity = preservedId } }
-                    : item);
+                var updatedJob = item.Job with
+                {
+                    ExpectedSourceIdentity = preservedId ?? item.Job.ExpectedSourceIdentity,
+                    RetryOrigin = TransferRetryOrigin.ManualUserRetry
+                };
+                approved.Add(item with { Job = updatedJob });
                 continue;
             }
 
@@ -20399,7 +20452,8 @@ public class FtpTransferEngine : IAsyncDisposable
                 {
                     Size = liveId.Size,
                     ExpectedSourceIdentity = liveId,
-                    IsExplicitlyApprovedManualRetry = true
+                    IsExplicitlyApprovedManualRetry = true,
+                    RetryOrigin = TransferRetryOrigin.ManualUserRetry
                 }
             });
         }
@@ -20423,17 +20477,35 @@ public class FtpTransferEngine : IAsyncDisposable
         return combined;
     }
 
-    internal static TransferJob AttachPreservedSourceIdentityToRetryJob(FailedTransferItem item)
+    internal static TransferJob AttachPreservedSourceIdentityToRetryJob(
+        FailedTransferItem item,
+        TransferRetryOrigin batchRetryOrigin = TransferRetryOrigin.NormalOrUnattended)
     {
         if (item?.Job == null) throw new ArgumentNullException(nameof(item));
-        if (item.Job.IsUpload &&
-            item.Job.Kind == TransferJobKind.FileTransfer &&
-            item.Job.ExpectedSourceIdentity == null &&
+        var job = item.Job;
+        if (job.IsUpload &&
+            job.Kind == TransferJobKind.FileTransfer &&
+            job.ExpectedSourceIdentity == null &&
             item.SourceIdentity != null)
         {
-            return item.Job with { ExpectedSourceIdentity = item.SourceIdentity };
+            job = job with { ExpectedSourceIdentity = item.SourceIdentity };
         }
-        return item.Job;
+        if (batchRetryOrigin == TransferRetryOrigin.UnattendedAutoRetry)
+        {
+            // 無人自動リトライ指定時は変更承認フラグを絶対に引き継がず無人自動再送として厳格ロックする
+            job = job with
+            {
+                RetryOrigin = TransferRetryOrigin.UnattendedAutoRetry,
+                IsExplicitlyApprovedManualRetry = false
+            };
+        }
+        else if (batchRetryOrigin == TransferRetryOrigin.ManualUserRetry &&
+                 job.RetryOrigin == TransferRetryOrigin.NormalOrUnattended)
+        {
+            // v2.6.27 (P2-02): 内容未変更の手動再送でも ExpectedSourceIdentity を維持したまま手動再送実行元を付与
+            job = job with { RetryOrigin = TransferRetryOrigin.ManualUserRetry };
+        }
+        return job;
     }
 
     private static bool IsJournalClearForAutoRetry(string? activeResourceKey, string? remotePath)
@@ -20849,7 +20921,8 @@ public class FtpTransferEngine : IAsyncDisposable
         Func<IReadOnlyList<ResolvedUnknownLocalTargetInfo>, Task<bool>>? confirmUnknownTargetsAsync = null,
         RemoteOldFileArchiveConfig? remoteArchiveConfig = null,
         UploadTransferPlanGuard? planGuard = null,
-        bool enableAutoTurbo = false)
+        bool enableAutoTurbo = false,
+        TransferRetryOrigin retryOrigin = TransferRetryOrigin.NormalOrUnattended)
     {
         var connInfoSnapshot = _connInfo ?? throw new InvalidOperationException("サーバーに接続してください。");
         string activeSiteKey = ActiveSiteKey;
@@ -20925,7 +20998,7 @@ public class FtpTransferEngine : IAsyncDisposable
             : null;
         var retryDirLookupCache = new DirectoryEntryLookupCache();
 
-        foreach (var fi in fileItems) expandedJobs.Add(AttachPreservedSourceIdentityToRetryJob(fi));
+        foreach (var fi in fileItems) expandedJobs.Add(AttachPreservedSourceIdentityToRetryJob(fi, retryOrigin));
 
         // P2-09 / P2-10 / P2-11: DirectoryScan 失敗ジョブは元の InsideTargetFolder 状態を引き継いでフォルダ探索から再実行
         if (dirScanItems.Count > 0)
@@ -21277,7 +21350,7 @@ public class FtpTransferEngine : IAsyncDisposable
     {
         TransferResult result;
         var scanErrCopy = new List<FailedTransferItem>(priorScanErrors);
-        if (backupSummary.WasCanceled)
+        if (backupSummary.WasCanceled && !backupSummary.AuthFailed && !backupSummary.SecurityRejected)
         {
             var canceledAll = unexecutedJobs.Select(j => new FailedTransferItem(
                 j, "事前バックアップキャンセルにより未実行", DateTime.Now, siteKey, connInfo.Host, connInfo.Port, connInfo.User, sessionId, IsCanceledIncomplete: true)).ToList();
@@ -21303,7 +21376,7 @@ public class FtpTransferEngine : IAsyncDisposable
                 Completed: 0,
                 Skipped: 0,
                 Failed: merged.Count,
-                WasCanceled: false,
+                WasCanceled: backupSummary.WasCanceled,
                 AuthFailed: backupSummary.AuthFailed,
                 Failures: merged,
                 BackupSummary: backupSummary,
@@ -23736,7 +23809,7 @@ public class FtpTransferEngine : IAsyncDisposable
             {
                 Interlocked.CompareExchange(ref firstFailureReason, msg, null);
                 log($"[安全停止・バックアップセキュリティ拒否] {msg}");
-                if (config.AbortOnBackupFailure) backupCts.Cancel();
+                backupCts.Cancel();
             },
             onRampUp: newLim =>
             {
@@ -23951,8 +24024,18 @@ public class FtpTransferEngine : IAsyncDisposable
             }
         }
 
-        // P2-08: マニフェスト保存失敗時は例外を握りつぶさず、安全中断とする
+        // v2.6.27 (P2-03): 致命的認証失敗(530)・セキュリティ検証拒否の状態はマニフェスト保存やキャンセル判定より先に確定し、
+        // 共通安全停止処理 (HandleSessionFatalAuthOrSecurityStopAsync) を必ず実行する。
+        // マニフェスト保存失敗やユーザーキャンセルが重複発生しても致命的エラー状態は絶対に消去しない。
+        bool securityRejected = backupPoolSummary.SecurityRejected;
+        if (authFailed || securityRejected)
+        {
+            await HandleSessionFatalAuthOrSecurityStopAsync(BuildSiteKey(connInfoSnapshot), _activeSessionId).ConfigureAwait(false);
+        }
+
+        // P2-08: マニフェスト保存は引き続き試行し、失敗時は例外を握りつぶさず記録して安全中断とする
         string manifestPath = "";
+        string? manifestSaveError = null;
         if (finalBacked > 0)
         {
             try
@@ -23962,15 +24045,56 @@ public class FtpTransferEngine : IAsyncDisposable
             }
             catch (Exception ex)
             {
-                string reason = $"バックアップ復元マニフェスト(manifest.json)の保存に失敗しました: {ex.Message}";
-                log($"[バックアップ失敗・安全中断] {reason}");
-                return new UploadBackupSummary(
-                    true, snapshotDir, finalChecked, finalBacked, finalNew, Math.Max(1, finalFailed), finalBytes,
-                    WasCanceled: false, AuthFailed: false, AbortedUpload: true, AbortReason: reason,
-                    Snapshots: snapshots, ManifestPath: "", FilesDirectory: filesDir,
-                    ManifestSyncRoot: manifestSyncRoot, UsedBackupLocalPaths: usedBackupPaths, DirectoryMapper: backupDirMapper,
-                    PerformanceReport: bkPerfReport);
+                manifestSaveError = $"バックアップ復元マニフェスト(manifest.json)の保存に失敗しました: {ex.Message}";
+                log($"[バックアップ失敗・安全中断] {manifestSaveError}");
             }
+        }
+
+        if (authFailed)
+        {
+            string reason = manifestSaveError != null
+                ? $"530: 認証エラーのためバックアップおよびアップロードを中止しました（併発: {manifestSaveError}）"
+                : "530: 認証エラーのためバックアップおよびアップロードを中止しました";
+            log($"[バックアップ失敗・安全中断] {reason}");
+            return new UploadBackupSummary(
+                true, finalBacked > 0 ? snapshotDir : "", finalChecked, finalBacked, finalNew, Math.Max(1, finalFailed), finalBytes,
+                WasCanceled: wasCanceled, AuthFailed: true, AbortedUpload: true, AbortReason: reason,
+                Snapshots: snapshots, ManifestPath: manifestPath, FilesDirectory: filesDir,
+                ManifestSyncRoot: manifestSyncRoot, UsedBackupLocalPaths: usedBackupPaths, DirectoryMapper: backupDirMapper,
+                SecurityRejected: securityRejected,
+                UnexpectedWorkerExceptionCount: backupPoolSummary.UnexpectedExceptions.Count,
+                PerformanceReport: bkPerfReport);
+        }
+
+        if (securityRejected)
+        {
+            string? secDetail = backupPoolSummary.SecurityRejectedMessage ?? backupPoolSummary.FatalErrorMessage;
+            string baseSecReason = !string.IsNullOrWhiteSpace(secDetail)
+                ? $"セキュリティ検証拒否のためバックアップおよびアップロードを安全停止しました: {secDetail}"
+                : "セキュリティ検証拒否のためバックアップおよびアップロードを安全停止しました";
+            string reason = manifestSaveError != null
+                ? $"{baseSecReason}（併発: {manifestSaveError}）"
+                : baseSecReason;
+            log($"[バックアップ失敗・セキュリティ安全中断] {reason}");
+            return new UploadBackupSummary(
+                true, finalBacked > 0 || Directory.Exists(snapshotDir) ? snapshotDir : "", finalChecked, finalBacked, finalNew, Math.Max(1, Math.Max(finalFailed, total - finalChecked)), finalBytes,
+                WasCanceled: wasCanceled, AuthFailed: false, AbortedUpload: true, AbortReason: reason,
+                Snapshots: snapshots, ManifestPath: manifestPath, FilesDirectory: filesDir,
+                ManifestSyncRoot: manifestSyncRoot, UsedBackupLocalPaths: usedBackupPaths, DirectoryMapper: backupDirMapper,
+                SecurityRejected: true,
+                UnexpectedWorkerExceptionCount: backupPoolSummary.UnexpectedExceptions.Count,
+                PerformanceReport: bkPerfReport);
+        }
+
+        if (manifestSaveError != null)
+        {
+            return new UploadBackupSummary(
+                true, snapshotDir, finalChecked, finalBacked, finalNew, Math.Max(1, finalFailed), finalBytes,
+                WasCanceled: wasCanceled, AuthFailed: false, AbortedUpload: true, AbortReason: manifestSaveError,
+                Snapshots: snapshots, ManifestPath: "", FilesDirectory: filesDir,
+                ManifestSyncRoot: manifestSyncRoot, UsedBackupLocalPaths: usedBackupPaths, DirectoryMapper: backupDirMapper,
+                UnexpectedWorkerExceptionCount: backupPoolSummary.UnexpectedExceptions.Count,
+                PerformanceReport: bkPerfReport);
         }
 
         if (wasCanceled)
@@ -23981,37 +24105,6 @@ public class FtpTransferEngine : IAsyncDisposable
                 WasCanceled: true, AuthFailed: false, AbortedUpload: true, AbortReason: "キャンセルされました",
                 Snapshots: snapshots, ManifestPath: manifestPath, FilesDirectory: filesDir,
                 ManifestSyncRoot: manifestSyncRoot, UsedBackupLocalPaths: usedBackupPaths, DirectoryMapper: backupDirMapper,
-                PerformanceReport: bkPerfReport);
-        }
-
-        if (authFailed)
-        {
-            await HandleSessionFatalAuthOrSecurityStopAsync(BuildSiteKey(connInfoSnapshot), _activeSessionId).ConfigureAwait(false);
-            const string reason = "530: 認証エラーのためバックアップおよびアップロードを中止しました";
-            log($"[バックアップ失敗・安全中断] {reason}");
-            return new UploadBackupSummary(
-                true, finalBacked > 0 ? snapshotDir : "", finalChecked, finalBacked, finalNew, Math.Max(1, finalFailed), finalBytes,
-                WasCanceled: false, AuthFailed: true, AbortedUpload: true, AbortReason: reason,
-                Snapshots: snapshots, ManifestPath: manifestPath, FilesDirectory: filesDir,
-                ManifestSyncRoot: manifestSyncRoot, UsedBackupLocalPaths: usedBackupPaths, DirectoryMapper: backupDirMapper,
-                PerformanceReport: bkPerfReport);
-        }
-
-        if (backupPoolSummary.SecurityRejected)
-        {
-            await HandleSessionFatalAuthOrSecurityStopAsync(BuildSiteKey(connInfoSnapshot), _activeSessionId).ConfigureAwait(false);
-            string? secDetail = backupPoolSummary.SecurityRejectedMessage ?? backupPoolSummary.FatalErrorMessage;
-            string reason = !string.IsNullOrWhiteSpace(secDetail)
-                ? $"セキュリティ検証拒否のためバックアップおよびアップロードを安全停止しました: {secDetail}"
-                : "セキュリティ検証拒否のためバックアップおよびアップロードを安全停止しました";
-            log($"[バックアップ失敗・セキュリティ安全中断] {reason}");
-            return new UploadBackupSummary(
-                true, finalBacked > 0 || Directory.Exists(snapshotDir) ? snapshotDir : "", finalChecked, finalBacked, finalNew, Math.Max(1, Math.Max(finalFailed, total - finalChecked)), finalBytes,
-                WasCanceled: false, AuthFailed: false, AbortedUpload: true, AbortReason: reason,
-                Snapshots: snapshots, ManifestPath: manifestPath, FilesDirectory: filesDir,
-                ManifestSyncRoot: manifestSyncRoot, UsedBackupLocalPaths: usedBackupPaths, DirectoryMapper: backupDirMapper,
-                SecurityRejected: true,
-                UnexpectedWorkerExceptionCount: backupPoolSummary.UnexpectedExceptions.Count,
                 PerformanceReport: bkPerfReport);
         }
 
@@ -24616,6 +24709,110 @@ public class FtpTransferEngine : IAsyncDisposable
         return SafeUploadOutcome.Completed;
     }
 
+    /// <summary>
+    /// v2.6.27 (P1-01): 高速 TEMP アップロード経路（既確認親フォルダ / Auto-Command 2.0 Single-Flight）と
+    /// 標準フォールバック経路を一元制御する。
+    /// 例外送出時だけでなく FtpStatus.Failed 等の非成功戻り値時も、実データ読取が 1 バイト以上発生していれば
+    /// （LastUploadedStreamSha256Record.HasAnyBytesRead == true）フォールバックによる再送・証明情報消去を
+    /// 絶対に許可せず、証明情報を保持したままエンジン側の送信元同一性検証／安全停止へ制御を戻す。
+    /// </summary>
+    internal static async Task<FtpStatus> UploadTempWithFastPathGuardCoreAsync(
+        IRemoteStorageClient activeClient,
+        string localPath,
+        string tempRemotePath,
+        string uploadParentDir,
+        IProgress<FtpProgress>? progress,
+        UploadBatchOptimizationContext? uploadBatchOptCtx,
+        AutoCommand2SessionContext? autoCommand2Ctx,
+        CancellationToken tok)
+    {
+        bool dirAlreadyEnsured = uploadBatchOptCtx != null && uploadBatchOptCtx.IsDirectoryEnsured(uploadParentDir);
+        if (dirAlreadyEnsured)
+        {
+            uploadBatchOptCtx!.RecordSkippedCreateDirCall();
+            try
+            {
+                var st = await activeClient.UploadTempFileFastAsync(localPath, tempRemotePath, createRemoteDir: false, progress, tok).ConfigureAwait(false);
+                if (st == FtpStatus.Success) return st;
+                uploadBatchOptCtx.InvalidateDirectory(uploadParentDir);
+                if (activeClient.LastUploadedStreamSha256Record is { HasAnyBytesRead: true })
+                {
+                    // 実データ読取済みの失敗戻り値ではフォールバック再送せず証明情報を保持して上位へ返す
+                    return st;
+                }
+            }
+            catch (OperationCanceledException) when (tok.IsCancellationRequested) { throw; }
+            catch
+            {
+                uploadBatchOptCtx.InvalidateDirectory(uploadParentDir);
+                if (activeClient.LastUploadedStreamSha256Record is { HasAnyBytesRead: true }) throw;
+            }
+        }
+        if (autoCommand2Ctx is { Enabled: true, Decision.EnableSingleFlightCoalescing: true } && uploadParentDir != "/" && !autoCommand2Ctx.IsClientQuarantined(activeClient))
+        {
+            var capturedDirCli = activeClient;
+            var preEnsureToken = uploadBatchOptCtx?.CaptureStoreToken(uploadParentDir);
+            try
+            {
+                var (ensuredOk, wasCoalesced, isStillFresh) = await autoCommand2Ctx.DirectoryEnsureCoalescer.ExecuteAsync(
+                    uploadParentDir,
+                    async ctDir =>
+                    {
+                        bool existed = false;
+                        try { existed = await capturedDirCli.DirectoryExistsAsync(uploadParentDir, ctDir).ConfigureAwait(false); } catch { }
+                        if (existed) return true;
+                        return await capturedDirCli.CreateDirectoryAsync(uploadParentDir, force: true, ctDir).ConfigureAwait(false);
+                    },
+                    tok,
+                    bindLeaderLifetime: true,
+                    onLeaderAbandonedWhileRunning: abandonedTask =>
+                    {
+                        autoCommand2Ctx.QuarantineClientUntilCompleted(capturedDirCli, abandonedTask);
+                    }).ConfigureAwait(false);
+                if (wasCoalesced) autoCommand2Ctx.RecordCoalescedQuery();
+                if (!isStillFresh)
+                {
+                    autoCommand2Ctx.RecordFallback("dir_ensure_stale_result_reverified");
+                }
+                else if (ensuredOk)
+                {
+                    var markOutcome = uploadBatchOptCtx != null
+                        ? uploadBatchOptCtx.MarkDirectoryEnsuredWithOutcome(uploadParentDir, createdByBatch: false, expectedToken: preEnsureToken)
+                        : MetadataCacheStoreOutcome.Stored;
+                    if (markOutcome != MetadataCacheStoreOutcome.StaleGeneration)
+                    {
+                        var fastAfterEnsure = await activeClient.UploadTempFileFastAsync(localPath, tempRemotePath, createRemoteDir: false, progress, tok).ConfigureAwait(false);
+                        if (fastAfterEnsure == FtpStatus.Success) return fastAfterEnsure;
+                        uploadBatchOptCtx?.InvalidateDirectory(uploadParentDir);
+                        autoCommand2Ctx.RecordFallback("dir_ensure_fast_upload_non_success");
+                        if (activeClient.LastUploadedStreamSha256Record is { HasAnyBytesRead: true })
+                        {
+                            // 実データ読取済みの失敗戻り値ではフォールバック再送せず証明情報を保持して上位へ返す
+                            return fastAfterEnsure;
+                        }
+                    }
+                    else
+                    {
+                        autoCommand2Ctx.RecordFallback("dir_ensure_stale_token_rejected");
+                    }
+                }
+            }
+            catch (OperationCanceledException) when (tok.IsCancellationRequested) { throw; }
+            catch
+            {
+                autoCommand2Ctx.RecordFallback("dir_ensure_coalesce_fallback");
+                if (activeClient.LastUploadedStreamSha256Record is { HasAnyBytesRead: true }) throw;
+            }
+        }
+        var preFallbackToken = uploadBatchOptCtx?.CaptureStoreToken(uploadParentDir);
+        var fallbackSt = await activeClient.UploadFileAsync(localPath, tempRemotePath, createRemoteDir: true, progress, tok).ConfigureAwait(false);
+        if (fallbackSt == FtpStatus.Success)
+        {
+            uploadBatchOptCtx?.MarkDirectoryEnsured(uploadParentDir, createdByBatch: false, expectedToken: preFallbackToken);
+        }
+        return fallbackSt;
+    }
+
     internal static async Task<SafeUploadOutcome> UploadFileAtomicSafeAsync(
         IRemoteStorageClient client,
         FtpConnectionInfo connInfo,
@@ -24762,81 +24959,9 @@ public class FtpTransferEngine : IAsyncDisposable
                 }
                 try { return await activeClient.GetFileSizeAsync(rem, tok); } catch { return -1; }
             },
-            UploadTempAsync = async (loc, tmpRem, tok) =>
-            {
-                bool dirAlreadyEnsured = uploadBatchOptCtx != null && uploadBatchOptCtx.IsDirectoryEnsured(uploadParentDir);
-                if (dirAlreadyEnsured)
-                {
-                    uploadBatchOptCtx!.RecordSkippedCreateDirCall();
-                    try
-                    {
-                        var st = await activeClient.UploadTempFileFastAsync(loc, tmpRem, createRemoteDir: false, progress, tok);
-                        if (st == FtpStatus.Success) return st;
-                    }
-                    catch (OperationCanceledException) when (tok.IsCancellationRequested) { throw; }
-                    catch
-                    {
-                        uploadBatchOptCtx.InvalidateDirectory(uploadParentDir);
-                        if (activeClient.LastUploadedStreamSha256Record is { HashedBytes: > 0 }) throw;
-                    }
-                }
-                if (autoCommand2Ctx is { Enabled: true, Decision.EnableSingleFlightCoalescing: true } && uploadParentDir != "/" && !autoCommand2Ctx.IsClientQuarantined(activeClient))
-                {
-                    var capturedDirCli = activeClient;
-                    var preEnsureToken = uploadBatchOptCtx?.CaptureStoreToken(uploadParentDir);
-                    try
-                    {
-                        var (ensuredOk, wasCoalesced, isStillFresh) = await autoCommand2Ctx.DirectoryEnsureCoalescer.ExecuteAsync(
-                            uploadParentDir,
-                            async ctDir =>
-                            {
-                                bool existed = false;
-                                try { existed = await capturedDirCli.DirectoryExistsAsync(uploadParentDir, ctDir).ConfigureAwait(false); } catch { }
-                                if (existed) return true;
-                                return await capturedDirCli.CreateDirectoryAsync(uploadParentDir, force: true, ctDir).ConfigureAwait(false);
-                            },
-                            tok,
-                            bindLeaderLifetime: true,
-                            onLeaderAbandonedWhileRunning: abandonedTask =>
-                            {
-                                autoCommand2Ctx.QuarantineClientUntilCompleted(capturedDirCli, abandonedTask);
-                            });
-                        if (wasCoalesced) autoCommand2Ctx.RecordCoalescedQuery();
-                        if (!isStillFresh)
-                        {
-                            autoCommand2Ctx.RecordFallback("dir_ensure_stale_result_reverified");
-                        }
-                        else if (ensuredOk)
-                        {
-                            var markOutcome = uploadBatchOptCtx != null
-                                ? uploadBatchOptCtx.MarkDirectoryEnsuredWithOutcome(uploadParentDir, createdByBatch: false, expectedToken: preEnsureToken)
-                                : MetadataCacheStoreOutcome.Stored;
-                            if (markOutcome != MetadataCacheStoreOutcome.StaleGeneration)
-                            {
-                                var fastAfterEnsure = await activeClient.UploadTempFileFastAsync(loc, tmpRem, createRemoteDir: false, progress, tok);
-                                if (fastAfterEnsure == FtpStatus.Success) return fastAfterEnsure;
-                            }
-                            else
-                            {
-                                autoCommand2Ctx.RecordFallback("dir_ensure_stale_token_rejected");
-                            }
-                        }
-                    }
-                    catch (OperationCanceledException) when (tok.IsCancellationRequested) { throw; }
-                    catch
-                    {
-                        autoCommand2Ctx.RecordFallback("dir_ensure_coalesce_fallback");
-                        if (activeClient.LastUploadedStreamSha256Record is { HashedBytes: > 0 }) throw;
-                    }
-                }
-                var preFallbackToken = uploadBatchOptCtx?.CaptureStoreToken(uploadParentDir);
-                var fallbackSt = await activeClient.UploadFileAsync(loc, tmpRem, createRemoteDir: true, progress, tok);
-                if (fallbackSt == FtpStatus.Success)
-                {
-                    uploadBatchOptCtx?.MarkDirectoryEnsured(uploadParentDir, createdByBatch: false, expectedToken: preFallbackToken);
-                }
-                return fallbackSt;
-            },
+            UploadTempAsync = (loc, tmpRem, tok) =>
+                UploadTempWithFastPathGuardCoreAsync(
+                    activeClient, loc, tmpRem, uploadParentDir, progress, uploadBatchOptCtx, autoCommand2Ctx, tok),
             VerifyUploadedTempSizeAsync = (remDir, tmpRem, tok) => VerifyUploadedTempFileSizeAsync(activeClient, remDir, tmpRem, tok),
             VerifyTempKindAndSizeAtomicAsync = async (remDir, tmpRem, tok) =>
             {
@@ -30033,11 +30158,18 @@ public class FtpTransferEngine : IAsyncDisposable
                                         {
                                         if (UploadRecoveryJournal.FindBlockingEntryForResourcePath(BuildResourceKey(connInfoSnapshot), ToCanonicalRemotePath(connInfoSnapshot, job.RemotePath), isDirectory: false) != null)
                                         {
-                                            // v2.5.8 / v2.6.23 (P1-01): 無人自動リトライ (ExpectedSourceIdentity != null かつ未明示承認) では
-                                            // 既存の復旧保留を自動解除／上書きハンドオーバーせず安全停止する。
-                                            // 利用者が確認・承認済みの手動再試行 (IsExplicitlyApprovedManualRetry == true) は
-                                            // ExpectedSourceIdentity による SHA-256 検証を維持しつつオンデマンド復旧経路へ進む。
-                                            if (job.ExpectedSourceIdentity != null && !job.IsExplicitlyApprovedManualRetry)
+                                            // v2.5.8 / v2.6.23 / v2.6.27 (P2-02):
+                                            // 「再送の実行元 (RetryOrigin)」と「送信元内容の変更承認 (IsExplicitlyApprovedManualRetry)」を分離判定する。
+                                            // ・無人自動リトライ (UnattendedAutoRetry、または実行元未指定で ExpectedSourceIdentity あり＆変更未承認) は
+                                            //   既存の復旧保留を自動解除／上書きハンドオーバーせず常に安全停止する。
+                                            // ・利用者による手動再試行 (ManualUserRetry または変更承認済み) は、ExpectedSourceIdentity の
+                                            //   SHA-256 検証および既存の復旧／上書き承認ゲートを維持したままオンデマンド復旧経路へ進む。
+                                            bool isUnattendedAutoRetryJob =
+                                                job.RetryOrigin == TransferRetryOrigin.UnattendedAutoRetry ||
+                                                (job.RetryOrigin == TransferRetryOrigin.NormalOrUnattended &&
+                                                 job.ExpectedSourceIdentity != null &&
+                                                 !job.IsExplicitlyApprovedManualRetry);
+                                            if (isUnattendedAutoRetryJob)
                                             {
                                                 throw new NonRetryableTransferException(
                                                     SafeUploadOutcome.RecoveryRequired,
