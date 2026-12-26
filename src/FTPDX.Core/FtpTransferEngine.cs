@@ -6906,14 +6906,49 @@ public class FtpTransferEngine : IAsyncDisposable
             }
             if (cur is FtpCommandException cmdEx && string.Equals((cmdEx.CompletionCode ?? "").Trim(), "530", StringComparison.Ordinal))
             {
-                string m = cmdEx.Message ?? "";
-                // TLS 強制サーバーで平文ログイン時に返る 530 ("Non-anonymous sessions must use encryption" 等) は認証失敗ではなくポリシー拒否
-                bool isTlsPolicyOnly =
-                    m.Contains("TLS", StringComparison.OrdinalIgnoreCase) ||
-                    m.Contains("SSL", StringComparison.OrdinalIgnoreCase) ||
-                    m.Contains("encrypt", StringComparison.OrdinalIgnoreCase) ||
-                    m.Contains("secure", StringComparison.OrdinalIgnoreCase);
-                if (!isTlsPolicyOnly) return true;
+                if (!IsTlsPolicyOnly530Message(cmdEx.Message)) return true;
+            }
+        }
+        return false;
+    }
+
+    internal static bool IsTlsPolicyOnly530Message(string? message)
+    {
+        string m = message ?? "";
+        return m.Contains("TLS", StringComparison.OrdinalIgnoreCase) ||
+               m.Contains("SSL", StringComparison.OrdinalIgnoreCase) ||
+               m.Contains("encrypt", StringComparison.OrdinalIgnoreCase) ||
+               m.Contains("secure", StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// v2.6.30 (P2-02): 一時的な通信障害やファイル単位の権限不足 (403/550) と厳格に区別し、
+    /// セッション全体の安全停止が必要な「明確な認証失敗 (530/401/S3認証失効/SFTP認証失敗)」または
+    /// 「証明書・SSHホスト鍵・平文ダウングレード等のセキュリティ検証拒否」のみを判定する。
+    /// </summary>
+    internal static bool IsSessionFatalAuthOrSecurityException(Exception? ex)
+    {
+        if (ex == null) return false;
+        if (FindRemoteAuthenticationException(ex) != null || IsDefinitiveFtpAuthenticationFailure(ex))
+        {
+            return true;
+        }
+        for (Exception? cur = ex; cur != null; cur = cur.InnerException)
+        {
+            if (cur is AuthenticationException) return true;
+            if (cur is Renci.SshNet.Common.SshAuthenticationException) return true;
+            string m = (cur.Message ?? "").Trim();
+            if (m.Length > 0 &&
+                (m.Contains("host key", StringComparison.OrdinalIgnoreCase) ||
+                 m.Contains("ホスト鍵", StringComparison.Ordinal) ||
+                 m.Contains("fingerprint", StringComparison.OrdinalIgnoreCase) ||
+                 m.Contains("certificate", StringComparison.OrdinalIgnoreCase) ||
+                 m.Contains("証明書", StringComparison.Ordinal) ||
+                 m.Contains("平文 FTP", StringComparison.OrdinalIgnoreCase) ||
+                 m.Contains("平文ダウングレード", StringComparison.Ordinal) ||
+                 m.Contains("plaintext downgrade", StringComparison.OrdinalIgnoreCase)))
+            {
+                return true;
             }
         }
         return false;
@@ -8820,6 +8855,7 @@ public class FtpTransferEngine : IAsyncDisposable
             }
             catch (Exception ex)
             {
+                if (IsSessionFatalAuthOrSecurityException(ex)) throw;
                 var cause = AutoRecovery2Classifier.ClassifyUnknownCause(ex, isUserCanceled: userCt.IsCancellationRequested, duringExistenceProbe: true);
                 return (RemoteFileExistence.Unknown, cause);
             }
@@ -8965,6 +9001,7 @@ public class FtpTransferEngine : IAsyncDisposable
                 }
                 catch (Exception szEx)
                 {
+                    if (IsSessionFatalAuthOrSecurityException(szEx)) throw;
                     lastSize = -1;
                     lastCause = AutoRecovery2Classifier.ClassifyUnknownCause(szEx, isUserCanceled: userCt.IsCancellationRequested, duringSizeCheck: true);
                 }
@@ -9102,6 +9139,7 @@ public class FtpTransferEngine : IAsyncDisposable
                 }
                 catch (Exception hashEx)
                 {
+                    if (IsSessionFatalAuthOrSecurityException(hashEx)) throw;
                     var probeStat = ClassifyMetadataProbeException(hashEx);
                     if (probeStat == RemoteMetadataProbeStatus.Unsupported)
                     {
@@ -9181,6 +9219,7 @@ public class FtpTransferEngine : IAsyncDisposable
             }
             catch (Exception dlEx)
             {
+                if (IsSessionFatalAuthOrSecurityException(dlEx)) throw;
                 var c = AutoRecovery2Classifier.ClassifyUnknownCause(dlEx, isUserCanceled: userCt.IsCancellationRequested, duringSizeCheck: true);
                 metrics?.RecordUnknownCause(c);
                 NotifyCircuitBreakerFailure(c, dlEpoch);
@@ -11989,6 +12028,7 @@ public class FtpTransferEngine : IAsyncDisposable
         }
         catch (Exception probeEx)
         {
+            if (IsSessionFatalAuthOrSecurityException(probeEx)) throw;
             if (AutoRecovery2Classifier.IsCommunicationCircuitBreakerError(probeEx, out _))
             {
                 DateTime nextDue = DateTime.UtcNow.AddMilliseconds(1000);
@@ -12824,6 +12864,11 @@ public class FtpTransferEngine : IAsyncDisposable
         }
         catch (Exception ex)
         {
+            if (IsSessionFatalAuthOrSecurityException(ex))
+            {
+                log($"[Auto-Recovery 3.0 再アップロード前検証・致命的停止] {remotePath}: {ex.Message}");
+                throw;
+            }
             var cause = AutoRecovery2Classifier.ClassifyUnknownCause(ex);
             claimed.LastUnknownCause = cause;
             DateTime nextDue = DateTime.UtcNow.AddMilliseconds(800);
@@ -20499,10 +20544,11 @@ public class FtpTransferEngine : IAsyncDisposable
                 IsExplicitlyApprovedManualRetry = false
             };
         }
-        else if (batchRetryOrigin == TransferRetryOrigin.ManualUserRetry &&
-                 job.RetryOrigin == TransferRetryOrigin.NormalOrUnattended)
+        else if (batchRetryOrigin == TransferRetryOrigin.ManualUserRetry)
         {
-            // v2.6.27 (P2-02): 内容未変更の手動再送でも ExpectedSourceIdentity を維持したまま手動再送実行元を付与
+            // v2.6.27 / v2.6.30 (P2-01): 利用者による明示的な手動再送操作であれば、前回の実行元
+            // (NormalOrUnattended / UnattendedAutoRetry 等) にかかわらず ManualUserRetry へ更新する。
+            // 既存の ExpectedSourceIdentity および IsExplicitlyApprovedManualRetry は変更せず維持する。
             job = job with { RetryOrigin = TransferRetryOrigin.ManualUserRetry };
         }
         return job;
@@ -21839,6 +21885,7 @@ public class FtpTransferEngine : IAsyncDisposable
             }
             catch (Exception ex)
             {
+                if (IsSessionFatalAuthOrSecurityException(ex)) throw;
                 bool safeForMlst550FastPath = parentDirGuaranteedAccessible && mlstConfirmedWorking && !remotePath.Contains(' ');
                 if (safeForMlst550FastPath &&
                     FindFtpCommandException(ex) is { CompletionCode: "550" } ftp550 &&
@@ -21863,6 +21910,7 @@ public class FtpTransferEngine : IAsyncDisposable
         {
             throw;
         }
+        catch (Exception ex) when (IsSessionFatalAuthOrSecurityException(ex)) { throw; }
         catch { }
 
         if (directoryExists)
@@ -21881,6 +21929,7 @@ public class FtpTransferEngine : IAsyncDisposable
         }
         catch (Exception ex)
         {
+            if (IsSessionFatalAuthOrSecurityException(ex)) throw;
             // v1.4.4: 未作成フォルダ配下で FluentFTP の FileExists (NLST/SIZE) が 450/550 等のプロトコル例外を投げた場合は、
             // 即座に Unknown 終了せず後続の親ディレクトリ一覧検証へ委ねる
             if (!IsMissingDirectoryListingCode(ex) && !IsFtpProtocolRejection(ex))
@@ -21899,6 +21948,7 @@ public class FtpTransferEngine : IAsyncDisposable
         {
             throw;
         }
+        catch (Exception ex) when (IsSessionFatalAuthOrSecurityException(ex)) { throw; }
         catch { }
 
         // 親ディレクトリ一覧(LIST/MLSD)でファイル種別・不存在を厳格検証
@@ -21966,6 +22016,7 @@ public class FtpTransferEngine : IAsyncDisposable
             }
             catch (Exception ex)
             {
+                if (IsSessionFatalAuthOrSecurityException(ex)) throw;
                 // P2-03 (v1.2.2) / v1.4.4: 未作成フォルダや空フォルダへの MLSD/LIST で 501 / 550 / 553 または明確な 450 不在・空応答が返った場合は
                 // 即座に NotFound とは決めつけず、参照可能な上位階層の一覧から対象フォルダの不在・種別を確認する。
                 if (depth == 0 && IsUnambiguousEmptyList450Exception(ex))
@@ -22070,6 +22121,11 @@ public class FtpTransferEngine : IAsyncDisposable
             return (fallbackObj, false);
         }
         string code = (reply.Code ?? "").Trim();
+        if (string.Equals(code, "530", StringComparison.Ordinal) && !IsTlsPolicyOnly530Message(reply.Message))
+        {
+            onAutoCommandEvent?.Invoke(AutoCommandEventKind.RawMlstFailed);
+            throw new RemoteAuthenticationException($"FTP 認証エラー (530): {reply.Message}");
+        }
         if (string.Equals(code, "550", StringComparison.Ordinal) && IsExplicitPositiveFtpNotFoundMessage(reply.Message))
         {
             onAutoCommandEvent?.Invoke(AutoCommandEventKind.RawMlstNotFound);
@@ -24282,6 +24338,7 @@ public class FtpTransferEngine : IAsyncDisposable
         }
         catch (Exception listEx)
         {
+            if (IsSessionFatalAuthOrSecurityException(listEx)) throw;
             var listStatus = ClassifyMetadataProbeException(listEx);
             if (szStatus == RemoteMetadataProbeStatus.TransientError || listStatus == RemoteMetadataProbeStatus.TransientError)
             {
@@ -24331,6 +24388,7 @@ public class FtpTransferEngine : IAsyncDisposable
                         if (szMlst >= 0) return szMlst;
                     }
                     catch (OperationCanceledException) { throw; }
+                    catch (Exception ex) when (IsSessionFatalAuthOrSecurityException(ex)) { throw; }
                     catch { }
                     try
                     {
@@ -24338,11 +24396,13 @@ public class FtpTransferEngine : IAsyncDisposable
                         if (listSzMlst >= 0) return listSzMlst;
                     }
                     catch (OperationCanceledException) { throw; }
+                    catch (Exception ex) when (IsSessionFatalAuthOrSecurityException(ex)) { throw; }
                     catch { }
                     return -1;
                 }
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+            catch (Exception ex) when (IsSessionFatalAuthOrSecurityException(ex)) { throw; }
             catch { }
         }
 
@@ -24358,6 +24418,7 @@ public class FtpTransferEngine : IAsyncDisposable
             if (sz >= 0) return sz;
         }
         catch (OperationCanceledException) { throw; }
+        catch (Exception ex) when (IsSessionFatalAuthOrSecurityException(ex)) { throw; }
         catch { }
 
         try
@@ -24366,6 +24427,7 @@ public class FtpTransferEngine : IAsyncDisposable
             if (listSz >= 0) return listSz;
         }
         catch (OperationCanceledException) { throw; }
+        catch (Exception ex) when (IsSessionFatalAuthOrSecurityException(ex)) { throw; }
         catch { }
 
         return -1;
@@ -24742,10 +24804,14 @@ public class FtpTransferEngine : IAsyncDisposable
                 }
             }
             catch (OperationCanceledException) when (tok.IsCancellationRequested) { throw; }
-            catch
+            catch (Exception ex)
             {
                 uploadBatchOptCtx.InvalidateDirectory(uploadParentDir);
-                if (activeClient.LastUploadedStreamSha256Record is { HasAnyBytesRead: true }) throw;
+                if (IsSessionFatalAuthOrSecurityException(ex) ||
+                    activeClient.LastUploadedStreamSha256Record is { HasAnyBytesRead: true })
+                {
+                    throw;
+                }
             }
         }
         if (autoCommand2Ctx is { Enabled: true, Decision.EnableSingleFlightCoalescing: true } && uploadParentDir != "/" && !autoCommand2Ctx.IsClientQuarantined(activeClient))
@@ -24759,7 +24825,7 @@ public class FtpTransferEngine : IAsyncDisposable
                     async ctDir =>
                     {
                         bool existed = false;
-                        try { existed = await capturedDirCli.DirectoryExistsAsync(uploadParentDir, ctDir).ConfigureAwait(false); } catch { }
+                        try { existed = await capturedDirCli.DirectoryExistsAsync(uploadParentDir, ctDir).ConfigureAwait(false); } catch (Exception dirEx) when (!IsSessionFatalAuthOrSecurityException(dirEx)) { }
                         if (existed) return true;
                         return await capturedDirCli.CreateDirectoryAsync(uploadParentDir, force: true, ctDir).ConfigureAwait(false);
                     },
@@ -24798,10 +24864,14 @@ public class FtpTransferEngine : IAsyncDisposable
                 }
             }
             catch (OperationCanceledException) when (tok.IsCancellationRequested) { throw; }
-            catch
+            catch (Exception ex)
             {
                 autoCommand2Ctx.RecordFallback("dir_ensure_coalesce_fallback");
-                if (activeClient.LastUploadedStreamSha256Record is { HasAnyBytesRead: true }) throw;
+                if (IsSessionFatalAuthOrSecurityException(ex) ||
+                    activeClient.LastUploadedStreamSha256Record is { HasAnyBytesRead: true })
+                {
+                    throw;
+                }
             }
         }
         var preFallbackToken = uploadBatchOptCtx?.CaptureStoreToken(uploadParentDir);

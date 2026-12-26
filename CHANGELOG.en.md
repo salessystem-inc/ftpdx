@@ -1,3 +1,17 @@
+## [2.6.30] - 2026-12-26
+
+### Auto-Recovery 3.0 Targeted P2×2 Fixes (Manual Retry Origin After Auto-Retry Failure & Fatal Auth/Security Propagation Through Recovery Probes)
+- **P2-01 Update Retry Origin on Manual Retry After Unattended Auto-Retry Failure (`src/FTPDX.Core/FtpTransferEngine.cs`)**:
+  - Updated `AttachPreservedSourceIdentityToRetryJob()` so an explicit `TransferRetryOrigin.ManualUserRetry` always updates `job.RetryOrigin` to `ManualUserRetry` regardless of prior origin (`NormalOrUnattended` or `UnattendedAutoRetry`), while preserving `ExpectedSourceIdentity`, SHA-256 verification, `IsExplicitlyApprovedManualRetry`, and unattended auto-retry blocking across both WinForms and Avalonia UIs.
+- **P2-02 Propagate Definitive Auth & Security Rejections Across Probes, Clients, On-Demand Recovery & Fast-Temp Fallback (`src/FTPDX.Core/FtpTransferEngine.cs` / `src/FTPDX.Core/RemoteStorageClients.cs`)**:
+  - Added `IsSessionFatalAuthOrSecurityException()` to strictly distinguish definitive authentication failures (530 / 401 / S3 token or key errors / SFTP auth failure) and certificate/host-key/plaintext-downgrade rejections from transient I/O errors (421 / 450 / timeout) and per-file permission denials (403 / 550).
+  - Propagated fatal auth/security exceptions without swallowing to `Unknown` across `SafeProbeAsync`, `ProbeVerifiedSizeWithBoundedReverifyAsync`, `ProbeRemoteSha256WithBoundedReverifyAsync`, `ResolveRemoteFileSha256StrictAsync`, `TryExecuteFullCandidatePreservationReuploadCoreAsync`, `TryRecoverBlockingEntryForReuploadAsync`, `UploadTempWithFastPathGuardCoreAsync`, and FTP / SFTP / WebDAV / S3 existence & metadata probes so `HandleSessionFatalAuthOrSecurityStopAsync` fires consistently.
+  - Extended S3 `ThrowIfS3ErrorAsync` to also inspect `x-amz-err-code` headers on empty-body `HEAD` responses for auth expiry codes (`ExpiredToken`, etc.) while keeping per-file `403 AccessDenied` separate.
+- **Added 2 Comprehensive Regression Tests (949 -> 951 Core Tests in `AutoRecovery3Tests.cs`)**:
+  - `V2630_P2_01_AutoRetryFailureFedDirectlyIntoManualRetry_UpdatesOriginAndResolvesJournalWhilePreservingSha256AndAutoRetryBlock`.
+  - `V2630_P2_02_MidSessionAuthAndSecurityRejections_PropagateThroughProbesClientsOnDemandAndFastTempFallback_WithoutBreakingNormalTransientRecovery`.
+- Auto-Recovery 3.0, Auto-Command 2.0, Auto-Pipeline, Auto-Turbo, Journal Schema 13, and Manifest Schema 3 remain unchanged.
+
 ## [2.6.29] - 2026-12-26
 
 ### Fix `V2627_P2_01` Test Setup for Synchronous Connect-Time 530 & TLS Rejection (949 Core Tests)

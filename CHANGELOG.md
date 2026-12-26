@@ -1,3 +1,18 @@
+## [2.6.30] - 2026-12-26
+
+### Auto-Recovery 3.0 残存 P2×2 限定修正（自動再送失敗後の手動再送実行元更新・復旧プローブ／クライアント間の致命的認証・セキュリティ拒否伝播）
+- **P2-01 自動再送失敗後の手動再送実行元の正確な更新 (`src/FTPDX.Core/FtpTransferEngine.cs`)**:
+  - `AttachPreservedSourceIdentityToRetryJob()` において、`batchRetryOrigin == TransferRetryOrigin.ManualUserRetry` の場合は前回の `job.RetryOrigin`（`NormalOrUnattended` / `UnattendedAutoRetry` 等）にかかわらず `ManualUserRetry` へ更新するよう修正（Windows 版・Avalonia 版双方で反映）。
+  - 既存の `ExpectedSourceIdentity`・SHA-256 検証・`IsExplicitlyApprovedManualRetry`・復旧保留／上書き承認／保全ハンドオーバーおよび無人自動再送の安全停止はすべて維持。
+- **P2-02 復旧内部プローブ・通信クライアント・オンデマンド復旧・高速 TEMP フォールバックにおける致命的認証・セキュリティ拒否の一貫伝播 (`src/FTPDX.Core/FtpTransferEngine.cs` / `src/FTPDX.Core/RemoteStorageClients.cs`)**:
+  - 一時通信障害やファイル単位の権限不足（403 / 550）と明確な認証失敗（530 / 401 / S3 認証失効 / SFTP 認証失敗）・セキュリティ検証拒否（証明書 / SSH ホスト鍵 / 平文ダウングレード拒否）を厳密分離する `IsSessionFatalAuthOrSecurityException()` を導入。
+  - `RecoverSinglePendingUploadCoreV2Async`（`SafeProbeAsync`・`ProbeVerifiedSizeWithBoundedReverifyAsync`・`ProbeRemoteSha256WithBoundedReverifyAsync`・`ResolveRemoteFileSha256StrictAsync`）、`TryExecuteFullCandidatePreservationReuploadCoreAsync`、`TryRecoverBlockingEntryForReuploadAsync`、`UploadTempWithFastPathGuardCoreAsync`、および FTP / SFTP / WebDAV / Amazon S3 各クライアントの存在・サイズ・ハッシュ確認で致命的認証・セキュリティ例外を `Unknown` へ握りつぶさず上位の共通安全停止処理 (`HandleSessionFatalAuthOrSecurityStopAsync`) へ一貫伝播。
+  - Amazon S3 `ThrowIfS3ErrorAsync` では `401`・XML エラーコードに加え空ボディ `HEAD` 応答の `x-amz-err-code` ヘッダー（`ExpiredToken` 等）も認証失効として検出しつつ、ファイル単位の `403 AccessDenied` はセッション全体停止へ誤分類しないよう区別を維持。
+- **回帰テスト 2 件追加（Core テスト 949 → 951 件、`AutoRecovery3Tests.cs`）**:
+  - `V2630_P2_01_AutoRetryFailureFedDirectlyIntoManualRetry_UpdatesOriginAndResolvesJournalWhilePreservingSha256AndAutoRetryBlock`（同一ファイルの自動再送失敗結果をそのまま手動再送する結合テスト＋事後改変 SHA-256 検知）。
+  - `V2630_P2_02_MidSessionAuthAndSecurityRejections_PropagateThroughProbesClientsOnDemandAndFastTempFallback_WithoutBreakingNormalTransientRecovery`（FTP 接続後 530、WebDAV 接続後 401 vs 403、S3 接続後 401 / `ExpiredToken` vs `AccessDenied`、証明書・SSH ホスト鍵拒否、高速 TEMP 認証拒否、通常 421 一時障害からの自動復旧維持）。
+- Auto-Recovery 3.0・Auto-Command 2.0・Auto-Pipeline・Auto-Turbo・ジャーナル Schema 13・保全マニフェスト Schema 3 は維持。
+
 ## [2.6.29] - 2026-12-26
 
 ### `V2627_P2_01` テスト条件の厳密化（接続直後同期復旧での 530・TLS 拒否検証／Core 949 件全合格対応）

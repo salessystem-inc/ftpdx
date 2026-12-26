@@ -670,13 +670,13 @@ public sealed class AutoRecovery3Tests : IDisposable
         var rep = mon.BuildFinalReport(5, completedOverride: 10, transferredBytesOverride: 1024 * 1024);
 
         string txt = rep.FormatTextReport();
-        Assert.Contains("Auto-Recovery 3.0 (2.6.29/PlainFtp)", txt);
+        Assert.Contains("Auto-Recovery 3.0 (2.6.30/PlainFtp)", txt);
         Assert.Contains("BgRecovered=12", txt);
         Assert.Contains("421:1", txt);
 
         using var doc = JsonDocument.Parse(rep.ToJson());
         var ar3Json = doc.RootElement.GetProperty("autoRecovery3");
-        Assert.Equal("2.6.29", ar3Json.GetProperty("appVersion").GetString());
+        Assert.Equal("2.6.30", ar3Json.GetProperty("appVersion").GetString());
         Assert.Equal(8, ar3Json.GetProperty("peakActiveTransferWorkers").GetInt32());
         Assert.Equal(1, ar3Json.GetProperty("recoveryExtraConnections").GetInt32());
         Assert.Equal(1, ar3Json.GetProperty("actualConflictStops").GetInt32());
@@ -687,7 +687,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.6.29 P1-01: StrictSafe bookmark mode enforces AutoRecoveryMode.Strict even
+    // v2.6.30 P1-01: StrictSafe bookmark mode enforces AutoRecoveryMode.Strict even
     //                when global AutoRecoveryMode == Standard, across Connect, Upload,
     //                Pre-Reupload, and OnDemand recovery (including StrictConfirm bookmarks)!
     // =========================================================================
@@ -775,7 +775,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.6.29 P1-02: DirectOverwriteFast enforces pre-overwrite confirmation for newly
+    // v2.6.30 P1-02: DirectOverwriteFast enforces pre-overwrite confirmation for newly
     //                appeared remote files AND re-backs up third-party updates after backup!
     // =========================================================================
     [Fact]
@@ -876,7 +876,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.6.29 P1-03 & P2-03:
+    // v2.6.30 P1-03 & P2-03:
     //   - P1-03: Unproved initial failure + same-size/same-timestamp content B mutation -> NOT auto-retried
     //   - P2-03: Approving 1 modified file out of 100 failed items preserves all 99 unchanged identities!
     // =========================================================================
@@ -943,7 +943,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.6.29 P2-01 & P2-02:
+    // v2.6.30 P2-01 & P2-02:
     //   - P2-01: Per-path background coordinator waits >2s for conflicting path claim release,
     //            lets non-conflicting paths proceed immediately, covers preview/retry via ExecuteJobsAsync
     //   - P2-02: 95 entries hitting connect failure or budget timeout report EXACT unprocessed counts
@@ -1088,7 +1088,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.6.29 P1-01 (Integration + Fault Injection):
+    // v2.6.30 P1-01 (Integration + Fault Injection):
     //   1) Job #1 succeeds (sets client LastUploadedStreamSha256Record), then Job #2 fails
     //      BEFORE STOR -> Job #2 MUST NOT inherit Job #1's SHA-256 (SourceIdentity == null)!
     //   2) Job #3 fails on attempt 1 with transient 421, local file mutates BEFORE internal
@@ -1190,7 +1190,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.6.29 P1-02 (Integration):
+    // v2.6.30 P1-02 (Integration):
     //   1) FailedTransferItem with ONLY SourceIdentity (Job.ExpectedSourceIdentity == null):
     //      RetryFailedItemsAsync propagates SourceIdentity -> ExpectedSourceIdentity and blocks if mutated!
     //   2) After ApproveChangedSourcesForManualRetry locks in NEW identity, a SECOND mutation
@@ -1283,7 +1283,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.6.29 P2-01 & P2-02 (Integration):
+    // v2.6.30 P2-01 & P2-02 (Integration):
     //   1) WebDAV basePath & S3 bucket canonical exclusion keys match between virtual TransferJob
     //      and canonical UploadJournalEntry, and isolate distinct sessions / servers!
     //   2) Real loopback FTP: connecting with >32 pending entries starts background recovery,
@@ -1388,7 +1388,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.6.29 P2-03 & P2-04 (Integration + Fault Injection):
+    // v2.6.30 P2-03 & P2-04 (Integration + Fault Injection):
     //   1) P2-03: DirectOverwriteFast hits transient 421/Unknown during pre-check -> falls back
     //      cleanly to safe two-stage upload and succeeds with exact SHA-256!
     //   2) P2-03: DirectOverwriteFast where post-STOR SIZE fails -> surfaces DirectOverwriteUnverifiedSizeCount == 1!
@@ -1569,7 +1569,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.6.29 P1-01 (Integration + Fault Injection):
+    // v2.6.30 P1-01 (Integration + Fault Injection):
     //   1) Attempt 1 streams full file -> server fails post-EOF with 450 -> local file mutated to
     //      EXACT SAME SIZE & EXACT SAME TIMESTAMPS (different content) -> internal retry attempt 2
     //      MUST detect SHA-256 mismatch and stop safely without uploading mutated content!
@@ -1698,7 +1698,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.6.29 P1-02:
+    // v2.6.30 P1-02:
     //   Manual retry approval captures DetectedCurrentIdentity when confirmation opens and re-verifies on approval:
     //   - Unchanged file -> stays in ApprovedItems with original identity intact
     //   - Validly approved changed file -> stays in ApprovedItems with NEW SHA-256 locked in
@@ -1787,7 +1787,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.6.29 P2-01 & P2-02 (Integration):
+    // v2.6.30 P2-01 & P2-02 (Integration):
     //   1) P2-02: 1 conflicting file held by background recovery claim for 1.8s MUST NOT block
     //      14 non-conflicting files in the same batch; non-conflicting files complete immediately
     //      while the conflicting job is deferred off worker threads and runs as soon as claim releases!
@@ -1928,7 +1928,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.6.29 P2-03:
+    // v2.6.30 P2-03:
     //   Unified dispositions-driven progress notifications & final breakdown on 95 mixed entries
     //   (AutoResolved + AutoReverifiable + ManualReview + InProgressOtherProcess + PreservationProtected):
     //   TotalCount == 95, RemainingCount == TotalUnresolvedCount == 95 - AutoResolvedCount,
@@ -2039,7 +2039,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.6.29 P1-01 (Integration + Fault Injection + Worker Requeue State):
+    // v2.6.30 P1-01 (Integration + Fault Injection + Worker Requeue State):
     //   1) Attempt 1 fails BEFORE sending any data (450 before 150), Attempt 2 starts partial
     //      transfer and aborts data socket before EOF (426) -> Attempt 3 MUST stop safely!
     //   2) Attempt 1 fails BEFORE sending data (450), Attempt 2 streams full original content ->
@@ -2179,7 +2179,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.6.29 P2-01 & P2-02 (Integration + Race Injection):
+    // v2.6.30 P2-01 & P2-02 (Integration + Race Injection):
     //   1) P2-01: Inject StopBackgroundConnectRecoveryAsync (disconnect / manual recovery) RIGHT AFTER
     //      TryResumeBackgroundRecoveryIfNeeded decides to resume -> generation fence MUST block orphan task launch!
     //   2) P2-02: Auth failure (530) or SecurityRejected stop MUST suppress AllActiveTransferBatchesReleased
@@ -2323,7 +2323,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.6.29 P2-03 (Scale O(n) + Unprocessed vs Evaluated Separation + Progress Throttling):
+    // v2.6.30 P2-03 (Scale O(n) + Unprocessed vs Evaluated Separation + Progress Throttling):
     //   1) 100,000-entry AutoRecovery3DispositionTracker transitions + O(1) snapshots complete
     //      well under 2s (O(n) vs old O(n^2)), strictly separating UnprocessedCount from
     //      TransientReverifyPendingCount and EvaluatedCount!
@@ -2451,7 +2451,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.6.29 P1-01 (End-to-End Integration + Fault Injection):
+    // v2.6.30 P1-01 (End-to-End Integration + Fault Injection):
     //   1) Full SHA-256 proven on attempt 1 -> post-EOF same-size/same-timestamp mutation ->
     //      attempt 2 stops with NonRetryableSafetyStop -> Failures[0] MUST preserve ORIGINAL
     //      SHA-256 + SourceProofState.SourceMutationDetected -> auto-retry blocked, manual retry
@@ -2553,7 +2553,7 @@ public sealed class AutoRecovery3Tests : IDisposable
 
             Assert.Equal(0, res2.Completed);
             Assert.Equal(1, res2.Failed);
-            Assert.Equal(1, Volatile.Read(ref p2Body)); // v2.6.29: single-shot wire guard prevents hidden FluentFTP STOR #2!
+            Assert.Equal(1, Volatile.Read(ref p2Body)); // v2.6.30: single-shot wire guard prevents hidden FluentFTP STOR #2!
             var failPartial = Assert.Single(res2.Failures);
             Assert.Equal(TransferFailureKind.NonRetryableSafetyStop, failPartial.FailureKind);
             Assert.Null(failPartial.SourceIdentity);
@@ -2688,7 +2688,7 @@ public sealed class AutoRecovery3Tests : IDisposable
         Assert.Equal(UploadSourceProofState.PartialTransmittedUnproven, workerFailItem.SourceProofState);
         Assert.Single(FtpTransferEngine.DetectChangedUploadSourcesForManualRetry(new[] { workerFailItem }));
 
-        // (4) v2.6.29: HashingReadStream(blockRewindAfterRead: true) blocks hidden library retry rewinds after partial read!
+        // (4) v2.6.30: HashingReadStream(blockRewindAfterRead: true) blocks hidden library retry rewinds after partial read!
         using var msGuard = new MemoryStream(Encoding.UTF8.GetBytes("PARTIAL_STREAM_GUARD_PAYLOAD_123456"));
         using var hrsGuard = new HashingReadStream(msGuard, blockRewindAfterRead: true);
         hrsGuard.Position = 0; // Pre-read no-op is allowed
@@ -2700,7 +2700,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.6.29 P2-01 (Race Injection):
+    // v2.6.30 P2-01 (Race Injection):
     //   1) StopBackgroundConnectRecoveryAsync interrupts right AFTER CTS registration and
     //      BEFORE _backgroundRecoveryTask registration -> task MUST NOT register or emit start progress!
     //   2) StopBackgroundConnectRecoveryAsync interrupts right BEFORE completion commit ->
@@ -2807,7 +2807,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.6.29 P2-02 (Integration + Fault Injection):
+    // v2.6.30 P2-02 (Integration + Fault Injection):
     //   1) Pre-upload backup hits 530 Auth Failed -> HandleSessionFatalAuthOrSecurityStopAsync suppresses
     //      background recovery and prevents coordinator fence release from relaunching recovery!
     //   2) RecoverPendingJournalEntriesAsync encountering 530 Auth Failed returns FatalAuthFailed == true,
@@ -2944,7 +2944,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.6.29 Helpers: Mock fast-temp client (for non-throwing FtpStatus.Failed)
+    // v2.6.30 Helpers: Mock fast-temp client (for non-throwing FtpStatus.Failed)
     // and real loopback Explicit FTPS server (self-signed RSA-2048 X509 cert)
     // =========================================================================
     private sealed class FakeFastTempUploadClient : IRemoteStorageClient
@@ -3273,7 +3273,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.6.29 P1-01 (Part 1): Fast-temp upload guard blocks fallback on BOTH
+    // v2.6.30 P1-01 (Part 1): Fast-temp upload guard blocks fallback on BOTH
     // FtpStatus.Failed return values AND exceptions whenever BytesRead > 0,
     // preserves proof record without clearing, and separates BytesRead from HashedBytes!
     // =========================================================================
@@ -3357,7 +3357,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.6.29 P1-01 (Part 2):
+    // v2.6.30 P1-01 (Part 2):
     //   1) Real Auto-Command 2.0 ON fast TEMP path (UploadTempFileFastAsync):
     //      full send + 450 + same-size/same-ts local mutation -> blocks without fallback overwrite!
     //   2) Real Explicit FTPS loopback (TLS control + TLS data):
@@ -3519,7 +3519,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.6.29 P2-01: Connect-time synchronous recovery AND manual batch recovery
+    // v2.6.30 P2-01: Connect-time synchronous recovery AND manual batch recovery
     // propagate FatalAuthFailed (530) and FatalSecurityRejected (TLS/cert error)
     // to HandleSessionFatalAuthOrSecurityStopAsync and NEVER launch background recovery!
     // =========================================================================
@@ -3704,7 +3704,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.6.29 P2-02: Unchanged file manual retry (RetryOrigin = ManualUserRetry)
+    // v2.6.30 P2-02: Unchanged file manual retry (RetryOrigin = ManualUserRetry)
     // resolves recovery journal via on-demand recovery while enforcing SHA-256,
     // whereas unattended auto-retry (UnattendedAutoRetry) stays strictly blocked!
     // =========================================================================
@@ -3845,7 +3845,7 @@ public sealed class AutoRecovery3Tests : IDisposable
     }
 
     // =========================================================================
-    // v2.6.29 P2-03: Compound failure during pre-upload backup (530 Auth Failure
+    // v2.6.30 P2-03: Compound failure during pre-upload backup (530 Auth Failure
     // + manifest.json save failure) MUST run HandleSessionFatalAuthOrSecurityStopAsync
     // and preserve AuthFailed=true on both UploadBackupSummary and TransferResult!
     // =========================================================================
@@ -3931,5 +3931,527 @@ public sealed class AutoRecovery3Tests : IDisposable
             try { listener.Stop(); } catch { }
             try { await Task.WhenAny(loop, Task.Delay(300)); } catch { }
         }
+    }
+
+    // =========================================================================
+    // v2.6.30 P2-01: Feeding an UnattendedAutoRetry failure item DIRECTLY into
+    // ManualUserRetry MUST update RetryOrigin to ManualUserRetry, resolve the
+    // recovery journal via safe on-demand recovery, preserve SHA-256 mutation
+    // detection, and keep unattended auto-retry strictly blocked!
+    // =========================================================================
+    [Fact]
+    public async Task V2630_P2_01_AutoRetryFailureFedDirectlyIntoManualRetry_UpdatesOriginAndResolvesJournalWhilePreservingSha256AndAutoRetryBlock()
+    {
+        using var jScope = new IsolatedJournalScope(_tempRoot);
+        string srcDir = Path.Combine(_tempRoot, "v2630_p201_src");
+        string srvRoot = Path.Combine(_tempRoot, "v2630_p201_srv");
+        Directory.CreateDirectory(srcDir);
+        Directory.CreateDirectory(srvRoot);
+
+        string fChained = Path.Combine(srcDir, "chained_retry.txt");
+        string fChainedMut = Path.Combine(srcDir, "chained_mut.txt");
+        File.WriteAllText(fChained, "CHAINED_AUTO_TO_MANUAL_2630_OK");
+        File.WriteAllText(fChainedMut, "CHAINED_MUT_ORIGINAL_2630_AAA");
+        string chainedSha = Sha256Hex(fChained);
+
+        var idChained = FtpTransferEngine.TryCaptureUploadSourceIdentity(fChained, computeSha256: true)!;
+        var idChainedMut = FtpTransferEngine.TryCaptureUploadSourceIdentity(fChainedMut, computeSha256: true)!;
+
+        // Unit check: AttachPreservedSourceIdentityToRetryJob updates UnattendedAutoRetry -> ManualUserRetry
+        // without touching IsExplicitlyApprovedManualRetry or ExpectedSourceIdentity, and vice versa!
+        var autoFailedSample = new FailedTransferItem(
+            new TransferJob("/unit.txt", fChained, idChained.Size, IsUpload: true, ExpectedSourceIdentity: idChained, IsExplicitlyApprovedManualRetry: false, RetryOrigin: TransferRetryOrigin.UnattendedAutoRetry),
+            "Blocked", DateTime.Now, "sk", "127.0.0.1", 21, "u", "sess",
+            FailureKind: TransferFailureKind.NonRetryableSafetyStop, SourceIdentity: idChained, SourceProofState: UploadSourceProofState.FullHashProven);
+        var promotedToManual = FtpTransferEngine.AttachPreservedSourceIdentityToRetryJob(autoFailedSample, TransferRetryOrigin.ManualUserRetry);
+        Assert.Equal(TransferRetryOrigin.ManualUserRetry, promotedToManual.RetryOrigin);
+        Assert.False(promotedToManual.IsExplicitlyApprovedManualRetry);
+        Assert.Equal(chainedSha, promotedToManual.ExpectedSourceIdentity!.Sha256);
+
+        var approvedManualSample = autoFailedSample with
+        {
+            Job = autoFailedSample.Job with { RetryOrigin = TransferRetryOrigin.ManualUserRetry, IsExplicitlyApprovedManualRetry = true }
+        };
+        var lockedToAuto = FtpTransferEngine.AttachPreservedSourceIdentityToRetryJob(approvedManualSample, TransferRetryOrigin.UnattendedAutoRetry);
+        Assert.Equal(TransferRetryOrigin.UnattendedAutoRetry, lockedToAuto.RetryOrigin);
+        Assert.False(lockedToAuto.IsExplicitlyApprovedManualRetry);
+
+        var (listener, port, loop, cts, _) = StartLoopbackFtpServer(srvRoot);
+        try
+        {
+            var conn = new FtpConnectionInfo("127.0.0.1", port, "u", "p", EncryptionOption.PlainFtp);
+            string resKey = FtpTransferEngine.BuildResourceKey(conn);
+            string siteKey = FtpTransferEngine.BuildSiteKey(conn);
+
+            await using var engine = new FtpTransferEngine { AutoRecoveryMode = AutoRecoveryMode.Standard, EnableAutoCommand2 = true };
+            await engine.ConnectAsync(conn, _ => { }, cts.Token);
+
+            void SeedTempPending(string id, string remotePath, long expectedSz)
+            {
+                var e = new UploadJournalEntry
+                {
+                    Id = id, ResourceKey = resKey, SiteKey = siteKey,
+                    Host = conn.Host, Port = conn.Port, User = conn.User,
+                    RemotePath = remotePath,
+                    TempRemotePath = $"/._ftpdx_{Guid.NewGuid():N}.ftpdxtmp",
+                    OldRemotePath = $"/._ftpdx_{Guid.NewGuid():N}.ftpdxold",
+                    OriginalSize = -1, ExpectedNewSize = expectedSz,
+                    State = UploadJournalState.TempPendingCleanup,
+                    LocalBackupRequirement = LocalBackupRequirement.NotRequired,
+                    OwnerInstanceId = "dead-v2630", OwnerProcessId = 999999, OwnerProcessStartUtcTicks = 1
+                };
+                UploadRecoveryJournal.RegisterNewStrict(e);
+                UploadRecoveryJournal.ReleaseClaimStrict(e.Id);
+            }
+
+            SeedTempPending("v2630-chained-ok", "/chained_retry.txt", idChained.Size);
+            SeedTempPending("v2630-chained-mut", "/chained_mut.txt", idChainedMut.Size);
+
+            var initialAutoItem = new FailedTransferItem(
+                new TransferJob("/chained_retry.txt", fChained, idChained.Size, IsUpload: true, ExpectedSourceIdentity: idChained, RetryOrigin: TransferRetryOrigin.UnattendedAutoRetry),
+                "Transient disconnect", DateTime.Now, siteKey, conn.Host, conn.Port, conn.User, engine.ActiveSessionId,
+                FailureKind: TransferFailureKind.TransientRetryable, SourceIdentity: idChained, SourceProofState: UploadSourceProofState.FullHashProven);
+
+            // (1) Unattended auto-retry MUST stop safely on recovery journal and record Job.RetryOrigin == UnattendedAutoRetry!
+            var autoRes = await engine.RetryFailedItemsAsync(
+                new[] { initialAutoItem }, maxConcurrency: 1, skipSameSize: false,
+                overwritePolicy: new UploadOverwritePolicy(alwaysOverwrite: true),
+                log: _ => { }, onProgress: (_, _, _, _, _) => { }, ct: cts.Token,
+                localBaseRootDir: srcDir, remoteBaseForManifest: "/", enableAutoTurbo: false,
+                retryOrigin: TransferRetryOrigin.UnattendedAutoRetry);
+
+            Assert.Equal(0, autoRes.Completed);
+            Assert.Equal(1, autoRes.Failed);
+            var autoFailureForSameFile = Assert.Single(autoRes.Failures);
+            Assert.Equal(TransferFailureKind.NonRetryableSafetyStop, autoFailureForSameFile.FailureKind);
+            Assert.Equal(TransferRetryOrigin.UnattendedAutoRetry, autoFailureForSameFile.Job.RetryOrigin);
+            Assert.False(autoFailureForSameFile.Job.IsExplicitlyApprovedManualRetry);
+            Assert.False(File.Exists(Path.Combine(srvRoot, "chained_retry.txt")));
+
+            // (2) Feed THAT EXACT auto-retry failure result directly into ManualUserRetry (content UNCHANGED, no change-approval dialog!)
+            Assert.Empty(FtpTransferEngine.DetectChangedUploadSourcesForManualRetry(autoRes.Failures));
+            var manualRes = await engine.RetryFailedItemsAsync(
+                autoRes.Failures, maxConcurrency: 1, skipSameSize: false,
+                overwritePolicy: new UploadOverwritePolicy(alwaysOverwrite: true),
+                log: _ => { }, onProgress: (_, _, _, _, _) => { }, ct: cts.Token,
+                localBaseRootDir: srcDir, remoteBaseForManifest: "/", enableAutoTurbo: false,
+                retryOrigin: TransferRetryOrigin.ManualUserRetry);
+
+            Assert.Equal(1, manualRes.Completed);
+            Assert.Equal(0, manualRes.Failed);
+            Assert.Equal(chainedSha, Sha256Hex(Path.Combine(srvRoot, "chained_retry.txt")));
+            Assert.Null(UploadRecoveryJournal.FindBlockingEntryForResourcePath(resKey, "/chained_retry.txt", isDirectory: false));
+
+            // (3) Same auto-retry -> manual-retry chain, EXCEPT local file is mutated right before manual retry -> SHA-256 MUST still catch & block it!
+            var initialAutoMut = new FailedTransferItem(
+                new TransferJob("/chained_mut.txt", fChainedMut, idChainedMut.Size, IsUpload: true, ExpectedSourceIdentity: idChainedMut, RetryOrigin: TransferRetryOrigin.UnattendedAutoRetry),
+                "Transient disconnect", DateTime.Now, siteKey, conn.Host, conn.Port, conn.User, engine.ActiveSessionId,
+                FailureKind: TransferFailureKind.TransientRetryable, SourceIdentity: idChainedMut, SourceProofState: UploadSourceProofState.FullHashProven);
+            var autoMutRes = await engine.RetryFailedItemsAsync(
+                new[] { initialAutoMut }, maxConcurrency: 1, skipSameSize: false,
+                overwritePolicy: new UploadOverwritePolicy(alwaysOverwrite: true),
+                log: _ => { }, onProgress: (_, _, _, _, _) => { }, ct: cts.Token,
+                localBaseRootDir: srcDir, remoteBaseForManifest: "/", enableAutoTurbo: false,
+                retryOrigin: TransferRetryOrigin.UnattendedAutoRetry);
+            Assert.Equal(1, autoMutRes.Failed);
+
+            // Mutate file in-place to same size & timestamps right before ManualUserRetry!
+            var mutMt = File.GetLastWriteTimeUtc(fChainedMut);
+            var mutCt = File.GetCreationTimeUtc(fChainedMut);
+            File.WriteAllText(fChainedMut, "CHAINED_MUT_MODIFIED_2630_BBB");
+            File.SetLastWriteTimeUtc(fChainedMut, mutMt);
+            File.SetCreationTimeUtc(fChainedMut, mutCt);
+
+            var manualMutRes = await engine.RetryFailedItemsAsync(
+                autoMutRes.Failures, maxConcurrency: 1, skipSameSize: false,
+                overwritePolicy: new UploadOverwritePolicy(alwaysOverwrite: true),
+                log: _ => { }, onProgress: (_, _, _, _, _) => { }, ct: cts.Token,
+                localBaseRootDir: srcDir, remoteBaseForManifest: "/", enableAutoTurbo: false,
+                retryOrigin: TransferRetryOrigin.ManualUserRetry);
+
+            Assert.Equal(0, manualMutRes.Completed);
+            Assert.Equal(1, manualMutRes.Failed);
+            Assert.Equal(TransferFailureKind.NonRetryableSafetyStop, manualMutRes.Failures[0].FailureKind);
+            Assert.False(File.Exists(Path.Combine(srvRoot, "chained_mut.txt")));
+
+            await engine.DisconnectAsync();
+        }
+        finally
+        {
+            cts.Cancel();
+            try { listener.Stop(); } catch { }
+            try { await Task.WhenAny(loop, Task.Delay(300)); } catch { }
+        }
+    }
+
+    // =========================================================================
+    // v2.6.30 P2-02: Post-connect auth & security rejections (FTP 530 on probe,
+    // WebDAV 401 on PROPFIND, S3 401/ExpiredToken on HEAD/List, TLS cert / SSH
+    // host key rejection in probes & fast-temp fallback) propagate cleanly to
+    // FatalAuthFailed / FatalSecurityRejected without misclassifying per-file
+    // 403/550 or normal transient 421/450/timeout errors!
+    // =========================================================================
+    [Fact]
+    public async Task V2630_P2_02_MidSessionAuthAndSecurityRejections_PropagateThroughProbesClientsOnDemandAndFastTempFallback_WithoutBreakingNormalTransientRecovery()
+    {
+        using var jScope = new IsolatedJournalScope(_tempRoot);
+
+        // (A) FTP: Connect PASS succeeds (230), then recovery probe MLST returns 530 -> FatalAuthFailed == true & suppresses background recovery!
+        string srvFtp = Path.Combine(_tempRoot, "v2630_p202_ftp");
+        Directory.CreateDirectory(srvFtp);
+        int ftp530ProbeActive = 1;
+        var (lFtp, portFtp, loopFtp, ctsFtp, _) = StartLoopbackFtpServer(
+            srvFtp,
+            commandDelayMs: 0,
+            faultInjectHook: (cmd, _) =>
+            {
+                if (Volatile.Read(ref ftp530ProbeActive) != 0 && cmd is "MLST" or "SIZE" or "MLSD" or "LIST")
+                    return "530 Session authentication expired";
+                return null;
+            });
+
+        try
+        {
+            var ftpConn = new FtpConnectionInfo("127.0.0.1", portFtp, "u", "p", EncryptionOption.PlainFtp);
+            var ftpEntry = new UploadJournalEntry
+            {
+                Id = "v2630-ftp-probe-530",
+                ResourceKey = FtpTransferEngine.BuildResourceKey(ftpConn),
+                SiteKey = FtpTransferEngine.BuildSiteKey(ftpConn),
+                Host = ftpConn.Host, Port = ftpConn.Port, User = ftpConn.User,
+                RemotePath = "/probe530.txt", OldRemotePath = "/._ftpdx_probe530.ftpdxold",
+                OriginalSize = 10, ExpectedNewSize = 10,
+                State = UploadJournalState.OldStagedConfirmed,
+                LocalBackupRequirement = LocalBackupRequirement.NotRequired,
+                OwnerInstanceId = "dead-ftp530", OwnerProcessId = 999999, OwnerProcessStartUtcTicks = 1
+            };
+            UploadRecoveryJournal.RegisterNewStrict(ftpEntry);
+            UploadRecoveryJournal.ReleaseClaimStrict(ftpEntry.Id);
+
+            // Direct recovery sees 530 during MLST probe (PASS succeeded!) -> FatalAuthFailed == true!
+            var ftpProbeRec = await FtpTransferEngine.RecoverPendingJournalEntriesAsync(
+                ftpConn, profile: null, lockedEnc: FtpEncryptionMode.None, activeSessionId: "sess-ftp-probe530",
+                log: _ => { }, ct: ctsFtp.Token,
+                options: new AutoRecovery2Options(Mode: AutoRecoveryMode.Standard, TotalRecoveryTimeoutMs: 5000));
+            Assert.True(ftpProbeRec.FatalAuthFailed);
+            Assert.False(ftpProbeRec.FatalSecurityRejected);
+
+            // ConnectAsync also triggers HandleSessionFatalAuthOrSecurityStopAsync!
+            await using var ftpEngine = new FtpTransferEngine { AutoRecoveryMode = AutoRecoveryMode.Standard };
+            await ftpEngine.ConnectAsync(ftpConn, _ => { }, ctsFtp.Token);
+            Assert.True(ftpEngine.IsBackgroundRecoverySuppressedByFatalError);
+            await ftpEngine.DisconnectAsync();
+            UploadRecoveryJournal.RemoveStrict(ftpEntry.Id);
+        }
+        finally
+        {
+            ctsFtp.Cancel();
+            try { lFtp.Stop(); } catch { }
+            try { await Task.WhenAny(loopFtp, Task.Delay(300)); } catch { }
+        }
+
+        // (B) WebDAV: Connect PROPFIND "/" succeeds (207), then existence probe returns 401 -> RemoteAuthenticationException & FatalAuthFailed == true!
+        //     Contrast: per-file 403 Forbidden does NOT trigger FatalAuthFailed!
+        int davProbeStatus = 401;
+        var davListener = new TcpListener(IPAddress.Loopback, 0);
+        davListener.Start();
+        int davPort = ((IPEndPoint)davListener.LocalEndpoint).Port;
+        using var davCts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var davLoop = Task.Run(async () =>
+        {
+            try
+            {
+                while (!davCts.IsCancellationRequested)
+                {
+                    var cli = await davListener.AcceptTcpClientAsync(davCts.Token);
+                    _ = Task.Run(async () =>
+                    {
+                        try
+                        {
+                            using (cli)
+                            using (var ns = cli.GetStream())
+                            using (var reader = new StreamReader(ns, Encoding.ASCII, false, 4096, leaveOpen: true))
+                            {
+                                string? reqLine = await reader.ReadLineAsync(davCts.Token);
+                                if (string.IsNullOrEmpty(reqLine)) return;
+                                int contentLen = 0;
+                                while (true)
+                                {
+                                    string? hdr = await reader.ReadLineAsync(davCts.Token);
+                                    if (string.IsNullOrEmpty(hdr)) break;
+                                    if (hdr.StartsWith("Content-Length:", StringComparison.OrdinalIgnoreCase))
+                                        int.TryParse(hdr[(hdr.IndexOf(':') + 1)..].Trim(), out contentLen);
+                                }
+                                if (contentLen > 0)
+                                {
+                                    char[] skip = new char[contentLen];
+                                    int rem = contentLen;
+                                    while (rem > 0)
+                                    {
+                                        int r = await reader.ReadAsync(skip, 0, rem);
+                                        if (r <= 0) break;
+                                        rem -= r;
+                                    }
+                                }
+                                string target = reqLine.Split(' ')[1];
+                                byte[] respBytes;
+                                if (target == "/" || target == "/dav/")
+                                {
+                                    string xml = "<?xml version=\"1.0\" encoding=\"utf-8\"?><D:multistatus xmlns:D=\"DAV:\"><D:response><D:href>/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>";
+                                    byte[] body = Encoding.UTF8.GetBytes(xml);
+                                    respBytes = Encoding.ASCII.GetBytes($"HTTP/1.1 207 Multi-Status\r\nContent-Type: application/xml\r\nContent-Length: {body.Length}\r\nConnection: close\r\n\r\n").Concat(body).ToArray();
+                                }
+                                else
+                                {
+                                    int code = Volatile.Read(ref davProbeStatus);
+                                    string reason = code == 401 ? "Unauthorized" : "Forbidden";
+                                    respBytes = Encoding.ASCII.GetBytes($"HTTP/1.1 {code} {reason}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                                }
+                                await ns.WriteAsync(respBytes, davCts.Token);
+                                await ns.FlushAsync(davCts.Token);
+                            }
+                        }
+                        catch { }
+                    }, CancellationToken.None);
+                }
+            }
+            catch { }
+        }, CancellationToken.None);
+
+        try
+        {
+            var davConn = new FtpConnectionInfo("127.0.0.1", davPort, "u", "p", EncryptionOption.WebDavHttp);
+            var davEntry = new UploadJournalEntry
+            {
+                Id = "v2630-dav-401",
+                ResourceKey = FtpTransferEngine.BuildResourceKey(davConn),
+                SiteKey = FtpTransferEngine.BuildSiteKey(davConn),
+                Host = davConn.Host, Port = davConn.Port, User = davConn.User,
+                RemotePath = "/dav_auth.txt", OldRemotePath = "/._ftpdx_dav_auth.ftpdxold",
+                OriginalSize = 10, ExpectedNewSize = 10,
+                State = UploadJournalState.OldStagedConfirmed,
+                LocalBackupRequirement = LocalBackupRequirement.NotRequired,
+                OwnerInstanceId = "dead-dav401", OwnerProcessId = 999999, OwnerProcessStartUtcTicks = 1
+            };
+            UploadRecoveryJournal.RegisterNewStrict(davEntry);
+            UploadRecoveryJournal.ReleaseClaimStrict(davEntry.Id);
+
+            // WebDAV 401 -> FatalAuthFailed == true!
+            Volatile.Write(ref davProbeStatus, 401);
+            var davRec401 = await FtpTransferEngine.RecoverPendingJournalEntriesAsync(
+                davConn, profile: null, lockedEnc: null, activeSessionId: "sess-dav-401",
+                log: _ => { }, ct: davCts.Token,
+                options: new AutoRecovery2Options(Mode: AutoRecoveryMode.Standard, TotalRecoveryTimeoutMs: 5000));
+            Assert.True(davRec401.FatalAuthFailed);
+            Assert.False(davRec401.FatalSecurityRejected);
+
+            // WebDAV per-file 403 Forbidden -> MUST NOT set FatalAuthFailed!
+            Volatile.Write(ref davProbeStatus, 403);
+            var davRec403 = await FtpTransferEngine.RecoverPendingJournalEntriesAsync(
+                davConn, profile: null, lockedEnc: null, activeSessionId: "sess-dav-403",
+                log: _ => { }, ct: davCts.Token,
+                options: new AutoRecovery2Options(Mode: AutoRecoveryMode.Standard, TotalRecoveryTimeoutMs: 4000, MaxReverifyAttempts: 0, ForceIgnoreReverifySchedule: true));
+            Assert.False(davRec403.FatalAuthFailed);
+            Assert.False(davRec403.FatalSecurityRejected);
+            UploadRecoveryJournal.RemoveStrict(davEntry.Id);
+        }
+        finally
+        {
+            davCts.Cancel();
+            try { davListener.Stop(); } catch { }
+            try { await Task.WhenAny(davLoop, Task.Delay(300)); } catch { }
+        }
+
+        // (C) Amazon S3: Connect ListObjectsV2 succeeds (200), then HEAD returns 401 (or 403 ExpiredToken header) -> FatalAuthFailed == true!
+        //     Contrast: per-file 403 AccessDenied does NOT trigger FatalAuthFailed!
+        int s3HeadMode = 1; // 1 = 401 Unauthorized, 2 = 403 x-amz-err-code: ExpiredToken, 3 = 403 AccessDenied
+        var s3Listener = new TcpListener(IPAddress.Loopback, 0);
+        s3Listener.Start();
+        int s3Port = ((IPEndPoint)s3Listener.LocalEndpoint).Port;
+        using var s3Cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var s3Loop = Task.Run(async () =>
+        {
+            try
+            {
+                while (!s3Cts.IsCancellationRequested)
+                {
+                    var cli = await s3Listener.AcceptTcpClientAsync(s3Cts.Token);
+                    _ = Task.Run(async () =>
+                    {
+                        try
+                        {
+                            using (cli)
+                            using (var ns = cli.GetStream())
+                            using (var reader = new StreamReader(ns, Encoding.ASCII, false, 4096, leaveOpen: true))
+                            {
+                                string? reqLine = await reader.ReadLineAsync(s3Cts.Token);
+                                if (string.IsNullOrEmpty(reqLine)) return;
+                                while (!string.IsNullOrEmpty(await reader.ReadLineAsync(s3Cts.Token))) { }
+                                string[] parts = reqLine.Split(' ');
+                                string method = parts[0];
+                                byte[] respBytes;
+                                if (method == "GET")
+                                {
+                                    string xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Name>testbkt</Name><KeyCount>0</KeyCount><IsTruncated>false</IsTruncated></ListBucketResult>";
+                                    byte[] body = Encoding.UTF8.GetBytes(xml);
+                                    respBytes = Encoding.ASCII.GetBytes($"HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {body.Length}\r\nConnection: close\r\n\r\n").Concat(body).ToArray();
+                                }
+                                else
+                                {
+                                    int m = Volatile.Read(ref s3HeadMode);
+                                    if (m == 1)
+                                        respBytes = Encoding.ASCII.GetBytes("HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                                    else if (m == 2)
+                                        respBytes = Encoding.ASCII.GetBytes("HTTP/1.1 403 Forbidden\r\nx-amz-err-code: ExpiredToken\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                                    else
+                                        respBytes = Encoding.ASCII.GetBytes("HTTP/1.1 403 Forbidden\r\nx-amz-err-code: AccessDenied\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                                }
+                                await ns.WriteAsync(respBytes, s3Cts.Token);
+                                await ns.FlushAsync(s3Cts.Token);
+                            }
+                        }
+                        catch { }
+                    }, CancellationToken.None);
+                }
+            }
+            catch { }
+        }, CancellationToken.None);
+
+        try
+        {
+            var s3Conn = new FtpConnectionInfo("127.0.0.1", s3Port, "ak", "sk", EncryptionOption.AmazonS3, S3Region: "us-east-1", S3Bucket: "testbkt", S3ForcePathStyle: true, S3UseHttp: true);
+            var s3Entry = new UploadJournalEntry
+            {
+                Id = "v2630-s3-auth",
+                ResourceKey = FtpTransferEngine.BuildResourceKey(s3Conn),
+                SiteKey = FtpTransferEngine.BuildSiteKey(s3Conn),
+                Host = s3Conn.Host, Port = s3Conn.Port, User = s3Conn.User,
+                RemotePath = "/testbkt/s3_auth.txt", OldRemotePath = "/testbkt/._ftpdx_s3_auth.ftpdxold",
+                OriginalSize = 10, ExpectedNewSize = 10,
+                State = UploadJournalState.OldStagedConfirmed,
+                LocalBackupRequirement = LocalBackupRequirement.NotRequired,
+                OwnerInstanceId = "dead-s3auth", OwnerProcessId = 999999, OwnerProcessStartUtcTicks = 1
+            };
+            UploadRecoveryJournal.RegisterNewStrict(s3Entry);
+            UploadRecoveryJournal.ReleaseClaimStrict(s3Entry.Id);
+
+            // S3 HEAD 401 -> FatalAuthFailed == true!
+            Volatile.Write(ref s3HeadMode, 1);
+            var s3Rec401 = await FtpTransferEngine.RecoverPendingJournalEntriesAsync(
+                s3Conn, profile: null, lockedEnc: null, activeSessionId: "sess-s3-401",
+                log: _ => { }, ct: s3Cts.Token,
+                options: new AutoRecovery2Options(Mode: AutoRecoveryMode.Standard, TotalRecoveryTimeoutMs: 5000));
+            Assert.True(s3Rec401.FatalAuthFailed);
+
+            // S3 HEAD 403 ExpiredToken -> FatalAuthFailed == true!
+            Volatile.Write(ref s3HeadMode, 2);
+            var s3RecExp = await FtpTransferEngine.RecoverPendingJournalEntriesAsync(
+                s3Conn, profile: null, lockedEnc: null, activeSessionId: "sess-s3-exp",
+                log: _ => { }, ct: s3Cts.Token,
+                options: new AutoRecovery2Options(Mode: AutoRecoveryMode.Standard, TotalRecoveryTimeoutMs: 5000, ForceIgnoreReverifySchedule: true));
+            Assert.True(s3RecExp.FatalAuthFailed);
+
+            // S3 HEAD 403 AccessDenied -> per-file rejection, MUST NOT set FatalAuthFailed!
+            Volatile.Write(ref s3HeadMode, 3);
+            var s3RecDenied = await FtpTransferEngine.RecoverPendingJournalEntriesAsync(
+                s3Conn, profile: null, lockedEnc: null, activeSessionId: "sess-s3-403",
+                log: _ => { }, ct: s3Cts.Token,
+                options: new AutoRecovery2Options(Mode: AutoRecoveryMode.Standard, TotalRecoveryTimeoutMs: 4000, MaxReverifyAttempts: 0, ForceIgnoreReverifySchedule: true));
+            Assert.False(s3RecDenied.FatalAuthFailed);
+            Assert.False(s3RecDenied.FatalSecurityRejected);
+            UploadRecoveryJournal.RemoveStrict(s3Entry.Id);
+        }
+        finally
+        {
+            s3Cts.Cancel();
+            try { s3Listener.Stop(); } catch { }
+            try { await Task.WhenAny(s3Loop, Task.Delay(300)); } catch { }
+        }
+
+        // (D) Certificate / SSH Host Key rejection inside RecoverSinglePendingUploadCoreV2Async probes MUST rethrow (not Unknown),
+        //     Fast-Temp upload guard MUST rethrow auth/security rejection even when BytesRead == 0,
+        //     and normal transient 421 / TimeoutException STILL recovers via normal timed reverify!
+        var probeEntry = new UploadJournalEntry
+        {
+            Id = "v2630-probe-sec",
+            ResourceKey = "127.0.0.1:21:u", SiteKey = "127.0.0.1|21|u|1",
+            Host = "127.0.0.1", Port = 21, User = "u",
+            RemotePath = "/sec_probe.txt", TempRemotePath = "/._ftpdx_sec_probe.ftpdxtmp",
+            OriginalSize = -1, ExpectedNewSize = 10,
+            State = UploadJournalState.TempPendingCleanup,
+            LocalBackupRequirement = LocalBackupRequirement.NotRequired,
+            OwnerInstanceId = "dead-sec", OwnerProcessId = 999999, OwnerProcessStartUtcTicks = 1
+        };
+        UploadRecoveryJournal.RegisterNewStrict(probeEntry);
+        UploadRecoveryJournal.ReleaseClaimStrict(probeEntry.Id);
+
+        await Assert.ThrowsAsync<AuthenticationException>(() =>
+            FtpTransferEngine.RecoverSinglePendingUploadCoreV2Async(
+                probeEntry,
+                new AutoRecoveryRemoteOps
+                {
+                    CheckExistsThreeStateAsync = (_, _, _) => throw new AuthenticationException("The remote certificate is invalid"),
+                    GetVerifiedRemoteSizeAsync = (_, _) => Task.FromResult(-1L),
+                    DeleteFileAsync = (_, _) => Task.CompletedTask,
+                    RenameAsync = (_, _, _) => Task.CompletedTask,
+                    EnsureRemoteFileDeletedStrictAsync = (_, _, _, _) => Task.CompletedTask
+                },
+                _ => { }, CancellationToken.None, new AutoRecovery2Options(Mode: AutoRecoveryMode.Standard, MaxReverifyAttempts: 2)));
+
+        await Assert.ThrowsAsync<IOException>(() =>
+            FtpTransferEngine.RecoverSinglePendingUploadCoreV2Async(
+                probeEntry,
+                new AutoRecoveryRemoteOps
+                {
+                    CheckExistsThreeStateAsync = (_, _, _) => throw new IOException("SSH host key fingerprint mismatch"),
+                    GetVerifiedRemoteSizeAsync = (_, _) => Task.FromResult(-1L),
+                    DeleteFileAsync = (_, _) => Task.CompletedTask,
+                    RenameAsync = (_, _, _) => Task.CompletedTask,
+                    EnsureRemoteFileDeletedStrictAsync = (_, _, _, _) => Task.CompletedTask
+                },
+                _ => { }, CancellationToken.None, new AutoRecovery2Options(Mode: AutoRecoveryMode.Standard, MaxReverifyAttempts: 2)));
+
+        // Contrast: normal transient 421 / timeout during probe does NOT throw and auto-recovers on retry!
+        int transientProbeCalls = 0;
+        bool recoveredAfterTransient = await FtpTransferEngine.RecoverSinglePendingUploadCoreV2Async(
+            probeEntry,
+            new AutoRecoveryRemoteOps
+            {
+                CheckExistsThreeStateAsync = (_, _, _) =>
+                {
+                    if (Interlocked.Increment(ref transientProbeCalls) == 1)
+                        throw new IOException("421 Service not available, temporary busy");
+                    return Task.FromResult(RemoteFileExistence.NotFound);
+                },
+                GetVerifiedRemoteSizeAsync = (_, _) => Task.FromResult(-1L),
+                DeleteFileAsync = (_, _) => Task.CompletedTask,
+                RenameAsync = (_, _, _) => Task.CompletedTask,
+                EnsureRemoteFileDeletedStrictAsync = (_, _, _, _) => Task.CompletedTask
+            },
+            _ => { }, CancellationToken.None, new AutoRecovery2Options(Mode: AutoRecoveryMode.Standard, MaxReverifyAttempts: 2, BaseReverifyDelayMs: 20, MaxReverifyDelayMs: 50));
+        Assert.True(recoveredAfterTransient);
+
+        // Fast-Temp upload guard: auth/security exception BEFORE any bytes read (BytesRead == 0) MUST rethrow with 0 fallback calls!
+        var batchOptAuth = new UploadBatchOptimizationContext();
+        batchOptAuth.MarkDirectoryEnsured("/auth_dir", createdByBatch: false);
+        var cliAuthThrow = new FakeFastTempUploadClient(
+            fastUpload: (_, _, _) => throw new RemoteAuthenticationException("530 Session expired before STOR"),
+            fallbackUpload: (_, _, _) => Task.FromResult(FtpStatus.Success));
+
+        await Assert.ThrowsAsync<RemoteAuthenticationException>(() =>
+            FtpTransferEngine.UploadTempWithFastPathGuardCoreAsync(
+                cliAuthThrow, "C:/src/x.txt", "/auth_dir/._ftpdx_0123456789abcdef0123456789abcdef.ftpdxtmp",
+                "/auth_dir", progress: null, uploadBatchOptCtx: batchOptAuth, autoCommand2Ctx: null, CancellationToken.None));
+        Assert.Equal(1, cliAuthThrow.FastUploadCalls);
+        Assert.Equal(0, cliAuthThrow.FallbackUploadCalls);
+
+        // Verify IsSessionFatalAuthOrSecurityException strict classification (true for auth/cert/host-key, false for 403/550/421/timeout!)
+        Assert.True(FtpTransferEngine.IsSessionFatalAuthOrSecurityException(new RemoteAuthenticationException("401")));
+        Assert.True(FtpTransferEngine.IsSessionFatalAuthOrSecurityException(new AuthenticationException("cert invalid")));
+        Assert.True(FtpTransferEngine.IsSessionFatalAuthOrSecurityException(new IOException("SSH host key rejected")));
+        Assert.False(FtpTransferEngine.IsSessionFatalAuthOrSecurityException(new RemoteProtocolRejectionException("403", "AccessDenied")));
+        Assert.False(FtpTransferEngine.IsSessionFatalAuthOrSecurityException(new RemoteProtocolRejectionException("550", "Permission denied")));
+        Assert.False(FtpTransferEngine.IsSessionFatalAuthOrSecurityException(new IOException("421 Too many connections")));
+        Assert.False(FtpTransferEngine.IsSessionFatalAuthOrSecurityException(new TimeoutException("Read timeout")));
     }
 }

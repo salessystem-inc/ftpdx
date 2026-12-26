@@ -390,6 +390,7 @@ internal interface IRemoteStorageClient : IAsyncDisposable
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch (Exception ex)
         {
+            if (FtpTransferEngine.IsSessionFatalAuthOrSecurityException(ex)) throw;
             return (-1L, FtpTransferEngine.ClassifyMetadataProbeException(ex));
         }
     }
@@ -407,6 +408,7 @@ internal interface IRemoteStorageClient : IAsyncDisposable
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch (Exception ex)
         {
+            if (FtpTransferEngine.IsSessionFatalAuthOrSecurityException(ex)) throw;
             return (DateTime.MinValue, FtpTransferEngine.ClassifyMetadataProbeException(ex));
         }
     }
@@ -422,6 +424,7 @@ internal interface IRemoteStorageClient : IAsyncDisposable
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch (Exception ex)
         {
+            if (FtpTransferEngine.IsSessionFatalAuthOrSecurityException(ex)) throw;
             return (null, FtpTransferEngine.ClassifyMetadataProbeException(ex));
         }
     }
@@ -2686,6 +2689,15 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
         Func<string, CancellationToken, Task<FtpReply>> executeAsync,
         CancellationToken ct)
     {
+        static void ThrowIfFtp530AuthReply(FtpReply reply)
+        {
+            if (string.Equals((reply.Code ?? "").Trim(), "530", StringComparison.Ordinal) &&
+                !FtpTransferEngine.IsTlsPolicyOnly530Message(reply.Message))
+            {
+                throw new RemoteAuthenticationException($"FTP 認証エラー (530): {reply.Message}");
+            }
+        }
+
         if (currentSupport == FtpRemoteSha256Support.Unsupported)
         {
             return (null, RemoteMetadataProbeStatus.Unsupported, FtpRemoteSha256Support.Unsupported);
@@ -2696,6 +2708,7 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
             try
             {
                 var r = await executeAsync($"HASH {exactPath}", ct);
+                ThrowIfFtp530AuthReply(r);
                 if (TryParseFtpSha256Reply(r.Code, r.Message, r.InfoMessages, out string hex, requireExplicitSha256AlgorithmTag: true))
                 {
                     return (hex, RemoteMetadataProbeStatus.Succeeded, FtpRemoteSha256Support.RfcHashSha256);
@@ -2705,6 +2718,7 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
             catch (Exception ex)
             {
+                if (FtpTransferEngine.IsSessionFatalAuthOrSecurityException(ex)) throw;
                 return (null, FtpTransferEngine.ClassifyMetadataProbeException(ex), FtpRemoteSha256Support.RfcHashSha256);
             }
         }
@@ -2714,6 +2728,7 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
             try
             {
                 var r = await executeAsync($"XSHA256 {exactPath}", ct);
+                ThrowIfFtp530AuthReply(r);
                 if (TryParseFtpSha256Reply(r.Code, r.Message, r.InfoMessages, out string hex, requireExplicitSha256AlgorithmTag: false))
                 {
                     return (hex, RemoteMetadataProbeStatus.Succeeded, FtpRemoteSha256Support.XSha256);
@@ -2723,6 +2738,7 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
             catch (Exception ex)
             {
+                if (FtpTransferEngine.IsSessionFatalAuthOrSecurityException(ex)) throw;
                 return (null, FtpTransferEngine.ClassifyMetadataProbeException(ex), FtpRemoteSha256Support.XSha256);
             }
         }
@@ -2732,9 +2748,11 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
         try
         {
             var optsReply = await executeAsync("OPTS HASH SHA-256", ct);
+            ThrowIfFtp530AuthReply(optsReply);
             if (optsReply.Success)
             {
                 var hashReply = await executeAsync($"HASH {exactPath}", ct);
+                ThrowIfFtp530AuthReply(hashReply);
                 if (TryParseFtpSha256Reply(hashReply.Code, hashReply.Message, hashReply.InfoMessages, out string hex, requireExplicitSha256AlgorithmTag: true))
                 {
                     return (hex, RemoteMetadataProbeStatus.Succeeded, FtpRemoteSha256Support.RfcHashSha256);
@@ -2749,6 +2767,7 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
                 if (optsStatus == RemoteMetadataProbeStatus.Unsupported)
                 {
                     var directHash = await executeAsync($"HASH {exactPath}", ct);
+                    ThrowIfFtp530AuthReply(directHash);
                     if (TryParseFtpSha256Reply(directHash.Code, directHash.Message, directHash.InfoMessages, out string hex, requireExplicitSha256AlgorithmTag: true))
                     {
                         return (hex, RemoteMetadataProbeStatus.Succeeded, FtpRemoteSha256Support.RfcHashSha256);
@@ -2766,6 +2785,7 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch (Exception ex)
         {
+            if (FtpTransferEngine.IsSessionFatalAuthOrSecurityException(ex)) throw;
             rfcStatus = FtpTransferEngine.ClassifyMetadataProbeException(ex);
         }
 
@@ -2773,6 +2793,7 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
         try
         {
             var xReply = await executeAsync($"XSHA256 {exactPath}", ct);
+            ThrowIfFtp530AuthReply(xReply);
             if (TryParseFtpSha256Reply(xReply.Code, xReply.Message, xReply.InfoMessages, out string hex, requireExplicitSha256AlgorithmTag: false))
             {
                 return (hex, RemoteMetadataProbeStatus.Succeeded, FtpRemoteSha256Support.XSha256);
@@ -2784,6 +2805,7 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch (Exception ex)
         {
+            if (FtpTransferEngine.IsSessionFatalAuthOrSecurityException(ex)) throw;
             xshaStatus = FtpTransferEngine.ClassifyMetadataProbeException(ex);
         }
 
@@ -4371,6 +4393,10 @@ internal sealed class SftpRemoteStorageClient : IRemoteStorageClient
         {
             throw;
         }
+        catch (Exception ex) when (FtpTransferEngine.IsSessionFatalAuthOrSecurityException(ex))
+        {
+            throw;
+        }
         catch
         {
             return RemoteFileExistence.Unknown;
@@ -4422,6 +4448,10 @@ internal sealed class SftpRemoteStorageClient : IRemoteStorageClient
             return RemoteDirectoryExistence.NotFound;
         }
         catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex) when (FtpTransferEngine.IsSessionFatalAuthOrSecurityException(ex))
         {
             throw;
         }
@@ -5994,6 +6024,7 @@ internal sealed class WebDavRemoteStorageClient : IRemoteStorageClient
                 FromSingleAtomicCommand: true);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch (Exception ex) when (FtpTransferEngine.IsSessionFatalAuthOrSecurityException(ex)) { throw; }
         catch
         {
             if (sw != null) { sw.Stop(); EmitNonFtpProbeObservation("PROPFIND", 500, sw.Elapsed, isSyntheticCode: true); }
@@ -6009,6 +6040,7 @@ internal sealed class WebDavRemoteStorageClient : IRemoteStorageClient
             return ClassifySinglePropfindFileExistence(item);
         }
         catch (OperationCanceledException) { throw; }
+        catch (Exception ex) when (FtpTransferEngine.IsSessionFatalAuthOrSecurityException(ex)) { throw; }
         catch { return RemoteFileExistence.Unknown; }
     }
 
@@ -6022,6 +6054,7 @@ internal sealed class WebDavRemoteStorageClient : IRemoteStorageClient
             return ClassifySinglePropfindDirectoryExistence(item);
         }
         catch (OperationCanceledException) { throw; }
+        catch (Exception ex) when (FtpTransferEngine.IsSessionFatalAuthOrSecurityException(ex)) { throw; }
         catch { return RemoteDirectoryExistence.Unknown; }
     }
 
@@ -6656,8 +6689,20 @@ internal sealed class S3RemoteStorageClient : IRemoteStorageClient
                 : $"{(int)resp.StatusCode} {resp.ReasonPhrase}")
             : $"{(int)resp.StatusCode} {s3Code}: {s3Msg}";
 
+        if (string.IsNullOrEmpty(s3Code) &&
+            resp.Headers.TryGetValues("x-amz-err-code", out var hdrCodes))
+        {
+            string? hdrCode = hdrCodes.FirstOrDefault()?.Trim();
+            if (!string.IsNullOrEmpty(hdrCode))
+            {
+                s3Code = hdrCode;
+                detail = $"{(int)resp.StatusCode} {s3Code}";
+            }
+        }
+
         if (resp.StatusCode == HttpStatusCode.Unauthorized ||
-            s3Code is "InvalidAccessKeyId" or "SignatureDoesNotMatch" or "ExpiredToken" or "InvalidToken")
+            s3Code is "InvalidAccessKeyId" or "SignatureDoesNotMatch" or "ExpiredToken" or "InvalidToken"
+                or "InvalidClientTokenId" or "TokenRefreshRequired" or "InvalidSecurity")
         {
             throw new RemoteAuthenticationException($"Amazon S3 認証エラー ({detail}): {context}");
         }
@@ -7294,6 +7339,7 @@ internal sealed class S3RemoteStorageClient : IRemoteStorageClient
             if (sw != null) { sw.Stop(); EmitNonFtpProbeObservation("S3_HEAD", headExists ? 200 : 404, sw.Elapsed); }
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch (Exception ex) when (FtpTransferEngine.IsSessionFatalAuthOrSecurityException(ex)) { throw; }
         catch
         {
             if (sw != null) { sw.Stop(); EmitNonFtpProbeObservation("S3_HEAD", 500, sw.Elapsed, isSyntheticCode: true); }
@@ -7324,6 +7370,7 @@ internal sealed class S3RemoteStorageClient : IRemoteStorageClient
             return new RemoteFileMetadataProbe(RemoteFileExistence.NotFound, -1L, RemoteMetadataProbeStatus.Unknown, DateTime.MinValue, RemoteMetadataProbeStatus.Unknown, FromSingleAtomicCommand: false);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch (Exception ex) when (FtpTransferEngine.IsSessionFatalAuthOrSecurityException(ex)) { throw; }
         catch
         {
             if (listSw != null) { listSw.Stop(); EmitNonFtpProbeObservation("S3_LIST_PREFIX", 500, listSw.Elapsed, isSyntheticCode: true); }
@@ -7349,6 +7396,7 @@ internal sealed class S3RemoteStorageClient : IRemoteStorageClient
             return RemoteFileExistence.NotFound;
         }
         catch (OperationCanceledException) { throw; }
+        catch (Exception ex) when (FtpTransferEngine.IsSessionFatalAuthOrSecurityException(ex)) { throw; }
         catch { return RemoteFileExistence.Unknown; }
     }
 
@@ -7365,6 +7413,7 @@ internal sealed class S3RemoteStorageClient : IRemoteStorageClient
                 using var headBucket = await SendSignedAsync(HttpMethod.Head, bucket, "", null, S3SigV4Signer.EmptyPayloadSha256, null, null, HttpCompletionOption.ResponseHeadersRead, ct);
                 if (headBucket.StatusCode == HttpStatusCode.NotFound) return RemoteDirectoryExistence.NotFound;
                 if (headBucket.IsSuccessStatusCode) return RemoteDirectoryExistence.DirectoryExists;
+                if (headBucket.StatusCode == HttpStatusCode.Unauthorized) await ThrowIfS3ErrorAsync(headBucket, bucket, ct);
                 return RemoteDirectoryExistence.Unknown;
             }
 
@@ -7377,6 +7426,7 @@ internal sealed class S3RemoteStorageClient : IRemoteStorageClient
             return RemoteDirectoryExistence.NotFound;
         }
         catch (OperationCanceledException) { throw; }
+        catch (Exception ex) when (FtpTransferEngine.IsSessionFatalAuthOrSecurityException(ex)) { throw; }
         catch { return RemoteDirectoryExistence.Unknown; }
     }
 
