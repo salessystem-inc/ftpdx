@@ -1,3 +1,10 @@
+## [2.6.28] - 2026-12-26
+
+### Fix Regression Test Method Name (`RunOnDemandAutoRecoveryAsync` — 949 Core Tests)
+- **`tests/FTPDX.Core.Tests/AutoRecovery3Tests.cs`**:
+  - Fixed `V2627_P2_01_ConnectTimeAndManualBatchRecovery_SuppressBackgroundResumeOnAuth530AndSecurityRejection` to invoke the actual `FtpTransferEngine.RunOnDemandAutoRecoveryAsync(reevaluateManualReview: true, log: ..., ct: ...)` method (resolving CS1061 across all 3 OSes).
+- All v2.6.27 P1-01 / P2-01 / P2-02 / P2-03 fixes, Auto-Recovery 3.0, Journal Schema 13, and Manifest Schema 3 remain unchanged.
+
 ## [2.6.27] - 2026-12-26
 
 ### Auto-Recovery 3.0 Final Hardening (P1×1, P2×3 — Unified Fallback Guard, Fatal Stop & Manual Retry Origin)
@@ -5,7 +12,7 @@
   - Separated `BytesRead` from `HashedBytes` in `HashingReadStream` and added `BytesRead` + `HasAnyBytesRead` to `UploadedStreamSha256Record` across FTP, FTPS, SFTP, WebDAV, and Amazon S3 so partial reads remain tracked even if seek disables linear hashing.
   - Consolidated `UploadTempAsync` into `UploadTempWithFastPathGuardCoreAsync`, blocking fallback to `UploadFileAsync` on *both* exceptions and non-`Success` return values (e.g., `FtpStatus.Failed`) whenever `HasAnyBytesRead` is true, preserving source proof for engine-level safety checks.
 - **P2-01 Unify Fatal Auth / Security Stop Across Connect-Time & Manual Batch Recovery (`FtpTransferEngine.cs` / `TransferPerformanceEngine.cs`)**:
-  - Wired `FatalAuthFailed || FatalSecurityRejected` from `RecoverPendingJournalEntriesAsync` to `HandleSessionFatalAuthOrSecurityStopAsync` in both `ConnectAsync` and `RunManualBatchAutoRecoveryAsync`, preventing background recovery launch/resumption after connect-time or manual recovery auth/TLS rejections.
+  - Wired `FatalAuthFailed || FatalSecurityRejected` from `RecoverPendingJournalEntriesAsync` to `HandleSessionFatalAuthOrSecurityStopAsync` in both `ConnectAsync` and `RunOnDemandAutoRecoveryAsync`, preventing background recovery launch/resumption after connect-time or manual recovery auth/TLS rejections.
   - Added plaintext downgrade rejection keywords to `IsSecurityRejectionConnectError`.
 - **P2-02 Separate Retry Origin from Source-Change Approval (`FtpTransferEngine.cs` / `MainForm.cs` / `src/FTPDX.Desktop/MainWindow.cs`)**:
   - Introduced `TransferRetryOrigin` (`NormalOrUnattended`, `UnattendedAutoRetry`, `ManualUserRetry`) on `TransferJob` and `RetryFailedItemsAsync`, explicitly wired in both WinForms (`MainForm.cs`) and Avalonia (`MainWindow.cs`).

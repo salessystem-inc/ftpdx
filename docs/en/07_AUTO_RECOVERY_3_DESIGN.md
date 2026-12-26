@@ -1,4 +1,4 @@
-# FTPDX Auto-Recovery 3.0 Design Specification (v2.6.27)
+# FTPDX Auto-Recovery 3.0 Design Specification (v2.6.28)
 
 ## 1. Core Shift
 Auto-Recovery 3.0 shifts from "stop and hold on any unknown state" to **"prioritize safe automatic resolution and transfer continuation on transient unknowns, reserving hard stops strictly for verified hazards or unresolvable conflicts."**

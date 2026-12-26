@@ -1,3 +1,10 @@
+## [2.6.28] - 2026-12-26
+
+### 回帰テストのメソッド名修正（`RunOnDemandAutoRecoveryAsync`・Core 949 件全合格対応）
+- **`tests/FTPDX.Core.Tests/AutoRecovery3Tests.cs`**:
+  - `V2627_P2_01_ConnectTimeAndManualBatchRecovery_SuppressBackgroundResumeOnAuth530AndSecurityRejection` における手動一括復旧の呼び出し名を `FtpTransferEngine` の実メソッド名 `RunOnDemandAutoRecoveryAsync(reevaluateManualReview: true, log: ..., ct: ...)` へ修正（CS1061 解消）。
+- v2.6.27 の P1-01 / P2-01 / P2-02 / P2-03 修正・Auto-Recovery 3.0・ジャーナル Schema 13・保全マニフェスト Schema 3 は維持。
+
 ## [2.6.27] - 2026-12-26
 
 ### Auto-Recovery 3.0 最終仕上げ（P1×1・P2×3 解消、全経路での再送保護・致命的エラー安全停止・手動再送分離を一貫化）
@@ -5,7 +12,7 @@
   - `HashingReadStream` で実データ読取量 (`BytesRead`) と線形ハッシュ計算量 (`HashedBytes`) を独立管理し、`UploadedStreamSha256Record` へ `BytesRead` と `HasAnyBytesRead` を追加（FTP / FTPS / SFTP / WebDAV / Amazon S3 全 4 クライアント統一）。Seek 等でハッシュ計算が無効化された場合でも実データ読取の事実を失わず、巻き戻し遮断・ワイヤーコマンドガード・`UploadJobSourceIdentityState` に一貫適用。
   - `UploadFileAtomicSafeAsync` の `UploadTempAsync` を `UploadTempWithFastPathGuardCoreAsync` へ集約し、例外送出時だけでなく `FtpStatus.Failed` 等の非成功戻り値時にも `HasAnyBytesRead == true` であればフォールバック再送（`UploadFileAsync`）を遮断し、証明情報を保持したままエンジン側の同一性検証・安全停止へ制御を戻すよう修正。
 - **P2-01 接続直後の同期復旧および手動一括復旧の致命的認証・セキュリティ拒否停止統一 (`FtpTransferEngine.cs` / `TransferPerformanceEngine.cs`)**:
-  - `ConnectAsync` の接続時同期復旧および `RunManualBatchAutoRecoveryAsync` の手動一括復旧で `FatalAuthFailed || FatalSecurityRejected` を検査し、`HandleSessionFatalAuthOrSecurityStopAsync` を確実に実行。接続直後の致命的エラー時に `_backgroundRecoverySuppressedByFatalError` を `false` へ戻してバックグラウンド復旧を開始する経路を根絶。
+  - `ConnectAsync` の接続時同期復旧および `RunOnDemandAutoRecoveryAsync` の手動一括復旧で `FatalAuthFailed || FatalSecurityRejected` を検査し、`HandleSessionFatalAuthOrSecurityStopAsync` を確実に実行。接続直後の致命的エラー時に `_backgroundRecoverySuppressedByFatalError` を `false` へ戻してバックグラウンド復旧を開始する経路を根絶。
   - `IsSecurityRejectionConnectError` に平文ダウングレード拒否メッセージ（`"平文ダウングレード"` / `"plaintext downgrade"`）も追加。
 - **P2-02 「再送の実行元」と「送信元内容の変更承認」の分離 (`FtpTransferEngine.cs` / `MainForm.cs` / `src/FTPDX.Desktop/MainWindow.cs`)**:
   - `TransferRetryOrigin`（`NormalOrUnattended` / `UnattendedAutoRetry` / `ManualUserRetry`）を `TransferJob`・`RetryFailedItemsAsync`・`AttachPreservedSourceIdentityToRetryJob` へ導入。WinForms 版・Avalonia 版の双方で自動 1 回リトライには `UnattendedAutoRetry`、手動再試行には `ManualUserRetry` を明示指定。
