@@ -1117,23 +1117,30 @@ public sealed class WindowsInstallerAndIntegrationTests : IDisposable
             btns.Add(b);
         }
 
-        // (3) Long INI export weak-key checkbox with dynamic MaximumSize wraps vertically instead of clipping horizontally!
-        string longWeakJa = LocalizationManager.T("ini.dlg_export_weak_compat");
+        // (3) Long INI export weak-key checkbox wrapped via production MainForm.ApplyWrappingSizeToCheckableControl!
+        string longWeakCaption = LocalizationManager.T("ini.dlg_export_weak_compat");
         using var chkWeak = new System.Windows.Forms.CheckBox
         {
-            Text = longWeakJa,
-            AutoSize = true,
-            MaximumSize = new System.Drawing.Size(360, 0)
+            Text = longWeakCaption,
+            AutoSize = true
         };
         using var body = new System.Windows.Forms.Panel { Dock = System.Windows.Forms.DockStyle.Fill, AutoScroll = true };
         body.Controls.Add(chkWeak);
         dlg.Controls.Add(body);
         dlg.Controls.Add(wrapFooter);
         dlg.CreateControl();
+        MainForm.ApplyWrappingSizeToCheckableControl(chkWeak, maxWidth: 320, dpi: 96f);
         dlg.PerformLayout();
 
-        Assert.True(chkWeak.Width <= 360, $"Wrapped checkbox width should stay <= 360, got {chkWeak.Width}");
-        Assert.True(chkWeak.Height > 22, $"Long checkbox text should wrap to multiple lines, got height={chkWeak.Height}");
+        Assert.False(chkWeak.AutoSize);
+        Assert.Equal(System.Drawing.ContentAlignment.TopLeft, chkWeak.CheckAlign);
+        Assert.True(chkWeak.Width <= 320, $"Wrapped checkbox width should stay <= 320, got {chkWeak.Width}");
+        Assert.True(chkWeak.Height > 26, $"Long checkbox text should wrap to multiple lines, got height={chkWeak.Height}, text={longWeakCaption}");
+        int narrowHeight = chkWeak.Height;
+
+        // Widening the dialog allows the checkbox height to shrink cleanly back down
+        MainForm.ApplyWrappingSizeToCheckableControl(chkWeak, maxWidth: 960, dpi: 96f);
+        Assert.True(chkWeak.Height < narrowHeight, $"Expected widened height ({chkWeak.Height}) < narrow height ({narrowHeight})");
         foreach (var b in btns)
         {
             Assert.True(b.Width > 0 && b.Height > 0);

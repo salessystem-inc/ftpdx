@@ -1,3 +1,14 @@
+## [2.6.34] - 2026-12-27
+
+### WinForms 長文チェックボックス／ラジオボタンの実複数行折り返し修正（`ApplyWrappingSizeToCheckableControl`・Core 954 件＋Windows 39 件全合格対応）
+- **`MainForm.cs`**:
+  - Windows CI の実 WinForms レイアウト試験で、`CheckBox` / `RadioButton` は `AutoSize = true`＋`MaximumSize` の組み合わせだけでは単一行（高さ 22px）のまま横方向に見切れる WinForms 固有挙動を検出。
+  - `ApplyWrappingSizeToCheckableControl()` を新設し、`TextRenderer.MeasureText(..., TextFormatFlags.WordBreak | TextFormatFlags.TextBoxControl)` で複数行の必要高さを実測し、`AutoSize = false`＋`CheckAlign = TopLeft` / `TextAlign = TopLeft` で確実に折り返し表示するよう修正。
+  - `AttachDialogWrapTracking()` およびアップロード確認（`chkSkipFuture`）・ZIP 展開設定（`chkOverwrite`）・サイト保護設定（`chkReqBk` / `chkSyncDef`）・INI インポート／エクスポート・上書き確認・サーバー退避設定・パーミッション変更の全 `CheckBox` / `RadioButton` へ統一適用。
+- **`tests/FTPDX.Tests/WindowsInstallerAndIntegrationTests.cs`**:
+  - `V2632_WinFormsDialogLayout_ClampsToSmallAndHighDpiWorkingArea_AndWrapsLongCheckboxAndFourButtonsWithoutClipping` を本番 `MainForm.ApplyWrappingSizeToCheckableControl` の実呼び出し（狭幅での複数行折り返し＋広幅時の高さ縮小復帰検証）へ更新。
+- v2.6.32 の Core P2×2 修正・Avalonia / インストーラー改善・Auto-Recovery 3.0・ジャーナル Schema 13・保全マニフェスト Schema 3 は維持。
+
 ## [2.6.33] - 2026-12-27
 
 ### 回帰テストの名前空間インポート修正（`FluentFTP.Exceptions`・Core 954 件＋Windows 39 件全合格対応）

@@ -1,3 +1,14 @@
+## [2.6.34] - 2026-12-27
+
+### Fix WinForms Multi-Line CheckBox & RadioButton Wrapping (`ApplyWrappingSizeToCheckableControl` — 954 Core + 39 Windows Tests)
+- **`MainForm.cs`**:
+  - Real Windows Forms CI layout testing caught that WinForms `CheckBox` / `RadioButton` with `AutoSize = true` + `MaximumSize` still clips at single-line height (22px).
+  - Added `ApplyWrappingSizeToCheckableControl()` using `TextRenderer.MeasureText(..., TextFormatFlags.WordBreak | TextFormatFlags.TextBoxControl)` with `AutoSize = false` and `ContentAlignment.TopLeft` alignment so long captions genuinely wrap to multiple lines and dynamically adjust on resize/DPI change.
+  - Applied uniformly across `AttachDialogWrapTracking()` and all WinForms dialog checkboxes/radios (Upload Confirm, ZIP Extract, Site Protection, INI Import/Export, Overwrite Confirm, Remote Archive, Chmod).
+- **`tests/FTPDX.Tests/WindowsInstallerAndIntegrationTests.cs`**:
+  - Updated `V2632_WinFormsDialogLayout_ClampsToSmallAndHighDpiWorkingArea_AndWrapsLongCheckboxAndFourButtonsWithoutClipping` to exercise `MainForm.ApplyWrappingSizeToCheckableControl` directly (verifying multi-line wrap when narrow and height shrink when widened).
+- All v2.6.32 Core P2×2 fixes, Avalonia/Installer responsive layout improvements, Auto-Recovery 3.0, Journal Schema 13, and Manifest Schema 3 remain unchanged.
+
 ## [2.6.33] - 2026-12-27
 
 ### Fix Missing `FluentFTP.Exceptions` Import in Core Regression Test (954 Core + 39 Windows Tests)

@@ -15,7 +15,7 @@ namespace FTPDX;
 
 public class MainForm : Form
 {
-    private const string AppVersion = "v2.6.33";
+    private const string AppVersion = "v2.6.34";
 
     private readonly FtpTransferEngine _engine = new();
     private CancellationTokenSource? _transferCts;
@@ -567,7 +567,7 @@ public class MainForm : Form
         };
 
     /// <summary>
-    /// v2.6.33 (P2-03): 全 WinForms ポップアップを現在モニターの作業領域・DPI・ウィンドウ枠内へ安全クランプし、
+    /// v2.6.34 (P2-03): 全 WinForms ポップアップを現在モニターの作業領域・DPI・ウィンドウ枠内へ安全クランプし、
     /// 小画面や高 DPI モニターへの移動時にも縮小・再中央配置で画面外見切れを防止する共通ヘルパー。
     /// </summary>
     internal static void ApplyResponsiveDialogBoundsCore(
@@ -634,6 +634,41 @@ public class MainForm : Form
         dlg.DpiChanged += (_, _) => Reclamp();
     }
 
+    /// <summary>
+    /// v2.6.34 (P2-05): WinForms の CheckBox / RadioButton は AutoSize=true + MaximumSize だけでは
+    /// 単一行のまま横方向に見切れるため、TextRenderer.MeasureText (WordBreak) で実折り返し高さを算出し
+    /// AutoSize=false + TopLeft 配置で複数行折り返しを確実に適用する。
+    /// </summary>
+    internal static void ApplyWrappingSizeToCheckableControl(ButtonBase ctrl, int maxWidth, float dpi = 96f)
+    {
+        if (ctrl.IsDisposed) return;
+        float scale = Math.Max(1.0f, dpi / 96.0f);
+        int safeMaxW = Math.Max((int)Math.Ceiling(120 * scale), maxWidth);
+        int glyphAndPadW = (int)Math.Ceiling(28 * scale) + ctrl.Padding.Horizontal;
+        int textMaxW = Math.Max((int)Math.Ceiling(64 * scale), safeMaxW - glyphAndPadW);
+        var measured = TextRenderer.MeasureText(
+            ctrl.Text ?? "",
+            ctrl.Font,
+            new Size(textMaxW, int.MaxValue),
+            TextFormatFlags.WordBreak | TextFormatFlags.TextBoxControl);
+        int minLineH = (int)Math.Ceiling(22 * scale);
+        int targetH = Math.Max(minLineH, measured.Height + (int)Math.Ceiling(6 * scale) + ctrl.Padding.Vertical);
+
+        if (ctrl is CheckBox chk)
+        {
+            chk.CheckAlign = ContentAlignment.TopLeft;
+            chk.TextAlign = ContentAlignment.TopLeft;
+        }
+        else if (ctrl is RadioButton rb)
+        {
+            rb.CheckAlign = ContentAlignment.TopLeft;
+            rb.TextAlign = ContentAlignment.TopLeft;
+        }
+        ctrl.AutoSize = false;
+        ctrl.MaximumSize = new Size(safeMaxW, 0);
+        ctrl.Size = new Size(safeMaxW, targetH);
+    }
+
     private void AttachDialogWrapTracking(Form dlg, Control bodyHost, params Control[] wrapTargets)
     {
         void Sync()
@@ -641,9 +676,18 @@ public class MainForm : Form
             if (dlg.IsDisposed) return;
             int hostW = bodyHost.ClientSize.Width > 0 ? bodyHost.ClientSize.Width : Math.Max(ScaleDpi(240), dlg.ClientSize.Width - dlg.Padding.Horizontal);
             int maxW = Math.Max(ScaleDpi(200), hostW - ScaleDpi(26));
+            float curDpi = dlg.DeviceDpi > 0 ? dlg.DeviceDpi : DeviceDpi;
             foreach (var c in wrapTargets)
             {
-                if (!c.IsDisposed) c.MaximumSize = new Size(maxW, 0);
+                if (c.IsDisposed) continue;
+                if (c is CheckBox or RadioButton)
+                {
+                    ApplyWrappingSizeToCheckableControl((ButtonBase)c, maxW, curDpi);
+                }
+                else
+                {
+                    c.MaximumSize = new Size(maxW, 0);
+                }
             }
         }
         dlg.Shown += (_, _) => Sync();
@@ -5237,7 +5281,7 @@ public class MainForm : Form
         {
             int maxW = Math.Max(ScaleDpi(280), dlg.ClientSize.Width - dlg.Padding.Horizontal - ScaleDpi(6));
             lblHeadline.MaximumSize = new Size(maxW, 0);
-            chkSkipFuture.MaximumSize = new Size(maxW, 0);
+            ApplyWrappingSizeToCheckableControl(chkSkipFuture, maxW, dlg.DeviceDpi > 0 ? dlg.DeviceDpi : DeviceDpi);
         }
         dlg.SizeChanged += (_, _) => SyncConfirmWrapWidths();
         dlg.Shown += (_, _) => SyncConfirmWrapWidths();
@@ -5378,7 +5422,6 @@ public class MainForm : Form
         var chkOverwrite = new CheckBox
         {
             AutoSize = true,
-            Dock = DockStyle.Left,
             Text = T("zip.dlg_overwrite"),
             Checked = false,
             Margin = new Padding(0, ScaleDpi(2), 0, ScaleDpi(6))
@@ -5390,6 +5433,7 @@ public class MainForm : Form
         contentLayout.Controls.Add(lblPreview, 0, 3);
         contentLayout.Controls.Add(lblNote, 0, 4);
         contentLayout.Controls.Add(chkOverwrite, 0, 5);
+        AttachDialogWrapTracking(dlg, contentLayout, lblSrc, lblFolder, lblPreview, lblNote, chkOverwrite);
 
         var btnPanel = CreateDialogButtonPanel(new Padding(0, ScaleDpi(10), 0, ScaleDpi(2)), _theme.BgWindow);
         var btnCancel = CreateDialogButton(T("common.cancel"), padH: 16);
@@ -5495,7 +5539,7 @@ public class MainForm : Form
             Text = T("zip.progress_preparing"),
             Padding = new Padding(0, 0, 0, ScaleDpi(8))
         };
-        // v2.6.33 (P2-06): 長いファイル名を独立した折り返し・選択コピー・スクロール領域へ分離し、
+        // v2.6.34 (P2-06): 長いファイル名を独立した折り返し・選択コピー・スクロール領域へ分離し、
         // プログレスバーとキャンセルボタンを下部に常時固定する。
         var txtProgEntry = new TextBox
         {
@@ -6444,7 +6488,7 @@ public class MainForm : Form
                 planGuard: planGuard,
                 enableAutoTurbo: _chkAutoTurbo.Checked);
 
-            // v2.6.33 (P1-02 / P2-01 / P2-02): ホワイトリスト判定＋ジャーナル整合チェックを通過した一時障害のみ 1 回自動リトライ。
+            // v2.6.34 (P1-02 / P2-01 / P2-02): ホワイトリスト判定＋ジャーナル整合チェックを通過した一時障害のみ 1 回自動リトライ。
             // 待機中・再試行中のキャンセル／例外でも初回転送結果と未解決項目を確実に保持して GUI へ反映する。
             var (autoRetryable, preservedNonRetryable) = FtpTransferEngine.PartitionSafeOneTimeAutoRetryUploadFailures(res, _engine.ActiveResourceKey);
             if (autoRetryable.Count > 0 && !_transferCts.IsCancellationRequested)
@@ -6454,7 +6498,7 @@ public class MainForm : Form
                 try
                 {
                     await Task.Delay(1500, _transferCts.Token);
-                    // v2.6.33 (P1-01): 1.5秒待機完了直後・再実行直前に送信元同一性(サイズ/日時/SHA-256)とジャーナルを再検証
+                    // v2.6.34 (P1-01): 1.5秒待機完了直後・再実行直前に送信元同一性(サイズ/日時/SHA-256)とジャーナルを再検証
                     var (verifiedRetryable, rejectedBeforeRetry) = FtpTransferEngine.ReverifyAutoRetryCandidatesBeforeExecution(autoRetryable, _engine.ActiveResourceKey);
                     if (rejectedBeforeRetry.Count > 0)
                     {
@@ -6560,7 +6604,7 @@ public class MainForm : Form
         UploadTransferPlanGuard? retryPlanGuard = null;
         if (hasUpload)
         {
-            // v2.6.33 (P2-01): 自動リトライで送信元変更により停止した項目等を手動再試行する場合、
+            // v2.6.34 (P2-01): 自動リトライで送信元変更により停止した項目等を手動再試行する場合、
             // 古い ExpectedSourceIdentity を自動解除せず、利用者の明示確認・承認後にのみ最新内容へ更新する。
             var changedSourceNotices = FtpTransferEngine.DetectChangedUploadSourcesForManualRetry(retrySnapshot);
             if (changedSourceNotices.Count > 0)
@@ -7001,7 +7045,7 @@ public class MainForm : Form
         var btnClose = CreateButton(T("common.close"), padH: 12);
         btnClose.Click += (_, _) => form.Close();
 
-        // v2.6.33: 従来の 7 個の個別操作ボタンは「詳細・個別操作 ▾」ドロップダウンへ集約し、迷わず操作できる 5 ボタン構成へ刷新
+        // v2.6.34: 従来の 7 個の個別操作ボタンは「詳細・個別操作 ▾」ドロップダウンへ集約し、迷わず操作できる 5 ボタン構成へ刷新
         var btnInspect = new ToolStripMenuItem(T("recovery.btn_inspect"));
         var btnDownloadCand = new ToolStripMenuItem(T("recovery.btn_download_cand"));
         var btnRestoreSelected = new ToolStripMenuItem(T("recovery.btn_restore_selected"));
@@ -7704,7 +7748,7 @@ public class MainForm : Form
                 var freshResults = await FtpTransferEngine.VerifyRetainedPreservationRecordsFullAsync(snapshot, prog, cts.Token, verifyRunToken: runToken);
                 if (!form.IsDisposed)
                 {
-                    // v2.6.33 (P2-01): 実行トークンは検証完了直後の 1 回表示のみに使用し、画面へ常駐保持しない。
+                    // v2.6.34 (P2-01): 実行トークンは検証完了直後の 1 回表示のみに使用し、画面へ常駐保持しない。
                     refreshRetainedHistoryUi?.Invoke(runToken);
                     var sum = FtpTransferEngine.SummarizePreservationVerificationResults(freshResults.Values);
                     lblVerifyStatus.Text = T("recovery.verify_done_summary", sum.VerifiedCount, sum.PastCachedCount, sum.UnverifiedCount, sum.IssueCount);
@@ -10486,6 +10530,7 @@ public class MainForm : Form
         var lblProtNote = new Label { Text = T("site_dlg.protect_notice"), AutoSize = true, MaximumSize = new Size(ScaleDpi(540), 0), ForeColor = _theme.TextSecondary, Margin = new Padding(0, 6, 0, 0) };
         tblProt.Controls.Add(lblProtNote, 0, 4); tblProt.SetColumnSpan(lblProtNote, 2);
         tabProtect.Controls.Add(tblProt);
+        AttachDialogWrapTracking(dlg, tabProtect, chkReqBk, lblDirectWarn, lblProtNote);
 
         var tabWs = new TabPage(T("site_dlg.tab_workspace")) { BackColor = _theme.BgPanel, ForeColor = _theme.TextPrimary, Padding = new Padding(12) };
         var tblWs = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, AutoScroll = true };
@@ -10567,6 +10612,7 @@ public class MainForm : Form
             tblCmp.Controls.Add(lblS3Note, 0, 2); tblCmp.SetColumnSpan(lblS3Note, 2);
         }
         tabCmp.Controls.Add(tblCmp);
+        AttachDialogWrapTracking(dlg, tabCmp, chkSyncDef);
 
         tabs.TabPages.AddRange(new[] { tabEnv, tabProtect, tabWs, tabCmp });
 
