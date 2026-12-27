@@ -1,3 +1,10 @@
+## [2.7.2] - 2026-12-28
+
+### Fix `AutoCommand2SessionContext.QuarantineClientUntilCompleted` Method Name (Resolve CS1061, 969 Core + 46 Windows Tests)
+- **`src/FTPDX.Core/FtpTransferEngine.cs`**:
+  - Fixed the timed-out client quarantine call introduced in v2.7.1 (L30885) from `QuarantineClient(...)` to `autoCommand2Ctx.QuarantineClientUntilCompleted(clientSlot.Current, Task.CompletedTask)` (resolving CS1061).
+- All v2.7.0 / v2.7.1 transfer speedup, watchdog heartbeat, stage-timeout socket isolation, deferred reverify queue, Auto-Turbo 1-worker recovery, GUI fixes, Journal Schema 13, and Manifest Schema 3 remain intact.
+
 ## [2.7.1] - 2026-12-27
 
 ### Post-v2.7.0 Deep Audit Hardening (Full Watchdog Wiring, Timed-Out Socket Quarantine, DirectSwap Parity & Windows Restore Test Fix)

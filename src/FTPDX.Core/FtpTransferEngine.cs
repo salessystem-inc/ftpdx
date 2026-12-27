@@ -30882,7 +30882,7 @@ public class FtpTransferEngine : IAsyncDisposable
                     {
                         // v2.7.1: 工程タイムアウト中断により制御ソケットが不整合になり得るクライアントは
                         // 隔離・破棄し、次ジョブへ汚染ソケットを引き継がない。
-                        try { autoCommand2Ctx.QuarantineClient(clientSlot.Current); } catch { }
+                        try { autoCommand2Ctx.QuarantineClientUntilCompleted(clientSlot.Current, Task.CompletedTask); } catch { }
                         try { await clientSlot.DisposeCurrentAsync(CancellationToken.None).ConfigureAwait(false); } catch { }
                     }
 

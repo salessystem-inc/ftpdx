@@ -1,3 +1,10 @@
+## [2.7.2] - 2026-12-28
+
+### `AutoCommand2SessionContext.QuarantineClientUntilCompleted` 呼び出し修正（CS1061 解消・Core 969 件＋Windows 46 件ビルド対応）
+- **`src/FTPDX.Core/FtpTransferEngine.cs`**:
+  - v2.7.1 で追加した工程タイムアウト後のクライアント隔離呼び出し（L30885）のメソッド名を実定義の `autoCommand2Ctx.QuarantineClientUntilCompleted(clientSlot.Current, Task.CompletedTask)` へ修正（CS1061 解消）。
+- v2.7.0 / v2.7.1 の高速化（`StandardSafe` 直接切替優先・重複 `SIZE` 撤廃・Plesk 550 分類・`TransferStageWatchdog` 5秒ハートビート・`PostPublishVerify` 上限タイムアウト＆ソケット隔離・遅延再検証キュー投入・Auto-Turbo 1並列縮退復帰・GUI 手動復元引数順序＆失敗キャッシュ無効化）および Schema 13・マニフェスト Schema 3 は維持。
+
 ## [2.7.1] - 2026-12-27
 
 ### v2.7.0 精査監査による重要修正 4 件（工程監視完全結線・タイムアウトソケット隔離・直接切替公開後確認整合・Windows 手動復元結合テスト修正）
