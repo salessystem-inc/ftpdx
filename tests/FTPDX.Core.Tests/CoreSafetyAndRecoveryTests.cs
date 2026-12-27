@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
@@ -9658,8 +9658,9 @@ public sealed class CoreSafetyAndRecoveryTests : IDisposable
             <?xml version="1.0" encoding="utf-8"?>
             <d:multistatus xmlns:d="DAV:"></d:multistatus>
             """;
-        Assert.Throws<IOException>(() =>
+        var missingSelfEx = Assert.Throws<RemotePathOperationIOException>(() =>
             WebDavRemoteStorageClient.ParsePropfindListingDetailedXml(missingSelfXml, "/dav", "/private"));
+        Assert.IsAssignableFrom<IOException>(missingSelfEx);
 
         // Case E: Normal empty folder with 200 OK collection self response -> succeeds with 0 items & 0 unsupported!
         string normalEmptyXml = """
@@ -9696,8 +9697,9 @@ public sealed class CoreSafetyAndRecoveryTests : IDisposable
               </d:response>
             </d:multistatus>
             """;
-        Assert.Throws<IOException>(() =>
+        var opaqueEx = Assert.Throws<RemotePathOperationIOException>(() =>
             WebDavRemoteStorageClient.ParsePropfindListingDetailedXml(selfOpaqueXml, "/dav", "/mystery"));
+        Assert.IsAssignableFrom<IOException>(opaqueEx);
     }
 
     [Fact]

@@ -1,3 +1,10 @@
+## [2.6.39] - 2026-12-27
+
+### WebDAV 一覧 207 例外テストの派生型整合（`RemotePathOperationIOException`・Core 958 件＋Windows 41 件全合格対応）
+- **`tests/FTPDX.Core.Tests/CoreSafetyAndRecoveryTests.cs`**:
+  - v2.6.38 で `WebDavRemoteStorageClient.ParsePropfindListingDetailedXml()` が構造化派生例外 `RemotePathOperationIOException : IOException` を送出するよう強化したことに合わせ、xUnit の厳密一致 `Assert.Throws<IOException>` 2 箇所（`WebDavListing_207SelfFolder403Or423OrMissingSelf_ThrowsErrorInsteadOfEmptyFolder` / `WebDavListing_207SelfFolderMissingResourceTypeOrFileType_ThrowsIOExceptionInsteadOfEmptyFolder`）を `Assert.Throws<RemotePathOperationIOException>`＋`Assert.IsAssignableFrom<IOException>` へ更新。
+- v2.6.38 の S3／WebDAV 構造化例外・復旧保留確認および Avalonia 狭幅レイアウト改善・`FtpTransferEngine.cs` 変更なし・Auto-Recovery 3.0・ジャーナル Schema 13・保全マニフェスト Schema 3 は維持。
+
 ## [2.6.38] - 2026-12-27
 
 ### S3／WebDAV 残存パス例外の構造化＆復旧保留確認・Avalonia 狭幅レイアウト仕上げ（P2×3 解消）

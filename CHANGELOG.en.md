@@ -1,3 +1,10 @@
+## [2.6.39] - 2026-12-27
+
+### Align WebDAV 207 Listing Tests With `RemotePathOperationIOException` Subclass (958 Core + 41 Windows Tests)
+- **`tests/FTPDX.Core.Tests/CoreSafetyAndRecoveryTests.cs`**:
+  - Updated 2 exact-type `Assert.Throws<IOException>` assertions (`WebDavListing_207SelfFolder403Or423OrMissingSelf_ThrowsErrorInsteadOfEmptyFolder` and `WebDavListing_207SelfFolderMissingResourceTypeOrFileType_ThrowsIOExceptionInsteadOfEmptyFolder`) to `Assert.Throws<RemotePathOperationIOException>` + `Assert.IsAssignableFrom<IOException>` to match the v2.6.38 structured path-separated exception thrown by `ParsePropfindListingDetailedXml()`.
+- All v2.6.38 S3/WebDAV structured exception fixes, Recovery/Avalonia layout improvements, untouched `FtpTransferEngine.cs`, Auto-Recovery 3.0, Journal Schema 13, and Manifest Schema 3 remain unchanged.
+
 ## [2.6.38] - 2026-12-27
 
 ### Structured S3/WebDAV Path Exceptions & Adaptive Recovery / Avalonia Narrow-Width Layout Hardening (P2×3)
