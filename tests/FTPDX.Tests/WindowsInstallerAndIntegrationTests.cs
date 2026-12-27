@@ -3,6 +3,8 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Net;
+using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -1816,5 +1818,278 @@ public sealed class WindowsInstallerAndIntegrationTests : IDisposable
         Assert.True(btnRestore.Enabled);
         Assert.Equal("Verified:B-v2", txtDetail.Text);
         Assert.Single(lvCand.Items);
+    }
+
+    [Fact]
+    public async Task V270_P2_01_WindowsManualRecoveryRestore_ProductionInvokeCallsCoreWithCorrectPathAndKindForOldAndTempAndEnforcesTempExpectedSize()
+    {
+        // End-to-end production test: MainForm.InvokeManualRecoveryRestoreAsync -> FtpTransferEngine.ResolveRecoveryRestoreCandidateAsync
+        // -> real loopback WebDAV HTTP server -> real UploadRecoveryJournal!
+        // With the old v2.6.45 swapped-arg bug (cand.Kind, cand.RemotePath), this test WOULD FAIL IMMEDIATELY.
+        string tempRoot = Path.Combine(Path.GetTempPath(), "ftpdx_v270_win_restore_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempRoot);
+        string? prevOverride = UploadRecoveryJournal.JournalDirectoryOverride;
+        UploadRecoveryJournal.JournalDirectoryOverride = Path.Combine(tempRoot, "journal");
+
+        var files = new ConcurrentDictionary<string, byte[]>(StringComparer.Ordinal);
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(25));
+
+        var serverTask = Task.Run(async () =>
+        {
+            try
+            {
+                while (!cts.IsCancellationRequested)
+                {
+                    var cli = await listener.AcceptTcpClientAsync(cts.Token);
+                    _ = Task.Run(async () =>
+                    {
+                        try
+                        {
+                            using (cli)
+                            using (var ns = cli.GetStream())
+                            using (var reader = new StreamReader(ns, Encoding.ASCII, false, 4096, leaveOpen: true))
+                            {
+                                string? reqLine = await reader.ReadLineAsync(cts.Token);
+                                if (string.IsNullOrEmpty(reqLine)) return;
+                                string[] parts = reqLine.Split(' ');
+                                string method = parts[0];
+                                string rawTarget = Uri.UnescapeDataString(parts[1]);
+                                string? destHeader = null;
+                                int cl = 0;
+                                while (true)
+                                {
+                                    string? hdr = await reader.ReadLineAsync(cts.Token);
+                                    if (string.IsNullOrEmpty(hdr)) break;
+                                    if (hdr.StartsWith("Content-Length:", StringComparison.OrdinalIgnoreCase))
+                                        int.TryParse(hdr[(hdr.IndexOf(':') + 1)..].Trim(), out cl);
+                                    else if (hdr.StartsWith("Destination:", StringComparison.OrdinalIgnoreCase))
+                                        destHeader = hdr[(hdr.IndexOf(':') + 1)..].Trim();
+                                }
+                                if (cl > 0)
+                                {
+                                    char[] skip = new char[cl];
+                                    int rem = cl;
+                                    while (rem > 0) { int r = await reader.ReadAsync(skip, 0, rem); if (r <= 0) break; rem -= r; }
+                                }
+
+                                byte[] respBytes;
+                                if (method == "PROPFIND")
+                                {
+                                    string norm = rawTarget.Length > 1 ? rawTarget.TrimEnd('/') : "/";
+                                    if (norm == "/")
+                                    {
+                                        string xml = "<?xml version=\"1.0\" encoding=\"utf-8\"?><D:multistatus xmlns:D=\"DAV:\"><D:response><D:href>/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>";
+                                        byte[] body = Encoding.UTF8.GetBytes(xml);
+                                        respBytes = Encoding.ASCII.GetBytes($"HTTP/1.1 207 Multi-Status\r\nContent-Type: application/xml\r\nContent-Length: {body.Length}\r\nConnection: close\r\n\r\n").Concat(body).ToArray();
+                                    }
+                                    else if (files.TryGetValue(norm, out byte[]? data))
+                                    {
+                                        string xml = $"<?xml version=\"1.0\" encoding=\"utf-8\"?><D:multistatus xmlns:D=\"DAV:\"><D:response><D:href>{Uri.EscapeDataString(norm).Replace("%2F", "/")}</D:href><D:propstat><D:prop><D:resourcetype/><D:getcontentlength>{data.Length}</D:getcontentlength></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>";
+                                        byte[] body = Encoding.UTF8.GetBytes(xml);
+                                        respBytes = Encoding.ASCII.GetBytes($"HTTP/1.1 207 Multi-Status\r\nContent-Type: application/xml\r\nContent-Length: {body.Length}\r\nConnection: close\r\n\r\n").Concat(body).ToArray();
+                                    }
+                                    else
+                                    {
+                                        respBytes = Encoding.ASCII.GetBytes("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                                    }
+                                }
+                                else if (method == "MOVE" && !string.IsNullOrWhiteSpace(destHeader))
+                                {
+                                    string srcPath = rawTarget.TrimEnd('/');
+                                    string dstPath = Uri.UnescapeDataString(new Uri(destHeader).AbsolutePath).TrimEnd('/');
+                                    if (files.TryRemove(srcPath, out byte[]? moved))
+                                    {
+                                        files[dstPath] = moved;
+                                        respBytes = Encoding.ASCII.GetBytes("HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                                    }
+                                    else
+                                    {
+                                        respBytes = Encoding.ASCII.GetBytes("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                                    }
+                                }
+                                else
+                                {
+                                    respBytes = Encoding.ASCII.GetBytes("HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                                }
+                                await ns.WriteAsync(respBytes, cts.Token);
+                                await ns.FlushAsync(cts.Token);
+                            }
+                        }
+                        catch { }
+                    }, CancellationToken.None);
+                }
+            }
+            catch { }
+        }, CancellationToken.None);
+
+        try
+        {
+            var connInfo = new FtpConnectionInfo("127.0.0.1", port, "u", "p", EncryptionOption.WebDavHttp);
+            await using var engine = new FtpTransferEngine();
+            await engine.ConnectAsync(connInfo, _ => { }, cts.Token);
+            string resKey = FtpTransferEngine.BuildResourceKey(connInfo);
+
+            // (1) Restore OLD candidate via production MainForm.InvokeManualRecoveryRestoreAsync!
+            byte[] oldBytes = Encoding.UTF8.GetBytes("ORIGINAL_OLD_V1_DATA");
+            string oldPath = "/site/._ftpdx_old1.ftpdxold";
+            files[oldPath] = oldBytes;
+            string updated1 = DateTime.UtcNow.ToString("O");
+            var entryOld = new UploadJournalEntry
+            {
+                Id = "win-restore-old-1",
+                ResourceKey = resKey,
+                SiteKey = FtpTransferEngine.BuildSiteKey(connInfo),
+                Host = "127.0.0.1",
+                Port = port,
+                User = "u",
+                RemotePath = "/site/index.php",
+                OldRemotePath = oldPath,
+                OriginalSize = oldBytes.Length,
+                ExpectedNewSize = 64,
+                State = UploadJournalState.ManualReviewRequired,
+                OwnerInstanceId = "dead-prev-instance",
+                OwnerProcessId = 999999,
+                OwnerProcessStartUtcTicks = 1,
+                UpdatedAtUtc = updated1
+            };
+            UploadRecoveryJournal.UpsertStrict(entryOld);
+
+            var oldCand = new FtpTransferEngine.RecoveryCandidateItem("OLD", oldPath, RemoteFileExistence.Exists, oldBytes.Length, DateTime.MinValue);
+            await MainForm.InvokeManualRecoveryRestoreAsync(engine, entryOld.Id, oldCand, _ => { }, cts.Token, expectedUpdatedAtUtc: entryOld.UpdatedAtUtc);
+            Assert.True(files.TryGetValue("/site/index.php", out byte[]? restoredMain));
+            Assert.Equal(oldBytes, restoredMain);
+            Assert.False(files.ContainsKey(oldPath));
+
+            // (2) Restore TEMP candidate with matching ExpectedNewSize via production MainForm.InvokeManualRecoveryRestoreAsync!
+            byte[] tmpBytes = Encoding.UTF8.GetBytes("NEW_UPLOADED_TEMP_V2_PAYLOAD");
+            string tmpPath = "/site/._ftpdx_tmp2.ftpdxtmp";
+            files[tmpPath] = tmpBytes;
+            string updated2 = DateTime.UtcNow.ToString("O");
+            var entryTmp = new UploadJournalEntry
+            {
+                Id = "win-restore-tmp-2",
+                ResourceKey = resKey,
+                SiteKey = FtpTransferEngine.BuildSiteKey(connInfo),
+                Host = "127.0.0.1",
+                Port = port,
+                User = "u",
+                RemotePath = "/site/app.js",
+                TempRemotePath = tmpPath,
+                ExpectedNewSize = tmpBytes.Length,
+                State = UploadJournalState.ManualReviewRequired,
+                OwnerInstanceId = "dead-prev-instance",
+                OwnerProcessId = 999999,
+                OwnerProcessStartUtcTicks = 1,
+                UpdatedAtUtc = updated2
+            };
+            UploadRecoveryJournal.UpsertStrict(entryTmp);
+
+            var tmpCand = new FtpTransferEngine.RecoveryCandidateItem("TEMP", tmpPath, RemoteFileExistence.Exists, tmpBytes.Length, DateTime.MinValue);
+            await MainForm.InvokeManualRecoveryRestoreAsync(engine, entryTmp.Id, tmpCand, _ => { }, cts.Token, expectedUpdatedAtUtc: entryTmp.UpdatedAtUtc);
+            Assert.True(files.TryGetValue("/site/app.js", out byte[]? restoredTmpMain));
+            Assert.Equal(tmpBytes, restoredTmpMain);
+
+            // (3) TEMP candidate with mismatched size MUST STILL be blocked by existing Core size guard!
+            string badTmpPath = "/site/._ftpdx_badtmp3.ftpdxtmp";
+            files[badTmpPath] = Encoding.UTF8.GetBytes("SHORT");
+            string updated3 = DateTime.UtcNow.ToString("O");
+            var entryBadTmp = new UploadJournalEntry
+            {
+                Id = "win-restore-badtmp-3",
+                ResourceKey = resKey,
+                SiteKey = FtpTransferEngine.BuildSiteKey(connInfo),
+                Host = "127.0.0.1",
+                Port = port,
+                User = "u",
+                RemotePath = "/site/broken.js",
+                TempRemotePath = badTmpPath,
+                ExpectedNewSize = 999,
+                State = UploadJournalState.ManualReviewRequired,
+                OwnerInstanceId = "dead-prev-instance",
+                OwnerProcessId = 999999,
+                OwnerProcessStartUtcTicks = 1,
+                UpdatedAtUtc = updated3
+            };
+            UploadRecoveryJournal.UpsertStrict(entryBadTmp);
+
+            var badTmpCand = new FtpTransferEngine.RecoveryCandidateItem("TEMP", badTmpPath, RemoteFileExistence.Exists, 5, DateTime.MinValue);
+            await Assert.ThrowsAsync<IOException>(() =>
+                MainForm.InvokeManualRecoveryRestoreAsync(engine, entryBadTmp.Id, badTmpCand, _ => { }, cts.Token, expectedUpdatedAtUtc: entryBadTmp.UpdatedAtUtc));
+            Assert.False(files.ContainsKey("/site/broken.js"));
+
+            await engine.DisconnectAsync();
+        }
+        finally
+        {
+            cts.Cancel();
+            try { listener.Stop(); } catch { }
+            try { await Task.WhenAny(serverTask, Task.Delay(300)); } catch { }
+            UploadRecoveryJournal.JournalDirectoryOverride = prevOverride;
+            try { Directory.Delete(tempRoot, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task V270_P2_02_RecoveryMutationFailure_InvalidatesCacheAcrossRestoreKeepMainBatchAutoAndReloadFailureWithoutStaleResurrection()
+    {
+        var cache = new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["entry-A"] = "Verified-A",
+            ["entry-B"] = "Verified-B"
+        };
+        string? selectedId = "entry-A";
+        int clearCalls = 0;
+        int reloadFailCalls = 0;
+
+        // (1) Single restore / partial KeepMain failure on entry-A while entry-A is selected, and reload ALSO fails ->
+        //     entry-A cache MUST be invalidated, view cleared, and entry-B cache preserved!
+        bool ok1 = await RecoveryAndDetailLayoutHelper.InvalidateAndRefreshAfterRecoveryFailureCoreAsync(
+            liveStatusCache: cache,
+            affectedEntryIds: new[] { "entry-A" },
+            invalidateAllOnBatch: false,
+            getCurrentSelectedEntryId: () => selectedId,
+            clearCurrentViewAndDisableActions: () => clearCalls++,
+            reloadEntriesAsync: () => Task.FromException(new IOException("Reload failed during outage")),
+            onReloadFailed: _ => reloadFailCalls++);
+
+        Assert.False(ok1);
+        Assert.False(cache.ContainsKey("entry-A"));
+        Assert.Equal("Verified-B", cache["entry-B"]);
+        Assert.True(clearCalls >= 1);
+        Assert.Equal(1, reloadFailCalls);
+
+        // (2) Single failure on entry-A while user is viewing entry-B -> entry-B view MUST NOT be cleared!
+        cache["entry-A"] = "Verified-A2";
+        selectedId = "entry-B";
+        int clearForB = 0;
+        bool ok2 = await RecoveryAndDetailLayoutHelper.InvalidateAndRefreshAfterRecoveryFailureCoreAsync(
+            liveStatusCache: cache,
+            affectedEntryIds: new[] { "entry-A" },
+            invalidateAllOnBatch: false,
+            getCurrentSelectedEntryId: () => selectedId,
+            clearCurrentViewAndDisableActions: () => clearForB++,
+            reloadEntriesAsync: () => Task.CompletedTask,
+            onReloadFailed: _ => { });
+        Assert.True(ok2);
+        Assert.False(cache.ContainsKey("entry-A"));
+        Assert.Equal("Verified-B", cache["entry-B"]);
+        Assert.Equal(0, clearForB);
+
+        // (3) Batch auto-recovery failure invalidates ALL affected entries & clears current view!
+        int batchClears = 0;
+        bool ok3 = await RecoveryAndDetailLayoutHelper.InvalidateAndRefreshAfterRecoveryFailureCoreAsync(
+            liveStatusCache: cache,
+            affectedEntryIds: new[] { "entry-A", "entry-B" },
+            invalidateAllOnBatch: true,
+            getCurrentSelectedEntryId: () => selectedId,
+            clearCurrentViewAndDisableActions: () => batchClears++,
+            reloadEntriesAsync: () => Task.FromException(new IOException("Reload failed")),
+            onReloadFailed: _ => { });
+        Assert.False(ok3);
+        Assert.Empty(cache);
+        Assert.True(batchClears >= 1);
     }
 }

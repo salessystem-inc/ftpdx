@@ -537,4 +537,63 @@ public static class RecoveryAndDetailLayoutHelper
         }
         return removed;
     }
+
+    /// <summary>
+    /// v2.7.0 (GUI P2-02): 復元・削除・本ファイル採用・ロック解除・対象なしクローズ・一括自動復旧の失敗時に、
+    /// 影響対象の古い検証キャッシュを即座に無効化し、現在選択中の画面を未検証へ同期したうえで
+    /// 部分成功後の最新ジャーナル再読み込みを実行する（再読み込み失敗時も旧キャッシュ復活を防止）。
+    /// </summary>
+    public static async Task<bool> InvalidateAndRefreshAfterRecoveryFailureCoreAsync<TStatus>(
+        IDictionary<string, TStatus> liveStatusCache,
+        IReadOnlyCollection<string>? affectedEntryIds,
+        bool invalidateAllOnBatch,
+        Func<string?> getCurrentSelectedEntryId,
+        Action clearCurrentViewAndDisableActions,
+        Func<Task> reloadEntriesAsync,
+        Action<Exception> onReloadFailed)
+    {
+        if (invalidateAllOnBatch)
+        {
+            if (affectedEntryIds != null && affectedEntryIds.Count > 0)
+                InvalidateInspectionCacheOnBatchFailure(liveStatusCache, affectedEntryIds);
+            else
+                liveStatusCache.Clear();
+        }
+        else if (affectedEntryIds != null)
+        {
+            foreach (string id in affectedEntryIds)
+                InvalidateInspectionCacheOnSingleFailure(liveStatusCache, id);
+        }
+
+        string? curSelId = getCurrentSelectedEntryId();
+        bool currentSelectionAffected = invalidateAllOnBatch
+            ? (curSelId == null || !liveStatusCache.ContainsKey(curSelId))
+            : (curSelId != null && affectedEntryIds != null &&
+               affectedEntryIds.Any(id => ShouldApplyAsyncInspectionResultToView(id, curSelId)));
+
+        if (currentSelectionAffected)
+        {
+            clearCurrentViewAndDisableActions();
+        }
+
+        try
+        {
+            await reloadEntriesAsync();
+            return true;
+        }
+        catch (Exception reloadEx)
+        {
+            string? postSelId = getCurrentSelectedEntryId();
+            bool postAffected = invalidateAllOnBatch
+                ? (postSelId == null || !liveStatusCache.ContainsKey(postSelId))
+                : (postSelId != null && affectedEntryIds != null &&
+                   affectedEntryIds.Any(id => ShouldApplyAsyncInspectionResultToView(id, postSelId)));
+            if (postAffected)
+            {
+                clearCurrentViewAndDisableActions();
+            }
+            onReloadFailed(reloadEx);
+            return false;
+        }
+    }
 }

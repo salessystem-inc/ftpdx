@@ -433,7 +433,10 @@ internal sealed record RetryExecutionResult(
     bool IsSecurityRejected = false,
     bool AbortedByLimitForRequeue = false,
     TransferFailureKind FailureKind = TransferFailureKind.Unclassified,
-    SafeUploadOutcome? NonRetryableOutcome = null);
+    SafeUploadOutcome? NonRetryableOutcome = null,
+    bool IsTransientDeferredRecoverable = false,
+    DateTime? DeferReverifyUntilUtc = null,
+    bool RequiresClientReset = false);
 
 /// <summary>
 /// v1.5.0 / v1.5.2 / P2-05 (v1.5.3): プロトコル別の並列数上限・高並列警告閾値・接続制限＆セキュリティ拒否分類を一元管理するポリシー。

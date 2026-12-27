@@ -1,3 +1,45 @@
+## [2.7.1] - 2026-12-27
+
+### Post-v2.7.0 Deep Audit Hardening (Full Watchdog Wiring, Timed-Out Socket Quarantine, DirectSwap Parity & Windows Restore Test Fix)
+- **`src/FTPDX.Core/FtpTransferEngine.cs`** (Complete `TransferStageWatchdog` Wiring & Idle Cleanup):
+  - Wired `onStageChanged` through `UploadFileAtomicSafeAsync` to `stageWatchdog` across `SizeVerify`, `ExistenceProbe`, `FinalSwap`, `PostPublishVerify`, and `AutoRecovery`.
+  - Added `stageWatchdog.TouchDataProgress(workerIdx)` in `streamProgress` and `stageWatchdog.MarkWorkerIdle(workerIdx)` in `processJobAsync`'s `finally` block so completed workers never linger as stale waits in 5-second heartbeats.
+- **`src/FTPDX.Core/UploadRecoveryJournal.cs` / `TransferPerformanceEngine.cs` / `FtpTransferEngine.cs`** (Timed-Out Client Socket Quarantine):
+  - Added `RequiresClientReset` to `NonRetryableTransferException` and `RetryExecutionResult`. On `PostPublishVerify` stage timeout, the worker quarantines and disposes the potentially desynchronized control socket before taking the next file.
+- **`src/FTPDX.Core/FtpTransferEngine.cs`** (DirectSwap Unverified Size Deferral Parity):
+  - Aligned `StandardSafe` DirectSwap `directPublishedSz < 0` handling with two-stage deferral (`Swapped` + deferred reverify queue), while preserving immediate `ManualReviewRequired` under `StrictSafe`.
+- **`tests/FTPDX.Tests/WindowsInstallerAndIntegrationTests.cs`** (Fix `UpdatedAtUtc` Snapshot After `UpsertStrict`):
+  - Passed `entryOld.UpdatedAtUtc` / `entryTmp.UpdatedAtUtc` / `entryBadTmp.UpdatedAtUtc` captured *after* `UploadRecoveryJournal.UpsertStrict()` in `V270_P2_01_WindowsManualRecoveryRestore_...`.
+- **`tests/FTPDX.Core.Tests/AutoRecovery3Tests.cs`** (968 -> 969 Core Tests):
+  - Added `V271_StageTimeoutRequiresClientReset_DirectSwapUnverifiedSizeDefersInStandardMode_AndWatchdogIdleCleanup`.
+
+## [2.7.0] - 2026-12-27
+
+### Major High-Speed Transfer & In-Batch Auto-Recovery Overhaul Based on Real 757-File Plesk Telemetry (P1×5, P2×1 + 2 GUI Fixes)
+- **P1-01 Eliminate Silent Transfer Hangs With Stage Watchdog, 5s Heartbeat & Stage Timeouts (`AutoRecovery3Engine.cs` / `FtpTransferEngine.cs` / `MainForm.cs`)**:
+  - Added `TransferStageWatchdog` tracking per-worker stage, elapsed wait, and data progress, emitting 5-second aggregated `[転送状況]` heartbeat logs so transfers never go silent for minutes.
+  - Added dynamic RTT-aware stage timeout budgets (`ComputeStageTimeoutBudget()`): large `UploadStor` / `DownloadRetr` transfers remain uncapped, while `PostPublishVerify` is bounded (5–10s in `StandardSafe`, 12–25s in `StrictSafe`).
+  - Added UI log enqueue/flush timestamp tracking in WinForms `MainForm`.
+- **P1-02 High-Speed `StandardSafe` Overwrite Fast Path (`FtpTransferEngine.cs`)**:
+  - Disabled forced `PreferTwoStageOverwriteStaging` in `StandardSafe` when no local backup, server archive, or linked preservation is required — using atomic `TEMP -> MAIN` direct rename first and auto-learning servers that require two-stage fallback (`StrictSafe` preserves synchronous two-stage staging).
+  - Decoupled slow `PostPublishVerify` timeouts in `StandardSafe` to the deferred verification queue while keeping `OLD` protected so workers immediately continue transferring remaining files.
+- **P1-03 Activate In-Batch Auto-Recovery Deferred Reverify Queue (`UploadRecoveryJournal.cs` / `TransferPerformanceEngine.cs` / `FtpTransferEngine.cs`)**:
+  - Added `IsTransientDeferredRecoverable` and `DeferReverifyUntilUtc` to `NonRetryableTransferException` and `RetryExecutionResult`, routing `StandardSafe` `FinalSwapPreCheck` transient unknowns and `PostPublishVerify` timeouts directly to `ManagedWorkerPool`'s deferred reverify queue (`DeferForReverify = true`) while keeping real conflicts, mutations, and auth/security rejections permanently protected.
+- **P1-04 Cut Redundant Auto-Command Verification Traffic (`FtpTransferEngine.cs`)**:
+  - Eliminated the duplicate `getFileSizeAsync` (`SIZE`) call immediately following `fileExists == false` in `CheckRemoteFileExistsThreeStateFtpCoreAsync`.
+  - Extended `IsExplicitPositiveFtpNotFoundMessage()` with Pure-FTPd / Plesk 550 not-found replies (`Can't check for file existence`, `cannot stat`) while keeping ambiguous/permission 550 strict.
+  - Propagated `parentDirGuaranteedAccessible` into `CheckMainExistsWithFreshConnectionAsync` and recorded probe commands, peak concurrent connections, and per-stage command counts in `AutoRecovery3SessionDiagnostics`.
+- **P1-05 Fix Auto-Turbo Recovery From Temporary 1-Worker Collapse (`TransferPerformanceMonitor.cs` / `FtpTransferEngine.cs`)**:
+  - Updated `ThroughputAutoTurboOptimizer` to cleanly re-accelerate from a temporary 1-worker throttled state once clean completion windows resume (while strictly honoring confirmed server caps).
+  - Separated single verification-probe timeouts from confirmed 421/429/503 server concurrency limits.
+- **Integrated Remaining 2 GUI Fixes (`ThemePalette.cs` / `MainForm.cs` / `DesktopDialogs.cs`)**:
+  - Fixed swapped `(cand.Kind, cand.RemotePath)` arguments in WinForms `btnRestoreSelected.Click` via named-argument `MainForm.InvokeManualRecoveryRestoreAsync()` (and converted all other `ResolveRecovery*Async` calls on Windows & Avalonia to named arguments).
+  - Applied `InvalidateAndRefreshAfterRecoveryFailureCoreAsync()` across all 6 recovery mutation failure paths on both Windows and Avalonia so stale verification caches are immediately cleared and never resurrected even if reload fails.
+- **Added Regression Tests (964 -> 968 Core Tests, 44 -> 46 Windows Tests)**:
+  - Core: `TransferStageWatchdog` + dynamic budgets, `StandardSafe` `PostPublishVerify` timeout deferral, duplicate-`SIZE` elimination & Plesk 550 classification, and Auto-Turbo 1-worker recovery.
+  - Windows (`FTPDX.Tests`): real loopback WebDAV + real `FtpTransferEngine` + real `UploadRecoveryJournal` test invoking production `MainForm.InvokeManualRecoveryRestoreAsync` for OLD/TEMP restore & TEMP size guard, plus mutation/reload failure cache invalidation tests.
+- Journal Schema 13, Manifest Schema 3, TLS/SSH security guards, and popup layouts remain preserved.
+
 ## [2.6.45] - 2026-12-27
 
 ### Fix Avalonia Post-Text-Change Layout Measurement Timing & Stale Inspection Cache Invalidation on Failure (GUI P2×2, Core Engine Untouched)

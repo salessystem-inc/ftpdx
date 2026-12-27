@@ -7,7 +7,7 @@ using System.Threading;
 namespace FTPDX;
 
 /// <summary>
-/// v2.6.45 (§10): ブックマーク単位で設定可能なアップロード転送方式。
+/// v2.7.1 (§10): ブックマーク単位で設定可能なアップロード転送方式。
 /// ・StandardSafe (既定): 安全な二段階切替＋Auto-Recovery 3.0 による高速自動復帰。
 /// ・StrictSafe: 厳格な変更管理・承認・詳細検証を優先。
 /// ・DirectOverwriteFast (任意・既定 OFF): TEMP/OLD 二段階退避を省略して直接上書き転送する速度優先モード。
@@ -21,7 +21,7 @@ public enum UploadTransferMode
 }
 
 /// <summary>
-/// v2.6.45 (§6): 接続時および再アップロード時の復旧候補優先度。
+/// v2.7.1 (§6): 接続時および再アップロード時の復旧候補優先度。
 /// </summary>
 public enum AutoRecoveryPriorityTier
 {
@@ -56,7 +56,7 @@ public sealed record AutoRecovery3BackgroundProgress(
 }
 
 /// <summary>
-/// v2.6.45 (§11): 実機障害の原因切り分け（サーバー・通信経路・接続管理・内部タイムアウト・復旧競合）に必要な構造化診断スナップショット。
+/// v2.7.1 (§11): 実機障害の原因切り分け（サーバー・通信経路・接続管理・内部タイムアウト・復旧競合）に必要な構造化診断スナップショット。
 /// </summary>
 public sealed record AutoRecovery3DiagnosticsSnapshot(
     string AppVersion,
@@ -76,7 +76,10 @@ public sealed record AutoRecovery3DiagnosticsSnapshot(
     int RemainingPendingCandidates,
     int DirectOverwriteFiles,
     int BackgroundRecoveredCount,
-    int DirectOverwriteUnverifiedSizeFiles = 0)
+    int DirectOverwriteUnverifiedSizeFiles = 0,
+    int PostPublishVerifyDeferredCount = 0,
+    int PeakConcurrentConnections = 0,
+    IReadOnlyDictionary<string, int>? StageCommandCounts = null)
 {
     public bool HasAnyActivity =>
         RecoveryExtraConnections > 0 ||
@@ -89,6 +92,7 @@ public sealed record AutoRecovery3DiagnosticsSnapshot(
         DirectOverwriteFiles > 0 ||
         DirectOverwriteUnverifiedSizeFiles > 0 ||
         BackgroundRecoveredCount > 0 ||
+        PostPublishVerifyDeferredCount > 0 ||
         ObservedFtpReplyCodes.Count > 0 ||
         ExceptionTypes.Count > 0;
 
@@ -107,7 +111,12 @@ public sealed record AutoRecovery3DiagnosticsSnapshot(
             ? $" / DirectOverwrite={DirectOverwriteFiles:N0}(unverifiedSz={DirectOverwriteUnverifiedSizeFiles:N0})"
             : "";
         string bgNote = BackgroundRecoveredCount > 0 ? $" / BgRecovered={BackgroundRecoveredCount:N0}" : "";
-        return $"Auto-Recovery 3.0 ({AppVersion}/{Protocol})：再開={ResumedTransfersAfterRecovery:N0} / 実競合停止={ActualConflictStops:N0} / 一時停止={TransientStops:N0} / 過去保留停止={PriorHoldStops:N0} / 未処理候補={RemainingPendingCandidates:N0} / 復旧追加接続={RecoveryExtraConnections:N0} (最大転送並列={PeakActiveTransferWorkers}) / 確認コマンド={TotalVerificationProbeCommands:N0} ({TotalVerificationSeconds:0.00}s) / 復旧待機={TotalRecoveryWaitSeconds:0.00}s{directNote}{bgNote} / FTP応答=[{codes}] / 例外=[{exTypes}] / 工程=[{stages}]";
+        string pvDefNote = PostPublishVerifyDeferredCount > 0 ? $" / 公開後確認待ち={PostPublishVerifyDeferredCount:N0}" : "";
+        string peakConnNote = PeakConcurrentConnections > 0 ? $", 最大同時総接続={PeakConcurrentConnections}" : "";
+        string stageCmdNote = StageCommandCounts is { Count: > 0 }
+            ? $" / 工程別コマンド=[{string.Join(",", StageCommandCounts.OrderByDescending(kv => kv.Value).Take(6).Select(kv => $"{kv.Key}:{kv.Value}"))}]"
+            : "";
+        return $"Auto-Recovery 3.0 ({AppVersion}/{Protocol})：再開={ResumedTransfersAfterRecovery:N0} / 実競合停止={ActualConflictStops:N0} / 一時停止={TransientStops:N0} / 過去保留停止={PriorHoldStops:N0} / 未処理候補={RemainingPendingCandidates:N0} / 復旧追加接続={RecoveryExtraConnections:N0} (最大転送並列={PeakActiveTransferWorkers}{peakConnNote}) / 確認コマンド={TotalVerificationProbeCommands:N0} ({TotalVerificationSeconds:0.00}s) / 復旧待機={TotalRecoveryWaitSeconds:0.00}s{directNote}{bgNote}{pvDefNote}{stageCmdNote} / FTP応答=[{codes}] / 例外=[{exTypes}] / 工程=[{stages}]";
     }
 
     public object ToJsonObject() => new
@@ -129,16 +138,19 @@ public sealed record AutoRecovery3DiagnosticsSnapshot(
         remainingPendingCandidates = RemainingPendingCandidates,
         directOverwriteFiles = DirectOverwriteFiles,
         directOverwriteUnverifiedSizeFiles = DirectOverwriteUnverifiedSizeFiles,
-        backgroundRecoveredCount = BackgroundRecoveredCount
+        backgroundRecoveredCount = BackgroundRecoveredCount,
+        postPublishVerifyDeferredCount = PostPublishVerifyDeferredCount,
+        peakConcurrentConnections = PeakConcurrentConnections,
+        stageCommandCounts = StageCommandCounts
     };
 }
 
 /// <summary>
-/// v2.6.45 (§11): スレッドセーフな Auto-Recovery 3.0 セッション診断コレクタ。
+/// v2.7.1 (§11): スレッドセーフな Auto-Recovery 3.0 セッション診断コレクタ。
 /// </summary>
 public sealed class AutoRecovery3SessionDiagnostics
 {
-    public const string CurrentAppVersion = "2.6.45";
+    public const string CurrentAppVersion = "2.7.1";
 
     private readonly string _protocol;
     private readonly ConcurrentDictionary<string, int> _ftpReplyCodes = new(StringComparer.Ordinal);
@@ -157,6 +169,10 @@ public sealed class AutoRecovery3SessionDiagnostics
     private int _directOverwriteFiles;
     private int _directOverwriteUnverifiedSizeFiles;
     private int _backgroundRecoveredCount;
+    private int _postPublishVerifyDeferredCount;
+    private int _currentConcurrentConnections;
+    private int _peakConcurrentConnections;
+    private readonly ConcurrentDictionary<string, int> _stageCommandCounts = new(StringComparer.Ordinal);
 
     public AutoRecovery3SessionDiagnostics(string protocol = "Unknown")
     {
@@ -222,6 +238,30 @@ public sealed class AutoRecovery3SessionDiagnostics
         }
     }
 
+    public void RecordPostPublishVerifyDeferred() => Interlocked.Increment(ref _postPublishVerifyDeferredCount);
+    public void RecordStageCommand(string stage, int count = 1)
+    {
+        if (string.IsNullOrWhiteSpace(stage) || count <= 0) return;
+        _stageCommandCounts.AddOrUpdate(stage, count, (_, v) => v + count);
+    }
+    public void RecordConcurrentConnectionEntered()
+    {
+        int now = Interlocked.Increment(ref _currentConcurrentConnections);
+        int prev;
+        while (now > (prev = Volatile.Read(ref _peakConcurrentConnections)))
+        {
+            if (Interlocked.CompareExchange(ref _peakConcurrentConnections, now, prev) == prev) break;
+        }
+    }
+    public void RecordConcurrentConnectionExited()
+    {
+        int cur;
+        while ((cur = Volatile.Read(ref _currentConcurrentConnections)) > 0)
+        {
+            if (Interlocked.CompareExchange(ref _currentConcurrentConnections, cur - 1, cur) == cur) break;
+        }
+    }
+
     public AutoRecovery3DiagnosticsSnapshot BuildSnapshot() => new(
         AppVersion: CurrentAppVersion,
         Protocol: _protocol,
@@ -240,11 +280,14 @@ public sealed class AutoRecovery3SessionDiagnostics
         RemainingPendingCandidates: Volatile.Read(ref _remainingPendingCandidates),
         DirectOverwriteFiles: Volatile.Read(ref _directOverwriteFiles),
         BackgroundRecoveredCount: Volatile.Read(ref _backgroundRecoveredCount),
-        DirectOverwriteUnverifiedSizeFiles: Volatile.Read(ref _directOverwriteUnverifiedSizeFiles));
+        DirectOverwriteUnverifiedSizeFiles: Volatile.Read(ref _directOverwriteUnverifiedSizeFiles),
+        PostPublishVerifyDeferredCount: Volatile.Read(ref _postPublishVerifyDeferredCount),
+        PeakConcurrentConnections: Volatile.Read(ref _peakConcurrentConnections),
+        StageCommandCounts: _stageCommandCounts.Count > 0 ? new Dictionary<string, int>(_stageCommandCounts, StringComparer.Ordinal) : null);
 }
 
 /// <summary>
-/// v2.6.45 (Auto-Recovery 3.0): 復旧優先度分類・Standard モードの一時障害復元許可判定・
+/// v2.7.1 (Auto-Recovery 3.0): 復旧優先度分類・Standard モードの一時障害復元許可判定・
 /// 任意の直接上書きモード安全ゲートを一元管理する静的ヘルパー。
 /// </summary>
 public static class AutoRecovery3Classifier
@@ -288,7 +331,7 @@ public static class AutoRecovery3Classifier
     }
 
     /// <summary>
-    /// v2.6.45 (§5): Standard モードにおいて、過去の一時通信障害 (TransientUnknown) 由来で
+    /// v2.7.1 (§5): Standard モードにおいて、過去の一時通信障害 (TransientUnknown) 由来で
     /// MAIN=NotFound かつ管理 OLD (.ftpdxold) のみ残存し、サイズ一致・バックアップ不要・期待ハッシュ未記録のため
     /// 従来の厳格ハッシュ必須条件で永久停止していた復旧候補を安全に OLD->MAIN 復元できるか判定する。
     /// ・SizeOrContentMismatch / ThirdPartyConcurrentModification / UnspecifiedLegacy / Strict モード /
@@ -317,7 +360,7 @@ public static class AutoRecovery3Classifier
     }
 
     /// <summary>
-    /// v2.6.45 (§10): 任意の直接上書きモード (DirectOverwriteFast) をこのファイル転送へ適用してよいか厳格判定する。
+    /// v2.7.1 (§10): 任意の直接上書きモード (DirectOverwriteFast) をこのファイル転送へ適用してよいか厳格判定する。
     /// 既定 OFF であり、StrictConfirm・ReadOnly・サーバー退避有効・必須バックアップ不備・未解決復旧ジャーナル存在時は強制ブロックする。
     /// </summary>
     public static AutoRecovery3DirectOverwriteDecision EvaluateDirectOverwriteFast(
@@ -352,7 +395,7 @@ public static class AutoRecovery3Classifier
     }
 
     /// <summary>
-    /// v2.6.45 (P1-01): グローバル復旧モードとブックマーク単位の転送モードから実効復旧モードを一元決定する。
+    /// v2.7.1 (P1-01): グローバル復旧モードとブックマーク単位の転送モードから実効復旧モードを一元決定する。
     /// ・グローバルが Strict、またはブックマークが StrictSafe の場合は常に AutoRecoveryMode.Strict を適用する。
     /// ・StandardSafe / DirectOverwriteFast でグローバルが Standard の場合は AutoRecoveryMode.Standard を維持する。
     /// </summary>
@@ -367,7 +410,7 @@ public static class AutoRecovery3Classifier
 }
 
 /// <summary>
-/// v2.6.45 (P2-02): 復旧バッチにおける各ジャーナルエントリ単位の処理結果分類。
+/// v2.7.1 (P2-02): 復旧バッチにおける各ジャーナルエントリ単位の処理結果分類。
 /// </summary>
 public enum AutoRecovery3EntryDisposition
 {
@@ -383,7 +426,7 @@ public enum AutoRecovery3EntryDisposition
 }
 
 /// <summary>
-/// v2.6.45 (P2-02): 復旧バッチの正確なエントリ単位集計結果。
+/// v2.7.1 (P2-02): 復旧バッチの正確なエントリ単位集計結果。
 /// </summary>
 public sealed record AutoRecovery3BatchBreakdown(
     int TotalTargetCandidates,
@@ -406,7 +449,7 @@ public sealed record AutoRecovery3BatchBreakdown(
         ConnectFailedUnprocessedCount;
 
     /// <summary>
-    /// v2.6.45 (P2-03): 接続先スコープ内の全未解決エントリ母集団（内訳合計と常に完全一致する唯一の基準）。
+    /// v2.7.1 (P2-03): 接続先スコープ内の全未解決エントリ母集団（内訳合計と常に完全一致する唯一の基準）。
     /// 未評価 (UnprocessedCount) と評価済み一時保留 (TransientReverifyPendingCount) を厳格に分離する。
     /// </summary>
     public int TotalPendingEntries =>
@@ -421,7 +464,7 @@ public sealed record AutoRecovery3BatchBreakdown(
         PreservationProtectedCount;
 
     /// <summary>
-    /// v2.6.45 (P2-03): 未解決総件数 (自動再検証可能 + 手動確認待ち + 他プロセス処理中 + 保全保護中)。
+    /// v2.7.1 (P2-03): 未解決総件数 (自動再検証可能 + 手動確認待ち + 他プロセス処理中 + 保全保護中)。
     /// TotalPendingEntries - AutoResolvedCount と常に一致する。
     /// </summary>
     public int TotalUnresolvedCount =>
@@ -450,7 +493,7 @@ public sealed record AutoRecovery3BatchBreakdown(
 }
 
 /// <summary>
-/// v2.6.45 (P2-03): dispositions を唯一の状態管理元として維持しつつ、
+/// v2.7.1 (P2-03): dispositions を唯一の状態管理元として維持しつつ、
 /// 状態遷移ごとの O(1) 差分更新により 10,000〜100,000 件規模でも全体計算量 O(n) で
 /// 進捗スナップショットを生成する集計トラッカー。
 /// ・Unprocessed (未評価) と TransientReverifyPending (評価済み再検証待ち) を厳格に区別する。
@@ -583,7 +626,7 @@ public sealed class AutoRecovery3DispositionTracker
 }
 
 /// <summary>
-/// v2.6.45 (P1-01): ジョブ単位のアップロード送信元証明状態（試行回数ではなく実際のデータ送信実績に基づく）。
+/// v2.7.1 (P1-01): ジョブ単位のアップロード送信元証明状態（試行回数ではなく実際のデータ送信実績に基づく）。
 /// </summary>
 public enum UploadSourceProofState
 {
@@ -594,7 +637,7 @@ public enum UploadSourceProofState
 }
 
 /// <summary>
-/// v2.6.45 (P1-01): 複数回の内部リトライおよび Auto-Turbo ワーカー再配分 (RequeueJob) をまたいで
+/// v2.7.1 (P1-01): 複数回の内部リトライおよび Auto-Turbo ワーカー再配分 (RequeueJob) をまたいで
 /// 送信元の初期同一性情報と実データ送信証明状態を単調保持するジョブ単位ステートマシン。
 /// 一度確定した送信元証明情報 (FullHashProven / PartialTransmittedUnproven / SourceMutationDetected) は
 /// 後続試行の結果で無条件に上書きしない。
@@ -665,7 +708,7 @@ public sealed class UploadJobSourceIdentityState
     }
 
     /// <summary>
-    /// v2.6.45 (P1-01): 失敗・安全停止・キャンセル・ワーカー異常終了の各境界で
+    /// v2.7.1 (P1-01): 失敗・安全停止・キャンセル・ワーカー異常終了の各境界で
     /// FailedTransferItem へ安全に引き継ぐ送信元証明スナップショットを生成する。
     /// ・確定済み SHA-256 は安全停止・内容変更検知・キャンセル後も消去せず保持する。
     /// ・部分転送済みかつ完全ハッシュ未取得の場合は Identity=null, ProofState=PartialTransmittedUnproven を返し、
@@ -709,7 +752,7 @@ public sealed class UploadJobSourceIdentityState
 }
 
 /// <summary>
-/// v2.6.45 (P2-01): バックグラウンド接続復旧とアクティブ転送（通常アップロード・プレビュー転送・
+/// v2.7.1 (P2-01): バックグラウンド接続復旧とアクティブ転送（通常アップロード・プレビュー転送・
 /// 失敗ファイル再送・ダウンロード）間のパス単位排他制御およびセッション分離を管理するコーディネータ。
 /// ・競合しない別パスの通常転送はバックグラウンド復旧の完了を待たずに即座に進行可能。
 /// ・バックグラウンド復旧が現在 claim 中の同一パスに対してのみ、2秒で打ち切らず解放完了まで安全待機する。
@@ -901,5 +944,241 @@ public sealed class AutoRecovery3BackgroundCoordinator
     {
         public static readonly NoOpDisposable Instance = new();
         public void Dispose() { }
+    }
+}
+
+
+/// <summary>
+/// v2.7.1 (P1-01): ファイル単位・ワーカー単位の無進捗監視および工程別タイムアウト管理用ステージ種別。
+/// </summary>
+public enum TransferStageKind
+{
+    Idle = 0,
+    Connect = 1,
+    UploadStor = 2,
+    DownloadRetr = 3,
+    ExistenceProbe = 4,
+    SizeVerify = 5,
+    DirectoryListing = 6,
+    OverwriteConfirm = 7,
+    OldStaging = 8,
+    FinalSwap = 9,
+    PostPublishVerify = 10,
+    Rollback = 11,
+    RecoveryJournal = 12,
+    TempCleanup = 13,
+    AutoRecovery = 14
+}
+
+public sealed record WorkerStageEntry(
+    int WorkerId,
+    TransferStageKind Stage,
+    string RemotePath,
+    DateTime StageStartedUtc,
+    DateTime LastActivityUtc,
+    DateTime LastDataProgressUtc);
+
+public sealed record TransferHeartbeatSnapshot(
+    DateTime CapturedUtc,
+    int CompletedCount,
+    int TotalCount,
+    int InFlightWorkers,
+    int PendingPostVerifyCount,
+    int DeferredRecoveryCount,
+    int FailedCount,
+    double EffectiveMBps,
+    TransferStageKind LongestWaitingStage,
+    double LongestWaitSeconds,
+    string LongestWaitingPath)
+{
+    public string FormatHeartbeatLine()
+    {
+        string waitNote = LongestWaitSeconds >= 2.0 && LongestWaitingStage != TransferStageKind.Idle
+            ? $" / 最長待機: {TransferStageWatchdog.FormatStageLabel(LongestWaitingStage)} ({LongestWaitSeconds:0.0}s) {LongestWaitingPath}"
+            : "";
+        return $"[転送状況] 完了 {CompletedCount:N0}/{TotalCount:N0}・稼働ワーカー {InFlightWorkers}・確認待ち {PendingPostVerifyCount}・復旧待ち {DeferredRecoveryCount}・失敗 {FailedCount}・実効 {EffectiveMBps:0.00} MB/s{waitNote}";
+    }
+}
+
+/// <summary>
+/// v2.7.1 (P1-01): 転送中の長時間沈黙（6分無出力等）を根絶するための工程監視・5秒ハートビート・
+/// 工程全体タイムアウト予算算出エンジン。正常転送ホットパスではロックフリー辞書更新のみで極低オーバーヘッドを維持する。
+/// </summary>
+public sealed class TransferStageWatchdog
+{
+    private sealed class MutableWorkerState
+    {
+        public TransferStageKind Stage;
+        public string RemotePath = "";
+        public long StageStartTicks;
+        public long LastActivityTicks;
+        public long LastDataProgressTicks;
+    }
+
+    private readonly ConcurrentDictionary<int, MutableWorkerState> _workers = new();
+    private readonly Func<DateTime> _utcNow;
+    private long _lastAnyLogEmittedTicks;
+    private long _longestObservedSilenceTicks;
+    private int _heartbeatCount;
+
+    public TransferStageWatchdog(Func<DateTime>? utcNowProvider = null)
+    {
+        _utcNow = utcNowProvider ?? (() => DateTime.UtcNow);
+        _lastAnyLogEmittedTicks = _utcNow().Ticks;
+    }
+
+    public int HeartbeatCount => Volatile.Read(ref _heartbeatCount);
+    public TimeSpan LongestObservedLogSilence => TimeSpan.FromTicks(Volatile.Read(ref _longestObservedSilenceTicks));
+
+    public static string FormatStageLabel(TransferStageKind stage) => stage switch
+    {
+        TransferStageKind.Connect => "接続",
+        TransferStageKind.UploadStor => "ファイル送信",
+        TransferStageKind.DownloadRetr => "ファイル受信",
+        TransferStageKind.ExistenceProbe => "存在確認",
+        TransferStageKind.SizeVerify => "サイズ確認",
+        TransferStageKind.DirectoryListing => "一覧取得",
+        TransferStageKind.OverwriteConfirm => "上書き確認",
+        TransferStageKind.OldStaging => "旧版退避",
+        TransferStageKind.FinalSwap => "最終切替",
+        TransferStageKind.PostPublishVerify => "公開後確認",
+        TransferStageKind.Rollback => "ロールバック",
+        TransferStageKind.RecoveryJournal => "復旧ジャーナル",
+        TransferStageKind.TempCleanup => "一時ファイル清掃",
+        TransferStageKind.AutoRecovery => "自動復旧",
+        _ => "待機"
+    };
+
+    public static TimeSpan? ComputeStageTimeoutBudget(
+        TransferStageKind stage,
+        double? observedRttMs,
+        bool isStrictSafe)
+    {
+        double rttMs = observedRttMs is > 1.0 and < 5000.0 ? observedRttMs.Value : 120.0;
+        double rttFactor = Math.Clamp(rttMs / 100.0, 1.0, 3.0);
+        return stage switch
+        {
+            TransferStageKind.UploadStor or TransferStageKind.DownloadRetr => null,
+            TransferStageKind.PostPublishVerify => TimeSpan.FromSeconds(
+                isStrictSafe ? Math.Clamp(12.0 * rttFactor, 12.0, 25.0) : Math.Clamp(5.0 * rttFactor, 5.0, 10.0)),
+            TransferStageKind.ExistenceProbe or TransferStageKind.SizeVerify => TimeSpan.FromSeconds(
+                isStrictSafe ? Math.Clamp(12.0 * rttFactor, 12.0, 24.0) : Math.Clamp(6.0 * rttFactor, 6.0, 12.0)),
+            TransferStageKind.TempCleanup => TimeSpan.FromSeconds(Math.Clamp(5.0 * rttFactor, 5.0, 10.0)),
+            TransferStageKind.Connect => TimeSpan.FromSeconds(12.0),
+            _ => TimeSpan.FromSeconds(isStrictSafe ? 20.0 : 12.0)
+        };
+    }
+
+    public void EnterStage(int workerId, TransferStageKind stage, string? remotePath = null)
+    {
+        long now = _utcNow().Ticks;
+        var st = _workers.GetOrAdd(workerId, _ => new MutableWorkerState());
+        st.Stage = stage;
+        st.RemotePath = remotePath ?? st.RemotePath;
+        Volatile.Write(ref st.StageStartTicks, now);
+        Volatile.Write(ref st.LastActivityTicks, now);
+        if (stage is TransferStageKind.UploadStor or TransferStageKind.DownloadRetr)
+        {
+            Volatile.Write(ref st.LastDataProgressTicks, now);
+        }
+    }
+
+    public void TouchDataProgress(int workerId)
+    {
+        if (_workers.TryGetValue(workerId, out var st))
+        {
+            long now = _utcNow().Ticks;
+            Volatile.Write(ref st.LastActivityTicks, now);
+            Volatile.Write(ref st.LastDataProgressTicks, now);
+        }
+    }
+
+    public void MarkWorkerIdle(int workerId)
+    {
+        if (_workers.TryGetValue(workerId, out var st))
+        {
+            long now = _utcNow().Ticks;
+            st.Stage = TransferStageKind.Idle;
+            st.RemotePath = "";
+            Volatile.Write(ref st.StageStartTicks, now);
+            Volatile.Write(ref st.LastActivityTicks, now);
+        }
+    }
+
+    public void RemoveWorker(int workerId) => _workers.TryRemove(workerId, out _);
+
+    public void RecordLogEmitted()
+    {
+        long now = _utcNow().Ticks;
+        long prev = Interlocked.Exchange(ref _lastAnyLogEmittedTicks, now);
+        long silence = Math.Max(0, now - prev);
+        long maxPrev;
+        while (silence > (maxPrev = Volatile.Read(ref _longestObservedSilenceTicks)))
+        {
+            if (Interlocked.CompareExchange(ref _longestObservedSilenceTicks, silence, maxPrev) == maxPrev) break;
+        }
+    }
+
+    public bool ShouldEmitHeartbeat(TimeSpan interval)
+    {
+        long now = _utcNow().Ticks;
+        long last = Volatile.Read(ref _lastAnyLogEmittedTicks);
+        return (now - last) >= interval.Ticks;
+    }
+
+    public TransferHeartbeatSnapshot CaptureHeartbeatSnapshot(
+        int completedCount,
+        int totalCount,
+        int pendingPostVerifyCount,
+        int deferredRecoveryCount,
+        int failedCount,
+        double effectiveMBps)
+    {
+        DateTime nowUtc = _utcNow();
+        long nowTicks = nowUtc.Ticks;
+        int activeCount = 0;
+        TransferStageKind longestStage = TransferStageKind.Idle;
+        double longestSec = 0.0;
+        string longestPath = "";
+
+        foreach (var kv in _workers)
+        {
+            var st = kv.Value;
+            var stage = st.Stage;
+            if (stage == TransferStageKind.Idle) continue;
+            activeCount++;
+            long started = Volatile.Read(ref st.StageStartTicks);
+            double elapsedSec = Math.Max(0.0, TimeSpan.FromTicks(nowTicks - started).TotalSeconds);
+            if (elapsedSec > longestSec)
+            {
+                longestSec = elapsedSec;
+                longestStage = stage;
+                longestPath = st.RemotePath;
+            }
+        }
+
+        Interlocked.Increment(ref _heartbeatCount);
+        return new TransferHeartbeatSnapshot(
+            nowUtc, completedCount, totalCount, activeCount,
+            pendingPostVerifyCount, deferredRecoveryCount, failedCount,
+            effectiveMBps, longestStage, longestSec, longestPath);
+    }
+
+    public IReadOnlyList<WorkerStageEntry> CaptureActiveWorkers()
+    {
+        var list = new List<WorkerStageEntry>();
+        foreach (var kv in _workers)
+        {
+            var st = kv.Value;
+            if (st.Stage == TransferStageKind.Idle) continue;
+            list.Add(new WorkerStageEntry(
+                kv.Key,
+                st.Stage,
+                st.RemotePath,
+                new DateTime(Volatile.Read(ref st.StageStartTicks), DateTimeKind.Utc),
+                new DateTime(Volatile.Read(ref st.LastActivityTicks), DateTimeKind.Utc),
+                new DateTime(Volatile.Read(ref st.LastDataProgressTicks), DateTimeKind.Utc)));
+        }
+        return list;
     }
 }

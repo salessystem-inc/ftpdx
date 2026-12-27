@@ -1062,38 +1062,84 @@ internal static class DesktopDialogs
 
         Action<string?>? refreshRetainedHistoryUi = null;
         Action? syncPendingSelectedDetail = null;
-        async Task ReloadEntriesAsync()
+        async Task ReloadEntriesCoreAsync(bool rethrowOnError)
         {
             string? prevSelectedId = (lvEntries.SelectedItem as UploadJournalEntry)?.Id;
+            IReadOnlyList<UploadJournalEntry> latest;
+            try
+            {
+                latest = await engine.GetPendingRecoveryEntriesAsync();
+            }
+            catch (Exception ex)
+            {
+                if (rethrowOnError) throw;
+                await ShowMessageAsync(dlg, T("recovery.title"), T("recovery.load_err", ex.Message), theme, isError: true);
+                refreshRetainedHistoryUi?.Invoke(null);
+                syncPendingSelectedDetail?.Invoke();
+                NotifyRecoveryTextOrVisibilityChanged();
+                RefreshButtons();
+                return;
+            }
             batchLiveStatuses.Clear();
             entries.Clear();
             candidates.Clear();
             lastStatus = null;
-            syncPendingSelectedDetail?.Invoke();
-            try
+            foreach (var e in latest) entries.Add(e);
+            int nextIdx = RecoveryAndDetailLayoutHelper.ResolveReloadSelectedEntryIndex(
+                entries.Select(x => x.Id).ToList(), prevSelectedId);
+            lvEntries.SelectedIndex = nextIdx;
+            if (nextIdx < 0)
             {
-                var latest = await engine.GetPendingRecoveryEntriesAsync();
-                foreach (var e in latest) entries.Add(e);
-                int nextIdx = RecoveryAndDetailLayoutHelper.ResolveReloadSelectedEntryIndex(
-                    entries.Select(x => x.Id).ToList(), prevSelectedId);
-                lvEntries.SelectedIndex = nextIdx;
-                if (nextIdx < 0)
-                {
-                    lblHint.Text = T("recovery.none");
-                }
-                else if (lvEntries.SelectedItem is UploadJournalEntry nextSel)
-                {
-                    UpdateHintForEntry(nextSel, null);
-                }
+                lblHint.Text = T("recovery.none");
             }
-            catch (Exception ex)
+            else if (lvEntries.SelectedItem is UploadJournalEntry nextSel)
             {
-                await ShowMessageAsync(dlg, T("recovery.title"), T("recovery.load_err", ex.Message), theme, isError: true);
+                UpdateHintForEntry(nextSel, null);
             }
             refreshRetainedHistoryUi?.Invoke(null);
             syncPendingSelectedDetail?.Invoke();
             NotifyRecoveryTextOrVisibilityChanged();
             RefreshButtons();
+        }
+
+        Task ReloadEntriesAsync() => ReloadEntriesCoreAsync(rethrowOnError: false);
+
+        async Task InvalidateAndRefreshAfterRecoveryFailureAsync(
+            IReadOnlyCollection<string>? affectedEntryIds,
+            bool invalidateAllOnBatch)
+        {
+            await RecoveryAndDetailLayoutHelper.InvalidateAndRefreshAfterRecoveryFailureCoreAsync(
+                liveStatusCache: batchLiveStatuses,
+                affectedEntryIds: affectedEntryIds,
+                invalidateAllOnBatch: invalidateAllOnBatch,
+                getCurrentSelectedEntryId: () => (lvEntries.SelectedItem as UploadJournalEntry)?.Id,
+                clearCurrentViewAndDisableActions: () =>
+                {
+                    lastStatus = null;
+                    candidates.Clear();
+                    if (lvEntries.SelectedItem is UploadJournalEntry curSel)
+                        UpdateHintForEntry(curSel, null);
+                    else
+                    {
+                        lblHint.Text = entries.Count == 0 ? T("recovery.none") : T("recovery.inspect_hint");
+                        NotifyRecoveryTextOrVisibilityChanged();
+                    }
+                    syncPendingSelectedDetail?.Invoke();
+                    RefreshButtons();
+                },
+                reloadEntriesAsync: () => ReloadEntriesCoreAsync(rethrowOnError: true),
+                onReloadFailed: reloadEx =>
+                {
+                    if (lvEntries.SelectedItem is not UploadJournalEntry curSel || !batchLiveStatuses.ContainsKey(curSel.Id))
+                    {
+                        lastStatus = null;
+                        candidates.Clear();
+                        lblHint.Text = T("recovery.load_err", reloadEx.Message);
+                        syncPendingSelectedDetail?.Invoke();
+                        NotifyRecoveryTextOrVisibilityChanged();
+                    }
+                    RefreshButtons();
+                });
         }
 
         List<FtpTransferEngine.ExpectedCandidateMetadata> BuildExpectedMeta()
@@ -1127,6 +1173,7 @@ internal static class DesktopDialogs
         btnAutoRecoverAll.Click += async (_, _) =>
         {
             if (!engine.IsConnected) return;
+            var snapIds = entries.Select(x => x.Id).ToList();
             busy = true; RefreshButtons();
             try
             {
@@ -1159,6 +1206,7 @@ internal static class DesktopDialogs
             }
             catch (Exception ex)
             {
+                await InvalidateAndRefreshAfterRecoveryFailureAsync(snapIds, invalidateAllOnBatch: true);
                 await ShowMessageAsync(dlg, T("recovery.title"), ex.Message, theme, isError: true);
             }
             finally { busy = false; RefreshButtons(); }
@@ -1329,72 +1377,136 @@ internal static class DesktopDialogs
         btnRestore.Click += async (_, _) =>
         {
             if (lastStatus == null || lvCandidates.SelectedItem is not FtpTransferEngine.RecoveryCandidateItem cand || cand.Kind == "MAIN") return;
-            if (!await ShowConfirmAsync(dlg, T("recovery.title"), T("recovery.confirm_restore_selected", cand.Kind, cand.RemotePath, lastStatus.Entry.RemotePath), theme)) return;
+            var targetStatus = lastStatus;
+            string targetEntryId = targetStatus.Entry.Id;
+            if (!await ShowConfirmAsync(dlg, T("recovery.title"), T("recovery.confirm_restore_selected", cand.Kind, cand.RemotePath, targetStatus.Entry.RemotePath), theme)) return;
+            var expectedMeta = BuildExpectedMeta();
             busy = true; RefreshButtons();
             try
             {
-                await engine.ResolveRecoveryRestoreCandidateAsync(lastStatus.Entry.Id, cand.RemotePath, cand.Kind, log, CancellationToken.None, lastStatus.Entry.UpdatedAtUtc, BuildExpectedMeta());
+                await engine.ResolveRecoveryRestoreCandidateAsync(
+                    entryId: targetEntryId,
+                    candidateRemotePath: cand.RemotePath,
+                    candidateKind: cand.Kind,
+                    log: log,
+                    ct: CancellationToken.None,
+                    expectedUpdatedAtUtc: targetStatus.Entry.UpdatedAtUtc,
+                    expectedMetadata: expectedMeta);
                 await ReloadEntriesAsync();
             }
-            catch (Exception ex) { await ShowMessageAsync(dlg, T("recovery.title"), ex.Message, theme, isError: true); }
+            catch (Exception ex)
+            {
+                await InvalidateAndRefreshAfterRecoveryFailureAsync(new[] { targetEntryId }, invalidateAllOnBatch: false);
+                await ShowMessageAsync(dlg, T("recovery.title"), ex.Message, theme, isError: true);
+            }
             finally { busy = false; RefreshButtons(); }
         };
 
         btnDeleteOne.Click += async (_, _) =>
         {
             if (lastStatus == null || lvCandidates.SelectedItem is not FtpTransferEngine.RecoveryCandidateItem cand || cand.Kind == "MAIN") return;
+            var targetStatus = lastStatus;
+            string targetEntryId = targetStatus.Entry.Id;
             if (!await ShowConfirmAsync(dlg, T("recovery.title"), T("recovery.confirm_delete_selected", cand.Kind, cand.RemotePath), theme, dangerAccent: true)) return;
+            var expectedMeta = BuildExpectedMeta();
             busy = true; RefreshButtons();
             try
             {
-                await engine.ResolveRecoveryDeleteSingleCandidateAsync(lastStatus.Entry.Id, cand.RemotePath, log, CancellationToken.None, lastStatus.Entry.UpdatedAtUtc, BuildExpectedMeta());
+                await engine.ResolveRecoveryDeleteSingleCandidateAsync(
+                    entryId: targetEntryId,
+                    candidateRemotePath: cand.RemotePath,
+                    log: log,
+                    ct: CancellationToken.None,
+                    expectedUpdatedAtUtc: targetStatus.Entry.UpdatedAtUtc,
+                    expectedMetadata: expectedMeta);
                 await ReloadEntriesAsync();
             }
-            catch (Exception ex) { await ShowMessageAsync(dlg, T("recovery.title"), ex.Message, theme, isError: true); }
+            catch (Exception ex)
+            {
+                await InvalidateAndRefreshAfterRecoveryFailureAsync(new[] { targetEntryId }, invalidateAllOnBatch: false);
+                await ShowMessageAsync(dlg, T("recovery.title"), ex.Message, theme, isError: true);
+            }
             finally { busy = false; RefreshButtons(); }
         };
 
         btnKeepMain.Click += async (_, _) =>
         {
             if (lastStatus == null) return;
-            var auxPaths = lastStatus.Candidates.Where(c => c.Kind != "MAIN" && c.Existence == RemoteFileExistence.Exists).Select(c => c.RemotePath).ToList();
+            var targetStatus = lastStatus;
+            string targetEntryId = targetStatus.Entry.Id;
+            var auxPaths = targetStatus.Candidates.Where(c => c.Kind != "MAIN" && c.Existence == RemoteFileExistence.Exists).Select(c => c.RemotePath).ToList();
             string listStr = auxPaths.Count > 0 ? string.Join("\n", auxPaths) : "(none)";
-            if (!await ShowConfirmAsync(dlg, T("recovery.title"), T("recovery.confirm_keep_main_list", lastStatus.Entry.RemotePath, listStr), theme, dangerAccent: true)) return;
+            if (!await ShowConfirmAsync(dlg, T("recovery.title"), T("recovery.confirm_keep_main_list", targetStatus.Entry.RemotePath, listStr), theme, dangerAccent: true)) return;
+            var expectedMeta = BuildExpectedMeta();
             busy = true; RefreshButtons();
             try
             {
-                await engine.ResolveRecoveryKeepMainAsync(lastStatus.Entry.Id, auxPaths, log, CancellationToken.None, lastStatus.Entry.UpdatedAtUtc, BuildExpectedMeta());
+                await engine.ResolveRecoveryKeepMainAsync(
+                    entryId: targetEntryId,
+                    approvedDeletePaths: auxPaths,
+                    log: log,
+                    ct: CancellationToken.None,
+                    expectedUpdatedAtUtc: targetStatus.Entry.UpdatedAtUtc,
+                    expectedMetadata: expectedMeta);
                 await ReloadEntriesAsync();
             }
-            catch (Exception ex) { await ShowMessageAsync(dlg, T("recovery.title"), ex.Message, theme, isError: true); }
+            catch (Exception ex)
+            {
+                await InvalidateAndRefreshAfterRecoveryFailureAsync(new[] { targetEntryId }, invalidateAllOnBatch: false);
+                await ShowMessageAsync(dlg, T("recovery.title"), ex.Message, theme, isError: true);
+            }
             finally { busy = false; RefreshButtons(); }
         };
 
         btnKeepAll.Click += async (_, _) =>
         {
             if (lastStatus == null) return;
-            if (!await ShowConfirmAsync(dlg, T("recovery.title"), T("recovery.confirm_keep_all_unlock", lastStatus.Entry.RemotePath), theme)) return;
+            var targetStatus = lastStatus;
+            string targetEntryId = targetStatus.Entry.Id;
+            if (!await ShowConfirmAsync(dlg, T("recovery.title"), T("recovery.confirm_keep_all_unlock", targetStatus.Entry.RemotePath), theme)) return;
+            var expectedMeta = BuildExpectedMeta();
             busy = true; RefreshButtons();
             try
             {
-                await engine.ResolveRecoveryKeepAllUnlockAsync(lastStatus.Entry.Id, log, CancellationToken.None, lastStatus.Entry.UpdatedAtUtc, BuildExpectedMeta());
+                await engine.ResolveRecoveryKeepAllUnlockAsync(
+                    entryId: targetEntryId,
+                    log: log,
+                    ct: CancellationToken.None,
+                    expectedUpdatedAtUtc: targetStatus.Entry.UpdatedAtUtc,
+                    expectedMetadata: expectedMeta);
                 await ReloadEntriesAsync();
             }
-            catch (Exception ex) { await ShowMessageAsync(dlg, T("recovery.title"), ex.Message, theme, isError: true); }
+            catch (Exception ex)
+            {
+                await InvalidateAndRefreshAfterRecoveryFailureAsync(new[] { targetEntryId }, invalidateAllOnBatch: false);
+                await ShowMessageAsync(dlg, T("recovery.title"), ex.Message, theme, isError: true);
+            }
             finally { busy = false; RefreshButtons(); }
         };
 
         btnCloseGone.Click += async (_, _) =>
         {
             if (lastStatus == null) return;
-            if (!await ShowConfirmAsync(dlg, T("recovery.title"), T("recovery.confirm_close_all_gone", lastStatus.Entry.RemotePath), theme)) return;
+            var targetStatus = lastStatus;
+            string targetEntryId = targetStatus.Entry.Id;
+            if (!await ShowConfirmAsync(dlg, T("recovery.title"), T("recovery.confirm_close_all_gone", targetStatus.Entry.RemotePath), theme)) return;
+            var expectedMeta = BuildExpectedMeta();
             busy = true; RefreshButtons();
             try
             {
-                await engine.ResolveRecoveryCloseWhenAllGoneAsync(lastStatus.Entry.Id, log, CancellationToken.None, lastStatus.Entry.UpdatedAtUtc, BuildExpectedMeta());
+                await engine.ResolveRecoveryCloseWhenAllGoneAsync(
+                    entryId: targetEntryId,
+                    log: log,
+                    ct: CancellationToken.None,
+                    expectedUpdatedAtUtc: targetStatus.Entry.UpdatedAtUtc,
+                    expectedMetadata: expectedMeta);
                 await ReloadEntriesAsync();
             }
-            catch (Exception ex) { await ShowMessageAsync(dlg, T("recovery.title"), ex.Message, theme, isError: true); }
+            catch (Exception ex)
+            {
+                await InvalidateAndRefreshAfterRecoveryFailureAsync(new[] { targetEntryId }, invalidateAllOnBatch: false);
+                await ShowMessageAsync(dlg, T("recovery.title"), ex.Message, theme, isError: true);
+            }
             finally { busy = false; RefreshButtons(); }
         };
 

@@ -1,3 +1,45 @@
+## [2.7.1] - 2026-12-27
+
+### v2.7.0 精査監査による重要修正 4 件（工程監視完全結線・タイムアウトソケット隔離・直接切替公開後確認整合・Windows 手動復元結合テスト修正）
+- **`src/FTPDX.Core/FtpTransferEngine.cs`**（`TransferStageWatchdog` 完全結線＆アイドル解放）:
+  - `UploadFileAtomicSafeAsync` へ `onStageChanged` を追加して `ExecuteJobsAsync` の `stageWatchdog` と全工程（`SizeVerify` / `ExistenceProbe` / `FinalSwap` / `PostPublishVerify` / `AutoRecovery`）を結線。
+  - `streamProgress` 内で `stageWatchdog.TouchDataProgress(workerIdx)` を更新し、`processJobAsync` の `finally` で `stageWatchdog.MarkWorkerIdle(workerIdx)` を確実に呼び出すことで、完了済みワーカーがハートビートログ上で「待機中」と誤表示され続ける不具合を解消。
+- **`src/FTPDX.Core/UploadRecoveryJournal.cs` / `TransferPerformanceEngine.cs` / `FtpTransferEngine.cs`**（タイムアウト接続のソケット不整合防止）:
+  - `NonRetryableTransferException` および `RetryExecutionResult` に `RequiresClientReset` を追加。`PostPublishVerify` 工程タイムアウト時は `requiresClientReset: true` を設定し、`ExecuteJobsAsync` 側で該当クライアントを `QuarantineClient`＋`DisposeCurrentAsync` で安全隔離・破棄してから次ジョブへ進むよう強化（制御ソケットの未読応答汚染を防止）。
+- **`src/FTPDX.Core/FtpTransferEngine.cs`**（直接切替時の公開後確認 `-1/-2` 挙動統一）:
+  - `StandardSafe` の直接切替（`TEMP -> MAIN`）で `VerifyPublishedMainSizeAsync` が例外ではなく `-1`/`-2` を返した場合も、2 段階切替と同一に `Swapped` 状態のまま遅延再検証キューへ投入するよう統一（`StrictSafe` は従来どおり即時 `ManualReviewRequired` で保護）。
+- **`tests/FTPDX.Tests/WindowsInstallerAndIntegrationTests.cs`**（手動復元結合テストの `UpdatedAtUtc` 整合修正）:
+  - `V270_P2_01_WindowsManualRecoveryRestore_...` で `UploadRecoveryJournal.UpsertStrict()` が内部で更新した後の `entry.UpdatedAtUtc` を `expectedUpdatedAtUtc` へ渡すよう修正（マイクロ秒差による CI 誤失敗を未然解消）。
+- **`tests/FTPDX.Core.Tests/AutoRecovery3Tests.cs`**（Core 968 → 969 件）:
+  - `V271_StageTimeoutRequiresClientReset_DirectSwapUnverifiedSizeDefersInStandardMode_AndWatchdogIdleCleanup` を追加。
+
+## [2.7.0] - 2026-12-27
+
+### 実機757ファイル転送解析に基づく抜本高速化＆転送中自動復旧実用化（P1×5・P2×1＋GUI残存2件統合）
+- **P1-01 ログ無出力根絶・工程監視・工程全体タイムアウト (`AutoRecovery3Engine.cs` / `FtpTransferEngine.cs` / `MainForm.cs`)**:
+  - `TransferStageWatchdog`（ワーカー別現在工程・開始時刻・実データ進捗・5秒間隔集約ハートビートログ `[転送状況]`）を実装。
+  - 実測 RTT とモードに応じた工程全体の上限予算 `ComputeStageTimeoutBudget()` を導入し、大容量ファイル送信 (`UploadStor` / `DownloadRetr`) には一律総時間上限を課さず、公開後確認 (`PostPublishVerify`) のみを StandardSafe で動的 5〜10 秒上限（StrictSafe は 12〜25 秒）へ制限。
+  - Windows 版 `MainForm` へ UI ログ投入／排出時刻トラッキングを追加し、エンジン沈黙と UI タイマー停止を切り分け可能化。
+- **P1-02 StandardSafe 正常上書き経路の抜本高速化 (`FtpTransferEngine.cs`)**:
+  - `StandardSafe`（旧版退避・ローカルバックアップ・連携保全不要時）では `PreferTwoStageOverwriteStaging` を既定オフとし、安全な `TEMP → MAIN` 直接改名切替を優先（POSIX 置換非対応サーバーはセッション内で自動学習して 2 段階安全切替へフォールバック）。`StrictSafe` は従来の同期 2 段階安全切替を維持。
+  - 公開後サイズ確認 (`PostPublishVerify`) が上限時間を超過した場合、`StandardSafe` ではワーカーを長時間占有せず旧版保護のまま確認待ちキューへ移行し他ファイルの転送を継続。
+- **P1-03 Auto-Recovery 転送中自動復旧キューの接続 (`UploadRecoveryJournal.cs` / `TransferPerformanceEngine.cs` / `FtpTransferEngine.cs`)**:
+  - `NonRetryableTransferException` と `RetryExecutionResult` に `IsTransientDeferredRecoverable`・`DeferReverifyUntilUtc` を追加し、`StandardSafe` の `FinalSwapPreCheck` 通信応答不明および `PostPublishVerify` タイムアウトを失敗確定にせず `ManagedWorkerPool` の遅延再検証キュー (`DeferForReverify = true`) へ自動投入するよう接続（実競合・改変・認証拒否・証明書拒否の保護停止は維持）。
+- **P1-04 Auto-Command 確認コマンド大幅削減 (`FtpTransferEngine.cs`)**:
+  - `CheckRemoteFileExistsThreeStateFtpCoreAsync` で `fileExists == false` 直後の重複 `getFileSizeAsync` (`SIZE` 二重発行) を撤廃。
+  - `IsExplicitPositiveFtpNotFoundMessage()` に Pure-FTPd / ProFTPD (Plesk) の明確な 550 不在応答（`Can't check for file existence`・`cannot stat` 等）を追加。
+  - `CheckMainExistsWithFreshConnectionAsync` へ `parentDirGuaranteedAccessible` を伝播し、復旧プローブコマンド数・時間・同時総接続数・工程別コマンド内訳を `AutoRecovery3SessionDiagnostics` へ正確に計上。
+- **P1-05 Auto-Turbo 1並列縮退からの自動再加速＆プローブ遅延分離 (`TransferPerformanceMonitor.cs` / `FtpTransferEngine.cs`)**:
+  - `ThroughputAutoTurboOptimizer` でサーバー上限確定ではない一時縮退後、健全な完了ウィンドウを確認した際に 1 並列固定に陥らず段階的に自動再加速するよう改善（サーバー上限確定時は上限厳守）。
+  - 単発の確認プローブ遅延だけで Auto-Turbo を即時縮退させず、真の 421/429/503 と連続プローブタイムアウトを分離。
+- **GUI 残存 2 件統合修正 (`ThemePalette.cs` / `MainForm.cs` / `DesktopDialogs.cs`)**:
+  - Windows 版手動復元ボタン (`btnRestoreSelected.Click`) の引数順序逆転（`cand.Kind`, `cand.RemotePath`）を修正し、名前付き引数で `ResolveRecoveryRestoreCandidateAsync` を呼ぶ `MainForm.InvokeManualRecoveryRestoreAsync()` へ統一（他 4 種の手動復旧呼び出しも名前付き引数化）。
+  - Windows / Avalonia 双方の復旧操作 6 種（復元・個別削除・本ファイル採用・全保持ロック解除・対象なしクローズ・一括自動復旧）失敗時に、共通ヘルパー `InvalidateAndRefreshAfterRecoveryFailureCoreAsync()` で古い検証キャッシュを即座に無効化し最新ジャーナルを再読み込み（再読み込み失敗時も旧キャッシュ復活を防止）。
+- **回帰テスト拡充（Core 964 → 968 件、Windows 固有 44 → 46 件）**:
+  - Core: `TransferStageWatchdog`・`PostPublishVerify` 遅延確認待ち分離・重複 `SIZE` 撤廃＆Plesk 550 分類・Auto-Turbo 1並列縮退からの自動再加速の 4 試験を追加。
+  - Windows (`FTPDX.Tests`): 実ループバック WebDAV＋実 `FtpTransferEngine`＋実 `UploadRecoveryJournal` 上で本番 `MainForm.InvokeManualRecoveryRestoreAsync` による OLD/TEMP 復元＆TEMP サイズ検証、および復旧操作失敗・再読込失敗時のキャッシュ無効化 2 試験を追加。
+- ジャーナル Schema 13・保全マニフェスト Schema 3・TLS/SSH セキュリティ保護・既存ポップアップレイアウトは維持。
+
 ## [2.6.45] - 2026-12-27
 
 ### Avalonia 警告文変更後の遅延レイアウト再計測＆再検証失敗時の古い検証キャッシュ完全無効化（GUI P2×2 解消・Core エンジン非変更）

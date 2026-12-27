@@ -3344,6 +3344,57 @@ public sealed class ThroughputAutoTurboOptimizer
         int queueTailThreshold = Math.Max(_minRemainingJobsToProbe, currentTargetWorkers * _queueTailLockMultiplier);
         bool isQueueTail = remainingPendingJobs < queueTailThreshold;
 
+        // v2.7.0 (P1-05): 一時的な通信障害・確認遅延で 1 並列等の低並列へ縮退した後、
+        // サーバー上限確定 (hasConfirmedServerCap) ではない状態で健全な完了ウィンドウが復帰した場合は、
+        // 1 並列に固定されたまま抜け出せなくなる問題を解消し、段階的に自動再加速する。
+        if (_phaseState == AutoTurboPhaseState.Throttled &&
+            !hasConfirmedServerCap &&
+            !isQueueTail &&
+            currentTargetWorkers < effectiveSafetyCeiling)
+        {
+            bool hasRecoveredProgress = deltaFiles > 0 || rawMbps >= 0.05;
+            if (!hasRecoveredProgress)
+            {
+                return NoOpProposal(
+                    currentTargetWorkers,
+                    AutoTurboPhaseState.Throttled,
+                    elapsedSeconds,
+                    windowConsumed: true,
+                    mbps,
+                    fps,
+                    logMessage: $"[回復待機] {currentTargetWorkers}並列：{mbps:0.00} MB/s / {fps:0.0} files/s（完了実績確認後に再加速）",
+                    detailedOnly: true);
+            }
+            if (_postThrottleCleanWindowsRequired > 0)
+            {
+                _postThrottleCleanWindowsRequired--;
+                return AttachCandidateSample(new ThroughputAdjustmentProposal(
+                    AutoTurboSpeedAction.None, currentTargetWorkers, AutoTurboPhaseState.Throttled,
+                    mbps, fps, null,
+                    $"[回復確認] {currentTargetWorkers}並列：{mbps:0.00} MB/s / {fps:0.0} files/s（減速後の安定動作を確認、次区間で自動再加速）",
+                    IsDetailedLogOnly: false, WindowConsumed: true, EvaluationElapsedSec: elapsedSeconds,
+                    RequiresLimitChange: false, CommitStateChangeOnApproval: true,
+                    UpdateBaselineOnCommit: true, mbps, fps, dominantBucket,
+                    UpdateBestOnCommit: true, currentTargetWorkers, score, mbps, fps, dominantBucket,
+                    NextIsProbingDown: false, _preDownProbeWorkers, _preDownProbeScore, _preDownProbeMBps, _preDownProbeFilesPerSec,
+                    NextConsecutiveDegradations: 0, UpdateLastChangeElapsedOnCommit: false));
+            }
+            int recoverNext = ComputeNextStepSize(currentTargetWorkers, effectiveSafetyCeiling, dominantBucket);
+            if (recoverNext > currentTargetWorkers)
+            {
+                return AttachCandidateSample(new ThroughputAdjustmentProposal(
+                    AutoTurboSpeedAction.RampUp, recoverNext, AutoTurboPhaseState.RampingUp,
+                    mbps, fps, null,
+                    $"[通信回復・自動再加速] {currentTargetWorkers}並列：{mbps:0.00} MB/s / {fps:0.0} files/s → [⚡ 自動再加速] {currentTargetWorkers} → {recoverNext}並列",
+                    IsDetailedLogOnly: false, WindowConsumed: true, EvaluationElapsedSec: elapsedSeconds,
+                    RequiresLimitChange: true, CommitStateChangeOnApproval: true,
+                    UpdateBaselineOnCommit: true, mbps, fps, dominantBucket,
+                    UpdateBestOnCommit: true, currentTargetWorkers, score, mbps, fps, dominantBucket,
+                    NextIsProbingDown: false, _preDownProbeWorkers, _preDownProbeScore, _preDownProbeMBps, _preDownProbeFilesPerSec,
+                    NextConsecutiveDegradations: 0, UpdateLastChangeElapsedOnCommit: true));
+            }
+        }
+
         if (!_hasBaseline || !_bestWorkers.HasValue)
         {
             // P2-06 (v1.7.1): 初期探索でもキュー終盤 (isQueueTail) は追加接続を行わず現在値で収束する

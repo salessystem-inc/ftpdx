@@ -33,10 +33,32 @@ public enum RollbackOutcome
 public sealed class NonRetryableTransferException : IOException
 {
     public SafeUploadOutcome Outcome { get; }
-    public NonRetryableTransferException(SafeUploadOutcome outcome, string message, Exception? inner = null)
+    /// <summary>
+    /// v2.7.0 (P1-03): 恒久的な安全停止（実競合・改変・認証拒否等）ではなく、
+    /// 一時通信応答不明や公開後確認タイムアウト等により遅延再検証キューへ投入して
+    /// 転送中自動復旧で解決可能な状態であることを示すフラグ。
+    /// </summary>
+    public bool IsTransientDeferredRecoverable { get; }
+    public DateTime? DeferReverifyUntilUtc { get; }
+    /// <summary>
+    /// v2.7.1: 工程上限タイムアウト等で通信クライアントの制御ソケットが不整合になり得る場合、
+    /// 次ジョブへ再利用せずワーカー接続を隔離・破棄してクリーン再接続させるためのフラグ。
+    /// </summary>
+    public bool RequiresClientReset { get; }
+
+    public NonRetryableTransferException(
+        SafeUploadOutcome outcome,
+        string message,
+        Exception? inner = null,
+        bool isTransientDeferredRecoverable = false,
+        DateTime? deferReverifyUntilUtc = null,
+        bool requiresClientReset = false)
         : base(message, inner)
     {
         Outcome = outcome;
+        IsTransientDeferredRecoverable = isTransientDeferredRecoverable;
+        DeferReverifyUntilUtc = deferReverifyUntilUtc;
+        RequiresClientReset = requiresClientReset;
     }
 }
 
