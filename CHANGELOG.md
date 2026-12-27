@@ -1,3 +1,11 @@
+## [2.7.6] - 2026-12-28
+
+### `FtpTransferEngine.cs` ビルドエラー 2 件修正（CS0841 / CS0029 解消・全 3 OS ビルド対応）
+- **`src/FTPDX.Core/FtpTransferEngine.cs`**:
+  - `RecoverSinglePendingUploadCoreV2Async` 冒頭の `PathOperationLock` 分岐へ誤挿入されていた `if (observedResolutionConfirmedSwapped)` を除去し、本来の復旧完了箇所（`observedResolutionConfirmedSwapped` 宣言後の最終 `RemoveStrict` 直前）へ正しく配置（CS0841 解消）。
+  - `TryRecoverBlockingEntryForReuploadAsync` の `OldStagedConfirmed` 工程再開経路において、`Task` 返却の `recOps.EnsureRemoteFileDeletedStrictAsync(...)` の戻り値を `bool` 代入していた箇所を `await`＋例外捕捉による `oldCleaned = false` 判定へ修正（CS0029 解消）。
+- v2.7.5 の全機能改善（P1×2・P2×4・Core 974 件・Windows 46 件・Schema 13・マニフェスト Schema 3）はすべて維持。
+
 ## [2.7.5] - 2026-12-28
 
 ### 高速転送・転送中自動復旧経路の完成（v2.7.4 徹底レビュー P1×2・P2×4 完全解消）

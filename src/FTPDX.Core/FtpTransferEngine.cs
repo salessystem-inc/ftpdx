@@ -8705,10 +8705,6 @@ public class FtpTransferEngine : IAsyncDisposable
 
         if (entry.State == UploadJournalState.PathOperationLock)
         {
-            if (observedResolutionConfirmedSwapped)
-            {
-                metrics?.RecordConfirmedSwappedResolved(entry.ExpectedNewSize);
-            }
             UploadRecoveryJournal.RemoveStrict(entry.Id);
             metrics?.RecordAutoResolved(sameProcess: isSameProcessEntry, fromPriorManualReview: isPriorManualReviewReevaluation);
             return true;
@@ -10446,6 +10442,10 @@ public class FtpTransferEngine : IAsyncDisposable
                         ManualReviewReasonCode.LocalBackupVerificationFailed,
                         $"全候補保全の終了履歴 (preservation_completion.json) の保存に失敗したため、履歴断絶を防ぐ目的でジャーナルを削除せず保護しました: {compWriteErr}");
                 }
+            }
+            if (observedResolutionConfirmedSwapped)
+            {
+                metrics?.RecordConfirmedSwappedResolved(entry.ExpectedNewSize);
             }
             UploadRecoveryJournal.RemoveStrict(entry.Id);
             metrics?.RecordAutoResolved(sameProcess: isSameProcessEntry, fromPriorManualReview: isPriorManualReviewReevaluation);
@@ -12834,7 +12834,15 @@ public class FtpTransferEngine : IAsyncDisposable
                                         var oldRemEx = await recOps.CheckExistsThreeStateAsync(claimed.OldRemotePath, true, reuploadBudgetCts.Token).ConfigureAwait(false);
                                         if (oldRemEx == RemoteFileExistence.Exists)
                                         {
-                                            oldCleaned = await recOps.EnsureRemoteFileDeletedStrictAsync(claimed.OldRemotePath, "再開切替後の旧退避ファイル", true, reuploadBudgetCts.Token).ConfigureAwait(false);
+                                            try
+                                            {
+                                                await recOps.EnsureRemoteFileDeletedStrictAsync(claimed.OldRemotePath, "再開切替後の旧退避ファイル", true, reuploadBudgetCts.Token).ConfigureAwait(false);
+                                            }
+                                            catch (OperationCanceledException) when (userCt.IsCancellationRequested) { throw; }
+                                            catch (Exception delEx) when (!IsSessionFatalAuthOrSecurityException(delEx))
+                                            {
+                                                oldCleaned = false;
+                                            }
                                         }
                                     }
                                     if (oldCleaned)

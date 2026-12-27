@@ -1,3 +1,11 @@
+## [2.7.6] - 2026-12-28
+
+### Fix 2 Build Errors in `FtpTransferEngine.cs` (Resolve CS0841 & CS0029 Across All 3 OSes)
+- **`src/FTPDX.Core/FtpTransferEngine.cs`**:
+  - Moved the misplaced `if (observedResolutionConfirmedSwapped)` check out of the early `PathOperationLock` branch in `RecoverSinglePendingUploadCoreV2Async` to the final `RemoveStrict` completion block after the variable's declaration (resolving CS0841).
+  - Fixed `await recOps.EnsureRemoteFileDeletedStrictAsync(...)` (which returns `Task`, not `Task<bool>`) in the `OldStagedConfirmed` resume path using `try`/`catch` to set `oldCleaned = false` on non-fatal deletion errors (resolving CS0029).
+- All v2.7.5 improvements (P1×2, P2×4, 974 Core tests, 46 Windows tests, Journal Schema 13, Manifest Schema 3) remain intact.
+
 ## [2.7.5] - 2026-12-28
 
 ### Complete High-Speed Transfer & In-Batch Auto-Recovery Pathways (v2.7.4 Review P1×2, P2×4 Resolved)
