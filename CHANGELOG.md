@@ -1,3 +1,30 @@
+## [2.7.8] - 2026-12-28
+
+### v2.7.7 徹底レビュー全 8 件（P1×3・P2×5）の完全修正および実エンジン結合試験追加
+- **P1-01 ジョブ由来を接続ID (`OwnerSessionId`) から完全分離 (`UploadRecoveryJournal.cs` / `FtpTransferEngine.cs`)**:
+  - `UploadJournalEntry` に作成時のみ設定され claim で上書きされない不変の `OriginJobId` を追加（Schema 13 後方互換）。
+  - `PublishedAndVerified` による STOR 省略条件を「不変 `OriginJobId` が現在ジョブIDと一致 かつ 現在ジョブ自身が送信証明した SHA-256 とジャーナル `ExpectedNewSha256` が両方非空で完全一致 かつ ローカル送信元変更なし」へ厳格化。同一接続での別バッチ（同サイズ異内容 B）や過去エントリーの claim 再入で STOR を省略する誤認定を根絶。
+- **P1-02 TEMP 工程再開時のサーバー保存用旧版保護＆OLD 確認不能追跡維持 (`FtpTransferEngine.cs`)**:
+  - `OldStagedConfirmed` の TEMP 再開経路で `IsManagedInternalOldTempPath()` を厳格判定し、サーバー保存用旧版（`.bak`・退避フォルダ）への DELE を完全ゼロ化。
+  - 管理用一時 OLD の存在確認が `Unknown` / `DirectoryConflict` またはバックアップ／保全整合 NG の場合はジャーナルを削除せず `OldCleanupPending` として追跡を維持。
+- **P1-03 未完了通信が残る接続の独立・単一所有隔離 (`AutoCommand2Engine.cs` / `FtpTransferEngine.cs`)**:
+  - ファイル成否・モード（StandardSafe / StrictSafe）・ユーザーキャンセルと独立した接続隔離通知 `OnActiveClientNeedsQuarantine` / `FlushQuarantinedClientIfNeeded` を実装。
+  - OLD 清掃の非協調ハング（ファイル自体は `Completed`）や StrictSafe 公開後確認ハングでも確実にクライアントを `DetachWithoutDispose()` で切り離し、`QuarantineClientUntilCompleted()` へ実 `PendingTask` と破棄上限時間（最大 30 秒）および実破棄コールバック `onDisposed` を一元移管。
+- **P2-01 存在確認・TEMP サイズ確認への工程全体タイムアウト＋非協調打ち切り接続 (`FtpTransferEngine.cs`)**:
+  - `VerifyUploadedTempSizeAsync`・`EnsureTempReadyBeforeSwapAsync`・`EnsureMainStillAbsentBeforeFinalSwapAsync` を `BoundedStageTimeoutExecutor` 経由へ接続し、非協調ハング時も工程予算内でワーカー解放・接続隔離を実施。
+- **P2-02 直接置換能力プローブの `Unknown` 共有・クールダウン・接続世代寿命・清掃予算・厳密例外分類 (`AutoRecovery3Engine.cs` / `FtpTransferEngine.cs`)**:
+  - `DirectOverwriteCapabilityCache` を接続世代 `(siteKey, connectionGeneration)` 付き Single-Flight へ刷新し、`Unknown` 結果も待機ワーカー全員で共有＋30 秒クールダウンを適用。
+  - `finally` の管理一時ファイル削除も 6 秒全体予算内に制限し、`ClassifyDirectOverwriteRenameException()` で HTTP 429/503・FTP 4xx・FTP 550 権限拒否を `Unknown`、HTTP 412・FTP 550 既存宛先拒否のみ `ConfirmedUnsupported` へ厳密分離。
+- **P2-03 共有親一覧の高速経路を本番 `FtpRemoteStorageClient` へ接続 (`RemoteStorageClients.cs` / `FtpTransferEngine.cs`)**:
+  - `CheckRemoteFileExistsThreeStateFtpAsync` と `FtpRemoteStorageClient.CheckFileExistsThreeStateAsync` へ `tryGetSharedParentListingAsync` を本番結線し、曖昧 550 受信時に `MetadataCache`＋`ListingCoalescer`（Single-Flight）で共有親一覧を活用（切替直前の最新確認では `allowSharedParentListing: false` で古い一覧を流用しない）。
+- **P2-04 遅延再入時の転送バイト二重計上解消 (`FtpTransferEngine.cs`)**:
+  - ジョブ単位の `jobReportedStreamBytes[jobIndex]` を遅延再検証越しに保持し、再送なし復旧（`PublishedAndVerified`）で `totalBytes` や `perfMonitor` が二重加算されないよう修正（正当な再送開始時のみ前回分を `RecordRetriedBytes` へ振替）。
+- **P2-05 UI ログ最古未表示滞留計測の本番接続＆実同時接続数・確認待ち件数の整合 (`MainForm.cs` / `AutoRecovery3Engine.cs` / `FtpTransferEngine.cs`)**:
+  - `MainForm` の `_logQueue` で各ログ項目の投入時刻を保持して最古未表示ログの実滞留時間をバッチ単位計測し、`FtpTransferEngine.UiLogMaxFlushLagProvider` 経由で `AutoRecovery3DiagnosticsSnapshot.UiLogMaxFlushLagSeconds`（未計測 `null` vs 実測秒数）へ本番接続。
+  - 新規確認接続の引継ぎ時二重加算・隔離時早すぎ減算・アイドル返却時早すぎ減算を解消し、確認接続コマンド観測・失敗時確認時間計上・即時失敗時の `pendingPostVerifyPaths` 削除を整備。
+- **回帰・結合テスト拡充（Core 974 → 979 件、Windows 46 件維持）**:
+  - 実 `UploadPathsAsync`＋実ループバック FTP での同サイズ異内容 B 非スキップ、`.bak`/退避フォルダ DELE 0回＆Unknown OLD 追跡、非協調 OLD 清掃／StrictSafe 公開後確認／TEMP 検証の隔離、8並列 Unknown 共有＆世代更新＆例外分類、本番 `FtpRemoteStorageClient` の共有親一覧コマンド削減＆nullable UI 遅延診断の 5 結合テストを追加。
+
 ## [2.7.7] - 2026-12-28
 
 ### v2.7.5 新規結合テスト 2 件のテスト初期化修正（Core 974 件全合格対応・本番エンジン非変更）

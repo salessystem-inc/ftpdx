@@ -633,6 +633,8 @@ public sealed class UploadJournalEntry
     public int OwnerProcessId { get; set; }
     public long OwnerProcessStartUtcTicks { get; set; }
     public string OwnerSessionId { get; set; } = "";
+    /// <summary>v2.7.8 (P1-01): 転送ジョブ作成時にのみ設定される不変の由来ジョブID（claim所有者更新では変更しない）。</summary>
+    public string OriginJobId { get; set; } = "";
     public string UpdatedAtUtc { get; set; } = "";
     public string Note { get; set; } = "";
     public LocalBackupRequirement LocalBackupRequirement { get; set; } = LocalBackupRequirement.NotRequired;
@@ -1672,6 +1674,7 @@ internal static class UploadRecoveryJournal
         OwnerProcessId = src.OwnerProcessId,
         OwnerProcessStartUtcTicks = src.OwnerProcessStartUtcTicks,
         OwnerSessionId = src.OwnerSessionId,
+        OriginJobId = src.OriginJobId ?? "",
         UpdatedAtUtc = src.UpdatedAtUtc,
         Note = src.Note,
         LocalBackupRequirement = src.LocalBackupRequirement,

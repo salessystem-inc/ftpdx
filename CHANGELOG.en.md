@@ -1,3 +1,27 @@
+## [2.7.8] - 2026-12-28
+
+### Resolve All 8 Issues From v2.7.7 Deep Review (P1×3, P2×5) & Add End-to-End Integration Tests
+- **P1-01 Decouple Job Origin From Connection `OwnerSessionId` (`UploadRecoveryJournal.cs` / `FtpTransferEngine.cs`)**:
+  - Added immutable `OriginJobId` to `UploadJournalEntry` (Schema 13 backward-compatible; never overwritten by `TryClaimForRecoveryStrict` / `ReleaseClaimStrict`).
+  - Restricted `PublishedAndVerified` STOR skipping to entries whose immutable `OriginJobId` matches the active job AND whose non-empty `ExpectedNewSha256` matches the current job's proven stream SHA-256, eliminating false success on same-size different-content new uploads on the same connection or claimed legacy entries.
+- **P1-02 Preserve Server-Archived Old Files & Track Unknown OLD on TEMP Resume (`FtpTransferEngine.cs`)**:
+  - Enforced `IsManagedInternalOldTempPath()` in the `OldStagedConfirmed` TEMP resume path so server-saved `.bak` and archive-folder copies are never deleted (`DELE = 0`).
+  - Kept `OldCleanupPending` journal tracking whenever a managed `.ftpdxold` probe returns `Unknown` or `DirectoryConflict` or fails backup/preservation checks.
+- **P1-03 Independent Single-Owner Client Quarantine Across All Outcomes (`AutoCommand2Engine.cs` / `FtpTransferEngine.cs`)**:
+  - Decoupled connection health from file outcome via `OnActiveClientNeedsQuarantine` / `FlushQuarantinedClientIfNeeded`: even when OLD cleanup hangs non-cooperatively on a `Completed` file, or StrictSafe `PostPublishVerify` hangs, or user cancels, the client is detached and transferred with its real `PendingTask` to `QuarantineClientUntilCompleted()` (bounded force-dispose + single `onDisposed` callback).
+- **P2-01 Enforce Stage Timeouts on TempVerify & FinalSwap Existence Probes (`FtpTransferEngine.cs`)**:
+  - Routed post-STOR `VerifyUploadedTempSizeAsync`, `EnsureTempReadyBeforeSwapAsync`, and `EnsureMainStillAbsentBeforeFinalSwapAsync` through `BoundedStageTimeoutExecutor` with client quarantine on non-cooperative hangs.
+- **P2-02 Generation-Scoped Single-Flight Capability Probe With Unknown Sharing & Bounded Cleanup (`AutoRecovery3Engine.cs` / `FtpTransferEngine.cs`)**:
+  - Upgraded `DirectOverwriteCapabilityCache` to share `Unknown` across concurrent workers with a 30s cooldown, scope entries by `(siteKey, connectionGeneration)`, rethrow fatal auth/security exceptions, bound `finally` cleanup within the 6s budget, and classify HTTP 429/503 & FTP 550 Permission denied strictly as `Unknown` (only HTTP 412 / non-permission FTP 550/553 as `ConfirmedUnsupported`).
+- **P2-03 Wire Shared Parent Listing Into Production `FtpRemoteStorageClient` (`RemoteStorageClients.cs` / `FtpTransferEngine.cs`)**:
+  - Connected `tryGetSharedParentListingAsync` via `MetadataCache` + `ListingCoalescer` in `FtpRemoteStorageClient.CheckFileExistsThreeStateAsync` for ambiguous 550 replies while disabling cached parent reuse (`allowSharedParentListing: false`) on mandatory live pre-swap checks.
+- **P2-04 Eliminate Byte Double-Counting Across Deferred Re-Entry (`FtpTransferEngine.cs`)**:
+  - Persisted per-job `jobReportedStreamBytes[jobIndex]` across deferred reverify re-entries so zero-re-STOR `PublishedAndVerified` completions never double-count `totalBytes` or `perfMonitor` throughput (rolling back to `RecordRetriedBytes` only when a genuine new upload attempt begins).
+- **P2-05 Wire Oldest-Item UI Log Flush Lag & Fix Live Connection Accounting (`MainForm.cs` / `AutoRecovery3Engine.cs` / `FtpTransferEngine.cs`)**:
+  - Timestamped every `_logQueue` entry in `MainForm`, wired `OnTransferBatchResetUiLogLag` / `UiLogMaxFlushLagProvider` into `FtpTransferEngine` with nullable `UiLogMaxFlushLagSeconds` (`null` when unmeasured vs measured seconds).
+  - Eliminated double-counting on fresh-probe client adoption, premature decrements on quarantine/idle return, attached wire telemetry before fresh-probe execution, always recorded probe duration in `finally`, and cleared `pendingPostVerifyPaths` on immediate failure.
+- **Added 5 End-to-End Integration Tests (974 -> 979 Core Tests, 46 Windows Tests Preserved)**.
+
 ## [2.7.7] - 2026-12-28
 
 ### Fix Setup in 2 New v2.7.5 Integration Tests (974 Core Tests Full Pass, Production Code Unchanged)

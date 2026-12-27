@@ -505,6 +505,8 @@ internal interface IRemoteStorageClient : IAsyncDisposable
     Task<RemoteFileExistence> CheckFileExistsThreeStateAsync(string remotePath, bool isManagedInternalTempFile, CancellationToken ct);
     Task<RemoteFileExistence> CheckFileExistsThreeStateAsync(string remotePath, bool isManagedInternalTempFile, bool parentDirGuaranteedAccessible, CancellationToken ct)
         => CheckFileExistsThreeStateAsync(remotePath, isManagedInternalTempFile, ct);
+    Task<RemoteFileExistence> CheckFileExistsThreeStateAsync(string remotePath, bool isManagedInternalTempFile, bool parentDirGuaranteedAccessible, bool allowSharedParentListing, CancellationToken ct)
+        => CheckFileExistsThreeStateAsync(remotePath, isManagedInternalTempFile, parentDirGuaranteedAccessible, ct);
     Task<RemoteDirectoryExistence> CheckDirectoryExistsStrictlyAsync(string remotePath, CancellationToken ct);
     void AttachCommandDiagnosticObserver(Action<string, TimeSpan>? onProtocolCommand) { }
     void AttachAutoCommandTelemetryObserver(Action<int, int, int>? onAutoCommandTelemetry) { }
@@ -3154,17 +3156,62 @@ internal sealed class FtpRemoteStorageClient : IRemoteStorageClient
     public Task<RemoteFileExistence> CheckFileExistsThreeStateAsync(string remotePath, bool isManagedInternalTempFile, CancellationToken ct)
         => CheckFileExistsThreeStateAsync(remotePath, isManagedInternalTempFile, parentDirGuaranteedAccessible: false, ct);
 
-    public async Task<RemoteFileExistence> CheckFileExistsThreeStateAsync(string remotePath, bool isManagedInternalTempFile, bool parentDirGuaranteedAccessible, CancellationToken ct)
+    public Task<RemoteFileExistence> CheckFileExistsThreeStateAsync(string remotePath, bool isManagedInternalTempFile, bool parentDirGuaranteedAccessible, CancellationToken ct)
+        => CheckFileExistsThreeStateAsync(remotePath, isManagedInternalTempFile, parentDirGuaranteedAccessible, allowSharedParentListing: true, ct);
+
+    public async Task<RemoteFileExistence> CheckFileExistsThreeStateAsync(string remotePath, bool isManagedInternalTempFile, bool parentDirGuaranteedAccessible, bool allowSharedParentListing, CancellationToken ct)
     {
         var sw = _onProtocolCommand != null ? Stopwatch.StartNew() : null;
         try
         {
+            var ac2 = _autoCommand2Ctx;
+            Func<string, CancellationToken, Task<(FtpListItem[] Items, bool HasDotVisibility)?>>? sharedParentListing = null;
+            if (allowSharedParentListing && parentDirGuaranteedAccessible && ac2 is { Enabled: true })
+            {
+                sharedParentListing = async (parentDir, tok) =>
+                {
+                    string normParent = FtpTransferEngine.NormalizeRemotePath(parentDir);
+                    if (ac2.MetadataCache.TryGetDirectory(ac2.Scope, normParent, out var snap) &&
+                        snap != null &&
+                        snap.DirectoryExists &&
+                        (!isManagedInternalTempFile || snap.HasDotVisibility))
+                    {
+                        ac2.RecordDeduplicatedCommand();
+                        string dirPrefix = normParent == "/" ? "" : normParent;
+                        var cachedItems = snap.ExactEntries.Values.Select(m => new FtpListItem
+                        {
+                            Name = m.Name,
+                            FullName = $"{dirPrefix}/{m.Name}",
+                            Type = m.Type,
+                            Size = m.Size,
+                            Modified = m.ModifiedUtc
+                        }).ToArray();
+                        return (cachedItems, snap.HasDotVisibility);
+                    }
+
+                    bool supportsMlstLocal = false;
+                    try { supportsMlstLocal = InnerClient.HasFeature(FtpCapability.MLST); } catch { }
+                    var preTok = ac2.MetadataCache.CaptureStoreToken(ac2.Scope, normParent);
+                    var (items, usedPlainList) = await ac2.ListingCoalescer.ExecuteAsync(
+                        normParent,
+                        listTok => FtpTransferEngine.GetFtpListingForExistenceCheckAsync(InnerClient, normParent, supportsMlstLocal, listTok),
+                        tok).ConfigureAwait(false);
+                    bool hasDotVis = supportsMlstLocal && !usedPlainList;
+                    ac2.MetadataCache.TryStoreDirectoryListingWithOutcome(
+                        ac2.Scope, normParent, items, hasDotVis,
+                        fromStructuredListing: hasDotVis, wasCreatedByBatch: false, directoryExists: true,
+                        expectedToken: preTok);
+                    return (items, hasDotVis);
+                };
+            }
+
             return await FtpTransferEngine.CheckRemoteFileExistsThreeStateFtpAsync(
                 InnerClient, remotePath, ct, isManagedInternalTempFile,
                 parentDirGuaranteedAccessible: parentDirGuaranteedAccessible,
                 mlstConfirmedWorking: _mlstConfirmedWorking,
                 onMlstConfirmedWorking: MarkMlstConfirmedWorking,
-                onAutoCommandEvent: EmitAutoCommandEvent);
+                onAutoCommandEvent: EmitAutoCommandEvent,
+                tryGetSharedParentListingAsync: sharedParentListing);
         }
         finally
         {

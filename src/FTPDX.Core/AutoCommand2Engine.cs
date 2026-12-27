@@ -1566,27 +1566,54 @@ public sealed class AutoCommand2SessionContext
             : decision.StrategySummary;
     }
 
-    internal void QuarantineClientUntilCompleted(IRemoteStorageClient client, Task pendingOperation)
+    internal void QuarantineClientUntilCompleted(
+        IRemoteStorageClient client,
+        Task pendingOperation,
+        Action<IRemoteStorageClient>? onDisposed = null,
+        TimeSpan? maxWaitBeforeForceDispose = null)
     {
         if (client == null) return;
+        bool added;
         lock (_quarantineSync)
         {
-            if (_quarantinedClients.Add(client))
+            added = _quarantinedClients.Add(client);
+            if (added)
             {
                 Interlocked.Increment(ref _quarantinedClientCount);
             }
         }
-        _ = DisposeQuarantinedAfterCompletionAsync(client, pendingOperation);
+        if (!added) return;
+        _ = DisposeQuarantinedAfterCompletionAsync(
+            client,
+            pendingOperation ?? Task.CompletedTask,
+            onDisposed,
+            maxWaitBeforeForceDispose ?? TimeSpan.FromSeconds(30));
     }
 
-    private async Task DisposeQuarantinedAfterCompletionAsync(IRemoteStorageClient client, Task pendingOperation)
+    private async Task DisposeQuarantinedAfterCompletionAsync(
+        IRemoteStorageClient client,
+        Task pendingOperation,
+        Action<IRemoteStorageClient>? onDisposed,
+        TimeSpan maxWaitBeforeForceDispose)
     {
-        try { await pendingOperation.ConfigureAwait(false); } catch { }
+        try
+        {
+            if (!pendingOperation.IsCompleted && maxWaitBeforeForceDispose > TimeSpan.Zero)
+            {
+                await Task.WhenAny(pendingOperation, Task.Delay(maxWaitBeforeForceDispose)).ConfigureAwait(false);
+            }
+            else
+            {
+                await pendingOperation.ConfigureAwait(false);
+            }
+        }
+        catch { }
         try { await client.DisposeAsync().ConfigureAwait(false); } catch { }
         lock (_quarantineSync)
         {
             _quarantinedClients.Remove(client);
         }
+        try { onDisposed?.Invoke(client); } catch { }
     }
 
     internal bool IsClientQuarantined(IRemoteStorageClient? client)
